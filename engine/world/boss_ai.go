@@ -11268,6 +11268,13 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		var freshAmounts, freshBaseAmounts [3]int32
 		freshAmounts[i] = int32(amount)
 		freshBaseAmounts[i] = eff.BasePoints
+		// Application-order stamp (Unit::RestoreDisplayId, Unit.cpp:10609):
+		// a re-application keeps the existing record's stamp — C++ refreshes
+		// the same Aura in place — a fresh apply takes a new one.
+		applySeq := s.nextAuraApplySeq()
+		if existing != nil && existing.ApplySeq != 0 {
+			applySeq = existing.ApplySeq
+		}
 		aura := &activeAura{
 			SpellID:            spell.ID,
 			DispelType:         spell.DispelType,
@@ -11287,6 +11294,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			RemainingMs:        durationMs,
 			DurationUpdatedAt:  time.Now(),
 			Slot:               slot,
+			ApplySeq:           applySeq,
 			Positive:           positive,
 			CasterLevel:        uint8(casterLevel(m)),
 			StoredCasterLevel:  uint8(casterLevel(m)),

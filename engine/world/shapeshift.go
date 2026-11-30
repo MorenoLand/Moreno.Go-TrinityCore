@@ -210,6 +210,29 @@ func shapeshiftFormDisplayID(data *wotlk.Store, state *playerState, form uint8, 
 	return shape.CreatureDisplayIDs[1]
 }
 
+// creatureShapeshiftFormDisplayID is the creature arm of Unit::GetModelForForm
+// (Unit.cpp:12564-12948): the hardcoded spell cases, then the
+// SpellShapeshiftForm.dbc CreatureDisplayID[0] for the form — the player
+// race/team arms never apply to creatures, and a creature takes the
+// alliance-slot model outright. 0 when the form has no model, in which
+// case Unit::RestoreDisplayId falls through to the native display.
+func creatureShapeshiftFormDisplayID(data *wotlk.Store, form uint8, spellID uint32) uint32 {
+	switch spellID {
+	case 7090: // Bear Form
+		return 29414
+	case 35200: // Roc Form
+		return 4877
+	}
+	if data == nil {
+		return 0
+	}
+	shape, found, err := data.ShapeshiftForm(uint32(form))
+	if err != nil || !found {
+		return 0
+	}
+	return shape.CreatureDisplayIDs[0]
+}
+
 // checkShapeshiftCast mirrors SpellInfo::CheckShapeshift (SpellInfo.cpp:1455):
 // validates the caster's current shapeshift form against the spell's
 // ShapeshiftMask (C++ Stances) / ShapeshiftExclude (C++ StancesNot) DBC fields.

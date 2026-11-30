@@ -1427,7 +1427,10 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 			casterGUID = petGUID
 		}
 		casterLevel := s.auraStoredCasterLevel(casterGUID, spell)
-		aura := &activeAura{SpellID: uint32(spellID), CasterGUID: casterGUID, TargetGUID: petGUID, TargetKey: petKey, EffectMask: uint8(effectMask) & 0x07, RecalculateMask: uint8(recalculateMask), CritChance: float32(critChance), ApplyResilience: applyResilience, Positive: true, CasterLevel: casterLevel, StoredCasterLevel: casterLevel}
+		// Application-order stamp (Unit::RestoreDisplayId, Unit.cpp:10609):
+		// auras load in DB row order, so stamps in row order preserve the
+		// load order the restore twin scans.
+		aura := &activeAura{SpellID: uint32(spellID), CasterGUID: casterGUID, TargetGUID: petGUID, TargetKey: petKey, EffectMask: uint8(effectMask) & 0x07, RecalculateMask: uint8(recalculateMask), CritChance: float32(critChance), ApplyResilience: applyResilience, Positive: true, CasterLevel: casterLevel, StoredCasterLevel: casterLevel, ApplySeq: s.server.nextAuraApplySeq()}
 		for index := range amounts {
 			aura.Amounts[index] = int32(amounts[index])
 			aura.BaseAmounts[index] = int32(baseAmounts[index])

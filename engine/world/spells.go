@@ -36480,6 +36480,7 @@ type activeAura struct {
 	RemainingMs       uint32
 	DurationUpdatedAt time.Time
 	Slot              uint8
+	ApplySeq          uint64 // C++ Aura application order (Unit::RestoreDisplayId, Unit.cpp:10609): creation stamp, assigned at every creature-aura creation site and carried across re-applications of the same spell, so the restore twin can order auras the map cannot; 0 on player auras.
 	Positive          bool
 	CasterLevel       uint8
 	// StoredCasterLevel is the C++ Aura::_casterInfo.Level value
@@ -44777,6 +44778,13 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	if existing, exists := s.server.activeCreatureAuras[targetKey][spell.ID]; exists && existing != nil {
 		slot = existing.Slot
 	}
+	// Application-order stamp (Unit::RestoreDisplayId, Unit.cpp:10609):
+	// a re-application keeps the existing record's stamp — C++ refreshes
+	// the same Aura in place — a fresh apply takes a new one.
+	applySeq := s.server.nextAuraApplySeq()
+	if prev := s.server.activeCreatureAuras[targetKey][spell.ID]; prev != nil && prev.ApplySeq != 0 {
+		applySeq = prev.ApplySeq
+	}
 	aura := &activeAura{
 		SpellID:            spell.ID,
 		DispelType:         spell.DispelType,
@@ -44796,6 +44804,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		RemainingMs:        durationMs,
 		DurationUpdatedAt:  time.Now(),
 		Slot:               slot,
+		ApplySeq:           applySeq,
 		Positive:           positive,
 		CasterLevel:        creatureAuraCasterLevel(s, casterGUID, spell),
 		StoredCasterLevel:  creatureAuraCasterLevel(s, casterGUID, spell),
@@ -50598,6 +50607,8 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	controlVehicleCaster := uint64(0)
 	wasPhase := false
 	wasFeignDeath := false
+	wasTransform := false
+	wasShapeshift := false
 	var removedLinkedTriggers []linkedTriggerRef
 	removedLinkedParentCaster := uint64(0)
 	wasQuestTame := false
@@ -50636,6 +50647,12 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				}
 				wasControlVehicle = aura.AuraType == spellAuraControlVehicle
 				controlVehicleCaster = aura.CasterGUID
+				// Unit::RestoreDisplayId trigger (Unit.cpp:10609-10653):
+				// the transform/shapeshift remove arms
+				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
+				// from the REMAINING auras once this one is erased below.
+				wasTransform = aura.AuraType == spellAuraTransform
+				wasShapeshift = aura.AuraType == spellAuraModShapeshift
 				// AuraEffect::HandlePhase remove leg
 				// (SpellAuraEffects.cpp:1581-1632): the aura is already
 				// erased below (Unit::_UnapplyAura erases before the
@@ -50696,6 +50713,13 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 		}
 	}
 	s.server.auraMu.Unlock()
+	// Unit::RestoreDisplayId (Unit.cpp:10609-10653) via the transform /
+	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
+	// is already erased above, so the twin re-derives the display from
+	// the REMAINING auras.
+	if wasTransform || wasShapeshift {
+		s.server.restoreCreatureDisplayID(context.Background(), key)
+	}
 	if finalTick != nil {
 		advanceAuraDuration(finalTick, time.Now())
 		s.executePeriodicTickOnCreature(finalTick)
@@ -50923,6 +50947,179 @@ func (s *Server) removeCreatureAurasByTypeExcept(key creatureAuraKey, auraType u
 	}
 }
 
+// restoreCreatureDisplayID is Unit::RestoreDisplayId (Unit.cpp:10609-10653)
+// for creature targets: after a transform (56) or shapeshift (36) aura
+// leaves, the display re-derives from the REMAINING auras — the newest
+// transform first, preferring a negative one, re-fired through
+// AuraEffect::HandleAuraTransform (SpellAuraEffects.cpp:1911); else the
+// oldest shapeshift aura's GetModelForForm model; else the native display.
+// Both creature-aura remove funnels call it post-erase, matching C++
+// _UnapplyAura's erase-before-handlers order (Unit.cpp:3548). The
+// Dragonmaw Illusion mount leg (SpellAuraEffects.cpp:2116-2128) stays out:
+// no creature mount-display model exists in Go.
+func (s *Server) restoreCreatureDisplayID(ctx context.Context, key creatureAuraKey) {
+	if s == nil || key.GUID == 0 {
+		return
+	}
+	m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if m == nil {
+		return
+	}
+	type displayAura struct {
+		spellID    uint32
+		miscValue  int32
+		positive   bool
+		applySeq   uint64
+		casterGUID uint64
+	}
+	var transforms []displayAura
+	var shapeshift *displayAura
+	s.auraMu.Lock()
+	for _, aura := range s.activeCreatureAuras[key] {
+		if aura == nil {
+			continue
+		}
+		switch aura.AuraType {
+		case spellAuraTransform:
+			transforms = append(transforms, displayAura{spellID: aura.SpellID, miscValue: aura.MiscValue, positive: aura.Positive, applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID})
+		case spellAuraModShapeshift:
+			if shapeshift == nil || aura.ApplySeq < shapeshift.applySeq {
+				picked := displayAura{spellID: aura.SpellID, miscValue: aura.MiscValue, positive: aura.Positive, applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID}
+				shapeshift = &picked
+			}
+		}
+	}
+	s.auraMu.Unlock()
+	if len(transforms) > 0 {
+		// Newest-to-oldest scan (Unit.cpp:10617-10629): the first aura
+		// seen is the newest; the first negative aura wins outright.
+		sort.Slice(transforms, func(i, j int) bool { return transforms[i].applySeq > transforms[j].applySeq })
+		picked := transforms[0]
+		for _, aura := range transforms {
+			if !aura.positive {
+				picked = aura
+				break
+			}
+		}
+		// A re-fired transform that sets no display (player-gated or
+		// unknown MiscValue==0 spell) returns without falling through —
+		// C++ returns right after the HandleEffect call (Unit.cpp:10637).
+		if displayID := s.creatureTransformDisplayID(ctx, key, m, picked.spellID, picked.miscValue, picked.casterGUID); displayID != 0 {
+			setCreatureDisplayID(ctx, s, m, displayID)
+		}
+		return
+	}
+	if shapeshift != nil {
+		// Only one shapeshift aura is possible at a time (Unit.cpp:10641);
+		// the oldest (lowest ApplySeq) is the front() of the C++ list.
+		form := uint8(0)
+		if shapeshift.miscValue >= 0 && shapeshift.miscValue <= 255 {
+			form = uint8(shapeshift.miscValue)
+		}
+		if modelID := creatureShapeshiftFormDisplayID(s.Data, form, shapeshift.spellID); modelID != 0 {
+			setCreatureDisplayID(ctx, s, m, modelID)
+			return
+		}
+		// A shapeshift aura with no model falls through to native, like
+		// C++ (Unit.cpp:10642-10648).
+	}
+	s.motionMu.Lock()
+	native := m.NativeDisplayID
+	s.motionMu.Unlock()
+	setCreatureDisplayID(ctx, s, m, native)
+}
+
+// creatureTransformDisplayID is the display half of
+// AuraEffect::HandleAuraTransform's apply arm (SpellAuraEffects.cpp:1911-2100)
+// for a creature target: the MiscValue==0 spell-specific models, else the
+// template model for the MiscValue creature entry. 0 means C++ sets no
+// display for this aura — the player-gated spells (16739, 50517, 51926)
+// return early for creatures and unknown MiscValue==0 spells hit the
+// switch default — so the caller leaves the display alone. A template with
+// no valid model likewise yields 0 rather than writing a 0 model.
+func (s *Server) creatureTransformDisplayID(ctx context.Context, key creatureAuraKey, m *creatureMotion, spellID uint32, miscValue int32, casterGUID uint64) uint32 {
+	if miscValue == 0 {
+		switch spellID {
+		case 42365: // Murloc costume
+			return 21723
+		case 53806: // Pygmy Oil
+			return 22512
+		case 65386, 65495: // Honor the Dead
+			if s.creatureNativeGenderIsMale(ctx, m) {
+				return 29203
+			}
+			return 29204
+		case 75532: // Darkspear Pride
+			if s.creatureNativeGenderIsMale(ctx, m) {
+				return 31737
+			}
+			return 31738
+		case 75531: // Gnomeregan Pride
+			if s.creatureNativeGenderIsMale(ctx, m) {
+				return 31654
+			}
+			return 31655
+		default:
+			return 0
+		}
+	}
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0
+	}
+	var m1, m2, m3, m4 uint32
+	// The loadTransformDisplay player-twin query: the first non-zero
+	// template model (C++ ChooseDisplayId picks a random valid model,
+	// ObjectMgr.cpp:1581-1592 — the player twin already approximates
+	// with first-non-zero and the twin follows it). A missing template
+	// is the pig fallback (SpellAuraEffects.cpp:2064).
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(modelid1, 0), COALESCE(modelid2, 0), COALESCE(modelid3, 0), COALESCE(modelid4, 0) FROM creature_template WHERE entry = ?", uint32(miscValue)).Scan(&m1, &m2, &m3, &m4); err != nil {
+		return 16358
+	}
+	for _, model := range []uint32{m1, m2, m3, m4} {
+		if model == 0 {
+			continue
+		}
+		// Polymorph (sheep) glyph leg (SpellAuraEffects.cpp:2078-2082):
+		// a mage-family spell with icon 82 and visual[0] 12978 whose
+		// caster carries Glyph of the Penguin (52648) shows the penguin.
+		if s.Data != nil {
+			if sp, found, serr := s.Data.Spell(spellID); serr == nil && found && sp.SpellFamilyName == spellFamilyMage && sp.SpellIconID == 82 && sp.SpellVisual[0] == 12978 {
+				casterHasGlyph := false
+				if casterSess := s.findSessionByGUID(casterGUID); casterSess != nil {
+					casterHasGlyph = casterSess.hasAura(52648)
+				} else if casterMotion := s.findCreatureMotion(key.Map, key.InstanceID, casterGUID); casterMotion != nil {
+					casterHasGlyph = s.creatureHasAura(casterMotion, 52648)
+				}
+				if casterHasGlyph {
+					return 26452
+				}
+			}
+		}
+		return model
+	}
+	return 0
+}
+
+// creatureNativeGenderIsMale reads the creature's native gender from
+// creature_model_info (ObjectMgr.cpp:1640 loads the Gender column; C++
+// HandleAuraTransform reads target->GetNativeGender(), and a creature's
+// gender comes from its native model's info via SetDisplayId,
+// Unit.cpp:10605-10606). Unknown model or query failure defaults male
+// (GENDER_MALE == 0, the player twin's `male := state.Gender == 0`).
+func (s *Server) creatureNativeGenderIsMale(ctx context.Context, m *creatureMotion) bool {
+	if s == nil || m == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return true
+	}
+	s.motionMu.Lock()
+	native := m.NativeDisplayID
+	s.motionMu.Unlock()
+	var gender int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT Gender FROM creature_model_info WHERE DisplayID = ?", native).Scan(&gender); err != nil {
+		return true
+	}
+	return gender == 0
+}
+
 // removeCreatureAuraWithMode is the mode-carrying creature remove funnel.
 // Aura::HandleAuraSpecificMods' spell_linked and spell_area remove arms
 // (SpellAuras.cpp:1352-1378) gate on the remove mode (the linked cast is
@@ -50945,6 +51142,8 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	controlVehicleCaster := uint64(0)
 	wasPhase := false
 	wasFeignDeath := false
+	wasTransform := false
+	wasShapeshift := false
 	wasBindSight := false
 	bindSightCasterGUID := uint64(0)
 	bindSightTargetGUID := uint64(0)
@@ -50987,6 +51186,12 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				wasControlVehicle = aura.AuraType == spellAuraControlVehicle
 				controlVehicleCaster = aura.CasterGUID
 				wasPhase = aura.AuraType == spellAuraPhase
+				// Unit::RestoreDisplayId trigger (Unit.cpp:10609-10653):
+				// the transform/shapeshift remove arms
+				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
+				// from the REMAINING auras once this one is erased below.
+				wasTransform = aura.AuraType == spellAuraTransform
+				wasShapeshift = aura.AuraType == spellAuraModShapeshift
 				// AuraEffect::HandleFeignDeath creature remove leg
 				// (SpellAuraEffects.cpp:66): captured before the aura is deleted.
 				wasFeignDeath = aura.AuraType == spellAuraFeignDeath
@@ -51036,6 +51241,13 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 		}
 	}
 	s.auraMu.Unlock()
+	// Unit::RestoreDisplayId (Unit.cpp:10609-10653) via the transform /
+	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
+	// is already erased above, so the twin re-derives the display from
+	// the REMAINING auras.
+	if wasTransform || wasShapeshift {
+		s.restoreCreatureDisplayID(context.Background(), key)
+	}
 	// AuraEffect::HandlePhase remove leg (SpellAuraEffects.cpp:1581-1632):
 	// the 261 aura is already erased above (Unit::_UnapplyAura erases before
 	// the handlers, Unit.cpp:3548), so the phase mask recomputes from the

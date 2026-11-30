@@ -286,6 +286,7 @@ type Server struct {
 	creatureAuras             map[creatureAuraKey]map[uint32]struct{}
 	auraMu                    sync.Mutex
 	activeCreatureAuras       map[creatureAuraKey]map[uint32]*activeAura
+	auraApplySeq              uint64                     // creation counter behind activeAura.ApplySeq (Unit::RestoreDisplayId's newest-to-oldest scan, Unit.cpp:10609): advanced only by nextAuraApplySeq, never read directly.
 	creaturePhaseOverride     map[creatureAuraKey]uint32 // runtime 261-phase mask per creature (SetPhaseMask arm, SpellAuraEffects.cpp:1581-1632), guarded by auraMu
 	singleCastMu              sync.Mutex
 	singleCastAuras           map[uint64][]singleCastEntry

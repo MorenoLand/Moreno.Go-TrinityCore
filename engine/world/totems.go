@@ -350,7 +350,14 @@ func (s *session) applyTotemEnemyDebuff(totem *activeTotem, m *creatureMotion, s
 		s.server.unregisterSingleCastAura(previous)
 		slot = previous.Slot
 	}
-	aura := &activeAura{SpellID: spellID, AuraType: spellAuraModAttackerSpellAndWeaponCritChance, EffectMask: 1, CasterGUID: totem.TotemGUID, TargetGUID: m.GUID, TargetKey: key, Amount: 3, CasterLevel: ownerLevel, StoredCasterLevel: ownerLevel, DurationMs: totem.DurationMs, RemainingMs: totem.DurationMs, Positive: false, StackCount: 1, Slot: slot}
+	// Application-order stamp (Unit::RestoreDisplayId, Unit.cpp:10609):
+	// a re-application keeps the previous record's stamp — C++ refreshes
+	// the same Aura in place — a fresh apply takes a new one.
+	applySeq := s.server.nextAuraApplySeq()
+	if prev := s.server.activeCreatureAuras[key][spellID]; prev != nil && prev.ApplySeq != 0 {
+		applySeq = prev.ApplySeq
+	}
+	aura := &activeAura{SpellID: spellID, AuraType: spellAuraModAttackerSpellAndWeaponCritChance, EffectMask: 1, CasterGUID: totem.TotemGUID, TargetGUID: m.GUID, TargetKey: key, Amount: 3, CasterLevel: ownerLevel, StoredCasterLevel: ownerLevel, DurationMs: totem.DurationMs, RemainingMs: totem.DurationMs, Positive: false, StackCount: 1, Slot: slot, ApplySeq: applySeq}
 	aura.Amounts[0] = 3
 	s.server.activeCreatureAuras[key][spellID] = aura
 	s.server.creatureAuras[key][spellID] = struct{}{}

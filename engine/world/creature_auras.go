@@ -4,12 +4,21 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 type creatureAuraKey struct {
 	Map        uint32
 	InstanceID uint32
 	GUID       uint64
+}
+
+// nextAuraApplySeq hands out the next application-order stamp for a fresh
+// creature aura (Unit::RestoreDisplayId's newest-to-oldest scan,
+// Unit.cpp:10609-10653). A re-application carries the existing record's
+// stamp; only a genuinely fresh apply advances the counter.
+func (s *Server) nextAuraApplySeq() uint64 {
+	return atomic.AddUint64(&s.auraApplySeq, 1)
 }
 
 // firstFreeCreatureAuraSlot mirrors the AuraApplication::_Init slot

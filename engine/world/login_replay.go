@@ -2129,7 +2129,7 @@ func (s *session) replayPetFocusAura(ctx context.Context, spellID uint32) error 
 	previousAura := s.server.activeCreatureAuras[petKey][spellID]
 	effect := spell.Effects[effectIndex]
 	mask := uint8(1 << uint(effectIndex))
-	aura := &activeAura{SpellID: spellID, AuraType: effect.Aura, EffectMask: mask, CasterGUID: petGUID, TargetGUID: petGUID, TargetKey: petKey, MiscValue: effect.MiscValue, Amount: 50, Positive: true, StackCount: 1}
+	aura := &activeAura{SpellID: spellID, AuraType: effect.Aura, EffectMask: mask, CasterGUID: petGUID, TargetGUID: petGUID, TargetKey: petKey, MiscValue: effect.MiscValue, Amount: 50, Positive: true, StackCount: 1, ApplySeq: s.server.nextAuraApplySeq()}
 	aura.Amounts[effectIndex], aura.BaseAmounts[effectIndex] = 50, effect.BasePoints
 	s.server.activeCreatureAuras[petKey][spellID] = aura
 	s.server.auraMu.Unlock()
