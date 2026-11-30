@@ -2986,6 +2986,16 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 	// respawn path re-seats explicitly.
 	if motion == nil || motion.Map != mapID || motion.InstanceID != instanceID || (motion.Entry != entry && !motion.EntryOverride) {
 		st := s.loadCreatureStats(ctx, entry)
+		// Creature::SelectLevel (Creature.cpp:1489-1498, via UpdateEntry
+		// :592): the spawn roll urand(minlevel, maxlevel); the stats
+		// re-derive at the rolled level (UpdateLevelDependantStats reads
+		// GetLevel()). LevelKnown keeps the sweep from re-affirming the
+		// template maxlevel over the rolled level.
+		levelKnown := false
+		if rolled := selectCreatureLevel(st.MinLevel, st.Level); rolled != st.Level {
+			st = s.loadCreatureStatsAtLevel(ctx, entry, rolled)
+			levelKnown = true
+		}
 		health := st.Health
 		if currentHealth > 0 {
 			health = currentHealth
@@ -3043,6 +3053,7 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			MinDamage:          st.MinDamage,
 			MaxDamage:          st.MaxDamage,
 			Level:              st.Level,
+			LevelKnown:         levelKnown,
 			AttackTime:         st.AttackTime,
 			RangedAttackTime:   st.RangedAttackTime,
 			CombatReach:        st.CombatReach,
@@ -3271,6 +3282,13 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 			JOIN creature_template AS t ON t.entry = c.id
 			WHERE c.guid = ?`, guid).Scan(&mapID, &x, &y, &z, &o, &faction, &name, &scriptName, &curHealth); err == nil {
 			st := s.loadCreatureStats(ctx, entry)
+			// Creature::SelectLevel (Creature.cpp:1489-1498): a lazily
+			// materialized creature is a spawn — roll as motionForLocked.
+			levelKnown := false
+			if rolled := selectCreatureLevel(st.MinLevel, st.Level); rolled != st.Level {
+				st = s.loadCreatureStatsAtLevel(ctx, entry, rolled)
+				levelKnown = true
+			}
 			health := st.Health
 			if curHealth > 0 {
 				health = uint32(curHealth)
@@ -3299,6 +3317,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				RunSpeed:   creatureBaseRunSpeed,
 				Faction:    uint32(faction),
 				Level:      st.Level,
+				LevelKnown: levelKnown,
 				Health:     health,
 				// Creature::ResetPlayerDamageReq (Creature.h:324): GetHealth()/2.
 				PlayerDamageReq:    health / 2,

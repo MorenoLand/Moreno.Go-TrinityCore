@@ -3140,6 +3140,7 @@ func calcArmorReducedDamage(armor float64, attackerLevel uint8, victimLevel uint
 
 type creatureStats struct {
 	Level            uint32
+	MinLevel         uint32
 	Health           uint32
 	MaxHealth        uint32
 	Mana             uint32
@@ -3199,6 +3200,27 @@ type creatureStats struct {
 	// RegenHealth=0 template never regens (CanRegenerateHealth,
 	// Creature.h:285); motionForLocked seeds RegenHealthDisabled from it.
 	RegenHealth bool
+}
+
+// selectCreatureLevel mirrors Creature::SelectLevel (Creature.cpp:1489-1498):
+// level = urand(minlevel, maxlevel) with the template bounds normalized
+// the std::min/std::max way; a zero min clamps to 1 (the UpdateEntry
+// twin's guard, lua_creature_events.go).
+func selectCreatureLevel(minLevel, maxLevel uint32) uint32 {
+	lo, hi := minLevel, maxLevel
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if lo < 1 {
+		lo = 1
+	}
+	if hi < lo {
+		hi = lo
+	}
+	if lo == hi {
+		return lo
+	}
+	return lo + uint32(rand.IntN(int(hi-lo)+1))
 }
 
 // creatureRankHealthMod mirrors Creature::_GetHealthMod (Creature.cpp:1558-1577):
@@ -3304,6 +3326,25 @@ func (s *Server) creatureSpellDamageRankMod(m *creatureMotion, spell wotlk.Spell
 }
 
 func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureStats {
+	if s != nil {
+		s.statsMu.RLock()
+		if s.creatureStatsCache != nil {
+			if st, ok := s.creatureStatsCache[entry]; ok {
+				s.statsMu.RUnlock()
+				return st
+			}
+		}
+		s.statsMu.RUnlock()
+	}
+	return s.loadCreatureStatsAtLevel(ctx, entry, 0)
+}
+
+// loadCreatureStatsAtLevel is loadCreatureStats computed at a rolled spawn
+// level (Creature::SelectLevel, Creature.cpp:1489-1498): level 0 means the
+// template maxlevel (the cached path); a nonzero level re-derives the
+// level-dependent stats at that level and bypasses the per-entry cache,
+// which keys template stats only.
+func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, level uint32) creatureStats {
 	if s == nil {
 		return creatureStats{
 			Level:            1,
@@ -3325,15 +3366,6 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 			MoveRandom:       0,
 		}
 	}
-	s.statsMu.RLock()
-	if s.creatureStatsCache != nil {
-		if st, ok := s.creatureStatsCache[entry]; ok {
-			s.statsMu.RUnlock()
-			return st
-		}
-	}
-	s.statsMu.RUnlock()
-
 	stats := creatureStats{
 		Level:            1,
 		Health:           100,
@@ -3357,7 +3389,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 		return stats
 	}
 
-	var maxlevel, unitClass, exp, baseAttackTime, rangeAttackTime, unitFlags, flagsExtra, typeFlags, npcFlags, flight, moveGround, moveSwim, moveChase, moveRandom, moveRooted int64
+	var maxlevel, unitClass, exp, baseAttackTime, rangeAttackTime, unitFlags, flagsExtra, typeFlags, npcFlags, flight, moveGround, moveSwim, moveChase, moveRandom, moveRooted, minlevel int64
 	var rank int64
 	var creatureType int64
 	var mechanicImmuneMask, spellSchoolImmuneMask int64
@@ -3369,6 +3401,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 
 	row := s.WorldStore.DB.QueryRowContext(ctx, `SELECT 
 		COALESCE(maxlevel, 1), 
+		COALESCE(minlevel, 1),
 		COALESCE(unit_class, 1), 
 		COALESCE(exp, 0), 
 		COALESCE(BaseAttackTime, 2000), 
@@ -3398,7 +3431,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 		COALESCE(ct.HoverHeight, 1.0),
 		COALESCE(ct.RegenHealth, 1)
 		FROM creature_template ct LEFT JOIN creature_template_movement ctm ON ctm.CreatureId = ct.entry WHERE ct.entry = ?`, entry)
-	if err := row.Scan(&maxlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth); err != nil {
+	if err := row.Scan(&maxlevel, &minlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth); err != nil {
 		return stats
 	}
 	if reactState, known, aiName := s.loadCreatureReaction(ctx, entry); known {
@@ -3415,6 +3448,16 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 
 	if maxlevel < 1 {
 		maxlevel = 1
+	}
+	if minlevel < 1 {
+		minlevel = 1
+	}
+	stats.MinLevel = uint32(minlevel)
+	// Creature::SelectLevel (Creature.cpp:1489-1498) rolls the spawn level;
+	// the classlevelstats lookup and fallbacks below read the rolled level.
+	levelForStats := maxlevel
+	if level > 0 {
+		levelForStats = int64(level)
 	}
 	if unitClass <= 0 {
 		unitClass = 1
@@ -3439,7 +3482,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 	// Creature.cpp:1583-1601) from load; 1.0 under default rates.
 	damageMod *= s.creatureRankDamageMod(uint32(rank))
 
-	stats.Level = uint32(maxlevel)
+	stats.Level = uint32(levelForStats)
 	stats.UnitClass = uint32(unitClass)
 	stats.AttackTime = uint32(baseAttackTime)
 	stats.RangedAttackTime = uint32(rangeAttackTime)
@@ -3459,23 +3502,23 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 	stats.SpellSchoolImmuneMask = uint32(spellSchoolImmuneMask)
 
 	// Fallback values based on level
-	fallbackHealth := uint32(maxlevel * 30)
+	fallbackHealth := uint32(levelForStats * 30)
 	if fallbackHealth < 42 {
 		fallbackHealth = 42
 	}
 	stats.Health = fallbackHealth
 	stats.MaxHealth = fallbackHealth
-	stats.Armor = uint32(maxlevel * 10)
+	stats.Armor = uint32(levelForStats * 10)
 	attSpeed := float32(baseAttackTime) / 1000.0
-	stats.MinDamage = float32(maxlevel) * 0.75 * attSpeed
-	stats.MaxDamage = float32(maxlevel) * 1.25 * attSpeed
+	stats.MinDamage = float32(levelForStats) * 0.75 * attSpeed
+	stats.MaxDamage = float32(levelForStats) * 1.25 * attSpeed
 
 	// Query creature_classlevelstats
 	var basehp0, basehp1, basehp2, basearmor, basemana, attackPower int64
 	var dmgBase, dmgExp1, dmgExp2 float64
 	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT
 		basehp0, basehp1, basehp2, basearmor, basemana, damage_base, damage_exp1, damage_exp2, attackpower
-		FROM creature_classlevelstats WHERE level = ? AND class = ?`, maxlevel, unitClass).
+		FROM creature_classlevelstats WHERE level = ? AND class = ?`, levelForStats, unitClass).
 		Scan(&basehp0, &basehp1, &basehp2, &basearmor, &basemana, &dmgBase, &dmgExp1, &dmgExp2, &attackPower)
 	if err == nil {
 		if basemana > 0 && manaMod > 0 {
@@ -3553,12 +3596,14 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 		stats.CombatReach = float32(modelCombatReach.Float64)
 	}
 
-	s.statsMu.Lock()
-	if s.creatureStatsCache == nil {
-		s.creatureStatsCache = make(map[uint32]creatureStats)
+	if level == 0 {
+		s.statsMu.Lock()
+		if s.creatureStatsCache == nil {
+			s.creatureStatsCache = make(map[uint32]creatureStats)
+		}
+		s.creatureStatsCache[entry] = stats
+		s.statsMu.Unlock()
 	}
-	s.creatureStatsCache[entry] = stats
-	s.statsMu.Unlock()
 
 	return stats
 }
