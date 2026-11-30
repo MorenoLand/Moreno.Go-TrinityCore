@@ -706,6 +706,12 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		values[unitVirtualItemSlotID+2] = spawn.Item3
 	}
 	values[unitFieldFlags] = spawn.UnitFlags
+	// Unit::BuildValuesUpdate (Unit.cpp:13874-13880): Gamemasters should
+	// always be able to select units — the UNIT_FLAG_NOT_SELECTABLE bit
+	// is stripped for GM observers.
+	if observer != nil && sessionIsGameMaster(observer) {
+		values[unitFieldFlags] &^= unitFlagNotSelectable
+	}
 	values[unitFieldFlags2] = spawn.UnitFlags2
 	values[unitFieldDynamicFlags] = spawn.DynamicFlags
 	values[unitFieldCreatedBy] = uint32(spawn.CreatedByGUID)
@@ -1671,6 +1677,10 @@ func (s *Server) broadcastCreatureValuesUpdateInInstance(mapID, instanceID uint3
 		s.fanOutCreatureDynamicFlagsUpdate(mapID, instanceID, guid, fields, stored)
 		return
 	}
+	if stored, ok := fields[unitFieldFlags]; ok {
+		s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, stored)
+		return
+	}
 	packet, err := s.buildCreatureValuesUpdate(guid, fields)
 	if err != nil || packet == nil {
 		return
@@ -1701,7 +1711,7 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 		tapped = tapPlayer != 0 || tapGroup != 0
 		gated, cx, cy, cz, phase = true, motion.X, motion.Y, motion.Z, motion.PhaseMask
 	}
-	variants := make(map[uint32]*protocol.Packet, 4)
+	variants := make(map[creatureFlagsVariant]*protocol.Packet, 4)
 	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, viewerGroupID uint64, pendingBind bool) *protocol.Packet {
 		flags := stored &^ (unitDynFlagTapped | unitDynFlagTappedByPlayer)
 		if tapped {
@@ -1713,6 +1723,69 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 		if flags&unitDynFlagLootable != 0 && !s.creatureLootSparkleVisible(mapID, instanceID, guid, viewerGUID, viewerGroupID, pendingBind) {
 			flags &^= unitDynFlagLootable
 		}
+		unitFlags, hasUnitFlags := fields[unitFieldFlags]
+		if hasUnitFlags {
+			unitFlags = s.unitFlagsForViewer(viewerGUID, unitFlags)
+		}
+		key := creatureFlagsVariant{dynamic: flags, unit: unitFlags, hasUnit: hasUnitFlags}
+		if variant, ok := variants[key]; ok {
+			return variant
+		}
+		variantFields := fields
+		if flags != stored || (hasUnitFlags && unitFlags != fields[unitFieldFlags]) {
+			variantFields = make(map[int]uint32, len(fields))
+			for index, value := range fields {
+				variantFields[index] = value
+			}
+			variantFields[unitFieldDynamicFlags] = flags
+			if hasUnitFlags {
+				variantFields[unitFieldFlags] = unitFlags
+			}
+		}
+		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
+		if err != nil {
+			packet = nil
+		}
+		variants[key] = packet
+		return packet
+	}, mapID, instanceID, guid, gated, cx, cy, cz, phase)
+}
+
+// creatureFlagsVariant keys the per-viewer values-update variants by the
+// two viewer-dependent fields: the rebuilt dynamic flags and the
+// GM-stripped unit flags (hasUnit distinguishes an absent
+// UNIT_FIELD_FLAGS from a present zero).
+type creatureFlagsVariant struct {
+	dynamic uint32
+	unit    uint32
+	hasUnit bool
+}
+
+// unitFlagsForViewer applies the UNIT_FIELD_FLAGS arm of
+// Unit::BuildValuesUpdate (Unit.cpp:13874-13880): Gamemasters should
+// always be able to select units, so UNIT_FLAG_NOT_SELECTABLE is
+// stripped for GM viewers.
+func (s *Server) unitFlagsForViewer(viewerGUID uint64, stored uint32) uint32 {
+	if sessionIsGameMaster(s.findSessionByGUID(viewerGUID)) {
+		return stored &^ unitFlagNotSelectable
+	}
+	return stored
+}
+
+// fanOutCreatureUnitFlagsUpdate mirrors the UNIT_FIELD_FLAGS arm of
+// Unit::BuildValuesUpdate (Unit.cpp:13874-13880) for values updates
+// carrying no dynamic flags: the UNIT_FLAG_NOT_SELECTABLE bit is
+// stripped for GM viewers. One block is built per distinct value.
+func (s *Server) fanOutCreatureUnitFlagsUpdate(mapID, instanceID uint32, guid uint64, fields map[int]uint32, stored uint32) {
+	var gated bool
+	var cx, cy, cz float32
+	var phase uint32
+	if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+		gated, cx, cy, cz, phase = true, motion.X, motion.Y, motion.Z, motion.PhaseMask
+	}
+	variants := make(map[uint32]*protocol.Packet, 2)
+	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, _ uint64, _ bool) *protocol.Packet {
+		flags := s.unitFlagsForViewer(viewerGUID, stored)
 		if variant, ok := variants[flags]; ok {
 			return variant
 		}
@@ -1722,7 +1795,7 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 			for index, value := range fields {
 				variantFields[index] = value
 			}
-			variantFields[unitFieldDynamicFlags] = flags
+			variantFields[unitFieldFlags] = flags
 		}
 		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
 		if err != nil {
