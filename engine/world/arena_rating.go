@@ -328,6 +328,39 @@ func (s *Server) broadcastArenaTeamStats(teamID, rating uint32) {
 	}
 }
 
+// modifyArenaPoints mirrors Player::ModifyArenaPoints (Player.cpp:7085-7097):
+// the total floors at 0 and caps at CONFIG_MAX_ARENA_POINTS via
+// SetArenaPoints (Player.cpp:7060-7064), which also grants the arena-points
+// known currency when the capped value is nonzero. Persistence is immediate
+// (characters UPDATE + values-update broadcast), the SetCoinage/.modify
+// precedent — C++ persists via the player save or the caller's transaction
+// instead, so a crash between the call and the next save loses nothing here
+// that C++ would have kept.
+func (s *session) modifyArenaPoints(ctx context.Context, delta int32) {
+	if s == nil || s.player == nil {
+		return
+	}
+	newValue := int64(s.player.ArenaPoints) + int64(delta)
+	if newValue < 0 {
+		newValue = 0
+	}
+	maxPoints := int64(ArenaPointsCap)
+	if s.server != nil && s.server.Config.MaxArenaPoints > 0 {
+		maxPoints = int64(s.server.Config.MaxArenaPoints)
+	}
+	if newValue > maxPoints {
+		newValue = maxPoints
+	}
+	s.player.ArenaPoints = uint32(newValue)
+	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET arenaPoints = ? WHERE guid = ?", newValue, s.playerGUID)
+	}
+	if s.player.ArenaPoints != 0 {
+		s.addKnownCurrency(s.player, itemArenaPointsID)
+	}
+	s.sendPlayerUpdate()
+}
+
 // FlushWeeklyArenaPoints calculates and distributes weekly Arena Points to all eligible players.
 // Mirrors TrinityCore ArenaTeam::FinishWeek (ArenaTeam.cpp:320-380).
 func (s *Server) FlushWeeklyArenaPoints(ctx context.Context) (totalGranted uint32, err error) {

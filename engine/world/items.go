@@ -2215,12 +2215,14 @@ func (s *session) handleItemRefund(ctx context.Context, payload []byte) bool {
 	s.modifyPlayerMoney(ctx, int32(uint32(paidMoney)))
 	s.questMoneyChanged(ctx)
 	s.player.TotalHonorPoints += extendedCost.HonorPoints
-	s.player.ArenaPoints += extendedCost.ArenaPoints
+	// Player::RefundItem (Player.cpp:26682): the refunded arena points
+	// come back through ModifyArenaPoints, capped at MaxArenaPoints.
+	// The nonzero guard is C++'s: a zero-cost refund stays silent.
+	if extendedCost.ArenaPoints != 0 {
+		s.modifyArenaPoints(ctx, int32(extendedCost.ArenaPoints))
+	}
 	if s.player.TotalHonorPoints > 0 {
 		s.addKnownCurrency(s.player, itemHonorPointsID)
-	}
-	if s.player.ArenaPoints > 0 {
-		s.addKnownCurrency(s.player, itemArenaPointsID)
 	}
 	if cdb := s.server.CharactersStore.DB; cdb != nil {
 		_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ?, arenaPoints = ?, totalHonorPoints = ? WHERE guid = ?", s.player.Money, s.player.ArenaPoints, s.player.TotalHonorPoints, s.playerGUID)

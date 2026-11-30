@@ -501,15 +501,7 @@ func (s *session) handleModifyArena(ctx context.Context, args []string) bool {
 		return true
 	}
 	amount := int32(cAtoi(args[0]))
-	newValue := int64(target.player.ArenaPoints) + int64(amount)
-	if newValue < 0 {
-		newValue = 0
-	}
-	target.player.ArenaPoints = uint32(newValue) // Player::ModifyArenaPoints
-	if chars := s.server.CharactersStore; chars != nil && chars.DB != nil {
-		_, _ = chars.DB.ExecContext(ctx, "UPDATE characters SET arenaPoints = ? WHERE guid = ?", target.player.ArenaPoints, target.playerGUIDOf(target))
-	}
-	target.sendPlayerUpdate()
+	target.modifyArenaPoints(ctx, amount) // Player::ModifyArenaPoints (Player.cpp:7085)
 	// LANG_COMMAND_MODIFY_ARENA 306.
 	s.sendSysMessage(fmt.Sprintf("%s's arena points are now %d.", target.player.Name, target.player.ArenaPoints))
 	return true

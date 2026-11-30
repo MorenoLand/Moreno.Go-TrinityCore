@@ -5011,15 +5011,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			return nil, err
 		}
-		value := int64(state.ArenaPoints) + delta
-		if value < 0 {
-			value = 0
-		}
-		setArenaPoints(uint32(value))
-		if chars := s.server.CharactersStore; chars != nil && chars.DB != nil {
-			_, _ = chars.DB.ExecContext(ctx, "UPDATE characters SET arenaPoints = ? WHERE guid = ?", state.ArenaPoints, state.GUID)
-		}
-		s.sendPlayerUpdate()
+		s.modifyArenaPoints(ctx, int32(delta))
 		return []any{}, nil
 	}
 	// Player:GetLifetimeKills/AddLifetimeKills (PlayerMethods.h:1491-1496,

@@ -2862,6 +2862,60 @@ func bgSlotIsRandom(sess *session, mapID uint32) bool {
 	return false
 }
 
+// BattlegroundMgr::BGTypeToWeekendHolidayId (BattlegroundMgr.cpp:936-949):
+// the Call to Arms holiday each battleground's weekend runs on
+// (HolidayIds, SharedDefines.h:2782-2801).
+const (
+	holidayCallToArmsAV uint32 = 283
+	holidayCallToArmsWS uint32 = 284
+	holidayCallToArmsAB uint32 = 285
+	holidayCallToArmsEY uint32 = 353
+	holidayCallToArmsSA uint32 = 400
+	holidayCallToArmsIC uint32 = 420
+)
+
+// bgAwardArenaPointsMinLevel mirrors BG_AWARD_ARENA_POINTS_MIN_LEVEL
+// (Battleground.h:232): CanAwardArenaPoints is m_LevelMin >= 71.
+const bgAwardArenaPointsMinLevel uint8 = 71
+
+func bgWeekendHolidayID(bgTypeID uint32) int64 {
+	switch bgTypeID {
+	case 1:
+		return int64(holidayCallToArmsAV)
+	case 2:
+		return int64(holidayCallToArmsWS)
+	case 3:
+		return int64(holidayCallToArmsAB)
+	case 7:
+		return int64(holidayCallToArmsEY)
+	case 9:
+		return int64(holidayCallToArmsSA)
+	case 30:
+		return int64(holidayCallToArmsIC)
+	default:
+		return 0
+	}
+}
+
+// isBGWeekend mirrors BattlegroundMgr::IsBGWeekend (BattlegroundMgr.cpp:963-965):
+// IsHolidayActive(BGTypeToWeekendHolidayId(bgTypeId)) — true when any
+// currently active game event carries the battleground's Call to Arms
+// holiday (GameEventMgr.cpp:1847). HOLIDAY_NONE (0) is never active; the
+// active-holiday set comes from the cached game-event reader
+// (cachedActiveGameHolidays), the same source the item/LFG/Lua holiday
+// gates use.
+func (s *Server) isBGWeekend(ctx context.Context, bgTypeID uint32) bool {
+	if s == nil {
+		return false
+	}
+	holiday := bgWeekendHolidayID(bgTypeID)
+	if holiday == 0 {
+		return false
+	}
+	_, ok := s.cachedActiveGameHolidays(ctx)[holiday]
+	return ok
+}
+
 // endBattlegroundPlayers ports the shared per-player arms of
 // Battleground::EndBattleground (Battleground.cpp:724-802) for one roster:
 // the spirit-of-redemption strip (:733-734, the linked MOD_SHAPESHIFT
@@ -2915,15 +2969,17 @@ func (s *Server) endBattlegroundPlayers(roster []*session, logData []byte, statu
 // the stored bonus honor excludes the end honor, as in C++
 // (BuildPvPLogDataPacket at :720, the player insert at :751-766, the
 // honor arms at :768-789). The base honor arms are gated on the
-// instance being random: IsRandom() || BattlegroundMgr::IsBGWeekend
-// (Battleground.cpp:768-789); Go has no BG-weekend model (established
-// convention), so the random half is the whole gate, read per session
-// from its entered slot. Winner kills follow GetRandomWinner
-// (CONFIG_BG_REWARD_WINNER_HONOR_FIRST/LAST, loser FIRST/LAST), and a
-// winner who had not won a random BG yet takes the
+// instance being random or a BG weekend: IsRandom() ||
+// BattlegroundMgr::IsBGWeekend (Battleground.cpp:768-789); the random
+// half is read per session from its entered slot, the weekend half from
+// the active Call to Arms holiday (isBGWeekend). Winner kills follow
+// GetRandomWinner (CONFIG_BG_REWARD_WINNER_HONOR_FIRST/LAST, loser
+// FIRST/LAST), and a winner who had not won a random BG yet takes the
 // SetRandomWinner(true) flag plus its character_battleground_random row
-// (Player.cpp:26705). The arena-points leg (ModifyArenaPoints,
-// :778-779) has no Go twin and stays open. The WIN_BG / COMPLETE
+// (Player.cpp:26705) — C++ sets it for weekend winners too, inside the
+// same gate. The winner arena-points leg (ModifyArenaPoints, :778-779)
+// runs inside the gate when CanAwardArenaPoints (m_LevelMin >= 71).
+// The WIN_BG / COMPLETE
 // criteria arms (:784, :802) already ran in creditBattlegroundWin, which
 // also recorded the battleground statistics row whose id the per-player
 // rows share. End arms call this after their subclass honor (WS/AV/SA
@@ -2944,8 +3000,13 @@ func (s *Server) endBattlegroundRoster(mapID, bgTypeID uint32, bgStatsID uint64,
 	logData := s.buildNonArenaPvPLogDataPacket(mapID, instanceID, bgTypeID)
 	s.recordBattlegroundPlayerStats(mapID, instanceID, bgTypeID, bgStatsID, winnerTeam, roster)
 	cfg := &s.Config
+	// The weekend half is per-battleground, not per-session, so it is
+	// read once here; the random half stays per-session (bgSlotIsRandom).
+	weekend := s.isBGWeekend(context.Background(), bgTypeID)
+	minLevel, _ := bgTemplateLevels(s, bgTypeID)
+	canAwardArenaPoints := minLevel >= bgAwardArenaPointsMinLevel
 	for _, sess := range roster {
-		if sess == nil || sess.player == nil || !bgSlotIsRandom(sess, mapID) {
+		if sess == nil || sess.player == nil || (!bgSlotIsRandom(sess, mapID) && !weekend) {
 			continue
 		}
 		maxLevel := uint32(min(bgMaxLevelForMap(s, mapID), 80))
@@ -2956,6 +3017,16 @@ func (s *Server) endBattlegroundRoster(mapID, bgTypeID uint32, bgStatsID uint64,
 			}
 			if honor := uint32(math.Ceil(float64(maxLevel) * 1.55 * float64(kills))); honor != 0 {
 				sess.rewardHonorPoints(context.Background(), honor)
+			}
+			// Battleground::EndBattleground (Battleground.cpp:778-779):
+			// the winner's arena points ride the same random/weekend
+			// gate, FIRST/LAST by GetRandomWinner like the honor kills.
+			if canAwardArenaPoints {
+				winnerArena := cfg.BGRewardWinnerArenaFirst
+				if sess.randomBGWinner {
+					winnerArena = cfg.BGRewardWinnerArenaLast
+				}
+				sess.modifyArenaPoints(context.Background(), int32(winnerArena))
 			}
 			if !sess.randomBGWinner {
 				s.setRandomBGWinner(sess)

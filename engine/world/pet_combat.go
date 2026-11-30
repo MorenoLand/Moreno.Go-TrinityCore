@@ -8967,6 +8967,21 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		return false
 	}
 	targetKey := creatureAuraKeyForTarget(target)
+	// AuraEffect::HandleAuraModScale (SpellAuraEffects.cpp:2139): a
+	// MOD_SCALE/MOD_SCALE_2 application or amount refresh recomputes
+	// the target's object scale (Unit::RecalculateObjectScale,
+	// Unit.cpp:10593-10598). The remove path (spells.go) already
+	// recalculates; the add path never did (strip-95 U14 residual).
+	// Called only after auraMu is released: the recalc takes motionMu
+	// briefly, then auraMu for the live aura sum.
+	recalculateScale := func() {
+		if effect.Aura != spellAuraModScale && effect.Aura != spellAuraModScale2 {
+			return
+		}
+		if motion := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); motion != nil {
+			s.server.recalculateCreatureObjectScale(motion)
+		}
+	}
 	// Aura::_casterInfo.ApplyResilience (SpellAuras.cpp:450): captured at
 	// aura creation from the live caster's Unit::CanApplyResilience.
 	// Computed before auraMu is taken.
@@ -9032,6 +9047,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			s.server.recomputePetAttackPowerOnAuraChange(targetKey, spell.ID)
 			s.server.recomputePetDamageFieldsOnAuraChange(targetKey, spell.ID)
 			s.server.recomputeCreatureArmorOnAuraChange(targetKey, spell.ID)
+			recalculateScale()
 			return true
 		}
 		maxStack := int32(spell.StackAmount)
@@ -9084,6 +9100,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		packet := protocol.BuildAuraUpdateWithStackEffect(targetGUID, caster.GUID, slot, spell.ID, false, positive, wireMax, wireDuration, previous.StoredCasterLevel, stackCount, previous.EffectMask)
 		_ = s.write(uint16(protocol.OpcodeSMSG_AURA_UPDATE), packet, true)
 		s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_AURA_UPDATE), packet)
+		recalculateScale()
 		return true
 	}
 	// Same-spell replacement (Unit::_TryStackingOrRefreshingExistingAura,
@@ -9224,6 +9241,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 	if durationMs > 0 && durationMs < 18000000 {
 		aura.Timer = time.AfterFunc(time.Duration(durationMs)*time.Millisecond, func() { s.expireCreatureAura(targetKey, spell.ID, slot) })
 	}
+	recalculateScale()
 	return true
 }
 

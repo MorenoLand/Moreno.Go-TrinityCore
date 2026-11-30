@@ -11027,6 +11027,11 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		survivors = append(survivors, wholeAuraSurvivor{index: i, eff: eff, amount: int32(uint32(bp))})
 	}
 	preScanned := false
+	// AuraEffect::HandleAuraModScale (SpellAuraEffects.cpp:2139) fires on
+	// every MOD_SCALE/MOD_SCALE_2 application and amount change: a scale
+	// aura landing or refreshing on this target recomputes the object
+	// scale once, after the per-effect loop settles all amounts.
+	scaleChanged := false
 	for _, i := range orderedEffects {
 		eff := spell.Effects[i]
 		if eff.Aura == 0 {
@@ -11095,6 +11100,9 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			}
 			if _, ok := castMerged[targetGUID]; ok {
 				refreshLaterAuraEffectBasepoints(existing, spell, eff, amount)
+				if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {
+					scaleChanged = true
+				}
 				// Later effects of the same cast only refresh amounts, so
 				// the record's mask must gain this effect's bit or
 				// per-effect folds miss it.
@@ -11118,6 +11126,9 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			existing.StackCount = stackCount
 			existing.RemainingCharges = maxCharges
 			refreshAuraEffectBasepoints(existing, spell, eff, amount)
+			if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {
+				scaleChanged = true
+			}
 			// A re-cast's first effect refreshes the old record instead of
 			// replacing it, so the old mask must gain this cast's bit.
 			existing.EffectMask |= spellEffectMask(spell, eff)
@@ -11308,6 +11319,9 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			RemainingCharges:   maxCharges,
 		}
 		s.activeCreatureAuras[targetKey][spell.ID] = aura
+		if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {
+			scaleChanged = true
+		}
 		// Spell::DoSpellEffectHit (Spell.cpp:2842): only the first aura
 		// effect per (cast, target) runs the merge — later effects only
 		// AddStaticApplication. Without this the next effect of this
@@ -11462,6 +11476,13 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		// fires once, on its first effect.
 		auraRef := &luaAuraRef{server: s, spellID: spell.ID, creatureKey: targetKey, mapID: targetKey.Map, instanceID: targetKey.InstanceID}
 		s.fireAuraApply(ctx, spell.ID, auraRef.luaAuraObject(), s.luaUnitObjectForGUID(targetKey.Map, targetKey.InstanceID, targetGUID))
+	}
+	// The remove path recalculates on a MOD_SCALE/MOD_SCALE_2 drop
+	// (spells.go); the add path above never did (strip-95 U14
+	// residual). Lock-safe: no auraMu/motionMu is held past the loop,
+	// and recalculateCreatureObjectScale takes each briefly in turn.
+	if scaleChanged {
+		s.recalculateCreatureObjectScale(target)
 	}
 }
 
