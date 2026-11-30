@@ -617,7 +617,9 @@ func creatureStartCastFlags(spell wotlk.Spell, schoolMask, mechanicMask uint32) 
 // for temp summons and pets with no creature row (C++ InitEntry
 // LoadEquipment, Creature.cpp:494-496). The result is cached on the
 // motion; scripted SetEquipmentSlots writes win over the DB row once
-// stored. A creature with no equipment row caches zeros.
+// stored. A creature with no equipment row caches zeros. An
+// equipment_id of 0 clears the slots (LoadEquipment(0),
+// Creature.cpp:1798-1807) — the JOIN only fires for nonzero ids.
 func (s *Server) creatureVirtualItems(ctx context.Context, m *creatureMotion) [3]uint32 {
 	if m == nil {
 		return [3]uint32{}
@@ -629,7 +631,7 @@ func (s *Server) creatureVirtualItems(ctx context.Context, m *creatureMotion) [3
 	if s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 		dbGUID := uint32(m.GUID & 0x00FFFFFF)
 		var i1, i2, i3 int64
-		err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(eq.ItemID1, 0), COALESCE(eq.ItemID2, 0), COALESCE(eq.ItemID3, 0) FROM creature c LEFT JOIN creature_equip_template eq ON eq.CreatureID = c.id AND eq.ID = COALESCE(NULLIF(c.equipment_id, 0), 1) WHERE c.guid = ?`, dbGUID).Scan(&i1, &i2, &i3)
+		err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(eq.ItemID1, 0), COALESCE(eq.ItemID2, 0), COALESCE(eq.ItemID3, 0) FROM creature c LEFT JOIN creature_equip_template eq ON eq.CreatureID = c.id AND c.equipment_id != 0 AND eq.ID = c.equipment_id WHERE c.guid = ?`, dbGUID).Scan(&i1, &i2, &i3)
 		if err != nil {
 			var e1, e2, e3 sql.NullInt64
 			_ = s.WorldStore.DB.QueryRowContext(ctx, `SELECT ItemID1, ItemID2, ItemID3 FROM creature_equip_template WHERE CreatureID = ? AND ID = COALESCE((SELECT NULLIF(equipment_id, 0) FROM creature_template WHERE entry = ?), 1)`, m.Entry, m.Entry).Scan(&e1, &e2, &e3)
@@ -11579,6 +11581,15 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 				}
 			}
 		}
+		// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
+		// SpellDamageBonusDone (Unit.cpp:6617): a non-pet creature
+		// caster's direct spell damage scales by GetSpellDamageMod(rank).
+		// 1.0 under default rates; the leech base scales with it so the
+		// leech share (leechHealBasis) stays exact.
+		if rankMod := s.creatureSpellDamageRankMod(m, spell); rankMod != 1 {
+			targetBase = uint32(float64(targetBase) * rankMod)
+			targetLeechBase = uint32(float64(targetLeechBase) * rankMod)
+		}
 		damage := targetBase
 		if rewritten, ok := s.spellScriptOnHitDamage(spell, uint32(maxUint32(m.Level, 1)), m.X, m.Y, vs.player.X, vs.player.Y, vs.player.Health, vs.player.MaxHealth, m.MaxHealth, damage, m.GUID, guid, m.Map, m.InstanceID, false, casterAP); ok {
 			damage = rewritten
@@ -11872,6 +11883,15 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 					targetBase, targetLeechBase = d, ld
 				}
 			}
+		}
+		// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
+		// SpellDamageBonusDone (Unit.cpp:6617): a non-pet creature
+		// caster's direct spell damage scales by GetSpellDamageMod(rank).
+		// 1.0 under default rates; the leech base scales with it so the
+		// leech share (leechHealBasis) stays exact.
+		if rankMod := s.creatureSpellDamageRankMod(m, spell); rankMod != 1 {
+			targetBase = uint32(float64(targetBase) * rankMod)
+			targetLeechBase = uint32(float64(targetLeechBase) * rankMod)
 		}
 		damage := targetBase
 		if rewritten, ok := s.spellScriptOnHitDamage(spell, uint32(attackerLevel), m.X, m.Y, victim.X, victim.Y, victimHealth, victim.MaxHealth, m.MaxHealth, damage, m.GUID, guid, m.Map, m.InstanceID, false, casterAP); ok {

@@ -5732,17 +5732,34 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	}
 	// SelectVictim is Creature::SelectVictim (Creature.cpp:1194-1258): the
 	// threat-list current victim when the creature can have a threat list,
-	// else nil (the pet getAttackerForHelper leg has no Go twin). The
-	// _IsTargetAcceptable/CanCreatureAttack re-checks are NOT replicated:
-	// the victim must resolve on the caller's map/instance and be alive
-	// (the DIED arm); the vehicle, permanent-invisibility evade, and
-	// SetInFront arms stay out, and a failed gate reads nil without
-	// entering evade mode, since a Lua read must not evade the creature.
+	// else the pet getAttackerForHelper leg (petSelectNextTarget) for a
+	// threat-less pet/summon. The _IsTargetAcceptable/CanCreatureAttack
+	// re-checks are NOT replicated: the victim must resolve on the
+	// caller's map/instance and be alive (the DIED arm); the vehicle,
+	// permanent-invisibility evade, and SetInFront arms stay out, and a
+	// failed gate reads nil without entering evade mode, since a Lua read
+	// must not evade the creature.
 	methods["SelectVictim"] = func(_ context.Context, _ []any) ([]any, error) {
-		if motion == nil || motion.ThreatMgr == nil || !motionCanHaveThreatList(motion) {
+		if motion == nil {
 			return []any{nil}, nil
 		}
-		victimGUID := motion.ThreatMgr.GetCurrentVictim()
+		var victimGUID uint64
+		if motionCanHaveThreatList(motion) {
+			if motion.ThreatMgr == nil {
+				return []any{nil}, nil
+			}
+			victimGUID = motion.ThreatMgr.GetCurrentVictim()
+		} else {
+			// Creature::SelectVictim (Creature.cpp:1200-1220): a
+			// threat-less pet/summon takes its attacker helper's
+			// target — own attacker, owner's attacker, owner's
+			// victim — via petSelectNextTarget (PetAI::SelectNext-
+			// Target); a passive pet reads nil (PetReactPassive).
+			s.motionMu.Lock()
+			ownerGUID := motion.OwnerGUID
+			s.motionMu.Unlock()
+			victimGUID = s.petSelectNextTarget(motion, ownerGUID)
+		}
 		if victimGUID == 0 {
 			return []any{nil}, nil
 		}
@@ -5942,9 +5959,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// Creature.h:221, withGroup defaults true): nil clears the recipient
 	// and sheds LOOTABLE|TAPPED; a player sets TapPlayerGUID plus the
 	// player's group when withGroup holds (optional second arg, default
-	// true). A non-player arg is a no-op, matching C++'s early return
-	// for non-player non-vehicle units (the vehicle charmer-owner chain
-	// is unmodeled). Backs boss_valithria_dreamwalker HealReceived.
+	// true), and sets TAPPED with a broadcast like the nil leg clears it.
+	// A pet/charmed-creature arg resolves through its charmer/owner player
+	// (GetCharmerOrOwnerPlayerOrPlayerItself); a vehicle arg's driver has
+	// no Go twin and stays a no-op. Backs boss_valithria_dreamwalker
+	// HealReceived.
 	methods["SetLootRecipient"] = func(_ context.Context, args []any) ([]any, error) {
 		withGroup := true
 		if len(args) > 1 {
@@ -5968,14 +5987,39 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		sess := s.findSessionByGUID(playerGUID)
 		if sess == nil {
-			return nil, nil
+			// Creature::SetLootRecipient (Creature.cpp:1338-1342): a pet
+			// or charmed-creature arg resolves through its charmer/owner
+			// player; a wild creature (or a vehicle, whose driver has no
+			// Go twin) resolves to nil and stays a no-op.
+			if argMotion := s.findCreatureMotion(motion.Map, motion.InstanceID, playerGUID); argMotion != nil {
+				sess = s.ownerPlayerSessionOfMotion(argMotion)
+			}
+			if sess == nil {
+				return nil, nil
+			}
+			// The recipient is the owner player, not the pet/charmed arg.
+			playerGUID = sess.playerGUID
 		}
 		s.motionMu.Lock()
 		motion.TapPlayerGUID = playerGUID
 		if withGroup {
-			motion.TapGroupID = sess.groupID
+			// Creature.cpp:1350-1352: the group is written only when the
+			// player has one — a groupless player leaves the previous
+			// group untouched.
+			if sess.groupID != 0 {
+				motion.TapGroupID = sess.groupID
+			}
+		} else {
+			// Creature.cpp:1353-1354: withGroup=false clears the group.
+			motion.TapGroupID = 0
 		}
+		// Creature.cpp:1355: the set leg flags TAPPED, broadcast like
+		// the nil leg's clear.
+		motion.DynamicFlags |= unitDynFlagTapped
+		dynFlags := motion.DynamicFlags
+		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		s.motionMu.Unlock()
+		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldDynamicFlags: dynFlags})
 		return nil, nil
 	}
 	// EmoteState is Creature::SetUInt32Value(UNIT_NPC_EMOTESTATE, state):
@@ -9064,6 +9108,13 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	motion.CreatureType = stats.CreatureType
 	motion.MoveFlight = stats.MoveFlight
 	motion.MoveRooted = stats.MoveRooted
+	// Creature::LoadTemplateRoot (Creature.cpp:1845-1848, via UpdateEntry
+	// :642): a rooted movement template roots the creature — apply-only,
+	// a non-rooted template never clears a live root. setControlledCreature
+	// stops the spline and sends the root packet for the live transform.
+	if stats.MoveRooted {
+		s.setControlledCreature(motion, true, unitStateRoot)
+	}
 	motion.CanFly = stats.CanFly
 	motion.MechanicImmuneMask = stats.MechanicImmuneMask
 	motion.MoveGround = stats.MoveGround

@@ -389,7 +389,7 @@ func (s *Server) loadTransportPassengers(ctx context.Context, transport *contine
 		FROM creature AS c JOIN creature_template AS t ON t.entry = c.id
 		LEFT JOIN creature_addon AS ca ON ca.guid = c.guid
 		LEFT JOIN creature_template_addon AS cta ON cta.entry = c.id
-		LEFT JOIN creature_equip_template AS eq ON eq.CreatureID = c.id AND eq.ID = COALESCE(NULLIF(c.equipment_id, 0), 1)
+		LEFT JOIN creature_equip_template AS eq ON eq.CreatureID = c.id AND c.equipment_id != 0 AND eq.ID = c.equipment_id
 		WHERE c.map = ? ORDER BY c.guid`, transport.TransportMapID)
 	creaturesLoaded := err == nil
 	if err == nil {
@@ -912,7 +912,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 		creaturePositions = append(creaturePositions, fmt.Sprintf("%d@%.2f,%.2f,%.2f/%.2f,%.2f,%.2f,%.2f", guid, passenger.X, passenger.Y, passenger.Z, passenger.TransportX, passenger.TransportY, passenger.TransportZ, passenger.TransportO))
 		stats := s.loadCreatureStats(ctx, passenger.Entry)
 		passenger.BoundingRadius, passenger.CombatReach, passenger.MaxHealth = stats.BoundingRadius, stats.CombatReach, stats.MaxHealth
-		passenger.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, stats.MaxHealth)
+		passenger.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, stats.MaxHealth, s.creatureRankHealthMod(stats.Rank))
 		s.applyCreatureMotionToSpawn(*observer.player, &passenger)
 		updates.AddUpdateBlock(buildCreatureUpdate(ctx, passenger, observer))
 	}
@@ -1150,7 +1150,7 @@ func (s *Server) buildAttachedTransportPassengerUpdates(ctx context.Context, sta
 		}
 		stats := s.loadCreatureStats(ctx, passenger.Entry)
 		passenger.BoundingRadius, passenger.CombatReach, passenger.MaxHealth = stats.BoundingRadius, stats.CombatReach, stats.MaxHealth
-		passenger.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, stats.MaxHealth)
+		passenger.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, stats.MaxHealth, s.creatureRankHealthMod(stats.Rank))
 		s.applyCreatureMotionToSpawn(state, &passenger)
 		updates.AddUpdateBlock(buildCreatureUpdate(ctx, passenger, observer))
 	}

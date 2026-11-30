@@ -2862,12 +2862,13 @@ func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatur
 		return now.Add(7 * 24 * time.Hour), false, true
 	}
 	if masterAt, ok := pendingAt[linkedGuid]; ok {
-		// set us to check again shortly after the linked unit (urand(5, 15)).
+		// set us to check again shortly after the linked unit
+		// (urand(5, MINUTE) = 5-60s, Creature.cpp:758-759).
 		base := now
 		if masterAt.After(now) {
 			base = masterAt
 		}
-		return base.Add(time.Duration(5+rand.Intn(11)) * time.Second), false, true
+		return base.Add(time.Duration(5+rand.Intn(56)) * time.Second), false, true
 	}
 	// No pending master record: C++ GetCreatureRespawnTime is 0 when the master
 	// is alive (proceed), and max when the master is a never-respawning dungeon

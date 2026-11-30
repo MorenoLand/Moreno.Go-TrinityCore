@@ -105,11 +105,22 @@ type creatureSpawn struct {
 	PhaseMask              uint32 // live phase for the create fan-out gate (Object.cpp:1659-1662): DB c.phaseMask for respawns, summoner phase for summons/totems/pets; 0 = unset, read as PHASEMASK_NORMAL (1) by the helper
 }
 
-func creatureSpawnHealth(regenerate bool, current, maximum uint32) uint32 {
+// creatureSpawnHealth mirrors Creature::SetSpawnHealth (Creature.cpp:1819-1843):
+// a regenerating creature spawns at max health; otherwise the DB curhealth is
+// scaled by the rank HP mod (Creature::_GetHealthMod) and clamped to at least 1
+// when nonzero. healthMod is the rank-selected rate (1.0 at defaults).
+func creatureSpawnHealth(regenerate bool, current, maximum uint32, healthMod float64) uint32 {
 	if regenerate {
 		return maximum
 	}
-	return current
+	if current == 0 {
+		return 0
+	}
+	scaled := uint32(float64(current) * healthMod)
+	if scaled < 1 {
+		return 1
+	}
+	return scaled
 }
 
 // applyGameEventModelEquip applies one game_event_model_equip override
@@ -203,7 +214,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 		JOIN creature_template AS t ON t.entry = c.id
 		LEFT JOIN creature_addon AS ca ON ca.guid = c.guid
 		LEFT JOIN creature_template_addon AS cta ON cta.entry = c.id
-		LEFT JOIN creature_equip_template AS eq ON eq.CreatureID = c.id AND eq.ID = COALESCE(NULLIF(c.equipment_id, 0), 1)
+		LEFT JOIN creature_equip_template AS eq ON eq.CreatureID = c.id AND c.equipment_id != 0 AND eq.ID = c.equipment_id
 		LEFT JOIN game_event_creature AS gec ON gec.guid = c.guid
 		WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?
 		AND (` + phaseClause + `)
@@ -275,7 +286,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 		for index := range spawns {
 			stats := s.loadCreatureStats(ctx, spawns[index].Entry)
 			spawns[index].BoundingRadius, spawns[index].CombatReach, spawns[index].MaxHealth = stats.BoundingRadius, stats.CombatReach, stats.MaxHealth
-			spawns[index].Health = creatureSpawnHealth(spawns[index].RegenerateHealth, spawns[index].Health, stats.MaxHealth)
+			spawns[index].Health = creatureSpawnHealth(spawns[index].RegenerateHealth, spawns[index].Health, stats.MaxHealth, s.creatureRankHealthMod(stats.Rank))
 			s.applyCreatureMotionToSpawn(state, &spawns[index])
 			if s.creatureCorpseRemoved(spawns[index].GUID, state.Map, state.InstanceID) {
 				count--
@@ -344,7 +355,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 	for index := range spawns {
 		stats := s.loadCreatureStats(ctx, spawns[index].Entry)
 		spawns[index].BoundingRadius, spawns[index].CombatReach, spawns[index].MaxHealth = stats.BoundingRadius, stats.CombatReach, stats.MaxHealth
-		spawns[index].Health = creatureSpawnHealth(spawns[index].RegenerateHealth, spawns[index].Health, stats.MaxHealth)
+		spawns[index].Health = creatureSpawnHealth(spawns[index].RegenerateHealth, spawns[index].Health, stats.MaxHealth, s.creatureRankHealthMod(stats.Rank))
 		s.applyCreatureMotionToSpawn(state, &spawns[index])
 		if s.creatureCorpseRemoved(spawns[index].GUID, state.Map, state.InstanceID) {
 			count--

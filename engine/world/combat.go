@@ -3201,6 +3201,108 @@ type creatureStats struct {
 	RegenHealth bool
 }
 
+// creatureRankHealthMod mirrors Creature::_GetHealthMod (Creature.cpp:1558-1577):
+// the rank-selected Rate.Creature.*.HP value (World.cpp:570-574, defaults 1.0).
+// Rank order is CreatureEliteType (SharedDefines.h): Normal 0, Elite 1,
+// RAREELITE 2, WORLDBOSS 3, RARE 4; an unknown rank falls through to the elite
+// rate, matching the C++ default arm. A non-positive configured rate reads as
+// 1.0 (C++ GetFloatDefault supplies 1.0 for an unset key; a zero Config must
+// not zero every creature's health).
+func (s *Server) creatureRankHealthMod(rank uint32) float64 {
+	rate := float64(1)
+	if s != nil {
+		switch rank {
+		case 0:
+			rate = s.Config.RateCreatureNormalHP
+		case 1:
+			rate = s.Config.RateCreatureEliteHP
+		case 2:
+			rate = s.Config.RateCreatureRareEliteHP
+		case 3:
+			rate = s.Config.RateCreatureWorldBossHP
+		case 4:
+			rate = s.Config.RateCreatureRareHP
+		default:
+			rate = s.Config.RateCreatureEliteHP
+		}
+	}
+	if rate <= 0 {
+		return 1
+	}
+	return rate
+}
+
+// creatureRankDamageMod mirrors Creature::_GetDamageMod (Creature.cpp:1583-1601):
+// the rank-selected Rate.Creature.*.Damage value (World.cpp:565-569, defaults 1.0).
+func (s *Server) creatureRankDamageMod(rank uint32) float64 {
+	rate := float64(1)
+	if s != nil {
+		switch rank {
+		case 0:
+			rate = s.Config.RateCreatureNormalDamage
+		case 1:
+			rate = s.Config.RateCreatureEliteDamage
+		case 2:
+			rate = s.Config.RateCreatureRareEliteDamage
+		case 3:
+			rate = s.Config.RateCreatureWorldBossDamage
+		case 4:
+			rate = s.Config.RateCreatureRareDamage
+		default:
+			rate = s.Config.RateCreatureEliteDamage
+		}
+	}
+	if rate <= 0 {
+		return 1
+	}
+	return rate
+}
+
+// creatureRankSpellDamageMod mirrors Creature::GetSpellDamageMod (Creature.cpp:1602-1620):
+// the rank-selected Rate.Creature.*.SpellDamage value (World.cpp:575-579, defaults 1.0).
+func (s *Server) creatureRankSpellDamageMod(rank uint32) float64 {
+	rate := float64(1)
+	if s != nil {
+		switch rank {
+		case 0:
+			rate = s.Config.RateCreatureNormalSpellDamage
+		case 1:
+			rate = s.Config.RateCreatureEliteSpellDamage
+		case 2:
+			rate = s.Config.RateCreatureRareEliteSpellDamage
+		case 3:
+			rate = s.Config.RateCreatureWorldBossSpellDamage
+		case 4:
+			rate = s.Config.RateCreatureRareSpellDamage
+		default:
+			rate = s.Config.RateCreatureEliteSpellDamage
+		}
+	}
+	if rate <= 0 {
+		return 1
+	}
+	return rate
+}
+
+// creatureSpellDamageRankMod is the rank arm of Unit::SpellDamagePctDone
+// (Unit.cpp:6766) for a non-pet creature caster, reached via
+// SpellDamageBonusDone (Unit.cpp:6617): DoneTotalMod *= GetSpellDamageMod(rank).
+// It returns 1.0 for pets (IsPet() excluded, Unit.cpp:6765-6766; the pet path
+// is petDamagePctDone), totems (the C++ arm recurses to the owner, whose
+// player-side pct-done has no rank leg), and spells with
+// SPELL_ATTR3_NO_DONE_BONUS / SPELL_ATTR6_LIMIT_PCT_DAMAGE_MODS (Unit.cpp:6744-6750).
+// The rest of the pct-done pipeline (school/versus/class-script auras) stays
+// unmodeled on the creature-caster path; this is the independent rank factor only.
+func (s *Server) creatureSpellDamageRankMod(m *creatureMotion, spell wotlk.Spell) float64 {
+	if s == nil || m == nil || motionIsPet(m) || m.IsTotem {
+		return 1
+	}
+	if spell.AttributesEx3&spellAttr3NoDoneBonus != 0 || spell.AttributesEx6&spellAttr6LimitPctDamageMods != 0 {
+		return 1
+	}
+	return s.creatureRankSpellDamageMod(m.Rank)
+}
+
 func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureStats {
 	if s == nil {
 		return creatureStats{
@@ -3332,6 +3434,10 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 	if damageMod <= 0 {
 		damageMod = 1.0
 	}
+	// ObjectMgr::LoadCreatureTemplate (ObjectMgr.cpp:1200): the template
+	// ModDamage carries the rank fold (Creature::_GetDamageMod,
+	// Creature.cpp:1583-1601) from load; 1.0 under default rates.
+	damageMod *= s.creatureRankDamageMod(uint32(rank))
 
 	stats.Level = uint32(maxlevel)
 	stats.UnitClass = uint32(unitClass)
@@ -3390,6 +3496,10 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 		}
 		if selectedHP > 0 {
 			hp := uint32(math.Ceil(float64(selectedHP) * healthMod))
+			// Creature::UpdateLevelDependantStats (Creature.cpp:1506-1511):
+			// health = uint32(basehp * _GetHealthMod(rank)) — the ceiled
+			// value times the rank rate, truncated to uint32.
+			hp = uint32(float64(hp) * s.creatureRankHealthMod(uint32(rank)))
 			if hp > 0 {
 				stats.Health = hp
 				stats.MaxHealth = hp
@@ -3409,7 +3519,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 			// instead); the AP multiplier for creatures is GetAttackTime /
 			// 1000 with no 0.25 floor (the floor is Player-only,
 			// StatSystem.cpp:549). dmgMultiplier = ModDamage (the rank fold
-			// at ObjectMgr.cpp:1200 is 1.0 under default rates); basePct /
+			// at ObjectMgr.cpp:1200 rides damageMod, applied above); basePct /
 			// totalValue / totalPct are 1 / 0 / 1 without auras — the live
 			// aura arms ride the swing path, and a live AP-aura change would
 			// re-run UpdateDamagePhysical in C++ (unbridged here; the

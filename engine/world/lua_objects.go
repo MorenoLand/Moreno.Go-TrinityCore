@@ -3926,13 +3926,26 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return []any{creatureAggroRange(motion, targetLevel, ownDetect, targetDetected)}, nil
 	}
 	// SelectVictim is Creature::SelectVictim (Creature.cpp:1194-1258),
-	// the session-creature twin of the handler binding.
+	// the session-creature twin of the handler binding: threat-list
+	// victim, else the pet getAttackerForHelper leg (petSelectNextTarget)
+	// for a threat-less pet/summon.
 	methods["SelectVictim"] = func(ctx context.Context, _ []any) ([]any, error) {
 		motion := luaTapMotion()
-		if motion == nil || motion.ThreatMgr == nil || !motionCanHaveThreatList(motion) {
+		if motion == nil {
 			return []any{nil}, nil
 		}
-		victimGUID := motion.ThreatMgr.GetCurrentVictim()
+		var victimGUID uint64
+		if motionCanHaveThreatList(motion) {
+			if motion.ThreatMgr == nil {
+				return []any{nil}, nil
+			}
+			victimGUID = motion.ThreatMgr.GetCurrentVictim()
+		} else {
+			// Creature::SelectVictim (Creature.cpp:1200-1220): a
+			// threat-less pet/summon takes its attacker helper's
+			// target via petSelectNextTarget (PetAI::SelectNextTarget).
+			victimGUID = s.server.petSelectNextTarget(motion, motion.OwnerGUID)
+		}
 		if victimGUID == 0 {
 			return []any{nil}, nil
 		}

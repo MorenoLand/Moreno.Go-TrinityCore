@@ -3059,6 +3059,7 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			MoveRandom:         st.MoveRandom,
 			MoveFlight:         st.MoveFlight,
 			MoveRooted:         st.MoveRooted,
+			ScriptRooted:       st.MoveRooted, // Creature::LoadTemplateRoot (Creature.cpp:1845-1848): a rooted movement template roots the creature at spawn; plain field, not creatureUnitStateAdd — motionMu is held in this funnel
 			HoverHeight:        st.HoverHeight,
 			MechanicImmuneMask: st.MechanicImmuneMask,
 			// Creature::RegenerateHealth (Creature.cpp:996): the template
@@ -3159,7 +3160,7 @@ func (s *Server) relocateTransportCreatureMotions(ctx context.Context, passenger
 		motion.PathID, motion.Points, motion.NextIdx = 0, nil, 0
 		motion.MoveEnds, motion.Refreshed = time.Time{}, now
 		if isNew {
-			motion.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, motion.MaxHealth)
+			motion.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, motion.MaxHealth, s.creatureRankHealthMod(motion.Rank))
 		}
 	}
 }
@@ -3322,6 +3323,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				MoveRandom:         st.MoveRandom,
 				MoveFlight:         st.MoveFlight,
 				MoveRooted:         st.MoveRooted,
+				ScriptRooted:       st.MoveRooted, // Creature::LoadTemplateRoot (Creature.cpp:1845-1848): a rooted movement template roots the creature at materialization
 				HoverHeight:        st.HoverHeight,
 				MechanicImmuneMask: st.MechanicImmuneMask,
 				// Creature::RegenerateHealth template leg (Creature.cpp:559):
@@ -6888,6 +6890,15 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 					motion.ScriptMoveFinalOrientKnown = hasFinalOrient
 				}
 				s.motionMu.Unlock()
+				// Creature::SignalFormationMovement (Creature.cpp:362-369)
+				// via CreatureGroup::LeaderStartedMoving: a point launch
+				// pulls FLAG_IDLE_IN_FORMATION members (PointMovement-
+				// Generator::DoInitialize :78, DoUpdate relaunch :126).
+				// Home legs never signal. formationLeaderStartedMoving
+				// takes motionMu, so this runs after the unlock.
+				if moveType == movementGeneratorPoint {
+					s.formationLeaderStartedMoving(context.Background(), motion, now)
+				}
 				return true
 			}
 		}
@@ -6930,6 +6941,12 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	motion.ScriptFollowInformed = false
 	s.motionMu.Unlock()
 	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, flying, animTier, false)
+	// Creature::SignalFormationMovement (Creature.cpp:362-369): the point
+	// arm signals here too (PointMovementGenerator::DoInitialize :78);
+	// Home legs never signal.
+	if moveType == movementGeneratorPoint {
+		s.formationLeaderStartedMoving(context.Background(), motion, now)
+	}
 	return true
 }
 
@@ -15832,8 +15849,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// CreatureGroup::LeaderStartedMoving (CreatureGroups.cpp:280-295): a
 	// leader launching an idle-path leg pulls FLAG_IDLE_IN_FORMATION members
 	// into formation movement. PointMovementGenerator's two signal sites
-	// have no Go analog (no MovePoint launch); wander/waypoint cover this
-	// leg launcher.
+	// ride launchCreatureScriptSplineSpeed's point arm.
 	s.formationLeaderStartedMoving(ctx, motion, now)
 }
 

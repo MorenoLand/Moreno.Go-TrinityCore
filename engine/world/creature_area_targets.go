@@ -1861,6 +1861,16 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 			inlineSpell, inlineSpellKnown = sp, true
 		}
 	}
+	// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
+	// SpellDamageBonusDone (Unit.cpp:6617): 1.0 under default rates;
+	// totalBase scales with damage so the leech share stays exact.
+	if inlineSpellKnown {
+		if rankMod := s.creatureSpellDamageRankMod(motion, inlineSpell); rankMod != 1 {
+			damage = uint32(float64(damage) * rankMod)
+			leechBase = uint32(float64(leechBase) * rankMod)
+			totalBase = uint32(float64(totalBase) * rankMod)
+		}
+	}
 	// Spell::TargetInfo::DoDamageAndTriggers (Spell.cpp:2527-2535): the
 	// IsImmunedToDamage check is the FIRST arm of the damage block —
 	// ahead of CalculateSpellDamageTaken, so ahead of the taken, block,
@@ -2385,6 +2395,16 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 	if s.Data != nil {
 		if sp, found, err := s.Data.Spell(spellID); err == nil && found {
 			inlineSpell, inlineSpellKnown = sp, true
+		}
+	}
+	// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
+	// SpellDamageBonusDone (Unit.cpp:6617): 1.0 under default rates;
+	// totalBase scales with damage so the leech share stays exact.
+	if inlineSpellKnown {
+		if rankMod := s.creatureSpellDamageRankMod(motion, inlineSpell); rankMod != 1 {
+			damage = uint32(float64(damage) * rankMod)
+			leechBase = uint32(float64(leechBase) * rankMod)
+			totalBase = uint32(float64(totalBase) * rankMod)
 		}
 	}
 	var absorbed, resisted, blocked uint32
