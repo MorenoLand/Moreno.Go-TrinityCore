@@ -52754,11 +52754,20 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 		// same CheckCast gauntlet the Lua creature:CastSpell path runs —
 		// against the clicked unit's motion (pets resolve their own
 		// motion; a missing motion drops the row, the C++ IsInMap arm).
-		// The NPC_CLICK_CAST_ORIG_CASTER_OWNER (0x04) original-caster arm
-		// (Unit.cpp:13001,13035-13036) has no Go model —
-		// castCreatureSpellInternal carries no original-caster concept —
-		// so the dynobject/gameobject cancel cleanup keyed on it stays a
-		// documented delta.
+		// Unit::HandleSpellClick (Unit.cpp:13001): the original caster is
+		// the clicked unit's owner under NPC_CLICK_CAST_ORIG_CASTER_OWNER
+		// (0x04, SharedDefines.h:725), else the clicker; an empty owner
+		// GUID falls back to the caster at Spell::prepare
+		// (Spell.cpp:565-568). The player arm threads it through the
+		// in-cast original-caster slot below; the creature arm has no
+		// consumer for it — castCreatureSpellInternal carries no
+		// original-caster concept, and its casts fire synchronously, so
+		// the Spell::cancel dynobject/gameobject sweep keyed on it
+		// (Spell.cpp:3251-3255) has no window to reach.
+		origCasterGUID := s.playerGUID
+		if click.castFlags&0x04 != 0 && motion != nil && motion.OwnerGUID != 0 {
+			origCasterGUID = motion.OwnerGUID
+		}
 		targetUnit := targetGUID
 		if click.castFlags&0x02 != 0 { // NPC_CLICK_CAST_TARGET_CLICKER
 			targetUnit = s.playerGUID
@@ -52784,7 +52793,19 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 					Flags:    clickTargetFlags,
 					UnitGUID: targetUnit,
 				}
+				// The in-cast original-caster slot carries the
+				// Spell::prepare value (Spell.cpp:565-577) for this
+				// cast's legs — the Prayer of Mending T9 2P leg reads
+				// it (spells.go:34189) — with save/restore mirroring
+				// the nested-cast handling in
+				// castSpellDirectWithOverrides. Only a 0x04 row ever
+				// diverges from the caster.
+				prevOrigCasterGUID := s.castTriggerAuraCasterGUID
+				if origCasterGUID != s.playerGUID {
+					s.castTriggerAuraCasterGUID = origCasterGUID
+				}
 				s.finishSpellCast(ctx, 0, click.spellID, spell, targetData, targetUnit, 0, 0, nil)
+				s.castTriggerAuraCasterGUID = prevOrigCasterGUID
 			}
 		}
 	}

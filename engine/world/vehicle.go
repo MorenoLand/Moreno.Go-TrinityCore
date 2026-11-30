@@ -252,6 +252,9 @@ func (s *Server) vehicleSeatAddonForPassenger(vehicleGUID, passengerGUID uint64)
 func (v *VehicleKit) GetAvailableSeatCount() uint8 {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
+	// Vehicle::GetAvailableSeatCount (Vehicle.cpp:685-700): the
+	// !HasPendingEventForSeat conjunct is vacuously true — see the
+	// GetNextEmptySeat note; boarding is synchronous in Go.
 	count := uint8(0)
 	for _, s := range v.Seats {
 		if s.IsEmpty() && s.SeatInfo != nil && (s.SeatInfo.CanEnterOrExit() || s.SeatInfo.IsUsableByOverride()) {
@@ -276,7 +279,16 @@ func (v *VehicleKit) GetNextEmptySeat(currSeatID int8, forward bool) (int8, bool
 	// so a kit whose Vehicle.dbc row skips a SeatIDs slot (createVehicleKit
 	// `continue`s on a 0 id) never reached seats past the gap, and it
 	// never returned the start seat itself when empty and enterable.
-	// HasPendingEventForSeat has no Go model and stays unmodeled.
+	// HasPendingEventForSeat (Vehicle.cpp:947) is always false here:
+	// C++ tracks it in _pendingJoinEvents, the async VehicleJoinEvent
+	// queue AddPassenger feeds (Vehicle.cpp:442-460), but Go boards
+	// synchronously — every AddPassenger caller assigns the seat under
+	// v.mu at call time, and the debug board's JoinEvent twin
+	// (commands_debug.go) only replays the Execute legs inline. With
+	// no pending queue the !HasPendingEventForSeat conjuncts at the
+	// three C++ call sites (GetNextEmptySeat :325, AddPassenger :450,
+	// GetAvailableSeatCount :694) are vacuously true, so the IsEmpty +
+	// enterable scans already match C++ exactly.
 	keys := make([]int8, 0, len(v.Seats))
 	for id := range v.Seats {
 		keys = append(keys, id)
@@ -5652,6 +5664,25 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 		bp[effIndex] = int32(seatID) + 1
 		if spell.Effects[effIndex].DieSides != 0 {
 			bp[effIndex]++
+		}
+		// Unit::HandleSpellClick (Unit.cpp:13001,13029-13031): the seat
+		// cast's original caster is the clicked unit's owner under
+		// NPC_CLICK_CAST_ORIG_CASTER_OWNER (0x04, SharedDefines.h:725),
+		// else the clicker; an empty owner GUID falls back to the caster
+		// at Spell::prepare (Spell.cpp:565-568). It rides the pending
+		// original-caster slot into castSpellDirectWithOverrides, whose
+		// in-cast slot feeds the Prayer of Mending T9 2P leg — the only
+		// live reader. The TRIGGERED_IGNORE_CASTER_MOUNTED_OR_ON_VEHICLE
+		// wrapper C++ passes on this cast is vacuous in Go: the direct
+		// funnel skips the client CheckCast gauntlet (mounted gate
+		// spells.go:3816, vehicle gate spells.go:3166), so both gates
+		// are already bypassed.
+		origCasterGUID := s.playerGUID
+		if click.castFlags&0x04 != 0 && motion != nil && motion.OwnerGUID != 0 {
+			origCasterGUID = motion.OwnerGUID
+		}
+		if origCasterGUID != s.playerGUID {
+			s.triggeredByAuraCasterGUID = origCasterGUID
 		}
 		s.castSpellDirectWithBasePoints(ctx, click.spellID, targetGUID, bp)
 	}
