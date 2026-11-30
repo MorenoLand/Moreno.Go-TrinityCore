@@ -1974,6 +1974,7 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 	}
 	s.motionMu.Lock()
 	guid, mapID, instanceID, stored := motion.GUID, motion.Map, motion.InstanceID, motion.PhaseMask
+	x, y := motion.X, motion.Y
 	s.motionMu.Unlock()
 	if _, ok := visited[guid]; ok {
 		return
@@ -1999,6 +2000,13 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 	// the new phase drop.
 	s.propagateUnitPhaseMask(guid, mapID, instanceID, mask, visited)
 	s.removeNotOwnSingleTargetAuras(guid, mapID, instanceID, mask)
+	// Unit::SetPhaseMask's tail (Unit.cpp:12494): UpdateObjectVisibility()
+	// when update is true — the non-forced mark, drained by the next
+	// updateActiveCreatures pass. The same-mask early return above is
+	// C++'s own (Unit.cpp:12466), so an unchanged mask marks nothing.
+	// Placed ahead of the vehicle passenger leg: the passengers mark
+	// themselves through their own SetPhaseMask twins below.
+	s.updateUnitVisibility(context.Background(), mapID, instanceID, guid, x, y, false)
 	kit := s.getVehicleKit(mapID, instanceID, guid)
 	if kit == nil {
 		return
@@ -2024,8 +2032,8 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 
 // propagateUnitPhaseMask mirrors the IsInWorld controlled/summon legs of
 // Unit::SetPhaseMask (Unit.cpp:12474-12485): every unit this unit controls
-// takes the same mask through its own SetPhaseMask (update=true, whose
-// visibility tail Go has no twin for). m_Controlled is the minion set
+// takes the same mask through its own SetPhaseMask (update=true — each
+// twin marks its own UpdateObjectVisibility tail). m_Controlled is the minion set
 // (Unit::SetMinion, Unit.cpp:6052) plus the charmed set
 // (Unit::SetCharmerGUID, Unit.cpp:6240); Go reads both off the motion map
 // (OwnerGUID / CharmerGUID), plus the pet slot

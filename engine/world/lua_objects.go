@@ -1249,9 +1249,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// (Unit.cpp:13332-13346) — DisableSpline (the in-flight spline
 	// twin) + SendTeleportPacket + UpdatePosition — mirroring the
 	// handler-creature Teleport twin, re-resolved at call time like
-	// the session SendUnit arms. All four CHECKVALs are required, as
+	// the session SendUnit arms, plus the UpdateObjectVisibility tail
+	// (Unit.cpp:13344, non-forced mark drained by the next
+	// updateActiveCreatures pass). All four CHECKVALs are required, as
 	// in C++; a motion that no longer resolves reads a no-op.
-	methods["NearTeleport"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["NearTeleport"] = func(ctx context.Context, args []any) ([]any, error) {
 		x, err := luaFloat32Arg(args, 0)
 		if err != nil {
 			return nil, err
@@ -1286,6 +1288,10 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.server.gameTimeMilliseconds(), X: x, Y: y, Z: z, Orientation: o})
 		s.server.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, nearby, phase)
 		s.server.syncCreatureVehiclePassengers(m)
+		// Unit::NearTeleportTo's tail (Unit.cpp:13344):
+		// UpdateObjectVisibility(), the non-forced mark drained by the
+		// next updateActiveCreatures pass.
+		s.server.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 		return nil, nil
 	}
 	// stopSessionCreatureMotion is the session-creature twin of the

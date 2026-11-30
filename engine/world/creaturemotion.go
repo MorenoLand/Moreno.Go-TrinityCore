@@ -5590,12 +5590,16 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// possess arm casts the creature's own spells up to
 	// MAX_CREATURE_SPELLS (8). Pets skip both: a pet already has a
 	// properly initialized CharmInfo (Unit.cpp:11862-11868), so C++
-	// never re-casts its passives at charm time.
+	// never re-casts its passives at charm time. First-charm only:
+	// SetCharmedBy refuses an already-charmed unit (Unit.cpp:11792-11796),
+	// so a same-charmer re-apply (a second charm spell while the first
+	// still holds) casts nothing — the merge path never reaches here
+	// for a refresh, but a fresh second charm aura would.
 	passiveCap := 4
 	if possess {
 		passiveCap = 8
 	}
-	if s.Data != nil && !petTarget {
+	if s.Data != nil && !petTarget && firstCharm {
 		for x := 0; x < len(spells) && x < passiveCap; x++ {
 			if spells[x] == 0 {
 				continue
@@ -16874,15 +16878,44 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 	// Removed motions are collected for the post-unlock hook fire below:
 	// Lua handlers re-enter the motion registry.
 	var removed []*creatureMotion
+	removedGUIDs := make(map[uint64]struct{})
 	for scope, motions := range s.instanceCreatureMotion {
 		for guid, motion := range motions {
 			if now.Sub(motion.Refreshed) > motionTTL {
 				delete(motions, guid)
 				removed = append(removed, motion)
+				removedGUIDs[guid] = struct{}{}
 			}
 		}
 		if len(motions) == 0 {
 			delete(s.instanceCreatureMotion, scope)
+		}
+	}
+	// Unit::RemoveAllFollowers (Unit.cpp:8890-8894), sole caller
+	// Unit::RemoveFromWorld (:9804): the TTL prune is the grid-unload
+	// twin of RemoveFromWorld (the OnRemove hook below cites
+	// Creature::RemoveFromWorld, Creature.cpp:314), so a pruned unit's
+	// followers lose their target here too — the same follow (:417),
+	// chase (:409) and formation-leader (:918) slots the despawn
+	// funnel clears. The follow slot would self-heal on the next
+	// stepScriptFollow tick (unresolvable target clears it), but the
+	// chase and formation-leader slots have no such self-clear.
+	if len(removedGUIDs) > 0 {
+		for _, motions := range s.instanceCreatureMotion {
+			for _, other := range motions {
+				if other == nil {
+					continue
+				}
+				if _, gone := removedGUIDs[other.ScriptFollowTargetGUID]; gone {
+					other.ScriptFollowTargetGUID = 0
+				}
+				if _, gone := removedGUIDs[other.ScriptChaseTargetGUID]; gone {
+					other.ScriptChaseTargetGUID = 0
+				}
+				if _, gone := removedGUIDs[other.FollowLeaderGUID]; gone {
+					other.FollowLeaderGUID = 0
+				}
+			}
 		}
 	}
 	s.motionMu.Unlock()

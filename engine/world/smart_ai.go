@@ -5751,7 +5751,7 @@ func (s *Server) smartActionSetCanFly(ctx context.Context, motion *creatureMotio
 // smartTeleportCreature is Unit::NearTeleportTo (Unit.cpp:13332-13346)
 // for a creature motion: the position write plus the teleport-movement
 // broadcast, mirroring the Lua Teleport bridge (lua_creature_events.go).
-func (s *Server) smartTeleportCreature(tm *creatureMotion, x, y, z, o float32) {
+func (s *Server) smartTeleportCreature(ctx context.Context, tm *creatureMotion, x, y, z, o float32) {
 	s.motionMu.Lock()
 	motions := s.motionMapLocked(tm.Map, tm.InstanceID)
 	m, ok := motions[tm.GUID]
@@ -5767,6 +5767,10 @@ func (s *Server) smartTeleportCreature(tm *creatureMotion, x, y, z, o float32) {
 	_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: x, Y: y, Z: z, Orientation: o})
 	s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, nearby, phase)
 	s.syncCreatureVehiclePassengers(m)
+	// Unit::NearTeleportTo's tail (Unit.cpp:13344):
+	// UpdateObjectVisibility(), the non-forced mark drained by the
+	// next updateActiveCreatures pass.
+	s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 }
 
 // smartActionTeleport is SMART_ACTION_TELEPORT (SmartScript.cpp:1340-1350):
@@ -5790,7 +5794,7 @@ func (s *Server) smartActionTeleport(ctx context.Context, motion *creatureMotion
 		if tm == nil {
 			continue
 		}
-		s.smartTeleportCreature(tm, x, y, z, o)
+		s.smartTeleportCreature(ctx, tm, x, y, z, o)
 	}
 }
 

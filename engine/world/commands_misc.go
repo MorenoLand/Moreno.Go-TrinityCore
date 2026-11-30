@@ -791,7 +791,8 @@ func (s *Server) miscClosePoint(mapID uint32, anchorX, anchorY, anchorZ, anchorO
 // derived phase model: the .modify phase override slot is the stored-mask
 // twin (commands_modify3.go). Like C++, a mask already in effect is left
 // untouched, so a GM's anywhere mask survives appearing to a same-phase
-// target; the visibility fan-out has no bridge, as with .modify phase.
+// target; the visibility fan-out rides the UpdateObjectVisibility mark
+// at the end of miscSetPhaseMaskVisited.
 func miscSetPhaseMask(target *session, mask uint32) {
 	if target == nil || target.player == nil || target.currentPlayerPhaseMask() == mask {
 		return
@@ -830,6 +831,12 @@ func (s *Server) miscSetPhaseMaskVisited(target *session, mask uint32, visited m
 	// Player::SetPhaseMask (Player.cpp:22809-22810): the override flip
 	// propagates to the vehicle root the target rides.
 	s.propagatePlayerPhaseToVehicleRoot(target)
+	// Player::SetPhaseMask (Player.cpp:22802-22816) ends with
+	// UpdateObjectVisibility() when update is true — the non-forced
+	// mark, drained by the next updateActiveCreatures pass. The
+	// same-mask early return above is C++'s own (Player.cpp:22804),
+	// so an unchanged mask marks nothing.
+	s.updateUnitVisibility(context.Background(), target.player.Map, target.player.InstanceID, target.playerGUID, target.player.X, target.player.Y, false)
 }
 
 // spellArgStatus classifies a spell-token parse the way the C++ SpellInfo

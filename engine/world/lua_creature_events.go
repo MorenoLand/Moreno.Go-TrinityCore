@@ -4514,8 +4514,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// DisableSpline (motion.Moving cleared, the in-flight spline twin) +
 	// SendTeleportPacket (MSG_MOVE_TELEPORT carrying the creature GUID to
 	// nearby players, Unit.cpp:13348) + UpdatePosition (motion X/Y/Z/
-	// Orientation under motionMu). UpdateObjectVisibility has no Go twin —
-	// visibility is evaluated per broadcast from the motion table. The
+	// Orientation under motionMu) + the UpdateObjectVisibility tail
+	// (Unit.cpp:13344, non-forced mark drained by the next
+	// updateActiveCreatures pass). The
 	// orientation argument is optional and defaults to the current facing.
 	methods["Teleport"] = func(ctx context.Context, args []any) ([]any, error) {
 		x, err := luaFloat32Arg(args, 0)
@@ -4591,6 +4592,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		_, nearby := buildTeleportMovementPackets(guid, packetInfo)
 		s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, nearby, phase)
 		s.syncCreatureVehiclePassengers(m)
+		// Unit::NearTeleportTo's tail (Unit.cpp:13344):
+		// UpdateObjectVisibility(), the non-forced mark drained by the
+		// next updateActiveCreatures pass.
+		s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 		return nil, nil
 	}
 	// NearTeleport aliases Teleport: the handler Teleport above is
@@ -7621,7 +7626,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// nearby-creature update, the same path that re-creates respawned
 	// creatures. The AI keeps running while hidden (C++ does not touch the
 	// motion master or threat list).
-	methods["SetVisible"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SetVisible"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return nil, fmt.Errorf("SetVisible requires a bool, got no args")
 		}
@@ -7632,10 +7637,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		motion.ScriptHidden = !visible
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		x, y := motion.X, motion.Y
 		s.motionMu.Unlock()
 		if !visible {
 			s.broadcastCreatureDestroyToPlayers(mapID, instanceID, guid)
 		}
+		// Unit::SetVisible (Unit.cpp:8656-8664) ends with
+		// UpdateObjectVisibility(): the non-forced mark, drained by
+		// the next updateActiveCreatures pass.
+		s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 		return nil, nil
 	}
 	// SetFarVisible is WorldObject::SetFarVisible (Object.cpp:1049-1055):
