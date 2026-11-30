@@ -909,10 +909,20 @@ const (
 	splineFlagParabolic        uint32 = 0x00000800
 	splineFlagFalling          uint32 = 0x00000200 // MoveSplineFlag::Falling (MoveSplineFlag.h:35)
 	splineFlagOrientationFixed uint32 = 0x00004000
-	animTierGround                    = 0
-	animTierHover                     = 2
-	animTierFly                       = 3
-	animTierNone                      = -1
+	// splineFlagTransportExit is MoveSplineFlag::TransportExit
+	// (0x01000000, MoveSplineFlag.h:50), set by
+	// MoveSplineInit::SetTransportExit (MoveSplineInit.h:154) for the
+	// Unit::_ExitVehicle spline (Unit.cpp:13248). It is NOT inside
+	// Mask_No_Monster_Move, so PacketBuilder::WriteCommonMonsterMovePart
+	// (MovementPacketBuilder.cpp:71) writes it into the
+	// SMSG_MONSTER_MOVE flags word; the TRANSPORT opcode itself is
+	// chosen by on-transport state at launch (MoveSplineInit.cpp:131-136),
+	// not by this bit.
+	splineFlagTransportExit uint32 = 0x01000000
+	animTierGround                 = 0
+	animTierHover                  = 2
+	animTierFly                    = 3
+	animTierNone                   = -1
 )
 
 // buildFlightSplineSync is Movement::PacketBuilder::WriteSplineSync
@@ -928,7 +938,7 @@ func buildFlightSplineSync(rawGUID uint64, fraction float32) []byte {
 	return packet.Bytes()
 }
 
-func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, facing float32, hasFacing bool, transportGUID uint64, flying bool, animTier int) []byte {
+func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, facing float32, hasFacing bool, transportGUID uint64, flying bool, animTier int, transportExit bool) []byte {
 	packet := protocol.NewBuffer(64)
 	packet.WritePackedGUID(rawGUID)
 	if transportGUID != 0 {
@@ -961,6 +971,9 @@ func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, dest
 	splineFlags := uint32(0)
 	if flying {
 		splineFlags |= splineFlagFlying
+	}
+	if transportExit {
+		splineFlags |= splineFlagTransportExit
 	}
 	if animTier >= 0 {
 		splineFlags |= splineFlagAnimation
@@ -1011,7 +1024,7 @@ func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, point
 		if len(points) > 0 {
 			dest = points[len(points)-1]
 		}
-		return buildMonsterMove(rawGUID, startX, startY, startZ, dest.X, dest.Y, dest.Z, duration, facing, hasFacing, transportGUID, flying, animTier)
+		return buildMonsterMove(rawGUID, startX, startY, startZ, dest.X, dest.Y, dest.Z, duration, facing, hasFacing, transportGUID, flying, animTier, false)
 	}
 	packet := protocol.NewBuffer(64 + 4*len(points))
 	packet.WritePackedGUID(rawGUID)
@@ -1148,7 +1161,7 @@ func (s *Server) broadcastMonsterMoveMode(mapID uint32, rawGUID uint64, startX, 
 	// only by Creature::SetWalk, Creature.cpp:3017, i.e. persistent walk state).
 	// Go sends the mode packet per walk node so walk-speed splines animate as
 	// walk instead of run-in-place; deliberate client-visible improvement.
-	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, 0, false, transportGUID, false, animTierNone)
+	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, 0, false, transportGUID, false, animTierNone, false)
 	moveOpcode := protocol.OpcodeSMSG_MONSTER_MOVE
 	if transportGUID != 0 {
 		moveOpcode = protocol.OpcodeSMSG_MONSTER_MOVE_TRANSPORT
@@ -1193,7 +1206,16 @@ func (s *Server) broadcastMonsterMoveMode(mapID uint32, rawGUID uint64, startX, 
 }
 
 func (s *Server) broadcastMonsterMoveInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, walk bool, facing float32, hasFacing bool, phase uint32, transportGUID uint64) {
-	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, startX, startY, startZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, false, animTierNone)
+	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, startX, startY, startZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, false, animTierNone, false)
+}
+
+// broadcastMonsterMoveTransportExitInInstance is the Unit::_ExitVehicle
+// (Unit.cpp:13246-13249) launch twin: the same in-place monster-move
+// fan-out as broadcastMonsterMoveInInstance, but the spline carries the
+// TransportExit flag (MoveSplineInit::SetTransportExit) and the Final_Angle
+// facing, so the client treats the spline as leaving the transport.
+func (s *Server) broadcastMonsterMoveTransportExitInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, facing float32, phase uint32, transportGUID uint64) {
+	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, startX, startY, startZ, destX, destY, destZ, duration, false, facing, true, phase, transportGUID, false, animTierNone, true)
 }
 
 // broadcastMonsterMoveFlagsInInstance is broadcastMonsterMoveInInstance
@@ -1204,8 +1226,8 @@ func (s *Server) broadcastMonsterMoveInInstance(mapID, instanceID uint32, rawGUI
 // Every other launch passes flying=false, animTier=animTierNone — no
 // other generator sets either flag, so their packets are byte-identical
 // to before.
-func (s *Server) broadcastMonsterMoveFlagsInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, walk bool, facing float32, hasFacing bool, phase uint32, transportGUID uint64, flying bool, animTier int) {
-	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, facing, hasFacing, transportGUID, flying, animTier)
+func (s *Server) broadcastMonsterMoveFlagsInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, walk bool, facing float32, hasFacing bool, phase uint32, transportGUID uint64, flying bool, animTier int, transportExit bool) {
+	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, facing, hasFacing, transportGUID, flying, animTier, transportExit)
 	s.broadcastMonsterMovePacketInInstance(mapID, instanceID, rawGUID, startX, startY, destX, destY, destZ, walk, phase, transportGUID, packet)
 }
 

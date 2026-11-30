@@ -3400,7 +3400,11 @@ func (s *session) dropBattlegroundFlagIfCarried() {
 // (VehicleJoinEvent::Execute, Vehicle.cpp:883): SMSG_BREAK_TARGET with
 // the passenger's packed GUID, broadcast to every session in range on
 // the passenger's map/instance — SendMessageToSet, not the hostile-only
-// ForceDeselect fan-out. A 0 phase reads as PHASEMASK_NORMAL.
+// ForceDeselect fan-out. A 0 phase reads as PHASEMASK_NORMAL. The
+// fan-out never sends to the passenger itself (MessageDistDeliverer
+// never delivers to self, GridNotifiers.h:139-143) and the range is the
+// map's visibility range (Map::GetVisibilityRange, Object.cpp:1534-1541),
+// 2D (GridNotifiers.cpp:261) — not a fixed 100.0 3D radius.
 func (s *Server) sendPassengerClearTarget(mapID, instanceID uint32, passengerGUID uint64, x, y, z float32, phase uint32) {
 	if s == nil || passengerGUID == 0 {
 		return
@@ -3410,6 +3414,10 @@ func (s *Server) sendPassengerClearTarget(mapID, instanceID uint32, passengerGUI
 	}
 	breakPkt := protocol.NewBuffer(9)
 	breakPkt.WritePackedGUID(passengerGUID)
+	visibilityRange := s.visibilityRangeForMap(mapID)
+	if visibilityRange <= 0 {
+		visibilityRange = 100.0
+	}
 	s.sessionsMu.RLock()
 	targets := make([]*session, 0, len(s.sessions))
 	for target := range s.sessions {
@@ -3417,7 +3425,10 @@ func (s *Server) sendPassengerClearTarget(mapID, instanceID uint32, passengerGUI
 			target.player.Map != mapID || target.player.InstanceID != instanceID {
 			continue
 		}
-		if distance3D(target.player.X, target.player.Y, target.player.Z, x, y, z) > 100.0 {
+		if target.playerGUID == passengerGUID {
+			continue
+		}
+		if distance2D(target.player.X, target.player.Y, x, y) > visibilityRange {
 			continue
 		}
 		targets = append(targets, target)
@@ -4281,6 +4292,12 @@ func (s *session) exitVehicle(ctx context.Context) {
 		s.endDuel(false, s.duelPartner, true)
 	}
 
+	// Unit::_ExitVehicle (Unit.cpp:13199): SetControlled(false, ROOT)
+	// runs before the exit position is computed — the unroot packet
+	// precedes the exit spline launch (:13246). VehicleJoinEvent::Execute
+	// (Vehicle.cpp:881) roots the passenger on board; the exit clears it.
+	s.setRooted(false)
+
 	// VehicleAI::OnCharmed (CombatAI.cpp:295-306): when the last passenger
 	// leaves a conditioned vehicle that is no longer in use and no longer
 	// charmed, the vehicle is marked for dismiss. Go sets no charm state
@@ -4330,7 +4347,20 @@ func (s *session) exitVehicle(ctx context.Context) {
 	// the exit position would otherwise overwrite the destination the
 	// ack still has to land on.
 	if !seatedOnOtherMap && !s.farTeleportPending {
-		s.applyVehicleExitPosition(oldVehGUID, seatAddon)
+		// Unit::_ExitVehicle (Unit.cpp:13246-13249): the exit is a
+		// MoveSplineInit::MoveTo to the exit position at height =
+		// exitZ + base collision height, with SetFacing and
+		// SetTransportExit — the launchPlayerExitVehicleSpline leg.
+		// A failed launch (dead player, sub-0.001 speed) falls back
+		// to the instant snap, preserving the old behavior.
+		exitX, exitY, exitZ, exitO := s.vehicleExitPosition(oldVehGUID, seatAddon)
+		exitHeight := exitZ
+		if s.server != nil {
+			exitHeight += s.server.vehicleBaseCollisionHeight(s.player.Map, s.player.InstanceID, oldVehGUID)
+		}
+		if !s.launchPlayerExitVehicleSpline(exitX, exitY, exitHeight, exitO) {
+			s.applyVehicleExitPosition(oldVehGUID, seatAddon)
+		}
 	}
 
 	// Unit::_ExitVehicle (Unit.cpp:13251-13252): a temporarily-unsummoned
@@ -4349,9 +4379,6 @@ func (s *session) exitVehicle(ctx context.Context) {
 
 	s.player.VehicleGUID = 0
 	s.player.VehicleSeat = 0
-	// VehicleJoinEvent::Execute (Vehicle.cpp:881) roots the passenger on
-	// board; the exit clears it.
-	s.setRooted(false)
 	if playerVehicleID != 0 {
 		s.sendPlayerVehicleData(0)
 	}
@@ -4525,11 +4552,13 @@ func applyVehicleSeatExitAddon(x, y, z, o float32, addon *VehicleSeatAddon) (flo
 	return x, y, z, o
 }
 
-// applyVehicleExitPosition resolves the passenger's exit coordinates.
+// vehicleExitPosition resolves the passenger's exit coordinates without
+// writing them: the vehicle base position with the passenger's
+// orientation, then the seat addon's Offset/Dest arms.
 // Reference: Unit::_ExitVehicle (Unit.cpp:13215-13234).
-func (s *session) applyVehicleExitPosition(vehicleGUID uint64, addon *VehicleSeatAddon) {
+func (s *session) vehicleExitPosition(vehicleGUID uint64, addon *VehicleSeatAddon) (float32, float32, float32, float32) {
 	if s == nil || s.player == nil {
-		return
+		return 0, 0, 0, 0
 	}
 	baseX, baseY, baseZ := s.player.X, s.player.Y, s.player.Z
 	if s.server != nil {
@@ -4538,8 +4567,17 @@ func (s *session) applyVehicleExitPosition(vehicleGUID uint64, addon *VehicleSea
 		}
 	}
 	o := s.player.Orientation
-	baseX, baseY, baseZ, o = applyVehicleSeatExitAddon(baseX, baseY, baseZ, o, addon)
-	s.player.X, s.player.Y, s.player.Z, s.player.Orientation = baseX, baseY, baseZ, o
+	return applyVehicleSeatExitAddon(baseX, baseY, baseZ, o, addon)
+}
+
+// applyVehicleExitPosition resolves the passenger's exit coordinates.
+// Reference: Unit::_ExitVehicle (Unit.cpp:13215-13234).
+func (s *session) applyVehicleExitPosition(vehicleGUID uint64, addon *VehicleSeatAddon) {
+	if s == nil || s.player == nil {
+		return
+	}
+	x, y, z, o := s.vehicleExitPosition(vehicleGUID, addon)
+	s.player.X, s.player.Y, s.player.Z, s.player.Orientation = x, y, z, o
 }
 
 // castVehicleExitParachute mirrors the flyable-vehicle leg of

@@ -6898,7 +6898,7 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	motion.ScriptMoveDestZ = destZ
 	motion.ScriptFollowInformed = false
 	s.motionMu.Unlock()
-	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, flying, animTier)
+	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, flying, animTier, false)
 	return true
 }
 
@@ -12266,11 +12266,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					// so the cone legs below read the faced orientation.
 					if motion.TargetGUID != 0 && motion.UnitFlags&unitFlagPossessed == 0 && !s.creatureCannotTurn(motion) {
 						if tx, ty, ok := s.creatureUnitTargetPos(motion, motion.TargetGUID); ok {
-							angle := float32(math.Atan2(float64(ty-motion.Y), float64(tx-motion.X)))
-							if angle < 0 {
-								angle += 2 * math.Pi
-							}
-							motion.Orientation = angle
+							s.creatureSetInFront(motion, tx, ty)
 						}
 					}
 					// Spell::SelectExplicitTargets magic-redirect arm (Spell.cpp:724-757),
@@ -14698,12 +14694,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// UNIT_STATE_CANNOT_TURN gate is creatureCannotTurn (Unit::SetInFront,
 		// Unit.cpp:13663-13667, unitStateCannotTurn) — the Possessed +
 		// DisableTurn test was its subset precedent.
-		if target != nil && !s.creatureCannotTurn(motion) {
-			faceAngle := float32(math.Atan2(float64(target.Y-motion.Y), float64(target.X-motion.X)))
-			if faceAngle < 0 {
-				faceAngle += 2 * math.Pi
-			}
-			motion.Orientation = faceAngle
+		if target != nil {
+			s.creatureSetInFront(motion, target.X, target.Y)
 		}
 		// ChaseMovementGenerator.cpp:142-147: a finalized chase spline
 		// clears the cannot-reach flag, as does the in-range inform
@@ -14727,12 +14719,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// CANNOT_TURN gate suppresses the turn only — the latch and
 			// the MovementInform below still fire, as in C++ where
 			// DoMovementInform runs regardless of the gate.
-			if !s.creatureCannotTurn(motion) {
-				faceAngle := float32(math.Atan2(float64(target.Y-motion.Y), float64(target.X-motion.X)))
-				if faceAngle < 0 {
-					faceAngle += 2 * math.Pi
-				}
-				motion.Orientation = faceAngle
+			if target != nil {
+				s.creatureSetInFront(motion, target.X, target.Y)
 			}
 			// ChaseMovementGenerator.cpp:128-136: the range-check
 			// arm informs once per chase (INFORM_ENABLED clears)
@@ -15798,7 +15786,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	motion.MoveHeading = float32(math.Atan2(float64(destY-motion.Y), float64(destX-motion.X)))
 	motion.MoveVelocity = speed
 	motion.ScriptMoveExplicitSpeed = 0
-	s.broadcastMonsterMoveFlagsInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, destX, destY, destZ, duration, walk, facing, hasFacing, motion.PhaseMask, motion.TransportGUID, false, animTier)
+	s.broadcastMonsterMoveFlagsInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, destX, destY, destZ, duration, walk, facing, hasFacing, motion.PhaseMask, motion.TransportGUID, false, animTier, false)
 	motion.X, motion.Y, motion.Z = destX, destY, destZ
 	motion.Moving = true
 	motion.ScriptMoveFromKnown = false

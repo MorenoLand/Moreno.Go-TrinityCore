@@ -2480,11 +2480,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// (atan2 normalized to [0, 2pi), same as the distract bridge).
 		if m.TargetGUID != 0 && m.UnitFlags&unitFlagPossessed == 0 && !s.creatureCannotTurn(m) {
 			if tx, ty, ok := s.creatureUnitTargetPos(m, m.TargetGUID); ok {
-				angle := float32(math.Atan2(float64(ty-m.Y), float64(tx-m.X)))
-				if angle < 0 {
-					angle += 2 * math.Pi
-				}
-				m.Orientation = angle
+				s.creatureSetInFront(m, tx, ty)
 			}
 		}
 		// Spell::SelectExplicitTargets magic-redirect arm (Spell.cpp:724-757):

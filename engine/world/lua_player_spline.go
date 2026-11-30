@@ -23,6 +23,31 @@ import (
 // a transport still gets the plain (non-transport) packet form: the
 // transport spline arm is unmodeled, matching the taxi launch.
 func (s *session) launchPlayerScriptSpline(destX, destY, destZ float32, walk bool, moveType uint32) bool {
+	return s.launchPlayerScriptSplineFacing(destX, destY, destZ, walk, moveType, 0, false, false)
+}
+
+// launchPlayerExitVehicleSpline is the Unit::_ExitVehicle spline leg
+// (Unit.cpp:13246-13249) for a player passenger: MoveSplineInit::MoveTo
+// to the exit position at height = exitZ + base collision height, with
+// SetFacing (the exit orientation) and SetTransportExit. The destination
+// is the spline end, as in C++; client gravity drops the player to the
+// ground from there, and the lastFallZ baseline was reset to the
+// pre-exit Z by the caller (SetFallInformation, Unit.cpp:13207). The
+// transport GUID rides the packet when the player inherited a transport
+// on exit (MoveSplineInit.cpp:131-136: the TRANSPORT opcode is chosen
+// by on-transport state at launch, not by the exit flag).
+func (s *session) launchPlayerExitVehicleSpline(destX, destY, destZ, facing float32) bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	return s.launchPlayerScriptSplineFacing(destX, destY, destZ, false, moveTypeRun, facing, true, true)
+}
+
+// launchPlayerScriptSplineFacing is launchPlayerScriptSpline with the
+// Final_Angle facing and TransportExit spline flag carried: the
+// Unit::_ExitVehicle launch (Unit.cpp:13246-13249) sets both, while the
+// script Move* legs send a facing-less, non-exit spline.
+func (s *session) launchPlayerScriptSplineFacing(destX, destY, destZ float32, walk bool, moveType uint32, facing float32, hasFacing bool, transportExit bool) bool {
 	if s == nil || s.player == nil || s.server == nil {
 		return false
 	}
@@ -53,9 +78,16 @@ func (s *session) launchPlayerScriptSpline(destX, destY, destZ float32, walk boo
 	phase := s.currentPlayerPhaseMask()
 	fromX, fromY, fromZ := s.player.X, s.player.Y, s.player.Z
 	s.player.X, s.player.Y, s.player.Z = destX, destY, destZ
+	if hasFacing {
+		s.player.Orientation = normalizeOrientation(facing)
+	}
 	s.playerScriptMoveType = moveType
 	s.playerScriptMoveEnds = time.Now().Add(time.Duration(duration) * time.Millisecond)
-	s.server.broadcastMonsterMoveInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, walkFlag, 0, false, phase, 0)
+	if transportExit {
+		s.server.broadcastMonsterMoveTransportExitInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, facing, phase, s.player.TransportGUID)
+	} else {
+		s.server.broadcastMonsterMoveInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, walkFlag, facing, hasFacing, phase, 0)
+	}
 	return true
 }
 
