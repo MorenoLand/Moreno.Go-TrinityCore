@@ -39,6 +39,7 @@ type PetFocusModifier struct {
 	AuraType   uint32
 	Amount     int32
 	StackGroup uint32
+	MiscValue  int32
 }
 
 type petAuraStackKey struct {
@@ -56,6 +57,7 @@ type petAuraStackCache struct {
 }
 
 func ResolvePetFocusRegen(rate float64, modifiers []PetFocusModifier) int32 {
+	modifiers = petPowerRegenModifiers(modifiers, petPowerTypeFocus)
 	flatTotal := int32(0)
 	flatGroups := make(map[uint32]int32)
 	for _, modifier := range modifiers {
@@ -110,6 +112,52 @@ func ResolveAuraPercentMultiplierByType(modifiers []PetFocusModifier, auraType u
 		multiplier *= (100 + float32(groups[groupID])) / 100
 	}
 	return multiplier
+}
+
+// petPowerRegenModifiers narrows a MOD_POWER_REGEN(_PERCENT) list to one
+// power: C++'s GetTotalAuraMultiplier/ModifierByMiscValue folds only
+// auras whose misc value is the regenerated power (Creature.cpp:980-984).
+func petPowerRegenModifiers(modifiers []PetFocusModifier, power int32) []PetFocusModifier {
+	filtered := make([]PetFocusModifier, 0, len(modifiers))
+	for _, modifier := range modifiers {
+		if modifier.MiscValue == power {
+			filtered = append(filtered, modifier)
+		}
+	}
+	return filtered
+}
+
+// resolvePetPowerRegen is the Creature::Regenerate aura fold
+// (Creature.cpp:980-984) for a non-focus power tick: the base gain
+// multiplied by the MOD_POWER_REGEN_PERCENT (110) auras for that power,
+// plus the MOD_POWER_REGEN (85) flat auras scaled by the 2s power
+// interval over the 5s aura window (non-hunter pets use
+// CREATURE_REGEN_INTERVAL here; the PET_FOCUS_REGEN_INTERVAL arm is the
+// focus path's, resolved by ResolvePetFocusRegen).
+func resolvePetPowerRegen(power int32, base uint32, modifiers []PetFocusModifier) uint32 {
+	filtered := petPowerRegenModifiers(modifiers, power)
+	flatTotal := int32(0)
+	flatGroups := make(map[uint32]int32)
+	for _, modifier := range filtered {
+		if modifier.AuraType != spellAuraPowerRegen {
+			continue
+		}
+		if modifier.StackGroup == 0 {
+			flatTotal += modifier.Amount
+		} else if current, found := flatGroups[modifier.StackGroup]; !found || absAuraAmount(modifier.Amount) > absAuraAmount(current) {
+			flatGroups[modifier.StackGroup] = modifier.Amount
+		}
+	}
+	groupIDs := make([]uint32, 0, len(flatGroups))
+	for groupID := range flatGroups {
+		groupIDs = append(groupIDs, groupID)
+	}
+	sort.Slice(groupIDs, func(i, j int) bool { return groupIDs[i] < groupIDs[j] })
+	for _, groupID := range groupIDs {
+		flatTotal += flatGroups[groupID]
+	}
+	flatGain := uint32(flatTotal) * uint32(petPowerRegenInterval/time.Millisecond) / 5000
+	return uint32(float32(base)*ResolveAuraPercentMultiplierByType(filtered, spellAuraPowerRegenPercent)) + flatGain
 }
 
 func (s *Server) petAuraStackGroups() *petAuraStackCache {
@@ -296,7 +344,7 @@ func (s *Server) petAuraStackGroup(spellID, auraType uint32) uint32 {
 	return cache.groupBySpell[petAuraStackKey{SpellID: spellID, AuraType: auraType}]
 }
 
-func (s *Server) petFocusAuraModifiers(mapID, instanceID uint32, petGUID uint64) []PetFocusModifier {
+func (s *Server) petPowerRegenAuraModifiers(mapID, instanceID uint32, petGUID uint64) []PetFocusModifier {
 	if s == nil || s.Data == nil || petGUID == 0 {
 		return nil
 	}
@@ -323,7 +371,7 @@ func (s *Server) petFocusAuraModifiers(mapID, instanceID uint32, petGUID uint64)
 			continue
 		}
 		for index, effect := range spell.Effects {
-			if effect.Effect == 0 || effect.MiscValue != petPowerTypeFocus || effect.Aura != spellAuraPowerRegen && effect.Aura != spellAuraPowerRegenPercent || aura.EffectMask&(1<<uint(index)) == 0 {
+			if effect.Effect == 0 || effect.Aura != spellAuraPowerRegen && effect.Aura != spellAuraPowerRegenPercent || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
 			amount := aura.Amounts[index]
@@ -334,7 +382,7 @@ func (s *Server) petFocusAuraModifiers(mapID, instanceID uint32, petGUID uint64)
 				amount = effect.BasePoints
 			}
 			groupID := s.petAuraStackGroup(aura.SpellID, effect.Aura)
-			modifiers = append(modifiers, PetFocusModifier{SpellID: aura.SpellID, Effect: uint8(index), AuraType: effect.Aura, Amount: amount, StackGroup: groupID})
+			modifiers = append(modifiers, PetFocusModifier{SpellID: aura.SpellID, Effect: uint8(index), AuraType: effect.Aura, Amount: amount, StackGroup: groupID, MiscValue: effect.MiscValue})
 		}
 	}
 	sort.SliceStable(modifiers, func(i, j int) bool {
@@ -347,14 +395,14 @@ func (s *Server) petFocusAuraModifiers(mapID, instanceID uint32, petGUID uint64)
 }
 
 func AdvancePetRuntime(state PetRuntimeState, diff time.Duration, focusRate float64) (PetRuntimeState, map[int]uint32) {
-	return advancePetRuntime(state, diff, ResolvePetFocusRegen(focusRate, nil))
+	return advancePetRuntime(state, diff, ResolvePetFocusRegen(focusRate, nil), nil)
 }
 
 func AdvancePetRuntimeWithAuras(state PetRuntimeState, diff time.Duration, focusRate float64, modifiers []PetFocusModifier) (PetRuntimeState, map[int]uint32) {
-	return advancePetRuntime(state, diff, ResolvePetFocusRegen(focusRate, modifiers))
+	return advancePetRuntime(state, diff, ResolvePetFocusRegen(focusRate, modifiers), modifiers)
 }
 
-func advancePetRuntime(state PetRuntimeState, diff time.Duration, focusGain int32) (PetRuntimeState, map[int]uint32) {
+func advancePetRuntime(state PetRuntimeState, diff time.Duration, focusGain int32, powerModifiers []PetFocusModifier) (PetRuntimeState, map[int]uint32) {
 	if diff <= 0 {
 		return state, nil
 	}
@@ -397,7 +445,9 @@ func advancePetRuntime(state PetRuntimeState, diff time.Duration, focusGain int3
 	// default), so the tick is +17 mana. The out-of-combat maxValue/3 arm is
 	// unreachable for pets (GetCharmerOrOwnerGUID is always set). FOCUS
 	// runs on the separate 4s timer above (Pet.cpp:652-653); RAGE/RUNIC
-	// fall through Regenerate's default arm with no regen, as in C++.
+	// fall through Regenerate's default arm with no regen, as in C++. The
+	// MOD_POWER_REGEN(_PERCENT) aura folds (Creature.cpp:980-984) ride
+	// resolvePetPowerRegen below, per power misc value.
 	if state.PowerRegenTimer <= 0 {
 		state.PowerRegenTimer = petPowerRegenInterval
 		if state.UnitFlags2&unitFlag2RegeneratePower != 0 {
@@ -407,15 +457,21 @@ func advancePetRuntime(state PetRuntimeState, diff time.Duration, focusGain int3
 			}
 			if int(regenPower) < len(state.Powers) && int(regenPower) < len(state.MaxPowers) &&
 				state.Powers[regenPower] < state.MaxPowers[regenPower] {
-				add := uint32(0)
+				base := uint32(0)
 				switch regenPower {
 				case petPowerTypeEnergy:
-					add = 20
+					base = 20
 				case petPowerTypeMana:
 					if time.Since(state.LastManaUse) >= 5*time.Second {
-						add = 17
+						base = 17
 					}
 				}
+				// Creature::Regenerate (Creature.cpp:980-984): the
+				// MOD_POWER_REGEN_PERCENT multiplier and MOD_POWER_REGEN
+				// flat folds apply to every power, not just focus. The
+				// flat fold still lands under the five-second mana gate,
+				// where C++ multiplies a zero base but adds the flat leg.
+				add := resolvePetPowerRegen(int32(regenPower), base, powerModifiers)
 				if add > 0 {
 					value := state.Powers[regenPower] + add
 					if value > state.MaxPowers[regenPower] {
@@ -513,11 +569,15 @@ func (s *Server) updatePetRuntime(ctx context.Context, now time.Time, diff time.
 			continue
 		}
 		focusDue := motion.PowerType == petPowerTypeFocus && motion.FocusRegenTimer > 0 && motion.FocusRegenTimer <= diff
+		// The 2s power tick fires on the call where PowerRegenTimer is
+		// already spent (advancePetRuntime checks <= 0 at entry), so its
+		// aura folds need the modifiers gathered on that call too.
+		powerDue := motion.PowerRegenTimer <= 0
 		guid := motion.GUID
 		s.motionMu.Unlock()
 		var modifiers []PetFocusModifier
-		if focusDue {
-			modifiers = s.petFocusAuraModifiers(petMotion.mapID, petMotion.instanceID, guid)
+		if focusDue || powerDue {
+			modifiers = s.petPowerRegenAuraModifiers(petMotion.mapID, petMotion.instanceID, guid)
 		}
 		s.motionMu.Lock()
 		if s.findCreatureMotionLocked(petMotion.mapID, petMotion.instanceID, guid) != motion || motion.Health == 0 {
@@ -528,7 +588,7 @@ func (s *Server) updatePetRuntime(ctx context.Context, now time.Time, diff time.
 		motion.Refreshed = now
 		state := PetRuntimeState{PetType: motion.PetType, PowerType: motion.PowerType, UnitFlags2: motion.UnitFlags2, Powers: motion.Powers, MaxPowers: motion.MaxPowers, FocusRegenTimer: motion.FocusRegenTimer, PowerRegenTimer: motion.PowerRegenTimer, LastManaUse: motion.LastManaUse, HappinessTimer: motion.HappinessTimer, InCombat: motion.InCombat || motion.UnitFlags&unitFlagInCombat != 0}
 		var fields map[int]uint32
-		if focusDue {
+		if focusDue || powerDue {
 			state, fields = AdvancePetRuntimeWithAuras(state, diff, s.Config.FocusRate, modifiers)
 		} else {
 			state, fields = AdvancePetRuntime(state, diff, s.Config.FocusRate)
