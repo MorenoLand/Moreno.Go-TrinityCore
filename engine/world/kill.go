@@ -262,8 +262,9 @@ func (s *Server) corpseRemovalBroadcastMap(respawn creatureRespawn) (uint32, uin
 // creature object. The gate is a pending, not-yet-removed respawn record
 // for the motion's DB guid (low 24 bits of the world GUID) with the motion
 // still dead — the getDeathState() != CORPSE early return; live,
-// already-removed, respawned, and temp-summon (no record) motions are
-// no-ops. The record is marked removed BEFORE firing ev26, so a
+// already-removed, and respawned motions are no-ops. A dead temp summon
+// carries no record and takes the UnSummon leg below instead (Creature.cpp:
+// 435-438). The record is marked removed BEFORE firing ev26, so a
 // re-entrant RemoveCorpse from a handler is a no-op, and the setSpawnTime
 // respawn push max(now + finalDelay, At) is applied — unlike the sweep
 // below, which is the Update-driven setSpawnTime=false path and
@@ -291,8 +292,23 @@ func (s *Server) removeCreatureCorpseNow(ctx context.Context, motion *creatureMo
 			}
 		}
 	}
-	if !found || motion.Health != 0 {
+	if motion.Health != 0 {
 		s.motionMu.Unlock()
+		return
+	}
+	if !found {
+		s.motionMu.Unlock()
+		if motion.IsTempSummon {
+			// Creature::RemoveCorpse (Creature.cpp:431-438, non-compat
+			// leg): ai->CorpseRemoved runs first, then a TempSummon
+			// unsummons instead of AddObjectToRemoveList — a direct Lua
+			// RemoveCorpse on a dead temp summon (no respawn record)
+			// otherwise no-ops here while C++ removes it at once.
+			// Respawn delay is 0: temp summons never respawn.
+			_ = s.fireCreatureCorpseRemoved(ctx, motion, 0)
+			s.smartCorpseRemoved(ctx, motion, 0)
+			s.despawnCreatureMotion(ctx, motion.Map, motion.InstanceID, motion.GUID)
+		}
 		return
 	}
 	record.CorpseRemoved = true
@@ -2821,9 +2837,10 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 // and the dead unit was dropped from everyone else's table by
 // removeThreatVictimFromAllLists), so no threat reset is needed here.
 // Map::CheckRespawn (Map.cpp:3034-3123) gates run here before the revive:
-// an alive instance deletes the respawn, and a linked-respawn master
-// defers it. The spawn-group and pool arms have no Go model (no spawn-group
-// manager, no pool manager) and stay unmodeled; see the checkpoint.
+// an alive instance deletes the respawn, an inactive spawn group delays
+// it by urand(4,7)s (checkRespawnSpawnGroupDelay), and a linked-respawn
+// master defers it. The pool arm has no Go model (no pool manager) and
+// stays unmodeled; see the checkpoint.
 // checkRespawnLinkedDeferral ports the linked-respawn arm of Map::CheckRespawn
 // (Map.cpp:3088-3104) for creature dependents (linkType 0, the
 // LINKED_RESPAWN_CREATURE_TO_CREATURE row in ObjectMgr::LoadLinkedRespawn).
@@ -2871,6 +2888,35 @@ func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatur
 		}
 	}
 	return time.Time{}, false, false
+}
+
+// checkRespawnSpawnGroupDelay ports the spawn-group arm of the
+// Creature::Update DEAD branch (Creature.cpp:734-737): a due respawn whose
+// spawn group is inactive is delayed by urand(4,7)s instead of reviving,
+// and rechecked on the next tick. It returns (newAt, true) when the group
+// is inactive. A spawn with no group row reads active (C++ always carries
+// a group id; the Go sweep has no row for ungrouped spawns), and a load
+// failure fails open to the revive. Callers must not hold motionMu:
+// ensureSpawnGroups takes spawnGroupMu, and the activity check reads it.
+func (s *Server) checkRespawnSpawnGroupDelay(ctx context.Context, respawn creatureRespawn, now time.Time) (time.Time, bool) {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return time.Time{}, false
+	}
+	if err := s.ensureSpawnGroups(ctx, s.WorldStore.DB); err != nil {
+		return time.Time{}, false
+	}
+	s.spawnGroupMu.RLock()
+	groupID, ok := s.spawnGroupMemberGroup[spawnGroupMemberKey{Type: spawnTypeCreature, SpawnID: respawn.GUID}]
+	tmpl := s.spawnGroupTemplates[groupID]
+	active := true
+	if ok && tmpl != nil {
+		active = s.spawnGroupIsActiveLocked(respawn.Map, respawn.InstanceID, tmpl)
+	}
+	s.spawnGroupMu.RUnlock()
+	if active {
+		return time.Time{}, false
+	}
+	return now.Add(time.Duration(4+rand.Intn(4)) * time.Second), true
 }
 
 // FollowerAI STATE_FOLLOW_* bitmask (ScriptedFollowerAI.h:25-33).
@@ -2971,6 +3017,21 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 			}
 			if alive {
 				s.deleteCreatureRespawnRow(ctx, respawn.GUID, respawn.Map, respawn.InstanceID)
+				continue
+			}
+			// Creature::Update DEAD branch (Creature.cpp:734-737):
+			// a due respawn whose spawn group is inactive is delayed
+			// by urand(4,7)s instead of reviving — ahead of the linked
+			// arm, matching C++ order.
+			if newAt, inactive := s.checkRespawnSpawnGroupDelay(ctx, respawn, now); inactive {
+				s.motionMu.Lock()
+				if s.creatureRespawns == nil {
+					s.creatureRespawns = make(map[uint32]creatureRespawn)
+				}
+				respawn.At = newAt
+				s.creatureRespawns[respawn.GUID] = respawn
+				s.motionMu.Unlock()
+				s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
 				continue
 			}
 			if newAt, drop, ok := s.checkRespawnLinkedDeferral(ctx, respawn, now, pendingAt); ok {
@@ -3099,6 +3160,24 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 		}
 		if alive {
 			s.deleteCreatureRespawnRow(ctx, respawn.GUID, respawn.Map, respawn.InstanceID)
+			continue
+		}
+		// Creature::Update DEAD branch (Creature.cpp:734-737):
+		// a due respawn whose spawn group is inactive is delayed
+		// by urand(4,7)s instead of reviving — ahead of the linked
+		// arm, matching C++ order.
+		if newAt, inactive := s.checkRespawnSpawnGroupDelay(ctx, respawn, now); inactive {
+			s.motionMu.Lock()
+			if s.instanceCreatureRespawns == nil {
+				s.instanceCreatureRespawns = make(map[instanceAdmissionKey]map[uint32]creatureRespawn)
+			}
+			if s.instanceCreatureRespawns[item.key] == nil {
+				s.instanceCreatureRespawns[item.key] = make(map[uint32]creatureRespawn)
+			}
+			respawn.At = newAt
+			s.instanceCreatureRespawns[item.key][respawn.GUID] = respawn
+			s.motionMu.Unlock()
+			s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
 			continue
 		}
 		if newAt, drop, ok := s.checkRespawnLinkedDeferral(ctx, respawn, now, pendingAt); ok {

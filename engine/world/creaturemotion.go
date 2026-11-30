@@ -2372,7 +2372,7 @@ const (
 //     player scan, faction-template hostility in place of the player
 //     reputation tail).
 func creatureReactState(creatureType, npcFlags, flagsExtra uint32, aiName string) uint8 {
-	if creatureType == 8 || creatureType == 11 || flagsExtra&(0x00000002|0x00000080) != 0 || npcFlags&0x0000C000 != 0 || aiName == "PassiveAI" || aiName == "NullCreatureAI" || aiName == "TriggerAI" {
+	if creatureType == 8 || creatureType == 11 || flagsExtra&0x00000080 != 0 || npcFlags&0x0000C000 != 0 || aiName == "PassiveAI" || aiName == "NullCreatureAI" || aiName == "TriggerAI" {
 		return creatureReactPassive
 	}
 	return creatureReactAggressive
@@ -2998,6 +2998,13 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 		// the hover Z bump rides the same row (bytes1 arm).
 		addon := s.loadCreatureAddonRow(ctx, guid, entry)
 		spawnZ := z + s.creatureHoverSpawnOffset(mapID, x, y, z, st.MoveGround, st.MoveFlight, st.HoverHeight, st.FlagsExtra, addon.Bytes1)
+		// Creature::InitEntry (Creature.cpp:542-543): a RANDOM default
+		// movement type with zero wander distance demotes to IDLE at
+		// load — the random generator would otherwise wander a
+		// zero-radius point.
+		if wander == 0 && moveType == 1 {
+			moveType = 0
+		}
 		motion = &creatureMotion{
 			GUID:        key,
 			LootMode:    lootModeDefault,
@@ -3054,14 +3061,26 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			MoveRooted:         st.MoveRooted,
 			HoverHeight:        st.HoverHeight,
 			MechanicImmuneMask: st.MechanicImmuneMask,
-			MoveKnown:          true,
-			ReactState:         st.ReactState,
-			ReactStateKnown:    st.ReactStateKnown,
-			CreatureType:       st.CreatureType,
-			AIName:             st.AIName,
-			BaseScale:          st.Scale,
-			DisplayID:          st.Model, // UNIT_FIELD_DISPLAYID init: template-native display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
-			NativeDisplayID:    st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model; Lua SetNativeDisplayId overrides, seatCreatureEntry re-seats on entry change
+			// Creature::RegenerateHealth (Creature.cpp:996): the template
+			// RegenHealth=0 leg seeds the regen lock at spawn
+			// (Creature.cpp:559 _regenerateHealth = cInfo->RegenHealth).
+			RegenHealthDisabled: !st.RegenHealth,
+			MoveKnown:           true,
+			ReactState:          st.ReactState,
+			ReactStateKnown:     st.ReactStateKnown,
+			CreatureType:        st.CreatureType,
+			AIName:              st.AIName,
+			BaseScale:           st.Scale,
+			DisplayID:           st.Model, // UNIT_FIELD_DISPLAYID init: template-native display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
+			NativeDisplayID:     st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model; Lua SetNativeDisplayId overrides, seatCreatureEntry re-seats on entry change
+		}
+		// Creature::Create (Creature.cpp:1180-1181): the template
+		// IGNORE_PATHFINDING extra adds UNIT_STATE_IGNORE_PATHFINDING
+		// at creation — the path generator reads the live mask, so the
+		// bit is seeded here, not via creatureUnitStateAdd (motionMu
+		// is held in this funnel).
+		if st.FlagsExtra&creatureFlagExtraIgnorePathfinding != 0 {
+			motion.ScriptUnitState |= unitStateIgnorePathfinding
 		}
 		if st.UnitClass == 2 || st.UnitClass == 8 {
 			motion.MaxPowers[0] = st.Mana
@@ -3305,11 +3324,14 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				MoveRooted:         st.MoveRooted,
 				HoverHeight:        st.HoverHeight,
 				MechanicImmuneMask: st.MechanicImmuneMask,
-				MoveKnown:          true,
-				ReactState:         st.ReactState,
-				ReactStateKnown:    st.ReactStateKnown,
-				Name:               name,
-				ScriptName:         scriptName,
+				// Creature::RegenerateHealth template leg (Creature.cpp:559):
+				// RegenHealth=0 seeds the regen lock at spawn.
+				RegenHealthDisabled: !st.RegenHealth,
+				MoveKnown:           true,
+				ReactState:          st.ReactState,
+				ReactStateKnown:     st.ReactStateKnown,
+				Name:                name,
+				ScriptName:          scriptName,
 				// Creature::LoadFromDB (Creature.cpp:651): the last-used
 				// script id is banked at load, so the first gossip select
 				// after spawn never trips the reload guard.
@@ -3603,7 +3625,7 @@ func (s *Server) callCreatureAssistance(ctx context.Context, caller *creatureMot
 			}
 			if creatureEnemy.ok {
 				friend := assistParty{ok: true, faction: m.Faction}
-				if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.OwnerGUID, a.CharmerGUID, friend, creatureEnemy, true) {
+				if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, creatureEnemy, true) {
 					continue
 				}
 			} else if !canCreatureAssistTo(s, a, m, enemy) {
@@ -3652,10 +3674,15 @@ func canCreatureAssistTo(s *Server, assistant, caller *creatureMotion, enemy pla
 	}
 	// REACT_AGGRESSIVE (Creature.cpp:2454-2457): passive AND defensive
 	// assistants refuse — the same creatureIsSightAggressive gate as
-	// the sight scans and the funnel. The civilian arm (Creature.cpp:
-	// 2475) folds into the same gate — civilian maps to passive in
-	// creatureReactState.
+	// the sight scans and the funnel.
 	if !creatureIsSightAggressive(assistant) {
+		return false
+	}
+	// we don't need help from non-combatants (Creature.cpp:2475):
+	// civilian is its own gate — InitializeReactState leaves it
+	// REACT_AGGRESSIVE (the civilian arm is commented out), so the
+	// aggressive gate above does not exclude it.
+	if assistant.FlagsExtra&0x2 != 0 {
 		return false
 	}
 	// we don't need help from zombies (Creature.cpp:2465); evade mode
@@ -3759,16 +3786,20 @@ func (s *Server) creatureTemplateFriendlyTo(a, b uint32) bool {
 // caller passes a motion snapshot's fields, never a locked motion: the
 // faction helpers read DBC data, which the funnel already reads under
 // motionMu, but Lua surfaces must not nest sessionsMu under motionMu.
-func (s *Server) creatureCanAssistTo(assistantFaction uint32, assistantNonAggressive bool, assistantHealth uint32, assistantEvading, assistantInCombat bool, assistantUnitFlags uint32, assistantOwnerGUID, assistantCharmerGUID uint64, friend, enemy assistParty, checkfaction bool) bool {
+func (s *Server) creatureCanAssistTo(assistantFaction uint32, assistantNonAggressive bool, assistantHealth uint32, assistantEvading, assistantInCombat bool, assistantUnitFlags, assistantFlagsExtra uint32, assistantOwnerGUID, assistantCharmerGUID uint64, friend, enemy assistParty, checkfaction bool) bool {
 	if !friend.ok || !enemy.ok {
 		return false
 	}
 	// REACT_AGGRESSIVE (Creature.cpp:2454-2457): passive AND defensive
 	// assistants refuse — the caller passes !creatureIsSightAggressive,
-	// the same gate as the sight scans. The civilian arm (Creature.cpp:
-	// 2475) folds into the same gate — civilian maps to passive in
-	// creatureReactState.
+	// the same gate as the sight scans.
 	if assistantNonAggressive {
+		return false
+	}
+	// we don't need help from non-combatants (Creature.cpp:2475):
+	// civilian is its own gate — it keeps REACT_AGGRESSIVE, so the
+	// aggressive gate above does not exclude it.
+	if assistantFlagsExtra&0x2 != 0 {
 		return false
 	}
 	// we don't need help from zombies (Creature.cpp:2465); evade mode
@@ -4467,7 +4498,7 @@ func (s *Server) callCreatureForHelp(ctx context.Context, caller *creatureMotion
 		if guid == live.GUID || a == nil {
 			continue
 		}
-		if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.OwnerGUID, a.CharmerGUID, friend, enemy, false) {
+		if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, enemy, false) {
 			continue
 		}
 		if float32(distance3D(live.X, live.Y, live.Z, a.X, a.Y, a.Z)) > radius {
@@ -4698,7 +4729,7 @@ func (s *Server) fireCreatureAssistance(ctx context.Context, motion *creatureMot
 				if a == nil {
 					continue
 				}
-				if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.OwnerGUID, a.CharmerGUID, friend, creatureEnemy, true) {
+				if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, creatureEnemy, true) {
 					continue
 				}
 				a.AlreadyCallAssistance = true
@@ -8081,7 +8112,7 @@ func (s *Server) creatureFleeToGetAssistance(ctx context.Context, caller *creatu
 		if guid == live.GUID || a == nil {
 			continue
 		}
-		if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.OwnerGUID, a.CharmerGUID, friend, enemy, true) {
+		if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, enemy, true) {
 			continue
 		}
 		d := float32(distance3D(live.X, live.Y, live.Z, a.X, a.Y, a.Z))
@@ -9314,8 +9345,9 @@ func (s *Server) stepSummonedNonVehicleMotions(ctx context.Context, players []pl
 // runs there); not confused, stunned, fleeing, or distracted — distracted
 // rides DistractedUntil, confuse/stun/fear ride creatureHasControlLossAura
 // (the same aura-gate the Distract effect bridge uses), fleeing has no Go
-// model; civilian and REACT_PASSIVE ride the scan's isCreaturePassive guard
-// (civilian maps to passive in creatureReactState); hostility rides
+// model; REACT_PASSIVE rides the scan's isCreaturePassive guard and
+// civilian rides the scan loop head's FlagsExtra 0x2 gate (TriggerAlert
+// itself blocks civilians at CreatureAI.cpp:149); hostility rides
 // isAttackableFaction (the _IsTargetAcceptable friendly/targetable arms ride
 // the scan guard's GM/dead/ghost-visibility skips; the vehicle arm is
 // vacuous). The UNIT_STATE_SIGHTLESS pre-check of the relocation worker rides
@@ -9552,10 +9584,10 @@ func (s *Server) stepCreatureCombatPulse(ctx context.Context, motion *creatureMo
 }
 
 // regenerateCreatureHealth is Creature::RegenerateHealth (Creature.cpp:996-1029).
-// CanRegenerateHealth is always true here: _regenerateHealth defaults true
-// (Creature.cpp:261) and the SetRegenerateHealth bridge keeps the Go lock
-// inverted-false at zero value, so the lock only engages when a script
-// disables it. Controlled creatures (pet/charmed) use the spirit formula
+// CanRegenerateHealth rides motion.RegenHealthDisabled: _regenerateHealth
+// defaults true (Creature.cpp:261) and the template RegenHealth=0 leg seeds
+// the lock at spawn (loadCreatureStats + motionForLocked), while the
+// SetRegenerateHealth bridge and SmartAI toggle it at runtime. Controlled creatures (pet/charmed) use the spirit formula
 // with RATE_HEALTH = 1.0 (Go models no rate config — the player_regen.go:51
 // default); everyone else regens a third of max health per interval.
 // Documented deltas: the SPELL_AURA_MOD_HEALTH_REGEN_PERCENT (88) multiplier
@@ -16914,6 +16946,11 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 	// discarded (CallAllFunctions).
 	for _, motion := range removed {
 		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnRemove)
+		// Creature::RemoveFromWorld (Creature.cpp:319-320):
+		// sFormationMgr->RemoveCreatureFromGroup — the pruned member
+		// leaves the live formation roster (group dies when emptied);
+		// the DB row stays and respawn re-adds via SearchFormation.
+		s.removeFormationMember(ctx, motion)
 		// Unit::RemoveFromWorld (Unit.cpp:9789) drops the vehicle
 		// kit when the creature leaves the world — the grid-unload
 		// twin of this TTL prune (Creature::RemoveFromWorld,

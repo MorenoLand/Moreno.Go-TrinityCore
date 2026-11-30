@@ -575,6 +575,11 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	// The helper fires 31 then the RemoveFromWorld leg 37, in C++
 	// order (previously this leg fired 37 before 31, and 20 last).
 	s.fireServerDeleteCreature(ctx, m)
+	// Creature::RemoveFromWorld (Creature.cpp:319-320):
+	// sFormationMgr->RemoveCreatureFromGroup — the despawned member
+	// leaves the live formation roster (and the group dies when
+	// emptied); the DB row stays and respawn re-adds via SearchFormation.
+	s.removeFormationMember(ctx, m)
 	// Unit::RemoveFromWorld (Unit.cpp:9789) drops the vehicle kit
 	// when the creature leaves the world (Vehicle::Uninstall,
 	// Vehicle.cpp:123-124): the kit-drop runs after the delete
@@ -2931,9 +2936,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			checkfaction = b
 		}
 		s.motionMu.Lock()
-		faction, nonAggressive, health, evading, inCombat, unitFlags, ownerGUID, charmerGUID := motion.Faction, !creatureIsSightAggressive(motion), motion.Health, motion.Evading, motion.InCombat, motion.UnitFlags, motion.OwnerGUID, motion.CharmerGUID
+		faction, nonAggressive, health, evading, inCombat, unitFlags, flagsExtra, ownerGUID, charmerGUID := motion.Faction, !creatureIsSightAggressive(motion), motion.Health, motion.Evading, motion.InCombat, motion.UnitFlags, motion.FlagsExtra, motion.OwnerGUID, motion.CharmerGUID
 		s.motionMu.Unlock()
-		return []any{s.creatureCanAssistTo(faction, nonAggressive, health, evading, inCombat, unitFlags, ownerGUID, charmerGUID, friend, enemy, checkfaction)}, nil
+		return []any{s.creatureCanAssistTo(faction, nonAggressive, health, evading, inCombat, unitFlags, flagsExtra, ownerGUID, charmerGUID, friend, enemy, checkfaction)}, nil
 	}
 	// CanSwim is Creature::CanSwim (Creature.h:105):
 	// GetMovementTemplate().IsSwimAllowed() || IsPet(). The template
@@ -8962,6 +8967,13 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	if model == 0 {
 		return false
 	}
+	// Creature::UpdateEntry (Creature.cpp:652): LastUsedScriptID follows
+	// the new entry — the gossip reload guard keys off it, so the old
+	// entry's id would trip a spurious reload after a transform. The
+	// script name moves with it: the guard compares against
+	// scriptIDForName(motion.ScriptName).
+	var scriptName string
+	_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ScriptName, '') FROM creature_template WHERE entry = ?", newEntry).Scan(&scriptName)
 	stats := s.loadCreatureStats(ctx, newEntry)
 	// Creature::SelectLevel (Creature.cpp:1489-1498): urand(min, max).
 	minL, maxL := minLevel, maxLevel
@@ -8990,6 +9002,26 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// Creature::UpdateEntry sheathes melee when no addon row exists
 	// (Creature.cpp:562-563).
 	lowGUID := uint32(motion.GUID & 0x00FFFFFF)
+	// Game-event npcflag OR (creatures.go sweep twin): the active-event
+	// game_event_npcflag rows for this spawn OR into the template
+	// npcflag — a transform onto a WORLDEVENT template must not drop
+	// the event flag.
+	if active := s.activeEventList(ctx); len(active) > 0 {
+		q := "SELECT COALESCE(SUM(npcflag), 0) FROM game_event_npcflag WHERE guid = ? AND eventEntry IN ("
+		args := []any{lowGUID}
+		for i, e := range active {
+			if i > 0 {
+				q += ", "
+			}
+			q += "?"
+			args = append(args, e)
+		}
+		q += ")"
+		var eventFlag int64
+		if err := s.WorldStore.DB.QueryRowContext(ctx, q, args...).Scan(&eventFlag); err == nil {
+			npcFlag |= eventFlag
+		}
+	}
 	var addonProbe int64
 	hasAddon := s.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM creature_addon WHERE guid = ? LIMIT 1", lowGUID).Scan(&addonProbe) == nil
 	reactState, reactKnown, _ := s.loadCreatureReaction(ctx, newEntry)
@@ -9003,6 +9035,9 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	prevHealth := motion.Health
 	motion.Entry = newEntry
 	motion.EntryOverride = true
+	motion.ScriptName = scriptName
+	motion.LastUsedScriptID = scriptIDForName(scriptName)
+	motion.LastUsedScriptIDKnown = true
 	motion.DisplayID = model
 	motion.DisplayIDKnown = true
 	motion.NativeDisplayID = model
@@ -9014,9 +9049,23 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 		flags |= unitFlagInCombat
 	}
 	motion.UnitFlags = flags
+	motion.UnitFlags2 = uint32(unitFlags2)
 	motion.DynamicFlags = uint32(dynamicFlags)
 	motion.NPCFlags = uint32(npcFlag)
 	motion.NPCFlagsKnown = true
+	// The remaining template fields re-seat with the entry (Creature.cpp:
+	// 552-656): a transform must not leave the old template's extra
+	// flags, rank, type, movement template, flight/root, or mechanic
+	// immunity behind. SpellSchoolImmuneMask needs no copy — the immunity
+	// evals resolve it by entry (templateSchoolImmuneMaskByEntry).
+	motion.FlagsExtra = stats.FlagsExtra
+	motion.TypeFlags = stats.TypeFlags
+	motion.Rank = stats.Rank
+	motion.CreatureType = stats.CreatureType
+	motion.MoveFlight = stats.MoveFlight
+	motion.MoveRooted = stats.MoveRooted
+	motion.CanFly = stats.CanFly
+	motion.MechanicImmuneMask = stats.MechanicImmuneMask
 	motion.MoveGround = stats.MoveGround
 	motion.MoveSwim = stats.MoveSwim
 	motion.MoveChase = stats.MoveChase
@@ -9027,6 +9076,9 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 		attackTime = 2000
 	}
 	motion.AttackTime = attackTime
+	// Creature.cpp:588-590 sets BASE, OFF, and RANGED attack times —
+	// the old template's ranged time survived the transform before this.
+	motion.RangedAttackTime = stats.RangedAttackTime
 	// Creature::UpdateEntry(entry, data, updateLevel) (Creature.cpp:552):
 	// only SelectLevel is gated on updateLevel — with false the creature
 	// keeps its current level (SMART_ACTION_UPDATE_TEMPLATE rows all
@@ -9079,6 +9131,19 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	auraKey := creatureAuraKeyForMotion(motion)
 	s.motionMu.Unlock()
 
+	// Creature::UpdateEntry re-runs LoadCreaturesAddon (Creature.cpp:645):
+	// the new entry's addon mount/bytes/emote/auras apply on transform,
+	// not just the sheath probe above — same order as the spawn path
+	// (apply under the lock, auras after it).
+	addon := s.loadCreatureAddonRow(ctx, lowGUID, newEntry)
+	s.motionMu.Lock()
+	applyCreatureAddonToMotion(motion, addon)
+	// The addon can raise the mount flag, so the values broadcast below
+	// must carry the post-addon flags, not the pre-addon template word.
+	flags = motion.UnitFlags
+	s.motionMu.Unlock()
+	s.reapplyCreatureAddonAuras(ctx, motion)
+
 	// Unit::UpdateSpeed twin: the new template run rate feeds the aura
 	// fold (the SetSpeedRate twin's refresh path).
 	s.refreshCreatureRunSpeed(auraKey, guid)
@@ -9095,6 +9160,7 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	fields[unitFieldHealth] = newHealth
 	fields[unitFieldMaxHealth] = stats.MaxHealth
 	fields[unitFieldAttackTime] = attackTime
+	fields[unitFieldRangedAttackTime] = stats.RangedAttackTime
 	if boundingRadius > 0 {
 		scale := float64(stats.Scale)
 		if scale <= 0 {

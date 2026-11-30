@@ -276,6 +276,11 @@ func (s *Server) despawnAtEvade(ctx context.Context, m *creatureMotion, delay ti
 	// CREATURE_EVENT_ON_REMOVE (37)) fires from Creature::RemoveFromWorld
 	// (Creature.cpp:314) when a creature leaves the world.
 	s.fireCreatureLuaEvent(ctx, m, scripting.CreatureEventOnRemove)
+	// Creature::RemoveFromWorld (Creature.cpp:319-320):
+	// sFormationMgr->RemoveCreatureFromGroup — the evade-despawned
+	// member leaves the live formation roster (group dies when emptied);
+	// the DB row stays and respawn re-adds via SearchFormation.
+	s.removeFormationMember(ctx, m)
 }
 
 // processEvadeDespawns re-arms expired _DespawnAtEvade removals; called

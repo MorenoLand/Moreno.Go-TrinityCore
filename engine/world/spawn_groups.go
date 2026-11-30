@@ -389,6 +389,11 @@ func (s *Server) spawnGroupRemoveCreatureMotion(ctx context.Context, mapID, inst
 	destroyBuf.WriteU8(0)
 	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 	s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnRemove)
+	// Creature::RemoveFromWorld (Creature.cpp:319-320):
+	// sFormationMgr->RemoveCreatureFromGroup — the removed member
+	// leaves the live formation roster (group dies when emptied);
+	// the DB row stays and respawn re-adds via SearchFormation.
+	s.removeFormationMember(ctx, motion)
 	return motion
 }
 

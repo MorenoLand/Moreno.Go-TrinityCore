@@ -28,6 +28,10 @@ const (
 	// UpdateMovementFlags returns early for it, so scripts own the
 	// swim/fly/gravity flags outright.
 	creatureFlagExtraNoMoveFlagsUpdate = 0x00000200
+	// CREATURE_FLAG_EXTRA_IGNORE_PATHFINDING (CreatureData.h:66):
+	// Creature::Create (Creature.cpp:1180-1181) adds
+	// UNIT_STATE_IGNORE_PATHFINDING at creation.
+	creatureFlagExtraIgnorePathfinding = 0x20000000
 	// CREATURE_FLAG_EXTRA_IMMUNITY_KNOCKBACK (CreatureData.h:67):
 	// Creature.cpp:1184-1187 applies IMMUNITY_EFFECT KNOCK_BACK +
 	// KNOCK_BACK_DEST.
@@ -3190,6 +3194,11 @@ type creatureStats struct {
 	// the creature IsVehicle() from spawn (Unit::CreateVehicleKit,
 	// Unit.cpp:12047-12057 returns false without a Vehicle.dbc entry).
 	VehicleID uint32
+	// RegenHealth mirrors creature_template.RegenHealth: C++ seeds
+	// _regenerateHealth from it at creation (Creature.cpp:559), so a
+	// RegenHealth=0 template never regens (CanRegenerateHealth,
+	// Creature.h:285); motionForLocked seeds RegenHealthDisabled from it.
+	RegenHealth bool
 }
 
 func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureStats {
@@ -3208,6 +3217,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 			ReactState:       creatureReactAggressive,
 			Scale:            1,
 			MoveGround:       1,
+			RegenHealth:      true,
 			MoveSwim:         true,
 			MoveChase:        0,
 			MoveRandom:       0,
@@ -3236,6 +3246,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 		ReactState:       creatureReactAggressive,
 		Scale:            1,
 		MoveGround:       1,
+		RegenHealth:      true,
 		MoveSwim:         true,
 		MoveChase:        0,
 		MoveRandom:       0,
@@ -3252,6 +3263,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 	var modelid1 int64
 	var vehicleID int64
 	var hoverHeight float64
+	var regenHealth int64
 
 	row := s.WorldStore.DB.QueryRowContext(ctx, `SELECT 
 		COALESCE(maxlevel, 1), 
@@ -3281,9 +3293,10 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 		COALESCE(ct.scale, 1.0),
 		COALESCE(ct.modelid1, 0),
 		COALESCE(ct.VehicleId, 0),
-		COALESCE(ct.HoverHeight, 1.0)
+		COALESCE(ct.HoverHeight, 1.0),
+		COALESCE(ct.RegenHealth, 1)
 		FROM creature_template ct LEFT JOIN creature_template_movement ctm ON ctm.CreatureId = ct.entry WHERE ct.entry = ?`, entry)
-	if err := row.Scan(&maxlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight); err != nil {
+	if err := row.Scan(&maxlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth); err != nil {
 		return stats
 	}
 	if reactState, known, aiName := s.loadCreatureReaction(ctx, entry); known {
@@ -3296,6 +3309,7 @@ func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureSt
 	stats.Scale = float32(templateScale)
 	stats.Model = uint32(modelid1)
 	stats.VehicleID = uint32(vehicleID)
+	stats.RegenHealth = regenHealth != 0
 
 	if maxlevel < 1 {
 		maxlevel = 1
@@ -3566,7 +3580,9 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 			AttackTime:       st.AttackTime,
 			RangedAttackTime: st.RangedAttackTime,
 			CombatReach:      target.CombatReach,
-			Refreshed:        time.Now(),
+			// Creature::RegenerateHealth template leg (Creature.cpp:559).
+			RegenHealthDisabled: !st.RegenHealth,
+			Refreshed:           time.Now(),
 		}
 		applyCreatureAddonToMotion(motion, addon)
 		motions := s.motionMapLocked(target.Map, instanceID)
