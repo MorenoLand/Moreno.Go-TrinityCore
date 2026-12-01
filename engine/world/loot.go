@@ -3713,7 +3713,10 @@ func (s *session) storeTakenLootRow(ctx context.Context, loot *activeLootState, 
 	if res.IsStack {
 		slotForPush = 0xFFFFFFFF
 	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildLootItemPushResult(s.playerGUID, res.ClientBag, slotForPush, it.ItemEntry, it.Count, res.InventoryCount, it.RandomPropertyID), true)
+	// Player::StoreLootItem (Player.cpp:25130): SendNewItem(newitem, count,
+	// received=false, created=false, broadcast=true) — the push goes to
+	// the whole group, recipient included.
+	s.writeNewItemPushResult(s.groupID, buildLootItemPushResult(s.playerGUID, res.ClientBag, slotForPush, it.ItemEntry, it.Count, res.InventoryCount, it.RandomPropertyID))
 	s.sendPlayerUpdate()
 	// Loot::isLooted (Loot.h:236) via lootFullyLooted: a multi-drop row
 	// keeps the loot open until every current viewer takes their copy.
@@ -4466,7 +4469,10 @@ func (s *session) handleLootMasterGive(ctx context.Context, payload []byte) bool
 	if res.IsStack {
 		slotForPush = 0xFFFFFFFF
 	}
-	_ = targetSess.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildLootItemPushResult(targetGUID, res.ClientBag, slotForPush, it.ItemEntry, it.Count, res.InventoryCount, it.RandomPropertyID), true)
+	// HandleLootMasterGiveOpcode (LootHandler.cpp:479): SendNewItem(newitem,
+	// count, received=false, created=false, broadcast=true) — the push
+	// goes to the recipient's whole group, recipient included.
+	targetSess.writeNewItemPushResult(targetSess.groupID, buildLootItemPushResult(targetGUID, res.ClientBag, slotForPush, it.ItemEntry, it.Count, res.InventoryCount, it.RandomPropertyID))
 
 	// HandleLootMasterGiveOpcode (LootHandler.cpp:483-488): the give marks
 	// the row looted and notifies, with no fully-looted cleanup — the
@@ -5273,11 +5279,9 @@ func (s *Server) deliverGroupLootItem(roll *activeGroupRoll, winnerGUID uint64, 
 	if res != nil && !res.IsStack && res.ItemGUID != 0 {
 		winnerSess.bindLootSoulboundTradeable(ctx, winnerGUID, res.ItemGUID, deliveredItem, rollAllowed)
 	}
-	slotForPush := uint32(res.Slot)
-	if res.IsStack {
-		slotForPush = 0xFFFFFFFF
-	}
-	_ = winnerSess.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildLootItemPushResult(winnerGUID, res.ClientBag, slotForPush, deliveredItem, deliveredCount, res.InventoryCount, int32(roll.RandomPropID)), true)
+	// Group::CountTheRoll (Group.cpp:1555-1567/1632-1634) delivers a need /
+	// greed win with StoreNewItem only — no SendNewItem, so no
+	// SMSG_ITEM_PUSH_RESULT goes out. Go previously pushed one here.
 
 	s.lootMu.Lock()
 	cLoot := s.creatureLoot[rollLootObjectKey(roll)]
@@ -5390,7 +5394,10 @@ func (s *Server) deliverDisenchantMats(ctx context.Context, roll *activeGroupRol
 			if res.IsStack {
 				slotForPush = 0xFFFFFFFF
 			}
-			_ = winnerSess.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildLootItemPushResult(winnerGUID, res.ClientBag, slotForPush, m.item, m.count, res.InventoryCount, 0), true)
+			// Group::CountTheRoll disenchant arm (Group.cpp:1655) calls
+			// AutoStoreLoot(..., broadcast=true): the material push goes
+			// to the winner's whole group, winner included.
+			winnerSess.writeNewItemPushResult(winnerSess.groupID, buildLootItemPushResult(winnerGUID, res.ClientBag, slotForPush, m.item, m.count, res.InventoryCount, 0))
 		}
 	}
 

@@ -1265,6 +1265,13 @@ func (s *session) loadCreatureGossipOptions(ctx context.Context, menuID, npcFlag
 		id, icon, optionType, requiredFlags := row.id, row.icon, row.optionType, row.requiredFlags
 		actionMenuID, actionPoiID, coded, boxMoney := row.actionMenuID, row.actionPoiID, row.coded, row.boxMoney
 		message, boxMessage := row.message, row.boxMessage
+		// Player::PrepareGossipMenu (Player.cpp:14490-14494): an option
+		// type outside GOSSIP_OPTION_NONE..GOSSIP_OPTION_DUALSPEC_INFO
+		// hits the default arm and is hidden (with a sql error log); Go
+		// listed it as a dead option instead.
+		if optionType == 0 || optionType > 20 {
+			continue
+		}
 		// Player::PrepareGossipMenu (Player.cpp:14392): the npcflag gate
 		// has no zero-flag exemption — an option with OptionNpcFlag 0 never
 		// shows for a creature source.

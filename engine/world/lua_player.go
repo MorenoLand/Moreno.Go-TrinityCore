@@ -3107,7 +3107,9 @@ func (s *session) luaPlayer() *scripting.Object {
 		if res.IsStack {
 			slotForPush = 0xFFFFFFFF
 		}
-		_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, entry, count, res.InventoryCount, res.IsStack), true)
+		// PlayerMethods.h:2856/3444 (AddItem): SendNewItem(item, count,
+		// received=true, created=false) — chat defaults true.
+		_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, entry, count, res.InventoryCount, res.IsStack, true, false, true), true)
 		_ = s.sendInventoryItems(ctx)
 		s.sendPlayerUpdate()
 		if obj := s.sessionLuaItem(ctx, res.ItemGUID); obj != nil {

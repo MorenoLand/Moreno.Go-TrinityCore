@@ -848,12 +848,12 @@ func (s *session) processBuyItem(ctx context.Context, vendorGUID uint64, itemEnt
 	_ = s.write(uint16(protocol.OpcodeSMSG_BUY_ITEM), buildBuySucceeded(vendorGUID, slot, newCount, count), true)
 	// Player::_StoreOrEquipNewItem (Player.cpp:21885-21892): every vendor
 	// purchase answers SMSG_ITEM_PUSH_RESULT via SendNewItem(it,
-	// BuyCount*count, received=true, created=false, sendChatMessage=false)
-	// — received=1 "from npc", the (1,0,0) header buildItemPushResult
-	// writes; the slot is 0xFFFFFFFF when the items stacked onto an
+	// BuyCount*count, received=true, created=false, broadcast=false) —
+	// sendChatMessage defaults true (Player.h:1155), so the header is
+	// (1,0,1); the slot is 0xFFFFFFFF when the items stacked onto an
 	// existing pile (item->GetCount() != count arm), matching the loot
 	// path's slotForPush convention.
-	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, clientBag, pushSlot, itemEntry, uint32(amount), inventoryCount, pushStacked), true)
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, clientBag, pushSlot, itemEntry, uint32(amount), inventoryCount, pushStacked, true, false, true), true)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
 	s.debug("item bought from vendor", "account", s.accountName, "item", itemEntry, "count", count, "cost", totalCost, "extended_cost", extCost, "equip", !store)

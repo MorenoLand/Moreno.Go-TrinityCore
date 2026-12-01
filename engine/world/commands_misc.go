@@ -296,8 +296,11 @@ func (s *session) handleAddItemCommand(ctx context.Context, args []string) bool 
 }
 
 // sendAddItemPushResult mirrors the SendNewItem tail of HandleAddItemCommand
-// (cs_misc.cpp:1263-1268): SMSG_ITEM_PUSH_RESULT goes to the invoker and,
-// when the target is another player, to the target as well.
+// (cs_misc.cpp:1263-1268): the invoker always gets SendNewItem(item, count,
+// received=false, created=true) — chat defaults true — and, when the target
+// is another player, the target gets SendNewItem(item, count, received=true,
+// created=false), also with chat. SMSG_ITEM_PUSH_RESULT goes to the invoker
+// and, when the target is another player, to the target as well.
 func (s *session) sendAddItemPushResult(target *session, res *inventoryStoreResult, itemID, count uint32) {
 	if s == nil || res == nil {
 		return
@@ -306,9 +309,9 @@ func (s *session) sendAddItemPushResult(target *session, res *inventoryStoreResu
 	if res.IsStack {
 		slot = 0xFFFFFFFF
 	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slot, itemID, count, res.InventoryCount, res.IsStack), true)
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slot, itemID, count, res.InventoryCount, res.IsStack, false, true, true), true)
 	if target != nil && target != s && target.player != nil {
-		_ = target.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(target.playerGUID, res.ClientBag, slot, itemID, count, res.InventoryCount, res.IsStack), true)
+		_ = target.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(target.playerGUID, res.ClientBag, slot, itemID, count, res.InventoryCount, res.IsStack, true, false, true), true)
 	}
 }
 

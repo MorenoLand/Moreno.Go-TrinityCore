@@ -148,7 +148,10 @@ func (s *Server) grantChannelDeathItems(ctx context.Context, auras []*activeAura
 			if res.IsStack {
 				slotForPush = 0xFFFFFFFF
 			}
-			_ = caster.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(caster.playerGUID, res.ClientBag, slotForPush, effect.ItemType, count, res.InventoryCount, res.IsStack), true)
+			// AuraEffect::HandleChannelDeathItem (SpellAuraEffects.cpp:4751):
+			// SendNewItem(newitem, count, received=true, created=true),
+			// chat defaults true (Player.h:1155).
+			_ = caster.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(caster.playerGUID, res.ClientBag, slotForPush, effect.ItemType, count, res.InventoryCount, res.IsStack, true, true, true), true)
 		}
 	}
 }

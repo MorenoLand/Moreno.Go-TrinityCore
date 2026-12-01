@@ -5107,6 +5107,9 @@ func (s *session) handlePetitionBuy(ctx context.Context, payload []byte) bool {
 		s.playerGUID, petitionGUID, name)
 
 	_ = s.sendItemCreate(uint64(nextItemGUID), 5863, 1, clientBag, freeSlot)
+	// PetitionsHandler.cpp:203: SendNewItem(charter, 1, received=true,
+	// created=false) — chat defaults true (Player.h:1155).
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, clientBag, uint32(freeSlot), 5863, 1, s.inventoryItemCount(ctx, 5863), false, true, false, true), true)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
 	return true
@@ -5240,6 +5243,10 @@ func (s *session) handlePetitionBuyArena(ctx context.Context, r *protocol.Buffer
 		s.playerGUID, petitionGUID, name, pType)
 
 	_ = s.sendItemCreate(uint64(nextItemGUID), charterEntry, 1, clientBag, freeSlot)
+	// PetitionsHandler.cpp:203: SendNewItem(charter, 1, received=true,
+	// created=false) — chat defaults true (Player.h:1155); the shared tail
+	// covers the arena branch too.
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, clientBag, uint32(freeSlot), charterEntry, 1, s.inventoryItemCount(ctx, charterEntry), false, true, false, true), true)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
 	return true

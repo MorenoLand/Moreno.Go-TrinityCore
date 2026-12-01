@@ -2394,7 +2394,10 @@ func (s *session) handleItemRefund(ctx context.Context, payload []byte) bool {
 		if res.IsStack {
 			slotForPush = 0xFFFFFFFF
 		}
-		_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, g.entry, g.count, res.InventoryCount, res.IsStack), true)
+		// Player::RefundItem (Player.cpp:26668): SendNewItem(it, count,
+		// received=true, created=false, broadcast=true) — chat defaults
+		// true, and the broadcast leg sends the push to the whole group.
+		s.writeNewItemPushResult(s.groupID, buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, g.entry, g.count, res.InventoryCount, res.IsStack, true, false, true))
 	}
 
 	s.modifyPlayerMoney(ctx, int32(uint32(paidMoney)))

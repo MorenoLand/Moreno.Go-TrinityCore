@@ -408,7 +408,7 @@ func (s *session) applyQuestRewardGrants(ctx context.Context, view questRewardVi
 		s.despawnItem(fullGUID)
 	}
 	for _, grant := range grants {
-		if err := s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, grant.Bag, grant.Slot, grant.Entry, grant.Count, grant.InventoryCount, grant.Stacked), true); err != nil {
+		if err := s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, grant.Bag, grant.Slot, grant.Entry, grant.Count, grant.InventoryCount, grant.Stacked, true, false, false), true); err != nil {
 			return false
 		}
 		// Player::AddItemDurations (Player.cpp:12251): freshly granted
@@ -1212,12 +1212,24 @@ func resolveRewardClientBag(bagKey int64, equippedBags []equippedBagInfo) uint8 
 	return 0
 }
 
-func buildItemPushResult(playerGUID uint64, bag uint8, slot, entry, count, inventoryCount uint32, stacked bool) []byte {
+func buildItemPushResult(playerGUID uint64, bag uint8, slot, entry, count, inventoryCount uint32, stacked, received, created, sendChatMessage bool) []byte {
 	packet := protocol.NewBuffer(48)
 	packet.WriteU64(playerGUID)
-	packet.WriteU32(1)
-	packet.WriteU32(0)
-	packet.WriteU32(0)
+	if received {
+		packet.WriteU32(1)
+	} else {
+		packet.WriteU32(0)
+	}
+	if created {
+		packet.WriteU32(1)
+	} else {
+		packet.WriteU32(0)
+	}
+	if sendChatMessage {
+		packet.WriteU32(1)
+	} else {
+		packet.WriteU32(0)
+	}
 	packet.WriteU8(bag)
 	if stacked {
 		packet.WriteU32(^uint32(0))
@@ -1230,6 +1242,20 @@ func buildItemPushResult(playerGUID uint64, bag uint8, slot, entry, count, inven
 	packet.WriteU32(count)
 	packet.WriteU32(inventoryCount)
 	return packet.Bytes()
+}
+
+// writeNewItemPushResult mirrors the broadcast leg of Player::SendNewItem
+// (Player.cpp:14352-14355): broadcast=true with a group sends the push to
+// every group member (Group::BroadcastPacket, Group.cpp:1824 — the recipient
+// included, no extra direct write); ungrouped it goes direct.
+func (s *session) writeNewItemPushResult(groupID uint64, payload []byte) {
+	if s != nil && s.server != nil && groupID != 0 {
+		s.server.broadcastToGroup(groupID, uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), payload)
+		return
+	}
+	if s != nil {
+		_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), payload, true)
+	}
 }
 
 // calculateQuestHonorGain mirrors Quest::CalculateHonorGain

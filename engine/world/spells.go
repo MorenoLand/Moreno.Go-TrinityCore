@@ -57208,12 +57208,14 @@ func (s *session) handleEffectCreateItem(ctx context.Context, targetGUID uint64,
 		}
 	}
 	// Spell::DoCreateItem (SpellEffects.cpp:1666): a successful craft fires
-	// Player::SendNewItem (Player.cpp:14334-14358) — received=1, created=1
-	// (bgType is unmodeled in Go, so every craft counts as created),
-	// chat=1 (C++ default true, Player.h:1155). Go previously landed
-	// crafted items silently. C++ sends one packet per created item when a
-	// craft splits across stacks; Go sends one for the primary stack.
-	s.sendCraftedItemPushResult(playerGUID, res, itemType, uint32(count), craftedRandomProperty)
+	// Player::SendNewItem (Player.cpp:14334-14358) — received=1, created =
+	// (bgType == 0), chat=1 (C++ default true, Player.h:1155). Only the six
+	// battleground-mark crafts set bgType (SpellEffects.cpp:1568-1585), so
+	// only they send created=0; Strand of the Ancients marks are not in
+	// the switch and keep created=1. Go previously landed crafted items
+	// silently. C++ sends one packet per created item when a craft splits
+	// across stacks; Go sends one for the primary stack.
+	s.sendCraftedItemPushResult(playerGUID, res, itemType, uint32(count), craftedRandomProperty, !isBattlegroundMarkSpell(spell.ID))
 	// Spell::DoCreateItem (SpellEffects.cpp:1666): a successful craft grows
 	// the profession skill.
 	s.updateCraftSkill(ctx, spell.ID)
@@ -57227,13 +57229,20 @@ func (s *session) handleEffectCreateItem(ctx context.Context, targetGUID uint64,
 	}
 }
 
+// isBattlegroundMarkSpell reports whether a DoCreateItem spell is one of
+// the six battleground-mark crafts (Battleground.h BattlegroundMarks,
+// SpellEffects.cpp:1568-1585): only those set bgType in DoCreateItem, so
+// only they send created=false on the SendNewItem push.
+func isBattlegroundMarkSpell(spellID uint32) bool {
+	return spellID >= 24950 && spellID <= 24955
+}
+
 // sendCraftedItemPushResult mirrors Player::SendNewItem
 // (Player.cpp:14334-14358) for the DoCreateItem path: the crafted item is
-// announced with received=1, created=1, sendChatMessage=1 and the rolled
-// random property id. The shared buildItemPushResult hardcodes the
-// (1,0,0) quest/loot flags and drops the property, so crafts need their
-// own builder.
-func (s *session) sendCraftedItemPushResult(playerGUID uint64, res *inventoryStoreResult, itemEntry, count, randomPropertyID uint32) {
+// announced with received=1, created as passed, sendChatMessage=1 and the
+// rolled random property id. The shared buildItemPushResult drops the
+// property, so crafts need their own builder.
+func (s *session) sendCraftedItemPushResult(playerGUID uint64, res *inventoryStoreResult, itemEntry, count, randomPropertyID uint32, created bool) {
 	if res == nil {
 		return
 	}
@@ -57244,7 +57253,11 @@ func (s *session) sendCraftedItemPushResult(playerGUID uint64, res *inventorySto
 	packet := protocol.NewBuffer(48)
 	packet.WriteU64(playerGUID)
 	packet.WriteU32(1)
-	packet.WriteU32(1)
+	if created {
+		packet.WriteU32(1)
+	} else {
+		packet.WriteU32(0)
+	}
 	packet.WriteU32(1)
 	packet.WriteU8(res.ClientBag)
 	packet.WriteU32(slotForPush)
@@ -57407,13 +57420,14 @@ func (s *session) handleEffectSummonChangeItem(ctx context.Context, castItemGUID
 		}
 		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET enchantments = ?, durability = ? WHERE guid = ?", oldEnchantments, newDurability, int64(res.ItemGUID))
 	}
-	// Player::SendNewItem (Player.cpp:16404): SMSG_ITEM_PUSH_RESULT for the
-	// transformed item, like the quest-reward grant path.
+	// Spell::EffectSummonChangeItem (SpellEffects.cpp:2116/2162):
+	// SendNewItem(pNewItem, 1, received=true, created=false) — chat
+	// defaults true (Player.h:1155).
 	slotForPush := uint32(res.Slot)
 	if res.IsStack {
 		slotForPush = 0xFFFFFFFF
 	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, eff.ItemType, 1, res.InventoryCount, res.IsStack), true)
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, eff.ItemType, 1, res.InventoryCount, res.IsStack, true, false, true), true)
 }
 
 // handleEffectCreateRandomItem mirrors Spell::EffectCreateRandomItem

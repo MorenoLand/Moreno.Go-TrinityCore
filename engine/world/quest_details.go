@@ -1185,6 +1185,9 @@ func (s *session) grantQuestStartItem(ctx context.Context, itemEntry, count uint
 	if startDuration > 0 {
 		_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_TIME_UPDATE), protocol.BuildItemTimeUpdate(nextGUID|(uint64(0x4000)<<48), uint32(startDuration)), true)
 	}
+	// Player::GiveQuestSourceItem (Player.cpp:16067): SendNewItem(item,
+	// count, received=true, created=false) — chat defaults true.
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, 0, uint32(freeSlot), itemEntry, count, s.inventoryItemCount(ctx, itemEntry), false, true, false, true), true)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
 }
