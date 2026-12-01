@@ -169,7 +169,10 @@ func (s *session) failQuest(ctx context.Context, questID uint32) {
 	for slot := 0; slot < playerQuestLogSlots; slot++ {
 		if s.player.QuestLog[slot].QuestID == questID {
 			s.player.QuestLog[slot].Timer = 1
-			s.player.QuestLog[slot].State = questSlotStateFail
+			// Player::SetQuestSlotState (Player.cpp:16476) is SetFlag: the
+			// FAIL bit is ORed on, so failing a COMPLETE timed
+			// completed-at-start quest keeps the COMPLETE bit (state 3).
+			s.player.QuestLog[slot].State |= questSlotStateFail
 			s.sendPlayerQuestLogUpdate(slot)
 			break
 		}

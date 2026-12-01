@@ -2054,7 +2054,10 @@ func (s *session) completeQuest(ctx context.Context, questID uint32) {
 	if s.player != nil {
 		for slot := 0; slot < playerQuestLogSlots; slot++ {
 			if s.player.QuestLog[slot].QuestID == questID {
-				s.player.QuestLog[slot].State = questCompleteStateFlag(questStatusComplete)
+				// Player::SetQuestSlotState (Player.cpp:16476) is SetFlag:
+				// the COMPLETE bit is ORed on, so a FAIL bit already set
+				// (a failed timed quest completed by script) survives.
+				s.player.QuestLog[slot].State |= questCompleteStateFlag(questStatusComplete)
 				s.sendPlayerQuestLogUpdate(slot)
 				break
 			}
@@ -2102,6 +2105,9 @@ func (s *session) incompleteQuest(ctx context.Context, questID uint32) {
 // separate arms, so a quest whose objectives are not yet done is NOT
 // completed by this call.
 func (s *session) areaExploredOrEventHappens(ctx context.Context, questID uint32) {
+	if questID == 0 {
+		return
+	}
 	if s == nil || s.player == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return
 	}
