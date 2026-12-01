@@ -1199,6 +1199,16 @@ func (l *activeLootState) broadcastRemoved(slot uint8) {
 	}
 }
 
+// questItemMaxStackSize mirrors ItemTemplate::GetMaxStackSize
+// (ItemTemplate.h:686-689): a Stackable of 0 or below, or INT32_MAX,
+// stacks to 0x7FFFFFFE, not to the raw value.
+func questItemMaxStackSize(stackable int64) int64 {
+	if stackable == 2147483647 || stackable <= 0 {
+		return 0x7FFFFFFE
+	}
+	return stackable
+}
+
 // hasQuestForItem mirrors Player::HasQuestForItem (Player.cpp:16945-16998)
 // with turnIn=false: true when the session holds an incomplete quest that
 // still needs itemID, either as a RequiredItemId objective (quest-log item
@@ -1280,7 +1290,7 @@ func (s *session) hasQuestForItem(ctx context.Context, itemID uint32) bool {
 				if owned < dropQty[j] {
 					return true
 				}
-			} else if stackable > 0 && owned < stackable {
+			} else if owned < questItemMaxStackSize(stackable) {
 				return true
 			}
 		}
@@ -1374,7 +1384,7 @@ func (s *session) hasQuestForItemEx(ctx context.Context, itemID uint32, excludeQ
 				if owned < dropQty[j] || turnIn {
 					return true
 				}
-			} else if stackable > 0 && owned < stackable {
+			} else if owned < questItemMaxStackSize(stackable) {
 				return true
 			}
 		}

@@ -972,13 +972,15 @@ func (s *session) spilloverOnlyReputation(ctx context.Context, factionID uint32,
 	s.applyReputationSpillover(ctx, factionID, gain, true)
 }
 
-// questReputationChanged mirrors Player::ReputationChanged and
-// Player::ReputationChanged2 (Player.cpp:16893-16941): a standing change
-// re-scans the quest log for quests with a matching rep objective
-// (RepObjectiveFaction/Value and the Faction2 pair). An incomplete quest
-// whose threshold is now met completes (gated by CanCompleteQuest); a
-// complete quest that fell below its threshold flips back via
-// IncompleteQuest.
+// questReputationChanged mirrors Player::ReputationChanged
+// (Player.cpp:16889-16915): a standing change re-scans the quest log for
+// quests with a matching RepObjectiveFaction/Value objective. An
+// incomplete quest whose threshold is now met completes (gated by
+// CanCompleteQuest); a complete quest that fell below its threshold flips
+// back via IncompleteQuest. Player::ReputationChanged2 (Player.cpp:16917)
+// is dead in C++ — zero call sites tree-wide, and CanCompleteQuest checks
+// the first rep objective only — so the Faction2 pair is not evaluated
+// here.
 func (s *session) questReputationChanged(ctx context.Context, factionID uint32) {
 	if s == nil || s.player == nil || factionID == 0 || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return
@@ -990,20 +992,14 @@ func (s *session) questReputationChanged(ctx context.Context, factionID uint32) 
 		if questID == 0 {
 			continue
 		}
-		var fac1, val1, fac2, val2 int64
-		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(RepObjectiveFaction, 0), COALESCE(RepObjectiveValue, 0), COALESCE(RepObjectiveFaction2, 0), COALESCE(RepObjectiveValue2, 0) FROM quest_template WHERE ID = ?", questID).Scan(&fac1, &val1, &fac2, &val2); err != nil {
+		var fac1, val1 int64
+		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(RepObjectiveFaction, 0), COALESCE(RepObjectiveValue, 0) FROM quest_template WHERE ID = ?", questID).Scan(&fac1, &val1); err != nil {
 			continue
 		}
-		threshold := int64(0)
-		matched := false
-		if fac1 == int64(factionID) {
-			threshold, matched = val1, true
-		} else if fac2 == int64(factionID) {
-			threshold, matched = val2, true
-		}
-		if !matched {
+		if fac1 != int64(factionID) {
 			continue
 		}
+		threshold := val1
 		status, err := s.characterQuestStatus(ctx, questID)
 		if err != nil {
 			continue

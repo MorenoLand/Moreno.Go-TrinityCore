@@ -1998,6 +1998,9 @@ func (s *session) sendQuestgiverStatusMultiple(ctx context.Context) bool {
 // (Player.cpp:17003-17009): SMSG_QUESTUPDATE_COMPLETE carries the quest id
 // (uint32).
 func (s *session) sendQuestComplete(questID uint32) {
+	if questID == 0 {
+		return
+	}
 	packet := protocol.NewBuffer(4)
 	packet.WriteU32(questID)
 	_ = s.write(uint16(protocol.OpcodeSMSG_QUESTUPDATE_COMPLETE), packet.Bytes(), true)

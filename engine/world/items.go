@@ -6991,6 +6991,10 @@ func (s *session) handleRepairItem(ctx context.Context, payload []byte) bool {
 				}
 			} else if s.player.Money >= cost {
 				s.modifyPlayerMoney(ctx, -int32(cost))
+				// Player::DurabilityRepair (Player.cpp:5096) pays through
+				// ModifyMoney -> SetMoney -> MoneyChanged, so the
+				// required-money quest scan runs on the repair.
+				s.questMoneyChanged(ctx)
 				_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
 				repaired = true
 			}
@@ -7079,6 +7083,11 @@ func (s *session) handleRepairItem(ctx context.Context, payload []byte) bool {
 					for _, item := range toRepair {
 						if s.player.Money >= item.cost {
 							s.modifyPlayerMoney(ctx, -int32(item.cost))
+							// Player::DurabilityRepairAll (Player.cpp:4996-5010)
+							// repairs per item through ModifyMoney -> SetMoney
+							// -> MoneyChanged, so the required-money quest scan
+							// runs on each repair.
+							s.questMoneyChanged(ctx)
 							_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET durability = ? WHERE guid = ?", item.maxD, item.guid)
 							repaired = true
 						}
@@ -7390,6 +7399,10 @@ func (s *session) durabilityRepairItem(ctx context.Context, itemGUID uint64, ent
 			return 0, false
 		}
 		s.modifyPlayerMoney(ctx, -int32(price))
+		// Player::DurabilityRepair (Player.cpp:5096) pays through
+		// ModifyMoney -> SetMoney -> MoneyChanged, so the required-money
+		// quest scan runs on the repair.
+		s.questMoneyChanged(ctx)
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, `UPDATE characters SET money = ? WHERE guid = ?`, s.player.Money, s.playerGUID)
 	}
 	_, _ = s.server.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET durability = ? WHERE guid = ?`, maxDur, itemGUID)
