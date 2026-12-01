@@ -672,33 +672,10 @@ func (s *session) processBuyItem(ctx context.Context, vendorGUID uint64, itemEnt
 	if buyCount <= 0 {
 		buyCount = 1
 	}
-	// Player.cpp:22041-22049: a count whose BuyPrice product would pass
-	// MAX_MONEY_AMOUNT is clamped (cheat log) and the reduced buy completes —
-	// never a silent abort.
 	goldRequired := extCost == 0 || flagsExtra&int64(itemFlag2DontIgnoreBuyPrice) != 0
-	if goldRequired && buyPrice > 0 {
-		if moneyCap := maxMoneyAmount / uint32(buyPrice); count > moneyCap {
-			s.debug("vendor buy count clamped to MAX_MONEY_AMOUNT", "account", s.accountName, "item", itemEntry, "count", count)
-			if moneyCap == 0 {
-				return true
-			}
-			count = uint32(uint8(moneyCap))
-		}
-	}
 	amount := uint64(count) * uint64(buyCount)
 	if amount > uint64(^uint32(0)) {
 		return true
-	}
-	// Player.cpp:22063-22085: price = pProto->BuyPrice * count; then
-	// price = uint32(floor(price * GetReputationPriceDiscount(creature))) — the discount is floored
-	// on the TOTAL, not the unit price, so multi-count buys can differ by whole coppers from the
-	// floored-unit form. IsGoldRequired gates the whole block.
-	var totalCost uint32
-	if goldRequired && buyPrice > 0 {
-		if uint64(buyPrice) > uint64(^uint32(0))/uint64(count) {
-			return true
-		}
-		totalCost = uint32(math.Floor(float64(float32(uint32(buyPrice)*count) * s.vendorReputationPriceDiscount(ctx, vendorEntry))))
 	}
 	// Player.cpp:21983-21995: the stock pre-check is feasibility only — the
 	// counter itself moves after the item exists (Player.cpp:21873-21877),
@@ -726,6 +703,34 @@ func (s *session) processBuyItem(ctx context.Context, vendorGUID uint64, itemEnt
 			s.debug("vendor item has wrong ExtendedCost id", "account", s.accountName, "item", itemEntry, "extendedCost", extCost)
 		}
 		return true
+	}
+	// Player.cpp:22041-22049: the money-cap clamp runs here, inside the
+	// price block AFTER the stock, reputation and extended-cost gates —
+	// those gates read the unclamped count, so a 255-count buy of a
+	// limited-stock item still answers ITEM_ALREADY_SOLD instead of
+	// silently shrinking to the clamped count. A count whose BuyPrice
+	// product would pass MAX_MONEY_AMOUNT is clamped (cheat log) and
+	// the reduced buy completes — never a silent abort.
+	if goldRequired && buyPrice > 0 {
+		if moneyCap := maxMoneyAmount / uint32(buyPrice); count > moneyCap {
+			s.debug("vendor buy count clamped to MAX_MONEY_AMOUNT", "account", s.accountName, "item", itemEntry, "count", count)
+			if moneyCap == 0 {
+				return true
+			}
+			count = uint32(uint8(moneyCap))
+		}
+	}
+	amount = uint64(count) * uint64(buyCount)
+	// Player.cpp:22063-22085: price = pProto->BuyPrice * count; then
+	// price = uint32(floor(price * GetReputationPriceDiscount(creature))) — the discount is floored
+	// on the TOTAL, not the unit price, so multi-count buys can differ by whole coppers from the
+	// floored-unit form. IsGoldRequired gates the whole block.
+	var totalCost uint32
+	if goldRequired && buyPrice > 0 {
+		if uint64(buyPrice) > uint64(^uint32(0))/uint64(count) {
+			return true
+		}
+		totalCost = uint32(math.Floor(float64(float32(uint32(buyPrice)*count) * s.vendorReputationPriceDiscount(ctx, vendorEntry))))
 	}
 	if s.player.Money < totalCost {
 		_ = s.write(uint16(protocol.OpcodeSMSG_BUY_FAILED), buildBuyFailed(vendorGUID, itemEntry, buyErrNotEnoughMoney), true)

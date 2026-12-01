@@ -1123,6 +1123,15 @@ func (s *session) beginTaxiFlight(ctx context.Context, nodes []uint32, pathIDs [
 	// first, the generator resets on activation). A temp-unsummoned pet above
 	// makes the pet leg a no-op when mounted; with no mount it still applies.
 	s.combatStopWithPets(ctx, false)
+	// FlightPathMovementGenerator::DoReset (FlightPathMovementGenerator.cpp:74-75):
+	// taking off sets REMOVE_CLIENT_CONTROL | TAXI_FLIGHT, after the combat
+	// stop above — the interrupt and natural-arrival legs clear them
+	// (DoFinalize :159, CleanupAfterTaxiFlight Player.cpp:21713-21718).
+	// The activation gates read REMOVE_CLIENT_CONTROL for the
+	// possessed/mind-controlled drop (Player.cpp:21527-21528), so a
+	// flying player now trips them like C++.
+	s.player.UnitFlags |= unitFlagRemoveClientControl | unitFlagTaxiFlight
+	s.sendPlayerUpdate()
 	if chargeFirstHop {
 		// Player::ActivateTaxiPathTo (Player.cpp:21668): the first leg is
 		// deducted at departure; later legs on hop arrival.
@@ -1435,6 +1444,7 @@ func (s *session) finishTaxiArrival(f *taxiFlight) {
 		s.castSpellDirect(context.Background(), 2479, s.playerGUID)
 	}
 	s.taxiDismount()
+	s.clearTaxiFlightFlags()
 	s.clearTaxiBenchmarkMode()
 	// FlightPathMovementGenerator::DoFinalize
 	// (FlightPathMovementGenerator.cpp:164-175): on natural arrival the
@@ -1458,6 +1468,20 @@ func (s *session) finishTaxiArrival(f *taxiFlight) {
 // isInFlight mirrors Unit::IsInFlight (UNIT_STATE_IN_FLIGHT).
 func (s *session) isInFlight() bool {
 	return s.inFlight
+}
+
+// clearTaxiFlightFlags mirrors the flag-clear leg shared by
+// FlightPathMovementGenerator::DoFinalize (FlightPathMovementGenerator.cpp:159)
+// and Player::CleanupAfterTaxiFlight (Player.cpp:21713-21718): the flight-end
+// legs clear REMOVE_CLIENT_CONTROL | TAXI_FLIGHT, set at takeoff by DoReset.
+func (s *session) clearTaxiFlightFlags() {
+	if s == nil || s.player == nil {
+		return
+	}
+	if s.player.UnitFlags&(unitFlagRemoveClientControl|unitFlagTaxiFlight) != 0 {
+		s.player.UnitFlags &^= unitFlagRemoveClientControl | unitFlagTaxiFlight
+		s.sendPlayerUpdate()
+	}
 }
 
 // clearTaxiBenchmarkMode mirrors FlightPathMovementGenerator::DoFinalize
@@ -1508,6 +1532,7 @@ func (s *session) endTaxiFlight() (uint32, bool) {
 	}
 	s.player.TaxiPath = ""
 	s.taxiDismount()
+	s.clearTaxiFlightFlags()
 	s.clearTaxiBenchmarkMode()
 	return dest, ok
 }

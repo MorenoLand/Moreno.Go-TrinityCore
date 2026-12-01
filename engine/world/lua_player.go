@@ -467,6 +467,19 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.sendPlayerUpdate()
 		return []any{}, nil
 	}
+	// InitDisplayIds is Player::InitDisplayIds (Player.cpp:21815-21839):
+	// the display and native display reset to the race male/female
+	// display by gender (ChrRaces.dbc, the same row the values builder
+	// reads). Go derives both from the race row, so the reset clears
+	// the live transform display and the native override; a shapeshift
+	// form display drops until the next shapeshift recalc, like DeMorph.
+	methods["InitDisplayIds"] = func(_ context.Context, _ []any) ([]any, error) {
+		state.TransformDisplayID = 0
+		state.NativeDisplayIDOverride = 0
+		state.NativeDisplayIDOverrideSet = false
+		s.sendPlayerUpdate()
+		return []any{}, nil
+	}
 	// DeMorph is Unit::DeMorph (Unit.cpp:3321-3323): SetDisplayId
 	// of the native display. Go display reads the transform display
 	// while set, else the race display, so DeMorph clears the
