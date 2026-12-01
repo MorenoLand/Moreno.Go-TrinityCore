@@ -2419,6 +2419,48 @@ func (s *Server) reseatRespawnedEntry(ctx context.Context, motion *creatureMotio
 	}
 }
 
+// respawnCreatureRerollLevel mirrors the Creature::Respawn SelectLevel leg
+// (Creature.cpp:2181): a respawned creature re-rolls urand(minlevel,
+// maxlevel) like the spawn roll (Creature::SelectLevel, :1489-1498, via
+// selectCreatureLevel). C++ Respawn calls SelectLevel alone — no
+// UpdateLevelDependantStats — so only the level moves; MaxHealth, damage
+// and armor stay at the previous incarnation's values. The roll runs after
+// reseatRespawnedEntry, matching C++ order (UpdateEntry(original) :2178
+// precedes SelectLevel :2181), and LevelKnown latches the roll so the sweep
+// does not re-affirm the template maxlevel over it (the motionForLocked
+// spawn-roll pattern). Returns the rolled level, 0 without a live motion.
+func (s *Server) respawnCreatureRerollLevel(ctx context.Context, motion *creatureMotion) uint32 {
+	if s == nil || motion == nil {
+		return 0
+	}
+	s.motionMu.Lock()
+	entry, level := motion.Entry, motion.Level
+	s.motionMu.Unlock()
+	if entry == 0 {
+		return level
+	}
+	st := s.loadCreatureStats(ctx, entry)
+	rolled := selectCreatureLevel(st.MinLevel, st.Level)
+	s.motionMu.Lock()
+	motion.Level = rolled
+	motion.LevelKnown = rolled != st.Level
+	s.motionMu.Unlock()
+	return rolled
+}
+
+// resetCreaturePickpocketRestore mirrors the Creature::Respawn
+// ResetPickPocketRefillTimer leg (Creature.cpp:2175, Creature.h:213):
+// the refill timestamp dies with the old incarnation, so the respawned
+// creature can be pickpocketed again at once.
+func (s *Server) resetCreaturePickpocketRestore(mapID, instanceID uint32, guid uint64) {
+	if s == nil {
+		return
+	}
+	s.lootMu.Lock()
+	delete(s.pickpocketLootRestore, lootObjectKey{MapID: mapID, InstanceID: instanceID, GUID: guid})
+	s.lootMu.Unlock()
+}
+
 func (s *Server) scheduleInstanceCreatureRespawn(ctx context.Context, target combatTarget, health uint32, now time.Time) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || target.InstanceID == 0 {
 		return
@@ -2827,12 +2869,15 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 
 // processCreatureRespawns restores expired spawns; called from world tick.
 // Reference: Creature::Respawn (Creature.cpp:2156-2215). The C++ force,
-// entry/display re-selection (UpdateEntry/SelectLevel/random display
-// gender), MotionMaster re-init, InitializeReactState, ai->Reset(), pool
-// membership, and corpse-removal/despawn legs have no Go analog — no corpse
-// objects, no spawn pools, no MotionMaster, and Lua CREATURE_EVENT_ON_SPAWN
-// (5) is the AI re-init point. Respawn only restores the recorded spawn
-// health/position and clears the combat flags; the motion's own threat
+// entry re-selection (UpdateEntry/random display gender), MotionMaster
+// re-init, pool membership, and corpse-removal/despawn legs have no Go
+// analog — no corpse objects, no spawn pools, no MotionMaster, and Lua
+// CREATURE_EVENT_ON_SPAWN (5) is the AI re-init point. The SelectLevel
+// re-roll (Creature.cpp:2181) runs in respawnCreatureRerollLevel, the
+// react-state re-init rides the ReactStateKnown reset (the sweep
+// re-derives it), and ai->Reset() runs as BossAI.OnReset below. Respawn
+// otherwise restores the recorded spawn health/position and clears the
+// combat flags; the motion's own threat
 // table is already empty from the death chain (cleared at the kill site,
 // and the dead unit was dropped from everyone else's table by
 // removeThreatVictimFromAllLists), so no threat reset is needed here.
@@ -3084,6 +3129,7 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 				motion.LevelKnown = false
 				motion.DynamicFlagsKnown = false
 				motion.PhaseMaskKnown = false
+				motion.ReactStateKnown = false
 				// Creature::JUST_RESPAWNED (Creature.cpp:2121-2125):
 				// SetLootRecipient(nullptr) + ResetPlayerDamageReq().
 				motion.TapPlayerGUID, motion.TapGroupID = 0, 0
@@ -3119,8 +3165,14 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 				}
 			}
 			s.reseatRespawnedEntry(ctx, motion, respawn.Entry)
+			rolledLevel := s.respawnCreatureRerollLevel(ctx, motion)
+			s.resetCreaturePickpocketRestore(broadcastMap, 0, rawGUID)
 			s.clearLootState(broadcastMap, 0, rawGUID)
-			s.broadcastCreatureValuesUpdateInInstance(broadcastMap, 0, rawGUID, map[int]uint32{unitFieldHealth: respawn.Health, unitFieldDynamicFlags: 0})
+			respawnValues := map[int]uint32{unitFieldHealth: respawn.Health, unitFieldDynamicFlags: 0}
+			if rolledLevel > 0 {
+				respawnValues[unitFieldLevel] = rolledLevel
+			}
+			s.broadcastCreatureValuesUpdateInInstance(broadcastMap, 0, rawGUID, respawnValues)
 			// Eluna CREATURE_EVENT_ON_SPAWN (5), with the event-23 On_Reset
 			// pre-fire (Eluna::JustRespawned, CreatureHooks.cpp:210-216).
 			if motion != nil {
@@ -3221,6 +3273,7 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 			motion.LevelKnown = false
 			motion.DynamicFlagsKnown = false
 			motion.PhaseMaskKnown = false
+			motion.ReactStateKnown = false
 			motion.Refreshed = now
 			// Creature::JUST_RESPAWNED (Creature.cpp:2121-2125):
 			// SetLootRecipient(nullptr) + ResetPlayerDamageReq().
@@ -3238,6 +3291,8 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 		}
 		s.motionMu.Unlock()
 		s.reseatRespawnedEntry(ctx, motion, respawn.Entry)
+		rolledLevel := s.respawnCreatureRerollLevel(ctx, motion)
+		s.resetCreaturePickpocketRestore(item.key.MapID, item.key.InstanceID, creatureWorldGUID(respawn.GUID, respawn.Entry))
 		s.clearLootState(item.key.MapID, item.key.InstanceID, creatureWorldGUID(respawn.GUID, respawn.Entry))
 		if motion != nil {
 			// Respawn Vehicle::Reset ejects all passengers and
@@ -3261,7 +3316,11 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 			// Creature.cpp:2198, runs ai->Reset()); the Lua On_Reset
 			// pre-fire above runs ahead of it, as in evade.
 			motion.LootMode = lootModeDefault
-			s.broadcastCreatureValuesUpdateInInstance(item.key.MapID, item.key.InstanceID, motion.GUID, map[int]uint32{unitFieldHealth: motion.Health, unitFieldDynamicFlags: 0})
+			respawnValues := map[int]uint32{unitFieldHealth: motion.Health, unitFieldDynamicFlags: 0}
+			if rolledLevel > 0 {
+				respawnValues[unitFieldLevel] = rolledLevel
+			}
+			s.broadcastCreatureValuesUpdateInInstance(item.key.MapID, item.key.InstanceID, motion.GUID, respawnValues)
 		}
 		s.deleteCreatureRespawnRow(ctx, respawn.GUID, respawn.Map, respawn.InstanceID)
 	}

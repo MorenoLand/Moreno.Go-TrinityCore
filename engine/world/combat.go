@@ -3665,7 +3665,11 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 	target.CombatReach = st.CombatReach
 	if curHealth.Valid {
 		if curHealth.Int64 > 0 {
-			target.Health = uint32(curHealth.Int64)
+			// Creature::SetSpawnHealth (Creature.cpp:1819-1843): the DB
+			// curhealth scales by the rank health mod (min 1) unless the
+			// template regenerates, when spawn health is MaxHealth — the
+			// sweep's creatureSpawnHealth twin.
+			target.Health = creatureSpawnHealth(st.RegenHealth, uint32(curHealth.Int64), st.MaxHealth, s.creatureRankHealthMod(st.Rank))
 		} else {
 			target.Health = st.Health
 		}
@@ -3703,27 +3707,37 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 		addon := s.loadCreatureAddonRow(ctx, lowGUID, uint32(entry))
 		combatZ := target.Z + s.creatureHoverSpawnOffset(target.Map, target.X, target.Y, target.Z, st.MoveGround, st.MoveFlight, st.HoverHeight, st.FlagsExtra, addon.Bytes1)
 		motion := &creatureMotion{
-			GUID:            target.GUID,
-			DisplayID:       st.Model, // native template display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
-			NativeDisplayID: st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model
-			LootMode:        lootModeDefault,
-			Entry:           uint32(entry),
-			Map:             target.Map,
-			InstanceID:      instanceID,
-			HomeX:           target.X,
-			HomeY:           target.Y,
-			HomeZ:           combatZ,
-			X:               target.X,
-			Y:               target.Y,
-			Z:               combatZ,
-			Speed:           2.5,
-			RunSpeed:        7.0,
-			UnitFlags:       target.UnitFlags,
-			FlagsExtra:      target.FlagsExtra,
-			TypeFlags:       st.TypeFlags,
-			Rank:            st.Rank,
-			UnitClass:       st.UnitClass,
-			Health:          target.Health,
+			GUID:               target.GUID,
+			DisplayID:          st.Model, // native template display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
+			NativeDisplayID:    st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model
+			LootMode:           lootModeDefault,
+			Entry:              uint32(entry),
+			Map:                target.Map,
+			InstanceID:         instanceID,
+			HomeX:              target.X,
+			HomeY:              target.Y,
+			HomeZ:              combatZ,
+			X:                  target.X,
+			Y:                  target.Y,
+			Z:                  combatZ,
+			Speed:              2.5,
+			RunSpeed:           7.0,
+			UnitFlags:          target.UnitFlags,
+			FlagsExtra:         target.FlagsExtra,
+			TypeFlags:          st.TypeFlags,
+			Rank:               st.Rank,
+			UnitClass:          st.UnitClass,
+			MoveGround:         st.MoveGround,
+			MoveSwim:           st.MoveSwim,
+			MoveChase:          st.MoveChase,
+			MoveRandom:         st.MoveRandom,
+			MoveFlight:         st.MoveFlight,
+			MoveRooted:         st.MoveRooted,
+			ScriptRooted:       st.MoveRooted, // Creature::LoadTemplateRoot (Creature.cpp:1845-1848): a rooted movement template roots the creature at materialization
+			CanFly:             st.CanFly,
+			HoverHeight:        st.HoverHeight,
+			MechanicImmuneMask: st.MechanicImmuneMask,
+			Health:             target.Health,
 			// Creature::ResetPlayerDamageReq (Creature.h:324): GetHealth()/2.
 			PlayerDamageReq:  target.Health / 2,
 			MaxHealth:        target.MaxHealth,

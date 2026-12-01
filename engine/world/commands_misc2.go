@@ -2103,8 +2103,14 @@ func (s *Server) respawnCreatureNow(ctx context.Context, motion *creatureMotion,
 		s.motionMu.Unlock()
 	}
 	s.reseatRespawnedEntry(ctx, motion, entry)
+	rolledLevel := s.respawnCreatureRerollLevel(ctx, motion)
+	s.resetCreaturePickpocketRestore(broadcastMap, broadcastInstance, rawGUID)
 	s.clearLootState(broadcastMap, broadcastInstance, rawGUID)
-	s.broadcastCreatureValuesUpdateInInstance(broadcastMap, broadcastInstance, rawGUID, map[int]uint32{unitFieldHealth: health, unitFieldDynamicFlags: 0})
+	respawnValues := map[int]uint32{unitFieldHealth: health, unitFieldDynamicFlags: 0}
+	if rolledLevel > 0 {
+		respawnValues[unitFieldLevel] = rolledLevel
+	}
+	s.broadcastCreatureValuesUpdateInInstance(broadcastMap, broadcastInstance, rawGUID, respawnValues)
 	if motion != nil {
 		// Creature::setDeathState JUST_RESPAWNED (Creature.cpp:2152)
 		// re-runs LoadCreaturesAddon inside setDeathState, ahead of

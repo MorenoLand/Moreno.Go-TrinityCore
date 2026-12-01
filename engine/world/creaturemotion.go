@@ -8879,6 +8879,15 @@ func applyCreatureAddonToMotion(motion *creatureMotion, addon creatureAddonRow) 
 	if addon.Bytes1 != 0 {
 		motion.StandState = uint8(addon.Bytes1 & 0xFF)
 		motion.StandStateKnown = true
+		// Creature::LoadCreaturesAddon (Creature.cpp:2650-2656): with
+		// bytes1 set, a creature that CanHover (Ground == Hover,
+		// Creature.h:107) takes MOVEMENTFLAG_HOVER at spawn. The
+		// per-tick UpdateMovementFlags twin sets it for ordinary
+		// creatures, but a CREATURE_FLAG_EXTRA_NO_MOVE_FLAGS_UPDATE
+		// creature skips that update, so only this arm can hover it.
+		if motion.MoveGround == 2 || motion.Hovering {
+			motion.Hovering = true
+		}
 	}
 	motion.bytes1Cache = addon.Bytes1 &^ 0xFF00
 	motion.bytes1CacheKnown = true
