@@ -468,6 +468,33 @@ func (s *Server) instanceHasLivePlayers(mapID, instanceID uint32) bool {
 	return false
 }
 
+// sessionsInInstance returns every connected session standing in one
+// instance copy, the fan-out target of InstanceMap::Reset's
+// SendResetFailedNotify arm (Map.cpp:4076-4082). Same occupancy test as
+// instanceHasLivePlayers above.
+func (s *Server) sessionsInInstance(mapID, instanceID uint32) []*session {
+	if s == nil {
+		return nil
+	}
+	target := uint64(mapID)<<32 | uint64(instanceID)
+	s.sessionsMu.RLock()
+	defer s.sessionsMu.RUnlock()
+	var out []*session
+	for sess := range s.sessions {
+		if sess == nil {
+			continue
+		}
+		if sess.worldReady.Load() && sess.worldInstance.Load() == target {
+			out = append(out, sess)
+			continue
+		}
+		if sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
+			out = append(out, sess)
+		}
+	}
+	return out
+}
+
 // sweepExpiredInstanceSaves mirrors the type-0 queue event of
 // InstanceSaveManager::Update (InstanceSaveMgr.cpp:526-530) feeding
 // _ResetInstance: normal dungeon saves whose own resettime passed are

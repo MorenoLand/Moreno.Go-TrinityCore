@@ -36125,7 +36125,7 @@ func (s *session) stopSpellLifecycle() {
 	}
 	// Unit::InterruptNonMeleeSpells (Unit.cpp:3212-3222) interrupts
 	// the autorepeat slot between the generic and channeled slots:
-	// for a player it sends SMSG_CANCEL_AUTO_REPEAT (Unit.cpp:3156-3158).
+	// for a player it sends SMSG_CANCEL_AUTO_REPEAT (Unit.cpp:3153-3155).
 	hadAutoRepeat := s.autoRepeatSpell != 0
 	s.autoRepeatSpell = 0
 	s.autoRepeatTarget = 0

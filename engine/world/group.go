@@ -1434,6 +1434,15 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 	if g.DBID != 0 && srv.CharactersStore != nil && srv.CharactersStore.DB != nil {
 		_, _ = srv.CharactersStore.ExecStatement(ctx, database.StatementID("CHAR_INS_GROUP_MEMBER"), g.DBID, s.playerGUID, 0, subGroup, 0)
 	}
+	// Group::AddMember (Group.cpp:486-488): a non-leader joiner of a
+	// non-BG group resets their own instances (both difficulties),
+	// including raid/heroic instances they are not permanently bound to,
+	// unless they are currently inside one of them. GROUP_JOIN sends no
+	// SMSG_INSTANCE_RESET, so the reset map ids are discarded.
+	if g.LeaderGUID != s.playerGUID && !g.isBGGroup() {
+		_ = s.resetCharacterBinds(ctx, s.playerGUID, s.player.DungeonDifficulty, false, false)
+		_ = s.resetCharacterBinds(ctx, s.playerGUID, s.player.RaidDifficulty, false, true)
+	}
 	// Group::AddMember (Group.cpp:490-500): a non-leader joiner of a
 	// non-BG group at level 70+ (LEVELREQUIREMENT_HEROIC, Map.h:260)
 	// takes the group's difficulties, with a MSG_SET_*_DIFFICULTY echo
@@ -2205,7 +2214,7 @@ func (s *Server) setGroupLeader(g *groupState, guid uint64) bool {
 // instanceCopyHasOnlinePlayer is the Go analog of sMapMgr->FindMap
 // returning a map for an instance id: Go has no loaded-map registry, so an
 // instance copy counts as created while any connected session stands
-// inside it (same approximation as mapHasOnlinePlayers).
+// inside it (same approximation as instanceHasLivePlayers).
 func (s *Server) instanceCopyHasOnlinePlayer(instanceID int64) bool {
 	if s == nil || instanceID == 0 {
 		return false
@@ -3228,18 +3237,18 @@ func (s *session) handleResetInstances(ctx context.Context, payload []byte) bool
 			if grp.GroupType&0x01 != 0 {
 				return true
 			}
-			groupSessions := s.server.getGroupSessions(s.groupID)
 			// The handler calls only group->ResetInstances: the GROUP's binds
 			// (group_instance) are reset, not each member's own binds.
 			for _, r := range resettableBinds(s.server, s.instanceBindsForGroup(ctx, grp.DBID), grp.DungeonDiff, true, false) {
-				if groupMemberInsideMap(groupSessions, r.mapID) {
+				if s.server.instanceHasLivePlayers(r.mapID, r.instanceID) {
 					// Loaded map with players inside: the reset fails and the
 					// bind is kept (Group::ResetInstances SendResetInstanceFailed
-					// arm, Group.cpp:2229-2231).
-					failBuf := protocol.NewBuffer(8)
-					failBuf.WriteU32(0) // reason 0: players inside the instance
-					failBuf.WriteU32(r.mapID)
-					_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET_FAILED), failBuf.Bytes(), true)
+					// arm, Group.cpp:2229-2231). InstanceMap::Reset fails on
+					// HavePlayers() for any player on the map (Map.cpp:4076),
+					// not just group members, and notifies each player inside
+					// to leave (Map.cpp:4078-4082).
+					s.sendResetInstanceFailed(0, r.mapID)
+					s.server.notifyInstanceResetFailed(r.mapID, r.instanceID)
 					continue
 				}
 				if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
@@ -3250,9 +3259,9 @@ func (s *session) handleResetInstances(ctx context.Context, payload []byte) bool
 				// (Map::DeleteCorpseData, Map.cpp:4182) and offline members'
 				// saved positions move to the instance-entrance graveyard
 				// (:2256-2272). C++ fails the reset when any player is inside
-				// (InstanceMap::Reset, Map.cpp:4076); Go models map presence
-				// by online players, so both arms fire when nobody is in it.
-				if s.isDungeonMap(r.mapID) && !s.mapHasOnlinePlayers(r.mapID) {
+				// (InstanceMap::Reset, Map.cpp:4076); the occupied arm above
+				// already continued, so this instance is empty here.
+				if s.isDungeonMap(r.mapID) && !s.server.instanceHasLivePlayers(r.mapID, r.instanceID) {
 					s.deleteCorpseDataForMap(ctx, r.mapID, r.instanceID)
 					s.server.deleteRespawnRowsForInstance(ctx, r.mapID, r.instanceID)
 					s.repositionOfflineGroupMembersToEntrance(ctx, grp, r.mapID)
@@ -3269,9 +3278,10 @@ func (s *session) handleResetInstances(ctx context.Context, payload []byte) bool
 	}
 
 	// Solo player path: Player::ResetInstances(INSTANCE_RESET_ALL, false)
-	// (Player.cpp:20648). C++ has no inside-instance check and no failure arm
-	// on this path (a solo instance "should not have any players inside");
-	// SendResetInstanceSuccess is sent per reset map.
+	// (Player.cpp:20648). A loaded instance with players inside fails its
+	// reset (InstanceMap::Reset, Map.cpp:4076-4082): the bind is kept and
+	// each player inside is notified to leave; SendResetInstanceSuccess
+	// is sent per reset map.
 	for _, mapID := range s.resetCharacterBinds(ctx, s.playerGUID, s.player.DungeonDifficulty, true, false) {
 		resetBuf := protocol.NewBuffer(4)
 		resetBuf.WriteU32(mapID)
@@ -3285,35 +3295,6 @@ func raidMapID(srv *Server, mapID uint32) bool {
 	if srv != nil && srv.Data != nil {
 		if m, ok, err := srv.Data.Map(mapID); ok && err == nil {
 			return m.IsRaid()
-		}
-	}
-	return false
-}
-
-// groupMemberInsideMap is the Go analog of the players-inside arm in
-// Group::ResetInstances (Group.cpp:2223-2233): a bind whose map currently
-// holds an online group member cannot be reset.
-func groupMemberInsideMap(sessions []*session, mapID uint32) bool {
-	for _, memSess := range sessions {
-		if memSess != nil && memSess.playerLoaded && memSess.player != nil && memSess.player.Map == mapID {
-			return true
-		}
-	}
-	return false
-}
-
-// mapHasOnlinePlayers is the Go analog of sMapMgr->FindMap returning a map:
-// Go has no loaded-map registry, so a map counts as present when any
-// connected session has its player on it.
-func (s *session) mapHasOnlinePlayers(mapID uint32) bool {
-	if s == nil || s.server == nil {
-		return false
-	}
-	s.server.sessionsMu.RLock()
-	defer s.server.sessionsMu.RUnlock()
-	for sess := range s.server.sessions {
-		if sess != nil && sess.playerLoaded && sess.player != nil && sess.player.Map == mapID {
-			return true
 		}
 	}
 	return false
@@ -3369,6 +3350,13 @@ func resettableBinds(srv *Server, rows []instanceBindRow, curDiff uint8, resetAl
 		if r.difficulty != curDiff || r.permanent {
 			continue
 		}
+		// Player.cpp:20654 / Group.cpp:2191 skip binds whose map id has no
+		// DBC entry, before the raid-ness test.
+		if srv != nil && srv.Data != nil {
+			if _, ok, err := srv.Data.Map(r.mapID); err != nil || !ok {
+				continue
+			}
+		}
 		if raidMapID(srv, r.mapID) != isRaid {
 			continue
 		}
@@ -3393,10 +3381,13 @@ func (s *session) resetCharacterBinds(ctx context.Context, charGUID uint64, curD
 	cdb := s.server.CharactersStore.DB
 	var out []uint32
 	for _, r := range binds {
-		// Player::ResetInstances (Player.cpp:20670-20674): a loaded map that
-		// won't reset — players inside — keeps its bind silently. Go models
-		// map presence by online players.
-		if s.mapHasOnlinePlayers(r.mapID) {
+		// Player::ResetInstances (Player.cpp:20670-20676): a loaded map that
+		// won't reset — players inside — keeps its bind, and
+		// InstanceMap::Reset notifies each player inside to leave
+		// (Map.cpp:4076-4082). Go models map presence by online players
+		// in that instance copy (instanceHasLivePlayers).
+		if s.server.instanceHasLivePlayers(r.mapID, r.instanceID) {
+			s.server.notifyInstanceResetFailed(r.mapID, r.instanceID)
 			continue
 		}
 		// A successful reset unloads the map and corpse rows go with it
@@ -3406,32 +3397,49 @@ func (s *session) resetCharacterBinds(ctx context.Context, charGUID uint64, curD
 			s.deleteCorpseDataForMap(ctx, r.mapID, r.instanceID)
 			s.server.deleteRespawnRowsForInstance(ctx, r.mapID, r.instanceID)
 		}
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_instance WHERE guid = ? AND instance = ? AND permanent = 0", charGUID, r.instanceID)
+		// InstanceSave::DeleteFromDB (InstanceSaveMgr.cpp:242-245): the
+		// instance row goes with every character_instance and group_instance
+		// row for that instance id, not just this player's bind.
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM instance WHERE id = ?", r.instanceID)
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_instance WHERE instance = ?", r.instanceID)
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM group_instance WHERE instance = ?", r.instanceID)
 		out = append(out, r.mapID)
 	}
 	return out
 }
 
 // resetGroupBinds mirrors Group::ResetInstances (Group.cpp:2192) for the
-// group's own binds at the group's current difficulty (raid or dungeon):
-// resettable group binds are deleted from group_instance, returning the
-// reset map ids for the SendResetInstanceSuccess arms.
-func (s *session) resetGroupBinds(ctx context.Context, grp *groupState, isRaid bool) []uint32 {
+// group's own binds at the group's current difficulty (raid or dungeon).
+// It returns the reset map ids for the SendResetInstanceSuccess arms and the
+// binds whose instance was occupied, for the SendResetInstanceFailed arm:
+// on a difficulty change C++ unbinds even an occupied instance
+// (Group.cpp:2238-2280, CHAR_DEL_GROUP_INSTANCE_BY_INSTANCE) but answers
+// Failed(0) instead of Success.
+func (s *session) resetGroupBinds(ctx context.Context, grp *groupState, isRaid bool) (reset []uint32, failed []instanceBindRow) {
 	curDiff := grp.DungeonDiff
 	if isRaid {
 		curDiff = grp.RaidDiff
 	}
 	binds := resettableBinds(s.server, s.instanceBindsForGroup(ctx, grp.DBID), curDiff, false, isRaid)
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return nil
+		return nil, nil
 	}
 	cdb := s.server.CharactersStore.DB
-	var out []uint32
 	for _, r := range binds {
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM group_instance WHERE guid = ? AND instance = ? AND permanent = 0", grp.DBID, r.instanceID)
-		out = append(out, r.mapID)
+		if s.server.instanceHasLivePlayers(r.mapID, r.instanceID) {
+			// Occupied: the group bind goes (Group.cpp:2273-2280) but the
+			// instance save stays — no DeleteFromDB on this arm.
+			_, _ = cdb.ExecContext(ctx, "DELETE FROM group_instance WHERE instance = ?", r.instanceID)
+			failed = append(failed, r)
+			continue
+		}
+		// Empty: InstanceSave::DeleteFromDB (InstanceSaveMgr.cpp:242-245).
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM instance WHERE id = ?", r.instanceID)
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_instance WHERE instance = ?", r.instanceID)
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM group_instance WHERE instance = ?", r.instanceID)
+		reset = append(reset, r.mapID)
 	}
-	return out
+	return reset, failed
 }
 
 // sendDungeonDifficulty mirrors Player::SendDungeonDifficulty
@@ -3461,6 +3469,41 @@ func (s *session) sendRaidDifficulty(difficulty uint8, isInGroup bool) {
 	buf.WriteU32(1)
 	buf.WriteU32(inGroup)
 	_ = s.write(uint16(protocol.OpcodeMSG_SET_RAID_DIFFICULTY), buf.Bytes(), true)
+}
+
+// sendResetFailedNotify mirrors Player::SendResetFailedNotify
+// (Player.cpp:20635-20640): SMSG_RESET_FAILED_NOTIFY, u32 map id, sent
+// directly to one player inside an instance whose reset failed.
+func (s *session) sendResetFailedNotify(mapID uint32) {
+	if s == nil {
+		return
+	}
+	buf := protocol.NewBuffer(4)
+	buf.WriteU32(mapID)
+	_ = s.write(uint16(protocol.OpcodeSMSG_RESET_FAILED_NOTIFY), buf.Bytes(), true)
+}
+
+// sendResetInstanceFailed mirrors Player::SendResetInstanceFailed
+// (Player.cpp:20698-20709): SMSG_INSTANCE_RESET_FAILED, u32 reason first
+// then u32 map id, sent directly to the requester. Reason 0 is the only
+// one C++ ever sends (players inside the instance).
+func (s *session) sendResetInstanceFailed(reason, mapID uint32) {
+	if s == nil {
+		return
+	}
+	buf := protocol.NewBuffer(8)
+	buf.WriteU32(reason)
+	buf.WriteU32(mapID)
+	_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET_FAILED), buf.Bytes(), true)
+}
+
+// notifyInstanceResetFailed mirrors the notify arm of InstanceMap::Reset
+// (Map.cpp:4076-4082): every player inside the instance is told to leave
+// so it can be reset.
+func (s *Server) notifyInstanceResetFailed(mapID, instanceID uint32) {
+	for _, sess := range s.sessionsInInstance(mapID, instanceID) {
+		sess.sendResetFailedNotify(mapID)
+	}
 }
 
 // handleSetDungeonDifficulty processes MSG_SET_DUNGEON_DIFFICULTY (0x329).
@@ -3513,11 +3556,17 @@ func (s *session) handleSetDungeonDifficulty(ctx context.Context, payload []byte
 		if grp.GroupType&0x01 == 0 {
 			// group->ResetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, false, _player):
 			// SMSG_INSTANCE_RESET goes to the requester only (Group.cpp:2221-2231;
-			// InstancesResetAnnounce defaults false, World.cpp:1456).
-			for _, mapID := range s.resetGroupBinds(ctx, grp, false) {
+			// InstancesResetAnnounce defaults false, World.cpp:1456). An
+			// occupied instance answers Failed(0) instead (Group.cpp:2221).
+			reset, failed := s.resetGroupBinds(ctx, grp, false)
+			for _, mapID := range reset {
 				resetBuf := protocol.NewBuffer(4)
 				resetBuf.WriteU32(mapID)
 				_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET), resetBuf.Bytes(), true)
+			}
+			for _, r := range failed {
+				s.sendResetInstanceFailed(0, r.mapID)
+				s.server.notifyInstanceResetFailed(r.mapID, r.instanceID)
 			}
 		}
 		// group->SetDungeonDifficulty (Group.cpp:2116): the in-memory set
@@ -3601,11 +3650,17 @@ func (s *session) handleSetRaidDifficulty(ctx context.Context, payload []byte) b
 		if grp.GroupType&0x01 == 0 {
 			// group->ResetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, true, _player):
 			// SMSG_INSTANCE_RESET goes to the requester only (Group.cpp:2221-2231;
-			// InstancesResetAnnounce defaults false, World.cpp:1456).
-			for _, mapID := range s.resetGroupBinds(ctx, grp, true) {
+			// InstancesResetAnnounce defaults false, World.cpp:1456). An
+			// occupied instance answers Failed(0) instead (Group.cpp:2221).
+			reset, failed := s.resetGroupBinds(ctx, grp, true)
+			for _, mapID := range reset {
 				resetBuf := protocol.NewBuffer(4)
 				resetBuf.WriteU32(mapID)
 				_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET), resetBuf.Bytes(), true)
+			}
+			for _, r := range failed {
+				s.sendResetInstanceFailed(0, r.mapID)
+				s.server.notifyInstanceResetFailed(r.mapID, r.instanceID)
 			}
 		}
 		// group->SetRaidDifficulty (Group.cpp:2140): the in-memory set and

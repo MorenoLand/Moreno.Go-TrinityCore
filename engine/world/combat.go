@@ -3105,6 +3105,17 @@ func (s *session) sendAttackSwingBadFacingAttack() {
 	_ = s.write(uint16(protocol.OpcodeSMSG_ATTACK_SWING_BAD_FACING), nil, true)
 }
 
+// sendAttackSwingDeadTarget mirrors Player::SendAttackSwingDeadTarget
+// (Player.cpp:20585-20588): the empty SMSG_ATTACK_SWING_DEAD_TARGET (0x148)
+// sent directly to the player. No callers in C++ in this revision; no Go
+// call site — kept for parity only.
+func (s *session) sendAttackSwingDeadTarget() {
+	if s == nil {
+		return
+	}
+	_ = s.write(uint16(protocol.OpcodeSMSG_ATTACK_SWING_DEAD_TARGET), nil, true)
+}
+
 // sendAutoRepeatCancel mirrors Player::SendAutoRepeatCancel
 // (Player.cpp:20600-20605): the cancel names the unit whose auto-repeat
 // stopped — the interrupting player for the Unit::InterruptSpell arm
