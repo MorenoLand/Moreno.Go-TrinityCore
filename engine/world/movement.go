@@ -1520,10 +1520,19 @@ func (s *session) lastMovementInfoSnapshot() (movementInfo, bool) {
 }
 
 func (s *session) movementInfoForCreate(state playerState) movementInfo {
-	info := movementInfo{GUID: state.GUID, Time: uint32(time.Now().UnixMilli()), X: state.X, Y: state.Y, Z: state.Z, Orientation: state.Orientation}
+	// Unit::BuildMovementPacket (Unit.cpp:13278) always writes
+	// GameTime::GetGameTimeMS() — milliseconds since server start
+	// (GameTime.cpp:41-44, getMSTime() in Timer.h:33-38) — never the
+	// stored m_movementInfo time, which holds the last client-acked
+	// value. The snapshot below is the frozen-flags twin only; the
+	// wire time is forced to server uptime after it, so a banked
+	// client time never leaks onto the create block or any packet
+	// built from it.
+	info := movementInfo{GUID: state.GUID, Time: gameTimeMS(), X: state.X, Y: state.Y, Z: state.Z, Orientation: state.Orientation}
 	if last, exists := s.lastMovementInfoSnapshot(); exists {
 		info = last
 	}
+	info.Time = gameTimeMS()
 	info.GUID = state.GUID
 	info.X, info.Y, info.Z, info.Orientation = state.X, state.Y, state.Z, state.Orientation
 	if state.TransportGUID != 0 {

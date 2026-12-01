@@ -242,8 +242,15 @@ func (s *Server) creatureUnitStateClear(m *creatureMotion, clear uint32) {
 // or a MOD_ROOT aura; STUNNED / CONFUSED / FLEEING / CHARMED /
 // POSSESSED from their MOD_* auras; MELEE_ATTACKING from the session
 // attack target; IN_FLIGHT from the live TaxiPath flag (the in-tree
-// flight gate combat.go uses). The session has no spline, formation,
-// evade, or distract state, so those legs stay mask-only.
+// flight gate combat.go uses); MOVE from the in-flight script spline
+// stamp (Unit::_ExitVehicle, Unit.cpp:13204, AddUnitState(UNIT_STATE_MOVE)
+// ahead of the exit spline launch — any MoveSpline sets it, so the
+// charge / jump / script-Move legs ride the same stamp). The session
+// has no formation, evade, or distract state, so those legs stay
+// mask-only. IsStopped / IsMoving deliberately stay ack-driven
+// (lua_player.go): C++ Unit::isMoving reads movement flags, not the
+// state bit, and IsStopped reads only the generator *_MOVE bits
+// (Unit.h:1557, :250), never the plain MOVE bit.
 func (s *session) playerUnitStateLive() uint32 {
 	if s == nil {
 		return 0
@@ -251,6 +258,7 @@ func (s *session) playerUnitStateLive() uint32 {
 	s.castMu.Lock()
 	casting := s.activeCast != nil
 	s.castMu.Unlock()
+	_, scriptMoving := s.playerScriptMoveTypeNow()
 	facts := unitStateFacts{
 		Casting:        casting,
 		Rooted:         s.rooted || s.hasAuraType(spellAuraModRoot),
@@ -260,6 +268,7 @@ func (s *session) playerUnitStateLive() uint32 {
 		MeleeAttacking: s.attackTarget != 0,
 		Charmed:        s.hasAuraType(spellAuraCharm) || s.hasAuraType(spellAuraAoeCharm),
 		Possessed:      s.hasAuraType(spellAuraModPossess),
+		Moving:         scriptMoving,
 		InFlight:       s.player != nil && s.player.TaxiPath != "",
 	}
 	return unitStateLiveMask(facts)

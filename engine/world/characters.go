@@ -2481,7 +2481,7 @@ func (s *session) broadcastLoginMovementState(opcode protocol.Opcode, movementFl
 	if s.player.TransportGUID != 0 {
 		info.Flags |= movementOnTransport
 	}
-	info.Time = uint32(time.Now().UnixMilli())
+	info.Time = gameTimeMS()
 	s.setLastMovementInfo(info)
 	packet := protocol.NewBuffer(112)
 	writeMovementInfo(packet, info)

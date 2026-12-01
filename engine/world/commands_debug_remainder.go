@@ -6,7 +6,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -826,7 +825,7 @@ func (s *session) debugBroadcastPlayerMovement(target *session, opcode protocol.
 	info := target.movementInfoForCreate(*target.player)
 	info.Flags = flags
 	info.Flags2 = uint16(extra)
-	info.Time = uint32(time.Now().UnixMilli())
+	info.Time = gameTimeMS()
 	target.setLastMovementInfo(info)
 	packet := protocol.NewBuffer(112)
 	writeMovementInfo(packet, info)
@@ -1074,7 +1073,7 @@ func (s *session) debugSetPlayerMoveflags(target *session, moveFlags uint32, mov
 		info := target.movementInfoForCreate(*target.player)
 		info.Flags = newFlags
 		info.Flags2 = uint16(newExtra)
-		info.Time = uint32(time.Now().UnixMilli())
+		info.Time = gameTimeMS()
 		target.setLastMovementInfo(info)
 	}
 }

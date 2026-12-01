@@ -5676,7 +5676,11 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 		// wrapper C++ passes on this cast is vacuous in Go: the direct
 		// funnel skips the client CheckCast gauntlet (mounted gate
 		// spells.go:3816, vehicle gate spells.go:3166), so both gates
-		// are already bypassed.
+		// are already bypassed. The not-in-map leg (Unit.cpp:13032-13044:
+		// Aura::TryRefreshStackOrCreate) is unreachable here — the
+		// callers are live packet handlers on a loaded session — and
+		// the InstallAccessory caller never reaches this twin at all:
+		// Go boards accessories directly via kit.AddPassenger.
 		origCasterGUID := s.playerGUID
 		if click.castFlags&0x04 != 0 && motion != nil && motion.OwnerGUID != 0 {
 			origCasterGUID = motion.OwnerGUID

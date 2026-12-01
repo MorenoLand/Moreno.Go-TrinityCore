@@ -52780,6 +52780,13 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 		// same CheckCast gauntlet the Lua creature:CastSpell path runs —
 		// against the clicked unit's motion (pets resolve their own
 		// motion; a missing motion drops the row, the C++ IsInMap arm).
+		// The not-in-map leg (Unit.cpp:13032-13044, :13056-13062:
+		// Aura::TryRefreshStackOrCreate during Player::_LoadAuras) is
+		// unreachable here: every entry point requires a loaded
+		// in-world session and a registry motion, and the login
+		// restore re-applies saved auras directly through
+		// applyAuraToTarget — the TryRefreshStackOrCreate twin — so
+		// no separate leg is needed.
 		// Unit::HandleSpellClick (Unit.cpp:13001): the original caster is
 		// the clicked unit's owner under NPC_CLICK_CAST_ORIG_CASTER_OWNER
 		// (0x04, SharedDefines.h:725), else the clicker; an empty owner
