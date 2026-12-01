@@ -1067,15 +1067,23 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		_, ok := s.auras[uint32(row.Value1)]
 		return ok, nil
 	case 2: // CONDITION_ITEM
+		// ConditionMgr.cpp:152-165: HasItemCount(Value1, Value2, checkBank)
+		// with checkBank = Value3 != 0 — bank rows count only then.
+		if row.Value3 != 0 {
+			total := count(`SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory ci
+				JOIN item_instance ii ON ii.guid = ci.item
+				WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, row.Value1)
+			return total >= row.Value2, nil
+		}
 		total := count(`SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory ci
 			JOIN item_instance ii ON ii.guid = ci.item
-			WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, row.Value1)
+			WHERE ci.guid = ? AND ii.itemEntry = ? AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`, s.playerGUID, row.Value1, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, s.playerGUID, invSlotBagStart, invSlotBagEnd)
 		return total >= row.Value2, nil
 	case 3: // CONDITION_ITEM_EQUIPPED
-		n := count(`SELECT COUNT(1) FROM character_inventory ci
-			JOIN item_instance ii ON ii.guid = ci.item
-			WHERE ci.guid = ? AND ii.itemEntry = ? AND ci.bag = 255 AND ci.slot < 19`, s.playerGUID, row.Value1)
-		return n > 0, nil
+		// ConditionMgr.cpp:168-177: HasItemOrGemWithIdEquipped(Value1, 1) —
+		// equipped by entry, or socketed as a gem. Go's bag key for the top
+		// level is 0, not the C++ INVENTORY_SLOT_BAG_0 byte 255.
+		return s.socketGemClashesEquipped(ctx, uint32(row.Value1), 255), nil
 	case 4: // CONDITION_ZONEID
 		return s.player != nil && uint32(row.Value1) == s.player.Zone, nil
 	case 5: // CONDITION_REPUTATION_RANK (rank mask, HATED=0 .. EXALTED=7)

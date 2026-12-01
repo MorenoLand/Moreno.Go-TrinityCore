@@ -7794,21 +7794,26 @@ func (s *session) socketSrcItemCategory(ctx context.Context, srcItemID uint32) u
 }
 
 // socketEquippedRow is one equipped (bag 0, slot < 19) item with the data the
-// HasItem*Equipped scans need (Player.cpp:25377-25460).
+// HasItem*Equipped scans need (Player.cpp:10312-10401). hasSocket covers the
+// prismatic extra socket too (the HasGemWithLimitCategoryEquipped arm,
+// Player.cpp:10393); socketColor is the template Socket[0].Color alone,
+// which is the gate the HasItemOrGemWithIdEquipped gem pass uses
+// (Player.cpp:10338).
 type socketEquippedRow struct {
-	entry     uint32
-	category  uint32
-	hasSocket bool
-	gemSrc    [3]uint32
-	gemCat    [3]uint32
+	entry       uint32
+	category    uint32
+	hasSocket   bool
+	socketColor bool
+	gemSrc      [3]uint32
+	gemCat      [3]uint32
 }
 
 func (s *session) socketEquippedRows(ctx context.Context, exceptSlot uint8) []socketEquippedRow {
-	cdb := s.server.CharactersStore.DB
-	wdb := s.server.WorldStore.DB
-	if s.server.Data == nil || cdb == nil || wdb == nil {
+	if s == nil || s.server == nil || s.server.Data == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return nil
 	}
+	cdb := s.server.CharactersStore.DB
+	wdb := s.server.WorldStore.DB
 	rows, err := cdb.QueryContext(ctx, `SELECT ii.itemEntry, COALESCE(ii.enchantments,'')
 		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
 		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot < 19 AND ci.slot != ?`, s.playerGUID, exceptSlot)
@@ -7825,11 +7830,13 @@ func (s *session) socketEquippedRows(ctx context.Context, exceptSlot uint8) []so
 		}
 		if td, terr := s.loadItemQueryData(ctx, r.entry); terr == nil {
 			r.category = td.ItemLimitCategory
-			r.hasSocket = td.Sockets[0].Color != 0
+			r.socketColor = td.Sockets[0].Color != 0
+			r.hasSocket = r.socketColor
 		} else {
 			var cat, sock0 uint32
 			_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(ItemLimitCategory,0), COALESCE(socketColor_1,0) FROM item_template WHERE entry = ?", r.entry).Scan(&cat, &sock0)
-			r.category, r.hasSocket = cat, sock0 != 0
+			r.category, r.socketColor = cat, sock0 != 0
+			r.hasSocket = r.socketColor
 		}
 		var vals [36]uint32
 		for fi, f := range strings.Fields(enchStr) {
@@ -7857,9 +7864,10 @@ func (s *session) socketEquippedRows(ctx context.Context, exceptSlot uint8) []so
 }
 
 // socketGemClashesEquipped mirrors Player::HasItemOrGemWithIdEquipped
-// (Player.cpp:25377-25410): equipment stacks are size 1, so any entry hit
+// (Player.cpp:10312-10345): equipment stacks are size 1, so any entry hit
 // satisfies count 1. The gem pass always applies here — the caller only ever
-// passes gems being socketed, which are gem items.
+// passes gems being socketed, which are gem items — and it is gated on the
+// template Socket[0].Color alone, not the prismatic extra socket.
 func (s *session) socketGemClashesEquipped(ctx context.Context, gemEntry uint32, exceptSlot uint8) bool {
 	rows := s.socketEquippedRows(ctx, exceptSlot)
 	for _, r := range rows {
@@ -7868,7 +7876,7 @@ func (s *session) socketGemClashesEquipped(ctx context.Context, gemEntry uint32,
 		}
 	}
 	for _, r := range rows {
-		if !r.hasSocket {
+		if !r.socketColor {
 			continue
 		}
 		for k := 0; k < 3; k++ {
@@ -7881,7 +7889,7 @@ func (s *session) socketGemClashesEquipped(ctx context.Context, gemEntry uint32,
 }
 
 // socketEquippedLimitCount mirrors Player::HasItemWithLimitCategoryEquipped
-// (Player.cpp:25411-25433): equipment count per item is 1.
+// (Player.cpp:10350-10375): equipment count per item is 1.
 func (s *session) socketEquippedLimitCount(ctx context.Context, category uint32, exceptSlot uint8) uint32 {
 	var n uint32
 	for _, r := range s.socketEquippedRows(ctx, exceptSlot) {
@@ -7893,7 +7901,7 @@ func (s *session) socketEquippedLimitCount(ctx context.Context, category uint32,
 }
 
 // socketEquippedGemLimitCount mirrors Player::HasGemWithLimitCategoryEquipped
-// (Player.cpp:25434-25460) via Item::GetGemCountWithLimitCategory.
+// (Player.cpp:10377-10401) via Item::GetGemCountWithLimitCategory.
 func (s *session) socketEquippedGemLimitCount(ctx context.Context, category uint32, exceptSlot uint8) uint32 {
 	var n uint32
 	for _, r := range s.socketEquippedRows(ctx, exceptSlot) {

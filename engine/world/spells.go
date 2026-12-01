@@ -2136,7 +2136,9 @@ func (s *session) hasSpellReagents(ctx context.Context, spell wotlk.Spell, castI
 	// the trade accept window (Item::IsInTrade, Item.h:107-108, set by
 	// setAcceptTradeMode, TradeHandler.cpp:209-233). Merely offered trade
 	// items are NOT skipped in C++ — the flag is only set while both sides
-	// have accepted — so only InTradeItems is excluded here.
+	// have accepted — so only InTradeItems is excluded here. The reagent
+	// arm runs with the HasItemCount default inBankAlso=false
+	// (Spell.cpp:6814), so bank rows never count either.
 	var inTrade map[uint64]bool
 	if s.trade != nil {
 		inTrade = s.trade.InTradeItems
@@ -2161,13 +2163,13 @@ func (s *session) hasSpellReagents(ctx context.Context, spell wotlk.Spell, castI
 		}
 		var have int64
 		if len(inTrade) == 0 {
-			err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(ii.count),0) FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, int64(itemID)).Scan(&have)
+			err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(ii.count),0) FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ? AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`, s.playerGUID, int64(itemID), invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, s.playerGUID, invSlotBagStart, invSlotBagEnd).Scan(&have)
 			if err != nil || have < int64(need) {
 				return false
 			}
 			continue
 		}
-		rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.item, ii.count FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, int64(itemID))
+		rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.item, ii.count FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ? AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`, s.playerGUID, int64(itemID), invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, s.playerGUID, invSlotBagStart, invSlotBagEnd)
 		if err != nil {
 			return false
 		}
@@ -54952,9 +54954,10 @@ func (s *session) freeInventorySpace(ctx context.Context, playerGUID uint64) uin
 	return n
 }
 
-// ownedItemCount mirrors the count half of Player::HasItemCount
-// (Player.cpp:1079) over the character's inventory (bank excluded, the
-// conjure arm's default).
+// ownedItemCount mirrors Player::GetItemCount (Player.cpp:9914) with
+// inBankAlso=true: the entry's stack count across carried inventory and
+// bank, for the CanTakeMoreSimilarItems unique cap
+// (Player.cpp:10404-10430) and the quest top-up.
 func (s *session) ownedItemCount(ctx context.Context, playerGUID uint64, entry uint32) uint32 {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return 0
@@ -55114,7 +55117,7 @@ func (s *session) checkSpellCreateItemCast(ctx context.Context, spell wotlk.Spel
 			if spell.SpellFamilyName != spellFamilyMage || spell.SpellFamilyFlags[0]&spellFamilyFlagConjureRefreshment == 0 {
 				return spellFailedTooManyOfItem
 			}
-			if ts.ownedItemCount(ctx, ts.playerGUID, eff.ItemType) == 0 {
+			if !ts.playerHasItemCount(ctx, eff.ItemType) {
 				s.sendEquipError(msg, 0)
 				return spellFailedDontReport
 			}
@@ -56795,20 +56798,12 @@ func (s *session) weaponDmgEffectBase(ctx context.Context, spell wotlk.Spell, wd
 	return uint32(base)
 }
 
-// playerHasItemCount mirrors Player::HasItemCount (count >= 1): the total
-// stack count of the entry across the player's inventory.
+// playerHasItemCount mirrors Player::HasItemCount (count >= 1,
+// inBankAlso=false): the entry's stack count across the player's carried
+// inventory only (Player.cpp:10239-10293), skipping items locked in the
+// trade accept window — bank rows never count.
 func (s *session) playerHasItemCount(ctx context.Context, entry uint32) bool {
-	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return false
-	}
-	var owned int64
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory ci
-		JOIN item_instance ii ON ii.guid = ci.item
-		WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, entry).Scan(&owned); err != nil {
-		return false
-	}
-	return owned > 0
+	return s.playerItemCount(ctx, entry) > 0
 }
 
 // checkSpellRangedWeaponCast mirrors the SPELL_EFFECT_WEAPON_DAMAGE /

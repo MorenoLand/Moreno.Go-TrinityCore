@@ -2910,25 +2910,61 @@ func (s *session) luaPlayer() *scripting.Object {
 	// equipped-bag contents); includeBank=true adds the bank slots 39..73
 	// and bank-bag contents. HasItem(itemId[, count[, checkBank]]) is the
 	// Player::HasItemCount (Player.cpp:10239) twin with the same bank term.
-	itemCount := func(item uint32, includeBank bool) (uint32, error) {
+	// HasItemCount skips items locked in the trade accept window
+	// (Player.cpp:10245); GetItemCount has no such arm (Player.cpp:9914),
+	// so only the HasItem path passes skipTrade.
+	itemCount := func(item uint32, includeBank, skipTrade bool) (uint32, error) {
 		count := int64(0)
 		if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 			return uint32(0), nil
 		}
 		query := `SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`
-		var err error
-		if includeBank {
-			err = s.server.CharactersStore.DB.QueryRow(query, state.GUID, item).Scan(&count)
-		} else {
-			err = s.server.CharactersStore.DB.QueryRow(query+` AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`, state.GUID, item, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, state.GUID, invSlotBagStart, invSlotBagEnd).Scan(&count)
+		if !includeBank {
+			query += ` AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`
 		}
-		if isMissingTableError(err) {
-			return uint32(0), nil
+		if !skipTrade {
+			var err error
+			if includeBank {
+				err = s.server.CharactersStore.DB.QueryRow(query, state.GUID, item).Scan(&count)
+			} else {
+				err = s.server.CharactersStore.DB.QueryRow(query, state.GUID, item, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, state.GUID, invSlotBagStart, invSlotBagEnd).Scan(&count)
+			}
+			if isMissingTableError(err) {
+				return uint32(0), nil
+			}
+			if count < 0 {
+				count = 0
+			}
+			return uint32(count), err
+		}
+		rowQuery := `SELECT ci.item, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`
+		args := []any{state.GUID, item}
+		if !includeBank {
+			rowQuery += ` AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`
+			args = append(args, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, state.GUID, invSlotBagStart, invSlotBagEnd)
+		}
+		rows, err := s.server.CharactersStore.DB.Query(rowQuery, args...)
+		if err != nil {
+			if isMissingTableError(err) {
+				return uint32(0), nil
+			}
+			return uint32(0), err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var guid, n int64
+			if rows.Scan(&guid, &n) != nil {
+				continue
+			}
+			if s.server.itemInTrade(uint64(guid)) {
+				continue
+			}
+			count += n
 		}
 		if count < 0 {
 			count = 0
 		}
-		return uint32(count), err
+		return uint32(count), rows.Err()
 	}
 	methods["GetItemCount"] = func(_ context.Context, args []any) ([]any, error) {
 		item, err := luaUint32Arg(args, 0)
@@ -2941,7 +2977,7 @@ func (s *session) luaPlayer() *scripting.Object {
 				includeBank = b
 			}
 		}
-		count, err := itemCount(item, includeBank)
+		count, err := itemCount(item, includeBank, false)
 		return []any{count}, err
 	}
 	methods["HasItem"] = func(_ context.Context, args []any) ([]any, error) {
@@ -2962,7 +2998,7 @@ func (s *session) luaPlayer() *scripting.Object {
 				includeBank = b
 			}
 		}
-		count, err := itemCount(item, includeBank)
+		count, err := itemCount(item, includeBank, true)
 		if err != nil {
 			return nil, err
 		}
