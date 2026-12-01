@@ -2486,6 +2486,17 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		// weapon damage only, summed by UpdateDamagePhysical
 		// (StatSystem.cpp:62-92).
 		if !feralForm {
+			// Player::_ApplyWeaponDamage (Player.cpp:7772-7812): a broken
+			// weapon's damage never reaches SetBaseWeaponDamage
+			// (GetWeaponForAttack(type, true) returns nil for broken
+			// items), so the base attack falls back to
+			// BASE_MINDAMAGE/BASE_MAXDAMAGE (1/2, the defaults above)
+			// and the off-hand/ranged rows stay 0. The delay arms below
+			// carry their own broken gate (strip 126); the second-damage
+			// rows are gated at their assignments.
+			if item.broken() {
+				minDmg, maxDmg = 0, 0
+			}
 			if slot == 15 && !disarmedMain {
 				if minDmg > 0 {
 					state.MinDamage = float32(minDmg)
@@ -2496,14 +2507,16 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				// UpdateDamagePhysical sums only Damage[0..1]
 				// (MAX_ITEM_PROTO_DAMAGES=2, StatSystem.cpp:62-92); rows
 				// 3..5 are dead in C++.
-				if item.ExtraMinDamage[0] > 0 {
+				if item.ExtraMinDamage[0] > 0 && !item.broken() {
 					state.MinDamage += float32(item.ExtraMinDamage[0])
 				}
-				if item.ExtraMaxDamage[0] > 0 {
+				if item.ExtraMaxDamage[0] > 0 && !item.broken() {
 					state.MaxDamage += float32(item.ExtraMaxDamage[0])
 				}
-				state.MinSecondDamage = float32(item.ExtraMinDamage[0])
-				state.MaxSecondDamage = float32(item.ExtraMaxDamage[0])
+				if !item.broken() {
+					state.MinSecondDamage = float32(item.ExtraMinDamage[0])
+					state.MaxSecondDamage = float32(item.ExtraMaxDamage[0])
+				}
 				state.SecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
 				// Player::SetRegularAttackTime (Player.cpp:5721-5733): a
 				// broken weapon's Delay never reaches SetAttackTime
@@ -2522,14 +2535,16 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				// UpdateDamagePhysical sums only Damage[0..1]
 				// (MAX_ITEM_PROTO_DAMAGES=2, StatSystem.cpp:62-92); rows
 				// 3..5 are dead in C++.
-				if item.ExtraMinDamage[0] > 0 {
+				if item.ExtraMinDamage[0] > 0 && !item.broken() {
 					state.MinOffhandDamage += float32(item.ExtraMinDamage[0])
 				}
-				if item.ExtraMaxDamage[0] > 0 {
+				if item.ExtraMaxDamage[0] > 0 && !item.broken() {
 					state.MaxOffhandDamage += float32(item.ExtraMaxDamage[0])
 				}
-				state.MinOffhandSecondDamage = float32(item.ExtraMinDamage[0])
-				state.MaxOffhandSecondDamage = float32(item.ExtraMaxDamage[0])
+				if !item.broken() {
+					state.MinOffhandSecondDamage = float32(item.ExtraMinDamage[0])
+					state.MaxOffhandSecondDamage = float32(item.ExtraMaxDamage[0])
+				}
 				state.OffhandSecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
 				if delay > 0 && !item.broken() {
 					state.OffhandAttackTime = uint32(delay)
@@ -2544,10 +2559,10 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				// UpdateDamagePhysical sums only Damage[0..1]
 				// (MAX_ITEM_PROTO_DAMAGES=2, StatSystem.cpp:62-92); rows
 				// 3..5 are dead in C++.
-				if item.ExtraMinDamage[0] > 0 {
+				if item.ExtraMinDamage[0] > 0 && !item.broken() {
 					state.MinRangedDamage += float32(item.ExtraMinDamage[0])
 				}
-				if item.ExtraMaxDamage[0] > 0 {
+				if item.ExtraMaxDamage[0] > 0 && !item.broken() {
 					state.MaxRangedDamage += float32(item.ExtraMaxDamage[0])
 				}
 				if delay > 0 && !item.broken() {
@@ -3571,6 +3586,97 @@ func (s *session) CharGuild(ctx context.Context, state *playerState) error {
 	return nil
 }
 
+// configMaxSkillValue mirrors World::GetConfigMaxSkillValue (World.h:641):
+// the maximum skill value at the configured max player level.
+func (s *session) configMaxSkillValue() uint32 {
+	maxLevel := uint32(defaultMaxPlayerLevel)
+	if s != nil && s.server != nil && s.server.Config.MaxPlayerLevel != 0 {
+		maxLevel = s.server.Config.MaxPlayerLevel
+	}
+	if maxLevel > 60 {
+		return 300 + ((maxLevel-60)*75)/10
+	}
+	return maxLevel * 5
+}
+
+// updateSkillsForLevel mirrors Player::UpdateSkillsForLevel
+// (Player.cpp:6042-6085): level-range skills take the new level max
+// (GetMaxSkillValueForLevel = 5*level); with AlwaysMaxSkillForLevel or
+// the SKILL_FLAG_ALWAYS_MAX_VALUE race/class flag the value maximizes
+// too. Skills already at the configured max (450 at the level-80 cap)
+// are left alone, rank/language/mono skills are untouched, and a max of
+// 1 never moves. Returns true when the defense skill's value changed,
+// so the caller can refresh the defense bonuses.
+func (s *session) updateSkillsForLevel(ctx context.Context, state *playerState) bool {
+	if s == nil || state == nil || state.Level == 0 {
+		return false
+	}
+	maxSkill := uint32(state.Level) * 5
+	maxConfSkill := s.configMaxSkillValue()
+	alwaysMax := s.server != nil && s.server.Config.AlwaysMaxSkillForLevel
+	defenseChanged := false
+	for i := range state.Skills {
+		sk := &state.Skills[i]
+		if s.skillRangeType(state.Race, state.Class, sk.Skill) != wotlk.SkillRangeLevel {
+			continue
+		}
+		if sk.Max == 1 {
+			continue
+		}
+		var flags uint32
+		if s.server != nil && s.server.Data != nil {
+			if info, found, err := s.server.Data.SkillRaceClassInfo(uint32(sk.Skill), state.Race, state.Class); err == nil && found {
+				flags = info.Flags
+			}
+		}
+		oldValue, oldMax := sk.Value, sk.Max
+		if alwaysMax || flags&wotlk.SkillFlagAlwaysMaxValue != 0 {
+			sk.Value, sk.Max = uint16(maxSkill), uint16(maxSkill)
+		} else if uint32(sk.Max) != maxConfSkill {
+			sk.Max = uint16(maxSkill)
+		}
+		if sk.Value == oldValue && sk.Max == oldMax {
+			continue
+		}
+		if uint32(sk.Skill) == skillDefense && sk.Value != oldValue {
+			defenseChanged = true
+		}
+		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_skills SET value = ?, max = ? WHERE guid = ? AND skill = ?", sk.Value, sk.Max, state.GUID, sk.Skill)
+		}
+	}
+	return defenseChanged
+}
+
+// maximizeWeaponSkillsToMax mirrors
+// Player::UpdateWeaponsSkillsToMaxSkillsForLevel (Player.cpp:6087-6112):
+// every non-profession, non-riding skill with max > 1 takes its max as
+// its value. Returns true when the defense skill's value changed, so the
+// caller can refresh the defense bonuses (UpdateDefenseBonusesMod,
+// Player.cpp:6108-6109).
+func (s *session) maximizeWeaponSkillsToMax(ctx context.Context, state *playerState) bool {
+	if s == nil || state == nil {
+		return false
+	}
+	defenseChanged := false
+	for i := range state.Skills {
+		sk := &state.Skills[i]
+		if misc2IsProfessionOrRidingSkill(s, uint32(sk.Skill)) {
+			continue
+		}
+		if sk.Max > 1 && sk.Value != sk.Max {
+			if uint32(sk.Skill) == skillDefense {
+				defenseChanged = true
+			}
+			sk.Value = sk.Max
+			if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, ?, ?)", state.GUID, sk.Skill, sk.Value, sk.Max)
+			}
+		}
+	}
+	return defenseChanged
+}
+
 func (s *session) loadPlayerSkills(ctx context.Context, state *playerState) error {
 	defaults := defaultRacialSkills(state.Race, state.Class)
 	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
@@ -3617,7 +3723,9 @@ func (s *session) loadPlayerSkills(ctx context.Context, state *playerState) erro
 			if expectedMax < 5 {
 				expectedMax = 5
 			}
-			max = expectedMax
+			if uint32(max) != s.configMaxSkillValue() {
+				max = expectedMax
+			}
 		}
 		if value == 0 {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_skills WHERE guid = ? AND skill = ?", state.GUID, skill)
@@ -3694,6 +3802,9 @@ func (s *session) loadPlayerSkills(ctx context.Context, state *playerState) erro
 		}
 	}
 	state.Skills = skills
+	// Player::LoadFromDB (Player.cpp:17940) rescales skills after load;
+	// the login stats rebuild below refreshes any defense change.
+	s.updateSkillsForLevel(ctx, state)
 	return nil
 }
 

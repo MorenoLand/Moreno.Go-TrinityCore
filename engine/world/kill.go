@@ -3871,11 +3871,20 @@ func (s *session) applyLevelUp(ctx context.Context, oldHP, oldMana uint32) {
 		levelPacket.WriteU32(statDelta) // StatDelta[0..4]: Str, Agi, Sta, Int, Spi
 	}
 	_ = s.write(uint16(protocol.OpcodeSMSG_LEVELUP_INFO), levelPacket.Bytes(), true)
-	for i := range s.player.Skills {
-		maxSkill := uint16(s.player.Level) * 5
-		if s.player.Skills[i].Max < maxSkill && s.player.Skills[i].Max > 0 {
-			s.player.Skills[i].Max = maxSkill
+	// Player::GiveLevel (Player.cpp:2736, 2751-2752): UpdateSkillsForLevel
+	// rescales level-range skill maxes (and maximizes values under
+	// AlwaysMaxSkillForLevel / the ALWAYS_MAX_VALUE flag), and
+	// AlwaysMaxWeaponSkill maximizes all weapon skills on level-up. A
+	// defense value change refreshes the defense bonuses.
+	defenseChanged := s.updateSkillsForLevel(ctx, s.player)
+	if s.server != nil && s.server.Config.AlwaysMaxWeaponSkill {
+		if s.maximizeWeaponSkillsToMax(ctx, s.player) {
+			defenseChanged = true
 		}
+	}
+	if defenseChanged {
+		_ = s.calculatePlayerStats(ctx, s.player)
+		s.sendPlayerUpdate()
 	}
 	if s.player.Level >= 10 {
 		_ = s.sendTalentsInfo(false)

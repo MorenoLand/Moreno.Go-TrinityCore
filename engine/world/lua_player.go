@@ -2618,7 +2618,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			return nil, err
 		}
 		for _, known := range state.Skills {
-			if uint32(known.Skill) == skill && known.Max > 0 {
+			if uint32(known.Skill) == skill {
 				return []any{true}, nil
 			}
 		}
@@ -2845,7 +2845,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// AdvanceSkill is PlayerMethods.h:3354: a zero id or step is a no-op,
 	// and an unknown skill is a no-op, matching Player::HasSkill's
-	// presence gate (not the Go HasSkill Max>0 quirk). The advance itself
+	// presence gate. The advance itself
 	// is Player::UpdateSkill (Player.cpp:5743), capped at the max; the
 	// enchantment leg is unmodeled.
 	methods["AdvanceSkill"] = func(ctx context.Context, args []any) ([]any, error) {
@@ -2893,35 +2893,12 @@ func (s *session) luaPlayer() *scripting.Object {
 	// AdvanceSkillsToMax is PlayerMethods.h:3306 under TRINITY:
 	// Player::UpdateWeaponsSkillsToMaxSkillsForLevel (Player.cpp:6087)
 	// sets every non-profession, non-riding skill with max > 1 to its max.
-	// Profession is the SkillLine category 11 plus fishing, cooking and
-	// first aid (SpellMgr.h:562-570); without a DBC the primary-profession
-	// ids are the fallback. The defense UpdateDefenseBonusesMod leg has
-	// no Go defense-bonus model.
+	// A defense value change refreshes the defense bonuses
+	// (UpdateDefenseBonusesMod, Player.cpp:6108-6109) via the rebuild.
 	methods["AdvanceSkillsToMax"] = func(ctx context.Context, args []any) ([]any, error) {
-		isProfessionOrRiding := func(skill uint32) bool {
-			if skill == 762 || skill == 356 || skill == 185 || skill == 129 {
-				return true
-			}
-			if s.server != nil && s.server.Data != nil {
-				if cat, found, err := s.server.Data.SkillLineCategory(skill); err == nil && found {
-					return cat == skillLineCategoryProfession
-				}
-			}
-			switch skill {
-			case 171, 164, 333, 202, 182, 773, 755, 165, 186, 393, 197:
-				return true
-			}
-			return false
-		}
-		for index := range state.Skills {
-			known := &state.Skills[index]
-			if isProfessionOrRiding(uint32(known.Skill)) {
-				continue
-			}
-			if known.Max > 1 {
-				known.Value = known.Max
-				persistPlayerSkill(ctx, *known)
-			}
+		if s.maximizeWeaponSkillsToMax(ctx, state) {
+			_ = s.calculatePlayerStats(ctx, state)
+			s.sendPlayerUpdate()
 		}
 		return []any{}, nil
 	}

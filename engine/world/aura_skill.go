@@ -1,5 +1,7 @@
 package world
 
+import "context"
+
 // This file bridges AuraEffect::HandleAuraModSkill
 // (SpellAuraEffects.cpp:2559-2574): SPELL_AURA_MOD_SKILL (30) adds a
 // temporary skill bonus and SPELL_AURA_MOD_SKILL_TALENT (98) a permanent
@@ -10,8 +12,11 @@ package world
 // temp bonus low, permanent high.
 //
 // Documented delta: the SKILL_DEFENSE (95) arm's UpdateDefenseBonusesMod
-// leg (SpellAuraEffects.cpp:2572-2573) has no Go defense-bonus model, so
-// defense-skill auras move the bonus but trigger no stat rebuild.
+// leg (SpellAuraEffects.cpp:2572-2573) runs through the stats rebuild:
+// every site that moves a defense bonus (aura apply/remove/amount-change
+// here, defense skill gains in aura_state.go, the level-up and max-skills
+// paths in player_state.go) refreshes dodge/parry/block via
+// calculatePlayerStats, which reads the live total defense value.
 func (s *session) auraTouchesSkillBonus(aura *activeAura) bool {
 	return aura != nil && (s.activeAuraHasEffect(aura, spellAuraModSkill) || s.activeAuraHasEffect(aura, spellAuraModSkillTalent))
 }
@@ -91,6 +96,10 @@ func (s *session) refreshSkillBonusForAuraAmountChange(aura *activeAura, mutate 
 	s.applySkillBonusArms(aura, -1)
 	mutate()
 	s.applySkillBonusArms(aura, 1)
+	if s.player != nil && s.auraTouchesDefenseBonus(aura) {
+		_ = s.calculatePlayerStats(context.Background(), s.player)
+		s.sendPlayerUpdate()
+	}
 }
 
 // reapplySkillBonusAuras mirrors the SetSkill add arm (Player.cpp:6195-6210):
@@ -149,6 +158,52 @@ func (s *session) reapplySkillBonusAuras(skillID uint32) {
 			}
 		}
 	}
+}
+
+// baseSkillValue mirrors Player::GetBaseSkillValue (Player.cpp:6286-6300):
+// the stored value plus the permanent bonus only (the stored Bonus plus
+// the live talent (98) aura bonus), clamped at 0. The temporary (30) aura
+// bonus is not folded in.
+func (s *session) baseSkillValue(skillID uint32) uint32 {
+	if s == nil || s.player == nil {
+		return 0
+	}
+	for _, sk := range s.player.Skills {
+		if uint32(sk.Skill) == skillID {
+			_, talent := s.skillAuraBonus(skillID)
+			total := int32(sk.Value) + int32(int16(sk.Bonus)) + talent
+			if total < 0 {
+				return 0
+			}
+			return uint32(total)
+		}
+	}
+	return 0
+}
+
+// auraTouchesDefenseBonus reports whether the aura carries a live 30/98
+// effect for SKILL_DEFENSE (95): the UpdateDefenseBonusesMod trigger
+// (SpellAuraEffects.cpp:2572-2573) for a defense-skill bonus change.
+func (s *session) auraTouchesDefenseBonus(aura *activeAura) bool {
+	if s == nil || s.server == nil || s.server.Data == nil || aura == nil {
+		return false
+	}
+	sp, found, err := s.server.Data.Spell(aura.SpellID)
+	if err != nil || !found {
+		return false
+	}
+	for index, effect := range sp.Effects {
+		if aura.EffectMask&(1<<uint(index)) == 0 {
+			continue
+		}
+		if effect.Aura != spellAuraModSkill && effect.Aura != spellAuraModSkillTalent {
+			continue
+		}
+		if effect.MiscValue == int32(skillDefense) {
+			return true
+		}
+	}
+	return false
 }
 
 // skillAuraBonus returns the accumulated temporary (30) and talent (98)

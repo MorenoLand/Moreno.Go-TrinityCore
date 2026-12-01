@@ -962,7 +962,8 @@ func misc2PersistSkill(ctx context.Context, target *session, sk playerSkill) {
 // misc2IsProfessionOrRidingSkill is the IsProfessionOrRidingSkill twin
 // (SpellMgr.h:567) over the SkillLine DBC; without a DBC store only the
 // four fixed ids (129 first aid, 185 cooking, 356 fishing, 762 riding)
-// are recognized, since primary professions need the category column.
+// plus the eleven primary professions are recognized, since primary
+// professions need the category column.
 func misc2IsProfessionOrRidingSkill(s *session, skillID uint32) bool {
 	if s != nil && s.server != nil && s.server.Data != nil {
 		if prof, err := s.server.Data.IsProfessionOrRidingSkill(skillID); err == nil {
@@ -970,7 +971,7 @@ func misc2IsProfessionOrRidingSkill(s *session, skillID uint32) bool {
 		}
 	}
 	switch skillID {
-	case 129, 185, 356, 762:
+	case 129, 185, 356, 762, 171, 164, 333, 202, 182, 773, 755, 165, 186, 393, 197:
 		return true
 	}
 	return false
@@ -1027,10 +1028,10 @@ func misc2ParseSkillArg(arg string) (uint32, bool) {
 // handleCmdMaxSkill mirrors HandleMaxSkillCommand (cs_misc.cpp:1363-1377,
 // RBAC 513): every known non-profession, non-riding skill whose max
 // exceeds 1 takes its max as its value (Player.cpp:6087-6112), over the
-// selected player or self. Documented fidelity gap (not a stub): the
-// SKILL_DEFENSE (95) UpdateDefenseBonusesMod leg has no Go defense-bonus
-// model (aura_skill.go delta), and no values-update broadcast is sent —
-// the Lua SetSkill bridge persists the same way.
+// selected player or self. A defense value change refreshes the defense
+// bonuses (UpdateDefenseBonusesMod, Player.cpp:6108-6109) via the
+// rebuild; no values-update broadcast is sent otherwise — the Lua
+// SetSkill bridge persists the same way.
 func (s *session) handleCmdMaxSkill(ctx context.Context) bool {
 	if !s.commandAllowed(ctx, permissionCommandMaxSkill) {
 		return false
@@ -1040,15 +1041,9 @@ func (s *session) handleCmdMaxSkill(ctx context.Context) bool {
 		s.sendSysMessage("No character selected.") // LANG_NO_CHAR_SELECTED
 		return true
 	}
-	for i := range target.player.Skills {
-		sk := &target.player.Skills[i]
-		if misc2IsProfessionOrRidingSkill(s, uint32(sk.Skill)) {
-			continue
-		}
-		if sk.Max > 1 {
-			sk.Value = sk.Max
-			misc2PersistSkill(ctx, target, *sk)
-		}
+	if target.maximizeWeaponSkillsToMax(ctx, target.player) {
+		_ = target.calculatePlayerStats(ctx, target.player)
+		target.sendPlayerUpdate()
 	}
 	return true
 }

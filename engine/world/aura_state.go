@@ -236,6 +236,12 @@ func (s *session) weaponSkillIDsForAttack(ctx context.Context, attType protocol.
 	if !ok {
 		return nil
 	}
+	// UpdateWeaponSkill (Player.cpp:5973-5975) breaks on a fishing pole:
+	// no skill gains from combat swings, even though GetSkill maps the
+	// subclass to SKILL_FISHING for the chance roll.
+	if tmpl.SubClass == itemSubclassWeaponFishingPole {
+		return nil
+	}
 	skillID := weaponSkillForSubClass(tmpl.SubClass)
 	if skillID == 0 {
 		return nil
@@ -255,8 +261,11 @@ func (s *session) weaponSkillIDsForAttack(ctx context.Context, attType protocol.
 // non-player target, not a pet or player-owned totem) and the hit-mask
 // arms. One roll gates all gains (UpdateWeaponSkill's gains are
 // unconditional once the roll passes); a skill already at max gains
-// nothing (Player::UpdateSkill, Player.cpp:5743-5758). GetBaseSkillValue
-// is the stored value — Go has no skill-bonus model.
+// nothing (Player::UpdateSkill, Player.cpp:5743-5758). The roll reads
+// GetBaseSkillValue (Player.cpp:6286-6300) — the stored value plus the
+// permanent bonus — via baseSkillValue. A defense gain re-runs
+// UpdateDefenseBonusesMod (Player.cpp:5282-5287) through the stats
+// rebuild, so dodge/parry/block refresh on the gain.
 func (s *session) updateCombatSkills(ctx context.Context, victimLevel uint32, attType protocol.WeaponAttackType, defense bool) {
 	if s == nil || s.player == nil || s.player.Level == 0 {
 		return
@@ -288,7 +297,7 @@ func (s *session) updateCombatSkills(ctx context.Context, victimLevel uint32, at
 	if len(skillIDs) == 0 {
 		return
 	}
-	baseSkill := s.getSkillValue(skillIDs[0])
+	baseSkill := s.baseSkillValue(skillIDs[0])
 	skillDif := int32(5*plevel) - int32(baseSkill)
 	if skillDif <= 0 {
 		return
@@ -303,8 +312,15 @@ func (s *session) updateCombatSkills(ctx context.Context, victimLevel uint32, at
 	if rand.IntN(1000)+1 > int(chance*10) {
 		return
 	}
+	gained := false
 	for _, skillID := range skillIDs {
-		s.updateSkillPro(ctx, skillID, 1000, 1)
+		if s.updateSkillPro(ctx, skillID, 1000, 1) {
+			gained = true
+		}
+	}
+	if defense && gained {
+		_ = s.calculatePlayerStats(ctx, s.player)
+		s.sendPlayerUpdate()
 	}
 }
 

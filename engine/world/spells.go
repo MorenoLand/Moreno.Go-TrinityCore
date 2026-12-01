@@ -38966,6 +38966,10 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		if !existing.Stopped && s.auraTouchesSkillBonus(existing) {
 			s.applySkillBonusArms(existing, -1)
 		}
+		if !existing.Stopped && s.auraTouchesDefenseBonus(existing) {
+			_ = s.calculatePlayerStats(context.Background(), s.player)
+			s.sendPlayerUpdate()
+		}
 		existing.Stopped = true
 		if existing.Timer != nil {
 			existing.Timer.Stop()
@@ -39471,6 +39475,10 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	// temporary/permanent skill bonus (aura_skill.go).
 	if s.auraTouchesSkillBonus(aura) {
 		s.applySkillBonusArms(aura, 1)
+	}
+	if s.player != nil && s.auraTouchesDefenseBonus(aura) {
+		_ = s.calculatePlayerStats(context.Background(), s.player)
+		s.sendPlayerUpdate()
 	}
 	// AuraEffect::HandlePhase apply leg (SpellAuraEffects.cpp:1581-1632): a
 	// 261 effect recomputes the player's phase mask from the OR of all
@@ -40471,6 +40479,9 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	// so the recorded amounts drop cleanly out of the bonus maps.
 	if removedSkillAura != nil && s.player != nil {
 		s.applySkillBonusArms(removedSkillAura, -1)
+		if s.auraTouchesDefenseBonus(removedSkillAura) {
+			_ = s.calculatePlayerStats(context.Background(), s.player)
+		}
 	}
 	s.sendPlayerUpdate()
 	if wasVisibilityAura && s.server != nil {
@@ -43587,6 +43598,10 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			if !existing.Stopped && targetSess.auraTouchesSkillBonus(existing) {
 				targetSess.applySkillBonusArms(existing, -1)
 			}
+			if !existing.Stopped && targetSess.auraTouchesDefenseBonus(existing) {
+				_ = targetSess.calculatePlayerStats(ctx, targetSess.player)
+				targetSess.sendPlayerUpdate()
+			}
 			existing.Stopped = true
 			if existing.Timer != nil {
 				existing.Timer.Stop()
@@ -44481,6 +44496,10 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// target's temporary/permanent skill bonus (aura_skill.go).
 		if targetSess.auraTouchesSkillBonus(aura) {
 			targetSess.applySkillBonusArms(aura, 1)
+		}
+		if targetSess.auraTouchesDefenseBonus(aura) {
+			_ = targetSess.calculatePlayerStats(ctx, targetSess.player)
+			targetSess.sendPlayerUpdate()
 		}
 		return
 	}
