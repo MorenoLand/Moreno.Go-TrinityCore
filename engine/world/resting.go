@@ -67,7 +67,7 @@ func (s *Server) updateRestedBonuses(ctx context.Context, now time.Time) {
 	for _, sess := range sessions {
 		if sess.innTriggerID != 0 && !sess.inTavernResting() {
 			sess.updateZoneAndArea(ctx, true)
-			if sess.applyZoneState(ctx, sess.player, sess.player.Zone, sess.areaID) {
+			if sess.applyZoneState(ctx, sess.player, sess.player.Zone, sess.areaID, false) {
 				sess.sendPlayerUpdate()
 			}
 		}

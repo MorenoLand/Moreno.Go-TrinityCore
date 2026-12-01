@@ -68,3 +68,46 @@ func (s *Server) instanceOccupantCount(owner *session, countNpcBots bool) uint32
 	}
 	return count
 }
+
+// updatePvPForBots mirrors BotMgr::UpdatePvPForBots (botmgr.cpp:1134-1142):
+// every bot the player owns takes the owner's whole UNIT_FIELD_BYTES_2
+// byte 1, as does each bot's pet (SetByteValue, not a bit flag). It runs
+// from the Player::UpdatePvP twins via setPvPFlag; the Lua SetPvP path
+// rides along (C++ UnitMethods::SetPvP would not sync bots there, but the
+// next UpdatePvP re-syncs them anyway, so the only effect is an earlier
+// copy of the same byte).
+func (s *session) updatePvPForBots() {
+	if s == nil || s.player == nil || s.server == nil || s.server.Features == nil || s.server.Features.NPCBots == nil {
+		return
+	}
+	pvpFlags := s.player.PVPFlags
+	botGUIDs := make([]uint64, 0, 4)
+	s.server.motionMu.Lock()
+	defer s.server.motionMu.Unlock()
+	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
+		if motion == nil || motion.OwnerGUID != s.playerGUID || motion.PetID != 0 {
+			continue
+		}
+		if _, ok := s.server.Features.NPCBots.Extras(motion.Entry); !ok {
+			continue
+		}
+		motion.PVPFlags = pvpFlags
+		motion.PVPFlagsKnown = true
+		botGUIDs = append(botGUIDs, motion.GUID)
+	}
+	if len(botGUIDs) == 0 {
+		return
+	}
+	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
+		if motion == nil {
+			continue
+		}
+		for _, botGUID := range botGUIDs {
+			if motion.OwnerGUID == botGUID {
+				motion.PVPFlags = pvpFlags
+				motion.PVPFlagsKnown = true
+				break
+			}
+		}
+	}
+}

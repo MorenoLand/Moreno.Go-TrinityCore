@@ -5485,6 +5485,9 @@ func markPlayerOutOfCombat(ctx context.Context, sess *session) {
 	// idle-timeout sweep all flip through here).
 	sess.removeAurasWithInterruptFlags(auraInterruptFlagLeaveCombat)
 	sess.triggerPlayerEvent(ctx, scripting.PlayerEventLeaveCombat, sess.luaPlayer())
+	// Player::AtExitCombat (Player.cpp:24567-24569) flushes the banked
+	// potion cooldown with no spell in flight (UpdatePotionCooldown()).
+	sess.updatePotionCooldownFromItem(ctx)
 }
 
 // isInCombat mirrors Unit::IsInCombat.

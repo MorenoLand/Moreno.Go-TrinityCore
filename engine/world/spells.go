@@ -52447,16 +52447,39 @@ func (s *session) sendPotionCooldownEvent(ctx context.Context, spell wotlk.Spell
 // (m_lastPotionId, set at SendSpellCooldown above) and the caster is no
 // longer in combat, the delayed cooldown event fires and the bank
 // clears. The !m_triggeredByAuraSpell arm is vacuous: finishSpellCast
-// serves only client-initiated casts, never triggered-by-aura ones.
-// The Player::AtExitCombat UpdatePotionCooldown() arm
-// (Player.cpp:24567) has no Go caller — Go has no combat-exit hook —
-// so the flush lands at the next non-combat cast finish instead of at
-// combat exit; the bank still clears exactly once.
+// serves only client-initiated casts, never triggered-by-aura ones. The
+// combat gate is the UNIT_FLAG_IN_COMBAT bit alone, like C++
+// Unit::IsInCombat (Unit.h:1049); Go's isInCombat also tests the attack
+// target, which can linger past the flag clear at combat exit.
 func (s *session) updatePotionCooldown(ctx context.Context, spell wotlk.Spell) {
-	if s.lastPotionId == 0 || s.isInCombat() {
+	if s == nil || s.player == nil || s.lastPotionId == 0 || s.player.UnitFlags&unitFlagInCombat != 0 {
 		return
 	}
 	s.sendPotionCooldownEvent(ctx, spell, s.lastPotionId)
+	s.lastPotionId = 0
+}
+
+// updatePotionCooldownFromItem bridges the Player::AtExitCombat
+// UpdatePotionCooldown() arm (Player.cpp:24567-24569): with no spell in
+// flight, every ON_USE spell slot of the banked potion's item template
+// fires its cooldown event (Player.cpp:22222-22230) and the bank clears.
+// A missing template sends nothing but still clears the bank, like C++.
+func (s *session) updatePotionCooldownFromItem(ctx context.Context) {
+	if s == nil || s.player == nil || s.lastPotionId == 0 || s.player.UnitFlags&unitFlagInCombat != 0 {
+		return
+	}
+	if s.server != nil && s.server.Data != nil {
+		if info, ok := s.server.getItemStoreTemplateInfo(ctx, s.lastPotionId); ok {
+			for i := range info.SpellIDs {
+				if info.SpellIDs[i] == 0 || info.SpellTriggers[i] != uint32(itemSpellTriggerOnUse) {
+					continue
+				}
+				if spell, found, err := s.server.Data.Spell(info.SpellIDs[i]); err == nil && found {
+					s.sendPotionCooldownEvent(ctx, spell, s.lastPotionId)
+				}
+			}
+		}
+	}
 	s.lastPotionId = 0
 }
 
@@ -54007,7 +54030,13 @@ func (s *session) finishChannel() {
 	if !channel.Triggered {
 		s.resetPlayerAttackTimersOnSpellFinish(spell, channel.CastTimeMs)
 	}
-	s.updatePotionCooldown(context.Background(), spell)
+	// Spell::IsIgnoringCooldowns (Spell.cpp:7506-7509) is
+	// TRIGGERED_IGNORE_SPELL_AND_CATEGORY_CD, and every Go triggered
+	// cast carries TRIGGERED_FULL_MASK — so a triggered channel skips
+	// the flush AND keeps the bank (Player.cpp:22233-22236).
+	if !channel.Triggered {
+		s.updatePotionCooldown(context.Background(), spell)
+	}
 	s.stopAttackOnSpellFinish(spell)
 	s.debug("channel finished", "account", s.accountName, "spell", spellID)
 }
@@ -61068,7 +61097,7 @@ func (s *session) clearQuestLogEntries(ctx context.Context, questID uint32) {
 				s.sendPlayerQuestLogUpdate(slot)
 				s.takeQuestSourceItem(ctx, questID, false)
 				if pvpFlagged {
-					if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID) {
+					if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID, false) {
 						s.sendPlayerUpdate()
 					}
 				}
@@ -61307,7 +61336,7 @@ func (s *session) handleEffectResurrect(ctx context.Context, targetGUID uint64, 
 	// The corpse arm above resolves the log target to the corpse's owner,
 	// like C++ ExecuteLogEffectResurrect(effIndex, player); appliedAura is 0
 	// on this path.
-	targetSess.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, health, mana, 0)
+	targetSess.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, health, mana, 0)
 	// Spell::SendResurrectRequest (Spell.cpp:4693-4709): the fourth byte
 	// overrides the corpse-reclaim delay for spells carrying
 	// SPELL_ATTR3_IGNORE_RESURRECTION_TIMER; spiritHealer stays false for

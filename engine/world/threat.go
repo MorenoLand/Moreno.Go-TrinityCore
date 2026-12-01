@@ -4041,7 +4041,7 @@ func (s *session) flagPlayerAssistContestedPvP(ctx context.Context, targetGUID u
 	changed := s.player.PlayerFlags&playerFlagContestedPVP == 0 || s.player.PVPFlags&pvpFlagPvP == 0
 	s.player.PlayerFlags |= playerFlagContestedPVP
 	s.contestedPVPEnd = now.Add(30 * time.Second)
-	s.player.PVPFlags |= pvpFlagPvP
+	s.setPvPFlag(true)
 	s.pvpEnd = now
 	if changed {
 		s.sendPlayerUpdate()
@@ -4107,7 +4107,7 @@ func (s *Server) flagTargetAttackedContestedPvP(attackerGUID, targetGUID uint64,
 	changed := attackerOwner.player.PlayerFlags&playerFlagContestedPVP == 0 || attackerOwner.player.PVPFlags&pvpFlagPvP == 0
 	attackerOwner.player.PlayerFlags |= playerFlagContestedPVP
 	attackerOwner.contestedPVPEnd = now.Add(30 * time.Second)
-	attackerOwner.player.PVPFlags |= pvpFlagPvP
+	attackerOwner.setPvPFlag(true)
 	attackerOwner.pvpEnd = now
 	// Unit::AtTargetAttacked (Unit.cpp:8990): the attacker's owner-player
 	// loses ENTER_PVP_COMBAT-flagged auras on the hit.

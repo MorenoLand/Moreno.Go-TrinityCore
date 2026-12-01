@@ -7156,7 +7156,7 @@ func (s *Server) creatureEffectResurrect(ctx context.Context, m *creatureMotion,
 		health := uint32(int64(maxHealth) * int64(healthPct) / 100)
 		maxMana := targetSess.player.MaxPowers[0]
 		mana := uint32(int64(maxMana) * int64(healthPct) / 100)
-		targetSess.setResurrectRequestData(m.GUID, m.Map, m.X, m.Y, m.Z, health, mana, 0)
+		targetSess.setResurrectRequestData(m.GUID, m.Map, m.X, m.Y, m.Z, m.Orientation, health, mana, 0)
 		targetSess.sendResurrectRequest(m.GUID, "", false, spell.AttributesEx3&spellAttr3IgnoreResurrectionTimer == 0)
 		s.creatureResurrectLog(m, spell.ID, guid)
 	}
@@ -7207,7 +7207,7 @@ func (s *Server) creatureEffectResurrectNew(ctx context.Context, m *creatureMoti
 		if !targetSess.isDeadOrGhost() || targetSess.resurrection != nil {
 			continue
 		}
-		targetSess.setResurrectRequestData(m.GUID, m.Map, m.X, m.Y, m.Z, health, mana, 0)
+		targetSess.setResurrectRequestData(m.GUID, m.Map, m.X, m.Y, m.Z, m.Orientation, health, mana, 0)
 		targetSess.sendResurrectRequest(m.GUID, "", false, spell.AttributesEx3&spellAttr3IgnoreResurrectionTimer == 0)
 		s.creatureResurrectLog(m, spell.ID, guid)
 	}

@@ -675,7 +675,9 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 			stateChanged = s.destroyZoneLimitedItems(ctx, s.player.Zone) || stateChanged
 			stateChanged = s.autoUnequipOffhandIfNeeded(ctx) || stateChanged
 		}
-		stateChanged = s.applyZoneState(ctx, s.player, s.player.Zone, areaID) || stateChanged
+		// onlyFFA: a zone change is the full UpdateZone call, an area-only
+		// change is UpdateArea's UpdatePvPState(true) (Player.cpp:7167).
+		stateChanged = s.applyZoneState(ctx, s.player, s.player.Zone, areaID, oldZone == s.player.Zone) || stateChanged
 	}
 	if oldZone != s.player.Zone {
 		if oldMap == WGMapID && oldZone == WGZoneID {

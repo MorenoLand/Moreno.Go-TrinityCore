@@ -655,7 +655,7 @@ func (s *session) applyQuestRewardGrants(ctx context.Context, view questRewardVi
 	// quest recomputes the hostile state — the completed quest no longer
 	// forces it — and pushes the new flags.
 	if view.Detail.Flags&questFlagsPVP != 0 {
-		if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID) {
+		if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID, false) {
 			s.sendPlayerUpdate()
 		}
 	}

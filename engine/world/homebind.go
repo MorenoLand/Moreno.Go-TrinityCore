@@ -40,6 +40,17 @@ func sessionIsGameMaster(s *session) bool {
 	return (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0
 }
 
+// sessionIsGameMasterOn is the narrow Player::IsGameMaster (Player.h:959:
+// PLAYER_EXTRA_GM_ON only) for the homebind/validity arms. The wide helper
+// above also exempts privileged accounts with GM mode off; C++ gives those
+// players the homebind timer, so the homebind paths test GM mode alone.
+func sessionIsGameMasterOn(s *session) bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	return s.player.ExtraFlags&playerExtraGMOn != 0
+}
+
 // sessionIsUber mirrors the caster-side PLAYER_FLAGS_UBER arm of
 // WorldObject::IsValidAttackTarget (Object.cpp:2977): a player attacker
 // carrying UBER cannot attack anything. No server code sets UBER (the
@@ -79,7 +90,7 @@ func (s *Server) updateHomebindTimers(ctx context.Context, diff time.Duration) {
 	s.sessionsMu.RLock()
 	due := make([]*session, 0, len(s.sessions))
 	for sess := range s.sessions {
-		if sess != nil && sess.playerLoaded && sess.player != nil && !sess.instanceValid {
+		if sess != nil && sess.playerLoaded && sess.player != nil {
 			due = append(due, sess)
 		}
 	}
@@ -92,7 +103,10 @@ func (s *Server) updateHomebindTimers(ctx context.Context, diff time.Duration) {
 func (s *session) updateHomebindTimer(ctx context.Context, diffMs uint32) {
 	// GMs never get the homebind timer; a regained-valid instance resets a
 	// running timer and hides the reminder (Player.cpp:22108-22119).
-	if s.instanceValid || sessionIsGameMaster(s) {
+	// The valid branch runs every tick, like C++ Player::Update calling
+	// UpdateHomebindTime unconditionally — the pre-filter used to skip
+	// valid sessions, so a regained-valid timer was never hidden or cleared.
+	if s.instanceValid || sessionIsGameMasterOn(s) {
 		if s.homebindTimerMs != 0 {
 			s.homebindTimerMs = 0
 			s.sendRaidGroupOnly(0, 0)
@@ -101,8 +115,10 @@ func (s *session) updateHomebindTimer(ctx context.Context, diffMs uint32) {
 	}
 	if s.homebindTimerMs > 0 {
 		if diffMs >= s.homebindTimerMs {
-			s.homebindTimerMs = 0
-			// teleport to nearest graveyard (Player.cpp:22126-22128)
+			// teleport to nearest graveyard (Player.cpp:22126-22128);
+			// the timer is NOT reset here — a failed repop re-fires
+			// on the next tick, and a successful one is hidden by the
+			// valid branch once the worldport ack restores validity.
 			s.repopAtGraveyard(ctx)
 		} else {
 			s.homebindTimerMs -= diffMs
@@ -121,7 +137,7 @@ func (s *Server) homebindIfInstance(target *session) {
 	if s == nil || target == nil || target.player == nil {
 		return
 	}
-	if sessionIsGameMaster(target) {
+	if sessionIsGameMasterOn(target) {
 		return
 	}
 	if dungeonMapID(s, target.player.Map) {
@@ -133,7 +149,7 @@ func (s *Server) homebindIfInstance(target *session) {
 // (Player.cpp:19370-19418).
 func (s *session) checkInstanceValidity(ctx context.Context, g *groupState) bool {
 	// game masters' instances are always valid
-	if sessionIsGameMaster(s) {
+	if sessionIsGameMasterOn(s) {
 		return true
 	}
 	// non-instances are always valid
@@ -189,7 +205,7 @@ func (s *session) otherPlayerInInstance(g *groupState, ignoreValidity bool) bool
 		if sess == s || sess == nil || !sess.playerLoaded || sess.player == nil {
 			continue
 		}
-		if sessionIsGameMaster(sess) || (!ignoreValidity && !sess.instanceValid) {
+		if sessionIsGameMasterOn(sess) || (!ignoreValidity && !sess.instanceValid) {
 			continue
 		}
 		if sess.worldInstance.Load() != key {

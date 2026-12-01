@@ -518,7 +518,11 @@ func (s *session) handleGossipSelectOption(ctx context.Context, payload []byte) 
 					// SetResurrectRequestData WorldRelocates the caster: the
 					// stored location is the spirit healer's position (the accept
 					// path teleports the ghost there before resurrecting).
-					s.setResurrectRequestData(guid, objectUint32OrZero(creature, "Map"), x, y, z, health, mana, 0)
+					healerOrientation := float32(0)
+					if motion := s.findCreatureMotion(guid); motion != nil {
+						healerOrientation = motion.Orientation
+					}
+					s.setResurrectRequestData(guid, objectUint32OrZero(creature, "Map"), x, y, z, healerOrientation, health, mana, 0)
 					// Spell::SendResurrectRequest (Spell.cpp:4693-4709): creature
 					// caster name, spirit-healer sickness flag set, reclaim-timer
 					// override from the spell's attributes. The request goes first:

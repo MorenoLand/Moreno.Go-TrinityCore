@@ -6192,7 +6192,7 @@ func (s *session) handleTogglePvP(ctx context.Context, payload []byte) bool {
 	// is s.pvpHostile. UpdatePvP(true, true) = SetPvP(true) + EndTimer = 0.
 	if s.player.PlayerFlags&playerFlagInPVP != 0 {
 		if s.player.PVPFlags&0x01 == 0 || !s.pvpEnd.IsZero() {
-			s.player.PVPFlags |= 0x01
+			s.setPvPFlag(true)
 			s.pvpEnd = time.Time{}
 		}
 	} else if !s.pvpHostile && s.player.PVPFlags&0x01 != 0 {

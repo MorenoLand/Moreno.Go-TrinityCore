@@ -2988,12 +2988,13 @@ func (s *session) persistResurrectionState(ctx context.Context) {
 // and the applied aura id (Raise Ally, Player.cpp:24222; 0 on the plain
 // resurrect paths, SpellEffects.cpp:270/4296).
 type resurrectionData struct {
-	GUID    uint64
-	MapID   uint32
-	X, Y, Z float32
-	Health  uint32
-	Mana    uint32
-	Aura    uint32
+	GUID        uint64
+	MapID       uint32
+	X, Y, Z     float32
+	Orientation float32
+	Health      uint32
+	Mana        uint32
+	Aura        uint32
 }
 
 // setResurrectRequestData mirrors Player::SetResurrectRequestData. The
@@ -3001,12 +3002,12 @@ type resurrectionData struct {
 // check first, so an overwrite here is logged and refused. appliedAura is the
 // Raise Ally arm (spell_dk.cpp:2841); the plain EffectResurrect paths pass 0
 // (SpellEffects.cpp:270, 4296).
-func (s *session) setResurrectRequestData(casterGUID uint64, mapID uint32, x, y, z float32, health, mana, appliedAura uint32) {
+func (s *session) setResurrectRequestData(casterGUID uint64, mapID uint32, x, y, z, orientation float32, health, mana, appliedAura uint32) {
 	if s.resurrection != nil {
 		s.debug("resurrect request overwritten", "account", s.accountName, "guid", s.playerGUID)
 		return
 	}
-	s.resurrection = &resurrectionData{GUID: casterGUID, MapID: mapID, X: x, Y: y, Z: z, Health: health, Mana: mana, Aura: appliedAura}
+	s.resurrection = &resurrectionData{GUID: casterGUID, MapID: mapID, X: x, Y: y, Z: z, Orientation: orientation, Health: health, Mana: mana, Aura: appliedAura}
 }
 
 // sendResurrectRequest mirrors Spell::SendResurrectRequest: raw caster GUID,
@@ -3057,7 +3058,7 @@ func (s *session) handleRaiseAllyInitial(ctx context.Context, spell wotlk.Spell,
 		}
 		// SetResurrectRequestData stores the caster's position
 		// (Player.cpp:22247, WorldRelocate(*caster)); health and mana are 0.
-		targetSess.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, 0, 0, aura)
+		targetSess.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, 0, 0, aura)
 		targetSess.sendResurrectRequest(s.playerGUID, "", false, spell.AttributesEx3&spellAttr3IgnoreResurrectionTimer == 0)
 	}
 }
@@ -3136,7 +3137,7 @@ func (s *session) handleResurrectResponse(ctx context.Context, payload []byte) b
 	// player does not revive into nearby creatures at the corpse; the delayed
 	// teleport retry path has no Go equivalent because teleportTo is sync.
 	if data.MapID != s.player.Map || data.X != s.player.X || data.Y != s.player.Y || data.Z != s.player.Z {
-		s.teleportTo(data.MapID, data.X, data.Y, data.Z, s.player.Orientation)
+		s.teleportTo(data.MapID, data.X, data.Y, data.Z, data.Orientation)
 	}
 	s.resurrectPlayerNoSickness(ctx, 0)
 	s.persistResurrectionState(ctx)
@@ -3561,7 +3562,7 @@ func (s *session) applySelfResurrectEffect(spell wotlk.Spell) {
 		// EffectResurrectNew (SpellEffects.cpp:246-275) logs the effect,
 		// stores the request at the caster's location, and sends the request
 		// whose reclaim-delay byte is !HasAttribute(IGNORE_RESURRECTION_TIMER).
-		s.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, health, mana, 0)
+		s.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, health, mana, 0)
 		s.sendResurrectRequest(s.playerGUID, "", false, spell.AttributesEx3&spellAttr3IgnoreResurrectionTimer == 0)
 		s.sendResurrectLog(spell.ID, s.playerGUID, s.playerGUID)
 		return
@@ -3609,7 +3610,7 @@ func (s *session) applyResurrectNewToTargets(ctx context.Context, spell wotlk.Sp
 		// EffectResurrectNew (SpellEffects.cpp:246-275) logs the effect,
 		// stores the request at the caster's location, and sends the request
 		// whose reclaim-delay byte is !HasAttribute(IGNORE_RESURRECTION_TIMER).
-		targetSess.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, health, mana, 0)
+		targetSess.setResurrectRequestData(s.playerGUID, s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, health, mana, 0)
 		targetSess.sendResurrectRequest(s.playerGUID, "", false, reclaimDelayApplies)
 		s.sendResurrectLog(spell.ID, s.playerGUID, targetGUID)
 	}

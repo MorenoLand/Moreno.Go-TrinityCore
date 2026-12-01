@@ -1301,7 +1301,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	s.areaID = areaID
 	auraChanged := s.updateAreaDependentAuras(ctx, zoneID, areaID)
 	itemChanged := s.autoUnequipOffhandIfNeeded(ctx)
-	if s.applyZoneState(ctx, &state, zoneID, areaID) || auraChanged || itemChanged {
+	if s.applyZoneState(ctx, &state, zoneID, areaID, false) || auraChanged || itemChanged {
 		s.sendPlayerUpdate()
 	}
 	if state.Map == WGMapID && zoneID == WGZoneID {
@@ -1639,7 +1639,7 @@ func (s *session) loadInstanceTimeRestrictions(ctx context.Context) {
 	}
 }
 
-func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID, areaID uint32) bool {
+func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID, areaID uint32, onlyFFA bool) bool {
 	if s == nil || state == nil || s.server == nil || s.server.Data == nil {
 		return false
 	}
@@ -1696,6 +1696,12 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 	} else {
 		state.PVPFlags &^= 0x04
 	}
+	// Player::UpdatePvPState (Player.cpp:22163-22164, 22171-22172): the FFA
+	// byte fans out to controlled units on the transition — whole-byte set
+	// on entry, bit-only clear on exit (fanOutBytes2FlagToControlled).
+	if oldFlags&0x04 != state.PVPFlags&0x04 && s.server != nil {
+		s.server.fanOutBytes2FlagToControlled(state.Map, state.InstanceID, s.playerGUID, pvpFlagFFA, state.PVPFlags&0x04 != 0)
+	}
 	// Player::UpdateArea (Player.cpp:7171): leaving an FFA arena
 	// validates attackers and the own target — attackers that were
 	// only valid under FFA stop (Unit::ValidateAttackersAndOwnTarget,
@@ -1703,28 +1709,35 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 	if oldFlags&0x04 != 0 && state.PVPFlags&0x04 == 0 {
 		s.validateAttackersAndOwnTarget(ctx)
 	}
-	// No friendly-area clear of the unit PvP byte here: C++ UpdatePvPState
-	// (Player.cpp:22153) never clears the flag on zone change — a flagged
-	// player keeps it until the 5-minute toggle-off timer fires
-	// (Player::UpdatePvPFlag, Player.cpp:20768; the creaturemotion expiry
-	// tick), which is what the pvpEnd countdown below models.
-	if state.PlayerFlags&playerFlagInPVP != 0 || (hostile && state.PlayerFlags&playerFlagGM == 0) {
-		s.setPvPFlag(true)
-	}
-	s.pvpHostile = hostile
-	// Player::UpdatePvPState (Player.cpp:22153): hostile areas force PvP on
-	// (UpdatePvP(true, true) = SetPvP(true) + EndTimer = 0) when the player is
-	// not flagged or a toggle-off timer is running; friendly areas start the
-	// toggle-off countdown only for flagged players without the manual IN_PVP
-	// flag. PLAYER_FLAGS_PVP_TIMER is a manual-toggle artifact
-	// (MiscHandler.cpp:491, Player.cpp:20779) and is never touched here.
-	if hostile {
-		if state.PVPFlags&0x01 == 0 || !s.pvpEnd.IsZero() {
+	// Player::UpdateArea calls UpdatePvPState(true) (Player.cpp:7167) — FFA
+	// only; the hostile/friendly arms below run only on the full
+	// UpdateZone call (Player.cpp:7261). onlyFFA marks the area-only
+	// change, so an area change in a friendly zone never arms the
+	// toggle-off timer or re-flags the PvP byte.
+	if !onlyFFA {
+		// No friendly-area clear of the unit PvP byte here: C++ UpdatePvPState
+		// (Player.cpp:22153) never clears the flag on zone change — a flagged
+		// player keeps it until the 5-minute toggle-off timer fires
+		// (Player::UpdatePvPFlag, Player.cpp:20768; the creaturemotion expiry
+		// tick), which is what the pvpEnd countdown below models.
+		if state.PlayerFlags&playerFlagInPVP != 0 || (hostile && state.PlayerFlags&playerFlagGM == 0) {
 			s.setPvPFlag(true)
-			s.pvpEnd = time.Time{}
 		}
-	} else if state.PVPFlags&0x01 != 0 && state.PlayerFlags&playerFlagInPVP == 0 && s.pvpEnd.IsZero() {
-		s.pvpEnd = time.Now()
+		s.pvpHostile = hostile
+		// Player::UpdatePvPState (Player.cpp:22153): hostile areas force PvP on
+		// (UpdatePvP(true, true) = SetPvP(true) + EndTimer = 0) when the player is
+		// not flagged or a toggle-off timer is running; friendly areas start the
+		// toggle-off countdown only for flagged players without the manual IN_PVP
+		// flag. PLAYER_FLAGS_PVP_TIMER is a manual-toggle artifact
+		// (MiscHandler.cpp:491, Player.cpp:20779) and is never touched here.
+		if hostile {
+			if state.PVPFlags&0x01 == 0 || !s.pvpEnd.IsZero() {
+				s.setPvPFlag(true)
+				s.pvpEnd = time.Time{}
+			}
+		} else if state.PVPFlags&0x01 != 0 && state.PlayerFlags&playerFlagInPVP == 0 && s.pvpEnd.IsZero() {
+			s.pvpEnd = time.Now()
+		}
 	}
 	// Player::UpdateZone (Player.cpp:7254): the capital-city rest arm reads
 	// zone->IsSanctuary() (AreaTableEntry, DBCStructure.h:198, including
@@ -1754,6 +1767,7 @@ func (s *session) setPvPFlag(apply bool) {
 	}
 	if s.server != nil {
 		s.server.fanOutPvPFlagToControlled(s.player.Map, s.player.InstanceID, s.playerGUID, apply)
+		s.updatePvPForBots()
 	}
 }
 

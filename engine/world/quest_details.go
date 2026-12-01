@@ -1004,7 +1004,7 @@ func (s *session) addQuestToPlayer(ctx context.Context, questID uint32, questGiv
 				s.setFactionVisible(ctx, uint32(repFac2))
 			}
 			if questFlags&questFlagsPVP != 0 && s.player != nil {
-				if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID) {
+				if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID, false) {
 					s.sendPlayerUpdate()
 				}
 			}
@@ -1326,7 +1326,7 @@ func (s *session) handleQuestLogRemoveQuest(ctx context.Context, payload []byte)
 			s.removeTimedQuest(questID)
 		}
 		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Flags, 0) FROM quest_template WHERE ID = ?", questID).Scan(&questFlags); err == nil && questFlags&questFlagsPVP != 0 && s.player != nil {
-			if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID) {
+			if s.applyZoneState(ctx, s.player, s.player.Zone, s.areaID, false) {
 				s.sendPlayerUpdate()
 			}
 		}
