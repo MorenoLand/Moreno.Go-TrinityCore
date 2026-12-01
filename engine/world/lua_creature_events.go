@@ -3003,10 +3003,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// GetScriptId is Creature::GetScriptId (Creature.cpp:2872-2879):
 	// the spawn row's scriptId when nonzero, else the template ScriptID.
 	// Both resolve through the script-name registry (scriptIDForName):
-	// Go motions carry the template ScriptName only, so the spawn
-	// override arm collapses into the template arm — a spawn-level
-	// ScriptName row has no Go load. See the registry comment for the
-	// numbering delta vs C++'s sorted-store indices.
+	// motion.ScriptName carries the spawn-row name when one exists
+	// (banked at spawn, preferred again at UpdateEntry), else the
+	// template name. See the registry comment for the numbering delta
+	// vs C++'s sorted-store indices.
 	methods["GetScriptId"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
 		id := scriptIDForName(motion.ScriptName)
@@ -3715,6 +3715,16 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		enough := motion.PlayerDamageReq == 0
 		s.motionMu.Unlock()
 		return []any{enough}, nil
+	}
+	// GetAIName is CreatureMethods::GetAIName (Creature.cpp:2862): the
+	// template AIName the motion was banked with at spawn. Handler-surface
+	// twin of the session binding (lua_objects.go:3285), which reads the
+	// same motion field through a lookup.
+	methods["GetAIName"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.motionMu.Lock()
+		name := motion.AIName
+		s.motionMu.Unlock()
+		return []any{name}, nil
 	}
 	// GetScriptName is CreatureMethods::GetScriptName (Creature.cpp:2867):
 	// the script name the motion was banked with at spawn (ScriptName).
@@ -9046,6 +9056,14 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// Creature::UpdateEntry sheathes melee when no addon row exists
 	// (Creature.cpp:562-563).
 	lowGUID := uint32(motion.GUID & 0x00FFFFFF)
+	// Creature::GetScriptId (Creature.cpp:2872-2879): the spawn row's
+	// ScriptName wins over the template's after UpdateEntry too — the
+	// creatureData scriptId does not change with the entry.
+	var spawnScriptName string
+	_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ScriptName, '') FROM creature WHERE guid = ?", lowGUID).Scan(&spawnScriptName)
+	if spawnScriptName != "" {
+		scriptName = spawnScriptName
+	}
 	// Game-event npcflag OR (creatures.go sweep twin): the active-event
 	// game_event_npcflag rows for this spawn OR into the template
 	// npcflag — a transform onto a WORLDEVENT template must not drop

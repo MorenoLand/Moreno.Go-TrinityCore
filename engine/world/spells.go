@@ -37031,7 +37031,7 @@ func (srv *Server) spellTakenBlockAmountFrom(target combatTarget, isPlayerVictim
 	if isPlayerVictim {
 		blocked = vicSess.getShieldBlockValue()
 	} else {
-		blocked = uint32(target.Level) / 2
+		blocked = creatureShieldBlockValue(uint32(target.Level))
 	}
 	critChance := int32(0)
 	if isPlayerVictim {

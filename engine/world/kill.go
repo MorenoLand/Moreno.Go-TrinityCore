@@ -2592,6 +2592,83 @@ func (s *Server) overrideCreatureRespawnTime(ctx context.Context, dbGUID, mapID,
 	}
 }
 
+// setCreatureRespawnTime is Creature::SetRespawnTime (Creature.cpp:2744-2747):
+// m_respawnTime = respawn ? GameTime::GetGameTime() + respawn : 0. A nonzero
+// respawn upserts the pending respawn record at now + respawn; zero means
+// "now" (C++ GetRespawnTimeEx clamps 0 up to now, so the next CheckRespawn
+// revives a dead creature). An existing record keeps its death-path fields
+// and only moves At, like the C++ time-only write; a missing record is
+// seeded from the live motion. The respawn sweep deletes a record whose
+// creature is alive, so upserting for a live creature never respawns a
+// duplicate — the record only fires if the creature dies first. The sole
+// in-tree C++ caller (self-linked respawn, Creature.cpp:748) stays inline
+// in checkRespawnLinkedDeferral, which works on records, not motions.
+func (s *Server) setCreatureRespawnTime(ctx context.Context, motion *creatureMotion, respawn uint32) {
+	if s == nil || motion == nil {
+		return
+	}
+	dbGUID := uint32(motion.GUID & 0x00FFFFFF)
+	if dbGUID == 0 {
+		return
+	}
+	at := time.Now()
+	if respawn > 0 {
+		at = at.Add(time.Duration(respawn) * time.Second)
+	}
+	s.motionMu.Lock()
+	mapID, instanceID := motion.Map, motion.InstanceID
+	if rec, ok := s.creatureRespawns[dbGUID]; ok && rec.Map == mapID && rec.InstanceID == instanceID {
+		rec.At = at
+		s.creatureRespawns[dbGUID] = rec
+		s.motionMu.Unlock()
+		s.saveCreatureRespawnRow(ctx, dbGUID, at, mapID, instanceID)
+		return
+	}
+	if instanceID != 0 {
+		key := instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
+		if respawns, ok := s.instanceCreatureRespawns[key]; ok {
+			if rec, ok := respawns[dbGUID]; ok {
+				rec.At = at
+				respawns[dbGUID] = rec
+				s.motionMu.Unlock()
+				s.saveCreatureRespawnRow(ctx, dbGUID, at, mapID, instanceID)
+				return
+			}
+		}
+	}
+	x, y, z := motion.X, motion.Y, motion.Z
+	health := motion.MaxHealth
+	entry := motion.Entry
+	s.motionMu.Unlock()
+	if health == 0 {
+		health = 1
+	}
+	rec := creatureRespawn{
+		GUID: dbGUID, At: at, Health: health, Entry: entry,
+		Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z,
+		CorpseDelay:  s.creatureCorpseDelaySeconds(ctx, entry),
+		RespawnDelay: s.creatureRespawnDelaySeconds(ctx, mapID, instanceID, motion.GUID),
+	}
+	s.motionMu.Lock()
+	if instanceID == 0 {
+		if s.creatureRespawns == nil {
+			s.creatureRespawns = make(map[uint32]creatureRespawn)
+		}
+		s.creatureRespawns[dbGUID] = rec
+	} else {
+		key := instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
+		if s.instanceCreatureRespawns == nil {
+			s.instanceCreatureRespawns = make(map[instanceAdmissionKey]map[uint32]creatureRespawn)
+		}
+		if s.instanceCreatureRespawns[key] == nil {
+			s.instanceCreatureRespawns[key] = make(map[uint32]creatureRespawn)
+		}
+		s.instanceCreatureRespawns[key][dbGUID] = rec
+	}
+	s.motionMu.Unlock()
+	s.saveCreatureRespawnRow(ctx, dbGUID, at, mapID, instanceID)
+}
+
 // saveCreatureRespawnRow mirrors Map::SaveRespawnInfoDB (Map.cpp:4486,
 // CHAR_REP_RESPAWN): the respawn-table row for one creature (type 0).
 // The row is the restart half of the in-memory record: without it a

@@ -2876,9 +2876,9 @@ func (s *session) clearCreatureLoot(loot *activeLootState) {
 // loot rights (the hasLootRecipient arm). The !IsPet() arm is structural:
 // creature loot states are only ever created for world-creature GUIDs, so
 // pet motions never reach here. The RATE_CORPSE_DECAY_LOOTED shortening
-// (Creature.cpp:2835-2845) has no Go analog — Go has no corpse-removal
-// phase; the respawn timer is spawntimesecs from the kill (kill.go), so
-// there is no corpse phase to shorten.
+// (Creature.cpp:2835-2845) rides applyAllLootRemovedFromCorpse
+// (kill.go), which sets the corpse-remove time to now +
+// CorpseDelay/2 at the default rate.
 func (s *session) maybeSetMotionSkinnable(motion *creatureMotion, mapID, instanceID uint32, targetGUID, stdGUID uint64) {
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || motion == nil {
 		return

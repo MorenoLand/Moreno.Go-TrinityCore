@@ -289,7 +289,9 @@ func (s *session) npcMovementReset(ctx context.Context, motion *creatureMotion, 
 	}
 	s.server.motionMu.Lock()
 	oldX, oldY, oldZ := motion.X, motion.Y, motion.Z
-	homeX, homeY, homeZ, homeO := motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO
+	// Creature::GetRespawnPosition (Creature.cpp:2749-2770): the spawn
+	// point when the creature carries a spawn record, else home.
+	respawnX, respawnY, respawnZ, respawnO, _ := motion.respawnPosition()
 	oldHealth, maxHealth := motion.Health, motion.MaxHealth
 	alive := motion.Health > 0
 	transport := motion.TransportGUID != 0
@@ -307,8 +309,8 @@ func (s *session) npcMovementReset(ctx context.Context, motion *creatureMotion, 
 	motion.WaitUntil = time.Time{}
 	snapped := false
 	if alive && !transport {
-		motion.X, motion.Y, motion.Z = homeX, homeY, homeZ
-		motion.Orientation = homeO
+		motion.X, motion.Y, motion.Z = respawnX, respawnY, respawnZ
+		motion.Orientation = respawnO
 		motion.Health = maxHealth
 		snapped = true
 	}
@@ -319,9 +321,9 @@ func (s *session) npcMovementReset(ctx context.Context, motion *creatureMotion, 
 	if oldHealth != maxHealth {
 		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldHealth: maxHealth})
 	}
-	homeDist := float32(math.Hypot(float64(homeX-oldX), float64(homeY-oldY)))
-	if homeDist > 0.5 && speed >= 0.001 {
-		s.server.broadcastMonsterMoveInInstance(mapID, instanceID, guid, oldX, oldY, oldZ, homeX, homeY, homeZ, splineDurationMs(float64(homeDist), speed), false, 0, false, phase, 0)
+	respawnDist := float32(math.Hypot(float64(respawnX-oldX), float64(respawnY-oldY)))
+	if respawnDist > 0.5 && speed >= 0.001 {
+		s.server.broadcastMonsterMoveInInstance(mapID, instanceID, guid, oldX, oldY, oldZ, respawnX, respawnY, respawnZ, splineDurationMs(float64(respawnDist), speed), false, 0, false, phase, 0)
 	}
 }
 

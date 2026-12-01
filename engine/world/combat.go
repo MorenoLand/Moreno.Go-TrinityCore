@@ -844,6 +844,17 @@ func (s *Server) creatureMeleeHitRedirect(ctx context.Context, m *creatureMotion
 	return 0, false
 }
 
+// creatureShieldBlockValue is Creature::GetShieldBlockValue
+// (Creature.cpp:2715-2728) for non-bot creatures: GetLevel()/2 +
+// GetStat(STAT_STRENGTH)/20. The aura legs (flat 158 add, then the 150-pct
+// product) live only in the bot_AI branch, which is vacuous in Go — no live
+// BotAI exists (npcbots.go:605) — so plain creatures take no aura legs.
+// combatTarget carries no Strength, so the STR/20 leg stays unbridged and
+// the helper returns the level/2 stand-in the block sites already use.
+func creatureShieldBlockValue(level uint32) uint32 {
+	return level / 2
+}
+
 // swingBlockValue folds the victim-side inputs of the MELEE_HIT_BLOCK arm of
 // Unit::CalculateMeleeDamage (Unit.cpp:1340-1376): the victim's shield block
 // value — Player::GetShieldBlockValue (Player.cpp:5426-5430) for player
@@ -862,7 +873,7 @@ func (s *session) swingBlockValue(target combatTarget, isPlayerVictim bool) (uin
 			}
 		}
 	} else if s.server != nil {
-		blockValue = uint32(target.Level) / 2
+		blockValue = creatureShieldBlockValue(uint32(target.Level))
 		critChance = creatureAuraModifierSum(s.server, creatureAuraKeyForTarget(target), spellAuraModBlockCritChance)
 	}
 	return blockValue, critChance
@@ -3174,6 +3185,11 @@ type creatureStats struct {
 	// AIName mirrors creature_template.AIName, used by the TurretAI arms
 	// (CombatAI.cpp:231-265) and the critter/passive react mapping.
 	AIName string
+	// ScriptName mirrors creature_template.ScriptName: Creature::GetScriptName
+	// (Creature.cpp:2867) and GetScriptId (Creature.cpp:2872-2879) read it,
+	// with the spawn row's ScriptName preferred (see the motion banking
+	// sites in creaturemotion.go and the lazy branch below).
+	ScriptName string
 	// MechanicImmuneMask / SpellSchoolImmuneMask mirror the
 	// creature_template columns feeding Creature::LoadTemplateImmunities
 	// (Creature.cpp:2279-2313): bit (i-1) of MechanicImmuneMask is an
@@ -3398,6 +3414,7 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 	var vehicleID int64
 	var hoverHeight float64
 	var regenHealth int64
+	var scriptName string
 
 	row := s.WorldStore.DB.QueryRowContext(ctx, `SELECT 
 		COALESCE(maxlevel, 1), 
@@ -3429,9 +3446,10 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 		COALESCE(ct.modelid1, 0),
 		COALESCE(ct.VehicleId, 0),
 		COALESCE(ct.HoverHeight, 1.0),
-		COALESCE(ct.RegenHealth, 1)
+		COALESCE(ct.RegenHealth, 1),
+		COALESCE(ct.ScriptName, '')
 		FROM creature_template ct LEFT JOIN creature_template_movement ctm ON ctm.CreatureId = ct.entry WHERE ct.entry = ?`, entry)
-	if err := row.Scan(&maxlevel, &minlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth); err != nil {
+	if err := row.Scan(&maxlevel, &minlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth, &scriptName); err != nil {
 		return stats
 	}
 	if reactState, known, aiName := s.loadCreatureReaction(ctx, entry); known {
@@ -3445,6 +3463,7 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 	stats.Model = uint32(modelid1)
 	stats.VehicleID = uint32(vehicleID)
 	stats.RegenHealth = regenHealth != 0
+	stats.ScriptName = scriptName
 
 	if maxlevel < 1 {
 		maxlevel = 1

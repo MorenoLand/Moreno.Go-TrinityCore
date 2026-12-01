@@ -3082,6 +3082,7 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			ReactStateKnown:     st.ReactStateKnown,
 			CreatureType:        st.CreatureType,
 			AIName:              st.AIName,
+			ScriptName:          st.ScriptName,
 			BaseScale:           st.Scale,
 			DisplayID:           st.Model, // UNIT_FIELD_DISPLAYID init: template-native display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
 			NativeDisplayID:     st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model; Lua SetNativeDisplayId overrides, seatCreatureEntry re-seats on entry change
@@ -3275,12 +3276,17 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 	if motion == nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 		var x, y, z, o float64
 		var mapID, faction, curHealth int64
-		var name, scriptName string
+		var name, scriptName, spawnScriptName string
 		if err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT c.map, c.position_x, c.position_y, c.position_z, c.position_o,
-			COALESCE(t.faction, 0), COALESCE(t.name, ''), COALESCE(t.ScriptName, ''), COALESCE(c.curhealth, 0)
+			COALESCE(t.faction, 0), COALESCE(t.name, ''), COALESCE(t.ScriptName, ''), COALESCE(c.ScriptName, ''), COALESCE(c.curhealth, 0)
 			FROM creature AS c
 			JOIN creature_template AS t ON t.entry = c.id
-			WHERE c.guid = ?`, guid).Scan(&mapID, &x, &y, &z, &o, &faction, &name, &scriptName, &curHealth); err == nil {
+			WHERE c.guid = ?`, guid).Scan(&mapID, &x, &y, &z, &o, &faction, &name, &scriptName, &spawnScriptName, &curHealth); err == nil {
+			// Creature::GetScriptId (Creature.cpp:2872-2879): the spawn
+			// row's ScriptName wins over the template's.
+			if spawnScriptName != "" {
+				scriptName = spawnScriptName
+			}
 			st := s.loadCreatureStats(ctx, entry)
 			// Creature::SelectLevel (Creature.cpp:1489-1498): a lazily
 			// materialized creature is a spawn — roll as motionForLocked.
@@ -5064,6 +5070,20 @@ func (m *creatureMotion) combatReachOrDefault() float32 {
 		return 1.5
 	}
 	return m.CombatReach
+}
+
+// respawnPosition is Creature::GetRespawnPosition (Creature.cpp:2749-2770):
+// the spawn point with the wander distance when the creature carries a
+// spawn record, else the home position with distance 0. Home drifts via
+// waypoints/SetHomePosition; Spawn never moves.
+func (m *creatureMotion) respawnPosition() (x, y, z, o float32, dist float64) {
+	if m == nil {
+		return 0, 0, 0, 0, 0
+	}
+	if m.SpawnKnown {
+		return m.SpawnX, m.SpawnY, m.SpawnZ, m.SpawnO, m.Wander
+	}
+	return m.HomeX, m.HomeY, m.HomeZ, m.HomeO, 0
 }
 
 // spellRangeFlagMelee / spellRangeFlagRanged mirror SpellRangeFlags
@@ -10199,7 +10219,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		damage = 0
 	case protocol.MeleeHitBlock:
 		// Unit::CalculateMeleeDamage MELEE_HIT_BLOCK arm
-		// (Unit.cpp:1340-1376): the player victim's shield block
+		// (Unit.cpp:1340-1376): the victim's shield block
 		// value, doubled on a block crit, consumed against the
 		// swing; a full block zeroes damage and reports
 		// VICTIMSTATE_BLOCKS.
@@ -10207,6 +10227,13 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		var critChance int32
 		if isPlayerVictim && target.Sess != nil {
 			blockValue, critChance = target.Sess.shieldBlockParams()
+		} else if !isPlayerVictim {
+			// Creature::GetShieldBlockValue (Creature.cpp:2715-2728):
+			// a creature victim blocks its level/2, like the other
+			// block sites — the old twin left it at 0 here even when
+			// the outcome roll said Block.
+			blockValue = creatureShieldBlockValue(uint32(targetLevel))
+			critChance = creatureAuraModifierSum(s, creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, spellAuraModBlockCritChance)
 		}
 		var fullBlock bool
 		blocked, fullBlock = applyShieldBlockValue(blockValue, critChance, damage)
@@ -10793,7 +10820,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if s.stepVehicleAI(ctx, motion, now) {
 		return
 	}
-	if motion.Charmed && motion.OwnerGUID == 0 {
+	// Creature::UpdateMovementFlags (Creature.cpp:2782): a creature under
+	// direct client control (Unit::m_playerMovingMe, Unit.h:1762 —
+	// possess effects and driven vehicles) keeps its script-set flags.
+	// Plain charm does not set it, so only the possess marker gates the
+	// fold here; motion.Possessed is set only by the CHARM_TYPE_POSSESS
+	// arm (charmCreatureFaction). A driven vehicle base has no per-motion
+	// driver marker in Go, so that leg stays uncovered.
+	if motion.Possessed {
 		return
 	}
 	if motion.FlagsExtra&creatureFlagExtraNoMoveFlagsUpdate == 0 {
@@ -10809,9 +10843,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// creatureIsFalling (Unit::IsFalling twin, Unit.cpp:13313-13316:
 		// the FALLING latch OR the MoveFall spline marker), and the
 		// !isInAir RemoveUnitMovementFlag(FALLING) leg (:2813-2814)
-		// clears the latch below, ahead of the swim leg. The
-		// hover-height Z fold (Unit.cpp:13789-13803) stays out with the
-		// SetHover bridge.
+		// clears the latch below, ahead of the swim leg. The hover-height
+		// Z fold (Unit.cpp:13789-13803) rides the hover flips below via
+		// creatureHoverHeightFold, the SetHover bridge's helper.
 		ground, groundOK := s.mapStaticFloorZ(motion.Map, motion.X, motion.Y, motion.Z)
 		if !groundOK {
 			ground, groundOK = s.mapHeight(motion.Map, motion.X, motion.Y, motion.Z, true, terrainDefaultHeightSearch)
@@ -10841,6 +10875,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				}
 				if !hasHoverAura && motion.Hovering {
 					motion.Hovering = false
+					s.creatureHoverHeightFold(motion, false, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID, motion.HoverHeight, motion.Health > 0)
 					s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_HOVER, motion.PhaseMask)
 				}
 			} else {
@@ -10854,6 +10889,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				}
 				if motion.Health > 0 && (canHover || hasHoverAura) && !motion.Hovering {
 					motion.Hovering = true
+					s.creatureHoverHeightFold(motion, true, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID, motion.HoverHeight, true)
 					s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_SET_HOVER, motion.PhaseMask)
 				}
 			}
@@ -10881,7 +10917,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// fly/gravity/hover legs above, so a tick that flips both swim and
 		// fly broadcasts the fly packets first. The C++ gates ride along:
 		// a player-controlled creature (m_playerMovingMe) keeps script-set
-		// flags — the charmed early-return above covers charm/possess
+		// flags — the possess early-return above covers direct client
 		// control — and CREATURE_FLAG_EXTRA_NO_MOVE_FLAGS_UPDATE leaves the
 		// flag to scripts. A flip broadcasts SMSG_SPLINE_MOVE_START_SWIM/STOP_SWIM,
 		// the SetSwim bridge's packet. Residual: a driven vehicle base has
