@@ -171,6 +171,42 @@ func (s *session) sendNewMailNotification(ctx context.Context) {
 	_ = s.write(uint16(protocol.OpcodeSMSG_RECEIVED_MAIL), packet.Bytes(), true)
 }
 
+// deleteInvalidMailedItems mirrors Player::_LoadMailedItem
+// (Player.cpp:18603-18644): a mailed item whose template is unknown or whose
+// item_instance row is missing is deleted at login instead of being listed
+// as a ghost attachment.
+func (s *session) deleteInvalidMailedItems(ctx context.Context) {
+	if s == nil || s.playerGUID == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return
+	}
+	cdb, wdb := s.server.CharactersStore.DB, s.server.WorldStore.DB
+	rows, err := cdb.QueryContext(ctx, `SELECT mi.item_guid, COALESCE(ii.itemEntry, 0) FROM mail_items AS mi LEFT JOIN item_instance AS ii ON ii.guid = mi.item_guid WHERE mi.receiver = ?`, s.playerGUID)
+	if err != nil {
+		return
+	}
+	type badMailItem struct{ guid, entry int64 }
+	var bad []badMailItem
+	for rows.Next() {
+		var item badMailItem
+		if rows.Scan(&item.guid, &item.entry) == nil && item.guid > 0 {
+			bad = append(bad, item)
+		}
+	}
+	rows.Close()
+	for _, item := range bad {
+		if item.entry <= 0 {
+			_, _ = cdb.ExecContext(ctx, "DELETE FROM mail_items WHERE item_guid = ?", item.guid)
+			_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", item.guid)
+			continue
+		}
+		var probe int64
+		if err := wdb.QueryRowContext(ctx, "SELECT 1 FROM item_template WHERE entry = ? LIMIT 1", item.entry).Scan(&probe); err != nil {
+			_, _ = cdb.ExecContext(ctx, "DELETE FROM mail_items WHERE item_guid = ?", item.guid)
+			_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", item.guid)
+		}
+	}
+}
+
 func (s *session) loadMailState(ctx context.Context) {
 	if s == nil || s.playerGUID == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return

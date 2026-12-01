@@ -2569,12 +2569,24 @@ func (s *session) prepareLoginResurrection(ctx context.Context, state *playerSta
 		return
 	}
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+		// Player::LoadCorpse (Player.cpp:18303-18305): SpawnCorpseBones(false)
+		// runs before the resurrect leg whenever AT_LOGIN_RESURRECT is set, so
+		// a corpse standing on the login map converts to bones instead of
+		// vanishing with the row. Map::ConvertCorpseToBones is map-scoped
+		// (Map.cpp:4629-4631: GetCorpseByPlayer on the player's map), so the
+		// conversion needs the row's map+instance to match the login
+		// map+instance. Reuses spawnLoadedCorpseBones, the helper the
+		// alive-login arm uses (characters.go:1273); the DELETE and
+		// dropCorpseGUIDMappings below stay valid — the mappings go but the
+		// bones entry stays (dropCorpseGUIDMappings, death.go:482).
+		if corpse, ok := s.loadCorpseObject(ctx); ok && corpse.MapID == state.Map && corpse.InstanceID == state.InstanceID {
+			s.spawnLoadedCorpseBones(ctx)
+		}
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM corpse WHERE guid = ?", state.GUID)
-		// The corpse object is gone with the row (no bones are created on
-		// this path), so the low GUID must not be reused by the next
-		// corpse for this owner. Standing bones entries stay: the row
-		// delete does not remove bones (Player::OfflineResurrect has no
-		// ConvertCorpseToBones leg), so only the mappings go.
+		// The corpse object is gone with the row (converted to bones above
+		// when it stood on the login map), so the low GUID must not be reused
+		// by the next corpse for this owner. Standing bones entries stay: only
+		// the mappings go.
 		s.server.dropCorpseGUIDMappings(state.GUID)
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET at_login = at_login & ?, health = ?, playerFlags = ? WHERE guid = ?", ^uint32(atLoginResurrect), maxUint32(state.MaxHealth/2, 1), state.PlayerFlags&^playerFlagGhost, state.GUID)
 	}

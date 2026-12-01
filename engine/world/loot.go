@@ -1025,7 +1025,9 @@ func (s *Server) creatureLootAllowed(mapID, instanceID uint32, targetGUID, stand
 //     launch), or to anyone with a personal row. A solo tap shows the sparkle to
 //     the tapper only (Player.cpp:18124); the skinning arm (Player.cpp:18118) rides
 //     the same leg because Go stores the skinner as a GroupID-0 owner.
-//   - no owner on record defaults to visible, matching creatureLootAllowed.
+//   - no owner on record hides the sparkle when the store is filled
+//     (Player.cpp:18123-18124: a null recipient fails both the solo and
+//     grouped checks); only the not-yet-filled store stays visible.
 //
 // Loot::hasItemForAll / hasItemFor / hasOverThresholdItem (Loot.cpp:516-585) feed the
 // personal-row arms from the server loot store; when the store has no rows yet (Go
@@ -1070,7 +1072,13 @@ func (s *Server) creatureLootSparkleVisible(mapID, instanceID uint32, targetGUID
 		return false
 	}
 	if !found {
-		return true
+		// Player::isAllowedToLoot (Player.cpp:18123-18124): with no loot
+		// recipient a solo viewer fails `this == GetLootRecipient()` and a
+		// grouped viewer fails the recipient-group check, so a filled loot
+		// store with no owner on record hides the sparkle. Only the
+		// not-yet-filled store (Go fills loot lazily at first open) stays
+		// visible.
+		return loot == nil
 	}
 	if owner.GroupID != 0 {
 		if viewerGroupID == 0 || viewerGroupID != owner.GroupID {

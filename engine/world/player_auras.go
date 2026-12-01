@@ -110,6 +110,17 @@ func (s *session) loadPlayerAuras(ctx context.Context, state *playerState) error
 			if state.Health > 0 && spell.AttributesEx3&spellAttr3OnlyTargetGhosts != 0 {
 				continue
 			}
+			// LoadFromDB tail (Player.cpp:18011-18020) +
+			// Unit::RemoveAllAurasOnDeath (Unit.cpp:4353-4374): a corpse login
+			// strips every non-passive, non-death-persistent aura. Passive
+			// auras are skipped above, so only the death-persistent check
+			// remains. Health is the saved health (loadOptionalPlayerState
+			// runs before this load); a released-ghost login (saved health 1
+			// + ghost flag) is not covered here — the death-time strip
+			// already removed its non-persistent auras before the logout save.
+			if state.Health == 0 && !spellDeathPersistent(s.server.Data, id) {
+				continue
+			}
 			loadedSpell, hasLoadedSpell = spell, true
 			procCharges = spell.ProcCharges
 			switch id {
@@ -208,7 +219,20 @@ func (s *session) loadPlayerAuras(ctx context.Context, state *playerState) error
 						}
 					}
 				}
-				aura.Positive = !isHarmfulAura(aura.AuraType)
+				if hasLoadedSpell {
+					// AuraApplication::_InitFlags (SpellAuras.cpp:127-146): the
+					// client Positive flag keys on the masked effects'
+					// CU_NEGATIVE bits, not on the selected effect's aura type.
+					aura.Positive = true
+					for index := range loadedSpell.Effects {
+						if aura.EffectMask&(1<<uint(index)) != 0 && !loadedSpell.IsPositiveEffect(index) {
+							aura.Positive = false
+							break
+						}
+					}
+				} else {
+					aura.Positive = !isHarmfulAura(aura.AuraType)
+				}
 				if aura.AuraType == spellAuraMounted {
 					aura.DurationMs = 0
 					aura.RemainingMs = 0
@@ -248,11 +272,19 @@ func (s *session) loadPlayerAuras(ctx context.Context, state *playerState) error
 		resSicknessSpellID := s.resSicknessSpellID(state.Race)
 		if s.server.Data != nil {
 			if spell, found, _ := s.server.Data.Spell(id); found {
-				fadesWhileOffline = spell.AttributesEx4&0x00000004 != 0 && id != resSicknessSpellID
+				fadesWhileOffline = spell.AttributesEx4&0x00000004 != 0
 			}
 		}
-		if (!aura.Positive || fadesWhileOffline) && aura.RemainingMs > 0 && offlineMs > 0 {
-			if offlineMs >= int64(aura.RemainingMs) {
+		// Player::_LoadAuras (Player.cpp:18227-18235): the fade test is
+		// `remaintime != -1 && ((!IsPositive() && id != resSickness) ||
+		// FADES_WHILE_LOGGED_OUT)`; IsPositive() is the spell-level CU_NEGATIVE
+		// mask (SpellInfo.cpp:1205-1208), and the res-sickness exemption applies
+		// to the negativity disjunct only. RemainingMs > 0 already covers
+		// remaintime != -1 (a permanent aura loads with RemainingMs 0).
+		if aura.RemainingMs > 0 && offlineMs > 0 && ((hasLoadedSpell && !spellIsPositive(loadedSpell) && id != resSicknessSpellID) || fadesWhileOffline) {
+			// Player.cpp:18231 uses whole-second division: drop when
+			// floor(remain/1000) <= offline seconds.
+			if int64(aura.RemainingMs)/1000 <= offlineMs/1000 {
 				continue
 			}
 			aura.RemainingMs -= uint32(offlineMs)
@@ -309,6 +341,33 @@ func (s *session) loadPlayerAuras(ctx context.Context, state *playerState) error
 						state.UnitFlags &^= unitFlagPlayerControlled
 						break
 					}
+				}
+			}
+		}
+		// Aura::SetLoadedState (SpellAuras.cpp:1238-1258) recalculates every
+		// loaded effect whose RecalculateMask bit is set, from the base amount
+		// via CalculateAmount(caster) — before _LoadInventory, i.e. with base
+		// stats only, so no live SpellPower applies here. Mirrors
+		// recalculateLiveAuraAmounts (dispel.go:2340) with spellpower 0 and
+		// the stored caster level.
+		if hasLoadedSpell && aura.RecalculateMask != 0 {
+			primaryIdx := -1
+			for i, eff := range loadedSpell.Effects {
+				if aura.EffectMask&(1<<uint(i)) == 0 {
+					continue
+				}
+				if eff.Aura == aura.AuraType {
+					primaryIdx = i
+				}
+			}
+			for i, eff := range loadedSpell.Effects {
+				if aura.EffectMask&(1<<uint(i)) == 0 || aura.RecalculateMask&(1<<uint(i)) == 0 {
+					continue
+				}
+				recomputed := eff.CalcValueForBase(loadedSpell, aura.BaseAmounts[i], uint32(casterLevel))
+				aura.Amounts[i] = recomputed
+				if i == primaryIdx {
+					aura.Amount = uint32(recomputed)
 				}
 			}
 		}
@@ -421,6 +480,13 @@ func (s *session) loadGlyphAuras(state *playerState) {
 		if err != nil || !found {
 			continue
 		}
+		// LoadFromDB tail (Player.cpp:18011-18020) + Unit::RemoveAllAurasOnDeath
+		// (Unit.cpp:4353-4374): a corpse login strips every non-passive,
+		// non-death-persistent aura, including glyph auras (_LoadGlyphAuras
+		// runs before the tail). The glyph itself stays set.
+		if state.Health == 0 && !spellDeathPersistent(s.server.Data, glyph.SpellID) && !spellIsPassive(s.server.Data, glyph.SpellID) {
+			continue
+		}
 		// AuraEffect::HandleAuraModSchoolImmunity apply leg
 		// (SpellAuraEffects.cpp:3191-3192): C++ lands glyph auras via
 		// CastSpell (Player::_LoadGlyphAuras), so any 39 effect sets
@@ -437,7 +503,12 @@ func (s *session) loadGlyphAuras(state *playerState) {
 		if _, exists := s.activeAuras[glyph.SpellID]; exists {
 			continue
 		}
-		aura := &activeAura{SpellID: glyph.SpellID, CasterGUID: state.GUID, TargetGUID: state.GUID, ApplyResilience: true, Slot: s.firstFreePlayerAuraSlot(), Positive: true, CasterLevel: state.Level, StoredCasterLevel: state.Level}
+		// Player::_LoadGlyphAuras casts the glyph aura fresh, so
+		// Aura::CanApplyResilience is !IsVehicle() && GetOwnerGUID().IsPlayer()
+		// (Unit.cpp:12333-12336) — and LoadFromDB clears UNIT_FIELD_SUMMONEDBY
+		// (Player.cpp:17893) with nothing re-setting it before the glyph cast,
+		// so the value is false at login.
+		aura := &activeAura{SpellID: glyph.SpellID, CasterGUID: state.GUID, TargetGUID: state.GUID, Slot: s.firstFreePlayerAuraSlot(), Positive: true, CasterLevel: state.Level, StoredCasterLevel: state.Level}
 		for index, effect := range spell.Effects {
 			if effect.Effect == 0 || effect.Aura == 0 {
 				continue
@@ -455,9 +526,19 @@ func (s *session) loadGlyphAuras(state *playerState) {
 				aura.Amount = uint32(effect.BasePoints)
 			}
 			aura.PeriodMs = effect.AuraPeriod
-			aura.Positive = !isHarmfulAura(effect.Aura)
 			aura.StackAmount = spell.StackAmount
 			aura.HideDuration = spell.AttributesEx5&0x00000400 != 0
+		}
+		// AuraApplication::_InitFlags (SpellAuras.cpp:127-146): a self-cast
+		// glyph aura is negative iff any masked effect carries
+		// CU_NEGATIVE_EFF — the spell-level positivity rule, not the first
+		// effect's aura type.
+		aura.Positive = true
+		for index := range spell.Effects {
+			if aura.EffectMask&(1<<uint(index)) != 0 && !spell.IsPositiveEffect(index) {
+				aura.Positive = false
+				break
+			}
 		}
 		if aura.AuraType == 0 {
 			continue

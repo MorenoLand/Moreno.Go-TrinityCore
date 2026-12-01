@@ -655,9 +655,9 @@ func taxiResumeStartNode(points []wotlk.TaxiSplinePoint, mapID uint32, x, y, z f
 	return 0
 }
 
-func (s *session) continueTaxiFlight() {
+func (s *session) continueTaxiFlight() bool {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
-		return
+		return false
 	}
 	// Player::LoadFromDB (Player.cpp:17685-17694): a login with a saved
 	// taxi string takes the battleground entry point's saved taxi path
@@ -681,29 +681,29 @@ func (s *session) continueTaxiFlight() {
 	// LoadTaxiDestinationsFromString + ContinueTaxiFlight pair.
 	nodes := strings.Fields(s.player.TaxiPath)
 	if len(nodes) < 3 {
-		return
+		return false
 	}
 	faction, factionErr := strconv.ParseUint(nodes[0], 10, 32)
 	if factionErr != nil {
-		return
+		return false
 	}
 	nodeIDs := make([]uint32, 0, len(nodes)-1)
 	for _, token := range nodes[1:] {
 		node, nodeErr := strconv.ParseUint(token, 10, 32)
 		if nodeErr != nil {
-			return
+			return false
 		}
 		nodeIDs = append(nodeIDs, uint32(node))
 	}
 	if len(nodeIDs) < 2 {
-		return
+		return false
 	}
 	var pathIDs []uint32
 	var hopPrices []uint64
 	for i := 1; i < len(nodeIDs); i++ {
 		pathID, hopPrice, found, err := s.server.Data.TaxiPathLinks(nodeIDs[i-1], nodeIDs[i])
 		if err != nil || !found || pathID == 0 {
-			return
+			return false
 		}
 		pathIDs = append(pathIDs, pathID)
 		hopPrices = append(hopPrices, uint64(hopPrice))
@@ -712,7 +712,7 @@ func (s *session) continueTaxiFlight() {
 	// with the wide alternate-team lookup on the current source.
 	mount := s.taxiMountDisplayID(context.Background(), nodeIDs[0], true)
 	if mount == 0 {
-		return
+		return false
 	}
 	// FlightPathMovementGenerator::LoadPath recomputes the discount from the
 	// stored flight-master faction template; the current hop was already
@@ -720,13 +720,14 @@ func (s *session) continueTaxiFlight() {
 	discount := s.reputationDiscountForFactionTemplate(uint32(faction))
 	points, err := s.server.Data.TaxiPathPoints(pathIDs[0])
 	if err != nil || len(points) == 0 {
-		return
+		return false
 	}
 	resumePt := taxiResumeStartNode(points, s.player.Map, s.player.X, s.player.Y, s.player.Z)
 	previousTaxiPath := s.player.TaxiPath
 	if !s.beginTaxiFlight(context.Background(), nodeIDs, pathIDs, hopPrices, discount, uint32(faction), mount, resumePt, false) {
 		s.player.TaxiPath = previousTaxiPath
 	}
+	return true
 }
 
 // taxiSplineIDSource hands out SMSG_MONSTER_MOVE spline ids; the client

@@ -511,7 +511,11 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	}
 	s.deathExpireTime = ClampLoadedDeathExpireTime(time.Now().Unix(), deathExpireTime)
 	state.Race, state.Class, state.Gender, state.Skin, state.Face, state.HairStyle, state.HairColor, state.FacialStyle, state.Level = uint8(race), uint8(class), uint8(gender), uint8(skin), uint8(face), uint8(hairStyle), uint8(hairColor), uint8(facialStyle), uint8(level)
-	if !validCharacterName(state.Name) {
+	// Player::LoadFromDB (Player.cpp:17413-17424) runs the full
+	// ObjectMgr::CheckPlayerName (length vs CONFIG_MIN_PLAYER_NAME, strict
+	// mask, three-consecutive rule) plus the reserved-name check, not the
+	// letters-only creation-mask check.
+	if s.checkPlayerName(state.Name) != 0 || (!s.skipReservedNameCheck && s.isReservedName(ctx, state.Name)) {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET at_login = at_login | 1 WHERE guid = ?", guid)
 		return playerState{}, fmt.Errorf("invalid character name for guid %d", guid)
 	}
@@ -523,6 +527,15 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	}
 	if valid, _ := s.server.classDefinition(state.Class); !valid {
 		return playerState{}, fmt.Errorf("invalid character class for guid %d", guid)
+	}
+	// Player::LoadFromDB (Player.cpp:17440-17446): GetPlayerInfo(race, class)
+	// returns null for an invalid pair. playercreateinfo carries one row per
+	// creatable race/class pair; probe it when the world DB is available.
+	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		var pair int64
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM playercreateinfo WHERE race = ? AND class = ?", state.Race, state.Class).Scan(&pair); errors.Is(err, sql.ErrNoRows) {
+			return playerState{}, fmt.Errorf("invalid character race/class for guid %d", guid)
+		}
 	}
 	var bannedGUID uint64
 	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT guid FROM character_banned WHERE guid = ? AND active = 1 LIMIT 1", guid).Scan(&bannedGUID); err == nil {
@@ -574,13 +587,37 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 		} else {
 			state.ExtraFlags &= ^playerExtraGMInvisible
 		}
-		// Reference: Player::LoadFromDB GM_CHAT restore (Player.cpp:18062-18071):
-		// case 2 (save state) restores SetGMChat(true) ONLY from the saved
-		// PLAYER_EXTRA_GM_CHAT bit — a saved GM_ON bit never promotes to
-		// GM_CHAT. (GM.LoginState/visible-state arms above.)
-		if state.ExtraFlags&playerExtraGMChat != 0 {
-			s.gmChat = true
+		// Player::LoadFromDB GM_CHAT / GM_WHISPERING_TO restore
+		// (Player.cpp:18059-18084): m_ExtraFlags starts 0 and each switch
+		// only promotes a saved bit — case 0 leaves it off, case 1 forces
+		// it on, case 2 keeps the saved bit. Go carries the saved bits in
+		// state.ExtraFlags, so case 0 must clear. SetGMVisible(false) also
+		// clears ACCEPT_WHISPERS, before the whisper switch runs (C++ order:
+		// visible, chat, whisper), so the whisper case-2 decision reads the
+		// saved bit, not the cleared one.
+		savedExtra := state.ExtraFlags
+		if visibleState == 0 || (visibleState == 2 && savedExtra&playerExtraGMInvisible != 0) {
+			state.ExtraFlags &^= playerExtraAcceptWhispers
 		}
+		chatState := 0
+		if s.server.Config.GMChat >= 0 && s.server.Config.GMChat <= 2 {
+			chatState = s.server.Config.GMChat
+		}
+		if chatState == 1 || (chatState == 2 && savedExtra&playerExtraGMChat != 0) {
+			state.ExtraFlags |= playerExtraGMChat
+		} else {
+			state.ExtraFlags &^= playerExtraGMChat
+		}
+		whisperState := 0
+		if s.server.Config.GMWhisperingTo >= 0 && s.server.Config.GMWhisperingTo <= 2 {
+			whisperState = s.server.Config.GMWhisperingTo
+		}
+		if whisperState == 1 || (whisperState == 2 && savedExtra&playerExtraAcceptWhispers != 0) {
+			state.ExtraFlags |= playerExtraAcceptWhispers
+		} else {
+			state.ExtraFlags &^= playerExtraAcceptWhispers
+		}
+		s.gmChat = state.ExtraFlags&playerExtraGMChat != 0
 		if state.ExtraFlags&playerExtraGMOn != 0 {
 			// SetGameMaster(true) during the login-state restore sets the GM
 			// visibility detect to the account security (Player.cpp:2457);
@@ -591,7 +628,7 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 			s.gmVisibilityDetect = s.security
 		}
 	} else {
-		state.ExtraFlags &^= playerExtraGMOn | playerExtraGMInvisible | playerExtraGMChat
+		state.ExtraFlags &^= playerExtraGMOn | playerExtraGMInvisible | playerExtraGMChat | playerExtraAcceptWhispers
 		s.gmChat = false
 	}
 	// Player::InitPvP (Player.cpp:22146-22151), called from LoadFromDB
@@ -604,6 +641,7 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	}
 	var homeMap, homeZone int64
 	var homeX, homeY, homeZ float32
+	homebindFound := false
 	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT mapId, zoneId, posX, posY, posZ FROM character_homebind WHERE guid = ?", guid).Scan(&homeMap, &homeZone, &homeX, &homeY, &homeZ); err == nil {
 			state.HomebindMap = uint32(homeMap)
@@ -611,16 +649,34 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 			state.HomebindX = homeX
 			state.HomebindY = homeY
 			state.HomebindZ = homeZ
+			homebindFound = true
 		}
 	}
-	if state.HomebindMap == 0 && state.HomebindX == 0 && state.HomebindY == 0 && state.HomebindZ == 0 {
-		state.HomebindMap = state.Map
-		state.HomebindZone = state.Zone
-		state.HomebindX = state.X
-		state.HomebindY = state.Y
-		state.HomebindZ = state.Z
+	// Player::_LoadHomeBind (Player.cpp:19436-19500): a missing row, an
+	// invalid position, an instanceable bind map, or a bind map above the
+	// session expansion falls back to the race/class start and the default
+	// is written back to character_homebind. The saved position is not a
+	// valid homebind.
+	homebindValid := homebindFound && validTrinityMapCoordinates(state.HomebindX, state.HomebindY, state.HomebindZ, 0)
+	if homebindValid && s.server.Data != nil {
+		if mapEntry, found, err := s.server.Data.Map(state.HomebindMap); err != nil || !found || mapEntry.Instanceable() || mapEntry.ExpansionID > uint32(s.accountExpansion) {
+			homebindValid = false
+		}
 	}
-	s.loadPlayerTalents(ctx, &state)
+	if !homebindValid {
+		if location, err := s.raceClassStartLocation(ctx, state); err == nil && s.validMapFallbackLocation(location) {
+			state.HomebindMap, state.HomebindZone, state.HomebindX, state.HomebindY, state.HomebindZ = location.Map, location.Zone, location.X, location.Y, location.Z
+			if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_homebind (guid, mapId, zoneId, posX, posY, posZ) VALUES (?, ?, ?, ?, ?, ?)", guid, location.Map, location.Zone, location.X, location.Y, location.Z)
+			}
+		} else if state.HomebindMap == 0 && state.HomebindX == 0 && state.HomebindY == 0 && state.HomebindZ == 0 {
+			state.HomebindMap = state.Map
+			state.HomebindZone = state.Zone
+			state.HomebindX = state.X
+			state.HomebindY = state.Y
+			state.HomebindZ = state.Z
+		}
+	}
 	s.player = &state
 
 	// Rebuild login state in one owner sequence so packet fields and shared session
@@ -665,19 +721,15 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	_ = s.CharGuild(ctx, &state)
 	s.loadPlayerGroup(ctx, guid)
 	s.validateBoundInstances(ctx, guid)
-	// Player.cpp:17831-17835: once the login map position is determined,
-	// instance validity is rechecked; the GM exception keeps a technically
-	// invalid instance.
-	s.instanceValid = true
-	s.homebindTimerMs = 0
-	if g := s.server.getGroup(s.groupID); !s.checkInstanceValidity(ctx, g) && !s.instanceLoginGameMasterException() {
-		s.instanceValid = false
-	}
 	_ = s.loadPlayerSkills(ctx, &state)
 	s.loadSkillRewardedSpells(ctx, &state)
 	_ = s.loadPlayerPacketsState(ctx, &state)
 
 	_ = s.loadOptionalPlayerState(ctx, &state)
+	// Player::_LoadTalents (Player.cpp:26194) loads all talent groups and the
+	// active spec (fields[65]) selects among them; the filter must run after
+	// ActiveTalentGroup is set above, not on the zero value.
+	s.loadPlayerTalents(ctx, &state)
 	if err := s.recoverLoginMapCreationFailure(ctx, &state); err != nil {
 		return playerState{}, err
 	}
@@ -685,6 +737,15 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 		if mapEntry, found, err := s.server.Data.Map(state.Map); err == nil && found && !mapEntry.IsDungeon() && !mapEntry.IsBattleground() && !mapEntry.IsBattleArena() {
 			state.InstanceID = 0
 		}
+	}
+	// Player.cpp:17831-17835: once the login map position is determined,
+	// instance validity is rechecked (after map recovery above, so a
+	// relocation cannot leave a stale verdict); the GM exception keeps a
+	// technically invalid instance.
+	s.instanceValid = true
+	s.homebindTimerMs = 0
+	if g := s.server.getGroup(s.groupID); !s.checkInstanceValidity(ctx, g) && !s.instanceLoginGameMasterException() {
+		s.instanceValid = false
 	}
 	s.loadRewardedQuestState(ctx, &state)
 	s.validateChosenTitle(ctx, &state)
@@ -708,7 +769,6 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	s.loadGlyphFields(&state)
 	s.loadDailyQuests(ctx, &state)
 	s.loadPeriodicQuestStatuses(ctx, &state)
-	_ = s.calculatePlayerStats(ctx, &state)
 	_ = s.loadPlayerReputations(ctx, &state)
 	if s.removeZoneLimitedItemsFromState(ctx, &state) {
 		state.Equipment = s.loadEquipmentCache(ctx, state.GUID, "")
@@ -722,6 +782,10 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 		state.Equipment = s.loadEquipmentCache(ctx, state.GUID, "")
 	}
 	s.loadInventorySlots(ctx, &state)
+	// Player::_LoadInventory runs to completion (all removals and placements)
+	// before _ApplyAllItemMods/stats in LoadFromDB; the stat fold must read
+	// the post-sweep inventory, not the pre-sweep rows.
+	_ = s.calculatePlayerStats(ctx, &state)
 	restoreLoadedDeathState(&state)
 	s.restoreLoadedCorpseState(ctx, &state)
 	// Player::LoadFromDB (Player.cpp:18090): a recruiter or recruited
@@ -1558,6 +1622,16 @@ func (s *session) removeInvalidInventoryItems(ctx context.Context, state *player
 			invalid = append(invalid, invalidInventoryRow{record: record, mail: true})
 			continue
 		}
+		// Player::CanStoreItem_InSpecificSlot (Player.cpp:10508-10542) rejects
+		// buyback slots (74-85) and any slot >= PLAYER_SLOT_END (150,
+		// Player.h:528); IsInventoryPos/IsEquipmentPos/IsBankPos
+		// (Player.cpp:10141-10173) match none of them, so C++ leaves such a
+		// row unplaced and invisible. Mail it, like every other unloadable row.
+		if record.bag == 0 && ((record.slot >= 74 && record.slot < 86) || record.slot >= playerInventoryCount || record.slot < 0) {
+			mailItems = append(mailItems, record)
+			invalid = append(invalid, invalidInventoryRow{record: record, mail: true})
+			continue
+		}
 		if record.bag != 0 {
 			containerSlots, found := rootBags[record.bag]
 			bag := rootBagData[record.bag]
@@ -1716,6 +1790,26 @@ func (s *session) removeInvalidInventoryItems(ctx context.Context, state *player
 			_, flags, _ := itemLimitCategory(item.ItemLimitCategory)
 			if flags == 0 {
 				inventoryLimitCounts[item.ItemLimitCategory] += record.count
+			}
+		}
+	}
+	// Player::_LoadInventory (Player.cpp:18397-18405): an item whose bag failed
+	// placement travels with the bag to the problematic-items mail
+	// (EQUIP_ERR_INT_BAG_ERROR); only a bag GUID with no inventory row at all
+	// is deleted. A bag counts as failed only when it was mailed out of a bag
+	// position (19-22 / 67-73) — a bag mailed from a keyring slot never enters
+	// invalidBagMap (IsBagPos, Player.cpp:10174-10183), so its contents stay deleted.
+	mailedBagGUIDs := make(map[int64]struct{})
+	for _, mailed := range mailItems {
+		if mailed.isBag && mailed.bag == 0 && ((mailed.slot >= 19 && mailed.slot < inventorySlotBagEnd) || (mailed.slot >= 67 && mailed.slot < 74)) {
+			mailedBagGUIDs[mailed.item] = struct{}{}
+		}
+	}
+	for i, row := range invalid {
+		if row.deleteInstance && row.record.bag != 0 {
+			if _, ok := mailedBagGUIDs[row.record.bag]; ok {
+				invalid[i] = invalidInventoryRow{record: row.record, mail: true}
+				mailItems = append(mailItems, row.record)
 			}
 		}
 	}
@@ -2238,13 +2332,14 @@ func (s *session) applyOfflineRestBonus(ctx context.Context, state *playerState)
 	// Player::LoadFromDB (Player.cpp:17850): time_diff is uint32(now -
 	// logoutTime), so a future logout_time wraps to a huge span and the
 	// SetRestBonus clamp caps it at the max — mirrored here. A zero
-	// logout_time (never saved) still grants nothing.
+	// logout_time (never saved) wraps the same way, so it also accrues to
+	// the clamp.
 	timeDiff := uint32(time.Now().Unix() - state.LogoutTime)
 	maxLevel := uint8(80)
 	if s != nil && s.server != nil && s.server.Config.MaxPlayerLevel > 0 && s.server.Config.MaxPlayerLevel < 256 {
 		maxLevel = uint8(s.server.Config.MaxPlayerLevel)
 	}
-	if state.LogoutTime > 0 && timeDiff > 0 && state.Level > 0 && int(state.Level) < len(xpCurve) && state.Level < maxLevel {
+	if timeDiff > 0 && state.Level > 0 && int(state.Level) < len(xpCurve) && state.Level < maxLevel {
 		wildernessRate, tavernRate := float32(1), float32(1)
 		if s != nil && s.server != nil {
 			wildernessRate = float32(s.server.Config.RestOfflineInWildernessRate)
@@ -2298,13 +2393,21 @@ func (s *session) loadInstanceState(ctx context.Context, state *playerState) err
 	}
 	if instanceModeMask > 0 {
 		state.InstanceModeMask = uint32(instanceModeMask)
-		dungeonDifficulty := uint8(instanceModeMask & 0x0F)
-		if dungeonDifficulty < 2 {
-			state.DungeonDifficulty = dungeonDifficulty
-		}
-		raidDifficulty := uint8((instanceModeMask >> 4) & 0x0F)
-		if raidDifficulty < 4 {
-			state.RaidDifficulty = raidDifficulty
+		// Player::LoadFromDB (Player.cpp:17538-17546) applies the mask
+		// difficulties first and _LoadGroup then overrides them with the
+		// group's ("always aligned with the group's settings"); Go loads
+		// the group first, so the mask must not overwrite grouped
+		// difficulties here. DUNGEON_DIFFICULTY_EPIC is 2 (DBCEnums.h:294),
+		// valid up to MAX_DUNGEON_DIFFICULTY 3.
+		if s.groupID == 0 {
+			dungeonDifficulty := uint8(instanceModeMask & 0x0F)
+			if dungeonDifficulty < 3 {
+				state.DungeonDifficulty = dungeonDifficulty
+			}
+			raidDifficulty := uint8((instanceModeMask >> 4) & 0x0F)
+			if raidDifficulty < 4 {
+				state.RaidDifficulty = raidDifficulty
+			}
 		}
 	}
 	return nil
@@ -2326,11 +2429,19 @@ func (s *session) validateBoundInstances(ctx context.Context, guid uint64) {
 		if rows.Scan(&instanceID, &permanent, &mapID, &difficulty, &extendState) != nil || instanceID <= 0 {
 			continue
 		}
-		invalid := difficulty < 0 || difficulty >= 6
+		// Player::_LoadBoundInstances (Player.cpp:18987-19048): difficulty >=
+		// MAX_DIFFICULTY (4, DBCEnums.h:296) deletes the bind, and a bind
+		// with no GetMapDifficultyData row is deleted too.
+		invalid := difficulty < 0 || difficulty >= 4
 		if s.server.Data != nil && mapID >= 0 {
 			entry, found, mapErr := s.server.Data.Map(uint32(mapID))
 			if mapErr == nil && (!found || !entry.IsDungeon()) {
 				invalid = true
+			}
+			if difficulty >= 0 {
+				if _, diffFound, diffErr := s.server.Data.MapDifficulty(uint32(mapID), uint32(difficulty)); diffErr == nil && !diffFound {
+					invalid = true
+				}
 			}
 		}
 		if permanent == 0 && s.groupID != 0 {
@@ -2953,6 +3064,14 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		s.rebroadcastPetArmorForOwner(ctx)
 	}
 
+	// Player::LoadFromDB (Player.cpp:18046-18057) restores health/power after
+	// UpdateAllStats via SetHealth/SetPower, which clamp to the computed max.
+	for i := range state.Powers {
+		if state.Powers[i] > state.MaxPowers[i] {
+			state.Powers[i] = state.MaxPowers[i]
+		}
+	}
+
 	return nil
 }
 
@@ -3442,6 +3561,11 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 		return optionalErr
 	}
 	state.XP = uint32(xp)
+	// Player::LoadFromDB (Player.cpp:17463-17466) reads money as uint32, so a
+	// negative DB value wraps huge and is then clamped to MAX_MONEY_AMOUNT.
+	if money < 0 {
+		money = int64(uint32(money))
+	}
 	if money > int64(^uint32(0)>>1) {
 		money = int64(^uint32(0) >> 1)
 	}
@@ -3470,7 +3594,9 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 		state.RestState = uint8(restState)
 	}
 	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(drunk, 0) FROM characters WHERE guid = ?", state.GUID).Scan(&drunk); err == nil && drunk >= 0 {
-		state.DrunkenState = uint16(drunk)
+		// Player::LoadFromDB (Player.cpp:17476) reads drunk as uint8
+		// (Field::GetUInt8 truncates mod 256).
+		state.DrunkenState = uint16(uint8(drunk))
 	}
 	var totalPlayed, levelPlayed, logoutTime, logoutResting, stableSlots int64
 	var restBonus float64
@@ -3488,6 +3614,11 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 		state.LogoutTime = logoutTime
 		state.LogoutResting = logoutResting != 0
 		if stableSlots >= 0 {
+			// Player::LoadFromDB (Player.cpp:17893-17895) clamps
+			// MaxStabledPets to MAX_PET_STABLES (PetDefines.h:36).
+			if stableSlots > 4 {
+				stableSlots = 4
+			}
 			state.StableSlots = uint8(stableSlots)
 		}
 		if taxiPath.Valid {
@@ -3524,6 +3655,15 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 				state.TransportSeat = -1
 				state.X, state.Y, state.Z, state.Orientation = CalculatePassengerPosition(spawn.X, spawn.Y, spawn.Z, spawn.Orientation, transportX, transportY, transportZ, transportO)
 				state.Map = spawn.Map
+				// Player::LoadFromDB (Player.cpp:17638-17687) validates the
+				// calculated passenger position, not just the raw offsets;
+				// a bad result falls back to the homebind like a missing
+				// transport below.
+				if !validTrinityMapCoordinates(state.X, state.Y, state.Z, state.Orientation) {
+					state.TransportGUID = 0
+					state.TransportX, state.TransportY, state.TransportZ, state.TransportO = 0, 0, 0, 0
+					state.Map, state.X, state.Y, state.Z = state.HomebindMap, state.HomebindX, state.HomebindY, state.HomebindZ
+				}
 			} else {
 				state.TransportGUID = 0
 				state.TransportX, state.TransportY, state.TransportZ, state.TransportO = 0, 0, 0, 0
@@ -3543,6 +3683,13 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 		specsCount = 2
 	}
 	if activeSpec >= specsCount {
+		activeSpec = 0
+	}
+	// Player::InitTalentForLevel (Player.cpp:2800-2833, called from
+	// LoadFromDB :17973-17982): below CONFIG_MIN_DUALSPEC_LEVEL (40) a
+	// character has one spec and the active spec is 0.
+	if state.Level < 40 {
+		specsCount = 1
 		activeSpec = 0
 	}
 	state.TalentGroupsCount = uint8(specsCount)
@@ -3568,7 +3715,7 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 		for gRows.Next() {
 			var tg int64
 			var g1, g2, g3, g4, g5, g6 int64
-			if err := gRows.Scan(&tg, &g1, &g2, &g3, &g4, &g5, &g6); err == nil && tg >= 0 && tg < 2 {
+			if err := gRows.Scan(&tg, &g1, &g2, &g3, &g4, &g5, &g6); err == nil && tg >= 0 && tg < specsCount { // Player::_LoadGlyphs (Player.cpp:26147-26166): spec >= m_specsCount rows are dropped
 				state.Glyphs[tg][0] = uint16(g1)
 				state.Glyphs[tg][1] = uint16(g2)
 				state.Glyphs[tg][2] = uint16(g3)
@@ -3584,12 +3731,9 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 		_ = s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(arenaPoints, 0), COALESCE(totalHonorPoints, 0), COALESCE(todayHonorPoints, 0), COALESCE(yesterdayHonorPoints, 0), COALESCE(totalKills, 0), COALESCE(todayKills, 0), COALESCE(yesterdayKills, 0) FROM characters WHERE guid = ?", state.GUID).Scan(&arenaPts, &totalHonor, &todayHonor, &yesterdayHonor, &totalKills, &todayKills, &yesterdayKills)
 		state.ArenaPoints = uint32(arenaPts)
 		state.TotalHonorPoints = uint32(totalHonor)
-		if state.ArenaPoints != 0 {
-			s.addKnownCurrency(state, itemArenaPointsID)
-		}
-		if state.TotalHonorPoints != 0 {
-			s.addKnownCurrency(state, itemHonorPointsID)
-		}
+		// Player::LoadFromDB (Player.cpp:17496) loads
+		// PLAYER_FIELD_KNOWN_CURRENCIES verbatim from the DB mask; the
+		// arena/honor currency bits are not ORed in from the point totals.
 		state.TodayHonorPoints = uint32(todayHonor)
 		state.YesterdayHonorPoints = uint32(yesterdayHonor)
 		state.TotalKills = uint32(totalKills)

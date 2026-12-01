@@ -222,9 +222,9 @@ func (s *session) updateHonorFields() {
 	}
 	now := time.Now().Unix()
 	today := now / 86400 * 86400
-	if s.player.LastHonorUpdateTime == 0 {
-		s.player.LastHonorUpdateTime = now
-	}
+	// Player::LoadFromDB (Player.cpp:17905-17908) sets m_lastHonorUpdateTime
+	// to the logout time (0 for a never-logged-out row), so UpdateHonorFields
+	// runs its else arm (yesterday 0, kills 0) instead of skipping the roll.
 	if s.player.LastHonorUpdateTime < today {
 		if s.player.LastHonorUpdateTime >= today-86400 {
 			s.player.YesterdayHonorPoints = s.player.TodayHonorPoints

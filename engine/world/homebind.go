@@ -217,9 +217,18 @@ func (s *session) playerBoundInstanceID(ctx context.Context, mapID uint32, diffi
 		return 0, false
 	}
 	var id int64
-	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM character_instance AS ci JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`, s.playerGUID, mapID, difficulty).Scan(&id)
+	// Player::GetBoundInstance (Player.cpp:19067-19079) with withExpired=false
+	// (the ungrouped CheckInstanceValidity arm) only counts a bind whose
+	// extendState is set, and only when GetDownscaledMapDifficultyData has a
+	// row for the map/difficulty.
+	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM character_instance AS ci JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? AND ci.extendState <> 0 LIMIT 1`, s.playerGUID, mapID, difficulty).Scan(&id)
 	if err != nil {
 		return 0, false
+	}
+	if s.server.Data != nil {
+		if _, _, found, diffErr := s.server.Data.DownscaledMapDifficulty(mapID, uint32(difficulty)); diffErr == nil && !found {
+			return 0, false
+		}
 	}
 	return uint32(id), true
 }

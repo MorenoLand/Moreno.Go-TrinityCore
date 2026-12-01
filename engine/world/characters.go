@@ -940,6 +940,17 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 		// (Player.cpp:17578-17586) — never a kick. Drop; the session stays open.
 		return true
 	}
+	// Player::LoadFromDB (Player.cpp:17738-17747): a client whose expansion
+	// is below the map's ExpansionID relocates to the homebind.
+	if mapEntry.ExpansionID > uint32(s.accountExpansion) {
+		if err := s.recoverLoginHomebindOrStart(ctx, &state); err != nil {
+			return true
+		}
+		mapEntry, mapFound, err = s.server.Data.Map(state.Map)
+		if err != nil || !mapFound {
+			return true
+		}
+	}
 	loginSelection = worldportInstanceSelection{MapID: state.Map, InstanceID: state.InstanceID}
 	if mapEntry.IsDungeon() {
 		var canCreate bool
@@ -1394,7 +1405,14 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 			s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_WATER_WALK))
 		}
 	}
-	s.continueTaxiFlight()
+	// Player::LoadFromDB (Player.cpp:17688-17736): a corrupt taxi string fails
+	// the load — the destinations are cleared (the homebind/source-node
+	// relocation runs at load time in C++, before placement; the resume here
+	// runs after placement, so only the stale-path clear is ported and the
+	// relocation leg stays open).
+	if s.player != nil && s.player.TaxiPath != "" && !s.continueTaxiFlight() {
+		s.player.TaxiPath = ""
+	}
 	if s.player.AtLogin&uint32(atLoginResetPetTalents) != 0 {
 		s.resetPetTalentsAtLogin(ctx)
 	}
@@ -1493,6 +1511,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	}
 	s.expireOldMails(ctx)
 	s.loadMailState(ctx)
+	s.deleteInvalidMailedItems(ctx)
 	s.sendNewMailNotification(ctx)
 	if s.player.StandState != 0 && s.player.UnitFlags&unitFlagStunned == 0 {
 		s.player.StandState = 0
@@ -2764,6 +2783,19 @@ func sendCharacterResult(s *session, opcode uint16, result uint8) bool {
 // to basic Latin. The strict 0x2 realm-language arm has no bridge — Go
 // has no RealmZone key — so it falls through to the strict-0 arm.
 // Returns 0 on success.
+// isReservedName mirrors ObjectMgr::IsReservedName (ObjectMgr.cpp:8515-8524):
+// lowercased exact match against the reserved_name rows.
+func (s *session) isReservedName(ctx context.Context, name string) bool {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return false
+	}
+	var reserved int
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE name = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
+		return true
+	}
+	return false
+}
+
 func (s *session) checkPlayerName(name string) uint8 {
 	runes := []rune(name)
 	if len(runes) > 12 { // MAX_PLAYER_NAME (ObjectMgr.h:904)

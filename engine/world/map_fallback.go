@@ -70,6 +70,11 @@ func (s *session) recoverLoginMapCreationFailure(ctx context.Context, state *pla
 	if !found {
 		return s.recoverLoginHomebindOrStart(ctx, state)
 	}
+	// Player::LoadFromDB (Player.cpp:17589-17600): a saved position that fails
+	// IsPositionValid relocates to the homebind, even on a valid map.
+	if !validTrinityMapCoordinates(state.X, state.Y, state.Z, state.Orientation) {
+		return s.recoverLoginHomebindOrStart(ctx, state)
+	}
 	if !mapEntry.IsDungeon() || state.InstanceID == 0 {
 		return nil
 	}
