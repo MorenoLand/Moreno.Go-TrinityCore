@@ -3502,14 +3502,20 @@ func (s *session) spellHasCooldown(spellID uint32) bool {
 	return s.playerCategoryCooldownBlocked(category, nowMs)
 }
 
-// inventoryItemCount mirrors Player::GetItemCount (Player.cpp): the total
-// stack count of an item entry across the character's inventory.
+// inventoryItemCount mirrors Player::GetItemCount (Player.cpp:9914-9957)
+// with the default inBankAlso=false: the total stack count of an item
+// entry across the character's carried inventory only — equipment and
+// backpack slots 0..38, keyring/currency-token slots 86..149, and the
+// contents of the equipped bags (slots 19..22). Bank rows never count:
+// the SetAmmo gate (ItemHandler.cpp:779-783, GetItemCount(item)) and the
+// Reincarnation Ankh check (Spell.cpp:6814, HasItemCount default) both
+// run with the bank excluded, so a bank-only item must not satisfy them.
 func (s *session) inventoryItemCount(ctx context.Context, entry uint32) uint32 {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return 0
 	}
 	var count uint32
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, entry).Scan(&count); err != nil {
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ? AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`, s.playerGUID, entry, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, s.playerGUID, invSlotBagStart, invSlotBagEnd).Scan(&count); err != nil {
 		return 0
 	}
 	return count

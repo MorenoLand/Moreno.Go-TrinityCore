@@ -2840,13 +2840,23 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		// bow/crossbow take arrows, guns take bullets.
 		ammoCompatible := false
 		if err == nil && ammoClass == 6 { // ITEM_CLASS_PROJECTILE
-			if _, weaponEntry := s.equippedWeaponInstance(ctx, equipSlotRanged); weaponEntry != 0 {
+			if weaponGUID, weaponEntry := s.equippedWeaponInstance(ctx, equipSlotRanged, false); weaponEntry != 0 {
 				if weapon, ok := s.server.getItemStoreTemplateInfo(ctx, weaponEntry); ok {
-					switch weapon.SubClass {
-					case itemSubclassWeaponBow, itemSubclassWeaponCrossbow:
-						ammoCompatible = uint32(ammoSubclass) == itemSubclassArrow
-					case itemSubclassWeaponGun:
-						ammoCompatible = uint32(ammoSubclass) == itemSubclassBullet
+					// CheckAmmoCompatibility (Player.cpp:8456-8459) takes
+					// the plain GetWeaponForAttack leg and rejects a broken
+					// weapon itself, so the broken gate lives here.
+					var durability int64
+					broken := false
+					if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(durability, 0) FROM item_instance WHERE guid = ? LIMIT 1`, weaponGUID).Scan(&durability); err == nil && weapon.MaxDurability > 0 && durability == 0 {
+						broken = true
+					}
+					if !broken {
+						switch weapon.SubClass {
+						case itemSubclassWeaponBow, itemSubclassWeaponCrossbow:
+							ammoCompatible = uint32(ammoSubclass) == itemSubclassArrow
+						case itemSubclassWeaponGun:
+							ammoCompatible = uint32(ammoSubclass) == itemSubclassBullet
+						}
 					}
 				}
 			}

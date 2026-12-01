@@ -22,10 +22,11 @@
 -- the trade arm opens the vendor list for the creature. Both C++
 -- handlers return true, so the Lua handlers return true (a Lua
 -- true vetoes the native arms — nefarian polarity note).
--- Deviations: player:GetItemCount counts bags only
--- (character_inventory), while C++ HasItemCount(..., true) also
--- counts the bank — a bank-held ingot or contract does not gate
--- the offer here. The gossip text "Lothos" is verbatim C++.
+-- Deviations: none on the item gates — player:GetItemCount honors its
+-- includeBank flag (lua_player.go GetItemCount, Player.cpp:9914), so the
+-- contract check passes true per C++ HasItemCount(..., true) while the
+-- ingot check uses the default bank-excluded count
+-- (blackrock_depths.cpp:479-480). The gossip text "Lothos" is verbatim C++.
 
 local ENTRY_LOKHTOS = 12944
 
@@ -57,7 +58,7 @@ local function onHello(event, player, creature)
         player:GossipMenuAddItem(GOSSIP_ICON_VENDOR, GOSSIP_ITEM_SHOW_ACCESS, GOSSIP_SENDER_MAIN, GOSSIP_ACTION_TRADE)
     end
     if not player:GetQuestRewardStatus(QUEST_A_BINDING_CONTRACT)
-        and player:GetItemCount(ITEM_THRORIUM_BROTHERHOOD_CONTRACT) == 0
+        and player:GetItemCount(ITEM_THRORIUM_BROTHERHOOD_CONTRACT, true) == 0
         and player:GetItemCount(ITEM_SULFURON_INGOT) > 0 then
         player:GossipMenuAddItem(GOSSIP_ICON_CHAT, GOSSIP_ITEM_GET_CONTRACT, GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 1)
     end

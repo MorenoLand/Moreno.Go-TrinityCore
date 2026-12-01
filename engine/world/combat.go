@@ -3004,10 +3004,10 @@ func (s *session) applySheathState(ctx context.Context, state uint32) {
 	if s.player == nil || !s.player.isInFeralForm() {
 		switch state {
 		case sheathStateMelee:
-			weaponGUIDs[0], slots[0] = s.equippedWeaponInstance(ctx, 15) // EQUIPMENT_SLOT_MAINHAND
-			weaponGUIDs[1], slots[1] = s.equippedWeaponInstance(ctx, 16) // EQUIPMENT_SLOT_OFFHAND
+			weaponGUIDs[0], slots[0] = s.equippedWeaponInstance(ctx, 15, true) // EQUIPMENT_SLOT_MAINHAND
+			weaponGUIDs[1], slots[1] = s.equippedWeaponInstance(ctx, 16, true) // EQUIPMENT_SLOT_OFFHAND
 		case sheathStateRanged:
-			_, slots[2] = s.equippedWeaponInstance(ctx, 17) // EQUIPMENT_SLOT_RANGED
+			_, slots[2] = s.equippedWeaponInstance(ctx, 17, true) // EQUIPMENT_SLOT_RANGED
 		}
 	}
 	if state == sheathStateMelee {

@@ -108,11 +108,14 @@ func (s *session) questInventoryItemCount(ctx context.Context, guid uint64, item
 		bankIncluded = 1
 	}
 	var count int64
+	// Player::GetItemCount (Player.cpp:9914-9957): the keyring leg runs
+	// KEYRING_SLOT_START..CURRENCYTOKEN_SLOT_END (86..149), not just to
+	// KEYRING_SLOT_END (118) — currency-token slots hold countable items.
 	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory ci
 		JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ? AND (
 			(ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?) OR (? = 1 AND ci.slot >= ? AND ci.slot < ?)))
 			OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND ((slot >= ? AND slot < ?) OR (? = 1 AND slot >= ? AND slot < ?)))
-		)`, guid, itemEntry, invSlotItemEnd, invSlotKeyringStart, invSlotKeyringEnd, bankIncluded, bankSlotStart, bankBagSlotEnd, guid, invSlotBagStart, invSlotBagEnd, bankIncluded, bankBagSlotStart, bankBagSlotEnd).Scan(&count)
+		)`, guid, itemEntry, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, bankIncluded, bankSlotStart, bankBagSlotEnd, guid, invSlotBagStart, invSlotBagEnd, bankIncluded, bankBagSlotStart, bankBagSlotEnd).Scan(&count)
 	if err != nil {
 		return 0, err
 	}

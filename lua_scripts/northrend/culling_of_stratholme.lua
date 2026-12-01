@@ -16,10 +16,10 @@
 -- (ITEM_ARCANE_DISRUPTOR 37888) leg is PORTED 2026-11-06:
 -- player:GetItemCount (lua_player.go:2146) + player:AddItem (:2206)
 -- are both live — the old "no item-grant bridge" note is retracted
--- (tick-273's AddItem retraction holds here too). Delta: GetItemCount
--- counts character_inventory incl. bank slots, while C++
--- HasItemCount defaults inBankAlso=false — a disruptor sitting only
--- in the bank suppresses the grant in Lua but not in C++.
+-- (tick-273's AddItem retraction holds here too). GetItemCount honors
+-- its includeBank flag (lua_player.go), defaulting to the C++
+-- HasItemCount inBankAlso=false — a disruptor sitting only in the bank
+-- no longer suppresses the grant, matching C++.
 -- Ported: OnGossipHello's GM arm (:301-345) + state-gated menu send
 -- (2026-11-07) + EXPLAIN / SKIP / TELEPORT items (2026-11-07, tick
 -- 403): quest menu first when the creature is a quest giver

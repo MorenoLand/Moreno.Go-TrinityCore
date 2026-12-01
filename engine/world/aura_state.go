@@ -225,7 +225,7 @@ func (s *session) weaponSkillIDsForAttack(ctx context.Context, attType protocol.
 	} else if attType == protocol.RangedAttack {
 		slot = 17 // EQUIPMENT_SLOT_RANGED
 	}
-	_, entry := s.equippedWeaponInstance(ctx, slot)
+	_, entry := s.equippedWeaponInstance(ctx, slot, true)
 	if entry == 0 {
 		if attType == protocol.BaseAttack {
 			return []uint32{skillUnarmed, skillFistWeapons}

@@ -48,10 +48,13 @@ func (s *session) checkSpellTotemRequirements(ctx context.Context, spell wotlk.S
 }
 
 // playerItemCount mirrors Player::HasItemCount (Inventory.cpp) for the
-// presence check: total count of the item entry across the player's inventory,
-// skipping items locked in the trade accept window (Item::IsInTrade,
+// presence check: total count of the item entry across the player's carried
+// inventory, skipping items locked in the trade accept window (Item::IsInTrade,
 // Player.cpp:10245) like hasSpellReagents does. Both call sites (the reagent
-// missing-item report and the totem presence check) mirror HasItemCount arms.
+// missing-item report and the totem presence check) mirror HasItemCount arms
+// with the default inBankAlso=false (Spell.cpp:6814, 6829), so bank rows
+// never count: equipment/backpack slots 0..38, keyring/currency-token
+// slots 86..149, and the contents of the equipped bags (slots 19..22).
 func (s *session) playerItemCount(ctx context.Context, itemID uint32) int64 {
 	if s == nil || s.player == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return 0
@@ -60,12 +63,14 @@ func (s *session) playerItemCount(ctx context.Context, itemID uint32) int64 {
 	if s.trade != nil {
 		inTrade = s.trade.InTradeItems
 	}
+	// HasItemCount (Player.cpp:10239-10293) counts carried slots only.
+	carried := `((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`
 	if len(inTrade) == 0 {
 		var have int64
-		_ = s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(ii.count),0) FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, int64(itemID)).Scan(&have)
+		_ = s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(ii.count),0) FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ? AND `+carried, s.playerGUID, int64(itemID), invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, s.playerGUID, invSlotBagStart, invSlotBagEnd).Scan(&have)
 		return have
 	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.item, ii.count FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, int64(itemID))
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.item, ii.count FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ? AND `+carried, s.playerGUID, int64(itemID), invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, s.playerGUID, invSlotBagStart, invSlotBagEnd)
 	if err != nil {
 		return 0
 	}
@@ -86,25 +91,52 @@ func (s *session) playerItemCount(ctx context.Context, itemID uint32) int64 {
 
 // playerHasItemTotemCategory mirrors Player::HasItemTotemCategory
 // (Player.cpp:10478): any usable inventory item whose item-template
-// TotemCategory is compatible with the required category.
+// TotemCategory is compatible with the required category. C++ scans
+// carried slots only (equipment/backpack 0..38, keyring/currency-token
+// 86..149, equipped-bag contents) via GetUseableItemByPos, so bank rows
+// never count and a relic in a disarmed weapon slot (mainhand/offhand/
+// ranged, Unit::CanUseAttackType, Unit.cpp:2462-2475) does not count.
 func (s *session) playerHasItemTotemCategory(ctx context.Context, categoryID uint32) bool {
 	if s == nil || s.player == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.Data == nil {
 		return false
 	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT DISTINCT ii.itemEntry FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ?`, s.playerGUID)
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ii.itemEntry, ci.bag, ci.slot FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item WHERE ci.guid = ? AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`, s.playerGUID, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, s.playerGUID, invSlotBagStart, invSlotBagEnd)
 	if err != nil {
 		return false
 	}
-	var entries []int64
+	type totemCandidate struct {
+		entry     int64
+		bag, slot int64
+	}
+	var entries []totemCandidate
 	for rows.Next() {
-		var entry int64
-		if err := rows.Scan(&entry); err != nil {
+		var entry, bag, slot int64
+		if err := rows.Scan(&entry, &bag, &slot); err != nil {
 			continue
 		}
-		entries = append(entries, entry)
+		entries = append(entries, totemCandidate{entry: entry, bag: bag, slot: slot})
 	}
 	rows.Close()
-	for _, entry := range entries {
+	for _, cand := range entries {
+		// GetUseableItemByPos (Player.cpp:10045-10050) returns null for a
+		// weapon slot whose attack type cannot be used.
+		if cand.bag == 0 {
+			switch cand.slot {
+			case int64(equipSlotMainhand):
+				if s.player.UnitFlags&unitFlagDisarmed != 0 {
+					continue
+				}
+			case int64(equipSlotOffhand):
+				if s.player.UnitFlags2&unitFlag2DisarmOffhand != 0 {
+					continue
+				}
+			case int64(equipSlotRanged):
+				if s.player.UnitFlags2&unitFlag2DisarmRanged != 0 {
+					continue
+				}
+			}
+		}
+		entry := cand.entry
 		data, err := s.loadItemQueryData(ctx, uint32(entry))
 		if err != nil || data.TotemCategory == 0 {
 			continue

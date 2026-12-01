@@ -68,7 +68,7 @@ func (s *session) attackFitsAuraRequirement(ctx context.Context, spell wotlk.Spe
 			}
 		}
 	}
-	_, entry := s.equippedWeaponInstance(ctx, slot)
+	_, entry := s.equippedWeaponInstance(ctx, slot, true)
 	if entry == 0 {
 		return false
 	}
@@ -178,7 +178,7 @@ func (s *session) meleeEnchantDamageFlat(ctx context.Context, attackType protoco
 	default:
 		slot = equipSlotMainhand
 	}
-	instanceGUID, entry := s.equippedWeaponInstance(ctx, slot)
+	instanceGUID, entry := s.equippedWeaponInstance(ctx, slot, true)
 	if instanceGUID == 0 || entry == 0 {
 		return 0
 	}

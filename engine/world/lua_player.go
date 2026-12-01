@@ -2904,27 +2904,48 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{}, nil
 	}
-	itemCount := func(args []any) ([]any, error) {
-		item, err := luaUint32Arg(args, 0)
-		if err != nil {
-			return nil, err
-		}
+	// GetItemCount(itemId[, includeBank]) is Player::GetItemCount
+	// (Player.cpp:9914-9957): the default includeBank=false counts carried
+	// slots only (equipment/backpack 0..38, keyring/currency-token 86..149,
+	// equipped-bag contents); includeBank=true adds the bank slots 39..73
+	// and bank-bag contents. HasItem(itemId[, count[, checkBank]]) is the
+	// Player::HasItemCount (Player.cpp:10239) twin with the same bank term.
+	itemCount := func(item uint32, includeBank bool) (uint32, error) {
 		count := int64(0)
 		if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-			return []any{uint32(0)}, nil
+			return uint32(0), nil
 		}
-		err = s.server.CharactersStore.DB.QueryRow("SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?", state.GUID, item).Scan(&count)
+		query := `SELECT COALESCE(SUM(ii.count), 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ?`
+		var err error
+		if includeBank {
+			err = s.server.CharactersStore.DB.QueryRow(query, state.GUID, item).Scan(&count)
+		} else {
+			err = s.server.CharactersStore.DB.QueryRow(query+` AND ((ci.bag = 0 AND ((ci.slot >= 0 AND ci.slot < ?) OR (ci.slot >= ? AND ci.slot < ?))) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= ? AND slot < ?))`, state.GUID, item, invSlotItemEnd, invSlotKeyringStart, currencyTokenSlotEnd, state.GUID, invSlotBagStart, invSlotBagEnd).Scan(&count)
+		}
 		if isMissingTableError(err) {
-			return []any{uint32(0)}, nil
+			return uint32(0), nil
 		}
 		if count < 0 {
 			count = 0
 		}
-		return []any{uint32(count)}, err
+		return uint32(count), err
 	}
-	methods["GetItemCount"] = func(_ context.Context, args []any) ([]any, error) { return itemCount(args) }
+	methods["GetItemCount"] = func(_ context.Context, args []any) ([]any, error) {
+		item, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		includeBank := false
+		if len(args) > 1 {
+			if b, ok := args[1].(bool); ok {
+				includeBank = b
+			}
+		}
+		count, err := itemCount(item, includeBank)
+		return []any{count}, err
+	}
 	methods["HasItem"] = func(_ context.Context, args []any) ([]any, error) {
-		values, err := itemCount(args)
+		item, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -2935,7 +2956,16 @@ func (s *session) luaPlayer() *scripting.Object {
 				return nil, err
 			}
 		}
-		count := values[0].(uint32)
+		includeBank := false
+		if len(args) > 2 {
+			if b, ok := args[2].(bool); ok {
+				includeBank = b
+			}
+		}
+		count, err := itemCount(item, includeBank)
+		if err != nil {
+			return nil, err
+		}
 		return []any{count >= required}, nil
 	}
 	// DestroyItemCount(entry, count[, update]) is the

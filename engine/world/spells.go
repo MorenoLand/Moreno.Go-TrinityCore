@@ -4998,7 +4998,7 @@ func (s *session) rangedWeaponRangeMod(ctx context.Context, spell wotlk.Spell) f
 	if spell.Attributes&spellAttr0ReqAmmo == 0 {
 		return 1.0
 	}
-	if _, entry := s.equippedWeaponInstance(ctx, equipSlotRanged); entry != 0 {
+	if _, entry := s.equippedWeaponInstance(ctx, equipSlotRanged, true); entry != 0 {
 		if info, ok := s.server.getItemStoreTemplateInfo(ctx, entry); ok {
 			return float64(info.RangedModRange) * 0.01
 		}
@@ -10661,7 +10661,7 @@ func (s *session) spellGoAmmoData(ctx context.Context) *protocol.SpellGoAmmo {
 	if s == nil || s.server == nil {
 		return ammo
 	}
-	if _, entry := s.equippedWeaponInstance(ctx, equipSlotRanged); entry != 0 {
+	if _, entry := s.equippedWeaponInstance(ctx, equipSlotRanged, false); entry != 0 {
 		if info, err := s.loadItemQueryData(ctx, entry); err == nil {
 			ammo.InventoryType = info.InventoryType
 			if info.InventoryType == invTypeThrown { // INVTYPE_THROWN (ItemTemplate.h:286)
@@ -24975,7 +24975,7 @@ func (s *session) attackPowerMultiplier(ctx context.Context, ranged, normalized 
 	if s.server == nil {
 		return baseAttackTimeMs / 1000.0
 	}
-	_, entry := s.equippedWeaponInstance(ctx, slot)
+	_, entry := s.equippedWeaponInstance(ctx, slot, true)
 	if entry == 0 {
 		return baseAttackTimeMs / 1000.0
 	}
@@ -56068,11 +56068,17 @@ func (s *session) sendEnchantmentLog(targetGUID, casterGUID uint64, itemEntry, e
 	}
 }
 
-// equippedWeaponInstance mirrors the Player::GetWeaponForAttack(useable=true)
-// lookup for an equipment slot: the item_instance GUID and entry of the
-// equipped weapon, or (0, 0) when the slot holds no unbroken weapon
-// (Item::IsBroken: MaxDurability > 0 and Durability == 0, Item.cpp).
-func (s *session) equippedWeaponInstance(ctx context.Context, slot uint8) (uint64, uint32) {
+// equippedWeaponInstance mirrors the Player::GetWeaponForAttack
+// (Player.cpp:10083-10109) lookup for an equipment slot: the item_instance
+// GUID and entry of the equipped weapon, or (0, 0) when the slot holds no
+// weapon. With useable=true it is the GetUseableItemByPos leg
+// (Player.cpp:10045-10050, Unit::CanUseAttackType, Unit.cpp:2462-2475) plus
+// the broken and feral-form gates: a disarmed slot, a broken weapon
+// (Item::IsBroken: MaxDurability > 0 and Durability == 0, Item.cpp), or
+// a druid in cat/bear/dire bear form reads as no weapon. With
+// useable=false it is the plain GetItemByPos leg: class only, so a broken
+// ranged weapon still supplies spell ammo data (Spell.cpp:4398-4484).
+func (s *session) equippedWeaponInstance(ctx context.Context, slot uint8, useable bool) (uint64, uint32) {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return 0, 0
 	}
@@ -56088,11 +56094,32 @@ func (s *session) equippedWeaponInstance(ctx context.Context, slot uint8) (uint6
 	if !ok || weapon.Class != itemClassWeapon {
 		return 0, 0
 	}
-	var durability int64
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(durability, 0) FROM item_instance WHERE guid = ? LIMIT 1`,
-		instanceGUID).Scan(&durability); err == nil && weapon.MaxDurability > 0 && durability == 0 {
-		return 0, 0
+	if useable {
+		if s.player != nil {
+			if s.player.isInFeralForm() {
+				return 0, 0
+			}
+			switch slot {
+			case equipSlotMainhand:
+				if s.player.UnitFlags&unitFlagDisarmed != 0 {
+					return 0, 0
+				}
+			case equipSlotOffhand:
+				if s.player.UnitFlags2&unitFlag2DisarmOffhand != 0 {
+					return 0, 0
+				}
+			case equipSlotRanged:
+				if s.player.UnitFlags2&unitFlag2DisarmRanged != 0 {
+					return 0, 0
+				}
+			}
+		}
+		var durability int64
+		if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
+			`SELECT COALESCE(durability, 0) FROM item_instance WHERE guid = ? LIMIT 1`,
+			instanceGUID).Scan(&durability); err == nil && weapon.MaxDurability > 0 && durability == 0 {
+			return 0, 0
+		}
 	}
 	return uint64(instanceGUID), uint32(itemEntry)
 }
@@ -56298,7 +56325,7 @@ func (s *session) applyRockbiterEnchant(ctx context.Context, spell wotlk.Spell) 
 	}
 	durationMs := tempTradeEnchantDurationMs(spell)
 	for _, slot := range []uint8{equipSlotMainhand, equipSlotOffhand} {
-		instanceGUID, entry := s.equippedWeaponInstance(ctx, slot)
+		instanceGUID, entry := s.equippedWeaponInstance(ctx, slot, false)
 		if instanceGUID == 0 || entry == 0 {
 			continue
 		}
