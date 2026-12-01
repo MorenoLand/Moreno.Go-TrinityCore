@@ -749,9 +749,7 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			if s.autoRepeatSpell != 0 && s.autoRepeatSpell != 75 {
 				s.autoRepeatSpell = 0
 				s.autoRepeatTarget = 0
-				buf := protocol.NewBuffer(9)
-				buf.WritePackedGUID(s.playerGUID)
-				_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+				s.sendAutoRepeatCancel(s.playerGUID)
 			}
 		}
 	}

@@ -2133,9 +2133,7 @@ func (s *Server) updatePlayerCombat(ctx context.Context) {
 			if !rOk || rTarget.Health == 0 || sess.ghostAttackTargetBlocked(targetGUID) || rTarget.Map != sess.player.Map {
 				sess.autoRepeatSpell = 0
 				sess.autoRepeatTarget = 0
-				buf := protocol.NewBuffer(9)
-				buf.WritePackedGUID(sess.playerGUID)
-				_ = sess.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+				sess.sendAutoRepeatCancel(sess.playerGUID)
 			} else {
 				pReach := float32(1.5)
 				if sess.player.CombatReach > 0 {
@@ -2152,9 +2150,7 @@ func (s *Server) updatePlayerCombat(ctx context.Context) {
 				if sess.isMoving && sess.autoRepeatSpell != 75 {
 					sess.autoRepeatSpell = 0
 					sess.autoRepeatTarget = 0
-					buf := protocol.NewBuffer(9)
-					buf.WritePackedGUID(sess.playerGUID)
-					_ = sess.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+					sess.sendAutoRepeatCancel(sess.playerGUID)
 				} else if !sess.isMoving || sess.autoRepeatSpell == 75 {
 					rangedSpeed := 2 * time.Second
 					if sess.player.RangedAttackTime > 0 {

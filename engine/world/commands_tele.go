@@ -357,11 +357,9 @@ func (s *session) handleTeleNameCommand(ctx context.Context, args []string) bool
 	// orientation + zone; the zone is sMapMgr::GetZoneId(PHASEMASK_NORMAL,
 	// tele) (Map::GetZoneId, Map.cpp:2631), bridged by
 	// Server.zoneAndAreaID (terrain.go:109).
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+	if s.server != nil {
 		zoneID, _ := s.server.zoneAndAreaID(tele.mapID, tele.x, tele.y, tele.z, 0)
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx,
-			"UPDATE characters SET map = ?, zone = ?, position_x = ?, position_y = ?, position_z = ?, orientation = ? WHERE guid = ?",
-			tele.mapID, zoneID, tele.x, tele.y, tele.z, tele.o, guid)
+		_ = s.savePositionInDB(ctx, nil, tele.mapID, uint16(zoneID), tele.x, tele.y, tele.z, tele.o, guid)
 	}
 	return true
 }
@@ -416,9 +414,7 @@ func (s *session) teleToHomebind(ctx context.Context, target *session, guid uint
 		return
 	}
 	// SavePositionInDB writes the homebind row's zoneId too (cs_tele.cpp:135-137).
-	_, _ = s.server.CharactersStore.DB.ExecContext(ctx,
-		"UPDATE characters SET map = ?, zone = ?, position_x = ?, position_y = ?, position_z = ?, orientation = 0 WHERE guid = ?",
-		mapID, zoneID, x, y, z, guid)
+	_ = s.savePositionInDB(ctx, nil, mapID, zoneID, float32(x), float32(y), float32(z), 0, guid)
 }
 
 // teleIsBattlegroundOrArena mirrors MapEntry::IsBattlegroundOrArena

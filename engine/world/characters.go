@@ -1589,6 +1589,9 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 		}
 	}
 	s.debug("player login complete", "account", s.accountName, "guid", s.playerGUID, "map", state.Map, "x", state.X, "y", state.Y, "z", state.Z)
+	// Player::LoadFromDB (Player.cpp:17513,18035): the debug-values dump runs
+	// at the basic-values load and again after items/auras load.
+	s.outDebugValues(&state)
 	// AutoBalance_AllMapScript::OnPlayerEnterAll (AutoBalance.cpp): the
 	// login lands the player on the map; the matching leave fires in
 	// removeSession on disconnect.
@@ -4025,7 +4028,7 @@ func (s *session) handleCharFactionChange(ctx context.Context, payload []byte) b
 		_, _ = cdb.ExecContext(ctx, `INSERT INTO character_homebind (guid, mapId, zoneId, posX, posY, posZ) VALUES (?, ?, ?, ?, ?, ?)
 			ON DUPLICATE KEY UPDATE mapId = VALUES(mapId), zoneId = VALUES(zoneId), posX = VALUES(posX), posY = VALUES(posY), posZ = VALUES(posZ)`,
 			guid, spawnMap, spawnZone, spawnX, spawnY, spawnZ)
-		_, err := cdb.ExecContext(ctx, fmt.Sprintf("UPDATE characters SET name = ?, gender = ?, skin = ?, face = ?, hairStyle = ?, hairColor = ?, facialStyle = ?, race = ?, map = ?, zone = ?, position_x = ?, position_y = ?, position_z = ?, orientation = ?, trans_x = 0, trans_y = 0, trans_z = 0, transguid = 0, at_login = (at_login | %d) & ~%d WHERE guid = ?", atLoginResurrect, atLoginChangeFaction),
+		_, err := cdb.ExecContext(ctx, fmt.Sprintf("UPDATE characters SET name = ?, gender = ?, skin = ?, face = ?, hairStyle = ?, hairColor = ?, facialStyle = ?, race = ?, map = ?, zone = ?, position_x = ?, position_y = ?, position_z = ?, orientation = ?, trans_x = 0, trans_y = 0, trans_z = 0, transguid = 0, cinematic = 1, at_login = (at_login | %d) & ~%d WHERE guid = ?", atLoginResurrect, atLoginChangeFaction),
 			newName, gender, skin, face, hairStyle, hairColor, facialHair, race, spawnMap, spawnZone, spawnX, spawnY, spawnZ, spawnO, guid)
 		if err != nil {
 			_, _ = cdb.ExecContext(ctx, "UPDATE characters SET name = ?, gender = ?, skin = ?, face = ?, hairStyle = ?, hairColor = ?, facialStyle = ?, race = ? WHERE guid = ?",
@@ -5141,6 +5144,23 @@ func (s *session) saveTimeInstanceID() uint32 {
 	return 0
 }
 
+// savePositionInDB mirrors Player::SavePositionInDB (Player.cpp:20545-20559):
+// CHAR_UPD_CHARACTER_POSITION writes map + position + orientation + zone for
+// the given character guid, resetting the transport/taxi/cinematic columns.
+// CharacterDatabase.ExecuteOrAppend runs it in the caller's transaction when
+// one is given and directly otherwise.
+func (s *session) savePositionInDB(ctx context.Context, tx *sql.Tx, mapID uint32, zoneID uint16, x, y, z, o float32, guid uint64) error {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil {
+		return nil
+	}
+	if tx != nil {
+		_, err := s.server.CharactersStore.ExecStatementTx(ctx, tx, "CHAR_UPD_CHARACTER_POSITION", x, y, z, o, mapID, zoneID, guid)
+		return err
+	}
+	_, err := s.server.CharactersStore.ExecStatement(ctx, "CHAR_UPD_CHARACTER_POSITION", x, y, z, o, mapID, zoneID, guid)
+	return err
+}
+
 func (s *session) savePlayerPosition(ctx context.Context) error {
 	if !s.playerLoaded || s.player == nil {
 		return nil
@@ -5284,6 +5304,8 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 	// that hook, so the rolled today/yesterday values — not the stale
 	// pre-rollover ones — reach the characters row.
 	s.updateHonorFields()
+	// Player::SaveToDB (Player.cpp:19525): the debug-values dump runs at save.
+	s.outDebugValues(s.player)
 	s.triggerPlayerEvent(ctx, scripting.PlayerEventSave, s.luaPlayer())
 	s.updatePlayedTime(time.Now())
 	stateCopy := *s.player
@@ -5363,6 +5385,12 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 			return err
 		}
 		if err := s.saveInstanceTimeRestrictions(ctx, tx); err != nil {
+			return err
+		}
+		if err := s.savePlayerSpells(ctx, tx, state); err != nil {
+			return err
+		}
+		if err := s.savePlayerSkills(ctx, tx, state); err != nil {
 			return err
 		}
 		if err := s.saveCharacterStats(ctx, tx, state, logout); err != nil {

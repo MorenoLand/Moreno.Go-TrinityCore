@@ -2147,9 +2147,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 			if _, outOfAmmo := s.takeAmmo(ctx, spell); outOfAmmo {
 				s.autoRepeatSpell = 0
 				s.autoRepeatTarget = 0
-				buf := protocol.NewBuffer(9)
-				buf.WritePackedGUID(s.playerGUID)
-				_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+				s.sendAutoRepeatCancel(s.playerGUID)
 				_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(1, spellID, 75), true) // SPELL_FAILED_NO_AMMO = 75
 			}
 		}
@@ -2637,9 +2635,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 					s.server.handleWGPlayerDeath(vicSess, s)
 					s.autoRepeatSpell = 0
 					s.autoRepeatTarget = 0
-					buf := protocol.NewBuffer(9)
-					buf.WritePackedGUID(s.playerGUID)
-					_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+					s.sendAutoRepeatCancel(s.playerGUID)
 				} else {
 					vicSess.player.Health -= damage
 					// Unit::DealDamage (Unit.cpp:915-924): rage from damage
@@ -2757,9 +2753,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		s.server.broadcastThreatClearInInstance(target.Map, target.InstanceID, target.X, target.Y, target.Z, target.GUID, threatPhase)
 		s.autoRepeatSpell = 0
 		s.autoRepeatTarget = 0
-		buf := protocol.NewBuffer(9)
-		buf.WritePackedGUID(s.playerGUID)
-		_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+		s.sendAutoRepeatCancel(s.playerGUID)
 		s.onCreatureKilled(ctx, target, nil)
 		// Eluna PLAYER_EVENT_ON_KILL_CREATURE (7): Unit::Kill tail
 		// (Unit.cpp:11466-11480), attacker is the player.
@@ -3075,6 +3069,37 @@ func (s *session) handleSetSheathed(ctx context.Context, payload []byte) bool {
 	s.applySheathState(ctx, state)
 	s.debug("sheath state changed", "account", s.accountName, "state", state)
 	return true
+}
+
+// sendAttackSwingCancelAttack mirrors Player::SendAttackSwingCancelAttack
+// (Player.cpp:20580-20583): the empty SMSG_CANCEL_COMBAT (0x14E) sent
+// directly to the player when a forced attack cancel lands — Unit::CombatStop
+// (Unit.cpp:5817), Unit::StopAttackFaction (Unit.cpp:13492), and the feign
+// death dungeon arm (SpellAuraEffects.cpp:2213,2276).
+func (s *session) sendAttackSwingCancelAttack() {
+	if s == nil {
+		return
+	}
+	_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_COMBAT), nil, true)
+}
+
+// sendAutoRepeatCancel mirrors Player::SendAutoRepeatCancel
+// (Player.cpp:20600-20605): the cancel names the unit whose auto-repeat
+// stopped — the interrupting player for the Unit::InterruptSpell arm
+// (Unit.cpp:3155, passing this), the totem for the unsummon arm
+// (Totem.cpp:153) — and fans out via SendMessageToSet, so the owner and
+// every nearby player learn the repeat ended.
+func (s *session) sendAutoRepeatCancel(targetGUID uint64) {
+	if s == nil || s.player == nil {
+		return
+	}
+	buf := protocol.NewBuffer(9)
+	buf.WritePackedGUID(targetGUID)
+	payload := buf.Bytes()
+	_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), payload, true)
+	if s.server != nil {
+		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), payload, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+	}
 }
 
 func (s *session) sendAttackStop(victim uint64, nowDead bool) error {
@@ -4840,6 +4865,9 @@ func (s *session) combatStopWithPets(ctx context.Context, includingCast bool) {
 		s.attackTarget = 0
 		_ = s.sendAttackStop(victim, false)
 	}
+	// Unit::CombatStop (Unit.cpp:5817): the forced attack cancel goes to
+	// every player unconditionally, whether or not a swing was in flight.
+	s.sendAttackSwingCancelAttack()
 	// Unit::CombatStop (Unit.cpp:5814): RemoveAllAttackers — every attacker
 	// of this unit stops attacking it.
 	if s.server != nil {

@@ -1101,31 +1101,33 @@ func (s *session) chatLanguageModifier() (uint32, bool) {
 }
 
 // skipChatSpamCheck mirrors the HasPermission gate in Player::UpdateSpeakTime
-// (Player.cpp:20513-20515), with a security-level fallback when the auth store
-// is unavailable (same pattern as commandNotFoundNotified). C++ keys the
-// exemption on the RBAC permission alone — there is no .gm-on carve-out — so
-// moderator-secLevel (1) accounts are flood-protected unless the RBAC rows say
-// otherwise; the old security>0 blanket skip over-exempted them.
+// (Player.cpp:20513-20515). C++ keys the exemption on the RBAC permission
+// alone — there is no .gm-on carve-out — so an unavailable auth store or a
+// failed permission lookup exempts nobody; a security-level fallback here
+// would flood-exempt GM accounts C++ flood-checks.
 func (s *session) skipChatSpamCheck(ctx context.Context) bool {
 	if s == nil {
 		return false
 	}
 	if s.server == nil || s.server.AuthStore == nil || s.server.AuthStore.DB == nil {
-		return s.security > 0
+		return false
 	}
 	has, err := accountHasPermission(ctx, s.server.AuthStore.DB, s.accountID, s.server.RealmID, s.security, permissionSkipCheckChatSpam)
 	if err != nil {
-		return s.security > 0
+		return false
 	}
 	return has
 }
 
 func (s *session) updateSpeakTime(ctx context.Context) {
-	if s.skipChatSpamCheck(ctx) || s.server == nil || s.server.Config.ChatFloodMessageCount == 0 {
+	if s.skipChatSpamCheck(ctx) || s.server == nil {
 		return
 	}
 	now := time.Now().Unix()
 	if s.speakTime > now {
+		if s.server.Config.ChatFloodMessageCount == 0 {
+			return
+		}
 		s.speakCount++
 		if s.speakCount >= s.server.Config.ChatFloodMessageCount {
 			newMute := now + int64(s.server.Config.ChatFloodMuteTime)

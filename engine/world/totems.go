@@ -2688,7 +2688,10 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 	// the client's creature object goes away via the normal destroy path.
 	// destroyTotemGUID funnels every unsummon (expiry via runTotemLifecycle,
 	// kill, replacement, manual destroy).
+	// Totem.cpp:153: the unsummon also cancels the owner's auto-repeat for
+	// the totem itself, naming the totem's guid.
 	if totemGUID != 0 {
+		s.sendAutoRepeatCancel(totemGUID)
 		destroy := protocol.NewBuffer(9)
 		destroy.WriteU64(totemGUID)
 		destroy.WriteU8(0)

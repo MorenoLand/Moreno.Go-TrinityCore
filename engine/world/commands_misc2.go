@@ -2431,11 +2431,7 @@ func (s *session) handleCmdSummon(ctx context.Context, args []string) bool {
 		}
 		return true
 	}
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx,
-			"UPDATE characters SET map = ?, position_x = ?, position_y = ?, position_z = ?, orientation = ? WHERE guid = ?",
-			s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, guid)
-	}
+	_ = s.savePositionInDB(ctx, nil, s.player.Map, uint16(s.player.Zone), s.player.X, s.player.Y, s.player.Z, s.player.Orientation, guid)
 	s.sendSysMessage(fmt.Sprintf(miscSummoning, miscPlayerLink(name), miscOfflineSuffix))
 	return true
 }

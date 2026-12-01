@@ -35990,9 +35990,7 @@ func (s *session) cancelAutoRepeatOnInterrupt() {
 	}
 	s.autoRepeatSpell = 0
 	s.autoRepeatTarget = 0
-	buf := protocol.NewBuffer(9)
-	buf.WritePackedGUID(s.playerGUID)
-	_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+	s.sendAutoRepeatCancel(s.playerGUID)
 }
 
 // interruptSilencePreventionCasts mirrors AuraEffect::HandleAuraModSilence's
@@ -36182,9 +36180,7 @@ func (s *session) stopSpellLifecycle() {
 	}
 	s.interruptDelayedCasts()
 	if hadAutoRepeat {
-		buf := protocol.NewBuffer(9)
-		buf.WritePackedGUID(s.playerGUID)
-		_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+		s.sendAutoRepeatCancel(s.playerGUID)
 	}
 	// The refund above clears only the cancelled spell's category;
 	// C++ deletes the whole SpellHistory with the player object,
@@ -36282,9 +36278,7 @@ func (s *session) handleCancelCast(payload []byte) bool {
 		s.autoRepeatSpell = 0
 		s.autoRepeatTarget = 0
 		s.castMu.Unlock()
-		buf := protocol.NewBuffer(9)
-		buf.WritePackedGUID(s.playerGUID)
-		_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_AUTO_REPEAT), buf.Bytes(), true)
+		s.sendAutoRepeatCancel(s.playerGUID)
 		return true
 	}
 	s.castMu.Unlock()
@@ -44458,8 +44452,14 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 					targetSess.attackTarget = 0
 					_ = targetSess.sendAttackStop(victim, false)
 				}
+				// SpellAuraEffects.cpp:2213: the dungeon arm still sends
+				// the forced attack cancel after AttackStop.
+				targetSess.sendAttackSwingCancelAttack()
 			} else {
 				targetSess.stopPlayerCombat(ctx)
+				// SpellAuraEffects.cpp:2276 / Unit::CombatStop (Unit.cpp:5817):
+				// the non-dungeon CombatStop sends the cancel too.
+				targetSess.sendAttackSwingCancelAttack()
 				s.server.evadeCreaturesTargeting(ctx, targetSess.player.Map, targetSess.player.InstanceID, targetGUID)
 			}
 			targetSess.player.UnitFlags |= unitFlagUnk29
