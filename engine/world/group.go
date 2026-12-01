@@ -1434,6 +1434,21 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 	if g.DBID != 0 && srv.CharactersStore != nil && srv.CharactersStore.DB != nil {
 		_, _ = srv.CharactersStore.ExecStatement(ctx, database.StatementID("CHAR_INS_GROUP_MEMBER"), g.DBID, s.playerGUID, 0, subGroup, 0)
 	}
+	// Group::AddMember (Group.cpp:490-500): a non-leader joiner of a
+	// non-BG group at level 70+ (LEVELREQUIREMENT_HEROIC, Map.h:260)
+	// takes the group's difficulties, with a MSG_SET_*_DIFFICULTY echo
+	// per changed difficulty. Go models no BF groups, so the BG guard
+	// is the whole group-type check.
+	if g.LeaderGUID != s.playerGUID && !g.isBGGroup() && s.player.Level >= 70 {
+		if s.player.DungeonDifficulty != g.DungeonDiff {
+			s.player.DungeonDifficulty = g.DungeonDiff
+			s.sendDungeonDifficulty(g.DungeonDiff, true)
+		}
+		if s.player.RaidDifficulty != g.RaidDiff {
+			s.player.RaidDifficulty = g.RaidDiff
+			s.sendRaidDifficulty(g.RaidDiff, true)
+		}
+	}
 	if createdLeaderSess != nil {
 		createdLeaderSess.sendPlayerUpdate()
 	}

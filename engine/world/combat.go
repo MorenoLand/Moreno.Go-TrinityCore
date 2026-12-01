@@ -3083,6 +3083,28 @@ func (s *session) sendAttackSwingCancelAttack() {
 	_ = s.write(uint16(protocol.OpcodeSMSG_CANCEL_COMBAT), nil, true)
 }
 
+// sendAttackSwingNotInRange mirrors Player::SendAttackSwingNotInRange
+// (Player.cpp:20590-20593): the empty SMSG_ATTACK_SWING_NOT_IN_RANGE (0x145)
+// sent directly to the player from the Player::Update melee block
+// (Player.cpp:1133).
+func (s *session) sendAttackSwingNotInRange() {
+	if s == nil {
+		return
+	}
+	_ = s.write(uint16(protocol.OpcodeSMSG_ATTACK_SWING_NOT_IN_RANGE), nil, true)
+}
+
+// sendAttackSwingBadFacingAttack mirrors Player::SendAttackSwingBadFacingAttack
+// (Player.cpp:20595-20598): the empty SMSG_ATTACK_SWING_BAD_FACING (0x146)
+// sent directly to the player from the Player::Update melee block
+// (Player.cpp:1143).
+func (s *session) sendAttackSwingBadFacingAttack() {
+	if s == nil {
+		return
+	}
+	_ = s.write(uint16(protocol.OpcodeSMSG_ATTACK_SWING_BAD_FACING), nil, true)
+}
+
 // sendAutoRepeatCancel mirrors Player::SendAutoRepeatCancel
 // (Player.cpp:20600-20605): the cancel names the unit whose auto-repeat
 // stopped — the interrupting player for the Unit::InterruptSpell arm

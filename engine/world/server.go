@@ -2087,12 +2087,12 @@ func (s *Server) updatePlayerCombat(ctx context.Context) {
 			if mainReady && !casting {
 				if !inMelee {
 					if sess.swingErrorMsg != 1 {
-						_ = sess.write(uint16(protocol.OpcodeSMSG_ATTACK_SWING_NOT_IN_RANGE), nil, true)
+						sess.sendAttackSwingNotInRange()
 						sess.swingErrorMsg = 1
 					}
 				} else if badFacing {
 					if sess.swingErrorMsg != 2 {
-						_ = sess.write(uint16(protocol.OpcodeSMSG_ATTACK_SWING_BAD_FACING), nil, true)
+						sess.sendAttackSwingBadFacingAttack()
 						sess.swingErrorMsg = 2
 					}
 				} else {
