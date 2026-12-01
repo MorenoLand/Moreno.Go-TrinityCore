@@ -424,8 +424,12 @@ func (s *Server) FlushWeeklyArenaPoints(ctx context.Context) (totalGranted uint3
 		}
 	}
 
-	// Grant arena points to characters, capped at the configured
-	// MaxArenaPoints (Player::SetArenaPoints, Player.cpp:7060-7064).
+	// Grant arena points to characters. Online players take the capped
+	// ModifyArenaPoints leg (Player::SetArenaPoints, Player.cpp:7060-7064);
+	// offline players take the raw additive leg (ArenaTeamMgr.cpp:163-168,
+	// CHAR_UPD_ADD_CHAR_ARENA_POINTS: arenaPoints = arenaPoints + ?), which
+	// applies NO cap — only the next ModifyArenaPoints/SetArenaPoints call
+	// caps them. Capping the offline add here was the strip-105 residual.
 	pointsCap := s.Config.MaxArenaPoints
 	if pointsCap == 0 {
 		pointsCap = ArenaPointsCap
@@ -434,23 +438,30 @@ func (s *Server) FlushWeeklyArenaPoints(ctx context.Context) (totalGranted uint3
 		if pts == 0 {
 			continue
 		}
-		var curPoints uint32
-		_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(arenaPoints, 0) FROM characters WHERE guid = ?", guid).Scan(&curPoints)
-		newPoints := curPoints + pts
-		if newPoints > pointsCap {
-			newPoints = pointsCap
-		}
-		_, _ = cdb.ExecContext(ctx, "UPDATE characters SET arenaPoints = ? WHERE guid = ?", newPoints, guid)
 		totalGranted += pts
 
-		// Update online session if present
+		// Update online session if present: capped grant + currency +
+		// broadcast, mirroring player->ModifyArenaPoints(points, trans)
+		// (ArenaTeamMgr.cpp:160-161).
 		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+			var curPoints uint32
+			_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(arenaPoints, 0) FROM characters WHERE guid = ?", guid).Scan(&curPoints)
+			newPoints := curPoints + pts
+			if newPoints > pointsCap {
+				newPoints = pointsCap
+			}
+			_, _ = cdb.ExecContext(ctx, "UPDATE characters SET arenaPoints = ? WHERE guid = ?", newPoints, guid)
 			sess.player.ArenaPoints = newPoints
 			if newPoints > 0 {
 				sess.addKnownCurrency(sess.player, itemArenaPointsID)
 			}
 			sess.sendPlayerUpdate()
+			continue
 		}
+
+		// Offline: uncapped additive add, verbatim
+		// CHAR_UPD_ADD_CHAR_ARENA_POINTS (CharacterDatabase.cpp:451).
+		_, _ = cdb.ExecContext(ctx, "UPDATE characters SET arenaPoints = arenaPoints + ? WHERE guid = ?", pts, guid)
 	}
 
 	// Reset weekGames and weekWins

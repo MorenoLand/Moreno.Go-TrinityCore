@@ -35,11 +35,12 @@ const gameEventStateInternal = 5
 // world-event rows per the CheckOneGameEvent state arms (CONDITIONS and
 // NEXTPHASE active, FINISHED and INTERNAL inactive, INACTIVE only when its
 // prerequisites are met — game_event_conditions.go).
-func (s *Server) activeGameEventSets(ctx context.Context) (map[int64]struct{}, map[int64]struct{}) {
+func (s *Server) activeGameEventSets(ctx context.Context) (map[int64]struct{}, map[int64]struct{}, map[int64]int64) {
 	active := make(map[int64]struct{})
 	holidays := make(map[int64]struct{})
+	holidayByEvent := make(map[int64]int64)
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
-		return active, holidays
+		return active, holidays, holidayByEvent
 	}
 	now := time.Now().Unix()
 	query := "SELECT eventEntry, COALESCE(UNIX_TIMESTAMP(start_time), 0), COALESCE(UNIX_TIMESTAMP(end_time), 0), occurence, length, holiday, world_event FROM game_event"
@@ -48,7 +49,7 @@ func (s *Server) activeGameEventSets(ctx context.Context) (map[int64]struct{}, m
 	}
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query)
 	if err != nil {
-		return active, holidays
+		return active, holidays, holidayByEvent
 	}
 	defer rows.Close()
 	var events []gameEvent
@@ -58,6 +59,7 @@ func (s *Server) activeGameEventSets(ctx context.Context) (map[int64]struct{}, m
 			continue
 		}
 		events = append(events, event)
+		holidayByEvent[event.Entry] = event.Holiday
 	}
 	// World-event rows resolve their state from `game_event_save` (the
 	// condition machine, game_event_conditions.go); their active test is
@@ -75,6 +77,13 @@ func (s *Server) activeGameEventSets(ctx context.Context) (map[int64]struct{}, m
 		if event.WorldEvent != gameEventStateNormal && event.WorldEvent != gameEventStateInternal {
 			if checkOneWorldGameEvent(states[event.Entry], nextstarts[event.Entry], prereqs[event.Entry], states, nextstarts, now) {
 				active[event.Entry] = struct{}{}
+				// IsHolidayActive (GameEventMgr.cpp:1847) reads the holiday
+				// of EVERY active event, world events included — a world
+				// event with a holiday id contributes here, not just
+				// NORMAL schedule-window rows (strip-105 caveat 2).
+				if event.Holiday > 0 {
+					holidays[event.Holiday] = struct{}{}
+				}
 			}
 			continue
 		}
@@ -98,19 +107,20 @@ func (s *Server) activeGameEventSets(ctx context.Context) (map[int64]struct{}, m
 			holidays[event.Holiday] = struct{}{}
 		}
 	}
-	return active, holidays
+	return active, holidays, holidayByEvent
 }
 
 func (s *Server) activeGameEvents(ctx context.Context) map[int64]struct{} {
-	active, _ := s.activeGameEventSets(ctx)
+	active, _, _ := s.activeGameEventSets(ctx)
 	return active
 }
 
 type gameEventCache struct {
-	mu        sync.RWMutex
-	events    map[int64]struct{}
-	holidays  map[int64]struct{}
-	refreshed time.Time
+	mu             sync.RWMutex
+	events         map[int64]struct{}
+	holidays       map[int64]struct{}
+	holidayByEvent map[int64]int64
+	refreshed      time.Time
 }
 
 var eventCache gameEventCache
@@ -125,10 +135,11 @@ func (s *Server) cachedActiveGameEvents(ctx context.Context) map[int64]struct{} 
 	if fresh {
 		return s.withGameEventOverrides(events)
 	}
-	active, holidays := s.activeGameEventSets(ctx)
+	active, holidays, byEvent := s.activeGameEventSets(ctx)
 	eventCache.mu.Lock()
 	eventCache.events = active
 	eventCache.holidays = holidays
+	eventCache.holidayByEvent = byEvent
 	eventCache.refreshed = time.Now()
 	eventCache.mu.Unlock()
 	return s.withGameEventOverrides(active)
@@ -238,21 +249,24 @@ func (s *Server) setGameEventOverride(eventID int64, active bool) {
 	s.gameEventOverrides[eventID] = active
 }
 
+// cachedActiveGameHolidays mirrors IsHolidayActive (GameEventMgr.cpp:1847):
+// the holidays of every event in the live active list. Deriving from
+// cachedActiveGameEvents (not the raw cached holidays set) means Lua
+// Start/StopGameEvent overrides apply here too — a forced-active holiday
+// event counts and a forced-inactive one drops, exactly as C++ reads
+// m_ActiveEvents — and world-event holidays contribute via U2.
 func (s *Server) cachedActiveGameHolidays(ctx context.Context) map[int64]struct{} {
+	events := s.cachedActiveGameEvents(ctx)
 	eventCache.mu.RLock()
-	fresh := time.Since(eventCache.refreshed) < time.Minute
-	holidays := eventCache.holidays
+	byEvent := eventCache.holidayByEvent
 	eventCache.mu.RUnlock()
-	if fresh {
-		return holidays
+	holidays := make(map[int64]struct{}, len(events))
+	for id := range events {
+		if h, ok := byEvent[id]; ok && h > 0 {
+			holidays[h] = struct{}{}
+		}
 	}
-	active, refreshedHolidays := s.activeGameEventSets(ctx)
-	eventCache.mu.Lock()
-	eventCache.events = active
-	eventCache.holidays = refreshedHolidays
-	eventCache.refreshed = time.Now()
-	eventCache.mu.Unlock()
-	return refreshedHolidays
+	return holidays
 }
 
 // gameEventFull extends gameEvent with the description and announce
