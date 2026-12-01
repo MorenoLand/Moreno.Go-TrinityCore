@@ -352,6 +352,53 @@ func arenaTeamIDForSlot(ctx context.Context, cdb *sql.DB, guid uint64, aType uin
 	return teamID
 }
 
+// leaveAllArenaTeams mirrors Player::LeaveAllArenaTeams
+// (Player.cpp:21461-21476): per arena slot (MAX_ARENA_SLOT = 3,
+// ArenaTeam.h:114 — 2v2, 3v3, 5v5 in slot order) the character's team is
+// looked up and DelMember(guid, true) runs on it. The CharacterCache miss
+// is a silent skip in C++; arenaTeamIDForSlot joins arena_team, so a
+// nonzero id is a GetArenaTeamById hit and 0 is the skip.
+func leaveAllArenaTeams(ctx context.Context, srv interface {
+	findSessionByGUID(guid uint64) *session
+}, cdb *sql.DB, guid uint64) {
+	if cdb == nil {
+		return
+	}
+	for _, aType := range []uint32{2, 3, 5} {
+		teamID := arenaTeamIDForSlot(ctx, cdb, guid, aType)
+		if teamID == 0 {
+			continue
+		}
+		delArenaTeamMember(ctx, srv, cdb, teamID, aType, guid)
+	}
+}
+
+// delArenaTeamMember runs the ArenaTeam::DelMember(guid, cleanDb=true) legs
+// (ArenaTeam.cpp:316-371) for one team: the same-group queued-entry
+// cleanup, the member-row erase (CHAR_DEL_ARENA_TEAM_MEMBER), and for an
+// online member ERR_ARENA_TEAM_QUIT_S plus the live slot clear. An offline
+// member has no group in C++ (DelMember :319), so the queue leg is skipped
+// when no session is found. The CharacterCache ArenaTeamId update (:349)
+// has no Go twin — Go holds no character cache.
+func delArenaTeamMember(ctx context.Context, srv interface {
+	findSessionByGUID(guid uint64) *session
+}, cdb *sql.DB, teamID, aType uint32, guid uint64) {
+	var ms *session
+	if srv != nil {
+		ms = srv.findSessionByGUID(guid)
+	}
+	if ms != nil {
+		ms.clearArenaTeamGroupQueues(ctx, cdb, teamID, uint8(aType), ms.groupID, false)
+	}
+	_, _ = cdb.ExecContext(ctx, "DELETE FROM arena_team_member WHERE arenaTeamId = ? AND guid = ?", teamID, guid)
+	if ms != nil && ms.player != nil {
+		var teamName string
+		_ = cdb.QueryRowContext(ctx, "SELECT name FROM arena_team WHERE arenaTeamId = ?", teamID).Scan(&teamName)
+		ms.sendArenaTeamCommandResult(arenaTeamQuitS, teamName, "", 0)
+		clearLiveArenaTeamSlot(ms, aType)
+	}
+}
+
 // handleArenaTeamInvite processes CMSG_ARENA_TEAM_INVITE (0x34F).
 // Reference: WorldSession::HandleArenaTeamInviteOpcode (ArenaTeamHandler.cpp:86).
 func (s *session) handleArenaTeamInvite(ctx context.Context, payload []byte) bool {
@@ -499,9 +546,7 @@ func (s *session) handleArenaTeamAccept(ctx context.Context, payload []byte) boo
 
 	// Player::RemovePetitionsAndSigns: drop the player's arena-charter signs and
 	// owned arena charters of this type == C++ (charter type == arena type: 2/3/5).
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ? AND type = ?", s.playerGUID, aType)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ? AND type = ?", s.playerGUID, aType)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ? AND type = ?", s.playerGUID, aType)
+	removePetitionsAndSigns(ctx, cdb, s.playerGUID, uint8(aType))
 
 	personalRating := arenaTeamJoinPersonalRating(s.server.Config.ArenaStartPersonalRating, teamRating)
 	if _, err := cdb.ExecContext(ctx, "INSERT INTO arena_team_member (arenaTeamId, guid, weekGames, weekWins, seasonGames, seasonWins, personalRating) VALUES (?, ?, 0, 0, 0, 0, ?)", teamID, s.playerGUID, personalRating); err != nil {

@@ -4095,7 +4095,7 @@ func (s *session) handleCharFactionChange(ctx context.Context, payload []byte) b
 					_, _ = cdb.ExecContext(ctx, "DELETE FROM guild_member WHERE guid = ?", guid)
 				}
 			}
-			_, _ = cdb.ExecContext(ctx, "DELETE FROM arena_team_member WHERE guid = ?", guid)
+			leaveAllArenaTeams(ctx, s.server, cdb, guid)
 		}
 
 		// Delete friends list and social interactions: only when the account

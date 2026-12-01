@@ -99,25 +99,40 @@ const (
 	petitionSignNotServer      uint32 = 4
 )
 
-// charterTypeGuild mirrors GUILD_CHARTER_TYPE (SharedDefines.h:3790-3798).
+// charterTypeGuild mirrors GUILD_CHARTER_TYPE and charterTypeAny mirrors
+// CHARTER_TYPE_ANY (SharedDefines.h:3790-3799: NONE=0, arena 2v2/3v3/5v5 =
+// 2/3/5, GUILD=9, ANY=10).
 const charterTypeGuild uint8 = 9
+const charterTypeAny uint8 = 10
 
 // petitionExecer is satisfied by *sql.DB and *sql.Tx.
 type petitionExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-// removeGuildCharterPetitions bridges Player::RemovePetitionsAndSigns(guid,
-// GUILD_CHARTER_TYPE) (Player.cpp:21455-21459) via PetitionMgr's three
-// type-gated DB arms (PetitionMgr.cpp:145-216): CHAR_DEL_PETITION_SIGNATURE
-// (the player's signatures on guild charters),
-// CHAR_DEL_PETITION_BY_OWNER_AND_TYPE (charters the player owns), and
-// CHAR_DEL_PETITION_SIGNATURE_BY_OWNER_AND_TYPE (signatures on those owned
-// charters). Errors are best-effort like the other petition bridges.
-func removeGuildCharterPetitions(ctx context.Context, exec petitionExecer, guid uint64) {
-	_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ? AND type = ?", guid, charterTypeGuild)
-	_, _ = exec.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ? AND type = ?", guid, charterTypeGuild)
-	_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ? AND type = ?", guid, charterTypeGuild)
+// removePetitionsAndSigns bridges Player::RemovePetitionsAndSigns(guid, type)
+// (Player.cpp:21455-21459) via PetitionMgr's DB arms
+// (PetitionMgr.cpp:145-216): RemoveSignaturesBySignerAndType drops the
+// player's signatures on charters of the type
+// (CHAR_DEL_PETITION_SIGNATURE), then RemovePetitionsByOwnerAndType drops
+// the charters the player owns and the signatures on them
+// (CHAR_DEL_PETITION_BY_OWNER_AND_TYPE,
+// CHAR_DEL_PETITION_SIGNATURE_BY_OWNER_AND_TYPE). CHARTER_TYPE_ANY runs
+// the same three deletes without the type gate
+// (CHAR_DEL_ALL_PETITION_SIGNATURES, CHAR_DEL_PETITION_BY_OWNER,
+// CHAR_DEL_PETITION_SIGNATURE_BY_OWNER). The in-memory _petitionStore leg
+// has no Go twin — Go holds no petition store, petitions are DB-driven.
+// Errors are best-effort like the other petition bridges.
+func removePetitionsAndSigns(ctx context.Context, exec petitionExecer, guid uint64, charterType uint8) {
+	if charterType == charterTypeAny {
+		_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ?", guid)
+		_, _ = exec.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ?", guid)
+		_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ?", guid)
+		return
+	}
+	_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ? AND type = ?", guid, charterType)
+	_, _ = exec.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ? AND type = ?", guid, charterType)
+	_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ? AND type = ?", guid, charterType)
 }
 
 // Guild command types mirroring TrinityCore Guild.h:103-121.
@@ -315,7 +330,7 @@ func (s *session) ensureStartingGuild(ctx context.Context, playerGUID uint64) er
 		// Guild::AddMember (Guild.cpp:2209) runs Player::RemovePetitionsAndSigns
 		// before inserting the member; the starting-guild script reaches
 		// AddMember on both its OnCreate and OnLogin arms.
-		removeGuildCharterPetitions(txCtx, tx, playerGUID)
+		removePetitionsAndSigns(txCtx, tx, playerGUID, charterTypeGuild)
 		memberRank = uint32(4)
 		if rank.Valid {
 			memberRank = uint32(rank.Int64)
@@ -876,7 +891,7 @@ func (s *session) handleGuildAccept(ctx context.Context) bool {
 	// Guild::AddMember (Guild.cpp:2195-2204): Player::RemovePetitionsAndSigns
 	// (GUILD_CHARTER_TYPE) runs before the member row is created, so joining
 	// clears the acceptor's charter signatures and owned charters.
-	removeGuildCharterPetitions(ctx, cdb, s.playerGUID)
+	removePetitionsAndSigns(ctx, cdb, s.playerGUID, charterTypeGuild)
 	// Guild::AddMember (Guild.cpp:2214-2216): rankId == GUILD_RANK_NONE ->
 	// _GetLowestRankId() = m_ranks.size()-1. Rank ids stay sequential 0..n-1
 	// (HandleAddNewRank appends, HandleRemoveLowestRank drops the tail), so

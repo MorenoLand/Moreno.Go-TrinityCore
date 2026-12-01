@@ -6599,9 +6599,7 @@ func (s *session) handleCmdArenaCreate(ctx context.Context, args []string) bool 
 	}
 	// ArenaTeam::AddMember(captain): Player::RemovePetitionsAndSigns with the
 	// arena charter type, which equals the team type (SharedDefines.h:3790).
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ? AND type = ?", captainGUID, teamType)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ? AND type = ?", captainGUID, teamType)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ? AND type = ?", captainGUID, teamType)
+	removePetitionsAndSigns(ctx, cdb, captainGUID, uint8(teamType))
 	// CHAR_INS_ARENA_TEAM_MEMBER; the captain's personal rating follows
 	// the AddMember leg (ArenaTeam.cpp:126-131) via
 	// arenaTeamJoinPersonalRating.

@@ -514,13 +514,11 @@ func (s *session) handleActivateTaxi(ctx context.Context, payload []byte, expres
 	// C++ order. Logging-out, in-combat, stunned or rooted answers
 	// ERR_TAXIPLAYERBUSY (7); a possessed/mind-controlled player
 	// (UNIT_FLAG_REMOVE_CLIENT_CONTROL, :21527-21528) drops silently;
-	// mounted answers ERR_TAXIPLAYERALREADYMOUNTED (8); a shapeshifted
-	// player answers ERR_TAXIPLAYERSHAPESHIFTED (9, :21535-21539); a
-	// non-melee cast in progress answers ERR_TAXIPLAYERBUSY (7).
-	// IsInDisallowedMountForm (Unit.cpp:9171) consults the
-	// SpellShapeshiftForm DBC flags and the display chain — Go tracks only
-	// the raw form id, so any active form answers 9, exact for every form
-	// whose DBC flags lack the mount-allowed bit.
+	// mounted answers ERR_TAXIPLAYERALREADYMOUNTED (8); a disallowed
+	// mount form answers ERR_TAXIPLAYERSHAPESHIFTED (9, :21535-21539);
+	// a non-melee cast in progress answers ERR_TAXIPLAYERBUSY (7, :21542)
+	// — IsNonMeleeSpellCast(false) covers the cast-bar and channeled
+	// casts, and the autorepeat arm has no Go model.
 	if !s.logoutAt.IsZero() || s.isInCombat() || s.player.UnitFlags&unitFlagStunned != 0 || s.rooted {
 		return reply(taxiErrPlayerBusy)
 	}
@@ -530,10 +528,10 @@ func (s *session) handleActivateTaxi(ctx context.Context, payload []byte, expres
 	if s.player.MountDisplayID != 0 {
 		return reply(taxiErrAlreadyMounted)
 	}
-	if s.player.ShapeshiftForm != 0 {
+	if s.isInDisallowedMountForm() {
 		return reply(taxiErrShapeshifted)
 	}
-	if s.genericCastInProgress() {
+	if s.nonMeleeCastInProgress() {
 		return reply(taxiErrPlayerBusy)
 	}
 	// No ERR_TAXINOVENDORNEARBY arm here: the enum value exists in
@@ -552,14 +550,17 @@ func (s *session) handleActivateTaxi(ctx context.Context, payload []byte, expres
 	// teardown — CombatStop, StopCastingCharm, StopCastingBindSight,
 	// ExitVehicle, TradeCancel — runs BEFORE the hop loop (:21596), so a
 	// failed flight (missing hop, no mount, broke) still leaves the player
-	// out of the vehicle and out of the trade. CombatStop is vacuous here
-	// (the busy gate above already rejected combat), and StopCastingBindSight
-	// has no Go call wired here yet; StopCastingCharm is motion state, not
-	// cast state, so the session helper releases the charm before the
-	// vehicle exit. ExitVehicle is a no-op when not mounted on a vehicle;
-	// TradeCancel(true) tears the trade down even though the client closes
-	// its window when the taxi map opens, since cheating tools can reopen it.
+	// out of combat, out of the vehicle and out of the trade. CombatStop
+	// is vacuous in effect here (the busy gate above already rejected
+	// combat) and is kept for the C++ order. StopCastingCharm is motion
+	// state, not cast state, so the session helper releases the charm
+	// before the vehicle exit. ExitVehicle is a no-op when not mounted on
+	// a vehicle; TradeCancel(true) tears the trade down even though the
+	// client closes its window when the taxi map opens, since cheating
+	// tools can reopen it.
+	s.combatStopWithPets(ctx, false)
 	s.stopCastingCharm(ctx)
+	s.stopCastingBindSight()
 	s.exitVehicle(ctx)
 	s.cancelTrade(true)
 	// ClearTaxiDestinations (:21589) rides the same teardown point: a failed
@@ -603,6 +604,17 @@ func (s *session) handleActivateTaxi(ctx context.Context, payload []byte, expres
 	if uint64(s.player.Money) < uint64(totalCost) {
 		return reply(taxiErrNotEnoughMoney)
 	}
+	// Player::ActivateTaxiPathTo (Player.cpp:21664-21678): the
+	// FLIGHT_PATHS_TAKEN credit runs before the instant-taxi branch, so an
+	// instant flight credits it too; with CONFIG_INSTANT_TAXI the full
+	// discounted cost is charged and the player teleports straight to the
+	// last node instead of flying, with no taxi reply on that arm.
+	s.updateAchievementCriteria(criteriaTypeFlightPathsTaken, 0, 1)
+	if s.server.Config.InstantTaxi {
+		s.instantTaxiFlight(ctx, nodes, totalCost)
+		s.debug("taxi flight activated", "account", s.accountName, "master", guid, "nodes", nodes, "cost", totalCost)
+		return true
+	}
 	// SendDoFlight (TaxiHandler.cpp:117-119) strips a faked death at flight
 	// start, after the ActivateTaxiPathTo money deduction.
 	s.removeFakeDeath()
@@ -617,11 +629,10 @@ func (s *session) handleActivateTaxi(ctx context.Context, payload []byte, expres
 	if !s.beginTaxiFlight(ctx, nodes, pathIDs, hopPrices, discount, faction, mount, 0, true) {
 		s.player.TaxiPath = previousTaxiPath
 		// Internal merge failure has no C++ twin (the gates above all
-		// passed): no flight started, so no OK reply and no
-		// FLIGHT_PATHS_TAKEN credit, matching the spell path below.
+		// passed): no flight started, so no OK reply, matching the spell
+		// path below.
 		return true
 	}
-	s.updateAchievementCriteria(criteriaTypeFlightPathsTaken, 0, 1)
 	s.debug("taxi flight activated", "account", s.accountName, "master", guid, "nodes", nodes, "cost", totalCost)
 	return reply(taxiErrOK)
 }
@@ -872,6 +883,27 @@ func (s *session) chargeTaxiLegAmount(ctx context.Context, cost uint32) {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
 	}
 	s.sendPlayerMoneyUpdate()
+}
+
+// instantTaxiFlight mirrors the CONFIG_INSTANT_TAXI arm of
+// Player::ActivateTaxiPathTo (Player.cpp:21669-21678): the destinations
+// clear, the full cost is charged with its GOLD_SPENT_FOR_TRAVELLING
+// credit (the chargeTaxiLegAmount leg), and the player teleports straight
+// to the last node with the current orientation. C++ returns false from
+// the activation after teleporting; the Go entry points treat a
+// teleported flight as handled and answer no taxi reply — C++ sends
+// none on this arm either.
+func (s *session) instantTaxiFlight(ctx context.Context, nodes []uint32, totalCost uint32) {
+	if s == nil || s.server == nil || s.server.Data == nil || len(nodes) == 0 {
+		return
+	}
+	lastNode, ok, err := s.server.Data.TaxiNode(nodes[len(nodes)-1])
+	if err != nil || !ok {
+		return
+	}
+	s.player.TaxiPath = ""
+	s.chargeTaxiLegAmount(ctx, totalCost)
+	s.teleportTo(uint32(lastNode.ContinentID), lastNode.X, lastNode.Y, lastNode.Z, s.player.Orientation)
 }
 
 // beginTaxiFlight starts (or resumes) a multi-hop taxi flight: the Go twin of
@@ -1613,10 +1645,19 @@ func (s *session) handleEffectSendTaxi(ctx context.Context, eff wotlk.SpellEffec
 		reply(taxiErrPlayerBusy)
 		return
 	}
+	// Player.cpp:21522: a possessed/mind-controlled player drops silently.
+	if s.player.UnitFlags&unitFlagRemoveClientControl != 0 {
+		return
+	}
 	// Player.cpp:21551 (spell case): strip the SPELL_AURA_MOUNTED auras —
 	// the aura remove leg runs the Unit::Dismount mirror (display/flag
 	// clear, SMSG_DISMOUNT, pet resummon), not just the display field.
 	s.removeAurasByType(spellAuraMounted)
+	// Player.cpp:21554-21555 (spell case): a disallowed form loses its
+	// shapeshift auras instead of answering ERR_TAXIPLAYERSHAPESHIFTED.
+	if s.isInDisallowedMountForm() {
+		s.removeAurasByType(spellAuraModShapeshift)
+	}
 	// Player.cpp:21556 (spell case): InterruptSpell(CURRENT_AUTOREPEAT_SPELL)
 	// runs unconditionally — auto-shot/auto-attack keeps running through a
 	// handler-path flight (the npc branch has no such arm), but a spell-path
@@ -1629,22 +1670,26 @@ func (s *session) handleEffectSendTaxi(ctx context.Context, eff wotlk.SpellEffec
 		reply(taxiErrNoSuchPath)
 		return
 	}
-	// Player.cpp:21580: the player leaves any vehicle before the flight
-	// starts (ExitVehicle in ActivateTaxiPathTo is unconditional on the
-	// npc==nullptr spell path too) — exitVehicle is a no-op when not
-	// mounted on a vehicle.
+	// Player.cpp:21580-21584: the pre-flight teardown — CombatStop,
+	// StopCastingCharm, StopCastingBindSight, ExitVehicle, TradeCancel —
+	// runs before the hop resolution. The player leaves any vehicle
+	// before the flight starts (ExitVehicle in ActivateTaxiPathTo is
+	// unconditional on the npc==nullptr spell path too) — exitVehicle is
+	// a no-op when not mounted on a vehicle.
+	s.combatStopWithPets(ctx, false)
+	s.stopCastingCharm(ctx)
+	s.stopCastingBindSight()
 	s.exitVehicle(ctx)
 	s.cancelTrade(true)
 	// ClearTaxiDestinations (:21589) rides the same teardown point, as in
 	// the handler path above; the success arm below rewrites TaxiPath.
 	s.player.TaxiPath = ""
-	// Player.cpp:21588: resolve the hop through GetTaxiPath. A missing
-	// sourcepath answers ERR_TAXIUNSPECIFIEDSERVERERROR (Player.cpp:21613);
-	// the mount-0 allowance is spell-case-only and checked implicitly by
-	// skipping the mount gate below.
+	// Player.cpp:21608-21613: resolve the hop through GetTaxiPath. A
+	// missing hop clears the destinations and returns false with NO
+	// reply — the UNSPECIFIED arm (:21637) fires only on mount==0 with
+	// spellid==0, and the spell case skips the mount gate below.
 	resolvedPath, _, hopFound, hopErr := s.server.Data.TaxiPathLinks(from, to)
 	if hopErr != nil || !hopFound || resolvedPath == 0 {
-		reply(taxiErrUnspecified)
 		return
 	}
 	// Player.cpp:21611: wide mount lookup for the spell case (npc == nil).
@@ -1656,15 +1701,21 @@ func (s *session) handleEffectSendTaxi(ctx context.Context, eff wotlk.SpellEffec
 	// Player.cpp:21645: the spell case records no flight-master faction (0).
 	// The single hop's raw price is charged at departure (the firstcost arm);
 	// the spell path never discounts (npc == nullptr, Player.cpp:21644).
+	// Player.cpp:21664-21678: FLIGHT_PATHS_TAKEN credits before the
+	// instant-taxi branch; with CONFIG_INSTANT_TAXI the full price is
+	// charged and the player teleports straight to the last node, with
+	// no taxi reply on that arm.
+	s.updateAchievementCriteria(criteriaTypeFlightPathsTaken, 0, 1)
+	if s.server.Config.InstantTaxi {
+		s.instantTaxiFlight(ctx, []uint32{from, to}, price)
+		return
+	}
 	previousTaxiPath := s.player.TaxiPath
 	s.player.TaxiPath = formatTaxiPath(0, []uint32{from, to})
 	if !s.beginTaxiFlight(ctx, []uint32{from, to}, []uint32{pathID}, []uint64{uint64(price)}, 1.0, 0, mount, 0, true) {
 		s.player.TaxiPath = previousTaxiPath
 		return
 	}
-	// FLIGHT_PATHS_TAKEN credits only once the flight actually started;
-	// a merge failure above grants nothing (the handler path matches).
-	s.updateAchievementCriteria(criteriaTypeFlightPathsTaken, 0, 1)
 	reply(taxiErrOK)
 }
 
@@ -1704,11 +1755,9 @@ func (s *session) startTaxiByPathID(ctx context.Context, pathID uint32) {
 	// loses its shapeshift auras instead of answering
 	// ERR_TAXIPLAYERSHAPESHIFTED, and the generic, channeled and
 	// autorepeat casts are interrupted (spellid == 0, so no cast matches
-	// the skip arms). Go tracks only the raw form id, so any active form
-	// takes the shapeshift-removal arm, the same approximation the packet
-	// handler's form gate uses.
+	// the skip arms).
 	s.removeAurasByType(spellAuraMounted)
-	if s.player.ShapeshiftForm != 0 {
+	if s.isInDisallowedMountForm() {
 		s.removeAurasByType(spellAuraModShapeshift)
 	}
 	s.interruptCurrentCast()
@@ -1719,13 +1768,16 @@ func (s *session) startTaxiByPathID(ctx context.Context, pathID uint32) {
 		s.taxiReply(taxiErrNoSuchPath)
 		return
 	}
-	// Player.cpp:21576-21589: the pre-flight teardown — CombatStop is
-	// vacuous here (the busy gate already rejected combat) and
-	// StopCastingBindSight has no Go call wired here yet; StopCastingCharm
-	// is motion state, not cast state, so the session helper releases the
-	// charm before the vehicle exit, matching the packet handler's reading
-	// of the same lines.
+	// Player.cpp:21576-21589: the pre-flight teardown — CombatStop,
+	// StopCastingCharm, StopCastingBindSight, ExitVehicle, TradeCancel —
+	// runs before the hop resolution. CombatStop is vacuous in effect
+	// here (the busy gate already rejected combat) and is kept for the
+	// C++ order; StopCastingCharm is motion state, not cast state, so
+	// the session helper releases the charm before the vehicle exit,
+	// matching the packet handler's reading of the same lines.
+	s.combatStopWithPets(ctx, false)
 	s.stopCastingCharm(ctx)
+	s.stopCastingBindSight()
 	s.exitVehicle(ctx)
 	s.cancelTrade(true)
 	s.player.TaxiPath = ""
@@ -1750,16 +1802,23 @@ func (s *session) startTaxiByPathID(ctx context.Context, pathID uint32) {
 		s.taxiReply(taxiErrNotEnoughMoney)
 		return
 	}
+	// Player.cpp:21664-21678: FLIGHT_PATHS_TAKEN credits before the
+	// instant-taxi branch; with CONFIG_INSTANT_TAXI the full hop price
+	// is charged and the player teleports straight to the last node,
+	// with no taxi reply on that arm.
+	s.updateAchievementCriteria(criteriaTypeFlightPathsTaken, 0, 1)
+	if s.server.Config.InstantTaxi {
+		s.instantTaxiFlight(ctx, []uint32{from, to}, uint32(hopPrice))
+		return
+	}
 	// Player.cpp:21683: SendDoFlight merges the hop into one flight and
-	// the first (only) leg is charged at departure. Go has no
-	// CONFIG_INSTANT_TAXI twin, so the instant-teleport arm is not modeled.
+	// the first (only) leg is charged at departure.
 	previousTaxiPath := s.player.TaxiPath
 	s.player.TaxiPath = formatTaxiPath(0, []uint32{from, to})
 	if !s.beginTaxiFlight(ctx, []uint32{from, to}, []uint32{resolvedPath}, []uint64{uint64(hopPrice)}, 1.0, 0, mount, 0, true) {
 		s.player.TaxiPath = previousTaxiPath
 		return
 	}
-	s.updateAchievementCriteria(criteriaTypeFlightPathsTaken, 0, 1)
 	s.taxiReply(taxiErrOK)
 }
 
