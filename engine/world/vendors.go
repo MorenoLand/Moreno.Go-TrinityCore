@@ -938,14 +938,17 @@ func (s *session) canStoreVendorItem(ctx context.Context, itemEntry, amount uint
 // canUseItemResult), the swap=false occupied slot (11506-11508), and
 // CanEquipUniqueItem (11529-11547).
 //
-// Not modeled: the not_loading in-game arms (stunned/charmed/combat weapon
-// change — Go has no unit-state model); the ScalingStatDistribution MaxLevel
-// arm (no SSD model); the CanUseItem dead arm (unreachable — the buy-path
-// interact gate requires a living player); the ItemLimitCategory sub-terms of
-// both checks (ItemLimitCategory.dbc absent from this server, like
-// guildPlayerSimilarItemCap); the socketed-gem arm of CanEquipUniqueItem (a
-// fresh vendor item has no enchantments); the quiver class arm and the
-// offhand-polearm arm (single-item rarities).
+// Not modeled: the not_loading in-game arms (stunned/combat/weapon-change/
+// non-melee-cast — the full port canEquipItem models them; charmed still
+// has no Go player model); the CanUseItem dead arm (unreachable — the
+// buy-path interact gate requires a living player); the socketed-gem arm of
+// CanEquipUniqueItem (a fresh vendor item has no enchantments); the quiver
+// class arm and the offhand arms (the full port canEquipItem applies them).
+// The ScalingStatDistribution MaxLevel arm and the ItemLimitCategory
+// sub-terms are modeled since strip 138 (ScalingStatDistributionMaxLevel,
+// tradeItemLimitCategory + hasItem/GemWithLimitCategoryEquipped) but this
+// vendor path still omits them — the full port canEquipItem is the
+// reference; rewiring the live buy path to it is follow-up, not this tick.
 func (s *session) canEquipVendorItem(ctx context.Context, itemEntry uint32, equipSlot uint8) uint8 {
 	return s.canEquipItemEntry(ctx, itemEntry, equipSlot, 0)
 }

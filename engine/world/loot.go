@@ -4902,10 +4902,13 @@ func (s *Server) startGroupQuestLootRoll(ctx context.Context, sourceGUID uint64,
 // canRollForItemInLFG mirrors Player::CanRollForItemInLFG (Player.cpp:11989-12061):
 // in LFG groups the NEED option is masked off for members who can't use the
 // item (class/race, required spell/skill, weapon proficiency, armor
-// progression). Non-LFG groups get no restriction. The inLfgDungeonMap gate
-// has no Go model (Go has no per-dungeon LFG map registry), so an IsLFG group
-// always applies the restriction; a missing item_template keeps needable,
-// matching Go's lootItemAllowedForPlayer keeps-visible delta.
+// progression). Non-LFG groups get no restriction, and neither do LFG groups
+// whose dungeon is not the looted object's map (the inLfgDungeonMap gate).
+// A missing item_template denies Need (C++ EQUIP_ERR_ITEM_NOT_FOUND, and
+// Group.cpp:1314/1383 masks Need off on any non-OK result). The dungeon-map
+// gate reads lfgInDungeonMap, which compares the player's map and difficulty
+// setting — the roll path's looted object sits on the player's map, so the
+// common case matches C++'s object-map comparison.
 func canRollForItemInLFG(ctx context.Context, m *session, grp *groupState, itemEntry uint32) bool {
 	if grp == nil || !grp.IsLFG {
 		return true
@@ -4913,9 +4916,12 @@ func canRollForItemInLFG(ctx context.Context, m *session, grp *groupState, itemE
 	if m == nil || m.player == nil {
 		return false
 	}
+	if !m.lfgInDungeonMap(grp) {
+		return true
+	}
 	data, err := m.loadItemQueryData(ctx, itemEntry)
 	if err != nil {
-		return true
+		return false
 	}
 	classMask, raceMask := uint32(0), uint32(0)
 	if m.player.Class > 0 {

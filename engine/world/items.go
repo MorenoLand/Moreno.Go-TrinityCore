@@ -177,39 +177,17 @@ func (s *session) grantMaxSkill(ctx context.Context, state *playerState, skillID
 	}
 }
 
-// canUseItemResult mirrors Player::CanUseItem(Item*) (Player.cpp:11859) in
-// InventoryResult form for the use-item path: the dead gate lives in
-// handleUseItem and the level gate in its template-gates block, so this
-// covers the remaining arms in C++ order — the Denveous-marker AX1 bypass
-// (Player.cpp:11871), the proto arms (Player.cpp:11932: faction flags2,
-// allowable class/race, Denveous-marker AX2 bypass, RequiredSkill/Rank,
-// RequiredSpell, HolidayId, the 483/55884 learning arm), the
-// GetSkill()-proficiency + heirloom-exception arm (Player.cpp:11984) and the
-// reputation arm (Player.cpp:12008). IsBindedNotWith is vacuous here: the
-// item row was read from this player's own character_inventory, so the owner
-// is necessarily the player. Eluna's OnCanUseItem (PlayerHooks.cpp:11981)
-// fires at the tail, after every gate — a non-OK handler return becomes the
-// result.
-func (s *session) canUseItemResult(ctx context.Context, itemEntry, itemClass, itemSubClass, itemTplFlags2 uint32, allowableClass, allowableRace int64, reqSkill, reqSkillRank, reqSpell, holidayID, quality, reqRepFaction, reqRepRank uint32, itemSpellIDs [5]int64) uint8 {
+// canUseItemProtoArms mirrors the middle arms of Player::CanUseItem
+// (ItemTemplate const*) (Player.cpp:11936-11980): faction flags2,
+// allowable class/race, the Denveous-marker AX2 bypass, RequiredSkill/Rank,
+// RequiredSpell, HolidayId, the 483/55884 learning arm. It is shared by
+// the proto overload (canUseItemProto) and the Item* core
+// (canUseItemResult), which runs it after the AX1 bypass. The GetSkill
+// proficiency and reputation arms are NOT here: they belong to the Item*
+// overload only (Player.cpp:11984-12008).
+func (s *session) canUseItemProtoArms(ctx context.Context, itemTplFlags2 uint32, allowableClass, allowableRace int64, reqSkill, reqSkillRank, reqSpell, holidayID uint32, itemSpellIDs [5]int64) uint8 {
 	if s == nil || s.player == nil {
 		return equipErrItemNotFound
-	}
-	// Item::GetSpell/GetSkill (Item.cpp:545-588) — class/subclass tables, the
-	// same rows as the canUseItemData path above.
-	weaponSkills := [...]uint32{44, 172, 45, 46, 54, 160, 229, 43, 55, 0, 136, 0, 0, 473, 0, 173, 176, 253, 226, 228, 356}
-	weaponSpells := [...]uint32{196, 197, 264, 266, 198, 199, 200, 201, 202, 0, 227, 0, 0, 0, 0, 1180, 2567, 3386, 5011, 5009, 0}
-	armorSkills := [...]uint32{0, 415, 414, 413, 293, 0, 433, 0, 0, 0, 0}
-	armorSpells := [...]uint32{0, 9078, 9077, 8737, 750, 0, 9116, 0, 0, 0, 0}
-	itemSkill, itemSpell := uint32(0), uint32(0)
-	switch itemClass {
-	case itemClassWeapon:
-		if itemSubClass < uint32(len(weaponSkills)) {
-			itemSkill, itemSpell = weaponSkills[itemSubClass], weaponSpells[itemSubClass]
-		}
-	case itemClassArmor:
-		if itemSubClass < uint32(len(armorSkills)) {
-			itemSkill, itemSpell = armorSkills[itemSubClass], armorSpells[itemSubClass]
-		}
 	}
 	hasSkill := func(skillID uint32) bool {
 		if skillID == 0 {
@@ -221,12 +199,6 @@ func (s *session) canUseItemResult(ctx context.Context, itemEntry, itemClass, it
 			}
 		}
 		return false
-	}
-	// Denveous's Marker AX1 (Player.cpp:11871-11880) — the equip spell or
-	// proficiency skill is known: max a zero skill out and accept outright.
-	if playerHasSpell(s.player, itemSpell) || hasSkill(itemSkill) {
-		s.grantMaxSkill(ctx, s.player, itemSkill)
-		return equipErrOk
 	}
 	team := playerTeam(s.player.Race)
 	if (itemTplFlags2&0x01 != 0 && team != teamHorde) || (itemTplFlags2&0x02 != 0 && team != teamAlliance) {
@@ -268,6 +240,68 @@ func (s *session) canUseItemResult(ctx context.Context, itemEntry, itemClass, it
 	if (itemSpellIDs[0] == 483 || itemSpellIDs[0] == 55884) && itemSpellIDs[1] > 0 && playerHasSpell(s.player, uint32(itemSpellIDs[1])) {
 		return equipErrNone
 	}
+	return equipErrOk
+}
+
+// canUseItemResult is the Item* core of Player::CanUseItem(Item*)
+// (Player.cpp:11859): the AX1 bypass, the proto arms via
+// canUseItemProtoArms, the Eluna hook at the proto tail, then the
+// GetSkill()-proficiency + heirloom-exception arm (Player.cpp:11984) and
+// the reputation arm (Player.cpp:12008). canUseItemForItem owns the dead
+// and level gates of the Item* overload and delegates here; canUseItemProto
+// is the proto overload (Player.cpp:11932) and stops after the hook — the
+// GetSkill/rep arms are Item*-only. For the use-item path the dead gate
+// lives in handleUseItem and the level gate in its template-gates block.
+// IsBindedNotWith is vacuous here: the item row was read from this
+// player's own character_inventory, so the owner is necessarily the player.
+func (s *session) canUseItemResult(ctx context.Context, itemEntry, itemClass, itemSubClass, itemTplFlags2 uint32, allowableClass, allowableRace int64, reqSkill, reqSkillRank, reqSpell, holidayID, quality, reqRepFaction, reqRepRank uint32, itemSpellIDs [5]int64) uint8 {
+	if s == nil || s.player == nil {
+		return equipErrItemNotFound
+	}
+	// Item::GetSpell/GetSkill (Item.cpp:545-588) — class/subclass tables, the
+	// same rows as the canUseItemData path above.
+	weaponSkills := [...]uint32{44, 172, 45, 46, 54, 160, 229, 43, 55, 0, 136, 0, 0, 473, 0, 173, 176, 253, 226, 228, 356}
+	weaponSpells := [...]uint32{196, 197, 264, 266, 198, 199, 200, 201, 202, 0, 227, 0, 0, 0, 0, 1180, 2567, 3386, 5011, 5009, 0}
+	armorSkills := [...]uint32{0, 415, 414, 413, 293, 0, 433, 0, 0, 0, 0}
+	armorSpells := [...]uint32{0, 9078, 9077, 8737, 750, 0, 9116, 0, 0, 0, 0}
+	itemSkill, itemSpell := uint32(0), uint32(0)
+	switch itemClass {
+	case itemClassWeapon:
+		if itemSubClass < uint32(len(weaponSkills)) {
+			itemSkill, itemSpell = weaponSkills[itemSubClass], weaponSpells[itemSubClass]
+		}
+	case itemClassArmor:
+		if itemSubClass < uint32(len(armorSkills)) {
+			itemSkill, itemSpell = armorSkills[itemSubClass], armorSpells[itemSubClass]
+		}
+	}
+	hasSkill := func(skillID uint32) bool {
+		if skillID == 0 {
+			return false
+		}
+		for _, skill := range s.player.Skills {
+			if uint32(skill.Skill) == skillID {
+				return true
+			}
+		}
+		return false
+	}
+	// Denveous's Marker AX1 (Player.cpp:11871-11880) — the equip spell or
+	// proficiency skill is known: max a zero skill out and accept outright.
+	if playerHasSpell(s.player, itemSpell) || hasSkill(itemSkill) {
+		s.grantMaxSkill(ctx, s.player, itemSkill)
+		return equipErrOk
+	}
+	if res := s.canUseItemProtoArms(ctx, itemTplFlags2, allowableClass, allowableRace, reqSkill, reqSkillRank, reqSpell, holidayID, itemSpellIDs); res != equipErrOk {
+		return res
+	}
+	// Player::CanUseItem (Player.cpp:11981): the Eluna hook fires at the
+	// proto tail — before the Item* overload's GetSkill/rep arms, which
+	// run after the proto call returns. A non-OK handler return becomes
+	// the result.
+	if result := s.fireCanUseItemHook(ctx, itemEntry); result != equipErrOk {
+		return result
+	}
 	if itemSkill != 0 {
 		allowEquip := false
 		if quality == 7 /* ITEM_QUALITY_HEIRLOOM */ && itemClass == itemClassArmor && !hasSkill(itemSkill) {
@@ -293,11 +327,6 @@ func (s *session) canUseItemResult(ctx context.Context, itemEntry, itemClass, it
 		if rank < reqRepRank {
 			return equipErrCantEquipReputation
 		}
-	}
-	// Player::CanUseItem (Player.cpp:11981): the Eluna hook fires at the end
-	// of the check chain, and a non-OK return becomes the result.
-	if result := s.fireCanUseItemHook(ctx, itemEntry); result != equipErrOk {
-		return result
 	}
 	return equipErrOk
 }
@@ -2362,6 +2391,10 @@ const (
 	equipErrCanOnlyDoWithEmptyBags            = 31
 	equipErrItemLocked                        = 36 // C++ EQUIP_ERR_ITEM_LOCKED (ItemDefines.h:62)
 	equipErrYouAreDead                        = 38
+	equipErrYouAreStunned                     = 37 // C++ EQUIP_ERR_YOU_ARE_STUNNED (ItemDefines.h:63): CanEquipItem not_loading arm.
+	equipErrCanEquipOnly1Quiver               = 33 // C++ EQUIP_ERR_CAN_EQUIP_ONLY1_QUIVER (ItemDefines.h:59): CanEquipItem quiver arm.
+	equipErrMustPurchaseThatBagSlot           = 34 // C++ EQUIP_ERR_MUST_PURCHASE_THAT_BAG_SLOT (ItemDefines.h:60): CanBankItem bank-bag slot arm.
+	equipErrCanEquipOnly1AmmoPouch            = 42 // C++ EQUIP_ERR_CAN_EQUIP_ONLY1_AMMOPOUCH (ItemDefines.h:68): CanEquipItem quiver arm.
 	equipErrCantDoRightNow                    = 39
 	equipErrStackableCantBeWrapped            = 43
 	equipErrEquippedCantBeWrapped             = 44
