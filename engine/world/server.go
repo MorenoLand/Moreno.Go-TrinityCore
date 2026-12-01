@@ -672,6 +672,10 @@ type session struct {
 	// before an invalid-instance player is ported to the nearest graveyard
 	// (Player::UpdateHomebindTime, Player.cpp:22106-22147).
 	homebindTimerMs uint32
+	// nextSave mirrors Player::m_nextSave (Player.h): the countdown to the
+	// next periodic SaveToDB, reset to CONFIG_INTERVAL_SAVE by every save
+	// (Player.cpp:19512) and randomized at login (Player.cpp:17840-17842).
+	nextSave time.Duration
 	// petRenameAllowed tracks UNIT_CAN_BE_RENAMED (UnitDefines.h:116) per pet
 	// GUID: set by SPELL_EFFECT_ALLOW_RENAME_PET (159,
 	// SpellEffects.cpp:5525) and consumed by the pet rename opcode gate
@@ -1919,6 +1923,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updatePlayerSobering(ctx, now)
 			s.updateInstanceResets(ctx, now)
 			s.updateHomebindTimers(ctx, diff)
+			s.updatePlayerAutosaves(ctx, diff)
 			s.sweepIdleConnections(now)
 			s.updateArenaBattles(now)
 			s.updateAVBattles(now)

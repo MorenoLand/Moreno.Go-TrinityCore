@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -413,6 +414,16 @@ func (s *session) withinInstanceEntryLimit(ctx context.Context, mapID, difficult
 		JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`, s.playerGUID, mapID, difficulty).Scan(&boundInstance)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingTable(err) {
 		return false
+	}
+	// Player::Update (Player.cpp:1318-1326) erases expired instance reset
+	// times every tick, so CheckInstanceCount never counts them; nothing
+	// else refreshes the map between entries expiring and the next
+	// admission check, so prune here before the size check.
+	now := time.Now().Unix()
+	for id, release := range s.instanceLockTimes {
+		if release < now {
+			delete(s.instanceLockTimes, id)
+		}
 	}
 	if len(s.instanceLockTimes) < s.server.Config.AccountInstancesPerHour {
 		return true

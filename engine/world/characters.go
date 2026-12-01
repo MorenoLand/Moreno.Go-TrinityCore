@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strconv"
 	"strings"
@@ -982,6 +983,10 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	s.loadRandomBGStatus(ctx, guid)
 	s.loadBattlegroundData(ctx, guid)
 	s.loadInstanceTimeRestrictions(ctx)
+	// Player::LoadFromDB (Player.cpp:17840-17842): the first autosave is
+	// randomized in [interval/2, interval*3/2] so a mass login after
+	// startup does not save every player at once.
+	s.nextSave = randomizedPlayerSaveInterval()
 	s.prepareLoginResurrection(ctx, &state)
 	mounts, err := s.loadMountState(ctx, guid)
 	if err != nil {
@@ -5172,6 +5177,56 @@ func (s *session) savePlayerPosition(ctx context.Context) error {
 	}
 	_, err = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET trans_x = ?, trans_y = ?, trans_z = ?, trans_o = ?, transguid = ? WHERE guid = ?", transX, transY, transZ, transO, transGUID&0xFFFFFFFF, s.player.GUID)
 	return err
+}
+
+// playerSaveInterval mirrors CONFIG_INTERVAL_SAVE (World.cpp:701):
+// PlayerSaveInterval, 15 minutes by default. The Go config carries no
+// PlayerSaveInterval twin yet, so the C++ default is used.
+const playerSaveInterval = 15 * time.Minute
+
+// randomizedPlayerSaveInterval mirrors LoadFromDB (Player.cpp:17840-17842):
+// the first autosave lands in [interval/2, interval*3/2].
+func randomizedPlayerSaveInterval() time.Duration {
+	half := playerSaveInterval / 2
+	return half + time.Duration(rand.IntN(int(playerSaveInterval)+1))
+}
+
+// updatePlayerAutosaves runs the Player::Update autosave arm
+// (Player.cpp:1258-1267): each loaded player's nextSave counts down by the
+// tick diff and SaveToDB fires at zero.
+func (s *Server) updatePlayerAutosaves(ctx context.Context, diff time.Duration) {
+	if s == nil {
+		return
+	}
+	s.sessionsMu.RLock()
+	due := make([]*session, 0, len(s.sessions))
+	for sess := range s.sessions {
+		if sess != nil && sess.playerLoaded && sess.player != nil {
+			due = append(due, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range due {
+		sess.updateAutosaveTimer(ctx, diff)
+	}
+}
+
+func (s *session) updateAutosaveTimer(ctx context.Context, diff time.Duration) {
+	if s == nil || s.player == nil {
+		return
+	}
+	if s.nextSave <= 0 {
+		s.nextSave = playerSaveInterval
+	}
+	if diff >= s.nextSave {
+		// m_nextSave reset in SaveToDB call (Player.cpp:1262, :19512):
+		// the countdown resets even when the save itself defers (far
+		// teleport pending) or fails.
+		s.nextSave = playerSaveInterval
+		_ = s.savePlayerState(ctx, 1, false)
+		return
+	}
+	s.nextSave -= diff
 }
 
 func (s *session) savePlayerState(ctx context.Context, online uint32, logout bool) error {
