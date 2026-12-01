@@ -1393,6 +1393,15 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		s.durabilityLossAll(ctx, lossRate, false)
 		_ = s.write(uint16(protocol.OpcodeSMSG_DURABILITY_DAMAGE_DEATH), []byte{}, true)
 	}
+	if !spiritOfRedemption {
+		// Player::KillPlayer (Player.cpp:4798) ends with
+		// UpdateObjectVisibility() — the non-forced mark, drained by the
+		// next updateActiveCreatures pass, plus the self re-scan
+		// (UpdateVisibilityForPlayer): the ghost leaves living observers'
+		// visibility sets and the dead player sees the spirit-healer world.
+		s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
+		s.refreshNearbyObjects(ctx)
+	}
 	s.debug("player killed", "account", s.accountName, "guid", s.playerGUID)
 }
 
@@ -1505,6 +1514,11 @@ func (s *session) completeSpiritOfRedemptionDeath(ctx context.Context) {
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET death_expire_time = ? WHERE guid = ?", s.deathExpireTime, s.playerGUID)
 	}
+	// Player::KillPlayer (Player.cpp:4798) ends with UpdateObjectVisibility(),
+	// deferred to the real death here — the non-forced mark, drained by the
+	// next updateActiveCreatures pass, plus the self re-scan.
+	s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
+	s.refreshNearbyObjects(ctx)
 	s.debug("player killed (spirit of redemption expired)", "account", s.accountName, "guid", s.playerGUID)
 }
 
@@ -2938,6 +2952,11 @@ func (s *session) resurrectPlayerWithBones(ctx context.Context, restorePercent f
 	}
 	s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_LAND_WALK))
 	s.sendForcedMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_UNROOT))
+	// Player::ResurrectPlayer (Player.cpp:4729) ends with
+	// UpdateObjectVisibility() — the non-forced mark, drained by the
+	// next updateActiveCreatures pass; the self re-scan below is only
+	// the UpdateVisibilityForPlayer half.
+	s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
 	s.refreshNearbyObjects(ctx)
 }
 

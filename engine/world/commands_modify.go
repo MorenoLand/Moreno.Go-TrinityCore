@@ -563,7 +563,7 @@ func (s *session) handleModifyDrunk(ctx context.Context, args []string) bool {
 	// SetDrunkValue twin (spells.go) also fires the
 	// SMSG_CROSSED_INEBRIATION_THRESHOLD packet to self + the 100yd
 	// visibility set on a drunken-state-band change (itemID 0 here).
-	target.setPlayerDrunkValue(0, drunklevel)
+	target.setPlayerDrunkValue(ctx, 0, drunklevel)
 	return true
 }
 

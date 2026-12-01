@@ -4277,6 +4277,39 @@ func (s *session) despawnFullyLootedChestOrGoober(goState *dynamicGameObjectStat
 	respawnDelay = int64(srv.dynamicModeRespawnDelay(ctx, spawnTypeGameObject, goState.Map, goState.InstanceID, lowGUID, goState.X, goState.Y, goState.Z, uint32(respawnDelay)))
 	time.AfterFunc(time.Duration(respawnDelay)*time.Second, func() {
 		srv.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, goState.GUID, false)
+		// GameObject::Update (GameObject.cpp:821): a fully-looted
+		// chest/goober re-readies (GO_READY) with UpdateObjectVisibility()
+		// — the unhide above restores the row, the create broadcast below
+		// is the visibility leg, so standing observers see it return
+		// without waiting for their next stream refresh. Skipped when the
+		// GO was deleted meanwhile (no live state to re-create).
+		if srv.gameObjectState(goState.Map, goState.InstanceID, goState.GUID) == nil {
+			return
+		}
+		spawn := gameObjectSpawn{
+			GUID:           goState.LowGUID,
+			Entry:          goState.Entry,
+			Map:            goState.Map,
+			X:              goState.X,
+			Y:              goState.Y,
+			Z:              goState.Z,
+			Orientation:    goState.Orientation,
+			RotationX:      dynLocalRotation(goState)[0],
+			RotationY:      dynLocalRotation(goState)[1],
+			RotationZ:      dynLocalRotation(goState)[2],
+			RotationW:      dynLocalRotation(goState)[3],
+			State:          goState.State,
+			Type:           goState.Type,
+			DisplayID:      goState.DisplayID,
+			Size:           goState.Size,
+			PhaseMask:      goState.PhaseMask,
+			ParentRotation: [4]float32{0, 0, 0, 1},
+		}
+		updates := protocol.NewUpdateData()
+		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+			srv.broadcastGameObjectCreateToVisibleSet(packet.Opcode, packet.Payload.Bytes(), goState)
+		}
 	})
 }
 

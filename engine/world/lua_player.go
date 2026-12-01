@@ -836,6 +836,11 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.persistExtraFlags()
 		s.sendPlayerUpdate()
 		s.refreshNearbyObjects(ctx)
+		// Player::SetGameMaster (Player.cpp:2496) ends with
+		// UpdateObjectVisibility() — the non-forced mark, drained by the
+		// next updateActiveCreatures pass; the self re-scan above is only
+		// the UpdateVisibilityForPlayer half.
+		s.server.updateUnitVisibility(ctx, state.Map, state.InstanceID, s.playerGUID, state.X, state.Y, false)
 		return []any{}, nil
 	}
 	// SetGMVisible is Player::SetGMVisible (Player.cpp:2504-2523) via
@@ -863,6 +868,11 @@ func (s *session) luaPlayer() *scripting.Object {
 			state.PlayerFlags |= playerFlagGM
 			s.applyAuraWithDuration(gmVisualAura, 0)
 			s.gmVisibilityDetect = s.security
+			// Player::SetGMVisible(false) calls SetGameMaster(true)
+			// (Player.cpp:2504-2523), whose tail is UpdateObjectVisibility()
+			// (:2496) — the non-forced mark, drained by the next
+			// updateActiveCreatures pass.
+			s.server.updateUnitVisibility(ctx, state.Map, state.InstanceID, s.playerGUID, state.X, state.Y, false)
 		}
 		s.updateWorldReadyGM()
 		s.persistExtraFlags()

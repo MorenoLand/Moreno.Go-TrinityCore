@@ -55561,7 +55561,7 @@ func (s *session) handleEffectInebriate(ctx context.Context, spell wotlk.Spell, 
 		if currentDrunk+drunkMod > 100 {
 			// Cap branch: SetDrunkValue(100), and the vomit roll only fires
 			// here, when the cap is reached from below (SpellEffects.cpp:4153).
-			targetSess.setPlayerDrunkValue(castItemEntry, 100)
+			targetSess.setPlayerDrunkValue(ctx, castItemEntry, 100)
 			if rand.Float64() < 0.25 { // rand_chance() < 25.0f
 				// C++: player->CastSpell(player, 67468, false) (Drunken Vomit).
 				// Go has no player-driven full-cast pipeline for
@@ -55571,7 +55571,7 @@ func (s *session) handleEffectInebriate(ctx context.Context, spell wotlk.Spell, 
 				targetSess.castSpellDirect(ctx, 67468, targetSess.playerGUID)
 			}
 		} else {
-			targetSess.setPlayerDrunkValue(castItemEntry, uint8(currentDrunk+drunkMod))
+			targetSess.setPlayerDrunkValue(ctx, castItemEntry, uint8(currentDrunk+drunkMod))
 		}
 	}
 }
@@ -55580,11 +55580,12 @@ func (s *session) handleEffectInebriate(ctx context.Context, spell wotlk.Spell, 
 // drunken value lives in PLAYER_BYTES_3 (sendPlayerUpdate broadcasts it) and
 // crossing a drunken-state threshold emits SMSG_CROSSED_INEBRIATION_THRESHOLD
 // (MiscPackets.h:254: Guid + Threshold + ItemID) to the visibility set,
-// self included. Documented no-bridge: the INVISIBILITY_DRUNK detect flag
-// (Go's stealth model tracks no invisibility-detect flags) and
-// UpdateObjectVisibility (no object-visibility manager); the drunk sobering
-// timer reset rides the existing decay arm (player_state.go:2591).
-func (s *session) setPlayerDrunkValue(itemID uint32, newDrunk uint8) {
+// self included. The SetDrunkValue tail (Player.cpp:1018,
+// UpdateObjectVisibility) rides the non-forced visibility mark below; the
+// INVISIBILITY_DRUNK detect flag stays unmodeled (Go's stealth model tracks
+// no invisibility-detect flags), so there is no self re-stream. The drunk
+// sobering timer reset rides the existing decay arm (player_state.go:2591).
+func (s *session) setPlayerDrunkValue(ctx context.Context, itemID uint32, newDrunk uint8) {
 	if s == nil || s.server == nil || s.player == nil {
 		return
 	}
@@ -55595,6 +55596,10 @@ func (s *session) setPlayerDrunkValue(itemID uint32, newDrunk uint8) {
 	newState := drunkenStateByValue(uint16(newDrunk))
 	s.player.DrunkenState = uint16(newDrunk)
 	s.sendPlayerUpdate()
+	// Player::SetDrunkValue (Player.cpp:1018) ends with
+	// UpdateObjectVisibility(), unconditional like C++ — the non-forced
+	// mark, drained by the next updateActiveCreatures pass.
+	s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
 	if newState == oldState {
 		return
 	}
