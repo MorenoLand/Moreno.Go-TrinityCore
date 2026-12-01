@@ -462,6 +462,10 @@ func (s *session) handleAutoBankItem(ctx context.Context, payload []byte) bool {
 		// C++ BankHandler.cpp:62-136 plain-returns every arm — drop, conn open.
 		return true
 	}
+	// BankHandler.cpp:90-92 (HandleAutoBankItemOpcode): RemoveItem,
+	// then an explicit ItemRemovedQuestCheck, then BankItem — banking
+	// a quest item drops the stored DELIVER count (and can flip the
+	// quest back to INCOMPLETE).
 	s.adjustQuestItemCount(ctx, uint32(itemEntry), uint32(itemCount), false)
 	if srcBagKey == 0 && srcSlot < equipSlotEnd {
 		s.syncEquipmentCache(ctx)

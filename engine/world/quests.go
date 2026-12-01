@@ -26,6 +26,7 @@ const (
 	QuestTypeRaid                   uint32 = 62
 	QuestTypeRaid10                 uint32 = 88
 	QuestTypeRaid25                 uint32 = 89
+	questFlagRaid                   uint32 = 0x40 // QUEST_FLAGS_RAID (QuestDef.h:138): can be completed while in raid
 	RaidDifficulty25ManMask         uint8  = 1
 	questDialogNone                        = 0
 	questDialogUnavailable                 = 1
@@ -44,8 +45,14 @@ const (
 // which the dialog icon degrades to its low-level variant.
 const questLowLevelHideDiff = 4
 
-func QuestAllowedInRaid(questType uint32, difficulty uint8, raidGroup, ignoreRaid bool) bool {
+func QuestAllowedInRaid(questType, flags uint32, difficulty uint8, raidGroup, ignoreRaid bool) bool {
 	if !raidGroup || ignoreRaid {
+		return true
+	}
+	// Quest::IsAllowedInRaid (QuestDef.cpp:340-346) rides IsRaidQuest
+	// (QuestDef.cpp:320-338): the QuestType arms below, plus any quest
+	// carrying QUEST_FLAGS_RAID.
+	if flags&questFlagRaid != 0 {
 		return true
 	}
 	switch questType {
@@ -174,7 +181,7 @@ func (s *session) adjustQuestItemCountForState(ctx context.Context, state *playe
 				break
 			}
 		}
-		if !changed && !(added && matched) {
+		if !changed && !matched {
 			continue
 		}
 		if added && notify && s.questObjectivesComplete(ctx, entry.QuestID, entry) {
@@ -193,6 +200,13 @@ func (s *session) adjustQuestItemCountForState(ctx context.Context, state *playe
 			entry.State = questCompleteStateFlag(questStatusIncomplete)
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_queststatus SET status = ? WHERE guid = ? AND quest = ?", questStatusIncomplete, state.GUID, entry.QuestID)
 			if notify {
+				// Player::IncompleteQuest (Player.cpp:15320-15329) runs
+				// through SetQuestStatus (update=true): SendQuestUpdate
+				// re-evaluates spell_area auras for the quest and the
+				// status-change hook fires — the inline flip restores
+				// only the slot flag and the status row.
+				s.sendQuestUpdate(ctx, entry.QuestID)
+				s.triggerPlayerEvent(ctx, scripting.PlayerEventQuestStatusChange, s.luaPlayer(), entry.QuestID)
 				s.sendPlayerQuestLogUpdate(slot)
 			}
 		}

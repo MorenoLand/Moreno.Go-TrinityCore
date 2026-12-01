@@ -1479,7 +1479,7 @@ func (s *Server) DestroyWGBuilding(entry uint32) bool {
 						}
 						if sess := s.findSessionByGUID(guid); sess != nil {
 							sess.completeAchievement(WGAchievementTowerDestroy)
-							sess.creditQuestKills(context.Background(), WGQuestCreditTowersDestroyed, 0)
+							sess.creditQuestMonsterCredit(context.Background(), WGQuestCreditTowersDestroyed, 0)
 						}
 					}
 

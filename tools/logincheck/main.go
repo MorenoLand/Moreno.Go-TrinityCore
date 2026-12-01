@@ -1989,7 +1989,7 @@ func checkQuestRaidConfig() error {
 	if !cfg.QuestIgnoreRaid {
 		return fmt.Errorf("Quests.IgnoreRaid environment mapping was not applied")
 	}
-	if !world.QuestAllowedInRaid(world.QuestTypeRaid, 0, true, false) || world.QuestAllowedInRaid(world.QuestTypeRaid10, world.RaidDifficulty25ManMask, true, false) || !world.QuestAllowedInRaid(world.QuestTypeRaid25, world.RaidDifficulty25ManMask, true, false) || world.QuestAllowedInRaid(0, 0, true, false) || !world.QuestAllowedInRaid(0, 0, true, true) {
+	if !world.QuestAllowedInRaid(world.QuestTypeRaid, 0, 0, true, false) || world.QuestAllowedInRaid(world.QuestTypeRaid10, 0, world.RaidDifficulty25ManMask, true, false) || !world.QuestAllowedInRaid(world.QuestTypeRaid25, 0, world.RaidDifficulty25ManMask, true, false) || world.QuestAllowedInRaid(0, 0, 0, true, false) || !world.QuestAllowedInRaid(0, 0, 0, true, true) {
 		return fmt.Errorf("source raid quest type/difficulty rules differ")
 	}
 	return nil

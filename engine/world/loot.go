@@ -1222,7 +1222,7 @@ func (s *session) hasQuestForItem(ctx context.Context, itemID uint32) bool {
 		var reqCounts [6]int64
 		var dropIDs [4]int64
 		var dropQty [4]int64
-		var questType int64
+		var questType, questFlags int64
 		if err := wdb.QueryRowContext(ctx, `SELECT
 				COALESCE(RequiredItemId1, 0), COALESCE(RequiredItemId2, 0), COALESCE(RequiredItemId3, 0),
 				COALESCE(RequiredItemId4, 0), COALESCE(RequiredItemId5, 0), COALESCE(RequiredItemId6, 0),
@@ -1230,18 +1230,18 @@ func (s *session) hasQuestForItem(ctx context.Context, itemID uint32) bool {
 				COALESCE(RequiredItemCount4, 0), COALESCE(RequiredItemCount5, 0), COALESCE(RequiredItemCount6, 0),
 				COALESCE(ItemDrop1, 0), COALESCE(ItemDrop2, 0), COALESCE(ItemDrop3, 0), COALESCE(ItemDrop4, 0),
 				COALESCE(ItemDropQuantity1, 0), COALESCE(ItemDropQuantity2, 0), COALESCE(ItemDropQuantity3, 0), COALESCE(ItemDropQuantity4, 0),
-				COALESCE(Type, 0)
+				COALESCE(Type, 0), COALESCE(Flags, 0)
 			FROM quest_template WHERE ID = ?`, entry.QuestID).Scan(
 			&reqIDs[0], &reqIDs[1], &reqIDs[2], &reqIDs[3], &reqIDs[4], &reqIDs[5],
 			&reqCounts[0], &reqCounts[1], &reqCounts[2], &reqCounts[3], &reqCounts[4], &reqCounts[5],
 			&dropIDs[0], &dropIDs[1], &dropIDs[2], &dropIDs[3],
 			&dropQty[0], &dropQty[1], &dropQty[2], &dropQty[3],
-			&questType); err != nil {
+			&questType, &questFlags); err != nil {
 			continue
 		}
 		// Player.cpp:16966-16969: a raid-group member hides quests that
 		// aren't allowed in raids — unless in a battleground.
-		if _, _, _, inBG := battlegroundTypeForMap(s.player.Map); !inBG && !s.questAllowedInRaid(uint32(questType)) {
+		if _, _, _, inBG := battlegroundTypeForMap(s.player.Map); !inBG && !s.questAllowedInRaid(uint32(questType), uint32(questFlags)) {
 			continue
 		}
 		for j := 0; j < 6; j++ {
@@ -1312,7 +1312,7 @@ func (s *session) hasQuestForItemEx(ctx context.Context, itemID uint32, excludeQ
 		var reqCounts [6]int64
 		var dropIDs [4]int64
 		var dropQty [4]int64
-		var questType int64
+		var questType, questFlags int64
 		if err := wdb.QueryRowContext(ctx, `SELECT
 				COALESCE(RequiredItemId1, 0), COALESCE(RequiredItemId2, 0), COALESCE(RequiredItemId3, 0),
 				COALESCE(RequiredItemId4, 0), COALESCE(RequiredItemId5, 0), COALESCE(RequiredItemId6, 0),
@@ -1320,18 +1320,18 @@ func (s *session) hasQuestForItemEx(ctx context.Context, itemID uint32, excludeQ
 				COALESCE(RequiredItemCount4, 0), COALESCE(RequiredItemCount5, 0), COALESCE(RequiredItemCount6, 0),
 				COALESCE(ItemDrop1, 0), COALESCE(ItemDrop2, 0), COALESCE(ItemDrop3, 0), COALESCE(ItemDrop4, 0),
 				COALESCE(ItemDropQuantity1, 0), COALESCE(ItemDropQuantity2, 0), COALESCE(ItemDropQuantity3, 0), COALESCE(ItemDropQuantity4, 0),
-				COALESCE(Type, 0)
+				COALESCE(Type, 0), COALESCE(Flags, 0)
 			FROM quest_template WHERE ID = ?`, entry.QuestID).Scan(
 			&reqIDs[0], &reqIDs[1], &reqIDs[2], &reqIDs[3], &reqIDs[4], &reqIDs[5],
 			&reqCounts[0], &reqCounts[1], &reqCounts[2], &reqCounts[3], &reqCounts[4], &reqCounts[5],
 			&dropIDs[0], &dropIDs[1], &dropIDs[2], &dropIDs[3],
 			&dropQty[0], &dropQty[1], &dropQty[2], &dropQty[3],
-			&questType); err != nil {
+			&questType, &questFlags); err != nil {
 			continue
 		}
 		// Player.cpp:16966-16969: a raid-group member hides quests that
 		// aren't allowed in raids — unless in a battleground.
-		if _, _, _, inBG := battlegroundTypeForMap(s.player.Map); !inBG && !s.questAllowedInRaid(uint32(questType)) {
+		if _, _, _, inBG := battlegroundTypeForMap(s.player.Map); !inBG && !s.questAllowedInRaid(uint32(questType), uint32(questFlags)) {
 			continue
 		}
 		for j := 0; j < 6; j++ {

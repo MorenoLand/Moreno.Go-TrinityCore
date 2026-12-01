@@ -3421,8 +3421,8 @@ func (s *session) creditPlayerKillQuest(ctx context.Context) {
 		if entry.QuestID == 0 || entry.State != 0 {
 			continue
 		}
-		var required, zone, questType int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT RequiredPlayerKills, ZoneOrSort, QuestType FROM quest_template WHERE ID = ?", entry.QuestID).Scan(&required, &zone, &questType); err != nil || required <= 0 || zone != int64(s.player.Zone) || int64(entry.PlayerCount) >= required || !s.questAllowedInRaid(uint32(questType)) {
+		var required, zone, questType, questFlags int64
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT RequiredPlayerKills, ZoneOrSort, QuestType, COALESCE(Flags, 0) FROM quest_template WHERE ID = ?", entry.QuestID).Scan(&required, &zone, &questType, &questFlags); err != nil || required <= 0 || zone != int64(s.player.Zone) || int64(entry.PlayerCount) >= required || !s.questAllowedInRaid(uint32(questType), uint32(questFlags)) {
 			continue
 		}
 		entry.PlayerCount++
@@ -3447,7 +3447,7 @@ func (s *session) creditPlayerKillQuest(ctx context.Context) {
 	}
 }
 
-func (s *session) questAllowedInRaid(questType uint32) bool {
+func (s *session) questAllowedInRaid(questType, flags uint32) bool {
 	if s == nil || s.player == nil || s.server == nil {
 		return true
 	}
@@ -3457,7 +3457,7 @@ func (s *session) questAllowedInRaid(questType uint32) bool {
 			groupRaid = group.IsRaid
 		}
 	}
-	return QuestAllowedInRaid(questType, s.player.RaidDifficulty, groupRaid, s.server.Config.QuestIgnoreRaid)
+	return QuestAllowedInRaid(questType, flags, s.player.RaidDifficulty, groupRaid, s.server.Config.QuestIgnoreRaid)
 }
 
 // grantCreatureKillQuestCredit runs the KillRewarder kill-credit leg
@@ -3520,10 +3520,8 @@ func (s *session) grantCreatureKillQuestCredit(ctx context.Context, creatureEntr
 }
 
 // creditQuestKills runs Player::KilledMonster (Player.cpp:16624): the
-// KillCredit1/2 template fan-out, then the per-quest credit loop shared
-// with the gameobject-activate arm. Each fanned-out entry runs the full
-// Player::KilledMonsterCredit (Player.cpp:16637): the timed achievement
-// starts FIRST, then the per-entry kill criteria, then the quest loop.
+// KillCredit1/2 template fan-out, each fanned-out entry running the full
+// Player::KilledMonsterCredit (Player.cpp:16637) in turn.
 func (s *session) creditQuestKills(ctx context.Context, creatureEntry uint32, victimGUID uint64) {
 	if s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return
@@ -3537,17 +3535,30 @@ func (s *session) creditQuestKills(ctx context.Context, creatureEntry uint32, vi
 			entries = append(entries, uint32(credit))
 		}
 	}
+	for _, entry := range entries {
+		s.creditQuestMonsterCredit(ctx, entry, victimGUID)
+	}
+}
+
+// creditQuestMonsterCredit runs Player::KilledMonsterCredit
+// (Player.cpp:16636) for one entry: the timed achievement starts FIRST,
+// then the KILL_CREATURE criterion, then the quest loop. It carries no
+// KillCredit template fan-out — that belongs to KilledMonster
+// (Player.cpp:16624) via creditQuestKills — so the spell-effect, Lua and
+// smart-script direct-credit callers land exactly one entry's credit.
+func (s *session) creditQuestMonsterCredit(ctx context.Context, entry uint32, victimGUID uint64) {
+	if s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return
+	}
 	// The killed creature's motion rides the kill criteria so
 	// DATA_TYPE_SCRIPT gates can read the target's AI GetData slots
 	// (boss-file achievement OnCheck: boss_auriaya.cpp,
 	// boss_sjonnir.cpp, boss_king_dred.cpp); nil when the victim is
 	// not a live creature motion (DB-side credit callers pass 0).
 	victim := s.findCreatureMotion(victimGUID)
-	for _, entry := range entries {
-		s.startTimedAchievement(timedTypeCreature, entry)
-		s.updateAchievementCriteriaWithCreatureTarget(criteriaTypeKillCreature, entry, 1, victim)
-	}
-	s.creditQuestObjectiveEntries(ctx, entries, victimGUID, false)
+	s.startTimedAchievement(timedTypeCreature, entry)
+	s.updateAchievementCriteriaWithCreatureTarget(criteriaTypeKillCreature, entry, 1, victim)
+	s.creditQuestObjectiveEntries(ctx, []uint32{entry}, victimGUID, false)
 }
 
 // creditQuestGOActivation runs Player::KillCreditGO (Player.cpp:16757): the
@@ -3580,13 +3591,19 @@ func (s *session) creditQuestObjectiveEntries(ctx context.Context, entries []uin
 		if entry.QuestID == 0 {
 			continue
 		}
+		// Player::KilledMonsterCredit (Player.cpp:16655) and KillCreditGO
+		// (Player.cpp:16757) credit INCOMPLETE quests only; a failed or
+		// completed quest's counters never advance.
+		if entry.State != 0 {
+			continue
+		}
 		var reqIDs, reqCounts [4]int64
-		var questType int64
-		err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT RequiredNpcOrGo1, RequiredNpcOrGo2, RequiredNpcOrGo3, RequiredNpcOrGo4, RequiredNpcOrGoCount1, RequiredNpcOrGoCount2, RequiredNpcOrGoCount3, RequiredNpcOrGoCount4, QuestType FROM quest_template WHERE ID = ?", entry.QuestID).Scan(&reqIDs[0], &reqIDs[1], &reqIDs[2], &reqIDs[3], &reqCounts[0], &reqCounts[1], &reqCounts[2], &reqCounts[3], &questType)
+		var questType, questFlags int64
+		err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT RequiredNpcOrGo1, RequiredNpcOrGo2, RequiredNpcOrGo3, RequiredNpcOrGo4, RequiredNpcOrGoCount1, RequiredNpcOrGoCount2, RequiredNpcOrGoCount3, RequiredNpcOrGoCount4, QuestType, COALESCE(Flags, 0) FROM quest_template WHERE ID = ?", entry.QuestID).Scan(&reqIDs[0], &reqIDs[1], &reqIDs[2], &reqIDs[3], &reqCounts[0], &reqCounts[1], &reqCounts[2], &reqCounts[3], &questType, &questFlags)
 		if err != nil {
 			continue
 		}
-		if !goActivate && !s.questAllowedInRaid(uint32(questType)) {
+		if !goActivate && !s.questAllowedInRaid(uint32(questType), uint32(questFlags)) {
 			continue
 		}
 		progressed := false
@@ -3750,13 +3767,12 @@ func (s *session) resolveKillCreditTarget(targetGUID uint64) *session {
 
 // grantKillCreditMonster runs Player::KilledMonsterCredit (Player.cpp:16636):
 // the timed achievement and the KILL_CREATURE criterion run before the quest
-// loop; the quest loop itself rides creditQuestKills (the real_entry-via-
-// creature-GUID arm is vacuous here — C++ passes the player target as
-// pRewardSource, so creature_guid is empty and real_entry == entry).
+// loop for the single entry — no KillCredit template fan-out (that is
+// KilledMonster's, Player.cpp:16624). The real_entry-via-creature-GUID arm
+// is vacuous here — C++ passes the player target as pRewardSource, so
+// creature_guid is empty and real_entry == entry.
 func (m *session) grantKillCreditMonster(ctx context.Context, entry uint32, targetGUID uint64) {
-	// The timed achievement and the KILL_CREATURE criterion ride
-	// creditQuestKills (the KilledMonsterCredit arms).
-	m.creditQuestKills(ctx, entry, targetGUID)
+	m.creditQuestMonsterCredit(ctx, entry, targetGUID)
 }
 
 // handleEffectKillCreditGroup processes SPELL_EFFECT_KILL_CREDIT group variant (134).
