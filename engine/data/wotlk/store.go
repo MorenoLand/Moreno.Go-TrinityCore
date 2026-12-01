@@ -37,6 +37,10 @@ type Store struct {
 	liquidAuraSpells map[uint32]struct{}
 	liquidAuraErr    error
 
+	arenaEnchantOnce     sync.Once
+	arenaAllowedEnchants map[uint32]struct{}
+	arenaEnchantErr      error
+
 	talentPosOnce sync.Once
 	talentPos     map[uint32]uint32
 	talentPosErr  error
@@ -434,6 +438,81 @@ func (s *Store) IsLiquidAuraSpell(spellID uint32) (bool, error) {
 		return false, s.liquidAuraErr
 	}
 	_, ok := s.liquidAuraSpells[spellID]
+	return ok, nil
+}
+
+// IsArenaAllowedEnchantment mirrors SpellMgr::IsArenaAllowedEnchancment
+// (SpellMgr::LoadEnchantCustomAttr, SpellMgr.cpp:2041-2077): an enchantment is
+// arena-allowed when some spell carries SPELL_ATTR2_PRESERVE_ENCHANT_IN_ARENA
+// (0x2000, Spell.dbc field 5 = AttributesEx) and SPELL_ATTR0_NOT_SHAPESHIFT
+// (0x10000, Spell.dbc field 4 = Attributes) and has a
+// SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY (54) effect whose MiscValue
+// (Spell.dbc field 110+index) is the enchantment id — the poisons and DK
+// rune enchants RemoveArenaEnchantments (Player.cpp:13833) spares. The
+// candidate is validated against the enchantment store like C++'s
+// LookupEntry null arm. The set is built once, mirroring IsLiquidAuraSpell.
+func (s *Store) IsArenaAllowedEnchantment(enchID uint32) (bool, error) {
+	if s == nil || enchID == 0 {
+		return false, nil
+	}
+	s.arenaEnchantOnce.Do(func() {
+		file, err := s.File("Spell")
+		if err != nil {
+			s.arenaEnchantErr = err
+			return
+		}
+		s.arenaAllowedEnchants = make(map[uint32]struct{})
+		for index := 0; index < file.Records(); index++ {
+			record, recordErr := file.Record(index)
+			if recordErr != nil {
+				s.arenaEnchantErr = recordErr
+				return
+			}
+			attrs, err := record.Uint32(4)
+			if err != nil {
+				s.arenaEnchantErr = err
+				return
+			}
+			attrsEx, err := record.Uint32(5)
+			if err != nil {
+				s.arenaEnchantErr = err
+				return
+			}
+			if attrs&0x10000 == 0 || attrsEx&0x2000 == 0 {
+				continue
+			}
+			for i := 0; i < 3; i++ {
+				effect, err := record.Uint32(71 + i)
+				if err != nil {
+					s.arenaEnchantErr = err
+					return
+				}
+				if effect != 54 {
+					continue
+				}
+				misc, err := record.Int32(110 + i)
+				if err != nil {
+					s.arenaEnchantErr = err
+					return
+				}
+				if misc <= 0 {
+					continue
+				}
+				if _, found, err := s.SpellItemEnchantment(uint32(misc)); err != nil {
+					s.arenaEnchantErr = err
+					return
+				} else if !found {
+					continue
+				}
+				s.arenaAllowedEnchants[uint32(misc)] = struct{}{}
+				break
+			}
+		}
+	})
+	if s.arenaEnchantErr != nil {
+		return false, s.arenaEnchantErr
+	}
+	_, ok := s.arenaAllowedEnchants[enchID]
 	return ok, nil
 }
 

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 )
 
@@ -644,6 +645,319 @@ func (s *session) tickItemDurations(ctx context.Context, elapsed int64) {
 		_ = s.sendInventoryItems(ctx)
 		s.sendPlayerUpdate()
 	}
+}
+
+// applyEnchantEquipSpellSlot mirrors the ITEM_ENCHANTMENT_TYPE_EQUIP_SPELL arm
+// of Player::ApplyEnchantment (Player.cpp:13953-14000) for a single
+// enchantment slot: an EQUIP_SPELL effect casts its EffectArg as a triggered
+// aura with the item as cast item, or sheds exactly those auras via
+// RemoveAurasDueToItemSpell. It is the slot-scoped form of
+// applyEnchantEquipSpells (items.go:3672), which covers all 12 slots at equip
+// time; the arena strip (RemoveArenaEnchantments, Player.cpp:13833) and the
+// skill-enchantment flip (UpdateSkillEnchantments, Player.cpp:14273) both
+// touch one slot and must not shed or cast the other slots' equip spells. The
+// ConditionID/MinLevel/RequiredSkill gates, the prismatic-socket skill gate
+// (Player.cpp:13935-13944) and the broken-item gate (Player.cpp:13946) mirror
+// the C++ ApplyEnchantment pre-arms; Go skips ConditionID-carrying enchants
+// outright like the existing stat arm (no EnchantmentFitsRequirements
+// evaluator). Random-suffix items carry the AllocationPct*SuffixFactor/10000
+// basepoints on every effect (Player.cpp:13962-13978). The skill gate reads
+// the CURRENT skill value, so callers flipping on a skill change must run the
+// remove arm before lowering the value and the apply arm after raising it,
+// exactly like Player::SetSkill (Player.cpp:6130-6140).
+func (s *session) applyEnchantEquipSpellSlot(ctx context.Context, dbItemGUID int64, itemEntry uint32, slot int, apply bool) {
+	if s == nil || s.player == nil || dbItemGUID == 0 || itemEntry == 0 || slot < 0 || slot >= 12 {
+		return
+	}
+	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil ||
+		s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.Data == nil {
+		return
+	}
+	var enchantments string
+	var randomPropertyID, durability int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(enchantments, ''), COALESCE(randomPropertyId, 0), COALESCE(durability, 0) FROM item_instance WHERE guid = ? LIMIT 1`,
+		dbItemGUID).Scan(&enchantments, &randomPropertyID, &durability); err != nil {
+		return
+	}
+	var itemLevel, quality, invType, maxDurability, randomSuffix int64
+	var sockColors [3]int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx,
+		`SELECT ItemLevel, Quality, InventoryType, MaxDurability, RandomSuffix, SocketColor_1, SocketColor_2, SocketColor_3 FROM item_template WHERE entry = ? LIMIT 1`,
+		itemEntry).Scan(&itemLevel, &quality, &invType, &maxDurability, &randomSuffix,
+		&sockColors[0], &sockColors[1], &sockColors[2]); err != nil {
+		return
+	}
+	if maxDurability > 0 && durability == 0 {
+		return
+	}
+	fields := strings.Fields(enchantments)
+	idx := slot * 3
+	if idx >= len(fields) {
+		return
+	}
+	enchantID, err := strconv.ParseUint(fields[idx], 10, 32)
+	if err != nil || enchantID == 0 {
+		return
+	}
+	enchant, found, err := s.server.Data.SpellItemEnchantment(uint32(enchantID))
+	if err != nil || !found {
+		return
+	}
+	if enchant.ConditionID != 0 || uint32(s.player.Level) < enchant.MinLevel ||
+		(enchant.RequiredSkillID > 0 &&
+			s.playerSkillTotalValue(enchant.RequiredSkillID) < int32(enchant.RequiredSkillRank)) {
+		return
+	}
+	var prismatic wotlk.SpellItemEnchantmentEntry
+	prismaticFound := false
+	if len(fields) > 18 {
+		if prismaticID, err := strconv.ParseUint(fields[18], 10, 32); err == nil && prismaticID != 0 {
+			prismatic, prismaticFound, _ = s.server.Data.SpellItemEnchantment(uint32(prismaticID))
+		}
+	}
+	if slot >= 2 && slot <= 4 && sockColors[slot-2] == 0 {
+		if !prismaticFound || (prismatic.RequiredSkillID > 0 &&
+			s.playerSkillTotalValue(prismatic.RequiredSkillID) < int32(prismatic.RequiredSkillRank)) {
+			return
+		}
+	}
+	suffixBasePoints := int32(0)
+	if randomPropertyID < 0 {
+		if suffix, found, err := s.server.Data.ItemRandomSuffix(uint32(-randomPropertyID)); err == nil && found {
+			if factor := ResolveItemSuffixFactor(s.server.Data, uint32(itemLevel), uint32(quality), uint32(invType), uint32(randomSuffix)); factor != 0 {
+				for k, ench := range suffix.Enchantment {
+					if ench == uint32(enchantID) {
+						suffixBasePoints = int32(suffix.AllocationPct[k] * factor / 10000)
+						break
+					}
+				}
+			}
+		}
+	}
+	for i, effect := range enchant.Effects {
+		if effect != itemEnchantmentTypeEquipSpell || enchant.EffectArg[i] == 0 {
+			continue
+		}
+		spellID := enchant.EffectArg[i]
+		if _, found, err := s.server.Data.Spell(spellID); err != nil || !found {
+			continue
+		}
+		if apply {
+			var basePoints map[int]int32
+			if suffixBasePoints != 0 {
+				basePoints = map[int]int32{0: suffixBasePoints, 1: suffixBasePoints, 2: suffixBasePoints}
+			}
+			s.castSpellDirectWithOverrides(ctx, spellID, s.playerGUID, false, basePoints, uint64(dbItemGUID), nil, 0)
+		} else {
+			s.removeAurasDueToItemSpell(spellID, uint64(dbItemGUID))
+		}
+	}
+}
+
+// removeArenaEnchantments mirrors Player::RemoveArenaEnchantments
+// (Player.cpp:13833-13878) for one slot: equipped items lose the slot's
+// enchantment unless it is arena-allowed (poisons and DK runes,
+// SpellMgr::IsArenaAllowedEnchancment), and so do the items carried in the
+// backpack and bags. The equipped leg runs ApplyEnchantment(item, slot, false,
+// false) — the stat mods re-derive from the column and the EQUIP_SPELL auras
+// shed slot-scoped — then ClearEnchantment zeroes the whole triple. The
+// equipped leg only touches entries with a tracked duration: C++ iterates the
+// m_enchantDuration list, and a 0-duration temp enchant is never listed
+// (AddEnchantmentDuration, Player.cpp:13879-13899). The inventory legs strip
+// on the enchantment id alone. Bank, buyback and keyring items are untouched,
+// matching C++'s inventory+bags-only loops.
+func (s *session) removeArenaEnchantments(ctx context.Context, slot uint32) {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.Data == nil {
+		return
+	}
+	if slot >= 12 {
+		return
+	}
+	db := s.server.CharactersStore.DB
+	rows, err := db.QueryContext(ctx, `SELECT ci.item, ci.bag, ci.slot, ii.itemEntry, COALESCE(ii.enchantments, '')
+		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
+		WHERE ci.guid = ? AND COALESCE(ii.enchantments, '') <> ''`, s.playerGUID)
+	if err != nil {
+		return
+	}
+	type arenaItem struct {
+		guid, bag, slot, entry int64
+		raw                    string
+	}
+	items := make([]arenaItem, 0)
+	for rows.Next() {
+		var item arenaItem
+		if rows.Scan(&item.guid, &item.bag, &item.slot, &item.entry, &item.raw) == nil && item.guid != 0 {
+			items = append(items, item)
+		}
+	}
+	rows.Close()
+	// C++ iterates the inventory bags only (Player.cpp:13871-13877) — a bag
+	// GUID here is an inventory-bag container (bag 0, slots 19..22), not a
+	// bank bag (slots 67..73), so bank-bag contents keep their enchantments.
+	inventoryBags := make(map[int64]bool)
+	if bagRows, err := db.QueryContext(ctx, `SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= 19 AND slot < 23`, s.playerGUID); err == nil {
+		for bagRows.Next() {
+			var bagGUID int64
+			if bagRows.Scan(&bagGUID) == nil && bagGUID != 0 {
+				inventoryBags[bagGUID] = true
+			}
+		}
+		bagRows.Close()
+	}
+	base := int(slot * 3)
+	equippedChanged, changed := false, false
+	for _, item := range items {
+		fields := strings.Fields(item.raw)
+		if base+2 >= len(fields) {
+			continue
+		}
+		enchantID, err := strconv.ParseUint(fields[base], 10, 32)
+		if err != nil || enchantID == 0 {
+			continue
+		}
+		allowed, err := s.server.Data.IsArenaAllowedEnchantment(uint32(enchantID))
+		if err != nil || allowed {
+			continue
+		}
+		equipped := item.bag == 0 && uint8(item.slot) < equipSlotEnd
+		inInventory := (item.bag == 0 && uint8(item.slot) >= bagSlotStart && uint8(item.slot) <= bagSlotEnd) || inventoryBags[item.bag]
+		if equipped {
+			duration, _ := strconv.ParseUint(fields[base+1], 10, 32)
+			if duration == 0 {
+				continue
+			}
+			s.applyEnchantEquipSpellSlot(ctx, item.guid, uint32(item.entry), int(slot), false)
+			equippedChanged = true
+		} else if !inInventory {
+			continue
+		}
+		fields[base], fields[base+1], fields[base+2] = "0", "0", "0"
+		parts := make([]string, 36)
+		for i := 0; i < 36; i++ {
+			if i < len(fields) {
+				parts[i] = fields[i]
+			} else {
+				parts[i] = "0"
+			}
+		}
+		_, _ = db.ExecContext(ctx, `UPDATE item_instance SET enchantments = ? WHERE guid = ?`, strings.Join(parts, " "), item.guid)
+		changed = true
+	}
+	if equippedChanged {
+		s.syncEquipmentCache(ctx)
+	}
+	if changed {
+		_ = s.sendInventoryItems(ctx)
+	}
+	if equippedChanged {
+		s.sendPlayerUpdate()
+	}
+}
+
+// updateSkillEnchantments mirrors Player::UpdateSkillEnchantments
+// (Player.cpp:14273-14316): when a skill's pure value crosses an equipped
+// enchantment's RequiredSkillRank, the enchantment flips — apply on crossing
+// up, remove on crossing down — for the enchantment's own skill and, for gems
+// in prismatic sockets, for the prismatic enchantment's skill. The
+// EQUIP_SPELL leg flips slot-scoped through applyEnchantEquipSpellSlot; the
+// stat/resistance legs re-derive from the column, so the caller re-runs
+// syncEquipmentCache after the value is final when this returns true. The
+// skill gate inside the slot helper reads the CURRENT skill value, so callers
+// run the remove arm before lowering the value and the apply arm after
+// raising it, exactly like Player::SetSkill (Player.cpp:6130-6140). Only
+// equipped items flip — ApplyEnchantment returns early for anything unequipped
+// (Player.cpp:13912). A slot flipped by both the gem arm and the prismatic arm
+// flips once (both arms agree on direction; the C++ double-ApplyEnchantment
+// would double-apply stat mods). The C++ `if (!Enchant) return;` early abort
+// on a missing enchantment entry is not mirrored: Go continues past it, since
+// a bogus id in the column cannot arise from any DBC-backed write.
+func (s *session) updateSkillEnchantments(ctx context.Context, skillID uint16, currValue, newValue uint16) bool {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.Data == nil {
+		return false
+	}
+	if currValue == newValue {
+		return false
+	}
+	db := s.server.CharactersStore.DB
+	rows, err := db.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, COALESCE(ii.enchantments, ''),
+		COALESCE(it.SocketColor_1, 0), COALESCE(it.SocketColor_2, 0), COALESCE(it.SocketColor_3, 0)
+		FROM character_inventory AS ci
+		JOIN item_instance AS ii ON ii.guid = ci.item
+		LEFT JOIN item_template AS it ON it.entry = ii.itemEntry
+		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot < ? AND COALESCE(ii.enchantments, '') <> ''`,
+		s.playerGUID, equipSlotEnd)
+	if err != nil {
+		return false
+	}
+	type equippedItem struct {
+		guid, entry int64
+		raw         string
+		sockColors  [3]int64
+	}
+	items := make([]equippedItem, 0)
+	for rows.Next() {
+		var item equippedItem
+		if rows.Scan(&item.guid, &item.entry, &item.raw, &item.sockColors[0], &item.sockColors[1], &item.sockColors[2]) == nil && item.guid != 0 {
+			items = append(items, item)
+		}
+	}
+	rows.Close()
+	crossed := func(rank uint16) (bool, bool) {
+		if currValue < rank && newValue >= rank {
+			return true, true
+		}
+		if newValue < rank && currValue >= rank {
+			return true, false
+		}
+		return false, false
+	}
+	flipped := false
+	for _, item := range items {
+		fields := strings.Fields(item.raw)
+		var prismatic wotlk.SpellItemEnchantmentEntry
+		prismaticFound := false
+		if len(fields) > 18 {
+			if prismaticID, err := strconv.ParseUint(fields[18], 10, 32); err == nil && prismaticID != 0 {
+				prismatic, prismaticFound, _ = s.server.Data.SpellItemEnchantment(uint32(prismaticID))
+			}
+		}
+		flippedSlots := make(map[int]bool)
+		for slot := 0; slot < 12; slot++ {
+			idx := slot * 3
+			if idx >= len(fields) {
+				continue
+			}
+			enchantID, err := strconv.ParseUint(fields[idx], 10, 32)
+			if err != nil || enchantID == 0 {
+				continue
+			}
+			enchant, found, err := s.server.Data.SpellItemEnchantment(uint32(enchantID))
+			if err != nil || !found {
+				continue
+			}
+			apply, flip := false, false
+			if uint32(enchant.RequiredSkillID) == uint32(skillID) {
+				if hit, dir := crossed(uint16(enchant.RequiredSkillRank)); hit {
+					flip, apply = true, dir
+				}
+			}
+			if !flip && slot >= 2 && slot <= 4 && item.sockColors[slot-2] == 0 && prismaticFound &&
+				uint32(prismatic.RequiredSkillID) == uint32(skillID) {
+				if hit, dir := crossed(uint16(prismatic.RequiredSkillRank)); hit {
+					flip, apply = true, dir
+				}
+			}
+			if !flip || flippedSlots[slot] {
+				continue
+			}
+			flippedSlots[slot] = true
+			flipped = true
+			s.applyEnchantEquipSpellSlot(ctx, item.guid, uint32(item.entry), slot, apply)
+		}
+	}
+	return flipped
 }
 
 // updateEnchantTimes mirrors Player::UpdateEnchantTime as driven by

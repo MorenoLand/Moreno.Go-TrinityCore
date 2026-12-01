@@ -472,15 +472,21 @@ func (s *session) handleUnlearnSkill(ctx context.Context, payload []byte) bool {
 	// known the whole path is a silent no-op — no spell unlearning, no DB
 	// delete.
 	known := false
+	var currValue uint16
 	for _, sk := range s.player.Skills {
 		if uint32(sk.Skill) == skillID {
 			known = true
+			currValue = sk.Value
 			break
 		}
 	}
 	if !known {
 		return true
 	}
+
+	// Player::SetSkill remove arm (Player.cpp:6147): enchantments needing
+	// this skill flip before the skill is cleared (new value 0).
+	crossed := s.updateSkillEnchantments(ctx, uint16(skillID), currValue, 0)
 
 	newSkills := make([]playerSkill, 0, len(s.player.Skills))
 	for _, sk := range s.player.Skills {
@@ -493,6 +499,9 @@ func (s *session) handleUnlearnSkill(ctx context.Context, payload []byte) bool {
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_skills WHERE guid = ? AND skill = ?", s.playerGUID, skillID)
 	}
+	if crossed {
+		s.syncEquipmentCache(ctx)
+	}
 
 	// Player::SetSkill remove arm (Player.cpp:6144-6164): unlearn the
 	// first-rank spell of every SkillLineAbility row for the skill via
@@ -500,8 +509,8 @@ func (s *session) handleUnlearnSkill(ctx context.Context, payload []byte) bool {
 	// spells-requiring-spell, SpellLearnSkill, and spell_learn_spell
 	// legs, with the RemoveSpell defaults (disabled=false,
 	// learn_low_rank=true; the prev arm is vacuous for first-rank
-	// spells). The UpdateSkillEnchantments leg has no
-	// skill-enchantment model. One visited map spans the loop: a
+	// spells). The UpdateSkillEnchantments leg already ran above, before
+	// the skill was cleared. One visited map spans the loop: a
 	// spell already dropped by an earlier row's cascade is a no-op
 	// on re-entry, as in C++'s re-search guard.
 	if s.server != nil && s.server.Data != nil {

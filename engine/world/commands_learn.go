@@ -401,6 +401,16 @@ func (s *session) setSkillFull(ctx context.Context, skillID, step, value, max ui
 		return
 	}
 	if step == 0 && value == 0 && max == 0 {
+		// Player::SetSkill remove arm (Player.cpp:6147): enchantments needing
+		// this skill flip before the skill is cleared (new value 0).
+		currValue, known := uint16(0), false
+		for _, sk := range s.player.Skills {
+			if sk.Skill == skillID {
+				currValue, known = sk.Value, true
+				break
+			}
+		}
+		crossed := known && s.updateSkillEnchantments(ctx, skillID, currValue, 0)
 		newSkills := make([]playerSkill, 0, len(s.player.Skills))
 		for _, sk := range s.player.Skills {
 			if sk.Skill != skillID {
@@ -411,16 +421,32 @@ func (s *session) setSkillFull(ctx context.Context, skillID, step, value, max ui
 		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_skills WHERE guid = ? AND skill = ?", s.playerGUID, skillID)
 		}
+		if crossed {
+			s.syncEquipmentCache(ctx)
+		}
 		s.sendPlayerUpdate()
 		return
 	}
 	for i := range s.player.Skills {
 		if s.player.Skills[i].Skill == skillID {
+			oldValue := s.player.Skills[i].Value
+			crossed := false
+			// Player::SetSkill (Player.cpp:6130-6140): a skill going down
+			// flips enchantments before the new value lands, up after.
+			if value < oldValue {
+				crossed = s.updateSkillEnchantments(ctx, skillID, oldValue, value)
+			}
 			s.player.Skills[i].Step = step
 			s.player.Skills[i].Value = value
 			s.player.Skills[i].Max = max
 			if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_skills SET value = ?, max = ? WHERE guid = ? AND skill = ?", value, max, s.playerGUID, skillID)
+			}
+			if value > oldValue {
+				crossed = s.updateSkillEnchantments(ctx, skillID, oldValue, value)
+			}
+			if crossed {
+				s.syncEquipmentCache(ctx)
 			}
 			s.sendPlayerUpdate()
 			s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))
@@ -433,6 +459,11 @@ func (s *session) setSkillFull(ctx context.Context, skillID, step, value, max ui
 	s.reapplySkillBonusAuras(uint32(skillID))
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, ?, ?)", s.playerGUID, skillID, value, max)
+	}
+	// Player::SetSkill add arm (Player.cpp:6183): a new skill flips
+	// enchantments from curr 0 to the new value, after the value lands.
+	if s.updateSkillEnchantments(ctx, skillID, 0, value) {
+		s.syncEquipmentCache(ctx)
 	}
 	s.sendPlayerUpdate()
 	s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))
@@ -973,9 +1004,11 @@ func (s *session) handleLearnAllRecipes(ctx context.Context, args []string) bool
 	// current max, 0 when the skill is unknown), then
 	// SetSkill(id, GetSkillStep(id), maxLevel, maxLevel).
 	var maxLevel uint16
+	var oldValue uint16
 	for _, sk := range target.player.Skills {
 		if sk.Skill == uint16(skillID) {
 			maxLevel = sk.Max
+			oldValue = sk.Value
 			break
 		}
 	}
@@ -996,6 +1029,11 @@ func (s *session) handleLearnAllRecipes(ctx context.Context, args []string) bool
 	}
 	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, ?, ?)", target.playerGUID, skillID, maxLevel, maxLevel)
+	}
+	// The SetSkill arm (Player.cpp:6114) flips enchantments whose
+	// RequiredSkillRank the new max reaches, after the value lands.
+	if target.updateSkillEnchantments(ctx, uint16(skillID), oldValue, maxLevel) {
+		target.syncEquipmentCache(ctx)
 	}
 	// LANG_COMMAND_LEARN_ALL_RECIPES inlined from TDB enUS.
 	s.sendSysMessage(fmt.Sprintf("You have learned all %s recipes.", skillName))

@@ -537,6 +537,11 @@ func (s *Server) addPlayerToArena(sess *session, arenaTeam uint8, arena *arenaBa
 	// immediately re-flag from the surviving aura).
 	sess.removeAurasByType(spellAuraMounted)
 
+	// Battleground::AddPlayer (Battleground.cpp:1008): entering the arena
+	// strips temporary enchantments that are not arena-allowed (poisons and
+	// DK runes survive). Slot 1 is TEMP_ENCHANTMENT_SLOT (ItemDefines.h:147).
+	sess.removeArenaEnchantments(context.Background(), 1)
+
 	// Assign team flag aura
 	// Alliance player on Gold gets 32724, Horde on Gold gets 35774
 	// Alliance on Green gets 32725, Horde on Green gets 35775

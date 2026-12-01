@@ -39,8 +39,9 @@ import (
 //     (UpdateWeaponsSkillsToMaxSkillsForLevel / SetSkill, Player.cpp:
 //     6087-6228) with SkillLine.dbc profession/riding gates and the Lua
 //     SetSkill apply legs (persist, rewarded spells, achievement criteria,
-//     bonus-aura reapply on add). Deltas: the UpdateSkillEnchantments
-//     legs and the defense UpdateDefenseBonusesMod leg have no Go model.
+//     bonus-aura reapply on add). Deltas: the defense UpdateDefenseBonusesMod
+//     leg has no Go model (UpdateSkillEnchantments runs through
+//     updateSkillEnchantments via setSkillFull).
 //   - `movegens` is wired: the selected unit's live generator from Go's
 //     single-active-generator model (creatureMovementType for creatures,
 //     the taxi path for players) instead of C++'s MotionMaster stack
@@ -2220,9 +2221,9 @@ func (s *session) handleCmdSave2(ctx context.Context) bool {
 // Player::SetSkill no-op does not suppress the handler's message).
 // The apply leg follows the Lua SetSkill bridge (lua_player.go): persist,
 // learn rewarded spells, reach/learn achievement criteria, and the
-// bonus-aura reapply on the add arm only. Documented fidelity gaps (not
-// stubs): the UpdateSkillEnchantments legs have no Go model, and the
-// LANG_SET_SKILL wording is a plain-English recall.
+// bonus-aura reapply on the add arm only. The UpdateSkillEnchantments leg
+// runs through updateSkillEnchantments on the target. Documented fidelity
+// gap (not a stub): the LANG_SET_SKILL wording is a plain-English recall.
 func (s *session) handleCmdSetSkill(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandSetSkill) {
 		return false
@@ -2303,15 +2304,25 @@ func (s *session) handleCmdSetSkill(ctx context.Context, args []string) bool {
 		return false
 	}
 	applied := true
+	crossed := false
 	if index >= 0 {
 		step := uint16(1)
 		if targetHasSkill {
 			step = target.player.Skills[index].Step
 		}
+		oldValue := target.player.Skills[index].Value
+		// Player::SetSkill (Player.cpp:6130-6140): a skill going down
+		// flips enchantments before the new value lands, up after.
+		if uint16(level) < oldValue {
+			crossed = target.updateSkillEnchantments(ctx, uint16(skillID), oldValue, uint16(level))
+		}
 		target.player.Skills[index].Step = step
 		target.player.Skills[index].Value = uint16(level)
 		target.player.Skills[index].Max = max
 		misc2PersistSkill(ctx, target, target.player.Skills[index])
+		if uint16(level) > oldValue {
+			crossed = target.updateSkillEnchantments(ctx, uint16(skillID), oldValue, uint16(level))
+		}
 	} else if len(target.player.Skills) >= playerMaxSkills {
 		// C++ Player::SetSkill finds no free slot and no-ops, but the
 		// handler still prints LANG_SET_SKILL unconditionally
@@ -2322,6 +2333,12 @@ func (s *session) handleCmdSetSkill(ctx context.Context, args []string) bool {
 		target.player.Skills = append(target.player.Skills, playerSkill{Skill: uint16(skillID), Step: 1, Value: uint16(level), Max: max})
 		misc2PersistSkill(ctx, target, target.player.Skills[len(target.player.Skills)-1])
 		target.reapplySkillBonusAuras(skillID)
+		// Player::SetSkill add arm (Player.cpp:6183): a new skill flips
+		// enchantments from curr 0 to the new value, after the value lands.
+		crossed = target.updateSkillEnchantments(ctx, uint16(skillID), 0, uint16(level))
+	}
+	if crossed {
+		target.syncEquipmentCache(ctx)
 	}
 	if applied {
 		target.learnSkillRewardedSpells(ctx, skillID, uint32(level))

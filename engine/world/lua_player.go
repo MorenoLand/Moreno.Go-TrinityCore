@@ -2678,12 +2678,19 @@ func (s *session) luaPlayer() *scripting.Object {
 		if known.Max == 0 || known.Value == 0 || known.Value >= known.Max {
 			return
 		}
+		oldVal := known.Value
 		if newVal := uint32(known.Value) + step; newVal > uint32(known.Max) {
 			known.Value = known.Max
 		} else {
 			known.Value = uint16(newVal)
 		}
 		persistPlayerSkill(ctx, *known)
+		// Player::UpdateSkill (Player.cpp:5770): a gain flips enchantments
+		// whose RequiredSkillRank the new value reaches, after the value
+		// lands (up-only — UpdateSkill never lowers a value).
+		if s.updateSkillEnchantments(ctx, known.Skill, oldVal, known.Value) {
+			s.syncEquipmentCache(ctx)
+		}
 		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(known.Skill), s.baseSkillValue(uint32(known.Skill)))
 	}
 	// GetPureSkillValue is Player::GetPureSkillValue (Player.cpp:6300):
@@ -2770,7 +2777,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	// SkillLineAbility cascade); a nonzero currVal on an unknown skill
 	// adds it when a SkillLine row exists and a slot is free, re-applying
 	// live skill bonuses the way the C++ add arm does. The
-	// UpdateSkillEnchantments leg has no Go model.
+	// UpdateSkillEnchantments leg runs through updateSkillEnchantments
+	// (Player.cpp:14273), down before the value lands and up after.
 	methods["SetSkill"] = func(ctx context.Context, args []any) ([]any, error) {
 		skillArg := func(index int) (uint16, error) {
 			value, err := luaUint32Arg(args, index)
@@ -2803,10 +2811,16 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		if index := findPlayerSkill(uint32(id)); index >= 0 {
 			if currVal == 0 {
+				// Player::SetSkill remove arm (Player.cpp:6147):
+				// enchantments needing this skill flip before it is cleared.
+				crossed := s.updateSkillEnchantments(ctx, id, state.Skills[index].Value, 0)
 				state.Skills = append(state.Skills[:index], state.Skills[index+1:]...)
 				delete(s.skillTempBonus, uint32(id))
 				delete(s.skillTalentBonus, uint32(id))
 				removePlayerSkillRow(ctx, uint32(id))
+				if crossed {
+					s.syncEquipmentCache(ctx)
+				}
 				if s.server != nil && s.server.Data != nil {
 					if abilities, ok, aerr := s.server.Data.SkillLineAbilitiesForSkill(uint32(id)); aerr == nil && ok {
 						visited := make(map[uint32]bool)
@@ -2817,10 +2831,23 @@ func (s *session) luaPlayer() *scripting.Object {
 				}
 				return []any{}, nil
 			}
+			oldVal := state.Skills[index].Value
+			crossed := false
+			// Player::SetSkill (Player.cpp:6130-6140): a skill going down
+			// flips enchantments before the new value lands, up after.
+			if currVal < oldVal {
+				crossed = s.updateSkillEnchantments(ctx, id, oldVal, currVal)
+			}
 			state.Skills[index].Step = step
 			state.Skills[index].Value = currVal
 			state.Skills[index].Max = maxVal
 			persistPlayerSkill(ctx, state.Skills[index])
+			if currVal > oldVal {
+				crossed = s.updateSkillEnchantments(ctx, id, oldVal, currVal)
+			}
+			if crossed {
+				s.syncEquipmentCache(ctx)
+			}
 			s.learnSkillRewardedSpells(ctx, uint32(id), uint32(currVal))
 			s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(id), s.baseSkillValue(uint32(id)))
 			s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(id), uint32(maxVal))
@@ -2840,6 +2867,11 @@ func (s *session) luaPlayer() *scripting.Object {
 		state.Skills = append(state.Skills, playerSkill{Skill: id, Step: step, Value: currVal, Max: maxVal})
 		persistPlayerSkill(ctx, state.Skills[len(state.Skills)-1])
 		s.reapplySkillBonusAuras(uint32(id))
+		// Player::SetSkill add arm (Player.cpp:6183): a new skill flips
+		// enchantments from curr 0 to the new value, after the value lands.
+		if s.updateSkillEnchantments(ctx, id, 0, currVal) {
+			s.syncEquipmentCache(ctx)
+		}
 		s.learnSkillRewardedSpells(ctx, uint32(id), uint32(currVal))
 		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(id), s.baseSkillValue(uint32(id)))
 		s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(id), uint32(maxVal))
@@ -2849,7 +2881,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	// and an unknown skill is a no-op, matching Player::HasSkill's
 	// presence gate. The advance itself
 	// is Player::UpdateSkill (Player.cpp:5743), capped at the max; the
-	// enchantment leg is unmodeled.
+	// enchantment leg runs through updateSkillEnchantments
+	// (Player.cpp:5770) when the gain crosses a RequiredSkillRank.
 	methods["AdvanceSkill"] = func(ctx context.Context, args []any) ([]any, error) {
 		skill, err := luaUint32Arg(args, 0)
 		if err != nil {

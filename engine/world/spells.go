@@ -973,9 +973,10 @@ func skillGainChance(skillValue, grayLevel, greenLevel, yellowLevel uint32) int3
 // achievement criterion to the new value. A gain crossing a bonusSkillLevels
 // threshold learns the rewarded spells (Player.cpp:5928-5935); the loop lives
 // in UpdateSkillPro, so it runs for every caller (craft, gather, fishing),
-// not just crafts. Missing, zero, or maxed skills and missed rolls return
-// false; Go's Skills slice holds only live skills, so the C++ SKILL_DELETED
-// gate is vacuous. UpdateSkillEnchantments has no Go model (documented delta).
+// not just crafts. A gain crossing an equipped enchantment's RequiredSkillRank
+// flips the enchantment through updateSkillEnchantments (Player.cpp:5939).
+// Missing, zero, or maxed skills and missed rolls return false; Go's Skills
+// slice holds only live skills, so the C++ SKILL_DELETED gate is vacuous.
 func (s *session) updateSkillPro(ctx context.Context, skillID uint32, chance int32, step uint32) bool {
 	if s == nil || s.player == nil || skillID == 0 || chance <= 0 {
 		return false
@@ -1005,6 +1006,9 @@ func (s *session) updateSkillPro(ctx context.Context, skillID uint32, chance int
 		}
 		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_skills SET value = ? WHERE guid = ? AND skill = ?", sk.Value, s.playerGUID, sk.Skill)
+		}
+		if s.updateSkillEnchantments(ctx, uint16(skillID), uint16(oldValue), uint16(newVal)) {
+			s.syncEquipmentCache(ctx)
 		}
 		s.sendPlayerUpdate()
 		s.setAchievementCriteria(criteriaTypeReachSkillLevel, skillID, s.baseSkillValue(skillID))
@@ -1079,10 +1083,11 @@ func (s *session) applySkillStepEffect(ctx context.Context, spell wotlk.Spell, e
 // setSkillWithStep mirrors the add/update legs of Player::SetSkill
 // (Player.cpp: SetSkill): an existing skill takes the new step, value, and
 // max; a missing skill is appended. Both arms run LearnSkillRewardedSpells
-// via learnSkillRewardedSpells. UpdateSkillEnchantments stays a documented
-// no-bridge (Go computes enchantment activeness live from the current skill
-// value at equipment_stats.go, so no cached state needs refreshing), as does
-// the SKILL_DELETED/uState bookkeeping (Go persists immediately).
+// via learnSkillRewardedSpells. UpdateSkillEnchantments runs through
+// updateSkillEnchantments (Player.cpp:14273): down before the new value lands,
+// up after, with the stat fold re-derived via syncEquipmentCache when a rank
+// is crossed. The SKILL_DELETED/uState bookkeeping stays unmodeled (Go
+// persists immediately).
 func (s *session) setSkillWithStep(ctx context.Context, skillID, step, value, maxVal uint16) {
 	if s == nil || s.player == nil {
 		return
@@ -1091,11 +1096,24 @@ func (s *session) setSkillWithStep(ctx context.Context, skillID, step, value, ma
 		if s.player.Skills[i].Skill != skillID {
 			continue
 		}
+		oldValue := s.player.Skills[i].Value
+		crossed := false
+		// Player::SetSkill (Player.cpp:6130-6140): a skill going down flips
+		// enchantments before the new value lands, a skill going up after.
+		if value < oldValue {
+			crossed = s.updateSkillEnchantments(ctx, skillID, oldValue, value)
+		}
 		s.player.Skills[i].Step = step
 		s.player.Skills[i].Value = value
 		s.player.Skills[i].Max = maxVal
 		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_skills SET value = ?, max = ? WHERE guid = ? AND skill = ?", value, maxVal, s.playerGUID, skillID)
+		}
+		if value > oldValue {
+			crossed = s.updateSkillEnchantments(ctx, skillID, oldValue, value)
+		}
+		if crossed {
+			s.syncEquipmentCache(ctx)
 		}
 		s.sendPlayerUpdate()
 		s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))
@@ -1107,6 +1125,11 @@ func (s *session) setSkillWithStep(ctx context.Context, skillID, step, value, ma
 	s.reapplySkillBonusAuras(uint32(skillID))
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, ?, ?)", s.playerGUID, skillID, value, maxVal)
+	}
+	// Player::SetSkill add arm (Player.cpp:6183): a new skill flips
+	// enchantments from curr 0 to the new value, after the value lands.
+	if s.updateSkillEnchantments(ctx, skillID, 0, value) {
+		s.syncEquipmentCache(ctx)
 	}
 	s.sendPlayerUpdate()
 	s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))

@@ -168,12 +168,23 @@ func (s *session) grantMaxSkill(ctx context.Context, state *playerState, skillID
 			if db := s.server.CharactersStore.DB; db != nil {
 				_, _ = db.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, 400, 400)", state.GUID, skillID)
 			}
+			// The SetSkill arm flips enchantments whose RequiredSkillRank
+			// the new value reaches (Player::UpdateSkillEnchantments,
+			// Player.cpp:14273), after the value lands (0 -> 400, up-only).
+			// The flip reads the session player's skills, so it only runs
+			// when state is the session player.
+			if state == s.player && s.updateSkillEnchantments(ctx, uint16(skillID), 0, 400) {
+				s.syncEquipmentCache(ctx)
+			}
 			return
 		}
 	}
 	state.Skills = append(state.Skills, playerSkill{Skill: uint16(skillID), Value: 400, Max: 400})
 	if db := s.server.CharactersStore.DB; db != nil {
 		_, _ = db.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, 400, 400)", state.GUID, skillID)
+	}
+	if state == s.player && s.updateSkillEnchantments(ctx, uint16(skillID), 0, 400) {
+		s.syncEquipmentCache(ctx)
 	}
 }
 
