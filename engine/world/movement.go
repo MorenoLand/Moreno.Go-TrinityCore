@@ -2060,6 +2060,24 @@ func (s *Server) broadcastToVisibleSetFromPhaseLocked(opcode uint16, payload []b
 // observer is gated on its seer, so a body-near/viewpoint-far spawn is not
 // created and a viewpoint-near one is, matching the deliverer legs; an
 // unresolvable viewpoint fails open to the body position.
+// creatureIsSeerAlwaysVisibleTarget is the CanAlwaysSee leg
+// (Player.cpp:22571-22580) for a creature target: the seer's farsight
+// viewpoint GUID, or the unit the seer is moving (possessed creature
+// / driven vehicle via playerSeerMovedUnitGUID). CanSeeOrDetect
+// (Object.cpp:1581) applies it before the ghost leg.
+func (s *Server) creatureIsSeerAlwaysVisibleTarget(seer *session, farsightGUID, creatureGUID uint64) bool {
+	if creatureGUID == 0 {
+		return false
+	}
+	if farsightGUID == creatureGUID {
+		return true
+	}
+	if seer == nil {
+		return false
+	}
+	return seer.playerSeerMovedUnitGUID() == creatureGUID
+}
+
 func (s *Server) broadcastCreatureCreateToVisibleSet(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, spawn *creatureSpawn, source *session) {
 	if s == nil {
 		return
@@ -2110,7 +2128,7 @@ func (s *Server) broadcastCreatureCreateToVisibleSet(opcode uint16, payload []by
 		if spawn != nil && targetPhase&r.sess.currentPlayerPhaseMask() == 0 {
 			continue
 		}
-		if spawn != nil && r.state.Health > 0 && r.state.PlayerFlags&playerFlagGhost != 0 && !r.gmSee && !s.creatureVisibleToGhostSeer(r.state, spawn) {
+		if spawn != nil && r.state.Health > 0 && r.state.PlayerFlags&playerFlagGhost != 0 && !r.gmSee && !s.creatureVisibleToGhostSeer(r.state, spawn) && !s.creatureIsSeerAlwaysVisibleTarget(r.sess, r.farsight, creatureGUID) {
 			continue
 		}
 		_ = r.sess.write(opcode, payload, true)

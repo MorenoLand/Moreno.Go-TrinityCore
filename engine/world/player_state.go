@@ -5128,6 +5128,14 @@ func canSeePlayer(observer, target *session) bool {
 	if observer == nil || target == nil || observer.player == nil || target.player == nil {
 		return false
 	}
+	// IsNeverVisible (Player.cpp:22560-22568; Object.cpp:1578):
+	// a logging-out or still-loading target is never visible —
+	// CanSeeOrDetect rejects it before the phase/GM/ghost legs.
+	// The !IsInWorld base arm rides the worldReady gate on the
+	// session lookups feeding this check.
+	if target.loggingOut || target.playerLoading {
+		return false
+	}
 	if observer.player.Map != target.player.Map || observer.player.InstanceID != target.player.InstanceID {
 		return false
 	}

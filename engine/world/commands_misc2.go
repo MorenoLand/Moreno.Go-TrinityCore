@@ -2565,14 +2565,36 @@ func (s *session) handleCmdUnPossess(ctx context.Context) bool {
 	return true
 }
 
+// playerStartPosition mirrors Player::GetStartPosition
+// (Player.cpp:22545-22553): the playercreateinfo spawn row for the
+// target's race/class, with a death knight that knows 50977 landing
+// on map 0 (Acherus exit) and orientation 0 — C++ hardcodes the
+// orientation in the returned WorldLocation.
+func (s *session) playerStartPosition(ctx context.Context, target *session) (mapID uint32, x, y, z float32, ok bool) {
+	if target == nil || target.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return 0, 0, 0, 0, false
+	}
+	var spawn struct {
+		Map     uint32
+		X, Y, Z float32
+	}
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT map, position_x, position_y, position_z FROM playercreateinfo WHERE race = ? AND class = ? LIMIT 1", target.player.Race, target.player.Class).Scan(&spawn.Map, &spawn.X, &spawn.Y, &spawn.Z); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if target.player.Class == classDeathKnight && playerHasSpell(target.player, 50977) {
+		spawn.Map = 0
+	}
+	return spawn.Map, spawn.X, spawn.Y, spawn.Z, true
+}
+
 // handleCmdUnstuck mirrors HandleUnstuckCommand (cs_misc.cpp:916-976, RBAC
 // 534): teleport the target out of a stuck spot. Partial (documented fidelity
 // gaps, not stubs): the no-permission self path (cast spell 7355 "Stuck")
 // has no spell-cast bridge (applyAura is not a cast and the spell's
-// unstuck effect is unmodeled); the startzone leg (GetStartPosition) has
-// no race/class start-position bridge. The inn leg (homebind teleport)
-// and the graveyard leg (RepopAtGraveyard via repopAtGraveyard) are
-// native, and the C++ flight/combat refusal is enforced (a sys message
+// unstuck effect is unmodeled). The inn leg (homebind teleport),
+// the graveyard leg (RepopAtGraveyard via repopAtGraveyard), and the
+// startzone leg (GetStartPosition via playerStartPosition) are native,
+// and the C++ flight/combat refusal is enforced (a sys message
 // stands in for the SPELL_FAILED_CANT_DO_THAT_RIGHT_NOW cast result).
 func (s *session) handleCmdUnstuck(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandUnstuck) {
@@ -2620,7 +2642,11 @@ func (s *session) handleCmdUnstuck(ctx context.Context, args []string) bool {
 	case "graveyard":
 		target.repopAtGraveyard(ctx)
 	case "startzone":
-		s.sendSysMessage(fmt.Sprintf("The startzone leg of .unstuck for %s is not available: race/class start positions have no Go bridge yet.", miscPlayerLink(name)))
+		if mapID, x, y, z, ok := s.playerStartPosition(ctx, target); ok {
+			target.teleportTo(mapID, x, y, z, 0)
+		} else {
+			s.sendSysMessage(fmt.Sprintf("The startzone leg of .unstuck for %s is not available: no race/class start position row.", miscPlayerLink(name)))
+		}
 	default:
 		return false
 	}
