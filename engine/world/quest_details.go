@@ -407,7 +407,19 @@ func (s *session) canAddQuest(ctx context.Context, questID uint32, msg bool) boo
 		return true
 	}
 	var srcItem, srcCount int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(StartItem, 0), COALESCE(StartItemCount, 0) FROM quest_template WHERE ID = ?", questID).Scan(&srcItem, &srcCount); err != nil || srcItem <= 0 {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(StartItem, 0) FROM quest_template WHERE ID = ?", questID).Scan(&srcItem); err != nil || srcItem <= 0 {
+		return true
+	}
+	// Quest::GetSrcItemCount (QuestDef.cpp:190) reads ProvidedItemCount
+	// from quest_template_addon, not quest_template: the old
+	// StartItemCount column does not exist in either schema, so the
+	// query failed and the store gate was silently skipped.
+	_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ProvidedItemCount, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&srcCount)
+	// ObjectMgr load-time validation (ObjectMgr.cpp:4896-4900) zeroes
+	// StartItem when the item template is missing, so a quest whose
+	// source item has no template skips the store gate entirely.
+	var startQuest int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(StartQuest, 0) FROM item_template WHERE entry = ?", srcItem).Scan(&startQuest); err != nil {
 		return true
 	}
 	count := uint32(srcCount)
@@ -503,6 +515,16 @@ func (s *session) checkPlayerQuestGiverGates(ctx context.Context, giverGUID uint
 	return true
 }
 
+// isActiveQuest mirrors Player::IsActiveQuest (Player.cpp:14888-14891):
+// presence in the active status map only. characterQuestStatus reports
+// QUEST_STATUS_REWARDED through getQuestRewardStatus for a turned-in
+// quest, so a bare != 0 test would treat a rewarded quest as active —
+// C++ removed it from m_QuestStatus at reward (Player.cpp:15460).
+func (s *session) isActiveQuest(ctx context.Context, questID uint32) bool {
+	st, _ := s.characterQuestStatus(ctx, questID)
+	return st != 0 && st != questStatusRewarded
+}
+
 // canShareQuest mirrors Player::CanShareQuest (Player.cpp:16145): the quest
 // must carry QUEST_FLAGS_SHARABLE and the giver must have it active. A
 // pooled quest that is not currently active (Wintergrasp/Dalaran weekly
@@ -514,8 +536,7 @@ func (s *session) canShareQuest(ctx context.Context, questID uint32) bool {
 	if err != nil || data.Flags&questFlagsSharable == 0 {
 		return false
 	}
-	st, _ := s.characterQuestStatus(ctx, questID)
-	if st == 0 {
+	if !s.isActiveQuest(ctx, questID) {
 		return false
 	}
 	if !s.isQuestPoolActive(ctx, questID) {
@@ -999,11 +1020,23 @@ func (s *session) giveQuestSourceItem(ctx context.Context, questID uint32) bool 
 	}
 	wdb := s.server.WorldStore.DB
 	var startItem, startCount int64
-	if err := wdb.QueryRowContext(ctx, "SELECT StartItem, COALESCE(StartItemCount, 0) FROM quest_template WHERE ID = ?", questID).Scan(&startItem, &startCount); err != nil || startItem <= 0 {
+	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(StartItem, 0) FROM quest_template WHERE ID = ?", questID).Scan(&startItem); err != nil || startItem <= 0 {
 		return true
 	}
+	// Quest::GetSrcItemCount (QuestDef.cpp:190) reads ProvidedItemCount
+	// from quest_template_addon: quest_template has no StartItemCount
+	// column in either schema, so the old query failed and no source
+	// item was ever granted.
+	_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(ProvidedItemCount, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&startCount)
 	var startQuest int64
-	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(StartQuest, 0) FROM item_template WHERE entry = ?", startItem).Scan(&startQuest); err == nil && uint32(startQuest) == questID {
+	// ObjectMgr load-time validation (ObjectMgr.cpp:4896-4900) zeroes
+	// StartItem when the item template is missing, so a quest whose
+	// source item has no template grants nothing instead of creating
+	// an item instance for a nonexistent entry.
+	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(StartQuest, 0) FROM item_template WHERE entry = ?", startItem).Scan(&startQuest); err != nil {
+		return true
+	}
+	if uint32(startQuest) == questID {
 		return true
 	}
 	count := uint32(startCount)
@@ -1031,9 +1064,14 @@ func (s *session) takeQuestSourceItem(ctx context.Context, questID uint32, msg b
 	}
 	wdb := s.server.WorldStore.DB
 	var startItem, startCount int64
-	if err := wdb.QueryRowContext(ctx, "SELECT StartItem, COALESCE(StartItemCount, 0) FROM quest_template WHERE ID = ?", questID).Scan(&startItem, &startCount); err != nil || startItem <= 0 {
+	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(StartItem, 0) FROM quest_template WHERE ID = ?", questID).Scan(&startItem); err != nil || startItem <= 0 {
 		return true
 	}
+	// Quest::GetSrcItemCount (QuestDef.cpp:190) reads ProvidedItemCount
+	// from quest_template_addon: quest_template has no StartItemCount
+	// column in either schema, so the old query failed and the source
+	// item was never destroyed on abandon.
+	_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(ProvidedItemCount, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&startCount)
 	count := uint32(startCount)
 	if count == 0 {
 		count = 1
@@ -1053,32 +1091,56 @@ func (s *session) takeQuestSourceItem(ctx context.Context, questID uint32, msg b
 }
 
 // canUnequipQuestItems mirrors Player::CanUnequipItems (Player.cpp:9860-9890)
-// for the abandon path: equipped copies of the entry fail the unequip gate
-// (Go has no locked/equipped quest items, so an equipment copy can never be
-// auto-unequipped), backpack copies just count toward the total; like the
-// C++ the last error is returned when the count is not reached.
+// for the abandon path: equipped copies count — CanUnequipItem
+// (Player.cpp:11626) is OK for ordinary equipped gear and fails only for
+// loot-generated, charmed, combat-locked or non-empty-bag items, which Go
+// does not model — while an equipped bag counts only while empty
+// (EQUIP_ERR_CAN_ONLY_DO_WITH_EMPTY_BAGS); backpack, keyring, currency
+// and bag contents count unconditionally. Bank rows are outside the gate:
+// C++ never scans the bank here (its DestroyItemCount does, separately).
 func (s *session) canUnequipQuestItems(ctx context.Context, entry, count uint32) uint8 {
 	cdb := s.server.CharactersStore.DB
 	res := uint8(equipErrOk)
 	var temp uint32
-	rows, err := cdb.QueryContext(ctx, `SELECT ci.slot, ii.count FROM character_inventory AS ci
+	rows, err := cdb.QueryContext(ctx, `SELECT ci.bag, ci.slot, ii.count, ci.item FROM character_inventory AS ci
 		JOIN item_instance AS ii ON ii.guid = ci.item
-		WHERE ci.guid = ? AND ci.bag = 0 AND ii.itemEntry = ?`, s.playerGUID, entry)
+		WHERE ci.guid = ? AND ii.itemEntry = ?`, s.playerGUID, entry)
 	if err != nil {
 		return equipErrOk
 	}
-	defer rows.Close()
+	type equippedBag struct {
+		guid  uint64
+		count uint32
+	}
+	var bags []equippedBag
 	for rows.Next() {
+		var bag, itemGUID uint64
 		var slot uint8
 		var c uint32
-		if rows.Scan(&slot, &c) != nil {
+		if rows.Scan(&bag, &slot, &c, &itemGUID) != nil {
 			continue
 		}
-		if slot <= 18 {
-			res = equipErrCantUnequip
+		if bag == 0 && slot >= bankSlotStart && slot < invSlotKeyringStart {
+			continue
+		}
+		if bag == 0 && slot >= invSlotBagStart && slot < invSlotBagEnd {
+			bags = append(bags, equippedBag{guid: itemGUID, count: c})
 			continue
 		}
 		temp += c
+		if temp >= count {
+			rows.Close()
+			return equipErrOk
+		}
+	}
+	rows.Close()
+	for _, b := range bags {
+		var contents int64
+		if cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_inventory WHERE bag = ?", b.guid).Scan(&contents) == nil && contents > 0 {
+			res = equipErrCanOnlyDoWithEmptyBags
+			continue
+		}
+		temp += b.count
 		if temp >= count {
 			return equipErrOk
 		}

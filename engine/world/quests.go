@@ -1355,7 +1355,10 @@ func (s *session) handleQuestConfirmAccept(ctx context.Context, payload []byte) 
 	if s.groupID == 0 || sharer.groupID != s.groupID {
 		return true
 	}
-	if st, _ := sharer.characterQuestStatus(ctx, questID); st == 0 {
+	// WorldSession::HandleQuestConfirmAccept (QuestHandler.cpp:494-496)
+	// gates on the sharer's IsActiveQuest, not on the rewarded fallback:
+	// a sharer who already turned the quest in no longer has it active.
+	if !sharer.isActiveQuest(ctx, questID) {
 		return true
 	}
 	// QuestHandler.cpp:495 — CanTakeQuest runs with msg=true, so the
