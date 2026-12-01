@@ -761,7 +761,7 @@ func (s *session) setOrUpdateSkill(ctx context.Context, skillID, maxVal uint16) 
 				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_skills SET value = ?, max = ? WHERE guid = ? AND skill = ?", s.player.Skills[i].Value, s.player.Skills[i].Max, s.playerGUID, skillID)
 			}
 			s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(s.player.Skills[i].Value))
-			s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), uint32(s.player.Skills[i].Value))
+			s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), s.baseSkillValue(uint32(skillID)))
 			s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(skillID), uint32(maxVal))
 			break
 		}
@@ -783,7 +783,7 @@ func (s *session) setOrUpdateSkill(ctx context.Context, skillID, maxVal uint16) 
 		s.updateAchievementCriteria(criteriaTypeLearnSkillLine, uint32(skillID), 1)
 		s.updateAchievementCriteria(criteriaTypeLearnSkillLineSpells, uint32(skillID), 1)
 		s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(val))
-		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), uint32(val))
+		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), s.baseSkillValue(uint32(skillID)))
 		s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(skillID), uint32(maxVal))
 		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, ?, ?)", s.playerGUID, skillID, val, maxVal)
@@ -1213,9 +1213,9 @@ func (s *session) getTrainerSpellState(ctx context.Context, spellID uint32, reqL
 		return 1 // Unavailable
 	}
 
-	// Check skill requirement (C++ uses GetBaseSkillValue; Go's Value carries no
-	// bonus model, so the loaded value is the base value)
-	if reqSkill > 0 && s.getSkillValue(reqSkill) < reqSkillValue {
+	// Check skill requirement (C++ Trainer::GetSpellState uses
+	// GetBaseSkillValue: the stored value plus the permanent bonus).
+	if reqSkill > 0 && s.baseSkillValue(reqSkill) < reqSkillValue {
 		return 1 // Unavailable
 	}
 

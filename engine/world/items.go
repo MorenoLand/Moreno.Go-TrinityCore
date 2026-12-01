@@ -426,7 +426,7 @@ func (s *session) canUseItemData(ctx context.Context, state *playerState, data i
 			return false
 		}
 	}
-	if itemSkill != 0 && s.getSkillValue(itemSkill) == 0 {
+	if itemSkill != 0 && s.playerSkillTotalValue(itemSkill) == 0 {
 		allowHeirloom := false
 		if data.Quality == 7 && data.Class == itemClassArmor && !hasSkill(itemSkill) {
 			switch s.player.Class {
@@ -3439,12 +3439,13 @@ func (s *session) applyEnchantEquipSpells(ctx context.Context, dbItemGUID int64,
 			continue
 		}
 		if enchant.ConditionID != 0 || uint32(s.player.Level) < enchant.MinLevel ||
-			playerSkillValue(s.player, enchant.RequiredSkillID) < enchant.RequiredSkillRank {
+			(enchant.RequiredSkillID > 0 &&
+				s.playerSkillTotalValue(enchant.RequiredSkillID) < int32(enchant.RequiredSkillRank)) {
 			continue
 		}
 		if slot >= 2 && slot <= 4 && sockColors[slot-2] == 0 {
 			if !prismaticFound || (prismatic.RequiredSkillID > 0 &&
-				playerSkillValue(s.player, prismatic.RequiredSkillID) < prismatic.RequiredSkillRank) {
+				s.playerSkillTotalValue(prismatic.RequiredSkillID) < int32(prismatic.RequiredSkillRank)) {
 				continue
 			}
 		}

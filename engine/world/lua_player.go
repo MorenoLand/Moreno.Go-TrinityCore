@@ -2682,7 +2682,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			known.Value = uint16(newVal)
 		}
 		persistPlayerSkill(ctx, *known)
-		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(known.Skill), uint32(known.Value))
+		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(known.Skill), s.baseSkillValue(uint32(known.Skill)))
 	}
 	// GetPureSkillValue is Player::GetPureSkillValue (Player.cpp:6300):
 	// the stored value with no bonus fold, 0 for skill 0 or an absent skill.
@@ -2820,7 +2820,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			state.Skills[index].Max = maxVal
 			persistPlayerSkill(ctx, state.Skills[index])
 			s.learnSkillRewardedSpells(ctx, uint32(id), uint32(currVal))
-			s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(id), uint32(currVal))
+			s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(id), s.baseSkillValue(uint32(id)))
 			s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(id), uint32(maxVal))
 			return []any{}, nil
 		}
@@ -2839,7 +2839,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		persistPlayerSkill(ctx, state.Skills[len(state.Skills)-1])
 		s.reapplySkillBonusAuras(uint32(id))
 		s.learnSkillRewardedSpells(ctx, uint32(id), uint32(currVal))
-		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(id), uint32(currVal))
+		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(id), s.baseSkillValue(uint32(id)))
 		s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(id), uint32(maxVal))
 		return []any{}, nil
 	}

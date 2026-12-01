@@ -2202,10 +2202,14 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 			s.updateSkillPro(ctx, skillFishing, 100*10, skillGainGathering)
 		}
 	}
+	// GameObject.cpp:1744: the catch chance reads GetSkillValue, the total
+	// value with temp and permanent bonuses — not the pure value the
+	// skill-up gate above uses.
+	fishingTotal := s.playerSkillTotalValue(skillFishing)
 	chance := 100
-	if zoneSkill > 0 && int64(fishingSkill) < zoneSkill {
+	if zoneSkill > 0 && int64(fishingTotal) < zoneSkill {
 		// GameObject.cpp:1748: chance = int32(pow((double)skill/zone_skill, 2) * 100).
-		ratio := float64(fishingSkill) / float64(zoneSkill)
+		ratio := float64(fishingTotal) / float64(zoneSkill)
 		chance = int(ratio * ratio * 100)
 		if chance < 1 {
 			chance = 1

@@ -403,7 +403,7 @@ func (s *session) applyPlayerItemStatEnchants(state *playerState, item equippedI
 		if err != nil || enchantID == 0 {
 			continue
 		}
-		if !ResolveGemSocketEnchantActive(item.SocketColors[socket], prismatic, prismaticFound, playerSkillValue(state, prismatic.RequiredSkillID)) {
+		if !ResolveGemSocketEnchantActive(item.SocketColors[socket], prismatic, prismaticFound, uint32(s.playerSkillTotalValue(prismatic.RequiredSkillID))) {
 			continue
 		}
 		if err := s.applyItemStatEnchantment(state, uint32(enchantID), broken, 0, false); err != nil {
@@ -451,7 +451,7 @@ func (s *session) applyItemStatEnchantment(state *playerState, enchantID uint32,
 	if err != nil || !found {
 		return err
 	}
-	if broken || entry.ConditionID != 0 || uint32(state.Level) < entry.MinLevel || playerSkillValue(state, entry.RequiredSkillID) < entry.RequiredSkillRank {
+	if broken || entry.ConditionID != 0 || uint32(state.Level) < entry.MinLevel || (entry.RequiredSkillID > 0 && s.playerSkillTotalValue(entry.RequiredSkillID) < int32(entry.RequiredSkillRank)) {
 		return nil
 	}
 	for index, effect := range entry.Effects {
@@ -475,15 +475,6 @@ func (s *session) applyItemStatEnchantment(state *playerState, enchantID uint32,
 		}
 	}
 	return nil
-}
-
-func playerSkillValue(state *playerState, skillID uint32) uint32 {
-	for _, skill := range state.Skills {
-		if uint32(skill.Skill) == skillID {
-			return uint32(skill.Value)
-		}
-	}
-	return 0
 }
 
 // playerSkillTotalValue mirrors Player::GetSkillValue (Player.cpp:6240-6255):

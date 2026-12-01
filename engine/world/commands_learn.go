@@ -424,7 +424,7 @@ func (s *session) setSkillFull(ctx context.Context, skillID, step, value, max ui
 			}
 			s.sendPlayerUpdate()
 			s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))
-			s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), uint32(value))
+			s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), s.baseSkillValue(uint32(skillID)))
 			s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(skillID), uint32(max))
 			return
 		}
@@ -436,7 +436,7 @@ func (s *session) setSkillFull(ctx context.Context, skillID, step, value, max ui
 	}
 	s.sendPlayerUpdate()
 	s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))
-	s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), uint32(value))
+	s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), s.baseSkillValue(uint32(skillID)))
 	s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(skillID), uint32(max))
 }
 

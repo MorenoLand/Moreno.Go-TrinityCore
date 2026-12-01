@@ -2325,7 +2325,7 @@ func (s *session) handleCmdSetSkill(ctx context.Context, args []string) bool {
 	}
 	if applied {
 		target.learnSkillRewardedSpells(ctx, skillID, uint32(level))
-		target.setAchievementCriteria(criteriaTypeReachSkillLevel, skillID, uint32(level))
+		target.setAchievementCriteria(criteriaTypeReachSkillLevel, skillID, target.baseSkillValue(skillID))
 		target.setAchievementCriteria(criteriaTypeLearnSkillLevel, skillID, uint32(max))
 	}
 	if name := s.misc2SkillLineName(skillID); name != "" {

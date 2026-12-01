@@ -1000,7 +1000,7 @@ func (s *session) updateSkillPro(ctx context.Context, skillID uint32, chance int
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_skills SET value = ? WHERE guid = ? AND skill = ?", sk.Value, s.playerGUID, sk.Skill)
 		}
 		s.sendPlayerUpdate()
-		s.setAchievementCriteria(criteriaTypeReachSkillLevel, skillID, newVal)
+		s.setAchievementCriteria(criteriaTypeReachSkillLevel, skillID, s.baseSkillValue(skillID))
 		return true
 	}
 	return false
@@ -1092,7 +1092,7 @@ func (s *session) setSkillWithStep(ctx context.Context, skillID, step, value, ma
 		}
 		s.sendPlayerUpdate()
 		s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))
-		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), uint32(value))
+		s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), s.baseSkillValue(uint32(skillID)))
 		s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(skillID), uint32(maxVal))
 		return
 	}
@@ -1103,7 +1103,7 @@ func (s *session) setSkillWithStep(ctx context.Context, skillID, step, value, ma
 	}
 	s.sendPlayerUpdate()
 	s.learnSkillRewardedSpells(ctx, uint32(skillID), uint32(value))
-	s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), uint32(value))
+	s.setAchievementCriteria(criteriaTypeReachSkillLevel, uint32(skillID), s.baseSkillValue(uint32(skillID)))
 	s.setAchievementCriteria(criteriaTypeLearnSkillLevel, uint32(skillID), uint32(maxVal))
 }
 

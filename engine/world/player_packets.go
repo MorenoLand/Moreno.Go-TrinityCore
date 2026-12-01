@@ -390,6 +390,7 @@ func (s *session) loadActionButtons(ctx context.Context, guid uint64, spells []l
 		}
 		return result, err
 	}
+	var invalid []int64
 	for rows.Next() {
 		var button, action, kind int64
 		if err := rows.Scan(&button, &action, &kind); err != nil {
@@ -399,6 +400,7 @@ func (s *session) loadActionButtons(ctx context.Context, guid uint64, spells []l
 			result[button] = uint32(action) | uint32(kind)<<24
 			continue
 		}
+		invalid = append(invalid, button)
 		s.debug("invalid action button skipped", "guid", guid, "button", button, "action", action, "type", kind)
 	}
 	if err := rows.Err(); err != nil {
@@ -406,6 +408,12 @@ func (s *session) loadActionButtons(ctx context.Context, guid uint64, spells []l
 		return result, err
 	}
 	rows.Close()
+	// Player::_LoadActions (Player.cpp:18156-18183) marks an invalid button
+	// ACTIONBUTTON_DELETED and _SaveActions deletes the row at the next
+	// save; Go persists eagerly, so the stale row is deleted here.
+	for _, button := range invalid {
+		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_action WHERE guid = ? AND button = ? AND spec = (SELECT activeTalentGroup FROM characters WHERE guid = ?)", guid, button, guid)
+	}
 	return result, nil
 }
 

@@ -1099,6 +1099,11 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		}
 		return false, nil
 	case 7: // CONDITION_SKILL
+		// ConditionMgr.cpp:254: HasSkill plus GetBaseSkillValue (the
+		// stored value plus the permanent bonus) against Value2.
+		if s.player != nil {
+			return s.playerHasSkill(uint32(row.Value1)) && int64(s.baseSkillValue(uint32(row.Value1))) >= row.Value2, nil
+		}
 		var value int64
 		db := cdb()
 		if db == nil {
