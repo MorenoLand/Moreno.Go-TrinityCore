@@ -4148,6 +4148,11 @@ func (s *session) handleCharacterLevel(ctx context.Context, args []string) bool 
 	if t.online != nil && t.online.player != nil {
 		t.online.player.Level = uint8(newLevel)
 		t.online.player.XP = 0
+		// Player::GiveLevel (Player.cpp:2732, 2754): the level change
+		// re-applies the level-scaled item mods at the new level
+		// (_ApplyAllLevelScaleItemMods(false/true) around UpdateAllStats);
+		// Go's full stat rebuild at the new level is that re-apply.
+		_ = t.online.calculatePlayerStats(ctx, t.online.player)
 		// AutoBalance_PlayerScript::OnLevelChanged (AutoBalance.cpp).
 		t.online.autoBalanceOnLevelChanged()
 		t.online.sendPlayerUpdate()

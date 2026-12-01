@@ -2800,7 +2800,8 @@ func (s *session) isUsingTwoHandedWeaponInOneHand(ctx context.Context) bool {
 // all spells, not only at-equipped", Player.cpp:8019). The apply leg's
 // CheckShapeshift gate (Player.cpp:7993-7996) rides checkShapeshiftCast; the
 // form_change re-evaluation arm (Player.cpp:7998-8004, UpdateEquipSpellsAt-
-// FormChange) has no Go hook yet. The entry-ID binding (GetSpellInfo lookup,
+// FormChange) rides updateEquipSpellsAtFormChange, called from the
+// shapeshift apply/remove legs. The entry-ID binding (GetSpellInfo lookup,
 // Player.cpp:7977-7980) skips corrupt rows like the C++ continue arms.
 func (s *session) applyItemEquipSpells(ctx context.Context, dbItemGUID int64, itemEntry uint32, apply bool) {
 	if s == nil || s.player == nil || dbItemGUID == 0 || itemEntry == 0 {
@@ -2893,6 +2894,94 @@ func (s *session) applyLoginItemEquipSpells(ctx context.Context) {
 		}
 		s.applyItemEquipSpells(ctx, it.guid, uint32(it.entry), true)
 		s.applyEnchantEquipSpells(ctx, it.guid, uint32(it.entry), true)
+	}
+}
+
+// removeAllItemMods mirrors Player::_RemoveAllItemMods (Player.cpp:8314-8356),
+// the first leg of Player::_RemoveAllStatBonuses (StatSystem.cpp:974), called
+// only from Player::InitStatsForLevel(true) — the `.reset stats` path. Loop
+// one strips each equipped item's set bonus (regardless of broken state),
+// then its equip spells and enchantment spells unless broken or disarmed;
+// loop two strips the item-dependent auras. The _ApplyItemBonuses and
+// _ApplyAmmoBonuses legs have no Go remove arms: item stats are derived on
+// recompute (loadEquippedItemStats), so the strip/reapply pair in
+// InitStatsForLevel re-derives them and nothing is removed here. Unwired:
+// calling this without the matching _ApplyAllItemMods reapply would leave
+// the player stripped, so it waits on the InitStatsForLevel port.
+func (s *session) removeAllItemMods(ctx context.Context) {
+	if s == nil || s.player == nil {
+		return
+	}
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.Data == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	type equippedItem struct {
+		guid, entry, slot, durability int64
+	}
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx,
+		`SELECT ci.item, ii.itemEntry, ci.slot, COALESCE(ii.durability, 0)
+		FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item
+		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot < ? ORDER BY ci.slot`,
+		s.playerGUID, int64(inventorySlotBagEnd))
+	if err != nil {
+		return
+	}
+	var items []equippedItem
+	for rows.Next() {
+		var it equippedItem
+		if rows.Scan(&it.guid, &it.entry, &it.slot, &it.durability) != nil || it.guid == 0 || it.entry <= 0 {
+			continue
+		}
+		items = append(items, it)
+	}
+	rows.Close()
+	attackTypeBySlot := func(slot int64) (protocol.WeaponAttackType, bool) {
+		switch uint8(slot) {
+		case equipSlotMainhand:
+			return protocol.BaseAttack, true
+		case equipSlotOffhand:
+			return protocol.OffAttack, true
+		case equipSlotRanged:
+			return protocol.RangedAttack, true
+		default:
+			return protocol.BaseAttack, false
+		}
+	}
+	usable := func(it equippedItem) bool {
+		if tmpl, ok := s.server.getItemStoreTemplateInfo(ctx, uint32(it.entry)); ok && tmpl.MaxDurability > 0 && it.durability == 0 {
+			return false
+		}
+		if attType, isWeapon := attackTypeBySlot(it.slot); isWeapon && !s.canUseAttackType(attType) {
+			return false
+		}
+		return true
+	}
+	// Loop one (Player.cpp:8318-8336): set bonuses ignore the broken
+	// state; equip spells and enchantments shed only on usable items.
+	for _, it := range items {
+		if _, ok := s.server.getItemStoreTemplateInfo(ctx, uint32(it.entry)); !ok {
+			continue
+		}
+		s.removeItemSetItem(ctx, uint32(it.entry))
+		if !usable(it) {
+			continue
+		}
+		s.applyItemEquipSpells(ctx, it.guid, uint32(it.entry), false)
+		s.applyEnchantEquipSpells(ctx, it.guid, uint32(it.entry), false)
+	}
+	// Loop two (Player.cpp:8338-8354): dependent auras shed on usable
+	// items; the item-bonus and ammo legs are recompute-derived (see header).
+	for _, it := range items {
+		if !usable(it) {
+			continue
+		}
+		if _, ok := s.server.getItemStoreTemplateInfo(ctx, uint32(it.entry)); !ok {
+			continue
+		}
+		s.removeItemDependentAuras(ctx, uint64(it.guid))
 	}
 }
 
@@ -3161,9 +3250,15 @@ type equippedItemRef struct {
 	entry uint32
 }
 
-// loadUseableEquippedItems mirrors GetUseableItemByPos (Item.cpp) over the
-// equipped range: bag 0, slot < 19, skipping broken items (a broken item is
-// not useable for spell requirements, Item.cpp:799-832).
+// loadUseableEquippedItems mirrors GetUseableItemByPos (Player.cpp:10045-10050)
+// over the equipped range: bag 0, slot < 19. Broken items are skipped as a
+// Go carve-out: C++ strips a broken item's mods at break time
+// (DurabilityPointsLoss, Player.cpp:4979-4980) and neither
+// GetUseableItemByPos nor Item::IsFitToSpellRequirements (Item.cpp:799-832)
+// carries a broken gate, so the skip stands in for the missing break-time
+// strip. The CanUseAttackType gate of GetUseableItemByPos rides the
+// callers, not this loader — Lava Lash's off-hand lookup uses plain
+// GetItemByPos (spell_shaman.cpp:1486) and must see disarmed weapons.
 func (s *session) loadUseableEquippedItems(ctx context.Context) []equippedItemRef {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return nil
@@ -3205,6 +3300,26 @@ func (s *session) hasItemFitToSpellRequirements(ctx context.Context, spell wotlk
 	}
 	items := s.loadUseableEquippedItems(ctx)
 	fitsSlot := func(slot uint8) bool {
+		// GetUseableItemByPos (Player.cpp:10045-10050) returns null when
+		// the slot's attack type cannot be used (Unit::CanUseAttackType,
+		// Unit.cpp:2462-2476); non-weapon slots map to MAX_ATTACK and
+		// always pass (Player::GetAttackBySlot, Player.cpp:10130-10139).
+		if s.player != nil {
+			switch slot {
+			case equipSlotMainhand:
+				if s.player.UnitFlags&unitFlagDisarmed != 0 {
+					return false
+				}
+			case equipSlotOffhand:
+				if s.player.UnitFlags2&unitFlag2DisarmOffhand != 0 {
+					return false
+				}
+			case equipSlotRanged:
+				if s.player.UnitFlags2&unitFlag2DisarmRanged != 0 {
+					return false
+				}
+			}
+		}
 		for _, it := range items {
 			if it.slot != slot || it.guid == ignoreItemGUID {
 				continue
@@ -8225,7 +8340,7 @@ func (s *session) updateEquipSpellsAtFormChange(ctx context.Context) {
 		`SELECT ci.item, ii.itemEntry, ci.slot, COALESCE(ii.durability, 0)
 		FROM character_inventory ci JOIN item_instance ii ON ii.guid = ci.item
 		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot < ? ORDER BY ci.slot`,
-		s.playerGUID, int64(equipSlotEnd))
+		s.playerGUID, int64(inventorySlotBagEnd))
 	if err != nil {
 		return
 	}

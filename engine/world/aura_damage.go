@@ -37,12 +37,36 @@ func (s *session) attackFitsAuraRequirement(ctx context.Context, spell wotlk.Spe
 	}
 	var slot uint8
 	switch attackType {
+	case protocol.BaseAttack:
+		slot = equipSlotMainhand
 	case protocol.OffAttack:
 		slot = equipSlotOffhand
 	case protocol.RangedAttack:
 		slot = equipSlotRanged
 	default:
-		slot = equipSlotMainhand
+		// GetWeaponForAttack returns null for any other attack type
+		// (Player.cpp:10091), so the requirement never fits.
+		return false
+	}
+	// GetWeaponForAttack(useable=true) rides GetUseableItemByPos
+	// (Player.cpp:10045-10050), which returns null when the attack type
+	// cannot be used (Unit::CanUseAttackType, Unit.cpp:2462-2476): a
+	// disarmed weapon never satisfies the requirement.
+	if s.player != nil {
+		switch attackType {
+		case protocol.BaseAttack:
+			if s.player.UnitFlags&unitFlagDisarmed != 0 {
+				return false
+			}
+		case protocol.OffAttack:
+			if s.player.UnitFlags2&unitFlag2DisarmOffhand != 0 {
+				return false
+			}
+		case protocol.RangedAttack:
+			if s.player.UnitFlags2&unitFlag2DisarmRanged != 0 {
+				return false
+			}
+		}
 	}
 	_, entry := s.equippedWeaponInstance(ctx, slot)
 	if entry == 0 {

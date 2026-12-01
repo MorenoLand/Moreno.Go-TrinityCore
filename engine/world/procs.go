@@ -649,21 +649,60 @@ func (s *session) getProcRemainingCooldown(procID uint32) time.Duration {
 	return 0
 }
 
-// getEquipmentEnchant returns the enchantment ID present on the given equipment slot.
-func (s *session) getEquipmentEnchant(slot uint8) uint32 {
-	if s == nil || s.player == nil || s.player.Equipment == "" {
-		return 0
+// canUseAttackType mirrors Unit::CanUseAttackType (Unit.cpp:2462-2475): the
+// mainhand swing is lost to UNIT_FLAG_DISARMED, the offhand swing to
+// UNIT_FLAG2_DISARM_OFFHAND, the ranged swing to UNIT_FLAG2_DISARM_RANGED;
+// any other attack type is always usable. Player::CastItemCombatSpell
+// (Player.cpp:8066) gates both its template and enchant arms on it.
+func (s *session) canUseAttackType(attType protocol.WeaponAttackType) bool {
+	if s == nil || s.player == nil {
+		return false
 	}
-	fields := strings.Fields(s.player.Equipment)
-	encIdx := int(slot)*2 + 1
-	if encIdx >= len(fields) {
-		return 0
+	switch attType {
+	case protocol.BaseAttack:
+		return s.player.UnitFlags&unitFlagDisarmed == 0
+	case protocol.OffAttack:
+		return s.player.UnitFlags2&unitFlag2DisarmOffhand == 0
+	case protocol.RangedAttack:
+		return s.player.UnitFlags2&unitFlag2DisarmRanged == 0
+	default:
+		return true
 	}
-	encID, err := strconv.ParseUint(fields[encIdx], 10, 32)
-	if err != nil {
-		return 0
+}
+
+// weaponEnchantIDs returns the equipped item's GUID plus its permanent
+// (enchantment slot 0) and temporary (slot 1) enchantment IDs, read live
+// from item_instance. Player::CastItemCombatSpell (Player.cpp:8149-8153)
+// reads every enchantment slot of the item, permanent and temporary alike;
+// the Equipment snapshot packs both into one visible-enchant word (and the
+// equip-time refresh stores the permanent ID only), so it cannot supply
+// the two IDs separately — a poison-only weapon read through it as
+// temp<<16 and never matched a proc, and a dual-enchanted weapon matched
+// neither ID.
+func (s *session) weaponEnchantIDs(ctx context.Context, slot uint8) (itemGUID uint64, permID, tempID uint32) {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || ctx == nil {
+		return 0, 0, 0
 	}
-	return uint32(encID)
+	var itemGUIDRow int64
+	var enchantments string
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT ci.item, COALESCE(ii.enchantments, '')
+		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
+		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, slot).Scan(&itemGUIDRow, &enchantments); err != nil {
+		return 0, 0, 0
+	}
+	itemGUID = uint64(itemGUIDRow)
+	fields := strings.Fields(enchantments)
+	if len(fields) > 0 {
+		if id, err := strconv.ParseUint(fields[0], 10, 32); err == nil {
+			permID = uint32(id)
+		}
+	}
+	if len(fields) > 3 {
+		if id, err := strconv.ParseUint(fields[3], 10, 32); err == nil {
+			tempID = uint32(id)
+		}
+	}
+	return itemGUID, permID, tempID
 }
 
 // windfuryWeaponProc resolves the spell_sha_windfury_weapon CheckProc
@@ -730,6 +769,13 @@ func (s *session) procWeaponEnchantments(ctx context.Context, target combatTarge
 	if s == nil || s.player == nil || target.Health == 0 {
 		return
 	}
+	// Player::CastItemCombatSpell (Player.cpp:8066): a disarmed attack type
+	// procs nothing — the overload-1 CanUseAttackType gate covers the
+	// template and enchant arms alike (Unit::CanUseAttackType,
+	// Unit.cpp:2462-2475).
+	if !s.canUseAttackType(attType) {
+		return
+	}
 
 	// Only hits, crits, blocks, and glancing blows can proc on-hit effects
 	switch outcome {
@@ -749,15 +795,21 @@ func (s *session) procWeaponEnchantments(ctx context.Context, target combatTarge
 		attTime = 2000
 	}
 
-	encID := s.getEquipmentEnchant(slot)
 	// Player::CastItemCombatSpell (Player.cpp:8055): the item-template
 	// CHANCE_ON_HIT arm runs on every damaging melee event, independent of
 	// whether the swinging weapon carries a combat enchant.
-	s.procItemCombatSpells(ctx, target, attType)
-	if encID == 0 {
+	if s.procItemCombatSpells(ctx, target, attType) {
+		// An extra-attack spell on the swinging weapon aborts that item's
+		// overload-2 call, enchant arm included (Player.cpp:8135-8136).
 		return
 	}
-	s.fireWeaponEnchantProc(ctx, target, encID, attTime)
+	itemGUID, permID, tempID := s.weaponEnchantIDs(ctx, slot)
+	if permID != 0 {
+		s.fireWeaponEnchantProc(ctx, target, permID, attTime, itemGUID)
+	}
+	if tempID != 0 {
+		s.fireWeaponEnchantProc(ctx, target, tempID, attTime, itemGUID)
+	}
 }
 
 // itemSpellTriggerChanceOnHit mirrors ITEM_SPELLTRIGGER_CHANCE_ON_HIT
@@ -849,19 +901,24 @@ func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *item
 // damaging melee event. Broken items are skipped; weapon-class items only
 // proc from the slot matching the swing (mainhand/offhand/ranged). The
 // extra-attacks gate (m_extraAttacks + SPELL_EFFECT_ADD_EXTRA_ATTACKS,
-// Player.cpp:8135) aborts the whole evaluation. Chance resolution:
+// Player.cpp:8135) aborts that item's evaluation only — later items still
+// evaluate, and only the swinging weapon loses its enchant arm (reported
+// to the caller). Chance resolution:
 // SpellPPMRate -> PPM chance on the swing's weapon speed, else the DBC
 // ProcChance, else (chance > 100, i.e. unset) the GetWeaponProcChance
 // normalized fallback. Documented deltas: the CanUseAttackType disarm
-// gate has no Go disarm-flag model; the BASE_ATTACK
-// IsUseEquipedWeapon/feral-form arm is skipped (Go's shapeshift weapon
-// usability is not modeled per swing).
-func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget, attType protocol.WeaponAttackType) {
+// gate rides the callers (the overload-1 position, Player.cpp:8066); the
+// BASE_ATTACK IsUseEquipedWeapon/feral-form arm is skipped (Go's
+// shapeshift weapon usability is not modeled per swing).
+// The bool result reports whether an extra-attack spell on the swinging
+// weapon aborted that item's overload-2 call (Player.cpp:8135-8136) — the
+// caller skips the swinging weapon's enchant arm on true.
+func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget, attType protocol.WeaponAttackType) bool {
 	if s == nil || s.player == nil || target.GUID == 0 || target.GUID == s.playerGUID || ctx == nil {
-		return
+		return false
 	}
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
-		return
+		return false
 	}
 	type slotEntry struct {
 		slot  uint8
@@ -891,7 +948,7 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 		candidates = append(candidates, slotEntry{slot: slot, entry: entry, info: info})
 	}
 	if len(candidates) == 0 {
-		return
+		return false
 	}
 	// Broken-item skip (Player.cpp:8063: !item->IsBroken()): one durability
 	// lookup for the equipped candidates.
@@ -942,6 +999,11 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 	if offTime == 0 {
 		offTime = 2000
 	}
+	rangedTime := s.player.RangedAttackTime
+	if rangedTime == 0 {
+		rangedTime = 2000
+	}
+	abortSwingWeapon := false
 	for _, c := range candidates {
 		if broken[c.slot] {
 			continue
@@ -959,9 +1021,13 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 				continue
 			}
 			// Player.cpp:8135-8136: an extra-attack swing never procs an
-			// extra-attack spell — aborts the whole evaluation.
+			// extra-attack spell — aborts this item's overload-2 call;
+			// later items still evaluate.
 			if s.extraAttacks > 0 && spellHasEffect(spell, spellEffectAddExtraAttacks) {
-				return
+				if c.slot == wantSlot {
+					abortSwingWeapon = true
+				}
+				break
 			}
 			chance := float64(spell.ProcChance)
 			if sp.ppm > 0 {
@@ -969,6 +1035,9 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 				speed := mainTime
 				if attType == protocol.OffAttack {
 					speed = offTime
+				}
+				if attType == protocol.RangedAttack {
+					speed = rangedTime
 				}
 				if !RollPPMChance(s.ppmWithProcMod(sp.spellID, sp.ppm), speed) {
 					continue
@@ -993,53 +1062,63 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 			s.castSpellDirectWithItem(ctx, sp.spellID, target.GUID, guidBySlot[c.slot])
 		}
 	}
+	return abortSwingWeapon
 }
 
 // fireWeaponEnchantProc evaluates the PPM/chance roll for one weapon enchant ID
 // and casts the proc spell. Shared by the white-hit path and the spell-driven
-// path (which pre-applies the ENCHANT_PROC_ATTR_WHITE_HIT gate).
-func (s *session) fireWeaponEnchantProc(ctx context.Context, target combatTarget, encID uint32, attTime uint32) {
+// path (which pre-applies the ENCHANT_PROC_ATTR_WHITE_HIT gate). The proc
+// cast carries the weapon as cast item (Player.cpp:8219,
+// CastSpellExtraArgs(Item*)), like the template arm.
+func (s *session) fireWeaponEnchantProc(ctx context.Context, target combatTarget, encID uint32, attTime uint32, itemGUID uint64) {
+	castProc := func(spellID uint32, targetGUID uint64) {
+		if itemGUID != 0 {
+			s.castSpellDirectWithItem(ctx, spellID, targetGUID, itemGUID)
+		} else {
+			s.castSpellDirect(ctx, spellID, targetGUID)
+		}
+	}
 	switch encID {
 	case EnchantIDBerserking:
 		if RollPPMChance(s.ppmWithProcMod(ProcSpellBerserking, 1.0), attTime) {
-			s.castSpellDirect(ctx, ProcSpellBerserking, s.playerGUID)
+			castProc(ProcSpellBerserking, s.playerGUID)
 		}
 	case EnchantIDMongoose:
 		if RollPPMChance(s.ppmWithProcMod(ProcSpellMongoose, 1.0), attTime) {
-			s.castSpellDirect(ctx, ProcSpellMongoose, s.playerGUID)
+			castProc(ProcSpellMongoose, s.playerGUID)
 		}
 	case EnchantIDExecutioner:
 		if RollPPMChance(s.ppmWithProcMod(ProcSpellExecutioner, 1.0), attTime) {
-			s.castSpellDirect(ctx, ProcSpellExecutioner, s.playerGUID)
+			castProc(ProcSpellExecutioner, s.playerGUID)
 		}
 	case EnchantIDCrusader:
 		if RollPPMChance(s.ppmWithProcMod(ProcSpellCrusader, 1.0), attTime) {
-			s.castSpellDirect(ctx, ProcSpellCrusader, s.playerGUID)
+			castProc(ProcSpellCrusader, s.playerGUID)
 		}
 	case EnchantIDBlackMagic:
 		if !s.isProcOnCooldown(ProcSpellBlackMagic) && RollPPMChance(s.ppmWithProcMod(ProcSpellBlackMagic, 1.0), attTime) {
-			s.castSpellDirect(ctx, ProcSpellBlackMagic, s.playerGUID)
+			castProc(ProcSpellBlackMagic, s.playerGUID)
 			s.triggerProcCooldown(ProcSpellBlackMagic, 35*time.Second)
 		}
 	case EnchantIDFieryWeapon:
 		if RollPPMChance(s.ppmWithProcMod(ProcSpellFieryWeapon, 6.0), attTime) {
-			s.castSpellDirect(ctx, ProcSpellFieryWeapon, target.GUID)
+			castProc(ProcSpellFieryWeapon, target.GUID)
 		}
 	case EnchantIDInstantPois:
 		if rand.Float64() < s.procChanceDefault(ProcSpellInstantPois, 0.20) {
-			s.castSpellDirect(ctx, ProcSpellInstantPois, target.GUID)
+			castProc(ProcSpellInstantPois, target.GUID)
 		}
 	case EnchantIDDeadlyPois:
 		if rand.Float64() < s.procChanceDefault(ProcSpellDeadlyPois, 0.30) {
-			s.castSpellDirect(ctx, ProcSpellDeadlyPois, target.GUID)
+			castProc(ProcSpellDeadlyPois, target.GUID)
 		}
 	case EnchantIDWoundPois:
 		if rand.Float64() < s.procChanceDefault(ProcSpellWoundPois, 0.50) {
-			s.castSpellDirect(ctx, ProcSpellWoundPois, target.GUID)
+			castProc(ProcSpellWoundPois, target.GUID)
 		}
 	case EnchantIDCrippling:
 		if rand.Float64() < s.procChanceDefault(ProcSpellCrippling, 0.50) {
-			s.castSpellDirect(ctx, ProcSpellCrippling, target.GUID)
+			castProc(ProcSpellCrippling, target.GUID)
 		}
 	}
 }
@@ -1056,6 +1135,12 @@ func (s *session) procWeaponEnchantProcsFromSpellHit(ctx context.Context, target
 	if s == nil || s.player == nil || !targetAlive || target.GUID == 0 || target.GUID == s.playerGUID {
 		return
 	}
+	// Player::CastItemCombatSpell (Player.cpp:8066): the overload-1
+	// CanUseAttackType gate. Go carries no per-spell attack type (see the
+	// header), so the mainhand disarm check is the approximation.
+	if !s.canUseAttackType(protocol.BaseAttack) {
+		return
+	}
 	attTime := s.player.AttackTime
 	if attTime == 0 {
 		attTime = 2000
@@ -1064,12 +1149,18 @@ func (s *session) procWeaponEnchantProcsFromSpellHit(ctx context.Context, target
 	// (Player.cpp:8055) also evaluates on melee/ranged damage-class spell
 	// hits; the mainhand slot drives the weapon match, like the enchant
 	// arm below. It runs independent of the enchant lookup.
-	s.procItemCombatSpells(ctx, target, protocol.BaseAttack)
-	encID := s.getEquipmentEnchant(uint8(15)) // equipSlotMainHand
-	if encID == 0 || s.enchantProcWhiteHitOnly(encID) {
+	if s.procItemCombatSpells(ctx, target, protocol.BaseAttack) {
+		// An extra-attack spell on the mainhand aborts its enchant arm
+		// (Player.cpp:8135-8136).
 		return
 	}
-	s.fireWeaponEnchantProc(ctx, target, encID, attTime)
+	itemGUID, permID, tempID := s.weaponEnchantIDs(ctx, uint8(15)) // equipSlotMainHand
+	if permID != 0 && !s.enchantProcWhiteHitOnly(permID) {
+		s.fireWeaponEnchantProc(ctx, target, permID, attTime, itemGUID)
+	}
+	if tempID != 0 && !s.enchantProcWhiteHitOnly(tempID) {
+		s.fireWeaponEnchantProc(ctx, target, tempID, attTime, itemGUID)
+	}
 }
 
 // deathbringersWillForms mirrors spell_item_deathbringers_will::

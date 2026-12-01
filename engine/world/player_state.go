@@ -2480,14 +2480,24 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				maxDmg = 1.3 * average
 			}
 		}
-		if armor > 0 {
+		// Player::_ApplyAllItemMods first loop (Player.cpp:8364-8370):
+		// a broken item contributes no item bonuses — DurabilityPointsLoss
+		// sheds them via _ApplyItemMods(false) the moment durability hits 0
+		// (Player.cpp:4976-4978). The disarm half of the loop-1 gate stays out:
+		// HandleAuraModDisarm never touches _ApplyItemBonuses, only weapon
+		// damage and item-dependent auras (SpellAuraEffects.cpp:2284-2346), so
+		// a disarmed weapon keeps its stats; its damage arms below already
+		// gate on the disarm flags. Enchant stats ride the broken gate inside
+		// applyItemStatEnchantment (equipment_stats.go:481).
+		broken := item.broken()
+		if !broken && armor > 0 {
 			state.Armor += uint32(armor)
 		}
-		if block > 0 {
+		if !broken && block > 0 {
 			state.Block += uint32(block)
 		}
 		for r := 0; r < 6; r++ {
-			if item.Resists[r] > 0 {
+			if !broken && item.Resists[r] > 0 {
 				state.Resistances[r+1] += uint32(item.Resists[r])
 			}
 		}
@@ -2597,7 +2607,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		// bonus from weapon DPS. dpsMod comes from ScalingStatValues
 		// (ItemTemplate::getFeralBonus(dpsMod), ItemTemplate.cpp:68-78).
 		if state.Class == 11 && item.Class == itemClassWeapon && item.SubClass < 32 &&
-			(uint32(1)<<item.SubClass)&0x02A5F3 != 0 && item.Delay > 0 {
+			(uint32(1)<<item.SubClass)&0x02A5F3 != 0 && item.Delay > 0 && !broken {
 			// ItemTemplate::getDPS (ItemTemplate.cpp:57-66) sums only
 			// MAX_ITEM_PROTO_DAMAGES = 2 rows (Damage[0..1]); getFeralBonus
 			// (ItemTemplate.cpp:68-78); the mask 0x02A5F3 is the
@@ -2613,7 +2623,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 			}
 		}
 		// Stats
-		if scaled {
+		if !broken && scaled {
 			for k := 0; k < 10; k++ {
 				if ssd.StatID[k] < 0 {
 					continue
@@ -2625,7 +2635,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 			if spellBonus := ssv.SpellBonus(item.ScalingStatValue); spellBonus != 0 {
 				s.applyPlayerItemStat(state, itemModSpellPower, int64(spellBonus))
 			}
-		} else {
+		} else if !broken {
 			for k := 0; k < 10; k++ {
 				s.applyPlayerItemStat(state, uint32(st[k]), sv[k])
 			}
