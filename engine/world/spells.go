@@ -21495,19 +21495,23 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 		// Spell::TargetInfo::DoDamageAndTriggers (Spell.cpp:2653-2655):
 		// after DoTriggersOnSpellHit per hit target, a player caster whose
 		// spell hit a PvP-flagged player target gets flagged PvP — _enablePVP
-		// is set in PreprocessTarget (Spell.cpp:2361-2364: the target IsPvP()
-		// and the caster is a player) and acted on after effects via
-		// Player::UpdatePvP(true) (Player.cpp:22196: PvP-timer restart +
-		// SetPvP, which also flags controlled units and the UNIT_BYTE2 PvP
-		// byte flag — the timer, pet propagation and byte flag have no Go
-		// model, documented deltas). Missed targets carry no hit here
-		// (hitTargets excludes them), matching the _spellHitTarget gate.
+		// is set in PreprocessTarget (Spell.cpp:2361-2364: the target IsPvP(),
+		// the UNIT_BYTE2 PvP byte, and the caster is a player) and acted on
+		// after effects via Player::UpdatePvP(true) (Player.cpp:22196:
+		// PvP-timer restart + SetPvP, which also flags controlled units and
+		// the UNIT_BYTE2 PvP byte flag). UpdatePvP(true) never touches
+		// PLAYER_FLAGS_IN_PVP — that flag is the manual toggle only
+		// (MiscHandler.cpp:491) — so the arm restarts s.pvpEnd and sets the
+		// PvP byte instead of setting IN_PVP; setting IN_PVP here stranded
+		// the armed pvpEnd behind updatePvPFlags and the player never
+		// expired. Missed targets carry no hit here (hitTargets excludes
+		// them), matching the _spellHitTarget gate.
 		if s.server != nil && s.player != nil && s.player.PlayerFlags&playerFlagInPVP == 0 {
 			for _, effectTarget := range hitTargets {
 				if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil &&
-					ts.player.PlayerFlags&playerFlagInPVP != 0 {
-					s.player.PlayerFlags |= playerFlagInPVP
-					s.player.PlayerFlags &^= playerFlagPVPTimer
+					ts.player.PVPFlags&pvpFlagPvP != 0 {
+					s.setPvPFlag(true)
+					s.pvpEnd = time.Now()
 					s.sendPlayerUpdate()
 					break
 				}

@@ -5991,7 +5991,7 @@ func (s *Server) unpossessPetTail(key creatureAuraKey, charmerGUID uint64) {
 		(s.Config.VisibilityDistanceContinents <= 0 ||
 			distance3D(motion.X, motion.Y, motion.Z, charmer.player.X, charmer.player.Y, charmer.player.Z) <= float64(s.Config.VisibilityDistanceContinents))
 	if !inRange {
-		charmer.unsummonPet(context.Background(), petSaveNotInSlot)
+		charmer.removePet(context.Background(), petSaveNotInSlot, true)
 		if m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
 			s.motionMu.Lock()
 			delete(s.motionMapLocked(key.Map, key.InstanceID), key.GUID)
@@ -16833,14 +16833,33 @@ func playerReputationMap(values []playerReputation) map[uint32]playerReputation 
 	return reputations
 }
 
+// resetContestedPvP ports Player::ResetContestedPvP (Player.cpp:20761-20766):
+// the contested-PvP flag and timer die unconditionally — no combat or timer
+// gate. The ClearUnitState(UNIT_STATE_ATTACK_PLAYER) leg has no Go model
+// (no per-unit state field on the session; lua_unit_state.go documents it),
+// so only the flag and timer legs land here.
+func (s *session) resetContestedPvP() {
+	if s == nil || s.player == nil {
+		return
+	}
+	hadFlag := s.player.PlayerFlags&playerFlagContestedPVP != 0
+	s.player.PlayerFlags &^= playerFlagContestedPVP
+	s.contestedPVPEnd = time.Time{}
+	if hadFlag {
+		s.sendPlayerUpdate()
+	}
+}
+
 func (s *session) contestedPvPActive(now time.Time) bool {
 	if s == nil || s.player == nil || s.player.PlayerFlags&playerFlagContestedPVP == 0 {
 		return false
 	}
-	if !s.contestedPVPEnd.IsZero() && !now.Before(s.contestedPVPEnd) && s.attackTarget == 0 && s.player.UnitFlags&unitFlagInCombat == 0 {
-		s.player.PlayerFlags &^= playerFlagContestedPVP
-		s.contestedPVPEnd = time.Time{}
-		s.sendPlayerUpdate()
+	// Player::UpdateContestedPvP (Player.cpp:20750-20759) gates only on
+	// IsInCombat(), the UNIT_FLAG_IN_COMBAT bit — a live attack target with
+	// the flag clear still counts the timer down (Lua ClearInCombat clears
+	// the flag while leaving attackTarget set).
+	if !s.contestedPVPEnd.IsZero() && !now.Before(s.contestedPVPEnd) && s.player.UnitFlags&unitFlagInCombat == 0 {
+		s.resetContestedPvP()
 		return false
 	}
 	return true
@@ -16858,13 +16877,13 @@ func (s *session) contestedPvPActiveQuery(now time.Time) bool {
 	if s == nil || s.player == nil || s.player.PlayerFlags&playerFlagContestedPVP == 0 {
 		return false
 	}
-	if !s.contestedPVPEnd.IsZero() && !now.Before(s.contestedPVPEnd) && s.attackTarget == 0 && s.player.UnitFlags&unitFlagInCombat == 0 {
+	if !s.contestedPVPEnd.IsZero() && !now.Before(s.contestedPVPEnd) && s.player.UnitFlags&unitFlagInCombat == 0 {
 		return false
 	}
 	return true
 }
 
-func (s *Server) updateContestedPvP(now time.Time) {
+func (s *Server) updateContestedPvP(now time.Time, diff time.Duration) {
 	s.sessionsMu.RLock()
 	sessions := make([]*session, 0, len(s.sessions))
 	for sess := range s.sessions {
@@ -16874,6 +16893,15 @@ func (s *Server) updateContestedPvP(now time.Time) {
 	}
 	s.sessionsMu.RUnlock()
 	for _, sess := range sessions {
+		// Player::UpdateContestedPvP (Player.cpp:20750-20759) decrements
+		// m_contestedPvPTimer only out of combat — while IsInCombat() the
+		// remaining time is frozen. The absolute deadline is pushed
+		// forward by the tick elapsed while the in-combat flag is set, so
+		// the remaining time survives combat exactly as the frozen timer
+		// does instead of expiring underneath it.
+		if sess.player != nil && sess.player.PlayerFlags&playerFlagContestedPVP != 0 && !sess.contestedPVPEnd.IsZero() && sess.player.UnitFlags&unitFlagInCombat != 0 {
+			sess.contestedPVPEnd = sess.contestedPVPEnd.Add(diff)
+		}
 		sess.contestedPvPActive(now)
 	}
 }
@@ -16894,7 +16922,10 @@ func (s *Server) updatePvPFlags(now time.Time) {
 	}
 	s.sessionsMu.RUnlock()
 	for _, sess := range sessions {
-		if sess.pvpHostile || sess.player.PlayerFlags&playerFlagInPVP != 0 {
+		// No IN_PVP check here: Player::UpdatePvPFlag (Player.cpp:20768)
+		// never reads PLAYER_FLAGS_IN_PVP when expiring — the flag only
+		// gates arming EndTimer (UpdatePvPState, Player.cpp:22184).
+		if sess.pvpHostile {
 			continue
 		}
 		sess.pvpEnd = time.Time{}

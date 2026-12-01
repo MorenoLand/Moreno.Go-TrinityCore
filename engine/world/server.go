@@ -659,6 +659,10 @@ type session struct {
 	initialLoginPending          bool
 	initialLoginFirst            bool
 	temporaryUnsummonedPetNumber uint32
+	// oldPetSpell mirrors Player::m_oldpetspell (Player.h:2510, set at
+	// Player.cpp:25719): the creating spell of the temporarily unsummoned
+	// pet, so RemovePet can refund its reagents when no live pet exists.
+	oldPetSpell uint32
 	// instanceValid mirrors Player::m_InstanceValid (Player.h, init true at
 	// Player.cpp:324): false while the player sits in a dungeon instance
 	// without a valid group/instance bind, driving the homebind countdown.
@@ -975,7 +979,7 @@ type session struct {
 	bgQueues           [2]bgQueueEntry
 	afkReporters       map[uint64]struct{}
 	afkReportedCount   uint8     // Player::CanReportAfkDueToLimit (Player.cpp:22514): 15 reports per 5 minutes
-	afkReportWindowEnd time.Time // lazy reset point for afkReportedCount (== Player::UpdateAfkReport, Player.cpp:20715)
+	afkReportWindowEnd time.Time // reset point for afkReportedCount (== Player::UpdateAfkReport, Player.cpp:20715): re-armed by the world tick (updateAfkReportWindows), with the lazy check in handleReportPvPAfk as backstop
 	afkIdleGen         uint64    // generation for the Idle->Inactive->kick timers: bumped on leave/logout-clear so stale timer fires no-op
 	afkChainDeadline   time.Time // wall-clock fire time of the pending Idle->Inactive or Inactive->kick step; zero when no step is pending. Kept across logout so login can resume the countdown (negative auras keep counting down while logged out, Player.cpp _LoadAuras) or drop the aura when the deadline passed offline
 	targetGlyphSlot    uint8
@@ -1888,8 +1892,9 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateDynamicSpellAuras(ctx, now)
 			s.updatePlayerCombat(ctx)
 			s.updatePlayerScriptMovement(now)
-			s.updateContestedPvP(now)
+			s.updateContestedPvP(now, diff)
 			s.updatePvPFlags(now)
+			s.updateAfkReportWindows(now)
 			s.updatePlayerRegeneration(ctx, now)
 			s.updateExpiredMutes(ctx)
 			s.flushGroupMemberStats(ctx, now)

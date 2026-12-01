@@ -1701,6 +1701,114 @@ func (s *session) applyPetCalculateBonuses(spell wotlk.Spell, motion *creatureMo
 	}
 }
 
+// removePet ports Player::RemovePet (Player.cpp:20822-20931): the summon
+// spell's reagent refund, the no-live-pet unslot, the warlock-pet mode
+// override, then the despawn/save in unsummonPet. Callers that pass
+// returnReagent=false keep calling unsummonPet directly.
+func (s *session) removePet(ctx context.Context, mode uint8, returnReagent bool) {
+	if s == nil || s.player == nil {
+		return
+	}
+	petGUID := s.player.PetGUID
+	tempNum := s.temporaryUnsummonedPetNumber
+	if returnReagent && (petGUID != 0 || tempNum != 0) && s.bgData.InstanceID == 0 {
+		s.refundPetSummonReagents(ctx, petGUID, tempNum)
+		s.temporaryUnsummonedPetNumber = 0
+	}
+	if petGUID == 0 {
+		// Player::RemovePet (Player.cpp:20867-20897) with no live pet: a
+		// NOT_IN_SLOT removal unslots the stabled current pet (slot 0 is
+		// the CurrentPet row) — e.g. dismissing while the pet is
+		// temporarily unsummoned on a mount.
+		if mode == petSaveNotInSlot && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_pet SET slot = ? WHERE owner = ? AND slot = 0", petStorageSlotNotInSlot, s.playerGUID)
+		}
+		return
+	}
+	if returnReagent {
+		// Player::RemovePet (Player.cpp:20901-20910): warlock pets except
+		// the imp are unslotted, not kept current, when reagents return.
+		if entry := s.petEntryForNumber(ctx, s.petNumberForGUID(petGUID)); entry == 1860 || entry == 1863 || entry == 417 || entry == 17252 {
+			mode = petSaveNotInSlot
+		}
+	}
+	s.unsummonPet(ctx, mode)
+}
+
+// petEntryForNumber reads a stabled pet's entry from its character_pet row.
+func (s *session) petEntryForNumber(ctx context.Context, petID uint32) uint32 {
+	if s == nil || s.player == nil || petID == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return 0
+	}
+	var entry int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT entry FROM character_pet WHERE id = ? AND owner = ?", petID, s.playerGUID).Scan(&entry); err != nil || entry <= 0 {
+		return 0
+	}
+	return uint32(entry)
+}
+
+// refundPetSummonReagents ports the reagent arm of Player::RemovePet
+// (Player.cpp:20836-20865): the creating spell's reagents are returned to
+// the owner's bags — the soul-shard credit for a dismissed warlock demon —
+// using the live pet's UNIT_CREATED_BY_SPELL, or m_oldpetspell when no live
+// pet exists. The caller gates on returnreagent, a live or temporarily
+// unsummoned pet, and not being in a battleground.
+func (s *session) refundPetSummonReagents(ctx context.Context, petGUID uint64, tempNum uint32) {
+	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
+		return
+	}
+	spellID := uint32(0)
+	if petGUID != 0 {
+		if petID := s.petNumberForGUID(petGUID); petID != 0 && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+			var created int64
+			if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(CreatedBySpell, 0) FROM character_pet WHERE id = ? AND owner = ?", petID, s.playerGUID).Scan(&created); err == nil && created > 0 {
+				spellID = uint32(created)
+			}
+		}
+	} else if tempNum != 0 {
+		spellID = s.oldPetSpell
+		if spellID == 0 && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+			var created int64
+			if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(CreatedBySpell, 0) FROM character_pet WHERE id = ? AND owner = ?", tempNum, s.playerGUID).Scan(&created); err == nil && created > 0 {
+				spellID = uint32(created)
+			}
+		}
+	}
+	if spellID == 0 {
+		return
+	}
+	spell, found, err := s.server.Data.Spell(spellID)
+	if err != nil || !found {
+		return
+	}
+	for i := range spell.Reagent {
+		if spell.Reagent[i] <= 0 {
+			continue
+		}
+		itemID := uint32(spell.Reagent[i])
+		count := spell.ReagentCount[i]
+		if count == 0 {
+			count = 1
+		}
+		if s.canStoreNewItem(ctx, s.playerGUID, itemID, count) != equipErrOk {
+			continue
+		}
+		res, err := s.storeOrStackItem(ctx, s.playerGUID, itemID, count)
+		if err != nil || res == nil {
+			continue
+		}
+		if s.worldReady.Load() {
+			slotForPush := uint32(res.Slot)
+			if res.IsStack {
+				slotForPush = 0xFFFFFFFF
+			}
+			// Player::SendNewItem (Player.cpp:20857-20859): the refund
+			// announces only while the player is in the world.
+			_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, itemID, count, res.InventoryCount, res.IsStack, true, false, true), true)
+		}
+	}
+}
+
 func (s *session) unsummonPet(ctx context.Context, mode uint8) {
 	if s.player == nil || s.player.PetGUID == 0 {
 		return
@@ -1786,16 +1894,23 @@ func (s *session) temporarilyUnsummonPet(ctx context.Context) {
 		return
 	}
 	temporaryPet := false
+	createdBySpell := uint32(0)
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		var createdBySpell int64
-		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(CreatedBySpell, 0) FROM character_pet WHERE owner = ? AND id = ?", s.playerGUID, petNumber).Scan(&createdBySpell); err == nil && createdBySpell > 0 && createdBySpell <= int64(^uint32(0)) {
-			temporaryPet = s.petSpellHasTemporaryDuration(uint32(createdBySpell))
+		var createdBySpellRow int64
+		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(CreatedBySpell, 0) FROM character_pet WHERE owner = ? AND id = ?", s.playerGUID, petNumber).Scan(&createdBySpellRow); err == nil && createdBySpellRow > 0 && createdBySpellRow <= int64(^uint32(0)) {
+			createdBySpell = uint32(createdBySpellRow)
+			temporaryPet = s.petSpellHasTemporaryDuration(createdBySpell)
 		}
 	}
 	if temporaryPet {
 		s.temporaryUnsummonedPetNumber = 0
-	} else {
+	} else if s.temporaryUnsummonedPetNumber == 0 {
+		// Player::UnsummonPetTemporaryIfAny (Player.cpp:25712-25722): the
+		// number and the creating spell are recorded only when no pet is
+		// already temporarily unsummoned, so RemovePet can refund the
+		// summon spell's reagents with no live pet (m_oldpetspell).
 		s.temporaryUnsummonedPetNumber = petNumber
+		s.oldPetSpell = createdBySpell
 	}
 	s.unsummonPet(ctx, petSaveAsCurrent)
 }

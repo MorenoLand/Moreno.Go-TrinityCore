@@ -635,7 +635,7 @@ func (s *session) resetTalents(ctx context.Context, free bool) bool {
 
 	// Player::ResetTalents (Player.cpp:4019): the pet is dismissed before
 	// talents are unlearned (RemovePet(nullptr, PET_SAVE_NOT_IN_SLOT, true)).
-	s.unsummonPet(ctx, petSaveNotInSlot)
+	s.removePet(ctx, petSaveNotInSlot, true)
 
 	// Player::ResetTalents unlearns every known rank spell of every class
 	// talent via RemoveSpell (Player.cpp:4019-4053): the spell row is dropped

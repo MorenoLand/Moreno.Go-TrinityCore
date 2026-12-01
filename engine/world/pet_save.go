@@ -82,6 +82,16 @@ func (s *session) savePetState(ctx context.Context, tx *sql.Tx, saveMode ...uint
 	if s.server.Data == nil {
 		return errors.New("active pet save requires game data")
 	}
+	// Pet::SavePetToDB (Pet.cpp:438-447): an AS_CURRENT save while the owner
+	// has a different pet temporarily unsummoned saves nothing for a hunter
+	// pet (it is lost at the temp resummon anyway) and downgrades to
+	// NOT_IN_SLOT for a warlock pet.
+	if mode == petSaveAsCurrent && s.temporaryUnsummonedPetNumber != 0 && s.temporaryUnsummonedPetNumber != petID {
+		if motion.PetType == petTypeHunter {
+			return nil
+		}
+		mode = petSaveNotInSlot
+	}
 	petSlot := uint8(0)
 	if mode == petSaveNotInSlot {
 		petSlot = petStorageSlotNotInSlot

@@ -871,9 +871,12 @@ func (s *session) luaPlayer() *scripting.Object {
 			s.applyAuraWithDuration(gmVisualAura, 0)
 			s.gmVisibilityDetect = s.security
 			// Player::SetGMVisible(false) calls SetGameMaster(true)
-			// (Player.cpp:2504-2523), whose tail is UpdateObjectVisibility()
-			// (:2496) — the non-forced mark, drained by the next
-			// updateActiveCreatures pass.
+			// (Player.cpp:2504-2523), which calls ResetContestedPvP()
+			// (Player.cpp:2452) unconditionally on the GM-on arm, and
+			// whose tail is UpdateObjectVisibility() (:2496) — the
+			// non-forced mark, drained by the next updateActiveCreatures
+			// pass.
+			s.resetContestedPvP()
 			s.server.updateUnitVisibility(ctx, state.Map, state.InstanceID, s.playerGUID, state.X, state.Y, false)
 		}
 		s.updateWorldReadyGM()

@@ -1131,7 +1131,7 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		// 1412). Totems keep their owner-death unsummon below
 		// (Totem::Update, Totem.cpp:47-57).
 		if !s.activePetIsTemporaryGuardian(ctx) {
-			s.unsummonPet(ctx, petSaveNotInSlot)
+			s.removePet(ctx, petSaveNotInSlot, true)
 		}
 		// Totem::Update (Totem.cpp:47-57): a totem unsummons when its
 		// owner is not alive. Go runs no per-totem update tick, so the
@@ -1479,7 +1479,7 @@ func (s *session) completeSpiritOfRedemptionDeath(ctx context.Context) {
 	// The deferred cascade keeps the same guardian exemption as the
 	// immediate one above (TempSummon::Update has no owner-death arm).
 	if !s.activePetIsTemporaryGuardian(ctx) {
-		s.unsummonPet(ctx, petSaveNotInSlot)
+		s.removePet(ctx, petSaveNotInSlot, true)
 	}
 	// Deferred Totem::Update owner-death unsummon (Totem.cpp:47-57),
 	// landing with the deferred JUST_DIED cascade.
@@ -2315,7 +2315,7 @@ func (s *session) handleRepopRequest(ctx context.Context, payload []byte) bool {
 	// RemovePet, which never touches TempSummons, so temporary guardians
 	// survive the repop like they survive the JUST_DIED cascade.
 	if !s.activePetIsTemporaryGuardian(ctx) {
-		s.unsummonPet(ctx, petSaveNotInSlot)
+		s.removePet(ctx, petSaveNotInSlot, true)
 	}
 	s.buildPlayerRepop(ctx, false)
 	s.repopAtGraveyard(ctx)

@@ -628,4 +628,38 @@ func (s *Server) updatePetRuntime(ctx context.Context, now time.Time, diff time.
 		// GROUP_UPDATE_FLAG_PET_CUR_POWER arm on the owner's mask,
 		// Unit.cpp:9645) — C++ never pushes it immediately.
 	}
+	// Player::Update (Player.cpp:1359-1361): a live pet beyond the map
+	// visibility range from its owner, and not possessed, is dismissed
+	// (RemovePet NOT_IN_SLOT, reagents return) instead of lingering.
+	for _, petMotion := range motions {
+		motion := petMotion.motion
+		s.motionMu.Lock()
+		m := s.findCreatureMotionLocked(petMotion.mapID, petMotion.instanceID, motion.GUID)
+		if m == nil || m.Health == 0 {
+			s.motionMu.Unlock()
+			continue
+		}
+		ownerGUID, possessed, x, y, z := m.OwnerGUID, m.Possessed, m.X, m.Y, m.Z
+		s.motionMu.Unlock()
+		owner := s.findSessionByGUID(ownerGUID)
+		if owner == nil || owner.player == nil || !owner.worldReady.Load() || owner.player.PetGUID != motion.GUID {
+			continue
+		}
+		if owner.player.Map != petMotion.mapID || owner.player.InstanceID != petMotion.instanceID || possessed {
+			continue
+		}
+		if s.Config.VisibilityDistanceContinents <= 0 {
+			continue
+		}
+		if distance3D(x, y, z, owner.player.X, owner.player.Y, owner.player.Z) <= float64(s.Config.VisibilityDistanceContinents) {
+			continue
+		}
+		// TempSummon::Update (TemporarySummon.cpp:66-170) has no
+		// owner-distance arm: a spell-duration guardian outlives its
+		// owner at range, unlike the genuine pet RemovePet dismisses.
+		if owner.activePetIsTemporaryGuardian(ctx) {
+			continue
+		}
+		owner.removePet(ctx, petSaveNotInSlot, true)
+	}
 }

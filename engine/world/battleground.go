@@ -4786,6 +4786,33 @@ func (s *session) resumeAFKIdleProgression() {
 
 // handleReportPvPAfk processes CMSG_REPORT_PVP_AFK (0x3E4).
 // Reference: WorldSession::HandleReportPvPAFK (BattleGroundHandler.cpp:795) and Player::ReportedAfkBy (Player.cpp:22524).
+// updateAfkReportWindows is the world-tick twin of Player::UpdateAfkReport
+// (Player.cpp:20715-20721): the 15-reports-per-5-minutes window re-arms on
+// the first tick at or after expiry (timer <= currTime), whether or not any
+// report happens — a report-anchored lazy reset alone lets a window span
+// two C++ windows and block reports C++ allows.
+func (s *Server) updateAfkReportWindows(now time.Time) {
+	if s == nil {
+		return
+	}
+	s.sessionsMu.RLock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for sess := range s.sessions {
+		if sess.worldReady.Load() && sess.player != nil {
+			sessions = append(sessions, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range sessions {
+		sess.writeMu.Lock()
+		if sess.afkReportWindowEnd.IsZero() || !now.Before(sess.afkReportWindowEnd) {
+			sess.afkReportWindowEnd = now.Add(5 * time.Minute)
+			sess.afkReportedCount = 0
+		}
+		sess.writeMu.Unlock()
+	}
+}
+
 func (s *session) handleReportPvPAfk(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil {
 		return true
@@ -4839,13 +4866,15 @@ func (s *session) handleReportPvPAfk(ctx context.Context, payload []byte) bool {
 
 	// Player::CanReportAfkDueToLimit (Player.cpp:22514-22521): a player can complain
 	// about 15 people per 5 minutes. The window resets on a 5-minute timer
-	// (Player::UpdateAfkReport, Player.cpp:20715-20721), evaluated lazily here.
+	// (Player::UpdateAfkReport, Player.cpp:20715-20721), owned by the world
+	// tick (updateAfkReportWindows); the lazy check here is only a backstop
+	// for a session whose tick sweep has not run yet.
 	// The budget is consumed only for a fresh, non-debuffed report: C++ short-circuits
 	// CanReportAfkDueToLimit() after the duplicate/aura arms (Player.cpp:22532), so
 	// duplicate or already-debuffed reports cost the reporter nothing.
 	now := time.Now()
 	s.writeMu.Lock()
-	if now.After(s.afkReportWindowEnd) {
+	if s.afkReportWindowEnd.IsZero() || !now.Before(s.afkReportWindowEnd) {
 		s.afkReportWindowEnd = now.Add(5 * time.Minute)
 		s.afkReportedCount = 0
 	}

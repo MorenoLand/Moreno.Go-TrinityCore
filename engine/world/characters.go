@@ -4880,7 +4880,10 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 		if s.activePetIsTemporaryGuardian(ctx) {
 			s.despawnTemporaryGuardian(ctx)
 		} else {
-			s.unsummonPet(ctx, petSaveAsCurrent)
+			// WorldSession::LogoutPlayer (WorldSession.cpp:574): RemovePet
+			// (nullptr, PET_SAVE_AS_CURRENT, true) — reagents return, and
+			// a warlock's non-imp demon unslots instead of staying current.
+			s.removePet(ctx, petSaveAsCurrent, true)
 		}
 	}
 	// WorldSession::LogoutPlayer (WorldSession.cpp:566-567): drain any far

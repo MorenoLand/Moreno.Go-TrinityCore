@@ -329,11 +329,7 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		// contested-PvP flag and timer die on teleport. The
 		// ClearUnitState(UNIT_STATE_ATTACK_PLAYER) term has no Go model (no
 		// per-unit state field).
-		if s.player.PlayerFlags&playerFlagContestedPVP != 0 {
-			s.player.PlayerFlags &^= playerFlagContestedPVP
-			s.contestedPVPEnd = time.Time{}
-			s.sendPlayerUpdate()
-		}
+		s.resetContestedPvP()
 		// Player.cpp:1809-1817: a far teleport whose target map differs from
 		// the battleground's leaves the BG without teleporting to the entry
 		// point (LeaveBattleground(false)). activeBattlegroundMap is the
@@ -986,6 +982,9 @@ func (s *session) handleCmdGMOn(ctx context.Context) bool {
 	if s.player != nil {
 		s.player.ExtraFlags |= playerExtraGMOn
 		s.player.PlayerFlags |= playerFlagGM
+		// Player::SetGameMaster(true) (Player.cpp:2452) calls
+		// ResetContestedPvP() unconditionally on the GM-on arm.
+		s.resetContestedPvP()
 		s.gmVisibilityDetect = s.security
 		s.updateWorldReadyGM()
 		s.persistExtraFlags()
@@ -1175,6 +1174,10 @@ func (s *session) handleCmdGMVisible(ctx context.Context, args []string) bool {
 	s.player.ExtraFlags |= playerExtraGMInvisible
 	s.player.ExtraFlags |= playerExtraGMOn
 	s.player.PlayerFlags |= playerFlagGM
+	// Player::SetGMVisible(false) calls SetGameMaster(true)
+	// (Player.cpp:2504-2523), which calls ResetContestedPvP()
+	// (Player.cpp:2452) unconditionally on the GM-on arm.
+	s.resetContestedPvP()
 	s.gmVisibilityDetect = s.security
 	s.updateWorldReadyGM()
 	s.persistExtraFlags()
