@@ -847,6 +847,11 @@ type session struct {
 	lastBreathTick            time.Time
 	inDarkWater               bool
 	darkWaterCell             int64
+	inLava                    bool // Player::ProcessTerrainStatusUpdate UNDERWATER_INLAVA (Player.cpp:24547-24551)
+	fireTimer                 int32
+	lastFireTick              time.Time
+	drunkTimerMs              int32 // Player::Update m_drunkTimer (Player.cpp:1284-1287): accumulates while drunk, reset only by HandleSobering
+	lastDrunkTick             time.Time
 	lastLiquidEntry           uint32 // LiquidType entry of the liquid the player last swam in (Unit::_lastLiquid, Unit.cpp:3307-3318)
 	fatigueTimer              int32
 	lastFatigueTick           time.Time
@@ -1907,6 +1912,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateCorpseExpiry(ctx)
 			s.updateItemDurations(ctx)
 			s.updatePlayerUnderwater(ctx, now)
+			s.updatePlayerSobering(ctx, now)
 			s.updateInstanceResets(ctx, now)
 			s.updateHomebindTimers(ctx, diff)
 			s.sweepIdleConnections(now)
@@ -3623,7 +3629,7 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) {
 		}
 	}()
 	defer close(closed)
-	state := &session{server: s, conn: conn, legitimate: make(map[uint64]struct{}), characterNames: make(map[uint64]enumCharacter), auras: make(map[uint32]struct{}), auraSlots: make(map[uint32]uint8), channels: make(map[string]struct{}), timeSyncPending: make(map[uint32]uint32), scale: 1, breathTimer: -1, fatigueTimer: -1, schoolLockouts: make(map[uint32]int64), instanceValid: true}
+	state := &session{server: s, conn: conn, legitimate: make(map[uint64]struct{}), characterNames: make(map[uint64]enumCharacter), auras: make(map[uint32]struct{}), auraSlots: make(map[uint32]uint8), channels: make(map[string]struct{}), timeSyncPending: make(map[uint32]uint32), scale: 1, breathTimer: -1, fatigueTimer: -1, fireTimer: -1, schoolLockouts: make(map[uint32]int64), instanceValid: true}
 	state.resetTimeoutTime(false)
 	// WorldSocket::Start/CheckIpCallback (WorldSocket.cpp:49): the connect
 	// handshake rejects a banned source IP with the 1-byte AUTH_REJECT form

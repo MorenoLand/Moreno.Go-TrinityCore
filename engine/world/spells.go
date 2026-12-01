@@ -55584,7 +55584,9 @@ func (s *session) handleEffectInebriate(ctx context.Context, spell wotlk.Spell, 
 // UpdateObjectVisibility) rides the non-forced visibility mark below; the
 // INVISIBILITY_DRUNK detect flag stays unmodeled (Go's stealth model tracks
 // no invisibility-detect flags), so there is no self re-stream. The drunk
-// sobering timer reset rides the existing decay arm (player_state.go:2591).
+// sobering timer reset rides the live decay arm (drowning.go:
+// handleSoberingTick, Player::Update Player.cpp:1284-1287); the login
+// catch-up decay lives in player_state.go (load path).
 func (s *session) setPlayerDrunkValue(ctx context.Context, itemID uint32, newDrunk uint8) {
 	if s == nil || s.server == nil || s.player == nil {
 		return

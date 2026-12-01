@@ -607,8 +607,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["IsAFK"] = luaNoArgs(func() any { return state.PlayerFlags&playerFlagAFK != 0 })
 	methods["IsDND"] = luaNoArgs(func() any { return state.PlayerFlags&playerFlagDND != 0 })
 	// GetChatTag is Player::GetChatTag (PlayerMethods.h:1328-1332;
-	// Player.cpp:1642-1654): the AFK/DND/GM bits of the chat.go tag
-	// helper, DEV never set (no developer-flag model in Go).
+	// Player.cpp:1642-1654): the AFK/DND/GM/DEV bits of the chat.go tag
+	// helper (DEV set when PLAYER_FLAGS_DEVELOPER is present).
 	methods["GetChatTag"] = luaNoArgs(func() any { return s.chatTag() })
 	// ToggleAFK/ToggleDND are Player::ToggleAFK/ToggleDND
 	// (Player.cpp:1628-1640): the flag flip plus client update via the

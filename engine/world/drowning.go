@@ -218,9 +218,14 @@ func (s *session) handleDrowningTick(ctx context.Context, now time.Time) {
 		if s.breathTimer < 0 {
 			// Drowning tick (Player.cpp:879-885): re-arm to 1 second so damage
 			// fires per second like C++, not once per world tick, and add the
-			// urand(0, level-1) term.
+			// urand(0, level-1) term. Level is floored at 1: rand.Intn(0)
+			// panics, and C++ urand(0, level-1) is degenerate at level 0.
 			s.breathTimer += 1000
-			damage := s.player.MaxHealth/5 + uint32(rand.Intn(int(s.player.Level)))
+			level := int(s.player.Level)
+			if level < 1 {
+				level = 1
+			}
+			damage := s.player.MaxHealth/5 + uint32(rand.Intn(level))
 			s.environmentalDamage(ctx, damageDrowning, damage)
 		}
 	} else if s.breathTimer != -1 {
@@ -348,8 +353,14 @@ func (s *session) handleFatigueTick(ctx context.Context, now time.Time) {
 			// Reset timer to 1 second so damage ticks every 1000ms
 			s.fatigueTimer += 1000
 			if s.player.Health > 0 && !isGhost {
-				// Player.cpp:916-917: GetMaxHealth()/5 + urand(0, level-1)
-				damage := s.player.MaxHealth/5 + uint32(rand.Intn(int(s.player.Level)))
+				// Player.cpp:916-917: GetMaxHealth()/5 + urand(0, level-1).
+				// Level is floored at 1: rand.Intn(0) panics, and C++
+				// urand(0, level-1) is degenerate at level 0.
+				level := int(s.player.Level)
+				if level < 1 {
+					level = 1
+				}
+				damage := s.player.MaxHealth/5 + uint32(rand.Intn(level))
 				s.environmentalDamage(ctx, damageExhausted, damage)
 			} else if isGhost {
 				s.repopAtGraveyard(ctx)
@@ -374,13 +385,178 @@ func (s *session) handleFatigueTick(ctx context.Context, now time.Time) {
 	}
 }
 
+// setInLava tracks lava contact (TC Player::ProcessTerrainStatusUpdate,
+// Player.cpp:24547-24551: UNDERWATER_INLAVA). Entering lava arms the fire
+// timer at its 1s max; leaving it disables the timer silently — C++
+// never sends a FIRE_TIMER start or stop packet (Player.cpp:940-960).
+func (s *session) setInLava(inLava bool) {
+	if s.inLava == inLava {
+		return
+	}
+	s.inLava = inLava
+	if inLava {
+		if s.fireTimer == -1 {
+			s.fireTimer = maxFireTimerMs
+		}
+		s.lastFireTick = time.Now()
+	} else {
+		s.fireTimer = -1
+	}
+}
+
+// handleFireTick is the FIRE_TIMER leg of Player::HandleDrowning
+// (Player.cpp:939-960): while in lava contact the 1s timer counts down
+// and each expiry deals urand(600, 700) DAMAGE_LAVA, re-arming to 1s.
+// The liquid-spell gate (Player.cpp:939: `_lastLiquid->SpellID`) skips
+// the leg when the current liquid carries a spell; out of lava the timer
+// is disabled silently, with no stop packet. The slime leg is commented
+// out in C++ — nothing to port.
+func (s *session) handleFireTick(ctx context.Context, now time.Time) {
+	if s.player == nil {
+		return
+	}
+	if !s.inLava {
+		s.fireTimer = -1
+		return
+	}
+	if s.lastLiquidEntry != 0 && s.server != nil && s.server.Data != nil {
+		if spellID, ok := s.server.Data.LiquidTypeSpellID(s.lastLiquidEntry); ok && spellID != 0 {
+			s.fireTimer = -1
+			return
+		}
+	}
+	if s.fireTimer == -1 {
+		s.fireTimer = s.fireTimerMax()
+		s.lastFireTick = now
+		return
+	}
+	if s.lastFireTick.IsZero() {
+		s.lastFireTick = now
+		return
+	}
+	diffMs := int32(now.Sub(s.lastFireTick).Milliseconds())
+	if diffMs <= 0 {
+		return
+	}
+	s.lastFireTick = now
+	s.fireTimer -= diffMs
+	if s.fireTimer < 0 {
+		s.fireTimer += 1000
+		s.environmentalDamage(ctx, damageLava, uint32(600+rand.Intn(101)))
+	}
+}
+
+// handleSoberingTick is the drunk-decay arm of Player::Update
+// (Player.cpp:1284-1287) + Player::HandleSobering (Player.cpp:979-986):
+// while drunk the timer accumulates and each crossing of 9s decrements
+// the drunken value by 1 through SetDrunkValue, resetting the timer to 0
+// (overshoot discarded, not subtracted). The timer field persists across
+// sober periods, as m_drunkTimer does in C++ (reset only in
+// HandleSobering); lastDrunkTick refreshes every tick so a returning
+// drunk period never inherits a stale wall-clock delta.
+func (s *session) handleSoberingTick(ctx context.Context, now time.Time) {
+	if s.lastDrunkTick.IsZero() {
+		s.lastDrunkTick = now
+		return
+	}
+	diffMs := int32(now.Sub(s.lastDrunkTick).Milliseconds())
+	s.lastDrunkTick = now
+	if diffMs <= 0 || s.player == nil || s.player.DrunkenState == 0 {
+		return
+	}
+	s.drunkTimerMs += diffMs
+	if s.drunkTimerMs > 9*1000 {
+		s.drunkTimerMs = 0
+		s.setPlayerDrunkValue(ctx, 0, uint8(s.player.DrunkenState)-1)
+	}
+}
+
+// updatePlayerSobering ticks the drunk-decay arm for every live session.
+// Unlike updatePlayerUnderwater it is not filtered to drunk players:
+// the tick must refresh lastDrunkTick every pass, mirroring the
+// per-update p_time accumulation in Player::Update.
+func (s *Server) updatePlayerSobering(ctx context.Context, now time.Time) {
+	s.sessionsMu.RLock()
+	var sessions []*session
+	for sess := range s.sessions {
+		if sess.worldReady.Load() && sess.player != nil {
+			sessions = append(sessions, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+
+	for _, sess := range sessions {
+		sess.handleSoberingTick(ctx, now)
+	}
+}
+
 // stopMirrorTimers stops all active mirror timers.
 // Mirrors Player::StopMirrorTimers (Player.cpp:848-853).
 func (s *session) stopMirrorTimers() {
-	s.fatigueTimer, s.breathTimer = -1, -1
+	s.fatigueTimer, s.breathTimer, s.fireTimer = -1, -1, -1
 	s.stopMirrorTimer(mirrorTimerFatigue)
 	s.stopMirrorTimer(mirrorTimerBreath)
 	s.stopMirrorTimer(mirrorTimerFire)
+}
+
+// fatigueTimerMax mirrors Player::getMaxTimer(FATIGUE_TIMER)
+// (Player.cpp:811-823): 60s, or DISABLED_MIRROR_TIMER (-1) when the
+// player is dead or security >= DisableFatigue (C++ default SEC_CONSOLE
+// = 4, World.cpp:1095-1097). The dead `MirrorTimerType(FATIGUE_TIMER)`
+// condition (Player.cpp:817) is 0, always false — nothing to port.
+func (s *session) fatigueTimerMax() int32 {
+	if s.player == nil || s.isDeadOrGhost() || int(s.security) >= s.disableFatigueSecurity() {
+		return -1
+	}
+	return maxFatigueTimerMs
+}
+
+func (s *session) disableFatigueSecurity() int {
+	if s != nil && s.server != nil {
+		return s.server.Config.DisableFatigue
+	}
+	return 4
+}
+
+// breathTimerMaxOrDisabled mirrors Player::getMaxTimer(BREATH_TIMER)
+// (Player.cpp:824-831) with its DISABLED leg: -1 when dead, when the
+// WATER_BREATHING (82) aura is up, or security >= CONFIG_DISABLE_BREATHING
+// (C++ default SEC_CONSOLE = 4; Go carries no DisableBreathing knob, so
+// the C++ default is used). Otherwise the 155-scaled max.
+func (s *session) breathTimerMaxOrDisabled() int32 {
+	if s.player == nil || s.isDeadOrGhost() || s.hasAuraType(spellAuraWaterBreathing) || s.security >= 4 {
+		return -1
+	}
+	return s.breathTimerMax()
+}
+
+// fireTimerMax mirrors Player::getMaxTimer(FIRE_TIMER) (Player.cpp:832-835):
+// 1s, or DISABLED_MIRROR_TIMER (-1) when dead.
+func (s *session) fireTimerMax() int32 {
+	if s.player == nil || s.isDeadOrGhost() {
+		return -1
+	}
+	return maxFireTimerMs
+}
+
+// isMirrorTimerActive mirrors Player::IsMirrorTimerActive (Player.cpp:855-858)
+// literally: true only when the timer is exactly at its max (the tick it
+// was set). That includes the DISABLED == DISABLED quirk (e.g. a dead or
+// GM player whose timer and max are both -1). This is NOT "timer running":
+// mid-countdown the predicate is false. The LFG fatigue gate
+// (LFGMgr.cpp:1535, lfg.go:5027) therefore fires only on the entry tick
+// in C++ too — a probable C++ bug (a not-equal-to-DISABLED test was
+// intended), ported as written; C++ is the authority.
+func (s *session) isMirrorTimerActive(timerType uint32) bool {
+	switch timerType {
+	case mirrorTimerFatigue:
+		return s.fatigueTimer == s.fatigueTimerMax()
+	case mirrorTimerBreath:
+		return s.breathTimer == s.breathTimerMaxOrDisabled()
+	case mirrorTimerFire:
+		return s.fireTimer == s.fireTimerMax()
+	}
+	return false
 }
 
 // isFatigueActive returns true if the player is in dark water or currently regenerating fatigue.
@@ -389,7 +565,7 @@ func (s *session) isFatigueActive() bool {
 	if s == nil {
 		return false
 	}
-	return s.inDarkWater || (s.fatigueTimer > 0 && s.fatigueTimer < maxFatigueTimerMs)
+	return s.isMirrorTimerActive(mirrorTimerFatigue)
 }
 
 // isBreathActive returns true if the player is underwater or currently regenerating breath.
@@ -398,7 +574,7 @@ func (s *session) isBreathActive() bool {
 	if s == nil {
 		return false
 	}
-	return s.isSwimming || (s.breathTimer > 0 && s.breathTimer < maxBreathTimerMs)
+	return s.isMirrorTimerActive(mirrorTimerBreath)
 }
 
 // updatePlayerUnderwater iterates over active sessions and processes drowning/breath and fatigue ticks.
@@ -408,7 +584,8 @@ func (s *Server) updatePlayerUnderwater(ctx context.Context, now time.Time) {
 	for sess := range s.sessions {
 		if sess.worldReady.Load() && sess.player != nil &&
 			(sess.isSwimming || sess.breathTimer != -1 ||
-				sess.inDarkWater || (sess.fatigueTimer != -1 && sess.fatigueTimer < maxFatigueTimerMs)) {
+				sess.inDarkWater || (sess.fatigueTimer != -1 && sess.fatigueTimer < maxFatigueTimerMs) ||
+				sess.inLava || sess.fireTimer != -1) {
 			sessions = append(sessions, sess)
 		}
 	}
@@ -417,5 +594,6 @@ func (s *Server) updatePlayerUnderwater(ctx context.Context, now time.Time) {
 	for _, sess := range sessions {
 		sess.handleDrowningTick(ctx, now)
 		sess.handleFatigueTick(ctx, now)
+		sess.handleFireTick(ctx, now)
 	}
 }

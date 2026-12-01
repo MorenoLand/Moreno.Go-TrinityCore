@@ -1098,14 +1098,23 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 	// into dark water starts fatigue without a swim-flag transition;
 	// the swim-exit arm above already cleared it. Transport riders are
 	// skipped, matching the !GetTransport() gate in C++.
-	if !vehicleMover && !possessedMover && s.isSwimming && s.player != nil && s.player.TransportGUID == 0 {
+	// Lava state rides the same cell-change query (Player.cpp:24547-24551:
+	// UNDERWATER_INLAVA from the magma type bit + IN_CONTACT =
+	// IN_WATER | UNDER_WATER | WATER_WALK, Map.h:153), but it is NOT
+	// swimming-gated: wading in shallow lava or water-walking on it
+	// still burns, as in C++.
+	if !vehicleMover && !possessedMover && s.player != nil && s.player.TransportGUID == 0 {
 		if key := terrainLiquidCellKey(s.player.X, s.player.Y); key != s.darkWaterCell {
 			s.darkWaterCell = key
 			status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight)
-			s.setInDarkWater(status != liquidStatusNoWater && data.typeFlags&liquidTypeDarkWater != 0)
-			if info.Flags&movementFlying == 0 {
-				s.updateLiquidSpell(ctx)
+			if s.isSwimming {
+				s.setInDarkWater(status != liquidStatusNoWater && data.typeFlags&liquidTypeDarkWater != 0)
+				if info.Flags&movementFlying == 0 {
+					s.updateLiquidSpell(ctx)
+				}
 			}
+			s.setInLava(status != liquidStatusNoWater && data.typeFlags&liquidTypeMagma != 0 &&
+				status&(liquidStatusInWater|liquidStatusUnderWater|liquidStatusWaterWalk) != 0)
 		}
 	}
 
