@@ -394,6 +394,8 @@ type Server struct {
 	lastSpiritWave         time.Time
 	lastCorpseExpiry       time.Time
 	lastItemDurationTick   time.Time
+	lastEnchantTimeTick    time.Time
+	lastSoulboundTradeTick time.Time
 	spiritReviveQueue      map[uint64]uint64            // playerGUID -> spiritGuideGUID
 	spiritResurrectPending map[uint64]spiritWavePending // playerGUID -> wave visual pass (resurrect due 500ms later)
 	// corpseMu guards the corpse GUID registry and the bones registry
@@ -1911,6 +1913,8 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateSpiritHealerResurrectWaves(ctx, now)
 			s.updateCorpseExpiry(ctx)
 			s.updateItemDurations(ctx)
+			s.updateEnchantTimes(ctx)
+			s.updateSoulboundTradeItems(ctx)
 			s.updatePlayerUnderwater(ctx, now)
 			s.updatePlayerSobering(ctx, now)
 			s.updateInstanceResets(ctx, now)

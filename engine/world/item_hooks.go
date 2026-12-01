@@ -645,3 +645,132 @@ func (s *session) tickItemDurations(ctx context.Context, elapsed int64) {
 		s.sendPlayerUpdate()
 	}
 }
+
+// updateEnchantTimes mirrors Player::UpdateEnchantTime as driven by
+// Player::Update (Player.cpp:1315, 13770-13792): while online, every carried
+// item's enchantment durations tick down and slots crossing zero lose their
+// enchantment — ApplyEnchantment(item, slot, false) then
+// ClearEnchantment(slot) (Player.cpp:13782-13787). C++ keeps the durations
+// in the m_enchantDuration list (populated by AddEnchantmentDurations,
+// Player.cpp:13794-13806); Go keeps them in the item_instance enchantments
+// column (slot*3+1, milliseconds, like the temp-enchant writes), so the tick
+// reads the column directly and AddEnchantmentDurations needs no list.
+// C++ ticks in milliseconds per Player::Update; Go ticks in whole seconds
+// like the item-duration sweep above.
+func (s *Server) updateEnchantTimes(ctx context.Context) {
+	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return
+	}
+	now := time.Now()
+	if !s.lastEnchantTimeTick.IsZero() && now.Sub(s.lastEnchantTimeTick) < time.Second {
+		return
+	}
+	elapsed := int64(1)
+	if !s.lastEnchantTimeTick.IsZero() {
+		elapsed = int64(now.Sub(s.lastEnchantTimeTick).Seconds())
+	}
+	s.lastEnchantTimeTick = now
+	if elapsed <= 0 {
+		return
+	}
+	s.sessionsMu.RLock()
+	var loaded []*session
+	for sess := range s.sessions {
+		if sess != nil && sess.playerLoaded && sess.player != nil {
+			loaded = append(loaded, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range loaded {
+		sess.tickEnchantTimes(ctx, elapsed*1000)
+	}
+}
+
+// tickEnchantTimes decrements one online player's enchantment durations by
+// elapsedMs and expires the slots that crossed zero. A slot with no
+// enchantment id or no duration is not tracked (the C++ stale-entry arm,
+// Player.cpp:13776-13779, cannot arise — the id and duration live in the
+// same triple). Expiry mirrors the cancel-temp-enchant arm
+// (ItemHandler.cpp:1162-1166): the slot triple is zeroed and the equipped
+// stat mods re-derived; the C++ ApplyEnchantment EQUIP_SPELL remove arm
+// (Player.cpp:13977-14000) sheds the enchant's equip-spell auras for
+// equipped items, and the expiry tail mirrors tickItemDurations above.
+// Charges are preserved on a plain decrement (C++ SetEnchantmentDuration
+// touches duration only); only an expired slot zeroes the whole triple,
+// matching Item::ClearEnchantment (Item.cpp:876-884).
+func (s *session) tickEnchantTimes(ctx context.Context, elapsedMs int64) {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	db := s.server.CharactersStore.DB
+	rows, err := db.QueryContext(ctx, `SELECT ci.item, ci.bag, ci.slot, COALESCE(ii.enchantments, '')
+		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
+		WHERE ci.guid = ? AND COALESCE(ii.enchantments, '') <> ''`, s.playerGUID)
+	if err != nil {
+		return
+	}
+	type enchantedItem struct {
+		guid, bag, slot int64
+		raw             string
+	}
+	items := make([]enchantedItem, 0)
+	for rows.Next() {
+		var item enchantedItem
+		if rows.Scan(&item.guid, &item.bag, &item.slot, &item.raw) == nil && item.guid != 0 {
+			items = append(items, item)
+		}
+	}
+	rows.Close()
+	expired := false
+	for _, item := range items {
+		var fields [36]uint32
+		for i, f := range strings.Fields(item.raw) {
+			if i >= 36 {
+				break
+			}
+			if v, err := strconv.ParseUint(f, 10, 32); err == nil {
+				fields[i] = uint32(v)
+			}
+		}
+		equipped := item.bag == 0 && uint8(item.slot) < equipSlotEnd
+		changed := false
+		for slot := 0; slot < 12; slot++ {
+			base := slot * 3
+			enchantID, duration := fields[base], fields[base+1]
+			if enchantID == 0 || duration == 0 {
+				continue
+			}
+			if int64(duration) <= elapsedMs {
+				if equipped && s.server.Data != nil {
+					if enchant, found, derr := s.server.Data.SpellItemEnchantment(enchantID); derr == nil && found {
+						for i, effect := range enchant.Effects {
+							if effect != itemEnchantmentTypeEquipSpell || enchant.EffectArg[i] == 0 {
+								continue
+							}
+							s.removeAurasDueToItemSpell(enchant.EffectArg[i], uint64(item.guid))
+						}
+					}
+				}
+				fields[base], fields[base+1], fields[base+2] = 0, 0, 0
+				changed = true
+				expired = true
+				continue
+			}
+			fields[base+1] = duration - uint32(elapsedMs)
+			changed = true
+		}
+		if !changed {
+			continue
+		}
+		parts := make([]string, 36)
+		for i := 0; i < 36; i++ {
+			parts[i] = strconv.FormatUint(uint64(fields[i]), 10)
+		}
+		_, _ = db.ExecContext(ctx, `UPDATE item_instance SET enchantments = ? WHERE guid = ?`, strings.Join(parts, " "), item.guid)
+	}
+	if expired {
+		s.syncEquipmentCache(ctx)
+		_ = s.sendInventoryItems(ctx)
+		s.sendPlayerUpdate()
+	}
+}

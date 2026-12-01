@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -800,9 +801,9 @@ func (s *session) tradeItemCanBeTraded(ctx context.Context, itemGUID uint64, bag
 // bind time) against the owner's total played time. On expiry it runs
 // ClearSoulboundTradeable (Item.cpp:1176-1186): the BOP_TRADEABLE flag is
 // removed and the item_soulbound_trade_data row deleted. Go evaluates the
-// owner's last-saved total played time (no live per-second tick like C++'s
-// Player::Update arm, Player.cpp:1082); the login-time sweep in
-// validateInventoryTradeData covers the rest.
+// owner's last-saved total played time; the per-second sweep in
+// tickSoulboundTradeItems and the login-time sweep in
+// validateInventoryTradeData cover the rest.
 func (s *session) soulboundTradeExpired(ctx context.Context, itemGUID uint64) bool {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.player == nil {
 		return false
@@ -835,6 +836,67 @@ func (s *session) clearSoulboundTradeable(ctx context.Context, itemGUID uint64) 
 	cdb := s.server.CharactersStore.DB
 	_, _ = cdb.ExecContext(ctx, `UPDATE item_instance SET flags = flags & ? WHERE guid = ?`, ^int64(itemInstanceFlagBOPTradeable), itemGUID)
 	_, _ = cdb.ExecContext(ctx, `DELETE FROM item_soulbound_trade_data WHERE itemGuid = ?`, itemGUID)
+}
+
+// updateSoulboundTradeItems mirrors Player::UpdateSoulboundTradeItems as
+// driven by Player::Update (Player.cpp:1082, 13729-13740): every second the
+// owner's tradeable set is swept and entries whose 2h window expired are
+// cleared (Item::CheckSoulboundTradeExpire, Item.cpp:1188-1195). Go keeps no
+// per-player set — the item_soulbound_trade_data row is the membership — so
+// the sweep runs the same expiry check (soulboundTradeExpired) over the
+// owner's rows. The garbage-data leg (items gone or no longer owned) needs
+// no port: the row is deleted wherever the item leaves the game
+// (clearSoulboundTradeable on destroy/store), and rows for items in mail or
+// auction transit are kept in C++ too (RemoveItem erases only the set
+// entry). The sweep reads the owner's last-saved total played time, the
+// same basis as the trade-offer check.
+func (s *Server) updateSoulboundTradeItems(ctx context.Context) {
+	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return
+	}
+	now := time.Now()
+	if !s.lastSoulboundTradeTick.IsZero() && now.Sub(s.lastSoulboundTradeTick) < time.Second {
+		return
+	}
+	s.lastSoulboundTradeTick = now
+	s.sessionsMu.RLock()
+	var loaded []*session
+	for sess := range s.sessions {
+		if sess != nil && sess.playerLoaded && sess.player != nil {
+			loaded = append(loaded, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range loaded {
+		sess.tickSoulboundTradeItems(ctx)
+	}
+}
+
+// tickSoulboundTradeItems runs the per-second soulbound-trade sweep for one
+// online player: every item_soulbound_trade_data row for an item in this
+// player's inventory gets the expiry check, which clears the BOP_TRADEABLE
+// flag and deletes the row once the window has passed.
+func (s *session) tickSoulboundTradeItems(ctx context.Context) {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.player == nil {
+		return
+	}
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT d.itemGuid
+		FROM item_soulbound_trade_data AS d JOIN character_inventory AS ci ON ci.item = d.itemGuid
+		WHERE ci.guid = ?`, s.playerGUID)
+	if err != nil {
+		return
+	}
+	var guids []uint64
+	for rows.Next() {
+		var guid int64
+		if rows.Scan(&guid) == nil && guid != 0 {
+			guids = append(guids, uint64(guid))
+		}
+	}
+	rows.Close()
+	for _, guid := range guids {
+		s.soulboundTradeExpired(ctx, guid)
+	}
 }
 
 // tradeTaplistAllows mirrors the allowed-looter leg of Item::IsBindedNotWith
