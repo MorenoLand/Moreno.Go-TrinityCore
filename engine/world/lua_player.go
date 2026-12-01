@@ -1325,9 +1325,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// range + emote two-side gates the client chat path uses — with the
 	// OnPlayerChat hook fired first (cancel drops, rewrite wins, per
 	// firePlayerChatHook). Whisper forces LANG_UNIVERSAL unless
-	// LANG_ADDON and announces the target's AFK/DND reply; the
-	// accept-whispers flip has no Go model (see commands.go) so it is
-	// skipped, and an offline receiver drops silently instead of
+	// LANG_ADDON and announces the target's AFK/DND reply; a non-GM
+	// sender who does not accept whispers auto-enables it on the first
+	// whisper to a non-GM (Player.cpp:21045-21049, the client-typed twin
+	// at chat.go:536-542). An offline receiver drops silently instead of
 	// tripping the C++ ASSERT. The SendUnit* twins are the UnitMethods
 	// registrations Eluna puts on the Player metatable too
 	// (LuaFunctions.cpp:1356-1357): unit->Say/Yell/Whisper/TextEmote
@@ -1409,6 +1410,15 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		s.server.broadcastChat(s, receiver, chatWhisper, language, rewritten, "", 0)
 		if language != languageAddon {
+			// Player::Whisper (Player.cpp:21045-21049): a non-GM sender
+			// who does not accept whispers auto-enables it on the first
+			// whisper to a non-GM, with the LANG_COMMAND_WHISPERON
+			// sysmessage. Addon messages skip this (Player.cpp:21038).
+			if s.player != nil && !s.acceptsWhispers() && !chatGMMode(s) && !chatGMMode(receiver) {
+				s.player.ExtraFlags |= playerExtraAcceptWhispers
+				s.persistExtraFlags()
+				s.sendSysMessage("Whisper accepting on.") // LANG_COMMAND_WHISPERON
+			}
 			s.announceChatAutoReply(receiver)
 		}
 		return []any{}, nil
@@ -1458,43 +1468,54 @@ func (s *session) luaPlayer() *scripting.Object {
 		packet := protocol.BuildChatMessage(chatType, languageUniversal, s.player.GUID, receiverGUID, text, "")
 		return nil, receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
 	}
-	// Talk is Unit::Talk(uint32 textId, ChatMsg msgType, float textRange, WorldObject const* target)
-	// (Unit.cpp:14074-14087) for the CHAT_MSG_SAY leg: resolves the broadcast_text row by ID and
-	// sends it as a CHAT_MSG_SAY (0x01) packet from this player to players in say range
-	// (CONFIG_LISTEN_RANGE_SAY, the PlayerDistWorker leg), with the self-write plus
-	// broadcastToSetWithin shape of sendAchievementEarnedChat. The creature twin is
-	// broadcastCreatureTalk (lua_creature_events.go:1196); the player surface had no
-	// broadcast-text Talk until this bridge — player:Say takes a raw string, so the brewfest
-	// barker bunny aura (43259-43262) could not speak. DELTA: C++ localizes per receiver locale
-	// and the sender's gender (BroadcastText::GetText); Go reads the enUS Text column only (the
-	// WhisperText precedent). The target argument C++ passes (the speaker itself, for $N
-	// substitution) has no Go model. A missing row drops silently (the C++ log-and-return arm).
-	// No chat hook fires: scripted Talk is not player-typed chat.
-	methods["Talk"] = func(ctx context.Context, args []any) ([]any, error) {
-		textID, err := luaUint32Arg(args, 0)
-		if err != nil {
-			return nil, err
-		}
-		if s.server == nil || s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+	// Talk/YellText/EmoteText are the Player::Say/Yell/TextEmote (uint32
+	// textId) overloads (Player.cpp:20985-21019) via Unit::Talk(textId)
+	// (Unit.cpp:14074-14087): resolve the broadcast_text row by ID and send
+	// it as CHAT_MSG_SAY (0x01) / CHAT_MSG_YELL (0x06) / CHAT_MSG_EMOTE
+	// (0x0A) to players in the matching listen range, with the self-write
+	// plus broadcastToSetWithin shape of sendAchievementEarnedChat. The
+	// creature twin is broadcastCreatureTalk (lua_creature_events.go:1196);
+	// the player surface had no broadcast-text Talk until this bridge —
+	// player:Say takes a raw string, so the brewfest barker bunny aura
+	// (43259-43262) could not speak. Unlike the string TextEmote (which
+	// passes ownTeamOnly through SendMessageToSetInRange), the textId
+	// overloads go through Unit::Talk, which has no team filter — all
+	// players in range hear them. DELTA: C++ localizes per receiver locale
+	// and the sender's gender (BroadcastText::GetText); Go reads the enUS
+	// Text column only (the WhisperText precedent). The target argument C++
+	// passes (the speaker itself, for $N substitution) has no Go model. A
+	// missing row drops silently (the C++ log-and-return arm). No chat hook
+	// fires: scripted Talk is not player-typed chat.
+	playerTalkText := func(chatType uint8, listenRange func() float64) scripting.ObjectMethod {
+		return func(ctx context.Context, args []any) ([]any, error) {
+			textID, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			if s.server == nil || s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+				return []any{}, nil
+			}
+			var text string
+			var language uint32
+			if err := s.server.WorldStore.DB.QueryRowContext(ctx,
+				"SELECT Text, LanguageID FROM broadcast_text WHERE ID = ?", textID).Scan(&text, &language); err != nil || text == "" {
+				return []any{}, nil
+			}
+			opcode := uint16(protocol.OpcodeSMSG_MESSAGECHAT)
+			senderName := ""
+			if s.gmMessage {
+				opcode = uint16(protocol.OpcodeSMSG_GM_MESSAGECHAT)
+				senderName = s.player.Name
+			}
+			payload := protocol.BuildChatMessageWithOptions(chatType, language, s.player.GUID, 0, text, "", s.gmMessage, senderName, s.chatTag())
+			_ = s.write(opcode, payload, true)
+			s.server.broadcastToSetWithin(opcode, payload, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, listenRange(), s)
 			return []any{}, nil
 		}
-		var text string
-		var language uint32
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx,
-			"SELECT Text, LanguageID FROM broadcast_text WHERE ID = ?", textID).Scan(&text, &language); err != nil || text == "" {
-			return []any{}, nil
-		}
-		opcode := uint16(protocol.OpcodeSMSG_MESSAGECHAT)
-		senderName := ""
-		if s.gmMessage {
-			opcode = uint16(protocol.OpcodeSMSG_GM_MESSAGECHAT)
-			senderName = s.player.Name
-		}
-		payload := protocol.BuildChatMessageWithOptions(chatSay, language, s.player.GUID, 0, text, "", s.gmMessage, senderName, s.chatTag())
-		_ = s.write(opcode, payload, true)
-		s.server.broadcastToSetWithin(opcode, payload, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, float64(s.server.Config.ChatListenRangeSay), s)
-		return []any{}, nil
 	}
+	methods["Talk"] = playerTalkText(chatSay, func() float64 { return s.server.Config.ChatListenRangeSay })
+	methods["YellText"] = playerTalkText(chatYell, func() float64 { return s.server.Config.ChatListenRangeYell })
+	methods["EmoteText"] = playerTalkText(chatEmote, func() float64 { return s.server.Config.ChatListenRangeTextEmote })
 	methods["Whisper"] = playerWhisper
 	methods["SendUnitWhisper"] = playerWhisper
 	methods["GetMaxHealth"] = luaNoArgs(func() any { return state.MaxHealth })
@@ -1999,35 +2020,14 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["GetCharmGUID"] = luaNoArgs(func() any {
 		return s.server.unitCharmedGUID(state.Map, state.InstanceID, state.GUID)
 	})
-	// StopCastingCharm is Player::StopCastingCharm (Player.cpp:20940-20973):
-	// the player's charmed creature loses its charm auras (RemoveCharmAuras,
-	// Unit.cpp:6525-6531 — the charmAuraTypes set the .unpossess command
-	// already removes), which uncharms it via the aura-removal path; a
-	// still-charmed unit is force-uncharmed (SetCharm(charm, false) twin).
-	// A charmed vehicle makes the player exit it first (ExitVehicle twin).
-	// Deltas: the IsGhouled leg has no Go model (RemoveGhoul has no analog,
-	// death.go/pets.go) and the puppet leg has none either (Puppet stays out,
-	// boss_ai.go:4965).
+	// StopCastingCharm is Player::StopCastingCharm (Player.cpp:20940-20973),
+	// via the session helper (spells.go): ghoul removal, puppet despawn,
+	// vehicle exit, charm-aura removal, force-uncharm fallback.
 	methods["StopCastingCharm"] = func(ctx context.Context, _ []any) ([]any, error) {
 		if s == nil || s.player == nil || s.server == nil {
 			return nil, nil
 		}
-		charmGUID := s.server.unitCharmedGUID(state.Map, state.InstanceID, state.GUID)
-		if charmGUID == 0 {
-			return nil, nil
-		}
-		motion := s.findCreatureMotion(charmGUID)
-		if motion == nil {
-			return nil, nil
-		}
-		if s.server.getVehicleKit(motion.Map, motion.InstanceID, motion.GUID) != nil {
-			s.exitVehicle(ctx)
-		}
-		key := creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID}
-		for _, auraType := range charmAuraTypes {
-			s.server.removeCreatureAurasByType(key, auraType)
-		}
-		s.server.uncharmCreature(key, state.GUID)
+		s.stopCastingCharm(ctx)
 		return nil, nil
 	}
 	// StopCastingBindSight is Player::StopCastingBindSight (Player.cpp:24605-24616):

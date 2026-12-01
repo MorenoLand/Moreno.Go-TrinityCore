@@ -4781,6 +4781,10 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 	}
 	s.stopTimedAchievements()
 	s.stopPlayerCombat(ctx)
+	// Player::RemoveFromWorld (Player.cpp:1970): a logging-out player
+	// releases its charm (StopCastingCharm) so no charmed unit is left
+	// behind.
+	s.stopCastingCharm(ctx)
 	// Player::CleanupsBeforeDelete (Player.cpp:1974): the logging-out
 	// player's banked combo points are lost (ClearComboPoints), and so
 	// are any points other players banked on the logging-out player

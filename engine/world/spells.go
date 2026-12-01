@@ -39670,6 +39670,44 @@ func (s *session) removeAura(spellID uint32) {
 	s.removeAuraWithMode(spellID, auraRemoveByDefault)
 }
 
+// stopCastingCharm is Player::StopCastingCharm (Player.cpp:20940-20973):
+// a ghouled player removes the Raise Ally aura and returns; otherwise the
+// single charmed unit is released — a puppet is UnSummoned (despawned), a
+// vehicle is exited first, then the charm auras are removed (which
+// uncharms via the aura-removal path) with a force-uncharm fallback for a
+// unit still charmed afterwards. A charmed player has no Go charm model,
+// so only creature motions are released; the C++ fatal log + ABORT() on a
+// still-charmed unit has no Go analog and stays out.
+func (s *session) stopCastingCharm(ctx context.Context) {
+	if s == nil || s.player == nil || s.server == nil {
+		return
+	}
+	if s.playerHasAuraSpell(spellRaiseAlly) {
+		s.removeAura(spellRaiseAlly)
+		return
+	}
+	charmGUID := s.server.unitCharmedGUID(s.player.Map, s.player.InstanceID, s.playerGUID)
+	if charmGUID == 0 {
+		return
+	}
+	motion := s.findCreatureMotion(charmGUID)
+	if motion == nil {
+		return
+	}
+	if motion.IsPuppet {
+		s.server.despawnCreatureMotion(ctx, motion.Map, motion.InstanceID, motion.GUID)
+		return
+	}
+	if s.server.getVehicleKit(motion.Map, motion.InstanceID, motion.GUID) != nil {
+		s.exitVehicle(ctx)
+	}
+	key := creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID}
+	for _, auraType := range charmAuraTypes {
+		s.server.removeCreatureAurasByType(key, auraType)
+	}
+	s.server.uncharmCreature(key, s.playerGUID)
+}
+
 // stopCastingBindSight mirrors Player::StopCastingBindSight
 // (Player.cpp:24605-24616): the BIND_SIGHT / MOD_POSSESS /
 // MOD_POSSESS_PET auras cast by this player leave the current

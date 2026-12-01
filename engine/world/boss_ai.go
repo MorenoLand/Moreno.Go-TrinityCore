@@ -5868,6 +5868,7 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				s.motionMu.Lock()
 				summoned.ReactStateKnown = true
 				summoned.ReactState = creatureReactPassive
+				summoned.IsPuppet = true
 				s.motionMu.Unlock()
 			}
 		case summonCategoryVehicle:

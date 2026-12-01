@@ -549,14 +549,17 @@ func (s *session) handleActivateTaxi(ctx context.Context, payload []byte, expres
 		return reply(taxiErrNoSuchPath)
 	}
 	// Player::ActivateTaxiPathTo (Player.cpp:21572-21587): the pre-flight
-	// teardown — CombatStop, ExitVehicle, TradeCancel — runs BEFORE the hop
-	// loop (:21596), so a failed flight (missing hop, no mount, broke) still
-	// leaves the player out of the vehicle and out of the trade. CombatStop
-	// is vacuous here (the busy gate above already rejected combat), and
-	// StopCastingCharm/StopCastingBindSight have no Go cast state to stop.
-	// ExitVehicle is a no-op when not mounted on a vehicle; TradeCancel(true)
-	// tears the trade down even though the client closes its window when
-	// the taxi map opens, since cheating tools can reopen it.
+	// teardown — CombatStop, StopCastingCharm, StopCastingBindSight,
+	// ExitVehicle, TradeCancel — runs BEFORE the hop loop (:21596), so a
+	// failed flight (missing hop, no mount, broke) still leaves the player
+	// out of the vehicle and out of the trade. CombatStop is vacuous here
+	// (the busy gate above already rejected combat), and StopCastingBindSight
+	// has no Go call wired here yet; StopCastingCharm is motion state, not
+	// cast state, so the session helper releases the charm before the
+	// vehicle exit. ExitVehicle is a no-op when not mounted on a vehicle;
+	// TradeCancel(true) tears the trade down even though the client closes
+	// its window when the taxi map opens, since cheating tools can reopen it.
+	s.stopCastingCharm(ctx)
 	s.exitVehicle(ctx)
 	s.cancelTrade(true)
 	// ClearTaxiDestinations (:21589) rides the same teardown point: a failed
@@ -1718,8 +1721,11 @@ func (s *session) startTaxiByPathID(ctx context.Context, pathID uint32) {
 	}
 	// Player.cpp:21576-21589: the pre-flight teardown — CombatStop is
 	// vacuous here (the busy gate already rejected combat) and
-	// StopCastingCharm/StopCastingBindSight have no Go cast state to stop,
-	// matching the packet handler's reading of the same lines.
+	// StopCastingBindSight has no Go call wired here yet; StopCastingCharm
+	// is motion state, not cast state, so the session helper releases the
+	// charm before the vehicle exit, matching the packet handler's reading
+	// of the same lines.
+	s.stopCastingCharm(ctx)
 	s.exitVehicle(ctx)
 	s.cancelTrade(true)
 	s.player.TaxiPath = ""

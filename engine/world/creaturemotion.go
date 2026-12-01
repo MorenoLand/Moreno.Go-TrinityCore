@@ -870,6 +870,12 @@ type creatureMotion struct {
 	// Read by Lua unit:IsGuardian on the creature surface; the player
 	// surface always reads false (Player never sets m_unitTypeMask).
 	IsMinion bool
+	// IsPuppet is the UNIT_MASK_PUPPET bit of m_unitTypeMask, minted by
+	// the SUMMON_CATEGORY_PUPPET summon arms (SpellEffects.cpp:2353-2359)
+	// alongside the Minion bit. Read by stopCastingCharm
+	// (Player::StopCastingCharm, Player.cpp:20940-20973): a charmed
+	// puppet is UnSummoned (despawned), not uncharmed.
+	IsPuppet bool
 	// IsMinion is the UNIT_MASK_MINION bit of m_unitTypeMask, minted by
 	// Map::SummonCreature's mask rule (Object.cpp:1897-1947) — C++ reads
 	// it only through HasUnitTypeMask, there is no Unit::IsMinion twin.

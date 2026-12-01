@@ -2241,7 +2241,15 @@ func (s *session) sendPetSpells(ctx context.Context, petID uint32, entry uint32,
 	buf.WriteU16(family)
 	buf.WriteU32(0) // duration (0 = permanent)
 	buf.WriteU8(reactState)
-	buf.WriteU8(1)  // commandState (1 = FOLLOW)
+	// Player::PetSpellInitialize (Player.cpp:21109) sends the live command
+	// state (charmInfo->GetCommandState(): STAY 0 / FOLLOW 1 / ATTACK 2),
+	// not a hardcoded FOLLOW: the live motion carries it (PetCommand), and
+	// a pet with no live motion falls back to FOLLOW.
+	commandState := uint8(PetCommandFollow)
+	if motion := s.findCreatureMotion(petGUID); motion != nil {
+		commandState = motion.PetCommand
+	}
+	buf.WriteU8(commandState)
 	buf.WriteU16(0) // flags
 
 	customSlots := s.petActionBarSlots(ctx, petID)
@@ -2669,6 +2677,7 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 		summoned.Faction = s.effectiveFactionTemplate(s.player.Race)
 		summoned.ReactStateKnown = true
 		summoned.ReactState = creatureReactPassive
+		summoned.IsPuppet = true
 		s.server.motionMu.Unlock()
 		return summoned.GUID
 	case summonCategoryWild, summonCategoryAlly, summonCategoryUnk:
@@ -4072,7 +4081,15 @@ func (s *session) handlePetAction(ctx context.Context, payload []byte) bool {
 				// deleted outright while other summoned pets are merely
 				// unsummoned (kept out of the active slot).
 				if motion.CharmerGUID == s.playerGUID && s.server != nil {
-					s.server.uncharmCreature(creatureAuraKey{Map: s.player.Map, InstanceID: s.player.InstanceID, GUID: petGUID}, s.playerGUID)
+					// PetHandler.cpp:242-256: a charmed creature is released
+					// via StopCastingCharm (Player.cpp:20940-20973) — the
+					// charm auras are stripped first, then the unit is
+					// force-uncharmed — not uncharmed bare.
+					key := creatureAuraKey{Map: s.player.Map, InstanceID: s.player.InstanceID, GUID: petGUID}
+					for _, auraType := range charmAuraTypes {
+						s.server.removeCreatureAurasByType(key, auraType)
+					}
+					s.server.uncharmCreature(key, s.playerGUID)
 					s.debug("pet charm released via command", "account", s.accountName, "pet", petGUID)
 					break
 				}
@@ -5700,18 +5717,28 @@ func (s *session) handleRequestPetInfo(ctx context.Context, payload []byte) bool
 	}
 	// PetHandler.cpp:891-910 + Player::PetSpellInitialize (Player.cpp:21098):
 	// the request keys off the live pet; with no live pet (and no charmed
-	// unit, which has no spell-init model in Go) C++ sends nothing. The old
-	// slot-0 DB row fallback answered for pets that weren't live.
+	// unit) C++ sends nothing. The old slot-0 DB row fallback answered for
+	// pets that weren't live.
 	if s.controlledPetMotion(s.player.PetGUID) == nil {
 		// PetHandler.cpp:901-905: with no pet, a charmed unit answers
-		// instead — a vehicle-controlling charm gets
-		// VehicleSpellInitialize (Player.cpp:21175-21208). Go has no
-		// possess model, but the vehicle charm is modeled
-		// (kit.CharmerGUID, the CHARM_TYPE_VEHICLE twin): a player
-		// seated in a CAN_CONTROL seat on a creature base re-requests
-		// the vehicle bar, exactly as the board leg sends it
-		// (enterVehicle). A non-control passenger has no charmed unit
-		// in C++ either, so nothing is sent for them.
+		// instead — a possessed charm gets PossessSpellInitialize
+		// (Player.cpp:21147), a vehicle-controlling charm gets
+		// VehicleSpellInitialize (Player.cpp:21175). The possessed
+		// check comes first in C++; a charmed-but-not-possessed unit
+		// gets CharmSpellInitialize (Player.cpp:21226), which has no Go
+		// twin yet, so nothing is sent for it here.
+		if possessedGUID := s.possessedCreatureGUID(); possessedGUID != 0 {
+			var spells []uint32
+			if m := s.findCreatureMotion(possessedGUID); m != nil && s.server != nil {
+				spells = s.server.loadCreatureSpells(ctx, m.Entry)
+			}
+			s.sendPossessPetSpells(possessedGUID, spells)
+			return true
+		}
+		// PetHandler.cpp:903-905: a player seated in a CAN_CONTROL seat
+		// on a creature base re-requests the vehicle bar, exactly as the
+		// board leg sends it (enterVehicle). A non-control passenger has
+		// no charmed unit in C++ either, so nothing is sent for them.
 		if s.player.VehicleGUID != 0 && s.server != nil {
 			if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); kit != nil && !kit.IsPlayer && kit.CharmerGUID() == s.playerGUID {
 				s.sendVehiclePetSpells(ctx, s.player.VehicleGUID, kit.CreatureEntry, s.server.loadCreatureSpells(ctx, kit.CreatureEntry))
