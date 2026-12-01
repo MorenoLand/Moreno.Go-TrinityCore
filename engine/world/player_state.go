@@ -1965,9 +1965,9 @@ func (s *session) loadPeriodicQuestStatuses(ctx context.Context, state *playerSt
 	if s.server.WorldStore != nil {
 		wdb = s.server.WorldStore.DB
 	}
-	// Player::_LoadWeeklyQuestStatus (Player.cpp:18878-18901) and
-	// _LoadSeasonalQuestStatus (:18903-18926) skip rows whose quest has no
-	// template; the monthly leg below keeps the old shape for its own strip.
+	// Player::_LoadWeeklyQuestStatus (Player.cpp:18878-18901),
+	// _LoadSeasonalQuestStatus (:18903-18926) and _LoadMonthlyQuestStatus
+	// (:18928-18950) skip rows whose quest has no template.
 	if rows, err := cdb.QueryContext(ctx, "SELECT quest FROM character_queststatus_weekly WHERE guid = ?", state.GUID); err == nil {
 		for rows.Next() {
 			var questID uint32
@@ -1980,7 +1980,7 @@ func (s *session) loadPeriodicQuestStatuses(ctx context.Context, state *playerSt
 	if rows, err := cdb.QueryContext(ctx, "SELECT quest FROM character_queststatus_monthly WHERE guid = ?", state.GUID); err == nil {
 		for rows.Next() {
 			var questID uint32
-			if rows.Scan(&questID) == nil && questID != 0 {
+			if rows.Scan(&questID) == nil && questID != 0 && (wdb == nil || characterQuestTemplateExists(ctx, wdb, questID)) {
 				state.MonthlyQuests[questID] = struct{}{}
 			}
 		}
@@ -2429,28 +2429,33 @@ func (s *session) validateBoundInstances(ctx context.Context, guid uint64) {
 		return
 	}
 	cdb := s.server.CharactersStore.DB
+	// Player::_LoadBoundInstances (Player.cpp:18987-19048) LEFT JOINs
+	// instance, so a character_instance row whose instance row is gone
+	// reads map/difficulty NULL and is deleted (mapId 0 has no map
+	// entry); an inner join would silently skip the orphan instead.
 	rows, err := cdb.QueryContext(ctx, `SELECT ci.instance, ci.permanent, i.map, i.difficulty, ci.extendState
-		FROM character_instance AS ci JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ?`, guid)
+		FROM character_instance AS ci LEFT JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ?`, guid)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var instanceID, permanent, mapID, difficulty, extendState int64
+		var instanceID, permanent, extendState int64
+		var mapID, difficulty sql.NullInt64
 		if rows.Scan(&instanceID, &permanent, &mapID, &difficulty, &extendState) != nil || instanceID <= 0 {
 			continue
 		}
 		// Player::_LoadBoundInstances (Player.cpp:18987-19048): difficulty >=
 		// MAX_DIFFICULTY (4, DBCEnums.h:296) deletes the bind, and a bind
 		// with no GetMapDifficultyData row is deleted too.
-		invalid := difficulty < 0 || difficulty >= 4
-		if s.server.Data != nil && mapID >= 0 {
-			entry, found, mapErr := s.server.Data.Map(uint32(mapID))
+		invalid := !mapID.Valid || !difficulty.Valid || difficulty.Int64 < 0 || difficulty.Int64 >= 4
+		if s.server.Data != nil && mapID.Valid && mapID.Int64 >= 0 {
+			entry, found, mapErr := s.server.Data.Map(uint32(mapID.Int64))
 			if mapErr == nil && (!found || !entry.IsDungeon()) {
 				invalid = true
 			}
-			if difficulty >= 0 {
-				if _, diffFound, diffErr := s.server.Data.MapDifficulty(uint32(mapID), uint32(difficulty)); diffErr == nil && !diffFound {
+			if difficulty.Valid && difficulty.Int64 >= 0 {
+				if _, diffFound, diffErr := s.server.Data.MapDifficulty(uint32(mapID.Int64), uint32(difficulty.Int64)); diffErr == nil && !diffFound {
 					invalid = true
 				}
 			}

@@ -7058,11 +7058,29 @@ func (s *session) checkSummonPlayerCast(ctx context.Context, spell wotlk.Spell, 
 		// Raid-lock arm: both sides bound to this map+difficulty, the
 		// target's bind permanent, and different instance ids. The binds
 		// come from character_instance/instance (instanceBindsForCharacter),
-		// the Go equivalent of the BoundInstancesMap arms.
-		if targetBind := findInstanceBind(s.instanceBindsForCharacter(ctx, target.playerGUID), mapEntry.ID, difficulty); targetBind != nil {
-			if casterBind := findInstanceBind(s.instanceBindsForCharacter(ctx, s.playerGUID), mapEntry.ID, difficulty); casterBind != nil {
-				if targetBind.permanent && targetBind.instanceID != casterBind.instanceID {
-					return spellFailedTargetLockedToRaidInst
+		// the Go equivalent of the BoundInstancesMap arms. Player::
+		// GetBoundInstance (Player.cpp:19067-19079) downscales the
+		// difficulty before the lookup and returns null when the map has
+		// no difficulty row, so the arm runs only on the downscaled
+		// difficulty (the access-requirement arm below keeps the
+		// original difficulty: GetBoundInstance takes it by value).
+		bindDifficulty := difficulty
+		bindApplies := true
+		if s.server.Data != nil {
+			if _, downscaled, found, diffErr := s.server.Data.DownscaledMapDifficulty(mapEntry.ID, uint32(difficulty)); diffErr == nil {
+				if !found {
+					bindApplies = false
+				} else {
+					bindDifficulty = uint8(downscaled)
+				}
+			}
+		}
+		if bindApplies {
+			if targetBind := findInstanceBind(s.instanceBindsForCharacter(ctx, target.playerGUID), mapEntry.ID, bindDifficulty); targetBind != nil {
+				if casterBind := findInstanceBind(s.instanceBindsForCharacter(ctx, s.playerGUID), mapEntry.ID, bindDifficulty); casterBind != nil {
+					if targetBind.permanent && targetBind.instanceID != casterBind.instanceID {
+						return spellFailedTargetLockedToRaidInst
+					}
 				}
 			}
 		}
@@ -8978,10 +8996,12 @@ func (s *session) inSameGroupAs(other *session) bool {
 }
 
 // findInstanceBind returns the bind row for the given map and difficulty, or
-// nil — the Go equivalent of Player::GetBoundInstance(map, difficulty).
+// nil — the Go equivalent of Player::GetBoundInstance(map, difficulty) with
+// withExpired=false (Player.cpp:19067-19079): an expired bind (extendState 0,
+// EXTEND_STATE_EXPIRED, Player.h:762) never matches.
 func findInstanceBind(binds []instanceBindRow, mapID uint32, difficulty uint8) *instanceBindRow {
 	for i := range binds {
-		if binds[i].mapID == mapID && binds[i].difficulty == difficulty {
+		if binds[i].mapID == mapID && binds[i].difficulty == difficulty && binds[i].extendState != 0 {
 			return &binds[i]
 		}
 	}

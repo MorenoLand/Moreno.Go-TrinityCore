@@ -219,16 +219,22 @@ func (s *session) playerBoundInstanceID(ctx context.Context, mapID uint32, diffi
 	var id int64
 	// Player::GetBoundInstance (Player.cpp:19067-19079) with withExpired=false
 	// (the ungrouped CheckInstanceValidity arm) only counts a bind whose
-	// extendState is set, and only when GetDownscaledMapDifficultyData has a
-	// row for the map/difficulty.
-	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM character_instance AS ci JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? AND ci.extendState <> 0 LIMIT 1`, s.playerGUID, mapID, difficulty).Scan(&id)
+	// extendState is set. GetDownscaledMapDifficultyData (:19069, via
+	// DBCStores.cpp:808-830) mutates the local difficulty first, so the bind
+	// is looked up under the downscaled difficulty; a map with no difficulty
+	// row at all has no bind.
+	lookupDifficulty := uint32(difficulty)
+	if s.server.Data != nil {
+		if _, downscaled, found, diffErr := s.server.Data.DownscaledMapDifficulty(mapID, uint32(difficulty)); diffErr == nil {
+			if !found {
+				return 0, false
+			}
+			lookupDifficulty = downscaled
+		}
+	}
+	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM character_instance AS ci JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? AND ci.extendState <> 0 LIMIT 1`, s.playerGUID, mapID, lookupDifficulty).Scan(&id)
 	if err != nil {
 		return 0, false
-	}
-	if s.server.Data != nil {
-		if _, _, found, diffErr := s.server.Data.DownscaledMapDifficulty(mapID, uint32(difficulty)); diffErr == nil && !found {
-			return 0, false
-		}
 	}
 	return uint32(id), true
 }

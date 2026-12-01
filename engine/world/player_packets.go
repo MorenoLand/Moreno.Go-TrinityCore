@@ -153,7 +153,16 @@ func (s *session) loadLearnedSpells(ctx context.Context, guid uint64, race, clas
 		spellID := uint32(spell)
 		if s.server.Data != nil {
 			if _, found, spellErr := s.server.Data.Spell(spellID); spellErr != nil || !found {
+				// Player::AddSpell (Player.cpp:3266-3272) deletes a spell
+				// that does not exist from every character's spell and
+				// talent rows at load; the Go load drops only this
+				// character's rows, and only on a definitive miss (a
+				// store error skips without deleting).
 				s.debug("unknown persisted spell skipped", "guid", guid, "spell", spellID)
+				if spellErr == nil {
+					_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_spell WHERE guid = ? AND spell = ?", guid, spellID)
+					_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_talent WHERE guid = ? AND spell = ?", guid, spellID)
+				}
 				continue
 			}
 		}

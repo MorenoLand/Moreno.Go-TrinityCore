@@ -90,7 +90,10 @@ func (s *Store) DownscaledMapDifficulty(mapID, difficulty uint32) (MapDifficulty
 		return entry, difficulty, found, err
 	}
 	downscaled := difficulty
-	if downscaled > 3 {
+	// GetDownscaledMapDifficultyData (DBCStores.cpp:808-830): heroic
+	// downscales by 2 (tmpDiff > RAID_DIFFICULTY_25MAN_NORMAL = 1), any
+	// other mode by 1, then one more step down on a second miss.
+	if downscaled > 1 {
 		downscaled -= 2
 	} else {
 		downscaled--

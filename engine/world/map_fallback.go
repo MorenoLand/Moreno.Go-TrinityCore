@@ -140,12 +140,30 @@ func (s *session) recoverLoginMapCreationFailure(ctx context.Context, state *pla
 
 // loginInstanceBindMismatch mirrors the LoadFromDB zeroing arm
 // (Player.cpp:17744-17747) over GetInstanceSave (Player.cpp:19081-19091):
-// a group bind, when one exists for this map and difficulty, overrides a
-// personal bind, so only the winning bind's instance is compared against
-// the saved login instance. A DB error fails open (false): the entrance
-// relocation stands and the login handler's resolve reports the error.
+// a permanent personal bind wins outright and the group bind is never
+// consulted (:19085-19089); only a missing or non-permanent personal bind
+// falls through to the group bind, so only the winning bind's instance is
+// compared against the saved login instance. A DB error fails open (false):
+// the entrance relocation stands and the login handler's resolve reports
+// the error.
 func (s *session) loginInstanceBindMismatch(ctx context.Context, state playerState, mapEntry wotlk.MapEntry) bool {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || state.InstanceID == 0 {
+		return false
+	}
+	playerDifficulty := uint32(state.DungeonDifficulty)
+	if mapEntry.IsRaid() {
+		playerDifficulty = uint32(state.RaidDifficulty)
+	}
+	if _, downscaled, found, err := s.server.Data.DownscaledMapDifficulty(state.Map, playerDifficulty); err == nil && found {
+		playerDifficulty = downscaled
+	}
+	var characterInstanceID, characterPermanent int64
+	playerErr := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id, ci.permanent FROM character_instance AS ci
+		JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? AND ci.extendState <> 0 LIMIT 1`, state.GUID, state.Map, playerDifficulty).Scan(&characterInstanceID, &characterPermanent)
+	if playerErr == nil && characterPermanent != 0 {
+		return characterInstanceID != int64(state.InstanceID)
+	}
+	if playerErr != nil && !errors.Is(playerErr, sql.ErrNoRows) {
 		return false
 	}
 	if group := s.server.findGroupByID(s.groupID); group != nil && group.DBID != 0 && !group.isBGGroup() {
@@ -166,19 +184,7 @@ func (s *session) loginInstanceBindMismatch(ctx context.Context, state playerSta
 			return false
 		}
 	}
-	playerDifficulty := uint32(state.DungeonDifficulty)
-	if mapEntry.IsRaid() {
-		playerDifficulty = uint32(state.RaidDifficulty)
-	}
-	if _, downscaled, found, err := s.server.Data.DownscaledMapDifficulty(state.Map, playerDifficulty); err == nil && found {
-		playerDifficulty = downscaled
-	}
-	var characterInstanceID, characterDifficulty, characterPermanent int64
-	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id, i.difficulty, ci.permanent FROM character_instance AS ci
-		JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? AND ci.extendState <> 0 LIMIT 1`, state.GUID, state.Map, playerDifficulty).Scan(&characterInstanceID, &characterDifficulty, &characterPermanent)
-	_ = characterDifficulty
-	_ = characterPermanent
-	if err != nil {
+	if playerErr != nil {
 		return false
 	}
 	return characterInstanceID != int64(state.InstanceID)
