@@ -705,3 +705,307 @@ func (s *session) destroyItem(ctx context.Context, playerGUID uint64, bag, slot 
 	}
 	_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", itemGUID)
 }
+
+// destroyScanPlacement is one (bag byte, slot) placement in the
+// Player::DestroyItemCount scan order. bagKey is the character_inventory
+// bag key (0 for bag-0, the bag item's GUID for contents); bagByte is the
+// C++ bag byte DestroyItem takes (255 for bag-0, the bag's own slot for
+// contents). checkUnequip marks the equipment-loop placements, the only
+// ones the C++ unequip check gates.
+type destroyScanPlacement struct {
+	bagKey       int64
+	bagByte      uint8
+	slot         uint8
+	guid         uint64
+	count        uint32
+	checkUnequip bool
+}
+
+// destroyScanBag0Range appends the bag-0 placements in [lo, hi) to out, in
+// slot order, optionally filtered to one entry.
+func (s *session) destroyScanBag0Range(ctx context.Context, playerGUID uint64, entry uint32, filterEntry bool, lo, hi uint8, checkUnequip bool, out []destroyScanPlacement) []destroyScanPlacement {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return out
+	}
+	query := `SELECT ci.slot, ci.item, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
+		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot >= ? AND ci.slot < ?`
+	args := []any{playerGUID, lo, hi}
+	if filterEntry {
+		query += ` AND ii.itemEntry = ?`
+		args = append(args, entry)
+	}
+	query += ` ORDER BY ci.slot`
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var slot, guid, count int64
+		if err := rows.Scan(&slot, &guid, &count); err != nil || guid <= 0 {
+			continue
+		}
+		out = append(out, destroyScanPlacement{bagKey: 0, bagByte: invSlotBag0, slot: uint8(slot), guid: uint64(guid), count: uint32(count), checkUnequip: checkUnequip})
+	}
+	return out
+}
+
+// destroyScanBagContents appends the contents of the bag in bag-0 slot
+// bagSlot to out, in slot order, optionally filtered to one entry.
+func (s *session) destroyScanBagContents(ctx context.Context, playerGUID uint64, entry uint32, filterEntry bool, bagSlot uint8, out []destroyScanPlacement) []destroyScanPlacement {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return out
+	}
+	var bagGUID int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = ? LIMIT 1`, playerGUID, bagSlot).Scan(&bagGUID); err != nil || bagGUID == 0 {
+		return out
+	}
+	query := `SELECT ci.slot, ci.item, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
+		WHERE ci.bag = ?`
+	args := []any{bagGUID}
+	if filterEntry {
+		query += ` AND ii.itemEntry = ?`
+		args = append(args, entry)
+	}
+	query += ` ORDER BY ci.slot`
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var slot, guid, count int64
+		if err := rows.Scan(&slot, &guid, &count); err != nil || guid <= 0 {
+			continue
+		}
+		out = append(out, destroyScanPlacement{bagKey: bagGUID, bagByte: bagSlot, slot: uint8(slot), guid: uint64(guid), count: uint32(count)})
+	}
+	return out
+}
+
+// destroyScanPlacements lists the player's item placements in the
+// Player::DestroyItemCount scan order (Player.cpp:12727): backpack,
+// keyring/currency, equipped-bag contents, equipment + equipped bags, and
+// (when bank is set) bank + bank-bag contents. Bank bags themselves are
+// never placements — C++ visits only their contents.
+func (s *session) destroyScanPlacements(ctx context.Context, playerGUID uint64, entry uint32, filterEntry, keyring, bank bool) []destroyScanPlacement {
+	var out []destroyScanPlacement
+	out = s.destroyScanBag0Range(ctx, playerGUID, entry, filterEntry, invSlotItemStart, invSlotItemEnd, false, out)
+	if keyring {
+		out = s.destroyScanBag0Range(ctx, playerGUID, entry, filterEntry, invSlotKeyringStart, currencyTokenSlotEnd, false, out)
+	}
+	for bagSlot := invSlotBagStart; bagSlot < invSlotBagEnd; bagSlot++ {
+		out = s.destroyScanBagContents(ctx, playerGUID, entry, filterEntry, bagSlot, out)
+	}
+	out = s.destroyScanBag0Range(ctx, playerGUID, entry, filterEntry, 0, invSlotBagEnd, true, out)
+	if bank {
+		out = s.destroyScanBag0Range(ctx, playerGUID, entry, filterEntry, bankSlotStart, bankBagSlotStart, false, out)
+		for bagSlot := bankBagSlotStart; bagSlot < bankBagSlotEnd; bagSlot++ {
+			out = s.destroyScanBagContents(ctx, playerGUID, entry, filterEntry, bagSlot, out)
+		}
+	}
+	return out
+}
+
+// destroyItemCountByEntry mirrors Player::DestroyItemCount(uint32, uint32,
+// bool, bool) (Player.cpp:12727-12918): walk the entry's stacks in C++
+// scan order, destroying whole stacks through DestroyItem and trimming
+// the stack that covers the remainder, skipping items in trade. The
+// equipment-loop whole-stack arm honors unequip_check through
+// CanUnequipItem; the partial-trim arm never checks it, as in C++. The
+// return is C++'s remcount: the whole-stack subtotal, which under-reports
+// the trim in the partial branch (the rows left behind are exact).
+func (s *session) destroyItemCountByEntry(ctx context.Context, playerGUID uint64, entry, count uint32, update, unequipCheck bool) uint32 {
+	if count == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return 0
+	}
+	self := s.player != nil && playerGUID == s.playerGUID
+	var remcount uint32
+	for _, p := range s.destroyScanPlacements(ctx, playerGUID, entry, true, true, true) {
+		if remcount >= count {
+			break
+		}
+		guid, _, curCount, ok := s.inventoryItemRowAt(ctx, playerGUID, p.bagKey, p.slot)
+		if !ok || guid != p.guid {
+			continue
+		}
+		if s.server.itemInTrade(guid) {
+			continue
+		}
+		if curCount+remcount <= count {
+			if p.checkUnequip && unequipCheck && s.canUnequipItem(ctx, playerGUID, uint16(invSlotBag0)<<8|uint16(p.slot), false) != equipErrOk {
+				continue
+			}
+			remcount += curCount
+			s.destroyItem(ctx, playerGUID, p.bagByte, p.slot, update)
+			if remcount >= count {
+				return remcount
+			}
+		} else {
+			trim := count - remcount
+			if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE item_instance SET count = count - ? WHERE guid = ?", trim, guid); err != nil {
+				return remcount
+			}
+			if self {
+				s.adjustQuestItemCount(ctx, entry, trim, false)
+			}
+			if update && self {
+				_ = s.sendInventoryItems(ctx)
+				s.sendPlayerUpdate()
+			}
+			return remcount
+		}
+	}
+	if update && self && remcount > 0 {
+		_ = s.sendInventoryItems(ctx)
+		s.sendPlayerUpdate()
+	}
+	return remcount
+}
+
+// destroyZoneLimitedItem mirrors Player::DestroyZoneLimitedItem
+// (Player.cpp:12920-12949): destroy every item whose template binds it to
+// another map or zone (Item::IsLimitedToAnotherMapOrZone, Item.cpp:965:
+// Map != 0 and != current map, or Area != 0 and != new zone). The scan
+// covers backpack, keyring/currency, equipped-bag contents and equipment +
+// equipped bags — C++ has no bank legs here.
+func (s *session) destroyZoneLimitedItem(ctx context.Context, playerGUID uint64, update bool, newZone uint32) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	var curMap uint32
+	if s.player != nil && playerGUID == s.playerGUID {
+		curMap = s.player.Map
+	} else {
+		var mapID int64
+		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(map, 0) FROM characters WHERE guid = ?", playerGUID).Scan(&mapID); err != nil {
+			return
+		}
+		curMap = uint32(mapID)
+	}
+	for _, p := range s.destroyScanPlacements(ctx, playerGUID, 0, false, true, false) {
+		guid, entry, _, ok := s.inventoryItemRowAt(ctx, playerGUID, p.bagKey, p.slot)
+		if !ok || guid != p.guid {
+			continue
+		}
+		data, err := s.loadItemQueryData(ctx, uint32(entry))
+		if err != nil {
+			continue
+		}
+		if (data.Map != 0 && data.Map != curMap) || (data.Area != 0 && data.Area != newZone) {
+			s.destroyItem(ctx, playerGUID, p.bagByte, p.slot, update)
+		}
+	}
+}
+
+// destroyConjuredItems mirrors Player::DestroyConjuredItems
+// (Player.cpp:12951-12977): destroy every conjured consumable
+// (ItemTemplate::IsConjuredConsumable, ItemTemplate.h:703: Class ==
+// ITEM_CLASS_CONSUMABLE and Flags & ITEM_FLAG_CONJURED). The scan covers
+// backpack, equipped-bag contents and equipment + equipped bags — C++ has
+// no keyring or bank legs here.
+func (s *session) destroyConjuredItems(ctx context.Context, playerGUID uint64, update bool) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	for _, p := range s.destroyScanPlacements(ctx, playerGUID, 0, false, false, false) {
+		guid, entry, _, ok := s.inventoryItemRowAt(ctx, playerGUID, p.bagKey, p.slot)
+		if !ok || guid != p.guid {
+			continue
+		}
+		data, err := s.loadItemQueryData(ctx, uint32(entry))
+		if err != nil {
+			continue
+		}
+		if data.Class == itemClassConsumable && data.Flags&itemFlagConjured != 0 {
+			s.destroyItem(ctx, playerGUID, p.bagByte, p.slot, update)
+		}
+	}
+}
+
+// getItemByEntry mirrors Player::GetItemByEntry (Player.cpp:12979-13006):
+// the first item of the entry in C++ scan order — backpack,
+// keyring/currency, equipped-bag contents, then equipment + equipped
+// bags — never bank. Unlike DestroyItemCount there is no in-trade skip.
+func (s *session) getItemByEntry(ctx context.Context, playerGUID uint64, entry uint32) (itemGUID uint64, count uint32, bagByte, slot uint8, ok bool) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return 0, 0, 0, 0, false
+	}
+	var item int64
+	err := s.server.CharactersStore.DB.QueryRowContext(ctx,
+		`SELECT ci.item FROM character_inventory ci
+		 JOIN item_instance ii ON ii.guid = ci.item
+		 LEFT JOIN character_inventory cb ON cb.guid = ? AND cb.bag = 0 AND cb.slot >= 19 AND cb.slot < 23 AND cb.item != 0 AND cb.item = ci.bag
+		 WHERE ci.guid = ? AND ii.itemEntry = ? AND ci.item != 0
+		 AND ((ci.bag = 0 AND (ci.slot < 39 OR (ci.slot >= 86 AND ci.slot < 150))) OR (ci.bag != 0 AND cb.item IS NOT NULL))
+		 ORDER BY CASE
+		 WHEN ci.bag = 0 AND ci.slot >= 23 AND ci.slot < 39 THEN 0
+		 WHEN ci.bag = 0 AND ci.slot >= 86 AND ci.slot < 150 THEN 1
+		 WHEN ci.bag != 0 THEN 2
+		 ELSE 3 END, COALESCE(cb.slot, 0), ci.slot LIMIT 1`,
+		playerGUID, playerGUID, entry).Scan(&item)
+	if err != nil || item == 0 {
+		return 0, 0, 0, 0, false
+	}
+	var bagKey, slotNo, itemCount int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT bag, slot FROM character_inventory WHERE guid = ? AND item = ? LIMIT 1`, playerGUID, item).Scan(&bagKey, &slotNo); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(count, 0) FROM item_instance WHERE guid = ?`, item).Scan(&itemCount); err != nil {
+		return 0, 0, 0, 0, false
+	}
+	bagByte = invSlotBag0
+	if bagKey != 0 {
+		var bagSlot int64
+		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT slot FROM character_inventory WHERE item = ? AND bag = 0 LIMIT 1`, bagKey).Scan(&bagSlot); err != nil {
+			return 0, 0, 0, 0, false
+		}
+		bagByte = uint8(bagSlot)
+	}
+	return uint64(item), uint32(itemCount), bagByte, uint8(slotNo), true
+}
+
+// destroyItemCountByItem mirrors Player::DestroyItemCount(Item*, uint32&,
+// bool) (Player.cpp:13007-13030): destroy the named item's whole stack
+// when the remaining count covers it (deducting its count), else trim the
+// stack by the remaining count and zero it, with the removed-quest check
+// on the trimmed leg. The bag byte derives from the item's placement: the
+// bag's own slot for a bagged item, bag-0 otherwise.
+func (s *session) destroyItemCountByItem(ctx context.Context, playerGUID uint64, itemGUID uint64, count *uint32, update bool) {
+	if itemGUID == 0 || count == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	var bagKey, slotNo int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT bag, slot FROM character_inventory WHERE guid = ? AND item = ? LIMIT 1`, playerGUID, itemGUID).Scan(&bagKey, &slotNo); err != nil {
+		return
+	}
+	var curCount, entry int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(count, 0), itemEntry FROM item_instance WHERE guid = ?`, itemGUID).Scan(&curCount, &entry); err != nil {
+		return
+	}
+	bagByte := invSlotBag0
+	if bagKey != 0 {
+		var bagSlot int64
+		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT slot FROM character_inventory WHERE item = ? AND bag = 0 LIMIT 1`, bagKey).Scan(&bagSlot); err != nil {
+			return
+		}
+		bagByte = uint8(bagSlot)
+	}
+	self := s.player != nil && playerGUID == s.playerGUID
+	if uint32(curCount) <= *count {
+		*count -= uint32(curCount)
+		s.destroyItem(ctx, playerGUID, bagByte, uint8(slotNo), update)
+		return
+	}
+	if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE item_instance SET count = count - ? WHERE guid = ?", *count, itemGUID); err != nil {
+		return
+	}
+	if self {
+		s.adjustQuestItemCount(ctx, uint32(entry), *count, false)
+	}
+	*count = 0
+	if update && self {
+		_ = s.sendInventoryItems(ctx)
+		s.sendPlayerUpdate()
+	}
+}

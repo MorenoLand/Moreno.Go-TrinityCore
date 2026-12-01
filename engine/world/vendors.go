@@ -1578,6 +1578,14 @@ func (s *session) handleSellItem(ctx context.Context, payload []byte) bool {
 	if err := cdb.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = ?", s.playerGUID, 74+slot).Scan(&evictedDBGUID); err == nil {
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = ?", s.playerGUID, 74+slot)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", evictedDBGUID)
+		// Player::RemoveItemFromBuyBackSlot (Player.cpp:13570-13574): an
+		// evicted lootable container drops its stored loot.
+		if s.buyback[slot] != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+			var tplFlags int64
+			if qerr := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Flags, 0) FROM item_template WHERE entry = ? LIMIT 1", s.buyback[slot].ItemEntry).Scan(&tplFlags); qerr == nil && tplFlags&0x4 != 0 {
+				s.server.removeStoredContainerLoot(ctx, uint64(evictedDBGUID))
+			}
+		}
 	}
 
 	fullBBGUID := bbItemGUID | (uint64(0x4000) << 48)

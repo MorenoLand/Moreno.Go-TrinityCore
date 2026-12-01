@@ -1113,6 +1113,17 @@ func (s *session) handleAutoEquipItemSlot(ctx context.Context, payload []byte) b
 		return true
 	}
 	s.swapInventoryCoordinates(ctx, itemGUID, srcBag, srcSlot, dstItemGUID, 0, int64(dstSlot))
+	// Player::SwapItem (Player.cpp:13445-13451, 13484), reached via
+	// HandleAutoEquipItemSlotOpcode (ItemHandler.cpp:121): the dependent-
+	// aura recheck and AutoUnequipOffhandIfNeed close the swap, and an
+	// item that landed in an equipment slot gains its EquipItem apply
+	// half. The destination is always a bag-0 slot below
+	// INVENTORY_SLOT_BAG_END, so the remove leg always fires.
+	if dstSlot < equipSlotEnd {
+		s.applyItemDependentAuras(ctx)
+	}
+	s.removeItemDependentAuras(ctx, 0)
+	s.autoUnequipOffhandIfNeeded(ctx)
 	s.syncEquipmentCache(ctx)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
@@ -1355,6 +1366,18 @@ func (s *session) handleSwapInvItem(ctx context.Context, payload []byte) bool {
 			}
 		}
 	}
+	// Player::SwapItem (Player.cpp:13445-13451, 13484): the dependent-aura
+	// recheck and AutoUnequipOffhandIfNeed close the swap — the
+	// RemoveItem legs ran with update=false, so the _ApplyItemMods aura
+	// leg never fired, and an item that landed in an equipment slot
+	// gains its EquipItem apply half.
+	if srcSlot < equipSlotEnd || dstSlot < equipSlotEnd {
+		s.applyItemDependentAuras(ctx)
+	}
+	if srcSlot < invSlotBagEnd || dstSlot < invSlotBagEnd {
+		s.removeItemDependentAuras(ctx, 0)
+	}
+	s.autoUnequipOffhandIfNeeded(ctx)
 	s.syncEquipmentCache(ctx)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
@@ -1678,6 +1701,17 @@ func (s *session) handleSwapItem(ctx context.Context, payload []byte) bool {
 			}
 		}
 	}
+	// Player::SwapItem (Player.cpp:13445-13451): after the swap, dependent
+	// auras are rechecked when either side sat in a bag-0 slot below
+	// INVENTORY_SLOT_BAG_END — the RemoveItem legs ran with update=false,
+	// so the _ApplyItemMods aura leg never fired. An item that landed in
+	// an equipment slot also gains its EquipItem apply half.
+	if (srcBagKey == 0 && srcSlot < equipSlotEnd) || (dstBagKey == 0 && dstSlot < equipSlotEnd) {
+		s.applyItemDependentAuras(ctx)
+	}
+	if (srcBagKey == 0 && srcSlot < invSlotBagEnd) || (dstBagKey == 0 && dstSlot < invSlotBagEnd) {
+		s.removeItemDependentAuras(ctx, 0)
+	}
 	// Player::SwapItem (Player.cpp:13452-13483): after the swap, "if
 	// player is moving bags and is looting an item inside this bag
 	// release the loot". IsBagPos(src)/IsBagPos(dst) picks the bag at
@@ -1698,6 +1732,9 @@ func (s *session) handleSwapItem(ctx context.Context, payload []byte) bool {
 			s.doLootRelease(s.activeLoot)
 		}
 	}
+	// Player::SwapItem (Player.cpp:13484): AutoUnequipOffhandIfNeed closes
+	// every swap.
+	s.autoUnequipOffhandIfNeeded(ctx)
 	s.syncEquipmentCache(ctx)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
@@ -5624,6 +5661,8 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 	if err != nil {
 		return true
 	}
+	var placedGUID int64
+	mergedDst := false
 	if dstGUID != 0 {
 		// Item::CanBeMergedPartlyWith (Item.cpp:782-797) arm order:
 		// m_lootGenerated first, then the different-entry / full-stack
@@ -5688,6 +5727,8 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 			_ = tx.Rollback()
 			return true
 		}
+		placedGUID = dstGUID
+		mergedDst = true
 	} else {
 		newGUID := int64(s.server.generateItemGUID())
 		if newGUID <= 0 {
@@ -5702,6 +5743,7 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 			_ = tx.Rollback()
 			return true
 		}
+		placedGUID = newGUID
 	}
 	if _, err = tx.ExecContext(ctx, "UPDATE item_instance SET count = count - ? WHERE guid = ?", count, srcGUID); err != nil {
 		_ = tx.Rollback()
@@ -5709,6 +5751,38 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 	}
 	if err = tx.Commit(); err != nil {
 		return true
+	}
+	// Player::SplitItem (Player.cpp:13115-13126): an equipment destination
+	// runs EquipItem, not a bare placement — the fresh stack gets the
+	// full empty-slot legs (bind, stats, weapon-switch GCD, equip
+	// cooldown, Titan's Grip, achievements, Eluna hook) and a merged
+	// stack the merge arm's cooldown + hook; AutoUnequipOffhandIfNeed
+	// and the dependent-aura apply close the arm either way.
+	if dstKey == 0 && dstSlot < equipSlotEnd && placedGUID != 0 {
+		if mergedDst {
+			s.applyEquipCooldown(ctx, placedGUID, uint32(srcEntry))
+			s.fireEquipHook(ctx, placedGUID, 0, dstSlot)
+		} else {
+			if equipBindsOnVisualize(s.storeItemBonding(ctx, uint32(srcEntry))) {
+				s.setItemSoulbound(ctx, uint64(placedGUID))
+			}
+			if !s.isDeadOrGhost() {
+				_ = s.calculatePlayerStats(ctx, s.player)
+				s.applyWeaponSwitchGCD(ctx, uint32(srcEntry))
+			}
+			s.applyEquipCooldown(ctx, placedGUID, uint32(srcEntry))
+			if dstSlot == equipSlotMainhand || dstSlot == equipSlotOffhand {
+				s.checkTitanGripPenalty(ctx)
+			}
+			s.sendEquippedItemTimeUpdate(ctx, placedGUID)
+			s.updateAchievementCriteria(criteriaTypeEquipItem, uint32(srcEntry), 1)
+			if s.storeItemQuality(ctx, uint32(srcEntry)) >= 5 {
+				s.updateAchievementCriteria(criteriaTypeEquipEpicItem, uint32(dstSlot), 1)
+			}
+			s.fireEquipHook(ctx, placedGUID, 0, dstSlot)
+			s.applyItemDependentAuras(ctx)
+		}
+		s.autoUnequipOffhandIfNeeded(ctx)
 	}
 	s.syncEquipmentCache(ctx)
 	_ = s.sendInventoryItems(ctx)

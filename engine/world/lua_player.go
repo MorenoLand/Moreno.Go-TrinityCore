@@ -3006,14 +3006,12 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// DestroyItemCount(entry, count[, update]) is the
 	// Player::DestroyItemCount twin (Player.cpp:12727): it walks the
-	// player's stacks of the entry in bag/slot order, deleting whole
-	// stacks and trimming the stack that covers the remainder, and
-	// returns the total actually destroyed. C++'s partial-stack branch
-	// returns only the full-stack subtotal; this bridge returns the
-	// full destroyed total instead (the rows left behind are the same).
+	// player's stacks of the entry in C++ scan order, destroying whole
+	// stacks through DestroyItem and trimming the stack that covers
+	// the remainder, and returns C++'s remcount — the whole-stack
+	// subtotal, which under-reports the trim in the partial branch.
 	// The update flag mirrors C++'s send-update leg: a live inventory
-	// refresh is pushed only when it is true. The C++ in-trade skip
-	// has no Go row model and is not replicated.
+	// refresh is pushed only when it is true.
 	methods["DestroyItemCount"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) < 2 {
 			return nil, fmt.Errorf("DestroyItemCount requires an item entry and a count")
@@ -3032,10 +3030,7 @@ func (s *session) luaPlayer() *scripting.Object {
 				update = b
 			}
 		}
-		destroyed, err := s.destroyItemEntryCount(ctx, item, count, update)
-		if err != nil {
-			return nil, err
-		}
+		destroyed := s.destroyItemCountByEntry(ctx, s.playerGUID, item, count, update, false)
 		return []any{destroyed}, nil
 	}
 	// AddItem(entry[, count]) is Player::AddItem (PlayerMethods.h:3424-3458):
@@ -3094,7 +3089,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// invalidation when the whole stack goes. Go has no object
 	// invalidation on the scripting surface, so a destroyed item's
 	// object re-reads its row and finds nothing. The entry arm reuses
-	// destroyItemEntryCount, the shared DestroyItemCount walk; the item
+	// destroyItemCountByEntry, the shared DestroyItemCount walk; the item
 	// arm mirrors its full/partial split for the single stack. An item
 	// owned by another player, a missing row, or a count of 0 is a
 	// silent no-op.
@@ -3140,8 +3135,8 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		_, err = s.destroyItemEntryCount(ctx, entry, count, true)
-		return nil, err
+		s.destroyItemCountByEntry(ctx, s.playerGUID, entry, count, true, false)
+		return nil, nil
 	}
 	// EquipItem(item|entry, slot) is Player::EquipItem (PlayerMethods.h:3204-3243):
 	// slots >= INVENTORY_SLOT_BAG_END (23) read nil; the entry arm
@@ -7764,23 +7759,11 @@ func (s *session) luaPlayer() *scripting.Object {
 		if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 			return []any{nil}, nil
 		}
-		var item int64
-		err = s.server.CharactersStore.DB.QueryRowContext(ctx,
-			`SELECT ci.item FROM character_inventory ci
-			 JOIN item_instance ii ON ii.guid = ci.item
-			 LEFT JOIN character_inventory cb ON cb.guid = ? AND cb.bag = 0 AND cb.slot >= 19 AND cb.slot < 23 AND cb.item != 0 AND cb.item = ci.bag
-			 WHERE ci.guid = ? AND ii.itemEntry = ? AND ci.item != 0
-			 AND ((ci.bag = 0 AND (ci.slot < 39 OR (ci.slot >= 86 AND ci.slot < 150))) OR (ci.bag != 0 AND cb.item IS NOT NULL))
-			 ORDER BY CASE
-			 WHEN ci.bag = 0 AND ci.slot >= 23 AND ci.slot < 39 THEN 0
-			 WHEN ci.bag = 0 AND ci.slot >= 86 AND ci.slot < 150 THEN 1
-			 WHEN ci.bag != 0 THEN 2
-			 ELSE 3 END, COALESCE(cb.slot, 0), ci.slot LIMIT 1`,
-			state.GUID, state.GUID, entry).Scan(&item)
-		if err != nil || item == 0 {
+		item, _, _, _, ok := s.getItemByEntry(ctx, state.GUID, entry)
+		if !ok {
 			return []any{nil}, nil
 		}
-		if obj := s.sessionLuaItem(ctx, uint64(item)); obj != nil {
+		if obj := s.sessionLuaItem(ctx, item); obj != nil {
 			return []any{obj}, nil
 		}
 		return []any{nil}, nil
@@ -8839,79 +8822,6 @@ func playerPowerIndex(args []any, class uint8) (int, error) {
 		return 0, fmt.Errorf("power type %d is invalid", power)
 	}
 	return int(power), nil
-}
-
-// destroyItemEntryCount is the shared Player::DestroyItemCount(entry, ...)
-// walk behind the DestroyItemCount bridge and the RemoveItem entry arm:
-// it walks the player's stacks of the entry in bag/slot order, deleting
-// whole stacks and trimming the stack that covers the remainder, and
-// returns the total actually destroyed. C++'s partial-stack branch
-// returns only the full-stack subtotal; this bridge returns the full
-// destroyed total instead (the rows left behind are the same). The
-// update flag mirrors C++'s send-update leg: a live inventory refresh
-// is pushed only when it is true. The C++ in-trade skip has no Go row
-// model and is not replicated.
-func (s *session) destroyItemEntryCount(ctx context.Context, item, count uint32, update bool) (uint32, error) {
-	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || count == 0 {
-		return 0, nil
-	}
-	db := s.server.CharactersStore.DB
-	rows, err := db.QueryContext(ctx, "SELECT ci.item, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? AND ii.itemEntry = ? ORDER BY ci.bag, ci.slot", s.playerGUID, item)
-	if err != nil {
-		if isMissingTableError(err) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	type stack struct {
-		guid  int64
-		count int64
-	}
-	var stacks []stack
-	for rows.Next() {
-		var st stack
-		if err := rows.Scan(&st.guid, &st.count); err == nil {
-			stacks = append(stacks, st)
-		}
-	}
-	rows.Close()
-	remaining := int64(count)
-	destroyed := uint32(0)
-	for _, st := range stacks {
-		if remaining <= 0 {
-			break
-		}
-		if st.count <= remaining {
-			// This bridge is the Player::DestroyItemCount twin, so
-			// each fully-consumed stack reaches DestroyItem and fires
-			// ITEM_EVENT_ON_REMOVE (5); the trimming stack only
-			// decrements and never fires.
-			s.fireItemRemoveHook(ctx, uint64(st.guid))
-			if _, err := db.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", s.playerGUID, st.guid); err != nil {
-				return 0, err
-			}
-			if _, err := db.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", st.guid); err != nil {
-				return 0, err
-			}
-			s.adjustQuestItemCount(ctx, item, uint32(st.count), false)
-			s.applyItemObtainSpells(ctx, item, 0, false)
-			s.despawnItem(uint64(st.guid))
-			destroyed += uint32(st.count)
-			remaining -= st.count
-		} else {
-			if _, err := db.ExecContext(ctx, "UPDATE item_instance SET count = count - ? WHERE guid = ?", remaining, st.guid); err != nil {
-				return 0, err
-			}
-			s.adjustQuestItemCount(ctx, item, uint32(remaining), false)
-			destroyed += uint32(remaining)
-			remaining = 0
-		}
-	}
-	if update && destroyed > 0 {
-		_ = s.sendInventoryItems(ctx)
-		s.sendPlayerUpdate()
-	}
-	return destroyed, nil
 }
 
 // luaItemGUIDArg resolves an Eluna Item object argument to its instance
