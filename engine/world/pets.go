@@ -1472,6 +1472,9 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 		} else {
 			aura.RemainingCharges = 0
 		}
+		// Aura::SetLoadedState (SpellAuras.cpp:1238-1243): the loaded
+		// charge count re-derives m_isUsingCharges.
+		aura.UsingCharges = aura.RemainingCharges != 0
 		if aura.AuraType == 0 {
 			continue
 		}

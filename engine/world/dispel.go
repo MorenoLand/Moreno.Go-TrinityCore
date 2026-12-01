@@ -2665,6 +2665,9 @@ func (s *session) setAuraCharges(spellID uint32, charges uint8, victimMaxMs uint
 	changed := false
 	if aura.RemainingCharges != charges {
 		aura.RemainingCharges = charges
+		// Aura::SetLoadedState (SpellAuras.cpp:1238-1243): the stolen
+		// aura's charges re-derive m_isUsingCharges.
+		aura.UsingCharges = charges != 0
 		changed = true
 	}
 	// Skip a zero victim max: the victim aura is permanent and Go's

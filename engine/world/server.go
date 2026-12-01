@@ -1913,6 +1913,11 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			// tick down on the player update; expiry calls FailQuest.
 			s.updateTimedQuests(ctx, diff)
 			s.updateGuildDailyResets(ctx, now)
+			// World::Update (World.cpp:2352) runs CheckQuestResetTimes
+			// on every update: daily/weekly/monthly quest rows reset on
+			// schedule, seasonal rows on event start (see
+			// applyGameEventTransition).
+			s.checkQuestResetTimes(ctx, now)
 			s.updatePendingInstanceBinds(ctx, diff)
 			s.updateSpiritHealerResurrectWaves(ctx, now)
 			s.updateCorpseExpiry(ctx)

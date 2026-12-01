@@ -955,6 +955,10 @@ func (r *luaAuraRef) luaAuraObject() *scripting.Object {
 				return nil, nil
 			}
 			aura.RemainingCharges = uint8(charges)
+			// Aura::SetCharges (SpellAuras.cpp:941-949): the write
+			// re-derives m_isUsingCharges — a 0 write stops the aura
+			// using charges, so CanBeSaved still saves it.
+			aura.UsingCharges = charges != 0
 			return nil, nil
 		}
 		aura := r.resolve()
@@ -962,6 +966,8 @@ func (r *luaAuraRef) luaAuraObject() *scripting.Object {
 			return nil, nil
 		}
 		aura.RemainingCharges = uint8(charges)
+		// Aura::SetCharges (SpellAuras.cpp:941-949): see above.
+		aura.UsingCharges = charges != 0
 		return nil, nil
 	}
 	// ModCharges(num[, mode]) is Aura::ModCharges

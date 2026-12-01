@@ -172,6 +172,13 @@ func (s *Server) applyGameEventTransition(ctx context.Context, id int64, start b
 	if !ok {
 		return
 	}
+	// ApplyNewEvent (GameEventMgr.cpp:1210-1213): a start resets the
+	// event's seasonal quests when the event worldstate is still 0 —
+	// StopEvent zeroes it again on the way out, ready for the next
+	// start. The check reads before the worldstate write below, which
+	// is what C++ sees at ApplyNewEvent time (StartEvent writes it
+	// only after ApplyNewEvent returns).
+	seasonalReset := s.getWorldState(uint32(id)) == 0
 	if ev.WorldEvent == gameEventStateNormal || ev.WorldEvent == gameEventStateInternal {
 		s.setWorldState(ctx, uint32(id), uint64(time.Now().Unix()))
 	}
@@ -181,6 +188,9 @@ func (s *Server) applyGameEventTransition(ctx context.Context, id int64, start b
 	// ApplyNewEvent (GameEventMgr.cpp:1196-1208) runs the SAI scripts
 	// last, after the spawn/quest/worldstate legs.
 	s.smartGameEvent(ctx, uint32(id), true)
+	if seasonalReset {
+		s.resetEventSeasonalQuests(ctx, uint32(id))
+	}
 }
 
 // broadcastGameEventAnnounce sends the ApplyNewEvent world text

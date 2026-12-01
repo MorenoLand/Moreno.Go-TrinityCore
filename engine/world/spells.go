@@ -36562,8 +36562,18 @@ type activeAura struct {
 	// (SpellAuraEffects.cpp:827-830): incremented before each periodic tick
 	// handler runs, so the first tick already sees 1. Drives the Unbound
 	// Plague 1.25^_ticksDone ramp (SpellAuraEffects.cpp:5149-5163).
-	TickCount                  uint32
-	RemainingCharges           uint8
+	TickCount        uint32
+	RemainingCharges uint8
+	// UsingCharges is the C++ Aura::m_isUsingCharges flag
+	// (SpellAuras.cpp:442, 941-949, 1238-1243): true while the aura's
+	// live proc-charge count is in use. SetCharges (Lua, dispel steal,
+	// ModStackAmount refresh) re-derives it from the written count, so
+	// a 0 write stops the aura using charges while proc consumption to
+	// 0 removes the aura outright (ModCharges, SpellAuras.cpp:964-985)
+	// and never reaches this flag. CanBeSaved keys its charge gate on
+	// this flag, not on the static DBC ProcCharges
+	// (SpellAuras.cpp:1171-1172).
+	UsingCharges               bool
 	StackAmount                uint32
 	HideDuration               bool
 	AuraInterruptFlags         uint32
@@ -38671,6 +38681,9 @@ func (s *session) refreshCommandAura(spellID, durationMs uint32) bool {
 	existing.StackCount = uint8(cur)
 	// Aura::ModStackAmount's refresh charge reset (SpellAuras.cpp:1055-1062).
 	existing.RemainingCharges = uint8(maxCharges)
+	// Aura::SetCharges (SpellAuras.cpp:941-949): the refresh re-derives
+	// m_isUsingCharges from the new count.
+	existing.UsingCharges = maxCharges != 0
 	// SetStackAmount recalc (SpellAuras.cpp:1008) on the increase only.
 	if raised {
 		s.refreshSkillBonusForAuraAmountChange(existing, func() {
@@ -39315,6 +39328,9 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		StackAmount:        stackAmount,
 		HideDuration:       hideDuration,
 		RemainingCharges:   uint8(procCharges),
+		// Aura::m_isUsingCharges (SpellAuras.cpp:442): the live charge
+		// count is in use exactly when the max-charge fold yields one.
+		UsingCharges: procCharges != 0,
 	}
 	if durationMs > 0 && durationMs < 18000000 {
 		aura.Timer = time.AfterFunc(time.Duration(durationMs)*time.Millisecond, func() {
@@ -43434,7 +43450,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// targetSess.castMu is held, so the no-taking fold runs when the
 			// mod owner is this same session instead of re-locking it.
 			mergeModOwner := s.server.spellModOwnerSession(targetSess.player.Map, targetSess.player.InstanceID, existing.CasterGUID)
-			existing.RemainingCharges = calcAuraMaxChargesFor(spell, mergeModOwner, mergeModOwner == targetSess)
+			mergeMaxCharges := calcAuraMaxChargesFor(spell, mergeModOwner, mergeModOwner == targetSess)
+			existing.RemainingCharges = mergeMaxCharges
+			// Aura::SetCharges (SpellAuras.cpp:941-949): the refresh
+			// re-derives m_isUsingCharges from the new count.
+			existing.UsingCharges = mergeMaxCharges != 0
 			// Unit::_TryStackingOrRefreshingExistingAura cast-item correction
 			// (Unit.cpp:3366-3370): a re-cast from a different item re-points
 			// the aura's cast item GUID, so later item-suffix recalculations
@@ -43719,6 +43739,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			targetSess.auraSlots[spell.ID] = slot
 		}
 
+		// Aura::CalcMaxCharges (SpellAuras.cpp:951-962): the DBC proc
+		// charges folded through the caster's spell-mod owner's
+		// SPELLMOD_CHARGES mods. No castMu is held here, so the locking
+		// fold runs.
+		playerMaxCharges := s.server.calcAuraMaxCharges(spell, targetSess.player.Map, targetSess.player.InstanceID, casterGUID)
 		aura := &activeAura{
 			SpellID:            spell.ID,
 			DispelType:         spell.DispelType,
@@ -43748,12 +43773,10 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			DRGroup:            drGroup,
 			StackAmount:        spell.StackAmount,
 			HideDuration:       spell.AttributesEx5&spellAttr5HideDuration != 0,
-			// Aura::CalcMaxCharges (SpellAuras.cpp:951-962): the DBC proc
-			// charges folded through the caster's spell-mod owner's
-			// SPELLMOD_CHARGES mods. No castMu is held here, so the locking
-			// fold runs.
-			RemainingCharges: s.server.calcAuraMaxCharges(spell, targetSess.player.Map, targetSess.player.InstanceID, casterGUID),
-			CritChance:       s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask)),
+			RemainingCharges:   playerMaxCharges,
+			// Aura::m_isUsingCharges (SpellAuras.cpp:442).
+			UsingCharges: playerMaxCharges != 0,
+			CritChance:   s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask)),
 		}
 		setAuraEffectPersistence(aura, spell, eff, amount)
 		if eff.Aura == 4 && previous != nil && previous.AuraType == 4 {
@@ -44916,7 +44939,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// Aura::CalcMaxCharges (SpellAuras.cpp:951-962), precomputed above
 		// before auraMu was taken.
 		RemainingCharges: creatureMaxCharges,
-		CritChance:       s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask)),
+		// Aura::m_isUsingCharges (SpellAuras.cpp:442).
+		UsingCharges: creatureMaxCharges != 0,
+		CritChance:   s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask)),
 	}
 	s.server.activeCreatureAuras[targetKey][spell.ID] = aura
 	// Spell::DoSpellEffectHit (Spell.cpp:2842): only the first aura

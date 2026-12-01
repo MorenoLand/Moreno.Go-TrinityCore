@@ -149,17 +149,12 @@ func (s *session) savePetState(ctx context.Context, tx *sql.Tx, saveMode ...uint
 				}
 			}
 		}
-		saveable, err := s.canSavePlayerAura(petGUID, &aura, spell)
-		if err != nil {
-			return err
-		}
-		if !saveable || aura.DurationMs > 0 && aura.RemainingMs == 0 {
-			continue
-		}
-		remaining := int64(-1)
-		if aura.DurationMs > 0 {
-			remaining = int64(aura.RemainingMs)
-		}
+		// Player::_SaveAuras (Player.cpp:19929-19945) writes
+		// GetMaxDuration() / GetDuration(): the uncompressed max and
+		// the live remaining, so the max is computed before the
+		// saveability check — CanBeSaved's item-cast arm keys on
+		// permanence (IsPermanent, SpellAuras.h:152), not on a zero
+		// live duration.
 		maxDuration := int64(aura.DurationMs)
 		if aura.DurationMs == 0 {
 			key := auraSaveKey{spell: aura.SpellID, caster: aura.CasterGUID}
@@ -185,6 +180,30 @@ func (s *session) savePetState(ctx context.Context, tx *sql.Tx, saveMode ...uint
 					maxDuration = int64(duration)
 				}
 			}
+		} else if spell.AttributesEx5&spellAttr5HasteAffectDuration != 0 {
+			// Aura::CalcMaxDuration (SpellAuras.cpp:871-886) has no
+			// haste leg: the compression auraEffectParams folds into
+			// DurationMs (Spell.cpp:2888-2891) applies to m_duration
+			// only. Recompute the max from the DBC, or a reloaded aura
+			// would pin the compressed value as its max.
+			if recomputed, ok, err := s.auraMaxDurationUncompressed(spell, &aura, state.Map, state.InstanceID, auraSaveLevel(&aura, uint32(petLevel))); err != nil {
+				return err
+			} else if ok {
+				maxDuration = recomputed
+			}
+		}
+		// Aura::GetDuration() is the live remaining, -1 only for a
+		// permanent aura; a 0-duration aura saves remainTime 0, not -1.
+		remaining := int64(aura.RemainingMs)
+		if maxDuration == -1 {
+			remaining = -1
+		}
+		saveable, err := s.canSavePlayerAura(petGUID, &aura, spell, maxDuration == -1)
+		if err != nil {
+			return err
+		}
+		if !saveable || aura.DurationMs > 0 && aura.RemainingMs == 0 {
+			continue
 		}
 		stackCount := aura.StackCount
 		if stackCount == 0 {

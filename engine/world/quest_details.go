@@ -166,6 +166,14 @@ func (s *session) failQuest(ctx context.Context, questID uint32) {
 	}
 	if cdb := s.server.CharactersStore.DB; cdb != nil {
 		_, _ = cdb.ExecContext(ctx, "UPDATE character_queststatus SET status = ? WHERE guid = ? AND quest = ?", questStatusFailed, s.playerGUID, questID)
+		if timed {
+			// Player::FailQuest (Player.cpp:15557-15561): a timed
+			// quest's Timer is zeroed on fail, so the next
+			// _SaveQuestStatus persists timer = GameTime
+			// (Player.cpp:20184). Go writes timer only at accept, so
+			// persist the fail time here.
+			_, _ = cdb.ExecContext(ctx, "UPDATE character_queststatus SET timer = ? WHERE guid = ? AND quest = ?", time.Now().Unix(), s.playerGUID, questID)
+		}
 	}
 	// Player::FailQuest (Player.cpp:15543): the FAILED transition runs
 	// through Player::SetQuestStatus (update=true) — SendQuestUpdate first

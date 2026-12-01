@@ -58,17 +58,12 @@ func (s *session) savePlayerAuras(ctx context.Context, tx *sql.Tx, state *player
 		if !found {
 			continue
 		}
-		saveable, err := s.canSavePlayerAura(state.GUID, &aura, spell)
-		if err != nil {
-			return err
-		}
-		if !saveable || (aura.DurationMs > 0 && aura.RemainingMs == 0) {
-			continue
-		}
-		remaining := int64(-1)
-		if aura.DurationMs > 0 {
-			remaining = int64(aura.RemainingMs)
-		}
+		// Player::_SaveAuras (Player.cpp:19929-19945) writes
+		// GetMaxDuration() / GetDuration(): the uncompressed max and
+		// the live remaining, so the max is computed before the
+		// saveability check — CanBeSaved's item-cast arm keys on
+		// permanence (IsPermanent, SpellAuras.h:152), not on a zero
+		// live duration.
 		maxDuration := int64(aura.DurationMs)
 		if aura.DurationMs == 0 {
 			key := auraSaveKey{spell: aura.SpellID, caster: aura.CasterGUID, item: aura.ItemGUID}
@@ -90,6 +85,30 @@ func (s *session) savePlayerAuras(ctx context.Context, tx *sql.Tx, state *player
 					maxDuration = int64(duration)
 				}
 			}
+		} else if spell.AttributesEx5&spellAttr5HasteAffectDuration != 0 {
+			// Aura::CalcMaxDuration (SpellAuras.cpp:871-886) has no
+			// haste leg: the compression auraEffectParams folds into
+			// DurationMs (Spell.cpp:2888-2891) applies to m_duration
+			// only. Recompute the max from the DBC, or a reloaded aura
+			// would pin the compressed value as its max.
+			if recomputed, ok, err := s.auraMaxDurationUncompressed(spell, &aura, state.Map, state.InstanceID, auraSaveLevel(&aura, uint32(state.Level))); err != nil {
+				return err
+			} else if ok {
+				maxDuration = recomputed
+			}
+		}
+		// Aura::GetDuration() is the live remaining, -1 only for a
+		// permanent aura; a 0-duration aura saves remainTime 0, not -1.
+		remaining := int64(aura.RemainingMs)
+		if maxDuration == -1 {
+			remaining = -1
+		}
+		saveable, err := s.canSavePlayerAura(state.GUID, &aura, spell, maxDuration == -1)
+		if err != nil {
+			return err
+		}
+		if !saveable || (aura.DurationMs > 0 && aura.RemainingMs == 0) {
+			continue
 		}
 		stackCount := aura.StackCount
 		if stackCount == 0 {
@@ -114,6 +133,48 @@ type auraSaveKey struct {
 	spell  uint32
 	caster uint64
 	item   uint64
+}
+
+// auraSaveLevel resolves the caster level a duration lookup reads:
+// the stored creation level first, then the live caster level, then the
+// owner's — the same order the saved-max fallback below uses.
+func auraSaveLevel(aura *activeAura, ownerLevel uint32) uint32 {
+	level := uint32(aura.StoredCasterLevel)
+	if level == 0 {
+		level = uint32(aura.CasterLevel)
+	}
+	if level == 0 {
+		level = ownerLevel
+	}
+	return level
+}
+
+// auraMaxDurationUncompressed mirrors the max-duration half of
+// Aura::CalcMaxDuration (SpellAuras.cpp:871-886): the DBC duration
+// folded through the caster's SPELLMOD_DURATION mods, with no haste
+// leg. ok is false when the DBC duration is unavailable and the caller
+// keeps its own value; a -1 DBC entry (permanent) is returned as-is.
+func (s *session) auraMaxDurationUncompressed(spell wotlk.Spell, aura *activeAura, mapID, instanceID, level uint32) (int64, bool, error) {
+	if s == nil || s.server == nil || s.server.Data == nil || aura == nil {
+		return 0, false, nil
+	}
+	duration, found, err := s.server.Data.SpellDuration(spell.DurationIndex, level)
+	if err != nil {
+		return 0, false, err
+	}
+	if !found {
+		return 0, false, nil
+	}
+	if duration > 0 {
+		if modOwner := s.server.spellModOwnerSession(mapID, instanceID, aura.CasterGUID); modOwner != nil {
+			if modded := modOwner.applySpellMod(spell, spellModDuration, int32(duration)); modded > 0 {
+				duration = modded
+			} else {
+				duration = 0
+			}
+		}
+	}
+	return int64(duration), true, nil
 }
 
 func unreadableAuraRows(ctx context.Context, tx *sql.Tx, guid uint64) ([][18]any, map[auraSaveKey]int64, error) {
@@ -223,7 +284,7 @@ func isMissingAuraTableError(err error) bool {
 	return strings.Contains(value, "no such table") || strings.Contains(value, "doesn't exist") || strings.Contains(value, "unknown table")
 }
 
-func (s *session) canSavePlayerAura(ownerGUID uint64, aura *activeAura, spell wotlk.Spell) (bool, error) {
+func (s *session) canSavePlayerAura(ownerGUID uint64, aura *activeAura, spell wotlk.Spell, permanent bool) (bool, error) {
 	if aura == nil || aura.EffectMask == 0 || spell.Attributes&spellAttributePassive != 0 || isChanneledSpell(spell) {
 		return false, nil
 	}
@@ -260,7 +321,17 @@ func (s *session) canSavePlayerAura(ownerGUID uint64, aura *activeAura, spell wo
 			return false, nil
 		}
 	}
-	if spell.ProcCharges > 0 && aura.RemainingCharges == 0 || aura.ItemGUID != 0 && aura.DurationMs == 0 {
+	// Aura::CanBeSaved (SpellAuras.cpp:1171-1176): a charge-using aura
+	// with no charges left is dropped — the m_isUsingCharges flag
+	// decides, not the static DBC ProcCharges, so a SetCharges(0) aura
+	// (SetCharges, SpellAuras.cpp:941-949) still saves — and an
+	// item-cast permanent aura is dropped, recast on login if needed.
+	// DurationMs == 0 alone is not permanence: no-duration-entry and
+	// spellmod-reduced auras have GetMaxDuration() 0, not -1.
+	if aura.UsingCharges && aura.RemainingCharges == 0 {
+		return false, nil
+	}
+	if aura.ItemGUID != 0 && permanent {
 		return false, nil
 	}
 	return true, nil

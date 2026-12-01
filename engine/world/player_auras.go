@@ -127,7 +127,10 @@ func (s *session) loadPlayerAuras(ctx context.Context, state *playerState) error
 			case 44413, 40075, 55849, 73822, 73828:
 				continue
 			}
-			if itemGUID != 0 && maxDuration <= 0 {
+			// Aura::CanBeSaved (SpellAuras.cpp:1175-1176) re-checked on
+			// load: only an item-cast PERMANENT aura is dropped — a
+			// maxDuration of 0 (no duration entry) still loads.
+			if itemGUID != 0 && maxDuration == -1 {
 				continue
 			}
 			unsavable := false
@@ -160,8 +163,11 @@ func (s *session) loadPlayerAuras(ctx context.Context, state *playerState) error
 			aura.StackCount = uint8(stackCount)
 		}
 		aura.RemainingCharges = normalizeAuraRemainingCharges(procCharges, remainCharges)
+		// Aura::SetLoadedState (SpellAuras.cpp:1238-1243): the loaded
+		// charge count re-derives m_isUsingCharges.
+		aura.UsingCharges = aura.RemainingCharges != 0
 		if hasLoadedSpell {
-			canSave, saveErr := s.canSavePlayerAura(state.GUID, aura, loadedSpell)
+			canSave, saveErr := s.canSavePlayerAura(state.GUID, aura, loadedSpell, maxDuration == -1)
 			if saveErr != nil || !canSave {
 				continue
 			}

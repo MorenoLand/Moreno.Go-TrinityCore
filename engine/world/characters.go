@@ -4934,36 +4934,63 @@ func (s *session) clearBuybackState(ctx context.Context) error {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.playerGUID == 0 {
 		return nil
 	}
+	// Player::_SaveInventory (Player.cpp:19962/19978): a buyback item
+	// with ITEM_FLAG_HAS_LOOT drops its stored loot on save. The
+	// entries are read before the instance rows are deleted, and
+	// assigned only on a committed run, so a transaction retry cannot
+	// duplicate them.
+	var items, entries []int64
 	if err := s.server.CharactersStore.RunTransaction(ctx, func(txCtx context.Context, tx *sql.Tx) error {
 		rows, err := tx.QueryContext(txCtx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot BETWEEN 74 AND 85", s.playerGUID)
 		if err != nil {
 			return err
 		}
-		items := make([]int64, 0, 12)
+		scanned := make([]int64, 0, 12)
 		for rows.Next() {
 			var item int64
 			if err := rows.Scan(&item); err != nil {
 				_ = rows.Close()
 				return err
 			}
-			items = append(items, item)
+			scanned = append(scanned, item)
 		}
 		if err := rows.Err(); err != nil {
 			_ = rows.Close()
 			return err
 		}
 		_ = rows.Close()
+		scannedEntries := make([]int64, 0, len(scanned))
+		for _, item := range scanned {
+			var entry int64
+			if err := tx.QueryRowContext(txCtx, "SELECT itemEntry FROM item_instance WHERE guid = ?", item).Scan(&entry); err == nil {
+				scannedEntries = append(scannedEntries, entry)
+			} else {
+				scannedEntries = append(scannedEntries, 0)
+			}
+		}
 		if _, err := tx.ExecContext(txCtx, "DELETE FROM character_inventory WHERE guid = ? AND bag = 0 AND slot BETWEEN 74 AND 85", s.playerGUID); err != nil {
 			return err
 		}
-		for _, item := range items {
+		for _, item := range scanned {
 			if _, err := tx.ExecContext(txCtx, "DELETE FROM item_instance WHERE guid = ?", item); err != nil {
 				return err
 			}
 		}
+		items, entries = scanned, scannedEntries
 		return nil
 	}); err != nil {
 		return err
+	}
+	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		for index, item := range items {
+			if entries[index] == 0 {
+				continue
+			}
+			var tplFlags int64
+			if qerr := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Flags, 0) FROM item_template WHERE entry = ? LIMIT 1", entries[index]).Scan(&tplFlags); qerr == nil && tplFlags&0x4 != 0 {
+				s.server.removeStoredContainerLoot(ctx, uint64(item))
+			}
+		}
 	}
 	for index := range s.buyback {
 		s.buyback[index] = nil

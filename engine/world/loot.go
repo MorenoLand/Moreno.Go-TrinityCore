@@ -4051,7 +4051,13 @@ func (s *session) destroyItemInstanceCount(ctx context.Context, instanceGUID uin
 		// Player::DestroyItemCount(Item*, ...) (Player.cpp:13007) funnels
 		// whole-stack removals through DestroyItem, so OnItemRemove fires;
 		// the partial arm below never reaches DestroyItem and fires nothing.
+		// Player::DestroyItem (Player.cpp:12636-12660): SetNotRefundable,
+		// ClearSoulboundTradeable and the wrapped-gift delete — the same
+		// legs destroyItem (store_equip_item.go:647) performs.
 		s.fireItemRemoveHook(ctx, instanceGUID)
+		s.setItemNotRefundable(ctx, instanceGUID)
+		s.clearSoulboundTradeable(ctx, instanceGUID)
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", instanceGUID)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", instanceGUID)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE item = ?", instanceGUID)
 		// A fully-destroyed item drops its persisted container loot

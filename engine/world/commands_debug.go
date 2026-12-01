@@ -1876,64 +1876,24 @@ func (s *session) handleDebugQuestReset(ctx context.Context, args []string) bool
 	return true
 }
 
-// debugResetQuestSessions collects the online sessions whose in-memory
-// quest state a reset leg clears, mirroring World::Reset*Quests' session
-// loop (World.cpp:3245-3247 and kin).
-func (s *session) debugResetQuestSessions() []*session {
-	if s.server == nil {
-		return nil
-	}
-	s.server.sessionsMu.RLock()
-	defer s.server.sessionsMu.RUnlock()
-	targets := make([]*session, 0, len(s.server.sessions))
-	for sess := range s.server.sessions {
-		if sess != nil && sess.player != nil {
-			targets = append(targets, sess)
-		}
-	}
-	return targets
-}
-
+// debugResetDailyQuests runs the World::ResetDailyQuests twin
+// (World.cpp:3239-3261) on demand and reports the next reset.
 func (s *session) debugResetDailyQuests(ctx context.Context) {
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_queststatus_daily")
-	}
-	for _, sess := range s.debugResetQuestSessions() {
-		sess.player.DailyQuests = [playerDailyQuestsCount]uint32{}
-		sess.player.LastDailyQuestTime = 0
-	}
-	next := nextDailyQuestResetTime(time.Now(), s.dailyQuestResetTimeHour())
-	if s.server != nil {
-		s.server.setWorldState(ctx, worldStateDailyQuestResetTime, uint64(next.Unix()))
-	}
+	next := s.server.resetDailyQuests(ctx, time.Now())
 	s.sendSysMessage(fmt.Sprintf("Daily quests have been reset. Next scheduled reset: %s", debugQuestResetTimeText(next)))
 }
 
+// debugResetWeeklyQuests runs the World::ResetWeeklyQuests twin
+// (World.cpp:3275-3297) on demand and reports the next reset.
 func (s *session) debugResetWeeklyQuests(ctx context.Context) {
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_queststatus_weekly")
-	}
-	for _, sess := range s.debugResetQuestSessions() {
-		sess.player.WeeklyQuests = make(map[uint32]struct{})
-	}
-	next := nextWeeklyQuestResetTime(time.Now(), s.dailyQuestResetTimeHour())
-	if s.server != nil {
-		s.server.setWorldState(ctx, worldStateWeeklyQuestResetTime, uint64(next.Unix()))
-	}
+	next := s.server.resetWeeklyQuests(ctx, time.Now())
 	s.sendSysMessage(fmt.Sprintf("Weekly quests have been reset. Next scheduled reset: %s", debugQuestResetTimeText(next)))
 }
 
+// debugResetMonthlyQuests runs the World::ResetMonthlyQuests twin
+// (World.cpp:3311-3333) on demand and reports the next reset.
 func (s *session) debugResetMonthlyQuests(ctx context.Context) {
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_queststatus_monthly")
-	}
-	for _, sess := range s.debugResetQuestSessions() {
-		sess.player.MonthlyQuests = make(map[uint32]struct{})
-	}
-	next := nextMonthlyQuestResetTime(time.Now(), s.dailyQuestResetTimeHour())
-	if s.server != nil {
-		s.server.setWorldState(ctx, worldStateMonthlyQuestResetTime, uint64(next.Unix()))
-	}
+	next := s.server.resetMonthlyQuests(ctx, time.Now())
 	s.sendSysMessage(fmt.Sprintf("Monthly quests have been reset. Next scheduled reset: %s", debugQuestResetTimeText(next)))
 }
 
