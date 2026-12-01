@@ -3186,7 +3186,7 @@ func (s *session) addLootMoney(ctx context.Context, amount uint32) bool {
 	if !s.modifyPlayerMoney(ctx, int32(amount)) {
 		return false
 	}
-	s.updateAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
+	s.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
 	return true
 }
 

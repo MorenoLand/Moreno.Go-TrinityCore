@@ -5022,6 +5022,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		ok := s.modifyPlayerMoney(ctx, int32(clamped))
 		_, err = s.server.CharactersStore.DB.Exec("UPDATE characters SET money = ? WHERE guid = ?", state.Money, state.GUID)
 		s.questMoneyChanged(ctx)
+		// Eluna Player:ModifyMoney is Player::ModifyMoney, whose SetMoney
+		// leg fires HIGHEST_GOLD_VALUE_OWNED on the new balance as a
+		// max-raise (PROGRESS_HIGHEST, AchievementMgr.cpp:1042-1043);
+		// on a rejected gain ModifyMoney never reaches SetMoney, so the
+		// criteria fires only on success.
+		if ok {
+			s.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, state.Money)
+		}
 		return []any{ok}, err
 	}
 	// Player:GetHonorPoints/GetArenaPoints/SetHonorPoints/SetArenaPoints/

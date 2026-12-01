@@ -1053,12 +1053,13 @@ func (s *session) handleMailTakeMoney(ctx context.Context, payload []byte) bool 
 		}
 		s.player.Money = newMoney
 		s.questMoneyChanged(ctx)
-		// Reference: Player::SetMoney (Player.cpp:22842-22846) fires
+		// Reference: Player::SetMoney (Player.cpp:22847-22856) fires
 		// ACHIEVEMENT_CRITERIA_TYPE_HIGHEST_GOLD_VALUE_OWNED on every
 		// money gain; the loot gold path (loot.go addLootMoney) fires
-		// the same criteria, but mail take-money never did, so a
-		// record mail payout never advanced the highest-gold tracker.
-		s.updateAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
+		// the same criteria on mail take-money as well.
+		// The criteria takes the new balance as a max-raise (PROGRESS_HIGHEST,
+		// AchievementMgr.cpp:1042-1043), not an accumulate.
+		s.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
 		s.sendPlayerMoneyUpdate()
 		s.sendPlayerUpdate()
 	}

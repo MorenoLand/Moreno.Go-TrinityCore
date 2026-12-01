@@ -4719,6 +4719,11 @@ func (s *session) handleGuildBankWithdrawMoney(ctx context.Context, payload []by
 
 	s.modifyPlayerMoney(ctx, int32(amount))
 	s.questMoneyChanged(ctx)
+	// Player::SetMoney (Player.cpp:22851-22856) fires
+	// HIGHEST_GOLD_VALUE_OWNED on the new balance as a max-raise
+	// (PROGRESS_HIGHEST, AchievementMgr.cpp:1042-1043); the withdraw
+	// path credited the gold without advancing the tracker.
+	s.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
 	s.sendPlayerMoneyUpdate()
 	_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
 	_, _ = cdb.ExecContext(ctx, "UPDATE guild SET BankMoney = BankMoney - ? WHERE guildid = ?", amount, guildID)

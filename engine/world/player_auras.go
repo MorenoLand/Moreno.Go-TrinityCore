@@ -682,7 +682,13 @@ func (s *session) sendVisibleCreatureAuras(state playerState) {
 		}
 	}
 	s.server.motionMu.Unlock()
-	distance := float64(s.server.Config.VisibilityDistanceContinents)
+	// SendInitialVisiblePackets (Player.cpp:22736) has no distance test of
+	// its own — visibility was already decided by CanSeeOrDetect, whose
+	// range is per-map (visibilityRangeForMap: 100 continents, 170
+	// instances, 533 BG/arenas), so the sweep pairs auras out to the same
+	// range; the flat continents distance left instance/BG creatures
+	// visible past 100 yd with a create but no aura/attack-start pairing.
+	distance := s.server.visibilityRangeForMap(state.Map)
 	for _, target := range targets {
 		if target.key.GUID == 0 || math.Hypot(float64(target.x-state.X), float64(target.y-state.Y)) > distance {
 			continue

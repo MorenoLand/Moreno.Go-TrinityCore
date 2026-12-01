@@ -1673,9 +1673,11 @@ func (s *session) completeTrade(ctx context.Context, partner *session) {
 	// execute runs four ModifyMoney calls (deduct then add per side);
 	// the deduction fires cannot raise the max tracker, so a single
 	// fire per side at the final value is observably identical — the
-	// same call shape the mail take-money path uses.
-	s.updateAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
-	partner.updateAchievementCriteria(criteriaTypeHighestGoldValue, 0, partner.player.Money)
+	// same call shape the mail take-money path uses. The criteria takes
+	// the new balance as a max-raise (PROGRESS_HIGHEST,
+	// AchievementMgr.cpp:1042-1043), not an accumulate.
+	s.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
+	partner.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, partner.player.Money)
 
 	// Execute trade: 1. remove (TradeHandler.cpp:477-490) — the
 	// character_inventory row deletes ride in the persistence phase; the

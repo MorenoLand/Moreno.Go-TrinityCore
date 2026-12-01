@@ -58,6 +58,7 @@ const (
 	PlayerEventQuestAbandon      = 38
 	PlayerEventLearnTalents      = 39 // OnLearnTalents fires from Player::LearnTalent (Player.cpp:25559, success path); Go fires it from learnTalent (skills.go), covering the Lua binding and both client opcode paths (CMSG_LEARN_TALENT / CMSG_LEARN_PREVIEW_TALENTS)
 	PlayerEventQuestStatusChange = 40 // OnQuestStatusChange fires from Player::AddQuest/RewardQuest/SetQuestStatus/quest-abandon/EffectQuestClear (ScriptMgr.cpp:2194); Hooks.h marks 40 UNUSED and ScriptMgr::OnQuestStatusChange is PlayerScript-only (no Eluna call), so Go event 40 is a custom extension surfacing that hook to Lua as (event, player, questId), void
+	PlayerEventMoneyLimit        = 41 // OnMoneyLimit fires from Player::ModifyMoney (Player.cpp:22836) when a gain would exceed MAX_MONEY_AMOUNT; Hooks.h marks 41 UNUSED and ScriptMgr::OnPlayerMoneyLimit is PlayerScript-only (no Eluna call, ScriptMgr.cpp:2021-2025), so Go event 41 is a custom extension surfacing that hook to Lua as (event, player, amount), void
 	PlayerEventCommand           = 42
 	MapEventOnPlayerEnter        = 21
 	MapEventOnPlayerLeave        = 22

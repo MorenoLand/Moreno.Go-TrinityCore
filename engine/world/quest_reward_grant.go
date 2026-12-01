@@ -1683,6 +1683,9 @@ func (s *session) modifyPlayerMoney(ctx context.Context, amount int32) bool {
 	amount = s.fireMoneyChangeHook(ctx, amount)
 	value, ok := applyMoneyDelta(s.player.Money, amount)
 	if !ok {
+		// Player::ModifyMoney (Player.cpp:22836-22840): the money-limit
+		// hook fires before the equip error, on the rejected amount.
+		s.triggerPlayerEvent(ctx, scripting.PlayerEventMoneyLimit, s.luaPlayer(), amount)
 		s.sendEquipError(equipErrTooMuchGold, 0)
 		return false
 	}
@@ -1704,6 +1707,13 @@ func (s *session) setPlayerMoney(ctx context.Context, value uint32) {
 	// Player::SetMoney (Player.cpp:22847-22851): every money change runs
 	// the quest MoneyChanged scan.
 	s.questMoneyChanged(ctx)
+	// Player::SetMoney (Player.cpp:22851-22856) also fires
+	// ACHIEVEMENT_CRITERIA_TYPE_HIGHEST_GOLD_VALUE_OWNED on the new
+	// balance (PROGRESS_HIGHEST, AchievementMgr.cpp:1042-1043), the
+	// max-raise setAchievementCriteria the login path already uses; the
+	// quest-reward path is the only setPlayerMoney caller, so this is the
+	// leg that was missing for quest gold.
+	s.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, value)
 }
 
 // questMoneyChanged mirrors Player::MoneyChanged (Player.cpp:16860-16882),

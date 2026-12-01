@@ -4738,7 +4738,23 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	if points := freeTalentPoints(&state); points != 0 {
 		values[playerCharacterPoints1] = points
 	}
-	values[playerCharacterPoints2] = s.Config.MaxPrimaryTradeSkill
+	// InitPrimaryProfessions (Player.cpp:22816-22820) starts free primary
+	// profession points at CONFIG_MAX_PRIMARY_TRADE_SKILL; LearnSpell
+	// drops one per primary-profession first rank (Player.cpp:3527) and
+	// RemoveSpell re-credits one up to the max (Player.cpp:3766). Go
+	// derives the count from the learned spell list (trainers.go
+	// learnedPrimaryProfessionCount), so the broadcast value tracks
+	// learn/unlearn instead of staying at max; runtime is the subject
+	// session, nil for offline states, which keep the max fallback.
+	freeProfs := s.Config.MaxPrimaryTradeSkill
+	if runtime != nil {
+		if learned := uint32(runtime.learnedPrimaryProfessionCount()); learned < freeProfs {
+			freeProfs -= learned
+		} else {
+			freeProfs = 0
+		}
+	}
+	values[playerCharacterPoints2] = freeProfs
 
 	mask := protocol.NewUpdateMask(len(values))
 	for index, value := range values {

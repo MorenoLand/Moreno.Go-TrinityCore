@@ -449,6 +449,11 @@ func (s *session) handleModifyMoney(ctx context.Context, args []string) bool {
 		}
 		target.player.Money = uint32(newmoney)
 	}
+	// C++ HandleModifyMoneyCommand runs every leg through SetMoney
+	// (cs_modify.cpp:585,595) or ModifyMoney (:607), and SetMoney fires
+	// HIGHEST_GOLD_VALUE_OWNED on the new balance as a max-raise
+	// (PROGRESS_HIGHEST, AchievementMgr.cpp:1042-1043).
+	target.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, target.player.Money)
 	if chars := s.server.CharactersStore; chars != nil && chars.DB != nil {
 		_, _ = chars.DB.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", target.player.Money, target.playerGUIDOf(target))
 	}
