@@ -2111,6 +2111,13 @@ func (s *Server) respawnCreatureNow(ctx context.Context, motion *creatureMotion,
 		respawnValues[unitFieldLevel] = rolledLevel
 	}
 	s.broadcastCreatureValuesUpdateInInstance(broadcastMap, broadcastInstance, rawGUID, respawnValues)
+	// Creature::Respawn's tail (Creature.cpp:2206): UpdateObjectVisibility(),
+	// the non-forced mark drained by the next updateActiveCreatures pass —
+	// nearby creatures re-run MoveInLineOfSight against the respawned unit
+	// and observers rebuild. The values broadcast above only refreshes the
+	// health/level fields; without the mark a respawned creature never
+	// re-triggers proximity sighting until something else moves.
+	s.updateUnitVisibility(ctx, broadcastMap, broadcastInstance, rawGUID, hx, hy, false)
 	if motion != nil {
 		// Creature::setDeathState JUST_RESPAWNED (Creature.cpp:2152)
 		// re-runs LoadCreaturesAddon inside setDeathState, ahead of

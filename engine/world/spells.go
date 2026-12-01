@@ -44669,6 +44669,19 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			}
 			s.server.applyCreatureDetaunt(targetKey.Map, targetKey.InstanceID, detauntCaster, targetKey.GUID, durationMs)
 		}
+		// AuraEffect::HandleAuraModScale (SpellAuraEffects.cpp:2139): a
+		// re-applied MOD_SCALE/MOD_SCALE_2 effect recomputes the target's
+		// object scale (Unit::RecalculateObjectScale, Unit.cpp:10593-10598).
+		// The creature-caster (boss_ai.go) and pet (pet_combat.go) funnels
+		// already recalculate on refresh (strip-105); the session funnel
+		// never did (strip-95 U14 residual). Lock-safe: auraMu was released
+		// above, and recalculateCreatureObjectScale takes motionMu/auraMu
+		// briefly in turn.
+		if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {
+			if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+				s.server.recalculateCreatureObjectScale(m)
+			}
+		}
 		// AuraEffect::HandleAuraLinked REAPPLY arm
 		// (SpellAuraEffects.cpp:4905-4911): a re-cast merge syncs the linked
 		// trigger aura's stack amount to the parent aura's.
@@ -44947,6 +44960,18 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	// creature's run rate — previously snares never slowed creatures.
 	if s.server != nil && spellHasSpeedAura(spell) {
 		s.server.refreshCreatureRunSpeed(targetKey, targetGUID)
+	}
+	// AuraEffect::HandleAuraModScale (SpellAuraEffects.cpp:2139): a fresh
+	// MOD_SCALE/MOD_SCALE_2 application recomputes the target's object
+	// scale (Unit::RecalculateObjectScale, Unit.cpp:10593-10598). The
+	// creature-caster (boss_ai.go) and pet (pet_combat.go) funnels already
+	// recalculate on add (strip-105); the session funnel never did
+	// (strip-95 U14 residual). Lock-safe: auraMu was released above, and
+	// recalculateCreatureObjectScale takes motionMu/auraMu briefly in turn.
+	if s.server != nil && (eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2) {
+		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			s.server.recalculateCreatureObjectScale(m)
+		}
 	}
 	// Guardian::UpdateStats on pet aura apply (StatSystem.cpp:1266-1282 via
 	// AuraEffect::HandleStatFlatModifier / HandleModTotalPercentStat ->

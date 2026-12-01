@@ -6995,6 +6995,11 @@ func (s *Server) sendDrivenVehicleKnockBack(mapID, instanceID uint32, vehicleGUI
 		fly.WritePackedGUID(driver.playerGUID)
 		fly.WriteU32(0)
 		_ = driver.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
+		// Unit::KnockbackFrom's flying re-enable (Unit.cpp:12540-12542):
+		// the direct twins carry the strip-102 broadcast of the
+		// re-asserted CAN_FLY state to the visible set; the charmer arms
+		// never did, so nearby players kept the pre-knockback state.
+		driver.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
 	}
 	return true
 }
@@ -7066,6 +7071,11 @@ func (s *Server) sendPossessedCreatureKnockBack(mapID, instanceID uint32, target
 		fly.WritePackedGUID(charmer.playerGUID)
 		fly.WriteU32(0)
 		_ = charmer.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
+		// Unit::KnockbackFrom's flying re-enable (Unit.cpp:12540-12542):
+		// the direct twins carry the strip-102 broadcast of the
+		// re-asserted CAN_FLY state to the visible set; the charmer arms
+		// never did, so nearby players kept the pre-knockback state.
+		charmer.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
 	}
 	return true
 }
