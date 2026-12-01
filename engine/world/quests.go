@@ -357,7 +357,17 @@ func (s *session) canTakeQuest(ctx context.Context, questID uint32) (bool, error
 	if status != 0 {
 		return false, nil
 	}
-	if s.isQuestRewarded(ctx, questID) {
+	// Player::SatisfyQuestStatus (Player.cpp:15878-15882): the ALREADY_DONE
+	// arm reads GetQuestStatus, which reports REWARDED through
+	// GetQuestRewardStatus (Player.cpp:16115-16128) — repeatable quests
+	// never report rewarded, seasonal quests only while in the current
+	// event's cooldown — so the raw rewarded row must not block here: a
+	// repeatable tracking quest (EffectQuestComplete, SpellEffects.cpp:4392)
+	// or a seasonal quest in a later event would otherwise never be
+	// takeable again. characterQuestStatus above already returns
+	// QUEST_STATUS_REWARDED via getQuestRewardStatus; this keeps the C++
+	// arm explicit.
+	if s.getQuestRewardStatus(ctx, questID) {
 		return false, nil
 	}
 	wdb := s.server.WorldStore.DB
@@ -657,7 +667,11 @@ func (s *session) canTakeQuest(ctx context.Context, questID uint32) (bool, error
 				grpRows.Close()
 				return false, nil
 			}
-			if s.isQuestRewarded(ctx, uint32(memberID)) && !(repeatableSelf && memberSpecial&0x001 != 0) {
+			// GetQuestRewardStatus, not the raw rewarded row
+			// (Player.cpp:15935-15972): a repeatable member, or a
+			// seasonal member outside its current event, never counts
+			// as rewarded here — same arm as SatisfyQuestStatus.
+			if s.getQuestRewardStatus(ctx, uint32(memberID)) && !(repeatableSelf && memberSpecial&0x001 != 0) {
 				grpRows.Close()
 				return false, nil
 			}
@@ -670,14 +684,19 @@ func (s *session) canTakeQuest(ctx context.Context, questID uint32) (bool, error
 
 	// Player::SatisfyQuestTimed (Player.cpp:15917): only one timed quest at a
 	// time — a timed quest (QUEST_SPECIAL_FLAGS_TIMED, QuestDef.h:173) is
-	// unavailable while any other timed quest is in the quest log.
+	// unavailable while any other timed quest is in the quest log. Only
+	// INCOMPLETE/COMPLETE rows count: FailQuest removes the quest from the
+	// timed set (Player.cpp:15557), so a failed timed quest must not block
+	// taking another one. (C++ _LoadQuestStatus re-adds any non-rewarded
+	// timed quest, failed included, on login — Go's restoreTimedQuests and
+	// this gate follow the deliberate FailQuest removal instead.)
 	var timedSpecial int64
 	if wdb.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&timedSpecial) == nil &&
 		timedSpecial&0x400 != 0 && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		var timedCount int64
 		if s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM character_queststatus cq
 			JOIN quest_template_addon qta ON qta.ID = cq.quest
-			WHERE cq.guid = ? AND (COALESCE(qta.SpecialFlags, 0) & 1024) != 0`, s.playerGUID).Scan(&timedCount) == nil && timedCount > 0 {
+			WHERE cq.guid = ? AND cq.status IN (?, ?) AND (COALESCE(qta.SpecialFlags, 0) & 1024) != 0`, s.playerGUID, questStatusIncomplete, questStatusComplete).Scan(&timedCount) == nil && timedCount > 0 {
 			return false, nil
 		}
 	}
@@ -752,6 +771,17 @@ func (s *session) canSeeStartQuest(ctx context.Context, questID uint32) bool {
 	}
 	if reqMaxRepFaction.Valid && reqMaxRepFaction.Int64 > 0 && reqMaxRepValue.Valid {
 		if s.reputationStanding(uint32(reqMaxRepFaction.Int64)) >= int32(reqMaxRepValue.Int64) {
+			return false
+		}
+	}
+	// Player::SatisfyQuestReputation (Player.cpp:15836), RepObjectiveFaction2
+	// accept gate: CanSeeStartQuest calls the whole function, so a quest
+	// whose second reputation objective is already met is not shown as
+	// startable — this arm was missing here (present in canTakeQuest).
+	var repObjFaction2, repObjValue2 sql.NullInt64
+	if wdb.QueryRowContext(ctx, "SELECT COALESCE(RequiredFactionId2, 0), COALESCE(RequiredFactionValue2, 0) FROM quest_template WHERE ID = ?", questID).Scan(&repObjFaction2, &repObjValue2) == nil &&
+		repObjFaction2.Valid && repObjFaction2.Int64 > 0 && repObjValue2.Valid {
+		if s.reputationStanding(uint32(repObjFaction2.Int64)) >= int32(repObjValue2.Int64) {
 			return false
 		}
 	}
@@ -886,7 +916,11 @@ func (s *session) canSeeStartQuest(ctx context.Context, questID uint32) bool {
 				blocked = true
 				break
 			}
-			if s.isQuestRewarded(ctx, uint32(memberID)) && !(repeatableSelf && memberSpecial&0x001 != 0) {
+			// GetQuestRewardStatus, not the raw rewarded row
+			// (Player.cpp:15935-15972): a repeatable member, or a
+			// seasonal member outside its current event, never counts
+			// as rewarded here — same arm as SatisfyQuestStatus.
+			if s.getQuestRewardStatus(ctx, uint32(memberID)) && !(repeatableSelf && memberSpecial&0x001 != 0) {
 				blocked = true
 				break
 			}
@@ -1332,7 +1366,11 @@ func (s *session) handleQuestConfirmAccept(ctx context.Context, payload []byte) 
 	if status, _ := s.characterQuestStatus(ctx, questID); status != 0 && status != questStatusRewarded {
 		return s.sendQuestGiverQuestInvalid(questInvalidAlreadyOn)
 	}
-	if s.isQuestRewarded(ctx, questID) {
+	// GetQuestRewardStatus, not the raw rewarded row, decides ALREADY_DONE
+	// (Player.cpp:15878-15882, :16115-16128): a repeatable tracking quest or
+	// a seasonal quest in a later event is not done. characterQuestStatus
+	// above already reports REWARDED through it.
+	if s.getQuestRewardStatus(ctx, questID) {
 		return s.sendQuestGiverQuestInvalid(questInvalidAlreadyDone)
 	}
 	if canTake, err := s.canTakeQuest(ctx, questID); err != nil || !canTake {
@@ -1640,7 +1678,7 @@ func (s *session) handlePushQuestToParty(ctx context.Context, payload []byte) bo
 		}
 
 		st, _ := receiver.characterQuestStatus(ctx, questID)
-		if st != 0 || receiver.isQuestRewarded(ctx, questID) {
+		if st != 0 || receiver.getQuestRewardStatus(ctx, questID) {
 			// Player::SatisfyQuestStatus(quest, false) (Player.cpp:15878)
 			// rejects REWARDED and any non-NONE status with
 			// QUEST_PARTY_MSG_HAVE_QUEST; the QUEST_STATUS_COMPLETE ->
