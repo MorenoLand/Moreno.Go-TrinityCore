@@ -4055,7 +4055,13 @@ func (s *session) handlePetAction(ctx context.Context, payload []byte) bool {
 			// ahead of prepare.
 			s.sendPetActionBarTalkGrowl(petGUID, motion, targetGUID)
 			// The UNIT_NOT_INFRONT auto-turn (PetHandler.cpp:320-336) has no Go
-			// twin — Go's motion model carries no facing. The failure-path
+			// twin — the arm is dead in C++ itself: its trigger is
+			// SPELL_FAILED_UNIT_NOT_INFRONT from CheckPetCast, whose only
+			// emitter is the CheckRange facing arm (Spell.cpp:6559-6562),
+			// gated on m_caster->GetTypeId() == TYPEID_PLAYER — a pet
+			// (TYPEID_UNIT) caster can never produce it, so the turn never
+			// runs. (The old "Go has no facing" rationale is stale: motions
+			// carry Orientation and creatureSetInFront exists.) The failure-path
 			// ResetCooldown (PetHandler.cpp:376-377, same arm at :837-838) needs
 			// no twin: it runs only when !HasCooldown(spellid), and
 			// SpellHistory::ResetCooldown(spellId, update) returns immediately

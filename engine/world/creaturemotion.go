@@ -6058,7 +6058,9 @@ func (s *Server) charmerResolvesInInstance(mapID, instanceID uint32, guid uint64
 // SetCannotReachTarget(false)
 // is bridged in triggerCreatureEvade below (the flag clear after the
 // veto check, CreatureAI.cpp:312).
-// DoNotReacquireSpellFocusTarget is vacuous (creature casts acquire no spell focus).
+// DoNotReacquireSpellFocusTarget is bridged in triggerCreatureEvade below
+// (CreatureAI.cpp:313) — creature casts do acquire a spell focus (the twin
+// + inline prepare arms), so the evade cancels the delayed re-target outright.
 // SetTarget(Empty) is bridged (clearCreatureVisualTarget clears the
 // UNIT_FIELD_TARGET script slot; the threat-victim half is TargetGUID=0).
 // GetSpellHistory()->ResetAllCooldowns()
@@ -8466,6 +8468,14 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	motion.CannotReachTarget = false
 	motion.WaypointInterrupted = false
 	motion.CannotReachSince = time.Time{}
+	// CreatureAI::_EnterEvadeMode (CreatureAI.cpp:313): the evade cancels
+	// the delayed spell-focus re-target outright
+	// (DoNotReacquireSpellFocusTarget, Creature.cpp:3352-3356) — a creature
+	// that was mid-cast when it evaded must not re-acquire the focus after
+	// the 1s delay tail. Placed after the SetCannotReachTarget leg (:312)
+	// and ahead of the SetTarget leg (:314), matching C++ order. No-op
+	// without a live focus.
+	s.creatureDoNotReacquireSpellFocusTarget(motion)
 	if motion.ThreatMgr != nil {
 		motion.ThreatMgr.ClearThreat()
 	}
@@ -12377,6 +12387,25 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 								s.sendCreatureSpellStart(motion, inlineStartTargetGUID, protocol.BuildSpellStartWithPower(motion.GUID, motion.GUID, castID, castSpellID, creatureStartCastFlags(inlineSpell, schoolMask, mechanicMask), castMs, inlineStartTarget, nil, s.creatureSpellAmmoData(ctx, motion), spellStartImmunities(schoolMask, mechanicMask)))
 							}
 							s.cancelPendingCreatureCast(motion)
+							// Spell::prepare (Spell.cpp:3158-3160): a cast-time creature
+							// cast focuses its target (Creature::SetSpellFocus,
+							// Creature.cpp:3229-3280). The inline path is non-triggered,
+							// so the TRIGGERED_IGNORE_SET_FACING leg of
+							// IsFocusDisabled is unset; channeled casts focus with a
+							// null target (C++ calls SetSpellFocus(this, nullptr) for
+							// them) and keep the focus until the channel ends
+							// (Spell::finish, Spell.cpp:3916), released by the
+							// channel-end hook in the motion tick. Next-melee-swing
+							// and auto-repeat spells carry no cast time, so the
+							// castMs>0 gate already excludes them; possessed casters
+							// never focus.
+							if motion.UnitFlags&unitFlagPossessed == 0 {
+								focusTarget := target.GUID
+								if isChanneledSpell(dueSpell) || focusTarget == motion.GUID {
+									focusTarget = 0
+								}
+								s.creatureSetSpellFocus(motion, spellID, dueSpell, focusTarget, castMs, now)
+							}
 							motion.PendingInlineSpellID = spellID
 							motion.PendingInlineTargetGUID = target.GUID
 							motion.PendingInlineFireAt = now.Add(time.Duration(castMs) * time.Millisecond)
@@ -13794,6 +13823,17 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					s.maybeCreditDungeonEncounterSpellCast(ctx, motion, spellID, hitTargets, reflected, evadedSet, immuneSet, missSet)
 				}
 			}
+			// Spell::cast (Spell.cpp:3471-3472): a non-channeled cast releases
+			// the spell focus after SendSpellGo; the 1s delay tail re-acquires
+			// the saved target in the motion tick (Creature::Update,
+			// Creature.cpp:824-829). Channeled casts keep the focus until the
+			// channel ends (Spell::finish, Spell.cpp:3916). The twin path
+			// (boss_ai.go) carries the same arm; a cast that never focused
+			// (instant, or a failed SetSpellFocus guard) releases nothing —
+			// creatureReleaseSpellFocus no-ops on a spell-id mismatch.
+			if !isChanneledSpell(inlineSpell) {
+				s.creatureReleaseSpellFocus(motion, spellID, true, now)
+			}
 			// Twin of the boss_ai.go arm: Spell::handle_immediate
 			// (Spell.cpp:3493) sends MSG_CHANNEL_START after SendSpellGo
 			// (:3468) for channeled casts. The firing run reaches this
@@ -13805,6 +13845,25 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 						_ = target.Sess.write(uint16(protocol.OpcodeMSG_CHANNEL_START), channelPkt, true)
 					}
 					s.broadcastToVisibleSet(uint16(protocol.OpcodeMSG_CHANNEL_START), channelPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, target.Sess)
+					// Spell::SendChannelStart (Spell.cpp:4669-4687): a
+					// channeled cast focuses its channel target unless a
+					// focus is already live (a cast-time channel set one at
+					// prepare with a null target). The channel object is
+					// the caster with a destination, else the wire target
+					// (the stamp block's formula above); with no channel
+					// target C++ sets no focus at all (`if (channelTarget)`).
+					if !s.creatureHasSpellFocus(motion, spellID) {
+						channelObj := spellTarget.UnitGUID
+						if channelObj == 0 {
+							channelObj = target.GUID
+						}
+						if spellTarget.Flags&protocol.SpellTargetFlagDestLocation != 0 {
+							channelObj = motion.GUID
+						}
+						if channelObj != 0 {
+							s.creatureSetSpellFocus(motion, spellID, inlineSpell, channelObj, 0, now)
+						}
+					}
 				}
 			}
 
