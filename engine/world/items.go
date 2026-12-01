@@ -680,23 +680,86 @@ func (s *session) chooseAutoEquipSlot(ctx context.Context, invType uint8, itemEn
 			}
 		}
 		return invSlotBagStart, true
-	case 13: // One-Hand Weapon: slot 15 or slot 16
+	case 13: // One-Hand Weapon: slot 15, or slot 16 with Dual Wield
 		var mh, oh int64
 		_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = 15", s.playerGUID).Scan(&mh)
 		_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = 16", s.playerGUID).Scan(&oh)
 		if mh == 0 {
 			return equipSlotMainhand, true
 		}
-		if oh == 0 {
+		// Player::FindEquipSlot INVTYPE_WEAPON arm (Player.cpp:9743-9751):
+		// the offhand slot is suggested only for a dual wielder, and the
+		// free-slot search skips it while a 2h weapon is in use.
+		if oh == 0 && s.playerCanDualWield() && !s.mainHandTwoHandUsed(ctx) {
 			return equipSlotOffhand, true
 		}
 		return equipSlotMainhand, true
+	case 28: // Relic: slot 17, class-gated by subclass
+		if !s.relicFitsClass(ctx, itemEntry) {
+			return 255, false
+		}
+		return equipSlotRanged, true
 	default:
 		slot := inventoryTypeToSlot(invType)
 		if slot >= equipSlotEnd && (slot < invSlotBagStart || slot >= invSlotBagEnd) {
 			return 255, false
 		}
 		return slot, true
+	}
+}
+
+// playerCanDualWield mirrors Player::CanDualWield (Player.h): the Dual
+// Wield spell (674) learned and active.
+func (s *session) playerCanDualWield() bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	for _, learned := range s.player.Spells {
+		if learned.Active && !learned.Disabled && learned.ID == 674 {
+			return true
+		}
+	}
+	return false
+}
+
+// mainHandTwoHandUsed mirrors Player::IsTwoHandUsed: a 2h weapon sits in
+// the mainhand and Titan's Grip (46917) is not known.
+func (s *session) mainHandTwoHandUsed(ctx context.Context) bool {
+	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return false
+	}
+	var invType int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(it.InventoryType, 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotMainhand).Scan(&invType); err != nil || invType != int64(invType2HWeapon) {
+		return false
+	}
+	return !playerHasSpell(s.player, 46917)
+}
+
+// relicFitsClass mirrors the INVTYPE_RELIC arm of Player::FindEquipSlot
+// (Player.cpp:9817-9845): a relic goes to the ranged slot only for its
+// class — libram/paladin, idol/druid, totem/shaman, misc/warlock,
+// sigil/death knight (ItemTemplate.h:395-405).
+func (s *session) relicFitsClass(ctx context.Context, itemEntry int64) bool {
+	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return false
+	}
+	var subClass int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(subclass, 0) FROM item_template WHERE entry = ? LIMIT 1", itemEntry).Scan(&subClass); err != nil {
+		return false
+	}
+	switch subClass {
+	case itemSubclassArmorLibram:
+		return s.player.Class == 2 // CLASS_PALADIN
+	case itemSubclassArmorIdol:
+		return s.player.Class == 11 // CLASS_DRUID
+	case itemSubclassArmorTotem:
+		return s.player.Class == 7 // CLASS_SHAMAN
+	case itemSubclassArmorMisc:
+		return s.player.Class == 9 // CLASS_WARLOCK
+	case itemSubclassArmorSigil:
+		return s.player.Class == 6 // CLASS_DEATH_KNIGHT
+	default:
+		return false
 	}
 }
 
@@ -814,18 +877,11 @@ func (s *session) handleAutoEquipItem(ctx context.Context, payload []byte) bool 
 	if srcBagKey == 0 && srcSlot == destSlot {
 		return true
 	}
-	// Check 2H Weapon equipping in slot 15: unequip offhand if present
-	if destSlot == equipSlotMainhand && invType == 17 {
-		var offhandItem int64
-		_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = ? LIMIT 1", s.playerGUID, equipSlotOffhand).Scan(&offhandItem)
-		if offhandItem != 0 {
-			freeSlot, ok := s.findFreeBackpackSlot(ctx)
-			if !ok {
-				s.sendEquipError(equipErrInvFull, uint64(itemGUID))
-				return true
-			}
-			_, _ = db.ExecContext(ctx, "UPDATE character_inventory SET bag = 0, slot = ? WHERE guid = ? AND item = ?", freeSlot, s.playerGUID, offhandItem)
-		}
+	// Player::FindEquipSlot INVTYPE_2HWEAPON arm (Player.cpp:9756-9776):
+	// a polearm or staff 2h always forces the offhand out; any other 2h
+	// runs the standard check, which early-returns for Titan's Grip.
+	if destSlot == equipSlotMainhand {
+		s.unequipOffhandForTwoHandedWeapon(ctx, uint32(itemEntry))
 	}
 	var existingItemGUID int64
 	_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = ? LIMIT 1", s.playerGUID, destSlot).Scan(&existingItemGUID)
@@ -933,22 +989,23 @@ func (s *session) handleAutoEquipItemSlot(ctx context.Context, payload []byte) b
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT InventoryType FROM item_template WHERE entry = ? LIMIT 1", itemEntry).Scan(&invType)
 	}
-	if !s.isSlotValidForItem(uint8(invType), dstSlot) {
+	// Player::FindEquipSlot INVTYPE_RELIC arm (Player.cpp:9817-9845): a
+	// relic fits the ranged slot only for its class; isSlotValidForItem
+	// has no class context, so the gate runs here.
+	if invType == int64(invTypeRelic) {
+		if !s.relicFitsClass(ctx, itemEntry) || dstSlot != equipSlotRanged {
+			s.sendEquipError(equipErrItemDoesntGoToSlot, rawItemGUID)
+			return true
+		}
+	} else if !s.isSlotValidForItem(uint8(invType), dstSlot) {
 		s.sendEquipError(equipErrItemDoesntGoToSlot, rawItemGUID)
 		return true
 	}
-	// Check 2H Weapon equipping in slot 15: unequip offhand if present
-	if dstSlot == equipSlotMainhand && invType == 17 {
-		var offhandItem int64
-		_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = ? LIMIT 1", s.playerGUID, equipSlotOffhand).Scan(&offhandItem)
-		if offhandItem != 0 {
-			freeSlot, ok := s.findFreeBackpackSlot(ctx)
-			if !ok {
-				s.sendEquipError(equipErrInvFull, rawItemGUID)
-				return true
-			}
-			_, _ = db.ExecContext(ctx, "UPDATE character_inventory SET bag = 0, slot = ? WHERE guid = ? AND item = ?", freeSlot, s.playerGUID, offhandItem)
-		}
+	// Player::FindEquipSlot INVTYPE_2HWEAPON arm (Player.cpp:9756-9776):
+	// a polearm or staff 2h always forces the offhand out; any other 2h
+	// runs the standard check, which early-returns for Titan's Grip.
+	if dstSlot == equipSlotMainhand {
+		s.unequipOffhandForTwoHandedWeapon(ctx, uint32(itemEntry))
 	}
 	var dstItemGUID int64
 	_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = ? LIMIT 1", s.playerGUID, dstSlot).Scan(&dstItemGUID)

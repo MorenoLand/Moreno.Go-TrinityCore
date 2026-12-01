@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -2992,18 +2994,67 @@ func (s *session) validateAttackersAndOwnTarget(ctx context.Context) {
 // shared by the sheath opcode and the Lua bridge: the sheath state sets
 // the three UNIT_VIRTUAL_ITEM_SLOT_ID values (weapon entries shown on
 // the model) before the sheath byte itself; UNARMED clears all three.
+// The weapons come from GetWeaponForAttack(useable=true), so a broken
+// weapon or a druid in feral form shows nothing (Player.cpp:10083-10109);
+// sheathing a melee weapon burns one charge of its temporary enchantment
+// (Player::SetVirtualItemSlot, Player.cpp:9635-9653).
 func (s *session) applySheathState(ctx context.Context, state uint32) {
 	var slots [3]uint32
-	switch state {
-	case sheathStateMelee:
-		_, slots[0] = s.equippedWeaponInstance(ctx, 15) // EQUIPMENT_SLOT_MAINHAND
-		_, slots[1] = s.equippedWeaponInstance(ctx, 16) // EQUIPMENT_SLOT_OFFHAND
-	case sheathStateRanged:
-		_, slots[2] = s.equippedWeaponInstance(ctx, 17) // EQUIPMENT_SLOT_RANGED
+	var weaponGUIDs [2]uint64
+	if s.player == nil || !s.player.isInFeralForm() {
+		switch state {
+		case sheathStateMelee:
+			weaponGUIDs[0], slots[0] = s.equippedWeaponInstance(ctx, 15) // EQUIPMENT_SLOT_MAINHAND
+			weaponGUIDs[1], slots[1] = s.equippedWeaponInstance(ctx, 16) // EQUIPMENT_SLOT_OFFHAND
+		case sheathStateRanged:
+			_, slots[2] = s.equippedWeaponInstance(ctx, 17) // EQUIPMENT_SLOT_RANGED
+		}
+	}
+	if state == sheathStateMelee {
+		for _, guid := range weaponGUIDs {
+			s.burnSheathTempEnchantCharge(ctx, guid)
+		}
 	}
 	s.player.SheathState = uint8(state)
 	s.player.VirtualItemSlots = slots
 	s.sendPlayerUpdate()
+}
+
+// burnSheathTempEnchantCharge mirrors the charge leg of
+// Player::SetVirtualItemSlot (Player.cpp:9635-9653): sheathing a weapon
+// consumes one charge of its temporary enchantment (TEMP_ENCHANTMENT_SLOT,
+// fields 3-5 of the item_instance enchantments column); the last charge
+// removes the enchant's effects and clears the slot. No temp enchant or
+// zero charges burns nothing.
+func (s *session) burnSheathTempEnchantCharge(ctx context.Context, itemGUID uint64) {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || itemGUID == 0 || ctx == nil {
+		return
+	}
+	var encStr string
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(enchantments, '') FROM item_instance WHERE guid = ? LIMIT 1`, int64(itemGUID)).Scan(&encStr); err != nil {
+		return
+	}
+	fields := strings.Fields(encStr)
+	if len(fields) <= 5 {
+		return
+	}
+	tempID, _ := strconv.ParseUint(fields[3], 10, 32)
+	if tempID == 0 {
+		return
+	}
+	charges, _ := strconv.ParseUint(fields[5], 10, 32)
+	if charges == 0 {
+		return
+	}
+	if charges > 1 {
+		fields[5] = strconv.FormatUint(charges-1, 10)
+	} else {
+		fields[3], fields[4], fields[5] = "0", "0", "0"
+	}
+	_, _ = s.server.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET enchantments = ? WHERE guid = ?`, strings.Join(fields, " "), int64(itemGUID))
+	if charges == 1 {
+		s.syncEquipmentCache(ctx)
+	}
 }
 
 func (s *session) handleSetSheathed(ctx context.Context, payload []byte) bool {

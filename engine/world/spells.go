@@ -350,6 +350,13 @@ const (
 
 	itemSubclassArmorBuckler = 5
 	itemSubclassArmorShield  = 6
+	// Relic armor subclasses (ItemTemplate.h:395-405), the class gate of
+	// the INVTYPE_RELIC arm of Player::FindEquipSlot (Player.cpp:9817-9845).
+	itemSubclassArmorMisc   = 0  // warlock
+	itemSubclassArmorLibram = 7  // paladin
+	itemSubclassArmorIdol   = 8  // druid
+	itemSubclassArmorTotem  = 9  // shaman
+	itemSubclassArmorSigil  = 10 // death knight
 	// ItemSubclassTradeGoods vellum subclasses (ItemTemplate.h:444-445).
 	itemSubclassArmorEnchantment  = 14
 	itemSubclassWeaponEnchantment = 15
