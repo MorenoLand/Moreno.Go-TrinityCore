@@ -32,11 +32,28 @@ type CreatureText struct {
 type creatureTextMgr struct {
 	mu    sync.RWMutex
 	texts map[uint32]map[uint8][]CreatureText
+	// repeat carries Creature::m_textRepeat (Creature.h): the text ids
+	// already said per creature and group, so SendChat cycles a group
+	// without repeating until every id has been said (CreatureTextMgr
+	// .cpp:229-243, Creature.cpp:3389-3416). Keyed by the creature's
+	// runtime GUID, so the cycle survives a respawn like the C++
+	// per-object state. Guarded by mu.
+	repeat map[creatureTextRepeatKey][]uint8
+}
+
+// creatureTextRepeatKey identifies one creature's repeat cycle for one
+// text group (Creature::m_textRepeat is keyed by textGroup per creature).
+type creatureTextRepeatKey struct {
+	MapID      uint32
+	InstanceID uint32
+	GUID       uint64
+	Group      uint8
 }
 
 func newCreatureTextMgr() *creatureTextMgr {
 	return &creatureTextMgr{
-		texts: make(map[uint32]map[uint8][]CreatureText),
+		texts:  make(map[uint32]map[uint8][]CreatureText),
+		repeat: make(map[creatureTextRepeatKey][]uint8),
 	}
 }
 
@@ -109,6 +126,78 @@ func (s *Server) creatureTextGroups(ctx context.Context, entry uint32) map[uint8
 	return groups
 }
 
+// pickCreatureTextRow is the CreatureTextMgr::SendChat selection leg
+// (CreatureTextMgr.cpp:229-246, 275): rows already said in this group
+// are excluded until the group is exhausted, then the cycle resets
+// (ClearTextRepeatGroup) and the full group is eligible again; the
+// pick is weighted by Probability
+// (Trinity::Containers::SelectRandomWeightedContainerElement), falling
+// back to uniform when every weight is zero. The said id is recorded
+// on selection, like C++ line 275 (SetTextRepeatId, which appends
+// only a new id).
+func (mgr *creatureTextMgr) pickCreatureTextRow(key creatureTextRepeatKey, list []CreatureText) CreatureText {
+	if mgr == nil || len(list) == 0 {
+		return list[0]
+	}
+	pool := list
+	mgr.mu.Lock()
+	said := mgr.repeat[key]
+	if len(said) > 0 {
+		filtered := make([]CreatureText, 0, len(list))
+		for _, t := range list {
+			duplicate := false
+			for _, id := range said {
+				if id == t.ID {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				filtered = append(filtered, t)
+			}
+		}
+		if len(filtered) > 0 {
+			pool = filtered
+		} else {
+			delete(mgr.repeat, key)
+		}
+	}
+	total := float32(0)
+	for _, t := range pool {
+		total += t.Probability
+	}
+	var chosen CreatureText
+	if total <= 0 {
+		chosen = pool[rand.Intn(len(pool))]
+	} else {
+		roll := rand.Float32() * total
+		chosen = pool[len(pool)-1]
+		for _, t := range pool {
+			roll -= t.Probability
+			if roll <= 0 {
+				chosen = t
+				break
+			}
+		}
+	}
+	if mgr.repeat == nil {
+		mgr.repeat = make(map[creatureTextRepeatKey][]uint8)
+	}
+	recorded := mgr.repeat[key]
+	present := false
+	for _, id := range recorded {
+		if id == chosen.ID {
+			present = true
+			break
+		}
+	}
+	if !present {
+		mgr.repeat[key] = append(recorded, chosen.ID)
+	}
+	mgr.mu.Unlock()
+	return chosen
+}
+
 // broadcastCreatureTalk emits sound, emote, and chat message matching TrinityCore CreatureTextMgr::SendChat.
 func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID uint32, creatureGUID uint64, entry uint32, creatureName string, groupID uint8, whisperTarget uint64) {
 	if s == nil || entry == 0 {
@@ -123,11 +212,7 @@ func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID ui
 		return
 	}
 
-	// Select text by probability or random element
-	chosen := list[0]
-	if len(list) > 1 {
-		chosen = list[rand.Intn(len(list))]
-	}
+	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: mapID, InstanceID: instanceID, GUID: creatureGUID, Group: groupID}, list)
 
 	msg := chosen.Text
 	if strings.Contains(msg, "%s") {
@@ -252,10 +337,7 @@ func (s *Server) broadcastCreatureTalkAsPlayer(ctx context.Context, motion *crea
 	if len(list) == 0 {
 		return
 	}
-	chosen := list[0]
-	if len(list) > 1 {
-		chosen = list[rand.Intn(len(list))]
-	}
+	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID, Group: groupID}, list)
 	msg := chosen.Text
 	if strings.Contains(msg, "%s") {
 		msg = fmt.Sprintf(msg, sess.player.Name)

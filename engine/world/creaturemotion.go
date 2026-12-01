@@ -665,8 +665,8 @@ type creatureMotion struct {
 	// leg (HasSpellFocus, :3368-3371) rides creatureHasSpellFocus
 	// (creature_cast_deferral.go): _spellFocusInfo is set at the twin
 	// deferral point and released at GO/cancel/death with the 1s delay
-	// tail (Creature.cpp:3326). The predicate itself still does not
-	// consult it (scriptMoveBlockedByState) — that leg is open.
+	// tail (Creature.cpp:3326); creatureMovementPreventedByCasting
+	// consults it directly, so the focus leg closes the predicate.
 	CastingMoveAllowed bool
 	// PendingCastToken / PendingInline* carry the creature-cast deferral
 	// queue (Spell::prepare, Spell.cpp:3174-3206): a non-triggered cast
@@ -10746,14 +10746,22 @@ func (s *Server) creatureMeleeVictimPos(mapID, instanceID uint32, guid uint64) *
 // (Creature.cpp:3360-3376) for the chase-pause arm: a creature actively
 // casting (now inside its CastingUntil window) cannot move — unless the cast
 // is a move-allowed channel (CastingMoveAllowed, stamped at cast start from
-// spellIsMoveAllowedChannel). The spell-focus leg has no Go twin (see the
-// CastingMoveAllowed field comment): its only incremental effect is a <=1s
-// post-cast pause extension.
+// spellIsMoveAllowedChannel). The move-allowed-channel check runs first in
+// C++, so it beats the focus leg; a live spell focus
+// (creatureMotionHasSpellFocus, the <=1s post-cast delay tail included)
+// prevents movement even after the casting window closes, and the
+// UNIT_STATE_CASTING window itself is the final leg.
 func creatureMovementPreventedByCasting(motion *creatureMotion, now time.Time) bool {
-	if motion == nil || !now.Before(motion.CastingUntil) {
+	if motion == nil {
 		return false
 	}
-	return !motion.CastingMoveAllowed
+	if now.Before(motion.CastingUntil) && motion.CastingMoveAllowed {
+		return false
+	}
+	if creatureMotionHasSpellFocus(motion) {
+		return true
+	}
+	return now.Before(motion.CastingUntil)
 }
 
 // creatureIsFalling is Unit::IsFalling (Unit.cpp:13313-13316) for a

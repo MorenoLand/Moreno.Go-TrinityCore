@@ -170,7 +170,17 @@ func (s *Server) creatureHasSpellFocus(m *creatureMotion, spellID uint32) bool {
 	if spellID != 0 {
 		return spellID == m.SpellFocusSpellID
 	}
-	return m.SpellFocusSpellID != 0 || !m.SpellFocusDelayUntil.IsZero()
+	return creatureMotionHasSpellFocus(m)
+}
+
+// creatureMotionHasSpellFocus is the motion-field read behind
+// creatureHasSpellFocus for the spellID==0 (any focus) case: dead
+// creatures never focus; a live SpellFocusSpellID or a pending
+// re-acquire delay counts (Creature.cpp:3283-3300). Shared with
+// creatureMovementPreventedByCasting, which consults the focus leg
+// directly (Creature.cpp:3368-3371).
+func creatureMotionHasSpellFocus(m *creatureMotion) bool {
+	return m != nil && m.Health != 0 && (m.SpellFocusSpellID != 0 || !m.SpellFocusDelayUntil.IsZero())
 }
 
 // creatureReleaseSpellFocus is Creature::ReleaseSpellFocus (Creature.cpp:3301-3329):
