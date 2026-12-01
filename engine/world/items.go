@@ -1964,6 +1964,14 @@ func (s *session) syncEquipmentCache(ctx context.Context) {
 							enchants[slot] = uint32(encID)
 						}
 					}
+					// TEMP_ENCHANTMENT_SLOT is triplet 1 (fields[3]); the
+					// visible-enchantment field packs perm low, temp high
+					// (SetVisibleItemSlot, Player.cpp:12456-12469).
+					if len(fields) > 3 {
+						if encID, pErr := strconv.ParseUint(fields[3], 10, 32); pErr == nil {
+							enchants[slot] |= uint32(encID) << 16
+						}
+					}
 				}
 			}
 		}

@@ -7,9 +7,10 @@ import (
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
-// Player::StoreNewItem / StoreItem / _StoreItem / EquipNewItem / EquipItem
-// (Player.cpp:12129-12430) and their Item::CreateItem / Item::CloneItem
-// helpers. The Go inventory model is DB rows (item_instance +
+// Player::StoreNewItem / StoreItem / _StoreItem / EquipNewItem / EquipItem /
+// QuickEquipItem / BankItem / RemoveItem / MoveItemFromInventory /
+// MoveItemToInventory / DestroyItem (Player.cpp:12129-12725) and their
+// Item::CreateItem / Item::CloneItem helpers. The Go inventory model is DB rows (item_instance +
 // character_inventory), so the C++ m_items array and Bag::StoreItem legs
 // both land as character_inventory rows keyed by bag key; the client bag
 // byte in a dest pos (255 = backpack, 19-22 = equipped bags, 67-73 = bank
@@ -446,4 +447,261 @@ func (s *session) equipItem(ctx context.Context, playerGUID uint64, pos uint16, 
 		s.fireEquipHook(ctx, int64(existingGUID), bag, slot)
 	}
 	return existingGUID, nil
+}
+
+// quickEquipItem mirrors Player::QuickEquipItem (Player.cpp:12428-12454):
+// the login-path equip (sole C++ caller is the _LoadInventory equipment arm,
+// Player.cpp:18368). It visualizes the item (bind + placement + visible
+// slot), pushes the inventory update when in world, and runs Titan's Grip
+// plus the equip achievements and the Eluna hook. Unlike EquipItem it has no
+// IsAlive gate, no _ApplyItemMods, no weapon-switch GCD and no equip
+// cooldown. AddEnchantmentDurations / AddItemDurations have no Go arms.
+func (s *session) quickEquipItem(ctx context.Context, playerGUID uint64, pos uint16, itemGUID uint64, entry uint32) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || itemGUID == 0 {
+		return
+	}
+	slot := uint8(pos & 255)
+	if equipBindsOnVisualize(s.storeItemBonding(ctx, entry)) {
+		s.setItemSoulbound(ctx, itemGUID)
+	}
+	if err := s.moveInventoryRow(ctx, playerGUID, itemGUID, 0, slot); err != nil {
+		return
+	}
+	self := s.player != nil && playerGUID == s.playerGUID
+	if !self {
+		return
+	}
+	s.syncEquipmentCache(ctx)
+	_ = s.sendInventoryItems(ctx)
+	s.sendPlayerUpdate()
+	if slot == equipSlotMainhand || slot == equipSlotOffhand {
+		s.checkTitanGripPenalty(ctx)
+	}
+	s.updateAchievementCriteria(criteriaTypeEquipItem, entry, 1)
+	if s.storeItemQuality(ctx, entry) >= 5 {
+		s.updateAchievementCriteria(criteriaTypeEquipEpicItem, uint32(slot), 1)
+	}
+	s.fireEquipHook(ctx, int64(itemGUID), uint8(pos>>8), slot)
+}
+
+// bankItem mirrors Player::BankItem (Player.cpp:12496-12499): a bare
+// StoreItem delegate.
+func (s *session) bankItem(ctx context.Context, playerGUID uint64, dest []itemPosCount, itemGUID uint64, entry uint32, update bool) (uint64, error) {
+	return s.storeItem(ctx, playerGUID, dest, itemGUID, entry, update)
+}
+
+// setItemNotRefundable mirrors Item::SetNotRefundable (Item.cpp:1113-1129):
+// clears the refundable flag and deletes the refund data keyed by item
+// guid. The refund-recipient / paid-money resets and the owner's
+// DeleteRefundReference have no Go row model.
+func (s *session) setItemNotRefundable(ctx context.Context, itemGUID uint64) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || itemGUID == 0 {
+		return
+	}
+	cdb := s.server.CharactersStore.DB
+	_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET flags = flags & ? WHERE guid = ?", ^int64(itemInstanceFlagRefundable), itemGUID)
+	_, _ = cdb.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", itemGUID)
+}
+
+// removeItem mirrors Player::RemoveItem (Player.cpp:12501-12584): the item
+// leaves storage temporarily without being deleted — the placement row is
+// dropped while the item_instance row survives. A bag-0 item in a bag slot
+// drops its set bonus, dependent auras and (mainhand only) random-property
+// enchantments, then re-derives stats and clears the visible slot; a bagged
+// item is just unlinked from its bag. RemoveEnchantmentDurations /
+// RemoveItemDurations have no Go remove arms; RemoveTradeableItem only
+// touches the in-memory tradeable set, so it is a no-op here — the
+// BOP-tradeable flag and soulbound-trade row survive a mere remove, unlike
+// in DestroyItem. Returns the removed item's identity for the
+// MoveItemFromInventory quest / refundable / despawn legs. The C++
+// _ApplyItemMods(false) ordering (mods off before the slot clears) folds
+// into the full re-derivation, which must run after the row is gone.
+func (s *session) removeItem(ctx context.Context, playerGUID uint64, bag, slot uint8, update bool) (itemGUID uint64, itemEntry uint32, count uint32, ok bool) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return 0, 0, 0, false
+	}
+	if bag == 0 {
+		bag = invSlotBag0
+	}
+	bagKey, keyOK := s.storeBagKey(ctx, playerGUID, bag)
+	if !keyOK {
+		return 0, 0, 0, false
+	}
+	rowGUID, rowEntry, rowCount, rowOK := s.inventoryItemRowAt(ctx, playerGUID, bagKey, slot)
+	if !rowOK {
+		return 0, 0, 0, false
+	}
+	itemGUID, itemEntry, count, ok = rowGUID, uint32(rowEntry), rowCount, true
+	self := s.player != nil && playerGUID == s.playerGUID
+	cdb := s.server.CharactersStore.DB
+	deletePlacement := func() {
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND bag = ? AND slot = ?", playerGUID, bagKey, slot)
+	}
+	if bag == invSlotBag0 {
+		if slot < invSlotBagEnd && self {
+			s.removeItemSetItem(ctx, itemEntry)
+			if slot < equipSlotEnd {
+				s.removeItemDependentAuras(ctx, itemGUID)
+				if slot == equipSlotMainhand {
+					// Player.cpp:12536-12545: a suffix item clears
+					// PROP_ENCHANTMENT_SLOT_3/4, anything else clears
+					// PROP_ENCHANTMENT_SLOT_0/1 (ItemDefines.h:155-159).
+					// The suffix factor is set exactly for random-suffix
+					// items (randomPropertyId < 0, Item.cpp:474, 619).
+					var randomPropertyID int64
+					_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(randomPropertyId, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&randomPropertyID)
+					if randomPropertyID < 0 {
+						s.writeItemEnchantmentSlot(ctx, itemGUID, 10, 0, 0)
+						s.writeItemEnchantmentSlot(ctx, itemGUID, 11, 0, 0)
+					} else {
+						s.writeItemEnchantmentSlot(ctx, itemGUID, 7, 0, 0)
+						s.writeItemEnchantmentSlot(ctx, itemGUID, 8, 0, 0)
+					}
+				}
+			}
+		}
+		deletePlacement()
+		if slot < invSlotBagEnd && self {
+			s.syncEquipmentCache(ctx)
+			if slot == equipSlotMainhand || slot == equipSlotOffhand {
+				s.checkTitanGripPenalty(ctx)
+			}
+		}
+	} else {
+		deletePlacement()
+	}
+	if update && self {
+		_ = s.sendInventoryItems(ctx)
+		s.sendPlayerUpdate()
+	}
+	return itemGUID, itemEntry, count, true
+}
+
+// moveItemFromInventory mirrors Player::MoveItemFromInventory
+// (Player.cpp:12586-12601): the common remove-without-delete for trade,
+// auction, guild bank and mail — RemoveItem, the removed-quest check, the
+// refundable clear, then the world despawn. RemoveItemFromUpdateQueueOf has
+// no Go twin (no per-item update queue; rows persist immediately).
+func (s *session) moveItemFromInventory(ctx context.Context, playerGUID uint64, bag, slot uint8, update bool) {
+	itemGUID, entry, count, ok := s.removeItem(ctx, playerGUID, bag, slot, update)
+	if !ok {
+		return
+	}
+	self := s.player != nil && playerGUID == s.playerGUID
+	if self {
+		s.adjustQuestItemCount(ctx, entry, count, false)
+	}
+	s.setItemNotRefundable(ctx, itemGUID)
+	if self {
+		s.despawnItem(itemGUID)
+	}
+}
+
+// moveItemToInventory mirrors Player::MoveItemToInventory
+// (Player.cpp:12603-12629): the common add-without-delete for trade, guild
+// bank and mail — StoreItem, then for a non-merged store the owner fix and
+// the BoP-tradeable mark, then the added-quest check and the receive-epic
+// criterion. SetState (ITEM_CHANGED / ITEM_NEW) has no Go twin (rows are
+// written directly); AddTradeableItem only inserts into the in-memory
+// tradeable set, so it is a no-op — the soulbound-trade DB row is written
+// by SetSoulboundTradeable at bind time (Player.cpp:12149, 18530).
+func (s *session) moveItemToInventory(ctx context.Context, playerGUID uint64, dest []itemPosCount, itemGUID uint64, entry uint32, update bool, inCharacterInventoryDB bool) (uint64, error) {
+	_ = inCharacterInventoryDB
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || itemGUID == 0 {
+		return 0, nil
+	}
+	var count int64
+	_ = s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(count, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&count)
+	storedGUID, err := s.storeItem(ctx, playerGUID, dest, itemGUID, entry, update)
+	if err != nil {
+		return storedGUID, err
+	}
+	if storedGUID == itemGUID {
+		var ownerGUID int64
+		if qerr := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(owner_guid, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&ownerGUID); qerr == nil && uint64(ownerGUID) != playerGUID {
+			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", playerGUID, itemGUID)
+		}
+	}
+	self := s.player != nil && playerGUID == s.playerGUID
+	if self {
+		s.adjustQuestItemCount(ctx, entry, uint32(count), true)
+		if s.storeItemQuality(ctx, entry) >= 4 {
+			s.updateAchievementCriteria(criteriaTypeReceiveEpicItem, entry, uint32(count))
+		}
+	}
+	return storedGUID, nil
+}
+
+// destroyItem mirrors Player::DestroyItem (Player.cpp:12631-12725): the
+// whole item leaves the game. A non-empty bag destroys its contents first
+// (recursing with the bag's own slot as the bag byte, as in C++); a wrapped
+// item drops its gift row; refundable / soulbound-tradeable state clears;
+// obtain spells unapply; OnItemRemove fires while the row still resolves;
+// an equipped item drops its set bonus and re-derives stats with the
+// visible slot cleared; a lootable container drops its stored loot; the
+// removed-quest check runs; the instance row itself is deleted. Unlike
+// RemoveItem there is no dependent-aura removal, no mainhand enchant
+// clears and no Titan's Grip check. RemoveEnchantmentDurations /
+// RemoveItemDurations have no Go remove arms; RemoveTradeableItem only
+// touches the in-memory tradeable set.
+func (s *session) destroyItem(ctx context.Context, playerGUID uint64, bag, slot uint8, update bool) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	if bag == 0 {
+		bag = invSlotBag0
+	}
+	bagKey, keyOK := s.storeBagKey(ctx, playerGUID, bag)
+	if !keyOK {
+		return
+	}
+	itemGUID, entry64, count, ok := s.inventoryItemRowAt(ctx, playerGUID, bagKey, slot)
+	if !ok {
+		return
+	}
+	entry := uint32(entry64)
+	cdb := s.server.CharactersStore.DB
+	self := s.player != nil && playerGUID == s.playerGUID
+	contained, err := cdb.QueryContext(ctx, "SELECT slot FROM character_inventory WHERE bag = ? ORDER BY slot", itemGUID)
+	if err == nil {
+		var containedSlots []uint8
+		for contained.Next() {
+			var containedSlot int64
+			if scanErr := contained.Scan(&containedSlot); scanErr == nil {
+				containedSlots = append(containedSlots, uint8(containedSlot))
+			}
+		}
+		contained.Close()
+		for _, containedSlot := range containedSlots {
+			s.destroyItem(ctx, playerGUID, slot, containedSlot, update)
+		}
+	}
+	var giftEntry int64
+	if qerr := cdb.QueryRowContext(ctx, "SELECT entry FROM character_gifts WHERE item_guid = ? LIMIT 1", itemGUID).Scan(&giftEntry); qerr == nil {
+		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", itemGUID)
+	}
+	s.setItemNotRefundable(ctx, itemGUID)
+	s.clearSoulboundTradeable(ctx, itemGUID)
+	s.applyItemObtainSpells(ctx, entry, itemGUID, false)
+	s.fireItemRemoveHook(ctx, itemGUID)
+	if bag == invSlotBag0 && slot < invSlotBagEnd && self {
+		s.removeItemSetItem(ctx, entry)
+	}
+	_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND bag = ? AND slot = ?", playerGUID, bagKey, slot)
+	if bag == invSlotBag0 && slot < invSlotBagEnd && self {
+		s.syncEquipmentCache(ctx)
+	}
+	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		var tplFlags int64
+		if qerr := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Flags, 0) FROM item_template WHERE entry = ? LIMIT 1", entry).Scan(&tplFlags); qerr == nil && tplFlags&0x4 != 0 {
+			s.server.removeStoredContainerLoot(ctx, itemGUID)
+		}
+	}
+	if self {
+		s.adjustQuestItemCount(ctx, entry, count, false)
+	}
+	if update && self {
+		s.despawnItem(itemGUID)
+	}
+	_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", itemGUID)
 }
