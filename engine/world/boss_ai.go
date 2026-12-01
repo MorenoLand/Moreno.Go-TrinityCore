@@ -2466,14 +2466,17 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				// cast focuses its target (Creature::SetSpellFocus,
 				// Creature.cpp:3229-3280). The twin path is non-triggered,
 				// so the TRIGGERED_IGNORE_SET_FACING leg of
-				// IsFocusDisabled is unset; channeled casts stay out this
-				// tick (their focus is released at channel end, which has
-				// no Go hook yet). Next-melee-swing and auto-repeat spells
-				// carry no cast time, so the castMs>0 gate already
-				// excludes them; possessed casters never focus.
-				if m.UnitFlags&unitFlagPossessed == 0 && !isChanneledSpell(spellInfo) {
+				// IsFocusDisabled is unset; channeled casts focus with a
+				// null target (C++ calls SetSpellFocus(this, nullptr) for
+				// them) and keep the focus until the channel ends
+				// (Spell::finish, Spell.cpp:3916), released by the
+				// channel-end hook in the motion tick. Next-melee-swing
+				// and auto-repeat spells carry no cast time, so the
+				// castMs>0 gate already excludes them; possessed casters
+				// never focus.
+				if m.UnitFlags&unitFlagPossessed == 0 {
 					focusTarget := targetGUID
-					if focusTarget == m.GUID {
+					if isChanneledSpell(spellInfo) || focusTarget == m.GUID {
 						focusTarget = 0
 					}
 					s.creatureSetSpellFocus(m, spellID, spellInfo, focusTarget, castMs, now)
@@ -3577,6 +3580,25 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 					s.broadcastToVisibleSet(uint16(protocol.OpcodeMSG_CHANNEL_START), channelPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, targetSess)
 				} else {
 					s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeMSG_CHANNEL_START), channelPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
+				}
+				// Spell::SendChannelStart (Spell.cpp:4669-4687): a
+				// channeled cast focuses its channel target unless a
+				// focus is already live (a cast-time channel set one at
+				// prepare with a null target). The channel object is
+				// the caster with a destination, else the wire target
+				// (the stamp block's formula above); with no channel
+				// target C++ sets no focus at all (`if (channelTarget)`).
+				if !s.creatureHasSpellFocus(m, spellID) {
+					channelObj := spellTarget.UnitGUID
+					if channelObj == 0 {
+						channelObj = targetGUID
+					}
+					if hasDest {
+						channelObj = m.GUID
+					}
+					if channelObj != 0 {
+						s.creatureSetSpellFocus(m, spellID, spellInfo, channelObj, 0, now)
+					}
 				}
 			}
 		}

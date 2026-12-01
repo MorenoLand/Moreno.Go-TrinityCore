@@ -10834,6 +10834,16 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// VehicleAI::UpdateAI runs even while the vehicle is mounted
 	// (CombatAI.cpp:278), ahead of the charm gate below: a spell-charmed
 	// vehicle still runs its condition/dismiss arms in C++.
+	// Spell::finish (Spell.cpp:3916) releases the spell focus when a
+	// channeled cast ends (ReleaseSpellFocus(this), withDelay=true);
+	// Go has no creature channel-end event, so the motion tick
+	// releases the focus when the stamped channel expires. The
+	// identity guard keeps a newer cast's focus untouched, and an
+	// unstamped (infinite) channel releases only via interrupt or
+	// cancel, as in C++.
+	if motion.Health > 0 && motion.ChannelSpellID != 0 && !motion.ChannelUntil.IsZero() && !now.Before(motion.ChannelUntil) && s.creatureHasSpellFocus(motion, motion.ChannelSpellID) {
+		s.creatureReleaseSpellFocus(motion, motion.ChannelSpellID, true, now)
+	}
 	// Creature::Update (Creature.cpp:824-829): a released focus
 	// re-acquires its saved target when the delay tail expires.
 	if motion.Health > 0 && !motion.SpellFocusDelayUntil.IsZero() && !now.Before(motion.SpellFocusDelayUntil) {
