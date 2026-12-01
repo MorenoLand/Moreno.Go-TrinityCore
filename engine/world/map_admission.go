@@ -95,7 +95,12 @@ func (s *session) playerCannotEnterMap(ctx context.Context, mapID uint32) mapEnt
 	if s.isMapAdmissionGM() {
 		return check
 	}
-	if !s.satisfiesMapAccessRequirement(ctx, mapID, difficulty) {
+	// Player::Satisfy is looked up under the REQUESTED difficulty
+	// (MapManager.cpp:170: GetAccessRequirement(mapid, targetDifficulty)),
+	// not the downscaled one computed above — a downscaled map enforces its
+	// own difficulty's access row, and a row keyed to the normal difficulty
+	// must not gate heroic entry (or vice versa).
+	if !s.satisfiesMapAccessRequirement(ctx, mapID, uint32(requestedDifficulty)) {
 		check.Reason = mapEntryUnspecified
 		return check
 	}
@@ -260,27 +265,49 @@ func (s *session) isInRaidGroup() bool {
 func (s *session) satisfiesMapAccessRequirement(ctx context.Context, mapID, difficulty uint32) bool {
 	cdb := s.server.WorldStore.DB
 	var levelMin, levelMax, item, item2, questAlliance, questHorde, achievement int64
-	err := cdb.QueryRowContext(ctx, `SELECT level_min, level_max, item, item2, quest_done_A, quest_done_H, completed_achievement
-		FROM access_requirement WHERE mapId = ? AND difficulty = ?`, mapID, difficulty).Scan(&levelMin, &levelMax, &item, &item2, &questAlliance, &questHorde, &achievement)
+	var questFailedText string
+	err := cdb.QueryRowContext(ctx, `SELECT level_min, level_max, item, item2, quest_done_A, quest_done_H, completed_achievement, quest_failed_text
+		FROM access_requirement WHERE mapId = ? AND difficulty = ?`, mapID, difficulty).Scan(&levelMin, &levelMax, &item, &item2, &questAlliance, &questHorde, &achievement, &questFailedText)
 	if errors.Is(err, sql.ErrNoRows) || err != nil && missingTable(err) {
 		return true
 	}
 	if err != nil {
 		return false
 	}
-	if !s.server.Config.InstanceIgnoreLevel && (levelMin > 0 && int64(s.player.Level) < levelMin || levelMax > 0 && int64(s.player.Level) > levelMax) {
-		return false
+	// Player::Satisfy (Player.cpp:19287-19358) evaluates every requirement
+	// first and reports exactly one failure, by priority, when report=true:
+	// the quest text, the difficulty abort, the item message, the level
+	// message. A levelMax-only failure reports nothing. The caller passes
+	// the REQUESTED difficulty (MapManager.cpp:170 looks the requirement up
+	// under targetDifficulty, not the downscaled one), so a downscaled map
+	// enforces its own difficulty's row, not the normal row's.
+	var missingLevelMin uint8
+	levelMaxFailed := false
+	if !s.server.Config.InstanceIgnoreLevel {
+		if levelMin > 0 && int64(s.player.Level) < levelMin {
+			missingLevelMin = uint8(levelMin)
+		}
+		if levelMax > 0 && int64(s.player.Level) > levelMax {
+			levelMaxFailed = true
+		}
 	}
-	if item > 0 && !s.hasMapAccessItem(ctx, uint32(item)) && (item2 <= 0 || !s.hasMapAccessItem(ctx, uint32(item2))) || item <= 0 && item2 > 0 && !s.hasMapAccessItem(ctx, uint32(item2)) {
-		return false
+	var missingItem uint32
+	if item > 0 {
+		if !s.hasMapAccessItem(ctx, uint32(item)) && (item2 <= 0 || !s.hasMapAccessItem(ctx, uint32(item2))) {
+			missingItem = uint32(item)
+		}
+	} else if item2 > 0 && !s.hasMapAccessItem(ctx, uint32(item2)) {
+		missingItem = uint32(item2)
 	}
+	var missingQuest uint32
 	quest := questAlliance
 	if teamForRace(s.player.Race) != 0 {
 		quest = questHorde
 	}
 	if quest > 0 && !s.isQuestRewarded(ctx, uint32(quest)) {
-		return false
+		missingQuest = uint32(quest)
 	}
+	var missingAchievement uint32
 	if achievement > 0 {
 		leaderGUID := s.playerGUID
 		if group := s.server.findGroupByID(s.groupID); group != nil {
@@ -288,13 +315,29 @@ func (s *session) satisfiesMapAccessRequirement(ctx context.Context, mapID, diff
 		}
 		leader := s.server.findSessionByGUID(leaderGUID)
 		if leader == nil {
-			return false
-		}
-		if _, found := leader.earnedAchievements[uint32(achievement)]; !found {
-			return false
+			missingAchievement = uint32(achievement)
+		} else if _, found := leader.earnedAchievements[uint32(achievement)]; !found {
+			missingAchievement = uint32(achievement)
 		}
 	}
-	return true
+	if missingLevelMin == 0 && !levelMaxFailed && missingItem == 0 && missingQuest == 0 && missingAchievement == 0 {
+		return true
+	}
+	if missingQuest != 0 && questFailedText != "" {
+		s.sendSystemMessage(questFailedText)
+	} else if s.server.Data != nil {
+		// MapDifficulty.hasErrorMessage (MapDifficulty.dbc message field):
+		// the difficulty abort covers a missing achievement too.
+		if entry, _, found, diffErr := s.server.Data.DownscaledMapDifficulty(mapID, difficulty); diffErr == nil && found && entry.HasErrorMessage {
+			s.sendTransferAborted(mapID, transferAbortDifficulty, uint8(difficulty))
+		}
+		// OPEN: the remaining two report branches need the enUS
+		// trinity_string texts for LANG_LEVEL_MINREQUIRED_AND_ITEM (50,
+		// LevelMin + item Name1) and LANG_LEVEL_MINREQUIRED (49, LevelMin);
+		// neither text is verifiable in-tree, so those failures stay silent
+		// instead of sending a guessed message.
+	}
+	return false
 }
 
 func (s *session) hasMapAccessItem(ctx context.Context, itemEntry uint32) bool {

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -63,10 +64,15 @@ func (s *Server) permBindAllPlayers(ctx context.Context, mapID, instanceID, diff
 		}
 		// Reference: Player::BindToInstance(save, true, EXTEND_STATE_KEEP) —
 		// the KEEP flag resolves to the player's existing extend state on an
-		// update, EXTEND_STATE_NORMAL (1) on a fresh bind (Player.cpp:19121).
+		// update of the SAME save, EXTEND_STATE_NORMAL (1) on a fresh bind
+		// or when the save changes (Player.cpp:19121-19130).
+		writeExtend := extendState
+		if instanceRow != int64(instanceID) {
+			writeExtend = 1
+		}
 		if err == nil {
 			if _, err := db.ExecContext(ctx, "UPDATE character_instance SET instance = ?, permanent = 1, extendState = ? WHERE guid = ? AND instance = ?",
-				instanceID, extendState, sess.playerGUID, instanceRow); err != nil && s.Logger != nil {
+				instanceID, writeExtend, sess.playerGUID, instanceRow); err != nil && s.Logger != nil {
 				s.Logger.Warn("perm bind update failed", "account", sess.accountName, "error", err)
 				continue
 			}
@@ -76,6 +82,11 @@ func (s *Server) permBindAllPlayers(ctx context.Context, mapID, instanceID, diff
 				continue
 			}
 		}
+		// Player::BindToInstance fires OnPlayerBindToInstance on every bind
+		// write (Player.cpp:19178); PermBindAllPlayers reaches it only for
+		// players it actually (re)binds — the already-permanent skip above
+		// matches the C++ else branch, which never calls BindToInstance.
+		sess.triggerPlayerEvent(ctx, scripting.PlayerEventBindToInstance, sess.luaPlayer(), difficulty, mapID, true)
 		buf := protocol.NewBuffer(4)
 		buf.WriteU32(0)
 		_ = sess.write(uint16(protocol.OpcodeSMSG_INSTANCE_SAVE_CREATED), buf.Bytes(), true)

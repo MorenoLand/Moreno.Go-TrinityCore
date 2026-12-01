@@ -744,7 +744,7 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	// technically invalid instance.
 	s.instanceValid = true
 	s.homebindTimerMs = 0
-	if g := s.server.getGroup(s.groupID); !s.checkInstanceValidity(ctx, g) && !s.instanceLoginGameMasterException() {
+	if g := s.server.getGroup(s.groupID); !s.checkInstanceValidity(ctx, g) && !s.instanceLoginGameMasterException(ctx) {
 		s.instanceValid = false
 	}
 	s.loadRewardedQuestState(ctx, &state)

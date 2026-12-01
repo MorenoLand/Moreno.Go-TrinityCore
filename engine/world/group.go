@@ -3789,13 +3789,23 @@ func (s *session) handleInstanceLockResponse(ctx context.Context, payload []byte
 						resetTime = uint32(rt - now)
 					}
 				}
-				_, _ = cdb.ExecContext(ctx, "DELETE FROM character_instance WHERE guid = ? AND instance = ?", s.playerGUID, instanceID)
 				// Player::BindToInstance(InstanceSave*, true, EXTEND_STATE_KEEP)
 				// (Player.cpp:19121): for a new bind the KEEP flag resolves to
-				// EXTEND_STATE_NORMAL (1) — the stored state must be 1, never 0
-				// (EXTEND_STATE_EXPIRED, which would make SendRaidInfo report the
-				// just-accepted lockout as expired).
-				_, _ = cdb.ExecContext(ctx, "INSERT INTO character_instance (guid, instance, permanent, extendState) VALUES (?, ?, 1, 1)", s.playerGUID, instanceID)
+				// EXTEND_STATE_NORMAL (1); re-binding the SAME save keeps the
+				// player's current extend state (an EXTENDED lockout stays
+				// extended). The delete covers the whole map+difficulty: C++
+				// keys m_boundInstances by map, so re-binding to a different
+				// instance of the same map REPLACES the old row (CHAR_UPD_CHAR_INSTANCE)
+				// instead of leaving a stale second row behind.
+				var oldInstance, oldExtend int64
+				keepState := int64(1)
+				if err := cdb.QueryRowContext(ctx, `SELECT i.id, ci.extendState FROM character_instance ci JOIN instance i ON i.id = ci.instance
+					WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`,
+					s.playerGUID, mapID, difficulty).Scan(&oldInstance, &oldExtend); err == nil && oldInstance == int64(instanceID) {
+					keepState = oldExtend
+				}
+				_, _ = cdb.ExecContext(ctx, "DELETE FROM character_instance WHERE guid = ? AND instance IN (SELECT id FROM instance WHERE map = ? AND difficulty = ?)", s.playerGUID, mapID, difficulty)
+				_, _ = cdb.ExecContext(ctx, "INSERT INTO character_instance (guid, instance, permanent, extendState) VALUES (?, ?, 1, ?)", s.playerGUID, instanceID, keepState)
 				// Eluna PLAYER_EVENT_ON_BIND_TO_INSTANCE (26): C++
 				// Player::BindToInstance fires OnPlayerBindToInstance
 				// (PlayerHooks.cpp) with (player, difficulty, mapid,
@@ -3882,13 +3892,15 @@ func (s *session) handleSetSavedInstanceExtend(ctx context.Context, payload []by
 		if toggleExtend == 0 || curState == 0 {
 			newState = 1
 		}
-		_, _ = cdb.ExecContext(ctx, `UPDATE character_instance SET extendState = ? 
+		_, _ = cdb.ExecContext(ctx, `UPDATE character_instance SET extendState = ?
 			WHERE guid = ? AND instance IN (SELECT id FROM instance WHERE map = ? AND difficulty = ?)`,
 			newState, s.playerGUID, mapID, lookupDifficulty)
 		// The C++ handler ends here — BindToInstance writes the row and fires
-		// OnPlayerBindToInstance (no Go hook); it sends no calendar or raid
-		// packets (the SendCalendarRaidLockoutUpdated call in the old code was
-		// Go-only behavior with no C++ source).
+		// OnPlayerBindToInstance (CalendarHandler.cpp:804, Player.cpp:19178);
+		// it sends no calendar or raid packets (the
+		// SendCalendarRaidLockoutUpdated call in the old code was Go-only
+		// behavior with no C++ source).
+		s.triggerPlayerEvent(ctx, scripting.PlayerEventBindToInstance, s.luaPlayer(), lookupDifficulty, mapID, true)
 	}
 	return true
 }

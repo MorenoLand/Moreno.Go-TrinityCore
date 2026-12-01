@@ -160,10 +160,13 @@ func (s *session) checkInstanceValidity(ctx context.Context, g *groupState) bool
 		}
 		// ignore players that currently have a homebind timer active; anyone
 		// else in this instance copy outside this group invalidates
-		return !s.otherPlayerInInstance(g)
+		return !s.otherPlayerInInstance(g, false)
 	}
 	// instance is invalid if we are not grouped and there are other players
-	if s.otherPlayerInInstance(nil) {
+	// (GetPlayersCountExceptGMs: every non-GM player counts, including one
+	// with a homebind timer active — unlike the grouped arm above, which
+	// skips !m_InstanceValid players).
+	if s.otherPlayerInInstance(nil, true) {
 		return false
 	}
 	// check if the player is bound to this instance
@@ -172,9 +175,13 @@ func (s *session) checkInstanceValidity(ctx context.Context, g *groupState) bool
 }
 
 // otherPlayerInInstance mirrors the map player-list arms of
-// CheckInstanceValidity: any other non-GM, instance-valid player in the same
-// map instance copy, optionally restricted to a different group than g.
-func (s *session) otherPlayerInInstance(g *groupState) bool {
+// CheckInstanceValidity: any other non-GM player in the same map instance
+// copy, optionally restricted to a different group than g. The grouped arm
+// ignores players with a homebind timer active (!m_InstanceValid,
+// Player.cpp:19400-19408); the ungrouped arm counts every non-GM player
+// (GetPlayersCountExceptGMs, Player.cpp:19413-19414), so ignoreValidity
+// selects which arm is modeled.
+func (s *session) otherPlayerInInstance(g *groupState, ignoreValidity bool) bool {
 	key := s.worldInstance.Load()
 	s.server.sessionsMu.RLock()
 	defer s.server.sessionsMu.RUnlock()
@@ -182,7 +189,7 @@ func (s *session) otherPlayerInInstance(g *groupState) bool {
 		if sess == s || sess == nil || !sess.playerLoaded || sess.player == nil {
 			continue
 		}
-		if sessionIsGameMaster(sess) || !sess.instanceValid {
+		if sessionIsGameMaster(sess) || (!ignoreValidity && !sess.instanceValid) {
 			continue
 		}
 		if sess.worldInstance.Load() != key {
@@ -197,12 +204,24 @@ func (s *session) otherPlayerInInstance(g *groupState) bool {
 
 // groupBoundInstanceID mirrors Group::GetBoundInstance(difficulty, mapId) for
 // the group-bind arm of CheckInstanceValidity (group_instance JOIN instance).
+// Group::GetBoundInstance (Group.cpp:2322-2332) downscales the difficulty
+// first via GetDownscaledMapDifficultyData, like Player::GetBoundInstance;
+// a map with no difficulty row at all has no bind.
 func (s *session) groupBoundInstanceID(ctx context.Context, dbGroupID uint32, mapID uint32, difficulty uint8) (uint32, bool) {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || dbGroupID == 0 {
 		return 0, false
 	}
+	lookupDifficulty := uint32(difficulty)
+	if s.server.Data != nil {
+		if _, downscaled, found, diffErr := s.server.Data.DownscaledMapDifficulty(mapID, uint32(difficulty)); diffErr == nil {
+			if !found {
+				return 0, false
+			}
+			lookupDifficulty = downscaled
+		}
+	}
 	var id int64
-	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM group_instance AS gi JOIN instance AS i ON i.id = gi.instance WHERE gi.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`, dbGroupID, mapID, difficulty).Scan(&id)
+	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM group_instance AS gi JOIN instance AS i ON i.id = gi.instance WHERE gi.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`, dbGroupID, mapID, lookupDifficulty).Scan(&id)
 	if err != nil {
 		return 0, false
 	}
@@ -241,9 +260,12 @@ func (s *session) playerBoundInstanceID(ctx context.Context, mapID uint32, diffi
 
 // instanceLoginGameMasterException mirrors
 // Player::IsInstanceLoginGameMasterException (Player.cpp:19359-19366): a GM
-// keeps a technically invalid instance on login.
-func (s *session) instanceLoginGameMasterException() bool {
-	if s != nil && s.security > 0 {
+// keeps a technically invalid instance on login. CanBeGameMaster is
+// HasPermission(RBAC_PERM_COMMAND_GM) (Player.cpp:2499-2502), bridged by
+// commandAllowed — a plain security>0 test would also exempt moderators,
+// who hold no GM command permission.
+func (s *session) instanceLoginGameMasterException(ctx context.Context) bool {
+	if s != nil && s.commandAllowed(ctx, permissionCommandGM) {
 		s.sendSystemMessage("You are a game master, instance login restrictions do not apply.")
 		return true
 	}
