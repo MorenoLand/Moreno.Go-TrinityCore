@@ -662,12 +662,11 @@ type creatureMotion struct {
 	// alongside every CastingUntil write; consulted only while
 	// now.Before(CastingUntil), so a stale value after an interrupt
 	// clear is inert — every fresh stamp rewrites it. The spell-focus
-	// leg (HasSpellFocus, :3368-3371) has no Go twin: _spellFocusInfo
-	// is set at Spell::prepare for cast-time/channeled spells and
-	// released at cast end with a <=1s delay tail
-	// (Creature.cpp:3326), so its only incremental effect on the
-	// predicate is a <=1s post-cast pause extension Go cannot model
-	// without a cast-end event.
+	// leg (HasSpellFocus, :3368-3371) rides creatureHasSpellFocus
+	// (creature_cast_deferral.go): _spellFocusInfo is set at the twin
+	// deferral point and released at GO/cancel/death with the 1s delay
+	// tail (Creature.cpp:3326). The predicate itself still does not
+	// consult it (scriptMoveBlockedByState) — that leg is open.
 	CastingMoveAllowed bool
 	// PendingCastToken / PendingInline* carry the creature-cast deferral
 	// queue (Spell::prepare, Spell.cpp:3174-3206): a non-triggered cast
@@ -687,7 +686,17 @@ type creatureMotion struct {
 	// (the inline twin is PendingInlineSpellID). Set at the twin schedule
 	// point, cleared by cancelPendingCreatureCast and by the deferred-fire
 	// callback once the window closes.
-	PendingCastSpellID      uint32
+	PendingCastSpellID uint32
+	// SpellFocus* carry Creature::_spellFocusInfo (Creature.h): the
+	// in-flight cast's spell id, the pre-cast visual target +
+	// orientation saved at SetSpellFocus, and the re-acquire deadline
+	// armed by ReleaseSpellFocus (Creature.cpp:3229-3360). The deadline
+	// is an absolute time, not C++'s millisecond countdown — equivalent
+	// under the per-tick Update arm (Creature.cpp:824-829).
+	SpellFocusSpellID       uint32
+	SpellFocusTargetGUID    uint64
+	SpellFocusOrientation   float32
+	SpellFocusDelayUntil    time.Time
 	PendingInlineSpellID    uint32
 	PendingInlineTargetGUID uint64
 	PendingInlineFireAt     time.Time
@@ -10817,6 +10826,11 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// VehicleAI::UpdateAI runs even while the vehicle is mounted
 	// (CombatAI.cpp:278), ahead of the charm gate below: a spell-charmed
 	// vehicle still runs its condition/dismiss arms in C++.
+	// Creature::Update (Creature.cpp:824-829): a released focus
+	// re-acquires its saved target when the delay tail expires.
+	if motion.Health > 0 && !motion.SpellFocusDelayUntil.IsZero() && !now.Before(motion.SpellFocusDelayUntil) {
+		s.creatureReacquireSpellFocusTarget(motion)
+	}
 	if s.stepVehicleAI(ctx, motion, now) {
 		return
 	}

@@ -2462,6 +2462,22 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				m.CastingMoveAllowed = spellIsMoveAllowedChannel(spellInfo)
 				s.cancelPendingCreatureCast(m)
 				m.PendingCastSpellID = spellID
+				// Spell::prepare (Spell.cpp:3158-3160): a cast-time creature
+				// cast focuses its target (Creature::SetSpellFocus,
+				// Creature.cpp:3229-3280). The twin path is non-triggered,
+				// so the TRIGGERED_IGNORE_SET_FACING leg of
+				// IsFocusDisabled is unset; channeled casts stay out this
+				// tick (their focus is released at channel end, which has
+				// no Go hook yet). Next-melee-swing and auto-repeat spells
+				// carry no cast time, so the castMs>0 gate already
+				// excludes them; possessed casters never focus.
+				if m.UnitFlags&unitFlagPossessed == 0 && !isChanneledSpell(spellInfo) {
+					focusTarget := targetGUID
+					if focusTarget == m.GUID {
+						focusTarget = 0
+					}
+					s.creatureSetSpellFocus(m, spellID, spellInfo, focusTarget, castMs, now)
+				}
 				s.scheduleDeferredTwinCast(m, spellID, targetGUID, basePointOverrides, explicitDest, castMs, m.PendingCastToken, radiusMod, maxTargets)
 				return
 			}
@@ -3537,6 +3553,14 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 			s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELL_GO), goPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, targetSess)
 		} else {
 			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELL_GO), goPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
+		}
+		// Spell::cast (Spell.cpp:3471-3472): a non-channeled cast releases
+		// the spell focus after SendSpellGo; the 1s delay tail re-acquires
+		// the saved target in the motion tick (Creature::Update,
+		// Creature.cpp:824-829). Channeled casts keep the focus until the
+		// channel ends (Spell::finish, Spell.cpp:3916).
+		if !isChanneledSpell(spellInfo) {
+			s.creatureReleaseSpellFocus(m, spellID, true, now)
 		}
 		// Spell::handle_immediate (Spell.cpp:3493, :3569-3596) runs after
 		// SendSpellGo (:3468): a channeled cast sends MSG_CHANNEL_START

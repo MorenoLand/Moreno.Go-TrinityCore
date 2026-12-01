@@ -1050,6 +1050,13 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		// target (Creature.cpp:2094). Ahead of the JustDied script hooks
 		// like C++.
 		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
+			// Creature::setDeathState(JUST_DIED) (Creature.cpp:2092-2093):
+			// the spell focus is released without delay and the delayed
+			// re-target is cancelled, ahead of the visual-target clear
+			// below (Creature.cpp:2094) — a dead creature never
+			// re-acquires.
+			s.server.creatureReleaseSpellFocus(motion, 0, false, time.Now())
+			s.server.creatureDoNotReacquireSpellFocusTarget(motion)
 			s.server.clearCreatureVisualTarget(motion)
 			// Creature::setDeathState(JUST_DIED) (Creature.cpp:2100):
 			// setActive(false) — a dead boss leaves m_activeNonPlayers

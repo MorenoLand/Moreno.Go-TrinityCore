@@ -3,6 +3,8 @@ package world
 import (
 	"context"
 	"time"
+
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 )
 
 // cancelPendingCreatureCast drops a motion's pending cast-time cast: the
@@ -24,6 +26,10 @@ func (s *Server) cancelPendingCreatureCast(m *creatureMotion) {
 	m.PendingInlineSpellID = 0
 	m.PendingInlineTargetGUID = 0
 	m.PendingInlineFireAt = time.Time{}
+	// Spell::finish (Spell.cpp:3886-3916) releases the spell focus when
+	// a cast ends early — interrupt, evade, combat stop, or replacement
+	// by a new cast. The delay tail runs in the motion tick.
+	s.creatureReleaseSpellFocus(m, 0, true, time.Now())
 }
 
 // scheduleDeferredTwinCast arms the fire timer for a twin cast-time cast
@@ -91,4 +97,141 @@ func (s *Server) scheduleDeferredTwinCast(m *creatureMotion, spellID uint32, tar
 		}
 		s.castCreatureSpellInternalWithBasePoints(context.Background(), motion, spellID, targetGUID, false, bpCopy, destCopy, true, radiusMod, maxTargets)
 	})
+}
+
+// creatureSetSpellFocus is Creature::SetSpellFocus (Creature.cpp:3229-3280):
+// a cast-time creature cast focuses its target — the pre-cast visual target
+// and orientation are saved, the visual target is set to the cast target
+// (or cleared when the spell forbids turning during the cast), the caster
+// faces the target when turning is forbidden but a target exists, and
+// DONT_TURN_DURING_CAST adds UNIT_STATE_FOCUSING. Guards mirror C++:
+// an existing focus, a dead/feign-death/stunned caster, a focus-disabled
+// spell (channeled without CHANNEL_TRACK_TARGET), a CONTROL_VEHICLE aura,
+// and instant non-channeled casts with no target all focus nothing.
+func (s *Server) creatureSetSpellFocus(m *creatureMotion, spellID uint32, spellInfo wotlk.Spell, targetGUID uint64, castMs uint32, now time.Time) {
+	if s == nil || m == nil || spellID == 0 {
+		return
+	}
+	if m.SpellFocusSpellID != 0 {
+		return
+	}
+	if m.Health == 0 {
+		return
+	}
+	if m.UnitFlags2&unitFlag2FeignDeath != 0 || s.creatureHasAuraType(creatureAuraKeyForMotion(m), spellAuraFeignDeath) {
+		return
+	}
+	if m.UnitFlags&unitFlagStunned != 0 {
+		return
+	}
+	if isChanneledSpell(spellInfo) && spellInfo.AttributesEx&spellAttr1ChannelTrackTarget == 0 {
+		return
+	}
+	if s.creatureHasAuraType(creatureAuraKeyForMotion(m), spellAuraControlVehicle) {
+		return
+	}
+	if targetGUID == 0 && castMs == 0 && !isChanneledSpell(spellInfo) {
+		return
+	}
+	if m.SpellFocusDelayUntil.IsZero() {
+		m.SpellFocusTargetGUID = m.ScriptTargetGUID
+		m.SpellFocusOrientation = m.Orientation
+	} else {
+		m.SpellFocusDelayUntil = time.Time{}
+	}
+	m.SpellFocusSpellID = spellID
+	noTurnDuringCast := spellInfo.AttributesEx5&spellAttr5DontTurnDuringCast != 0
+	turnDisabled := m.UnitFlags2&unitFlag2DisableTurn != 0
+	var newTarget uint64
+	if targetGUID != 0 && !noTurnDuringCast && !turnDisabled {
+		newTarget = targetGUID
+	}
+	if m.ScriptTargetGUID != newTarget {
+		m.ScriptTargetGUID = newTarget
+		s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, m.GUID, map[int]uint32{unitFieldTarget: uint32(newTarget), unitFieldTarget + 1: uint32(newTarget >> 32)})
+	}
+	if !turnDisabled && noTurnDuringCast && targetGUID != 0 {
+		if tx, ty, ok := s.creatureUnitTargetPos(m, targetGUID); ok {
+			s.creatureSetInFront(m, tx, ty)
+		}
+	}
+	if noTurnDuringCast {
+		s.creatureUnitStateAdd(m, unitStateFocusing)
+	}
+}
+
+// creatureHasSpellFocus is Creature::HasSpellFocus (Creature.cpp:3283-3300):
+// dead creatures never focus; with a spell id it tests identity, without
+// one it tests whether any focus (or pending re-acquire) is live.
+func (s *Server) creatureHasSpellFocus(m *creatureMotion, spellID uint32) bool {
+	if m == nil || m.Health == 0 {
+		return false
+	}
+	if spellID != 0 {
+		return spellID == m.SpellFocusSpellID
+	}
+	return m.SpellFocusSpellID != 0 || !m.SpellFocusDelayUntil.IsZero()
+}
+
+// creatureReleaseSpellFocus is Creature::ReleaseSpellFocus (Creature.cpp:3301-3329):
+// clears UNIT_STATE_FOCUSING for DONT_TURN_DURING_CAST spells; player pets
+// re-acquire immediately, others arm the 1s (withDelay) or 1ms delay tail.
+// A non-matching spell id releases nothing.
+func (s *Server) creatureReleaseSpellFocus(m *creatureMotion, spellID uint32, withDelay bool, now time.Time) {
+	if s == nil || m == nil || m.SpellFocusSpellID == 0 {
+		return
+	}
+	if spellID != 0 && spellID != m.SpellFocusSpellID {
+		return
+	}
+	if s.Data != nil {
+		if spell, found, err := s.Data.Spell(m.SpellFocusSpellID); err == nil && found && spell.AttributesEx5&spellAttr5DontTurnDuringCast != 0 {
+			s.creatureUnitStateClear(m, unitStateFocusing)
+		}
+	}
+	if m.PetID != 0 {
+		if m.UnitFlags2&unitFlag2DisableTurn == 0 {
+			s.creatureReacquireSpellFocusTarget(m)
+		}
+	} else if withDelay {
+		m.SpellFocusDelayUntil = now.Add(time.Second)
+	} else {
+		m.SpellFocusDelayUntil = now.Add(time.Millisecond)
+	}
+	m.SpellFocusSpellID = 0
+}
+
+// creatureReacquireSpellFocusTarget is Creature::ReacquireSpellFocusTarget
+// (Creature.cpp:3331-3350): restores the saved visual target and facing
+// (the target when one was saved, else the saved orientation) and clears
+// the delay. A no-op without a live focus.
+func (s *Server) creatureReacquireSpellFocusTarget(m *creatureMotion) {
+	if s == nil || m == nil || !s.creatureHasSpellFocus(m, 0) {
+		return
+	}
+	target := m.SpellFocusTargetGUID
+	if m.ScriptTargetGUID != target {
+		m.ScriptTargetGUID = target
+		s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, m.GUID, map[int]uint32{unitFieldTarget: uint32(target), unitFieldTarget + 1: uint32(target >> 32)})
+	}
+	if m.UnitFlags2&unitFlag2DisableTurn == 0 {
+		if target != 0 {
+			if tx, ty, ok := s.creatureUnitTargetPos(m, target); ok {
+				s.creatureSetInFront(m, tx, ty)
+			}
+		} else {
+			s.creatureSetFacingTo(m, m.SpellFocusOrientation, false)
+		}
+	}
+	m.SpellFocusDelayUntil = time.Time{}
+}
+
+// creatureDoNotReacquireSpellFocusTarget is Creature::DoNotReacquireSpellFocusTarget
+// (Creature.cpp:3352-3356): cancels the delayed re-target outright.
+func (s *Server) creatureDoNotReacquireSpellFocusTarget(m *creatureMotion) {
+	if m == nil {
+		return
+	}
+	m.SpellFocusDelayUntil = time.Time{}
+	m.SpellFocusSpellID = 0
 }

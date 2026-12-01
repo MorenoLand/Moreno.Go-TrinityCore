@@ -29,6 +29,7 @@ const (
 	spellAttr3OnlyTargetGhosts      uint32 = 0x00001000 // SPELL_ATTR3_ONLY_TARGET_GHOSTS: Can only target ghost players (SharedDefines.h:535)
 	spellAttr5HideDuration          uint32 = 0x00000400 // SPELL_ATTR5_HIDE_DURATION (SharedDefines.h:607)
 	spellAttr5CanChannelWhenMoving  uint32 = 0x00000001 // SPELL_ATTR5_CAN_CHANNEL_WHEN_MOVING (SharedDefines.h:597)
+	spellAttr5DontTurnDuringCast    uint32 = 0x00080000 // SPELL_ATTR5_DONT_TURN_DURING_CAST (SharedDefines.h:616)
 	spellAttr5StartPeriodicAtApply  uint32 = 0x00000200 // SPELL_ATTR5_START_PERIODIC_AT_APPLY (SharedDefines.h:606) — ATTR5 is Go's AttributesEx5
 	spellAttr5SingleTarget          uint32 = 0x00000020 // SPELL_ATTR5_SINGLE_TARGET_SPELL (SharedDefines.h:602)
 	spellAttr5SkipCheckcastLosCheck uint32 = 0x04000000 // SPELL_ATTR5_SKIP_CHECKCAST_LOS_CHECK (SharedDefines.h:623) — ATTR5 is Go's AttributesEx5
