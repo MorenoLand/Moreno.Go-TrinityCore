@@ -2505,7 +2505,11 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				state.MinSecondDamage = float32(item.ExtraMinDamage[0])
 				state.MaxSecondDamage = float32(item.ExtraMaxDamage[0])
 				state.SecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
-				if delay > 0 {
+				// Player::SetRegularAttackTime (Player.cpp:5721-5733): a
+				// broken weapon's Delay never reaches SetAttackTime
+				// (GetWeaponForAttack(type, true) returns nil for broken
+				// items), so the attack time stays BASE_ATTACK_TIME.
+				if delay > 0 && !item.broken() {
 					state.AttackTime = uint32(delay)
 				}
 			} else if slot == 16 && !disarmedOffhand {
@@ -2527,7 +2531,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				state.MinOffhandSecondDamage = float32(item.ExtraMinDamage[0])
 				state.MaxOffhandSecondDamage = float32(item.ExtraMaxDamage[0])
 				state.OffhandSecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
-				if delay > 0 {
+				if delay > 0 && !item.broken() {
 					state.OffhandAttackTime = uint32(delay)
 				}
 			} else if slot == 17 && !disarmedRanged {
@@ -2546,7 +2550,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				if item.ExtraMaxDamage[0] > 0 {
 					state.MaxRangedDamage += float32(item.ExtraMaxDamage[0])
 				}
-				if delay > 0 {
+				if delay > 0 && !item.broken() {
 					state.RangedAttackTime = uint32(delay)
 				}
 			}

@@ -356,11 +356,20 @@ func ResolveItemSuffixFactor(data *wotlk.Store, itemLevel, quality, inventoryTyp
 	}
 }
 
+// broken mirrors Item::IsBroken (Item.cpp:105): an item with a durability
+// pool whose current durability reached 0. C++ SetRegularAttackTime
+// (Player.cpp:5721-5733) reaches weapons through GetWeaponForAttack(type,
+// true), which returns nil for broken items (Player.cpp:10104-10106), so a
+// broken weapon's Delay never sets the attack time.
+func (item equippedItemStats) broken() bool {
+	return item.MaxDurability > 0 && item.Durability == 0
+}
+
 func (s *session) applyPlayerItemStatEnchants(state *playerState, item equippedItemStats) error {
 	if s == nil || s.server == nil || s.server.Data == nil || state == nil {
 		return nil
 	}
-	broken := item.MaxDurability > 0 && item.Durability == 0
+	broken := item.broken()
 	fields := strings.Fields(item.Enchantments)
 	for _, index := range []int{0, 3} {
 		if index >= len(fields) {

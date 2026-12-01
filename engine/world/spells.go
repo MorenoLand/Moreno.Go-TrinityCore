@@ -963,11 +963,12 @@ func skillGainChance(skillValue, grayLevel, greenLevel, yellowLevel uint32) int3
 // chance (tenths of a percent) is rolled as irand(1, 1000); on success the
 // pure value grows by step clamped to the skill cap, persists to
 // character_skills, pushes the client update, and sets the reach-skill-level
-// achievement criterion to the new value. Missing, zero, or maxed skills
-// and missed rolls return false; Go's Skills slice holds only live skills,
-// so the C++ SKILL_DELETED gate is vacuous. The bonus-threshold rewarded
-// spells (Player.cpp:5928-5935) and UpdateSkillEnchantments have no Go model
-// (documented deltas).
+// achievement criterion to the new value. A gain crossing a bonusSkillLevels
+// threshold learns the rewarded spells (Player.cpp:5928-5935); the loop lives
+// in UpdateSkillPro, so it runs for every caller (craft, gather, fishing),
+// not just crafts. Missing, zero, or maxed skills and missed rolls return
+// false; Go's Skills slice holds only live skills, so the C++ SKILL_DELETED
+// gate is vacuous. UpdateSkillEnchantments has no Go model (documented delta).
 func (s *session) updateSkillPro(ctx context.Context, skillID uint32, chance int32, step uint32) bool {
 	if s == nil || s.player == nil || skillID == 0 || chance <= 0 {
 		return false
@@ -987,7 +988,14 @@ func (s *session) updateSkillPro(ctx context.Context, skillID uint32, chance int
 		if newVal > uint32(sk.Max) {
 			newVal = uint32(sk.Max)
 		}
+		oldValue := uint32(sk.Value)
 		sk.Value = uint16(newVal)
+		for _, bonus := range bonusSkillLevels {
+			if oldValue < bonus && newVal >= bonus {
+				s.learnSkillRewardedSpells(ctx, skillID, newVal)
+				break
+			}
+		}
 		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_skills SET value = ? WHERE guid = ? AND skill = ?", sk.Value, s.playerGUID, sk.Skill)
 		}
@@ -1157,8 +1165,8 @@ func (s *session) learnSkillRewardedSpells(ctx context.Context, skillID, skillVa
 }
 
 // bonusSkillLevels mirrors Player.cpp's static bonusSkillLevels table: the
-// skill thresholds whose crossing runs LearnSkillRewardedSpells on a craft
-// skill-up (UpdateCraftSkill only; plain UpdateSkillPro never runs it).
+// skill thresholds whose crossing runs LearnSkillRewardedSpells inside
+// UpdateSkillPro (Player.cpp:5928-5935) for every skill-up caller.
 var bonusSkillLevels = []uint32{75, 150, 225, 300, 375, 450}
 
 // updateCraftSkill mirrors Player::UpdateCraftSkill (Player.cpp:5789-5818):
@@ -1166,8 +1174,8 @@ var bonusSkillLevels = []uint32{75, 150, 225, 300, 375, 450}
 // feeds the pure (bonus-free) skill value into SkillGainChance(high,
 // (high+low)/2, low) and grows the skill through updateSkillPro with the
 // SkillGain.Crafting step (World.cpp:1078 default 1). A gain crossing a
-// bonusSkillLevels threshold runs learnSkillRewardedSpells (UpdateCraftSkill
-// bonus loop). The alchemy-discovery arm runs first: a MECHANIC_DISCOVERY
+// bonusSkillLevels threshold runs learnSkillRewardedSpells inside
+// updateSkillPro (Player.cpp:5928-5935). The alchemy-discovery arm runs first: a MECHANIC_DISCOVERY
 // (28) craft rolls GetSkillDiscoverySpell on the total skill value and
 // learns the discovered recipe (UpdateCraftSkill, Player.cpp:5800-5805).
 func (s *session) updateCraftSkill(ctx context.Context, spellID uint32) bool {
@@ -1190,16 +1198,8 @@ func (s *session) updateCraftSkill(ctx context.Context, spellID uint32) bool {
 		}
 		green := (ability.TrivialRankHigh + ability.TrivialRankLow) / 2
 		chance := skillGainChance(skillValue, ability.TrivialRankHigh, green, ability.TrivialRankLow)
-		oldValue := s.getSkillValue(ability.SkillLine)
 		if !s.updateSkillPro(ctx, ability.SkillLine, chance, skillGainCrafting) {
 			return false
-		}
-		newValue := s.getSkillValue(ability.SkillLine)
-		for _, bonus := range bonusSkillLevels {
-			if oldValue < bonus && newValue >= bonus {
-				s.learnSkillRewardedSpells(ctx, ability.SkillLine, newValue)
-				break
-			}
 		}
 		return true
 	}
