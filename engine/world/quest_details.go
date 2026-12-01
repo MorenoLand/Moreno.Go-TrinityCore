@@ -414,9 +414,10 @@ func (s *session) canAddQuest(ctx context.Context, questID uint32, msg bool) boo
 	case equipErrOk, equipErrCantCarryMoreOfThis:
 		return true
 	default:
-		if msg {
-			s.sendEquipError(res, 0)
-		}
+		// Player::CanAddQuest (Player.cpp:14958-14962) sends the equip
+		// error unconditionally on a store failure — the msg parameter
+		// only gates SatisfyQuestLog above.
+		s.sendEquipError(res, 0)
 		return false
 	}
 }

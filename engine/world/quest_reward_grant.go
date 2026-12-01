@@ -301,6 +301,57 @@ func (s *session) questRewardDailyFailReason(ctx context.Context, questID uint32
 	return questInvalidSilent
 }
 
+// canRewardQuest mirrors Player::CanRewardQuest(Quest const*, bool)
+// (Player.cpp:15060-15108), the 2-argument form: the DF/auto-complete status
+// arm, the day/week/month/seasonal + level/skill/reputation re-validation
+// (satisfyQuestRewardGates), the rewarded gate — unconditional here, unlike
+// CanCompleteQuest's repeatable carve-out — the DELIVER item arm and the
+// required-money arm. The DELIVER flag is computed internally from
+// RequiredItemId (ObjectMgr.cpp:4943), so len(RequiredItems) != 0 is the
+// flag; the counts are live inventory counts (Player::HasItemCount takes no
+// bank). DisableMgr has no Go model (same documented delta as canTakeQuest).
+// msg=true sends EQUIP_ERR_ITEM_NOT_FOUND on the DELIVER arm, exactly like
+// the C++; the Satisfy* INVALID sends for msg=true ride the caller's reason
+// handling, as in the turn-in path above.
+func (s *session) canRewardQuest(ctx context.Context, questID uint32, msg bool) bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	view, err := s.loadQuestRewardView(ctx, questID)
+	if err != nil {
+		return false
+	}
+	flags := view.Detail.Flags
+	// Player::CanRewardQuest (Player.cpp:15064-15067): a quest that is
+	// neither DF nor auto-complete must already be complete in the log.
+	if !s.questIsDFQuest(ctx, questID) && !s.questIsAutoComplete(ctx, questID, flags) {
+		if status, serr := s.characterQuestStatus(ctx, questID); serr != nil || status != questStatusComplete {
+			return false
+		}
+	}
+	if ok, _ := s.satisfyQuestRewardGates(ctx, questID, flags); !ok {
+		return false
+	}
+	// Player::CanRewardQuest (Player.cpp:15075-15077): rewarded and not
+	// repeatable is a cheating case, ignored without message — but the gate
+	// itself is unconditional, unlike CanCompleteQuest :14979.
+	if s.isQuestRewarded(ctx, questID) {
+		return false
+	}
+	if len(view.RequiredItems) != 0 {
+		if complete, _ := s.hasQuestRequiredItems(ctx, view.RequiredItems); !complete {
+			if msg {
+				s.sendEquipError(equipErrItemNotFound, 0)
+			}
+			return false
+		}
+	}
+	if moneyRew := s.questRewOrReqMoney(view.Detail); moneyRew < 0 && s.player.Money < uint32(-int64(moneyRew)) {
+		return false
+	}
+	return true
+}
+
 // rewardTrackingQuest mirrors the TRACKING arm of Player::CompleteQuest
 // (Player.cpp:15304-15307): RewardQuest(qInfo, 0, this, false). The quest is
 // rewarded automatically with the choice-0 grant set — ObjectMgr only honors

@@ -1535,14 +1535,27 @@ func (s *session) buildQuestGiverQuestList(ctx context.Context, guid uint64, ent
 func (s *session) fastOpenQuestGiverQuest(ctx context.Context, guid uint64, q gossipQuestItem) bool {
 	questID := q.ID
 	if q.Icon == 4 {
-		// Player::SendPreparedQuest (Player.cpp:14818-14820): icon 4 routes to
-		// the request-items window unconditionally — this covers
-		// autocomplete-repeatable quests the player has not taken yet, which
-		// the old status gate sent to the details window instead.
-		queryPayload := protocol.NewBuffer(12)
-		queryPayload.WriteU64(guid)
-		queryPayload.WriteU32(questID)
-		return s.handleQuestgiverCompleteQuest(ctx, queryPayload.Bytes())
+		// Player::SendPreparedQuest (Player.cpp:14818-14820): icon 4 sends
+		// the request-items window directly, with CanRewardQuest(quest,
+		// false) as the can-complete flag and closeOnCancel=true. This arm
+		// must NOT route through the complete-quest packet handler
+		// (QuestHandler.cpp:520-565): that path adds the hasInvolvedQuest,
+		// CanInteractWithQuestGiver and CanSeeStartQuest gates and passes
+		// closeOnCancel=false, so a starter-only autocomplete-repeatable
+		// quest was dropped silently and every other icon-4 open carried
+		// the wrong close flag. The GossipDef.cpp:489-493 skip applies here
+		// too: no required items and canComplete goes straight to
+		// OfferReward.
+		view, err := s.loadQuestRewardView(ctx, questID)
+		if err != nil {
+			s.debug("quest fast-open failed", "account", s.accountName, "quest", questID, "error", err)
+			return false
+		}
+		canComplete := s.canRewardQuest(ctx, questID, false)
+		if canComplete && len(view.RequiredItems) == 0 {
+			return s.sendQuestOfferReward(view, guid, true)
+		}
+		return s.sendQuestRequestItems(view, guid, canComplete, true)
 	}
 	view, err := s.loadQuestRewardView(ctx, questID)
 	if err != nil {
@@ -1561,15 +1574,20 @@ func (s *session) fastOpenQuestGiverQuest(ctx context.Context, guid uint64, q go
 		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&specialFlags)
 	}
 	if flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0 {
-		if canTake, terr := s.canTakeQuest(ctx, questID); terr == nil && canTake && s.canAddQuest(ctx, questID, true) {
-			s.addQuestToPlayer(ctx, questID, guid)
-			s.fireCreatureQuestHook(ctx, guid, scripting.CreatureEventOnQuestAccept, s.luaQuest(ctx, questID))
-			// SmartAI::OnQuestAccept twin (SmartAI.cpp:777-780).
-			if motion := s.findCreatureMotion(guid); motion != nil {
-				s.server.smartQuestAccepted(ctx, motion, s.playerGUID, questID)
+		// Player::SendPreparedQuest (Player.cpp:14833-14834): CanAddQuest
+		// runs before CanTakeQuest, so a full log answers SMSG_QUESTLOG_FULL
+		// even when the quest is also untakeable.
+		if s.canAddQuest(ctx, questID, true) {
+			if canTake, terr := s.canTakeQuest(ctx, questID); terr == nil && canTake {
+				s.addQuestToPlayer(ctx, questID, guid)
+				s.fireCreatureQuestHook(ctx, guid, scripting.CreatureEventOnQuestAccept, s.luaQuest(ctx, questID))
+				// SmartAI::OnQuestAccept twin (SmartAI.cpp:777-780).
+				if motion := s.findCreatureMotion(guid); motion != nil {
+					s.server.smartQuestAccepted(ctx, motion, s.playerGUID, questID)
+				}
+				s.fireGameObjectQuestHook(ctx, guid, scripting.GameObjectEventOnQuestAccept, s.luaQuest(ctx, questID))
+				s.fireItemQuestHook(ctx, guid, questID)
 			}
-			s.fireGameObjectQuestHook(ctx, guid, scripting.GameObjectEventOnQuestAccept, s.luaQuest(ctx, questID))
-			s.fireItemQuestHook(ctx, guid, questID)
 		}
 	}
 	if (s.questIsAutoComplete(ctx, questID, flags) && s.questIsRepeatable(ctx, questID) && flags&(questFlagsDaily|questFlagsWeekly) == 0) || flags&questAutoCompleteFlags != 0 {

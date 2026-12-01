@@ -61044,10 +61044,11 @@ func (s *session) handleEffectQuestStart(ctx context.Context, eff wotlk.SpellEff
 		if data.Flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0 {
 			// Player::CanAddQuest (Player.cpp:14946), msg=false arm: the
 			// full gate, not just a free quest-log slot — a quest whose
-			// source item cannot be stored is also refused, silently. The
-			// manual slot scan below previously admitted it and
-			// addQuestToPlayer then granted the source item while the
-			// store silently dropped it.
+			// source item cannot be stored is also refused. The manual
+			// slot scan below previously admitted it and addQuestToPlayer
+			// then granted the source item while the store silently
+			// dropped it. (The equip error on a store failure is
+			// unconditional in C++ :14958-14962, not gated on msg.)
 			if !targetSess.canAddQuest(ctx, questID, false) {
 				continue
 			}

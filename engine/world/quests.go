@@ -2260,9 +2260,6 @@ func (s *session) canCompleteQuest(ctx context.Context, questID uint32) bool {
 	if questID == 0 || s.player == nil {
 		return false
 	}
-	if s.isQuestRewarded(ctx, questID) {
-		return false
-	}
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return false
 	}
@@ -2297,6 +2294,14 @@ func (s *session) canCompleteQuest(ctx context.Context, questID uint32) bool {
 			return false
 		}
 		flags = simpleFlags
+	}
+
+	// Player::CanCompleteQuest (Player.cpp:14979): the already-rewarded gate
+	// applies only to non-repeatable quests — a repeatable quest re-completes
+	// while its objectives are done. getQuestRewardStatus is the C++
+	// GetQuestRewardStatus twin (repeatable -> false, seasonal leg included).
+	if !s.questIsRepeatable(ctx, questID) && s.getQuestRewardStatus(ctx, questID) {
+		return false
 	}
 
 	// Player::CanCompleteQuest (Player.cpp:14979): the autocomplete arm uses
