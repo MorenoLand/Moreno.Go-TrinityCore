@@ -29,6 +29,17 @@ func (s *playerState) isInFeralForm() bool {
 	return s.ShapeshiftForm == formCat || s.ShapeshiftForm == formBear || s.ShapeshiftForm == formDirebear
 }
 
+// isUseEquippedWeapon is Player::IsUseEquipedWeapon (Player.cpp:13657-13661):
+// the weapon is usable unless the player is in a feral form; for the
+// mainhand the UNIT_FLAG_DISARMED flag also blocks it (disarm applies only
+// to the mainhand weapon).
+func (s *playerState) isUseEquippedWeapon(mainhand bool) bool {
+	if s == nil {
+		return false
+	}
+	return !s.isInFeralForm() && (!mainhand || s.UnitFlags&unitFlagDisarmed == 0)
+}
+
 func playerPowerType(state *playerState) uint8 {
 	if state == nil {
 		return 0

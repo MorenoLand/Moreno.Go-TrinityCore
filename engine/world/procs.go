@@ -908,8 +908,10 @@ func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *item
 // ProcChance, else (chance > 100, i.e. unset) the GetWeaponProcChance
 // normalized fallback. Documented deltas: the CanUseAttackType disarm
 // gate rides the callers (the overload-1 position, Player.cpp:8066); the
-// BASE_ATTACK IsUseEquipedWeapon/feral-form arm is skipped (Go's
-// shapeshift weapon usability is not modeled per swing).
+// BASE_ATTACK IsUseEquipedWeapon/feral-form arm (Player.cpp:8094) is
+// vacuous behind that gate — reaching it implies !UNIT_FLAG_DISARMED, so
+// !IsUseEquipedWeapon(true) && !IsInFeralForm() reduces to feral &&
+// !feral and never skips (Unit::CanUseAttackType, Unit.cpp:2462-2476).
 // The bool result reports whether an extra-attack spell on the swinging
 // weapon aborted that item's overload-2 call (Player.cpp:8135-8136) — the
 // caller skips the swinging weapon's enchant arm on true.

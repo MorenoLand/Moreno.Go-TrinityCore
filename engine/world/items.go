@@ -4517,14 +4517,15 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 					return true
 				}
 			}
-			// Disarm (SpellInfo.cpp:1687-1699): the player-target leg
-			// (GetWeaponForAttack(BASE_ATTACK)) rides
-			// targetPlayerHasMainHandWeapon; the IsUseEquipedWeapon(true)
-			// legs (feral form, UNIT_FLAG_DISARMED) and the creature
-			// virtual-item leg have no Go model (documented on the client
-			// path).
+			// Disarm (SpellInfo.cpp:1687-1699): the player-target legs
+			// (GetWeaponForAttack(BASE_ATTACK) plus
+			// IsUseEquipedWeapon(true), Player.cpp:13657-13661) ride
+			// targetPlayerHasMainHandWeapon and
+			// targetPlayerIsUseEquippedWeapon (feral form,
+			// UNIT_FLAG_DISARMED); the creature virtual-item leg has no
+			// Go model (documented on the client path).
 			if spell.Mechanic == mechanicDisarm && targetGUID != s.playerGUID {
-				if _, isPlayer := s.targetCreatureTypeMask(ctx, targetGUID); isPlayer && !s.targetPlayerHasMainHandWeapon(ctx, targetGUID) {
+				if _, isPlayer := s.targetCreatureTypeMask(ctx, targetGUID); isPlayer && (!s.targetPlayerHasMainHandWeapon(ctx, targetGUID) || !s.targetPlayerIsUseEquippedWeapon(targetGUID, true)) {
 					_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castCount, spellID, spellFailedTargetNoWeapons), true)
 					s.debug("item cast rejected", "account", s.accountName, "spell", spellID, "reason", "disarm target unarmed")
 					return true
