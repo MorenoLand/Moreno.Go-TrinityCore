@@ -2873,7 +2873,7 @@ func (s *Server) serverCreatureReflectReturnStatus(ctx context.Context, motion *
 		return protocol.SpellMissNone
 	}
 	key := creatureAuraKeyForMotion(motion)
-	stats := s.loadCreatureStats(ctx, motion.Entry)
+	stats := s.creatureImmunityStats(ctx, motion)
 	if creatureImmuneToSpell(s, key, spell, stats, s.isTotemGUID(motion.GUID), nil, true, motion.Faction, func(uint32) bool { return true }) {
 		return protocol.SpellMissImmune
 	}
@@ -2961,7 +2961,7 @@ func (s *Server) serverCreatureSpellImmuneVerdict(ctx context.Context, m *creatu
 		return false
 	}
 	key := creatureAuraKeyForMotion(tm)
-	stats := s.loadCreatureStats(ctx, tm.Entry)
+	stats := s.creatureImmunityStats(ctx, tm)
 	if creatureImmuneToSpell(s, key, spell, stats, s.isTotemGUID(targetGUID), nil, true, tm.Faction, func(uint32) bool { return s.creatureFriendlyToTarget(m, targetGUID) }) {
 		return true
 	}
@@ -3479,7 +3479,7 @@ func (s *Server) serverCreatureFullyEffectImmuneVerdict(ctx context.Context, m *
 		return false
 	}
 	key := creatureAuraKeyForMotion(tm)
-	stats := s.loadCreatureStats(ctx, tm.Entry)
+	stats := s.creatureImmunityStats(ctx, tm)
 	anyEffect := false
 	for i := range spell.Effects {
 		if spell.Effects[i].Effect == 0 {

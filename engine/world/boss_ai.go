@@ -11002,7 +11002,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		return
 	}
 	targetKey := creatureAuraKeyForMotion(target)
-	stats := s.loadCreatureStats(ctx, target.Entry)
+	stats := s.creatureImmunityStats(ctx, target)
 	maxCharges := s.calcAuraMaxCharges(spell, targetKey.Map, targetKey.InstanceID, m.GUID)
 	applyResilience := s.creatureCasterCanApplyResilience(m)
 	castMerged := make(map[uint64]struct{})

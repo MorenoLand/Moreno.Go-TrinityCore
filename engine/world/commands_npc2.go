@@ -1608,9 +1608,10 @@ func (s *session) npcInfoFlagLines(mask uint32, table []npcInfoFlagBit) {
 // Chase/Random legs read the C++ default-ctor values (Run/Walk — Go loads
 // only Ground/Swim/Flight); the template Rooted bit has no Go slot, so
 // only the script-rooted latch appends ", Rooted"; compatibility mode
-// reads false (no Go compatibility-mode model); the current respawn
-// delay reads 0 (no remaining-time model for dead creatures — selected
-// motions are live); the spawn id is the GUID counter, exact for DB
+// reads the spawn group flag (spawnGroupCompatModeFor); the current
+// respawn delay reads 0, exact for a live selection (C++ clamps a live
+// creature's zero m_respawnTime up to now in both branches, cs_npc.cpp:502);
+// the spawn id is the GUID counter, exact for DB
 // creatures; a missing template/spawn row leaves its fields at 0.
 func (s *session) handleNPCInfo(ctx context.Context) bool {
 	if !s.commandAllowed(ctx, permissionCommandNPCInfo) {
@@ -1687,7 +1688,7 @@ func (s *session) handleNPCInfo(ctx context.Context) bool {
 			s.sendSysMessage(fmt.Sprintf("Spawn group: %s (id %d, flags 0x%X, active %t)", tmpl.Name, groupID, tmpl.Flags, active))
 		}
 	}
-	s.sendSysMessage("Respawn compatibility mode: false")
+	s.sendSysMessage(fmt.Sprintf("Respawn compatibility mode: %t", s.server.spawnGroupCompatModeFor(ctx, spawnTypeCreature, guidCounter, snap.Map, snap.InstanceID)))
 	s.sendSysMessage(fmt.Sprintf("Level: %d", snap.Level))
 	s.sendSysMessage("Equipment: current 0, original 0")
 	s.sendSysMessage(fmt.Sprintf("Health: create %d, max %d, current %d", createHealth, snap.MaxHealth, snap.Health))

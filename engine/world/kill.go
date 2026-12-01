@@ -715,7 +715,7 @@ func (s *Server) adjustCreatureKillXP(ctx context.Context, target combatTarget, 
 			isDungeon, isBattleground = mapInfo.IsDungeon(), mapInfo.IsBattleground()
 		}
 	}
-	if rank > 0 {
+	if rank != 0 && rank != 4 { // CREATURE_ELITE_NORMAL=0, CREATURE_ELITE_RARE=4: isElite() (Creature.cpp:2344) excludes RARE
 		if isDungeon {
 			multiplier *= 2.75
 		} else {

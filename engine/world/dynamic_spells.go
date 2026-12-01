@@ -557,7 +557,7 @@ func (s *Server) dynobjCreatureTargetImmune(ctx context.Context, spell wotlk.Spe
 	if tm == nil {
 		return false
 	}
-	stats := s.loadCreatureStats(ctx, tm.Entry)
+	stats := s.creatureImmunityStats(ctx, tm)
 	key := creatureAuraKeyForMotion(tm)
 	return creatureImmuneToSpell(s, key, spell, stats, s.isTotemGUID(targetGUID), nil, true, tm.Faction, func(uint32) bool { return friendly })
 }

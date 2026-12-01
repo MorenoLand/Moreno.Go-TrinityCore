@@ -2891,6 +2891,27 @@ func creatureImmuneToSpell(srv *Server, key creatureAuraKey, spell wotlk.Spell, 
 // per-entry loadCreatureStats. Reports false when the GUID is not a live
 // creature (player targets and unresolvable GUIDs use the session-side
 // immunity evals instead).
+// creatureImmunityStats resolves the stats row used by the
+// creature-target immunity folds, with the hunter-pet leg of
+// Creature::LoadTemplateImmunities (Creature.cpp:2293) applied:
+// hunter pets inherit no template immunities, so the template
+// MechanicImmuneMask / SpellSchoolImmuneMask rows read out of the
+// stats cache are zeroed for them at decision time. The
+// cachedTemplate* getters apply the same owner/pet test; the
+// stats-direct folds need it here because they read the masks off
+// the stats row instead of the getters.
+func (srv *Server) creatureImmunityStats(ctx context.Context, motion *creatureMotion) creatureStats {
+	if srv == nil || motion == nil {
+		return creatureStats{}
+	}
+	stats := srv.loadCreatureStats(ctx, motion.Entry)
+	if motion.OwnerGUID != 0 && motion.PetType == petTypeHunter {
+		stats.MechanicImmuneMask = 0
+		stats.SpellSchoolImmuneMask = 0
+	}
+	return stats
+}
+
 func (s *session) creatureTargetImmunityStats(ctx context.Context, targetGUID uint64) (creatureStats, bool) {
 	if s == nil || s.server == nil || s.player == nil {
 		return creatureStats{}, false
@@ -2901,7 +2922,7 @@ func (s *session) creatureTargetImmunityStats(ctx context.Context, targetGUID ui
 	if motion == nil {
 		return creatureStats{}, false
 	}
-	return s.server.loadCreatureStats(ctx, motion.Entry), true
+	return s.server.creatureImmunityStats(ctx, motion), true
 }
 
 // creatureFriendlyToCaster mirrors the IsFriendlyTo(caster) verdict from
