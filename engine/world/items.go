@@ -694,6 +694,34 @@ func (s *session) chooseAutoEquipSlot(ctx context.Context, invType uint8, itemEn
 			return equipSlotOffhand, true
 		}
 		return equipSlotMainhand, true
+	case 17: // 2H Weapon: slot 15, or slot 16 with Titan's Grip
+		var mh2, oh2 int64
+		_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = 15", s.playerGUID).Scan(&mh2)
+		_ = db.QueryRowContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot = 16", s.playerGUID).Scan(&oh2)
+		if mh2 == 0 {
+			return equipSlotMainhand, true
+		}
+		// Player::FindEquipSlot INVTYPE_2HWEAPON arm (Player.cpp:9756-9766):
+		// a polearm or staff already in the mainhand forces the offhand
+		// out (AutoUnequipOffhandIfNeed(true)) and leaves the mainhand
+		// as the only suggested slot, even with Titan's Grip.
+		if mhSub := s.mainHandWeaponSubClass(ctx); mhSub == int64(itemSubClassPolearm) || mhSub == int64(itemSubClassStaff) {
+			s.autoUnequipOffhandIfNeededForced(ctx, true)
+			return equipSlotMainhand, true
+		}
+		// Player::FindEquipSlot INVTYPE_2HWEAPON arm (Player.cpp:9776-9777):
+		// Titan's Grip suggests the offhand slot for a 2h weapon that is
+		// neither a polearm nor a staff; the polearm/staff force-unequip
+		// runs in the equip funnel (unequipOffhandForTwoHandedWeapon).
+		var subClass int64
+		if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+			_ = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(subclass, 0) FROM item_template WHERE entry = ? LIMIT 1`, itemEntry).Scan(&subClass)
+		}
+		if oh2 == 0 && s.playerCanDualWield() && playerHasSpell(s.player, 46917) &&
+			subClass != int64(itemSubClassPolearm) && subClass != int64(itemSubClassStaff) {
+			return equipSlotOffhand, true
+		}
+		return equipSlotMainhand, true
 	case 28: // Relic: slot 17, class-gated by subclass
 		if !s.relicFitsClass(ctx, itemEntry) {
 			return 255, false
@@ -733,6 +761,21 @@ func (s *session) mainHandTwoHandUsed(ctx context.Context) bool {
 		return false
 	}
 	return !playerHasSpell(s.player, 46917)
+}
+
+// mainHandWeaponSubClass reads the equipped mainhand item's template
+// subclass (Player::FindEquipSlot INVTYPE_2HWEAPON arm, Player.cpp:9756-9760:
+// the mainhand weapon's own subclass gates the Titan's Grip offhand
+// suggestion); 0 when no mainhand item is equipped or the row is missing.
+func (s *session) mainHandWeaponSubClass(ctx context.Context) int64 {
+	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return 0
+	}
+	var subClass int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(it.subclass, 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotMainhand).Scan(&subClass); err != nil {
+		return 0
+	}
+	return subClass
 }
 
 // relicFitsClass mirrors the INVTYPE_RELIC arm of Player::FindEquipSlot
