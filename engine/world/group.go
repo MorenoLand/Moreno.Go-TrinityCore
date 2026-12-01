@@ -1514,6 +1514,12 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 	// AddLeaderInvite at invite time and never passes through AddMember, so
 	// only the accepting member fires here.
 	srv.triggerGroupEvent(scripting.GroupEventOnMemberAdd, groupObj, s.playerGUID)
+	// Player::SetGroup (Player.cpp:22873-22885) ends with
+	// UpdateObjectVisibility(false): the link change marks the joiner dirty
+	// for the next visibility drain.
+	if s.player != nil {
+		srv.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
+	}
 	return true
 }
 
@@ -1907,6 +1913,12 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 		for _, guid := range notifyGUIDs {
 			if sess := srv.findSessionByGUID(guid); sess != nil {
 				sess.groupID = 0
+				// Group::Disband (Group.cpp:878) calls SetGroup(nullptr) for
+				// every member: each one gets the visibility-dirty tail
+				// (Player::SetGroup, Player.cpp:22873-22885).
+				if sess.player != nil {
+					srv.updateUnitVisibility(ctx, sess.player.Map, sess.player.InstanceID, sess.playerGUID, sess.player.X, sess.player.Y, false)
+				}
 				// Group::Disband (Group.cpp:908): _homebindIfInstance runs
 				// for every connected member, same as on single removal.
 				srv.homebindIfInstance(sess)
@@ -1976,6 +1988,12 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 		}
 	} else {
 		srv.broadcastGroupList(g)
+	}
+	// Player::SetGroup (Player.cpp:22873-22885) ends with
+	// UpdateObjectVisibility(false): the unlink marks the removed member
+	// dirty for the next visibility drain.
+	if target.player != nil {
+		srv.updateUnitVisibility(ctx, target.player.Map, target.player.InstanceID, target.playerGUID, target.player.X, target.player.Y, false)
 	}
 	return true
 }

@@ -56,14 +56,7 @@ func lookupMaxResultsMsg(maxResults uint32) string {
 // the lookup arms use lookupSelectedPlayerOrSelf for the C++ in-session
 // contract (Chat.cpp:300: no selection resolves to the invoker).
 func (s *session) lookupSelectedPlayer() *session {
-	if s.selection == 0 || s.server == nil {
-		return nil
-	}
-	ts := s.server.playerSessionForGUID(s.selection)
-	if ts == nil || ts.player == nil {
-		return nil
-	}
-	return ts
+	return s.getSelectedPlayer()
 }
 
 // lookupSelectedPlayerOrSelf adapts lookupSelectedPlayer to the C++

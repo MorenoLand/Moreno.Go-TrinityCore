@@ -310,14 +310,31 @@ func (s *session) handleQuestgiverStatusQuery(ctx context.Context, payload []byt
 	return s.write(uint16(protocol.OpcodeSMSG_QUESTGIVER_STATUS), packet.Bytes(), true) == nil
 }
 
+// isQuestRewarded mirrors Player::IsQuestRewarded (Player.cpp:22854):
+// membership in the rewarded set. The set is populated at load by
+// Player::_LoadQuestStatusRewarded (Player.cpp:18789-18818), which inserts
+// a row only when Quest::CanIncreaseRewardedQuestCounters()
+// (QuestDef.cpp:369-373): DF/daily/plain-repeatable rows are dropped at
+// login even though the DB row survives, so the raw row is not enough —
+// the persistence-state predicate is the load filter.
 func (s *session) isQuestRewarded(ctx context.Context, questID uint32) bool {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil {
+		return false
+	}
 	cdb := s.server.CharactersStore.DB
 	if cdb == nil {
 		return false
 	}
 	var count int64
 	_ = cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_rewarded WHERE guid = ? AND quest = ? AND active = 1", s.playerGUID, questID).Scan(&count)
-	return count > 0
+	if count == 0 {
+		return false
+	}
+	state, err := s.loadQuestRewardPersistenceState(ctx, questID)
+	if err != nil {
+		return false
+	}
+	return state.Rewarded
 }
 
 // getQuestRewardStatus mirrors Player::GetQuestRewardStatus

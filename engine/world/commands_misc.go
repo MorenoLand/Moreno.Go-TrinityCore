@@ -750,15 +750,54 @@ func (s *session) handleCmdUnAura(ctx context.Context, args []string) bool {
 	return true
 }
 
+// getSelectedPlayer mirrors Player::GetSelectedPlayer (Player.cpp:22866-22871):
+// the selected GUID resolved through the connected-player map, nil when
+// nothing is selected or the target is not a connected player. The two
+// selection helpers below share this one entry point.
+func (s *session) getSelectedPlayer() *session {
+	if s == nil || s.selection == 0 || s.server == nil {
+		return nil
+	}
+	target := s.server.playerSessionForGUID(s.selection)
+	if target == nil || target.player == nil {
+		return nil
+	}
+	return target
+}
+
+// getSelectedUnit mirrors Player::GetSelectedUnit (Player.cpp:22859-22864):
+// the selected GUID resolved through ObjectAccessor::GetUnit — a player on
+// the caller's map, else a creature/pet/vehicle on the caller's map — nil
+// for an empty, unknown, off-map or gameobject selection. The player leg is
+// map-gated like C++ ObjectAccessor::GetPlayer (ObjectAccessor.cpp:187-195);
+// the creature leg rides findCreatureMotion, the Go creature registry. The
+// npcbot arms do not use it: bots are not creature motions, so they keep
+// resolving the selection by GUID bits (commands_npcbot.go).
+func (s *session) getSelectedUnit() any {
+	if s == nil || s.selection == 0 || s.server == nil || s.player == nil {
+		return nil
+	}
+	switch uint16(s.selection >> 48) {
+	case 0x0000:
+		if ts := s.server.findSessionByGUID(s.selection); ts != nil && ts.player != nil &&
+			ts.player.Map == s.player.Map && ts.player.InstanceID == s.player.InstanceID {
+			return ts.luaPlayer()
+		}
+		return nil
+	case 0xF130, 0xF140, 0xF150:
+		if tm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, s.selection); tm != nil {
+			return s.server.luaMotionCreature(tm)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
 // miscSelectedPlayerSession returns the selected player session, or nil when
 // nothing player-shaped is selected (creature selections have no Go bridge).
 func (s *session) miscSelectedPlayerSession() *session {
-	if s.selection != 0 && s.server != nil {
-		if target := s.server.playerSessionForGUID(s.selection); target != nil && target.player != nil {
-			return target
-		}
-	}
-	return nil
+	return s.getSelectedPlayer()
 }
 
 // miscSelectedUnitPlayer mirrors ChatHandler::getSelectedUnit (Chat.cpp:312):

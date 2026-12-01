@@ -2310,7 +2310,11 @@ func (s *session) processDelayedOperations(ctx context.Context) {
 }
 
 func (s *session) sendSharedQuestDetails(ctx context.Context) error {
-	if s == nil || s.sharingQuestID == 0 {
+	// Player::SendInitialPacketsAfterAddToMap (Player.cpp:23045-23050)
+	// gates the share leg on GetPlayerSharingQuest(), the sender GUID —
+	// not the quest id. The two are set/cleared together, so this only
+	// bites when the sender was cleared with the id still set.
+	if s == nil || s.sharingQuestID == 0 || s.sharingQuestSender == 0 {
 		return nil
 	}
 	quest, err := s.loadQuestDetailData(ctx, s.sharingQuestID)

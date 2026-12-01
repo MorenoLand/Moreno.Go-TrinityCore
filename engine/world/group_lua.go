@@ -111,6 +111,11 @@ func attachGroupMutations(srv *Server, obj *scripting.Object, groupID uint64) {
 		}
 		srv.broadcastGroupList(g)
 		srv.triggerGroupEvent(scripting.GroupEventOnMemberAdd, groupLuaObject(srv, g), playerGUID)
+		// Player::SetGroup tail (Player.cpp:22873-22885): the link change
+		// marks the joiner dirty for the next visibility drain.
+		if sess.player != nil {
+			srv.updateUnitVisibility(ctx, sess.player.Map, sess.player.InstanceID, playerGUID, sess.player.X, sess.player.Y, false)
+		}
 		return []any{true}, nil
 	}
 
