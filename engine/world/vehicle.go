@@ -2916,10 +2916,15 @@ func (s *session) sendVehiclePetSpells(ctx context.Context, vehicleGUID uint64, 
 	// Go has no summon-timer model on vehicle kits, and non-summoned vehicle
 	// bases carry 0 in C++ too.
 	buf.WriteU32(0)
-	// React state (Player.cpp:21190): vehicle->GetReactState(). Creatures
-	// default to REACT_AGGRESSIVE (Creature.cpp:257) and Go has no react-state
-	// model that could change it, so the C++ default is sent.
-	buf.WriteU8(2)      // REACT_AGGRESSIVE
+	// React state (Player.cpp:21190): vehicle->GetReactState(), live from
+	// the base motion when known (SetReactState can move it off the
+	// REACT_AGGRESSIVE default, Creature::InitializeReactState).
+	vehicleMotion := s.findCreatureMotion(vehicleGUID)
+	reactState := uint8(2) // REACT_AGGRESSIVE
+	if vehicleMotion != nil && vehicleMotion.ReactStateKnown {
+		reactState = vehicleMotion.ReactState
+	}
+	buf.WriteU8(reactState)
 	buf.WriteU8(0)      // command state
 	buf.WriteU16(0x800) // disableActions (0x800 for all vehicles)
 
@@ -2940,6 +2945,14 @@ func (s *session) sendVehiclePetSpells(ctx context.Context, vehicleGUID uint64, 
 			if meets, err := s.meetVehicleSpellConditions(ctx, vehicleEntry, spells[i], vehicleGUID); err != nil || !meets {
 				buf.WriteU32(uint32(i+8) << 24)
 				continue
+			}
+			// Player.cpp:21210-21211: a passive vehicle spell is cast
+			// on the vehicle itself, triggered, on every (re)send —
+			// after the condition gate, like the charm path.
+			if vehicleMotion != nil && s.server != nil && s.server.Data != nil {
+				if spell, found, err := s.server.Data.Spell(spells[i]); err == nil && found && spell.Attributes&spellAttributePassive != 0 {
+					s.server.castCreatureSpellTriggered(ctx, vehicleMotion, spells[i], vehicleGUID)
+				}
 			}
 			buf.WriteU32(spells[i] | (uint32(i+8) << 24))
 		} else if i < 8 {
@@ -3866,8 +3879,8 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 				// kit never charms its passenger.
 				if seatInfo.CanControl() && !kit.IsPlayer {
 					s.sendClientControl(vehicleGUID, true)
-					spells := s.server.loadCreatureSpells(context.Background(), kit.CreatureEntry)
-					s.sendVehiclePetSpells(ctx, vehicleGUID, kit.CreatureEntry, spells)
+					indexedSpells := s.server.loadCreatureSpellsIndexed(context.Background(), kit.CreatureEntry)
+					s.sendVehiclePetSpells(ctx, vehicleGUID, kit.CreatureEntry, indexedSpells[:])
 				}
 				if seatInfo.HasFlag(wotlk.VehicleSeatFlagPassengerNotSelectable) {
 					s.player.UnitFlags |= 0x02000000 // UNIT_FLAG_NOT_SELECTABLE
@@ -4756,8 +4769,8 @@ func (s *session) applyControlVehicleSeatChange(ctx context.Context, baseGUID ui
 	// fire only on a creature base — a player kit never charms.
 	if seatInfo != nil && !kit.IsPlayer && seatInfo.CanControl() {
 		s.sendClientControl(kit.VehicleGUID, true)
-		spells := s.server.loadCreatureSpells(ctx, kit.CreatureEntry)
-		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, spells)
+		indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, kit.CreatureEntry)
+		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, indexedSpells[:])
 	} else if oldSeatInfo != nil && !kit.IsPlayer && oldSeatInfo.CanControl() {
 		// Vehicle::RemovePassenger (Vehicle.cpp:517-518) drops the
 		// charm when the old seat could control and the new seat
@@ -4977,8 +4990,8 @@ func (s *session) sendVehicleSeatControlChange(ctx context.Context, kit *Vehicle
 	}
 	if newSeatInfo != nil && newSeatInfo.CanControl() {
 		s.sendClientControl(kit.VehicleGUID, true)
-		spells := s.server.loadCreatureSpells(ctx, kit.CreatureEntry)
-		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, spells)
+		indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, kit.CreatureEntry)
+		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, indexedSpells[:])
 	} else if oldSeatInfo != nil && oldSeatInfo.CanControl() {
 		s.sendClientControl(kit.VehicleGUID, false)
 		s.sendVehiclePetSpells(ctx, 0, 0, nil)

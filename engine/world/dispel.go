@@ -2078,7 +2078,7 @@ func (s *session) reregisterStolenSpellMods(spellID uint32) {
 	if stopped {
 		return
 	}
-	s.dropSpellMods(spellID)
+	s.dropSpellModsForAura(aura)
 	s.addSpellMods(aura)
 }
 

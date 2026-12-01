@@ -5858,6 +5858,19 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 			cs.sendClientControl(lastCharmer, true)
 		}
 	}
+	// Unit::RemoveCharmedBy (Unit.cpp:12008-12009): the player charmer
+	// clears the control bar unless the removed unit is still its first
+	// controlled unit. SetCharm(this, false) already ran above, so
+	// GetFirstControlled (Unit.cpp:6367-6374) is the charmed unit (now
+	// null) falling back to the minion pet — the gate is false exactly
+	// when the removed unit IS the charmer's own pet (possess-pet
+	// uncharm, whose bar PetSpellInitialize re-sends instead, via
+	// unpossessPetTail). A non-player charmer has no session to send to.
+	if lastCharmer != 0 {
+		if cs := s.findSessionByGUID(lastCharmer); cs != nil && cs.player != nil && cs.player.PetGUID != rawGUID {
+			cs.sendRemoveControlBar()
+		}
+	}
 	// SmartAI::OnCharmed (SmartAI.cpp:672-705) uncharm arm, ahead of
 	// the last-charmer engage below: out of evade mode, a repeating
 	// waypoint path restarts (StartPath(_run, path id, true) — the
@@ -17395,6 +17408,36 @@ func (s *Server) loadCreatureSpells(ctx context.Context, entry uint32) []uint32 
 		var sp int64
 		if rows.Scan(&sp) == nil && sp > 0 && s.creatureSpellDBCValid(uint32(sp)) {
 			spells = append(spells, uint32(sp))
+		}
+	}
+	return spells
+}
+
+// loadCreatureSpellsIndexed loads the creature's template spells by their
+// creature_template_spell Index into the fixed MAX_CREATURE_SPELLS (8)
+// slots, preserving gaps and DBC-unknown ids. The bar senders
+// (Player::VehicleSpellInitialize / CharmSpellInitialize /
+// PossessSpellInitialize, Player.cpp:21175-21279) iterate the fixed
+// m_spells[] array positionally — a gap still carries its i+8 type byte
+// (the miss arm) — so the compacting loadCreatureSpells above would shift
+// every later spell one slot left on the bar. DBC-unknown ids stay in
+// place so the miss / ACT_DISABLED arms fire as in C++; only non-positive
+// rows read as empty slots.
+func (s *Server) loadCreatureSpellsIndexed(ctx context.Context, entry uint32) [8]uint32 {
+	var spells [8]uint32
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || entry == 0 {
+		return spells
+	}
+	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT `Index`, Spell FROM creature_template_spell WHERE CreatureID = ? ORDER BY `Index`", entry)
+	if err != nil {
+		return spells
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var idx int64
+		var sp int64
+		if rows.Scan(&idx, &sp) == nil && idx >= 0 && idx < 8 && sp > 0 {
+			spells[idx] = uint32(sp)
 		}
 	}
 	return spells

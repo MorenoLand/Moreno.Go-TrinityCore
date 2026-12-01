@@ -2194,6 +2194,21 @@ func (s *session) petActionBarSlots(ctx context.Context, petID uint32) [10]uint3
 	return slots
 }
 
+// sendRemoveControlBar is Player::SendRemoveControlBar
+// (Player.cpp:21281-21286): the 8-byte zero-GUID SMSG_PET_SPELLS that
+// clears the control bar. It is a bare clear — no family, react state,
+// action bar, or cooldown fields — and the only call site is
+// Unit::RemoveCharmedBy (Unit.cpp:12008-12009), gated on the removed unit
+// not being the charmer's first controlled unit (see uncharmCreature).
+func (s *session) sendRemoveControlBar() {
+	if s == nil || s.conn == nil {
+		return
+	}
+	buf := protocol.NewBuffer(8)
+	buf.WriteU64(0)
+	_ = s.write(uint16(protocol.OpcodeSMSG_PET_SPELLS), buf.Bytes(), true)
+}
+
 func (s *session) sendPetSpells(ctx context.Context, petID uint32, entry uint32, reactState uint8) {
 	if s.player == nil || petID == 0 {
 		buf := protocol.NewBuffer(8)
@@ -5723,14 +5738,14 @@ func (s *session) handleRequestPetInfo(ctx context.Context, payload []byte) bool
 		// PetHandler.cpp:901-905: with no pet, a charmed unit answers
 		// instead — a possessed charm gets PossessSpellInitialize
 		// (Player.cpp:21147), a vehicle-controlling charm gets
-		// VehicleSpellInitialize (Player.cpp:21175). The possessed
-		// check comes first in C++; a charmed-but-not-possessed unit
-		// gets CharmSpellInitialize (Player.cpp:21226), which has no Go
-		// twin yet, so nothing is sent for it here.
+		// VehicleSpellInitialize (Player.cpp:21175), and a
+		// charmed-but-not-possessed unit gets CharmSpellInitialize
+		// (Player.cpp:21226, the charm arm below).
 		if possessedGUID := s.possessedCreatureGUID(); possessedGUID != 0 {
 			var spells []uint32
 			if m := s.findCreatureMotion(possessedGUID); m != nil && s.server != nil {
-				spells = s.server.loadCreatureSpells(ctx, m.Entry)
+				indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, m.Entry)
+				spells = indexedSpells[:]
 			}
 			s.sendPossessPetSpells(possessedGUID, spells)
 			return true
@@ -5741,7 +5756,22 @@ func (s *session) handleRequestPetInfo(ctx context.Context, payload []byte) bool
 		// no charmed unit in C++ either, so nothing is sent for them.
 		if s.player.VehicleGUID != 0 && s.server != nil {
 			if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); kit != nil && !kit.IsPlayer && kit.CharmerGUID() == s.playerGUID {
-				s.sendVehiclePetSpells(ctx, s.player.VehicleGUID, kit.CreatureEntry, s.server.loadCreatureSpells(ctx, kit.CreatureEntry))
+				indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, kit.CreatureEntry)
+				s.sendVehiclePetSpells(ctx, s.player.VehicleGUID, kit.CreatureEntry, indexedSpells[:])
+			}
+		}
+		// PetHandler.cpp:908: a charmed-but-not-possessed unit answers
+		// with CharmSpellInitialize (Player.cpp:21226). A pet target
+		// keeps its stored bar; a wild creature takes the fresh
+		// m_spells charm bar.
+		if charmGUID := s.charmedCreatureGUID(); charmGUID != 0 {
+			if m := s.findCreatureMotion(charmGUID); m != nil && s.server != nil {
+				if motionIsPet(m) {
+					s.sendCharmPetActionBar(ctx, charmGUID, m.PetID, m.ReactState, m.PetCommand)
+				} else {
+					indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, m.Entry)
+					s.sendCharmPetSpells(charmGUID, indexedSpells[:], m.ReactState, m.PetCommand)
+				}
 			}
 		}
 		return true

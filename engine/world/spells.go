@@ -39421,7 +39421,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	}
 	// AuraEffect::ApplySpellMod on re-apply (SpellAuraEffects.cpp:755): the
 	// replaced aura's modifiers leave before the new aura's register.
-	s.dropSpellMods(spellID)
+	s.dropSpellModsForAura(aura)
 	s.addSpellMods(aura)
 	for _, e := range scPurge {
 		s.expireSingleCastEntry(e)
@@ -43952,7 +43952,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// AuraEffect::ApplySpellMod on fresh apply / replace
 		// (SpellAuraEffects.cpp:755): the replaced aura's modifiers leave
 		// before the new aura's register.
-		targetSess.dropSpellMods(spell.ID)
+		targetSess.dropSpellModsForAura(aura)
 		targetSess.addSpellMods(aura)
 		// No-stack purge on apply (Unit::_RemoveNoStackAurasDueToAura,
 		// Unit.cpp:3666): AURA_REMOVE_BY_DEFAULT, not BY_EXPIRE.
@@ -45231,8 +45231,16 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				// A pet target keeps its stored bar (Unit.cpp:11862-11868
 				// skips InitPossessCreateSpells for pets); only a wild
 				// creature takes the fresh m_spells possess bar.
-				if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); motionIsPet(m) {
-					charmerSess.sendPossessPetActionBar(ctx, targetGUID, m.PetID)
+				motion := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID)
+				if motionIsPet(motion) {
+					charmerSess.sendPossessPetActionBar(ctx, targetGUID, motion.PetID)
+				} else if motion != nil {
+					// Player.cpp:21147: the possess bar reads the fixed
+					// m_spells[] slots positionally; the compacting
+					// motion.Spells load would shift slots on a
+					// template gap, so reload by Index here.
+					indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, motion.Entry)
+					charmerSess.sendPossessPetSpells(targetGUID, indexedSpells[:])
 				} else {
 					charmerSess.sendPossessPetSpells(targetGUID, spells)
 				}
@@ -45242,8 +45250,16 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				// (Unit.cpp:11862-11868 skips InitCharmCreateSpells
 				// for pets); only a wild creature takes the fresh
 				// m_spells charm bar.
-				if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); motionIsPet(m) {
-					s.sendCharmPetActionBar(ctx, targetGUID, m.PetID, reactState, commandState)
+				motion := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID)
+				if motionIsPet(motion) {
+					s.sendCharmPetActionBar(ctx, targetGUID, motion.PetID, reactState, commandState)
+				} else if motion != nil {
+					// Player.cpp:21226: the charm bar reads the fixed
+					// m_spells[] slots positionally (MAX_SPELL_CHARM
+					// = 4); reload by Index so a template gap does
+					// not shift the addlist.
+					indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, motion.Entry)
+					s.sendCharmPetSpells(targetGUID, indexedSpells[:], reactState, commandState)
 				} else {
 					s.sendCharmPetSpells(targetGUID, spells, reactState, commandState)
 				}
@@ -50925,7 +50941,6 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 		s.server.uncharmCreature(key, charmerGUID)
 		if charmer := s.server.findSessionByGUID(charmerGUID); charmer != nil && charmer.player != nil && charmer.player.Map == key.Map && charmer.player.InstanceID == key.InstanceID {
 			charmer.sendClientControl(key.GUID, false)
-			charmer.sendVehiclePetSpells(context.Background(), 0, 0, nil)
 		}
 	}
 	if wasPossessPet {
@@ -51449,7 +51464,6 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 		s.uncharmCreature(key, charmerGUID)
 		if charmer := s.findSessionByGUID(charmerGUID); charmer != nil && charmer.player != nil && charmer.player.Map == key.Map && charmer.player.InstanceID == key.InstanceID {
 			charmer.sendClientControl(key.GUID, false)
-			charmer.sendVehiclePetSpells(context.Background(), 0, 0, nil)
 		}
 	}
 	if wasPossessPet {

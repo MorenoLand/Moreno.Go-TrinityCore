@@ -311,6 +311,20 @@ func (s *session) addSpellMods(aura *activeAura) {
 				owner:       aura,
 			}
 		}
+		// Player::m_spellMods is an unordered_set<SpellModifier*>: a
+		// re-apply of the same aura effect is a no-op insert. Guard the
+		// slice append the same way so a double register cannot
+		// double-count the modifier.
+		already := false
+		for _, m := range s.spellMods[mod.op] {
+			if m != nil && m.owner == aura && m.effectIndex == mod.effectIndex {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
 		frames = append(frames, spellModFrames(s.spellMods[mod.op], mod, true)...)
 		s.spellMods[mod.op] = append(s.spellMods[mod.op], mod)
 	}
@@ -320,13 +334,12 @@ func (s *session) addSpellMods(aura *activeAura) {
 	}
 }
 
-// dropSpellMods unregisters every modifier owned by the aura of spellID,
-// mirroring AuraEffect::ApplySpellMod(apply=false) (SpellAuraEffects.cpp:755-760).
-// Each modifier's frames are built against the registry state before that
-// modifier's own removal, matching C++'s send-before-erase order per effect
+// dropSpellModsMatching unregisters every modifier matching pred, building
+// each modifier's frames against the registry state before that modifier's
+// own removal, matching C++'s send-before-erase order per effect
 // (Player.cpp:21408-21412).
-func (s *session) dropSpellMods(spellID uint32) {
-	if s == nil {
+func (s *session) dropSpellModsMatching(pred func(*spellModifier) bool) {
+	if s == nil || pred == nil {
 		return
 	}
 	s.castMu.Lock()
@@ -334,7 +347,7 @@ func (s *session) dropSpellMods(spellID uint32) {
 	for op := 0; op < spellModOpCount; op++ {
 		var remove []*spellModifier
 		for _, m := range s.spellMods[op] {
-			if m != nil && m.owner != nil && m.owner.SpellID == spellID {
+			if pred(m) {
 				remove = append(remove, m)
 			}
 		}
@@ -356,6 +369,33 @@ func (s *session) dropSpellMods(spellID uint32) {
 	for _, f := range frames {
 		_ = s.write(f.opcode, f.payload, true)
 	}
+}
+
+// dropSpellMods unregisters every modifier owned by the aura of spellID,
+// mirroring AuraEffect::ApplySpellMod(apply=false) (SpellAuraEffects.cpp:755-760).
+// Each modifier's frames are built against the registry state before that
+// modifier's own removal, matching C++'s send-before-erase order per effect
+// (Player.cpp:21408-21412).
+func (s *session) dropSpellMods(spellID uint32) {
+	s.dropSpellModsMatching(func(m *spellModifier) bool {
+		return m != nil && m.owner != nil && m.owner.SpellID == spellID
+	})
+}
+
+// dropSpellModsForAura unregisters the modifiers owned by one aura
+// instance, mirroring AuraEffect::ApplySpellMod(apply=false)
+// (SpellAuraEffects.cpp:755-760) per effect: C++ erases by the
+// SpellModifier* of that effect, so a second live aura of the same spell
+// (another caster) keeps its modifiers. Use this wherever the aura is in
+// scope; dropSpellMods(spellID) stays for remove paths where the aura
+// object is already gone.
+func (s *session) dropSpellModsForAura(aura *activeAura) {
+	if s == nil || aura == nil {
+		return
+	}
+	s.dropSpellModsMatching(func(m *spellModifier) bool {
+		return m != nil && m.owner == aura
+	})
 }
 
 // refreshSpellModValues updates registered modifier amounts after an in-place
@@ -384,8 +424,24 @@ func (s *session) refreshSpellModValues(aura *activeAura) {
 // only if the taking cast already registered it) is folded by the caller,
 // which owns the taking context.
 func (s *session) spellModAffectsSpell(modSpellID uint32, mask [3]uint32, op uint8, spell wotlk.Spell) bool {
+	// SpellInfo::IsAffectedBySpellMods (SpellInfo.cpp:1319-1326): a spell
+	// carrying SPELL_ATTR3_NO_DONE_BONUS takes no spell mods. The
+	// applySpellMod* wrappers check this too, but it belongs here so the
+	// predicate is a drop-in twin of Player::IsAffectedBySpellmod
+	// (Player.cpp:21288-21306) for any caller.
+	if spell.AttributesEx3&spellAttr3NoDoneBonus != 0 {
+		return false
+	}
 	if op == spellModDuration {
 		if dur, ok, err := s.server.Data.SpellDuration(spell.DurationIndex, 1); err == nil && ok && dur == -1 {
+			return false
+		}
+		// SpellInfo::GetDuration (SpellInfo.cpp:3077-3082): a spell with
+		// no DurationEntry reads -1 when passive, 0 otherwise — the
+		// SpellDuration store reads 0 for a missing entry either way,
+		// so a passive spell with no duration row still rejects the
+		// SPELLMOD_DURATION mod (Player.cpp:21299).
+		if spell.DurationIndex == 0 && spell.Attributes&spellAttributePassive != 0 {
 			return false
 		}
 	}
