@@ -142,8 +142,12 @@ func (s *session) failQuest(ctx context.Context, questID uint32) {
 	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return
 	}
+	// Player::FailQuest (Player.cpp:15531) returns only when the quest
+	// template is missing; a quest with no quest_template_addon row has
+	// SpecialFlags 0, so the addon read joins the template and ErrNoRows
+	// fires only for a missing template.
 	var specialFlags int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&specialFlags); err != nil {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(qta.SpecialFlags, 0) FROM quest_template qt LEFT JOIN quest_template_addon qta ON qta.ID = qt.ID WHERE qt.ID = ?`, questID).Scan(&specialFlags); err != nil {
 		return
 	}
 	timed := specialFlags&questSpecialFlagsTimed != 0

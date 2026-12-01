@@ -326,8 +326,11 @@ func (s *session) getQuestRewardStatus(ctx context.Context, questID uint32) bool
 			_ = s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, eventEntry.Int64).Scan(&count)
 			return count > 0
 		}
-		// No seasonal relation row: fall through to the normal rewarded
-		// check (Player.cpp:16124-16126).
+		// No seasonal relation row: the quest has no event, so
+		// SatisfyQuestSeasonal is true and GetQuestRewardStatus is false
+		// (Player.cpp:16119-16120) — it never falls through to the raw
+		// rewarded row.
+		return false
 	}
 	return s.isQuestRewarded(ctx, questID)
 }
@@ -597,10 +600,17 @@ func (s *session) canTakeQuest(ctx context.Context, questID uint32) (bool, error
 					chainErr = gerr
 					break
 				}
-				if groupOK {
-					chainOK = true
-					break
+				if !groupOK {
+					// Player::SatisfyQuestDependentPreviousQuests
+					// (Player.cpp:15692): the first rewarded chain head
+					// decides — a partially rewarded negative exclusive
+					// group fails at once instead of letting a later
+					// chain head satisfy the quest.
+					chainRows.Close()
+					return false, nil
 				}
+				chainOK = true
+				break
 			}
 			if cerr = chainRows.Close(); cerr == nil {
 				cerr = chainErr
@@ -827,10 +837,17 @@ func (s *session) canSeeStartQuest(ctx context.Context, questID uint32) bool {
 					chainErr = gerr
 					break
 				}
-				if groupOK {
-					chainOK = true
-					break
+				if !groupOK {
+					// Player::SatisfyQuestDependentPreviousQuests
+					// (Player.cpp:15692): the first rewarded chain head
+					// decides — a partially rewarded negative exclusive
+					// group fails at once instead of letting a later
+					// chain head satisfy the quest.
+					chainRows.Close()
+					return false
 				}
+				chainOK = true
+				break
 			}
 			if cerr = chainRows.Close(); cerr == nil {
 				cerr = chainErr
@@ -1113,16 +1130,14 @@ func (s *session) characterQuestStatus(ctx context.Context, questID uint32) (int
 		}
 	}
 	// Player::GetQuestStatus (Player.cpp:16131-16143): a quest missing from
-	// the active status map but present in the rewarded set reports
-	// QUEST_STATUS_REWARDED, not NONE. The rewarded-row predicate
-	// (quest_reward_grant.go state.Rewarded) already mirrors
-	// Quest::CanIncreaseRewardedQuestCounters, so the repeatable/daily/DF
-	// exclusions from GetQuestRewardStatus hold without a template read.
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		var rewarded int64
-		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(1) FROM character_queststatus_rewarded WHERE guid = ? AND quest = ? AND active = 1", s.playerGUID, questID).Scan(&rewarded); err == nil && rewarded > 0 {
-			return questStatusRewarded, nil
-		}
+	// the active status map reports QUEST_STATUS_REWARDED via
+	// GetQuestRewardStatus, not via the raw rewarded row — repeatable quests
+	// never report rewarded, and a seasonal quest reports rewarded only
+	// while it sits in the current event's cooldown, so a rewarded row from
+	// a past event does not keep the quest rewarded once it is available
+	// again.
+	if s.server != nil && s.server.CharactersStore != nil && s.getQuestRewardStatus(ctx, questID) {
+		return questStatusRewarded, nil
 	}
 	return 0, nil
 }

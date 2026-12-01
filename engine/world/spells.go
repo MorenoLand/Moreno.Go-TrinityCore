@@ -60830,15 +60830,12 @@ func (s *session) sendDurabilityDamageLog(spellID uint32, targetGUID uint64, ite
 	}
 }
 
-// handleEffectQuestFail mirrors Spell::EffectQuestFail (SpellEffects.cpp:5283-5293)
-// via Player::FailQuest (Player.cpp:15529-15571), the SPELL_EFFECT_QUEST_FAIL
-// (147) HIT_TARGET arm, per player hit target: only an INCOMPLETE quest can
-// fail; the status becomes QUEST_STATUS_FAILED (5), the quest-log slot gets
-// timer 1 and QUEST_STATE_FAIL (0x2), and SMSG_QUESTGIVER_QUEST_FAILED
-// (questId + the default EQUIP_ERR_OK reason) goes out. Required and source
-// quest items with BIND_QUEST_ITEM bonding are destroyed (DestroyItemCount
-// 9999). The completed-timed-quest special arm needs the timed-quest model,
-// which Go does not track (documented no-bridge).
+// handleEffectQuestFail mirrors Spell::EffectQuestFail (SpellEffects.cpp:5283-5293),
+// the SPELL_EFFECT_QUEST_FAIL (147) HIT_TARGET arm, per player hit target:
+// it calls Player::FailQuest outright, so the COMPLETE timed quest with
+// COMPLETED_AT_START arm, the SendQuestUpdate + OnQuestStatusChange legs,
+// and the SMSG_QUESTUPDATE_FAILEDTIMER packet for timed quests all run
+// through the session failQuest twin (quest_details.go).
 func (s *session) handleEffectQuestFail(ctx context.Context, eff wotlk.SpellEffect, hitTargets []uint64) {
 	if s == nil || s.server == nil {
 		return
@@ -60855,28 +60852,7 @@ func (s *session) handleEffectQuestFail(ctx context.Context, eff wotlk.SpellEffe
 		if targetSess == nil || targetSess.player == nil {
 			continue
 		}
-		// We can only fail an incomplete quest.
-		status, err := targetSess.characterQuestStatus(ctx, questID)
-		if err != nil || status != questStatusIncomplete {
-			continue
-		}
-		if cdb := targetSess.server.CharactersStore.DB; cdb != nil {
-			_, _ = cdb.ExecContext(ctx, "UPDATE character_queststatus SET status = ? WHERE guid = ? AND quest = ?", questStatusFailed, targetSess.playerGUID, questID)
-		}
-		for slot := 0; slot < playerQuestLogSlots; slot++ {
-			if targetSess.player.QuestLog[slot].QuestID == questID {
-				targetSess.player.QuestLog[slot].Timer = 1
-				targetSess.player.QuestLog[slot].State = questSlotStateFail
-				targetSess.sendPlayerQuestLogUpdate(slot)
-				break
-			}
-		}
-		// Player::SendQuestFailed (Player.cpp:17032-17041).
-		packet := protocol.NewBuffer(8)
-		packet.WriteU32(questID)
-		packet.WriteU32(0)
-		_ = targetSess.write(uint16(protocol.OpcodeSMSG_QUESTGIVER_QUEST_FAILED), packet.Bytes(), true)
-		targetSess.destroyQuestItems(ctx, questID)
+		targetSess.failQuest(ctx, questID)
 	}
 }
 
