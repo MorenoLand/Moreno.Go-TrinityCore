@@ -850,6 +850,15 @@ func (s *session) addQuestToPlayer(ctx context.Context, questID uint32, questGiv
 	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return false
 	}
+	// Player::AddQuest (Player.cpp:15207-15209): a full quest log refuses
+	// the add outright — no status row, no source item, no hooks. The
+	// packet and GM callers gate on CanAddQuest first, but SmartAI's
+	// direct-add arm (SmartScript.cpp:433-463) calls
+	// AddQuestAndCheckCompletion with no gate, so the guard must live
+	// here, not only in the callers.
+	if s.player != nil && !s.satisfyQuestLog(false) {
+		return false
+	}
 	now := uint32(time.Now().Unix())
 	// Player::AddQuest, timed-quest arm (Player.cpp:15248-15266): a
 	// QUEST_SPECIAL_FLAGS_TIMED quest joins the timed set, its in-memory

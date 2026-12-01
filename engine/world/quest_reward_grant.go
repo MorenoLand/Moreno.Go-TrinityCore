@@ -177,10 +177,25 @@ func (s *session) handleQuestgiverChooseReward(ctx context.Context, payload []by
 		_ = s.sendQuestOfferReward(view, giverGUID, true)
 		return true
 	}
+	// Player::CanRewardQuest (Player.cpp:15166-15202), the 3-argument
+	// form (QuestHandler.cpp:304): the chosen reward and every fixed
+	// reward must fit before RewardQuest runs. A failure sends
+	// SendQuestFailed(questId, res) (msg=true, Player.cpp:15177/15194)
+	// and nothing else — the client closes the gossip window on
+	// SMSG_QUESTGIVER_QUEST_FAILED.
+	if res := s.canRewardQuestChoice(ctx, questID, view, reward); res != equipErrOk {
+		_ = s.write(uint16(protocol.OpcodeSMSG_QUESTGIVER_QUEST_FAILED), buildQuestFailed(questID, uint32(res)), true)
+		return true
+	}
 	grants, destroyedGUIDs, err := s.commitQuestReward(ctx, view, reward)
 	if errors.Is(err, errQuestInventoryFull) {
-		// QuestHandler.cpp:308: the inner CanRewardQuest failure sends
-		// nothing; the client closes the gossip window on its own.
+		// The 3-arg check above already ran CanStoreNewItem on every
+		// grant item, so this fires only when the store's own capacity
+		// model disagrees with it (the shared-dest accumulation the
+		// per-item checks cannot see): the reason is still
+		// EQUIP_ERR_INVENTORY_FULL, sent exactly like the 3-arg arm
+		// (Player::SendQuestFailed, Player.cpp:17032-17041).
+		_ = s.write(uint16(protocol.OpcodeSMSG_QUESTGIVER_QUEST_FAILED), buildQuestFailed(questID, uint32(equipErrInventoryFull)), true)
 		return true
 	}
 	if errors.Is(err, errQuestAlreadyRewarded) {
@@ -350,6 +365,43 @@ func (s *session) canRewardQuest(ctx context.Context, questID uint32, msg bool) 
 		return false
 	}
 	return true
+}
+
+// canRewardQuestChoice mirrors Player::CanRewardQuest(Quest const*,
+// uint32, bool) (Player.cpp:15166-15202), the 3-argument form: the chosen
+// reward item must fit first, then every fixed reward item, each through
+// CanStoreNewItem. The choice slot indexes the raw RewardChoiceItemId
+// array — loadQuestDetailData compacts ChoiceItems, so the slot is read
+// from quest_template directly. Returns EQUIP_ERR_OK when the whole
+// grant fits, else the first failing InventoryResult, which the caller
+// sends as SendQuestFailed. The shared-dest accumulation C++ gets from
+// passing one dest vector through both arms is not visible here — the
+// per-item checks run against the same live inventory, and the store's
+// own capacity failure covers the residual case with
+// EQUIP_ERR_INVENTORY_FULL.
+func (s *session) canRewardQuestChoice(ctx context.Context, questID uint32, view questRewardView, reward uint32) uint8 {
+	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return equipErrItemNotFound
+	}
+	if reward < questRewardChoiceLimit {
+		var choiceID, choiceCount int64
+		column := "RewardChoiceItemID" + itoa(int(reward)+1)
+		quantityColumn := "RewardChoiceItemQuantity" + itoa(int(reward)+1)
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE("+column+", 0), COALESCE("+quantityColumn+", 0) FROM quest_template WHERE ID = ?", questID).Scan(&choiceID, &choiceCount); err == nil && choiceID > 0 {
+			if res := s.canStoreNewItem(ctx, s.playerGUID, uint32(choiceID), uint32(choiceCount)); res != equipErrOk {
+				return res
+			}
+		}
+	}
+	for _, item := range view.Detail.RewardItems {
+		if item.ID == 0 {
+			continue
+		}
+		if res := s.canStoreNewItem(ctx, s.playerGUID, item.ID, item.Quantity); res != equipErrOk {
+			return res
+		}
+	}
+	return equipErrOk
 }
 
 // rewardTrackingQuest mirrors the TRACKING arm of Player::CompleteQuest
