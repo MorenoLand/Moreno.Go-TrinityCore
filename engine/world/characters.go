@@ -1431,7 +1431,16 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 					}
 				}
 			}
-			if !ShouldTemporarilyUnsummonSavedPet(state.Health, state.PlayerFlags, state.UnitFlags, state.MountDisplayID, temporarySummon) {
+			if ShouldTemporarilyUnsummonSavedPet(state.Health, state.PlayerFlags, state.UnitFlags, state.MountDisplayID, temporarySummon) {
+				// Pet::LoadPetFromDB (Pet.cpp): the
+				// IsPetNeedBeTemporaryUnsummoned arm records the pet number
+				// so ResummonPetTemporaryUnSummonedIfAny brings it back on
+				// revive/dismount; the temporary-summon arm returns before
+				// it, so a temporary summon records nothing.
+				if !temporarySummon {
+					s.temporaryUnsummonedPetNumber = uint32(petID)
+				}
+			} else {
 				petLevel := uint32(level)
 				if petType == 0 && state.Level > 0 {
 					petLevel = uint32(state.Level)

@@ -103,10 +103,15 @@ func (s *Server) updateTimedQuests(ctx context.Context, diff time.Duration) {
 }
 
 // restoreTimedQuests mirrors the timed-quest arm of Player::_LoadQuestStatus
-// (Player.cpp:18734-18742): an incomplete, unrewarded timed quest rejoins
-// the timed set; its DB timer (absolute expiry epoch, like the quest-log
-// TIME field) stays as loaded, or becomes Timer=1 when already expired so
-// the next world tick fails the quest.
+// (Player.cpp:18734-18742): a timed, unrewarded quest rejoins the timed set
+// whatever its status — C++ AddTimedQuest has no status gate, so a COMPLETE
+// timed quest with COMPLETED_AT_START still fails on timeout via FailQuest.
+// GetQuestRewardStatus is the gate (Player.cpp:16115-16128), not the raw
+// rewarded row: a repeatable quest counts as unrewarded, a seasonal quest as
+// rewarded while its event cooldown holds. The log-slot timer keeps the DB
+// expiry epoch only for such a quest; any other quest loads with timer 0
+// (Player.cpp:18744-18747), and an already-expired DB timer becomes Timer=1
+// so the next world tick fails the quest.
 func (s *session) restoreTimedQuests(ctx context.Context, state *playerState) {
 	if s == nil || state == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return
@@ -115,14 +120,16 @@ func (s *session) restoreTimedQuests(ctx context.Context, state *playerState) {
 	wdb := s.server.WorldStore.DB
 	for slot := 0; slot < playerQuestLogSlots; slot++ {
 		entry := &state.QuestLog[slot]
-		if entry.QuestID == 0 || s.isQuestRewarded(ctx, entry.QuestID) {
+		if entry.QuestID == 0 {
+			continue
+		}
+		if s.getQuestRewardStatus(ctx, entry.QuestID) {
+			entry.Timer = 0
 			continue
 		}
 		var specialFlags int64
 		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", entry.QuestID).Scan(&specialFlags); err != nil || specialFlags&questSpecialFlagsTimed == 0 {
-			continue
-		}
-		if status, _ := s.characterQuestStatus(ctx, entry.QuestID); status != questStatusIncomplete {
+			entry.Timer = 0
 			continue
 		}
 		s.addTimedQuest(entry.QuestID)

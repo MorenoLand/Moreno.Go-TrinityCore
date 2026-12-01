@@ -908,7 +908,7 @@ func (s *session) loadRewardedQuestState(ctx context.Context, state *playerState
 	if s == nil || state == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return
 	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT quest FROM character_queststatus_rewarded WHERE guid = ?", state.GUID)
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT quest FROM character_queststatus_rewarded WHERE guid = ? AND active = 1", state.GUID)
 	if err != nil {
 		return
 	}
@@ -1931,12 +1931,13 @@ func (s *session) loadDailyQuests(ctx context.Context, state *playerState) {
 				continue
 			}
 		}
-		fieldQuest, dungeonFinder := DailyQuestFieldStatus(uint32(flags), uint32(specialFlags))
+		// Player::_LoadDailyQuestStatus (Player.cpp:18825-18876) slots any
+		// non-DF quest row with a template, with no QUEST_FLAGS_DAILY
+		// re-check: the table only ever holds daily quests by construction
+		// (RewardQuest), so the daily flag is not re-validated at load.
+		_, dungeonFinder := DailyQuestFieldStatus(uint32(flags), uint32(specialFlags))
 		if dungeonFinder {
 			state.DungeonFinderQuests[questID] = struct{}{}
-			continue
-		}
-		if !fieldQuest {
 			continue
 		}
 		if index >= playerDailyQuestsCount {
@@ -1960,10 +1961,17 @@ func (s *session) loadPeriodicQuestStatuses(ctx context.Context, state *playerSt
 	state.MonthlyQuests = make(map[uint32]struct{})
 	state.SeasonalQuests = make(map[uint32]map[uint32]struct{})
 	cdb := s.server.CharactersStore.DB
+	wdb := (*sql.DB)(nil)
+	if s.server.WorldStore != nil {
+		wdb = s.server.WorldStore.DB
+	}
+	// Player::_LoadWeeklyQuestStatus (Player.cpp:18878-18901) and
+	// _LoadSeasonalQuestStatus (:18903-18926) skip rows whose quest has no
+	// template; the monthly leg below keeps the old shape for its own strip.
 	if rows, err := cdb.QueryContext(ctx, "SELECT quest FROM character_queststatus_weekly WHERE guid = ?", state.GUID); err == nil {
 		for rows.Next() {
 			var questID uint32
-			if rows.Scan(&questID) == nil && questID != 0 {
+			if rows.Scan(&questID) == nil && questID != 0 && (wdb == nil || characterQuestTemplateExists(ctx, wdb, questID)) {
 				state.WeeklyQuests[questID] = struct{}{}
 			}
 		}
@@ -1982,6 +1990,9 @@ func (s *session) loadPeriodicQuestStatuses(ctx context.Context, state *playerSt
 		for rows.Next() {
 			var questID, eventID uint32
 			if rows.Scan(&questID, &eventID) != nil || questID == 0 {
+				continue
+			}
+			if wdb != nil && !characterQuestTemplateExists(ctx, wdb, questID) {
 				continue
 			}
 			if state.SeasonalQuests[eventID] == nil {
