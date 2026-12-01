@@ -720,6 +720,11 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 			// the live AV world states follow the generic init block.
 			s.server.sendAVInitialWorldStates(s)
 		}
+		// Player::SendInitWorldStates tail (Player.cpp:9551-9552):
+		// the Call to Arms weekend states and the Wintergrasp
+		// battlefield states follow every init block.
+		s.sendBGWeekendWorldStates(ctx)
+		s.sendBattlefieldWorldStates()
 	}
 	if oldZone != s.player.Zone || oldArea != areaID {
 		s.triggerPlayerEvent(ctx, scripting.PlayerEventUpdateZone, s.luaPlayer(), s.player.Zone, areaID)

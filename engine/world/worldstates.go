@@ -1,6 +1,9 @@
 package world
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // loadWorldStates ports World::LoadWorldStates (World.cpp:3498-3519): the
 // server-wide worldstate map is hydrated from the `worldstates` character
@@ -70,6 +73,73 @@ func (s *Server) setWorldState(ctx context.Context, index uint32, value uint64) 
 	} else {
 		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_INS_WORLDSTATE", index, uint32(value))
 	}
+}
+
+// sendBGWeekendWorldStates mirrors Player::SendBGWeekendWorldStates
+// (Player.cpp:9555-9568): every BattlemasterList.dbc row carrying a
+// HolidayWorldState (field 29, DBCStructure.h:304) gets an
+// SMSG_UPDATE_WORLD_STATE of 1 while its battleground's Call to Arms
+// weekend holiday is active, 0 otherwise. The weekend test is the
+// existing isBGWeekend (BattlegroundMgr::IsBGWeekend,
+// BattlegroundMgr.cpp:963-965); rows are walked by record index and the
+// battleground type read from field 0, which covers every loaded row
+// exactly like the C++ 1..GetNumRows() LookupEntry walk (DBCStore.h:93:
+// GetNumRows is the max-ID+1 index-table size).
+func (s *session) sendBGWeekendWorldStates(ctx context.Context) {
+	if s == nil || s.server == nil || s.server.Data == nil {
+		return
+	}
+	file, err := s.server.Data.File("BattlemasterList")
+	if err != nil {
+		return
+	}
+	for idx := 0; idx < file.Records(); idx++ {
+		rec, err := file.Record(idx)
+		if err != nil {
+			continue
+		}
+		worldState, err := rec.Uint32(29)
+		if err != nil || worldState == 0 {
+			continue
+		}
+		bgTypeID, err := rec.Uint32(0)
+		if err != nil {
+			continue
+		}
+		var value uint32
+		if s.server.isBGWeekend(ctx, bgTypeID) {
+			value = 1
+		}
+		s.sendWorldState(worldState, value)
+	}
+}
+
+// sendBattlefieldWorldStates mirrors Player::SendBattlefieldWorldStates
+// (Player.cpp:9570-9582): on every init-world-states send, every player
+// — not just players standing in Wintergrasp — gets the Wintergrasp
+// active state (3801: 0 in wartime, 1 in peacetime) and the
+// time-to-next-battle clock (4354: GameTime plus the peacetime timer in
+// seconds, GameTime alone in wartime). The Wintergrasp enable gate is
+// the battlefield's Enabled flag (Battlefield::m_IsEnabled,
+// Battlefield.cpp:42); the WG live sender covers the same two states
+// for players inside the zone, with identical values.
+func (s *session) sendBattlefieldWorldStates() {
+	if s == nil || s.server == nil {
+		return
+	}
+	wg := s.server.getOrCreateWGState()
+	if wg == nil || !wg.Enabled {
+		return
+	}
+	var active uint32 = 1
+	var timer uint32
+	if wg.IsActive {
+		active = 0
+	} else {
+		timer = uint32(wg.Timer.Seconds())
+	}
+	s.sendWorldState(WGWorldStateActive, active)
+	s.sendWorldState(WGWorldStateClock2, uint32(time.Now().Unix())+timer)
 }
 
 func initialZoneWorldStates(zone uint32) [][2]int32 {

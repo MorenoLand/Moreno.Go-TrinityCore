@@ -1322,6 +1322,18 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 		// controls those nodes.
 		s.server.applyICNodeAuras(s)
 	}
+	if state.Map == AVMapID {
+		// BattlegroundAV::FillInitialWorldStates (BattlegroundAV.cpp:1033):
+		// the live AV world states follow the generic init block — the
+		// zone-change path sends them, the login path did not, so a
+		// player logging in inside Alterac Valley never saw them.
+		s.server.sendAVInitialWorldStates(s)
+	}
+	// Player::SendInitWorldStates tail (Player.cpp:9551-9552): the Call
+	// to Arms weekend states and the Wintergrasp battlefield states
+	// follow every init block.
+	s.sendBGWeekendWorldStates(ctx)
+	s.sendBattlefieldWorldStates()
 	s.lastStreamX, s.lastStreamY, s.lastStreamZ = state.X, state.Y, state.Z
 	s.resetTimeSync()
 	if err := s.write(uint16(protocol.OpcodeSMSG_TIME_SYNC_REQ), buildTimeSyncRequest(0), true); err != nil {
