@@ -46,6 +46,12 @@ type equippedItemStats struct {
 	InventoryType  uint32
 	RandomSuffix   uint32
 	SocketColors   [3]uint32
+	// ScalingStatDistribution/Value (ItemTemplate): when set, the stats,
+	// armor, spell power and weapon damage come from ScalingStatValues at
+	// min(level, Maxlevel) instead of the template rows
+	// (Player::_ApplyItemBonuses, Player.cpp:7506-7533).
+	ScalingStatDistribution uint32
+	ScalingStatValue        uint32
 }
 
 const (
@@ -195,6 +201,27 @@ func (s *session) applyPlayerItemStat(state *playerState, itemMod uint32, value 
 	}
 }
 
+// scalingStatsFor mirrors Player::GetScalingStatDistributionFor and
+// Player::GetScalingStatValuesFor (Player.cpp:7484-7504): the distribution
+// row for the template, then the values row at min(level, Maxlevel). A
+// zero distribution/value, a missing row, or an unloadable DBC file reads
+// as no scaling data and the caller falls back to the template rows, like
+// the C++ null legs.
+func (s *session) scalingStatsFor(level uint32, item equippedItemStats) (wotlk.ScalingStatDistributionEntry, wotlk.ScalingStatValuesEntry, bool) {
+	if s == nil || s.server == nil || s.server.Data == nil || item.ScalingStatDistribution == 0 || item.ScalingStatValue == 0 {
+		return wotlk.ScalingStatDistributionEntry{}, wotlk.ScalingStatValuesEntry{}, false
+	}
+	ssd, found, err := s.server.Data.ScalingStatDistribution(item.ScalingStatDistribution)
+	if err != nil || !found {
+		return wotlk.ScalingStatDistributionEntry{}, wotlk.ScalingStatValuesEntry{}, false
+	}
+	ssv, found, err := s.server.Data.ScalingStatValues(min(level, ssd.Maxlevel))
+	if err != nil || !found {
+		return wotlk.ScalingStatDistributionEntry{}, wotlk.ScalingStatValuesEntry{}, false
+	}
+	return ssd, ssv, true
+}
+
 func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState) ([]equippedItemStats, error) {
 	if s == nil || s.server == nil || state == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return nil, nil
@@ -212,7 +239,7 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 		holy_res, fire_res, nature_res, frost_res, shadow_res, arcane_res,
 		stat_type1, stat_value1, stat_type2, stat_value2, stat_type3, stat_value3, stat_type4, stat_value4,
 		stat_type5, stat_value5, stat_type6, stat_value6, stat_type7, stat_value7, stat_type8, stat_value8,
-		stat_type9, stat_value9, stat_type10, stat_value10, MaxDurability, ItemLevel, Quality, InventoryType, RandomSuffix, SocketColor_1, SocketColor_2, SocketColor_3 FROM item_template WHERE entry = ?`)
+		stat_type9, stat_value9, stat_type10, stat_value10, MaxDurability, ItemLevel, Quality, InventoryType, RandomSuffix, SocketColor_1, SocketColor_2, SocketColor_3, ScalingStatDistribution, ScalingStatValue FROM item_template WHERE entry = ?`)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +258,7 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 			&item.Resists[0], &item.Resists[1], &item.Resists[2], &item.Resists[3], &item.Resists[4], &item.Resists[5],
 			&item.StatTypes[0], &item.StatValues[0], &item.StatTypes[1], &item.StatValues[1], &item.StatTypes[2], &item.StatValues[2], &item.StatTypes[3], &item.StatValues[3],
 			&item.StatTypes[4], &item.StatValues[4], &item.StatTypes[5], &item.StatValues[5], &item.StatTypes[6], &item.StatValues[6], &item.StatTypes[7], &item.StatValues[7],
-			&item.StatTypes[8], &item.StatValues[8], &item.StatTypes[9], &item.StatValues[9], &item.MaxDurability, &item.ItemLevel, &item.Quality, &item.InventoryType, &item.RandomSuffix, &item.SocketColors[0], &item.SocketColors[1], &item.SocketColors[2])
+			&item.StatTypes[8], &item.StatValues[8], &item.StatTypes[9], &item.StatValues[9], &item.MaxDurability, &item.ItemLevel, &item.Quality, &item.InventoryType, &item.RandomSuffix, &item.SocketColors[0], &item.SocketColors[1], &item.SocketColors[2], &item.ScalingStatDistribution, &item.ScalingStatValue)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}

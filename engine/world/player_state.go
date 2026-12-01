@@ -2465,6 +2465,21 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		slot, armor, block, delay := item.Slot, item.Armor, item.Block, item.Delay
 		minDmg, maxDmg := item.MinDamage, item.MaxDamage
 		st, sv := item.StatTypes, item.StatValues
+		// Player::_ApplyItemBonuses scaling leg (Player.cpp:7517-7533,
+		// 7702-7720): a ScalingStatDistribution item takes its stats,
+		// armor and first-row weapon damage from ScalingStatValues at
+		// min(level, Maxlevel) instead of the template rows.
+		ssd, ssv, scaled := s.scalingStatsFor(uint32(state.Level), item)
+		if scaled {
+			if scaledArmor := ssv.ArmorMod(item.ScalingStatValue); scaledArmor != 0 {
+				armor = int64(scaledArmor)
+			}
+			if dpsMod := ssv.DPSMod(item.ScalingStatValue); dpsMod != 0 {
+				average := float64(dpsMod) * float64(delay) / 1000.0
+				minDmg = 0.7 * average
+				maxDmg = 1.3 * average
+			}
+		}
 		if armor > 0 {
 			state.Armor += uint32(armor)
 		}
@@ -2516,8 +2531,12 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				if !item.broken() {
 					state.MinSecondDamage = float32(item.ExtraMinDamage[0])
 					state.MaxSecondDamage = float32(item.ExtraMaxDamage[0])
+					// Player::GetMeleeDamageSchoolMask (Player.cpp:7832-7838)
+					// reads the weapon through GetWeaponForAttack(useable=true),
+					// which returns nil for broken items — a broken weapon's
+					// second row reports NORMAL, not its template school.
+					state.SecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
 				}
-				state.SecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
 				// Player::SetRegularAttackTime (Player.cpp:5721-5733): a
 				// broken weapon's Delay never reaches SetAttackTime
 				// (GetWeaponForAttack(type, true) returns nil for broken
@@ -2544,8 +2563,11 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 				if !item.broken() {
 					state.MinOffhandSecondDamage = float32(item.ExtraMinDamage[0])
 					state.MaxOffhandSecondDamage = float32(item.ExtraMaxDamage[0])
+					// Player::GetMeleeDamageSchoolMask (Player.cpp:7832-7838):
+					// GetWeaponForAttack(useable=true) returns nil for broken
+					// items, so a broken off-hand's second row reports NORMAL.
+					state.OffhandSecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
 				}
-				state.OffhandSecondDamageSchool = uint32(1) << item.ExtraDamageType[0]
 				if delay > 0 && !item.broken() {
 					state.OffhandAttackTime = uint32(delay)
 				}
@@ -2573,7 +2595,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		// Player::_ApplyItemBonuses druid leg (Player.cpp:7757-7770) via
 		// Player::ApplyFeralAPBonus (StatSystem.cpp:331-335): feral AP
 		// bonus from weapon DPS. dpsMod comes from ScalingStatValues
-		// (heirloom scaling — no Go model, documented no-bridge).
+		// (ItemTemplate::getFeralBonus(dpsMod), ItemTemplate.cpp:68-78).
 		if state.Class == 11 && item.Class == itemClassWeapon && item.SubClass < 32 &&
 			(uint32(1)<<item.SubClass)&0x02A5F3 != 0 && item.Delay > 0 {
 			// ItemTemplate::getDPS (ItemTemplate.cpp:57-66) sums only
@@ -2583,13 +2605,30 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 			// is Damage[1] (dmg_min2); rows 3..5 are dead in C++.
 			dps := item.MinDamage + item.MaxDamage + item.ExtraMinDamage[0] + item.ExtraMaxDamage[0]
 			dps = dps * 500.0 / float64(item.Delay)
+			if scaled {
+				dps += float64(ssv.DPSMod(item.ScalingStatValue))
+			}
 			if bonus := int32(dps*14.0) - 767; bonus > 0 {
 				state.BaseFeralAP += uint32(bonus)
 			}
 		}
 		// Stats
-		for k := 0; k < 10; k++ {
-			s.applyPlayerItemStat(state, uint32(st[k]), sv[k])
+		if scaled {
+			for k := 0; k < 10; k++ {
+				if ssd.StatID[k] < 0 {
+					continue
+				}
+				val := int64(ssv.SSDMultiplier(item.ScalingStatValue)) * int64(ssd.Bonus[k]) / 10000
+				s.applyPlayerItemStat(state, uint32(ssd.StatID[k]), val)
+			}
+			// Player.cpp:7702-7704: spell power from ScalingStatValue.
+			if spellBonus := ssv.SpellBonus(item.ScalingStatValue); spellBonus != 0 {
+				s.applyPlayerItemStat(state, itemModSpellPower, int64(spellBonus))
+			}
+		} else {
+			for k := 0; k < 10; k++ {
+				s.applyPlayerItemStat(state, uint32(st[k]), sv[k])
+			}
 		}
 		if err := s.applyPlayerItemStatEnchants(state, item); err != nil {
 			return err

@@ -2655,10 +2655,13 @@ func (s *session) applyItemObtainSpells(ctx context.Context, itemEntry uint32, c
 		if slots[i].Trigger != uint32(itemSpellTriggerOnNoDelayUse) {
 			continue
 		}
-		spellID := uint32(slots[i].ID)
-		if spellID == 0 {
+		// Player.cpp:7871-7872: spellId <= 0 skips, so a negative template
+		// id never reaches the cast; the uint32 conversion below would
+		// wrap it into a bogus spell id.
+		if slots[i].ID <= 0 {
 			continue
 		}
+		spellID := uint32(slots[i].ID)
 		if apply {
 			if !s.hasAura(spellID) {
 				s.castSpellDirectWithItem(ctx, spellID, s.playerGUID, castItemGUID)
@@ -2670,9 +2673,10 @@ func (s *session) applyItemObtainSpells(ctx context.Context, itemEntry uint32, c
 }
 
 // castAllObtainSpells mirrors Player::CastAllObtainSpells (Player.cpp:7840-7856):
-// at login every item in the equipment slots, bag slots, backpack and equipped
-// bags fires its obtain spells (Player.cpp:4732). Bank slots (39-73) and bank
-// bag contents never do.
+// the first loop is the backpack only (INVENTORY_SLOT_ITEM_START=23 to
+// ITEM_END=39) and the second the contents of the equipped bags (19-22);
+// equipment slots 0-18 and the bag items themselves are never recast, and
+// bank slots (39-73) and bank bag contents never do either.
 func (s *session) castAllObtainSpells(ctx context.Context) {
 	if s == nil || s.player == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return
@@ -2682,9 +2686,9 @@ func (s *session) castAllObtainSpells(ctx context.Context) {
 		LEFT JOIN item_instance AS ii ON ii.guid = ci.item
 		LEFT JOIN character_inventory AS cb ON cb.guid = ci.guid AND cb.item = ci.bag
 		WHERE ci.guid = ? AND (
-			(ci.bag = 0 AND ci.slot >= 0 AND ci.slot < 39)
+			(ci.bag = 0 AND ci.slot >= ? AND ci.slot < ?)
 			OR (ci.bag != 0 AND cb.bag = 0 AND cb.slot >= 19 AND cb.slot < 23)
-		)`, s.playerGUID)
+		)`, s.playerGUID, invSlotItemStart, invSlotItemEnd)
 	if err != nil {
 		return
 	}

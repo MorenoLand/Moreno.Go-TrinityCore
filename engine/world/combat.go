@@ -912,6 +912,12 @@ func applyShieldBlockValue(blockValue uint32, critChance int32, damage uint32) (
 // irand(leveldif*10-10, leveldif*10) percent with leveldif capped at 3 —
 // ~25% average vs +3-level targets, not a flat 25%.
 func glancingReducedDamage(damage uint32, attackerLevel, victimLevel uint8) uint32 {
+	// Unit.cpp:1390-1394 multiplies the component — a 0 component stays 0,
+	// so the <1 clamp below must not resurrect one (an immune primary
+	// component, or an empty second row, would otherwise deal 1).
+	if damage == 0 {
+		return 0
+	}
 	leveldif := int32(victimLevel) - int32(attackerLevel)
 	if leveldif > 3 {
 		leveldif = 3
@@ -1086,7 +1092,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		done := (float64(damage)+float64(s.meleeDamageDoneFlat(ctx, attType))+s.meleeEnchantDamageFlat(ctx, attType))*pct +
 			float64(s.swingDoneFlatBonus(ctx, false, false, target.GUID, target))
 		damage = uint32(done * s.meleeDamageDoneVersusMod(ctx, target.GUID))
-		damage, _ = s.meleeWeaponDamageTaken(ctx, damage, spellSchoolMaskNormal, target.GUID, target, false, true)
+		damage, _ = s.meleeWeaponDamageTaken(ctx, damage, spellSchoolMaskNormal, spellSchoolMaskNormal, target.GUID, target, false, true)
 	}
 
 	// Apply target armor damage reduction
@@ -1122,7 +1128,10 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		done2 := (raw2+float64(s.meleeDamageDoneFlatForSchool(ctx, attType, secondSchool)))*s.meleeDamageDonePctModForSchool(ctx, attType, secondSchool) +
 			float64(s.swingDoneFlatBonus(ctx, false, false, target.GUID, target))
 		damage2 = uint32(done2 * s.meleeDamageDoneVersusMod(ctx, target.GUID))
-		damage2, _ = s.meleeWeaponDamageTaken(ctx, damage2, secondSchool, target.GUID, target, false, true)
+		// The 86/87 taken arms filter by the attacker's PRIMARY melee school
+		// (Unit.cpp:8162/8176), NORMAL here — only the 269 clawback reads the
+		// component school, so secondSchool stays the first mask.
+		damage2, _ = s.meleeWeaponDamageTaken(ctx, damage2, secondSchool, spellSchoolMaskNormal, target.GUID, target, false, true)
 		if secondSchool&spellSchoolMaskNormal != 0 && armor > 0 {
 			damage2 = calcArmorReducedDamage(armor, s.player.Level, target.Level, damage2, s.getArmorPenPct(ctx, attType))
 		}
@@ -1328,18 +1337,22 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	}
 	if isPlayerVictim && s.server != nil {
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
-			if vicSess.isImmuneToDamage(1) {
+			// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): IS_IMMUNE
+			// needs immunity to BOTH component schools (immunedMask ==
+			// (1<<0)|(1<<1)) — physical-only immunity with an elemental
+			// second row still lets that component through.
+			if vicSess.isImmuneToDamage(1) && vicSess.isImmuneToDamage(secondSchool) {
 				outcome = protocol.MeleeHitImmune
 				hitInfo = protocol.HitInfoMiss
 				targetState = protocol.VictimStateIsImmune
 			}
 		}
 	} else if !isPlayerVictim && s.server != nil {
-		// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): the physical
-		// immune check runs on any victim ahead of the outcome roll, so a
-		// pet/creature victim with NORMAL-school damage immunity reports
-		// IS_IMMUNE, ahead of the evade leg below.
-		if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), 1) {
+		// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): the immune check
+		// runs on any victim ahead of the outcome roll — IS_IMMUNE needs
+		// immunity to both component schools (see above), ahead of the
+		// evade leg below.
+		if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), 1) && creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), secondSchool) {
 			outcome = protocol.MeleeHitImmune
 			hitInfo = protocol.HitInfoMiss
 			targetState = protocol.VictimStateIsImmune
@@ -1359,6 +1372,17 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			}
 		} else if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), secondSchool) {
 			damage2 = 0
+		}
+	}
+	// The mirror arm: a victim immune to the primary (NORMAL) school alone
+	// zeroes the primary component only — the second component still lands.
+	if damage > 0 && s.server != nil {
+		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
+			if vicSess.isImmuneToDamage(1) {
+				damage = 0
+			}
+		} else if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), 1) {
+			damage = 0
 		}
 	}
 	if attType == protocol.OffAttack {
@@ -2393,7 +2417,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		s.meleeDamageDonePctMod(ctx, protocol.RangedAttack) +
 		float64(s.swingDoneFlatBonus(ctx, true, false, target.GUID, target))
 	damage := uint32(done * s.meleeDamageDoneVersusMod(ctx, target.GUID))
-	damage, _ = s.meleeWeaponDamageTaken(ctx, damage, spellSchoolMaskNormal, target.GUID, target, true, true)
+	damage, _ = s.meleeWeaponDamageTaken(ctx, damage, spellSchoolMaskNormal, spellSchoolMaskNormal, target.GUID, target, true, true)
 	// Unit::CalculateMeleeDamage with RANGED_ATTACK (Unit.cpp:1216-1262):
 	// the armor reduction runs in the pre-roll damage loop — Done, Taken,
 	// armor, then the outcome roll and the crit doubling (Unit.cpp:1302-1319).

@@ -1046,9 +1046,10 @@ func (s *session) equipVendorItem(ctx context.Context, itemEntry uint32, equipSl
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", newGUID)
 		return 0, false
 	}
-	// Player::EquipNewItem: obtain spells, the duration time-update,
-	// RECEIVE_EPIC_ITEM criteria and the quest check.
-	s.applyItemObtainSpells(ctx, itemEntry, newGUID, true)
+	// Player::EquipNewItem (Player.cpp:12299-12310): the duration
+	// time-update, RECEIVE_EPIC_ITEM criteria and the quest check.
+	// EquipItem never fires obtain spells — no ApplyItemObtainSpells
+	// call anywhere in EquipNewItem/EquipItem, unlike StoreNewItem.
 	if newItemDuration > 0 {
 		_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_TIME_UPDATE), protocol.BuildItemTimeUpdate(newGUID|(uint64(0x4000)<<48), uint32(newItemDuration)), true)
 	}

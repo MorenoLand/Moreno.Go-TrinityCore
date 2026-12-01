@@ -24729,24 +24729,28 @@ func spellHasWeaponDamageEffect(spell wotlk.Spell) bool {
 
 // meleeWeaponDamageTaken mirrors the MeleeDamageBonusTaken-only arms of
 // Unit::MeleeDamageBonusTaken (Unit.cpp:8154-8271): the flat MOD_DAMAGE_TAKEN
-// (misc mask = attacker melee school; the spell school is used here — weapon
-// spells are physical, so the masks coincide) plus MOD_MELEE_DAMAGE_TAKEN
-// (125) / MOD_RANGED_DAMAGE_TAKEN (113), with the negative-flat clamp, then
-// the MOD_MELEE_DAMAGE_TAKEN_PCT (126) / MOD_RANGED_DAMAGE_TAKEN_PCT (114)
-// product. When applyPercentTaken is true (white swings), the
-// MOD_DAMAGE_PERCENT_TAKEN (87) arm (Unit.cpp:8178), the Cheat Death dummy
-// arm (Unit.cpp:8217-8230) and the Sanctified Wrath
-// MOD_IGNORE_TARGET_RESIST (269) clawback (Unit.cpp:8244-8258) ride here;
-// weapon-damage spells pass false because those arms keep riding
-// spellDamageBonusTaken, which this runs ahead of so the flat lands before
-// every percent multiplier, matching the C++ order.
-func (s *session) meleeWeaponDamageTaken(ctx context.Context, damage uint32, schoolMask uint32, targetGUID uint64, target combatTarget, ranged, applyPercentTaken bool) (uint32, float64) {
+// (86) plus MOD_MELEE_DAMAGE_TAKEN (125) / MOD_RANGED_DAMAGE_TAKEN (113),
+// with the negative-flat clamp, then the MOD_MELEE_DAMAGE_TAKEN_PCT (126) /
+// MOD_RANGED_DAMAGE_TAKEN_PCT (114) product. The 86/87 arms filter by the
+// ATTACKER's melee school (Unit.cpp:8162/8176: attacker->
+// GetMeleeDamageSchoolMask() with default args — the primary weapon school,
+// NORMAL for players), passed as takenSchoolMask, while the Sanctified Wrath
+// MOD_IGNORE_TARGET_RESIST (269) clawback reads the component/spell school
+// (Unit.cpp:8244-8258: damageSchoolMask), passed as schoolMask — the two
+// masks coincide on the primary component but differ on the second weapon
+// row and on weapon-damage spells, so they must not share one parameter.
+// When applyPercentTaken is true (white swings), the MOD_DAMAGE_PERCENT_TAKEN
+// (87) arm (Unit.cpp:8178), the Cheat Death dummy arm (Unit.cpp:8217-8230)
+// and the 269 clawback ride here; weapon-damage spells pass false because
+// those arms keep riding spellDamageBonusTaken, which this runs ahead of so
+// the flat lands before every percent multiplier, matching the C++ order.
+func (s *session) meleeWeaponDamageTaken(ctx context.Context, damage uint32, schoolMask uint32, takenSchoolMask uint32, targetGUID uint64, target combatTarget, ranged, applyPercentTaken bool) (uint32, float64) {
 	if s == nil || s.server == nil || damage == 0 {
 		return damage, 1.0
 	}
 	// Unit.cpp:8247: the clawback reads the attacker's own 269 auras.
 	ignoreResist := s.auraTypeModifiersByMiscMask(spellAuraModIgnoreTargetResist, schoolMask)
-	return s.server.applyMeleeDamageTaken(damage, schoolMask, ignoreResist, targetGUID, target, ranged, applyPercentTaken)
+	return s.server.applyMeleeDamageTaken(damage, takenSchoolMask, ignoreResist, targetGUID, target, ranged, applyPercentTaken)
 }
 
 // applyMeleeDamageTaken is the server-level core of meleeWeaponDamageTaken,
@@ -25970,7 +25974,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 					// SpellDamageBonusTaken pct arms, matching the C++ order.
 					meleePctMod := 1.0
 					if spellHasWeaponDamageEffect(spell) {
-						damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), targetGUID, target, isRangedWeaponSpell(spell), false)
+						damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), spellSchoolMaskNormal, targetGUID, target, isRangedWeaponSpell(spell), false)
 					}
 					damage = spellDamageBonusTaken(damage, spell, uint32(schoolMask), playerSess, s, meleePctMod)
 				}
@@ -26088,7 +26092,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			// creatureSpellDamageBonusTaken pct arms, matching the C++ order.
 			meleePctMod := 1.0
 			if spellHasWeaponDamageEffect(spell) && damage > 0 {
-				damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), targetGUID, target, isRangedWeaponSpell(spell), false)
+				damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), spellSchoolMaskNormal, targetGUID, target, isRangedWeaponSpell(spell), false)
 			}
 			damage = creatureSpellDamageBonusTaken(s.server, damage, spell, uint32(schoolMask), creatureAuraKeyForTarget(target), s, meleePctMod)
 		}

@@ -2773,6 +2773,194 @@ func (s *Store) ScalingStatDistributionMaxLevel(id uint32) (uint32, bool, error)
 	return maxLevel, true, nil
 }
 
+// ScalingStatDistributionEntry mirrors ScalingStatDistributionEntry
+// (DBCStructure.h:1216-1223): StatID[10] at columns 1-10, Bonus[10] at
+// 11-20, Maxlevel at 21.
+type ScalingStatDistributionEntry struct {
+	ID       uint32
+	StatID   [10]int32
+	Bonus    [10]uint32
+	Maxlevel uint32
+}
+
+func (s *Store) ScalingStatDistribution(id uint32) (ScalingStatDistributionEntry, bool, error) {
+	file, err := s.File("ScalingStatDistribution")
+	if err != nil {
+		return ScalingStatDistributionEntry{}, false, err
+	}
+	record, ok := file.Find(id)
+	if !ok {
+		return ScalingStatDistributionEntry{}, false, nil
+	}
+	entry := ScalingStatDistributionEntry{ID: id}
+	for index := range entry.StatID {
+		if entry.StatID[index], err = record.Int32(1 + index); err != nil {
+			return ScalingStatDistributionEntry{}, false, err
+		}
+		if entry.Bonus[index], err = record.Uint32(11 + index); err != nil {
+			return ScalingStatDistributionEntry{}, false, err
+		}
+	}
+	if entry.Maxlevel, err = record.Uint32(21); err != nil {
+		return ScalingStatDistributionEntry{}, false, err
+	}
+	return entry, true, nil
+}
+
+// ScalingStatValuesEntry mirrors ScalingStatValuesEntry
+// (DBCStructure.h:1225-1307): Charlevel at 1, budgets at 2-5 and 17-18,
+// armor at 6-9 and 19-23, DPS at 10-15, SpellPower at 16.
+type ScalingStatValuesEntry struct {
+	ID                   uint32
+	Charlevel            uint32
+	ShoulderBudget       uint32
+	TrinketBudget        uint32
+	WeaponBudget1H       uint32
+	RangedBudget         uint32
+	ClothShoulderArmor   uint32
+	LeatherShoulderArmor uint32
+	MailShoulderArmor    uint32
+	PlateShoulderArmor   uint32
+	WeaponDPS1H          uint32
+	WeaponDPS2H          uint32
+	SpellcasterDPS1H     uint32
+	SpellcasterDPS2H     uint32
+	RangedDPS            uint32
+	WandDPS              uint32
+	SpellPower           uint32
+	PrimaryBudget        uint32
+	TertiaryBudget       uint32
+	ClothCloakArmor      uint32
+	ClothChestArmor      uint32
+	LeatherChestArmor    uint32
+	MailChestArmor       uint32
+	PlateChestArmor      uint32
+}
+
+func (s *Store) ScalingStatValues(level uint32) (ScalingStatValuesEntry, bool, error) {
+	file, err := s.File("ScalingStatValues")
+	if err != nil {
+		return ScalingStatValuesEntry{}, false, err
+	}
+	record, ok := file.Find(level)
+	if !ok {
+		return ScalingStatValuesEntry{}, false, nil
+	}
+	entry := ScalingStatValuesEntry{ID: level}
+	fields := []*uint32{
+		&entry.Charlevel, &entry.ShoulderBudget, &entry.TrinketBudget,
+		&entry.WeaponBudget1H, &entry.RangedBudget, &entry.ClothShoulderArmor,
+		&entry.LeatherShoulderArmor, &entry.MailShoulderArmor, &entry.PlateShoulderArmor,
+		&entry.WeaponDPS1H, &entry.WeaponDPS2H, &entry.SpellcasterDPS1H,
+		&entry.SpellcasterDPS2H, &entry.RangedDPS, &entry.WandDPS,
+		&entry.SpellPower, &entry.PrimaryBudget, &entry.TertiaryBudget,
+		&entry.ClothCloakArmor, &entry.ClothChestArmor, &entry.LeatherChestArmor,
+		&entry.MailChestArmor, &entry.PlateChestArmor,
+	}
+	for index, field := range fields {
+		if *field, err = record.Uint32(1 + index); err != nil {
+			return ScalingStatValuesEntry{}, false, err
+		}
+	}
+	return entry, true, nil
+}
+
+// SSDMultiplier mirrors ScalingStatValuesEntry::getssdMultiplier
+// (DBCStructure.h:1252-1264).
+func (e ScalingStatValuesEntry) SSDMultiplier(mask uint32) uint32 {
+	if mask&0x4001F != 0 {
+		if mask&0x00000001 != 0 {
+			return e.ShoulderBudget
+		}
+		if mask&0x00000002 != 0 {
+			return e.TrinketBudget
+		}
+		if mask&0x00000004 != 0 {
+			return e.WeaponBudget1H
+		}
+		if mask&0x00000008 != 0 {
+			return e.PrimaryBudget
+		}
+		if mask&0x00000010 != 0 {
+			return e.RangedBudget
+		}
+		if mask&0x00040000 != 0 {
+			return e.TertiaryBudget
+		}
+	}
+	return 0
+}
+
+// ArmorMod mirrors ScalingStatValuesEntry::getArmorMod
+// (DBCStructure.h:1266-1282).
+func (e ScalingStatValuesEntry) ArmorMod(mask uint32) uint32 {
+	if mask&0x00F001E0 != 0 {
+		if mask&0x00000020 != 0 {
+			return e.ClothShoulderArmor
+		}
+		if mask&0x00000040 != 0 {
+			return e.LeatherShoulderArmor
+		}
+		if mask&0x00000080 != 0 {
+			return e.MailShoulderArmor
+		}
+		if mask&0x00000100 != 0 {
+			return e.PlateShoulderArmor
+		}
+		if mask&0x00080000 != 0 {
+			return e.ClothCloakArmor
+		}
+		if mask&0x00100000 != 0 {
+			return e.ClothChestArmor
+		}
+		if mask&0x00200000 != 0 {
+			return e.LeatherChestArmor
+		}
+		if mask&0x00400000 != 0 {
+			return e.MailChestArmor
+		}
+		if mask&0x00800000 != 0 {
+			return e.PlateChestArmor
+		}
+	}
+	return 0
+}
+
+// DPSMod mirrors ScalingStatValuesEntry::getDPSMod
+// (DBCStructure.h:1284-1296).
+func (e ScalingStatValuesEntry) DPSMod(mask uint32) uint32 {
+	if mask&0x7E00 != 0 {
+		if mask&0x00000200 != 0 {
+			return e.WeaponDPS1H
+		}
+		if mask&0x00000400 != 0 {
+			return e.WeaponDPS2H
+		}
+		if mask&0x00000800 != 0 {
+			return e.SpellcasterDPS1H
+		}
+		if mask&0x00001000 != 0 {
+			return e.SpellcasterDPS2H
+		}
+		if mask&0x00002000 != 0 {
+			return e.RangedDPS
+		}
+		if mask&0x00004000 != 0 {
+			return e.WandDPS
+		}
+	}
+	return 0
+}
+
+// SpellBonus mirrors ScalingStatValuesEntry::getSpellBonus
+// (DBCStructure.h:1298-1302).
+func (e ScalingStatValuesEntry) SpellBonus(mask uint32) uint32 {
+	if mask&0x00008000 != 0 {
+		return e.SpellPower
+	}
+	return 0
+}
+
 // GemProperties loads a record by ID from GemProperties.dbc.
 func (s *Store) GemProperties(id uint32) (GemPropertiesEntry, bool, error) {
 	file, err := s.File("GemProperties")
