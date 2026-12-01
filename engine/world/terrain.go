@@ -715,6 +715,11 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 			// controls those nodes.
 			s.server.applyICNodeAuras(s)
 		}
+		if s.player.Map == AVMapID {
+			// BattlegroundAV::FillInitialWorldStates (BattlegroundAV.cpp:1033):
+			// the live AV world states follow the generic init block.
+			s.server.sendAVInitialWorldStates(s)
+		}
 	}
 	if oldZone != s.player.Zone || oldArea != areaID {
 		s.triggerPlayerEvent(ctx, scripting.PlayerEventUpdateZone, s.luaPlayer(), s.player.Zone, areaID)

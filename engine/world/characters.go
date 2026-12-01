@@ -1621,7 +1621,7 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 		if entry, ok, mapErr := s.server.Data.Map(state.Map); mapErr == nil && ok {
 			inBattleground = entry.IsBattleground() || entry.IsBattleArena()
 		}
-		hostile = hostile || pvpRealm || inBattleground || area.Flags&wotlk.AreaFlagWintergrasp != 0
+		hostile = hostile || pvpRealm || inBattleground || zone.Flags&wotlk.AreaFlagWintergrasp != 0
 	}
 	// AreaTableEntry::IsSanctuary (DBCStructure.h:198): the sanctuary flag
 	// or ContinentID 609 — the UpdateArea PvP byte reads the area form

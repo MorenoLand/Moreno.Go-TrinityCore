@@ -73,8 +73,9 @@
 //   - reset honor (cs_reset.cpp:81-95): native — zeroes the five C++ fields
 //     (SetHonorPoints + PLAYER_FIELD_KILLS + PLAYER_FIELD_LIFETIME_HONORABLE_KILLS
 //   - PLAYER_FIELD_TODAY/YESTERDAY_CONTRIBUTION, mapped to TotalHonorPoints,
-//     TodayKills, TotalKills, TodayHonorPoints, YesterdayHonorPoints;
-//     YesterdayKills is untouched, like C++), persists, refreshes the client,
+//     TodayKills, YesterdayKills, TotalKills, TodayHonorPoints,
+//     YesterdayHonorPoints — PLAYER_FIELD_KILLS is one packed uint32, so its
+//     zeroing clears both kill halves), persists, refreshes the client,
 //     and pokes the EarnHonorableKill criterion exactly like C++.
 //   - reset all (cs_reset.cpp:272-312): native — ORs the at-login flag onto
 //     every characters row (CHAR_UPD_ALL_AT_LOGIN_FLAGS) and every online
@@ -189,6 +190,7 @@ func (s *session) handleResetHonor(ctx context.Context, args []string) bool {
 	t := target
 	t.player.TotalHonorPoints = 0     // Player::SetHonorPoints(0)
 	t.player.TodayKills = 0           // PLAYER_FIELD_KILLS
+	t.player.YesterdayKills = 0       // PLAYER_FIELD_KILLS (whole packed field is zeroed)
 	t.player.TotalKills = 0           // PLAYER_FIELD_LIFETIME_HONORABLE_KILLS
 	t.player.TodayHonorPoints = 0     // PLAYER_FIELD_TODAY_CONTRIBUTION
 	t.player.YesterdayHonorPoints = 0 // PLAYER_FIELD_YESTERDAY_CONTRIBUTION

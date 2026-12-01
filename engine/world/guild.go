@@ -560,6 +560,36 @@ func (s *session) sendGuildQueryResponse(ctx context.Context, guildID uint32) bo
 	return true
 }
 
+// zoneIDFromDB mirrors Player::GetZoneIdFromDB (Player.cpp:7112-7156),
+// the fallback Guild::Member::LoadFromDB runs for a member whose stored
+// zone is zero (Guild.cpp:629-633): the stored zone wins; otherwise the
+// stored position is resolved through Server.zoneAndAreaID (the
+// sMapMgr->GetZoneId bridge, Map::GetZoneId) and a computed zone is
+// written back to characters (CHAR_UPD_ZONE). Any miss returns 0.
+func (s *Server) zoneIDFromDB(ctx context.Context, guid uint64) uint32 {
+	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return 0
+	}
+	cdb := s.CharactersStore.DB
+	var zone uint16
+	if err := cdb.QueryRowContext(ctx, "SELECT zone FROM characters WHERE guid = ?", guid).Scan(&zone); err != nil {
+		return 0
+	}
+	if zone != 0 {
+		return uint32(zone)
+	}
+	var mapID uint16
+	var x, y, z float32
+	if err := cdb.QueryRowContext(ctx, "SELECT map, position_x, position_y, position_z FROM characters WHERE guid = ?", guid).Scan(&mapID, &x, &y, &z); err != nil {
+		return 0
+	}
+	computed, _ := s.zoneAndAreaID(uint32(mapID), x, y, z, 0)
+	if computed > 0 {
+		_, _ = cdb.ExecContext(ctx, "UPDATE characters SET zone = ? WHERE guid = ?", computed, guid)
+	}
+	return computed
+}
+
 func (s *session) handleGuildRoster(ctx context.Context) bool {
 	if !s.playerLoaded || s.player == nil {
 		return true
@@ -646,6 +676,12 @@ func (s *session) handleGuildRoster(ctx context.Context) bool {
 					if memberSession.player.PlayerFlags&playerFlagDND != 0 {
 						status |= 4
 					}
+				} else if zone == 0 {
+					// Guild::Member::LoadFromDB fallback (Guild.cpp:629-633):
+					// a stored zone of zero is recomputed from the stored
+					// position and written back, so the roster never shows
+					// AreaID 0 for a member with broken zone data.
+					zone = int64(s.server.zoneIDFromDB(ctx, uint64(mGuid)))
 				}
 				lastSave := float32(0)
 				if status == 0 && logoutTime > 0 {

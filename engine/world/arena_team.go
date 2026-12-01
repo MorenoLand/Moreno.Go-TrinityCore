@@ -306,6 +306,23 @@ func clearLiveArenaTeamSlot(ms *session, aType uint32) {
 	ms.sendPlayerUpdate()
 }
 
+// updateLiveArenaTeamMatchFields mirrors the live unit-field legs of
+// ArenaTeam::MemberWon/MemberLost (ArenaTeam.cpp:824-825, 873-874) plus
+// ArenaTeamMember::ModifyPersonalRating (ArenaTeam.cpp:531): an online
+// participant's week/season games tick up and the personal rating is
+// replaced. C++ writes no wins fields to the unit fields here — wins
+// only reach the client at login load — so base+5 is left alone.
+func updateLiveArenaTeamMatchFields(ms *session, slot uint32, personalRating uint32) {
+	if ms == nil || ms.player == nil || slot == 0xFF {
+		return
+	}
+	base := slot * 7
+	ms.player.ArenaTeamInfo[base+3]++
+	ms.player.ArenaTeamInfo[base+4]++
+	ms.player.ArenaTeamInfo[base+6] = personalRating
+	ms.sendPlayerUpdate()
+}
+
 // arenaTeamJoinPersonalRating mirrors the personal-rating leg of
 // ArenaTeam::AddMember (ArenaTeam.cpp:126-131): CONFIG_ARENA_START_PERSONAL_RATING
 // wins when positive (1000 default); otherwise the joiner inherits 1000

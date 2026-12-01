@@ -105,9 +105,11 @@ func CalculateArenaPoints(rating uint32, teamType uint32, seasonID uint32) uint3
 // GetRatingMod(own team rating, opponent team MMR, won), the MMR change is
 // GetMatchmakerRatingMod(own MMR, opponent MMR, won), and each participant's
 // personal change is GetRatingMod(personal rating, opponent MMR, won)
-// (ArenaTeam::MemberWon/MemberLost, ArenaTeam.cpp:805-880). C++ SetArenaTeamInfoField
-// unit-field updates have no Go model; PreviousOpponents is queue-only (no Go
-// matchmaker). MMR persists per (guid, slot) in character_arena_stats.
+// (ArenaTeam::MemberWon/MemberLost, ArenaTeam.cpp:805-880). The live
+// SetArenaTeamInfoField unit-field updates run through
+// updateLiveArenaTeamMatchFields (arena_team.go); PreviousOpponents is
+// queue-only (no Go matchmaker). MMR persists per (guid, slot) in
+// character_arena_stats.
 func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loserTeamID uint32, winnerMembers, loserMembers []uint64) (winnerGain, loserLoss int32, err error) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return 0, 0, nil
@@ -192,6 +194,7 @@ func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loser
 		s.applyArenaMMRChange(ctx, mGUID, winSlot, winnerMMRChange)
 		if sess := s.findSessionByGUID(mGUID); sess != nil {
 			sess.setAchievementCriteria(criteriaTypeHighestPersonalRating, 0, newPersonal)
+			updateLiveArenaTeamMatchFields(sess, winSlot, newPersonal)
 		}
 	}
 
@@ -206,6 +209,7 @@ func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loser
 		s.applyArenaMMRChange(ctx, mGUID, loseSlot, loserMMRChange)
 		if sess := s.findSessionByGUID(mGUID); sess != nil {
 			sess.setAchievementCriteria(criteriaTypeHighestPersonalRating, 0, newPersonal)
+			updateLiveArenaTeamMatchFields(sess, loseSlot, newPersonal)
 		}
 	}
 

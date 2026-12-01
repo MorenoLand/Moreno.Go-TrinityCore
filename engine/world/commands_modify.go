@@ -478,7 +478,20 @@ func (s *session) handleModifyHonor(ctx context.Context, args []string) bool {
 	if newValue < 0 {
 		newValue = 0
 	}
-	target.player.TotalHonorPoints = uint32(newValue) // Player::ModifyHonorPoints (Player.cpp:7069)
+	// Player::ModifyHonorPoints (Player.cpp:7069) runs SetHonorPoints, which
+	// caps at CONFIG_MAX_HONOR_POINTS and marks the honor currency known
+	// when the capped value is nonzero (Player.cpp:7051-7060).
+	maxPoints := int64(75000) // CONFIG_MAX_HONOR_POINTS default (World.cpp:921)
+	if target.server != nil {
+		maxPoints = int64(target.server.Config.MaxHonorPoints)
+	}
+	if newValue > maxPoints {
+		newValue = maxPoints
+	}
+	target.player.TotalHonorPoints = uint32(newValue)
+	if target.player.TotalHonorPoints > 0 {
+		target.addKnownCurrency(target.player, itemHonorPointsID)
+	}
 	target.persistHonorFields(ctx)
 	target.sendPlayerUpdate()
 	// LANG_COMMAND_MODIFY_HONOR 299.

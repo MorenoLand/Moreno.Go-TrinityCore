@@ -4887,15 +4887,29 @@ func (s *session) checkDuelBounds() {
 	}
 }
 
+// clearDuelComboPointsAgainst ports the combo-point cleanup of
+// Player::DuelComplete (Player.cpp:7421-7427): banked combo points are lost
+// when the combo target is controlled by the duel opponent — the opponent
+// themselves or their pet. A nil receiver or opponent is a no-op, so the
+// offline-partner path stays safe.
+func (s *session) clearDuelComboPointsAgainst(opponent *session) {
+	if s == nil || s.player == nil || opponent == nil || opponent.player == nil || s.comboTargetGUID == 0 {
+		return
+	}
+	if s.comboTargetGUID == opponent.playerGUID || s.comboTargetGUID == opponent.player.PetGUID {
+		s.clearSessionComboPoints()
+	}
+}
+
 // endDuel cleans up duel flags, clears arbiter/team, and emits SMSG_DUEL_COMPLETE and SMSG_DUEL_WINNER.
 // Reference: Player::DuelComplete (Player.cpp:7328-7442).
-// Documented no-bridge arms of DuelComplete: the OnPlayerDuelStart/OnPlayerDuelEnd
-// script hooks (no PlayerScript duel dispatch bridge — duel_reset audit); the
-// negative-aura strip (auras cast during the duel, apply time >= StartTime — no
-// aura apply-time tracking model); the DK quest 12733 credit and
-// CONFIG_HONOR_AFTER_DUEL arms; the duel-flag gameobject removal (Go's arbiter is a synthetic GUID, no
-// gameobject). CombatStopWithPets' charmed-creature arm is unmodeled — the pet
-// arm is bridged via stopControlledPetCombat on the surrender path.
+// Documented no-bridge arms of DuelComplete: the negative-aura strip (auras
+// cast during the duel, apply time >= StartTime — no aura apply-time tracking
+// model); the duel-flag gameobject removal (Go's arbiter is a synthetic GUID, no
+// gameobject). The OnPlayerDuelEnd hook fires as Eluna event 11 below, and the
+// CONFIG_HONOR_AFTER_DUEL and DK quest 12733 arms are ported in the won leg.
+// CombatStopWithPets' charmed-creature arm is unmodeled — the pet arm is
+// bridged via stopControlledPetCombat on the surrender path.
 func (s *session) endDuel(won bool, winnerGUID uint64, fled bool) {
 	partnerGUID := s.duelPartner
 	var partner *session
@@ -4927,16 +4941,8 @@ func (s *session) endDuel(won bool, winnerGUID uint64, fled bool) {
 	// Player::DuelComplete (Player.cpp:7432-7435): each duelist loses
 	// banked combo points when the combo target is controlled by the
 	// opponent — the opponent themselves or their pet.
-	clearDuelComboPoints := func(sess, opponent *session) {
-		if sess == nil || sess.player == nil || opponent == nil || opponent.player == nil || sess.comboTargetGUID == 0 {
-			return
-		}
-		if sess.comboTargetGUID == opponent.playerGUID || sess.comboTargetGUID == opponent.player.PetGUID {
-			sess.clearSessionComboPoints()
-		}
-	}
-	clearDuelComboPoints(s, partner)
-	clearDuelComboPoints(partner, s)
+	s.clearDuelComboPointsAgainst(partner)
+	partner.clearDuelComboPointsAgainst(s)
 
 	if duelEnded && winnerGUID != 0 {
 		var winnerSess, loserSess *session
@@ -5000,6 +5006,15 @@ func (s *session) endDuel(won bool, winnerGUID uint64, fled bool) {
 					winnerSess.rewardHonorPoints(context.Background(), amount)
 				}
 			}
+			// Player::DuelComplete DUEL_WON arm (Player.cpp:7385-7387):
+			// credit for quest Death's Challenge (12733) — the loser is a
+			// death knight and the winner has the quest incomplete, so the
+			// winner casts 52994 on themselves.
+			if !fled && loserSess != nil && loserSess.player != nil && loserSess.player.Class == classDeathKnight {
+				if status, _ := winnerSess.characterQuestStatus(context.Background(), 12733); status == questStatusIncomplete {
+					winnerSess.castSpellDirect(context.Background(), 52994, winnerSess.playerGUID)
+				}
+			}
 		}
 		// 7267 (beg) is NOT cast here: DuelHandler.cpp:68 casts it on the
 		// surrendering player, and Unit.cpp:972 casts it on the damage-win
@@ -5009,8 +5024,16 @@ func (s *session) endDuel(won bool, winnerGUID uint64, fled bool) {
 		}
 	}
 
-	// Stop combat on both
-	s.clearDuelState(partner)
+	// Player::DuelComplete DUEL_FLED arm (Player.cpp:7363-7379): same-team
+	// duelists both stop attacking; across teams only the sides that are
+	// not PvP-flagged stop — two PvP-flagged enemies keep fighting. The
+	// won/interrupted legs stop both (their C++ call sites combat-stop
+	// before DuelComplete).
+	if fled && partner != nil && s.player != nil && partner.player != nil && effectiveTeamFor(s.player) != effectiveTeamFor(partner.player) {
+		s.clearDuelStateWithStops(partner, s.player.PVPFlags&pvpFlagPvP == 0, partner.player.PVPFlags&pvpFlagPvP == 0)
+	} else {
+		s.clearDuelState(partner)
+	}
 }
 
 // interruptDuel mirrors Player::DuelComplete(DUEL_INTERRUPTED)
@@ -5052,6 +5075,10 @@ func (s *session) interruptDuel() {
 	// than the duel opponent completes as DUEL_INTERRUPTED — DuelComplete
 	// fires the hook after SMSG_DUEL_COMPLETE, before state cleanup.
 	s.triggerPlayerEvent(context.Background(), scripting.PlayerEventDuelEnd, luaPlayerOrNil(partner), s.luaPlayer(), uint8(DuelInterrupted))
+	// Player::DuelComplete (Player.cpp:7421-7427): the combo-point cleanup
+	// runs for every type, interrupted included.
+	s.clearDuelComboPointsAgainst(partner)
+	partner.clearDuelComboPointsAgainst(s)
 	s.clearDuelState(partner)
 }
 
@@ -5219,10 +5246,24 @@ func (s *Server) completeVehicleDuelDefeat(d vehicleDuelDefeat) {
 // clearDuelState performs the shared end-of-duel cleanup: attack stops and
 // field resets on both duelists.
 func (s *session) clearDuelState(partner *session) {
-	_ = s.sendAttackStop(s.attackTarget, false)
-	s.attackTarget = 0
-	if partner != nil {
-		_ = partner.sendAttackStop(partner.attackTarget, false)
+	s.clearDuelStateWithStops(partner, true, true)
+}
+
+// clearDuelStateWithStops is the attack-stop half of clearDuelState with
+// per-side stops: Unit::AttackStop (Unit.cpp:5763-5789) sends
+// SMSG_ATTACK_STOP only when an attack is actually in progress, so a side
+// with no target sends nothing instead of a victim-0 stop.
+func (s *session) clearDuelStateWithStops(partner *session, stopSelf, stopPartner bool) {
+	if stopSelf {
+		if s.attackTarget != 0 {
+			_ = s.sendAttackStop(s.attackTarget, false)
+		}
+		s.attackTarget = 0
+	}
+	if partner != nil && stopPartner {
+		if partner.attackTarget != 0 {
+			_ = partner.sendAttackStop(partner.attackTarget, false)
+		}
 		partner.attackTarget = 0
 	}
 
