@@ -8004,38 +8004,68 @@ func (s *session) handleSetAmmo(ctx context.Context, payload []byte) bool {
 			s.sendEquipError(equipErrItemNotFound, 0)
 			return true
 		}
-		// Player::SetAmmo (Player.cpp:12096-12115): re-setting the same
-		// ammo is a silent no-op; otherwise the CanUseAmmo arms gate the
-		// change and _ApplyAmmoBonuses re-derives the ranged bonus.
-		if s.player.AmmoID != itemEntry {
-			if res := s.canUseAmmo(ctx, itemEntry); res != equipErrOk {
-				s.sendEquipError(res, 0)
-				return true
-			}
-			s.player.AmmoID = itemEntry
-		}
+		s.setAmmo(ctx, itemEntry)
 	} else {
 		// Player::RemoveAmmo (Player.cpp:12118-12126).
-		s.player.AmmoID = 0
-		s.player.AmmoDPS = 0
+		s.removeAmmo(ctx)
 	}
-	_ = s.calculatePlayerStats(ctx, s.player)
-	s.sendPlayerUpdate()
 	return true
 }
 
-// canUseAmmo mirrors Player::CanUseAmmo (Player.cpp:12066-12094): only the
-// arms with Go models are carried — the full CanUseItem body stays a Go
-// approximation (standing delta). The dead arm is unreachable from the
-// handler (its own gate fires first, same as C++), so only the
-// template-missing, non-ammo-type, and Requires No Ammo aura arms apply.
+// setAmmo mirrors Player::SetAmmo (Player.cpp:12096-12115): a zero entry is
+// a no-op (the handler routes it to RemoveAmmo), re-setting the same ammo
+// is a silent no-op, otherwise the CanUseAmmo arms gate the change (the
+// error is sent here, as in C++) and _ApplyAmmoBonuses re-derives the
+// ranged bonus via calculatePlayerStats. Returns the equip result.
+func (s *session) setAmmo(ctx context.Context, itemEntry uint32) uint8 {
+	if itemEntry == 0 || s.player == nil {
+		return equipErrOk
+	}
+	if s.player.AmmoID == itemEntry {
+		return equipErrOk
+	}
+	if res := s.canUseAmmo(ctx, itemEntry); res != equipErrOk {
+		s.sendEquipError(res, 0)
+		return res
+	}
+	s.player.AmmoID = itemEntry
+	_ = s.calculatePlayerStats(ctx, s.player)
+	s.sendPlayerUpdate()
+	return equipErrOk
+}
+
+// removeAmmo mirrors Player::RemoveAmmo (Player.cpp:12118-12126): the ammo
+// id clears, m_ammoDPS zeroes, and the ranged damage re-derives when stats
+// can be modified (calculatePlayerStats).
+func (s *session) removeAmmo(ctx context.Context) {
+	if s.player == nil {
+		return
+	}
+	s.player.AmmoID = 0
+	s.player.AmmoDPS = 0
+	_ = s.calculatePlayerStats(ctx, s.player)
+	s.sendPlayerUpdate()
+}
+
+// canUseAmmo mirrors Player::CanUseAmmo (Player.cpp:12066-12094) in C++ arm
+// order: dead, template-missing, non-ammo type, the CanUseItem(proto)
+// overload (level gate, proto arms, Eluna hook — canUseItemProto), then the
+// Requires No Ammo aura arm. The dead arm is unreachable from the handler
+// (its own gate fires first, same as C++), but the login auto-equip path
+// (Player.cpp:684) calls CanUseAmmo directly, so the gate lives here.
 func (s *session) canUseAmmo(ctx context.Context, entry uint32) uint8 {
+	if s.isDeadOrGhost() {
+		return equipErrYouAreDead
+	}
 	data, err := s.loadItemQueryData(ctx, entry)
 	if err != nil {
 		return equipErrItemNotFound
 	}
 	if data.InventoryType != invTypeAmmo {
 		return equipErrOnlyAmmoCanGoHere
+	}
+	if res := s.canUseItemProto(ctx, data); res != equipErrOk {
+		return res
 	}
 	if s.hasAura(46699) { // Requires No Ammo
 		return equipErrBagFull6
