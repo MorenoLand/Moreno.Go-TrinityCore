@@ -54971,47 +54971,14 @@ func (s *session) ownedItemCount(ctx context.Context, playerGUID uint64, entry u
 	return uint32(total)
 }
 
-// canStoreNewItem is a non-mutating probe of the inventory-space terms of
-// Player::CanStoreNewItem (Player.cpp) for the CheckItems CREATE_ITEM call
-// (NULL_BAG/NULL_SLOT): free space in existing partial stacks absorbs what
-// it can, the remainder needs free slots. Bag-family, soulbound and other
-// placement rules have no Go model; the probe answers the space question
-// the arm actually gates on.
+// canStoreNewItem is Player::CanStoreNewItem (Player.cpp:10465-10468)
+// for the CheckItems CREATE_ITEM call (NULL_BAG/NULL_SLOT): the full
+// CanStoreItem placement search decides, so the unique/max-count cap,
+// the HAVE-mode limit-category cap, the bag-family/keyring/currency
+// routing and the carried-only merge space all apply exactly as in C++.
 func (s *session) canStoreNewItem(ctx context.Context, playerGUID uint64, entry uint32, count uint32) uint8 {
-	info, ok := s.server.getItemStoreTemplateInfo(ctx, entry)
-	if !ok {
-		return equipErrItemNotFound
-	}
-	// Player::CanTakeMoreSimilarItems (Player.cpp:10404-10430): unique
-	// items (0 < MaxCount != INT_MAX) are capped across inventory and
-	// bank; exceeding the cap answers EQUIP_ERR_CANT_CARRY_MORE_OF_THIS.
-	// C++ runs this before the slot search, so it outranks inventory-full.
-	if info.MaxCount > 0 && info.MaxCount != 2147483647 {
-		if owned := s.ownedItemCount(ctx, playerGUID, entry); owned+count > uint32(info.MaxCount) {
-			return equipErrCantCarryMoreOfThis
-		}
-	}
-	maxStack := info.Stackable
-	if maxStack < 1 {
-		maxStack = 1
-	}
-	remaining := count
-	if maxStack > 1 && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		var space int64
-		_ = s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(SUM(? - ii.count), 0) FROM character_inventory AS ci
-			JOIN item_instance AS ii ON ii.guid = ci.item
-			WHERE ci.guid = ? AND ii.itemEntry = ? AND ii.count < ?`, maxStack, playerGUID, entry, maxStack).Scan(&space)
-		if space > 0 {
-			if uint64(remaining) <= uint64(space) {
-				return equipErrOk
-			}
-			remaining -= uint32(space)
-		}
-	}
-	if need := (remaining + maxStack - 1) / maxStack; s.freeInventorySpace(ctx, playerGUID) < need {
-		return equipErrInvFull
-	}
-	return equipErrOk
+	res, _, _ := s.canStoreItem(ctx, playerGUID, canStoreNullBag, canStoreNullSlot, entry, count, nil, false)
+	return res
 }
 
 // healthstoneItemTypes is the iTypes table of

@@ -7767,11 +7767,16 @@ func (s *session) socketUniquenessChecks(ctx context.Context, targetBag, targetS
 			if uint32(limitCount) > quantity {
 				return equipErrItemMaxLimitCategoryEquippedExceeded
 			}
+			// CanEquipUniqueItem (Player.cpp:25331-25375): the equipped
+			// item and gem counts of the category must stay under the
+			// DBC quantity; the gem arm answers
+			// EQUIP_ERR_ITEM_MAX_COUNT_EQUIPPED_SOCKETED, the item arm
+			// EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_EQUIPPED_EXCEEDED.
 			need := quantity - uint32(limitCount) + 1
-			if s.socketEquippedLimitCount(ctx, info[i].category, targetSlot) >= need {
+			if s.hasItemWithLimitCategoryEquipped(ctx, info[i].category, need, targetSlot) {
 				return equipErrItemMaxLimitCategoryEquippedExceeded
 			}
-			if s.socketEquippedGemLimitCount(ctx, info[i].category, targetSlot) >= need {
+			if s.hasGemWithLimitCategoryEquipped(ctx, info[i].category, need, targetSlot) {
 				return equipErrItemMaxCountEquippedSocketed
 			}
 		}
@@ -7886,6 +7891,29 @@ func (s *session) socketGemClashesEquipped(ctx context.Context, gemEntry uint32,
 		}
 	}
 	return false
+}
+
+// hasItemWithLimitCategoryEquipped mirrors
+// Player::HasItemWithLimitCategoryEquipped (Player.cpp:10350-10375):
+// the equipped count of the category reaches count. C++ only answers
+// true after adding a matching item, so count 0 needs at least one.
+func (s *session) hasItemWithLimitCategoryEquipped(ctx context.Context, category uint32, count uint32, exceptSlot uint8) bool {
+	n := s.socketEquippedLimitCount(ctx, category, exceptSlot)
+	if count == 0 {
+		return n > 0
+	}
+	return n >= count
+}
+
+// hasGemWithLimitCategoryEquipped mirrors
+// Player::HasGemWithLimitCategoryEquipped (Player.cpp:10377-10401), same
+// count-0 arm as hasItemWithLimitCategoryEquipped.
+func (s *session) hasGemWithLimitCategoryEquipped(ctx context.Context, category uint32, count uint32, exceptSlot uint8) bool {
+	n := s.socketEquippedGemLimitCount(ctx, category, exceptSlot)
+	if count == 0 {
+		return n > 0
+	}
+	return n >= count
 }
 
 // socketEquippedLimitCount mirrors Player::HasItemWithLimitCategoryEquipped
