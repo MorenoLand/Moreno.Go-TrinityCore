@@ -4288,9 +4288,9 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	dmgPctMain, dmgPctOff, dmgPctRanged := float32(1), float32(1), float32(1)
 	if runtime != nil {
 		bg := context.Background()
-		dmgFlatMain = float32(runtime.meleeDamageDoneFlat(bg, protocol.BaseAttack))
-		dmgFlatOff = float32(runtime.meleeDamageDoneFlat(bg, protocol.OffAttack))
-		dmgFlatRanged = float32(runtime.meleeDamageDoneFlat(bg, protocol.RangedAttack))
+		dmgFlatMain = float32(runtime.meleeDamageDoneFlat(bg, protocol.BaseAttack)) + float32(runtime.meleeEnchantDamageFlat(bg, protocol.BaseAttack))
+		dmgFlatOff = float32(runtime.meleeDamageDoneFlat(bg, protocol.OffAttack)) + float32(runtime.meleeEnchantDamageFlat(bg, protocol.OffAttack))
+		dmgFlatRanged = float32(runtime.meleeDamageDoneFlat(bg, protocol.RangedAttack)) + float32(runtime.meleeEnchantDamageFlat(bg, protocol.RangedAttack))
 		dmgPctMain = float32(runtime.meleeDamageDonePctMod(bg, protocol.BaseAttack))
 		dmgPctOff = float32(runtime.meleeDamageDonePctMod(bg, protocol.OffAttack))
 		dmgPctRanged = float32(runtime.meleeDamageDonePctMod(bg, protocol.RangedAttack))

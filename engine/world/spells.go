@@ -56672,7 +56672,7 @@ func (s *session) spellWeaponSwingDamage(ctx context.Context, p weaponDmgParams)
 	if attackPowerMod < 0.25 {
 		attackPowerMod = 0.25
 	}
-	flat := float64(s.meleeDamageDoneFlat(ctx, p.attType))
+	flat := float64(s.meleeDamageDoneFlat(ctx, p.attType)) + s.meleeEnchantDamageFlat(ctx, p.attType)
 	lo := minDmg + ap/14.0*attackPowerMod + flat
 	hi := maxDmg + ap/14.0*attackPowerMod + flat
 	if p.addTotalPct && p.attType == protocol.OffAttack {

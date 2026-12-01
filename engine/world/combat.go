@@ -1083,7 +1083,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			// Off-hand weapon attacks suffer a 50% damage penalty by default (TrinityCore Unit.cpp:353)
 			pct *= 0.5
 		}
-		done := (float64(damage)+float64(s.meleeDamageDoneFlat(ctx, attType)))*pct +
+		done := (float64(damage)+float64(s.meleeDamageDoneFlat(ctx, attType))+s.meleeEnchantDamageFlat(ctx, attType))*pct +
 			float64(s.swingDoneFlatBonus(ctx, false, false, target.GUID, target))
 		damage = uint32(done * s.meleeDamageDoneVersusMod(ctx, target.GUID))
 		damage, _ = s.meleeWeaponDamageTaken(ctx, damage, spellSchoolMaskNormal, target.GUID, target, false, true)
@@ -2389,7 +2389,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		rangedSpeedMod = 0.25
 	}
 	rangedAPDelta := (float64(s.totalAttackPowerValue(true)) - float64(s.player.RangedAttackPower)) / 14.0 * rangedSpeedMod
-	done := (float64(minDmg)+float64(rand.Float32()*(maxDmg-minDmg))+rangedAPDelta+float64(s.meleeDamageDoneFlat(ctx, protocol.RangedAttack)))*
+	done := (float64(minDmg)+float64(rand.Float32()*(maxDmg-minDmg))+rangedAPDelta+float64(s.meleeDamageDoneFlat(ctx, protocol.RangedAttack))+s.meleeEnchantDamageFlat(ctx, protocol.RangedAttack))*
 		s.meleeDamageDonePctMod(ctx, protocol.RangedAttack) +
 		float64(s.swingDoneFlatBonus(ctx, true, false, target.GUID, target))
 	damage := uint32(done * s.meleeDamageDoneVersusMod(ctx, target.GUID))

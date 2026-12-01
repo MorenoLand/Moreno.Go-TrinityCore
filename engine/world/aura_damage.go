@@ -2,6 +2,8 @@ package world
 
 import (
 	"context"
+	"strconv"
+	"strings"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -113,6 +115,87 @@ func (s *session) meleeDamageDoneFlatForSchool(ctx context.Context, attackType p
 	var total int32
 	for _, amt := range s.damageDoneAuraAmounts(ctx, spellAuraModDamageDone, schoolMask, attackType) {
 		total += amt
+	}
+	return total
+}
+
+const (
+	itemEnchantmentTypeDamage = 2 // ITEM_ENCHANTMENT_TYPE_DAMAGE (DBCEnums.h:357)
+	itemEnchantmentTypeTotem  = 6 // ITEM_ENCHANTMENT_TYPE_TOTEM (DBCEnums.h:361)
+)
+
+// meleeEnchantDamageFlat mirrors the Player-only enchant legs of
+// Player::UpdateDamageDoneMods (Player.cpp:5332-5385): over the 12
+// enchantment slots of the useable weapon for the attack type, each
+// ITEM_ENCHANTMENT_TYPE_DAMAGE effect adds its EffectPointsMin, and each
+// ITEM_ENCHANTMENT_TYPE_TOTEM effect adds EffectPointsMin * Delay/1000
+// for shamans (Rockbiter Weapon). The Unit::UpdateDamageDoneMods base
+// (aura 13, TOTAL_VALUE) lives in meleeDamageDoneFlat; both legs share
+// the TOTAL_VALUE slot, so consumers add this beside it. The C++
+// skipEnchantSlot (remove path, Player.cpp:13964/:14232) is vacuous in
+// the live fold: a removed enchant is already gone from the
+// item_instance row when the fold runs. A missing or broken weapon, a
+// feral form (GetWeaponForAttack(useable=true), Player.cpp:10083-10109),
+// or a missing SpellItemEnchantment entry reads as 0, like C++'s null
+// checks.
+func (s *session) meleeEnchantDamageFlat(ctx context.Context, attackType protocol.WeaponAttackType) float64 {
+	if s == nil || s.server == nil || s.server.Data == nil || s.player == nil {
+		return 0
+	}
+	if s.player.isInFeralForm() {
+		return 0
+	}
+	var slot uint8
+	switch attackType {
+	case protocol.OffAttack:
+		slot = equipSlotOffhand
+	case protocol.RangedAttack:
+		slot = equipSlotRanged
+	default:
+		slot = equipSlotMainhand
+	}
+	instanceGUID, entry := s.equippedWeaponInstance(ctx, slot)
+	if instanceGUID == 0 || entry == 0 {
+		return 0
+	}
+	template, ok := s.server.getItemStoreTemplateInfo(ctx, entry)
+	if !ok {
+		return 0
+	}
+	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return 0
+	}
+	var enchantments string
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(enchantments, '') FROM item_instance WHERE guid = ? LIMIT 1`,
+		instanceGUID).Scan(&enchantments); err != nil {
+		return 0
+	}
+	fields := strings.Fields(enchantments)
+	var total float64
+	for enchantSlot := 0; enchantSlot < 12; enchantSlot++ {
+		fieldIndex := enchantSlot * 3
+		if fieldIndex >= len(fields) {
+			continue
+		}
+		enchantID, err := strconv.ParseUint(fields[fieldIndex], 10, 32)
+		if err != nil || enchantID == 0 {
+			continue
+		}
+		enchantment, found, err := s.server.Data.SpellItemEnchantment(uint32(enchantID))
+		if err != nil || !found {
+			continue
+		}
+		for index, effect := range enchantment.Effects {
+			switch effect {
+			case itemEnchantmentTypeDamage:
+				total += float64(enchantment.EffectPointsMin[index])
+			case itemEnchantmentTypeTotem:
+				if s.player.Class == 7 { // CLASS_SHAMAN
+					total += float64(enchantment.EffectPointsMin[index]) * float64(template.Delay) / 1000.0
+				}
+			}
+		}
 	}
 	return total
 }
