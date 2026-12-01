@@ -5792,12 +5792,13 @@ func (s *session) luaPlayer() *scripting.Object {
 	// a missing template is a no-op; otherwise every log slot holding
 	// the entry is cleared with TakeQuestSourceItem, then
 	// RemoveActiveQuest (status row delete, no quest update) and
-	// RemoveRewardedQuest (rewarded row delete, quest update + hook)
-	// run. The PvP-flag recompute arm has no Go twin on the remove path
-	// (the accept path forces it via applyZoneState), and the seasonal
-	// runtime-set erase has no DB counterpart — the seasonal cooldown
-	// rows in character_queststatus_seasonal are cooldown records, not
-	// the active set, so they are preserved.
+	// RemoveRewardedQuest (rewarded row delete, seasonal erase, quest
+	// update + hook) run. The PvP-flag recompute arm has no Go twin on
+	// the remove path (the accept path forces it via applyZoneState).
+	// The seasonal erase deletes the character_queststatus_seasonal
+	// cooldown row: the C++ runtime set is that table itself
+	// (_LoadSeasonalQuestStatus loads it, _SaveSeasonalQuests rewrites
+	// it), so preserving the row would keep the quest rewarded.
 	methods["RemoveQuest"] = func(lctx context.Context, args []any) ([]any, error) {
 		entry, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -5822,6 +5823,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			_, _ = s.server.CharactersStore.DB.ExecContext(lctx, "DELETE FROM character_queststatus WHERE guid = ? AND quest = ?", s.playerGUID, entry)
 			_, _ = s.server.CharactersStore.DB.ExecContext(lctx, "DELETE FROM character_queststatus_rewarded WHERE guid = ? AND quest = ?", s.playerGUID, entry)
 		}
+		s.removeSeasonalQuestRecord(lctx, entry)
 		s.sendQuestUpdate(lctx, entry)
 		s.triggerPlayerEvent(lctx, scripting.PlayerEventQuestStatusChange, s.luaPlayer(), entry)
 		return nil, nil

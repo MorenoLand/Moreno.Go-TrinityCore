@@ -60945,8 +60945,10 @@ func (s *session) handleEffectQuestClear(ctx context.Context, eff wotlk.SpellEff
 // twin — Go's hasPvPForcingQuest reads the character_queststatus rows, so the
 // recompute runs while the quest's row still exists, exactly like the C++
 // reads m_QuestStatus before RemoveActiveQuest). The DB rows are deleted
-// after the slot loop and OnQuestStatusChange fires last — the same arm
-// order as EffectQuestClear (SpellEffects.cpp:4637-4653).
+// after the slot loop; RemoveRewardedQuest's seasonal erase runs next, then
+// its SendQuestUpdate (update=true — RemoveActiveQuest runs with
+// update=false on both C++ paths), and OnQuestStatusChange fires last — the
+// same arm order as EffectQuestClear (SpellEffects.cpp:4637-4653).
 func (s *session) clearQuestLogEntries(ctx context.Context, questID uint32) {
 	if s == nil || s.server == nil {
 		return
@@ -60976,6 +60978,11 @@ func (s *session) clearQuestLogEntries(ctx context.Context, questID uint32) {
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_queststatus WHERE guid = ? AND quest = ?", s.playerGUID, questID)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_queststatus_rewarded WHERE guid = ? AND quest = ?", s.playerGUID, questID)
 	}
+	// RemoveRewardedQuest's seasonal erase runs before its SendQuestUpdate:
+	// spell_area quest-status bits read through GetQuestRewardStatus, so a
+	// stale seasonal cooldown would still report the quest rewarded.
+	s.removeSeasonalQuestRecord(ctx, questID)
+	s.sendQuestUpdate(ctx, questID)
 	s.triggerPlayerEvent(ctx, scripting.PlayerEventQuestStatusChange, s.luaPlayer(), questID)
 }
 

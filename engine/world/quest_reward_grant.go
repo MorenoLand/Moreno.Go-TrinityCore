@@ -1106,6 +1106,30 @@ func (s *session) applyQuestRewardPersistenceState(questID uint32, state questRe
 	}
 }
 
+// removeSeasonalQuestRecord mirrors the seasonal leg of
+// Player::RemoveRewardedQuest (Player.cpp:16206-16215): a seasonal quest
+// leaves the per-event set, so the cooldown row goes with it and the quest
+// stops reporting rewarded for the current event. The C++ runtime set is
+// the character_queststatus_seasonal table itself (Player::_LoadSeasonalQuestStatus
+// loads it, _SaveSeasonalQuests rewrites it), so Go deletes the row
+// directly instead of waiting for a save pass; the in-memory entry goes
+// with it. A missing template or a non-seasonal quest is a no-op.
+func (s *session) removeSeasonalQuestRecord(ctx context.Context, questID uint32) {
+	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	state, err := s.loadQuestRewardPersistenceState(ctx, questID)
+	if err != nil || !state.Seasonal {
+		return
+	}
+	if s.player.SeasonalQuests != nil {
+		if quests, ok := s.player.SeasonalQuests[state.EventID]; ok {
+			delete(quests, questID)
+		}
+	}
+	_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, state.EventID)
+}
+
 func loadInventoryRewardRecords(ctx context.Context, tx *sql.Tx, guid uint64) ([]inventoryRewardRecord, error) {
 	rows, err := tx.QueryContext(ctx, "SELECT ci.bag, ci.slot, ci.item, ii.itemEntry, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? ORDER BY ci.bag, ci.slot", guid)
 	if err != nil {
