@@ -248,6 +248,7 @@ type playerState struct {
 	PowerTypeOverrideSet   bool   // true while a direct SetPowerType override stands
 	Class                  uint8
 	Gender                 uint8
+	ArenaFaction           uint8 // PLAYER_BYTES_3 arena-faction byte (Player.h:388, offset 3), written by SetBGTeam (Player.cpp:22458-22461): 1 alliance, 0 horde, 1 after the SetBGTeam(0) leave reset; session-only, creation resets it to 0, never persisted
 	Skin                   uint8
 	Face                   uint8
 	HairStyle              uint8
@@ -4456,7 +4457,7 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	values[unitFieldPlayerBytes2] = uint32(state.FacialStyle) | uint32(state.BankBagSlots)<<16 | uint32(state.RestState)<<24
 	values[playerFieldBytes2] = uint32(state.AuraVision) << 24
-	values[unitFieldPlayerBytes3] = uint32(state.Gender) | uint32(uint8(state.DrunkenState))<<8
+	values[unitFieldPlayerBytes3] = uint32(state.Gender) | uint32(uint8(state.DrunkenState))<<8 | uint32(state.ArenaFaction)<<24
 	values[playerFieldFakeInebriation] = state.FakeInebriation
 	values[unitFieldGuildID] = state.GuildID
 	values[unitFieldGuildRank] = uint32(state.GuildRank)

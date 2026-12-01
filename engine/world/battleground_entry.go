@@ -34,6 +34,12 @@ func (s *session) setBattlegroundEntryPoint() {
 	}
 	s.bgData.MountSpell = s.currentMountedAuraSpell()
 	if _, _, _, inBattlefield := battlegroundTypeForMap(state.Map); inBattlefield {
+		// C++ falls through to the MAPID_INVALID check below (Player.cpp:22454):
+		// an unrecorded entry point falls back to the homebind, a recorded
+		// one is kept.
+		if !s.hasBattlegroundEntryPoint() {
+			s.setBattlegroundHomebind()
+		}
 		return
 	}
 	if s.server.Data != nil {
@@ -43,14 +49,20 @@ func (s *session) setBattlegroundEntryPoint() {
 					setPosition(location.MapID, location.X, location.Y, location.Z, 0)
 					return
 				}
-				s.setBattlegroundHomebind(context.Background())
+				// C++ only logs the missing graveyard here
+				// (Player.cpp:22447); the homebind fallback is the
+				// trailing MAPID_INVALID check (:22454), so a
+				// previously recorded entry point is kept.
+				if !s.hasBattlegroundEntryPoint() {
+					s.setBattlegroundHomebind()
+				}
 				return
 			}
 			setPosition(state.Map, state.X, state.Y, state.Z, state.Orientation)
 			return
 		}
 	}
-	s.setBattlegroundHomebind(context.Background())
+	s.setBattlegroundHomebind()
 }
 
 // hasBattlegroundEntryPoint reports whether bgData carries a recorded
@@ -72,15 +84,15 @@ func (s *session) hasBattlegroundEntryPoint() bool {
 	return s.bgData.JoinMap != 0 || s.bgData.JoinX != 0 || s.bgData.JoinY != 0 || s.bgData.JoinZ != 0
 }
 
-func (s *session) setBattlegroundHomebind(ctx context.Context) {
-	if s == nil || s.server == nil || s.player == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+// setBattlegroundHomebind records the player's homebind as the battleground
+// entry point. C++ takes it from the loaded in-memory homebind with
+// orientation 0 (Player::SetBattlegroundEntryPoint, Player.cpp:22454-22455),
+// never from the database.
+func (s *session) setBattlegroundHomebind() {
+	if s == nil || s.server == nil || s.player == nil {
 		return
 	}
-	var mapID uint32
-	var x, y, z, orientation float32
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT mapId, posX, posY, posZ, orientation FROM character_homebind WHERE guid = ?", s.playerGUID).Scan(&mapID, &x, &y, &z, &orientation); err == nil {
-		s.bgData.JoinMap, s.bgData.JoinX, s.bgData.JoinY, s.bgData.JoinZ, s.bgData.JoinO = mapID, x, y, z, orientation
-	}
+	s.bgData.JoinMap, s.bgData.JoinX, s.bgData.JoinY, s.bgData.JoinZ, s.bgData.JoinO = s.player.HomebindMap, s.player.HomebindX, s.player.HomebindY, s.player.HomebindZ, 0
 }
 
 func (s *session) currentMountedAuraSpell() uint32 {

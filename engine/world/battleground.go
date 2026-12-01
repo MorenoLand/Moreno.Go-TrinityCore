@@ -1838,10 +1838,12 @@ func (s *session) handleBattlefieldPort(ctx context.Context, payload []byte) boo
 		}
 		// C++ SetBGTeam(team) stores arenaFaction = team == ALLIANCE ? 1 : 0
 		// (Player.cpp:22458-22461); teamForRace is 0 alliance / 1 horde, so the
-		// wire byte is inverted here.
+		// wire byte is inverted here. The entry carries the same value, and
+		// the PLAYER_BYTES_3 arena-faction byte takes it too.
 		entry.ArenaFaction = 1 - uint8(team)
 		s.bgData.InstanceID = entry.InstanceID
 		s.bgData.Team = uint16(team)
+		s.player.ArenaFaction = entry.ArenaFaction
 		// Battleground::AddPlayer (Battleground.cpp:980-1029) ends with
 		// AddOrSetPlayerToCorrectBgGroup (Battleground.cpp:1028): the
 		// entrant joins their team's BG raid (created on first join).
@@ -2171,6 +2173,10 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 			// never calls RemovePlayerAtLeave.
 			if inRoster && waitLeave {
 				s.resurrectLoginBGRelogger(ctx)
+				// RemovePlayerAtLeave ends with SetBGTeam(0)
+				// (Battleground.cpp:918-921), whose arena-faction byte
+				// is 1 (Player.cpp:22458-22461).
+				s.player.ArenaFaction = 1
 			}
 			s.bgData.InstanceID = 0
 			s.bgData.Team = 0
@@ -2223,6 +2229,11 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 			// score-row delete above already carries.
 			if exists && ended {
 				s.resurrectLoginBGRelogger(ctx)
+				// RemovePlayerAtLeave ends with SetBGTeam(0)
+				// (Battleground.cpp:918-921), whose arena-faction byte
+				// is 1 (Player.cpp:22458-22461). The not-found leg
+				// never calls it, so the byte stays 0 there.
+				s.player.ArenaFaction = 1
 			}
 			s.bgData.InstanceID = 0
 			s.bgData.Team = 0
@@ -3384,7 +3395,7 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 	// denied after the arms run, the row is skipped where C++ (whose
 	// TeleportTo failed before setting the semaphore) would insert it.
 	entryTeleportFollows := !fromLogout && !skipEntryTeleport && s.bgData.InstanceID != 0 && s.hasBattlegroundEntryPoint()
-	if !fromLogout && s.server != nil && s.server.Config.BattlegroundCastDeserter && !sessionIsGameMaster(s) {
+	if !fromLogout && s.server != nil && s.server.Config.BattlegroundCastDeserter && !sessionIsGameMasterOn(s) {
 		for i := range s.bgQueues {
 			e := &s.bgQueues[i]
 			if e.Active && !e.IsArena && e.Status == BGStatusInProgress {
@@ -3457,13 +3468,15 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 		s.server.removePlayerFromBGRaid(s)
 		// Battleground.cpp:918-920: SetBattlegroundId(0,
 		// BATTLEGROUND_TYPE_NONE) + SetBGTeam(0). The bgTypeID=NONE term has
-		// no Go field, and SetBGTeam's arena-faction reset dies with the
-		// queue slots deactivated below. The stale instance id previously
+		// no Go field, and SetBGTeam(0) also writes the PLAYER_BYTES_3
+		// arena-faction byte: team 0 == ALLIANCE, so the byte is 1
+		// (Player.cpp:22458-22461). The stale instance id previously
 		// kept gating corpse lootability (death.go), the group/guild BG
 		// gates (group.go, guild.go) and the BG-only spell checks
 		// (spells.go) after the player had already left.
 		s.bgData.InstanceID = 0
 		s.bgData.Team = 0
+		s.player.ArenaFaction = 1
 		// Battleground.cpp:826-828: the C++ removes SPELL_AURA_MOD_SHAPESHIFT
 		// when the player carries spirit of redemption - mirrored exactly,
 		// like the arena-end twin (battleground_arena.go).

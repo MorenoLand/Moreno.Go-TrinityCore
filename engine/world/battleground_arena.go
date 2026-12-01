@@ -1364,6 +1364,10 @@ func (s *Server) removeArenaPlayerAtLeave(ctx context.Context, arena *arenaBattl
 		s.removePlayerFromBGRaid(sess)
 		sess.bgData.InstanceID = 0
 		sess.bgData.Team = 0
+		// RemovePlayerAtLeave ends with SetBGTeam(0)
+		// (Battleground.cpp:918-921), whose arena-faction byte
+		// is 1 (Player.cpp:22458-22461).
+		sess.player.ArenaFaction = 1
 		sess.resetAchievementCriteriaByCondition(criteriaConditionBGMap, arena.MapID)
 		// The team flag and preparation auras addPlayerToArena applies
 		// are stripped on the funnel path (handleArenaPlayerLeave); the

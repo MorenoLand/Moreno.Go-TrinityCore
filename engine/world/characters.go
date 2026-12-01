@@ -2007,6 +2007,10 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	if !s.initialLoginPending && s.bgData.InstanceID != 0 && !teleIsBattlegroundOrArena(mapEntry) {
 		s.bgData.InstanceID = 0
 		s.bgData.Team = 0
+		// SetBGTeam(0) also writes the PLAYER_BYTES_3 arena-faction
+		// byte: team 0 == ALLIANCE, so the byte is 1
+		// (Player.cpp:22458-22461).
+		s.player.ArenaFaction = 1
 	}
 	s.markVisiblePlayers(attachedPlayerGUIDs)
 	s.server.broadcastPlayerCreate(state, s)

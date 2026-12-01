@@ -484,7 +484,7 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		case unitFieldPlayerBytes2:
 			return uint32(state.FacialStyle) | uint32(state.BankBagSlots)<<16 | uint32(state.RestState)<<24, true
 		case unitFieldPlayerBytes3:
-			return uint32(state.Gender) | uint32(uint8(state.DrunkenState))<<8, true
+			return uint32(state.Gender) | uint32(uint8(state.DrunkenState))<<8 | uint32(state.ArenaFaction)<<24, true
 		case unitFieldChosenTitle:
 			return state.ChosenTitle, true
 		case playerFieldFakeInebriation:
@@ -612,6 +612,7 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		case unitFieldPlayerBytes3:
 			state.Gender = uint8(value)
 			state.DrunkenState = state.DrunkenState&0xFF00 | uint16(uint8(value>>8))
+			state.ArenaFaction = uint8(value >> 24)
 		case unitFieldChosenTitle:
 			state.ChosenTitle = value
 		case playerFieldFakeInebriation:
