@@ -1689,7 +1689,14 @@ func (s *session) rewardQuestReputation(ctx context.Context, view questRewardVie
 	if s.player == nil || s.server == nil || s.server.Data == nil {
 		return
 	}
-	team := playerTeam(s.player.Race)
+	// Player::RewardReputation(Quest const*) (Player.cpp:6803) reads
+	// GetTeamId(), i.e. m_team, so a SetFactionForRace override
+	// (Player.cpp:6636) flips the team hack; the 469/67 domain is
+	// playerTeam's, mapped from the effective 0/1 team.
+	team := teamAlliance
+	if effectiveTeamFor(s.player) == 1 {
+		team = teamHorde
+	}
 	for i := 0; i < questRewardFactions; i++ {
 		facID := view.Detail.RewardFactionID[i]
 		if facID == 0 || !isReputationAllowedForQuestTeam(team, facID) {

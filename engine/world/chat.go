@@ -1440,8 +1440,10 @@ func (s *Server) broadcastChat(source, receiver *session, chatType uint8, langua
 				continue
 			}
 			// Reference: Player::TextEmote passes ownTeamOnly =
-			// !HasPermission(RBAC_PERM_TWO_SIDE_INTERACTION_CHAT).
-			if chatType == chatEmote && !source.twoSideChat && value.playerAlliance() != source.playerAlliance() {
+			// !HasPermission(RBAC_PERM_TWO_SIDE_INTERACTION_CHAT), and
+			// the deliverer team is the source's GetTeam() (m_team), so
+			// a SetFactionForRace override flips it.
+			if chatType == chatEmote && !source.twoSideChat && effectiveTeamFor(value.player) != effectiveTeamFor(source.player) {
 				continue
 			}
 		} else if chatType == chatParty || chatType == chatPartyLeader {

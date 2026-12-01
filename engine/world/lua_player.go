@@ -581,9 +581,11 @@ func (s *session) luaPlayer() *scripting.Object {
 	// ChrRaces row (0 when the row is missing). Go stores the race
 	// as a session-lifetime override: effectiveFactionTemplate and
 	// effectiveTeamFor read it, and login recomputes from the player's
-	// own race (Player.cpp:17517), so it does not persist. Team-gated
-	// subsystems that call teamForRace(state.Race) directly (taxi,
-	// chat, reputation) keep the race model.
+	// own race (Player.cpp:17517), so it does not persist. The
+	// reputation arms and the TextEmote own-team filter read
+	// effectiveTeamFor, so they follow the override; other team-gated
+	// subsystems that call teamForRace(state.Race) directly (taxi, the
+	// rest of chat) keep the race model.
 	methods["SetFactionForRace"] = func(_ context.Context, args []any) ([]any, error) {
 		race, err := luaUint32Arg(args, 0)
 		if err != nil {

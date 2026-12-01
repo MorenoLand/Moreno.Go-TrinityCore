@@ -1323,7 +1323,10 @@ func (s *session) rewardKillReputation(ctx context.Context, rep *onkillReputatio
 	if s == nil || s.player == nil || s.server == nil || rep == nil {
 		return
 	}
-	team := teamForRace(s.player.Race)
+	// Player::RewardReputation(Unit*, float) (Player.cpp:6760) reads
+	// GetTeam(), i.e. m_team, so a SetFactionForRace override
+	// (Player.cpp:6636) flips the TeamDependent arms.
+	team := effectiveTeamFor(s.player)
 	championing := s.championingFaction(targetMapID)
 	grant := func(repFaction uint32, repValue int32, maxCap uint8, teamOK bool) {
 		if repFaction == 0 || !teamOK {

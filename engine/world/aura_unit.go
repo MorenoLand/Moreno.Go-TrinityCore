@@ -7,8 +7,9 @@ package world
 // AND every hostility/friendliness verdict (WorldObject::GetReactionTo,
 // Object.cpp:2708-2842) see the forced faction, not the race faction. Falls
 // back to the race faction when no 243 aura is live. Player::GetTeam
-// (m_team) is intentionally untouched — team-gated systems (taxi, chat,
-// reputation) keep the race model. A SetFactionForRace override sits
+// (m_team) is intentionally untouched — team-gated systems other than the
+// reputation arms and the TextEmote own-team filter (taxi, the rest of
+// chat) keep the race model. A SetFactionForRace override sits
 // between the aura and the race faction; GetTeam/IsAlliance/IsHorde
 // read it via effectiveTeamFor, since C++ sets m_team from the
 // given race too.
