@@ -485,12 +485,17 @@ func buildInitialSpells(state playerState) []byte {
 }
 
 func (s *session) buildUnlearnSpells(ctx context.Context, state playerState) []byte {
-	active := make(map[uint32]struct{}, len(state.Spells))
+	// Player::HasSpell (Player.cpp:4164-4169): present, not removed, not
+	// disabled — active is NOT required, so a learned-but-inactive next
+	// rank (superseded by a still-higher rank) still counts.
+	known := make(map[uint32]struct{}, len(state.Spells))
 	inactive := make([]uint32, 0)
 	for _, spell := range state.Spells {
-		if spell.Active && !spell.Disabled {
-			active[spell.ID] = struct{}{}
-		} else if !spell.Active && !spell.Disabled {
+		if spell.Disabled {
+			continue
+		}
+		known[spell.ID] = struct{}{}
+		if !spell.Active {
 			inactive = append(inactive, spell.ID)
 		}
 	}
@@ -528,9 +533,12 @@ func (s *session) buildUnlearnSpells(ctx context.Context, state playerState) []b
 		}
 		next, ok := nextRanks[spellID]
 		if !ok {
-			continue
+			next = s.nextTalentRankSpell(spellID)
+			if next == 0 {
+				continue
+			}
 		}
-		if _, ok := active[next]; !ok {
+		if _, ok := known[next]; !ok {
 			continue
 		}
 		result = append(result, spellID)
@@ -542,6 +550,26 @@ func (s *session) buildUnlearnSpells(ctx context.Context, state playerState) []b
 		packet.WriteU32(spellID)
 	}
 	return packet.Bytes()
+}
+
+// nextTalentRankSpell is the DBC half of SpellMgr::GetNextSpellInChain
+// (SpellMgr.cpp:260-267): LoadSpellTalentRanks (SpellMgr.cpp:800-856)
+// chains talent ranks through Talent.dbc SpellRank columns, and
+// LoadSpellRanks overwrites those entries, so the talent chain only
+// answers when the spell_ranks lookup misses.
+func (s *session) nextTalentRankSpell(spellID uint32) uint32 {
+	if s == nil || s.server == nil || s.server.Data == nil {
+		return 0
+	}
+	talentID, rank, found := s.server.Data.TalentBySpell(spellID)
+	if !found || rank >= 4 {
+		return 0
+	}
+	entry, ok, err := s.server.Data.Talent(talentID)
+	if err != nil || !ok {
+		return 0
+	}
+	return entry.SpellRank[rank+1]
 }
 
 func buildActionButtons(actions [144]uint32) []byte {

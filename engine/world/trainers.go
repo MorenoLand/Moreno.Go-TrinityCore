@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"time"
 
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -432,6 +433,41 @@ func (s *session) learnSpell(ctx context.Context, spellID uint32) {
 	s.learnSpellActive(ctx, spellID, true)
 }
 
+// handlePassiveSpellLearn mirrors Player::HandlePassiveSpellLearn
+// (Player.cpp:3634-3660): a passive is cast only when the current
+// shapeshift form is in the spell's Stances mask (or there is no form
+// and the spell does not need one), and only when the caster aura
+// state holds. A passive with an equipped-item requirement and an
+// aura effect is never cast: it is applied directly when not already
+// present and an item fits the requirements, and skipped otherwise.
+func (s *session) handlePassiveSpellLearn(ctx context.Context, spell wotlk.Spell) bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	stances := uint64(spell.ShapeshiftMask[0]) | uint64(spell.ShapeshiftMask[1])<<32
+	form := uint64(s.player.ShapeshiftForm)
+	needCast := stances == 0 || (form != 0 && stances&(uint64(1)<<(form-1)) != 0) ||
+		(form == 0 && spell.AttributesEx1&spellAttr2NotNeedShapeshift != 0)
+	if spell.EquippedItemClass >= 0 {
+		for _, eff := range spell.Effects {
+			if eff.Aura != 0 {
+				if !s.hasAura(spell.ID) && s.hasItemFitToSpellRequirements(ctx, spell, 0) {
+					if s.auras == nil {
+						s.auras = make(map[uint32]struct{})
+					}
+					s.auras[spell.ID] = struct{}{}
+				}
+				return false
+			}
+		}
+	}
+	// C++ calls the no-caster HasAuraState overload here, so the
+	// per-caster bypass/branch never runs: the unit-wide aura-state
+	// mask decides.
+	return needCast && (spell.CasterAuraState == 0 ||
+		s.unitAuraStateMask()&(uint32(1)<<(spell.CasterAuraState-1)) != 0)
+}
+
 // learnSpellActive is the Player::LearnSpell/Player::AddSpell analog with an
 // explicit active flag (Player.cpp:3661-3666 → AddSpell, Player.cpp:3490+):
 // the row's Active flag is stored, not hardcoded.
@@ -562,10 +598,13 @@ func (s *session) learnSpellActive(ctx context.Context, spellID uint32, active b
 		}
 	}
 
-	// Check if passive spell (TC: if (spellInfo->IsPassive()) CastSpell(this, spellId, true))
+	// Check if passive spell (Player::AddSpell, Player.cpp:3509-3512):
+	// HandlePassiveSpellLearn gates the cast on stance, equipped-item
+	// fit and caster aura state; the item-class arm applies the aura
+	// directly instead of casting.
 	if s.server != nil && s.server.Data != nil {
 		if sp, ok, err := s.server.Data.Spell(spellID); err == nil && ok {
-			if sp.Attributes&0x40 != 0 { // SPELL_ATTR0_PASSIVE
+			if sp.Attributes&spellAttr0Passive != 0 && s.handlePassiveSpellLearn(ctx, sp) {
 				// SendSpellGo (Spell.cpp:4292/4295/4297/4316/4325):
 				// Player.cpp:3509-3512 casts passive learns triggered,
 				// so PENDING applies and CastID is 0 (Spell.cpp:4331/602); POWER_LEFT_SELF applies for the
