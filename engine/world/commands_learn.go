@@ -156,7 +156,12 @@ func (s *session) unlearnSpell(ctx context.Context, spellID uint32) {
 			s.removeAura(penaltyID)
 		}
 	}
-	s.autoUnequipOffhandIfNeeded(ctx)
+	// Player::RemoveSpell (Player.cpp:3892-3893): the offhand recheck at
+	// unlearn runs only when OffhandCheckAtSpellUnlearn is set (default
+	// true, World.cpp:1227).
+	if s.server.Config.OffhandCheckAtSpellUnlearn {
+		s.autoUnequipOffhandIfNeeded(ctx)
+	}
 }
 
 // recompute310FlyerOnUnlearn mirrors the 310-flyer arm of

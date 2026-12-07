@@ -4466,9 +4466,11 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 	// rename-pet legs resolve the pet's owner session. Stay-outs,
 	// verified against the C++ bodies this tick: summon-player 85
 	// (SendSummonRequestFrom reads the summoner's live position and
-	// zone, and the Go summon model resolves both from a player
-	// session — a creature summoner leaves the pending summon
-	// locationless); summon-RAF-friend 152 (m_caster TYPEID_PLAYER
+	// zone; the Go summon model resolves the position from a player
+	// session or a creature motion, and only the packet zone still
+	// falls back to the target's zone for creature summoners — Go has
+	// no Zone2MapCoordinates bridge for sMapMgr->GetZoneId);
+	// summon-RAF-friend 152 (m_caster TYPEID_PLAYER
 	// gate); create-tamed-pet 153 (hunter player target with no pet
 	// plus CreateTamedPetFrom/SetMinion/talent init, unmodeled);
 	// extra-attacks 19 (the bank lives on the caster session only,

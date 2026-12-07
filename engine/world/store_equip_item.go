@@ -143,8 +143,11 @@ func (s *session) sendStoredItemTimeUpdate(ctx context.Context, itemGUID uint64,
 	if s == nil || s.player == nil || itemGUID == 0 || s.server == nil {
 		return
 	}
-	duration := s.server.itemTemplateDuration(ctx, entry)
-	if duration <= 0 {
+	// Item::SendTimeUpdate pushes the REMAINING ITEM_FIELD_DURATION, not
+	// the template value: a re-stored item with partial time left must
+	// not restart the client countdown from the full template duration.
+	var duration int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(duration, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&duration); err != nil || duration <= 0 {
 		return
 	}
 	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_TIME_UPDATE), protocol.BuildItemTimeUpdate(itemGUID|(uint64(0x4000)<<48), uint32(duration)), true)
@@ -455,7 +458,7 @@ func (s *session) equipItem(ctx context.Context, playerGUID uint64, pos uint16, 
 // slot), pushes the inventory update when in world, and runs Titan's Grip
 // plus the equip achievements and the Eluna hook. Unlike EquipItem it has no
 // IsAlive gate, no _ApplyItemMods, no weapon-switch GCD and no equip
-// cooldown. AddEnchantmentDurations / AddItemDurations have no Go arms.
+// cooldown. AddEnchantmentDurations has no Go arm.
 func (s *session) quickEquipItem(ctx context.Context, playerGUID uint64, pos uint16, itemGUID uint64, entry uint32) {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || itemGUID == 0 {
 		return
@@ -471,6 +474,10 @@ func (s *session) quickEquipItem(ctx context.Context, playerGUID uint64, pos uin
 	if !self {
 		return
 	}
+	// Player::QuickEquipItem (Player.cpp:12431-12433) calls
+	// AddItemDurations first, before visualizing the item: a duration
+	// item equipped at login pushes its remaining time at once.
+	s.sendEquippedItemTimeUpdate(ctx, int64(itemGUID))
 	s.syncEquipmentCache(ctx)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -2240,6 +2241,18 @@ func (s *session) updateOfflineRealtimeItemDurations(ctx context.Context, state 
 	rows.Close()
 	for _, item := range items {
 		if item.duration <= elapsed {
+			// Item::UpdateDuration (Item.cpp:305-320) fires OnItemExpire
+			// before DestroyItem, and the offline realtime arm runs it at
+			// login (Player.cpp:17989: UpdateItemDuration(time_diff,
+			// true)); the online tick already mirrors both hooks. The
+			// player object is nil this early in login (playerLoaded is
+			// set after loadPlayerState), so the expire hook receives a
+			// nil player — pushValue maps it to Lua nil — while the
+			// entry still identifies the item. OnRemove follows, as in
+			// the online tick; the item row still exists, so the remove
+			// hook can resolve its object.
+			s.fireItemEvent(ctx, uint32(item.entry), scripting.ItemEventOnExpire, s.luaPlayer(), uint32(item.entry))
+			s.fireItemRemoveHook(ctx, uint64(item.guid))
 			if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", state.GUID, item.guid); err != nil {
 				return err
 			}

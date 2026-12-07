@@ -2713,6 +2713,16 @@ func (s *session) sendSummonRequest(summonerGUID uint64, zoneID uint32) {
 			s.summonLocSet = true
 		}
 	}
+	// Player::SendSummonRequestFrom (Player.cpp:23820) relocates to the
+	// summoner whatever its type is; a creature summoner has no player
+	// session, so resolve its live motion on the target's map instead.
+	if !s.summonLocSet {
+		if motion := s.findCreatureMotion(summonerGUID); motion != nil {
+			s.summonMap = motion.Map
+			s.summonX, s.summonY, s.summonZ, s.summonO = motion.X, motion.Y, motion.Z, motion.Orientation
+			s.summonLocSet = true
+		}
+	}
 	buf := protocol.NewBuffer(16)
 	buf.WriteU64(summonerGUID)
 	buf.WriteU32(zoneID)
@@ -2792,6 +2802,11 @@ func (s *session) handleSummonResponse(ctx context.Context, payload []byte) bool
 		summonerSess := s.server.findSessionByGUID(summonerGUID)
 		if summonerSess != nil && summonerSess.playerLoaded && summonerSess.player != nil {
 			s.teleportTo(summonerSess.player.Map, summonerSess.player.X, summonerSess.player.Y, summonerSess.player.Z, summonerSess.player.Orientation)
+		} else if motion := s.findCreatureMotion(summonerGUID); motion != nil {
+			// A creature summoner resolved at request time is covered by
+			// the stored snapshot above; this is the pre-fix request /
+			// moved-creature fallback, resolved on the target's map.
+			s.teleportTo(motion.Map, motion.X, motion.Y, motion.Z, motion.Orientation)
 		}
 	}
 	return true

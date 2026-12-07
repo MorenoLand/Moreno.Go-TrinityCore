@@ -385,6 +385,12 @@ func (s *session) autoUnequipOffhandIfNeededForced(ctx context.Context, force bo
 			}
 		}
 	}
+	// Titan's Grip is set by learning 46917 (Spell::EffectTitanGrip),
+	// so the spell-known check is the faithful derivation when the
+	// Spell DBC lookup fails — items.go derives it the same way.
+	if !canTitanGrip && playerHasSpell(s.player, 46917) {
+		canTitanGrip = true
+	}
 	force = force || (!canDualWield && (offInvType == invTypeWeapon || offInvType == invTypeWeaponOffhand))
 	if !force && (canTitanGrip || (offInvType != invType2HWeapon && mainInvType != invType2HWeapon)) {
 		return false

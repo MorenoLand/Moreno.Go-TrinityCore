@@ -3662,6 +3662,7 @@ func (s *session) removeItemDependentAuras(ctx context.Context, removedItemGUID 
 	var castSpellIDs []uint32
 	var channelSpell wotlk.Spell
 	hasChannel := false
+	repeatID := s.autoRepeatSpell
 	if s.activeCast != nil {
 		castSpellIDs = append(castSpellIDs, s.activeCast.SpellID)
 	}
@@ -3692,6 +3693,19 @@ func (s *session) removeItemDependentAuras(ctx context.Context, removedItemGUID 
 	}
 	if channelStop {
 		s.interruptCurrentChannel()
+	}
+	// Player.cpp:24014-24018 covers all CURRENT_MAX_SPELL slots; the
+	// autorepeat slot (CURRENT_AUTOREPEAT_SPELL) is a live spell like
+	// the cast/channel ones — a wand's Shoot requires the wand
+	// equipped, so unequipping it must stop the repeat, with the
+	// cancel broadcast the other clear sites send.
+	if repeatID != 0 {
+		if spell, found, err := s.server.Data.Spell(repeatID); err == nil && found &&
+			spell.EquippedItemClass >= 0 && !fits(spell) {
+			s.autoRepeatSpell = 0
+			s.autoRepeatTarget = 0
+			s.sendAutoRepeatCancel(s.playerGUID)
+		}
 	}
 }
 
