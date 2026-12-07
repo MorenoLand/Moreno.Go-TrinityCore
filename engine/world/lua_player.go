@@ -5374,9 +5374,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// Player.h:1906; Player.cpp:23647-23654, 23554-23562): InArena is
 	// a live arena roster, InBattleground is the same entered pair
 	// GetBattlegroundId reads (bgInstanceID != 0 in C++), and
-	// InBattlegroundQueue is any queue slot still waiting or invited
-	// (WaitQueue/WaitJoin; entered slots read InProgress, left slots
-	// read None, so neither counts as queued).
+	// InBattlegroundQueue is any active queue slot (Player.cpp:23554-23562):
+	// the queue id is NOT removed on join — RemoveBattlegroundQueueId runs
+	// only on leaving (Battleground.cpp:892) — so an entered slot (Status
+	// InProgress) still counts as queued, same as inBattlegroundQueue.
 	methods["InArena"] = luaNoArgs(func() any {
 		return s.server != nil && s.server.findArenaStateForPlayer(s.playerGUID) != nil
 	})
@@ -5385,13 +5386,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		return id != 0
 	})
 	methods["InBattlegroundQueue"] = luaNoArgs(func() any {
-		for i := range s.bgQueues {
-			e := &s.bgQueues[i]
-			if e.Active && (e.Status == BGStatusWaitQueue || e.Status == BGStatusWaitJoin) {
-				return true
-			}
-		}
-		return false
+		return s.inBattlegroundQueue()
 	})
 	// Player:IsInArenaTeam (PlayerMethods.h:430-436; Player.h:1571;
 	// ArenaTeam.h:114): the argument is a SLOT index, not a team type —
