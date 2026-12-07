@@ -771,7 +771,10 @@ func (s *Server) atGroupKillRewardDistance(member *session, target combatTarget,
 	if s == nil || member == nil || member.player == nil || !ResolveGroupXPMapEligibility(member.player.Map, target.Map, member.player.InstanceID, rewardInstance) {
 		return false
 	}
-	distance := ResolveGroupXPDistance(distance3D(member.player.X, member.player.Y, member.player.Z, target.X, target.Y, target.Z), float64(member.player.CombatReach), float64(target.CombatReach))
+	// Player::IsAtGroupRewardDistance (Player.cpp:24165-24166) anchors
+	// on the member's corpse while dead, not the ghost position.
+	ax, ay, az := groupRewardAnchorPos(member)
+	distance := ResolveGroupXPDistance(distance3D(ax, ay, az, target.X, target.Y, target.Z), float64(member.player.CombatReach), float64(target.CombatReach))
 	return dungeon || distance <= s.Config.MaxGroupXPDistance
 }
 
@@ -845,14 +848,12 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 			targetMapIsDungeon, targetMapIsRaid, targetMapIsBattleground = mapInfo.IsDungeon(), mapInfo.IsRaid(), mapInfo.IsBattleground()
 		}
 	}
-	// KillRewarder::_InitXP (KillRewarder.cpp:119-124): off battlegrounds a
-	// vehicle-mounted killer zeroes the XP init while honor, reputation and
-	// kill credit still fire; on battlegrounds (XP-only rewards) the zero XP
-	// skips the reward entirely.
+	// KillRewarder::_InitXP (KillRewarder.cpp:121-129): on battlegrounds
+	// the XP init is computed regardless of vehicle (the vehicle arm
+	// zeroes it only off battlegrounds); off battlegrounds a
+	// vehicle-mounted killer zeroes the XP init while honor, reputation
+	// and kill credit still fire.
 	vehicleNoXP := s.player.VehicleGUID != 0 && !targetMapIsBattleground
-	if s.player.VehicleGUID != 0 && targetMapIsBattleground {
-		return
-	}
 	// KillRewarder::_RewardReputation (KillRewarder.cpp:179-184): skipped on
 	// battlegrounds and when the victim disables reputation gain
 	// (Creature::IsReputationGainDisabled, Creature.h:321).
@@ -984,29 +985,38 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 		groupRate = ResolveGroupXPRate(count, targetMapIsRaid && isRaidGroup)
 	}
 	if !vehicleNoXP {
-		if count == 0 || sumLevel == 0 || maxNonGrayLevel == 0 {
+		// KillRewarder::_RewardGroup (KillRewarder.cpp:227-237): the
+		// group reward proceeds off battlegrounds whenever _maxLevel
+		// is nonzero, even when the XP init is zero (gray victim or
+		// zeroed base XP) — reputation, honor and kill credit still
+		// fire via _RewardPlayer. Only the XP loop itself is gated
+		// on a nonzero init, so the zero-XP arms fall through to the
+		// reputation loop below. _maxLevel == 0 (no counted member)
+		// still skips the whole reward, matching `if (_maxLevel)`.
+		if count == 0 || sumLevel == 0 {
 			return
 		}
-		baseXP := s.server.killXPGain(ctx, maxNonGrayLevel, mobLevel)
-		baseXP = s.server.adjustCreatureKillXP(ctx, target, creatureEntry, baseXP)
-		if baseXP == 0 {
-			return
-		}
-		for _, member := range recipients {
-			// KillRewarder::_RewardXP (KillRewarder.cpp:142-151): a dead
-			// member's share is zeroed in the group case — no XP is granted,
-			// but the member already counted in the denominators above.
-			if member.session.isDeadOrGhost() {
-				continue
-			}
-			share := ResolveGroupXPShare(baseXP, member.level, sumLevel, maxLevel, maxNonGrayLevel, groupRate)
-			if share == 0 {
-				continue
-			}
-			share = uint32(float32(share) * member.session.experienceAuraMultiplier())
-			share = member.session.applyNpcBotXPReduction(share)
-			if share > 0 {
-				member.session.grantXPWithVictimGroup(ctx, share, target.GUID, true)
+		if maxNonGrayLevel != 0 {
+			baseXP := s.server.killXPGain(ctx, maxNonGrayLevel, mobLevel)
+			baseXP = s.server.adjustCreatureKillXP(ctx, target, creatureEntry, baseXP)
+			if baseXP != 0 {
+				for _, member := range recipients {
+					// KillRewarder::_RewardXP (KillRewarder.cpp:142-151): a dead
+					// member's share is zeroed in the group case — no XP is granted,
+					// but the member already counted in the denominators above.
+					if member.session.isDeadOrGhost() {
+						continue
+					}
+					share := ResolveGroupXPShare(baseXP, member.level, sumLevel, maxLevel, maxNonGrayLevel, groupRate)
+					if share == 0 {
+						continue
+					}
+					share = uint32(float32(share) * member.session.experienceAuraMultiplier())
+					share = member.session.applyNpcBotXPReduction(share)
+					if share > 0 {
+						member.session.grantXPWithVictimGroup(ctx, share, target.GUID, true)
+					}
+				}
 			}
 		}
 	}
@@ -1557,7 +1567,7 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
 			tapPlayerGUID, tapGroupID = motion.TapPlayerGUID, motion.TapGroupID
 		}
-		s.server.grantChannelDeathItems(ctx, deathAuras, mobLevel, true, tapPlayerGUID, tapGroupID)
+		s.server.grantChannelDeathItems(ctx, deathAuras, mobLevel, true, tapPlayerGUID, tapGroupID, creatureType == creatureTypeCritter || s.server.isTotemGUID(target.GUID))
 		// RemoveAllAurasOnDeath (Unit.cpp): death-persistent auras
 		// (SPELL_ATTR3_DEATH_PERSISTENT) survive the strip.
 		s.server.clearCreatureAurasOnDeath(key)
@@ -3746,7 +3756,7 @@ func (s *session) handleEffectKillCredit(ctx context.Context, targetGUID uint64,
 	if targetSess == nil {
 		return
 	}
-	targetSess.grantKillCreditMonster(ctx, entry, targetGUID)
+	targetSess.grantKillCreditMonster(ctx, entry, 0)
 }
 
 // resolveKillCreditTarget resolves the player session for a kill-credit
@@ -3810,7 +3820,7 @@ func (s *session) handleEffectKillCreditGroup(ctx context.Context, targetGUID ui
 	}
 
 	if targetSess.groupID == 0 || targetSess.server == nil {
-		targetSess.grantKillCreditMonster(ctx, entry, targetGUID)
+		targetSess.grantKillCreditMonster(ctx, entry, 0)
 		return
 	}
 	tx, ty, tz := targetSess.player.X, targetSess.player.Y, targetSess.player.Z
@@ -3829,7 +3839,7 @@ func (s *session) handleEffectKillCreditGroup(ctx context.Context, targetGUID ui
 		if m.isDeadOrGhost() && m.player.hasCorpse {
 			continue
 		}
-		m.grantKillCreditMonster(ctx, entry, targetGUID)
+		m.grantKillCreditMonster(ctx, entry, 0)
 	}
 }
 

@@ -572,7 +572,7 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 				deathAuras = append(deathAuras, aura)
 			}
 			s.auraMu.Unlock()
-			s.grantChannelDeathItems(ctx, deathAuras, m.Level, true, m.TapPlayerGUID, m.TapGroupID)
+			s.grantChannelDeathItems(ctx, deathAuras, m.Level, true, m.TapPlayerGUID, m.TapGroupID, m.CreatureType == creatureTypeCritter || m.IsTotem)
 			s.clearCreatureAurasOnDeath(key)
 			s.removeThreatVictimFromAllLists(key.Map, key.InstanceID, key.GUID)
 			// Unit::setDeathState (Unit.cpp:8901-8911) clears — the funnel leg,

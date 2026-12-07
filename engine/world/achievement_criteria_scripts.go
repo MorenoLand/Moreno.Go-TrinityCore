@@ -311,14 +311,28 @@ func checkAchievementCriteriaScript(name string, source, target *session, victim
 		return source.duelPartner != 0 && source.duelMounted
 
 	case "achievement_killed_exp_or_honor_target": // achievement_scripts.cpp:282-292
-		// Player::isHonorOrXPTarget (Player.cpp:24064-24083): the victim must be
-		// above the killer's gray level. Player victims are never critters or
-		// totems; a nonzero MinCreatureScaledXpRatio lets gray-level victims
-		// pass (Player.cpp:24070), the same verdict as the kill path in death.go.
-		if source == nil || source.player == nil || target == nil || target.player == nil {
+		// Player::isHonorOrXPTarget (Player.cpp:24064-24083) over the
+		// Unit* target: player victims take the gray gate only;
+		// creature victims additionally fail as critters or totems
+		// and pass as NPCBots/NPCBot pets. A nonzero
+		// MinCreatureScaledXpRatio lets gray-level victims pass
+		// (Player.cpp:24070), the same verdict as the kill path.
+		if source == nil || source.player == nil {
 			return false
 		}
-		return uint32(target.player.Level) > grayLevel(uint32(source.player.Level)) || creatureScaledXPRatio(source.server) > 0
+		if target != nil && target.player != nil {
+			return uint32(target.player.Level) > grayLevel(uint32(source.player.Level)) || creatureScaledXPRatio(source.server) > 0
+		}
+		if victim == nil {
+			return false
+		}
+		if victim.Level <= grayLevel(uint32(source.player.Level)) && creatureScaledXPRatio(source.server) == 0 {
+			return false
+		}
+		if victim.FlagsExtra&npcbotCreatureFlagMask != 0 {
+			return true
+		}
+		return victim.CreatureType != creatureTypeCritter && !victim.IsTotem
 
 	case "achievement_sickly_gazelle": // achievement_scripts.cpp:153-169
 		// The kill target is a mounted player (target->ToPlayer()->IsMounted()).

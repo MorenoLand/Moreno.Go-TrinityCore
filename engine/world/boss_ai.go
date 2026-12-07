@@ -12194,7 +12194,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 				deathAuras = append(deathAuras, aura)
 			}
 			s.auraMu.Unlock()
-			s.grantChannelDeathItems(ctx, deathAuras, uint32(victimLevel), true, live.TapPlayerGUID, live.TapGroupID)
+			s.grantChannelDeathItems(ctx, deathAuras, uint32(victimLevel), true, live.TapPlayerGUID, live.TapGroupID, live.CreatureType == creatureTypeCritter || live.IsTotem)
 			s.clearCreatureAurasOnDeath(victimKey)
 			s.removeThreatVictimFromAllLists(m.Map, m.InstanceID, guid)
 			s.clearCreatureDeathState(live)
@@ -12459,7 +12459,7 @@ func (s *Server) creatureInstaKillVictim(ctx context.Context, m *creatureMotion,
 		deathAuras = append(deathAuras, aura)
 	}
 	s.auraMu.Unlock()
-	s.grantChannelDeathItems(ctx, deathAuras, tm.Level, true, tm.TapPlayerGUID, tm.TapGroupID)
+	s.grantChannelDeathItems(ctx, deathAuras, tm.Level, true, tm.TapPlayerGUID, tm.TapGroupID, tm.CreatureType == creatureTypeCritter || tm.IsTotem)
 	s.clearCreatureAurasOnDeath(deathKey)
 	s.removeThreatVictimFromAllLists(tm.Map, tm.InstanceID, tm.GUID)
 	// Unit::setDeathState (Unit.cpp:8901-8911) clears — the funnel leg,

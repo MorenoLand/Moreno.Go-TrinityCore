@@ -2642,7 +2642,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 			deathAuras = append(deathAuras, aura)
 		}
 		s.auraMu.Unlock()
-		s.grantChannelDeathItems(ctx, deathAuras, uint32(victimLevel), true, live.TapPlayerGUID, live.TapGroupID)
+		s.grantChannelDeathItems(ctx, deathAuras, uint32(victimLevel), true, live.TapPlayerGUID, live.TapGroupID, live.CreatureType == creatureTypeCritter || live.IsTotem)
 		s.clearCreatureAurasOnDeath(victimKey)
 		s.removeThreatVictimFromAllLists(motion.Map, motion.InstanceID, victimGUID)
 		// Unit::setDeathState (Unit.cpp:8901-8911) clears — the funnel leg,
@@ -3962,7 +3962,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 				deathAuras = append(deathAuras, aura)
 			}
 			s.auraMu.Unlock()
-			s.grantChannelDeathItems(ctx, deathAuras, motion.Level, true, live.TapPlayerGUID, live.TapGroupID)
+			s.grantChannelDeathItems(ctx, deathAuras, motion.Level, true, live.TapPlayerGUID, live.TapGroupID, motion.CreatureType == creatureTypeCritter || motion.IsTotem)
 			s.clearCreatureAurasOnDeath(motionKey)
 			s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
 			// Unit::setDeathState (Unit.cpp:8901-8911) clears — the funnel leg,

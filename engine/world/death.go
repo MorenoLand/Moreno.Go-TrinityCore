@@ -77,7 +77,7 @@ const (
 // both the player-death (killPlayer) and creature-death (onCreatureKilled)
 // paths. auras are the victim's pre-strip aura records; tapPlayerGUID/
 // tapGroupID are the dead creature's tap (unused for player victims).
-func (s *Server) grantChannelDeathItems(ctx context.Context, auras []*activeAura, victimLevel uint32, victimIsCreature bool, tapPlayerGUID, tapGroupID uint64) {
+func (s *Server) grantChannelDeathItems(ctx context.Context, auras []*activeAura, victimLevel uint32, victimIsCreature bool, tapPlayerGUID, tapGroupID uint64, victimIsCritterOrTotem bool) {
 	if s == nil || s.Data == nil || len(auras) == 0 {
 		return
 	}
@@ -112,11 +112,15 @@ func (s *Server) grantChannelDeathItems(ctx context.Context, auras []*activeAura
 			count := uint32(amount)
 			if effect.ItemType == soulShardItemID {
 				// Soul Shard only from units that grant XP or honor
-				// (Player::isHonorOrXPTarget, Player.cpp:24064-24083); the
-				// critter/totem exclusion has no Go creature-type model, so
-				// the gray-level gate is the modeled arm; a nonzero
-				// MinCreatureScaledXpRatio lets gray-level victims pass.
+				// (Player::isHonorOrXPTarget, Player.cpp:24064-24083):
+				// the gray-level gate, then the critter/totem
+				// exclusion (the victim's type rides the caller's
+				// motion); a nonzero MinCreatureScaledXpRatio lets
+				// gray-level victims pass.
 				if victimLevel <= grayLevel(uint32(caster.player.Level)) && creatureScaledXPRatio(s) == 0 {
+					continue
+				}
+				if victimIsCritterOrTotem {
 					continue
 				}
 				if victimIsCreature && tapPlayerGUID != caster.playerGUID && (tapGroupID == 0 || tapGroupID != caster.groupID) {
@@ -1305,7 +1309,7 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 	// AuraEffect::HandleChannelDeathItem remove-by-death leg
 	// (SpellAuraEffects.cpp:4690): 86 auras on the dying player grant their
 	// items to the aura casters; runs before RemoveAllAurasOnDeath's strip.
-	s.server.grantChannelDeathItems(ctx, s.loadedAuras(), uint32(s.player.Level), false, 0, 0)
+	s.server.grantChannelDeathItems(ctx, s.loadedAuras(), uint32(s.player.Level), false, 0, 0, false)
 	if spiritOfRedemption {
 		// Unit::Kill Spirit of Redemption arm (Unit.cpp:11302-11314):
 		// RemoveAllAurasOnDeath, then CastSpell(27827). Go holds no passive

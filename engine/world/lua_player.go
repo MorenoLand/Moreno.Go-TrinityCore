@@ -7674,9 +7674,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// Creature victims additionally fail as live
 	// totems (isTotemGUID) or critters (creature_template.type 8, the
 	// live-motion CreatureType twin); player victims take the gray
-	// gate only, and the NPCBot arm has no Go counterpart. A missing
+	// gate only; NPCBot/NPCBot-pet victims pass before the critter/totem
+	// exclusion (Player.cpp:24076-24077). A missing
 	// or non-unit argument errors like Eluna's CHECKOBJ<Unit>.
-	methods["IsHonorOrXPTarget"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["IsHonorOrXPTarget"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("unit is required")
 		}
@@ -7695,11 +7696,21 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{false}, nil
 		}
 		if obj.Type == "Creature" {
+			entry, hasEntry := objectUint32Field(obj, "Entry")
+			// Player::isHonorOrXPTarget (Player.cpp:24076-24077):
+			// NPCBot and NPCBot-pet victims count as XP/honor targets
+			// before the critter/totem exclusion
+			// (Creature::IsNPCBotOrPet, Creature.cpp:3555-3558:
+			// flags_extra NPCBOT/NPCBOT_PET).
+			if hasEntry {
+				if flagsExtra, ok := s.npcTemplateGate(ctx, entry); ok && flagsExtra&npcbotCreatureFlagMask != 0 {
+					return []any{true}, nil
+				}
+			}
 			guid, _ := objectUint64Field(obj, "GUID")
 			if s.server != nil && s.server.isTotemGUID(guid) {
 				return []any{false}, nil
 			}
-			entry, hasEntry := objectUint32Field(obj, "Entry")
 			if hasEntry && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 				var creatureType int64
 				if err := s.server.WorldStore.DB.QueryRow("SELECT COALESCE(type, 0) FROM creature_template WHERE entry = ?", entry).Scan(&creatureType); err == nil && uint32(creatureType) == creatureTypeCritter {

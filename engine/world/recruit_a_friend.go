@@ -56,7 +56,9 @@ func (s *session) getsRecruitAFriendBonus(forXP bool) bool {
 // (Player.cpp:24175-24183): same map instance (WorldObject::IsInMap), and
 // the member within MaxRecruitAFriendBonusDistance of the member's corpse
 // when dead, else of the member itself ("member (alive or dead) or his
-// corpse at req. distance", Player.cpp:24100).
+// corpse at req. distance", Player.cpp:24100). The distance is
+// WorldObject::GetDistance (Object.cpp:1169-1173): 3D distance minus
+// both combat reaches, clamped at 0.
 func (s *session) recruitAFriendInRange(ms *session, maxDist float64) bool {
 	if s == nil || ms == nil || s.player == nil || ms.player == nil {
 		return false
@@ -64,9 +66,10 @@ func (s *session) recruitAFriendInRange(ms *session, maxDist float64) bool {
 	if s.player.Map != ms.player.Map || s.player.InstanceID != ms.player.InstanceID {
 		return false
 	}
-	px, py, pz := ms.player.X, ms.player.Y, ms.player.Z
-	if ms.isDeadOrGhost() && (ms.player.corpseX != 0 || ms.player.corpseY != 0 || ms.player.corpseZ != 0) {
-		px, py, pz = ms.player.corpseX, ms.player.corpseY, ms.player.corpseZ
-	}
-	return distance3D(s.player.X, s.player.Y, s.player.Z, px, py, pz) <= maxDist
+	// The corpse anchor rides groupRewardAnchorPos (hasCorpse, not
+	// nonzero coords — the corpse snapshot survives reclaim, so a
+	// stale snapshot must not anchor a member with no corpse).
+	px, py, pz := groupRewardAnchorPos(ms)
+	distance := ResolveGroupXPDistance(distance3D(s.player.X, s.player.Y, s.player.Z, px, py, pz), float64(s.player.CombatReach), float64(ms.player.CombatReach))
+	return distance <= maxDist
 }

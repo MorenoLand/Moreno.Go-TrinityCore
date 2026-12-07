@@ -2996,7 +2996,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 					deathAuras = append(deathAuras, aura)
 				}
 				s.auraMu.Unlock()
-				s.grantChannelDeathItems(ctx, deathAuras, victim.Level, true, victim.TapPlayerGUID, victim.TapGroupID)
+				s.grantChannelDeathItems(ctx, deathAuras, victim.Level, true, victim.TapPlayerGUID, victim.TapGroupID, victim.CreatureType == creatureTypeCritter || victim.IsTotem)
 				s.clearCreatureAurasOnDeath(deathKey)
 				// ThreatManager::RemoveMeFromThreatLists (ThreatManager.cpp:690-697):
 				// this path skips onCreatureKilled, so the death-side victim

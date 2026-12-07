@@ -57,9 +57,9 @@ type bgPlayerScore struct {
 // takes +1 honorable kills (C++ iterates m_Players, not the killer's group:
 // creditedPlayer == killer is the only skip). IsAtGroupRewardDistance
 // (Player.cpp:24160-24170) needs the same map and, for non-dungeon maps,
-// raw position distance within CONFIG_GROUP_XP_DISTANCE; battleground maps
-// are not dungeons (Map.dbc instance type battleground), so no dungeon arm
-// applies. C++ UpdatePlayerScore no-ops for players absent from PlayerScores;
+// corpse-anchored, reach-subtracted distance within
+// CONFIG_GROUP_XP_DISTANCE; battleground maps are not dungeons (Map.dbc
+// instance type battleground), so no dungeon arm applies. C++ UpdatePlayerScore no-ops for players absent from PlayerScores;
 // Go creates the row on demand, the per-map getOrCreate convention.
 func (s *Server) recordBGKillPlayerScores(victim, killer *session) {
 	if s == nil || victim == nil || victim.player == nil {
@@ -116,7 +116,12 @@ func (s *Server) recordBGKillPlayerScores(victim, killer *session) {
 		if teamForRace(member.player.Race) != killerTeam {
 			continue
 		}
-		if distance3D(member.player.X, member.player.Y, member.player.Z, victim.player.X, victim.player.Y, victim.player.Z) > s.Config.MaxGroupXPDistance {
+		// Player::IsAtGroupRewardDistance (Player.cpp:24160-24173):
+		// the member's corpse anchors while dead (not the ghost
+		// position), and WorldObject::GetDistance subtracts both
+		// combat reaches (Object.cpp:1169-1173).
+		mx, my, mz := groupRewardAnchorPos(member)
+		if ResolveGroupXPDistance(distance3D(mx, my, mz, victim.player.X, victim.player.Y, victim.player.Z), float64(member.player.CombatReach), float64(victim.player.CombatReach)) > s.Config.MaxGroupXPDistance {
 			continue
 		}
 		memberScore := table[member.playerGUID]
