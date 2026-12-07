@@ -1485,8 +1485,9 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 			return false, nil
 		}
 		return (row.Value1 == 0 && int64(s.player.StandState) == row.Value2) || (row.Value1 == 1 && row.Value2 == 0 && s.player.StandState == 0), nil
-	case 43: // CONDITION_DAILY_QUEST_DONE
-		return false, nil
+	case 43: // CONDITION_DAILY_QUEST_DONE (ConditionMgr.cpp:518:
+		// condMeets = player->IsDailyQuestDone(ConditionValue1))
+		return s.isDailyQuestDone(ctx, uint32(row.Value1)), nil
 	case 44: // CONDITION_CHARMED
 		return s.hasAuraType(spellAuraCharm), nil
 	case 45: // CONDITION_PET_TYPE (ConditionMgr.cpp:527-533: (1 << pet->getPetType()) & ConditionValue1)

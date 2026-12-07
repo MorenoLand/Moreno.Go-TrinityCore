@@ -337,6 +337,27 @@ func (s *session) isQuestRewarded(ctx context.Context, questID uint32) bool {
 	return state.Rewarded
 }
 
+// isDailyQuestDone mirrors Player::IsDailyQuestDone (Player.cpp:23464-23479):
+// the quest template must exist, then the 25 PLAYER_FIELD_DAILY_QUESTS_1
+// slots are scanned for the quest id. DF quests are never done by this
+// function — C++ never consults m_DFQuests here. Sole C++ caller is the
+// CONDITION_DAILY_QUEST_DONE arm (ConditionMgr.cpp:518).
+func (s *session) isDailyQuestDone(ctx context.Context, questID uint32) bool {
+	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return false
+	}
+	var exists int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM quest_template WHERE ID = ? LIMIT 1", questID).Scan(&exists); err != nil {
+		return false
+	}
+	for _, id := range s.player.DailyQuests {
+		if id == questID {
+			return true
+		}
+	}
+	return false
+}
+
 // getQuestRewardStatus mirrors Player::GetQuestRewardStatus
 // (Player.cpp:16115-16128): for repeatable quests the rewarded flag is only
 // consulted to suppress repeat XP (Player.cpp:15399-15401), so the dialog and
@@ -351,10 +372,9 @@ func (s *session) getQuestRewardStatus(ctx context.Context, questID uint32) bool
 	if isSeasonalQuestSort(int32(t.zoneOrSort)) &&
 		s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil &&
 		s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		var eventEntry sql.NullInt64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT eventEntry FROM game_event_seasonal_questrelation WHERE questId = ?", questID).Scan(&eventEntry); err == nil && eventEntry.Valid && eventEntry.Int64 > 0 {
+		if eventID, ok, _ := s.seasonalEventIDForQuest(ctx, questID); ok && eventID > 0 {
 			var count int64
-			_ = s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, eventEntry.Int64).Scan(&count)
+			_ = s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, eventID).Scan(&count)
 			return count > 0
 		}
 		// No seasonal relation row: the quest has no event, so
@@ -436,17 +456,17 @@ func (s *session) canTakeQuest(ctx context.Context, questID uint32) (bool, error
 	}
 
 	// 1. Seasonal / World Event checks
-	var eventEntry sql.NullInt64
-	if err := wdb.QueryRowContext(ctx, "SELECT eventEntry FROM game_event_seasonal_questrelation WHERE questId = ?", questID).Scan(&eventEntry); err == nil && eventEntry.Valid && eventEntry.Int64 > 0 {
+	if eventID, ok, _ := s.seasonalEventIDForQuest(ctx, questID); ok && eventID > 0 {
 		var count int64
-		if s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, eventEntry.Int64).Scan(&count) == nil && count > 0 {
+		if s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, eventID).Scan(&count) == nil && count > 0 {
 			return false, nil
 		}
 		activeEvents := s.server.cachedActiveGameEvents(ctx)
-		if _, active := activeEvents[eventEntry.Int64]; !active {
+		if _, active := activeEvents[eventID]; !active {
 			return false, nil
 		}
 	}
+	var eventEntry sql.NullInt64
 	if err := wdb.QueryRowContext(ctx, "SELECT eventEntry FROM game_event_creature_quest WHERE quest = ?", questID).Scan(&eventEntry); err == nil && eventEntry.Valid && eventEntry.Int64 > 0 {
 		activeEvents := s.server.cachedActiveGameEvents(ctx)
 		if _, active := activeEvents[eventEntry.Int64]; !active {
@@ -975,8 +995,8 @@ func (s *session) canSeeStartQuest(ctx context.Context, questID uint32) bool {
 		}
 	}
 	var eventEntry sql.NullInt64
-	if err := wdb.QueryRowContext(ctx, "SELECT eventEntry FROM game_event_seasonal_questrelation WHERE questId = ?", questID).Scan(&eventEntry); err == nil && eventEntry.Valid && eventEntry.Int64 > 0 {
-		if _, active := s.server.cachedActiveGameEvents(ctx)[eventEntry.Int64]; !active {
+	if eventID, ok, _ := s.seasonalEventIDForQuest(ctx, questID); ok && eventID > 0 {
+		if _, active := s.server.cachedActiveGameEvents(ctx)[eventID]; !active {
 			return false
 		}
 	}
@@ -1017,13 +1037,10 @@ func (s *session) satisfyQuestRepeatGates(ctx context.Context, questID uint32, q
 		}
 	}
 	// Seasonal: game_event_seasonal_questrelation.
-	if wdb := s.server.WorldStore.DB; wdb != nil {
-		var eventEntry sql.NullInt64
-		if wdb.QueryRowContext(ctx, "SELECT eventEntry FROM game_event_seasonal_questrelation WHERE questId = ?", questID).Scan(&eventEntry) == nil && eventEntry.Valid && eventEntry.Int64 > 0 {
-			var done int64
-			if cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, eventEntry.Int64).Scan(&done) == nil && done > 0 {
-				return false
-			}
+	if eventID, ok, _ := s.seasonalEventIDForQuest(ctx, questID); ok && eventID > 0 {
+		var done int64
+		if cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_queststatus_seasonal WHERE guid = ? AND quest = ? AND event = ?", s.playerGUID, questID, eventID).Scan(&done) == nil && done > 0 {
+			return false
 		}
 	}
 	return true

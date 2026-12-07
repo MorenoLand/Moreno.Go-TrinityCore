@@ -667,6 +667,10 @@ func (s *session) sendVisibleCreatureAuras(state playerState) {
 				auras = append(auras, aura)
 			}
 		}
+		// Unit::GetVisibleAuras is a slot-ordered map (Unit.h:1461), so
+		// the packet rides slot order like the player twin's
+		// loadedAuras; map iteration alone is nondeterministic.
+		sort.Slice(auras, func(i, j int) bool { return auras[i].Slot < auras[j].Slot })
 		if len(auras) > 0 {
 			targets = append(targets, auraTarget{key: key, auras: auras})
 		}
@@ -757,6 +761,9 @@ func (s *session) sendCreatureAurasForTarget(mapID, instanceID uint32, creatureG
 		}
 	}
 	s.server.auraMu.Unlock()
+	// Slot order, as in sendVisibleCreatureAuras: C++ iterates the
+	// slot-ordered visible-aura map.
+	sort.Slice(auras, func(i, j int) bool { return auras[i].Slot < auras[j].Slot })
 	records := auraUpdateRecords(auras)
 	if len(records) > 0 {
 		_ = s.write(uint16(protocol.OpcodeSMSG_AURA_UPDATE_ALL), protocol.BuildAuraUpdateAll(creatureGUID, records), true)

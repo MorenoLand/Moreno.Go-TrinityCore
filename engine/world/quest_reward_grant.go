@@ -905,7 +905,13 @@ func (s *session) commitQuestRewardOptions(ctx context.Context, view questReward
 	if s.server.CharactersStore.Backend != database.BackendSQLite {
 		insertIgnore = "INSERT IGNORE"
 	}
-	if questState.DailyStatus {
+	if questState.DailyStatus && (questState.DungeonFinder || s.hasFreeDailyQuestSlot()) {
+		// Player::SetDailyQuestStatus (Player.cpp:23445-23453) lands a
+		// plain daily only in a free PLAYER_FIELD_DAILY_QUESTS_1 slot,
+		// and _SaveDailyQuestStatus (Player.cpp:20234-20262) persists
+		// only those slots plus m_DFQuests, so a 26th daily leaves no
+		// row at all; inserting unconditionally here recorded it in
+		// character_queststatus_daily with no in-memory slot.
 		if _, err := tx.ExecContext(ctx, insertIgnore+" INTO character_queststatus_daily (guid, quest, time) VALUES (?, ?, ?)", s.playerGUID, view.Detail.ID, time.Now().Unix()); err != nil {
 			return rollback(err)
 		}
@@ -1028,29 +1034,53 @@ func (s *session) loadQuestRewardPersistenceState(ctx context.Context, questID u
 		state.Seasonal = false
 	}
 	if state.Seasonal {
-		rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT eventEntry FROM game_event_seasonal_questrelation WHERE questId = ?", questID)
+		// GameEventMgr.cpp:804-814 applies the relation rows in table
+		// order with later rows overwriting earlier ones; see
+		// seasonalEventIDForQuest.
+		eventID, ok, err := s.seasonalEventIDForQuest(ctx, questID)
 		if err != nil {
 			return questRewardPersistenceState{}, err
 		}
-		for rows.Next() {
-			var eventID int64
-			if err := rows.Scan(&eventID); err != nil {
-				_ = rows.Close()
-				return questRewardPersistenceState{}, err
-			}
-			if eventID >= 0 {
-				state.EventID = uint32(uint16(eventID))
-			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
-			return questRewardPersistenceState{}, err
-		}
-		if err := rows.Close(); err != nil {
-			return questRewardPersistenceState{}, err
+		if ok {
+			state.EventID = uint32(uint16(eventID))
 		}
 	}
 	return state, nil
+}
+
+// seasonalEventIDForQuest mirrors the GameEventMgr startup load
+// (GameEventMgr.cpp:787,804-814): game_event_seasonal_questrelation rows
+// are applied in table order with later rows overwriting earlier ones,
+// so the last non-negative row wins; a quest with no row has no event.
+// The grant path and the reward gates must agree on the event, so they
+// share this lookup instead of QueryRowContext, which returns an
+// arbitrary first row and could key the grant and its gates on
+// different events for a multi-relation quest.
+func (s *session) seasonalEventIDForQuest(ctx context.Context, questID uint32) (int64, bool, error) {
+	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return 0, false, nil
+	}
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT eventEntry FROM game_event_seasonal_questrelation WHERE questId = ?", questID)
+	if err != nil {
+		return 0, false, err
+	}
+	defer rows.Close()
+	var eventID int64
+	found := false
+	for rows.Next() {
+		var entry int64
+		if err := rows.Scan(&entry); err != nil {
+			return 0, false, err
+		}
+		if entry >= 0 {
+			eventID = entry
+			found = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, false, err
+	}
+	return eventID, found, nil
 }
 
 func isSeasonalQuestSort(sortID int32) bool {
@@ -1062,25 +1092,49 @@ func isSeasonalQuestSort(sortID int32) bool {
 	}
 }
 
+// hasFreeDailyQuestSlot mirrors the first-zero-slot scan in
+// Player::SetDailyQuestStatus (Player.cpp:23445-23453): a plain daily
+// quest lands only when a PLAYER_FIELD_DAILY_QUESTS_1 slot is free.
+func (s *session) hasFreeDailyQuestSlot() bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	for _, id := range s.player.DailyQuests {
+		if id == 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *session) applyQuestRewardPersistenceState(questID uint32, state questRewardPersistenceState) {
 	if s.player == nil {
 		return
 	}
 	if state.DailyStatus {
-		if dailyTime := time.Now().Unix(); dailyTime > s.player.LastDailyQuestTime {
-			s.player.LastDailyQuestTime = dailyTime
-		}
+		// Player::SetDailyQuestStatus (Player.cpp:23439-23462) sets
+		// m_lastDailyQuestTime only when the quest lands: a DF quest
+		// always lands in m_DFQuests, a plain daily only in a free
+		// PLAYER_FIELD_DAILY_QUESTS_1 slot; a full roster is a no-op.
+		landed := false
 		if state.DungeonFinder {
 			if s.player.DungeonFinderQuests == nil {
 				s.player.DungeonFinderQuests = make(map[uint32]struct{})
 			}
 			s.player.DungeonFinderQuests[questID] = struct{}{}
+			landed = true
 		} else {
 			for index := range s.player.DailyQuests {
 				if s.player.DailyQuests[index] == 0 {
 					s.player.DailyQuests[index] = questID
+					landed = true
 					break
 				}
+			}
+		}
+		if landed {
+			if dailyTime := time.Now().Unix(); dailyTime > s.player.LastDailyQuestTime {
+				s.player.LastDailyQuestTime = dailyTime
 			}
 		}
 		return
