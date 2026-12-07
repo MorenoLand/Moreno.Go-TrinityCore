@@ -30,8 +30,9 @@
 //     world package). The class lookup itself is moot in Go: players carry
 //     their power type from creation.
 //   - reset level (cs_reset.cpp:129-163): InitRunes, InitStatsForLevel,
-//     InitTaxiNodesForLevel, InitGlyphsForLevel, InitTalentForLevel have no Go
-//     bridge (the character-level arm documents the same gap), pet
+//     InitTaxiNodesForLevel, InitTalentForLevel have no Go bridge (the
+//     character-level arm documents the same gap); InitGlyphsForLevel is
+//     native now (loadGlyphFields, recomputed on the reset) and pet
 //     SynchronizeLevelWithOwner has no Go pet-level model, and the
 //     OnPlayerLevelChanged script hook has no script bridge. Native: level
 //     and XP are reset to the configured start level (worldserver.conf
@@ -206,9 +207,9 @@ func (s *session) handleResetHonor(ctx context.Context, args []string) bool {
 
 // handleResetLevel mirrors HandleResetLevelCommand (cs_reset.cpp:129-163):
 // online targets only. The HandleResetStatsOrLevelHelper unit-field resets
-// and the Init*ForLevel / pet-sync / script-hook steps have no Go bridge
-// (see file header); the native core resets level and XP to the configured
-// start level.
+// and the Init*ForLevel (other than glyphs, recomputed above) / pet-sync /
+// script-hook steps have no Go bridge (see file header); the native core
+// resets level and XP to the configured start level.
 func (s *session) handleResetLevel(ctx context.Context, args []string) bool {
 	target, _, _, ok := s.miscResolvePlayerTarget(ctx, args)
 	if !ok {
@@ -235,6 +236,11 @@ func (s *session) handleResetLevel(ctx context.Context, args []string) bool {
 	}
 	t.player.Level = startLevel // Player::SetLevel(startLevel)
 	t.player.XP = 0             // Player::SetXP(0)
+	// Player::GiveLevel (Player.cpp:2747): the reset re-runs
+	// InitGlyphsForLevel; recompute from 0 so the dropped levels
+	// also drop their unlocked glyph slots.
+	t.player.GlyphsEnabled = 0
+	t.loadGlyphFields(t.player)
 	// AutoBalance_PlayerScript::OnLevelChanged (AutoBalance.cpp).
 	t.autoBalanceOnLevelChanged()
 	t.sendPlayerUpdate()

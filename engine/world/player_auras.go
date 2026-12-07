@@ -473,7 +473,7 @@ func (s *session) loadGlyphAuras(state *playerState) {
 			continue
 		}
 		glyph, found, err := s.server.Data.GlyphProperties(uint32(glyphID))
-		if err != nil || !found || glyph.SpellID == 0 {
+		if err != nil || !found {
 			state.Glyphs[state.ActiveTalentGroup][index] = 0
 			continue
 		}

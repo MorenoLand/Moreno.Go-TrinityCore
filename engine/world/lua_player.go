@@ -932,8 +932,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	// KnownTitles words) reads false rather than the out-of-range
 	// field C++ would touch. The already-known add / unknown
 	// remove arms return before any broadcast, exactly like C++;
-	// persistTitles broadcasts the KnownTitles fields, standing
-	// in for SMSG_TITLE_EARNED, which has no Go sender.
+	// on a real bit change sendTitleEarned sends SMSG_TITLE_EARNED
+	// and persistTitles writes the row and broadcasts the fields.
 	// ChosenTitle is untouched on both arms: C++ SetTitle never
 	// moves it (load-time validation resets a stale chosen title).
 	titleMask := func(id uint32) (uint32, bool) {
@@ -982,6 +982,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{}, nil
 		}
 		state.KnownTitles[idx] |= bit
+		s.sendTitleEarned(maskID, true)
 		if s.server != nil && s.server.CharactersStore != nil {
 			s.persistTitles(ctx, s)
 		}
@@ -1005,6 +1006,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{}, nil
 		}
 		state.KnownTitles[idx] &^= bit
+		s.sendTitleEarned(maskID, false)
 		if s.server != nil && s.server.CharactersStore != nil {
 			s.persistTitles(ctx, s)
 		}

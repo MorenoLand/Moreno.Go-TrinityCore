@@ -6551,10 +6551,14 @@ func (s *session) handleAlterAppearance(ctx context.Context, payload []byte) boo
 	// Player::GetBarberShopCost (Player.cpp:24716): the barber charges by
 	// gtBarberShopCostBase.dbc at the player's level; a missing row is
 	// unaffordable (C++ returns 0xFFFFFFFF there, which then fails
-	// HasEnoughMoney).
+	// HasEnoughMoney) — unless nothing changed: C++ checks the no-change
+	// case first (Player.cpp:24731), before the lookup, so an unchanged
+	// appearance costs 0 even with no cost-base row.
 	curHair, curColor, curFacial, curSkin := s.player.HairStyle, s.player.HairColor, s.player.FacialStyle, s.player.Skin
 	cost := uint32(0xFFFFFFFF)
-	if s.server != nil && s.server.Data != nil {
+	if barberShopUnchanged(curHair, curColor, curFacial, curSkin, newHair, uint8(color), newFacial, newSkin, skinChange) {
+		cost = 0
+	} else if s.server != nil && s.server.Data != nil {
 		if base, found, _ := s.server.Data.GtBarberShopCostBase(uint32(s.player.Level)); found {
 			cost = barberShopCost(curHair, curColor, curFacial, curSkin,
 				newHair, uint8(color), newFacial, newSkin, skinChange, base)
@@ -6617,8 +6621,16 @@ func (s *session) handleAlterAppearance(ctx context.Context, payload []byte) boo
 // skin changes; no change at all costs nothing. newSkinID == 0 means the
 // client sent no skin entry (the C++ null newSkin), so the skin term is
 // skipped.
+// barberShopUnchanged is the no-change arm of Player::GetBarberShopCost
+// (Player.cpp:24731): every style equal and either no skin entry sent or
+// the skin equal. Checked before the cost-base lookup, so it also gates
+// the missing-row 0xFFFFFFFF in the caller.
+func barberShopUnchanged(curHair, curColor, curFacial, curSkin, newHair, newColor, newFacial, newSkin uint8, skinChange bool) bool {
+	return curHair == newHair && curColor == newColor && curFacial == newFacial && (!skinChange || newSkin == curSkin)
+}
+
 func barberShopCost(curHair, curColor, curFacial, curSkin, newHair, newColor, newFacial, newSkin uint8, skinChange bool, base float32) uint32 {
-	if curHair == newHair && curColor == newColor && curFacial == newFacial && (!skinChange || newSkin == curSkin) {
+	if barberShopUnchanged(curHair, curColor, curFacial, curSkin, newHair, newColor, newFacial, newSkin, skinChange) {
 		return 0
 	}
 	cost := float32(0)

@@ -3874,6 +3874,12 @@ func (s *session) applyLevelUp(ctx context.Context, oldHP, oldMana uint32) {
 	oldStats := s.player.Stats
 	oldLevel := s.player.Level
 	s.player.Level++
+	// Player::GiveLevel (Player.cpp:2747) calls InitGlyphsForLevel on
+	// every level-up, so crossing 15/30/50/70/80 unlocks glyph slots
+	// immediately instead of waiting for a relog. GlyphsEnabled is
+	// recomputed from 0, matching the C++ SET (not OR) semantics.
+	s.player.GlyphsEnabled = 0
+	s.loadGlyphFields(s.player)
 	// Player::GiveLevel (Player.cpp:2745) recomputes free points via
 	// InitTalentForLevel, so a script-set override is dropped and the
 	// derived new-level total reads back.

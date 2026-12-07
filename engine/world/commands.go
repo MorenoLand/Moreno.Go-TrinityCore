@@ -4152,6 +4152,11 @@ func (s *session) handleCharacterLevel(ctx context.Context, args []string) bool 
 	if t.online != nil && t.online.player != nil {
 		t.online.player.Level = uint8(newLevel)
 		t.online.player.XP = 0
+		// Player::GiveLevel (Player.cpp:2747): a GM level change
+		// re-runs InitGlyphsForLevel; recompute from 0 so a level
+		// decrease also drops the slots it unlocked.
+		t.online.player.GlyphsEnabled = 0
+		t.online.loadGlyphFields(t.online.player)
 		// Player::GiveLevel (Player.cpp:2732, 2754): the level change
 		// re-applies the level-scaled item mods at the new level
 		// (_ApplyAllLevelScaleItemMods(false/true) around UpdateAllStats);
