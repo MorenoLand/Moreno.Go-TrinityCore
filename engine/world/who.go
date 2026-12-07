@@ -444,10 +444,17 @@ func (s *session) loadInspectEquipment(ctx context.Context, charGUID uint64, equ
 			}
 			row := inspectEquipmentRow{slot: slot, entry: uint32(entry)}
 			if base+1 < len(parts) {
-				// PackVisibleEnchantments carries PERM in the low 16 bits.
-				if enc, err := strconv.ParseUint(parts[base+1], 10, 32); err == nil && enc&0xFFFF != 0 {
-					row.enchantMask = 1
-					row.enchantIDs = []uint16{uint16(enc & 0xFFFF)}
+				// PackVisibleEnchantments carries PERM in the low 16 bits and
+				// TEMP in the high 16 bits (characters.go).
+				if enc, err := strconv.ParseUint(parts[base+1], 10, 32); err == nil {
+					if enc&0xFFFF != 0 {
+						row.enchantMask = 1
+						row.enchantIDs = []uint16{uint16(enc & 0xFFFF)}
+					}
+					if enc>>16 != 0 {
+						row.enchantMask |= 2
+						row.enchantIDs = append(row.enchantIDs, uint16(enc>>16))
+					}
 				}
 			}
 			rows = append(rows, row)

@@ -8413,10 +8413,13 @@ func (s *session) sendEquipmentSetList(ctx context.Context) {
 		return
 	}
 	cdb := s.server.CharactersStore.DB
+	// C++ iterates EquipmentSetContainer, a std::map keyed by set GUID
+	// (EquipmentSet.h:55), so the wire order is ascending set GUID, not
+	// set index.
 	rows, err := cdb.QueryContext(ctx, `SELECT setguid, setindex, name, iconname, ignore_mask,
 		item0, item1, item2, item3, item4, item5, item6, item7, item8, item9,
 		item10, item11, item12, item13, item14, item15, item16, item17, item18
-		FROM character_equipmentsets WHERE guid = ? ORDER BY setindex`, s.playerGUID)
+		FROM character_equipmentsets WHERE guid = ? ORDER BY setguid`, s.playerGUID)
 	if err != nil {
 		empty()
 		return
