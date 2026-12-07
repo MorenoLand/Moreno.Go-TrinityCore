@@ -44,6 +44,42 @@ func (s *session) setBGGroupStash(g, cur *groupState) {
 	}
 }
 
+// detachGroupMemberLocked applies the group-detach arms of
+// Group::RemoveMember (Group.cpp:630-641) and Group::Disband
+// (Group.cpp:859-876) to sess when it leaves group g. Caller holds
+// groupsMu (read lock suffices: only the groups map is read, the
+// session fields are written). It returns true when sess was restored
+// to its stashed original group: Player::RemoveFromBattlegroundOr-
+// BattlefieldRaid (Player.cpp:24496-24505) re-links the original group
+// when a BG raid loses a member, and a stashed group that no longer
+// exists leaves the player groupless instead. When sess only rides a
+// BG raid whose original group is g, the stash clears and the raid link
+// is kept.
+func detachGroupMemberLocked(srv *Server, g *groupState, sess *session) bool {
+	if srv == nil || g == nil || sess == nil {
+		return false
+	}
+	if sess.groupID == g.ID {
+		if g.isBGGroup() {
+			orig := sess.originalGroupID
+			if orig == g.ID || srv.groups[orig] == nil {
+				orig = 0
+			}
+			sess.groupID = orig
+			sess.originalGroupID = 0
+			sess.originalSubGroup = 0
+			return orig != 0
+		}
+		sess.groupID = 0
+		return false
+	}
+	if sess.originalGroupID == g.ID {
+		sess.originalGroupID = 0
+		sess.originalSubGroup = 0
+	}
+	return false
+}
+
 // addOrSetPlayerToCorrectBGGroup mirrors
 // Battleground::AddOrSetPlayerToCorrectBgGroup (Battleground.cpp:1033-1059).
 // The first player of a team creates the team's BG raid; later joiners are
@@ -177,6 +213,31 @@ func (s *Server) removePlayerFromBGRaid(sess *session) {
 	}
 	instanceID := sess.bgData.InstanceID
 	if instanceID == 0 {
+		// Player::RemoveFromBattlegroundOrBattlefieldRaid
+		// (Player.cpp:24496-24505) is unconditional in C++, and the Eluna
+		// binding fires it even after the player left the BG map — so a
+		// stashed original group is restored off the session's group link
+		// when the live-raid lookup below cannot run. Leader rotation and
+		// the empty-raid disband stay with the live path: without a live
+		// instance there is no raid slot to clear.
+		s.groupsMu.Lock()
+		cur := s.groups[sess.groupID]
+		if cur != nil && cur.isBGGroup() {
+			for i, m := range cur.Members {
+				if m.GUID == sess.playerGUID {
+					cur.Members = append(cur.Members[:i], cur.Members[i+1:]...)
+					break
+				}
+			}
+			refreshGroupMaxEnchantingLevel(s, cur)
+			restored := detachGroupMemberLocked(s, cur, sess)
+			s.groupsMu.Unlock()
+			if restored {
+				sess.sendPostLeaveGroupList()
+			}
+			return
+		}
+		s.groupsMu.Unlock()
 		return
 	}
 	teamIdx := bgRaidTeamIndex(sess.bgData.Team)

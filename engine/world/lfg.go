@@ -2480,7 +2480,17 @@ func (s *Server) lfgSelectedRandomDungeon(guid uint64) bool {
 	if !ok || entry.State == LFGStateNone || len(entry.Dungeons) == 0 {
 		return false
 	}
-	dungeon, found, err := s.Data.LFGDungeon(entry.Dungeons[0] & 0x00FFFFFF)
+	// LFGMgr::selectedRandomLfgDungeon (LFGMgr.cpp:2254-2256) reads the
+	// lowest-id selected dungeon (*dungeons.begin() on the std::set);
+	// entry.Dungeons is in queue-request order, which is not that order.
+	lowest := uint32(0)
+	for i, id := range entry.Dungeons {
+		masked := id & 0x00FFFFFF
+		if i == 0 || masked < lowest {
+			lowest = masked
+		}
+	}
+	dungeon, found, err := s.Data.LFGDungeon(lowest)
 	if err != nil || !found {
 		return false
 	}

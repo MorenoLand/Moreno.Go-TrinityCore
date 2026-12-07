@@ -1324,7 +1324,9 @@ func (s *session) handleBattlemasterJoinArena(ctx context.Context, payload []byt
 const arenaTeamPartySize = int32(-3)
 
 // isLFGUsing bridges Player::isUsingLfg (GetState(guid) != LFG_STATE_NONE).
-// Go's LFGManager tracks the queued map only, so the queued state is covered.
+// Go's LFGManager holds one queue entry per non-NONE state, so every
+// non-NONE state (ROLECHECK/QUEUED/PROPOSAL/DUNGEON/FINISHED/RAIDBROWSER)
+// is covered, not just QUEUED.
 func isLFGUsing(s *session, guid uint64) bool {
 	if s == nil || s.server == nil || s.server.Features == nil || s.server.Features.LFG == nil {
 		return false

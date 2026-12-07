@@ -1799,9 +1799,11 @@ func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32)
 // No-bridge: C++ aborts before the ghost conversion when a corpse already
 // exists on the map (Player.cpp:4640-4646); Go converts the previous corpse
 // to bones first (Player::CreateCorpse's SpawnCorpseBones arm), so the leg
-// is unreachable. When both reclaim-delay configs are off C++ returns -1
-// configs are off C++ returns -1 and skips the packet (Player.cpp:24374+4670);
-// Go sends a 0ms SMSG_CORPSE_RECLAIM_DELAY instead.
+// is unreachable. The -1 reclaim delay exists only in the load=true arm of
+// CalculateCorpseReclaimDelay (Player.cpp:24374), which has no C++ callers;
+// the live repop path (load=false) returns 0 when the PvE config is off
+// (Player.cpp:24305-24320) and BuildPlayerRepop still sends the 0ms packet
+// (Player.cpp:4670-4671), which is what Go sends.
 func (s *session) buildPlayerRepop(ctx context.Context, loggingOut bool) {
 	if s.player == nil {
 		return

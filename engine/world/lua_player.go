@@ -7560,7 +7560,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{out}, nil
 	}
-	methods["GetOriginalSubGroup"] = luaNoArgs(func() any { return s.originalSubGroup })
+	methods["GetOriginalSubGroup"] = luaNoArgs(func() any {
+		// An unlinked original-group ref defaults its subgroup to 0
+		// (GroupReference.h); a stale value must not leak once the stash clears.
+		if s.originalGroupID == 0 {
+			return uint8(0)
+		}
+		return s.originalSubGroup
+	})
 	// IsInSameRaidWith is Player::IsInSameRaidWith (Player.cpp:2543):
 	// the same player, or two players in the same non-nil group. The
 	// Go twin is sameRaidGroup (gameobjects.go): Go has no raid/party

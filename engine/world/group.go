@@ -1356,7 +1356,19 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 		g.Members = append(g.Members, groupMember{GUID: leaderGUID, Name: leaderSess.player.Name})
 		refreshGroupMaxEnchantingLevel(srv, g)
 		srv.groups[g.ID] = g
-		leaderSess.groupID = g.ID
+		// Group::AddMember (Group.cpp:444-445): a leader riding a BG raid
+		// re-points the stashed original group at the new group and stays
+		// in the raid; the leader's slot is already in the new group's roster.
+		if leaderSess.originalGroupID != 0 && leaderSess.groupID != 0 {
+			if cur := srv.groups[leaderSess.groupID]; cur != nil && cur.isBGGroup() {
+				leaderSess.originalGroupID = g.ID
+				leaderSess.originalSubGroup = 0
+			} else {
+				leaderSess.groupID = g.ID
+			}
+		} else {
+			leaderSess.groupID = g.ID
+		}
 		// Group::Create (Group.cpp:187-224) stores the group row and
 		// AddMember(leader) stores the leader row at creation; without
 		// them a runtime group never reloads (loadPlayerGroup keys on
@@ -1426,7 +1438,20 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 		}
 	}
 	refreshGroupMaxEnchantingLevel(srv, g)
-	s.groupID = g.ID
+	// Group::AddMember (Group.cpp:444-445): a BG-raid rider accepting an
+	// invite into a normal group re-points the stashed original group at
+	// it and stays in the raid; the roster append above already lists
+	// them in the new group.
+	if s.originalGroupID != 0 && s.groupID != 0 && !g.isBGGroup() {
+		if cur := srv.groups[s.groupID]; cur != nil && cur.isBGGroup() {
+			s.originalGroupID = g.ID
+			s.originalSubGroup = subGroup
+		} else {
+			s.groupID = g.ID
+		}
+	} else {
+		s.groupID = g.ID
+	}
 	groupObj := groupLuaObject(s.server, g)
 	srv.groupsMu.Unlock()
 	// Group::AddMember (Group.cpp:465) inserts the member row for every
@@ -1852,7 +1877,12 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 		}
 	}
 	refreshGroupMaxEnchantingLevel(srv, g)
-	target.groupID = 0
+	// Group::RemoveMember (Group.cpp:630-641): a BG-raid removal restores
+	// the stashed original group (Player::RemoveFromBattlegroundOr-
+	// BattlefieldRaid, Player.cpp:24496-24505); removing a BG rider from
+	// their original group only clears the stash, keeping the raid link.
+	// A plain removal detaches the player entirely.
+	restored := detachGroupMemberLocked(srv, g, target)
 	target.pendingGroupLeader = 0
 	// Group::_homebindIfInstance (Group.cpp:2387-2391): group removal inside a
 	// dungeon map marks the player's instance invalid, which starts the
@@ -1912,7 +1942,13 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 		// one; SMSG_GROUP_UNINVITE never goes out on this path.
 		for _, guid := range notifyGUIDs {
 			if sess := srv.findSessionByGUID(guid); sess != nil {
-				sess.groupID = 0
+				// Group::Disband (Group.cpp:859-876): a disbanding BG raid
+				// restores each member to their stashed original group;
+				// a disbanding original group only clears the stash of
+				// members riding a BG raid, who keep the raid link.
+				srv.groupsMu.RLock()
+				detachGroupMemberLocked(srv, g, sess)
+				srv.groupsMu.RUnlock()
 				// Group::Disband (Group.cpp:878) calls SetGroup(nullptr) for
 				// every member: each one gets the visibility-dirty tail
 				// (Player::SetGroup, Player.cpp:22873-22885).
@@ -1923,8 +1959,12 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 				// for every connected member, same as on single removal.
 				srv.homebindIfInstance(sess)
 				_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_DESTROYED), nil, true)
-				emptyList := buildEmptyGroupList(g)
-				_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_LIST), emptyList, true)
+				if sess.groupID != 0 {
+					sess.sendPostLeaveGroupList()
+				} else {
+					emptyList := buildEmptyGroupList(g)
+					_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_LIST), emptyList, true)
+				}
 			}
 		}
 		// Group::RemoveAllInvites (Group.cpp:375-382) and the Disband DB tail
@@ -1966,18 +2006,27 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 	// this is a no-op for them, as is the tail. Without it a kicked or
 	// departed member of a DB-loaded group kept their row and reloaded
 	// into the group at next login (loadPlayerGroup keys on the row).
-	if srv.CharactersStore != nil && srv.CharactersStore.DB != nil {
+	// The delete is skipped for BG raids (Group.cpp:667-673): the
+	// removed player stays a member of their original group, so its row
+	// must survive the raid removal.
+	if !g.isBGGroup() && srv.CharactersStore != nil && srv.CharactersStore.DB != nil {
 		_, _ = srv.CharactersStore.ExecStatement(ctx, database.StatementID("CHAR_DEL_GROUP_MEMBER"), target.playerGUID)
 	}
 
 	// Group::RemoveMember (Group.cpp:632-640): the removed player gets
 	// SMSG_GROUP_UNINVITE only on KICK/KICK_LFG; every removal (incl. LEAVE)
-	// is followed by the empty SMSG_GROUP_LIST.
+	// is followed by the empty SMSG_GROUP_LIST — unless the removal
+	// restored a stashed original group, in which case the player gets
+	// that group's list instead (the BG-leave path's sendPostLeaveGroupList).
 	if method == groupRemoveMethodKick || method == groupRemoveMethodKickLFG {
 		_ = target.write(uint16(protocol.OpcodeSMSG_GROUP_UNINVITE), nil, true)
 	}
-	emptyList := buildEmptyGroupList(g)
-	_ = target.write(uint16(protocol.OpcodeSMSG_GROUP_LIST), emptyList, true)
+	if restored {
+		target.sendPostLeaveGroupList()
+	} else {
+		emptyList := buildEmptyGroupList(g)
+		_ = target.write(uint16(protocol.OpcodeSMSG_GROUP_LIST), emptyList, true)
+	}
 
 	if leaderCandidate != 0 {
 		// setGroupLeader runs the full Group::ChangeLeader arm (old-leader
@@ -2452,15 +2501,25 @@ func (s *Server) disbandGroup(ctx context.Context, g *groupState, hideDestroy bo
 		if sess == nil {
 			continue
 		}
-		sess.groupID = 0
+		// Group::Disband (Group.cpp:859-876): a disbanding BG raid restores
+		// each member to their stashed original group; a disbanding
+		// original group only clears the stash of members riding a BG
+		// raid, who keep the raid link.
+		s.groupsMu.RLock()
+		detachGroupMemberLocked(s, g, sess)
+		s.groupsMu.RUnlock()
 		if !hideDestroy {
 			_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_DESTROYED), nil, true)
 		}
 		// Group::Disband (Group.cpp:908): _homebindIfInstance runs for every
 		// connected member, same as on single-member removal.
 		s.homebindIfInstance(sess)
-		empty := buildEmptyGroupList(g)
-		_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_LIST), empty, true)
+		if sess.groupID != 0 {
+			sess.sendPostLeaveGroupList()
+		} else {
+			empty := buildEmptyGroupList(g)
+			_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_LIST), empty, true)
+		}
 	}
 	if s.CharactersStore != nil {
 		if s.CharactersStore.DB != nil {
