@@ -6575,8 +6575,9 @@ func itemLockIDByEntry(s *session, entry uint32) uint32 {
 // ITEM_FIELD_FLAG_UNLOCKED check) reads item_instance.flags via
 // itemInstanceUnlocked, so an already-unlocked item fails the openable-item
 // gate below like C++. The battleground-object
-// gate (Spell.cpp:5754-5758, CanUseBattlegroundObject) has no Go bridge and
-// is skipped. The m_selfContainer recheck arm of the fail chance is moot —
+// gate (Spell.cpp:5754-5758, CanUseBattlegroundObject) is bridged by
+// canUseBattlegroundObject (battleground.go) in the battleground arm below.
+// The m_selfContainer recheck arm of the fail chance is moot —
 // Go runs CheckCast once per client cast, which is the initial check C++
 // gates the chance on. The LOCK_KEY_ITEM match arm (Spell.cpp:7809) never
 // fires here: m_CastItem is nil on the client path (handleCastSpell passes

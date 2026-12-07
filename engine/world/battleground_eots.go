@@ -384,6 +384,19 @@ func (s *Server) deleteEOTSState(mapID uint32) {
 	}
 }
 
+// canCaptureTowerPoint mirrors Player::CanCaptureTowerPoint
+// (Player.cpp:24710-24715): not stealthed, not invisible, alive.
+// C++ gates BattlegroundEY::CheckSomeoneJoinedPoint /
+// CheckSomeoneLeftPoint on it (BattlegroundEY.cpp:183/226); Go's
+// proximity-capture model is itself unported, so this gates the
+// click-to-flip tower arm below — the only tower capture path Go has.
+func (s *session) canCaptureTowerPoint() bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	return !s.hasAuraType(spellAuraStealth) && !s.hasAuraType(spellAuraInvisibility) && !s.isDeadOrGhost()
+}
+
 func (s *Server) handleEOTSGameObjectUse(ctx context.Context, sess *session, guid uint64, entry uint32) bool {
 	if s == nil || sess == nil || sess.player == nil {
 		return true
@@ -487,6 +500,15 @@ func (s *Server) handleEOTSGameObjectUse(ctx context.Context, sess *session, gui
 
 	tower := &eots.Towers[towerID]
 	if distance3D(sess.player.X, sess.player.Y, sess.player.Z, tower.X, tower.Y, tower.Z) > 10.0 {
+		return true
+	}
+
+	// Player::CanCaptureTowerPoint (Player.cpp:24710-24715): a stealthed
+	// or invisible player cannot capture a tower point (BattlegroundEY
+	// gates CheckSomeoneJoinedPoint/CheckSomeoneLeftPoint on it,
+	// BattlegroundEY.cpp:183/226); the alive leg rides the isDeadOrGhost
+	// gate at the top of this handler.
+	if !sess.canCaptureTowerPoint() {
 		return true
 	}
 

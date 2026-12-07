@@ -5488,6 +5488,17 @@ func markPlayerOutOfCombat(ctx context.Context, sess *session) {
 	// Player::AtExitCombat (Player.cpp:24567-24569) flushes the banked
 	// potion cooldown with no spell in flight (UpdatePotionCooldown()).
 	sess.updatePotionCooldownFromItem(ctx)
+	// Player::AtExitCombat (Player.cpp:24573-24577): Death Knight rune
+	// grace windows reset on leaving combat. This lives at the flip gate
+	// (not in stopPlayerCombat) because CombatManager::UpdateOwnerCombatState
+	// runs AtExitCombat on every true->false flip, and every exit path
+	// (sanctuary, combatStopWithPets, Lua ClearInCombat, GM stop,
+	// idle-timeout sweep) flips through here.
+	if sess.player.Class == classDeathKnight && sess.runes != nil {
+		for i := range sess.runes.graceStartMs {
+			sess.runes.graceStartMs[i] = -1
+		}
+	}
 }
 
 // isInCombat mirrors Unit::IsInCombat.
