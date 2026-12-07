@@ -1139,14 +1139,25 @@ type bgQueueEntry struct {
 
 type battlegroundLoginData struct {
 	InstanceID uint32
-	Team       uint16
-	JoinX      float32
-	JoinY      float32
-	JoinZ      float32
-	JoinO      float32
-	JoinMap    uint32
-	TaxiStart  uint32
-	TaxiEnd    uint32
+	// TypeID is the m_bgData.bgTypeID half of Player::SetBattlegroundId
+	// (Player.cpp:23591-23595): the queued battleground type the port
+	// packet carried (BattlegroundMgr.cpp:412 SetTypeID(originalBgTypeId)
+	// stores the same value on the live instance) — BATTLEGROUND_RB (32)
+	// for a random-queue pop, BATTLEGROUND_AA (6) for an arena, the
+	// map's type otherwise. It is runtime-only like Team: the
+	// character_battleground_data row carries no type column, and the
+	// login restore re-derives it from the live instance
+	// (Player.cpp:17603) — the arena roster's map-specific type is the
+	// instance's random type, not this field.
+	TypeID    uint32
+	Team      uint16
+	JoinX     float32
+	JoinY     float32
+	JoinZ     float32
+	JoinO     float32
+	JoinMap   uint32
+	TaxiStart uint32
+	TaxiEnd   uint32
 	// TaxiFaction is the flight-master faction template of the saved taxi
 	// (PlayerTaxi::m_flightMasterFactionId), runtime-only: the
 	// character_battleground_data row carries no faction column, matching

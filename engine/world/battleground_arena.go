@@ -1363,6 +1363,7 @@ func (s *Server) removeArenaPlayerAtLeave(ctx context.Context, arena *arenaBattl
 		// and kept BG-map criteria after teleporting to the entry point.
 		s.removePlayerFromBGRaid(sess)
 		sess.bgData.InstanceID = 0
+		sess.bgData.TypeID = 0
 		sess.bgData.Team = 0
 		// RemovePlayerAtLeave ends with SetBGTeam(0)
 		// (Battleground.cpp:918-921), whose arena-faction byte

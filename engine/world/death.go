@@ -1866,11 +1866,13 @@ func (s *session) buildPlayerRepop(ctx context.Context, loggingOut bool) {
 	// BG/arena save-skip at Player.cpp:4867-4868, gated in buildPlayerRepop).
 	// Player::CreateCorpse (Player.cpp:4838-4842): the LOOTABLE flag is a
 	// battleground arm that excludes arenas (InBattleground() &&
-	// !InArena()); battlegroundTypeForMap derives the arena property
-	// from the BG map (arena maps 559/562/572/617/618), the same
-	// template read the reclaim arena gate uses below.
+	// !InArena()); InArena() is the live arena roster (inArena,
+	// Player.cpp:23647-23653), not the standing map: a stale saved
+	// instance id on an arena map reads as in-arena in C++ only when
+	// the manager lookup resolves, and the roster is that lookup's Go
+	// form for arenas.
 	bgLootable := s.bgData.InstanceID != 0
-	if _, _, isArena, ok := battlegroundTypeForMap(s.player.Map); ok && isArena {
+	if s.inArena() {
 		bgLootable = false
 	}
 	// Player::CreateCorpse (Player.cpp:4812) opens with SpawnCorpseBones():
@@ -3343,14 +3345,13 @@ func (s *session) handleReclaimCorpse(ctx context.Context, payload []byte) bool 
 		return true
 	}
 	// MiscHandler.cpp:581-583: no corpse reclaim in arenas. Player::InArena()
-	// (Player.cpp:23647) == the active Battleground template isArena();
-	// battlegroundTypeForMap derives the same template property from the BG
-	// map (arena maps 559/562/572/617/618), and bgData.InstanceID != 0 marks
-	// a session inside a BG instance.
-	if s.bgData.InstanceID != 0 {
-		if _, _, isArena, ok := battlegroundTypeForMap(s.player.Map); ok && isArena {
-			return true
-		}
+	// (Player.cpp:23647) is the live arena roster (inArena): the standing
+	// map alone cannot prove it — a stale saved instance id on an arena
+	// map is not in an arena in C++ (the manager lookup misses), and a
+	// GM-teleported bystander on an arena map holds no instance at all.
+	// bgData.InstanceID != 0 marks a session inside a BG instance.
+	if s.bgData.InstanceID != 0 && s.inArena() {
+		return true
 	}
 	corpse, ok := s.loadCorpse(ctx)
 	if !ok {

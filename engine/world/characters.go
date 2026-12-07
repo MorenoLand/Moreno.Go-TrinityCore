@@ -2006,11 +2006,35 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	// excluded like the map-leave event above.
 	if !s.initialLoginPending && s.bgData.InstanceID != 0 && !teleIsBattlegroundOrArena(mapEntry) {
 		s.bgData.InstanceID = 0
+		s.bgData.TypeID = 0
 		s.bgData.Team = 0
 		// SetBGTeam(0) also writes the PLAYER_BYTES_3 arena-faction
 		// byte: team 0 == ALLIANCE, so the byte is 1
 		// (Player.cpp:22458-22461).
 		s.player.ArenaFaction = 1
+	}
+	// MovementHandler.cpp:117-126 (HandleMoveWorldportAck): a player in a
+	// battleground who lands on a BG/arena map rejoins the battleground —
+	// but only if invited to that instance (a GM-command entrant holds
+	// the id without an invite and is NOT added: "at relogin/tele player
+	// not invited; only add to bg group and object, if the player was
+	// invited"). The login path never runs the ack handler, so it is
+	// excluded like the clear leg above. The arena arm re-admits to the
+	// live roster (freshPort=false: no power reset on a re-add); the
+	// non-arena arm re-joins the BG raid. A roster-less arena landing
+	// (no live match) adds nothing, matching C++'s GetBattleground()
+	// null arm.
+	if !s.initialLoginPending && s.bgData.InstanceID != 0 && teleIsBattlegroundOrArena(mapEntry) && s.isInvitedForBattlegroundInstance(s.bgData.InstanceID) {
+		if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
+			arena.mu.RLock()
+			team, inRoster := arena.PlayerTeams[s.playerGUID]
+			arena.mu.RUnlock()
+			if inRoster {
+				s.server.addPlayerToArena(s, team, arena, false)
+			}
+		} else {
+			s.server.addOrSetPlayerToCorrectBGGroup(s)
+		}
 	}
 	s.markVisiblePlayers(attachedPlayerGUIDs)
 	s.server.broadcastPlayerCreate(state, s)

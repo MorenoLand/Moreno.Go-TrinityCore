@@ -2356,10 +2356,9 @@ func (s *session) handleCmdSetSkill(ctx context.Context, args []string) bool {
 // handleCmdSummon mirrors HandleSummonCommand (cs_misc.cpp:486-599, RBAC
 // 528): teleport the target player to the GM's close point (Object.cpp:3307)
 // keeping the target's orientation, and set the target's phase to the GM's.
-// Documented fidelity gaps (not stubs): the battleground gate has no Go
-// bridge (no BG model), and the GetNearPoint ground clamp has no Go
-// model (the LoS sweep runs through miscClosePoint/sweepNearPointLOS).
-// The instance gate
+// Documented fidelity gaps (not stubs): the GetNearPoint ground clamp has
+// no Go model (the LoS sweep runs through miscClosePoint/sweepNearPointLOS).
+// The battleground arm (cs_misc.cpp:520-545) is ported below. The instance gate
 // below ports cs_misc.cpp:540-560; the offline leg
 // (Player::SavePositionInDB) is native via the characters table except the
 // zone column (see commands_tele.go).
@@ -2388,7 +2387,29 @@ func (s *session) handleCmdSummon(ctx context.Context, args []string) bool {
 			s.sendSysMessage(fmt.Sprintf(miscIsTeleported, miscPlayerLink(name)))
 			return true
 		}
-		if s.isDungeonMap(s.player.Map) {
+		// cs_misc.cpp:520-545 (HandleSummonCommand): the GM stands on a
+		// battleground/arena map — only a GM in GM mode may summon there,
+		// a target in a different BG leaves it first
+		// (LeaveBattleground(false), no entry-point teleport), and the
+		// target adopts the GM's (instance id, type) pair
+		// (SetBattlegroundId), remembering its current position as the
+		// entry point when not already on a BG map. The adoption is what
+		// lets the teleport gate below accept a BG-map destination
+		// (commands.go: the gate requires a held instance id).
+		if isBattlegroundMap(s.player.Map) {
+			if !sessionIsGameMasterOn(s) {
+				s.sendSysMessage(miscCannotGoToBGGM)
+				return true
+			}
+			if target.bgData.InstanceID != 0 && target.bgData.InstanceID != s.bgData.InstanceID {
+				target.handleLeaveBattlefield(ctx, nil, false, true)
+			}
+			target.bgData.InstanceID = s.bgData.InstanceID
+			target.bgData.TypeID = s.bgData.TypeID
+			if !isBattlegroundMap(target.player.Map) {
+				target.setBattlegroundEntryPoint()
+			}
+		} else if s.isDungeonMap(s.player.Map) {
 			gmMapID, gmInstance := s.player.Map, s.player.InstanceID
 			targetMapID, targetInstance := target.player.Map, target.player.InstanceID
 			leaderOnGMInstance := false

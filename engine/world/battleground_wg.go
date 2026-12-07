@@ -697,10 +697,12 @@ func (wg *wgBattlegroundState) warAndInvitedCount(team uint32) int {
 // The guards run in C++ order ahead of the invited check: in-flight
 // (the live TaxiPath flag, the in-tree flight gate used by combat.go
 // and spells.go) returns with nothing changed; in-arena or
-// in-battleground (an Active bgQueues entry InProgress) erases the
-// player from the WG queue and returns; below the min level
-// (Wintergrasp.PlayerMinLvl, 77) marks will-be-kick once and returns
-// without inviting.
+// in-battleground erases the player from the WG queue and returns:
+// InArena() is the live arena roster (inArena, Player.cpp:23647-23653)
+// and the non-arena half is an entered (InProgress or WaitLeave) slot,
+// since C++'s GetBattleground() stays non-null through the wait-leave
+// window; below the min level (Wintergrasp.PlayerMinLvl, 77) marks
+// will-be-kick once and returns without inviting.
 func (s *Server) inviteWGPlayerToWar(wg *wgBattlegroundState, sess *session, team uint32) bool {
 	if sess == nil || sess.player == nil {
 		return false
@@ -709,8 +711,18 @@ func (s *Server) inviteWGPlayerToWar(wg *wgBattlegroundState, sess *session, tea
 	if sess.player.TaxiPath != "" {
 		return false
 	}
+	// Battlefield.cpp:269: InArena() || GetBattleground() erases the
+	// player from the WG queue. The arena half is the live roster; the
+	// non-arena half is an entered slot (see the header comment). The
+	// manager-lookup-miss arm of GetBattleground() has no Go twin (no
+	// live non-arena registry), so a stale saved id still erases; that
+	// residual is the strip-177 U4 gap, not this arm.
+	if sess.inArena() {
+		delete(wg.PlayersInQueue, guid)
+		return false
+	}
 	for i := range sess.bgQueues {
-		if e := &sess.bgQueues[i]; e.Active && e.Status == BGStatusInProgress {
+		if e := &sess.bgQueues[i]; e.Active && !e.IsArena && e.InstanceID != 0 && (e.Status == BGStatusInProgress || e.Status == BGStatusWaitLeave) {
 			delete(wg.PlayersInQueue, guid)
 			return false
 		}

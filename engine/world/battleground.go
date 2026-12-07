@@ -1841,7 +1841,14 @@ func (s *session) handleBattlefieldPort(ctx context.Context, payload []byte) boo
 		// wire byte is inverted here. The entry carries the same value, and
 		// the PLAYER_BYTES_3 arena-faction byte takes it too.
 		entry.ArenaFaction = 1 - uint8(team)
+		// Player::SetBattlegroundId (Player.cpp:23591-23595) writes the
+		// (instance id, bg type) pair atomically; the type is the packet's
+		// queued type (BattlegroundMgr.cpp:412: the live instance stores
+		// the same original type) — entry.BgTypeID, never the resolved
+		// type: an RB pop stores BATTLEGROUND_RB (32), an arena stores
+		// BATTLEGROUND_AA (6).
 		s.bgData.InstanceID = entry.InstanceID
+		s.bgData.TypeID = entry.BgTypeID
 		s.bgData.Team = uint16(team)
 		s.player.ArenaFaction = entry.ArenaFaction
 		// Battleground::AddPlayer (Battleground.cpp:980-1029) ends with
@@ -2117,6 +2124,7 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 		arena := s.server.findArenaStateForPlayer(s.playerGUID)
 		if arena == nil {
 			s.bgData.InstanceID = 0
+			s.bgData.TypeID = 0
 			s.bgData.Team = 0
 			s.clearAFKLeaveState()
 			s.relocateLoginToBGEntryPoint()
@@ -2179,6 +2187,7 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 				s.player.ArenaFaction = 1
 			}
 			s.bgData.InstanceID = 0
+			s.bgData.TypeID = 0
 			s.bgData.Team = 0
 			s.clearAFKLeaveState()
 			s.relocateLoginToBGEntryPoint()
@@ -2236,6 +2245,7 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 				s.player.ArenaFaction = 1
 			}
 			s.bgData.InstanceID = 0
+			s.bgData.TypeID = 0
 			s.bgData.Team = 0
 			s.clearAFKLeaveState()
 			s.relocateLoginToBGEntryPoint()
@@ -2268,6 +2278,7 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 			s.server.deleteBGScoreRow(state.Map, s.bgData.InstanceID, s.playerGUID)
 			s.server.dropBGOfflineHolder(state.Map, s.playerGUID)
 			s.bgData.InstanceID = 0
+			s.bgData.TypeID = 0
 			s.bgData.Team = 0
 			s.clearAFKLeaveState()
 			s.relocateLoginToBGEntryPoint()
@@ -2277,6 +2288,17 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 			startTime = matchStart
 		}
 		clientInstanceID = s.server.peekBGClientInstanceID(s.bgData.InstanceID)
+	}
+	// Player::LoadFromDB (Player.cpp:17603): the restored type is the live
+	// instance's type, which CreateNewBattleground sets to the queued type
+	// (BattlegroundMgr.cpp:412 SetTypeID(originalBgTypeId)) — BATTLEGROUND_AA
+	// for an arena, the map's type for a non-arena BG. The arena state's
+	// map-specific type is the instance's random type, not this field; an
+	// RB restore keeps the map type (the slot is recreated as a direct
+	// join, so the pair stays consistent with the slot).
+	s.bgData.TypeID = bgTypeID
+	if isArena {
+		s.bgData.TypeID = battlegroundAA
 	}
 	for index := range s.bgQueues {
 		if s.bgQueues[index].Active {
@@ -3226,38 +3248,88 @@ func (s *session) activeBattlegroundMap() uint32 {
 	return 0
 }
 
+// enteredBattlegroundMap is the map of the battleground the player is
+// currently inside — an InProgress or WaitLeave slot — the
+// Player::GetBattleground()->GetMapId() analog for the TeleportTo leave
+// arm (Player.cpp:1809-1817). A merely invited (WaitJoin) slot is not
+// "in" a battleground: C++ resolves the live instance from m_bgData,
+// never from a queue slot, so an invite to another BG must not make a
+// teleport into the adopted BG look like leaving one, nor make a
+// teleport onto the invited BG's map look like staying in the entered
+// one. activeBattlegroundMap (first slot with any instance id) answers
+// a different question and stays for the leave funnel's capture, which
+// falls back to the player's map.
+func (s *session) enteredBattlegroundMap() uint32 {
+	if s == nil {
+		return 0
+	}
+	for i := range s.bgQueues {
+		e := &s.bgQueues[i]
+		if e.Active && e.InstanceID != 0 && e.MapID != 0 && (e.Status == BGStatusInProgress || e.Status == BGStatusWaitLeave) {
+			return e.MapID
+		}
+	}
+	return 0
+}
+
 // luaBattlegroundID mirrors Player::GetBattlegroundId/GetBattlegroundTypeId
-// (Player.h:1908-1909): the m_bgData pair SetBattlegroundId sets when the
-// player is added to a battleground (Battleground.cpp:918 clears it on
-// leave; Player.cpp:17603 restores it on login). Go has no live
-// Battleground pointer on the session, so the pair is read back from the
-// two live-BG models in the same priority order as inLiveBGForAFK: a live
-// arena roster first (InstanceID/TypeID under the arena lock), then the
-// entered (Active, InProgress) non-arena sim slot — the enteredNonArenaBGInstance
-// twin, extended with the type. A random-BG slot reports its resolved type
-// (the created Battleground's type in C++), not the RB queue type. Queued,
-// invited-but-not-entered, or absent players read (0, 0) = BATTLEGROUND_TYPE_NONE.
+// (Player.h:1908-1909): the m_bgData pair SetBattlegroundId writes, read
+// back verbatim — the getters never consult the manager, so the stored
+// pair answers through STATUS_WAIT_LEAVE (Battleground.cpp:918 clears it
+// only on leave; Player.cpp:17603 restores it on login) and for a stale
+// saved id exactly as C++ does. The old reconstruction from the live
+// arena roster / entered slot read (0, 0) for the whole WaitLeave window
+// and returned the arena's map-specific type instead of BATTLEGROUND_AA
+// and the RB resolved type instead of BATTLEGROUND_RB. Queued,
+// invited-but-not-entered, or absent players read (0, 0) =
+// BATTLEGROUND_TYPE_NONE, since the port accept is the only non-zero
+// writer. InArena keeps its own roster test (lua_player.go); only the
+// id/type pair lives here.
 func (s *session) luaBattlegroundID() (uint32, uint32) {
 	if s == nil {
 		return 0, 0
 	}
-	if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
-		arena.mu.RLock()
-		instanceID, typeID := arena.InstanceID, arena.TypeID
-		arena.mu.RUnlock()
-		return instanceID, typeID
+	return s.bgData.InstanceID, s.bgData.TypeID
+}
+
+// isInvitedForBattlegroundInstance is
+// Player::IsInvitedForBattlegroundInstance (Player.cpp:23639-23645): any
+// queue slot — active or not — whose invite holds this instance id. No
+// Active filter: a never-invited slot carries InstanceID 0 exactly like
+// C++'s zeroed invitedToInstance, so the instanceId == 0 quirk (always
+// true) is preserved, though no caller passes 0 — the sole C++ caller
+// passes GetBattlegroundId() under an InBattleground() guard
+// (MovementHandler.cpp:124).
+func (s *session) isInvitedForBattlegroundInstance(instanceID uint32) bool {
+	if s == nil {
+		return false
 	}
 	for i := range s.bgQueues {
-		e := &s.bgQueues[i]
-		if e.Active && !e.IsArena && e.Status == BGStatusInProgress && e.InstanceID != 0 {
-			typeID := e.BgTypeID
-			if e.ResolvedBgTypeID != 0 {
-				typeID = e.ResolvedBgTypeID
-			}
-			return e.InstanceID, typeID
+		if s.bgQueues[i].InstanceID == instanceID {
+			return true
 		}
 	}
-	return 0, 0
+	return false
+}
+
+// inArena is the canonical Player::InArena (Player.cpp:23647-23653) twin:
+// GetBattleground() non-null AND the live instance isArena(). Go keeps no
+// live non-arena BG instances, but arenas DO have a live registry — the
+// roster a port accept admits to (addPlayerToArena) and a leave/sweep
+// erases — so roster membership is the live-instance test for arenas:
+// invited-but-not-ported players have no roster entry, a stale saved
+// instance id has none, a GM-teleported bystander on an arena map has
+// none, and the roster survives the STATUS_WAIT_LEAVE window
+// (processArenaLeave runs only after ArenaTimeToAutoRemove), exactly
+// matching C++'s in-instance window. All InArena() call sites should
+// read this helper instead of re-implementing the test from queue slots
+// (InProgress-only tests go false in WaitLeave) or the standing map
+// (stale-id and bystander false positives).
+func (s *session) inArena() bool {
+	if s == nil || s.server == nil {
+		return false
+	}
+	return s.server.findArenaStateForPlayer(s.playerGUID) != nil
 }
 
 func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fromLogout bool, skipEntryTeleport bool) bool {
@@ -3274,7 +3346,8 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 	// slot is active. Arenas delete through deleteArenaState instead, so
 	// the dispatcher at the end only handles the six non-arena maps.
 	leaveBGMap := uint32(0)
-	if s.bgData.InstanceID != 0 {
+	leaveInstanceID := s.bgData.InstanceID
+	if leaveInstanceID != 0 {
 		leaveBGMap = s.activeBattlegroundMap()
 		if leaveBGMap == 0 {
 			leaveBGMap = s.player.Map
@@ -3351,15 +3424,19 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 	}
 	// Player::LeaveBattleground (Player.cpp:22469-22472) runs only when
 	// GetBattleground() is non-null, i.e. the port accept has set the
-	// instance id; for the opcode path a merely queued or invited player
-	// (InstanceID == 0) gets a complete no-op, so the trailing slot-clear
-	// loop below must not run for them — it would drop a live queue entry
-	// or a live invite and answer STATUS_NONE where C++ answers nothing.
-	// Internal callers (nil payload: logout, far teleport, sweeps) bypass
-	// this gate, as in C++ where only the opcode handler calls
-	// LeaveBattleground through this path. Arena accepts set the instance
-	// id too, so no separate roster check is needed here.
-	if payload != nil && s.bgData.InstanceID == 0 {
+	// instance id; a merely queued or invited player (InstanceID == 0)
+	// gets a complete no-op, so the trailing slot-clear loop below must
+	// not run for them — it would drop a live queue entry or a live
+	// invite and answer STATUS_NONE where C++ answers nothing. The gate
+	// covers every non-logout caller, not just the opcode path: C++
+	// LeaveBattleground gates for all of them (TeleportTo's far arm,
+	// Player.cpp:1814, calls it too), and the internal callers that
+	// pre-gate on being inside a BG (areatrigger, WaitLeave sweep, AFK
+	// kick, GM teleport) are unaffected. Logout is exempt: C++
+	// LogoutPlayer removes every queue id explicitly
+	// (WorldSession.cpp:548-560), so a merely-queued logout still clears
+	// all slots below.
+	if !fromLogout && s.bgData.InstanceID == 0 {
 		return true
 	}
 	// Player::LeaveBattleground (Player.cpp:22490-22499): leaving a live
@@ -3467,14 +3544,14 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 		// below, which the removal reads.
 		s.server.removePlayerFromBGRaid(s)
 		// Battleground.cpp:918-920: SetBattlegroundId(0,
-		// BATTLEGROUND_TYPE_NONE) + SetBGTeam(0). The bgTypeID=NONE term has
-		// no Go field, and SetBGTeam(0) also writes the PLAYER_BYTES_3
+		// BATTLEGROUND_TYPE_NONE) + SetBGTeam(0). SetBGTeam(0) also writes the PLAYER_BYTES_3
 		// arena-faction byte: team 0 == ALLIANCE, so the byte is 1
 		// (Player.cpp:22458-22461). The stale instance id previously
 		// kept gating corpse lootability (death.go), the group/guild BG
 		// gates (group.go, guild.go) and the BG-only spell checks
 		// (spells.go) after the player had already left.
 		s.bgData.InstanceID = 0
+		s.bgData.TypeID = 0
 		s.bgData.Team = 0
 		s.player.ArenaFaction = 1
 		// Battleground.cpp:826-828: the C++ removes SPELL_AURA_MOD_SHAPESHIFT
@@ -3532,11 +3609,29 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 		s.writeMu.Unlock()
 		s.pauseAFKIdleProgression()
 	}
-	for slot := 0; slot < len(s.bgQueues); slot++ {
-		if s.bgQueues[slot].Active {
-			s.bgQueues[slot].Active = false
-			s.bgQueues[slot].Status = BGStatusNone
-			s.sendBattlefieldStatus(uint8(slot))
+	// Battleground::RemovePlayerAtLeave (Battleground.cpp:887-892) removes
+	// only the leaving battleground's queue id — RemoveBattlegroundQueueId
+	// (Player.cpp:23619-23630) clears the first slot holding that queue
+	// type, both fields (type to NONE, invite to 0). The entered slot is
+	// the one carrying the leaving instance id; a second queued or
+	// invited queue survives the leave and can still be entered, so the
+	// clear is scoped to it and whole-struct (a partial Active/Status
+	// clear would leave stale type/invite fields behind). Logout keeps
+	// the all-slots clear: WorldSession::LogoutPlayer
+	// (WorldSession.cpp:548-560) removes every queue id explicitly.
+	if fromLogout {
+		for slot := 0; slot < len(s.bgQueues); slot++ {
+			if s.bgQueues[slot].Active {
+				s.bgQueues[slot] = bgQueueEntry{}
+				s.sendBattlefieldStatus(uint8(slot))
+			}
+		}
+	} else if leaveInstanceID != 0 {
+		for slot := 0; slot < len(s.bgQueues); slot++ {
+			if e := &s.bgQueues[slot]; e.Active && e.InstanceID == leaveInstanceID && (e.Status == BGStatusInProgress || e.Status == BGStatusWaitLeave) {
+				s.bgQueues[slot] = bgQueueEntry{}
+				s.sendBattlefieldStatus(uint8(slot))
+			}
 		}
 	}
 	// Last player out: delete the per-map state so the next match starts

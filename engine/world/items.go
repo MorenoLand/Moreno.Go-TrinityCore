@@ -4118,16 +4118,11 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 			s.sendEquipError(msg, fullItemGUID)
 			return true
 		}
-		// SpellHandler.cpp:137-149 — arena restrictions. InArena's Go proxy is
-		// an active arena queue entry past the wait queue (arena_team.go
-		// documents the established/in-progress leg mapping).
-		inArena := false
-		for i := range s.bgQueues {
-			if e := &s.bgQueues[i]; e.Active && e.IsArena && e.Status == BGStatusInProgress {
-				inArena = true
-				break
-			}
-		}
+		// SpellHandler.cpp:137-149 — arena restrictions. InArena is the
+		// live arena roster (inArena, Player.cpp:23647-23653): the old
+		// InProgress-only slot test allowed item use during
+		// STATUS_WAIT_LEAVE, when C++ still refuses it.
+		inArena := s.inArena()
 		// ITEM_FLAG_IGNORE_DEFAULT_ARENA_RESTRICTIONS 0x200000 (ItemTemplate.h:173),
 		// ITEM_FLAG_NOT_USEABLE_IN_ARENA 0x4000000 (ItemTemplate.h:178).
 		if inArena && ((itemClass == itemClassConsumable && itemTplFlags&0x200000 == 0) || itemTplFlags&0x4000000 != 0) {

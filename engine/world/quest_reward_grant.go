@@ -1470,17 +1470,13 @@ func (s *session) calculateQuestHonorGain(ctx context.Context, questID, level ui
 // (Player.cpp:6865): Go keeps no live-instance model, so an arena queue
 // entry past wait-queue (BGStatusInProgress) is the established proxy —
 // the same proxy the arena-team leave arm uses.
+// inArenaNow is the Player::InArena (Player.cpp:23647-23653) test for the
+// RewardHonor arms (Player.cpp:6868): a live arena roster. The old
+// InProgress-only slot test went false during STATUS_WAIT_LEAVE, when
+// C++ still refuses honor — the roster survives the wait-leave window
+// (processArenaLeave runs only after ArenaTimeToAutoRemove).
 func (s *session) inArenaNow() bool {
-	if s == nil {
-		return false
-	}
-	for i := range s.bgQueues {
-		e := &s.bgQueues[i]
-		if e.Active && e.IsArena && e.Status == BGStatusInProgress {
-			return true
-		}
-	}
-	return false
+	return s.inArena()
 }
 
 // modifyQuestArenaPoints is the Player::RewardQuest call site

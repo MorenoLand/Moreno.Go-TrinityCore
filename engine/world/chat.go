@@ -844,13 +844,18 @@ func (s *session) toggleChatAFK(ctx context.Context, message string) {
 	}
 	s.setPlayerAFK(true)
 	// Player::ToggleAFK (Player.cpp:1641-1644): going AFK inside a live
-	// battleground (non-arena, non-GM) leaves it at once. The slot gate
-	// is the live-battleground test: an InProgress or WaitLeave slot
-	// carries an instance id, while an invited-not-entered slot does
-	// not (GetBattleground() null, Player.cpp:23546), so a merely
-	// queued player keeps their invite. The funnel runs the deserter
-	// arms for an InProgress slot, matching LeaveBattleground.
-	if !sessionIsGameMaster(s) && s.bgData.InstanceID != 0 {
+	// battleground (non-arena, non-GM) leaves it at once:
+	// InBattleground() && !InArena(). InArena is the live arena roster
+	// (inArena) — a player inside an arena who also holds a non-arena
+	// queue entry stays, where the old slot-only test left them. The
+	// non-arena slot test stays as the "in a live non-arena BG" leg: a
+	// GM who .appeared into an arena holds the id with no roster and
+	// no slot, and C++ keeps them (GetBattleground() resolves), so the
+	// roster exemption alone must not become a leave. A merely queued
+	// player keeps their invite: the invite carries no instance id
+	// (GetBattleground() null, Player.cpp:23546). The funnel runs the
+	// deserter arms for an InProgress slot, matching LeaveBattleground.
+	if !sessionIsGameMaster(s) && s.bgData.InstanceID != 0 && !s.inArena() {
 		for i := range s.bgQueues {
 			if e := &s.bgQueues[i]; e.Active && !e.IsArena {
 				s.handleLeaveBattlefield(ctx, nil, false, false)

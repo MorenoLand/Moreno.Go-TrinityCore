@@ -332,9 +332,10 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		s.resetContestedPvP()
 		// Player.cpp:1809-1817: a far teleport whose target map differs from
 		// the battleground's leaves the BG without teleporting to the entry
-		// point (LeaveBattleground(false)). activeBattlegroundMap is the
+		// point (LeaveBattleground(false)). enteredBattlegroundMap is the
 		// GetBattleground()->GetMapId() analog — the port leg is no-bridge
-		// in Go, so the BG's map lives on the active queue slot. The
+		// in Go, so the BG's map lives on the entered queue slot; a merely
+		// invited slot must not stand in for it (see the helper).
 		// skipEntryTeleport flag avoids the entry-point teleport bouncing
 		// the player back instead of landing at the far destination; the
 		// deserter-track arm still fires (Player.cpp:22499), and the
@@ -350,7 +351,7 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		if s.server != nil {
 			leavingArena = s.server.findArenaStateForPlayer(s.playerGUID)
 		}
-		if bgMap := s.activeBattlegroundMap(); s.bgData.InstanceID != 0 && bgMap != 0 && bgMap != mapID {
+		if bgMap := s.enteredBattlegroundMap(); s.bgData.InstanceID != 0 && bgMap != 0 && bgMap != mapID {
 			s.handleLeaveBattlefield(context.Background(), nil, false, true)
 		}
 		// Player.cpp:1819-1822: RemoveArenaSpellCooldowns(true) and

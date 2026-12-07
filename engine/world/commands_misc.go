@@ -48,31 +48,32 @@ import (
 
 // Inlined enUS texts (Language.h ids; no in-tree trinity_string seed).
 const (
-	miscRemovedItem        = "Removed item id %d, count %d, from player %s."        // LANG_REMOVEITEM 496
-	miscRemoveItemFailure  = "No items to remove. Item id %d, count %d, player %s." // LANG_REMOVEITEM_FAILURE 600
-	miscItemCannotCreate   = "Item id %d cannot be created (count: %d)."            // LANG_ITEM_CANNOT_CREATE 497
-	miscItemIDInvalid      = "Item %d does not exist."                              // LANG_COMMAND_ITEMIDINVALID 435
-	miscCouldNotFind       = "Could not find %s."                                   // LANG_COMMAND_COULDNOTFIND 434
-	miscNoItemsFromItemSet = "No items from item set %d found."                     // LANG_NO_ITEMS_FROM_ITEMSET_FOUND 502
-	miscCantTeleportSelf   = "You cannot teleport to yourself."                     // LANG_CANT_TELEPORT_SELF 171
-	miscAppearingAt        = "Appearing at %s."                                     // LANG_APPEARING_AT 113
-	miscSummoning          = "Summoning %s%s."                                      // LANG_SUMMONING 108
-	miscSummonedBy         = "You have been summoned by %s."                        // LANG_SUMMONED_BY 109
-	miscCannotSummonToInst = "Cannot summon to instance."                           // LANG_CANNOT_SUMMON_TO_INST 103
-	miscIsTeleported       = "%s is being teleported."                              // LANG_IS_TELEPORTED 102
-	miscOfflineSuffix      = " (offline)"                                           // LANG_OFFLINE 37
-	miscSelectCharOrCreat  = "Select a character or a creature."                    // LANG_SELECT_CHAR_OR_CREATURE 1
-	miscNoCharSelected     = "No character selected."                               // LANG_NO_CHAR_SELECTED 116
-	miscPlayerNotFound     = "Player not found."                                    // LANG_PLAYER_NOT_FOUND 499
-	miscRemoveAllCooldown  = "All cooldowns of %s have been removed."               // LANG_REMOVEALL_COOLDOWN 492
-	miscRemoveCooldown     = "Cooldown of spell %d removed from %s."                // LANG_REMOVE_COOLDOWN 493
-	miscUnknownSpell       = "Unknown spell %s."                                    // LANG_UNKNOWN_SPELL 490
-	miscYou                = "you"                                                  // LANG_YOU 44
-	miscCharNonMounted     = "Character is not mounted."                            // LANG_CHAR_NON_MOUNTED 22
-	miscCharInFlight       = "Character is in flight."                              // LANG_CHAR_IN_FLIGHT 21
-	miscFreeze             = "Freezing %s."                                         // LANG_COMMAND_FREEZE 5000
-	miscFreezeError        = "You can't freeze yourself."                           // LANG_COMMAND_FREEZE_ERROR 5001
-	miscFreezeWrong        = "Wrong freeze command usage."                          // LANG_COMMAND_FREEZE_WRONG 5002
+	miscRemovedItem        = "Removed item id %d, count %d, from player %s."                     // LANG_REMOVEITEM 496
+	miscRemoveItemFailure  = "No items to remove. Item id %d, count %d, player %s."              // LANG_REMOVEITEM_FAILURE 600
+	miscItemCannotCreate   = "Item id %d cannot be created (count: %d)."                         // LANG_ITEM_CANNOT_CREATE 497
+	miscItemIDInvalid      = "Item %d does not exist."                                           // LANG_COMMAND_ITEMIDINVALID 435
+	miscCouldNotFind       = "Could not find %s."                                                // LANG_COMMAND_COULDNOTFIND 434
+	miscNoItemsFromItemSet = "No items from item set %d found."                                  // LANG_NO_ITEMS_FROM_ITEMSET_FOUND 502
+	miscCantTeleportSelf   = "You cannot teleport to yourself."                                  // LANG_CANT_TELEPORT_SELF 171
+	miscCannotGoToBGGM     = "You must be in GM mode to teleport to a player in a battleground." // LANG_CANNOT_GO_TO_BG_GM 735
+	miscAppearingAt        = "Appearing at %s."                                                  // LANG_APPEARING_AT 113
+	miscSummoning          = "Summoning %s%s."                                                   // LANG_SUMMONING 108
+	miscSummonedBy         = "You have been summoned by %s."                                     // LANG_SUMMONED_BY 109
+	miscCannotSummonToInst = "Cannot summon to instance."                                        // LANG_CANNOT_SUMMON_TO_INST 103
+	miscIsTeleported       = "%s is being teleported."                                           // LANG_IS_TELEPORTED 102
+	miscOfflineSuffix      = " (offline)"                                                        // LANG_OFFLINE 37
+	miscSelectCharOrCreat  = "Select a character or a creature."                                 // LANG_SELECT_CHAR_OR_CREATURE 1
+	miscNoCharSelected     = "No character selected."                                            // LANG_NO_CHAR_SELECTED 116
+	miscPlayerNotFound     = "Player not found."                                                 // LANG_PLAYER_NOT_FOUND 499
+	miscRemoveAllCooldown  = "All cooldowns of %s have been removed."                            // LANG_REMOVEALL_COOLDOWN 492
+	miscRemoveCooldown     = "Cooldown of spell %d removed from %s."                             // LANG_REMOVE_COOLDOWN 493
+	miscUnknownSpell       = "Unknown spell %s."                                                 // LANG_UNKNOWN_SPELL 490
+	miscYou                = "you"                                                               // LANG_YOU 44
+	miscCharNonMounted     = "Character is not mounted."                                         // LANG_CHAR_NON_MOUNTED 22
+	miscCharInFlight       = "Character is in flight."                                           // LANG_CHAR_IN_FLIGHT 21
+	miscFreeze             = "Freezing %s."                                                      // LANG_COMMAND_FREEZE 5000
+	miscFreezeError        = "You can't freeze yourself."                                        // LANG_COMMAND_FREEZE_ERROR 5001
+	miscFreezeWrong        = "Wrong freeze command usage."                                       // LANG_COMMAND_FREEZE_WRONG 5002
 )
 
 // miscPlayerLink mirrors ChatHandler::playerLink (Chat.h:119); the Go tree
@@ -572,10 +573,11 @@ func (s *session) miscResolvePlayerTarget(ctx context.Context, args []string) (o
 // target's close point (Object.cpp:3307) facing the target, and take the
 // target's phase mask; offline targets load their saved DB position
 // (Player::LoadPositionFromDB) keeping the invoker's orientation.
-// Documented fidelity gaps (not stubs): the battleground/dungeon group and
-// instance-bind gates have no Go bridge (no BG model, no instance-save
-// manager), and the GetNearPoint ground clamp has no Go model (the LoS
-// sweep runs through miscClosePoint/sweepNearPointLOS).
+// Documented fidelity gaps (not stubs): the dungeon group and
+// instance-bind gates have no Go bridge, and the GetNearPoint ground clamp
+// has no Go model (the LoS sweep runs through
+// miscClosePoint/sweepNearPointLOS). The battleground arm
+// (cs_misc.cpp:377-398) is ported below.
 func (s *session) handleCmdAppear(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandAppear) {
 		return false
@@ -599,6 +601,30 @@ func (s *session) handleCmdAppear(ctx context.Context, args []string) bool {
 	s.sendSysMessage(fmt.Sprintf(miscAppearingAt, miscPlayerLink(name)))
 	if target != nil && target.player != nil {
 		p := target.player
+		// cs_misc.cpp:377-398 (HandleAppearCommand): the target stands on
+		// a battleground/arena map — only a GM in GM mode may follow, a
+		// GM in a different BG leaves it first (LeaveBattleground(false),
+		// no entry-point teleport), and the invoker adopts the target's
+		// (instance id, type) pair (SetBattlegroundId), remembering the
+		// current position as the entry point when not already on a BG
+		// map. The adoption is what lets the teleport gate below accept
+		// a BG-map destination (commands.go: the gate requires a held
+		// instance id); the far-teleport leave arm reads the entered
+		// slot's map, so the adopted BG is not mistaken for one left.
+		if isBattlegroundMap(p.Map) {
+			if !sessionIsGameMasterOn(s) {
+				s.sendSysMessage(miscCannotGoToBGGM)
+				return true
+			}
+			if s.bgData.InstanceID != 0 && s.bgData.InstanceID != target.bgData.InstanceID {
+				s.handleLeaveBattlefield(ctx, nil, false, true)
+			}
+			s.bgData.InstanceID = target.bgData.InstanceID
+			s.bgData.TypeID = target.bgData.TypeID
+			if !isBattlegroundMap(s.player.Map) {
+				s.setBattlegroundEntryPoint()
+			}
+		}
 		// C++ evaluates the facing before TeleportTo runs, so the
 		// absolute angle (Position.h) is from the GM's pre-teleport
 		// position toward the target.

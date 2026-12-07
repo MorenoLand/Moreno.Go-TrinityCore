@@ -611,21 +611,18 @@ func (s *session) handleArenaTeamLeave(ctx context.Context, payload []byte) bool
 	var members int64
 	_ = cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM arena_team_member WHERE arenaTeamId = ?", teamID).Scan(&members)
 
-	// Disallow leave team while in arena == C++ Player::InArena(). Go keeps no
-	// live-instance model; an active arena queue entry past wait-queue is the
-	// port-arm's established proxy. InProgress AND WaitLeave both map to
-	// InArena (Player.cpp:23647-23652: inside the instance through the
-	// wait-leave window) — invited-but-not-ported players fall to the locked
-	// arm below, == C++.
-	inArena := false
+	// Disallow leave team while in arena == C++ Player::InArena(). InArena
+	// is the live arena roster (inArena, Player.cpp:23647-23652: inside
+	// the instance through the wait-leave window) — the old InProgress /
+	// WaitLeave slot test agreed with the roster everywhere it matters
+	// and is kept only for the invited arm below. Invited-but-not-ported
+	// players fall to the locked arm below, == C++.
+	inArena := s.inArena()
 	invited := false
 	for i := range s.bgQueues {
 		e := &s.bgQueues[i]
 		if !e.Active || !e.IsArena {
 			continue
-		}
-		if e.Status == BGStatusInProgress || e.Status == BGStatusWaitLeave {
-			inArena = true
 		}
 		if e.ArenaType == uint8(aType) && e.InstanceID != 0 {
 			invited = true
