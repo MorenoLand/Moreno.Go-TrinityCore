@@ -3121,10 +3121,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil || res == nil || res.ItemGUID == 0 {
 			return []any{nil}, nil
 		}
-		slotForPush := uint32(res.Slot)
-		if res.IsStack {
-			slotForPush = 0xFFFFFFFF
-		}
+		slotForPush := pushResultSlot(res)
 		// PlayerMethods.h:2856/3444 (AddItem): SendNewItem(item, count,
 		// received=true, created=false) — chat defaults true.
 		_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, entry, count, res.InventoryCount, res.IsStack, true, false, true), true)
@@ -7042,7 +7039,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		return state.LevelPlayedTime
 	})
 	methods["GetInGameTime"] = luaNoArgs(func() any { return s.loginGameTimeMS })
-	methods["GetFreeTalentPoints"] = luaNoArgs(func() any { return freeTalentPoints(state) })
+	methods["GetFreeTalentPoints"] = luaNoArgs(func() any { return freeTalentPoints(state, s.talentRate()) })
 	// Eluna Player talent methods (PlayerMethods.h:32-48, 2107-2116,
 	// 2653-2686, 3705-3719; Player.cpp:3957-4087, 4171-4175, 9612-9630,
 	// 25460-25559). HasTalent resolves the spell to its talent rank via

@@ -306,10 +306,7 @@ func (s *session) sendAddItemPushResult(target *session, res *inventoryStoreResu
 	if s == nil || res == nil {
 		return
 	}
-	slot := uint32(res.Slot)
-	if res.IsStack {
-		slot = 0xFFFFFFFF
-	}
+	slot := pushResultSlot(res)
 	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slot, itemID, count, res.InventoryCount, res.IsStack, false, true, true), true)
 	if target != nil && target != s && target.player != nil {
 		_ = target.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(target.playerGUID, res.ClientBag, slot, itemID, count, res.InventoryCount, res.IsStack, true, false, true), true)

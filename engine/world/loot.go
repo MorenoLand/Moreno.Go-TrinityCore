@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"math"
 	"math/rand"
 	"sort"
@@ -1417,6 +1418,12 @@ func (s *session) lootItemAllowedForPlayer(ctx context.Context, item lootItem, g
 	}
 	tmpl, err := s.loadItemQueryData(ctx, item.ItemEntry)
 	if err != nil {
+		// Loot.cpp:63-65: a null item template fails AllowedForPlayer.
+		// Any other load error (an unavailable world store) keeps the
+		// fail-open bridge convention.
+		if errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
 		return true
 	}
 	// Loot.cpp:65-70: not show loot for not own team.
@@ -3475,6 +3482,24 @@ func (s *session) handleAutostoreLootItem(ctx context.Context, payload []byte) b
 		return true
 	}
 
+	// Loot::LootItemInSlot (Loot.cpp:466-480/491-494) returns null for an
+	// already-taken free-for-all copy BEFORE StoreLootItem's
+	// AllowedForPlayer gate, so a repeat take answers
+	// EQUIP_ERR_ALREADY_LOOTED even when the taker no longer passes
+	// AllowedForPlayer — the check must run here, not only inside
+	// storeTakenLootRow after the gate.
+	if it.FreeForAll {
+		if isQuestItem {
+			if s.activeLoot.QuestFFATaken[questIndex][s.playerGUID] {
+				s.sendEquipError(equipErrAlreadyLooted, 0)
+				return true
+			}
+		} else if s.activeLoot.FFATaken[lootSlot][s.playerGUID] {
+			s.sendEquipError(equipErrAlreadyLooted, 0)
+			return true
+		}
+	}
+
 	// Player::StoreLootItem (Player.cpp:25071-25075): the AllowedForPlayer
 	// gate is re-checked at take time for every item, not just quest
 	// rows; an item the viewer no longer qualifies for (faction recipe
@@ -3483,6 +3508,21 @@ func (s *session) handleAutostoreLootItem(ctx context.Context, payload []byte) b
 	// not an error.
 	if !s.lootItemAllowedForPlayer(ctx, it, false) {
 		return s.sendLootReleaseResponse(s.activeLoot.TargetGUID) == nil
+	}
+
+	// Player::StoreLootItem (Player.cpp:25076-25086): the blocked and
+	// roll-winner gates are unconditional in C++ — they also bind a
+	// player who left the group after the window opened, where the
+	// group-gated recomputation below no longer runs. Quest items skip
+	// the blocked gate (Player.cpp:25076-25080); the roll-winner gate
+	// has no such exemption.
+	if s.activeLoot.LootItemGUID == 0 {
+		if !isQuestItem && it.IsBlocked {
+			return s.sendLootReleaseResponse(s.activeLoot.TargetGUID) == nil
+		}
+		if it.RollWinner != 0 && it.RollWinner != s.playerGUID {
+			return s.sendLootReleaseResponse(s.activeLoot.TargetGUID) == nil
+		}
 	}
 
 	// Item-target loot skips the group-method gate entirely: the SendLoot
@@ -3727,10 +3767,7 @@ func (s *session) storeTakenLootRow(ctx context.Context, loot *activeLootState, 
 	}
 	_ = s.sendInventoryItems(ctx)
 
-	slotForPush := uint32(res.Slot)
-	if res.IsStack {
-		slotForPush = 0xFFFFFFFF
-	}
+	slotForPush := pushResultSlot(res)
 	// Player::StoreLootItem (Player.cpp:25130): SendNewItem(newitem, count,
 	// received=false, created=false, broadcast=true) — the push goes to
 	// the whole group, recipient included.
@@ -4489,10 +4526,7 @@ func (s *session) handleLootMasterGive(ctx context.Context, payload []byte) bool
 	}
 	_ = targetSess.sendInventoryItems(ctx)
 	targetSess.sendPlayerUpdate()
-	slotForPush := uint32(res.Slot)
-	if res.IsStack {
-		slotForPush = 0xFFFFFFFF
-	}
+	slotForPush := pushResultSlot(res)
 	// HandleLootMasterGiveOpcode (LootHandler.cpp:479): SendNewItem(newitem,
 	// count, received=false, created=false, broadcast=true) — the push
 	// goes to the recipient's whole group, recipient included.
@@ -5414,10 +5448,7 @@ func (s *Server) deliverDisenchantMats(ctx context.Context, roll *activeGroupRol
 			}
 			_ = winnerSess.sendInventoryItems(ctx)
 			winnerSess.sendPlayerUpdate()
-			slotForPush := uint32(res.Slot)
-			if res.IsStack {
-				slotForPush = 0xFFFFFFFF
-			}
+			slotForPush := pushResultSlot(res)
 			// Group::CountTheRoll disenchant arm (Group.cpp:1655) calls
 			// AutoStoreLoot(..., broadcast=true): the material push goes
 			// to the winner's whole group, winner included.
@@ -5478,15 +5509,28 @@ func (s *session) autoStoreSpellLoot(ctx context.Context, playerGUID uint64, spe
 		item, count := li.ItemEntry, li.Count
 		res, err := ps.storeOrStackItem(ctx, playerGUID, item, count)
 		if err != nil {
-			ps.sendEquipError(equipErrInvFull, 0)
+			// Player::AutoStoreLoot (Player.cpp:25044): the actual
+			// CanStoreNewItem result goes to the player, never a
+			// blanket inventory-full.
+			gate := ps.canStoreNewItem(ctx, playerGUID, item, count)
+			if gate == equipErrOk {
+				gate = equipErrInvFull
+			}
+			ps.sendEquipError(gate, 0)
 			return
+		}
+		// Player::AutoStoreLoot (Player.cpp:25050) -> Player::StoreNewItem
+		// (Player.cpp:12129-12145): the new item is created with the
+		// loot row's randomPropertyId — the store itself writes 0, so
+		// the property is applied to the fresh instance afterwards,
+		// as the take path does (storeTakenLootRow).
+		if li.RandomPropertyID != 0 && res != nil && !res.IsStack && res.ItemGUID != 0 &&
+			ps.server != nil && ps.server.CharactersStore != nil && ps.server.CharactersStore.DB != nil {
+			_, _ = ps.server.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ? WHERE guid = ?`, li.RandomPropertyID, res.ItemGUID)
 		}
 		_ = ps.sendInventoryItems(ctx)
 		ps.sendPlayerUpdate()
-		slotForPush := uint32(res.Slot)
-		if res.IsStack {
-			slotForPush = 0xFFFFFFFF
-		}
+		slotForPush := pushResultSlot(res)
 		// Player::SendNewItem (Player.cpp:14334-14358): received=false,
 		// created=createdByPlayer, sendChatMessage=true (Player.h:1155
 		// default — the AutoStoreLoot call site passes only 5 args), plus

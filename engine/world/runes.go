@@ -79,8 +79,12 @@ var runeConvertSentinel = runeConvertSource{}
 // the passive auras apply (HandleAuraConvertRune, SpellAuraEffects.cpp:4847),
 // so this feeds current[] only; base[] stays the fixed layout and a spent
 // death rune reverts to its true base (RestoreBaseRune, Player.cpp:24904).
+// The second return is the per-slot converting-aura source for each
+// conversion — the AddRuneByAuraEffect record (Player.cpp:24887-24891) —
+// without which a hit-spend's RestoreBaseRune purge could never reach the
+// passive aura's whole-aura removal leg (Player.cpp:24934-24949).
 // It runs on every player update build for the regen values and at init.
-func (s *session) dkLoginCurrentRuneTypes() [maxRunes]uint8 {
+func (s *session) dkLoginCurrentRuneTypes() ([maxRunes]uint8, [maxRunes][]runeConvertSource) {
 	runeTypes := [maxRunes]uint8{runeBlood, runeBlood, runeUnholy, runeUnholy, runeFrost, runeFrost}
 	spells := append([]learnedSpell(nil), s.player.Spells...)
 	sort.Slice(spells, func(i, j int) bool { return spells[i].ID < spells[j].ID })
@@ -97,7 +101,7 @@ func (s *session) dkLoginCurrentRuneTypes() [maxRunes]uint8 {
 			passiveSpells = append(passiveSpells, spell)
 		}
 	}
-	return ResolveDeathKnightRuneTypes(runeTypes, passiveSpells)
+	return resolveDeathKnightRuneTypes(runeTypes, passiveSpells)
 }
 
 // initRunes initializes the rune state for a Death Knight at login.
@@ -105,19 +109,24 @@ func (s *session) dkLoginCurrentRuneTypes() [maxRunes]uint8 {
 // layout and never change afterwards (SetBaseRune has no other caller);
 // SPELL_AURA_CONVERT_RUNE passives convert the CURRENT runes when their
 // auras apply (HandleAuraConvertRune, SpellAuraEffects.cpp:4847-4875), which
-// at login — all runes ready — is exactly the dkLoginCurrentRuneTypes fold. A spent
-// death rune therefore reverts to its true base on a hit (RestoreBaseRune,
-// Player.cpp:24904-24922), instead of staying death forever.
+// at login — all runes ready — is the dkLoginCurrentRuneTypes fold, with
+// each conversion's source recorded in the slot's convert-aura set, as
+// AddRuneByAuraEffect (Player.cpp:24887-24891) records it at apply time.
+// A spent death rune therefore reverts to its true base on a hit
+// (RestoreBaseRune, Player.cpp:24904-24922), instead of staying death forever.
 func (s *session) initRunes() {
 	if s.player == nil || s.player.Class != classDeathKnight {
 		return
 	}
 	base := [maxRunes]uint8{runeBlood, runeBlood, runeUnholy, runeUnholy, runeFrost, runeFrost}
-	current := s.dkLoginCurrentRuneTypes()
+	current, sources := s.dkLoginCurrentRuneTypes()
 	rs := &dkRuneState{base: base, current: current}
 	for i := range rs.graceStartMs {
 		rs.graceStartMs[i] = -1
 		rs.convertAuras[i] = map[runeConvertSource]struct{}{runeConvertSentinel: {}}
+		for _, src := range sources[i] {
+			rs.convertAuras[i][src] = struct{}{}
+		}
 	}
 	s.runes = rs
 }
@@ -205,6 +214,11 @@ func (s *session) updatePlayerRuneRegenValues(values []uint32) {
 		}
 		values[playerRuneRegenStart+runeType] = math.Float32bits(float32(1000.0 / float64(cooldown)))
 	}
+	// Player::InitRunes (Player.cpp:25013-25014) sets all four regen slots
+	// to 0.1f, and UpdateRuneRegen (StatSystem.cpp:937-956) returns early
+	// for RUNE_DEATH — no base slot is death, so its cooldown stays 0 —
+	// leaving the death slot at its 0.1f init value permanently.
+	values[playerRuneRegenStart+runeDeath] = math.Float32bits(0.1)
 }
 
 // checkRuneCost mirrors Spell::CheckRuneCost (Spell.cpp:4918-4954): it

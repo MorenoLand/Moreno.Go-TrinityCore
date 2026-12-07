@@ -148,10 +148,7 @@ func (s *Server) grantChannelDeathItems(ctx context.Context, auras []*activeAura
 			if err != nil || res == nil {
 				continue
 			}
-			slotForPush := uint32(res.Slot)
-			if res.IsStack {
-				slotForPush = 0xFFFFFFFF
-			}
+			slotForPush := pushResultSlot(res)
 			// AuraEffect::HandleChannelDeathItem (SpellAuraEffects.cpp:4751):
 			// SendNewItem(newitem, count, received=true, created=true),
 			// chat defaults true (Player.h:1155).

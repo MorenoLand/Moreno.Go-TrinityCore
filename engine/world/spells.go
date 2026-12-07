@@ -57420,10 +57420,7 @@ func (s *session) sendCraftedItemPushResult(playerGUID uint64, res *inventorySto
 	if res == nil {
 		return
 	}
-	slotForPush := uint32(res.Slot)
-	if res.IsStack {
-		slotForPush = 0xFFFFFFFF
-	}
+	slotForPush := pushResultSlot(res)
 	packet := protocol.NewBuffer(48)
 	packet.WriteU64(playerGUID)
 	packet.WriteU32(1)
@@ -57597,10 +57594,7 @@ func (s *session) handleEffectSummonChangeItem(ctx context.Context, castItemGUID
 	// Spell::EffectSummonChangeItem (SpellEffects.cpp:2116/2162):
 	// SendNewItem(pNewItem, 1, received=true, created=false) — chat
 	// defaults true (Player.h:1155).
-	slotForPush := uint32(res.Slot)
-	if res.IsStack {
-		slotForPush = 0xFFFFFFFF
-	}
+	slotForPush := pushResultSlot(res)
 	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, eff.ItemType, 1, res.InventoryCount, res.IsStack, true, false, true), true)
 }
 

@@ -2390,10 +2390,7 @@ func (s *session) handleItemRefund(ctx context.Context, payload []byte) bool {
 		if storeErr != nil || res == nil {
 			continue
 		}
-		slotForPush := uint32(res.Slot)
-		if res.IsStack {
-			slotForPush = 0xFFFFFFFF
-		}
+		slotForPush := pushResultSlot(res)
 		// Player::RefundItem (Player.cpp:26668): SendNewItem(it, count,
 		// received=true, created=false, broadcast=true) — chat defaults
 		// true, and the broadcast leg sends the push to the whole group.
@@ -5943,6 +5940,18 @@ type inventoryStoreResult struct {
 	// pile, so rollback can undo it.
 	StackFillGUID   uint64
 	StackFillAmount uint32
+}
+
+// pushResultSlot mirrors Player::SendNewItem's slot rule (Player.cpp:14347):
+// the slot of the last stored item, or 0xFFFFFFFF when the last item's count
+// differs from the pushed count. That is every multi-destination store —
+// a partial-stack fill plus a new stack, or several new stacks — not just
+// pure stack merges, so IsStack alone under-reports it.
+func pushResultSlot(res *inventoryStoreResult) uint32 {
+	if res == nil || res.IsStack || res.StackFillAmount > 0 || len(res.ExtraItemGUIDs) > 0 {
+		return 0xFFFFFFFF
+	}
+	return uint32(res.Slot)
 }
 
 var errInventoryFull = errors.New("inventory is full")

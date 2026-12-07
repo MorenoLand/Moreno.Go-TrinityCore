@@ -816,10 +816,7 @@ func (s *session) processBuyItem(ctx context.Context, vendorGUID uint64, itemEnt
 			return true
 		}
 		itemGUID, clientBag, inventoryCount, pushStacked = res.ItemGUID, res.ClientBag, res.InventoryCount, res.IsStack
-		pushSlot = uint32(res.Slot)
-		if res.IsStack {
-			pushSlot = 0xFFFFFFFF
-		}
+		pushSlot = pushResultSlot(res)
 	} else {
 		guid, ok := s.equipVendorItem(ctx, itemEntry, equipSlot)
 		if !ok {

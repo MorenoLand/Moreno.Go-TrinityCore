@@ -1027,6 +1027,17 @@ func (s *session) updateAchievementCriteriaWithTargets(criterionType, asset uint
 		return
 	}
 
+	// AchievementMgr::UpdateAchievementCriteria (AchievementMgr.cpp:793-836):
+	// the "std. case: increment at 1" arm accumulates a fixed 1 per event
+	// for LOOT_EPIC_ITEM and RECEIVE_EPIC_ITEM whatever count the caller
+	// passed (StoreLootItem passes the row count, StoreNewItem the store
+	// count), unlike LOOT_ITEM/LOOT_TYPE which accumulate the count
+	// (:857-860). The clamp lives here, in the dispatcher, so every call
+	// site — loot take, master give, mail, trade, vendor — credits 1.
+	if criterionType == criteriaTypeLootEpicItem || criterionType == criteriaTypeReceiveEpicItem {
+		quantity = 1
+	}
+
 	for _, criterion := range matched {
 		if s.achievementCriteriaDisabled(context.Background(), criterion.ID) {
 			continue

@@ -151,11 +151,14 @@ func (s *Store) SkillStep(skillID uint32, race, class uint8, max uint16) (uint16
 	if !recordFound {
 		return 0, true, nil
 	}
-	for index := uint32(0); index < 16; index++ {
-		value, valueErr := record.Uint32(17 + int(index))
-		if valueErr == nil && value == uint32(max) {
-			return uint16(index + 1), true, nil
-		}
+	// Player::_LoadSkills (Player.cpp:25233-25242) compares
+	// skillTier->Value[skillStep] with skillStep stuck at 0 — only
+	// Value[0] is ever tested, so the step is 1 when the max equals the
+	// first tier value and 0 otherwise. (The loop reads as if it meant
+	// Value[i]; the port follows C++ as written.)
+	value, valueErr := record.Uint32(17)
+	if valueErr == nil && value == uint32(max) {
+		return 1, true, nil
 	}
 	return 0, true, nil
 }

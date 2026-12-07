@@ -3969,13 +3969,16 @@ func (s *session) loadPlayerSkills(ctx context.Context, state *playerState) erro
 		} else if rangeType == wotlk.SkillRangeMono {
 			value, max = 1, 1
 		} else if rangeType == wotlk.SkillRangeLevel {
+			// Player::_LoadSkills (Player.cpp:25209-25211) forces the max
+			// to GetMaxSkillValueForLevel (level*5, Unit.h:937) for every
+			// level-range skill; the configured-max exception lives in
+			// UpdateSkillsForLevel (Player.cpp:6068) and is a no-op for
+			// loaded skills, so it must not leak into the load.
 			expectedMax := uint16(state.Level) * 5
 			if expectedMax < 5 {
 				expectedMax = 5
 			}
-			if uint32(max) != s.configMaxSkillValue() {
-				max = expectedMax
-			}
+			max = expectedMax
 		}
 		if value == 0 {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_skills WHERE guid = ? AND skill = ?", state.GUID, skill)
@@ -3996,6 +3999,10 @@ func (s *session) loadPlayerSkills(ctx context.Context, state *playerState) erro
 		skills[fistWeaponsIndex].Step = 0
 		skills[fistWeaponsIndex].Value = unarmedValue
 		skills[fistWeaponsIndex].Max = uint16(state.Level) * 5
+		// Player::_LoadSkills (Player.cpp:25275-25276) runs SetSkill, which
+		// marks the row SKILL_CHANGED (Player.cpp:6130-6136) so the
+		// corrected value/max is written on save.
+		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_skills (guid, skill, value, max) VALUES (?, ?, ?, ?)", state.GUID, skills[fistWeaponsIndex].Skill, skills[fistWeaponsIndex].Value, skills[fistWeaponsIndex].Max)
 	}
 	for _, def := range defaults {
 		if len(skills) >= playerMaxSkills {
@@ -4303,7 +4310,9 @@ func (s *session) skillStep(race, class uint8, skill, max uint16) uint16 {
 			return step
 		}
 	}
-	return 1
+	// Player::_LoadSkills (Player.cpp:25231-25242): without a SkillTiers
+	// row the step stays 0.
+	return 0
 }
 
 func isLevelScaledSkill(skill uint16) bool {
@@ -4403,9 +4412,14 @@ func (s *Server) buildPlayerUpdate(state playerState) (*protocol.Packet, error) 
 // freeTalentPoints mirrors the PLAYER_CHARACTER_POINTS1 value read by
 // Player::GetFreeTalentPoints (Player.h:1440): total talent points for the
 // level minus spent ranks, with the death-knight Ebon-Hold quest-bonus arm
-// (map 609, level 56+). Extracted from the update-mask computation so the
-// Eluna Player:GetFreeTalentPoints bridge reads the identical value.
-func freeTalentPoints(state *playerState) uint32 {
+// (map 609, any level: level-55 + quest bonus above 55, quest bonus only
+// below, capped at level-9). Extracted from the update-mask computation so
+// the session value, the update mask, and the Eluna GetFreeTalentPoints
+// bridge all read the identical total. rate is Rate.Talent
+// (World.cpp:591-595, default 1.0), applied to the total before the spent
+// ranks are subtracted, exactly as Player::CalculateTalentsPoints
+// (Player.cpp:25147-25160) multiplies its return.
+func freeTalentPoints(state *playerState, rate float64) uint32 {
 	if state != nil && state.FreeTalentPointsOverrideSet {
 		return state.FreeTalentPointsOverride
 	}
@@ -4417,12 +4431,17 @@ func freeTalentPoints(state *playerState) uint32 {
 		spent += uint32(rank + 1)
 	}
 	totalPoints := uint32(state.Level - 9)
-	if state.Class == 6 && state.Map == 609 && state.Level >= 56 {
-		totalPoints = uint32(state.Level-55) + state.QuestBonus
+	if state.Class == 6 && state.Map == 609 {
+		if state.Level >= 56 {
+			totalPoints = uint32(state.Level-55) + state.QuestBonus
+		} else {
+			totalPoints = state.QuestBonus
+		}
 		if max := uint32(state.Level - 9); totalPoints > max {
 			totalPoints = max
 		}
 	}
+	totalPoints = uint32(float64(totalPoints) * rate)
 	if totalPoints > spent {
 		return totalPoints - spent
 	}
@@ -4830,7 +4849,11 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	values[playerParryPercentage] = math.Float32bits(state.ParryPercentage)
 
 	// Free talent points & spent points
-	if points := freeTalentPoints(&state); points != 0 {
+	rate := float64(1)
+	if runtime != nil {
+		rate = runtime.talentRate()
+	}
+	if points := freeTalentPoints(&state, rate); points != 0 {
 		values[playerCharacterPoints1] = points
 	}
 	// InitPrimaryProfessions (Player.cpp:22816-22820) starts free primary

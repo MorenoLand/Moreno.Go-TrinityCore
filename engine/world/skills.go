@@ -19,12 +19,27 @@ const (
 // freeTalentPoints mirrors Player::GetFreeTalentPoints (Player.cpp:25462),
 // which reads PLAYER_CHARACTER_POINTS1 as written by SetFreeTalentPoints
 // from CalculateTalentsPoints (Player.cpp:25147) minus spent ranks —
-// including the death-knight Ebon-Hold arm (map 609, level 56+:
-// level-55 + quest bonus, capped at level-9). It delegates to the
+// including the death-knight Ebon-Hold arm (map 609, any level:
+// level-55 + quest bonus above 55, quest bonus only below, capped at
+// level-9) and the Rate.Talent multiplier. It delegates to the
 // package-level function so the session value, the update mask, and the
 // Eluna GetFreeTalentPoints bridge all read the identical total.
 func (s *session) freeTalentPoints() uint32 {
-	return freeTalentPoints(s.player)
+	return freeTalentPoints(s.player, s.talentRate())
+}
+
+// talentRate mirrors the Rate.Talent read behind
+// Player::CalculateTalentsPoints (World.cpp:591-595, default 1.0, negative
+// clamped to 1.0); a zero value — an unconfigured Config — also reads as
+// 1.0, matching the creature-rate helpers' <= 0 guard (combat.go).
+func (s *session) talentRate() float64 {
+	if s == nil || s.server == nil {
+		return 1
+	}
+	if rate := s.server.Config.RateTalent; rate > 0 {
+		return rate
+	}
+	return 1
 }
 
 // setFreeTalentPointsOverride mirrors Player::SetFreeTalentPoints
@@ -352,11 +367,22 @@ func (s *session) sendTalentsInfo(pet bool) error {
 }
 
 func ResolveDeathKnightRuneTypes(initial [6]uint8, spells []wotlk.Spell) [6]uint8 {
+	types, _ := resolveDeathKnightRuneTypes(initial, spells)
+	return types
+}
+
+// resolveDeathKnightRuneTypes is the ResolveDeathKnightRuneTypes walk with
+// per-slot attribution: sources[i] holds the (spellID, effectIndex) pair
+// that converted slot i, so the caller can record the converting aura in
+// the slot's convert-aura set — the AddRuneByAuraEffect half
+// (Player.cpp:24887-24891) of the login fold, not just the ConvertRune half.
+func resolveDeathKnightRuneTypes(initial [6]uint8, spells []wotlk.Spell) ([6]uint8, [6][]runeConvertSource) {
+	var sources [6][]runeConvertSource
 	for _, spell := range spells {
 		if spell.Attributes&spellAttributePassive == 0 {
 			continue
 		}
-		for _, effect := range spell.Effects {
+		for effIndex, effect := range spell.Effects {
 			if effect.Effect == 0 || effect.Aura != spellAuraConvertRune {
 				continue
 			}
@@ -367,12 +393,13 @@ func ResolveDeathKnightRuneTypes(initial [6]uint8, spells []wotlk.Spell) [6]uint
 				}
 				if runeType == uint8(effect.MiscValue) {
 					initial[index] = uint8(effect.MiscValueB)
+					sources[index] = append(sources[index], runeConvertSource{spellID: spell.ID, effect: effIndex})
 					remaining--
 				}
 			}
 		}
 	}
-	return initial
+	return initial, sources
 }
 
 func (s *session) sendResyncRunes() error {

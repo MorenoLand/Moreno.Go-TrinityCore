@@ -1798,10 +1798,7 @@ func (s *session) refundPetSummonReagents(ctx context.Context, petGUID uint64, t
 			continue
 		}
 		if s.worldReady.Load() {
-			slotForPush := uint32(res.Slot)
-			if res.IsStack {
-				slotForPush = 0xFFFFFFFF
-			}
+			slotForPush := pushResultSlot(res)
 			// Player::SendNewItem (Player.cpp:20857-20859): the refund
 			// announces only while the player is in the world.
 			_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, itemID, count, res.InventoryCount, res.IsStack, true, false, true), true)
