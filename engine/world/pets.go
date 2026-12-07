@@ -1096,11 +1096,24 @@ func (s *session) resetActivePetTalents(ctx context.Context) bool {
 	return true
 }
 
-func ShouldTemporarilyUnsummonSavedPet(health, playerFlags, unitFlags, mountDisplay uint32, temporarySummon bool) bool {
-	return temporarySummon || health == 0 || playerFlags&playerFlagGhost != 0 || unitFlags&unitFlagMount != 0 || mountDisplay != 0
+// ShouldTemporarilyUnsummonSavedPet mirrors Player::IsPetNeedBeTemporaryUnsummoned
+// (Player.cpp:25744-25747): !IsInWorld() || !IsAlive() || IsMounted().
+// !IsAlive is health == 0 or the ghost flag; IsMounted is the mount unit
+// flag or a mount display. There is no duration arm in C++ — a
+// duration-summoned pet loads with m_duration 0 (LoadPetFromDB never
+// restores it), so it is resummoned like any other pet. !IsInWorld has no
+// Go twin; callers only run it for in-world sessions.
+func ShouldTemporarilyUnsummonSavedPet(health, playerFlags, unitFlags, mountDisplay uint32) bool {
+	return health == 0 || playerFlags&playerFlagGhost != 0 || unitFlags&unitFlagMount != 0 || mountDisplay != 0
 }
 
-func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name string, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, reactState uint8, dest sessionDestSnapshot) {
+// spawnPet loads or freshly summons the player's pet into the world.
+// freshSummon marks a fresh SummonPet (Player.cpp:26984, 27080): only then
+// is the creating spell's duration stamped as the live m_duration
+// (Pet.h:54). DB loads — login, resummon, Call Pet, revive, stabled — go
+// through LoadPetFromDB, which never restores m_duration, so a reloaded
+// duration pet is permanent and carries no expiry stamp.
+func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name string, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, reactState uint8, dest sessionDestSnapshot, freshSummon bool) {
 	if s.player == nil || petID == 0 {
 		return
 	}
@@ -1308,9 +1321,10 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 			// Spell::EffectSummonType (SpellEffects.cpp:2214-2215) stamps the
 			// creating spell's duration on the summon; TempSummon::InitStats
 			// (TemporarySummon.cpp:168-173) banks it as m_lifetime/m_timer.
-			// Only temporary-duration spells stamp — permanent pets keep a
-			// zero lifetime and skip the expiry sweep.
-			if createdBySpell > 0 && createdBySpell <= int64(^uint32(0)) {
+			// Only a fresh SummonPet stamps — LoadPetFromDB never restores
+			// m_duration (Pet.cpp:45, 632-640), so a reloaded duration pet
+			// is permanent, keeps a zero lifetime and skips the expiry sweep.
+			if freshSummon && createdBySpell > 0 && createdBySpell <= int64(^uint32(0)) {
 				if lifetime := s.petSpellSummonLifetime(uint32(createdBySpell)); lifetime > 0 {
 					pm.TempSummonLifetime = lifetime
 					pm.TempSummonExpiresAt = time.Now().Add(lifetime)
@@ -1896,16 +1910,25 @@ func (s *session) temporarilyUnsummonPet(ctx context.Context) {
 		var createdBySpellRow int64
 		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(CreatedBySpell, 0) FROM character_pet WHERE owner = ? AND id = ?", s.playerGUID, petNumber).Scan(&createdBySpellRow); err == nil && createdBySpellRow > 0 && createdBySpellRow <= int64(^uint32(0)) {
 			createdBySpell = uint32(createdBySpellRow)
-			temporaryPet = s.petSpellHasTemporaryDuration(createdBySpell)
 		}
 	}
-	if temporaryPet {
-		s.temporaryUnsummonedPetNumber = 0
-	} else if s.temporaryUnsummonedPetNumber == 0 {
+	// Pet::isTemporarySummoned (Pet.h:54) reads the live m_duration, not
+	// the creating spell: it is stamped only by a fresh SummonPet and
+	// never restored by LoadPetFromDB, so a reloaded duration pet is
+	// permanent. The live stamp is the motion's TempSummonLifetime; the
+	// DBC duration is only a fallback when the motion is missing.
+	if motion := s.controlledPetMotion(s.player.PetGUID); motion != nil {
+		temporaryPet = motion.TempSummonLifetime > 0 && time.Now().Before(motion.TempSummonExpiresAt)
+	} else {
+		temporaryPet = s.petSpellHasTemporaryDuration(createdBySpell)
+	}
+	if !temporaryPet && s.temporaryUnsummonedPetNumber == 0 {
 		// Player::UnsummonPetTemporaryIfAny (Player.cpp:25712-25722): the
 		// number and the creating spell are recorded only when no pet is
 		// already temporarily unsummoned, so RemovePet can refund the
-		// summon spell's reagents with no live pet (m_oldpetspell).
+		// summon spell's reagents with no live pet (m_oldpetspell). C++
+		// never clears a stored number here — only
+		// ResummonPetTemporaryUnSummonedIfAny does (Player.cpp:25741).
 		s.temporaryUnsummonedPetNumber = petNumber
 		s.oldPetSpell = createdBySpell
 	}
@@ -2075,24 +2098,24 @@ func (s *session) resummonTemporaryPet(ctx context.Context) {
 	if s == nil || s.player == nil || s.server == nil || s.temporaryUnsummonedPetNumber == 0 || s.player.PetGUID != 0 {
 		return
 	}
-	if ShouldTemporarilyUnsummonSavedPet(s.player.Health, s.player.PlayerFlags, s.player.UnitFlags, s.player.MountDisplayID, false) {
+	if ShouldTemporarilyUnsummonSavedPet(s.player.Health, s.player.PlayerFlags, s.player.UnitFlags, s.player.MountDisplayID) {
 		return
 	}
 	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		s.temporaryUnsummonedPetNumber = 0
 		return
 	}
-	var petID, entry, modelID, level, curHealth, curMana, petType, reactState, createdBySpell int64
+	var petID, entry, modelID, level, curHealth, curMana, petType, reactState int64
 	var name string
-	err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT id, entry, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1), COALESCE(CreatedBySpell, 0) FROM character_pet WHERE owner = ? AND id = ? AND slot = 0", s.playerGUID, s.temporaryUnsummonedPetNumber).Scan(&petID, &entry, &modelID, &level, &name, &curHealth, &curMana, &petType, &reactState, &createdBySpell)
+	err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT id, entry, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1) FROM character_pet WHERE owner = ? AND id = ? AND slot = 0", s.playerGUID, s.temporaryUnsummonedPetNumber).Scan(&petID, &entry, &modelID, &level, &name, &curHealth, &curMana, &petType, &reactState)
 	if err != nil || petID == 0 || entry == 0 || level == 0 {
 		s.temporaryUnsummonedPetNumber = 0
 		return
 	}
-	if createdBySpell > 0 && createdBySpell <= int64(^uint32(0)) && s.petSpellHasTemporaryDuration(uint32(createdBySpell)) {
-		s.temporaryUnsummonedPetNumber = 0
-		return
-	}
+	// Player::ResummonPetTemporaryUnSummonedIfAny (Player.cpp:25736-25740)
+	// loads the stored pet with no duration check: LoadPetFromDB never
+	// restores m_duration, so a saved duration-summoned pet comes back
+	// permanent.
 	petLevel := uint32(level)
 	if petType == 0 && s.player.Level > 0 {
 		petLevel = uint32(s.player.Level)
@@ -2106,7 +2129,7 @@ func (s *session) resummonTemporaryPet(ctx context.Context) {
 	}
 	petNumber := uint32(petID)
 	s.temporaryUnsummonedPetNumber = 0
-	s.spawnPet(ctx, petNumber, uint32(entry), name, petLevel, uint32(modelID), uint32(curHealth), maxHealth, uint32(curMana), maxMana, uint8(reactState), sessionDestSnapshot{})
+	s.spawnPet(ctx, petNumber, uint32(entry), name, petLevel, uint32(modelID), uint32(curHealth), maxHealth, uint32(curMana), maxMana, uint8(reactState), sessionDestSnapshot{}, false)
 }
 
 // petActionBarSlots returns the pet's stored action bar: the character_pet
@@ -2461,7 +2484,7 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 		if maxMana == 0 {
 			maxMana = uint32(curMana)
 		}
-		s.spawnPet(ctx, uint32(petID), uint32(pEntry), petName, uint32(level), uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMana, uint8(reactState), dest)
+		s.spawnPet(ctx, uint32(petID), uint32(pEntry), petName, uint32(level), uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMana, uint8(reactState), dest, false)
 		return s.player.PetGUID
 	}
 
@@ -2494,7 +2517,7 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 		}
 		s.learnPetFamilyPassives(ctx, uint32(petID), entry)
 
-		s.spawnPet(ctx, uint32(petID), entry, petName, uint32(level), uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), dest)
+		s.spawnPet(ctx, uint32(petID), entry, petName, uint32(level), uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), dest, false)
 		return s.player.PetGUID
 	}
 
@@ -2535,7 +2558,7 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 	}
 	s.learnPetFamilyPassives(ctx, newPetID, entry)
 
-	s.spawnPet(ctx, newPetID, entry, petName, playerLevel, model, maxHP, maxHP, maxMP, maxMP, 1, dest)
+	s.spawnPet(ctx, newPetID, entry, petName, playerLevel, model, maxHP, maxHP, maxMP, maxMP, 1, dest, true)
 	return s.player.PetGUID
 }
 
@@ -2859,7 +2882,7 @@ func (s *session) handleResurrectPet(ctx context.Context, spellID uint32, eff wo
 		"UPDATE character_pet SET slot = 0, curhealth = ?, savetime = ? WHERE id = ? AND owner = ?",
 		reviveHP, time.Now().Unix(), petID, s.playerGUID)
 
-	s.spawnPet(ctx, petNumber, uint32(entry), petName, uint32(level), uint32(modelID), reviveHP, maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{})
+	s.spawnPet(ctx, petNumber, uint32(entry), petName, uint32(level), uint32(modelID), reviveHP, maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{}, false)
 }
 
 func (s *session) handleTameCreature(ctx context.Context, spellID uint32, targetGUID uint64) {
@@ -2977,7 +3000,7 @@ func (s *session) createTamedPetFromEntry(ctx context.Context, cdb *sql.DB, spel
 	}
 	s.learnPetFamilyPassives(ctx, newPetID, creatureEntry)
 
-	s.spawnPet(ctx, newPetID, creatureEntry, cName, petLevel, modelID, maxHP, maxHP, maxMP, maxMP, 1, sessionDestSnapshot{})
+	s.spawnPet(ctx, newPetID, creatureEntry, cName, petLevel, modelID, maxHP, maxHP, maxMP, maxMP, 1, sessionDestSnapshot{}, false)
 	return true
 }
 
@@ -3574,7 +3597,7 @@ func (s *session) summonStabledPet(ctx context.Context, cdb *sql.DB, petNumber u
 		curMana = int64(maxMP)
 	}
 	s.learnPetFamilyPassives(ctx, uint32(petID), uint32(entry))
-	s.spawnPet(ctx, uint32(petID), uint32(entry), petName, petLevel, uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{})
+	s.spawnPet(ctx, uint32(petID), uint32(entry), petName, petLevel, uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{}, false)
 	if s.player.PetGUID != 0 {
 		_ = s.sendTalentsInfo(true)
 	}

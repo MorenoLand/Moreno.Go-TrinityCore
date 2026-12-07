@@ -13,6 +13,7 @@ import (
 const (
 	maxTalentsCount   uint32 = 150
 	maxTalentRank     uint32 = 5
+	maxTalentSpecs    uint8  = 2
 	maxGlyphSlotIndex uint8  = 6
 )
 
@@ -274,7 +275,10 @@ func (s *session) loadTalentsForGroup(group uint8) map[uint32]uint8 {
 			if s.server.Data != nil {
 				tid, r, found = s.server.Data.TalentBySpell(uint32(spellID))
 			}
-			if found {
+			if found && r > talents[tid] {
+				// C++ scans SpellRank descending and keeps the max known
+				// rank (Player.cpp:25805-25814); a stale second-rank row
+				// must not downgrade the packet.
 				talents[tid] = r
 			}
 		}
@@ -282,35 +286,79 @@ func (s *session) loadTalentsForGroup(group uint8) map[uint32]uint8 {
 	return talents
 }
 
+// petTalentTabID resolves the single talent tree a live pet's family may
+// spend in: Player::BuildPetTalentsInfoData (Player.cpp:25859-25870,
+// 25903-25905) takes the first TalentTab.dbc row (ascending ID) whose
+// PetTalentMask carries the family's PetTalentType bit. It reports false
+// when the template is missing or the family has no talent tree, in
+// which case the packet carries count 0.
+func (s *session) petTalentTabID(entry uint32) (uint32, bool) {
+	if s == nil || s.server == nil || entry == 0 || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.Data == nil {
+		return 0, false
+	}
+	var family int64
+	if err := s.server.WorldStore.DB.QueryRow("SELECT COALESCE(family, 0) FROM creature_template WHERE entry = ?", entry).Scan(&family); err != nil || family <= 0 {
+		return 0, false
+	}
+	petTalentType, famOK, famErr := s.server.Data.CreatureFamilyPetTalentType(uint32(family))
+	if famErr != nil || !famOK || petTalentType < 0 {
+		return 0, false
+	}
+	tabID, tabOK, tabErr := s.server.Data.FirstPetTalentTab(petTalentType)
+	if tabErr != nil || !tabOK {
+		return 0, false
+	}
+	return tabID, true
+}
+
 // sendTalentsInfo mirrors Player::SendTalentsInfoData (Player.cpp:25909).
 func (s *session) sendTalentsInfo(pet bool) error {
 	buf := protocol.NewBuffer(64)
 	if pet {
+		buf.WriteU8(1)
+		// Player::BuildPetTalentsInfoData (Player.cpp:25847-25849): with
+		// no live pet the packet carries the 0/0 placeholders.
+		if s.player == nil || s.player.PetGUID == 0 {
+			buf.WriteU32(0)
+			buf.WriteU8(0)
+			return s.write(uint16(protocol.OpcodeSMSG_TALENTS_INFO), buf.Bytes(), true)
+		}
+		motion := s.controlledPetMotion(s.player.PetGUID)
+		// Player.cpp:25851-25853: unspent is the live pet byte, patched
+		// before the template/family checks — a bad-template or
+		// bad-family pet still sends its live unspent with count 0.
+		// The byte is max minus the TalentSpellCost sum over the pet's
+		// full spell list (Pet.cpp:1475-1483 maintains it that way), and
+		// the pet_spell rows are that list: the live motion's Spells
+		// only ever holds in-session learns, so petFreeTalentPoints
+		// would undercount used points for a reloaded pet.
 		unspentPoints := uint32(0)
-		var learnedTalents []struct {
-			talentID uint32
-			rank     uint8
+		learned := make(map[uint32]uint8)
+		entry := uint32(0)
+		if motion != nil {
+			entry = motion.Entry
 		}
 		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-			var petID, petType, level int64
-			err := s.server.CharactersStore.DB.QueryRow("SELECT id, PetType, level FROM character_pet WHERE owner = ? AND slot = 0", s.playerGUID).Scan(&petID, &petType, &level)
-			if err == nil && petType == 1 && level >= 20 { // Hunter pet
-				maxPoints := s.petMaxTalentPointsForLevel(uint32(level))
+			var petID, dbEntry, level int64
+			if err := s.server.CharactersStore.DB.QueryRow("SELECT id, entry, level FROM character_pet WHERE owner = ? AND slot = 0", s.playerGUID).Scan(&petID, &dbEntry, &level); err == nil && petID != 0 {
+				if entry == 0 && dbEntry > 0 {
+					entry = uint32(dbEntry)
+				}
 				rows, qErr := s.server.CharactersStore.DB.Query("SELECT spell FROM pet_spell WHERE guid = ?", petID)
 				if qErr == nil {
 					defer rows.Close()
+					maxPoints := s.petMaxTalentPointsForLevel(uint32(level))
 					usedPoints := uint32(0)
 					for rows.Next() {
 						var spID int64
 						if rows.Scan(&spID) == nil && s.server.Data != nil {
-							if tID, rank, ok := s.server.Data.TalentBySpell(uint32(spID)); ok {
-								learnedTalents = append(learnedTalents, struct {
-									talentID uint32
-									rank     uint8
-								}{tID, rank})
-								usedPoints += uint32(rank + 1)
+							if tID, rank, ok := s.server.Data.TalentBySpell(uint32(spID)); ok && rank > learned[tID] {
+								learned[tID] = rank
 							}
 						}
+					}
+					for _, rank := range learned {
+						usedPoints += uint32(rank + 1)
 					}
 					if maxPoints > usedPoints {
 						unspentPoints = maxPoints - usedPoints
@@ -320,28 +368,40 @@ func (s *session) sendTalentsInfo(pet bool) error {
 		}
 		// A GM-set free-points override on the live pet reads back verbatim
 		// (Pet::GetFreeTalentPoints returns the UNIT_FIELD_BYTES_1 byte the
-		// GM overwrote, Pet.h:137) even when the DB-derived count below
+		// GM overwrote, Pet.h:137) even when the DB-derived count above
 		// differs — the byte, not the recomputation, is what the frame sends.
-		if s.player != nil {
-			if motion := s.controlledPetMotion(s.player.PetGUID); motion != nil && motion.PetFreeTalentPointsOverrideSet {
-				unspentPoints = motion.PetFreeTalentPointsOverride
+		if motion != nil && motion.PetFreeTalentPointsOverrideSet {
+			unspentPoints = motion.PetFreeTalentPointsOverride
+		}
+		// Player.cpp:25855-25861, 25864-25870, 25903-25905: the template
+		// and family gates run after the unspent patch, and only the
+		// first PetTalentMask-matching tab's talents are listed.
+		talentIDs := make([]uint32, 0, len(learned))
+		if tabID, tabOK := s.petTalentTabID(entry); tabOK && s.server != nil && s.server.Data != nil {
+			for tid := range learned {
+				if tEntry, ok, err := s.server.Data.Talent(tid); err == nil && ok && tEntry.TabID == tabID {
+					talentIDs = append(talentIDs, tid)
+				}
 			}
 		}
-		buf.WriteU8(1)
+		sort.Slice(talentIDs, func(i, j int) bool { return talentIDs[i] < talentIDs[j] })
 		buf.WriteU32(unspentPoints)
-		buf.WriteU8(uint8(len(learnedTalents)))
-		for _, t := range learnedTalents {
-			buf.WriteU32(t.talentID)
-			buf.WriteU8(t.rank)
+		buf.WriteU8(uint8(len(talentIDs)))
+		for _, tid := range talentIDs {
+			buf.WriteU32(tid)
+			buf.WriteU8(learned[tid])
 		}
 		return s.write(uint16(protocol.OpcodeSMSG_TALENTS_INFO), buf.Bytes(), true)
 	}
 
 	buf.WriteU8(0)
 	buf.WriteU32(s.freeTalentPoints())
+	// Player::BuildPlayerTalentsInfoData (Player.cpp:25776-25779): a zero
+	// spec count sends the header only, and more than MAX_TALENT_SPECS
+	// clamps to 2.
 	specsCount := s.player.TalentGroupsCount
-	if specsCount == 0 {
-		specsCount = 1
+	if specsCount > maxTalentSpecs {
+		specsCount = maxTalentSpecs
 	}
 	buf.WriteU8(specsCount)
 	buf.WriteU8(s.player.ActiveTalentGroup)

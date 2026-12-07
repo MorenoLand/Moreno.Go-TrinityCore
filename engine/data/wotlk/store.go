@@ -2374,6 +2374,41 @@ func (s *Store) TalentTab(id uint32) (TalentTabEntry, bool, error) {
 	return TalentTabEntry{ID: id, ClassMask: classMask, PetTalentMask: petTalentMask}, true, nil
 }
 
+// FirstPetTalentTab returns the lowest TalentTab.dbc ID whose PetTalentMask
+// carries the given family's tree bit — Player::BuildPetTalentsInfoData
+// (Player.cpp:25864-25870) scans tab IDs ascending from 1 and takes the
+// first match, then breaks.
+func (s *Store) FirstPetTalentTab(petTalentType int32) (uint32, bool, error) {
+	if petTalentType < 0 {
+		return 0, false, nil
+	}
+	file, err := s.File("TalentTab")
+	if err != nil {
+		return 0, false, err
+	}
+	bit := uint32(1) << uint32(petTalentType)
+	var best uint32
+	found := false
+	for i := 0; i < file.Records(); i++ {
+		rec, recErr := file.Record(i)
+		if recErr != nil {
+			continue
+		}
+		id, idErr := rec.Uint32(0)
+		if idErr != nil || id == 0 {
+			continue
+		}
+		mask, maskErr := rec.Uint32(21)
+		if maskErr != nil || mask&bit == 0 {
+			continue
+		}
+		if !found || id < best {
+			best, found = id, true
+		}
+	}
+	return best, found, nil
+}
+
 // TalentsByTab enumerates every talent record in one tree from Talent.dbc.
 func (s *Store) TalentsByTab(tabID uint32) ([]TalentEntry, error) {
 	file, err := s.File("Talent")

@@ -652,10 +652,11 @@ func filterNewTransportCreaturePassengers(observer *session, spawns []creatureSp
 // carries the flag, at least one npc_spellclick_spells row exists for its
 // entry, and every row fits SpellClickInfo::IsFitToRequirements
 // (ObjectMgr.cpp:194) — the userType gate plus the ConditionMgr spell-click
-// conditions. C++ filters userType >= SPELL_CLICK_USER_MAX (4) at DB load; Go
-// filters at use, like handleSpellClick. The userType semantics follow
-// handleSpellClick's documented adaptation (FRIEND = not hostile; RAID/PARTY
-// reject for creatures, which are never in groups).
+// conditions. A requirements failure on any row fails the whole check at
+// once, but a conditions failure only skips that row (Player.cpp:25760-25765).
+// userType rows above SPELL_CLICK_USER_MAX are still stored at DB load
+// (ObjectMgr.cpp:8320-8330 logs the row but has no continue) and fall
+// through IsFitToRequirements' default arm as ANY.
 func (s *session) canSeeSpellClickOnCreature(ctx context.Context, clickEntry uint32, creatureFaction uint32, creatureGUID uint64) bool {
 	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return false
@@ -665,33 +666,34 @@ func (s *session) canSeeSpellClickOnCreature(ctx context.Context, clickEntry uin
 		return false
 	}
 	defer rows.Close()
-	count := 0
 	for rows.Next() {
 		var spellID, userType uint32
-		if err := rows.Scan(&spellID, &userType); err != nil || spellID == 0 || userType >= 4 {
+		if err := rows.Scan(&spellID, &userType); err != nil || spellID == 0 {
 			continue
 		}
-		count++
-		fits := true
+		// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194-224):
+		// the gate resolves against the clickee's summoner (a summon) or
+		// the clickee itself, through GetCharmerOrOwnerOrSelf.
 		switch userType {
 		case 1: // SPELL_CLICK_USER_FRIEND
 			player := playerPos{Race: s.player.Race, Class: s.player.Class, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
-			if s.server.isHostileFaction(creatureFaction, player) {
-				fits = false
+			if !s.server.isFriendlyFaction(creatureFaction, player) {
+				return false
 			}
 		case 2, 3: // SPELL_CLICK_USER_RAID / SPELL_CLICK_USER_PARTY
-			fits = false
-		}
-		if fits {
-			if meets, err := s.meetSpellClickConditions(ctx, clickEntry, spellID, creatureGUID); err != nil || !meets {
-				fits = false
+			motion := s.findCreatureMotion(creatureGUID)
+			if motion == nil || !s.server.areaAuraInPartyWith(motion, s.playerGUID) {
+				return false
 			}
 		}
-		if !fits {
-			return false
+		// A conditions failure skips only this row; a later row may
+		// still pass (Player.cpp:25763-25765).
+		if meets, err := s.meetSpellClickConditions(ctx, clickEntry, spellID, creatureGUID); err != nil || !meets {
+			continue
 		}
+		return true
 	}
-	return count > 0
+	return false
 }
 
 func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *session) []byte {

@@ -5588,12 +5588,13 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 	}
 	clickEntry := kit.CreatureEntry
 
-	// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194-224), following
-	// the established handleSpellClick approximations: userType >=
-	// SPELL_CLICK_USER_MAX (4) is skipped at DB load in C++; for creature
-	// units FRIEND means not hostile and RAID/PARTY never match (creatures
-	// are never in groups); the pet arm hits the this==unit case so every
-	// userType passes.
+	// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194-224).
+	// userType >= SPELL_CLICK_USER_MAX (4) is NOT skipped at load —
+	// ObjectMgr.cpp:8320-8330 logs the row but still inserts it, and the
+	// default arm passes it as ANY. FRIEND is IsFriendlyTo, and
+	// RAID/PARTY test real group membership against the summoner
+	// through GetCharmerOrOwnerOrSelf; the pet arm hits the this==unit
+	// case so every userType passes.
 	isPet := s.player.PetGUID != 0 && vehUnitGUID == s.player.PetGUID
 	motion := s.findCreatureMotion(vehUnitGUID)
 
@@ -5618,18 +5619,17 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 
 	haveData := s.server.Data != nil
 	for _, click := range clicks {
-		if click.userType >= 4 {
-			continue
-		}
 		if !isPet && motion != nil {
 			switch click.userType {
 			case 1: // SPELL_CLICK_USER_FRIEND
 				player := playerPos{Race: s.player.Race, Class: s.player.Class, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
-				if s.server.isHostileFaction(motion.Faction, player) {
+				if !s.server.isFriendlyFaction(motion.Faction, player) {
 					continue
 				}
 			case 2, 3: // SPELL_CLICK_USER_RAID / SPELL_CLICK_USER_PARTY
-				continue
+				if !s.server.areaAuraInPartyWith(motion, s.playerGUID) {
+					continue
+				}
 			}
 		}
 		// ConditionMgr::IsObjectMeetingSpellClickConditions

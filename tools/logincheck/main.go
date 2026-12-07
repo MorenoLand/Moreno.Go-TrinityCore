@@ -2061,12 +2061,15 @@ func checkDailyQuestFieldStatus() error {
 }
 
 func checkSavedPetUnsummon() error {
-	for _, state := range [][5]uint32{{100, 0, 0, 0, 1}, {0, 0, 0, 0, 0}, {100, 0x10, 0, 0, 0}, {100, 0, 0x08000000, 0, 0}, {100, 0, 0, 1, 0}} {
-		if !world.ShouldTemporarilyUnsummonSavedPet(state[0], state[1], state[2], state[3], state[4] != 0) {
+	// Player::IsPetNeedBeTemporaryUnsummoned (Player.cpp:25744-25747)
+	// has no duration arm: a saved duration-summoned pet loads with
+	// m_duration 0, so it is resummoned like any other pet.
+	for _, state := range [][4]uint32{{0, 0, 0, 0}, {100, 0x10, 0, 0}, {100, 0, 0x08000000, 0}, {100, 0, 0, 1}} {
+		if !world.ShouldTemporarilyUnsummonSavedPet(state[0], state[1], state[2], state[3]) {
 			return fmt.Errorf("saved pet state %v was not deferred", state)
 		}
 	}
-	if world.ShouldTemporarilyUnsummonSavedPet(100, 0, 0, 0, false) {
+	if world.ShouldTemporarilyUnsummonSavedPet(100, 0, 0, 0) {
 		return fmt.Errorf("permanent pet of a live, unmounted owner was deferred")
 	}
 	return nil

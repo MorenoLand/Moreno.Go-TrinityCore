@@ -1423,28 +1423,18 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	}
 	// Spawn active pet if one was active at logout (slot 0)
 	if cdb := s.server.CharactersStore.DB; cdb != nil {
-		var petID, entry, modelID, level, petType, reactState, curHealth, curMana, createdBySpell int64
+		var petID, entry, modelID, level, petType, reactState, curHealth, curMana int64
 		var petName string
 		if err := cdb.QueryRowContext(ctx,
-			"SELECT id, entry, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1), COALESCE(CreatedBySpell, 0) FROM character_pet WHERE owner = ? AND slot = 0",
-			s.playerGUID).Scan(&petID, &entry, &modelID, &level, &petName, &curHealth, &curMana, &petType, &reactState, &createdBySpell); err == nil {
-			temporarySummon := false
-			if createdBySpell > 0 && s.server.Data != nil {
-				if spell, found, spellErr := s.server.Data.Spell(uint32(createdBySpell)); spellErr == nil && found && spell.DurationIndex > 0 {
-					if duration, durationFound, durationErr := s.server.Data.SpellDuration(spell.DurationIndex, 1); durationErr == nil && durationFound && duration > 0 {
-						temporarySummon = true
-					}
-				}
-			}
-			if ShouldTemporarilyUnsummonSavedPet(state.Health, state.PlayerFlags, state.UnitFlags, state.MountDisplayID, temporarySummon) {
-				// Pet::LoadPetFromDB (Pet.cpp): the
-				// IsPetNeedBeTemporaryUnsummoned arm records the pet number
-				// so ResummonPetTemporaryUnSummonedIfAny brings it back on
-				// revive/dismount; the temporary-summon arm returns before
-				// it, so a temporary summon records nothing.
-				if !temporarySummon {
-					s.temporaryUnsummonedPetNumber = uint32(petID)
-				}
+			"SELECT id, entry, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1) FROM character_pet WHERE owner = ? AND slot = 0",
+			s.playerGUID).Scan(&petID, &entry, &modelID, &level, &petName, &curHealth, &curMana, &petType, &reactState); err == nil {
+			// Pet::LoadPetFromDB (Pet.cpp:213): the
+			// IsPetNeedBeTemporaryUnsummoned arm records the pet number
+			// so ResummonPetTemporaryUnSummonedIfAny brings it back on
+			// revive/dismount. There is no duration arm — a saved
+			// duration-summoned pet loads with m_duration 0.
+			if ShouldTemporarilyUnsummonSavedPet(state.Health, state.PlayerFlags, state.UnitFlags, state.MountDisplayID) {
+				s.temporaryUnsummonedPetNumber = uint32(petID)
 			} else {
 				petLevel := uint32(level)
 				if petType == 0 && state.Level > 0 {
@@ -1464,7 +1454,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 					curMana = int64(maxMP)
 				}
 				s.learnPetFamilyPassives(ctx, uint32(petID), uint32(entry))
-				s.spawnPet(ctx, uint32(petID), uint32(entry), petName, petLevel, uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{})
+				s.spawnPet(ctx, uint32(petID), uint32(entry), petName, petLevel, uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{}, false)
 				if s.player.PetGUID != 0 {
 					_ = s.sendTalentsInfo(true)
 				}

@@ -52959,20 +52959,14 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 	handled := false
 	var playerTargetSpells []uint32
 	for _, click := range clicks {
-		// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194). C++ skips
-		// userType >= SPELL_CLICK_USER_MAX (4, SharedDefines.h:718) at DB load;
-		// Go filters at use. For pets the summoner IS the clicker, so
-		// IsInPartyWith/IsInRaidWith hit the this==unit arm and every userType
-		// passes (Unit.cpp:12126-12163). For creatures FRIEND means not
-		// hostile; RAID/PARTY always reject (creatures are never in groups).
-		if click.userType >= 4 {
-			continue
-		}
-		// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194): the
-		// requirement resolves against the clickee's summoner (summon) or
-		// the clickee itself, and IsInPartyWith/IsInRaidWith resolve both
-		// sides through GetCharmerOrOwnerOrSelf (Unit.cpp:12126) — so a
-		// summon or charmed unit owned by the clicker passes every userType
+		// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194-224).
+		// userType >= SPELL_CLICK_USER_MAX (4) is NOT skipped at load —
+		// ObjectMgr.cpp:8320-8330 logs the row but still inserts it, and
+		// the default arm passes it as ANY. The requirement resolves
+		// against the clickee's summoner (summon) or the clickee itself,
+		// and IsInPartyWith/IsInRaidWith resolve both sides through
+		// GetCharmerOrOwnerOrSelf (Unit.cpp:12126) — so a summon or
+		// charmed unit owned by the clicker passes every userType
 		// (FRIEND is self-friendly, PARTY/RAID hit the this==unit arm).
 		// The old code passed only own pets and rejected own summons and
 		// charmed units on RAID/PARTY rows.
@@ -52981,11 +52975,13 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 			switch click.userType {
 			case 1: // SPELL_CLICK_USER_FRIEND
 				player := playerPos{Race: s.player.Race, Class: s.player.Class, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
-				if s.server.isHostileFaction(motion.Faction, player) {
+				if !s.server.isFriendlyFaction(motion.Faction, player) {
 					continue
 				}
 			case 2, 3: // SPELL_CLICK_USER_RAID / SPELL_CLICK_USER_PARTY
-				continue
+				if motion == nil || !s.server.areaAuraInPartyWith(motion, s.playerGUID) {
+					continue
+				}
 			}
 		}
 		// ConditionMgr::IsObjectMeetingSpellClickConditions

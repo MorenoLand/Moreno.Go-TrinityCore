@@ -478,10 +478,11 @@ func (s *session) inspectSuffixFactor(ctx context.Context, entry uint32, randomP
 // and u16 glyph IDs. Non-active specs are loaded from character_talent — the
 // session only carries the active group in memory.
 func (s *session) writeInspectTalentData(ctx context.Context, buf *protocol.Buffer, targetSession *session, target *playerState) {
+	// Player::BuildPlayerTalentsInfoData (Player.cpp:25776-25779): a zero
+	// spec count sends the header only, and more than MAX_TALENT_SPECS
+	// clamps to 2.
 	specs := target.TalentGroupsCount
-	if specs < 1 {
-		specs = 1
-	} else if specs > 2 {
+	if specs > 2 {
 		specs = 2
 	}
 	active := target.ActiveTalentGroup
@@ -534,7 +535,10 @@ func (s *session) talentsForGroup(ctx context.Context, charGUID uint64, group ui
 		if err := rows.Scan(&spellID); err != nil || spellID <= 0 {
 			continue
 		}
-		if tid, r, found := s.server.Data.TalentBySpell(uint32(spellID)); found {
+		if tid, r, found := s.server.Data.TalentBySpell(uint32(spellID)); found && r > talents[tid] {
+			// C++ scans SpellRank descending and keeps the max known
+			// rank (Player.cpp:25805-25814); a stale second-rank row
+			// must not downgrade the packet.
 			talents[tid] = r
 		}
 	}

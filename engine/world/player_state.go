@@ -3813,7 +3813,10 @@ func (s *session) loadPlayerTalents(ctx context.Context, state *playerState) {
 			if s.server.Data != nil {
 				tid, r, found = s.server.Data.TalentBySpell(uint32(spellID))
 			}
-			if found {
+			if found && r > state.Talents[tid] {
+				// C++ scans SpellRank descending and keeps the max known
+				// rank (Player.cpp:25805-25814); a stale second-rank row
+				// must not downgrade the packet.
 				state.Talents[tid] = r
 			}
 		}
