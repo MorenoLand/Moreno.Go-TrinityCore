@@ -964,14 +964,16 @@ func (s *session) loadRewardedQuestState(ctx context.Context, state *playerState
 // of teaching (returned as removeAuraOf). The cast fires only when some
 // LEARN_SPELL effect teaches an unknown spell; profession specializations
 // (trade-skill, single effect, no spell level) are never re-taught — they must
-// be re-learned from the NPC.
+// be re-learned from the NPC. RewSpellCast is the quest_template.RewardSpell
+// column (QuestDef.cpp:49, field 18) and SrcSpell is
+// quest_template_addon.SourceSpellID (QuestDef.cpp:177, addon field 3).
 func (s *session) learnQuestRewardedSpellSpells(ctx context.Context, questID uint32, known []learnedSpell) (teach []uint32, removeAuraOf uint32) {
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.Data == nil || questID == 0 {
 		return nil, 0
 	}
 	var rewSpellCast int64
 	var srcSpell uint32
-	if s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(RewSpellCast, 0), COALESCE(SrcSpell, 0) FROM quest_template WHERE ID = ?", questID).Scan(&rewSpellCast, &srcSpell) != nil {
+	if s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(qt.RewardSpell, 0), COALESCE(qta.SourceSpellID, 0) FROM quest_template AS qt LEFT JOIN quest_template_addon AS qta ON qta.ID = qt.ID WHERE qt.ID = ?", questID).Scan(&rewSpellCast, &srcSpell) != nil {
 		return nil, 0
 	}
 	if rewSpellCast == 0 {
@@ -990,7 +992,7 @@ func (s *session) learnQuestRewardedSpellSpells(ctx context.Context, questID uin
 	}
 	learnFound := false
 	for _, effect := range spell.Effects {
-		if effect.Effect == spellEffectLearnSpell && effect.TriggerSpell != 0 && !hasLearnedSpell(known, effect.TriggerSpell) {
+		if effect.Effect == spellEffectLearnSpell && effect.TriggerSpell != 0 && !hasKnownSpell(known, effect.TriggerSpell) {
 			learnFound = true
 			break
 		}
@@ -999,8 +1001,10 @@ func (s *session) learnQuestRewardedSpellSpells(ctx context.Context, questID uin
 		return nil, 0
 	}
 	// Player.cpp:23336-23348: Effects[0]'s trigger anchors the
-	// profession-specialization exclusion.
-	if learned0 := spell.Effects[0].TriggerSpell; learned0 != 0 && !hasLearnedSpell(known, learned0) {
+	// profession-specialization exclusion. No zero guard: C++ looks up
+	// GetSpellInfo(0) when the trigger is 0 and returns on the null, so
+	// a zero trigger here also returns with nothing taught.
+	if learned0 := spell.Effects[0].TriggerSpell; !hasKnownSpell(known, learned0) {
 		learnedInfo, lfound, lerr := s.server.Data.Spell(learned0)
 		if lerr != nil || !lfound {
 			return nil, 0
@@ -1010,7 +1014,7 @@ func (s *session) learnQuestRewardedSpellSpells(ctx context.Context, questID uin
 		}
 	}
 	for _, effect := range spell.Effects {
-		if effect.Effect != spellEffectLearnSpell || effect.TriggerSpell == 0 || hasLearnedSpell(known, effect.TriggerSpell) {
+		if effect.Effect != spellEffectLearnSpell || effect.TriggerSpell == 0 || hasKnownSpell(known, effect.TriggerSpell) {
 			continue
 		}
 		teach = append(teach, effect.TriggerSpell)
@@ -1036,6 +1040,19 @@ func (s *session) validateChosenTitle(ctx context.Context, state *playerState) {
 func hasLearnedSpell(spells []learnedSpell, spellID uint32) bool {
 	for _, spell := range spells {
 		if spell.ID == spellID && spell.Active && !spell.Disabled {
+			return true
+		}
+	}
+	return false
+}
+
+// hasKnownSpell mirrors Player::HasSpell (Player.cpp:4164-4169): presence
+// in the spell map with state != PLAYERSPELL_REMOVED and not disabled.
+// Unlike hasLearnedSpell it applies no active test — an inactive stored
+// spell still counts as known, so it is not re-taught.
+func hasKnownSpell(spells []learnedSpell, spellID uint32) bool {
+	for _, spell := range spells {
+		if spell.ID == spellID && !spell.Disabled {
 			return true
 		}
 	}
@@ -4049,6 +4066,71 @@ func (s *session) defaultPlayerSkill(race, class uint8, skill, rank uint16, leve
 	}
 	alwaysMax := s.server != nil && s.server.Config.AlwaysMaxSkillForLevel
 	return resolveDefaultPlayerSkill(skill, rangeType, rank, uint16(tierMax), flags, class, level, alwaysMax, profession, current)
+}
+
+// relearnDefaultSkills mirrors the LearnDefaultSkills() tail of
+// Player::ResetSpells (Player.cpp:23208) and the LearnDefaultSkills() call
+// of HandleLearnAllDefaultCommand (cs_learn.cpp:341) for a live session:
+// every playercreateinfo_skills row the player does not already know is
+// granted through LearnDefaultSkill, using the same race/class masks,
+// rank and SkillLine gates as the creation/login paths
+// (createStarterSkills, loadPlayerSkills).
+func (s *session) relearnDefaultSkills(ctx context.Context) {
+	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	raceMask, classMask := playerCreateMask(s.player.Race), playerCreateMask(s.player.Class)
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT skill, rank FROM playercreateinfo_skills WHERE (raceMask = 0 OR (raceMask & ?) <> 0) AND (classMask = 0 OR (classMask & ?) <> 0) ORDER BY skill", raceMask, classMask)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	current := make(map[uint16]playerSkill, len(s.player.Skills))
+	for _, skill := range s.player.Skills {
+		current[skill.Skill] = skill
+	}
+	for rows.Next() {
+		var skillID, rank int64
+		// ObjectMgr::LoadPlayerInfo (ObjectMgr.cpp:4003,4018-4023) drops
+		// rows with rank >= MAX_SKILL_STEP (16, DBCStructure.h:1365) or
+		// no SkillLine DBC row.
+		if rows.Scan(&skillID, &rank) != nil || skillID <= 0 || skillID > 65535 || rank < 0 || rank >= 16 || !s.skillAllowed(s.player.Race, s.player.Class, uint16(skillID)) || !s.skillLineExists(uint16(skillID)) {
+			continue
+		}
+		if _, found := current[uint16(skillID)]; found {
+			continue
+		}
+		s.learnDefaultSkillLive(ctx, uint16(skillID), uint16(rank), current)
+	}
+}
+
+// learnDefaultSkillLive mirrors Player::LearnDefaultSkill (Player.cpp:23248-23300)
+// for a live session: the default value/max/step for the skill is computed
+// by defaultPlayerSkill and written with SetSkill semantics
+// (setSkillWithStep: Player.cpp:6130-6142, LearnSkillRewardedSpells and the
+// reach/learn-skill-level criteria). A known skill is re-set in place,
+// matching C++ SetSkill; the callers apply the HasSkill gate. New skills
+// additionally reapply bonus auras and fire the learn-skill-line criteria.
+// grantDefaultSkill (trainers.go) is the rank-0 entry point for the
+// SkillLineAbility loop and delegates here.
+func (s *session) learnDefaultSkillLive(ctx context.Context, skillID, rank uint16, current map[uint16]playerSkill) bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	skill, valid := s.defaultPlayerSkill(s.player.Race, s.player.Class, skillID, rank, s.player.Level, current)
+	if !valid {
+		return false
+	}
+	isNew := !s.playerHasSkill(uint32(skillID))
+	s.setSkillWithStep(ctx, skillID, skill.Step, skill.Value, skill.Max)
+	current[skill.Skill] = skill
+	if isNew {
+		// setSkillWithStep already reapplied bonus auras for the new
+		// skill; only the learn-skill-line criteria remain here.
+		s.updateAchievementCriteria(criteriaTypeLearnSkillLine, uint32(skillID), 1)
+		s.updateAchievementCriteria(criteriaTypeLearnSkillLineSpells, uint32(skillID), 1)
+	}
+	return true
 }
 
 func resolveDefaultPlayerSkill(skill uint16, rangeType uint8, rank, tierMax uint16, flags uint32, class, level uint8, alwaysMax, profession bool, current map[uint16]playerSkill) (playerSkill, bool) {

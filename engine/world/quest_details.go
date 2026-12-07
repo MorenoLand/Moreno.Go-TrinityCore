@@ -875,7 +875,7 @@ func (s *session) broadcastQuestPartyAccept(ctx context.Context, questID uint32)
 // castQuestSourceSpell mirrors the source-spell arm of
 // WorldSession::HandleQuestgiverAcceptQuestOpcode (QuestHandler.cpp:176-177)
 // and WorldSession::HandleQuestConfirmAccept (QuestHandler.cpp:501-503): the
-// quest_template_addon SrcSpell is cast triggered on the player — a real cast
+// quest_template_addon SourceSpellID is cast triggered on the player — a real cast
 // with server-side effects, not a visual. castSpellDirect is the triggered
 // bridge.
 func (s *session) castQuestSourceSpell(ctx context.Context, questID uint32) {
@@ -883,7 +883,7 @@ func (s *session) castQuestSourceSpell(ctx context.Context, questID uint32) {
 		return
 	}
 	var srcSpell int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SrcSpell, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&srcSpell); err != nil || srcSpell <= 0 {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SourceSpellID, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&srcSpell); err != nil || srcSpell <= 0 {
 		return
 	}
 	s.castSpellDirect(ctx, uint32(srcSpell), s.playerGUID)

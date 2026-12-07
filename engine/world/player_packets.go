@@ -87,6 +87,10 @@ func (s *session) resetSpellsAtLogin(ctx context.Context) error {
 		if err := s.write(uint16(protocol.OpcodeSMSG_REMOVED_SPELL), packet.Bytes(), true); err != nil {
 			return err
 		}
+		// Player::RemoveSpell (Player.cpp:3742-3750) removes the owned
+		// auras and pet auras of each removed spell.
+		s.removeAura(spell.ID)
+		s.removeOwnerPetAurasForSpell(ctx, spell.ID)
 	}
 	spells, err := s.loadLearnedSpells(ctx, s.playerGUID, s.player.Race, s.player.Class, s.player.Level)
 	if err != nil {
@@ -96,10 +100,40 @@ func (s *session) resetSpellsAtLogin(ctx context.Context) error {
 	// it re-learns quest-rewarded spells via LearnQuestRewardedSpells(). The
 	// -1 arm fires here (the player is online, auras are live) while login
 	// restore skips it.
-	if rows, qerr := cdb.QueryContext(ctx, "SELECT quest FROM character_queststatus_rewarded WHERE guid = ?", s.playerGUID); qerr == nil {
+	// Talent spells are NOT re-granted: C++ RemoveSpell (Player.cpp:3752-3757)
+	// refunds the talent points of every removed talent spell (giveTalentPoints
+	// is true for non-disabled spells) while leaving the m_talents rows in place
+	// (the removal code at Player.cpp:26368-26371 is commented out), so the
+	// spells are gone and the points come back. Go derives free talent points
+	// from the Talents map, which is loaded from character_talent, so the
+	// refund is the delete-rows + clear-map port: the rows go (both specs —
+	// ResetSpells removes both specs' talent spells from m_spells), the
+	// in-memory map is cleared, and the override is dropped so the derived
+	// level total reads back, mirroring resetTalents. The C++ ghost frame
+	// (HasTalent reads the surviving m_talents rows, Player.cpp:4171-4175)
+	// is a TC quirk, not ported: keeping the rows would re-spend the points
+	// at the next login and block re-learning the same talents.
+	if _, err := cdb.ExecContext(ctx, "DELETE FROM character_talent WHERE guid = ?", s.playerGUID); err == nil {
+		s.player.Talents = make(map[uint32]uint8)
+		s.player.FreeTalentPointsOverrideSet = false
+		s.fireTalentPointsChanged(ctx)
+	}
+	// Player::ResetSpells (Player.cpp:23208) re-learns default skills;
+	// RemoveSpell can zero spell-tied skills (Player.cpp:3770-3780) and
+	// the re-grant restores any default skill the player is missing.
+	s.relearnDefaultSkills(ctx)
+	if rows, qerr := cdb.QueryContext(ctx, "SELECT quest FROM character_queststatus_rewarded WHERE guid = ? AND active = 1", s.playerGUID); qerr == nil {
 		for rows.Next() {
 			var questID uint32
 			if rows.Scan(&questID) != nil || questID == 0 {
+				continue
+			}
+			// Player::LearnQuestRewardedSpells() (Player.cpp:23352-23366)
+			// iterates m_RewardedQuests only — quests whose counters can
+			// increase (QuestDef.cpp:369-373). Daily / dungeon-finder /
+			// plain-repeatable rows are dropped at load, so their taught
+			// spells stay lost after a reset instead of being re-taught.
+			if state, serr := s.loadQuestRewardPersistenceState(ctx, questID); serr != nil || !state.Rewarded {
 				continue
 			}
 			teach, removeAuraOf := s.learnQuestRewardedSpellSpells(ctx, questID, spells)
@@ -199,15 +233,22 @@ func (s *session) loadLearnedSpells(ctx context.Context, guid uint64, race, clas
 						}
 					}
 					found := false
-					for _, sp := range result {
-						if sp.ID == id {
+					for i := range result {
+						if result[i].ID == id {
+							// Player::LearnCustomSpells (Player.cpp:23213-23231)
+							// learns custom spells with dependent=true, and
+							// _SaveSpells (Player.cpp:20421-20422) never
+							// persists dependent spells: they are re-granted
+							// fresh each login. Mark rows persisted by the
+							// old non-dependent grant dependent too, so the
+							// next save drops them.
+							result[i].Dependent = true
 							found = true
 							break
 						}
 					}
 					if !found {
-						result = append(result, learnedSpell{ID: id, Active: true})
-						_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_spell (guid, spell, active, disabled) VALUES (?, ?, 1, 0)", guid, id)
+						result = append(result, learnedSpell{ID: id, Active: true, Dependent: true})
 					}
 				}
 			}

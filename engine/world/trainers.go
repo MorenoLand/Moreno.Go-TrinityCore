@@ -472,6 +472,16 @@ func (s *session) handlePassiveSpellLearn(ctx context.Context, spell wotlk.Spell
 // explicit active flag (Player.cpp:3661-3666 → AddSpell, Player.cpp:3490+):
 // the row's Active flag is stored, not hardcoded.
 func (s *session) learnSpellActive(ctx context.Context, spellID uint32, active bool) {
+	s.learnSpellActiveFromSkill(ctx, spellID, active, 0)
+}
+
+// learnSpellActiveFromSkill carries Player::AddSpell's fromSkill (Player.cpp:3259):
+// the skill line whose SkillLineAbility loop must not re-grant this spell's
+// own skill (Player.cpp:3567-3570). fromSkill threads through the prev-rank
+// learn (:3429) and the disabled cascade (:3686, :3694); dependent-spell
+// learns pass 0 (:3581-3588). LearnSkillRewardedSpells threads its own
+// skill line (Player.cpp:23416).
+func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32, active bool, fromSkill uint32) {
 	// Player::LearnSpell (Player.cpp:3661-3666) re-learns a disabled
 	// spell in place (AddSpell's disabled_case, Player.cpp:3382, 3405):
 	// the row is re-enabled, not duplicated, and the insert/supercede
@@ -523,7 +533,7 @@ func (s *session) learnSpellActive(ctx context.Context, spellID uint32, active b
 				break
 			}
 		}
-		s.learnSpellActive(ctx, prevSpellID, prevActive)
+		s.learnSpellActiveFromSkill(ctx, prevSpellID, prevActive, fromSkill)
 	}
 
 	if prevSpellID > 0 && !reenabled && active && s.hasLearnedSpell(prevSpellID) {
@@ -682,6 +692,17 @@ func (s *session) learnSpellActive(ctx context.Context, spellID uint32, active b
 		}
 	}
 
+	// Player::AddSpell's SkillLineAbility loop (Player.cpp:3561-3576): with
+	// no SpellLearnSkill node, each ability row grants its skill line —
+	// LEARNED_ON_SKILL_LEARN rows for unlearned skills, and lockpicking /
+	// runeforging rows with TrivialSkillLineRankHigh == 0 (runeforging is
+	// granted on spell-learn, not at creation, Player.cpp:3567). The
+	// fromSkill row is skipped: LearnSkillRewardedSpells calls LearnSpell
+	// with its own skill line (Player.cpp:23416).
+	if _, hasLearnSkill := s.spellLearnSkill(spellID); !hasLearnSkill {
+		s.learnSpellSkillLineAbilities(ctx, spellID, fromSkill)
+	}
+
 	// Player::AddSpell's dependent-spell arm (Player.cpp:3578-3589): every
 	// newly learned spell pulls its spell_learn_spell dependents. DB rows are
 	// never autoLearned (SpellMgr.cpp:1107), so no DBC filter applies here;
@@ -704,14 +725,16 @@ func (s *session) learnSpellActive(ctx context.Context, spellID uint32, active b
 	// re-enabled spell re-learns its disabled higher rank and every
 	// disabled spell requiring it (spell_required reverse map; Go table
 	// spell_required_spell per commands_learn.go). Each target keeps its
-	// stored active flag. Recursion terminates: every call clears
+	// stored active flag, and fromSkill threads through both arms
+	// (Player.cpp:3686, :3694), as it does through the prev-rank learn
+	// above (:3429). Recursion terminates: every call clears
 	// Disabled before cascading, so a revisited row takes the early
 	// return at the top of this function.
 	if reenabled && s.server != nil {
 		if nextSpellID := s.server.getNextSpellInChain(spellID); nextSpellID != 0 {
 			for i := range s.player.Spells {
 				if s.player.Spells[i].ID == nextSpellID && s.player.Spells[i].Disabled {
-					s.learnSpellActive(ctx, nextSpellID, s.player.Spells[i].Active)
+					s.learnSpellActiveFromSkill(ctx, nextSpellID, s.player.Spells[i].Active, fromSkill)
 					break
 				}
 			}
@@ -730,7 +753,7 @@ func (s *session) learnSpellActive(ctx context.Context, spellID uint32, active b
 				for _, reqSpell := range reqSpells {
 					for i := range s.player.Spells {
 						if s.player.Spells[i].ID == reqSpell && s.player.Spells[i].Disabled {
-							s.learnSpellActive(ctx, reqSpell, s.player.Spells[i].Active)
+							s.learnSpellActiveFromSkill(ctx, reqSpell, s.player.Spells[i].Active, fromSkill)
 							break
 						}
 					}
@@ -738,6 +761,49 @@ func (s *session) learnSpellActive(ctx context.Context, spellID uint32, active b
 			}
 		}
 	}
+}
+
+// learnSpellSkillLineAbilities mirrors the else-branch loop of
+// Player::AddSpell (Player.cpp:3561-3576): with no SpellLearnSkill node,
+// each SkillLineAbility row for the learned spell grants its skill line
+// via LearnDefaultSkill, or flags a 310 flyer for the mounts row.
+func (s *session) learnSpellSkillLineAbilities(ctx context.Context, spellID, fromSkill uint32) {
+	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
+		return
+	}
+	abilities, found, err := s.server.Data.SkillLineAbilities(spellID)
+	if err != nil || !found {
+		return
+	}
+	current := make(map[uint16]playerSkill, len(s.player.Skills))
+	for _, sk := range s.player.Skills {
+		current[sk.Skill] = sk
+	}
+	for _, ability := range abilities {
+		if ability.SkillLine == fromSkill {
+			continue
+		}
+		if ability.SkillLine == skillMounts {
+			// Player.cpp:3572-3576: a mounts row with a 310
+			// flight-speed aura sets the 310-flyer flag.
+			_ = s.LearnMountSpell(ctx, s.playerGUID, spellID)
+		}
+		if (ability.AcquireMethod == skillLineAbilityLearnedOnSkillLearn && !s.playerHasSkill(ability.SkillLine)) ||
+			((ability.SkillLine == skillLockpicking || ability.SkillLine == skillRuneforging) && ability.TrivialRankHigh == 0) {
+			s.grantDefaultSkill(ctx, ability.SkillLine, current)
+		}
+	}
+}
+
+// grantDefaultSkill applies one LearnDefaultSkill(skillId, 0) call
+// (Player.cpp:23248) to a live player: the rank-0 entry point for the
+// SkillLineAbility loop, delegating to learnDefaultSkillLive
+// (player_state.go) with SetSkill semantics.
+func (s *session) grantDefaultSkill(ctx context.Context, skillID uint32, current map[uint16]playerSkill) {
+	if s == nil || s.player == nil {
+		return
+	}
+	s.learnDefaultSkillLive(ctx, uint16(skillID), 0, current)
 }
 
 func (s *session) setOrUpdateSkill(ctx context.Context, skillID, maxVal uint16) {

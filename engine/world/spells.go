@@ -600,10 +600,16 @@ const (
 	skillEngineering   uint32 = 202 // SKILL_ENGINEERING (SharedDefines.h:2947)
 	skillFishing       uint32 = 356 // SKILL_FISHING (SharedDefines.h:2981)
 	skillLockpicking   uint32 = 633 // SKILL_LOCKPICKING (SharedDefines.h:2999)
+	skillRuneforging   uint32 = 776 // SKILL_RUNEFORGING (SharedDefines.h:3028)
+	skillMounts        uint32 = 777 // SKILL_MOUNTS (SharedDefines.h:3029)
 	skillInscription   uint32 = 773 // SKILL_INSCRIPTION (SharedDefines.h:3026)
 	skillEnchanting    uint32 = 333 // SKILL_ENCHANTING (SharedDefines.h:2978)
 	skillJewelcrafting uint32 = 755 // SKILL_JEWELCRAFTING (SharedDefines.h:3009)
 	skillNone          uint32 = 0   // SKILL_NONE (SharedDefines.h:2888)
+
+	// SkillLineAbility AcquireMethod (DBCEnums.h:349-350).
+	skillLineAbilityLearnedOnSkillValue uint32 = 1 // spell state follows skill value
+	skillLineAbilityLearnedOnSkillLearn uint32 = 2 // spell learned/removed with the skill
 
 	// Lock.dbc key types (SharedDefines.h:2628-2630) and lock types with a
 	// gathering skill (SharedDefines.h:2635-2654) for the CanOpenLock bridge.
@@ -1190,7 +1196,10 @@ func (s *session) learnSkillRewardedSpells(ctx context.Context, skillID, skillVa
 				}
 			}
 		}
-		s.learnSpellActive(ctx, ability.Spell, true)
+		// Player::LearnSkillRewardedSpells (Player.cpp:23416) learns the
+		// spell with its own skill line, so AddSpell's SkillLineAbility
+		// loop skips that row (Player.cpp:3567-3570).
+		s.learnSpellActiveFromSkill(ctx, ability.Spell, true, skillID)
 	}
 }
 

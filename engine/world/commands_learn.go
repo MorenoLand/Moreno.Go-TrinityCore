@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -141,6 +142,9 @@ func (s *session) unlearnSpell(ctx context.Context, spellID uint32) {
 	unlearnBuf := protocol.NewBuffer(4)
 	unlearnBuf.WriteU32(spellID)
 	_ = s.write(uint16(protocol.OpcodeSMSG_REMOVED_SPELL), unlearnBuf.Bytes(), true)
+	// Player::RemoveSpell (Player.cpp:3806-3836): unlearning a 310 mount
+	// spell recomputes the 310-flyer flag from the remaining mounts.
+	s.recompute310FlyerOnUnlearn(ctx, spellID)
 	// Player::RemoveSpell (Player.cpp:3884-3887): unlearning Titan's Grip
 	// (46917) while the capability flag is set removes the penalty aura
 	// and clears the flag. The flag is derivable from the spell list,
@@ -153,6 +157,43 @@ func (s *session) unlearnSpell(ctx context.Context, spellID uint32) {
 		}
 	}
 	s.autoUnequipOffhandIfNeeded(ctx)
+}
+
+// recompute310FlyerOnUnlearn mirrors the 310-flyer arm of
+// Player::RemoveSpell (Player.cpp:3806-3836): unlearning a spell with a
+// mounts SkillLineAbility row and a 310 flight-speed aura recomputes the
+// flag from the remaining mount spells.
+func (s *session) recompute310FlyerOnUnlearn(ctx context.Context, spellID uint32) {
+	if s == nil || s.mounts == nil || !s.mounts.Has310Flyer(false, 0) || s.server == nil || s.server.Data == nil {
+		return
+	}
+	abilities, found, err := s.server.Data.SkillLineAbilities(spellID)
+	if err != nil || !found {
+		return
+	}
+	mountsRow := false
+	for _, ability := range abilities {
+		if ability.SkillLine == skillMounts {
+			mountsRow = true
+			break
+		}
+	}
+	if !mountsRow {
+		return
+	}
+	spell, ok, err := s.server.Data.Spell(spellID)
+	if err != nil || !ok {
+		return
+	}
+	for _, eff := range spell.Effects {
+		if eff.Aura == wotlk.MountedFlightSpeedAura && eff.CalcValue() == 310 {
+			s.mounts.UnlearnSpell(spellID)
+			if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET extra_flags = ? WHERE guid = ? AND account = ?", s.mounts.ExtraFlags(), s.playerGUID, s.accountID)
+			}
+			return
+		}
+	}
 }
 
 // removeSpellCascade mirrors Player::RemoveSpell (Player.cpp:3699) as used
@@ -868,16 +909,15 @@ func (s *session) handleLearnAll(ctx context.Context, args []string, deny func(u
 			s.learnSpell(ctx, id)
 		}
 	case strings.HasPrefix("default", sub):
-		// HandleLearnAllDefaultCommand (cs_learn.cpp:333-345): blocked, not
-		// stubbed. LearnDefaultSkills needs the playercreateinfo skill/spell
-		// sets, LearnCustomSpells the same, and LearnQuestRewardedSpells a
-		// quest-template enumeration plus the rewarded-quest set — none have
-		// a Go bridge.
+		// HandleLearnAllDefaultCommand (cs_learn.cpp:333-345): the target
+		// learns default skills, custom spells and quest-rewarded spells
+		// (Player::LearnDefaultSkills, LearnCustomSpells,
+		// LearnQuestRewardedSpells).
 		if deny(permissionCommandLearnAllDefault) {
 			return false
 		}
 		// Optional<PlayerIdentifier> like crafts: the identifier is
-		// still parsed before the blocked arm runs.
+		// still parsed before the arm runs.
 		target, rest, ok := s.resolveCharacterTarget(ctx, args[1:])
 		if !ok {
 			return true
@@ -888,7 +928,50 @@ func (s *session) handleLearnAll(ctx context.Context, args []string, deny func(u
 			// (cs_learn.cpp:335-337, no message, no SSE).
 			return false
 		}
-		s.sendSysMessage("learn all default is not supported: default skill/spell/quest-reward learning has no enumeration bridge.")
+		online := target.online
+		online.relearnDefaultSkills(ctx)
+		// Player::LearnCustomSpells (Player.cpp:23213-23231): the
+		// playercreateinfo_spell_custom rows for the target's race and
+		// class, learned in world, gated on CONFIG_START_ALL_SPELLS.
+		if s.server != nil && s.server.Config.PlayerStartAllSpells && s.server.WorldStore != nil && s.server.WorldStore.DB != nil && online.player != nil {
+			raceMask, classMask := playerCreateMask(online.player.Race), playerCreateMask(online.player.Class)
+			if crows, cerr := s.server.WorldStore.DB.QueryContext(ctx, "SELECT Spell FROM playercreateinfo_spell_custom WHERE (racemask = 0 OR (racemask & ?) <> 0) AND (classmask = 0 OR (classmask & ?) <> 0)", raceMask, classMask); cerr == nil {
+				for crows.Next() {
+					var customSpell int64
+					if crows.Scan(&customSpell) == nil && customSpell > 0 {
+						online.learnSpell(ctx, uint32(customSpell))
+					}
+				}
+				_ = crows.Close()
+			}
+		}
+		// Player::LearnQuestRewardedSpells() (Player.cpp:23352-23364):
+		// the no-arg overload iterates the rewarded quests; the player
+		// is online here, so the -1 aura-removal arm fires.
+		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil && online.player != nil {
+			if qrows, qerr := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT quest FROM character_queststatus_rewarded WHERE guid = ? AND active = 1", target.guid); qerr == nil {
+				for qrows.Next() {
+					var questID uint32
+					if qrows.Scan(&questID) != nil || questID == 0 {
+						continue
+					}
+					teach, removeAuraOf := online.learnQuestRewardedSpellSpells(ctx, questID, online.player.Spells)
+					if removeAuraOf != 0 {
+						online.removeAura(removeAuraOf)
+					}
+					for _, spellID := range teach {
+						online.learnSpell(ctx, spellID)
+					}
+				}
+				_ = qrows.Close()
+			}
+		}
+		// LANG_COMMAND_LEARN_ALL_DEFAULT_AND_QUEST (580).
+		if s.playerGUID == target.guid {
+			s.sendSysMessage("All default spells and quest spells have been learned.")
+		} else {
+			s.sendSysMessage(miscPlayerLink(target.name) + "'s default and quest spells have been learned.")
+		}
 	case strings.HasPrefix("languages", sub):
 		// HandleLearnAllLangCommand (cs_learn.cpp:310-318): the
 		// lang_description spell ids, taught to the invoker.

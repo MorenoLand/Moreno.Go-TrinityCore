@@ -2804,11 +2804,35 @@ func (s *session) applyEquipCooldown(ctx context.Context, itemGUID int64, itemEn
 			continue
 		}
 		spellID := uint32(slots[i].ID)
+		// SpellHistory::GetRemainingCooldown (SpellHistory.cpp:494-516):
+		// an existing per-spell entry decides alone (expired reads 0,
+		// never falling through to the category arm); the category arm
+		// runs only with no entry, and the last matching category row
+		// decides. Same pattern as the LockSpellSchool arm in
+		// interrupt.go.
 		var remaining int64
-		for _, cd := range s.player.Cooldowns {
-			if cd.Spell == spellID && cd.End > nowMs {
-				if r := cd.End - nowMs; r > remaining {
-					remaining = r
+		entryIdx := -1
+		for j := range s.player.Cooldowns {
+			if s.player.Cooldowns[j].Spell == spellID {
+				entryIdx = j
+				if s.player.Cooldowns[j].End > nowMs {
+					remaining = s.player.Cooldowns[j].End - nowMs
+				}
+				break
+			}
+		}
+		if entryIdx < 0 && s.server.Data != nil {
+			if spell, found, err := s.server.Data.Spell(spellID); err == nil && found && spell.Category != 0 {
+				var lastCatEnd int64
+				catFound := false
+				for j := range s.player.Cooldowns {
+					if cd := &s.player.Cooldowns[j]; cd.Category == spell.Category {
+						lastCatEnd = cd.CategoryEnd
+						catFound = true
+					}
+				}
+				if catFound && lastCatEnd > nowMs {
+					remaining = lastCatEnd - nowMs
 				}
 			}
 		}

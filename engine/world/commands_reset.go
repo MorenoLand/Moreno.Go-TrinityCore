@@ -251,7 +251,21 @@ func (s *session) handleResetSpells(ctx context.Context, args []string) bool {
 	if target != nil && target.player != nil {
 		// Player::ResetSpells(), run immediately via the at-login reset
 		// (identical DELETE + SMSG_REMOVED_SPELL sequence).
-		_ = target.resetSpellsAtLogin(ctx)
+		if err := target.resetSpellsAtLogin(ctx); err == nil {
+			// Player::ResetSpells (Player.cpp:23160-23161) clears the
+			// at-login flag itself, so an online reset does not repeat
+			// at the next login.
+			// The reset refunds talent points (U3c: rows deleted, map
+			// cleared), so the frame and the update mask are refreshed
+			// here; the at-login path is refreshed by the initial
+			// packets instead (sendTalentsInfo, characters.go:2338).
+			target.sendPlayerUpdate()
+			_ = target.sendTalentsInfo(false)
+			target.player.AtLogin &^= uint32(atLoginResetSpells)
+			if target.server != nil && target.server.CharactersStore != nil && target.server.CharactersStore.DB != nil {
+				_, _ = target.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET at_login = at_login & ~2 WHERE guid = ?", target.playerGUID)
+			}
+		}
 		target.sendSysMessage("Your spells have been reset.") // LANG_RESET_SPELLS 215
 		if s.player == nil || s.playerGUID != target.playerGUID {
 			s.sendSysMessage(miscPlayerLink(name) + "'s spells have been reset.") // LANG_RESET_SPELLS_ONLINE 211
