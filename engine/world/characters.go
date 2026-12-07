@@ -2378,6 +2378,10 @@ func (s *session) sendInitialPacketsBeforeAddToMap(ctx context.Context, state pl
 	if err := s.write(uint16(protocol.OpcodeSMSG_INITIALIZE_FACTIONS), buildInitialReputations(state), true); err != nil {
 		return err
 	}
+	// Player::LoadFromDB (Player.cpp:18097) re-derives state-based criteria
+	// at login (CheckAllAchievementCriteria) before the initial
+	// achievement dump below, so the client sees the re-filled state.
+	s.checkAllAchievementCriteria(ctx)
 	s.sendAllAchievementData()
 	s.debug("world login stage", "stage", "equipment-set-list-start", "guid", s.playerGUID)
 	s.sendEquipmentSetList(ctx)

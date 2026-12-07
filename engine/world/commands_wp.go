@@ -84,19 +84,18 @@ func (s *session) wpSelectedCreature(ctx context.Context) (guid, entry uint32, o
 }
 
 // playerPhaseMaskForSpawn is Player::GetPhaseMaskForSpawn
-// (Player.cpp:25279-25297) for the session player: a .modify phase
-// override stands as-is; a GM reads the first SPELL_AURA_PHASE aura's
-// misc value, else PHASEMASK_NORMAL; a non-GM reads the current phase
-// mask (phase-aura OR, else 1); the result strips the normal bit when
-// another phase bit is set, falling back to it. Mirrors the Lua
-// GetPhaseMaskForSpawn bridge (lua_player.go:827-852); the npc-add arm
-// shares it (cs_npc.cpp:163 SaveToDB phase leg).
+// (Player.cpp:25279-25297) for the session player: a GM reads the first
+// SPELL_AURA_PHASE aura's misc value, else PHASEMASK_NORMAL; a non-GM
+// reads the current phase mask (phase-aura OR, else 1, via
+// currentPlayerPhaseMask, which carries the .modify phase override —
+// C++ .modify phase writes m_phaseMask, which the GM arm never reads).
+// The result strips the normal bit when another phase bit is set,
+// falling back to it. Mirrors the Lua GetPhaseMaskForSpawn bridge
+// (lua_player.go:1094-1121); the npc-add arm shares it (cs_npc.cpp:163
+// SaveToDB phase leg).
 func (s *session) playerPhaseMaskForSpawn() uint32 {
 	if s == nil || s.player == nil {
 		return 1
-	}
-	if s.player.PhaseMaskOverrideSet {
-		return s.player.PhaseMaskOverride
 	}
 	var phase uint32
 	if s.player.PlayerFlags&playerFlagGM != 0 || s.player.ExtraFlags&playerExtraGMOn != 0 {

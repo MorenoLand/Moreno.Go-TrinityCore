@@ -1461,7 +1461,16 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		}
 		return compareValuesFloat(row.Value3, float32(distance3D(ox, oy, oz, tx, ty, tz)), float32(row.Value2)), nil
 	case 17: // CONDITION_ACHIEVEMENT
-		return true, nil
+		// ConditionMgr.cpp:200-208: the condition target player must have
+		// earned ConditionValue1 (Player::HasAchieved reads
+		// m_completedAchievements). The C++ NPCBot always-true fork does
+		// not apply here: this evaluator's target 0 is always the
+		// session player.
+		if row.Value1 <= 0 {
+			return false, nil
+		}
+		_, has := s.earnedAchievements[uint32(row.Value1)]
+		return has, nil
 	case 18: // CONDITION_TITLE
 		return true, nil
 	case 36: // CONDITION_ALIVE

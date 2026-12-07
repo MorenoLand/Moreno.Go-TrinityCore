@@ -165,7 +165,7 @@ func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loser
 		return 0, 0, err
 	}
 	if int32(winRating)+winnerChange >= 0 {
-		s.creditArenaTeamRatingCriteria(ctx, cdb, winnerTeamID, newWinRating)
+		s.creditArenaTeamRatingCriteria(ctx, cdb, winnerTeamID, winType, newWinRating)
 	}
 
 	// Update losing team.
@@ -177,7 +177,7 @@ func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loser
 		return 0, 0, err
 	}
 	if int32(loseRating)+loserChange >= 0 {
-		s.creditArenaTeamRatingCriteria(ctx, cdb, loserTeamID, newLoseRating)
+		s.creditArenaTeamRatingCriteria(ctx, cdb, loserTeamID, loseType, newLoseRating)
 	}
 
 	// ArenaTeam::MemberWon: personal change is GetRatingMod(personal, opponent
@@ -193,7 +193,7 @@ func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loser
 			WHERE arenaTeamId = ? AND guid = ?`, newPersonal, winnerTeamID, mGUID)
 		s.applyArenaMMRChange(ctx, mGUID, winSlot, winnerMMRChange)
 		if sess := s.findSessionByGUID(mGUID); sess != nil {
-			sess.setAchievementCriteria(criteriaTypeHighestPersonalRating, 0, newPersonal)
+			sess.setAchievementCriteria(criteriaTypeHighestPersonalRating, winType, newPersonal)
 			updateLiveArenaTeamMatchFields(sess, winSlot, newPersonal)
 		}
 	}
@@ -208,7 +208,7 @@ func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loser
 			WHERE arenaTeamId = ? AND guid = ?`, newPersonal, loserTeamID, mGUID)
 		s.applyArenaMMRChange(ctx, mGUID, loseSlot, loserMMRChange)
 		if sess := s.findSessionByGUID(mGUID); sess != nil {
-			sess.setAchievementCriteria(criteriaTypeHighestPersonalRating, 0, newPersonal)
+			sess.setAchievementCriteria(criteriaTypeHighestPersonalRating, loseType, newPersonal)
 			updateLiveArenaTeamMatchFields(sess, loseSlot, newPersonal)
 		}
 	}
@@ -222,8 +222,11 @@ func (s *Server) RecordArenaMatchResult(ctx context.Context, winnerTeamID, loser
 // creditArenaTeamRatingCriteria mirrors the achievement leg of
 // ArenaTeam::FinishGame (ArenaTeam.cpp:743-754): HIGHEST_TEAM_RATING fires for
 // every online member of the team when the rating did not floor — not just
-// the match participants.
-func (s *Server) creditArenaTeamRatingCriteria(ctx context.Context, cdb *sql.DB, teamID uint32, rating uint32) {
+// the match participants. The criteria asset is the team type
+// (AchievementCriteriaEntry Asset.TeamType, DBCStructure.h:115-118), so the
+// setter takes it, not 0: asset-0 criteria do not exist for this type and
+// the old call never matched.
+func (s *Server) creditArenaTeamRatingCriteria(ctx context.Context, cdb *sql.DB, teamID uint32, teamType uint32, rating uint32) {
 	rows, err := cdb.QueryContext(ctx, "SELECT guid FROM arena_team_member WHERE arenaTeamId = ?", teamID)
 	if err != nil {
 		return
@@ -235,7 +238,7 @@ func (s *Server) creditArenaTeamRatingCriteria(ctx context.Context, cdb *sql.DB,
 			continue
 		}
 		if sess := s.findSessionByGUID(uint64(mGUID)); sess != nil {
-			sess.setAchievementCriteria(criteriaTypeHighestTeamRating, 0, rating)
+			sess.setAchievementCriteria(criteriaTypeHighestTeamRating, teamType, rating)
 		}
 	}
 }

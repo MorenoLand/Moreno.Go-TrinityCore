@@ -1668,12 +1668,9 @@ func (s *session) sendAchievementEarnedChat(achievementID uint32) {
 // resetAchievements mirrors AchievementMgr::Reset (AchievementMgr.cpp:486-508):
 // SMSG_ACHIEVEMENT_DELETED per earned achievement and SMSG_CRITERIA_DELETED
 // per criteria progress row, then both maps cleared, both DB tables wiped,
-// and armed timed-criteria timers stopped. The C++ re-fill leg
-// (CheckAllAchievementCriteria, re-evaluating every criteria type from
-// current state) has no Go twin: Go's criteria pipeline is event-driven,
-// so re-running every type with asset/quantity 0 would mint zero-counter
-// progress rows instead of re-deriving state, and is left out. The
-// .reset achievements command shares this helper for online targets.
+// armed timed-criteria timers stopped, and the state-derived criteria
+// re-filled by checkAllAchievementCriteria. The .reset achievements command
+// shares this helper for online targets.
 func (s *session) resetAchievements(ctx context.Context) {
 	if s == nil {
 		return
@@ -1694,6 +1691,266 @@ func (s *session) resetAchievements(ctx context.Context) {
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_achievement WHERE guid = ?", s.playerGUID)
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_achievement_progress WHERE guid = ?", s.playerGUID)
+	}
+	s.checkAllAchievementCriteria(ctx)
+}
+
+// checkAllAchievementCriteria mirrors AchievementMgr::CheckAllAchievementCriteria
+// (AchievementMgr.cpp:740-745): UpdateAchievementCriteria(type) for every type
+// with misc 0/0. RequirementsSatisfied (AchievementMgr.cpp:1708-1980) fails
+// every event/increment type with misc 0, so only state-derived types
+// re-derive: level, skills, rewarded quests, bank slots, reputation,
+// honorable kills, gold, arena ratings, known spells, explored areas,
+// skill-line spell counts, meta achievements and achievement points. C++
+// UpdateAchievementCriteria no-ops for GMs, so this does too (chatGMMode
+// is the IsGameMaster twin). Zero values are never set: SetCriteriaProgress
+// creates no row for a 0 counter (AchievementMgr.cpp:1367-1370). The
+// COMPLETE_DAILY_QUEST_DAILY login arm stays out: its only misc-0 effect
+// is resetting stale daily streaks, and Go has no daily-reset clock in the
+// criteria path.
+func (s *session) checkAllAchievementCriteria(ctx context.Context) {
+	if s == nil || s.player == nil || s.server == nil || chatGMMode(s) {
+		return
+	}
+	if s.earnedAchievements == nil {
+		s.earnedAchievements = make(map[uint32]uint32)
+	}
+	if s.criteriaProgress == nil {
+		s.criteriaProgress = make(map[uint32]*criteriaProgressState)
+	}
+	s.server.loadAchievementIndex()
+
+	// REACH_LEVEL (AchievementMgr.cpp:920-922): every criterion gets the
+	// current level, not just the one keyed by it — a level-80 re-fill
+	// completes the level-10/20/... rungs too.
+	if level := uint32(s.player.Level); level > 0 {
+		achievementIndex.mu.RLock()
+		reachLevel := achievementIndex.byType[criteriaTypeReachLevel]
+		achievementIndex.mu.RUnlock()
+		seen := make(map[uint32]bool)
+		for _, criterion := range reachLevel {
+			if criterion.Asset > level || seen[criterion.Asset] {
+				continue
+			}
+			seen[criterion.Asset] = true
+			s.setAchievementCriteria(criteriaTypeReachLevel, criterion.Asset, level)
+		}
+	}
+
+	// REACH_SKILL_LEVEL / LEARN_SKILL_LEVEL (AchievementMgr.cpp:923-931):
+	// base value and max per known skill; C++ skips zero values.
+	for _, sk := range s.player.Skills {
+		skillID := uint32(sk.Skill)
+		if v := s.baseSkillValue(skillID); v > 0 {
+			s.setAchievementCriteria(criteriaTypeReachSkillLevel, skillID, v)
+		}
+		if sk.Max > 0 {
+			s.setAchievementCriteria(criteriaTypeLearnSkillLevel, skillID, uint32(sk.Max))
+		}
+	}
+
+	// Rewarded quests: COMPLETE_QUEST_COUNT, COMPLETE_QUEST per quest and
+	// COMPLETE_QUESTS_IN_ZONE per zone (AchievementMgr.cpp:934-936,
+	// 950-963, 1882-1894 login case). ZoneOrSort < 0 is a sort, not a zone.
+	if cdb := s.server.CharactersStore; cdb != nil && cdb.DB != nil {
+		rows, err := cdb.DB.QueryContext(ctx, "SELECT quest FROM character_queststatus_rewarded WHERE guid = ? AND active = 1", s.playerGUID)
+		if err == nil {
+			var questIDs []uint32
+			for rows.Next() {
+				var questID uint32
+				if rows.Scan(&questID) == nil && questID != 0 {
+					questIDs = append(questIDs, questID)
+				}
+			}
+			rows.Close()
+			if len(questIDs) > 0 {
+				s.setAchievementCriteria(criteriaTypeQuestCount, 0, uint32(len(questIDs)))
+				for _, questID := range questIDs {
+					s.updateAchievementCriteria(criteriaTypeCompleteQuest, questID, 1)
+				}
+				if wdb := s.server.WorldStore; wdb != nil && wdb.DB != nil {
+					placeholders := strings.Repeat("?,", len(questIDs))
+					placeholders = placeholders[:len(placeholders)-1]
+					args := make([]any, 0, len(questIDs))
+					for _, questID := range questIDs {
+						args = append(args, questID)
+					}
+					zoneRows, zerr := wdb.DB.QueryContext(ctx, fmt.Sprintf("SELECT ID, ZoneOrSort FROM quest_template WHERE ID IN (%s)", placeholders), args...)
+					if zerr == nil {
+						zoneCounts := make(map[uint32]uint32)
+						for zoneRows.Next() {
+							var questID uint32
+							var zoneOrSort int64
+							if zoneRows.Scan(&questID, &zoneOrSort) == nil && zoneOrSort >= 0 {
+								zoneCounts[uint32(zoneOrSort)]++
+							}
+						}
+						zoneRows.Close()
+						for zone, count := range zoneCounts {
+							s.setAchievementCriteria(criteriaTypeCompleteQuestsInZone, zone, count)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// LEARN_SPELL (AchievementMgr.cpp:1882-1887 login case): every known
+	// spell re-derives; C++ HasSpell counts disabled-but-known spells, so
+	// no Disabled filter here.
+	for _, sp := range s.player.Spells {
+		if sp.ID != 0 {
+			s.updateAchievementCriteria(criteriaTypeLearnSpell, sp.ID, 1)
+		}
+	}
+
+	// EXPLORE_AREA (AchievementMgr.cpp:1874-1907): every explored overlay
+	// re-derives from the PLAYER_EXPLORED_ZONES bits.
+	if s.server.Data != nil {
+		achievementIndex.mu.RLock()
+		exploreZones := make(map[uint32][]uint32, len(achievementIndex.exploreByZone))
+		for areaID, ids := range achievementIndex.exploreByZone {
+			cp := make([]uint32, len(ids))
+			copy(cp, ids)
+			exploreZones[areaID] = cp
+		}
+		achievementIndex.mu.RUnlock()
+		for areaID, criteriaIDs := range exploreZones {
+			areaBit, _, found, err := s.server.Data.AreaTableInfo(areaID)
+			if err != nil || !found || areaBit < 0 {
+				continue
+			}
+			bit := uint32(areaBit)
+			offset := bit / 32
+			if offset >= playerExploredZonesCount {
+				continue
+			}
+			if s.player.ExploredZones[offset]&(uint32(1)<<(bit%32)) == 0 {
+				continue
+			}
+			for _, criteriaID := range criteriaIDs {
+				achievementIndex.mu.RLock()
+				criterion, has := achievementIndex.byID[criteriaID]
+				achievementIndex.mu.RUnlock()
+				if !has {
+					continue
+				}
+				if _, done := s.earnedAchievements[criterion.AchievementID]; done {
+					continue
+				}
+				s.completeExploreCriteria(ctx, criterion)
+			}
+		}
+	}
+
+	// GAIN_REPUTATION + honored/revered/exalted/known-faction counts
+	// (AchievementMgr.cpp:967-1020): one fireReputationCriteria per
+	// positive faction re-derives its standing and all four counts; a
+	// player with no positive standing has nothing to set.
+	for _, rep := range s.player.Reputations {
+		if total := totalReputationStanding(rep); total > 0 {
+			s.fireReputationCriteria(rep.FactionID, total)
+		}
+	}
+
+	// BUY_BANK_SLOT, EARN_HONORABLE_KILL, HIGHEST_GOLD_VALUE_OWNED
+	// (AchievementMgr.cpp:964-966, 1052-1058): absolute state values.
+	if s.player.BankBagSlots > 0 {
+		s.setAchievementCriteria(criteriaTypeBuyBankSlot, 0, uint32(s.player.BankBagSlots))
+	}
+	if s.player.TotalKills > 0 {
+		s.setAchievementCriteria(criteriaTypeEarnHonorableKill, 0, s.player.TotalKills)
+	}
+	if s.player.Money > 0 {
+		s.setAchievementCriteria(criteriaTypeHighestGoldValue, 0, s.player.Money)
+	}
+
+	// HIGHEST_TEAM_RATING / HIGHEST_PERSONAL_RATING (AchievementMgr.cpp:
+	// 1085-1135 login case): the criteria asset is the team type
+	// (DBCStructure.h:115-118), one row per arena team.
+	if cdb := s.server.CharactersStore; cdb != nil && cdb.DB != nil {
+		rows, err := cdb.DB.QueryContext(ctx, `SELECT atm.personalRating, at.type, at.rating
+			FROM arena_team_member atm JOIN arena_team at ON at.arenaTeamId = atm.arenaTeamId
+			WHERE atm.guid = ?`, s.playerGUID)
+		if err == nil {
+			for rows.Next() {
+				var personalRating, teamType, teamRating uint32
+				if rows.Scan(&personalRating, &teamType, &teamRating) != nil {
+					continue
+				}
+				if teamRating > 0 {
+					s.setAchievementCriteria(criteriaTypeHighestTeamRating, teamType, teamRating)
+				}
+				if personalRating > 0 {
+					s.setAchievementCriteria(criteriaTypeHighestPersonalRating, teamType, personalRating)
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	// LEARN_SKILLLINE_SPELLS / LEARN_SKILL_LINE (AchievementMgr.cpp:
+	// 999-1007, 1021-1040): known spells per skill line, counted the C++
+	// way — one per spell whose SkillLineAbility rows name the line.
+	if s.server.Data != nil {
+		skillLines := make(map[uint32]bool)
+		achievementIndex.mu.RLock()
+		for _, criterion := range achievementIndex.byType[criteriaTypeLearnSkillLineSpells] {
+			skillLines[criterion.Asset] = true
+		}
+		for _, criterion := range achievementIndex.byType[criteriaTypeLearnSkillLine] {
+			skillLines[criterion.Asset] = true
+		}
+		achievementIndex.mu.RUnlock()
+		for skillID := range skillLines {
+			var count uint32
+			for _, sp := range s.player.Spells {
+				if sp.ID == 0 {
+					continue
+				}
+				abilities, ok, _ := s.server.Data.SkillLineAbilities(sp.ID)
+				if !ok {
+					continue
+				}
+				for _, ab := range abilities {
+					if ab.SkillLine == skillID {
+						count++
+						break
+					}
+				}
+			}
+			if count == 0 {
+				continue
+			}
+			s.setAchievementCriteria(criteriaTypeLearnSkillLineSpells, skillID, count)
+			s.setAchievementCriteria(criteriaTypeLearnSkillLine, skillID, count)
+		}
+	}
+
+	// COMPLETE_ACHIEVEMENT (AchievementMgr.cpp:932-933): at login the
+	// earned map is loaded, so metas whose sub-achievement is earned
+	// complete; after a reset the map is empty and this is a no-op.
+	achievementIndex.mu.RLock()
+	metaCriteria := achievementIndex.byType[criteriaTypeCompleteAchievement]
+	achievementIndex.mu.RUnlock()
+	for _, criterion := range metaCriteria {
+		if _, earned := s.earnedAchievements[criterion.Asset]; earned {
+			s.updateAchievementCriteria(criteriaTypeCompleteAchievement, criterion.Asset, 1)
+		}
+	}
+
+	// EARN_ACHIEVEMENT_POINTS (AchievementMgr.cpp:1075-1084): sum of the
+	// earned achievements' points, set last like C++'s type order.
+	var points uint32
+	achievementIndex.mu.RLock()
+	for id := range s.earnedAchievements {
+		if entry, ok := achievementIndex.achieveByID[id]; ok {
+			points += entry.Points
+		}
+	}
+	achievementIndex.mu.RUnlock()
+	if points > 0 {
+		s.setAchievementCriteria(criteriaTypeEarnAchievementPoints, 0, points)
 	}
 }
 
@@ -1894,24 +2151,7 @@ func (s *session) exploreArea(ctx context.Context, areaID uint32) {
 		if _, done := s.earnedAchievements[criterion.AchievementID]; done {
 			continue
 		}
-		progress := s.criteriaProgress[criteriaID]
-		if progress == nil {
-			progress = &criteriaProgressState{CriteriaID: criteriaID}
-			s.criteriaProgress[criteriaID] = progress
-		}
-		if progress.Counter >= 1 {
-			continue
-		}
-		progress.Counter = 1
-		progress.Date = uint32(time.Now().Unix())
-		s.sendCriteriaUpdate(progress)
-		if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-			_, _ = s.server.CharactersStore.DB.ExecContext(ctx,
-				"REPLACE INTO character_achievement_progress (guid, criteria, counter, date) VALUES (?, ?, 1, ?)",
-				s.playerGUID, criteriaID, progress.Date)
-		}
-		s.stopTimedAchievement(criteriaID)
-		s.checkAchievementComplete(criterion.AchievementID)
+		s.completeExploreCriteria(ctx, criterion)
 	}
 	if explorationLevel > 0 {
 		xp := s.calculateExplorationXP(ctx, explorationLevel)
@@ -1924,6 +2164,34 @@ func (s *session) exploreArea(ctx context.Context, areaID uint32) {
 		_ = s.write(uint16(protocol.OpcodeSMSG_EXPLORATION_EXPERIENCE), packet.Bytes(), true)
 	}
 	s.debug("area explored", "account", s.accountName, "area", areaID, "criteria", len(criteriaIDs))
+}
+
+// completeExploreCriteria sets one EXPLORE_AREA criterion to 1, the
+// shared tail of exploreArea and checkAllAchievementCriteria: no row is
+// created when the counter is already 1 (AchievementMgr::SetCriteriaProgress
+// skips the no-change update, AchievementMgr.cpp:1395-1399).
+func (s *session) completeExploreCriteria(ctx context.Context, criterion achievementCriteriaEntry) {
+	if s.criteriaProgress == nil {
+		s.criteriaProgress = make(map[uint32]*criteriaProgressState)
+	}
+	progress := s.criteriaProgress[criterion.ID]
+	if progress == nil {
+		progress = &criteriaProgressState{CriteriaID: criterion.ID}
+		s.criteriaProgress[criterion.ID] = progress
+	}
+	if progress.Counter >= 1 {
+		return
+	}
+	progress.Counter = 1
+	progress.Date = uint32(time.Now().Unix())
+	s.sendCriteriaUpdate(progress)
+	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+		_, _ = s.server.CharactersStore.DB.ExecContext(ctx,
+			"REPLACE INTO character_achievement_progress (guid, criteria, counter, date) VALUES (?, ?, 1, ?)",
+			s.playerGUID, criterion.ID, progress.Date)
+	}
+	s.stopTimedAchievement(criterion.ID)
+	s.checkAchievementComplete(criterion.AchievementID)
 }
 
 func (s *session) calculateExplorationXP(ctx context.Context, explorationLevel int32) uint32 {

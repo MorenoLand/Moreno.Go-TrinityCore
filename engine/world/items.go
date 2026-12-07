@@ -960,6 +960,35 @@ func (s *session) handleAutoEquipItem(ctx context.Context, payload []byte) bool 
 	if srcBagKey == 0 && srcSlot == destSlot {
 		return true
 	}
+	// HandleAutoEquipItemOpcode (ItemHandler.cpp:184-189): CanEquipItem
+	// gates the equip — the CanTakeMoreSimilarItems, CanUseItem and
+	// CanEquipUniqueItem legs (Player.cpp:11459-11558, 25298-25375).
+	// The FindEquipSlot/occupied-slot arms stay out deliberately: this
+	// handler's occupied branch swaps into a full slot where C++ fails
+	// with NO_EQUIPMENT_SLOT_AVAILABLE, and gating on the full
+	// CanEquipItem would kill that swap. The packet bag is the API layer
+	// (0 or 255 for the main bag); the unique-item IsEquipped arm reads
+	// the 255 form.
+	if srcItem, ok := s.loadCanStoreSrcItem(ctx, s.playerGUID, uint64(itemGUID)); ok {
+		if res, _ := s.canTakeMoreSimilarItemsForItem(ctx, s.playerGUID, srcItem); res != equipErrOk {
+			s.sendEquipError(res, uint64(itemGUID))
+			return true
+		}
+		if res := s.canUseItemForItem(ctx, s.playerGUID, srcItem, uint32(invType) != invTypeBag); res != equipErrOk {
+			s.sendEquipError(res, uint64(itemGUID))
+			return true
+		}
+		if data, err := s.loadItemQueryData(ctx, uint32(itemEntry)); err == nil {
+			apiBag := srcBag
+			if apiBag == 0 {
+				apiBag = invSlotBag0
+			}
+			if res := s.canEquipUniqueItemForItem(ctx, data, srcItem, apiBag, srcSlot, canStoreNullSlot, 1); res != equipErrOk {
+				s.sendEquipError(res, uint64(itemGUID))
+				return true
+			}
+		}
+	}
 	// Player::FindEquipSlot INVTYPE_2HWEAPON arm (Player.cpp:9756-9776):
 	// a polearm or staff 2h always forces the offhand out; any other 2h
 	// runs the standard check, which early-returns for Titan's Grip.
