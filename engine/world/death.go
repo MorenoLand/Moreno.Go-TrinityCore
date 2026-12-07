@@ -1201,7 +1201,7 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 				s.updateAchievementCriteria(criteriaTypeDeathInDungeon, 0, 1)
 			}
 		}
-		s.resetAchievementCriteriaByCondition(criteriaConditionNoDeath, 0)
+		s.resetAchievementCriteriaByCondition(criteriaConditionNoDeath, 0, false)
 	}
 	if s.server != nil {
 		// Unit::Kill battleground tail (Unit.cpp:11446-11455): bg
@@ -1496,7 +1496,7 @@ func (s *session) completeSpiritOfRedemptionDeath(ctx context.Context) {
 			s.updateAchievementCriteria(criteriaTypeDeathInDungeon, 0, 1)
 		}
 	}
-	s.resetAchievementCriteriaByCondition(criteriaConditionNoDeath, 0)
+	s.resetAchievementCriteriaByCondition(criteriaConditionNoDeath, 0, false)
 	s.clearDiminishings()
 	s.stopMirrorTimers()
 	s.sendForcedMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_ROOT))

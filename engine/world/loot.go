@@ -5218,13 +5218,17 @@ func (s *Server) resolveGroupLootRoll(rollKey lootRollKey, enforceMap bool) {
 		wonBuf.WriteU8(winningType)
 		s.sendGroupRollToEligible(roll, uint16(protocol.OpcodeSMSG_LOOT_ROLL_WON), wonBuf.Bytes())
 
-		// Reference Group.cpp:1557/1621: the roll winner is credited with the
-		// winning roll value against the minimum-roll threshold.
+		// Reference Group.cpp:1557/1621: the roll winner is credited once
+		// (ROLL_NEED_ON_LOOT / ROLL_GREED_ON_LOOT, item entry as the key).
+		// The C++ arm accumulates a fixed 1 after an item-level data
+		// check (AchievementMgr.cpp:977-990) — the roll value is only the
+		// data-check input, never the counter, so setting the counter to
+		// maxRoll would complete any such criterion on one high roll.
 		if winnerSess := s.findSessionByGUID(winnerGUID); winnerSess != nil {
 			if winningType == rollNeed {
-				winnerSess.setAchievementCriteria(criteriaTypeRollNeed, roll.ItemEntry, uint32(maxRoll))
+				winnerSess.updateAchievementCriteria(criteriaTypeRollNeed, roll.ItemEntry, 1)
 			} else {
-				winnerSess.setAchievementCriteria(criteriaTypeRollGreed, roll.ItemEntry, uint32(maxRoll))
+				winnerSess.updateAchievementCriteria(criteriaTypeRollGreed, roll.ItemEntry, 1)
 			}
 		}
 		s.deliverGroupLootItem(roll, winnerGUID, winningType)

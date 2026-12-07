@@ -425,7 +425,7 @@ func (s *session) equipItem(ctx context.Context, playerGUID uint64, pos uint16, 
 			s.sendEquippedItemTimeUpdate(ctx, int64(itemGUID))
 			s.updateAchievementCriteria(criteriaTypeEquipItem, entry, 1)
 			if s.storeItemQuality(ctx, entry) >= 5 {
-				s.updateAchievementCriteria(criteriaTypeEquipEpicItem, uint32(slot), 1)
+				s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(slot), 1, entry)
 			}
 			s.fireEquipHook(ctx, int64(itemGUID), bag, slot)
 		}
@@ -486,7 +486,7 @@ func (s *session) quickEquipItem(ctx context.Context, playerGUID uint64, pos uin
 	}
 	s.updateAchievementCriteria(criteriaTypeEquipItem, entry, 1)
 	if s.storeItemQuality(ctx, entry) >= 5 {
-		s.updateAchievementCriteria(criteriaTypeEquipEpicItem, uint32(slot), 1)
+		s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(slot), 1, entry)
 	}
 	s.fireEquipHook(ctx, int64(itemGUID), uint8(pos>>8), slot)
 }

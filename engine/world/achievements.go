@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"sort"
 	"strconv"
@@ -420,6 +421,45 @@ func typeAssetKey(criterionType, asset uint32) uint64 {
 	return uint64(criterionType)<<32 | uint64(asset)
 }
 
+// criteriaStoredByMiscValue mirrors IsAchievementCriteriaTypeStoredByMiscValue
+// (AchievementMgr.cpp:2223-2262): for these types GetAchievementCriteriaByType
+// returns only the miscValue-keyed list when miscValue is nonzero, excluding
+// the asset-0 criteria the dispatcher would otherwise union in.
+func criteriaStoredByMiscValue(criterionType uint32) bool {
+	switch criterionType {
+	case criteriaTypeKillCreature, criteriaTypeWinBG, criteriaTypeReachSkillLevel,
+		criteriaTypeCompleteAchievement, criteriaTypeQuestCount,
+		criteriaTypeCompleteQuestsInZone, criteriaTypeCompleteBattleground,
+		criteriaTypeKilledByCreature, criteriaTypeCompleteQuest,
+		criteriaTypeBeSpellTarget, criteriaTypeCastSpell, criteriaTypeBGObjective,
+		criteriaTypeHKAtArea, criteriaTypeLearnSpell, criteriaTypeOwnItem,
+		criteriaTypeLearnSkillLevel, criteriaTypeUseItem, criteriaTypeLootItem,
+		criteriaTypeExplore, criteriaTypeGainReputation, criteriaTypeEquipEpicItem,
+		criteriaTypeHKClass, criteriaTypeHKRace, criteriaTypeDoEmote,
+		criteriaTypeEquipItem, criteriaTypeUseGameObject, criteriaTypeBeSpellTarget2,
+		criteriaTypeFishInGameObject, criteriaTypeLearnSkillLineSpells,
+		criteriaTypeLootType, criteriaTypeCastSpell2, criteriaTypeLearnSkillLine:
+		return true
+	}
+	return false
+}
+
+// criteriaValueCanRegress lists the state-derived types whose live value can
+// drop, so PROGRESS_SET in C++ lowers them (AchievementMgr.cpp:894-976):
+// reputation standings and counts, skill values and levels. Highest-style
+// values (ratings, gold, points) and monotonic counts keep the never-regress
+// guard in setAchievementCriteria, matching C++ PROGRESS_HIGHEST.
+func criteriaValueCanRegress(criterionType uint32) bool {
+	switch criterionType {
+	case criteriaTypeReachLevel, criteriaTypeReachSkillLevel,
+		criteriaTypeLearnSkillLevel, criteriaTypeGainReputation,
+		criteriaTypeExaltedRep, criteriaTypeReveredRep, criteriaTypeHonoredRep,
+		criteriaTypeKnownFactions:
+		return true
+	}
+	return false
+}
+
 // loadAchievementIndex builds the criteria/achievement index from the DBC
 // stores and database once per process.
 func (s *Server) loadAchievementIndex() {
@@ -658,7 +698,14 @@ func (s *session) knownAchievement(achievementID uint32) bool {
 // (AchievementMgr.cpp:2277-2289, 2545-2587): the achievement DBC entry must
 // exist and carry ACHIEVEMENT_FLAG_REALM_FIRST_REACH or
 // ACHIEVEMENT_FLAG_REALM_FIRST_KILL, and at least one character on the realm
-// must hold a character_achievement row for it.
+// must hold a character_achievement row for it. For REALM_FIRST_KILL the
+// first completion leaves a 1-minute grace window (IsRealmCompleted returns
+// false until a minute has passed, so a second group can still complete);
+// the window is read from the earliest character_achievement date, since
+// the in-memory completion time is not kept. DELTA: a server restart inside
+// the window keeps the grace in Go, while C++ reloads the row as
+// SystemTimePoint::max() (completed immediately); and a second earner inside
+// the window does not extend it, while C++ SetRealmCompleted re-stamps it.
 func (s *session) realmAchievementCompleted(ctx context.Context, achievementID uint32) bool {
 	if s == nil || s.server == nil {
 		return false
@@ -674,11 +721,16 @@ func (s *session) realmAchievementCompleted(ctx context.Context, achievementID u
 	if cdb == nil || cdb.DB == nil {
 		return false
 	}
-	var n int64
-	if err := cdb.DB.QueryRowContext(ctx, "SELECT COUNT(1) FROM character_achievement WHERE achievement = ?", achievementID).Scan(&n); err != nil {
+	var firstDate sql.NullInt64
+	if err := cdb.DB.QueryRowContext(ctx, "SELECT MIN(date) FROM character_achievement WHERE achievement = ?", achievementID).Scan(&firstDate); err != nil || !firstDate.Valid {
 		return false
 	}
-	return n > 0
+	// IsRealmCompleted (AchievementMgr.cpp:2285-2290): a realm-first kill
+	// stays completable for one minute after the first earner.
+	if entry.Flags&achievementFlagRealmFirstKill != 0 && uint32(time.Now().Unix())-uint32(firstDate.Int64) <= 60 {
+		return false
+	}
+	return true
 }
 
 // sendAllAchievementData mirrors AchievementMgr::SendAllAchievementData:
@@ -852,14 +904,21 @@ func (s *session) meetsCriteriaRequirements(criterion achievementCriteriaEntry, 
 // C++: ScriptMgr::OnCriteriaCheck(scriptId, source, target).
 // victim is the killed creature's motion for creature-kill criteria:
 // boss-file OnCheck reads the target's AI GetData slots off it.
-func (s *session) meetsCriteriaRequirementsWithTarget(criterion achievementCriteriaEntry, miscValue1, miscValue2 uint32, target *session, victim *creatureMotion) bool {
+// meetsCriteriaRequirementsBase holds the non-data gates of
+// meetsCriteriaRequirementsWithTarget: the achievement faction and map
+// checks (AchievementMgr::CanUpdateCriteria) and the DBC
+// AdditionalRequirements (BG map, not-in-group). The special-case arms
+// (WIN_RATED_ARENA, ROLL_NEED_ON_LOOT, ROLL_GREED_ON_LOOT) skip the
+// generic achievement_criteria_data check in C++
+// (AchievementMgr.cpp:785-791) and run their own arm check instead, but
+// the base gates still apply to them.
+func (s *session) meetsCriteriaRequirementsBase(criterion achievementCriteriaEntry) bool {
 	if s.player == nil {
 		return false
 	}
 
 	achievementIndex.mu.RLock()
 	achieve, hasAchieve := achievementIndex.achieveByID[criterion.AchievementID]
-	rules := achievementIndex.criteriaData[criterion.ID]
 	achievementIndex.mu.RUnlock()
 
 	// Faction check
@@ -902,6 +961,17 @@ func (s *session) meetsCriteriaRequirementsWithTarget(criterion achievementCrite
 		}
 	}
 
+	return true
+}
+
+func (s *session) meetsCriteriaRequirementsWithTarget(criterion achievementCriteriaEntry, miscValue1, miscValue2 uint32, target *session, victim *creatureMotion) bool {
+	if !s.meetsCriteriaRequirementsBase(criterion) {
+		return false
+	}
+
+	achievementIndex.mu.RLock()
+	rules := achievementIndex.criteriaData[criterion.ID]
+	achievementIndex.mu.RUnlock()
 	// achievement_criteria_data DB rules
 	for _, rule := range rules {
 		switch rule.Type {
@@ -979,7 +1049,7 @@ func (s *session) updateAchievementCriteria(criterionType, asset uint32, quantit
 // updateAchievementCriteriaWithTarget threads the kill target to the
 // DATA_TYPE_SCRIPT gate (C++ OnCheck's Unit* target).
 func (s *session) updateAchievementCriteriaWithTarget(criterionType, asset uint32, quantity uint32, target *session) {
-	s.updateAchievementCriteriaWithTargets(criterionType, asset, quantity, target, nil)
+	s.updateAchievementCriteriaWithTargets(criterionType, asset, quantity, target, nil, 0)
 }
 
 // updateAchievementCriteriaWithCreatureTarget is the creature-kill form:
@@ -987,7 +1057,38 @@ func (s *session) updateAchievementCriteriaWithTarget(criterionType, asset uint3
 // gate so boss-file OnCheck can read the target's AI GetData slots
 // (boss_auriaya.cpp, boss_sjonnir.cpp, boss_king_dred.cpp).
 func (s *session) updateAchievementCriteriaWithCreatureTarget(criterionType, asset uint32, quantity uint32, victim *creatureMotion) {
-	s.updateAchievementCriteriaWithTargets(criterionType, asset, quantity, nil, victim)
+	s.updateAchievementCriteriaWithTargets(criterionType, asset, quantity, nil, victim, 0)
+}
+
+// updateAchievementCriteriaWithItemEntry is the EQUIP_EPIC_ITEM form:
+// Player.cpp:12420 passes (slot, itemEntry), and the S_EQUIPPED_ITEM data
+// rule reads the equipped item from miscValue2 for this type
+// (AchievementMgr.cpp:437-444), so the entry travels alongside the
+// accumulate amount instead of standing in for it.
+func (s *session) updateAchievementCriteriaWithItemEntry(criterionType, asset, quantity, itemEntry uint32) {
+	s.updateAchievementCriteriaWithTargets(criterionType, asset, quantity, nil, nil, itemEntry)
+}
+
+// cannotEarnAchievements mirrors the GM/RBAC gate at the top of
+// AchievementMgr::ResetAchievementCriteria, UpdateAchievementCriteria and
+// CompletedAchievement (AchievementMgr.cpp:515-517, 759-765, 1506-1509):
+// GameMasters with GM-mode enabled (Player::IsGameMaster = PLAYER_EXTRA_GM_ON,
+// Player.h:959 — chatGMMode is the exact Go twin) or sessions holding
+// RBAC_PERM_CANNOT_EARN_ACHIEVEMENTS (8). The RBAC half is checked against
+// the live grant set only; without an auth DB it is skipped rather than
+// guessed from the security level.
+func (s *session) cannotEarnAchievements() bool {
+	if chatGMMode(s) {
+		return true
+	}
+	if s.server != nil && s.server.AuthStore != nil && s.server.AuthStore.DB != nil {
+		if granted, err := loadGrantedPermissions(context.Background(), s.server.AuthStore.DB, s.accountID, s.server.RealmID, s.security); err == nil {
+			if _, ok := granted[permissionCannotEarnAchievements]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // achievementCriteriaDisabled mirrors DisableMgr::IsDisabledFor(
@@ -1001,8 +1102,20 @@ func (s *session) achievementCriteriaDisabled(ctx context.Context, criteriaID ui
 	return s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM disables WHERE sourceType = 4 AND entry = ?", criteriaID).Scan(&one) == nil
 }
 
-func (s *session) updateAchievementCriteriaWithTargets(criterionType, asset uint32, quantity uint32, target *session, victim *creatureMotion) {
+func (s *session) updateAchievementCriteriaWithTargets(criterionType, asset uint32, quantity uint32, target *session, victim *creatureMotion, itemEntry uint32) {
 	if s.player == nil || s.server == nil {
+		return
+	}
+	// AchievementMgr::UpdateAchievementCriteria entry gate
+	// (AchievementMgr.cpp:759-765): GameMasters with GM-mode enabled accrue
+	// no criteria progress. The RBAC half of the C++ gate is not consulted
+	// on this hot path — loadGrantedPermissions costs three auth-DB queries
+	// per call and the dispatcher runs on every damage/kill/loot event;
+	// the full gate (cannotEarnAchievements) applies on the cold paths
+	// (reset, complete). A session holding RBAC_PERM_CANNOT_EARN_ACHIEVEMENTS
+	// without GM-mode on still accrues here; carried, needs a session-cached
+	// permission set.
+	if chatGMMode(s) {
 		return
 	}
 	if s.earnedAchievements == nil {
@@ -1017,7 +1130,10 @@ func (s *session) updateAchievementCriteriaWithTargets(criterionType, asset uint
 	if list, ok := achievementIndex.byTypeAsset[typeAssetKey(criterionType, asset)]; ok {
 		matched = append(matched, list...)
 	}
-	if asset != 0 {
+	// GetAchievementCriteriaByType (AchievementMgr.cpp:2265-2274): for
+	// misc-stored types a nonzero miscValue returns ONLY the misc-keyed
+	// list — the asset-0 criteria are not unioned in.
+	if asset != 0 && !criteriaStoredByMiscValue(criterionType) {
 		if list0, ok := achievementIndex.byTypeAsset[typeAssetKey(criterionType, 0)]; ok {
 			matched = append(matched, list0...)
 		}
@@ -1042,7 +1158,7 @@ func (s *session) updateAchievementCriteriaWithTargets(criterionType, asset uint
 		if s.achievementCriteriaDisabled(context.Background(), criterion.ID) {
 			continue
 		}
-		s.applyCriteriaProgressWithTargets(criterion, quantity, asset, target, victim)
+		s.applyCriteriaProgressWithTargets(criterion, quantity, asset, target, victim, itemEntry)
 	}
 }
 
@@ -1055,19 +1171,25 @@ func (s *session) updateAchievementCriteriaWithTargets(criterionType, asset uint
 // only when Quantity is nonzero; ON_LOGIN as soon as progress exists.
 // Statistic-only types (deaths, money, auction, highest-value and the
 // unimplemented raid/arena/rank types) fall through to false, exactly as
-// the C++ default arm does. EARN_ACHIEVEMENT_POINTS keeps the DBC quantity
-// when present and falls back to the C++ 9000 literal when it is 0.
+// the C++ default arm does. EARN_ACHIEVEMENT_POINTS uses the C++ fixed
+// 9000 literal, not the DBC quantity (IsCompletedCriteria has no Quantity
+// arm for the type). Counter-flag achievements never complete.
 // Realm-first achievements return false while another character already
 // holds the realm completion (IsCompletedCriteria's realm arm), so a
 // second earner keeps accumulating but never completes.
 func (s *session) criterionCompleted(criterion achievementCriteriaEntry, counter uint32) bool {
-	// Realm-first arm first, matching IsCompletedCriteria's order: a
-	// realm-first achievement already held on the realm is never
-	// completed again, whatever the counter says.
+	// Counter arm (AchievementMgr.cpp:1155-1157), checked before the
+	// realm-first arm as in C++: a counter achievement's criteria can
+	// never complete, whatever the counter says.
+	achievementIndex.mu.RLock()
+	entry, hasEntry := achievementIndex.achieveByID[criterion.AchievementID]
+	achievementIndex.mu.RUnlock()
+	if hasEntry && entry.Flags&achievementFlagCounter != 0 {
+		return false
+	}
+	// Realm-first arm: a realm-first achievement already held on the realm
+	// is never completed again, whatever the counter says.
 	if s != nil && s.player != nil {
-		achievementIndex.mu.RLock()
-		entry, hasEntry := achievementIndex.achieveByID[criterion.AchievementID]
-		achievementIndex.mu.RUnlock()
 		if hasEntry && entry.Flags&(achievementFlagRealmFirstReach|achievementFlagRealmFirstKill) != 0 &&
 			s.realmAchievementCompleted(context.Background(), criterion.AchievementID) {
 			return false
@@ -1113,9 +1235,6 @@ func (s *session) criterionCompleted(criterion achievementCriteriaEntry, counter
 	case criteriaTypeOnLogin:
 		return true
 	case criteriaTypeEarnAchievementPoints:
-		if criterion.Quantity > 0 {
-			return counter >= criterion.Quantity
-		}
 		return counter >= 9000
 	default:
 		return false
@@ -1133,17 +1252,58 @@ func (s *session) applyCriteriaProgress(criterion achievementCriteriaEntry, quan
 // applyCriteriaProgressWithTarget threads the kill target to the
 // DATA_TYPE_SCRIPT gate (C++ OnCheck's Unit* target).
 func (s *session) applyCriteriaProgressWithTarget(criterion achievementCriteriaEntry, quantity, asset uint32, target *session) {
-	s.applyCriteriaProgressWithTargets(criterion, quantity, asset, target, nil)
+	s.applyCriteriaProgressWithTargets(criterion, quantity, asset, target, nil, 0)
 }
 
 // applyCriteriaProgressWithTargets threads both the kill target and the
-// killed creature's motion to the DATA_TYPE_SCRIPT gate.
-func (s *session) applyCriteriaProgressWithTargets(criterion achievementCriteriaEntry, quantity, asset uint32, target *session, victim *creatureMotion) {
+// killed creature's motion to the DATA_TYPE_SCRIPT gate. itemEntry carries
+// the equipped item for EQUIP_EPIC_ITEM (Player.cpp:12420 passes the entry
+// as miscValue2); 0 for every other type.
+func (s *session) applyCriteriaProgressWithTargets(criterion achievementCriteriaEntry, quantity, asset uint32, target *session, victim *creatureMotion, itemEntry uint32) {
 	if _, done := s.earnedAchievements[criterion.AchievementID]; done {
 		return
 	}
-	if !s.meetsCriteriaRequirementsWithTarget(criterion, quantity, asset, target, victim) {
-		return
+	// AchievementCriteriaDataSet::Meets takes (miscValue1, miscValue2) from
+	// the UpdateAchievementCriteria call (AchievementMgr.cpp:785-793):
+	// the key in miscValue1, the count in miscValue2 — except the
+	// amount-in-miscValue1 arms (damage, healing, money), where Go passes
+	// the amount as quantity with asset 0. Reconstruct the pair from
+	// whichever slot Go filled.
+	miscValue1, miscValue2 := asset, quantity
+	if asset == 0 {
+		miscValue1, miscValue2 = quantity, 0
+	}
+	switch criterion.Type {
+	case criteriaTypeWinRatedArena:
+		// C++ exempts WIN_RATED_ARENA from the generic data check
+		// (AchievementMgr.cpp:785-791); the NO_LOSE data gate lives in
+		// the arm itself (carried: needs the personal rating threaded
+		// through creditArenaParticipants). Base gates still apply.
+		if !s.meetsCriteriaRequirementsBase(criterion) {
+			return
+		}
+	case criteriaTypeRollNeed, criteriaTypeRollGreed:
+		// C++ arm checks the data set against the rolled item's LEVEL
+		// (AchievementMgr.cpp:977-990), not the entry, and skips when
+		// the template is missing.
+		itemLevel, ok := s.achievementRollItemLevel(asset)
+		if !ok {
+			return
+		}
+		if !s.meetsCriteriaRequirementsWithTarget(criterion, itemLevel, quantity, target, victim) {
+			return
+		}
+	case criteriaTypeEquipEpicItem:
+		// Player.cpp:12420 passes (slot, itemEntry): the S_EQUIPPED_ITEM
+		// rule reads the equipped item from miscValue2 for this type
+		// (AchievementMgr.cpp:437-444).
+		if !s.meetsCriteriaRequirementsWithTarget(criterion, miscValue1, itemEntry, target, victim) {
+			return
+		}
+	default:
+		if !s.meetsCriteriaRequirementsWithTarget(criterion, miscValue1, miscValue2, target, victim) {
+			return
+		}
 	}
 	// SetCriteriaProgress (AchievementMgr.cpp:1355-1360): a timed criterion
 	// with no armed timer takes no progress at all ("Don't allow to cheat").
@@ -1159,10 +1319,41 @@ func (s *session) applyCriteriaProgressWithTargets(criterion achievementCriteria
 	}
 	progress := s.criteriaProgress[criterion.ID]
 	if progress == nil {
+		// SetCriteriaProgress (AchievementMgr.cpp:1363-1367): no record
+		// for a 0 counter unless the criterion is timed.
+		if quantity == 0 && criterion.StartTimer == 0 {
+			return
+		}
 		progress = &criteriaProgressState{CriteriaID: criterion.ID}
 		s.criteriaProgress[criterion.ID] = progress
 	}
-	progress.Counter += quantity
+	switch criterion.Type {
+	case criteriaTypeFallWithoutDying:
+		// C++ arm is PROGRESS_SET to the fall height
+		// (AchievementMgr.cpp:943-946), not an accumulate: small falls
+		// must not sum past the threshold.
+		if progress.Counter == quantity && criterion.StartTimer == 0 {
+			return
+		}
+		progress.Counter = quantity
+	case criteriaTypeRollNeed, criteriaTypeRollGreed:
+		// C++ arm accumulates a fixed 1 (AchievementMgr.cpp:989-990);
+		// the roll value is only the data-check input, never the amount.
+		progress.Counter += 1
+	case criteriaTypeEquipEpicItem:
+		// C++ arm is PROGRESS_SET to 1 (AchievementMgr.cpp:868-875).
+		if progress.Counter == 1 && criterion.StartTimer == 0 {
+			return
+		}
+		progress.Counter = 1
+	default:
+		// SetCriteriaProgress (AchievementMgr.cpp:1395-1397): an accumulate
+		// of 0 leaves the counter unchanged and sends no update.
+		if quantity == 0 {
+			return
+		}
+		progress.Counter += quantity
+	}
 	progress.Date = uint32(time.Now().Unix())
 	s.sendCriteriaUpdate(progress)
 	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
@@ -1172,8 +1363,28 @@ func (s *session) applyCriteriaProgressWithTargets(criterion achievementCriteria
 	}
 	if s.criterionCompleted(criterion, progress.Counter) {
 		s.stopTimedAchievement(criterion.ID)
-		s.checkAchievementComplete(criterion.AchievementID)
 	}
+	// C++ re-tests the achievement, its SUMM total and its referencing
+	// achievements after EVERY criteria update (AchievementMgr.cpp:1137-1149),
+	// not only when the updated criterion itself completed: a SUMM total
+	// can cross its threshold on a non-completing advance.
+	s.checkAchievementComplete(criterion.AchievementID)
+}
+
+// achievementRollItemLevel mirrors the Group.cpp:1557/1621 arm's
+// GetItemTemplate lookup (AchievementMgr.cpp:977-990): the
+// ROLL_NEED_ON_LOOT / ROLL_GREED_ON_LOOT data check runs against the
+// rolled item's level. Missing template (or no world DB) means no credit,
+// exactly as C++ skips the criterion when the template is missing.
+func (s *session) achievementRollItemLevel(itemEntry uint32) (uint32, bool) {
+	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return 0, false
+	}
+	var level int64
+	if err := s.server.WorldStore.DB.QueryRowContext(context.Background(), "SELECT COALESCE(ItemLevel, 0) FROM item_template WHERE entry = ? LIMIT 1", itemEntry).Scan(&level); err != nil {
+		return 0, false
+	}
+	return uint32(level), true
 }
 
 // creditKillingBlowCriteria mirrors the per-kill GET_KILLING_BLOWS leg of
@@ -1260,8 +1471,13 @@ func (s *session) setAchievementCriteria(criterionType, asset, value uint32) {
 			progress = &criteriaProgressState{CriteriaID: criterion.ID}
 			s.criteriaProgress[criterion.ID] = progress
 		}
-		if progress.Counter >= value {
-			continue // absolute values never regress
+		if progress.Counter == value {
+			continue
+		}
+		// C++ PROGRESS_SET (AchievementMgr.cpp:1380-1383) can lower the
+		// counter; only highest-style values never regress.
+		if progress.Counter > value && !criteriaValueCanRegress(criterionType) {
+			continue
 		}
 		progress.Counter = value
 		progress.Date = uint32(time.Now().Unix())
@@ -1271,9 +1487,10 @@ func (s *session) setAchievementCriteria(criterionType, asset, value uint32) {
 				"REPLACE INTO character_achievement_progress (guid, criteria, counter, date) VALUES (?, ?, ?, ?)",
 				s.playerGUID, criterion.ID, progress.Counter, progress.Date)
 		}
-		if s.criterionCompleted(criterion, progress.Counter) {
-			s.checkAchievementComplete(criterion.AchievementID)
-		}
+		// As in applyCriteriaProgressWithTargets: C++ re-tests the
+		// achievement, its SUMM total and its referencing achievements
+		// after every criteria update (AchievementMgr.cpp:1137-1149).
+		s.checkAchievementComplete(criterion.AchievementID)
 	}
 }
 
@@ -1327,6 +1544,12 @@ func (s *session) startTimedAchievement(timedType, entry uint32) {
 			continue
 		}
 		if criterion.StartTimer == 0 {
+			continue
+		}
+		// IsCompletedCriteria (AchievementMgr.cpp:1467-1468): a timed leg
+		// whose own counter already meets its Quantity is not re-armed,
+		// even when the parent achievement is still unearned.
+		if progress, ok := s.criteriaProgress[criterion.ID]; ok && s.criterionCompleted(criterion, progress.Counter) {
 			continue
 		}
 		progress := &criteriaProgressState{CriteriaID: criterion.ID, Date: uint32(time.Now().Unix())}
@@ -1417,9 +1640,19 @@ func (s *session) stopTimedAchievements() {
 
 // resetAchievementCriteriaByCondition resets progress for unearned achievements
 // whose criteria match the condition (e.g. no-death on death, no-lose on arena loss),
-// mirroring AchievementMgr::ResetAchievementCriteria.
-func (s *session) resetAchievementCriteriaByCondition(condition, value uint32) {
+// mirroring AchievementMgr::ResetAchievementCriteria (AchievementMgr.cpp:510-534).
+// evenIfComplete is the C++ evenIfCriteriaComplete flag: battleground map
+// changes (Battleground.cpp:923,1025) and the algalon NO_SPELL_HIT arm pass
+// true, resetting already-completed criteria; deaths and arena losses pass
+// false.
+func (s *session) resetAchievementCriteriaByCondition(condition, value uint32, evenIfComplete bool) {
 	if s.player == nil || s.server == nil {
+		return
+	}
+	// AchievementMgr::ResetAchievementCriteria (AchievementMgr.cpp:515-517):
+	// disabled for GameMasters with GM-mode enabled or for players that
+	// don't have the related RBAC permission.
+	if s.cannotEarnAchievements() {
 		return
 	}
 	s.server.loadAchievementIndex()
@@ -1429,17 +1662,20 @@ func (s *session) resetAchievementCriteriaByCondition(condition, value uint32) {
 	achievementIndex.mu.RUnlock()
 
 	for _, criterion := range criterias {
-		if value != 0 {
-			if (criterion.ReqType1 == condition && criterion.ReqAsset1 != value) ||
-				(criterion.ReqType2 == condition && criterion.ReqAsset2 != value) {
-				continue
-			}
+		// GetAchievementCriteriaByCondition (AchievementMgr.h:335-339) is
+		// an exact (condition, value) lookup over the requirement slots:
+		// the criterion is reset only when some slot carries exactly
+		// this pair — value 0 matches asset-0 rows only, and a second
+		// slot with a different asset does not veto a matching first slot.
+		if !((criterion.ReqType1 == condition && criterion.ReqAsset1 == value) ||
+			(criterion.ReqType2 == condition && criterion.ReqAsset2 == value)) {
+			continue
 		}
 		if _, done := s.earnedAchievements[criterion.AchievementID]; done {
 			continue
 		}
 		if progress, ok := s.criteriaProgress[criterion.ID]; ok {
-			if s.criterionCompleted(criterion, progress.Counter) {
+			if s.criterionCompleted(criterion, progress.Counter) && !evenIfComplete {
 				continue
 			}
 			s.removeCriteriaProgress(criterion.ID)
@@ -1532,21 +1768,10 @@ func (s *session) checkSingleAchievementComplete(achievementID uint32) {
 // and nearby players, persisted to character_achievement.
 func (s *session) completeAchievement(achievementID uint32) {
 	// AchievementMgr::CompletedAchievement (AchievementMgr.cpp:1506-1509):
-	// disabled for GameMasters with GM-mode enabled
-	// (Player::IsGameMaster = PLAYER_EXTRA_GM_ON, Player.h:959 — chatGMMode
-	// is the exact Go twin) or for sessions holding
-	// RBAC_PERM_CANNOT_EARN_ACHIEVEMENTS (8). The RBAC half is checked
-	// against the live grant set only; without an auth DB it is skipped
-	// rather than guessed from the security level.
-	if chatGMMode(s) {
+	// disabled for GameMasters with GM-mode enabled or for sessions holding
+	// RBAC_PERM_CANNOT_EARN_ACHIEVEMENTS (8).
+	if s.cannotEarnAchievements() {
 		return
-	}
-	if s.server != nil && s.server.AuthStore != nil && s.server.AuthStore.DB != nil {
-		if granted, err := loadGrantedPermissions(context.Background(), s.server.AuthStore.DB, s.accountID, s.server.RealmID, s.security); err == nil {
-			if _, ok := granted[permissionCannotEarnAchievements]; ok {
-				return
-			}
-		}
 	}
 	if _, done := s.earnedAchievements[achievementID]; done {
 		return
@@ -1574,8 +1799,11 @@ func (s *session) completeAchievement(achievementID uint32) {
 	if !s.playerLoading && !s.hiddenAchievement(achievementID) {
 		// SendAchievementEarned (AchievementMgr.cpp:664-720) announces the
 		// earn in chat before the SMSG_ACHIEVEMENT_EARNED packet below:
-		// guild chat, then nearby chat in say range.
-		s.sendAchievementEarnedChat(achievementID)
+		// guild chat, then nearby chat in say range — except realm-first
+		// earns, where the nearby leg is the else-if branch of the
+		// realm-first broadcast below and never fires.
+		realmFirst := hasEntry && entry.Flags&(achievementFlagRealmFirstReach|achievementFlagRealmFirstKill) != 0
+		s.sendAchievementEarnedChat(achievementID, !realmFirst)
 		_ = s.write(uint16(protocol.OpcodeSMSG_ACHIEVEMENT_EARNED), packet.Bytes(), true)
 		if s.server != nil {
 			if s.player != nil {
@@ -1588,7 +1816,7 @@ func (s *session) completeAchievement(achievementID uint32) {
 		// realm-first achievements broadcast SMSG_SERVER_FIRST_ACHIEVEMENT
 		// globally — the earner's team sees the name as a clickable chat
 		// link (linkType=1), the other team as a plain string (linkType=0).
-		if hasEntry && entry.Flags&(achievementFlagRealmFirstReach|achievementFlagRealmFirstKill) != 0 {
+		if realmFirst {
 			s.broadcastRealmFirstAchievement(achievementID)
 		}
 	}
@@ -1631,7 +1859,10 @@ func (s *session) completeAchievement(achievementID uint32) {
 // BroadcastText::GetText (the client renders the $player/$achievement
 // tokens from the sender GUID and trailing achievement id). A missing row
 // drops silently, the broadcast_text precedent in lua_player WhisperText.
-func (s *session) sendAchievementEarnedChat(achievementID uint32) {
+// nearby is false for realm-first earns: the nearby leg is the else-if
+// branch of the realm-first broadcast (AchievementMgr.cpp:684-709),
+// so realm-first earns get the global broadcast instead of nearby chat.
+func (s *session) sendAchievementEarnedChat(achievementID uint32, nearby bool) {
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.player == nil {
 		return
 	}
@@ -1656,6 +1887,9 @@ func (s *session) sendAchievementEarnedChat(achievementID uint32) {
 		for _, target := range targets {
 			_ = target.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), payload, true)
 		}
+	}
+	if !nearby {
+		return
 	}
 	// Nearby leg (AchievementMgr.cpp:701-709): the earner plus players in
 	// say range, mirroring the SMSG_ACHIEVEMENT_EARNED self-write +
@@ -2316,7 +2550,7 @@ func (s *Server) creditArenaParticipants(arena *arenaBattlegroundState, winners 
 			sess.updateAchievementCriteria(criteriaTypeWinArena, mapID, 1)
 			sess.updateAchievementCriteria(criteriaTypeWinRatedArena, 0, 1)
 		} else {
-			sess.resetAchievementCriteriaByCondition(criteriaConditionNoLose, 0)
+			sess.resetAchievementCriteriaByCondition(criteriaConditionNoLose, 0, false)
 		}
 	}
 }

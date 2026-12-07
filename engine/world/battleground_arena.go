@@ -1369,7 +1369,7 @@ func (s *Server) removeArenaPlayerAtLeave(ctx context.Context, arena *arenaBattl
 		// (Battleground.cpp:918-921), whose arena-faction byte
 		// is 1 (Player.cpp:22458-22461).
 		sess.player.ArenaFaction = 1
-		sess.resetAchievementCriteriaByCondition(criteriaConditionBGMap, arena.MapID)
+		sess.resetAchievementCriteriaByCondition(criteriaConditionBGMap, arena.MapID, true)
 		// The team flag and preparation auras addPlayerToArena applies
 		// are stripped on the funnel path (handleArenaPlayerLeave); the
 		// timer sweep left them on through the entry-point teleport.

@@ -95,14 +95,22 @@ func (s *session) learnTalent(ctx context.Context, talentID, requestedRank uint3
 	if s.player.Talents == nil {
 		s.player.Talents = make(map[uint32]uint8)
 	}
-	curRank, has := s.player.Talents[talentID]
-	if has && curRank >= uint8(requestedRank) {
+	// C++ derives the current rank from the live spell set, not the stored
+	// Talents map (Player.cpp:25479-25487): scan SpellRank high to low for
+	// a known rank spell. A rank spell learned or removed outside
+	// learnTalent (e.g. .learn/.unlearn, a load inconsistency) must be
+	// seen here, exactly as C++ HasSpell sees it.
+	var curMaxRank uint32 // 1-based count of the highest known rank, 0 = none
+	for rank := maxTalentRank; rank > 0; rank-- {
+		if spell := tEntry.SpellRank[rank-1]; spell != 0 && playerHasSpell(s.player, spell) {
+			curMaxRank = rank
+			break
+		}
+	}
+	if curMaxRank >= requestedRank+1 {
 		return false
 	}
-	neededPoints := requestedRank + 1
-	if has {
-		neededPoints = requestedRank - uint32(curRank)
-	}
+	neededPoints := requestedRank + 1 - curMaxRank
 	if s.freeTalentPoints() < neededPoints {
 		return false
 	}
@@ -145,8 +153,8 @@ func (s *session) learnTalent(ctx context.Context, talentID, requestedRank uint3
 	}
 
 	var oldSpellID uint32
-	if has && uint32(curRank) < uint32(len(tEntry.SpellRank)) {
-		oldSpellID = tEntry.SpellRank[curRank]
+	if curMaxRank > 0 && curMaxRank-1 < uint32(len(tEntry.SpellRank)) {
+		oldSpellID = tEntry.SpellRank[curMaxRank-1]
 	}
 
 	var spellID uint32

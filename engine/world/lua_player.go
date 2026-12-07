@@ -3371,7 +3371,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.sendPlayerUpdate()
 		s.updateAchievementCriteria(criteriaTypeEquipItem, entry, 1)
 		if data.Quality >= 5 {
-			s.updateAchievementCriteria(criteriaTypeEquipEpicItem, uint32(slot), 1)
+			s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(slot), 1, entry)
 		}
 		s.fireEquipHook(ctx, int64(itemGUID), 255, slot)
 		s.sendEquippedItemTimeUpdate(ctx, int64(itemGUID))
@@ -7178,17 +7178,13 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// ResetAchievementCriteria is Player::ResetAchievementCriteria
 	// (AchievementMgr.cpp:510-533) on the player surface: resets the
-	// progress of every criteria of the given condition whose asset
-	// matches assetID (0 = all). DELTA: C++ takes evenIfCriteriaComplete
-	// (default false) and the algalon supermassive-fail arm passes true,
-	// resetting already-completed criteria; Go's
-	// resetAchievementCriteriaByCondition has no such parameter and
-	// always behaves as false (skips already-completed criteria and
-	// already-earned achievements), so a completed-but-unearned criteria
-	// is not reset. Backs the algalon supermassive-fail arm
-	// (boss_algalon_the_observer.cpp:1230-1234: condition
-	// ACHIEVEMENT_CRITERIA_CONDITION_NO_SPELL_HIT 9, asset = the spell
-	// id), carried on the caster-side SpellHitTarget leg (event 15).
+	// progress of every criteria whose requirement slot carries exactly
+	// (condition, assetID). The optional third argument is C++
+	// evenIfCriteriaComplete (default false); the algalon supermassive-fail
+	// arm passes true, resetting already-completed criteria. Backs the
+	// algalon supermassive-fail arm (boss_algalon_the_observer.cpp:1230-1234:
+	// condition ACHIEVEMENT_CRITERIA_CONDITION_NO_SPELL_HIT 9, asset = the
+	// spell id), carried on the caster-side SpellHitTarget leg (event 15).
 	methods["ResetAchievementCriteria"] = func(_ context.Context, args []any) ([]any, error) {
 		condition, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -7198,7 +7194,13 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		s.resetAchievementCriteriaByCondition(condition, assetID)
+		evenIfComplete := false
+		if len(args) > 2 && args[2] != nil {
+			if v, err := luaUint32Arg(args, 2); err == nil && v != 0 {
+				evenIfComplete = true
+			}
+		}
+		s.resetAchievementCriteriaByCondition(condition, assetID, evenIfComplete)
 		return nil, nil
 	}
 	methods["GetReputation"] = func(_ context.Context, args []any) ([]any, error) {

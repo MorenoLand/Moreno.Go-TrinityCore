@@ -1798,7 +1798,7 @@ func (s *session) handleBattlefieldPort(ctx context.Context, payload []byte) boo
 				// Battleground.cpp:918-921: reset BG-map achievement criteria
 				// for the OLD map, which the slot still carries.
 				if old.mapID != 0 {
-					s.resetAchievementCriteriaByCondition(criteriaConditionBGMap, old.mapID)
+					s.resetAchievementCriteriaByCondition(criteriaConditionBGMap, old.mapID, true)
 				}
 				s.bgQueues[old.index].Active = false
 				s.bgQueues[old.index].Status = BGStatusNone
@@ -3582,7 +3582,7 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 		// permanent report block into their next match.
 		s.clearAFKLeaveState()
 	}
-	s.resetAchievementCriteriaByCondition(criteriaConditionBGMap, s.player.Map)
+	s.resetAchievementCriteriaByCondition(criteriaConditionBGMap, s.player.Map, true)
 	// The teleportToEntryPoint=false arm: Player::TeleportTo (Player.cpp:1814)
 	// calls LeaveBattleground(false) on a far teleport away from the BG, so
 	// the player lands at the far destination instead of being bounced to

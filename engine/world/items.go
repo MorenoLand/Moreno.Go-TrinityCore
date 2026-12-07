@@ -1021,7 +1021,7 @@ func (s *session) handleAutoEquipItem(ctx context.Context, payload []byte) bool 
 			if rows.Next() {
 				var quality int64
 				if rows.Scan(&quality) == nil && quality >= 5 { // epic or better
-					s.updateAchievementCriteria(criteriaTypeEquipEpicItem, uint32(destSlot), 1)
+					s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(destSlot), 1, uint32(itemEntry))
 				}
 			}
 			rows.Close()
@@ -5851,7 +5851,7 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 			s.sendEquippedItemTimeUpdate(ctx, placedGUID)
 			s.updateAchievementCriteria(criteriaTypeEquipItem, uint32(srcEntry), 1)
 			if s.storeItemQuality(ctx, uint32(srcEntry)) >= 5 {
-				s.updateAchievementCriteria(criteriaTypeEquipEpicItem, uint32(dstSlot), 1)
+				s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(dstSlot), 1, uint32(srcEntry))
 			}
 			s.fireEquipHook(ctx, placedGUID, 0, dstSlot)
 			s.applyItemDependentAuras(ctx)
