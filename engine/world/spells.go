@@ -15040,8 +15040,14 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 	// SendSpellGo writes as RuneData.Start.
 	var runeMaskBefore uint8
 	if takePower && spell.PowerType == 5 {
-		runeMaskBefore = s.takeRunePower(ctx, spell, didHit, time.Now().UnixMilli())
+		var removeAuras []uint32
+		runeMaskBefore, removeAuras = s.takeRunePower(ctx, spell, didHit, time.Now().UnixMilli())
 		s.sendRuneCooldownUpdate()
+		// Player::RestoreBaseRune whole-aura removals (Player.cpp:24934-24949):
+		// passive convert auras that converted no other slot leave with the spend.
+		for _, auraSpellID := range removeAuras {
+			s.removeAura(auraSpellID)
+		}
 	}
 	if takePower && pType < 7 && pType != 5 && cost > 0 {
 		// Spell::TakePower (Spell.cpp:4807-4810): a miss on the explicit
@@ -44088,7 +44094,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 					s.bloodTapRuneIndexSet = false
 				}
 			} else {
-				targetSess.applyConvertRuneAura(eff, amount)
+				targetSess.applyConvertRuneAura(spell.ID, effIndex, eff, amount)
 			}
 		}
 		if eff.Aura == spellAuraFakeInebriation {

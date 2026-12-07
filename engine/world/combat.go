@@ -5497,6 +5497,7 @@ func markPlayerOutOfCombat(ctx context.Context, sess *session) {
 	if sess.player.Class == classDeathKnight && sess.runes != nil {
 		for i := range sess.runes.graceStartMs {
 			sess.runes.graceStartMs[i] = -1
+			sess.runes.lastGraceMs[i] = 0
 		}
 	}
 }

@@ -41,13 +41,35 @@ const (
 // -1 means no window (C++ 0xFFFFFFFF: init and exit-combat states). While a
 // rune sits ready, grace banks up to 2500ms, and an in-combat spend shaves
 // the banked grace off the new cooldown.
+// lastGraceMs is m_lastRuneGraceTimers (Player.cpp:24865): the grace shaved
+// off the last in-combat spend; its reader is the death-rune proc
+// (spell_dk.cpp:1096), which converts only a rune spent with exactly that
+// shave. convertAuras is RuneInfo::ConvertAuras (Player.h:281): the set of
+// converting aura effects per slot, keyed by (spellID, effectIndex) — the
+// finest identity Go's one-aura-per-spellID model (server.go:712) supports
+// for C++'s AuraEffect const* pointers.
 type dkRuneState struct {
 	base          [maxRunes]uint8
 	current       [maxRunes]uint8
 	cooldownEndMs [maxRunes]int64
 	graceStartMs  [maxRunes]int64
+	lastGraceMs   [maxRunes]int64
 	lastUsed      uint8
+	convertAuras  [maxRunes]map[runeConvertSource]struct{}
 }
+
+// runeConvertSource identifies one converting aura effect: the Go analogue
+// of an AuraEffect const* stored in RuneInfo::ConvertAuras.
+type runeConvertSource struct {
+	spellID uint32
+	effect  int
+}
+
+// runeConvertSentinel is the InitRunes nullptr twin (Player.cpp:25013):
+// every slot's set starts holding it, so it reads non-empty until the first
+// hit-spend purges it (RestoreBaseRune, Player.cpp:24904-24922). A real
+// source never has spellID 0.
+var runeConvertSentinel = runeConvertSource{}
 
 // dkLoginCurrentRuneTypes resolves the Death Knight's CURRENT rune layout at login:
 // {blood, blood, unholy, unholy, frost, frost} adjusted by learned
@@ -95,6 +117,7 @@ func (s *session) initRunes() {
 	rs := &dkRuneState{base: base, current: current}
 	for i := range rs.graceStartMs {
 		rs.graceStartMs[i] = -1
+		rs.convertAuras[i] = map[runeConvertSource]struct{}{runeConvertSentinel: {}}
 	}
 	s.runes = rs
 }
@@ -244,29 +267,30 @@ func (s *session) checkRuneCost(spell wotlk.Spell, nowMs int64) bool {
 // m_runesState = player->GetRunesState() capture at Spell.cpp:4966 (0 when
 // the spend is skipped, since C++ captures the state only past the same
 // early returns); Spell::SendSpellGo writes it as RuneData.Start.
-func (s *session) takeRunePower(ctx context.Context, spell wotlk.Spell, didHit bool, nowMs int64) uint8 {
+func (s *session) takeRunePower(ctx context.Context, spell wotlk.Spell, didHit bool, nowMs int64) (uint8, []uint32) {
 	if s.player == nil || s.player.Class != classDeathKnight {
-		return 0
+		return 0, nil
 	}
 	if s.server == nil || s.server.Data == nil {
-		return 0
+		return 0, nil
 	}
 	runeCostData, found, err := s.server.Data.SpellRuneCost(spell.RuneCostID)
 	if err != nil || !found {
-		return 0
+		return 0, nil
 	}
 	noRuneCost := runeCostData.RuneCost[0] == 0 && runeCostData.RuneCost[1] == 0 && runeCostData.RuneCost[2] == 0
 	if noRuneCost && runeCostData.RunicPower == 0 {
-		return 0
+		return 0, nil
 	}
 	if s.runes == nil {
 		s.initRunes()
 	}
 	rs := s.runes
 	if rs == nil {
-		return 0
+		return 0, nil
 	}
 	maskBefore := s.runeReadyMask(nowMs)
+	var removeAuras []uint32
 	setRuneCooldown := func(i int) {
 		cd := s.runeBaseCooldownMsForSlot(i)
 		if !didHit {
@@ -277,10 +301,13 @@ func (s *session) takeRunePower(ctx context.Context, spell wotlk.Spell, didHit b
 		// while the rune sat ready — off the new cooldown, and the grace
 		// window restarts when the rune becomes ready again. Out-of-combat
 		// spends leave the window untouched (C++ arms it only inside
-		// casted && IsInCombat); the m_lastRuneGraceTimers write has no
-		// reader in the C++ tree, so Go keeps no twin.
+		// casted && IsInCombat). SetLastRuneGraceTimer stores the shave
+		// uncapped by the cooldown (lessCd, min(2500, grace)); its reader
+		// is the death-rune proc check (spell_dk.cpp:1096), unported.
 		if s.player.UnitFlags&unitFlagInCombat != 0 {
-			if grace := rs.runeGraceMs(i, nowMs); grace > 0 && cd > 0 {
+			if rs.graceStartMs[i] >= 0 && cd > 0 {
+				grace := rs.runeGraceMs(i, nowMs)
+				rs.lastGraceMs[i] = grace
 				if grace > cd {
 					grace = cd
 				}
@@ -317,7 +344,7 @@ func (s *session) takeRunePower(ctx context.Context, spell wotlk.Spell, didHit b
 				runeCost[base]--
 				runeCost[cur]--
 				if didHit {
-					rs.current[i] = base // RestoreBaseRune; death type kept on a miss
+					removeAuras = append(removeAuras, s.restoreBaseRune(i)...)
 				}
 				if runeCost[runeDeath] == 0 {
 					break
@@ -334,7 +361,7 @@ func (s *session) takeRunePower(ctx context.Context, spell wotlk.Spell, didHit b
 				rs.lastUsed = cur
 				runeCost[cur]--
 				if didHit {
-					rs.current[i] = rs.base[i] // RestoreBaseRune
+					removeAuras = append(removeAuras, s.restoreBaseRune(i)...)
 				}
 				if runeCost[runeDeath] == 0 {
 					break
@@ -347,7 +374,7 @@ func (s *session) takeRunePower(ctx context.Context, spell wotlk.Spell, didHit b
 	if didHit && runeCostData.RunicPower > 0 {
 		s.adjustSpellPower(ctx, s.playerGUID, powerRunicPower, int64(runeCostData.RunicPower))
 	}
-	return maskBefore
+	return maskBefore, removeAuras
 }
 
 // runeReadyMask mirrors Player::GetRunesState (Player.h:2117): bit i is set
@@ -381,6 +408,90 @@ func (s *session) sendRuneCooldownUpdate() {
 		buf.WriteU8(uint8(255) - uint8(remaining*255/runeBaseCooldownMs))
 	}
 	_ = s.write(uint16(protocol.OpcodeSMSG_RESYNC_RUNES), buf.Bytes(), true)
+}
+
+// setRuneConvertAura mirrors Player::SetRuneConvertAura
+// (Player.cpp:24877): record that src converts this slot.
+func (rs *dkRuneState) setRuneConvertAura(index int, src runeConvertSource) {
+	if rs == nil || index < 0 || index >= maxRunes {
+		return
+	}
+	if rs.convertAuras[index] == nil {
+		rs.convertAuras[index] = make(map[runeConvertSource]struct{})
+	}
+	rs.convertAuras[index][src] = struct{}{}
+}
+
+// removeRuneConvertAura mirrors Player::RemoveRuneConvertAura
+// (Player.cpp:24882): forget that src converts this slot.
+func (rs *dkRuneState) removeRuneConvertAura(index int, src runeConvertSource) {
+	if rs == nil || index < 0 || index >= maxRunes {
+		return
+	}
+	delete(rs.convertAuras[index], src)
+}
+
+// sendConvertRune mirrors Player::ConvertRune's packet leg
+// (Player.cpp:24952-24960): SMSG_CONVERT_RUNE, 2 bytes (index, newType).
+func (s *session) sendConvertRune(index, newType uint8) {
+	if s.player == nil || s.player.Class != classDeathKnight {
+		return
+	}
+	buf := protocol.NewBuffer(2)
+	buf.WriteU8(index)
+	buf.WriteU8(newType)
+	_ = s.write(uint16(protocol.OpcodeSMSG_CONVERT_RUNE), buf.Bytes(), true)
+}
+
+// restoreBaseRune mirrors Player::RestoreBaseRune (Player.cpp:24904-24950).
+// It purges the spent slot's convert-aura set (the nil sentinel, and passive
+// auras — passive SPELL_AURA_CONVERT_RUNE ones go to the removal list),
+// keeps the rune converted while a non-passive converter remains, else
+// reverts it to its base type. Whole-aura removal is deferred to the caller
+// (returned spellIDs): the removal leg re-enters the convert-aura machinery
+// and must run outside the spend loops.
+func (s *session) restoreBaseRune(index int) []uint32 {
+	if s == nil || s.runes == nil || index < 0 || index >= maxRunes {
+		return nil
+	}
+	rs := s.runes
+	var removeList []runeConvertSource
+	for src := range rs.convertAuras[index] {
+		if src == runeConvertSentinel {
+			delete(rs.convertAuras[index], src)
+			continue
+		}
+		if s.server == nil || s.server.Data == nil {
+			continue
+		}
+		spell, found, err := s.server.Data.Spell(src.spellID)
+		if err != nil || !found || spell.Attributes&spellAttributePassive == 0 {
+			continue
+		}
+		delete(rs.convertAuras[index], src)
+		if src.effect < len(spell.Effects) && spell.Effects[src.effect].Aura == spellAuraConvertRune {
+			removeList = append(removeList, src)
+		}
+	}
+	if len(rs.convertAuras[index]) > 0 {
+		return nil
+	}
+	rs.current[index] = rs.base[index]
+	s.sendConvertRune(uint8(index), rs.base[index])
+	var removeAuras []uint32
+	for _, src := range removeList {
+		convertsOther := false
+		for i := 0; i < maxRunes; i++ {
+			if _, ok := rs.convertAuras[i][src]; ok {
+				convertsOther = true
+				break
+			}
+		}
+		if !convertsOther {
+			removeAuras = append(removeAuras, src.spellID)
+		}
+	}
+	return removeAuras
 }
 
 // handleEffectActivateRune mirrors Spell::EffectActivateRune
@@ -497,17 +608,24 @@ func (s *session) bloodTapApplyConvertRune(index uint8) {
 	if index >= maxRunes {
 		return
 	}
+	// Player::AddRuneByAuraEffect (Player.cpp:24887-24891): record the
+	// converting aura (EFFECT_1, SPELL_AURA_CONVERT_RUNE) before converting.
+	s.runes.setRuneConvertAura(int(index), runeConvertSource{spellID: spellBloodTap, effect: 1})
 	s.runes.current[index] = runeDeath
+	s.sendConvertRune(index, runeDeath)
 	s.sendRuneCooldownUpdate()
 }
 
 // applyConvertRuneAura mirrors AuraEffect::HandleAuraConvertRune's apply leg
-// (SpellAuraEffects.cpp:4847-4875): up to amount runes whose CURRENT type is
-// the effect's MiscValue and which are not on cooldown convert to MiscValueB.
-// The DK-class gate mirrors the ToPlayer/CLASS_DEATH_KNIGHT checks. C++
-// notifies each conversion with SMSG_CONVERT_RUNE, which Go has no opcode
-// for — the ResyncRunes push below carries the same current-type state.
-func (s *session) applyConvertRuneAura(eff wotlk.SpellEffect, amount uint32) {
+// (SpellAuraEffects.cpp:4847-4875) through Player::AddRuneByAuraEffect
+// (Player.cpp:24887-24891): up to amount runes whose CURRENT type is the
+// effect's MiscValue and which are not on cooldown convert to MiscValueB,
+// each recorded in the slot's convert-aura set before converting. The
+// DK-class gate mirrors the ToPlayer/CLASS_DEATH_KNIGHT checks. Each
+// conversion sends SMSG_CONVERT_RUNE (Player::ConvertRune,
+// Player.cpp:24952); the ResyncRunes push below carries the same
+// current-type state again, as before.
+func (s *session) applyConvertRuneAura(spellID uint32, effectIndex int, eff wotlk.SpellEffect, amount uint32) {
 	if s == nil || s.player == nil || s.player.Class != classDeathKnight || s.runes == nil {
 		return
 	}
@@ -516,11 +634,14 @@ func (s *session) applyConvertRuneAura(eff wotlk.SpellEffect, amount uint32) {
 	remaining := amount
 	from, to := uint8(eff.MiscValue), uint8(eff.MiscValueB)
 	changed := false
+	src := runeConvertSource{spellID: spellID, effect: effectIndex}
 	for i := 0; i < maxRunes && remaining > 0; i++ {
 		if rs.current[i] != from || rs.runeCooldownRemainingMs(i, nowMs) > 0 {
 			continue
 		}
+		rs.setRuneConvertAura(i, src)
 		rs.current[i] = to
+		s.sendConvertRune(uint8(i), to)
 		remaining--
 		changed = true
 	}
@@ -529,12 +650,13 @@ func (s *session) applyConvertRuneAura(eff wotlk.SpellEffect, amount uint32) {
 	}
 }
 
-// removeConvertRuneAura mirrors the remove leg (SpellAuraEffects.cpp:4876-4877)
-// through Player::RemoveRunesByAuraEffect (Player.cpp:24893-24901): slots the
-// aura converted revert to their base type. C++ tracks per-slot convert auras
-// and reverts only when none remain; Go keeps no such set, so a slot reverts
-// only when no other still-present 249 source converts the same source type
-// to the same target type.
+// removeConvertRuneAura mirrors Player::RemoveRunesByAuraEffect
+// (Player.cpp:24893-24901): the aura's effect is erased from every slot's
+// convert-aura set, and a slot whose set is now empty reverts to its base
+// type. The per-slot set emptiness is the revert condition — not a global
+// same-(from,to) scan — so a second converter on another slot does not
+// block this slot's revert, and a slot still holding the InitRunes sentinel
+// does not revert until its first hit-spend purges it.
 func (s *session) removeConvertRuneAura(spellID uint32) {
 	if s == nil || s.player == nil || s.player.Class != classDeathKnight || s.runes == nil || s.server == nil || s.server.Data == nil {
 		return
@@ -545,65 +667,23 @@ func (s *session) removeConvertRuneAura(spellID uint32) {
 	}
 	rs := s.runes
 	changed := false
-	for _, eff := range spell.Effects {
+	for effIndex, eff := range spell.Effects {
 		if eff.Aura != spellAuraConvertRune {
 			continue
 		}
-		from, to := uint8(eff.MiscValue), uint8(eff.MiscValueB)
+		src := runeConvertSource{spellID: spellID, effect: effIndex}
 		for i := 0; i < maxRunes; i++ {
-			if rs.current[i] != to || rs.base[i] != from {
-				continue
+			rs.removeRuneConvertAura(i, src)
+			if len(rs.convertAuras[i]) == 0 {
+				if rs.current[i] != rs.base[i] {
+					rs.current[i] = rs.base[i]
+					changed = true
+				}
+				s.sendConvertRune(uint8(i), rs.base[i])
 			}
-			if s.hasOtherConvertRuneSource(spellID, from, to) {
-				continue
-			}
-			rs.current[i] = rs.base[i]
-			changed = true
 		}
 	}
 	if changed {
 		s.sendRuneCooldownUpdate()
 	}
-}
-
-// hasOtherConvertRuneSource reports whether a 249 conversion from→to is still
-// provided by something other than the aura being removed: another active 249
-// aura, or a still-learned convert-rune passive (C++ keeps such passives in
-// the slot's ConvertAuras set; Go baked them into current[] at login, so the
-// learned-spell scan is the twin of that set).
-func (s *session) hasOtherConvertRuneSource(excludeSpellID uint32, from, to uint8) bool {
-	if s == nil || s.server == nil || s.server.Data == nil {
-		return false
-	}
-	for _, aura := range s.activeAuras {
-		if aura == nil || aura.Stopped || aura.SpellID == excludeSpellID {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for _, eff := range spell.Effects {
-			if eff.Aura == spellAuraConvertRune && uint8(eff.MiscValue) == from && uint8(eff.MiscValueB) == to {
-				return true
-			}
-		}
-	}
-	if s.player != nil {
-		for _, learned := range s.player.Spells {
-			if !learned.Active || learned.Disabled || learned.ID == excludeSpellID {
-				continue
-			}
-			spell, found, err := s.server.Data.Spell(learned.ID)
-			if err != nil || !found || spell.Attributes&spellAttributePassive == 0 {
-				continue
-			}
-			for _, eff := range spell.Effects {
-				if eff.Aura == spellAuraConvertRune && uint8(eff.MiscValue) == from && uint8(eff.MiscValueB) == to {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
