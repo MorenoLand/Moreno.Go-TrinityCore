@@ -4244,6 +4244,12 @@ func (s *session) exitVehicle(ctx context.Context) {
 			// never charmed, so there is nothing to release.
 			if seatInfo.CanControl() && primary != nil && !primary.IsPlayer {
 				s.sendClientControl(oldVehGUID, false)
+				// Unit::RemoveCharmedBy CHARM_TYPE_VEHICLE
+				// (Unit.cpp:11975-11976): leaving the vehicle also
+				// hands client control back to the charmer — the
+				// control(false) on the vehicle alone left the
+				// passenger's own control unrestored on the wire.
+				s.sendClientControl(s.playerGUID, true)
 				s.sendVehiclePetSpells(ctx, 0, 0, nil)
 			}
 			// Vehicle::RemovePassenger (Vehicle.cpp:928-930): the

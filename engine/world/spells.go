@@ -40292,6 +40292,13 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	}
 	if wasConfused && !s.hasAuraType(spellAuraConfuse) && s.player != nil {
 		s.player.UnitFlags &^= unitFlagConfused
+		// SetConfused(false) (Unit.cpp:11734-11755) restores client
+		// control only once no fear/confuse aura remains — the
+		// SetClientControl leg forces allowMove=false while either
+		// state holds (Player.cpp:24252-24253).
+		if !s.hasAuraType(spellAuraFear) {
+			s.setPlayerControlLeg(false)
+		}
 	}
 	if wasBindSight && s.server != nil {
 		// AuraEffect::HandleBindSight remove leg: the viewpoint lives on the
@@ -40312,6 +40319,11 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	}
 	if wasFleeing && !s.hasAuraType(spellAuraFear) && s.player != nil {
 		s.player.UnitFlags &^= unitFlagFleeing
+		// SetFeared(false) (Unit.cpp:11700-11730): same last-aura
+		// restore as the confuse leg above.
+		if !s.hasAuraType(spellAuraConfuse) {
+			s.setPlayerControlLeg(false)
+		}
 	}
 	if wasCharmed && !s.hasAuraType(spellAuraCharm) {
 		s.sendClientControl(s.playerGUID, true)
@@ -44108,6 +44120,15 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			} else {
 				targetSess.player.UnitFlags |= unitFlagFleeing
 			}
+			// AuraEffect::HandleModConfuse / HandleModFear
+			// (SpellAuraEffects.cpp:2803-2822) -> Unit::SetControlled ->
+			// SetConfused / SetFeared (Unit.cpp:11700-11755): a player
+			// loses client control while feared or confused — the
+			// m_playerMovingMe leg (Unit.cpp:11730, :11755) is the
+			// player itself (Player.cpp:366), so SetClientControl
+			// (Player.cpp:24256) fires on apply and on the last
+			// such aura's removal.
+			targetSess.setPlayerControlLeg(true)
 		}
 		if eff.Aura == spellAuraBindSight {
 			// AuraEffect::HandleBindSight apply leg
@@ -45254,7 +45275,14 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 					charmerSess.sendPossessPetSpells(targetGUID, spells)
 				}
 			} else {
-				s.sendClientControl(targetGUID, true)
+				// Unit::SetCharmedBy (Unit.cpp:11887-11902): the
+				// CHARM_TYPE_CHARM and CHARM_TYPE_CONVERT arms send
+				// no client-control packet — only VEHICLE and POSSESS
+				// hand the charmer control of the target, and a
+				// creature-cast possess funnels into the charm arm
+				// (HandleModPossess, SpellAuraEffects.cpp:2866-2886).
+				// A plain-charmed creature is driven through its
+				// charm bar, not direct client movement.
 				// A pet target keeps its stored bar here too
 				// (Unit.cpp:11862-11868 skips InitCharmCreateSpells
 				// for pets); only a wild creature takes the fresh

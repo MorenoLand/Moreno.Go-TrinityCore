@@ -1355,8 +1355,8 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		s.sendForcedMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_ROOT))
 	}
 	s.sendPlayerUpdate()
-	// Player::UpdateCorpseReclaimDelay (Player.cpp:24324) and
-	// Player::GetCorpseReclaimDelay (Player.cpp:24353) read the PvP-death
+	// Player::UpdateCorpseReclaimDelay (Player.cpp:24322) and
+	// Player::GetCorpseReclaimDelay (Player.cpp:24305) read the PvP-death
 	// flag rather than taking a parameter. Deferred while the spirit form
 	// holds: no corpse exists until the real death.
 	if !spiritOfRedemption {
@@ -1963,7 +1963,7 @@ func (s *session) buildPlayerRepop(ctx context.Context, loggingOut bool) {
 	if !loggingOut {
 		s.sendForcedMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_UNROOT))
 	}
-	// Player::CalculateCorpseReclaimDelay (Player.cpp:24353): at repop time
+	// Player::CalculateCorpseReclaimDelay (Player.cpp:24346): at repop time
 	// the PvP leg comes from the corpse type, not the (consumed) flag.
 	s.sendCorpseReclaimDelay(s.corpseReclaimDelaySeconds(corpseType != corpseTypePvE))
 	s.stopMirrorTimers()
@@ -2942,6 +2942,11 @@ func (s *session) resurrectPlayerWithBones(ctx context.Context, restorePercent f
 		s.player.Powers[1] = 0                                                       // rage
 		s.player.Powers[3] = uint32(float32(s.player.MaxPowers[3]) * restorePercent) // energy
 	}
+	// Player::ResurrectPlayer (Player.cpp:4719-4721) calls UpdateZone,
+	// which re-applies the zone autocasts (UpdateZoneDependentAuras,
+	// Player.cpp:24275) — a zone aura dispelled before death comes back
+	// on resurrect, without waiting for the next zone change.
+	s.applyZoneSpellAreaAutocasts(ctx, s.player.Zone)
 	// Player::ResurrectPlayer (Player.cpp:4732): death strips the item
 	// obtain-spell auras (RemoveAllAurasOnDeath), so every resurrect recasts
 	// them — otherwise they stay missing until relog. Runs before the Eluna
@@ -3114,20 +3119,25 @@ func (s *session) handleResurrectResponse(ctx context.Context, payload []byte) b
 		return true
 	}
 	data := *s.resurrection
-	// Player::ResurrectUsingRequestData (Player.cpp:24200-24214): requests
+	// Player::ResurrectUsingRequestData (Player.cpp:24200-24220): the
+	// accept path strips a raised ghoul first (RemoveGhoul,
+	// Player.cpp:24202 -> Player::RemoveGhoul, Player.cpp:4765-4768,
+	// RemoveAura(SPELL_DK_RAISE_ALLY)); a player who died while
+	// ghouled and then accepts a plain resurrect loses the aura.
+	s.removeAura(spellRaiseAlly)
+	// Player::ResurrectUsingRequestData (Player.cpp:24200-24220): requests
 	// carrying an applied aura (DK Raise Ally, spell_dk.cpp:2841) cast the
 	// aura on the dead player and return — the plain teleport/resurrect/
-	// bones legs never run. RemoveGhoul has no Go analog (no raised-ghoul
-	// pet model); the aura's risen-ally summon (spell_dk_raise_ally, 46619)
-	// stays unbridged — applyAura holds the shell until the spell-script
-	// summon model exists.
+	// bones legs never run. The aura's risen-ally summon
+	// (spell_dk_raise_ally, 46619) stays unbridged — applyAura holds
+	// the shell until the spell-script summon model exists.
 	if data.Aura != 0 {
 		s.applyAura(data.Aura)
 		s.sendRaiseAllyWhisper(ctx, data.GUID)
 		s.resurrection = nil
 		return true
 	}
-	// Player::ResurrectUsingRequestDataImpl (Player.cpp:24214-24226):
+	// Player::ResurrectUsingRequestDataImpl (Player.cpp:24222-24237):
 	// ResurrectPlayer(0.0f, false) emits no packet carrying intermediate
 	// values — SetHealth/SetPower follow inside the same call — so the
 	// stored values are applied BEFORE the helper's update, not after:

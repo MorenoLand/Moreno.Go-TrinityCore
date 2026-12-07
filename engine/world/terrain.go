@@ -274,16 +274,30 @@ func (s *session) updateAreaDependentAuras(ctx context.Context, zoneID, areaID u
 		if aura == nil {
 			continue
 		}
+		// Player::UpdateAreaDependentAuras (Player.cpp:24285-24295)
+		// iterates m_ownedAuras — auras this player cast, which may
+		// live on other targets — not the auras applied to the
+		// player. A foreign-caster aura on the player stays until
+		// its caster's own area change strips it; only auras the
+		// player cast (or with an unknown caster, kept
+		// conservatively) are swept here.
+		if aura.CasterGUID != 0 && aura.CasterGUID != s.playerGUID {
+			continue
+		}
 		spell, found, err := s.server.Data.Spell(aura.SpellID)
 		if err != nil || !found {
 			continue
 		}
 		if spell.AreaGroupID > 0 {
 			allowed, known, groupErr := s.server.Data.AreaGroupAllows(uint32(spell.AreaGroupID), zoneID, areaID)
-			if groupErr != nil || !known {
+			if groupErr != nil {
 				continue
 			}
-			if !allowed {
+			// SpellInfo::CheckLocation (SpellInfo.cpp:1508-1526):
+			// a missing AreaGroup row leaves found=false and the
+			// check fails, so the aura is removed — a lookup miss
+			// is not a pass.
+			if !known || !allowed {
 				s.removeAreaRestrictedAura(ctx, aura.SpellID)
 				changed = true
 				continue
@@ -642,7 +656,12 @@ func (s *session) applySpellAreaAutocasts(ctx context.Context, zoneID, areaID ui
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.player == nil {
 		return
 	}
-	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT DISTINCT spell FROM spell_area WHERE autocast <> 0 AND (area = 0 OR area = ? OR area = ?)", zoneID, areaID)
+	// SpellMgr::LoadSpellAreas (SpellMgr.cpp:2529-2531) indexes a
+	// spell_area row into mSpellAreaForAreaMap only when its areaId
+	// is nonzero, so area=0 rows are never returned by
+	// GetSpellAreaForAreaMapBounds (Player.cpp:24278, :24298) and
+	// never autocast from these functions.
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT DISTINCT spell FROM spell_area WHERE autocast <> 0 AND (area = ? OR area = ?)", zoneID, areaID)
 	if err != nil {
 		return
 	}
@@ -654,6 +673,37 @@ func (s *session) applySpellAreaAutocasts(ctx context.Context, zoneID, areaID ui
 		}
 		rules, hasRules := s.spellAreaRules(ctx, spellID)
 		if !hasRules || !s.spellAreaRulesFit(ctx, spellID, rules, zoneID, areaID) {
+			continue
+		}
+		if _, found, spellErr := s.server.Data.Spell(spellID); spellErr == nil && found {
+			s.castSpellDirect(ctx, spellID, s.playerGUID)
+		}
+	}
+}
+
+// applyZoneSpellAreaAutocasts is the zone half of
+// Player::UpdateZoneDependentAuras (Player.cpp:24275-24283): the
+// autocast rows keyed by the zone itself, fitted with area 0
+// (IsFitToRequirements(this, newZone, 0)). It is the leg
+// Player::ResurrectPlayer runs via UpdateZone (Player.cpp:4719-4721);
+// the area-keyed rows are not re-applied here — C++ re-applies those
+// only on an area change (UpdateArea, Player.cpp:7173).
+func (s *session) applyZoneSpellAreaAutocasts(ctx context.Context, zoneID uint32) {
+	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.player == nil {
+		return
+	}
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT DISTINCT spell FROM spell_area WHERE autocast <> 0 AND area = ?", zoneID)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var spellID uint32
+		if rows.Scan(&spellID) != nil || spellID == 0 || s.hasAura(spellID) {
+			continue
+		}
+		rules, hasRules := s.spellAreaRules(ctx, spellID)
+		if !hasRules || !s.spellAreaRulesFit(ctx, spellID, rules, zoneID, 0) {
 			continue
 		}
 		if _, found, spellErr := s.server.Data.Spell(spellID); spellErr == nil && found {

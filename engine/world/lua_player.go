@@ -6581,6 +6581,26 @@ func (s *session) luaPlayer() *scripting.Object {
 			return nil, fmt.Errorf("SetPlayerLock requires a boolean")
 		}
 		s.playerLocked = value
+		// Eluna Player:SetPlayerLock (PlayerMethods.h:1649-1654):
+		// lock sets UNIT_FLAG_PACIFIED|UNIT_FLAG_SILENCED and takes
+		// client control (SetClientControl(player, 0)); unlock clears
+		// the flags and restores it. The unlock leg honours the
+		// SetClientControl FLEEING/CONFUSED override
+		// (Player.cpp:24252-24253): a feared or confused player stays
+		// uncontrolled until the last such aura clears.
+		if s.player != nil {
+			if value {
+				s.player.UnitFlags |= unitFlagPacified | unitFlagSilenced
+			} else {
+				s.player.UnitFlags &^= unitFlagPacified | unitFlagSilenced
+			}
+			s.sendPlayerUpdate()
+		}
+		allowMove := !value
+		if allowMove && (s.hasAuraType(spellAuraModFear) || s.hasAuraType(spellAuraModConfuse)) {
+			allowMove = false
+		}
+		s.sendClientControl(s.playerGUID, allowMove)
 		return nil, nil
 	}
 	methods["GossipComplete"] = s.luaGossipComplete

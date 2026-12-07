@@ -848,6 +848,28 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 			targetMapIsDungeon, targetMapIsRaid, targetMapIsBattleground = mapInfo.IsDungeon(), mapInfo.IsRaid(), mapInfo.IsBattleground()
 		}
 	}
+	// KillRewarder (KillRewarder.cpp:78-86): the kill counts as PvP
+	// when the victim's charmer or owner is a player and it is not a
+	// vehicle. Off battlegrounds a PvP victim grants no XP,
+	// reputation or kill credit at all (_InitXP :121-129, _RewardPlayer
+	// :210-222, _RewardGroup :238) — the group rate, the dungeon rep
+	// rate and the rep loop below all sit behind that gate. Pets are
+	// already excluded by both entry paths; the live case is
+	// player-owned non-pet creatures (charmed creatures, totems,
+	// guardians) killed by a raid group in a raid map.
+	victimIsPvP := false
+	if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
+		charmerOrOwner := motion.CharmerGUID
+		if charmerOrOwner == 0 {
+			charmerOrOwner = motion.OwnerGUID
+		}
+		if charmerOrOwner != 0 && s.server.findSessionByGUID(charmerOrOwner) != nil && s.server.getVehicleKit(target.Map, target.InstanceID, target.GUID) == nil {
+			victimIsPvP = true
+		}
+	}
+	if victimIsPvP && !targetMapIsBattleground {
+		return
+	}
 	// KillRewarder::_InitXP (KillRewarder.cpp:121-129): on battlegrounds
 	// the XP init is computed regardless of vehicle (the vehicle arm
 	// zeroes it only off battlegrounds); off battlegrounds a
