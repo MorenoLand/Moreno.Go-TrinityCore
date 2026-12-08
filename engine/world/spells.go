@@ -5898,12 +5898,10 @@ func spellNeedsToBeTriggeredByCaster(triggered, triggering wotlk.Spell) bool {
 // in chargePreGeneratedPath; the ShortenPathUntilDist back-off has no
 // CheckCast consumer — the built path is not stored, so the back-off
 // lives in the creature effect-time rebuild
-// (creatureEffectChargePrepath). No bridge: the Warbringer
-// script-override arm (Spell.cpp:5668-5673 —
-// Unit::IsScriptOverriden reads SPELL_AURA_OVERRIDE_CLASS_SCRIPTS (112)
-// aura effects with MiscValue 6953, Unit.cpp:4764-4774; Go has no aura-112
-// model). Returns the SPELL_FAILED_* result code, 0 on
-// success.
+// (creatureEffectChargePrepath). The Warbringer script-override arm
+// (Spell.cpp:5668-5673) runs below, ahead of the root check, through
+// the override-class-scripts scan. Returns the SPELL_FAILED_* result
+// code, 0 on success.
 func (s *session) checkChargeCast(ctx context.Context, spell wotlk.Spell, target protocol.SpellTargetData) uint8 {
 	if s == nil || s.player == nil {
 		return 0
@@ -5917,6 +5915,25 @@ func (s *session) checkChargeCast(ctx context.Context, spell wotlk.Spell, target
 	}
 	if !hasCharge {
 		return 0
+	}
+	// Spell::CheckCast CHARGE leg (Spell.cpp:5668-5673): Warbringer —
+	// a warrior whose SPELL_AURA_OVERRIDE_CLASS_SCRIPTS (112) aura
+	// carries MiscValue 6953 affecting this spell clears
+	// movement-impairing auras before the root check
+	// (Unit::IsScriptOverriden, Unit.cpp:4764-4774). This is the
+	// strict path only (triggered charges go through
+	// checkTriggeredChargeCast, matching C++'s `strict` gate), and
+	// the warrior-family gate mirrors C++'s SpellFamilyName check.
+	// The removal clears s.rooted through removeAuraWithMode when
+	// the last root leaves, so the check below reads the post-clear
+	// state.
+	if spell.SpellFamilyName == spellFamilyWarrior {
+		for _, cs := range s.overrideClassScriptAuras(spell) {
+			if cs.misc == 6953 {
+				s.removeTargetMovementImpairingAuras(ctx, s.playerGUID, true)
+				break
+			}
+		}
 	}
 	if s.rooted { // UNIT_STATE_ROOT (Spell.cpp:5675-5676; s.rooted is the UNIT_STATE_ROOT mirror, conditions.go:584)
 		return spellFailedRooted
@@ -17045,20 +17062,30 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 							targetDamage = uint32(max(int64(targetDamage)+int64(bonus), 0))
 						}
 						// Spell::EffectWeaponDmg (SpellEffects.cpp:3289-3295): the
-						// Shaman arm is documented no-bridge. Stormstrike
-						// (3292-3294) fires the Skyshatter Harness set bonus:
+						// Shaman arm. Stormstrike (3292-3294) fires the
+						// Skyshatter Harness set bonus:
 						// Unit::IsScriptOverriden(m_spellInfo, 5634) scans the
 						// caster's SPELL_AURA_OVERRIDE_CLASS_SCRIPTS (112)
 						// aura effects for MiscValue == 5634 with
 						// IsAffectedOnSpell(m_spellInfo) (Unit.cpp:4764-4774),
 						// then unitCaster->CastSpell(nullptr, 38430, aurEff) —
 						// a triggered cast of 38430 with the aura effect as
-						// the trigger and no explicit target. Blocked: Go
-						// has no aura-112 model (the same gap the Warbringer
-						// arm note records at spells.go:2188). The triggered
-						// cast would ride castSpellDirect, like the Devastate
-						// Sunder Armor trigger above. Revisit only when the
-						// override-class-scripts aura model lands.
+						// the trigger and no explicit target. The override
+						// scan (overrideClassScriptAuras) is the IsScriptOverriden
+						// twin, so the arm rides castSpellDirect at the
+						// Stormstrike victim, like the Devastate Sunder
+						// Armor trigger; C++'s nullptr target resolves
+						// through the spell's own implicit targeting.
+						// Dormant until Spell.dbc ships 38430 (absent
+						// from the 1395-row seed).
+						if weaponDamageEffect && spell.SpellFamilyName == spellFamilyShaman {
+							for _, cs := range s.overrideClassScriptAuras(spell) {
+								if cs.misc == 5634 {
+									s.castSpellDirect(ctx, 38430, effectTarget)
+									break
+								}
+							}
+						}
 						// Spell::EffectWeaponDmg (SpellEffects.cpp:3311-3317): the
 						// Hunter arm. Kill Shot (3313-3316,
 						// SpellFamilyFlags[1] & 0x800000) adds int32(0.4 *
@@ -31822,6 +31849,21 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 								wd.fixedBonus += int32((stacks - 1) * eff2)
 							}
 						}
+						// Spell::EffectWeaponDmg (SpellEffects.cpp:3292-3294):
+						// the Shaman arm — Stormstrike fires the Skyshatter
+						// Harness set bonus (Unit::IsScriptOverriden, 5634;
+						// Unit.cpp:4764-4774) as a triggered cast of 38430
+						// at the victim. The client-cast twin rides in
+						// finishSpellCast; dormant until Spell.dbc ships
+						// 38430 (absent from the 1395-row seed).
+						if spell.SpellFamilyName == spellFamilyShaman {
+							for _, cs := range s.overrideClassScriptAuras(spell) {
+								if cs.misc == 5634 {
+									s.castSpellDirect(ctx, 38430, effectTarget)
+									break
+								}
+							}
+						}
 						targetDamage := chainScaledAmount(s.weaponDmgEffectBase(ctx, spell, wd), chainMult, jumpIndex)
 						// Unit::CalculateAOEAvoidance (Unit.cpp:12397-12404) and
 						// the player AoE 10-target cap (Spell.cpp:7761-7766)
@@ -34667,7 +34709,7 @@ func (s *session) swiftmendConsumedTick(ctx context.Context, targetGUID uint64) 
 }
 
 // targetHasAuraWithMechanic mirrors Unit::HasAuraWithMechanic
-// (Unit.cpp:4727-4740): true when any live aura on the target carries a
+// (Unit.cpp:4727-4742): true when any live aura on the target carries a
 // spell-level or applied-effect mechanic inside the mask.
 func (s *session) targetHasAuraWithMechanic(ctx context.Context, targetGUID uint64, mechanicMask uint32) bool {
 	if s.server == nil || s.server.Data == nil {
@@ -34692,12 +34734,16 @@ func (s *session) targetHasAuraWithMechanic(ctx context.Context, targetGUID uint
 		if aura == nil || aura.Stopped {
 			continue
 		}
-		if aura.Mechanic != 0 && mechanicMask&(1<<aura.Mechanic) != 0 {
-			return true
-		}
 		auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
 		if err != nil || !found {
 			continue
+		}
+		// The spell-level leg reads the spell row (Unit.cpp:4732-4733),
+		// not the record's cached Mechanic: pet DB-load (pets.go:1483)
+		// and the totem crit aura (totems.go:360) leave Mechanic 0,
+		// so the cached field would miss a spell-level-only mechanic.
+		if auraSpell.Mechanic != 0 && mechanicMask&(1<<auraSpell.Mechanic) != 0 {
+			return true
 		}
 		for index, eff := range auraSpell.Effects {
 			if aura.EffectMask&(1<<uint(index)) == 0 || eff.Effect == 0 || eff.Mechanic == 0 {
@@ -35840,13 +35886,18 @@ func (s *session) spellForLockMatchesCast(ctx context.Context, spellID uint32, g
 // SPELL_AURA_PERIODIC_TRIGGER_SPELL_FROM_CLIENT (48): an active aura effect
 // of that type whose spell-effect TriggerSpell matches spellID. The
 // EffectMask marks the effect indices the aura application covers, matching
-// C++'s per-effect GetEffIndex walk.
+// C++'s per-effect GetEffIndex walk. No record-AuraType gate: a record
+// carries the first applied effect's type (boss_ai.go fresh arm) while
+// its EffectMask unions every applied effect, so gating on the record
+// type would miss a 48 effect that is not the first (pet-leg D-U3-1);
+// the per-effect e.Aura check below is the type test. Stopped records
+// are skipped, like the sibling WithCaster/WithMiscvalue twins.
 func auraMapHasTriggerSpell(s *session, auras map[uint32]*activeAura, spellID uint32) bool {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return false
 	}
 	for _, aura := range auras {
-		if aura == nil || aura.AuraType != spellAuraPeriodicTriggerSpellFromClient {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		spell, found, err := s.server.Data.Spell(aura.SpellID)
@@ -35871,7 +35922,11 @@ func auraMapHasTriggerSpell(s *session, auras map[uint32]*activeAura, spellID ui
 // SPELL_AURA_PERIODIC_TRIGGER_SPELL_FROM_CLIENT (48) aura effect whose
 // TriggerSpell is spellID. activeAuras carries the EffectMask so that leg
 // is per-effect like C++; the s.auras ID set has no mask, so its leg scans
-// every effect of the aura spell.
+// every effect of the aura spell — but only for IDs with no activeAuras
+// record (Lua-added presence-only auras): an engine aura whose record
+// exists already answered through its mask, so re-scanning it here
+// would match a 48 effect C++ stripped from the application
+// (Unit.cpp:12291-12297 per-effect immunity strip).
 func (s *session) playerHasPeriodicTriggerAura(spellID uint32) bool {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return false
@@ -35882,6 +35937,9 @@ func (s *session) playerHasPeriodicTriggerAura(spellID uint32) bool {
 		return true
 	}
 	for auraSpellID := range s.auras {
+		if _, ok := s.activeAuras[auraSpellID]; ok {
+			continue
+		}
 		spell, found, err := s.server.Data.Spell(auraSpellID)
 		if err != nil || !found {
 			continue
@@ -39693,6 +39751,18 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			}
 		}
 	}
+	// Aura::SaveCasterInfo (SpellAuras.cpp:504-510): the periodic crit
+	// chance is stored at apply, so ticks roll the apply-time chance
+	// (AuraEffect::GetCritChanceFor, SpellAuraEffects.cpp:843-846) even
+	// when the caster's auras change mid-duration. A creature caster
+	// has no session, so its records keep 0 and the tick falls back to
+	// the null-caster arm, as today.
+	critChance := float32(0)
+	if casterSess != nil && s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			critChance = casterSess.periodicCritChanceForAura(sp, s.playerGUID, uint8(sp.SchoolMask))
+		}
+	}
 	aura := &activeAura{
 		SpellID:            spellID,
 		DispelType:         dispelType,
@@ -39719,6 +39789,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		StackAmount:        stackAmount,
 		HideDuration:       hideDuration,
 		RemainingCharges:   uint8(procCharges),
+		CritChance:         critChance,
 		// Aura::m_isUsingCharges (SpellAuras.cpp:442): the live charge
 		// count is in use exactly when the max-charge fold yields one.
 		UsingCharges: procCharges != 0,
@@ -47177,7 +47248,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			if tickSpell.DefenseType == spellDamageClassMagic {
 				takenCritBonus += ts.victimCritChanceForCasterGated(aura.CasterGUID, tickSpell)
 			}
-			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.TargetGUID, uint8(aura.SchoolMask), tickSpell, takenCritBonus) {
+			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.CritChance, takenCritBonus) {
 				crit = true
 				if tickKnown {
 					dmg = tickCaster.spellCriticalDamageBonus(context.Background(), tickSpell, dmg, aura.TargetGUID)
@@ -47460,7 +47531,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			if healSpell.DefenseType == spellDamageClassMagic {
 				takenCritBonus += ts.victimCritChanceForCasterGated(aura.CasterGUID, healSpell)
 			}
-			if forceCrit || rand.Float64() < healCaster.tickCritChance(aura.TargetGUID, uint8(aura.SchoolMask), healSpell, takenCritBonus) {
+			if forceCrit || rand.Float64() < healCaster.tickCritChance(aura.CritChance, takenCritBonus) {
 				healCrit = true
 				if healKnown {
 					heal = healCaster.spellCriticalHealingBonus(context.Background(), heal, aura.TargetGUID, healSpell.DefenseType, true)
@@ -47787,7 +47858,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			if tickSpell.DefenseType == spellDamageClassMagic {
 				takenCritBonus += ts.victimCritChanceForCasterGated(aura.CasterGUID, tickSpell)
 			}
-			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.TargetGUID, uint8(aura.SchoolMask), tickSpell, takenCritBonus) {
+			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.CritChance, takenCritBonus) {
 				crit = true
 				if tickKnown {
 					dmg = tickCaster.spellCriticalDamageBonus(context.Background(), tickSpell, dmg, aura.TargetGUID)
@@ -49355,7 +49426,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			if tickSpell.DefenseType == spellDamageClassMagic {
 				takenCritBonus += creatureVictimCritChanceForCasterGated(s.server, key, aura.CasterGUID, tickSpell)
 			}
-			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.TargetGUID, uint8(aura.SchoolMask), tickSpell, takenCritBonus) {
+			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.CritChance, takenCritBonus) {
 				crit = true
 				if tickKnown {
 					dmg = tickCaster.spellCriticalDamageBonus(ctx, tickSpell, dmg, aura.TargetGUID)
@@ -49676,7 +49747,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			if tickSpell.DefenseType == spellDamageClassMagic {
 				takenCritBonus += creatureVictimCritChanceForCasterGated(s.server, key, aura.CasterGUID, tickSpell)
 			}
-			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.TargetGUID, uint8(aura.SchoolMask), tickSpell, takenCritBonus) {
+			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.CritChance, takenCritBonus) {
 				healCrit = true
 				heal = tickCaster.spellCriticalHealingBonus(ctx, heal, aura.TargetGUID, tickSpell.DefenseType, true)
 			}
@@ -50071,7 +50142,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			if tickSpell.DefenseType == spellDamageClassMagic {
 				takenCritBonus += creatureVictimCritChanceForCasterGated(s.server, key, aura.CasterGUID, tickSpell)
 			}
-			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.TargetGUID, uint8(aura.SchoolMask), tickSpell, takenCritBonus) {
+			if forceCrit || rand.Float64() < tickCaster.tickCritChance(aura.CritChance, takenCritBonus) {
 				crit = true
 				if tickKnown {
 					dmg = tickCaster.spellCriticalDamageBonus(ctx, tickSpell, dmg, aura.TargetGUID)

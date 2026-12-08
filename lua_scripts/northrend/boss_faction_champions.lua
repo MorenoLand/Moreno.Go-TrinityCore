@@ -28,9 +28,9 @@
 -- - The rest of each champion's rotation (DoSelectLowestHpFriendly
 --   heals, SelectTarget random-player DPS arms, the remaining
 --   EnemiesInRange call sites) is unported. npc_toc_warrior
---   EVENT_SHATTERING_THROW (:1676, init 20-40s) stays out: its gate
---   is victim HasAuraWithMechanic(MECHANIC_IMMUNE_SHIELD), which has
---   no Lua surface method. boss_faction_championsAI::UpdateThreat
+--   EVENT_SHATTERING_THROW (:1676, init 20-40s) is PORTED below
+--   (strip 212) on the handler-creature HasAuraWithMechanic bridge
+--   (lua_creature_events.go:2510). boss_faction_championsAI::UpdateThreat
 --   (:611) is PORTED below for AI_RANGED/AI_HEALER entries via
 --   GetAITargets + ModifyThreatByPercent(-100) + AddThreat, and for
 --   AI_MELEE entries via the full distance/armor formula (victim
@@ -246,6 +246,9 @@ local SPELL_FROST_NOVA = 65792 -- boss_faction_champions.cpp:115 (npc_toc_mage)
 local SPELL_FAN_OF_KNIVES = 65955 -- boss_faction_champions.cpp:164 (npc_toc_rogue)
 local SPELL_DIVINE_STORM = 66006 -- boss_faction_champions.cpp:181 (npc_toc_retro_paladin)
 local SPELL_INTIMIDATING_SHOUT = 65930 -- boss_faction_champions.cpp:144 (npc_toc_warrior)
+local SPELL_SHATTERING_THROW = 65940 -- boss_faction_champions.cpp:150 (npc_toc_warrior)
+-- 1 << MECHANIC_IMMUNE_SHIELD (29), SharedDefines.h:1386.
+local MECHANIC_IMMUNE_SHIELD_MASK = 536870912
 
 -- cfg: pct threshold, spell self-cast id, forbearance flag (optional,
 -- blocks the cast and falls back to the short check like C++),
@@ -626,6 +629,32 @@ local function shoutTick(creature, guid)
     end)
 end
 
+-- C++ npc_toc_warrior EVENT_SHATTERING_THROW (:1676-1687): the victim
+-- (me->GetVictim()) carrying any aura with the IMMUNE_SHIELD mechanic
+-- takes DoCast(target, SPELL_SHATTERING_THROW) and the event re-arms
+-- 5min; otherwise it re-arms 3s. 20-40s init. The victim object is a
+-- luaPlayer / luaMotionCreature, both carrying HasAuraWithMechanic
+-- (lua_player.go:3863 / lua_creature_events.go:2510).
+local function shatteringThrowTick(creature, guid)
+    if creature:IsCasting() then
+        schedule(guid, "shattering", 500, function()
+            shatteringThrowTick(creature, guid)
+        end)
+        return
+    end
+    local victim = creature:GetVictim()
+    if victim and victim:HasAuraWithMechanic(MECHANIC_IMMUNE_SHIELD_MASK) then
+        creature:CastSpell(victim, SPELL_SHATTERING_THROW)
+        schedule(guid, "shattering", 300000, function()
+            shatteringThrowTick(creature, guid)
+        end)
+        return
+    end
+    schedule(guid, "shattering", 3000, function()
+        shatteringThrowTick(creature, guid)
+    end)
+end
+
 local function championEnterCombat(event, creature, target)
     local championCfg = CHAMPIONS[creature:GetEntry()]
     if championCfg == nil then
@@ -679,6 +708,9 @@ local function championEnterCombat(event, creature, target)
     if entry == 34475 or entry == 34453 then
         schedule(guid, "shout", math.random(20000, 25000), function()
             shoutTick(creature, guid)
+        end)
+        schedule(guid, "shattering", math.random(20000, 40000), function()
+            shatteringThrowTick(creature, guid)
         end)
     end
     local cArms = COUNT_ARMS[creature:GetEntry()]

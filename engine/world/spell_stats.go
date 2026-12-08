@@ -1423,12 +1423,15 @@ func (s *Server) creatureSpellCritChanceDone(key creatureAuraKey, noCritExtra bo
 
 // tickCritChance mirrors the chance arm of AuraEffect::GetCritChanceFor
 // (SpellAuraEffects.cpp:843-846) as used by the periodic tick handlers
-// (HandlePeriodicDamageAurasTick, HandlePeriodicHealAurasTick): the caster's
-// spell-crit chance done (baked into the aura's crit chance in C++ via
-// Aura::CalcPeriodicCritChance, SpellAuras.cpp:494-502 — gated here by
-// canPeriodicTickCrit) plus the victim's SPELL_AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE
-// taken modifier, minus resilience crit-chance reduction (folded into
-// calculateSpellCritChance).
+// (HandlePeriodicDamageAurasTick, HandlePeriodicHealAurasTick): the done
+// side is the aura's stored apply-time crit chance (Aura::CalcPeriodicCritChance,
+// SpellAuras.cpp:494-502, stored by Aura::SaveCasterInfo at apply), plus the
+// victim's SPELL_AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE taken modifier,
+// minus resilience crit-chance reduction (folded into
+// calculateSpellCritChance at apply time). The done side is NOT
+// re-evaluated live: a 286 (SPELL_AURA_ABILITY_PERIODIC_CRIT) aura gained
+// or lost mid-duration must not flip eligibility, and a gear/buff change
+// must not move the chance — C++ freezes both at apply.
 // takenCritBonusPct carries the victim-side modifier in percent points (0 for
 // positive spells, where C++ skips the taken arm). The scripted taken arms
 // (Shatter, Glyph of Shadowburn, Renewed Hope, Glyph of Fire Blast,
@@ -1437,15 +1440,8 @@ func (s *Server) creatureSpellCritChanceDone(key creatureAuraKey, noCritExtra bo
 // the remaining arms (Shiv poisons, Flash of Light/Sacred Shield, Rend and
 // Tear, Victory Rush) and SPELL_AURA_MOD_CRIT_CHANCE_FOR_CASTER (308) have
 // no Go model and stay unbridged.
-func (s *session) tickCritChance(targetGUID uint64, schoolMask uint8, spell wotlk.Spell, takenCritBonusPct float64) float64 {
-	chance := 0.0
-	// Aura::CalcPeriodicCritChance (SpellAuras.cpp:494-502): the done side
-	// is zero unless the aura may periodic-crit. The victim-side taken arms
-	// still apply on top — C++ bakes a zero done chance and the scripted
-	// taken arms (Lava Burst, Shatter, ...) can still force the crit.
-	if s != nil && s.canPeriodicTickCrit(spell) {
-		chance = s.calculateSpellCritChance(targetGUID, schoolMask, spell, true)
-	}
+func (s *session) tickCritChance(storedCritPct float32, takenCritBonusPct float64) float64 {
+	chance := float64(storedCritPct) / 100.0
 	chance += takenCritBonusPct / 100.0
 	if chance < 0 {
 		chance = 0

@@ -2287,6 +2287,24 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.auraMu.Unlock()
 		return []any{found}, nil
 	}
+	// HasAuraWithMechanic(mechanicMask) is Unit::HasAuraWithMechanic
+	// (Unit.cpp:4727-4742) for session creatures: whether the creature
+	// carries any live aura whose spell-level or applied-effect mechanic
+	// falls inside the mask (1 << mechanic, SharedDefines.h; stun is
+	// 1 << 12 = 4096). The handler-creature twin
+	// (lua_creature_events.go:2510) and the player twin
+	// (lua_player.go:3863) already expose it; this one keeps the
+	// gossip/quest/target creature object at parity.
+	methods["HasAuraWithMechanic"] = func(ctx context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return []any{false}, nil
+		}
+		mask, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		return []any{s.targetHasAuraWithMechanic(ctx, state.GUID, mask)}, nil
+	}
 	// GetAura is Unit::GetAura (UnitMethods.h) for session creatures:
 	// the engine record for the spell, or nil when absent. The Lua
 	// AddAura presence set (creatureAuras) carries no record, so a

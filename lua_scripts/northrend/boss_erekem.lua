@@ -59,6 +59,14 @@
 -- (:222, 1-arg = non-triggered) -> CastSpell(nil, 54511); init
 -- Schedule(2s, 8s) -> {2000, 8000} randtime, task.Repeat(8s, 13s) ->
 -- {8000, 13000} randtime re-arm.
+-- BREAK_BONDS scan (:226-241) — instance->GetGuidData
+-- (DATA_EREKEM_GUARD_1/2) + CheckGuardAuras (:102-135) ->
+-- DoCastAOE(SPELL_BREAK_BONDS 59463), 10s re-arm on a hit / 500ms
+-- poll: PORTED 2026-12-08 (strip 212) — the guard-GUID read rides
+-- creature:GetInstanceCreature and CheckGuardAuras rides the
+-- handler-creature HasAuraWithMechanic / HasAuraType bridges
+-- (lua_creature_events.go:2208/2510); 0s init -> 1ms (the bridge
+-- minimum; fires on the next tick like C++'s first UpdateAI).
 -- KilledUnit (:90-94) — player-gated Talk(SAY_SLAY 1) (event 3 — the
 -- razuvious precedent).
 -- JustDied (:96-100) — Talk(SAY_DEATH 2) (:98), then _JustDied() (:99)
@@ -132,12 +140,6 @@
 -- 54481): same unbridged friendly-selection leg; the re-arm is
 -- additionally gated on the unbridged guard leg (task.Repeat(3s) if
 -- !CheckGuardAlive() else (8s, 11s)); 10s init.
--- BREAK_BONDS scan (:226-241) — instance->GetGuidData
--- (DATA_EREKEM_GUARD_1/2) + CheckGuardAuras (:102-135) ->
--- DoCastAOE(SPELL_BREAK_BONDS 59463), 10s re-arm on a hit / 500ms
--- poll: CheckGuardAuras needs HasAuraWithMechanic / HasAuraType,
--- neither bridged — the scan stays out even though the guard-GUID
--- read itself is now bridged.
 -- Reset() SetCanDualWield(false) (:68) — phase-machine arm (see
 -- above), unmodeled.
 
@@ -156,6 +158,17 @@ local SPELL_BLOODLUST = 54516
 local SPELL_LIGHTNING_BOLT = 53044
 local SPELL_EARTH_SHOCK = 54511
 local SPELL_WINDFURY = 54493
+local SPELL_BREAK_BONDS = 59463
+
+-- CheckGuardAuras mechanic mask (boss_erekem.cpp:104-116): SNARE 11,
+-- ROOT 7, FEAR 5, STUN 12, SLEEP 10, CHARM 1, SAPPED 30, HORROR 24,
+-- POLYMORPH 17, DISORIENTED 2, FREEZE 13, TURN 23 (SharedDefines.h).
+local CHECK_GUARD_MECHANIC_MASK = 1099054246
+local SPELL_AURA_MOD_STUN = 12 -- SpellAuraDefines.h:92
+local SPELL_AURA_MOD_DECREASE_SPEED = 33 -- SpellAuraDefines.h:113
+local SPELL_AURA_MOD_ROOT = 26 -- SpellAuraDefines.h:106
+local SPELL_AURA_MOD_CONFUSE = 5 -- SpellAuraDefines.h:85
+local SPELL_AURA_MOD_FEAR = 7 -- SpellAuraDefines.h:87
 
 local EFFECT_MOTION_TYPE = 16
 local POINT_INTRO = 1
@@ -193,7 +206,7 @@ end
 -- aborts while casting with tasks still queued, so each scheduler tick
 -- below defers 500ms via creature:IsCasting()
 -- (lua_creature_events.go:1950) without consuming its re-arm (the
--- mal_ganis idiom); the three ported scheduler ticks carry the gate; engage earth-shield (JustEngagedWith) and stormstrike (UpdateAI lambda) ungated per C++; earth-shield/chain-heal/break-bonds tasks stay unported.
+-- mal_ganis idiom); the four ported scheduler ticks carry the gate; engage earth-shield (JustEngagedWith) and stormstrike (UpdateAI lambda) ungated per C++; earth-shield/chain-heal tasks stay unported.
 
 -- C++ SelectTarget(SelectTargetMethod::Random, 0, 40.0f) — playerOnly=false
 -- default (UnitAI.h:170): any threat-listed unit within 40y
@@ -269,6 +282,51 @@ local function earthShockTick(creature, guid)
     end)
 end
 
+-- C++ CheckGuardAuras (:102-135): true when the guard carries any aura
+-- whose spell-level or applied-effect mechanic is in the immunity
+-- list, or any MOD_STUN / MOD_DECREASE_SPEED / MOD_ROOT /
+-- MOD_CONFUSE / MOD_FEAR aura. The guard object is a
+-- luaMotionCreature (GetInstanceCreature), so both queries ride the
+-- handler-creature surface (lua_creature_events.go:2208/2510).
+local function checkGuardAuras(guard)
+    if guard:HasAuraWithMechanic(CHECK_GUARD_MECHANIC_MASK) then
+        return true
+    end
+    for _, auraType in ipairs({SPELL_AURA_MOD_STUN, SPELL_AURA_MOD_DECREASE_SPEED, SPELL_AURA_MOD_ROOT, SPELL_AURA_MOD_CONFUSE, SPELL_AURA_MOD_FEAR}) do
+        if guard:HasAuraType(auraType) then
+            return true
+        end
+    end
+    return false
+end
+
+-- C++ BREAK_BONDS scan (:226-241): 0s init, 500ms poll over the two
+-- guard GUID slots; the first live guard with a CheckGuardAuras hit
+-- takes DoCastAOE(SPELL_BREAK_BONDS 59463) and the task re-arms 10s,
+-- else the poll re-arms 500ms. The cast-state gate (mal_ganis idiom)
+-- defers 500ms while casting without consuming the re-arm.
+local function breakBondsTick(creature, guid)
+    if creature:IsCasting() then
+        schedule(guid, "breakbonds", 500, function()
+            breakBondsTick(creature, guid)
+        end)
+        return
+    end
+    for _, dataId in ipairs({DATA_EREKEM_GUARD_1, DATA_EREKEM_GUARD_2}) do
+        local guard = creature:GetInstanceCreature(dataId)
+        if guard and guard:IsAlive() and checkGuardAuras(guard) then
+            creature:CastSpell(creature, SPELL_BREAK_BONDS)
+            schedule(guid, "breakbonds", 10000, function()
+                breakBondsTick(creature, guid)
+            end)
+            return
+        end
+    end
+    schedule(guid, "breakbonds", 500, function()
+        breakBondsTick(creature, guid)
+    end)
+end
+
 -- C++ UpdateAI phase check (:169-181): _phase == 0 &&
 -- !CheckGuardAlive() (:137-150: either guard GUID resolves to a live
 -- creature) -> _phase = 1, SetCanDualWield(true) (no bridge, stays
@@ -326,6 +384,9 @@ local function erekemEnterCombat(event, creature)
     end)
     schedule(guid, "earthshock", {2000, 8000}, function()
         earthShockTick(creature, guid)
+    end)
+    schedule(guid, "breakbonds", 1, function()
+        breakBondsTick(creature, guid)
     end)
     schedule(guid, "phase", 1000, function()
         phaseTick(creature, guid)
