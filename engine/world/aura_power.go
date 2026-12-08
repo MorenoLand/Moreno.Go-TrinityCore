@@ -207,35 +207,15 @@ func (s *session) removePowerAuraArms(removed *activeAura) {
 
 // auraPowerRegenTerms folds the live 85/110 effects for one power index into
 // the per-5s flat sum and the multiplier product that Player::Regenerate
-// applies to non-mana powers (Player.cpp:2163-2168).
+// applies to non-mana powers (Player.cpp:2163-2168). Both legs run through
+// the same-effect-gated ByMiscValue folds (Unit.cpp:4977-4995).
 func (s *session) auraPowerRegenTerms(powerIdx int) (flat int32, mult float32) {
 	mult = 1
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil || powerIdx < 0 {
 		return 0, 1
 	}
-	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if int(effect.MiscValue) != powerIdx {
-				continue
-			}
-			switch effect.Aura {
-			case spellAuraModPowerRegen:
-				flat += aura.Amounts[index]
-			case spellAuraModPowerRegenPct:
-				mult *= 1 + float32(aura.Amounts[index])/100
-			}
-		}
-	}
+	flat = s.totalAuraModifierByMiscValue(spellAuraModPowerRegen, int32(powerIdx))
+	mult = s.auraMultiplierByMiscValue(spellAuraModPowerRegenPct, int32(powerIdx))
 	return flat, mult
 }
 
@@ -252,6 +232,11 @@ func (s *session) auraManaRegenTerms() (spiritMult float32, mp5PerSec float32, i
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return 1, 0, 0
 	}
+	// The 110 misc-mana multiplier and the 85 misc-mana mp5 sum run through
+	// the same-effect-gated ByMiscValue folds (Unit.cpp:4977-4995); the 219
+	// from-stat and 134 interrupt arms keep their hand-rolled loop below.
+	spiritMult = s.auraMultiplierByMiscValue(spellAuraModPowerRegenPct, 0)
+	mp5PerSec = float32(s.totalAuraModifierByMiscValue(spellAuraModPowerRegen, 0)) / 5.0
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped {
 			continue
@@ -266,14 +251,6 @@ func (s *session) auraManaRegenTerms() (spiritMult float32, mp5PerSec float32, i
 			}
 			amount := aura.Amounts[index]
 			switch effect.Aura {
-			case spellAuraModPowerRegenPct:
-				if int(effect.MiscValue) == 0 { // POWER_MANA
-					spiritMult *= 1 + float32(amount)/100
-				}
-			case spellAuraModPowerRegen:
-				if int(effect.MiscValue) == 0 { // POWER_MANA
-					mp5PerSec += float32(amount) / 5.0
-				}
 			case spellAuraModManaRegenFromStat:
 				misc := int(effect.MiscValue)
 				if misc >= 0 && misc < len(s.player.Stats) {

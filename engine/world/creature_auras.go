@@ -511,6 +511,87 @@ func creatureMaxNegativeAuraModifierByMiscValue(s *Server, key creatureAuraKey, 
 	return minValue
 }
 
+// creatureMaxNegativeAuraModifierByMiscMask is the creature-side twin of the
+// session maxNegativeAuraModifierByMiscMask: the most-negative amount among
+// the effects of the aura type whose MiscValue overlaps miscMask (0 when none
+// is negative), Unit::GetMaxNegativeAuraModifierByMiscMask (Unit.cpp:4967).
+// Raw amounts, like the ByMiscValue twin — no stack-rule arm in the C++
+// max fold.
+func creatureMaxNegativeAuraModifierByMiscMask(s *Server, key creatureAuraKey, auraType uint32, miscMask uint32) int32 {
+	minValue := int32(0)
+	if s == nil || s.Data == nil || key.GUID == 0 || miscMask == 0 {
+		return minValue
+	}
+	s.auraMu.Lock()
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	s.auraMu.Unlock()
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
+			continue
+		}
+		spell, found, err := s.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		for index, effect := range spell.Effects {
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != auraType {
+				continue
+			}
+			if uint32(effect.MiscValue)&miscMask == 0 {
+				continue
+			}
+			if aura.Amounts[index] < minValue {
+				minValue = aura.Amounts[index]
+			}
+		}
+	}
+	return minValue
+}
+
+// creatureMaxPositiveAuraModifierByMiscValue is the creature-side twin of the
+// session maxPositiveAuraModifierByMiscValue: the largest positive amount
+// among the effects of the aura type whose MiscValue equals miscValue (0 when
+// none is positive), Unit::GetMaxPositiveAuraModifierByMiscValue
+// (Unit.cpp:4997). Raw amounts — no stack-rule arm in the C++ max fold.
+func creatureMaxPositiveAuraModifierByMiscValue(s *Server, key creatureAuraKey, auraType uint32, miscValue int32) int32 {
+	maxValue := int32(0)
+	if s == nil || s.Data == nil || key.GUID == 0 {
+		return maxValue
+	}
+	s.auraMu.Lock()
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	s.auraMu.Unlock()
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
+			continue
+		}
+		spell, found, err := s.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		for index, effect := range spell.Effects {
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != auraType {
+				continue
+			}
+			if effect.MiscValue != miscValue {
+				continue
+			}
+			if aura.Amounts[index] > maxValue {
+				maxValue = aura.Amounts[index]
+			}
+		}
+	}
+	return maxValue
+}
+
 // creatureIgnoreTargetResistArmor mirrors the creature-attacker arms of
 // Unit::CalcArmorReducedDamage (Unit.cpp:1632-1650) on the auto-swing path
 // (null spellInfo): the attacker's SPELL_AURA_MOD_TARGET_RESISTANCE (123)
@@ -591,28 +672,9 @@ func (s *Server) creatureAuraDamageDonePct(key creatureAuraKey) float64 {
 		return 1.0
 	}
 	mod := 1.0
-	s.auraMu.Lock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped {
-			continue
-		}
-		spell, found, err := s.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if effect.Aura != auraModDamagePercentDone || effect.MiscValue&1 == 0 {
-				continue
-			}
-			if index < len(aura.Amounts) {
-				mod *= 1 + float64(aura.Amounts[index])/100
-			}
-		}
+	for _, amount := range creatureAuraModifiersByMiscMask(s, key, auraModDamagePercentDone, spellSchoolMaskNormal) {
+		mod *= 1 + float64(amount)/100
 	}
-	s.auraMu.Unlock()
 	return mod
 }
 
@@ -1455,31 +1517,12 @@ func (s *Server) petArmorPctBonus(key creatureAuraKey, isPet bool) (float64, flo
 		return 1.0, 1.0
 	}
 	basePct, totalPct := 1.0, 1.0
-	s.auraMu.Lock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped {
-			continue
-		}
-		spell, found, err := s.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if effect.MiscValue&1 == 0 || index >= len(aura.Amounts) {
-				continue
-			}
-			switch effect.Aura {
-			case spellAuraModBaseResistancePct:
-				basePct *= 1 + float64(aura.Amounts[index])/100
-			case spellAuraModResistancePct:
-				totalPct *= 1 + float64(aura.Amounts[index])/100
-			}
-		}
+	for _, amount := range creatureAuraModifiersByMiscMask(s, key, spellAuraModBaseResistancePct, spellSchoolMaskNormal) {
+		basePct *= 1 + float64(amount)/100
 	}
-	s.auraMu.Unlock()
+	for _, amount := range creatureAuraModifiersByMiscMask(s, key, spellAuraModResistancePct, spellSchoolMaskNormal) {
+		totalPct *= 1 + float64(amount)/100
+	}
 	return basePct, totalPct
 }
 

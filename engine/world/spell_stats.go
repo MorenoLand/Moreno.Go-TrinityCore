@@ -354,7 +354,7 @@ func (s *session) auraTypeModifiersFiltered(auraType uint32, match func(miscValu
 }
 
 // maxPositiveAuraModifierByMiscMask mirrors Unit::GetMaxPositiveAuraModifierByMiscMask
-// (Unit.cpp:4945): the largest positive amount of the given aura type whose
+// (Unit.cpp:4957): the largest positive amount of the given aura type whose
 // effect MiscValue overlaps miscMask, 0 when none.
 func (s *session) maxPositiveAuraModifierByMiscMask(auraType uint32, miscMask int32) int32 {
 	maxValue := int32(0)
@@ -368,8 +368,23 @@ func (s *session) maxPositiveAuraModifierByMiscMask(auraType uint32, miscMask in
 	return maxValue
 }
 
+// maxNegativeAuraModifierByMiscMask mirrors Unit::GetMaxNegativeAuraModifierByMiscMask
+// (Unit.cpp:4967): the most-negative amount of the given aura type whose
+// effect MiscValue overlaps miscMask, 0 when none.
+func (s *session) maxNegativeAuraModifierByMiscMask(auraType uint32, miscMask int32) int32 {
+	minValue := int32(0)
+	for _, amount := range s.auraTypeModifiersFiltered(auraType, func(miscValue int32) bool {
+		return miscValue&miscMask != 0
+	}) {
+		if amount < minValue {
+			minValue = amount
+		}
+	}
+	return minValue
+}
+
 // maxNegativeAuraModifierByMiscValue mirrors
-// Unit::GetMaxNegativeAuraModifierByMiscValue (Unit.cpp:4987-4995): the
+// Unit::GetMaxNegativeAuraModifierByMiscValue (Unit.cpp:5007-5015): the
 // most-negative amount of the given aura type whose effect MiscValue equals
 // miscValue (0 when no negative amount exists).
 func (s *session) maxNegativeAuraModifierByMiscValue(auraType uint32, miscValue int32) int32 {
@@ -384,6 +399,21 @@ func (s *session) maxNegativeAuraModifierByMiscValue(auraType uint32, miscValue 
 	return minValue
 }
 
+// maxPositiveAuraModifierByMiscValue mirrors Unit::GetMaxPositiveAuraModifierByMiscValue
+// (Unit.cpp:4997): the largest positive amount of the given aura type whose
+// effect MiscValue equals miscValue, 0 when none.
+func (s *session) maxPositiveAuraModifierByMiscValue(auraType uint32, miscValue int32) int32 {
+	maxValue := int32(0)
+	for _, amount := range s.auraTypeModifiersFiltered(auraType, func(mv int32) bool {
+		return mv == miscValue
+	}) {
+		if amount > maxValue {
+			maxValue = amount
+		}
+	}
+	return maxValue
+}
+
 // totalAuraModifierByMiscValue mirrors Unit::GetTotalAuraModifierByMiscValue
 // (Unit.cpp:4977-4985): the same-effect-gated sum of amounts of the given
 // aura type whose effect MiscValue equals miscValue.
@@ -395,6 +425,19 @@ func (s *session) totalAuraModifierByMiscValue(auraType uint32, miscValue int32)
 		total += amount
 	}
 	return total
+}
+
+// auraMultiplierByMiscValue mirrors Unit::GetTotalAuraMultiplierByMiscValue
+// (Unit.cpp:4987): the product of (1 + amount/100) over the same-effect-gated
+// amounts of the given aura type whose effect MiscValue equals miscValue.
+func (s *session) auraMultiplierByMiscValue(auraType uint32, miscValue int32) float32 {
+	multiplier := float32(1)
+	for _, amount := range s.gatedAuraModifierAmounts(auraType, s.auraModifierCandidatesFiltered(auraType, func(mv int32) bool {
+		return mv == miscValue
+	})) {
+		multiplier *= 1 + float32(amount)/100
+	}
+	return multiplier
 }
 
 // totalAuraModifierByMechanicMask mirrors the SPELL_AURA_MECHANIC_DURATION_MOD
@@ -1787,21 +1830,13 @@ func (s *session) spellWeaponCritDamageBonus(ctx context.Context, spell wotlk.Sp
 // criticalHealingAmountMultiplier mirrors the GetTotalAuraMultiplier
 // (SPELL_AURA_MOD_CRITICAL_HEALING_AMOUNT) tail of
 // Unit::SpellCriticalHealingBonus (Unit.cpp:7477): every 50 aura multiplies,
-// with no misc-mask gate.
+// with no misc-mask gate. The fold runs through the same-effect-gated
+// per-effect twin (auraMultiplier), matching the C++ stack-rule arm.
 func (s *session) criticalHealingAmountMultiplier() float64 {
-	mult := 1.0
 	if s == nil || s.player == nil {
-		return mult
+		return 1.0
 	}
-	s.castMu.Lock()
-	for _, aura := range s.activeAuras {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraModCriticalHealingAmount {
-			continue
-		}
-		mult *= 1.0 + float64(int32(aura.Amount))/100.0
-	}
-	s.castMu.Unlock()
-	return mult
+	return float64(s.auraMultiplier(spellAuraModCriticalHealingAmount))
 }
 
 // spellCriticalHealingBonus mirrors Unit::SpellCriticalHealingBonus

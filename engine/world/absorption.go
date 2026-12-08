@@ -189,7 +189,14 @@ func (s *Server) creatureAbsorbIgnorePct(key creatureAuraKey, schoolMask uint32)
 					if effect.MiscValue&int32(schoolMask) == 0 {
 						continue
 					}
-					if amount := aura.Amounts[index]; amount > maxValue {
+					amount := aura.Amounts[index]
+					if amount == 0 && aura.BaseAmounts[index] == 0 {
+						amount = int32(aura.Amount)
+					}
+					if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
+						amount = effect.BasePoints
+					}
+					if amount > maxValue {
 						maxValue = amount
 					}
 					matched = true

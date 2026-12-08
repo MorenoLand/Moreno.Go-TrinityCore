@@ -1626,7 +1626,9 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 			}
 		}
 	}
-	if maxTargets := spell.MaxTargets; maxTargets > 0 && uint32(len(targets)) > maxTargets {
+	maxTargets := spell.MaxTargets
+	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(m), spellAuraModMaxAffectedTargets, spell))
+	if maxTargets > 0 && uint32(len(targets)) > maxTargets {
 		rand.Shuffle(len(targets), func(a, b int) { targets[a], targets[b] = targets[b], targets[a] })
 		targets = targets[:maxTargets]
 		kept := make(map[uint64]struct{}, len(targets))

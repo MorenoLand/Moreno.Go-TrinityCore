@@ -68,27 +68,12 @@ func (s *session) reputationGainPctMod(factionID uint32, includeFactionSpecific 
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return 0
 	}
-	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			switch effect.Aura {
-			case spellAuraModReputationGain:
-				mod += aura.Amounts[index]
-			case spellAuraModFactionReputationGain:
-				if includeFactionSpecific && uint32(effect.MiscValue) == factionID {
-					mod += aura.Amounts[index]
-				}
-			}
-		}
+	// Both legs run through the same-effect-gated folds: the generic 156
+	// gain via the unmasked total, the faction-specific 190 gain via the
+	// ByMiscValue total (Unit.cpp:4977-4985).
+	mod = s.totalAuraModifier(spellAuraModReputationGain)
+	if includeFactionSpecific {
+		mod += s.totalAuraModifierByMiscValue(spellAuraModFactionReputationGain, int32(factionID))
 	}
 	return mod
 }

@@ -3473,6 +3473,17 @@ func (s *session) getThreatMultiplier(schoolMask uint32) float32 {
 		return 1.0
 	}
 	mult := float32(1.0)
+	// Generic SPELL_AURA_MOD_THREAT (AuraType 10) — mirrors
+	// Unit::GetTotalAuraMultiplierByMiscMask (Unit.cpp:4947-4956): the
+	// same-effect-gated per-effect amounts whose MiscValue school mask
+	// overlaps the queried school mask multiply in (AddPct per effect).
+	// Read before the stance loop: the gated fold snapshots via loadedAuras,
+	// which takes castMu. No 0.1 floor — C++'s
+	// ThreatManager::CalculateModifiedThreat (ThreatManager.cpp:606-659) has
+	// none.
+	for _, amount := range s.auraTypeModifiersByMiscMask(10, schoolMask) {
+		mult *= 1.0 + float32(amount)/100.0
+	}
 	s.castMu.Lock()
 	defer s.castMu.Unlock()
 
@@ -3480,17 +3491,9 @@ func (s *session) getThreatMultiplier(schoolMask uint32) float32 {
 		if a == nil || a.Stopped {
 			continue
 		}
-		// Generic SPELL_AURA_MOD_THREAT (AuraType 10) — mirrors
-		// Unit::GetTotalAuraMultiplierByMiscMask (Unit.cpp:4947-4956): only
-		// effects whose MiscValue school mask overlaps the queried school
-		// mask multiply in (AddPct per effect). Righteous Fury (25780) is
-		// aura-10 with MiscValue=2 (holy) and amount 80 — the old ungated arm
-		// applied its +80% to every school, and the hardcoded switch below
-		// doubled it to x3.24 on holy; both deviations are fixed here.
+		// Aura-10 records are folded above (per effect, gated); skip them
+		// here so Righteous Fury is not double-counted.
 		if a.AuraType == 10 {
-			if a.MiscValue&int32(schoolMask) != 0 {
-				mult *= (1.0 + float32(int32(a.Amount))/100.0)
-			}
 			continue
 		}
 		// Hardcoded spell-ID threat modifiers for spells whose 3.3.5a DBC
@@ -3521,9 +3524,6 @@ func (s *session) getThreatMultiplier(schoolMask uint32) float32 {
 		// Removed: 25780 Righteous Fury — double-applied with the generic
 		// arm; now handled exactly by the MiscValue-gated arm above.
 	}
-	if mult < 0.1 {
-		mult = 0.1
-	}
 	return mult
 }
 
@@ -3533,31 +3533,16 @@ func (s *session) getThreatMultiplier(schoolMask uint32) float32 {
 // from the attacker's own SPELL_AURA_MOD_THREAT (aura 10) auras, gated on
 // the MiscValue school mask exactly like the player twin. Creature
 // attackers carry no player stances, so the hardcoded stance arms of the
-// player twin do not apply here; the 0.1 floor matches the player twin.
+// player twin do not apply here; like the player twin there is no 0.1 floor
+// (C++ has none).
 func (s *Server) creatureThreatMultiplier(mapID, instanceID uint32, guid uint64, schoolMask uint32) float32 {
 	if s == nil {
 		return 1.0
 	}
 	mult := float32(1.0)
 	key := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}
-	s.auraMu.Lock()
-	defer s.auraMu.Unlock()
-	if s.activeCreatureAuras != nil {
-		if auras, ok := s.activeCreatureAuras[key]; ok {
-			for _, a := range auras {
-				if a == nil || a.Stopped {
-					continue
-				}
-				if a.AuraType == 10 {
-					if a.MiscValue&int32(schoolMask) != 0 {
-						mult *= (1.0 + float32(int32(a.Amount))/100.0)
-					}
-				}
-			}
-		}
-	}
-	if mult < 0.1 {
-		mult = 0.1
+	for _, amount := range creatureAuraModifiersByMiscMask(s, key, 10, schoolMask) {
+		mult *= 1.0 + float32(amount)/100.0
 	}
 	return mult
 }

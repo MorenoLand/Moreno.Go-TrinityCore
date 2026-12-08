@@ -2030,7 +2030,7 @@ func (s *session) totalAuraModifierByAffectMask(auraType uint32, spell wotlk.Spe
 	}
 	cands := make([]auraModifierCandidate, 0)
 	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.AuraType != auraType {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
@@ -25419,6 +25419,65 @@ func creatureAuraModifiersByMiscMask(s *Server, key creatureAuraKey, auraType, m
 		}
 	}
 	return gatedCreatureAuraModifierAmounts(s, auraType, cands)
+}
+
+// creatureTotalAuraModifierByAffectMask is the creature-side twin of the
+// session totalAuraModifierByAffectMask: the same-effect-gated sum of aura
+// amounts of the given type, only from aura effects whose spell affects the
+// given spell via the spell-family affect mask
+// (Unit::GetTotalAuraModifierByAffectMask, Unit.cpp:5017). It feeds the
+// MaxAffectedTargets cap on creature-cast area spells (Spell.cpp:1210/1296),
+// like the player twin.
+func creatureTotalAuraModifierByAffectMask(s *Server, key creatureAuraKey, auraType uint32, spell wotlk.Spell) int32 {
+	if s == nil || s.Data == nil || key.GUID == 0 {
+		return 0
+	}
+	s.auraMu.Lock()
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	s.auraMu.Unlock()
+	sort.Slice(copies, func(i, j int) bool {
+		if copies[i] == nil || copies[j] == nil {
+			return copies[j] == nil
+		}
+		return copies[i].Slot < copies[j].Slot
+	})
+	cands := make([]auraModifierCandidate, 0)
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
+			continue
+		}
+		auraSpell, found, err := s.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		usedStoredAmount := false
+		for index, effect := range auraSpell.Effects {
+			if index >= len(aura.Amounts) || effect.Aura != auraType || aura.EffectMask&(1<<uint(index)) == 0 {
+				continue
+			}
+			if !spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, spell) {
+				continue
+			}
+			amount := aura.Amounts[index]
+			if amount == 0 && aura.AuraType == auraType && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
+				amount = int32(aura.Amount)
+				usedStoredAmount = true
+			}
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
+				amount = effect.BasePoints
+			}
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
+		}
+	}
+	var total int32
+	for _, amount := range gatedCreatureAuraModifierAmounts(s, auraType, cands) {
+		total += amount
+	}
+	return total
 }
 
 // creatureAuraModifiersByMechanicMask is the creature-side twin of the

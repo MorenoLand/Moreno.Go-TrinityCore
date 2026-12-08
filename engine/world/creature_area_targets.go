@@ -593,7 +593,9 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 	// Spell.cpp:1293: MaxAffectedTargets caps the merged list, then
 	// Trinity::Containers::RandomResize keeps that many chosen uniformly
 	// at random (shuffle + truncate draws the same uniform subset).
-	if maxTargets := spell.MaxTargets; maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
+	maxTargets := spell.MaxTargets
+	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(motion), spellAuraModMaxAffectedTargets, spell))
+	if maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
 		all := make([]uint64, 0, len(players)+len(creatures))
 		byGUID := make(map[uint64]*playerPos, len(players))
 		for _, pl := range players {
@@ -1393,13 +1395,15 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 // under one MaxAffectedTargets cap: C++ SelectImplicitAreaTargets
 // (Spell.cpp:1227) collects players and creatures into a single list and
 // RandomResize caps that merged list (Spell.cpp:1293), so capping each
-// half separately let a mixed area exceed the cap by up to 2x. The motion
-// has no aura model, so no SPELL_AURA_MOD_MAX_AFFECTED_TARGETS term
-// applies, like the twins.
+// half separately let a mixed area exceed the cap by up to 2x. The cap
+// includes the caster's SPELL_AURA_MOD_MAX_AFFECTED_TARGETS (277) bonus
+// (Spell.cpp:1210/1296).
 func (s *Server) creatureAIAreaEnemyTargets(ctx context.Context, motion *creatureMotion, spell wotlk.Spell, victim *playerPos, destX, destY, destZ float32, hasDest bool) ([]*playerPos, []uint64) {
 	players := s.creatureAIAreaEnemyPlayers(ctx, motion, spell, victim, destX, destY, destZ, hasDest)
 	creatures := s.creatureAIAreaEnemyCreatures(ctx, motion, spell, victim, destX, destY, destZ, hasDest)
-	if maxTargets := spell.MaxTargets; maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
+	maxTargets := spell.MaxTargets
+	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(motion), spellAuraModMaxAffectedTargets, spell))
+	if maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
 		order := make([]int, 0, len(players)+len(creatures))
 		for i := range players {
 			order = append(order, i)
@@ -1507,7 +1511,9 @@ func (s *Server) creatureEnemyConeTargets(ctx context.Context, motion *creatureM
 func (s *Server) creatureAIAreaAllyTargets(ctx context.Context, motion *creatureMotion, spell wotlk.Spell, victim *playerPos, owner *session, destX, destY, destZ float32, hasDest bool) ([]*playerPos, []uint64, map[uint64]uint8) {
 	players, playerChecks := s.creatureAIAreaAllyPlayers(ctx, motion, spell, victim, owner, destX, destY, destZ, hasDest)
 	creatures, creatureChecks := s.creatureAIAreaAllyCreatures(ctx, motion, spell, victim, owner, destX, destY, destZ, hasDest)
-	if maxTargets := spell.MaxTargets; maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
+	maxTargets := spell.MaxTargets
+	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(motion), spellAuraModMaxAffectedTargets, spell))
+	if maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
 		order := make([]int, 0, len(players)+len(creatures))
 		for i := range players {
 			order = append(order, i)
@@ -1803,7 +1809,9 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 			}
 		}
 	}
-	if maxTargets := spell.MaxTargets; maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
+	maxTargets := spell.MaxTargets
+	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(motion), spellAuraModMaxAffectedTargets, spell))
+	if maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
 		order := make([]int, 0, len(players)+len(creatures))
 		for i := range players {
 			order = append(order, i)
@@ -4498,7 +4506,9 @@ func (s *Server) creatureCorpseAreaTargets(ctx context.Context, m *creatureMotio
 		targets = append(targets, corpse.GUID)
 	}
 	// Spell.cpp:1293 — cap to MaxAffectedTargets, then RandomResize.
-	if maxTargets := spell.MaxTargets; maxTargets > 0 && uint32(len(targets)) > maxTargets {
+	maxTargets := spell.MaxTargets
+	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(m), spellAuraModMaxAffectedTargets, spell))
+	if maxTargets > 0 && uint32(len(targets)) > maxTargets {
 		rand.Shuffle(len(targets), func(a, b int) { targets[a], targets[b] = targets[b], targets[a] })
 		targets = targets[:maxTargets]
 	}
