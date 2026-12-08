@@ -599,6 +599,13 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	if m.VehicleGUID != 0 {
 		s.removeDepartingCreatureVehicleSeat(ctx, mapID, instanceID, m)
 	}
+	// Unit::RemoveFromWorld (Unit.cpp:9793): a removed creature's
+	// foreign single-target auras come off (newPhase 0 removes
+	// unconditionally) and single-target auras it cast on others drop
+	// with it, so a despawned caster leaves no orphaned single-target
+	// aura behind. The player logout path is covered in effect by
+	// clearActiveAuras + sweepOwnedAurasOnLeaveWorld (characters.go).
+	s.removeNotOwnSingleTargetAuras(guid, mapID, instanceID, 0)
 	// Unit::RemoveFromWorld (Unit.cpp:9795): a removed creature's
 	// owned game objects are all deleted (Unit::RemoveAllGameObjects,
 	// Unit.cpp:5287) — slot summons included — instead of lingering
@@ -2262,18 +2269,23 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.removeCreatureAurasWithMechanic(auraKey(), mask)
 		return nil, nil
 	}
-	// RemoveAurasDueToSpell(spellId) is Unit::RemoveAurasDueToSpell
-	// (Unit.cpp) for handler creatures: drops the spell's aura
-	// regardless of caster, via the removeCreatureAura remove path
-	// (charm/possess/vehicle/taunt/feign-death legs and the
-	// presence-only Lua-AddAura set are both cleared). Backs the
-	// salanar MIOS overtake strip (chapter1.cpp:819).
+	// RemoveAurasDueToSpell(spellId[, casterGUID]) is
+	// Unit::RemoveAurasDueToSpell (Unit.cpp:3903) for handler creatures:
+	// drops the spell's aura, keeping only the named caster's when a
+	// caster GUID is passed (0/absent keeps the unfiltered behavior), via
+	// the removeCreatureAuraFromCaster remove path (charm/possess/vehicle/
+	// taunt/feign-death legs and the presence-only Lua-AddAura set are both
+	// cleared). Backs the salanar MIOS overtake strip (chapter1.cpp:819).
 	methods["RemoveAurasDueToSpell"] = func(_ context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.removeCreatureAura(auraKey(), spell)
+		var casterGUID uint64
+		if len(args) >= 2 {
+			casterGUID = luaObjectGUID(args[1])
+		}
+		s.removeCreatureAuraFromCaster(auraKey(), spell, casterGUID)
 		return nil, nil
 	}
 	// GetAura is Unit::GetAura (UnitMethods.h) for handler creatures:
@@ -2622,19 +2634,22 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return nil, nil
 	}
 	// RemoveAuraFromStack(spellId[, casterGUID]) is Unit::RemoveAuraFromStack
-	// (Unit.cpp:3917) on the creature surface: one stack comes off the named
+	// (Unit.cpp:3919) on the creature surface: one stack comes off the named
 	// aura (Aura::ModStackAmount(-1), SpellAuras.cpp:1030) and the aura is
 	// removed when the last stack goes; returns true when the aura is gone
-	// (absent included). The C++ caster-GUID argument is accepted and
-	// ignored: the Go aura store holds one aura per spell per unit, so there
-	// is no same-spell second instance to disambiguate. Backs the gaseous
-	// bloat periodic arm (boss_professor_putricide.cpp:815-826).
+	// (absent included). The C++ caster-GUID argument is honored: a
+	// mismatched caster leaves the aura untouched and reports not gone.
+	// Backs the gaseous bloat periodic arm (boss_professor_putricide.cpp:815-826).
 	methods["RemoveAuraFromStack"] = func(_ context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		return []any{s.removeCreatureAuraFromStack(auraKey(), spell)}, nil
+		var casterGUID uint64
+		if len(args) >= 2 {
+			casterGUID = luaObjectGUID(args[1])
+		}
+		return []any{s.removeCreatureAuraFromStack(auraKey(), spell, casterGUID)}, nil
 	}
 	// RemoveMovementImpairingAuras is Unit::RemoveMovementImpairingAuras
 	// (Unit.cpp:4193-4213) on the creature surface: withRoot=true drops

@@ -5939,7 +5939,7 @@ func (s *session) handleListStabledPets(ctx context.Context, payload []byte) boo
 	// (C++ removes SPELL_AURA_MOUNTED; stabling while mounted deleted the pet).
 	if s.isPlayerMounted() {
 		for _, aura := range s.loadedAuras() {
-			if aura != nil && aura.AuraType == spellAuraMounted {
+			if aura != nil && s.server.auraHasEffectType(aura, spellAuraMounted) {
 				s.removeAura(aura.SpellID)
 			}
 		}

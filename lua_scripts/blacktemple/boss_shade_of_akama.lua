@@ -555,7 +555,7 @@ RegisterCreatureGossipEvent(ENTRY_AKAMA_SHADE, 2, akamaShadeGossipSelect)
 -- C++ Unit::RemoveAuraFromStack (Unit.cpp:3919) finds the first
 -- aura of that spell and ModStackAmount(-1, DEFAULT) — the aura is
 -- removed only when the count hits 0 (SpellAuras.cpp:1030-1044).
--- No RemoveAuraFromStack bridge exists in Go, but the hodir
+-- A RemoveAuraFromStack bridge exists in Go (creature/player), but the hodir
 -- biting-cold precedent (boss_hodir.lua:737-758) is the exact twin:
 -- aura:SetStackAmount(n-1) above the last stack, aura:Remove() at
 -- it (RemoveAura would drop all stacks). GetAura returns nil for

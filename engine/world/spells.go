@@ -8050,7 +8050,7 @@ func (s *session) addSessionComboPoints(targetGUID uint64, count int8) {
 }
 
 // auraHasEffectType is the per-effect twin of the stored-AuraType test
-// for Unit::RemoveAurasByType (Unit.cpp:3884, :4067): C++ registers one
+// for Unit::RemoveAurasByType (Unit.cpp:4067): C++ registers one
 // m_modAuras entry per effect (_RegisterAuraEffect, Unit.cpp:3673-3678),
 // so a spell is removable by type when ANY live effect has that type.
 // Go stores a single AuraType per record (the first/mounted-preferred
@@ -39928,6 +39928,31 @@ func (s *session) removeAura(spellID uint32) {
 	s.removeAuraWithMode(spellID, auraRemoveByDefault)
 }
 
+// removeAuraFromCaster is the caster-filtered arm of
+// Unit::RemoveAurasDueToSpell (Unit.cpp:3903): the spell's aura comes off
+// only when its caster matches casterGUID (0 keeps the unfiltered
+// behavior). The caster check rides the removeAurasDueToItemSpell
+// pattern — read under castMu, remove outside it — so a second live
+// aura of the same spell from another caster survives, which the plain
+// removeAura would wrongly strip. Single-slot maps still bound the
+// match to the one stored record.
+func (s *session) removeAuraFromCaster(spellID uint32, casterGUID uint64) {
+	if casterGUID == 0 {
+		s.removeAura(spellID)
+		return
+	}
+	if s == nil {
+		return
+	}
+	s.castMu.Lock()
+	aura := s.activeAuras[spellID]
+	match := aura != nil && aura.CasterGUID == casterGUID
+	s.castMu.Unlock()
+	if match {
+		s.removeAura(spellID)
+	}
+}
+
 // stopCastingCharm is Player::StopCastingCharm (Player.cpp:20940-20973):
 // a ghouled player removes the Raise Ally aura and returns; otherwise the
 // single charmed unit is released — a puppet is UnSummoned (despawned), a
@@ -40356,7 +40381,7 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			s.unstunCharmedUnit()
 		}
 		for _, a := range s.loadedAuras() {
-			if a != nil && !a.Stopped && a.AuraType == spellAuraMounted {
+			if a != nil && !a.Stopped && s.server.auraHasEffectType(a, spellAuraMounted) {
 				s.removeAura(a.SpellID)
 			}
 		}
@@ -51542,6 +51567,28 @@ func (s *Server) clearCreatureFeignDeath(key creatureAuraKey) {
 
 func (s *Server) removeCreatureAura(key creatureAuraKey, spellID uint32) {
 	s.removeCreatureAuraWithMode(key, spellID, auraRemoveByDefault)
+}
+
+// removeCreatureAuraFromCaster is the creature-target twin of session
+// removeAuraFromCaster (Unit::RemoveAurasDueToSpell, Unit.cpp:3903):
+// the spell's aura comes off only when its caster matches casterGUID
+// (0 keeps the unfiltered behavior). Same lock pattern as the session
+// twin — read under auraMu, remove outside it.
+func (s *Server) removeCreatureAuraFromCaster(key creatureAuraKey, spellID uint32, casterGUID uint64) {
+	if casterGUID == 0 {
+		s.removeCreatureAura(key, spellID)
+		return
+	}
+	if s == nil {
+		return
+	}
+	s.auraMu.Lock()
+	aura := s.activeCreatureAuras[key][spellID]
+	match := aura != nil && aura.CasterGUID == casterGUID
+	s.auraMu.Unlock()
+	if match {
+		s.removeCreatureAura(key, spellID)
+	}
 }
 
 // removeCreatureAurasByType is the creature-target twin of session

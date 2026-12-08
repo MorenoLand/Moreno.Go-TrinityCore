@@ -4347,7 +4347,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				// trigger instead. Lua-off fallback twin of the
 				// oculus.lua event-6 handler: the Lua hook vetoes first
 				// when loaded, so this never double-fires.
-				if s.removePlayerAuraFromStack(50241) {
+				if s.removePlayerAuraFromStack(50241, 0) {
 					s.removeAura(auraSpell.ID)
 				}
 				continue
@@ -4368,7 +4368,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				s.castSpellDirect(ctx, 50422, s.playerGUID)
 				s.triggeredByAuraCast = false
 				s.triggeredByAuraSpell = 0
-				_ = s.removePlayerAuraFromStack(50421)
+				_ = s.removePlayerAuraFromStack(50421, 0)
 				continue
 			}
 			if auraSpell.ID == 23552 && i == 0 && eff.Aura == spellAuraProcTriggerSpell {
@@ -4453,7 +4453,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				// precedent). No Lua ev6 twin: ev6 carries no
 				// RemoveAuraFromStack bridge. DORMANT until Spell.dbc
 				// ships the 55198 proc entry.
-				_ = s.removePlayerAuraFromStack(55166)
+				_ = s.removePlayerAuraFromStack(55166, 0)
 				continue
 			}
 			if auraSpell.ID == 67151 && i == 0 && eff.Aura == spellAuraProcTriggerSpell {
@@ -4593,7 +4593,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				// (procEvent:GetSpellId) vetoes this leg via return
 				// true. DORMANT until Spell.dbc ships the 24658 proc
 				// entry.
-				_ = s.removePlayerAuraFromStack(24659)
+				_ = s.removePlayerAuraFromStack(24659, 0)
 				continue
 			}
 			if auraSpell.ID == 24661 && i == 0 && eff.Aura == spellAuraDummy {
@@ -4604,7 +4604,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				// in spell_item.lua (procEvent:GetSpellId) vetoes this
 				// leg via return true. DORMANT until Spell.dbc ships
 				// the 24661 proc entry.
-				_ = s.removePlayerAuraFromStack(24662)
+				_ = s.removePlayerAuraFromStack(24662, 0)
 				continue
 			}
 			if (auraSpell.ID == 37447 || auraSpell.ID == 61062) && i == 1 && eff.Aura == spellAuraOverrideClassScripts {
@@ -4636,7 +4636,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				// spell_mage.lua. No Lua ev6 twin: ev6 carries no
 				// RemoveAuraFromStack bridge. DORMANT until Spell.dbc
 				// ships the 74396 proc entry.
-				_ = s.removePlayerAuraFromStack(74396)
+				_ = s.removePlayerAuraFromStack(74396, 0)
 				continue
 			}
 			if auraSpell.ID == 54646 && i == 0 && eff.Aura == spellAuraModSpellCritChance {
@@ -4727,14 +4727,20 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				// Lua ev6 twin: ev6 carries no aura-type removal.
 				// DORMANT until Spell.dbc ships the 56374 proc
 				// entry.
-				var ids []uint32
+				var auras []*activeAura
 				s.castMu.Lock()
 				for _, a := range s.activeAuras {
-					if a != nil && !a.Positive && a.AuraType == spellAuraHasteSpells {
-						ids = append(ids, a.SpellID)
+					if a != nil && !a.Positive {
+						auras = append(auras, a)
 					}
 				}
 				s.castMu.Unlock()
+				var ids []uint32
+				for _, a := range auras {
+					if s.server.auraHasEffectType(a, spellAuraHasteSpells) {
+						ids = append(ids, a.SpellID)
+					}
+				}
 				for _, id := range ids {
 					s.removeAura(id)
 				}

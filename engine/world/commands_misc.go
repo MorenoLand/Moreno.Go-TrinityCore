@@ -1791,7 +1791,7 @@ func (s *session) handleCmdDismount(ctx context.Context, args []string) bool {
 		return true
 	}
 	for _, aura := range target.loadedAuras() {
-		if aura != nil && aura.AuraType == spellAuraMounted {
+		if aura != nil && s.server.auraHasEffectType(aura, spellAuraMounted) {
 			target.removeAura(aura.SpellID)
 		}
 	}

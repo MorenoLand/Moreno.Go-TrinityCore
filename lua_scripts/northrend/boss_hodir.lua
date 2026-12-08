@@ -1072,8 +1072,8 @@ end
 -- self triggered with the damage as BP0 (CastSpellExtraArgs
 -- AddSpellBP0, TRIGGERED_FULL_MASK); if the caster is moving,
 -- RemoveAuraFromStack(62039) drops ONE stack — SetStackAmount(n-1)
--- with aura:Remove() at the last stack is the exact twin (Lua has
--- no RemoveAuraFromStack bridge; RemoveAura would drop all stacks).
+-- with aura:Remove() at the last stack is the exact twin (the bridge
+-- exists on creature/player; RemoveAura would drop all stacks).
 -- PORTED tick 367 via RegisterAuraEvent.
 local function bitingColdDotTick(event, aura, target)
     local caster = aura:GetCaster()

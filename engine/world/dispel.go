@@ -1036,8 +1036,14 @@ func rescaleAuraAmountsByStack(aura *activeAura, oldCount, newCount uint32) {
 // SPELL_ATTR7_DISPEL_CHARGES, or one stack (Aura::ModStackAmount,
 // SpellAuras.cpp:1030) otherwise; the aura survives until its last
 // charge/stack is gone. Returns true when the aura was fully removed.
-// Go has no AuraScript infra, so the OnDispel/AfterDispel hooks and the
-// script-mutable DispelInfo charge count are vacuous (one per success).
+// The OnDispel/AfterDispel hooks fire at the dispel callers
+// (dispelEffectAsCaster, creatureDispelPlayerTarget) from a pre-decrement
+// snapshot, not here: this helper decrements one charge/stack per call,
+// so a multi-charge dispel fires the hooks once per roll instead of once
+// per aura like the C++ aggregated call (Unit.cpp:3936, D-U3-1 carry).
+// There is no DispelInfo count to thread through the veto either —
+// fireAuraBeforeDispel returns a bool, so scripts can only veto the
+// whole decrement, never a partial charge count.
 func (ts *session) dispelPlayerAuraCharge(spellID uint32) bool {
 	ts.castMu.Lock()
 	aura := ts.activeAuras[spellID]
@@ -1187,15 +1193,18 @@ func (s *session) dispelCreatureAuraCharge(key creatureAuraKey, spellID uint32, 
 }
 
 // removeCreatureAuraFromStack mirrors Unit::RemoveAuraFromStack
-// (Unit.cpp:3917) for a creature aura: one stack comes off
+// (Unit.cpp:3919) for a creature aura: one stack comes off
 // (Aura::ModStackAmount(-1), SpellAuras.cpp:1030) and the aura is removed
 // when the last stack goes. Returns true when the aura is gone (absent
 // included: RemoveAuraFromStack on a missing aura is a no-op and the
 // caller's HasAura check then reads false). The survivor's amounts rescale
 // with the stack loss and the wire update rides the aura's own caster GUID,
 // the dispelCreatureAuraCharge pattern with a default-mode removal instead
-// of the dispel BY_ENEMY_SPELL one.
-func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32) bool {
+// of the dispel BY_ENEMY_SPELL one. A nonzero casterGUID keeps only that
+// caster's aura (Unit.cpp:3925): a mismatched caster leaves the aura
+// untouched and reports not gone, so the gaseous-bloat periodic arm
+// (boss_professor_putricide.cpp:815) cannot pop another caster's stack.
+func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32, casterGUID uint64) bool {
 	if s == nil || key.GUID == 0 || spellID == 0 {
 		return true
 	}
@@ -1203,6 +1212,10 @@ func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32
 	var aura *activeAura
 	if s.activeCreatureAuras != nil {
 		aura = s.activeCreatureAuras[key][spellID]
+	}
+	if aura != nil && casterGUID != 0 && aura.CasterGUID != casterGUID {
+		s.auraMu.Unlock()
+		return false
 	}
 	if aura != nil && !aura.Stopped && aura.StackCount > 1 {
 		oldCount := uint32(aura.StackCount)
@@ -1223,9 +1236,9 @@ func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32
 			count = auraWireStackCount(aura)
 		}
 	}
-	casterGUID := uint64(0)
+	auraCasterGUID := uint64(0)
 	if aura != nil {
-		casterGUID = aura.CasterGUID
+		auraCasterGUID = aura.CasterGUID
 	}
 	s.auraMu.Unlock()
 
@@ -1233,7 +1246,7 @@ func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32
 		s.removeCreatureAura(key, spellID)
 		return true
 	}
-	updatePkt := protocol.BuildAuraUpdateWithStack(key.GUID, casterGUID, slot, spellID, false, positive, 0, 0, 1, count)
+	updatePkt := protocol.BuildAuraUpdateWithStack(key.GUID, auraCasterGUID, slot, spellID, false, positive, 0, 0, 1, count)
 	s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_AURA_UPDATE), updatePkt, key.Map, key.InstanceID, key.GUID)
 	return false
 }
@@ -1299,20 +1312,39 @@ func (s *Server) modCreatureAuraStacks(key creatureAuraKey, spellID uint32, delt
 	s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_AURA_UPDATE), updatePkt, key.Map, key.InstanceID, key.GUID)
 }
 
+// playerAuraCasterMatches reports whether the session holds an aura of
+// spellID cast by casterGUID (0 matches any caster; absent reads false).
+// The guard for the smart-action stack-pop loop below: a mismatched caster
+// never pops, so an unbounded pop loop must not start on it.
+func (s *session) playerAuraCasterMatches(spellID uint32, casterGUID uint64) bool {
+	if s == nil || spellID == 0 {
+		return false
+	}
+	s.castMu.Lock()
+	defer s.castMu.Unlock()
+	aura := s.activeAuras[spellID]
+	return aura != nil && (casterGUID == 0 || aura.CasterGUID == casterGUID)
+}
+
 // removePlayerAuraFromStack mirrors Unit::RemoveAuraFromStack
-// (Unit.cpp:3917) for a player aura: one stack comes off
+// (Unit.cpp:3919) for a player aura: one stack comes off
 // (Aura::ModStackAmount(-1), SpellAuras.cpp:1030) and the aura is removed
 // when the last stack goes. Returns true when the aura is gone (absent
 // included: RemoveAuraFromStack on a missing aura is a no-op and the
 // caller's HasAura check then reads false). The dispelPlayerAuraCharge
 // stack branch with a default-mode removal instead of the dispel
-// BY_ENEMY_SPELL one.
-func (s *session) removePlayerAuraFromStack(spellID uint32) bool {
+// BY_ENEMY_SPELL one. A nonzero casterGUID keeps only that caster's aura
+// (Unit.cpp:3925), same gate as the creature twin.
+func (s *session) removePlayerAuraFromStack(spellID uint32, casterGUID uint64) bool {
 	if s == nil || spellID == 0 {
 		return true
 	}
 	s.castMu.Lock()
 	aura := s.activeAuras[spellID]
+	if aura != nil && casterGUID != 0 && aura.CasterGUID != casterGUID {
+		s.castMu.Unlock()
+		return false
+	}
 	if aura != nil && !aura.Stopped && aura.StackCount > 1 {
 		// Aura::ModStackAmount(-1): the aura loses one stack and
 		// survives while stacks remain; no timer refresh on decrement.
@@ -3021,12 +3053,11 @@ func (s *session) handleEffectDispelMechanic(ctx context.Context, targetGUID uin
 
 		for _, spID := range toRemove {
 			// Mass-dispel removal: AURA_REMOVE_BY_ENEMY_SPELL.
-			snap := s.server.dispelAuraSnapshot(targetSess, creatureAuraKey{}, spID)
+			// EffectDispelMechanic (SpellEffects.cpp:4733) removes via
+			// RemoveAura, not RemoveAurasDueToSpellByDispel, so no
+			// AfterDispel hook fires here — Unit.cpp:3955 is the only
+			// CallScriptAfterDispel site in-tree.
 			targetSess.dispelPlayerAura(spID)
-			if snap != nil && s.server != nil {
-				ref := s.server.dispelAuraRef(targetSess, creatureAuraKey{}, spID, snap, mapID, instanceID)
-				s.server.fireAuraDispel(ctx, spID, ref.luaAuraObject(), targetSess.luaPlayer(), s.server.luaUnitObjectForGUID(mapID, instanceID, s.playerGUID))
-			}
 		}
 	} else if targetGUID != 0 && s.server != nil {
 		// SpellEffects.cpp:4749 keys offensiveness on IsFriendlyTo(m_caster)
@@ -3079,13 +3110,9 @@ func (s *session) handleEffectDispelMechanic(ctx context.Context, targetGUID uin
 		}
 
 		for _, item := range toRemove {
-			// Mass-dispel removal: AURA_REMOVE_BY_ENEMY_SPELL.
-			snap := s.server.dispelAuraSnapshot(nil, key, item.spellID)
+			// Mass-dispel removal: AURA_REMOVE_BY_ENEMY_SPELL, no
+			// AfterDispel hook (see the player-victim leg above).
 			s.dispelCreatureAura(key, item.spellID, item.slot)
-			if snap != nil && s.server != nil {
-				ref := s.server.dispelAuraRef(nil, key, item.spellID, snap, key.Map, key.InstanceID)
-				s.server.fireAuraDispel(ctx, item.spellID, ref.luaAuraObject(), s.server.luaUnitObjectForGUID(key.Map, key.InstanceID, targetGUID), s.server.luaUnitObjectForGUID(key.Map, key.InstanceID, s.playerGUID))
-			}
 		}
 	}
 }

@@ -2208,7 +2208,7 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	}
 	if !allowMount {
 		for _, aura := range s.loadedAuras() {
-			if aura != nil && aura.AuraType == spellAuraMounted {
+			if aura != nil && s.server.auraHasEffectType(aura, spellAuraMounted) {
 				s.removeAura(aura.SpellID)
 			}
 		}

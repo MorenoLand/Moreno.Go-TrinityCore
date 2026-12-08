@@ -2549,7 +2549,10 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 	}
 
 	if buffSpell > 0 && s.player != nil {
-		s.removeAura(buffSpell)
+		// Totem::UnSummon (Totem.cpp:132) removes the totem's aura from
+		// its owner keyed on the totem's own GUID, so a same-spell buff
+		// from another caster survives.
+		s.removeAuraFromCaster(buffSpell, totemGUID)
 	}
 
 	// Totem::UnSummon (Totem.cpp): destroying a Sentry Totem (entry 3968)
@@ -2586,7 +2589,7 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 		}
 		s.server.sessionsMu.RUnlock()
 		for _, other := range doomed {
-			other.removeAura(buffSpell)
+			other.removeAuraFromCaster(buffSpell, totemGUID)
 		}
 	}
 

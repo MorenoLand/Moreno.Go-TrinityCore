@@ -3554,17 +3554,23 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.removeAurasWithMechanic(mask)
 		return nil, nil
 	}
-	// RemoveAurasDueToSpell(spellId) is Unit::RemoveAurasDueToSpell
-	// (Unit.cpp) for players: drops the spell's aura regardless of
-	// caster, via the session removeAura path. Backs the salanar MIOS
-	// realm-of-shadows strip (chapter1.cpp:827) and the gothik-adjacent
-	// eye-of-acherus arms (chapter1.cpp:449-450).
+	// RemoveAurasDueToSpell(spellId[, casterGUID]) is
+	// Unit::RemoveAurasDueToSpell (Unit.cpp:3903) for players: drops the
+	// spell's aura, keeping only the named caster's when a caster GUID is
+	// passed (0/absent keeps the unfiltered behavior), via the session
+	// removeAuraFromCaster path. Backs the salanar MIOS realm-of-shadows
+	// strip (chapter1.cpp:827) and the gothik-adjacent eye-of-acherus
+	// arms (chapter1.cpp:449-450).
 	methods["RemoveAurasDueToSpell"] = func(_ context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.removeAura(spell)
+		var casterGUID uint64
+		if len(args) >= 2 {
+			casterGUID = luaObjectGUID(args[1])
+		}
+		s.removeAuraFromCaster(spell, casterGUID)
 		return nil, nil
 	}
 	// IsFriendlyTo(target) is WorldObject::IsFriendlyTo
@@ -4504,7 +4510,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			return nil, nil
 		}
 		for _, aura := range s.loadedAuras() {
-			if aura != nil && aura.AuraType == spellAuraMounted {
+			if aura != nil && s.server.auraHasEffectType(aura, spellAuraMounted) {
 				s.removeAura(aura.SpellID)
 			}
 		}
@@ -4978,15 +4984,21 @@ func (s *session) luaPlayer() *scripting.Object {
 		return nil, nil
 	}
 	// RemoveAuraFromStack(spellId[, casterGUID]) is Unit::RemoveAuraFromStack
-	// (Unit.cpp:3917) for players: the session twin of the handler-creature
-	// method (lua_creature_events.go). Backs the gaseous bloat periodic arm
+	// (Unit.cpp:3919) for players: the session twin of the handler-creature
+	// method (lua_creature_events.go). The caster GUID is honored — a
+	// mismatched caster leaves the aura untouched and reports not gone.
+	// Backs the gaseous bloat periodic arm
 	// (boss_professor_putricide.cpp:815-826).
 	methods["RemoveAuraFromStack"] = func(_ context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		return []any{s.removePlayerAuraFromStack(spell)}, nil
+		var casterGUID uint64
+		if len(args) >= 2 {
+			casterGUID = luaObjectGUID(args[1])
+		}
+		return []any{s.removePlayerAuraFromStack(spell, casterGUID)}, nil
 	}
 	// RemoveAurasByType is Unit::RemoveAurasByType (Unit.cpp:4067) for
 	// players: every live engine-applied aura whose stored AuraType

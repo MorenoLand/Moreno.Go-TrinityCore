@@ -3970,12 +3970,22 @@ func (s *Server) smartActionSound(ctx context.Context, motion *creatureMotion, s
 // plain remove legs are the live ones; the charge leg rides
 // ModCharges(-charges, AURA_REMOVE_BY_EXPIRE) via modCreatureAuraStacks
 // (creature) / repeated stack pops (player), and the spell-0 leg sweeps
-// every live aura id. An onlyOwnedAuras row would need a caster-filtered
-// removal twin Go does not have — it falls back to unfiltered, documented.
+// every live aura id. An onlyOwnedAuras row passes the script creature's
+// GUID as the caster filter (SmartScript.cpp:893-898), so only auras the
+// creature itself cast come off; a null script creature skips the action
+// like the C++ break.
 func (s *Server) smartActionRemoveAuras(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	targets := s.smartTargets(ctx, motion, st, ev, invokerGUID)
 	spellID := ev.row.actionParam1
 	charges := ev.row.actionParam2
+	onlyOwnedAuras := ev.row.actionParam3 != 0
+	casterGUID := uint64(0)
+	if onlyOwnedAuras {
+		if motion == nil {
+			return
+		}
+		casterGUID = motion.GUID
+	}
 	for _, tgt := range targets {
 		if tgt.isPlayer {
 			sess := s.findSessionByGUID(tgt.guid)
@@ -3988,20 +3998,23 @@ func (s *Server) smartActionRemoveAuras(ctx context.Context, motion *creatureMot
 					if id == 0 {
 						break
 					}
-					for !sess.removePlayerAuraFromStack(id) {
+					for !sess.removePlayerAuraFromStack(id, 0) {
 					}
 				}
 				continue
 			}
 			if charges > 0 {
 				for i := uint32(0); i < charges; i++ {
-					if sess.removePlayerAuraFromStack(spellID) {
+					if sess.removePlayerAuraFromStack(spellID, casterGUID) {
 						break
 					}
 				}
 				continue
 			}
-			for !sess.removePlayerAuraFromStack(spellID) {
+			if !sess.playerAuraCasterMatches(spellID, casterGUID) {
+				continue
+			}
+			for !sess.removePlayerAuraFromStack(spellID, casterGUID) {
 			}
 			continue
 		}
@@ -4026,10 +4039,10 @@ func (s *Server) smartActionRemoveAuras(ctx context.Context, motion *creatureMot
 			continue
 		}
 		if charges > 0 {
-			s.modCreatureAuraStacks(key, spellID, -int32(charges), auraRemoveByExpire, 0)
+			s.modCreatureAuraStacks(key, spellID, -int32(charges), auraRemoveByExpire, casterGUID)
 			continue
 		}
-		s.removeCreatureAura(key, spellID)
+		s.removeCreatureAuraFromCaster(key, spellID, casterGUID)
 	}
 }
 

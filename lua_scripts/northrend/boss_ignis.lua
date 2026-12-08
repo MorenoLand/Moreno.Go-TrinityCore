@@ -71,7 +71,7 @@
 -- construct's DamageTaken (ev9, boss_ignis.cpp:327-335). LATENT: the
 -- BRITTLE aura machine is unported, so the leg cannot fire yet and
 -- the Go gate is fail-closed. The RemoveAuraFromStack leg in the same
--- DoAction has no bridge and stays out.
+-- DoAction stays out (bridge exists; the machine is unported).
 -- JustSummoned — PORTED 2026-11-03 (ignisJustSummoned, event 19):
 -- construct setup (SetFaction/SetReactState/RemoveFlag x4) +
 -- EngageWithTarget(victim) (the AttackStart twin) + DoZoneInCombat +
@@ -83,8 +83,8 @@
 -- EVENT_SCORCH summon site.
 -- DoAction(ACTION_REMOVE_BUFF 20) — PORTED 2026-11-08 (tick 417,
 -- ignisDoAction below): the GameTime <5s shattered window + SetData
--- latch; RemoveAuraFromStack(SPELL_STRENGHT 64473) has no bridge and
--- stays out. The sender is the iron construct's DamageTaken
+-- latch; RemoveAuraFromStack(SPELL_STRENGHT 64473) stays out (bridge
+-- exists; the BRITTLE machine is unported). The sender is the iron construct's DamageTaken
 -- (boss_ignis.cpp:327-335), ported as ironConstructDamageTaken below.
 -- EVENT_SLAG_POT (:227-:236) — Talk(SAY_SLAG_POT 2) +
 -- SelectTarget(Random,1,100,true) + DoCast(target, SPELL_GRAB

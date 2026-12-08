@@ -448,7 +448,7 @@ func (s *session) removeOtherShapeshiftAuras(exceptSpellID uint32) {
 	}
 	var ids []uint32
 	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraModShapeshift || aura.SpellID == exceptSpellID {
+		if aura == nil || aura.Stopped || !s.server.auraHasEffectType(aura, spellAuraModShapeshift) || aura.SpellID == exceptSpellID {
 			continue
 		}
 		ids = append(ids, aura.SpellID)

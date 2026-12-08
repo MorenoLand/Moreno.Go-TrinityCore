@@ -6493,14 +6493,12 @@ func (s *Server) creatureDispelMechanicPlayerTarget(m *creatureMotion, eff wotlk
 		}
 	}
 	for _, spID := range toRemove {
-		snap := s.dispelAuraSnapshot(targetSess, creatureAuraKey{}, spID)
+		// Mass-dispel removal: AURA_REMOVE_BY_ENEMY_SPELL.
+		// EffectDispelMechanic (SpellEffects.cpp:4733) removes via
+		// RemoveAura, not RemoveAurasDueToSpellByDispel, so no
+		// AfterDispel hook fires here — Unit.cpp:3955 is the only
+		// CallScriptAfterDispel site in-tree.
 		targetSess.dispelPlayerAura(spID)
-		// RegisterAuraEvent OnDispel (Aura::CallScriptAfterDispel,
-		// Unit.cpp:3955): the dispeller is the wild creature.
-		if snap != nil {
-			ref := s.dispelAuraRef(targetSess, creatureAuraKey{}, spID, snap, mapID, instanceID)
-			s.fireAuraDispel(context.Background(), spID, ref.luaAuraObject(), targetSess.luaPlayer(), s.luaUnitObjectForGUID(m.Map, m.InstanceID, m.GUID))
-		}
 	}
 }
 
@@ -8211,6 +8209,12 @@ func (s *Server) creatureTriggerSpellLaunchTarget(ctx context.Context, m *creatu
 				ts.castSpellDirect(ctx, spellLesserInvisibility, targetGUID)
 			} else if tm := s.findCreatureMotion(m.Map, m.InstanceID, targetGUID); tm != nil {
 				s.removeCreatureMovementImpairingAuras(tm, true)
+				// Demonic Empowerment (SpellEffects.cpp:905-911) strips
+				// MOD_STALKED + MOD_STUN from any unitTarget, not just
+				// players — the creature leg was missing both.
+				key := creatureAuraKeyForMotion(tm)
+				s.removeCreatureAurasByType(key, spellAuraModStalked)
+				s.removeCreatureAurasByType(key, spellAuraModStun)
 				s.castCreatureSpellInternal(ctx, tm, spellLesserInvisibility, tm.GUID, true)
 			}
 			return
@@ -13082,7 +13086,7 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 				// the DBC trigger instead. Lua-off fallback twin of the
 				// oculus.lua event-6 handler: the Lua hook vetoes first
 				// when loaded, so this never double-fires.
-				if s.removeCreatureAuraFromStack(key, 50241) {
+				if s.removeCreatureAuraFromStack(key, 50241, 0) {
 					s.removeCreatureAura(key, auraSpell.ID)
 				}
 				continue
