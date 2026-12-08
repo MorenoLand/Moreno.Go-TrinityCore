@@ -346,13 +346,19 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			if name == "IsWithinDistInMap" && objectMapID(object) != objectMapID(other) {
 				return []any{false}, nil
 			}
-			return []any{float64(objectDistance(object, other, false)) <= distance}, nil
+			// WorldObject::_IsWithinDist (Object.cpp:1147-1167) tests
+			// strict < on the squared distance (Position::IsInDist,
+			// Position.h:146-148); the combat-reach fold and the
+			// InSamePhase leg stay unmodeled — generic objects carry
+			// neither reach nor phase in Fields.
+			return []any{float64(objectDistance(object, other, false)) < distance}, nil
 		}, true
 	case "IsWithinDist3d", "IsWithinDist2d":
 		// Point forms (WorldObjectMethods.h): IsWithinDist3d(x, y, z, dist)
 		// is IsInDist(x, y, z, dist + own reach) and IsWithinDist2d(x, y,
 		// dist) the 2D twin. Generic objects carry no reach in Fields,
-		// so the reach term is 0 and the check is exact distance <= dist.
+		// so the reach term is 0 and the check is exact distance < dist
+		// (Position::IsInDist, Position.h:146-148, strict).
 		// Previously these fell into the object+distance shape and errored
 		// on a numeric first argument.
 		return func(_ context.Context, args []any) ([]any, error) {
@@ -381,7 +387,8 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				dz := float64(objectFloat(object, "Z")) - point[2]
 				dist = math.Sqrt(dx*dx + dy*dy + dz*dz)
 			}
-			return []any{dist <= point[need-1]}, nil
+			// Position::IsInDist (Position.h:146-148) is strict <.
+			return []any{dist < point[need-1]}, nil
 		}, true
 	case "IsInRange":
 		// Object band form (Object.cpp:1329): IsInRange(target, minRange,

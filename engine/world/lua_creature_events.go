@@ -1363,9 +1363,32 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		_, _ = s.Features.Scripts.TriggerUniqueCreatureEvent(ctx, motion.GUID, motion.InstanceID, scripting.CreatureEventOnSetGUID, setArgs...)
 		return nil, nil
 	}
+	// IsInFront(target[, arc]) is WorldObject::isInFront(target, arc) =
+	// HasInArc(arc, target) (Object.cpp:1412-1415), the event-surface twin
+	// of the session bridge (lua_objects.go:3168); Eluna's arc defaults
+	// to pi. The target is a Lua object with X/Y fields or raw x, y
+	// numbers; self is always in its own front arc.
+	methods["IsInFront"] = func(_ context.Context, args []any) ([]any, error) {
+		tx, ty, targetGUID, ok := backArcTarget(args)
+		if !ok {
+			return nil, fmt.Errorf("target is required")
+		}
+		if targetGUID != 0 && targetGUID == motion.GUID {
+			return []any{true}, nil // Position::HasInArc: always have self in arc (Position.cpp:120)
+		}
+		arc := float64(math.Pi)
+		if len(args) > 1 {
+			a, err := luaFloat32Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			arc = float64(a)
+		}
+		return []any{hasInArc(motion.Orientation, motion.X, motion.Y, tx, ty, arc)}, nil
+	}
 	// IsInBack(target[, arc]) is WorldObject::isInBack(target, arc) =
 	// !HasInArc(2*pi - arc, target) (Object.cpp:1417-1420), the event-surface
-	// twin of the session bridge (lua_objects.go:477-496); Eluna's arc
+	// twin of the session bridge (lua_objects.go:3193); Eluna's arc
 	// defaults to pi. The target is a Lua object with X/Y fields or raw
 	// x, y numbers; self is never in its own back arc. NOTE the direction:
 	// creature:IsInBack(victim) is victim-behind-creature; C++ gates of the
@@ -3224,13 +3247,6 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return nil, nil
 	}
-	// IsCasting is UnitMethods::IsCasting (UnitMethods.h:546-554):
-	// HasUnitState(UNIT_STATE_CASTING). Go creature casts are fire-and-forget
-	// (no in-flight cast state on the creature — the 2026-10-20 caststate
-	// axiom), so the handler-surface twin is the constant false twin of the
-	// session binding (lua_objects.go:342). Without it, ports calling
-	// target:IsCasting() on a non-player threat victim (halazzi's shock
-	// arm) nil-call and abort the timer chain mid-flight.
 	// IsCasting is UnitMethods::IsCasting (UnitMethods.h:546-554):
 	// HasUnitState(UNIT_STATE_CASTING), here the live CastingUntil
 	// window — the 2026-10-20 "no cast state" axiom is stale since the

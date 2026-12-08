@@ -4856,7 +4856,13 @@ func (s *session) luaPlayer() *scripting.Object {
 				return []any{nil}, nil
 			}
 			spellID, targetGUID = channel.SpellID, channel.TargetGUID
-			if s.server != nil {
+			// Unit::GetCurrentSpellCastTime (Unit.cpp:3235-3240) returns
+			// the frozen m_casttime — the modded value stamped at
+			// startChannel — not the raw DBC base. Triggered channels
+			// pass 0 to startChannel, so the DBC base is the fallback
+			// there (C++ still calc's a cast time for them).
+			castTimeMs = int32(channel.CastTimeMs)
+			if castTimeMs == 0 && s.server != nil {
 				castTimeMs = int32(s.server.aiSpellCastTimeMs(channel.Spell))
 			}
 		case 3:

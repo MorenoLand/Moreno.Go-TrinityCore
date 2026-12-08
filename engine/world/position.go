@@ -50,7 +50,12 @@ func normalizeOrientation(o float32) float32 {
 // Mirrors TrinityCore Position::HasInArc (Position.cpp:120).
 // An arc of math.Pi corresponds to a 180-degree frontal hemisphere (M_PI).
 // An arc of 2*math.Pi/3 corresponds to a 120-degree frontal cone.
+// The arc is normalized to [0, 2*pi) first (Position.cpp:127): an arc of
+// 2*pi becomes 0 (only exact-ahead passes) and a negative arc becomes a
+// wide one — without this, the isInBack composition (2*pi - arc) with an
+// arc of 0 would read as "everything is in front".
 func hasInArc(observerOri, observerX, observerY, targetX, targetY float32, arc float64) bool {
+	arc = float64(normalizeOrientation(float32(arc)))
 	dx := float64(targetX - observerX)
 	dy := float64(targetY - observerY)
 	angleToTarget := math.Atan2(dy, dx)

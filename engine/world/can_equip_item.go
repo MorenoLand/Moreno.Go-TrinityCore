@@ -434,7 +434,7 @@ func (s *session) canEquipItem(ctx context.Context, playerGUID uint64, slot uint
 		if s.isInCombat() && (data.Class == itemClassWeapon || data.InventoryType == invTypeRelic) && s.weaponChangeGCDUntil > time.Now().UnixMilli() {
 			return equipErrCantDoRightNow, 0
 		}
-		if s.nonMeleeCastInProgress() {
+		if s.isNonMeleeSpellCast() {
 			return equipErrCantDoRightNow, 0
 		}
 	}

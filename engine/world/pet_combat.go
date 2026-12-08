@@ -2526,10 +2526,11 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			canBlock = false
 			canDodge = false
 		}
-		if targetSess.nonMeleeCastInProgress() || victimIsControlled(s, true, targetSess, combatTarget{}) {
+		if targetSess.isNonMeleeSpellCast() || victimIsControlled(s, true, targetSess, combatTarget{}) {
 			// Unit::RollMeleeOutcomeAgainst's casting/cc'd victim arm
-			// (Unit.cpp:2238-2242): a victim mid cast-bar/channel or
-			// controlled (confused/stunned/fleeing — the 5/7/12 aura
+			// (Unit.cpp:2238-2242): a victim mid cast-bar/channel/
+			// auto-shot or controlled (confused/stunned/fleeing —
+			// the 5/7/12 aura
 			// twin) cannot parry/block/dodge.
 			canParry = false
 			canBlock = false
@@ -5651,6 +5652,9 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 			now := time.Now()
 			motion.CastingUntil = now.Add(time.Duration(castMs) * time.Millisecond)
 			motion.CastingMoveAllowed = spellIsMoveAllowedChannel(spell)
+			if isChanneledSpell(spell) {
+				motion.ChannelStartAt = now.Add(time.Duration(castMs) * time.Millisecond)
+			}
 			s.server.triggerPetGlobalCooldown(motion, spell, now)
 			s.server.cancelPendingCreatureCast(motion)
 			motion.PendingCastSpellID = spell.ID
@@ -6692,6 +6696,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 				motion.CastingUntil = channelUntil
 			}
 			motion.CastingMoveAllowed = spellIsMoveAllowedChannel(spell)
+			motion.ChannelStartAt = time.Now()
 		}
 	}
 	// SpellScript OnObjectAreaTargetSelect (Spell.cpp:1227) for a pet

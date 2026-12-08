@@ -1832,9 +1832,12 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 			s.server.clearGoSkillups(key)
 			newLoot = true
 		} else {
+			// No interrupt here: GO loot opens via the GameObject-use
+			// path, and neither Player::SendLoot nor that path
+			// interrupts casts (contrast the CMSG_LOOT twin in
+			// handleLoot, LootHandler.cpp:237-240).
 			loot.addViewer(s)
 			s.activeLoot = loot
-			s.interruptCurrentCast()
 			return s.finishLootOpen(ctx, loot)
 		}
 	}
@@ -1919,7 +1922,6 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 	}
 	loot.addViewer(s)
 	s.activeLoot = loot
-	s.interruptCurrentCast()
 	return s.finishLootOpen(ctx, loot)
 }
 
@@ -1983,10 +1985,14 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 		// HandleLootOpcode (LootHandler.cpp:237-239) interrupts the current
 		// cast after SendLoot returns, whatever its internal outcome was.
 		s.interruptCurrentCast()
+		s.interruptCurrentChannel()
+		s.cancelAutoRepeatOnInterrupt()
 		return s.sendLootReleaseResponse(targetGUID) == nil
 	}
 	if target.Health != 0 {
 		s.interruptCurrentCast()
+		s.interruptCurrentChannel()
+		s.cancelAutoRepeatOnInterrupt()
 		return s.sendLootReleaseResponse(targetGUID) == nil
 	}
 	// Player::SendLoot exploit fix (Player.cpp:8792-8796): a corpse whose
@@ -2002,6 +2008,8 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 	// never reach this handler, so no exemption is needed here.
 	if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, targetGUID); motion != nil && motion.Looted {
 		s.interruptCurrentCast()
+		s.interruptCurrentChannel()
+		s.cancelAutoRepeatOnInterrupt()
 		return s.sendLootError(targetGUID, 0) == nil
 	}
 	guid := uint32(targetGUID & 0x00FFFFFF)
@@ -2009,6 +2017,8 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 	stdKey := creatureWorldGUID(guid, creatureEntry)
 	if !s.server.creatureLootAllowed(target.Map, target.InstanceID, targetGUID, stdKey, s.playerGUID, s.groupID) {
 		s.interruptCurrentCast()
+		s.interruptCurrentChannel()
+		s.cancelAutoRepeatOnInterrupt()
 		// Player::SendLoot (Player.cpp:8911-8912): the permission-NONE arm sends
 		// the error with GetLootGUID(), which the entry DoLootRelease already
 		// cleared (player->SetLootGUID(ObjectGuid::Empty), LootHandler.cpp:262)
@@ -2040,6 +2050,8 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 	if !newLoot {
 		if !s.server.creatureLootAllowed(target.Map, target.InstanceID, targetGUID, stdKey, s.playerGUID, s.groupID) {
 			s.interruptCurrentCast()
+			s.interruptCurrentChannel()
+			s.cancelAutoRepeatOnInterrupt()
 			// Player::SendLoot (Player.cpp:8911-8912): the permission-NONE arm
 			// answers with the cleared loot GUID (0), not the corpse GUID —
 			// see the same-gate comment above.
@@ -2048,6 +2060,8 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 		loot.addViewer(s)
 		s.activeLoot = loot
 		s.interruptCurrentCast()
+		s.interruptCurrentChannel()
+		s.cancelAutoRepeatOnInterrupt()
 		return s.finishLootOpen(ctx, loot)
 	}
 	// Query min/max gold and lootid from creature_template
@@ -2122,6 +2136,8 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 	loot.addViewer(s)
 	s.activeLoot = loot
 	s.interruptCurrentCast()
+	s.interruptCurrentChannel()
+	s.cancelAutoRepeatOnInterrupt()
 	return s.finishLootOpen(ctx, loot)
 }
 
@@ -2152,10 +2168,11 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 		s.cancelFishingBobber()
 		// GameObject::Use GAMEOBJECT_TYPE_FISHINGNODE ends every branch
 		// with player->FinishSpell(CURRENT_CHANNELED_SPELL)
-		// (GameObject.cpp:1799); the success path already mirrors it with
-		// interruptCurrentCast, but the too-early path left the fishing
-		// channel running with no bobber until its duration expired.
-		s.interruptCurrentCast()
+		// (GameObject.cpp:1799) — a channel-slot-only finish with no
+		// interrupt packets, and Go arms no activeChannel for fishing,
+		// so the twin is vacuous here; the bobber despawn above is the
+		// real work. (An interruptCurrentCast here would wrongly cancel
+		// a live cast-bar cast, which C++ never touches.)
 		return true
 	}
 	// Player::SendLoot's shouldLootRelease lambda (Player.cpp:8538-8543): a
@@ -2389,7 +2406,10 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 	s.server.lootMu.Unlock()
 	loot.addViewer(s)
 	s.activeLoot = loot
-	s.interruptCurrentCast()
+	// No interrupt here either: the fishing channel ends via
+	// FinishSpell(CURRENT_CHANNELED_SPELL) (GameObject.cpp:1799), a
+	// channel-slot-only finish, and Go arms no activeChannel for
+	// fishing — the twin is vacuous.
 	if err := s.sendLootResponse(ctx, loot); err != nil {
 		return true
 	}

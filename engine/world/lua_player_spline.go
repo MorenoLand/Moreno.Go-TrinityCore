@@ -235,6 +235,9 @@ func (s *session) playerScriptMoveNotMove() bool {
 	}
 	s.castMu.Lock()
 	casting := s.activeCast != nil
+	if !casting && s.activeChannel != nil && !s.activeChannel.Stopped && !spellIsMoveAllowedChannel(s.activeChannel.Spell) {
+		casting = true
+	}
 	s.castMu.Unlock()
 	return casting
 }

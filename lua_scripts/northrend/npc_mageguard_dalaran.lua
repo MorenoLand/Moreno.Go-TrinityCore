@@ -16,7 +16,7 @@
 -- ev27 fires from the aggro-engage branch only (engage-only bridge,
 -- insufficient for a sighting arm), and its gates need isInBackInMap
 -- (:104/:116, 12yd + back-arc; plain creature:IsInBack IS bridged,
--- lua_creature_events.go:910, but the combined distance+arc call has
+-- lua_creature_events.go:1397, but the combined distance+arc call has
 -- no bridge), zone/team reads (player:GetTeam lua_player.go:393,
 -- player:GetZoneId :173, player:HasAura :3019 — all bridged) and the
 -- indoor/outdoor branch (FindNearestCreature IS bridged,

@@ -531,7 +531,7 @@ func (s *session) handleActivateTaxi(ctx context.Context, payload []byte, expres
 	if s.isInDisallowedMountForm() {
 		return reply(taxiErrShapeshifted)
 	}
-	if s.nonMeleeCastInProgress() {
+	if s.isNonMeleeSpellCast() {
 		return reply(taxiErrPlayerBusy)
 	}
 	// No ERR_TAXINOVENDORNEARBY arm here: the enum value exists in

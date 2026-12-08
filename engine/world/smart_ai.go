@@ -8229,12 +8229,44 @@ func (s *Server) smartActionSetActive(ctx context.Context, motion *creatureMotio
 // spell-filtered twin (interruptCreatureNonMeleeCastsForSpell, param2
 // as the id gate — TDB 26091: the 1 live row names 44473) and sends the
 // cancel packets per interrupted arm, the INTERRUPT_PREVIOUS precedent
-// in smartActionCast. withDelayed/withInstant are vacuous in Go's
-// synchronous cast model (see the twin's comment). Player targets stay
-// out: Go has no plain player-side InterruptNonMeleeSpells twin.
+// in smartActionCast. The action params are (withDelayed, spell_id,
+// withInstant) (SmartScriptMgr.h:984-989). The player leg composes the
+// same triple from the session helpers: the generic arm takes
+// withDelayed/withInstant, the channeled arm is always interrupted
+// (true, true), the autorepeat arm takes the generic params —
+// withInstant is vacuous in Go (activeCast exists only for castTime > 0
+// casts, so the gate always passes).
 func (s *Server) smartActionInterruptSpell(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
 		if tgt.isPlayer {
+			psess := s.findSessionByGUID(tgt.guid)
+			if psess == nil || psess.player == nil {
+				continue
+			}
+			spellID := ev.row.actionParam2
+			withDelayed := ev.row.actionParam1 != 0
+			psess.castMu.Lock()
+			castSpellID, channelSpellID := uint32(0), uint32(0)
+			if psess.activeCast != nil {
+				castSpellID = psess.activeCast.SpellID
+			}
+			if psess.activeChannel != nil {
+				channelSpellID = psess.activeChannel.SpellID
+			}
+			repeatSpellID := psess.autoRepeatSpell
+			psess.castMu.Unlock()
+			if castSpellID != 0 && (spellID == 0 || castSpellID == spellID) {
+				psess.interruptCurrentCast()
+			}
+			if withDelayed {
+				psess.interruptDelayedCastsForSpell(spellID)
+			}
+			if channelSpellID != 0 && (spellID == 0 || channelSpellID == spellID) {
+				psess.interruptCurrentChannel()
+			}
+			if repeatSpellID != 0 && (spellID == 0 || repeatSpellID == spellID) {
+				psess.cancelAutoRepeatOnInterrupt()
+			}
 			continue
 		}
 		tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid)

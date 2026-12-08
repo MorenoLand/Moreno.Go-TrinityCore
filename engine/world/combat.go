@@ -1329,11 +1329,11 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	// A victim mid cast or CC'd (confused/stunned/fleeing) cannot
 	// dodge/parry/block (Unit.cpp:2238-2242:
 	// victim->IsNonMeleeSpellCast(false) || victim->HasUnitState(UNIT_STATE_CONTROLLED);
-	// nonMeleeCastInProgress is the Go analog of the cast half — cast-bar
-	// and channeled (autorepeat has no Go model, stays unbridged) — and the
+	// isNonMeleeSpellCast is the Go analog of the cast half — cast-bar,
+	// channeled, and autorepeat (Unit.cpp:3207-3208) — and the
 	// CONTROLLED half bridges via the 5/7/12 aura twin (victimIsControlled).
 	// Creature victims bridge the cast half via motion.CastingUntil.
-	if isPlayerVictim && vicSess != nil && (vicSess.nonMeleeCastInProgress() || victimIsControlled(s.server, true, vicSess, target)) {
+	if isPlayerVictim && vicSess != nil && (vicSess.isNonMeleeSpellCast() || victimIsControlled(s.server, true, vicSess, target)) {
 		canDodge = false
 		canParry = false
 		canBlock = false
@@ -2453,11 +2453,12 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	// Unit::RollMeleeOutcomeAgainst's casting/cc'd victim arm
 	// (Unit.cpp:2238-2242) applies to ranged attacks too: a victim that is
 	// casting or controlled (confused/stunned/fleeing) cannot dodge/block.
-	// Player victims bridge the cast half via nonMeleeCastInProgress and the
-	// CONTROLLED half via the 5/7/12 aura twin; creature victims bridge the
-	// cast half via motion.CastingUntil.
+	// Player victims bridge the cast half via isNonMeleeSpellCast
+	// (cast-bar, channel, autorepeat) and the CONTROLLED half via the
+	// 5/7/12 aura twin; creature victims bridge the cast half via
+	// motion.CastingUntil.
 	if isPlayerVictim && s.server != nil {
-		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil && (vicSess.nonMeleeCastInProgress() || victimIsControlled(s.server, true, vicSess, target)) {
+		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil && (vicSess.isNonMeleeSpellCast() || victimIsControlled(s.server, true, vicSess, target)) {
 			canBlock = false
 			canDodge = false
 		}
@@ -5546,9 +5547,11 @@ func duelDefeatOnDamage(victim *session, attackerPlayerGUID uint64, damage, heal
 		// /forfeit path in HandleDuelCancelledOpcode.
 		opp.interruptCurrentCast()
 		opp.interruptCurrentChannel()
+		opp.cancelAutoRepeatOnInterrupt()
 		opp.stopControlledPetCombat()
 		victim.interruptCurrentCast()
 		victim.interruptCurrentChannel()
+		victim.cancelAutoRepeatOnInterrupt()
 		victim.stopControlledPetCombat()
 		// Unit.cpp:972: the damage-win path casts 7267 (beg) on the loser
 		// before DuelComplete(DUEL_WON), same as the /forfeit arm
@@ -5661,9 +5664,11 @@ func (s *Server) completeVehicleDuelDefeat(d vehicleDuelDefeat) {
 	// exactly like the plain arm above.
 	opp.interruptCurrentCast()
 	opp.interruptCurrentChannel()
+	opp.cancelAutoRepeatOnInterrupt()
 	opp.stopControlledPetCombat()
 	rider.interruptCurrentCast()
 	rider.interruptCurrentChannel()
+	rider.cancelAutoRepeatOnInterrupt()
 	rider.stopControlledPetCombat()
 	rider.castVisualSpell(7267)
 	opp.endDuel(true, d.partnerGUID, false)

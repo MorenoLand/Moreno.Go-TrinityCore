@@ -2460,6 +2460,9 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				}
 				m.CastingUntil = now.Add(time.Duration(castMs) * time.Millisecond)
 				m.CastingMoveAllowed = spellIsMoveAllowedChannel(spellInfo)
+				if isChanneledSpell(spellInfo) {
+					m.ChannelStartAt = now.Add(time.Duration(castMs) * time.Millisecond)
+				}
 				s.cancelPendingCreatureCast(m)
 				m.PendingCastSpellID = spellID
 				// Spell::prepare (Spell.cpp:3158-3160): a cast-time creature
@@ -3362,6 +3365,9 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spellInfo); castMs > 0 && !deferredFire {
 			m.CastingUntil = now.Add(time.Duration(castMs) * time.Millisecond)
 			m.CastingMoveAllowed = spellIsMoveAllowedChannel(spellInfo)
+			if isChanneledSpell(spellInfo) {
+				m.ChannelStartAt = now.Add(time.Duration(castMs) * time.Millisecond)
+			}
 		}
 		// Spell::handle_immediate channel arms (Spell.cpp:3569-3596):
 		// a channeled creature spell holds UNIT_STATE_CASTING for the
@@ -3410,6 +3416,11 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				// cast-time stamp — without this the bool would go stale
 				// from the previous cast.
 				m.CastingMoveAllowed = spellIsMoveAllowedChannel(spellInfo)
+				if deferredFire {
+					m.ChannelStartAt = now
+				} else {
+					m.ChannelStartAt = now.Add(time.Duration(castMs) * time.Millisecond)
+				}
 				// The channel object follows SendChannelStart
 				// (Spell.cpp:4669): the caster when the channel
 				// spell has a destination, else its object target
@@ -26121,8 +26132,10 @@ func init() {
 	// SetFlag NON_ATTACKABLE + ApplySpellImmune normal/magic damage
 	// (event 5 spawn). Entries 29254/29255 verifiable from the C++
 	// Dalaran enum (zone_dalaran.cpp:55-56). MoveInLineOfSight
-	// trespasser teleport stays documented-only (ev27 engage-only,
-	// IsInBack unbridged for handler creatures).
+	// trespasser teleport stays documented-only (ev27 engage-only;
+	// creature:IsInBack IS bridged on the handler surface,
+	// lua_creature_events.go:1374, but the combined distance+arc
+	// isInBackInMap call has no bridge).
 	RegisterLuaBoss("npc_mageguard_dalaran", 29254)
 	RegisterLuaBoss("npc_mageguard_dalaran", 29255)
 	// Checked-no-gate: empty UpdateAI — spawn flag/immune arm only, no gate.

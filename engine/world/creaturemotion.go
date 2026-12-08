@@ -668,6 +668,17 @@ type creatureMotion struct {
 	// tail (Creature.cpp:3326); creatureMovementPreventedByCasting
 	// consults it directly, so the focus leg closes the predicate.
 	CastingMoveAllowed bool
+	// ChannelStartAt is the instant the current channeled spell's
+	// channel becomes active (Unit::IsMovementPreventedByCasting,
+	// Unit.cpp:3249-3252: the move-allowed exemption needs
+	// IsChannelActive(), and UNIT_CHANNEL_SPELL is set only by
+	// SendChannelStart, after the cast timer — Spell.cpp:4690).
+	// Stamped alongside CastingMoveAllowed at every channeled cast
+	// stamp to now + the cast time (now at the post-GO channel stamp,
+	// where the cast time already elapsed); the exemption in
+	// creatureMovementPreventedByCasting applies only at/after it, so
+	// a move-allowed channel still blocks movement during its lead-in.
+	ChannelStartAt time.Time
 	// PendingCastToken / PendingInline* carry the creature-cast deferral
 	// queue (Spell::prepare, Spell.cpp:3174-3206): a non-triggered cast
 	// with a nonzero cast time sends SMSG_SPELL_START at t0 and fires GO +
@@ -4893,9 +4904,12 @@ func aiSpellRealCooldownMs(spell wotlk.Spell) uint32 {
 	return spell.RecoveryTime + spell.StartRecoveryTime
 }
 
-// aiSpellCastTimeMs mirrors Unit::GetCurrentSpellCastTime for the CasterAI
-// re-arm (CombatAI.cpp:157-158, 163): the DBC SpellCastTimes row for the
-// spell's CastingTimeIndex; 0 when the DBC row is absent.
+// aiSpellCastTimeMs is the unmodded DBC SpellCastTimes row for the
+// spell's CastingTimeIndex; 0 when the DBC row is absent. It used to feed
+// the CasterAI re-arm (CombatAI.cpp:157-158, 163), which now uses the
+// modded creatureAISpellCastTimeMs; the remaining callers are the Lua
+// current-spell queries (a triggered-channel fallback) and the player
+// spell object.
 func (s *Server) aiSpellCastTimeMs(spell wotlk.Spell) uint32 {
 	if s == nil || s.Data == nil || spell.CastingTimeIndex == 0 {
 		return 0
@@ -5429,10 +5443,14 @@ func (s *Server) scheduleCasterAISpellEvents(ctx context.Context, m *creatureMot
 			// UnitAI::DoCast (UnitAI.cpp:113-163): a null target pick
 			// (ENEMY/DEBUFF with no in-range candidate) casts nothing
 			// (SPELL_FAILED_BAD_TARGETS) but still consumes the event.
+			// CasterAI::JustEngagedWith (CombatAI.cpp:150) adds the
+			// just-cast spell's GetCurrentSpellCastTime, which is 0
+			// when no spell registered — so a null pick adds no cast
+			// time to the re-arm.
 			if tgt := s.resolveAISpellTargetGUID(m, infos[i], victimGUID, players, allowMotionLookup); tgt != 0 {
 				s.castCreatureSpell(ctx, m, spellID, tgt)
+				delay += s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), infos[i])
 			}
-			delay += s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), infos[i])
 		}
 		m.SpellEventTimes[spellID] = now.Add(time.Duration(delay) * time.Millisecond)
 	}
@@ -5495,6 +5513,17 @@ func (s *Server) dueAISpell(ctx context.Context, m *creatureMotion, victimGUID u
 // above (CombatAI.cpp:97, 159) — the schedule keeps ticking during the
 // cast exactly as C++'s EventMap does past the early-out return.
 func (s *Server) rearmAISpell(m *creatureMotion, spell wotlk.Spell, spellID uint32, now time.Time) {
+	s.rearmAISpellWithCastTime(m, spell, spellID, now, s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spell))
+}
+
+// rearmAISpellWithCastTime is the rearmAISpell body with the CasterAI
+// cast-time leg supplied by the caller: CasterAI::UpdateAI
+// (CombatAI.cpp:163-166) reads GetCurrentSpellCastTime, which is 0 when
+// the DoCast registered no spell (Unit.cpp:3235-3240) — a null target or
+// a failed destination — so those arms re-arm with the 500ms fallback
+// instead of the full cast time. Callers that fired a cast pass the
+// computed cast time via rearmAISpell.
+func (s *Server) rearmAISpellWithCastTime(m *creatureMotion, spell wotlk.Spell, spellID uint32, now time.Time, castTimeMs uint32) {
 	if m == nil {
 		return
 	}
@@ -5503,7 +5532,7 @@ func (s *Server) rearmAISpell(m *creatureMotion, spell wotlk.Spell, spellID uint
 	}
 	var delay uint32
 	if m.AIName == "CasterAI" {
-		castTime := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spell)
+		castTime := castTimeMs
 		if castTime == 0 {
 			castTime = 500
 		}
@@ -10141,9 +10170,10 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			canDodge = false
 		}
 		// A victim mid cast cannot avoid (Unit.cpp:2219-2224:
-		// victim->IsNonMeleeSpellCast(false); UNIT_STATE_CONTROLLED has
-		// no Go unit-state model, stays unbridged).
-		if target.Sess.nonMeleeCastInProgress() {
+		// victim->IsNonMeleeSpellCast(false), cast-bar plus channel
+		// plus autorepeat; UNIT_STATE_CONTROLLED has no Go unit-state
+		// model, stays unbridged).
+		if target.Sess.isNonMeleeSpellCast() {
 			canDodge = false
 			canParry = false
 			canBlock = false
@@ -10196,10 +10226,11 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// Unit::RollMeleeOutcomeAgainst's casting/cc'd victim arm
 	// (Unit.cpp:2238-2242): a victim that is casting or controlled
 	// (confused/stunned/fleeing) cannot dodge/parry/block. Player
-	// victims bridge the cast half via nonMeleeCastInProgress, creature
-	// victims via motion.CastingUntil; the CONTROLLED half bridges via
-	// the 5/7/12 aura twin (victimIsControlled).
-	if isPlayerVictim && target.Sess != nil && (target.Sess.nonMeleeCastInProgress() || victimIsControlled(s, true, target.Sess, combatTarget{})) {
+	// victims bridge the cast half via isNonMeleeSpellCast (cast-bar,
+	// channel, autorepeat), creature victims via motion.CastingUntil;
+	// the CONTROLLED half bridges via the 5/7/12 aura twin
+	// (victimIsControlled).
+	if isPlayerVictim && target.Sess != nil && (target.Sess.isNonMeleeSpellCast() || victimIsControlled(s, true, target.Sess, combatTarget{})) {
 		canDodge = false
 		canParry = false
 		canBlock = false
@@ -11031,9 +11062,11 @@ func (s *Server) creatureMeleeVictimPos(mapID, instanceID uint32, guid uint64) *
 // creatureMovementPreventedByCasting is Creature::IsMovementPreventedByCasting
 // (Creature.cpp:3360-3376) for the chase-pause arm: a creature actively
 // casting (now inside its CastingUntil window) cannot move — unless the cast
-// is a move-allowed channel (CastingMoveAllowed, stamped at cast start from
-// spellIsMoveAllowedChannel). The move-allowed-channel check runs first in
-// C++, so it beats the focus leg; a live spell focus
+// is a move-allowed channel that is already active (CastingMoveAllowed,
+// stamped at cast start from spellIsMoveAllowedChannel, plus
+// ChannelStartAt: Unit.cpp:3249-3252 requires IsChannelActive(), which
+// only holds after the cast timer). The move-allowed-channel check runs
+// first in C++, so it beats the focus leg; a live spell focus
 // (creatureMotionHasSpellFocus, the <=1s post-cast delay tail included)
 // prevents movement even after the casting window closes, and the
 // UNIT_STATE_CASTING window itself is the final leg.
@@ -11041,7 +11074,7 @@ func creatureMovementPreventedByCasting(motion *creatureMotion, now time.Time) b
 	if motion == nil {
 		return false
 	}
-	if now.Before(motion.CastingUntil) && motion.CastingMoveAllowed {
+	if now.Before(motion.CastingUntil) && motion.CastingMoveAllowed && !motion.ChannelStartAt.IsZero() && !now.Before(motion.ChannelStartAt) {
 		return false
 	}
 	if creatureMotionHasSpellFocus(motion) {
@@ -12270,7 +12303,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// (ENEMY/DEBUFF with no in-range candidate) returns
 			// SPELL_FAILED_BAD_TARGETS — nothing casts, but
 			// CombatAI::UpdateAI still consumes and re-arms the event.
-			s.rearmAISpell(motion, dueSpell, spellID, now)
+			// GetCurrentSpellCastTime is 0 (no spell registered,
+			// Unit.cpp:3235-3240), so the 500ms fallback applies.
+			s.rearmAISpellWithCastTime(motion, dueSpell, spellID, now, 0)
 			return
 		}
 		// The DoCast victim arm's range gate is Spell::CheckRange, not the
@@ -12364,7 +12399,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					inlineDynHasDest, inlineDynX, inlineDynY, inlineDynZ = persistentAreaAuraDest(spellInfo, inlineDestSnapshots)
 					inlineSummonSnapshots = inlineDestSnapshots
 					if destFailed {
-						s.rearmAISpell(motion, dueSpell, spellID, now)
+						// No spell registered (GetCurrentSpellCastTime is
+						// 0, Unit.cpp:3235-3240), so the 500ms fallback
+						// applies, not the full cast time.
+						s.rearmAISpellWithCastTime(motion, dueSpell, spellID, now, 0)
 						return
 					}
 					if hasDest {
@@ -12687,6 +12725,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 							motion.PendingInlineFireAt = now.Add(time.Duration(castMs) * time.Millisecond)
 							motion.CastingUntil = now.Add(time.Duration(castMs) * time.Millisecond)
 							motion.CastingMoveAllowed = spellIsMoveAllowedChannel(dueSpell)
+							if isChanneledSpell(dueSpell) {
+								motion.ChannelStartAt = now.Add(time.Duration(castMs) * time.Millisecond)
+							}
 							// UnitAI::DoSpellAttackIfReady (UnitAI.cpp:88-100):
 							// the cast resets the base attack timer, so the
 							// next swing waits a full interval from the cast
@@ -14653,6 +14694,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(motion), dueSpell); castMs > 0 && !firingPendingInline {
 				motion.CastingUntil = now.Add(time.Duration(castMs) * time.Millisecond)
 				motion.CastingMoveAllowed = spellIsMoveAllowedChannel(dueSpell)
+				if isChanneledSpell(dueSpell) {
+					motion.ChannelStartAt = now.Add(time.Duration(castMs) * time.Millisecond)
+				}
 			}
 			// Spell::handle_immediate channel arms (Spell.cpp:3569-3596),
 			// the inline-path twin of the castCreatureSpellInternal arm in
@@ -14679,6 +14723,11 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					// takes no cast-time stamp — without this the bool
 					// would go stale from the previous cast.
 					motion.CastingMoveAllowed = spellIsMoveAllowedChannel(dueSpell)
+					if firingPendingInline {
+						motion.ChannelStartAt = now
+					} else {
+						motion.ChannelStartAt = now.Add(time.Duration(castMs) * time.Millisecond)
+					}
 				}
 			}
 			// Spell::finish IsAutoActionResetSpell leg (Spell.cpp:3937-3956):

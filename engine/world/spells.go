@@ -4874,6 +4874,25 @@ func (s *session) nonMeleeCastInProgress() bool {
 	return s.activeChannel != nil && !s.activeChannel.Stopped
 }
 
+// isNonMeleeSpellCast is Unit::IsNonMeleeSpellCast(false) with the
+// defaults (Unit.cpp:3182-3210, Unit.h:1369: skipChanneled=false,
+// skipAutorepeat=false, isAutoshoot=false, skipInstant=true): the
+// generic cast-bar cast, the channeled cast, AND the autorepeat slot —
+// the autorepeat arm needs only a non-null slot, even FINISHED or
+// DELAYED (Unit.cpp:3207-3208). nonMeleeCastInProgress is the
+// UNIT_STATE_CASTING analog and deliberately excludes autorepeat
+// (SetCurrentCastSpell's AUTOREPEAT arm adds no CASTING,
+// Unit.cpp:3112-3125); this helper is for the IsNonMeleeSpellCast call
+// sites only, never for the CASTING-gated swing/update legs.
+func (s *session) isNonMeleeSpellCast() bool {
+	if s.nonMeleeCastInProgress() {
+		return true
+	}
+	s.castMu.Lock()
+	defer s.castMu.Unlock()
+	return s.autoRepeatSpell != 0
+}
+
 // autoShotNonBlockingCast is the C++ isAutoshoot exception in
 // Unit::IsNonMeleeSpellCast (Unit.cpp:3192-3195): a new Auto Shot (75) cast
 // is not blocked by an in-progress cast-bar cast carrying
@@ -35973,6 +35992,31 @@ func (s *session) interruptCurrentCast() {
 	s.castMu.Unlock()
 }
 
+// finishCurrentCastSilently is the Unit::FinishSpell(CURRENT_GENERIC_SPELL,
+// false) twin (Unit.cpp:3170-3180, Spell.cpp:3886-3983): the current
+// generic cast ends with no SendInterrupted, no CAST_FAILED, and no GCD
+// refund — finish(false) returns before the auto-reset/potion/attack-stop
+// legs, and the UNIT_STATE_CASTING clear is vacuous in Go (IsCasting reads
+// the live slots). The only caller is the self-cast Feign Death arm
+// (SpellAuraEffects.cpp:2221-2224, "prevent interrupt message"). Like
+// interruptCurrentCast, an Executing cast is left untouched: the window is
+// finishSpellCast's own synchronous run, which clears the slot at its end.
+func (s *session) finishCurrentCastSilently() {
+	s.castMu.Lock()
+	if s.activeCast != nil {
+		if s.activeCast.Executing {
+			s.castMu.Unlock()
+			return
+		}
+		if s.activeCast.Timer != nil {
+			s.activeCast.Timer.Stop()
+		}
+		s.activeCast.Cancelled = true
+		s.activeCast = nil
+	}
+	s.castMu.Unlock()
+}
+
 // interruptDelayedCasts mirrors the DELAYED arm of Spell::cancel
 // (Spell.cpp:3220-3225): SendInterrupted(0), then
 // SendCastResult(SPELL_FAILED_INTERRUPTED), effects never run. It is
@@ -35989,6 +36033,16 @@ func (s *session) interruptCurrentCast() {
 // closure whose entry is gone returns without running effects.
 // Cancelled missiles are sent in castID order for determinism.
 func (s *session) interruptDelayedCasts() {
+	s.interruptDelayedCastsForSpell(0)
+}
+
+// interruptDelayedCastsForSpell is the spell-filtered form of
+// interruptDelayedCasts: only delayed casts of spellID are cancelled
+// (spellID 0 keeps the unfiltered behavior). SMART_ACTION_INTERRUPT_SPELL
+// (SmartScript.cpp:1858-1867) gates each slot on (!spell_id || id ==
+// spell_id) (Unit.cpp:3215-3224), and the delayed generic is reached
+// through InterruptSpell(GENERIC, withDelayed=true, ...).
+func (s *session) interruptDelayedCastsForSpell(spellID uint32) {
 	if s == nil {
 		return
 	}
@@ -36003,6 +36057,9 @@ func (s *session) interruptDelayedCasts() {
 	}
 	cancelled := make([]cancelledDelayed, 0, len(s.delayedCasts))
 	for castID, entry := range s.delayedCasts {
+		if spellID != 0 && entry.spellID != spellID {
+			continue
+		}
 		if entry.timer != nil {
 			entry.timer.Stop()
 		}
@@ -36012,11 +36069,15 @@ func (s *session) interruptDelayedCasts() {
 		// goes out for it — the failure packets name a castID the
 		// client never issued.
 		if entry.pet {
+			delete(s.delayedCasts, castID)
 			continue
 		}
 		cancelled = append(cancelled, cancelledDelayed{castID: castID, spellID: entry.spellID})
+		delete(s.delayedCasts, castID)
 	}
-	s.delayedCasts = nil
+	if len(s.delayedCasts) == 0 {
+		s.delayedCasts = nil
+	}
 	s.castMu.Unlock()
 	sort.Slice(cancelled, func(i, j int) bool { return cancelled[i].castID < cancelled[j].castID })
 	for _, c := range cancelled {
@@ -37128,9 +37189,9 @@ func (srv *Server) spellTakenBlockAmountFrom(target combatTarget, isPlayerVictim
 			return 0, false
 		}
 		// IsNonMeleeSpellCast(false) || HasUnitState(UNIT_STATE_CONTROLLED):
-		// a victim mid cast-bar/channel or CC'd (confused/stunned/fleeing)
-		// cannot block (Unit.cpp:2417-2420).
-		if vicSess.nonMeleeCastInProgress() || victimIsControlled(srv, true, vicSess, target) {
+		// a victim mid cast-bar/channel/auto-shot or CC'd
+		// (confused/stunned/fleeing) cannot block (Unit.cpp:2417-2420).
+		if vicSess.isNonMeleeSpellCast() || victimIsControlled(srv, true, vicSess, target) {
 			return 0, false
 		}
 	}
@@ -37350,14 +37411,14 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 	}
 
 	// A victim that is casting or CC'd cannot avoid (Unit.cpp:2510-2515).
-	// The cast half bridges via nonMeleeCastInProgress (the
-	// IsNonMeleeSpellCast(false) analog: cast-bar plus channel) for player
-	// victims and motion.CastingUntil for creature victims; the
+	// The cast half bridges via isNonMeleeSpellCast (cast-bar plus
+	// channel plus autorepeat) for player victims and
+	// motion.CastingUntil for creature victims; the
 	// UNIT_STATE_CONTROLLED half bridges via the 5/7/12 aura twin
 	// (victimIsControlled).
 	noAvoid := false
 	if isPlayerVictim && targetSess != nil {
-		noAvoid = targetSess.nonMeleeCastInProgress() || victimIsControlled(s.server, true, targetSess, combatTarget{})
+		noAvoid = targetSess.isNonMeleeSpellCast() || victimIsControlled(s.server, true, targetSess, combatTarget{})
 	} else if !isPlayerVictim && s.server != nil {
 		if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
 			if tm := s.server.findCreatureMotion(tgt.Map, tgt.InstanceID, tgt.GUID); tm != nil && time.Now().Before(tm.CastingUntil) {
@@ -44664,8 +44725,20 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// bridged in stepCreatureMotion below).
 		if eff.Aura == spellAuraFeignDeath && s.server != nil {
 			targetSess.removeAurasWithInterruptFlags(auraInterruptFlagImmuneOrLostSelection)
-			targetSess.interruptCurrentCast()
+			// SpellAuraEffects.cpp:2221-2224 ("prevent interrupt message"):
+			// a self-cast feign finishes the generic spell silently
+			// (FinishSpell(CURRENT_GENERIC_SPELL, false) — no
+			// SendInterrupted, no CAST_FAILED, no GCD refund); any other
+			// caster interrupts it with packets. Either way the
+			// InterruptNonMeleeSpells(true) tail cancels the channel and
+			// the autorepeat slot (Unit.cpp:3212-3224).
+			if casterGUID == targetGUID {
+				targetSess.finishCurrentCastSilently()
+			} else {
+				targetSess.interruptCurrentCast()
+			}
 			targetSess.interruptCurrentChannel()
+			targetSess.cancelAutoRepeatOnInterrupt()
 			s.server.zeroThreatOnAllLists(targetSess.player.Map, targetSess.player.InstanceID, targetGUID)
 			if targetSess.isDungeonMap(targetSess.player.Map) {
 				if targetSess.attackTarget != 0 {
@@ -45657,6 +45730,16 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	// consumed by the aggro gate in stepCreatureMotion below.
 	if eff.Aura == spellAuraFeignDeath && s.server != nil {
 		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			// SpellAuraEffects.cpp:2221-2224 + Unit.cpp:3212-3224: the
+			// target's own casts end too — the generic finishes silently
+			// (FinishSpell(CURRENT_GENERIC_SPELL, false), the
+			// cancelPendingCreatureCast twin) and the channel is
+			// interrupted with packets (InterruptNonMeleeSpells(true));
+			// creature autorepeat stays unmodeled (no slot exists).
+			s.server.cancelPendingCreatureCast(m)
+			for _, arm := range s.server.interruptCreatureNonMeleeCasts(m) {
+				s.server.sendCreatureInterruptPackets(m, arm)
+			}
 			s.server.zeroThreatOnAllLists(m.Map, m.InstanceID, targetGUID)
 			s.server.removeCreatureAurasWithInterruptFlags(m, auraInterruptFlagImmuneOrLostSelection)
 			m.UnitFlags |= unitFlagUnk29
@@ -53698,6 +53781,10 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 	// shapeshift.go).
 	s.interruptCurrentCast()
 	s.interruptCurrentChannel()
+	// Player.cpp:26300-26301: ActivateSpec interrupts non-melee spells
+	// (InterruptNonMeleeSpells(false)), whose autorepeat arm
+	// (Unit.cpp:3219-3220) cancels auto-shot too.
+	s.cancelAutoRepeatOnInterrupt()
 	s.unsummonPet(ctx, petSaveNotInSlot)
 	s.clearAllReactives()
 	for slot := uint8(0); slot < 4; slot++ {

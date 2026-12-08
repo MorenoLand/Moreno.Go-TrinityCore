@@ -3305,7 +3305,7 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 	noAvoid := false
 	if isPlayerVictim && victimSess != nil {
 		controlled = victimIsControlled(s, true, victimSess, combatTarget{})
-		noAvoid = victimSess.nonMeleeCastInProgress() || controlled
+		noAvoid = victimSess.isNonMeleeSpellCast() || controlled
 	} else if victimMotion != nil {
 		victimTarget := combatTarget{GUID: victimMotion.GUID, Map: victimMotion.Map, InstanceID: victimMotion.InstanceID, X: victimMotion.X, Y: victimMotion.Y, Orientation: victimMotion.Orientation}
 		controlled = victimIsControlled(s, false, nil, victimTarget)
