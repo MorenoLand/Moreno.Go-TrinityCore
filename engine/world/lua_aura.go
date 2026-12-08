@@ -1132,25 +1132,36 @@ func (r *luaAuraRef) luaAuraObject() *scripting.Object {
 
 // rankedAuraEffectAmount is Unit::GetAuraEffectOfRankedSpell
 // (Unit.cpp:4498-4508): the first aura in the chain of the queried
-// spell — GetFirstSpellInChain/GetNextSpellInChain, here the
-// spell_ranks.first_spell_id twin spellFirstRank — carrying the
-// effect index, or false when no chain member is present. Auras of
-// one chain never coexist (same-chain applications replace), so
-// scan order is immaterial; when the world DB has no spell_ranks
-// row, spellFirstRank returns the spell itself and this degrades
-// to the exact-ID lookup. The caller passes a snapshot slice:
-// the player side uses loadedAuras, the creature side a copy taken
-// under auraMu, so a concurrent map write cannot fault the scan.
-func (s *Server) rankedAuraEffectAmount(auras []*activeAura, spellID uint32, effIndex int) (int32, bool) {
+// spell — GetFirstSpellInChain/GetNextSpellInChain, lowest rank
+// first — carrying the effect index and cast by the given caster
+// (0 is the C++ empty-caster wildcard), or false when no chain
+// member is present. A rank present without the effect index is
+// skipped for the next rank, like the per-rank GetAuraEffect call.
+// Auras of one chain never coexist (same-chain applications
+// replace), so the walk and the old first-rank grouping agree
+// wherever one rank is present; the walk is kept because it is
+// the C++ order. The caller passes a snapshot slice: the player
+// side uses loadedAuras, the creature side a copy taken under
+// auraMu, so a concurrent map write cannot fault the scan.
+func (s *Server) rankedAuraEffectAmount(auras []*activeAura, spellID uint32, effIndex int, casterGUID uint64) (int32, bool) {
 	if s == nil || effIndex < 0 {
 		return 0, false
 	}
-	first := s.spellFirstRank(spellID)
+	bySpell := make(map[uint32]*activeAura, len(auras))
 	for _, aura := range auras {
 		if aura == nil || aura.Stopped {
 			continue
 		}
-		if s.spellFirstRank(aura.SpellID) != first {
+		if _, ok := bySpell[aura.SpellID]; !ok {
+			bySpell[aura.SpellID] = aura
+		}
+	}
+	for rank := s.getFirstSpellInChain(spellID); rank != 0; rank = s.getNextSpellInChain(rank) {
+		aura, ok := bySpell[rank]
+		if !ok {
+			continue
+		}
+		if casterGUID != 0 && aura.CasterGUID != casterGUID {
 			continue
 		}
 		if effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 {

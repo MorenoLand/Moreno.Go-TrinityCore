@@ -35035,14 +35035,17 @@ func (s *session) targetAuraStacksByCaster(ctx context.Context, targetGUID uint6
 // targetAuraEffectAmountByCaster mirrors Unit::GetAuraEffect(spellId,
 // effIndex, casterGUID) (Unit.h:1290): the amount of the victim's aura
 // effect of the given spell at the given effect index, cast by the given
-// caster — or false when the victim carries no such effect.
+// caster — or false when the victim carries no such effect. A zero
+// caster GUID is the C++ empty-caster wildcard, matching any caster;
+// an aura of the spell that lacks the effect index is skipped for
+// the next match, like the per-entry HasEffect gate.
 func (s *session) targetAuraEffectAmountByCaster(ctx context.Context, targetGUID uint64, spellID uint32, effIndex int, casterGUID uint64) (int32, bool) {
 	for _, aura := range s.victimAurasForLookup(ctx, targetGUID) {
-		if aura == nil || aura.Stopped || aura.SpellID != spellID || aura.CasterGUID != casterGUID {
+		if aura == nil || aura.Stopped || aura.SpellID != spellID || (casterGUID != 0 && aura.CasterGUID != casterGUID) {
 			continue
 		}
 		if effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 {
-			return 0, false
+			continue
 		}
 		return aura.Amounts[effIndex], true
 	}
@@ -53251,7 +53254,7 @@ func (s *session) guardianSpiritGlyphCooldown() {
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
-	glyphAmount, ok := s.server.rankedAuraEffectAmount(s.loadedAuras(), 63231, 0)
+	glyphAmount, ok := s.server.rankedAuraEffectAmount(s.loadedAuras(), 63231, 0, 0)
 	if !ok || glyphAmount <= 0 {
 		return
 	}
@@ -59291,7 +59294,7 @@ func (s *session) scourgeStrikeAfterHit(ctx context.Context, hitTargets []uint64
 			continue
 		}
 		bp := int32(float64(hitDamage.damageByTarget[guid]) * multiplier)
-		if amt, ok := s.server.rankedAuraEffectAmount(s.loadedAuras(), 49140, 0); ok {
+		if amt, ok := s.server.rankedAuraEffectAmount(s.loadedAuras(), 49140, 0, 0); ok {
 			bp += bp * amt / 100
 		}
 		s.castSpellDirectWithBasePoint(ctx, 70890, guid, uint32(bp))

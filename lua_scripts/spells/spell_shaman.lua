@@ -649,7 +649,8 @@ local EARTHLIVING_WEAPON_BASE_CHANCE = 20 -- spell_shaman.cpp:582
 -- the Blessing of the Eternals EFFECT_1 amount when the proc target is
 -- below 35% health (AURA_STATE_HEALTHLESS_35_PERCENT is purely
 -- health-derived, Unit.cpp:468, so GetHealthPct() < 35 is the twin;
--- there is no HasAuraState bridge). The ev6 inverted veto expresses
+-- there is no HasAuraState bridge). The ranked lookup is caster-gated
+-- to the actor (spell_shaman.cpp:585 passes caster->GetGUID()). The ev6 inverted veto expresses
 -- CheckProc: return true (PreventDefaultAction) when the gate FAILS,
 -- nil when it passes so the DBC default trigger leg fires.
 -- DORMANT until Spell.dbc ships the 51940 proc entry (and the 51554
@@ -664,7 +665,7 @@ local function earthlivingWeaponProc(event, aura, target, actor, procTarget, dam
     end
     local chance = EARTHLIVING_WEAPON_BASE_CHANCE
     if procTarget:GetHealthPct() < 35 then
-        local blessing = actor:GetAuraEffectOfRankedSpell(SPELL_SHAMAN_BLESSING_OF_THE_ETERNALS_R1, 1)
+        local blessing = actor:GetAuraEffectOfRankedSpell(SPELL_SHAMAN_BLESSING_OF_THE_ETERNALS_R1, 1, actor:GetGUID())
         if blessing ~= nil then
             chance = chance + blessing
         end

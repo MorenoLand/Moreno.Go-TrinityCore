@@ -347,14 +347,14 @@ func (s *session) hasIgnoreShapeshiftAura(spell wotlk.Spell) bool {
 }
 
 // predatoryStrikesPct mirrors the Predatory Strikes lookup in
-// Player::UpdateAttackPowerAndDamage (StatSystem.cpp:407-419): the
-// SPELL_AURA_DUMMY aura of the druid family with SpellIconID 1563 (the
-// icon-ID overload of Unit::GetAuraEffect, Unit.cpp:4510-4524 — the
-// spell must carry no family flags). Returns the EFFECT_0 (level) and
-// EFFECT_1 (weapon) percent amounts.
-func (s *session) predatoryStrikesPct() (levelPct, weaponPct float64, ok bool) {
-	if s == nil || s.server == nil || s.server.Data == nil {
-		return 0, 0, false
+// predatoryStrikesEffectAmount is one half of predatoryStrikesPct:
+// the amount of the first live SPELL_AURA_DUMMY effect at exactly
+// effIndex of the druid-family SpellIconID-1563 aura (the icon-ID
+// overload of Unit::GetAuraEffect, Unit.cpp:4510-4524 — the spell
+// must carry no family flags).
+func (s *session) predatoryStrikesEffectAmount(effIndex int) (int32, bool) {
+	if s == nil || s.server == nil || s.server.Data == nil || effIndex < 0 {
+		return 0, false
 	}
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped {
@@ -367,23 +367,18 @@ func (s *session) predatoryStrikesPct() (levelPct, weaponPct float64, ok bool) {
 		if spell.SpellFamilyFlags[0] != 0 || spell.SpellFamilyFlags[1] != 0 || spell.SpellFamilyFlags[2] != 0 {
 			continue
 		}
-		matched := false
-		for index, effect := range spell.Effects {
-			if index >= len(aura.Amounts) || effect.Aura != spellAuraDummy || aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			matched = true
-			if index == 0 {
-				levelPct = float64(aura.Amounts[index])
-			} else if index == 1 {
-				weaponPct = float64(aura.Amounts[index])
-			}
+		if effIndex >= len(aura.Amounts) || effIndex >= len(spell.Effects) || !spellEffectIsAuraEffect(spell.Effects[effIndex]) || spell.Effects[effIndex].Aura != spellAuraDummy || aura.EffectMask&(1<<uint(effIndex)) == 0 {
+			continue
 		}
-		if matched {
-			return levelPct, weaponPct, true
-		}
+		return aura.Amounts[effIndex], true
 	}
-	return 0, 0, false
+	return 0, false
+}
+
+func (s *session) predatoryStrikesPct() (levelPct, weaponPct float64, ok bool) {
+	level, levelOK := s.predatoryStrikesEffectAmount(0)
+	weapon, weaponOK := s.predatoryStrikesEffectAmount(1)
+	return float64(level), float64(weapon), levelOK || weaponOK
 }
 
 const powerEnergy = 3 // POWER_ENERGY (SharedDefines.h power enum)
@@ -769,6 +764,9 @@ func (s *session) dummyAuraEffectAmount(family uint32, iconID uint32) (int32, bo
 		if err != nil || !found || spell.SpellFamilyName != family || spell.SpellIconID != iconID {
 			continue
 		}
+		if spell.SpellFamilyFlags[0] != 0 || spell.SpellFamilyFlags[1] != 0 || spell.SpellFamilyFlags[2] != 0 {
+			continue
+		}
 		return aura.Amounts[0], true
 	}
 	return 0, false
@@ -788,6 +786,9 @@ func (s *session) dummyAuraEffectSpellID(family uint32, iconID uint32) (uint32, 
 		}
 		spell, found, err := s.server.Data.Spell(aura.SpellID)
 		if err != nil || !found || spell.SpellFamilyName != family || spell.SpellIconID != iconID {
+			continue
+		}
+		if spell.SpellFamilyFlags[0] != 0 || spell.SpellFamilyFlags[1] != 0 || spell.SpellFamilyFlags[2] != 0 {
 			continue
 		}
 		return aura.SpellID, true

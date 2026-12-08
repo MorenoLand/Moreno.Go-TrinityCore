@@ -2367,7 +2367,7 @@ RegisterAuraEvent(EV6_ITEM.PERSISTENT_SHIELD, 6, function(event, aura, target, a
         return true
     end
     local bp0 = math.floor(heal * 15 / 100)
-    local existing = procTarget:GetAuraEffect(EV6_ITEM.PERSISTENT_SHIELD_TRIGGERED, 0)
+    local existing = procTarget:GetAuraEffect(EV6_ITEM.PERSISTENT_SHIELD_TRIGGERED, 0, actor:GetGUID())
     if existing ~= nil and existing > bp0 then
         return false
     end

@@ -2378,10 +2378,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{nil}, nil
 	}
-	// GetAuraEffect(spellID[, effIndex]) is Unit::GetAuraEffect
+	// GetAuraEffect(spellID[, effIndex[, casterGUID]]) is Unit::GetAuraEffect
 	// (Unit.cpp:4494-4496) for handler creatures: the live amount
-	// of the named aura's effect, or nil when the creature does
-	// not carry it. Default effect 0. Backs the Maelstrom Weapon
+	// of the named aura's effect, cast by the given caster when a
+	// nonzero caster GUID is passed (0 is the C++ empty-caster
+	// wildcard), or nil when the creature does not carry it.
+	// Default effect 0. Backs the Maelstrom Weapon
 	// (53817) T10 4P bonus read.
 	methods["GetAuraEffect"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
@@ -2399,11 +2401,21 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			}
 			effIndex = int(v)
 		}
+		var casterGUID uint64
+		if len(args) > 2 && args[2] != nil {
+			v, err := luaInt64Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		key := auraKey()
 		s.auraMu.Lock()
 		aura := s.activeCreatureAuras[key][spell]
 		s.auraMu.Unlock()
-		if aura == nil || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 {
+		if aura == nil || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 || (casterGUID != 0 && aura.CasterGUID != casterGUID) {
 			return []any{nil}, nil
 		}
 		return []any{aura.Amounts[effIndex]}, nil
@@ -2455,10 +2467,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{s.creatureHasAuraMechanic(motion, mask)}, nil
 	}
-	// GetAuraEffectOfRankedSpell(spellID[, effIndex]) is
+	// GetAuraEffectOfRankedSpell(spellID[, effIndex[, casterGUID]]) is
 	// Unit::GetAuraEffectOfRankedSpell (Unit.cpp:4498-4508) for
 	// handler creatures: the live amount of the effect on any
-	// rank of the queried spell, or nil when no rank is present.
+	// rank of the queried spell, cast by the given caster when a
+	// nonzero caster GUID is passed (0 is the C++ empty-caster
+	// wildcard), or nil when no rank is present.
 	// Default effect 0.
 	methods["GetAuraEffectOfRankedSpell"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
@@ -2476,6 +2490,16 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			}
 			effIndex = int(v)
 		}
+		var casterGUID uint64
+		if len(args) > 2 && args[2] != nil {
+			v, err := luaInt64Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		key := auraKey()
 		s.auraMu.Lock()
 		auras := make([]*activeAura, 0, len(s.activeCreatureAuras[key]))
@@ -2483,7 +2507,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			auras = append(auras, aura)
 		}
 		s.auraMu.Unlock()
-		if amount, ok := s.rankedAuraEffectAmount(auras, spell, effIndex); ok {
+		if amount, ok := s.rankedAuraEffectAmount(auras, spell, effIndex, casterGUID); ok {
 			return []any{amount}, nil
 		}
 		return []any{nil}, nil

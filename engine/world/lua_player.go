@@ -3714,11 +3714,13 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{nil}, nil
 	}
-	// GetAuraEffect(spellID[, effIndex]) is Unit::GetAuraEffect
+	// GetAuraEffect(spellID[, effIndex[, casterGUID]]) is Unit::GetAuraEffect
 	// (Unit.cpp:4494-4496): the live amount of the named aura's
-	// effect, or nil when the player does not carry it — the C++
-	// null AuraEffect* twin. Default effect 0. Backs the
-	// Maelstrom Weapon (53817) T10 4P bonus read.
+	// effect, cast by the given caster when a nonzero caster GUID
+	// is passed (0 is the C++ empty-caster wildcard), or nil when
+	// the player does not carry it — the C++ null AuraEffect*
+	// twin. Default effect 0. Backs the Maelstrom Weapon (53817)
+	// T10 4P bonus read.
 	methods["GetAuraEffect"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return []any{nil}, nil
@@ -3735,8 +3737,18 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			effIndex = int(v)
 		}
+		var casterGUID uint64
+		if len(args) > 2 && args[2] != nil {
+			v, err := luaInt64Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		aura := s.activeAuras[spell]
-		if aura == nil || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 {
+		if aura == nil || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 || (casterGUID != 0 && aura.CasterGUID != casterGUID) {
 			return []any{nil}, nil
 		}
 		return []any{aura.Amounts[effIndex]}, nil
@@ -3787,11 +3799,13 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{s.targetHasAuraWithMechanic(ctx, s.playerGUID, mask)}, nil
 	}
-	// GetAuraEffectOfRankedSpell(spellID[, effIndex]) is
+	// GetAuraEffectOfRankedSpell(spellID[, effIndex[, casterGUID]]) is
 	// Unit::GetAuraEffectOfRankedSpell (Unit.cpp:4498-4508): the
 	// live amount of the effect on any rank of the queried spell,
-	// or nil when no rank is present. Default effect 0. Backs the
-	// Storm, Earth and Fire (6474) apply arm.
+	// cast by the given caster when a nonzero caster GUID is passed
+	// (0 is the C++ empty-caster wildcard), or nil when no rank is
+	// present. Default effect 0. Backs the Storm, Earth and Fire
+	// (6474) apply arm.
 	methods["GetAuraEffectOfRankedSpell"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return []any{nil}, nil
@@ -3808,10 +3822,20 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			effIndex = int(v)
 		}
+		var casterGUID uint64
+		if len(args) > 2 && args[2] != nil {
+			v, err := luaInt64Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		if s.server == nil {
 			return []any{nil}, nil
 		}
-		if amount, ok := s.server.rankedAuraEffectAmount(s.loadedAuras(), spell, effIndex); ok {
+		if amount, ok := s.server.rankedAuraEffectAmount(s.loadedAuras(), spell, effIndex, casterGUID); ok {
 			return []any{amount}, nil
 		}
 		return []any{nil}, nil

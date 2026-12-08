@@ -1456,6 +1456,9 @@ func (s *session) shadowAffinityDispelRestore(ctx context.Context, removedSpellI
 		if err != nil || !found || sp.SpellFamilyName != spellFamilyPriest || sp.SpellIconID != 178 {
 			continue
 		}
+		if sp.SpellFamilyFlags[0] != 0 || sp.SpellFamilyFlags[1] != 0 || sp.SpellFamilyFlags[2] != 0 {
+			continue
+		}
 		if len(sp.Effects) > 1 && sp.Effects[1].Aura == spellAuraDummy {
 			amount = aura.Amounts[1]
 			break
