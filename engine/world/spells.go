@@ -26140,6 +26140,25 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 				absorbed, damage = playerSess.applyAbsorptionShields(pool, schoolMask)
 				damage += bypass
 			}
+			// Unit::CalculateSpellDamageTaken (Unit.cpp:1127-1131): the
+			// HitInfo absorb/resist bits — full when the pre-resist damage
+			// is wholly absorbed/resisted, partial otherwise — computed
+			// here from the CalcAbsorbResist entry damage, ahead of the
+			// split legs and the damage log below.
+			if absorbed > 0 {
+				if preResistDmg-absorbed == 0 {
+					hitInfo |= protocol.HitInfoFullAbsorb
+				} else {
+					hitInfo |= protocol.HitInfoPartialAbsorb
+				}
+			}
+			if resisted > 0 {
+				if preResistDmg-resisted == 0 {
+					hitInfo |= protocol.HitInfoFullResist
+				} else {
+					hitInfo |= protocol.HitInfoPartialResist
+				}
+			}
 		}
 	} else if !instantKill && s.server != nil && damage > 0 {
 		// Unit::IsImmunedToDamage on creature victims (Unit.cpp:7818-7860
@@ -26262,6 +26281,25 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			}
 			absorbed, damage = s.server.applyCreatureAbsorptionShields(creatureAuraKeyForTarget(target), pool, schoolMask)
 			damage += bypass
+		}
+		// Unit::CalculateSpellDamageTaken (Unit.cpp:1127-1131): the HitInfo
+		// absorb/resist bits — full when the pre-resist damage is wholly
+		// absorbed/resisted, partial otherwise — computed here from the
+		// CalcAbsorbResist entry damage, ahead of the split legs and the
+		// damage log below.
+		if absorbed > 0 {
+			if preResistDmg-absorbed == 0 {
+				hitInfo |= protocol.HitInfoFullAbsorb
+			} else {
+				hitInfo |= protocol.HitInfoPartialAbsorb
+			}
+		}
+		if resisted > 0 {
+			if preResistDmg-resisted == 0 {
+				hitInfo |= protocol.HitInfoFullResist
+			} else {
+				hitInfo |= protocol.HitInfoPartialResist
+			}
 		}
 	}
 

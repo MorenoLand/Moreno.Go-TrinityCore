@@ -10260,21 +10260,33 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	if isPlayerVictim && target.Sess != nil {
 		if target.Sess.isImmuneToDamage(1) {
 			outcome = protocol.MeleeHitImmune
-			hitInfo = protocol.HitInfoMiss
+			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
+			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
+			hitInfo = protocol.HitInfoNormalSwing
 			targetState = protocol.VictimStateIsImmune
 		}
 	} else if creatureImmuneToDamage(s, creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, 1) {
 		// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): the physical
 		// immune check runs on any victim ahead of the outcome roll.
 		outcome = protocol.MeleeHitImmune
-		hitInfo = protocol.HitInfoMiss
+		// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the immune
+		// arm sets HITINFO_NORMALSWING (0), not MISS.
+		hitInfo = protocol.HitInfoNormalSwing
 		targetState = protocol.VictimStateIsImmune
 	} else if s.isCreatureEvadingInInstance(target.Map, target.InstanceID, target.GUID) {
 		// Unit::RollMeleeOutcomeAgainst (Unit.cpp:2191-2192): a creature
 		// victim in evade mode evades all melee swings.
 		outcome = protocol.MeleeHitEvade
-		hitInfo = protocol.HitInfoMiss
+		// Unit::CalculateMeleeDamage (Unit.cpp:1272-1277): the evade
+		// arm sets HITINFO_MISS | HITINFO_SWINGNOHITSOUND.
+		hitInfo = protocol.HitInfoMiss | protocol.HitInfoSwingNoHitSound
 		targetState = protocol.VictimStateEvades
+	}
+	// Unit::CalculateMeleeDamage (Unit.cpp:1200-1203): HITINFO_OFFHAND is
+	// set for OFF_ATTACK regardless of attacker type; the immune arm above
+	// overwrites HitInfo, so the bit lands here like the player twin.
+	if offhand {
+		hitInfo |= protocol.HitInfoOffHand
 	}
 	blocked := uint32(0)
 
@@ -10443,6 +10455,15 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		// Unit::DealDamage (Unit.cpp:766-788):
 		// SPELL_AURA_SHARE_DAMAGE_PCT.
 		target.Sess.splitShareDamagePct(ctx, target.GUID, true, creatureAuraKey{}, motion.GUID, damage, 1)
+		// Unit::DealDamage (Unit.cpp:701-704): the AI hooks fire at the
+		// top of DealDamage — the victim is a player (no victim AI),
+		// so only the attacker's DamageDealt fires here; the
+		// DAMAGED_TARGET SmartAI fire rides smartDamagedPreLock ahead
+		// of it, the funnel/spell-twin precedent. The hooks sit after
+		// the split legs like every other Go twin (the C++ pre-split
+		// order stays a recorded delta).
+		s.smartDamagedPreLock(ctx, nil, motion, motion.GUID, target.GUID, damage)
+		fireDealDamageAIHooks(ctx, s, nil, motion, motion.GUID, target.GUID, &damage)
 		// Unit::DealDamage (Unit.cpp:869-870): HIGHEST_HIT_RECEIVED
 		// fires for any damage to a player victim, wild-creature
 		// attackers included.
@@ -10515,8 +10536,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// Creature-victim application twin of the player block above:
 	// the split leg, then the spell twin's locked health mutation
 	// and death chain. The 300 share leg has no creature twin on
-	// the spell path (vehicle-session only) and stays out here too;
-	// the melee path carries no DamageTaken hook on either twin.
+	// the spell path (vehicle-session only) and stays out here too.
 	if damage > 0 && !isPlayerVictim {
 		victimKey := creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}
 		damage = s.splitDamageToCaster(ctx, target.GUID, false, victimKey, motion.GUID, damage, 1)
@@ -10530,12 +10550,32 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			var liveLevel uint8
 			var rageNext uint32
 			var rageChanged bool
+			var switchStart pendingAttackStart
+			var switchHighest pendingHighestThreatUpdate
+			// Unit::DealDamage (Unit.cpp:701-704): the DAMAGED (32) /
+			// DAMAGED_TARGET (33) SmartAI fire runs here, ahead of the
+			// lock — the actions take motionMu (smartDamagedPreLock) —
+			// the spell-twin precedent
+			// (creature_area_targets.go:2554).
+			s.smartDamagedPreLock(ctx, s.findCreatureMotion(target.Map, target.InstanceID, target.GUID), motion, motion.GUID, target.GUID, damage)
 			s.motionMu.Lock()
 			if m := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, target.GUID); m != nil && m.Health > 0 {
 				live = m
 				if live.BossAI == nil {
 					live.BossAI = getBossAIForCreature(live, live.ScriptName)
 				}
+				// Unit::DealDamage (Unit.cpp:699-704): the AI hooks fire
+				// at the top of DealDamage — ahead of the tap/lethal
+				// legs — the funnel precedent
+				// (damage_shield.go:486).
+				fireDealDamageAIHooks(ctx, s, live, motion, motion.GUID, target.GUID, &damage)
+				// Unit::DealDamage tap block (Unit.cpp:872-876): first
+				// player-attributed hit claims the loot rights, every
+				// hit lowers the damage requirement — the funnel
+				// precedent (damage_shield.go:493); a wild-creature
+				// attacker taps nothing.
+				tapPlayer, tapGroup, counts := s.tapAttackerAttribution(motion.GUID, nil, motion)
+				s.recordCreatureTap(live, tapPlayer, tapGroup, damage, live.Health, counts)
 				liveMaxHealth = live.MaxHealth
 				liveCreatureType = live.CreatureType
 				liveLevel = uint8(live.Level)
@@ -10555,12 +10595,51 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 					if next, changed := s.addCreatureRageLocked(live, live.Level, damage+absorbedDmg); changed {
 						rageNext, rageChanged = next, true
 					}
+					// Unit::DealDamage (Unit.cpp:900-907): the evade
+					// leash's last-damaged stamp — direct damage with
+					// damage > 0 resets it; player-owned victims
+					// (minions) are excluded from the arm.
+					if damage > 0 && live.OwnerGUID == 0 {
+						live.LastDamaged = now
+					}
+					if live.ThreatMgr == nil {
+						live.ThreatMgr = NewThreatManager(live)
+					}
+					// Unit::DealDamage (Unit.cpp:906): the victim's
+					// threat manager adds threat for the attacker — the
+					// creature attacker, not its owner — the funnel
+					// precedent (damage_shield.go:672-713), with the
+					// pet twin's NORMAL-school multiplier.
+					wasInCombat := live.InCombat
+					if live.ThreatMgr.OwnerCanHaveThreatList() {
+						threat := float32(damage) * s.creatureThreatMultiplier(live.Map, live.InstanceID, motion.GUID, 1)
+						live.InCombat = true
+						passive := isCreaturePassive(live)
+						switched, newVictim := s.creatureAddThreat(live, motion.GUID, threat, true, nil, motion)
+						// Creature::AtEngage (Creature.cpp:3435-3436,
+						// 3446-3447): a fresh DealDamage engage dismounts
+						// and re-homes.
+						if !wasInCombat {
+							atEngageDismount(live)
+							atEngageSetHomePosition(live)
+						}
+						if switched && newVictim != live.TargetGUID {
+							live.TargetGUID = newVictim
+							entries := live.ThreatMgr.SortedEntriesAvailable()
+							switchHighest = pendingHighestThreatUpdate{creature: live.GUID, highest: newVictim, mapID: live.Map, instanceID: live.InstanceID, x: live.X, y: live.Y, z: live.Z, list: entries, phase: live.PhaseMask}
+							if !passive {
+								switchStart = pendingAttackStart{creature: live.GUID, victim: newVictim, mapID: live.Map, instanceID: live.InstanceID, x: live.X, y: live.Y, z: live.Z, phase: live.PhaseMask}
+							}
+						}
+					}
 				}
 				liveNewHealth = live.Health
 				liveX, liveY, liveZ = live.X, live.Y, live.Z
 				liveFlags = live.DynamicFlags
 			}
 			s.motionMu.Unlock()
+			s.broadcastPendingHighestThreatUpdates(switchHighest)
+			s.broadcastPendingAttackStarts(switchStart)
 			if live == nil {
 				damage = 0
 			} else if killed {

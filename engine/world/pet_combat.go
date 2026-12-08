@@ -1767,9 +1767,16 @@ func (s *Server) petSelectNextTarget(motion *creatureMotion, ownerGUID uint64) u
 		}
 	}
 	// PetAI::SelectNextTarget owner-victim leg (PetAI.cpp:335-337): the
-	// owner's victim is returned unconditionally — no CC check, no
-	// CanAttack check (AttackStart gates that, PetAI.cpp:268). The
-	// owner's attackTarget is the in-tree GetVictim twin
+	// owner's victim is returned — but PetAI::CanAttack
+	// (PetAI.cpp:510) refuses a breakable-by-damage crowd-control target
+	// unless the attack is a command attack, and no Go AttackStart
+	// equivalent gates the auto re-engage paths that call this function
+	// (pursuit KilledUnit, stay re-engage, summon victim death, Lua
+	// SelectVictim), so the :510 gate lands here: a CC'd owner-victim is
+	// skipped and selection falls through to 0. The explicit command
+	// path (onPetCommandAttack) never calls this function, so
+	// IsCommandAttack() is true by construction there and the leg does
+	// not apply. The owner's attackTarget is the in-tree GetVictim twin
 	// (petAttackerForHelperTarget); a dead or ghost target resolves to
 	// no victim. This is the KilledUnit re-engage (PetAI.cpp:232-248):
 	// a pet whose victim died re-engages what its owner is still
@@ -1779,14 +1786,14 @@ func (s *Server) petSelectNextTarget(motion *creatureMotion, ownerGUID uint64) u
 		victimGUID := ownerSess.attackTarget
 		if victimGUID != motion.GUID {
 			if sess := s.findSessionByGUID(victimGUID); sess != nil && sess.player != nil {
-				if !sess.isDeadOrGhost() && sess.player.Health > 0 {
+				if !sess.isDeadOrGhost() && sess.player.Health > 0 && !s.petVictimHasBreakableCC(motion, victimGUID, true, sess) {
 					return victimGUID
 				}
 			} else {
 				s.motionMu.Lock()
 				vm := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, victimGUID)
 				s.motionMu.Unlock()
-				if vm != nil && vm.Health > 0 {
+				if vm != nil && vm.Health > 0 && !s.petVictimHasBreakableCC(motion, victimGUID, false, nil) {
 					return victimGUID
 				}
 			}
@@ -2589,19 +2596,25 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		// immune check runs on any victim ahead of the outcome roll.
 		if targetSess.isImmuneToDamage(1) {
 			outcome = protocol.MeleeHitImmune
-			hitInfo = protocol.HitInfoMiss
+			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
+			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
+			hitInfo = protocol.HitInfoNormalSwing
 			targetState = protocol.VictimStateIsImmune
 		}
 	} else if !isTargetPlayer {
 		if creatureImmuneToDamage(s, creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, 1) {
 			outcome = protocol.MeleeHitImmune
-			hitInfo = protocol.HitInfoMiss
+			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
+			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
+			hitInfo = protocol.HitInfoNormalSwing
 			targetState = protocol.VictimStateIsImmune
 		} else if s.isCreatureEvadingInInstance(motion.Map, motion.InstanceID, targetGUID) {
 			// Unit::RollMeleeOutcomeAgainst (Unit.cpp:2191-2192): a creature
 			// victim in evade mode evades all melee swings.
 			outcome = protocol.MeleeHitEvade
-			hitInfo = protocol.HitInfoMiss
+			// Unit::CalculateMeleeDamage (Unit.cpp:1272-1277): the evade
+			// arm sets HITINFO_MISS | HITINFO_SWINGNOHITSOUND.
+			hitInfo = protocol.HitInfoMiss | protocol.HitInfoSwingNoHitSound
 			targetState = protocol.VictimStateEvades
 		}
 	}
@@ -2657,10 +2670,14 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			}
 			damage = s.creatureMeleeCritDamageBonus(petKey, creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, targetSess, isTargetPlayer, victimMask, damage)
 		}
-		// Unit::CalculateMeleeDamage resilience tail (Unit.cpp:1418-1427):
-		// a pet attacker is player-owned, so its victim's resilience
-		// (crit-damage reduction on crits plus the flat damage reduction)
-		// applies ahead of absorbs; player victims only here.
+	}
+
+	// Unit::CalculateMeleeDamage resilience tail (Unit.cpp:1418-1427):
+	// the flat damage reduction applies on EVERY hit, not just crits —
+	// the crit flag only selects the crit-damage reduction arm — ahead of
+	// absorbs. A pet attacker is player-owned, so its victim's resilience
+	// applies; player victims only here.
+	if damage > 0 {
 		if isTargetPlayer && targetSess != nil && owner != nil {
 			targetSess.applyResilienceToDamage(true, &damage, outcome == protocol.MeleeHitCrit, CombatRatingCritTakenMelee)
 		}
@@ -2677,10 +2694,43 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		}
 	}
 
+	// Unit::CalculateMeleeDamage CalcAbsorbResist tail (Unit.cpp:1435-1452):
+	// absorbs soak the component ahead of the attack-state update — the
+	// creature twin's block, verbatim in shape; the pet swings NORMAL
+	// school only, so the single component carries it. absorbedDmg rides
+	// the rage legs below (Unit.cpp:915-924: damage + absorbed).
+	absorbedDmg := uint32(0)
+	if damage > 0 {
+		bypass := absorbIgnoreBypass(damage, s.creatureAbsorbIgnorePct(petKey, 1))
+		if isTargetPlayer && targetSess != nil {
+			absorbed, rem := targetSess.applyAbsorptionShields(damage-bypass, 1)
+			absorbedDmg = absorbed
+			damage = rem + bypass
+			if rem == 0 && absorbed > 0 {
+				hitInfo |= protocol.HitInfoFullAbsorb
+			} else if absorbed > 0 {
+				hitInfo |= protocol.HitInfoPartialAbsorb
+			}
+		} else if !isTargetPlayer {
+			victimKey := creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}
+			absorbed, rem := s.applyCreatureAbsorptionShields(victimKey, damage-bypass, 1)
+			absorbedDmg = absorbed
+			damage = rem + bypass
+			if rem == 0 && absorbed > 0 {
+				hitInfo |= protocol.HitInfoFullAbsorb
+			} else if absorbed > 0 {
+				hitInfo |= protocol.HitInfoPartialAbsorb
+			}
+		}
+	}
+
+	// Unit::SendAttackStateUpdate reports the full damage with overkill
+	// separate (Unit.cpp:5448-5449) — the ASU damage is never clamped to
+	// the victim's health; the lethal arms below branch on the same
+	// unclamped value.
 	overkill := uint32(0)
 	if damage >= targetHealth {
 		overkill = damage - targetHealth
-		damage = targetHealth
 	}
 
 	// Unit::DealMeleeDamage (Unit.cpp:1480-1510): when the victim parries,
@@ -2786,7 +2836,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			// the TAKE_DAMAGE half.
 			targetSess.procDamageAuras(true, damage)
 			// Unit::DealDamage (Unit.cpp:915-924): rage from damage received.
-			targetSess.grantRageFromDamageTaken(ctx, damage)
+			targetSess.grantRageFromDamageTaken(ctx, damage+absorbedDmg)
 			// Unit::DealDamage (Unit.cpp:906-913): random durability loss on
 			// HIT TAKEN — the victim is a player.
 			targetSess.rollDurabilityLossOnHit(ctx, damage)
@@ -2920,7 +2970,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 				cMotion.Health -= damage
 				healthUpdate := map[int]uint32{unitFieldHealth: cMotion.Health}
 				// Unit::DealDamage (Unit.cpp:915-924): rage from damage received.
-				if next, changed := s.addCreatureRageLocked(cMotion, cMotion.Level, damage); changed {
+				if next, changed := s.addCreatureRageLocked(cMotion, cMotion.Level, damage+absorbedDmg); changed {
 					healthUpdate[unitFieldPower1+powerRage] = next
 				}
 				if newlyTapped {
@@ -10312,7 +10362,9 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		armor := s.server.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(caster), armorValue, armorSpell, armorSpellKnown)
 		// Hybrid spells skip this arm (the figure is computed post-crit at
 		// the resist call); the hybrid leg runs even under CU_IGNORE_ARMOR.
-		if !petResistInput.hybrid && (!armorSpellKnown || armorSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+		// SPELL_ATTR4_FIXED_DAMAGE skips the whole taken-mitigation block
+		// (Unit.cpp:999-1000), like the player twin.
+		if !petResistInput.hybrid && (!armorSpellKnown || armorSpell.Attributes&spellAttr0CUIgnoreArmor == 0) && (!armorSpellKnown || armorSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			damage = calcArmorReducedDamage(armor, uint8(maxUint32(caster.Level, 1)), target.Level, damage)
 		}
 	}
@@ -10325,7 +10377,11 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 	// exclusion (Spell.cpp:7782-7790), so a reflect return trip (target ==
 	// caster) rolls like any other hit.
 	isCrit := false
-	if damage > 0 && s.server != nil && s.server.Data != nil {
+	// SPELL_ATTR4_FIXED_DAMAGE skips the whole taken-mitigation block
+	// (Unit.cpp:999-1000): a fixed-damage spell never rolls or lands a
+	// crit — the roll, the bonus and the log crit bit all sit inside the
+	// DmgClass switch the guard wraps.
+	if damage > 0 && s.server != nil && s.server.Data != nil && !(petSpellKnown && petSpell.AttributesEx4&spellAttr4FixedDamage != 0) {
 		if critSpell, found, perr := s.server.Data.Spell(spellID); perr == nil && found {
 			// Unit::SpellCritChanceDone (Unit.cpp:7169-7172): a wild
 			// creature with no spell-mod owner never crits — the done
@@ -10528,9 +10584,10 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 	// Unit::CalculateSpellDamageTaken (Unit.cpp:1079, 1105): the resilience
 	// arm runs only when the caster CanApplyResilience() (Unit.cpp:12333) —
 	// the pet's owner must be a player (pre-charm owner) and the pet must
-	// not be a vehicle. The absorb leg below is NOT resilience-gated in C++
-	// and stays outside the gate.
-	casterCanResil := s.server.creatureCasterCanApplyResilience(caster)
+	// not be a vehicle — and SPELL_ATTR4_FIXED_DAMAGE skips the whole
+	// taken-mitigation block (Unit.cpp:999-1000). The absorb leg below is
+	// NOT resilience-gated in C++ and stays outside the gate.
+	casterCanResil := s.server.creatureCasterCanApplyResilience(caster) && (!petSpellKnown || petSpell.AttributesEx4&spellAttr4FixedDamage == 0)
 	if isPlayerVictim {
 		if victim := s.server.findSessionByGUID(target.GUID); victim != nil && victim.player != nil {
 			if casterCanResil {
@@ -10547,6 +10604,11 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 			ownerSess.applyResilienceToDamage(true, &damage, isCrit, resilCR)
 		}
 	}
+	// ModifySpellDamageTaken: the AutoBalance damage multiplier scales the
+	// post-resilience damage, ahead of the resist/absorb tail
+	// (Unit.cpp:1114-1115) — the creature-twin precedent
+	// (creature_area_targets.go:2484).
+	damage = s.server.autoBalanceModifyDealDamageOnMap(caster, target.Map, damage)
 	preResistDmg := damage
 	if damage > 0 && schoolMask > 1 {
 		// AuraEffect::HandleAuraModResistance (SpellAuraEffects.cpp:3255):
@@ -10593,6 +10655,24 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		}
 		absorbed, damage = s.server.applyCreatureAbsorptionShields(creatureAuraKeyForTarget(target), pool, schoolMask)
 		damage += bypass
+	}
+	// Unit::CalculateSpellDamageTaken (Unit.cpp:1127-1131): the HitInfo
+	// absorb/resist bits — full when the pre-resist damage is wholly
+	// absorbed/resisted, partial otherwise — computed here from the
+	// CalcAbsorbResist entry damage, ahead of the damage log below.
+	if absorbed > 0 {
+		if preResistDmg-absorbed == 0 {
+			hitInfo |= protocol.HitInfoFullAbsorb
+		} else {
+			hitInfo |= protocol.HitInfoPartialAbsorb
+		}
+	}
+	if resisted > 0 {
+		if preResistDmg-resisted == 0 {
+			hitInfo |= protocol.HitInfoFullResist
+		} else {
+			hitInfo |= protocol.HitInfoPartialResist
+		}
 	}
 	overkill := uint32(0)
 	if damage >= target.Health && target.Health > 0 {

@@ -292,7 +292,13 @@ func (s *Server) applyDamageShieldToPlayer(ctx context.Context, victim damageShi
 // attackerGUID/attackerSess identify the original attacker (a nil session for
 // creatures).
 func (s *Server) dealDirectDamageToPlayer(ctx context.Context, attackerGUID uint64, attackerSess *session, ts *session, spellID uint32, schoolMask uint32, damage uint32) {
-	if s == nil || ts == nil || ts.player == nil || damage == 0 {
+	// Unit::DealDamageMods (Unit.cpp:686-694): a victim that is dead, in
+	// flight or evading takes no damage — the recursive strikes route
+	// through here (damage shields :1592, split :2008/:2053, share :785),
+	// and every one of those C++ callers runs Mods first. The dead leg is
+	// the health check in the application block below; the in-flight leg
+	// lands here (ts.inFlight, taxi.go).
+	if s == nil || ts == nil || ts.player == nil || damage == 0 || ts.inFlight {
 		return
 	}
 	damage = ts.negateGodModeDamage(damage)
@@ -319,7 +325,13 @@ func (s *Server) dealDirectDamageToPlayer(ctx context.Context, attackerGUID uint
 			markPlayerInCombat(ctx, attackerSess, ts.playerGUID)
 		}
 		attackerSess.lastCombatTime = time.Now()
-		attackerSess.updateAchievementCriteria(criteriaTypeDamageDone, 0, damage)
+		// Unit::DealDamage (Unit.cpp:855-877): the arena damage score and
+		// the killer achievement arms — DAMAGE_DONE capped at the victim's
+		// pre-damage health (no overkill credit), HIGHEST_HIT_DEALT the
+		// full amount — the player-twin precedent (combat.go:1735-1738).
+		s.updateArenaDamageScore(attackerSess, damage)
+		s.addBGScore(attackerSess, func(score *bgPlayerScore) { score.DamageDone += damage })
+		attackerSess.updateAchievementCriteria(criteriaTypeDamageDone, 0, min(damage, ts.player.Health))
 		attackerSess.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, damage)
 	}
 	health := ts.player.Health
@@ -468,6 +480,14 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 	s.motionMu.Lock()
 	m := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
 	if m == nil || m.Health == 0 {
+		// Unit::DealDamage (Unit.cpp:701-704): the AI hooks fire at the
+		// top of DealDamage, ahead of the lethal leg — a victim killed
+		// between the pre-lock SmartAI fire above and this lock still
+		// takes its DamageTaken/DamageDealt. The Eluna hook and the
+		// DAMAGED/DAMAGED_TARGET fire already ran pre-lock.
+		if m != nil {
+			fireDealDamageAIHooks(ctx, s, m, preAttacker, attackerGUID, key.GUID, &damage)
+		}
 		s.motionMu.Unlock()
 		return
 	}
@@ -484,6 +504,11 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 		attackerMotion = am
 	}
 	fireDealDamageAIHooks(ctx, s, m, attackerMotion, attackerGUID, m.GUID, &damage)
+	// Unit::DealDamage (Unit.cpp:728-733): the victim's controlled
+	// creatures are signaled OwnerAttackedBy on any non-DoT damage — the
+	// pet-twin precedent (pet_combat.go); the hook no-ops when the attacker
+	// is the victim itself (triggerPetDefensive's guard).
+	s.triggerPetDefensive(ctx, key.Map, key.InstanceID, key.GUID, attackerGUID, scripting.CreatureEventOnOwnerAttackedAt)
 	// Unit::DealDamage tap block (Unit.cpp:872-876): not damagetype-gated.
 	// The tap attribution resolves the C++ SetLootRecipient /
 	// LowerPlayerDamageReq gates (Creature.cpp:1342-1347, Unit.cpp:873-876):

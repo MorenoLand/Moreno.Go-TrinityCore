@@ -1938,7 +1938,8 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 		// under CU_IGNORE_ARMOR.
 		isHybridSpell := inlineSpellKnown && inlineSpell.SchoolMask&spellSchoolMaskNormal != 0 && inlineSpell.SchoolMask&0x7E != 0
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&
-			!isHybridSpell && (!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+			!isHybridSpell && (!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) &&
+			(!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(motion), float64(p.Sess.player.Armor), inlineSpell, inlineSpellKnown)
 			damage = calcArmorReducedDamage(armor, uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, damage)
 		}
@@ -1961,7 +1962,7 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 		if motion != nil {
 			owner = s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID)
 		}
-		if damage > 0 && inlineSpellKnown && motion != nil && owner != nil {
+		if damage > 0 && inlineSpellKnown && motion != nil && owner != nil && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
 			chance := s.creatureSpellCritChanceDone(creatureAuraKeyForMotion(motion), motion.FlagsExtra&0x20000 != 0, schoolMask, inlineSpell, true)
 			// Unit::SpellCritChanceDone (Unit.cpp:7209-7210): the mod
 			// owner's SPELLMOD_CRITICAL_CHANCE folds into the done
@@ -2027,7 +2028,7 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 		// creature's owner is no player, and neither is a creature charmer,
 		// so those casts never reduce the victim by resilience; a
 		// player-owned non-vehicle motion (pet/charm/totem) does.
-		if damage > 0 && s.creatureCasterCanApplyResilience(motion) {
+		if damage > 0 && s.creatureCasterCanApplyResilience(motion) && (!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			// Unit::CalculateSpellDamageTaken (Unit.cpp:1079-1080): the
 			// MELEE/RANGED-DmgClass arm reduces by the melee/ranged taken
 			// rating, not the spell one (Unit.cpp:1105-1107 keeps
@@ -2090,6 +2091,24 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 			}
 			absorbed, damage = p.Sess.applyAbsorptionShields(pool, schoolMask)
 			damage += bypass
+		}
+		// Unit::CalculateSpellDamageTaken (Unit.cpp:1127-1131): the HitInfo
+		// absorb/resist bits — full when the pre-resist damage is wholly
+		// absorbed/resisted, partial otherwise — computed here from the
+		// CalcAbsorbResist entry damage, ahead of the damage log below.
+		if absorbed > 0 {
+			if preResistDmg-absorbed == 0 {
+				hitInfo |= protocol.HitInfoFullAbsorb
+			} else {
+				hitInfo |= protocol.HitInfoPartialAbsorb
+			}
+		}
+		if resisted > 0 {
+			if preResistDmg-resisted == 0 {
+				hitInfo |= protocol.HitInfoFullResist
+			} else {
+				hitInfo |= protocol.HitInfoPartialResist
+			}
 		}
 	}
 	if !takenBlockRan && !damageImmune {
@@ -2421,14 +2440,19 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 		}
 		isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid &&
-			(!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+			(!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) &&
+			(!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), inlineSpell, inlineSpellKnown)
 			damage = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
 		}
 		// Unit::SpellCritChanceDone (Unit.cpp:7167-7212): wild mobs roll no
 		// crits; only a caster with a non-null GetSpellModOwner (a
 		// player-owned motion) rolls, mirroring the player twin's arm.
-		if damage > 0 && inlineSpellKnown {
+		// SPELL_ATTR4_FIXED_DAMAGE skips the whole taken-mitigation block
+		// (Unit.cpp:999-1000): a fixed-damage spell never rolls or lands a
+		// crit — the roll, the bonus and the log crit bit all sit inside
+		// the DmgClass switch the guard wraps.
+		if damage > 0 && inlineSpellKnown && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
 			if owner := s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID); owner != nil {
 				chance := s.creatureSpellCritChanceDone(casterKey, motion.FlagsExtra&0x20000 != 0, schoolMask, inlineSpell, true)
 				if owner.player != nil {
@@ -2475,7 +2499,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 					resilCR = CombatRatingCritTakenMelee
 				}
 			}
-			if s.creatureVictimTakesResilience(victim) && s.creatureCasterCanApplyResilience(motion) {
+			if s.creatureVictimTakesResilience(victim) && s.creatureCasterCanApplyResilience(motion) && (!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 				if ownerSess := s.ownerPlayerSessionOfMotion(victim); ownerSess != nil {
 					ownerSess.applyResilienceToDamage(true, &damage, isCrit, resilCR)
 				}
@@ -2516,6 +2540,24 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 			}
 			absorbed, damage = s.applyCreatureAbsorptionShields(victimKey, pool, schoolMask)
 			damage += bypass
+		}
+		// Unit::CalculateSpellDamageTaken (Unit.cpp:1127-1131): the HitInfo
+		// absorb/resist bits — full when the pre-resist damage is wholly
+		// absorbed/resisted, partial otherwise — computed here from the
+		// CalcAbsorbResist entry damage, ahead of the damage log below.
+		if absorbed > 0 {
+			if preResistDmg-absorbed == 0 {
+				hitInfo |= protocol.HitInfoFullAbsorb
+			} else {
+				hitInfo |= protocol.HitInfoPartialAbsorb
+			}
+		}
+		if resisted > 0 {
+			if preResistDmg-resisted == 0 {
+				hitInfo |= protocol.HitInfoFullResist
+			} else {
+				hitInfo |= protocol.HitInfoPartialResist
+			}
 		}
 	} else {
 		damage = 0

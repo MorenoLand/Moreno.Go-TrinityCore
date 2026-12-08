@@ -921,8 +921,8 @@ func applyShieldBlockValue(blockValue uint32, critChance int32, damage uint32) (
 // ~25% average vs +3-level targets, not a flat 25%.
 func glancingReducedDamage(damage uint32, attackerLevel, victimLevel uint8) uint32 {
 	// Unit.cpp:1390-1394 multiplies the component — a 0 component stays 0,
-	// so the <1 clamp below must not resurrect one (an immune primary
-	// component, or an empty second row, would otherwise deal 1).
+	// and the uint32 product can yield 0 on a small component too, so no
+	// floor is applied (the old <1 clamp resurrected 0-damage glances).
 	if damage == 0 {
 		return 0
 	}
@@ -932,9 +932,6 @@ func glancingReducedDamage(damage uint32, attackerLevel, victimLevel uint8) uint
 	}
 	reduction := leveldif*10 - 10 + int32(rand.IntN(11))
 	reduced := uint32((1.0 - float64(reduction)/100.0) * float64(damage))
-	if reduced < 1 {
-		reduced = 1
-	}
 	return reduced
 }
 
@@ -1188,6 +1185,15 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		vicSess = s.server.findSessionByGUID(target.GUID)
 		if vicSess != nil && vicSess.player != nil {
 			canBlock = vicSess.player.CanBlock && vicSess.player.Block > 0
+			// Unit::GetUnitParryChance (Unit.cpp:2712-2716): a player
+			// victim parries only with the learned skill (level 10 in
+			// practice) — the creature twin gates the same way
+			// (creaturemotion.go:10110); creature victims parry at any
+			// level, so the gate is player-victim only. Level 0 is an
+			// unloaded record and keeps the legacy allow.
+			if vicSess.player.Level < 10 && vicSess.player.Level != 0 {
+				canParry = false
+			}
 			// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2861-2875): the
 			// victim's SPELL_AURA_MOD_ATTACKER_MELEE_CRIT_CHANCE (187) total
 			// and the caster-matched SPELL_AURA_MOD_CRIT_CHANCE_FOR_CASTER
@@ -1351,7 +1357,9 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			// second row still lets that component through.
 			if vicSess.isImmuneToDamage(1) && vicSess.isImmuneToDamage(secondSchool) {
 				outcome = protocol.MeleeHitImmune
-				hitInfo = protocol.HitInfoMiss
+				// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
+				// immune arm sets HITINFO_NORMALSWING (0), not MISS.
+				hitInfo = protocol.HitInfoNormalSwing
 				targetState = protocol.VictimStateIsImmune
 			}
 		}
@@ -1362,11 +1370,15 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// evade leg below.
 		if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), 1) && creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), secondSchool) {
 			outcome = protocol.MeleeHitImmune
-			hitInfo = protocol.HitInfoMiss
+			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
+			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
+			hitInfo = protocol.HitInfoNormalSwing
 			targetState = protocol.VictimStateIsImmune
 		} else if s.server.isCreatureEvadingInInstance(s.player.Map, s.player.InstanceID, target.GUID) {
 			outcome = protocol.MeleeHitEvade
-			hitInfo = protocol.HitInfoMiss
+			// Unit::CalculateMeleeDamage (Unit.cpp:1272-1277): the evade
+			// arm sets HITINFO_MISS | HITINFO_SWINGNOHITSOUND.
+			hitInfo = protocol.HitInfoMiss | protocol.HitInfoSwingNoHitSound
 			targetState = protocol.VictimStateEvades
 		}
 	}
@@ -4685,14 +4697,14 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 	// 2. DODGE
 	sum += dodgeChance
 	if roll < int(sum) {
-		return protocol.MeleeHitDodge, protocol.HitInfoNormalSwing, protocol.VictimStateDodge
+		return protocol.MeleeHitDodge, protocol.HitInfoAffectsVictim, protocol.VictimStateDodge
 	}
 
 	// 3. PARRY
 	if parryChance > 0 {
 		sum += parryChance
 		if roll < int(sum) {
-			return protocol.MeleeHitParry, protocol.HitInfoNormalSwing, protocol.VictimStateParry
+			return protocol.MeleeHitParry, protocol.HitInfoAffectsVictim, protocol.VictimStateParry
 		}
 	}
 

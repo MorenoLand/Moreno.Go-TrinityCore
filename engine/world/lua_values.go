@@ -458,7 +458,16 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		case unitFieldMaxOffhandDamage:
 			return math.Float32bits(state.MaxOffhandDamage), true
 		case unitFieldBoundingRadius:
-			return math.Float32bits(0.306349), true
+			// Player::SetObjectScale (Player.cpp:2008-2012): the bounding
+			// radius is the object scale times
+			// DEFAULT_PLAYER_BOUNDING_RADIUS (0.389,
+			// ObjectDefines.h:39); the scale reads the session slot
+			// while set, else the aura fold, like objectFieldScale.
+			scale := s.scale
+			if scale == 0 {
+				scale = s.auraObjectScale()
+			}
+			return math.Float32bits(0.389 * scale), true
 		case unitFieldCombatReach:
 			return math.Float32bits(state.CombatReach), true
 		case unitFieldDisplayID:
