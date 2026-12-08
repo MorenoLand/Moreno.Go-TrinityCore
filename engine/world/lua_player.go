@@ -484,9 +484,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// of the native display. Go display reads the transform display
 	// while set, else the race display, so DeMorph clears the
 	// transform or, with a native override, points the transform at
-	// it. DELTA: a shapeshift form display is a transform too, so
-	// DeMorph drops it until the next shapeshift recalc; C++ keeps
-	// the form.
+	// it. A shapeshift form display is a transform too, so DeMorph
+	// drops it until the next shapeshift recalc — that matches C++:
+	// DeMorph sets the native display unconditionally, and the
+	// shapeshift-aware restore is RestoreDisplayId (Unit.cpp:10609).
 	methods["DeMorph"] = func(_ context.Context, _ []any) ([]any, error) {
 		if state.NativeDisplayIDOverrideSet {
 			state.TransformDisplayID = state.NativeDisplayIDOverride
@@ -2482,8 +2483,10 @@ func (s *session) luaPlayer() *scripting.Object {
 		return nil, nil
 	}
 	// IsUnderWater is LuaUnit::IsUnderWater (LuaFunctions.cpp:352) via
-	// Map::IsUnderWater (Map.cpp:2923-2926): the grid-leg liquid status
-	// over water and ocean, under water at the default collision height.
+	// Unit::IsUnderWater (Unit.cpp:3281-3284): the unit's cached liquid
+	// status over MAP_ALL_LIQUIDS, under water in lava or slime as well
+	// as water and ocean. The Map::IsUnderWater twin (Map.cpp:2919-2922,
+	// water and ocean only) is a different function and is not used here.
 	// The client swimming flag alone cannot answer it — swimming covers
 	// wading — so this reads the server liquid model; a missing tile or
 	// a vmap-only water volume reads false, the grid-leg limitation.
@@ -2491,7 +2494,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if s == nil || s.player == nil || s.server == nil {
 			return false
 		}
-		return s.server.mapIsUnderWater(s.player.Map, s.player.X, s.player.Y, s.player.Z)
+		return s.server.mapUnitIsUnderWater(s.player.Map, s.player.X, s.player.Y, s.player.Z)
 	})
 	methods["IsMoving"] = luaNoArgs(func() any { return s.isMoving })
 	// IsStopped is Unit::IsStopped (Unit.h:1557): !HasUnitState(

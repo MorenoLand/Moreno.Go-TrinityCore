@@ -6869,7 +6869,10 @@ func (s *Server) knockbackFirstCollisionDest(tm *creatureMotion, tx, ty, tz, des
 		// snapped destination the snapshot carries mid-flight.
 		snap.x, snap.y, snap.z = tx, ty, tz
 		snap.inWater = s.mapIsInWater(mapID, tx, ty, tz)
-		snap.underWater = s.mapIsUnderWater(mapID, tx, ty, tz)
+		// Unit::IsUnderWater (Unit.cpp:3281-3284, MAP_ALL_LIQUIDS):
+		// the snapshot feeds PathGenerator::UpdateFilter
+		// (PathGenerator.cpp:680), which reads the Unit version.
+		snap.underWater = s.mapUnitIsUnderWater(mapID, tx, ty, tz)
 	}
 	gen := NewPathGenerator(s, src)
 	gen.SetUseRaycast(true)
@@ -11161,7 +11164,11 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			s.activeCreatureAuras[targetKey] = make(map[uint32]*activeAura)
 		}
 		existing := s.activeCreatureAuras[targetKey][spell.ID]
-		if existing != nil && !existing.Stopped {
+		// Unit::_TryStackingOrRefreshingExistingAura (Unit.cpp:3326-3356):
+		// a re-cast from a different caster finds no aura to merge into
+		// and replaces the record below — see auraReplacesExistingCaster.
+		// The merge arm runs only when the re-cast merges.
+		if existing != nil && !existing.Stopped && !auraReplacesExistingCaster(spell, existing, m.GUID, 0, persistentAreaAura) {
 			// A persistent-area application merging into a record a
 			// direct cast created must adopt the flag, or the area
 			// pass can never strip it on leave (area_auras.go):
@@ -11333,6 +11340,27 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 				}
 			}
 			continue
+		}
+		// Same-spell replacement (Unit::_TryStackingOrRefreshingExistingAura,
+		// Unit.cpp:3326; _AddAura, Unit.cpp:3387-3421): the merge arm above
+		// was skipped because a different caster's re-cast finds no aura
+		// to merge into, so the old instance is removed before the new
+		// one is inserted — a stale duration timer would delete the
+		// replacement early, a stale tick timer would keep firing the
+		// orphaned struct, and a stale upkeep timer would keep paying.
+		// Placed after the exclusive verdict above: a suppressed new aura
+		// returns with the old aura untouched (Unit.cpp:3648 checks
+		// IsHighestExclusiveAura before the purge).
+		if existing != nil && !existing.Stopped {
+			existing.Stopped = true
+			if existing.Timer != nil {
+				existing.Timer.Stop()
+			}
+			if existing.TickTimer != nil {
+				existing.TickTimer.Stop()
+			}
+			stopAuraUpkeepTimer(existing)
+			s.unregisterSingleCastAura(existing)
 		}
 		// Visible-aura slot (AuraApplication::_Init, SpellAuras.cpp:69-78):
 		// a re-application reuses the stopped record's slot, a fresh apply

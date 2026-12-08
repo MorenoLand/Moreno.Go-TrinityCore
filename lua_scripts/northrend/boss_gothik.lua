@@ -120,8 +120,9 @@
 -- 406 below (ev38: gate latch + FindEligibleTarget twin via
 -- GetPlayersInRange + side check + IsValidAttackTarget + AddThreat +
 -- AttackStart, which fires the minion's ev1 and arms the tick-405
--- timer kits; CanSeeOrDetect + isInAccessiblePlaceFor have no bridge
--- and are dropped); EnterEvadeMode — the Gothik notification leg is
+-- timer kits; CanSeeOrDetect has no bridge and is dropped, while
+-- isInAccessiblePlaceFor IS bridged (player surface) and is ported in
+-- findEligibleTarget below); EnterEvadeMode — the Gothik notification leg is
 -- PORTED tick 406 below (no-target branch grids Gothik + DoAction(2);
 -- the evade motion itself has no bridge); JustDied — DoCastAOE(_deathNotify,
 -- triggered) anchor spells (27892/27928/27935) — PORTED 2026-11-07
@@ -785,13 +786,15 @@ local function isOnSameSide(a, b)
 end
 
 -- C++ FindEligibleTarget (:154-171): first map player passing the gates.
--- Lua delta: CanSeeOrDetect + isInAccessiblePlaceFor have no bridge and
--- are dropped; GetPlayersInRange() defaults (533yd, alive-only) stand in
+-- Lua delta: CanSeeOrDetect has no bridge and is dropped;
+-- isInAccessiblePlaceFor IS bridged (player surface) and is ported below;
+-- GetPlayersInRange() defaults (533yd, alive-only) stand in
 -- for the map-wide iteration; player order is range-list order.
 local function findEligibleTarget(creature, gateIsOpenFlag)
     for _, player in ipairs(creature:GetPlayersInRange()) do
         if (gateIsOpenFlag or isOnSameSide(creature, player))
             and creature:IsValidAttackTarget(player)
+            and player:IsInAccessiblePlaceFor(creature)
             and not player:IsGM() then
             return player
         end

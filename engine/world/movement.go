@@ -1078,7 +1078,10 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			s.removeAurasWithInterruptFlags(auraInterruptFlagNotAboveWater)
 			s.handleEnterSwimming()
 			s.darkWaterCell = -1
-			if info.Flags&movementFlying == 0 {
+			// Unit::ProcessTerrainStatusUpdate (Unit.cpp:3292-3294): the
+			// liquid-spell leg is skipped while flying — IsFlying is
+			// FLYING | DISABLE_GRAVITY (Unit.h:1644).
+			if info.Flags&(movementFlying|movementDisableGravity) == 0 {
 				s.updateLiquidSpell(ctx)
 			}
 		} else if !isSwimming && wasSwimming {
@@ -1088,8 +1091,25 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			s.handleExitSwimming()
 			s.setInDarkWater(false)
 			s.darkWaterCell = -1
-			if info.Flags&movementFlying == 0 {
+			if info.Flags&(movementFlying|movementDisableGravity) == 0 {
 				s.updateLiquidSpell(ctx)
+			}
+		}
+		// Unit::ProcessTerrainStatusUpdate (Unit.cpp:3292-3305): every
+		// position update strips the water-state auras — NOT_ABOVEWATER
+		// while swimming, NOT_UNDERWATER otherwise — for a
+		// player-controlled unit that is not flying (IsFlying, as
+		// above). The transition arms above are Player::SetInWater
+		// (Player.cpp:2401-2415), which has no flying gate; this leg
+		// catches auras gained mid-state — a NOT_ABOVEWATER aura
+		// applied while already swimming, or a NOT_UNDERWATER aura
+		// gained on dry land — which C++ strips on the next position
+		// update and Go previously kept until the next swim transition.
+		if info.Flags&(movementFlying|movementDisableGravity) == 0 {
+			if isSwimming {
+				s.removeAurasWithInterruptFlags(auraInterruptFlagNotAboveWater)
+			} else {
+				s.removeAurasWithInterruptFlags(auraInterruptFlagNotUnderwater)
 			}
 		}
 	}
@@ -1115,10 +1135,14 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			s.darkWaterCell = key
 			status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight)
 			s.setInDarkWater(s.player.TransportGUID == 0 && status != liquidStatusNoWater && data.typeFlags&liquidTypeDarkWater != 0)
-			if s.isSwimming {
-				if info.Flags&movementFlying == 0 {
-					s.updateLiquidSpell(ctx)
-				}
+			// Unit::ProcessTerrainStatusUpdate (Unit.cpp:3292-3320) runs
+			// on every position update, gated on the server-computed
+			// liquid status — not on the client swimming flag — so a
+			// player under water without the flag still swaps liquid
+			// spells when the cell changes. The flying gate is IsFlying
+			// (FLYING | DISABLE_GRAVITY, Unit.h:1644).
+			if info.Flags&(movementFlying|movementDisableGravity) == 0 {
+				s.updateLiquidSpell(ctx)
 			}
 			s.setInLava(status != liquidStatusNoWater && data.typeFlags&liquidTypeMagma != 0 &&
 				status&(liquidStatusInWater|liquidStatusUnderWater|liquidStatusWaterWalk) != 0)

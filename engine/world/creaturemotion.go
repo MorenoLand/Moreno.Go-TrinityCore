@@ -2462,6 +2462,21 @@ func creatureCanSwimMotion(motion *creatureMotion) bool {
 	return motion.MoveSwim
 }
 
+// creatureCanFlyMotion is Creature::CanFly (Creature.h:106):
+// GetMovementTemplate().IsFlightAllowed() || IsFlying(), where IsFlying
+// is MOVEMENTFLAG_FLYING | MOVEMENTFLAG_DISABLE_GRAVITY (Unit.h:1644).
+// The template flag is motion.CanFly; the live FLYING leg rides the
+// SetCanFly slot (motion.Flying, the MOVEMENTFLAG_CAN_FLY value the
+// per-tick fold raises while airborne) and the DISABLE_GRAVITY leg rides
+// motion.GravityDisabled (the SetDisableGravity slot) — a creature whose
+// gravity was disabled by script reads flying here, as in C++.
+func creatureCanFlyMotion(motion *creatureMotion) bool {
+	if motion == nil {
+		return false
+	}
+	return motion.CanFly || motion.Flying || motion.GravityDisabled
+}
+
 // DeathState values for creatureMotion.DeathState, mirroring the
 // DeathState enum (Unit.h:200-207).
 const (
@@ -2588,8 +2603,6 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 			motion.Mount = 0
 			motion.MountKnown = true
 			motion.AlreadySearchedAssistance = false
-			motion.Hovering = false
-			motion.GravityDisabled = false
 			motion.Evading = false
 			values[unitFieldHealth] = 0
 			stopMotion = true
@@ -2697,6 +2710,19 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		} else {
 			s.stopCreatureMotion(mapID, guid, x, y, z)
 		}
+	}
+	// Creature::setDeathState JUST_DIED (Creature.cpp:2108-2111): a
+	// flying or hovering creature that dies out of water falls (MoveFall)
+	// after clearing hover and gravity-disable. The helper owns those
+	// clears (with their broadcasts) — the locked arm above no longer
+	// clears them silently. It runs after the motion stop above, or the
+	// stop would snap the fall spline (Moving=false reads the
+	// destination); C++ launches the fall before Unit::setDeathState's
+	// motion-master clear, but that arm runs only for JUST_DIED while
+	// Creature passes CORPSE, so no clear follows the fall there.
+	// ALIVE and JUST_RESPAWNED take no leg.
+	if state != creatureDeathAlive && state != creatureDeathJustRespawned {
+		s.creatureDeathFallLeg(motion)
 	}
 	if armRespawn {
 		respawnHealth := maxHealth
@@ -3963,11 +3989,11 @@ func (s *Server) creatureAttackTargetResolve(arg any, mapID, instanceID uint32) 
 // accessiblePlaceTarget resolves the Eluna CHECKOBJ<Creature> target of
 // Unit::IsInAccessiblePlaceFor (UnitMethods.h:104, Unit.cpp:3268): a
 // creature object on the caller's map/instance contributes its
-// CanSwim/CanWalk/CanFly triple (CanFly = template flag or the live
-// SetCanFly slot, the handler CanFly twin). A player object, a bare
-// number, or an unresolvable GUID errors, the CHECKOBJ failure twin
-// (CanStartAttack precedent); the receiver's own swim/walk flags are
-// never consulted for the target.
+// CanSwim/CanWalk/CanFly triple (CanFly is the creatureCanFlyMotion twin:
+// template flag, the live SetCanFly slot, or the live disable-gravity
+// slot). A player object, a bare number, or an unresolvable GUID errors,
+// the CHECKOBJ failure twin (CanStartAttack precedent); the receiver's
+// own swim/walk flags are never consulted for the target.
 func (s *Server) accessiblePlaceTarget(arg any, mapID, instanceID uint32) (swim, walk, fly bool, err error) {
 	obj, ok := arg.(*scripting.Object)
 	if !ok || obj == nil || obj.Type != "Creature" {
@@ -3986,7 +4012,7 @@ func (s *Server) accessiblePlaceTarget(arg any, mapID, instanceID uint32) (swim,
 	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
-	return creatureCanSwimMotion(target), creatureCanWalkMotion(target), target.CanFly || target.Flying, nil
+	return creatureCanSwimMotion(target), creatureCanWalkMotion(target), creatureCanFlyMotion(target), nil
 }
 
 // creatureNeutralToAll is WorldObject::IsNeutralToAll (Object.cpp:2865)
@@ -16611,7 +16637,7 @@ func (s *Server) creatureSightAccessiblePlaceOK(caller *creatureMotion, victimX,
 	if s.mapIsInWater(caller.Map, victimX, victimY, victimZ) {
 		return creatureCanSwimMotion(caller)
 	}
-	return creatureCanWalkMotion(caller) || caller.CanFly || caller.Flying
+	return creatureCanWalkMotion(caller) || creatureCanFlyMotion(caller)
 }
 
 // creatureSightHomeDistanceOK is the home-distance gate of

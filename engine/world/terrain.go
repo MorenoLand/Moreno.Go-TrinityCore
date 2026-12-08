@@ -2105,10 +2105,22 @@ func (s *Server) mapIsInWater(mapID uint32, x, y, z float32) bool {
 	return status&(liquidStatusInWater|liquidStatusUnderWater) != 0
 }
 
-// mapIsUnderWater mirrors Map::IsUnderWater (Map.cpp:2923-2926): the
+// mapIsUnderWater mirrors Map::IsUnderWater (Map.cpp:2919-2922): the
 // Map-level liquid status over water and ocean only, under water.
 func (s *Server) mapIsUnderWater(mapID uint32, x, y, z float32) bool {
 	status, _ := s.mapLiquidStatus(mapID, x, y, z, liquidTypeWater|liquidTypeOcean, terrainDefaultCollisionHeight)
+	return status&liquidStatusUnderWater != 0
+}
+
+// mapUnitIsUnderWater mirrors Unit::IsUnderWater (Unit.cpp:3281-3284): the
+// unit's cached liquid status, computed over MAP_ALL_LIQUIDS — under water
+// in lava or slime as well as water and ocean. It differs from
+// Map::IsUnderWater (Map.cpp:2919-2922), which queries water and ocean
+// only: the Lua IsUnderWater binding calls the Unit version
+// (UnitMethods.h:460-463), and PathGenerator::UpdateFilter
+// (PathGenerator.cpp:680) reads it too.
+func (s *Server) mapUnitIsUnderWater(mapID uint32, x, y, z float32) bool {
+	status, _ := s.mapLiquidStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight)
 	return status&liquidStatusUnderWater != 0
 }
 

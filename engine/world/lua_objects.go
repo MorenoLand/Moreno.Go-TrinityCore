@@ -844,7 +844,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 					entry, _ := objectUint32Field(obj, "Entry")
 					if motion := s.luaCreatureMotion(guid, entry); motion != nil {
 						s.server.motionMu.Lock()
-						swim, walk, fly = creatureCanSwimMotion(motion), creatureCanWalkMotion(motion), motion.CanFly || motion.Flying
+						swim, walk, fly = creatureCanSwimMotion(motion), creatureCanWalkMotion(motion), creatureCanFlyMotion(motion)
 						s.server.motionMu.Unlock()
 						err = nil
 					}
@@ -965,6 +965,9 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// IsInWater/IsUnderWater are Unit::IsInWater/IsUnderWater
 	// (Unit.cpp:3276-3284) via the grid-leg liquid status, over the
 	// builder's live-motion snapshot coords like its other reads.
+	// IsUnderWater reads the Unit version (MAP_ALL_LIQUIDS, lava and
+	// slime included), not the Map::IsUnderWater water-and-ocean-only
+	// twin.
 	methods["IsInWater"] = luaNoArgs(func() any {
 		if s == nil || s.server == nil {
 			return false
@@ -975,7 +978,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if s == nil || s.server == nil {
 			return false
 		}
-		return s.server.mapIsUnderWater(state.Map, state.X, state.Y, state.Z)
+		return s.server.mapUnitIsUnderWater(state.Map, state.X, state.Y, state.Z)
 	})
 	// GetCorpseDelay / RemoveCorpse are the session-bound twins of the
 	// handler-creature bindings (lua_creature_events.go): the rank-mapped

@@ -58,6 +58,7 @@ const (
 	spellAttr0ReqAmmo                      uint32 = 0x00000002 // SPELL_ATTR0_REQ_AMMO (SharedDefines.h:413)
 	spellAttr0CUNeedsAmmoData              uint32 = 0x00080000 // SPELL_ATTR0_CU_NEEDS_AMMO_DATA (SpellInfo.h:197)
 	spellAttr0CUIgnoreArmor                uint32 = 0x00008000 // SPELL_ATTR0_CU_IGNORE_ARMOR (SpellInfo.h:193)
+	spellAttr0CUEnchantProc                uint32 = 0x00000001 // SPELL_ATTR0_CU_ENCHANT_PROC (SpellInfo.h:178)
 	spellAttr0OnNextSwing                  uint32 = 0x00000004 // SPELL_ATTR0_ON_NEXT_SWING (SharedDefines.h:414)
 	spellAttr0Tradespell                   uint32 = 0x00000020 // SPELL_ATTR0_TRADESPELL (SharedDefines.h:417)
 	spellAttr3NoDoneBonus                  uint32 = 0x20000000 // SPELL_ATTR3_NO_DONE_BONUS (SharedDefines.h:552) — ATTR3 is Go's AttributesEx3 (Spell.dbc field 7 = AttributesExC)
@@ -42136,6 +42137,69 @@ func spellIsSingleTarget(spell wotlk.Spell) bool {
 	return spellSpecific(spell, nil) == spellSpecificJudgement
 }
 
+// spellStackableWithDifferentCasters mirrors
+// SpellInfo::IsStackableOnOneSlotWithDifferentCasters
+// (SpellInfo.cpp:1153-1157): StackAmount > 1, not channeled, without
+// SPELL_ATTR3_STACK_FOR_DIFF_CASTERS. Such a spell merges re-casts from
+// any caster into the one aura slot
+// (Unit::_TryStackingOrRefreshingExistingAura, Unit.cpp:3330-3332, :3352).
+func spellStackableWithDifferentCasters(spell wotlk.Spell) bool {
+	return spell.StackAmount > 1 && !isChanneledSpell(spell) && spell.AttributesEx3&spellAttr3StackForDiffCasters == 0
+}
+
+// spellIsMultiSlotAura mirrors SpellInfo::IsMultiSlotAura
+// (SpellInfo.cpp:1148-1151): passive spells and Power Spark (55849), Fel
+// Flak Fire (40075) and Incanter's Absorption (44413) stack with
+// themselves any number of times — _TryStackingOrRefreshingExistingAura
+// never merges them (Unit.cpp:3343), so a re-cast always creates a fresh
+// instance alongside the existing ones.
+func spellIsMultiSlotAura(spell wotlk.Spell) bool {
+	if spell.Attributes&spellAttributePassive != 0 {
+		return true
+	}
+	switch spell.ID {
+	case 55849, 40075, 44413:
+		return true
+	}
+	return false
+}
+
+// auraReplacesExistingCaster mirrors the lookup half of
+// Unit::_TryStackingOrRefreshingExistingAura (Unit.cpp:3326-3356) for a
+// live same-spell aura: the merge lookup is keyed by caster GUID unless
+// the spell stacks on one slot with different casters, so a re-cast from
+// a different caster finds nothing to merge into — unless C++ would keep
+// both instances (Aura::CanStackWith, SpellAuras.cpp:1880-2007): a
+// multi-slot aura, a channeled aura, the
+// SPELL_ATTR3_STACK_FOR_DIFF_CASTERS read, the different-caster periodic
+// exemption, the trigger-spell mutual exclusion, or an enchant-proc cast
+// from a different item. Those keep the merge (Go holds one aura per
+// spell ID and cannot represent the second instance); everything else
+// replaces — the fresh arm stops the old record and builds a new one with
+// the new caster. A persistent-area application never replaces
+// (Aura::UpdateTargetMap runs no CanStackWith purge,
+// SpellAuras.cpp:643-767), and an unknown caster (zero GUID either side)
+// keeps the merge. The pet arms use the same helper in their merge guards
+// (pet_combat.go).
+func auraReplacesExistingCaster(spell wotlk.Spell, existing *activeAura, casterGUID, castItemGUID uint64, persistentAreaAura bool) bool {
+	if persistentAreaAura || existing == nil || existing.Stopped || casterGUID == 0 || existing.CasterGUID == 0 || existing.CasterGUID == casterGUID {
+		return false
+	}
+	if spellStackableWithDifferentCasters(spell) || spellIsMultiSlotAura(spell) || isChanneledSpell(spell) {
+		return false
+	}
+	if spell.AttributesEx3&spellAttr3StackForDiffCasters != 0 {
+		return false
+	}
+	if rankChainPeriodicStacksForDiffCasters(spell, spell) || auraTriggersSpell(spell, spell.ID) {
+		return false
+	}
+	if castItemGUID != 0 && existing.ItemGUID != 0 && castItemGUID != existing.ItemGUID && spell.AttributesCu&spellAttr0CUEnchantProc != 0 {
+		return false
+	}
+	return true
+}
+
 // isSingleTargetWith mirrors Aura::IsSingleTargetWith
 // (SpellAuras.cpp:1187-1208): same rank chain, or both spells sharing the
 // JUDGEMENT / MAGE_POLYMORPH spell-specific.
@@ -43612,7 +43676,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		}
 
 		previous := targetSess.activeAuras[spell.ID]
-		if existing := previous; existing != nil && !existing.Stopped {
+		// Unit::_TryStackingOrRefreshingExistingAura (Unit.cpp:3326-3356):
+		// a re-cast from a different caster finds no aura to merge into
+		// and replaces the record below — see auraReplacesExistingCaster.
+		// The merge arm below runs only when the re-cast merges.
+		replaceExisting := auraReplacesExistingCaster(spell, previous, casterGUID, castItemGUID, persistentAreaAura)
+		if existing := previous; existing != nil && !existing.Stopped && !replaceExisting {
 			// A persistent-area application merging into a record a
 			// direct cast created must adopt the flag, or the area
 			// pass can never strip it on leave (area_auras.go): the
@@ -43673,8 +43742,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// clamped to the spell's stack amount (1 when the spell is not
 			// stackable). The +1 refresh always resets the charge count to the
 			// spell's max charges and the duration to the new cast's duration
-			// (DoSpellEffectHit, Spell.cpp:2899-2910). Go holds one aura per
-			// spell ID, so the C++ caster-GUID match is vacuous.
+			// (DoSpellEffectHit, Spell.cpp:2899-2910). A different-caster
+			// re-cast never reaches this arm (auraReplacesExistingCaster
+			// above, unless C++ would keep both instances).
 			maxStack := int32(spell.StackAmount)
 			if maxStack == 0 {
 				maxStack = 1
@@ -43849,10 +43919,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// BuildUpdatePacket (SpellAuras.cpp:239) sends the stored aura's
 			// caster level — a refresh keeps the old aura's level.
 			// BuildUpdatePacket (SpellAuras.cpp:239) sends the stored aura's
-			// caster — a merge never changes the aura's caster, so the
-			// update carries the existing aura's caster even on a
-			// cross-caster re-cast (Go holds one aura per spell ID, so
-			// the re-cast merges rather than replacing).
+			// caster — a merge never changes the aura's caster. A
+			// different-caster re-cast that reaches this arm is one C++
+			// would stack alongside (auraReplacesExistingCaster), so the
+			// update still carries the existing aura's caster; a
+			// replacing re-cast builds a fresh record with the new caster
+			// below instead.
 			wireCaster := existing.CasterGUID
 			if wireCaster == 0 {
 				wireCaster = casterGUID
@@ -43924,6 +43996,25 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			}
 			return
 		}
+		// Unit::IsHighestExclusiveAura (Unit.cpp:13991): a fresh aura whose
+		// effect is strictly lower than an existing EXCLUSIVE_HIGHEST peer
+		// is never applied (SpellAuras.cpp:696, addUnit=false; Unit.cpp:3648
+		// removes it before the no-stack purge). The strictly-higher purges
+		// are applied below — with the other no-stack purges on a direct
+		// cast, on their own for a persistent-area application
+		// (SpellAuras.cpp:696 removes them before the addUnit=false leg,
+		// so they stand even when the new aura is suppressed).
+		highest := s.server.exclusiveHighestVerdict(spell, eff, int32(amount), targetGUID, targetSess.activeAuras, persistentAreaAura, nil)
+		if highest.suppressed {
+			targetSess.castMu.Unlock()
+			if persistentAreaAura {
+				for _, purgeID := range highest.purge {
+					targetSess.removeAura(purgeID.spellID)
+				}
+			}
+			return
+		}
+
 		if existing := previous; existing != nil {
 			// AuraEffect::HandleAuraModSkill replace leg
 			// (SpellAuraEffects.cpp:755): the replaced aura's skill bonus
@@ -43947,25 +44038,6 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				targetSess.applyDiminishingAura(existing.DRGroup, false)
 				existing.DRGroup = DiminishingNone
 			}
-		}
-
-		// Unit::IsHighestExclusiveAura (Unit.cpp:13991): a fresh aura whose
-		// effect is strictly lower than an existing EXCLUSIVE_HIGHEST peer
-		// is never applied (SpellAuras.cpp:696, addUnit=false; Unit.cpp:3648
-		// removes it before the no-stack purge). The strictly-higher purges
-		// are applied below — with the other no-stack purges on a direct
-		// cast, on their own for a persistent-area application
-		// (SpellAuras.cpp:696 removes them before the addUnit=false leg,
-		// so they stand even when the new aura is suppressed).
-		highest := s.server.exclusiveHighestVerdict(spell, eff, int32(amount), targetGUID, targetSess.activeAuras, persistentAreaAura, nil)
-		if highest.suppressed {
-			targetSess.castMu.Unlock()
-			if persistentAreaAura {
-				for _, purgeID := range highest.purge {
-					targetSess.removeAura(purgeID.spellID)
-				}
-			}
-			return
 		}
 
 		targetSess.auras[spell.ID] = struct{}{}

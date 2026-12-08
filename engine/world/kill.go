@@ -1094,6 +1094,12 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			// setActive(false) — a dead boss leaves m_activeNonPlayers
 			// and stops updating player-free.
 			motion.Active = false
+			// Creature::setDeathState JUST_DIED (Creature.cpp:2108-2111):
+			// a flying or hovering creature that dies out of water
+			// falls (MoveFall) after clearing hover and gravity-disable;
+			// the fall precedes Unit::setDeathState (and its ExitVehicle
+			// leg), so it runs before the interrupt/unseat arms below.
+			s.server.creatureDeathFallLeg(motion)
 		}
 		// Unit::setDeathState (Unit.cpp:8909-8911): any combo points
 		// pointed at the dying unit are lost — every holder's bank is
@@ -1984,10 +1990,63 @@ func (s *Server) handleNoFunnelBattlegroundKill(victim, killer *creatureMotion) 
 // vs :11324-11387), so callers place this after the threat-victim
 // drop and before the event-3/4 hooks, matching the funnel's
 // pre-hook visual/combo position.
+// creatureDeathFallLeg is the falling leg of Creature::setDeathState
+// (Creature.cpp:2108-2111): needsFalling is (IsFlying() || IsHovering())
+// && !IsUnderWater(); SetHover(false, false) and
+// SetDisableGravity(false, false) run unconditionally, and a creature
+// that needs falling gets MotionMaster::MoveFall. IsFlying for creatures
+// rides the archerVictimFlying twin (CanFly || Flying) plus the live
+// disable-gravity flag — IsFlying is FLYING | DISABLE_GRAVITY
+// (Unit.h:1644) — and IsUnderWater is the all-liquids Unit version
+// (Unit.cpp:3281-3284). The helper owns the hover/gravity clears: callers
+// must not clear them first, or the broadcasts below never fire. A
+// grounded flyer needs no fall — the launch gates on a drop of 0.1yd or
+// more (MotionMaster.cpp:934-936) — and an underwater death sinks in
+// place. The fall launches with allowDead: kill funnels run at Health 0.
+// Callers must not hold motionMu.
+func (s *Server) creatureDeathFallLeg(dead *creatureMotion) {
+	if s == nil || dead == nil {
+		return
+	}
+	s.motionMu.Lock()
+	wasFlying := creatureCanFlyMotion(dead)
+	wasHovering := dead.Hovering
+	wasGravityDisabled := dead.GravityDisabled
+	mapID, instanceID, guid := dead.Map, dead.InstanceID, dead.GUID
+	x, y, z, phase := dead.X, dead.Y, dead.Z, dead.PhaseMask
+	dead.Hovering = false
+	dead.GravityDisabled = false
+	s.motionMu.Unlock()
+	if wasHovering {
+		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_HOVER, phase)
+	}
+	if wasGravityDisabled {
+		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, protocol.OpcodeSMSG_SPLINE_MOVE_GRAVITY_ENABLE, phase)
+	}
+	if !wasFlying && !wasHovering {
+		return
+	}
+	if s.mapUnitIsUnderWater(mapID, x, y, z) {
+		return
+	}
+	ground, groundOK := s.mapHeight(mapID, x, y, z, true, terrainMaxFallSearch)
+	if !groundOK {
+		return
+	}
+	s.launchCreatureFallSplineAllowDead(dead, x, y, ground, 0, true)
+}
+
 func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	if s == nil || dead == nil {
 		return
 	}
+	// Creature::setDeathState JUST_DIED (Creature.cpp:2108-2111): a
+	// flying or hovering creature that dies out of water falls to the
+	// ground (MoveFall), after clearing hover and gravity-disable. The
+	// fall precedes Unit::setDeathState (and its ExitVehicle leg), so it
+	// runs first here; the helper below owns the flag clears and the
+	// fall launch.
+	s.creatureDeathFallLeg(dead)
 	// Unit::setDeathState (Unit.cpp:8915): ExitVehicle — a dying
 	// passenger leaves its base's kit (Vehicle::RemovePassenger,
 	// Vehicle.cpp:498-543). The funnel's aura strip only ejects the

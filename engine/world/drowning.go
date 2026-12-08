@@ -121,11 +121,17 @@ func (s *session) updateLiquidSpell(ctx context.Context) {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return
 	}
+	// Unit::ProcessTerrainStatusUpdate (Unit.cpp:3304-3307): the liquid
+	// the player swims in is the server-computed liquid status, not the
+	// client swimming flag — a player under water without the flag
+	// (jumping under water with the flag absent, movement.go:1062-1066)
+	// still swaps liquid spells, and a player who clears the flag while
+	// still submerged keeps the current liquid's spell. The callers run
+	// on swim transitions and liquid-cell changes; the swap itself is a
+	// no-op unless the liquid changed.
 	var curEntry uint32
-	if s.isSwimming {
-		if status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight); status&(liquidStatusInWater|liquidStatusUnderWater) != 0 {
-			curEntry = data.entry
-		}
+	if status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight); status&(liquidStatusInWater|liquidStatusUnderWater) != 0 {
+		curEntry = data.entry
 	}
 	if curEntry == s.lastLiquidEntry {
 		return

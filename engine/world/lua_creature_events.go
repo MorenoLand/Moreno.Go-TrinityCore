@@ -1115,7 +1115,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// IsInWater/IsUnderWater are Unit::IsInWater/IsUnderWater
 	// (Unit.cpp:3276-3284) via the grid-leg liquid status, the
 	// handler-creature twins of the player methods in lua_player.go:
-	// live motion coords under motionMu, same vmap-only limitation.
+	// live motion coords under motionMu. IsUnderWater reads the Unit
+	// version (MAP_ALL_LIQUIDS, lava and slime included), not the
+	// Map::IsUnderWater water-and-ocean-only twin.
 	methods["IsInWater"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
 		mapID, x, y, z := motion.Map, motion.X, motion.Y, motion.Z
@@ -1126,7 +1128,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		mapID, x, y, z := motion.Map, motion.X, motion.Y, motion.Z
 		s.motionMu.Unlock()
-		return []any{s.mapIsUnderWater(mapID, x, y, z)}, nil
+		return []any{s.mapUnitIsUnderWater(mapID, x, y, z)}, nil
 	}
 	// SendUnitSay/SendUnitYell/SendUnitWhisper/SendUnitEmote are
 	// UnitMethods (UnitMethods.h:2320-2390, Trinity): Unit::Say/Yell/
@@ -8914,12 +8916,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	}
 	// CanFly is Creature::CanFly (Creature.h:106) =
 	// GetMovementTemplate().IsFlightAllowed() || IsFlying(): the
-	// spawn-seeded template flag (motion.CanFly) or the live
-	// MOVEMENTFLAG_CAN_FLY flag (motion.Flying, the SetCanFly slot).
+	// spawn-seeded template flag (motion.CanFly), the live
+	// MOVEMENTFLAG_CAN_FLY flag (motion.Flying, the SetCanFly slot), or
+	// the live MOVEMENTFLAG_DISABLE_GRAVITY flag (motion.GravityDisabled,
+	// the SetDisableGravity slot) — IsFlying is FLYING | DISABLE_GRAVITY
+	// (Unit.h:1644).
 	methods["CanFly"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
 		defer s.motionMu.Unlock()
-		return []any{motion.CanFly || motion.Flying}, nil
+		return []any{creatureCanFlyMotion(motion)}, nil
 	}
 	// IsInAccessiblePlaceFor is Unit::IsInAccessiblePlaceFor
 	// (UnitMethods.h:104, Unit.cpp:3268): receiver in water ? target

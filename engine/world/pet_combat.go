@@ -8899,7 +8899,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			}
 			return false
 		}
-		if previous := targetSess.activeAuras[spell.ID]; previous != nil && !previous.Stopped && previous.CasterGUID == caster.GUID {
+		if previous := targetSess.activeAuras[spell.ID]; previous != nil && !previous.Stopped && !auraReplacesExistingCaster(spell, previous, caster.GUID, 0, false) {
 			// Spell::DoSpellEffectHit (Spell.cpp:2842): only the first aura
 			// effect per (cast, target) runs the merge — later effects only
 			// AddStaticApplication, refreshing their own basepoints/amounts.
@@ -9176,8 +9176,12 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 	// recalculated from the new cast's basepoints at the new stack. The old
 	// replace-here arm reset a stackable aura to a single stack on every re-cast.
 	// A previous aura from another caster keeps the replace path below (C++ finds
-	// no same-caster aura to merge into, and the no-stack purge removes it).
-	if previous := s.server.activeCreatureAuras[targetKey][spell.ID]; previous != nil && !previous.Stopped && previous.CasterGUID == caster.GUID {
+	// no same-caster aura to merge into, and the no-stack purge removes it) —
+	// unless the shared auraReplacesExistingCaster rule keeps the merge (a
+	// spell that stacks on one slot with different casters, a multi-slot,
+	// channeled, periodic or enchant-proc-different-item re-cast, where C++
+	// keeps both instances and Go's one record merges).
+	if previous := s.server.activeCreatureAuras[targetKey][spell.ID]; previous != nil && !previous.Stopped && !auraReplacesExistingCaster(spell, previous, caster.GUID, 0, false) {
 		// Spell::DoSpellEffectHit (Spell.cpp:2842): only the first aura
 		// effect per (cast, target) runs the merge — the applyAuraToTarget
 		// creature-branch twin of this arm (spells.go:42474). Later effects
