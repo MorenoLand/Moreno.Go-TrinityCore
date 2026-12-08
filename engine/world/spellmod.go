@@ -179,10 +179,10 @@ func (s *session) registerSpellModApplied(taking *spellModTakingContext, owner *
 // chain Go uses for aura effect amounts (totalAuraModifierByAffectMask).
 func spellModEffectValue(aura *activeAura, index int, effect wotlk.SpellEffect) int32 {
 	amount := aura.Amounts[index]
-	if amount == 0 {
+	if amount == 0 && aura.BaseAmounts[index] == 0 {
 		amount = int32(aura.Amount)
 	}
-	if amount == 0 {
+	if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 		amount = effect.BasePoints
 	}
 	return amount

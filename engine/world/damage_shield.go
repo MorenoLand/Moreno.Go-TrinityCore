@@ -63,7 +63,7 @@ func (s *Server) collectDamageShieldAuras(victimSess *session, key creatureAuraK
 				continue
 			}
 			amount := aura.Amounts[i]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[i] == 0 {
 				amount = int32(aura.Amount)
 			}
 			if amount <= 0 {

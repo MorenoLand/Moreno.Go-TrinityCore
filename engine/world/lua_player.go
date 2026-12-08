@@ -3545,6 +3545,28 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{total}, nil
 	}
+	// GetMaxPositiveAuraModifier(auraType) is
+	// Unit::GetMaxPositiveAuraModifier (Unit.cpp:4927): the largest live
+	// amount of the given SPELL_AURA_* type, floored at 0, via the
+	// session twin. No stack-rule arm in the C++ max fold.
+	methods["GetMaxPositiveAuraModifier"] = func(_ context.Context, args []any) ([]any, error) {
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		return []any{s.maxPositiveAuraModifier(auraType)}, nil
+	}
+	// GetMaxNegativeAuraModifier(auraType) is
+	// Unit::GetMaxNegativeAuraModifier (Unit.cpp:4932): the most-negative
+	// live amount of the given SPELL_AURA_* type, capped at 0, via the
+	// session twin.
+	methods["GetMaxNegativeAuraModifier"] = func(_ context.Context, args []any) ([]any, error) {
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		return []any{s.maxNegativeAuraModifier(auraType)}, nil
+	}
 	// GetAttackTime(attackType) is Unit::GetAttackTime (Unit.cpp:8609-8613):
 	// UNIT_FIELD_BASEATTACKTIME[att] / m_modAttackSpeedPct[att]. The
 	// field and the modifier scale together (ApplyAttackTimePercentMod,

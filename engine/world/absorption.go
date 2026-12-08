@@ -237,7 +237,7 @@ func (s *Server) creatureMaxPositiveAuraModifierByAffectMask(key creatureAuraKey
 						continue
 					}
 					amount := aura.Amounts[index]
-					if amount == 0 {
+					if amount == 0 && aura.BaseAmounts[index] == 0 {
 						amount = int32(aura.Amount)
 					}
 					if amount > maxValue {
@@ -322,10 +322,10 @@ func (s *Server) creatureIgnoreTargetResistArmorForSpell(key creatureAuraKey, ar
 				if index < len(aura.Amounts) {
 					amount = aura.Amounts[index]
 				}
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 {
 					amount = int32(aura.Amount)
 				}
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 					amount = effect.BasePoints
 				}
 				armor = math.Floor(armor * (100 - float64(amount)) / 100)
@@ -381,10 +381,10 @@ func (s *Server) creatureIgnoreResistPctForSpell(key creatureAuraKey, spell wotl
 				if index < len(aura.Amounts) {
 					amount = aura.Amounts[index]
 				}
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 {
 					amount = int32(aura.Amount)
 				}
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 					amount = effect.BasePoints
 				}
 				pct += amount

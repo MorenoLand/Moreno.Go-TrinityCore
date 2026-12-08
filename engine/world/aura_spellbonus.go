@@ -35,10 +35,10 @@ func (s *session) spellDamageOfStatFold(schoolMask uint32) int32 {
 			}
 			amount := aura.Amounts[index]
 			if amount == 0 && aura.AuraType == spellAuraModSpellDamageOfStatPercent &&
-				uint32(aura.MiscValue)&schoolMask != 0 {
+				uint32(aura.MiscValue)&schoolMask != 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			// CalculatePct (Util.h): stat * amount / 100, truncating.
@@ -57,37 +57,12 @@ func (s *session) spellDamageOfAttackPowerFold(schoolMask uint32) int32 {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil || schoolMask == 0 {
 		return 0
 	}
+	// C++ sums the amounts first (GetTotalAuraModifierByMiscMask,
+	// Unit.cpp:4937-4946, via the gated predicate form :4831-4855) and
+	// takes one CalculatePct against total attack power.
 	var amountSum int32
-	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if effect.Aura != spellAuraModSpellDamageOfAttackPower {
-				continue
-			}
-			if uint32(effect.MiscValue)&schoolMask == 0 {
-				continue
-			}
-			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == spellAuraModSpellDamageOfAttackPower &&
-				uint32(aura.MiscValue)&schoolMask != 0 {
-				amount = int32(aura.Amount)
-			}
-			if amount == 0 {
-				amount = effect.BasePoints
-			}
-			// C++ sums the amounts first (GetTotalAuraModifierByMiscMask) and
-			// takes one CalculatePct against total attack power.
-			amountSum += amount
-		}
+	for _, amount := range s.gatedAuraModifierAmounts(spellAuraModSpellDamageOfAttackPower, s.auraModifierCandidatesByMiscMask(spellAuraModSpellDamageOfAttackPower, schoolMask)) {
+		amountSum += amount
 	}
 	if amountSum == 0 {
 		return 0
@@ -126,10 +101,10 @@ func (s *session) spellHealingOfStatFold() int32 {
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == spellAuraModSpellHealingOfStatPercent {
+			if amount == 0 && aura.AuraType == spellAuraModSpellHealingOfStatPercent && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			total += int32(int64(s.player.Stats[statIdx]) * int64(amount) / 100)
@@ -169,10 +144,10 @@ func (s *session) spellHealingOfAttackPowerFold(schoolMask uint32) int32 {
 			}
 			amount := aura.Amounts[index]
 			if amount == 0 && aura.AuraType == spellAuraModSpellHealingOfAttackPower &&
-				uint32(aura.MiscValue)&schoolMask != 0 {
+				uint32(aura.MiscValue)&schoolMask != 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			total += int32(int64(s.totalAttackPowerValue(false)) * int64(amount) / 100)

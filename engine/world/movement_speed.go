@@ -88,11 +88,11 @@ func (s *session) auraModifierCandidatesFiltered(auraType uint32, match func(mis
 						continue
 					}
 					amount := aura.Amounts[index]
-					if amount == 0 && aura.AuraType == auraType && !usedStoredAmount {
+					if amount == 0 && aura.AuraType == auraType && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 						amount = int32(aura.Amount)
 						usedStoredAmount = true
 					}
-					if amount == 0 {
+					if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 						amount = effect.BasePoints
 					}
 					result = append(result, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
@@ -170,11 +170,11 @@ func (s *session) auraTypeModifiers(auraType uint32) []int32 {
 						continue
 					}
 					amount := aura.Amounts[index]
-					if amount == 0 && aura.AuraType == auraType && !usedStoredAmount {
+					if amount == 0 && aura.AuraType == auraType && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 						amount = int32(aura.Amount)
 						usedStoredAmount = true
 					}
-					if amount == 0 {
+					if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 						amount = effect.BasePoints
 					}
 					result = append(result, amount)
@@ -220,11 +220,11 @@ func (s *session) auraModifierCandidatesByMiscMask(auraType, miscMask uint32) []
 						continue
 					}
 					amount := aura.Amounts[index]
-					if amount == 0 && aura.AuraType == auraType && uint32(aura.MiscValue)&miscMask != 0 && !usedStoredAmount {
+					if amount == 0 && aura.AuraType == auraType && uint32(aura.MiscValue)&miscMask != 0 && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 						amount = int32(aura.Amount)
 						usedStoredAmount = true
 					}
-					if amount == 0 {
+					if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 						amount = effect.BasePoints
 					}
 					result = append(result, auraModifierCandidate{spellID: aura.SpellID, amount: amount})

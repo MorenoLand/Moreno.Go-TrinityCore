@@ -2282,6 +2282,41 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{total}, nil
 	}
+	// GetMaxPositiveAuraModifier(auraType) is
+	// Unit::GetMaxPositiveAuraModifier (Unit.cpp:4927) for handler
+	// creatures: the largest live amount of the given SPELL_AURA_* type,
+	// floored at 0, over the raw per-effect amounts (no stack-rule arm
+	// in the C++ max fold).
+	methods["GetMaxPositiveAuraModifier"] = func(_ context.Context, args []any) ([]any, error) {
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		var mod int32
+		for _, amount := range s.creatureAuraAmountsByType(auraKey(), auraType) {
+			if amount > mod {
+				mod = amount
+			}
+		}
+		return []any{mod}, nil
+	}
+	// GetMaxNegativeAuraModifier(auraType) is
+	// Unit::GetMaxNegativeAuraModifier (Unit.cpp:4932) for handler
+	// creatures: the most-negative live amount of the given SPELL_AURA_*
+	// type, capped at 0, over the raw per-effect amounts.
+	methods["GetMaxNegativeAuraModifier"] = func(_ context.Context, args []any) ([]any, error) {
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		var mod int32
+		for _, amount := range s.creatureAuraAmountsByType(auraKey(), auraType) {
+			if amount < mod {
+				mod = amount
+			}
+		}
+		return []any{mod}, nil
+	}
 	// GetAttackTime(attackType) is Unit::GetAttackTime (Unit.cpp:8609-8613)
 	// for handler creatures: the pristine UNIT_FIELD_BASEATTACKTIME the
 	// motion stores (creatures swing base-only, so OFF_ATTACK and

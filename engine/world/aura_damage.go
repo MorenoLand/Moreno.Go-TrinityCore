@@ -84,12 +84,16 @@ func (s *session) attackFitsAuraRequirement(ctx context.Context, spell wotlk.Spe
 // in C++ (Unit.cpp:9412-9413). Amount resolution mirrors
 // auraTypeModifiersByMiscMask (stored amount, then BasePoints); auras whose
 // spell data is missing are skipped since the gate needs the spell's
-// equipped-item requirement (the crit-fold gate helper does the same).
+// equipped-item requirement (the crit-fold gate helper does the same). The
+// amounts run through the Same Effect Stack Rule like the
+// GetTotalAuraModifierByMiscMask / GetTotalAuraMultiplierByMiscMask folds
+// (Unit.cpp:4937-4956) the callers twin; the raw list read the grouped
+// effects in full.
 func (s *session) damageDoneAuraAmounts(ctx context.Context, auraType uint32, miscMask uint32, attackType protocol.WeaponAttackType) []int32 {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return nil
 	}
-	var result []int32
+	var cands []auraModifierCandidate
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
@@ -110,17 +114,17 @@ func (s *session) damageDoneAuraAmounts(ctx context.Context, auraType uint32, mi
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == auraType && (miscMask == 0 || uint32(aura.MiscValue)&miscMask != 0) && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == auraType && (miscMask == 0 || uint32(aura.MiscValue)&miscMask != 0) && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
-			result = append(result, amount)
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 		}
 	}
-	return result
+	return s.gatedAuraModifierAmounts(auraType, cands)
 }
 
 // meleeDamageDoneFlat mirrors the TOTAL_VALUE arm of Unit::UpdateDamageDoneMods

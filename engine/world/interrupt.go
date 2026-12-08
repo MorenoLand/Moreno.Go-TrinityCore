@@ -212,6 +212,26 @@ func (s *session) handleEffectInterruptCast(ctx context.Context, targetGUID uint
 	// SendInterrupted(0) before SendCastResult(SPELL_FAILED_INTERRUPTED).
 	if len(interrupted) > 0 {
 		durationMs := s.getInterruptDuration(interruptSpell)
+		// SpellEffects.cpp:3537: the school lockout duration runs through
+		// ModSpellDuration (Object.cpp:2354-2400) with the interrupt
+		// effect's bit — the target's 232/234 mechanic and 245/246
+		// dispel legs shorten it, like any negative aura duration. The
+		// raw DBC duration landed unshortened.
+		interruptEffMask := spellWholeAuraEffectMask(interruptSpell)
+		for i, eff := range interruptSpell.Effects {
+			if eff.Effect == spellEffectInterruptCast {
+				interruptEffMask = 1 << uint(i)
+				break
+			}
+		}
+		mechMask := spellMechanicMaskByEffectMask(interruptSpell, interruptEffMask)
+		dispel := int32(interruptSpell.DispelType)
+		durationMs = applyModSpellDuration(durationMs, interruptSpell, false,
+			targetSess.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
+			targetSess.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
+			targetSess.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
+			targetSess.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel),
+		)
 		for _, in := range interrupted {
 			if in.schoolMask != 0 && durationMs > 0 {
 				targetSess.prohibitSpellSchool(ctx, in.schoolMask, durationMs)

@@ -418,17 +418,36 @@ func (s *Server) creatureCombatSlowCastFactor(key creatureAuraKey) float64 {
 }
 
 // creatureAuraTypeAmountsByMiscMask mirrors the per-effect iteration of
-// Unit::GetTotalAuraModifierByMiscMask (Unit.cpp:4977) for creature auras:
-// the live amount of each active effect of auraType whose DBC MiscValue
-// overlaps miscMask.
+// Unit::GetTotalAuraModifierByMiscMask (Unit.cpp:4937-4946) for creature
+// auras: the live amount of each active effect of auraType whose DBC
+// MiscValue overlaps miscMask, with the Same Effect Stack Rule applied by
+// the gated twin — the raw list read the grouped effects in full.
 func (s *Server) creatureAuraTypeAmountsByMiscMask(key creatureAuraKey, auraType uint32, miscMask uint32) []int32 {
-	if s == nil || key.GUID == 0 || s.Data == nil {
-		return nil
+	return creatureAuraModifiersByMiscMask(s, key, auraType, miscMask)
+}
+
+// creatureMaxNegativeAuraModifierByMechanicMask is the creature-side twin of
+// the session maxNegativeAuraModifierByMechanicMask: the most-negative amount
+// among the mechanic-gated effects of the aura type (0 when none is
+// negative), the SPELL_AURA_MECHANIC_DURATION_MOD_NOT_STACK (234) arm of
+// WorldObject::ModSpellDuration (Object.cpp:2381). The min runs over the raw
+// amounts — C++ takes the max-negative fold with no stack-rule arm, so the
+// gated list (which keeps only the highest-|amount| per group) must not
+// feed it.
+func creatureMaxNegativeAuraModifierByMechanicMask(s *Server, key creatureAuraKey, auraType uint32, mechanicMask uint32) int32 {
+	minValue := int32(0)
+	if s == nil || s.Data == nil || key.GUID == 0 || mechanicMask == 0 {
+		return minValue
 	}
-	var amounts []int32
 	s.auraMu.Lock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped {
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	s.auraMu.Unlock()
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
 		}
 		spell, found, err := s.Data.Spell(aura.SpellID)
@@ -436,19 +455,60 @@ func (s *Server) creatureAuraTypeAmountsByMiscMask(key creatureAuraKey, auraType
 			continue
 		}
 		for index, effect := range spell.Effects {
-			if aura.EffectMask&(1<<uint(index)) == 0 {
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != auraType {
 				continue
 			}
-			if effect.Aura != auraType || uint32(effect.MiscValue)&miscMask == 0 {
+			mv := effect.MiscValue
+			if mv < 0 || mv >= 32 || mechanicMask&(1<<uint32(mv)) == 0 {
 				continue
 			}
-			if index < len(aura.Amounts) {
-				amounts = append(amounts, aura.Amounts[index])
+			if aura.Amounts[index] < minValue {
+				minValue = aura.Amounts[index]
 			}
 		}
 	}
+	return minValue
+}
+
+// creatureMaxNegativeAuraModifierByMiscValue is the creature-side twin of the
+// session maxNegativeAuraModifierByMiscValue: the most-negative amount among
+// the effects of the aura type whose MiscValue equals miscValue (0 when none
+// is negative), the SPELL_AURA_MOD_AURA_DURATION_BY_DISPEL_NOT_STACK (246)
+// arm of WorldObject::ModSpellDuration (Object.cpp:2391). Raw amounts, like
+// the mechanic-mask twin — no stack-rule arm in the C++ max fold.
+func creatureMaxNegativeAuraModifierByMiscValue(s *Server, key creatureAuraKey, auraType uint32, miscValue int32) int32 {
+	minValue := int32(0)
+	if s == nil || s.Data == nil || key.GUID == 0 {
+		return minValue
+	}
+	s.auraMu.Lock()
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
 	s.auraMu.Unlock()
-	return amounts
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
+			continue
+		}
+		spell, found, err := s.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		for index, effect := range spell.Effects {
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != auraType {
+				continue
+			}
+			if effect.MiscValue != miscValue {
+				continue
+			}
+			if aura.Amounts[index] < minValue {
+				minValue = aura.Amounts[index]
+			}
+		}
+	}
+	return minValue
 }
 
 // creatureIgnoreTargetResistArmor mirrors the creature-attacker arms of
@@ -782,11 +842,11 @@ func (s *Server) petGuardianStat(key creatureAuraKey, motion *creatureMotion, st
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			switch effect.Aura {
@@ -917,11 +977,11 @@ func (s *Server) creatureHealthAuraMods(key creatureAuraKey) (flat int32, basePc
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			switch effect.Aura {
@@ -971,11 +1031,11 @@ func (s *Server) creaturePowerAuraMods(key creatureAuraKey, power uint32) (flat 
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			switch effect.Aura {
@@ -1600,14 +1660,35 @@ func (s *Server) creatureInvisibilityAuraState(key creatureAuraKey) (anyInvis, p
 	return anyInvis, permanentInvis
 }
 
+// creatureAuraTypeSum mirrors Unit::GetTotalAuraModifier (Unit.cpp:4917,
+// via the gated predicate form :4831-4855) for creature victims: the sum of
+// live amounts of one aura type, with the Same Effect Stack Rule applied —
+// effects whose spell sits in an EXCLUSIVE_SAME_EFFECT group for the aura
+// type contribute only the group's highest-|amount|, like the player-side
+// total and the creatureAuraModifierSum twin. The raw sum read the grouped
+// effects in full.
 func (s *Server) creatureAuraTypeSum(key creatureAuraKey, auraType uint32) int32 {
 	if s == nil || key.GUID == 0 || s.Data == nil {
 		return 0
 	}
-	var sum int32
 	s.auraMu.Lock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped {
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	s.auraMu.Unlock()
+	// Slot-sorted apply order, matching the player-side loadedAuras order,
+	// so same-effect tie-breaking is deterministic.
+	sort.Slice(copies, func(i, j int) bool {
+		if copies[i] == nil || copies[j] == nil {
+			return copies[j] == nil
+		}
+		return copies[i].Slot < copies[j].Slot
+	})
+	cands := make([]auraModifierCandidate, 0)
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
 		}
 		spell, found, err := s.Data.Spell(aura.SpellID)
@@ -1615,18 +1696,19 @@ func (s *Server) creatureAuraTypeSum(key creatureAuraKey, auraType uint32) int32
 			continue
 		}
 		for index, effect := range spell.Effects {
-			if aura.EffectMask&(1<<uint(index)) == 0 {
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
 			if effect.Aura != auraType {
 				continue
 			}
-			if index < len(aura.Amounts) {
-				sum += aura.Amounts[index]
-			}
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 		}
 	}
-	s.auraMu.Unlock()
+	var sum int32
+	for _, amount := range gatedCreatureAuraModifierAmounts(s, auraType, cands) {
+		sum += amount
+	}
 	return sum
 }
 
@@ -1635,15 +1717,30 @@ func (s *Server) creatureAuraTypeSum(key creatureAuraKey, auraType uint32) int32
 // aura type whose effect MiscValue equals miscValue. It serves the
 // SPELL_AURA_MOD_DEBUFF_RESISTANCE (178) arm of
 // WorldObject::MagicSpellHitResult (Object.cpp:2585-2592), where the sum is
-// gated on the spell's DispelType.
+// gated on the spell's DispelType. The sum runs through the Same Effect
+// Stack Rule like the predicate form it delegates to in C++.
 func (s *Server) creatureAuraTypeSumByMisc(key creatureAuraKey, auraType uint32, miscValue int32) int32 {
 	if s == nil || key.GUID == 0 || s.Data == nil {
 		return 0
 	}
-	var sum int32
 	s.auraMu.Lock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped {
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	s.auraMu.Unlock()
+	// Slot-sorted apply order, matching the player-side loadedAuras order,
+	// so same-effect tie-breaking is deterministic.
+	sort.Slice(copies, func(i, j int) bool {
+		if copies[i] == nil || copies[j] == nil {
+			return copies[j] == nil
+		}
+		return copies[i].Slot < copies[j].Slot
+	})
+	cands := make([]auraModifierCandidate, 0)
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
 		}
 		spell, found, err := s.Data.Spell(aura.SpellID)
@@ -1651,18 +1748,19 @@ func (s *Server) creatureAuraTypeSumByMisc(key creatureAuraKey, auraType uint32,
 			continue
 		}
 		for index, effect := range spell.Effects {
-			if aura.EffectMask&(1<<uint(index)) == 0 {
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
 			if effect.Aura != auraType || effect.MiscValue != miscValue {
 				continue
 			}
-			if index < len(aura.Amounts) {
-				sum += aura.Amounts[index]
-			}
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 		}
 	}
-	s.auraMu.Unlock()
+	var sum int32
+	for _, amount := range gatedCreatureAuraModifierAmounts(s, auraType, cands) {
+		sum += amount
+	}
 	return sum
 }
 

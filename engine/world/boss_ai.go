@@ -10621,9 +10621,12 @@ func (s *Server) creatureEffectApplyAura(ctx context.Context, m *creatureMotion,
 	// target-side leg: spellModOwnerSession mirrors GetSpellModOwner
 	// (Object.cpp:2246-2261), so a pet/totem caster's owner player folds
 	// here and a wild caster stands on the raw DBC duration, matching
-	// the persistent-area-aura fold above. The owner-session branch
-	// below then runs the DR + ModSpellDuration target legs inside
-	// applyAuraToTarget on this pre-folded base.
+	// the persistent-area-aura fold above. The target legs below then run
+	// ModSpellDuration on this pre-folded base — the player-target loop
+	// inside applyAuraFromCaster, the creature-target loops inside
+	// applyAuraToTarget's creature branch / serverApplyAuraToCreatureTarget.
+	// The DR leg runs only in applyAuraToTarget's player branch; the
+	// creature-cast paths take no DR at apply.
 	if durationMs > 0 {
 		if modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); modOwner != nil {
 			if modded := modOwner.applySpellMod(spell, spellModDuration, int32(durationMs)); modded > 0 {
@@ -11097,6 +11100,31 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		}
 		bp := s.scaledEffectValue(spell, eff, casterLevel(m), creatureIsPlayerControlled(m), eff.CalcValueForLevel(spell, casterLevel(m)))
 		survivors = append(survivors, wholeAuraSurvivor{index: i, eff: eff, amount: int32(uint32(bp))})
+	}
+	// WorldObject::ModSpellDuration (Object.cpp:2354-2400), creature-target
+	// twin of the applyAuraToTarget player leg (Spell.cpp:2884): the
+	// spell's duration is folded by the target's 232/234 mechanic and
+	// 245/246 dispel legs before any effect applies it, so merges and
+	// fresh records share the folded base. Positive follows the first
+	// surviving effect, the record's own positivity. The creature cast
+	// path ran no fold at all.
+	if len(survivors) > 0 {
+		positive := !isHarmfulAura(survivors[0].eff.Aura) && survivors[0].eff.ImplicitTargetA != 6
+		if isAreaEnemySpell(spell) {
+			positive = false
+		}
+		mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
+		var total232 int32
+		for _, amount := range creatureAuraModifiersByMechanicMask(s, targetKey, spellAuraMechanicDurationMod, mechMask) {
+			total232 += amount
+		}
+		dispel := int32(spell.DispelType)
+		durationMs = applyModSpellDuration(durationMs, spell, positive,
+			total232,
+			creatureMaxNegativeAuraModifierByMechanicMask(s, targetKey, spellAuraMechanicDurationModNotStack, mechMask),
+			s.creatureAuraTypeSumByMisc(targetKey, spellAuraModDurationByDispel, dispel),
+			creatureMaxNegativeAuraModifierByMiscValue(s, targetKey, spellAuraModDurationByDispelNotStack, dispel),
+		)
 	}
 	preScanned := false
 	// AuraEffect::HandleAuraModScale (SpellAuraEffects.cpp:2139) fires on

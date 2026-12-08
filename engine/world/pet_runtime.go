@@ -295,7 +295,16 @@ func (s *Server) petAuraStackGroups() *petAuraStackCache {
 			}
 			for _, effect := range spell.Effects {
 				if effect.Effect != 0 && effect.Aura != 0 {
-					frequency[effect.Aura]++
+					// SpellMgr::LoadSpellGroupStackRules (SpellMgr.cpp:1441):
+					// the waylay subgroup {138, 192, 140} counts as its
+					// first aura when guessing the group's effect, so a
+					// MOD_MELEE_RANGED_HASTE / MOD_RANGED_HASTE effect in
+					// the group is gated like a MOD_MELEE_HASTE one.
+					aura := effect.Aura
+					if aura == spellAuraModMeleeRangedHaste || aura == spellAuraModRangedHaste {
+						aura = spellAuraModMeleeHaste
+					}
+					frequency[aura]++
 				}
 			}
 		}
@@ -314,16 +323,25 @@ func (s *Server) petAuraStackGroups() *petAuraStackCache {
 		if selectedAura == 0 {
 			continue
 		}
+		// SpellMgr.cpp:1467-1476: when the guessed aura is the waylay
+		// subgroup's first, the group registers for every member aura
+		// type, not just the guessed one.
+		selectedAuras := []uint32{selectedAura}
+		if selectedAura == spellAuraModMeleeHaste {
+			selectedAuras = []uint32{spellAuraModMeleeHaste, spellAuraModMeleeRangedHaste, spellAuraModRangedHaste}
+		}
 		for _, spellID := range spellList {
 			spell, found, err := s.Data.Spell(spellID)
 			if err != nil || !found {
 				continue
 			}
 			for _, effect := range spell.Effects {
-				if effect.Aura == selectedAura {
-					key := petAuraStackKey{SpellID: spellID, AuraType: selectedAura}
-					if cache.groupBySpell[key] == 0 {
-						cache.groupBySpell[key] = groupID
+				for _, auraType := range selectedAuras {
+					if effect.Aura == auraType {
+						key := petAuraStackKey{SpellID: spellID, AuraType: auraType}
+						if cache.groupBySpell[key] == 0 {
+							cache.groupBySpell[key] = groupID
+						}
 					}
 				}
 			}

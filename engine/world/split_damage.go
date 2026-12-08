@@ -70,7 +70,7 @@ func (s *Server) collectSplitDamageAuras(victimGUID uint64, victimIsPlayer bool,
 				if index < len(aura.Amounts) {
 					amount = aura.Amounts[index]
 				}
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 {
 					amount = int32(aura.Amount)
 				}
 				if amount <= 0 {

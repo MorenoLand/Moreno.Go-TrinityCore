@@ -3265,6 +3265,13 @@ func (s *session) getTotalAuraModifier(auraType uint32) int32 {
 			if !pSpell.Active || pSpell.Disabled {
 				continue
 			}
+			// dispelResistTotalLocked's applied-guard (dispel.go): a spell
+			// that is both learned and applied must not count again — a
+			// passive-flagged spell applied via cast/GM/Lua already feeds
+			// the applied total above.
+			if aura, applied := s.activeAuras[pSpell.ID]; applied && aura != nil {
+				continue
+			}
 			spell, found, err := s.server.Data.Spell(pSpell.ID)
 			if err == nil && found {
 				if spell.Attributes&0x00000040 != 0 {

@@ -324,29 +324,15 @@ func (s *session) applyTakenCritResilience(targetGUID uint64, chancePct float64)
 // playerAuraModifierByMiscMask sums the active amounts of auras of the given
 // type whose MiscValue overlaps miscMask.
 // Mirrors TrinityCore Unit::GetTotalAuraModifierByMiscMask (Unit.cpp:4937):
-// (effect MiscValue & miscMask) != 0.
+// (effect MiscValue & miscMask) != 0, through the same-effect-gated fold —
+// the raw sum read the grouped effects in full.
 func (s *session) playerAuraModifierByMiscMask(auraType uint32, miscMask int32) float32 {
-	if s == nil || s.server == nil || s.server.Data == nil {
+	if s == nil {
 		return 0
 	}
 	var total float32
-	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != auraType {
-				continue
-			}
-			if effect.MiscValue&miscMask == 0 {
-				continue
-			}
-			total += float32(aura.Amounts[index])
-		}
+	for _, amount := range s.auraTypeModifiersByMiscMask(auraType, uint32(miscMask)) {
+		total += float32(amount)
 	}
 	return total
 }
@@ -758,40 +744,16 @@ func creatureCritDamageAuraMultiplier(srv *Server, key creatureAuraKey, schoolMa
 // creatureCritPercentVersus mirrors the SPELL_AURA_MOD_CRIT_PERCENT_VERSUS
 // (169) arm in Unit::SpellCriticalDamageBonus (Unit.cpp:7431): the sum of the
 // caster's 169-aura amounts whose effect misc mask intersects the victim's
-// creature-type mask.
+// creature-type mask, through the same-effect-gated
+// GetTotalAuraModifierByMiscMask fold (Unit.cpp:4937-4946) — the raw sum
+// read the grouped effects in full.
 func creatureCritPercentVersus(srv *Server, key creatureAuraKey, victimCreatureTypeMask uint32) int32 {
 	if srv == nil || srv.Data == nil || key.GUID == 0 || victimCreatureTypeMask == 0 {
 		return 0
 	}
-	srv.auraMu.Lock()
-	auras := srv.activeCreatureAuras[key]
-	copies := make([]*activeAura, 0, len(auras))
-	for _, aura := range auras {
-		copies = append(copies, aura)
-	}
-	srv.auraMu.Unlock()
 	var total int32
-	for _, aura := range copies {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
-			continue
-		}
-		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range auraSpell.Effects {
-			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != spellAuraModCritPercentVersus {
-				continue
-			}
-			if uint32(effect.MiscValue)&victimCreatureTypeMask == 0 {
-				continue
-			}
-			amount := aura.Amounts[index]
-			if amount == 0 {
-				amount = effect.BasePoints
-			}
-			total += amount
-		}
+	for _, amount := range creatureAuraModifiersByMiscMask(srv, key, spellAuraModCritPercentVersus, victimCreatureTypeMask) {
+		total += amount
 	}
 	return total
 }
@@ -876,40 +838,17 @@ func (srv *Server) creatureSpellWeaponCritDamageBonus(casterKey creatureAuraKey,
 // SPELL_AURA_MOD_CRIT_PERCENT_VERSUS (169) arm in
 // Unit::SpellCriticalHealingBonus (Unit.cpp:7464-7468): unlike the damage
 // bonus, where 169 is a sum, the healing bonus multiplies the crit bonus by
-// GetTotalAuraMultiplierByMiscMask over the victim's creature-type mask.
+// GetTotalAuraMultiplierByMiscMask over the victim's creature-type mask,
+// with the Same Effect Stack Rule applied like the predicate form it
+// delegates to (Unit.cpp:4860-4883) — the raw product read the grouped
+// effects in full.
 func creatureCritPercentVersusMultiplier(srv *Server, key creatureAuraKey, victimCreatureTypeMask uint32) float64 {
 	mult := 1.0
 	if srv == nil || srv.Data == nil || key.GUID == 0 || victimCreatureTypeMask == 0 {
 		return mult
 	}
-	srv.auraMu.Lock()
-	auras := srv.activeCreatureAuras[key]
-	copies := make([]*activeAura, 0, len(auras))
-	for _, aura := range auras {
-		copies = append(copies, aura)
-	}
-	srv.auraMu.Unlock()
-	for _, aura := range copies {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
-			continue
-		}
-		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range auraSpell.Effects {
-			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != spellAuraModCritPercentVersus {
-				continue
-			}
-			if uint32(effect.MiscValue)&victimCreatureTypeMask == 0 {
-				continue
-			}
-			amount := aura.Amounts[index]
-			if amount == 0 {
-				amount = effect.BasePoints
-			}
-			mult *= 1.0 + float64(amount)/100.0
-		}
+	for _, amount := range creatureAuraModifiersByMiscMask(srv, key, spellAuraModCritPercentVersus, victimCreatureTypeMask) {
+		mult *= 1.0 + float64(amount)/100.0
 	}
 	return mult
 }
@@ -917,37 +856,16 @@ func creatureCritPercentVersusMultiplier(srv *Server, key creatureAuraKey, victi
 // creatureCriticalHealingAmountMultiplier mirrors the
 // SPELL_AURA_MOD_CRITICAL_HEALING_AMOUNT (50) tail of
 // Unit::SpellCriticalHealingBonus (Unit.cpp:7477): every 50 aura multiplies,
-// with no misc-mask gate.
+// with no misc-mask gate, through the same-effect-gated predicate-free
+// GetTotalAuraMultiplier fold (Unit.cpp:4860-4883) — the raw product read
+// the grouped effects in full.
 func creatureCriticalHealingAmountMultiplier(srv *Server, key creatureAuraKey) float64 {
 	mult := 1.0
 	if srv == nil || srv.Data == nil || key.GUID == 0 {
 		return mult
 	}
-	srv.auraMu.Lock()
-	auras := srv.activeCreatureAuras[key]
-	copies := make([]*activeAura, 0, len(auras))
-	for _, aura := range auras {
-		copies = append(copies, aura)
-	}
-	srv.auraMu.Unlock()
-	for _, aura := range copies {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
-			continue
-		}
-		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range auraSpell.Effects {
-			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != spellAuraModCriticalHealingAmount {
-				continue
-			}
-			amount := aura.Amounts[index]
-			if amount == 0 {
-				amount = effect.BasePoints
-			}
-			mult *= 1.0 + float64(amount)/100.0
-		}
+	for _, amount := range creatureAuraModifiersUnmasked(srv, key, spellAuraModCriticalHealingAmount) {
+		mult *= 1.0 + float64(amount)/100.0
 	}
 	return mult
 }

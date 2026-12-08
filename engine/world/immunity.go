@@ -1117,8 +1117,8 @@ func spellReflectOffered(spell wotlk.Spell, caster *session, targetGUID uint64, 
 //	              + GetTotalAuraModifierByMiscMask(SPELL_AURA_REFLECT_SPELLS_SCHOOL, schoolMask)
 //	if (reflectchance > 0 && roll_chance_i(reflectchance)) return SPELL_MISS_REFLECT
 //
-// The flattened activeAura entries carry the aura effect's own amount, so
-// the sums match C++ per-effect GetAmount accumulation. The roll consumes
+// The sums come from the per-effect same-effect-gated total folds, so they
+// match C++ per-effect GetAmount accumulation. The roll consumes
 // nothing: C++ spends the reflect aura's charge at outbound-missile arrival
 // through the proc system (ProcReflectDelayed, Spell.cpp:2181;
 // Aura::PrepareProcToTrigger, SpellAuras.cpp:2025-2043), never at the
@@ -1135,33 +1135,33 @@ func (s *session) checkSpellReflection(spell wotlk.Spell) bool {
 		return false
 	}
 
-	s.castMu.Lock()
-	var chance int32
-	seen23920 := false
-	for _, aura := range s.activeAuras {
-		if aura == nil {
-			continue
-		}
-		switch aura.AuraType {
-		case spellAuraReflectSpells:
-			chance += int32(aura.Amount)
-			if aura.SpellID == 23920 {
-				seen23920 = true
-			}
-		case spellAuraReflectSpellsSchool:
-			// GetTotalAuraModifierByMiscMask (Unit.cpp): the gate is the
-			// effect's MiscValue, not the aura spell's school mask.
-			if uint32(aura.MiscValue)&spell.SchoolMask != 0 {
-				chance += int32(aura.Amount)
-			}
-		}
+	// Object.cpp:2641-2648: reflectchance = GetTotalAuraModifier(28) +
+	// GetTotalAuraModifierByMiscMask(74, schoolMask) — per-effect sums over
+	// live effects, through the same-effect-gated folds. The hand-rolled
+	// loop read the record's single stored Amount keyed by the first
+	// effect's type, missing non-first 28/74 effects and counting Stopped
+	// records.
+	chance := s.totalAuraModifier(spellAuraReflectSpells)
+	for _, amount := range s.auraTypeModifiersByMiscMask(spellAuraReflectSpellsSchool, spell.SchoolMask) {
+		chance += amount
 	}
-	s.castMu.Unlock()
 
 	// Warrior Spell Reflection (23920) tracked in the presence set rather
 	// than the per-effect map: its DBC reflect effect carries amount 100.
-	if _, ok := s.auras[23920]; ok && !seen23920 {
-		chance += 100
+	// The gated fold above already counts it when the record is live; the
+	// fallback only fires when the presence set carries it without a live
+	// record.
+	if _, ok := s.auras[23920]; ok {
+		seen23920 := false
+		for _, aura := range s.loadedAuras() {
+			if aura != nil && aura.SpellID == 23920 {
+				seen23920 = true
+				break
+			}
+		}
+		if !seen23920 {
+			chance += 100
+		}
 	}
 
 	// roll_chance_i(reflectchance): urand(0, 99) < chance.
@@ -1186,9 +1186,8 @@ func (s *session) creatureReflectOffered(spell wotlk.Spell, targetFaction uint32
 // checkSpellReflection: WorldObject::SpellHitResult's reflect arm
 // (Object.cpp:2641-2648) runs on any Unit, so a creature victim carrying
 // SPELL_AURA_REFLECT_SPELLS (28) / SPELL_AURA_REFLECT_SPELLS_SCHOOL (74)
-// auras rolls the same summed chance. The activeCreatureAuras entries carry
-// the aura effect's own amount, matching the player-side flattened model.
-// The roll consumes nothing — the charge is spent at outbound-missile
+// auras rolls the same summed chance, through the same-effect-gated total
+// folds. The roll consumes nothing — the charge is spent at outbound-missile
 // arrival (ProcReflectDelayed, Spell.cpp:2181) via
 // consumeCreatureReflectAuraCharge; the synchronous paths spend it
 // immediately after the roll. The 23920 presence-set fallback
@@ -1200,24 +1199,11 @@ func (srv *Server) creatureCheckSpellReflection(key creatureAuraKey, spell wotlk
 	if !spellCanBeReflected(spell) {
 		return false
 	}
-	srv.auraMu.Lock()
-	var chance int32
-	for _, aura := range srv.activeCreatureAuras[key] {
-		if aura == nil {
-			continue
-		}
-		switch aura.AuraType {
-		case spellAuraReflectSpells:
-			chance += int32(aura.Amount)
-		case spellAuraReflectSpellsSchool:
-			// GetTotalAuraModifierByMiscMask (Unit.cpp): the gate is the
-			// effect's MiscValue, not the aura spell's school mask.
-			if uint32(aura.MiscValue)&spell.SchoolMask != 0 {
-				chance += int32(aura.Amount)
-			}
-		}
+	// Object.cpp:2641-2648, same per-effect gated sums as the player twin.
+	chance := creatureAuraModifierSum(srv, key, spellAuraReflectSpells)
+	for _, amount := range creatureAuraModifiersByMiscMask(srv, key, spellAuraReflectSpellsSchool, spell.SchoolMask) {
+		chance += amount
 	}
-	srv.auraMu.Unlock()
 
 	// roll_chance_i(reflectchance): urand(0, 99) < chance.
 	return chance > 0 && rand.Float64()*100 < float64(chance)

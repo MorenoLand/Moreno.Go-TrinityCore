@@ -1831,10 +1831,10 @@ func (s *session) maxPositiveAuraModifierByAffectMask(auraType uint32, spell wot
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			if amount > maxValue {
@@ -1876,10 +1876,10 @@ func (s *session) totalAuraModifierByAffectMaskAndSchool(auraType uint32, spell 
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
@@ -1974,10 +1974,10 @@ func (s *session) ignoreTargetResistArmor(armor float64, spell wotlk.Spell) floa
 					continue
 				}
 				amount := aura.Amounts[index]
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 {
 					amount = int32(aura.Amount)
 				}
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 					amount = effect.BasePoints
 				}
 				armor = math.Floor(armor * (100 - float64(amount)) / 100)
@@ -2045,10 +2045,10 @@ func (s *session) totalAuraModifierByAffectMask(auraType uint32, spell wotlk.Spe
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
@@ -24772,6 +24772,27 @@ func spellWholeAuraEffectMask(spell wotlk.Spell) uint8 {
 	return mask
 }
 
+// applyModSpellDuration folds WorldObject::ModSpellDuration
+// (Object.cpp:2354-2400) into a pending aura duration: the 232 always-sum
+// vs 234 strongest-negative mechanic-gated legs, then the 245/246
+// dispel-gated legs, each as a sequential percent (AddPct). The four fold
+// values are the target's — the caller resolves them from the target's aura
+// store (session or creature). Positive auras, zero durations, and
+// ATTR7_IGNORE_DURATION_MODS spells pass through untouched, like C++ (only
+// negative mods exist today).
+func applyModSpellDuration(durationMs uint32, spell wotlk.Spell, positive bool, total232, maxNeg234, total245, maxNeg246 int32) uint32 {
+	if positive || durationMs == 0 || spell.AttributesEx7&spellAttr7IgnoreDurationMods != 0 {
+		return durationMs
+	}
+	if durationMod := min(total232, maxNeg234); durationMod != 0 {
+		durationMs = uint32(max(int64(durationMs)+int64(durationMs)*int64(durationMod)/100, 0))
+	}
+	if durationMod := min(total245, maxNeg246); durationMod != 0 {
+		durationMs = uint32(max(int64(durationMs)+int64(durationMs)*int64(durationMod)/100, 0))
+	}
+	return durationMs
+}
+
 // damageFromCasterMultiplier mirrors the SPELL_AURA_MOD_DAMAGE_FROM_CASTER
 // arm of TrinityCore Unit::SpellDamageBonusTaken (Unit.cpp:7094): the
 // victim's auras of that type multiply damage only when the aura's caster
@@ -24798,10 +24819,10 @@ func damageFromCasterMultiplier(victim, caster *session, spell wotlk.Spell) floa
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			multiplier *= 1 + float32(amount)/100
@@ -24853,7 +24874,7 @@ func cheatDeathTakenPcts(victim *session) []float32 {
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
 			pct := mod
@@ -25285,7 +25306,7 @@ func creatureAuraModifierSum(s *Server, key creatureAuraKey, auraType uint32) in
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == auraType && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == auraType && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
@@ -25340,11 +25361,11 @@ func creatureAuraModifiersUnmasked(s *Server, key creatureAuraKey, auraType uint
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == auraType && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == auraType && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
@@ -25387,11 +25408,11 @@ func creatureAuraModifiersByMiscMask(s *Server, key creatureAuraKey, auraType, m
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == auraType && uint32(aura.MiscValue)&miscMask != 0 && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == auraType && uint32(aura.MiscValue)&miscMask != 0 && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
@@ -25438,11 +25459,11 @@ func creatureAuraModifiersByMechanicMask(s *Server, key creatureAuraKey, auraTyp
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == auraType && aura.MiscValue >= 0 && aura.MiscValue < 32 && mechanicMask&(1<<uint(aura.MiscValue)) != 0 && !usedStoredAmount {
+			if amount == 0 && aura.AuraType == auraType && aura.MiscValue >= 0 && aura.MiscValue < 32 && mechanicMask&(1<<uint(aura.MiscValue)) != 0 && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 				usedStoredAmount = true
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
@@ -25621,10 +25642,10 @@ func creatureDamageFromCasterMultiplier(server *Server, key creatureAuraKey, spe
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			multiplier *= 1 + float32(amount)/100
@@ -25709,7 +25730,7 @@ func creatureHealingTakenBonus(server *Server, key creatureAuraKey, casterGUID u
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			switch effect.Aura {
@@ -25817,7 +25838,7 @@ func creatureHealingDonePctMultiplier(srv *Server, key creatureAuraKey, spell wo
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 {
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
 			mult *= 1.0 + float64(amount)/100.0
@@ -25884,11 +25905,11 @@ func (srv *Server) creatureHealingDoneFlat(casterKey creatureAuraKey, casterLeve
 					continue
 				}
 				amount := aura.Amounts[index]
-				if amount == 0 && aura.AuraType == auraModHealingDone && uint32(aura.MiscValue)&spell.SchoolMask != 0 && !usedStoredAmount {
+				if amount == 0 && aura.AuraType == auraModHealingDone && uint32(aura.MiscValue)&spell.SchoolMask != 0 && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 					amount = int32(aura.Amount)
 					usedStoredAmount = true
 				}
-				if amount == 0 {
+				if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 					amount = effect.BasePoints
 				}
 				cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
@@ -34365,7 +34386,7 @@ func (s *session) healingTakenBonus(target *session, casterGUID uint64, spellID 
 						}
 					}
 					amount := aura.Amounts[index]
-					if amount == 0 {
+					if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 						amount = effect.BasePoints
 					}
 					takenMult *= float64(100+amount) / 100
@@ -39692,6 +39713,29 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		}
 		effectMask = 0x01
 	}
+	// WorldObject::ModSpellDuration (Object.cpp:2354-2400), the
+	// Spell::DoSpellEffectHit leg (Spell.cpp:2884) for creature-cast and
+	// area/dynobj applies landing on this player: the spell's duration is
+	// folded by the target's 232/234 mechanic and 245/246 dispel legs
+	// before the record is built. The player-cast twin runs the same fold
+	// in applyAuraToTarget; this funnel ran none, so a creature-cast CC
+	// landed at full duration on a target carrying a duration-mod aura.
+	// Direct AddAura-style applies (GM .aura, res sickness, Spirit of
+	// Redemption) share the funnel and see the fold too — in C++ those
+	// bypass ModSpellDuration, but their targets essentially never carry
+	// a 232/234/245/246 aura at apply time.
+	if !positive && durationMs > 0 && s != nil && s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			mechMask := spellMechanicMaskByEffectMask(sp, spellWholeAuraEffectMask(sp))
+			dispel := int32(sp.DispelType)
+			durationMs = applyModSpellDuration(durationMs, sp, positive,
+				s.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
+				s.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
+				s.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
+				s.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel),
+			)
+		}
+	}
 	// Unit::IsHighestExclusiveAura (Unit.cpp:13991): a fresh aura whose
 	// effect is strictly lower than an existing EXCLUSIVE_HIGHEST peer
 	// is never applied — the dynobj UpdateTargetMap leg (SpellAuras.cpp:696,
@@ -43911,25 +43955,14 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// exist), then the dispel-type legs (245/246) apply as a second
 			// sequential pct fold by the spell's dispel type. Spells with
 			// ATTR7_IGNORE_DURATION_MODS skip both.
-			if spell.AttributesEx7&spellAttr7IgnoreDurationMods == 0 {
-				if mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell)); mechMask != 0 {
-					durationMod := min(
-						targetSess.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
-						targetSess.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
-					)
-					if durationMod != 0 {
-						durationMs = uint32(max(int64(durationMs)+int64(durationMs)*int64(durationMod)/100, 0))
-					}
-				}
-				dispel := int32(spell.DispelType)
-				durationMod := min(
-					targetSess.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
-					targetSess.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel),
-				)
-				if durationMod != 0 {
-					durationMs = uint32(max(int64(durationMs)+int64(durationMs)*int64(durationMod)/100, 0))
-				}
-			}
+			mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
+			dispel := int32(spell.DispelType)
+			durationMs = applyModSpellDuration(durationMs, spell, positive,
+				targetSess.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
+				targetSess.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
+				targetSess.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
+				targetSess.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel),
+			)
 		}
 
 		// Aura::_casterInfo.ApplyResilience (SpellAuras.cpp:450): captured at
@@ -45359,6 +45392,25 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	// GUID (creatureAuraCasterGUID) is the resolved one. Computed before
 	// auraMu is taken, like the charge fold above.
 	applyResilience := s.casterCanApplyResilience(creatureAuraCasterGUID(s, casterGUID))
+	// WorldObject::ModSpellDuration (Object.cpp:2354-2400), creature-target
+	// twin of the player leg above (Spell.cpp:2884): the spell's duration
+	// is folded by the target's 232/234 mechanic and 245/246 dispel legs
+	// before any effect applies it, so merges and fresh records share the
+	// folded base. The creature branch ran no fold at all.
+	if !positive && durationMs > 0 {
+		mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
+		var total232 int32
+		for _, amount := range creatureAuraModifiersByMechanicMask(s.server, targetKey, spellAuraMechanicDurationMod, mechMask) {
+			total232 += amount
+		}
+		dispel := int32(spell.DispelType)
+		durationMs = applyModSpellDuration(durationMs, spell, positive,
+			total232,
+			creatureMaxNegativeAuraModifierByMechanicMask(s.server, targetKey, spellAuraMechanicDurationModNotStack, mechMask),
+			s.server.creatureAuraTypeSumByMisc(targetKey, spellAuraModDurationByDispel, dispel),
+			creatureMaxNegativeAuraModifierByMiscValue(s.server, targetKey, spellAuraModDurationByDispelNotStack, dispel),
+		)
+	}
 	s.server.auraMu.Lock()
 	if s.server.creatureAuras == nil {
 		s.server.creatureAuras = make(map[creatureAuraKey]map[uint32]struct{})

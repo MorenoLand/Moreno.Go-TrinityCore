@@ -3341,37 +3341,28 @@ func (s *session) playerCombatRatingBonus(state *playerState, level uint8, ratin
 }
 
 func (s *session) playerAuraModifier(auraType uint32) float32 {
-	if s == nil || s.server == nil || s.server.Data == nil {
+	// StatSystem.cpp:479 (AP of armor), Player.cpp:7905 (crit), and the
+	// other plain-total callers all read the gated
+	// Unit::GetTotalAuraModifier (Unit.cpp:4831-4855); the raw sum read
+	// the grouped effects in full. totalAuraModifier is that gated fold.
+	if s == nil {
 		return 0
 	}
-	var total float32
-	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if index < len(aura.Amounts) && aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == auraType {
-				total += float32(aura.Amounts[index])
-			}
-		}
-	}
-	return total
+	return float32(s.totalAuraModifier(auraType))
 }
 
 // playerAuraModifierWeaponFit mirrors the CheckAttackFitToAuraRequirement
 // filter (Player.cpp:7946-7956) bound into GetTotalAuraModifier by
 // Player::UpdateWeaponDependentCritAuras (Player.cpp:7882-7905): an aura of
 // the given type counts toward an attack type's crit only when its spell
-// passes attackFitsAuraRequirement for that attack type.
+// passes attackFitsAuraRequirement for that attack type. The sum runs
+// through the Same Effect Stack Rule like the predicate form it twins
+// (Unit.cpp:4831-4855); the raw sum read the grouped effects in full.
 func (s *session) playerAuraModifierWeaponFit(ctx context.Context, auraType uint32, attackType protocol.WeaponAttackType) float32 {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return 0
 	}
-	var total float32
+	var cands []auraModifierCandidate
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
@@ -3385,9 +3376,13 @@ func (s *session) playerAuraModifierWeaponFit(ctx context.Context, auraType uint
 		}
 		for index, effect := range spell.Effects {
 			if index < len(aura.Amounts) && aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == auraType {
-				total += float32(aura.Amounts[index])
+				cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 			}
 		}
+	}
+	var total float32
+	for _, amount := range s.gatedAuraModifierAmounts(auraType, cands) {
+		total += float32(amount)
 	}
 	return total
 }
