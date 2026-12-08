@@ -11437,7 +11437,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		// removals at :696 still run, so the strictly-lower peers ride
 		// below in both legs.
 		var scPurge []singleCastEntry
-		if !persistentAreaAura {
+		if !persistentAreaAura && spellIsSingleTarget(spell) {
 			scPurge = s.registerSingleCastAura(spell, aura)
 		}
 		var purge []rankPurgeTarget

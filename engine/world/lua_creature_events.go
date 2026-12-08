@@ -2734,10 +2734,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{breakableCCAuraPresent(snapshot)}, nil
 	}
 	// RemoveAurasByType is Unit::RemoveAurasByType (Unit.cpp) for handler creatures:
-	// every live engine-applied aura whose stored AuraType matches is removed via
-	// the removeCreatureAura funnel. Lua-added presence-only auras carry no type
-	// and are never matched. The caster-GUID / except-Aura legs take their C++
-	// defaults (any caster, no exception).
+	// every live engine-applied aura with a live effect of the given type
+	// is removed via the removeCreatureAura funnel (per-effect match,
+	// auraHasEffectType — C++ registers one m_modAuras entry per effect).
+	// Lua-added presence-only auras carry no type and are never matched.
+	// The caster-GUID / except-Aura legs take their C++ defaults
+	// (any caster, no exception).
 	methods["RemoveAurasByType"] = func(_ context.Context, args []any) ([]any, error) {
 		auraType, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -2745,18 +2747,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		key := auraKey()
 		s.auraMu.Lock()
-		var toRemove []uint32
-		for spellID, aura := range s.activeCreatureAuras[key] {
+		var toRemove []*activeAura
+		for _, aura := range s.activeCreatureAuras[key] {
 			if aura == nil || aura.Stopped {
 				continue
 			}
-			if aura.AuraType == auraType {
-				toRemove = append(toRemove, spellID)
-			}
+			toRemove = append(toRemove, aura)
 		}
 		s.auraMu.Unlock()
-		for _, spellID := range toRemove {
-			s.removeCreatureAura(key, spellID)
+		for _, aura := range toRemove {
+			if s.auraHasEffectType(aura, auraType) {
+				s.removeCreatureAura(key, aura.SpellID)
+			}
 		}
 		return nil, nil
 	}

@@ -2446,14 +2446,16 @@ func creatureCanWalkMotion(motion *creatureMotion) bool {
 }
 
 // creatureCanSwimMotion is Creature::CanSwim (Creature.h:105):
-// GetMovementTemplate().IsSwimAllowed() || IsPet(). Go pets are
-// motions with a nonzero OwnerGUID (the pet_combat.go IsPet twin);
+// GetMovementTemplate().IsSwimAllowed() || IsPet(). The IsPet leg is
+// motionIsPet (PetID != 0, the Unit::IsPet twin) — charmed creatures,
+// guardians and temp summons carry an owner but are not pets, so they
+// fall through to the template Swim value instead of swimming outright;
 // stat-less motions read the C++ default (Swim=true).
 func creatureCanSwimMotion(motion *creatureMotion) bool {
 	if motion == nil {
 		return true
 	}
-	if motion.OwnerGUID != 0 {
+	if motionIsPet(motion) {
 		return true
 	}
 	if !motion.MoveKnown {

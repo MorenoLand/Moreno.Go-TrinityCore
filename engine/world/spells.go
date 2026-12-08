@@ -8049,20 +8049,59 @@ func (s *session) addSessionComboPoints(targetGUID uint64, count int8) {
 	s.sendComboPointsUpdate()
 }
 
+// auraHasEffectType is the per-effect twin of the stored-AuraType test
+// for Unit::RemoveAurasByType (Unit.cpp:3884, :4067): C++ registers one
+// m_modAuras entry per effect (_RegisterAuraEffect, Unit.cpp:3673-3678),
+// so a spell is removable by type when ANY live effect has that type.
+// Go stores a single AuraType per record (the first/mounted-preferred
+// effect), so the stored test alone misses multi-effect spells whose
+// matching effect is not the stored one. The DBC effect list, gated by
+// the record's EffectMask, resolves the rest; an unresolvable spell row
+// falls back to the stored type. Unlike activeAuraHasEffect this does
+// NOT skip Stopped records — the ByType funnels never did, and that
+// inconsistency stays carried until its reachability is proven.
+func (s *Server) auraHasEffectType(aura *activeAura, auraType uint32) bool {
+	if aura == nil {
+		return false
+	}
+	if aura.AuraType == auraType {
+		return true
+	}
+	if s == nil || s.Data == nil {
+		return false
+	}
+	spell, found, err := s.Data.Spell(aura.SpellID)
+	if err != nil || !found {
+		return false
+	}
+	for index, effect := range spell.Effects {
+		if aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == auraType {
+			return true
+		}
+	}
+	return false
+}
+
 // removeAurasByType mirrors Unit::RemoveAurasByType (Unit.cpp): every
 // applied aura of the given aura type is removed from the player.
 func (s *session) removeAurasByType(auraType uint32) {
 	if s == nil || s.player == nil {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.castMu.Lock()
 	for _, aura := range s.activeAuras {
-		if aura != nil && aura.AuraType == auraType {
-			ids = append(ids, aura.SpellID)
+		if aura != nil {
+			auras = append(auras, aura)
 		}
 	}
 	s.castMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if s.server.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeAura(id)
 	}
@@ -8098,14 +8137,20 @@ func (s *session) removeAurasByTypeFromCaster(auraType uint32, casterGUID uint64
 	if s == nil || s.player == nil {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.castMu.Lock()
 	for _, aura := range s.activeAuras {
-		if aura != nil && aura.AuraType == auraType && aura.CasterGUID == casterGUID {
-			ids = append(ids, aura.SpellID)
+		if aura != nil {
+			auras = append(auras, aura)
 		}
 	}
 	s.castMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if aura.CasterGUID == casterGUID && s.server.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeAura(id)
 	}
@@ -8120,14 +8165,20 @@ func (s *session) removeAurasByTypeFromCasterExcept(auraType uint32, casterGUID 
 	if s == nil || s.player == nil {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.castMu.Lock()
 	for _, aura := range s.activeAuras {
-		if aura != nil && aura.AuraType == auraType && aura.CasterGUID == casterGUID && aura.SpellID != exceptSpellID {
-			ids = append(ids, aura.SpellID)
+		if aura != nil {
+			auras = append(auras, aura)
 		}
 	}
 	s.castMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if aura.CasterGUID == casterGUID && aura.SpellID != exceptSpellID && s.server.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeAura(id)
 	}
@@ -8142,14 +8193,20 @@ func (s *session) removeAurasByTypeExcept(auraType uint32, exceptSpellID uint32)
 	if s == nil || s.player == nil {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.castMu.Lock()
 	for _, aura := range s.activeAuras {
-		if aura != nil && aura.AuraType == auraType && aura.SpellID != exceptSpellID {
-			ids = append(ids, aura.SpellID)
+		if aura != nil {
+			auras = append(auras, aura)
 		}
 	}
 	s.castMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if aura.SpellID != exceptSpellID && s.server.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeAura(id)
 	}
@@ -41083,7 +41140,7 @@ func (s *session) targetHasAura(ctx context.Context, targetGUID uint64, auraSpel
 
 func (s *session) clearOtherMountedAuras(spellID uint32) {
 	for _, aura := range s.loadedAuras() {
-		if aura != nil && aura.AuraType == spellAuraMounted && aura.SpellID != spellID {
+		if aura != nil && aura.SpellID != spellID && s.server.auraHasEffectType(aura, spellAuraMounted) {
 			s.removeAura(aura.SpellID)
 		}
 	}
@@ -41220,6 +41277,13 @@ func (s *session) applyMountedDisplay(ctx context.Context, aura *activeAura) {
 	if s == nil || s.player == nil || aura == nil {
 		return
 	}
+	// spell_generic.cpp:2107-2110 (HandleMount): a mount spell strips
+	// every other MOUNTED aura on the target before the triggered mount
+	// applies, except the mount being applied — prevents stacking of
+	// mounts and client crashes upon dismounting. Both apply funnels
+	// reach here with the fresh record already stored, so the applying
+	// spell's own id is the except.
+	s.clearOtherMountedAuras(aura.SpellID)
 	entry := uint32(aura.MiscValue)
 	if s.hasAura(62061) {
 		if s.activeAuraHasEffect(aura, wotlk.MountedFlightSpeedAura) {
@@ -51488,16 +51552,22 @@ func (s *Server) removeCreatureAurasByType(key creatureAuraKey, auraType uint32)
 	if s == nil || key.GUID == 0 {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.auraMu.Lock()
 	if s.activeCreatureAuras != nil {
 		for _, aura := range s.activeCreatureAuras[key] {
-			if aura != nil && aura.AuraType == auraType {
-				ids = append(ids, aura.SpellID)
+			if aura != nil {
+				auras = append(auras, aura)
 			}
 		}
 	}
 	s.auraMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if s.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeCreatureAura(key, id)
 	}
@@ -51511,16 +51581,22 @@ func (s *Server) removeCreatureAurasByTypeFromCaster(key creatureAuraKey, auraTy
 	if s == nil || key.GUID == 0 {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.auraMu.Lock()
 	if s.activeCreatureAuras != nil {
 		for _, aura := range s.activeCreatureAuras[key] {
-			if aura != nil && aura.AuraType == auraType && aura.CasterGUID == casterGUID {
-				ids = append(ids, aura.SpellID)
+			if aura != nil {
+				auras = append(auras, aura)
 			}
 		}
 	}
 	s.auraMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if aura.CasterGUID == casterGUID && s.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeCreatureAura(key, id)
 	}
@@ -51535,16 +51611,22 @@ func (s *Server) removeCreatureAurasByTypeFromCasterExcept(key creatureAuraKey, 
 	if s == nil || key.GUID == 0 {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.auraMu.Lock()
 	if s.activeCreatureAuras != nil {
 		for _, aura := range s.activeCreatureAuras[key] {
-			if aura != nil && aura.AuraType == auraType && aura.CasterGUID == casterGUID && aura.SpellID != exceptSpellID {
-				ids = append(ids, aura.SpellID)
+			if aura != nil {
+				auras = append(auras, aura)
 			}
 		}
 	}
 	s.auraMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if aura.CasterGUID == casterGUID && aura.SpellID != exceptSpellID && s.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeCreatureAura(key, id)
 	}
@@ -51559,16 +51641,22 @@ func (s *Server) removeCreatureAurasByTypeExcept(key creatureAuraKey, auraType u
 	if s == nil || key.GUID == 0 {
 		return
 	}
-	var ids []uint32
+	var auras []*activeAura
 	s.auraMu.Lock()
 	if s.activeCreatureAuras != nil {
 		for _, aura := range s.activeCreatureAuras[key] {
-			if aura != nil && aura.AuraType == auraType && aura.SpellID != exceptSpellID {
-				ids = append(ids, aura.SpellID)
+			if aura != nil {
+				auras = append(auras, aura)
 			}
 		}
 	}
 	s.auraMu.Unlock()
+	var ids []uint32
+	for _, aura := range auras {
+		if aura.SpellID != exceptSpellID && s.auraHasEffectType(aura, auraType) {
+			ids = append(ids, aura.SpellID)
+		}
+	}
 	for _, id := range ids {
 		s.removeCreatureAura(key, id)
 	}
@@ -52224,7 +52312,10 @@ func (s *session) handleCancelMountAura(payload []byte) bool {
 		// The dismount visuals ride the removeAura mounted-aura remove leg
 		// (Unit::Dismount, Unit.cpp:8365); the nested all-mounted-auras
 		// strip there covers the broomstick/Headless-Horseman case.
-		if aura != nil && aura.AuraType == spellAuraMounted && s.cancelAuraRemovable(aura.SpellID) {
+		// Per-effect match (auraHasEffectType): C++ iterates
+		// m_modAuras[MOUNTED], one entry per effect, so a mount aura
+		// whose stored type is not MOUNTED still cancels.
+		if aura != nil && s.server.auraHasEffectType(aura, spellAuraMounted) && s.cancelAuraRemovable(aura.SpellID) {
 			s.removeAura(aura.SpellID)
 		}
 	}
@@ -52242,7 +52333,7 @@ func (s *session) handleCancelGrowthAura(payload []byte) bool {
 		return true
 	}
 	for _, aura := range s.loadedAuras() {
-		if aura != nil && aura.AuraType == spellAuraModScale && s.cancelAuraRemovable(aura.SpellID) {
+		if aura != nil && s.server.auraHasEffectType(aura, spellAuraModScale) && s.cancelAuraRemovable(aura.SpellID) {
 			s.removeAura(aura.SpellID)
 		}
 	}

@@ -146,7 +146,7 @@ func (s *session) updateLiquidSpell(ctx context.Context) {
 	if curEntry == 0 {
 		return
 	}
-	if (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0 {
+	if (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) {
 		return
 	}
 	if spellID, ok := s.server.Data.LiquidTypeSpellID(curEntry); ok && spellID != 0 {
