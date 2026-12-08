@@ -6202,7 +6202,21 @@ func (s *session) storeOrStackItem(ctx context.Context, playerGUID uint64, itemE
 	if count == 0 {
 		count = 1
 	}
-	result, err := s.storeOrStackItemCore(ctx, playerGUID, itemEntry, count)
+	result, err := s.storeOrStackItemCore(ctx, playerGUID, itemEntry, count, 0)
+	if err == nil && result != nil && s.player != nil && playerGUID == s.playerGUID {
+		s.adjustQuestItemCount(ctx, itemEntry, count, true)
+	}
+	return result, err
+}
+
+// storeOrStackItemWithRandomProperty is storeOrStackItem for the
+// Player::AddItem paths (Player.cpp:26558, cs_misc.cpp:1263): the created
+// item carries GenerateItemRandomPropertyId(itemId) instead of property 0.
+func (s *session) storeOrStackItemWithRandomProperty(ctx context.Context, playerGUID uint64, itemEntry, count uint32, randomPropertyID int32) (*inventoryStoreResult, error) {
+	if count == 0 {
+		count = 1
+	}
+	result, err := s.storeOrStackItemCore(ctx, playerGUID, itemEntry, count, randomPropertyID)
 	if err == nil && result != nil && s.player != nil && playerGUID == s.playerGUID {
 		s.adjustQuestItemCount(ctx, itemEntry, count, true)
 	}
@@ -6311,7 +6325,7 @@ func (s *Server) itemTemplateDuration(ctx context.Context, itemEntry uint32) int
 	return duration
 }
 
-func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, itemEntry, count uint32) (*inventoryStoreResult, error) {
+func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, itemEntry, count uint32, randomPropertyID int32) (*inventoryStoreResult, error) {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return nil, errors.New("characters database not available")
 	}
@@ -6342,7 +6356,14 @@ func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, i
 	// 1. Merge into existing partial stacks first. Player::CanStoreNewItem
 	// fills every partial pile before opening new stacks; a single merge
 	// that covers the whole count keeps the old single-UPDATE fast path.
-	fills := s.findAllPartialStacks(ctx, playerGUID, itemEntry, maxStack)
+	// A rolled random property (Player::AddItem, Player.cpp:26558) never
+	// merges into an existing pile: C++ only stacks items with the same
+	// random property id, and a fresh roll differs from the property-0
+	// piles. Property-0 stores keep the merge arms.
+	var fills []partialStackFill
+	if randomPropertyID == 0 {
+		fills = s.findAllPartialStacks(ctx, playerGUID, itemEntry, maxStack)
+	}
 	var totalFillSpace uint32
 	for _, f := range fills {
 		totalFillSpace += f.space
@@ -6426,8 +6447,8 @@ func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, i
 		nextGUID := uint64(baseGUID) + uint64(i) + 1
 		if _, err = tx.ExecContext(ctx, `INSERT INTO item_instance
 			(guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
-			VALUES (?, ?, ?, 0, ?, ?, '', 0, '', 0, ?, 0, '')`,
-			nextGUID, itemEntry, playerGUID, stackCount, newItemDuration, maxDurability); err != nil {
+			VALUES (?, ?, ?, 0, ?, ?, '', 0, '', ?, ?, 0, '')`,
+			nextGUID, itemEntry, playerGUID, stackCount, newItemDuration, randomPropertyID, maxDurability); err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}

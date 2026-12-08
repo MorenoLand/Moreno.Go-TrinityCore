@@ -5520,10 +5520,10 @@ func (s *Server) smartUpdateFollow(ctx context.Context, motion *creatureMotion, 
 
 // smartActionAddItem is SMART_ACTION_ADD_ITEM (SmartScript.cpp:1313-1322):
 // every player target takes AddItem(entry, count) (Player.cpp:26543:
-// CanStoreNewItem with the partial-fit leg, StoreNewItem, SendNewItem).
-// The Go twin is the .additem command's storeOrStackItem +
-// sendAddItemPushResult + inventory refresh; the no-space sysmessage
-// leg stays out (SmartAI actions send no sysmessages). TDB 26091: 0 rows.
+// CanStoreNewItem with the partial-fit leg, StoreNewItem with the rolled
+// random property, SendNewItem received=true, created=false). The no-space
+// arm answers "You don't have any space in your bags." (Player.cpp:26551).
+// TDB 26091: 0 rows.
 func (s *Server) smartActionAddItem(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	entry, count := ev.row.actionParam1, ev.row.actionParam2
 	for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
@@ -5534,19 +5534,31 @@ func (s *Server) smartActionAddItem(ctx context.Context, motion *creatureMotion,
 		if sess == nil || sess.player == nil {
 			continue
 		}
-		res, err := sess.storeOrStackItem(ctx, tgt.guid, entry, count)
+		// Player::AddItem (Player.cpp:26551-26556): count 0 takes the
+		// no-space arm — the message, no item.
+		storeCount := count
+		if storeCount == 0 {
+			sess.sendSysMessage("You don't have any space in your bags.")
+			continue
+		}
+		randomPropertyID := sess.rollCreatedItemRandomProperty(ctx, entry)
+		res, err := sess.storeOrStackItemWithRandomProperty(ctx, tgt.guid, entry, storeCount, randomPropertyID)
 		if err != nil || res == nil {
-			fitting := sess.addItemFittingCount(ctx, tgt.guid, entry, count)
+			fitting := sess.addItemFittingCount(ctx, tgt.guid, entry, storeCount)
 			if fitting == 0 {
+				sess.sendSysMessage("You don't have any space in your bags.")
 				continue
 			}
-			res, err = sess.storeOrStackItem(ctx, tgt.guid, entry, fitting)
+			res, err = sess.storeOrStackItemWithRandomProperty(ctx, tgt.guid, entry, fitting, randomPropertyID)
 			if err != nil || res == nil {
 				continue
 			}
-			count = fitting
+			storeCount = fitting
 		}
-		sess.sendAddItemPushResult(sess, res, entry, count)
+		// Player::AddItem (Player.cpp:26559-26560): SendNewItem(item,
+		// count, received=true, created=false) — not the .additem
+		// invoker's (false, true) that sendAddItemPushResult sends.
+		_ = sess.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(sess.playerGUID, res.ClientBag, pushResultSlot(res), entry, storeCount, res.InventoryCount, res.IsStack, true, false, true), true)
 		_ = sess.sendInventoryItems(ctx)
 		sess.sendPlayerUpdate()
 	}

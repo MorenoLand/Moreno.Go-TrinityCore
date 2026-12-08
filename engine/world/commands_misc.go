@@ -259,7 +259,12 @@ func (s *session) handleAddItemCommand(ctx context.Context, args []string) bool 
 		}
 		return true
 	}
-	res, err := s.storeOrStackItem(ctx, target.playerGUID, itemID, uint32(count))
+	// HandleAddItemCommand (cs_misc.cpp:1263): the created item carries
+	// GenerateItemRandomPropertyId(itemId) — the same roll Player::AddItem
+	// passes to StoreNewItem (Player.cpp:26558). One roll per command, so
+	// the partial-fit retry below reuses it.
+	randomPropertyID := s.rollCreatedItemRandomProperty(ctx, itemID)
+	res, err := s.storeOrStackItemWithRandomProperty(ctx, target.playerGUID, itemID, uint32(count), randomPropertyID)
 	if err != nil || res == nil {
 		// C++ CanStoreNewItem partial result (cs_misc.cpp:1255-1262):
 		// the reduced count still stores and only the un-stored
@@ -269,7 +274,7 @@ func (s *session) handleAddItemCommand(ctx context.Context, args []string) bool 
 			s.sendSysMessage(fmt.Sprintf(miscItemCannotCreate, itemID, uint32(count)))
 			return true
 		}
-		res, err = s.storeOrStackItem(ctx, target.playerGUID, itemID, fitting)
+		res, err = s.storeOrStackItemWithRandomProperty(ctx, target.playerGUID, itemID, fitting, randomPropertyID)
 		if err != nil || res == nil {
 			s.sendSysMessage(fmt.Sprintf(miscItemCannotCreate, itemID, uint32(count)-fitting))
 			return true
