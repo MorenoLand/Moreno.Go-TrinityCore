@@ -2348,6 +2348,21 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	if pacified || s.creatureCannotAutoAttack(motion, now) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, targetX, targetY, targetZ) {
 		return
 	}
+	// Unit::AttackerStateUpdate (Unit.cpp:2141-2142): AtTargetAttacked
+	// engages the victim with the attacker ahead of the outcome roll — a
+	// missed swing still pulls the victim into combat — and the victim's
+	// charmer-or-owner engages too (Unit.cpp:8971-8973,
+	// engageAttackedTargetOwner); then the attacker's own
+	// MELEE_ATTACK-interrupt auras drop (a MELEE_ATTACK-interrupt aura
+	// on the pet, such as Prowl stealth, does not survive its swings).
+	// The wild-creature swing arm, verbatim.
+	if isTargetPlayer && targetSess != nil && targetSess.player != nil {
+		markPlayerInCombat(ctx, targetSess, motion.GUID)
+	} else {
+		s.triggerCreatureAggro(ctx, targetGUID, motion.GUID, true)
+		s.engageAttackedTargetOwner(ctx, targetGUID, motion.GUID)
+	}
+	s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagMeleeAttack)
 	// Unit::AttackerStateUpdate (Unit.cpp:2147-2148): a creature turns
 	// to face its victim on every swing unless possessed or
 	// UNIT_FLAG2_DISABLE_TURN — the wild-creature swing arm, verbatim.
@@ -2358,7 +2373,15 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		}
 		motion.Orientation = faceAngle
 	}
-	damage := uint32(float64(motion.MinDamage) + rand.Float64()*float64(motion.MaxDamage-motion.MinDamage))
+	// Unit::CalculateDamage (Unit.cpp:2383): urand over
+	// [uint32(min), uint32(max)] — discrete uniform, both ends inclusive,
+	// so the integer max is reachable (a continuous float roll can never
+	// land on it).
+	damage := uint32(motion.MinDamage)
+	if motion.MaxDamage > motion.MinDamage {
+		loI, hiI := uint32(motion.MinDamage), uint32(motion.MaxDamage)
+		damage = loI + uint32(rand.Intn(int(hiI-loI)+1))
+	}
 	if damage < 1 {
 		damage = 1
 	}
@@ -2724,6 +2747,17 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		}
 	}
 
+	// Unit::DealDamageMods (Unit.cpp:686-694) + DealMeleeDamage
+	// (Unit.cpp:1471-1478): an in-flight victim takes no melee damage —
+	// Mods zeroes it and folds it into absorb; DealMeleeDamage returns
+	// before the damage legs, the parry haste and the shields, while the
+	// ASU is still sent and procs still run.
+	victimInFlight := isTargetPlayer && targetSess != nil && targetSess.inFlight
+	if victimInFlight {
+		absorbedDmg += damage
+		damage = 0
+	}
+
 	// Unit::SendAttackStateUpdate reports the full damage with overkill
 	// separate (Unit.cpp:5448-5449) — the ASU damage is never clamped to
 	// the victim's health; the lethal arms below branch on the same
@@ -2739,8 +2773,11 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	// m_modAttackSpeedPct, which ApplyAttackTimePercentMod scales
 	// identically), while the remaining time is the live aura-scaled timer
 	// (GetAttackTime*m). So bands stay pristine; only the remaining uses
-	// the victim's hasted swing.
-	if targetState == protocol.VictimStateParry {
+	// the victim's hasted swing. A dual-wielding victim hastens the
+	// off-hand timer instead when its remaining time is shorter
+	// (Unit.cpp:1487-1498), and an in-flight victim takes no parry haste
+	// (DealMeleeDamage returns first, Unit.cpp:1471-1478).
+	if targetState == protocol.VictimStateParry && !victimInFlight {
 		if isTargetPlayer && targetSess != nil && targetSess.player != nil {
 			vMainSpeed := time.Duration(targetSess.player.AttackTime) * time.Millisecond
 			if vMainSpeed <= 0 {
@@ -2750,8 +2787,25 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			elapsed := now.Sub(targetSess.lastSwing)
 			if elapsed < vSwing {
 				rem := vSwing - elapsed
-				hasted := calcParryHastedRemaining(rem, vMainSpeed)
-				targetSess.lastSwing = now.Add(-(vSwing - hasted))
+				offRem := time.Duration(-1)
+				var vOffSpeed, vOffSwing time.Duration
+				if targetSess.haveOffhandWeapon() && !targetSess.lastOffhandSwing.IsZero() {
+					vOffSpeed = time.Duration(targetSess.player.OffhandAttackTime) * time.Millisecond
+					if vOffSpeed <= 0 {
+						vOffSpeed = 2 * time.Second
+					}
+					vOffSwing = targetSess.getHastedMeleeSpeed(vOffSpeed, true)
+					if offElapsed := now.Sub(targetSess.lastOffhandSwing); offElapsed < vOffSwing {
+						offRem = vOffSwing - offElapsed
+					}
+				}
+				if offRem >= 0 && offRem < rem {
+					offHasted := calcParryHastedRemaining(offRem, vOffSpeed)
+					targetSess.lastOffhandSwing = now.Add(-(vOffSwing - offHasted))
+				} else {
+					hasted := calcParryHastedRemaining(rem, vMainSpeed)
+					targetSess.lastSwing = now.Add(-(vSwing - hasted))
+				}
 			}
 		} else if !isTargetPlayer {
 			s.motionMu.Lock()
@@ -2765,8 +2819,25 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 					elapsed := now.Sub(vm.LastAttack)
 					if elapsed < cSwing {
 						rem := cSwing - elapsed
-						hasted := calcParryHastedRemaining(rem, cSpeed)
-						vm.LastAttack = now.Add(-(cSwing - hasted))
+						// Unit::DealMeleeDamage (Unit.cpp:1487-1496) is
+						// either/or: the OFF_ATTACK timer takes the haste
+						// only when its remaining time is shorter than the
+						// base timer's; creatures carry one attack time,
+						// so the off-hand remaining reads the same
+						// hasted swing.
+						offRem := time.Duration(-1)
+						if vm.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 && !vm.LastOffhandAttack.IsZero() {
+							if offElapsed := now.Sub(vm.LastOffhandAttack); offElapsed < cSwing {
+								offRem = cSwing - offElapsed
+							}
+						}
+						if offRem >= 0 && offRem < rem {
+							offHasted := calcParryHastedRemaining(offRem, cSpeed)
+							vm.LastOffhandAttack = now.Add(-(cSwing - offHasted))
+						} else {
+							hasted := calcParryHastedRemaining(rem, cSpeed)
+							vm.LastAttack = now.Add(-(cSwing - hasted))
+						}
 					}
 				}
 			}
@@ -2799,8 +2870,13 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		// for any damage to a player victim, pet attackers included.
 		targetSess.setAchievementCriteria(criteriaTypeHighestHitReceived, 0, damage)
 		// Unit::DealDamage (Unit.cpp:728-733): the victim's controlled
-		// creatures are signaled OwnerAttackedBy on any non-DoT damage.
-		s.triggerPetDefensive(ctx, targetSess.player.Map, targetSess.player.InstanceID, targetGUID, motion.GUID, scripting.CreatureEventOnOwnerAttackedAt)
+		// creatures are signaled OwnerAttackedBy on any non-DoT damage —
+		// DealDamage is reached when the swing carries damage or absorb,
+		// but never for an in-flight victim (DealMeleeDamage returns
+		// first, Unit.cpp:1471-1478).
+		if (shieldGateDamage > 0 || absorbedDmg > 0) && !victimInFlight {
+			s.triggerPetDefensive(ctx, targetSess.player.Map, targetSess.player.InstanceID, targetGUID, motion.GUID, scripting.CreatureEventOnOwnerAttackedAt)
+		}
 		// Duel defeat (Unit.cpp:825-853, 957-973): a pet is controlled by its owner
 		// (GetControllingPlayer, Unit.cpp:5996) — the blow lands as a duel
 		// defeat when the owner is the victim's duel opponent; a lethal blow
@@ -2829,14 +2905,23 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			s.smartKilledUnit(ctx, motion, targetSess.playerGUID)
 		} else {
 			targetSess.player.Health -= damage
-			// Unit::DealDamage (Unit.cpp:896-897): pet melee lands as
-			// DIRECT_DAMAGE (DealMeleeDamage, Unit.cpp:1520), so a non-lethal
-			// hit strips DIRECT_DAMAGE-interrupt auras alongside the
-			// TAKE_DAMAGE strip — the absorbed arm above (742-747) only ran
-			// the TAKE_DAMAGE half.
-			targetSess.procDamageAuras(true, damage)
-			// Unit::DealDamage (Unit.cpp:915-924): rage from damage received.
-			targetSess.grantRageFromDamageTaken(ctx, damage+absorbedDmg)
+			// Unit::DealDamage (Unit.cpp:742-747, 896-897): absorbed
+			// damage strips TAKE_DAMAGE-interrupt auras (the removal runs
+			// before the !damage early-return); a non-lethal hit strips
+			// DIRECT_DAMAGE-interrupt auras alongside. Neither strips on
+			// a miss (no damage, no absorb) or an in-flight swing
+			// (DealMeleeDamage returns before DealDamage, Unit.cpp:1471).
+			if damage > 0 {
+				targetSess.procDamageAuras(true, damage)
+			} else if absorbedDmg > 0 && !victimInFlight {
+				targetSess.procDamageAuras(false)
+			}
+			// Unit::DealDamage (Unit.cpp:915-924): rage from damage
+			// received. Skipped when DealDamage is not reached (no damage
+			// or absorb) and for in-flight victims (Unit.cpp:1471-1478).
+			if (damage > 0 || absorbedDmg > 0) && !victimInFlight {
+				targetSess.grantRageFromDamageTaken(ctx, damage+absorbedDmg)
+			}
 			// Unit::DealDamage (Unit.cpp:906-913): random durability loss on
 			// HIT TAKEN — the victim is a player.
 			targetSess.rollDurabilityLossOnHit(ctx, damage)
@@ -2867,6 +2952,11 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			actorGUID:      motion.GUID,
 			damage:         damage,
 		})
+		// The victim leg of the same call: the player victim's own
+		// Taken-side proc auras fire on the melee event
+		// (PROC_FLAG_TAKEN_MELEE_AUTO_ATTACK, Unit.cpp:1195), the
+		// trigger spell targeting the pet attacker.
+		targetSess.procVictimAuraTriggers(ctx, motion.GUID, outcome, hitInfo, targetState, blocked, damage)
 		// Unit::DealMeleeDamage (Unit.cpp:1555-1600): the player victim's
 		// SPELL_AURA_DAMAGE_SHIELD (15) effects strike the pet attacker
 		// after a damaging melee hit, gated on the pre-god damage (see
@@ -2900,13 +2990,17 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		var pendingVPhase uint32
 		// SmartAI DAMAGED (32) / DAMAGED_TARGET (33) fire ahead of the lock
 		// (smartDamagedPreLock): the attacker is the pet motion (no SmartAI,
-		// so 33 is a no-op); the victim resolves by GUID.
-		if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil {
+		// so 33 is a no-op); the victim resolves by GUID. Gated on the
+		// DealDamage-reached condition — a missed swing carries no damage
+		// and no absorb, so no DamageTaken hooks, no tap and no threat
+		// (Unit::AttackerStateUpdate: the ASU is sent; DealDamage is not
+		// reached).
+		if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil && (damage > 0 || absorbedDmg > 0) {
 			s.smartDamagedPreLock(ctx, vm, motion, motion.GUID, targetGUID, damage)
 		}
 		s.motionMu.Lock()
 		cMotion := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, targetGUID)
-		if cMotion != nil {
+		if cMotion != nil && (damage > 0 || absorbedDmg > 0) {
 			if cMotion.BossAI == nil {
 				cMotion.BossAI = getBossAIForCreature(cMotion, cMotion.ScriptName)
 			}

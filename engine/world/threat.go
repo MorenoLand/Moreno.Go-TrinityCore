@@ -3375,6 +3375,17 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 	if s == nil || guid == 0 {
 		return
 	}
+	// Unit::SendMeleeAttackStop (Unit.cpp:2402-2410): the NowDead flag is
+	// set by the caller that knows the victim died (the Unit ctor arm sets
+	// it from isDead(), Unit.cpp:11508/:11517) — derive it once here from
+	// the victim's live health, so creature and player deaths both name it
+	// on every stop this helper emits.
+	nowDead := false
+	if vs := s.findSessionByGUID(guid); vs != nil && vs.player != nil {
+		nowDead = vs.player.Health == 0
+	} else if vm := s.findCreatureMotion(mapID, instanceID, guid); vm != nil {
+		nowDead = vm.Health == 0
+	}
 	var attackers []uint64
 	s.motionMu.Lock()
 	for mGUID, m := range s.motionMapLocked(mapID, instanceID) {
@@ -3394,7 +3405,7 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 		m.TargetGUID = 0
 		m.AlreadyCallAssistance = false
 		s.motionMu.Unlock()
-		stopPkt := buildAttackStop(attackerGUID, guid, false)
+		stopPkt := buildAttackStop(attackerGUID, guid, nowDead)
 		s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, mapID, instanceID, attackerGUID)
 		if fresh := s.findCreatureMotion(mapID, instanceID, attackerGUID); fresh != nil {
 			s.clearCreatureVisualTarget(fresh)
@@ -3413,7 +3424,7 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 		if sess.attackTarget != guid {
 			continue
 		}
-		_ = sess.sendAttackStop(guid, false)
+		_ = sess.sendAttackStop(guid, nowDead)
 		sess.attackTarget = 0
 	}
 }

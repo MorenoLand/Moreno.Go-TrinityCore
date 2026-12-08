@@ -137,6 +137,38 @@ func (sv *Server) addCreatureRageLocked(motion *creatureMotion, level uint32, dm
 	return next, true
 }
 
+// addCreatureRageDealtLocked applies the rage-from-damage-dealt RewardRage
+// to a motion while the caller holds motionMu (Unit::DealDamage,
+// Unit.cpp:789-813: RewardRage(rage_damage, weaponSpeedHitFactor, true) for
+// DIRECT_DAMAGE only, attacker POWER_RAGE, weaponSpeedHitFactor =
+// attackTime/1000 * 3.5 main-hand or 1.75 off-hand, doubled on crit); it
+// returns the new rage value and whether it changed (the caller owns the
+// broadcast). No dmg == 0 early return: a fully absorbed hit still grants
+// the factor leg (rage_damage = absorbed), so the caller gates on
+// damage+absorbed > 0 — the DealDamage-reached condition (Unit.cpp:1513).
+func (sv *Server) addCreatureRageDealtLocked(motion *creatureMotion, level uint32, dmg uint32, weaponSpeedHitFactor uint32) (uint32, bool) {
+	if motion == nil || motion.PowerType != powerRage || motion.Health == 0 {
+		return 0, false
+	}
+	pts := rewardRagePoints(level, dmg, weaponSpeedHitFactor, true, 0, false)
+	if pts == 0 {
+		return 0, false
+	}
+	maximum := motion.MaxPowers[powerRage]
+	if maximum == 0 {
+		return 0, false
+	}
+	next := motion.Powers[powerRage] + pts
+	if next < motion.Powers[powerRage] || next > maximum {
+		next = maximum
+	}
+	if next == motion.Powers[powerRage] {
+		return next, false
+	}
+	motion.Powers[powerRage] = next
+	return next, true
+}
+
 // shareDamageEntry is one live SPELL_AURA_SHARE_DAMAGE_PCT effect on a damage
 // victim: the aura's caster receives the copied damage.
 type shareDamageEntry struct {

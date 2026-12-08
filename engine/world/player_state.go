@@ -2597,6 +2597,16 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	state.MinOffhandDamage = 1.0
 	state.MaxOffhandDamage = 2.0
 	state.HasOffhandWeapon = false
+	// Player::CalculateMinMaxDamage (StatSystem.cpp:571-580): a disarmed
+	// off-hand attack returns 0/0 — the 1.0/2.0 defaults above are the
+	// BASE_MINDAMAGE/BASE_MAXDAMAGE main-hand fallback only. The slot arms
+	// below skip disarmed slots without zeroing, so the zeroing lands here;
+	// the feral arm below still supersedes all three rows (C++ checks
+	// feral first).
+	if disarmedOffhand {
+		state.MinOffhandDamage = 0
+		state.MaxOffhandDamage = 0
+	}
 	state.MinOffhandSecondDamage = 0
 	state.MaxOffhandSecondDamage = 0
 	state.OffhandSecondDamageSchool = spellSchoolMaskNormal
@@ -2605,6 +2615,14 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	}
 	state.MinRangedDamage = 1.0
 	state.MaxRangedDamage = 2.0
+	// Player::CalculateMinMaxDamage (StatSystem.cpp:571-580): a disarmed
+	// ranged attack returns 0/0 (see the off-hand arm above); the ammo/RAP
+	// legs below are gated the same way, and the feral arm below still
+	// supersedes all three rows.
+	if disarmedRanged {
+		state.MinRangedDamage = 0
+		state.MaxRangedDamage = 0
+	}
 	if !feralForm {
 		state.RangedAttackTime = 2000
 	}
@@ -3049,16 +3067,22 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 			if speedMod <= 0 {
 				speedMod = 2.0
 			}
-			state.MinRangedDamage += ammoDPS * speedMod
-			state.MaxRangedDamage += ammoDPS * speedMod
+			// The disarm arm (StatSystem.cpp:571-580) returns 0/0 before
+			// the ammo arm, so a disarmed ranged row takes no ammo DPS.
+			if !disarmedRanged {
+				state.MinRangedDamage += ammoDPS * speedMod
+				state.MaxRangedDamage += ammoDPS * speedMod
+			}
 		} else {
 			// Player.cpp:8442-8445: no compatible ammo -> zero DPS.
 			state.AmmoDPS = 0
 		}
 	}
 
-	// Apply Ranged Attack Power bonus to ranged weapon damage (TC StatSystem.cpp:552, 590-591)
-	if state.RangedAttackPower > 0 && state.RangedAttackTime > 0 {
+	// Apply Ranged Attack Power bonus to ranged weapon damage (TC StatSystem.cpp:552, 590-591).
+	// The disarm arm (StatSystem.cpp:571-580) returns 0/0 before the ammo/RAP
+	// arms, so a disarmed ranged row stays 0.
+	if state.RangedAttackPower > 0 && state.RangedAttackTime > 0 && !disarmedRanged {
 		speedMod := float32(state.RangedAttackTime) / 1000.0
 		rapBonus := (float32(state.RangedAttackPower) / 14.0) * speedMod
 		state.MinRangedDamage += rapBonus

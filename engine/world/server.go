@@ -2133,7 +2133,7 @@ func (s *Server) updatePlayerCombat(ctx context.Context) {
 						sess.lastOffhandSwing = now.Add(-(offSpeed - attackDisplayDelay))
 					}
 					sess.lastSwing = now
-					sess.executeMeleeSwing(ctx, target, protocol.BaseAttack)
+					sess.executeMeleeSwing(ctx, target, protocol.BaseAttack, false)
 					// Player.cpp:1163 re-checks isAttackReady(OFF_ATTACK)
 					// after the base arm, so an off-hand delayed above
 					// does not swing on the same tick.
@@ -2148,7 +2148,7 @@ func (s *Server) updatePlayerCombat(ctx context.Context) {
 						sess.lastSwing = now.Add(-(mainSpeed - attackDisplayDelay))
 					}
 					sess.lastOffhandSwing = now
-					sess.executeMeleeSwing(ctx, target, protocol.OffAttack)
+					sess.executeMeleeSwing(ctx, target, protocol.OffAttack, false)
 				}
 			}
 		}

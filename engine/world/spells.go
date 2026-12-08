@@ -22801,7 +22801,7 @@ func (s *session) consumeExtraAttacks(ctx context.Context, targetGUID uint64) {
 			break
 		}
 		savedSwing := s.lastSwing
-		s.executeMeleeSwing(ctx, target, protocol.BaseAttack)
+		s.executeMeleeSwing(ctx, target, protocol.BaseAttack, true)
 		s.lastSwing = savedSwing
 		s.extraAttacks--
 	}
@@ -56917,7 +56917,22 @@ func (s *session) normalizedAPMultiplier(ctx context.Context, attType protocol.W
 	case uint32(itemSubclassWeaponDagger):
 		return 1.7
 	default:
-		return 2.0
+		// Unit::GetAPMultiplier (Unit.cpp:11034-11063): an unlisted
+		// subclass falls through to the weapon Delay / 1000 — the 2.0
+		// above is only the no-weapon BASE_ATTACK_TIME arm. The
+		// player's attack-time fields carry the weapon delay (set from
+		// the template Delay at stat-calc time, no haste mutation).
+		if s == nil || s.player == nil {
+			return 2.0
+		}
+		switch attType {
+		case protocol.OffAttack:
+			return float64(s.player.OffhandAttackTime) / 1000.0
+		case protocol.RangedAttack:
+			return float64(s.player.RangedAttackTime) / 1000.0
+		default:
+			return float64(s.player.AttackTime) / 1000.0
+		}
 	}
 }
 

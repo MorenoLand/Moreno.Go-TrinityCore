@@ -37,17 +37,17 @@ func (s *Server) castStopCreature(m *creatureMotion) {
 // apply: SMSG_ATTACK_STOP to the visible set, without dropping the
 // victim — C++ only clears the MELEE_ATTACKING bit, the victim stays
 // for the clear-side restore. Sent even with no victim:
-// SendMeleeAttackStop defaults its victim to null (Unit.h:827).
+// SendMeleeAttackStop defaults its victim to null (Unit.h:827), so the
+// stop names no victim even when the creature still has a target.
 func (s *Server) sendCreatureMeleeAttackStop(m *creatureMotion) {
 	if s == nil || m == nil {
 		return
 	}
 	s.motionMu.Lock()
-	victim := m.TargetGUID
 	mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
 	x, y, z, phase := m.X, m.Y, m.Z, m.PhaseMask
 	s.motionMu.Unlock()
-	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(guid, victim, false), mapID, instanceID, x, y, z, phase)
+	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(guid, 0, false), mapID, instanceID, x, y, z, phase)
 }
 
 // setControlledCreature mirrors Unit::SetControlled (Unit.cpp:11484-11564)
@@ -413,12 +413,17 @@ func (s *session) setControlledPlayer(apply bool, state uint32) {
 			}
 		case unitStateConfused:
 			if !s.playerUnitStateHas(unitStateStunned) {
-				_ = s.sendAttackStop(s.attackTarget, false)
+				// Unit::SetControlled (Unit.cpp:11508): SendMeleeAttackStop
+				// defaults its victim to null — the stop names no victim
+				// even though the player still has an attack target.
+				_ = s.sendAttackStop(0, false)
 				s.setPlayerControlLeg(true)
 			}
 		case unitStateFleeing:
 			if !s.playerUnitStateHas(unitStateStunned | unitStateConfused) {
-				_ = s.sendAttackStop(s.attackTarget, false)
+				// Unit::SetControlled (Unit.cpp:11517): same null-victim
+				// stop as the confused arm above.
+				_ = s.sendAttackStop(0, false)
 				s.setPlayerControlLeg(true)
 			}
 		}

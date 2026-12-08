@@ -9985,12 +9985,15 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	}
 	var damage uint32
 	if motion.MinDamage > 0 && motion.MaxDamage >= motion.MinDamage {
-		variance := float64(motion.MaxDamage - motion.MinDamage)
-		baseDmg := float64(motion.MinDamage)
-		if variance > 0 {
-			baseDmg += rand.Float64() * variance
+		// Unit::CalculateDamage (Unit.cpp:2383): urand over
+		// [uint32(min), uint32(max)] — discrete uniform, both ends
+		// inclusive, so the integer max is reachable (a continuous
+		// float roll can never land on it).
+		loI, hiI := uint32(motion.MinDamage), uint32(motion.MaxDamage)
+		damage = loI
+		if hiI > loI {
+			damage += uint32(rand.Intn(int(hiI-loI) + 1))
 		}
-		damage = uint32(baseDmg)
 	} else {
 		lvl := float64(motion.Level)
 		if lvl < 1 {
@@ -10008,7 +10011,13 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		if maxDmg < minDmg {
 			maxDmg = minDmg + 1
 		}
-		damage = uint32(minDmg + rand.Float64()*(maxDmg-minDmg))
+		// Unit::CalculateDamage (Unit.cpp:2383): discrete urand over
+		// the truncated range (see the row above).
+		loI, hiI := uint32(minDmg), uint32(maxDmg)
+		damage = loI
+		if hiI > loI {
+			damage += uint32(rand.Intn(int(hiI-loI) + 1))
+		}
 	}
 	// Unit::AttackerStateUpdate with OFF_ATTACK (UnitAI.cpp:78-82) reads
 	// UNIT_FIELD_MIN/MAXOFFHANDDAMAGE, which carry the 50% TOTAL_PCT from
@@ -10052,6 +10061,13 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// split is declared here, ahead of the armor leg that used to
 	// dereference target.Sess unconditionally below.
 	isPlayerVictim := target.Sess != nil && target.Sess.player != nil
+	// Unit::DealDamageMods (Unit.cpp:686-694) + DealMeleeDamage
+	// (Unit.cpp:1471-1478): a victim in flight takes no melee damage —
+	// Mods zeroes it and folds it into absorb, and DealMeleeDamage
+	// returns before the damage legs, the parry haste, the daze and the
+	// shields. Read once here; the parry, absorb, ASU and daze legs below
+	// all gate on it.
+	victimInFlight := isPlayerVictim && target.Sess.inFlight
 	if isPlayerVictim {
 		damage = s.autoBalanceModifyDealDamage(motion, target.Sess, damage)
 	} else {
@@ -10089,9 +10105,9 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			}
 		}
 	}
-	if damage < 1 {
-		damage = 1
-	}
+	// No floor to 1: Unit::CalcArmorReducedDamage can return 0
+	// (Unit.cpp:1627+), and DealMeleeDamage then skips DealDamage
+	// (Unit.cpp:1513-1515) — an armor-zeroed swing deals nothing.
 
 	targetLevel := uint8(1)
 	if isPlayerVictim && target.Sess.player.Level > 0 {
@@ -10355,17 +10371,79 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		}
 	}
 
-	// Handle player parry haste when player parries creature attack
-	if targetState == protocol.VictimStateParry && isPlayerVictim {
-		pMainSpeed := time.Duration(target.Sess.player.AttackTime) * time.Millisecond
-		if pMainSpeed <= 0 {
-			pMainSpeed = 2 * time.Second
-		}
-		elapsed := now.Sub(target.Sess.lastSwing)
-		if elapsed < pMainSpeed {
-			rem := pMainSpeed - elapsed
-			hasted := calcParryHastedRemaining(rem, pMainSpeed)
-			target.Sess.lastSwing = now.Add(-(pMainSpeed - hasted))
+	// Unit::DealMeleeDamage (Unit.cpp:1480-1510): when the victim parries,
+	// its next attack is hastened — the 20%/60% bands come from the
+	// pristine swing, the remaining time from the live aura-scaled timer.
+	// The arm covers any victim type (a creature victim hastens too), and
+	// a dual-wielding victim hastens the off-hand timer instead when its
+	// remaining time is shorter (Unit.cpp:1487-1498). An in-flight victim
+	// takes no parry haste (DealMeleeDamage returns first, Unit.cpp:1471).
+	if targetState == protocol.VictimStateParry && !victimInFlight {
+		if isPlayerVictim && target.Sess != nil {
+			pMainSpeed := time.Duration(target.Sess.player.AttackTime) * time.Millisecond
+			if pMainSpeed <= 0 {
+				pMainSpeed = 2 * time.Second
+			}
+			pSwing := target.Sess.getHastedMeleeSpeed(pMainSpeed, false)
+			elapsed := now.Sub(target.Sess.lastSwing)
+			if elapsed < pSwing {
+				rem := pSwing - elapsed
+				offRem := time.Duration(-1)
+				var vOffSpeed, vOffSwing time.Duration
+				if target.Sess.haveOffhandWeapon() && !target.Sess.lastOffhandSwing.IsZero() {
+					vOffSpeed = time.Duration(target.Sess.player.OffhandAttackTime) * time.Millisecond
+					if vOffSpeed <= 0 {
+						vOffSpeed = 2 * time.Second
+					}
+					vOffSwing = target.Sess.getHastedMeleeSpeed(vOffSpeed, true)
+					if offElapsed := now.Sub(target.Sess.lastOffhandSwing); offElapsed < vOffSwing {
+						offRem = vOffSwing - offElapsed
+					}
+				}
+				if offRem >= 0 && offRem < rem {
+					offHasted := calcParryHastedRemaining(offRem, vOffSpeed)
+					target.Sess.lastOffhandSwing = now.Add(-(vOffSwing - offHasted))
+				} else {
+					hasted := calcParryHastedRemaining(rem, pMainSpeed)
+					target.Sess.lastSwing = now.Add(-(pSwing - hasted))
+				}
+			}
+		} else if !isPlayerVictim {
+			s.motionMu.Lock()
+			if vm := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, target.GUID); vm != nil {
+				if vm.FlagsExtra&creatureFlagExtraNoParryHasten == 0 {
+					cSpeed := time.Duration(vm.AttackTime) * time.Millisecond
+					if cSpeed <= 0 {
+						cSpeed = 2 * time.Second
+					}
+					cSwing := time.Duration(float64(cSpeed) * s.creatureAttackTimeFactor(creatureAuraKeyForMotion(vm)))
+					elapsed := now.Sub(vm.LastAttack)
+					if elapsed < cSwing {
+						rem := cSwing - elapsed
+						// Unit::DealMeleeDamage (Unit.cpp:1487-1496) is
+						// either/or: the OFF_ATTACK timer takes the haste
+						// only when its remaining time is shorter than the
+						// base timer's (haveOffhandWeapon() && offtime <
+						// basetime); otherwise only the base timer is cut.
+						// Creatures carry one attack time, so the off-hand
+						// remaining reads the same hasted swing.
+						offRem := time.Duration(-1)
+						if vm.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 && !vm.LastOffhandAttack.IsZero() {
+							if offElapsed := now.Sub(vm.LastOffhandAttack); offElapsed < cSwing {
+								offRem = cSwing - offElapsed
+							}
+						}
+						if offRem >= 0 && offRem < rem {
+							offHasted := calcParryHastedRemaining(offRem, cSpeed)
+							vm.LastOffhandAttack = now.Add(-(cSwing - offHasted))
+						} else {
+							hasted := calcParryHastedRemaining(rem, cSpeed)
+							vm.LastAttack = now.Add(-(cSwing - hasted))
+						}
+					}
+				}
+			}
+			s.motionMu.Unlock()
 		}
 	}
 
@@ -10433,10 +10511,19 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	if isPlayerVictim {
 		damage = target.Sess.negateGodModeDamage(damage)
 	}
+	// Unit::DealDamageMods (Unit.cpp:686-694): an in-flight victim's
+	// damage is zeroed and folded into absorb (see the victimInFlight
+	// declaration above); DealMeleeDamage then returns before the damage
+	// legs, so no absorbed rage, no daze and no shields below either.
+	if victimInFlight {
+		absorbedDmg += damage
+		damage = 0
+		shieldGateDamage = 0
+	}
 	// Unit::DealDamage (Unit.cpp:815-819): rage from fully absorbed
 	// damage — ahead of the application block the god arm skips (the
 	// god arm itself returns before this leg in C++).
-	if isPlayerVictim && damage == 0 && absorbedDmg > 0 && !target.Sess.godCheatActive() {
+	if isPlayerVictim && damage == 0 && absorbedDmg > 0 && !target.Sess.godCheatActive() && !victimInFlight {
 		target.Sess.grantRageFromDamageTaken(ctx, absorbedDmg)
 		// Unit::DealDamage (Unit.cpp:742-747): absorbed damage still
 		// strips TAKE_DAMAGE-interrupt auras — the removal runs before
@@ -10446,6 +10533,65 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		// damage aborts ABORT_ON_DMG casts (creature attacker !=
 		// player victim).
 		target.Sess.interruptAbsorbedCast()
+	}
+	// Unit::DealDamage (Unit.cpp:789-813): rage from damage dealt — a
+	// POWER_RAGE attacker gains rage_damage (damage + absorbed) with the
+	// weapon-speed factor (attackTime/1000 * 3.5 main-hand, 1.75
+	// off-hand, doubled on crit). Skipped when DealDamage is not reached
+	// (no damage or absorb) and for in-flight victims (Unit.cpp:1471).
+	if !victimInFlight {
+		switch outcome {
+		case protocol.MeleeHitNormal, protocol.MeleeHitCrit, protocol.MeleeHitGlancing, protocol.MeleeHitCrushing, protocol.MeleeHitBlock:
+			if damage+absorbedDmg > 0 {
+				factor := uint32(float64(motion.AttackTime) / 1000.0 * 3.5)
+				if offhand {
+					factor = uint32(float64(motion.AttackTime) / 1000.0 * 1.75)
+				}
+				if outcome == protocol.MeleeHitCrit {
+					factor *= 2
+				}
+				s.motionMu.Lock()
+				next, changed := s.addCreatureRageDealtLocked(motion, motion.Level, damage+absorbedDmg, factor)
+				s.motionMu.Unlock()
+				if changed {
+					s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, map[int]uint32{unitFieldPower1 + powerRage: next})
+				}
+			}
+		}
+	}
+	// Unit::SendAttackStateUpdate (Unit.cpp:5442-5500): the packet precedes
+	// DealMeleeDamage in C++ (Unit.cpp:2164 before 2166), so it is built
+	// and sent here — ahead of the damage blocks below — carrying the
+	// pre-DealDamage damage (shieldGateDamage, post-absorb, pre-god,
+	// pre-split) and overkill against the victim's pre-damage health; the
+	// hooks below may rewrite damage, but the ASU never sees it. Resist
+	// is 0, the creature melee path has no resist model. The victim's own
+	// values update stays at the end of the function, after the health
+	// mutation, so the client still learns the post-damage health.
+	{
+		victimHealth := uint32(0)
+		if isPlayerVictim && target.Sess != nil && target.Sess.player != nil {
+			victimHealth = target.Sess.player.Health
+		} else if !isPlayerVictim {
+			if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
+				victimHealth = vm.Health
+			}
+		}
+		if shieldGateDamage >= victimHealth {
+			overkill = shieldGateDamage - victimHealth
+		}
+		asuPkt := protocol.BuildAttackerStateUpdateFull(motion.GUID, target.GUID, []protocol.AttackerStateUpdateDamage{
+			{SchoolMask: spellSchoolMaskNormal, Damage: shieldGateDamage, Absorb: absorbedDmg},
+		}, overkill, hitInfo, targetState, blocked)
+		if target.Sess != nil {
+			target.Sess.debug("creature melee attack", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "target_guid", target.GUID)
+		}
+		// Unit::SendAttackStateUpdate: SendMessageToSet on the attacker —
+		// the creature's visibility set; the creature has no session leg
+		// (the victim is reached through the set).
+		if s != nil {
+			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACKERSTATEUPDATE), asuPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+		}
 	}
 	if damage > 0 && isPlayerVictim {
 		// Unit::CalcAbsorbResist (Unit.cpp:1977-2060):
@@ -10477,7 +10623,6 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		if duelDefeatOnDamage(target.Sess, target.Sess.controllingPlayerGUID(motion.GUID), damage, victimHealth) {
 			// Duel defeat consumed the hit — loser at 1 HP, duel complete.
 		} else if damage >= victimHealth {
-			overkill = damage - victimHealth
 			target.Sess.player.Health = 0
 			target.IsDead = true
 			target.Sess.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((motion.GUID>>24)&0xFFFFFF), 1)
@@ -10580,7 +10725,6 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 				liveCreatureType = live.CreatureType
 				liveLevel = uint8(live.Level)
 				if damage >= live.Health {
-					overkill = damage - live.Health
 					live.Health = 0
 					live.DynamicFlags |= unitDynFlagLootable
 					live.InCombat = false
@@ -10753,6 +10897,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			outcome == protocol.MeleeHitCrushing || outcome == protocol.MeleeHitGlancing) &&
 		!creatureIsPlayerControlled(motion) &&
 		s.getVehicleKit(target.Map, target.InstanceID, target.GUID) == nil &&
+		!victimInFlight &&
 		victimBehind {
 		victimLvl := float64(targetLevel)
 		if victimLvl < 1 {
@@ -10819,28 +10964,30 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			damageShieldSide{key: creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID}},
 			shieldGateDamage)
 	}
-	// Unit::SendAttackStateUpdate (Unit.cpp:5442-5500): the packet carries the
-	// per-component post-absorb damage plus the absorb array. The damage is
-	// shieldGateDamage — post-absorb, pre-god, pre-split, matching C++
-	// Damages[0].Damage (the ASU precedes DealMeleeDamage in C++; the live
-	// damage was god-negated and split above). Resist is 0, the creature
-	// melee path has no resist model.
-	asuPkt := protocol.BuildAttackerStateUpdateFull(motion.GUID, target.GUID, []protocol.AttackerStateUpdateDamage{
-		{SchoolMask: spellSchoolMaskNormal, Damage: shieldGateDamage, Absorb: absorbedDmg},
-	}, overkill, hitInfo, targetState, blocked)
-	if target.Sess != nil {
-		target.Sess.debug("creature melee attack", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "target_guid", target.GUID)
+	// Unit::DealMeleeDamage (Unit.cpp:1555-1600): the creature victim's
+	// SPELL_AURA_DAMAGE_SHIELD (15) effects strike the attacker after a
+	// damaging melee hit — the same gate as the player-victim arm above
+	// (post-absorb damage; the victim's shields read the victim key, the
+	// attacker carries the motion key).
+	if !isPlayerVictim && shieldGateDamage > 0 {
+		s.applyDamageShieldRetaliation(ctx,
+			damageShieldSide{key: creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}},
+			damageShieldSide{key: creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID}},
+			shieldGateDamage)
 	}
-	// Unit::SendAttackStateUpdate: SendMessageToSet on the attacker —
-	// the creature's visibility set; the creature has no session leg
-	// (the victim is reached through the set).
-	if s != nil {
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACKERSTATEUPDATE), asuPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
-	}
+	// The attack-state-update packet itself is sent ahead of the damage
+	// blocks above (Unit.cpp:2164 before 2166); only the victim's own
+	// values update stays here, after the health mutation, so the client
+	// still learns the post-damage health.
 	if isPlayerVictim {
 		target.Sess.sendPlayerUpdate()
 	}
-	if s != nil && isPlayerVictim {
+	// Unit::DealDamage (Unit.cpp:728-733): the victim's controlled
+	// creatures are signaled OwnerAttackedBy on any non-DoT damage —
+	// DealDamage is reached when the swing carries damage or absorb, but
+	// never for an in-flight victim (DealMeleeDamage returns first,
+	// Unit.cpp:1471-1478).
+	if s != nil && isPlayerVictim && (shieldGateDamage > 0 || absorbedDmg > 0) && !victimInFlight {
 		s.triggerPetDefensive(ctx, target.Map, target.InstanceID, target.GUID, motion.GUID, scripting.CreatureEventOnOwnerAttackedAt)
 	}
 	// An extra swing never re-arms the regular swing interval —
@@ -16861,7 +17008,12 @@ func creatureWeaponDamageRoll(m *creatureMotion, casterLevel uint32, addPctMods 
 	}
 	roll := lo
 	if hi > lo {
-		roll = lo + rand.Float64()*(hi-lo)
+		// Unit::CalculateDamage (Unit.cpp:2383): discrete urand over
+		// the truncated [uint32(min), uint32(max)] range.
+		loI, hiI := uint32(lo), uint32(hi)
+		if hiI > loI {
+			roll = float64(loI + uint32(rand.Intn(int(hiI-loI)+1)))
+		}
 	}
 	if addPctMods {
 		if pct := m.DamageMainhandPct; pct != 0 && pct != 1.0 {
