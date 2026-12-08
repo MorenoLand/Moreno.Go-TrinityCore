@@ -869,6 +869,11 @@ type session struct {
 	lastFoodEmote             time.Time // Player::RegenerateAll food-emote timer (Player.cpp:2086-2111): the 5s visual check, advanced on the 2s regen tick like m_foodEmoteTimerCount += m_regenTimer
 	lastRestBonusUpdate       time.Time
 	innTriggerID              uint32
+	// Player::_restFlagMask (Player.h:2403): one bit per rest source —
+	// tavern, city, faction area — so a source that neither sets nor
+	// clears (hostile non-sanctuary capital, Player.cpp:7251-7256) keeps
+	// its bit instead of the whole flag being recomputed away.
+	restFlagMask              uint32
 	lastCastTime              time.Time
 	lastCombatTime            time.Time
 	contestedPVPEnd           time.Time

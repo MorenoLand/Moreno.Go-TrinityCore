@@ -564,8 +564,21 @@ func (s *session) generatePetName(ctx context.Context, entry uint32) string {
 			idx1 := int((now / 1000) % int64(len(half1)))
 			return half0[idx0] + half1[idx1]
 		}
+	}
+	// sObjectMgr->GeneratePetName returns empty when the entry has no
+	// pet_name_generation rows (Player.cpp:26989 guards on it); the
+	// template-name fallback lives in petTemplateName, not here.
+	return ""
+}
+
+// petTemplateName mirrors the fresh-summon name in Pet::Create
+// (Pet.cpp:1853-1872): a newly created pet takes its creature template
+// name. GeneratePetName never runs on the fresh path
+// (Player.cpp:27004-27041 has no rename arm).
+func (s *session) petTemplateName(ctx context.Context, entry uint32) string {
+	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil && entry != 0 {
 		var cName string
-		if err := wdb.QueryRowContext(ctx, "SELECT name FROM creature_template WHERE entry = ?", entry).Scan(&cName); err == nil && cName != "" {
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT name FROM creature_template WHERE entry = ?", entry).Scan(&cName); err == nil && cName != "" {
 			return cName
 		}
 	}
@@ -886,7 +899,7 @@ func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, model
 	}
 	values[unitFieldPetNumber] = displayNumber
 	values[unitFieldPetNameTimestamp] = uint32(time.Now().Unix())
-	if petType == 1 {
+	if petNextLevelXP != 0 {
 		values[unitFieldPetNextLevelExp] = petNextLevelXP
 	}
 
@@ -1170,6 +1183,11 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 	petNextLevelXP := uint32(0)
 	if petType == 1 && s.server != nil {
 		petNextLevelXP = s.server.xpForLevel(ctx, uint32(level)+1) / 20
+	}
+	// Player::SummonPet (Player.cpp:27037): a fresh summon pet stamps
+	// UNIT_FIELD_PETNEXTLEVELEXP 1000. DB loads leave it unset.
+	if freshSummon && petType != 1 {
+		petNextLevelXP = 1000
 	}
 	if !critter && createdBySpell > 0 && createdBySpell <= int64(^uint32(0)) {
 		spellTarget := protocol.SpellTargetData{}
@@ -2449,6 +2467,28 @@ func (s *session) refreshActivePetOnResummon(ctx context.Context, petID uint32, 
 	s.sendPetSpells(ctx, petID, entry, reactState)
 }
 
+// removeDemonicSacrificeAuras mirrors the Demonic Sacrifice strip in
+// Player::SummonPet (Player.cpp:26970-26981, 27063-27077): every summon
+// removes the owner's SPELL_AURA_OVERRIDE_CLASS_SCRIPTS auras with
+// MiscValue 2228 (RemoveAurasDueToSpell per aura). IDs are collected
+// first — removal mutates the aura list, the same restart-from-begin
+// shape as the C++ loop.
+func (s *session) removeDemonicSacrificeAuras() {
+	if s == nil {
+		return
+	}
+	var ids []uint32
+	for _, aura := range s.loadedAuras() {
+		if aura == nil || aura.Stopped || aura.AuraType != auraOverrideClassScripts || aura.MiscValue != 2228 {
+			continue
+		}
+		ids = append(ids, aura.SpellID)
+	}
+	for _, id := range ids {
+		s.removeAura(id)
+	}
+}
+
 func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uint32, dest sessionDestSnapshot) uint64 {
 	if s.player == nil {
 		return 0
@@ -2462,8 +2502,11 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 	if entry == 0 {
 		var petID, pEntry, modelID, level, petType, reactState, curHealth, curMana int64
 		var petName string
+		// Pet::GetLoadPetInfo (Pet.cpp:101-145), entry-0 arm: the CurrentPet
+		// (slot 0) else the first Unslotted pet (slot 100) — stabled pets
+		// (slots 1..4) are never loaded here.
 		err := cdb.QueryRowContext(ctx,
-			"SELECT id, entry, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1) FROM character_pet WHERE owner = ? ORDER BY slot ASC LIMIT 1",
+			"SELECT id, entry, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1) FROM character_pet WHERE owner = ? AND slot IN (0, 100) ORDER BY slot ASC LIMIT 1",
 			s.playerGUID).Scan(&petID, &pEntry, &modelID, &level, &petName, &curHealth, &curMana, &petType, &reactState)
 		if err != nil {
 			s.debug("no pet found to call", "account", s.accountName)
@@ -2484,14 +2527,34 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 		if maxMana == 0 {
 			maxMana = uint32(curMana)
 		}
+		// Pet::LoadPetFromDB (Pet.cpp:295-320): a SUMMON_PET loaded with
+		// current==false comes with full health and mana
+		// (Guardian::InitStatsForLevel ends SetFullHealth + full mana);
+		// the saved-values arm is for hunter pets and current==true loads
+		// only. A re-summoned ghoul gets a new generated name
+		// (Player.cpp:26986-26991). SummonPet returns nullptr on a DB-load
+		// success (Player.cpp:26994), so no summon log is sent — return 0.
+		if uint8(petType) == petTypeSummon {
+			curHealth = int64(maxHP)
+			curMana = int64(maxMana)
+		}
+		if uint32(pEntry) == 26125 {
+			if newName := s.generatePetName(ctx, uint32(pEntry)); newName != "" {
+				petName = newName
+			}
+		}
+		s.removeDemonicSacrificeAuras()
 		s.spawnPet(ctx, uint32(petID), uint32(pEntry), petName, uint32(level), uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMana, uint8(reactState), dest, false)
-		return s.player.PetGUID
+		return 0
 	}
 
 	var petID, modelID, level, petType, reactState, curHealth, curMana int64
 	var petName string
+	// Pet::GetLoadPetInfo (Pet.cpp:101-145), entry arm: the CurrentPet
+	// (slot 0) else an Unslotted pet (slot 100) — stabled pets
+	// (slots 1..4) are never loaded here; CurrentPet wins on a tie.
 	err := cdb.QueryRowContext(ctx,
-		"SELECT id, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1) FROM character_pet WHERE owner = ? AND entry = ? LIMIT 1",
+		"SELECT id, modelid, level, name, curhealth, curmana, COALESCE(PetType, 0), COALESCE(Reactstate, 1) FROM character_pet WHERE owner = ? AND entry = ? AND slot IN (0, 100) ORDER BY slot ASC LIMIT 1",
 		s.playerGUID, entry).Scan(&petID, &modelID, &level, &petName, &curHealth, &curMana, &petType, &reactState)
 
 	if err == nil && petID > 0 {
@@ -2504,8 +2567,13 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 		}
 
 		maxHP, _, maxMP, _ := s.getPetStats(ctx, entry, uint32(level), uint8(petType), uint32(petID))
-		curHealth = int64(maxHP)
-		curMana = int64(maxMP)
+		// Pet::LoadPetFromDB (Pet.cpp:295-320): only a SUMMON_PET loaded
+		// with current==false comes with full health and mana; a hunter
+		// pet keeps its saved values, clamped at spawn.
+		if uint8(petType) == petTypeSummon {
+			curHealth = int64(maxHP)
+			curMana = int64(maxMP)
+		}
 
 		_, _ = cdb.ExecContext(ctx,
 			"UPDATE character_pet SET slot = 0, level = ?, curhealth = ?, curmana = ?, savetime = ? WHERE id = ? AND owner = ?",
@@ -2517,8 +2585,17 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 		}
 		s.learnPetFamilyPassives(ctx, uint32(petID), entry)
 
+		// A re-summoned ghoul gets a new generated name
+		// (Player.cpp:26986-26991); SummonPet returns nullptr on a DB-load
+		// success (Player.cpp:26994), so no summon log is sent — return 0.
+		if entry == 26125 {
+			if newName := s.generatePetName(ctx, entry); newName != "" {
+				petName = newName
+			}
+		}
+		s.removeDemonicSacrificeAuras()
 		s.spawnPet(ctx, uint32(petID), entry, petName, uint32(level), uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), dest, false)
-		return s.player.PetGUID
+		return 0
 	}
 
 	if s.player.PetGUID != 0 {
@@ -2533,7 +2610,7 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 		return 0
 	}
 
-	petName = s.generatePetName(ctx, entry)
+	petName = s.petTemplateName(ctx, entry)
 	playerLevel := uint32(s.player.Level)
 	if playerLevel == 0 {
 		playerLevel = 1
@@ -2541,10 +2618,20 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 	maxHP, _, maxMP, _ := s.getPetStats(ctx, entry, playerLevel, 0, newPetID)
 
 	var model uint32
+	templateChecked, templateFound := false, false
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		templateChecked = true
 		var mID int64
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT modelid1 FROM creature_template WHERE entry = ?", entry).Scan(&mID)
-		model = uint32(mID)
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT modelid1 FROM creature_template WHERE entry = ?", entry).Scan(&mID); err == nil {
+			templateFound = true
+			model = uint32(mID)
+		}
+	}
+	// Player::SummonPet (Player.cpp:27013-27019): an unknown creature
+	// entry logs and summons nothing — no DB row is minted.
+	if templateChecked && !templateFound {
+		s.debug("summon pet rejected", "account", s.accountName, "entry", entry)
+		return 0
 	}
 
 	now := time.Now().Unix()
@@ -2558,6 +2645,7 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 	}
 	s.learnPetFamilyPassives(ctx, newPetID, entry)
 
+	s.removeDemonicSacrificeAuras()
 	s.spawnPet(ctx, newPetID, entry, petName, playerLevel, model, maxHP, maxHP, maxMP, maxMP, 1, dest, true)
 	return s.player.PetGUID
 }

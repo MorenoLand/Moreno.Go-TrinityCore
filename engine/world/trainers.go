@@ -490,6 +490,49 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 	for i := range s.player.Spells {
 		if s.player.Spells[i].ID == spellID {
 			if !s.player.Spells[i].Disabled {
+				// Player::AddSpell's known-spell arm (Player.cpp:3303-3370):
+				// a re-learned spell whose higher rank is already known is
+				// forced inactive; an active→inactive flip sends
+				// SMSG_SUPERCEDED_SPELL (or SMSG_REMOVED_SPELL when no
+				// higher rank is known) plus the unlearn-spells packet
+				// when needed. A known spell already in the requested
+				// state is a no-op; an inactive→active flip keeps the
+				// stored state (no passive-learn cast hook exists here).
+				effectiveActive := active
+				var nextActive uint32
+				if s.server != nil {
+					if next := s.server.getNextSpellInChain(spellID); next != 0 && s.hasLearnedSpell(next) {
+						stackable := false
+						if s.server.Data != nil {
+							if st, found, err := s.server.Data.SpellStackableWithRanks(spellID); err == nil && found {
+								stackable = st
+							}
+						}
+						if !stackable {
+							effectiveActive = false
+							nextActive = next
+						}
+					}
+				}
+				if s.player.Spells[i].Active == effectiveActive {
+					return
+				}
+				if s.player.Spells[i].Active && !effectiveActive {
+					s.player.Spells[i].Active = false
+					if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+						_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_spell SET active = 0 WHERE guid = ? AND spell = ?", s.playerGUID, spellID)
+					}
+					if nextActive != 0 {
+						_ = s.write(uint16(protocol.OpcodeSMSG_SUPERCEDED_SPELL), buildSupercededSpell(spellID, nextActive), true)
+						if s.unlearnSpellsPacketNeeded(spellID) {
+							_ = s.write(uint16(protocol.OpcodeSMSG_SEND_UNLEARN_SPELLS), s.buildUnlearnSpells(ctx, *s.player), true)
+						}
+					} else {
+						unlearnBuf := protocol.NewBuffer(4)
+						unlearnBuf.WriteU32(spellID)
+						_ = s.write(uint16(protocol.OpcodeSMSG_REMOVED_SPELL), unlearnBuf.Bytes(), true)
+					}
+				}
 				return
 			}
 			s.player.Spells[i].Active = active
@@ -525,18 +568,29 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 			isTalentSpell = true
 		}
 	}
-	if prevSpellID > 0 && !reenabled && !isTalentSpell {
-		prevActive := true
+	// The prev rank's stored active flag is read before the recursive
+	// learn below: Player::AddSpell (Player.cpp:3463) supercedes only an
+	// *active* lower rank, and an unknown prev rank learns active
+	// (Player.cpp:3424-3431), so the default stays true.
+	prevActive := true
+	prevKnown := false
+	if prevSpellID > 0 {
 		for i := range s.player.Spells {
 			if s.player.Spells[i].ID == prevSpellID {
 				prevActive = s.player.Spells[i].Active
+				prevKnown = true
 				break
 			}
 		}
+	}
+	if prevSpellID > 0 && !reenabled && !isTalentSpell {
 		s.learnSpellActiveFromSkill(ctx, prevSpellID, prevActive, fromSkill)
 	}
 
-	if prevSpellID > 0 && !reenabled && active && s.hasLearnedSpell(prevSpellID) {
+	// Player::AddSpell (Player.cpp:3491-3492): the unlearn-spells packet
+	// follows the supercede loop when any superceded spell needs it.
+	needsUnlearnSpells := false
+	if prevSpellID > 0 && !reenabled && active && prevKnown && prevActive && s.hasLearnedSpell(prevSpellID) {
 		if cdb != nil {
 			_, _ = cdb.ExecContext(ctx, "UPDATE character_spell SET active = 0 WHERE guid = ? AND spell = ?", s.playerGUID, prevSpellID)
 		}
@@ -550,6 +604,7 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 			}
 		}
 		_ = s.write(uint16(protocol.OpcodeSMSG_SUPERCEDED_SPELL), buildSupercededSpell(prevSpellID, spellID), true)
+		needsUnlearnSpells = needsUnlearnSpells || s.unlearnSpellsPacketNeeded(prevSpellID)
 	}
 
 	// Player::AddSpell's supercede loop (Player.cpp:3452-3473), lower-rank
@@ -565,6 +620,7 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 				if s.player.Spells[i].ID == nextSpellID && s.player.Spells[i].Active {
 					effectiveActive = false
 					_ = s.write(uint16(protocol.OpcodeSMSG_SUPERCEDED_SPELL), buildSupercededSpell(spellID, nextSpellID), true)
+					needsUnlearnSpells = needsUnlearnSpells || s.unlearnSpellsPacketNeeded(spellID)
 					break
 				}
 			}
@@ -581,6 +637,12 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 	s.learnOwnerPetAuraSources(ctx, spellID)
 	if !reenabled {
 		s.player.Spells = append(s.player.Spells, learnedSpell{ID: spellID, Active: effectiveActive, Disabled: false})
+	}
+
+	// Player::AddSpell (Player.cpp:3491-3492): the unlearn-spells packet
+	// follows the supercede loop, before the LEARNED_SPELL write below.
+	if needsUnlearnSpells {
+		_ = s.write(uint16(protocol.OpcodeSMSG_SEND_UNLEARN_SPELLS), s.buildUnlearnSpells(ctx, *s.player), true)
 	}
 
 	learnedBuf := protocol.NewBuffer(6)

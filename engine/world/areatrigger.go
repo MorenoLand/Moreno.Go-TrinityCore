@@ -121,6 +121,7 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 	var tavernID uint32
 	if err := wdb.QueryRowContext(ctx, "SELECT id FROM areatrigger_tavern WHERE id = ?", triggerID).Scan(&tavernID); err == nil && tavernID != 0 {
 		s.innTriggerID = triggerID
+		s.restFlagMask |= restFlagInTavern
 		s.setRestingFlag(s.player, true)
 		// WorldSession::HandleAreaTriggerOpcode (MiscHandler.cpp:686-695):
 		// inn rest clears the FFA PvP byte flag on FFA realms.

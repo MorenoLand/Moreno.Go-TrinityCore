@@ -4,17 +4,14 @@ import (
 	"context"
 	"math/rand"
 	"time"
-
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 )
 
-func playerRestingInZoneArea(team uint8, zoneFlags, areaFlags uint32, hostile, sanctuary bool) bool {
-	restAreaFlag := wotlk.AreaFlagRestZoneAlliance
-	if team != 0 {
-		restAreaFlag = wotlk.AreaFlagRestZoneHorde
-	}
-	return areaFlags&restAreaFlag != 0 || zoneFlags&wotlk.AreaFlagCapital != 0 && (!hostile || sanctuary)
-}
+const (
+	// RestFlag (Player.h:655-660): IN_TAVERN, IN_CITY, IN_FACTION_AREA.
+	restFlagInTavern      uint32 = 0x1
+	restFlagInCity        uint32 = 0x2
+	restFlagInFactionArea uint32 = 0x4
+)
 
 func (s *session) setRestingFlag(state *playerState, resting bool) {
 	if state == nil {

@@ -3110,6 +3110,19 @@ func (s *session) handleRandomRoll(_ context.Context, payload []byte) bool {
 	if minimum > maximum || maximum > randomRollMax {
 		return true
 	}
+	s.doRandomRoll(minimum, maximum)
+	return true
+}
+
+// doRandomRoll mirrors Player::DoRandomRoll (Player.cpp:27170-27187):
+// an inclusive roll over [minimum, maximum], sent as MSG_RANDOM_ROLL
+// (Min, Max, Result, Roller packed GUID) to the whole group, or to the
+// roller alone when ungrouped. No chat message is involved — the client
+// renders the roll line from the packet. Callers validate the range
+// (HandleRandomRollOpcode, GroupHandler.cpp:527: minimum <= maximum <=
+// 10000); rand.Intn(max-min+1) is inclusive on both ends, and
+// min == max yields min, matching urand.
+func (s *session) doRandomRoll(minimum, maximum uint32) uint32 {
 	rolled := minimum + uint32(rand.Intn(int(maximum-minimum)+1))
 
 	// MSG_RANDOM_ROLL reply: Min u32, Max u32, Result u32, Roller packed guid
@@ -3133,7 +3146,7 @@ func (s *session) handleRandomRoll(_ context.Context, payload []byte) bool {
 		}
 		srv.sessionsMu.RUnlock()
 	}
-	return true
+	return rolled
 }
 
 // handleGroupAssistantLeader processes CMSG_GROUP_ASSISTANT_LEADER (0x28F).

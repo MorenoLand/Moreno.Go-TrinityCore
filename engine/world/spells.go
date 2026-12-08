@@ -59026,6 +59026,37 @@ func judgementSealDamageSpell(data *wotlk.Store, auras []*activeAura) uint32 {
 	return 54158
 }
 
+// sendBroadcastTextEmote mirrors Unit::TextEmote(textId)
+// (Unit.cpp:14098-14101) via Unit::Talk (Unit.cpp:14074-14087): the
+// broadcast_text row goes out as CHAT_MSG_EMOTE (0x0A) to players in
+// text-emote listen range. Same shape as the Lua EmoteText bridge
+// (lua_player.go:1499-1533); the $N target argument C++ passes has no
+// Go model, and a missing row drops silently, matching C++ Talk's
+// log-and-return arm minus the log.
+func (s *session) sendBroadcastTextEmote(ctx context.Context, textID uint32) {
+	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return
+	}
+	var text string
+	var language uint32
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Text, LanguageID FROM broadcast_text WHERE ID = ?", textID).Scan(&text, &language); err != nil || text == "" {
+		return
+	}
+	opcode := uint16(protocol.OpcodeSMSG_MESSAGECHAT)
+	senderName := ""
+	if s.gmMessage {
+		opcode = uint16(protocol.OpcodeSMSG_GM_MESSAGECHAT)
+		senderName = s.player.Name
+	}
+	payload := protocol.BuildChatMessageWithOptions(chatEmote, language, s.player.GUID, 0, text, "", s.gmMessage, senderName, s.chatTag())
+	_ = s.write(opcode, payload, true)
+	listenRange := float64(40)
+	if s.server.Config.ChatListenRangeTextEmote > 0 {
+		listenRange = s.server.Config.ChatListenRangeTextEmote
+	}
+	s.server.broadcastToSetWithin(opcode, payload, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, listenRange, s)
+}
+
 func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, spell wotlk.Spell, eff wotlk.SpellEffect, targetGUID uint64, effIndex int) {
 	if s == nil || s.player == nil || s.server == nil || targetGUID == 0 {
 		return
@@ -59063,6 +59094,20 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		return
 	}
 	switch spellID {
+	case 47770:
+		// spell_item_decahedral_dwarven_dice::HandleScript
+		// (spell_item.cpp:663-670): TextEmote 26147, then
+		// DoRandomRoll(1, 100). The caster-is-player gate is vacuous
+		// (this is the player-session path).
+		s.sendBroadcastTextEmote(ctx, 26147)
+		s.doRandomRoll(1, 100)
+	case 47776:
+		// spell_item_worn_troll_dice::HandleScript
+		// (spell_item.cpp:2326-2327): TextEmote 26152, then
+		// DoRandomRoll(1, 6) twice ("roll twice").
+		s.sendBroadcastTextEmote(ctx, 26152)
+		s.doRandomRoll(1, 6)
+		s.doRandomRoll(1, 6)
 	case 41931:
 		// Mug Transformation (SpellEffects.cpp:3654-3685): hunt the bags for
 		// item 38587; on a hit consume one stack unit and fire triggered

@@ -1734,7 +1734,36 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 	// the ContinentID == 609 arm), not the area's sanctuary byte — the
 	// area value above feeds only the UpdateArea PvP byte.
 	zoneSanctuary := zone.Flags&wotlk.AreaFlagSanctuary != 0 || zone.ContinentID == 609
-	resting := playerRestingInZoneArea(uint8(team), zone.Flags, area.Flags, hostile, zoneSanctuary) || s.inTavernResting()
+	// Player::UpdateZone (Player.cpp:7251-7256) / UpdateArea
+	// (Player.cpp:7187-7191): the rest mask keeps one bit per source.
+	// A hostile non-sanctuary capital neither sets nor clears the city
+	// bit — a Stormwind→Orgrimmar teleport keeps the resting flag — so
+	// the city arm runs only on a full zone update, never on an
+	// area-only (onlyFFA) pass, matching UpdateZone vs UpdateArea.
+	if !onlyFFA {
+		if zone.Flags&wotlk.AreaFlagCapital != 0 {
+			if !hostile || zoneSanctuary {
+				s.restFlagMask |= restFlagInCity
+			}
+		} else {
+			s.restFlagMask &^= restFlagInCity
+		}
+	}
+	restAreaFlag := wotlk.AreaFlagRestZoneAlliance
+	if team != 0 {
+		restAreaFlag = wotlk.AreaFlagRestZoneHorde
+	}
+	if area.Flags&restAreaFlag != 0 {
+		s.restFlagMask |= restFlagInFactionArea
+	} else {
+		s.restFlagMask &^= restFlagInFactionArea
+	}
+	if s.inTavernResting() {
+		s.restFlagMask |= restFlagInTavern
+	} else {
+		s.restFlagMask &^= restFlagInTavern
+	}
+	resting := s.restFlagMask != 0
 	s.setRestingFlag(state, resting)
 	return state.PVPFlags != oldFlags || state.PlayerFlags != oldPlayerFlags
 }
