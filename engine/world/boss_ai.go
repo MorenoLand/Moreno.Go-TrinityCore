@@ -9465,55 +9465,23 @@ func (s *Server) creatureEffectScriptEffect(ctx context.Context, m *creatureMoti
 			s.castCreatureSpellInternal(ctx, m, 55711, m.GUID, true)
 		case 34098:
 			// spell_gen_clear_debuffs (spell_generic.cpp): SPELL_EFFECT_SCRIPT_EFFECT
-			// EFFECT_0 removes the hit unit's owned auras whose spell is neither
+			// EFFECT_0 removes the hit unit's OWNED auras whose spell is neither
 			// positive nor passive (Unit::RemoveOwnedAuras predicate,
-			// SpellInfo::IsPositive / IsPassive). Baltharus' clone cast and Lady
+			// SpellInfo::IsPositive / IsPassive) — auras the hit unit cast,
+			// wherever they are applied, not the auras applied TO the hit
+			// unit. The earlier applied-sweep arms had this inverted: they
+			// stripped incoming debuffs C++ keeps and left owned debuffs on
+			// other targets C++ strips. Baltharus' clone cast and Lady
 			// Deathwhisper's reanimate cast are self-casts; the arm runs per hit
 			// target like C++. Spells with no Go data stay (the dispel.go
 			// convention: an unevaluated predicate removes nothing).
-			if ts := s.findSessionByGUID(guid); ts != nil && ts.player != nil {
-				var ids []uint32
-				ts.castMu.Lock()
-				for id, aura := range ts.activeAuras {
-					if aura == nil || aura.Stopped {
-						continue
-					}
-					ids = append(ids, id)
+			s.removeOwnedAurasByPredicate(guid, func(aura *activeAura) bool {
+				sp, found, err := s.Data.Spell(aura.SpellID)
+				if err != nil || !found || spellIsPositive(sp) || sp.Attributes&spellAttributePassive != 0 {
+					return false
 				}
-				ts.castMu.Unlock()
-				for _, id := range ids {
-					if sp, found, err := s.Data.Spell(id); err != nil || !found || spellIsPositive(sp) || sp.Attributes&spellAttributePassive != 0 {
-						continue
-					}
-					ts.removeAura(id)
-				}
-				continue
-			}
-			if tm := s.findCreatureMotion(m.Map, m.InstanceID, guid); tm != nil {
-				key := creatureAuraKey{Map: m.Map, InstanceID: m.InstanceID, GUID: guid}
-				seen := map[uint32]bool{}
-				var ids []uint32
-				s.auraMu.Lock()
-				for spellID := range s.creatureAuras[key] {
-					if !seen[spellID] {
-						seen[spellID] = true
-						ids = append(ids, spellID)
-					}
-				}
-				for spellID := range s.activeCreatureAuras[key] {
-					if !seen[spellID] {
-						seen[spellID] = true
-						ids = append(ids, spellID)
-					}
-				}
-				s.auraMu.Unlock()
-				for _, id := range ids {
-					if sp, found, err := s.Data.Spell(id); err != nil || !found || spellIsPositive(sp) || sp.Attributes&spellAttributePassive != 0 {
-						continue
-					}
-					s.removeCreatureAura(key, id)
-				}
-			}
+				return true
+			})
 		case 60022:
 			// spell_gal_darah_clear_puncture (boss_gal_darah.cpp): removes Puncture
 			// from the hit unit, heroic (59826) when the target's map is heroic,

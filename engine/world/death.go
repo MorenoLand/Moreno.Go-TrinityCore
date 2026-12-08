@@ -313,6 +313,86 @@ func (s *Server) sweepOwnedAurasOnLeaveWorld(casterGUID uint64) {
 	}
 }
 
+// removeOwnedAurasByPredicate is the generic Unit::RemoveOwnedAuras(check)
+// (Unit.cpp:3845-3856) twin: every aura the owner CAST, on any target,
+// whose record matches pred comes off with AURA_REMOVE_BY_DEFAULT. Go has
+// no m_ownedAuras index, so the sweep matches on aura.CasterGUID ==
+// ownerGUID across both applied stores, the sweepOwnedAurasOnDeath /
+// sweepOwnedAurasOnLeaveWorld pattern. Like C++ it restarts from the
+// beginning after each removal (Unit.cpp:3700 resets the iterator), mirrored
+// with the bounded 50-pass repeat-until-clean loop of
+// sweepOwnedAurasOnLeaveWorld, so a remove leg that applies a matching aura
+// mid-sweep is caught on the next pass. Predicates run outside the map locks
+// on the collected records, the 34098 arms' snapshot-then-evaluate pattern.
+// Callers: spell 34098 ClearAllDebuffs (spell_generic.cpp:4053-4073), whose
+// C++ target is the hit unit's OWNED auras, not the auras applied to it.
+func (s *Server) removeOwnedAurasByPredicate(ownerGUID uint64, pred func(aura *activeAura) bool) {
+	if s == nil || ownerGUID == 0 || pred == nil {
+		return
+	}
+	for pass := 0; pass < 50; pass++ {
+		removedAny := false
+		// Player targets.
+		s.sessionsMu.RLock()
+		var sessions []*session
+		for sess := range s.sessions {
+			sessions = append(sessions, sess)
+		}
+		s.sessionsMu.RUnlock()
+		for _, sess := range sessions {
+			if sess == nil || sess.player == nil {
+				continue
+			}
+			sess.castMu.Lock()
+			var strip []*activeAura
+			if sess.activeAuras != nil {
+				for _, aura := range sess.activeAuras {
+					if aura == nil || aura.Stopped || aura.CasterGUID != ownerGUID {
+						continue
+					}
+					strip = append(strip, aura)
+				}
+			}
+			sess.castMu.Unlock()
+			for _, aura := range strip {
+				if !pred(aura) {
+					continue
+				}
+				removedAny = true
+				sess.removeAura(aura.SpellID)
+			}
+		}
+		// Creature targets.
+		type ownedStrip struct {
+			key  creatureAuraKey
+			aura *activeAura
+		}
+		s.auraMu.Lock()
+		var cstrip []ownedStrip
+		if s.activeCreatureAuras != nil {
+			for key, auras := range s.activeCreatureAuras {
+				for _, aura := range auras {
+					if aura == nil || aura.Stopped || aura.CasterGUID != ownerGUID {
+						continue
+					}
+					cstrip = append(cstrip, ownedStrip{key: key, aura: aura})
+				}
+			}
+		}
+		s.auraMu.Unlock()
+		for _, cs := range cstrip {
+			if !pred(cs.aura) {
+				continue
+			}
+			removedAny = true
+			s.removeCreatureAura(cs.key, cs.aura.SpellID)
+		}
+		if !removedAny {
+			break
+		}
+	}
+}
+
 func (s *session) currentPlayerPhaseMask() uint32 {
 	if s == nil || s.player == nil {
 		return 1

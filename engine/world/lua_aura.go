@@ -918,6 +918,24 @@ func (r *luaAuraRef) luaAuraObject() *scripting.Object {
 			}
 			mode = auraRemoveMode(v)
 		}
+		// AURA_REMOVE_NONE is construction-only (spells.go:39862): C++
+		// UnitAura::Remove funnels through RemoveOwnedAura(Aura*), which
+		// logs and returns on AURA_REMOVE_NONE (Unit.cpp:3722-3726) — the
+		// aura stays. The spellId funnels (RemoveAurasDueToSpell) carry
+		// no such guard, so this guard lives here, on the Aura::Remove
+		// twin only, not in the funnels.
+		if mode == auraRemoveByNone {
+			return nil, nil
+		}
+		// A snapshot/pending ref names an aura that is already removed
+		// (OnRemove hook) or not yet applied (OnCheckAreaTarget): C++
+		// RemoveAura(Aura*) returns on IsRemoved (Unit.cpp:3825), and
+		// the pointer-overload identity guard (Unit.cpp:3806) forbids a
+		// stale ref from killing a fresh re-application of the same
+		// spell. Removing by spellID here would do exactly that.
+		if r.snapshot != nil || r.pending != nil {
+			return nil, nil
+		}
 		if r.player != nil {
 			r.player.removeAuraWithMode(r.spellID, mode)
 			return nil, nil

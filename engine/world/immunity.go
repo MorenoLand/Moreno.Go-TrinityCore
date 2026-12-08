@@ -1794,29 +1794,39 @@ func dispelAurasOnImmunityApply(target *session, spell wotlk.Spell, eff wotlk.Sp
 		return
 	}
 	spellPositive := spellIsPositive(spell)
-	for _, aura := range target.loadedAuras() {
-		if aura == nil || aura.SpellID == spell.ID {
-			continue
+	// Restart-from-begin (Unit.cpp:3832-3844), the
+	// removeShortDurationPositiveAuras 50-pass mirror: a remove leg that
+	// applies a matching aura mid-sweep is caught on the next pass.
+	for pass := 0; pass < 50; pass++ {
+		removedAny := false
+		for _, aura := range target.loadedAuras() {
+			if aura == nil || aura.SpellID == spell.ID {
+				continue
+			}
+			auraSpell, found, err := target.server.Data.Spell(aura.SpellID)
+			if err != nil || !found {
+				continue
+			}
+			remove := false
+			if schoolMask != 0 && auraSpell.SchoolMask&schoolMask != 0 &&
+				spellCanDispelAura(spell, auraSpell) &&
+				spellPositive != aura.Positive &&
+				auraSpell.Attributes&spellAttributePassive == 0 {
+				remove = true
+			}
+			if !remove && mechanicMask != 0 && spellMechanicMask(auraSpell)&mechanicMask != 0 {
+				remove = true
+			}
+			if !remove && dispelImmune != 0 && auraSpell.DispelType == dispelImmune {
+				remove = true
+			}
+			if remove {
+				target.removeAura(aura.SpellID)
+				removedAny = true
+			}
 		}
-		auraSpell, found, err := target.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		remove := false
-		if schoolMask != 0 && auraSpell.SchoolMask&schoolMask != 0 &&
-			spellCanDispelAura(spell, auraSpell) &&
-			spellPositive != aura.Positive &&
-			auraSpell.Attributes&spellAttributePassive == 0 {
-			remove = true
-		}
-		if !remove && mechanicMask != 0 && spellMechanicMask(auraSpell)&mechanicMask != 0 {
-			remove = true
-		}
-		if !remove && dispelImmune != 0 && auraSpell.DispelType == dispelImmune {
-			remove = true
-		}
-		if remove {
-			target.removeAura(aura.SpellID)
+		if !removedAny {
+			break
 		}
 	}
 	for _, auraType := range auraTypes {
@@ -1866,43 +1876,53 @@ func (s *Server) dispelCreatureAurasOnImmunityApply(key creatureAuraKey, spell w
 		return
 	}
 	spellPositive := spellIsPositive(spell)
-	type creatureAuraSnapshot struct {
-		spellID  uint32
-		positive bool
-	}
-	var snapshot []creatureAuraSnapshot
-	s.auraMu.Lock()
-	if s.activeCreatureAuras != nil {
-		for _, aura := range s.activeCreatureAuras[key] {
-			if aura != nil {
-				snapshot = append(snapshot, creatureAuraSnapshot{spellID: aura.SpellID, positive: aura.Positive})
+	// Restart-from-begin (Unit.cpp:3832-3844), the
+	// removeShortDurationPositiveAuras 50-pass mirror: a remove leg that
+	// applies a matching aura mid-sweep is caught on the next pass.
+	for pass := 0; pass < 50; pass++ {
+		removedAny := false
+		type creatureAuraSnapshot struct {
+			spellID  uint32
+			positive bool
+		}
+		var snapshot []creatureAuraSnapshot
+		s.auraMu.Lock()
+		if s.activeCreatureAuras != nil {
+			for _, aura := range s.activeCreatureAuras[key] {
+				if aura != nil {
+					snapshot = append(snapshot, creatureAuraSnapshot{spellID: aura.SpellID, positive: aura.Positive})
+				}
 			}
 		}
-	}
-	s.auraMu.Unlock()
-	for _, snap := range snapshot {
-		if snap.spellID == spell.ID {
-			continue
+		s.auraMu.Unlock()
+		for _, snap := range snapshot {
+			if snap.spellID == spell.ID {
+				continue
+			}
+			auraSpell, found, err := s.Data.Spell(snap.spellID)
+			if err != nil || !found {
+				continue
+			}
+			remove := false
+			if schoolMask != 0 && auraSpell.SchoolMask&schoolMask != 0 &&
+				spellCanDispelAura(spell, auraSpell) &&
+				spellPositive != snap.positive &&
+				auraSpell.Attributes&spellAttributePassive == 0 {
+				remove = true
+			}
+			if !remove && mechanicMask != 0 && spellMechanicMask(auraSpell)&mechanicMask != 0 {
+				remove = true
+			}
+			if !remove && dispelImmune != 0 && auraSpell.DispelType == dispelImmune {
+				remove = true
+			}
+			if remove {
+				s.removeCreatureAura(key, snap.spellID)
+				removedAny = true
+			}
 		}
-		auraSpell, found, err := s.Data.Spell(snap.spellID)
-		if err != nil || !found {
-			continue
-		}
-		remove := false
-		if schoolMask != 0 && auraSpell.SchoolMask&schoolMask != 0 &&
-			spellCanDispelAura(spell, auraSpell) &&
-			spellPositive != snap.positive &&
-			auraSpell.Attributes&spellAttributePassive == 0 {
-			remove = true
-		}
-		if !remove && mechanicMask != 0 && spellMechanicMask(auraSpell)&mechanicMask != 0 {
-			remove = true
-		}
-		if !remove && dispelImmune != 0 && auraSpell.DispelType == dispelImmune {
-			remove = true
-		}
-		if remove {
-			s.removeCreatureAura(key, snap.spellID)
+		if !removedAny {
+			break
 		}
 	}
 	for _, auraType := range auraTypes {

@@ -904,38 +904,48 @@ func (s *session) removeShortDurationPositiveAuras() {
 	if s == nil || s.player == nil {
 		return
 	}
-	var ids []uint32
-	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || !aura.Positive || aura.DurationMs == 0 {
-			continue
-		}
-		remaining := aura.RemainingMs
-		if !aura.DurationUpdatedAt.IsZero() {
-			if elapsed := time.Since(aura.DurationUpdatedAt).Milliseconds(); elapsed > 0 {
-				if uint64(elapsed) < uint64(remaining) {
-					remaining -= uint32(elapsed)
-				} else {
-					remaining = 0
+	// Unit::RemoveAppliedAuras (Unit.cpp:3832-3844) restarts from
+	// m_appliedAuras.begin() after every removal, so a remove leg that
+	// applies a matching aura mid-sweep is caught on the restart. Mirror
+	// it with the bounded 50-pass repeat-until-clean loop of
+	// removeAllPlayerAuras (spells.go).
+	for pass := 0; pass < 50; pass++ {
+		var ids []uint32
+		for _, aura := range s.loadedAuras() {
+			if aura == nil || aura.Stopped || !aura.Positive || aura.DurationMs == 0 {
+				continue
+			}
+			remaining := aura.RemainingMs
+			if !aura.DurationUpdatedAt.IsZero() {
+				if elapsed := time.Since(aura.DurationUpdatedAt).Milliseconds(); elapsed > 0 {
+					if uint64(elapsed) < uint64(remaining) {
+						remaining -= uint32(elapsed)
+					} else {
+						remaining = 0
+					}
 				}
 			}
+			if remaining > 30*1000 {
+				continue
+			}
+			if s.server == nil || s.server.Data == nil {
+				continue
+			}
+			spell, found, _ := s.server.Data.Spell(aura.SpellID)
+			if !found {
+				continue
+			}
+			if spell.Attributes&spellAttr0UnaffectedByInvulnerability != 0 || spellHasAura(spell, spellAuraInvisibility) {
+				continue
+			}
+			ids = append(ids, aura.SpellID)
 		}
-		if remaining > 30*1000 {
-			continue
+		if len(ids) == 0 {
+			break
 		}
-		if s.server == nil || s.server.Data == nil {
-			continue
+		for _, id := range ids {
+			s.removeAura(id)
 		}
-		spell, found, _ := s.server.Data.Spell(aura.SpellID)
-		if !found {
-			continue
-		}
-		if spell.Attributes&spellAttr0UnaffectedByInvulnerability != 0 || spellHasAura(spell, spellAuraInvisibility) {
-			continue
-		}
-		ids = append(ids, aura.SpellID)
-	}
-	for _, id := range ids {
-		s.removeAura(id)
 	}
 }
 
@@ -971,21 +981,29 @@ func (s *session) removeArenaAuras() {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return
 	}
-	var ids []uint32
-	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped {
-			continue
+	// Restart-from-begin (Unit.cpp:3832-3844), the
+	// removeShortDurationPositiveAuras 50-pass mirror above: a remove leg
+	// that applies a matching aura mid-sweep is caught on the next pass.
+	for pass := 0; pass < 50; pass++ {
+		var ids []uint32
+		for _, aura := range s.loadedAuras() {
+			if aura == nil || aura.Stopped {
+				continue
+			}
+			spell, found, err := s.server.Data.Spell(aura.SpellID)
+			if err != nil || !found {
+				continue
+			}
+			if arenaAuraRemoved(spell) {
+				ids = append(ids, aura.SpellID)
+			}
 		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
+		if len(ids) == 0 {
+			break
 		}
-		if arenaAuraRemoved(spell) {
-			ids = append(ids, aura.SpellID)
+		for _, id := range ids {
+			s.removeAura(id)
 		}
-	}
-	for _, id := range ids {
-		s.removeAura(id)
 	}
 }
 
@@ -998,44 +1016,54 @@ func (s *Server) removeCreatureArenaAuras(key creatureAuraKey) {
 	if s == nil || key.GUID == 0 || s.Data == nil {
 		return
 	}
-	var ids []uint32
-	s.auraMu.Lock()
-	if s.activeCreatureAuras != nil {
-		for _, aura := range s.activeCreatureAuras[key] {
-			if aura == nil || aura.Stopped {
-				continue
-			}
-			spell, found, err := s.Data.Spell(aura.SpellID)
-			if err != nil || !found {
-				continue
-			}
-			if arenaAuraRemoved(spell) {
-				ids = append(ids, aura.SpellID)
-			}
-		}
-	}
-	if s.creatureAuras != nil {
-		if present, ok := s.creatureAuras[key]; ok {
-			for id := range present {
-				if _, active := s.activeCreatureAuras[key][id]; active {
+	// Restart-from-begin (Unit.cpp:3832-3844), the
+	// removeShortDurationPositiveAuras 50-pass mirror: a remove leg that
+	// applies a matching aura mid-sweep is caught on the next pass. The
+	// presence-only prune below is idempotent, so re-running it per pass
+	// is harmless.
+	for pass := 0; pass < 50; pass++ {
+		var ids []uint32
+		s.auraMu.Lock()
+		if s.activeCreatureAuras != nil {
+			for _, aura := range s.activeCreatureAuras[key] {
+				if aura == nil || aura.Stopped {
 					continue
 				}
-				spell, found, err := s.Data.Spell(id)
+				spell, found, err := s.Data.Spell(aura.SpellID)
 				if err != nil || !found {
 					continue
 				}
 				if arenaAuraRemoved(spell) {
-					delete(present, id)
+					ids = append(ids, aura.SpellID)
 				}
 			}
-			if len(present) == 0 {
-				delete(s.creatureAuras, key)
+		}
+		if s.creatureAuras != nil {
+			if present, ok := s.creatureAuras[key]; ok {
+				for id := range present {
+					if _, active := s.activeCreatureAuras[key][id]; active {
+						continue
+					}
+					spell, found, err := s.Data.Spell(id)
+					if err != nil || !found {
+						continue
+					}
+					if arenaAuraRemoved(spell) {
+						delete(present, id)
+					}
+				}
+				if len(present) == 0 {
+					delete(s.creatureAuras, key)
+				}
 			}
 		}
-	}
-	s.auraMu.Unlock()
-	for _, id := range ids {
-		s.removeCreatureAura(key, id)
+		s.auraMu.Unlock()
+		if len(ids) == 0 {
+			break
+		}
+		for _, id := range ids {
+			s.removeCreatureAura(key, id)
+		}
 	}
 }
 

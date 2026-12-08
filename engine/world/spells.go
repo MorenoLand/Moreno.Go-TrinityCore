@@ -59822,59 +59822,27 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		}
 	case 34098:
 		// spell_gen_clear_debuffs (spell_generic.cpp:4053-4073): EFFECT_0
-		// removes the hit unit's owned auras whose spell is neither
+		// removes the hit unit's OWNED auras whose spell is neither
 		// positive nor passive (Unit::RemoveOwnedAuras predicate,
-		// SpellInfo::IsPositive / IsPassive). The creature-cast twin
-		// lives in creatureEffectScriptEffect (boss_ai.go); this is
-		// the player-cast leg, per hit target like C++. Spells with
-		// no Go data stay (the dispel.go convention: an unevaluated
-		// predicate removes nothing).
+		// SpellInfo::IsPositive / IsPassive) — auras the hit unit cast,
+		// wherever they are applied, not the auras applied TO the hit
+		// unit. The earlier applied-sweep arms had this inverted: they
+		// stripped incoming debuffs C++ keeps and left owned debuffs on
+		// other targets C++ strips. The creature-cast twin lives in
+		// creatureEffectScriptEffect (boss_ai.go); this is the
+		// player-cast leg, per hit target like C++. Spells with no Go
+		// data stay (the dispel.go convention: an unevaluated predicate
+		// removes nothing).
 		if s.server.Data == nil {
 			return
 		}
-		if ts := s.server.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
-			var ids []uint32
-			ts.castMu.Lock()
-			for id, aura := range ts.activeAuras {
-				if aura == nil || aura.Stopped {
-					continue
-				}
-				ids = append(ids, id)
+		s.server.removeOwnedAurasByPredicate(targetGUID, func(aura *activeAura) bool {
+			sp, found, err := s.server.Data.Spell(aura.SpellID)
+			if err != nil || !found || spellIsPositive(sp) || sp.Attributes&spellAttributePassive != 0 {
+				return false
 			}
-			ts.castMu.Unlock()
-			for _, id := range ids {
-				if sp, found, err := s.server.Data.Spell(id); err != nil || !found || spellIsPositive(sp) || sp.Attributes&spellAttributePassive != 0 {
-					continue
-				}
-				ts.removeAura(id)
-			}
-			return
-		}
-		if tm := s.findCreatureMotion(targetGUID); tm != nil {
-			key := creatureAuraKey{Map: tm.Map, InstanceID: tm.InstanceID, GUID: targetGUID}
-			seen := map[uint32]bool{}
-			var ids []uint32
-			s.server.auraMu.Lock()
-			for spellID := range s.server.creatureAuras[key] {
-				if !seen[spellID] {
-					seen[spellID] = true
-					ids = append(ids, spellID)
-				}
-			}
-			for spellID := range s.server.activeCreatureAuras[key] {
-				if !seen[spellID] {
-					seen[spellID] = true
-					ids = append(ids, spellID)
-				}
-			}
-			s.server.auraMu.Unlock()
-			for _, id := range ids {
-				if sp, found, err := s.server.Data.Spell(id); err != nil || !found || spellIsPositive(sp) || sp.Attributes&spellAttributePassive != 0 {
-					continue
-				}
-				s.server.removeCreatureAura(key, id)
-			}
-		}
+			return true
+		})
 	case 47948:
 		// spell_pri_pain_and_suffering_proc::HandleEffectScriptEffect
 		// (spell_priest.cpp:955-968): the EFFECT_0 SCRIPT_EFFECT
