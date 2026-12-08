@@ -1743,19 +1743,28 @@ func (s *Server) creatureHasAuraType(key creatureAuraKey, auraType uint32) bool 
 // under auraMu, remove outside it — removeCreatureAura locks auraMu
 // itself, like removeCreatureAurasByType.
 func (s *Server) removeCreatureAurasWithMechanic(key creatureAuraKey, mechanicMask uint32) {
+	s.removeCreatureAurasWithMechanicWithMode(key, mechanicMask, auraRemoveByDefault, 0)
+}
+
+// removeCreatureAurasWithMechanicWithMode is
+// removeCreatureAurasWithMechanic with the full C++ signature
+// (Unit.h:1268): removemode is passed through to each removal and
+// except keeps one spell's aura. A 0 mode or except keeps the plain
+// helper's behavior.
+func (s *Server) removeCreatureAurasWithMechanicWithMode(key creatureAuraKey, mechanicMask uint32, mode auraRemoveMode, except uint32) {
 	if s == nil || key.GUID == 0 {
 		return
 	}
 	var ids []uint32
 	s.auraMu.Lock()
 	for _, aura := range s.activeCreatureAuras[key] {
-		if aura != nil && !aura.Stopped && s.serverAuraSpellMechanicMask(aura)&mechanicMask != 0 {
+		if aura != nil && !aura.Stopped && (except == 0 || aura.SpellID != except) && s.serverAuraSpellMechanicMask(aura)&mechanicMask != 0 {
 			ids = append(ids, aura.SpellID)
 		}
 	}
 	s.auraMu.Unlock()
 	for _, id := range ids {
-		s.removeCreatureAura(key, id)
+		s.removeCreatureAuraWithMode(key, id, mode)
 	}
 }
 

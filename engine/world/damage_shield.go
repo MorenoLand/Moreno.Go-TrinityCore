@@ -483,7 +483,7 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 	// split-damage legs (:766-788); the Eluna DamageTaken hook above fires
 	// ahead of it (:697-702).
 	s.stripCreatureRecursiveTakeDamageAuras(motion, spellID)
-	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4175-4180):
+	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4165-4170):
 	// these strikes are direct damage (the DIRECT_DAMAGE aura strip below
 	// cites Unit.cpp:897-898), so both legs run, excepting the strike
 	// spell's own channel.

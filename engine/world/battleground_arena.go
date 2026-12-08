@@ -954,8 +954,12 @@ func (s *session) removeShortDurationPositiveAuras() {
 // SPELL_ATTR4_UNK21 (stances, shadowform, pally/hunter auras) stay, passive
 // auras stay, and negative death-persistent auras stay; everything else
 // goes, and SPELL_ATTR5_REMOVE_ON_ARENA_ENTER auras always go regardless
-// of the other properties.
-func arenaAuraRemoved(spell wotlk.Spell) bool {
+// of the other properties. positive is the per-application flag from
+// AuraApplication::_InitFlags (SpellAuras.cpp:130-165), not the
+// spell-level spellIsPositive: a masked-out negative effect does not
+// make the application negative, and a friendly-cast mixed-effect aura
+// is positive when any masked effect is positive.
+func arenaAuraRemoved(spell wotlk.Spell, positive bool) bool {
 	if spell.AttributesEx5&spellAttr5RemoveOnArenaEnter != 0 {
 		return true
 	}
@@ -965,8 +969,31 @@ func arenaAuraRemoved(spell wotlk.Spell) bool {
 	if spell.Attributes&spellAttributePassive != 0 {
 		return false
 	}
-	if !spellIsPositive(spell) && spell.AttributesEx3&spellAttr3DeathPersistent != 0 {
+	if !positive && spell.AttributesEx3&spellAttr3DeathPersistent != 0 {
 		return false
+	}
+	return true
+}
+
+// auraApplicationPositive mirrors AuraApplication::_InitFlags
+// (SpellAuras.cpp:130-165) for one applied aura: cast by self or an
+// enemy (friendly == false), the application is negative when any
+// masked effect is not positive; cast by a friend, it is positive
+// when any masked effect is positive. Masked-out effects never count
+// either way.
+func auraApplicationPositive(aura *activeAura, spell wotlk.Spell, friendly bool) bool {
+	if friendly {
+		for i := range spell.Effects {
+			if aura.EffectMask&(1<<uint(i)) != 0 && spell.IsPositiveEffect(i) {
+				return true
+			}
+		}
+		return false
+	}
+	for i := range spell.Effects {
+		if aura.EffectMask&(1<<uint(i)) != 0 && !spell.IsPositiveEffect(i) {
+			return false
+		}
 	}
 	return true
 }
@@ -994,7 +1021,20 @@ func (s *session) removeArenaAuras() {
 			if err != nil || !found {
 				continue
 			}
-			if arenaAuraRemoved(spell) {
+			// Per-application positivity (AuraApplication::_InitFlags,
+			// SpellAuras.cpp:130-165): self-cast uses the self/enemy
+			// branch, another player's cast resolves through the
+			// faction/team read, a creature caster through the
+			// faction-reaction read (own pet counts friendly).
+			friendly := false
+			if aura.CasterGUID != 0 && aura.CasterGUID != s.playerGUID {
+				if cs := s.server.findSessionByGUID(aura.CasterGUID); cs != nil {
+					friendly = s.isFriendlyToTarget(aura.CasterGUID, cs)
+				} else {
+					friendly = s.isFriendlyToCreatureTarget(aura.CasterGUID)
+				}
+			}
+			if arenaAuraRemoved(spell, auraApplicationPositive(aura, spell, friendly)) {
 				ids = append(ids, aura.SpellID)
 			}
 		}
@@ -1033,7 +1073,11 @@ func (s *Server) removeCreatureArenaAuras(key creatureAuraKey) {
 				if err != nil || !found {
 					continue
 				}
-				if arenaAuraRemoved(spell) {
+				// Creature auras carry no per-application Positive
+				// (default true at pet load), so the predicate reads
+				// the spell-level positivity here; the player twin
+				// above uses the _InitFlags per-application value.
+				if arenaAuraRemoved(spell, spellIsPositive(spell)) {
 					ids = append(ids, aura.SpellID)
 				}
 			}
@@ -1048,7 +1092,7 @@ func (s *Server) removeCreatureArenaAuras(key creatureAuraKey) {
 					if err != nil || !found {
 						continue
 					}
-					if arenaAuraRemoved(spell) {
+					if arenaAuraRemoved(spell, spellIsPositive(spell)) {
 						delete(present, id)
 					}
 				}

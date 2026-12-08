@@ -433,7 +433,11 @@ func (s *session) removeAurasByShapeShift() {
 		}
 	}
 	for _, id := range ids {
-		s.expirePlayerAura(id)
+		// C++ RemoveAura(iter) defaults to AURA_REMOVE_BY_DEFAULT
+		// (Unit.cpp:4244); the expire mode would wrongly run
+		// expire-only legs (retain-combo-points withdrawal, final
+		// aligned periodic tick) for a stripped snare/root aura.
+		s.removeAura(id)
 	}
 }
 

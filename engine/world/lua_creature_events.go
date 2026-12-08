@@ -606,6 +606,14 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	// aura behind. The player logout path is covered in effect by
 	// clearActiveAuras + sweepOwnedAurasOnLeaveWorld (characters.go).
 	s.removeNotOwnSingleTargetAuras(guid, mapID, instanceID, 0)
+	// Unit::RemoveAreaAurasDueToLeaveWorld (Unit.cpp:4249-4266), via
+	// Unit::RemoveFromWorld (Unit.cpp:9802): a removed creature's
+	// non-single-target owned auras on other units come off too —
+	// its debuffs on players and non-persistent area auras — not
+	// just the single-target ones above. Persistent area auras
+	// self-heal within ~500ms via the dynobj pass, but
+	// non-persistent owned auras have no self-heal.
+	s.sweepOwnedAurasOnLeaveWorld(guid)
 	// Unit::RemoveFromWorld (Unit.cpp:9795): a removed creature's
 	// owned game objects are all deleted (Unit::RemoveAllGameObjects,
 	// Unit.cpp:5287) — slot summons included — instead of lingering
@@ -2255,18 +2263,39 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, fmt.Errorf("GetAttackTime: invalid attack type %d", attackType)
 		}
 	}
-	// RemoveAurasWithMechanic(mask) is Unit::RemoveAurasWithMechanic
-	// (Unit.cpp:4217-4232) for handler creatures: removes every live
-	// aura whose GetAllEffectsMechanicMask intersects the mask, via
-	// the removeCreatureAurasWithMechanic fold. Backs AfterHit ports
-	// such as Mana Burn (8129), which strips FEAR and POLYMORPH
-	// auras from the hit target.
+	// RemoveAurasWithMechanic(mask[, mode[, except]]) is
+	// Unit::RemoveAurasWithMechanic (Unit.cpp:4217-4232) for handler
+	// creatures: removes every live aura whose
+	// GetAllEffectsMechanicMask intersects the mask, via the
+	// removeCreatureAurasWithMechanic fold. The optional mode (0-5,
+	// AURA_REMOVE_BY_*; default BY_DEFAULT) is passed through to
+	// each removal, and the optional except keeps one spell's aura
+	// (Unit.h:1268). Backs AfterHit ports such as Mana Burn (8129),
+	// which strips FEAR and POLYMORPH auras from the hit target.
 	methods["RemoveAurasWithMechanic"] = func(_ context.Context, args []any) ([]any, error) {
 		mask, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.removeCreatureAurasWithMechanic(auraKey(), mask)
+		mode := auraRemoveByDefault
+		var except uint32
+		if len(args) > 1 && args[1] != nil {
+			v, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if v < 0 || v > 5 {
+				return nil, fmt.Errorf("invalid aura remove mode")
+			}
+			mode = auraRemoveMode(v)
+		}
+		if len(args) > 2 && args[2] != nil {
+			except, err = luaUint32Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+		}
+		s.removeCreatureAurasWithMechanicWithMode(auraKey(), mask, mode, except)
 		return nil, nil
 	}
 	// RemoveAurasDueToSpell(spellId[, casterGUID]) is
@@ -2726,10 +2755,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{uint32(remaining)}, nil
 	}
 	// RemoveAllAuras is Unit::RemoveAllAuras for handler creatures: the
-	// full strip via clearCreatureAuras (the evade-leg twin — timers
-	// stopped, both aura maps cleared). Freywinn's tranquility arm.
+	// full strip through the remove funnel (removeAllCreatureAuras),
+	// not the timer-stop-only clearCreatureAuras. Freywinn's
+	// tranquility arm.
 	methods["RemoveAllAuras"] = func(_ context.Context, _ []any) ([]any, error) {
-		s.clearCreatureAuras(auraKey())
+		s.removeAllCreatureAuras(auraKey())
 		return nil, nil
 	}
 	// HasBreakableByDamageCrowdControlAura is Unit::HasBreakableByDamageCrowdControlAura

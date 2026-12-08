@@ -1956,7 +1956,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			return
 		}
 	}
-	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4175-4180):
+	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4165-4170):
 	// melee damage breaks a live channel whose ChannelInterruptFlags carry
 	// TAKE_DAMAGE or DIRECT_DAMAGE; no damaging spell, so except is 0.
 	s.server.breakCreatureChannelOnDamage(motion, 0, true)
@@ -2856,7 +2856,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 			return
 		}
 	}
-	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4175-4180):
+	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4165-4170):
 	// the auto-shot strike breaks a live channel whose ChannelInterruptFlags
 	// carry TAKE_DAMAGE or DIRECT_DAMAGE, excepting the shot's own channel.
 	s.server.breakCreatureChannelOnDamage(motion, spellID, true)

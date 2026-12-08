@@ -4996,6 +4996,15 @@ func (s *session) petTriggerSpellSpecialCase(ctx context.Context, motion *creatu
 			ts.castSpellDirect(ctx, spellLesserInvisibility, targetGUID)
 		} else if tm := s.server.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); tm != nil {
 			s.server.removeCreatureMovementImpairingAuras(tm, true)
+			// Demonic Empowerment (SpellEffects.cpp:905-911) strips
+			// MOD_STALKED + MOD_STUN from any unitTarget, not just
+			// players — the creature leg was missing both. Kept
+			// explicit here (and at boss_ai.go:8216-8217): C++
+			// issues them as separate RemoveAurasByType calls, not
+			// as part of RemoveMovementImpairingAuras (Unit.cpp:4193).
+			key := creatureAuraKeyForMotion(tm)
+			s.server.removeCreatureAurasByType(key, spellAuraModStalked)
+			s.server.removeCreatureAurasByType(key, spellAuraModStun)
 			s.server.castCreatureSpellInternal(ctx, tm, spellLesserInvisibility, tm.GUID, true)
 		}
 		return true

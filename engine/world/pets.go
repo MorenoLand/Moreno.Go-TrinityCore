@@ -1388,6 +1388,14 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 	}
 	s.sendPlayerUpdate()
 	s.loadPetAuras(ctx, petID, petGUID)
+	// Pet.cpp:386: a pet loaded onto an arena map loses the auras
+	// Unit::RemoveArenaAuras would strip (the far-teleport leg at
+	// commands.go:359 covers a live pet entering an arena; this is
+	// the load leg for a pet summoned after the owner is already
+	// on the map).
+	if mapEntry, found, err := s.server.Data.Map(s.player.Map); err == nil && found && mapEntry.IsBattleArena() {
+		s.server.removeCreatureArenaAuras(creatureAuraKey{Map: s.player.Map, InstanceID: s.player.InstanceID, GUID: petGUID})
+	}
 	s.applyOwnerPetAuras(ctx, entry, petGUID)
 	s.castPetPassiveSpells(ctx, petID, petGUID)
 	if !s.updatePetOnLevelUp(ctx) {

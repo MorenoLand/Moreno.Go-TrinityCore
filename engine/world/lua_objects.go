@@ -2194,14 +2194,14 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return uint32(0)
 	})
 	// RemoveAllAuras is Unit::RemoveAllAuras (Unit.cpp:4282) for
-	// session creatures: the full strip via clearCreatureAuras, the
-	// handler twin's funnel, over the motion's aura key.
+	// session creatures: the full strip through the remove funnel
+	// (removeAllCreatureAuras), over the motion's aura key.
 	methods["RemoveAllAuras"] = func(_ context.Context, _ []any) ([]any, error) {
 		motion := s.luaCreatureMotion(state.GUID, state.Entry)
 		if motion == nil {
 			return nil, nil
 		}
-		s.server.clearCreatureAuras(creatureAuraKeyForMotion(motion))
+		s.server.removeAllCreatureAuras(creatureAuraKeyForMotion(motion))
 		return nil, nil
 	}
 	// Kill is Unit::Kill (UnitMethods.h:2899, Unit.cpp:11153) for

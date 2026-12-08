@@ -442,10 +442,11 @@ local MECHANIC_STUN_MASK = 4096 -- 1 << MECHANIC_STUN (12), SharedDefines.h:1355
 -- of the EFFECT_2 amount (roll_chance_i twin: math.random(0, 99)
 -- < amount, the extra_proc idiom) the proc target strips its STUN
 -- auras (RemoveAurasWithMechanic, bridged on the player and
--- creature surfaces; the AURA_REMOVE_BY_ENEMY_SPELL mode has no
--- Lua twin, the Go removal is mode-default). Rank 1 only: 31872
--- has no census row, never guessed. DORMANT until Spell.dbc ships
--- the 31871 proc entry.
+-- creature surfaces; the AURA_REMOVE_BY_ENEMY_SPELL mode is threaded
+-- through the RemoveAurasWithMechanic bridge (mode arg 3). Rank 1
+-- only: 31872 has no census row, never guessed. DORMANT until
+-- Spell.dbc ships the 31871 proc entry.
+local AURA_REMOVE_BY_ENEMY_SPELL = 3 -- SpellAuraDefines.h:66
 local function divinePurposeProc(event, aura, target, actor, procTarget, damage, procEvent, effectIndex)
     if effectIndex ~= 2 then
         return true
@@ -454,7 +455,7 @@ local function divinePurposeProc(event, aura, target, actor, procTarget, damage,
         return true
     end
     if math.random(0, 99) < aura:GetAmount(2) then
-        procTarget:RemoveAurasWithMechanic(MECHANIC_STUN_MASK)
+        procTarget:RemoveAurasWithMechanic(MECHANIC_STUN_MASK, AURA_REMOVE_BY_ENEMY_SPELL)
     end
     return true
 end

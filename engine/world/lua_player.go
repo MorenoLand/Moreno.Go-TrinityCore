@@ -3541,9 +3541,13 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["HasOffhandWeapon"] = func(_ context.Context, args []any) ([]any, error) {
 		return []any{s.haveOffhandWeapon()}, nil
 	}
-	// RemoveAurasWithMechanic(mask) is Unit::RemoveAurasWithMechanic
-	// (Unit.cpp:4217-4232): removes every applied aura whose
-	// GetAllEffectsMechanicMask intersects the mask. Backs AfterHit
+	// RemoveAurasWithMechanic(mask[, mode[, except]]) is
+	// Unit::RemoveAurasWithMechanic (Unit.cpp:4217-4232): removes every
+	// applied aura whose GetAllEffectsMechanicMask intersects the mask.
+	// The optional mode (0-5, AURA_REMOVE_BY_*; default BY_DEFAULT) is
+	// passed through to each removal — Shattering Throw and Divine
+	// Purpose remove with BY_ENEMY_SPELL (3) — and the optional
+	// except keeps one spell's aura (Unit.h:1268). Backs AfterHit
 	// ports such as Mana Burn (8129), which strips FEAR and
 	// POLYMORPH auras from the hit target.
 	methods["RemoveAurasWithMechanic"] = func(_ context.Context, args []any) ([]any, error) {
@@ -3551,7 +3555,25 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		s.removeAurasWithMechanic(mask)
+		mode := auraRemoveByDefault
+		var except uint32
+		if len(args) > 1 && args[1] != nil {
+			v, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if v < 0 || v > 5 {
+				return nil, fmt.Errorf("invalid aura remove mode")
+			}
+			mode = auraRemoveMode(v)
+		}
+		if len(args) > 2 && args[2] != nil {
+			except, err = luaUint32Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+		}
+		s.removeAurasWithMechanicWithMode(mask, mode, except)
 		return nil, nil
 	}
 	// RemoveAurasDueToSpell(spellId[, casterGUID]) is
@@ -4768,19 +4790,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		return nil, nil
 	}
 	// RemoveAllAuras is Unit::RemoveAllAuras (Unit.cpp:4282): every
-	// live player aura removed through the removeAura funnel
-	// (talents and racials are not Go auras, so the Eluna caution
-	// about them does not apply here). DELTA: a single pass — C++
-	// re-sweeps up to 50 times for auras re-applied by their own
-	// remove handlers.
+	// live player aura removed through the removeAura funnel, plus
+	// the owned half via the leave-world sweep (talents and racials
+	// are not Go auras, so the Eluna caution about them does not
+	// apply here). C++ re-sweeps up to 50 times for auras re-applied
+	// by their own remove handlers; removeAllPlayerAuras does the
+	// same.
 	methods["RemoveAllAuras"] = func(_ context.Context, _ []any) ([]any, error) {
-		var ids []uint32
-		for id := range s.activeAuras {
-			ids = append(ids, id)
-		}
-		for _, id := range ids {
-			s.removeAura(id)
-		}
+		s.removeAllPlayerAuras()
 		return nil, nil
 	}
 	// Kill is Unit::Kill (UnitMethods.h:2899, Unit.cpp:11153): the

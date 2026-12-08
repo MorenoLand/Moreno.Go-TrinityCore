@@ -8113,19 +8113,29 @@ func (s *session) removeAurasByType(auraType uint32) {
 // auras are not applied, so they never match. Snapshot under castMu,
 // remove outside it, like removeAurasByType.
 func (s *session) removeAurasWithMechanic(mechanicMask uint32) {
+	s.removeAurasWithMechanicWithMode(mechanicMask, auraRemoveByDefault, 0)
+}
+
+// removeAurasWithMechanicWithMode is removeAurasWithMechanic with the
+// full C++ signature (Unit.h:1268): removemode is passed through to
+// each removal (Shattering Throw, spell_warrior.cpp:913, and Divine
+// Purpose, spell_paladin.cpp:551, both remove with
+// AURA_REMOVE_BY_ENEMY_SPELL) and except keeps one spell's aura.
+// A 0 mode or except keeps the plain helper's behavior.
+func (s *session) removeAurasWithMechanicWithMode(mechanicMask uint32, mode auraRemoveMode, except uint32) {
 	if s == nil || s.player == nil {
 		return
 	}
 	var ids []uint32
 	s.castMu.Lock()
 	for _, aura := range s.activeAuras {
-		if aura != nil && !aura.Stopped && s.auraSpellMechanicMask(aura)&mechanicMask != 0 {
+		if aura != nil && !aura.Stopped && (except == 0 || aura.SpellID != except) && s.auraSpellMechanicMask(aura)&mechanicMask != 0 {
 			ids = append(ids, aura.SpellID)
 		}
 	}
 	s.castMu.Unlock()
 	for _, id := range ids {
-		s.removeAura(id)
+		s.removeAuraWithMode(id, mode)
 	}
 }
 
@@ -26671,7 +26681,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			return damage
 		}
 	}
-	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4175-4180):
+	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4165-4170):
 	// direct spell damage breaks a live channel whose ChannelInterruptFlags
 	// carry TAKE_DAMAGE or DIRECT_DAMAGE, excepting the spell's own channel.
 	s.server.breakCreatureChannelOnDamage(motion, spellID, true)
@@ -33458,10 +33468,11 @@ func (s *session) removeTargetAurasByType(ctx context.Context, targetGUID uint64
 // Demonic Empowerment arm of Spell::EffectTriggerSpell (SpellEffects.cpp:902):
 // auras whose spell-level or any-effect mechanic (GetAllEffectsMechanicMask,
 // SpellInfo.cpp:1893) is root (7) are removed, as are auras whose spell-level
-// mechanic is snare (11). Documented no-bridge: the per-effect snare leg
-// (Unit.cpp:4206-4210), which zeroes the snare effect's amount instead of
-// removing the aura — Go has no per-effect amount-zeroing wire model for
-// arbitrary targets.
+// mechanic is snare (11). The per-effect snare leg (Unit.cpp:4206-4210)
+// zeroes the snare effect's amount instead of removing the aura
+// (zeroTargetSnareAmounts): the amount lives on the live record and
+// player speeds derive from it live, so the slow lifts on the next
+// speed resend.
 func (s *session) removeTargetMovementImpairingAuras(ctx context.Context, targetGUID uint64, withRoot bool) {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return
@@ -33482,6 +33493,7 @@ func (s *session) removeTargetMovementImpairingAuras(ctx context.Context, target
 		return
 	}
 	var toRemove []uint32
+	var toZero []snareEffectZero
 	for _, aura := range auras {
 		if aura == nil || aura.Stopped {
 			continue
@@ -33492,10 +33504,70 @@ func (s *session) removeTargetMovementImpairingAuras(ctx context.Context, target
 		}
 		if (withRoot && spellHasAnyEffectMechanic(spellRow, mechanicRoot)) || spellRow.Mechanic == mechanicSnare {
 			toRemove = append(toRemove, aura.SpellID)
+			continue
+		}
+		// Unit::RemoveMovementImpairingAuras (Unit.cpp:4206-4210):
+		// auras whose spell-level mechanic is not snare but which
+		// carry a snare effect stay — only that effect's amount is
+		// zeroed (AuraEffect::ChangeAmount(0)), so the slow lifts
+		// while the aura's other effects keep running.
+		for i, eff := range spellRow.Effects {
+			if eff.Effect != 0 && eff.Mechanic == mechanicSnare && i < len(aura.Amounts) && aura.EffectMask&(1<<uint(i)) != 0 {
+				toZero = append(toZero, snareEffectZero{spellID: aura.SpellID, effect: i})
+			}
 		}
 	}
 	for _, spellID := range toRemove {
 		s.removeTargetAura(ctx, targetGUID, spellID)
+	}
+	s.zeroTargetSnareAmounts(ctx, targetGUID, toZero)
+}
+
+// snareEffectZero is one per-effect snare amount to zero under
+// Unit::RemoveMovementImpairingAuras (Unit.cpp:4206-4210).
+type snareEffectZero struct {
+	spellID uint32
+	effect  int
+}
+
+// zeroTargetSnareAmounts zeroes the snare-effect amounts collected by
+// removeTargetMovementImpairingAuras on the target's live aura
+// records, then re-derives the target's speed: player speeds are
+// live-derived from aura amounts (adjustMovementSpeed reads
+// maxNegativeAuraModifier, movement_speed.go:343), so the resend
+// pushes the lifted slow to the client; creature speeds go through
+// the refreshCreatureRunSpeed funnel.
+func (s *session) zeroTargetSnareAmounts(ctx context.Context, targetGUID uint64, pairs []snareEffectZero) {
+	if s == nil || s.server == nil || len(pairs) == 0 {
+		return
+	}
+	zero := func(auras map[uint32]*activeAura) {
+		for _, p := range pairs {
+			if aura := auras[p.spellID]; aura != nil && !aura.Stopped && p.effect < len(aura.Amounts) {
+				aura.Amounts[p.effect] = 0
+			}
+		}
+	}
+	if targetGUID == 0 || targetGUID == s.playerGUID {
+		s.castMu.Lock()
+		zero(s.activeAuras)
+		s.castMu.Unlock()
+		s.sendRuntimeMovementUpdates(spellAuraDecreaseSpeed)
+		return
+	}
+	if other := s.server.findSessionByGUID(targetGUID); other != nil && other.player != nil {
+		other.castMu.Lock()
+		zero(other.activeAuras)
+		other.castMu.Unlock()
+		other.sendRuntimeMovementUpdates(spellAuraDecreaseSpeed)
+		return
+	}
+	if target, ok := s.getCombatTarget(ctx, targetGUID); ok {
+		key := creatureAuraKeyForTarget(target)
+		s.server.auraMu.Lock()
+		zero(s.server.activeCreatureAuras[key])
+		s.server.auraMu.Unlock()
+		s.server.refreshCreatureRunSpeed(key, targetGUID)
 	}
 }
 
@@ -38498,6 +38570,36 @@ func twilightBloodboltResist(damage uint32, resistances [7]uint32, casterLevel, 
 	return resisted, damage - resisted
 }
 
+// removeAllCreatureAuras is the creature-target twin of
+// removeAllPlayerAuras (Unit::RemoveAllAuras, Unit.cpp:4282): every
+// live creature aura comes off through the remove funnel with
+// AURA_REMOVE_BY_DEFAULT, re-sweeping up to 50 times for auras
+// re-applied by their own remove handlers. Unlike clearCreatureAuras
+// (timer-stop only, no remove legs), the funnel runs the stat, mount,
+// charm, and linked-remove legs — the evade-leg twin's
+// clearCreatureAuras call was a silent strip.
+func (s *Server) removeAllCreatureAuras(key creatureAuraKey) {
+	if s == nil || key.GUID == 0 {
+		return
+	}
+	for pass := 0; pass < 50; pass++ {
+		s.auraMu.Lock()
+		var ids []uint32
+		for id, aura := range s.activeCreatureAuras[key] {
+			if aura != nil && !aura.Stopped {
+				ids = append(ids, id)
+			}
+		}
+		s.auraMu.Unlock()
+		if len(ids) == 0 {
+			break
+		}
+		for _, id := range ids {
+			s.removeCreatureAuraWithMode(key, id, auraRemoveByDefault)
+		}
+	}
+}
+
 func (s *Server) clearCreatureAuras(key creatureAuraKey) {
 	if s == nil || key.GUID == 0 {
 		return
@@ -40288,19 +40390,6 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 		}
 		for _, id := range vanishPurge {
 			s.removeAuraWithMode(id, auraRemoveByDefault)
-		}
-	}
-	// Aura::HandleAuraSpecificMods warrior remove arm
-	// (SpellAuras.cpp:1592-1611): a Spell Reflection-line aura (warrior
-	// family, SpellFamilyFlags[1] & 0x2) removed by anything other than the
-	// default mode strips the same-line auras from every party member except
-	// the target when the SR caster has the Improved Spell Reflection dummy
-	// aura (warrior family, SpellIconID 1935, effect index 1). The strip
-	// uses the default mode, so this arm cannot recurse.
-	if mode != auraRemoveByDefault && s.player != nil && s.server != nil && s.server.Data != nil {
-		if rspell, found, rerr := s.server.Data.Spell(spellID); rerr == nil && found &&
-			rspell.SpellFamilyName == spellFamilyWarrior && rspell.SpellFamilyFlags[1]&0x2 != 0 {
-			s.improvedSpellReflectionPartyStrip(removedCasterGUID)
 		}
 	}
 	s.removeOwnerPetAurasForSpell(context.Background(), spellID)
@@ -46256,62 +46345,6 @@ func (s *session) applyAuraLinkedRemoveArms(spellID uint32, mode auraRemoveMode)
 	}
 }
 
-// improvedSpellReflectionPartyStrip is the party-strip half of the
-// Spell Reflection remove arm of Aura::HandleAuraSpecificMods
-// (SpellAuras.cpp:1592-1611): when the SR aura's caster (srCasterGUID) has
-// the Improved Spell Reflection dummy aura (warrior family, SpellIconID
-// 1935, effect index 1 — Unit::GetDummyAuraEffect's iconId/effIndex pair,
-// Unit.h:1294), every party member except the aura target loses their
-// Spell Reflection-line auras (warrior family, flags[1] & 0x2) cast by the
-// SR caster. No-op when the caster is offline (the C++ `if (!caster)
-// break` arm); creature casters and offline party members stay documented
-// deltas.
-func (s *session) improvedSpellReflectionPartyStrip(srCasterGUID uint64) {
-	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil || srCasterGUID == 0 || s.groupID == 0 {
-		return
-	}
-	casterSess := s.server.findSessionByGUID(srCasterGUID)
-	if casterSess == nil || casterSess.player == nil {
-		return
-	}
-	improved := false
-	for _, aura := range casterSess.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.EffectMask&(1<<1) == 0 {
-			continue
-		}
-		sp, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found || sp.SpellFamilyName != spellFamilyWarrior || sp.SpellIconID != 1935 {
-			continue
-		}
-		if len(sp.Effects) > 1 && sp.Effects[1].Aura == spellAuraDummy {
-			improved = true
-			break
-		}
-	}
-	if !improved {
-		return
-	}
-	for _, memSess := range s.server.getGroupSessions(s.groupID) {
-		if memSess == nil || memSess == s || memSess.player == nil {
-			continue
-		}
-		var strip []uint32
-		for _, aura := range memSess.loadedAuras() {
-			if aura == nil || aura.Stopped || aura.CasterGUID != srCasterGUID {
-				continue
-			}
-			sp, found, err := s.server.Data.Spell(aura.SpellID)
-			if err != nil || !found || sp.SpellFamilyName != spellFamilyWarrior || sp.SpellFamilyFlags[1]&0x2 == 0 {
-				continue
-			}
-			strip = append(strip, aura.SpellID)
-		}
-		for _, id := range strip {
-			memSess.removeAuraWithMode(id, auraRemoveByDefault)
-		}
-	}
-}
-
 func affectsPlayerVisibility(auraType uint32) bool {
 	switch auraType {
 	case spellAuraStealth, spellAuraInvisibility, spellAuraStealthDetect, spellAuraInvisibilityDetect, spellAuraStealthLevel:
@@ -51045,7 +51078,7 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 		if victimMotion != nil {
 			s.server.removeCreatureAurasWithInterruptFlags(victimMotion, auraInterruptFlagTakeDamage, aura.SpellID)
 			// Unit::RemoveAurasWithInterruptFlags channel leg
-			// (Unit.cpp:4175-4180): a periodic tick breaks a live channel
+			// (Unit.cpp:4165-4170): a periodic tick breaks a live channel
 			// whose ChannelInterruptFlags carry TAKE_DAMAGE, excepting the
 			// ticking spell's own channel; the DIRECT_DAMAGE leg never
 			// runs on periodic damage.

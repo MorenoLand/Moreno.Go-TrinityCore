@@ -8232,11 +8232,17 @@ func (s *Server) creatureTriggerSpellLaunchTarget(ctx context.Context, m *creatu
 // removeCreatureMovementImpairingAuras mirrors the creature-target leg of
 // Unit::RemoveMovementImpairingAuras(withRoot) (Unit.cpp:4193-4213) for the
 // Demonic Empowerment arm above: root-mechanic (spell-level or
-// any-effect) and snare-mechanic (spell-level) auras go, as do stalked-
-// and stun-type auras. The per-effect snare amount-zeroing leg has no
-// model here either — the same documented residual the session helper
-// carries. The aura table is released before removing, so the remove
-// funnel's own locking never nests.
+// any-effect) and snare-mechanic (spell-level) auras go. C++ U3 never
+// touches MOD_STALKED/MOD_STUN — those come from separate
+// RemoveAurasByType calls in SpellEffects.cpp:908-909, which each
+// Demonic Empowerment caller issues explicitly (boss_ai.go:8216-8217,
+// pet_combat.go:4998-5000), so the fold that used to live here
+// over-removed for generic callers such as the Lua
+// RemoveMovementImpairingAuras bridge (e.g. Improved Sprint). The
+// per-effect snare leg (Unit.cpp:4206-4210) zeroes the snare effect's
+// amount in place (the scan holds auraMu, so the write is safe) and
+// the speed is re-derived after. The aura table is released before
+// removing, so the remove funnel's own locking never nests.
 func (s *Server) removeCreatureMovementImpairingAuras(tm *creatureMotion, withRoot bool) {
 	if s == nil || tm == nil || s.Data == nil {
 		return
@@ -8244,12 +8250,9 @@ func (s *Server) removeCreatureMovementImpairingAuras(tm *creatureMotion, withRo
 	key := creatureAuraKeyForMotion(tm)
 	s.auraMu.Lock()
 	var toRemove []uint32
+	zeroed := false
 	for _, aura := range s.activeCreatureAuras[key] {
 		if aura == nil || aura.Stopped {
-			continue
-		}
-		if withRoot && (aura.AuraType == spellAuraModStalked || aura.AuraType == spellAuraModStun) {
-			toRemove = append(toRemove, aura.SpellID)
 			continue
 		}
 		spellRow, found, err := s.Data.Spell(aura.SpellID)
@@ -8258,11 +8261,21 @@ func (s *Server) removeCreatureMovementImpairingAuras(tm *creatureMotion, withRo
 		}
 		if (withRoot && spellHasAnyEffectMechanic(spellRow, mechanicRoot)) || spellRow.Mechanic == mechanicSnare {
 			toRemove = append(toRemove, aura.SpellID)
+			continue
+		}
+		for i, eff := range spellRow.Effects {
+			if eff.Effect != 0 && eff.Mechanic == mechanicSnare && i < len(aura.Amounts) && aura.EffectMask&(1<<uint(i)) != 0 {
+				aura.Amounts[i] = 0
+				zeroed = true
+			}
 		}
 	}
 	s.auraMu.Unlock()
 	for _, spellID := range toRemove {
 		s.removeCreatureAura(key, spellID)
+	}
+	if zeroed {
+		s.refreshCreatureRunSpeed(key, tm.GUID)
 	}
 }
 

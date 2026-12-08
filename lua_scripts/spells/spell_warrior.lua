@@ -341,17 +341,20 @@ local MECHANIC_IMMUNE_SHIELD = 29 -- SharedDefines.h:1386
 -- C++ spell_warr_shattering_throw_SpellScript::HandleScript
 -- (spell_warrior.cpp:905-912): OnEffectHitTarget EFFECT_0 SCRIPT_EFFECT —
 -- PreventHitDefaultEffect, then the hit unit drops all auras with the
--- IMMUNE_SHIELD mechanic. ev5 fires on the player direct-cast path
--- (spells.go:14892). The PreventHitDefaultEffect leg needs no modeling:
--- the session spell object carries no such method (creature-path only,
--- lua_spell.go:633) and the Go SCRIPT_EFFECT default is a no-op. Mask
--- idiom is the spell_generic mana-burn twin (2 ^ mechanic).
+-- IMMUNE_SHIELD mechanic, removed with AURA_REMOVE_BY_ENEMY_SPELL
+-- (spell_warrior.cpp:913, the RemoveAurasWithMechanic removemode).
+-- ev5 fires on the player direct-cast path (spells.go:14892). The
+-- PreventHitDefaultEffect leg needs no modeling: the session spell
+-- object carries no such method (creature-path only, lua_spell.go:633)
+-- and the Go SCRIPT_EFFECT default is a no-op. Mask idiom is the
+-- spell_generic mana-burn twin (2 ^ mechanic).
 -- DORMANT until Spell.dbc ships the records.
+local AURA_REMOVE_BY_ENEMY_SPELL = 3 -- SpellAuraDefines.h:66
 local function shatteringThrowScript(event, spell, hitTarget, effectIndex)
     if effectIndex ~= 0 or hitTarget == nil then
         return
     end
-    hitTarget:RemoveAurasWithMechanic(2 ^ MECHANIC_IMMUNE_SHIELD)
+    hitTarget:RemoveAurasWithMechanic(2 ^ MECHANIC_IMMUNE_SHIELD, AURA_REMOVE_BY_ENEMY_SPELL)
 end
 
 RegisterSpellEvent(SPELL_WARRIOR_SHATTERING_THROW_R1, 5, shatteringThrowScript)

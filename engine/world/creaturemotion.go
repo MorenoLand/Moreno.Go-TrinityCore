@@ -17549,6 +17549,12 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 		// owned game objects are all deleted
 		// (Unit::RemoveAllGameObjects, Unit.cpp:5287).
 		s.removeAllGameObjectsByOwner(motion.GUID)
+		// Unit::RemoveAreaAurasDueToLeaveWorld (Unit.cpp:4249-4266),
+		// via Unit::RemoveFromWorld (Unit.cpp:9802): the grid-unload
+		// twin of the despawn funnel above — a pruned creature's
+		// owned auras on other units come off, not just its
+		// single-target ones.
+		s.sweepOwnedAurasOnLeaveWorld(motion.GUID)
 	}
 }
 
