@@ -5442,6 +5442,9 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 		if err := s.savePlayerSkills(ctx, tx, state); err != nil {
 			return err
 		}
+		if err := s.savePlayerGlyphs(ctx, tx, state); err != nil {
+			return err
+		}
 		if err := s.saveCharacterStats(ctx, tx, state, logout); err != nil {
 			return err
 		}

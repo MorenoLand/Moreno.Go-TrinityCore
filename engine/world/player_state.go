@@ -3804,6 +3804,13 @@ func (s *session) loadPlayerTalents(ctx context.Context, state *playerState) {
 		return
 	}
 	defer rows.Close()
+	type talentRow struct {
+		spell uint32
+		tid   uint32
+		rank  uint8
+	}
+	var seen []talentRow
+	maxRank := make(map[uint32]uint8)
 	for rows.Next() {
 		var spellID int64
 		if err := rows.Scan(&spellID); err == nil && spellID > 0 {
@@ -3819,6 +3826,21 @@ func (s *session) loadPlayerTalents(ctx context.Context, state *playerState) {
 				// must not downgrade the packet.
 				state.Talents[tid] = r
 			}
+			if found {
+				seen = append(seen, talentRow{spell: uint32(spellID), tid: tid, rank: r})
+				if r > maxRank[tid] {
+					maxRank[tid] = r
+				}
+			}
+		}
+	}
+	// Player::AddTalent (Player.cpp:3205-3216) marks every lower rank of a
+	// talent PLAYERSPELL_REMOVED at load and _SaveTalents deletes the row;
+	// Go has no talent state machine, so the stale lower-rank rows are
+	// deleted here instead of accumulating in character_talent.
+	for _, row := range seen {
+		if row.rank < maxRank[row.tid] {
+			_, _ = cdb.ExecContext(ctx, "DELETE FROM character_talent WHERE guid = ? AND spell = ? AND talentGroup = ?", state.GUID, row.spell, state.ActiveTalentGroup)
 		}
 	}
 }

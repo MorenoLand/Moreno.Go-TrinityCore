@@ -57,7 +57,7 @@ func (s *session) loadPlayerPacketsState(ctx context.Context, state *playerState
 	if err != nil {
 		return err
 	}
-	actions, err := s.loadActionButtons(ctx, state.GUID, spells)
+	actions, err := s.loadActionButtons(ctx, state.GUID, spells, state.ActiveTalentGroup)
 	if err != nil {
 		return err
 	}
@@ -398,7 +398,7 @@ func isLanguageSpell(spellID uint32) bool {
 	return false
 }
 
-func (s *session) loadActionButtons(ctx context.Context, guid uint64, spells []learnedSpell) ([144]uint32, error) {
+func (s *session) loadActionButtons(ctx context.Context, guid uint64, spells []learnedSpell, spec uint8) ([144]uint32, error) {
 	var result [144]uint32
 	knownSpells := make(map[uint32]struct{}, len(spells))
 	for _, spell := range spells {
@@ -433,7 +433,11 @@ func (s *session) loadActionButtons(ctx context.Context, guid uint64, spells []l
 			return false
 		}
 	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT button, action, type FROM character_action WHERE guid = ? AND spec = (SELECT activeTalentGroup FROM characters WHERE guid = ?) ORDER BY button", guid, guid)
+	// Player::LoadActions (Player.cpp:26422-26438) binds m_activeSpec, the
+	// in-memory spec already switched; the spec is a parameter, not a
+	// subquery on characters.activeTalentGroup, so a failed UPDATE in
+	// activateSpec cannot load the old spec's buttons.
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT button, action, type FROM character_action WHERE guid = ? AND spec = ? ORDER BY button", guid, spec)
 	if err != nil {
 		if missingTable(err) || isMissingColumn(err) {
 			return result, nil
@@ -462,7 +466,7 @@ func (s *session) loadActionButtons(ctx context.Context, guid uint64, spells []l
 	// ACTIONBUTTON_DELETED and _SaveActions deletes the row at the next
 	// save; Go persists eagerly, so the stale row is deleted here.
 	for _, button := range invalid {
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_action WHERE guid = ? AND button = ? AND spec = (SELECT activeTalentGroup FROM characters WHERE guid = ?)", guid, button, guid)
+		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_action WHERE guid = ? AND button = ? AND spec = ?", guid, button, spec)
 	}
 	return result, nil
 }

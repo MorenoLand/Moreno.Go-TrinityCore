@@ -53548,11 +53548,12 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 	// the 162 effect runs), dismiss the pet without saving it to a slot,
 	// clear reactive timers (Player.cpp:26308, ClearAllReactives), unsummon
 	// all totems, exit the vehicle, drop single-target auras this
-	// player cast on other units, clear the client's action bars
-	// (SendActionButtons(2)), and remove the old spec's glyph auras
-	// (RemoveAurasDueToSpell(gp->SpellID)). RemoveAllControlled has no Go
-	// model (no player charm state) and the shapeshift-boost re-apply is
-	// vacuous (boosts derive from live auras, shapeshift.go).
+	// player cast on other units, and clear the client's action bars
+	// (SendActionButtons(2)). The old spec's glyph auras are removed after
+	// the talent-removal loop below (Player.cpp:26376-26380), not here.
+	// RemoveAllControlled has no Go model (no player charm state) and the
+	// shapeshift-boost re-apply is vacuous (boosts derive from live auras,
+	// shapeshift.go).
 	s.interruptCurrentCast()
 	s.interruptCurrentChannel()
 	s.unsummonPet(ctx, petSaveNotInSlot)
@@ -53563,7 +53564,6 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 	s.exitVehicle(ctx)
 	s.removeForeignSingleCastAuras()
 	s.sendActionButtonsClear()
-	s.removeSpecGlyphAuras(oldSpec)
 
 	// 1. Unlearn talents of current spec
 	rows, err := cdb.QueryContext(ctx, "SELECT spell FROM character_talent WHERE guid = ? AND talentGroup = ?", s.playerGUID, oldSpec)
@@ -53585,6 +53585,11 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 			s.removeSpellCascade(ctx, sp, visited)
 		}
 	}
+
+	// Player::ActivateSpec (Player.cpp:26376-26380): the old spec's
+	// socketed glyphs lose their granted spell auras, after the talent
+	// removal above.
+	s.removeSpecGlyphAuras(oldSpec)
 
 	// 2. Set new active talent group
 	s.player.ActiveTalentGroup = targetSpec
@@ -53617,10 +53622,17 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 	}
 
 	// 5. Load and send action buttons for new spec
-	if actions, err := s.loadActionButtons(ctx, s.playerGUID, s.player.Spells); err == nil {
+	// Player::LoadActions (Player.cpp:26462-26469) clears and sends the
+	// state-1 buttons even on a null result; a load error zeroes the bars
+	// rather than leaving the client on the state-2-cleared bars with
+	// stale old-spec actions in memory.
+	actions, aerr := s.loadActionButtons(ctx, s.playerGUID, s.player.Spells, targetSpec)
+	if aerr != nil {
+		s.player.Actions = [144]uint32{}
+	} else {
 		s.player.Actions = actions
-		s.sendActionButtons()
 	}
+	s.sendActionButtons()
 
 	// New spec glyphs (Player.cpp:26406-26417): the glyph's spell lands on
 	// the player, mirrored by the login-time glyph aura application.
