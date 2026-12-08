@@ -2022,37 +2022,80 @@ func (srv *Server) sweepExpiredMails(ctx context.Context) {
 // sendItemRetrievalMail mirrors Player::SendItemRetrievalMail
 // (Player.cpp:26689): a MAIL_CREATURE sender (34337, The Postmaster) mails a
 // freshly minted item — the Group::CountTheRoll disenchant arm's full-bag
-// fallback (Group.cpp:1664-1669).
+// fallback (Group.cpp:1664-1669). The item create is conditional but the
+// mail is not: Item::CreateItem returns null for count < 1 (Item.cpp:998)
+// and SendMailTo still runs (Player.cpp:26694-26702), so a failed create
+// mails an empty letter. An unknown template ABORTs in C++ (Item.cpp:1019);
+// Go mails the empty letter instead of crashing. Item SaveToDB, the mail
+// row and the mail_items row commit in one transaction (Player.cpp:26693).
 func (s *Server) sendItemRetrievalMail(ctx context.Context, receiverGUID uint64, itemEntry, count uint32) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil ||
-		s.CharactersStore == nil || s.CharactersStore.DB == nil ||
-		itemEntry == 0 || count == 0 {
+		s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return
 	}
-	var exists int
-	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM item_template WHERE entry = ?", itemEntry).Scan(&exists); err != nil {
-		return
+	attachItem := itemEntry != 0 && count != 0
+	var itemGUID int64
+	var itemDuration int64
+	if attachItem {
+		var exists int
+		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM item_template WHERE entry = ?", itemEntry).Scan(&exists); err != nil {
+			attachItem = false
+		}
 	}
-	nextItemGUID := int64(s.generateItemGUID())
-	if nextItemGUID <= 0 {
-		return
+	if attachItem {
+		// Item::CreateItem (Item.cpp:1004-1005) clamps count to the
+		// template's max stack size.
+		var maxStack int64 = 1
+		_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", itemEntry).Scan(&maxStack)
+		if maxStack < 1 {
+			maxStack = 1
+		}
+		if int64(count) > maxStack {
+			count = uint32(maxStack)
+		}
+		itemGUID = int64(s.generateItemGUID())
+		if itemGUID <= 0 {
+			attachItem = false
+		} else {
+			// Item::CreateItem (Item.cpp:996) seeds proto->Duration at once on the
+			// minted item.
+			itemDuration = s.itemTemplateDuration(ctx, itemEntry)
+		}
 	}
 	cdb := s.CharactersStore.DB
-	// Item::CreateItem (Item.cpp:996) seeds proto->Duration at once on the
-	// minted item.
-	if _, err := cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration) VALUES (?, ?, ?, ?, ?)",
-		nextItemGUID, itemEntry, receiverGUID, count, s.itemTemplateDuration(ctx, itemEntry)); err != nil {
+	tx, err := cdb.BeginTx(ctx, nil)
+	if err != nil {
 		return
+	}
+	hasItems := 0
+	if attachItem {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration) VALUES (?, ?, ?, ?, ?)",
+			itemGUID, itemEntry, receiverGUID, count, itemDuration); err != nil {
+			_ = tx.Rollback()
+			return
+		}
+		hasItems = 1
 	}
 	now := time.Now().Unix()
 	nextMailID := s.generateMailID()
 	// MailDraft("Recovered Item", "...") (Player.cpp:26692);
 	// MailSender(MAIL_CREATURE, 34337) (Player.cpp:26691);
 	// MailDraft::SendMailTo (Mail.cpp:187-230): the non-GM 30-day expiry arm.
-	_, _ = cdb.ExecContext(ctx, `INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked)
-		VALUES (?, 3, 41, 0, 34337, ?, 'Recovered Item', 'We recovered a lost item in the twisting nether and noted that it was yours.$B$BPlease find said object enclosed.', 1, ?, ?, 0, 0, 0)`,
-		nextMailID, receiverGUID, now+mailSendExpireDelay(false, 0), now)
-	_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", nextMailID, nextItemGUID, receiverGUID)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked)
+		VALUES (?, 3, 41, 0, 34337, ?, 'Recovered Item', 'We recovered a lost item in the twisting nether and noted that it was yours.$B$BPlease find said object enclosed.', ?, ?, ?, 0, 0, 0)`,
+		nextMailID, receiverGUID, hasItems, now+mailSendExpireDelay(false, 0), now); err != nil {
+		_ = tx.Rollback()
+		return
+	}
+	if attachItem {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", nextMailID, itemGUID, receiverGUID); err != nil {
+			_ = tx.Rollback()
+			return
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return
+	}
 	if sess := s.findSessionByGUID(receiverGUID); sess != nil {
 		sess.sendMailNotify(receiverGUID)
 	}

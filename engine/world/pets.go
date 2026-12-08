@@ -5883,8 +5883,10 @@ func (s *session) sendStabledPets(ctx context.Context, npcGUID uint64) {
 			}
 		}
 		// NPCHandler.cpp:355-365: only StabledPets (slots 1..4) list with
-		// flag 2; slot-100 unslotted rows never appear here.
-		rows, err := cdb.QueryContext(ctx, "SELECT id, entry, level, name FROM character_pet WHERE owner = ? AND slot > 0 AND slot < 100 ORDER BY slot", s.playerGUID)
+		// flag 2; slot-100 unslotted rows never appear here, and slots
+		// 5-99 are dropped by _LoadPetStable (Player.cpp:26758-26805),
+		// which routes only 0 / 1-4 / 100.
+		rows, err := cdb.QueryContext(ctx, "SELECT id, entry, level, name FROM character_pet WHERE owner = ? AND slot > 0 AND slot <= 4 ORDER BY slot", s.playerGUID)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {

@@ -3982,14 +3982,18 @@ func (s *session) getLockedDungeons(guid uint64) map[uint32]uint32 {
 		}
 	}
 
-	// 3. Compute player's average item level
+	// 3. Compute player's average item level. LFGMgr.cpp:1879 calls
+	// Player::GetAverageItemLevel (Player.cpp:26726-26744): slots 0-18
+	// skipping BODY(3)/OFFHAND(16)/RANGED(17)/TABARD(18), the
+	// GetItemLevelIncludingQuality -13 for qualities 0,1,2,3,6,7 floored
+	// at 0 (ItemTemplate.cpp:82-103), divided by the fixed 15 — empty
+	// slots dilute, they do not shrink the divisor.
 	var avgItemLevel float32
 	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		var sumItemLevel int64
-		var countItemLevel int64
+		var sumItemLevel float32
 		var itemGUIDs []uint64
 		rows, err := s.server.CharactersStore.DB.Query(
-			"SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= 0 AND slot <= 18 AND slot NOT IN (6, 14, 17, 18) AND item != 0",
+			"SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= 0 AND slot <= 18 AND slot NOT IN (3, 16, 17, 18) AND item != 0",
 			guid,
 		)
 		if err == nil {
@@ -4004,16 +4008,21 @@ func (s *session) getLockedDungeons(guid uint64) map[uint32]uint32 {
 			for _, itemGUID := range itemGUIDs {
 				var itemEntry uint32
 				if err := s.server.CharactersStore.DB.QueryRow("SELECT itemEntry FROM item_instance WHERE guid = ?", itemGUID).Scan(&itemEntry); err == nil && itemEntry != 0 {
-					var itemLvl int64
-					if err := s.server.WorldStore.DB.QueryRow("SELECT ItemLevel FROM item_template WHERE entry = ?", itemEntry).Scan(&itemLvl); err == nil && itemLvl > 0 {
-						sumItemLevel += itemLvl
+					var itemLvl, itemQuality int64
+					if err := s.server.WorldStore.DB.QueryRow("SELECT ItemLevel, Quality FROM item_template WHERE entry = ?", itemEntry).Scan(&itemLvl, &itemQuality); err == nil && itemLvl > 0 {
+						lvl := float32(itemLvl)
+						switch itemQuality {
+						case 0, 1, 2, 3, 6, 7: // ITEM_QUALITY_POOR/NORMAL/UNCOMMON/RARE/ARTIFACT/HEIRLOOM
+							lvl -= 13
+						}
+						if lvl < 0 {
+							lvl = 0
+						}
+						sumItemLevel += lvl
 					}
 				}
-				countItemLevel++
 			}
-			if countItemLevel > 0 {
-				avgItemLevel = float32(sumItemLevel) / float32(countItemLevel)
-			}
+			avgItemLevel = sumItemLevel / 15
 		}
 	}
 

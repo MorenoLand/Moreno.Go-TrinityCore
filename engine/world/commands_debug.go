@@ -1796,6 +1796,7 @@ func (s *session) handleDebugArena(ctx context.Context) bool {
 // Quest-reset world states (SharedDefines.h:3867-3872).
 const (
 	worldStateWeeklyQuestResetTime  uint32 = 20002
+	worldStateBgDailyResetTime      uint32 = 20003
 	worldStateMonthlyQuestResetTime uint32 = 20007
 	worldStateDailyQuestResetTime   uint32 = 20008
 )

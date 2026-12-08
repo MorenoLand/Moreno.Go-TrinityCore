@@ -17,6 +17,11 @@ func (s *Server) checkQuestResetTimes(ctx context.Context, now time.Time) {
 	if next := int64(s.getWorldState(worldStateDailyQuestResetTime)); next <= now.Unix() {
 		s.resetDailyQuests(ctx, now)
 	}
+	// World::Update (World.cpp:2355-2358) checks the BG reset time on
+	// every update alongside the quest resets.
+	if next := int64(s.getWorldState(worldStateBgDailyResetTime)); next <= now.Unix() {
+		s.resetRandomBG(ctx, now)
+	}
 	if next := int64(s.getWorldState(worldStateWeeklyQuestResetTime)); next <= now.Unix() {
 		s.resetWeeklyQuests(ctx, now)
 	}

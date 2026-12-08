@@ -3095,6 +3095,24 @@ func (s *Server) setRandomBGWinner(sess *session) {
 	_, _ = s.CharactersStore.DB.ExecContext(context.Background(), "INSERT INTO character_battleground_random (guid) VALUES (?)", sess.playerGUID)
 }
 
+// resetRandomBG ports World::ResetRandomBG (World.cpp:3432-3445): the
+// character_battleground_random table is emptied, online players lose
+// their in-memory random-winner flag (Player::SetRandomWinner(false)),
+// and the next reset is stored as WS_BG_DAILY_RESET_TIME — the same
+// daily reset hour as the quest resets (World.cpp:3348-3371).
+func (s *Server) resetRandomBG(ctx context.Context, now time.Time) {
+	if s != nil && s.CharactersStore != nil && s.CharactersStore.DB != nil {
+		_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_battleground_random")
+	}
+	for _, sess := range s.resetQuestSessions() {
+		sess.randomBGWinner = false
+	}
+	if s != nil {
+		next := nextDailyQuestResetTime(now, s.questResetTimeHour())
+		s.setWorldState(ctx, worldStateBgDailyResetTime, uint64(next.Unix()))
+	}
+}
+
 // handleBfEntryInviteResponse processes CMSG_BATTLEFIELD_MGR_ENTRY_INVITE_RESPONSE (0x4DF).
 // Reference: WorldSession::HandleBfEntryInviteResponse (BattlefieldHandler.cpp:143).
 func (s *session) handleBfEntryInviteResponse(ctx context.Context, payload []byte) bool {
