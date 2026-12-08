@@ -3475,6 +3475,45 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{s.hasAuraType(auraType)}, nil
 	}
+	// HasAuraTypeWithCaster(auraType, casterGUID) is
+	// Unit::HasAuraTypeWithCaster (Unit.cpp:4672-4677): whether any live
+	// effect of the type was cast by the given caster. Strict equality,
+	// no empty-caster wildcard — C++ compares caster ==
+	// eff->GetCasterGUID() directly.
+	methods["HasAuraTypeWithCaster"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 2 {
+			return []any{false}, nil
+		}
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		casterGUID, err := luaInt64Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		if casterGUID < 0 {
+			return []any{false}, nil
+		}
+		return []any{s.hasAuraTypeWithCaster(auraType, uint64(casterGUID))}, nil
+	}
+	// HasAuraTypeWithMiscvalue(auraType, miscValue) is
+	// Unit::HasAuraTypeWithMiscvalue (Unit.cpp:4680-4686): whether any
+	// live effect of the type carries the given misc value.
+	methods["HasAuraTypeWithMiscvalue"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 2 {
+			return []any{false}, nil
+		}
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		miscValue, err := luaInt64Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		return []any{s.hasAuraTypeWithMiscValue(auraType, int32(miscValue))}, nil
+	}
 	// GetTotalAuraModifier(auraType) is Unit::GetTotalAuraModifier
 	// (Unit.cpp:4917): the same-effect-gated sum of live amounts of the
 	// given SPELL_AURA_* type, via the session twin. Backs proc arms
@@ -3645,7 +3684,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		ref := &luaAuraRef{server: s.server, spellID: spell, player: s, mapID: state.Map, instanceID: state.InstanceID}
 		return []any{ref.luaAuraObject()}, nil
 	}
-	// GetAuraOfRankedSpell(spellID) is Unit::GetAuraOfRankedSpell
+	// GetAuraOfRankedSpell(spellID[, casterGUID]) is Unit::GetAuraOfRankedSpell
 	// (Unit.cpp:4570-4586): the live aura object of any rank of the
 	// queried spell, or nil when no rank is present. The amount-only
 	// twin is GetAuraEffectOfRankedSpell; this is the object twin,
@@ -3653,9 +3692,12 @@ func (s *session) luaPlayer() *scripting.Object {
 	// the Cut to the Chase (51664) refresh arm
 	// (spell_rogue.cpp:196-233): the C++ lookup is by family flag,
 	// which matches any Slice and Dice rank, so the ranked chain
-	// (spellFirstRank) is the twin — GetAura(5171) alone would
-	// miss rank 2. Auras of one chain never coexist, so scan order
-	// is immaterial (rankedAuraEffectAmount precedent).
+	// is the twin — GetAura(5171) alone would miss rank 2. The walk
+	// is lowest-rank-first (getFirstSpellInChain/getNextSpellInChain,
+	// the rankedAuraEffectAmount pattern): same-chain ranks can
+	// coexist across casters, so map scan order is not the C++ order.
+	// The optional caster GUID is the C++ empty-wildcard gate (0
+	// matches any caster).
 	methods["GetAuraOfRankedSpell"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return []any{nil}, nil
@@ -3664,15 +3706,34 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
+		var casterGUID uint64
+		if len(args) > 1 && args[1] != nil {
+			v, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		if s.server == nil {
 			return []any{nil}, nil
 		}
-		first := s.server.spellFirstRank(spell)
+		bySpell := make(map[uint32]*activeAura, len(s.activeAuras))
 		for _, aura := range s.loadedAuras() {
 			if aura == nil || aura.Stopped {
 				continue
 			}
-			if s.server.spellFirstRank(aura.SpellID) != first {
+			if _, ok := bySpell[aura.SpellID]; !ok {
+				bySpell[aura.SpellID] = aura
+			}
+		}
+		for rank := s.server.getFirstSpellInChain(spell); rank != 0; rank = s.server.getNextSpellInChain(rank) {
+			aura, ok := bySpell[rank]
+			if !ok {
+				continue
+			}
+			if casterGUID != 0 && aura.CasterGUID != casterGUID {
 				continue
 			}
 			ref := &luaAuraRef{server: s.server, spellID: aura.SpellID, player: s, mapID: state.Map, instanceID: state.InstanceID}
@@ -3753,13 +3814,13 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{aura.Amounts[effIndex]}, nil
 	}
-	// HasAuraEffect(spellID[, effIndex]) is Unit::HasAuraEffect
+	// HasAuraEffect(spellID[, effIndex[, casterGUID]]) is Unit::HasAuraEffect
 	// (Unit.cpp:4630-4642): whether the player carries the named aura
 	// with an effect at the given index (default 0) — the
 	// GetAuraEffect nil twin above. The C++ caster-GUID filter
-	// (third arg) is unmodeled; no in-tree Lua caller passes one.
-	// Backs the spell_q12683_take_sputum_sample gate
-	// (spell_quest.cpp:665).
+	// (third arg) is the empty-wildcard gate (Unit.cpp:4636): 0
+	// matches any caster. Backs the spell_q12683_take_sputum_sample
+	// gate (spell_quest.cpp:665).
 	methods["HasAuraEffect"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return []any{false}, nil
@@ -3776,8 +3837,18 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			effIndex = int(v)
 		}
+		var casterGUID uint64
+		if len(args) > 2 && args[2] != nil {
+			v, err := luaInt64Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		aura := s.activeAuras[spell]
-		if aura == nil || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 {
+		if aura == nil || aura.Stopped || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 || (casterGUID != 0 && aura.CasterGUID != casterGUID) {
 			return []any{false}, nil
 		}
 		return []any{true}, nil

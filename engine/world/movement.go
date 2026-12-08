@@ -3213,6 +3213,42 @@ func (s *session) hasAuraType(auraType uint32) bool {
 	return false
 }
 
+// hasAuraTypeWithCaster is Unit::HasAuraTypeWithCaster (Unit.cpp:4672-4677)
+// for players: whether any live effect of the type was cast by the given
+// caster. Strict equality, no empty-caster wildcard — C++ compares
+// caster == eff->GetCasterGUID() directly. Live auras only, like the
+// live fold of hasAuraType (no presence/passive legs: a presence-only
+// record carries no caster to compare).
+func (s *session) hasAuraTypeWithCaster(auraType uint32, casterGUID uint64) bool {
+	if s.player == nil {
+		return false
+	}
+	s.castMu.Lock()
+	defer s.castMu.Unlock()
+	for _, aura := range s.activeAuras {
+		if aura == nil || aura.Stopped || aura.CasterGUID != casterGUID {
+			continue
+		}
+		if s.server != nil && s.server.Data != nil {
+			if spell, found, err := s.server.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) == 0 {
+						continue
+					}
+					if effect.Aura == auraType {
+						return true
+					}
+				}
+				continue
+			}
+		}
+		if aura.AuraType == auraType {
+			return true
+		}
+	}
+	return false
+}
+
 // getTotalAuraModifier calculates the sum of amounts of all active and passive auras of the given type.
 // Mirrors Unit::GetTotalAuraModifier: the applied-aura portion folds through
 // the same-effect-gated total (Unit.cpp:4831); the learned-passive leg below

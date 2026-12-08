@@ -1733,6 +1733,112 @@ func (s *Server) creatureHasAuraType(key creatureAuraKey, auraType uint32) bool 
 			return true
 		}
 	}
+	// Presence-only (Lua-added) auras carry no record, so the live scan
+	// above misses them — the player twin folds s.auras the same way
+	// (movement.go). A presence entry matches when any DBC effect of the
+	// spell carries the type; there is no EffectMask to gate on, the
+	// same approximation the player presence leg makes.
+	if s.Data != nil && s.creatureAuras != nil {
+		for spellID := range s.creatureAuras[key] {
+			if spell, found, err := s.Data.Spell(spellID); err == nil && found {
+				for _, effect := range spell.Effects {
+					if effect.Aura == auraType {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// creatureHasAuraEffectIndex is the creature-side twin of
+// session.hasAuraEffectIndex: Unit::HasAuraEffect (Unit.cpp:4630-4642)
+// with the C++ caster filter defaulted to the empty wildcard — whether
+// the creature carries the named aura with an effect at the given index.
+// Presence-only (Lua-added) auras carry no EffectMask and read false,
+// the same blind spot the Lua HasAuraEffect bridges have.
+func (s *Server) creatureHasAuraEffectIndex(key creatureAuraKey, spellID uint32, effIndex int) bool {
+	if s == nil || key.GUID == 0 || effIndex < 0 || effIndex > 2 {
+		return false
+	}
+	s.auraMu.Lock()
+	defer s.auraMu.Unlock()
+	aura := s.activeCreatureAuras[key][spellID]
+	if aura == nil || aura.Stopped || effIndex >= len(aura.Amounts) {
+		return false
+	}
+	return aura.EffectMask&(1<<uint(effIndex)) != 0
+}
+
+// creatureHasAuraTypeWithCaster is Unit::HasAuraTypeWithCaster
+// (Unit.cpp:4672-4677) for creatures: whether any live effect of the
+// type was cast by the given caster. Strict equality, no empty-caster
+// wildcard — C++ compares caster == eff->GetCasterGUID() directly, so
+// caster 0 matches only an effect whose caster GUID is 0.
+func (s *Server) creatureHasAuraTypeWithCaster(key creatureAuraKey, auraType uint32, casterGUID uint64) bool {
+	if s == nil || key.GUID == 0 {
+		return false
+	}
+	s.auraMu.Lock()
+	defer s.auraMu.Unlock()
+	for _, aura := range s.activeCreatureAuras[key] {
+		if aura == nil || aura.Stopped || aura.CasterGUID != casterGUID {
+			continue
+		}
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) == 0 {
+						continue
+					}
+					if effect.Aura == auraType {
+						return true
+					}
+				}
+				continue
+			}
+		}
+		if aura.AuraType == auraType {
+			return true
+		}
+	}
+	return false
+}
+
+// creatureHasAuraTypeWithMiscValue is Unit::HasAuraTypeWithMiscvalue
+// (Unit.cpp:4680-4686) for creatures: whether any live effect of the
+// type carries the given misc value. Presence, not a sum — C++ never
+// reads the amount here, so a zero-amount effect still matches. The
+// stored MiscValue fallback mirrors creatureHasAuraType's stored
+// AuraType fallback when no DBC row exists.
+func (s *Server) creatureHasAuraTypeWithMiscValue(key creatureAuraKey, auraType uint32, miscValue int32) bool {
+	if s == nil || key.GUID == 0 {
+		return false
+	}
+	s.auraMu.Lock()
+	defer s.auraMu.Unlock()
+	for _, aura := range s.activeCreatureAuras[key] {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) == 0 {
+						continue
+					}
+					if effect.Aura == auraType && effect.MiscValue == miscValue {
+						return true
+					}
+				}
+				continue
+			}
+		}
+		if aura.AuraType == auraType && aura.MiscValue == miscValue {
+			return true
+		}
+	}
 	return false
 }
 

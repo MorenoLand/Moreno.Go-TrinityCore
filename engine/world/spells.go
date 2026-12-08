@@ -10662,9 +10662,12 @@ func (s *Server) serverUnitHasAuraFromCaster(mapID, instanceID uint32, guid uint
 	if s == nil || guid == 0 || spellID == 0 {
 		return false
 	}
+	// C++ HasAura's caster gate is `!casterGUID || aura->GetCasterGUID() ==
+	// casterGUID` (Unit.cpp:4556): an empty caster is a wildcard matching
+	// any caster, so a 0 query is a presence check, not a guaranteed miss.
 	if ts := s.findSessionByGUID(guid); ts != nil && ts.player != nil {
 		for _, aura := range ts.loadedAuras() {
-			if aura != nil && !aura.Stopped && aura.SpellID == spellID && aura.CasterGUID == casterGUID {
+			if aura != nil && !aura.Stopped && aura.SpellID == spellID && (casterGUID == 0 || aura.CasterGUID == casterGUID) {
 				return true
 			}
 		}
@@ -10674,7 +10677,7 @@ func (s *Server) serverUnitHasAuraFromCaster(mapID, instanceID uint32, guid uint
 		key := creatureAuraKeyForMotion(tm)
 		s.auraMu.Lock()
 		defer s.auraMu.Unlock()
-		if aura := s.activeCreatureAuras[key][spellID]; aura != nil && !aura.Stopped && aura.CasterGUID == casterGUID {
+		if aura := s.activeCreatureAuras[key][spellID]; aura != nil && !aura.Stopped && (casterGUID == 0 || aura.CasterGUID == casterGUID) {
 			return true
 		}
 	}

@@ -353,12 +353,15 @@ func (s *session) getDispellableAuraListForPlayer(targetSess *session, dispelMas
 			continue
 		}
 		// Owned-only scan (Unit.cpp:4595, SpellEffects.cpp:5161): a
-		// persistent-area aura applied by another caster's dynamic
-		// object is visible on the target but never owned, so no
-		// dispel or steal effect may list it. The steal pre-cast
+		// persistent-area aura is owned by its dynamic object
+		// (SpellEffects.cpp:1758 passes the DynObj as owner), never by
+		// the unit, so no dispel or steal effect may list it — even one
+		// the target cast on itself. A direct-cast record that adopted
+		// the flag by merging with an area application is excluded too;
+		// the single record cannot carry both owners. The steal pre-cast
 		// (Spell.cpp:5964) scans GetVisibleAuras instead and keeps it;
 		// keepResisted doubles as that pre-cast flag on the steal path.
-		if aura.PersistentAreaAura && aura.CasterGUID != targetSess.playerGUID && (!stealMode || !keepResisted) {
+		if aura.PersistentAreaAura && (!stealMode || !keepResisted) {
 			continue
 		}
 		var sp wotlk.Spell
@@ -500,9 +503,9 @@ func (s *session) getDispellableAuraListForCreature(creatureGUID uint64, dispelM
 		if aura == nil || aura.Stopped {
 			continue
 		}
-		// Owned-only scan, like the player leg above: another caster's
-		// persistent-area aura applications are never dispelled/stolen.
-		if aura.PersistentAreaAura && aura.CasterGUID != creatureGUID && (!stealMode || !keepResisted) {
+		// Owned-only scan, like the player leg above: persistent-area
+		// aura applications are DynObj-owned and never dispelled/stolen.
+		if aura.PersistentAreaAura && (!stealMode || !keepResisted) {
 			continue
 		}
 		var sp wotlk.Spell
@@ -3010,9 +3013,9 @@ func (s *session) handleEffectDispelMechanic(ctx context.Context, targetGUID uin
 			if aura == nil || aura.Stopped {
 				continue
 			}
-			// Owned-only scan (SpellEffects.cpp:4739): another caster's
-			// persistent-area aura applications are never dispelled.
-			if aura.PersistentAreaAura && aura.CasterGUID != targetSess.playerGUID {
+			// Owned-only scan (SpellEffects.cpp:4739): persistent-area
+			// aura applications are DynObj-owned and never dispelled.
+			if aura.PersistentAreaAura {
 				continue
 			}
 			// C++ matches the aura spell's full mechanic mask, not just the
@@ -3089,7 +3092,7 @@ func (s *session) handleEffectDispelMechanic(ctx context.Context, targetGUID uin
 				continue
 			}
 			// Owned-only scan (SpellEffects.cpp:4739), like the player leg.
-			if aura.PersistentAreaAura && aura.CasterGUID != targetGUID {
+			if aura.PersistentAreaAura {
 				continue
 			}
 			if (s.auraSpellMechanicMask(aura)&(uint32(1)<<mechanic)) != 0 || (mechanic == 5 && aura.AuraType == 7) || (mechanic == 12 && aura.AuraType == 12) {

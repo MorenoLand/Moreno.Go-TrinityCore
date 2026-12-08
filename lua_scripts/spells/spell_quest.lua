@@ -2342,9 +2342,9 @@ RegisterSpellEvent(HUNT.SPELL_MIXING_BLOOD, 4, mixingBloodHit)
 --   gate adds the pending +1 — pre+1 >= 5 is exactly post >= 5, since
 --   the merge adds exactly one stack per hit, capped at the max.
 --   Read via hitTarget:GetAura(50894):GetStackAmount() (live dose
---   count, lua_aura.go:374; slad_ran precedent) — NOT
---   creature:GetStackAmount(id), which returns the DBC max
---   (dispel.go:1243).
+--   count, lua_aura.go:374; slad_ran precedent). The creature
+--   :GetStackAmount bridge reads the live count too since strip 211
+--   (it used to return the DBC max).
 
 local function zuldrakRatHit(event, spell, hitTarget, effectIndex)
     if effectIndex ~= 1 then

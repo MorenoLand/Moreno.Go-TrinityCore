@@ -2212,6 +2212,46 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{s.creatureHasAuraType(auraKey(), auraType)}, nil
 	}
+	// HasAuraTypeWithCaster(auraType, casterGUID) is
+	// Unit::HasAuraTypeWithCaster (Unit.cpp:4672-4677) for handler
+	// creatures: whether any live effect of the type was cast by the
+	// given caster. Strict equality, no empty-caster wildcard — C++
+	// compares caster == eff->GetCasterGUID() directly.
+	methods["HasAuraTypeWithCaster"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 2 {
+			return []any{false}, nil
+		}
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		casterGUID, err := luaInt64Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		if casterGUID < 0 {
+			return []any{false}, nil
+		}
+		return []any{s.creatureHasAuraTypeWithCaster(auraKey(), auraType, uint64(casterGUID))}, nil
+	}
+	// HasAuraTypeWithMiscvalue(auraType, miscValue) is
+	// Unit::HasAuraTypeWithMiscvalue (Unit.cpp:4680-4686) for handler
+	// creatures: whether any live effect of the type carries the given
+	// misc value. Presence, not a sum — C++ never reads the amount.
+	methods["HasAuraTypeWithMiscvalue"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 2 {
+			return []any{false}, nil
+		}
+		auraType, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		miscValue, err := luaInt64Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		return []any{s.creatureHasAuraTypeWithMiscValue(auraKey(), auraType, int32(miscValue))}, nil
+	}
 	// GetTotalAuraModifier(auraType) is Unit::GetTotalAuraModifier
 	// (Unit.cpp:4917) for handler creatures: the same-effect-gated sum
 	// of live amounts of the given SPELL_AURA_* type, via
@@ -2420,12 +2460,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{aura.Amounts[effIndex]}, nil
 	}
-	// HasAuraEffect(spellID[, effIndex]) is Unit::HasAuraEffect
+	// HasAuraEffect(spellID[, effIndex[, casterGUID]]) is Unit::HasAuraEffect
 	// (Unit.cpp:4630-4642) for handler creatures: whether the creature
 	// carries the named aura with an effect at the given index
 	// (default 0) — the GetAuraEffect nil twin above. The C++
-	// caster-GUID filter (third arg) is unmodeled; no in-tree Lua
-	// caller passes one.
+	// caster-GUID filter (third arg) is the empty-wildcard gate
+	// (Unit.cpp:4636): 0 matches any caster.
 	methods["HasAuraEffect"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return []any{false}, nil
@@ -2442,11 +2482,21 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			}
 			effIndex = int(v)
 		}
+		var casterGUID uint64
+		if len(args) > 2 && args[2] != nil {
+			v, err := luaInt64Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		key := auraKey()
 		s.auraMu.Lock()
 		aura := s.activeCreatureAuras[key][spell]
 		s.auraMu.Unlock()
-		if aura == nil || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 {
+		if aura == nil || aura.Stopped || effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 || (casterGUID != 0 && aura.CasterGUID != casterGUID) {
 			return []any{false}, nil
 		}
 		return []any{true}, nil
@@ -2512,16 +2562,19 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{nil}, nil
 	}
-	// GetAuraOfRankedSpell(spellID) is Unit::GetAuraOfRankedSpell
+	// GetAuraOfRankedSpell(spellID[, casterGUID]) is Unit::GetAuraOfRankedSpell
 	// (Unit.cpp:4570-4586) for handler creatures: the live aura object
 	// of any rank of the queried spell, or nil when no rank is present.
 	// The player-surface twin (lua_player.go) backs the Cut to the
 	// Chase refresh arm; the creature side was the gap — the Drain
 	// Soul CheckProc gate (spell_warlock.cpp:517-529, ranked lookup)
 	// and the Haunt AfterHit arm (GetHitAura, any rank) both need it
-	// when the victim is a creature. Auras of one chain never
-	// coexist, so scan order is immaterial (rankedAuraEffectAmount
-	// precedent); the snapshot copy is taken under auraMu.
+	// when the victim is a creature. The walk is lowest-rank-first
+	// (getFirstSpellInChain/getNextSpellInChain, the
+	// rankedAuraEffectAmount pattern): same-chain ranks can coexist
+	// across casters, so map scan order is not the C++ order. The
+	// optional caster GUID is the C++ empty-wildcard gate (0 matches
+	// any caster); the snapshot copy is taken under auraMu.
 	methods["GetAuraOfRankedSpell"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return []any{nil}, nil
@@ -2530,19 +2583,34 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
+		var casterGUID uint64
+		if len(args) > 1 && args[1] != nil {
+			v, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
 		key := auraKey()
 		s.auraMu.Lock()
-		auras := make([]*activeAura, 0, len(s.activeCreatureAuras[key]))
+		bySpell := make(map[uint32]*activeAura, len(s.activeCreatureAuras[key]))
 		for _, aura := range s.activeCreatureAuras[key] {
-			auras = append(auras, aura)
-		}
-		s.auraMu.Unlock()
-		first := s.spellFirstRank(spell)
-		for _, aura := range auras {
 			if aura == nil || aura.Stopped {
 				continue
 			}
-			if s.spellFirstRank(aura.SpellID) != first {
+			if _, ok := bySpell[aura.SpellID]; !ok {
+				bySpell[aura.SpellID] = aura
+			}
+		}
+		s.auraMu.Unlock()
+		for rank := s.getFirstSpellInChain(spell); rank != 0; rank = s.getNextSpellInChain(rank) {
+			aura, ok := bySpell[rank]
+			if !ok {
+				continue
+			}
+			if casterGUID != 0 && aura.CasterGUID != casterGUID {
 				continue
 			}
 			ref := &luaAuraRef{server: s, spellID: aura.SpellID, creatureKey: key, mapID: motion.Map, instanceID: motion.InstanceID}
@@ -2721,9 +2789,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return nil, nil
 	}
 	// GetStackAmount is Aura::GetStackAmount (SpellAuras.h) for handler
-	// creatures: the stack count of the named aura, or 0 when the aura is
-	// absent (the C++ call sites null-check the Aura* first — returning 0
-	// subsumes the missing-aura leg). Only engine-applied auras
+	// creatures: the LIVE stack count of the named aura, or 0 when the aura
+	// is absent (the C++ call sites null-check the Aura* first — returning 0
+	// subsumes the missing-aura leg). C++ m_stackAmount starts at 1
+	// (SpellAuras.cpp:432) and +1s per re-cast capped at the DBC max, so a
+	// fresh application reads 1: StackCount is Go's live increment, 0 on a
+	// fresh application, hence the or-1. Only engine-applied auras
 	// (activeCreatureAuras) carry stacks; the Lua AddAura presence set
 	// (creatureAuras) is boolean-only, so a Lua-added aura reads 0.
 	methods["GetStackAmount"] = func(_ context.Context, args []any) ([]any, error) {
@@ -2738,7 +2809,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if aura == nil {
 			return []any{uint32(0)}, nil
 		}
-		return []any{aura.StackAmount}, nil
+		if aura.StackCount != 0 {
+			return []any{uint32(aura.StackCount)}, nil
+		}
+		return []any{uint32(1)}, nil
 	}
 	// GetDuration is Aura::GetDuration (SpellAuras.h) for handler
 	// creatures: the live remaining duration in ms of the named aura,

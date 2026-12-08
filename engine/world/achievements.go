@@ -995,7 +995,28 @@ func (s *session) meetsCriteriaRequirementsWithTarget(criterion achievementCrite
 				return false
 			}
 		case criteriaDataTypeSAura: // 5
-			if !s.playerHasAura(rule.Value1) {
+			// AchievementMgr.cpp:335: source->HasAuraEffect(spell_id,
+			// effect_idx) — the effect index is part of the gate, not
+			// just the aura's presence.
+			if !s.hasAuraEffectIndex(rule.Value1, int(rule.Value2)) {
+				return false
+			}
+		case criteriaDataTypeTAura: // 7
+			// AchievementMgr.cpp:349: target->HasAuraEffect(spell_id,
+			// effect_idx); no target at all fails (C++ null-checks the
+			// target first). The target is a player session when one
+			// was threaded, else the killed creature's motion.
+			// loadedAuras locks internally, so reading another
+			// session's auras here is safe.
+			if target != nil {
+				if !target.hasAuraEffectIndex(rule.Value1, int(rule.Value2)) {
+					return false
+				}
+			} else if victim != nil && s.server != nil {
+				if !s.server.creatureHasAuraEffectIndex(creatureAuraKeyForMotion(victim), rule.Value1, int(rule.Value2)) {
+					return false
+				}
+			} else {
 				return false
 			}
 		case criteriaDataTypeMapDifficulty: // 12

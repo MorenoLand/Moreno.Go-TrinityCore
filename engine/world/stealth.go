@@ -280,9 +280,12 @@ func canCreatureDetectStealthOfPlayer(motion *creatureMotion, targetSess *sessio
 
 	// SPELL_AURA_DETECT_STEALTH (228; Object.cpp:1753): a creature carrying a
 	// 228 effect whose misc matches the target's stealth type auto-detects it.
+	// Presence, not a sum — C++ HasAuraTypeWithMiscvalue never reads the
+	// amount, so a zero-amount 228 effect still detects (the old sum > 0
+	// read missed it, and missed DBC-less auras outright).
 	if targetSess != nil && targetSess.server != nil && motion != nil {
 		for _, mv := range targetSess.stealthMiscValues() {
-			if targetSess.server.creatureAuraTypeSumByMisc(creatureAuraKeyForMotion(motion), spellAuraDetectStealth, mv) > 0 {
+			if targetSess.server.creatureHasAuraTypeWithMiscValue(creatureAuraKeyForMotion(motion), spellAuraDetectStealth, mv) {
 				return true
 			}
 		}

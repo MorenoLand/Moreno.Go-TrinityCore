@@ -2307,6 +2307,100 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		ref := &luaAuraRef{server: s.server, spellID: spell, creatureKey: key, mapID: state.Map, instanceID: state.InstanceID}
 		return []any{ref.luaAuraObject()}, nil
 	}
+	// GetAuraOfRankedSpell(spellID[, casterGUID]) is
+	// Unit::GetAuraOfRankedSpell (Unit.cpp:4570-4586) for session
+	// creatures: the live aura object of any rank of the queried spell,
+	// or nil when no rank is present. The player and handler-creature
+	// surfaces had this bridge; the session-creature surface did not
+	// (lua_objects.go carried GetAura only). Lowest-rank-first walk
+	// with the C++ empty-caster wildcard, like the other surfaces.
+	methods["GetAuraOfRankedSpell"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return []any{nil}, nil
+		}
+		spell, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		var casterGUID uint64
+		if len(args) > 1 && args[1] != nil {
+			v, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
+		key := creatureAuraKey{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID}
+		s.server.auraMu.Lock()
+		bySpell := make(map[uint32]*activeAura, len(s.server.activeCreatureAuras[key]))
+		for _, aura := range s.server.activeCreatureAuras[key] {
+			if aura == nil || aura.Stopped {
+				continue
+			}
+			if _, ok := bySpell[aura.SpellID]; !ok {
+				bySpell[aura.SpellID] = aura
+			}
+		}
+		s.server.auraMu.Unlock()
+		for rank := s.server.getFirstSpellInChain(spell); rank != 0; rank = s.server.getNextSpellInChain(rank) {
+			aura, ok := bySpell[rank]
+			if !ok {
+				continue
+			}
+			if casterGUID != 0 && aura.CasterGUID != casterGUID {
+				continue
+			}
+			ref := &luaAuraRef{server: s.server, spellID: aura.SpellID, creatureKey: key, mapID: state.Map, instanceID: state.InstanceID}
+			return []any{ref.luaAuraObject()}, nil
+		}
+		return []any{nil}, nil
+	}
+	// GetAuraEffectOfRankedSpell(spellID[, effIndex[, casterGUID]]) is
+	// Unit::GetAuraEffectOfRankedSpell (Unit.cpp:4498-4508) for session
+	// creatures: the live amount of the effect on any rank of the
+	// queried spell, or nil when no rank is present. Same surface gap
+	// as GetAuraOfRankedSpell above; the amount twin rides the same
+	// lowest-rank-first walk via rankedAuraEffectAmount.
+	methods["GetAuraEffectOfRankedSpell"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return []any{nil}, nil
+		}
+		spell, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		effIndex := 0
+		if len(args) > 1 && args[1] != nil {
+			v, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			effIndex = int(v)
+		}
+		var casterGUID uint64
+		if len(args) > 2 && args[2] != nil {
+			v, err := luaInt64Arg(args, 2)
+			if err != nil {
+				return nil, err
+			}
+			if v > 0 {
+				casterGUID = uint64(v)
+			}
+		}
+		key := creatureAuraKey{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID}
+		s.server.auraMu.Lock()
+		auras := make([]*activeAura, 0, len(s.server.activeCreatureAuras[key]))
+		for _, aura := range s.server.activeCreatureAuras[key] {
+			auras = append(auras, aura)
+		}
+		s.server.auraMu.Unlock()
+		if amount, ok := s.server.rankedAuraEffectAmount(auras, spell, effIndex, casterGUID); ok {
+			return []any{amount}, nil
+		}
+		return []any{nil}, nil
+	}
 	// IsImmunedToDamage is the mask overload of Unit::IsImmunedToDamage
 	// (Unit.cpp:7800-7816) for creatures: the creatureImmuneToDamage twin
 	// (script-written IMMUNITY_SCHOOL / IMMUNITY_DAMAGE rows plus the live

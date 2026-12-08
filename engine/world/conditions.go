@@ -661,11 +661,11 @@ func (s *Server) checkCreatureSpellCastConditions(ctx context.Context, m *creatu
 // ITEM_EQUIPPED, REPUTATION_RANK, TEAM, SKILL, the quest family, SPELL,
 // DAILY_QUEST_DONE, PET_TYPE, TAXI, QUESTSTATE, QUEST_OBJECTIVE_PROGRESS,
 // GAMEMASTER, ACHIEVEMENT, TITLE and the rest) fail on a creature endpoint,
-// like C++ (condMeets stays false). AURA and ZONEID/AREAID have no Go model
-// on creature motions (no aura registry, no zone/area fields) and fail
-// closed. Player endpoints delegate to the session evaluator with the row
-// re-targeted at 0, preserving the exact player-path semantics (including
-// its fail-closed unmodeled types).
+// like C++ (condMeets stays false). ZONEID/AREAID have no Go model on
+// creature motions (no zone/area fields) and fail closed. Player endpoints
+// delegate to the session evaluator with the row re-targeted at 0,
+// preserving the exact player-path semantics (including its fail-closed
+// unmodeled types).
 func (s *Server) evalCreatureConditionTarget(ctx context.Context, row conditionRow, tgt creatureConditionTarget) (bool, error) {
 	if tgt.sess != nil {
 		row.ConditionTarget = 0
@@ -686,8 +686,12 @@ func (s *Server) evalCreatureConditionTarget(ctx context.Context, row conditionR
 	switch row.ConditionType {
 	case 0: // CONDITION_NONE
 		return true, nil
-	case 1: // CONDITION_AURA — no Go aura model on creature motions; C++ HasAuraEffect can never match
-		return false, nil
+	case 1: // CONDITION_AURA — ConditionMgr.cpp:149: the creature target's
+		// HasAuraEffect(Value1, Value2), via the live creature-aura record.
+		if s == nil {
+			return false, nil
+		}
+		return s.creatureHasAuraEffectIndex(creatureAuraKeyForMotion(m), uint32(row.Value1), int(row.Value2)), nil
 	case 4: // CONDITION_ZONEID — creature motions carry no zone id
 		return false, nil
 	case 22: // CONDITION_MAPID
@@ -1061,6 +1065,22 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 	case 0: // CONDITION_NONE
 		return true, nil
 	case 1: // CONDITION_AURA
+		// ConditionMgr.cpp:149: HasAuraEffect(Value1, Value2) — the
+		// effect index is part of the gate, not just presence. A live
+		// record answers from its EffectMask; a presence-only record
+		// (e.g. a learned passive, which C++ applies via
+		// HandlePassiveSpellLearn but Go records without a live aura)
+		// keeps the old presence answer, since its mask is unknowable.
+		if aura, ok := s.activeAuras[uint32(row.Value1)]; ok && aura != nil {
+			if aura.Stopped {
+				return false, nil
+			}
+			idx := int(row.Value2)
+			if idx < 0 || idx >= len(aura.Amounts) {
+				return false, nil
+			}
+			return aura.EffectMask&(1<<uint(idx)) != 0, nil
+		}
 		if s.auras == nil {
 			return false, nil
 		}

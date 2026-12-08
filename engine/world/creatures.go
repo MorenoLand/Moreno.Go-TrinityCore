@@ -788,11 +788,14 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// live 68-effect aura sets UNIT_DYNFLAG_TRACK_UNIT in the dynamic flags
 	// (Hunter's Mark etc.), cleared behind the HasAuraType gate on remove —
 	// a live fold over the same set is the equivalent check. The C++
-	// UpdateObjectVisibility arm has no Go model; the flag rides the
-	// creature update like the 120 fold above. The player-target arm has no
-	// Go model (UNIT_FIELD_DYNAMIC_FLAGS is not written on player updates).
+	// UpdateObjectVisibility arm (Unit.cpp:13926-13929) strips the flag per
+	// target unless the target IS the aura's caster
+	// (HasAuraTypeWithCaster, :4672), so the gate is the observer's GUID,
+	// not a plain type check — every nearby player used to see the track
+	// marker. The player-target arm has no Go model (UNIT_FIELD_DYNAMIC_FLAGS
+	// is not written on player updates).
 	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 &&
-		observer.server.creatureHasAuraType(creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID}, spellAuraModStalked) {
+		observer.server.creatureHasAuraTypeWithCaster(creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID}, spellAuraModStalked, observer.player.GUID) {
 		values[unitFieldDynamicFlags] |= unitDynFlagTrackUnit
 	}
 	if spawn.Emote != 0 || spawn.emoteStateKnown {
