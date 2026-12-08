@@ -39582,6 +39582,20 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			s.sendPlayerUpdate()
 		}
 	}
+	// Aura::_ApplyForTarget (SpellAuras.cpp:579-584), self-cast funnel
+	// twin of the applyAuraToTarget legs: a player caster whose aura
+	// spell starts its cooldown on event parks an infinity (onHold)
+	// cooldown entry that blocks recast while the aura is active. Fires
+	// per target application like C++; the entry overwrite is
+	// idempotent. The item term takes 0: no caller of this funnel
+	// carries a cast item.
+	if casterGUID != 0 && s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found && s.server.spellIsCooldownStartedOnEvent(sp) {
+			if casterSess := s.server.findSessionByGUID(casterGUID); casterSess != nil && casterSess.playerGUID == casterGUID {
+				casterSess.startSpellCooldownOnHold(context.Background(), sp, 0)
+			}
+		}
+	}
 	// No-stack purge on apply (Unit::_RemoveNoStackAurasDueToAura,
 	// Unit.cpp:3666): AURA_REMOVE_BY_DEFAULT, not BY_EXPIRE.
 	for _, purgeID := range purgeIDs {
@@ -42070,8 +42084,9 @@ func isPassiveStackableWithRanks(spell wotlk.Spell) bool {
 // replaces the old one.
 // Honored in both directions: the trigger-spell mutual exclusion
 // (SpellAuras.cpp:1901-1906), the spell-family gate (SpellAuras.cpp:1934),
-// and the enchant-proc item edge (SpellAuras.cpp:1998-2000, degrade-open
-// without the CU attr). Passive spells with no APPLY_AURA effect skip the
+// and the enchant-proc item edge (SpellAuras.cpp:1998-2000): differing
+// items stack only when the spell carries SPELL_ATTR0_CU_ENCHANT_PROC,
+// else the rank term purges. Passive spells with no APPLY_AURA effect skip the
 // purge (SpellInfo::IsPassiveStackableWithRanks, SpellInfo.cpp:1143-1146,
 // via Unit.cpp:3643); a passive aura spell still purges
 // (Aura::CanStackWith, SpellAuras.cpp:1897-1899). IsMultiSlotAura
@@ -42118,7 +42133,7 @@ func (s *Server) rankChainNoStackPurge(newSpell wotlk.Spell, newCasterGUID, newI
 				continue
 			}
 		}
-		if newItemGUID != 0 && aura.ItemGUID != 0 && newItemGUID != aura.ItemGUID {
+		if newItemGUID != 0 && aura.ItemGUID != 0 && newItemGUID != aura.ItemGUID && newSpell.AttributesCu&spellAttr0CUEnchantProc != 0 {
 			continue
 		}
 		purge = append(purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
@@ -43064,6 +43079,9 @@ func (s *Server) exclusiveHighestVerdict(newSpell wotlk.Spell, eff wotlk.SpellEf
 				out.suppressed = true
 				return out
 			case diff > 0:
+				if auraTriggersSpell(newSpell, id) || auraTriggersSpell(exSpell, newSpell.ID) {
+					continue
+				}
 				if isExistingAreaAuraOfTarget(aura, exSpell, targetGUID) {
 					continue
 				}
@@ -43717,8 +43735,47 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				// without this the record's EffectMask would miss this
 				// effect and per-effect folds (immunity misc, HasAuraType)
 				// would miss it too.
+				// Unit::_ApplyAuraEffect (Unit.cpp:3468-3480): a later
+				// effect still applies its own effect — C++ runs
+				// _HandleEffect for every effect bit, not just the
+				// first. A bit this cast adds never ran its discrete
+				// apply arms; run the control-state arms for it below
+				// (a bit the record already held ran them at its own
+				// apply).
+				newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 				existing.EffectMask |= spellEffectMask(spell, eff)
 				targetSess.castMu.Unlock()
+				if newEffectBit {
+					// AuraEffect::HandleAuraModStun (SpellAuraEffects.cpp:2825)
+					// -> SetControlled(STUNNED) -> CastStop (Unit.cpp:11492)
+					// and SetStunned -> CastStop (Unit.cpp:11616): the merge
+					// twin of the fresh-apply arm below — a stun interrupts
+					// all three current-spell slots; root stays cast-safe.
+					if eff.Aura == spellAuraStun || eff.Aura == spellAuraRoot {
+						if eff.Aura == spellAuraStun {
+							targetSess.setStunnedPlayer(true)
+						} else {
+							targetSess.setRootedPlayer(true)
+						}
+					}
+					// AuraEffect::HandleModConfuse / HandleModFear
+					// (SpellAuraEffects.cpp:2803-2822) -> Unit::SetControlled:
+					// the merge twin of the fresh-apply arm below.
+					if eff.Aura == spellAuraConfuse || eff.Aura == spellAuraFear {
+						targetSess.interruptCurrentCast()
+						targetSess.interruptCurrentChannel()
+						targetSess.cancelAutoRepeatOnInterrupt()
+						if targetSess.attackTarget != 0 {
+							_ = targetSess.handleAttackStop()
+						}
+						if eff.Aura == spellAuraConfuse {
+							targetSess.player.UnitFlags |= unitFlagConfused
+						} else {
+							targetSess.player.UnitFlags |= unitFlagFleeing
+						}
+						targetSess.setPlayerControlLeg(true)
+					}
+				}
 				// AuraScript::DoEffectCalcAmount (AuraEffect::CalculateAmount,
 				// SpellAuraEffects.cpp:425-539): a re-cast's later effects
 				// refresh their amounts through SetStackAmount, which C++
@@ -44969,6 +45026,18 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	if target.Health == 0 && spell.Attributes&spellAttr0Passive == 0 && spell.AttributesEx1&spellAttr2CanTargetDead == 0 {
 		return
 	}
+	// Unit::_CreateAuraApplication ghost check (Unit.cpp:3447-3450),
+	// creature-target twin of the player-branch leg: the AddAura gate
+	// above lets passive and CAN_TARGET_DEAD spells through on a dead
+	// target, but the application still stops here unless the spell is
+	// death-persistent. No player-loading exception — the target is a
+	// creature, so the C++ condition is always true for it. A missing
+	// DBC row fails open, like the player legs.
+	if target.Health == 0 && s.server != nil && s.server.Data != nil {
+		if _, found, _ := s.server.Data.Spell(spell.ID); found && !spellDeathPersistent(s.server.Data, spell.ID) {
+			return
+		}
+	}
 	// Spell::AddUnitTarget per-effect immunity strip (Spell.cpp:2108-2112)
 	// for creature targets: an effect the creature is immune to never joins
 	// the aura. The spell-level and IMMUNE2 gates ride the hit-resolution
@@ -45040,8 +45109,25 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// effect and per-effect folds (the 267 mask fold above)
 			// would miss it too — the player-branch mirror of this
 			// path already ORs the bit.
+			// Unit::_ApplyAuraEffect (Unit.cpp:3468-3480): a later
+			// effect still applies its own effect — the confuse /
+			// breakable-stun threat-suppression re-evaluation the
+			// fresh arm runs must run here too when this cast adds
+			// the bit. The control state itself is derived from the
+			// live aura stores (creatureHasAuraType), so no
+			// setControlled twin is needed.
+			newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 			existing.EffectMask |= spellEffectMask(spell, eff)
 			s.server.auraMu.Unlock()
+			if newEffectBit && (eff.Aura == spellAuraModConfuse || eff.Aura == spellAuraModStun) && s.server != nil {
+				controlled := s.server.creatureHasLiveAuraEffectType(targetKey, spellAuraModConfuse)
+				if !controlled {
+					s.server.auraMu.Lock()
+					controlled = breakableStunAuraPresent(s.server.activeCreatureAuras[targetKey])
+					s.server.auraMu.Unlock()
+				}
+				s.server.suppressThreatForControlledVictim(targetKey.Map, targetKey.InstanceID, targetGUID, controlled)
+			}
 			return
 		}
 		maxStack := int32(spell.StackAmount)
@@ -45363,6 +45449,13 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	if casterGUID != 0 && s.server.spellIsCooldownStartedOnEvent(spell) {
 		if casterSess := s.server.findSessionByGUID(casterGUID); casterSess != nil && casterSess.playerGUID == casterGUID {
 			casterSess.startSpellCooldownOnHold(ctx, spell, castItemGUID)
+		}
+	}
+	// Unit::_ApplyAura (Unit.cpp:3505-3506), creature-target twin of the
+	// player-branch leg: a NOT_SEATED aura sits its target down on apply.
+	if spell.AuraInterruptFlags&auraInterruptFlagNotSeated != 0 {
+		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			s.server.sitCreatureMotionDown(m)
 		}
 	}
 	// No-stack purge on apply: AURA_REMOVE_BY_DEFAULT, not BY_EXPIRE.

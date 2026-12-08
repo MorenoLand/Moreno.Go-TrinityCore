@@ -4392,27 +4392,28 @@ func (s *session) handlePetCancelAura(ctx context.Context, payload []byte) bool 
 		return true
 	}
 	// SpellHandler.cpp:534: pet->RemoveOwnedAura(spell, EMPTY, 0,
-	// AURA_REMOVE_BY_CANCEL) — the live aura leaves the server's creature
-	// aura maps alongside the pet_aura row (Go only cleared the row).
+	// AURA_REMOVE_BY_CANCEL) — the live aura leaves through the owned
+	// removal funnel (Unit::RemoveOwnedAura, Unit.cpp:3703), not a raw
+	// map delete: the funnel unregisters the single-target aura, fires
+	// the OnRemove hook with AURA_REMOVE_BY_CANCEL, and runs the
+	// linked/stat remove arms. The pet removes only auras it owns
+	// (m_ownedAuras, caster == pet). An aura another unit cast on the
+	// pet survives the cancel — restored pet_aura rows carry the true
+	// casterGuid (loadPetAuras), so an owner-cast buff on the pet is
+	// not pet-owned. A zero caster is the loadPetAuras NULL-caster
+	// case, which maps to the pet itself.
 	petNumber := s.petNumberForGUID(petGUID)
 	if s.server != nil {
 		key := creatureAuraKeyForMotion(motion)
 		s.server.auraMu.Lock()
-		// SpellHandler.cpp:534 -> Unit::RemoveOwnedAura (Unit.cpp:3703):
-		// the pet removes only auras it owns (m_ownedAuras, caster == pet).
-		// An aura another unit cast on the pet survives the cancel — restored
-		// pet_aura rows carry the true casterGuid (loadPetAuras), so an
-		// owner-cast buff on the pet is not pet-owned. A zero caster is the
-		// loadPetAuras NULL-caster case, which maps to the pet itself.
 		owned := false
 		if aura := s.server.activeCreatureAuras[key][spellID]; aura != nil {
 			owned = aura.CasterGUID == 0 || aura.CasterGUID == petGUID
 		}
-		if owned {
-			delete(s.server.creatureAuras[key], spellID)
-			delete(s.server.activeCreatureAuras[key], spellID)
-		}
 		s.server.auraMu.Unlock()
+		if owned {
+			s.server.removeCreatureAuraWithMode(key, spellID, auraRemoveByCancel)
+		}
 		if owned && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM pet_aura WHERE guid = ? AND spell = ?", petNumber, spellID)
 		}

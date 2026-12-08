@@ -11010,6 +11010,17 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 	if target.Health == 0 && spell.Attributes&spellAttr0Passive == 0 && spell.AttributesEx1&spellAttr2CanTargetDead == 0 {
 		return
 	}
+	// Unit::_CreateAuraApplication ghost check (Unit.cpp:3447-3450),
+	// creature-caster funnel twin of the player-branch leg: passive and
+	// CAN_TARGET_DEAD spells pass the AddAura gate above but the
+	// application still stops here unless the spell is death-persistent.
+	// No player-loading exception — the target is a creature. A missing
+	// DBC row fails open, like the player legs.
+	if target.Health == 0 && s != nil && s.Data != nil {
+		if _, found, _ := s.Data.Spell(spell.ID); found && !spellDeathPersistent(s.Data, spell.ID) {
+			return
+		}
+	}
 	// The evade gate models cast targeting (an evading creature cannot
 	// be spell-hit); a direct Unit::AddAura carries no cast, so the
 	// LoadCreaturesAddon self-apply bypasses it via allowEvading (C++
@@ -11186,8 +11197,25 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 				// Later effects of the same cast only refresh amounts, so
 				// the record's mask must gain this effect's bit or
 				// per-effect folds miss it.
+				// Unit::_ApplyAuraEffect (Unit.cpp:3468-3480): a later
+				// effect still applies its own effect — the confuse /
+				// breakable-stun threat-suppression re-evaluation the
+				// fresh arm runs must run here too when this cast adds
+				// the bit. The control state itself is derived from the
+				// live aura stores (creatureHasAuraType), so no
+				// setControlled twin is needed.
+				newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 				existing.EffectMask |= spellEffectMask(spell, eff)
 				s.auraMu.Unlock()
+				if newEffectBit && (eff.Aura == spellAuraModConfuse || eff.Aura == spellAuraModStun) {
+					controlled := s.creatureHasLiveAuraEffectType(targetKey, spellAuraModConfuse)
+					if !controlled {
+						s.auraMu.Lock()
+						controlled = breakableStunAuraPresent(s.activeCreatureAuras[targetKey])
+						s.auraMu.Unlock()
+					}
+					s.suppressThreatForControlledVictim(targetKey.Map, targetKey.InstanceID, targetGUID, controlled)
+				}
 				continue
 			}
 			castMerged[targetGUID] = struct{}{}
@@ -11453,6 +11481,12 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		}
 		purge = append(purge, highest.purge...)
 		s.auraMu.Unlock()
+		// Unit::_ApplyAura (Unit.cpp:3505-3506), creature-caster funnel
+		// twin of the player-branch leg: a NOT_SEATED aura sits its
+		// target down on apply.
+		if spell.AuraInterruptFlags&auraInterruptFlagNotSeated != 0 {
+			s.sitCreatureMotionDown(target)
+		}
 		for _, p := range purge {
 			s.removeCreatureAura(targetKey, p.spellID)
 		}

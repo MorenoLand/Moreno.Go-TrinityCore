@@ -1524,6 +1524,49 @@ func (s *Server) standCreatureMotionUp(motion *creatureMotion) bool {
 	return true
 }
 
+// sitCreatureMotionDown mirrors the creature half of Unit::_ApplyAura
+// (Unit.cpp:3505-3506): an aura flagged AURA_INTERRUPT_FLAG_NOT_SEATED
+// sits its target down on apply — Unit::SetStandState
+// (Unit.cpp:10557-10570) via SetByteValue on UNIT_FIELD_BYTES_1 byte 0.
+// A target already in a sit state stays put (Unit::IsSitState,
+// Unit.cpp:10542-10549). The live stand byte is the Lua override when
+// StandStateKnown, else the template byte 0; the broadcast merges the
+// sit byte 0 into the template's other bytes, and StandStateKnown is set
+// so the next spawn rebuild keeps the value
+// (applyCreatureMotionToSpawn). The player-only SMSG_STANDSTATE_UPDATE
+// leg (Unit.cpp:10564-10568) is N/A for creatures. Returns true when
+// the creature was sat down.
+func (s *Server) sitCreatureMotionDown(motion *creatureMotion) bool {
+	if s == nil || motion == nil {
+		return false
+	}
+	s.motionMu.Lock()
+	liveKnown := motion.StandStateKnown
+	live := motion.StandState
+	cacheKnown := motion.bytes1CacheKnown
+	cache := motion.bytes1Cache
+	s.motionMu.Unlock()
+	if !cacheKnown {
+		cache = s.creatureTemplateBytes1(uint32(motion.GUID & 0xFFFFFF))
+		s.motionMu.Lock()
+		motion.bytes1Cache, motion.bytes1CacheKnown = cache, true
+		s.motionMu.Unlock()
+	}
+	if !liveKnown {
+		live = uint8(cache & 0xFF)
+	}
+	if live == 1 || live == 2 || live == 4 || live == 5 || live == 6 {
+		return false
+	}
+	s.motionMu.Lock()
+	motion.StandState, motion.StandStateKnown = 1, true
+	full := (cache & 0xFFFFFF00) | 1
+	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+	s.motionMu.Unlock()
+	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldBytes1: full})
+	return true
+}
+
 // creatureFoldAnimationTier applies the Creature::SetHover /
 // Creature::SetDisableGravity animation-tier fold (Creature.cpp:3030-3037
 // and :3110-3117): with updateAnimationTier (always true from Lua — the
