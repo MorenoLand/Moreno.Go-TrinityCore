@@ -87,9 +87,10 @@
 -- DamageTaken (:943-975) PORTED tick 561 below: the 1-HP latch, the
 -- PHASE_VX_001 branch (HALF_HEAL / TORSO_DISABLED / DO_ACTIVATE_AERIAL
 -- relay) and the PHASE_VOL7RON branch (stand-DEAD, IsEncounterFinished
--- finish path, SELF_REPAIR). Stay-outs inside it: RemoveAllAurasExceptType
--- (no bridge) and EnterEvadeMode (:1013-1016, summons.DespawnAll) — no
--- summon list is kept here.
+-- finish path, SELF_REPAIR). Stay-outs inside it: EnterEvadeMode
+-- (:1013-1016, summons.DespawnAll) — no summon list is kept here.
+-- RemoveAllAurasExceptType (CONTROL_VEHICLE,
+-- MOD_INCREASE_HEALTH_PERCENT) is PORTED below.
 -- The rapid-burst arms stay dormant until the EVENT_RAPID_BURST
 -- timer lands, since burst targets are created only by it.
 -- KilledUnit (:1030-1034) PORTED tick 559 below: player-gated, the
@@ -136,6 +137,8 @@ local SPELL_FLAME_SUPPRESSANT_VX = 65192
 local SPELL_HAND_PULSE_LEFT = 64348
 local SPELL_HAND_PULSE_RIGHT = 64352
 local SPELL_VEHICLE_DAMAGED = 63415
+local SPELL_AURA_CONTROL_VEHICLE = 236 -- SpellAuraDefines.h:316
+local SPELL_AURA_MOD_INCREASE_HEALTH_PERCENT = 133 -- SpellAuraDefines.h:213
 local SPELL_HALF_HEAL = 64188
 local SPELL_TORSO_DISABLED = 64120
 local SPELL_SELF_REPAIR = 64383
@@ -660,10 +663,9 @@ end
 -- (event, creature, attacker, damage). Only lethal hits act (damage
 -- >= health); the lich-king damage-rewrite form returns false,
 -- health - 1. Common legs in C++ order: AttackStop, triggered
--- self-cast VEHICLE_DAMAGED 63415. RemoveAllAurasExceptType
--- (CONTROL_VEHICLE, MOD_INCREASE_HEALTH_PERCENT) has NO bridge --
--- leg skipped (the RemoveAllAuras bridge would strip the
--- vehicle-control aura too). PHASE_VX_001 (:953-961): CastStop,
+-- self-cast VEHICLE_DAMAGED 63415, RemoveAllAurasExceptType
+-- (CONTROL_VEHICLE, MOD_INCREASE_HEALTH_PERCENT) via the
+-- lua_creature_events.go bridge. PHASE_VX_001 (:953-961): CastStop,
 -- NON_ATTACKABLE flag, HALF_HEAL 64188 + TORSO_DISABLED 64120
 -- self-casts, Mimiron DoAction DO_ACTIVATE_AERIAL (5) -- the
 -- aerialActivation chain in boss_mimiron.lua is live. PHASE_VOL7RON
@@ -683,6 +685,7 @@ local function vx001DamageTaken(event, creature, attacker, damage)
     local guid = creature:GetGUIDLow()
     creature:AttackStop()
     creature:CastSpell(creature, SPELL_VEHICLE_DAMAGED, true)
+    creature:RemoveAllAurasExceptType(SPELL_AURA_CONTROL_VEHICLE, SPELL_AURA_MOD_INCREASE_HEALTH_PERCENT)
     local st = vxState[guid]
     local phase = st and st.phase
     if phase == "VX_001" then

@@ -2204,6 +2204,28 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.removeAllCreatureAuras(creatureAuraKeyForMotion(motion))
 		return nil, nil
 	}
+	// RemoveAllAurasExceptType(type1[, type2]) is
+	// Unit::RemoveAllAurasExceptType (Unit.cpp:4397-4418) for session
+	// creatures: the applied strip plus the owned loop, both with
+	// AURA_REMOVE_BY_DEFAULT; the second type is optional (0 never
+	// matches), mirroring the 1-type overload. The handler-creature
+	// twin lives in lua_creature_events.go.
+	methods["RemoveAllAurasExceptType"] = func(_ context.Context, args []any) ([]any, error) {
+		type1, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		type2, err := luaOptionalUint32Arg(args, 1, 0)
+		if err != nil {
+			return nil, err
+		}
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return nil, nil
+		}
+		s.server.removeCreatureAurasExceptTypes(creatureAuraKeyForMotion(motion), type1, type2)
+		return nil, nil
+	}
 	// Kill is Unit::Kill (UnitMethods.h:2899, Unit.cpp:11153) for
 	// session creatures: the killer is this creature, the target is
 	// the argument — C++-exact, like the player twin, not the

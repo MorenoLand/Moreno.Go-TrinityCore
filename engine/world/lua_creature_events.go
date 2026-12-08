@@ -2762,6 +2762,29 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.removeAllCreatureAuras(auraKey())
 		return nil, nil
 	}
+	// RemoveAllAurasExceptType(type1[, type2]) is
+	// Unit::RemoveAllAurasExceptType (Unit.cpp:4397-4418) for handler
+	// creatures: every applied aura whose spell carries neither given
+	// aura type comes off through the remove funnel with
+	// AURA_REMOVE_BY_DEFAULT, and auras the creature cast on other
+	// targets strip by the same predicate (the owned loop,
+	// Unit.cpp:4408-4415). The second type is optional; 0 never matches
+	// a spell (spellHasAura requires a non-zero aura), mirroring the
+	// 1-type overload. Mimiron's DamageTaken legs (boss_mimiron.cpp:
+	// 707,951) call it with CONTROL_VEHICLE (236) and
+	// MOD_INCREASE_HEALTH_PERCENT (133).
+	methods["RemoveAllAurasExceptType"] = func(_ context.Context, args []any) ([]any, error) {
+		type1, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		type2, err := luaOptionalUint32Arg(args, 1, 0)
+		if err != nil {
+			return nil, err
+		}
+		s.removeCreatureAurasExceptTypes(auraKey(), type1, type2)
+		return nil, nil
+	}
 	// HasBreakableByDamageCrowdControlAura is Unit::HasBreakableByDamageCrowdControlAura
 	// (Unit.cpp:673-683) for the creature itself: the shared breakableCCAuraPresent
 	// scan over its live engine-applied auras. The Lua AddAura presence set carries

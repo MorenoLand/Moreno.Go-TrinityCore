@@ -38636,8 +38636,9 @@ func (s *Server) clearCreatureAuras(key creatureAuraKey) {
 // stripping it could remove an exempt aura (the
 // removeShortDurationPositiveAuras precedent). Presence-only Lua-AddAura
 // entries prune by the same predicate; the funnel itself drops the removed
-// spells from the presence map. The owned-aura half has no Go model for
-// creatures — the dying/leave-world sweeps own it.
+// spells from the presence map. The owned-aura half has no in-function
+// model — callers sweep it via removeOwnedAurasByPredicate with the same
+// except predicate (death, leave-world, and evade all wire it).
 func (s *Server) clearCreatureAurasExceptTypes(key creatureAuraKey, type1, type2 uint32) {
 	if s == nil || key.GUID == 0 || s.Data == nil {
 		return
@@ -38685,6 +38686,30 @@ func (s *Server) clearCreatureAurasExceptTypes(key creatureAuraKey, type1, type2
 	}
 }
 
+// removeCreatureAurasExceptTypes mirrors the full Unit::RemoveAllAurasExceptType
+// (Unit.cpp:4397-4418) for creature targets: the applied strip above plus the
+// owned loop (Unit.cpp:4408-4415) via removeOwnedAurasByPredicate with the same
+// except predicate, both with AURA_REMOVE_BY_DEFAULT. The owned sweep's 50-pass
+// repeat-until-clean mirrors the C++ restart-at-begin. Evade
+// (Unit.cpp:4343) and the Lua bridge call this; the plain applied strip stays
+// for callers that only need that half.
+func (s *Server) removeCreatureAurasExceptTypes(key creatureAuraKey, type1, type2 uint32) {
+	if s == nil || key.GUID == 0 {
+		return
+	}
+	s.clearCreatureAurasExceptTypes(key, type1, type2)
+	s.removeOwnedAurasByPredicate(key.GUID, func(aura *activeAura) bool {
+		if aura == nil || s.Data == nil {
+			return false
+		}
+		spell, found, err := s.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			return false
+		}
+		return !spellHasAura(spell, type1) && !spellHasAura(spell, type2)
+	})
+}
+
 // clearCreatureAurasOnDeath mirrors Unit::RemoveAllAurasOnDeath (Unit.cpp)
 // for creature targets: death-persistent auras
 // (SPELL_ATTR3_DEATH_PERSISTENT) and passive auras (SPELL_ATTR0_PASSIVE,
@@ -38728,8 +38753,24 @@ func (s *Server) clearCreatureAurasOnDeath(key creatureAuraKey) {
 	if auras, ok := s.activeCreatureAuras[key]; ok && len(auras) == 0 {
 		delete(s.activeCreatureAuras, key)
 	}
-	if present, ok := s.creatureAuras[key]; ok && len(present) == 0 {
-		delete(s.creatureAuras, key)
+	// Presence-only Lua-AddAura entries never reach activeCreatureAuras,
+	// but C++ holds them in m_appliedAuras (Unit.cpp:4356-4363) and strips
+	// them by the same predicate — prune them here, like the ExceptType
+	// helper does. A missing DBC row degrades to non-passive and
+	// non-death-persistent (spellIsPassive/spellDeathPersistent), so
+	// unresolvable entries strip, matching the applied loop above.
+	if present, ok := s.creatureAuras[key]; ok {
+		for id := range present {
+			if _, active := s.activeCreatureAuras[key][id]; active {
+				continue
+			}
+			if !spellDeathPersistent(s.Data, id) && !spellIsPassive(s.Data, id) {
+				delete(present, id)
+			}
+		}
+		if len(present) == 0 {
+			delete(s.creatureAuras, key)
+		}
 	}
 	s.auraMu.Unlock()
 	// Vehicle::RemoveAllPassengers by way of the death aura strip:

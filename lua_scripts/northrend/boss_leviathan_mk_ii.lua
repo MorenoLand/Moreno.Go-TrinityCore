@@ -33,8 +33,8 @@
 -- its JustDied outtro, the frozen-core Kill-to-deliver-JustDied twin —
 -- C++ calls JustDied directly without killing, so the controller death
 -- is the documented deviation), else CastStop + SELF_REPAIR 64383.
--- RemoveAllAurasExceptType has NO bridge — leg skipped (auras persist;
--- the component is passive/non-attackable at 1 HP).
+-- RemoveAllAurasExceptType (CONTROL_VEHICLE, MOD_INCREASE_HEALTH_PERCENT)
+-- PORTED below via the lua_creature_events.go bridge.
 -- MovementInform (:795-822) PORTED tick 561 (P1_IDLE) + this tick (P4):
 -- P1_IDLE arrival sets NOT_SELECTABLE, HALF_HEAL 64188, controller
 -- DoAction(DO_ACTIVATE_VX001); P4_POS_1/2/4 arrivals schedule the 1ms
@@ -110,6 +110,8 @@ local SPELL_PROXIMITY_MINES = 63027
 local SPELL_SHOCK_BLAST = 63631
 local SPELL_FLAME_SUPPRESSANT_MK = 64570
 local SPELL_VEHICLE_DAMAGED = 63415 -- boss_mimiron.cpp:172
+local SPELL_AURA_CONTROL_VEHICLE = 236 -- SpellAuraDefines.h:316
+local SPELL_AURA_MOD_INCREASE_HEALTH_PERCENT = 133 -- SpellAuraDefines.h:213
 local SPELL_SELF_REPAIR = 64383 -- boss_mimiron.cpp:175
 local SPELL_HALF_HEAL = 64188 -- boss_mimiron.cpp:178
 
@@ -471,8 +473,8 @@ end
 
 -- C++ boss_leviathan_mk_iiAI::DamageTaken (:698-731), in C++ order.
 -- The health > 0 guard is the midnight form (ev9 can fire on an
--- already-dead creature). RemoveAllAurasExceptType has no bridge — leg
--- skipped, see header. The VOL7RON early-return skips events.Reset()
+-- already-dead creature). RemoveAllAurasExceptType (CONTROL_VEHICLE,
+-- MOD_INCREASE_HEALTH_PERCENT) is ported below. The VOL7RON early-return skips events.Reset()
 -- exactly as in C++ (the kills above fire the components' JustDied
 -- arms, which cancel their timers).
 local function leviathanMkIIDamageTaken(event, creature, attacker, damage)
@@ -485,6 +487,7 @@ local function leviathanMkIIDamageTaken(event, creature, attacker, damage)
     creature:CastSpell(creature, SPELL_VEHICLE_DAMAGED, true)
     creature:AttackStop()
     creature:SetReactState(REACT_PASSIVE)
+    creature:RemoveAllAurasExceptType(SPELL_AURA_CONTROL_VEHICLE, SPELL_AURA_MOD_INCREASE_HEALTH_PERCENT)
     if not mkiiAssembled[guid] then
         -- :707-717 PHASE_LEVIATHAN_MK_II: CastStop; turret KillSelf;
         -- SetSpeedRate RUN 1.5; MovePoint to the idle position (MoveTo

@@ -6120,9 +6120,10 @@ func (s *Server) charmerResolvesInInstance(mapID, instanceID uint32, guid uint64
 // order: RemoveAurasOnEvade (Unit.cpp:4343) is bridged via
 // clearCreatureAurasExceptTypes, which keeps SPELL_AURA_CONTROL_VEHICLE /
 // CLONE_CASTER auras (Unit.cpp:4348-4350) and strips the rest; the
-// charmed/player-owned skip stays vacuous here — OwnerGUID != 0 motions
-// return through updatePetMotion ahead of the combat tick, so they never
-// reach this function. CombatStop(true) is bridged (threat own-table and
+// charmed/player-owned skip rides on the strip itself (the combat tick
+// never carries one, but the Lua/SmartAI/GM entry points do), and the
+// owned-aura half is swept by removeOwnedAurasByPredicate at the same
+// point. CombatStop(true) is bridged (threat own-table and
 // victim halves, c3701e6/dc4885d; attack stop). LoadCreaturesAddon's auras leg is
 // bridged at evade start (reapplyCreatureAddonAuras, CreatureAI.cpp:308); Go models
 // only creature_addon/creature_template_addon's path_id (loadCreaturePathID) plus the
@@ -8723,7 +8724,19 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	motion.PlayerDamageReq = motion.MaxHealth / 2
 	motion.DynamicFlags &^= unitDynFlagTapped
 	if s != nil {
-		s.clearCreatureAurasExceptTypes(creatureAuraKeyForMotion(motion), spellAuraControlVehicle, spellAuraCloneCaster)
+		// Unit::RemoveAurasOnEvade (Unit.cpp:4343-4351): a player-owned or
+		// charmed creature keeps its auras on evade
+		// (IsCharmedOwnedByPlayerOrPlayer, Unit.h:1171); the combat-tick
+		// path never carries one, but the Lua EnterEvadeMode bridge, the
+		// SmartAI action-117 arm, and the GM command all reach this
+		// function without that gate, so it rides here on the strip
+		// itself. removeCreatureAurasExceptTypes runs both halves of the
+		// 2-type overload: the applied strip (Unit.cpp:4420-4428) and the
+		// owned loop (Unit.cpp:4430-4438) via removeOwnedAurasByPredicate,
+		// whose 50-pass repeat-until-clean mirrors the C++ restart-at-begin.
+		if !procActorIsPlayerGUID(creatureCharmerOrOwnerGUID(motion)) {
+			s.removeCreatureAurasExceptTypes(creatureAuraKeyForMotion(motion), spellAuraControlVehicle, spellAuraCloneCaster)
+		}
 		// CreatureAI::_EnterEvadeMode (CreatureAI.cpp:308): LoadCreaturesAddon
 		// re-applies the addon auras right after the evade clear above
 		// (RemoveAurasOnEvade, CombatStop, then the addon leg, in C++ order).
