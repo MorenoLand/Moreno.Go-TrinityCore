@@ -1236,17 +1236,28 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 			modelID = 1132
 		}
 	}
+	// Pet::InitStatsForLevel (Pet.cpp:890) sets the object scale from the
+	// pet's native scale, and Creature::SetObjectScale (Creature.cpp:3199)
+	// gives pets 1.0 bounding radius / 1.5 combat reach times that scale,
+	// never the model-info values. Minipet critters are plain creatures
+	// (SummonCreature, SpellEffects.cpp:2304), so they keep the model-info
+	// values times the template scale instead.
+	petScale := s.petNativeObjectScale(ctx, entry, level, uint8(petType))
 	petBoundingRadius, petCombatReach := float32(0.306349), float32(1.5)
-	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil && modelID != 0 {
+	if critter && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil && modelID != 0 {
 		var boundingRadius, combatReach float64
 		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", modelID).Scan(&boundingRadius, &combatReach); err == nil {
 			if boundingRadius > 0 {
-				petBoundingRadius = float32(boundingRadius)
+				petBoundingRadius = float32(boundingRadius) * petScale
 			}
 			if combatReach > 0 {
-				petCombatReach = float32(combatReach)
+				petCombatReach = float32(combatReach) * petScale
 			}
 		}
+	}
+	if !critter {
+		petBoundingRadius = 1.0 * petScale
+		petCombatReach = 1.5 * petScale
 	}
 
 	faction := uint32(35)
@@ -1299,7 +1310,6 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 		// aura flats and the 35% owner bonus fold live in petFullArmor
 		// (Guardian::UpdateArmor, StatSystem.cpp:1316-1330).
 		petArmor := s.petBaseArmor(ctx, entry, level, uint8(petType))
-		petScale := s.petNativeObjectScale(ctx, entry, level, uint8(petType))
 		var ownerArmor uint32
 		if s.player != nil {
 			ownerArmor = s.player.Armor

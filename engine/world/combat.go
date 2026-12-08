@@ -3747,11 +3747,18 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 
 	var modelBoundingRadius, modelCombatReach sql.NullFloat64
 	_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT cmi.BoundingRadius, cmi.CombatReach FROM creature_template ct JOIN creature_model_info cmi ON ct.modelid1 = cmi.DisplayID WHERE ct.entry = ?", entry).Scan(&modelBoundingRadius, &modelCombatReach)
+	// Creature::SetObjectScale (Creature.cpp:3199-3207) / SetDisplayId
+	// (Creature.cpp:3210-3217): reach and bounding radius are the model
+	// values times the object scale (template scale at spawn, Creature.cpp:535).
+	reachScale := stats.Scale
+	if reachScale <= 0 {
+		reachScale = 1
+	}
 	if modelBoundingRadius.Valid && modelBoundingRadius.Float64 > 0 {
-		stats.BoundingRadius = float32(modelBoundingRadius.Float64)
+		stats.BoundingRadius = float32(modelBoundingRadius.Float64) * reachScale
 	}
 	if modelCombatReach.Valid && modelCombatReach.Float64 > 0 {
-		stats.CombatReach = float32(modelCombatReach.Float64)
+		stats.CombatReach = float32(modelCombatReach.Float64) * reachScale
 	}
 
 	if level == 0 {

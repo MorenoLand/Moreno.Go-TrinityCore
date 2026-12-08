@@ -33982,7 +33982,6 @@ func (s *session) dummyAuraItemGUIDForFamily(auraType, familyName, flag0, flag1,
 		return 0, false
 	}
 	want := [3]uint32{flag0, flag1, flag2}
-	anyFlag := flag0|flag1|flag2 != 0
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped {
 			continue
@@ -33994,9 +33993,6 @@ func (s *session) dummyAuraItemGUIDForFamily(auraType, familyName, flag0, flag1,
 		for index, effect := range auraSpell.Effects {
 			if effect.Aura != auraType || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
-			}
-			if !anyFlag {
-				return aura.ItemGUID, true
 			}
 			// flag96::HasFlag (Util.h:401-404): OR across the three words,
 			// against the spell-level SpellFamilyFlags.
@@ -34041,7 +34037,6 @@ func (s *session) hasAuraOfType(auraType, familyName, flag0, flag1, flag2 uint32
 		return false
 	}
 	want := [3]uint32{flag0, flag1, flag2}
-	anyFlag := flag0|flag1|flag2 != 0
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped {
 			continue
@@ -34053,9 +34048,6 @@ func (s *session) hasAuraOfType(auraType, familyName, flag0, flag1, flag2 uint32
 		for index, effect := range auraSpell.Effects {
 			if effect.Aura != auraType || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
-			}
-			if !anyFlag {
-				return true
 			}
 			// flag96::HasFlag (Util.h:401-404): OR across the three words,
 			// against the spell-level SpellFamilyFlags.
@@ -38980,8 +38972,10 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		for _, sl := range s.auraSlots {
 			used[sl] = true
 		}
-		var freeSlot uint8
-		for sl := uint8(0); sl < 64; sl++ {
+		// AuraApplication::_Init (SpellAuras.cpp:69-78) scans 0..MAX_AURAS-1
+		// (255, SpellAuraDefines.h:28); 255 is the no-slot sentinel.
+		freeSlot := uint8(255)
+		for sl := uint8(0); sl < 255; sl++ {
 			if !used[sl] {
 				freeSlot = sl
 				break
@@ -43805,8 +43799,10 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			for _, sl := range targetSess.auraSlots {
 				used[sl] = true
 			}
-			var freeSlot uint8
-			for sl := uint8(0); sl < 64; sl++ {
+			// AuraApplication::_Init (SpellAuras.cpp:69-78) scans 0..MAX_AURAS-1
+			// (255); 255 is the no-slot sentinel when the table is full.
+			freeSlot := uint8(255)
+			for sl := uint8(0); sl < 255; sl++ {
 				if !used[sl] {
 					freeSlot = sl
 					break

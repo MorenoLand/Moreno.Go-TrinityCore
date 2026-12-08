@@ -4124,6 +4124,11 @@ func groupAuraEntries(auras []*activeAura, targetGUID uint64) (uint64, [64]group
 		if !clientVisibleAura(aura) {
 			continue
 		}
+		if aura.Slot >= 64 {
+			// MAX_AURAS_GROUP_UPDATE (SpellAuraDefines.h:29): the raid
+			// mask is 64 bits, so slots 64..254 never ride group stats.
+			continue
+		}
 		flags := aura.EffectMask & 0x07
 		if flags == 0 {
 			flags = 0x01

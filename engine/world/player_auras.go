@@ -425,9 +425,8 @@ func (s *session) loadPlayerAuras(ctx context.Context, state *playerState) error
 // firstFreePlayerAuraSlot mirrors the AuraApplication::_Init slot search
 // (SpellAuras.cpp:69-78) for the load paths: the first free visible-aura
 // slot in 0..MAX_AURAS-1 (255, SpellAuraDefines.h:28) among the session's
-// live auras. The live apply paths scan 0..63 instead (the group-update
-// cap, MAX_AURAS_GROUP_UPDATE) over auraSlots; the load paths seed both
-// maps, so they scan the wider range. Returns 255 when no slot is free —
+// live auras; the live apply paths scan the same range over auraSlots.
+// Returns 255 when no slot is free —
 // the C++ no-slot sentinel. Caller must hold castMu.
 func (s *session) firstFreePlayerAuraSlot() uint8 {
 	used := make(map[uint8]bool, len(s.activeAuras))
@@ -589,8 +588,12 @@ func (s *session) sendLoadedAuras() {
 	s.sendAurasForTarget(s.playerGUID, s)
 }
 
+// clientVisibleAura gates the SMSG_AURA_UPDATE_ALL path
+// (Player::SendAurasForTarget, Player.cpp:23426, iterates the whole
+// visible-aura map): slots run 0..MAX_AURAS-1 (255). The 64-cap belongs
+// to the group-stats mask only (MAX_AURAS_GROUP_UPDATE).
 func clientVisibleAura(aura *activeAura) bool {
-	return aura != nil && !aura.Stopped && aura.EffectMask != 0 && aura.Slot < 64
+	return aura != nil && !aura.Stopped && aura.EffectMask != 0 && aura.Slot < 255
 }
 
 func auraUpdateRecords(auras []*activeAura) []protocol.AuraUpdateRecord {

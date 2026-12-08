@@ -4390,9 +4390,6 @@ func petHealTargetHasAura(s *session, ctx context.Context, victimGUID uint64, au
 				aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
-			if flag0|flag1|flag2 == 0 {
-				return true
-			}
 			if flag0 != 0 && auraSpell.SpellFamilyFlags[0]&flag0 != 0 {
 				return true
 			}
@@ -8856,8 +8853,10 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			for _, sl := range targetSess.auraSlots {
 				used[sl] = true
 			}
-			var freeSlot uint8
-			for sl := uint8(0); sl < 64; sl++ {
+			// AuraApplication::_Init (SpellAuras.cpp:69-78) scans 0..MAX_AURAS-1
+			// (255); 255 is the no-slot sentinel when the table is full.
+			freeSlot := uint8(255)
+			for sl := uint8(0); sl < 255; sl++ {
 				if !used[sl] {
 					freeSlot = sl
 					break

@@ -4574,7 +4574,9 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	values[unitFieldAttackTime] = 2000
 	values[unitFieldAttackTimeOffhand] = 2000
 	values[unitFieldBoundingRadius] = math.Float32bits(0.306349)
-	values[unitFieldCombatReach] = math.Float32bits(1.5)
+	// Player::SetObjectScale (Player.cpp:2008-2012): combat reach is the
+	// object scale times DEFAULT_PLAYER_COMBAT_REACH (1.5).
+	values[unitFieldCombatReach] = math.Float32bits(1.5 * objectScale)
 	if s.Data != nil {
 		if race, found, err := s.Data.Race(uint32(state.Race)); err == nil && found {
 			values[unitFieldDisplayID] = race.MaleDisplayID
