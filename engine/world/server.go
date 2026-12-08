@@ -2124,16 +2124,27 @@ func (s *Server) updatePlayerCombat(ctx context.Context) {
 			if inMelee && !badFacing && !casting {
 				// Main hand attack
 				if mainReady {
-					if sess.haveOffhandWeapon() && now.Sub(sess.lastOffhandSwing) < attackDisplayDelay {
+					// Player::Update (Player.cpp:1151-1156): a main-hand
+					// swing delays a nearly-ready off-hand to
+					// ATTACK_DISPLAY_DELAY — the arm conditions on the
+					// REMAINING off-hand timer, not on time since its
+					// last swing: remaining = offSpeed - elapsed.
+					if sess.haveOffhandWeapon() && offSpeed-now.Sub(sess.lastOffhandSwing) < attackDisplayDelay {
 						sess.lastOffhandSwing = now.Add(-(offSpeed - attackDisplayDelay))
 					}
 					sess.lastSwing = now
 					sess.executeMeleeSwing(ctx, target, protocol.BaseAttack)
+					// Player.cpp:1163 re-checks isAttackReady(OFF_ATTACK)
+					// after the base arm, so an off-hand delayed above
+					// does not swing on the same tick.
+					offReady = sess.haveOffhandWeapon() && now.Sub(sess.lastOffhandSwing) >= offSpeed
 				}
 
 				// Off-hand attack (dual-wielding)
 				if offReady {
-					if now.Sub(sess.lastSwing) < attackDisplayDelay {
+					// Player::Update (Player.cpp:1169-1174): the mirror
+					// arm, conditioned on the remaining main-hand timer.
+					if mainSpeed-now.Sub(sess.lastSwing) < attackDisplayDelay {
 						sess.lastSwing = now.Add(-(mainSpeed - attackDisplayDelay))
 					}
 					sess.lastOffhandSwing = now

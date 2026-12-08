@@ -4615,6 +4615,13 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		m.X, m.Y, m.Z, m.Orientation = x, y, z, o
 		m.Moving = false
+		// Unit::DisableSpline (Unit.cpp:572-576), called by
+		// NearTeleportTo (Unit.cpp:13334): clears
+		// MOVEMENTFLAG_SPLINE_ENABLED|MOVEMENTFLAG_FORWARD from
+		// m_movementInfo before SendTeleportPacket, so the teleport
+		// packet built from the stored acked info below never re-emits
+		// a spline the teleport just killed.
+		m.MovementInfo.Flags &^= movementSplineEnabled | movementForward
 		mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
 		phase := m.PhaseMask
 		// Unit::SendTeleportPacket (Unit.cpp:13353-13355) builds the

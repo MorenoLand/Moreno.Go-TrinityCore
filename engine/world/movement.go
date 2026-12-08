@@ -370,6 +370,11 @@ func (s *session) nearTeleportMove(x, y, z, orientation float32, keepTransport b
 		s.pendingTeleport = &pendingTeleportRequest{mapID: s.player.Map, x: x, y: y, z: z, orientation: orientation, stayOnTransport: keepTransport, near: true}
 		return
 	}
+	// Unit::NearTeleportTo (Unit.cpp:13332-13338) calls DisableSpline:
+	// a script spline in flight is finalized by the teleport, not left
+	// to expire — the packet-drop gate and GetMovementType stop
+	// reporting it at once.
+	s.clearPlayerScriptSplineStamp()
 	movement := s.movementInfoForCreate(*s.player)
 	movement.GUID = s.playerGUID
 	movement.Flags &= movementPlayerStatusMask

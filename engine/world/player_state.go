@@ -462,6 +462,13 @@ type playerState struct {
 	SecondDamageSchool              uint32
 	MinOffhandDamage                float32
 	MaxOffhandDamage                float32
+	// HasOffhandWeapon is Unit::haveOffhandWeapon (Unit.cpp:489-495)
+	// via GetWeaponForAttack(OFF_ATTACK, true) (Player.cpp:10083-10109):
+	// slot 16 holds a weapon-class item that is not broken. Maintained
+	// by calculatePlayerStats; the Min/MaxOffhandDamage and
+	// OffhandAttackTime defaults are seeded for every player and never
+	// read as an off-hand weapon.
+	HasOffhandWeapon                bool
 	OffhandAttackTime               uint32
 	MinOffhandSecondDamage          float32
 	MaxOffhandSecondDamage          float32
@@ -2589,6 +2596,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	}
 	state.MinOffhandDamage = 1.0
 	state.MaxOffhandDamage = 2.0
+	state.HasOffhandWeapon = false
 	state.MinOffhandSecondDamage = 0
 	state.MaxOffhandSecondDamage = 0
 	state.OffhandSecondDamageSchool = spellSchoolMaskNormal
@@ -2654,6 +2662,15 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		// gate on the disarm flags. Enchant stats ride the broken gate inside
 		// applyItemStatEnchantment (equipment_stats.go:481).
 		broken := item.broken()
+		// Unit::haveOffhandWeapon (Unit.cpp:489-495): the player arm is
+		// GetWeaponForAttack(OFF_ATTACK, true) (Player.cpp:10083-10109) —
+		// slot 16 holds a weapon-class item that is not broken. Shields
+		// and off-hand frills share slot 16 but are not weapons, and the
+		// disarm gate below does not apply: GetWeaponForAttack never
+		// consults the disarm flags.
+		if slot == 16 && item.Class == itemClassWeapon && !broken {
+			state.HasOffhandWeapon = true
+		}
 		if !broken && armor > 0 {
 			state.Armor += uint32(armor)
 		}

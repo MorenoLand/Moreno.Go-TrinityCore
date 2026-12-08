@@ -6973,6 +6973,10 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 		}
 		s.motionMu.Lock()
 	}
+	// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570) reads the
+	// pre-move interpolated position: snapshot it before the snap.
+	oldOrientation := motion.Orientation
+	onVehicle := motion.VehicleGUID != 0
 	motion.X, motion.Y, motion.Z = destX, destY, destZ
 	motion.Moving = true
 	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
@@ -7009,6 +7013,14 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	motion.ScriptMoveDestZ = destZ
 	motion.ScriptFollowInformed = false
 	s.motionMu.Unlock()
+	// Unit::Update (Unit.cpp:472-480) strips movement-interrupt auras
+	// on every tick while the spline runs; the atomic-spline model has
+	// no per-tick step, so the strip rides the launch like the poly
+	// leg — the straight-line fallthrough otherwise keeps a channel
+	// the spline should have broken.
+	turned := hasFacing && facing != oldOrientation
+	relocated := math.Abs(float64(destX-fromX)) > 0.001 || math.Abs(float64(destY-fromY)) > 0.001 || math.Abs(float64(destZ-fromZ)) > 0.001
+	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, flying, animTier, false)
 	// Creature::SignalFormationMovement (Creature.cpp:362-369): the point
 	// arm signals here too (PointMovementGenerator::DoInitialize :78);
@@ -7264,12 +7276,21 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	motion.ScriptMoveDestX = end.X
 	motion.ScriptMoveDestY = end.Y
 	motion.ScriptMoveDestZ = end.Z
-	if hasFacing {
+	// Unit::UpdateSplinePosition (Unit.cpp:553-554): while
+	// UNIT_STATE_CANNOT_TURN is set the spline orientation stays at the
+	// old facing. The aura-driven legs (stun/confuse/fear/possess auras)
+	// are not readable here — creatureHasAuraType takes auraMu, which
+	// must not nest inside the held motionMu — so the gate reads the
+	// script-state legs visible under this lock: the explicit
+	// ScriptUnitState bits (jumping/charging/rotating/focusing ride
+	// only there) plus the script stun/confuse/flee latches.
+	cannotTurn := motion.ScriptUnitState&unitStateCannotTurn != 0 || motion.ScriptStunned || motion.Confused || motion.Fleeing || now.Before(motion.FleeingUntil)
+	if hasFacing && !cannotTurn {
 		motion.Orientation = facing
 	}
 	// Unit::UpdatePosition thresholds (Unit.cpp:13401-13404): any XYZ
 	// delta past 0.001 relocates; any orientation change turns.
-	turned := hasFacing && facing != oldOrientation
+	turned := hasFacing && !cannotTurn && facing != oldOrientation
 	relocated := math.Abs(float64(end.X-curX)) > 0.001 || math.Abs(float64(end.Y-curY)) > 0.001 || math.Abs(float64(end.Z-curZ)) > 0.001
 	s.motionMu.Unlock()
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
@@ -8254,6 +8275,7 @@ func (s *Server) startCreatureSeekAssistance(ctx context.Context, motion *creatu
 	mapID, instanceID, rawGUID := motion.Map, motion.InstanceID, motion.GUID
 	phase := motion.PhaseMask
 	transportGUID := motion.TransportGUID
+	onVehicle := motion.VehicleGUID != 0
 	fromX, fromY, fromZ := motion.X, motion.Y, motion.Z
 	motion.X, motion.Y, motion.Z = x, y, z
 	motion.Moving = true
@@ -8263,6 +8285,10 @@ func (s *Server) startCreatureSeekAssistance(ctx context.Context, motion *creatu
 	motion.ScriptMoveExplicitSpeed = 0
 	motion.SeekAssistPending = true
 	s.motionMu.Unlock()
+	// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570): the seek
+	// leg is a direct snap with no poly launch to ride, so the strip
+	// runs here — a relocated creature loses MOVE-interrupt auras.
+	s.interruptCreatureMovementBasedAuras(motion, false, dist > 0.001, onVehicle)
 	s.broadcastMonsterMoveInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, x, y, z, duration, false, 0, false, phase, transportGUID)
 }
 
@@ -15961,9 +15987,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// advanced above, so the atomic-spline model synthesizes the
 		// arrival directly instead of silently dropping the node.
 		if motion.MoveType == 2 {
+			// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570):
+			// even this sub-0.5-unit snap relocates past the 0.001
+			// threshold, so the strip runs here like the direct leg.
+			curX, curY, curZ := motion.X, motion.Y, motion.Z
 			motion.X, motion.Y, motion.Z = destX, destY, destZ
 			motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
 			motion.Moving = false
+			s.interruptCreatureMovementBasedAuras(motion, false, math.Abs(float64(destX-curX)) > 0.001 || math.Abs(float64(destY-curY)) > 0.001 || math.Abs(float64(destZ-curZ)) > 0.001, motion.VehicleGUID != 0)
 			// The degenerate leg still starts the node (StartMove
 			// fires WaypointStarted ahead of the immediate arrival),
 			// so the start event precedes the arrival here as in C++.
@@ -16009,12 +16040,22 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	motion.MoveHeading = float32(math.Atan2(float64(destY-motion.Y), float64(destX-motion.X)))
 	motion.MoveVelocity = speed
 	motion.ScriptMoveExplicitSpeed = 0
+	// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570) reads the
+	// pre-move position: snapshot it before the broadcast/snap.
+	curX, curY, curZ := motion.X, motion.Y, motion.Z
+	oldOrientation := motion.Orientation
+	onVehicle := motion.VehicleGUID != 0
 	s.broadcastMonsterMoveFlagsInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, destX, destY, destZ, duration, walk, facing, hasFacing, motion.PhaseMask, motion.TransportGUID, false, animTier, false)
 	motion.X, motion.Y, motion.Z = destX, destY, destZ
 	motion.Moving = true
 	motion.ScriptMoveFromKnown = false
 	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
 	motion.WaitUntil = motion.MoveEnds.Add(wait)
+	// The direct leg has no poly launch to ride, so the strip runs
+	// here — same thresholds as launchCreaturePolySpline.
+	turned := hasFacing && facing != oldOrientation
+	relocated := math.Abs(float64(destX-curX)) > 0.001 || math.Abs(float64(destY-curY)) > 0.001 || math.Abs(float64(destZ-curZ)) > 0.001
+	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	// WaypointMovementGenerator::StartMove
 	// (WaypointMovementGenerator.cpp:289,327): the direct-leg launch
 	// fires AI->WaypointStarted(node id, path id) like the poly leg.

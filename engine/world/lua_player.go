@@ -3518,7 +3518,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// HasOffhandWeapon is Unit::haveOffhandWeapon (Unit.cpp): whether
 	// the player has an offhand weapon equipped, the session twin in
-	// combat.go (OffhandAttackTime/MaxOffhandDamage live state).
+	// combat.go (HasOffhandWeapon, maintained by calculatePlayerStats
+	// from the slot-16 item).
 	// Backs the Threat of Thassarian offhand gate
 	// (spell_dk.cpp:2456-2458), which a DB item-slot read can only
 	// approximate (shields and off-hand frills share slot 16).

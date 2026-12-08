@@ -117,6 +117,15 @@ func (s *session) launchPlayerJumpSpline(destX, destY, destZ, speedXY, speedZ fl
 	phase := s.currentPlayerPhaseMask()
 	fromX, fromY, fromZ := s.player.X, s.player.Y, s.player.Z
 	s.player.X, s.player.Y, s.player.Z = destX, destY, destZ
+	// Unit::Update (Unit.cpp:472-480) strips movement-interrupt auras
+	// on every tick while a player spline runs; the atomic-spline model
+	// has no per-tick step, so the MOVE strip rides the launch — a
+	// jump/knockback flight otherwise keeps a channel the flight
+	// should have broken. No TURNING strip: the flight changes no
+	// orientation.
+	if math.Abs(float64(destX-fromX)) > 0.001 || math.Abs(float64(destY-fromY)) > 0.001 || math.Abs(float64(destZ-fromZ)) > 0.001 {
+		s.removeAurasWithInterruptFlags(auraInterruptFlagMove)
+	}
 	s.playerScriptMoveType = movementGeneratorEffect
 	s.playerScriptMoveEnds = time.Now().Add(time.Duration(duration) * time.Millisecond)
 	s.server.broadcastMonsterMoveJumpInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, verticalAccel, phase, 0, false)
@@ -147,6 +156,21 @@ func playerFleeDestination(fromX, fromY, fromZ, enemyX, enemyY float32) (float32
 	}
 	const fleeDist = 24.0
 	return fromX + float32(dx/dist*fleeDist), fromY + float32(dy/dist*fleeDist), fromZ
+}
+
+// clearPlayerScriptSplineStamp finalizes the in-flight player script
+// spline (Unit::DisableSpline, Unit.cpp:572-576): the spline is done,
+// so the movement-packet drop gate (movement.go) stops dropping and
+// GetMovementType stops reporting the script move, and no late
+// MovementInform fires at the old expiry. Teleport only:
+// MotionMaster::Clear drops generators, not the spline in motion, so
+// clearPlayerScriptMoveSlots deliberately never touches this stamp.
+func (s *session) clearPlayerScriptSplineStamp() {
+	if s == nil {
+		return
+	}
+	s.playerScriptMoveType = 0
+	s.playerScriptMoveEnds = time.Time{}
 }
 
 // clearPlayerScriptMoveSlots drops the MoveChase / MoveFollow /

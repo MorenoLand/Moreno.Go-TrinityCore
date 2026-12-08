@@ -55,7 +55,13 @@ func (s *session) haveOffhandWeapon() bool {
 	if s == nil || s.player == nil {
 		return false
 	}
-	return s.player.OffhandAttackTime > 0 || s.player.MaxOffhandDamage > 0
+	// Unit::haveOffhandWeapon (Unit.cpp:489-495) via GetWeaponForAttack
+	// (Player.cpp:10083-10109): slot 16 must hold a weapon-class item
+	// that is not broken — the 1.0/2.0 Min/MaxOffhandDamage and 2000ms
+	// OffhandAttackTime defaults are seeded for every player and never
+	// read as an off-hand weapon. IsInFeralForm() returns nil there, so
+	// a shapeshifted druid has no off-hand weapon either.
+	return s.player.HasOffhandWeapon && !s.player.isInFeralForm()
 }
 
 // calcParryHastedRemaining computes new remaining attack swing time when a defender parries,
