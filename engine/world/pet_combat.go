@@ -2522,11 +2522,11 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			canBlock = false
 			canDodge = false
 		}
-		if targetSess.genericCastInProgress() || victimIsControlled(s, true, targetSess, combatTarget{}) {
+		if targetSess.nonMeleeCastInProgress() || victimIsControlled(s, true, targetSess, combatTarget{}) {
 			// Unit::RollMeleeOutcomeAgainst's casting/cc'd victim arm
-			// (Unit.cpp:2238-2242): a victim mid cast-bar or controlled
-			// (confused/stunned/fleeing — the 5/7/12 aura twin) cannot
-			// parry/block/dodge.
+			// (Unit.cpp:2238-2242): a victim mid cast-bar/channel or
+			// controlled (confused/stunned/fleeing — the 5/7/12 aura
+			// twin) cannot parry/block/dodge.
 			canParry = false
 			canBlock = false
 			canDodge = false

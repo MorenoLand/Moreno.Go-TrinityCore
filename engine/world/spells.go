@@ -36805,9 +36805,16 @@ func magicSpellHitResultFromBase(baseHitChance, bonusHit float64) uint8 {
 // A controlled victim (UNIT_STATE_CONTROLLED — confused/stunned/fleeing,
 // Unit.h:251) never deflects; Go twins the state through the 5/7/12 aura
 // check (victimIsControlled).
-func (s *session) spellDeflectedByVictim(ctx context.Context, targetGUID uint64, targetSess *session, casterX, casterY float32) bool {
+// spellDeflectChanceBP returns the victim's SPELL_AURA_DEFLECT_SPELLS (287)
+// total in percent units plus whether the C++ deflect gate passes
+// (Unit.cpp:2519-2526: victim not CONTROLLED, caster in the victim's front
+// 180-degree arc or the victim carries SPELL_AURA_IGNORE_HIT_DIRECTION
+// (288)). The MeleeSpellHitResult twin folds the total into the shared
+// roll; the MAGIC-class deflect leg rolls it separately through
+// spellDeflectedByVictim.
+func (s *session) spellDeflectChanceBP(ctx context.Context, targetGUID uint64, targetSess *session, casterX, casterY float32) (int32, bool) {
 	if s == nil {
-		return false
+		return 0, false
 	}
 	var deflectPct int32
 	var inFront bool
@@ -36820,7 +36827,7 @@ func (s *session) spellDeflectedByVictim(ctx context.Context, targetGUID uint64,
 	} else if s.server != nil {
 		tgt, ok := s.getCombatTarget(ctx, targetGUID)
 		if !ok {
-			return false
+			return 0, false
 		}
 		controlled = victimIsControlled(s.server, false, nil, tgt)
 		key := creatureAuraKeyForTarget(tgt)
@@ -36837,7 +36844,12 @@ func (s *session) spellDeflectedByVictim(ctx context.Context, targetGUID uint64,
 			s.server.auraMu.Unlock()
 		}
 	}
-	return !controlled && inFront && deflectPct > 0 && rand.Float64()*100 < float64(deflectPct)
+	return deflectPct, !controlled && inFront && deflectPct > 0
+}
+
+func (s *session) spellDeflectedByVictim(ctx context.Context, targetGUID uint64, targetSess *session, casterX, casterY float32) bool {
+	deflectPct, gated := s.spellDeflectChanceBP(ctx, targetGUID, targetSess, casterX, casterY)
+	return gated && rand.Float64()*100 < float64(deflectPct)
 }
 
 // applyHealAbsorb mirrors Unit::CalcHealAbsorb (Unit.cpp:2067-2113):
@@ -36896,7 +36908,7 @@ func (s *session) spellMechanicResistChance(ctx context.Context, spell wotlk.Spe
 	var resist int32
 	for _, eff := range spell.Effects {
 		if eff.Effect == 0 {
-			continue
+			break
 		}
 		mech := eff.Mechanic
 		if mech == 0 {
@@ -36912,6 +36924,41 @@ func (s *session) spellMechanicResistChance(ctx context.Context, spell wotlk.Spe
 			if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
 				total = s.server.creatureAuraTypeSumByMisc(creatureAuraKeyForTarget(tgt), spellAuraModMechanicResistance, int32(mech))
 			}
+		}
+		if total > resist {
+			resist = total
+		}
+	}
+	if resist < 0 {
+		return 0
+	}
+	return resist
+}
+
+// mechanicResistChanceForTarget is the Server-side Unit::GetMechanicResistChance
+// (Unit.cpp:2439-2459) fold for an already-resolved victim, used by the
+// creature MeleeSpellHitResult twin: the strongest
+// SPELL_AURA_MOD_MECHANIC_RESISTANCE (117) total for any of the spell's
+// per-effect mechanics, in percent units, clamped at 0. The loop breaks at
+// the first empty effect slot like C++ (Unit.cpp:2447-2448).
+func (s *Server) mechanicResistChanceForTarget(spell wotlk.Spell, isPlayerVictim bool, victimSess *session, victimKey creatureAuraKey) int32 {
+	var resist int32
+	for _, eff := range spell.Effects {
+		if eff.Effect == 0 {
+			break
+		}
+		mech := eff.Mechanic
+		if mech == 0 {
+			mech = spell.Mechanic
+		}
+		if mech == 0 {
+			continue
+		}
+		var total int32
+		if isPlayerVictim && victimSess != nil {
+			total = victimSess.totalAuraModifierByMiscValue(spellAuraModMechanicResistance, int32(mech))
+		} else if s != nil {
+			total = s.creatureAuraTypeSumByMisc(victimKey, spellAuraModMechanicResistance, int32(mech))
 		}
 		if total > resist {
 			resist = total
@@ -37081,9 +37128,9 @@ func (srv *Server) spellTakenBlockAmountFrom(target combatTarget, isPlayerVictim
 			return 0, false
 		}
 		// IsNonMeleeSpellCast(false) || HasUnitState(UNIT_STATE_CONTROLLED):
-		// a victim mid cast-bar or CC'd (confused/stunned/fleeing) cannot
-		// block (Unit.cpp:2417-2420).
-		if vicSess.genericCastInProgress() || victimIsControlled(srv, true, vicSess, target) {
+		// a victim mid cast-bar/channel or CC'd (confused/stunned/fleeing)
+		// cannot block (Unit.cpp:2417-2420).
+		if vicSess.nonMeleeCastInProgress() || victimIsControlled(srv, true, vicSess, target) {
 			return 0, false
 		}
 	}
@@ -37143,7 +37190,7 @@ func (srv *Server) spellTakenBlockAmountFrom(target combatTarget, isPlayerVictim
 	if isPlayerVictim {
 		blockChanceBP = int32(math.Round(float64(vicSess.player.BlockPercentage)*100)) + skillDiff*4
 	} else {
-		blockChanceBP = 500 + creatureAuraModifierSum(srv, creatureAuraKeyForTarget(target), spellAuraModBlockPercent) + skillDiff*10
+		blockChanceBP = 500 + creatureAuraModifierSum(srv, creatureAuraKeyForTarget(target), spellAuraModBlockPercent)*100 + skillDiff*10
 	}
 	if blockChanceBP <= 0 || rand.IntN(10000) >= int(blockChanceBP) {
 		return 0, false
@@ -37282,13 +37329,14 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 	}
 
 	// A victim that is casting or CC'd cannot avoid (Unit.cpp:2510-2515).
-	// The cast-bar half bridges via genericCastInProgress (the
-	// IsNonMeleeSpellCast(false) analog) for player victims and
-	// motion.CastingUntil for creature victims; the UNIT_STATE_CONTROLLED
-	// half bridges via the 5/7/12 aura twin (victimIsControlled).
+	// The cast half bridges via nonMeleeCastInProgress (the
+	// IsNonMeleeSpellCast(false) analog: cast-bar plus channel) for player
+	// victims and motion.CastingUntil for creature victims; the
+	// UNIT_STATE_CONTROLLED half bridges via the 5/7/12 aura twin
+	// (victimIsControlled).
 	noAvoid := false
 	if isPlayerVictim && targetSess != nil {
-		noAvoid = targetSess.genericCastInProgress() || victimIsControlled(s.server, true, targetSess, combatTarget{})
+		noAvoid = targetSess.nonMeleeCastInProgress() || victimIsControlled(s.server, true, targetSess, combatTarget{})
 	} else if !isPlayerVictim && s.server != nil {
 		if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
 			if tm := s.server.findCreatureMotion(tgt.Map, tgt.InstanceID, tgt.GUID); tm != nil && time.Now().Before(tm.CastingUntil) {
@@ -37376,11 +37424,14 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 	}
 
 	if ranged {
-		// Deflect (Unit.cpp:2519-2526): ranged-weapon spells roll the
-		// victim's SPELL_AURA_DEFLECT_SPELLS (287) total after the resist
+		// Deflect (Unit.cpp:2519-2526): ranged-weapon spells fold the
+		// victim's SPELL_AURA_DEFLECT_SPELLS (287) total into the shared
 		// roll, gated on the caster in the victim's front arc (or 288).
-		if s.player != nil && s.spellDeflectedByVictim(ctx, targetGUID, targetSess, s.player.X, s.player.Y) {
-			return protocol.SpellMissDeflect
+		if deflectPct, gated := s.spellDeflectChanceBP(ctx, targetGUID, targetSess, s.player.X, s.player.Y); gated {
+			tmp += deflectPct * 100
+			if roll < int(tmp) {
+				return protocol.SpellMissDeflect
+			}
 		}
 		return protocol.SpellMissNone
 	}
@@ -37398,7 +37449,7 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 	// their derived PLAYER_DODGE_PERCENTAGE with the 0.04%/skill-point arm;
 	// creatures the 5% base with the 0.1%/skill-point arm (both piecewise
 	// arms reduce to 50*leveldif basis points, Unit.cpp:2676-2681).
-	if canDodge && (isPlayerVictim || targetLevel >= 10) {
+	if canDodge {
 		dodgeChance := int32(0)
 		if isPlayerVictim && targetSess != nil && targetSess.player != nil {
 			dodgeChance = int32(math.Round(float64(targetSess.player.DodgePercentage)*100)) + leveldif*20
@@ -37428,7 +37479,7 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 	// the victim's derived PLAYER_PARRY_PERCENTAGE. Creature victims:
 	// 5% + skillDiff*0.1% (diff<=10) or 1% + (diff-10)*1.6% (diff>10)
 	// (Unit.cpp:2722-2728).
-	if canParry && (isPlayerVictim || targetLevel >= 10) {
+	if canParry {
 		parryChance := int32(0)
 		if isPlayerVictim && targetSess != nil && targetSess.player != nil {
 			parryChance = int32(math.Round(float64(targetSess.player.ParryPercentage)*100)) + leveldif*20

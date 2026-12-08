@@ -162,6 +162,31 @@ func (s *Server) sendDamageShieldImmune(victim, attacker damageShieldSide, spell
 	}
 }
 
+// sendDamageShieldSpellMiss mirrors the SendSpellMiss leg of the
+// damage-shield roll (Unit.cpp:1569-1570): SMSG_SPELLLOGMISS naming the
+// attacker, to the holder's visibility set. A player holder writes its own
+// copy through its session; a creature holder broadcasts from its motion
+// position, like sendDamageShieldImmune.
+func (s *Server) sendDamageShieldSpellMiss(victim, attacker damageShieldSide, spellID uint32, missInfo uint8) {
+	if s == nil {
+		return
+	}
+	if victim.isPlayer && victim.sess != nil && victim.sess.player != nil {
+		victim.sess.sendSpellMiss(attacker.guid(), spellID, missInfo)
+		return
+	}
+	if m := s.findCreatureMotion(victim.key.Map, victim.key.InstanceID, victim.key.GUID); m != nil {
+		pkt := protocol.NewBuffer(30)
+		pkt.WriteU32(spellID)
+		pkt.WriteU64(victim.guid())
+		pkt.WriteU8(0)
+		pkt.WriteU32(1)
+		pkt.WriteU64(attacker.guid())
+		pkt.WriteU8(missInfo)
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLLOGMISS), pkt.Bytes(), m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
+	}
+}
+
 // applyOneDamageShield resolves and deals a single shield strike
 // (Unit.cpp:1564-1600).
 func (s *Server) applyOneDamageShield(ctx context.Context, victim, attacker damageShieldSide, sh damageShieldAura) {
@@ -176,13 +201,24 @@ func (s *Server) applyOneDamageShield(ctx context.Context, victim, attacker dama
 		// lookup's evade handling at the call sites' damage gate.
 		return
 	}
-	// Unit.cpp:1566-1571: the shield can be resisted — binary SpellHitResult
-	// from the holder. Creature holders have no Go spell-hit model, so the
-	// roll runs only for player holders (documented delta).
+	// Unit.cpp:1566-1571: the shield can be resisted — the holder's binary
+	// SpellHitResult against the attacker (miss -> SendSpellMiss, skip).
+	// Player holders roll the hit-chance boolean; creature holders route
+	// the shield's DmgClass through serverCreatureSpellMissVerdict
+	// (Unit.cpp:2478 / Object.cpp:2652-2666).
 	if victim.isPlayer && victim.sess != nil {
 		if !victim.sess.rollSpellHit(level, attacker.isPlayer) {
 			victim.sess.sendSpellMiss(attacker.guid(), sh.spellID, protocol.SpellMissMiss)
 			return
+		}
+	} else if !victim.isPlayer && s != nil && s.Data != nil {
+		if m := s.findCreatureMotion(victim.key.Map, victim.key.InstanceID, victim.key.GUID); m != nil {
+			if spell, found, err := s.Data.Spell(sh.spellID); err == nil && found {
+				if missInfo := s.serverCreatureSpellMissVerdict(ctx, m, spell, attacker.guid()); missInfo != protocol.SpellMissNone {
+					s.sendDamageShieldSpellMiss(victim, attacker, sh.spellID, missInfo)
+					return
+				}
+			}
 		}
 	}
 	// Unit.cpp:1573-1577: immunity check. Matches the direct-spell path's

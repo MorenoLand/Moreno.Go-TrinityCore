@@ -3176,9 +3176,8 @@ func (s *Server) serverCreatureSpellMissVerdict(ctx context.Context, m *creature
 // (Unit.cpp:2478-2619) with the session twin's construction
 // (meleeSpellHitResult, spells.go) re-based on the creature motion —
 // attacker level/position and creature aura sums instead of the session
-// player's. Single roll MISS > (RESIST unbridged) > DEFLECT (ranged) /
-// DODGE > PARRY > BLOCK (melee), in C++ order. Deltas vs C++: the mechanic
-// resist roll has no Go model; GetSpellModOwner resolves the owner player
+// player's. Single roll MISS > RESIST > DEFLECT (ranged) /
+// DODGE > PARRY > BLOCK (melee), in C++ order. Deltas vs C++: GetSpellModOwner resolves the owner player
 // for a pet/totem caster (Object.cpp:2246), so the SPELLMOD_RESIST_MISS_CHANCE
 // fold below runs for them; m_modMelee/RangedHitChance
 // has no creature model; GetUnitMissChance's player-defense and
@@ -3288,6 +3287,14 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 	if roll < int(tmp) {
 		return protocol.SpellMissMiss
 	}
+	// Mechanic resist (Unit.cpp:2504-2507): victim->GetMechanicResistChance,
+	// folded into the shared roll ahead of the IMPOSSIBLE early return.
+	if resistChance := s.mechanicResistChanceForTarget(spell, isPlayerVictim, victimSess, victimKey); resistChance > 0 {
+		tmp += resistChance * 100
+		if roll < int(tmp) {
+			return protocol.SpellMissResist
+		}
+	}
 	if spell.Attributes&spellAttr0ImpossibleDodgeParryBlock != 0 {
 		return protocol.SpellMissNone
 	}
@@ -3298,7 +3305,7 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 	noAvoid := false
 	if isPlayerVictim && victimSess != nil {
 		controlled = victimIsControlled(s, true, victimSess, combatTarget{})
-		noAvoid = victimSess.genericCastInProgress() || controlled
+		noAvoid = victimSess.nonMeleeCastInProgress() || controlled
 	} else if victimMotion != nil {
 		victimTarget := combatTarget{GUID: victimMotion.GUID, Map: victimMotion.Map, InstanceID: victimMotion.InstanceID, X: victimMotion.X, Y: victimMotion.Y, Orientation: victimMotion.Orientation}
 		controlled = victimIsControlled(s, false, nil, victimTarget)
@@ -3391,7 +3398,7 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 	}
 	s.applyCreatureIgnoreCombatResultAuras(casterKey, spell, &canDodge, &canParry, &canBlock)
 	expertiseBP := s.creatureExpertiseReductionBP(casterKey)
-	if canDodge && (isPlayerVictim || victimLevel >= 10) {
+	if canDodge {
 		var dodgeChance int32
 		if isPlayerVictim && victimSess != nil && victimSess.player != nil {
 			dodgeChance = int32(math.Round(float64(victimSess.player.DodgePercentage)*100)) + leveldif*20
@@ -3408,7 +3415,7 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 			return protocol.SpellMissDodge
 		}
 	}
-	if canParry && (isPlayerVictim || victimLevel >= 10) {
+	if canParry {
 		var parryChance int32
 		if isPlayerVictim && victimSess != nil && victimSess.player != nil {
 			parryChance = int32(math.Round(float64(victimSess.player.ParryPercentage)*100)) + leveldif*20
