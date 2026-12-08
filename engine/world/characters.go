@@ -2417,6 +2417,21 @@ func (s *session) sendLoginMovementDirectStates() error {
 			if !s.loginAuraHasEffectType(aura, auraType) {
 				continue
 			}
+			// The login-time aura re-apply is the C++ aura-apply leg
+			// (SpellAuraEffects.cpp:2649-2705): the movement slots are
+			// the Unit:: no-change gates, so a later script set sees
+			// the aura-driven state instead of re-sending; the hover
+			// fold runs before the broadcast so it banks the folded Z
+			// (Unit.cpp:13790-13791).
+			switch auraType {
+			case auraWaterWalk:
+				s.player.WaterWalking = true
+			case auraFeatherFall:
+				s.player.FeatherFalling = true
+			case auraHover:
+				s.player.Hovering = true
+				s.playerHoverHeightFold(true)
+			}
 			packet := protocol.NewBuffer(packedGUIDSize(s.playerGUID) + 4)
 			packet.WritePackedGUID(s.playerGUID)
 			packet.WriteU32(0)

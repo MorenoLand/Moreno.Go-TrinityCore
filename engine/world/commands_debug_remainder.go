@@ -1040,6 +1040,9 @@ func (s *session) debugSetPlayerMoveflags(target *session, moveFlags uint32, mov
 		statusChanged = true
 	}
 	if current&debugMoveFlagFallingSlow != newFlags&debugMoveFlagFallingSlow {
+		if target.player != nil {
+			target.player.FeatherFalling = newFlags&debugMoveFlagFallingSlow != 0
+		}
 		if newFlags&debugMoveFlagFallingSlow != 0 {
 			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_FEATHER_FALL))
 		} else {

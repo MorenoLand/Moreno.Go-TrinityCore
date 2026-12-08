@@ -40344,22 +40344,35 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	}
 	// AuraEffect::HandleAuraWaterWalk remove leg (SpellAuraEffects.cpp:2652-2661)
 	// -> Player::SetWaterWalking(false): SMSG_MOVE_LAND_WALK to self plus
-	// the MSG_MOVE_WATER_WALK clear to the set.
-	if wasWaterWalk && !s.hasAuraType(spellAuraWaterWalk) && s.player != nil {
+	// the MSG_MOVE_WATER_WALK clear to the set. The WaterWalking slot is
+	// the Unit::SetWaterWalking no-change gate (Unit.cpp:13757): when the
+	// flag is already clear C++ sends nothing.
+	if wasWaterWalk && !s.hasAuraType(spellAuraWaterWalk) && s.player != nil && s.player.WaterWalking {
+		s.player.WaterWalking = false
 		s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_LAND_WALK))
 		s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_WATER_WALK, 0)
 	}
 	// AuraEffect::HandleAuraFeatherFall remove leg (SpellAuraEffects.cpp:2671-2684)
 	// -> Player::SetFeatherFall(false): SMSG_MOVE_NORMAL_FALL to self plus
-	// the MSG_MOVE_FEATHER_FALL clear to the set. The SetFallInformation(0, z)
-	// fall-info reset has no Go model.
-	if wasFeatherFall && !s.hasAuraType(spellAuraFeatherFall) && s.player != nil {
+	// the MSG_MOVE_FEATHER_FALL clear to the set, then the
+	// SetFallInformation(0, z) fall-info reset ("start fall from current
+	// height", :2683-2684) — lastFallZ/lastFallTime, the
+	// startFallAfterFlightLoss idiom. The FeatherFalling slot is the
+	// Unit::SetFeatherFall no-change gate (Unit.cpp:13769).
+	if wasFeatherFall && !s.hasAuraType(spellAuraFeatherFall) && s.player != nil && s.player.FeatherFalling {
+		s.player.FeatherFalling = false
 		s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_NORMAL_FALL))
 		s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_FEATHER_FALL, 0)
+		s.lastFallZ, s.lastFallTime = s.player.Z, 0
 	}
 	// AuraEffect::HandleAuraHover remove leg (SpellAuraEffects.cpp:2692-2704):
 	// SMSG_MOVE_UNSET_HOVER to self plus the MSG_MOVE_HOVER clear to the set.
-	if wasHover && !s.hasAuraType(spellAuraHover) && s.player != nil {
+	// The Hovering slot is the Unit::SetHover no-change gate (Unit.cpp:13781);
+	// the fold is the hover-height descent arm (Unit.cpp:13795-13801), run
+	// before the packets like the script bridge.
+	if wasHover && !s.hasAuraType(spellAuraHover) && s.player != nil && s.player.Hovering {
+		s.player.Hovering = false
+		s.playerHoverHeightFold(false)
 		s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_UNSET_HOVER))
 		s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_HOVER, 0)
 	}
@@ -44190,26 +44203,44 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// (SpellAuraEffects.cpp:2649-2664) -> Player::SetWaterWalking
 			// (Player.cpp:26891): SMSG_MOVE_WATER_WALK to self plus
 			// MSG_MOVE_WATER_WALK to the set. Login-time bridging exists in
-			// characters.go; this is the mid-session path.
-			targetSess.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_WATER_WALK))
-			targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_WATER_WALK, 0x10000000)
+			// characters.go; this is the mid-session path. The slot is the
+			// Unit::SetWaterWalking no-change gate (Unit.cpp:13757): a
+			// second concurrent aura sends nothing, and the slot is what
+			// the script bridge and the remove leg read.
+			if !targetSess.player.WaterWalking {
+				targetSess.player.WaterWalking = true
+				targetSess.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_WATER_WALK))
+				targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_WATER_WALK, 0x10000000)
+			}
 		}
 		if eff.Aura == spellAuraFeatherFall {
 			// AuraEffect::HandleAuraFeatherFall apply leg
 			// (SpellAuraEffects.cpp:2666-2685) -> Player::SetFeatherFall
 			// (Player.cpp:26908): SMSG_MOVE_FEATHER_FALL to self plus
-			// MSG_MOVE_FEATHER_FALL to the set.
-			targetSess.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_FEATHER_FALL))
-			targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_FEATHER_FALL, 0x20000000)
+			// MSG_MOVE_FEATHER_FALL to the set. The FeatherFalling slot
+			// is the Unit::SetFeatherFall no-change gate (Unit.cpp:13769):
+			// a second concurrent aura sends nothing.
+			if !targetSess.player.FeatherFalling {
+				targetSess.player.FeatherFalling = true
+				targetSess.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_FEATHER_FALL))
+				targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_FEATHER_FALL, 0x20000000)
+			}
 		}
 		if eff.Aura == spellAuraHover {
 			// AuraEffect::HandleAuraHover apply leg
 			// (SpellAuraEffects.cpp:2687-2705) -> Unit::SetHover: the client
 			// legs are SMSG_MOVE_SET_HOVER to self plus MSG_MOVE_HOVER to
-			// the set, mirroring the login-time bridge in characters.go. The
-			// hover-height ascent arm (Unit.cpp:13790-13791) has no Go model.
-			targetSess.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_SET_HOVER))
-			targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_HOVER, 0x40000000)
+			// the set, mirroring the login-time bridge in characters.go.
+			// The Hovering slot is the Unit::SetHover no-change gate
+			// (Unit.cpp:13781); the fold is the hover-height ascent arm
+			// (Unit.cpp:13790-13791), run before the packets like the
+			// script bridge so the broadcast banks the folded Z.
+			if !targetSess.player.Hovering {
+				targetSess.player.Hovering = true
+				targetSess.playerHoverHeightFold(true)
+				targetSess.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_SET_HOVER))
+				targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_HOVER, 0x40000000)
+			}
 		}
 		if eff.Aura == spellAuraModUnattackable {
 			// AuraEffect::HandleModUnattackable apply leg

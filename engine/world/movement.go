@@ -1628,8 +1628,11 @@ func (s *session) sanitizeMovementFlags(flags uint32) uint32 {
 	if flags&movementWaterWalking != 0 && !s.hasAuraType(spellAuraWaterWalk) && !s.hasAuraType(spellAuraGhost) && !(s.player != nil && s.player.WaterWalking) {
 		flags &^= movementWaterWalking
 	}
-	// Cannot feather fall without SPELL_AURA_FEATHER_FALL (WorldSession.cpp:996-998).
-	if flags&movementFallingSlow != 0 && !s.hasAuraType(spellAuraFeatherFall) {
+	// Cannot feather fall without SPELL_AURA_FEATHER_FALL (WorldSession.cpp:996-998),
+	// or a script-set feather-fall flag (playerState.FeatherFalling,
+	// Unit::SetFeatherFall twin — the same script-flag exception as the
+	// water-walk/hover gates above).
+	if flags&movementFallingSlow != 0 && !s.hasAuraType(spellAuraFeatherFall) && !(s.player != nil && s.player.FeatherFalling) {
 		flags &^= movementFallingSlow
 	}
 	// SPLINE_ENABLED is stripped unless the mover's spline is initialized and

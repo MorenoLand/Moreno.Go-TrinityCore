@@ -2323,10 +2323,11 @@ func (s *session) luaPlayer() *scripting.Object {
 	// auras only) and the sanitizeMovementFlags gate honors it,
 	// so client movement packets carrying the flag survive while
 	// the slot stands. No-op on unchanged, per the C++ early-out.
-	// DELTA: a script false does not clear the flag in the
-	// sanitize gate while a water-walk aura stands (the aura leg
-	// re-asserts on its own packets); the slot itself follows
-	// the C++ flag write.
+	// The slot is the single C++ flag: the aura legs route through
+	// it (apply sets, remove clears — spells.go), so the no-op gate
+	// reads live flag state. DELTA: a script false does not clear
+	// the flag in the sanitize gate while a water-walk aura stands
+	// (the aura leg re-asserts on its own packets).
 	methods["SetWaterWalk"] = func(_ context.Context, args []any) ([]any, error) {
 		enable := true
 		if len(args) >= 1 && args[0] != nil {
@@ -2364,12 +2365,12 @@ func (s *session) luaPlayer() *scripting.Object {
 	// SetAnimationTier (unlike Creature::SetHover, Creature.cpp:3111-3118).
 	// Eluna exposes SetHover on Creature only (LuaFunctions.cpp:792,
 	// CreatureMethods.h:1131); like the creature EnterVehicle arm, this is
-	// a Go-surface bridge on the C++ Player method. DELTAS: the no-op gate
-	// reads the script slot only — a hover-aura-driven hover is invisible
-	// to it, as in the SetWaterWalk arm above, and the aura remove leg
-	// clears aura-driven hover itself; C++ strips script-set hover from
-	// client movement packets without an aura (WorldSession.cpp:967-968),
-	// Go honors the slot instead, the WaterWalking exception's precedent.
+	// a Go-surface bridge on the C++ Player method. The slot is the single
+	// C++ flag: the aura legs route through it (apply sets and folds,
+	// remove clears and folds — spells.go), so the no-op gate reads live
+	// flag state. DELTA: C++ strips script-set hover from client movement
+	// packets without an aura (WorldSession.cpp:967-968), Go honors the
+	// slot instead, the WaterWalking exception's precedent.
 	methods["SetHover"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return nil, fmt.Errorf("SetHover requires a bool, got no args")

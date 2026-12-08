@@ -760,11 +760,26 @@ func (s *session) sendRuntimeFlightState() {
 	if canFly {
 		_ = s.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), packet.Bytes(), true)
 		if canFly != wasFlying {
+			// Unit::SetCanFly enable (Unit.cpp:13746-13747) clears
+			// MOVEMENTFLAG_FALLING in the stored movement info; the
+			// banked snapshot is the Go store, so clear it before the
+			// broadcast banks the word.
+			s.movementMu.Lock()
+			s.lastMovementInfo.Flags &^= movementFalling
+			s.movementMu.Unlock()
 			s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
 		}
 	} else {
 		_ = s.write(uint16(protocol.OpcodeSMSG_MOVE_UNSET_CAN_FLY), packet.Bytes(), true)
 		if canFly != wasFlying {
+			// Unit::SetCanFly disable (Unit.cpp:13751) removes CAN_FLY |
+			// MOVEMENTFLAG_MASK_MOVING_FLY (FLYING | ASCENDING |
+			// DESCENDING, UnitDefines.h:258-259); the broadcast masks
+			// only the CAN_FLY bit, so clear the fly-movement bits
+			// from the banked snapshot first.
+			s.movementMu.Lock()
+			s.lastMovementInfo.Flags &^= movementFlying | movementAscending | movementDescending
+			s.movementMu.Unlock()
 			s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0)
 		}
 		// SpellAuraEffects.cpp:2636-2645, :3040-3047 (fly-aura remove

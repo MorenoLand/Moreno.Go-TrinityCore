@@ -226,6 +226,12 @@ type playerState struct {
 	// value does not survive a relog. The sanitizeMovementFlags
 	// gate honors it alongside the aura leg.
 	Hovering bool
+	// FeatherFalling is the Unit::SetFeatherFall script flag
+	// (Unit.cpp:13767, Player.cpp:26908): session-only, like
+	// WaterWalking above — login recomputes the flag from auras
+	// only, so a script-set value does not survive a relog. The
+	// sanitizeMovementFlags gate honors it alongside the aura leg.
+	FeatherFalling bool
 	// ThreatMgr is the player's Unit::m_threatManager (Unit.h:1827):
 	// every Unit carries one, including players — but a player can
 	// never hold refs in it (ThreatManager::CanHaveThreatList,
@@ -3853,6 +3859,20 @@ func (s *session) CharGuild(ctx context.Context, state *playerState) error {
 	}
 	if err != nil {
 		if isMissingColumn(err) || strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			return nil
+		}
+		return err
+	}
+	// CharacterHandler.cpp:793-801 (login self-heal): a guild_member row
+	// whose guild row is gone clears the session guild id — every later
+	// GetGuild() returns null. Without the check an orphaned membership
+	// keeps GuildID != 0 for the whole session and passes engine-side
+	// GuildID != 0 gates C++ closes. C++ does not delete the orphaned
+	// member row here, so neither does Go.
+	var guildExists int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT 1 FROM guild WHERE guildid = ? LIMIT 1", guildID).Scan(&guildExists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) || isMissingColumn(err) || strings.Contains(strings.ToLower(err.Error()), "no such table") {
+			s.debug("guild member row without guild row, clearing guild id", "guild_id", guildID, "guid", state.GUID)
 			return nil
 		}
 		return err
