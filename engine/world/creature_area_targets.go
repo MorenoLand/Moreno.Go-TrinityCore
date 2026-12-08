@@ -3316,6 +3316,15 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 		canParry = false
 		canBlock = false
 	}
+	// Unit::GetUnitParryChance (Unit.cpp:2712-2716): a player victim
+	// parries only with the learned skill (CanParry, set by
+	// SPELL_EFFECT_PARRY) — without it neither the
+	// PLAYER_PARRY_PERCENTAGE arm nor the skill arm fires. Level 0 is an
+	// unloaded record and keeps the legacy allow.
+	if isPlayerVictim && victimSess != nil && victimSess.player != nil &&
+		victimSess.player.Level != 0 && !victimSess.player.CanParry {
+		canParry = false
+	}
 	var victimDodgeBonusBP, victimParryBonusBP, victimBlockBonusBP int32
 	if !isPlayerVictim && victimMotion != nil {
 		if s.isTotemGUID(targetGUID) {

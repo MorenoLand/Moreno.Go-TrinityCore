@@ -10123,7 +10123,12 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		targetLevel = target.Level
 	}
 	canBlock := isPlayerVictim && target.Sess.player.CanBlock && target.Sess.player.Block > 0
-	canParry := isPlayerVictim && (target.Sess.player.Level >= 10 || target.Sess.player.Level == 0)
+	// Unit::GetUnitParryChance (Unit.cpp:2712-2716): a player victim
+	// parries only with the learned skill (CanParry, set by
+	// SPELL_EFFECT_PARRY) — without it neither the
+	// PLAYER_PARRY_PERCENTAGE arm nor the skill arm fires. Level 0 is
+	// an unloaded record and keeps the legacy allow.
+	canParry := isPlayerVictim && (target.Sess.player.Level == 0 || target.Sess.player.CanParry)
 	canDodge := true
 	if isPlayerVictim {
 		// Player defender cannot block, parry, or dodge if creature is attacking from behind

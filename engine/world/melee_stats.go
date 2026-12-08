@@ -10,18 +10,22 @@ import (
 
 // Combat rating indices for melee/ranged matching TrinityCore SharedDefines.h:1760-1790
 const (
-	CombatRatingDefenseSkill     uint8 = 1  // CR_DEFENSE_SKILL
-	CombatRatingDodge            uint8 = 2  // CR_DODGE
-	CombatRatingParry            uint8 = 3  // CR_PARRY
-	CombatRatingBlock            uint8 = 4  // CR_BLOCK
-	CombatRatingHitMelee         uint8 = 5  // CR_HIT_MELEE
-	CombatRatingHitRanged        uint8 = 6  // CR_HIT_RANGED
-	CombatRatingCritMelee        uint8 = 8  // CR_CRIT_MELEE
-	CombatRatingCritRanged       uint8 = 9  // CR_CRIT_RANGED
-	CombatRatingHasteMelee       uint8 = 17 // CR_HASTE_MELEE
-	CombatRatingHasteRanged      uint8 = 18 // CR_HASTE_RANGED
-	CombatRatingExpertise        uint8 = 23 // CR_EXPERTISE
-	CombatRatingArmorPenetration uint8 = 24 // CR_ARMOR_PENETRATION
+	CombatRatingWeaponSkill         uint8 = 0  // CR_WEAPON_SKILL
+	CombatRatingDefenseSkill        uint8 = 1  // CR_DEFENSE_SKILL
+	CombatRatingDodge               uint8 = 2  // CR_DODGE
+	CombatRatingParry               uint8 = 3  // CR_PARRY
+	CombatRatingBlock               uint8 = 4  // CR_BLOCK
+	CombatRatingHitMelee            uint8 = 5  // CR_HIT_MELEE
+	CombatRatingHitRanged           uint8 = 6  // CR_HIT_RANGED
+	CombatRatingCritMelee           uint8 = 8  // CR_CRIT_MELEE
+	CombatRatingCritRanged          uint8 = 9  // CR_CRIT_RANGED
+	CombatRatingHasteMelee          uint8 = 17 // CR_HASTE_MELEE
+	CombatRatingHasteRanged         uint8 = 18 // CR_HASTE_RANGED
+	CombatRatingWeaponSkillMainhand uint8 = 20 // CR_WEAPON_SKILL_MAINHAND
+	CombatRatingWeaponSkillOffhand  uint8 = 21 // CR_WEAPON_SKILL_OFFHAND
+	CombatRatingWeaponSkillRanged   uint8 = 22 // CR_WEAPON_SKILL_RANGED
+	CombatRatingExpertise           uint8 = 23 // CR_EXPERTISE
+	CombatRatingArmorPenetration    uint8 = 24 // CR_ARMOR_PENETRATION
 )
 
 // getMeleeHitPct returns the bonus melee hit percentage from gear rating.

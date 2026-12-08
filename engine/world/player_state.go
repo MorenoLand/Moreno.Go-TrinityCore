@@ -3206,6 +3206,25 @@ func (s *session) calculatePlayerCritFields(ctx context.Context, state *playerSt
 		state.MeleeCrit = base + ratingBonus(8) + s.playerAuraModifierWeaponFit(ctx, spellAuraModWeaponCritPercent, protocol.BaseAttack) + critPctAura
 		state.RangedCrit = base + ratingBonus(9) + s.playerAuraModifierWeaponFit(ctx, spellAuraModWeaponCritPercent, protocol.RangedAttack) + critPctAura
 		state.OffhandCrit = base + ratingBonus(8) + s.playerAuraModifierWeaponFit(ctx, spellAuraModWeaponCritPercent, protocol.OffAttack) + critPctAura
+		// Player::UpdateCritPercentage (StatSystem.cpp:654): the crit
+		// chance moves with the weapon skill for the attack type,
+		// (weaponSkill - maxSkill) * 0.04, against a null target so the
+		// current skill reads (not the PvP max). The field clamps at
+		// zero (StatSystem.cpp:659) — an off-hand with no weapon reads
+		// skill 0, so OffhandCrit zeroes there, like C++.
+		maxSkill := float32(level) * 5
+		state.MeleeCrit += (float32(s.weaponSkillValue(ctx, protocol.BaseAttack, false)) - maxSkill) * 0.04
+		state.RangedCrit += (float32(s.weaponSkillValue(ctx, protocol.RangedAttack, false)) - maxSkill) * 0.04
+		state.OffhandCrit += (float32(s.weaponSkillValue(ctx, protocol.OffAttack, false)) - maxSkill) * 0.04
+		if state.MeleeCrit < 0 {
+			state.MeleeCrit = 0
+		}
+		if state.RangedCrit < 0 {
+			state.RangedCrit = 0
+		}
+		if state.OffhandCrit < 0 {
+			state.OffhandCrit = 0
+		}
 	}
 	// Mirrors TrinityCore Player::UpdateSpellCritChance (StatSystem.cpp:819):
 	// school 0 (SPELL_SCHOOL_NORMAL) is zeroed; other schools sum the

@@ -3786,9 +3786,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// SPELL_AURA_MOD_WEAPON_CRIT_PERCENT (52) and SPELL_AURA_MOD_CRIT_PCT
 	// (290), gated on !CREATURE_FLAG_EXTRA_NO_CRIT (0x20000) — the
 	// creaturemotion roll arm — against the critTakenBP victim arms.
-	// A pet attacker cannot apply resilience here (no attacker session),
-	// so the reduction reads 0, the creaturemotion roll convention. An
-	// unresolvable target reads 0.
+	// Resilience applies when the creature attacker can apply it
+	// (Unit::CanApplyResilience, Unit.cpp:12333: player-owned, not a
+	// vehicle), reducing the done+flats base through the victim's — or
+	// a creature victim's owner's — rating, the creaturemotion roll
+	// convention. An unresolvable target reads 0.
 	methods["GetUnitCriticalChanceAgainst"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 2 {
 			return nil, fmt.Errorf("GetUnitCriticalChanceAgainst requires an attack type and a target")
@@ -3820,7 +3822,26 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if isPlayerVictim && victimSess != nil {
 			victimDefenseSkill = victimSess.defenseSkillValue(false)
 		}
-		bp := meleeCritChanceAgainstBP(uint8(motion.Level), victimLevel, isPlayerVictim, 0, flatBP, weaponBP, 0, adjustBP, victimDefenseSkill)
+		critReductionBP := int32(0)
+		if s.server.creatureCasterCanApplyResilience(motion) {
+			resilCR := CombatRatingCritTakenMelee
+			if ranged {
+				resilCR = CombatRatingCritTakenRanged
+			}
+			resilBaseBP := int32(500) + adjustBP + flatBP
+			if isPlayerVictim && victimSess != nil {
+				victimSess.applyResilienceToMeleeCritChance(true, resilCR, &resilBaseBP)
+				critReductionBP = int32(500) + adjustBP + flatBP - resilBaseBP
+			} else if !isPlayerVictim {
+				if vm := s.server.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil && s.server.creatureVictimTakesResilience(vm) {
+					if ownerSess := s.server.ownerPlayerSessionOfMotion(vm); ownerSess != nil {
+						ownerSess.applyResilienceToMeleeCritChance(true, resilCR, &resilBaseBP)
+						critReductionBP = int32(500) + adjustBP + flatBP - resilBaseBP
+					}
+				}
+			}
+		}
+		bp := meleeCritChanceAgainstBP(uint8(motion.Level), victimLevel, isPlayerVictim, 0, flatBP, weaponBP, critReductionBP, adjustBP, victimDefenseSkill, int32(motion.Level)*5)
 		return []any{float64(bp) / 100}, nil
 	}
 	// GetCreatureSpellCooldownDelay is

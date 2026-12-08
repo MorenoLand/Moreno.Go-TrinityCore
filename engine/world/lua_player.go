@@ -2163,13 +2163,13 @@ func (s *session) luaPlayer() *scripting.Object {
 	// GetUnitCriticalChanceAgainst is Unit::GetUnitCriticalChanceAgainst
 	// (Unit.cpp:2901-2905): the attacker's crit-done chance against the
 	// target unit, in percent. attackType is the WeaponAttackType
-	// (0 base, 1 offhand, 2 ranged). The done arm is the melee-roll
-	// model (getMeleeCritPct for base/offhand — OffhandCrit equals
-	// MeleeCrit, player_state.go:2800 — getRangedCritPct for ranged);
-	// the taken arms come from critTakenBP; resilience applies only
-	// against a player victim (the creature-victim arm no-ops,
-	// combat.go). An unresolvable target reads 0.
-	methods["GetUnitCriticalChanceAgainst"] = func(_ context.Context, args []any) ([]any, error) {
+	// (0 base, 1 offhand, 2 ranged). The done arm is the stored
+	// PLAYER_*_CRIT_PERCENTAGE field per attack type; the taken arms come
+	// from critTakenBP; resilience reduces the done+flats base for player
+	// victims directly and for creature victims through the owner's rating
+	// (Unit::ApplyResilience, Unit.cpp:12342-12350 — a player attacker
+	// always applies it, Player.h:1628). An unresolvable target reads 0.
+	methods["GetUnitCriticalChanceAgainst"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) < 2 {
 			return nil, fmt.Errorf("GetUnitCriticalChanceAgainst requires an attack type and a target")
 		}
@@ -2185,26 +2185,38 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{float64(0)}, nil
 		}
 		ranged := attackType == uint32(protocol.RangedAttack)
-		critBonusBP := int32(math.Round(s.getMeleeCritPct() * 100))
-		if ranged {
-			critBonusBP = int32(math.Round(s.getRangedCritPct() * 100))
-		}
+		attType := protocol.WeaponAttackType(attackType)
+		critBonusBP := s.storedCritBonusBP(attType)
 		flatBP, weaponBP, isPlayerVictim, victimLevel, victimSess := s.server.critTakenBP(s.player.GUID, targetGUID, s.player.Map, s.player.InstanceID, ranged)
 		critReductionBP := int32(0)
+		resilCR := CombatRatingCritTakenMelee
+		if ranged {
+			resilCR = CombatRatingCritTakenRanged
+		}
 		if isPlayerVictim && victimSess != nil {
-			resilCR := CombatRatingCritTakenMelee
-			if ranged {
-				resilCR = CombatRatingCritTakenRanged
-			}
 			resilBaseBP := int32(500) + critBonusBP + flatBP
 			victimSess.applyResilienceToMeleeCritChance(true, resilCR, &resilBaseBP)
 			critReductionBP = int32(500) + critBonusBP + flatBP - resilBaseBP
+		} else if !isPlayerVictim {
+			if vm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, targetGUID); vm != nil && s.server.creatureVictimTakesResilience(vm) {
+				if ownerSess := s.server.ownerPlayerSessionOfMotion(vm); ownerSess != nil {
+					resilBaseBP := int32(500) + critBonusBP + flatBP
+					ownerSess.applyResilienceToMeleeCritChance(true, resilCR, &resilBaseBP)
+					critReductionBP = int32(500) + critBonusBP + flatBP - resilBaseBP
+				}
+			}
 		}
 		var victimDefenseSkill uint32
 		if isPlayerVictim && victimSess != nil {
 			victimDefenseSkill = victimSess.defenseSkillValue(true)
 		}
-		bp := meleeCritChanceAgainstBP(s.player.Level, victimLevel, isPlayerVictim, critBonusBP, flatBP, weaponBP, critReductionBP, 0, victimDefenseSkill)
+		targetControlled := isPlayerVictim
+		if !targetControlled {
+			if vm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, targetGUID); vm != nil {
+				targetControlled = creatureIsPlayerControlled(vm)
+			}
+		}
+		bp := meleeCritChanceAgainstBP(s.player.Level, victimLevel, isPlayerVictim, critBonusBP, flatBP, weaponBP, critReductionBP, 0, victimDefenseSkill, s.weaponSkillValue(ctx, attType, targetControlled))
 		return []any{float64(bp) / 100}, nil
 	}
 	// cooldownUpdate mirrors Eluna CHECKVAL<bool>(L, 3, true): an omitted
@@ -6839,10 +6851,13 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["SetBinding"] = func(_ context.Context, _ []any) ([]any, error) { return nil, nil }
 	methods["SetNotRefundable"] = func(_ context.Context, _ []any) ([]any, error) { return nil, nil }
 	// IsCasting is UnitMethods::IsCasting (UnitMethods.h:546-554, Trinity):
-	// HasUnitState(UNIT_STATE_CASTING). Go's cast state is s.activeCast.
+	// HasUnitState(UNIT_STATE_CASTING). Go's cast state is s.activeCast
+	// plus the channel: Unit::SetCurrentCastSpell adds UNIT_STATE_CASTING
+	// for channeled spells too (Unit.cpp:3107), and it persists through
+	// the channel.
 	methods["IsCasting"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.castMu.Lock()
-		casting := s.activeCast != nil
+		casting := s.activeCast != nil || (s.activeChannel != nil && !s.activeChannel.Stopped)
 		s.castMu.Unlock()
 		return []any{casting}, nil
 	}

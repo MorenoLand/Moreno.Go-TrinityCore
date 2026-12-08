@@ -508,7 +508,13 @@ func (s *session) directSpellCritChance(ctx context.Context, target combatTarget
 			// the inherited base) has no Go model and stays unbridged.
 			chance = s.applyTakenCritResilience(target.GUID, chance*100) / 100.0
 		}
-		return chance + s.directSpellTakenCritBonus(ctx, target, isPlayerVictim, schoolMask, spell)
+		// Unit::SpellCritChanceTaken ends max(chance, 0) (Unit.cpp:7213):
+		// the resilience reduction is unclamped, so the sum clamps here.
+		total := chance + s.directSpellTakenCritBonus(ctx, target, isPlayerVictim, schoolMask, spell)
+		if total < 0 {
+			total = 0
+		}
+		return total
 	default:
 		return 0
 	}
@@ -706,7 +712,16 @@ func (srv *Server) creatureSpellCritChanceTaken(doneChance float64, vicSess *ses
 		}
 		applyChanceResilience(cr)
 		chance += takenFlat(spellAuraModAttackerSpellAndWeaponCritChance)
+		// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2861): the skill arm
+		// reads the victim's defense skill minus the attacker weapon
+		// skill. A creature attacker reads 5/level for its own weapon
+		// skill; a player victim reads the real defense skill
+		// (GetDefenseSkillValue, Unit.cpp:2638 — max when the caster is
+		// player-controlled, which is exactly the canResilience gate).
 		skillDiff := (int32(victimLevel) - int32(casterLevel)) * 5
+		if isPlayerVictim && vicSess != nil {
+			skillDiff = int32(vicSess.defenseSkillValue(canResilience)) - int32(casterLevel)*5
+		}
 		if isPlayerVictim {
 			chance += -float64(skillDiff) * 0.04
 		} else {
@@ -1052,15 +1067,43 @@ func (s *session) directWeaponCritChanceTaken(ctx context.Context, target combat
 		key := creatureAuraKeyForTarget(target)
 		chance += float64(creatureAuraModifierSum(s.server, key, flatAura))
 		chance += creatureVictimCritChanceForCaster(s.server, key, s.playerGUID)
+		// Unit::ApplyResilience (Unit.cpp:12342-12350): a creature victim
+		// owned by a player takes the owner's crit-chance reduction — a
+		// player caster always applies it (Player.h:1628). The 197 total
+		// folds in after resilience (Unit.cpp:2885), like the player arm.
+		if vm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil && s.server.creatureVictimTakesResilience(vm) {
+			if ownerSess := s.server.ownerPlayerSessionOfMotion(vm); ownerSess != nil {
+				bp := int32(math.Round(chance * 100))
+				cr := CombatRatingCritTakenMelee
+				if attackType == protocol.RangedAttack {
+					cr = CombatRatingCritTakenRanged
+				}
+				ownerSess.applyResilienceToMeleeCritChance(true, cr, &bp)
+				chance = float64(bp) / 100.0
+			}
+		}
 		chance += float64(creatureAuraModifierSum(s.server, key, spellAuraModAttackerSpellAndWeaponCritChance))
 	}
 	// Skill-diff arm (Unit.cpp:2889-2895): crit suppression from the
 	// victim-defense minus attacker-weapon skill gap, applied after the
-	// resilience and spell-and-weapon arms. Go models no weapon/defense
-	// skill bonuses, so skills are 5/level by construction (same convention
-	// as the white-swing roll in combat.go).
+	// resilience and spell-and-weapon arms. A player victim reads the
+	// real defense skill (GetDefenseSkillValue, Unit.cpp:2638 — max in
+	// PvP, and the attacker here is a player); a creature victim reads
+	// 5/level.
 	if s.player != nil {
-		skillDiff := (int32(target.Level) - int32(s.player.Level)) * 5
+		victimDefenseSkill := int32(target.Level) * 5
+		if isPlayerVictim {
+			if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
+				victimDefenseSkill = int32(vicSess.defenseSkillValue(true))
+			}
+		}
+		targetControlled := isPlayerVictim
+		if !targetControlled {
+			if vm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
+				targetControlled = creatureIsPlayerControlled(vm)
+			}
+		}
+		skillDiff := victimDefenseSkill - s.weaponSkillValue(ctx, attackType, targetControlled)
 		if isPlayerVictim {
 			chance += -float64(skillDiff) * 0.04
 		} else {

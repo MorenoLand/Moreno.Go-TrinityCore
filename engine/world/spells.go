@@ -37231,14 +37231,35 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 	if targetLevel == 0 {
 		targetLevel = 1
 	}
-	leveldif := int32(targetLevel) - int32(attackerLevel)
 	ranged := spell.DefenseType == spellDamageClassRanged
 
+	// Unit::MeleeSpellHitResult (Unit.cpp:2478-2496): attType is BASE_ATTACK,
+	// or RANGED_ATTACK for ranged-damage-class spells; the skill value is
+	// 5*level for ranged-damage-class spells that are not ranged-weapon
+	// spells (Judgements), else GetWeaponSkillValue(attType, victim).
+	// skillDiff is victimMaxSkillValueForLevel - attackerWeaponSkill,
+	// shared by the miss/dodge/parry/block arms below.
+	spellAttType := protocol.BaseAttack
+	if ranged {
+		spellAttType = protocol.RangedAttack
+	}
+	attackerWeaponSkill := int32(attackerLevel) * 5
+	if !(ranged && !isRangedWeaponSpell(spell)) {
+		targetControlled := isPlayerVictim
+		if !targetControlled && s.server != nil {
+			if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
+				if tm := s.server.findCreatureMotion(tgt.Map, tgt.InstanceID, tgt.GUID); tm != nil {
+					targetControlled = creatureIsPlayerControlled(tm)
+				}
+			}
+		}
+		attackerWeaponSkill = s.weaponSkillValue(ctx, spellAttType, targetControlled)
+	}
+	skillDiff := int32(targetLevel)*5 - attackerWeaponSkill
+
 	// 1. Miss: Unit::MeleeSpellMissChance (Unit.cpp:12408). The +19% dual-wield
-	// arm only applies when !spellId (Unit.cpp:12419) — never for spells. The
-	// weapon/defense-skill diffs fold into the level-diff basis Go's melee
-	// path uses (combat.go rollMeleeOutcome).
-	skillDiff := leveldif * 5
+	// arm only applies when !spellId (Unit.cpp:12419) — never for spells.
+
 	var missChance int32
 	if isPlayerVictim {
 		// Unit::GetUnitMissChance 5% base (Unit.cpp:2762) + skill arm
@@ -37387,6 +37408,16 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 		}
 	}
 
+	// Unit::GetUnitParryChance (Unit.cpp:2712-2716): a player victim
+	// parries only with the learned skill (CanParry, set by
+	// SPELL_EFFECT_PARRY) — without it neither the
+	// PLAYER_PARRY_PERCENTAGE arm nor the skill arm fires. Level 0 is an
+	// unloaded record and keeps the legacy allow.
+	if isPlayerVictim && targetSess != nil && targetSess.player != nil &&
+		targetSess.player.Level != 0 && !targetSess.player.CanParry {
+		canParry = false
+	}
+
 	// SPELL_AURA_IGNORE_COMBAT_RESULT (202; Unit.cpp:2555-2576): the attacker's
 	// 202 aura effects whose spell affects this melee spell force the matching
 	// combat result off (misc MELEE_HIT_DODGE/BLOCK/PARRY, Unit.h:356-360).
@@ -37436,27 +37467,22 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 		return protocol.SpellMissNone
 	}
 
-	// Unit::MeleeSpellHitResult (Unit.cpp:2480-2486): attType is BASE_ATTACK,
-	// or RANGED_ATTACK when the spell's damage class is ranged; the expertise
+	// Unit::MeleeSpellHitResult (Unit.cpp:2480-2486): the expertise
 	// dodge/parry reduction follows GetExpertiseDodgeOrParryReduction(attType).
-	spellAttType := protocol.BaseAttack
-	if ranged {
-		spellAttType = protocol.RangedAttack
-	}
 	expertiseBP := int32(math.Round(s.getExpertiseDodgeParryReductionPct(ctx, spellAttType) * 100))
 
 	// 4. Dodge: Unit::GetUnitDodgeChance (Unit.cpp:2657) — player victims use
 	// their derived PLAYER_DODGE_PERCENTAGE with the 0.04%/skill-point arm;
 	// creatures the 5% base with the 0.1%/skill-point arm (both piecewise
-	// arms reduce to 50*leveldif basis points, Unit.cpp:2676-2681).
+	// arms reduce to skillDiff*10 basis points, Unit.cpp:2676-2681).
 	if canDodge {
 		dodgeChance := int32(0)
 		if isPlayerVictim && targetSess != nil && targetSess.player != nil {
-			dodgeChance = int32(math.Round(float64(targetSess.player.DodgePercentage)*100)) + leveldif*20
+			dodgeChance = int32(math.Round(float64(targetSess.player.DodgePercentage)*100)) + skillDiff*4
 		} else {
 			// Unit::GetUnitDodgeChance (Unit.cpp:2676-2681): 5% base + the
 			// victim's SPELL_AURA_MOD_DODGE_PERCENT (49) total.
-			dodgeChance = 500 + victimDodgeBonusBP + leveldif*50
+			dodgeChance = 500 + victimDodgeBonusBP + skillDiff*10
 		}
 		dodgeChance -= expertiseBP
 		// Reduce the victim's dodge chance by the attacker's
@@ -37482,7 +37508,7 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 	if canParry {
 		parryChance := int32(0)
 		if isPlayerVictim && targetSess != nil && targetSess.player != nil {
-			parryChance = int32(math.Round(float64(targetSess.player.ParryPercentage)*100)) + leveldif*20
+			parryChance = int32(math.Round(float64(targetSess.player.ParryPercentage)*100)) + skillDiff*4
 		} else if skillDiff <= 10 {
 			// Unit::GetUnitParryChance (Unit.cpp:2722-2728): 5% base + the
 			// victim's SPELL_AURA_MOD_PARRY_PERCENT (47) total.
@@ -54115,6 +54141,13 @@ func (s *session) startChannel(castID uint8, spellID uint32, spell wotlk.Spell, 
 		DestZ:             destZ,
 		Taking:            &spellModTakingContext{applied: make(map[*activeAura]struct{})},
 	}
+	// Unit::SetCurrentCastSpell (Unit.cpp:3099-3107): a new channeled
+	// spell breaks the previous channeled spell. The client cast path
+	// already interrupts at prepare, but triggered channels register
+	// here directly — without the break the old channel's timers keep
+	// running and finishChannel would stop the NEW channel when they
+	// fire. interruptCurrentChannel is a no-op when nothing is active.
+	s.interruptCurrentChannel()
 	s.castMu.Lock()
 	s.activeChannel = channel
 	s.castMu.Unlock()

@@ -256,7 +256,9 @@ func (s *session) playerUnitStateLive() uint32 {
 		return 0
 	}
 	s.castMu.Lock()
-	casting := s.activeCast != nil
+	// Unit::SetCurrentCastSpell adds UNIT_STATE_CASTING for channeled
+	// spells too (Unit.cpp:3107), and it persists through the channel.
+	casting := s.activeCast != nil || (s.activeChannel != nil && !s.activeChannel.Stopped)
 	s.castMu.Unlock()
 	_, scriptMoving := s.playerScriptMoveTypeNow()
 	facts := unitStateFacts{

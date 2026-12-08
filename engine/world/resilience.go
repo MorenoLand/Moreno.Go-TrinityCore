@@ -151,6 +151,10 @@ func (s *session) spellCritDamageReductionAmount(damage uint32) uint32 {
 
 // applyResilienceToMeleeCritChance reduces melee/ranged crit chance against this session (in basis points, 100 bp = 1.0%).
 // Reference: TrinityCore Unit::ApplyResilience (Unit.cpp:12361 / 12372).
+// The full reduction subtracts with no clamp here — C++ clamps only the
+// final crit chance (Unit.cpp:2898, :7213). Callers that need the
+// reduction compute it as base-minus-result; callers that use the result
+// as a chance clamp at the end of their own fold.
 func (s *session) applyResilienceToMeleeCritChance(attackerIsPlayer bool, cr uint8, critChanceBP *int32) {
 	if !attackerIsPlayer || s == nil || s.player == nil || critChanceBP == nil || *critChanceBP <= 0 {
 		return
@@ -165,9 +169,6 @@ func (s *session) applyResilienceToMeleeCritChance(attackerIsPlayer bool, cr uin
 	critRed, _, _ := getResilienceStats(s.player.Level, rating)
 	reductionBP := int32(math.Round(float64(critRed * 100.0)))
 	*critChanceBP -= reductionBP
-	if *critChanceBP < 0 {
-		*critChanceBP = 0
-	}
 }
 
 // applyResilienceToDamage reduces player damage dealt to this session according to TrinityCore Unit::ApplyResilience.

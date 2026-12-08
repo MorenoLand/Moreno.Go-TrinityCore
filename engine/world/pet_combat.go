@@ -2504,7 +2504,11 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	canDodge := true
 	var victimParryBonusBP, victimBlockBonusBP, victimDodgeBonusBP int32
 	if isTargetPlayer && targetSess != nil && targetSess.player != nil {
-		canParry = targetSess.player.Level >= 10 || targetSess.player.Level == 0
+		// Unit::GetUnitParryChance (Unit.cpp:2712-2716): a player victim
+		// parries only with the learned skill (CanParry) — see the
+		// creaturemotion twin. Level 0 is an unloaded record and keeps
+		// the legacy allow.
+		canParry = targetSess.player.Level == 0 || targetSess.player.CanParry
 		canBlock = targetSess.player.CanBlock && targetSess.player.Block > 0
 		victimParryBonusBP = targetSess.totalAuraModifier(spellAuraModParryPercent) * 100
 		victimBlockBonusBP = targetSess.totalAuraModifier(spellAuraModBlockPercent) * 100

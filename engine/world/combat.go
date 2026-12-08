@@ -1186,7 +1186,10 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	// The attacker's melee crit bonus (GetUnitCriticalChanceDone's player arm,
 	// Unit.cpp:2823-2834) folds into the resilience base below: C++ applies
 	// ApplyResilience to critDone + the 187/308 flats (Unit.cpp:2871).
-	critBonusBP := int32(math.Round(s.getMeleeCritPct() * 100))
+	// The done chance is the stored PLAYER_*_CRIT_PERCENTAGE field, not
+	// agility+rating alone — the field also carries the Gt base and the
+	// 52/290 flat auras.
+	critBonusBP := s.storedCritBonusBP(attType)
 	// Unit::GetUnitParryChance / Unit::GetUnitBlockChance read the victim's
 	// PLAYER_PARRY_PERCENTAGE / PLAYER_BLOCK_PERCENTAGE (Unit.cpp:2712/2788);
 	// -1 keeps the legacy 5%-base fallback.
@@ -1199,12 +1202,14 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		if vicSess != nil && vicSess.player != nil {
 			canBlock = vicSess.player.CanBlock && vicSess.player.Block > 0
 			// Unit::GetUnitParryChance (Unit.cpp:2712-2716): a player
-			// victim parries only with the learned skill (level 10 in
-			// practice) — the creature twin gates the same way
-			// (creaturemotion.go:10110); creature victims parry at any
-			// level, so the gate is player-victim only. Level 0 is an
-			// unloaded record and keeps the legacy allow.
-			if vicSess.player.Level < 10 && vicSess.player.Level != 0 {
+			// victim parries only with the learned skill — CanParry,
+			// set by SPELL_EFFECT_PARRY (SpellEffects.cpp:4316) — and
+			// without it neither the PLAYER_PARRY_PERCENTAGE arm nor
+			// the skill arm fires. The creature twin gates the same
+			// way (creaturemotion.go:10126); creature victims parry at
+			// any level, so the gate is player-victim only. Level 0 is
+			// an unloaded record and keeps the legacy allow.
+			if vicSess.player.Level != 0 && !vicSess.player.CanParry {
 				canParry = false
 			}
 			// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2861-2875): the
@@ -1360,7 +1365,16 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// has nonzero crit chance. player.StandState is the Go analog of
 		// UNIT_FIELD_BYTES_1 stand state (0 = stand).
 		victimSitting := isPlayerVictim && vicSess != nil && vicSess.player != nil && vicSess.player.StandState != 0
-		outcome, hitInfo, targetState = rollMeleeOutcome(s.player.Level, target.Level, true, isPlayerVictim, isPetVictim, false, true, victimSitting, isDualWielding, canBlock, canParry, canDodge, critReductionBP, hitBonusBP, critBonusBP, expertiseBP, victimDodgeBP, dodgeReductionBP, expertiseBP, victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, 0, victimDefenseSkill, victimMissFromDefenseBP)
+		// Unit::GetWeaponSkillValue (Unit.cpp:2907): the attacker's weapon
+		// skill for the roll's skill-diff arms; PvP reads the max skill
+		// when the victim is a player or a player-controlled creature.
+		targetControlledByPlayer := isPlayerVictim
+		if !targetControlledByPlayer && s.server != nil {
+			if tm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); tm != nil {
+				targetControlledByPlayer = creatureIsPlayerControlled(tm)
+			}
+		}
+		outcome, hitInfo, targetState = rollMeleeOutcome(s.player.Level, target.Level, true, isPlayerVictim, isPetVictim, false, true, victimSitting, isDualWielding, canBlock, canParry, canDodge, critReductionBP, hitBonusBP, critBonusBP, expertiseBP, victimDodgeBP, dodgeReductionBP, expertiseBP, victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, 0, victimDefenseSkill, victimMissFromDefenseBP, s.weaponSkillValue(ctx, attType, targetControlledByPlayer))
 	}
 	if isPlayerVictim && s.server != nil {
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
@@ -2333,7 +2347,9 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	// The attacker's ranged crit bonus (GetUnitCriticalChanceDone's player
 	// arm, Unit.cpp:2830-2832) folds into the resilience base: C++ applies
 	// ApplyResilience to critDone + the 188/308 flats (Unit.cpp:2871).
-	critBonusBP := int32(math.Round(s.getRangedCritPct() * 100))
+	// The done chance is the stored PLAYER_RANGED_CRIT_PERCENTAGE field,
+	// not agility+rating alone (see the melee site above).
+	critBonusBP := s.storedCritBonusBP(protocol.RangedAttack)
 	victimDodgeBP := int32(-1)
 	// Unit::GetUnitParryChance / Unit::GetUnitBlockChance read the victim's
 	// PLAYER_PARRY_PERCENTAGE / PLAYER_BLOCK_PERCENTAGE (Unit.cpp:2712/2788);
@@ -2477,7 +2493,15 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 			victimSitting = true
 		}
 	}
-	outcome, _, _ := rollMeleeOutcome(s.player.Level, target.Level, true, isPlayerVictim, isPetVictim, false, false, victimSitting, false, canBlock, false, canDodge, critReductionBP, hitBonusBP, critBonusBP, expertiseBP, victimDodgeBP, dodgeReductionBP, expertiseBP, 0, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, 0, victimDefenseSkill, victimMissFromDefenseBP)
+	// Unit::GetWeaponSkillValue (Unit.cpp:2907): the attacker's ranged
+	// weapon skill for the roll's skill-diff arms (see the melee site).
+	targetControlledByPlayer := isPlayerVictim
+	if !targetControlledByPlayer && s.server != nil {
+		if tm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); tm != nil {
+			targetControlledByPlayer = creatureIsPlayerControlled(tm)
+		}
+	}
+	outcome, _, _ := rollMeleeOutcome(s.player.Level, target.Level, true, isPlayerVictim, isPetVictim, false, false, victimSitting, false, canBlock, false, canDodge, critReductionBP, hitBonusBP, critBonusBP, expertiseBP, victimDodgeBP, dodgeReductionBP, expertiseBP, 0, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, 0, victimDefenseSkill, victimMissFromDefenseBP, s.weaponSkillValue(ctx, protocol.RangedAttack, targetControlledByPlayer))
 	if isPlayerVictim && s.server != nil {
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
 			if vicSess.isImmuneToDamage(1) {
@@ -4237,7 +4261,9 @@ func victimAttackerHitChanceBP(s *session, targetGUID uint64, isPlayerVictim boo
 
 // [0] critReductionBP (from defender resilience)
 // [1] hitBonusBP (from attacker hit rating)
-// [2] critBonusBP (from attacker crit rating & agility)
+// [2] critBonusBP (the attacker's crit-done chance minus the 500 base:
+// the stored PLAYER_*_CRIT_PERCENTAGE field for player attackers,
+// agility+rating when the fields were never derived)
 // [3] expertiseBP (reduces defender dodge and parry). Player attackers
 // pass GetExpertiseDodgeParryReductionPct (Player::GetExpertiseDodgeOrParryReduction,
 // Player.cpp:5540; 0 for ranged); creature attackers pass
@@ -4292,28 +4318,30 @@ func victimAttackerHitChanceBP(s *session, targetGUID uint64, isPlayerVictim boo
 // (Unit.cpp:2901-2905) in basis points, exactly like rollMeleeOutcome's
 // crit arm below: the 5% base, the victim-type skill arm (player
 // -skillDiff*0.04%, creature -skillDiff*0.12% minus 3% when
-// skillDiff>=15, skillDiff = 5/level by the no-skill-bonus-model
-// convention), the attacker's crit bonus, the victim-side 187/188+308
+// skillDiff>=15), the attacker's crit bonus, the victim-side 187/188+308
 // flat (pre-resilience), the resilience reduction, the 197 total
 // (post-resilience) and the creature 52/290 adjustment (NO_CRIT zeroes
 // the base, -500). Clamped at zero like C++. Callers gather the arms
 // from the same helpers the melee rolls use, so the bridge and the
 // roll can never drift apart.
-func meleeCritChanceAgainstBP(attackerLevel, victimLevel uint8, isPlayerVictim bool, critBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, critReductionBP, attackerCritAdjustBP int32, victimDefenseSkill uint32) int32 {
+func meleeCritChanceAgainstBP(attackerLevel, victimLevel uint8, isPlayerVictim bool, critBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, critReductionBP, attackerCritAdjustBP int32, victimDefenseSkill uint32, attackerWeaponSkill int32) int32 {
 	if attackerLevel == 0 {
 		attackerLevel = 1
 	}
 	if victimLevel == 0 {
 		victimLevel = 1
 	}
-	skillDiff := (int32(victimLevel) - int32(attackerLevel)) * 5
+	// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2861): the miss-style
+	// skill arm reads victimMaxSkillValueForLevel - attackerWeaponSkill,
+	// and the defense-skill arm reads the victim's defense skill
+	// (Unit::GetDefenseSkillValue, Unit.cpp:2638) minus the attacker
+	// weapon skill — a player victim's defense rating lowers the crit
+	// chance taken. attackerWeaponSkill is the caller's
+	// GetWeaponSkillValue (Unit.cpp:2907); 0 is legitimate (off-hand with
+	// no weapon), so callers always pass a real value here.
+	skillDiff := int32(victimLevel)*5 - attackerWeaponSkill
 	if victimDefenseSkill > 0 && isPlayerVictim {
-		// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2861): the skill arm
-		// reads the victim's defense skill (Unit::GetDefenseSkillValue,
-		// Unit.cpp:2638), not 5/level — a player victim's defense rating
-		// lowers the crit chance taken. The attacker weapon skill stays
-		// modeled as 5/level (no Go weapon-skill model, :2907).
-		skillDiff = int32(victimDefenseSkill) - int32(attackerLevel)*5
+		skillDiff = int32(victimDefenseSkill) - attackerWeaponSkill
 	}
 	critChance := int32(500)
 	if isPlayerVictim {
@@ -4324,9 +4352,9 @@ func meleeCritChanceAgainstBP(attackerLevel, victimLevel uint8, isPlayerVictim b
 			critChance -= 300
 		}
 	}
-	if critBonusBP > 0 {
-		critChance += critBonusBP
-	}
+	// critBonusBP is the done chance minus the 500 base (see the roll
+	// above); it adds unconditionally, like C++.
+	critChance += critBonusBP
 	if victimFlatCritTakenBP != 0 {
 		critChance += victimFlatCritTakenBP
 	}
@@ -4373,7 +4401,129 @@ func (s *session) defenseSkillValue(vsPlayerAttacker bool) uint32 {
 	return base + uint32(s.ratingBonusValue(CombatRatingDefenseSkill))
 }
 
-// missDiminishingK mirrors StatSystem.cpp:675-689 (m_diminishing_k, class
+// playerSkillMaxValue mirrors Player::GetMaxSkillValue (Player.cpp:6257):
+// the stored max plus the temporary and permanent bonuses, clamped at 0.
+// A missing skill row returns 0, like C++ (no max-fallback here, unlike
+// defenseSkillValue above).
+func (s *session) playerSkillMaxValue(skillID uint32) int32 {
+	if s == nil || s.player == nil {
+		return 0
+	}
+	for _, skill := range s.player.Skills {
+		if uint32(skill.Skill) == skillID {
+			temp, talent := s.skillAuraBonus(skillID)
+			total := int32(skill.Max) + int32(int16(skill.Bonus)) + temp + talent
+			if total < 0 {
+				return 0
+			}
+			return total
+		}
+	}
+	return 0
+}
+
+// weaponSkillValue mirrors Unit::GetWeaponSkillValue (Unit.cpp:2907-2956)
+// for a player attacker: the current weapon skill for attType (the max
+// skill in PvP, i.e. when the target is controlled by a player, and in
+// feral form), plus the CR_WEAPON_SKILL rating and the per-attack-type
+// weapon-skill rating. A missing off-hand/ranged weapon reads 0 for those
+// attacks; base attack without a weapon reads the unarmed skill. The
+// weapon lookup uses the non-disarm leg on purpose: C++
+// GetWeaponForAttack(attType, true) gates only on broken weapons and feral
+// form (Player.cpp:10083-10109), so a disarmed attacker keeps its weapon
+// skill value.
+func (s *session) weaponSkillValue(ctx context.Context, attType protocol.WeaponAttackType, targetControlledByPlayer bool) int32 {
+	if s == nil || s.player == nil {
+		return 0
+	}
+	level := s.player.Level
+	if level == 0 {
+		level = 1
+	}
+	maxSkill := int32(level) * 5
+	if s.player.isInFeralForm() {
+		return maxSkill
+	}
+	slot := uint8(equipSlotMainhand)
+	if attType == protocol.OffAttack {
+		slot = uint8(equipSlotOffhand)
+	} else if attType == protocol.RangedAttack {
+		slot = uint8(equipSlotRanged)
+	}
+	skillID := skillUnarmed
+	if instanceGUID, entry := s.equippedWeaponInstance(ctx, slot, false); entry != 0 {
+		if tmpl, ok := s.server.getItemStoreTemplateInfo(ctx, entry); ok {
+			broken := false
+			if tmpl.MaxDurability > 0 && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+				var durability int64
+				if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(durability, 0) FROM item_instance WHERE guid = ? LIMIT 1`, instanceGUID).Scan(&durability); err == nil && durability == 0 {
+					broken = true
+				}
+			}
+			if broken {
+				if attType != protocol.BaseAttack {
+					return 0
+				}
+			} else {
+				// A subclass that trains no skill maps to 0, and
+				// Player::GetSkillValue(0) is 0 (Player.cpp:6240) —
+				// not the unarmed fallback, which only applies when
+				// there is no item at all.
+				skillID = weaponSkillForSubClass(tmpl.SubClass)
+			}
+		}
+	} else if attType != protocol.BaseAttack {
+		return 0
+	}
+	var value int32
+	if targetControlledByPlayer {
+		value = s.playerSkillMaxValue(skillID)
+	} else {
+		value = s.playerSkillTotalValue(skillID)
+	}
+	value += int32(uint32(s.ratingBonusValue(CombatRatingWeaponSkill)))
+	switch attType {
+	case protocol.BaseAttack:
+		value += int32(uint32(s.ratingBonusValue(CombatRatingWeaponSkillMainhand)))
+	case protocol.OffAttack:
+		value += int32(uint32(s.ratingBonusValue(CombatRatingWeaponSkillOffhand)))
+	case protocol.RangedAttack:
+		value += int32(uint32(s.ratingBonusValue(CombatRatingWeaponSkillRanged)))
+	}
+	return value
+}
+
+// storedCritBonusBP is the white-roll crit-done term from the derived
+// PLAYER_*_CRIT_PERCENTAGE fields (Unit::GetUnitCriticalChanceDone,
+// Unit.cpp:2819-2857): the stored field already folds the Gt base, the
+// agility term, the crit rating and the 52/290 flat auras, so the roll's
+// hardcoded 500 base must not be added on top of it. The result is the
+// roll's critBonusBP (done minus the 500 base); when the fields were
+// never derived (no Gt data) it falls back to the legacy agility+rating
+// term so white crit keeps its 5% base.
+func (s *session) storedCritBonusBP(attType protocol.WeaponAttackType) int32 {
+	if s == nil || s.player == nil {
+		return 0
+	}
+	var stored float32
+	var legacy float64
+	switch attType {
+	case protocol.OffAttack:
+		stored = s.player.OffhandCrit
+		legacy = s.getMeleeCritPct()
+	case protocol.RangedAttack:
+		stored = s.player.RangedCrit
+		legacy = s.getRangedCritPct()
+	default:
+		stored = s.player.MeleeCrit
+		legacy = s.getMeleeCritPct()
+	}
+	if stored > 0 {
+		return int32(math.Round(float64(stored)*100)) - 500
+	}
+	return int32(math.Round(legacy * 100))
+}
+
 // index = class-1); shared with the dodge percentage's inline twin.
 var missDiminishingK = [...]float32{0.956, 0.956, 0.988, 0.988, 0.983, 0.956, 0.988, 0.983, 0.983, 0, 0.972}
 
@@ -4563,15 +4713,24 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 	if len(modifiers) > 16 {
 		victimMissFromDefenseBP = modifiers[16]
 	}
+	// Optional 18th modifier: the attacker's weapon skill in skill
+	// points (Unit::GetWeaponSkillValue, Unit.cpp:2907). Absent means
+	// 5/level, which is exact for creature attackers (GetWeaponSkillValue
+	// returns GetMaxSkillValueForLevel there); player attackers pass the
+	// real value. 0 is a legitimate value (off-hand with no weapon), so
+	// presence is the length check, not the value.
+	attackerWeaponSkill := int32(attackerLevel) * 5
+	if len(modifiers) > 17 {
+		attackerWeaponSkill = modifiers[17]
+	}
 
-	leveldif := int32(victimLevel) - int32(attackerLevel)
-	// Weapon skill difference at 5 skill per level: the miss/dodge/parry/
-	// block arms read victimMaxSkillValueForLevel - attackerWeaponSkill
-	// (GetWeaponSkillValue has no Go skill-bonus model, so weapon skill is
-	// 5/level by construction). The crit, crushing and miss-base arms read
-	// the victim's defense skill instead ([15]/[16], Unit.cpp:2861/2310
-	// and StatSystem.cpp:729) when a player victim passes it.
-	skillDiff := leveldif * 5
+	// Weapon skill difference: victimMaxSkillValueForLevel (5/level) minus
+	// the attacker's weapon skill (Unit::GetWeaponSkillValue, Unit.cpp:2907;
+	// modifier [17] when the caller passes it, else 5/level, exact for
+	// creature attackers). The miss/dodge/parry/block arms read this diff
+	// (Unit.cpp:12433/2657/2708/2777); the crit arm reads the victim's
+	// defense skill instead ([15], Unit.cpp:2861) below.
+	skillDiff := int32(victimLevel)*5 - attackerWeaponSkill
 
 	// 1. Miss chance: TrinityCore Unit::MeleeSpellMissChance (Unit.cpp:12408).
 	var missChance int32
@@ -4626,12 +4785,12 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 	if canDodge {
 		if isPlayerVictim && victimDodgeBP >= 0 {
 			dodgeChance = victimDodgeBP
-			dodgeChance += leveldif * 20
+			dodgeChance += skillDiff * 4
 		} else {
 			// Creature victims (Unit.cpp:2676-2681): 5% + aura 49 +
 			// skillDiff*0.1% (diff<=10) or 1% + (diff-10)*0.1% (diff>10) —
-			// both arms reduce to 50*leveldif basis points.
-			dodgeChance = 500 + victimDodgeBonusBP + leveldif*50
+			// both arms reduce to skillDiff*10 basis points.
+			dodgeChance = 500 + victimDodgeBonusBP + skillDiff*10
 		}
 		if expertiseBP > 0 {
 			dodgeChance -= expertiseBP
@@ -4709,11 +4868,11 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 	// creature: -skillDiff*0.12%, minus 3% when skillDiff>=15 (Unit.cpp:2890-2894).
 	// The skillDiff here is the defense-skill one (Unit.cpp:2861): a
 	// player victim's defense skill ([15]) replaces 5*leveldif — defense
-	// rating lowers crit taken. The attacker weapon skill stays modeled
-	// as 5/level (no Go weapon-skill model, :2907).
+	// rating lowers crit taken. The attacker side is the weapon skill
+	// ([17] when passed, else 5/level).
 	critSkillDiff := skillDiff
 	if victimDefenseSkill > 0 && isPlayerVictim {
-		critSkillDiff = victimDefenseSkill - int32(attackerLevel)*5
+		critSkillDiff = victimDefenseSkill - attackerWeaponSkill
 	}
 	critChance := int32(500)
 	if isPlayerVictim {
@@ -4724,9 +4883,12 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 			critChance -= 300
 		}
 	}
-	if critBonusBP > 0 {
-		critChance += critBonusBP
-	}
+	// critBonusBP is the done chance minus the 500 base (the stored
+	// PLAYER_*_CRIT_PERCENTAGE field for player attackers, Unit.cpp:2819);
+	// it can be negative when the stored field is below 5%, so it adds
+	// unconditionally — C++ adds the done chance as-is and clamps only the
+	// final sum (Unit.cpp:2898).
+	critChance += critBonusBP
 	// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2858-2880): the victim-side
 	// 187/188 + 308 flat is added before resilience, the 197 total after it,
 	// then the defense-skill arm above; the roll clamps at zero like C++.
