@@ -1475,14 +1475,12 @@ func (s *session) shadowAffinityDispelRestore(ctx context.Context, removedSpellI
 		return
 	}
 	// C++ casts 64103 (SPELL_EFFECT_ENERGIZE, misc power mana) triggered on
-	// the caster; Go applies the energize + the Unit::EnergizeBySpell
-	// log/threat tail directly, like the other internal energize arms.
-	spell64103, found, err := s.server.Data.Spell(64103)
-	if err != nil || !found {
-		spell64103 = wotlk.Spell{ID: 64103}
-	}
+	// the caster; Go applies the energize directly, like the other
+	// internal energize arms. Unit::EnergizeBySpell (Unit.cpp:6592-6595):
+	// log before ModifyPower, threat forward after it.
+	casterSess.energizeBySpellLog(64103, auraCasterGUID, 0, restore)
 	casterSess.applySpellEnergize(ctx, auraCasterGUID, 0, restore)
-	casterSess.energizeBySpellTail(ctx, spell64103, 64103, auraCasterGUID, 0, restore)
+	casterSess.energizeBySpellThreat(ctx, 64103, auraCasterGUID, restore)
 }
 
 // raptureDispelProc mirrors the Rapture arm of Aura::HandleAuraSpecificMods
@@ -1559,12 +1557,9 @@ func (s *session) raptureDispelProc(ctx context.Context, targetGUID uint64, remo
 		multiplier += 0.5
 	}
 	if restore := int32(float64(casterSess.player.MaxPowers[0]) * multiplier / 100); restore > 0 {
-		spell47755, found, err := s.server.Data.Spell(47755)
-		if err != nil || !found {
-			spell47755 = wotlk.Spell{ID: 47755}
-		}
+		casterSess.energizeBySpellLog(47755, auraCasterGUID, 0, restore)
 		casterSess.applySpellEnergize(ctx, auraCasterGUID, 0, restore)
-		casterSess.energizeBySpellTail(ctx, spell47755, 47755, auraCasterGUID, 0, restore)
+		casterSess.energizeBySpellThreat(ctx, 47755, auraCasterGUID, restore)
 	}
 	// Effect on aura target: roll_chance_i on the second effect's amount.
 	if chance := rapture.Amounts[1]; chance <= 0 || rand.IntN(100) >= int(chance) {
@@ -1624,8 +1619,9 @@ func (s *session) raptureDispelProc(ctx context.Context, targetGUID uint64, remo
 	if amount <= 0 {
 		return
 	}
+	casterSess.energizeBySpellLog(triggerID, targetGUID, triggerPower, amount)
 	casterSess.applySpellEnergize(ctx, targetGUID, triggerPower, amount)
-	casterSess.energizeBySpellTail(ctx, trigger, triggerID, targetGUID, triggerPower, amount)
+	casterSess.energizeBySpellThreat(ctx, triggerID, targetGUID, amount)
 }
 
 func (s *session) dispelEffectAsCaster(ctx context.Context, casterGUID uint64, targetGUID uint64, spell wotlk.Spell, eff wotlk.SpellEffect, petCaster *creatureMotion, isReflected bool) {
@@ -1890,7 +1886,7 @@ func (s *session) dispelEffectAsCaster(ctx context.Context, casterGUID uint64, t
 			// m_caster is the player: C++ self-casts 19658 on m_caster
 			// (SpellEffects.cpp:2524), so the full EffectHeal pipeline
 			// runs — not a raw Health add.
-			s.applyDevourMagicSelfHeal(healAmount)
+			s.applyDevourMagicSelfHeal(ctx, healAmount)
 		}
 	}
 }
@@ -1930,66 +1926,51 @@ func (s *session) healDevourMagicPet(ctx context.Context, petCaster *creatureMot
 	if s.player != nil && s.playerHasAura(56249) {
 		// SpellEffects.cpp:2527-2529: the glyph arm is owner->CastSpell(owner,
 		// 19658, args) — the 19658 caster is the OWNER, not the pet.
-		s.applyDevourMagicSelfHeal(healAmount)
+		s.applyDevourMagicSelfHeal(ctx, healAmount)
 	}
 }
 
 // applyDevourMagicSelfHeal runs a player self-cast of triggered 19658
-// (Devour Magic, SpellEffects.cpp:2520-2530) through the C++ EffectHeal
-// pipeline: the SpellHealingBonusTaken caster-match (Unit.cpp:7746-7754)
-// names the owner (the 19658 caster), the dead-target gate
-// (SpellEffects.cpp:1398) drops the heal and the heal log, the CAST_SPELL
-// criterion (Spell.cpp:3442) fires ahead of it, and the PreprocessSpellHit
-// legs (Spell.cpp:2725-2735) follow — crit stays false like the pet leg
-// (Spell.cpp:7782-7788; no crit model in Go's heal pipeline).
-func (s *session) applyDevourMagicSelfHeal(healAmount uint32) {
+// (Devour Magic, SpellEffects.cpp:2520-2530) through the full C++
+// EffectHeal pipeline: executeSpellHeal carries the
+// SpellHealingBonusDone / SpellHealingBonusTaken legs, the crit roll,
+// Unit::HealBySpell's CalcHealAbsorb + DealHeal achievements +
+// SendHealSpellLog (real absorbed amount and crit flag — the old
+// hand-rolled delivery hardcoded absorb 0 / crit false and skipped the
+// Done leg), the assist-threat forward, and the heal proc pass. The
+// cast-side criteria legs stay here: CAST_SPELL (Spell.cpp:3442) fires
+// ahead of the EffectHeal dead-target gate (SpellEffects.cpp:1398),
+// the CAST_SPELL2 / BE_SPELL_TARGET legs are the PreprocessSpellHit
+// arm (Spell.cpp:2725-2735). Grievous Bite removal
+// (SpellEffects.cpp:1468-1470) runs after the heal lands.
+func (s *session) applyDevourMagicSelfHeal(ctx context.Context, healAmount uint32) {
 	if s == nil || s.player == nil {
 		return
 	}
-	heal := s.healingTakenBonus(s, s.playerGUID, 19658, healAmount, false)
 	s.updateAchievementCriteria(criteriaTypeCastSpell, 19658, 1)
-	if s.player.Health > 0 {
-		overheal := uint32(0)
-		if uint64(s.player.Health)+uint64(heal) > uint64(s.player.MaxHealth) {
-			overheal = uint32(uint64(s.player.Health) + uint64(heal) - uint64(s.player.MaxHealth))
-		}
-		packet := buildSpellHealLog(s.playerGUID, s.playerGUID, 19658, heal, overheal, 0, false)
-		_ = s.write(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), packet, true)
-		// Unit::SendHealSpellLog (Unit.cpp:6546-6558) fans out via
-		// SendMessageToSet — the healer's visibility set (100.0f), not the
-		// whole instance.
-		if s.server != nil {
-			s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), packet, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
-		}
-		s.startTimedAchievement(timedTypeSpellCast, 19658)
-		s.updateAchievementCriteria(criteriaTypeCastSpell2, 19658, 1)
-		s.startTimedAchievement(timedTypeSpellTarget, 19658)
-		s.updateAchievementCriteria(criteriaTypeBeSpellTarget, 19658, 1)
-		s.updateAchievementCriteria(criteriaTypeBeSpellTarget2, 19658, 1)
-		// Unit::DealHeal (Unit.cpp:6292-6335): the 19658 self-cast is a
-		// player heal, so the caster-side legs fire on the effective gain
-		// (overheal excluded, skipped at zero) plus HIGHEST_HEAL_CAST on
-		// the addhealth, and the victim side — healer == victim here —
-		// takes TOTAL_HEALING_RECEIVED / HIGHEST_HEALING_RECEIVED, the
-		// same legs the direct-heal site carries.
-		effectiveHeal := heal - overheal
-		if effectiveHeal > 0 {
-			s.updateAchievementCriteria(criteriaTypeHealingDone, 0, effectiveHeal)
-		}
-		s.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
-		s.updateAchievementCriteria(criteriaTypeTotalHealingReceived, 0, effectiveHeal)
-		s.setAchievementCriteria(criteriaTypeHighestHealingRecv, 0, heal)
-		if s.server != nil {
-			s.server.updateArenaHealingScore(s, effectiveHeal)
-			s.server.addBGScore(s, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
-		}
-		s.player.Health += heal
-		if s.player.Health > s.player.MaxHealth {
-			s.player.Health = s.player.MaxHealth
-		}
-		s.removeGrievousBiteIfFullyHealed(s.playerGUID)
-		s.sendPlayerUpdate()
+	if s.player.Health == 0 || s.isDeadOrGhost() {
+		return
 	}
+	s.startTimedAchievement(timedTypeSpellCast, 19658)
+	s.updateAchievementCriteria(criteriaTypeCastSpell2, 19658, 1)
+	s.startTimedAchievement(timedTypeSpellTarget, 19658)
+	s.updateAchievementCriteria(criteriaTypeBeSpellTarget, 19658, 1)
+	s.updateAchievementCriteria(criteriaTypeBeSpellTarget2, 19658, 1)
+	// The Done leg's coefficient keys on 19658's heal effect index, like
+	// the pet leg's lookup in healDevourMagicPet.
+	effIndex := 0
+	if s.server != nil && s.server.Data != nil {
+		if devourHeal, found, err := s.server.Data.Spell(19658); err == nil && found {
+			for i, eff := range devourHeal.Effects {
+				if eff.Effect == spellEffectHeal || eff.Effect == spellEffectHealMechanical || eff.Effect == spellEffectHealPct {
+					effIndex = i
+					break
+				}
+			}
+		}
+	}
+	s.executeSpellHeal(ctx, s.playerGUID, 19658, healAmount, effIndex, 0, 1.0, 0)
+	s.removeGrievousBiteIfFullyHealed(s.playerGUID)
 }
 
 // stolenBuff carries a successfully stolen buff from the roll loop to the

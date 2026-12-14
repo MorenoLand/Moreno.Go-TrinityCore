@@ -9861,24 +9861,13 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 			heal = creatureHealingTakenBonus(s.server, creatureAuraKeyForTarget(target), caster.GUID, hs, true, heal, false)
 		}
 	}
-	// Unit::HealBySpell (Unit.cpp:6561-6570): CalcHealAbsorb consumes the
-	// target's 301 heal-absorb shields, then sScriptMgr->ModifyHealRecieved
-	// — AutoBalance_UnitScript::_Modifer_DealDamage scales a creature
-	// caster's direct heal the same way it scales its damage — ahead of
-	// DealHeal and the heal log. The taken legs above feed both, and the
-	// hook fires for player and creature targets alike (the attacker arm
-	// keys on the caster, which is always a creature motion here).
-	var absorbed uint32
-	if targetSess != nil && targetSess.player != nil {
-		absorbed = targetSess.applyHealAbsorb(absorbMask, heal)
-	} else {
-		absorbed = s.server.creatureApplyHealAbsorb(creatureAuraKeyForTarget(target), absorbMask, heal)
-	}
-	heal -= absorbed
-	heal = s.server.autoBalanceModifyDealDamageOnMap(caster, target.Map, heal)
-	// Unit::SpellCritChanceDone (Unit.cpp:7167-7212) creature arm on direct
-	// heals (Spell::DoEffectOnLaunchTarget, Spell.cpp:7782-7790): pets may
-	// crit heals. Positive spells skip the taken arms in C++
+	// Spell::TargetInfo::DoDamageAndTriggers (Spell.cpp:2505-2513): the
+	// crit bonus folds into the heal BEFORE HealBySpell's
+	// CalcHealAbsorb, so the absorb shields eat the crit-inflated
+	// amount. Unit::SpellCritChanceDone (Unit.cpp:7167-7212) creature
+	// arm on direct heals (Spell::DoEffectOnLaunchTarget,
+	// Spell.cpp:7782-7790): pets may crit heals. Positive spells skip
+	// the taken arms in C++
 	// (Unit.cpp:7228-7240), so only the done leg rolls; the bonus rides
 	// Unit::SpellCriticalHealingBonus via the nil-session base (the
 	// periodic-tick sites use the same convention).
@@ -9903,6 +9892,18 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 			}
 		}
 	}
+	// Unit::HealBySpell (Unit.cpp:6561-6570): CalcHealAbsorb consumes
+	// the target's 301 heal-absorb shields ahead of DealHeal and the
+	// heal log. No AutoBalance scale: the ModifyHealRecieved hook
+	// (Unit.cpp:6565-6567) modifies an addhealth copy that is never
+	// written back to healInfo, so the hook is dead in C++.
+	var absorbed uint32
+	if targetSess != nil && targetSess.player != nil {
+		absorbed = targetSess.applyHealAbsorb(absorbMask, heal)
+	} else {
+		absorbed = s.server.creatureApplyHealAbsorb(creatureAuraKeyForTarget(target), absorbMask, heal)
+	}
+	heal -= absorbed
 	// Unit::DealHeal (Unit.cpp:6299-6304): the victim AI's HealReceived and
 	// the healer AI's HealDone fire ahead of the health gain on the
 	// pre-clamp addhealth — the C++ hook takes addhealth by reference, so
@@ -9926,13 +9927,11 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 		effectiveHeal -= overheal
 	}
 	packet := buildSpellHealLog(target.GUID, caster.GUID, spellID, heal, overheal, absorbed, isCrit)
-	_ = s.write(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), packet, true)
-	// Unit::SendHealSpellLog (Unit.cpp:6546-6558) fans out via
-	// SendMessageToSet — the caster creature's visibility set (100.0f),
-	// not the whole instance.
-	if s.server != nil && caster != nil {
-		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), packet, caster.Map, caster.InstanceID, caster.X, caster.Y, caster.Z, s)
-	}
+	// Unit::SendHealSpellLog (Unit.cpp:6546-6558) fires after DealHeal
+	// (Unit.cpp:6568-6569) and fans out via SendMessageToSet on the
+	// healer: the caster creature's visibility set keyed on its
+	// phase, the owner and heal target included only in-set. Each
+	// branch below sends it after its health write.
 	if targetSess != nil && targetSess.player != nil {
 		newHealth := targetSess.player.Health + heal
 		if newHealth > targetSess.player.MaxHealth {
@@ -9940,6 +9939,7 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 		}
 		targetSess.player.Health = newHealth
 		targetSess.sendPlayerUpdate()
+		s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), packet, caster.Map, caster.InstanceID, caster.X, caster.Y, caster.Z, caster.PhaseMask)
 		// Spell.cpp:2514: ForwardThreatForAssistingMe(caster,
 		// effectiveHeal * 0.5) runs after HealBySpell, before the proc
 		// pass; the 0.5 fold lives inside the helper.
@@ -9960,6 +9960,7 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 	if targetMotion != nil {
 		s.server.broadcastCreatureValuesUpdateInInstance(targetMotion.Map, targetMotion.InstanceID, targetMotion.GUID, map[int]uint32{unitFieldHealth: targetMotion.Health})
 	}
+	s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), packet, caster.Map, caster.InstanceID, caster.X, caster.Y, caster.Z, caster.PhaseMask)
 	// Spell.cpp:2514: same forward as the player branch, on the
 	// effective heal, ahead of the proc pass.
 	s.server.distributeCreatureHealingThreat(ctx, caster.Map, caster.InstanceID, caster.GUID, targetGUID, effectiveHeal, spellID, false)
@@ -10392,11 +10393,14 @@ func (s *Server) countDoTsByCaster(target combatTarget, ownerGUID uint64) uint32
 // percent leg (136 auras + mod-owner SPELLMOD_DAMAGE, Unit.cpp:7505-7632)
 // and the SpellHealingBonusTaken direct arms (Unit.cpp:7714-7759) fold on
 // the caster's own aura store ahead of the absorb — same as the inline twin
-// (creature_area_targets.go). The self-heal runs through Unit::HealBySpell — CalcHealAbsorb and the AutoBalance
-// ModifyHealRecieved hook (AutoBalance.cpp:245) ahead of the health gain
-// — under the C++ caster-alive gate (SpellEffects.cpp:1542). No heal log:
-// the inline twin sends none. No threat: Unit::DealHeal carries no
-// threat leg.
+// (creature_area_targets.go). The self-heal runs through
+// Unit::HealBySpell — CalcHealAbsorb ahead of the health gain, then
+// the heal log (Unit.cpp:6569) fanning out from the caster's
+// visibility set — under the C++ caster-alive gate
+// (SpellEffects.cpp:1542). HealBySpell's ModifyHealRecieved hook is
+// dead in C++ (Unit.cpp:6565-6567 modifies a copy never written
+// back), so no AutoBalance scale rides the heal. No threat:
+// Unit::DealHeal carries no threat leg.
 func (s *Server) applyPetHealthLeechHeal(caster *creatureMotion, spellID uint32, schoolMask uint8, leechDealt uint32) {
 	if s == nil || s.Data == nil || caster == nil || leechDealt == 0 {
 		return
@@ -10441,17 +10445,26 @@ func (s *Server) applyPetHealthLeechHeal(caster *creatureMotion, spellID uint32,
 	// arms — MOD_HEALING_PCT min/max and the caster-matched
 	// MOD_HEALING_RECEIVED — on the caster's own aura store.
 	heal = creatureHealingTakenBonus(s, creatureAuraKeyForMotion(caster), caster.GUID, leechSpell, true, heal, false)
-	healAbsorbed := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(caster), uint32(schoolMask), heal)
-	scaledHeal := heal - healAbsorbed
-	scaledHeal = s.autoBalanceModifyDealDamageOnMap(caster, caster.Map, scaledHeal)
+	absorbed := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(caster), uint32(schoolMask), heal)
+	netHeal := heal - absorbed
+	overheal := uint32(0)
+	alive := false
 	s.motionMu.Lock()
 	if live := s.findCreatureMotionLocked(caster.Map, caster.InstanceID, caster.GUID); live != nil && live.Health > 0 {
-		live.Health += scaledHeal
+		alive = true
+		if live.MaxHealth > 0 && uint64(live.Health)+uint64(netHeal) > uint64(live.MaxHealth) {
+			overheal = uint32(uint64(live.Health) + uint64(netHeal) - uint64(live.MaxHealth))
+		}
+		live.Health += netHeal
 		if live.MaxHealth > 0 && live.Health > live.MaxHealth {
 			live.Health = live.MaxHealth
 		}
 	}
 	s.motionMu.Unlock()
+	if alive {
+		logPkt := buildSpellHealLog(caster.GUID, caster.GUID, spellID, netHeal, overheal, absorbed, false)
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, caster.Map, caster.InstanceID, caster.X, caster.Y, caster.Z, caster.PhaseMask)
+	}
 }
 
 // standPetReflectReflectorUp runs the DoDamageAndTriggers stand-up arm

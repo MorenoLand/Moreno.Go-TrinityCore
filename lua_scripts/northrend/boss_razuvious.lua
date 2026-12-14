@@ -48,8 +48,10 @@
 -- DoCastAOE bridge" claim was wrong, retracted this run); JustDied
 -- Talk(SAY_DEATH 3) + DoCastAOE(Hopeless 29125, triggered) as
 -- creature:CastSpell(creature, spell, true) (event 4; the amanitar
--- OnDied-cast precedent; the RemoveCharmAuras leg has no bridge
--- and the events.Reset leg rides cancelTimers (SetBossState DONE is
+-- OnDied-cast precedent; the summons RemoveCharmAuras leg rides
+-- RemoveAurasByType(6/128/2/177) on the tracked understudy rows —
+-- bridge live, lua_creature_events.go — ahead of Talk, C++ order;
+-- the events.Reset leg rides cancelTimers (SetBossState DONE is
 -- set in died, below — bridge live 2026-11-05).
 -- SummonAdds (InitializeAI + JustReachedHome) + the three boss-state
 -- legs (IN_PROGRESS / DONE / NOT_STARTED) + the understudy
@@ -327,12 +329,29 @@ local function razyviousSpellHit(event, creature, caster, spellId)
 end
 
 local function razyviousDied(event, creature, killer)
+    -- C++ JustDied (:108-118) first leg: every tracked summon's
+    -- RemoveCharmAuras (Unit.cpp:6525-6531 order MOD_CHARM 6 /
+    -- MOD_POSSESS_PET 128 / MOD_POSSESS 2 / AOE_CHARM 177) — an
+    -- MC'd understudy is released when Razuvious dies. The rows
+    -- are the SummonCreatureGroup luaMotionCreature objects (the
+    -- despawnAdds Despawn precedent), carrying RemoveAurasByType
+    -- (lua_creature_events.go); a row whose motion already left
+    -- removes nothing, the GetCreature null twin.
+    local adds = understudies[creature:GetGUIDLow()]
+    if adds then
+        for _, add in ipairs(adds) do
+            if add ~= nil then
+                add:RemoveAurasByType(6)
+                add:RemoveAurasByType(128)
+                add:RemoveAurasByType(2)
+                add:RemoveAurasByType(177)
+            end
+        end
+    end
     creature:Talk(SAY_DEATH)
     -- C++ JustDied (:108-118): Talk(SAY_DEATH) then DoCastAOE(Hopeless
     -- 29125, triggered) — the amanitar precedent (Go carries no
-    -- alive-gate, so the OnDied cast is faithful). The summons
-    -- RemoveCharmAuras + instance->SetBossState bookkeeping has no
-    -- bridge (tharon_ja precedent).
+    -- alive-gate, so the OnDied cast is faithful).
     creature:CastSpell(creature, SPELL_HOPELESS, true)
     creature:SetBossState(BOSS_RAZUVIOUS, BOSS_STATE_DONE) -- C++ JustDied (:115); moroes precedent
     cancelTimers(creature:GetGUIDLow())

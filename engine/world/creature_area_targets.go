@@ -2352,25 +2352,35 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 					heal = creatureHealingTakenBonus(s, creatureAuraKeyForMotion(motion), motion.GUID, spellInfo, true, heal, false)
 					// Spell::EffectHealthLeech (SpellEffects.cpp:1543-1548):
 					// the caster self-heal runs through Unit::HealBySpell, so
-					// CalcHealAbsorb and sScriptMgr->ModifyHealRecieved —
-					// AutoBalance_UnitScript::_Modifer_DealDamage scaling the
-					// creature caster's own heal — apply ahead of the health
-					// gain.
-					leechHeal := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(motion), uint32(schoolMask), heal)
-					scaledHeal := heal - leechHeal
-					scaledHeal = s.autoBalanceModifyDealDamageOnMap(motion, motion.Map, scaledHeal)
+					// CalcHealAbsorb applies ahead of the health gain and the
+					// heal log (Unit.cpp:6569) fans out from the caster's
+					// visibility set. HealBySpell's ModifyHealRecieved hook
+					// is dead in C++ (Unit.cpp:6565-6567 modifies a copy
+					// never written back), so no AutoBalance scale rides it.
+					absorbed := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(motion), uint32(schoolMask), heal)
+					netHeal := heal - absorbed
 					// Unit::DealHeal (Unit.cpp:6299-6304): the self-heal fires
 					// both AI hooks on the caster motion — C++ has no
 					// healer==victim filter on HealReceived/HealDone.
-					fireDealHealAIHooks(ctx, s, motion, motion, motion.GUID, motion.GUID, &scaledHeal)
+					fireDealHealAIHooks(ctx, s, motion, motion, motion.GUID, motion.GUID, &netHeal)
+					overheal := uint32(0)
+					alive := false
 					s.motionMu.Lock()
 					if live := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, motion.GUID); live != nil && live.Health > 0 {
-						live.Health += scaledHeal
+						alive = true
+						if live.MaxHealth > 0 && uint64(live.Health)+uint64(netHeal) > uint64(live.MaxHealth) {
+							overheal = uint32(uint64(live.Health) + uint64(netHeal) - uint64(live.MaxHealth))
+						}
+						live.Health += netHeal
 						if live.MaxHealth > 0 && live.Health > live.MaxHealth {
 							live.Health = live.MaxHealth
 						}
 					}
 					s.motionMu.Unlock()
+					if alive {
+						logPkt := buildSpellHealLog(motion.GUID, motion.GUID, spellID, netHeal, overheal, absorbed, false)
+						s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+					}
 				}
 			}
 		}
@@ -2818,7 +2828,10 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 	// Spell::EffectHealthLeech (SpellEffects.cpp:1513-1553) for the
 	// creature caster, at the cast-completion position like the player
 	// twin: the caster heals for the damage actually lost, through the
-	// Done/Taken folds, HealAbsorb, AutoBalance and the DealHeal hooks.
+	// Done/Taken folds, HealAbsorb and the DealHeal hooks, then the
+	// HealBySpell heal log from the caster's visibility set
+	// (Unit.cpp:6569; its ModifyHealRecieved hook is dead in C++,
+	// Unit.cpp:6565-6567, so no AutoBalance scale rides the heal).
 	if inlineSpellKnown && spellHasEffect(inlineSpell, spellEffectHealthLeech) && leechDealt > 0 {
 		leechIdx := -1
 		for i := range inlineSpell.Effects {
@@ -2839,18 +2852,27 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 				}
 			}
 			heal = creatureHealingTakenBonus(s, casterKey, motion.GUID, inlineSpell, true, heal, false)
-			leechHeal := s.creatureApplyHealAbsorb(casterKey, uint32(schoolMask), heal)
-			scaledHeal := heal - leechHeal
-			scaledHeal = s.autoBalanceModifyDealDamageOnMap(motion, motion.Map, scaledHeal)
-			fireDealHealAIHooks(ctx, s, motion, motion, motion.GUID, motion.GUID, &scaledHeal)
+			absorbed := s.creatureApplyHealAbsorb(casterKey, uint32(schoolMask), heal)
+			netHeal := heal - absorbed
+			fireDealHealAIHooks(ctx, s, motion, motion, motion.GUID, motion.GUID, &netHeal)
+			overheal := uint32(0)
+			alive := false
 			s.motionMu.Lock()
 			if liveCaster := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, motion.GUID); liveCaster != nil && liveCaster.Health > 0 {
-				liveCaster.Health += scaledHeal
+				alive = true
+				if liveCaster.MaxHealth > 0 && uint64(liveCaster.Health)+uint64(netHeal) > uint64(liveCaster.MaxHealth) {
+					overheal = uint32(uint64(liveCaster.Health) + uint64(netHeal) - uint64(liveCaster.MaxHealth))
+				}
+				liveCaster.Health += netHeal
 				if liveCaster.MaxHealth > 0 && liveCaster.Health > liveCaster.MaxHealth {
 					liveCaster.Health = liveCaster.MaxHealth
 				}
 			}
 			s.motionMu.Unlock()
+			if alive {
+				logPkt := buildSpellHealLog(motion.GUID, motion.GUID, spellID, netHeal, overheal, absorbed, false)
+				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+			}
 		}
 	}
 	// Creature::RemoveCorpse schedules the respawn for every death
@@ -3901,7 +3923,10 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 	// excluded, post-absorb), so an immune trip (damage zeroed
 	// above) heals nothing. Folds match the direct-hit leech block
 	// (CalcValueMultiplier, Done pct, Taken bonus, HealAbsorb,
-	// AutoBalance, DealHeal AI hooks).
+	// DealHeal AI hooks), then the HealBySpell heal log from the
+	// caster's visibility set (Unit.cpp:6569; its ModifyHealRecieved
+	// hook is dead in C++, Unit.cpp:6565-6567, so no AutoBalance
+	// scale rides the heal).
 	if spell.ID != 0 && spellHasEffect(spell, spellEffectHealthLeech) && damage > 0 {
 		leechIdx := -1
 		for i := range spell.Effects {
@@ -3924,18 +3949,27 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 					}
 				}
 				heal = creatureHealingTakenBonus(s, creatureAuraKeyForMotion(motion), motion.GUID, spell, true, heal, false)
-				leechHeal := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(motion), uint32(schoolMask), heal)
-				scaledHeal := heal - leechHeal
-				scaledHeal = s.autoBalanceModifyDealDamageOnMap(motion, motion.Map, scaledHeal)
-				fireDealHealAIHooks(ctx, s, motion, motion, motion.GUID, motion.GUID, &scaledHeal)
+				absorbed := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(motion), uint32(schoolMask), heal)
+				netHeal := heal - absorbed
+				fireDealHealAIHooks(ctx, s, motion, motion, motion.GUID, motion.GUID, &netHeal)
+				overheal := uint32(0)
+				alive := false
 				s.motionMu.Lock()
 				if live := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, motion.GUID); live != nil && live.Health > 0 {
-					live.Health += scaledHeal
+					alive = true
+					if live.MaxHealth > 0 && uint64(live.Health)+uint64(netHeal) > uint64(live.MaxHealth) {
+						overheal = uint32(uint64(live.Health) + uint64(netHeal) - uint64(live.MaxHealth))
+					}
+					live.Health += netHeal
 					if live.MaxHealth > 0 && live.Health > live.MaxHealth {
 						live.Health = live.MaxHealth
 					}
 				}
 				s.motionMu.Unlock()
+				if alive {
+					logPkt := buildSpellHealLog(motion.GUID, motion.GUID, spell.ID, netHeal, overheal, absorbed, false)
+					s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+				}
 			}
 		}
 	}

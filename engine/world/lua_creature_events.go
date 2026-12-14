@@ -516,6 +516,29 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 		s.motionMu.Unlock()
 		return
 	}
+	// A slotted player totem unsummons through Totem::UnSummon
+	// (Totem.cpp:122-162), not the generic delete below: the slot
+	// clears, the buff/debuff auras sweep, the cooldown event and
+	// totem-bar clear go out (destroyTotemGUID, the
+	// removeAllControlled totem leg). Creature-owned and no-slot
+	// totems keep the generic path.
+	isTotem, ownerGUID := m.IsTotem, m.OwnerGUID
+	s.motionMu.Unlock()
+	if isTotem && ownerGUID != 0 {
+		if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
+			if slot := os.totemSlotForGUID(guid); slot >= 0 {
+				os.destroyTotemGUID(uint8(slot), guid)
+				return
+			}
+		}
+	}
+	s.motionMu.Lock()
+	motions = s.motionMapLocked(mapID, instanceID)
+	m, ok = motions[guid]
+	if !ok {
+		s.motionMu.Unlock()
+		return
+	}
 	// Snapshot the own-charm state before the delete below: the
 	// RemoveFromWorld own-charm leg (Unit.cpp:9791/9806-9807) runs
 	// after the delete event, when the motion no longer resolves.
@@ -539,7 +562,7 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	delete(motions, guid)
 	maxHealth := m.MaxHealth
 	isTempSummon, ownerGUID := m.IsTempSummon, m.OwnerGUID
-	isTotem := m.IsTotem
+	isTotem = m.IsTotem
 	x, y, z := m.X, m.Y, m.Z
 	s.motionMu.Unlock()
 	// Unit::RemoveAllFollowers (Unit.cpp:8890-8894), sole caller
@@ -597,9 +620,13 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	// the Eluna twin is event 20 on the summoner (the
 	// expireTempSummonGuardian precedent). Player owners have
 	// no creature hook, so the motion lookup skips them, and
-	// non-temp creatures carry no summoner leg. MotionMu is
-	// released above, as fireCreatureSummoned requires.
-	if isTempSummon {
+	// non-temp creatures carry no summoner leg. Totems are
+	// excluded: Totem::UnSummon (Totem.cpp:122-182) never fires
+	// SummonedCreatureDespawn (only the npcbot OnBotDespawn leg),
+	// so a creature-owned totem despawning here must not report
+	// to its summoner. MotionMu is released above, as
+	// fireCreatureSummoned requires.
+	if isTempSummon && !isTotem {
 		if ownerMotion := s.findCreatureMotion(mapID, instanceID, ownerGUID); ownerMotion != nil {
 			s.fireCreatureSummoned(ctx, ownerMotion, scripting.CreatureEventOnSummonedCreatureDespawn, m)
 			s.smartSummonDespawned(ctx, ownerMotion, m)
@@ -4357,6 +4384,81 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): uint32(next)})
 		return []any{gain}, nil
+	}
+	// EnergizeBySpell is Unit::EnergizeBySpell (Unit.cpp:6584-6596)
+	// self-form: (spellId, amount, powerType) — the Restoration
+	// PeriodicTick shape (target->EnergizeBySpell(target, GetId(),
+	// mana, POWER_MANA), spell_generic.cpp:2902), so caster and
+	// victim are both this creature; the player twin is in
+	// lua_player.go. An unknown spell id is a no-op (the
+	// GetSpellInfo null leg, Unit.cpp:6586). C++ order: the
+	// energize log goes out BEFORE ModifyPower (SendEnergizeSpellLog,
+	// :6592-6593), the power apply clamps to 0..max (the
+	// ModifyPower bridge arithmetic, with the Mana/Happiness
+	// mirrors the creature energize funnel keeps), and the threat
+	// forward (amount/2, ignoreModifiers=true) rides
+	// distributeCreatureHealingThreat last.
+	methods["EnergizeBySpell"] = func(ctx context.Context, args []any) ([]any, error) {
+		spellID, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		amount, err := luaInt32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		powerType, err := luaUint32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		if powerType >= 7 {
+			return nil, fmt.Errorf("EnergizeBySpell requires a power type 0-6, got %d", powerType)
+		}
+		if s.Data == nil {
+			return nil, nil
+		}
+		if _, found, err := s.Data.Spell(spellID); err != nil || !found {
+			return nil, nil
+		}
+		s.motionMu.Lock()
+		live := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, motion.GUID)
+		if live == nil {
+			s.motionMu.Unlock()
+			return nil, nil
+		}
+		mapID, instanceID, guid := live.Map, live.InstanceID, live.GUID
+		x, y, z, phase := live.X, live.Y, live.Z, live.PhaseMask
+		s.motionMu.Unlock()
+		logPkt := buildSpellEnergizeLog(guid, guid, spellID, powerType, amount)
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, mapID, instanceID, x, y, z, phase)
+		s.motionMu.Lock()
+		live = s.findCreatureMotionLocked(mapID, instanceID, guid)
+		if live == nil {
+			s.motionMu.Unlock()
+			return nil, nil
+		}
+		next := int64(live.Powers[powerType]) + int64(amount)
+		if next < 0 {
+			next = 0
+		}
+		if next > int64(live.MaxPowers[powerType]) {
+			next = int64(live.MaxPowers[powerType])
+		}
+		changed := uint32(next) != live.Powers[powerType]
+		live.Powers[powerType] = uint32(next)
+		if powerType == 0 {
+			live.Mana = uint32(next)
+		} else if powerType == 4 {
+			live.Happiness = uint32(next)
+		}
+		s.motionMu.Unlock()
+		if changed {
+			s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): uint32(next)})
+		}
+		if amount > 0 {
+			s.distributeCreatureHealingThreat(ctx, mapID, instanceID, guid, guid, uint32(amount), spellID, true)
+		}
+		return nil, nil
 	}
 	// SetMaxPower is Unit::SetMaxPower (Unit.cpp:9654-9678): writes
 	// UNIT_FIELD_MAXPOWER1+type and broadcasts the update field; when the new

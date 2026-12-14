@@ -7309,7 +7309,7 @@ func (s *Server) creatureEffectHealPct(ctx context.Context, m *creatureMotion, s
 // the EffectHeal-only arms do not run, and the Grievous Bite removal does
 // not run, and neither Done nor Taken fold runs (the 67 body calls neither;
 // HealBySpell applies absorb only, Unit.cpp:6561); the crit, absorb,
-// AutoBalance, hook, cap, and log legs below are shared. Otherwise the
+// hook, cap, and log legs below are shared. Otherwise the
 // delivery is the EffectHeal body for a creature caster: the HIT_TARGET
 // arm, player and creature hit
 // targets alike. The base value is the effect's CalcValueForLevel at
@@ -7320,7 +7320,7 @@ func (s *Server) creatureEffectHealPct(ctx context.Context, m *creatureMotion, s
 // targets through the session helpers, creature targets through the
 // live creature-aura scan) and skips the Done leg. Otherwise the Done
 // percent fold, the mod-owner's SPELLMOD_DAMAGE fold, the Taken fold,
-// the heal-absorb leg, the AutoBalance scale, the DealHeal AI hooks,
+// the heal-absorb leg, the DealHeal AI hooks,
 // the capped health gain, the heal log, and the Grievous Bite removal
 // run in C++ order. Chain falloff has no model on this path (the cast
 // carries no chain-jump index), so the chain multiplier is 1.
@@ -7514,7 +7514,9 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 			absorbed = s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(tm), uint32(spell.SchoolMask), heal)
 		}
 		heal -= absorbed
-		heal = s.autoBalanceModifyDealDamageOnMap(m, m.Map, heal)
+		// No AutoBalance scale: HealBySpell's ModifyHealRecieved hook
+		// (Unit.cpp:6565-6567) modifies an addhealth copy that is never
+		// written back to healInfo, so the hook is dead in C++.
 		var victimMotion *creatureMotion
 		if tm != nil {
 			victimMotion = tm
@@ -7547,10 +7549,11 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 			}
 		}
 		logPkt := buildSpellHealLog(guid, m.GUID, spell.ID, heal, overheal, absorbed, isCrit)
-		if vs != nil {
-			_ = vs.write(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, true)
-		}
-		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, vs)
+		// Unit::SendHealSpellLog (Unit.cpp:6546-6558) fans out via
+		// SendMessageToSet on the healer: the caster creature's
+		// visibility set keyed on its phase, the heal target included
+		// only in-set.
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
 		if !pctMode && !rawMode && !mechMode {
 			if vs != nil {
 				vs.removeGrievousBiteIfFullyHealed(guid)
@@ -7687,6 +7690,18 @@ func (s *Server) creatureEffectEnergizeCommon(ctx context.Context, m *creatureMo
 		if amount < 0 {
 			continue
 		}
+		if vs == nil {
+			if live := s.findCreatureMotion(m.Map, m.InstanceID, guid); live == nil || live.Health == 0 {
+				continue
+			}
+		}
+		// Unit::EnergizeBySpell (Unit.cpp:6590-6596): the energize log
+		// fires ahead of ModifyPower, fanning out via SendMessageToSet
+		// on the caster — its visibility set keyed on its phase, the
+		// energized target included only in-set. The amount is the
+		// pre-clamp gain, as in C++.
+		logPkt := buildSpellEnergizeLog(guid, m.GUID, spell.ID, uint32(power), amount)
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
 		if vs != nil {
 			newPower := vs.player.Powers[uint32(power)] + uint32(amount)
 			if newPower > vs.player.MaxPowers[uint32(power)] {
@@ -7730,11 +7745,6 @@ func (s *Server) creatureEffectEnergizeCommon(ctx context.Context, m *creatureMo
 				s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, guid, map[int]uint32{unitFieldPower1 + int(power): next})
 			}
 		}
-		logPkt := buildSpellEnergizeLog(guid, m.GUID, spell.ID, uint32(power), amount)
-		if vs != nil {
-			_ = vs.write(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, true)
-		}
-		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, vs)
 		if amount > 0 {
 			// Unit::EnergizeBySpell (Unit.cpp:6595) forwards from the
 			// energized target's list crediting the caster; the caster
@@ -7893,42 +7903,49 @@ func (s *Server) creatureEffectPowerTake(ctx context.Context, m *creatureMotion,
 		gainMultiplier := float32(0)
 		if drain && guid != m.GUID {
 			gainMultiplier = calcValueMultiplier(spell, effIndex, modOwner)
-			if drained > 0 {
-				gain := int32(effectValueMultiplied(drained, gainMultiplier))
-				if gain > 0 {
-					s.motionMu.Lock()
-					live := s.findCreatureMotionLocked(m.Map, m.InstanceID, m.GUID)
-					var next uint32
-					changed := false
-					if live != nil && live.Health > 0 {
-						next = live.Powers[powerType] + uint32(gain)
-						if next > live.MaxPowers[powerType] {
-							next = live.MaxPowers[powerType]
-						}
-						if next != live.Powers[powerType] {
-							live.Powers[powerType] = next
-							if powerType == 0 {
-								live.Mana = next
-							} else if powerType == 4 {
-								live.Happiness = next
-							}
-							changed = true
-						}
+			gain := int32(effectValueMultiplied(drained, gainMultiplier))
+			// Spell::EffectPowerDrain (SpellEffects.cpp:1299-1304) calls
+			// EnergizeBySpell unconditionally on a non-self drain: the
+			// log (ahead of ModifyPower, Unit.cpp:6592-6594) and the
+			// assist-threat forward fire even at full power or a zero
+			// gain; only the power apply stays guarded.
+			logPkt := buildSpellEnergizeLog(m.GUID, m.GUID, spell.ID, powerType, gain)
+			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
+			if gain > 0 {
+				s.motionMu.Lock()
+				live := s.findCreatureMotionLocked(m.Map, m.InstanceID, m.GUID)
+				var next uint32
+				changed := false
+				if live != nil && live.Health > 0 {
+					next = live.Powers[powerType] + uint32(gain)
+					if next > live.MaxPowers[powerType] {
+						next = live.MaxPowers[powerType]
 					}
-					s.motionMu.Unlock()
-					if changed {
-						s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, m.GUID, map[int]uint32{unitFieldPower1 + int(powerType): next})
-						logPkt := buildSpellEnergizeLog(m.GUID, m.GUID, spell.ID, powerType, gain)
-						s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
-						// Unit::EnergizeBySpell (Unit.cpp:6595) forwards from the
-						// energized target's list crediting the caster; the
-						// caster here is the draining creature itself, so the
-						// player-only helper would no-op on the nil session —
-						// the creature threat path carries it.
-						s.distributeCreatureHealingThreat(ctx, m.Map, m.InstanceID, m.GUID, m.GUID, uint32(gain), spell.ID, true)
+					if next != live.Powers[powerType] {
+						live.Powers[powerType] = next
+						if powerType == 0 {
+							live.Mana = next
+						} else if powerType == 4 {
+							live.Happiness = next
+						}
+						changed = true
 					}
 				}
+				s.motionMu.Unlock()
+				if changed {
+					s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, m.GUID, map[int]uint32{unitFieldPower1 + int(powerType): next})
+				}
 			}
+			// Unit::EnergizeBySpell (Unit.cpp:6595) forwards from the
+			// energized target's list crediting the caster; the
+			// caster here is the draining creature itself, so the
+			// player-only helper would no-op on the nil session —
+			// the creature threat path carries it.
+			threatGain := uint32(0)
+			if gain > 0 {
+				threatGain = uint32(gain)
+			}
+			s.distributeCreatureHealingThreat(ctx, m.Map, m.InstanceID, m.GUID, m.GUID, threatGain, spell.ID, true)
 		}
 		logEntries = append(logEntries, takeTargetPowerEntry{targetGUID: guid, powerTaken: drained, powerType: powerType, gainMultiplier: gainMultiplier})
 	}
@@ -12442,10 +12459,14 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 // (SpellEffects.cpp:1513) for a creature caster: the caster heals for
 // the damage its spell actually dealt (the damage arm's total) times the
 // effect's CalcValueMultiplier, then the SpellHealingBonusDone/Taken
-// self folds, the heal-absorb leg, and the AutoBalance scale — the
-// inline victim-spell path's tail, with the caster motion's own aura
-// store as both done and taken sides. A dead caster heals nothing: the
-// health gain gates on the live motion still being above zero.
+// self folds and the heal-absorb leg — the inline victim-spell path's
+// tail, with the caster motion's own aura store as both done and taken
+// sides. A dead caster heals nothing: the health gain gates on the
+// live motion still being above zero (the C++ caster-alive gate,
+// SpellEffects.cpp:1542). HealBySpell's ModifyHealRecieved hook is
+// dead in C++ (Unit.cpp:6565-6567 modifies a copy never written
+// back), so no AutoBalance scale rides the heal; its heal log
+// (Unit.cpp:6569) fans out from the caster's visibility set.
 func (s *Server) creatureEffectHealthLeech(ctx context.Context, m *creatureMotion, spell wotlk.Spell, leechDealt uint32) {
 	if s == nil || m == nil || leechDealt == 0 {
 		return
@@ -12478,18 +12499,27 @@ func (s *Server) creatureEffectHealthLeech(ctx context.Context, m *creatureMotio
 		return
 	}
 	heal = creatureHealingTakenBonus(s, creatureAuraKeyForMotion(m), m.GUID, spell, true, heal, false)
-	leechHeal := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(m), uint32(spell.SchoolMask), heal)
-	scaledHeal := heal - leechHeal
-	scaledHeal = s.autoBalanceModifyDealDamageOnMap(m, m.Map, scaledHeal)
-	fireDealHealAIHooks(ctx, s, m, m, m.GUID, m.GUID, &scaledHeal)
+	absorbed := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(m), uint32(spell.SchoolMask), heal)
+	netHeal := heal - absorbed
+	fireDealHealAIHooks(ctx, s, m, m, m.GUID, m.GUID, &netHeal)
+	overheal := uint32(0)
+	alive := false
 	s.motionMu.Lock()
 	if live := s.findCreatureMotionLocked(m.Map, m.InstanceID, m.GUID); live != nil && live.Health > 0 {
-		live.Health += scaledHeal
+		alive = true
+		if live.MaxHealth > 0 && uint64(live.Health)+uint64(netHeal) > uint64(live.MaxHealth) {
+			overheal = uint32(uint64(live.Health) + uint64(netHeal) - uint64(live.MaxHealth))
+		}
+		live.Health += netHeal
 		if live.MaxHealth > 0 && live.Health > live.MaxHealth {
 			live.Health = live.MaxHealth
 		}
 	}
 	s.motionMu.Unlock()
+	if alive {
+		logPkt := buildSpellHealLog(m.GUID, m.GUID, spell.ID, netHeal, overheal, absorbed, false)
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), logPkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
+	}
 }
 
 func (s *Server) creatureInstaKillVictim(ctx context.Context, m *creatureMotion, guid uint64) {

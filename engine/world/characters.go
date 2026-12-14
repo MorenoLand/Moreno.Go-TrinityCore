@@ -4995,6 +4995,17 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 		firstErr = err
 		_ = s.savePlayerPosition(ctx)
 	}
+	// Unit::RemoveFromWorld (Unit.cpp:9791-9792): the charm and
+	// bind-sight auras carried on self come off through the remove
+	// funnel (RemoveCharmAuras + RemoveBindSightAuras) before
+	// clearActiveAuras silently empties the map, so a charmer's
+	// control bar / a bind-sight caster's viewpoint releases
+	// instead of dangling on the departed player. The caster-side
+	// legs (StopCastingCharm/StopCastingBindSight) ran above.
+	for _, auraType := range charmAuraTypes {
+		s.removeAurasByType(auraType)
+	}
+	s.removeAurasByType(spellAuraBindSight)
 	s.clearActiveAuras()
 	// Unit::RemoveFromWorld (Unit.cpp:9786-9802) runs the vehicle arms
 	// before the area-aura sweep below: a logging-out base ejects its

@@ -17702,7 +17702,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// the Unit::EnergizeBySpell ModifyPower tail ride
 				// applySpellEnergize/adjustSpellPower. The SendEnergizeSpellLog
 				// + ForwardThreatForAssistingMe(damage/2) tail (Unit.cpp:6590-6596)
-				// rides energizeBySpellTail (log sender + distributeHealingThreat
+				// rides energizeBySpellLog/energizeBySpellThreat (log sender + distributeHealingThreat
 				// with the NO_THREAT gate).
 				// Per-effect target list (Spell.cpp:758-779), same switch as
 				// the heal arms: a friendly-area energize effect energizes its
@@ -17776,7 +17776,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// energizePctEffectTarget and applySpellEnergize/adjustSpellPower
 				// below. The Unit::EnergizeBySpell SendEnergizeSpellLog +
 				// ForwardThreatForAssistingMe(damage/2) tail (Unit.cpp:6590-6596)
-				// rides energizeBySpellTail, same as the spellEffectEnergize arm.
+				// rides energizeBySpellLog/energizeBySpellThreat, same as the spellEffectEnergize arm.
 				// Per-effect target list (Spell.cpp:758-779), same switch as
 				// the heal arms: a friendly-area energize-pct effect energizes
 				// its own ally selection, with one caster energize per reflected
@@ -20340,7 +20340,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// no-bridge: the npcbot Obsidian Destroyer arm
 				// (SpellEffects.cpp:1290-1292 — no bot damage model). The
 				// EnergizeBySpell log + threat forward (Unit.cpp:6590-6596)
-				// rides energizeBySpellTail on the non-self-drain arm.
+				// rides energizeBySpellLog/energizeBySpellThreat on the non-self-drain arm.
 				drainSpell, drainKnown := wotlk.Spell{}, false
 				if s.server != nil && s.server.Data != nil {
 					if sp, found, err := s.server.Data.Spell(spellID); err == nil && found {
@@ -20433,12 +20433,14 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					gainMultiplier := float32(0)
 					if effectTarget != s.playerGUID {
 						gain := int32(effectValueMultiplied(drained, calcValueMultiplier(drainSpell, effectIndex, s)))
-						s.applySpellEnergize(effCtx, s.playerGUID, eff.MiscValue, gain)
 						// SpellEffects.cpp:1299-1302: the drain gain rides
 						// Unit::EnergizeBySpell(caster, caster, ...) even when
-						// zero — the log fires, the threat tail stays gated
-						// on a positive gain (energizeBySpellTail).
-						s.energizeBySpellTail(effCtx, drainSpell, spellID, s.playerGUID, eff.MiscValue, gain)
+						// zero — the log fires (before ModifyPower,
+						// Unit.cpp:6592-6594), the threat leg stays gated on
+						// a positive gain (energizeBySpellThreat).
+						s.energizeBySpellLog(spellID, s.playerGUID, eff.MiscValue, gain)
+						s.applySpellEnergize(effCtx, s.playerGUID, eff.MiscValue, gain)
+						s.energizeBySpellThreat(effCtx, spellID, s.playerGUID, gain)
 						gainMultiplier = calcValueMultiplier(drainSpell, effectIndex, s)
 					}
 					// SpellEffects.cpp:1305: the take-target-power log fires
@@ -24643,7 +24645,14 @@ func (s *session) spellHealingBonusDoneCreatureVictim(ctx context.Context, spell
 		tmp = 0
 	}
 	out := int32(tmp)
-	out = s.applySpellMod(spell, spellModDot, out)
+	// Unit.cpp:7624-7626 — the spellmod tail keys on the heal type:
+	// SPELLMOD_DOT for periodic ticks, SPELLMOD_DAMAGE for direct heals
+	// (the player twin's op selection in spellHealingBonusDone).
+	op := uint8(spellModDamage)
+	if isDot {
+		op = spellModDot
+	}
+	out = s.applySpellMod(spell, op, out)
 	if out < 0 {
 		out = 0
 	}
@@ -31855,8 +31864,8 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			// return on a null unitTarget. The funnel's single seed list
 			// mixes GO-area/cone picks and the wire GO with units, so
 			// without this gate a GO guid damaged an unrelated creature
-			// through the low-24-bit combat-target lookup, or healed the
-			// caster through executeSpellHeal's caster-default session.
+			// through the low-24-bit combat-target lookup (the heal
+			// delivery now refuses GO GUIDs itself as a second line).
 			// OpenLock is the loop's only GO-legitimate arm (its helper
 			// gates on the GO itself), so it keeps GO entries.
 			if eff.Effect != spellEffectOpenLock && uint16(effectTarget>>48) == 0xF110 {
@@ -32301,8 +32310,11 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 					gainMultiplier := float32(0)
 					if effectTarget != s.playerGUID {
 						gain := int32(effectValueMultiplied(drained, calcValueMultiplier(spell, effectIndex, s)))
+						// Unit::EnergizeBySpell (Unit.cpp:6592-6595): log before
+						// ModifyPower, threat forward after it.
+						s.energizeBySpellLog(spellID, s.playerGUID, eff.MiscValue, gain)
 						s.applySpellEnergize(ctx, s.playerGUID, eff.MiscValue, gain)
-						s.energizeBySpellTail(ctx, spell, spellID, s.playerGUID, eff.MiscValue, gain)
+						s.energizeBySpellThreat(ctx, spellID, s.playerGUID, gain)
 						gainMultiplier = calcValueMultiplier(spell, effectIndex, s)
 					}
 					powerDrainLog = append(powerDrainLog, takeTargetPowerEntry{targetGUID: effectTarget, powerTaken: drained, powerType: uint32(eff.MiscValue), gainMultiplier: gainMultiplier})
@@ -33090,13 +33102,18 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 }
 
 // energizeEffectTarget mirrors the per-target legs of Spell::EffectEnergize
-// (SpellEffects.cpp:1775-1845): the power-type-mismatch gate, the "Some
+// (SpellEffects.cpp:1775-1845): the !IsAlive, power-range,
+// power-type-mismatch and GetMaxPower(power) == 0 gates, the "Some
 // level depends spells" per-spell amount adjustments, and the damage < 0
-// early return. The HIT_TARGET mode, null-caster/target, power-range,
-// and max-power gates plus the ModifyPower leg ride
-// applySpellEnergize/adjustSpellPower (see the arm note); the !IsAlive
-// tail gate sits on the energizeBySpellTail call below.
+// early return, then Unit::EnergizeBySpell (Unit.cpp:6590-6596) in C++
+// order — SendEnergizeSpellLog, ModifyPower, ForwardThreatForAssistingMe.
+// The HIT_TARGET mode and null-caster gates are structural (this dispatch
+// is the HIT_TARGET phase and the caster is the session player); a null
+// or unresolvable target fails the alive/max-power resolution below.
 func (s *session) energizeEffectTarget(ctx context.Context, spell wotlk.Spell, spellID uint32, eff wotlk.SpellEffect, effectTarget uint64) {
+	if effectTarget == 0 && s != nil {
+		effectTarget = s.playerGUID
+	}
 	// Spell::EffectEnergize (SpellEffects.cpp:1775-1845) energizes `damage`
 	// (the HandleEffects CalculateDamage value); the per-spell level
 	// adjustments below ride on top of it.
@@ -33106,6 +33123,15 @@ func (s *session) energizeEffectTarget(ctx context.Context, spell wotlk.Spell, s
 	}
 	amount := eff.CalcValueForLevel(spell, casterLevel)
 	power := eff.MiscValue
+	// SpellEffects.cpp:1784-1796: !IsAlive, the MiscValue power-range
+	// gate, and GetMaxPower(power) == 0 all return before EnergizeBySpell
+	// — no log, no ModifyPower, no threat. A ghost is !IsAlive
+	// (deathState CORPSE, Unit.h:1140) while Go ghosts carry Health=1, so
+	// the resolution carries the ghost leg explicitly.
+	maxPower, alive := s.energizeTargetMaxPower(effectTarget, power)
+	if !alive || maxPower == 0 {
+		return
+	}
 	// SpellEffects.cpp:1788-1791: a player target whose current power type
 	// differs from the energized power gets nothing, unless the spell is
 	// potion-family or carries SPELL_ATTR7_CAN_RESTORE_SECONDARY_POWER.
@@ -33137,11 +33163,7 @@ func (s *session) energizeEffectTarget(ctx context.Context, spell wotlk.Spell, s
 		}
 	case 31930, 63375, 68082: // Judgements of the Wise / Improved Stormstrike / Glyph of Seal of Command (1816-1819)
 		amount = int32(int64(energizeCreateMana(target)) * int64(amount) / 100)
-	case 48542: // Revitalize (1821-1823)
-		var maxPower uint32
-		if target != nil && target.player != nil && power >= 0 && power < 7 {
-			maxPower = target.player.MaxPowers[uint32(power)]
-		}
+	case 48542: // Revitalize (1821-1823): CalculatePct(GetMaxPower(power))
 		amount = int32(int64(maxPower) * int64(amount) / 100)
 	case 67490: // Runic Mana Injector (1824-1830)
 		// The ToPlayer arm is vacuous — the caster is always the session
@@ -33158,22 +33180,41 @@ func (s *session) energizeEffectTarget(ctx context.Context, spell wotlk.Spell, s
 	if amount < 0 {
 		return
 	}
-	// SpellEffects.cpp:1784-1785: !IsAlive returns before EnergizeBySpell,
-	// and a ghost is !IsAlive (deathState CORPSE, Unit.h:1140) while Go
-	// ghosts carry Health=1, so adjustSpellPower's Health==0 gate passes
-	// them; the power leg must skip ghost player targets outright.
-	if tgt := s.spellPowerTarget(effectTarget); tgt != nil && tgt.isDeadOrGhost() {
-		return
-	}
+	// Unit::EnergizeBySpell (Unit.cpp:6592-6595): the energize log fires
+	// BEFORE ModifyPower ("needs to be called after sending spell log"),
+	// the assist-threat forward after it.
+	s.energizeBySpellLog(spellID, effectTarget, power, amount)
 	s.applySpellEnergize(ctx, effectTarget, power, amount)
-	// SpellEffects.cpp:1784-1785: !IsAlive returns before EnergizeBySpell,
-	// so the log + assist-threat tail must not fire for a target that died
-	// mid-flight; the power leg already no-ops via adjustSpellPower.
-	// effectTargetMaxHealth == 0 is the established alive gate (dead or
-	// unresolvable, both early-outs in C++).
-	if s != nil && s.effectTargetMaxHealth(ctx, effectTarget) != 0 {
-		s.energizeBySpellTail(ctx, spell, spellID, effectTarget, power, amount)
+	s.energizeBySpellThreat(ctx, spellID, effectTarget, amount)
+}
+
+// energizeTargetMaxPower resolves Unit::GetMaxPower(power) for an
+// energize target plus the !IsAlive gate that precedes it in
+// Spell::EffectEnergize / EffectEnergizePct (SpellEffects.cpp:1784-1796,
+// 1854-1867): player targets through their session (a ghost is
+// !IsAlive, deathState CORPSE, Unit.h:1140, while Go ghosts carry
+// Health=1), creature targets through their live motion. The second
+// return is false for a dead, ghost, or unresolvable target and for an
+// out-of-range power — every one a C++ early return before
+// EnergizeBySpell, so no log or threat fires for them either.
+func (s *session) energizeTargetMaxPower(effectTarget uint64, power int32) (uint32, bool) {
+	if s == nil || s.player == nil || power < 0 || power >= 7 {
+		return 0, false
 	}
+	if target := s.spellPowerTarget(effectTarget); target != nil && target.player != nil {
+		if target.player.Health == 0 || target.isDeadOrGhost() {
+			return 0, false
+		}
+		return target.player.MaxPowers[uint32(power)], true
+	}
+	if s.server != nil && effectTarget != 0 && effectTarget != s.playerGUID {
+		s.server.motionMu.Lock()
+		defer s.server.motionMu.Unlock()
+		if motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, effectTarget); motion != nil && motion.Health > 0 {
+			return motion.MaxPowers[uint32(power)], true
+		}
+	}
+	return 0, false
 }
 
 // energizeCreateMana mirrors Unit::GetCreateMana for the energize pct arms
@@ -33208,18 +33249,13 @@ func buildSpellEnergizeLog(victimGUID, casterGUID uint64, spellID uint32, powerT
 	return buf.Bytes()
 }
 
-// energizeBySpellTail mirrors the log + threat legs of
-// Unit::EnergizeBySpell (Unit.cpp:6590-6596): SendEnergizeSpellLog fires for
-// every call (ModifyPower rides applySpellEnergize by the caller), then the
-// victim's ThreatManager::ForwardThreatForAssistingMe(caster, damage/2,
-// spellInfo, true). The damage/2 halving is folded inside
-// distributeHealingThreat; the ignoreModifiers=true leg matches the helper's
-// design note (threat.go). The ThreatManager.cpp:664-665 NO_THREAT shortcut
-// rides the spell record like the heal path. Zero or negative amounts skip
-// the threat forward (distributeHealingThreat's zero skip; C++ forwards a
-// 0-base only when the victim is already threatened, which the Go model
-// does not distinguish).
-func (s *session) energizeBySpellTail(ctx context.Context, spell wotlk.Spell, spellID uint32, victimGUID uint64, powerType int32, amount int32) {
+// energizeBySpellLog is the SendEnergizeSpellLog leg of
+// Unit::EnergizeBySpell (Unit.cpp:6592): the log fires BEFORE ModifyPower
+// ("needs to be called after sending spell log", Unit.cpp:6593), for
+// every EnergizeBySpell call that reaches it — including a zero amount.
+// Callers run their C++ early-return gates (alive, power range, max
+// power) first; this leg only re-checks the shape guards.
+func (s *session) energizeBySpellLog(spellID uint32, victimGUID uint64, powerType int32, amount int32) {
 	if s == nil || s.player == nil || s.server == nil || victimGUID == 0 || powerType < 0 || powerType >= 7 {
 		return
 	}
@@ -33229,6 +33265,23 @@ func (s *session) energizeBySpellTail(ctx context.Context, spell wotlk.Spell, sp
 	// SendMessageToSet — the caster's visibility set (100.0f), not just the
 	// victim's session.
 	s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+}
+
+// energizeBySpellThreat is the threat leg of Unit::EnergizeBySpell
+// (Unit.cpp:6595): the victim's
+// ThreatManager::ForwardThreatForAssistingMe(caster, damage/2, spellInfo,
+// true), after ModifyPower. The damage/2 halving is folded inside
+// distributeHealingThreat; the ignoreModifiers=true leg matches the
+// helper's design note (threat.go). The ThreatManager.cpp:664-665
+// NO_THREAT shortcut rides the spell record like the heal path. Zero or
+// negative amounts skip the threat forward (distributeHealingThreat's
+// zero skip; C++ forwards a 0-base only when the victim is already
+// threatened, which the Go model does not distinguish — the standing
+// zero-amount residual).
+func (s *session) energizeBySpellThreat(ctx context.Context, spellID uint32, victimGUID uint64, amount int32) {
+	if s == nil || s.player == nil || s.server == nil || victimGUID == 0 {
+		return
+	}
 	if amount > 0 {
 		s.server.distributeHealingThreat(ctx, s.playerGUID, victimGUID, uint32(amount), true, spellID)
 	}
@@ -33247,6 +33300,9 @@ func (s *session) energizeBySpellTail(ctx context.Context, spell wotlk.Spell, sp
 // delta==0 skip. The ModifyPower tail of Unit::EnergizeBySpell rides
 // applySpellEnergize.
 func (s *session) energizePctEffectTarget(ctx context.Context, spell wotlk.Spell, spellID uint32, eff wotlk.SpellEffect, effectTarget uint64) {
+	if effectTarget == 0 && s != nil {
+		effectTarget = s.playerGUID
+	}
 	power := eff.MiscValue
 	if power < 0 || power >= 7 {
 		return
@@ -33266,20 +33322,8 @@ func (s *session) energizePctEffectTarget(ctx context.Context, spell wotlk.Spell
 		spell.AttributesEx7&spellAttr7CanRestoreSecondaryPower == 0 {
 		return
 	}
-	var maxPower uint32
-	if target := s.spellPowerTarget(effectTarget); target != nil && target.player != nil {
-		if target.player.Health == 0 || target.isDeadOrGhost() {
-			return
-		}
-		maxPower = target.player.MaxPowers[uint32(power)]
-	} else if s != nil && s.player != nil && s.server != nil && effectTarget != 0 && effectTarget != s.playerGUID {
-		s.server.motionMu.Lock()
-		if motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, effectTarget); motion != nil && motion.Health > 0 {
-			maxPower = motion.MaxPowers[uint32(power)]
-		}
-		s.server.motionMu.Unlock()
-	}
-	if maxPower == 0 {
+	maxPower, alive := s.energizeTargetMaxPower(effectTarget, power)
+	if !alive || maxPower == 0 {
 		return
 	}
 	gain := int32(int64(maxPower) * int64(eff.CalcValueForLevel(spell, casterLevel)) / 100)
@@ -33290,10 +33334,11 @@ func (s *session) energizePctEffectTarget(ctx context.Context, spell wotlk.Spell
 	if gain < 0 {
 		return
 	}
+	// Unit::EnergizeBySpell (Unit.cpp:6592-6595): log before ModifyPower,
+	// assist-threat forward after it, for every non-negative energize.
+	s.energizeBySpellLog(spellID, effectTarget, power, gain)
 	s.applySpellEnergize(ctx, effectTarget, power, gain)
-	// Unit::EnergizeBySpell (Unit.cpp:6590-6596): the log + assist-threat
-	// tail fires for every non-negative energize.
-	s.energizeBySpellTail(ctx, spell, spellID, effectTarget, power, gain)
+	s.energizeBySpellThreat(ctx, spellID, effectTarget, gain)
 }
 
 // Triggered-spell IDs for the Spell::EffectTriggerSpell special cases
@@ -34263,73 +34308,54 @@ func (s *session) executeSpellMaxHealthHeal(ctx context.Context, targetGUID uint
 		targetGUID = s.playerGUID
 	}
 	// Spell::EffectHealMaxHealth (SpellEffects.cpp:3488-3504): damage == 0
-	// heals for the caster's max health (Lay on Hands); otherwise the target
-	// heals its missing health. The effectHandleMode gate is structural (this
-	// dispatch is the HIT_TARGET phase) and the null-caster gate is vacuous
-	// (s.player is the caster); the dead-target gate lands on the Health > 0
-	// checks below. Player targets ride executeSpellHeal so the
-	// SpellHealingBonusDone / crit / threat-forward legs of HealBySpell
-	// (Spell.cpp:2496-2513) apply; the creature arm's DealHeal AI hooks
-	// (victim HealReceived; the player caster's GetAI() is nil so HealDone
-	// is skipped) are bridged via fireDealHealAIHooks before the motion
-	// write lands.
-	if targetGUID == s.playerGUID {
-		if s.player.Health == 0 || s.isDeadOrGhost() {
-			return
-		}
-		var addhealth uint32
+	// heals for the caster's max health (Lay on Hands); otherwise the
+	// target heals its missing health. The raw amount goes straight into
+	// m_healing — no SpellHealingBonusDone / SpellHealingBonusTaken legs
+	// (unlike EffectHeal/EffectHealPct/EffectHealMechanical) — so delivery
+	// rides executeSpellRawHeal: only the DoDamageAndTriggers crit roll
+	// (Spell.cpp:2505-2509) and Unit::HealBySpell's absorb / DealHeal /
+	// heal-log / assist-threat legs apply, for player and creature
+	// targets alike. The effectHandleMode gate is structural (this
+	// dispatch is the HIT_TARGET phase) and the null-caster gate is
+	// vacuous (s.player is the caster); the !unitTarget / !IsAlive gates
+	// land on the resolution below and executeSpellHealInternal's dead
+	// arm. An unresolvable target heals nobody — never the caster.
+	var addhealth uint32
+	switch {
+	case targetGUID == s.playerGUID:
 		if damage == 0 {
 			addhealth = s.player.MaxHealth
-		} else {
+		} else if s.player.MaxHealth > s.player.Health {
 			addhealth = s.player.MaxHealth - s.player.Health
 		}
-		s.executeSpellHeal(ctx, targetGUID, spellID, addhealth, 0, 0, 1.0, 0)
-		return
-	}
-	if s.server == nil {
-		return
-	}
-	if target := s.server.findSessionByGUID(targetGUID); target != nil && target.player != nil {
-		if target.player.Health == 0 || target.isDeadOrGhost() {
+	case s.server != nil && s.server.findSessionByGUID(targetGUID) != nil:
+		target := s.server.findSessionByGUID(targetGUID)
+		if target.player == nil {
 			return
 		}
-		var addhealth uint32
 		if damage == 0 {
 			addhealth = s.player.MaxHealth
-		} else {
+		} else if target.player.MaxHealth > target.player.Health {
 			addhealth = target.player.MaxHealth - target.player.Health
 		}
-		s.executeSpellHeal(ctx, targetGUID, spellID, addhealth, 0, 0, 1.0, 0)
-		return
-	}
-	if creature, ok := s.getCombatTarget(ctx, targetGUID); ok && creature.Health > 0 {
-		var addhealth uint32
-		if damage == 0 {
-			addhealth = s.player.MaxHealth
-		} else {
-			addhealth = creature.MaxHealth - creature.Health
+	default:
+		if s.server == nil || uint16(targetGUID>>48) == 0xF110 || uint16(targetGUID>>48) == 0xF101 {
+			return
 		}
-		// Unit::DealHeal (Unit.cpp:6299-6304): the victim AI's HealReceived
-		// fires ahead of the health gain on the pre-clamp addhealth. The
-		// caster is a player (Unit::GetAI() returns i_AI, never populated
-		// for players), so the healer leg is nil and the helper's nil-healer
-		// gate skips HealDone — matching C++ exactly.
-		victimMotion := s.findCreatureMotion(targetGUID)
-		fireDealHealAIHooks(ctx, s.server, victimMotion, nil, s.playerGUID, targetGUID, &addhealth)
-		newHealth := creature.Health + addhealth
-		if newHealth > creature.MaxHealth {
-			newHealth = creature.MaxHealth
+		motion := s.findCreatureMotion(targetGUID)
+		if motion == nil {
+			return
 		}
 		s.server.motionMu.Lock()
-		motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, targetGUID)
-		if motion != nil {
-			motion.Health = newHealth
-		}
+		health, maxHealth := motion.Health, motion.MaxHealth
 		s.server.motionMu.Unlock()
-		if motion != nil {
-			s.server.broadcastCreatureValuesUpdateInInstance(s.player.Map, s.player.InstanceID, targetGUID, map[int]uint32{unitFieldHealth: motion.Health})
+		if damage == 0 {
+			addhealth = s.player.MaxHealth
+		} else if maxHealth > health {
+			addhealth = maxHealth - health
 		}
 	}
+	s.executeSpellRawHeal(ctx, targetGUID, spellID, addhealth)
 }
 
 // effectTargetMaxHealth resolves the max health of a hit target for
@@ -34550,34 +34576,87 @@ func (s *session) removeGrievousBiteIfFullyHealed(targetGUID uint64) {
 // (the else-if chain never reaches SpellHealingBonusDone), so the Swiftmend
 // dispatch passes doneBonus=false; every other caller passes true.
 func (s *session) executeSpellHealDoneBonus(ctx context.Context, targetGUID uint64, spellID, heal uint32, effIndex int, doneBonus bool, inheritCritBase float64, chainMult float64, chainJump int) {
-	if s.player == nil {
+	s.executeSpellHealInternal(ctx, targetGUID, spellID, heal, effIndex, doneBonus, false, inheritCritBase, chainMult, chainJump)
+}
+
+// executeSpellRawHeal delivers a heal whose amount already IS m_healing:
+// Spell::EffectHealMaxHealth (SpellEffects.cpp:3488-3504) adds the raw
+// addhealth with no Done/Taken bonus legs, so only the crit roll and
+// Unit::HealBySpell (absorb, DealHeal, heal log, assist threat) plus the
+// DoDamageAndTriggers proc pass apply.
+func (s *session) executeSpellRawHeal(ctx context.Context, targetGUID uint64, spellID, heal uint32) {
+	s.executeSpellHealInternal(ctx, targetGUID, spellID, heal, 0, false, true, 0, 1.0, 0)
+}
+
+// executeSpellHealInternal is the shared direct-heal delivery for a
+// player caster (Spell::EffectHeal / EffectHealPct /
+// EffectHealMechanical / EffectHealMaxHealth into
+// TargetInfo::DoDamageAndTriggers, Spell.cpp:2496-2515, then
+// Unit::HealBySpell, Unit.cpp:6561-6571). The target resolves to its own
+// session or its live creature motion — a non-self GUID never defaults
+// to the caster's session (the old targetSess := s default healed the
+// caster while the heal log named the creature target). raw skips the
+// Done/Taken/chain legs (EffectHealMaxHealth); doneBonus=false skips
+// only SpellHealingBonusDone (Swiftmend).
+func (s *session) executeSpellHealInternal(ctx context.Context, targetGUID uint64, spellID, heal uint32, effIndex int, doneBonus, raw bool, inheritCritBase float64, chainMult float64, chainJump int) {
+	if s == nil || s.player == nil {
 		return
 	}
 	if targetGUID == 0 {
 		targetGUID = s.playerGUID
 	}
-	// The C++ heal proc arm keys off m_healing > 0 (Spell.cpp:2496), the
-	// pre-spell-power amount; capture it before the bonuses below mutate heal.
-	rawHeal := heal
-
-	targetSess := s
-	if targetGUID != s.playerGUID && s.server != nil {
-		if other := s.server.findSessionByGUID(targetGUID); other != nil && other.player != nil {
-			targetSess = other
-			// Reference BE_SPELL_TARGET (28) and TIMED 6: being the target of a
-			// spell credits the victim/target and starts target-timed criteria.
-			other.updateAchievementCriteria(criteriaTypeBeSpellTarget, spellID, 1)
-			other.updateAchievementCriteria(criteriaTypeBeSpellTarget2, spellID, 1)
-			other.startTimedAchievement(timedTypeSpellTarget, spellID)
-		}
+	// GOTargetInfo / CorpseTargetInfo targets never take unit heals
+	// (Spell.cpp:2193, 2281): the dispatch arms filter these GUIDs, and
+	// the delivery refuses them too rather than resolving through the
+	// low bits to an unrelated unit.
+	if uint16(targetGUID>>48) == 0xF110 || uint16(targetGUID>>48) == 0xF101 {
+		return
 	}
 
-	// Unit::SpellHealingBonusDone (Unit.cpp:7487-7631) + SpellHealingPctDone
-	// (Unit.cpp:7634-7711): the flat spell-power leg (truncated int32, never
-	// rounded) times the percent leg, then the SPELLMOD_DAMAGE spellmod on the
-	// total. Direct heals are HEAL type (isDot=false, stack=1). The spell row
-	// lookup below also feeds the potion-family gate; an unresolvable spell
-	// keeps the legacy spellpower-only fallback.
+	var targetSess *session
+	var creature *creatureMotion
+	var creatureKey creatureAuraKey
+	var creatureMap, creatureInstance uint32
+	var targetHealth, targetMaxHealth uint32
+	targetAlive := false
+	if targetGUID == s.playerGUID {
+		targetSess = s
+	} else if s.server != nil {
+		if other := s.server.findSessionByGUID(targetGUID); other != nil && other.player != nil {
+			targetSess = other
+		} else if motion := s.findCreatureMotion(targetGUID); motion != nil {
+			creature = motion
+			s.server.motionMu.Lock()
+			targetHealth, targetMaxHealth = motion.Health, motion.MaxHealth
+			creatureMap, creatureInstance = motion.Map, motion.InstanceID
+			creatureKey = creatureAuraKeyForMotion(motion)
+			s.server.motionMu.Unlock()
+		} else {
+			// No live unit behind the GUID: C++ has no TargetInfo for it,
+			// so no heal, no log, no threat, no procs — and never a
+			// fallback heal on the caster.
+			return
+		}
+	} else {
+		return
+	}
+	if targetSess != nil {
+		targetHealth, targetMaxHealth = targetSess.player.Health, targetSess.player.MaxHealth
+		// EffectHeal-family !IsAlive gate (SpellEffects.cpp:1398, 1482,
+		// 1500, 3498): a ghost is !IsAlive (deathState CORPSE,
+		// Unit.h:1140) while Go ghosts carry Health=1.
+		targetAlive = targetSess.player.Health > 0 && !targetSess.isDeadOrGhost()
+		if targetSess != s {
+			// Reference BE_SPELL_TARGET (28) and TIMED 6: being the target of a
+			// spell credits the victim/target and starts target-timed criteria.
+			targetSess.updateAchievementCriteria(criteriaTypeBeSpellTarget, spellID, 1)
+			targetSess.updateAchievementCriteria(criteriaTypeBeSpellTarget2, spellID, 1)
+			targetSess.startTimedAchievement(timedTypeSpellTarget, spellID)
+		}
+	} else {
+		targetAlive = targetHealth > 0
+	}
+
 	var healSpell wotlk.Spell
 	healKnown := false
 	if s.server != nil && s.server.Data != nil {
@@ -34585,50 +34664,132 @@ func (s *session) executeSpellHealDoneBonus(ctx context.Context, targetGUID uint
 			healSpell, healKnown = sp, true
 		}
 	}
-	if doneBonus && s.player != nil {
-		if healKnown {
-			heal = s.spellHealingBonusDone(healSpell, heal, targetSess, effIndex, false, 1)
-		} else if s.player.SpellPower > 0 {
-			heal += uint32(math.Round(float64(s.player.SpellPower) * s.spellBonusMultiplier(spellID, effIndex, true)))
+
+	// The no-damage proc arm (Spell.cpp:2563-2579, 2581-2586): taken when
+	// m_healing == 0 — including a dead target, whose effect handler
+	// returned before adding any healing — with no heal, heal log, or
+	// threat. Done side first, then the taken side, matching the
+	// ProcSkillsAndAuras ordering. The whole trigger pass is skipped when
+	// the heal target sits inside its own proc evaluation
+	// (DoDamageAndTriggers canEffectTrigger arm, Spell.cpp:2440-2442;
+	// Unit::CanProc, Unit.h:1609).
+	fireNoDmgHealProcs := func() {
+		if targetSess != nil && targetSess.procDeep > 0 {
+			return
+		}
+		if creature != nil && creature.ProcDeep > 0 {
+			return
+		}
+		s.procSpellNoDmgHealAuraTriggers(ctx, targetGUID, spellID)
+		if targetSess != nil {
+			targetSess.procSpellNoDmgHealTakenAuraTriggers(ctx, s.playerGUID, spellID, s.triggeredNoProcEvents > 0, s.castTriggerAuraSpell)
+		} else if healKnown && healSpell.AttributesEx3&spellAttr3CantTriggerProc == 0 {
+			if takenMask := spellNoDmgHealTakenProcTypeMask(healSpell, spellDamageNoDmgPositive(healSpell)); takenMask != procFlagNone {
+				schoolMask := healSpell.SchoolMask
+				if schoolMask == 0 {
+					schoolMask = 1
+				}
+				spellCopy := healSpell
+				s.server.fireCreatureAuraProcLoop(ctx, creature, s.playerGUID, procEventInfo{
+					typeMask:             takenMask,
+					schoolMask:           uint32(schoolMask),
+					spellTypeMask:        procSpellTypeNoDmgHeal,
+					spellPhaseMask:       procSpellPhaseHit,
+					hitMask:              procHitNormal,
+					triggered:            s.triggeredNoProcEvents > 0,
+					eventSpell:           &spellCopy,
+					triggeredByAuraSpell: s.castTriggerAuraSpell,
+					actorGUID:            s.playerGUID,
+				})
+			}
+		}
+		// Item combat spells also fire on the no-damage arm for melee/ranged
+		// damage-class spells (Spell.cpp:2589-2596); heal spells are magic
+		// class and fail the gate, matching C++.
+		if s.spellHitMayFireItemProcs(spellID) {
+			s.procSpellCastAndHitEffects(ctx, combatTarget{GUID: targetGUID}, spellID)
+			alive := targetHealth > 0
+			if targetSess != nil {
+				alive = targetSess.player != nil && targetSess.player.Health > 0
+			}
+			s.procWeaponEnchantProcsFromSpellHit(ctx, combatTarget{GUID: targetGUID}, alive)
+		}
+	}
+	if !targetAlive {
+		fireNoDmgHealProcs()
+		return
+	}
+
+	if !raw {
+		// Unit::SpellHealingBonusDone (Unit.cpp:7487-7631) +
+		// SpellHealingPctDone (Unit.cpp:7634-7711): the flat spell-power
+		// leg (truncated int32, never rounded) times the percent leg, then
+		// the SPELLMOD_DAMAGE spellmod on the total. Direct heals are HEAL
+		// type (isDot=false, stack=1). Creature victims ride the
+		// session-less twin, whose victim-side arms read the creature
+		// aura store; an unresolvable spell keeps the legacy
+		// spellpower-only fallback.
+		if doneBonus {
+			if healKnown && creature != nil {
+				heal = s.spellHealingBonusDoneCreatureVictim(ctx, healSpell, heal, creatureKey, targetGUID, targetHealth, targetMaxHealth, effIndex, false, 1)
+			} else if healKnown {
+				heal = s.spellHealingBonusDone(healSpell, heal, targetSess, effIndex, false, 1)
+			} else if s.player.SpellPower > 0 {
+				heal += uint32(math.Round(float64(s.player.SpellPower) * s.spellBonusMultiplier(spellID, effIndex, true)))
+			}
+		}
+
+		// Unit::SpellHealingBonusTaken (Unit.cpp:7714-7759) runs after
+		// SpellHealingBonusDone and before the crit roll:
+		// DoDamageAndTriggers crits m_healing, which already carries the
+		// taken modifiers (Spell.cpp:2500-2515). Direct heals are HEAL
+		// type, so the MOD_HOT_PCT leg is off (dotType=false).
+		if creature != nil {
+			heal = creatureHealingTakenBonus(s.server, creatureKey, s.playerGUID, healSpell, healKnown, heal, false)
+		} else {
+			heal = s.healingTakenBonus(targetSess, s.playerGUID, spellID, heal, false)
+		}
+
+		// Spell::DoEffectOnLaunchTarget (Spell.cpp:7771-7774): the chain
+		// falloff multiplies the post-Done/post-Taken m_healing (pre-crit,
+		// pre-absorb). chainScaledAmount no-ops at jump 0, matching C++'s
+		// 1.0 seed for the primary target.
+		heal = chainScaledAmount(heal, chainMult, chainJump)
+
+		// spell_pri_prayer_of_mending_heal::HandleHeal
+		// (spell_priest.cpp:1194-1205): the EFFECT_0 SPELL_EFFECT_HEAL
+		// OnEffectHitTarget arm — when the ORIGINAL caster carries the
+		// Priest T9 2P bonus aura (67201), the hit heal grows by that
+		// aura's EFFECT_0 amount percent. The hook fires after the
+		// Done/Taken bonus legs and the chain falloff (DoEffectOnLaunchTarget
+		// accumulates m_healing before DoSpellEffectHit runs the script
+		// handlers) and before the crit roll (DoDamageAndTriggers crits the
+		// modified heal), so this leg sits exactly there: post-chain,
+		// pre-crit. The original caster is the Prayer of Mending aura's
+		// caster, threaded through castTriggerAuraCasterGUID by the
+		// raid-proc jump; a direct cast (no trigger) falls back to the
+		// caster, matching GetOriginalCaster. A missing 67201 aura or a
+		// non-positive amount leaves the heal untouched. DORMANT until
+		// Spell.dbc ships the 33110 record.
+		if spellID == 33110 && s.server != nil {
+			origCasterGUID := s.castTriggerAuraCasterGUID
+			if origCasterGUID == 0 {
+				origCasterGUID = s.playerGUID
+			}
+			if bonusPct, ok := s.server.serverUnitAuraEffectAmount(s.player.Map, s.player.InstanceID, origCasterGUID, 67201, 0, origCasterGUID); ok && bonusPct > 0 {
+				heal += uint32(uint64(heal) * uint64(bonusPct) / 100)
+			}
 		}
 	}
 
-	// Unit::SpellHealingBonusTaken (Unit.cpp:7714-7759) runs after
-	// SpellHealingBonusDone and before the crit roll: DoDamageAndTriggers
-	// crits m_healing, which already carries the taken modifiers
-	// (Spell.cpp:2500-2515). Direct heals are HEAL type, so the MOD_HOT_PCT
-	// leg is off (dotType=false).
-	heal = s.healingTakenBonus(targetSess, s.playerGUID, spellID, heal, false)
-
-	// Spell::DoEffectOnLaunchTarget (Spell.cpp:7771-7774): the chain
-	// falloff multiplies the post-Done/post-Taken m_healing (pre-crit,
-	// pre-absorb). chainScaledAmount no-ops at jump 0, matching C++'s
-	// 1.0 seed for the primary target.
-	heal = chainScaledAmount(heal, chainMult, chainJump)
-
-	// spell_pri_prayer_of_mending_heal::HandleHeal
-	// (spell_priest.cpp:1194-1205): the EFFECT_0 SPELL_EFFECT_HEAL
-	// OnEffectHitTarget arm — when the ORIGINAL caster carries the
-	// Priest T9 2P bonus aura (67201), the hit heal grows by that
-	// aura's EFFECT_0 amount percent. The hook fires after the
-	// Done/Taken bonus legs and the chain falloff (DoEffectOnLaunchTarget
-	// accumulates m_healing before DoSpellEffectHit runs the script
-	// handlers) and before the crit roll (DoDamageAndTriggers crits the
-	// modified heal), so this leg sits exactly there: post-chain,
-	// pre-crit. The original caster is the Prayer of Mending aura's
-	// caster, threaded through castTriggerAuraCasterGUID by the
-	// raid-proc jump; a direct cast (no trigger) falls back to the
-	// caster, matching GetOriginalCaster. A missing 67201 aura or a
-	// non-positive amount leaves the heal untouched. DORMANT until
-	// Spell.dbc ships the 33110 record.
-	if spellID == 33110 && s.server != nil && s.player != nil {
-		origCasterGUID := s.castTriggerAuraCasterGUID
-		if origCasterGUID == 0 {
-			origCasterGUID = s.playerGUID
-		}
-		if bonusPct, ok := s.server.serverUnitAuraEffectAmount(s.player.Map, s.player.InstanceID, origCasterGUID, 67201, 0, origCasterGUID); ok && bonusPct > 0 {
-			heal += uint32(uint64(heal) * uint64(bonusPct) / 100)
-		}
+	// Spell.cpp:2500: the heal arm keys off m_healing > 0 — the
+	// post-Done/post-Taken/post-chain amount, not the raw effect value. A
+	// zero m_healing (raw 0 the bonuses could not lift, or a bonus leg
+	// that zeroed it) takes the no-damage proc arm with no HealBySpell,
+	// heal log, or threat forward.
+	if heal == 0 {
+		fireNoDmgHealProcs()
+		return
 	}
 
 	// Roll healing critical strike (TrinityCore: 150% healing on crit, modified by metagem).
@@ -34649,6 +34810,9 @@ func (s *session) executeSpellHealDoneBonus(ctx context.Context, targetGUID uint
 	if isCrit {
 		heal = s.spellCriticalHealingBonus(ctx, heal, targetGUID, healSpell.DefenseType, false)
 	}
+	// HealInfo::GetHeal at proc time: post-crit, pre-absorb
+	// (procEventInfo.heal convention).
+	procHeal := heal
 
 	// Unit::CalcHealAbsorb (Unit.cpp:2067-2113, called from
 	// Unit::HealBySpell at Unit.cpp:6566): SPELL_AURA_SCHOOL_HEAL_ABSORB
@@ -34656,49 +34820,105 @@ func (s *session) executeSpellHealDoneBonus(ctx context.Context, targetGUID uint
 	// spell log carries the absorbed amount (Unit.cpp:6555).
 	absorbed := uint32(0)
 	if healKnown {
-		absorbed = targetSess.applyHealAbsorb(healSpell.SchoolMask, heal)
+		if creature != nil {
+			absorbed = s.server.creatureApplyHealAbsorb(creatureKey, healSpell.SchoolMask, heal)
+		} else {
+			absorbed = targetSess.applyHealAbsorb(healSpell.SchoolMask, heal)
+		}
 		heal -= absorbed
 	}
 
-	effectiveHeal := heal
-	if targetSess.player.Health+heal > targetSess.player.MaxHealth {
-		effectiveHeal = targetSess.player.MaxHealth - targetSess.player.Health
-		targetSess.player.Health = targetSess.player.MaxHealth
-	} else {
-		targetSess.player.Health += heal
+	// Unit::DealHeal (Unit.cpp:6299-6304): the victim AI's HealReceived
+	// fires ahead of the health gain on the pre-clamp addhealth and may
+	// still adjust it. The healer is a player (Unit::GetAI() returns
+	// i_AI, never populated for players), so the HealDone leg is nil;
+	// player victims carry no AI model in Go, so the received leg fires
+	// only for creature victims.
+	if creature != nil {
+		fireDealHealAIHooks(ctx, s.server, creature, nil, s.playerGUID, targetGUID, &heal)
 	}
-	// Unit::DealHeal (Unit.cpp:6311-6315): ACHIEVEMENT_CRITERIA_TYPE_HEALING_DONE
+
+	var effectiveHeal uint32
+	if creature != nil {
+		s.server.motionMu.Lock()
+		live := s.server.findCreatureMotionLocked(creatureMap, creatureInstance, targetGUID)
+		curHealth, maxHealth := targetHealth, targetMaxHealth
+		newHealth := curHealth
+		wrote := false
+		// A target that died during the absorb/AI-hook legs is not
+		// resurrected by the health write; the log/threat/proc legs still
+		// run on the HealBySpell that already happened.
+		if live != nil && live.Health > 0 {
+			curHealth, maxHealth = live.Health, live.MaxHealth
+			newHealth = curHealth + heal
+			if newHealth < curHealth || newHealth > maxHealth {
+				newHealth = maxHealth
+			}
+			live.Health = newHealth
+			wrote = true
+		}
+		s.server.motionMu.Unlock()
+		if wrote && curHealth < maxHealth {
+			effectiveHeal = heal
+			if missing := maxHealth - curHealth; effectiveHeal > missing {
+				effectiveHeal = missing
+			}
+		}
+		if wrote {
+			s.server.broadcastCreatureValuesUpdateInInstance(creatureMap, creatureInstance, targetGUID, map[int]uint32{unitFieldHealth: newHealth})
+		}
+	} else if targetSess.player.Health > 0 {
+		if targetSess.player.Health < targetSess.player.MaxHealth {
+			effectiveHeal = heal
+			if missing := targetSess.player.MaxHealth - targetSess.player.Health; effectiveHeal > missing {
+				effectiveHeal = missing
+			}
+		}
+		targetSess.player.Health += heal
+		if targetSess.player.Health > targetSess.player.MaxHealth {
+			targetSess.player.Health = targetSess.player.MaxHealth
+		}
+	}
+	// Unit::DealHeal (Unit.cpp:6311-6335): ACHIEVEMENT_CRITERIA_TYPE_HEALING_DONE
 	// advances on the actual gain — overheal excluded — and skips a zero
-	// gain; HIGHEST_HEAL_CAST keeps the tick's addhealth.
+	// gain; HIGHEST_HEAL_CAST keeps the addhealth. The victim-side
+	// TOTAL_HEALING_RECEIVED / HIGHEST_HEALING_RECEIVED legs are
+	// player-victim only (victim->ToPlayer()).
 	if effectiveHeal > 0 {
 		s.updateAchievementCriteria(criteriaTypeHealingDone, 0, effectiveHeal)
 	}
 	s.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
-	targetSess.updateAchievementCriteria(criteriaTypeTotalHealingReceived, 0, effectiveHeal)
-	targetSess.setAchievementCriteria(criteriaTypeHighestHealingRecv, 0, heal)
+	if targetSess != nil {
+		targetSess.updateAchievementCriteria(criteriaTypeTotalHealingReceived, 0, effectiveHeal)
+		targetSess.setAchievementCriteria(criteriaTypeHighestHealingRecv, 0, heal)
+	}
 	overheal := heal - effectiveHeal
 	if s.server != nil {
 		s.server.updateArenaHealingScore(s, effectiveHeal)
 		s.server.addBGScore(s, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
 	}
 
-	// TC Unit.cpp:6550: packet = packed(target), packed(healer), spellID, heal, overheal, absorb, crit, unused
-	healPkt := buildSpellHealLog(targetGUID, s.playerGUID, spellID, heal, overheal, absorbed, isCrit)
-	_ = s.write(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), healPkt, true)
-	// Unit::SendHealSpellLog (Unit.cpp:6546-6558) fans out via
-	// SendMessageToSet — the healer's visibility set (100.0f), not just the
-	// target's session and not the whole instance.
+	// Unit::SendHealSpellLog (Unit.cpp:6546-6570): HealBySpell logs
+	// unconditionally once m_healing > 0 — post-absorb heal, overheal,
+	// absorbed, crit — fanned out over the healer's visibility set.
 	if s.server != nil {
-		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), healPkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+		s.server.sendSpellHealLog(s.player.Map, s.player.InstanceID, targetGUID, s.playerGUID, spellID, heal, overheal, absorbed, isCrit)
+	} else {
+		healPkt := buildSpellHealLog(targetGUID, s.playerGUID, spellID, heal, overheal, absorbed, isCrit)
+		_ = s.write(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), healPkt, true)
 	}
-	targetSess.sendPlayerUpdate()
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET health = ? WHERE guid = ?", targetSess.player.Health, targetSess.playerGUID)
+	if targetSess != nil {
+		targetSess.sendPlayerUpdate()
+		if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET health = ? WHERE guid = ?", targetSess.player.Health, targetSess.playerGUID)
+		}
 	}
 
 	if s.server != nil && effectiveHeal > 0 {
-		// The ThreatManager.cpp:664-665 NO_THREAT shortcut is checked
-		// inside distributeHealingThreat.
+		// Spell.cpp:2514: ForwardThreatForAssistingMe(caster,
+		// effectiveHeal * 0.5) after HealBySpell; the halving and the
+		// ThreatManager.cpp:664-665 NO_THREAT shortcut ride inside
+		// distributeHealingThreat.
 		s.server.distributeHealingThreat(ctx, s.playerGUID, targetGUID, effectiveHeal, false, spellID)
 	}
 
@@ -34706,40 +34926,49 @@ func (s *session) executeSpellHealDoneBonus(ctx context.Context, targetGUID uint
 	// Unit::ProcDamageAndSpellFor via Spell::TargetInfo::DoDamageAndTriggers,
 	// Spell.cpp:2493-2513, 2581-2586): C++ applies the heal (HealBySpell) and
 	// forwards the assist threat before the trigger pass, so this runs last.
-	// A zero heal does not take the heal arm: C++'s no-damage arm
-	// (Spell.cpp:2563-2579) runs the trigger pass with
-	// PROC_SPELL_TYPE_NO_DMG_HEAL instead, on both sides.
-	// DoDamageAndTriggers canEffectTrigger arm (Spell.cpp:2440-2442): the
-	// whole trigger pass is skipped when the heal target sits inside its
-	// own proc evaluation (Unit::CanProc, Unit.h:1609 — the m_procDeep
-	// elevation in Unit::TriggerAurasProcOnEvent, Unit.cpp:10424-10448).
-	targetCantProc := targetSess != nil && targetSess.procDeep > 0
-	if rawHeal > 0 && !targetCantProc {
-		s.procSpellHealAuraTriggers(ctx, targetGUID, spellID, rawHeal, effectiveHeal, isCrit)
+	// The whole trigger pass is skipped when the heal target sits inside
+	// its own proc evaluation (canEffectTrigger arm, Spell.cpp:2440-2442).
+	if targetSess != nil && targetSess.procDeep > 0 {
+		return
+	}
+	if creature != nil && creature.ProcDeep > 0 {
+		return
+	}
+	s.procSpellHealAuraTriggers(ctx, targetGUID, spellID, procHeal, effectiveHeal, isCrit)
 
-		// Real aura procs on the taken side of a direct heal (TrinityCore
-		// Unit::ProcDamageAndSpellFor via Spell::TargetInfo::DoDamageAndTriggers,
-		// Spell.cpp:2462-2473, 2581-2586): the heal target's
-		// TAKEN_SPELL_*_DMG_CLASS_POS auras gate against the taken-side
-		// positivity-fallback mask. Runs on the target's session so its own auras
-		// gate; on a self-heal this is the caster session, matching C++ where
-		// ProcDamageAndSpellFor's done and taken passes iterate the same aura
-		// list. The trigger spell targets the healer.
-		targetSess.procSpellHealTakenAuraTriggers(ctx, s.playerGUID, spellID, rawHeal, effectiveHeal, isCrit, s.triggeredNoProcEvents > 0, s.castTriggerAuraSpell)
-	} else if !targetCantProc {
-		// No-damage arm (Spell.cpp:2563-2579, 2581-2586): done side first,
-		// then the taken side on the target's session, matching the
-		// ProcSkillsAndAuras ordering.
-		s.procSpellNoDmgHealAuraTriggers(ctx, targetGUID, spellID)
-		targetSess.procSpellNoDmgHealTakenAuraTriggers(ctx, s.playerGUID, spellID, s.triggeredNoProcEvents > 0, s.castTriggerAuraSpell)
-
-		// Item combat spells also fire on the no-damage arm for melee/ranged
-		// damage-class spells (Spell.cpp:2589-2596); heal spells are magic
-		// class and fail the gate, matching C++.
-		if s.spellHitMayFireItemProcs(spellID) {
-			s.procSpellCastAndHitEffects(ctx, combatTarget{GUID: targetGUID}, spellID)
-			alive := targetSess != nil && targetSess.player != nil && targetSess.player.Health > 0
-			s.procWeaponEnchantProcsFromSpellHit(ctx, combatTarget{GUID: targetGUID}, alive)
+	// Real aura procs on the taken side of a direct heal
+	// (Spell.cpp:2462-2473, 2581-2586): the heal target's
+	// TAKEN_SPELL_*_DMG_CLASS_POS auras gate against the taken-side
+	// positivity-fallback mask. Player targets run on their own session;
+	// creature targets through the creature aura proc loop, like the
+	// pet-cast twin (firePetSpellHealProcs). The trigger spell targets
+	// the healer.
+	if targetSess != nil {
+		targetSess.procSpellHealTakenAuraTriggers(ctx, s.playerGUID, spellID, procHeal, effectiveHeal, isCrit, s.triggeredNoProcEvents > 0, s.castTriggerAuraSpell)
+	} else if healKnown && healSpell.AttributesEx3&spellAttr3CantTriggerProc == 0 {
+		if takenMask := spellHealTakenProcTypeMask(healSpell); takenMask != procFlagNone {
+			schoolMask := healSpell.SchoolMask
+			if schoolMask == 0 {
+				schoolMask = 1
+			}
+			hitMask := uint32(procHitNormal)
+			if isCrit {
+				hitMask = procHitCritical
+			}
+			spellCopy := healSpell
+			s.server.fireCreatureAuraProcLoop(ctx, creature, s.playerGUID, procEventInfo{
+				typeMask:             takenMask,
+				schoolMask:           uint32(schoolMask),
+				spellTypeMask:        procSpellTypeHeal,
+				spellPhaseMask:       procSpellPhaseHit,
+				hitMask:              hitMask,
+				triggered:            s.triggeredNoProcEvents > 0,
+				eventSpell:           &spellCopy,
+				triggeredByAuraSpell: s.castTriggerAuraSpell,
+				actorGUID:            s.playerGUID,
+				heal:                 procHeal,
+				effectiveHeal:        effectiveHeal,
+			})
 		}
 	}
 }
@@ -35905,6 +36134,31 @@ func buildSpellHealLog(targetGUID, healerGUID uint64, spellID, healAmount, overh
 	}
 	buf.WriteU8(0)
 	return buf.Bytes()
+}
+
+// sendSpellHealLog mirrors Unit::SendHealSpellLog (Unit.cpp:6546-6558),
+// called unconditionally at the end of Unit::HealBySpell
+// (Unit.cpp:6569): SMSG_SPELLHEALLOG carrying the post-absorb heal,
+// overheal (heal - effectiveHeal), absorbed amount, and crit flag,
+// fanned out via SendMessageToSet(&data, true) on the HEALER — the
+// healer's visibility set with the healer's own copy as the self leg.
+// A player healer resolves through its session; a creature healer
+// through its motion on the given map/instance, phase-keyed
+// (broadcastToVisibleSetFromPhase). An unresolvable healer has no set
+// to fan out from — in C++ the healer unit is always in world here.
+func (s *Server) sendSpellHealLog(mapID, instanceID uint32, targetGUID, healerGUID uint64, spellID, heal, overheal, absorbed uint32, crit bool) {
+	if s == nil {
+		return
+	}
+	pkt := buildSpellHealLog(targetGUID, healerGUID, spellID, heal, overheal, absorbed, crit)
+	if healerSess := s.findSessionByGUID(healerGUID); healerSess != nil && healerSess.player != nil {
+		_ = healerSess.write(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), pkt, true)
+		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), pkt, healerSess.player.Map, healerSess.player.InstanceID, healerSess.player.X, healerSess.player.Y, healerSess.player.Z, healerSess)
+		return
+	}
+	if motion := s.findCreatureMotion(mapID, instanceID, healerGUID); motion != nil {
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLHEALLOG), pkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+	}
 }
 
 func (s *session) hasActiveSpell(spellID uint32) bool {
@@ -48311,10 +48565,10 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// the caster pays the tick amount in health — clamped so the donator
 		// is not killed (health < damage -> damage = health-1) — and the
 		// target is healed for the paid amount x CalcValueMultiplier. No bonus
-		// legs, no crit, no absorb, no threat (C++ 5323-5351 never calls
-		// ForwardThreatForAssistingMe; Unit::HealBySpell, Unit.cpp:6561-6574,
-		// adds none); C++ sends no periodic log for the funnel heal, so
-		// none is sent here either.
+		// legs, no crit, no threat (C++ 5323-5351 never calls
+		// ForwardThreatForAssistingMe; Unit::HealBySpell, Unit.cpp:6561-6571,
+		// adds none) — but HealBySpell's CalcHealAbsorb and unconditional
+		// SendHealSpellLog do apply; only the PERIODICAURALOG is absent.
 		// SpellAuraEffects.cpp:5324 — the target-alive gate: Go ghosts
 		// carry Health==1, so the Health==0 term passes them and the
 		// funnel would heal ghosts over time. The ghost donator pays
@@ -48340,11 +48594,14 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// SPELLMOD_VALUE_MULTIPLIER folds via GetSpellModOwner (pet/totem
 		// caster -> owner player; wild/charmed -> nil, the C++ null path).
 		heal := effectValueMultiplied(paid, ts.calcValueMultiplierForAura(aura.SpellID, 62, ts.server.spellModOwnerSession(ts.player.Map, ts.player.InstanceID, aura.CasterGUID)))
-		// Unit::HealBySpell (Unit.cpp:6561-6574) runs CalcHealAbsorb before
+		// Unit::HealBySpell (Unit.cpp:6561-6571) runs CalcHealAbsorb before
 		// DealHeal, so the funnel heal is consumed by the target's 301
-		// shields first — the creature funnel already applies this leg.
+		// shields first; the absorbed amount rides the unconditional
+		// SendHealSpellLog below (crit=false, HealBySpell's default).
+		healAbsorbed := uint32(0)
 		if heal > 0 {
-			heal -= ts.applyHealAbsorb(uint32(aura.SchoolMask), heal)
+			healAbsorbed = ts.applyHealAbsorb(uint32(aura.SchoolMask), heal)
+			heal -= healAbsorbed
 		}
 		curHP := ts.player.Health
 		maxHP := ts.player.MaxHealth
@@ -48352,8 +48609,16 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		if newHP > maxHP {
 			newHP = maxHP
 		}
+		effectiveHeal := uint32(0)
+		if newHP > curHP {
+			effectiveHeal = newHP - curHP
+		}
 		ts.player.Health = newHP
 		ts.sendPlayerUpdate()
+		// SendHealSpellLog (Unit.cpp:6569) over the healer's visibility
+		// set — the funnel caster, player session or creature motion
+		// (phase-keyed) — ahead of the proc pass.
+		ts.server.sendSpellHealLog(ts.player.Map, ts.player.InstanceID, ts.playerGUID, aura.CasterGUID, aura.SpellID, heal, heal-effectiveHeal, healAbsorbed, false)
 		// Periodic-heal procs (SpellAuraEffects.cpp:5350): the funnel heal
 		// runs Unit::ProcSkillsAndAuras with DONE_PERIODIC / TAKEN_PERIODIC,
 		// PROC_SPELL_TYPE_HEAL, PROC_SPELL_PHASE_HIT, PROC_HIT_NORMAL. The
@@ -49008,22 +49273,31 @@ func (s *session) applyPeriodicLeechHeal(casterSess *session, aura *activeAura, 
 	// row is present. The heal stays the dealt damage, like the known path's
 	// zeroed flat leg.
 	heal = casterSess.healingTakenBonus(casterSess, aura.CasterGUID, aura.SpellID, heal, true)
-	// Unit::HealBySpell (Unit.cpp:6561-6574): CalcHealAbsorb consumes the
-	// leech self-heal against the caster's own 301 shields before DealHeal.
+	// Unit::HealBySpell (Unit.cpp:6561-6571): CalcHealAbsorb consumes the
+	// leech self-heal against the caster's own 301 shields before DealHeal,
+	// and SendHealSpellLog then logs unconditionally — post-absorb heal,
+	// overheal, absorbed, crit=false (HealBySpell's default; the damage
+	// tick's crit never reaches the heal log).
+	healAbsorbed := uint32(0)
 	if heal > 0 {
 		absorbMask := uint32(aura.SchoolMask)
 		if leechKnown {
 			absorbMask = leechSpell.SchoolMask
 		}
-		heal -= casterSess.applyHealAbsorb(absorbMask, heal)
+		healAbsorbed = casterSess.applyHealAbsorb(absorbMask, heal)
+		heal -= healAbsorbed
 	}
+	effectiveHeal := uint32(0)
 	if heal > 0 {
 		curHP := casterSess.player.Health
 		maxHP := casterSess.player.MaxHealth
 		newHP := curHP + heal
-		effectiveHeal := heal
+		effectiveHeal = heal
 		if newHP > maxHP {
-			effectiveHeal = maxHP - curHP
+			effectiveHeal = 0
+			if maxHP > curHP {
+				effectiveHeal = maxHP - curHP
+			}
 			newHP = maxHP
 		}
 		casterSess.player.Health = newHP
@@ -49045,9 +49319,16 @@ func (s *session) applyPeriodicLeechHeal(casterSess *session, aura *activeAura, 
 		casterSess.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 		casterSess.updateAchievementCriteria(criteriaTypeTotalHealingReceived, 0, effectiveHeal)
 		casterSess.setAchievementCriteria(criteriaTypeHighestHealingRecv, 0, heal)
+	}
+	// Unit::HealBySpell's SendHealSpellLog (Unit.cpp:6569) fires even for
+	// a zero or fully absorbed heal, over the healer's (the caster's)
+	// visibility set, ahead of the threat forward
+	// (SpellAuraEffects.cpp:5317-5319).
+	if s.server != nil {
+		s.server.sendSpellHealLog(casterSess.player.Map, casterSess.player.InstanceID, casterSess.playerGUID, casterSess.playerGUID, aura.SpellID, heal, heal-effectiveHeal, healAbsorbed, false)
 		// Unit::ForwardThreatForAssistingMe(caster, effectiveHeal * 0.5) — the 0.5
 		// is inside distributeHealingThreat.
-		if s.server != nil && effectiveHeal > 0 {
+		if effectiveHeal > 0 {
 			s.server.distributeHealingThreat(context.Background(), casterSess.playerGUID, casterSess.playerGUID, effectiveHeal, false, aura.SpellID)
 		}
 	}
@@ -49092,8 +49373,10 @@ func (s *session) applyPeriodicLeechHealForCaster(ctx context.Context, mapID, in
 // MaxHealth, then the ForwardThreatForAssistingMe heal-threat forward
 // (distributeCreatureHealingThreat) and the DONE_PERIODIC/TAKEN_PERIODIC
 // self-heal proc legs on the caster motion itself (C++ passes (caster,
-// caster)). C++ sends no heal log for the leech tick's heal — the periodic
-// damage log already went out — so none is sent here either.
+// caster)). HealBySpell's SendHealSpellLog (Unit.cpp:6569) fires
+// unconditionally over the creature healer's visibility set — there is
+// no PERIODICAURALOG for the leech heal, but the SPELLHEALLOG is not
+// optional.
 func (s *Server) applyCreaturePeriodicLeechHeal(ctx context.Context, mapID, instanceID uint32, casterGUID uint64, aura *activeAura, dealtDamage uint32, leechEffIndex int, tickKnown, crit bool, tickSpell wotlk.Spell) {
 	if s == nil || s.Data == nil || casterGUID == 0 {
 		return
@@ -49123,14 +49406,18 @@ func (s *Server) applyCreaturePeriodicLeechHeal(ctx context.Context, mapID, inst
 		}
 		heal = creatureHealingTakenBonus(s, casterKey, casterGUID, tickSpell, tickKnown, heal, true)
 	}
-	// Unit::HealBySpell (Unit.cpp:6561-6574): CalcHealAbsorb consumes the
-	// leech self-heal against the caster motion's 301 shields before DealHeal.
+	// Unit::HealBySpell (Unit.cpp:6561-6571): CalcHealAbsorb consumes the
+	// leech self-heal against the caster motion's 301 shields before
+	// DealHeal; the absorbed amount rides the unconditional heal log
+	// below (crit=false, HealBySpell's default).
+	healAbsorbed := uint32(0)
 	if heal > 0 {
 		absorbMask := uint32(aura.SchoolMask)
 		if tickKnown {
 			absorbMask = tickSpell.SchoolMask
 		}
-		heal -= s.creatureApplyHealAbsorb(casterKey, absorbMask, heal)
+		healAbsorbed = s.creatureApplyHealAbsorb(casterKey, absorbMask, heal)
+		heal -= healAbsorbed
 	}
 	// AuraEffect::HandlePeriodicLeech (SpellAuraEffects.cpp:5317) routes the
 	// caster self-heal through Unit::HealBySpell, which calls Unit::DealHeal
@@ -49144,20 +49431,31 @@ func (s *Server) applyCreaturePeriodicLeechHeal(ctx context.Context, mapID, inst
 	}
 	s.motionMu.Lock()
 	live := s.findCreatureMotionLocked(mapID, instanceID, casterGUID)
-	if live == nil || live.Health == 0 {
-		s.motionMu.Unlock()
-		return
+	effectiveHeal := uint32(0)
+	newHP := uint32(0)
+	if live != nil && live.Health > 0 {
+		newHP = live.Health + heal
+		effectiveHeal = heal
+		if live.MaxHealth > 0 && newHP > live.MaxHealth {
+			effectiveHeal = 0
+			if live.MaxHealth > live.Health {
+				effectiveHeal = live.MaxHealth - live.Health
+			}
+			newHP = live.MaxHealth
+		}
+		live.Health = newHP
+	} else {
+		live = nil
 	}
-	newHP := live.Health + heal
-	effectiveHeal := heal
-	if live.MaxHealth > 0 && newHP > live.MaxHealth {
-		effectiveHeal = live.MaxHealth - live.Health
-		newHP = live.MaxHealth
-	}
-	live.Health = newHP
 	s.motionMu.Unlock()
-	if effectiveHeal > 0 {
+	if live != nil && effectiveHeal > 0 {
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, casterGUID, map[int]uint32{unitFieldHealth: newHP})
+	}
+	// Unit::HealBySpell's SendHealSpellLog (Unit.cpp:6569): unconditional,
+	// over the creature healer's phase-keyed visibility set, ahead of the
+	// threat forward (SpellAuraEffects.cpp:5317-5319).
+	s.sendSpellHealLog(mapID, instanceID, casterGUID, casterGUID, aura.SpellID, heal, heal-effectiveHeal, healAbsorbed, false)
+	if effectiveHeal > 0 {
 		// ThreatManager::ForwardThreatForAssistingMe(caster, effectiveHeal *
 		// 0.5) — the 0.5 is inside distributeCreatureHealingThreat.
 		s.distributeCreatureHealingThreat(ctx, mapID, instanceID, casterGUID, casterGUID, effectiveHeal, aura.SpellID, false)
@@ -50652,10 +50950,10 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// the caster pays the tick amount in health — clamped so the donator
 		// is not killed (health < damage -> damage = health-1) — and the
 		// target is healed for the paid amount x CalcValueMultiplier. No bonus
-		// legs, no crit, no absorb, no threat (C++ 5323-5351 never calls
-		// ForwardThreatForAssistingMe; Unit::HealBySpell, Unit.cpp:6561-6574,
-		// adds none); C++ sends no periodic log for the funnel heal, so
-		// none is sent here either.
+		// legs, no crit, no threat (C++ 5323-5351 never calls
+		// ForwardThreatForAssistingMe; Unit::HealBySpell, Unit.cpp:6561-6571,
+		// adds none) — but HealBySpell's CalcHealAbsorb and unconditional
+		// SendHealSpellLog do apply; only the PERIODICAURALOG is absent.
 		if s.server == nil {
 			return true
 		}
@@ -50676,17 +50974,24 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// SPELLMOD_VALUE_MULTIPLIER folds via GetSpellModOwner (pet/totem
 		// caster -> owner player; wild/charmed -> nil, the C++ null path).
 		heal := effectValueMultiplied(paid, s.calcValueMultiplierForAura(aura.SpellID, 62, s.server.spellModOwnerSession(key.Map, key.InstanceID, aura.CasterGUID)))
-		// Unit::HealBySpell (Unit.cpp:6561-6570): CalcHealAbsorb consumes the
-		// target's 301 heal-absorb shields before the funnel heal lands.
+		// Unit::HealBySpell (Unit.cpp:6561-6571): CalcHealAbsorb consumes the
+		// target's 301 heal-absorb shields before the funnel heal lands; the
+		// absorbed amount rides the unconditional SendHealSpellLog below
+		// (crit=false, HealBySpell's default).
+		healAbsorbed := uint32(0)
 		if heal > 0 {
-			absorbed := s.server.creatureApplyHealAbsorb(key, uint32(aura.SchoolMask), heal)
-			heal -= absorbed
+			healAbsorbed = s.server.creatureApplyHealAbsorb(key, uint32(aura.SchoolMask), heal)
+			heal -= healAbsorbed
 		}
 		curHP := target.Health
 		maxHP := target.MaxHealth
 		newHP := curHP + heal
 		if newHP > maxHP {
 			newHP = maxHP
+		}
+		effectiveHeal := uint32(0)
+		if newHP > curHP {
+			effectiveHeal = newHP - curHP
 		}
 		s.server.motionMu.Lock()
 		motion := s.server.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
@@ -50695,6 +51000,10 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		}
 		s.server.motionMu.Unlock()
 		s.server.broadcastCreatureValuesUpdateInInstance(target.Map, target.InstanceID, target.GUID, map[int]uint32{unitFieldHealth: newHP})
+		// SendHealSpellLog (Unit.cpp:6569) over the healer's visibility
+		// set — the funnel caster, player session or creature motion
+		// (phase-keyed) — ahead of the proc pass.
+		s.server.sendSpellHealLog(key.Map, key.InstanceID, key.GUID, aura.CasterGUID, aura.SpellID, heal, heal-effectiveHeal, healAbsorbed, false)
 		// Periodic-heal procs (SpellAuraEffects.cpp:5350): the funnel heal
 		// runs Unit::ProcSkillsAndAuras with DONE_PERIODIC / TAKEN_PERIODIC,
 		// PROC_SPELL_TYPE_HEAL, PROC_SPELL_PHASE_HIT, PROC_HIT_NORMAL. The

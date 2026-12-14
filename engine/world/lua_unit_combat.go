@@ -519,8 +519,9 @@ func luaUnitBroadcastDamageLog(srv *Server, attacker, victim luaUnitRef, opcode 
 // return silently, CalcHealAbsorb consumes the target's heal-absorb
 // shields, the DealHeal AI hooks fire on the pre-clamp amount, the gain
 // caps at max health, and the heal log carries the critical flag.
-// ModifyHealReceived has no Go script-hook twin (the AutoBalance scale
-// for creature healers, the pet-twin precedent, is the closest leg);
+// ModifyHealRecieved is dead in C++ (Unit.cpp:6565-6567 modifies an
+// addhealth copy never written back to healInfo), so no AutoBalance
+// scale rides creature healers here either;
 // healing threat is NOT forwarded (HealBySpell itself forwards none —
 // the Spell.cpp:2514 forward belongs to the spell-effect path, not this
 // binding). Dead targets are skipped, the Go heal-path convention;
@@ -551,9 +552,6 @@ func luaUnitDealHeal(ctx context.Context, healer luaUnitRef, targetGUID uint64, 
 		absorbed = srv.creatureApplyHealAbsorb(creatureAuraKeyForMotion(target.motion), spell.SchoolMask, amount)
 	}
 	heal := amount - absorbed
-	if !healer.isPlayer && healer.motion != nil {
-		heal = srv.autoBalanceModifyDealDamageOnMap(healer.motion, target.mapID, heal)
-	}
 	var victimMotion, healerMotion *creatureMotion
 	if !target.isPlayer {
 		victimMotion = target.motion

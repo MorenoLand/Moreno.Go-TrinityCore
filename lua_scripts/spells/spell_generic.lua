@@ -631,12 +631,13 @@ end
 --   restores 10% of max mana (integer division; skipped when max mana
 --   is 0, i.e. non-mana users). PreventDefaultAction is the true
 --   return, suppressing the DBC trigger-spell default tick.
---   DELTAS: no HealBySpell/EnergizeBySpell bridge exists — the heal
---   rides SetHealth (clamped to max; skips heal procs and the combat
---   log, the spell_pet.lua precedent) and the mana rides ModifyPower
---   (delta, POWER_MANA) on player holders only; creature holders get
---   the heal leg but no mana leg (motion-creature ModifyPower takes
---   (type, delta) and the periodic target's builder is not settled).
+--   DELTA: no HealBySpell bridge exists — the heal rides SetHealth
+--   (clamped to max; skips heal procs and the combat log, the
+--   spell_pet.lua precedent). The mana leg is EnergizeBySpell
+--   (spellId, amount, POWER_MANA) on both holder surfaces
+--   (lua_player.go / lua_creature_events.go): energize log before
+--   the clamped apply, amount/2 threat forward, unknown spell id
+--   a no-op — Unit::EnergizeBySpell (Unit.cpp:6584-6596) exact.
 local SPELL_GEN_RESTORATION = { 23493, 24379 }
 
 local POWER_MANA = 0
@@ -651,11 +652,9 @@ local function restorationTick(event, aura, target)
     if maxHealth > 0 and health < maxHealth then
         target:SetHealth(math.min(maxHealth, health + heal))
     end
-    if target:GetObjectType() == "Player" then
-        local maxMana = target:GetMaxPower(POWER_MANA)
-        if maxMana ~= 0 then
-            target:ModifyPower(math.floor(maxMana / 10), POWER_MANA)
-        end
+    local maxMana = target:GetMaxPower(POWER_MANA)
+    if maxMana ~= 0 then
+        target:EnergizeBySpell(aura:GetSpellId(), math.floor(maxMana / 10), POWER_MANA)
     end
     return true
 end

@@ -1232,6 +1232,17 @@ func (s *Server) expireSessionNoSlotTotem(mapID, instanceID uint32, guid uint64)
 	s.cascadeTotemMinions(context.Background(), mapID, instanceID, motion.OwnerGUID, creatingSpellID)
 	s.unregisterCreatureTotemGUID(guid)
 	s.clearCreatureAuras(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid})
+	// Totem::UnSummon (Totem.cpp:148-152): a player owner gets
+	// SMSG_COOLDOWN_EVENT for the creating spell (carried in the
+	// creature-totem registry, registerCreatureTotemGUIDSpell) —
+	// packet-only, startCooldown=false, the destroyTotemGUID leg
+	// for the no-slot path. A creature owner has no session and
+	// takes no packet, the C++ ToPlayer gate.
+	if creatingSpellID != 0 && motion.OwnerGUID != 0 {
+		if os := s.findSessionByGUID(motion.OwnerGUID); os != nil && os.player != nil {
+			_ = os.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(os.playerGUID, creatingSpellID), true)
+		}
+	}
 	destroyBuf := protocol.NewBuffer(9)
 	destroyBuf.WriteU64(guid)
 	destroyBuf.WriteU8(0)

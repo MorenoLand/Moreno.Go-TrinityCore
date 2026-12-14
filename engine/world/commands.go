@@ -407,12 +407,21 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 	}
 	if !sameMap && s.server != nil {
 		// Player::RemoveFromWorld (Player.cpp:1970-1973) +
-		// Unit::RemoveFromWorld (Unit.cpp:9799-9800) on the origin
-		// map: release the charm, unsummon totems, and remove all
-		// remaining controlled units (guardians/minions/puppets)
-		// before the map switch. The pet itself already left through
-		// the temporary unsummon above, so the sweep never
-		// NOT_IN_SLOTs a resummonable pet.
+		// Unit::RemoveFromWorld (Unit.cpp:9791-9792, :9799-9800) on
+		// the origin map: release the charm, drop the bind-sight
+		// viewpoint, strip the charm/bind-sight auras carried on
+		// self (RemoveCharmAuras + RemoveBindSightAuras — the
+		// player-as-target legs, through the remove funnel so the
+		// charmer's bar/viewpoint release), unsummon totems, and
+		// remove all remaining controlled units
+		// (guardians/minions/puppets) before the map switch. The pet
+		// itself already left through the temporary unsummon above,
+		// so the sweep never NOT_IN_SLOTs a resummonable pet.
+		s.stopCastingBindSight()
+		for _, auraType := range charmAuraTypes {
+			s.removeAurasByType(auraType)
+		}
+		s.removeAurasByType(spellAuraBindSight)
 		s.destroyAllTotems()
 		s.server.removeAllControlled(context.Background(), oldMap, s.player.InstanceID, s.playerGUID)
 	}

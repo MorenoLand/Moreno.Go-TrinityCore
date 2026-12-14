@@ -1128,6 +1128,18 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil && motion.VehicleGUID != 0 {
 			s.server.removeCreatureVehicleSeat(ctx, target.Map, target.InstanceID, target.GUID, motion.VehicleGUID)
 		}
+		// Unit::setDeathState (Unit.cpp:8919-8920): UnsummonAllTotems
+		// + RemoveAllControlled — a creature owner dying in combat
+		// releases everything it controls (its totems unsummon via
+		// the controlled sweep's totem leg, charmed units uncharm,
+		// owned summons despawn) after ExitVehicle and ahead of the
+		// JustDied hooks below. The scripted death-state twin
+		// (applyCreatureDeathState) already sweeps; the combat
+		// funnels are exclusive with it and with
+		// clearCreatureDeathState (the owner/no-owner arms), so no
+		// kill sweeps twice, and a boss JustDied DespawnAll over
+		// already-released summons is a no-op overlap.
+		s.server.sweepDepartingCreatureControlled(ctx, target.Map, target.InstanceID, target.GUID)
 		// Unit::setDeathState (Unit.cpp:8956): the JUST_DIED arm calls
 		// zoneScript->OnUnitDeath — the instance fire, ahead of the
 		// JustDied hooks below. This is the owner arm of the single
@@ -2057,6 +2069,13 @@ func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	if dead.VehicleGUID != 0 {
 		s.removeCreatureVehicleSeat(context.Background(), dead.Map, dead.InstanceID, dead.GUID, dead.VehicleGUID)
 	}
+	// Unit::setDeathState (Unit.cpp:8919-8920): UnsummonAllTotems +
+	// RemoveAllControlled, after ExitVehicle and ahead of the
+	// JustDied hooks the callers fire next — the no-owner arm of
+	// the onCreatureKilled sweep (the funnels are exclusive, so no
+	// kill sweeps twice; a boss JustDied DespawnAll over
+	// already-released summons is a no-op overlap).
+	s.sweepDepartingCreatureControlled(context.Background(), dead.Map, dead.InstanceID, dead.GUID)
 	s.clearCreatureVisualTarget(dead)
 	s.clearComboPointHolders(dead.GUID)
 	// Creature::setDeathState(JUST_DIED) (Creature.cpp:2100):

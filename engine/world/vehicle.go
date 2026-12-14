@@ -3713,10 +3713,12 @@ func (s *session) stopPlayerCharmOnVehicleBoard(ctx context.Context) {
 	}
 	s.server.motionMu.Unlock()
 	for _, key := range charmed {
-		s.server.removeCreatureAurasByTypeFromCaster(key, spellAuraCharm, s.playerGUID)
-		s.server.removeCreatureAurasByTypeFromCaster(key, spellAuraModPossessPet, s.playerGUID)
-		s.server.removeCreatureAurasByTypeFromCaster(key, spellAuraModPossess, s.playerGUID)
-		s.server.removeCreatureAurasByTypeFromCaster(key, spellAuraAoeCharm, s.playerGUID)
+		// RemoveCharmAuras is all-caster (Unit.cpp:6525-6531): a
+		// charm aura from another caster on the unit the player
+		// controls comes off too, not just the player's own.
+		for _, auraType := range charmAuraTypes {
+			s.server.removeCreatureAurasByType(key, auraType)
+		}
 		if m := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil && m.Charmed && m.CharmerGUID == s.playerGUID {
 			s.server.uncharmCreature(key, s.playerGUID)
 		}

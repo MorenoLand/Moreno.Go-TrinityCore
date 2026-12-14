@@ -4841,6 +4841,49 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.sendPlayerUpdate()
 		return nil, nil
 	}
+	// EnergizeBySpell is Unit::EnergizeBySpell (Unit.cpp:6584-6596)
+	// self-form: (spellId, amount, powerType) — the Restoration
+	// PeriodicTick shape (target->EnergizeBySpell(target, GetId(),
+	// mana, POWER_MANA), spell_generic.cpp:2902), so caster and
+	// victim are both this player. An unknown spell id is a no-op
+	// (the GetSpellInfo null leg, Unit.cpp:6586). C++ order: the
+	// energize log goes out BEFORE ModifyPower (SendEnergizeSpellLog,
+	// :6592-6593 "needs to be called after sending spell log"), the
+	// power apply clamps (applySpellEnergize/adjustSpellPower), and
+	// the threat forward (amount/2, ignoreModifiers=true) rides
+	// distributeHealingThreat last — the energizeBySpellTail legs
+	// split around the apply to keep that order.
+	methods["EnergizeBySpell"] = func(ctx context.Context, args []any) ([]any, error) {
+		spellID, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		amount, err := luaInt32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		powerType, err := luaUint32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		if powerType >= 7 {
+			return nil, fmt.Errorf("power type %d is invalid", powerType)
+		}
+		if s.server == nil || s.server.Data == nil {
+			return nil, nil
+		}
+		if _, found, err := s.server.Data.Spell(spellID); err != nil || !found {
+			return nil, nil
+		}
+		logPkt := buildSpellEnergizeLog(s.playerGUID, s.playerGUID, spellID, powerType, amount)
+		_ = s.write(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, true)
+		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLENERGIZELOG), logPkt, state.Map, state.InstanceID, state.X, state.Y, state.Z, s)
+		s.applySpellEnergize(ctx, s.playerGUID, int32(powerType), amount)
+		if amount > 0 {
+			s.server.distributeHealingThreat(ctx, s.playerGUID, s.playerGUID, uint32(amount), true, spellID)
+		}
+		return nil, nil
+	}
 	// SetMaxPower is Unit::SetMaxPower (Unit.cpp:9654-9678) via Eluna
 	// (UnitMethods.h:1692): (type = -1, amount). A nil type reads the
 	// current power; a missing amount errors, matching C++'s

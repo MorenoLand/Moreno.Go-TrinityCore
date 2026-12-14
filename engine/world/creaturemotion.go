@@ -5679,11 +5679,14 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	charmerIsPlayer := charmerSession != nil
 	// SetCharmedBy (Unit.cpp:11804-11808): a player charmer releases
 	// any prior charm first (StopCastingCharm), so AOE/triggered
-	// charms still end with one controlled unit.
+	// charms still end with one controlled unit, and drops its
+	// bind-sight viewpoint (StopCastingBindSight, :11807) whether or
+	// not a prior charm existed.
 	if charmerSession != nil {
 		if prior := s.unitCharmedGUID(key.Map, key.InstanceID, charmerGUID); prior != 0 && prior != key.GUID {
 			charmerSession.stopCastingCharm(ctx)
 		}
+		charmerSession.stopCastingBindSight()
 	}
 	// SetCharm (Unit.cpp:6227): the victim PvP byte is overwritten
 	// with the charmer's.
@@ -17881,13 +17884,18 @@ type departingCreatureCharm struct {
 }
 
 // releaseDepartingCreatureCharm is the RemoveFromWorld own-charm leg
-// (Unit.cpp:9791 RemoveCharmAuras + :9806-9807 RemoveCharmedBy) for a
+// (Unit.cpp:9791 RemoveCharmAuras + :9792 RemoveBindSightAuras +
+// :9806-9807 RemoveCharmedBy) for a
 // creature whose motion is already deleted, so uncharmCreature (which
 // re-looks-up the motion and runs the restored-AI engage/evade tail —
 // wrong for a unit leaving the world) cannot run. The charm auras on
-// the departing creature come off by type (RemoveCharmAuras,
-// Unit.cpp:6525-6531: MOD_CHARM / MOD_POSSESS_PET / MOD_POSSESS /
-// AOE_CHARM; their remove legs find no motion and no-op), and a
+// the departing creature come off by type unconditionally — C++
+// RemoveCharmAuras + RemoveBindSightAuras (Unit.cpp:9791-9792) run
+// whether or not the unit reads charmed, so a bind-sight (or stray
+// charm) aura on an uncharmed creature still drops; the aura map is
+// GUID-keyed, so the removal lands after the motion delete and the
+// remove legs find no motion and no-op past the viewpoint release.
+// The charmer tail below is the only charmed-snapshot-gated leg: a
 // player charmer drops UNIT_FIELD_CHARM (CharmedGUID), regains
 // self-control on the possess arm (RemoveCharmedBy CHARM_TYPE_POSSESS,
 // Unit.cpp:11979-11986), and loses the control bar unless the
@@ -17896,14 +17904,15 @@ type departingCreatureCharm struct {
 // session and no bar; its controlled set is the
 // sweepDepartingCreatureControlled leg's concern.
 func (s *Server) releaseDepartingCreatureCharm(mapID, instanceID uint32, guid uint64, charm departingCreatureCharm) {
-	if s == nil || guid == 0 || !charm.charmed {
+	if s == nil || guid == 0 {
 		return
 	}
 	key := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}
-	for _, auraType := range []uint32{spellAuraCharm, spellAuraModPossessPet, spellAuraModPossess, spellAuraAoeCharm} {
+	for _, auraType := range charmAuraTypes {
 		s.removeCreatureAurasByType(key, auraType)
 	}
-	if charm.charmerGUID == 0 {
+	s.removeCreatureAurasByType(key, spellAuraBindSight)
+	if !charm.charmed || charm.charmerGUID == 0 {
 		return
 	}
 	cs := s.findSessionByGUID(charm.charmerGUID)
