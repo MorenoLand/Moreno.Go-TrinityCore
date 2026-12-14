@@ -177,6 +177,8 @@ type creatureMotion struct {
 	MoveFlagsRaw          uint32              // unhandled movement-flag bits stored by .debug moveflags (cs_debug.cpp:1251): the SetUnitMovementFlags word minus the handled set; folded into the moveflags display, never read by engine gates
 	MoveFlagsExtra        uint32              // MovementFlags2 extra flags stored by .debug moveflags (SetExtraUnitMovementFlags twin); display only
 	DebugAuraStateMask    uint32              // .debug setaurastate override bits (Unit::ModifyAuraState twin): ORed into creatureAuraStateMask except the health-derived bits, which Unit::Update re-derives every tick
+	AuraStatePrevMask     uint32              // pet aura-state mask at the last updateAuraStateTransitions tick; transitions fire the ModifyAuraState legs (Unit.cpp:5880)
+	AuraStatePrevKnown    bool                // AuraStatePrevMask seeded (first tick after spawn fires no legs; spawn passive casts already ran)
 	WaterWalking          bool                // MOVEMENTFLAG_WATERWALKING live value: Lua UnitMethods::SetWaterWalk (Unit::SetWaterWalking twin, Unit.cpp:13755); zero value = not water-walking (the C++ default), broadcast leg only
 	CombatPulseDelaySecs  uint32              // Creature::m_combatPulseDelay (Creature.h:270): Lua CreatureMethods::SetCombatPulseDelay; zero = pulse disabled (the C++ default), delay in seconds
 	CombatPulseTimer      time.Duration       // Creature::m_combatPulseTime remaining (ms); the C++ setter writes the raw secs value into this ms timer, so the first pulse fires on the next tick
@@ -2834,41 +2836,90 @@ func (s *Server) fanOutPvPFlagToControlled(mapID, instanceID uint32, guid uint64
 	}
 }
 
-// stopControlledCreatureAttacks runs the minion leg of Unit::CombatStopWithPets
-// (Unit.cpp:5828-5845) for a creature owner: every motion it controls
-// (CharmerGUID or OwnerGUID, the fanOutBytes2FlagToControlled enumeration)
-// drops its victim with SMSG_ATTACK_STOP, clears threat and leaves combat.
-// Motion is untouched — the stop is an attack stop, not a halt.
-func (s *Server) stopControlledCreatureAttacks(mapID, instanceID uint32, guid uint64) {
+// motionControlledBy is the m_Controlled membership test Go can express:
+// a charmed motion (Unit::SetCharm inserts it, Unit.cpp:6240) or a minion
+// motion (Unit::SetMinion, Unit.cpp:6052 — pets, guardians, totems and
+// other Minion shapes, TemporarySummon.cpp:333-359). A pure TempSummon
+// carrying only OwnerGUID is in neither set in C++ (summon-slot only), so
+// it is excluded here; the Lua summon funnel and pet path leave the mask
+// bits unstamped (creaturemotion.go IsMinion), so PetID covers the pet.
+func motionControlledBy(motion *creatureMotion, guid uint64) bool {
+	if motion == nil || guid == 0 {
+		return false
+	}
+	if motion.CharmerGUID == guid {
+		return true
+	}
+	return motion.OwnerGUID == guid && (motion.PetID != 0 || motion.IsMinion || motion.IsGuardian || motion.IsTotem)
+}
+
+// stopControlledCreatureAttacks runs the minion leg of
+// Unit::CombatStopWithPets (Unit.cpp:5828-5847): every controlled motion
+// (motionControlledBy) runs the full Unit::CombatStop(includingCast)
+// (Unit.cpp:5809-5826) — non-melee interrupt when includingCast,
+// AttackStop, RemoveAllAttackers, then ClearInCombat's threat teardown
+// (own table clear, RemoveMeFromThreatLists, threat-clear broadcast) with
+// the LEAVE_COMBAT aura strip on the combat flip, mirroring the handler
+// CombatStop twin (lua_creature_events.go). Motion is untouched — the
+// stop is an attack stop, not a halt. DELTAS: a charmed player minion has
+// no motion record and is missed; controlled motions on another
+// map/instance are missed (C++ walks pointers); enumeration order is map
+// order, not ControlList order.
+func (s *Server) stopControlledCreatureAttacks(mapID, instanceID uint32, guid uint64, includingCast bool) {
 	if s == nil || guid == 0 {
 		return
 	}
-	type stoppedVictim struct {
+	type stoppedMinion struct {
+		motion       *creatureMotion
 		guid, victim uint64
 		x, y, z      float32
 		phase        uint32
+		wasInCombat  bool
+		interrupted  []interruptedCreatureCast
 	}
-	var stopped []stoppedVictim
+	var stopped []stoppedMinion
 	s.motionMu.Lock()
 	for _, motion := range s.motionMapLocked(mapID, instanceID) {
-		if motion == nil || (motion.CharmerGUID != guid && motion.OwnerGUID != guid) {
+		if !motionControlledBy(motion, guid) {
 			continue
 		}
-		victim := motion.TargetGUID
+		st := stoppedMinion{motion: motion, guid: motion.GUID, victim: motion.TargetGUID, x: motion.X, y: motion.Y, z: motion.Z, phase: motion.PhaseMask, wasInCombat: motion.InCombat}
+		if includingCast {
+			st.interrupted = s.interruptCreatureNonMeleeCasts(motion)
+			if len(st.interrupted) == 0 {
+				motion.CastingUntil = time.Time{}
+				s.cancelPendingCreatureCast(motion)
+			}
+		}
 		motion.TargetGUID = 0
+		motion.MeleeAttackSuppressed = false
+		motion.AlreadyCallAssistance = false
+		motion.AssistAt = time.Time{}
+		motion.AssistVictim = 0
+		motion.Assistants = nil
 		motion.InCombat = false
 		if motion.ThreatMgr != nil {
 			motion.ThreatMgr.ClearThreat()
 		}
-		// Unit::AttackStop (Unit.cpp:5763-5789) sends SMSG_ATTACK_STOP only
-		// when an attack was actually in progress.
-		if victim != 0 {
-			stopped = append(stopped, stoppedVictim{motion.GUID, victim, motion.X, motion.Y, motion.Z, motion.PhaseMask})
-		}
+		stopped = append(stopped, st)
 	}
 	s.motionMu.Unlock()
 	for _, st := range stopped {
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(st.guid, st.victim, false), mapID, instanceID, st.x, st.y, st.z, st.phase)
+		for _, arm := range st.interrupted {
+			s.sendCreatureInterruptPackets(st.motion, arm)
+		}
+		// Unit::AttackStop (Unit.cpp:5763-5789) sends SMSG_ATTACK_STOP only
+		// when an attack was actually in progress.
+		if st.victim != 0 {
+			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(st.guid, st.victim, false), mapID, instanceID, st.x, st.y, st.z, st.phase)
+		}
+		s.clearCreatureVisualTarget(st.motion)
+		if st.wasInCombat {
+			s.removeCreatureAurasWithInterruptFlags(st.motion, auraInterruptFlagLeaveCombat)
+		}
+		s.removeCreatureAttackers(mapID, instanceID, st.guid)
+		s.removeThreatVictimFromAllLists(mapID, instanceID, st.guid)
+		s.broadcastThreatClearInInstance(mapID, instanceID, st.x, st.y, st.z, st.guid, st.phase)
 	}
 }
 

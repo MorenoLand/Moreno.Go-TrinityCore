@@ -56541,8 +56541,8 @@ func (s *session) handleEffectForceDeselect() {
 	// player-summoned minions (ThreatManager::CanHaveThreatList,
 	// ThreatManager.cpp:156), which in Go are exactly the motions with a nil
 	// ThreatMgr — take Unit::AttackStop (Unit.cpp:5763): drop the victim and
-	// send SMSG_ATTACK_STOP, following the stopControlledPetCombat packet
-	// pattern (combat.go:2027).
+	// send SMSG_ATTACK_STOP, following the pet attack-stop packet
+	// pattern (pets.go stopPetAttacks).
 	type stoppedMotion struct {
 		guid, victim uint64
 		x, y, z      float32

@@ -1665,12 +1665,12 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 	// or ContinentID 609 — the UpdateArea PvP byte reads the area form
 	// (Player.cpp:7177), while the rest arm below reads the zone form.
 	sanctuary := area.Flags&wotlk.AreaFlagSanctuary != 0 || area.ContinentID == 609
-	wasSanctuary := oldFlags&0x08 != 0
 	if sanctuary {
 		state.PVPFlags |= 0x08
-		if !wasSanctuary {
-			s.stopPvPCombatForSanctuary(ctx)
-		}
+		// Player::UpdateArea (Player.cpp:7177-7183) runs the
+		// CombatStopWithPets arm on every area update in sanctuary,
+		// gated inside on !duel && HasPvPCombat — no transition gate.
+		s.stopPvPCombatForSanctuary(ctx)
 	} else {
 		state.PVPFlags &^= 0x08
 	}

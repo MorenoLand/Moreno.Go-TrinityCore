@@ -509,7 +509,14 @@ func spellAuraState(spell wotlk.Spell) uint32 {
 	// Frozen: frost school aura that stuns or roots
 	if spell.SchoolMask&16 != 0 { // SPELL_SCHOOL_MASK_FROST
 		for _, effect := range spell.Effects {
-			if effect.Effect == 6 && (effect.Aura == spellAuraStun || effect.Aura == spellAuraRoot) { // SPELL_EFFECT_APPLY_AURA
+			// SpellEffectInfo::IsAura (SpellInfo.cpp:370-373): apply-aura,
+			// area-aura and persistent-area-aura effects all count.
+			switch effect.Effect {
+			case 6, 27, 35, 65, 119, 128, 129, 143:
+			default:
+				continue
+			}
+			if effect.Aura == spellAuraStun || effect.Aura == spellAuraRoot {
 				return auraStateFrozen
 			}
 		}
@@ -598,7 +605,7 @@ func (s *session) hasAuraState(state uint32, spell wotlk.Spell) bool {
 	}
 	if uint32(1)<<(state-1)&perCasterAuraStateMask != 0 {
 		for _, aura := range s.loadedAuras() {
-			if aura == nil || aura.CasterGUID != s.playerGUID {
+			if aura == nil || aura.Stopped || aura.CasterGUID != s.playerGUID {
 				continue
 			}
 			if s.lookupAuraState(aura.SpellID) == state {
@@ -685,7 +692,7 @@ func (s *session) targetHasAuraState(ctx context.Context, targetGUID uint64, sta
 	if targetSess := s.server.findSessionByGUID(targetGUID); targetSess != nil && targetSess.player != nil {
 		if perCaster {
 			for _, aura := range targetSess.loadedAuras() {
-				if aura == nil || aura.CasterGUID != s.playerGUID {
+				if aura == nil || aura.Stopped || aura.CasterGUID != s.playerGUID {
 					continue
 				}
 				if s.lookupAuraState(aura.SpellID) == state {
@@ -704,6 +711,7 @@ func (s *session) targetHasAuraState(ctx context.Context, targetGUID uint64, sta
 		spellID    uint32
 		casterGUID uint64
 		attributed bool
+		stopped    bool
 	}
 	var found []auraCaster
 	key := creatureAuraKeyForTarget(target)
@@ -715,13 +723,28 @@ func (s *session) targetHasAuraState(ctx context.Context, targetGUID uint64, sta
 		entry := auraCaster{spellID: spellID, attributed: true}
 		if aura != nil {
 			entry.casterGUID = aura.CasterGUID
+			entry.stopped = aura.Stopped
 		}
 		found = append(found, entry)
 	}
 	s.server.auraMu.Unlock()
 	mask := auraStateHealthMask(target.Health, target.MaxHealth)
+	if !perCaster {
+		// The .debug setaurastate override rides the unit-wide field
+		// (ModifyAuraState); per-caster states never read the field, so
+		// a debug-set conflagrate/deadly-poison bit stays invisible here,
+		// exactly as in C++ where it never enters m_auraStateAuras.
+		s.server.motionMu.Lock()
+		for scope := range s.server.instanceCreatureMotion {
+			if motion := s.server.findCreatureMotionLocked(scope.MapID, scope.InstanceID, key.GUID); motion != nil {
+				mask |= motion.DebugAuraStateMask &^ auraStateHealthBits
+				break
+			}
+		}
+		s.server.motionMu.Unlock()
+	}
 	for _, aura := range found {
-		if s.lookupAuraState(aura.spellID) != state {
+		if aura.stopped || s.lookupAuraState(aura.spellID) != state {
 			continue
 		}
 		if perCaster && (!aura.attributed || aura.casterGUID != s.playerGUID) {
@@ -739,33 +762,94 @@ func (s *session) targetHasAuraState(ctx context.Context, targetGUID uint64, sta
 // SPELL_AURA_ABILITY_IGNORE_AURASTATE bypass (Unit.cpp:5946-5954) and the
 // per-caster filter, so those legs are omitted here.
 func (s *session) creatureAuraStateMask(key creatureAuraKey, target combatTarget) uint32 {
-	mask := auraStateHealthMask(target.Health, target.MaxHealth)
 	if s.server == nil {
+		return auraStateHealthMask(target.Health, target.MaxHealth)
+	}
+	return s.server.creatureAuraStateMaskFor(key, target.Health, target.MaxHealth)
+}
+
+// creatureAuraStateMaskFor is the Server-level unit-wide aura state mask
+// for a creature: health thresholds, one bit per aura-granted state from
+// the server creature aura maps, and the .debug setaurastate override —
+// UNIT_FIELD_AURASTATE as maintained by Unit::ModifyAuraState
+// (Unit.cpp:5880) plus the _ApplyAura/_UnapplyAura aura-state arms
+// (Unit.cpp:3490-3502, 3600-3611).
+func (s *Server) creatureAuraStateMaskFor(key creatureAuraKey, health, maxHealth uint32) uint32 {
+	mask := auraStateHealthMask(health, maxHealth)
+	if s == nil {
 		return mask
 	}
-	s.server.auraMu.Lock()
-	spellIDs := make([]uint32, 0, len(s.server.creatureAuras[key])+len(s.server.activeCreatureAuras[key]))
-	for spellID := range s.server.creatureAuras[key] {
+	s.auraMu.Lock()
+	spellIDs := make([]uint32, 0, len(s.creatureAuras[key])+len(s.activeCreatureAuras[key]))
+	for spellID := range s.creatureAuras[key] {
 		spellIDs = append(spellIDs, spellID)
 	}
-	for spellID := range s.server.activeCreatureAuras[key] {
+	for spellID := range s.activeCreatureAuras[key] {
 		spellIDs = append(spellIDs, spellID)
 	}
-	s.server.auraMu.Unlock()
+	s.auraMu.Unlock()
 	for _, spellID := range spellIDs {
-		if state := s.lookupAuraState(spellID); state != auraStateNone {
+		if state := spellAuraStateOf(s, spellID); state != auraStateNone {
 			mask |= uint32(1) << (state - 1)
 		}
 	}
-	if s.server != nil {
-		s.server.motionMu.Lock()
-		for scope := range s.server.instanceCreatureMotion {
-			if motion := s.server.findCreatureMotionLocked(scope.MapID, scope.InstanceID, key.GUID); motion != nil {
-				mask |= motion.DebugAuraStateMask &^ auraStateHealthBits
-				break
+	s.motionMu.Lock()
+	for scope := range s.instanceCreatureMotion {
+		if motion := s.findCreatureMotionLocked(scope.MapID, scope.InstanceID, key.GUID); motion != nil {
+			mask |= motion.DebugAuraStateMask &^ auraStateHealthBits
+			break
+		}
+	}
+	s.motionMu.Unlock()
+	return mask
+}
+
+// buildAuraStateUpdateForTarget mirrors Unit::BuildAuraStateUpdateForTarget
+// (Unit.cpp:5935-5944) for this player as seen by viewerGUID: the unit-wide
+// mask with the per-caster bits stripped, then each per-caster bit re-added
+// only where a live aura-state aura's caster is the viewer. C++ reads the
+// m_auraStateAuras multimap populated in _CreateAuraApplication
+// (Unit.cpp:3461-3462); Go derives the same set from the live aura records.
+func (s *session) buildAuraStateUpdateForTarget(viewerGUID uint64) uint32 {
+	if s == nil || s.player == nil {
+		return 0
+	}
+	mask := s.unitAuraStateMask() &^ perCasterAuraStateMask
+	for _, aura := range s.loadedAuras() {
+		if aura == nil || aura.Stopped || aura.CasterGUID != viewerGUID {
+			continue
+		}
+		if state := s.lookupAuraState(aura.SpellID); state != auraStateNone {
+			if bit := uint32(1) << (state - 1); bit&perCasterAuraStateMask != 0 {
+				mask |= bit
 			}
 		}
-		s.server.motionMu.Unlock()
+	}
+	return mask
+}
+
+// creatureBuildAuraStateUpdateForTarget is the creature twin of
+// buildAuraStateUpdateForTarget (Unit.cpp:5935-5944): the creature's
+// unit-wide mask with per-caster bits stripped and re-added only for
+// aura-state auras the viewer cast. Presence-map auras carry no caster
+// GUID, so a per-caster state granted only through that map never
+// re-adds — the same noted gap as targetHasAuraState.
+func (s *Server) creatureBuildAuraStateUpdateForTarget(key creatureAuraKey, health, maxHealth uint32, viewerGUID uint64) uint32 {
+	mask := s.creatureAuraStateMaskFor(key, health, maxHealth) &^ perCasterAuraStateMask
+	if s == nil {
+		return mask
+	}
+	s.auraMu.Lock()
+	defer s.auraMu.Unlock()
+	for _, aura := range s.activeCreatureAuras[key] {
+		if aura == nil || aura.Stopped || aura.CasterGUID != viewerGUID {
+			continue
+		}
+		if state := spellAuraStateOf(s, aura.SpellID); state != auraStateNone {
+			if bit := uint32(1) << (state - 1); bit&perCasterAuraStateMask != 0 {
+				mask |= bit
+			}
+		}
 	}
 	return mask
 }
@@ -806,7 +890,9 @@ func (s *session) spellFamilyBlockedByAura(spell wotlk.Spell) bool {
 // Unit::HasAuraState (Unit.cpp:5946-5954) via HasAuraTypeWithAffectMask
 // (Unit.cpp:4689-4696).
 func (s *session) casterIgnoresAuraState(spell wotlk.Spell) bool {
-	if s == nil || s.server == nil || s.server.Data == nil {
+	// A zero spell is the nullptr spellProto leg: IsAffectedOnSpell
+	// returns false for it (SpellAuraEffects.cpp:848-851), so no bypass.
+	if spell.ID == 0 || s == nil || s.server == nil || s.server.Data == nil {
 		return false
 	}
 	data := s.server.Data
@@ -861,4 +947,291 @@ func (s *session) auraStateReqCombatExempt(spell wotlk.Spell) bool {
 		granting, found, err := data.Spell(spellID)
 		return granting, err == nil && found
 	}, spell, 1)
+}
+
+// Unit::ModifyAuraState (Unit.cpp:5880-5933) has no stored
+// UNIT_FIELD_AURASTATE twin in Go: the mask is derived on read
+// (unitAuraStateMask / creatureCasterAuraStateMask — health thresholds,
+// reactive timers, aura-granted states, plus the manual override bits
+// in debugAuraStateMask / DebugAuraStateMask). The twins below carry
+// the two side-effect legs C++ runs on a bit transition: the apply
+// leg's triggered cast of known passive spells whose CasterAuraState
+// is the flag (player spell map / pet spell map), and the remove leg's
+// purge of self-cast applied auras with that CasterAuraState (passive
+// ones always, non-passive ones except for AURA_STATE_ENRAGE).
+// Transitions from derived sources (Unit::Update health legs,
+// _ApplyAura/_UnapplyAura, reactive arm/expiry) are detected by
+// updateAuraStateTransitions on the world tick; explicit calls (the
+// .debug setaurastate command, the Lua ModifyAuraState bridge) run
+// the legs immediately through the modify twins. A derived bit a
+// remove call cannot clear (health/aura/reactive source still live)
+// keeps reading set until its source ends — the purge still fires,
+// as in C++; only the field bit outlives the call.
+
+func auraStateBit(flag uint32) (uint32, bool) {
+	if flag == 0 || flag > 32 {
+		return 0, false
+	}
+	return uint32(1) << (flag - 1), true
+}
+
+// modifyAuraState is the player twin of Unit::ModifyAuraState
+// (Unit.cpp:5880): apply sets the manual bit and casts matching
+// passives only when the bit was absent; remove clears the manual bit
+// and purges matching self-cast auras only when the bit was present.
+func (s *session) modifyAuraState(ctx context.Context, flag uint32, apply bool) {
+	bit, ok := auraStateBit(flag)
+	if !ok || s == nil || s.player == nil {
+		return
+	}
+	present := s.unitAuraStateMask()&bit != 0
+	if apply && !present {
+		s.debugAuraStateMask |= bit
+		s.castAuraStatePassives(ctx, flag)
+	} else if !apply && present {
+		s.debugAuraStateMask &^= bit
+		s.purgeAuraStateAuras(flag)
+	}
+	s.prevAuraStateMask = s.unitAuraStateMask() | s.debugAuraStateMask
+	s.auraStatePrevKnown = true
+}
+
+// castAuraStatePassives is the apply leg's player arm
+// (Unit.cpp:5888-5902): every known spell that is passive with
+// CasterAuraState == flag is triggered-cast on self, skipping
+// disabled rows (PLAYERSPELL_REMOVED rows leave the Go spell list;
+// superceded ranks stay in the C++ map and cast too, so Active is
+// not gated).
+func (s *session) castAuraStatePassives(ctx context.Context, flag uint32) {
+	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
+		return
+	}
+	spells := make([]learnedSpell, len(s.player.Spells))
+	copy(spells, s.player.Spells)
+	for _, learned := range spells {
+		if learned.Disabled {
+			continue
+		}
+		spell, found, err := s.server.Data.Spell(learned.ID)
+		if err != nil || !found || spell.Attributes&spellAttributePassive == 0 || spell.CasterAuraState != flag {
+			continue
+		}
+		s.castSpellDirect(ctx, learned.ID, s.playerGUID)
+	}
+}
+
+// purgeAuraStateAuras is the remove leg (Unit.cpp:5925-5933) for a
+// player: self-cast applied auras whose CasterAuraState == flag come
+// off, except non-passive ones when flag is AURA_STATE_ENRAGE.
+// Presence-only aura rows (passive learns) carry no caster record and
+// are self-cast by construction; an attributed record from another
+// caster protects its spell id.
+func (s *session) purgeAuraStateAuras(flag uint32) {
+	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
+		return
+	}
+	casters := make(map[uint32]uint64)
+	for _, aura := range s.loadedAuras() {
+		if aura != nil && !aura.Stopped {
+			casters[aura.SpellID] = aura.CasterGUID
+		}
+	}
+	var purge []uint32
+	seen := make(map[uint32]struct{})
+	consider := func(spellID uint32) {
+		if _, dup := seen[spellID]; dup {
+			return
+		}
+		seen[spellID] = struct{}{}
+		if caster, attributed := casters[spellID]; attributed && caster != s.playerGUID {
+			return
+		}
+		spell, found, err := s.server.Data.Spell(spellID)
+		if err != nil || !found || spell.CasterAuraState != flag {
+			return
+		}
+		if spell.Attributes&spellAttributePassive == 0 && flag == auraStateEnrage {
+			return
+		}
+		purge = append(purge, spellID)
+	}
+	for spellID := range casters {
+		consider(spellID)
+	}
+	for spellID := range s.auras {
+		consider(spellID)
+	}
+	for _, spellID := range purge {
+		s.removeAura(spellID)
+	}
+}
+
+// modifyCreatureAuraState is the creature twin of
+// Unit::ModifyAuraState (Unit.cpp:5880): the manual bit plus, for a
+// pet, the passive-cast apply leg (Unit.cpp:5904-5916); a non-pet
+// creature casts nothing on apply, as in C++. The remove leg purges
+// for every creature kind.
+func (s *Server) modifyCreatureAuraState(ctx context.Context, motion *creatureMotion, flag uint32, apply bool) {
+	bit, ok := auraStateBit(flag)
+	if !ok || s == nil || motion == nil {
+		return
+	}
+	present := s.creatureCasterAuraStateMask(motion)&bit != 0
+	if apply && !present {
+		s.motionMu.Lock()
+		motion.DebugAuraStateMask |= bit
+		s.motionMu.Unlock()
+		if motion.PetID != 0 {
+			s.castPetAuraStatePassives(ctx, motion, flag)
+		}
+	} else if !apply && present {
+		s.motionMu.Lock()
+		motion.DebugAuraStateMask &^= bit
+		s.motionMu.Unlock()
+		s.purgeCreatureAuraStateAuras(motion, flag)
+	}
+	mask := s.creatureCasterAuraStateMask(motion)
+	s.motionMu.Lock()
+	motion.AuraStatePrevMask = mask | motion.DebugAuraStateMask
+	motion.AuraStatePrevKnown = true
+	s.motionMu.Unlock()
+}
+
+// castPetAuraStatePassives is the apply leg's pet arm
+// (Unit.cpp:5904-5916) over the pet_spell rows (the
+// castPetPassiveSpells spell-map source; PETSPELL_REMOVED rows leave
+// the table).
+func (s *Server) castPetAuraStatePassives(ctx context.Context, motion *creatureMotion, flag uint32) {
+	if s == nil || motion == nil || motion.PetID == 0 || s.Data == nil ||
+		s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return
+	}
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT spell FROM pet_spell WHERE guid = ? ORDER BY spell", motion.PetID)
+	if err != nil {
+		return
+	}
+	var spellIDs []uint32
+	for rows.Next() {
+		var spellID uint32
+		if rows.Scan(&spellID) == nil && spellID != 0 {
+			spellIDs = append(spellIDs, spellID)
+		}
+	}
+	rows.Close()
+	for _, spellID := range spellIDs {
+		spell, found, err := s.Data.Spell(spellID)
+		if err != nil || !found || spell.Attributes&spellAttributePassive == 0 || spell.CasterAuraState != flag {
+			continue
+		}
+		s.castCreatureSpellTriggered(ctx, motion, spellID, motion.GUID)
+	}
+}
+
+// purgeCreatureAuraStateAuras is the remove leg (Unit.cpp:5925-5933)
+// for a creature: attributed self-cast auras with CasterAuraState ==
+// flag come off, except non-passive ones for AURA_STATE_ENRAGE.
+// Presence-map rows carry no caster GUID and stay (the
+// targetHasAuraState noted gap).
+func (s *Server) purgeCreatureAuraStateAuras(motion *creatureMotion, flag uint32) {
+	if s == nil || motion == nil || s.Data == nil {
+		return
+	}
+	key := creatureAuraKeyForMotion(motion)
+	var purge []uint32
+	s.auraMu.Lock()
+	for spellID, aura := range s.activeCreatureAuras[key] {
+		if aura == nil || aura.Stopped || aura.CasterGUID != motion.GUID {
+			continue
+		}
+		spell, found, err := s.Data.Spell(spellID)
+		if err != nil || !found || spell.CasterAuraState != flag {
+			continue
+		}
+		if spell.Attributes&spellAttributePassive == 0 && flag == auraStateEnrage {
+			continue
+		}
+		purge = append(purge, spellID)
+	}
+	s.auraMu.Unlock()
+	for _, spellID := range purge {
+		s.removeCreatureAura(key, spellID)
+	}
+}
+
+// updateAuraStateTransitions fires the ModifyAuraState side-effect
+// legs for derived mask transitions, mirroring the C++ call sites
+// that drive the field: Unit::Update's health legs (Unit.cpp:467-469,
+// alive only), _ApplyAura/_UnapplyAura (Unit.cpp:3499/3600) and the
+// reactive arm/expiry legs (Unit.cpp:10292-10321, 10737-10790). It
+// runs on the 100ms world tick, so a leg lands at most a tick after
+// its C++ call site. Players and pets are covered (the only kinds
+// with an apply-leg cast); a non-pet creature's aura-driven purge
+// stays out. The first tick after login/spawn only seeds the
+// previous mask — the learn/spawn passive casts already ran the
+// apply leg for states present then. Manual health bits (a .debug
+// setaurastate on a health state) clear here, like the next
+// Unit::Update re-deriving them, and the diff then fires the purge.
+func (s *Server) updateAuraStateTransitions(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.sessionsMu.RLock()
+	var sessions []*session
+	for sess := range s.sessions {
+		if sess != nil && sess.worldReady.Load() && sess.player != nil {
+			sessions = append(sessions, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range sessions {
+		sess.debugAuraStateMask &^= auraStateHealthBits
+		mask := sess.unitAuraStateMask()
+		if !sess.auraStatePrevKnown || sess.player.Health == 0 {
+			sess.prevAuraStateMask = mask
+			sess.auraStatePrevKnown = true
+			continue
+		}
+		prev := sess.prevAuraStateMask
+		sess.prevAuraStateMask = mask
+		for flag := uint32(1); flag <= auraStateHealthAbove75Pct; flag++ {
+			bit := uint32(1) << (flag - 1)
+			if mask&bit != 0 && prev&bit == 0 {
+				sess.castAuraStatePassives(ctx, flag)
+			} else if mask&bit == 0 && prev&bit != 0 {
+				sess.purgeAuraStateAuras(flag)
+			}
+		}
+	}
+	var pets []*creatureMotion
+	s.motionMu.Lock()
+	for _, motions := range s.instanceCreatureMotion {
+		for _, motion := range motions {
+			if motion != nil && motion.PetID != 0 {
+				pets = append(pets, motion)
+			}
+		}
+	}
+	s.motionMu.Unlock()
+	for _, motion := range pets {
+		s.motionMu.Lock()
+		motion.DebugAuraStateMask &^= auraStateHealthBits
+		s.motionMu.Unlock()
+		mask := s.creatureCasterAuraStateMask(motion)
+		s.motionMu.Lock()
+		prev, known := motion.AuraStatePrevMask, motion.AuraStatePrevKnown
+		motion.AuraStatePrevMask = mask
+		motion.AuraStatePrevKnown = true
+		s.motionMu.Unlock()
+		if !known || motion.Health == 0 {
+			continue
+		}
+		for flag := uint32(1); flag <= auraStateHealthAbove75Pct; flag++ {
+			bit := uint32(1) << (flag - 1)
+			if mask&bit != 0 && prev&bit == 0 {
+				s.castPetAuraStatePassives(ctx, motion, flag)
+			} else if mask&bit == 0 && prev&bit != 0 {
+				s.purgeCreatureAuraStateAuras(motion, flag)
+			}
+		}
+	}
 }

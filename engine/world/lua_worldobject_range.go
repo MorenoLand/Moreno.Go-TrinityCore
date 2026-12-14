@@ -811,35 +811,34 @@ func (s *Server) luaSendChatMessageToPlayer(senderGUID uint64, senderChatTag uin
 }
 
 // attackingPlayerGraphRow is one motion-map row for the
-// IsAttackingPlayer walk: the controller links plus the Controlled-vs-
-// SummonSlot discriminator (motionIsPet).
+// IsAttackingPlayer walk: the controller links plus the m_Controlled
+// discriminator (motionControlledBy's mask half).
 type attackingPlayerGraphRow struct {
-	charmer uint64
-	owner   uint64
-	charmed bool
-	isPet   bool
+	charmer    uint64
+	owner      uint64
+	charmed    bool
+	controlled bool
 }
 
-// creatureIsAttackingPlayer is Unit::isAttackingPlayer (Unit.cpp:5849-5865)
-// for a creature motion. C++'s UNIT_STATE_ATTACK_PLAYER is not a general
-// "attacking a player" flag: it is set only by Player::SetContestedPvP
-// (Player.cpp:20725-20747) on the player and its m_Controlled units, and
-// cleared by ResetContestedPvP/AtDisengage — so Go reads the contested-PvP
-// flag Go already models (threat.go SetContestedPvP twin) instead of the
-// victim. A motion is flagged when its controller is flagged: charmed
-// motions via CharmerGUID, pets (PetID != 0) via OwnerGUID; the walk
-// follows those controller edges up and the charmer/owner edges down
-// into controlled units and summons, mirroring the C++ recursion into
-// m_Controlled and m_SummonSlot. DELTAS: a summon of a flagged creature
-// reads via its summoner where C++ reads false (Go's flat OwnerGUID
-// record does not separate SummonSlot from Controlled on the downward
-// leg, and the upward leg has no summon edge, so only the downward
-// reach differs); charm chains through a creature charmer over-read
-// (C++ flags direct controlled units only); a controlled unit's flag
-// lingering after its owner's contested expiry (C++ clears the owner
-// only) reads false here, since Go reads the owner's live state; a
-// player charmed by the queried creature is unreachable (players have
-// no motion record).
+// creatureIsAttackingPlayer is Unit::isAttackingPlayer (Unit.cpp:5849-5865):
+// the unit's own UNIT_STATE_ATTACK_PLAYER, else any controlled unit's,
+// else any summon-slot creature's, recursively — downward only. The flag
+// is not a general "attacking a player" state: Player::SetContestedPvP
+// (Player.cpp:20725-20747) sets it on the player and its then-controlled
+// units, ResetContestedPvP clears the player only, and
+// Creature::AtDisengage (Creature.cpp:3455-3459) clears a creature's on
+// engagement end. Go stores no per-unit flag, so a motion reads flagged
+// when its controller is a contested player (charmer when charmed, owner
+// for a minion/pet/totem — the m_Controlled shapes SetContestedPvP fans
+// out to; a pure summon-slot creature carries no flag of its own), and a
+// player root reads its own contested state. Children are the
+// CharmerGUID/OwnerGUID graph (controlled plus summon-slot union).
+// DELTAS: a flag lingering after the owner's contested expiry (until the
+// creature disengages) or after a re-charm reads false; a minion summoned
+// or charmed after the last SetContestedPvP reads true early; pure
+// summons are recursed into where C++ recurses only into summon slots;
+// controlled units on another map/instance and a charmed player child
+// are unreachable (no motion record).
 func (s *Server) creatureIsAttackingPlayer(mapID, instanceID uint32, guid uint64) bool {
 	if s == nil || guid == 0 {
 		return false
@@ -851,44 +850,43 @@ func (s *Server) creatureIsAttackingPlayer(mapID, instanceID uint32, guid uint64
 		if motion == nil {
 			continue
 		}
-		rows[key] = attackingPlayerGraphRow{charmer: motion.CharmerGUID, owner: motion.OwnerGUID, charmed: motion.Charmed, isPet: motionIsPet(motion)}
+		rows[key] = attackingPlayerGraphRow{charmer: motion.CharmerGUID, owner: motion.OwnerGUID, charmed: motion.Charmed, controlled: motion.PetID != 0 || motion.IsMinion || motion.IsGuardian || motion.IsTotem}
 		if motion.CharmerGUID != 0 {
 			children[motion.CharmerGUID] = append(children[motion.CharmerGUID], key)
 		}
-		if motion.OwnerGUID != 0 {
+		if motion.OwnerGUID != 0 && motion.OwnerGUID != motion.CharmerGUID {
 			children[motion.OwnerGUID] = append(children[motion.OwnerGUID], key)
 		}
 	}
 	s.motionMu.Unlock()
+	now := time.Now()
+	contested := func(playerGUID uint64) bool {
+		sess := s.findSessionByGUID(playerGUID)
+		return sess != nil && sess.contestedPvPActiveQuery(now)
+	}
 	visited := map[uint64]bool{guid: true}
 	queue := []uint64{guid}
 	for len(queue) > 0 {
 		current := queue[0]
 		queue = queue[1:]
 		if row, ok := rows[current]; ok {
-			if row.charmed && row.charmer != 0 && !visited[row.charmer] {
-				visited[row.charmer] = true
-				queue = append(queue, row.charmer)
+			controller := uint64(0)
+			if row.charmed {
+				controller = row.charmer
+			} else if row.controlled {
+				controller = row.owner
 			}
-			if row.isPet && row.owner != 0 && !visited[row.owner] {
-				visited[row.owner] = true
-				queue = append(queue, row.owner)
+			if controller != 0 && contested(controller) {
+				return true
 			}
+		} else if contested(current) {
+			return true
 		}
 		for _, child := range children[current] {
 			if !visited[child] {
 				visited[child] = true
 				queue = append(queue, child)
 			}
-		}
-	}
-	now := time.Now()
-	for candidate := range visited {
-		if _, ok := rows[candidate]; ok {
-			continue
-		}
-		if sess := s.findSessionByGUID(candidate); sess != nil && sess.contestedPvPActiveQuery(now) {
-			return true
 		}
 	}
 	return false

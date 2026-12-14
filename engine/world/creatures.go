@@ -66,6 +66,8 @@ type creatureSpawn struct {
 	UnitFlags2             uint32
 	DynamicFlags           uint32
 	CreatedByGUID          uint64
+	OwnerGUID              uint64 // UNIT_FIELD_SUMMONEDBY live overlay (Unit::GetOwnerGUID); 0 = no owner
+	CharmerGUID            uint64 // UNIT_FIELD_CHARMEDBY live overlay while charmed; 0 = uncharmed
 	CreatedBySpell         uint32
 	Level                  uint32
 	Health                 uint32
@@ -530,6 +532,10 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		if motion := s.findCreatureMotion(state.Map, state.InstanceID, creatureWorldGUID(spawn.GUID, spawn.Entry)); motion != nil {
 			spawn.Health, spawn.UnitFlags, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.UnitFlags, motion.DynamicFlags, motion.Faction
 			spawn.CreatedByGUID = motion.CreatedByGUID
+			spawn.OwnerGUID = motionOwnerGUID(motion)
+			if motion.Charmed {
+				spawn.CharmerGUID = motion.CharmerGUID
+			}
 			spawn.PowerType, spawn.UnitClass = motion.PowerType, motion.UnitClass
 			spawn.Powers, spawn.MaxPowers = motion.Powers, motion.MaxPowers
 			spawn.powerKnown = true
@@ -540,6 +546,10 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		spawn.X, spawn.Y, spawn.Z, spawn.Orientation = motion.X, motion.Y, motion.Z, motion.Orientation
 		spawn.Health, spawn.UnitFlags, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.UnitFlags, motion.DynamicFlags, motion.Faction
 		spawn.CreatedByGUID = motion.CreatedByGUID
+		spawn.OwnerGUID = motionOwnerGUID(motion)
+		if motion.Charmed {
+			spawn.CharmerGUID = motion.CharmerGUID
+		}
 		// Live power carriage: a SetPowerType/UpdateDisplayPower type
 		// (vehicle, pet, script) must survive visibility re-entry;
 		// the static spawn row only knows mana.
@@ -743,6 +753,10 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	values[unitFieldDynamicFlags] = spawn.DynamicFlags
 	values[unitFieldCreatedBy] = uint32(spawn.CreatedByGUID)
 	values[unitFieldCreatedBy+1] = uint32(spawn.CreatedByGUID >> 32)
+	values[unitFieldSummonedBy] = uint32(spawn.OwnerGUID)
+	values[unitFieldSummonedBy+1] = uint32(spawn.OwnerGUID >> 32)
+	values[unitFieldCharmedBy] = uint32(spawn.CharmerGUID)
+	values[unitFieldCharmedBy+1] = uint32(spawn.CharmerGUID >> 32)
 	values[unitFieldCreatedBySpell] = spawn.CreatedBySpell
 	values[unitModCastSpeed] = math.Float32bits(1)
 	if spawn.Health == 0 {
@@ -847,6 +861,13 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 			values[unitFieldHealth+1] = spawn.Mana
 			values[unitFieldMaxPower1] = spawn.Mana
 		}
+	}
+	// UNIT_FIELD_AURASTATE is per-viewer (Unit::BuildValuesUpdate,
+	// Unit.cpp:13855-13858): per-caster bits only reach their caster.
+	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
+		values[unitFieldAuraState] = observer.server.creatureBuildAuraStateUpdateForTarget(
+			creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID},
+			spawn.Health, values[unitFieldMaxHealth], observer.player.GUID)
 	}
 	if spawn.Scale > 0 {
 		values[objectFieldScale] = math.Float32bits(spawn.Scale)
@@ -1760,6 +1781,10 @@ func (s *Server) creatureHoverHeightFold(motion *creatureMotion, enable bool, ma
 }
 
 func (s *Server) broadcastCreatureValuesUpdateInInstance(mapID, instanceID uint32, guid uint64, fields map[int]uint32) {
+	if _, ok := fields[unitFieldAuraState]; ok {
+		s.fanOutCreatureAuraStateUpdate(mapID, instanceID, guid, fields)
+		return
+	}
 	if stored, ok := fields[unitFieldDynamicFlags]; ok {
 		s.fanOutCreatureDynamicFlagsUpdate(mapID, instanceID, guid, fields, stored)
 		return
@@ -1889,6 +1914,60 @@ func (s *Server) fanOutCreatureUnitFlagsUpdate(mapID, instanceID uint32, guid ui
 			packet = nil
 		}
 		variants[flags] = packet
+		return packet
+	}, mapID, instanceID, guid, gated, cx, cy, cz, phase)
+}
+
+// fanOutCreatureAuraStateUpdate mirrors the UNIT_FIELD_AURASTATE arm of
+// Unit::BuildValuesUpdate (Unit.cpp:13855-13858): the field is rebuilt
+// per viewer via BuildAuraStateUpdateForTarget (Unit.cpp:5935), so
+// per-caster bits only reach the player who cast the granting aura.
+// The dynamic-flags and unit-flags per-viewer arms ride along when the
+// same update carries them.
+func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid uint64, fields map[int]uint32) {
+	var cx, cy, cz float32
+	var phase uint32
+	gated := false
+	health, maxHealth := uint32(0), uint32(0)
+	if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+		gated, cx, cy, cz, phase = true, motion.X, motion.Y, motion.Z, motion.PhaseMask
+		health, maxHealth = motion.Health, motion.MaxHealth
+	}
+	key := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}
+	type variantKey struct{ auraState, dynamic, unit uint32 }
+	variants := make(map[variantKey]*protocol.Packet, 4)
+	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, viewerGroupID uint64, pendingBind bool) *protocol.Packet {
+		auraState := s.creatureBuildAuraStateUpdateForTarget(key, health, maxHealth, viewerGUID)
+		variantFields := make(map[int]uint32, len(fields))
+		for index, value := range fields {
+			variantFields[index] = value
+		}
+		variantFields[unitFieldAuraState] = auraState
+		if stored, ok := fields[unitFieldDynamicFlags]; ok {
+			flags := stored
+			if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil && (motion.TapPlayerGUID != 0 || motion.TapGroupID != 0) {
+				flags = flags&^(unitDynFlagTapped|unitDynFlagTappedByPlayer) | unitDynFlagTapped
+				if motion.TapPlayerGUID == viewerGUID || motion.TapGroupID != 0 && motion.TapGroupID == viewerGroupID {
+					flags |= unitDynFlagTappedByPlayer
+				}
+			}
+			if flags&unitDynFlagLootable != 0 && !s.creatureLootSparkleVisible(mapID, instanceID, guid, viewerGUID, viewerGroupID, pendingBind) {
+				flags &^= unitDynFlagLootable
+			}
+			variantFields[unitFieldDynamicFlags] = flags
+		}
+		if stored, ok := fields[unitFieldFlags]; ok {
+			variantFields[unitFieldFlags] = s.unitFlagsForViewer(viewerGUID, stored)
+		}
+		cacheKey := variantKey{auraState, variantFields[unitFieldDynamicFlags], variantFields[unitFieldFlags]}
+		if packet, ok := variants[cacheKey]; ok {
+			return packet
+		}
+		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
+		if err != nil {
+			packet = nil
+		}
+		variants[cacheKey] = packet
 		return packet
 	}, mapID, instanceID, guid, gated, cx, cy, cz, phase)
 }

@@ -693,12 +693,12 @@ func (s *session) debugUnitTarget(ctx context.Context) (*creatureMotion, *sessio
 // lone bool token reset all states — ".debug setaurastate 1" and
 // ".debug setaurastate true" both take the omit-state branch — while a
 // lone state token fails on the missing apply with a message, and any
-// other bad token messages too. The reset leg clears the debug override
-// mask; health-derived bits re-derive on the next read (Unit::Update,
-// Unit.cpp:467-469) and aura-derived bits still come from the live auras,
-// matching the C++ steady state. The ModifyAuraState passive-spell cast
-// leg (Unit.cpp:5888-5905) and the remove leg's aura purge
-// (Unit.cpp:5925-5933) have no Go model and stay out.
+// other bad token messages too. Both legs run the ModifyAuraState
+// twins (aura_state.go): the reset leg is ModifyAuraState(s, false)
+// for every state (cs_debug.cpp:1105-1108), so present bits purge
+// their self-cast auras; health-derived bits re-derive on the next
+// tick (Unit::Update, Unit.cpp:467-469) and aura-derived bits still
+// come from the live auras, matching the C++ steady state.
 func (s *session) handleDebugSetAuraState(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandDebug) {
 		return false
@@ -715,12 +715,12 @@ func (s *session) handleDebugSetAuraState(ctx context.Context, args []string) bo
 				s.sendSysMessage("Select a character or creature.")
 				return false
 			}
-			if motion != nil {
-				s.server.motionMu.Lock()
-				motion.DebugAuraStateMask = 0
-				s.server.motionMu.Unlock()
-			} else {
-				target.debugAuraStateMask = 0
+			for flag := uint32(1); flag <= auraStateHealthAbove75Pct; flag++ {
+				if motion != nil {
+					s.server.modifyCreatureAuraState(ctx, motion, flag, false)
+				} else {
+					target.modifyAuraState(ctx, flag, false)
+				}
 			}
 			return true
 		}
@@ -741,21 +741,10 @@ func (s *session) handleDebugSetAuraState(ctx context.Context, args []string) bo
 		s.sendSysMessage("Select a character or creature.")
 		return false
 	}
-	bit := uint32(1) << (state - 1)
 	if motion != nil {
-		s.server.motionMu.Lock()
-		if apply {
-			motion.DebugAuraStateMask |= bit
-		} else {
-			motion.DebugAuraStateMask &^= bit
-		}
-		s.server.motionMu.Unlock()
+		s.server.modifyCreatureAuraState(ctx, motion, state, apply)
 	} else {
-		if apply {
-			target.debugAuraStateMask |= bit
-		} else {
-			target.debugAuraStateMask &^= bit
-		}
+		target.modifyAuraState(ctx, state, apply)
 	}
 	return true
 }

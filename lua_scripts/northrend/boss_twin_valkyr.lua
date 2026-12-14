@@ -100,9 +100,9 @@
 -- SetReactState(REACT_AGGRESSIVE) + DoCloseDoorOrButton(
 -- DATA_MAIN_GATE) (no MovementInform / immune / react / door
 -- bridges — fjola only, "avoid call twice"); Reset:
--- SetReactState(REACT_PASSIVE) + ModifyAuraState(AURA_STATE_UNKNOWN22/
--- UNKNOWN19, true) + summons.DespawnAll (no aura-state / despawn
--- bridges; react-state IS bridged — lua_creature_events.go — but both
+-- SetReactState(REACT_PASSIVE) + summons.DespawnAll (no despawn
+-- bridge; ModifyAuraState IS bridged and ported in reset below;
+-- react-state IS bridged — lua_creature_events.go — but both
 -- ReactState arms (:191 Reset-PASSIVE / :216 MovementInform-AGGRESSIVE)
 -- ride the unbridged intro/MovementInform machine, so the PASSIVE arm
 -- alone would strand the twins passive) +
@@ -604,8 +604,14 @@ local function reset(event, creature)
     -- creature:SetEquipmentSlots is bridged on the event surface.
     if creature:GetEntry() == ENTRY_FJOLA then
         creature:SetEquipmentSlots(EQUIP_MAIN_FJOLA, EQUIP_UNEQUIP, EQUIP_NO_CHANGE)
+        -- boss_twin_baseAI::Reset :191 ModifyAuraState(AuraState, true);
+        -- fjola's AuraState is AURA_STATE_UNKNOWN22 (:394). The
+        -- REACT_PASSIVE arm still rides the unbridged intro machine.
+        creature:ModifyAuraState(22, true)
     else
         creature:SetEquipmentSlots(EQUIP_MAIN_EYDIS, EQUIP_UNEQUIP, EQUIP_NO_CHANGE)
+        -- eydis's AuraState is AURA_STATE_UNKNOWN19 (:501).
+        creature:ModifyAuraState(19, true)
     end
 end
 

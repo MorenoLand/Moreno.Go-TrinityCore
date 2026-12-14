@@ -579,14 +579,13 @@ local function putricideJustSummoned(event, creature, summon)
             summon:CastSpell(summon, SPELL_GROW, true)
         end
     elseif entry == NPC_GAS_CLOUD then
-        -- C++ :320-323: summon->ModifyAuraState(AURA_STATE_UNKNOWN22, true)
-        -- has no Lua bridge (no ModifyAuraState on the creature event
-        -- surface; engine/world/aura_state.go keeps the mask computed with
-        -- no manual override — the twin_valkyr Reset STAY-OUT precedent), so
-        -- only the REACT_PASSIVE arm ports.
+        -- C++ :320-323: ModifyAuraState(AURA_STATE_UNKNOWN22, true) +
+        -- SetReactState(REACT_PASSIVE).
+        summon:ModifyAuraState(22, true) -- AURA_STATE_UNKNOWN22
         summon:SetReactState(0) -- REACT_PASSIVE
     elseif entry == NPC_VOLATILE_OOZE then
         -- C++ :325-328: same shape as gas cloud (AURA_STATE_UNKNOWN19).
+        summon:ModifyAuraState(19, true) -- AURA_STATE_UNKNOWN19
         summon:SetReactState(0) -- REACT_PASSIVE
     elseif entry == NPC_CHOKING_GAS_BOMB then
         -- C++ :331-333 triggered self-casts; the return skips the tail.

@@ -1062,10 +1062,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	}
 	methods["SetPetGUID"] = setPetGUID
 	methods["SetMinionGUID"] = setPetGUID
-	// SetOwnerGUID is Unit::SetOwnerGUID (Unit.cpp:5971): the
-	// UNIT_FIELD_SUMMONEDBY write, with C++'s equal-value early
-	// return. DELTA: C++'s owner-player values-update notify has
-	// no Go twin.
+	// SetOwnerGUID is Unit::SetOwnerGUID (Unit.cpp:5971) via
+	// setCreatureOwnerGUID: equal-value early return, the
+	// UNIT_FIELD_SUMMONEDBY broadcast, and the UF_FLAG_OWNER notify
+	// to a new owner player with the creature at client.
 	methods["SetOwnerGUID"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("argument 1 is required")
@@ -1074,11 +1074,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, fmt.Errorf("argument 1 must be uint64")
 		}
-		s.motionMu.Lock()
-		if motion.OwnerGUID != guid {
-			motion.OwnerGUID = guid
-		}
-		s.motionMu.Unlock()
+		s.setCreatureOwnerGUID(motion, guid)
 		return nil, nil
 	}
 	// GetOwner returns the owning player object for a pet/guardian motion
@@ -1089,7 +1085,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// use it as the owner.
 	methods["GetOwner"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
-		ownerGUID := motion.OwnerGUID
+		ownerGUID := motionOwnerGUID(motion)
 		s.motionMu.Unlock()
 		if ownerGUID == 0 {
 			return []any{nil}, nil
@@ -1124,7 +1120,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	methods["GetOwnerGUID"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
 		defer s.motionMu.Unlock()
-		return []any{motion.OwnerGUID}, nil
+		return []any{motionOwnerGUID(motion)}, nil
 	}
 	methods["IsInCombat"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
@@ -4486,6 +4482,25 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.removeCreatureAttackers(mapID, instanceID, guid)
 		return nil, nil
 	}
+	// ModifyAuraState is Unit::ModifyAuraState (Unit.cpp:5880-5933):
+	// the manual aura-state bit plus the pet passive-cast apply leg
+	// and the self-cast aura purge remove leg (modifyCreatureAuraState).
+	methods["ModifyAuraState"] = func(ctx context.Context, args []any) ([]any, error) {
+		state, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		apply := true
+		if len(args) > 1 {
+			b, ok := args[1].(bool)
+			if !ok {
+				return nil, fmt.Errorf("ModifyAuraState requires a boolean apply argument")
+			}
+			apply = b
+		}
+		s.modifyCreatureAuraState(ctx, motion, state, apply)
+		return nil, nil
+	}
 	// StopMoving is Unit::StopMoving (Unit.cpp:10499-10511): the moving
 	// state is cleared and the stop is broadcast (MoveSplineInit::Stop's
 	// MonsterMoveStop), so clients halt the creature at its current
@@ -7578,9 +7593,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		var guid uint64
 		var x, y, z float32
 		var phase uint32
+		var wasInCombat bool
 		if apply {
 			victim = motion.TargetGUID
+			wasInCombat = motion.InCombat
 			motion.TargetGUID = 0
+			motion.MeleeAttackSuppressed = false
 			motion.AlreadyCallAssistance = false
 			motion.AssistAt = time.Time{}
 			motion.AssistVictim = 0
@@ -7600,12 +7618,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, mapID, instanceID, x, y, z, phase)
 			}
 			s.clearCreatureVisualTarget(motion)
+			if wasInCombat {
+				s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagLeaveCombat)
+			}
 			s.removeCreatureAttackers(mapID, instanceID, guid)
 			s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
 			s.broadcastThreatClearInInstance(mapID, instanceID, x, y, z, guid, phase)
-			// UnitMethods.h:1901: CombatStopWithPets() — controlled motions
-			// drop their victims too (no motion halt: attack stop only).
-			s.stopControlledCreatureAttacks(mapID, instanceID, guid)
+			// UnitMethods.h:1900: CombatStopWithPets() — each controlled
+			// motion runs the full CombatStop(false) leg.
+			s.stopControlledCreatureAttacks(mapID, instanceID, guid, false)
 		}
 		return nil, nil
 	}

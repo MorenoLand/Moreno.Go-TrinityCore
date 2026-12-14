@@ -30,6 +30,7 @@ const (
 	unitFieldHealth                               = 24
 	unitFieldPower1                               = 25
 	unitFieldFlags2                               = 60
+	unitFieldAuraState                            = 61 // UNIT_FIELD_AURASTATE = OBJECT_END + 0x37 (UpdateFields.h:119)
 	unitFieldHoverHeight                          = 146
 	unitFieldLevel                                = 54
 	unitFieldFaction                              = 55
@@ -4590,6 +4591,15 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	values[unitFieldBytes0] = uint32(race) | uint32(class)<<8 | uint32(state.Gender)<<16 | uint32(powerType)<<24
 	values[unitFieldFlags2] = unitFlag2RegeneratePower | state.UnitFlags2
+	// UNIT_FIELD_AURASTATE is per-viewer (Unit::BuildValuesUpdate,
+	// Unit.cpp:13855-13858): per-caster bits only reach their caster.
+	if runtime != nil {
+		viewerGUID := state.GUID
+		if recipient != nil {
+			viewerGUID = recipient.GUID
+		}
+		values[unitFieldAuraState] = runtime.buildAuraStateUpdateForTarget(viewerGUID)
+	}
 	values[unitFieldHoverHeight] = math.Float32bits(1)
 	values[unitFieldBytes1] = uint32(state.StandState) | uint32(state.StandFlags)<<16
 	// AuraEffect::HandleAuraModFaction (SpellAuraEffects.cpp): an active 243
@@ -5601,7 +5611,19 @@ func (s *Server) broadcastPlayerValuesUpdateFromSession(source *session, fields 
 		if math.Hypot(float64(rx-state.X), float64(ry-state.Y)) > distance {
 			continue
 		}
-		packet, err := s.buildPlayerValuesUpdateForRecipient(state.GUID, fields, false, target.partyMember, &state, &target.recipient)
+		viewerFields := fields
+		if _, hasAuraState := fields[unitFieldAuraState]; hasAuraState {
+			// UNIT_FIELD_AURASTATE is rebuilt per viewer
+			// (Unit::BuildAuraStateUpdateForTarget, Unit.cpp:5935): the
+			// shared map carries the self view, other viewers only get
+			// the per-caster bits for auras they cast.
+			viewerFields = make(map[int]uint32, len(fields))
+			for index, value := range fields {
+				viewerFields[index] = value
+			}
+			viewerFields[unitFieldAuraState] = source.buildAuraStateUpdateForTarget(target.guid)
+		}
+		packet, err := s.buildPlayerValuesUpdateForRecipient(state.GUID, viewerFields, false, target.partyMember, &state, &target.recipient)
 		if err == nil && packet != nil {
 			_ = target.sess.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}

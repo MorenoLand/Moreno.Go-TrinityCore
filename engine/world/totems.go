@@ -950,6 +950,7 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			Health:         totemHealth,
 			MaxHealth:      totemHealth,
 			CreatedBySpell: def.SpellID,
+			OwnerGUID:      s.playerGUID,
 			PhaseMask:      s.currentPlayerPhaseMask(),
 		}
 		stats := s.server.loadCreatureStats(ctx, def.Entry)
@@ -1156,6 +1157,7 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		Health:         totemHealth,
 		MaxHealth:      totemHealth,
 		CreatedBySpell: spell.ID,
+		OwnerGUID:      s.playerGUID,
 		PhaseMask:      s.currentPlayerPhaseMask(),
 	}
 	stats := s.server.loadCreatureStats(ctx, entry)

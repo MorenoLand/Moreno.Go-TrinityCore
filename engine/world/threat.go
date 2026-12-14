@@ -3370,9 +3370,12 @@ func (s *Server) endImmuneCombat(mapID, instanceID uint32, motion *creatureMotio
 // victim from every creature/pet threat table on the map/instance
 // (ThreatManager::RemoveMeFromThreatLists, ThreatManager.cpp:690-697, via
 // CombatManager::EndAllPvECombat, CombatManager.cpp:344-350) and stop the player's
-// own attack (AttackStop + SMSG_ATTACK_STOP). The ClearAllThreat leg is vacuous —
-// Go players carry no ThreatMgr — and RemoveAllAttackers needs no bridge
-// (attackers hold no separate attacker list in Go); the PvP suppression leg has
+// own attack (AttackStop + SMSG_ATTACK_STOP), and stop every attacker of the
+// player (RemoveAllAttackers, Unit.cpp:5815 via removeCreatureAttackers —
+// creature attackers drop their victim with SMSG_ATTACK_STOP, assistance
+// latch reset and visual-target clear; player attackers drop attackTarget
+// and their queued melee spell). The ClearAllThreat leg is vacuous —
+// Go players carry no ThreatMgr; the PvP suppression leg has
 // no Go model outside sanctuary handling. No Go teleportTo caller maps to a
 // TELE_TO_NOT_LEAVE_COMBAT (Player.h:666) site — blink/GO/transport/boss-mechanic
 // teleports have no Go analog routing through teleportTo — so the stop is
@@ -3390,8 +3393,14 @@ func (s *session) stopPlayerCombat(ctx context.Context) {
 	if s.attackTarget != 0 {
 		victim := s.attackTarget
 		s.attackTarget = 0
+		s.meleeAttackSuppressed = false
 		_ = s.sendAttackStop(victim, false)
 	}
+	// Unit::CombatStop (Unit.cpp:5815): RemoveAllAttackers. The stopped
+	// creature attackers are stashed for the sanctuary/feign evade leg
+	// (evadeCreaturesTargeting), which runs right after this twin and
+	// can no longer find them by TargetGUID.
+	s.stoppedAttackers = s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, s.playerGUID)
 	// CombatManager::UpdateOwnerCombatState (CombatManager.cpp) exit leg:
 	// leaving combat clears UNIT_FLAG_IN_COMBAT and runs Unit::AtExitCombat
 	// (Unit.cpp:8964) — the LEAVE_COMBAT aura strip now lives in
@@ -3409,18 +3418,31 @@ func (s *session) stopPlayerCombat(ctx context.Context) {
 	s.cancelNextSwingSpell()
 }
 
-// evadeCreaturesTargeting mirrors the RemoveAllAttackers half of
-// Unit::CombatStop (Unit.cpp:5815): every creature in the map/instance
-// actively targeting the given unit drops combat through the evade path
-// (attack-stop + threat-clear broadcasts, state reset).
+// evadeCreaturesTargeting is the evade half of the sanctuary/feign
+// CombatStop twins: every creature in the map/instance that was targeting
+// the given unit drops combat through the evade path (attack-stop +
+// threat-clear broadcasts, state reset). All callers run stopPlayerCombat
+// first, whose RemoveAllAttackers leg already cleared TargetGUID, so the
+// stopped-attacker stash it leaves on the target session names the set;
+// creatures still targeting the unit (engaged after the stop) join it.
 func (s *Server) evadeCreaturesTargeting(ctx context.Context, mapID, instanceID uint32, targetGUID uint64) {
 	if s == nil || targetGUID == 0 {
 		return
 	}
+	stopped := make(map[uint64]struct{})
+	if sess := s.findSessionByGUID(targetGUID); sess != nil {
+		for _, guid := range sess.stoppedAttackers {
+			stopped[guid] = struct{}{}
+		}
+		sess.stoppedAttackers = nil
+	}
 	var guids []uint64
 	s.motionMu.Lock()
 	for guid, motion := range s.motionMapLocked(mapID, instanceID) {
-		if motion == nil || !motion.InCombat || motion.TargetGUID != targetGUID {
+		if motion == nil || !motion.InCombat {
+			continue
+		}
+		if _, wasAttacker := stopped[guid]; !wasAttacker && motion.TargetGUID != targetGUID {
 			continue
 		}
 		guids = append(guids, guid)
@@ -3430,7 +3452,7 @@ func (s *Server) evadeCreaturesTargeting(ctx context.Context, mapID, instanceID 
 	for _, guid := range guids {
 		s.motionMu.Lock()
 		motion := s.findCreatureMotionLocked(mapID, instanceID, guid)
-		if motion == nil || !motion.InCombat || motion.TargetGUID != targetGUID {
+		if motion == nil || !motion.InCombat {
 			s.motionMu.Unlock()
 			continue
 		}
@@ -3454,9 +3476,9 @@ func (s *Server) evadeCreaturesTargeting(ctx context.Context, mapID, instanceID 
 // are the CombatStop caller's job, not this helper's, so
 // RemoveAllAttackers stays usable on its own (freya's own JustDied calls
 // it without CombatStop).
-func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) {
+func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) []uint64 {
 	if s == nil || guid == 0 {
-		return
+		return nil
 	}
 	// Unit::SendMeleeAttackStop (Unit.cpp:2402-2410): the NowDead flag is
 	// set by the caller that knows the victim died (the Unit ctor arm sets
@@ -3478,6 +3500,7 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 		attackers = append(attackers, mGUID)
 	}
 	s.motionMu.Unlock()
+	var stopped []uint64
 	for _, attackerGUID := range attackers {
 		s.motionMu.Lock()
 		m := s.findCreatureMotionLocked(mapID, instanceID, attackerGUID)
@@ -3485,6 +3508,7 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 			s.motionMu.Unlock()
 			continue
 		}
+		stopped = append(stopped, attackerGUID)
 		m.TargetGUID = 0
 		m.MeleeAttackSuppressed = false
 		m.AlreadyCallAssistance = false
@@ -3514,6 +3538,7 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 		// AttackStop interrupts CURRENT_MELEE_SPELL (Unit.cpp:5778).
 		sess.cancelNextSwingSpell()
 	}
+	return stopped
 }
 
 // zeroThreatOnAllLists mirrors the dungeon/non-player arm of

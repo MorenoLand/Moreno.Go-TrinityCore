@@ -1404,7 +1404,7 @@ func (s *Server) creatureSpellTargetHasAuraState(m *creatureMotion, spell wotlk.
 	if targetSess := s.findSessionByGUID(targetGUID); targetSess != nil && targetSess.player != nil {
 		if perCaster {
 			for _, aura := range targetSess.loadedAuras() {
-				if aura == nil || aura.CasterGUID != m.GUID {
+				if aura == nil || aura.Stopped || aura.CasterGUID != m.GUID {
 					continue
 				}
 				if spellAuraStateOf(s, aura.SpellID) == state {
@@ -1421,6 +1421,9 @@ func (s *Server) creatureSpellTargetHasAuraState(m *creatureMotion, spell wotlk.
 	}
 	key := creatureAuraKey{Map: m.Map, InstanceID: m.InstanceID, GUID: targetGUID}
 	mask := auraStateHealthMask(target.Health, target.MaxHealth)
+	if !perCaster {
+		mask |= target.DebugAuraStateMask &^ auraStateHealthBits
+	}
 	s.auraMu.Lock()
 	for spellID := range s.creatureAuras[key] {
 		if spellAuraStateOf(s, spellID) == state && !perCaster {
@@ -1428,6 +1431,9 @@ func (s *Server) creatureSpellTargetHasAuraState(m *creatureMotion, spell wotlk.
 		}
 	}
 	for spellID, aura := range s.activeCreatureAuras[key] {
+		if aura != nil && aura.Stopped {
+			continue
+		}
 		if spellAuraStateOf(s, spellID) != state {
 			continue
 		}
@@ -15301,7 +15307,7 @@ func (s *Server) creatureCasterHasAuraState(m *creatureMotion, spell wotlk.Spell
 		s.auraMu.Lock()
 		defer s.auraMu.Unlock()
 		for _, aura := range s.activeCreatureAuras[key] {
-			if aura == nil || aura.CasterGUID != m.GUID {
+			if aura == nil || aura.Stopped || aura.CasterGUID != m.GUID {
 				continue
 			}
 			if spellAuraStateOf(s, aura.SpellID) == state {
@@ -15321,7 +15327,7 @@ func (s *Server) creatureCasterAuraStateMask(m *creatureMotion) uint32 {
 	if s == nil || m == nil {
 		return 0
 	}
-	mask := auraStateHealthMask(m.Health, m.MaxHealth)
+	mask := auraStateHealthMask(m.Health, m.MaxHealth) | (m.DebugAuraStateMask &^ auraStateHealthBits)
 	key := creatureAuraKeyForMotion(m)
 	s.auraMu.Lock()
 	defer s.auraMu.Unlock()
@@ -15685,7 +15691,7 @@ func (s *Server) checkCreatureSpellFamilyBlocked(m *creatureMotion, spell wotlk.
 // effect records, so only the full active-creature-aura records participate
 // (noted gap — Lua-applied auras never grant 262).
 func (s *Server) creatureCasterIgnoresAuraState(m *creatureMotion, spell wotlk.Spell) bool {
-	if s == nil || s.Data == nil || m == nil {
+	if spell.ID == 0 || s == nil || s.Data == nil || m == nil {
 		return false
 	}
 	key := creatureAuraKeyForMotion(m)

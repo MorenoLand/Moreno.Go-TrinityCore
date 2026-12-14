@@ -932,6 +932,15 @@ type session struct {
 	// REACTIVE_TIMER_START (4000ms). Indexed by the reactive* constants.
 	reactiveUntil      [4]time.Time
 	debugAuraStateMask uint32 // .debug setaurastate override bits (Unit::ModifyAuraState twin): ORed into unitAuraStateMask except the health-derived bits, which Unit::Update re-derives every tick; reset by the no-state leg
+	// prevAuraStateMask is the unitAuraStateMask at the last
+	// updateAuraStateTransitions tick; bit transitions fire the
+	// ModifyAuraState passive-cast / aura-purge legs (Unit.cpp:5880).
+	prevAuraStateMask  uint32
+	auraStatePrevKnown bool
+	// stoppedAttackers stashes the creature attackers stopped by
+	// the last stopPlayerCombat RemoveAllAttackers leg for the
+	// sanctuary/feign evade leg that immediately follows it.
+	stoppedAttackers   []uint64
 	lastPotionId       uint32 // Player::m_lastPotionId (Player.h:2337) — last potion/cooldown-on-event item used in combat; blocks the next potion cast
 	guildInvitedID     uint32
 	guildInviterGUID   uint64
@@ -1913,6 +1922,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updatePetRuntime(ctx, now, diff)
 			s.updateDynamicSpellAuras(ctx, now)
 			s.updatePlayerCombat(ctx)
+			s.updateAuraStateTransitions(ctx)
 			s.updatePlayerScriptMovement(now)
 			s.updateContestedPvP(now, diff)
 			s.updatePvPFlags(now)

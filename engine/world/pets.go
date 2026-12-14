@@ -1319,7 +1319,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 		// broadcast it too. Non-critter pets hardcode it (pet_cooldowns.go)
 		// and charmed creatures get it (creaturemotion.go) — only the
 		// critter branch missed the OR.
-		updateBlock = buildCreatureUpdate(ctx, creatureSpawn{GUID: uint32(petGUID), RawGUID: petGUID, Entry: entry, Map: s.player.Map, X: petX, Y: petY, Z: petZ, Orientation: petO, Model: modelID, Faction: faction, NPCFlags: uint32(npcFlags), UnitFlags: stats.UnitFlags | unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, DynamicFlags: uint32(dynamicFlags), CreatedBySpell: uint32(createdBySpell), Level: stats.Level, Health: stats.Health, MaxHealth: stats.MaxHealth, Scale: float32(scale), HoverHeight: float32(hoverHeight), BoundingRadius: petBoundingRadius, CombatReach: petCombatReach, WalkSpeed: float32(walkSpeed), RunSpeed: float32(runSpeed), AttackTime: stats.AttackTime, RangedAttack: uint32(rangeAttack)}, s)
+		updateBlock = buildCreatureUpdate(ctx, creatureSpawn{GUID: uint32(petGUID), RawGUID: petGUID, Entry: entry, Map: s.player.Map, X: petX, Y: petY, Z: petZ, Orientation: petO, Model: modelID, Faction: faction, NPCFlags: uint32(npcFlags), UnitFlags: stats.UnitFlags | unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, DynamicFlags: uint32(dynamicFlags), CreatedBySpell: uint32(createdBySpell), OwnerGUID: s.playerGUID, Level: stats.Level, Health: stats.Health, MaxHealth: stats.MaxHealth, Scale: float32(scale), HoverHeight: float32(hoverHeight), BoundingRadius: petBoundingRadius, CombatReach: petCombatReach, WalkSpeed: float32(walkSpeed), RunSpeed: float32(runSpeed), AttackTime: stats.AttackTime, RangedAttack: uint32(rangeAttack)}, s)
 	} else {
 		attributes := s.getPetAttributes(ctx, entry, level, uint8(petType))
 		// The UNIT_FIELD_STAT0+index broadcast carries the aura-fed stats
@@ -1667,7 +1667,10 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 // every other pet passive were spellbook entries only. The cast runs at
 // the end of spawnPet, after loadPetAuras, so a restored pet_aura row
 // wins over a fresh cast (creatureHasAura guard). A missing Spell.dbc
-// record skips silently; non-passive rows are untouched.
+// record skips silently; non-passive rows are untouched. A passive
+// with a CasterAuraState casts only while that state holds
+// (Pet.cpp:1466); the ModifyAuraState apply leg casts it when the
+// state arrives (castPetAuraStatePassives).
 func (s *session) castPetPassiveSpells(ctx context.Context, petID uint32, petGUID uint64) {
 	if s == nil || s.server == nil || s.player == nil || petID == 0 || petGUID == 0 || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.Data == nil {
 		return
@@ -1691,6 +1694,12 @@ func (s *session) castPetPassiveSpells(ctx context.Context, petID uint32, petGUI
 		spell, found, err := s.server.Data.Spell(spellID)
 		if err != nil || !found || spell.Attributes&spellAttributePassive == 0 {
 			continue
+		}
+		if spell.CasterAuraState != 0 {
+			bit, ok := auraStateBit(spell.CasterAuraState)
+			if !ok || s.server.creatureCasterAuraStateMask(motion)&bit == 0 {
+				continue
+			}
 		}
 		if s.server.creatureHasAura(motion, spellID) {
 			continue

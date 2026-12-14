@@ -428,13 +428,17 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["IsServiceProvider"] = luaNoArgs(func() any { return false })
 	methods["IsPvPFlagged"] = luaNoArgs(func() any { return state.PVPFlags&pvpFlagPvP != 0 })
 	// IsAttackingPlayer is Unit::isAttackingPlayer (Unit.cpp:5849-5865):
-	// the UNIT_STATE_ATTACK_PLAYER read, which Go models as the
-	// contested-PvP flag (threat.go SetContestedPvP twin). The pure
-	// query form reads the flag without running the expiry side effect;
-	// the world tick's updateContestedPvP owns expiry, like C++'s
-	// UpdateContestedPvP. The creature-surface twin lives in
-	// lua_worldobject_range.go.
-	methods["IsAttackingPlayer"] = luaNoArgs(func() any { return s.contestedPvPActiveQuery(time.Now()) })
+	// the player's own UNIT_STATE_ATTACK_PLAYER (the contested-PvP flag,
+	// threat.go SetContestedPvP twin, read without the expiry side
+	// effect — the world tick's updateContestedPvP owns expiry, like
+	// C++'s UpdateContestedPvP) or any controlled/summon-slot unit's,
+	// via the shared downward walk in lua_worldobject_range.go.
+	methods["IsAttackingPlayer"] = luaNoArgs(func() any {
+		if s.server == nil {
+			return s.contestedPvPActiveQuery(time.Now())
+		}
+		return s.server.creatureIsAttackingPlayer(state.Map, state.InstanceID, state.GUID)
+	})
 	// SendChatMessageToPlayer is UnitMethods::SendChatMessageToPlayer
 	// (UnitMethods.h:2095-2113), shared with the creature surfaces in
 	// lua_worldobject_range.go; the sender chat tag is the player's
@@ -674,24 +678,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		if apply {
 			state.PVPFlags |= pvpFlagSanctuary
-			if s.attackTarget != 0 {
-				victim := s.attackTarget
-				s.attackTarget = 0
-				_ = s.sendAttackStop(victim, false)
-			}
-			// Unit::CombatStop (Unit.cpp:5814): RemoveAllAttackers.
-			if s.server != nil {
-				s.server.removeCreatureAttackers(state.Map, state.InstanceID, state.GUID)
-			}
-			markPlayerOutOfCombat(ctx, s)
-			// UnitMethods.h:1901: CombatStopWithPets() (includingCast=false
-			// default) — the pet drops its victim too, via the stopOwnPetAttacks
-			// twin (no motion halt: it only clears TargetGUID/InCombat/threat),
-			// and charmed/minion motions combat-stop the same way.
-			s.stopOwnPetAttacks()
-			if s.server != nil {
-				s.server.stopControlledCreatureAttacks(state.Map, state.InstanceID, state.GUID)
-			}
+			// UnitMethods.h:1899-1900: CombatStop() then
+			// CombatStopWithPets(), both includingCast=false. The second
+			// call's self leg is mostly spent (no victim, no attackers,
+			// out of combat); its observable remainder is the second
+			// SMSG_CANCEL_COMBAT and the per-minion CombatStop leg, so
+			// the twin is one combatStopWithPets plus the extra cancel.
+			s.combatStopWithPets(ctx, false)
+			s.sendAttackSwingCancelAttack()
 		} else {
 			state.PVPFlags &^= pvpFlagSanctuary
 		}
@@ -831,9 +825,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// SetGameMaster is Player::SetGameMaster (Player.cpp:2439-2498)
 	// via the .gm command twin (commands.go): the GM_ON bit plus the
 	// PLAYER_FLAGS GM bit, the visibility-detect flip, persist, and
-	// the client/visibility refresh. The faction, phase-anywhere,
-	// FFA-byte, pet-faction, and combat-stop legs are the documented
-	// gm-on gap shared with the command twin.
+	// the client/visibility refresh, plus the ResetContestedPvP and
+	// CombatStopWithPets legs. The faction, phase-anywhere, FFA-byte
+	// and pet-faction legs are the documented gm-on gap shared with
+	// the command twin.
 	methods["SetGameMaster"] = func(ctx context.Context, args []any) ([]any, error) {
 		on, err := extraBool("SetGameMaster", args)
 		if err != nil {
@@ -842,6 +837,10 @@ func (s *session) luaPlayer() *scripting.Object {
 		if on {
 			state.ExtraFlags |= playerExtraGMOn
 			state.PlayerFlags |= playerFlagGM
+			// Player::SetGameMaster(true) (Player.cpp:2452-2454):
+			// ResetContestedPvP, then CombatStopWithPets().
+			s.resetContestedPvP()
+			s.combatStopWithPets(ctx, false)
 			s.gmVisibilityDetect = s.security
 		} else {
 			state.ExtraFlags &^= playerExtraGMOn
@@ -891,6 +890,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			// non-forced mark, drained by the next updateActiveCreatures
 			// pass.
 			s.resetContestedPvP()
+			s.combatStopWithPets(ctx, false)
 			s.server.updateUnitVisibility(ctx, state.Map, state.InstanceID, s.playerGUID, state.X, state.Y, false)
 		}
 		s.updateWorldReadyGM()
@@ -2097,10 +2097,9 @@ func (s *session) luaPlayer() *scripting.Object {
 	// C++ default for a player never assigned an owner.
 	methods["GetOwnerGUID"] = luaNoArgs(func() any { return state.SummonedByGUID })
 	// SetOwnerGUID is Unit::SetOwnerGUID (UnitMethods.h:1449,
-	// Unit.cpp:5971): the UNIT_FIELD_SUMMONEDBY write, with
-	// C++'s equal-value early return; a changed value propagates
-	// via sendPlayerUpdate, the SetPetGUID precedent. DELTA:
-	// C++'s owner-player values-update notify has no Go twin.
+	// Unit.cpp:5971) via setPlayerOwnerGUID: equal-value early
+	// return, sendPlayerUpdate propagation, and the UF_FLAG_OWNER
+	// notify to a new owner player with this player at client.
 	methods["SetOwnerGUID"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("argument 1 is required")
@@ -2109,11 +2108,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, fmt.Errorf("argument 1 must be uint64")
 		}
-		if state.SummonedByGUID == guid {
-			return nil, nil
-		}
-		state.SummonedByGUID = guid
-		s.sendPlayerUpdate()
+		s.setPlayerOwnerGUID(guid)
 		return nil, nil
 	}
 	// SetPetGUID is Unit::SetPetGUID (UnitMethods.h:1806): the

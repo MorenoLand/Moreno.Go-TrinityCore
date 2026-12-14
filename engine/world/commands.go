@@ -55,6 +55,7 @@ func (s *session) sendPlayerUpdate() {
 		unitFieldLevel:                    uint32(s.player.Level),
 		unitFieldFaction:                  s.effectiveFactionTemplate(s.player.Race),
 		unitFieldFlags:                    s.player.UnitFlags,
+		unitFieldAuraState:                s.buildAuraStateUpdateForTarget(s.playerGUID),
 		unitFieldDynamicFlags:             s.player.DynamicFlags,
 		unitFieldBytes1:                   uint32(s.player.StandState) | uint32(s.player.StandFlags)<<16,
 		unitFieldPlayerFlags:              s.player.PlayerFlags,
@@ -980,10 +981,11 @@ func (s *session) handleCmdGM(ctx context.Context, args []string) bool {
 
 // handleCmdGMOn mirrors HandleGMOnCommand (cs_gm.cpp:208).
 // Fidelity gap: Player::SetGameMaster(true) also sets FACTION_FRIENDLY,
-// UNIT_FLAG2_ALLOW_CHEAT_SPELLS, clears the FFA PvP byte flag, stops combat
-// with pets, forces PHASEMASK_ANYWHERE and the serverside GM visibility —
-// none of those engine effects have Go bridges; the flag changes are the
-// portable core and are stored for real. The GM visibility detect is stored
+// UNIT_FLAG2_ALLOW_CHEAT_SPELLS, clears the FFA PvP byte flag, forces
+// PHASEMASK_ANYWHERE and the serverside GM visibility — those engine
+// effects have no Go bridges; the flag changes and the
+// CombatStopWithPets leg below are stored/run for real. The GM
+// visibility detect is stored
 // too: SetGameMaster(true) sets it to the account security, which is what
 // lets the session see serverside-hidden creatures (Object.cpp:2457).
 func (s *session) handleCmdGMOn(ctx context.Context) bool {
@@ -993,9 +995,11 @@ func (s *session) handleCmdGMOn(ctx context.Context) bool {
 	if s.player != nil {
 		s.player.ExtraFlags |= playerExtraGMOn
 		s.player.PlayerFlags |= playerFlagGM
-		// Player::SetGameMaster(true) (Player.cpp:2452) calls
-		// ResetContestedPvP() unconditionally on the GM-on arm.
+		// Player::SetGameMaster(true) (Player.cpp:2452-2454) calls
+		// ResetContestedPvP() then CombatStopWithPets() unconditionally
+		// on the GM-on arm.
 		s.resetContestedPvP()
+		s.combatStopWithPets(ctx, false)
 		s.gmVisibilityDetect = s.security
 		s.updateWorldReadyGM()
 		s.persistExtraFlags()
@@ -1186,9 +1190,11 @@ func (s *session) handleCmdGMVisible(ctx context.Context, args []string) bool {
 	s.player.ExtraFlags |= playerExtraGMOn
 	s.player.PlayerFlags |= playerFlagGM
 	// Player::SetGMVisible(false) calls SetGameMaster(true)
-	// (Player.cpp:2504-2523), which calls ResetContestedPvP()
-	// (Player.cpp:2452) unconditionally on the GM-on arm.
+	// (Player.cpp:2504-2523), which calls ResetContestedPvP() then
+	// CombatStopWithPets() (Player.cpp:2452-2454) unconditionally on
+	// the GM-on arm.
 	s.resetContestedPvP()
+	s.combatStopWithPets(ctx, false)
 	s.gmVisibilityDetect = s.security
 	s.updateWorldReadyGM()
 	s.persistExtraFlags()

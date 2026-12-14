@@ -3045,39 +3045,48 @@ func (s *session) handleAttackStop() bool {
 	return true
 }
 
-func (s *session) stopPvPCombatForSanctuary(ctx context.Context) {
-	if s == nil || s.player == nil || s.server == nil || s.duelPartner != 0 || s.attackTarget == 0 {
-		return
+// hasPvPCombat approximates CombatManager::HasPvPCombat
+// (CombatManager.cpp:182-190): a live PvP ref exists, where a ref is PvP
+// when both sides are player-controlled (CombatManager.cpp:220-230). Go
+// has no ref set, so the combatRefPartners approximation stands in: any
+// partner that is a player or a player-controlled motion counts.
+// Suppressed refs (SuppressPvPCombat) have no Go model.
+func (s *session) hasPvPCombat() bool {
+	if s == nil || s.server == nil || s.player == nil {
+		return false
 	}
-	opponent := s.server.findSessionByGUID(s.attackTarget)
-	if opponent == nil || opponent == s || !opponent.worldReady.Load() || opponent.player == nil {
-		return
-	}
-	victim := s.attackTarget
-	s.attackTarget = 0
-	_ = s.sendAttackStop(victim, false)
-	markPlayerOutOfCombat(ctx, s)
-	// Player::UpdateArea (Player.cpp:7182): entering sanctuary combat-stops
-	// WITH pets — the entering player's pet drops its victim too.
-	s.stopOwnPetAttacks()
-	s.sendPlayerUpdate()
-	if opponent.attackTarget == s.playerGUID {
-		opponent.attackTarget = 0
-		_ = opponent.sendAttackStop(s.playerGUID, false)
-		if opponent.player != nil {
-			markPlayerOutOfCombat(ctx, opponent)
-			opponent.sendPlayerUpdate()
+	for _, partner := range s.server.combatRefPartners(s.player.Map, s.player.InstanceID, s.playerGUID) {
+		if sess := s.server.findSessionByGUID(partner); sess != nil && sess.player != nil {
+			return true
+		}
+		if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, partner); motion != nil {
+			for _, controller := range []uint64{motion.CharmerGUID, motion.OwnerGUID} {
+				if controller != 0 {
+					if sess := s.server.findSessionByGUID(controller); sess != nil && sess.player != nil {
+						return true
+					}
+				}
+			}
 		}
 	}
-	// Unit::CombatStopWithPets (Unit.cpp:5814, 5831-5833): the opponent's
-	// pets attacking this player are the RemoveAllAttackers leg, and
-	// charmed/minion motions combat-stop too. Runs after the opponent leg
-	// above, so its attackTarget==self read (which clears the opponent's
-	// InCombat flag) is not pre-empted by the attacker sweep.
-	if s.server != nil {
-		s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, s.playerGUID)
-		s.server.stopControlledCreatureAttacks(s.player.Map, s.player.InstanceID, s.playerGUID)
+	return false
+}
+
+// stopPvPCombatForSanctuary is the Player::UpdateArea sanctuary arm
+// (Player.cpp:7177-7183): entering a sanctuary area combat-stops WITH
+// pets (includingCast=false) when not duelling and in PvP combat. Only
+// the entering player stops in C++; the opponent's attack on them ends
+// through CombatStop's RemoveAllAttackers leg, and their own InCombat
+// flag rides the ref-end delta.
+func (s *session) stopPvPCombatForSanctuary(ctx context.Context) {
+	if s == nil || s.player == nil || s.server == nil || s.duelPartner != 0 {
+		return
 	}
+	if !s.hasPvPCombat() {
+		return
+	}
+	s.combatStopWithPets(ctx, false)
+	s.sendPlayerUpdate()
 }
 
 // validateAttackersAndOwnTarget mirrors Unit::ValidateAttackersAndOwnTarget
@@ -5132,27 +5141,14 @@ func (s *session) handleDuelCancelled(ctx context.Context, payload []byte) bool 
 	}
 	// Player surrendered in an active duel using /forfeit (TC: HandleDuelCancelledOpcode:62-69)
 	if s.player.DuelTeam != 0 {
-		// CombatStopWithPets(true) on both duelists (DuelHandler.cpp:65-66):
-		// the minion arm via stopControlledPetCombat; the includingCast half
-		// is the players' own non-melee cast interrupt (Unit::CombatStop(true)
-		// -> InterruptNonMeleeSpells(false)); AttackStop is covered by
-		// clearDuelState inside endDuel. The charmed-creature arm stays
-		// unmodeled (no charmed-creature bridge).
-		s.interruptCurrentCast()
-		s.interruptCurrentChannel()
-		// Unit::CombatStop(true) (Unit.cpp:5809-5813) interrupts non-melee
-		// spells, and InterruptNonMeleeSpells (Unit.cpp:3219-3220) covers
-		// the autorepeat slot too — the death-path interruptDuel already
-		// cancels it, but the surrender path omitted it, leaving a
-		// surrendering auto-shooter firing after the duel ended.
-		s.cancelAutoRepeatOnInterrupt()
-		s.stopControlledPetCombat()
+		// CombatStopWithPets(true) on both duelists (DuelHandler.cpp:68-69),
+		// surrendering player first: non-melee + autorepeat interrupt,
+		// AttackStop, RemoveAllAttackers, SMSG_CANCEL_COMBAT, in-combat
+		// clear, and the full per-minion CombatStop(true) leg.
+		s.combatStopWithPets(ctx, true)
 		if s.server != nil {
 			if partner := s.server.findSessionByGUID(s.duelPartner); partner != nil {
-				partner.interruptCurrentCast()
-				partner.interruptCurrentChannel()
-				partner.cancelAutoRepeatOnInterrupt()
-				partner.stopControlledPetCombat()
+				partner.combatStopWithPets(ctx, true)
 			}
 		}
 		// DuelHandler.cpp:68: the surrendering player casts 7267 (beg) on
@@ -5168,36 +5164,13 @@ func (s *session) handleDuelCancelled(ctx context.Context, payload []byte) bool 
 	return true
 }
 
-// stopControlledPetCombat stops the session's pet combat: the pet half of
-// CombatStopWithPets(true) on the duel-surrender path (DuelHandler.cpp:65-66).
-// Mirrors the handlePetStopAttack core (PetHandler.cpp:261-280).
-func (s *session) stopControlledPetCombat() {
-	if s == nil || s.player == nil || s.player.PetGUID == 0 || s.server == nil {
-		return
-	}
-	motion := s.controlledPetMotion(s.player.PetGUID)
-	if motion == nil {
-		return
-	}
-	s.server.motionMu.Lock()
-	victim := motion.TargetGUID
-	motion.TargetGUID = 0
-	motion.InCombat = false
-	if motion.ThreatMgr != nil {
-		motion.ThreatMgr.ClearThreat()
-	}
-	s.server.motionMu.Unlock()
-	stopPkt := buildAttackStop(s.player.PetGUID, victim, false)
-	_ = s.write(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, true)
-	s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
-}
-
 // combatStopWithPets mirrors Unit::CombatStopWithPets (Unit.cpp:5828-5845) for
 // a player session: the owner's CombatStop (Unit.cpp:5809-5826, the own attack
 // stop + out-of-combat flag) plus the same stop for every controlled unit
 // (m_Controlled: the PetGUID pet, charmed creatures and other minions via
-// the OwnerGUID/CharmerGUID graph). The npcbot leg is fork-specific and has
-// no Go model. includingCast interrupts non-melee casts and autorepeat,
+// motionControlledBy). The npcbot leg (Unit.cpp:5835-5846) stays out: Go
+// has npcbot config but no bot entities to stop. includingCast interrupts
+// non-melee casts and autorepeat,
 // matching CombatStop(true); false leaves casts alone.
 func (s *session) combatStopWithPets(ctx context.Context, includingCast bool) {
 	if s == nil || s.player == nil {
@@ -5216,26 +5189,28 @@ func (s *session) combatStopWithPets(ctx context.Context, includingCast bool) {
 		_ = s.sendAttackStop(victim, false)
 	}
 	s.cancelNextSwingSpell()
+	// Unit::CombatStop (Unit.cpp:5815): RemoveAllAttackers — every attacker
+	// of this unit stops attacking it, ahead of the cancel packet.
+	if s.server != nil {
+		s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, s.playerGUID)
+	}
 	// Unit::CombatStop (Unit.cpp:5817): the forced attack cancel goes to
 	// every player unconditionally, whether or not a swing was in flight.
 	s.sendAttackSwingCancelAttack()
-	// Unit::CombatStop (Unit.cpp:5814): RemoveAllAttackers — every attacker
-	// of this unit stops attacking it.
 	if s.server != nil {
-		s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, s.playerGUID)
 		// EndAllPvECombat (CombatManager.cpp:344-351):
 		// RemoveMeFromThreatLists — creatures holding threat without
 		// targeting the player must not re-engage after the stop.
 		s.server.removeThreatVictimFromAllLists(s.player.Map, s.player.InstanceID, s.playerGUID)
 	}
 	markPlayerOutOfCombat(ctx, s)
-	s.stopOwnPetAttacks()
 	if s.server != nil {
-		// Unit::CombatStopWithPets (Unit.cpp:5831-5833): each controlled
-		// unit combat-stops the same way — charmed/minion motions drop
-		// their victims, and the pet's own attackers stop too (its
-		// CombatStop runs RemoveAllAttackers on itself).
-		s.server.stopControlledCreatureAttacks(s.player.Map, s.player.InstanceID, s.playerGUID)
+		// Unit::CombatStopWithPets (Unit.cpp:5832-5833): each controlled
+		// unit runs CombatStop(includingCast) the same way. The pet legs
+		// after it cover a pet motion the controlled enumeration missed
+		// (OwnerGUID unstamped); both are no-ops when it was enumerated.
+		s.server.stopControlledCreatureAttacks(s.player.Map, s.player.InstanceID, s.playerGUID, includingCast)
+		s.stopOwnPetAttacks()
 		if s.player.PetGUID != 0 {
 			s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, s.player.PetGUID)
 		}
@@ -5347,14 +5322,15 @@ func (s *session) checkDuelBounds() {
 
 // clearDuelComboPointsAgainst ports the combo-point cleanup of
 // Player::DuelComplete (Player.cpp:7421-7427): banked combo points are lost
-// when the combo target is controlled by the duel opponent — the opponent
-// themselves or their pet. A nil receiver or opponent is a no-op, so the
-// offline-partner path stays safe.
+// when the combo target's GetControllingPlayer is the duel opponent — the
+// opponent themselves or any creature they control (pet, guardian, charmed
+// unit), resolved through controllingPlayerGUID. A nil receiver or opponent
+// is a no-op, so the offline-partner path stays safe.
 func (s *session) clearDuelComboPointsAgainst(opponent *session) {
 	if s == nil || s.player == nil || opponent == nil || opponent.player == nil || s.comboTargetGUID == 0 {
 		return
 	}
-	if s.comboTargetGUID == opponent.playerGUID || s.comboTargetGUID == opponent.player.PetGUID {
+	if s.controllingPlayerGUID(s.comboTargetGUID) == opponent.playerGUID {
 		s.clearSessionComboPoints()
 	}
 }
@@ -5366,8 +5342,8 @@ func (s *session) clearDuelComboPointsAgainst(opponent *session) {
 // model); the duel-flag gameobject removal (Go's arbiter is a synthetic GUID, no
 // gameobject). The OnPlayerDuelEnd hook fires as Eluna event 11 below, and the
 // CONFIG_HONOR_AFTER_DUEL and DK quest 12733 arms are ported in the won leg.
-// CombatStopWithPets' charmed-creature arm is unmodeled — the pet arm is
-// bridged via stopControlledPetCombat on the surrender path.
+// The duel call sites run the full CombatStopWithPets(true) before
+// DuelComplete, so no combat-stop leg lives here.
 func (s *session) endDuel(won bool, winnerGUID uint64, fled bool) {
 	partnerGUID := s.duelPartner
 	var partner *session
@@ -5511,18 +5487,10 @@ func (s *session) interruptDuel() {
 	// gated by Spirit of Redemption in C++: it runs at the original death even
 	// when the victim's cast interrupt above was deferred, so both calls stay
 	// ungated here (the interrupt helpers are no-ops when nothing is active).
-	s.interruptCurrentCast()
-	s.interruptCurrentChannel()
-	// CombatStopWithPets(true) also interrupts CURRENT_AUTOREPEAT_SPELL
-	// (Unit.cpp:3219-3220, 5809-5811).
-	s.cancelAutoRepeatOnInterrupt()
-	s.stopOwnPetAttacks()
 	if partner != nil {
-		partner.interruptCurrentCast()
-		partner.interruptCurrentChannel()
-		partner.cancelAutoRepeatOnInterrupt()
-		partner.stopOwnPetAttacks()
+		partner.combatStopWithPets(context.Background(), true)
 	}
+	s.combatStopWithPets(context.Background(), true)
 	buf := protocol.NewBuffer(1)
 	buf.WriteU8(0)
 	_ = s.write(uint16(protocol.OpcodeSMSG_DUEL_COMPLETE), buf.Bytes(), true)
@@ -5576,14 +5544,8 @@ func duelDefeatOnDamage(victim *session, attackerPlayerGUID uint64, damage, heal
 		// (CombatStopWithPets(true) — non-melee interrupt, attack stop, pet
 		// stop) before the beg cast and DuelComplete, exactly like the
 		// /forfeit path in HandleDuelCancelledOpcode.
-		opp.interruptCurrentCast()
-		opp.interruptCurrentChannel()
-		opp.cancelAutoRepeatOnInterrupt()
-		opp.stopControlledPetCombat()
-		victim.interruptCurrentCast()
-		victim.interruptCurrentChannel()
-		victim.cancelAutoRepeatOnInterrupt()
-		victim.stopControlledPetCombat()
+		opp.combatStopWithPets(context.Background(), true)
+		victim.combatStopWithPets(context.Background(), true)
 		// Unit.cpp:972: the damage-win path casts 7267 (beg) on the loser
 		// before DuelComplete(DUEL_WON), same as the /forfeit arm
 		// (DuelHandler.cpp:68); the cast lives at the call sites, never
@@ -5595,31 +5557,50 @@ func duelDefeatOnDamage(victim *session, attackerPlayerGUID uint64, damage, heal
 }
 
 // controllingPlayerGUID mirrors Unit::GetControllingPlayer (Unit.cpp:5996) for
-// duel/ownership gates: a player GUID resolves to itself, a pet or charmed
-// creature's GUID to its player owner, anything else to 0. The C++ walk
-// recurses through GetCharmerOrOwnerGUID, so the chain is followed here too
-// (CharmerGUID first, then OwnerGUID — a charmed creature's OwnerGUID is its
-// charmer, a pet's is its owner, a vehicle base's CharmerGUID is its rider);
-// the visited set guards against a cyclic owner/charmer record.
+// duel/ownership gates. The C++ walk recurses through
+// GetCharmerOrOwnerGUID (Unit.h:1170: charmer while charmed, else owner)
+// before the ToPlayer terminal, so an owned player resolves to its owner,
+// not itself, and a creature with no charmer/owner resolves to 0, never
+// itself. Each master resolves through ObjectAccessor::GetUnit from the
+// current unit, so a master on another map/instance (or gone) ends the
+// walk at 0; the visited set guards against a cyclic owner/charmer
+// record. DELTA: Go stores no player charmer, so a charmed player's
+// charmer leg cannot resolve; the owner leg (SummonedByGUID) does.
 func (s *session) controllingPlayerGUID(guid uint64) uint64 {
-	if s == nil || s.server == nil {
+	if s == nil || s.server == nil || guid == 0 {
 		return 0
 	}
 	visited := map[uint64]bool{}
+	var mapID, instanceID uint32
+	located := false
 	for guid != 0 && !visited[guid] {
 		visited[guid] = true
-		if ps := s.server.findSessionByGUID(guid); ps != nil {
-			return guid
+		if ps := s.server.findSessionByGUID(guid); ps != nil && ps.player != nil {
+			if located && (ps.player.Map != mapID || ps.player.InstanceID != instanceID) {
+				return 0
+			}
+			mapID, instanceID, located = ps.player.Map, ps.player.InstanceID, true
+			if ps.player.SummonedByGUID == 0 {
+				return guid
+			}
+			guid = ps.player.SummonedByGUID
+			continue
 		}
-		m := s.findCreatureMotion(guid)
+		var m *creatureMotion
+		if located {
+			m = s.server.findCreatureMotion(mapID, instanceID, guid)
+		} else {
+			m = s.findCreatureMotion(guid)
+		}
 		if m == nil {
 			return 0
 		}
-		if m.CharmerGUID != 0 {
-			guid = m.CharmerGUID
-			continue
+		mapID, instanceID, located = m.Map, m.InstanceID, true
+		master := unitControllerGUID(m.Charmed, m.CharmerGUID, m.OwnerGUID)
+		if master == 0 {
+			return 0
 		}
-		guid = m.OwnerGUID
+		guid = master
 	}
 	return 0
 }
@@ -5693,14 +5674,8 @@ func (s *Server) completeVehicleDuelDefeat(d vehicleDuelDefeat) {
 	// Unit.cpp:966-972: the duel-win path combat-stops both duelists
 	// (CombatStopWithPets(true)) before the beg cast and DuelComplete,
 	// exactly like the plain arm above.
-	opp.interruptCurrentCast()
-	opp.interruptCurrentChannel()
-	opp.cancelAutoRepeatOnInterrupt()
-	opp.stopControlledPetCombat()
-	rider.interruptCurrentCast()
-	rider.interruptCurrentChannel()
-	rider.cancelAutoRepeatOnInterrupt()
-	rider.stopControlledPetCombat()
+	opp.combatStopWithPets(context.Background(), true)
+	rider.combatStopWithPets(context.Background(), true)
 	rider.castVisualSpell(7267)
 	opp.endDuel(true, d.partnerGUID, false)
 }

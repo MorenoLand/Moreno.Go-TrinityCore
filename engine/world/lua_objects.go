@@ -1196,7 +1196,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// resolves reads 0, the DB-spawn default.
 	methods["GetOwnerGUID"] = luaNoArgs(func() any {
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
-			return motion.OwnerGUID
+			return motionOwnerGUID(motion)
 		}
 		return uint64(0)
 	})
@@ -1210,10 +1210,8 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		}
 		return true
 	})
-	// SetOwnerGUID is Unit::SetOwnerGUID (Unit.cpp:5971): the
-	// UNIT_FIELD_SUMMONEDBY write, with C++'s equal-value early
-	// return; a despawned motion is a silent no-op. DELTA: C++'s
-	// owner-player values-update notify has no Go twin.
+	// SetOwnerGUID is Unit::SetOwnerGUID (Unit.cpp:5971) via
+	// setCreatureOwnerGUID; a despawned motion is a silent no-op.
 	methods["SetOwnerGUID"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("argument 1 is required")
@@ -1222,14 +1220,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if err != nil {
 			return nil, fmt.Errorf("argument 1 must be uint64")
 		}
-		s.server.motionMu.Lock()
-		motion := s.server.findCreatureMotionLocked(state.Map, state.InstanceID, state.GUID)
-		if motion == nil || motion.Entry != state.Entry || motion.OwnerGUID == guid {
-			s.server.motionMu.Unlock()
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil || motion.Entry != state.Entry {
 			return nil, nil
 		}
-		motion.OwnerGUID = guid
-		s.server.motionMu.Unlock()
+		s.server.setCreatureOwnerGUID(motion, guid)
 		return nil, nil
 	}
 	// GetBaseSpellPower is Unit::GetBaseSpellPower (UnitMethods.h:743):
@@ -1728,11 +1723,13 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	}
 	methods["SetSpeedRate"] = methods["SetSpeed"]
 	// SetSanctuary is the session-creature twin of the handler binding
-	// (UnitMethods.h:1892, Unit.cpp:5809): the PVPFlags sanctuary bit
-	// plus the true-leg CombatStop teardown — attack-stop broadcast,
-	// visual-target clear, attacker removal, threat sweep and threat-
-	// clear broadcast — all Server methods, reachable from s.server.
-	// The false leg only clears the flag, per C++.
+	// (UnitMethods.h:1892-1906): the PVPFlags sanctuary bit plus the
+	// true-leg CombatStop() + CombatStopWithPets() teardown —
+	// attack-stop broadcast, visual-target clear, LEAVE_COMBAT aura
+	// strip on the flip, attacker removal, threat sweep, threat-clear
+	// broadcast, and the per-minion CombatStop(false) leg — all Server
+	// methods, reachable from s.server. The false leg only clears the
+	// flag, per C++.
 	methods["SetSanctuary"] = func(_ context.Context, args []any) ([]any, error) {
 		apply := true
 		if len(args) >= 1 {
@@ -1758,9 +1755,12 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		var guid uint64
 		var x, y, z float32
 		var phase uint32
+		var wasInCombat bool
 		if apply {
 			victim = motion.TargetGUID
+			wasInCombat = motion.InCombat
 			motion.TargetGUID = 0
+			motion.MeleeAttackSuppressed = false
 			motion.AlreadyCallAssistance = false
 			motion.AssistAt = time.Time{}
 			motion.AssistVictim = 0
@@ -1780,9 +1780,13 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 				s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, mapID, instanceID, x, y, z, phase)
 			}
 			s.server.clearCreatureVisualTarget(motion)
+			if wasInCombat {
+				s.server.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagLeaveCombat)
+			}
 			s.server.removeCreatureAttackers(mapID, instanceID, guid)
 			s.server.removeThreatVictimFromAllLists(mapID, instanceID, guid)
 			s.server.broadcastThreatClearInInstance(mapID, instanceID, x, y, z, guid, phase)
+			s.server.stopControlledCreatureAttacks(mapID, instanceID, guid, false)
 		}
 		return nil, nil
 	}

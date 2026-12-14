@@ -1,0 +1,185 @@
+package world
+
+import "math"
+
+const unitFieldCharmedBy = 12 // UNIT_FIELD_CHARMEDBY (UpdateFields.h)
+
+// motionOwnerGUID is Unit::GetOwnerGUID (Unit.h:1147), the
+// UNIT_FIELD_SUMMONEDBY read. Charm overwrites motion.OwnerGUID with
+// the charmer (creaturemotion.go charm leg) while C++ charm writes
+// only UNIT_FIELD_CHARMEDBY, so the summoned-by slot during a charm
+// is the banked pre-charm owner.
+func motionOwnerGUID(motion *creatureMotion) uint64 {
+	if motion == nil {
+		return 0
+	}
+	if motion.Charmed {
+		return motion.CharmOwnerGUID
+	}
+	return motion.OwnerGUID
+}
+
+// setCreatureOwnerGUID is Unit::SetOwnerGUID (Unit.cpp:5971) for a
+// creature motion: an equal owner is a no-op, a changed owner writes
+// UNIT_FIELD_SUMMONEDBY and rides the values fan-out to the
+// visibility set (the C++ changed-field broadcast), a cleared owner
+// sends no owner packet, and a new owner player who already has the
+// creature at client (same map/instance, inside the fan-out distance
+// and phase gates — Go keeps no HaveAtClient set) additionally
+// receives the UF_FLAG_OWNER notify block: the owner-only fields
+// forced in even when unchanged, plus the UF_FLAG_DYNAMIC pair
+// BuildValuesUpdate always forces. An owner who cannot see the
+// creature yet receives the fields with the create block, which
+// carries UNIT_FIELD_SUMMONEDBY via applyCreatureMotionToSpawn.
+// DELTA: owner fields Go does not model on the motion (power-regen
+// modifiers, pos/neg stat and resistance buff mods, attack-power
+// mods/multiplier, ranged damage, power-cost modifiers, base health)
+// stay out of the notify block; the NPC-flags spellclick mask is not
+// applied per owner.
+func (s *Server) setCreatureOwnerGUID(motion *creatureMotion, owner uint64) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	if motionOwnerGUID(motion) == owner {
+		s.motionMu.Unlock()
+		return
+	}
+	if motion.Charmed {
+		motion.CharmOwnerGUID = owner
+	} else {
+		motion.OwnerGUID = owner
+	}
+	snapshot := *motion
+	s.motionMu.Unlock()
+	s.broadcastCreatureValuesUpdateInInstance(snapshot.Map, snapshot.InstanceID, snapshot.GUID, map[int]uint32{
+		unitFieldSummonedBy:     uint32(owner),
+		unitFieldSummonedBy + 1: uint32(owner >> 32),
+	})
+	if owner == 0 {
+		return
+	}
+	ownerSess := s.findSessionByGUID(owner)
+	if ownerSess == nil || ownerSess.player == nil ||
+		ownerSess.player.Map != snapshot.Map || ownerSess.player.InstanceID != snapshot.InstanceID {
+		return
+	}
+	phase := snapshot.PhaseMask
+	if phase == 0 {
+		phase = 1
+	}
+	if phase&ownerSess.currentPlayerPhaseMask() == 0 {
+		return
+	}
+	if distance3D(ownerSess.player.X, ownerSess.player.Y, ownerSess.player.Z, snapshot.X, snapshot.Y, snapshot.Z) > 100.0 {
+		if vx, vy, vz, ok := s.seerDeliveryPosition(snapshot.Map, snapshot.InstanceID, owner, ownerSess.player.FarsightGUID); !ok ||
+			distance3D(vx, vy, vz, snapshot.X, snapshot.Y, snapshot.Z) > 100.0 {
+			return
+		}
+	}
+	packet, err := s.buildCreatureValuesUpdate(snapshot.GUID, s.creatureOwnerNotifyFields(&snapshot))
+	if err != nil || packet == nil {
+		return
+	}
+	_ = ownerSess.write(packet.Opcode, packet.Payload.Bytes(), true)
+}
+
+// creatureOwnerNotifyFields builds the UF_FLAG_OWNER-forced field set
+// of Unit::BuildValuesUpdate (Unit.cpp:13807) from the modeled motion
+// values, plus the changed UNIT_FIELD_SUMMONEDBY pair and the
+// UF_FLAG_DYNAMIC fields (UNIT_DYNAMIC_FLAGS, UNIT_NPC_FLAGS) the
+// notify flag set always carries.
+func (s *Server) creatureOwnerNotifyFields(motion *creatureMotion) map[int]uint32 {
+	owner := motionOwnerGUID(motion)
+	fields := map[int]uint32{
+		unitFieldSummonedBy:      uint32(owner),
+		unitFieldSummonedBy + 1:  uint32(owner >> 32),
+		unitFieldMinDamage:       math.Float32bits(motion.MinDamage),
+		unitFieldMaxDamage:       math.Float32bits(motion.MaxDamage),
+		unitFieldPetExperience:   motion.Experience,
+		unitFieldPetNextLevelExp: motion.PetNextLevelXP,
+		unitFieldDynamicFlags:    motion.DynamicFlags,
+		unitFieldNPCFlags:        motion.NPCFlags,
+	}
+	for i := 0; i < 5; i++ {
+		fields[unitFieldStat0+i] = motion.Stats[i]
+	}
+	armor := motion.Armor
+	if motion.PetID != 0 {
+		armor = s.petDisplayArmor(creatureAuraKeyForMotion(motion), motion)
+	}
+	fields[unitFieldResistances] = armor
+	for i := 1; i < 7; i++ {
+		fields[unitFieldResistances+i] = motion.Resistances[i]
+	}
+	return fields
+}
+
+// setPlayerOwnerGUID is Unit::SetOwnerGUID (Unit.cpp:5971) for a
+// player: equal owner no-op, changed owner writes
+// UNIT_FIELD_SUMMONEDBY and propagates through sendPlayerUpdate (self
+// full block plus the public-field broadcast, the changed-field leg),
+// cleared owner sends no owner packet, and a new owner player with
+// this player at client (the visiblePlayers set is the HaveAtClient
+// twin) additionally receives the UF_FLAG_OWNER notify block built
+// from the modeled state fields. DELTA: aura-folded damage/AP
+// multipliers and resistance buff mods stay out; the raw state values
+// ride instead.
+func (s *session) setPlayerOwnerGUID(owner uint64) {
+	if s == nil || s.player == nil || s.player.SummonedByGUID == owner {
+		return
+	}
+	s.player.SummonedByGUID = owner
+	s.sendPlayerUpdate()
+	if owner == 0 || owner == s.playerGUID || s.server == nil {
+		return
+	}
+	ownerSess := s.server.findSessionByGUID(owner)
+	if ownerSess == nil || ownerSess.player == nil ||
+		ownerSess.player.Map != s.player.Map || ownerSess.player.InstanceID != s.player.InstanceID {
+		return
+	}
+	ownerSess.visiblePlayersMu.Lock()
+	_, atClient := ownerSess.visiblePlayers[s.playerGUID]
+	ownerSess.visiblePlayersMu.Unlock()
+	if !atClient {
+		return
+	}
+	packet, err := s.server.buildPlayerValuesUpdate(s.playerGUID, playerOwnerNotifyFields(s.player))
+	if err != nil || packet == nil {
+		return
+	}
+	_ = ownerSess.write(packet.Opcode, packet.Payload.Bytes(), true)
+}
+
+// playerOwnerNotifyFields is the player twin of
+// creatureOwnerNotifyFields over playerState.
+func playerOwnerNotifyFields(state *playerState) map[int]uint32 {
+	fields := map[int]uint32{
+		unitFieldSummonedBy:        uint32(state.SummonedByGUID),
+		unitFieldSummonedBy + 1:    uint32(state.SummonedByGUID >> 32),
+		unitFieldMinDamage:         math.Float32bits(state.MinDamage),
+		unitFieldMaxDamage:         math.Float32bits(state.MaxDamage),
+		unitFieldMinOffhandDamage:  math.Float32bits(state.MinOffhandDamage),
+		unitFieldMaxOffhandDamage:  math.Float32bits(state.MaxOffhandDamage),
+		unitFieldPetExperience:     0,
+		unitFieldPetNextLevelExp:   0,
+		unitFieldDynamicFlags:      state.DynamicFlags,
+		unitFieldNPCFlags:          0,
+		unitFieldBaseHealth:        maxUint32(state.MaxHealth, 1),
+		unitFieldAttackPower:       state.AttackPower,
+		unitFieldRangedAttackPower: state.RangedAttackPower,
+		unitFieldMinRangedDamage:   math.Float32bits(state.MinRangedDamage),
+		unitFieldMaxRangedDamage:   math.Float32bits(state.MaxRangedDamage),
+		unitFieldResistances:       state.Armor,
+	}
+	for i := 0; i < 5; i++ {
+		fields[unitFieldStat0+i] = state.Stats[i]
+		fields[unitFieldPosStat0+i] = math.Float32bits(state.PosStatMods[i])
+		fields[unitFieldNegStat0+i] = math.Float32bits(state.NegStatMods[i])
+	}
+	for i := 1; i < 7; i++ {
+		fields[unitFieldResistances+i] = state.Resistances[i]
+	}
+	return fields
+}
