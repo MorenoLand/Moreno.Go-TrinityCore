@@ -533,6 +533,15 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		if !s.loggingOut {
 			_ = s.write(uint16(protocol.OpcodeSMSG_TRANSFER_PENDING), pending.Bytes(), true)
 		}
+		// RemovePlayerFromMap -> Unit::RemoveFromWorld (Map.cpp:1016,
+		// Unit.cpp:9795): a far teleport deletes every listed
+		// gameobject the player owns (fishing bobber, demonic circle,
+		// Lua summons) — after the aura strip and TRANSFER_PENDING,
+		// before NEW_WORLD. The dynobj half ran explicitly above
+		// (Player.cpp:1836); near teleports sweep neither.
+		if s.server != nil {
+			s.server.removeAllGameObjectsByOwner(s.playerGUID)
+		}
 		packet := protocol.NewBuffer(20)
 		packet.WriteU32(mapID)
 		if transportAttached {

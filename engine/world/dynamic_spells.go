@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -1240,8 +1241,20 @@ func (s *Server) despawnDynamicSpellObject(guid uint64) {
 	if !ok || object == nil {
 		return
 	}
+	// DynamicObject::Remove (DynamicObject.cpp:176-182) sends the
+	// despawn anim FIRST, before RemoveFromWorld's viewpoint/aura legs:
+	// SMSG_GAMEOBJECT_DESPAWN_ANIM carrying only the GUID — never
+	// SMSG_DESTROY_OBJECT (WorldObject::SendObjectDeSpawnAnim,
+	// Object.cpp:1826-1831).
+	packet := protocol.NewBuffer(8)
+	packet.WriteU64(object.GUID)
+	if object.PhaseMask != 0 {
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
+	} else {
+		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, nil)
+	}
 	// DynamicObject::RemoveFromWorld (DynamicObject.cpp:63-83): the dynobj's
-	// own aura is removed first, which strips it from every target
+	// own aura is removed, which strips it from every target
 	// (Aura::_Remove) — target auras never linger past the dynobj.
 	s.removeDynamicAreaAuras(object)
 	// DynamicObject::RemoveCasterViewpoint (DynamicObject.cpp:223): when a
@@ -1257,17 +1270,6 @@ func (s *Server) despawnDynamicSpellObject(guid uint64) {
 			// (Go has no visibility tick to do it on the next pass).
 			caster.streamNearbyObjects(context.Background())
 		}
-	}
-	// DynamicObject::Remove (DynamicObject.cpp:176-182) despawns through
-	// WorldObject::SendObjectDeSpawnAnim (Object.cpp:1826-1831):
-	// SMSG_GAMEOBJECT_DESPAWN_ANIM carrying only the GUID — never
-	// SMSG_DESTROY_OBJECT.
-	packet := protocol.NewBuffer(8)
-	packet.WriteU64(object.GUID)
-	if object.PhaseMask != 0 {
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
-	} else {
-		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, nil)
 	}
 }
 
@@ -1414,6 +1416,7 @@ func (s *Server) despawnCasterDynObjects(casterGUID uint64, spellID uint32) {
 		}
 	}
 	s.objectsMu.Unlock()
+	sort.Slice(guids, func(i, j int) bool { return guids[i] < guids[j] })
 	for _, guid := range guids {
 		s.despawnDynamicSpellObject(guid)
 	}
@@ -1437,6 +1440,7 @@ func (s *Server) despawnAllCasterDynObjects(casterGUID uint64) {
 		}
 	}
 	s.objectsMu.Unlock()
+	sort.Slice(guids, func(i, j int) bool { return guids[i] < guids[j] })
 	for _, guid := range guids {
 		s.despawnDynamicSpellObject(guid)
 	}

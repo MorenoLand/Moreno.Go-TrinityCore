@@ -4855,6 +4855,14 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		}
 		return []any{srv.luaMotionCreature(summoned)}, nil
 	}
+	// RemoveFromOwner is Unit::RemoveGameObject(gameObj, false)
+	// (Unit.cpp:5226) from the GO side: detach from the owner (slot,
+	// aura-strip and cooldown-release legs included) without deleting
+	// the object — the Headless Horseman pumpkin/soil arm.
+	methods["RemoveFromOwner"] = func(_ context.Context, _ []any) ([]any, error) {
+		srv.detachGameObjectFromOwner(state.GUID)
+		return nil, nil
+	}
 	methods["RemoveFromWorld"] = func(ctx context.Context, args []any) ([]any, error) {
 		// C++ GameObject::Delete removes the object outright; for a
 		// runtime GO that means despawning it (destroy broadcast +

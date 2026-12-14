@@ -1714,14 +1714,27 @@ func (s *session) luaPlayer() *scripting.Object {
 		return []any{s.server.serverLuaGameObject(lctx, guid)}, nil
 	}
 	// RemoveGameObject is Unit::RemoveGameObject(spellid, del)
-	// (Unit.cpp:5263): despawns every owned gameobject of that spell id.
-	// Backs the demonic-circle remove arm (spell_warlock.cpp:350-352).
+	// (Unit.cpp:5263): despawns every listed gameobject of that spell
+	// id; del=false unregisters only. Backs the demonic-circle remove
+	// arm (spell_warlock.cpp:350-352).
 	methods["RemoveGameObject"] = func(_ context.Context, args []any) ([]any, error) {
 		spellID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.server.removeGameObjectsByOwnerSpell(s.playerGUID, spellID)
+		del := true
+		if len(args) > 1 {
+			if b, ok := args[1].(bool); ok {
+				del = b
+			}
+		}
+		s.server.removeGameObjectsByOwnerSpellDel(s.playerGUID, spellID, del)
+		return nil, nil
+	}
+	// RemoveAllGameObjects is Unit::RemoveAllGameObjects
+	// (Unit.cpp:5287): every listed gameobject is deleted.
+	methods["RemoveAllGameObjects"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.server.removeAllGameObjectsByOwner(s.playerGUID)
 		return nil, nil
 	}
 	// GetGameObjectByGUID is ObjectAccessor::GetGameObject (ObjectAccessor.h)
@@ -8498,7 +8511,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if size <= 0 {
 			size = 1.0
 		}
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: true, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
 		if respawnSecs > 0 {
 			dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
 				s.server.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)

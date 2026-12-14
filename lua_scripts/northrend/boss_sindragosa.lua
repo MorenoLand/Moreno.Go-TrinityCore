@@ -927,8 +927,8 @@ end
 
 -- C++ boss_sindragosa::JustDied:
 -- Talk(SAY_DEATH) — the sjonnir JustDied-Talk precedent.
--- (the me->RemoveAllGameObjects() leg has no bridge — the garfrost
--- JustDied precedent; the _trappedPlayerGUID asphyxiation/ice-tomb
+-- (the me->RemoveAllGameObjects() leg is PORTED via the bridge;
+-- the _trappedPlayerGUID asphyxiation/ice-tomb
 -- aura cleanup is cross-player GUID blocked — no bridge).
 local function sindragosaJustDied(event, creature, killer)
     -- C++ _JustDied() resets the EventMap (boss_sindragosa.cpp:260):
@@ -944,6 +944,7 @@ local function sindragosaJustDied(event, creature, killer)
     -- C++ :260 — _JustDied() first: SetBossState DONE, before Talk
     -- (:261, C++ order). PORTED 2026-11-06 via creature:SetBossState.
     creature:SetBossState(DATA_SINDRAGOSA, BOSS_STATE_DONE)
+    creature:RemoveAllGameObjects()
     creature:Talk(SAY_DEATH)
     -- C++ :262-264 — Is25ManRaid() + HasAura(SPELL_SHADOWS_FATE)-gated
     -- DoCastAOE(SPELL_FROST_INFUSION_CREDIT, true) via self-cast

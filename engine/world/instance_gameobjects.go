@@ -1161,12 +1161,12 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	if state == nil {
 		return
 	}
-	// Unit::RemoveGameObject (Unit.cpp:5244-5251): the m_ObjectSlot
+	// Unit::RemoveGameObject (Unit.cpp:5233-5240): the m_ObjectSlot
 	// holding this GO's GUID is cleared on the owner. The sweep paths
 	// (spellid overload, RemoveAllGameObjects) clear the owner link
 	// before the despawn, so this stays silent there, matching C++.
 	s.clearGameObjectOwnerSlot(state.OwnerGUID, guid, mapID, instanceID)
-	// Unit::RemoveGameObject (Unit.cpp:5246-5251): removing a game object
+	// Unit::RemoveGameObject (Unit.cpp:5243-5252): removing a game object
 	// created by a spell first strips the creating spell's auras from the
 	// owner (RemoveAurasDueToSpell, AURA_REMOVE_BY_DEFAULT, any caster),
 	// then releases the owner's infinity cooldown via SendCooldownEvent
@@ -1181,16 +1181,7 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	// not model. The recast arm in handleEffectSummonObject nulls the
 	// spell id before despawning, so a same-spell recast never strips or
 	// releases here.
-	if state.SpellID != 0 && state.OwnerGUID != 0 && s.Data != nil {
-		if owner := s.findSessionByGUID(state.OwnerGUID); owner != nil && owner.playerGUID == state.OwnerGUID {
-			owner.removeAuraWithMode(state.SpellID, auraRemoveByDefault)
-			if spell, found, err := s.Data.Spell(state.SpellID); err == nil && found && s.spellIsCooldownStartedOnEvent(spell) {
-				owner.sendSpellCooldownEvent(spell)
-			}
-		} else if s.findCreatureMotion(mapID, instanceID, state.OwnerGUID) != nil {
-			s.removeCreatureAuraWithMode(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: state.OwnerGUID}, state.SpellID, auraRemoveByDefault)
-		}
-	}
+	s.stripGameObjectOwnerSpell(mapID, instanceID, state.OwnerGUID, state.SpellID)
 	// SMSG_FISH_ESCAPED fires only for fishing bobbers, on the uncaught
 	// bite-timeout arm (GameObject.cpp:577-592: FISHINGNODE with the owner
 	// link still live and the catch never handled) — never for other owned

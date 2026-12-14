@@ -128,8 +128,8 @@
 --   garfrostMovementInform, so equipment can diverge from template
 --   after a phase flip; the template IDs themselves are DB-side).
 --   Documented-only; SetPhase(PHASE_ONE) (:102) is the phase init.
--- JustDied :126 me->RemoveAllGameObjects() — no bridge (Go engine
---   owns object cleanup; whole-engine grep, 2026-11-08 tick 490).
+-- JustDied :126 me->RemoveAllGameObjects() — PORTED via the
+--   RemoveAllGameObjects bridge (Unit.cpp:5287).
 -- CallForHelp(70.0f) (:112) — PORTED 2026-11-08 (tick 490):
 --   creature:CallForHelp is bridged (lua_creature_events.go:1781,
 --   Creature.cpp:2432-2456 via callCreatureForHelp).
@@ -532,9 +532,11 @@ end
 -- (SAY_TYRANNUS_DEATH 0) leg (:128-129) is PORTED via the instance
 -- GetGuidData mirror (instance_pit_of_saron.lua binds tyrannus;
 -- kelthuzad GetInstanceData precedent), nil-guarded like the C++
--- GetCreature check. RemoveAllGameObjects() stays out (Go engine
--- owns object cleanup).
+-- GetCreature check. RemoveAllGameObjects() (:126) runs first via
+-- the bridge — saronite rocks die with Garfrost, not at corpse
+-- despawn.
 local function garfrostJustDied(event, creature)
+    creature:RemoveAllGameObjects()
     clearState(creature:GetGUIDLow())
     creature:SetBossState(DATA_GARFROST, 3)
     local mapObj = creature:GetMap()

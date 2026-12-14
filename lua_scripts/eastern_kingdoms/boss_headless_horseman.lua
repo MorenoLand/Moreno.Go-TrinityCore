@@ -703,10 +703,11 @@ RegisterCreatureEvent(ENTRY_HEADLESS_HORSEMAN, 21, onSummonedCreatureDies)
 -- non-triggered, SetFlag(UNIT_FLAG_NOT_SELECTABLE),
 -- instance-SetData(DATA_PREPARE_RESET) [strands — no instance-script
 -- bridge], SummonGameObject(GO_PUMPKIN_SHRINE 186267 at 1776.27,
--- 1348.74, 20.4116, o 6.27281, 7 days) + RemoveGameObject [tracking
--- leg, no Lua-visible effect], SummonGameObject(GO_LOOSELY_TURNED_
--- SOIL 186314 at 1765.28, 1347.46, 17.5514, o 0.100363, 7 days) +
--- RemoveGameObject. 7_days = 604800s. QuaternionData rotation is
+-- 1348.74, 20.4116, o 6.27281, 7 days) + RemoveGameObject(pumpkin,
+-- false) detach (RemoveFromOwner bridge, Unit.cpp:5226 del=false —
+-- the shrine/soil persist independent of the head),
+-- SummonGameObject(GO_LOOSELY_TURNED_SOIL 186314 at 1765.28,
+-- 1347.46, 17.5514, o 0.100363, 7 days) + detach. 7_days = 604800s. QuaternionData rotation is
 -- cosmetic and dropped (Go bridge uses identity rotation).
 -- The head phase machine (boss_headless_horseman.cpp:189-335, PORTED
 -- 2026-11-14 round109): the head's _phase lives in headPhase
@@ -884,8 +885,16 @@ local function onHeadDied(_, creature)
     schedule(guid, "raintreats", 11000, function()
         creature:CastSpell(creature, SPELL_RAIN_OF_TREATS)
         creature:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE)
-        creature:SummonGameObject(GO_PUMPKIN_SHRINE, 1776.27, 1348.74, 20.4116, 6.27281, 604800)
-        creature:SummonGameObject(GO_LOOSELY_TURNED_SOIL, 1765.28, 1347.46, 17.5514, 0.100363, 604800)
+        local pumpkin = creature:SummonGameObject(GO_PUMPKIN_SHRINE, 1776.27, 1348.74, 20.4116, 6.27281, 604800)
+        if pumpkin then
+            local go = creature:GetGameObjectByGUID(pumpkin)
+            if go then go:RemoveFromOwner() end
+        end
+        local soil = creature:SummonGameObject(GO_LOOSELY_TURNED_SOIL, 1765.28, 1347.46, 17.5514, 0.100363, 604800)
+        if soil then
+            local go = creature:GetGameObjectByGUID(soil)
+            if go then go:RemoveFromOwner() end
+        end
     end)
 end
 

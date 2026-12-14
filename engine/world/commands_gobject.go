@@ -917,6 +917,8 @@ func (s *session) handleGObjectAddTemp(ctx context.Context, args []string) bool 
 		GUID:           gameObjectGUID(lowGUID, entry),
 		LowGUID:        lowGUID,
 		Entry:          entry,
+		OwnerGUID:      s.playerGUID, // cs_gobject.cpp:181 player->SummonGameObject: listed, deleted at logout
+		OwnerListed:    true,
 		Map:            s.player.Map,
 		InstanceID:     s.player.InstanceID,
 		X:              s.player.X,

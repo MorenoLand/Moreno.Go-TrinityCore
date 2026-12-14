@@ -619,6 +619,11 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	// Unit.cpp:5287) — slot summons included — instead of lingering
 	// orphaned with a stale OwnerGUID.
 	s.removeAllGameObjectsByOwner(guid)
+	// Unit::RemoveFromWorld (Unit.cpp:9796): the dynobj half of the
+	// pair — a removed creature's persistent-area patches die with it
+	// immediately, not on the tick backstop (which a same-GUID respawn
+	// could defeat entirely).
+	s.despawnAllCasterDynObjects(guid)
 	if maxHealth == 0 {
 		maxHealth = 1
 	}
@@ -5661,7 +5666,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if size <= 0 {
 			size = 1.0
 		}
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: true, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
 		if respawnSecs > 0 {
 			dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
 				s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
@@ -5815,13 +5820,27 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{s.serverLuaGameObject(ctx, guid)}, nil
 	}
 	// RemoveGameObject is Unit::RemoveGameObject(spellid, del)
-	// (Unit.cpp:5263): despawns every owned gameobject of that spell id.
+	// (Unit.cpp:5263): despawns every listed gameobject of that spell
+	// id; del=false unregisters only, leaving the GO in the world.
 	methods["RemoveGameObject"] = func(_ context.Context, args []any) ([]any, error) {
 		spellID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.removeGameObjectsByOwnerSpell(motion.GUID, spellID)
+		del := true
+		if len(args) > 1 {
+			if b, ok := args[1].(bool); ok {
+				del = b
+			}
+		}
+		s.removeGameObjectsByOwnerSpellDel(motion.GUID, spellID, del)
+		return nil, nil
+	}
+	// RemoveAllGameObjects is Unit::RemoveAllGameObjects
+	// (Unit.cpp:5287): every listed gameobject is deleted. Backs the
+	// Garfrost/Sindragosa JustDied arms.
+	methods["RemoveAllGameObjects"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.removeAllGameObjectsByOwner(motion.GUID)
 		return nil, nil
 	}
 	// Is25ManRaid is Map::Is25ManRaid (Map.cpp:4254-4258) and ScriptedAI::Is25ManRaid

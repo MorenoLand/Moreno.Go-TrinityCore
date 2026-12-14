@@ -6049,7 +6049,7 @@ func (s *Server) creatureEffectSummonObject(ctx context.Context, m *creatureMoti
 	if size <= 0 {
 		size = 1.0
 	}
-	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: m.GUID, SpellID: spell.ID, Map: m.Map, InstanceID: m.InstanceID, X: x, Y: y, Z: z, Orientation: m.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, Faction: m.Faction, PhaseMask: m.PhaseMask, IsRuntimeSpawn: true}
+	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: m.GUID, OwnerListed: true, SpellID: spell.ID, Map: m.Map, InstanceID: m.InstanceID, X: x, Y: y, Z: z, Orientation: m.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, Faction: m.Faction, PhaseMask: m.PhaseMask, IsRuntimeSpawn: true}
 	if spell.DurationIndex > 0 && s.Data != nil {
 		lvl := m.Level
 		if lvl == 0 {
@@ -6062,6 +6062,12 @@ func (s *Server) creatureEffectSummonObject(ctx context.Context, m *creatureMoti
 		}
 	}
 	s.spawnDynamicGameObject(dyn)
+	// Unit::AddGameObject (Unit.cpp:5216-5223): a cooldown-started-on-
+	// event creating spell parks its infinity cooldown in the owner's
+	// SpellHistory until the GO is removed.
+	if s.spellIsCooldownStartedOnEvent(spell) {
+		s.startCreatureCooldownOnHold(m, spell)
+	}
 	log := protocol.NewBuffer(32)
 	log.WritePackedGUID(m.GUID)
 	log.WriteU32(spell.ID)
@@ -15084,6 +15090,132 @@ func (s *Server) recordCreatureSpellCooldown(m *creatureMotion, spell wotlk.Spel
 	}
 }
 
+// startCreatureCooldownOnHold mirrors the onHold arm of
+// SpellHistory::StartCooldown (SpellHistory.cpp:296-304, 336-356) for
+// a creature owner: a cooldown-started-on-event spell parks an
+// infinity entry (category infinity only when the category cooldown
+// is positive; no entry when both are non-positive) until
+// SendCooldownEvent releases it. recordCreatureSpellCooldown exempts
+// these spells at cast time, so without this park a creature could
+// recast while its gameobject/aura/minion is still active. The
+// player twin is startSpellCooldownOnHold (spells.go).
+func (s *Server) startCreatureCooldownOnHold(m *creatureMotion, spell wotlk.Spell) {
+	if s == nil || m == nil {
+		return
+	}
+	now := time.Now()
+	infEnd := now.Add(infinityCooldownDuration)
+	categoryEnd := now
+	if spell.CategoryRecoveryTime > 0 {
+		categoryEnd = infEnd
+	}
+	end := categoryEnd
+	if spell.RecoveryTime > 0 {
+		end = infEnd
+	}
+	if end.Equal(now) {
+		return
+	}
+	s.pruneCreatureSpellCooldowns(m, now)
+	if m.SpellCooldowns == nil {
+		m.SpellCooldowns = make(map[uint32]time.Time)
+	}
+	m.SpellCooldowns[spell.ID] = end
+	if spell.Category != 0 && spell.CategoryRecoveryTime > 0 {
+		if m.SpellCategoryCooldowns == nil {
+			m.SpellCategoryCooldowns = make(map[uint32]time.Time)
+		}
+		if m.SpellCooldownCategories == nil {
+			m.SpellCooldownCategories = make(map[uint32]uint32)
+		}
+		if m.SpellCooldownCategoryEnds == nil {
+			m.SpellCooldownCategoryEnds = make(map[uint32]time.Time)
+		}
+		m.SpellCategoryCooldowns[spell.Category] = categoryEnd
+		m.SpellCooldownCategories[spell.ID] = spell.Category
+		m.SpellCooldownCategoryEnds[spell.ID] = categoryEnd
+	}
+}
+
+// sendCreatureCooldownEvent mirrors SpellHistory::SendCooldownEvent
+// (SpellHistory.cpp:364-392) for a creature owner: a different spell
+// holding this category's cooldown releases first, then the spell's
+// real finite cooldown starts. No packet for a wild creature; a
+// pet/guardian owner's player receives SMSG_COOLDOWN_EVENT
+// (SpellHistory sends to GetPlayerOwner). Spell mods have no
+// creature model (recordCreatureSpellCooldown precedent).
+func (s *Server) sendCreatureCooldownEvent(m *creatureMotion, spell wotlk.Spell) {
+	if s == nil || m == nil {
+		return
+	}
+	if spell.Category != 0 {
+		for holderID, categoryID := range m.SpellCooldownCategories {
+			if categoryID == spell.Category && holderID != spell.ID {
+				if s.Data != nil {
+					if holder, found, err := s.Data.Spell(holderID); err == nil && found {
+						s.startCreatureRealCooldown(m, holder)
+					}
+				}
+				break
+			}
+		}
+	}
+	if m.OwnerGUID != 0 {
+		if owner := s.findSessionByGUID(m.OwnerGUID); owner != nil {
+			_ = owner.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(m.GUID, spell.ID), true)
+		}
+	}
+	s.startCreatureRealCooldown(m, spell)
+}
+
+// startCreatureRealCooldown is the finite tail of
+// SpellHistory::StartCooldown for a creature: the infinity entry is
+// replaced by the real RecoveryTime/CategoryRecoveryTime ends, or
+// erased when both are non-positive.
+func (s *Server) startCreatureRealCooldown(m *creatureMotion, spell wotlk.Spell) {
+	now := time.Now()
+	cooldownMs := int64(spell.RecoveryTime)
+	if cooldownMs < 0 {
+		cooldownMs = 0
+	}
+	categoryMs := int64(spell.CategoryRecoveryTime)
+	if categoryMs < 0 {
+		categoryMs = 0
+	}
+	if cooldownMs == 0 && categoryMs == 0 {
+		delete(m.SpellCooldowns, spell.ID)
+		if categoryID := m.SpellCooldownCategories[spell.ID]; categoryID != 0 {
+			delete(m.SpellCategoryCooldowns, categoryID)
+		}
+		delete(m.SpellCooldownCategories, spell.ID)
+		delete(m.SpellCooldownCategoryEnds, spell.ID)
+		return
+	}
+	if m.SpellCooldowns == nil {
+		m.SpellCooldowns = make(map[uint32]time.Time)
+	}
+	if cooldownMs > 0 {
+		m.SpellCooldowns[spell.ID] = now.Add(time.Duration(cooldownMs) * time.Millisecond)
+	} else {
+		m.SpellCooldowns[spell.ID] = now.Add(time.Duration(categoryMs) * time.Millisecond)
+	}
+	if categoryMs > 0 && spell.Category != 0 {
+		catEnd := now.Add(time.Duration(categoryMs) * time.Millisecond)
+		if m.SpellCategoryCooldowns == nil {
+			m.SpellCategoryCooldowns = make(map[uint32]time.Time)
+		}
+		if m.SpellCooldownCategories == nil {
+			m.SpellCooldownCategories = make(map[uint32]uint32)
+		}
+		if m.SpellCooldownCategoryEnds == nil {
+			m.SpellCooldownCategoryEnds = make(map[uint32]time.Time)
+		}
+		m.SpellCategoryCooldowns[spell.Category] = catEnd
+		m.SpellCooldownCategories[spell.ID] = spell.Category
+		m.SpellCooldownCategoryEnds[spell.ID] = catEnd
+	}
+}
+
 // checkCreatureSpellCasterState mirrors the caster-state block of
 // Spell::CheckCast (Spell.cpp:5298-5314) for creature casters: the
 // CasterAuraState / CasterAuraStateNot / CasterAuraSpell /
@@ -18566,8 +18698,9 @@ func init() {
 	// loops fire regardless of range) + sub-25%-HP healing-potion
 	// 15503 self-cast latch (OnDamageTaken(9), per-guid one-shot, reset
 	// per engagement). The wing-clip 44286 machine (ATTACK_DISTANCE
-	// gate), the freezing-trap 44136 machine (ATTACK_DISTANCE gate +
-	// gameobject lookup — no bridges), the sliver-pet NPC 24552 summon
+	// gate) and the freezing-trap 44136 machine (GetGameObject
+	// one-trap check, Unit.cpp:5199) are ported; the sliver-pet NPC
+	// 24552 summon
 	// (stays out: the Reset-time pet-existence check via ObjectAccessor::
 	// GetUnit has no GUID-liveness bridge — an unconditional summon would
 	// duplicate slivers every reset; the summon bridge itself is live),

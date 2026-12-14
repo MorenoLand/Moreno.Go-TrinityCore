@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/rand"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,6 +18,7 @@ const (
 	gameObjectUpdateFlags          uint16 = 0x0350
 	gameObjectValuesCount                 = 18
 	transportGameObjectUpdateFlags uint16 = 0x0252
+	gameObjectCreatedBy                   = 6 // OBJECT_FIELD_CREATED_BY (UpdateFields.h:397), size 2
 	gameObjectDisplayID                   = 8
 	gameObjectFlags                       = 9
 	gameObjectParentRotation              = 10
@@ -86,6 +88,7 @@ type dynamicGameObjectState struct {
 	LastUsedScriptID      uint32
 	LastUsedScriptIDKnown bool
 	OwnerGUID             uint64
+	OwnerListed           bool   // in the owner's m_gameObj list (Unit::AddGameObject, Unit.cpp:5208); owner-stamped-but-unlisted GOs (transmitted chest/default, creature ritual) are invisible to GetGameObject/RemoveGameObject(spellid)/RemoveAllGameObjects
 	SpellID               uint32 // creating spell, for Spell::cancel's RemoveGameObject(spellId) sweep (Spell.cpp:3255)
 	FishingHandled        bool
 	FishingUses           uint32
@@ -160,6 +163,7 @@ type gameObjectSpawn struct {
 	TransportY        float32
 	TransportZ        float32
 	TransportO        float32
+	OwnerGUID         uint64 // OBJECT_FIELD_CREATED_BY wire leg of SetOwnerGUID (GameObject.h:130)
 }
 
 func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerState, includeTransportRoots bool, observer *session) (*protocol.Packet, int, error) {
@@ -298,6 +302,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		}
 		spawn := gameObjectSpawn{
 			GUID:           dyn.LowGUID,
+			OwnerGUID:      dyn.OwnerGUID,
 			Entry:          dyn.Entry,
 			Map:            dyn.Map,
 			X:              dyn.X,
@@ -360,6 +365,8 @@ func buildGameObjectUpdate(spawn gameObjectSpawn) []byte {
 	values[2] = gameObjectTypeMask
 	values[objectFieldEntry] = spawn.Entry
 	values[4] = math.Float32bits(spawn.Size)
+	values[gameObjectCreatedBy] = uint32(spawn.OwnerGUID)
+	values[gameObjectCreatedBy+1] = uint32(spawn.OwnerGUID >> 32)
 	values[gameObjectDisplayID] = spawn.DisplayID
 	values[gameObjectFlags] = spawn.Flags
 	values[gameObjectParentRotation] = math.Float32bits(spawn.ParentRotation[0])
@@ -429,6 +436,8 @@ func buildTransportGameObjectUpdate(spawn gameObjectSpawn, updateType uint8) []b
 	values[2] = gameObjectTypeMask
 	values[objectFieldEntry] = spawn.Entry
 	values[4] = math.Float32bits(spawn.Size)
+	values[gameObjectCreatedBy] = uint32(spawn.OwnerGUID)
+	values[gameObjectCreatedBy+1] = uint32(spawn.OwnerGUID >> 32)
 	values[gameObjectDisplayID] = spawn.DisplayID
 	values[gameObjectFlags] = spawn.Flags
 	values[gameObjectParentRotation] = math.Float32bits(spawn.ParentRotation[0])
@@ -2013,6 +2022,7 @@ func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {
 
 	spawn := gameObjectSpawn{
 		GUID:           dyn.LowGUID,
+		OwnerGUID:      dyn.OwnerGUID,
 		Entry:          dyn.Entry,
 		Map:            dyn.Map,
 		X:              dyn.X,
@@ -2085,7 +2095,7 @@ func (s *session) spawnFishingBobber(ctx context.Context, target protocol.SpellT
 		}
 	}
 	lowGUID := s.server.nextDynamicGameObjectLowGUID()
-	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, SpellID: spellID, Map: s.player.Map, InstanceID: s.player.InstanceID, X: target.Destination.X, Y: target.Destination.Y, Z: target.Destination.Z, Orientation: s.player.Orientation, State: GameObjectStateActive, Type: GameObjectTypeFishingNode, DisplayID: displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: s.currentPlayerPhaseMask(), IsRuntimeSpawn: true}
+	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: true, SpellID: spellID, Map: s.player.Map, InstanceID: s.player.InstanceID, X: target.Destination.X, Y: target.Destination.Y, Z: target.Destination.Z, Orientation: s.player.Orientation, State: GameObjectStateActive, Type: GameObjectTypeFishingNode, DisplayID: displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: s.currentPlayerPhaseMask(), IsRuntimeSpawn: true}
 	// SpellEffects.cpp:4982-4999: the bobber's lifetime is the spell
 	// duration shortened by a lastSec roll (urand(0,2) -> {3,7,13}s), and
 	// the bite lands FISHING_BOBBER_READY_TIME (5s, GameObject.h:77) before
@@ -2224,7 +2234,7 @@ func (s *session) handleEffectTransmitted(ctx context.Context, target protocol.S
 	if size <= 0 {
 		size = 1.0
 	}
-	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, SpellID: spell.ID, Map: s.player.Map, InstanceID: s.player.InstanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: s.currentPlayerPhaseMask(), IsRuntimeSpawn: true}
+	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: tmpl.goType == GameObjectTypeRitual || tmpl.goType == GameObjectTypeDuelArbiter, SpellID: spell.ID, Map: s.player.Map, InstanceID: s.player.InstanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: s.currentPlayerPhaseMask(), IsRuntimeSpawn: true}
 	if tmpl.goType == GameObjectTypeRitual {
 		// SpellEffects.cpp:5003-5005 (GAMEOBJECT_TYPE_SUMMONING_RITUAL, player
 		// caster only): the caster counts as the first unique user from summon
@@ -2291,7 +2301,7 @@ func (s *Server) creatureEffectTransmitted(ctx context.Context, m *creatureMotio
 	if size <= 0 {
 		size = 1.0
 	}
-	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: m.GUID, SpellID: spell.ID, Map: m.Map, InstanceID: m.InstanceID, X: x, Y: y, Z: z, Orientation: m.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: m.PhaseMask, IsRuntimeSpawn: true}
+	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: m.GUID, OwnerListed: tmpl.goType == GameObjectTypeDuelArbiter, SpellID: spell.ID, Map: m.Map, InstanceID: m.InstanceID, X: x, Y: y, Z: z, Orientation: m.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: m.PhaseMask, IsRuntimeSpawn: true}
 	// SpellEffects.cpp:5019: the object's respawn time is the spell duration;
 	// a runtime spawn with a positive duration despawns when it elapses.
 	if spell.DurationIndex > 0 && s.Data != nil {
@@ -2339,6 +2349,8 @@ func (s *session) cancelFishingBobber() {
 	s.server.objectsMu.Lock()
 	if st := s.server.gameObjectStateLocked(s.player.Map, s.player.InstanceID, guid); st != nil {
 		st.FishingHandled = true
+		st.OwnerGUID = 0 // spellid sweep clears the owner link before Delete (Unit.cpp:5273): no slot/aura/cooldown legs
+		st.OwnerListed = false
 		mapID, instanceID = st.Map, st.InstanceID
 		found = true
 	}
@@ -2363,28 +2375,40 @@ func (s *session) cancelFishingBobber() {
 // spawns carry OwnerGUID 0 and never match, like C++'s wild-summoned
 // objects that never enter m_gameObj (SpellEffects.cpp:3585).
 func (s *Server) gameObjectByOwnerSpell(ownerGUID uint64, spellID uint32) uint64 {
-	if s == nil || ownerGUID == 0 || spellID == 0 {
+	if s == nil || ownerGUID == 0 {
 		return 0
 	}
+	// First match in m_gameObj (registration) order (Unit.cpp:5201-5203);
+	// registration order is LowGUID order (monotonic allocator). No
+	// spellId-0 special case: 0 matches the first listed GO with no
+	// creating spell (Lua/SmartAI SummonGameObject). Owner-stamped but
+	// unlisted GOs never match (OwnerListed gate).
 	s.objectsMu.RLock()
 	defer s.objectsMu.RUnlock()
-	for _, state := range s.dynamicGameObjects {
-		if state != nil && state.IsRuntimeSpawn && state.OwnerGUID == ownerGUID && state.SpellID == spellID {
-			return state.GUID
-		}
-	}
-	for _, byGUID := range s.instanceGameObjects {
-		for _, state := range byGUID {
-			if state != nil && state.IsRuntimeSpawn && state.OwnerGUID == ownerGUID && state.SpellID == spellID {
-				return state.GUID
+	var best *dynamicGameObjectState
+	consider := func(state *dynamicGameObjectState) {
+		if state != nil && state.IsRuntimeSpawn && state.OwnerListed && state.OwnerGUID == ownerGUID && state.SpellID == spellID {
+			if best == nil || state.LowGUID < best.LowGUID {
+				best = state
 			}
 		}
 	}
-	return 0
+	for _, state := range s.dynamicGameObjects {
+		consider(state)
+	}
+	for _, byGUID := range s.instanceGameObjects {
+		for _, state := range byGUID {
+			consider(state)
+		}
+	}
+	if best == nil {
+		return 0
+	}
+	return best.GUID
 }
 
 // clearGameObjectOwnerSlot mirrors the m_ObjectSlot loop of
-// Unit::RemoveGameObject (Unit.cpp:5244-5251): the slot holding the
+// Unit::RemoveGameObject (Unit.cpp:5233-5240): the slot holding the
 // removed GO's GUID is cleared on the owner — the owning player
 // session's ObjectSlots, or the owning creature motion's. It runs
 // only for the ptr-overload delete (the despawn's owner link is
@@ -2426,6 +2450,16 @@ func (s *Server) clearGameObjectOwnerSlot(ownerGUID, guid uint64, mapID, instanc
 // (SpellAuras.cpp:611-613). The channel-cleanup leg below
 // and the Lua RemoveGameObject bridge share this sweep.
 func (s *Server) removeGameObjectsByOwnerSpell(ownerGUID uint64, spellID uint32) {
+	s.removeGameObjectsByOwnerSpellDel(ownerGUID, spellID, true)
+}
+
+// removeGameObjectsByOwnerSpellDel is the del-aware form: del=false
+// (Unit.cpp:5274) unregisters only — owner link cleared, GO stays in
+// the world, respawn timer untouched. Only listed GOs are swept;
+// owner-stamped-but-unlisted GOs are invisible to this overload.
+// Despawn order is registration (LowGUID) order, the m_gameObj
+// front-to-back walk.
+func (s *Server) removeGameObjectsByOwnerSpellDel(ownerGUID uint64, spellID uint32, del bool) {
 	if s == nil || ownerGUID == 0 {
 		return
 	}
@@ -2433,13 +2467,15 @@ func (s *Server) removeGameObjectsByOwnerSpell(ownerGUID uint64, spellID uint32)
 		mapID      uint32
 		instanceID uint32
 		guid       uint64
+		lowGUID    uint32
 	}
 	var refs []goRef
 	s.objectsMu.Lock()
 	collect := func(state *dynamicGameObjectState) {
-		if state != nil && state.IsRuntimeSpawn && state.OwnerGUID == ownerGUID && (spellID == 0 || state.SpellID == spellID) {
+		if state != nil && state.IsRuntimeSpawn && state.OwnerListed && state.OwnerGUID == ownerGUID && (spellID == 0 || state.SpellID == spellID) {
 			state.OwnerGUID = 0 // C++ clears the owner link before Delete (Unit.cpp:5273)
-			refs = append(refs, goRef{mapID: state.Map, instanceID: state.InstanceID, guid: state.GUID})
+			state.OwnerListed = false
+			refs = append(refs, goRef{mapID: state.Map, instanceID: state.InstanceID, guid: state.GUID, lowGUID: state.LowGUID})
 		}
 	}
 	for _, state := range s.dynamicGameObjects {
@@ -2451,6 +2487,10 @@ func (s *Server) removeGameObjectsByOwnerSpell(ownerGUID uint64, spellID uint32)
 		}
 	}
 	s.objectsMu.Unlock()
+	if !del {
+		return
+	}
+	sort.Slice(refs, func(i, j int) bool { return refs[i].lowGUID < refs[j].lowGUID })
 	for _, ref := range refs {
 		s.despawnDynamicGameObjectInInstance(ref.mapID, ref.instanceID, ref.guid)
 	}
@@ -2472,13 +2512,15 @@ func (s *Server) removeAllGameObjectsByOwner(ownerGUID uint64) {
 		mapID      uint32
 		instanceID uint32
 		guid       uint64
+		lowGUID    uint32
 	}
 	var refs []goRef
 	s.objectsMu.Lock()
 	collect := func(state *dynamicGameObjectState) {
-		if state != nil && state.IsRuntimeSpawn && state.OwnerGUID == ownerGUID {
+		if state != nil && state.IsRuntimeSpawn && state.OwnerListed && state.OwnerGUID == ownerGUID {
 			state.OwnerGUID = 0 // C++ clears the owner link before Delete (Unit.cpp:5293)
-			refs = append(refs, goRef{mapID: state.Map, instanceID: state.InstanceID, guid: state.GUID})
+			state.OwnerListed = false
+			refs = append(refs, goRef{mapID: state.Map, instanceID: state.InstanceID, guid: state.GUID, lowGUID: state.LowGUID})
 		}
 	}
 	for _, state := range s.dynamicGameObjects {
@@ -2490,8 +2532,82 @@ func (s *Server) removeAllGameObjectsByOwner(ownerGUID uint64) {
 		}
 	}
 	s.objectsMu.Unlock()
+	sort.Slice(refs, func(i, j int) bool { return refs[i].lowGUID < refs[j].lowGUID })
 	for _, ref := range refs {
 		s.despawnDynamicGameObjectInInstance(ref.mapID, ref.instanceID, ref.guid)
+	}
+}
+
+// detachGameObjectFromOwner mirrors Unit::RemoveGameObject(gameObj,
+// false) (Unit.cpp:5226-5261 with del=false): the owner link and list
+// membership clear, the owner's slot clears, a spell-created GO strips
+// the creating spell's auras from the owner and releases the owner's
+// cooldown-on-event infinity — but the GO itself stays in the world
+// (Headless Horseman pumpkin/soil, boss_headless_horseman.cpp:320-323).
+// No-op when the GO has no owner (the owner-mismatch guard,
+// Unit.cpp:5228, in GUID form).
+func (s *Server) detachGameObjectFromOwner(guid uint64) {
+	if s == nil || guid == 0 {
+		return
+	}
+	var ownerGUID uint64
+	var spellID uint32
+	var mapID, instanceID uint32
+	s.objectsMu.Lock()
+	find := func(state *dynamicGameObjectState) {
+		if state != nil && state.GUID == guid && state.OwnerGUID != 0 {
+			ownerGUID, spellID = state.OwnerGUID, state.SpellID
+			mapID, instanceID = state.Map, state.InstanceID
+			state.OwnerGUID = 0
+			state.OwnerListed = false
+		}
+	}
+	find(s.dynamicGameObjects[guid])
+	if ownerGUID == 0 {
+		for _, byGUID := range s.instanceGameObjects {
+			find(byGUID[guid])
+			if ownerGUID != 0 {
+				break
+			}
+		}
+	}
+	s.objectsMu.Unlock()
+	if ownerGUID == 0 {
+		return
+	}
+	s.clearGameObjectOwnerSlot(ownerGUID, guid, mapID, instanceID)
+	s.stripGameObjectOwnerSpell(mapID, instanceID, ownerGUID, spellID)
+}
+
+// stripGameObjectOwnerSpell is the shared spell leg of
+// Unit::RemoveGameObject(ptr, del) (Unit.cpp:5243-5252):
+// RemoveAurasDueToSpell(spellid) unconditionally, then
+// SendCooldownEvent when the spell is cooldown-started-on-event.
+// The owner resolves map-scoped (GameObject::RemoveFromOwner's
+// ObjectAccessor lookup, GameObject.cpp:188-205): a player owner on
+// another map/instance gets no legs. The aura strip does not need
+// the spell row; only the release lookup does.
+func (s *Server) stripGameObjectOwnerSpell(mapID, instanceID uint32, ownerGUID uint64, spellID uint32) {
+	if spellID == 0 || ownerGUID == 0 {
+		return
+	}
+	if owner := s.findSessionByGUID(ownerGUID); owner != nil && owner.playerGUID == ownerGUID {
+		if owner.player == nil || owner.player.Map != mapID || owner.player.InstanceID != instanceID {
+			return
+		}
+		owner.removeAuraWithMode(spellID, auraRemoveByDefault)
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(spellID); err == nil && found && s.spellIsCooldownStartedOnEvent(spell) {
+				owner.sendSpellCooldownEvent(spell)
+			}
+		}
+	} else if m := s.findCreatureMotion(mapID, instanceID, ownerGUID); m != nil {
+		s.removeCreatureAuraWithMode(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: ownerGUID}, spellID, auraRemoveByDefault)
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(spellID); err == nil && found && s.spellIsCooldownStartedOnEvent(spell) {
+				s.sendCreatureCooldownEvent(m, spell)
+			}
+		}
 	}
 }
 
@@ -2546,25 +2662,16 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 	s.objectsMu.Unlock()
 
 	if removed {
-		// Unit::RemoveGameObject (Unit.cpp:5244-5251): the m_ObjectSlot
+		// Unit::RemoveGameObject (Unit.cpp:5233-5240): the m_ObjectSlot
 		// holding this GO's GUID is cleared on the owner.
 		s.clearGameObjectOwnerSlot(ownerGUID, guid, mapID, instanceID)
-		// Unit::RemoveGameObject (Unit.cpp:5254-5262): the instance
+		// Unit::RemoveGameObject (Unit.cpp:5243-5252): the instance
 		// twin's strip+release legs — a spell-created GO strips the
 		// creating spell's auras from the owner, then releases the
 		// owner's infinity cooldown. Ownerless BG banners route here
 		// with no owner, so the legs stay vacuous for them; an owned
 		// GO deleted via .gobject delete previously skipped them.
-		if spellID != 0 && ownerGUID != 0 && s.Data != nil {
-			if owner := s.findSessionByGUID(ownerGUID); owner != nil && owner.playerGUID == ownerGUID {
-				owner.removeAuraWithMode(spellID, auraRemoveByDefault)
-				if spell, found, err := s.Data.Spell(spellID); err == nil && found && s.spellIsCooldownStartedOnEvent(spell) {
-					owner.sendSpellCooldownEvent(spell)
-				}
-			} else if s.findCreatureMotion(mapID, instanceID, ownerGUID) != nil {
-				s.removeCreatureAuraWithMode(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: ownerGUID}, spellID, auraRemoveByDefault)
-			}
-		}
+		s.stripGameObjectOwnerSpell(mapID, instanceID, ownerGUID, spellID)
 	}
 
 	// SMSG_FISH_ESCAPED is the FISHINGNODE bite-timeout arm only

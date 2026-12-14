@@ -4593,9 +4593,10 @@ func (s *Server) smartActionKillUnit(ctx context.Context, motion *creatureMotion
 // template logs and returns nil in C++, Object.cpp:2071-2075),
 // the dynamic-GO allocator, the summoner's phase mask, the timed
 // despawn (time.AfterFunc, the gobject-add-temp precedent),
-// OwnerGUID on the dyn state. The summonType-0 corpse-despawn leg
-// has no Go twin (no summoner-death GO sweep) — both types take
-// the same timed path. TDB 26091: 226 rows, 174 live (src0+9);
+// OwnerGUID + OwnerListed on the dyn state for type 0 only
+// (Object.cpp:2086-2089; type 1 / GO-source rows are ownerless and
+// unlisted). The type-0 corpse-despawn leg rides the listed sweep
+// at summoner removal (removeAllGameObjectsByOwner), not at death. TDB 26091: 226 rows, 174 live (src0+9);
 // targets POSITION (154), SELF (18), CLOSEST_GAMEOBJECT (2);
 // summonType 0 on 172 live rows, 1 on 2; despawn 0-999990s. The
 // 52 src-1 GO-source rows fire from GO SmartAI states now that GO
@@ -4614,6 +4615,14 @@ func (s *Server) smartActionSummonGO(ctx context.Context, motion *creatureMotion
 		s.motionMu.Lock()
 		mapID, instanceID, ownerGUID := motion.Map, motion.InstanceID, motion.GUID
 		phaseMask := motion.PhaseMask
+		// WorldObject::SummonGameObject (Object.cpp:2086-2089): only a
+		// unit base with TIMED_OR_CORPSE_DESPAWN (type 0) AddGameObjects
+		// — owner-stamped and listed. Type 1 and GO-source rows get
+		// neither (SetSpawnedByDefault(false) only).
+		listed := !motion.BaseIsGameObject && ev.row.actionParam3 == 0
+		if !listed {
+			ownerGUID = 0
+		}
 		s.motionMu.Unlock()
 		lowGUID := s.nextDynamicGameObjectLowGUID()
 		newGUID := gameObjectGUID(lowGUID, ev.row.actionParam1)
@@ -4622,7 +4631,7 @@ func (s *Server) smartActionSummonGO(ctx context.Context, motion *creatureMotion
 			size = 1.0
 		}
 		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: ev.row.actionParam1, OwnerGUID: ownerGUID, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: ev.row.actionParam1, OwnerGUID: ownerGUID, OwnerListed: listed, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
 		if ev.row.actionParam2 > 0 {
 			dyn.DespawnTimer = time.AfterFunc(time.Duration(ev.row.actionParam2)*time.Second, func() {
 				s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)

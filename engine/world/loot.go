@@ -4376,6 +4376,7 @@ func (s *session) despawnFullyLootedChestOrGoober(goState *dynamicGameObjectStat
 		}
 		spawn := gameObjectSpawn{
 			GUID:           goState.LowGUID,
+			OwnerGUID:      goState.OwnerGUID,
 			Entry:          goState.Entry,
 			Map:            goState.Map,
 			X:              goState.X,

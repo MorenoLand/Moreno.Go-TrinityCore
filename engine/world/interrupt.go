@@ -238,17 +238,10 @@ func (s *session) handleEffectInterruptCast(ctx context.Context, targetGUID uint
 			}
 			s.sendInterruptCastLog(interruptSpell.ID, targetGUID, in.spellID)
 			if in.channeled {
-				// Spell::cancel CASTING arm + tail (Spell.cpp:3227-3238,
-				// 3248-3253): the same cleanup composition as
-				// interruptCurrentChannel — the channeled spell's owned
-				// auras come off the caster and target, its summoned game
-				// objects and dynamic objects despawn — before
-				// SendChannelUpdate(0), SendInterrupted(0), and
-				// SendCastResult(INTERRUPTED).
-				targetSess.removeChannelGameObjects(in.spellID)
-				if targetSess.server != nil {
-					targetSess.server.despawnCasterDynObjects(targetSess.playerGUID, in.spellID)
-				}
+				// Spell::cancel CASTING arm (Spell.cpp:3227-3238): the
+				// channeled spell's owned auras come off the caster and
+				// target, then SendChannelUpdate(0); the tail sweeps run
+				// after SendInterrupted/SendCastResult below.
 				if in.channel != nil {
 					targetSess.expireChannelAuras(in.channel)
 				}
@@ -258,12 +251,20 @@ func (s *session) handleEffectInterruptCast(ctx context.Context, targetGUID uint
 			}
 			targetSess.sendInterrupted(in.castID, in.spellID, 0)
 			_ = targetSess.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(in.castID, in.spellID, spellFailedInterrupted), true)
-			// Spell::cancel tail (Spell.cpp:3248-3250): the RemoveDynObject
-			// arm has no channeled gate — cancelling a recast mid-cast
-			// also removes the previous cast's dynamic object of the same
-			// spell (interruptCurrentCast carries the same leg).
-			if !in.channeled && targetSess.server != nil {
+			// Spell::cancel tail (Spell.cpp:3251-3255): RemoveDynObject
+			// has no channeled gate — cancelling a recast mid-cast also
+			// removes the previous cast's dynamic object of the same
+			// spell; RemoveGameObject gates on IsChanneled() only, so a
+			// channeled spell interrupted in PREPARING still sweeps.
+			if targetSess.server != nil {
 				targetSess.server.despawnCasterDynObjects(targetSess.playerGUID, in.spellID)
+				if in.channeled {
+					targetSess.removeChannelGameObjects(in.spellID)
+				} else if targetSess.server.Data != nil {
+					if spell, found, err := targetSess.server.Data.Spell(in.spellID); err == nil && found && isChanneledSpell(spell) {
+						targetSess.server.removeGameObjectsByOwnerSpell(targetSess.playerGUID, in.spellID)
+					}
+				}
 			}
 		}
 	}
@@ -320,6 +321,14 @@ func (s *Server) interruptCreatureCancelTail(m *creatureMotion, spellID uint32, 
 		return
 	}
 	s.despawnCasterDynObjects(m.GUID, spellID)
+	// The GO arm gates on IsChanneled() only (Spell.cpp:3254): a
+	// channeled spell cancelled in PREPARING (channeled=false here)
+	// still sweeps the previous cast's gameobject.
+	if !channeled && s.Data != nil {
+		if spell, found, err := s.Data.Spell(spellID); err == nil && found && isChanneledSpell(spell) {
+			channeled = true
+		}
+	}
 	if channeled {
 		s.removeGameObjectsByOwnerSpell(m.GUID, spellID)
 	}

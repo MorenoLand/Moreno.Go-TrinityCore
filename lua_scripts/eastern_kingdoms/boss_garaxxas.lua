@@ -67,13 +67,11 @@
 --   (ATTACK_DISTANCE 5.0f, ObjectDefines.h) — victim-distance gate
 --   is bridged (IsWithinDist, maiden precedent). C++ gates melee to
 --   the same branch; Lua melee is engine-driven regardless.
--- Unmodeled (documented-only, no bridges on the Lua surface):
--- - Freezing-trap machine (DoCastVictim(SPELL_FREEZING_TRAP 44136)
---   15000ms init -> 15000ms loop, with the me->GetGameObject(
---   SPELL_FREEZING_TRAP) one-trap-at-a-time re-arm to 2500ms) —
---   within-ATTACK_DISTANCE gate is now bridgeable but the
---   gameobject one-trap-at-a-time check is not; a straight 15000ms
---   cast would double-trap, so the arm stays out.
+-- - Freezing-trap machine PORTED: DoCastVictim(SPELL_FREEZING_TRAP
+--   44136) 15000ms init; on fire, me->GetGameObject(SPELL_FREEZING_
+--   TRAP) (bridged, Unit.cpp:5199) re-arms 2500ms while a trap GO
+--   lives (one trap at a time), else cast + 15000ms. Same
+--   ATTACK_DISTANCE gate as wing clip.
 -- - Reset's sliver-pet leg PORTED (boss_priestess_delrissa.cpp:1050-
 --   1057): the ObjectAccessor::GetUnit(m_uiPetGUID) liveness check
 --   is twinned by FindNearestCreature(24552, 100.0) — the sliver
@@ -102,6 +100,7 @@ local SPELL_SHOOT = 15620
 local SPELL_CONCUSSIVE_SHOT = 27634
 local SPELL_MULTI_SHOT = 31942
 local SPELL_WING_CLIP = 44286
+local SPELL_FREEZING_TRAP = 44136
 local SPELL_HEALING_POTION = 15503
 local NPC_SLIVER = 24552
 
@@ -180,6 +179,20 @@ local function onWingClip(creature, guid)
     end
 end
 
+local function onFreezingTrap(creature, guid)
+    local victim = creature:GetVictim()
+    if victim and creature:GetDistance(victim) - creature:GetCombatReach() - victim:GetCombatReach() < 5 then
+        if creature:GetGameObject(SPELL_FREEZING_TRAP) then
+            schedule(guid, "freezingtrap", 2500, function() onFreezingTrap(creature, guid) end)
+        else
+            creature:CastSpell(victim, SPELL_FREEZING_TRAP)
+            schedule(guid, "freezingtrap", 15000, function() onFreezingTrap(creature, guid) end)
+        end
+    else
+        schedule(guid, "freezingtrap", 1, function() onFreezingTrap(creature, guid) end)
+    end
+end
+
 local function onEnterCombat(_, creature)
     local guid = creature:GetGUIDLow()
     cancelTimers(guid)
@@ -189,6 +202,7 @@ local function onEnterCombat(_, creature)
     schedule(guid, "concussiveshot", 8000, function() onConcussiveShot(creature, guid) end)
     schedule(guid, "multishot", 10000, function() onMultiShot(creature, guid) end)
     schedule(guid, "wingclip", 4000, function() onWingClip(creature, guid) end)
+    schedule(guid, "freezingtrap", 15000, function() onFreezingTrap(creature, guid) end)
 end
 
 local function onCombatEnd(_, creature)

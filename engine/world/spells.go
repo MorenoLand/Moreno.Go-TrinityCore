@@ -36264,6 +36264,10 @@ func (s *session) cancelNextSwingSpell() {
 	// SendCastResult(INTERRUPTED) fire.
 	s.sendInterrupted(q.CastID, q.SpellID, 0)
 	_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(q.CastID, q.SpellID, spellFailedInterrupted), true)
+	// Spell::cancel tail (Spell.cpp:3253), as in cancelAutoRepeatOnInterrupt.
+	if s.server != nil {
+		s.server.despawnCasterDynObjects(s.playerGUID, q.SpellID)
+	}
 }
 
 // finishNextSwingCast consumes a queued on-next-swing spell on the main-hand
@@ -36311,9 +36315,17 @@ func (s *session) interruptCurrentCast() {
 		_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedInterrupted), true)
 		// Spell::cancel (Spell.cpp:3251-3255): the RemoveDynObject arm has
 		// no channeled gate — cancelling a recast mid-cast also removes
-		// the previous cast's dynamic object of the same spell.
+		// the previous cast's dynamic object of the same spell. The
+		// RemoveGameObject arm gates on IsChanneled() only, not state:
+		// a channeled spell cancelled mid-cast-time still deletes the
+		// previous cast's gameobject.
 		if s.server != nil {
 			s.server.despawnCasterDynObjects(s.playerGUID, spellID)
+			if s.server.Data != nil {
+				if spell, found, err := s.server.Data.Spell(spellID); err == nil && found && isChanneledSpell(spell) {
+					s.server.removeGameObjectsByOwnerSpell(s.playerGUID, spellID)
+				}
+			}
 		}
 		return
 	}
@@ -36411,6 +36423,17 @@ func (s *session) interruptDelayedCastsForSpell(spellID uint32) {
 	for _, c := range cancelled {
 		s.sendInterrupted(c.castID, c.spellID, 0)
 		_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(c.castID, c.spellID, spellFailedInterrupted), true)
+		// Spell::cancel tail (Spell.cpp:3251-3255) runs in DELAYED state
+		// too: RemoveDynObject ungated, RemoveGameObject for a channeled
+		// spell — a previous cast's patch/GO of the same spell dies.
+		if s.server != nil {
+			s.server.despawnCasterDynObjects(s.playerGUID, c.spellID)
+			if s.server.Data != nil {
+				if spell, found, err := s.server.Data.Spell(c.spellID); err == nil && found && isChanneledSpell(spell) {
+					s.server.removeGameObjectsByOwnerSpell(s.playerGUID, c.spellID)
+				}
+			}
+		}
 	}
 }
 
@@ -36427,9 +36450,16 @@ func (s *session) cancelAutoRepeatOnInterrupt() {
 	if s == nil || s.autoRepeatSpell == 0 {
 		return
 	}
+	spellID := s.autoRepeatSpell
 	s.autoRepeatSpell = 0
 	s.autoRepeatTarget = 0
 	s.sendAutoRepeatCancel(s.playerGUID)
+	// Spell::cancel tail (Spell.cpp:3253): the autorepeat slot's cancel
+	// also removes the spell's dynamic objects (vacuous for today's
+	// autorepeat spells, kept for tail completeness).
+	if s.server != nil {
+		s.server.despawnCasterDynObjects(s.playerGUID, spellID)
+	}
 }
 
 // interruptSilencePreventionCasts mirrors AuraEffect::HandleAuraModSilence's
@@ -55028,16 +55058,6 @@ func (s *session) interruptCurrentChannel() {
 	channel.Stopped = true
 	s.castMu.Unlock()
 
-	// Spell::cancel (Spell.cpp:3251-3258): cancelling a channeled spell
-	// removes the game objects the channel summoned
-	// (Unit::RemoveGameObject(spellId, true)) and every dynamic object of
-	// the spell the caster owns (Unit::RemoveDynObject — the channeled
-	// patch dies with the interrupt).
-	s.removeChannelGameObjects(channel.SpellID)
-	if s.server != nil {
-		s.server.despawnCasterDynObjects(s.playerGUID, channel.SpellID)
-	}
-
 	s.expireChannelAuras(channel)
 	s.sendChannelUpdate(0)
 	// Spell::cancel (Spell.cpp:3227-3238): the CASTING-state arm follows
@@ -55049,6 +55069,16 @@ func (s *session) interruptCurrentChannel() {
 	// exactly where C++ sends them.
 	s.sendInterrupted(channel.CastID, channel.SpellID, 0)
 	_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(channel.CastID, channel.SpellID, spellFailedInterrupted), true)
+	// Spell::cancel tail (Spell.cpp:3251-3255), after the CASTING arm's
+	// aura strip and packets: cancelling a channeled spell removes the
+	// game objects the channel summoned (Unit::RemoveGameObject(spellId,
+	// true)) and every dynamic object of the spell the caster owns
+	// (Unit::RemoveDynObject — the channeled patch dies with the
+	// interrupt).
+	s.removeChannelGameObjects(channel.SpellID)
+	if s.server != nil {
+		s.server.despawnCasterDynObjects(s.playerGUID, channel.SpellID)
+	}
 }
 
 // channelTargetAlive answers Spell::update's UpdateChanneledTargetList
@@ -56382,7 +56412,7 @@ func (s *session) handleEffectSummonObject(ctx context.Context, spell wotlk.Spel
 		z = s.player.Z
 	}
 	lowGUID := s.server.nextDynamicGameObjectLowGUID()
-	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, SpellID: spell.ID, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: uint8(goType), DisplayID: uint32(displayID), Size: float32(size), ParentRotation: [4]float32{0, 0, 0, 1}, Faction: s.server.raceFaction(s.player.Race), IsRuntimeSpawn: true, PhaseMask: s.currentPlayerPhaseMask()} // OwnerGUID: Unit::AddGameObject (Unit.cpp:5208-5213); PhaseMask: GameObject::Create takes m_caster->GetPhaseMask() (SpellEffects.cpp:4246)
+	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: true, SpellID: spell.ID, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: uint8(goType), DisplayID: uint32(displayID), Size: float32(size), ParentRotation: [4]float32{0, 0, 0, 1}, Faction: s.server.raceFaction(s.player.Race), IsRuntimeSpawn: true, PhaseMask: s.currentPlayerPhaseMask()} // OwnerGUID: Unit::AddGameObject (Unit.cpp:5208-5213); PhaseMask: GameObject::Create takes m_caster->GetPhaseMask() (SpellEffects.cpp:4246)
 	// GameObject::SetRespawnTime(duration/IN_MILLISECONDS)
 	// (SpellEffects.cpp:4257): the object's lifetime is the spell duration; a
 	// non-positive duration leaves it persistent like C++.
