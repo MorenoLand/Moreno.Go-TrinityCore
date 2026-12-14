@@ -498,31 +498,19 @@ func luaUnitFriendlyMethods(srv *Server, origin func() luaRangeOrigin) map[strin
 	}
 }
 
-// unitCharmedGUID is Unit::GetCharmedGUID (Unit.h:1161): the first
-// entry of the UNIT_FIELD_CHARM list, which Unit::SetCharm
-// (Unit.cpp:6215/6248) adds to / removes from on charm / uncharm.
-// Go keeps only the victim side (motion.CharmerGUID), so the read
-// scans the caller's instance for a motion charmed by this unit.
-// DELTA: C++ list order is charm order; the motions map iterates
-// in map order, so with several charmed units the first match may
-// differ from C++'s first entry.
+// unitCharmedGUID is Unit::GetCharmedGUID (Unit.h:1161), the
+// UNIT_FIELD_CHARM slot. Unit::SetCharm writes it only for a player
+// charmer (Unit.cpp:6211-6226) — a creature charmer's slot is always
+// empty, however many units it charms. The player read is the
+// maintained CharmedGUID field (strip 220), not a victim-side scan:
+// the scan returned a GUID for creature charmers C++ never would,
+// and map-order first among duplicates.
 func (srv *Server) unitCharmedGUID(mapID, instanceID uint32, charmerGUID uint64) uint64 {
 	if srv == nil || charmerGUID == 0 {
 		return 0
 	}
-	srv.motionMu.Lock()
-	motions := srv.motionMapLocked(mapID, instanceID)
-	owned := make([]*creatureMotion, 0, len(motions))
-	for _, cand := range motions {
-		if cand != nil {
-			owned = append(owned, cand)
-		}
-	}
-	srv.motionMu.Unlock()
-	for _, cand := range owned {
-		if cand.CharmerGUID == charmerGUID {
-			return cand.GUID
-		}
+	if sess := srv.findSessionByGUID(charmerGUID); sess != nil && sess.player != nil {
+		return sess.player.CharmedGUID
 	}
 	return 0
 }

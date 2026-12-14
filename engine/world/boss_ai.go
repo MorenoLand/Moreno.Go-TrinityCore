@@ -5666,7 +5666,7 @@ func (s *Server) creatureEffectTaunt(ctx context.Context, m *creatureMotion, spe
 // the caster), and the ExecuteLogEffectSummonObject SMSG_SPELLLOGEXECUTE
 // write (Transmitted-leg format) are twinned. Stay-outs, per arm, are noted
 // at the arm sites (guardian level/follow-angle/27893/slot, minipet
-// immunity, puppet possess charm, vehicle ride cast).
+// immunity, puppet possess passive cap, vehicle ride cast).
 func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion, spell wotlk.Spell, snapshots []creatureDestSnapshot) {
 	if s == nil || m == nil || s.Data == nil {
 		return
@@ -5904,9 +5904,23 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			// under the Puppet/Minion mask, so the owner faction stamp
 			// applies; Puppet::InitStats also sets level to the owner's
 			// level and REACT_PASSIVE — only the react leg is modelable
-			// (no level-stat recompute on motions). The possess charm
-			// (Puppet::InitSummon SetCharmedBy POSSESS) stays out: no
-			// charm model, and the Puppet ctor debug-asserts a player owner.
+			// (no level-stat recompute on motions). Puppet::InitSummon
+			// (TemporarySummon.cpp:464-469) then unconditionally
+			// SetCharmedBy(owner, CHARM_TYPE_POSSESS). The owner on this
+			// creature-caster path is the casting creature, not a
+			// player: the Puppet ctor ASSERTs a player owner
+			// (TemporarySummon.cpp:450-455) and SetCharmedBy ASSERTs a
+			// player possess charmer (Unit.cpp:11771), so the C++
+			// release leg is the charm stamp itself — charmer/faction,
+			// CharmInfo, UNIT_STATE_CHARMED — while the POSSESSED flag,
+			// client control, and PossessSpellInitialize are
+			// playerCharmer-gated (Unit.cpp:11872-11887) and stay out.
+			// charmCreatureFaction with possess=false is exactly that
+			// leg (the spells.go creature-caster MOD_POSSESS fallback
+			// precedent); carried: InitPossessCreateSpells casts up to
+			// MAX_CREATURE_SPELLS (8) passives where the Go charm stamp
+			// caps at MAX_SPELL_CHARM (4). The player-caster puppet
+			// possess lives on the session summon path (pets.go).
 			if summoned := spawnOne(baseX, baseY, baseZ); summoned != nil {
 				stampOwnerFaction(summoned)
 				s.motionMu.Lock()
@@ -5914,6 +5928,7 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				summoned.ReactState = creatureReactPassive
 				summoned.IsPuppet = true
 				s.motionMu.Unlock()
+				s.charmCreatureFaction(ctx, creatureAuraKeyForMotion(summoned), m.GUID, m.Faction, false)
 			}
 		case summonCategoryVehicle:
 			// Vehicle-control arm (SpellEffects.cpp:2361-2400): single Map
@@ -13794,6 +13809,21 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 					continue
 				}
 			}
+			if eff.Aura == spellAuraRaidProcFromCharge || eff.Aura == spellAuraRaidProcFromChargeWithValue {
+				// AuraEffect::HandleRaidProcFromChargeAuraProc /
+				// HandleRaidProcFromChargeWithValueAuraProc
+				// (SpellAuraEffects.cpp:5761-5852) on a creature
+				// holder — a pet's Prayer of Mending / Shiver / Cold
+				// Stare procs here, not in the session loop. The
+				// generic charge consume above already ran (C++
+				// PrepareProcToTrigger, SpellAuras.cpp:2025-2043), so
+				// aura.RemainingCharges is the post-prepare jumps
+				// count; the arm expires the aura itself, so the
+				// spent removal after the effect loop is a no-op
+				// (the jump target is never the holder).
+				s.creatureProcRaidProcFromCharge(ctx, m, key, aura, auraSpell, eff, i)
+				continue
+			}
 			if eff.Aura == spellAuraProcTriggerDamage {
 				s.creatureProcTriggerDamageAuraProc(ctx, m, aura, auraSpell, i, triggerTargetGUID)
 				continue
@@ -13881,6 +13911,90 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 		if spent {
 			s.removeCreatureAura(key, aura.SpellID)
 		}
+	}
+}
+
+// creatureProcRaidProcFromCharge is the creature-holder twin of
+// session.procRaidProcFromCharge (procs.go): the 223/225 charge-jump
+// proc (Shiver, Cold Stare, Prayer of Mending) when the aura holder is
+// a creature. The current aura expires on proc finish; when charges
+// remain and the holder is a pet, the aura jumps to a random raid
+// member or pet of the owner's group (Unit::GetNextRandomRaidMemberOrPet,
+// Unit.cpp:6423-6494 — pet holder anchors on its owner, ungrouped pet
+// jumps back to the owner in radius) with the remaining charge count,
+// then the trigger spell fires on the holder. A non-pet creature
+// holder gets no jump target (Unit.cpp:6432: only a player or a pet
+// resolves an anchor player; the npcbot arm has no Go model) but the
+// expiry and trigger still run. Carried: a pet whose owner session is
+// offline cannot jump (C++ keeps the owner object while the pet is in
+// world), and the jump re-apply rides the owner session's
+// applyAuraToTarget funnel like the player arm — so a creature jump
+// target resolves on the owner's map and drops if the owner is
+// cross-map from the pet (player jump targets are map-independent).
+func (s *Server) creatureProcRaidProcFromCharge(ctx context.Context, m *creatureMotion, key creatureAuraKey, aura *activeAura, auraSpell wotlk.Spell, eff *wotlk.SpellEffect, effIndex int) {
+	if s == nil || m == nil || aura == nil || eff == nil {
+		return
+	}
+	triggerSpellID, ok := raidProcTriggerSpellID(auraSpell, eff)
+	if !ok {
+		return
+	}
+	// Capture live aura state before the expiry below drops the record.
+	jumps := aura.RemainingCharges
+	casterGUID := aura.CasterGUID
+	spellID := aura.SpellID
+	schoolMask := aura.SchoolMask
+	durationMs := aura.DurationMs
+	amount := aura.Amount
+	if effIndex >= 0 && effIndex < len(aura.Amounts) && aura.Amounts[effIndex] > 0 {
+		amount = uint32(aura.Amounts[effIndex])
+	}
+	// Current aura expires on proc finish (SetCharges(0) + SetUsingCharges,
+	// SpellAuraEffects.cpp:5786-5788, 5822-5824).
+	s.removeCreatureAura(key, spellID)
+	if jumps > 0 && motionIsPet(m) {
+		// GetOwner() is the pre-charm owner: Go overwrites OwnerGUID
+		// with the charmer on charm and banks the original in
+		// CharmOwnerGUID (creaturemotion.go charmCreatureFaction).
+		ownerGUID := m.OwnerGUID
+		if m.Charmed && m.CharmOwnerGUID != 0 {
+			ownerGUID = m.CharmOwnerGUID
+		}
+		if owner := s.findSessionByGUID(ownerGUID); owner != nil && owner.player != nil {
+			// Next-target selection needs a live caster for CalcRadius
+			// (SpellAuraEffects.cpp:5791-5794, 5825-5828).
+			if radius, ok := raidProcJumpRadius(s, m.Map, m.InstanceID, casterGUID, eff); ok {
+				holder := raidProcHolder{
+					guid: m.GUID, anchor: owner,
+					mapID: m.Map, instanceID: m.InstanceID,
+					x: m.X, y: m.Y, z: m.Z,
+					reach:       m.combatReachOrDefault(),
+					phase:       luaRangePhase(m.PhaseMask),
+					charmerGUID: m.CharmerGUID,
+				}
+				if targetGUID := s.nextRaidMemberOrPetGUID(holder, radius); targetGUID != 0 {
+					// target->CastSpell(triggerTarget, GetId(), {this,
+					// GetCasterGUID()}): the aura spell re-applies on
+					// the new holder with the original caster and
+					// the triggering amount (the 225 BP0 leg,
+					// SpellAuraEffects.cpp:5828-5830).
+					owner.applyAuraToTarget(ctx, targetGUID, auraSpell, *eff, effIndex, durationMs, eff.AuraPeriod, amount, schoolMask, nil, false, casterGUID, false, 0, true, nil)
+					// aura->SetCharges(jumps) on the freshly jumped
+					// aura, player or creature target alike
+					// (SpellAuraEffects.cpp:5798-5799, 5833-5834).
+					s.setJumpedAuraCharges(m.Map, m.InstanceID, targetGUID, auraSpell.ID, jumps)
+				}
+			}
+		}
+	}
+	// target->CastSpell(target, triggerSpellId, {this, GetCasterGUID()}):
+	// the trigger fires on the holder through the creature cast funnel;
+	// the 225 arm carries BP0 = the triggering amount
+	// (SpellAuraEffects.cpp:5828-5830, 5850).
+	if eff.Aura == spellAuraRaidProcFromChargeWithValue {
+		s.castCreatureSpellInternalWithBasePoints(ctx, m, triggerSpellID, m.GUID, true, map[int]int32{0: int32(amount)}, nil, false, 0, 0)
+	} else {
+		s.castCreatureSpellInternal(ctx, m, triggerSpellID, m.GUID, true)
 	}
 }
 

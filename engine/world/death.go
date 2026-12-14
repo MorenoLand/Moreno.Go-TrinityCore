@@ -1206,20 +1206,17 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 	// raised-ghoul pet model). Placed before the penalty/achievement legs,
 	// matching the C++ relative order. Skipped while the spirit form holds.
 	if !spiritOfRedemption {
-		// TempSummon::Update (TemporarySummon.cpp:66-170) has no
-		// owner-death arm: a spell-duration guardian outlives its dead
-		// owner, unlike the genuine pet RemovePet dismisses (Player.cpp:
-		// 1412). Totems keep their owner-death unsummon below
-		// (Totem::Update, Totem.cpp:47-57).
-		if !s.activePetIsTemporaryGuardian(ctx) {
-			s.removePet(ctx, petSaveNotInSlot, true)
-		}
-		// Totem::Update (Totem.cpp:47-57): a totem unsummons when its
-		// owner is not alive. Go runs no per-totem update tick, so the
-		// owner-death unsummon lands in the JUST_DIED cascade next to the
-		// pet dismissal, skipped while the spirit form holds like the
-		// rest of the cascade. Previously totems kept pulsing on a corpse.
+		// Player::setDeathState (Player.cpp:1407) RemovePet runs ahead
+		// of Unit::setDeathState, with no temporary-guardian exemption:
+		// a spell-duration guardian in the SUMMON slot is dismissed
+		// like the genuine pet. Unit::setDeathState (Unit.cpp:8919-8920)
+		// then unsummons all totems and removes all remaining
+		// controlled units (charmed, guardians, minions, puppets).
+		s.removePet(ctx, petSaveNotInSlot, true)
 		s.destroyAllTotems()
+		if s.server != nil {
+			s.server.removeAllControlled(ctx, s.player.Map, s.player.InstanceID, s.playerGUID)
+		}
 	}
 	// Player::setDeathState(JUST_DIED), Player.cpp:1385-1404: drunkenness is
 	// cleared (SetDrunkValue(0)), banked combo points are lost
@@ -1557,14 +1554,14 @@ func (s *session) completeSpiritOfRedemptionDeath(ctx context.Context) {
 	// InterruptNonMeleeSpells(false), which interrupts the
 	// CURRENT_AUTOREPEAT_SPELL too (Unit.cpp:3219-3220).
 	s.cancelAutoRepeatOnInterrupt()
-	// The deferred cascade keeps the same guardian exemption as the
-	// immediate one above (TempSummon::Update has no owner-death arm).
-	if !s.activePetIsTemporaryGuardian(ctx) {
-		s.removePet(ctx, petSaveNotInSlot, true)
-	}
-	// Deferred Totem::Update owner-death unsummon (Totem.cpp:47-57),
-	// landing with the deferred JUST_DIED cascade.
+	// The deferred cascade mirrors the immediate one: RemovePet with
+	// no temporary-guardian exemption (Player.cpp:1407), then
+	// UnsummonAllTotems + RemoveAllControlled (Unit.cpp:8919-8920).
+	s.removePet(ctx, petSaveNotInSlot, true)
 	s.destroyAllTotems()
+	if s.server != nil {
+		s.server.removeAllControlled(ctx, s.player.Map, s.player.InstanceID, s.playerGUID)
+	}
 	if s.playerLoaded && s.player.PlayerFieldBytes&playerFieldByteReleaseTimer == 0 {
 		s.player.PlayerFieldBytes |= playerFieldByteReleaseTimer
 	}
@@ -2396,11 +2393,13 @@ func (s *session) handleRepopRequest(ctx context.Context, payload []byte) bool {
 	// guards, before the pet dismissal and the ghost conversion.
 	s.triggerPlayerEvent(ctx, scripting.PlayerEventRepop, s.luaPlayer())
 	// WorldSession::HandleRepopRequest, MiscHandler.cpp:87-89 — dismiss any
-	// pet before the repop (e.g. a warlock re-summon while dead); C++ calls
-	// RemovePet, which never touches TempSummons, so temporary guardians
-	// survive the repop like they survive the JUST_DIED cascade.
-	if !s.activePetIsTemporaryGuardian(ctx) {
-		s.removePet(ctx, petSaveNotInSlot, true)
+	// pet before the repop (e.g. a warlock re-summon while dead), with no
+	// temporary-guardian exemption, then sweep any remaining controlled
+	// units the death cascade could not reach (charmed while dead).
+	s.removePet(ctx, petSaveNotInSlot, true)
+	s.destroyAllTotems()
+	if s.server != nil {
+		s.server.removeAllControlled(ctx, s.player.Map, s.player.InstanceID, s.playerGUID)
 	}
 	s.buildPlayerRepop(ctx, false)
 	s.repopAtGraveyard(ctx)

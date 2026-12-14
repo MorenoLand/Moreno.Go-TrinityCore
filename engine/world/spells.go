@@ -40387,8 +40387,12 @@ func (s *session) stopCastingCharm(ctx context.Context) {
 	if motion == nil {
 		return
 	}
+	wasPossessed := motion.Possessed
 	if motion.IsPuppet {
 		s.server.despawnCreatureMotion(ctx, motion.Map, motion.InstanceID, motion.GUID)
+		if wasPossessed && s.removeViewpoint(charmGUID) {
+			s.sendPlayerUpdate()
+		}
 		return
 	}
 	if s.server.getVehicleKit(motion.Map, motion.InstanceID, motion.GUID) != nil {
@@ -40399,6 +40403,9 @@ func (s *session) stopCastingCharm(ctx context.Context) {
 		s.server.removeCreatureAurasByType(key, auraType)
 	}
 	s.server.uncharmCreature(key, s.playerGUID)
+	if wasPossessed && s.removeViewpoint(charmGUID) {
+		s.sendPlayerUpdate()
+	}
 }
 
 // stopCastingBindSight mirrors Player::StopCastingBindSight
@@ -40425,6 +40432,86 @@ func (s *session) stopCastingBindSight() {
 		s.server.removeCreatureAurasByTypeFromCaster(key, spellAuraBindSight, s.playerGUID)
 		s.server.removeCreatureAurasByTypeFromCaster(key, spellAuraModPossess, s.playerGUID)
 		s.server.removeCreatureAurasByTypeFromCaster(key, spellAuraModPossessPet, s.playerGUID)
+	}
+}
+
+// applyViewpoint mirrors Player::SetViewpoint(target, true)
+// (Player.cpp:24618-24636): AddGuidValue(PLAYER_FARSIGHT) fails while
+// the slot is occupied (Object.cpp:664-679), so a second viewpoint
+// never replaces the first — the apply is a no-op returning false.
+// On success PLAYER_FARSIGHT and m_seer (SeerGUID) both take the
+// target and the shared-vision Active leg runs.
+func (s *session) applyViewpoint(targetGUID uint64) bool {
+	if s == nil || s.player == nil || targetGUID == 0 || s.player.FarsightGUID != 0 {
+		return false
+	}
+	s.player.FarsightGUID = targetGUID
+	s.player.SeerGUID = targetGUID
+	s.updateViewpointActive(targetGUID, true)
+	return true
+}
+
+// removeViewpoint mirrors Player::SetViewpoint(target, false)
+// (Player.cpp:24638-24652): RemoveGuidValue only clears a slot still
+// holding this target; m_seer returns to self (SeerGUID 0) and the
+// shared-vision Active leg runs.
+func (s *session) removeViewpoint(targetGUID uint64) bool {
+	if s == nil || s.player == nil || targetGUID == 0 || s.player.FarsightGUID != targetGUID {
+		return false
+	}
+	s.player.FarsightGUID = 0
+	if s.player.SeerGUID == targetGUID {
+		s.player.SeerGUID = 0
+	}
+	s.updateViewpointActive(targetGUID, false)
+	return true
+}
+
+// setPossessViewpoint mirrors the Player::SetClientControl viewpoint
+// leg (Player.cpp:24261-24269): a prior viewpoint is removed first,
+// then the possessed target becomes the viewpoint (PLAYER_FARSIGHT +
+// m_seer). This replaces the old farsight-wins precedence in
+// seerDeliveryPosition — C++ holds a single m_seer.
+func (s *session) setPossessViewpoint(targetGUID uint64) {
+	if s == nil || s.player == nil || targetGUID == 0 {
+		return
+	}
+	if s.player.FarsightGUID == targetGUID {
+		s.player.SeerGUID = targetGUID
+		return
+	}
+	if old := s.player.FarsightGUID; old != 0 {
+		s.removeViewpoint(old)
+	}
+	s.applyViewpoint(targetGUID)
+}
+
+// updateViewpointActive mirrors Unit::AddPlayerToVision /
+// RemovePlayerFromVision (Unit.cpp:6499-6518): the first viewer sets
+// the creature active, the last viewer clears it — unconditionally,
+// clobbering a boss-script setActive(true) when the last viewer
+// leaves (the C++ quirk). The vehicle base is excluded
+// (Player.cpp:24632/24648). Player/dynobj targets have no motion and
+// no-op. Viewers are counted by PLAYER_FARSIGHT across sessions.
+func (s *session) updateViewpointActive(targetGUID uint64, apply bool) {
+	if s == nil || s.server == nil || s.player == nil || s.player.VehicleGUID == targetGUID {
+		return
+	}
+	viewers := 0
+	s.server.sessionsMu.RLock()
+	for sess := range s.server.sessions {
+		if sess != s && sess.player != nil && sess.player.FarsightGUID == targetGUID {
+			viewers++
+		}
+	}
+	s.server.sessionsMu.RUnlock()
+	if viewers > 0 {
+		return
+	}
+	if m := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, targetGUID); m != nil {
+		s.server.motionMu.Lock()
+		m.Active = apply
+		s.server.motionMu.Unlock()
 	}
 }
 
@@ -40977,8 +41064,7 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 		// when it still points at the removed aura's target (RemoveGuidValue
 		// semantics, Player.cpp:24642-24647); an offline caster keeps no
 		// stale viewpoint to clear.
-		if casterSess := s.server.findSessionByGUID(wasBindSightCaster); casterSess != nil && casterSess.player != nil && casterSess.player.FarsightGUID == wasBindSightTarget {
-			casterSess.player.FarsightGUID = 0
+		if casterSess := s.server.findSessionByGUID(wasBindSightCaster); casterSess != nil && casterSess.player != nil && casterSess.removeViewpoint(wasBindSightTarget) {
 			casterSess.sendPlayerUpdate()
 			// SetViewpoint false arm (Player.cpp:24638-24652): the
 			// seer returns to the caster, so the next C++ visibility
@@ -44935,10 +45021,13 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// wire arm (same as the farsight-focus bridge) — but the
 			// viewpoint-near objects still need a stream: C++ re-centers
 			// the next UpdateVisibilityForPlayer tick on m_seer
-			// (Player.cpp:22794-22799) and Go has no such tick.
-			s.player.FarsightGUID = targetGUID
-			s.sendPlayerUpdate()
-			s.streamFarsightNeighborhood(ctx, targetGUID)
+			// (Player.cpp:22794-22799) and Go has no such tick. An
+			// occupied PLAYER_FARSIGHT slot refuses the viewpoint
+			// (applyViewpoint) and nothing streams.
+			if s.applyViewpoint(targetGUID) {
+				s.sendPlayerUpdate()
+				s.streamFarsightNeighborhood(ctx, targetGUID)
+			}
 		}
 		if eff.Aura == spellAuraCharm {
 			targetSess.clearOtherMountedAuras(0)
@@ -46139,6 +46228,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				charmerSess.player.UnitFlags |= unitFlagRemoveClientControl
 				charmerSess.sendPlayerUnitFlagsUpdate()
 				charmerSess.sendClientControl(targetGUID, true)
+				charmerSess.setPossessViewpoint(targetGUID)
 				// A pet target keeps its stored bar (Unit.cpp:11862-11868
 				// skips InitPossessCreateSpells for pets); only a wild
 				// creature takes the fresh m_spells possess bar.
@@ -46217,6 +46307,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 					charmerSess.player.UnitFlags |= unitFlagRemoveClientControl
 					charmerSess.sendPlayerUnitFlagsUpdate()
 					charmerSess.sendClientControl(targetGUID, true)
+					charmerSess.setPossessViewpoint(targetGUID)
 					charmerSess.sendPossessPetActionBar(ctx, targetGUID, m.PetID)
 				}
 			}
@@ -46379,9 +46470,10 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	// Totem bind-sight cast (6277, totems.go) lands here; without it the
 	// aura record lands on the totem but the viewpoint never moves.
 	if eff.Aura == spellAuraBindSight {
-		s.player.FarsightGUID = targetGUID
-		s.sendPlayerUpdate()
-		s.streamFarsightNeighborhood(ctx, targetGUID)
+		if s.applyViewpoint(targetGUID) {
+			s.sendPlayerUpdate()
+			s.streamFarsightNeighborhood(ctx, targetGUID)
+		}
 	}
 	// (CombatStop(false, false) — the dungeon AttackStop split is
 	// player-only). The enemy-cast-interrupt arm has no Go model (creature
@@ -51875,13 +51967,27 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 		s.server.clearCreatureDetaunt(key.Map, key.InstanceID, detaunterGUID, key.GUID)
 	}
 	if wasCharm {
+		possessed := false
+		if m := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
+			s.server.motionMu.Lock()
+			possessed = m.Possessed
+			s.server.motionMu.Unlock()
+		}
 		s.server.uncharmCreature(key, charmerGUID)
 		if charmer := s.server.findSessionByGUID(charmerGUID); charmer != nil && charmer.player != nil && charmer.player.Map == key.Map && charmer.player.InstanceID == key.InstanceID {
 			charmer.sendClientControl(key.GUID, false)
+			// RemoveCharmedBy CHARM_TYPE_POSSESS -> SetClientControl
+			// (self) removes the viewpoint (Player.cpp:24261-24269).
+			if possessed && charmer.removeViewpoint(key.GUID) {
+				charmer.sendPlayerUpdate()
+			}
 		}
 	}
 	if wasPossessPet {
 		s.server.unpossessPetTail(key, charmerGUID)
+		if charmer := s.server.findSessionByGUID(charmerGUID); charmer != nil && charmer.player != nil && charmer.removeViewpoint(key.GUID) {
+			charmer.sendPlayerUpdate()
+		}
 	}
 	// AuraEffect::HandleFeignDeath creature remove leg
 	// (SpellAuraEffects.cpp:66): flags clear, react state restores.
@@ -52444,13 +52550,25 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 		s.clearCreatureDetaunt(key.Map, key.InstanceID, detaunterGUID, key.GUID)
 	}
 	if wasCharm {
+		possessed := false
+		if m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
+			s.motionMu.Lock()
+			possessed = m.Possessed
+			s.motionMu.Unlock()
+		}
 		s.uncharmCreature(key, charmerGUID)
 		if charmer := s.findSessionByGUID(charmerGUID); charmer != nil && charmer.player != nil && charmer.player.Map == key.Map && charmer.player.InstanceID == key.InstanceID {
 			charmer.sendClientControl(key.GUID, false)
+			if possessed && charmer.removeViewpoint(key.GUID) {
+				charmer.sendPlayerUpdate()
+			}
 		}
 	}
 	if wasPossessPet {
 		s.unpossessPetTail(key, charmerGUID)
+		if charmer := s.findSessionByGUID(charmerGUID); charmer != nil && charmer.player != nil && charmer.removeViewpoint(key.GUID) {
+			charmer.sendPlayerUpdate()
+		}
 	}
 	// AuraEffect::HandleFeignDeath creature remove leg
 	// (SpellAuraEffects.cpp:66): flags clear, react state restores.
@@ -52464,8 +52582,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	// semantics, Player.cpp:24642-24647); an offline caster keeps no stale
 	// viewpoint to clear.
 	if wasBindSight {
-		if casterSess := s.findSessionByGUID(bindSightCasterGUID); casterSess != nil && casterSess.player != nil && casterSess.player.FarsightGUID == bindSightTargetGUID {
-			casterSess.player.FarsightGUID = 0
+		if casterSess := s.findSessionByGUID(bindSightCasterGUID); casterSess != nil && casterSess.player != nil && casterSess.removeViewpoint(bindSightTargetGUID) {
 			casterSess.sendPlayerUpdate()
 			casterSess.streamNearbyObjects(context.Background())
 		}
@@ -53611,12 +53728,9 @@ func (s *session) guardianSpiritGlyphCooldown() {
 // viewpoint object (a missing seer is a debug log only), then SetSeer(target);
 // !apply -> SetSeer(self) — the client returns its camera itself and
 // PLAYER_FARSIGHT stays set until the viewpoint despawns; finally
-// UpdateVisibilityForPlayer().
-// SetSeer has no wire arm: the client's camera already follows PLAYER_FARSIGHT,
-// which handleEffectAddFarsight pushes through sendPlayerUpdate.
-// DOCUMENTED DELTA: UpdateVisibilityForPlayer() stays no-bridge — Go has no
-// object-visibility notifier; object updates arrive through the regular
-// update path.
+// UpdateVisibilityForPlayer(). SetSeer rides SeerGUID (0 = self); the
+// visibility refresh re-streams the new seer neighbourhood (Go has no
+// UpdateVisibilityForPlayer tick).
 func (s *session) handleFarSight(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil || len(payload) < 1 {
 		return true
@@ -53632,9 +53746,16 @@ func (s *session) handleFarSight(ctx context.Context, payload []byte) bool {
 			s.findCreatureMotion(s.player.FarsightGUID) == nil &&
 			s.server.findSessionByGUID(s.player.FarsightGUID) == nil {
 			s.debug("far sight: requests non-existing seer", "account", s.accountName, "farsight", s.player.FarsightGUID)
+			return true
 		}
+		s.player.SeerGUID = s.player.FarsightGUID
+		if s.player.SeerGUID != 0 {
+			s.streamFarsightNeighborhood(ctx, s.player.SeerGUID)
+		}
+	} else {
+		s.player.SeerGUID = 0
+		s.streamNearbyObjects(ctx)
 	}
-	_ = ctx
 	return true
 }
 
@@ -54493,9 +54614,10 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 	// player cast on other units, and clear the client's action bars
 	// (SendActionButtons(2)). The old spec's glyph auras are removed after
 	// the talent-removal loop below (Player.cpp:26376-26380), not here.
-	// RemoveAllControlled has no Go model (no player charm state) and the
-	// shapeshift-boost re-apply is vacuous (boosts derive from live auras,
-	// shapeshift.go).
+	// RemoveAllControlled (Player.cpp:26314, after ExitVehicle below)
+	// releases any charmed unit and unsummons remaining controlled
+	// summons; the shapeshift-boost re-apply is vacuous (boosts derive
+	// from live auras, shapeshift.go).
 	s.interruptCurrentCast()
 	s.interruptCurrentChannel()
 	// Player.cpp:26300-26301: ActivateSpec interrupts non-melee spells
@@ -54508,6 +54630,9 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 		s.destroyTotem(slot)
 	}
 	s.exitVehicle(ctx)
+	if s.server != nil {
+		s.server.removeAllControlled(ctx, s.player.Map, s.player.InstanceID, s.playerGUID)
+	}
 	s.removeForeignSingleCastAuras()
 	s.sendActionButtonsClear()
 
@@ -62666,9 +62791,9 @@ func (s *Server) creatureHasNotMoveAura(key creatureAuraKey) bool {
 // DynamicObject::SetCasterViewpoint makes it the caster's viewpoint
 // (Player::SetViewpoint, Player.cpp:24618 → the PLAYER_FARSIGHT update
 // field). The UpdateVisibilityOf leg rides Go's instance-wide create
-// broadcast; the server-side SetSeer/AddPlayerToVision legs have no Go model
-// (documented); the despawn clears the viewpoint like
-// DynamicObject::RemoveCasterViewpoint.
+// broadcast; SetSeer/AddPlayerToVision ride applyViewpoint (SeerGUID +
+// the Active leg, a no-op for a dynobj target); the despawn clears the
+// viewpoint like DynamicObject::RemoveCasterViewpoint.
 func (s *session) handleEffectAddFarsight(ctx context.Context, spell wotlk.Spell, eff wotlk.SpellEffect, target protocol.SpellTargetData) {
 	if s == nil || s.server == nil || s.player == nil || !s.playerLoaded {
 		return
@@ -62704,9 +62829,12 @@ func (s *session) handleEffectAddFarsight(ctx context.Context, spell wotlk.Spell
 	// takes the dynobj GUID, pushed through the player's own update, then
 	// the dynobj neighbourhood is streamed — the C++ visibility tick
 	// re-centers on m_seer and Go has no such tick (same leg as bind sight).
-	s.player.FarsightGUID = object.GUID
-	s.sendPlayerUpdate()
-	s.streamNearbyObjectsAt(ctx, target.Destination.X, target.Destination.Y, target.Destination.Z)
+	// The dynobj spawns regardless; an occupied slot refuses only the
+	// viewpoint (DynamicObject::SetCasterViewpoint, DynamicObject.cpp:214).
+	if s.applyViewpoint(object.GUID) {
+		s.sendPlayerUpdate()
+		s.streamNearbyObjectsAt(ctx, target.Destination.X, target.Destination.Y, target.Destination.Z)
+	}
 	_ = ctx
 }
 

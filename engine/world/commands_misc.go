@@ -1011,30 +1011,15 @@ func (s *session) handleCmdBindSight(ctx context.Context, args []string) bool {
 }
 
 // miscIsPossessing mirrors Unit::isPossessing (Unit.cpp:6415-6419):
-// the player has a charmed unit that is possessed — a live
-// MOD_POSSESS / MOD_POSSESS_PET creature aura cast by the player on
-// the player's map instance. Scan mirrors hasCharmedCreature
-// (lfg.go), which covers only the MOD_CHARM/AOE_CHARM legs.
+// GetCharmed() exists and isPossessed() — the motion-graph twin is
+// possessedCreatureGUID (vehicle.go), the Charmed+Possessed motion
+// whose charmer is this player. The old MOD_POSSESS /
+// MOD_POSSESS_PET aura scan read a creature-cast possess aura (or a
+// stale aura whose charm leg never landed) as possessing, and
+// missed nothing the motion read catches: the possess arm stamps
+// motion.Possessed for both aura types (charmCreatureFaction).
 func (s *session) miscIsPossessing() bool {
-	if s == nil || s.player == nil || s.server == nil {
-		return false
-	}
-	s.server.auraMu.Lock()
-	defer s.server.auraMu.Unlock()
-	for key, auras := range s.server.activeCreatureAuras {
-		if key.Map != s.player.Map || key.InstanceID != s.player.InstanceID {
-			continue
-		}
-		for _, aura := range auras {
-			if aura == nil {
-				continue
-			}
-			if aura.CasterGUID == s.playerGUID && (aura.AuraType == spellAuraModPossess || aura.AuraType == spellAuraModPossessPet) {
-				return true
-			}
-		}
-	}
-	return false
+	return s.possessedCreatureGUID() != 0
 }
 
 // handleCmdUnBindSight mirrors HandleUnbindSightCommand

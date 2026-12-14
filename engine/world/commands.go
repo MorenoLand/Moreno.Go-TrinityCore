@@ -405,6 +405,17 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 			s.temporarilyUnsummonPet(context.Background())
 		}
 	}
+	if !sameMap && s.server != nil {
+		// Player::RemoveFromWorld (Player.cpp:1970-1973) +
+		// Unit::RemoveFromWorld (Unit.cpp:9799-9800) on the origin
+		// map: release the charm, unsummon totems, and remove all
+		// remaining controlled units (guardians/minions/puppets)
+		// before the map switch. The pet itself already left through
+		// the temporary unsummon above, so the sweep never
+		// NOT_IN_SLOTs a resummonable pet.
+		s.destroyAllTotems()
+		s.server.removeAllControlled(context.Background(), oldMap, s.player.InstanceID, s.playerGUID)
+	}
 	movement := s.movementInfoForCreate(*s.player)
 	// Player::TeleportTo: the far branch CombatStops unconditionally
 	// (:1802); the near branch only when TELE_TO_NOT_LEAVE_COMBAT is

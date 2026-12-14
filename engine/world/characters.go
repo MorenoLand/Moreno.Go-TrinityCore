@@ -4976,6 +4976,14 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 			s.removePet(ctx, petSaveAsCurrent, true)
 		}
 	}
+	// Unit::RemoveFromWorld (Unit.cpp:9799-9800): unsummon all totems
+	// and remove all remaining controlled units after the pet save
+	// above, so no guardian/minion/puppet or charmed unit outlives the
+	// session on the origin map.
+	s.destroyAllTotems()
+	if s.server != nil && s.player != nil {
+		s.server.removeAllControlled(ctx, s.player.Map, s.player.InstanceID, s.playerGUID)
+	}
 	// WorldSession::LogoutPlayer (WorldSession.cpp:566-567): drain any far
 	// teleport initiated during logout (invalid-instance homebind,
 	// repop grave, battleground entry point) before the save, so the

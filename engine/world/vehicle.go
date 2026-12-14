@@ -3720,6 +3720,12 @@ func (s *session) stopPlayerCharmOnVehicleBoard(ctx context.Context) {
 		if m := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil && m.Charmed && m.CharmerGUID == s.playerGUID {
 			s.server.uncharmCreature(key, s.playerGUID)
 		}
+		// StopCastingCharm -> SetClientControl(self) removes the
+		// possess viewpoint (Player.cpp:24261-24269); without this
+		// the PLAYER_FARSIGHT slot stays occupied after boarding.
+		if s.removeViewpoint(key.GUID) {
+			s.sendPlayerUpdate()
+		}
 	}
 }
 

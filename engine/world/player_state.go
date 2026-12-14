@@ -380,6 +380,7 @@ type playerState struct {
 	DuelArbiter                uint64
 	DuelTeam                   uint32
 	FarsightGUID               uint64 // PLAYER_FARSIGHT viewpoint GUID (EffectAddFarsight); runtime-only like C++
+	SeerGUID                   uint64 // Player::m_seer (Player.h:1972): the viewpoint unit/dynobj GUID, 0 = self; runtime-only
 	UnitFlags                  uint32
 	NPCFlags                   uint32 // live UNIT_NPC_FLAGS: player vehicle base UNIT_NPC_FLAG_PLAYER_VEHICLE while a usable seat is free (Vehicle.cpp:52-55, :508-509, :825-832; Unit.cpp:12070-12071). Runtime-only like UnitFlags.
 	UnitFlags2                 uint32 // UNIT_FIELD_FLAGS_2: disarm offhand/ranged bits (UnitDefines.h:168-170)
@@ -5151,7 +5152,7 @@ func (s *Server) buildNearbyPlayerUpdatesWithCreatedFromCenter(observer *session
 	}
 	state := viewpoint
 	observerGUID := observer.player.GUID
-	observerFarsight := observer.player.FarsightGUID
+	observerFarsight := observer.player.SeerGUID
 	distance := s.visibilityRangeForMap(state.Map)
 	updates := protocol.NewUpdateData()
 	count := 0
@@ -5322,7 +5323,7 @@ func (s *Server) broadcastPlayerCreate(state playerState, source *session) {
 		if visible {
 			continue
 		}
-		targets = append(targets, playerCreateTarget{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID, partyMember: target.groupID != 0 && target.groupID == source.groupID, recipient: *target.player})
+		targets = append(targets, playerCreateTarget{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, partyMember: target.groupID != 0 && target.groupID == source.groupID, recipient: *target.player})
 	}
 	s.sessionsMu.RUnlock()
 	for _, target := range targets {
@@ -5606,7 +5607,7 @@ func (s *Server) broadcastPlayerValuesUpdateFromSession(source *session, fields 
 		if !visible {
 			continue
 		}
-		targets = append(targets, playerCreateTarget{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID, partyMember: source.groupID != 0 && source.groupID == target.groupID, recipient: *target.player})
+		targets = append(targets, playerCreateTarget{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, partyMember: source.groupID != 0 && source.groupID == target.groupID, recipient: *target.player})
 	}
 	s.sessionsMu.RUnlock()
 	for _, target := range targets {

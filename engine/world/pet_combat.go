@@ -705,11 +705,28 @@ func (s *Server) removeAllMinionsByEntry(ctx context.Context, mapID, instanceID 
 	}
 }
 
+// motionInControlledSet is the Unit::m_Controlled membership test
+// (Unit.h:762): SetCharm inserts charmed units (Unit.cpp:6240, wild
+// victims included, no shape gate) and SetMinion inserts Minion shapes
+// only (TemporarySummon.cpp:359 — PetID pet, IsMinion/IsGuardian/
+// IsTotem/IsPuppet stamps) under the owner leg (motionOwnerGUID, the
+// charm-proof UNIT_FIELD_SUMMONEDBY read). A pure TempSummon carrying
+// only OwnerGUID is in neither set in C++ and stays out.
+func motionInControlledSet(m *creatureMotion, ownerGUID uint64) bool {
+	if m == nil || ownerGUID == 0 || m.GUID == ownerGUID {
+		return false
+	}
+	if m.CharmerGUID == ownerGUID {
+		return true
+	}
+	return motionOwnerGUID(m) == ownerGUID &&
+		(m.PetID != 0 || m.IsMinion || m.IsGuardian || m.IsTotem || m.IsPuppet)
+}
+
 // controlledUnits mirrors the Unit::m_Controlled iteration (Unit.h:762):
-// every creature motion in the same map+instance whose OwnerGUID is the
-// owner, GUID-sorted. Unlike minionsByEntry there is no entry or
-// temp-summon filter — pets, guardians, minions and charmed units all
-// read here; callers apply the C++ predicate (alive, type, distance).
+// every creature motion in the same map+instance in the owner's
+// controlled set (motionInControlledSet), GUID-sorted. Callers apply
+// the C++ predicate (alive, type, distance).
 func (s *Server) controlledUnits(mapID, instanceID uint32, ownerGUID uint64) []*creatureMotion {
 	if s == nil || ownerGUID == 0 {
 		return nil
@@ -718,13 +735,154 @@ func (s *Server) controlledUnits(mapID, instanceID uint32, ownerGUID uint64) []*
 	defer s.motionMu.Unlock()
 	var found []*creatureMotion
 	for _, m := range s.motionMapLocked(mapID, instanceID) {
-		if m.GUID == ownerGUID || m.OwnerGUID != ownerGUID {
+		if !motionInControlledSet(m, ownerGUID) {
 			continue
 		}
 		found = append(found, m)
 	}
 	sort.Slice(found, func(i, j int) bool { return found[i].GUID < found[j].GUID })
 	return found
+}
+
+// firstControlledGUID mirrors Unit::GetFirstControlled (Unit.cpp:6367):
+// the charmed unit first, else the SUMMON-slot unit. Go conflates the
+// SUMMON slot with PetGUID (known carry), so a guardian occupying the
+// slot reads as the pet. A stale CharmedGUID whose motion no longer
+// resolves falls through to the pet, like GetCharmed returning null.
+// DELTA: a creature owner returns 0 — Go keeps no creature-side
+// CharmedGUID/SUMMON-slot state to resolve (carry); a charmed player
+// has no motion and likewise falls through to the pet.
+func (s *Server) firstControlledGUID(mapID, instanceID uint32, ownerGUID uint64) uint64 {
+	if s == nil || ownerGUID == 0 {
+		return 0
+	}
+	sess := s.findSessionByGUID(ownerGUID)
+	if sess == nil || sess.player == nil {
+		return 0
+	}
+	if guid := sess.player.CharmedGUID; guid != 0 && s.findCreatureMotion(mapID, instanceID, guid) != nil {
+		return guid
+	}
+	if guid := sess.player.PetGUID; guid != 0 && s.findCreatureMotion(mapID, instanceID, guid) != nil {
+		return guid
+	}
+	return 0
+}
+
+// removeAllControlled mirrors Unit::RemoveAllControlled (Unit.cpp:6378):
+// a player owner stops casting charm first (StopCastingCharm), then the
+// controlled set drains — a charmed unit loses its charm auras
+// (RemoveCharmAuras types 6/2/177 plus MOD_POSSESS_PET, with the
+// force-uncharm fallback for an aura-less charm; a puppet despawns,
+// the StopCastingCharm puppet leg), an owned summon unsummons (the
+// PetGUID pet through unsummonPet NOT_IN_SLOT, a slotted totem through
+// destroyTotemGUID, anything else through despawnCreatureMotion).
+// Snapshot-repeat-until-empty, bounded: a release can cascade (totem
+// minions, charm-remove summons), and a unit that refuses to leave
+// breaks the loop instead of spinning. The C++ TC_LOG_FATAL tail
+// (pet/minion/charm GUID still set) is a log line here; a stale
+// CharmedGUID whose motion is gone clears instead. Map-scoped: a
+// controlled unit on another map/instance is missed (C++ walks
+// pointers) and the fatal-check log names the leftover.
+func (s *Server) removeAllControlled(ctx context.Context, mapID, instanceID uint32, ownerGUID uint64) {
+	if s == nil || ownerGUID == 0 {
+		return
+	}
+	ownerSess := s.findSessionByGUID(ownerGUID)
+	if ownerSess != nil && ownerSess.player != nil {
+		ownerSess.stopCastingCharm(ctx)
+	}
+	for iter := 0; iter < 64; iter++ {
+		type controlledUnit struct {
+			guid    uint64
+			charmed bool
+			puppet  bool
+			totem   bool
+		}
+		var batch []controlledUnit
+		s.motionMu.Lock()
+		for _, m := range s.motionMapLocked(mapID, instanceID) {
+			if motionInControlledSet(m, ownerGUID) {
+				batch = append(batch, controlledUnit{guid: m.GUID, charmed: m.CharmerGUID == ownerGUID, puppet: m.IsPuppet, totem: m.IsTotem})
+			}
+		}
+		s.motionMu.Unlock()
+		if len(batch) == 0 {
+			break
+		}
+		sort.Slice(batch, func(i, j int) bool { return batch[i].guid < batch[j].guid })
+		progress := false
+		for _, unit := range batch {
+			// Re-check membership: an earlier release in this batch
+			// (totem cascade, charm-remove) may already have taken it.
+			m := s.findCreatureMotion(mapID, instanceID, unit.guid)
+			if m == nil {
+				progress = true
+				continue
+			}
+			s.motionMu.Lock()
+			still := motionInControlledSet(m, ownerGUID)
+			charmed := m.CharmerGUID == ownerGUID
+			s.motionMu.Unlock()
+			if !still {
+				progress = true
+				continue
+			}
+			switch {
+			case charmed && unit.puppet:
+				s.despawnCreatureMotion(ctx, mapID, instanceID, unit.guid)
+			case charmed:
+				key := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: unit.guid}
+				for _, auraType := range charmAuraTypes {
+					s.removeCreatureAurasByType(key, auraType)
+				}
+				s.uncharmCreature(key, ownerGUID)
+			case ownerSess != nil && ownerSess.player != nil && ownerSess.player.PetGUID == unit.guid:
+				// Pet::UnSummon routes to Pet::Remove
+				// (PET_SAVE_NOT_IN_SLOT) (TemporarySummon.cpp:270-275).
+				ownerSess.unsummonPet(ctx, petSaveNotInSlot)
+			case unit.totem && ownerSess != nil && ownerSess.player != nil && ownerSess.totemSlotForGUID(unit.guid) >= 0:
+				ownerSess.destroyTotemGUID(uint8(ownerSess.totemSlotForGUID(unit.guid)), unit.guid)
+			default:
+				s.despawnCreatureMotion(ctx, mapID, instanceID, unit.guid)
+				if ownerSess != nil && ownerSess.player != nil && ownerSess.player.CritterGUID == unit.guid {
+					ownerSess.deleteCritterRow(ctx, ownerSess.player.CritterPetID)
+					ownerSess.player.CritterGUID = 0
+					ownerSess.player.CritterPetID = 0
+					ownerSess.sendPlayerUpdate()
+				}
+			}
+			if after := s.findCreatureMotion(mapID, instanceID, unit.guid); after == nil {
+				progress = true
+			} else {
+				s.motionMu.Lock()
+				progress = progress || !motionInControlledSet(after, ownerGUID)
+				s.motionMu.Unlock()
+			}
+		}
+		if !progress {
+			s.debug("removeAllControlled: controlled set did not drain", "owner", ownerGUID, "remaining", len(batch))
+			break
+		}
+	}
+	if ownerSess == nil || ownerSess.player == nil {
+		return
+	}
+	// Unit.cpp:6393-6398 fatal-check analog.
+	if guid := ownerSess.player.PetGUID; guid != 0 {
+		s.debug("removeAllControlled: pet GUID still set", "owner", ownerGUID, "pet", guid)
+	}
+	if guid := ownerSess.player.CharmedGUID; guid != 0 {
+		if s.findCreatureMotion(mapID, instanceID, guid) == nil {
+			ownerSess.player.CharmedGUID = 0
+			ownerSess.sendPlayerUpdate()
+		} else {
+			s.debug("removeAllControlled: charmed GUID still set", "owner", ownerGUID, "charmed", guid)
+		}
+	}
+	if guid := ownerSess.player.CritterGUID; guid != 0 {
+		s.debug("removeAllControlled: critter GUID still set", "owner", ownerGUID, "critter", guid)
+	}
 }
 
 // attackersOf mirrors Unit::getAttackers (Unit.h): the GUIDs of the units

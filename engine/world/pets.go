@@ -2839,19 +2839,34 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 		// under the Puppet/Minion mask, so Minion::InitStats stamps
 		// the owner faction (TemporarySummon.cpp:341-360) and
 		// Puppet::InitStats sets REACT_PASSIVE (:457-461). The level
-		// leg (owner level, no stat recompute on motions) and the
-		// possess charm (InitSummon :463-468, no charm model) stay
-		// out, as on the creature path.
+		// leg (owner level, no stat recompute on motions) stays out.
+		// Puppet::InitSummon (:463-468) then possesses the summon for
+		// its owner (SetCharmedBy CHARM_TYPE_POSSESS — the Eye of
+		// Kilrogg class): the charm stamp plus the client-control /
+		// possess-bar legs of the MOD_POSSESS apply path (spells.go).
 		summoned := spawnOne(x, y, z)
 		if summoned == nil {
 			return 0
 		}
+		faction := s.effectiveFactionTemplate(s.player.Race)
 		s.server.motionMu.Lock()
-		summoned.Faction = s.effectiveFactionTemplate(s.player.Race)
+		summoned.Faction = faction
 		summoned.ReactStateKnown = true
 		summoned.ReactState = creatureReactPassive
 		summoned.IsPuppet = true
 		s.server.motionMu.Unlock()
+		// Unit::SetCharmedBy (Unit.cpp:11768-11769): a player charmer
+		// is dismounted when the possess lands.
+		s.removeAurasByType(spellAuraMounted)
+		key := creatureAuraKey{Map: summoned.Map, InstanceID: summoned.InstanceID, GUID: summoned.GUID}
+		if _, _, _, controlled := s.server.charmCreatureFaction(ctx, key, s.playerGUID, faction, true); controlled {
+			s.player.UnitFlags |= unitFlagRemoveClientControl
+			s.sendPlayerUnitFlagsUpdate()
+			s.sendClientControl(summoned.GUID, true)
+			s.setPossessViewpoint(summoned.GUID)
+			indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, summoned.Entry)
+			s.sendPossessPetSpells(summoned.GUID, indexedSpells[:])
+		}
 		return summoned.GUID
 	case summonCategoryWild, summonCategoryAlly, summonCategoryUnk:
 		switch props.Title {
@@ -3472,6 +3487,20 @@ func (s *session) destroyCritterObject(critterGUID uint64) {
 	}
 }
 
+// totemSlotForGUID resolves a totem motion GUID to its summon slot
+// (Unit::m_SummonSlot), -1 when the GUID holds no slot.
+func (s *session) totemSlotForGUID(guid uint64) int {
+	if s == nil || s.player == nil || guid == 0 {
+		return -1
+	}
+	for slot, slotGUID := range s.player.TotemSlots {
+		if slotGUID == guid {
+			return slot
+		}
+	}
+	return -1
+}
+
 // deleteCritterRow removes the vanity pet's character_pet row (and its
 // pet_spell rows) created at summon; C++ has no row for temp-summon
 // minipets, Go's summon path inserts one that would otherwise respawn the
@@ -3485,10 +3514,11 @@ func (s *session) deleteCritterRow(ctx context.Context, petID uint32) {
 	_, _ = cdb.ExecContext(ctx, "DELETE FROM character_pet WHERE id = ? AND owner = ?", petID, s.playerGUID)
 }
 
-// controlledPetMotion mirrors the GetFirstControlled gate shared by the pet
-// command handlers (PetHandler.cpp:97 HandlePetAction, :433 HandlePetSetAction,
-// :269 HandlePetStopAttack): the GUID must resolve to the player's active pet
-// or to a creature the player currently charms; anything else is a silent drop.
+// controlledPetMotion resolves a pet-command GUID to the player's active
+// pet or to a creature the player currently charms — the
+// HandlePetStopAttack gate shape (PetHandler.cpp:269, pet-or-charmed).
+// HandlePetAction/HandlePetSetAction additionally require the GUID to be
+// the first controlled unit (firstControlledGUID, PetHandler.cpp:97/:471).
 func (s *session) controlledPetMotion(petGUID uint64) *creatureMotion {
 	if s == nil || s.server == nil || s.player == nil || petGUID == 0 {
 		return nil
@@ -3509,37 +3539,19 @@ func (s *session) controlledPetMotion(petGUID uint64) *creatureMotion {
 // (PetHandler.cpp:118-131): with a single controlled unit the helper runs
 // on the addressed pet alone; otherwise it runs once per alive controlled
 // unit sharing the addressed pet's entry, snapshotted before the run since
-// a dismiss changes the controlled set. Go's controlled set is the main pet
-// plus creatures charmed by this player on the player's map/instance — the
-// units controlledPetMotion can address; OwnerGUID minion motions are not
-// addressable controlled units in Go, so they stay out of the set. A dead
-// addressed pet that passed the castable-while-dead gate runs nothing here
-// when siblings exist (the IsAlive filter drops it), matching C++. The
-// addressed unit leads; the rest sort by GUID (C++ iterates a
-// pointer-ordered set, so its order is arbitrary too).
+// a dismiss changes the controlled set. The controlled set is the full
+// m_Controlled shape (controlledUnits: charmed units plus Minion-shape
+// summons — pet, guardians, minions, totems, puppets), not just pet +
+// charmed. A dead addressed pet that passed the castable-while-dead gate
+// runs nothing here when siblings exist (the IsAlive filter drops it),
+// matching C++. The addressed unit leads; the rest sort by GUID (C++
+// iterates a pointer-ordered set, so its order is arbitrary too).
 func (s *session) petActionFanOutTargets(addressed *creatureMotion) []*creatureMotion {
 	if s == nil || s.server == nil || s.player == nil || addressed == nil {
 		return nil
 	}
-	s.server.motionMu.Lock()
-	defer s.server.motionMu.Unlock()
-	seen := make(map[uint64]bool)
-	var controlled []*creatureMotion
-	if pm := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, s.player.PetGUID); pm != nil && !seen[pm.GUID] {
-		seen[pm.GUID] = true
-		controlled = append(controlled, pm)
-	}
-	for _, m := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
-		if m != nil && m.Charmed && m.CharmerGUID == s.playerGUID && !seen[m.GUID] {
-			seen[m.GUID] = true
-			controlled = append(controlled, m)
-		}
-	}
-	if !seen[addressed.GUID] {
-		seen[addressed.GUID] = true
-		controlled = append(controlled, addressed)
-	}
-	if len(controlled) == 1 {
+	controlled := s.server.controlledUnits(s.player.Map, s.player.InstanceID, s.playerGUID)
+	if len(controlled) <= 1 {
 		return []*creatureMotion{addressed}
 	}
 	var first *creatureMotion
@@ -4137,9 +4149,12 @@ func (s *session) handlePetAction(ctx context.Context, payload []byte) bool {
 	)
 
 	// PetHandler.cpp:97-102: the action target must be the player's first
-	// controlled unit — any other GUID is a silent drop.
+	// controlled unit (GetFirstControlled, Unit.cpp:6367) — any other
+	// GUID is a silent drop, including the pet while a charmed unit
+	// holds first place.
 	motion := s.controlledPetMotion(petGUID)
-	if motion == nil {
+	if motion == nil || s.player == nil ||
+		s.server.firstControlledGUID(s.player.Map, s.player.InstanceID, s.playerGUID) != petGUID {
 		return true
 	}
 	// PetHandler.cpp:104-111: on a dead pet the spell lookup runs only for
@@ -5397,20 +5412,14 @@ func (s *session) handlePetSetAction(ctx context.Context, payload []byte) bool {
 	// itself takes the wild-creature arm below; a charmed pet is the
 	// first controlled unit and its own PetGUID, so the pet path is
 	// unchanged.
-	if s.player == nil || petGUID == 0 {
+	if s.player == nil || petGUID == 0 || s.server == nil {
 		return true
 	}
-	first := s.charmedCreatureGUID()
-	if first != 0 && petGUID != first {
+	first := s.server.firstControlledGUID(s.player.Map, s.player.InstanceID, s.playerGUID)
+	if first == 0 || petGUID != first {
 		return true
 	}
 	if petGUID != s.player.PetGUID {
-		// No single charmed unit (first == 0, ambiguous pair) means
-		// C++'s GetFirstControlled cannot be resolved here — drop
-		// rather than guess which unit the packet addresses.
-		if first == 0 {
-			return true
-		}
 		return s.handleCharmedCreatureSetAction(ctx, payload, petGUID)
 	}
 	// PetHandler.cpp:475: count is 2 only when the packet is exactly 24

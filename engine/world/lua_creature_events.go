@@ -516,6 +516,26 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 		s.motionMu.Unlock()
 		return
 	}
+	// Snapshot the own-charm state before the delete below: the
+	// RemoveFromWorld own-charm leg (Unit.cpp:9791/9806-9807) runs
+	// after the delete event, when the motion no longer resolves.
+	charm := departingCreatureCharm{charmed: m.Charmed, possessed: m.Possessed, charmerGUID: m.CharmerGUID}
+	s.motionMu.Unlock()
+	// Unit::RemoveFromWorld (Unit.cpp:9800): RemoveAllControlled
+	// releases everything the departing creature controls — charmed
+	// units uncharm, owned summons unsummon — while the departing
+	// motion is still in the map (C++ runs it before
+	// WorldObject::RemoveFromWorld unlinks the unit). The sweep
+	// despawns summons through this same funnel; the
+	// controlledSweepGuard breaks owner cycles, and a cycle can
+	// despawn this very motion, so presence is re-checked after.
+	s.sweepDepartingCreatureControlled(ctx, mapID, instanceID, guid)
+	s.motionMu.Lock()
+	motions = s.motionMapLocked(mapID, instanceID)
+	if motions[guid] != m {
+		s.motionMu.Unlock()
+		return
+	}
 	delete(motions, guid)
 	maxHealth := m.MaxHealth
 	isTempSummon, ownerGUID := m.IsTempSummon, m.OwnerGUID
@@ -594,6 +614,14 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	// The helper fires 31 then the RemoveFromWorld leg 37, in C++
 	// order (previously this leg fired 37 before 31, and 20 last).
 	s.fireServerDeleteCreature(ctx, m)
+	// Unit::RemoveFromWorld (Unit.cpp:9791 RemoveCharmAuras +
+	// :9806-9807 RemoveCharmedBy): a player-charmed creature leaving
+	// the world uncharms — the charmer's CharmedGUID and control bar
+	// clear, and a possessed creature hands client control back.
+	// Runs after the delete event (Creature::RemoveFromWorld fires
+	// OnRemove before the Unit legs, Creature.cpp:314-322) on the
+	// pre-delete snapshot, since the motion no longer resolves.
+	s.releaseDepartingCreatureCharm(mapID, instanceID, guid, charm)
 	// Creature::RemoveFromWorld (Creature.cpp:319-320):
 	// sFormationMgr->RemoveCreatureFromGroup — the despawned member
 	// leaves the live formation roster (and the group dies when

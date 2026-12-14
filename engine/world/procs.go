@@ -5921,28 +5921,9 @@ func (s *session) procRaidProcFromCharge(ctx context.Context, aura *activeAura, 
 	if s == nil || s.player == nil || aura == nil || eff == nil {
 		return
 	}
-	withValue := eff.Aura == spellAuraRaidProcFromChargeWithValue
-	var triggerSpellID uint32
-	if !withValue {
-		// Hardcoded jump table (SpellAuraEffects.cpp:5771-5785); unlisted
-		// aura spells log and return in C++.
-		switch auraSpell.ID {
-		case 57949: // Shiver
-			triggerSpellID = 57952
-		case 59978: // Shiver
-			triggerSpellID = 59979
-		case 43593: // Cold Stare
-			triggerSpellID = 43594
-		default:
-			return
-		}
-	} else {
-		// Currently only Prayer of Mending: priest family, flags[1] & 0x20
-		// (SpellAuraEffects.cpp:5815-5820).
-		if auraSpell.SpellFamilyName != spellFamilyPriest || len(auraSpell.SpellFamilyFlags) < 2 || auraSpell.SpellFamilyFlags[1]&0x20 == 0 {
-			return
-		}
-		triggerSpellID = 33110
+	triggerSpellID, ok := raidProcTriggerSpellID(auraSpell, eff)
+	if !ok {
+		return
 	}
 	// Capture live aura state before the expiry below drops the record.
 	jumps := aura.RemainingCharges
@@ -5960,8 +5941,15 @@ func (s *session) procRaidProcFromCharge(ctx context.Context, aura *activeAura, 
 	if jumps > 0 {
 		// Next-target selection needs a live caster for CalcRadius
 		// (SpellAuraEffects.cpp:5793-5794).
-		if radius, ok := raidProcJumpRadius(s, casterGUID, eff); ok {
-			if targetGUID := s.nextRaidMemberOrPetGUID(radius); targetGUID != 0 {
+		if radius, ok := raidProcJumpRadius(s.server, s.player.Map, s.player.InstanceID, casterGUID, eff); ok {
+			holder := raidProcHolder{
+				guid: s.playerGUID, anchor: s,
+				mapID: s.player.Map, instanceID: s.player.InstanceID,
+				x: s.player.X, y: s.player.Y, z: s.player.Z,
+				reach: playerCombatReachOrDefault(s.player.CombatReach),
+				phase: luaRangePhase(s.currentPlayerPhaseMask()),
+			}
+			if targetGUID := s.server.nextRaidMemberOrPetGUID(holder, radius); targetGUID != 0 {
 				// target->CastSpell(triggerTarget, GetId(), {this,
 				// GetCasterGUID()}): the aura spell re-applies on the new
 				// holder with the original caster. The 225 arm additionally
@@ -5971,14 +5959,9 @@ func (s *session) procRaidProcFromCharge(ctx context.Context, aura *activeAura, 
 				// the explicit caster GUID.
 				s.applyAuraToTarget(ctx, targetGUID, auraSpell, *eff, effIndex, durationMs, eff.AuraPeriod, amount, schoolMask, nil, false, casterGUID, false, 0, true, nil)
 				// aura->SetCharges(jumps) on the freshly jumped aura
-				// (SpellAuraEffects.cpp:5798-5799).
-				if ts := s.server.findSessionByGUID(targetGUID); ts != nil {
-					ts.castMu.Lock()
-					if na := ts.activeAuras[auraSpell.ID]; na != nil && !na.Stopped {
-						na.RemainingCharges = jumps
-					}
-					ts.castMu.Unlock()
-				}
+				// (SpellAuraEffects.cpp:5798-5799), player or creature
+				// jump target alike.
+				s.server.setJumpedAuraCharges(s.player.Map, s.player.InstanceID, targetGUID, auraSpell.ID, jumps)
 			}
 		}
 	}
@@ -5997,19 +5980,86 @@ func (s *session) procRaidProcFromCharge(ctx context.Context, aura *activeAura, 
 	s.triggeredByAuraCasterGUID = 0
 }
 
+// raidProcTriggerSpellID resolves the trigger spell for a 223/225 proc
+// effect: the hardcoded Shiver/Cold Stare table
+// (SpellAuraEffects.cpp:5765-5785) for 223, and Prayer of Mending's
+// priest-family flags[1] & 0x20 gate (SpellAuraEffects.cpp:5813-5820)
+// for 225. ok is false where C++ logs and returns before expiring the
+// aura. Shared by the player arm above and the creature-holder arm
+// (boss_ai.go creatureProcRaidProcFromCharge).
+func raidProcTriggerSpellID(auraSpell wotlk.Spell, eff *wotlk.SpellEffect) (uint32, bool) {
+	if eff == nil {
+		return 0, false
+	}
+	if eff.Aura != spellAuraRaidProcFromChargeWithValue {
+		switch auraSpell.ID {
+		case 57949: // Shiver
+			return 57952, true
+		case 59978: // Shiver
+			return 59979, true
+		case 43593: // Cold Stare
+			return 43594, true
+		default:
+			return 0, false
+		}
+	}
+	if auraSpell.SpellFamilyName != spellFamilyPriest || len(auraSpell.SpellFamilyFlags) < 2 || auraSpell.SpellFamilyFlags[1]&0x20 == 0 {
+		return 0, false
+	}
+	return 33110, true
+}
+
+// setJumpedAuraCharges is aura->SetCharges(jumps) on the freshly jumped
+// raid-proc aura (SpellAuraEffects.cpp:5798-5799, 5833-5834): the charge
+// count rides to the new holder whether the jump landed on a player
+// session or a creature (pet) aura record.
+func (srv *Server) setJumpedAuraCharges(mapID, instanceID uint32, targetGUID uint64, spellID uint32, jumps uint8) {
+	if srv == nil || targetGUID == 0 {
+		return
+	}
+	if ts := srv.findSessionByGUID(targetGUID); ts != nil {
+		ts.castMu.Lock()
+		if na := ts.activeAuras[spellID]; na != nil && !na.Stopped {
+			na.RemainingCharges = jumps
+		}
+		ts.castMu.Unlock()
+		return
+	}
+	if m := srv.findCreatureMotion(mapID, instanceID, targetGUID); m != nil {
+		key := creatureAuraKeyForMotion(m)
+		srv.auraMu.Lock()
+		if na := srv.activeCreatureAuras[key][spellID]; na != nil && !na.Stopped {
+			na.RemainingCharges = jumps
+		}
+		srv.auraMu.Unlock()
+	}
+}
+
+// playerCombatReachOrDefault is the player twin of
+// creatureMotion.combatReachOrDefault: a stored reach of 0 reads as the
+// 1.5 default (the lua_player.go GetNextRandomRaidMember precedent).
+func playerCombatReachOrDefault(reach float32) float32 {
+	if reach <= 0 {
+		return 1.5
+	}
+	return reach
+}
+
 // raidProcJumpRadius resolves the jump radius for a raid-proc-from-charge
 // aura: SpellInfo::Effects[effIndex].CalcRadius(caster)
-// (SpellAuraEffects.cpp:5794). The jump only happens with a live caster,
-// mirroring the C++ GetCaster() gate.
-func raidProcJumpRadius(s *session, casterGUID uint64, eff *wotlk.SpellEffect) (float32, bool) {
-	if s == nil || s.server == nil || s.server.Data == nil || s.player == nil || eff == nil || casterGUID == 0 {
+// (SpellAuraEffects.cpp:5793-5794, 5826-5827). The jump only happens
+// with a live caster, mirroring the C++ GetCaster() gate; the holder's
+// map/instance scope the creature-caster lookup so a pet holder
+// resolves its caster on its own map.
+func raidProcJumpRadius(srv *Server, mapID, instanceID uint32, casterGUID uint64, eff *wotlk.SpellEffect) (float32, bool) {
+	if srv == nil || srv.Data == nil || eff == nil || casterGUID == 0 {
 		return 0, false
 	}
 	var level uint32
-	if cs := s.server.findSessionByGUID(casterGUID); cs != nil && cs.player != nil {
+	if cs := srv.findSessionByGUID(casterGUID); cs != nil && cs.player != nil {
 		level = uint32(cs.player.Level)
 	} else if uint16(casterGUID>>48) == 0xF130 {
-		if m := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, casterGUID); m != nil {
+		if m := srv.findCreatureMotion(mapID, instanceID, casterGUID); m != nil {
 			level = m.Level
 		} else {
 			return 0, false
@@ -6017,61 +6067,199 @@ func raidProcJumpRadius(s *session, casterGUID uint64, eff *wotlk.SpellEffect) (
 	} else {
 		return 0, false
 	}
-	radius, ok, err := s.server.Data.SpellRadius(eff.RadiusIndex, level)
+	radius, ok, err := srv.Data.SpellRadius(eff.RadiusIndex, level)
 	if err != nil || !ok || radius <= 0 {
 		return 0, false
 	}
 	return radius, true
 }
 
+// raidProcHolder is the GetNextRandomRaidMemberOrPet holder shape
+// (Unit.cpp:6423-6439): the aura holder itself (guid, position, reach,
+// phase) plus the anchor player whose group and pet slot define the
+// candidate set — the holder when it is a player, its owner when it is
+// a pet. charmerGUID is the pet holder's motion CharmerGUID (0 for a
+// player holder, whose charm state reads from its charm auras).
+type raidProcHolder struct {
+	guid        uint64
+	anchor      *session
+	mapID       uint32
+	instanceID  uint32
+	x, y, z     float32
+	reach       float32
+	phase       uint32
+	charmerGUID uint64
+}
+
 // nextRaidMemberOrPetGUID mirrors Unit::GetNextRandomRaidMemberOrPet
-// (Unit.cpp:6423): a random alive, non-hostile raid member or guardian pet
-// within radius of the aura holder, excluding the holder itself — but the
-// holder's own pet IS a candidate (Unit.cpp:6468-6472: the pet push sits
-// outside the Target != this guard). Duel-hostile members are excluded
-// (Unit.cpp:6465: !IsHostileTo — the duel/controlled-by-enemy leg; the
-// controlled-by-enemy half has no Go model). With no group, only the
-// holder's pet qualifies.
-func (s *session) nextRaidMemberOrPetGUID(radius float32) uint64 {
-	if s == nil || s.player == nil || s.server == nil || radius <= 0 {
+// (Unit.cpp:6423-6494): a random alive, non-hostile raid member or
+// guardian pet within radius of the holder, excluding the holder
+// itself. The pet push sits outside the member-eligibility guard
+// (Unit.cpp:6462 vs 6466-6468 — the brace quirk): a member who is
+// dead, out of range, cross-map, dueling, or charmed still contributes
+// its guardian pet as a candidate, judged on the pet's own legs.
+// Distance is IsWithinDistInMap (Object.cpp:1238-1241): same map,
+// phase overlap (InSamePhase), and center distance within radius plus
+// both combat reaches. The !IsHostileTo legs (Unit.cpp:6462, 6467)
+// cover the duel opponent and its pet, a member or pet charmed by an
+// enemy (the charmed unit takes the charmer's faction,
+// Unit.cpp:11829-11830), and a holder charmed by an enemy, who sees
+// the whole raid hostile except its own pet. Carried: the FFA-PvP and
+// forced-reputation GetReactionTo terms (Object.cpp:2718-2792) have no
+// Go read here, and a charmer whose faction template cannot resolve
+// reads as an enemy. With no group the C++ legs return the holder's
+// guardian pet (player holder) or the owner (pet holder) on distance
+// alone — no alive or hostile check (Unit.cpp:6439-6452).
+func (srv *Server) nextRaidMemberOrPetGUID(h raidProcHolder, radius float32) uint64 {
+	if srv == nil || h.anchor == nil || h.anchor.player == nil || radius <= 0 {
+		return 0
+	}
+	anchor := h.anchor
+	holderIsAnchor := h.guid == anchor.playerGUID
+	within := func(x, y, z, reach float32) bool {
+		return distance3D(h.x, h.y, h.z, x, y, z) <= float64(radius)+float64(h.reach)+float64(reach)
+	}
+	// Duel opponent (Object.cpp:2749-2751): both duel teams stamped.
+	var duelOpponent uint64
+	if anchor.duelPartner != 0 && anchor.player.DuelTeam != 0 {
+		if opp := srv.findSessionByGUID(anchor.duelPartner); opp != nil && opp.player != nil && opp.player.DuelTeam != 0 {
+			duelOpponent = anchor.duelPartner
+		}
+	}
+	// charmerIsEnemy judges a charm caster against the anchor's side:
+	// the holder, the anchor, and group members are friendly; the duel
+	// opponent is hostile; anyone else is judged by faction (the
+	// charmed unit carries the charmer's faction), with an
+	// unresolvable charmer or faction reading as an enemy.
+	charmerIsEnemy := func(charmerGUID uint64) bool {
+		if charmerGUID == 0 || charmerGUID == h.guid || charmerGUID == anchor.playerGUID {
+			return false
+		}
+		if charmerGUID == duelOpponent {
+			return true
+		}
+		if cs := srv.findSessionByGUID(charmerGUID); cs != nil && cs.player != nil {
+			if anchor.groupID != 0 && cs.groupID == anchor.groupID {
+				return false
+			}
+			if tpl := cs.effectiveFactionTemplate(cs.player.Race); tpl != 0 && srv.Data != nil {
+				if _, found, err := srv.Data.FactionTemplate(tpl); err == nil && found {
+					return srv.playerHostileToUnit(anchor, tpl)
+				}
+			}
+			return true
+		}
+		if cm := srv.findCreatureMotion(h.mapID, h.instanceID, charmerGUID); cm != nil {
+			if cm.Faction != 0 && srv.Data != nil {
+				if _, found, err := srv.Data.FactionTemplate(cm.Faction); err == nil && found {
+					return srv.playerHostileToUnit(anchor, cm.Faction)
+				}
+			}
+			return true
+		}
+		return true
+	}
+	// sessionCharmedByEnemy reads a player's charm state from its live
+	// MOD_CHARM / AOE_CHARM / MOD_POSSESS aura records (the player has
+	// no CharmerGUID field; the aura caster is the charmer,
+	// SpellAuraEffects.cpp:2946-2958). A charm aura with no recorded
+	// caster still proves the charm and reads as enemy-held.
+	sessionCharmedByEnemy := func(sess *session) bool {
+		if sess == nil || sess.player == nil {
+			return false
+		}
+		sess.castMu.Lock()
+		auras := make([]*activeAura, 0, len(sess.activeAuras))
+		for _, aura := range sess.activeAuras {
+			if aura != nil && !aura.Stopped {
+				auras = append(auras, aura)
+			}
+		}
+		sess.castMu.Unlock()
+		for _, aura := range auras {
+			if srv.auraHasEffectType(aura, spellAuraCharm) || srv.auraHasEffectType(aura, spellAuraAoeCharm) || srv.auraHasEffectType(aura, spellAuraModPossess) {
+				if aura.CasterGUID == 0 || charmerIsEnemy(aura.CasterGUID) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	holderCharmedByEnemy := charmerIsEnemy(h.charmerGUID)
+	if holderIsAnchor && sessionCharmedByEnemy(anchor) {
+		holderCharmedByEnemy = true
+	}
+	// guardianPet resolves one member's GetGuardianPet (Unit.cpp:6023-6036):
+	// the pet-slot GUID whose motion carries the guardian mask, on the
+	// holder's map (IsInMap, Object.cpp:1207-1212).
+	guardianPet := func(owner *session) (*creatureMotion, uint64) {
+		if owner == nil || owner.player == nil || owner.player.PetGUID == 0 {
+			return nil, 0
+		}
+		m := srv.findCreatureMotion(h.mapID, h.instanceID, owner.player.PetGUID)
+		if m == nil || !m.IsGuardian {
+			return nil, 0
+		}
+		return m, owner.player.PetGUID
+	}
+	if anchor.groupID == 0 {
+		// No group (Unit.cpp:6439-6452): distance legs only.
+		if holderIsAnchor {
+			if m, petGUID := guardianPet(anchor); m != nil && luaRangePhase(m.PhaseMask)&h.phase != 0 && within(m.X, m.Y, m.Z, m.combatReachOrDefault()) {
+				return petGUID
+			}
+			return 0
+		}
+		if anchor.player.Map == h.mapID && anchor.player.InstanceID == h.instanceID &&
+			luaRangePhase(anchor.currentPlayerPhaseMask())&h.phase != 0 &&
+			within(anchor.player.X, anchor.player.Y, anchor.player.Z, playerCombatReachOrDefault(anchor.player.CombatReach)) {
+			return anchor.playerGUID
+		}
 		return 0
 	}
 	var candidates []uint64
 	considerPet := func(owner *session) {
-		if owner == nil || owner.player == nil || owner.player.PetGUID == 0 {
+		m, petGUID := guardianPet(owner)
+		if m == nil || petGUID == h.guid || m.Health == 0 {
 			return
 		}
-		m := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, owner.player.PetGUID)
-		if m == nil || m.Health == 0 {
+		if luaRangePhase(m.PhaseMask)&h.phase == 0 || !within(m.X, m.Y, m.Z, m.combatReachOrDefault()) {
 			return
 		}
-		if dist := distance3D(s.player.X, s.player.Y, s.player.Z, m.X, m.Y, m.Z); dist <= float64(radius) {
-			candidates = append(candidates, owner.player.PetGUID)
+		// !IsHostileTo(pet) (Unit.cpp:6467): the duel opponent's pet,
+		// a pet charmed by an enemy, and — for a charmed holder —
+		// every pet except its own.
+		if owner.playerGUID == duelOpponent && duelOpponent != 0 {
+			return
 		}
+		if charmerIsEnemy(m.CharmerGUID) {
+			return
+		}
+		if holderCharmedByEnemy && !(holderIsAnchor && owner.playerGUID == anchor.playerGUID) {
+			return
+		}
+		candidates = append(candidates, petGUID)
 	}
-	if s.groupID != 0 {
-		considerPet(s)
-		for _, m := range s.server.getGroupSessions(s.groupID) {
-			if m == nil || m.player == nil || m.playerGUID == s.playerGUID {
-				continue
-			}
-			if s.duelPartner == m.playerGUID && s.player.DuelTeam != 0 && m.player.DuelTeam != 0 {
-				continue
-			}
-			if m.player.Map != s.player.Map || m.player.InstanceID != s.player.InstanceID {
-				continue
-			}
-			if m.player.Health == 0 {
-				continue
-			}
-			if distance3D(s.player.X, s.player.Y, s.player.Z, m.player.X, m.player.Y, m.player.Z) > float64(radius) {
-				continue
-			}
-			candidates = append(candidates, m.playerGUID)
-			considerPet(m)
+	for _, member := range srv.getGroupSessions(anchor.groupID) {
+		if member == nil || member.player == nil {
+			continue
 		}
-	} else {
-		considerPet(s)
+		// Member leg (Unit.cpp:6462): alive, same map, phase overlap,
+		// in radius, not the holder, not hostile (duel opponent,
+		// enemy-charmed, or any member while the holder is
+		// enemy-charmed).
+		if member.playerGUID != h.guid && !holderCharmedByEnemy &&
+			(member.playerGUID != duelOpponent || duelOpponent == 0) &&
+			member.player.Map == h.mapID && member.player.InstanceID == h.instanceID &&
+			member.player.Health != 0 &&
+			luaRangePhase(member.currentPlayerPhaseMask())&h.phase != 0 &&
+			within(member.player.X, member.player.Y, member.player.Z, playerCombatReachOrDefault(member.player.CombatReach)) &&
+			!sessionCharmedByEnemy(member) {
+			candidates = append(candidates, member.playerGUID)
+		}
+		// Pet leg (Unit.cpp:6466-6468): independent of the member
+		// verdict above — the brace quirk.
+		considerPet(member)
 	}
 	if len(candidates) == 0 {
 		return 0

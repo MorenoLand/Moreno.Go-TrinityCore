@@ -2536,7 +2536,7 @@ func scriptIDForName(name string) uint32 {
 // health, loot-recipient clear, damage-req reset, controlled-state
 // clear, NPC-flags overlay latch cleared so the spawn value re-affirms,
 // motion stop), then promotes to ALIVE. ALIVE sets the field only.
-// NOT carried: RemoveAllControlled / UnsummonAllTotems /
+// NOT carried: UnsummonAllTotems /
 // RemoveAllAurasOnDeath (no creature-side primitives), zoneScript
 // OnUnitDeath (no Go twin), MoveFall,
 // ChooseCreatureFlags unit/dynamic-flags re-init (no template bank on
@@ -2610,6 +2610,17 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 			motion.MountKnown = true
 			motion.AlreadySearchedAssistance = false
 			motion.Evading = false
+			// PossessedAI::JustDied (PassiveAI.cpp:70-74): a creature
+			// that dies while possessed is not lootable — the
+			// UNIT_DYNFLAG_LOOTABLE bit comes off with the death.
+			// The kill funnel sets the bit on its own path (kill.go)
+			// and never calls this twin, so the stepCreatureMotion
+			// dead head re-clears it there; this arm covers the
+			// scripted/accessory JUST_DIED paths.
+			if motion.Possessed && motion.DynamicFlags&unitDynFlagLootable != 0 {
+				motion.DynamicFlags &^= unitDynFlagLootable
+				values[unitFieldDynamicFlags] = motion.DynamicFlags
+			}
 			values[unitFieldHealth] = 0
 			stopMotion = true
 			armRespawn = true
@@ -2684,6 +2695,17 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		if kit := s.getVehicleKit(mapID, instanceID, guid); kit != nil {
 			s.exitCreatureVehiclePassengers(mapID, instanceID, kit, state == creatureDeathJustDied, nil)
 		}
+	}
+	// Unit::setDeathState non-alive arm (Unit.cpp:8920):
+	// RemoveAllControlled releases everything the dying creature
+	// controls — charmed units uncharm, owned summons unsummon —
+	// after ExitVehicle (:8916, the vehicle legs above) and before
+	// RemoveAllAurasOnDeath (not carried, see the header). The own
+	// charm leg does NOT run here: C++ setDeathState never calls
+	// RemoveCharmedBy, so a charmed creature that dies stays charmed
+	// until the aura strip / RemoveFromWorld legs release it.
+	if state != creatureDeathAlive && state != creatureDeathJustRespawned {
+		s.sweepDepartingCreatureControlled(ctx, mapID, instanceID, guid)
 	}
 	// SmartAI::JustDied (SmartAI.cpp:570-575) runs
 	// ProcessEventsFor(SMART_EVENT_DEATH, killer); the SmartAI engine
@@ -6027,13 +6049,16 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	// Unit::RemoveCharmedBy (Unit.cpp:12008-12009): the player charmer
 	// clears the control bar unless the removed unit is still its first
 	// controlled unit. SetCharm(this, false) already ran above, so
-	// GetFirstControlled (Unit.cpp:6367-6374) is the charmed unit (now
-	// null) falling back to the minion pet — the gate is false exactly
-	// when the removed unit IS the charmer's own pet (possess-pet
-	// uncharm, whose bar PetSpellInitialize re-sends instead, via
-	// unpossessPetTail). A non-player charmer has no session to send to.
+	// GetFirstControlled (Unit.cpp:6367-6374, firstControlledGUID)
+	// reads the post-uncharm controlled set — the charmed slot now
+	// empty, falling back to the minion pet — so the gate is false
+	// exactly when the removed unit IS the charmer's own pet
+	// (possess-pet uncharm, whose bar PetSpellInitialize re-sends
+	// instead, via unpossessPetTail), and also when another charmed
+	// unit remains first-controlled. A non-player charmer has no
+	// session to send to.
 	if lastCharmer != 0 {
-		if cs := s.findSessionByGUID(lastCharmer); cs != nil && cs.player != nil && cs.player.PetGUID != rawGUID {
+		if cs := s.findSessionByGUID(lastCharmer); cs != nil && cs.player != nil && s.firstControlledGUID(mapID, instanceID, lastCharmer) != rawGUID {
 			cs.sendRemoveControlBar()
 		}
 	}
@@ -9332,6 +9357,114 @@ func (s *Server) stepPlayerFreeActiveCreatures(ctx context.Context, now time.Tim
 	}
 }
 
+// creatureSweepCenters is the range-center list for the creature
+// tick sweeps: every online player's body position plus, for a
+// player whose viewpoint sits elsewhere (bind sight / far sight /
+// possess — seerDeliveryPosition, movement.go), the viewpoint
+// position as an extra center. C++ Map::Update visits the cells
+// around each player's seer (Player.cpp:22794-22799
+// Cell::VisitAllObjects(m_seer, ...)), so creatures around a
+// viewpoint tick even when the body is far away; the body-only
+// sweep froze them. Viewpoint centers are range/query centers ONLY:
+// GUID 0 and no session, and callers must never pass this list where
+// aggro targets are read (stepCreatureMotion keeps the body list),
+// or a pseudo-position would become a sight-aggro target.
+func (s *Server) creatureSweepCenters(players []playerPos) []playerPos {
+	centers := make([]playerPos, 0, len(players)*2)
+	centers = append(centers, players...)
+	for _, p := range players {
+		if p.Sess == nil || p.Sess.player == nil {
+			continue
+		}
+		vx, vy, vz, ok := s.seerDeliveryPosition(p.Map, p.InstanceID, p.GUID, p.Sess.player.FarsightGUID)
+		if !ok || (vx == p.X && vy == p.Y && vz == p.Z) {
+			continue
+		}
+		centers = append(centers, playerPos{
+			Map: p.Map, InstanceID: p.InstanceID, X: vx, Y: vy, Z: vz,
+			IsGM: p.IsGM, SeesHidden: p.SeesHidden, IsDead: p.IsDead,
+		})
+	}
+	return centers
+}
+
+// stepActiveCreaturesFarFromPlayers steps Active motions (and the
+// live non-pet motions around them, the VisitNearbyCellsOf twin)
+// that the player/viewpoint sweep centers do not reach, while
+// players are online. stepPlayerFreeActiveCreatures covers the
+// zero-player case only, so an active creature far from every body
+// and viewpoint froze whenever anyone was online anywhere — C++
+// m_activeNonPlayers update regardless of player presence
+// (Map.cpp:859-870). Motions inside a sweep center's box already
+// stepped in the DB/summon passes and are excluded, so nothing
+// double-steps; pets ride updatePetRuntime and are excluded as in
+// the player-free twin. Stepped motions stamp Refreshed against
+// the TTL prune.
+func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, centers []playerPos, distance float64, now time.Time) {
+	nearCenter := func(m *creatureMotion) bool {
+		for _, c := range centers {
+			if c.Map == m.Map && c.InstanceID == m.InstanceID &&
+				math.Abs(float64(m.X-c.X)) <= distance && math.Abs(float64(m.Y-c.Y)) <= distance {
+				return true
+			}
+		}
+		return false
+	}
+	s.motionMu.Lock()
+	var all []*creatureMotion
+	for _, motions := range s.instanceCreatureMotion {
+		for _, m := range motions {
+			if m != nil {
+				all = append(all, m)
+			}
+		}
+	}
+	var actives []*creatureMotion
+	for _, m := range all {
+		if m.Active && m.Health > 0 && !nearCenter(m) {
+			actives = append(actives, m)
+		}
+	}
+	if len(actives) == 0 {
+		s.motionMu.Unlock()
+		return
+	}
+	seen := make(map[*creatureMotion]struct{})
+	var live []*creatureMotion
+	for _, a := range actives {
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		seen[a] = struct{}{}
+		a.Refreshed = now
+		live = append(live, a)
+		for _, m := range all {
+			if m == nil || m.Health == 0 || m.PetID != 0 || m.Map != a.Map || m.InstanceID != a.InstanceID {
+				continue
+			}
+			if _, dup := seen[m]; dup || nearCenter(m) {
+				continue
+			}
+			if math.Abs(float64(m.X-a.X)) > distance || math.Abs(float64(m.Y-a.Y)) > distance {
+				continue
+			}
+			seen[m] = struct{}{}
+			m.Refreshed = now
+			live = append(live, m)
+		}
+	}
+	s.motionMu.Unlock()
+	for _, m := range live {
+		if m.Health == 0 {
+			continue
+		}
+		// Aggro/sight legs read the body list in the sweep passes;
+		// here there is no body in range by construction, so the
+		// player-free twin's nil list is the honest input.
+		s.stepCreatureMotion(ctx, m, nil, now, m.IsTempSummon)
+	}
+}
+
 // updateActiveCreatures drives wander/patrol/combat motion for creatures near
 // online players, mirroring RandomMovementGenerator, WaypointMovementGenerator,
 // and TargetedMovementGenerator behaviour.
@@ -9382,7 +9515,12 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 	queryTail := `)
 		AND (? OR ? OR ((COALESCE(t.flags_extra, 0) & 0x400) = 0 AND (COALESCE(t.npcflag, 0) & 0xC000) = 0))`
 	seenCreatures := make(map[creatureMotionSpawnKey]struct{})
-	for _, p := range players {
+	// Sweep centers add viewpoint positions to the bodies
+	// (creatureSweepCenters): the DB query box follows the seer,
+	// while stepCreatureMotion below still receives the body list
+	// so a viewpoint pseudo-position never becomes an aggro target.
+	centers := s.creatureSweepCenters(players)
+	for _, p := range centers {
 		// Runtime 261-phase overrides (AuraEffect::HandlePhase creature arm,
 		// SpellAuraEffects.cpp:1581-1632): the query only sees the spawn's
 		// static c.phaseMask row, so spawn GUIDs whose override reaches the
@@ -9492,6 +9630,10 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 	}
 	s.stepSummonedVehicleMotions(ctx, players, distance, now)
 	s.stepSummonedNonVehicleMotions(ctx, players, distance, now)
+	// Active motions beyond every body/viewpoint center still tick
+	// (m_activeNonPlayers, Map.cpp:859-870) — the player-free twin
+	// above only covers the zero-player case.
+	s.stepActiveCreaturesFarFromPlayers(ctx, centers, distance, now)
 }
 
 // summonedMotionsInRange collects the temp-summon motions the DB-row sweep
@@ -9509,8 +9651,13 @@ func (s *Server) summonedMotionsInRange(players []playerPos, distance float64) [
 	}
 	seen := make(map[*creatureMotion]struct{})
 	var candidates []*creatureMotion
+	// Range centers include viewpoint positions (creatureSweepCenters):
+	// a summon around a bind-sight/possess viewpoint ticks like one
+	// around a body. Centers are computed before motionMu — the seer
+	// lookup takes it itself.
+	centers := s.creatureSweepCenters(players)
 	s.motionMu.Lock()
-	for _, p := range players {
+	for _, p := range centers {
 		for _, motion := range s.motionMapLocked(p.Map, p.InstanceID) {
 			if motion == nil || !motion.IsTempSummon || (motion.TransportGUID != 0 && motion.VehicleGUID == 0) {
 				continue
@@ -11249,6 +11396,76 @@ func creatureIsFalling(motion *creatureMotion) bool {
 	return motion != nil && (motion.Falling || motion.FallingFar || motion.ScriptMoveFalling)
 }
 
+// stepPossessedCreatureMelee is PossessedAI::UpdateAI
+// (PassiveAI.cpp:59-68): with a victim, an invalid attack target
+// AttackStops, otherwise DoMeleeAttackIfReady (UnitAI.cpp:61-82)
+// swings when the victim is within melee range and the swing timer
+// is ready. There is deliberately no pursuit: PossessedAI installs
+// no chase generator, so an out-of-range victim simply is not swung
+// at until the possessing player walks the creature into range.
+// Validity here is the Go-expressible core of
+// WorldObject::IsValidAttackTarget (Object.cpp:2930-3010): the
+// victim resolves on the same map/instance, is not the creature
+// itself, and is alive; the flag/faction arms ride the engage paths
+// that set TargetGUID, as in the generic step's section 1. Swing
+// cadence mirrors that section: attack-time aura factor, haste
+// rescale, offhand arm for dual-wielders. Facing is the swing's own
+// leg, which already skips possessed creatures (Unit.cpp:2147-2148).
+func (s *Server) stepPossessedCreatureMelee(ctx context.Context, motion *creatureMotion, now time.Time) {
+	if s == nil || motion == nil || motion.TargetGUID == 0 {
+		return
+	}
+	target := s.creatureMeleeVictimPos(motion.Map, motion.InstanceID, motion.TargetGUID)
+	if target == nil || target.GUID == motion.GUID || target.IsDead ||
+		target.Map != motion.Map || target.InstanceID != motion.InstanceID {
+		// PossessedAI::UpdateAI AttackStop arm: drop the victim and
+		// the visual stare, broadcast the stop, re-open the
+		// assistance latch (Unit::AttackStop, Unit.cpp:5772-5782).
+		// Combat itself is untouched, as in C++.
+		s.clearCreatureVisualTarget(motion)
+		motion.AlreadyCallAssistance = false
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(motion.GUID, motion.TargetGUID, false), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+		motion.TargetGUID = 0
+		return
+	}
+	victimReach := float32(1.5)
+	if target.Sess != nil && target.Sess.player != nil && target.Sess.player.CombatReach > 0 {
+		victimReach = target.Sess.player.CombatReach
+	} else if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, target.GUID); vm != nil && vm.CombatReach > 0 {
+		victimReach = vm.CombatReach
+	}
+	// UnitAI::DoMeleeAttackIfReady gates on IsWithinMeleeRange
+	// (Unit.cpp:599-612) at the creature's true position; a spline
+	// still in flight means the client-driven position has not
+	// arrived, the same hold the generic swing gate applies.
+	if motion.Moving && now.Before(motion.MoveEnds) {
+		return
+	}
+	if distance3D(motion.X, motion.Y, motion.Z, target.X, target.Y, target.Z) > calcMeleeRange(motion.CombatReach, victimReach) {
+		return
+	}
+	attackTime := time.Duration(float64(motion.AttackTime)*s.creatureAttackTimeFactor(creatureAuraKeyForMotion(motion))) * time.Millisecond
+	if attackTime <= 0 {
+		attackTime = 2 * time.Second
+	}
+	motion.swingState.rescaleSwingTimers([]*time.Time{&motion.LastAttack, &motion.LastOffhandAttack}, time.Duration(motion.AttackTime)*time.Millisecond, attackTime, now)
+	if motion.LastAttack.IsZero() || now.Sub(motion.LastAttack) >= attackTime {
+		s.executeCreatureMeleeSwing(ctx, motion, target, now, false, false)
+	}
+	if motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 {
+		if motion.LastOffhandAttack.IsZero() {
+			baseAttackTime := time.Duration(motion.AttackTime) * time.Millisecond
+			if baseAttackTime <= 0 {
+				baseAttackTime = 2 * time.Second
+			}
+			motion.LastOffhandAttack = now.Add(-(attackTime - baseAttackTime/2))
+		}
+		if now.Sub(motion.LastOffhandAttack) >= attackTime {
+			s.executeCreatureMeleeSwing(ctx, motion, target, now, false, true)
+		}
+	}
+}
+
 func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion, players []playerPos, now time.Time, summoned bool) {
 	if motion == nil {
 		return
@@ -11267,6 +11484,17 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		motion.BaseMaxHealth = health
 	}
 	if motion.Health == 0 {
+		// PossessedAI::JustDied (PassiveAI.cpp:70-74) on the kill
+		// funnel path, which sets UNIT_DYNFLAG_LOOTABLE without
+		// calling applyCreatureDeathState: a corpse that died
+		// possessed drops the lootable bit on its first dead step.
+		// (If the death aura strip already uncharmed it, Possessed
+		// reads false and the bit stands — the funnel order there
+		// is outside this file.)
+		if motion.Possessed && motion.DynamicFlags&unitDynFlagLootable != 0 {
+			motion.DynamicFlags &^= unitDynFlagLootable
+			s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, map[int]uint32{unitFieldDynamicFlags: motion.DynamicFlags})
+		}
 		motion.InCombat = false
 		motion.TargetGUID = 0
 		motion.Moving = false
@@ -11336,6 +11564,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// arm (charmCreatureFaction). A driven vehicle base has no per-motion
 	// driver marker in Go, so that leg stays uncovered.
 	if motion.Possessed {
+		// PossessedAI::UpdateAI (PassiveAI.cpp:59-68): no follow, no
+		// chase, no wander — the client drives movement — but a live
+		// victim still takes DoMeleeAttackIfReady swings. The rest
+		// of the step (regen/pulse/Lua AIUpdate above, movement-flag
+		// fold) stays suppressed exactly as before this leg existed.
+		s.stepPossessedCreatureMelee(ctx, motion, now)
 		return
 	}
 	if motion.FlagsExtra&creatureFlagExtraNoMoveFlagsUpdate == 0 {
@@ -17597,20 +17831,144 @@ func isAllianceRace(race uint8) bool {
 	}
 }
 
+// controlledSweepGuard is the recursion guard for the creature-side
+// RemoveAllControlled wiring below: removeAllControlled (pet_combat.go)
+// despawns owned summons, and each such despawn re-enters
+// sweepDepartingCreatureControlled for the minion (minion-of-minion
+// cascade, C++ RemoveAllControlled -> UnSummon -> RemoveFromWorld ->
+// RemoveAllControlled). A cyclic owner/charmer graph (A controls B
+// controls A) would recurse forever in Go's flat motion graph, where
+// C++ m_Controlled erase-before-release breaks the cycle; the guard
+// set breaks it the same way — a GUID already being swept is skipped.
+// Package-level because the Server struct lives outside this file;
+// keyed by map/instance/GUID so concurrent sweeps of distinct units
+// never block each other.
+var controlledSweepGuard sync.Map // map[creatureMotionSpawnKey]struct{}-shaped, GUID widened below
+
+type controlledSweepKey struct {
+	mapID, instanceID uint32
+	guid              uint64
+}
+
+// sweepDepartingCreatureControlled is the creature-side
+// Unit::RemoveAllControlled wiring (Unit.cpp:6378-6402) for the three
+// departing-creature funnels: setDeathState's non-alive arm
+// (Unit.cpp:8920, applyCreatureDeathState) and RemoveFromWorld
+// (Unit.cpp:9800, despawnCreatureMotion + the pruneCreatureMotion
+// grid-unload twin). The caller snapshots the departing GUID before
+// deleting its motion (despawn/prune) so the sweep still runs when
+// the motion is already gone from the map; removeAllControlled
+// enumerates the controlled set from the surviving motions. The
+// guard above makes the minion-of-minion cascade terminate.
+func (s *Server) sweepDepartingCreatureControlled(ctx context.Context, mapID, instanceID uint32, guid uint64) {
+	if s == nil || guid == 0 {
+		return
+	}
+	key := controlledSweepKey{mapID: mapID, instanceID: instanceID, guid: guid}
+	if _, loaded := controlledSweepGuard.LoadOrStore(key, struct{}{}); loaded {
+		return
+	}
+	defer controlledSweepGuard.Delete(key)
+	s.removeAllControlled(ctx, mapID, instanceID, guid)
+}
+
+// departingCreatureCharm is the own-charm snapshot a departing
+// creature carries out of its motion before the motion is deleted.
+type departingCreatureCharm struct {
+	charmed     bool
+	possessed   bool
+	charmerGUID uint64
+}
+
+// releaseDepartingCreatureCharm is the RemoveFromWorld own-charm leg
+// (Unit.cpp:9791 RemoveCharmAuras + :9806-9807 RemoveCharmedBy) for a
+// creature whose motion is already deleted, so uncharmCreature (which
+// re-looks-up the motion and runs the restored-AI engage/evade tail —
+// wrong for a unit leaving the world) cannot run. The charm auras on
+// the departing creature come off by type (RemoveCharmAuras,
+// Unit.cpp:6525-6531: MOD_CHARM / MOD_POSSESS_PET / MOD_POSSESS /
+// AOE_CHARM; their remove legs find no motion and no-op), and a
+// player charmer drops UNIT_FIELD_CHARM (CharmedGUID), regains
+// self-control on the possess arm (RemoveCharmedBy CHARM_TYPE_POSSESS,
+// Unit.cpp:11979-11986), and loses the control bar unless the
+// departing unit is still its first controlled unit (Unit.cpp:12008,
+// firstControlledGUID read post-release). A creature charmer has no
+// session and no bar; its controlled set is the
+// sweepDepartingCreatureControlled leg's concern.
+func (s *Server) releaseDepartingCreatureCharm(mapID, instanceID uint32, guid uint64, charm departingCreatureCharm) {
+	if s == nil || guid == 0 || !charm.charmed {
+		return
+	}
+	key := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}
+	for _, auraType := range []uint32{spellAuraCharm, spellAuraModPossessPet, spellAuraModPossess, spellAuraAoeCharm} {
+		s.removeCreatureAurasByType(key, auraType)
+	}
+	if charm.charmerGUID == 0 {
+		return
+	}
+	cs := s.findSessionByGUID(charm.charmerGUID)
+	if cs == nil || cs.player == nil {
+		return
+	}
+	if cs.player.CharmedGUID == guid {
+		cs.player.CharmedGUID = 0
+		cs.sendPlayerUpdate()
+	}
+	if charm.possessed {
+		cs.player.UnitFlags &^= unitFlagRemoveClientControl
+		cs.sendPlayerUnitFlagsUpdate()
+		cs.sendClientControl(charm.charmerGUID, true)
+	}
+	// The PetGUID arm compensates firstControlledGUID's
+	// resolves-only read: the departing pet's motion is already
+	// deleted, so it cannot read as first-controlled here, where
+	// C++ GetFirstControlled still returns the departing pet itself
+	// and keeps the bar.
+	if cs.player.PetGUID != guid && s.firstControlledGUID(mapID, instanceID, charm.charmerGUID) != guid {
+		cs.sendRemoveControlBar()
+	}
+}
+
 func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
+	// Expired motions are collected first and deleted one by one
+	// below: Unit::RemoveFromWorld (Unit.cpp:9800) runs
+	// RemoveAllControlled while the departing unit is still in the
+	// world, so each sweep runs before its motion is deleted (the
+	// sweep despawns owned summons, which re-enter the despawn
+	// funnel; the controlledSweepGuard breaks owner cycles).
 	s.motionMu.Lock()
+	var expired []*creatureMotion
+	for _, motions := range s.instanceCreatureMotion {
+		for _, motion := range motions {
+			if motion != nil && now.Sub(motion.Refreshed) > motionTTL {
+				expired = append(expired, motion)
+			}
+		}
+	}
+	s.motionMu.Unlock()
 	// Removed motions are collected for the post-unlock hook fire below:
 	// Lua handlers re-enter the motion registry.
 	var removed []*creatureMotion
 	removedGUIDs := make(map[uint64]struct{})
-	for scope, motions := range s.instanceCreatureMotion {
-		for guid, motion := range motions {
-			if now.Sub(motion.Refreshed) > motionTTL {
-				delete(motions, guid)
-				removed = append(removed, motion)
-				removedGUIDs[guid] = struct{}{}
-			}
+	for _, motion := range expired {
+		if s.findCreatureMotion(motion.Map, motion.InstanceID, motion.GUID) != motion {
+			// An earlier sweep in this batch already despawned it
+			// through the despawn funnel, which ran the full
+			// RemoveFromWorld legs; do not run them twice.
+			continue
 		}
+		s.sweepDepartingCreatureControlled(ctx, motion.Map, motion.InstanceID, motion.GUID)
+		s.motionMu.Lock()
+		motions := s.motionMapLocked(motion.Map, motion.InstanceID)
+		if motions[motion.GUID] == motion {
+			delete(motions, motion.GUID)
+			removed = append(removed, motion)
+			removedGUIDs[motion.GUID] = struct{}{}
+		}
+		s.motionMu.Unlock()
+	}
+	s.motionMu.Lock()
+	for scope, motions := range s.instanceCreatureMotion {
 		if len(motions) == 0 {
 			delete(s.instanceCreatureMotion, scope)
 		}
@@ -17650,6 +18008,15 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 	// discarded (CallAllFunctions).
 	for _, motion := range removed {
 		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnRemove)
+		// Unit::RemoveFromWorld (Unit.cpp:9791 + :9806-9807), the
+		// grid-unload twin: the pruned creature's own charm releases
+		// (RemoveCharmAuras + RemoveCharmedBy — player CharmedGUID /
+		// control bar / possess client-control). RemoveAllControlled
+		// (:9800) already ran above, before the motion was deleted;
+		// the motion is gone now, so the snapshot rides the removed
+		// record itself.
+		charm := departingCreatureCharm{charmed: motion.Charmed, possessed: motion.Possessed, charmerGUID: motion.CharmerGUID}
+		s.releaseDepartingCreatureCharm(motion.Map, motion.InstanceID, motion.GUID, charm)
 		// Creature::RemoveFromWorld (Creature.cpp:319-320):
 		// sFormationMgr->RemoveCreatureFromGroup — the pruned member
 		// leaves the live formation roster (group dies when emptied);

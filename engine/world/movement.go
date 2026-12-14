@@ -143,7 +143,7 @@ func (s *Server) broadcastTeleportMovement(source *session, payload []byte, x, y
 		if target == source || !target.authed || !target.worldReady.Load() || target.player == nil || target.player.Map != mapID || target.player.InstanceID != instanceID || !canSeePlayer(target, source) {
 			continue
 		}
-		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID})
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID})
 	}
 	s.sessionsMu.RUnlock()
 	for _, target := range targets {
@@ -196,7 +196,7 @@ func (s *Server) broadcastCreatureTeleportMovement(mapID, instanceID uint32, gui
 		if !target.authed || !target.worldReady.Load() || target.player == nil || target.player.Map != mapID || target.player.InstanceID != instanceID {
 			continue
 		}
-		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID})
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID})
 	}
 	s.sessionsMu.RUnlock()
 	if phase == 0 {
@@ -282,8 +282,8 @@ func (s *Server) broadcastCreatureSplineMove(mapID, instanceID uint32, x, y floa
 		// The packet carries no new position, so no re-stream fires:
 		// gravity/hover/fly/swim flips do not relocate the creature.
 		rx, ry := target.player.X, target.player.Y
-		if target.player.FarsightGUID != 0 {
-			if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.player.GUID, target.player.FarsightGUID); ok {
+		if target.player.SeerGUID != 0 {
+			if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.player.GUID, target.player.SeerGUID); ok {
 				rx, ry = vx, vy
 			}
 		}
@@ -329,8 +329,8 @@ func (s *Server) broadcastFlightSplineSync(mapID, instanceID uint32, x, y float3
 			continue
 		}
 		rx, ry := target.player.X, target.player.Y
-		if target.player.FarsightGUID != 0 {
-			if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.player.GUID, target.player.FarsightGUID); ok {
+		if target.player.SeerGUID != 0 {
+			if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.player.GUID, target.player.SeerGUID); ok {
 				rx, ry = vx, vy
 			}
 		}
@@ -1751,34 +1751,45 @@ func (s *Server) removeSession(session *session) {
 // and to a dynamic object's caster when the caster's m_seer is the object
 // (Visit DynamicObjectMapType), while the direct leg fires only when
 // m_seer == target or the target is in a vehicle (Visit PlayerMapType).
-// Go models two seers: PLAYER_FARSIGHT (bind sight onto a unit, a far-sight
-// focus dynobj, or another player session) and the possessed creature (a
-// Charmed+Possessed motion whose CharmerGUID is the player, whose viewpoint
-// SetClientControl moves onto the creature, Player.cpp:24261-24269). The
-// farsight field wins when both are set - C++ holds a single m_seer and
-// the two arms never set it together. A viewpoint on another map/instance,
-// an ambiguous possess scan, or an unresolvable GUID falls back to the own
-// position (fail-open, as the other nil-source fallbacks); the recipient's
-// own phase gate is unchanged - C++ checks the viewpoint's phase on the
-// creature-visit path and the recipient's on the player-visit path, and Go
-// keeps the recipient leg, so a phase-shifted viewpoint owner still gates
-// on its own mask. Vehicle passengers need no leg: C++ keeps m_seer == self
-// for them (the GetVehicle() branch is belt-and-braces) and Go relocates
-// passenger coords onto the vehicle, so own position already is the
-// vehicle position. Call only after sessionsMu drops: the lookups take
+// The camera is the single m_seer (playerState.SeerGUID, 0 = self):
+// bind sight / far-sight focus / possess all move it through
+// applyViewpoint/setPossessViewpoint, and CMSG_FAR_SIGHT toggles it
+// without touching PLAYER_FARSIGHT. The recipient session's SeerGUID is
+// authoritative; the farsightGUID argument is only a fallback for a
+// recipient whose session no longer resolves. SeerGUID 0 with a held
+// PLAYER_FARSIGHT is the explicit self-seer (far-sight toggled off) and
+// never falls through to the possessed scan; the scan remains only for
+// possess paths that never stamped SeerGUID. A viewpoint on another
+// map/instance, an ambiguous possess scan, or an unresolvable GUID
+// falls back to the own position (fail-open, as the other nil-source
+// fallbacks); the recipient's own phase gate is unchanged - C++ checks
+// the viewpoint's phase on the creature-visit path and the recipient's
+// on the player-visit path, and Go keeps the recipient leg, so a
+// phase-shifted viewpoint owner still gates on its own mask. Vehicle
+// passengers need no leg: C++ keeps m_seer == self for them (the
+// GetVehicle() branch is belt-and-braces) and Go relocates passenger
+// coords onto the vehicle, so own position already is the vehicle
+// position. Call only after sessionsMu drops: the lookups take
 // motionMu, objectsMu, and sessionsMu themselves.
 func (s *Server) seerDeliveryPosition(mapID, instanceID uint32, playerGUID, farsightGUID uint64) (x, y, z float32, ok bool) {
 	if s == nil {
 		return 0, 0, 0, false
 	}
-	if farsightGUID != 0 {
-		if m := s.findCreatureMotion(mapID, instanceID, farsightGUID); m != nil {
+	seerGUID := farsightGUID
+	if sess := s.findSessionByGUID(playerGUID); sess != nil && sess.player != nil {
+		seerGUID = sess.player.SeerGUID
+		if seerGUID == 0 && sess.player.FarsightGUID != 0 {
+			return 0, 0, 0, false
+		}
+	}
+	if seerGUID != 0 {
+		if m := s.findCreatureMotion(mapID, instanceID, seerGUID); m != nil {
 			return m.X, m.Y, m.Z, true
 		}
-		if obj := s.findDynamicSpellObject(farsightGUID); obj != nil && obj.Map == mapID && obj.InstanceID == instanceID {
+		if obj := s.findDynamicSpellObject(seerGUID); obj != nil && obj.Map == mapID && obj.InstanceID == instanceID {
 			return obj.X, obj.Y, obj.Z, true
 		}
-		if sess := s.findSessionByGUID(farsightGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
+		if sess := s.findSessionByGUID(seerGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 			return sess.player.X, sess.player.Y, sess.player.Z, true
 		}
 		return 0, 0, 0, false
@@ -1807,14 +1818,21 @@ func (s *Server) seerDeliveryPositionLocked(mapID, instanceID uint32, playerGUID
 	if s == nil {
 		return 0, 0, 0, false
 	}
-	if farsightGUID != 0 {
-		if m := s.findCreatureMotionLocked(mapID, instanceID, farsightGUID); m != nil {
+	seerGUID := farsightGUID
+	if sess := s.findSessionByGUID(playerGUID); sess != nil && sess.player != nil {
+		seerGUID = sess.player.SeerGUID
+		if seerGUID == 0 && sess.player.FarsightGUID != 0 {
+			return 0, 0, 0, false
+		}
+	}
+	if seerGUID != 0 {
+		if m := s.findCreatureMotionLocked(mapID, instanceID, seerGUID); m != nil {
 			return m.X, m.Y, m.Z, true
 		}
-		if obj := s.findDynamicSpellObject(farsightGUID); obj != nil && obj.Map == mapID && obj.InstanceID == instanceID {
+		if obj := s.findDynamicSpellObject(seerGUID); obj != nil && obj.Map == mapID && obj.InstanceID == instanceID {
 			return obj.X, obj.Y, obj.Z, true
 		}
-		if sess := s.findSessionByGUID(farsightGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
+		if sess := s.findSessionByGUID(seerGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 			return sess.player.X, sess.player.Y, sess.player.Z, true
 		}
 		return 0, 0, 0, false
@@ -1835,7 +1853,8 @@ func (s *Server) seerDeliveryPositionLocked(mapID, instanceID uint32, playerGUID
 }
 
 // seerRecipient snapshots a fan-out recipient's own position plus the
-// viewpoint key, so the seer leg resolves after sessionsMu drops.
+// seer key (SeerGUID, the m_seer camera; field name kept from the
+// PLAYER_FARSIGHT era), so the seer leg resolves after sessionsMu drops.
 type seerRecipient struct {
 	sess     *session
 	guid     uint64
@@ -1844,8 +1863,10 @@ type seerRecipient struct {
 }
 
 // reStreamFarsightObservers re-streams the neighbourhood around a viewpoint
-// target that moved, for every observer bound to it (PLAYER_FARSIGHT ==
-// targetGUID on the same map, and the same instance when checkInstance).
+// target that moved, for every observer whose camera sits on it
+// (SeerGUID == targetGUID on the same map, and the same instance when
+// checkInstance; a far-sight viewpoint toggled off via CMSG_FAR_SIGHT
+// holds PLAYER_FARSIGHT but no camera and does not re-stream).
 // C++ ground: the visibility tick re-centers on m_seer every tick
 // (Player.cpp:22794-22799, Cell::VisitAllObjects(m_seer, ...)), so a
 // walking viewpoint pulls newly-near pre-existing objects into the
@@ -1877,7 +1898,7 @@ func (s *Server) reStreamFarsightObservers(mapID, instanceID uint32, checkInstan
 		if checkInstance && sess.player.InstanceID != instanceID {
 			continue
 		}
-		if sess.player.FarsightGUID != targetGUID {
+		if sess.player.SeerGUID != targetGUID {
 			continue
 		}
 		observers = append(observers, sess)
@@ -1924,7 +1945,7 @@ func (s *Server) broadcastMovement(opcode uint16, payload []byte, info movementI
 		if source != nil && source.isStealthed() && !target.canDetectStealthOf(source) {
 			continue
 		}
-		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID, x: target.player.X, y: target.player.Y})
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y})
 	}
 	s.sessionsMu.RUnlock()
 	var sourcePhase uint32 = 1
@@ -2015,7 +2036,7 @@ func (s *Server) broadcastToNearby(opcode uint16, payload []byte, source *sessio
 		if source != nil && (target == source || target.player.Map != source.player.Map || target.player.InstanceID != source.player.InstanceID) {
 			continue
 		}
-		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID, x: target.player.X, y: target.player.Y})
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y})
 	}
 	s.sessionsMu.RUnlock()
 	var sourcePhase uint32 = 1
@@ -2231,7 +2252,7 @@ func (s *Server) broadcastGameObjectCreateToVisibleSetAt(opcode uint16, payload 
 		if target.player.Map != mapID || target.player.InstanceID != instanceID {
 			continue
 		}
-		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
 	}
 	s.sessionsMu.RUnlock()
 	for _, target := range targets {
@@ -2318,7 +2339,7 @@ func (s *Server) broadcastToSetWithinSeer(opcode uint16, payload []byte, mapID, 
 		if target.player.Map != mapID || target.player.InstanceID != instanceID {
 			continue
 		}
-		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
 	}
 	s.sessionsMu.RUnlock()
 	var sourcePhase uint32 = 1
@@ -2374,7 +2395,7 @@ func (s *Server) broadcastToSetWithinFromPhaseSeer(opcode uint16, payload []byte
 		if target.player.Map != mapID || target.player.InstanceID != instanceID {
 			continue
 		}
-		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.FarsightGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
 	}
 	s.sessionsMu.RUnlock()
 	for _, target := range targets {

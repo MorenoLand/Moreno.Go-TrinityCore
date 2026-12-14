@@ -162,7 +162,11 @@ func unitStateLiveMask(f unitStateFacts) uint32 {
 // generators and the Confused latch for the script confused
 // generator; MELEE_ATTACKING from the engaged combat pair
 // (Unit::Attack, Unit.cpp:5691-5723, sets it on melee engage); CHARMED
-// from MOD_CHARM / MOD_AOE_CHARM; POSSESSED from MOD_POSSESS;
+// from MOD_CHARM / MOD_AOE_CHARM; POSSESSED from motion.Possessed
+// (the CHARM_TYPE_POSSESS marker, Unit.cpp:11886 AddUnitState) or a
+// live MOD_POSSESS aura — the marker covers possess-pet (aura 128,
+// which sets no MOD_POSSESS aura) and the aura covers a creature-cast
+// MOD_POSSESS charm-fallback that never took the possess arm;
 // DISTRACTED from the EffectDistract hold; MOVE / EVADE from the
 // spline and evade flags; FOLLOW_FORMATION from the formation pull.
 func (s *Server) creatureUnitStateHas(m *creatureMotion, requested uint32) bool {
@@ -175,7 +179,7 @@ func (s *Server) creatureUnitStateHas(m *creatureMotion, requested uint32) bool 
 	feared := s.creatureHasAuraType(key, spellAuraModFear)
 	rootedAura := s.creatureHasAuraType(key, spellAuraModRoot)
 	charmed := s.creatureHasAuraType(key, spellAuraCharm) || s.creatureHasAuraType(key, spellAuraAoeCharm)
-	possessed := s.creatureHasAuraType(key, spellAuraModPossess)
+	possessedAura := s.creatureHasAuraType(key, spellAuraModPossess)
 	now := time.Now()
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
@@ -187,7 +191,7 @@ func (s *Server) creatureUnitStateHas(m *creatureMotion, requested uint32) bool 
 		Fleeing:         feared || now.Before(m.FleeingUntil) || m.Fleeing,
 		MeleeAttacking:  m.TargetGUID != 0 && !m.MeleeAttackSuppressed,
 		Charmed:         charmed,
-		Possessed:       possessed,
+		Possessed:       m.Possessed || possessedAura,
 		Distracted:      now.Before(m.DistractedUntil),
 		Moving:          m.Moving,
 		Evading:         m.Evading,
@@ -240,7 +244,9 @@ func (s *Server) creatureUnitStateClear(m *creatureMotion, clear uint32) {
 // playerUnitStateLive is the player half of the live leg: CASTING from
 // s.activeCast (the IsCasting twin); ROOT from the session rooted slot
 // or a MOD_ROOT aura; STUNNED / CONFUSED / FLEEING / CHARMED /
-// POSSESSED from their MOD_* auras; MELEE_ATTACKING from the session
+// POSSESSED from their MOD_* auras (no player-charmer model exists
+// to derive it from — a possessed player carries no motion marker,
+// so the aura read is the only leg; carried); MELEE_ATTACKING from the session
 // attack target; IN_FLIGHT from the live TaxiPath flag (the in-tree
 // flight gate combat.go uses); MOVE from the in-flight script spline
 // stamp (Unit::_ExitVehicle, Unit.cpp:13204, AddUnitState(UNIT_STATE_MOVE)

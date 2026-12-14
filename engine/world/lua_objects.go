@@ -1802,6 +1802,20 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		defer s.server.motionMu.Unlock()
 		return motion.Charmed
 	})
+	// IsPossessedByPlayer is the session-creature twin of the handler
+	// binding (lua_creature_events.go): Unit::isPossessedByPlayer
+	// (Unit.cpp:6405-6408) — UNIT_STATE_POSSESSED (motion.Possessed,
+	// CHARM_TYPE_POSSESS only) with a player charmer. Narrower than
+	// IsCharmed: priest Mind Control is a charm, not a possess.
+	methods["IsPossessedByPlayer"] = luaNoArgs(func() any {
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return false
+		}
+		s.server.motionMu.Lock()
+		defer s.server.motionMu.Unlock()
+		return motion.Possessed && procActorIsPlayerGUID(motion.CharmerGUID)
+	})
 	// GetFaction is the session-creature twin of the handler binding
 	// (UnitMethods.h:1222): the live motion faction-template slot,
 	// initialized from the template faction at spawn and rewritten
