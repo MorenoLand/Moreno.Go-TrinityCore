@@ -23,12 +23,11 @@
 // so neither does this port.
 //
 // Documented fidelity gaps (not stubs):
-//   - HandleResetStatsOrLevelHelper (cs_reset.cpp:97-127): the ChrClasses
-//     DisplayPower power-type reset, shapeshift-form reset, SetFactionForRace,
-//     InitDisplayIds, and the watched-faction/unit-flag field resets have no
-//     Go bridge (no ChrClasses DBC accessor and no unit-field model in the
-//     world package). The class lookup itself is moot in Go: players carry
-//     their power type from creation.
+//   - HandleResetStatsOrLevelHelper (cs_reset.cpp:97-127): the
+//     DisplayPower power-type reset (SetPowerType(display,false)) and
+//     shapeshift-form reset now run via resetStatsOrLevelHelperLegs;
+//     SetFactionForRace, InitDisplayIds, and the watched-faction/
+//     unit-flag field resets have no Go bridge.
 //   - reset level (cs_reset.cpp:129-163): InitRunes, InitStatsForLevel,
 //     InitTaxiNodesForLevel, InitTalentForLevel have no Go bridge (the
 //     character-level arm documents the same gap); InitGlyphsForLevel is
@@ -234,6 +233,7 @@ func (s *session) handleResetLevel(ctx context.Context, args []string) bool {
 			startLevel = 55
 		}
 	}
+	t.resetStatsOrLevelHelperLegs()
 	t.player.Level = startLevel // Player::SetLevel(startLevel)
 	t.player.XP = 0             // Player::SetXP(0)
 	// Player::GiveLevel (Player.cpp:2747): the reset re-runs
@@ -302,8 +302,25 @@ func (s *session) handleResetStats(ctx context.Context, args []string) bool {
 		s.sendSysMessage("Player not found.")
 		return true
 	}
+	target.resetStatsOrLevelHelperLegs()
 	target.sendPlayerUpdate()
 	return true
+}
+
+// resetStatsOrLevelHelperLegs is the ported slice of
+// HandleResetStatsOrLevelHelper (cs_reset.cpp:97-127): reset the
+// shapeshift form when no MOD_SHAPESHIFT aura holds it, and
+// SetPowerType(class DisplayPower, false) — in Go terms, drop any
+// Lua power-type override so playerPowerType re-derives from form/
+// class (sendUpdate=false: no max/current recompute in C++ either).
+func (s *session) resetStatsOrLevelHelperLegs() {
+	if s == nil || s.player == nil {
+		return
+	}
+	if !s.hasAuraType(spellAuraModShapeshift) {
+		s.player.ShapeshiftForm = 0
+	}
+	s.player.PowerTypeOverrideSet = false
 }
 
 // handleResetTalents mirrors HandleResetTalentsCommand (cs_reset.cpp:212-270).

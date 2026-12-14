@@ -4213,10 +4213,9 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				if ev.eventSpell == nil || ev.damage == 0 {
 					continue
 				}
+				// spell_dk.cpp:789-794 gates only on triggering
+				// damage != 0: a 1-damage trigger still logs/deals 0.
 				amount := ev.damage / 2
-				if amount == 0 {
-					continue
-				}
 				s.server.motionMu.Lock()
 				var drw *creatureMotion
 				for _, m := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
@@ -4239,7 +4238,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				schoolMask := uint32(ev.eventSpell.SchoolMask)
 				if ts := s.server.findSessionByGUID(victimGUID); ts != nil && ts.player != nil {
 					var overkill uint32
-					if victimHealth := ts.player.Health; amount >= victimHealth && victimHealth > 0 {
+					if victimHealth := ts.player.Health; amount >= victimHealth {
 						overkill = amount - victimHealth
 					}
 					logPkt := buildSpellNonMeleeDamageLog(victimGUID, drw.GUID, spellID, amount, overkill, uint8(schoolMask), 0, 0, 0, 0)
@@ -4251,7 +4250,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 					victimHealth := vm.Health
 					s.server.motionMu.Unlock()
 					var overkill uint32
-					if amount >= victimHealth && victimHealth > 0 {
+					if amount >= victimHealth {
 						overkill = amount - victimHealth
 					}
 					logPkt := buildSpellNonMeleeDamageLog(victimGUID, drw.GUID, spellID, amount, overkill, uint8(schoolMask), 0, 0, 0, 0)
@@ -5876,12 +5875,33 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 // SpellDamageBonusDone into CalculateSpellDamageTaken, the damage mods, and
 // the non-melee damage log — never a hit roll, never a crit roll — which the
 // NoCrit pipeline leg reproduces; DealSpellDamage's kill and proc aftermath
-// flows through the same shared path. The C++ IsImmunedToDamage /
-// SendTickImmune pre-check has no Go creature model; player-victim immunity
-// is enforced inside the damage pipeline.
+// flows through the same shared path. The IsImmunedToDamage /
+// SendTickImmune pre-check (SpellAuraEffects.cpp:5745-5749) runs below
+// for player and creature trigger targets.
 func (s *session) procTriggerDamageAuraProc(ctx context.Context, aura *activeAura, auraSpell wotlk.Spell, effIndex int, triggerTargetGUID uint64) {
 	if aura == nil {
 		return
+	}
+	// SendTickImmune pre-check: isolated/immune trigger target takes
+	// nothing and the holder sends SMSG_SPELLORDAMAGE_IMMUNE.
+	if s.server != nil && s.player != nil {
+		schoolMask := auraSpell.SchoolMask
+		if schoolMask == 0 {
+			schoolMask = 1
+		}
+		immune := false
+		if ts := s.server.findSessionByGUID(triggerTargetGUID); ts != nil && ts.player != nil {
+			immune = ts.playerIsIsolated() || ts.isImmuneToDamageSpell(auraSpell, schoolMask)
+		} else if vm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, triggerTargetGUID); vm != nil {
+			vkey := creatureAuraKeyForMotion(vm)
+			immune = s.server.creatureIsIsolated(vkey) || creatureImmuneToDamageSpell(s.server, vkey, auraSpell, schoolMask)
+		}
+		if immune {
+			immunePkt := protocol.BuildSpellDamageImmune(s.playerGUID, triggerTargetGUID, auraSpell.ID)
+			_ = s.write(uint16(protocol.OpcodeSMSG_SPELLORDAMAGE_IMMUNE), immunePkt, true)
+			s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLORDAMAGE_IMMUNE), immunePkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+			return
+		}
 	}
 	basePoint := aura.Amount
 	if effIndex >= 0 && effIndex < len(aura.Amounts) && aura.Amounts[effIndex] > 0 {

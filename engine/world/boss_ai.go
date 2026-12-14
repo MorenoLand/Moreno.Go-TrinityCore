@@ -14076,7 +14076,20 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 		schoolMask = auraSpell.SchoolMask
 	}
 	vs := s.findSessionByGUID(victimGUID)
-	if vs == nil || vs.player == nil || vs.player.Health == 0 {
+	if vs == nil || vs.player == nil {
+		// Creature trigger target: the SendTickImmune pre-check still
+		// fires (SpellAuraEffects.cpp:5745-5749); the damage leg to a
+		// creature victim remains unported (carry).
+		if vm := s.findCreatureMotion(m.Map, m.InstanceID, victimGUID); vm != nil && vm.Health > 0 {
+			vkey := creatureAuraKeyForMotion(vm)
+			if s.creatureIsIsolated(vkey) || creatureImmuneToDamageSpell(s, vkey, auraSpell, schoolMask) {
+				immunePkt := protocol.BuildSpellDamageImmune(m.GUID, victimGUID, auraSpell.ID)
+				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLORDAMAGE_IMMUNE), immunePkt, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
+			}
+		}
+		return
+	}
+	if vs.player.Health == 0 {
 		return
 	}
 	damage := basePoint

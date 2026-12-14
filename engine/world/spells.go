@@ -47563,7 +47563,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// applyPeriodicTickDamageToPlayer, after this log was sent.
 		if !ts.godCheatActive() && dmg > 0 {
 			preSplit := dmg
-			dmg = ts.server.splitDamageToCaster(context.Background(), ts.playerGUID, true, creatureAuraKey{}, aura.CasterGUID, dmg, aura.SchoolMask)
+			dmg = ts.server.splitDamageToCaster(context.Background(), ts.playerGUID, true, creatureAuraKey{}, aura.CasterGUID, dmg, aura.SchoolMask, true)
 			absorbed += preSplit - dmg
 		}
 		targetHealth := ts.player.Health
@@ -47785,7 +47785,10 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		victimTickMotion := ts.findCreatureMotion(aura.TargetGUID)
 		healerTickMotion := ts.findCreatureMotion(aura.CasterGUID)
 		fireDealHealAIHooks(context.Background(), ts.server, victimTickMotion, healerTickMotion, aura.CasterGUID, aura.TargetGUID, &heal)
-		logPkt := protocol.BuildPeriodicAuraLogHeal(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, heal, overheal, healAbsorbed, healCrit)
+		// SpellPeriodicAuraLogInfo (SpellAuraEffects.cpp:5403): heal is the
+		// pre-absorb amount and overDamage is heal-effectiveHeal, i.e.
+		// overheal+absorb — both fields carry the absorbed portion.
+		logPkt := protocol.BuildPeriodicAuraLogHeal(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, heal+healAbsorbed, overheal+healAbsorbed, healAbsorbed, healCrit)
 		// Unit::SendPeriodicAuraLog (Unit.cpp:5368): the log rides
 		// SendMessageToSet on the aura owner — the target's visibility set,
 		// including the target itself.
@@ -48160,7 +48163,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// applyPeriodicTickDamageToPlayer, after this log was sent.
 		if !ts.godCheatActive() && dmg > 0 {
 			preSplit := dmg
-			dmg = ts.server.splitDamageToCaster(context.Background(), ts.playerGUID, true, creatureAuraKey{}, aura.CasterGUID, dmg, aura.SchoolMask)
+			dmg = ts.server.splitDamageToCaster(context.Background(), ts.playerGUID, true, creatureAuraKey{}, aura.CasterGUID, dmg, aura.SchoolMask, true)
 			absorbed += preSplit - dmg
 		}
 		targetHealth := ts.player.Health
@@ -48168,13 +48171,25 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		if dmg >= targetHealth && targetHealth > 0 {
 			overkill = dmg - targetHealth
 		}
-		logPkt := protocol.BuildPeriodicAuraLogDamage(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, dmg, overkill, aura.SchoolMask, absorbed, resisted, crit)
-		// Unit::SendPeriodicAuraLog (Unit.cpp:5368): the log rides
-		// SendMessageToSet on the aura owner — the target's visibility set,
-		// including the target itself.
-		_ = ts.write(uint16(protocol.OpcodeSMSG_PERIODICAURALOG), logPkt, true)
-		if ts.server != nil {
-			ts.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_PERIODICAURALOG), logPkt, ts.player.Map, ts.player.InstanceID, ts.player.X, ts.player.Y, ts.player.Z, ts)
+		// HandlePeriodicHealthLeechAuraTick never calls SendPeriodicAuraLog
+		// (aura 53 has no arm there): the caster sends the periodic
+		// non-melee damage log (SpellAuraEffects.cpp:5290-5291), crit in
+		// HitInfo, and nothing when the caster is gone. The overload
+		// subtracts absorb/resist, so dmg here is the net amount.
+		leechHitInfo := uint32(0)
+		if crit {
+			leechHitInfo = 0x02 // SPELL_HIT_TYPE_CRIT
+		}
+		logPkt := buildPeriodicNonMeleeDamageLog(aura.TargetGUID, aura.CasterGUID, aura.SpellID, dmg, overkill, uint8(aura.SchoolMask), absorbed, resisted, leechHitInfo)
+		if tickCaster != nil && tickCaster.player != nil {
+			_ = tickCaster.write(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, true)
+			if ts.server != nil {
+				ts.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, tickCaster.player.Map, tickCaster.player.InstanceID, tickCaster.player.X, tickCaster.player.Y, tickCaster.player.Z, tickCaster)
+			}
+		} else if ts.server != nil {
+			if cm := ts.findCreatureMotion(aura.CasterGUID); cm != nil {
+				ts.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, cm.Map, cm.InstanceID, cm.X, cm.Y, cm.Z, cm.PhaseMask)
+			}
 		}
 		dealt := ts.applyPeriodicTickDamageToPlayer(dmg, targetHealth, aura)
 		// Periodic-tick aura procs (SpellAuraEffects.cpp:5295-5305): the
@@ -48429,7 +48444,9 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		}
 		// The periodic log carries the energize shape
 		// (SpellPeriodicAuraLogInfo with the raw amount).
-		logPkt21 := protocol.BuildPeriodicAuraLogEnergize(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, uint32(obsPowerType), amount)
+		// SendPeriodicAuraLog re-reads raw GetMiscValue (Unit.cpp:5398):
+		// POWER_ALL (127) goes on the wire unresolved.
+		logPkt21 := protocol.BuildPeriodicAuraLogEnergize(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, uint32(aura.MiscValue), amount)
 		// Unit::SendPeriodicAuraLog (Unit.cpp:5368): the log rides
 		// SendMessageToSet on the aura owner — the target's visibility set,
 		// including the target itself.
@@ -48631,7 +48648,25 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		if dmg >= burnTargetHealth && burnTargetHealth > 0 {
 			burnOverkill = dmg - burnTargetHealth
 		}
-		logPkt162 := buildPeriodicNonMeleeDamageLog(aura.TargetGUID, aura.CasterGUID, aura.SpellID, dmg, burnOverkill, uint8(aura.SchoolMask), burnAbsorbed, burnResisted, 0)
+		burnHitInfo := uint32(0)
+		// CalculateSpellDamageTaken tail (Unit.cpp:1127-1131): absorb/resist
+		// HitInfo bits, FULL only when the pre-CalcAbsorbResist damage is
+		// wholly absorbed/resisted.
+		if burnAbsorbed > 0 {
+			if burnAbsorbed == burnPreResistDmg {
+				burnHitInfo |= protocol.HitInfoFullAbsorb
+			} else {
+				burnHitInfo |= protocol.HitInfoPartialAbsorb
+			}
+		}
+		if burnResisted > 0 {
+			if burnResisted == burnPreResistDmg {
+				burnHitInfo |= protocol.HitInfoFullResist
+			} else {
+				burnHitInfo |= protocol.HitInfoPartialResist
+			}
+		}
+		logPkt162 := buildPeriodicNonMeleeDamageLog(aura.TargetGUID, aura.CasterGUID, aura.SpellID, dmg, burnOverkill, uint8(aura.SchoolMask), burnAbsorbed, burnResisted, burnHitInfo)
 		// SpellAuraEffects.cpp:5291: the tick's log rides the caster's
 		// SendMessageToSet — the caster's visibility set, not the victim's
 		// session and not a nearby-only broadcast. A creature caster has
@@ -49766,7 +49801,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// applyPeriodicTickDamageToCreature, after this log was sent.
 		if dmg > 0 {
 			preSplit := dmg
-			dmg = s.server.splitDamageToCaster(ctx, key.GUID, false, key, aura.CasterGUID, dmg, aura.SchoolMask)
+			dmg = s.server.splitDamageToCaster(ctx, key.GUID, false, key, aura.CasterGUID, dmg, aura.SchoolMask, true)
 			absorbed += preSplit - dmg
 		}
 		targetHealth := target.Health
@@ -50001,7 +50036,10 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		victimTickMotion := s.findCreatureMotionOnMap(key.Map, key.InstanceID, aura.TargetGUID)
 		healerTickMotion := s.findCreatureMotionOnMap(key.Map, key.InstanceID, aura.CasterGUID)
 		fireDealHealAIHooks(ctx, s.server, victimTickMotion, healerTickMotion, aura.CasterGUID, aura.TargetGUID, &heal)
-		logPkt := protocol.BuildPeriodicAuraLogHeal(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, heal, overheal, healAbsorbed, healCrit)
+		// SpellPeriodicAuraLogInfo (SpellAuraEffects.cpp:5403): heal is the
+		// pre-absorb amount and overDamage is heal-effectiveHeal, i.e.
+		// overheal+absorb — both fields carry the absorbed portion.
+		logPkt := protocol.BuildPeriodicAuraLogHeal(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, heal+healAbsorbed, overheal+healAbsorbed, healAbsorbed, healCrit)
 		// Unit::SendPeriodicAuraLog (Unit.cpp:5368): the log rides
 		// SendMessageToSet on the aura owner — the target creature's
 		// visibility set; the creature has no session leg.
@@ -50452,7 +50490,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// applyPeriodicTickDamageToCreature, after this log was sent.
 		if dmg > 0 {
 			preSplit := dmg
-			dmg = s.server.splitDamageToCaster(ctx, key.GUID, false, key, aura.CasterGUID, dmg, aura.SchoolMask)
+			dmg = s.server.splitDamageToCaster(ctx, key.GUID, false, key, aura.CasterGUID, dmg, aura.SchoolMask, true)
 			absorbed += preSplit - dmg
 		}
 		targetHealth := target.Health
@@ -50460,12 +50498,21 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		if dmg >= targetHealth && targetHealth > 0 {
 			overkill = dmg - targetHealth
 		}
-		logPkt := protocol.BuildPeriodicAuraLogDamage(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, dmg, overkill, aura.SchoolMask, absorbed, resisted, crit)
-		// Unit::SendPeriodicAuraLog (Unit.cpp:5368): the log rides
-		// SendMessageToSet on the aura owner — the target creature's
-		// visibility set; the creature has no session leg.
+		// Leech log: caster-sent periodic non-melee damage log, not
+		// PERIODICAURALOG (SpellAuraEffects.cpp:5290-5291); no log when
+		// the caster no longer resolves.
+		leechHitInfo := uint32(0)
+		if crit {
+			leechHitInfo = 0x02 // SPELL_HIT_TYPE_CRIT
+		}
+		logPkt := buildPeriodicNonMeleeDamageLog(aura.TargetGUID, aura.CasterGUID, aura.SpellID, dmg, overkill, uint8(aura.SchoolMask), absorbed, resisted, leechHitInfo)
 		if s.server != nil {
-			sendPeriodicLog(logPkt)
+			if cs := s.server.findSessionByGUID(aura.CasterGUID); cs != nil && cs.player != nil {
+				_ = cs.write(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, true)
+				s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, cs.player.Map, cs.player.InstanceID, cs.player.X, cs.player.Y, cs.player.Z, cs)
+			} else if cm := s.server.findCreatureMotion(key.Map, key.InstanceID, aura.CasterGUID); cm != nil {
+				s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, cm.Map, cm.InstanceID, cm.X, cm.Y, cm.Z, cm.PhaseMask)
+			}
 		}
 		// Eluna CREATURE_EVENT_ON_DAMAGE_TAKEN (9), mirroring the damage tick.
 		if s.server != nil {
@@ -50978,7 +51025,25 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		if dmg >= burnTargetHealth && burnTargetHealth > 0 {
 			burnOverkill = dmg - burnTargetHealth
 		}
-		logPkt162 := buildPeriodicNonMeleeDamageLog(aura.TargetGUID, aura.CasterGUID, aura.SpellID, dmg, burnOverkill, uint8(aura.SchoolMask), burnAbsorbed, burnResisted, 0)
+		burnHitInfo := uint32(0)
+		// CalculateSpellDamageTaken tail (Unit.cpp:1127-1131): absorb/resist
+		// HitInfo bits, FULL only when the pre-CalcAbsorbResist damage is
+		// wholly absorbed/resisted.
+		if burnAbsorbed > 0 {
+			if burnAbsorbed == burnPreResistDmg {
+				burnHitInfo |= protocol.HitInfoFullAbsorb
+			} else {
+				burnHitInfo |= protocol.HitInfoPartialAbsorb
+			}
+		}
+		if burnResisted > 0 {
+			if burnResisted == burnPreResistDmg {
+				burnHitInfo |= protocol.HitInfoFullResist
+			} else {
+				burnHitInfo |= protocol.HitInfoPartialResist
+			}
+		}
+		logPkt162 := buildPeriodicNonMeleeDamageLog(aura.TargetGUID, aura.CasterGUID, aura.SpellID, dmg, burnOverkill, uint8(aura.SchoolMask), burnAbsorbed, burnResisted, burnHitInfo)
 		// SpellAuraEffects.cpp:5291: the log rides the caster's
 		// SendMessageToSet — the caster's visibility set, not the whole
 		// instance. A creature caster has no session leg, so its broadcast

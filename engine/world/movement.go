@@ -2041,13 +2041,14 @@ func (s *Server) broadcastToNearby(opcode uint16, payload []byte, source *sessio
 
 // broadcastToVisibleSet mirrors WorldObject::SendMessageToSet (the
 // visibility-range fan-out of spell combat-log packets): the payload goes to
-// every authed, world-ready session on the same map/instance within
-// DEFAULT_VISIBILITY_DISTANCE = 100.0f (ObjectDefines.h:35) of the given
+// every authed, world-ready session on the same map/instance within the
+// map's visibility range (GetVisibilityRange, Object.cpp:1534-1542 —
+// continents 100, instances 170, BG/arenas 533 by config) of the given
 // center, excluding the source session — the caller's own write is the
 // SendMessageToSet "self" leg. The center form (not source-player position)
 // lets server-side casters (creatures) fan out too.
 func (s *Server) broadcastToVisibleSet(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, source *session) {
-	s.broadcastToSetWithin(opcode, payload, mapID, instanceID, cx, cy, cz, 100.0, source)
+	s.broadcastToSetWithin(opcode, payload, mapID, instanceID, cx, cy, cz, s.visibilityRangeForMap(mapID), source)
 }
 
 // broadcastToVisibleSetFromPhase is the creature-sourced twin of
@@ -2057,20 +2058,20 @@ func (s *Server) broadcastToVisibleSet(opcode uint16, payload []byte, mapID, ins
 // logs fan out in C++ through m_caster->SendMessageToSet (Spell.cpp:4280,
 // SendSpellGo, SendLogExecute). A 0 phase reads as PHASEMASK_NORMAL.
 func (s *Server) broadcastToVisibleSetFromPhase(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, sourcePhase uint32) {
-	s.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, cx, cy, cz, 100.0, sourcePhase)
+	s.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, cx, cy, cz, s.visibilityRangeForMap(mapID), sourcePhase)
 }
 
 // broadcastToVisibleSetLocked is the motionMu-held twin of
 // broadcastToVisibleSet: callers that already hold motionMu use it so the
 // seer leg never re-locks the same mutex.
 func (s *Server) broadcastToVisibleSetLocked(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, source *session) {
-	s.broadcastToSetWithinLocked(opcode, payload, mapID, instanceID, cx, cy, cz, 100.0, source)
+	s.broadcastToSetWithinLocked(opcode, payload, mapID, instanceID, cx, cy, cz, s.visibilityRangeForMap(mapID), source)
 }
 
 // broadcastToVisibleSetFromPhaseLocked is the motionMu-held twin of
 // broadcastToVisibleSetFromPhase.
 func (s *Server) broadcastToVisibleSetFromPhaseLocked(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, sourcePhase uint32) {
-	s.broadcastToSetWithinFromPhaseLocked(opcode, payload, mapID, instanceID, cx, cy, cz, 100.0, sourcePhase)
+	s.broadcastToSetWithinFromPhaseLocked(opcode, payload, mapID, instanceID, cx, cy, cz, s.visibilityRangeForMap(mapID), sourcePhase)
 }
 
 // broadcastCreatureCreateToVisibleSet is the creature-create twin of

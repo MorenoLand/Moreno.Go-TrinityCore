@@ -4874,12 +4874,13 @@ func (s *session) luaPlayer() *scripting.Object {
 	// playerPowerType (and therefore by GetPowerType, SetPower's
 	// -1 default and sendPlayerUpdate), the FactionOverride
 	// precedent. The max legs follow GetCreatePowerValue
-	// (Unit.cpp:9679-9701): ENERGY 100, RAGE 1000, FOCUS/HAPPINESS
-	// 0; MANA/RUNE/RUNIC keep their banked max (Player::
+	// (Unit.cpp:9679-9701): ENERGY 100, RAGE/RUNIC 1000,
+	// FOCUS/HAPPINESS/RUNE 0; MANA keeps its banked max (Player::
 	// UpdateMaxPower's intellect/modifier recompute is unmodeled).
 	// The current-power legs follow the C++ switch: RAGE resets to
 	// 0, FOCUS fills to its max (0), every other type keeps its own
-	// stored value. A shapeshift form change clears the override
+	// stored value, clamped to the new max (SetMaxPower,
+	// Unit.cpp:9675-9676). A shapeshift form change clears the override
 	// (C++ UpdateDisplayPower re-derives the type).
 	methods["SetPowerType"] = func(_ context.Context, args []any) ([]any, error) {
 		value, err := luaUint32Arg(args, 0)
@@ -4906,6 +4907,13 @@ func (s *session) luaPlayer() *scripting.Object {
 			state.Powers[power] = 0
 		case 4: // POWER_HAPPINESS
 			state.MaxPowers[power] = 0
+		case 5: // POWER_RUNE
+			state.MaxPowers[power] = 0
+		case 6: // POWER_RUNIC_POWER
+			state.MaxPowers[power] = 1000
+		}
+		if state.Powers[power] > state.MaxPowers[power] {
+			state.Powers[power] = state.MaxPowers[power]
 		}
 		s.sendPlayerUpdate()
 		return nil, nil

@@ -1138,7 +1138,9 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	// versus legs are school-independent and ride along; the 0.5
 	// off-hand penalty stays out (see above).
 	damage2 := uint32(0)
-	if secondMax > secondMin && secondMin >= 0 {
+	// C++ rolls urand(min,max) (Unit.cpp:1234): a fixed min==max second
+	// row still produces the component.
+	if secondMax >= secondMin && secondMax > 0 && secondMin >= 0 {
 		raw2 := float64(secondMin)
 		if variance := float64(secondMax - secondMin); variance > 0 {
 			raw2 += rand.Float64() * variance
@@ -1500,7 +1502,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 					absorbed, remaining = vicSess.applyAbsorptionShields(damage-bypass, 1)
 					absorbedDmg = absorbed
 					damage = remaining + bypass
-					absorbFull0 = remaining == 0 && absorbed > 0
+					absorbFull0 = remaining == 0 && absorbed > 0 && bypass == 0
 					absorbPart0 = absorbed > 0 && !absorbFull0
 				}
 				if damage2 > 0 {
@@ -1509,7 +1511,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 					absorbed2, remaining2 = vicSess.applyAbsorptionShields(damage2-bypass2, uint8(secondSchool))
 					absorbedDmg += absorbed2
 					damage2 = remaining2 + bypass2
-					absorbFull1 = remaining2 == 0 && absorbed2 > 0
+					absorbFull1 = remaining2 == 0 && absorbed2 > 0 && bypass2 == 0
 					absorbPart1 = absorbed2 > 0 && !absorbFull1
 				}
 				if absorbFull0 {
@@ -1546,7 +1548,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			var remaining uint32
 			absorbed, remaining = s.server.applyCreatureAbsorptionShields(creatureAuraKeyForTarget(target), damage-bypass, 1)
 			damage = remaining + bypass
-			absorbFull0 = remaining == 0 && absorbed > 0
+			absorbFull0 = remaining == 0 && absorbed > 0 && bypass == 0
 			absorbPart0 = absorbed > 0 && !absorbFull0
 		}
 		if damage2 > 0 {
@@ -1554,7 +1556,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			var remaining2 uint32
 			absorbed2, remaining2 = s.server.applyCreatureAbsorptionShields(creatureAuraKeyForTarget(target), damage2-bypass2, uint8(secondSchool))
 			damage2 = remaining2 + bypass2
-			absorbFull1 = remaining2 == 0 && absorbed2 > 0
+			absorbFull1 = remaining2 == 0 && absorbed2 > 0 && bypass2 == 0
 			absorbPart1 = absorbed2 > 0 && !absorbFull1
 		}
 		if absorbFull0 {
@@ -2665,7 +2667,22 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	if damage >= target.Health {
 		overkill = damage - target.Health
 	}
-	logPkt := buildSpellNonMeleeDamageLog(target.GUID, s.playerGUID, spellID, damage, overkill, schoolMask, absorbed)
+	// CalculateSpellDamageTaken HitInfo (Unit.cpp:1038 crit, :1127-1131
+	// absorb bits — FULL only when the post-absorb damage is 0, so a
+	// bypass remainder reads PARTIAL) and the blocked amount ride the
+	// log; resist has no ranged leg in Go yet.
+	rangedHitInfo := uint32(0)
+	if outcome == protocol.MeleeHitCrit {
+		rangedHitInfo |= 0x02 // SPELL_HIT_TYPE_CRIT
+	}
+	if absorbed > 0 {
+		if damage == 0 {
+			rangedHitInfo |= protocol.HitInfoFullAbsorb
+		} else {
+			rangedHitInfo |= protocol.HitInfoPartialAbsorb
+		}
+	}
+	logPkt := buildSpellNonMeleeDamageLog(target.GUID, s.playerGUID, spellID, damage, overkill, schoolMask, absorbed, 0, rangedHitInfo, blocked)
 	_ = s.write(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, true)
 	if s.server != nil {
 		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)

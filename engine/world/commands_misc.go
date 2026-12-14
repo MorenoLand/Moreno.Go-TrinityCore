@@ -1498,11 +1498,10 @@ func (s *session) resetPlayerCooldownsByCategory(category uint32, update bool) {
 }
 
 // handleCmdDamage mirrors HandleDamageCommand (cs_misc.cpp:2116-2261, RBAC
-// 498): the flat-melee-damage path on a selected player plus the `go`
-// destructible-building form. The school/armor/absorb and spell-damage
-// forms have no CalcArmorReducedDamage/CalcAbsorbResist/DealSpellDamage
-// bridge, so they report honestly instead of dealing flat damage
-// (documented fidelity gap, not a stub).
+// 498): flat, school (armor/absorb/resist + ASU) and spell (zero-damage
+// log, the C++ dmgInfo.damage-never-assigned quirk) forms on a selected
+// player, plus the `go` destructible-building form. Creature targets
+// remain unported (carry).
 func (s *session) handleCmdDamage(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandDamage) {
 		return false
@@ -1551,23 +1550,58 @@ func (s *session) handleCmdDamage(ctx context.Context, args []string) bool {
 			// C++ returns false past MAX_SPELL_SCHOOL (cs_misc.cpp:2226-2227), silently.
 			return false
 		}
+		schoolMask := uint32(1) << uint(school)
 		if len(args) > 2 {
-			// Spell-damage form: extractSpellIdFromLink + DealSpellDamage
-			// with SendSpellNonMeleeDamageLog — no Go bridge for the
-			// spell-damage application on a player target.
-			s.sendSysMessage("Spell damage is unavailable: the Go tree has no spell-damage application bridge for .damage.")
+			// Spell-damage form (cs_misc.cpp:2247-2260):
+			// extractSpellIdFromLink, unknown spell returns false, and
+			// SpellNonMeleeDamage.damage is never assigned — the log
+			// fires with 0 and DealSpellDamage(0) changes no health.
+			spellID := s.petExtractSpellID(args[2])
+			if spellID == 0 {
+				return false
+			}
+			spell, found, err := spellInfoForLuaUnit(s.server, spellID)
+			if err != nil || !found {
+				return false
+			}
+			logPkt := buildSpellNonMeleeDamageLog(target.playerGUID, s.playerGUID, spellID, 0, 0, uint8(spell.SchoolMask), 0, 0, 0, 0)
+			_ = s.write(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, true)
+			if s.server != nil {
+				s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+			}
 			return true
 		}
-		// School-damage form: CalcArmorReducedDamage (physical) and
-		// CalcAbsorbResist have no Go bridge.
-		s.sendSysMessage("School damage is unavailable: the Go tree has no armor/absorb reduction bridge for .damage.")
+		// School-damage form (cs_misc.cpp:2229-2245): armor (physical),
+		// CalcAbsorbResist, zero post-mitigation damage returns before
+		// DealDamage/ASU, DealDamageMods fold, DealDamage, then the
+		// wrapper ASU (double-subtraction, post-damage overkill).
+		dmg := damage
+		if schoolMask&1 != 0 {
+			dmg = calcArmorReducedDamage(float64(target.player.Armor), s.player.Level, target.player.Level, dmg)
+		}
+		absorb, remaining := target.applyAbsorptionShields(dmg, uint8(schoolMask))
+		dmg = remaining
+		resist, remaining := calcMagicSpellResistance(dmg, uint8(schoolMask), target.player.Resistances, s.player.Level, target.player.Level, false, false, 0, spellResistInput{})
+		dmg = remaining
+		if dmg == 0 {
+			return true
+		}
+		if target.inFlight {
+			absorb += dmg
+			dmg = 0
+		}
+		if s.server != nil {
+			s.server.dealDirectDamageToPlayer(ctx, s.playerGUID, s, target, 0, schoolMask, dmg)
+		}
+		packetDamage := dmg - absorb - resist
+		overkill := uint32(0)
+		if packetDamage >= target.player.Health {
+			overkill = packetDamage - target.player.Health
+		}
+		s.sendDamageAttackStateSchool(target, schoolMask, packetDamage, absorb, resist, overkill)
 		return true
 	}
 	preHealth := target.player.Health
-	overkill := uint32(0)
-	if damage >= preHealth {
-		overkill = damage - preHealth
-	}
 	if damage >= preHealth {
 		target.player.Health = 0
 		target.sendPlayerUpdate()
@@ -1581,6 +1615,12 @@ func (s *session) handleCmdDamage(ctx context.Context, args []string) bool {
 		target.sendPlayerUpdate()
 	}
 	if target != s {
+		// ASU after DealDamage: overkill reads post-damage health
+		// (cs_misc.cpp:2207-2209, Unit.cpp:5448).
+		overkill := uint32(0)
+		if damage >= target.player.Health {
+			overkill = damage - target.player.Health
+		}
 		s.sendDamageAttackState(target, damage, overkill)
 	}
 	return true
@@ -1641,6 +1681,19 @@ func (s *session) sendDamageAttackState(target *session, damage, overkill uint32
 		return
 	}
 	payload := protocol.BuildAttackerStateUpdate(s.playerGUID, target.playerGUID, damage, overkill, protocol.HitInfoAffectsVictim, protocol.VictimStateHit, 0)
+	_ = s.write(uint16(protocol.OpcodeSMSG_ATTACKERSTATEUPDATE), payload, true)
+	if s.server != nil {
+		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACKERSTATEUPDATE), payload, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+	}
+}
+
+// sendDamageAttackStateSchool is the school-form ASU tail
+// (cs_misc.cpp:2240): real school mask, wrapper packet damage.
+func (s *session) sendDamageAttackStateSchool(target *session, schoolMask, packetDamage, absorb, resist, overkill uint32) {
+	if s == nil || target == nil || target.player == nil || s.player == nil {
+		return
+	}
+	payload := protocol.BuildAttackerStateUpdateFull(s.playerGUID, target.playerGUID, []protocol.AttackerStateUpdateDamage{{SchoolMask: schoolMask, Damage: packetDamage, Absorb: absorb, Resist: resist}}, overkill, protocol.HitInfoAffectsVictim, protocol.VictimStateHit, 0)
 	_ = s.write(uint16(protocol.OpcodeSMSG_ATTACKERSTATEUPDATE), payload, true)
 	if s.server != nil {
 		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACKERSTATEUPDATE), payload, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)

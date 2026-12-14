@@ -10555,7 +10555,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		absorbed, rem := target.Sess.applyAbsorptionShields(damage-bypass, 1)
 		absorbedDmg = absorbed
 		damage = rem + bypass
-		if rem == 0 && absorbed > 0 {
+		if rem == 0 && absorbed > 0 && bypass == 0 {
 			hitInfo |= protocol.HitInfoFullAbsorb
 		} else if absorbed > 0 {
 			hitInfo |= protocol.HitInfoPartialAbsorb
@@ -10571,7 +10571,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		absorbed, rem := s.applyCreatureAbsorptionShields(victimKey, damage-bypass, 1)
 		absorbedDmg = absorbed
 		damage = rem + bypass
-		if rem == 0 && absorbed > 0 {
+		if rem == 0 && absorbed > 0 && bypass == 0 {
 			hitInfo |= protocol.HitInfoFullAbsorb
 		} else if absorbed > 0 {
 			hitInfo |= protocol.HitInfoPartialAbsorb

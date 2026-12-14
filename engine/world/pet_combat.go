@@ -2734,7 +2734,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			absorbed, rem := targetSess.applyAbsorptionShields(damage-bypass, 1)
 			absorbedDmg = absorbed
 			damage = rem + bypass
-			if rem == 0 && absorbed > 0 {
+			if rem == 0 && absorbed > 0 && bypass == 0 {
 				hitInfo |= protocol.HitInfoFullAbsorb
 			} else if absorbed > 0 {
 				hitInfo |= protocol.HitInfoPartialAbsorb
@@ -2744,7 +2744,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			absorbed, rem := s.applyCreatureAbsorptionShields(victimKey, damage-bypass, 1)
 			absorbedDmg = absorbed
 			damage = rem + bypass
-			if rem == 0 && absorbed > 0 {
+			if rem == 0 && absorbed > 0 && bypass == 0 {
 				hitInfo |= protocol.HitInfoFullAbsorb
 			} else if absorbed > 0 {
 				hitInfo |= protocol.HitInfoPartialAbsorb
@@ -2850,7 +2850,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		}
 	}
 
-	asuPkt := protocol.BuildAttackerStateUpdate(motion.GUID, targetGUID, damage, overkill, hitInfo, targetState, blocked)
+	asuPkt := protocol.BuildAttackerStateUpdateFull(motion.GUID, targetGUID, []protocol.AttackerStateUpdateDamage{{SchoolMask: spellSchoolMaskNormal, Damage: damage, Absorb: absorbedDmg}}, overkill, hitInfo, targetState, blocked)
 	if isTargetPlayer && targetSess != nil {
 		// Unit::SendAttackStateUpdate: SendMessageToSet on the attacker — the
 		// pet's visibility set; the pet has no session leg.
@@ -10791,7 +10791,7 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		}
 	}
 	overkill := uint32(0)
-	if damage >= target.Health && target.Health > 0 {
+	if damage >= target.Health {
 		overkill = damage - target.Health
 	}
 	// Spell::EffectHealthLeech leech basis (SpellEffects.cpp:1539-1540):
@@ -10812,8 +10812,9 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 	// log: their pre-mitigation damage was > 0, so the arm ran.
 	if hitInfo&0x01 == 0 {
 		logPacket := buildSpellNonMeleeDamageLog(target.GUID, caster.GUID, spellID, damage, overkill, schoolMask, absorbed, resisted, hitInfo, blocked)
-		_ = s.write(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPacket, true)
-		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPacket, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+		// SendMessageToSet on the pet caster: fan out from the pet's
+		// position/phase; the owner receives it only in range.
+		s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLNONMELEEDAMAGELOG), logPacket, caster.Map, caster.InstanceID, caster.X, caster.Y, caster.Z, caster.PhaseMask)
 	}
 	if damage == 0 {
 		// A missed or deflected hit never reaches Unit::DealDamage in C++

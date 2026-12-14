@@ -5348,17 +5348,25 @@ func (s *Server) visibilityRangeForMap(mapID uint32) float64 {
 	if s == nil {
 		return 0
 	}
+	// Zero config (unloaded/test servers) falls back to the C++ defaults
+	// so a 0 radius never silently blocks the whole fan-out.
+	rangeOr := func(v, def float64) float64 {
+		if v > 0 {
+			return v
+		}
+		return def
+	}
 	if s.Data != nil {
 		if entry, found, err := s.Data.Map(mapID); err == nil && found {
 			switch entry.InstanceType {
 			case 1, 2:
-				return s.Config.VisibilityDistanceInstances
+				return rangeOr(s.Config.VisibilityDistanceInstances, 170)
 			case 3, 4:
-				return s.Config.VisibilityDistanceBGArenas
+				return rangeOr(s.Config.VisibilityDistanceBGArenas, 533)
 			}
 		}
 	}
-	return s.Config.VisibilityDistanceContinents
+	return rangeOr(s.Config.VisibilityDistanceContinents, 100)
 }
 
 func canSeePlayer(observer, target *session) bool {

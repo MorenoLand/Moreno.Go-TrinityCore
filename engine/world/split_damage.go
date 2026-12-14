@@ -110,7 +110,10 @@ func (s *Server) collectSplitDamageAuras(victimGUID uint64, victimIsPlayer bool,
 // split legs in the taken pipeline before DealDamage's god arm, while Go
 // hooks the split at the DealDamage-equivalent point after the god fold —
 // a cheat-mode-only corner.
-func (s *Server) splitDamageToCaster(ctx context.Context, victimGUID uint64, victimIsPlayer bool, key creatureAuraKey, attackerGUID uint64, damage uint32, schoolMask uint32) uint32 {
+// isPeriodic mirrors DamageInfo.GetDamageType() == DOT at the log call
+// (Unit.cpp:2011, 2056): DoT/leech tick callers pass true, direct/melee/
+// burn (SPELL_DIRECT_DAMAGE in CalculateSpellDamageTaken) pass nothing.
+func (s *Server) splitDamageToCaster(ctx context.Context, victimGUID uint64, victimIsPlayer bool, key creatureAuraKey, attackerGUID uint64, damage uint32, schoolMask uint32, isPeriodic ...bool) uint32 {
 	if s == nil || damage == 0 || schoolMask == 0 || victimGUID == attackerGUID {
 		return damage
 	}
@@ -140,7 +143,7 @@ func (s *Server) splitDamageToCaster(ctx context.Context, victimGUID uint64, vic
 		// Unit.cpp:1994/2039: the victim absorbs the split before the
 		// caster leg, so immunity still spares the victim.
 		damage -= split
-		s.dealSplitDamageToCaster(ctx, victimGUID, victimIsPlayer, key, attackerGUID, a, split, schoolMask)
+		s.dealSplitDamageToCaster(ctx, victimGUID, victimIsPlayer, key, attackerGUID, a, split, schoolMask, len(isPeriodic) > 0 && isPeriodic[0])
 	}
 	return damage
 }
@@ -155,7 +158,7 @@ func (s *Server) splitDamageToCaster(ctx context.Context, victimGUID uint64, vic
 // (PROC_FLAG_TAKEN_SPELL_MAGIC_DMG_CLASS_NEG, Unit.cpp:2062) rides the
 // taken proc pass of the recursive hit (documented delta on the exact
 // flag mapping).
-func (s *Server) dealSplitDamageToCaster(ctx context.Context, victimGUID uint64, victimIsPlayer bool, key creatureAuraKey, attackerGUID uint64, a splitDamageAura, split uint32, schoolMask uint32) {
+func (s *Server) dealSplitDamageToCaster(ctx context.Context, victimGUID uint64, victimIsPlayer bool, key creatureAuraKey, attackerGUID uint64, a splitDamageAura, split uint32, schoolMask uint32, isPeriodic bool) {
 	if s == nil || split == 0 {
 		return
 	}
@@ -198,21 +201,20 @@ func (s *Server) dealSplitDamageToCaster(ctx context.Context, victimGUID uint64,
 			}
 		}
 	}
-	// Unit::DealDamageMods (Unit.cpp:2010, 2056): the split runs through
-	// the caster's absorb shields before the log and the recursive
-	// DealDamage — the log carries the post-absorb damage with the
-	// absorbed amount and the SPLIT hit bit, and the recursive hit
-	// deals the net amount (the shields are consumed here, so the
-	// recursive hit finds none left).
+	// Unit::DealDamageMods (Unit.cpp:686-694, called :2008/:2054) is the
+	// only pre-log fold: an in-flight (player) or evading-attacks
+	// (creature) caster zeroes the split into absorb. No absorb-shield
+	// leg runs on the split in C++ — shields stay intact and the full
+	// split lands. (Dead casters never reach here: the split loop
+	// requires a live caster, Unit.cpp:1991/2037.)
 	var absorbed uint32
-	if casterIsPlayer {
-		absorbed, split = casterSess.applyAbsorptionShields(split, uint8(schoolMask))
-	} else {
-		absorbed, split = s.applyCreatureAbsorptionShields(casterKey, split, uint8(schoolMask))
+	if (casterIsPlayer && casterSess.inFlight) || (!casterIsPlayer && casterMotion != nil && casterMotion.Evading) {
+		absorbed = split
+		split = 0
 	}
 	// Unit.cpp:2006-2012, 2052-2058: the attacker logs the split hit on the
 	// caster before the recursive DealDamage.
-	s.sendSplitDamageLog(attackerGUID, a.casterGUID, a.spellID, split, absorbed, casterHealth, schoolMask, key.Map, key.InstanceID)
+	s.sendSplitDamageLog(attackerGUID, a.casterGUID, a.spellID, split, absorbed, casterHealth, schoolMask, key.Map, key.InstanceID, isPeriodic)
 	// Unit.cpp:2014, 2060: the recursive hit is a full DealDamage with the
 	// original attacker, the aura's spell, and durabilityLoss=false.
 	attackerSess := s.findSessionByGUID(attackerGUID)
@@ -246,7 +248,7 @@ func (s *Server) sendSplitImmuneMiss(victimGUID uint64, victimIsPlayer bool, cas
 // fans out from its motion position with no session leg. The attacker's
 // map/instance comes from the victim's key (the split runs where the
 // original damage landed).
-func (s *Server) sendSplitDamageLog(attackerGUID, casterGUID uint64, spellID, split, absorbed, casterHealth uint32, schoolMask uint32, mapID, instanceID uint32) {
+func (s *Server) sendSplitDamageLog(attackerGUID, casterGUID uint64, spellID, split, absorbed, casterHealth uint32, schoolMask uint32, mapID, instanceID uint32, isPeriodic bool) {
 	if s == nil {
 		return
 	}
@@ -257,7 +259,16 @@ func (s *Server) sendSplitDamageLog(attackerGUID, casterGUID uint64, spellID, sp
 	if split > casterHealth {
 		overkill = split - casterHealth
 	}
-	logPkt := buildSpellNonMeleeDamageLog(casterGUID, attackerGUID, spellID, split, overkill, uint8(schoolMask), absorbed, 0, 0x08)
+	// The U2 overload logs damage-absorbed-resist-blocked unsigned
+	// (Unit.cpp:5342): a DealDamageMods-zeroed split logs the wrapped
+	// 0-absorb value, exactly as C++ does.
+	logDamage := split - absorbed
+	var logPkt []byte
+	if isPeriodic {
+		logPkt = buildPeriodicNonMeleeDamageLog(casterGUID, attackerGUID, spellID, logDamage, overkill, uint8(schoolMask), absorbed, 0, 0x08)
+	} else {
+		logPkt = buildSpellNonMeleeDamageLog(casterGUID, attackerGUID, spellID, logDamage, overkill, uint8(schoolMask), absorbed, 0, 0x08)
+	}
 	var source *session
 	var cx, cy, cz float32
 	if as := s.findSessionByGUID(attackerGUID); as != nil && as.player != nil {

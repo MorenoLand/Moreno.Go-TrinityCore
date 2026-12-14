@@ -1682,7 +1682,8 @@ func (s *session) totemHealPulseTick(ctx context.Context, def TotemDef, totem *a
 		s.server.updateArenaHealingScore(s, effectiveHeal)
 		s.server.addBGScore(s, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
 	}
-	logPkt := protocol.BuildPeriodicAuraLogHeal(target.playerGUID, totem.TotemGUID, def.PulseSpell, spellAuraPeriodicHeal, heal, overheal, absorbed, false)
+	// Pre-absorb heal / overheal+absorb fields (SpellAuraEffects.cpp:5403).
+	logPkt := protocol.BuildPeriodicAuraLogHeal(target.playerGUID, totem.TotemGUID, def.PulseSpell, spellAuraPeriodicHeal, heal+absorbed, overheal+absorbed, absorbed, false)
 	// Unit::SendPeriodicAuraLog (Unit.cpp:5368): the log rides
 	// SendMessageToSet on the aura owner — the healed target's visibility
 	// set, including the target itself.

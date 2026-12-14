@@ -4180,10 +4180,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// FOCUS 100 / HAPPINESS 1050000 for hunter pets (0 otherwise), RUNE 0, RUNIC_POWER 1000;
 	// MANA keeps the banked
 	// spawn mana. The current-power legs follow the C++ switch: RAGE
-	// resets to 0, FOCUS fills to max, ENERGY/MANA keep current. The
-	// group/pet update-flag legs are player/pet-only. No bytes-0
-	// broadcast: creature update fields carry no bytes-0 slot
-	// (SetCombatReach precedent). Backs the setdemand hunt (toc rogue
+	// resets to 0, FOCUS fills to max, ENERGY/MANA keep current
+	// (clamped to the new max). The group/pet update-flag legs are
+	// player/pet-only; the bytes-0 power-type byte broadcasts with
+	// the max/current fields. Backs the setdemand hunt (toc rogue
 	// Reset ENERGY + full). The 0-6 domain matches Eluna
 	// (UnitMethods.h:1721-1726) and the session-creature twin.
 	methods["SetPowerType"] = func(_ context.Context, args []any) ([]any, error) {
@@ -4201,6 +4201,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		motion.PowerType = powerType
 		updates := map[int]uint32{}
+		// UNIT_FIELD_BYTES_0 power-type byte (Unit.cpp:5528): broadcast
+		// it, or nearby clients keep the old power-bar type until
+		// recreate. Race/gender read 0 for creatures (pet precedent).
+		updates[unitFieldBytes0] = motion.UnitClass<<8 | powerType<<24
 		switch powerType {
 		case 3: // POWER_ENERGY
 			motion.MaxPowers[powerType] = 100
@@ -4232,6 +4236,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			motion.MaxPowers[powerType] = 1000
 			motion.BaseMaxPowers[powerType] = 1000
 			updates[unitFieldMaxPower1+int(powerType)] = 1000
+		}
+		// SetMaxPower clamps current down (Unit.cpp:9675-9676).
+		if motion.Powers[powerType] > motion.MaxPowers[powerType] {
+			motion.Powers[powerType] = motion.MaxPowers[powerType]
+			updates[unitFieldPower1+int(powerType)] = motion.Powers[powerType]
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		s.motionMu.Unlock()

@@ -305,12 +305,12 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 // itself rides the dealDirectDamage funnels (DamageTaken hooks,
 // split/share, tap, rage, threat, kill/health legs, broadcasts).
 //
-// DELTAS: BuildAttackerStateUpdate carries no absorb/resist/blocked
-// fields beyond the block flag, but that is no delta on this path:
-// the Eluna school leg's C++ packet (Unit::SendAttackStateUpdate,
-// Unit.cpp:5501-5521) passes HitInfo with no absorb/resist bits, so
-// C++ writes no absorb/resist arrays either (Unit.cpp:5459-5469) —
-// the post-mitigation damage is what both sides show. The
+// The school leg's ASU packet mirrors the wrapper overload
+// (Unit.cpp:5501-5521): HitInfo carries no absorb/resist bits (no
+// arrays), but Damages[0].Damage = post-mitigation damage minus
+// absorb minus resist again (unsigned wrap), at the real school
+// mask; overkill reads post-DealDamage health because C++ sends the
+// ASU after DealDamage (UnitMethods.h:2738-2739, 2773-2777). The
 // swing-type byte (1 flat, 0 school) has no builder slot either.
 // The spell leg deals 0, matching C++ Trinity: SpellNonMeleeDamage's
 // constructor sets damage(0) and Eluna never assigns the Lua damage
@@ -405,7 +405,7 @@ func luaUnitDealDamage(ctx context.Context, attacker luaUnitRef, victimGUID uint
 		sendSpellLog = true
 	}
 	overkill := uint32(0)
-	if dmg >= victimSnap.health && victimSnap.health > 0 {
+	if dmg >= victimSnap.health {
 		overkill = dmg - victimSnap.health
 	}
 	attackerSess := attacker.attackerSession()
@@ -422,7 +422,13 @@ func luaUnitDealDamage(ctx context.Context, attacker luaUnitRef, victimGUID uint
 		srv.dealDirectDamageToCreature(ctx, attacker.guid, attackerSess, victim.motion, creatureAuraKeyForMotion(victim.motion), funnelSpell, schoolMask, true, dmg)
 	}
 	if sendASU {
-		asuPkt := protocol.BuildAttackerStateUpdate(attacker.guid, victimGUID, dmg, overkill, protocol.HitInfoAffectsVictim, protocol.VictimStateHit, 0)
+		packetDamage := dmg - absorb - resist // wrapper double-subtraction, wraps
+		postHealth := victim.snapshot().health
+		asuOverkill := uint32(0)
+		if packetDamage >= postHealth {
+			asuOverkill = packetDamage - postHealth
+		}
+		asuPkt := protocol.BuildAttackerStateUpdateFull(attacker.guid, victimGUID, []protocol.AttackerStateUpdateDamage{{SchoolMask: schoolMask, Damage: packetDamage, Absorb: absorb, Resist: resist}}, asuOverkill, protocol.HitInfoAffectsVictim, protocol.VictimStateHit, 0)
 		luaUnitBroadcastDamageLog(srv, attacker, victim, uint16(protocol.OpcodeSMSG_ATTACKERSTATEUPDATE), asuPkt)
 	}
 }
