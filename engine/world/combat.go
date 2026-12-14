@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -591,6 +592,19 @@ type hitTriggerAura struct {
 	isCreature bool
 }
 
+// sortHitTriggerAuras orders collected 111 effects by aura application
+// sequence, mirroring the AuraEffectList walk in
+// Unit::GetMeleeHitRedirectTarget (Unit.cpp:6351-6352): the first
+// eligible effect whose roll succeeds wins, so map iteration order must
+// not decide between competing magnets. Player auras carry no ApplySeq
+// stamp (spells.go) and keep their collected order under the stable
+// sort.
+func sortHitTriggerAuras(auras []hitTriggerAura) {
+	sort.SliceStable(auras, func(i, j int) bool {
+		return auras[i].aura.ApplySeq < auras[j].aura.ApplySeq
+	})
+}
+
 // victimHitTriggerAuras collects the victim's 111 aura effects, player or
 // creature victim, mirroring victim->GetAuraEffectsByType(
 // SPELL_AURA_ADD_CASTER_HIT_TRIGGER) (Unit.cpp:6351). Per-effect aura kinds
@@ -629,12 +643,28 @@ func (s *session) victimHitTriggerAuras(victimGUID uint64) []hitTriggerAura {
 		}
 		s.server.auraMu.Unlock()
 	}
+	sortHitTriggerAuras(out)
 	return out
+}
+
+// hitTriggerAuraUsingCharges mirrors Aura::IsUsingCharges
+// (SpellAuras.cpp:442, 964-985): DropCharge/ModCharges is a no-op on an
+// aura that is not using charges, so a charge-less 111 aura
+// (ProcCharges 0) survives every redirect it causes. The live flag is
+// the authority where creation stamps it; RemainingCharges > 0 covers
+// creation paths that stamp the count without the flag (the boss-ai
+// creature-aura record). Deriving from CalcMaxCharges instead would
+// wrongly resurrect an aura whose charges were explicitly set to 0
+// (SetCharges clears m_isUsingCharges, SpellAuras.cpp:941-949), which
+// reads as flag-clear with a zero count here.
+func hitTriggerAuraUsingCharges(a *activeAura) bool {
+	return a != nil && (a.UsingCharges || a.RemainingCharges > 0)
 }
 
 // dropHitTriggerCharge mirrors the DropCharge(AURA_REMOVE_BY_EXPIRE) on a
 // successful redirect (Unit.cpp:6359): one charge is consumed and the aura
-// is removed at zero charges. The removals lock internally, so the charge
+// is removed at zero charges; a charge-less aura is untouched
+// (hitTriggerAuraUsingCharges). The removals lock internally, so the charge
 // decrement runs under the map lock first and removal after release.
 func (s *session) dropHitTriggerCharge(ht hitTriggerAura) {
 	if ht.isCreature {
@@ -642,10 +672,12 @@ func (s *session) dropHitTriggerCharge(ht hitTriggerAura) {
 		remove := false
 		if m := s.server.activeCreatureAuras[ht.creaKey]; m != nil {
 			if a, ok := m[ht.spellID]; ok && a == ht.aura && !a.Stopped {
-				if a.RemainingCharges > 0 {
-					a.RemainingCharges--
+				if hitTriggerAuraUsingCharges(a) {
+					if a.RemainingCharges > 0 {
+						a.RemainingCharges--
+					}
+					remove = a.RemainingCharges == 0
 				}
-				remove = a.RemainingCharges == 0
 			}
 		}
 		s.server.auraMu.Unlock()
@@ -661,10 +693,12 @@ func (s *session) dropHitTriggerCharge(ht hitTriggerAura) {
 	vs.castMu.Lock()
 	remove := false
 	if a, ok := vs.activeAuras[ht.spellID]; ok && a == ht.aura && !a.Stopped {
-		if a.RemainingCharges > 0 {
-			a.RemainingCharges--
+		if hitTriggerAuraUsingCharges(a) {
+			if a.RemainingCharges > 0 {
+				a.RemainingCharges--
+			}
+			remove = a.RemainingCharges == 0
 		}
-		remove = a.RemainingCharges == 0
 	}
 	vs.castMu.Unlock()
 	if remove {
@@ -672,39 +706,150 @@ func (s *session) dropHitTriggerCharge(ht hitTriggerAura) {
 	}
 }
 
-// meleeHitRedirectGUID mirrors the auto-attack arm of Unit::AttackerStateUpdate
-// (Unit.cpp:2130-2156) via Unit::GetMeleeHitRedirectTarget
-// (Unit.cpp:6349-6363): while the victim carries a
-// SPELL_AURA_ADD_CASTER_HIT_TRIGGER (111) aura — Warrior Intervene (3411) /
-// hunter-pet Intervene (53476), 100% chance, 1 charge — the next melee swing
-// is redirected onto the aura's caster (the magnet) when the magnet is a
-// valid attack target, consuming one charge. C++ additionally requires the
-// magnet within LOS of the attacker and runs CheckExplicitTarget/CheckTarget
-// with a null spellInfo (vacuous); Go has no LOS model, so the validity gate
-// degrades to alive + hostile like the grounding-totem bridge. The ranged
-// auto-attack path never redirects (Unit.cpp:2146-2147 "ignore ranged case");
-// the SPELL_DAMAGE_CLASS_RANGED explicit-target arm of
-// Spell::SelectExplicitTargets (Spell.cpp:743-748) is bridged in
-// finishSpellCast (spells.go), ahead of every effect-target use of the
-// explicit unit GUID.
+// meleeRedirectAttackFlagsBlocked mirrors the unit-flag and immunity
+// arms of WorldObject::IsValidAttackTarget (Object.cpp:2972-3003) for a
+// redirect magnet: the NON_ATTACKABLE | TAXI_FLIGHT | NOT_ATTACKABLE_1 |
+// NON_ATTACKABLE_2 bundle always refuses, NOT_SELECTABLE refuses unless
+// the spell carries SPELL_ATTR6_CAN_TARGET_UNTARGETABLE, and the
+// IsImmuneToNPC/IsImmuneToPC legs key on both sides'
+// UNIT_FLAG_PLAYER_CONTROLLED bits, skipped only for a positive spell
+// carrying SPELL_ATTR6_ASSIST_IGNORE_IMMUNE_FLAG. A nil spell is the
+// auto-attack arm (bySpell null), so no attribute exemption applies.
+func meleeRedirectAttackFlagsBlocked(attackerFlags, magnetFlags uint32, spell *wotlk.Spell) bool {
+	if magnetFlags&(unitFlagNonAttackable|unitFlagTaxiFlight|unitFlagNotAttackable1|unitFlagNonAttackable2) != 0 {
+		return true
+	}
+	if magnetFlags&unitFlagNotSelectable != 0 &&
+		(spell == nil || spell.AttributesEx6&spellAttr6CanTargetUntargetable == 0) {
+		return true
+	}
+	if spell != nil && spell.AttributesCu&spellAttr0CuNegativeMask == 0 &&
+		spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag != 0 {
+		return false
+	}
+	attackerPC := attackerFlags&unitFlagPlayerControlled != 0
+	magnetPC := magnetFlags&unitFlagPlayerControlled != 0
+	if !attackerPC && magnetFlags&unitFlagImmuneToNPC != 0 {
+		return true
+	}
+	if !magnetPC && attackerFlags&unitFlagImmuneToNPC != 0 {
+		return true
+	}
+	if attackerPC && magnetFlags&unitFlagImmuneToPC != 0 {
+		return true
+	}
+	if magnetPC && attackerFlags&unitFlagImmuneToPC != 0 {
+		return true
+	}
+	return false
+}
+
+// meleeHitRedirectGUID mirrors the auto-attack arm of
+// Unit::AttackerStateUpdate (Unit.cpp:2130-2156) via
+// Unit::GetMeleeHitRedirectTarget (Unit.cpp:6349-6363) with a null
+// spellInfo. The ranged auto-attack path never redirects
+// (Unit.cpp:2146-2147 "ignore ranged case").
 func (s *session) meleeHitRedirectGUID(ctx context.Context, victimGUID uint64) (uint64, bool) {
+	return s.meleeHitRedirectSpellGUID(ctx, victimGUID, nil)
+}
+
+// meleeHitRedirectSpellGUID mirrors Unit::GetMeleeHitRedirectTarget
+// (Unit.cpp:6349-6363) for a player attacker: while the victim carries
+// a SPELL_AURA_ADD_CASTER_HIT_TRIGGER (111) aura — Warrior Intervene
+// (3411) / hunter-pet Intervene (53476), 100% chance, 1 charge — the
+// hit is redirected onto the aura's caster (the magnet) when the
+// magnet passes IsValidAttackTarget(magnet, spellInfo), stands within
+// LOS of the attacker (magnet->IsWithinLOSInMap(this)), and, for a
+// non-nil spell (the SPELL_DAMAGE_CLASS_MELEE/RANGED arm of
+// Spell::SelectExplicitTargets, Spell.cpp:743-748), CheckExplicitTarget
+// and CheckTarget(false); the roll_chance_i(amount) roll then consumes
+// one charge on success. A magnet failing any gate is skipped without
+// a roll or charge drop, and the walk continues to the next 111
+// effect, as in C++. A self-cast 111 (magnet == victim) still rolls
+// and drops its charge and returns the victim GUID with ok=true; the
+// caller substitution is then a no-op. The magnet must resolve live on
+// the attacker's map/instance (C++ GetCaster is a same-map lookup; a
+// despawned or cross-map caster reads null).
+func (s *session) meleeHitRedirectSpellGUID(ctx context.Context, victimGUID uint64, spell *wotlk.Spell) (uint64, bool) {
 	if s == nil || s.server == nil || s.player == nil || victimGUID == 0 {
 		return 0, false
 	}
 	for _, ht := range s.victimHitTriggerAuras(victimGUID) {
-		if ht.magnet == 0 || ht.magnet == victimGUID || ht.magnet == s.playerGUID {
+		if ht.magnet == 0 || ht.magnet == s.playerGUID {
 			continue
 		}
 		magnet, ok := s.getCombatTarget(ctx, ht.magnet)
-		if !ok || magnet.Health == 0 {
+		if !ok || magnet.Map != s.player.Map || magnet.InstanceID != s.player.InstanceID {
 			continue
 		}
-		if ms := s.server.findSessionByGUID(ht.magnet); ms != nil {
-			if s.isFriendlyToTarget(ht.magnet, ms) {
+		magnetSess := s.server.findSessionByGUID(ht.magnet)
+		var magnetMotion *creatureMotion
+		if magnetSess == nil || magnetSess.player == nil {
+			magnetMotion = s.findCreatureMotion(ht.magnet)
+			if magnetMotion == nil {
 				continue
 			}
-		} else if !isHostileFactionFallback(magnet.Faction, s.player.Race) {
+		}
+		// IsValidAttackTarget dead arm (Object.cpp:2968-2970):
+		// IsAllowingDeadTarget exempts; ghosts carry Health=1, so the
+		// session read joins the health read for player magnets.
+		if spell == nil || !spellAllowsDeadTarget(*spell) {
+			dead := magnet.Health == 0
+			if magnetSess != nil && magnetSess.player != nil {
+				dead = dead || magnetSess.isDeadOrGhost()
+			}
+			if dead {
+				continue
+			}
+		}
+		// IsValidAttackTarget GM/invisibility arm (Object.cpp:2945-2947).
+		if s.server.gmAttackTargetBlocked(ht.magnet) {
 			continue
+		}
+		if meleeRedirectAttackFlagsBlocked(s.player.UnitFlags, magnet.UnitFlags, spell) {
+			continue
+		}
+		// UNIT_STATE_UNATTACKABLE (Object.cpp:2942-2943) rides the live
+		// taxi path for player magnets, like the swing gate.
+		if magnetSess != nil && magnetSess.player != nil && magnetSess.player.TaxiPath != "" {
+			continue
+		}
+		// IsValidAttackTarget hostility verdict (Object.cpp:3022-3080):
+		// friendly refusal both directions, at-war term for creature
+		// magnets, duel/PvP-flag/sanctuary tail for player magnets.
+		if !s.server.playerExplicitAttackPasses(s, ht.magnet) {
+			continue
+		}
+		// IsValidAttackTarget visibility arm (Object.cpp:2955-2965):
+		// CanSeeOrDetect, exempted by SPELL_ATTR6_CAN_TARGET_INVISIBLE.
+		if spell == nil || spell.AttributesEx6&spellAttr6CanTargetInvisible == 0 {
+			if magnetSess != nil && magnetSess.player != nil {
+				if !s.playerSeerSpellGateVisibleToPlayer(magnetSess) {
+					continue
+				}
+			} else if !s.server.playerSeerSpellGateVisibleToCreature(s, magnetMotion) {
+				continue
+			}
+		}
+		if !s.server.hasLineOfSight(s.player.Map, magnet.X, magnet.Y, magnet.Z, s.player.X, s.player.Y, s.player.Z) {
+			continue
+		}
+		if spell != nil {
+			// CheckExplicitTarget (SpellInfo.cpp:1782-1816) on the
+			// magnet: the unit-block bundle plus the faction verdict
+			// for the spell's explicit mask (Targets OR the implicit
+			// mask, SpellInfo.cpp:3347). A failure skips the magnet;
+			// it never fails the cast.
+			if spellTargetUnitBlocked(*spell, magnet.UnitFlags, magnet.FlagsExtra, false) {
+				continue
+			}
+			explicitMask := spell.Targets | spellExplicitUnitTargetMask(*spell)
+			if s.explicitTargetFactionBlocked(*spell, explicitMask, ht.magnet, magnet) {
+				continue
+			}
+			if !s.meleeRedirectCheckTargetPasses(ctx, *spell, ht.magnet, magnetSess) {
+				continue
+			}
 		}
 		// roll_chance_i(amount): Random.h:59-62, chance > irand(0, 99).
 		if ht.chance <= 0 || rand.IntN(100) >= int(ht.chance) {
@@ -714,6 +859,47 @@ func (s *session) meleeHitRedirectGUID(ctx context.Context, victimGUID uint64) (
 		return ht.magnet, true
 	}
 	return 0, false
+}
+
+// meleeRedirectCheckTargetPasses mirrors the SpellInfo::CheckTarget
+// (SpellInfo.cpp:1635-1780, implicit=false) arms not already covered
+// by the IsValidAttackTarget gate in meleeHitRedirectSpellGUID (dead,
+// GM/invisibility, visibility): cant-target-self, cant-target-in-combat,
+// only-target-players, creature-type, in-flight, and the target
+// aura-state/aura-spell arms. The tapped, pickpocket, disarm, ghost-only
+// and prevent-resurrection arms stay out: no melee/ranged redirect
+// spell reaches them through a live 111 magnet in the Go model.
+func (s *session) meleeRedirectCheckTargetPasses(ctx context.Context, spell wotlk.Spell, magnetGUID uint64, magnetSess *session) bool {
+	if spell.AttributesEx&spellAttr1CantTargetSelf != 0 && magnetGUID == s.playerGUID {
+		return false
+	}
+	if spell.AttributesEx&spellAttr1CantTargetInCombat != 0 &&
+		(s.unitTargetInCombat(magnetGUID) || s.unitTargetPetInCombat(magnetGUID)) {
+		return false
+	}
+	if spell.AttributesEx3&spellAttr3OnlyTargetPlayers != 0 &&
+		(magnetSess == nil || magnetSess.player == nil) {
+		return false
+	}
+	if s.checkTargetCreatureType(ctx, spell, magnetGUID) != 0 {
+		return false
+	}
+	if s.explicitTargetFlyingBlocked(spell, magnetGUID) {
+		return false
+	}
+	if spell.TargetAuraState != 0 && !s.targetHasAuraState(ctx, magnetGUID, spell.TargetAuraState, spell) {
+		return false
+	}
+	if spell.ExcludeTargetAuraState != 0 && s.targetHasAuraState(ctx, magnetGUID, spell.ExcludeTargetAuraState, spell) {
+		return false
+	}
+	if spell.TargetAuraSpell != 0 && !s.targetHasAura(ctx, magnetGUID, s.spellDifficultyID(spell.TargetAuraSpell)) {
+		return false
+	}
+	if spell.ExcludeTargetAuraSpell != 0 && s.targetHasAura(ctx, magnetGUID, s.spellDifficultyID(spell.ExcludeTargetAuraSpell)) {
+		return false
+	}
+	return true
 }
 
 // serverVictimHitTriggerAuras is the Server-level twin of
@@ -757,13 +943,15 @@ func (s *Server) serverVictimHitTriggerAuras(m *creatureMotion, victimGUID uint6
 		}
 		s.auraMu.Unlock()
 	}
+	sortHitTriggerAuras(out)
 	return out
 }
 
 // dropHitTriggerCharge on the Server mirrors the session twin's
 // DropCharge(AURA_REMOVE_BY_EXPIRE) arm (Unit.cpp:6359) without an
 // attacker session: one charge is consumed and the aura is removed at
-// zero charges. The removals lock internally, so the charge decrement
+// zero charges; a charge-less aura is untouched
+// (hitTriggerAuraUsingCharges). The removals lock internally, so the charge decrement
 // runs under the map lock first and removal after release.
 func (s *Server) dropHitTriggerCharge(ht hitTriggerAura) {
 	if ht.isCreature {
@@ -771,10 +959,12 @@ func (s *Server) dropHitTriggerCharge(ht hitTriggerAura) {
 		remove := false
 		if mm := s.activeCreatureAuras[ht.creaKey]; mm != nil {
 			if a, ok := mm[ht.spellID]; ok && a == ht.aura && !a.Stopped {
-				if a.RemainingCharges > 0 {
-					a.RemainingCharges--
+				if hitTriggerAuraUsingCharges(a) {
+					if a.RemainingCharges > 0 {
+						a.RemainingCharges--
+					}
+					remove = a.RemainingCharges == 0
 				}
-				remove = a.RemainingCharges == 0
 			}
 		}
 		s.auraMu.Unlock()
@@ -790,10 +980,12 @@ func (s *Server) dropHitTriggerCharge(ht hitTriggerAura) {
 	vs.castMu.Lock()
 	remove := false
 	if a, ok := vs.activeAuras[ht.spellID]; ok && a == ht.aura && !a.Stopped {
-		if a.RemainingCharges > 0 {
-			a.RemainingCharges--
+		if hitTriggerAuraUsingCharges(a) {
+			if a.RemainingCharges > 0 {
+				a.RemainingCharges--
+			}
+			remove = a.RemainingCharges == 0
 		}
-		remove = a.RemainingCharges == 0
 	}
 	vs.castMu.Unlock()
 	if remove {
@@ -801,50 +993,140 @@ func (s *Server) dropHitTriggerCharge(ht hitTriggerAura) {
 	}
 }
 
-// creatureMeleeHitRedirect mirrors the SPELL_DAMAGE_CLASS_MELEE/RANGED arm
-// of Spell::SelectExplicitTargets (Spell.cpp:743-748) via
+// creatureMeleeHitRedirect mirrors the SPELL_DAMAGE_CLASS_MELEE/RANGED
+// arm of Spell::SelectExplicitTargets (Spell.cpp:743-748) via
 // Unit::GetMeleeHitRedirectTarget (Unit.cpp:6349-6363) for a creature
-// caster: a MELEE/RANGED spell with an explicit unit target — the shared
-// head gate (mask ENEMY, or plain UNIT with an unfriendly target) —
-// redirects onto the victim's SPELL_AURA_ADD_CASTER_HIT_TRIGGER (111)
-// magnet when the magnet is a valid attack target, within LOS of the
-// caster, and passes CheckExplicitTarget and CheckTarget for this spell,
-// with the roll_chance_i(amount) roll consuming one charge on success.
-// The auto-attack arm (Unit.cpp:2156) is bridged separately at
-// meleeHitRedirectGUID; the player-cast arm at finishSpellCast.
+// caster. attacker is the caster's affecting player session (nil for a
+// wild caster; derived from the motion when nil).
 func (s *Server) creatureMeleeHitRedirect(ctx context.Context, m *creatureMotion, spell wotlk.Spell, attacker *session, victimGUID uint64) (uint64, bool) {
+	return s.creatureMeleeHitRedirectCore(ctx, m, &spell, attacker, victimGUID)
+}
+
+// serverMeleeHitRedirect mirrors the auto-attack arm of
+// Unit::AttackerStateUpdate (Unit.cpp:2155-2156) via
+// Unit::GetMeleeHitRedirectTarget (Unit.cpp:6349-6363) with a null
+// spellInfo, for a creature or pet attacker swinging at victimGUID.
+// The affecting player (pet/charmed attacker) is derived from the
+// motion, so the PvP/sanctuary and at-war arms run without the caller
+// resolving a session. ok=true with the victim GUID itself is the
+// self-cast 111 case: the charge was consumed and the substitution is
+// a no-op.
+func (s *Server) serverMeleeHitRedirect(ctx context.Context, attacker *creatureMotion, victimGUID uint64) (uint64, bool) {
+	return s.creatureMeleeHitRedirectCore(ctx, attacker, nil, nil, victimGUID)
+}
+
+// creatureMeleeHitRedirectCore is the shared
+// Unit::GetMeleeHitRedirectTarget (Unit.cpp:6349-6363) walk for a
+// creature attacker: each SPELL_AURA_ADD_CASTER_HIT_TRIGGER (111)
+// effect on the victim, in application order, redirects onto its
+// caster (the magnet) when the magnet passes
+// IsValidAttackTarget(magnet, spellInfo), stands within LOS of the
+// attacker (magnet->IsWithinLOSInMap(this)), and, for a non-nil spell,
+// CheckExplicitTarget and CheckTarget(false); the
+// roll_chance_i(amount) roll then consumes one charge on success. A
+// magnet failing any gate is skipped without a roll or charge drop.
+// The spell arm first runs the SelectExplicitTargets head gate
+// (Spell.cpp:728-748): MELEE/RANGED damage class and an explicit mask
+// carrying TARGET_FLAG_UNIT_ENEMY, or plain TARGET_FLAG_UNIT with an
+// unfriendly target. The magnet must resolve live on the attacker's
+// map/instance (C++ GetCaster is a same-map lookup).
+func (s *Server) creatureMeleeHitRedirectCore(ctx context.Context, m *creatureMotion, spell *wotlk.Spell, attacker *session, victimGUID uint64) (uint64, bool) {
 	if s == nil || m == nil || victimGUID == 0 {
 		return 0, false
 	}
-	if spell.DefenseType != spellDamageClassMelee && spell.DefenseType != spellDamageClassRanged {
-		return 0, false
-	}
-	explicitMask := spellExplicitUnitTargetMask(spell)
-	if explicitMask&targetFlagUnitEnemy == 0 {
-		if explicitMask&targetFlagUnit == 0 || s.creatureFriendlyToTarget(m, victimGUID) {
+	if spell != nil {
+		if spell.DefenseType != spellDamageClassMelee && spell.DefenseType != spellDamageClassRanged {
 			return 0, false
+		}
+		explicitMask := spell.Targets | spellExplicitUnitTargetMask(*spell)
+		if explicitMask&targetFlagUnitEnemy == 0 {
+			if explicitMask&targetFlagUnit == 0 || s.creatureFriendlyToTarget(m, victimGUID) {
+				return 0, false
+			}
+		}
+	}
+	if attacker == nil {
+		attacker = s.creatureAffectingPlayerSession(m)
+		if attacker == nil && m.CharmOwnerGUID != 0 {
+			attacker = s.findSessionByGUID(m.CharmOwnerGUID)
 		}
 	}
 	for _, ht := range s.serverVictimHitTriggerAuras(m, victimGUID) {
-		if ht.magnet == 0 || ht.magnet == victimGUID || ht.magnet == m.GUID {
+		if ht.magnet == 0 || ht.magnet == m.GUID {
 			continue
 		}
+		var magnetSess *session
+		var magnetMotion *creatureMotion
+		var mx, my, mz float32
+		var magnetFlags, magnetHealth uint32
+		if ts := s.findSessionByGUID(ht.magnet); ts != nil && ts.player != nil {
+			if ts.player.Map != m.Map || ts.player.InstanceID != m.InstanceID {
+				continue
+			}
+			magnetSess = ts
+			mx, my, mz = ts.player.X, ts.player.Y, ts.player.Z
+			magnetFlags, magnetHealth = ts.player.UnitFlags, ts.player.Health
+		} else if tm := s.findCreatureMotion(m.Map, m.InstanceID, ht.magnet); tm != nil {
+			magnetMotion = tm
+			mx, my, mz = tm.X, tm.Y, tm.Z
+			magnetFlags, magnetHealth = tm.UnitFlags, tm.Health
+		} else {
+			continue
+		}
+		// IsValidAttackTarget dead arm (Object.cpp:2968-2970):
+		// IsAllowingDeadTarget exempts; ghosts carry Health=1, so the
+		// session read joins the health read for player magnets.
+		if spell == nil || !spellAllowsDeadTarget(*spell) {
+			dead := magnetHealth == 0
+			if magnetSess != nil {
+				dead = dead || magnetSess.isDeadOrGhost()
+			}
+			if dead {
+				continue
+			}
+		}
+		// IsValidAttackTarget GM/invisibility arm (Object.cpp:2945-2947).
+		if s.gmAttackTargetBlocked(ht.magnet) {
+			continue
+		}
+		if meleeRedirectAttackFlagsBlocked(m.UnitFlags, magnetFlags, spell) {
+			continue
+		}
+		// UNIT_STATE_UNATTACKABLE (Object.cpp:2942-2943) rides the live
+		// taxi path for player magnets, like the swing gate.
+		if magnetSess != nil && magnetSess.player.TaxiPath != "" {
+			continue
+		}
+		// IsValidAttackTarget hostility verdict (Object.cpp:3022-3080):
+		// CvC hostile-either-direction for wild pairs, friendly refusal
+		// plus at-war/contested terms against player-owned magnets,
+		// and the duel/PvP-flag/sanctuary tail when both sides are
+		// player-controlled (pet attacker, player or pet magnet).
 		if !s.creatureExplicitAttackPasses(m, attacker, ht.magnet) {
 			continue
 		}
-		mx, my, mz, _, _, found := s.aiThreatUnitPos(m, ht.magnet, nil, true)
-		if !found {
+		// IsValidAttackTarget visibility arm (Object.cpp:2955-2965) on
+		// the auto-attack path; the spell path runs it inside
+		// CheckTarget below, with the CAN_TARGET_INVISIBLE exemption.
+		if spell == nil && !s.creatureMeleeRedirectVisible(m, attacker, ht.magnet, magnetSess, magnetMotion) {
 			continue
 		}
 		if !s.hasLineOfSightSpellCheck(m.Map, m.X, m.Y, m.Z, mx, my, mz) {
 			continue
 		}
-		if !s.checkCreatureExplicitTargetFaction(m, attacker, spell, ht.magnet) {
-			continue
+		if spell != nil {
+			// CheckExplicitTarget (SpellInfo.cpp:1782-1816) and
+			// CheckTarget(false) (SpellInfo.cpp:1635-1780) on the
+			// magnet. A failure skips the magnet; it never fizzles
+			// the cast.
+			if !s.checkCreatureExplicitTargetFaction(m, attacker, *spell, ht.magnet) {
+				continue
+			}
+			if !s.checkCreatureSpellCheckTarget(ctx, m, *spell, ht.magnet) {
+				continue
+			}
 		}
-		if !s.checkCreatureSpellCheckTarget(ctx, m, spell, ht.magnet) {
-			continue
-		}
+		// roll_chance_i(amount): Random.h:59-62, chance > irand(0, 99).
 		if ht.chance <= 0 || rand.IntN(100) >= int(ht.chance) {
 			continue
 		}
@@ -852,6 +1134,34 @@ func (s *Server) creatureMeleeHitRedirect(ctx context.Context, m *creatureMotion
 		return ht.magnet, true
 	}
 	return 0, false
+}
+
+// creatureMeleeRedirectVisible mirrors the CanSeeOrDetect arm of
+// IsValidAttackTarget (Object.cpp:2955-2965) for a creature attacker's
+// auto-attack redirect: a controlled attacker judges detect through
+// its affecting player session (CanDetect routing, Object.cpp:1664-1680)
+// or controller motion, a wild attacker through its own detect sums —
+// the seer split checkCreatureSpellCheckTarget runs for the spell arm.
+func (s *Server) creatureMeleeRedirectVisible(m *creatureMotion, attacker *session, magnetGUID uint64, magnetSess *session, magnetMotion *creatureMotion) bool {
+	if attacker != nil && attacker.player != nil {
+		if magnetSess != nil {
+			return s.controlledCreatureSeerSpellGateVisibleToPlayer(m, attacker, magnetSess)
+		}
+		if magnetMotion != nil {
+			return s.controlledCreatureSeerSpellGateVisibleToCreature(m, attacker, magnetMotion)
+		}
+		return true
+	}
+	controllerGUID := m.CharmerGUID
+	if controllerGUID == 0 {
+		controllerGUID = m.OwnerGUID
+	}
+	if controllerGUID != 0 && controllerGUID != m.GUID {
+		if cm := s.findCreatureMotion(m.Map, m.InstanceID, controllerGUID); cm != nil {
+			return s.creatureSeerSpellGateVisibleTarget(cm, magnetGUID)
+		}
+	}
+	return s.creatureSeerSpellGateVisibleTarget(m, magnetGUID)
 }
 
 // creatureShieldBlockValue is Creature::GetShieldBlockValue

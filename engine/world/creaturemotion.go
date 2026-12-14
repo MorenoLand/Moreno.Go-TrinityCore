@@ -878,9 +878,10 @@ type creatureMotion struct {
 	// Map::SummonCreature's mask rule, Object.cpp:1897-1947). Stamped
 	// by the spell-summon sites that resolve SummonProperties
 	// (creatureEffectSummonType / creatureEffectSummonPet, via
-	// summonPropertiesIsGuardian); the Lua SummonCreature funnel and
-	// the pet path leave it false — C++ null-properties summons are
-	// UNIT_MASK_SUMMON and pets carry UNIT_MASK_PET instead.
+	// summonPropertiesIsGuardian); the Lua SummonCreature funnel
+	// leaves it false (C++ null-properties summons are
+	// UNIT_MASK_SUMMON only); the pet path stamps it (Pet : Guardian,
+	// Pet.cpp:43-57).
 	// Read by Lua unit:IsGuardian on the creature surface; the player
 	// surface always reads false (Player never sets m_unitTypeMask).
 	IsMinion bool
@@ -896,9 +897,9 @@ type creatureMotion struct {
 	// every IsGuardian summon also carries it; the minion-only shapes are
 	// VEHICLE control, PUPPET control and the MINIPET title. Stamped by
 	// the same spell-summon sites as IsGuardian, via
-	// summonPropertiesMasks; the Lua SummonCreature funnel and the pet
-	// path leave it false — C++ null-properties summons are UNIT_MASK_SUMMON
-	// and pets carry UNIT_MASK_PET instead.
+	// summonPropertiesMasks; the Lua SummonCreature funnel leaves it
+	// false (C++ null-properties summons are UNIT_MASK_SUMMON only);
+	// the pet path stamps it (Pet : Guardian : Minion).
 	IsTotem bool
 	// IsTotem is the Unit::IsTotem twin (Unit.h:841 — the UNIT_MASK_TOTEM
 	// bit of m_unitTypeMask, stamped by the Totem ctor, Totem.cpp:34).
@@ -5652,7 +5653,26 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// the charmer before motionMu: sessionsMu is never taken under
 	// motionMu, and the session lookup is the same player-charmer
 	// resolution the charm apply leg already uses.
-	charmerIsPlayer := s.findSessionByGUID(charmerGUID) != nil
+	charmerSession := s.findSessionByGUID(charmerGUID)
+	charmerIsPlayer := charmerSession != nil
+	// SetCharmedBy (Unit.cpp:11804-11808): a player charmer releases
+	// any prior charm first (StopCastingCharm), so AOE/triggered
+	// charms still end with one controlled unit.
+	if charmerSession != nil {
+		if prior := s.unitCharmedGUID(key.Map, key.InstanceID, charmerGUID); prior != 0 && prior != key.GUID {
+			charmerSession.stopCastingCharm(ctx)
+		}
+	}
+	// SetCharm (Unit.cpp:6227): the victim PvP byte is overwritten
+	// with the charmer's.
+	var charmerPVPFlags uint8
+	if charmerSession != nil && charmerSession.player != nil {
+		charmerPVPFlags = charmerSession.player.PVPFlags
+	} else if cm := s.findCreatureMotion(key.Map, key.InstanceID, charmerGUID); cm != nil {
+		s.motionMu.Lock()
+		charmerPVPFlags = cm.PVPFlags
+		s.motionMu.Unlock()
+	}
 	s.motionMu.Lock()
 	motion := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
 	if motion == nil {
@@ -5708,6 +5728,9 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	if charmerIsPlayer {
 		motion.UnitFlags |= unitFlagPlayerControlled
 	}
+	motion.ControlledByPlayer = charmerIsPlayer
+	motion.PVPFlags = charmerPVPFlags
+	motion.PVPFlagsKnown = true
 	motion.Faction = charmerFaction
 	// The sweep re-affirms template faction/flags every tick: a charmed
 	// unit's faction and control flags are live charm state, so latch
@@ -5768,6 +5791,7 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	reactState, commandState := motion.ReactState, motion.PetCommand
 	mapID, rawGUID := motion.Map, motion.GUID
 	flags, faction := motion.UnitFlags, motion.Faction
+	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8
 	s.motionMu.Unlock()
 	// Spell::cancel packets for the CastStop arms go out after the
 	// lock drops, ahead of the CombatStop leg below (C++ order:
@@ -5807,7 +5831,14 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 			}
 		}
 	}
-	s.broadcastCreatureValuesUpdateInInstance(mapID, motion.InstanceID, rawGUID, map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction})
+	// SetCharm writes UNIT_FIELD_CHARMEDBY on the victim and
+	// UNIT_FIELD_CHARM on the charmer (Unit.cpp:6215/6229); both ride
+	// values updates so existing observers see the change.
+	s.broadcastCreatureValuesUpdateInInstance(mapID, motion.InstanceID, rawGUID, map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction, unitFieldCharmedBy: uint32(charmerGUID), unitFieldCharmedBy + 1: uint32(charmerGUID >> 32), unitFieldBytes2: bytes2})
+	if charmerSession != nil && charmerSession.player != nil && charmerSession.player.CharmedGUID != rawGUID {
+		charmerSession.player.CharmedGUID = rawGUID
+		charmerSession.sendPlayerUpdate()
+	}
 	// Unit::SetCharm (Unit.cpp:6233-6237): the walk flip above rides
 	// out on a movement-flag heartbeat.
 	if walkFlipped {
@@ -5945,10 +5976,35 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	// drives combat from TargetGUID/InCombat without a hostility gate).
 	restoredOwner := motion.OwnerGUID
 	s.motionMu.Unlock()
+	// SetCharm remove leg (Unit.cpp:6254-6274) recomputes from the
+	// restored owner, not the banked pre-charm state: PLAYER_CONTROLLED
+	// and m_ControlledByPlayer follow a player owner, and the PvP byte
+	// is the owner-player's byte or 0.
+	ownerSession := s.findSessionByGUID(restoredOwner)
+	s.motionMu.Lock()
+	if ownerSession != nil && ownerSession.player != nil {
+		motion.UnitFlags |= unitFlagPlayerControlled
+		motion.ControlledByPlayer = true
+		motion.PVPFlags = ownerSession.player.PVPFlags
+	} else {
+		motion.UnitFlags &^= unitFlagPlayerControlled
+		motion.ControlledByPlayer = false
+		motion.PVPFlags = 0
+	}
+	motion.PVPFlagsKnown = true
+	flags = motion.UnitFlags
+	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8
+	s.motionMu.Unlock()
 	for _, arm := range interrupted {
 		s.sendCreatureInterruptPackets(motion, arm)
 	}
-	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, rawGUID, map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction})
+	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, rawGUID, map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction, unitFieldCharmedBy: 0, unitFieldCharmedBy + 1: 0, unitFieldBytes2: bytes2})
+	if lastCharmer != 0 {
+		if cs := s.findSessionByGUID(lastCharmer); cs != nil && cs.player != nil && cs.player.CharmedGUID == rawGUID {
+			cs.player.CharmedGUID = 0
+			cs.sendPlayerUpdate()
+		}
+	}
 	if walkRestored {
 		s.sendMovementFlagUpdate(motion, true)
 	}
@@ -10103,6 +10159,15 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			faceAngle += 2 * math.Pi
 		}
 		motion.Orientation = faceAngle
+	}
+	// GetMeleeHitRedirectTarget (Unit.cpp:2156): the victim's
+	// ADD_CASTER_HIT_TRIGGER magnet takes the swing instead
+	// (Intervene). AtTargetAttacked/facing above already ran on the
+	// original victim, matching C++ order.
+	if redirectGUID, ok := s.serverMeleeHitRedirect(ctx, motion, target.GUID); ok && redirectGUID != target.GUID {
+		if pos := s.creatureMeleeVictimPos(motion.Map, motion.InstanceID, redirectGUID); pos != nil {
+			target = pos
+		}
 	}
 	var damage uint32
 	if motion.MinDamage > 0 && motion.MaxDamage >= motion.MinDamage {

@@ -2026,9 +2026,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// GetPet is Player::GetPet (Player.h): the player's pet from the
 	// pet slot (state.PetGUID), resolved to its live creature object,
 	// else nil. Unlike GetGuardianPet below it carries no IsGuardian
-	// filter — pets read IsGuardian false (lua_creature_events.go
-	// IsGuardian comment), so the guardian bridge returns nil for
-	// hunter pets. Backs the aspect-of-the-beast OnRemove port
+	// filter. Backs the aspect-of-the-beast OnRemove port
 	// (spell_hunter.cpp:103-109).
 	methods["GetPet"] = luaNoArgs(func() any {
 		if state.PetGUID == 0 || s.server == nil {

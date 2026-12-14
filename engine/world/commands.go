@@ -32,6 +32,17 @@ func (s *session) sendSysMessage(msg string) {
 	_ = s.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), protocol.BuildSystemChatMessage(msg), true)
 }
 
+// playerUnitFlagsWithPetCombat folds the derived
+// UNIT_FLAG_PET_IN_COMBAT bit (UpdatePetCombatState) over the stored
+// flag word for values updates.
+func (s *session) playerUnitFlagsWithPetCombat() uint32 {
+	flags := s.player.UnitFlags
+	if s.server.controlledMinionInCombat(s.player.Map, s.player.InstanceID, s.playerGUID) {
+		return flags | unitFlagPetInCombat
+	}
+	return flags &^ unitFlagPetInCombat
+}
+
 func (s *session) sendPlayerUpdate() {
 	if s == nil || s.server == nil || s.player == nil {
 		return
@@ -54,7 +65,7 @@ func (s *session) sendPlayerUpdate() {
 		unitFieldMaxHealth:                s.effectiveMaxHealth(),
 		unitFieldLevel:                    uint32(s.player.Level),
 		unitFieldFaction:                  s.effectiveFactionTemplate(s.player.Race),
-		unitFieldFlags:                    s.player.UnitFlags,
+		unitFieldFlags:                    s.playerUnitFlagsWithPetCombat(),
 		unitFieldAuraState:                s.buildAuraStateUpdateForTarget(s.playerGUID),
 		unitFieldDynamicFlags:             s.player.DynamicFlags,
 		unitFieldBytes1:                   uint32(s.player.StandState) | uint32(s.player.StandFlags)<<16,
@@ -76,6 +87,8 @@ func (s *session) sendPlayerUpdate() {
 		unitFieldChosenTitle:              s.player.ChosenTitle,
 		unitFieldKnownCurrencies:          uint32(s.player.KnownCurrency),
 		unitFieldKnownCurrencies + 1:      uint32(s.player.KnownCurrency >> 32),
+		unitFieldCharm:                    uint32(s.player.CharmedGUID),
+		unitFieldCharm + 1:                uint32(s.player.CharmedGUID >> 32),
 		unitFieldSummon:                   uint32(s.player.PetGUID),
 		unitFieldSummon + 1:               uint32(s.player.PetGUID >> 32),
 		unitFieldSummonedBy:               uint32(s.player.SummonedByGUID),

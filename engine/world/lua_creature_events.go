@@ -519,6 +519,7 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	delete(motions, guid)
 	maxHealth := m.MaxHealth
 	isTempSummon, ownerGUID := m.IsTempSummon, m.OwnerGUID
+	isTotem := m.IsTotem
 	x, y, z := m.X, m.Y, m.Z
 	s.motionMu.Unlock()
 	// Unit::RemoveAllFollowers (Unit.cpp:8890-8894), sole caller
@@ -548,6 +549,24 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	// CleanupBeforeRemoveFromMap (Unit.cpp:9826-9829) cancels a
 	// cast in flight before RemoveFromWorld, ahead of destroy.
 	s.interruptCreatureCastsOnRemove(m)
+	// SetMinion remove-arm tail (Unit.cpp:6111-6115, :6121-6134): a
+	// despawned critter clears the owner's UNIT_FIELD_CRITTER, and a
+	// despawned totem leaves the creature-totem registry and cascades
+	// to its creating spell's summoned minions.
+	if ownerGUID != 0 {
+		if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil && os.player.CritterGUID == guid {
+			os.player.CritterGUID = 0
+			os.player.CritterPetID = 0
+			os.sendPlayerUpdate()
+		}
+	}
+	if isTotem {
+		s.totemMu.RLock()
+		creatingSpellID := s.creatureTotemGUIDs[guid]
+		s.totemMu.RUnlock()
+		s.cascadeTotemMinions(ctx, mapID, instanceID, ownerGUID, creatingSpellID)
+		s.unregisterCreatureTotemGUID(guid)
+	}
 	destroyBuf := protocol.NewBuffer(9)
 	destroyBuf.WriteU64(guid)
 	destroyBuf.WriteU8(0)
@@ -5842,8 +5861,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// IsGuardian is Unit::IsGuardian (Unit.h:838 — the UNIT_MASK_GUARDIAN
 	// bit of m_unitTypeMask, minted by Map::SummonCreature's mask rule):
 	// the motion flag stamped by the spell-summon sites that resolve
-	// SummonProperties (summonPropertiesIsGuardian); DB spawns, pets
-	// and Lua SummonCreature summons read false.
+	// SummonProperties (summonPropertiesIsGuardian); DB spawns and
+	// Lua SummonCreature summons read false, pets true (Pet : Guardian).
 	methods["IsGuardian"] = luaNoArgs(func() any { return motion.IsGuardian })
 	// IsPet is Unit::IsPet (Unit.h:839 — the UNIT_MASK_PET bit of
 	// m_unitTypeMask): the motionIsPet twin (creature_auras.go:572,

@@ -12247,34 +12247,12 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 	// legs in the explicit-target and area-target checks (no modOwner
 	// spellmod-window arm either — beginSpellModTaking defers the window
 	// across the whole function, matching 3323/3418/3519).
-	// Spell::SelectExplicitTargets (Spell.cpp:729-757): the explicit-target
-	// magnet arm — a SPELL_DAMAGE_CLASS_MELEE / SPELL_DAMAGE_CLASS_RANGED
-	// spell with an explicit unit target ((GetExplicitTargetMask() &
-	// TARGET_FLAG_UNIT_ENEMY) || ((mask & TARGET_FLAG_UNIT) &&
-	// !m_caster->IsFriendlyTo(target))) redirects through the
-	// ADD_CASTER_HIT_TRIGGER (111) magnet via Unit::GetMeleeHitRedirectTarget,
-	// the same bridge as the auto-attack site (meleeHitRedirectGUID in
-	// combat.go); the MAGIC arm is the already-bridged 96 spell-magnet.
-	// C++ runs the redirect inside SelectSpellTargets (Spell.cpp:3410),
-	// after the _cast CheckCast revalidation (Spell.cpp:3349) — so the
-	// rechecks above validate the pre-redirect explicit target, and the
-	// redirect lands here, ahead of every effect-target use of
-	// target.UnitGUID. A gameobject wire target carries no unit target
-	// (the 729-757 arms run on GetUnitTarget()), so the arm never runs
-	// for a 0xF110 guid — isFriendlyToTarget's nil-session false verdict
-	// would otherwise route it into the magnet lookup.
-	if (spell.DefenseType == spellDamageClassMelee || spell.DefenseType == spellDamageClassRanged) &&
-		target.Flags&protocol.SpellTargetFlagUnitWireMask != 0 && target.UnitGUID != 0 && uint16(target.UnitGUID>>48) != 0xF110 {
-		explicitMask := spell.Targets | spellExplicitUnitTargetMask(spell)
-		targetSess := s.server.findSessionByGUID(target.UnitGUID)
-		if explicitMask&targetFlagUnitEnemy != 0 ||
-			(explicitMask&targetFlagUnit != 0 && !s.isFriendlyToTarget(target.UnitGUID, targetSess)) {
-			if redirectGUID, ok := s.meleeHitRedirectGUID(ctx, target.UnitGUID); ok {
-				target.UnitGUID = redirectGUID
-			}
-		}
-	}
-
+	// Spell::SelectExplicitTargets (Spell.cpp:729-757) runs inside
+	// SelectSpellTargets, after CheckCast: both redirect arms (magic
+	// magnet and melee/ranged 111 magnet) sit below, after
+	// resolveExplicitUnitTarget adopts the explicit unit target, so a
+	// magnet is judged by the redirect gates themselves and a failing
+	// magnet never fails the cast or drops its charge.
 	hitTargets := make([]uint64, 0, 1)
 	// Per-effect friendly-area selection for the mixed class: a harmful spell
 	// whose effects include a friendly-area target (Holy Nova 15237,
@@ -12381,6 +12359,31 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 			if redirectGUID, ok := s.groundingTotemMagnetGUID(ctx, spell, explicitUnitGUID); ok {
 				explicitUnitGUID = redirectGUID
 				target.UnitGUID = redirectGUID
+			}
+		}
+		// Spell::SelectExplicitTargets melee/ranged arm (Spell.cpp:743-748):
+		// a SPELL_DAMAGE_CLASS_MELEE / SPELL_DAMAGE_CLASS_RANGED spell
+		// with an explicit unit target ((GetExplicitTargetMask() &
+		// TARGET_FLAG_UNIT_ENEMY) || ((mask & TARGET_FLAG_UNIT) &&
+		// !m_caster->IsFriendlyTo(target))) redirects through the
+		// ADD_CASTER_HIT_TRIGGER (111) magnet via
+		// Unit::GetMeleeHitRedirectTarget with this spellInfo
+		// (meleeHitRedirectSpellGUID, combat.go), so the magnet takes
+		// the IsValidAttackTarget, LOS, CheckExplicitTarget and
+		// CheckTarget gates inside the walk and a failing magnet is
+		// skipped without dropping its charge. Runs on the resolved
+		// explicit target, like the magic arm above; a gameobject wire
+		// target never reaches explicitUnitGUID, so no 0xF110 guard is
+		// needed here.
+		if explicitUnitGUID != s.playerGUID &&
+			(spell.DefenseType == spellDamageClassMelee || spell.DefenseType == spellDamageClassRanged) {
+			explicitMask := spell.Targets | spellExplicitUnitTargetMask(spell)
+			if explicitMask&targetFlagUnitEnemy != 0 ||
+				(explicitMask&targetFlagUnit != 0 && !s.server.playerFriendlyToTarget(s, explicitUnitGUID)) {
+				if redirectGUID, ok := s.meleeHitRedirectSpellGUID(ctx, explicitUnitGUID, &spell); ok {
+					explicitUnitGUID = redirectGUID
+					target.UnitGUID = redirectGUID
+				}
 			}
 		}
 		// An explicitly self-targeted cast is a valid hit: C++ targets self

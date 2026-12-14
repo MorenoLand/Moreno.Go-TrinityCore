@@ -2548,6 +2548,31 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				return
 			}
 		}
+		// Spell::SelectExplicitTargets melee/ranged-redirect arm
+		// (Spell.cpp:743-748), the castCreatureSpellInternal twin of the
+		// inline arm (creaturemotion.go): a MELEE/RANGED-damage-class
+		// spell with an explicit unit target redirects through the
+		// victim's SPELL_AURA_ADD_CASTER_HIT_TRIGGER (111) magnet
+		// (Unit::GetMeleeHitRedirectTarget, Unit.cpp:6349-6363, via
+		// creatureMeleeHitRedirect). C++ runs it inside
+		// SelectSpellTargets (3410), after CheckCast — the same
+		// position as the magic arm above, whose damage-class gate
+		// makes the two arms mutually exclusive. The destination
+		// re-resolves on the redirected target like the magic arm;
+		// the InitExplicit seed stays on the pre-redirect target.
+		if redirectGUID, ok := s.creatureMeleeHitRedirect(ctx, m, spellInfo, explicitAttacker, targetGUID); ok {
+			preRedirectTargetGUID := targetGUID
+			targetGUID = redirectGUID
+			spellTarget.UnitGUID = redirectGUID
+			hitTargets = []uint64{redirectGUID}
+			var destFailed bool
+			destX, destY, destZ, hasDest, destFailed, destSnapshots = s.resolveCreatureSpellDestinationWithTrajSnapshots(ctx, m, spellInfo, targetGUID, creatureDestTraj{HasSeedTarget: true, SeedTargetGUID: preRedirectTargetGUID})
+			if explicitDest != nil {
+				destX, destY, destZ, hasDest = explicitDest[0], explicitDest[1], explicitDest[2], true
+			} else if destFailed {
+				return
+			}
+		}
 		wireGOMask := spellGOWireEffectMask(spellInfo)
 		nearbyGOMask := spellGOListArmEffectMask(spellInfo, implicitTargetGONearbyEntry)
 		for _, guid := range hitTargets {
@@ -5832,7 +5857,7 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				if summoned := spawnOne(baseX, baseY, baseZ); summoned != nil {
 					stampOwnerFaction(summoned)
 					if props.Title == summonTitleTotem {
-						s.registerCreatureTotemGUID(summoned.GUID)
+						s.registerCreatureTotemGUIDSpell(summoned.GUID, spell.ID)
 					}
 					damage := value
 					if spell.ID == 16190 {
@@ -11270,6 +11295,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			stackCount := uint8(cur)
 			existing.StackCount = stackCount
 			existing.RemainingCharges = maxCharges
+			existing.UsingCharges = maxCharges != 0
 			refreshAuraEffectBasepoints(existing, spell, eff, amount)
 			if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {
 				scaleChanged = true
@@ -11483,6 +11509,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			StackAmount:        spell.StackAmount,
 			HideDuration:       spell.AttributesEx5&spellAttr5HideDuration != 0,
 			RemainingCharges:   maxCharges,
+			UsingCharges:       maxCharges != 0,
 		}
 		s.activeCreatureAuras[targetKey][spell.ID] = aura
 		if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {

@@ -614,13 +614,34 @@ func (s *Server) luaUnitObjectForGUID(mapID, instanceID uint32, guid uint64) any
 	return nil
 }
 
+// controlledMinionInCombat is the Unit::UpdatePetCombatState scan
+// (Unit.cpp:8992-9008): any m_Controlled minion in combat. The
+// UNIT_FLAG_PET_IN_COMBAT wire bit derives from it in the values
+// builders instead of a maintained flag word.
+func (s *Server) controlledMinionInCombat(mapID, instanceID uint32, guid uint64) bool {
+	if s == nil || guid == 0 {
+		return false
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	for _, m := range s.motionMapLocked(mapID, instanceID) {
+		if m.InCombat && motionControlledBy(m, guid) {
+			return true
+		}
+	}
+	return false
+}
+
 // minionsByEntry mirrors Unit::GetAllMinionsByEntry (Unit.cpp:6184-6194):
-// every creature in the same map+instance whose OwnerGUID is the owner,
-// whose entry matches, and which IsSummon()s (IsTempSummon on the motion).
-// The IsTempSummon gate is the C++ IsSummon() leg: without it the
-// OwnerGUID scan would conflate charmed victims (OwnerGUID = charmer,
-// creaturemotion.go:3436) with summons, the conflation boss_ai.go:12127
-// warns about for the pet slot. No health gate: C++ keeps dead minions
+// the owner's m_Controlled members with the entry that IsSummon().
+// m_Controlled membership is the Minion-subclass shape (PetID pet,
+// IsMinion/IsGuardian/IsTotem/IsPuppet stamps — SetMinion inserts only
+// Minion shapes, TemporarySummon.cpp:359; SetCharm inserts charmed
+// units, Unit.cpp:6240) under either the owner leg (motionOwnerGUID,
+// charm-proof) or the charmer leg; the shape gate is the IsSummon()
+// leg, so pure TempSummons (Lua/SmartAI adds, default-leg spell
+// summons — never in m_Controlled) and charmed wild victims stay out,
+// while pets and totems list. No health gate: C++ keeps dead minions
 // in m_Controlled until despawn and IsAIEnabled (Unit.h:762) is only a
 // nil-AI check, so a dead motion still lists and the cast path fizzles
 // it, like C++ Spell::CheckCast on a dead caster. GUID-sorted for
@@ -635,7 +656,9 @@ func (s *Server) minionsByEntry(mapID, instanceID uint32, ownerGUID uint64, entr
 	defer s.motionMu.Unlock()
 	var found []*creatureMotion
 	for _, m := range s.motionMapLocked(mapID, instanceID) {
-		if m.GUID == ownerGUID || m.OwnerGUID != ownerGUID || m.Entry != entry || !m.IsTempSummon {
+		if m.GUID == ownerGUID || m.Entry != entry ||
+			!(m.PetID != 0 || m.IsMinion || m.IsGuardian || m.IsTotem || m.IsPuppet) ||
+			(motionOwnerGUID(m) != ownerGUID && m.CharmerGUID != ownerGUID) {
 			continue
 		}
 		found = append(found, m)
@@ -670,6 +693,13 @@ func (s *Server) removeAllMinionsByEntry(ctx context.Context, mapID, instanceID 
 					owner.sendSpellCooldownEvent(minionSpell)
 				}
 			}
+		}
+		// Pet::UnSummon routes to Pet::Remove(PET_SAVE_NOT_IN_SLOT)
+		// (TemporarySummon.cpp:270-275): the row pet leaves through the
+		// owner session's unsummon, not the generic despawn.
+		if m.PetID != 0 && owner != nil && owner.player != nil && owner.player.PetGUID == m.GUID {
+			owner.unsummonPet(ctx, petSaveNotInSlot)
+			continue
 		}
 		s.despawnCreatureMotion(ctx, m.Map, m.InstanceID, m.GUID)
 	}
@@ -2493,6 +2523,23 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			faceAngle += 2 * math.Pi
 		}
 		motion.Orientation = faceAngle
+	}
+	// GetMeleeHitRedirectTarget (Unit.cpp:2156): the victim's
+	// ADD_CASTER_HIT_TRIGGER magnet takes the swing instead
+	// (Intervene); AtTargetAttacked/facing ran on the original
+	// victim, matching C++ order.
+	if redirectGUID, ok := s.serverMeleeHitRedirect(ctx, motion, targetGUID); ok && redirectGUID != targetGUID {
+		if ms := s.findSessionByGUID(redirectGUID); ms != nil && ms.player != nil {
+			targetGUID, isTargetPlayer, targetSess = redirectGUID, true, ms
+			targetHealth, targetArmor, targetLevel = ms.player.Health, ms.player.Armor, ms.player.Level
+			targetX, targetY, targetZ = ms.player.X, ms.player.Y, ms.player.Z
+		} else if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, redirectGUID); vm != nil {
+			s.motionMu.Lock()
+			targetGUID, isTargetPlayer, targetSess = redirectGUID, false, nil
+			targetHealth, targetArmor, targetLevel = vm.Health, vm.Armor, uint8(vm.Level)
+			targetX, targetY, targetZ = vm.X, vm.Y, vm.Z
+			s.motionMu.Unlock()
+		}
 	}
 	// Unit::CalculateDamage (Unit.cpp:2383): urand over
 	// [uint32(min), uint32(max)] — discrete uniform, both ends inclusive,
@@ -5763,6 +5810,24 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 	// redirect). Runs for triggered casts too (no C++ triggered
 	// exemption on SelectExplicitTargets).
 	if redirectGUID, ok := s.server.creatureGroundingTotemRedirect(ctx, motion, spell, targetGUID); ok {
+		preRedirectTargetGUID := targetGUID
+		targetGUID = redirectGUID
+		target.UnitGUID = redirectGUID
+		var destFailed bool
+		redirectTraj := petDestTrajOptions(motion, target)
+		redirectTraj.HasSeedTarget = true
+		redirectTraj.SeedTargetGUID = preRedirectTargetGUID
+		dx, dy, dz, hasDest, destFailed, destSnapshots = s.server.resolveCreatureSpellDestinationWithTrajSnapshots(ctx, motion, spell, targetGUID, redirectTraj)
+		if destFailed {
+			return true
+		}
+	}
+	// Spell::SelectExplicitTargets melee/ranged-redirect arm
+	// (Spell.cpp:743-748): a MELEE/RANGED-damage-class pet spell with
+	// an explicit unit target redirects through the victim's
+	// ADD_CASTER_HIT_TRIGGER magnet, like the creature paths; the
+	// destination re-resolves on the redirected target.
+	if redirectGUID, ok := s.server.creatureMeleeHitRedirect(ctx, motion, spell, s, targetGUID); ok {
 		preRedirectTargetGUID := targetGUID
 		targetGUID = redirectGUID
 		target.UnitGUID = redirectGUID

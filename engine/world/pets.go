@@ -2889,6 +2889,16 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 			s.server.motionMu.Lock()
 			summoned.Faction = s.effectiveFactionTemplate(s.player.Race)
 			s.server.motionMu.Unlock()
+			// SetMinion add-arm (Unit.cpp:6085-6087): the minipet
+			// overwrites UNIT_FIELD_CRITTER; a prior critter is
+			// destroy-wired out like the character_pet critter path.
+			if old := s.player.CritterGUID; old != 0 && old != summoned.GUID {
+				s.destroyCritterObject(old)
+				s.deleteCritterRow(ctx, s.player.CritterPetID)
+			}
+			s.player.CritterGUID = summoned.GUID
+			s.player.CritterPetID = 0
+			s.sendPlayerUpdate()
 			return summoned.GUID
 		default:
 			// Default leg (SpellEffects.cpp:2319-2341): numSummons

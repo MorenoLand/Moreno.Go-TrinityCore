@@ -21,6 +21,7 @@ const (
 	objectFieldType                               = 2
 	objectFieldEntry                              = 3
 	objectFieldScale                              = 4
+	unitFieldCharm                                = 6 // UNIT_FIELD_CHARM: charmed-unit GUID (Unit.h:1159)
 	unitFieldSummon                               = 8
 	unitFieldCritter                              = 10 // UNIT_FIELD_CRITTER: vanity-pet GUID mirror (Unit.h:1155)
 	unitFieldTarget                               = 18
@@ -206,8 +207,11 @@ type playerState struct {
 	// ObjectSlots mirrors Unit::m_ObjectSlot[4] (Unit.h): the GUIDs of the
 	// game objects summoned by SPELL_EFFECT_SUMMON_OBJECT_SLOT1-4 (104-107),
 	// used to despawn the previous object when the slot is recast.
-	ObjectSlots  [4]uint64
-	CritterGUID  uint64
+	ObjectSlots [4]uint64
+	CritterGUID uint64
+	// CharmedGUID is UNIT_FIELD_CHARM (Unit.cpp:6215/6248 SetCharm
+	// charmer-side write): the unit this player currently charms.
+	CharmedGUID  uint64
 	CritterPetID uint32
 	// SummonedByGUID is the Unit::SetOwnerGUID write target
 	// (UNIT_FIELD_SUMMONEDBY, UpdateFields.h:90): the session-only
@@ -4613,6 +4617,12 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	if state.MountDisplayID != 0 || state.UnitFlags&unitFlagMount != 0 {
 		unitFlags |= unitFlagMount
 	}
+	// UpdatePetCombatState (Unit.cpp:8992-9008) derived at build time.
+	if s.controlledMinionInCombat(state.Map, state.InstanceID, state.GUID) {
+		unitFlags |= unitFlagPetInCombat
+	} else {
+		unitFlags &^= unitFlagPetInCombat
+	}
 	values[unitFieldFlags] = unitFlags
 	// UNIT_NPC_FLAGS rides the create block from the live player state
 	// (playerState.NPCFlags): a player vehicle base shows
@@ -4754,6 +4764,10 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	if state.DuelTeam != 0 {
 		values[playerFieldDuelTeam] = state.DuelTeam
+	}
+	if state.CharmedGUID != 0 {
+		values[unitFieldCharm] = uint32(state.CharmedGUID)
+		values[unitFieldCharm+1] = uint32(state.CharmedGUID >> 32)
 	}
 	if state.PetGUID != 0 {
 		values[unitFieldSummon] = uint32(state.PetGUID)

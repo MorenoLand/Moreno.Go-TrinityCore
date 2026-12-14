@@ -915,6 +915,10 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			MaxHealth:  totemHealth,
 			// Totem::Summon (Totem.cpp:99): the totem's level is the owner's.
 			Level: maxUint32(uint32(s.player.Level), 1),
+			// SetMinion add-arm (Unit.cpp:6054-6058): owner GUID and
+			// UNIT_FLAG_PLAYER_CONTROLLED for a player owner.
+			OwnerGUID: s.playerGUID,
+			UnitFlags: unitFlagPlayerControlled,
 		}
 		s.server.motionMu.Unlock()
 
@@ -1131,9 +1135,10 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		Level:       maxUint32(uint32(s.player.Level), 1),
 		Faction:     totemFaction,
 		OwnerGUID:   s.playerGUID,
+		UnitFlags:   unitFlagPlayerControlled,
 	}
 	s.server.motionMu.Unlock()
-	s.server.registerCreatureTotemGUID(totemGUID)
+	s.server.registerCreatureTotemGUIDSpell(totemGUID, spell.ID)
 	s.sendSummonObjectLog(spell.ID, spellEffectSummon, totemGUID)
 	// Totem::InitStats (Totem.cpp:72-105) materializes the totem as a
 	// visible creature via Creature::AddToWorld; the Go twin sends the
@@ -1185,6 +1190,25 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 // broadcast — mirroring expireTempSummonGuardian's teardown order
 // (motion delete, then gate unregister). Server-side only, so it runs
 // even after the owner's session is gone.
+// cascadeTotemMinions is the SetMinion remove-arm totem leg
+// (Unit.cpp:6121-6134): removing a totem RemoveAllMinionsByEntry for
+// every SPELL_EFFECT_SUMMON MiscValue in the totem's creating spell,
+// so an elemental totem's death unsummons the elemental.
+func (s *Server) cascadeTotemMinions(ctx context.Context, mapID, instanceID uint32, ownerGUID uint64, creatingSpellID uint32) {
+	if s == nil || ownerGUID == 0 || creatingSpellID == 0 || s.Data == nil {
+		return
+	}
+	spell, found, err := s.Data.Spell(creatingSpellID)
+	if err != nil || !found {
+		return
+	}
+	for _, eff := range spell.Effects {
+		if eff.Effect == spellEffectSummon && eff.MiscValue > 0 {
+			s.removeAllMinionsByEntry(ctx, mapID, instanceID, ownerGUID, uint32(eff.MiscValue))
+		}
+	}
+}
+
 func (s *Server) expireSessionNoSlotTotem(mapID, instanceID uint32, guid uint64) {
 	if s == nil || guid == 0 {
 		return
@@ -1202,6 +1226,10 @@ func (s *Server) expireSessionNoSlotTotem(mapID, instanceID uint32, guid uint64)
 	// (Unit.cpp:9826-9829) via the remove list, so a cast in flight
 	// cancels ahead of destroy.
 	s.interruptCreatureCastsOnRemove(motion)
+	s.totemMu.RLock()
+	creatingSpellID := s.creatureTotemGUIDs[guid]
+	s.totemMu.RUnlock()
+	s.cascadeTotemMinions(context.Background(), mapID, instanceID, motion.OwnerGUID, creatingSpellID)
 	s.unregisterCreatureTotemGUID(guid)
 	s.clearCreatureAuras(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid})
 	destroyBuf := protocol.NewBuffer(9)
@@ -2380,8 +2408,8 @@ func (srv *Server) isTotemGUID(guid uint64) bool {
 // created by spell 8177 (Grounding Totem). Go carries no CreatedBySpell
 // field on motions, so the live player-totem registry is the read: a
 // non-stopped air-slot totem with SpellID 8177 and this GUID.
-// Creature-cast totems (creatureTotemGUIDs) carry no spell id, and no
-// creature casts 8177, so they never read as magnets.
+// Creature-cast totems read through creatureTotemGUIDs' creating
+// spell, so a creature-cast 8177 is a magnet too.
 func (srv *Server) isGroundingTotemGUID(guid uint64) bool {
 	if srv == nil || guid == 0 {
 		return false
@@ -2400,7 +2428,7 @@ func (srv *Server) isGroundingTotemGUID(guid uint64) bool {
 			return true
 		}
 	}
-	return false
+	return srv.creatureTotemGUIDs[guid] == 8177
 }
 
 // registerCreatureTotemGUID records a creature-cast TOTEM-arm summon (or
@@ -2410,15 +2438,22 @@ func (srv *Server) isGroundingTotemGUID(guid uint64) bool {
 // totemMu, the totem lifecycle mutex (threat.go lock-order note: totemMu
 // before motionMu).
 func (srv *Server) registerCreatureTotemGUID(guid uint64) {
+	srv.registerCreatureTotemGUIDSpell(guid, 0)
+}
+
+// registerCreatureTotemGUIDSpell is registerCreatureTotemGUID with the
+// creating spell recorded (UNIT_CREATED_BY_SPELL, read by IsMagnet
+// and the totem remove cascade).
+func (srv *Server) registerCreatureTotemGUIDSpell(guid uint64, spellID uint32) {
 	if srv == nil || guid == 0 {
 		return
 	}
 	srv.totemMu.Lock()
 	defer srv.totemMu.Unlock()
 	if srv.creatureTotemGUIDs == nil {
-		srv.creatureTotemGUIDs = make(map[uint64]struct{})
+		srv.creatureTotemGUIDs = make(map[uint64]uint32)
 	}
-	srv.creatureTotemGUIDs[guid] = struct{}{}
+	srv.creatureTotemGUIDs[guid] = spellID
 }
 
 // unregisterCreatureTotemGUID drops a creature-cast totem from the gate
@@ -2549,6 +2584,9 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 
 	if s.player != nil {
 		s.player.TotemSlots[slotID] = 0
+	}
+	if totemGUID != 0 && s.server != nil {
+		s.server.cascadeTotemMinions(context.Background(), mapID, instanceID, s.playerGUID, creatingSpellID)
 	}
 
 	if buffSpell > 0 && s.player != nil {
