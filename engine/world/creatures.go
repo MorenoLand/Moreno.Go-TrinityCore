@@ -102,6 +102,11 @@ type creatureSpawn struct {
 	TransportO             float32
 	FlagsExtra             uint32
 	TypeFlags              uint32
+	PowerType              uint32 // live motion PowerType overlay (Unit::UpdateDisplayPower/SetPowerType); 0 = mana
+	UnitClass              uint32 // live motion UnitClass overlay for UNIT_FIELD_BYTES_0
+	Powers                 [7]uint32
+	MaxPowers              [7]uint32
+	powerKnown             bool   // motion overlay present: bytes0/power fields are live values
 	PhaseMask              uint32 // live phase for the create fan-out gate (Object.cpp:1659-1662): DB c.phaseMask for respawns, summoner phase for summons/totems/pets; 0 = unset, read as PHASEMASK_NORMAL (1) by the helper
 }
 
@@ -525,6 +530,9 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		if motion := s.findCreatureMotion(state.Map, state.InstanceID, creatureWorldGUID(spawn.GUID, spawn.Entry)); motion != nil {
 			spawn.Health, spawn.UnitFlags, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.UnitFlags, motion.DynamicFlags, motion.Faction
 			spawn.CreatedByGUID = motion.CreatedByGUID
+			spawn.PowerType, spawn.UnitClass = motion.PowerType, motion.UnitClass
+			spawn.Powers, spawn.MaxPowers = motion.Powers, motion.MaxPowers
+			spawn.powerKnown = true
 		}
 		return
 	}
@@ -532,6 +540,12 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		spawn.X, spawn.Y, spawn.Z, spawn.Orientation = motion.X, motion.Y, motion.Z, motion.Orientation
 		spawn.Health, spawn.UnitFlags, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.UnitFlags, motion.DynamicFlags, motion.Faction
 		spawn.CreatedByGUID = motion.CreatedByGUID
+		// Live power carriage: a SetPowerType/UpdateDisplayPower type
+		// (vehicle, pet, script) must survive visibility re-entry;
+		// the static spawn row only knows mana.
+		spawn.PowerType, spawn.UnitClass = motion.PowerType, motion.UnitClass
+		spawn.Powers, spawn.MaxPowers = motion.Powers, motion.MaxPowers
+		spawn.powerKnown = true
 		if motion.EntryOverride && motion.Entry != spawn.Entry {
 			// A scripted UpdateEntry transform re-seated the motion on a
 			// new template (Creature::UpdateEntry, Creature.cpp:552): the
@@ -820,6 +834,20 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	}
 	values[unitFieldHealth+1] = spawn.Mana
 	values[unitFieldMaxPower1] = spawn.Mana
+	if spawn.powerKnown {
+		// UNIT_FIELD_BYTES_0 class/power bytes (strip-217 SetPowerType
+		// broadcast shape) plus every live power pool, so a non-mana
+		// creature recreates with its real bar instead of mana.
+		values[unitFieldBytes0] = spawn.UnitClass<<8 | spawn.PowerType<<24
+		for i := 0; i < len(spawn.Powers); i++ {
+			values[unitFieldPower1+i] = spawn.Powers[i]
+			values[unitFieldMaxPower1+i] = spawn.MaxPowers[i]
+		}
+		if spawn.MaxPowers[0] == 0 && spawn.Mana != 0 {
+			values[unitFieldHealth+1] = spawn.Mana
+			values[unitFieldMaxPower1] = spawn.Mana
+		}
+	}
 	if spawn.Scale > 0 {
 		values[objectFieldScale] = math.Float32bits(spawn.Scale)
 	}

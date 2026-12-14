@@ -1211,7 +1211,7 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 			// UNIT_STATE_MELEE_ATTACKING is set when the unit attacks
 			// (Unit.cpp:5693/5723); Go's live source is the session attack
 			// target.
-			if s.attackTarget != 0 {
+			if s.attackTarget != 0 && !s.meleeAttackSuppressed {
 				state |= unitStateMeleeAttacking
 			}
 			if s.hasAuraType(spellAuraCharm) { // same source as CONDITION_CHARMED (44)
@@ -1254,7 +1254,7 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 			if motion == nil {
 				return false, nil
 			}
-			if motion.TargetGUID != 0 {
+			if motion.TargetGUID != 0 && !motion.MeleeAttackSuppressed {
 				state |= unitStateMeleeAttacking
 			}
 			if motion.Charmed {

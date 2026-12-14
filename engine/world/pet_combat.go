@@ -698,12 +698,14 @@ func (s *Server) controlledUnits(mapID, instanceID uint32, ownerGUID uint64) []*
 }
 
 // attackersOf mirrors Unit::getAttackers (Unit.h): the GUIDs of the units
-// with this unit as victim — creature motions whose threat-manager
-// victim is the unit plus player sessions whose attackTarget is the
-// unit, in the same map+instance, GUID-sorted. DELTA: Go tracks only
-// the CURRENT victim (motion.TargetGUID / session attackTarget), not
-// the full threat list, so a unit that holds threat on the target but
-// is currently attacking someone else does not read here.
+// with this unit as victim — creature motions whose current victim is
+// the unit plus player sessions whose attackTarget is the unit, in the
+// same map+instance, GUID-sorted and deduplicated (m_attackers is a
+// std::set, Unit.cpp:5617-5625). Membership is current-victim based in
+// both engines: a threat holder attacking someone else does not read
+// here in C++ either. DELTA: motion.TargetGUID is also the threat
+// reseat victim, so a creature that AttackStop()ed can re-read as an
+// attacker after a threat reseat without a fresh Attack().
 func (s *Server) attackersOf(mapID, instanceID uint32, guid uint64) []uint64 {
 	if s == nil || guid == 0 {
 		return nil
@@ -727,7 +729,126 @@ func (s *Server) attackersOf(mapID, instanceID uint32, guid uint64) []uint64 {
 	}
 	s.sessionsMu.RUnlock()
 	sort.Slice(found, func(i, j int) bool { return found[i] < found[j] })
-	return found
+	out := found[:0]
+	for _, guid := range found {
+		if len(out) == 0 || out[len(out)-1] != guid {
+			out = append(out, guid)
+		}
+	}
+	return out
+}
+
+// combatRefPartners approximates the CombatManager ref set of a unit
+// (CombatManager.h:110-112): everyone in a combat relationship with it,
+// from the Go model — its own threat entries, owners whose threat
+// table carries it, current attackers, and (for a player) its own
+// attackTarget. GUID-sorted, deduplicated, self excluded.
+func (s *Server) combatRefPartners(mapID, instanceID uint32, guid uint64) []uint64 {
+	if s == nil || guid == 0 {
+		return nil
+	}
+	seen := map[uint64]bool{guid: true}
+	var out []uint64
+	add := func(other uint64) {
+		if other != 0 && !seen[other] {
+			seen[other] = true
+			out = append(out, other)
+		}
+	}
+	for _, attacker := range s.attackersOf(mapID, instanceID, guid) {
+		add(attacker)
+	}
+	if sess := s.findSessionByGUID(guid); sess != nil {
+		add(sess.attackTarget)
+	}
+	s.motionMu.Lock()
+	for _, m := range s.motionMapLocked(mapID, instanceID) {
+		if m == nil || m.ThreatMgr == nil {
+			continue
+		}
+		if m.GUID == guid {
+			for _, entry := range m.ThreatMgr.SortedEntries() {
+				add(entry.VictimGUID)
+			}
+		} else if m.ThreatMgr.HasVictim(guid) {
+			add(m.GUID)
+		}
+	}
+	s.motionMu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
+}
+
+// attackerForHelper is Unit::getAttackerForHelper (Unit.cpp:5627-5647):
+// engaged gate, then the current victim (a pet/possessed unit's
+// commanded victim only when a combat ref with it exists), then the
+// ref fallback in C++ priority — own PvP refs, charmer/owner PvP refs,
+// own PvE refs, owner PvE refs. PvP means both sides player-controlled
+// (CombatManager.cpp:220-230). The C++ pick is unordered_map::begin()
+// (arbitrary); Go picks the lowest GUID in the tier, documented. No
+// dead/range/visibility filtering, matching C++.
+func (s *Server) attackerForHelper(mapID, instanceID uint32, guid uint64) uint64 {
+	if s == nil || guid == 0 {
+		return 0
+	}
+	var victim, owner uint64
+	engaged, petOrPossessed := false, false
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		victim = sess.attackTarget
+		engaged = victim != 0 || sess.player.UnitFlags&unitFlagInCombat != 0
+	} else if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+		s.motionMu.Lock()
+		victim, engaged = motion.TargetGUID, motion.InCombat
+		petOrPossessed = motionIsPet(motion) || (motion.CharmerGUID != 0 && motion.CharmerGUID>>48 == 0)
+		owner = motion.CharmerGUID
+		if owner == 0 {
+			owner = motion.OwnerGUID
+		}
+		s.motionMu.Unlock()
+	} else {
+		return 0
+	}
+	if !engaged {
+		return 0
+	}
+	ownRefs := s.combatRefPartners(mapID, instanceID, guid)
+	if victim != 0 {
+		if !petOrPossessed {
+			return victim
+		}
+		for _, ref := range ownRefs {
+			if ref == victim {
+				return victim
+			}
+		}
+	}
+	pick := func(refs []uint64, ownerGUID uint64, wantPvP bool) uint64 {
+		ownerPC := s.threatVictimIsPlayerControlled(mapID, instanceID, ownerGUID)
+		for _, ref := range refs {
+			isPvP := ownerPC && s.threatVictimIsPlayerControlled(mapID, instanceID, ref)
+			if isPvP == wantPvP {
+				return ref
+			}
+		}
+		return 0
+	}
+	if got := pick(ownRefs, guid, true); got != 0 {
+		return got
+	}
+	var ownerRefs []uint64
+	if owner != 0 {
+		ownerRefs = s.combatRefPartners(mapID, instanceID, owner)
+		if got := pick(ownerRefs, owner, true); got != 0 {
+			return got
+		}
+	}
+	if got := pick(ownRefs, guid, false); got != 0 {
+		return got
+	}
+	if owner != 0 {
+		return pick(ownerRefs, owner, false)
+	}
+	return 0
 }
 
 // petReceiveEmote is PetAI::ReceiveEmote (PetAI.cpp:548-572): a DK ghoul
@@ -3406,19 +3527,30 @@ func (s *Server) petCanAutoCastTarget(ctx context.Context, owner *session, caste
 // set on attack start, cleared on attack stop/death); a dead or ghost
 // target resolves to no enemy.
 func (s *Server) petAttackerForHelperTarget(ctx context.Context, motion *creatureMotion, owner *session, petVictim uint64) uint64 {
-	if motion != nil && motion.InCombat && petVictim != 0 {
-		return petVictim
+	// PetAI::UpdateAI (PetAI.cpp:149-151): pet->getAttackerForHelper(),
+	// else owner->getAttackerForHelper() — the shared attackerForHelper
+	// twin, so the pet victim leg carries the IsInCombatWith gate and
+	// the ref fallback reaches an owner who is attacked but never
+	// attacked back. The dead/ghost filter stays: CanAutoCast rejects
+	// a dead enemy downstream in C++ too.
+	_ = petVictim
+	var target uint64
+	if motion != nil {
+		target = s.attackerForHelper(motion.Map, motion.InstanceID, motion.GUID)
 	}
-	if owner == nil || owner.attackTarget == 0 {
+	if target == 0 && owner != nil && owner.player != nil {
+		target = s.attackerForHelper(owner.player.Map, owner.player.InstanceID, owner.playerGUID)
+	}
+	if target == 0 || owner == nil {
 		return 0
 	}
-	if tgt, ok := owner.getCombatTarget(ctx, owner.attackTarget); !ok || tgt.Health == 0 {
+	if tgt, ok := owner.getCombatTarget(ctx, target); !ok || tgt.Health == 0 {
 		return 0
 	}
-	if sess := s.findSessionByGUID(owner.attackTarget); sess != nil && sess.player != nil && sess.isDeadOrGhost() {
+	if sess := s.findSessionByGUID(target); sess != nil && sess.player != nil && sess.isDeadOrGhost() {
 		return 0
 	}
-	return owner.attackTarget
+	return target
 }
 
 // petSpellCanTargetEnemy is the SelectSpellTargets containment twin for

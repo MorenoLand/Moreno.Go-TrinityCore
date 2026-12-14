@@ -4161,6 +4161,18 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{out}, nil
 	}
+	// GetAttackerForHelper is Unit::getAttackerForHelper
+	// (Unit.cpp:5627-5647); see attackerForHelper in pet_combat.go.
+	methods["GetAttackerForHelper"] = func(_ context.Context, _ []any) ([]any, error) {
+		if s.server == nil {
+			return []any{nil}, nil
+		}
+		guid := s.server.attackerForHelper(s.player.Map, s.player.InstanceID, s.playerGUID)
+		if guid == 0 {
+			return []any{nil}, nil
+		}
+		return []any{s.server.luaUnitObjectForGUID(s.player.Map, s.player.InstanceID, guid)}, nil
+	}
 	// IsOnVehicle is Unit::IsOnVehicle (UnitMethods.h): despite the doc
 	// claiming bool, the Trinity arm pushes GetVehicle(), the Vehicle
 	// object the unit rides (nil when not riding), so the Go arm pushes

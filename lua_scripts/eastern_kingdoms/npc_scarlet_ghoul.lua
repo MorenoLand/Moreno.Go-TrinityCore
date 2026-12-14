@@ -48,18 +48,10 @@
 --   + resetAttackTimer) is NOT ported: the Go engine combat tick
 --   covers melee (initiate header precedent) and porting
 --   AttackerStateUpdate would double-swing.
--- getAttackerForHelper (Unit.cpp:5627): the victim first -- the
--- ghoul (TempSummon, not a pet) and the player owner both take the
--- (!IsPet() && !GetPlayerMovingMe()) branch, and a unit in combat
--- with its victim takes the IsInCombatWith(victim) branch either
--- way -- else the first combat-manager ref (own PvP > owner PvP >
--- own PvE > owner PvE). The Go twin is GetVictim() then the first
--- of GetAttackers() (attackersOf, pet_combat.go:551; GUID-sorted,
--- current-victim only -- C++ picks its combat-manager begin(), same
--- candidate set). GetVictim() alone MISSES the engaged-but-
--- victimless case: a ghost attacking the owner while the owner
--- attacks nothing returns nil, so the whole assist leg stayed
--- dead; the fallback is the fix.
+-- getAttackerForHelper (Unit.cpp:5627) rides the Go
+-- GetAttackerForHelper bridge (attackerForHelper, pet_combat.go):
+-- engaged gate, victim leg, then own PvP > owner PvP > own PvE >
+-- owner PvE combat refs.
 
 local ENTRY_SCARLET_GHOUL = 28845
 local NPC_GHOULS = 28845
@@ -67,18 +59,8 @@ local NPC_GHOSTS = 28846
 local SAY_LINE_0 = 0
 local REACT_DEFENSIVE = 1
 
--- C++ Unit::getAttackerForHelper (Unit.cpp:5627) twin: victim
--- first, else the first unit attacking this unit (GetAttackers).
 local function getAttackerForHelper(unit)
-    local victim = unit:GetVictim()
-    if victim ~= nil then
-        return victim
-    end
-    local attackers = unit:GetAttackers()
-    if attackers ~= nil and #attackers > 0 then
-        return attackers[1]
-    end
-    return nil
+    return unit:GetAttackerForHelper()
 end
 
 -- C++ npc_scarlet_ghoul constructor (chapter1.cpp:1004-1007).

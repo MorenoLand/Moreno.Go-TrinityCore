@@ -799,7 +799,13 @@ type session struct {
 	// unset and movementSpeeds() would fall back to the aura speed.
 	gmSpeedRatesKnown [9]bool
 	attackTarget      uint64
-	duelPartner       uint64
+	// meleeAttackSuppressed is !UNIT_STATE_MELEE_ATTACKING for the
+	// current attackTarget (Unit::Attack meleeAttack=false / same-
+	// victim toggle off, Unit.cpp:5686-5723): the victim stays
+	// m_attacking but no melee swings fire. Inverted storage keeps
+	// every engine engage path (opcode, charge) melee by default.
+	meleeAttackSuppressed bool
+	duelPartner           uint64
 	// duelInitiator is the DuelInfo::Initiator analog (Player.h:239-248): true
 	// when this session cast the duel challenge (Spell::EffectDuel). Only the
 	// challenged party may accept (DuelHandler.cpp:27).
@@ -2042,7 +2048,7 @@ func (s *Server) updatePlayerCombat(ctx context.Context) {
 	now := time.Now()
 	for _, sess := range combatSessions {
 		// Melee combat
-		if sess.attackTarget != 0 {
+		if sess.attackTarget != 0 && !sess.meleeAttackSuppressed {
 			target, ok := sess.getCombatTarget(ctx, sess.attackTarget)
 			// The ghost leg mirrors WorldObject::IsValidAttackTarget's "can't
 			// attack dead" (Object.cpp:2935-2937): ghosts carry Health=1 in Go,

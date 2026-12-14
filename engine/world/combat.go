@@ -335,6 +335,7 @@ func (s *session) startAttackOn(ctx context.Context, victim uint64) {
 		s.cancelNextSwingSpell()
 	}
 	s.attackTarget = victim
+	s.meleeAttackSuppressed = false
 	s.lastCombatTime = time.Now()
 	if s.player.UnitFlags&unitFlagInCombat == 0 {
 		markPlayerInCombat(ctx, s, victim)
@@ -488,6 +489,7 @@ func (s *session) handleAttackSwing(ctx context.Context, payload []byte) bool {
 		s.cancelNextSwingSpell()
 	}
 	s.attackTarget = victim
+	s.meleeAttackSuppressed = false
 	s.lastCombatTime = time.Now()
 	if s.player != nil && s.player.UnitFlags&unitFlagInCombat == 0 {
 		markPlayerInCombat(ctx, s, victim)
@@ -3114,6 +3116,8 @@ func (s *session) validateAttackersAndOwnTarget(ctx context.Context) {
 			continue
 		}
 		m.TargetGUID = 0
+		m.MeleeAttackSuppressed = false
+		m.AlreadyCallAssistance = false
 		srv.motionMu.Unlock()
 		stopPkt := buildAttackStop(attackerGUID, guid, false)
 		srv.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, mapID, instanceID, attackerGUID)
@@ -3135,11 +3139,15 @@ func (s *session) validateAttackersAndOwnTarget(ctx context.Context) {
 			continue
 		}
 		sess.attackTarget = 0
+		sess.meleeAttackSuppressed = false
+		sess.cancelNextSwingSpell()
 		_ = sess.sendAttackStop(guid, false)
 	}
 	if s.attackTarget != 0 && !s.ownerAttackTargetValid(ctx, s.attackTarget) {
 		victim := s.attackTarget
 		s.attackTarget = 0
+		s.meleeAttackSuppressed = false
+		s.cancelNextSwingSpell()
 		_ = s.sendAttackStop(victim, false)
 	}
 }
@@ -5204,8 +5212,10 @@ func (s *session) combatStopWithPets(ctx context.Context, includingCast bool) {
 	// an attack was actually in progress.
 	if victim := s.attackTarget; victim != 0 {
 		s.attackTarget = 0
+		s.meleeAttackSuppressed = false
 		_ = s.sendAttackStop(victim, false)
 	}
+	s.cancelNextSwingSpell()
 	// Unit::CombatStop (Unit.cpp:5817): the forced attack cancel goes to
 	// every player unconditionally, whether or not a swing was in flight.
 	s.sendAttackSwingCancelAttack()
@@ -5213,6 +5223,10 @@ func (s *session) combatStopWithPets(ctx context.Context, includingCast bool) {
 	// of this unit stops attacking it.
 	if s.server != nil {
 		s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, s.playerGUID)
+		// EndAllPvECombat (CombatManager.cpp:344-351):
+		// RemoveMeFromThreatLists — creatures holding threat without
+		// targeting the player must not re-engage after the stop.
+		s.server.removeThreatVictimFromAllLists(s.player.Map, s.player.InstanceID, s.playerGUID)
 	}
 	markPlayerOutOfCombat(ctx, s)
 	s.stopOwnPetAttacks()

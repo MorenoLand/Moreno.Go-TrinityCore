@@ -184,6 +184,7 @@ type creatureMotion struct {
 	ScriptData            map[uint32]uint32   // CreatureAI::SetData store: Lua creature SetData/GetData (lua_creature_events.go); per-type slots, absent = 0; motion lifetime matches the C++ AI object lifetime (a respawned creature gets a fresh AI)
 	ScriptTargetGUID      uint64              // UNIT_FIELD_TARGET script override: Lua CreatureMethods::SetTarget (Creature::SetTarget twin, Creature.cpp:3221) — the visual target GUID above the head; distinct from TargetGUID (the threat-manager combat victim)
 	ScriptTargetKnown     bool                // set when Lua overrides the visual target via SetTarget
+	MeleeAttackSuppressed bool                // !UNIT_STATE_MELEE_ATTACKING for TargetGUID (Unit::Attack meleeAttack=false, Unit.cpp:5686-5723); inverted so engine engages swing by default
 	BaseScale             float32             // creature_template.scale: template base for the scale twin and GetScale, init at motion creation (loadCreatureStats)
 	// CreatureType mirrors creature_template.type (8 = critter,
 	// CritterAI::Permissible, PassiveAI.cpp:95-100).
@@ -3645,11 +3646,12 @@ func (s *Server) engageAttackedTargetOwner(ctx context.Context, creatureGUID, at
 // Unit.cpp:8429-8438). The C++ m_Events queue has no Go analog: the pending
 // assist rides the caller motion (AssistAt/AssistVictim/Assistants) and
 // fires from stepCreatureMotion. The !IsPet() && !IsCharmed() leg
-// (Creature.cpp:2404) is the OwnerGUID==0 twin — pets and charmed creatures
-// never reach this funnel. The IsNPCBotOrPet() exclusion (Unit.cpp:5737)
+// (Creature.cpp:2404) is motionIsPet/Charmed — a creature-owned summon
+// (owner set, neither pet nor charmed) may still call assistance.
+// The IsNPCBotOrPet() exclusion (Unit.cpp:5737)
 // is vacuous: NPC bots are not creature motions.
 func (s *Server) callCreatureAssistance(ctx context.Context, caller *creatureMotion) {
-	if s == nil || caller == nil || caller.OwnerGUID != 0 {
+	if s == nil || caller == nil || motionIsPet(caller) || caller.Charmed {
 		return
 	}
 	radius := s.Config.CreatureFamilyAssistanceRadius
@@ -6672,12 +6674,10 @@ func (s *Server) setCreatureFeared(motion *creatureMotion, apply bool) {
 			targetGUID = casterGUID
 			casterX, casterY, _, ok = s.unitPositionByGUID(motion.Map, motion.InstanceID, casterGUID)
 		} else {
-			s.motionMu.Lock()
-			victim := motion.TargetGUID
-			if victim == 0 && motion.ThreatMgr != nil {
-				victim = motion.ThreatMgr.GetCurrentVictim()
-			}
-			s.motionMu.Unlock()
+			// Unit::SetFeared (Unit.cpp:11711): flee from
+			// getAttackerForHelper() — engaged gate, victim leg and
+			// ref fallback, not the raw threat victim.
+			victim := s.attackerForHelper(motion.Map, motion.InstanceID, motion.GUID)
 			if victim == 0 {
 				return
 			}
@@ -15233,7 +15233,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// engine-driven swing with real effect. VehicleAI::UpdateAI never
 		// calls DoMeleeAttackIfReady (CombatAI.cpp:278-293), so a vehicle
 		// never swings either.
-		if motion.AIName == "TurretAI" || motion.AIName == "CasterAI" || motion.NoMeleeAttack || s.isVehicleAI(motion) {
+		if motion.AIName == "TurretAI" || motion.AIName == "CasterAI" || motion.NoMeleeAttack || motion.MeleeAttackSuppressed || s.isVehicleAI(motion) {
 			return
 		}
 		// Chase-arrival swing gate (UnitAI::DoMeleeAttackIfReady,

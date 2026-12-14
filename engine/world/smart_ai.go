@@ -4435,7 +4435,9 @@ func (s *Server) smartActionCombatStop(ctx context.Context, motion *creatureMoti
 	}
 	s.motionMu.Lock()
 	victim := motion.TargetGUID
+	wasInCombat := motion.InCombat
 	motion.TargetGUID = 0
+	motion.MeleeAttackSuppressed = false
 	motion.AlreadyCallAssistance = false
 	motion.AssistAt = time.Time{}
 	motion.AssistVictim = 0
@@ -4453,6 +4455,9 @@ func (s *Server) smartActionCombatStop(ctx context.Context, motion *creatureMoti
 		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(motion.GUID, victim, false), mapID, instanceID, x, y, z, phase)
 	}
 	s.clearCreatureVisualTarget(motion)
+	if wasInCombat {
+		s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagLeaveCombat)
+	}
 	s.removeCreatureAttackers(mapID, instanceID, motion.GUID)
 	s.removeThreatVictimFromAllLists(mapID, instanceID, motion.GUID)
 	s.broadcastThreatClearInInstance(mapID, instanceID, x, y, z, motion.GUID, phase)
@@ -4523,6 +4528,8 @@ func (s *Server) smartActionAttackStop(ctx context.Context, motion *creatureMoti
 			if sess := s.findSessionByGUID(tgt.guid); sess != nil && sess.attackTarget != 0 {
 				victim := sess.attackTarget
 				sess.attackTarget = 0
+				sess.meleeAttackSuppressed = false
+				sess.cancelNextSwingSpell()
 				_ = sess.sendAttackStop(victim, false)
 			}
 			continue
@@ -4538,6 +4545,7 @@ func (s *Server) smartActionAttackStop(ctx context.Context, motion *creatureMoti
 			continue
 		}
 		tm.TargetGUID = 0
+		tm.MeleeAttackSuppressed = false
 		tm.AlreadyCallAssistance = false
 		mapID, instanceID, x, y, z, phase := tm.Map, tm.InstanceID, tm.X, tm.Y, tm.Z, tm.PhaseMask
 		s.motionMu.Unlock()

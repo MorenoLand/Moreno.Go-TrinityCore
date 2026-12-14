@@ -4371,6 +4371,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		motion.TargetGUID = 0
+		motion.MeleeAttackSuppressed = false
 		motion.AlreadyCallAssistance = false
 		s.motionMu.Unlock()
 		stopPkt := buildAttackStop(guid, target, false)
@@ -4416,7 +4417,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				s.cancelPendingCreatureCast(motion)
 			}
 		}
+		wasInCombat := motion.InCombat
 		motion.TargetGUID = 0
+		motion.MeleeAttackSuppressed = false
 		motion.AlreadyCallAssistance = false
 		motion.AssistAt = time.Time{}
 		motion.AssistVictim = 0
@@ -4435,6 +4438,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, mapID, instanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 		}
 		s.clearCreatureVisualTarget(motion)
+		if wasInCombat {
+			// AtExitCombat (Unit.cpp:8964-8967) on the combat flip.
+			s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagLeaveCombat)
+		}
 		s.removeCreatureAttackers(mapID, instanceID, guid)
 		s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
 		s.broadcastThreatClearInInstance(mapID, instanceID, motion.X, motion.Y, motion.Z, guid, motion.PhaseMask)
@@ -4811,6 +4818,21 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			}
 		}
 		return []any{out}, nil
+	}
+	// GetAttackerForHelper is Unit::getAttackerForHelper
+	// (Unit.cpp:5627-5647); see attackerForHelper in pet_combat.go.
+	methods["GetAttackerForHelper"] = func(_ context.Context, _ []any) ([]any, error) {
+		if motion == nil {
+			return []any{nil}, nil
+		}
+		s.motionMu.Lock()
+		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		s.motionMu.Unlock()
+		helper := s.attackerForHelper(mapID, instanceID, guid)
+		if helper == 0 {
+			return []any{nil}, nil
+		}
+		return []any{s.luaUnitObjectForGUID(mapID, instanceID, helper)}, nil
 	}
 	// Teleport is Unit::NearTeleportTo (Unit.cpp:13332-13346) for creatures:
 	// DisableSpline (motion.Moving cleared, the in-flight spline twin) +
@@ -8410,9 +8432,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// with the same values-update broadcast. On apply, a non-passive
 	// creature ends all combat (m_combatManager.EndAllCombat) — the
 	// ClearInCombat teardown (threat wipe + cross-list removal +
-	// broadcast). DELTA: ValidateAttackersAndOwnTarget has no Go model;
-	// attackers keep a stale InCombat until their own teardown, the
-	// accepted ClearInCombat delta. Backs the legoso sironas-detonate
+	// broadcast). ValidateAttackersAndOwnTarget runs on apply ahead of
+	// the combat end (validateAttackersForImmune), passive included.
+	// Backs the legoso sironas-detonate
 	// arm (zone_bloodmyst_isle.cpp: SetImmuneToAll(false)).
 	methods["SetImmuneToAll"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
@@ -8443,6 +8465,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 			map[int]uint32{unitFieldFlags: unitFlags})
+		if apply {
+			s.validateAttackersForImmune(mapID, instanceID, guid, true, true)
+		}
 		if endCombat {
 			s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
 			s.broadcastThreatClearInInstance(mapID, instanceID, x, y, z, guid, phase)
@@ -8454,9 +8479,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// as SetImmuneToAll above. On apply, a non-passive creature ends
 	// combat only against player-controlled others (Creature.h:127 keeps
 	// combat for REACT_PASSIVE) — the PC-scoped endImmuneCombat leg, NOT
-	// full ClearThreat, so NPC combat survives. DELTA:
-	// ValidateAttackersAndOwnTarget has no Go model, the accepted
-	// ClearInCombat delta.
+	// full ClearThreat, so NPC combat survives.
+	// ValidateAttackersAndOwnTarget runs on apply ahead of it.
 	methods["SetImmuneToPC"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("apply is required")
@@ -8480,6 +8504,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 			map[int]uint32{unitFieldFlags: unitFlags})
+		if apply {
+			s.validateAttackersForImmune(mapID, instanceID, guid, true, false)
+		}
 		if endCombat {
 			s.endImmuneCombat(mapID, instanceID, motion, true, x, y, z, phase)
 		}
@@ -8488,9 +8515,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// SetImmuneToNPC is Unit::SetImmuneToNPC (Unit.cpp:8476-8497), the
 	// mirror of SetImmuneToPC: UNIT_FLAG_IMMUNE_TO_NPC (0x200), ending
 	// combat only against non-player-controlled others (Creature.h:130
-	// keeps combat for REACT_PASSIVE). DELTA:
-	// ValidateAttackersAndOwnTarget has no Go model, the accepted
-	// ClearInCombat delta.
+	// keeps combat for REACT_PASSIVE). ValidateAttackersAndOwnTarget
+	// runs on apply ahead of it.
 	methods["SetImmuneToNPC"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("apply is required")
@@ -8514,6 +8540,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 			map[int]uint32{unitFieldFlags: unitFlags})
+		if apply {
+			s.validateAttackersForImmune(mapID, instanceID, guid, false, true)
+		}
 		if endCombat {
 			s.endImmuneCombat(mapID, instanceID, motion, false, x, y, z, phase)
 		}

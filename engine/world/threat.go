@@ -3227,6 +3227,90 @@ func (s *Server) threatVictimIsPlayerControlled(mapID, instanceID uint32, victim
 	return false
 }
 
+// validateAttackersForImmune is the immune-apply arm of
+// Unit::ValidateAttackersAndOwnTarget (Unit.cpp:5791-5807), called by
+// SetImmuneToAll/PC/NPC after the flag lands and before the combat-end
+// leg (Unit.cpp:8445/8458/8481) — including keepCombat/passive, where
+// nothing else ends the attack. An attacker for whom this unit is now
+// immune-invalid (PC immunity vs a player-controlled attacker, NPC
+// immunity vs a non-player-controlled one; IsValidAttackTarget's
+// immune legs, Object.cpp) AttackStops: victim dropped, assistance
+// latch reset, SMSG_ATTACK_STOP, visual clear, queued melee spell
+// cancelled for players. The own-victim leg drops this unit's victim
+// when that victim is immune to this unit's control class. Threat is
+// untouched here; the endCombat legs own it.
+func (s *Server) validateAttackersForImmune(mapID, instanceID uint32, guid uint64, immunePC, immuneNPC bool) {
+	if s == nil || guid == 0 {
+		return
+	}
+	invalidFor := func(attackerGUID uint64) bool {
+		pc := s.threatVictimIsPlayerControlled(mapID, instanceID, attackerGUID)
+		return (immunePC && pc) || (immuneNPC && !pc)
+	}
+	for _, attackerGUID := range s.attackersOf(mapID, instanceID, guid) {
+		if !invalidFor(attackerGUID) {
+			continue
+		}
+		if sess := s.findSessionByGUID(attackerGUID); sess != nil && sess.player != nil {
+			if sess.attackTarget != guid {
+				continue
+			}
+			sess.attackTarget = 0
+			sess.meleeAttackSuppressed = false
+			sess.cancelNextSwingSpell()
+			_ = sess.sendAttackStop(guid, false)
+			continue
+		}
+		m := s.findCreatureMotion(mapID, instanceID, attackerGUID)
+		if m == nil {
+			continue
+		}
+		s.motionMu.Lock()
+		if m.TargetGUID != guid {
+			s.motionMu.Unlock()
+			continue
+		}
+		m.TargetGUID = 0
+		m.MeleeAttackSuppressed = false
+		m.AlreadyCallAssistance = false
+		s.motionMu.Unlock()
+		s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(attackerGUID, guid, false), mapID, instanceID, attackerGUID)
+		s.clearCreatureVisualTarget(m)
+	}
+	// Own victim leg.
+	m := s.findCreatureMotion(mapID, instanceID, guid)
+	if m == nil {
+		return
+	}
+	s.motionMu.Lock()
+	victim := m.TargetGUID
+	s.motionMu.Unlock()
+	if victim == 0 {
+		return
+	}
+	victimImmunePC, victimImmuneNPC := false, false
+	if vm := s.findCreatureMotion(mapID, instanceID, victim); vm != nil {
+		s.motionMu.Lock()
+		victimImmunePC = vm.UnitFlags&0x100 != 0
+		victimImmuneNPC = vm.UnitFlags&0x200 != 0
+		s.motionMu.Unlock()
+	}
+	selfPC := s.threatVictimIsPlayerControlled(mapID, instanceID, guid)
+	if (victimImmunePC && selfPC) || (victimImmuneNPC && !selfPC) {
+		s.motionMu.Lock()
+		if m.TargetGUID == victim {
+			m.TargetGUID = 0
+			m.MeleeAttackSuppressed = false
+			m.AlreadyCallAssistance = false
+			s.motionMu.Unlock()
+			s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(guid, victim, false), mapID, instanceID, guid)
+			s.clearCreatureVisualTarget(m)
+			return
+		}
+		s.motionMu.Unlock()
+	}
+}
+
 // endImmuneCombat ends the creature's combat refs against player-controlled
 // (wantPC) or non-player-controlled (!wantPC) others — the
 // Unit::SetImmuneToPC / SetImmuneToNPC combat-end leg (Unit.cpp:8453-8497):
@@ -3236,9 +3320,8 @@ func (s *Server) threatVictimIsPlayerControlled(mapID, instanceID uint32, victim
 // the creature also drops as victim from matching owners' tables (the
 // CombatReference twin: ending the ref ends combat for both sides).
 // InCombat clears only once the own table is empty — surviving refs keep
-// the creature in combat. ValidateAttackersAndOwnTarget has no Go model;
-// attackers keep a stale InCombat until their own teardown, the accepted
-// ClearInCombat delta.
+// the creature in combat. The ValidateAttackersAndOwnTarget arm runs
+// ahead of this leg in the bridges (validateAttackersForImmune).
 func (s *Server) endImmuneCombat(mapID, instanceID uint32, motion *creatureMotion, wantPC bool, x, y, z float32, phase uint32) {
 	if s == nil || motion == nil || motion.ThreatMgr == nil {
 		return
@@ -3403,6 +3486,7 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 			continue
 		}
 		m.TargetGUID = 0
+		m.MeleeAttackSuppressed = false
 		m.AlreadyCallAssistance = false
 		s.motionMu.Unlock()
 		stopPkt := buildAttackStop(attackerGUID, guid, nowDead)
@@ -3426,6 +3510,9 @@ func (s *Server) removeCreatureAttackers(mapID, instanceID uint32, guid uint64) 
 		}
 		_ = sess.sendAttackStop(guid, nowDead)
 		sess.attackTarget = 0
+		sess.meleeAttackSuppressed = false
+		// AttackStop interrupts CURRENT_MELEE_SPELL (Unit.cpp:5778).
+		sess.cancelNextSwingSpell()
 	}
 }
 

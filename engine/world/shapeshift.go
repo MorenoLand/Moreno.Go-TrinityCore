@@ -47,11 +47,17 @@ func playerPowerType(state *playerState) uint8 {
 	if state.PowerTypeOverrideSet {
 		return state.PowerTypeOverride
 	}
+	// Unit::UpdateDisplayPower (Unit.cpp:5571-5612): cat/ghoul energy,
+	// bear/direbear rage, travel/ghostwolf mana regardless of class;
+	// every other form (stances included) falls to the class display
+	// power, so a non-warrior stance keeps its class power.
 	switch state.ShapeshiftForm {
 	case 1, 7:
 		return 3
-	case 5, 8, 17, 18, 19:
+	case 5, 8:
 		return 1
+	case 3, 16:
+		return 0
 	default:
 		return classPowerType(state.Class)
 	}

@@ -62738,6 +62738,9 @@ func (s *session) handleEffectSanctuary(ctx context.Context, hitTargets []uint64
 				// in-combat flag clear and the AtExitCombat LEAVE_COMBAT
 				// strip ride inside stopPlayerCombat now.
 				targetSess.stopPlayerCombat(ctx)
+				// CombatStop's player leg: SMSG_CANCEL_COMBAT
+				// unconditionally (Unit.cpp:5816-5817).
+				targetSess.sendAttackSwingCancelAttack()
 				s.server.evadeCreaturesTargeting(ctx, targetSess.player.Map, targetSess.player.InstanceID, targetGUID)
 				continue
 			}

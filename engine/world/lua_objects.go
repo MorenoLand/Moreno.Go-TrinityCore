@@ -1854,13 +1854,42 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			return []any{false}, nil
 		}
 		motion.TargetGUID = 0
+		motion.MeleeAttackSuppressed = false
 		motion.AlreadyCallAssistance = false
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 		s.server.motionMu.Unlock()
 		stopPkt := buildAttackStop(guid, victim, false)
 		s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, mapID, instanceID, x, y, z, phase)
+		s.server.clearCreatureVisualTarget(motion)
 		return []any{true}, nil
+	}
+	// GetAttackers/GetAttackerForHelper session-creature twins of the
+	// handler/player arms (Unit::getAttackers / getAttackerForHelper,
+	// Unit.cpp:5627-5647).
+	methods["GetAttackers"] = func(_ context.Context, _ []any) ([]any, error) {
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil || s.server == nil {
+			return []any{[]any{}}, nil
+		}
+		out := make([]any, 0)
+		for _, attackerGUID := range s.server.attackersOf(motion.Map, motion.InstanceID, motion.GUID) {
+			if obj := s.server.luaUnitObjectForGUID(motion.Map, motion.InstanceID, attackerGUID); obj != nil {
+				out = append(out, obj)
+			}
+		}
+		return []any{out}, nil
+	}
+	methods["GetAttackerForHelper"] = func(_ context.Context, _ []any) ([]any, error) {
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil || s.server == nil {
+			return []any{nil}, nil
+		}
+		guid := s.server.attackerForHelper(motion.Map, motion.InstanceID, motion.GUID)
+		if guid == 0 {
+			return []any{nil}, nil
+		}
+		return []any{s.server.luaUnitObjectForGUID(motion.Map, motion.InstanceID, guid)}, nil
 	}
 	// SetDisplayId is the session-creature twin of the handler binding
 	// (UnitMethods.h:1742, Creature.cpp:3216): the motion display slot

@@ -1112,12 +1112,20 @@ func (s *session) handleCmdCombatStop(ctx context.Context, args []string) bool {
 	}
 	victim := target.attackTarget
 	target.attackTarget = 0
-	_ = target.sendAttackStop(victim, false)
+	target.meleeAttackSuppressed = false
+	target.cancelNextSwingSpell()
+	if victim != 0 {
+		_ = target.sendAttackStop(victim, false)
+	}
+	// CombatStop's player leg sends SMSG_CANCEL_COMBAT unconditionally
+	// (Unit.cpp:5816-5817), even with no swing in flight.
+	target.sendAttackSwingCancelAttack()
 	// Unit::CombatStop (Unit.cpp:5809-5826) ends PvE/PvP combat, not just
 	// the attack swing: clear the in-combat flag as well, and stop every
 	// attacker of the target (RemoveAllAttackers, Unit.cpp:5814).
 	if s.server != nil && target.player != nil {
 		s.server.removeCreatureAttackers(target.player.Map, target.player.InstanceID, guid)
+		s.server.removeThreatVictimFromAllLists(target.player.Map, target.player.InstanceID, guid)
 	}
 	markPlayerOutOfCombat(ctx, target)
 	return true

@@ -99,7 +99,7 @@ func (ref luaUnitRef) snapshot() luaUnitSnapshot {
 		snap.resistances = player.Resistances
 		snap.alive = player.Health > 0 && !ref.sess.isDeadOrGhost()
 		snap.inFlight = ref.sess.inFlight
-		snap.isGM = ref.sess.security > 0
+		snap.isGM = sessionIsGameMasterOn(ref.sess)
 		snap.mounted = ref.sess.isPlayerMounted()
 		snap.targetGUID = ref.sess.attackTarget
 		snap.inCombat = ref.sess.attackTarget != 0 || player.UnitFlags&unitFlagInCombat != 0
@@ -165,14 +165,13 @@ func creatureAttackControlledByPlayer(m *creatureMotion) bool {
 	return m.OwnerGUID != 0 && m.OwnerGUID>>48 == 0
 }
 
-// UNIT_STATE_MELEE_ATTACKING as merely having a target (conditions.go),
-// with no melee/ranged distinction, so a same-victim call changes
-// nothing and returns false; C++ would return true on a melee-state
-// toggle (ranged target re-attacked with meleeAttack, or vice versa).
-// A new victim with meleeAttack=false engages (threat, assistance,
-// emote clear, pet notify) but sends no SMSG_ATTACK_START, matching
-// C++; a target switch sends no SMSG_ATTACK_STOP either (C++ only
-// interrupts the melee spell), matching startAttackOn.
+// UNIT_STATE_MELEE_ATTACKING rides the inverted meleeAttackSuppressed
+// / MeleeAttackSuppressed latches: Attack(victim,false) engages with
+// no melee swings and no SMSG_ATTACK_START, and a same-victim call
+// toggles the state with the start/stop packet and a true return
+// (Unit.cpp:5686-5704). A target switch sends no SMSG_ATTACK_STOP
+// either (C++ only interrupts the melee spell), matching
+// startAttackOn.
 func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, meleeAttack bool) bool {
 	srv := attacker.srv
 	if srv == nil || attacker.guid == 0 || victimGUID == 0 || victimGUID == attacker.guid {
@@ -211,7 +210,46 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 		srv.removeCreatureAurasByType(creatureAuraKeyForMotion(attacker.motion), spellAuraModUnattackable)
 	}
 	if attackerSnap.targetGUID == victimGUID {
-		return false
+		// Same-victim melee-state toggle (Unit.cpp:5688-5703).
+		if attacker.isPlayer {
+			sess := attacker.sess
+			if sess == nil || sess.player == nil {
+				return false
+			}
+			if meleeAttack && sess.meleeAttackSuppressed {
+				sess.meleeAttackSuppressed = false
+				pkt := buildAttackStart(attacker.guid, victimGUID)
+				_ = sess.write(uint16(protocol.OpcodeSMSG_ATTACK_START), pkt, true)
+				srv.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACK_START), pkt, sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, sess)
+				return true
+			}
+			if !meleeAttack && !sess.meleeAttackSuppressed {
+				sess.meleeAttackSuppressed = true
+				pkt := buildAttackStop(attacker.guid, victimGUID, false)
+				_ = sess.write(uint16(protocol.OpcodeSMSG_ATTACK_STOP), pkt, true)
+				srv.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACK_STOP), pkt, sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, sess)
+				return true
+			}
+			return false
+		}
+		motion := attacker.motion
+		if motion == nil {
+			return false
+		}
+		srv.motionMu.Lock()
+		if meleeAttack == !motion.MeleeAttackSuppressed {
+			srv.motionMu.Unlock()
+			return false
+		}
+		motion.MeleeAttackSuppressed = !meleeAttack
+		mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
+		srv.motionMu.Unlock()
+		if meleeAttack {
+			srv.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), buildAttackStart(attacker.guid, victimGUID), mapID, instanceID, x, y, z, phase)
+		} else {
+			srv.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(attacker.guid, victimGUID, false), mapID, instanceID, x, y, z, phase)
+		}
+		return true
 	}
 	if attacker.isPlayer {
 		sess := attacker.sess
@@ -226,6 +264,7 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 			sess.cancelNextSwingSpell()
 		}
 		sess.attackTarget = victimGUID
+		sess.meleeAttackSuppressed = !meleeAttack
 		sess.lastCombatTime = time.Now()
 		if sess.player.UnitFlags&unitFlagInCombat == 0 {
 			markPlayerInCombat(ctx, sess, victimGUID)
@@ -246,6 +285,10 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 	srv.motionMu.Lock()
 	wasInCombat := motion.InCombat
 	wild := motion.OwnerGUID == 0 && motion.CharmerGUID == 0
+	// Engage tail gate is !IsControlledByPlayer && !IsNPCBotOrPet
+	// (Unit.cpp:5729-5741), wider than wild: creature-owned/charmed
+	// summons also get AIReaction, CallAssistance and the emote clear.
+	engageTail := !creatureAttackControlledByPlayer(motion)
 	// Unit::Attack (Unit.cpp:5734) engages via EngageWithTarget
 	// (Unit.cpp:8429-8438) unless the attacker is controlled by a
 	// player; EngageWithTarget itself branches on CanHaveThreatList,
@@ -262,18 +305,23 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 		// aggro-driven, this one is script-driven).
 		srv.creatureAddThreat(motion, victimGUID, 0.0, true, srv.findSessionByGUID(victimGUID), srv.findCreatureMotionLocked(motion.Map, motion.InstanceID, victimGUID))
 	}
-	if wild {
+	if wild && !wasInCombat {
 		// Unit::Attack (Unit.cpp:5734) engages wild creatures via
 		// EngageWithTarget -> AddThreat, so a fresh Attack dismounts and
 		// re-homes (Creature::AtEngage, Creature.cpp:3435-3436, 3446-3447).
-		if !wasInCombat {
-			atEngageDismount(motion)
-			atEngageSetHomePosition(motion)
-		}
+		atEngageDismount(motion)
+		atEngageSetHomePosition(motion)
+	}
+	emoteCleared := false
+	if engageTail && motion.EmoteState != 0 {
 		motion.EmoteState = 0
+		motion.EmoteStateKnown = true
+		emoteCleared = true
 	}
 	motion.TargetGUID = victimGUID
+	motion.MeleeAttackSuppressed = !meleeAttack
 	motion.ScriptTargetGUID = victimGUID
+	motion.ScriptTargetKnown = true
 	motion.InCombat = true
 	mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
 	srv.motionMu.Unlock()
@@ -282,10 +330,14 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 	// SetTarget bridge broadcasts unitFieldTarget the same way).
 	srv.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, attacker.guid,
 		map[int]uint32{unitFieldTarget: uint32(victimGUID), unitFieldTarget + 1: uint32(victimGUID >> 32)})
-	if wild {
-		if !wasInCombat {
-			srv.broadcastAIReactionInInstance(mapID, instanceID, attacker.guid, 2)
-		}
+	if emoteCleared {
+		srv.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, attacker.guid,
+			map[int]uint32{unitNPCEmoteState: 0})
+	}
+	if engageTail {
+		// SendAIReaction is unconditional on a new-victim Attack
+		// (Unit.cpp:5736), including mid-combat target switches.
+		srv.broadcastAIReactionInInstance(mapID, instanceID, attacker.guid, 2)
 		// CallAssistance only models player enemies (its enemyOK arm);
 		// a creature victim leaves assistance a no-op, documented.
 		srv.callCreatureAssistance(ctx, motion)
