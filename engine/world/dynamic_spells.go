@@ -433,8 +433,13 @@ func (s *Server) findDynamicSpellObject(guid uint64) *dynamicSpellObjectState {
 	return s.dynamicSpellObjects[guid]
 }
 
+// spawnDynamicSpellObject registers the object in the server registry —
+// the _RegisterDynObject analog (Unit.cpp:5153, push_back with duplicates
+// allowed; unique GUIDs give the same coexistence). A zero duration is a
+// permanent (-1) persistent-area aura: C++ registers it and it never
+// expires (DynamicObject.cpp:145-153), so no despawn timer arms.
 func (s *Server) spawnDynamicSpellObject(object *dynamicSpellObjectState, duration time.Duration) {
-	if s == nil || object == nil || duration <= 0 {
+	if s == nil || object == nil || duration < 0 {
 		return
 	}
 	// DynamicObject::CreateDynamicObject (DynamicObject.cpp:105-112):
@@ -466,8 +471,10 @@ func (s *Server) spawnDynamicSpellObject(object *dynamicSpellObjectState, durati
 		s.dynamicSpellObjects = make(map[uint64]*dynamicSpellObjectState)
 	}
 	s.dynamicSpellObjects[object.GUID] = object
-	object.ExpiresAt = time.Now().Add(duration)
-	object.DespawnTimer = time.AfterFunc(duration, func() { s.despawnDynamicSpellObject(object.GUID) })
+	if duration > 0 {
+		object.ExpiresAt = time.Now().Add(duration)
+		object.DespawnTimer = time.AfterFunc(duration, func() { s.despawnDynamicSpellObject(object.GUID) })
+	}
 	s.objectsMu.Unlock()
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object))
@@ -613,6 +620,13 @@ func (s *Server) updateDynamicSpellAuras(ctx context.Context, now time.Time) {
 	}
 	s.objectsMu.Unlock()
 	for _, object := range objects {
+		// Registry recheck: a concurrent despawn (expiry timer, cancel
+		// sweep) between snapshot and processing unregisters the object
+		// and strips its holder auras; re-applying here would strand
+		// them with no later pass to strip (C++ is single-threaded).
+		if s.findDynamicSpellObject(object.GUID) != object {
+			continue
+		}
 		// DynamicObject transport following (DynamicObject.cpp:114-126
 		// + Transport::UpdatePassengerPositions): the patch rides the
 		// transport — re-derive the world position from the stored
@@ -1345,17 +1359,22 @@ func (s *Server) delayChannelDynamicObject(casterGUID uint64, spellID uint32, de
 		return
 	}
 	s.objectsMu.Lock()
+	// GetDynObject returns the first-registered match with no type filter
+	// (Unit.cpp:5163-5174) — farsight included, Delay works on its
+	// _duration. Registration order is GUID order (monotonic low counter).
 	var target *dynamicSpellObjectState
 	for _, object := range s.dynamicSpellObjects {
-		if object == nil || object.IsFarsightFocus || object.ObjectType == dynamicObjectTypeFarsightFocus {
+		if object == nil {
 			continue
 		}
-		if object.CasterGUID == casterGUID && object.SpellID == uint64(spellID) {
+		if object.CasterGUID == casterGUID && object.SpellID == uint64(spellID) &&
+			(target == nil || object.GUID < target.GUID) {
 			target = object
-			break
 		}
 	}
-	if target == nil {
+	if target == nil || target.ExpiresAt.IsZero() {
+		// Permanent object: Delay drives the C++ duration further
+		// negative without expiring it.
 		s.objectsMu.Unlock()
 		return
 	}

@@ -10762,17 +10762,23 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 		return
 	}
 	durationMs, durationFound, err := s.Data.SpellDuration(spell.DurationIndex, casterLevel(m))
+	if err != nil || !durationFound || durationMs == 0 || durationMs < -1 {
+		return
+	}
 	// Aura::CalcMaxDuration (SpellAuras.cpp:871-886) folds
 	// SPELLMOD_DURATION into the DBC duration via GetSpellModOwner
 	// (Object.cpp:2246-2268) — the pet/totem owner's session, nil for
-	// wild casters, mirroring the player path's fold. A non-positive
-	// result expires the aura immediately in C++; the spawn below
-	// skips non-positive durations, the same no-patch outcome.
-	if modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); modOwner != nil {
-		durationMs = modOwner.applySpellMod(spell, spellModDuration, durationMs)
-	}
-	if err != nil || !durationFound || durationMs <= 0 {
-		return
+	// wild casters, mirroring the player path's fold; the permanent -1
+	// arm skips the mod and registers a never-expiring object. A
+	// non-positive mod result expires the aura immediately in C++; the
+	// spawn below skips it, the same no-patch outcome.
+	if durationMs > 0 {
+		if modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); modOwner != nil {
+			durationMs = modOwner.applySpellMod(spell, spellModDuration, durationMs)
+		}
+		if durationMs <= 0 {
+			return
+		}
 	}
 	radius, radiusFound, err := s.Data.SpellRadius(persistent.RadiusIndex, casterLevel(m))
 	if err != nil || !radiusFound || radius <= 0 {
@@ -10798,8 +10804,14 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 	if schoolMask == 0 {
 		schoolMask = 1
 	}
-	object := &dynamicSpellObjectState{GUID: dynamicSpellGUID(s.nextDynamicSpellLowGUID()), CasterGUID: m.GUID, SpellID: uint64(spell.ID), Map: m.Map, InstanceID: m.InstanceID, X: cx, Y: cy, Z: cz, Orientation: m.Orientation, Radius: radius, CastTime: uint32(now.UnixMilli()), SpellData: spell, AuraEffect: primary.Effect, AuraEffectIndex: primary.Index, AuraDurationMs: uint32(durationMs), AuraPeriodMs: primary.PeriodMs, AuraAmount: primary.Amount, AuraSchoolMask: schoolMask, AuraEffects: effects, NextAuraTick: primary.NextTick, NextTargetMapPass: now, NextUpkeepTick: now.Add(auraUpkeepIntervalMs * time.Millisecond)}
-	s.spawnDynamicSpellObject(object, time.Duration(durationMs)*time.Millisecond)
+	auraDurationMs := uint32(0) // permanent: DurationMs 0 is the aura model's infinite arm
+	spawnDuration := time.Duration(0)
+	if durationMs > 0 {
+		auraDurationMs = uint32(durationMs)
+		spawnDuration = time.Duration(durationMs) * time.Millisecond
+	}
+	object := &dynamicSpellObjectState{GUID: dynamicSpellGUID(s.nextDynamicSpellLowGUID()), CasterGUID: m.GUID, SpellID: uint64(spell.ID), Map: m.Map, InstanceID: m.InstanceID, X: cx, Y: cy, Z: cz, Orientation: m.Orientation, Radius: radius, CastTime: uint32(now.UnixMilli()), SpellData: spell, AuraEffect: primary.Effect, AuraEffectIndex: primary.Index, AuraDurationMs: auraDurationMs, AuraPeriodMs: primary.PeriodMs, AuraAmount: primary.Amount, AuraSchoolMask: schoolMask, AuraEffects: effects, NextAuraTick: primary.NextTick, NextTargetMapPass: now, NextUpkeepTick: now.Add(auraUpkeepIntervalMs * time.Millisecond)}
+	s.spawnDynamicSpellObject(object, spawnDuration)
 	// DynObjAura::FillTargetMap (SpellAuras.cpp:2763-2785) selects per
 	// effect, so the cast-time fill keeps one candidate set per check
 	// class and lets dynobjTargetMasks split them — the old single

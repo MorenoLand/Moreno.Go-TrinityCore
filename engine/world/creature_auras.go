@@ -1323,8 +1323,10 @@ func (s *Server) petFullArmor(key creatureAuraKey, motion *creatureMotion) float
 // AuraEffect::HandleAuraModResistance (SpellAuraEffects.cpp:3255-3271):
 // pets (only) gain flat UNIT_MOD_RESISTANCE TOTAL_VALUE per school from
 // effects whose misc bit covers that school (1<<x). Negative school totals
-// clamp at 0, matching the armor fold's convention. Non-pet creatures get
-// nothing (C++ gates on IsPet()).
+// stand (C++ TOTAL_VALUE goes negative under resistance debuffs; only the
+// final field clamps) — the caller folds signed. This helper serves the
+// pet path only; non-pet creatures fold 22 in petFoldedResistances' own
+// leg, since the C++ handler itself is ungated.
 func (s *Server) petResistanceBonus(key creatureAuraKey, isPet bool) [schoolCount]int32 {
 	var bonus [schoolCount]int32
 	if s == nil || key.GUID == 0 || !isPet || s.Data == nil {
@@ -1356,11 +1358,6 @@ func (s *Server) petResistanceBonus(key creatureAuraKey, isPet bool) [schoolCoun
 		}
 	}
 	s.auraMu.Unlock()
-	for x := 0; x < schoolCount; x++ {
-		if bonus[x] < 0 {
-			bonus[x] = 0
-		}
-	}
 	return bonus
 }
 
@@ -1430,8 +1427,13 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 		}
 		s.auraMu.Unlock()
 		// School 0 (armor) keeps the old 22-only fold — the armor composition
-		// lives in liveCreatureArmor/petFullArmor, not here.
-		out[0] += uint32(bonus[0])
+		// lives in liveCreatureArmor/petFullArmor, not here. Signed: a
+		// negative bonus lowers the field, clamped at 0 like the schools.
+		if v := int64(out[0]) + int64(bonus[0]); v > 0 {
+			out[0] = uint32(v)
+		} else {
+			out[0] = 0
+		}
 		// Guardian::UpdateResistances (StatSystem.cpp:1301-1314): hunter and
 		// warlock pets add 40% of the owner's live resistance on top of the
 		// folded value; school <= NORMAL routes to UpdateArmor in C++.

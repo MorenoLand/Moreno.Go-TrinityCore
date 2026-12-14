@@ -1801,13 +1801,13 @@ func spellAffectedBySpellFamilyMask(auraFamilyName uint32, auraFamilyFlags [3]ui
 	return true
 }
 
-// maxPositiveAuraModifierByAffectMask mirrors the Unit::GetMaxPositiveAuraModifier
+// maxPositiveAuraModifierByAffectMaskAndSchool mirrors the Unit::GetMaxPositiveAuraModifier
 // predicate arm of Unit::CalcAbsorbResist (Unit.cpp:1840-1848): the largest
 // positive amount of the given aura type whose effect MiscValue overlaps
 // schoolMask and whose aura spell affects the given spell (the
 // AuraEffect::IsAffectedOnSpell gate, SpellAuraEffects.cpp:848 — false for a
 // nil spell, so melee never collects it). 0 when nothing matches.
-func (s *session) maxPositiveAuraModifierByAffectMask(auraType uint32, spell wotlk.Spell, schoolMask uint32) int32 {
+func (s *session) maxPositiveAuraModifierByAffectMaskAndSchool(auraType uint32, spell wotlk.Spell, schoolMask uint32) int32 {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return 0
 	}
@@ -1831,7 +1831,7 @@ func (s *session) maxPositiveAuraModifierByAffectMask(auraType uint32, spell wot
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.BaseAmounts[index] == 0 {
+			if amount == 0 && aura.AuraType == auraType && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
 			}
 			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
@@ -2020,23 +2020,28 @@ func (s *session) ignoreTargetResistArmorSwing(armor float64) float64 {
 	return armor
 }
 
-// totalAuraModifierByAffectMask mirrors Unit::GetTotalAuraModifierByAffectMask
-// (Unit.cpp:5017): the same-effect-gated sum of aura amounts of the given
-// type, only from aura effects whose spell affects the given spell via the
-// spell-family affect mask.
-func (s *session) totalAuraModifierByAffectMask(auraType uint32, spell wotlk.Spell) int32 {
-	if s == nil || s.server == nil || s.server.Data == nil {
-		return 0
+// auraModifierCandidatesByAffectMask collects per-effect amounts of the
+// given aura type whose granting spell affects spell (the
+// AuraEffect::IsAffectedOnSpell predicate, SpellAuraEffects.cpp:848 — a
+// zero-value spell is the nil leg and matches nothing). filterCaster
+// additionally requires the aura's caster to be casterGUID (the
+// MOD_DAMAGE_FROM_CASTER / MOD_HEALING_RECEIVED generic-predicate arms).
+// Stored-amount fallback follows the canonical player fold
+// (movement_speed.go): AuraType-gated, once per aura, then BasePoints.
+func (s *session) auraModifierCandidatesByAffectMask(auraType uint32, spell wotlk.Spell, casterGUID uint64, filterCaster bool) []auraModifierCandidate {
+	if s == nil || s.server == nil || s.server.Data == nil || spell.ID == 0 {
+		return nil
 	}
 	cands := make([]auraModifierCandidate, 0)
 	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped {
+		if aura == nil || aura.Stopped || (filterCaster && aura.CasterGUID != casterGUID) {
 			continue
 		}
 		auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
 		if err != nil || !found {
 			continue
 		}
+		usedStoredAmount := false
 		for index, effect := range auraSpell.Effects {
 			if effect.Aura != auraType || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
@@ -2045,8 +2050,9 @@ func (s *session) totalAuraModifierByAffectMask(auraType uint32, spell wotlk.Spe
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.BaseAmounts[index] == 0 {
+			if amount == 0 && aura.AuraType == auraType && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
+				usedStoredAmount = true
 			}
 			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
@@ -2054,11 +2060,63 @@ func (s *session) totalAuraModifierByAffectMask(auraType uint32, spell wotlk.Spe
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 		}
 	}
+	return cands
+}
+
+// totalAuraModifierByAffectMask mirrors Unit::GetTotalAuraModifierByAffectMask
+// (Unit.cpp:5017): the same-effect-gated sum of aura amounts of the given
+// type, only from aura effects whose spell affects the given spell via the
+// spell-family affect mask.
+func (s *session) totalAuraModifierByAffectMask(auraType uint32, spell wotlk.Spell) int32 {
 	var total int32
-	for _, amount := range s.gatedAuraModifierAmounts(auraType, cands) {
+	for _, amount := range s.gatedAuraModifierAmounts(auraType, s.auraModifierCandidatesByAffectMask(auraType, spell, 0, false)) {
 		total += amount
 	}
 	return total
+}
+
+// totalAuraMultiplierByAffectMask mirrors
+// Unit::GetTotalAuraMultiplierByAffectMask (Unit.cpp:5027): the
+// same-effect-gated product of (1 + amount/100) over effects of the given
+// type whose spell affects the given spell. C++ has no caller for the
+// wrapper; the live generic-predicate arms (271/283) fold through the
+// caster-filtered collector instead.
+func (s *session) totalAuraMultiplierByAffectMask(auraType uint32, spell wotlk.Spell) float32 {
+	multiplier := float32(1)
+	for _, amount := range s.gatedAuraModifierAmounts(auraType, s.auraModifierCandidatesByAffectMask(auraType, spell, 0, false)) {
+		multiplier *= 1 + float32(amount)/100
+	}
+	return multiplier
+}
+
+// maxPositiveAuraModifierByAffectMask mirrors
+// Unit::GetMaxPositiveAuraModifierByAffectMask (Unit.cpp:5037): the largest
+// positive amount of the given type whose spell affects the given spell,
+// 0 when none. Raw amounts — the C++ max fold has no stack-rule arm. The
+// school-masked CalcAbsorbResist composite is
+// maxPositiveAuraModifierByAffectMaskAndSchool above.
+func (s *session) maxPositiveAuraModifierByAffectMask(auraType uint32, spell wotlk.Spell) int32 {
+	maxValue := int32(0)
+	for _, c := range s.auraModifierCandidatesByAffectMask(auraType, spell, 0, false) {
+		if c.amount > maxValue {
+			maxValue = c.amount
+		}
+	}
+	return maxValue
+}
+
+// maxNegativeAuraModifierByAffectMask mirrors
+// Unit::GetMaxNegativeAuraModifierByAffectMask (Unit.cpp:5047): the
+// most-negative amount of the given type whose spell affects the given
+// spell, 0 when none. Raw amounts, no stack-rule arm.
+func (s *session) maxNegativeAuraModifierByAffectMask(auraType uint32, spell wotlk.Spell) int32 {
+	minValue := int32(0)
+	for _, c := range s.auraModifierCandidatesByAffectMask(auraType, spell, 0, false) {
+		if c.amount < minValue {
+			minValue = c.amount
+		}
+	}
+	return minValue
 }
 
 // calculateSpellPowerCost bridges SpellInfo::CalcPowerCost
@@ -23010,17 +23068,23 @@ func (s *session) spawnPersistentAreaAura(ctx context.Context, spell wotlk.Spell
 		return
 	}
 	durationMs, durationFound, err := s.server.Data.SpellDuration(spell.DurationIndex, uint32(s.player.Level))
-	if err != nil || !durationFound || durationMs <= 0 {
+	if err != nil || !durationFound || durationMs == 0 || durationMs < -1 {
 		return
 	}
 	// Aura::CalcMaxDuration (SpellAuras.cpp:871-886): the DynObjAura created
 	// by EffectPersistentAreaAura folds SPELLMOD_DURATION into the DBC
-	// duration. The haste fold (ModSpellDurationTime, Spell.cpp:2888-2895)
-	// applies only to hitInfo unit auras, never to the dynobj aura, so only
-	// the spellmod arm lands here. A non-positive result expires the aura
-	// immediately in C++; spawnDynamicSpellObject skips non-positive
-	// durations, which is the same no-patch outcome.
-	durationMs = s.applySpellMod(spell, spellModDuration, durationMs)
+	// duration, except the permanent -1 arm, which skips the mod and
+	// registers a never-expiring object. The haste fold
+	// (ModSpellDurationTime, Spell.cpp:2888-2895) applies only to hitInfo
+	// unit auras, never to the dynobj aura, so only the spellmod arm lands
+	// here. A non-positive mod result expires the aura immediately in C++;
+	// the spawn below skips it, the same no-patch outcome.
+	if durationMs > 0 {
+		durationMs = s.applySpellMod(spell, spellModDuration, durationMs)
+		if durationMs <= 0 {
+			return
+		}
+	}
 	radius, radiusFound, err := s.server.Data.SpellRadius(persistent.RadiusIndex, uint32(s.player.Level))
 	if err != nil || !radiusFound || radius <= 0 {
 		return
@@ -23056,8 +23120,14 @@ func (s *session) spawnPersistentAreaAura(ctx context.Context, spell wotlk.Spell
 	if schoolMask == 0 {
 		schoolMask = 1
 	}
-	object := &dynamicSpellObjectState{GUID: dynamicSpellGUID(lowGUID), CasterGUID: s.playerGUID, SpellID: uint64(spell.ID), Map: s.player.Map, InstanceID: s.player.InstanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, Radius: radius, CastTime: uint32(time.Now().UnixMilli()), SpellData: spell, AuraEffect: primary.Effect, AuraEffectIndex: primary.Index, AuraDurationMs: uint32(durationMs), AuraPeriodMs: primary.PeriodMs, AuraAmount: primary.Amount, AuraSchoolMask: schoolMask, AuraEffects: effects, NextAuraTick: primary.NextTick, NextTargetMapPass: time.Now(), NextUpkeepTick: time.Now().Add(auraUpkeepIntervalMs * time.Millisecond)}
-	s.server.spawnDynamicSpellObject(object, time.Duration(durationMs)*time.Millisecond)
+	auraDurationMs := uint32(0) // permanent: DurationMs 0 is the aura model's infinite arm
+	spawnDuration := time.Duration(0)
+	if durationMs > 0 {
+		auraDurationMs = uint32(durationMs)
+		spawnDuration = time.Duration(durationMs) * time.Millisecond
+	}
+	object := &dynamicSpellObjectState{GUID: dynamicSpellGUID(lowGUID), CasterGUID: s.playerGUID, SpellID: uint64(spell.ID), Map: s.player.Map, InstanceID: s.player.InstanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, Radius: radius, CastTime: uint32(time.Now().UnixMilli()), SpellData: spell, AuraEffect: primary.Effect, AuraEffectIndex: primary.Index, AuraDurationMs: auraDurationMs, AuraPeriodMs: primary.PeriodMs, AuraAmount: primary.Amount, AuraSchoolMask: schoolMask, AuraEffects: effects, NextAuraTick: primary.NextTick, NextTargetMapPass: time.Now(), NextUpkeepTick: time.Now().Add(auraUpkeepIntervalMs * time.Millisecond)}
+	s.server.spawnDynamicSpellObject(object, spawnDuration)
 }
 
 // spellBonusMultiplier mirrors the coefficient selection in TrinityCore
@@ -24797,36 +24867,15 @@ func applyModSpellDuration(durationMs uint32, spell wotlk.Spell, positive bool, 
 // arm of TrinityCore Unit::SpellDamageBonusTaken (Unit.cpp:7094): the
 // victim's auras of that type multiply damage only when the aura's caster
 // matches this caster and the aura spell affects the damage spell
-// (AuraEffect::IsAffectedOnSpell).
+// (AuraEffect::IsAffectedOnSpell). The fold is the gated generic
+// GetTotalAuraMultiplier predicate form (Unit.cpp:4858).
 func damageFromCasterMultiplier(victim, caster *session, spell wotlk.Spell) float32 {
-	if victim == nil || caster == nil || victim.server == nil || victim.server.Data == nil {
+	if victim == nil || caster == nil {
 		return 1
 	}
 	multiplier := float32(1)
-	for _, aura := range victim.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 || aura.CasterGUID != caster.playerGUID {
-			continue
-		}
-		auraSpell, found, err := victim.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range auraSpell.Effects {
-			if index >= len(aura.Amounts) || effect.Aura != spellAuraModDamageFromCaster || aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if !spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, spell) {
-				continue
-			}
-			amount := aura.Amounts[index]
-			if amount == 0 && aura.BaseAmounts[index] == 0 {
-				amount = int32(aura.Amount)
-			}
-			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
-				amount = effect.BasePoints
-			}
-			multiplier *= 1 + float32(amount)/100
-		}
+	for _, amount := range victim.gatedAuraModifierAmounts(spellAuraModDamageFromCaster, victim.auraModifierCandidatesByAffectMask(spellAuraModDamageFromCaster, spell, caster.playerGUID, true)) {
+		multiplier *= 1 + float32(amount)/100
 	}
 	return multiplier
 }
@@ -25421,16 +25470,14 @@ func creatureAuraModifiersByMiscMask(s *Server, key creatureAuraKey, auraType, m
 	return gatedCreatureAuraModifierAmounts(s, auraType, cands)
 }
 
-// creatureTotalAuraModifierByAffectMask is the creature-side twin of the
-// session totalAuraModifierByAffectMask: the same-effect-gated sum of aura
-// amounts of the given type, only from aura effects whose spell affects the
-// given spell via the spell-family affect mask
-// (Unit::GetTotalAuraModifierByAffectMask, Unit.cpp:5017). It feeds the
-// MaxAffectedTargets cap on creature-cast area spells (Spell.cpp:1210/1296),
-// like the player twin.
-func creatureTotalAuraModifierByAffectMask(s *Server, key creatureAuraKey, auraType uint32, spell wotlk.Spell) int32 {
-	if s == nil || s.Data == nil || key.GUID == 0 {
-		return 0
+// creatureAuraModifierCandidatesByAffectMask is the creature-side twin of
+// session.auraModifierCandidatesByAffectMask: per-effect amounts of the
+// given aura type on the creature whose granting spell affects spell
+// (AuraEffect::IsAffectedOnSpell; zero-value spell matches nothing), with
+// the optional caster-GUID filter of the 271/283 generic-predicate arms.
+func creatureAuraModifierCandidatesByAffectMask(s *Server, key creatureAuraKey, auraType uint32, spell wotlk.Spell, casterGUID uint64, filterCaster bool) []auraModifierCandidate {
+	if s == nil || s.Data == nil || key.GUID == 0 || spell.ID == 0 {
+		return nil
 	}
 	s.auraMu.Lock()
 	auras := s.activeCreatureAuras[key]
@@ -25447,7 +25494,7 @@ func creatureTotalAuraModifierByAffectMask(s *Server, key creatureAuraKey, auraT
 	})
 	cands := make([]auraModifierCandidate, 0)
 	for _, aura := range copies {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 || (filterCaster && aura.CasterGUID != casterGUID) {
 			continue
 		}
 		auraSpell, found, err := s.Data.Spell(aura.SpellID)
@@ -25473,11 +25520,64 @@ func creatureTotalAuraModifierByAffectMask(s *Server, key creatureAuraKey, auraT
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 		}
 	}
+	return cands
+}
+
+// creatureTotalAuraModifierByAffectMask is the creature-side twin of the
+// session totalAuraModifierByAffectMask: the same-effect-gated sum of aura
+// amounts of the given type, only from aura effects whose spell affects the
+// given spell via the spell-family affect mask
+// (Unit::GetTotalAuraModifierByAffectMask, Unit.cpp:5017). It feeds the
+// MaxAffectedTargets cap on creature-cast area spells (Spell.cpp:1210/1296),
+// like the player twin.
+func creatureTotalAuraModifierByAffectMask(s *Server, key creatureAuraKey, auraType uint32, spell wotlk.Spell) int32 {
 	var total int32
-	for _, amount := range gatedCreatureAuraModifierAmounts(s, auraType, cands) {
+	for _, amount := range gatedCreatureAuraModifierAmounts(s, auraType, creatureAuraModifierCandidatesByAffectMask(s, key, auraType, spell, 0, false)) {
 		total += amount
 	}
 	return total
+}
+
+// creatureTotalAuraMultiplierByAffectMask is the creature-side twin of
+// session.totalAuraMultiplierByAffectMask
+// (Unit::GetTotalAuraMultiplierByAffectMask, Unit.cpp:5027): gated product
+// of (1 + amount/100). No C++ caller for the wrapper.
+func creatureTotalAuraMultiplierByAffectMask(s *Server, key creatureAuraKey, auraType uint32, spell wotlk.Spell) float32 {
+	multiplier := float32(1)
+	for _, amount := range gatedCreatureAuraModifierAmounts(s, auraType, creatureAuraModifierCandidatesByAffectMask(s, key, auraType, spell, 0, false)) {
+		multiplier *= 1 + float32(amount)/100
+	}
+	return multiplier
+}
+
+// creatureMaxPositiveAuraModifierByAffectMask is the creature-side twin of
+// session.maxPositiveAuraModifierByAffectMask
+// (Unit::GetMaxPositiveAuraModifierByAffectMask, Unit.cpp:5037): 0-floor
+// max, raw amounts, no stack-rule arm. The school-masked CalcAbsorbResist
+// composite is creatureMaxPositiveAuraModifierByAffectMaskAndSchool
+// (absorption.go).
+func creatureMaxPositiveAuraModifierByAffectMask(s *Server, key creatureAuraKey, auraType uint32, spell wotlk.Spell) int32 {
+	maxValue := int32(0)
+	for _, c := range creatureAuraModifierCandidatesByAffectMask(s, key, auraType, spell, 0, false) {
+		if c.amount > maxValue {
+			maxValue = c.amount
+		}
+	}
+	return maxValue
+}
+
+// creatureMaxNegativeAuraModifierByAffectMask is the creature-side twin of
+// session.maxNegativeAuraModifierByAffectMask
+// (Unit::GetMaxNegativeAuraModifierByAffectMask, Unit.cpp:5047): 0-floor
+// min, raw amounts, no stack-rule arm.
+func creatureMaxNegativeAuraModifierByAffectMask(s *Server, key creatureAuraKey, auraType uint32, spell wotlk.Spell) int32 {
+	minValue := int32(0)
+	for _, c := range creatureAuraModifierCandidatesByAffectMask(s, key, auraType, spell, 0, false) {
+		if c.amount < minValue {
+			minValue = c.amount
+		}
+	}
+	return minValue
 }
 
 // creatureAuraModifiersByMechanicMask is the creature-side twin of the
@@ -25672,43 +25772,15 @@ func periodicTickAoeAvoidanceMultiplier(amounts229, amounts310 []int32, casterIs
 // Unit::SpellDamageBonusTaken (Unit.cpp:7094) for creature victims: the
 // creature's auras of that type multiply damage only when the aura's caster
 // matches this caster and the aura spell affects the damage spell
-// (AuraEffect::IsAffectedOnSpell).
+// (AuraEffect::IsAffectedOnSpell). Gated generic multiplier form
+// (Unit.cpp:4858), like the player twin.
 func creatureDamageFromCasterMultiplier(server *Server, key creatureAuraKey, spell wotlk.Spell, caster *session) float32 {
-	if server == nil || server.Data == nil || caster == nil || caster.playerGUID == 0 || key.GUID == 0 {
+	if server == nil || caster == nil || caster.playerGUID == 0 {
 		return 1
 	}
-	server.auraMu.Lock()
-	auras := server.activeCreatureAuras[key]
-	copies := make([]*activeAura, 0, len(auras))
-	for _, aura := range auras {
-		copies = append(copies, aura)
-	}
-	server.auraMu.Unlock()
 	multiplier := float32(1)
-	for _, aura := range copies {
-		if aura == nil || aura.Stopped || aura.EffectMask == 0 || aura.CasterGUID != caster.playerGUID {
-			continue
-		}
-		auraSpell, found, err := server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range auraSpell.Effects {
-			if index >= len(aura.Amounts) || effect.Aura != spellAuraModDamageFromCaster || aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if !spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, spell) {
-				continue
-			}
-			amount := aura.Amounts[index]
-			if amount == 0 && aura.BaseAmounts[index] == 0 {
-				amount = int32(aura.Amount)
-			}
-			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
-				amount = effect.BasePoints
-			}
-			multiplier *= 1 + float32(amount)/100
-		}
+	for _, amount := range gatedCreatureAuraModifierAmounts(server, spellAuraModDamageFromCaster, creatureAuraModifierCandidatesByAffectMask(server, key, spellAuraModDamageFromCaster, spell, caster.playerGUID, true)) {
+		multiplier *= 1 + float32(amount)/100
 	}
 	return multiplier
 }
@@ -25775,7 +25847,7 @@ func creatureHealingTakenBonus(server *Server, key creatureAuraKey, casterGUID u
 	minPct, maxPct := int32(0), int32(0)
 	minHot, maxHot := int32(0), int32(0)
 	nourish := false
-	receivedMult := 1.0
+	var receivedCands []auraModifierCandidate
 	for _, aura := range copies {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
@@ -25784,11 +25856,16 @@ func creatureHealingTakenBonus(server *Server, key creatureAuraKey, casterGUID u
 		if err != nil || !found {
 			continue
 		}
+		usedStoredAmount := false
 		for index, effect := range auraSpell.Effects {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
 			amount := aura.Amounts[index]
+			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
+				amount = int32(aura.Amount)
+				usedStoredAmount = true
+			}
 			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
@@ -25813,7 +25890,7 @@ func creatureHealingTakenBonus(server *Server, key creatureAuraKey, casterGUID u
 			case spellAuraModHealingReceived:
 				if spellKnown && casterGUID != 0 && aura.CasterGUID == casterGUID &&
 					spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, healSpell) {
-					receivedMult *= float64(100+amount) / 100
+					receivedCands = append(receivedCands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 				}
 			case spellAuraPeriodicHeal:
 				if spellKnown && !nourish &&
@@ -25849,7 +25926,10 @@ func creatureHealingTakenBonus(server *Server, key creatureAuraKey, casterGUID u
 			takenMult *= float64(100+maxHot) / 100
 		}
 	}
-	takenMult *= receivedMult
+	// 283 folds through the gated generic multiplier (Unit.cpp:4858).
+	for _, amount := range gatedCreatureAuraModifierAmounts(server, spellAuraModHealingReceived, receivedCands) {
+		takenMult *= float64(100+amount) / 100
+	}
 	if takenMult == 1.0 {
 		return heal
 	}
@@ -28049,14 +28129,20 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			// delayChannelDynamicObject.
 			losX, losY, losZ := s.player.X, s.player.Y, s.player.Z
 			if s.castTriggerAuraSpell != 0 {
+				// GetDynObject first-registered match (Unit.cpp:5163);
+				// registration order is GUID order.
 				s.server.objectsMu.RLock()
+				var dynObj *dynamicSpellObjectState
 				for _, object := range s.server.dynamicSpellObjects {
-					if object != nil && object.CasterGUID == s.playerGUID && object.SpellID == uint64(s.castTriggerAuraSpell) {
-						losX, losY, losZ = object.X, object.Y, object.Z
-						break
+					if object != nil && object.CasterGUID == s.playerGUID && object.SpellID == uint64(s.castTriggerAuraSpell) &&
+						(dynObj == nil || object.GUID < dynObj.GUID) {
+						dynObj = object
 					}
 				}
 				s.server.objectsMu.RUnlock()
+				if dynObj != nil {
+					losX, losY, losZ = dynObj.X, dynObj.Y, dynObj.Z
+				}
 			}
 			if spell.AttributesEx1&spellAttr2CanTargetNotInLOS == 0 && spell.AttributesEx5&spellAttr5SkipCheckcastLosCheck == 0 {
 				if !s.server.hasLineOfSightSpellCheck(s.player.Map, losX, losY, losZ, tgt.X, tgt.Y, tgt.Z) {
@@ -34412,44 +34498,12 @@ func (s *session) healingTakenBonus(target *session, casterGUID uint64, spellID 
 				target.hasAuraOfType(spellAuraPeriodicHeal, spellFamilyDruid, 0x50, 0x4000010, 0) {
 				takenMult *= 1.2
 			}
-			// SPELL_AURA_MOD_HEALING_RECEIVED (Unit.cpp:7746-7754).
-			for _, aura := range target.loadedAuras() {
-				if aura == nil || aura.Stopped || aura.CasterGUID != casterGUID {
-					continue
-				}
-				auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
-				if err != nil || !found {
-					continue
-				}
-				for index, effect := range auraSpell.Effects {
-					if effect.Aura != spellAuraModHealingReceived || aura.EffectMask&(1<<uint(index)) == 0 {
-						continue
-					}
-					if index >= len(aura.Amounts) {
-						continue
-					}
-					// SpellInfo::IsAffected (SpellInfo.cpp:1305-1317).
-					if auraSpell.SpellFamilyName != 0 {
-						if auraSpell.SpellFamilyName != healSpell.SpellFamilyName {
-							continue
-						}
-						overlap := false
-						for i := 0; i < 3; i++ {
-							if effect.SpellClassMask[i]&healSpell.SpellFamilyFlags[i] != 0 {
-								overlap = true
-								break
-							}
-						}
-						if !overlap {
-							continue
-						}
-					}
-					amount := aura.Amounts[index]
-					if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
-						amount = effect.BasePoints
-					}
-					takenMult *= float64(100+amount) / 100
-				}
+			// SPELL_AURA_MOD_HEALING_RECEIVED (Unit.cpp:7746-7754): gated
+			// generic multiplier over caster-matching effects whose spell
+			// affects the heal spell (empty class mask passes, per
+			// SpellInfo::IsAffected, SpellInfo.cpp:1313).
+			for _, amount := range target.gatedAuraModifierAmounts(spellAuraModHealingReceived, target.auraModifierCandidatesByAffectMask(spellAuraModHealingReceived, healSpell, casterGUID, true)) {
+				takenMult *= float64(100+amount) / 100
 			}
 		}
 	}

@@ -2856,12 +2856,11 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	statFlat, statBaseMult, statTotalMult, statPosFlat, statNegFlat := s.auraStatMods(0)
 	for i := 0; i < 5; i++ {
 		items := int64(state.Stats[i]) - int64(state.BaseStats[i])
-		v := int64(float64(int64(state.BaseStats[i])+items)*float64(statBaseMult[i])) + int64(statFlat[i])
-		v = int64(float64(v) * float64(statTotalMult[i]))
-		if v < 0 {
-			v = 0
-		}
-		state.Stats[i] = uint32(v)
+		// GetTotalStatValue keeps float through both pct legs and
+		// truncates once in SetStat (Unit.cpp:9429-9432, StatSystem.cpp:
+		// 105-110); a negative total wraps in the uint32 field.
+		v := (float64(int64(state.BaseStats[i])+items)*float64(statBaseMult[i]) + float64(statFlat[i])) * float64(statTotalMult[i])
+		state.Stats[i] = uint32(int32(v))
 		// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151): the display split
 		// is the items/enchants flat (UNIT_MOD_STAT BASE_VALUE) plus the
 		// aura-29 flat leg, each split by sign, times the 80/137 pct
@@ -2921,20 +2920,20 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	}
 	state.Health = restorePlayerHealth(state.Health, state.MaxHealth, state.HealthLoaded, state.XP, state.Level)
 
-	// Armor: item armor + Agility * 2
-	state.Armor += totalAgi * 2
-
-	// Aura 182 leg of Player::UpdateArmor (StatSystem.cpp:270-274):
-	// MOD_RESISTANCE_OF_STAT_PERCENT adds stat[miscB]*amount/100 for
-	// NORMAL-school misc auras before the TOTAL_PCT multiplier (Go models no
-	// armor TOTAL_PCT, so it lands directly on the items + agility*2 total).
-	if armorOfStat := int64(s.auraArmorOfStatPercentFold(state.Stats)); armorOfStat != 0 {
-		armor := int64(state.Armor) + armorOfStat
-		if armor < 0 {
-			armor = 0
-		}
-		state.Armor = uint32(armor)
+	// Player::UpdateArmor (StatSystem.cpp:260-284): UNIT_MOD_ARMOR is
+	// UNIT_MOD_RESISTANCE_START+0 (Unit.h:178), so the school-NORMAL
+	// resistance buckets fold here — BASE_VALUE (item armor + 143
+	// exclusive winner) * BASE_PCT (142) + agility*2 + TOTAL_VALUE
+	// (22/83 flat) + aura-182 stat percent, all * TOTAL_PCT (101).
+	armorFold := s.auraResistanceMods(0)
+	armorValue := (float64(state.Armor)+float64(armorFold.exclusive[0]))*float64(armorFold.basePct[0]) +
+		float64(totalAgi)*2 + float64(armorFold.flat[0]) +
+		float64(s.auraArmorOfStatPercentFold(state.Stats))
+	armorValue *= float64(armorFold.totalPct[0])
+	if armorValue < 0 {
+		armorValue = 0
 	}
+	state.Armor = uint32(armorValue)
 
 	s.setAchievementCriteria(criteriaTypeHighestHealth, 0, state.MaxHealth)
 	s.setAchievementCriteria(criteriaTypeHighestArmor, 0, state.Armor)

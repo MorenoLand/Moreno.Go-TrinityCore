@@ -12,10 +12,11 @@ package world
 // flat sum (22 + 83) and TOTAL_PCT product (101); effective =
 // (BASE_VALUE*BASE_PCT + TOTAL_VALUE)*TOTAL_PCT. WotLK players carry no
 // level-based base resistance, so BASE_VALUE starts at the 143 winner alone.
-// The school-NORMAL (bit 0, armor) arms write UNIT_MOD_RESISTANCE_START+0,
-// which Player::UpdateArmor never reads (StatSystem.cpp:245-280 — armor
-// comes from UNIT_MOD_ARMOR), so those bits are write-only/display-only in
-// C++ and stay out of Go's effective armor too.
+// UNIT_MOD_RESISTANCE_START == UNIT_MOD_ARMOR (Unit.h:178), so the
+// school-NORMAL (bit 0) buckets ARE the armor buckets Player::UpdateArmor
+// reads (StatSystem.cpp:260-284): 143 into BASE_VALUE beside item armor,
+// 142 BASE_PCT, 22/83 TOTAL_VALUE, 101 TOTAL_PCT. The armor composition in
+// calculatePlayerStats folds school 0 accordingly.
 
 const (
 	spellAuraModResistance          = 22  // SPELL_AURA_MOD_RESISTANCE (SpellAuraDefines.h:102)
@@ -46,6 +47,13 @@ type resistanceFold struct {
 // four UNIT_MOD buckets. extra carries aura records not in the session's
 // active map, with the same Stopped convention as auraHealthMods.
 func (s *session) auraResistanceMods(excludeSpellID uint32, extra ...*activeAura) (f resistanceFold) {
+	// Display sign sums and the 101 product are gated generic folds in
+	// C++ (GetTotalAuraModifier/GetTotalAuraMultiplier, Unit.cpp:4831/4858,
+	// predicate applied before gating), while the effective flat 22+83 is
+	// the ungated apply-handler sum (SpellAuraEffects.cpp:3266/3347) and
+	// 142 BASE_PCT is the ungated apply leg (:3287-3307, gated only on
+	// remove). Candidates for the gated legs collect per school here.
+	var pos22Cands, neg22Cands, pct101Cands [schoolCount][]auraModifierCandidate
 	for i := range f.basePct {
 		f.basePct[i], f.totalPct[i] = 1, 1
 	}
@@ -65,11 +73,19 @@ func (s *session) auraResistanceMods(excludeSpellID uint32, extra ...*activeAura
 		if err != nil || !found {
 			continue
 		}
+		usedStoredAmount := false
 		for index, effect := range spell.Effects {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
 			amount := aura.Amounts[index]
+			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
+				amount = int32(aura.Amount)
+				usedStoredAmount = true
+			}
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
+				amount = effect.BasePoints
+			}
 			switch effect.Aura {
 			case spellAuraModResistanceExclusive:
 				// Winner-takes-all per school (SpellAuraEffects.cpp:3239-3246):
@@ -89,12 +105,12 @@ func (s *session) auraResistanceMods(excludeSpellID uint32, extra ...*activeAura
 					if effect.MiscValue&(1<<uint(x)) != 0 {
 						f.flat[x] += amount
 						// UpdateResistanceBuffModsMod sign split
-						// (Unit.cpp:5059-5084): the display fields sum only
+						// (Unit.cpp:5057-5084): the display fields sum only
 						// the 22 arm, positive and negative amounts apart.
 						if amount > 0 {
-							f.pos22[x] += amount
+							pos22Cands[x] = append(pos22Cands[x], auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 						} else if amount < 0 {
-							f.neg22[x] += amount
+							neg22Cands[x] = append(neg22Cands[x], auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 						}
 					}
 				}
@@ -113,10 +129,21 @@ func (s *session) auraResistanceMods(excludeSpellID uint32, extra ...*activeAura
 			case spellAuraModResistancePct:
 				for x := 0; x < schoolCount; x++ {
 					if effect.MiscValue&(1<<uint(x)) != 0 {
-						f.totalPct[x] *= 1 + float32(amount)/100
+						pct101Cands[x] = append(pct101Cands[x], auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 					}
 				}
 			}
+		}
+	}
+	for x := 0; x < schoolCount; x++ {
+		for _, amount := range s.gatedAuraModifierAmounts(spellAuraModResistance, pos22Cands[x]) {
+			f.pos22[x] += amount
+		}
+		for _, amount := range s.gatedAuraModifierAmounts(spellAuraModResistance, neg22Cands[x]) {
+			f.neg22[x] += amount
+		}
+		for _, amount := range s.gatedAuraModifierAmounts(spellAuraModResistancePct, pct101Cands[x]) {
+			f.totalPct[x] *= 1 + float32(amount)/100
 		}
 	}
 	return f
@@ -145,8 +172,9 @@ func (s *session) auraTouchesResistance(aura *activeAura) bool {
 // effectiveResistances mirrors Player::UpdateResistances (StatSystem.cpp:245)
 // for schools 1..6: (BASE_VALUE*BASE_PCT + TOTAL_VALUE)*TOTAL_PCT, clamped at
 // 0 (Unit::GetResistance, Unit.cpp:863 — the field is uint32). base carries
-// the non-aura total (item resists). School 0 is armor, whose C++ value never
-// reads the resistance buckets, so it is left to the armor path.
+// the non-aura total (item resists). School 0 is armor
+// (UNIT_MOD_RESISTANCE_START == UNIT_MOD_ARMOR, Unit.h:178) and folds in
+// the armor composition, not here.
 func (s *session) effectiveResistances(base [schoolCount]uint32) [schoolCount]uint32 {
 	f := s.auraResistanceMods(0)
 	out := base
@@ -167,7 +195,7 @@ func (s *session) effectiveResistances(base [schoolCount]uint32) [schoolCount]ui
 }
 
 // resistanceBuffModDisplay mirrors Unit::UpdateResistanceBuffModsMod
-// (Unit.cpp:5059-5084): per school, the positive buff-mod display value is
+// (Unit.cpp:5057-5084): per school, the positive buff-mod display value is
 // the max-positive 143 exclusive plus the positive-amount 22 sum, times the
 // 101 pct factor; the negative value is the negative-amount 22 sum times the
 // 101 factor. 83 (base resistance) and 142 (base pct) never participate.

@@ -128,10 +128,10 @@ func (s *Server) absorbAuraPriority(aura *activeAura) int {
 // (Unit.cpp:1839-1857): the attacker's max positive
 // SPELL_AURA_MOD_TARGET_ABSORB_SCHOOL (194) amount whose MiscValue overlaps
 // the school mask, clamped to 0..100. That percent of the post-resist damage
-// bypasses the victim's absorb shields. Melee-only entry: the sibling 245
+// bypasses the victim's absorb shields. Melee-only entry: the sibling 195
 // (MOD_TARGET_ABILITY_ABSORB_SCHOOL) predicate requires a spell
 // (AuraEffect::IsAffectedOnSpell is false for nil, SpellAuraEffects.cpp:848),
-// so 245 never applies to melee.
+// so 195 never applies to melee.
 func (s *session) absorbIgnorePct(schoolMask uint32) float64 {
 	if s == nil {
 		return 0
@@ -145,7 +145,7 @@ func (s *session) absorbIgnorePct(schoolMask uint32) float64 {
 
 // absorbIgnorePctForSpell is the spell-damage entry of the same CalcAbsorbResist
 // arm: max(194 pct, the attacker's max positive
-// SPELL_AURA_MOD_TARGET_ABILITY_ABSORB_SCHOOL (245) amount whose MiscValue
+// SPELL_AURA_MOD_TARGET_ABILITY_ABSORB_SCHOOL (195) amount whose MiscValue
 // overlaps the school mask and whose aura spell affects the damaging spell,
 // Unit.cpp:1840-1848), clamped to 0..100.
 func (s *session) absorbIgnorePctForSpell(schoolMask uint32, spellID uint32) float64 {
@@ -155,7 +155,7 @@ func (s *session) absorbIgnorePctForSpell(schoolMask uint32, spellID uint32) flo
 	pct := s.maxPositiveAuraModifierByMiscMask(spellAuraModTargetAbsorbSchool, int32(schoolMask))
 	if spellID != 0 && s.server != nil && s.server.Data != nil {
 		if spell, found, err := s.server.Data.Spell(spellID); err == nil && found {
-			if ability := s.maxPositiveAuraModifierByAffectMask(spellAuraModTargetAbilityAbsorbSchool, spell, schoolMask); ability > pct {
+			if ability := s.maxPositiveAuraModifierByAffectMaskAndSchool(spellAuraModTargetAbilityAbsorbSchool, spell, schoolMask); ability > pct {
 				pct = ability
 			}
 		}
@@ -216,12 +216,13 @@ func (s *Server) creatureAbsorbIgnorePct(key creatureAuraKey, schoolMask uint32)
 	return float64(maxValue)
 }
 
-// creatureMaxPositiveAuraModifierByAffectMask is the creature-attacker analog
-// of maxPositiveAuraModifierByAffectMask: the largest positive
-// SPELL_AURA_MOD_TARGET_ABILITY_ABSORB_SCHOOL (245) amount over
+// creatureMaxPositiveAuraModifierByAffectMaskAndSchool is the
+// creature-attacker analog of maxPositiveAuraModifierByAffectMaskAndSchool:
+// the largest positive
+// SPELL_AURA_MOD_TARGET_ABILITY_ABSORB_SCHOOL (195) amount over
 // activeCreatureAuras whose effect MiscValue overlaps the school mask and
 // whose aura spell affects the damaging spell (Unit.cpp:1840-1848).
-func (s *Server) creatureMaxPositiveAuraModifierByAffectMask(key creatureAuraKey, spell wotlk.Spell, schoolMask uint32) int32 {
+func (s *Server) creatureMaxPositiveAuraModifierByAffectMaskAndSchool(key creatureAuraKey, spell wotlk.Spell, schoolMask uint32) int32 {
 	if s == nil || key.GUID == 0 {
 		return 0
 	}
@@ -244,8 +245,11 @@ func (s *Server) creatureMaxPositiveAuraModifierByAffectMask(key creatureAuraKey
 						continue
 					}
 					amount := aura.Amounts[index]
-					if amount == 0 && aura.BaseAmounts[index] == 0 {
+					if amount == 0 && aura.AuraType == spellAuraModTargetAbilityAbsorbSchool && aura.BaseAmounts[index] == 0 {
 						amount = int32(aura.Amount)
+					}
+					if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
+						amount = effect.BasePoints
 					}
 					if amount > maxValue {
 						maxValue = amount
@@ -265,7 +269,7 @@ func (s *Server) creatureMaxPositiveAuraModifierByAffectMask(key creatureAuraKey
 }
 
 // creatureAbsorbIgnorePctForSpell is the creature-attacker spell-damage entry
-// of the CalcAbsorbResist arm: max(194 pct, 245 pct affecting the spell).
+// of the CalcAbsorbResist arm: max(194 pct, 195 pct affecting the spell).
 func (s *Server) creatureAbsorbIgnorePctForSpell(key creatureAuraKey, schoolMask uint32, spellID uint32) float64 {
 	if s == nil || key.GUID == 0 {
 		return 0
@@ -273,7 +277,7 @@ func (s *Server) creatureAbsorbIgnorePctForSpell(key creatureAuraKey, schoolMask
 	pct := int32(s.creatureAbsorbIgnorePct(key, schoolMask))
 	if spellID != 0 && s.Data != nil {
 		if spell, found, err := s.Data.Spell(spellID); err == nil && found {
-			if ability := s.creatureMaxPositiveAuraModifierByAffectMask(key, spell, schoolMask); ability > pct {
+			if ability := s.creatureMaxPositiveAuraModifierByAffectMaskAndSchool(key, spell, schoolMask); ability > pct {
 				pct = ability
 			}
 		}
@@ -418,7 +422,7 @@ func absorbIgnoreBypass(damage uint32, ignorePct float64) uint32 {
 // tickCasterAbsorbIgnorePct resolves the Unit::CalcAbsorbResist 194 arm for a
 // periodic tick: the caster session's auras when the caster is a known player,
 // else the creature caster's auras via its creature aura key. Melee-only
-// entry: the 245 predicate needs the tick's spell, so ticks use
+// entry: the 195 predicate needs the tick's spell, so ticks use
 // tickCasterAbsorbIgnorePctForSpell.
 func (s *Server) tickCasterAbsorbIgnorePct(casterSess *session, casterGUID uint64, mapID, instanceID uint32, schoolMask uint32) float64 {
 	if casterSess != nil {
@@ -431,7 +435,7 @@ func (s *Server) tickCasterAbsorbIgnorePct(casterSess *session, casterGUID uint6
 }
 
 // tickCasterAbsorbIgnorePctForSpell is the periodic-tick entry of the
-// CalcAbsorbResist arm: max(194 pct, 245 pct affecting the tick's spell,
+// CalcAbsorbResist arm: max(194 pct, 195 pct affecting the tick's spell,
 // Unit.cpp:1840-1848). C++ carries the aura's SpellInfo on the tick's
 // DamageInfo, so spellID is the periodic aura's spell.
 func (s *Server) tickCasterAbsorbIgnorePctForSpell(casterSess *session, casterGUID uint64, mapID, instanceID uint32, schoolMask uint32, spellID uint32) float64 {

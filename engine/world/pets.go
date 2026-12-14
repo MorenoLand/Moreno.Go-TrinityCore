@@ -687,6 +687,25 @@ func (s *session) petOwnerStaminaScale(entry uint32, petType uint8, petNumber ui
 	return mod
 }
 
+// petOwnerStrengthScale is the strength arm of
+// Guardian::UpdateStats(STAT_STRENGTH) (StatSystem.cpp:1204-1218): ghouls
+// and risen allies gain 0.7 of the owner's strength, Ravenous Dead scaling
+// the mod by AddPct and Glyph of the Ghoul adding flat — the same two
+// adjustments as the stamina arm, on the 0.7 base. Other pets gain nothing.
+func (s *session) petOwnerStrengthScale(entry uint32) float64 {
+	if s == nil || s.player == nil || (entry != 26125 && entry != 30230) {
+		return 0
+	}
+	mod := 0.7
+	if pct := s.ravenousDeadStatMod(); pct != 0 {
+		mod *= 1 + float64(pct)/100
+	}
+	if amt, ok := s.auraEffectAmount(58686, 0); ok {
+		mod += float64(amt) / 100
+	}
+	return mod
+}
+
 // petOwnerStaminaHealthBonus mirrors the owner-stamina arm of
 // Guardian::UpdateStats(STAT_STAMINA) (StatSystem.cpp:1225-1249) folded
 // through Guardian::UpdateMaxHealth (StatSystem.cpp:1352-1356): the pet's max
@@ -745,10 +764,11 @@ func (s *session) petOwnerIntellectManaBonus(entry uint32) uint32 {
 // aura apply/remove through HandleStatFlatModifier/SetStatPctModifier ->
 // UpdateUnitMod -> UpdateStats (Unit.cpp:9304-9310). The owner bonus arms are
 // stamina (ghoul/risen 0.3 + Ravenous Dead + Glyph of the Ghoul, warlock pet
-// 0.75, else 0.45 + Wild Hunt; StatSystem.cpp:1225-1249) and intellect
-// (warlock/mage pet 0.30; :1251-1257). Strength, agility and spirit carry no
-// owner bonus (the ghoul strength arm is commented out in the C++; agility
-// and spirit have none). motion.Stats stays the raw DB create-stat (the
+// 0.75, else 0.45 + Wild Hunt; StatSystem.cpp:1225-1249), strength
+// (ghoul/risen 0.7 with the same two adjustments; :1204-1218 — the
+// commented-out 0.3 arm below it is dead) and intellect
+// (warlock/mage pet 0.30; :1251-1257). Agility and spirit carry no
+// owner bonus. motion.Stats stays the raw DB create-stat (the
 // petGuardianStat base); these fed values go to the UNIT_FIELD_STAT0+index
 // broadcasts at the pet stat-compute points (summon, level-up, owner-stat
 // change). Like the C++ int32 cast, negative totals wrap into uint32 bits.
@@ -766,15 +786,18 @@ func (s *session) petGuardianFieldStatsWithStaminaScale(motion *creatureMotion, 
 		return out
 	}
 	key := creatureAuraKeyForMotion(motion)
-	var ownerStamina, ownerIntellect uint32
+	var ownerStrength, ownerStamina, ownerIntellect uint32
 	if s.player != nil && len(s.player.Stats) > 3 {
-		ownerStamina, ownerIntellect = s.player.Stats[2], s.player.Stats[3]
+		ownerStrength, ownerStamina, ownerIntellect = s.player.Stats[0], s.player.Stats[2], s.player.Stats[3]
 	}
+	strengthBonus := float64(ownerStrength) * s.petOwnerStrengthScale(entry)
 	staminaBonus := float64(ownerStamina) * staminaScale
 	intellectBonus := float64(ownerIntellect) * s.petOwnerIntellectScale()
 	for stat := 0; stat < 5; stat++ {
 		v := s.server.petGuardianStat(key, motion, stat)
 		switch stat {
+		case 0:
+			v += strengthBonus
 		case 2:
 			v += staminaBonus
 		case 3:

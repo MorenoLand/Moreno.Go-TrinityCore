@@ -43,6 +43,12 @@ func (s *session) auraStatMods(excludeSpellID uint32, extra ...*activeAura) (fla
 		return flat, baseMult, totalMult, posFlat, negFlat
 	}
 	var c29, c80, c137 [5][]statCandidate
+	// Display (UpdateStatBuffMod, Unit.cpp:5119-5130) gates the 29 fold
+	// per sign — predicate (misc < 0 || misc == stat, then amount sign)
+	// applied before the same-effect gate — so a grouped +10/-20 pair
+	// displays both legs, and misc < -2 (rejected for the actual stat by
+	// the handler) still displays. Separate sign-split candidate lists.
+	var c29Pos, c29Neg [5][]statCandidate
 	auras := s.loadedAuras()
 	auras = append(auras, extra...)
 	for i, aura := range auras {
@@ -59,13 +65,39 @@ func (s *session) auraStatMods(excludeSpellID uint32, extra ...*activeAura) (fla
 		if err != nil || !found {
 			continue
 		}
+		usedStoredAmount := false
 		for index, effect := range spell.Effects {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
-			c := statCandidate{order: i, spellID: aura.SpellID, effectIndex: index, amount: aura.Amounts[index], firstRank: s.server.spellFirstRank(aura.SpellID)}
+			amount := aura.Amounts[index]
+			if amount == 0 && aura.AuraType == effect.Aura && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
+				amount = int32(aura.Amount)
+				usedStoredAmount = true
+			}
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
+				amount = effect.BasePoints
+			}
+			c := statCandidate{order: i, spellID: aura.SpellID, effectIndex: index, amount: amount, firstRank: s.server.spellFirstRank(aura.SpellID)}
 			switch effect.Aura {
 			case spellAuraModStat:
+				// Display leg first: misc < 0 covers every stat with no
+				// lower bound (Unit.cpp:5122).
+				if effect.MiscValue < 0 {
+					for st := 0; st < 5; st++ {
+						if c.amount > 0 {
+							c29Pos[st] = append(c29Pos[st], c)
+						} else if c.amount < 0 {
+							c29Neg[st] = append(c29Neg[st], c)
+						}
+					}
+				} else if effect.MiscValue <= 4 {
+					if c.amount > 0 {
+						c29Pos[effect.MiscValue] = append(c29Pos[effect.MiscValue], c)
+					} else if c.amount < 0 {
+						c29Neg[effect.MiscValue] = append(c29Neg[effect.MiscValue], c)
+					}
+				}
 				if effect.MiscValue < -2 || effect.MiscValue > 4 {
 					continue
 				}
@@ -98,14 +130,16 @@ func (s *session) auraStatMods(excludeSpellID uint32, extra ...*activeAura) (fla
 	for st := 0; st < 5; st++ {
 		for _, w := range statWinners(c29[st], cache) {
 			flat[st] += w.amount
-			// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151) splits the aura-29
-			// flat leg by sign before the pct factor applies, so the
-			// POSSTAT/NEGSTAT display fields carry the split, not the net.
-			if w.amount > 0 {
-				posFlat[st] += w.amount
-			} else if w.amount < 0 {
-				negFlat[st] += w.amount
-			}
+		}
+		// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151) splits the aura-29
+		// flat leg by sign before the pct factor applies, gating each
+		// sign separately, so the POSSTAT/NEGSTAT display fields carry
+		// the split, not the net.
+		for _, w := range statWinners(c29Pos[st], cache) {
+			posFlat[st] += w.amount
+		}
+		for _, w := range statWinners(c29Neg[st], cache) {
+			negFlat[st] += w.amount
 		}
 		m := float32(1)
 		for _, w := range statWinners(c80[st], cache) {
