@@ -375,7 +375,7 @@ local function symbolOfLifeHit(event, spell, effectIndex)
         target:RemoveFlag(UNIT_DYNAMIC_FLAGS, CLEAR_ALL_FLAGS)
         target:RemoveFlag(UNIT_FIELD_FLAGS_2, CLEAR_ALL_FLAGS)
         target:SetHealth(math.floor(target:GetMaxHealth() / 2))
-        target:SetPower(POWER_MANA, math.floor(target:GetMaxPower(POWER_MANA) * 0.75))
+        target:SetPower(math.floor(target:GetMaxPower(POWER_MANA) * 0.75), POWER_MANA)
     end
 end
 

@@ -517,7 +517,7 @@ local function incineratingBlastRemove(event, spell)
         return
     end
     incineratingEnergy[caster:GetGUIDLow()] = nil
-    caster:SetPower(POWER_ENERGY, 0)
+    caster:SetPower(0, POWER_ENERGY)
 end
 
 local function incineratingBlastDamage(event, spell, hitTarget, effectIndex)

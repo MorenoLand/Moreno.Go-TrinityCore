@@ -1127,7 +1127,13 @@ func (s *Server) recomputeCreatureMaxHealthPower(key creatureAuraKey, motion *cr
 	for p := 0; p < 7; p++ {
 		powerBase := motion.BaseMaxPowers[p]
 		if powerBase == 0 {
-			powerBase = motion.MaxPowers[p]
+			// GetCreatePowerValue leg (Unit.cpp:9679-9701) when no
+			// BASE_VALUE is banked; mana's create value banks at
+			// spawn, so slot 0 falls back to the stored max.
+			powerBase = getCreatePowerValue(uint32(p), motion.PetType == petTypeHunter, motion.MaxPowers[0])
+			if p != 0 && powerBase == 0 {
+				powerBase = motion.MaxPowers[p]
+			}
 		}
 		pflat, ptotal := s.creaturePowerAuraMods(key, uint32(p))
 		pv := (float64(powerBase) + float64(pflat)) * ptotal
@@ -1148,8 +1154,9 @@ func (s *Server) recomputeCreatureMaxHealthPower(key creatureAuraKey, motion *cr
 // apply/remove (SpellAuraEffects.cpp:3650-3768) — previously Go tracked no
 // creature aura health deltas at all. Creatures have no stamina/intellect
 // arm and no owner session. Current health follows the per-spell halves
-// (34 heal/drop, 133 pct-keep); a pure max change leaves current health
-// alone like C++ (no clamp). The 35/132 folds are misc-gated per power
+// (34 heal/drop, 133 pct-keep); a pure max drop still clamps current
+// health to the new max (SetMaxHealth -> SetHealth, Unit.cpp:9609-9610).
+// The 35/132 folds are misc-gated per power
 // (HandleAuraModIncreaseEnergy/EnergyPercent key UNIT_MOD_POWER_START+power
 // off GetMiscValue(), :3686-3727), so every power slot refolds — a
 // rage-gated aura moves slot 1, not slot 0. Callers must not hold auraMu
@@ -1193,11 +1200,25 @@ func (s *Server) recomputeCreatureHealthPowerOnAuraChange(key creatureAuraKey, m
 	newMaxHealth := uint32(v)
 	var newPowers, newMaxPowers [7]uint32
 	for p := 0; p < 7; p++ {
-		if m.BaseMaxPowers[p] == 0 {
-			m.BaseMaxPowers[p] = m.MaxPowers[p]
-		}
 		curPower, oldMaxPower := m.Powers[p], m.MaxPowers[p]
-		pv := (float64(m.BaseMaxPowers[p]) + float64(powerMods[p].flat)) * powerMods[p].totalPct
+		if powerMods[p].flat == 0 && powerMods[p].totalPct == 1 && !m.PowerMaxRefolded[p] {
+			// C++ UpdateMaxPower runs only for the slot a 35/132
+			// aura touches; an untouched slot keeps its spawn
+			// field instead of jumping to the create leg.
+			newPowers[p], newMaxPowers[p] = curPower, oldMaxPower
+			continue
+		}
+		m.PowerMaxRefolded[p] = true
+		powerBase := m.BaseMaxPowers[p]
+		if powerBase == 0 {
+			// Creature::UpdateMaxPower (StatSystem.cpp:1030-1041):
+			// BASE_VALUE (banked) + GetCreatePowerValue
+			// (Unit.cpp:9679-9701) — rage/runic 1000, energy 100,
+			// hunter-pet focus/happiness; mana's create value is
+			// banked at spawn for every class.
+			powerBase = getCreatePowerValue(uint32(p), m.PetType == petTypeHunter, 0)
+		}
+		pv := (float64(powerBase) + float64(powerMods[p].flat)) * powerMods[p].totalPct
 		if pv < 0 {
 			pv = 0
 		}
@@ -1257,6 +1278,11 @@ func (s *Server) recomputeCreatureHealthPowerOnAuraChange(key creatureAuraKey, m
 		} else {
 			newHealth = nh
 		}
+	}
+	if newHealth > newMaxHealth {
+		// SetMaxHealth clamps current health down (Unit.cpp:9609-9610);
+		// a dead creature's 0 stays 0.
+		newHealth = newMaxHealth
 	}
 	m.Health, m.MaxHealth = newHealth, newMaxHealth
 	m.Mana, m.MaxMana = newPowers[0], newMaxPowers[0]

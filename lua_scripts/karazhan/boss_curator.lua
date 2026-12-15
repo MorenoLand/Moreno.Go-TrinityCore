@@ -21,7 +21,7 @@
 -- at 0 and broadcasting UNIT_FIELD_POWER1 like C++); the Evocate arm
 -- fires when floor(newPower*100/maxPower) < 10, the integer form of the
 -- C++ check. The Evocation channel's in-spell mana refill is
--- approximated by creature:SetPower(0, GetMaxPower()) after the 20s
+-- approximated by creature:SetPower(GetMaxPower(), 0) after the 20s
 -- channel (SetPower clamps to max, lua_creature_events.go:578). The
 -- engine models no in-combat mana regen, so the live field is the
 -- deterministic drain clock (10 summons, ~100s) — no Lua-side model. ApplySpellImmune(arcane damage)
@@ -121,7 +121,7 @@ end
 -- C++ Evocation (SPELL_EVOCATION 30254) refills mana in-spell; the 20s
 -- channel end restores the live field to full (SetPower clamps to max).
 local function onEvocateEnd(creature, guid)
-    creature:SetPower(0, creature:GetMaxPower())
+    creature:SetPower(creature:GetMaxPower(), 0)
 end
 
 local function onAstralFlare(creature, guid)

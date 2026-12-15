@@ -658,7 +658,7 @@ local function deathwhisperDamageTaken(event, creature, attacker, damage)
         -- C++ :416-417: damage -= me->GetPower(POWER_MANA);
         -- me->SetPower(POWER_MANA, 0) — drain then zero, before the aura
         -- strip.
-        creature:SetPower(POWER_MANA, 0)
+        creature:SetPower(0, POWER_MANA)
         creature:RemoveAura(SPELL_MANA_BARRIER)
         -- C++ DamageTaken phase-2: ResetThreatList() (bridged
         -- lua_objects.go; the old "no threat bridge" header claim was
@@ -841,7 +841,7 @@ local function deathwhisperReset(event, creature)
     -- C++ :227: me->SetPower(POWER_MANA, me->GetMaxPower(POWER_MANA)) —
     -- unconditional, after the channeling cast; the mana pool refills on
     -- reset via the creature:SetPower bridge.
-    creature:SetPower(POWER_MANA, creature:GetMaxPower())
+    creature:SetPower(creature:GetMaxPower(), POWER_MANA)
     -- C++ :228-229: remove the heroic phase-2 taunt immunities on reset
     -- (IMMUNITY_STATE/SPELL_AURA_MOD_TAUNT=11,
     -- IMMUNITY_EFFECT/SPELL_EFFECT_ATTACK_ME=114, both apply=false).

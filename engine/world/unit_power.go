@@ -1,5 +1,7 @@
 package world
 
+import "github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
+
 // getCreatePowerValue is Unit::GetCreatePowerValue (Unit.cpp:9679-9701):
 // the create-time max for a power type. Only hunter pets have FOCUS
 // (100) and HAPPINESS (1050000); MANA reads the base-mana value
@@ -54,4 +56,25 @@ func playerSetHealthGuard(health uint32, ghost bool, val uint32) uint32 {
 		return 0
 	}
 	return val
+}
+
+// sendPowerUpdate is the SMSG_POWER_UPDATE leg of Unit::SetPower
+// (Unit.cpp:9625-9629): packed GUID, power-type byte, value, sent to
+// the visible set (SendMessageToSet). Player callers also write it to
+// self first (the SendMessageToSet self leg).
+func (s *Server) sendCreaturePowerUpdate(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32, powerType, value uint32) {
+	packet := protocol.NewBuffer(packedGUIDSize(guid) + 5)
+	packet.WritePackedGUID(guid)
+	packet.WriteU8(uint8(powerType))
+	packet.WriteU32(value)
+	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_POWER_UPDATE), packet.Bytes(), mapID, instanceID, x, y, z, phase)
+}
+
+func (s *session) sendPlayerPowerUpdate(powerType, value uint32) {
+	packet := protocol.NewBuffer(packedGUIDSize(s.playerGUID) + 5)
+	packet.WritePackedGUID(s.playerGUID)
+	packet.WriteU8(uint8(powerType))
+	packet.WriteU32(value)
+	_ = s.write(uint16(protocol.OpcodeSMSG_POWER_UPDATE), packet.Bytes(), true)
+	s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_POWER_UPDATE), packet.Bytes())
 }

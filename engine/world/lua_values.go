@@ -862,6 +862,8 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 				motion.Powers[index-unitFieldPower1] = value
 				if index == unitFieldPower1 {
 					motion.Mana = value
+				} else if index == unitFieldPower1+4 {
+					motion.Happiness = value
 				}
 			} else if index >= unitFieldMaxPower1 && index < unitFieldMaxPower1+7 {
 				motion.MaxPowers[index-unitFieldMaxPower1] = value

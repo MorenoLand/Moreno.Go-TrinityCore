@@ -4797,10 +4797,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// SetPower is Unit::SetPower (Unit.cpp:9616) via Eluna
 	// (UnitMethods.h:1632): (amount, type = -1). The -1 leg is the
 	// PowerSelectorHelper current-power read (playerPowerType, the
-	// form-aware type — not GetPower's class default); the value
-	// clamps to the max like C++ and broadcasts via sendPlayerUpdate.
-	// DELTA: C++ also sends SMSG_POWER_UPDATE and a group update;
-	// the values broadcast reaches the same visible set.
+	// form-aware type — not GetPower's class default); the unchanged
+	// early-return precedes the clamp (Unit.cpp:9618-9623), and the
+	// write broadcasts via sendPlayerUpdate + SMSG_POWER_UPDATE to
+	// self and the visible set (Unit.cpp:9625-9629).
 	methods["SetPower"] = func(_ context.Context, args []any) ([]any, error) {
 		amt, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -4808,20 +4808,26 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		power := int(playerPowerType(state))
 		if len(args) >= 2 && args[1] != nil {
-			value, err := luaUint32Arg(args, 1)
+			value, err := luaInt64Arg(args, 1)
 			if err != nil {
 				return nil, err
 			}
-			if value >= 7 {
+			if value < -1 || value >= 7 {
 				return nil, fmt.Errorf("power type %d is invalid", value)
 			}
-			power = int(value)
+			if value >= 0 {
+				power = int(value)
+			}
+		}
+		if state.Powers[power] == amt {
+			return nil, nil
 		}
 		if amt > state.MaxPowers[power] {
 			amt = state.MaxPowers[power]
 		}
 		state.Powers[power] = amt
 		s.sendPlayerUpdate()
+		s.sendPlayerPowerUpdate(uint32(power), amt)
 		return nil, nil
 	}
 	// ModifyPower is Unit::ModifyPower (UnitMethods.h:1662):
@@ -4836,14 +4842,16 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		power := int(playerPowerType(state))
 		if len(args) >= 2 && args[1] != nil {
-			value, err := luaUint32Arg(args, 1)
+			value, err := luaInt64Arg(args, 1)
 			if err != nil {
 				return nil, err
 			}
-			if value >= 7 {
+			if value < -1 || value >= 7 {
 				return nil, fmt.Errorf("power type %d is invalid", value)
 			}
-			power = int(value)
+			if value >= 0 {
+				power = int(value)
+			}
 		}
 		next := int64(state.Powers[power]) + delta
 		if next < 0 {
@@ -4852,8 +4860,12 @@ func (s *session) luaPlayer() *scripting.Object {
 		if next > int64(state.MaxPowers[power]) {
 			next = int64(state.MaxPowers[power])
 		}
+		changed := uint32(next) != state.Powers[power]
 		state.Powers[power] = uint32(next)
-		s.sendPlayerUpdate()
+		if changed {
+			s.sendPlayerUpdate()
+			s.sendPlayerPowerUpdate(uint32(power), uint32(next))
+		}
 		return nil, nil
 	}
 	// EnergizeBySpell is Unit::EnergizeBySpell (Unit.cpp:6584-6596)
@@ -4911,24 +4923,31 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		power := int(playerPowerType(state))
 		if args[0] != nil {
-			value, err := luaUint32Arg(args, 0)
+			value, err := luaInt64Arg(args, 0)
 			if err != nil {
 				return nil, err
 			}
-			if value >= 7 {
+			if value < -1 || value >= 7 {
 				return nil, fmt.Errorf("power type %d is invalid", value)
 			}
-			power = int(value)
+			if value >= 0 {
+				power = int(value)
+			}
 		}
 		amt, err := luaUint32Arg(args, 1)
 		if err != nil {
 			return nil, err
 		}
 		state.MaxPowers[power] = amt
+		clamped := false
 		if state.Powers[power] > amt {
 			state.Powers[power] = amt
+			clamped = true
 		}
 		s.sendPlayerUpdate()
+		if clamped {
+			s.sendPlayerPowerUpdate(uint32(power), amt)
+		}
 		return nil, nil
 	}
 	// SetPowerType is Unit::SetPowerType (Unit.cpp:5523-5569) via
@@ -9126,12 +9145,17 @@ func luaNoArgs(value func() any) scripting.ObjectMethod {
 
 func playerPowerIndex(args []any, class uint8) (int, error) {
 	power := uint32(classPowerType(class))
-	if len(args) > 0 {
-		value, err := luaUint32Arg(args, 0)
+	if len(args) > 0 && args[0] != nil {
+		value, err := luaInt64Arg(args, 0)
 		if err != nil {
 			return 0, err
 		}
-		power = value
+		if value < -1 || value >= 7 {
+			return 0, fmt.Errorf("power type %d is invalid", value)
+		}
+		if value >= 0 {
+			power = uint32(value)
+		}
 	}
 	if power >= 7 {
 		return 0, fmt.Errorf("power type %d is invalid", power)

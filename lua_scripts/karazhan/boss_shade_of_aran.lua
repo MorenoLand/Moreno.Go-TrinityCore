@@ -340,9 +340,9 @@ onNormalCast = function(creature, guid)
             -- guard below reproduces the clamp instead of passing a
             -- negative to the bridge.
             if maxMana > 32000 then
-                creature:SetPower(POWER_MANA, maxMana - 32000)
+                creature:SetPower(maxMana - 32000, POWER_MANA)
             else
-                creature:SetPower(POWER_MANA, maxMana)
+                creature:SetPower(maxMana, POWER_MANA)
             end
             creature:CastSpell(creature, SPELL_POTION)
         end

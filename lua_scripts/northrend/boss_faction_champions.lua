@@ -743,8 +743,9 @@ end
 -- SetPowerType(POWER_ENERGY) + SetFullPower(POWER_ENERGY). The event
 -- schedules ride championEnterCombat; the base Reset's instance/team
 -- legs have no Lua-visible arms. SetPowerType fills the energy max
--- (100) per Creature::UpdateMaxPower, so SetFullPower is SetPower(3,
--- max 3) with the live max read (the snapshot fallback goes stale
+-- (100) per Creature::UpdateMaxPower, so SetFullPower is
+-- SetPower(GetMaxPower(3), 3) with the live max read (the snapshot
+-- fallback goes stale
 -- after a mid-handler type change). Only the rogue Reset sets a power
 -- type; no other class Reset touches one.
 local CHAMPION_EQUIPMENT = {
@@ -777,7 +778,7 @@ local function championReset(event, creature)
     end
     if entry == 34472 or entry == 34454 then
         creature:SetPowerType(3)
-        creature:SetPower(3, creature:GetMaxPower(3))
+        creature:SetPower(creature:GetMaxPower(3), 3)
     end
 end
 

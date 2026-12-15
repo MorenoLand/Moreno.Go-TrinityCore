@@ -2993,6 +2993,14 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	}
 	totalMana := uint32(baseMana) + intBonus + state.ItemManaBonus
 	state.MaxPowers = [7]uint32{totalMana, 1000, 0, 100, 0, 0, 1000}
+	// SetMaxPower clamps current down on every slot
+	// (Unit.cpp:9675-9676); the mana refill leg below may still
+	// top mana back up.
+	for p := 1; p < 7; p++ {
+		if state.Powers[p] > state.MaxPowers[p] {
+			state.Powers[p] = state.MaxPowers[p]
+		}
+	}
 	if state.Class != 1 && state.Class != 4 && state.Class != 6 {
 		if state.Powers[0] > totalMana || (state.XP == 0 && state.Level == 1) || state.Powers[0] == 0 {
 			state.Powers[0] = totalMana

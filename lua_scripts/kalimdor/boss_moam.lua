@@ -155,7 +155,7 @@ local function moamTick(creature, guid)
             endStonePhase(creature, guid)
         end
         creature:CastSpell(creature, SPELL_ARCANE_ERUPTION)
-        creature:SetPower(POWER_MANA, 0)
+        creature:SetPower(0, POWER_MANA)
     end
 end
 
@@ -196,7 +196,7 @@ local function onReset(event, creature)
     moamState[guid] = { stonePhase = false }
     -- C++ Reset() :73: me->SetPower(POWER_MANA, 0) — the meter zeroes on
     -- reset (after _Reset, before Initialize/schedule).
-    creature:SetPower(POWER_MANA, 0)
+    creature:SetPower(0, POWER_MANA)
     -- C++ Reset _Reset() leg (boss_moam.cpp:73; BossAI::_Reset
     -- ScriptedCreature.cpp:499-511: alive-gated and != DONE-gated;
     -- Go fires ev23 on the death path before ev4, moroes/algalon

@@ -1185,6 +1185,13 @@ type creatureMotion struct {
 	// pet_levelstats via getPetStats).
 	BaseMaxHealth uint32
 	BaseMaxPowers [7]uint32
+	// PowerMaxRefolded marks power slots whose max has been through
+	// the 35/132 aura refold: C++ Creature::UpdateMaxPower runs only
+	// for the misc-gated slot a 35/132 aura touches (and on remove),
+	// so an untouched slot keeps its spawn field (0 for rage/energy/
+	// runic on wild creatures) instead of jumping to the
+	// GetCreatePowerValue leg on an unrelated health-aura refold.
+	PowerMaxRefolded [7]bool
 }
 
 type waypointPoint struct {
@@ -3697,12 +3704,17 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 		if st.FlagsExtra&creatureFlagExtraIgnorePathfinding != 0 {
 			motion.ScriptUnitState |= unitStateIgnorePathfinding
 		}
+		// Creature::UpdateLevelDependantStats (Creature.cpp:1519-1530):
+		// SetCreateMana runs for every class; only paladin/mage get
+		// the max-mana field set (0 hides the bar otherwise). The bank
+		// carries create mana for all classes so a 35/132 mana aura
+		// refolds over it (Creature::UpdateMaxPower, StatSystem.cpp:1030).
+		motion.BaseMaxPowers[0] = st.Mana
 		if st.UnitClass == 2 || st.UnitClass == 8 {
 			motion.MaxPowers[0] = st.Mana
 			motion.Powers[0] = st.Mana
 			motion.MaxMana = st.Mana
 			motion.Mana = st.Mana
-			motion.BaseMaxPowers[0] = st.Mana
 		}
 		seedCreatureSpeedBanks(motion)
 		applyCreatureAddonToMotion(motion, addon)
@@ -12259,7 +12271,13 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// A veto skips the rest of the step; C++ movement generators run
 	// outside the veto, but Go's step fuses movement with the AI update,
 	// so the veto also pauses motion — documented delta.
-	if s != nil && s.Features != nil && s.Features.Scripts != nil {
+	// Charmed creatures lose the scripted AI: CreatureAI::OnCharmed
+	// (CreatureAI.cpp:54-70) schedules the AI change and PetAI ticks
+	// instead (Unit::UpdateCharmAI, Unit.cpp:9857-9899), so ev7 must
+	// not fire while plain-charmed. VehicleAI::OnCharmed
+	// (CombatAI.cpp:295) schedules nothing — a charmed vehicle keeps
+	// its AI (and ev7). Possessed already early-returned above.
+	if s != nil && s.Features != nil && s.Features.Scripts != nil && (!motion.Charmed || s.isVehicleAI(motion)) {
 		scripts := s.Features.Scripts
 		entryKind := "creature:" + strconv.FormatUint(uint64(motion.Entry), 10)
 		uniqueKind := "creature_unique:" + strconv.FormatUint(motion.GUID, 10) + ":" + strconv.FormatUint(uint64(motion.InstanceID), 10)
@@ -13085,7 +13103,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		}
 
 		if motion.BossAI != nil {
-			motion.BossAI.OnUpdate(ctx, s, motion, 200*time.Millisecond, players, now)
+			motion.BossAI.OnUpdate(ctx, s, motion, 100*time.Millisecond, players, now)
 		}
 
 		if len(motion.Spells) == 0 && s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {

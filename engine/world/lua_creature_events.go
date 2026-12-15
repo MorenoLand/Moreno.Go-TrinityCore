@@ -4328,37 +4328,64 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	}
 	// GetPower is Unit::GetPower (UnitMethods.h) over the live motion:
 	// the Powers array the SetPower bridge writes, read under motionMu.
-	// Validated 0-4 like SetPower (POWER_MANA..POWER_HAPPINESS); the
-	// gunship-cannon energy read (POWER_ENERGY=3) rides this.
+	// The type is optional (Eluna -1 = current power type), domain 0-6;
+	// the gunship-cannon energy read (POWER_ENERGY=3) rides this.
 	methods["GetPower"] = func(_ context.Context, args []any) ([]any, error) {
-		powerType, err := luaUint32Arg(args, 0)
-		if err != nil {
-			return nil, err
+		s.motionMu.Lock()
+		powerType := motion.PowerType
+		s.motionMu.Unlock()
+		if len(args) >= 1 && args[0] != nil {
+			value, err := luaInt64Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			if value < -1 || value >= 7 {
+				return nil, fmt.Errorf("power type %d is invalid", value)
+			}
+			if value >= 0 {
+				powerType = uint32(value)
+			}
 		}
-		if powerType > 4 {
-			return nil, fmt.Errorf("GetPower requires a power type 0-4, got %d", powerType)
+		if powerType >= 7 {
+			powerType = 0
 		}
 		s.motionMu.Lock()
 		defer s.motionMu.Unlock()
 		return []any{motion.Powers[powerType]}, nil
 	}
-	// SetPower is Unit::SetPower (Unit.cpp): writes UNIT_FIELD_POWER1+type,
-	// clamped to the type's max (C++ clamps via std::min against
-	// GetMaxPower), then broadcasts the update field. powerType is validated
-	// 0-4 (POWER_MANA..POWER_HAPPINESS).
+	// SetPower is Unit::SetPower (Unit.cpp:9616-9652) via Eluna
+	// (UnitMethods.h:1632): (amount, type = -1 for the current power),
+	// domain 0-6. The unchanged early-return precedes the clamp
+	// (Unit.cpp:9618-9623); the write broadcasts the update field and
+	// SMSG_POWER_UPDATE (Unit.cpp:9625-9629).
 	methods["SetPower"] = func(_ context.Context, args []any) ([]any, error) {
-		powerType, err := luaUint32Arg(args, 0)
-		if err != nil {
-			return nil, err
-		}
-		if powerType > 4 {
-			return nil, fmt.Errorf("SetPower requires a power type 0-4, got %d", powerType)
-		}
-		value, err := luaUint32Arg(args, 1)
+		value, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
 		s.motionMu.Lock()
+		powerType := motion.PowerType
+		s.motionMu.Unlock()
+		if len(args) >= 2 && args[1] != nil {
+			v, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if v < -1 || v >= 7 {
+				return nil, fmt.Errorf("power type %d is invalid", v)
+			}
+			if v >= 0 {
+				powerType = uint32(v)
+			}
+		}
+		if powerType >= 7 {
+			powerType = 0
+		}
+		s.motionMu.Lock()
+		if motion.Powers[powerType] == value {
+			s.motionMu.Unlock()
+			return nil, nil
+		}
 		if value > motion.MaxPowers[powerType] {
 			value = motion.MaxPowers[powerType]
 		}
@@ -4369,8 +4396,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			motion.Happiness = value
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): value})
+		s.sendCreaturePowerUpdate(mapID, instanceID, guid, x, y, z, phase, powerType, value)
 		return nil, nil
 	}
 	// SetPowerType is Unit::SetPowerType (Unit.cpp:5523-5569): the early
@@ -4508,6 +4537,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		s.motionMu.Lock()
 		next, gain := modifyPowerValue(motion.Powers[powerType], motion.MaxPowers[powerType], delta)
+		changed := next != motion.Powers[powerType]
 		motion.Powers[powerType] = next
 		if powerType == 0 {
 			motion.Mana = next
@@ -4515,8 +4545,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			motion.Happiness = next
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 		s.motionMu.Unlock()
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): next})
+		if changed {
+			// ModifyPower routes through SetPower (Unit.cpp:9616):
+			// values update + SMSG_POWER_UPDATE, unchanged early-out.
+			s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): next})
+			s.sendCreaturePowerUpdate(mapID, instanceID, guid, x, y, z, phase, powerType, next)
+		}
 		return []any{gain}, nil
 	}
 	// EnergizeBySpell is Unit::EnergizeBySpell (Unit.cpp:6584-6596)
@@ -4600,12 +4636,26 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// (Unit.cpp:9676-9677), so the power field rides along. Domain 0-6
 	// (the old 0-4 cap wrongly rejected RUNE/RUNIC_POWER).
 	methods["SetMaxPower"] = func(_ context.Context, args []any) ([]any, error) {
-		powerType, err := luaUint32Arg(args, 0)
-		if err != nil {
-			return nil, err
+		if len(args) < 2 {
+			return nil, fmt.Errorf("SetMaxPower requires a power type and amount")
 		}
-		if powerType > 6 {
-			return nil, fmt.Errorf("SetMaxPower requires a power type 0-6, got %d", powerType)
+		s.motionMu.Lock()
+		powerType := motion.PowerType
+		s.motionMu.Unlock()
+		if args[0] != nil {
+			v, err := luaInt64Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			if v < -1 || v >= 7 {
+				return nil, fmt.Errorf("power type %d is invalid", v)
+			}
+			if v >= 0 {
+				powerType = uint32(v)
+			}
+		}
+		if powerType >= 7 {
+			powerType = 0
 		}
 		value, err := luaUint32Arg(args, 1)
 		if err != nil {
@@ -4614,10 +4664,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		motion.MaxPowers[powerType] = value
 		updates := map[int]uint32{unitFieldMaxPower1 + int(powerType): value}
+		clamped := false
 		if motion.Powers[powerType] > value {
 			motion.Powers[powerType] = value
+			clamped = true
 			if powerType == 0 {
 				motion.Mana = value
+			} else if powerType == 4 {
+				motion.Happiness = value
 			}
 			updates[unitFieldPower1+int(powerType)] = value
 		}
@@ -4625,8 +4679,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			motion.MaxMana = value
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, updates)
+		if clamped {
+			// The clamp-down routes through SetPower
+			// (Unit.cpp:9675-9676): SMSG_POWER_UPDATE rides along.
+			s.sendCreaturePowerUpdate(mapID, instanceID, guid, x, y, z, phase, powerType, value)
+		}
 		return nil, nil
 	}
 	// AttackStop is Unit::AttackStop (Unit.cpp:5763-5787): when the

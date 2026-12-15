@@ -871,7 +871,7 @@ local function doSaurfangReset(creature)
     -- C++ Reset() :265: me->SetPower(POWER_ENERGY, 0) — the blood-power
     -- meter zeroes on reset (SPELL_ZERO_POWER's aura scripts are
     -- unbridged; the bridge writes the live power field).
-    creature:SetPower(POWER_ENERGY, 0)
+    creature:SetPower(0, POWER_ENERGY)
     -- C++ Reset(): DoCastSelf(ZERO_POWER/BLOOD_LINK/BLOOD_POWER/
     -- MARK_OF_THE_FALLEN_CHAMPION_S/RUNE_OF_BLOOD_S) are Reset-only
     -- (boss_deathbringer_saurfang.cpp). Alive-gated; the timer cancel and
@@ -1155,7 +1155,7 @@ local function saurfangDoAction(event, creature, action)
     end
     st.fallenChampionCastCount = (st.fallenChampionCastCount or 0) + 1
     creature:CastSpell(target, SPELL_MARK_OF_THE_FALLEN_CHAMPION)
-    creature:SetPower(POWER_ENERGY, 0)
+    creature:SetPower(0, POWER_ENERGY)
     local threshold = creature:Is25ManRaid() and 5 or 3
     if st.fallenChampionCastCount >= threshold then
         creature:SetData(DATA_MADE_A_MESS, 0)

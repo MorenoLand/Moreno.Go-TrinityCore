@@ -1993,12 +1993,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, updates)
 		return nil, nil
 	}
-	// SetPower is Unit::SetPower (UnitMethods.h:1632) for session
-	// creatures, following the player twin's C++-checked argument
-	// order (amount, type = -1 for the current power), not the
-	// handler twin's inverted (type, value) order: the value clamps
-	// to the type's max and broadcasts. Powers 0-6 are valid; the
-	// motion banks all seven, so runic power is real here too.
+	// SetPower is Unit::SetPower (Unit.cpp:9616-9652) via Eluna
+	// (UnitMethods.h:1632) for session creatures: (amount, type = -1
+	// for the current power), domain 0-6. The unchanged early-return
+	// precedes the clamp; the write broadcasts the update field and
+	// SMSG_POWER_UPDATE.
 	methods["SetPower"] = func(_ context.Context, args []any) ([]any, error) {
 		amt, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -2012,16 +2011,25 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		power := motion.PowerType
 		s.server.motionMu.Unlock()
 		if len(args) >= 2 && args[1] != nil {
-			value, err := luaUint32Arg(args, 1)
+			value, err := luaInt64Arg(args, 1)
 			if err != nil {
 				return nil, err
 			}
-			if value >= 7 {
+			if value < -1 || value >= 7 {
 				return nil, fmt.Errorf("power type %d is invalid", value)
 			}
-			power = value
+			if value >= 0 {
+				power = uint32(value)
+			}
+		}
+		if power >= 7 {
+			power = 0
 		}
 		s.server.motionMu.Lock()
+		if motion.Powers[power] == amt {
+			s.server.motionMu.Unlock()
+			return nil, nil
+		}
 		if amt > motion.MaxPowers[power] {
 			amt = motion.MaxPowers[power]
 		}
@@ -2032,9 +2040,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			motion.Happiness = amt
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 		s.server.motionMu.Unlock()
 		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 			map[int]uint32{unitFieldPower1 + int(power): amt})
+		s.server.sendCreaturePowerUpdate(mapID, instanceID, guid, x, y, z, phase, power, amt)
 		return nil, nil
 	}
 	// GetTotalAttackPowerValue([attackType]) is Unit::GetTotalAttackPowerValue
@@ -2081,14 +2091,19 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		power := motion.PowerType
 		s.server.motionMu.Unlock()
 		if len(args) >= 2 && args[1] != nil {
-			value, err := luaUint32Arg(args, 1)
+			value, err := luaInt64Arg(args, 1)
 			if err != nil {
 				return nil, err
 			}
-			if value >= 7 {
+			if value < -1 || value >= 7 {
 				return nil, fmt.Errorf("power type %d is invalid", value)
 			}
-			power = value
+			if value >= 0 {
+				power = uint32(value)
+			}
+		}
+		if power >= 7 {
+			power = 0
 		}
 		s.server.motionMu.Lock()
 		next := int64(motion.Powers[power]) + delta
@@ -2098,6 +2113,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if next > int64(motion.MaxPowers[power]) {
 			next = int64(motion.MaxPowers[power])
 		}
+		changed := uint32(next) != motion.Powers[power]
 		motion.Powers[power] = uint32(next)
 		if power == 0 {
 			motion.Mana = uint32(next)
@@ -2105,9 +2121,13 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			motion.Happiness = uint32(next)
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 		s.server.motionMu.Unlock()
-		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
-			map[int]uint32{unitFieldPower1 + int(power): uint32(next)})
+		if changed {
+			s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
+				map[int]uint32{unitFieldPower1 + int(power): uint32(next)})
+			s.server.sendCreaturePowerUpdate(mapID, instanceID, guid, x, y, z, phase, power, uint32(next))
+		}
 		return nil, nil
 	}
 	// SetMaxPower is Unit::SetMaxPower (Unit.cpp:9654-9678) for
@@ -2126,14 +2146,19 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		power := motion.PowerType
 		s.server.motionMu.Unlock()
 		if args[0] != nil {
-			value, err := luaUint32Arg(args, 0)
+			value, err := luaInt64Arg(args, 0)
 			if err != nil {
 				return nil, err
 			}
-			if value >= 7 {
+			if value < -1 || value >= 7 {
 				return nil, fmt.Errorf("power type %d is invalid", value)
 			}
-			power = value
+			if value >= 0 {
+				power = uint32(value)
+			}
+		}
+		if power >= 7 {
+			power = 0
 		}
 		amt, err := luaUint32Arg(args, 1)
 		if err != nil {
@@ -2142,10 +2167,14 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.motionMu.Lock()
 		motion.MaxPowers[power] = amt
 		updates := map[int]uint32{unitFieldMaxPower1 + int(power): amt}
+		clamped := false
 		if motion.Powers[power] > amt {
 			motion.Powers[power] = amt
+			clamped = true
 			if power == 0 {
 				motion.Mana = amt
+			} else if power == 4 {
+				motion.Happiness = amt
 			}
 			updates[unitFieldPower1+int(power)] = amt
 		}
@@ -2153,15 +2182,18 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			motion.MaxMana = amt
 		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 		s.server.motionMu.Unlock()
 		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, updates)
+		if clamped {
+			s.server.sendCreaturePowerUpdate(mapID, instanceID, guid, x, y, z, phase, power, amt)
+		}
 		return nil, nil
 	}
 	// SetPowerType is Unit::SetPowerType (Unit.cpp:5523-5569) via
 	// Eluna (UnitMethods.h:1721) for session creatures: the
 	// handler twin's leg over the re-resolved motion (silent no-op
-	// when gone), with the C++ 0-6 domain instead of the handler
-	// twin's 0-4 cap (the session power trio already serves 0-6).
+	// when gone), domain 0-6 like the handler twin.
 	// The early return on an unchanged type, the
 	// GetCreatePowerValue max legs (Unit.cpp:9679-9701: ENERGY
 	// 100, RAGE 1000, FOCUS 100 / HAPPINESS 1050000 for hunter pets (0 otherwise),

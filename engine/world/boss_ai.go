@@ -159,10 +159,14 @@ func fireDealHealAIHooks(ctx context.Context, s *Server, victim, healer *creatur
 	if victim != nil && addhealth != nil {
 		s.smartHealReceived(ctx, victim, healerGUID, *addhealth)
 	}
-	if victim != nil && victim.BossAI != nil {
+	// A charmed creature's top AI is PetAI, not its scripted AI
+	// (CreatureAI::OnCharmed -> ScheduleAIChange -> UpdateCharmAI,
+	// Unit.cpp:9857-9899), so the native hooks stay silent while
+	// charmed; VehicleAI schedules no change (CombatAI.cpp:295).
+	if victim != nil && victim.BossAI != nil && (!victim.Charmed || s.isVehicleAI(victim)) {
 		victim.BossAI.HealReceived(ctx, s, victim, healerGUID, addhealth)
 	}
-	if healer != nil && healer.BossAI != nil {
+	if healer != nil && healer.BossAI != nil && (!healer.Charmed || s.isVehicleAI(healer)) {
 		healer.BossAI.HealDone(ctx, s, healer, victimGUID, addhealth)
 	}
 	// Lua-scripted bosses have no BossAI, so they observe heals only through
@@ -180,7 +184,7 @@ func fireDealHealAIHooks(ctx context.Context, s *Server, victim, healer *creatur
 // carries no AI model, so the hook is skipped there (C++ always has an
 // AI; players and pet motions have none in Go).
 func fireDealDamageAIHooks(ctx context.Context, s *Server, victim, attacker *creatureMotion, attackerGUID, victimGUID uint64, damage *uint32) {
-	if victim != nil && victim.BossAI != nil {
+	if victim != nil && victim.BossAI != nil && (!victim.Charmed || s.isVehicleAI(victim)) {
 		victim.BossAI.OnDamageTaken(ctx, s, victim, attackerGUID, damage)
 	}
 	// SmartAI::DamageTaken (SmartAI.cpp:626-636): after the DAMAGED event
@@ -207,7 +211,7 @@ func fireDealDamageAIHooks(ctx context.Context, s *Server, victim, attacker *cre
 			*damage = victim.Health - level
 		}
 	}
-	if attacker != nil && attacker.BossAI != nil {
+	if attacker != nil && attacker.BossAI != nil && (!attacker.Charmed || s.isVehicleAI(attacker)) {
 		attacker.BossAI.DamageDealt(ctx, s, attacker, victimGUID, damage)
 	}
 }
