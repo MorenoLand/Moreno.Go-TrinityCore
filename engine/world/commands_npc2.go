@@ -1820,7 +1820,7 @@ func (s *session) handleNPCTame(ctx context.Context) bool {
 		return true
 	}
 	s.server.motionMu.Lock()
-	entry, creatureLevel := motion.Entry, motion.Level
+	entry, creatureLevel, displayID := motion.Entry, motion.Level, motion.DisplayID
 	s.server.motionMu.Unlock()
 	if s.player.PetGUID != 0 {
 		s.sendSysMessage("You already have a pet.")
@@ -1853,7 +1853,7 @@ func (s *session) handleNPCTame(ctx context.Context) bool {
 	// CreateTamedPetFrom returning null reports LANG_CREATURE_NON_TAMEABLE
 	// (cs_npc.cpp:1088-1093); the Go creation fails on the character_pet
 	// INSERT.
-	if !s.createTamedPetFromEntry(ctx, s.server.CharactersStore.DB, 0, entry, petLevel) {
+	if !s.createTamedPetFromEntry(ctx, s.server.CharactersStore.DB, 0, entry, petLevel, displayID) {
 		s.sendSysMessage(fmt.Sprintf("Creature %d is not tameable.", entry))
 		return true
 	}

@@ -561,6 +561,26 @@ func (s *Store) CreatureFamilyPetFoodMask(familyID uint32) (uint32, bool, error)
 	return mask, err == nil, err
 }
 
+// CreatureFamilyName mirrors CreatureFamilyEntry.Name[locale]
+// (DBCStructure.h:504, Name[16] at fields 10-25; enUS is field 10), the
+// name Pet::CreateBaseAtCreature/CreateBaseAtCreatureInfo stamps on a
+// tamed pet (Pet.cpp:797-800, 814-815).
+func (s *Store) CreatureFamilyName(familyID uint32) (string, bool, error) {
+	if familyID == 0 {
+		return "", false, nil
+	}
+	file, err := s.File("CreatureFamily")
+	if err != nil {
+		return "", false, err
+	}
+	record, found := file.Find(familyID)
+	if !found {
+		return "", false, nil
+	}
+	name, err := record.String(10)
+	return name, err == nil, err
+}
+
 // CreatureFamilyPetTalentType mirrors CreatureFamilyEntry.PetTalentType
 // (DBCStructure.h:502, column 8): the hunter-pet talent tree index
 // (ferocity/tenacity/cunning), or a negative value for non-hunter families.

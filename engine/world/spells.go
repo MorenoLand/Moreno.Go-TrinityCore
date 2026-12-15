@@ -9075,30 +9075,38 @@ func (s *session) checkAuraBouncedCastAt(spell wotlk.Spell, index int, target pr
 	return 0
 }
 
+// implicitTargetIsArea mirrors SpellImplicitTargetInfo::IsArea
+// (SpellInfo.cpp:72-75): selection category AREA or CONE in the
+// SpellImplicitTargetInfo::_data table (SpellInfo.cpp:218-330) —
+// 7/8 SRC/DEST_AREA_ENTRY, 15/16 SRC/DEST_AREA_ENEMY, 20 CASTER_AREA_PARTY,
+// 24/54/104 CONE_ENEMY, 30/31 SRC/DEST_AREA_ALLY, 33/34 SRC/DEST_AREA_PARTY,
+// 37 LASTTARGET_AREA_PARTY, 51/52 GAMEOBJECT_SRC/DEST_AREA,
+// 56 CASTER_AREA_RAID, 59 CONE_ALLY, 60 CONE_ENTRY,
+// 61 TARGET_AREA_RAID_CLASS, 93 CORPSE_SRC_AREA_ENEMY, 108 GAMEOBJECT_CONE.
+func implicitTargetIsArea(target uint32) bool {
+	switch target {
+	case 7, 8, 15, 16, 20, 24, 30, 31, 33, 34, 37, 51, 52, 54, 56, 59, 60, 61, 93, 104, 108:
+		return true
+	}
+	return false
+}
+
 // spellEffectTargetsArea mirrors SpellEffectInfo::IsTargetingArea
 // (SpellInfo.cpp:380-383) for a single effect: TargetA.IsArea() ||
-// TargetB.IsArea() (SpellInfo.cpp:388-391 — selection category AREA or
-// CONE), via the same target-type lists as spellInfoTargetsArea.
+// TargetB.IsArea().
 func spellEffectTargetsArea(eff wotlk.SpellEffect) bool {
-	return isAreaEnemyTargetType(eff.ImplicitTargetA) || isAreaEnemyTargetType(eff.ImplicitTargetB) ||
-		isFriendlyAreaTargetType(eff.ImplicitTargetA) || isFriendlyAreaTargetType(eff.ImplicitTargetB) ||
-		isRefCenteredAreaTargetType(eff.ImplicitTargetA) || isRefCenteredAreaTargetType(eff.ImplicitTargetB) ||
-		isFriendlyConeTargetType(eff.ImplicitTargetA) || isFriendlyConeTargetType(eff.ImplicitTargetB)
+	return implicitTargetIsArea(eff.ImplicitTargetA) || implicitTargetIsArea(eff.ImplicitTargetB)
 }
 
 // spellInfoTargetsArea mirrors SpellInfo::IsTargetingArea
 // (SpellInfo.cpp:1039-1045): any non-NONE effect whose implicit target A
-// or B has AREA or CONE selection category, via the same target-type lists
-// the periodic-mana-leech leg uses for SpellEffectInfo::IsTargetingArea.
+// or B has AREA or CONE selection category.
 func spellInfoTargetsArea(spell wotlk.Spell) bool {
 	for _, eff := range spell.Effects {
 		if eff.Effect == 0 {
 			continue
 		}
-		if isAreaEnemyTargetType(eff.ImplicitTargetA) || isAreaEnemyTargetType(eff.ImplicitTargetB) ||
-			isFriendlyAreaTargetType(eff.ImplicitTargetA) || isFriendlyAreaTargetType(eff.ImplicitTargetB) ||
-			isRefCenteredAreaTargetType(eff.ImplicitTargetA) || isRefCenteredAreaTargetType(eff.ImplicitTargetB) ||
-			isFriendlyConeTargetType(eff.ImplicitTargetA) || isFriendlyConeTargetType(eff.ImplicitTargetB) {
+		if spellEffectTargetsArea(eff) {
 			return true
 		}
 	}
@@ -23363,13 +23371,39 @@ func (s *session) spellMaxTicks(spell wotlk.Spell) uint32 {
 // periodics, +1 with ATTR5_START_PERIODIC_AT_APPLY. The last periodic effect
 // wins, matching the C++ assignment. The creature proc path (boss_ai.go)
 // reuses it exactly — the session twin delegates here.
+// spellInfoDuration mirrors SpellInfo::GetDuration (SpellInfo.cpp:3077-3082):
+// the raw SpellDuration.dbc Duration column, absolute value, -1 for infinite,
+// and -1 for a passive spell with no duration entry (0 otherwise). The
+// level-scaled, MaxDuration-clamped SpellDuration accessor is the
+// aura-duration path; the coefficient legs (Unit::GetCastingTimeForBonus /
+// CalculateDefaultCoefficient) and GetMaxTicks read GetDuration directly.
+func (srv *Server) spellInfoDuration(spell wotlk.Spell) int32 {
+	if srv == nil || srv.Data == nil {
+		return 0
+	}
+	if spell.DurationIndex == 0 {
+		if spell.Attributes&spellAttr0Passive != 0 {
+			return -1
+		}
+		return 0
+	}
+	dur, ok, err := srv.Data.SpellDurationBase(spell.DurationIndex)
+	if err != nil || !ok {
+		if spell.Attributes&spellAttr0Passive != 0 {
+			return -1
+		}
+		return 0
+	}
+	return dur
+}
+
 func (s *Server) serverSpellMaxTicks(spell wotlk.Spell) uint32 {
 	var total uint32
 	if s == nil || s.Data == nil {
 		return 0
 	}
-	dur, ok, err := s.Data.SpellDuration(spell.DurationIndex, 1)
-	if err != nil || !ok || dur <= 0 {
+	dur := s.spellInfoDuration(spell)
+	if dur <= 0 {
 		return 0
 	}
 	for _, eff := range spell.Effects {
@@ -23398,9 +23432,8 @@ func (s *Server) serverSpellMaxTicks(spell wotlk.Spell) uint32 {
 // (Unit.cpp:10879-10976): the cast-time distribution over direct/DoT
 // portions, the AoE halving, the leech halving, and the -5%-per-extra-effect
 // decay, in C++ uint32 arithmetic. The creature instant-cast arm
-// (casttime 0 on a non-pet creature -> 3500) never fires on this call graph —
-// the coefficient legs only run for player casters — and the npcbot carve-out
-// has no Go model.
+// (casttime 0 on a non-pet, non-NPCBot creature -> 3500) never fires on
+// this call graph — the coefficient legs here only run for player casters.
 func (s *session) spellCastingTimeForBonus(spell wotlk.Spell, isDot bool, castingTime uint32) uint32 {
 	if castingTime > 7000 {
 		castingTime = 7000
@@ -23416,12 +23449,7 @@ func (s *session) spellCastingTimeForBonus(spell wotlk.Spell, isDot bool, castin
 	var effects uint8
 	directDamage := false
 	areaEffect := false
-	var duration int32
-	if s.server != nil && s.server.Data != nil {
-		if dur, ok, err := s.server.Data.SpellDuration(spell.DurationIndex, 1); err == nil && ok {
-			duration = dur
-		}
-	}
+	duration := s.server.spellInfoDuration(spell)
 
 	for _, eff := range spell.Effects {
 		switch eff.Effect {
@@ -23520,12 +23548,7 @@ func (s *session) calcCastTimeForBonus(spell wotlk.Spell) uint32 {
 
 func (s *session) defaultSpellDamageCoefficient(spell wotlk.Spell, isDot bool) float64 {
 	dotFactor := 1.0
-	var duration int32
-	if s.server != nil && s.server.Data != nil {
-		if dur, ok, err := s.server.Data.SpellDuration(spell.DurationIndex, 1); err == nil && ok {
-			duration = dur
-		}
-	}
+	duration := s.server.spellInfoDuration(spell)
 	if isDot {
 		if !isChanneledSpell(spell) && duration > 0 {
 			dotFactor = float64(duration) / 15000.0
@@ -23537,9 +23560,10 @@ func (s *session) defaultSpellDamageCoefficient(spell wotlk.Spell, isDot bool) f
 
 	var castingTime uint32
 	if isChanneledSpell(spell) {
-		if duration > 0 {
-			castingTime = uint32(duration)
-		}
+		// Unit.cpp:11026: the int32 duration converts to the uint32
+		// CastingTime parameter, so an infinite (-1) channel clamps to
+		// 7000 in GetCastingTimeForBonus, not the 1500 floor.
+		castingTime = uint32(duration)
 	} else {
 		// SpellInfo::CalcCastTime (SpellInfo.cpp:3097-3105): the null-spell
 		// form carries the REQ_AMMO +500 on top of the DBC base.
@@ -26014,8 +26038,8 @@ func (s *session) weaponSpellDamageDonePlayer(ctx context.Context, spell wotlk.S
 // attackPowerMultiplier mirrors Unit::GetAPMultiplier (Unit.cpp:11034-11071):
 // the weapon-speed factor converting attack-power bonus into flat weapon
 // damage. Non-normalized swings use the equipped weapon's delay; normalized
-// swings use the subclass table (3.3/2.8/2.4/1.7); a missing or broken weapon
-// (equippedWeaponInstance reports broken weapons as absent, a Go-only carve-out)
+// swings use the subclass table (3.3/2.8/2.4/1.7); a missing, broken, or
+// disarmed weapon (GetWeaponForAttack(attType, true), Player.cpp:10083-10109)
 // falls back to BASE_ATTACK_TIME/1000 = 2.0 like the C++ !weapon arm. Feral
 // forms without normalization use the live attack time. The caster on this
 // path is always the player session, so the TYPEID_PLAYER arm is the live one.
@@ -26033,9 +26057,6 @@ func (s *session) attackPowerMultiplier(ctx context.Context, attType protocol.We
 		attackTime, slot = s.player.RangedAttackTime, equipSlotRanged
 	}
 	if feral && !normalized {
-		if attackTime == 0 {
-			return baseAttackTimeMs / 1000.0
-		}
 		return float64(attackTime) / 1000.0
 	}
 	// Feral forms never see the weapon here either: normalized or not,
@@ -26058,9 +26079,6 @@ func (s *session) attackPowerMultiplier(ctx context.Context, attType protocol.We
 		return baseAttackTimeMs / 1000.0
 	}
 	if !normalized {
-		if tmpl.Delay == 0 {
-			return baseAttackTimeMs / 1000.0
-		}
 		return float64(tmpl.Delay) / 1000.0
 	}
 	switch tmpl.SubClass {
@@ -26075,9 +26093,6 @@ func (s *session) attackPowerMultiplier(ctx context.Context, attType protocol.We
 	case itemSubclassWeaponDagger:
 		return 1.7
 	default:
-		if tmpl.Delay == 0 {
-			return baseAttackTimeMs / 1000.0
-		}
 		return float64(tmpl.Delay) / 1000.0
 	}
 }
@@ -26956,7 +26971,7 @@ func (srv *Server) creatureHealingDoneFlatEx(casterKey creatureAuraKey, casterLe
 			}
 		}
 		if coeff < 0 {
-			coeff = srv.creatureDefaultHealingCoefficient(spell, isDot) * 1.88
+			coeff = srv.creatureDefaultHealingCoefficient(spell, isDot, srv.findCreatureMotion(casterKey.Map, casterKey.InstanceID, casterKey.GUID)) * 1.88
 		}
 		factor := spellCoefficientLevelFactor(spell, casterLevel) * float64(stack)
 		if modOwner != nil {
@@ -27022,17 +27037,14 @@ func (srv *Server) creatureHealingDoneFlatEx(casterKey creatureAuraKey, casterLe
 // non-pet instant-cast 3500 arm, the 1500..7000 clamp, the DOT 3500 seed,
 // the hybrid direct/over-time split, area halving, leech halving and the
 // -5%-per-extra-effect decay, plus the DOT duration/tick factor. The
-// caller multiplies by 1.88 for healing (Unit.cpp:7592). A pet caster
-// takes the clamp path instead of the instant arm; this funnel serves
-// wild-creature direct heals, so the non-pet form is the live one.
-func (srv *Server) creatureDefaultHealingCoefficient(spell wotlk.Spell, isDot bool) float64 {
+// caller multiplies by 1.88 for healing (Unit.cpp:7592). A pet or NPCBot
+// caster takes the clamp path instead of the instant arm
+// (Unit.cpp:10882-10887); a nil motion keeps the wild-creature form.
+func (srv *Server) creatureDefaultHealingCoefficient(spell wotlk.Spell, isDot bool, m *creatureMotion) float64 {
 	if srv == nil || srv.Data == nil {
 		return 0
 	}
-	var duration int32
-	if dur, ok, err := srv.Data.SpellDuration(spell.DurationIndex, 1); err == nil && ok {
-		duration = dur
-	}
+	duration := srv.spellInfoDuration(spell)
 	dotFactor := 1.0
 	if isDot {
 		if !isChanneledSpell(spell) && duration > 0 {
@@ -27044,9 +27056,7 @@ func (srv *Server) creatureDefaultHealingCoefficient(spell wotlk.Spell, isDot bo
 	}
 	var castingTime uint32
 	if isChanneledSpell(spell) {
-		if duration > 0 {
-			castingTime = uint32(duration)
-		}
+		castingTime = uint32(duration)
 	} else if ct, ok, err := srv.Data.SpellCastTime(spell.CastingTimeIndex); err == nil && ok {
 		castTime := int32(ct)
 		if spell.Attributes&spellAttr0ReqAmmo != 0 && spell.AttributesEx1&spellAttr2AutorepeatFlag == 0 {
@@ -27056,7 +27066,7 @@ func (srv *Server) creatureDefaultHealingCoefficient(spell wotlk.Spell, isDot bo
 			castingTime = uint32(castTime)
 		}
 	}
-	castingTime = srv.creatureCastingTimeForBonus(spell, isDot, castingTime, duration)
+	castingTime = srv.creatureCastingTimeForBonus(spell, isDot, castingTime, duration, m == nil || (!motionIsPet(m) && m.FlagsExtra&npcbotCreatureFlagMask == 0))
 	return (float64(castingTime) / 3500.0) * dotFactor
 }
 
@@ -27064,8 +27074,8 @@ func (srv *Server) creatureDefaultHealingCoefficient(spell wotlk.Spell, isDot bo
 // (Unit.cpp:10879-10976) for a non-pet creature caster: instant casts
 // return 3500 outright (before any distribution leg), the rest follows
 // the player twin spellCastingTimeForBonus.
-func (srv *Server) creatureCastingTimeForBonus(spell wotlk.Spell, isDot bool, castingTime uint32, duration int32) uint32 {
-	if castingTime == 0 {
+func (srv *Server) creatureCastingTimeForBonus(spell wotlk.Spell, isDot bool, castingTime uint32, duration int32, instantArm bool) uint32 {
+	if castingTime == 0 && instantArm {
 		return 3500
 	}
 	if castingTime > 7000 {
@@ -59612,9 +59622,25 @@ func weaponDmgParamsForSpell(spell wotlk.Spell, casterLevel uint32) weaponDmgPar
 // (Class == ITEM_CLASS_WEAPON) and not broken (Item::IsBroken). Reports
 // false when no usable weapon is equipped — C++ then falls back to
 // BASE_ATTACK_TIME.
-func (s *session) equippedWeaponSubclass(ctx context.Context, attType protocol.WeaponAttackType) (uint32, bool) {
+func (s *session) equippedWeaponSubclass(ctx context.Context, attType protocol.WeaponAttackType) (uint32, uint32, bool) {
 	if s == nil || s.player == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return 0, false
+		return 0, 0, false
+	}
+	// GetUseableItemByPos -> CanUseAttackType (Player.cpp:10045-10050,
+	// Unit.cpp:2462-2475): a disarmed slot reads as no weapon.
+	switch attType {
+	case protocol.OffAttack:
+		if s.player.UnitFlags2&unitFlag2DisarmOffhand != 0 {
+			return 0, 0, false
+		}
+	case protocol.RangedAttack:
+		if s.player.UnitFlags2&unitFlag2DisarmRanged != 0 {
+			return 0, 0, false
+		}
+	default:
+		if s.player.UnitFlags&unitFlagDisarmed != 0 {
+			return 0, 0, false
+		}
 	}
 	slot := int64(equipSlotMainhand)
 	switch attType {
@@ -59629,19 +59655,19 @@ func (s *session) equippedWeaponSubclass(ctx context.Context, attType protocol.W
 		JOIN item_instance ii ON ii.guid = ci.item
 		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`,
 		s.playerGUID, slot).Scan(&instanceGUID, &itemEntry); err != nil || itemEntry <= 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	weapon, ok := s.server.getItemStoreTemplateInfo(ctx, uint32(itemEntry))
 	if !ok || weapon.Class != itemClassWeapon {
-		return 0, false
+		return 0, 0, false
 	}
 	var durability int64
 	if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
 		`SELECT COALESCE(durability, 0) FROM item_instance WHERE guid = ? LIMIT 1`,
 		instanceGUID).Scan(&durability); err == nil && weapon.MaxDurability > 0 && durability == 0 {
-		return 0, false
+		return 0, 0, false
 	}
-	return weapon.SubClass, true
+	return weapon.SubClass, weapon.Delay, true
 }
 
 // normalizedAPMultiplier mirrors Unit::GetAPMultiplier (Unit.cpp:11034) with
@@ -59657,7 +59683,7 @@ func (s *session) normalizedAPMultiplier(ctx context.Context, attType protocol.W
 	if s != nil && s.player != nil && s.player.isInFeralForm() {
 		return 2.0
 	}
-	subclass, ok := s.equippedWeaponSubclass(ctx, attType)
+	subclass, delay, ok := s.equippedWeaponSubclass(ctx, attType)
 	if !ok {
 		return 2.0
 	}
@@ -59676,20 +59702,8 @@ func (s *session) normalizedAPMultiplier(ctx context.Context, attType protocol.W
 	default:
 		// Unit::GetAPMultiplier (Unit.cpp:11034-11063): an unlisted
 		// subclass falls through to the weapon Delay / 1000 — the 2.0
-		// above is only the no-weapon BASE_ATTACK_TIME arm. The
-		// player's attack-time fields carry the weapon delay (set from
-		// the template Delay at stat-calc time, no haste mutation).
-		if s == nil || s.player == nil {
-			return 2.0
-		}
-		switch attType {
-		case protocol.OffAttack:
-			return float64(s.player.OffhandAttackTime) / 1000.0
-		case protocol.RangedAttack:
-			return float64(s.player.RangedAttackTime) / 1000.0
-		default:
-			return float64(s.player.AttackTime) / 1000.0
-		}
+		// above is only the no-weapon BASE_ATTACK_TIME arm.
+		return float64(delay) / 1000.0
 	}
 }
 

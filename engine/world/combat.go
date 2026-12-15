@@ -4061,12 +4061,7 @@ func (s *Server) creatureSpellDamageRankMod(m *creatureMotion, spell wotlk.Spell
 // session twin's distribution logic (server-only reads) via a bare session.
 func (s *Server) creatureDefaultSpellCoefficient(m *creatureMotion, spell wotlk.Spell, isDot, heal bool) float64 {
 	dotFactor := 1.0
-	var duration int32
-	if s != nil && s.Data != nil {
-		if dur, ok, err := s.Data.SpellDuration(spell.DurationIndex, 1); err == nil && ok {
-			duration = dur
-		}
-	}
+	duration := s.spellInfoDuration(spell)
 	if isDot {
 		if !isChanneledSpell(spell) && duration > 0 {
 			dotFactor = float64(duration) / 15000.0
@@ -4077,14 +4072,12 @@ func (s *Server) creatureDefaultSpellCoefficient(m *creatureMotion, spell wotlk.
 	}
 	var castingTime uint32
 	if isChanneledSpell(spell) {
-		if duration > 0 {
-			castingTime = uint32(duration)
-		}
+		castingTime = uint32(duration)
 	} else if s != nil {
 		castingTime = (&session{server: s}).calcCastTimeForBonus(spell)
 	}
 	var coeff float64
-	if castingTime == 0 && m != nil && !motionIsPet(m) {
+	if castingTime == 0 && m != nil && !motionIsPet(m) && m.FlagsExtra&npcbotCreatureFlagMask == 0 {
 		coeff = dotFactor // 3500 / 3500
 	} else if s != nil {
 		coeff = (&session{server: s}).defaultSpellDamageCoefficient(spell, isDot)

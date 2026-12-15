@@ -110,15 +110,13 @@ func (s *session) petCommandMotion(ts *session) *creatureMotion {
 // the selected creature (castCommandSelectedCreature twin; a player
 // selection resolves to no motion, like getSelectedCreature returning null)
 // must not be a pet, its creature_template family must not be NONE, and the
-// invoker must not already have a live pet. The original is despawned
-// (tame precedent) and the pet is created via createTamedPetFromEntry with
-// CreatedBySpell 0. The command level is the C++ command formula — the
-// invoker's level, or invoker level - 5 when the creature is below that —
-// NOT the tame formula (tame keeps the creature's level floored at
-// invoker level - 5). C++ has no class gate here (unlike the hunter-only
-// tame spell), and InitTalentForLevel stays unmodeled; the playerLevel < 5
-// uint8 underflow wrap in the C++ formula is avoided (Go floors at the
-// invoker's level). The level-1-then-level visual (SetUInt32Value(level-1),
+// invoker must not already have a live pet. The pet is created via
+// createTamedPetFromEntry with CreatedBySpell 0 and the original is
+// despawned after success (cs_pet.cpp:98-101). The pet level is
+// CreateTamedPetFrom's formula (Unit.cpp:11092): the creature's level
+// floored at invoker level - 5. C++ has no class gate here (unlike the
+// hunter-only tame spell), and InitTalentForLevel stays unmodeled. The
+// level-1-then-level visual (SetUInt32Value(level-1),
 // AddToMap, SetUInt32Value(level), cs_pet.cpp:110-116) stays unmodeled:
 // createTamedPetFromEntry spawns at the final level.
 func (s *session) handlePetCreateCommand(ctx context.Context) bool {
@@ -157,12 +155,34 @@ func (s *session) handlePetCreateCommand(ctx context.Context) bool {
 		s.sendSysMessage("You already have a pet")
 		return true
 	}
+	// Unit::InitTamedPet (Unit.cpp:11126-11129) refuses when the stable
+	// holds a current or unslotted hunter pet; C++ then dereferences the
+	// null pet (cs_pet.cpp:98-116), Go refuses cleanly instead.
+	if s.hasStabledHunterPet(ctx) {
+		s.sendSysMessage("This creature cannot be tamed.")
+		return true
+	}
+	if s.server.CharactersStore == nil {
+		return true
+	}
+	cdb := s.server.CharactersStore.DB
+	if cdb == nil {
+		return true
+	}
 	playerLevel := uint32(s.player.Level)
-	petLevel := playerLevel
-	if playerLevel >= 5 && motion.Level < playerLevel-5 {
+	// Unit::CreateTamedPetFrom (Unit.cpp:11092): the creature's level,
+	// floored at owner level - 5.
+	petLevel := motion.Level
+	if motion.Level+5 < playerLevel {
 		petLevel = playerLevel - 5
 	}
 	targetGUID := motion.GUID
+	// cs_pet.cpp:98-101 creates first and despawns the original after;
+	// a failed creation leaves the creature standing.
+	if !s.createTamedPetFromEntry(ctx, cdb, 0, entry, petLevel, motion.DisplayID) {
+		s.sendSysMessage("This creature cannot be tamed.")
+		return true
+	}
 	s.sendDestroyObject(targetGUID, false)
 	s.server.motionMu.Lock()
 	delete(s.server.motionMapLocked(s.player.Map, s.player.InstanceID), targetGUID)
@@ -171,14 +191,6 @@ func (s *session) handlePetCreateCommand(ctx context.Context) bool {
 	destroyBuf.WriteU64(targetGUID)
 	destroyBuf.WriteU8(0)
 	s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes())
-	if s.server.CharactersStore == nil {
-		return true
-	}
-	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
-		return true
-	}
-	s.createTamedPetFromEntry(ctx, cdb, 0, entry, petLevel)
 	return true
 }
 

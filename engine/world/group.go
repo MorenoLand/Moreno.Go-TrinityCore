@@ -890,16 +890,75 @@ func (s *Server) flushGroupMemberStats(ctx context.Context, now time.Time) {
 		return
 	}
 	s.sessionsMu.RLock()
-	due := make([]*session, 0, len(s.sessions))
+	grouped := make([]*session, 0, len(s.sessions))
 	for sess := range s.sessions {
-		if sess.playerLoaded && sess.player != nil && sess.groupID != 0 && !now.Before(sess.groupStatsDue) {
-			due = append(due, sess)
+		if sess.playerLoaded && sess.player != nil && sess.groupID != 0 {
+			grouped = append(grouped, sess)
 		}
 	}
 	s.sessionsMu.RUnlock()
-	for _, sess := range due {
-		sess.flushGroupMemberStatsOnce(ctx, now)
+	for _, sess := range grouped {
+		sess.observeGroupAuraChanges()
+		if !now.Before(sess.groupStatsDue) {
+			sess.flushGroupMemberStatsOnce(ctx, now)
+		}
 	}
+}
+
+// observeGroupAuraChanges accumulates Unit::UpdateAuraForGroup
+// (Unit.cpp:10974-10999) changed slots since the last observation: the
+// grouped player's visible auras and the controlled pet's (SUMMON_PET /
+// HUNTER_PET, Pet.h:53) when its owner is grouped. Slots >= 64 still set
+// the group flag; the raid mask bit is slot&63, matching the compiled
+// 1<<slot shift, and the entry loop caps at MAX_AURAS_GROUP_UPDATE.
+func (s *session) observeGroupAuraChanges() {
+	if s.server == nil || s.player == nil {
+		return
+	}
+	cur := make(map[uint8]uint32)
+	for _, aura := range s.loadedAuras() {
+		if clientVisibleAura(aura) {
+			cur[aura.Slot] = aura.SpellID
+		}
+	}
+	petCur := make(map[uint8]uint32)
+	if s.player.PetGUID != 0 {
+		controlled := true
+		if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, s.player.PetGUID); motion != nil {
+			controlled = motion.PetType == petTypeSummon || motion.PetType == petTypeHunter
+		}
+		if controlled {
+			s.server.auraMu.Lock()
+			for _, aura := range s.server.activeCreatureAuras[creatureAuraKeyForPlayer(*s.player, s.player.PetGUID)] {
+				if clientVisibleAura(aura) {
+					petCur[aura.Slot] = aura.SpellID
+				}
+			}
+			s.server.auraMu.Unlock()
+		}
+	}
+	if !s.grpAuraSeenInit {
+		s.grpAuraSeen, s.grpPetAuraSeen = cur, petCur
+		s.grpAuraSeenInit = true
+		return
+	}
+	accumulate := func(prev, next map[uint8]uint32, mask *uint64, pending *bool) {
+		for slot, spellID := range next {
+			if prev[slot] != spellID {
+				*pending = true
+				*mask |= uint64(1) << (slot & 63)
+			}
+		}
+		for slot := range prev {
+			if _, ok := next[slot]; !ok {
+				*pending = true
+				*mask |= uint64(1) << (slot & 63)
+			}
+		}
+	}
+	accumulate(s.grpAuraSeen, cur, &s.grpAuraPendMask, &s.grpAuraPend)
+	accumulate(s.grpPetAuraSeen, petCur, &s.grpPetAuraPendMask, &s.grpPetAuraPend)
+	s.grpAuraSeen, s.grpPetAuraSeen = cur, petCur
 }
 
 func (s *session) flushGroupMemberStatsOnce(ctx context.Context, now time.Time) {
@@ -911,13 +970,39 @@ func (s *session) flushGroupMemberStatsOnce(ctx context.Context, now time.Time) 
 	if !s.groupStatsInit {
 		s.groupStatsSnapshot = cur
 		s.groupStatsInit = true
+		s.grpAuraPendMask, s.grpPetAuraPendMask = 0, 0
+		s.grpAuraPend, s.grpPetAuraPend = false, false
 		return
 	}
 	mask := groupStatsDeltaMask(&s.groupStatsSnapshot, &cur)
+	// The aura arms carry the accumulated changed-slot mask, not the
+	// current mask: removed slots ride as spell-0 entries and a net-zero
+	// apply+remove inside the window still sets the flag
+	// (GroupHandler.cpp:812-823, 894-905).
+	changedAuraMask := s.grpAuraPendMask
+	changedPetAuraMask := s.grpPetAuraPendMask
+	for slot := 0; slot < 64; slot++ {
+		if s.groupStatsSnapshot.Auras[slot] != cur.Auras[slot] {
+			changedAuraMask |= uint64(1) << uint(slot)
+		}
+		if s.groupStatsSnapshot.PetAuras[slot] != cur.PetAuras[slot] {
+			changedPetAuraMask |= uint64(1) << uint(slot)
+		}
+	}
+	if s.grpAuraPend || changedAuraMask != 0 {
+		mask |= protocol.GroupUpdateFlagAuras
+	}
+	if s.grpPetAuraPend || changedPetAuraMask != 0 {
+		mask |= protocol.GroupUpdateFlagPetAuras
+	}
+	s.grpAuraPendMask, s.grpPetAuraPendMask = 0, 0
+	s.grpAuraPend, s.grpPetAuraPend = false, false
 	if mask == 0 {
 		return
 	}
 	s.groupStatsSnapshot = cur
+	cur.AuraMask = changedAuraMask
+	cur.PetAuraMask = changedPetAuraMask
 	cur.UpdateFlags = mask
 	s.server.sendGroupStatsToOutOfRange(s, protocol.BuildPartyMemberStatsChanged(cur))
 }

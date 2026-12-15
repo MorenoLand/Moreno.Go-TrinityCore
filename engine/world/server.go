@@ -977,6 +977,18 @@ type session struct {
 	groupStatsDue      time.Time
 	groupStatsInit     bool
 	groupStatsSnapshot protocol.PartyMemberStatsChanged
+	// grpAuraPend* accumulate the changed visible-aura slots between
+	// 5s flushes — Unit::UpdateAuraForGroup's m_auraRaidUpdateMask +
+	// GROUP_UPDATE_FLAG_AURAS/PET_AURAS (Unit.cpp:10974-10999), observed
+	// per world tick so an apply+remove inside the window still flushes
+	// and removed slots ride as spell-0 entries (GroupHandler.cpp:812-823).
+	grpAuraPendMask    uint64
+	grpPetAuraPendMask uint64
+	grpAuraPend        bool
+	grpPetAuraPend     bool
+	grpAuraSeen        map[uint8]uint32
+	grpPetAuraSeen     map[uint8]uint32
+	grpAuraSeenInit    bool
 	lastStreamX        float32
 	lastStreamY        float32
 	lastStreamZ        float32

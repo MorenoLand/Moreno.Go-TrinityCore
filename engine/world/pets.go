@@ -1356,7 +1356,9 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 
 	faction := uint32(35)
 	if s.server != nil {
-		faction = s.server.raceFaction(s.player.Race)
+		// Unit::InitTamedPet (Unit.cpp:11131): pet faction is the owner's
+		// live GetFaction(), including faction overrides and 243 auras.
+		faction = s.effectiveFactionTemplate(s.player.Race)
 	}
 
 	var petX, petY, petZ, petO float32
@@ -3203,56 +3205,49 @@ func (s *session) handleTameCreature(ctx context.Context, spellID uint32, target
 	if uint16(targetGUID>>48) != 0xF130 {
 		return
 	}
-	var creatureLevel uint32
-	if s.server != nil {
-		s.server.motionMu.Lock()
-		motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, targetGUID)
-		if motion != nil {
-			if motion.PetID != 0 && motion.OwnerGUID != 0 {
-				s.server.motionMu.Unlock()
-				return
-			}
-			creatureLevel = motion.Level
-		}
-		s.server.motionMu.Unlock()
+	if s.server == nil || s.server.CharactersStore == nil {
+		return
+	}
+	// Unit::CreateTamedPetFrom(Creature*) (Unit.cpp:11079-11101) requires
+	// the live creature: CreateBaseAtCreature reads its template, display
+	// id, and level. An unresolvable target creates nothing.
+	s.server.motionMu.Lock()
+	motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, targetGUID)
+	var creatureLevel, targetEntry, displayID uint32
+	isPet := false
+	if motion != nil {
+		creatureLevel, targetEntry, displayID = motion.Level, motion.Entry, motion.DisplayID
+		isPet = motion.PetID != 0 && motion.OwnerGUID != 0
+	}
+	s.server.motionMu.Unlock()
+	if motion == nil || isPet || targetEntry == 0 {
+		return
 	}
 	cdb := s.server.CharactersStore.DB
 	if cdb == nil {
 		return
 	}
 
-	targetEntry := uint32((targetGUID >> 24) & 0x00FFFFFF)
-	if targetEntry == 0 {
-		targetEntry = uint32(targetGUID & 0xFFFFFFFF)
-	}
-
-	s.sendDestroyObject(targetGUID, false)
-	if s.server != nil {
-		// Spell::EffectTameCreature (SpellEffects.cpp:2991):
-		// DespawnOrUnsummon removes the creature server-side too — the old
-		// code only sent SMSG_DESTROY_OBJECT and left the motion entry
-		// re-targetable and ticking.
-		s.server.motionMu.Lock()
-		delete(s.server.motionMapLocked(s.player.Map, s.player.InstanceID), targetGUID)
-		s.server.motionMu.Unlock()
-		destroyBuf := protocol.NewBuffer(9)
-		destroyBuf.WriteU64(targetGUID)
-		destroyBuf.WriteU8(0)
-		s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes())
-	}
-
 	playerLevel := uint32(s.player.Level)
-	// Spell::EffectTameCreature (SpellEffects.cpp:2994): the tamed pet keeps
-	// the higher of the wild creature's level and (caster level - 5); an
-	// unresolvable creature level keeps the old caster-level behavior.
-	petLevel := playerLevel
-	if creatureLevel != 0 {
-		petLevel = creatureLevel
-		if playerLevel >= 5 && petLevel < playerLevel-5 {
-			petLevel = playerLevel - 5
-		}
+	// Unit::CreateTamedPetFrom (Unit.cpp:11092): level = creatureLevel+5 <
+	// ownerLevel ? ownerLevel-5 : creatureLevel.
+	petLevel := creatureLevel
+	if creatureLevel+5 < playerLevel {
+		petLevel = playerLevel - 5
 	}
-	s.createTamedPetFromEntry(ctx, cdb, spellID, targetEntry, petLevel)
+	// Spell::EffectTameCreature (SpellEffects.cpp:2987-2991): the pet is
+	// created first; the original creature despawns only on success.
+	if !s.createTamedPetFromEntry(ctx, cdb, spellID, targetEntry, petLevel, displayID) {
+		return
+	}
+	s.sendDestroyObject(targetGUID, false)
+	s.server.motionMu.Lock()
+	delete(s.server.motionMapLocked(s.player.Map, s.player.InstanceID), targetGUID)
+	s.server.motionMu.Unlock()
+	destroyBuf := protocol.NewBuffer(9)
+	destroyBuf.WriteU64(targetGUID)
+	destroyBuf.WriteU8(0)
+	s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes())
 }
 
 // createTamedPetFromEntry builds a hunter pet from a creature entry and
@@ -3262,24 +3257,69 @@ func (s *session) handleTameCreature(ctx context.Context, spellID uint32, target
 // (PetSpellInitialize), family passives, and the world spawn (AddToMap +
 // SetMinion). Shared by the wild-creature tame (effect 150) and the
 // MiscValue-entry pet creation (effect 153).
-func (s *session) createTamedPetFromEntry(ctx context.Context, cdb *sql.DB, spellID, creatureEntry, petLevel uint32) bool {
-	if cdb == nil || s.server == nil {
+func (s *session) createTamedPetFromEntry(ctx context.Context, cdb *sql.DB, spellID, creatureEntry, petLevel, displayID uint32) bool {
+	if cdb == nil || s.server == nil || creatureEntry == 0 {
 		return false
+	}
+	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return false
+	}
+	// CreateBaseAtCreature/CreateBaseAtCreatureInfo (Pet.cpp:775-822): a
+	// missing creature template fails the creation (Unit.cpp:11106-11108).
+	var cName string
+	var family, flagsExtra int64
+	var models [4]int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx,
+		"SELECT name, COALESCE(family, 0), COALESCE(flags_extra, 0), COALESCE(modelid1, 0), COALESCE(modelid2, 0), COALESCE(modelid3, 0), COALESCE(modelid4, 0) FROM creature_template WHERE entry = ?",
+		creatureEntry).Scan(&cName, &family, &flagsExtra, &models[0], &models[1], &models[2], &models[3]); err != nil {
+		return false
+	}
+	// Pet::CreateBaseAtCreature stamps the creature's live display id
+	// (Pet.cpp:796); the entry path runs ObjectMgr::ChooseDisplayId
+	// (ObjectMgr.cpp:1581-1592) through UpdateEntry: a random valid
+	// modelid1-4, or the first invisible model for a trigger template,
+	// and no valid model fails CreateFromProto.
+	modelID := displayID
+	if modelID == 0 {
+		if flagsExtra&0x80 != 0 { // CREATURE_FLAG_EXTRA_TRIGGER
+			modelID = 11686
+			for _, m := range models {
+				if m <= 0 {
+					continue
+				}
+				var isTrigger int64
+				if err := s.server.WorldStore.DB.QueryRowContext(ctx,
+					"SELECT COALESCE(is_trigger, 0) FROM creature_model_info WHERE DisplayID = ?", m).Scan(&isTrigger); err == nil && isTrigger != 0 {
+					modelID = uint32(m)
+					break
+				}
+			}
+		} else {
+			var valid []uint32
+			for _, m := range models {
+				if m > 0 {
+					valid = append(valid, uint32(m))
+				}
+			}
+			if len(valid) == 0 {
+				return false
+			}
+			modelID = valid[rand.Intn(len(valid))]
+		}
+	}
+	// The CreatureFamily name wins over the template name (Pet.cpp:798-801,
+	// 814-815); without a family row the template name stands.
+	if family > 0 && s.server.Data != nil {
+		if famName, found, err := s.server.Data.CreatureFamilyName(uint32(family)); err == nil && found && famName != "" {
+			cName = famName
+		}
+	}
+	if cName == "" {
+		cName = "Pet"
 	}
 	newPetID := s.server.generatePetNumber()
 	if newPetID == 0 {
 		return false
-	}
-
-	var modelID uint32
-	var cName string
-	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil && creatureEntry != 0 {
-		var mID int64
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT name, modelid1 FROM creature_template WHERE entry = ?", creatureEntry).Scan(&cName, &mID)
-		modelID = uint32(mID)
-	}
-	if cName == "" {
-		cName = "Pet"
 	}
 
 	maxHP, _, maxMP, _ := s.getPetStats(ctx, creatureEntry, petLevel, 1, newPetID)
@@ -3331,19 +3371,25 @@ func (s *session) hasStabledHunterPet(ctx context.Context) bool {
 // handleCreateTamedPet mirrors Spell::EffectCreateTamedPet
 // (SpellEffects.cpp:5362-5396): the unit target must be a hunter player
 // with no current pet; the pet is created from the effect's MiscValue
-// creature entry at the caster's level (Unit::CreateTamedPetFrom,
-// Unit.cpp:11103-11120). The target is session-bound — cross-player
-// targets resolve through findSessionByGUID only when the target's
-// session is live, else the caster's own target arm is the only
-// modelable case.
+// creature entry at the target's level (Unit::CreateTamedPetFrom,
+// Unit.cpp:11103-11120). The target need not be the caster: a player
+// casting on another hunter creates that hunter's pet, so the creation
+// runs on the target's session.
 func (s *session) handleCreateTamedPet(ctx context.Context, spellID uint32, targetGUID uint64, eff wotlk.SpellEffect) {
-	if s.player == nil || s.player.Class != 3 || targetGUID == 0 || targetGUID != s.playerGUID { // Hunter only
+	if s.server == nil || targetGUID == 0 {
 		return
 	}
-	if s.player.PetGUID != 0 {
+	ts := s
+	if targetGUID != s.playerGUID {
+		ts = s.server.findSessionByGUID(targetGUID)
+	}
+	if ts == nil || ts.player == nil || ts.player.Class != 3 { // Hunter only
 		return
 	}
-	if s.hasStabledHunterPet(ctx) {
+	if ts.player.PetGUID != 0 {
+		return
+	}
+	if ts.hasStabledHunterPet(ctx) {
 		return
 	}
 	creatureEntry := uint32(0)
@@ -3362,11 +3408,14 @@ func (s *session) handleCreateTamedPet(ctx context.Context, spellID uint32, targ
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM creature_template WHERE entry = ?", creatureEntry).Scan(&exists); err != nil || exists == 0 {
 		return
 	}
+	if s.server.CharactersStore == nil {
+		return
+	}
 	cdb := s.server.CharactersStore.DB
 	if cdb == nil {
 		return
 	}
-	s.createTamedPetFromEntry(ctx, cdb, spellID, creatureEntry, uint32(s.player.Level))
+	ts.createTamedPetFromEntry(ctx, cdb, spellID, creatureEntry, uint32(ts.player.Level), 0)
 }
 
 type petFeedState struct {
