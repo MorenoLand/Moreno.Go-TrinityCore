@@ -8423,9 +8423,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		s.motionMu.Lock()
 		var has bool
+		var unitFlags uint32
 		switch field {
 		case 59:
-			has = motion.UnitFlags&flag != 0
+			unitFlags = motion.UnitFlags
+			has = unitFlags&flag != 0
 		case unitFieldFlags2:
 			has = motion.UnitFlags2&flag != 0
 		case unitFieldNPCFlags:
@@ -8434,6 +8436,13 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			has = motion.DynamicFlags&flag != 0
 		}
 		s.motionMu.Unlock()
+		// UNIT_FLAG_PET_IN_COMBAT is derived, never stored
+		// (unitPetInCombatFlag); fold it so a script testing the bit
+		// sees the maintained-flag value C++ would hold. The scan
+		// re-takes motionMu, so it runs after the unlock.
+		if field == 59 && flag&unitFlagPetInCombat != 0 {
+			has = foldPetInCombatFlag(unitFlags, s.unitPetInCombatFlag(motion.Map, motion.InstanceID, motion.GUID, motion))&flag != 0
+		}
 		return []any{has}, nil
 	}
 	// IsWithinLOS is WorldObject::IsWithinLOSInMap (Object.cpp:1272-1284):

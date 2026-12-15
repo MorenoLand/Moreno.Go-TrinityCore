@@ -278,7 +278,7 @@ func (s *session) meleeDamageDoneVersusMod(ctx context.Context, targetGUID uint6
 	mod := 1.0
 	// MOD_DAMAGE_DONE_VERSUS (Unit.cpp:8061): GetTotalAuraMultiplierByMiscMask
 	// over the victim's creature-type mask.
-	if typMask, ok := s.targetCreatureTypeMask(ctx, targetGUID); ok && typMask != 0 {
+	if typMask, _ := s.targetCreatureTypeMask(ctx, targetGUID); typMask != 0 {
 		for _, amt := range s.auraTypeModifiersByMiscMask(auraModDamageDoneVersus, typMask) {
 			mod *= 1 + float64(amt)/100
 		}
@@ -325,7 +325,7 @@ func (s *session) meleeCritDamageBonusForSchool(ctx context.Context, damage uint
 	// The 163 fold carries the Same Effect Stack Rule gating plus the passive
 	// talent and meta-gem legs, matching the spell-crit twin.
 	mod += (s.critDamageAuraMultiplier(schoolMask) - 1.0) * 100
-	if typMask, ok := s.targetCreatureTypeMask(ctx, targetGUID); ok && typMask != 0 {
+	if typMask, _ := s.targetCreatureTypeMask(ctx, targetGUID); typMask != 0 {
 		for _, amt := range s.auraTypeModifiersByMiscMask(spellAuraModCritPercentVersus, typMask) {
 			mod += float64(amt)
 		}

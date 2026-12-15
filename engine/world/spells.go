@@ -5731,19 +5731,19 @@ func (s *session) unitTargetInCombat(guid uint64) bool {
 }
 
 // unitTargetPetInCombat mirrors the UNIT_FLAG_PET_IN_COMBAT half of the
-// CheckTarget CANT_TARGET_IN_COMBAT arm (SpellInfo.cpp:1650,
-// Unit::UpdatePetCombatState, Unit.cpp:8994-9007): the flag on a unit is
-// set exactly when any of its controlled minions is in combat. Go's minion
-// model is the live motion OwnerGUID: pets, charmed creatures and summons
-// all carry their controller's GUID (charm overwrites OwnerGUID with the
-// charmer, so the charmer's scan finds it; the banked CharmOwnerGUID is
-// not control). A target player's minions live on the target session's
-// map/instance, a target creature's on its motion's map/instance, and a
-// self target scans the caster's own map/instance — the arm sits outside
-// the caster != unitTarget block, so self judges too. Motion combat rides
-// the pets.go convention (InCombat or the UnitFlags in-combat bit).
-// DB-row creatures have no live minions and fail open, like the IsInCombat
-// half; gameobject guids never match.
+// CheckTarget CANT_TARGET_IN_COMBAT arm (SpellInfo.cpp:1650): the flag
+// value unitPetInCombatFlag derives — the PetAI chasing leg when the
+// target itself is a pet/charmed creature, else the
+// UpdatePetCombatState scan (Unit.cpp:8994-9007) over m_Controlled
+// membership (motionControlledBy: charm leg plus Minion-shape owner
+// leg, so a pure TempSummon carrying only OwnerGUID does NOT hold its
+// summoner's flag, and a charmed minion holds both its charmer's and
+// its original owner's). A target player's minions live on the target
+// session's map/instance, a target creature's on its motion's
+// map/instance, and a self target scans the caster's own map/instance
+// — the arm sits outside the caster != unitTarget block, so self
+// judges too. DB-row creatures have no live minions and fail open,
+// like the IsInCombat half; gameobject guids never match.
 func (s *session) unitTargetPetInCombat(guid uint64) bool {
 	if s == nil || s.server == nil || guid == 0 {
 		return false
@@ -5769,21 +5769,7 @@ func (s *session) unitTargetPetInCombat(guid uint64) bool {
 	} else {
 		return false
 	}
-	s.server.motionMu.Lock()
-	motions := s.server.motionMapLocked(mapID, instanceID)
-	owned := make([]*creatureMotion, 0, len(motions))
-	for _, m := range motions {
-		if m != nil {
-			owned = append(owned, m)
-		}
-	}
-	s.server.motionMu.Unlock()
-	for _, m := range owned {
-		if m.OwnerGUID == guid && (m.InCombat || m.UnitFlags&unitFlagInCombat != 0) {
-			return true
-		}
-	}
-	return false
+	return s.server.unitPetInCombatFlag(mapID, instanceID, guid, s.server.findCreatureMotion(mapID, instanceID, guid))
 }
 
 // unitTargetPowerType resolves the active power type of the unit behind guid:
@@ -9219,9 +9205,8 @@ func (s *session) sendTameFailure(reason uint8) {
 // (Unit.cpp:4744-4762): after the cast bar completes, a crowd-control spell
 // whose DR-adjusted duration would land shorter than an already-active aura
 // of the same DR group on the target fails with SPELL_FAILED_AURA_BOUNCED.
-// Only player targets bridge the check: Go's diminishing state is
-// session-scoped, with no per-creature Unit::m_Diminishings bridge, so
-// creature targets skip the recheck (documented gap).
+// Player and creature targets both bridge the check against their own
+// Unit::m_Diminishing store.
 func (s *session) spellDiminishingBounced(spell wotlk.Spell, targetGUID uint64) bool {
 	if s == nil || s.server == nil || s.server.Data == nil || targetGUID == 0 {
 		return false
@@ -9250,15 +9235,60 @@ func (s *session) spellDiminishingBounced(spell wotlk.Spell, targetGUID uint64) 
 	if t := diminishingGroupType(group); t != diminishingTypeAll && t != diminishingTypePlayer {
 		return false
 	}
-	targetSess := s.server.findSessionByGUID(targetGUID)
-	if targetSess == nil || targetSess.player == nil {
-		return false
-	}
 	// SpellInfo::GetMaxDuration (SpellInfo.cpp:3084-3089): the DBC
 	// MaxDuration column; -1 (infinite) and 0 (no duration entry) never
 	// bounce (Unit.cpp:4757 requires newDuration > 0).
 	maxDuration, found, err := s.server.Data.SpellMaxDuration(spell.DurationIndex)
 	if err != nil || !found || maxDuration <= 0 {
+		return false
+	}
+	targetSess := s.server.findSessionByGUID(targetGUID)
+	if targetSess == nil || targetSess.player == nil {
+		// Creature target: the same recheck against the creature's
+		// own m_Diminishing store. DRTYPE_PLAYER groups recheck only
+		// on DR-affected creatures (player-owned/charmed, ALL_DIMINISH);
+		// DRTYPE_ALL (stuns, cyclone, charge, taunt) on every creature
+		// (Spell.cpp:3388-3399).
+		if s.player == nil {
+			return false
+		}
+		motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, targetGUID)
+		if motion == nil {
+			return false
+		}
+		targetInfo := s.server.diminishingTargetForMotion(motion)
+		if diminishingGroupType(group) == diminishingTypePlayer && !targetInfo.affected {
+			return false
+		}
+		source := s.server.diminishingSource(s.player.Map, s.player.InstanceID, s.playerGUID)
+		key := creatureAuraKeyForMotion(motion)
+		s.server.auraMu.Lock()
+		defer s.server.auraMu.Unlock()
+		for _, aura := range s.server.activeCreatureAuras[key] {
+			if aura == nil || aura.Stopped {
+				continue
+			}
+			auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
+			if err != nil || !found {
+				continue
+			}
+			if getDiminishingReturnsGroup(auraSpell, false) != group {
+				continue
+			}
+			existing := aura.RemainingMs
+			if !aura.DurationUpdatedAt.IsZero() {
+				if elapsed := time.Since(aura.DurationUpdatedAt).Milliseconds(); elapsed > 0 {
+					if uint64(elapsed) < uint64(existing) {
+						existing -= uint32(elapsed)
+					} else {
+						existing = 0
+					}
+				}
+			}
+			if _, newDuration, ok := applyDiminishingToDurationIn(&motion.diminishing, spell, uint32(maxDuration), source, targetInfo, false); ok && newDuration > 0 && newDuration < existing {
+				return true
+			}
+		}
 		return false
 	}
 	for _, aura := range targetSess.loadedAuras() {
@@ -9289,7 +9319,7 @@ func (s *session) spellDiminishingBounced(spell wotlk.Spell, targetGUID uint64) 
 		// target is DR-affected) then the level modifier. Run on the
 		// target session so its GetDiminishing level applies; the taunt
 		// special-case mods only apply to creature targets (Unit.cpp:9069).
-		if _, newDuration, ok := targetSess.applyDiminishingToDuration(spell, uint32(maxDuration), s.casterGUIDIsPlayer(s.playerGUID), false); ok && newDuration > 0 && newDuration < existing {
+		if _, newDuration, ok := targetSess.applyDiminishingToDuration(spell, uint32(maxDuration), s.server.diminishingSource(targetSess.player.Map, targetSess.player.InstanceID, s.playerGUID), false); ok && newDuration > 0 && newDuration < existing {
 			return true
 		}
 	}
@@ -40183,6 +40213,10 @@ func (s *Server) clearCreatureAurasOnDeath(key creatureAuraKey) {
 	// Unit::RemoveAllAurasOnDeath's m_ownedAuras loop (Unit.cpp:4364-4370):
 	// auras the dying creature cast on other targets are destroyed too.
 	s.sweepOwnedAurasOnDeath(key.GUID)
+	// Unit::setDeathState JUST_DIED (Unit.cpp:8928): ClearDiminishings
+	// after the death aura strip — a respawned creature starts at
+	// DIMINISHING_LEVEL_1 in every group.
+	s.creatureClearDiminishings(key)
 }
 
 func (s *session) clearActiveAuras() {
@@ -40792,6 +40826,14 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			shieldBonus, shieldPcts, shieldCalc = s.shieldCalcComponents(sp, casterGUID, uint32(casterLevel), s.player.Map, s.player.InstanceID)
 		}
 	}
+	// Spell::PreprocessSpellHit diminishing source (Unit.cpp:9046-9062),
+	// resolved before castMu: a creature/totem caster's CC on this
+	// player diminishes like any spell hit; a self apply through this
+	// funnel is AddAura-style (.aura, fade) and takes no DR leg.
+	var drSource diminishingSourceInfo
+	if s.server != nil && s.player != nil && casterGUID != 0 && casterGUID != s.playerGUID {
+		drSource = s.server.diminishingSource(s.player.Map, s.player.InstanceID, casterGUID)
+	}
 	s.castMu.Lock()
 	if s.activeAuras == nil {
 		s.activeAuras = make(map[uint32]*activeAura)
@@ -40818,6 +40860,12 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		// Aura::UnregisterSingleTarget (SpellAuras.cpp:1210): the replaced
 		// aura leaves the caster's single-cast list.
 		s.server.unregisterSingleCastAura(existing)
+		// The replaced record leaves without the remove funnel:
+		// unregister its DR stack (SpellAuras.cpp:2633-2641).
+		if existing.DRGroup != DiminishingNone {
+			s.applyDiminishingAura(existing.DRGroup, false)
+			existing.DRGroup = DiminishingNone
+		}
 	}
 	var auraInterruptFlags uint32
 	var auraType uint32
@@ -41005,6 +41053,30 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	// Redemption) share the funnel and see the fold too — in C++ those
 	// bypass ModSpellDuration, but their targets essentially never carry
 	// a 232/234/245/246 aura at apply time.
+	// Spell::PreprocessSpellHit diminishing leg (Spell.cpp:2796-2835)
+	// for a foreign caster's direct hit on this player: duration mod,
+	// IncrDiminishing, and the group the fresh record registers.
+	// Persistent-area applications and self AddAura-style applies take
+	// no leg. Triggered-by-aura is not threaded through this funnel, so
+	// the non-triggered group variant applies.
+	var drGroup DiminishingGroup
+	if !positive && !persistentAreaAura && casterGUID != 0 && casterGUID != s.playerGUID && s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			var ok bool
+			drGroup, durationMs, ok = s.diminishingPreprocessPlayer(sp, durationMs, drSource, false)
+			if !ok {
+				// Diminished to 0: SPELL_MISS_IMMUNE
+				// (Spell.cpp:2832-2835); the incr already ran.
+				// No phantom presence entry or fresh slot.
+				delete(s.auras, spellID)
+				if freshSlot {
+					delete(s.auraSlots, spellID)
+				}
+				s.castMu.Unlock()
+				return
+			}
+		}
+	}
 	if !positive && durationMs > 0 && s != nil && s.server != nil && s.server.Data != nil {
 		if sp, found, _ := s.server.Data.Spell(spellID); found {
 			mechMask := spellMechanicMaskByEffectMask(sp, spellWholeAuraEffectMask(sp))
@@ -41118,6 +41190,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		// Aura::m_isUsingCharges (SpellAuras.cpp:442): the live charge
 		// count is in use exactly when the max-charge fold yields one.
 		UsingCharges: procCharges != 0,
+		DRGroup:      drGroup,
 	}
 	if durationMs > 0 && durationMs < 18000000 {
 		aura.Timer = time.AfterFunc(time.Duration(durationMs)*time.Millisecond, func() {
@@ -41127,6 +41200,11 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		})
 	}
 	s.activeAuras[spellID] = aura
+	// UnitAura::_ApplyForTarget (SpellAuras.cpp:2624-2631): register
+	// the fresh application's DR group stack.
+	if aura.DRGroup != DiminishingNone {
+		s.applyDiminishingAura(aura.DRGroup, true)
+	}
 	// Unit::_AddAura single-target dance (Unit.cpp:3397-3420), like the
 	// applyAuraToTarget fresh-apply paths.
 	var scPurge []singleCastEntry
@@ -45377,24 +45455,42 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		}
 
 		var drGroup DiminishingGroup
-		if !positive && durationMs > 0 {
+		drPreprocessed := false
+		// Spell::PreprocessSpellHit diminishing leg (Spell.cpp:2796-2835)
+		// runs once per spell hit, not per aura effect: a later effect of
+		// the same cast (castMerged already marked, record carrying the
+		// group) reuses the first effect's DR-adjusted duration instead
+		// of incring and stacking again. Persistent-area applications
+		// never preprocess (Aura::UpdateTargetMap creates the aura with
+		// no SetDiminishGroup, SpellAuras.cpp:643-767), and neither do
+		// AddAura-style applies (dispel steal, skipSingleCastReg).
+		drLaterEffect := false
+		if castMerged != nil {
+			if _, merged := castMerged[targetGUID]; merged {
+				if rec := targetSess.activeAuras[spell.ID]; rec != nil && rec.DRGroup != DiminishingNone {
+					drLaterEffect = true
+					durationMs = rec.DurationMs
+				}
+			}
+		}
+		if !positive && !persistentAreaAura && !skipSingleCastReg && !drLaterEffect {
+			drPreprocessed = true
 			var ok bool
-			drGroup, durationMs, ok = targetSess.applyDiminishingToDuration(spell, durationMs, s.casterGUIDIsPlayer(casterGUID), triggeredByAura)
+			drGroup, durationMs, ok = targetSess.diminishingPreprocessPlayer(spell, durationMs, s.server.diminishingSource(targetSess.player.Map, targetSess.player.InstanceID, casterGUID), triggeredByAura)
 			if !ok {
-				// Target is immune to crowd control due to DR
+				// Diminished to 0 duration: SPELL_MISS_IMMUNE
+				// (Spell.cpp:2832-2835). The IncrDiminishing leg
+				// already ran inside the preprocess, like C++.
 				_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(1, spell.ID, 38), true) // SPELL_FAILED_IMMUNE = 38
 				return
 			}
-			// Unit::IncrDiminishing (Spell.cpp:2806-2809) only incrs when
-			// the group type is DRTYPE_ALL or (DRTYPE_PLAYER on a
-			// DR-affected target — a live session always is, so the
-			// type check alone gates it here): DRTYPE_NONE groups never
-			// incr, so a no-DR-group spell must not accumulate phantom
-			// hitCounts in the NONE slot.
-			if diminishingGroupType(drGroup) != diminishingTypeNone {
-				targetSess.incrDiminishing(drGroup)
-			}
-			targetSess.applyDiminishingAura(drGroup, true)
+			// The ApplyDiminishingAura stack++ is deferred to the
+			// fresh-apply record creation below
+			// (UnitAura::_ApplyForTarget, SpellAuras.cpp:2624-2631): a
+			// merge refresh creates no application and must not leak
+			// a stack count that keeps the 15s reset from ever firing.
+		}
+		if !positive && durationMs > 0 && !drLaterEffect {
 			// WorldObject::ModSpellDuration (Object.cpp:2354-2400): the
 			// SPELL_AURA_MECHANIC_DURATION_MOD (232) always-sum and the
 			// SPELL_AURA_MECHANIC_DURATION_MOD_NOT_STACK (234)
@@ -45621,6 +45717,13 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			existing.DurationMs = durationMs
 			existing.RemainingMs = durationMs
 			existing.DurationUpdatedAt = time.Now()
+			// Spell::DoSpellEffectHit SetDiminishGroup (Spell.cpp:2882)
+			// runs on the refreshed aura too; the stack count does not
+			// move — no new application is created on a merge
+			// (UnitAura::_ApplyForTarget, SpellAuras.cpp:2624-2631).
+			if drPreprocessed {
+				existing.DRGroup = drGroup
+			}
 			// spell_rog_rupture::ResetDuration (spell_rogue.cpp:745-748):
 			// AfterEffectApply with AURA_EFFECT_HANDLE_REAPPLY zeroes the
 			// script's BonusDuration on every re-cast refresh, so a reapplied
@@ -45965,6 +46068,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			aura.EffectMask |= previous.EffectMask
 		}
 		targetSess.activeAuras[spell.ID] = aura
+		// UnitAura::_ApplyForTarget (SpellAuras.cpp:2624-2631): a fresh
+		// application registers its DR group stack; the remove funnel
+		// unregisters it and stamps the 15s reset window.
+		if aura.DRGroup != DiminishingNone {
+			targetSess.applyDiminishingAura(aura.DRGroup, true)
+		}
 		// Spell::DoSpellEffectHit (Spell.cpp:2842): only the first aura
 		// effect per (cast, target) runs the merge — later effects only
 		// AddStaticApplication. Without this the next effect of this
@@ -46820,12 +46929,50 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	// GUID (creatureAuraCasterGUID) is the resolved one. Computed before
 	// auraMu is taken, like the charge fold above.
 	applyResilience := s.casterCanApplyResilience(creatureAuraCasterGUID(s, casterGUID))
+	// Spell::PreprocessSpellHit diminishing leg (Spell.cpp:2796-2835),
+	// creature-target twin of the player leg above: DRTYPE_ALL groups
+	// (controlled/opening/proc stuns, cyclone, charge) diminish on wild
+	// creatures, DRTYPE_PLAYER groups on player-owned/charmed and
+	// ALL_DIMINISH creatures, and the taunt ladder on TAUNT_DIMINISH
+	// creatures (Unit::ApplyDiminishingToDuration, Unit.cpp:9036-9099).
+	// Once per cast, like the player leg; persistent-area and
+	// AddAura-style applies never preprocess.
+	var drGroup DiminishingGroup
+	drPreprocessed := false
+	drLaterEffect := false
+	var drTargetMotion *creatureMotion
+	if s.server != nil {
+		drTargetMotion = s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID)
+	}
+	if castMerged != nil && s.server != nil {
+		if _, merged := castMerged[targetGUID]; merged {
+			s.server.auraMu.Lock()
+			if rec := s.server.activeCreatureAuras[targetKey][spell.ID]; rec != nil && rec.DRGroup != DiminishingNone {
+				drLaterEffect = true
+				durationMs = rec.DurationMs
+			}
+			s.server.auraMu.Unlock()
+		}
+	}
+	if !positive && !persistentAreaAura && !skipSingleCastReg && !drLaterEffect && drTargetMotion != nil {
+		drPreprocessed = true
+		var ok bool
+		drGroup, durationMs, ok = s.server.creatureDiminishingPreprocess(drTargetMotion, spell, durationMs, casterGUID, triggeredByAura)
+		if !ok {
+			// Diminished to 0 duration: SPELL_MISS_IMMUNE
+			// (Spell.cpp:2832-2835); the incr already ran.
+			if casterGUID == s.playerGUID {
+				_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(1, spell.ID, 38), true) // SPELL_FAILED_IMMUNE = 38
+			}
+			return
+		}
+	}
 	// WorldObject::ModSpellDuration (Object.cpp:2354-2400), creature-target
 	// twin of the player leg above (Spell.cpp:2884): the spell's duration
 	// is folded by the target's 232/234 mechanic and 245/246 dispel legs
 	// before any effect applies it, so merges and fresh records share the
 	// folded base. The creature branch ran no fold at all.
-	if !positive && durationMs > 0 {
+	if !positive && durationMs > 0 && !drLaterEffect {
 		mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
 		var total232 int32
 		for _, amount := range creatureAuraModifiersByMechanicMask(s.server, targetKey, spellAuraMechanicDurationMod, mechMask) {
@@ -46947,6 +47094,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		existing.DurationMs = durationMs
 		existing.RemainingMs = durationMs
 		existing.DurationUpdatedAt = time.Now()
+		// SetDiminishGroup on refresh (Spell.cpp:2882), creature twin of
+		// the player merge leg; no stack move on a merge.
+		if drPreprocessed {
+			existing.DRGroup = drGroup
+		}
 		// spell_rog_rupture::ResetDuration (spell_rogue.cpp:745-748):
 		// AfterEffectApply with AURA_EFFECT_HANDLE_REAPPLY zeroes the
 		// script's BonusDuration on every re-cast refresh, so a reapplied
@@ -47088,6 +47240,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			existing.TickTimer.Stop()
 		}
 		stopAuraUpkeepTimer(existing)
+		// The replaced record leaves without the remove funnel:
+		// unregister its DR stack here (SpellAuras.cpp:2633-2641).
+		if existing.DRGroup != DiminishingNone {
+			s.server.creatureApplyDiminishingAuraLocked(drTargetMotion, existing.DRGroup, false)
+			existing.DRGroup = DiminishingNone
+		}
 	}
 
 	// Unit::IsHighestExclusiveAura (Unit.cpp:13991): a fresh aura whose
@@ -47166,12 +47324,16 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		HideDuration:       spell.AttributesEx5&spellAttr5HideDuration != 0,
 		// Aura::CalcMaxCharges (SpellAuras.cpp:951-962), precomputed above
 		// before auraMu was taken.
+		DRGroup:          drGroup,
 		RemainingCharges: creatureMaxCharges,
 		// Aura::m_isUsingCharges (SpellAuras.cpp:442).
 		UsingCharges: creatureMaxCharges != 0,
 		CritChance:   s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask)),
 	}
 	s.server.activeCreatureAuras[targetKey][spell.ID] = aura
+	// UnitAura::_ApplyForTarget (SpellAuras.cpp:2624-2631): register
+	// the fresh application's DR group stack (auraMu held).
+	s.server.creatureApplyDiminishingAuraLocked(drTargetMotion, aura.DRGroup, true)
 	// Spell::DoSpellEffectHit (Spell.cpp:2842): only the first aura
 	// effect per (cast, target) runs the merge — later effects only
 	// AddStaticApplication. Without this the next effect of this fresh
@@ -53189,6 +53351,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	// 34/132 remove halves read them like C++ reads the erased AuraEffect's
 	// GetAmount() (SpellAuraEffects.cpp:3658), not DBC base points.
 	var removedHealthPowerAura *activeAura
+	var removedDRGroup DiminishingGroup
 	s.server.auraMu.Lock()
 	var finalTick *activeAura
 	if s.server.activeCreatureAuras != nil {
@@ -53251,6 +53414,8 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 					}
 				}
 				aura.Stopped = true
+				removedDRGroup = aura.DRGroup
+				aura.DRGroup = DiminishingNone
 				if aura.TickTimer != nil {
 					// Same final-tick-at-expiry bridge as expirePlayerAura:
 					// AuraEffect::Update fires the last aligned tick after
@@ -53284,6 +53449,9 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 		}
 	}
 	s.server.auraMu.Unlock()
+	// UnitAura::_UnapplyForTarget (SpellAuras.cpp:2633-2641): unregister
+	// the DR group stack, stamping the 15s reset window when it empties.
+	s.server.creatureUnregisterDiminishingAura(key, removedDRGroup)
 	// Unit::RestoreDisplayId (Unit.cpp:10609-10653) via the transform /
 	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
 	// is already erased above, so the twin re-derives the display from
@@ -53792,6 +53960,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	// player-side funnel captures: the handler still reads the removed
 	// aura's last values after the erase below.
 	var removedAura *activeAura
+	var removedDRGroup DiminishingGroup
 	s.auraMu.Lock()
 	var slot uint8
 	if s.activeCreatureAuras != nil {
@@ -53856,6 +54025,8 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 					}
 				}
 				aura.Stopped = true
+				removedDRGroup = aura.DRGroup
+				aura.DRGroup = DiminishingNone
 				slot = aura.Slot
 				if aura.Timer != nil {
 					aura.Timer.Stop()
@@ -53877,6 +54048,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 		}
 	}
 	s.auraMu.Unlock()
+	// UnitAura::_UnapplyForTarget (SpellAuras.cpp:2633-2641): unregister
+	// the DR group stack, stamping the 15s reset window when it empties.
+	s.creatureUnregisterDiminishingAura(key, removedDRGroup)
 	// Unit::RestoreDisplayId (Unit.cpp:10609-10653) via the transform /
 	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
 	// is already erased above, so the twin re-derives the display from

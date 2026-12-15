@@ -917,20 +917,22 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 		}
 		// Register creature in creatureMotion
 		totemWalkRate, totemRunRate := s.totemTemplateSpeeds(ctx, def.Entry)
+		stats := s.server.loadCreatureStats(ctx, def.Entry)
 		s.server.motionMu.Lock()
 		s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID] = &creatureMotion{
 			Speed: creatureWalkVelocity(float64(totemWalkRate)), RunSpeed: creatureRunVelocity(float64(totemRunRate)),
 			BaseWalkRate: totemWalkRate, BaseRunRate: totemRunRate,
-			GUID:       totemGUID,
-			Entry:      def.Entry,
-			IsTotem:    true,
-			Map:        s.player.Map,
-			InstanceID: s.player.InstanceID,
-			X:          totemX,
-			Y:          totemY,
-			Z:          totemZ,
-			Health:     totemHealth,
-			MaxHealth:  totemHealth,
+			GUID:         totemGUID,
+			Entry:        def.Entry,
+			CreatureType: stats.CreatureType,
+			IsTotem:      true,
+			Map:          s.player.Map,
+			InstanceID:   s.player.InstanceID,
+			X:            totemX,
+			Y:            totemY,
+			Z:            totemZ,
+			Health:       totemHealth,
+			MaxHealth:    totemHealth,
 			// Totem::Summon (Totem.cpp:99): the totem's level is the owner's.
 			Level: maxUint32(uint32(s.player.Level), 1),
 			// SetMinion add-arm (Unit.cpp:6054-6058): owner GUID and
@@ -976,7 +978,6 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			OwnerGUID:      s.playerGUID,
 			PhaseMask:      s.currentPlayerPhaseMask(),
 		}
-		stats := s.server.loadCreatureStats(ctx, def.Entry)
 		spawn.UnitFlags = stats.UnitFlags
 		spawn.FlagsExtra, spawn.TypeFlags = stats.FlagsExtra, stats.TypeFlags
 		spawn.BoundingRadius = stats.BoundingRadius
@@ -1135,29 +1136,31 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 	}
 	totemFaction := s.totemTemplateFaction(ctx, entry)
 	totemWalkRate, totemRunRate := s.totemTemplateSpeeds(ctx, entry)
+	stats := s.server.loadCreatureStats(ctx, entry)
 	s.server.motionMu.Lock()
 	s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID] = &creatureMotion{
 		Speed: creatureWalkVelocity(float64(totemWalkRate)), RunSpeed: creatureRunVelocity(float64(totemRunRate)),
 		BaseWalkRate: totemWalkRate, BaseRunRate: totemRunRate,
-		GUID:        totemGUID,
-		Entry:       entry,
-		IsTotem:     true,
-		Map:         s.player.Map,
-		InstanceID:  s.player.InstanceID,
-		HomeX:       totemX,
-		HomeY:       totemY,
-		HomeZ:       totemZ,
-		HomeO:       s.player.Orientation,
-		X:           totemX,
-		Y:           totemY,
-		Z:           totemZ,
-		Orientation: s.player.Orientation,
-		Health:      totemHealth,
-		MaxHealth:   totemHealth,
-		Level:       maxUint32(uint32(s.player.Level), 1),
-		Faction:     totemFaction,
-		OwnerGUID:   s.playerGUID,
-		UnitFlags:   unitFlagPlayerControlled,
+		GUID:         totemGUID,
+		Entry:        entry,
+		CreatureType: stats.CreatureType,
+		IsTotem:      true,
+		Map:          s.player.Map,
+		InstanceID:   s.player.InstanceID,
+		HomeX:        totemX,
+		HomeY:        totemY,
+		HomeZ:        totemZ,
+		HomeO:        s.player.Orientation,
+		X:            totemX,
+		Y:            totemY,
+		Z:            totemZ,
+		Orientation:  s.player.Orientation,
+		Health:       totemHealth,
+		MaxHealth:    totemHealth,
+		Level:        maxUint32(uint32(s.player.Level), 1),
+		Faction:      totemFaction,
+		OwnerGUID:    s.playerGUID,
+		UnitFlags:    unitFlagPlayerControlled,
 	}
 	seedCreatureSpeedBanks(s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID])
 	s.server.motionMu.Unlock()
@@ -1188,7 +1191,6 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		OwnerGUID:      s.playerGUID,
 		PhaseMask:      s.currentPlayerPhaseMask(),
 	}
-	stats := s.server.loadCreatureStats(ctx, entry)
 	spawn.UnitFlags = stats.UnitFlags
 	spawn.FlagsExtra, spawn.TypeFlags = stats.FlagsExtra, stats.TypeFlags
 	spawn.BoundingRadius = stats.BoundingRadius

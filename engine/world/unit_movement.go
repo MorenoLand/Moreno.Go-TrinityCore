@@ -288,7 +288,9 @@ func unitCanSwimMotion(motion *creatureMotion) bool {
 	if motion.UnitFlags2&unitFlag2SwimDeny != 0 {
 		return false
 	}
-	if motionIsPet(motion) && motion.UnitFlags&unitFlagPetInCombat != 0 {
+	// The pet leg reads the PetAI chasing bit (PetAI.cpp:405/415),
+	// which Go derives instead of maintaining (petChasingTarget).
+	if motionIsPet(motion) && petChasingTarget(motion) {
 		return true
 	}
 	return motion.UnitFlags&(unitFlagRename|unitFlagSwimming) != 0

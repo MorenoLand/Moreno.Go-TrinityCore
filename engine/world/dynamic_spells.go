@@ -1149,6 +1149,7 @@ func (s *Server) stripDynobjCreatureAura(key creatureAuraKey, spellID uint32, ca
 		return
 	}
 	var removed bool
+	var removedDRGroup DiminishingGroup
 	var wasCharm, wasTaunt, wasDetaunt, wasPossessPet bool
 	var charmerGUID, taunterGUID, detaunterGUID uint64
 	var slot uint8
@@ -1165,6 +1166,8 @@ func (s *Server) stripDynobjCreatureAura(key creatureAuraKey, spellID uint32, ca
 				wasDetaunt = aura.AuraType == spellAuraModDetaunt
 				detaunterGUID = aura.CasterGUID
 				aura.Stopped = true
+				removedDRGroup = aura.DRGroup
+				aura.DRGroup = DiminishingNone
 				slot = aura.Slot
 				if aura.Timer != nil {
 					aura.Timer.Stop()
@@ -1187,6 +1190,9 @@ func (s *Server) stripDynobjCreatureAura(key creatureAuraKey, spellID uint32, ca
 	if !removed {
 		return
 	}
+	// UnitAura::_UnapplyForTarget (SpellAuras.cpp:2633-2641): a direct
+	// cast record adopted by the area pass still unregisters its stack.
+	s.creatureUnregisterDiminishingAura(key, removedDRGroup)
 	if wasTaunt {
 		s.clearCreatureTaunt(key, taunterGUID)
 	}

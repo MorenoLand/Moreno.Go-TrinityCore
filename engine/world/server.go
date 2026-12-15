@@ -892,6 +892,7 @@ type session struct {
 	restFlagMask              uint32
 	lastCastTime              time.Time
 	lastCombatTime            time.Time
+	petCombatFlagSent         bool // last UNIT_FLAG_PET_IN_COMBAT value the tick reconciler (updatePetCombatFlags) pushed for this player; other values paths fold the same derivation, so a stale tracker only costs one redundant flags update
 	contestedPVPEnd           time.Time
 	loadedCorpseBones         bool
 	pvpEnd                    time.Time
@@ -1932,6 +1933,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updatePetRuntime(ctx, now, diff)
 			s.updateDynamicSpellAuras(ctx, now)
 			s.updatePlayerCombat(ctx)
+			s.updatePetCombatFlags()
 			s.updateAuraStateTransitions(ctx)
 			s.updatePlayerScriptMovement(now)
 			s.updateContestedPvP(now, diff)

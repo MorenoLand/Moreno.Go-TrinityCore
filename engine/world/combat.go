@@ -5634,7 +5634,7 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 		stats.ReactStateKnown = true
 		stats.AIName = aiName
 	}
-	stats.CreatureType = uint32(creatureType)
+	stats.CreatureType = uint32(uint8(creatureType)) // template type is uint8 (ObjectMgr.cpp:562)
 	stats.Rank = uint32(rank)
 	stats.Scale = float32(templateScale)
 	stats.Model = uint32(modelid1)
@@ -5932,6 +5932,7 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 			FlagsExtra:         target.FlagsExtra,
 			TypeFlags:          st.TypeFlags,
 			Rank:               st.Rank,
+			CreatureType:       st.CreatureType,
 			UnitClass:          st.UnitClass,
 			MoveGround:         st.MoveGround,
 			MoveSwim:           st.MoveSwim,

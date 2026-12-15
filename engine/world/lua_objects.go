@@ -257,7 +257,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		}
 	}
 	state.Rank, state.FlagsExtra, state.TypeFlags, state.Family, state.UnitFlags = uint32(rank), uint32(flagsExtra), uint32(typeFlags), uint32(family), uint32(unitFlags)
-	state.CreatureType = uint32(creatureType)
+	state.CreatureType = uint32(uint8(creatureType)) // template type is uint8 (ObjectMgr.cpp:562)
 	state.Class = uint32(unitClass)
 	state.AIName, state.RacialLeader = aiName, racialLeader != 0
 	methods := map[string]scripting.ObjectMethod{}

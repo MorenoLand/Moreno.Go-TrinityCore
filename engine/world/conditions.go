@@ -1274,7 +1274,7 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		}
 		var ctype int64
 		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT type FROM creature_template WHERE entry = ?", creatureEntry).Scan(&ctype)
-		return ctype == row.Value1, nil
+		return int64(uint8(ctype)) == row.Value1, nil // template type is uint8 (ObjectMgr.cpp:562)
 	case 25: // CONDITION_SPELL
 		n := count("SELECT COUNT(1) FROM character_spell WHERE guid = ? AND spell = ?", s.playerGUID, row.Value1)
 		return n > 0, nil

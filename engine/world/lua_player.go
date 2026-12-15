@@ -506,7 +506,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// (SpellShapeshiftForm.dbc field 20, >0 only), else the race
 	// CreatureType (ChrRaces.dbc field 8); a missing DBC row reads 0.
 	methods["GetCreatureType"] = func(_ context.Context, _ []any) ([]any, error) {
-		if state.ShapeshiftForm != 0 && s.server != nil && s.server.Data != nil {
+		if s.server != nil && s.server.Data != nil {
 			if shape, found, err := s.server.Data.ShapeshiftForm(uint32(state.ShapeshiftForm)); err == nil && found && shape.CreatureType > 0 {
 				return []any{uint32(shape.CreatureType)}, nil
 			}
@@ -1149,7 +1149,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		var has bool
 		switch field {
 		case unitFieldFlags:
-			has = state.UnitFlags&flag != 0
+			flags := state.UnitFlags
+			// UNIT_FLAG_PET_IN_COMBAT is derived, never stored
+			// (controlledMinionInCombat); fold it so a script testing
+			// the bit sees the maintained-flag value C++ would hold.
+			if flag&unitFlagPetInCombat != 0 && s.server != nil {
+				flags = foldPetInCombatFlag(flags, s.server.controlledMinionInCombat(state.Map, state.InstanceID, state.GUID))
+			}
+			has = flags&flag != 0
 		case unitFieldFlags2:
 			has = state.UnitFlags2&flag != 0
 		case unitFieldPlayerFlags:

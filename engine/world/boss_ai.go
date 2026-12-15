@@ -1208,11 +1208,11 @@ func (s *Server) creatureSpellTargetInCombat(m *creatureMotion, targetGUID uint6
 
 // creatureSpellTargetPetInCombat is the Server-level twin of
 // unitTargetPetInCombat for wild-creature casters (SpellInfo::CheckTarget,
-// SpellInfo.cpp:1650, Unit::UpdatePetCombatState, Unit.cpp:8994-9007): any
-// live motion on the caster's map/instance whose OwnerGUID is the target
-// and which is in combat. The target player's session leg is unnecessary
-// here — the pet motion itself carries the owner's GUID — but the caster
-// motion m supplies the map/instance; a nil caster motion fails open.
+// SpellInfo.cpp:1650): the unitPetInCombatFlag derivation on the caster's
+// map/instance — PetAI chasing leg for a pet/charmed target, else the
+// UpdatePetCombatState m_Controlled scan (a pure TempSummon does not
+// hold its summoner's flag). The caster motion m supplies the
+// map/instance; a nil caster motion fails open.
 func (s *Server) creatureSpellTargetPetInCombat(m *creatureMotion, targetGUID uint64) bool {
 	if s == nil || m == nil || targetGUID == 0 {
 		return false
@@ -1220,21 +1220,7 @@ func (s *Server) creatureSpellTargetPetInCombat(m *creatureMotion, targetGUID ui
 	if uint16(targetGUID>>48) == 0xF110 {
 		return false
 	}
-	s.motionMu.Lock()
-	motions := s.motionMapLocked(m.Map, m.InstanceID)
-	owned := make([]*creatureMotion, 0, len(motions))
-	for _, cand := range motions {
-		if cand != nil {
-			owned = append(owned, cand)
-		}
-	}
-	s.motionMu.Unlock()
-	for _, cand := range owned {
-		if cand.OwnerGUID == targetGUID && (cand.InCombat || cand.UnitFlags&unitFlagInCombat != 0) {
-			return true
-		}
-	}
-	return false
+	return s.unitPetInCombatFlag(m.Map, m.InstanceID, targetGUID, s.findCreatureMotion(m.Map, m.InstanceID, targetGUID))
 }
 
 // creatureSpellTargetDead reports whether the explicit unit target is dead
@@ -1376,10 +1362,7 @@ func (s *Server) creatureTargetCreatureTypeMask(ctx context.Context, m *creature
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT type FROM creature_template WHERE entry = ?", entry).Scan(&creatureType); err != nil {
 		return 0, false
 	}
-	if creatureType < 1 {
-		return 0, false
-	}
-	return uint32(1) << (uint32(creatureType) - 1), false
+	return creatureTypeMaskOf(uint32(uint8(creatureType))), false
 }
 
 // creatureTypeMaskOfPlayer is the Server-level twin of
@@ -1390,13 +1373,11 @@ func (s *Server) creatureTypeMaskOfPlayer(p *playerState) uint32 {
 	if p == nil || s == nil || s.Data == nil {
 		return 0
 	}
-	if form := p.ShapeshiftForm; form != 0 {
-		if shape, found, err := s.Data.ShapeshiftForm(uint32(form)); err == nil && found && shape.CreatureType > 0 {
-			return uint32(1) << (uint32(shape.CreatureType) - 1)
-		}
+	if shape, found, err := s.Data.ShapeshiftForm(uint32(p.ShapeshiftForm)); err == nil && found && shape.CreatureType > 0 {
+		return creatureTypeMaskOf(uint32(shape.CreatureType))
 	}
-	if race, found, err := s.Data.Race(uint32(p.Race)); err == nil && found && race.CreatureType >= 1 {
-		return uint32(1) << (race.CreatureType - 1)
+	if race, found, err := s.Data.Race(uint32(p.Race)); err == nil && found {
+		return creatureTypeMaskOf(race.CreatureType)
 	}
 	return 0
 }
@@ -10781,8 +10762,9 @@ func (s *Server) creatureEffectApplyAura(ctx context.Context, m *creatureMotion,
 	// ModSpellDuration on this pre-folded base — the player-target loop
 	// inside applyAuraFromCaster, the creature-target loops inside
 	// applyAuraToTarget's creature branch / serverApplyAuraToCreatureTarget.
-	// The DR leg runs only in applyAuraToTarget's player branch; the
-	// creature-cast paths take no DR at apply.
+	// The DR leg runs in the apply funnels below (applyAuraFromCaster
+	// for player targets, applyAuraToTarget's creature branch and
+	// serverApplyAuraToCreatureTarget for creature targets).
 	if durationMs > 0 {
 		if modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); modOwner != nil {
 			if modded := modOwner.applySpellMod(spell, spellModDuration, int32(durationMs)); modded > 0 {
@@ -11342,6 +11324,32 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		}
 		survivors = append(survivors, wholeAuraSurvivor{index: i, eff: eff, amount: int32(amount)})
 	}
+	// Spell::PreprocessSpellHit diminishing leg (Spell.cpp:2796-2835)
+	// for a creature caster on a creature target, once per cast before
+	// the per-effect loop: DRTYPE_ALL groups diminish on wild
+	// creatures, DRTYPE_PLAYER on player-owned/ALL_DIMINISH targets,
+	// the taunt ladder on TAUNT_DIMINISH creatures
+	// (Unit::ApplyDiminishingToDuration, Unit.cpp:9036-9099).
+	// Persistent-area applications never preprocess. Positive follows
+	// the first surviving effect, the record's own positivity.
+	var drGroup DiminishingGroup
+	drPreprocessed := false
+	if len(survivors) > 0 && !persistentAreaAura {
+		positive := !isHarmfulAura(survivors[0].eff.Aura) && survivors[0].eff.ImplicitTargetA != 6
+		if isAreaEnemySpell(spell) {
+			positive = false
+		}
+		if !positive {
+			drPreprocessed = true
+			var ok bool
+			drGroup, durationMs, ok = s.creatureDiminishingPreprocess(target, spell, durationMs, m.GUID, triggered)
+			if !ok {
+				// Diminished to 0: SPELL_MISS_IMMUNE
+				// (Spell.cpp:2832-2835); the incr already ran.
+				return
+			}
+		}
+	}
 	// WorldObject::ModSpellDuration (Object.cpp:2354-2400), creature-target
 	// twin of the applyAuraToTarget player leg (Spell.cpp:2884): the
 	// spell's duration is folded by the target's 232/234 mechanic and
@@ -11524,6 +11532,11 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			existing.DurationMs = durationMs
 			existing.RemainingMs = durationMs
 			existing.DurationUpdatedAt = time.Now()
+			// SetDiminishGroup on refresh (Spell.cpp:2882); no stack
+			// move on a merge (SpellAuras.cpp:2624-2631).
+			if drPreprocessed {
+				existing.DRGroup = drGroup
+			}
 			// spell_rog_rupture::ResetDuration (spell_rogue.cpp:745-748):
 			// AfterEffectApply with AURA_EFFECT_HANDLE_REAPPLY zeroes the
 			// script's BonusDuration on every re-cast refresh, so a reapplied
@@ -11670,6 +11683,12 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			}
 			stopAuraUpkeepTimer(existing)
 			s.unregisterSingleCastAura(existing)
+			// The replaced record leaves without the remove funnel:
+			// unregister its DR stack (SpellAuras.cpp:2633-2641).
+			if existing.DRGroup != DiminishingNone {
+				s.creatureApplyDiminishingAuraLocked(target, existing.DRGroup, false)
+				existing.DRGroup = DiminishingNone
+			}
 		}
 		// Visible-aura slot (AuraApplication::_Init, SpellAuras.cpp:69-78):
 		// a re-application reuses the stopped record's slot, a fresh apply
@@ -11729,8 +11748,12 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			RemainingCharges:   maxCharges,
 			UsingCharges:       maxCharges != 0,
 			CritChance:         periodicCritChance,
+			DRGroup:            drGroup,
 		}
 		s.activeCreatureAuras[targetKey][spell.ID] = aura
+		// UnitAura::_ApplyForTarget (SpellAuras.cpp:2624-2631): register
+		// the fresh application's DR group stack (auraMu held).
+		s.creatureApplyDiminishingAuraLocked(target, aura.DRGroup, true)
 		if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {
 			scaleChanged = true
 		}

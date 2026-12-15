@@ -127,6 +127,7 @@ type creatureMotion struct {
 	LevelKnown            bool // set by an explicit level override (wp show on mimic, SetLevel in C++ is a live slot the sweep must not re-affirm from the template); mirrors the ReactStateKnown pattern below
 	UnitFlags             uint32
 	UnitFlagsKnown        bool // set by the event-surface SetFlag/RemoveFlag(59) bridges; gates the sweep re-affirm so scripted UNIT_FIELD_FLAGS survive until respawn (NPCFlagsKnown precedent)
+	petCombatFlagSent     bool // last derived UNIT_FLAG_PET_IN_COMBAT value the tick reconciler (updatePetCombatFlags) pushed for this creature
 	DynamicFlags          uint32
 	DynamicFlagsKnown     bool // set by the SetFlag/RemoveFlag(79) bridges and the indexed SetUInt32Value(79) twin; gates the sweep re-affirm so scripted UNIT_DYNAMIC_FLAGS survive until respawn (FactionKnown precedent)
 	FlagsExtra            uint32
@@ -792,6 +793,10 @@ type creatureMotion struct {
 	// active. Only the commanded path reads it — the AI autocast paces at
 	// 3s (pet_combat.go:603), which always dominates the 1-1.5s GCD.
 	GCDCooldowns map[uint32]time.Time
+
+	// diminishing is Unit::m_Diminishing (Unit.h:1821), guarded by
+	// Server.auraMu; cleared on JUST_DIED (Unit.cpp:8928).
+	diminishing diminishingStore
 
 	ThreatMgr    *ThreatManager
 	extraAttacks uint32 // Unit::m_extraAttacks (Unit.h:802) — banked SPELL_EFFECT_ADD_EXTRA_ATTACKS swings, the creature twin of session.extraAttacks
@@ -3315,11 +3320,16 @@ func (s *Server) fanOutPvPFlagToControlled(mapID, instanceID uint32, guid uint64
 
 // motionControlledBy is the m_Controlled membership test Go can express:
 // a charmed motion (Unit::SetCharm inserts it, Unit.cpp:6240) or a minion
-// motion (Unit::SetMinion, Unit.cpp:6052 — pets, guardians, totems and
-// other Minion shapes, TemporarySummon.cpp:333-359). A pure TempSummon
-// carrying only OwnerGUID is in neither set in C++ (summon-slot only), so
-// it is excluded here; the Lua summon funnel and pet path leave the mask
-// bits unstamped (creaturemotion.go IsMinion), so PetID covers the pet.
+// motion (Unit::SetMinion, Unit.cpp:6052 — pets, guardians, totems,
+// puppets and other Minion shapes, TemporarySummon.cpp:333-359). A pure
+// TempSummon carrying only OwnerGUID is in neither set in C++ (summon-slot
+// only), so it is excluded here; the Lua summon funnel and pet path leave
+// the mask bits unstamped (creaturemotion.go IsMinion), so PetID covers
+// the pet. The owner leg reads motionOwnerGUID, not the raw OwnerGUID
+// slot: charm overwrites OwnerGUID with the charmer while C++ charm
+// writes only UNIT_FIELD_CHARMEDBY, so a charmed minion stays in BOTH
+// the charmer's m_Controlled (SetCharm insert) and its original owner's
+// (the SetMinion insert is never erased by charm) — both legs must hit.
 func motionControlledBy(motion *creatureMotion, guid uint64) bool {
 	if motion == nil || guid == 0 {
 		return false
@@ -3327,7 +3337,13 @@ func motionControlledBy(motion *creatureMotion, guid uint64) bool {
 	if motion.CharmerGUID == guid {
 		return true
 	}
-	return motion.OwnerGUID == guid && (motion.PetID != 0 || motion.IsMinion || motion.IsGuardian || motion.IsTotem)
+	return motionOwnerGUID(motion) == guid && motionIsMinionShape(motion)
+}
+
+// motionIsMinionShape is the Minion-subclass mask test behind the
+// SetMinion leg of m_Controlled membership (motionControlledBy).
+func motionIsMinionShape(motion *creatureMotion) bool {
+	return motion != nil && (motion.PetID != 0 || motion.IsMinion || motion.IsGuardian || motion.IsTotem || motion.IsPuppet)
 }
 
 // stopControlledCreatureAttacks runs the minion leg of
@@ -3942,6 +3958,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				MoveKnown:           true,
 				ReactState:          st.ReactState,
 				ReactStateKnown:     st.ReactStateKnown,
+				CreatureType:        st.CreatureType,
 				Name:                name,
 				ScriptName:          scriptName,
 				// Creature::LoadFromDB (Creature.cpp:651): the last-used
@@ -11220,8 +11237,8 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			var victimMask uint32
 			if isPlayerVictim && target.Sess != nil && target.Sess.player != nil {
 				victimMask = target.Sess.playerCreatureTypeMask(target.Sess.player)
-			} else if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil && vm.CreatureType >= 1 {
-				victimMask = uint32(1) << (vm.CreatureType - 1)
+			} else if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
+				victimMask = creatureTypeMaskOf(vm.CreatureType)
 			}
 			damage = s.creatureMeleeCritDamageBonus(attackerKey, creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, target.Sess, isPlayerVictim, victimMask, damage)
 		}

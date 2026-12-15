@@ -494,50 +494,101 @@ func diminishingGroupType(group DiminishingGroup) diminishingReturnsType {
 	}
 }
 
-// getDiminishing returns the current diminishing level for a group.
-// Mirrors TrinityCore Unit::GetDiminishing (Unit.cpp:9012-9023).
-func (s *session) getDiminishing(group DiminishingGroup) DiminishingLevel {
-	if s == nil || group >= DiminishingMax {
+// diminishingStore is the per-unit Unit::m_Diminishing array
+// (Unit.h:1821): one slot per DiminishingGroup. Players carry it on the
+// session (server.go), creatures on the creatureMotion — every Unit in
+// C++ has one, so DRTYPE_ALL groups diminish on wild creatures and the
+// taunt ladder runs on CREATURE_FLAG_EXTRA_TAUNT_DIMINISH creatures.
+type diminishingStore = [DiminishingMax]diminishingReturn
+
+// creatureFlagExtraAllDiminish mirrors CREATURE_FLAG_EXTRA_ALL_DIMINISH
+// (CreatureData.h:57): the creature is subject to all diminishing
+// returns as players are (Creature::IsAffectedByDiminishingReturns,
+// Creature.h:113).
+const creatureFlagExtraAllDiminish uint32 = 0x00100000
+
+// diminishingTargetInfo carries the target-side verdicts of
+// Unit::ApplyDiminishingToDuration (Unit.cpp:9044-9099) that the store
+// alone cannot answer.
+type diminishingTargetInfo struct {
+	// affected is the DRTYPE_PLAYER gate and the limit-duration target
+	// test: (targetOwner ? targetOwner : this)->IsAffectedByDiminishingReturns()
+	// (Unit.cpp:9054, 9083-9084) — a player, a player-owned/charmed
+	// unit, or an ALL_DIMINISH creature (through its owner when owned).
+	affected bool
+	// tauntDiminish is the DIMINISHING_TAUNT creature gate
+	// (Unit.cpp:9067): TYPEID_UNIT with
+	// CREATURE_FLAG_EXTRA_TAUNT_DIMINISH. Players never take the ladder.
+	tauntDiminish bool
+	// isPlayer is the npcbot limit-duration arm's target test
+	// (Unit.cpp:9059): TYPEID_PLAYER exactly, not owner-resolved.
+	isPlayer bool
+}
+
+// diminishingSourceInfo carries the source-side verdicts of the
+// limit-duration cap (Unit.cpp:9048-9062): source is the caster's
+// charmer/owner when the caster is a pet or charmed unit, else the
+// caster (Unit.cpp:9046, 9052).
+type diminishingSourceInfo struct {
+	// isPlayer: source->GetTypeId() == TYPEID_PLAYER (Unit.cpp:9054).
+	isPlayer bool
+	// isNPCBot: source is a creature with IsNPCBotOrPet()
+	// (Unit.cpp:9059-9061, Creature.cpp:3555-3558 — the NPCBOT /
+	// NPCBOT_PET flags_extra mask). The cap then applies on player
+	// targets even though the source is not a player.
+	isNPCBot bool
+}
+
+// diminishingLevel mirrors Unit::GetDiminishing (Unit.cpp:9012-9023).
+// The C++ function is const: an expired window reads as level 1 without
+// clearing hitCount (IncrDiminishing then overwrites it from the read
+// level). hitTime 0 (no aura of the group ever removed — e.g. an
+// IncrDiminishing whose aura never applied) diffs against now as a
+// huge span, so it also reads as level 1 once stack is 0.
+func diminishingLevel(store *diminishingStore, group DiminishingGroup) DiminishingLevel {
+	if store == nil || group >= DiminishingMax {
 		return DiminishingLevel1
 	}
-	dim := &s.diminishing[group]
+	dim := &store[group]
 	if dim.hitCount == 0 {
 		return DiminishingLevel1
 	}
 	// If last aura in this group expired more than 15 seconds ago, reset to level 1
-	if dim.stack == 0 && !dim.hitTime.IsZero() && time.Since(dim.hitTime) > diminishingResetDuration {
-		dim.hitCount = 0
+	if dim.stack == 0 && time.Since(dim.hitTime) > diminishingResetDuration {
 		return DiminishingLevel1
 	}
 	return DiminishingLevel(dim.hitCount)
 }
 
-// incrDiminishing advances the diminishing return hit counter.
-// Mirrors TrinityCore Unit::IncrDiminishing (Unit.cpp:9025-9034): the cap is
-// the spell's DiminishMaxLevel — DIMINISHING_LEVEL_TAUNT_IMMUNE for the taunt
-// group, DIMINISHING_LEVEL_IMMUNE otherwise (SpellInfo.cpp:2454-2463).
-func (s *session) incrDiminishing(group DiminishingGroup) {
-	if s == nil || group >= DiminishingMax {
+// incrDiminishingIn mirrors Unit::IncrDiminishing (Unit.cpp:9025-9034):
+// the cap is the spell's DiminishMaxLevel — DIMINISHING_LEVEL_TAUNT_IMMUNE
+// for the taunt group, DIMINISHING_LEVEL_IMMUNE otherwise
+// (SpellInfo.cpp:2454-2463). The caller owns the Spell.cpp:2806-2809
+// type gate (DRTYPE_ALL, or DRTYPE_PLAYER on a DR-affected target).
+func incrDiminishingIn(store *diminishingStore, group DiminishingGroup) {
+	if store == nil || group >= DiminishingMax {
 		return
 	}
-	currentLevel := s.getDiminishing(group)
+	currentLevel := diminishingLevel(store, group)
 	maxLevel := DiminishingLevelImmune
 	if group == DiminishingTaunt {
 		maxLevel = DiminishingLevelTauntImmune
 	}
-	dim := &s.diminishing[group]
 	if currentLevel < maxLevel {
-		dim.hitCount = uint8(currentLevel) + 1
+		store[group].hitCount = uint8(currentLevel) + 1
 	}
 }
 
-// applyDiminishingAura tracks active aura counts and timestamps the 15-second reset countdown.
-// Mirrors TrinityCore Unit::ApplyDiminishingAura (Unit.cpp:9101-9116).
-func (s *session) applyDiminishingAura(group DiminishingGroup, apply bool) {
-	if s == nil || group >= DiminishingMax {
+// applyDiminishingAuraIn mirrors Unit::ApplyDiminishingAura
+// (Unit.cpp:9101-9116): stack counts live auras of the group
+// (UnitAura::_ApplyForTarget/_UnapplyForTarget, SpellAuras.cpp:2624-2641);
+// the removal that empties the stack stamps hitTime, starting the
+// 15-second reset window GetDiminishing reads.
+func applyDiminishingAuraIn(store *diminishingStore, group DiminishingGroup, apply bool) {
+	if store == nil || group >= DiminishingMax {
 		return
 	}
-	dim := &s.diminishing[group]
+	dim := &store[group]
 	if apply {
 		dim.stack++
 	} else if dim.stack > 0 {
@@ -548,105 +599,324 @@ func (s *session) applyDiminishingAura(group DiminishingGroup, apply bool) {
 	}
 }
 
-// clearDiminishings resets all diminishing return states (e.g. on death).
-// Mirrors TrinityCore Unit::ClearDiminishings (Unit.cpp:9118-9122).
-func (s *session) clearDiminishings() {
-	if s == nil {
+// clearDiminishingsIn mirrors Unit::ClearDiminishings
+// (Unit.cpp:9118-9122), called from setDeathState on JUST_DIED
+// (Unit.cpp:8928) — death only; evade and logout-of-creature keep the
+// store (a player logout destroys the session, like the C++ Player).
+func clearDiminishingsIn(store *diminishingStore) {
+	if store == nil {
 		return
 	}
-	for i := range s.diminishing {
-		s.diminishing[i] = diminishingReturn{}
-	}
+	*store = diminishingStore{}
 }
 
-// casterGUIDIsPlayer resolves the Unit::ApplyDiminishingToDuration source
-// rule (Unit.cpp:9050-9054): the 10s PvP cap applies only when the SOURCE —
-// the caster's charmer/owner when the caster is a pet or charmed unit
-// (caster->GetCharmerOrOwner()) — is a player. A live player session is a
-// player; a creature caster resolves through its motion's CharmerGUID /
-// OwnerGUID (the flagCreatureAssistContestedPvP pattern, threat.go); a wild
-// creature or a creature-owned creature reads as a creature caster, so
-// creature-cast CC on players takes no 10s cap in PvE.
-func (s *session) casterGUIDIsPlayer(casterGUID uint64) bool {
-	if s == nil || s.server == nil || casterGUID == 0 {
-		return false
-	}
-	if sess := s.server.findSessionByGUID(casterGUID); sess != nil && sess.player != nil {
-		return true
-	}
-	if s.player == nil {
-		return false
-	}
-	if m := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, casterGUID); m != nil {
-		for _, guid := range []uint64{m.CharmerGUID, m.OwnerGUID} {
-			if guid != 0 {
-				if sess := s.server.findSessionByGUID(guid); sess != nil && sess.player != nil {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-// applyDiminishingToDuration calculates the final CC duration and determines immunity.
-// Mirrors TrinityCore Unit::ApplyDiminishingToDuration (Unit.cpp:9036-9099).
-// The triggered flag selects the aura-proc DR group variant
-// (Spell::PreprocessSpellHit, Spell.cpp:2798 — m_triggeredByAuraSpell != null).
-// casterIsPlayer is the Unit.cpp:9050-9054 source test: the 10s cap applies
-// only when the caster (charmer/owner-resolved) is a player; the target side
-// is always a player here (IsAffectedByDiminishingReturns, Unit.h:780).
-func (s *session) applyDiminishingToDuration(spell wotlk.Spell, durationMs uint32, casterIsPlayer, triggered bool) (DiminishingGroup, uint32, bool) {
+// applyDiminishingToDurationIn mirrors Unit::ApplyDiminishingToDuration
+// (Unit.cpp:9036-9099). The triggered flag selects the aura-proc DR
+// group variant (Spell::PreprocessSpellHit, Spell.cpp:2798 —
+// m_triggeredByAuraSpell != null). A Go durationMs of 0 is the
+// permanent-aura marker, the C++ duration == -1 early return
+// (Unit.cpp:9040); the group still returns so the caller can
+// IncrDiminishing and register the aura stack exactly like C++.
+// The returned ok is the C++ return value (duration != 0): false means
+// the aura diminished to nothing and the hit is SPELL_MISS_IMMUNE when
+// every effect is an apply-aura effect (Spell.cpp:2832-2835).
+func applyDiminishingToDurationIn(store *diminishingStore, spell wotlk.Spell, durationMs uint32, source diminishingSourceInfo, target diminishingTargetInfo, triggered bool) (DiminishingGroup, uint32, bool) {
 	group := getDiminishingReturnsGroup(spell, triggered)
 	if group == DiminishingNone || durationMs == 0 {
-		return DiminishingNone, durationMs, true
+		return group, durationMs, true
 	}
 
 	// Duration of crowd control abilities on PvP targets is limited
 	// (Unit.cpp:9048-9062, the 2.2.0 rule): the cap is the spell's
 	// DiminishDurationLimit — the family-specific explicit cap when one
-	// matches, 10s otherwise, none when the group is not duration-limited
-	// (SpellInfo.cpp:2462-2528) — and it applies only when the source is
-	// a player (Unit.cpp:9050-9054), so creature-cast CC on players takes
-	// no 10s cap in PvE.
-	if casterIsPlayer {
-		if limit := diminishingDurationLimitMs(spell, group); limit > 0 && durationMs > limit {
+	// matches, 10s otherwise, none when the group is not
+	// duration-limited (SpellInfo.cpp:2462-2528) — and it applies only
+	// when the target (owner-resolved) is DR-affected and the source
+	// (charmer/owner-resolved) is a player, or, npcbot arm, when the
+	// target is a player and the source is an npcbot/pet. Creature-cast
+	// CC on players takes no 10s cap in PvE.
+	if limit := diminishingDurationLimitMs(spell, group); limit > 0 && durationMs > limit {
+		if (target.affected && source.isPlayer) || (target.isPlayer && source.isNPCBot) {
 			durationMs = limit
 		}
 	}
 
-	if group == DiminishingLimitOnly {
-		return group, durationMs, true
-	}
-
-	// Taunt spells take no duration mod on player targets: the
-	// DIMINISHING_TAUNT branch of Unit::ApplyDiminishingToDuration
-	// (Unit.cpp:9064-9082) only runs its 0.65/0.4225/0.274625 sequence for
-	// creatures carrying CREATURE_FLAG_EXTRA_TAUNT_DIMINISH (0x00080000);
-	// for everyone else the mod stays 1.0. Go runs the DR duration path
-	// for player targets only, so taunts land at full duration every time.
-	// Without this arm the generic 1/0.5/0.25/0 ladder made the 4th taunt
-	// on a player come back SPELL_FAILED_IMMUNE.
-	if group == DiminishingTaunt {
-		return group, durationMs, true
-	}
-
-	level := s.getDiminishing(group)
+	previousLevel := diminishingLevel(store, group)
 	mod := float32(1.0)
-	switch level {
-	case DiminishingLevel1:
-		mod = 1.0
-	case DiminishingLevel2:
-		mod = 0.5
-	case DiminishingLevel3:
-		mod = 0.25
-	case DiminishingLevelImmune:
-		mod = 0.0
+	if group == DiminishingTaunt {
+		// Unit.cpp:9064-9082: the 0.65/0.4225/0.274625/0 ladder runs
+		// only on TAUNT_DIMINISH creatures; players and other
+		// creatures keep mod 1.0 at every level.
+		if target.tauntDiminish {
+			switch previousLevel {
+			case DiminishingLevel2:
+				mod = 0.65
+			case DiminishingLevel3:
+				mod = 0.4225
+			case DiminishingLevelImmune: // DIMINISHING_LEVEL_4 == 3 (SharedDefines.h:3778)
+				mod = 0.274625
+			case DiminishingLevelTauntImmune:
+				mod = 0.0
+			}
+		}
+	} else if t := diminishingGroupType(group); t == diminishingTypeAll || (t == diminishingTypePlayer && target.affected) {
+		// Unit.cpp:9082-9095: DRTYPE_ALL diminishes on every target
+		// (controlled/opening/proc stuns, cyclone, charge on wild
+		// creatures included); DRTYPE_PLAYER only on DR-affected
+		// targets; DRTYPE_NONE (LIMITONLY) never takes a mod, only
+		// the duration cap above.
+		switch previousLevel {
+		case DiminishingLevel2:
+			mod = 0.5
+		case DiminishingLevel3:
+			mod = 0.25
+		case DiminishingLevelImmune:
+			mod = 0.0
+		}
 	}
 
 	newDuration := uint32(float32(durationMs) * mod)
-	if newDuration == 0 {
-		return group, 0, false // Immune!
+	return group, newDuration, newDuration != 0
+}
+
+// diminishingPreprocessIn is the Spell::PreprocessSpellHit diminishing
+// leg (Spell.cpp:2796-2835) minus the Positive computation, which the
+// apply funnels own: capture the level, IncrDiminishing under the
+// type gate (Spell.cpp:2806-2809 — DRTYPE_ALL always, DRTYPE_PLAYER
+// only on a DR-affected target; note the incr runs even when the
+// duration then diminishes to immune, and even for a friendly-cast
+// Positive aura), then ApplyDiminishingToDuration against the
+// pre-incr level. Callers gate on the aura being negative for the
+// duration leg only in C++; the funnels here gate the whole leg on
+// their per-effect positive verdict, so a friendly-cast harmful aura
+// neither incrs nor registers stack — the documented delta.
+func diminishingPreprocessIn(store *diminishingStore, spell wotlk.Spell, durationMs uint32, source diminishingSourceInfo, target diminishingTargetInfo, triggered bool) (DiminishingGroup, uint32, bool) {
+	group := getDiminishingReturnsGroup(spell, triggered)
+	if group == DiminishingNone {
+		return DiminishingNone, durationMs, true
 	}
-	return group, newDuration, true
+	if t := diminishingGroupType(group); t == diminishingTypeAll || (t == diminishingTypePlayer && target.affected) {
+		// IncrDiminishing reads the pre-incr level itself; the
+		// duration leg below must use that same level
+		// (Spell.cpp:2804 diminishLevel), so apply the duration
+		// first against the untouched store, then incr.
+		_, newDuration, ok := applyDiminishingToDurationIn(store, spell, durationMs, source, target, triggered)
+		incrDiminishingIn(store, group)
+		return group, newDuration, ok
+	}
+	_, newDuration, ok := applyDiminishingToDurationIn(store, spell, durationMs, source, target, triggered)
+	return group, newDuration, ok
+}
+
+// getDiminishing returns the current diminishing level for a group on
+// this player (Unit::GetDiminishing, Unit.cpp:9012-9023).
+func (s *session) getDiminishing(group DiminishingGroup) DiminishingLevel {
+	if s == nil {
+		return DiminishingLevel1
+	}
+	return diminishingLevel(&s.diminishing, group)
+}
+
+// incrDiminishing advances the player's diminishing hit counter
+// (Unit::IncrDiminishing, Unit.cpp:9025-9034).
+func (s *session) incrDiminishing(group DiminishingGroup) {
+	if s == nil {
+		return
+	}
+	incrDiminishingIn(&s.diminishing, group)
+}
+
+// applyDiminishingAura tracks the player's live aura stack of a group
+// (Unit::ApplyDiminishingAura, Unit.cpp:9101-9116).
+func (s *session) applyDiminishingAura(group DiminishingGroup, apply bool) {
+	if s == nil {
+		return
+	}
+	applyDiminishingAuraIn(&s.diminishing, group, apply)
+}
+
+// clearDiminishings resets the player's diminishing state on death
+// (Unit::ClearDiminishings, Unit.cpp:9118-9122).
+func (s *session) clearDiminishings() {
+	if s == nil {
+		return
+	}
+	clearDiminishingsIn(&s.diminishing)
+}
+
+// diminishingSource resolves the Unit::ApplyDiminishingToDuration
+// source (Unit.cpp:9046-9062) for a caster GUID on a map: the caster's
+// charmer/owner when the caster is a pet or charmed creature, else the
+// caster itself. A player source (or a pet whose owner is a player)
+// sets isPlayer; a creature source carrying the NPCBOT mask sets
+// isNPCBot for the npcbot limit-duration arm.
+func (s *Server) diminishingSource(mapID, instanceID uint32, casterGUID uint64) diminishingSourceInfo {
+	if s == nil || casterGUID == 0 {
+		return diminishingSourceInfo{}
+	}
+	if sess := s.findSessionByGUID(casterGUID); sess != nil && sess.player != nil {
+		return diminishingSourceInfo{isPlayer: true}
+	}
+	m := s.findCreatureMotion(mapID, instanceID, casterGUID)
+	if m == nil {
+		return diminishingSourceInfo{}
+	}
+	// GetCharmerOrOwner: charmer first, then owner. Go's OwnerGUID is
+	// overwritten by charm in places (creaturemotion.go:2024), so both
+	// slots are consulted, charmer first.
+	for _, guid := range []uint64{m.CharmerGUID, m.OwnerGUID} {
+		if guid == 0 || guid == casterGUID {
+			continue
+		}
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+			return diminishingSourceInfo{isPlayer: true}
+		}
+		if owner := s.findCreatureMotion(mapID, instanceID, guid); owner != nil {
+			// Source is the owner creature (an npcbot whose pet
+			// cast, a creature-owned summon): only its npcbot
+			// verdict matters for the cap.
+			return diminishingSourceInfo{isNPCBot: owner.FlagsExtra&npcbotCreatureFlagMask != 0}
+		}
+	}
+	return diminishingSourceInfo{isNPCBot: m.FlagsExtra&npcbotCreatureFlagMask != 0}
+}
+
+// diminishingTargetForMotion resolves the target-side verdicts for a
+// creature target: IsAffectedByDiminishingReturns through the
+// charmer/owner chain (Unit.h:780, Creature.h:113) — the owner
+// creature's own verdict when owned by a creature, ALL_DIMINISH or a
+// player charmer/owner when wild — plus the taunt-ladder flag.
+func (s *Server) diminishingTargetForMotion(m *creatureMotion) diminishingTargetInfo {
+	if m == nil {
+		return diminishingTargetInfo{}
+	}
+	info := diminishingTargetInfo{tauntDiminish: m.FlagsExtra&creatureFlagExtraTauntDiminish != 0}
+	if s == nil {
+		info.affected = m.FlagsExtra&creatureFlagExtraAllDiminish != 0
+		return info
+	}
+	for _, guid := range []uint64{m.CharmerGUID, m.OwnerGUID} {
+		if guid == 0 || guid == m.GUID {
+			continue
+		}
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+			info.affected = true
+			return info
+		}
+		if owner := s.findCreatureMotion(m.Map, m.InstanceID, guid); owner != nil {
+			// (targetOwner ? targetOwner : this)->IsAffected...:
+			// the owner creature's verdict replaces the target's
+			// own ALL_DIMINISH flag.
+			info.affected = owner.FlagsExtra&creatureFlagExtraAllDiminish != 0 ||
+				s.motionHasPlayerCharmerOrOwner(owner)
+			return info
+		}
+	}
+	info.affected = m.FlagsExtra&creatureFlagExtraAllDiminish != 0
+	return info
+}
+
+// motionHasPlayerCharmerOrOwner is the Unit::IsAffectedByDiminishingReturns
+// base leg (Unit.h:780): GetCharmerOrOwnerPlayerOrPlayerItself() != null.
+func (s *Server) motionHasPlayerCharmerOrOwner(m *creatureMotion) bool {
+	if s == nil || m == nil {
+		return false
+	}
+	for _, guid := range []uint64{m.CharmerGUID, m.OwnerGUID} {
+		if guid == 0 || guid == m.GUID {
+			continue
+		}
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// playerDiminishingTarget is the target verdict for a player target:
+// always DR-affected (Unit.h:780 — player itself), never on the taunt
+// ladder. A player charmed by a creature would resolve through the
+// charmer in C++; Go carries no player-charmer model for this leg.
+func playerDiminishingTarget() diminishingTargetInfo {
+	return diminishingTargetInfo{affected: true, isPlayer: true}
+}
+
+// applyDiminishingToDuration is the player-target
+// Unit::ApplyDiminishingToDuration (Unit.cpp:9036-9099) without the
+// IncrDiminishing leg — the HasStrongerAuraWithDR bounce check reads
+// the level without advancing it (Unit.cpp:4744-4762).
+func (s *session) applyDiminishingToDuration(spell wotlk.Spell, durationMs uint32, source diminishingSourceInfo, triggered bool) (DiminishingGroup, uint32, bool) {
+	if s == nil {
+		return DiminishingNone, durationMs, true
+	}
+	return applyDiminishingToDurationIn(&s.diminishing, spell, durationMs, source, playerDiminishingTarget(), triggered)
+}
+
+// diminishingPreprocessPlayer runs the Spell::PreprocessSpellHit
+// diminishing leg against this player's store (Spell.cpp:2796-2835).
+func (s *session) diminishingPreprocessPlayer(spell wotlk.Spell, durationMs uint32, source diminishingSourceInfo, triggered bool) (DiminishingGroup, uint32, bool) {
+	if s == nil {
+		return DiminishingNone, durationMs, true
+	}
+	return diminishingPreprocessIn(&s.diminishing, spell, durationMs, source, playerDiminishingTarget(), triggered)
+}
+
+// creatureDiminishingPreprocess runs the Spell::PreprocessSpellHit
+// diminishing leg against a creature target's store under auraMu, the
+// lock that also guards the creature aura records the stack count
+// tracks. Source/target verdicts resolve before the lock (they walk
+// session/motion maps).
+func (s *Server) creatureDiminishingPreprocess(m *creatureMotion, spell wotlk.Spell, durationMs uint32, casterGUID uint64, triggered bool) (DiminishingGroup, uint32, bool) {
+	if s == nil || m == nil {
+		return DiminishingNone, durationMs, true
+	}
+	source := s.diminishingSource(m.Map, m.InstanceID, casterGUID)
+	target := s.diminishingTargetForMotion(m)
+	s.auraMu.Lock()
+	defer s.auraMu.Unlock()
+	return diminishingPreprocessIn(&m.diminishing, spell, durationMs, source, target, triggered)
+}
+
+// creatureApplyDiminishingAuraLocked is Unit::ApplyDiminishingAura for
+// a creature target; the caller holds auraMu (the fresh-apply sites
+// create the aura record under it, the remove funnel re-takes it for
+// the decrement).
+func (s *Server) creatureApplyDiminishingAuraLocked(m *creatureMotion, group DiminishingGroup, apply bool) {
+	if m == nil || group == DiminishingNone {
+		return
+	}
+	applyDiminishingAuraIn(&m.diminishing, group, apply)
+}
+
+// creatureClearDiminishings is Unit::ClearDiminishings for a creature
+// target on JUST_DIED (Unit.cpp:8928).
+func (s *Server) creatureClearDiminishings(key creatureAuraKey) {
+	if s == nil || key.GUID == 0 {
+		return
+	}
+	m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if m == nil {
+		return
+	}
+	s.auraMu.Lock()
+	clearDiminishingsIn(&m.diminishing)
+	s.auraMu.Unlock()
+}
+
+// creatureUnregisterDiminishingAura is the UnitAura::_UnapplyForTarget
+// leg (SpellAuras.cpp:2633-2641) for the creature remove funnels: the
+// group was captured from the erased record under auraMu; the
+// decrement re-takes auraMu against the target motion's store. A
+// motion that no longer resolves took its store with it.
+func (s *Server) creatureUnregisterDiminishingAura(key creatureAuraKey, group DiminishingGroup) {
+	if s == nil || key.GUID == 0 || group == DiminishingNone {
+		return
+	}
+	m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if m == nil {
+		return
+	}
+	s.auraMu.Lock()
+	applyDiminishingAuraIn(&m.diminishing, group, false)
+	s.auraMu.Unlock()
 }

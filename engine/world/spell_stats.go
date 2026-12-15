@@ -703,10 +703,10 @@ func (srv *Server) critVictimCreatureTypeMask(vicSess *session, victimKey creatu
 		return 0
 	}
 	var creatureType int64
-	if err := srv.WorldStore.DB.QueryRowContext(context.Background(), "SELECT type FROM creature_template WHERE entry = ?", entry).Scan(&creatureType); err != nil || creatureType < 1 {
+	if err := srv.WorldStore.DB.QueryRowContext(context.Background(), "SELECT type FROM creature_template WHERE entry = ?", entry).Scan(&creatureType); err != nil {
 		return 0
 	}
-	return uint32(1) << (uint32(creatureType) - 1)
+	return creatureTypeMaskOf(uint32(uint8(creatureType)))
 }
 
 // creatureSpellCritChanceTaken mirrors the victim-side arms of

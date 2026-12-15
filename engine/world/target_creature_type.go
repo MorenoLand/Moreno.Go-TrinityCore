@@ -38,6 +38,19 @@ func (s *session) checkTargetCreatureType(ctx context.Context, spell wotlk.Spell
 	return spellFailedBadTargets
 }
 
+// creatureTypeMaskOf is Unit::GetCreatureTypeMask's shift
+// (Unit.cpp:9153-9156): (type >= 1) ? 1 << (type-1) : 0. Valid types
+// run 1-13 (SharedDefines.h:2661-2673); a template/DBC type >= 33
+// shifts past the 32-bit word, which is UB in C++ and wraps the shift
+// count modulo 32 in the compiled x86 code — the &31 mirrors that
+// instead of Go's shift-to-zero.
+func creatureTypeMaskOf(creatureType uint32) uint32 {
+	if creatureType < 1 {
+		return 0
+	}
+	return uint32(1) << ((creatureType - 1) & 31)
+}
+
 // targetCreatureTypeMask mirrors Unit::GetCreatureTypeMask (Unit.cpp:9153):
 // mask = (type >= 1) ? 1 << (type-1) : 0. A zero mask means the type could not
 // be resolved; like C++'s !creatureType short-circuit, an unknown type does
@@ -65,10 +78,9 @@ func (s *session) targetCreatureTypeMask(ctx context.Context, targetGUID uint64)
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT type FROM creature_template WHERE entry = ?", entry).Scan(&creatureType); err != nil {
 		return 0, false
 	}
-	if creatureType < 1 {
-		return 0, false
-	}
-	return uint32(1) << (uint32(creatureType) - 1), false
+	// creature_template.type loads as uint8 (ObjectMgr.cpp:562), so a
+	// DB value outside 0-255 wraps before GetCreatureType reads it.
+	return creatureTypeMaskOf(uint32(uint8(creatureType))), false
 }
 
 // playerCreatureTypeMask mirrors Unit::GetCreatureType (Unit.cpp:9124-9150)
@@ -78,13 +90,13 @@ func (s *session) playerCreatureTypeMask(p *playerState) uint32 {
 	if p == nil || s.server == nil || s.server.Data == nil {
 		return 0
 	}
-	if form := p.ShapeshiftForm; form != 0 {
-		if shape, found, err := s.server.Data.ShapeshiftForm(uint32(form)); err == nil && found && shape.CreatureType > 0 {
-			return uint32(1) << (uint32(shape.CreatureType) - 1)
-		}
+	// C++ looks the form up unconditionally (Unit.cpp:9128-9130):
+	// form 0 normally has no DBC row and falls through to the race.
+	if shape, found, err := s.server.Data.ShapeshiftForm(uint32(p.ShapeshiftForm)); err == nil && found && shape.CreatureType > 0 {
+		return creatureTypeMaskOf(uint32(shape.CreatureType))
 	}
-	if race, found, err := s.server.Data.Race(uint32(p.Race)); err == nil && found && race.CreatureType >= 1 {
-		return uint32(1) << (race.CreatureType - 1)
+	if race, found, err := s.server.Data.Race(uint32(p.Race)); err == nil && found {
+		return creatureTypeMaskOf(race.CreatureType)
 	}
 	return 0
 }

@@ -617,19 +617,182 @@ func (s *Server) luaUnitObjectForGUID(mapID, instanceID uint32, guid uint64) any
 // controlledMinionInCombat is the Unit::UpdatePetCombatState scan
 // (Unit.cpp:8992-9008): any m_Controlled minion in combat. The
 // UNIT_FLAG_PET_IN_COMBAT wire bit derives from it in the values
-// builders instead of a maintained flag word.
+// builders instead of a maintained flag word, so the C++ call sites
+// (SetMinion/SetCharm tails, Unit.cpp:6181/6289, and CombatManager::
+// UpdateOwnerCombatState's master leg, CombatManager.cpp:414-415, plus
+// RemoveAllControlled's clear, Unit.cpp:6402) need no Go twins — every
+// build re-derives from the live minion set, and death/despawn/dismiss
+// clear the bit at the next build exactly as the maintained flag would.
+// IsInCombat is the UNIT_FLAG_IN_COMBAT bit (Unit.h:1049); Go's twin is
+// the InCombat latch OR that bit in the stored flag word (the pets.go
+// convention — a script/template-set bit counts, like C++). A dead
+// minion never counts: C++ purges its combat refs on death, clearing
+// the flag, so a stale latch on a corpse must not hold the owner's bit.
+// DELTAS: a charmed PLAYER minion has no motion record and is missed
+// (player charm is unmodeled — lua_player GetCharmerGUID reads 0), and
+// controlled motions on another map/instance are missed (C++ walks
+// pointers; in practice charm/minion bonds break on map change).
 func (s *Server) controlledMinionInCombat(mapID, instanceID uint32, guid uint64) bool {
 	if s == nil || guid == 0 {
 		return false
 	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
+	return s.controlledMinionInCombatLocked(mapID, instanceID, guid)
+}
+
+func (s *Server) controlledMinionInCombatLocked(mapID, instanceID uint32, guid uint64) bool {
 	for _, m := range s.motionMapLocked(mapID, instanceID) {
-		if m.InCombat && motionControlledBy(m, guid) {
+		if m != nil && m.Health > 0 && (m.InCombat || m.UnitFlags&unitFlagInCombat != 0) && motionControlledBy(m, guid) {
 			return true
 		}
 	}
 	return false
+}
+
+// controlledMinionInCombatTry is controlledMinionInCombat for values
+// builders that may run under motionMu: ok=false when the lock is
+// held, and the caller leaves the bit unfolded for that one packet
+// (the tick reconciler pushes the correct value within a tick).
+func (s *Server) controlledMinionInCombatTry(mapID, instanceID uint32, guid uint64) (inCombat, ok bool) {
+	if s == nil || guid == 0 {
+		return false, true
+	}
+	if !s.motionMu.TryLock() {
+		return false, false
+	}
+	defer s.motionMu.Unlock()
+	return s.controlledMinionInCombatLocked(mapID, instanceID, guid), true
+}
+
+// petChasingTarget is the PetAI leg of UNIT_FLAG_PET_IN_COMBAT: on a
+// player pet (and a charmed creature, which runs PetAI via
+// Unit::UpdateCharmAI, Unit.cpp:9884) the bit means "actively going
+// after a target" — set by PetAI::DoAttack on a successful Attack
+// (PetAI.cpp:415), cleared by HandleReturnMovement (PetAI.cpp:405).
+// UpdatePetCombatState asserts !IsPet for exactly this split
+// (Unit.cpp:8994). Go maintains no stored bit, so the chasing state
+// derives from the live target: a pet/charmed motion with a victim it
+// is not returning from. A script/template-set stored bit also counts
+// while not returning (C++ SetFlag persists until the return clear).
+// DELTA: a non-pet guardian without a PetID stamp (no controllable-
+// guardian mask twin) takes only the minion-scan leg below, where C++
+// PetAI::Permissible (PetAI.cpp:34-43) would give a controllable
+// guardian the chasing leg too.
+func petChasingTarget(motion *creatureMotion) bool {
+	if motion == nil || motion.Health == 0 || motion.PetReturning {
+		return false
+	}
+	if !motionIsPet(motion) && !motion.Charmed {
+		return false
+	}
+	return motion.TargetGUID != 0 || motion.UnitFlags&unitFlagPetInCombat != 0
+}
+
+// unitPetInCombatFlag is the full UNIT_FLAG_PET_IN_COMBAT value for a
+// unit (UnitDefines.h:135): the PetAI chasing leg for pets/charmed
+// creatures OR the UpdatePetCombatState minion scan for every other
+// unit — creature owners included (a boss whose guardian add is in
+// combat carries the bit in C++, SetMinion/CombatManager call sites
+// make no player-only distinction). motion may be nil (a player, or a
+// creature with no live motion); the scan leg still applies by guid.
+func (s *Server) unitPetInCombatFlag(mapID, instanceID uint32, guid uint64, motion *creatureMotion) bool {
+	if petChasingTarget(motion) {
+		return true
+	}
+	return s.controlledMinionInCombat(mapID, instanceID, guid)
+}
+
+// foldPetInCombatFlag sets or clears the derived UNIT_FLAG_PET_IN_COMBAT
+// bit over a stored flag word.
+func foldPetInCombatFlag(flags uint32, inCombat bool) uint32 {
+	if inCombat {
+		return flags | unitFlagPetInCombat
+	}
+	return flags &^ unitFlagPetInCombat
+}
+
+// updatePetCombatFlags is the push leg of the derived flag: C++
+// SetFlag/RemoveFlag in UpdatePetCombatState (and PetAI::DoAttack /
+// HandleReturnMovement) mark UNIT_FIELD_FLAGS dirty, so viewers see
+// the flip on the next update tick. Derivation at build time alone
+// would leave the client bit stale until some unrelated values build,
+// so the world tick reconciles the derived value against the last
+// pushed one per player/creature and broadcasts a flags update on a
+// flip — minion enter/leave combat, death, despawn, dismiss and
+// charm changes all surface within one tick, like the dirty-field
+// broadcast. The owner set is the motionControlledBy inversion (a
+// controlled minion in combat marks its charmer and, for Minion
+// shapes, its owner), computed in one pass per instance instead of a
+// scan per unit.
+func (s *Server) updatePetCombatFlags() {
+	if s == nil {
+		return
+	}
+	type playerRef struct {
+		sess     *session
+		guid     uint64
+		mapID    uint32
+		instance uint32
+		flags    uint32
+	}
+	s.sessionsMu.RLock()
+	players := make([]playerRef, 0, len(s.sessions))
+	for sess := range s.sessions {
+		if sess.worldReady.Load() && sess.player != nil {
+			players = append(players, playerRef{sess, sess.player.GUID, sess.player.Map, sess.player.InstanceID, sess.player.UnitFlags})
+		}
+	}
+	s.sessionsMu.RUnlock()
+
+	type creatureRef struct {
+		mapID    uint32
+		instance uint32
+		guid     uint64
+		flags    uint32
+	}
+	var creatures []creatureRef
+	ownerSets := make(map[instanceAdmissionKey]map[uint64]bool)
+	s.motionMu.Lock()
+	for key, motions := range s.instanceCreatureMotion {
+		owners := make(map[uint64]bool)
+		for _, m := range motions {
+			if m == nil || m.Health == 0 || !(m.InCombat || m.UnitFlags&unitFlagInCombat != 0) {
+				continue
+			}
+			if m.CharmerGUID != 0 {
+				owners[m.CharmerGUID] = true
+			}
+			if motionIsMinionShape(m) {
+				if owner := motionOwnerGUID(m); owner != 0 {
+					owners[owner] = true
+				}
+			}
+		}
+		ownerSets[key] = owners
+		for _, m := range motions {
+			if m == nil {
+				continue
+			}
+			derived := owners[m.GUID] || petChasingTarget(m)
+			if derived != m.petCombatFlagSent {
+				m.petCombatFlagSent = derived
+				creatures = append(creatures, creatureRef{key.MapID, key.InstanceID, m.GUID, m.UnitFlags})
+			}
+		}
+	}
+	s.motionMu.Unlock()
+
+	for _, c := range creatures {
+		s.broadcastCreatureValuesUpdateInInstance(c.mapID, c.instance, c.guid, map[int]uint32{unitFieldFlags: c.flags})
+	}
+	for _, p := range players {
+		derived := ownerSets[instanceAdmissionKey{MapID: p.mapID, InstanceID: p.instance}][p.guid]
+		if derived != p.sess.petCombatFlagSent {
+			p.sess.petCombatFlagSent = derived
+			p.sess.sendPlayerValuesUpdate(map[int]uint32{unitFieldFlags: p.flags})
+		}
+	}
 }
 
 // minionsByEntry mirrors Unit::GetAllMinionsByEntry (Unit.cpp:6184-6194):
@@ -3036,8 +3199,8 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			var victimMask uint32
 			if isTargetPlayer && targetSess != nil && targetSess.player != nil {
 				victimMask = targetSess.playerCreatureTypeMask(targetSess.player)
-			} else if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil && vm.CreatureType >= 1 {
-				victimMask = uint32(1) << (vm.CreatureType - 1)
+			} else if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil {
+				victimMask = creatureTypeMaskOf(uint32(uint8(vm.CreatureType)))
 			}
 			damage = s.creatureMeleeCritDamageBonus(petKey, creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, targetSess, isTargetPlayer, victimMask, damage)
 		}
@@ -6130,10 +6293,8 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 	// DR-adjusted duration would land shorter than an already-active aura
 	// of the same DR group on the target bounces
 	// (SPELL_FAILED_AURA_BOUNCED). The session twin
-	// (spellDiminishingBounced, spells.go) bridges player targets only —
-	// Go's DR state is session-scoped with no per-creature
-	// Unit::m_Diminishings bridge, so creature targets skip the recheck
-	// (documented gap, same as the player path). The twin's non-triggered
+	// (spellDiminishingBounced, spells.go) bridges player and creature
+	// targets against their own Unit::m_Diminishing store. The twin's non-triggered
 	// DR group is C++-exact here: C++ keys on m_triggeredByAuraSpell,
 	// which the pet path never sets (effect-triggered casts have it null,
 	// pet AI casts are not aura-triggered).
@@ -9411,6 +9572,55 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		modOwner := s.server.spellModOwnerSession(caster.Map, caster.InstanceID, caster.GUID)
 		periodMs = uint32(max(modOwner.applySpellMod(spell, spellModActivationTime, int32(periodMs)), 1))
 	}
+	// Spell::PreprocessSpellHit diminishing leg (Spell.cpp:2796-2835)
+	// for a pet cast: the source resolves through the pet's owner
+	// (Unit.cpp:9046-9062), so a player-owned pet's CC takes the PvP
+	// duration cap and diminishes on player and creature targets alike
+	// (DRTYPE_ALL on wild creatures, DRTYPE_PLAYER on DR-affected
+	// targets, taunt ladder on TAUNT_DIMINISH creatures). Once per
+	// cast; owner-pet-aura applies (source.SpellID != 0) are AddAura
+	// legs and take no preprocess. Pet casts are not aura-triggered,
+	// so the non-triggered group variant applies.
+	var drGroup DiminishingGroup
+	drPreprocessed := false
+	var drTargetMotion *creatureMotion
+	if !positive && source.SpellID == 0 {
+		drLaterEffect := false
+		if castMerged != nil {
+			if _, merged := castMerged[targetGUID]; merged {
+				if ts := s.server.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
+					if rec := ts.activeAuras[spell.ID]; rec != nil && rec.DRGroup != DiminishingNone {
+						drLaterEffect = true
+						durationMs = rec.DurationMs
+					}
+				} else {
+					key := creatureAuraKey{Map: caster.Map, InstanceID: caster.InstanceID, GUID: targetGUID}
+					s.server.auraMu.Lock()
+					if rec := s.server.activeCreatureAuras[key][spell.ID]; rec != nil && rec.DRGroup != DiminishingNone {
+						drLaterEffect = true
+						durationMs = rec.DurationMs
+					}
+					s.server.auraMu.Unlock()
+				}
+			}
+		}
+		if !drLaterEffect {
+			drPreprocessed = true
+			var ok bool
+			if ts := s.server.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
+				drGroup, durationMs, ok = ts.diminishingPreprocessPlayer(spell, durationMs, s.server.diminishingSource(caster.Map, caster.InstanceID, caster.GUID), false)
+			} else if drTargetMotion = s.server.findCreatureMotion(caster.Map, caster.InstanceID, targetGUID); drTargetMotion != nil {
+				drGroup, durationMs, ok = s.server.creatureDiminishingPreprocess(drTargetMotion, spell, durationMs, caster.GUID, false)
+			} else {
+				ok = true
+			}
+			if !ok {
+				// Diminished to 0: SPELL_MISS_IMMUNE
+				// (Spell.cpp:2832-2835); the incr already ran.
+				return false
+			}
+		}
+	}
 	if targetSess := s.server.findSessionByGUID(targetGUID); targetSess != nil && targetSess.player != nil {
 		// Aura::_casterInfo.ApplyResilience (SpellAuras.cpp:450): captured at
 		// aura creation from the live caster's Unit::CanApplyResilience, read
@@ -9501,6 +9711,10 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			previous.RemainingCharges = s.server.calcAuraMaxCharges(spell, targetSess.player.Map, targetSess.player.InstanceID, caster.GUID)
 			refreshAuraEffectBasepoints(previous, spell, effect, uint32(amount))
 			previous.DurationMs = durationMs
+			// SetDiminishGroup on refresh (Spell.cpp:2882); no stack move.
+			if drPreprocessed {
+				previous.DRGroup = drGroup
+			}
 			previous.RemainingMs = durationMs
 			previous.DurationUpdatedAt = time.Now()
 			// Spell.cpp:2854 resetPeriodicTimer gate, same as the player-cast merge:
@@ -9549,6 +9763,10 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 				previous.TickTimer.Stop()
 			}
 			s.server.unregisterSingleCastAura(previous)
+			if previous.DRGroup != DiminishingNone {
+				targetSess.applyDiminishingAura(previous.DRGroup, false)
+				previous.DRGroup = DiminishingNone
+			}
 		}
 		slot, found := targetSess.auraSlots[spell.ID]
 		if !found {
@@ -9572,8 +9790,11 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			slot = freeSlot
 			targetSess.auraSlots[spell.ID] = slot
 		}
-		aura := &activeAura{SpellID: spell.ID, DispelType: spell.DispelType, Mechanic: spell.Mechanic, AuraType: effect.Aura, EffectMask: effectMask, RecalculateMask: recalculateMask, CasterGUID: caster.GUID, TargetGUID: targetGUID, SchoolMask: spell.SchoolMask, MiscValue: effect.MiscValue, Amount: uint32(amount), Amounts: amounts, ApplyResilience: applyResilience, CritChance: critChance, BaseAmounts: baseAmounts, DurationMs: durationMs, PeriodMs: periodMs, RemainingMs: durationMs, Slot: slot, Positive: positive, CasterLevel: uint8(casterLevel(caster)), StoredCasterLevel: uint8(casterLevel(caster)), AuraInterruptFlags: spell.AuraInterruptFlags, TriggerSpell: effect.TriggerSpell, StackAmount: spell.StackAmount, HideDuration: spell.AttributesEx5&spellAttr5HideDuration != 0, StackCount: 1, OwnerPetAura: source.SpellID != 0, OwnerPetAuraSourceSpell: source.SpellID, OwnerPetAuraSourceEffect: source.EffectIndex, OwnerPetAuraSourceDamage: sourceDamage, OwnerPetAuraRemoveOnChange: removeOnChange}
+		aura := &activeAura{SpellID: spell.ID, DispelType: spell.DispelType, Mechanic: spell.Mechanic, AuraType: effect.Aura, EffectMask: effectMask, RecalculateMask: recalculateMask, CasterGUID: caster.GUID, TargetGUID: targetGUID, SchoolMask: spell.SchoolMask, MiscValue: effect.MiscValue, Amount: uint32(amount), Amounts: amounts, ApplyResilience: applyResilience, CritChance: critChance, BaseAmounts: baseAmounts, DurationMs: durationMs, PeriodMs: periodMs, RemainingMs: durationMs, Slot: slot, Positive: positive, CasterLevel: uint8(casterLevel(caster)), StoredCasterLevel: uint8(casterLevel(caster)), AuraInterruptFlags: spell.AuraInterruptFlags, TriggerSpell: effect.TriggerSpell, StackAmount: spell.StackAmount, HideDuration: spell.AttributesEx5&spellAttr5HideDuration != 0, StackCount: 1, OwnerPetAura: source.SpellID != 0, OwnerPetAuraSourceSpell: source.SpellID, OwnerPetAuraSourceEffect: source.EffectIndex, OwnerPetAuraSourceDamage: sourceDamage, OwnerPetAuraRemoveOnChange: removeOnChange, DRGroup: drGroup}
 		targetSess.activeAuras[spell.ID] = aura
+		if aura.DRGroup != DiminishingNone {
+			targetSess.applyDiminishingAura(aura.DRGroup, true)
+		}
 		// Spell::DoSpellEffectHit (Spell.cpp:2842): the fresh apply marks
 		// this (cast, target) merged, so the next effect of the same cast
 		// takes the later-effect arm instead of the full merge — the
@@ -9776,6 +9997,10 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		previous.RemainingCharges = s.server.calcAuraMaxCharges(spell, targetKey.Map, targetKey.InstanceID, caster.GUID)
 		refreshAuraEffectBasepoints(previous, spell, effect, uint32(amount))
 		previous.DurationMs = durationMs
+		// SetDiminishGroup on refresh (Spell.cpp:2882); no stack move.
+		if drPreprocessed {
+			previous.DRGroup = drGroup
+		}
 		previous.RemainingMs = durationMs
 		previous.DurationUpdatedAt = time.Now()
 		// Spell.cpp:2854 resetPeriodicTimer gate, same as the player-cast merge:
@@ -9827,6 +10052,10 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			previous.TickTimer.Stop()
 		}
 		s.server.unregisterSingleCastAura(previous)
+		if previous.DRGroup != DiminishingNone {
+			s.server.creatureApplyDiminishingAuraLocked(drTargetMotion, previous.DRGroup, false)
+			previous.DRGroup = DiminishingNone
+		}
 	}
 	// Visible-aura slot (AuraApplication::_Init, SpellAuras.cpp:69-78):
 	// a re-application reuses the stopped record's slot, a fresh apply
@@ -9843,8 +10072,9 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 	if prev := s.server.activeCreatureAuras[targetKey][spell.ID]; prev != nil && prev.ApplySeq != 0 {
 		applySeq = prev.ApplySeq
 	}
-	aura := &activeAura{SpellID: spell.ID, DispelType: spell.DispelType, Mechanic: spell.Mechanic, AuraType: effect.Aura, EffectMask: effectMask, RecalculateMask: recalculateMask, CasterGUID: caster.GUID, TargetGUID: targetGUID, TargetKey: targetKey, SchoolMask: spell.SchoolMask, MiscValue: effect.MiscValue, Amount: uint32(amount), Amounts: amounts, ApplyResilience: applyResilience, CritChance: critChance, BaseAmounts: baseAmounts, DurationMs: durationMs, PeriodMs: periodMs, RemainingMs: durationMs, Slot: slot, ApplySeq: applySeq, Positive: positive, CasterLevel: uint8(casterLevel(caster)), StoredCasterLevel: uint8(casterLevel(caster)), AuraInterruptFlags: spell.AuraInterruptFlags, TriggerSpell: effect.TriggerSpell, StackAmount: spell.StackAmount, HideDuration: spell.AttributesEx5&spellAttr5HideDuration != 0, StackCount: 1, OwnerPetAura: source.SpellID != 0, OwnerPetAuraSourceSpell: source.SpellID, OwnerPetAuraSourceEffect: source.EffectIndex, OwnerPetAuraSourceDamage: sourceDamage, OwnerPetAuraRemoveOnChange: removeOnChange}
+	aura := &activeAura{SpellID: spell.ID, DispelType: spell.DispelType, Mechanic: spell.Mechanic, AuraType: effect.Aura, EffectMask: effectMask, RecalculateMask: recalculateMask, CasterGUID: caster.GUID, TargetGUID: targetGUID, TargetKey: targetKey, SchoolMask: spell.SchoolMask, MiscValue: effect.MiscValue, Amount: uint32(amount), Amounts: amounts, ApplyResilience: applyResilience, CritChance: critChance, BaseAmounts: baseAmounts, DurationMs: durationMs, PeriodMs: periodMs, RemainingMs: durationMs, Slot: slot, ApplySeq: applySeq, Positive: positive, CasterLevel: uint8(casterLevel(caster)), StoredCasterLevel: uint8(casterLevel(caster)), AuraInterruptFlags: spell.AuraInterruptFlags, TriggerSpell: effect.TriggerSpell, StackAmount: spell.StackAmount, HideDuration: spell.AttributesEx5&spellAttr5HideDuration != 0, StackCount: 1, OwnerPetAura: source.SpellID != 0, OwnerPetAuraSourceSpell: source.SpellID, OwnerPetAuraSourceEffect: source.EffectIndex, OwnerPetAuraSourceDamage: sourceDamage, OwnerPetAuraRemoveOnChange: removeOnChange, DRGroup: drGroup}
 	s.server.activeCreatureAuras[targetKey][spell.ID] = aura
+	s.server.creatureApplyDiminishingAuraLocked(drTargetMotion, aura.DRGroup, true)
 	// Spell::DoSpellEffectHit (Spell.cpp:2842): the fresh apply marks this
 	// (cast, target) merged — the serverApply twin of this mark
 	// (boss_ai.go:10437).

@@ -5564,6 +5564,30 @@ func buildPlayerValuesBlock(guid uint64, fields map[int]uint32) []byte {
 }
 
 func (s *Server) buildPlayerValuesUpdate(guid uint64, fields map[int]uint32) (*protocol.Packet, error) {
+	// UNIT_FLAG_PET_IN_COMBAT derives at build time
+	// (controlledMinionInCombat, the UpdatePetCombatState scan): fold
+	// it over any stored flag word so mount/regen/Lua flag broadcasts
+	// cannot clear the bit while a controlled minion is in combat,
+	// nor keep a stale one after it leaves. The create block
+	// (buildPlayerUpdate) and sendPlayerUpdate already fold; this is
+	// the choke point every other values path rides.
+	if stored, ok := fields[unitFieldFlags]; ok && s != nil {
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+			inCombat, ok := s.controlledMinionInCombatTry(sess.player.Map, sess.player.InstanceID, guid)
+			folded := stored
+			if ok {
+				folded = foldPetInCombatFlag(stored, inCombat)
+			}
+			if folded != stored {
+				copied := make(map[int]uint32, len(fields))
+				for index, value := range fields {
+					copied[index] = value
+				}
+				copied[unitFieldFlags] = folded
+				fields = copied
+			}
+		}
+	}
 	block := buildPlayerValuesBlock(guid, fields)
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block)

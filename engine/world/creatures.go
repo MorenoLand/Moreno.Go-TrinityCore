@@ -568,7 +568,11 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		// removal arm), sliding at health 0; buildCreatureUpdate forces
 		// the lootable flag when Health == 0.
 		if motion := s.findCreatureMotion(state.Map, state.InstanceID, creatureWorldGUID(spawn.GUID, spawn.Entry)); motion != nil {
-			spawn.Health, spawn.UnitFlags, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.UnitFlags, motion.DynamicFlags, motion.Faction
+			spawn.Health, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.DynamicFlags, motion.Faction
+			// UNIT_FLAG_PET_IN_COMBAT derives at build time
+			// (unitPetInCombatFlag): creature owners and pets carry it
+			// on the create block like players do.
+			spawn.UnitFlags = foldPetInCombatFlag(motion.UnitFlags, s.unitPetInCombatFlag(state.Map, state.InstanceID, motion.GUID, motion))
 			spawn.CreatedByGUID = motion.CreatedByGUID
 			spawn.OwnerGUID = motionOwnerGUID(motion)
 			if motion.Charmed {
@@ -582,7 +586,11 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 	}
 	if motion := s.findCreatureMotion(state.Map, state.InstanceID, creatureWorldGUID(spawn.GUID, spawn.Entry)); motion != nil {
 		spawn.X, spawn.Y, spawn.Z, spawn.Orientation = motion.X, motion.Y, motion.Z, motion.Orientation
-		spawn.Health, spawn.UnitFlags, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.UnitFlags, motion.DynamicFlags, motion.Faction
+		spawn.Health, spawn.DynamicFlags, spawn.Faction = motion.Health, motion.DynamicFlags, motion.Faction
+		// UNIT_FLAG_PET_IN_COMBAT derives at build time
+		// (unitPetInCombatFlag): creature owners and pets carry it on
+		// the create block like players do.
+		spawn.UnitFlags = foldPetInCombatFlag(motion.UnitFlags, s.unitPetInCombatFlag(state.Map, state.InstanceID, motion.GUID, motion))
 		spawn.CreatedByGUID = motion.CreatedByGUID
 		spawn.OwnerGUID = motionOwnerGUID(motion)
 		if motion.Charmed {
@@ -1823,6 +1831,22 @@ func (s *Server) creatureHoverHeightFold(motion *creatureMotion, enable bool, ma
 }
 
 func (s *Server) broadcastCreatureValuesUpdateInInstance(mapID, instanceID uint32, guid uint64, fields map[int]uint32) {
+	// UNIT_FLAG_PET_IN_COMBAT derives at build time
+	// (unitPetInCombatFlag): a values update carrying the stored flag
+	// word must not clear a creature owner's (or chasing pet's) bit,
+	// nor resurrect a stale one. The lock-held At twin below cannot
+	// scan, so its callers' words pass through unfolded.
+	if stored, ok := fields[unitFieldFlags]; ok {
+		folded := foldPetInCombatFlag(stored, s.unitPetInCombatFlag(mapID, instanceID, guid, s.findCreatureMotion(mapID, instanceID, guid)))
+		if folded != stored {
+			copied := make(map[int]uint32, len(fields))
+			for index, value := range fields {
+				copied[index] = value
+			}
+			copied[unitFieldFlags] = folded
+			fields = copied
+		}
+	}
 	if _, ok := fields[unitFieldAuraState]; ok {
 		s.fanOutCreatureAuraStateUpdate(mapID, instanceID, guid, fields)
 		return
