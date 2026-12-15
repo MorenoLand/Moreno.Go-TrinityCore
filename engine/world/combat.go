@@ -2999,11 +2999,13 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		damage = glancingReducedDamage(damage, s.player.Level, target.Level)
 	}
 
-	// Unit::ProcSkillsAndReactives victim arm (Unit.cpp:10283-10324): a
-	// dodged/blocked ranged shot arms AURA_STATE_DEFENSE on the victim.
+	// Unit::ProcSkillsAndReactives (Unit.cpp:10253-10352) has no attType
+	// gate: DONE_RANGED_AUTO is in MELEE_BASED_TRIGGER_MASK, so a dodged
+	// ranged shot arms the warrior attacker's Overpower window too, and
+	// a dodged/blocked shot arms AURA_STATE_DEFENSE on the victim.
 	// Ranged attacks never parry (rollMeleeOutcome comment above), so the
-	// parry arm cannot fire here; the attacker arm is melee-only in C++
-	// (Overpower is a melee swing response).
+	// parry arm cannot fire here.
+	s.procReactiveAttackerArms(target.GUID, outcome)
 	if isPlayerVictim && s.server != nil {
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
 			vicSess.applyResilienceToDamage(true, &damage, outcome == protocol.MeleeHitCrit, CombatRatingCritTakenRanged)

@@ -1186,7 +1186,10 @@ func (s *Server) attackerForHelper(mapID, instanceID uint32, guid uint64) uint64
 	} else if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
 		s.motionMu.Lock()
 		victim, engaged = motion.TargetGUID, motion.InCombat
-		petOrPossessed = motionIsPet(motion) || (motion.CharmerGUID != 0 && motion.CharmerGUID>>48 == 0)
+		// Unit::getAttackerForHelper (Unit.cpp:5633): the combat-ref
+		// requirement keys on IsPet || GetPlayerMovingMe — plain charm
+		// never SetMovedUnit, so only a possessed motion qualifies.
+		petOrPossessed = motionIsPet(motion) || motion.Possessed
 		owner = motion.CharmerGUID
 		if owner == 0 {
 			owner = motion.OwnerGUID
@@ -12233,7 +12236,7 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 	// hits return before this site, so no immune arm is needed.
 	procHitMask := spellDamageProcHitMask(true, false, resisted > 0 && damage == 0, absorbed > 0 && damage == 0, isCrit, absorbed, false)
 	if fullBlock {
-		procHitMask = procHitBlock | procHitFullBlock
+		procHitMask = (procHitMask & procHitFullResist) | procHitBlock | procHitFullBlock
 		if absorbed > 0 {
 			procHitMask |= procHitAbsorb
 		}

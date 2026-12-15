@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math"
 	"math/rand"
+	"sort"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -5469,17 +5470,30 @@ func (s *Server) grantCreatureComboPoints(m *creatureMotion, targetGUID uint64, 
 		}
 		m.comboPoints = int8(total)
 	}
-	petGUID, ownerGUID, target, points := m.GUID, creatureCharmerOrOwnerGUID(m), m.comboTarget, m.comboPoints
+	petGUID, moverGUID, ownerGUID, target, points := m.GUID, creatureComboMoverGUID(m), m.OwnerGUID, m.comboTarget, m.comboPoints
 	s.motionMu.Unlock()
-	s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, points)
+	s.sendCreatureComboPointsUpdate(petGUID, moverGUID, target, points)
+	if ownerGUID != moverGUID {
+		s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, points)
+	}
 }
 
 // sendCreatureComboPointsUpdate is the pet/owner arm of
 // Unit::SendComboPoints (Unit.cpp:10702-10720): SMSG_PET_UPDATE_COMBO_POINTS
 // carries the pet's packed GUID, the combo target's packed GUID, and the
-// point count, to the charmer/owner player (GetPlayerMovingMe's
-// possessed-controller leg stays out — Go has no possession-controller
-// mapping to address it to).
+// point count, to the mover player and, when distinct, the owner
+// (Unit.cpp:10703-10720).
+// creatureComboMoverGUID is GetPlayerMovingMe for a creature motion:
+// set only while possessed (SetMovedUnit, Unit.cpp:10172-10177 — plain
+// charm never moves the unit). SendComboPoints (Unit.cpp:10703-10720)
+// notifies the mover and, when distinct, the owner.
+func creatureComboMoverGUID(m *creatureMotion) uint64 {
+	if m == nil || !m.Possessed {
+		return 0
+	}
+	return m.CharmerGUID
+}
+
 func (s *Server) sendCreatureComboPointsUpdate(petGUID, ownerGUID, targetGUID uint64, points int8) {
 	if s == nil || petGUID == 0 || ownerGUID == 0 {
 		return
@@ -5506,11 +5520,14 @@ func (s *Server) clearCreatureComboPoints(m *creatureMotion) {
 	}
 	s.removeCreatureAurasByType(creatureAuraKeyForMotion(m), spellAuraRetainComboPoints)
 	s.motionMu.Lock()
-	petGUID, ownerGUID, target := m.GUID, creatureCharmerOrOwnerGUID(m), m.comboTarget
+	petGUID, moverGUID, ownerGUID, target := m.GUID, creatureComboMoverGUID(m), m.OwnerGUID, m.comboTarget
 	m.comboPoints = 0
 	m.comboTarget = 0
 	s.motionMu.Unlock()
-	s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, 0)
+	s.sendCreatureComboPointsUpdate(petGUID, moverGUID, target, 0)
+	if ownerGUID != moverGUID {
+		s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, 0)
+	}
 }
 
 // finishCreatureComboPoints mirrors the combo-point legs of
@@ -12656,7 +12673,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 		}
 		procHitMask := spellDamageProcHitMask(true, damageImmune, resisted > 0 && damage == 0, absorbed > 0 && damage == 0, isCrit, absorbed, false)
 		if fullBlock {
-			procHitMask = procHitBlock | procHitFullBlock
+			procHitMask = (procHitMask & procHitFullResist) | procHitBlock | procHitFullBlock
 			if absorbed > 0 {
 				procHitMask |= procHitAbsorb
 			}
@@ -13332,6 +13349,9 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 		auras = append(auras, aura)
 	}
 	s.auraMu.Unlock()
+	// GetProcAurasTriggeredOnEvent (Unit.cpp:10354-10383) walks the
+	// spell-id-keyed AuraApplicationMap — ascending spell-id order.
+	sort.Slice(auras, func(i, j int) bool { return auras[i].SpellID < auras[j].SpellID })
 	for _, aura := range auras {
 		if aura == nil || aura.Stopped {
 			continue
@@ -13348,7 +13368,7 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 		if ev.eventSpell != nil && ev.triggeredByAuraSpell != 0 && ev.triggeredByAuraSpell == auraSpell.ID {
 			continue
 		}
-		if entry.Charges > 0 && aura.RemainingCharges == 0 {
+		if hitTriggerAuraUsingCharges(aura) && aura.RemainingCharges == 0 {
 			continue
 		}
 		// C++ Aura::GetProcEffectMask (SpellAuras.cpp:2089-2091): a proc on
@@ -13397,6 +13417,12 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 			if aura.EffectMask&(1<<uint(i)) == 0 {
 				continue
 			}
+			// SpellProcEntry::DisableEffectsMask (SpellMgr.h:259): a
+			// disabled effect never procs (GetProcEffectMask,
+			// SpellAuras.cpp:2104-2112) — session loop twin.
+			if entry.DisableEffectsMask&(1<<uint(i)) != 0 {
+				continue
+			}
 			if !s.checkCreatureEffectProc(m, aura, eff, ev) {
 				continue
 			}
@@ -13405,14 +13431,14 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 		if len(eligible) == 0 {
 			continue
 		}
-		if !s.rollCreatureProcChance(m.Map, m.InstanceID, aura.CasterGUID, entry, auraSpell) {
+		if !s.rollCreatureProcChanceEv(m.Map, m.InstanceID, aura.CasterGUID, entry, auraSpell, ev) {
 			continue
 		}
 		// C++ PrepareProcToTrigger (SpellAuras.cpp:2032): a charge is taken
 		// when the triggering spell is absent (melee/kill events carry no
 		// spell info) or lacks SPELL_ATTR6_DONT_CONSUME_PROC_CHARGES.
 		spent := false
-		if entry.Charges > 0 && !procEventKeepsProcCharges(ev) {
+		if hitTriggerAuraUsingCharges(aura) && !procEventKeepsProcCharges(ev) {
 			s.auraMu.Lock()
 			aura.RemainingCharges--
 			spent = aura.RemainingCharges == 0

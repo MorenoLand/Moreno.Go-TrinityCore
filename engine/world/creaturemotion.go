@@ -11488,18 +11488,6 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		target.Sess.procReactiveVictimArms(outcome)
 	}
 
-	// Unit::ProcSkillsAndReactives skill arm (Unit.cpp:10260-10279): a
-	// player victim of a creature swing (not a pet, not a player-owned
-	// totem) raises defense on a normal, missed or fully-resisted swing
-	// (not from a critter), or on a dodged, parried or blocked swing.
-	if isPlayerVictim && target.Sess != nil && !motionIsPet(motion) && !(motion.IsTotem && motion.OwnerGUID != 0 && s.findSessionByGUID(motion.OwnerGUID) != nil) {
-		attType := protocol.BaseAttack
-		if offhand {
-			attType = protocol.OffAttack
-		}
-		target.Sess.procVictimSkillGain(ctx, uint32(motion.Level), attType, meleeOutcomeProcHitMask(outcome, hitInfo, targetState, blocked), motion.CreatureType == creatureTypeCritter)
-	}
-
 	overkill := uint32(0)
 	// absorbedDmg carries the pre-absorb portion for the rage legs
 	// (Unit.cpp:815-924): the received leg converts damage + absorbed.
@@ -11540,6 +11528,20 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// combat precedes DealDamage in C++. shieldGateDamage keeps the
 	// pre-god value for the damage-shield gate below (Unit.cpp:1555:
 	// Damages is post-absorb but pre-god).
+	// Unit::ProcSkillsAndReactives skill arm (Unit.cpp:10260-10279): a
+	// player victim of a creature swing (not a pet, not a player-owned
+	// totem) raises defense on a normal, missed or fully-resisted swing
+	// (not from a critter), or on a dodged, parried or blocked swing.
+	// Runs after the absorb leg: createProcHitMask suppresses the NORMAL
+	// bit under HITINFO_FULL_ABSORB, so a fully absorbed swing rolls no
+	// defense (crit never qualifies either).
+	if isPlayerVictim && target.Sess != nil && !motionIsPet(motion) && !(motion.IsTotem && motion.OwnerGUID != 0 && s.findSessionByGUID(motion.OwnerGUID) != nil) {
+		attType := protocol.BaseAttack
+		if offhand {
+			attType = protocol.OffAttack
+		}
+		target.Sess.procVictimSkillGain(ctx, uint32(motion.Level), attType, meleeOutcomeProcHitMask(outcome, hitInfo, targetState, blocked), motion.CreatureType == creatureTypeCritter)
+	}
 	shieldGateDamage := damage
 	if isPlayerVictim {
 		damage = target.Sess.negateGodModeDamage(damage)

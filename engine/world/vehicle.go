@@ -4895,6 +4895,10 @@ func (s *session) applyControlVehicleSeatChange(ctx context.Context, baseGUID ui
 		// charm when the old seat could control and the new seat
 		// cannot; the JoinEvent re-charms only on a control seat.
 		s.sendClientControl(kit.VehicleGUID, false)
+		// Unit::RemoveCharmedBy CHARM_TYPE_VEHICLE (Unit.cpp:11975-11976):
+		// SetClientControl(vehicle, false) then SetClientControl(charmer,
+		// true) — the seat-switch path owed the self-restore packet too.
+		s.sendClientControl(s.playerGUID, true)
 		s.sendVehiclePetSpells(ctx, 0, 0, nil)
 	}
 	s.fireVehicleSeatAdd(ctx, kit, assigned)
@@ -5113,6 +5117,7 @@ func (s *session) sendVehicleSeatControlChange(ctx context.Context, kit *Vehicle
 		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, indexedSpells[:])
 	} else if oldSeatInfo != nil && oldSeatInfo.CanControl() {
 		s.sendClientControl(kit.VehicleGUID, false)
+		s.sendClientControl(s.playerGUID, true)
 		s.sendVehiclePetSpells(ctx, 0, 0, nil)
 	}
 }

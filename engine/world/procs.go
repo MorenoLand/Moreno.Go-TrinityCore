@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"math/rand"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -3027,7 +3028,10 @@ func spellDamageProcHitMask(isHit, immune, fullyResisted, fullAbsorb, crit bool,
 	default:
 		hitMask = procHitNormal
 	}
-	if absorbed > 0 {
+	// The absorb bit rides only the missCondition == NONE arm: the miss
+	// switch and the Spell.cpp:2540 immune assignment yield their single
+	// bit alone, so a miss/immune mask never gains PROC_HIT_ABSORB.
+	if absorbed > 0 && isHit && !immune {
 		hitMask |= procHitAbsorb
 	}
 	// createProcHitMask (Unit.cpp:10179-10247) on a reflected hit: the
@@ -3127,7 +3131,7 @@ func (s *session) procSpellHitAuraTriggers(ctx context.Context, targetGUID uint6
 	// immune and reflected trips take neither.
 	if !reflected && !immune {
 		if fullBlock {
-			hitMask = procHitBlock | procHitFullBlock
+			hitMask = (hitMask & procHitFullResist) | procHitBlock | procHitFullBlock
 			if absorbed > 0 {
 				hitMask |= procHitAbsorb
 			}
@@ -3209,7 +3213,7 @@ func (s *session) procSpellHitTakenAuraTriggers(ctx context.Context, casterGUID 
 	hitMask := spellDamageProcHitMask(isHit, immune, fullyResisted, fullAbsorb, crit, absorbed, reflected)
 	if !reflected && !immune {
 		if fullBlock {
-			hitMask = procHitBlock | procHitFullBlock
+			hitMask = (hitMask & procHitFullResist) | procHitBlock | procHitFullBlock
 			if absorbed > 0 {
 				hitMask |= procHitAbsorb
 			}
@@ -4136,6 +4140,10 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 		}
 		auras = append(auras, aura)
 	}
+	// GetProcAurasTriggeredOnEvent (Unit.cpp:10354-10383) walks
+	// GetAppliedAuras(), an AuraApplicationMap multimap keyed by spell
+	// id — ascending spell-id order, not Go map order.
+	sort.Slice(auras, func(i, j int) bool { return auras[i].SpellID < auras[j].SpellID })
 	for _, aura := range auras {
 		if aura == nil || aura.Stopped {
 			continue
@@ -4153,7 +4161,10 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 		if ev.eventSpell != nil && ev.triggeredByAuraSpell != 0 && ev.triggeredByAuraSpell == auraSpell.ID {
 			continue
 		}
-		if entry.Charges > 0 && aura.RemainingCharges == 0 {
+		// Aura::GetProcEffectMask (SpellAuras.cpp:2078) gates on
+		// IsUsingCharges, not the proc entry: SetCharges(0) clears
+		// m_isUsingCharges and the aura procs freely again.
+		if hitTriggerAuraUsingCharges(aura) && aura.RemainingCharges == 0 {
 			continue
 		}
 		// C++ Aura::GetProcEffectMask (SpellAuras.cpp:2089-2091): a proc on
@@ -4347,6 +4358,12 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 			if entry.DisableEffectsMask&(1<<uint(i)) != 0 {
 				continue
 			}
+			// GetProcEffectMask (SpellAuras.cpp:2104-2112) starts from
+			// aurApp->GetEffectMask(): an effect the application does not
+			// carry never procs (creature loop twin, boss_ai.go).
+			if aura.EffectMask&(1<<uint(i)) == 0 {
+				continue
+			}
 			if !s.checkEffectProc(aura, eff, ev) {
 				continue
 			}
@@ -4362,7 +4379,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 		// only when the triggering spell is absent (melee swings carry no
 		// spell info) or lacks SPELL_ATTR6_DONT_CONSUME_PROC_CHARGES.
 		chargesDepleted := false
-		if entry.Charges > 0 && !procEventKeepsProcCharges(ev) {
+		if hitTriggerAuraUsingCharges(aura) && !procEventKeepsProcCharges(ev) {
 			aura.RemainingCharges--
 			chargesDepleted = aura.RemainingCharges == 0
 		}

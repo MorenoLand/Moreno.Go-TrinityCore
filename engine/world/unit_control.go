@@ -374,12 +374,21 @@ func (s *session) setPlayerControlLeg(apply bool) {
 	if s == nil || s.player == nil {
 		return
 	}
+	// Unit::SetMovedUnit (Unit.cpp:10172-10177): possessing/driving
+	// cleared this player's own m_playerMovingMe, so the fear/confuse
+	// SetClientControl arm (Unit.cpp:11729-11731, :11754-11756) is
+	// null-gated and sends nothing in that state.
+	movedByMe := s.possessedCreatureGUID() != 0 || s.controlsVehicle()
 	if apply {
 		s.player.Selection = 0
-		s.sendClientControl(s.playerGUID, false)
+		if !movedByMe {
+			s.sendClientControl(s.playerGUID, false)
+		}
 		return
 	}
-	s.sendClientControl(s.playerGUID, true)
+	if !movedByMe {
+		s.sendClientControl(s.playerGUID, true)
+	}
 	if s.player.Health > 0 && s.attackTarget != 0 {
 		s.player.Selection = s.attackTarget
 	}

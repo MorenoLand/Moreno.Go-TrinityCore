@@ -2791,7 +2791,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 	// ticks and the player path already use.
 	procHitMask := spellDamageProcHitMask(true, damageImmune, resisted > 0 && damage == 0, absorbed > 0 && damage == 0, isCrit, absorbed, false)
 	if fullBlock {
-		procHitMask = procHitBlock | procHitFullBlock
+		procHitMask = (procHitMask & procHitFullResist) | procHitBlock | procHitFullBlock
 		if absorbed > 0 {
 			procHitMask |= procHitAbsorb
 		}

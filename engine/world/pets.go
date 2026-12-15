@@ -4181,6 +4181,18 @@ func (s *session) handleUnstablePet(ctx context.Context, payload []byte) bool {
 // HandlePetCastSpellOpcode (241), HandlePetLearnTalent (265), HandlePetRename
 // (284), HandlePetSetAction (328), HandlePetSpellAutocastOpcode (365),
 
+// petOwnerSession resolves Unit::GetOwner() for the pet response
+// packets (SendPetActionFeedback Unit.cpp:10452, SendPetTalk
+// Unit.cpp:10463, SendPetAIReaction Unit.cpp:10475): the packet goes
+// to the owner player, not the charmer/requester — a charmed wild
+// creature has no owner and answers nothing.
+func (s *session) petOwnerSession(motion *creatureMotion) *session {
+	if s == nil || s.server == nil || motion == nil || motion.OwnerGUID == 0 {
+		return nil
+	}
+	return s.server.findSessionByGUID(motion.OwnerGUID)
+}
+
 // sendPetActionBarTalkGrowl mirrors the talk/growl arm shared by the pet
 // action-bar spell arm (PetHandler.cpp:337-349) and its no-spell-data
 // fallback: a summon pet plays SMSG_PET_ACTION_SOUND with
@@ -4188,16 +4200,20 @@ func (s *session) handleUnstablePet(ctx context.Context, payload []byte) bool {
 // self-cast exclusion is the target GUID check); every other cast answers
 // the growl. Both are owner-only (Unit.cpp:10463-10486).
 func (s *session) sendPetActionBarTalkGrowl(petGUID uint64, motion *creatureMotion, targetGUID uint64) {
-	if motion != nil && motion.PetType == petTypeSummon && !motion.Charmed && petGUID != targetGUID && rand.Intn(101) < 10 {
+	owner := s.petOwnerSession(motion)
+	if owner == nil {
+		return
+	}
+	if motionIsPet(motion) && motion.PetType == petTypeSummon && petGUID != targetGUID && rand.Intn(101) < 10 {
 		talkBuf := protocol.NewBuffer(12)
 		talkBuf.WriteU64(petGUID)
 		talkBuf.WriteU32(petTalkSpecialSpell)
-		_ = s.write(uint16(protocol.OpcodeSMSG_PET_ACTION_SOUND), talkBuf.Bytes(), true)
+		_ = owner.write(uint16(protocol.OpcodeSMSG_PET_ACTION_SOUND), talkBuf.Bytes(), true)
 	} else {
 		reactionBuf := protocol.NewBuffer(12)
 		reactionBuf.WriteU64(petGUID)
 		reactionBuf.WriteU32(aiReactionHostile)
-		_ = s.write(uint16(protocol.OpcodeSMSG_AI_REACTION), reactionBuf.Bytes(), true)
+		_ = owner.write(uint16(protocol.OpcodeSMSG_AI_REACTION), reactionBuf.Bytes(), true)
 	}
 }
 
@@ -4342,16 +4358,18 @@ func (s *session) handlePetAction(ctx context.Context, payload []byte) bool {
 				// answers the growl. Both SendPetTalk and SendPetAIReaction are
 				// owner-only (Unit.cpp:10463-10486 SendDirectMessage to the
 				// owner); Go used to broadcast the reaction to nearby players.
-				if motion.PetType == petTypeSummon && !motion.Charmed && petGUID != targetGUID && rand.Intn(101) < 10 {
-					talkBuf := protocol.NewBuffer(12)
-					talkBuf.WriteU64(petGUID)
-					talkBuf.WriteU32(petTalkAttack)
-					_ = s.write(uint16(protocol.OpcodeSMSG_PET_ACTION_SOUND), talkBuf.Bytes(), true)
-				} else {
-					reactionBuf := protocol.NewBuffer(12)
-					reactionBuf.WriteU64(petGUID)
-					reactionBuf.WriteU32(aiReactionHostile)
-					_ = s.write(uint16(protocol.OpcodeSMSG_AI_REACTION), reactionBuf.Bytes(), true)
+				if owner := s.petOwnerSession(motion); owner != nil {
+					if motionIsPet(motion) && motion.PetType == petTypeSummon && petGUID != targetGUID && rand.Intn(101) < 10 {
+						talkBuf := protocol.NewBuffer(12)
+						talkBuf.WriteU64(petGUID)
+						talkBuf.WriteU32(petTalkAttack)
+						_ = owner.write(uint16(protocol.OpcodeSMSG_PET_ACTION_SOUND), talkBuf.Bytes(), true)
+					} else {
+						reactionBuf := protocol.NewBuffer(12)
+						reactionBuf.WriteU64(petGUID)
+						reactionBuf.WriteU32(aiReactionHostile)
+						_ = owner.write(uint16(protocol.OpcodeSMSG_AI_REACTION), reactionBuf.Bytes(), true)
+					}
 				}
 				s.debug("pet attack command", "account", s.accountName, "pet", petGUID, "target", targetGUID)
 			case commandFollow:
@@ -4559,9 +4577,13 @@ func (s *session) handlePetCancelAura(ctx context.Context, payload []byte) bool 
 	// with FEEDBACK_PET_DEAD (PetDefines.h:73, Unit.cpp:10452 — a single
 	// uint8 to the owner) and the aura stays.
 	if motion.Health == 0 {
-		feedback := protocol.NewBuffer(1)
-		feedback.WriteU8(1) // FEEDBACK_PET_DEAD
-		_ = s.write(uint16(protocol.OpcodeSMSG_PET_ACTION_FEEDBACK), feedback.Bytes(), true)
+		// SendPetActionFeedback routes to GetOwner(), not the charmer:
+		// a dead charmed wild creature has no owner and stays silent.
+		if owner := s.petOwnerSession(motion); owner != nil {
+			feedback := protocol.NewBuffer(1)
+			feedback.WriteU8(1) // FEEDBACK_PET_DEAD
+			_ = owner.write(uint16(protocol.OpcodeSMSG_PET_ACTION_FEEDBACK), feedback.Bytes(), true)
+		}
 		return true
 	}
 	// SpellHandler.cpp:534: pet->RemoveOwnedAura(spell, EMPTY, 0,
@@ -4901,26 +4923,28 @@ func (s *session) handlePetCastSpell(ctx context.Context, payload []byte) bool {
 	if !s.checkPetCastGauntlet(ctx, motion, spell, spellID, target, castCount, true, false) {
 		return true
 	}
-	if !s.executePetSpellWithOptions(ctx, motion, spell, castCount, target, triggered) {
-		_ = s.write(uint16(protocol.OpcodeSMSG_PET_CAST_FAILED), buildCastFailed(castCount, spellID, spellFailedBadTargets), true)
-	} else {
-		// Reference: PetHandler.cpp:808-815 — the real-cast talk/growl arm:
-		// a summon pet (ToPet() excludes charmed creatures) plays
-		// SMSG_PET_ACTION_SOUND with PET_TALK_SPECIAL_SPELL 10% of the
-		// time; every other successful cast answers the growl. Unlike the
-		// action-bar spell arm there is no self-target exclusion here.
-		// Both are owner-only (Unit.cpp:10463-10486).
-		if motion.PetType == petTypeSummon && !motion.Charmed && rand.Intn(101) < 10 {
+	// Reference: PetHandler.cpp:808-822 — the talk/growl arm runs on
+	// CheckPetCast == SPELL_CAST_OK, before spell->prepare, regardless
+	// of the prepare outcome: a summon pet (IsPet && SUMMON_PET) plays
+	// SMSG_PET_ACTION_SOUND with PET_TALK_SPECIAL_SPELL 10% of the time;
+	// every other cast answers the growl. Unlike the action-bar spell
+	// arm there is no self-target exclusion here. Both are owner-only
+	// (Unit.cpp:10463-10486).
+	if owner := s.petOwnerSession(motion); owner != nil {
+		if motionIsPet(motion) && motion.PetType == petTypeSummon && rand.Intn(101) < 10 {
 			talkBuf := protocol.NewBuffer(12)
 			talkBuf.WriteU64(petGUID)
 			talkBuf.WriteU32(petTalkSpecialSpell)
-			_ = s.write(uint16(protocol.OpcodeSMSG_PET_ACTION_SOUND), talkBuf.Bytes(), true)
+			_ = owner.write(uint16(protocol.OpcodeSMSG_PET_ACTION_SOUND), talkBuf.Bytes(), true)
 		} else {
 			reactionBuf := protocol.NewBuffer(12)
 			reactionBuf.WriteU64(petGUID)
 			reactionBuf.WriteU32(aiReactionHostile)
-			_ = s.write(uint16(protocol.OpcodeSMSG_AI_REACTION), reactionBuf.Bytes(), true)
+			_ = owner.write(uint16(protocol.OpcodeSMSG_AI_REACTION), reactionBuf.Bytes(), true)
 		}
+	}
+	if !s.executePetSpellWithOptions(ctx, motion, spell, castCount, target, triggered) {
+		_ = s.write(uint16(protocol.OpcodeSMSG_PET_CAST_FAILED), buildCastFailed(castCount, spellID, spellFailedBadTargets), true)
 	}
 	s.debug("pet cast spell", "account", s.accountName, "pet", petGUID, "spell", spellID, "castCount", castCount)
 	return true
