@@ -322,7 +322,8 @@ local function onEnterCombat(event, creature, target)
         -- then DoZoneInCombat. EngageWithTarget is the aggro funnel
         -- for the AttackStart leg (the sibling's custom MoveChase
         -- 20 yd standoff for veklor is not modeled — engine chase).
-        if target ~= nil then
+        -- boss_twinemperors.cpp:593 AttackStart targetable gate.
+        if target ~= nil and target:IsTargetableForAttack() then
             other:EngageWithTarget(target)
         end
         other:DoZoneInCombat()

@@ -394,6 +394,11 @@ func (s *Server) totemCreatureTargetable(m *creatureMotion) bool {
 	if m.UnitFlags&unitFlagImmuneToNPC != 0 {
 		return false
 	}
+	// isTargetableForAttack default-true feign leg (TotemAI.cpp:63,
+	// GridNotifiers.h:1071): UNIT_STATE_DIED twin.
+	if m.UnitFlags2&unitFlag2FeignDeath != 0 {
+		return false
+	}
 	return true
 }
 
@@ -712,7 +717,12 @@ func (s *session) totemEnemySessionHostile(other *session) bool {
 	if s == nil || other == nil || other == s || !other.authed || !other.worldReady.Load() || other.player == nil {
 		return false
 	}
-	if other.player.Health == 0 || other.player.TaxiPath != "" || other.player.UnitFlags&unitFlagNonAttackable2 != 0 || sessionIsGameMaster(other) {
+	// isTargetableForAttack(true) player legs: ghost, feign,
+	// NON_ATTACKABLE/NOT_SELECTABLE, GM mode only (Player.h:959),
+	// in flight; NON_ATTACKABLE_2 rides the IsValidAttackTarget set.
+	if other.player.Health == 0 || other.isDeadOrGhost() || other.inFlight || other.player.TaxiPath != "" ||
+		other.player.UnitFlags&(unitFlagNonAttackable|unitFlagNotSelectable|unitFlagNonAttackable2) != 0 ||
+		other.player.UnitFlags2&unitFlag2FeignDeath != 0 || sessionIsGameMasterOn(other) {
 		return false
 	}
 	if s.isFriendlyToPlayer(other) {

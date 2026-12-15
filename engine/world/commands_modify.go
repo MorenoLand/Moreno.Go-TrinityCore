@@ -272,7 +272,9 @@ func (s *session) handleModifyHP(ctx context.Context, args []string) bool {
 		fmt.Sprintf("You change %s's HP to %d/%d.", target.player.Name, hp, hpmax),
 		fmt.Sprintf("%s changed your HP to %d/%d.", s.player.Name, hp, hpmax))
 	target.player.MaxHealth = uint32(hpmax)
-	target.player.Health = uint32(hp)
+	// SetHealth death guard (cs_modify.cpp:137-138 via
+	// Unit.cpp:9556-9562): dead target stays 0, ghost stays 1.
+	target.player.Health = playerSetHealthGuard(target.player.Health, target.player.PlayerFlags&playerFlagGhost != 0, uint32(hp))
 	if chars := s.server.CharactersStore; chars != nil && chars.DB != nil {
 		_, _ = chars.DB.ExecContext(ctx, "UPDATE characters SET health = ? WHERE guid = ?", target.player.Health, target.playerGUIDOf(target))
 	}

@@ -506,7 +506,10 @@ engagePickedAdds = function(creature, victim)
         for _, add in ipairs(creature:GetCreaturesInGrid(entry, 150)) do
             if not add:IsDead() then
                 alive = true
-                add:EngageWithTarget(victim)
+                -- boss_hexlord.cpp:608 AttackStart targetable gate.
+                if victim:IsTargetableForAttack() then
+                    add:EngageWithTarget(victim)
+                end
             end
         end
         if not alive then
@@ -541,7 +544,8 @@ checkAddState = function(creature, guid)
         if ids then
             for _, entry in ipairs(ids) do
                 for _, add in ipairs(creature:GetCreaturesInGrid(entry, 150)) do
-                    if not add:IsDead() and add:GetVictim() == nil then
+                    if not add:IsDead() and add:GetVictim() == nil
+                            and victim:IsTargetableForAttack() then
                         add:EngageWithTarget(victim)
                     end
                 end

@@ -315,6 +315,14 @@ local function lurkerTick(creature, guid)
     if not st then
         return
     end
+    -- boss_lurker_below.cpp:230/362: !IsThreatened evades (the
+    -- emerged arm gates on IsEngaged; the pump only runs engaged).
+    if not creature:IsThreatened() then
+        if creature:IsInCombat() then
+            creature:EnterEvadeMode()
+        end
+        return
+    end
 
     if not st.submerged then
         -- Phase 120s -> submerge: InterruptNonMeleeSpells(false)

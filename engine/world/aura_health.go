@@ -139,6 +139,12 @@ func (s *session) applyHealthAuraArms(spellID, auraType uint32, amount int32) {
 	if s == nil || s.player == nil {
 		return
 	}
+	// Unit::SetHealth death guard (Unit.cpp:9556-9562) under
+	// ModifyHealth: a corpse stays 0, a ghost stays 1 — the aura
+	// arms never raise either (strip 226).
+	if s.player.Health == 0 || s.isDeadOrGhost() {
+		return
+	}
 	newMax := s.effectiveMaxHealth()
 	switch auraType {
 	case spellAuraModIncreaseHealth, spellAuraModIncreaseHealthOld, spellAuraModIncreaseHealth2:
@@ -180,6 +186,12 @@ func (s *session) applyHealthAuraArms(spellID, auraType uint32, amount int32) {
 // re-anchors to the pre-remove health pct; 282 adjusts nothing.
 func (s *session) removeHealthAuraArms(removed *activeAura) {
 	if s == nil || s.player == nil || removed == nil || s.server == nil || s.server.Data == nil {
+		return
+	}
+	// SetHealth death guard (Unit.cpp:9556-9562): death sets the
+	// state before RemoveAllAurasOnDeath, so the strip cannot
+	// resurrect a corpse to 1 or heal a ghost (strip 226).
+	if s.player.Health == 0 || s.isDeadOrGhost() {
 		return
 	}
 	newMax := s.effectiveMaxHealth()

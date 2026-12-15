@@ -5895,10 +5895,15 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				// Minipet arm (SpellEffects.cpp:2303-2315): Map summon under
 				// the Minion mask, so the owner faction stamp applies; the
 				// template level already matches SelectLevel, and the
-				// npcflag stamp rides the spawn stats. ImmuneToAll stays out
-				// (no immunity model on motions).
+				// npcflag stamp rides the spawn stats. SetImmuneToAll(true)
+				// (SpellEffects.cpp:2315): fresh spawn, no combat to end,
+				// so the flag pair is the whole effect.
 				if summoned := spawnOne(baseX, baseY, baseZ); summoned != nil {
 					stampOwnerFaction(summoned)
+					s.motionMu.Lock()
+					summoned.UnitFlags |= unitFlagImmuneToPC | unitFlagImmuneToNPC
+					summoned.UnitFlagsKnown = true
+					s.motionMu.Unlock()
 				}
 			default:
 				// Default leg (SpellEffects.cpp:2319-2341): numSummons
@@ -7528,7 +7533,7 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 		}
 		fireDealHealAIHooks(ctx, s, victimMotion, m, m.GUID, guid, &heal)
 		overheal := uint32(0)
-		if vs != nil {
+		if vs != nil && vs.player.Health > 0 && !vs.isDeadOrGhost() {
 			if uint64(vs.player.Health)+uint64(heal) > uint64(vs.player.MaxHealth) {
 				overheal = uint32(uint64(vs.player.Health) + uint64(heal) - uint64(vs.player.MaxHealth))
 			}

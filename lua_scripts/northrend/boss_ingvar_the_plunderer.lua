@@ -352,7 +352,7 @@ local function ingvarDamageTaken(event, creature, attacker, damage)
         creature:CastSpell(creature, SPELL_INGVAR_FEIGN_DEATH, true)
         creature:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE)
         creature:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE)
-        creature:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC)
+        creature:SetImmuneToPC(true, true) -- boss_ingvar_the_plunderer.cpp:134
         creature:Talk(SAY_DEATH)
         -- C++ :127 EVENT_SUMMON_BANSHEE 3s (PHASE_EVENT): DoCast(me,
         -- SPELL_SUMMON_BANSHEE 42912) — the SpellScript relocates the

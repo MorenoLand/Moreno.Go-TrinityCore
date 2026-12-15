@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -3213,18 +3214,81 @@ func (s *Server) removeThreatVictimFromAllLists(mapID, instanceID uint32, victim
 	}
 }
 
-// threatVictimIsPlayerControlled reports whether victimGUID belongs to a
-// player-controlled unit: a live player session, or a creature motion with
-// UNIT_FLAG_PLAYER_CONTROLLED (0x8) — a pet (OwnerGUID) or a charmed
-// creature. Unresolvable GUIDs read as wild creatures.
+// threatVictimIsPlayerControlled reports whether victimGUID carries
+// UNIT_FLAG_PLAYER_CONTROLLED (0x8) — the raw flag test
+// SetImmuneToPC/NPC run on the other unit (Unit.cpp:8463/8486). The
+// flag alone decides: a MOD_FACTION player with the flag cleared
+// reads NPC, a pet whose flag was script-cleared reads NPC.
+// Unresolvable GUIDs read as wild creatures.
 func (s *Server) threatVictimIsPlayerControlled(mapID, instanceID uint32, victimGUID uint64) bool {
-	if s.findSessionByGUID(victimGUID) != nil {
-		return true
+	if sess := s.findSessionByGUID(victimGUID); sess != nil && sess.player != nil {
+		return sess.player.UnitFlags&unitFlagPlayerControlled != 0
 	}
 	if motion := s.findCreatureMotion(mapID, instanceID, victimGUID); motion != nil {
-		return creatureIsPlayerControlled(motion) || motion.UnitFlags&unitFlagPlayerControlled != 0
+		s.motionMu.Lock()
+		pc := motion.UnitFlags&unitFlagPlayerControlled != 0
+		s.motionMu.Unlock()
+		return pc
 	}
 	return false
+}
+
+// engageFriendly is the IsFriendlyTo leg of CombatManager::
+// CanBeginCombat (CombatManager.cpp:57-58) for an engage pair:
+// friendly either way refuses; neutral passes.
+func (s *Server) engageFriendly(motion *creatureMotion, sess *session, vm *creatureMotion) bool {
+	if sess != nil && sess.player != nil {
+		return s.isFriendlyFaction(motion.Faction, s.creatureExplicitTargetPlayerPos(sess))
+	}
+	if vm != nil {
+		return s.creatureTemplateFriendlyTo(motion.Faction, vm.Faction)
+	}
+	return false
+}
+
+// engageWithTargetBare is Unit::EngageWithTarget (Unit.cpp:8429-8438)
+// without the AttackStart funnel: CanHaveThreatList seeds 0.0f threat,
+// otherwise plain SetInCombatWith (both sides enter combat). Used for
+// passive and list-less (pet/totem/minion) engagers, where C++ never
+// fires AtEngage/JustEngagedWith/ATTACK_START (PassiveAI never
+// attacks; list-less units have no AI engagement).
+func (s *Server) engageWithTargetBare(ctx context.Context, motion *creatureMotion, targetGUID uint64) {
+	if s == nil || motion == nil || targetGUID == 0 || targetGUID == motion.GUID {
+		return
+	}
+	sess := s.findSessionByGUID(targetGUID)
+	var vm *creatureMotion
+	if sess == nil {
+		vm = s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID)
+		if vm == nil {
+			return
+		}
+	} else if sess.player == nil || sess.player.Map != motion.Map || sess.player.InstanceID != motion.InstanceID {
+		return
+	}
+	if s.engageFriendly(motion, sess, vm) {
+		return
+	}
+	s.motionMu.Lock()
+	if motion.Health == 0 || motion.Evading || !s.canBeginCombatWith(motion, targetGUID, sess, vm) {
+		s.motionMu.Unlock()
+		return
+	}
+	if motionCanHaveThreatList(motion) {
+		if motion.ThreatMgr == nil {
+			motion.ThreatMgr = NewThreatManager(motion)
+		}
+		s.creatureAddThreat(motion, targetGUID, 0.0, true, sess, vm)
+	}
+	motion.InCombat = true
+	if vm != nil {
+		vm.InCombat = true
+	}
+	s.motionMu.Unlock()
+	if sess != nil {
+		markPlayerInCombat(ctx, sess, motion.GUID)
+		sess.sendPlayerUpdate()
+	}
 }
 
 // validateAttackersForImmune is the immune-apply arm of
@@ -3296,15 +3360,32 @@ func (s *Server) validateAttackersForImmune(mapID, instanceID uint32, guid uint6
 		s.motionMu.Unlock()
 	}
 	selfPC := s.threatVictimIsPlayerControlled(mapID, instanceID, guid)
-	if (victimImmunePC && selfPC) || (victimImmuneNPC && !selfPC) {
+	victimPC := s.threatVictimIsPlayerControlled(mapID, instanceID, victim)
+	// IsValidAttackTarget's reciprocal immune legs (Object.cpp:
+	// 2993-3002): the flag just set on self invalidates the own
+	// victim by the victim's class, exactly like the victim's own
+	// immune flags invalidate by self's class.
+	if (victimImmunePC && selfPC) || (victimImmuneNPC && !selfPC) ||
+		(immunePC && victimPC) || (immuneNPC && !victimPC) {
 		s.motionMu.Lock()
 		if m.TargetGUID == victim {
-			m.TargetGUID = 0
+			// Reseat to the surviving threat victim (UpdateVictim
+			// after AttackStop); 0 when the table is empty or the
+			// top is the dropped victim itself.
+			next := uint64(0)
+			if m.ThreatMgr != nil {
+				if top := m.ThreatMgr.GetCurrentVictim(); top != victim {
+					next = top
+				}
+			}
+			m.TargetGUID = next
 			m.MeleeAttackSuppressed = false
 			m.AlreadyCallAssistance = false
 			s.motionMu.Unlock()
 			s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(guid, victim, false), mapID, instanceID, guid)
-			s.clearCreatureVisualTarget(m)
+			if next == 0 {
+				s.clearCreatureVisualTarget(m)
+			}
 			return
 		}
 		s.motionMu.Unlock()
@@ -3322,15 +3403,45 @@ func (s *Server) validateAttackersForImmune(mapID, instanceID uint32, guid uint6
 // InCombat clears only once the own table is empty — surviving refs keep
 // the creature in combat. The ValidateAttackersAndOwnTarget arm runs
 // ahead of this leg in the bridges (validateAttackersForImmune).
-func (s *Server) endImmuneCombat(mapID, instanceID uint32, motion *creatureMotion, wantPC bool, x, y, z float32, phase uint32) {
+// combatExitFlipIfNoPartners is the UpdateOwnerCombatState
+// true->false flip (CombatManager.cpp:393-418) after a combat-end
+// teardown: no surviving partners -> IN_COMBAT clears, AtExitCombat
+// LEAVE_COMBAT aura strip, JustExitedCombat (ev2) for creatures,
+// markPlayerOutOfCombat for players.
+func (s *Server) combatExitFlipIfNoPartners(ctx context.Context, mapID, instanceID uint32, guid uint64, force ...bool) {
+	if s == nil || guid == 0 || len(s.combatRefPartners(mapID, instanceID, guid)) > 0 {
+		return
+	}
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		markPlayerOutOfCombat(ctx, sess)
+		sess.sendPlayerUpdate()
+		return
+	}
+	m := s.findCreatureMotion(mapID, instanceID, guid)
+	if m == nil {
+		return
+	}
+	s.motionMu.Lock()
+	was := m.InCombat || (len(force) > 0 && force[0])
+	m.InCombat = false
+	s.motionMu.Unlock()
+	if was {
+		s.removeCreatureAurasWithInterruptFlags(m, auraInterruptFlagLeaveCombat)
+		s.fireCreatureLuaEvent(ctx, m, scripting.CreatureEventOnLeaveCombat)
+	}
+}
+
+func (s *Server) endImmuneCombat(ctx context.Context, mapID, instanceID uint32, motion *creatureMotion, wantPC bool, x, y, z float32, phase uint32) {
 	if s == nil || motion == nil || motion.ThreatMgr == nil {
 		return
 	}
 	guid := motion.GUID
+	var ended []uint64
 	for _, entry := range motion.ThreatMgr.SortedEntries() {
 		if s.threatVictimIsPlayerControlled(mapID, instanceID, entry.VictimGUID) != wantPC {
 			continue
 		}
+		ended = append(ended, entry.VictimGUID)
 		motion.ThreatMgr.RemoveThreat(entry.VictimGUID)
 		s.broadcastThreatRemoveInInstance(mapID, instanceID, x, y, z, guid, entry.VictimGUID, phase)
 	}
@@ -3340,7 +3451,7 @@ func (s *Server) endImmuneCombat(mapID, instanceID uint32, motion *creatureMotio
 		if ownerGUID == guid || owner == nil || owner.ThreatMgr == nil {
 			continue
 		}
-		if (creatureIsPlayerControlled(owner) || owner.UnitFlags&unitFlagPlayerControlled != 0) != wantPC {
+		if (owner.UnitFlags&unitFlagPlayerControlled != 0) != wantPC {
 			continue
 		}
 		if owner.ThreatMgr.HasVictim(guid) {
@@ -3360,6 +3471,14 @@ func (s *Server) endImmuneCombat(mapID, instanceID uint32, motion *creatureMotio
 		s.motionMu.Lock()
 		motion.InCombat = false
 		s.motionMu.Unlock()
+	}
+	// EndCombat exit flips, both sides (CombatManager.cpp:67-103).
+	s.combatExitFlipIfNoPartners(ctx, mapID, instanceID, guid)
+	for _, other := range ended {
+		s.combatExitFlipIfNoPartners(ctx, mapID, instanceID, other)
+	}
+	for _, ownerGUID := range owners {
+		s.combatExitFlipIfNoPartners(ctx, mapID, instanceID, ownerGUID)
 	}
 }
 

@@ -186,6 +186,12 @@ local function enterPhaseGround(creature, guid)
     cancelKey(guid, "balconyTeleport")
     st.phase = "ground"
     creature:DoZoneInCombat()
+    -- boss_noth.cpp:125: EnterPhaseGround !IsThreatened evades
+    -- (EVADE_REASON_NO_HOSTILES) instead of arming ground timers.
+    if not creature:IsThreatened() then
+        creature:EnterEvadeMode()
+        return
+    end
     local timeGround = 180
     if st.balconyCount == 0 then
         timeGround = 90

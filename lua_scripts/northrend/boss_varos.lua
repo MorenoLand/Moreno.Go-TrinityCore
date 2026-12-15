@@ -473,7 +473,7 @@ local function centrifugeShieldApply(event, aura, target)
     end
     caster:SetReactState(REACT_PASSIVE)
     caster:SetFlag(59, UNIT_FLAG_SWIMMING + UNIT_FLAG_UNK_6)
-    caster:SetFlag(59, UNIT_FLAG_IMMUNE_TO_PC + UNIT_FLAG_IMMUNE_TO_NPC)
+    caster:SetImmuneToAll(true, true) -- boss_varos.cpp:289
 end
 
 RegisterAuraEvent(SPELL_CENTRIFUGE_SHIELD, 2, centrifugeShieldApply)
@@ -487,7 +487,7 @@ local function centrifugeShieldRemove(event, aura, target)
     end
     caster:SetReactState(REACT_AGGRESSIVE)
     caster:RemoveFlag(59, UNIT_FLAG_SWIMMING + UNIT_FLAG_UNK_6)
-    caster:RemoveFlag(59, UNIT_FLAG_IMMUNE_TO_PC + UNIT_FLAG_IMMUNE_TO_NPC)
+    caster:SetImmuneToAll(false) -- boss_varos.cpp:300
 end
 
 RegisterAuraEvent(SPELL_CENTRIFUGE_SHIELD, 3, centrifugeShieldRemove)

@@ -1907,11 +1907,13 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// IsTargetableForAttack is Unit::isTargetableForAttack (Unit.h:1077,
 	// Unit.cpp) for players: alive, no NON_ATTACKABLE (0x2) / NOT_SELECTABLE
-	// (0x02000000) unit flags, not a GM, and when checkFakeDeath (C++ default
-	// true) no feign-death (UNIT_STATE_DIED; Go's unitFlag2FeignDeath twin,
-	// set on hunter feign at spells.go:25872). UNIT_STATE_UNATTACKABLE has no
-	// Go model, so that arm is vacuous here. Twin of the session creature
-	// binding (lua_objects.go:646); zuljin's claw-rage chain calls it on
+	// (0x02000000) unit flags, not a GM (IsGameMaster =
+	// PLAYER_EXTRA_GM_ON only, Player.h:959), not in flight
+	// (UNIT_STATE_UNATTACKABLE == UNIT_STATE_IN_FLIGHT, Unit.h:249;
+	// session.inFlight is the twin), and when checkFakeDeath (C++
+	// default true) no feign-death (UNIT_STATE_DIED; Go's
+	// unitFlag2FeignDeath twin). Ghosts are not alive (IsAlive =
+	// deathState==ALIVE). Zuljin's claw-rage chain calls it on
 	// player targets, where the alive-only fallback missed feigning hunters.
 	methods["IsTargetableForAttack"] = func(_ context.Context, args []any) ([]any, error) {
 		checkFakeDeath := true
@@ -1920,13 +1922,16 @@ func (s *session) luaPlayer() *scripting.Object {
 				checkFakeDeath = b
 			}
 		}
-		if state.Health == 0 {
+		if state.Health == 0 || s.isDeadOrGhost() {
 			return []any{false}, nil
 		}
-		if state.UnitFlags&(unitFlagNonAttackable|0x02000000) != 0 {
+		if state.UnitFlags&(unitFlagNonAttackable|unitFlagNotSelectable) != 0 {
 			return []any{false}, nil
 		}
-		if s.security > 0 {
+		if sessionIsGameMasterOn(s) {
+			return []any{false}, nil
+		}
+		if s.inFlight {
 			return []any{false}, nil
 		}
 		if checkFakeDeath && state.UnitFlags2&unitFlag2FeignDeath != 0 {

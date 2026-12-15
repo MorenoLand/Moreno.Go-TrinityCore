@@ -49,7 +49,7 @@ local UNIT_STATE_ROOT = 0x400 -- Unit.h:221
 -- Target immune to PC + AddUnitState(UNIT_STATE_ROOT) (bridged,
 -- lua_objects.go:2424; flame-leviathan aura-apply precedent).
 local function forceShieldApply(event, aura, target)
-    target:SetFlag(59, UNIT_FLAG_IMMUNE_TO_PC)
+    target:SetImmuneToPC(true) -- spell_quest.cpp:308 (Validate + PC combat-end)
     target:AddUnitState(UNIT_STATE_ROOT)
 end
 
@@ -58,7 +58,7 @@ RegisterAuraEvent(SPELL_FORCE_SHIELD_ARCANE_PURPLE_X3, 2, forceShieldApply)
 -- C++ spell_q11396_11399_force_shield_arcane_purple_x3_AuraScript::
 -- HandleEffectRemove (spell_quest.cpp:316-319): clears PC immunity.
 local function forceShieldRemove(event, aura, target)
-    target:RemoveFlag(59, UNIT_FLAG_IMMUNE_TO_PC)
+    target:SetImmuneToPC(false) -- spell_quest.cpp:314
 end
 
 RegisterAuraEvent(SPELL_FORCE_SHIELD_ARCANE_PURPLE_X3, 3, forceShieldRemove)

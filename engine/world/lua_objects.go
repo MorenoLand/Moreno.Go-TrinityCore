@@ -1365,7 +1365,14 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		}
 		return state.GUID
 	})
-	methods["IsServiceProvider"] = luaNoArgs(func() any { return state.NPCFlags&0x003FE090 != 0 })
+	methods["IsServiceProvider"] = luaNoArgs(func() any {
+		// Live motion read (Unit.cpp:8420 mask 0x003FE090): a
+		// held object must see later SetNPCFlags writes.
+		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
+			return motion.NPCFlags&0x003FE090 != 0
+		}
+		return state.NPCFlags&0x003FE090 != 0
+	})
 	// GetMountId is Unit::GetMountID (Unit.h:933): the
 	// UNIT_FIELD_MOUNTDISPLAYID read over the live motion Mount slot;
 	// a motion that no longer resolves reads 0.

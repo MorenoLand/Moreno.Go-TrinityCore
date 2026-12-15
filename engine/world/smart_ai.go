@@ -3380,6 +3380,11 @@ func (s *Server) creatureDoZoneInCombat(mapID, instanceID uint32, guid uint64) {
 		// EngageWithTarget -> AddThreat, so a fresh zone engage dismounts
 		// and re-homes (Creature::AtEngage, Creature.cpp:3435-3436,
 		// 3446-3447); later players add no second engage.
+		// All seeds refused (CanBeginCombat) -> no combat stamp.
+		if m.ThreatMgr.IsEmpty() {
+			s.motionMu.Unlock()
+			return
+		}
 		if !wasInCombat {
 			atEngageDismount(m)
 			atEngageSetHomePosition(m)

@@ -443,6 +443,11 @@ local function combatTick(creature, guid)
     end
 
     if st.phase == 1 then
+        -- boss_alar.cpp:359: phase-1 !IsThreatened evades.
+        if not creature:IsThreatened() then
+            creature:EnterEvadeMode()
+            return
+        end
         -- 4. Platforms-move cycle — 0 init then 30000+rand()%
         -- 5000: the only bridgeable output is the 20% flame-
         -- quills branch (C++-exact); the movement/summon arms

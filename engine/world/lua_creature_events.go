@@ -2345,12 +2345,35 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if targetGUID == 0 {
 			return nil, nil
 		}
-		if s.findSessionByGUID(targetGUID) == nil && s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID) == nil {
+		sess := s.findSessionByGUID(targetGUID)
+		var vm *creatureMotion
+		if sess != nil {
+			// CanBeginCombat same-map leg (CombatManager.cpp:46-47):
+			// a cross-map player never engages.
+			if sess.player == nil || sess.player.Map != motion.Map || sess.player.InstanceID != motion.InstanceID {
+				return nil, nil
+			}
+		} else {
+			vm = s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID)
+			if vm == nil {
+				return nil, nil
+			}
+		}
+		// CanBeginCombat friendly leg (CombatManager.cpp:57-58).
+		if s.engageFriendly(motion, sess, vm) {
 			return nil, nil
 		}
-		// EngageWithTarget is the direct C++ engage call (Unit.cpp:
-		// 8429-8438) with no react-state gate: a script explicitly
-		// engaging a passive creature engages it.
+		// Passive / list-less engagers take the bare seed only:
+		// C++ EngageWithTarget never fires AtEngage/ATTACK_START
+		// for them (PassiveAI never attacks; pets/totems have no
+		// threat list, SetInCombatWith only).
+		s.motionMu.Lock()
+		bare := isCreaturePassive(motion) || !motionCanHaveThreatList(motion)
+		s.motionMu.Unlock()
+		if bare {
+			s.engageWithTargetBare(ctx, motion, targetGUID)
+			return nil, nil
+		}
 		s.triggerCreatureAggro(ctx, motion.GUID, targetGUID, true)
 		return nil, nil
 	}
@@ -8724,7 +8747,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// the combat end (validateAttackersForImmune), passive included.
 	// Backs the legoso sironas-detonate
 	// arm (zone_bloodmyst_isle.cpp: SetImmuneToAll(false)).
-	methods["SetImmuneToAll"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SetImmuneToAll"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("apply is required")
 		}
@@ -8733,6 +8756,16 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, fmt.Errorf("apply must be a boolean")
 		}
 		const immuneFlags = uint32(0x100 | 0x200)
+		// Partners before teardown, for the EndAllCombat exit
+		// flips (CombatManager.cpp:67-103) after it.
+		var partners []uint64
+		wasInCombat := false
+		if apply {
+			partners = s.combatRefPartners(motion.Map, motion.InstanceID, motion.GUID)
+			s.motionMu.Lock()
+			wasInCombat = motion.InCombat
+			s.motionMu.Unlock()
+		}
 		s.motionMu.Lock()
 		if apply {
 			motion.UnitFlags |= immuneFlags
@@ -8743,7 +8776,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		unitFlags := motion.UnitFlags
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
-		endCombat := apply && !isCreaturePassive(motion)
+		// Optional keepCombat arg (Unit.h:1041-1047 2-arg form);
+		// absent, the Creature override defaults it to REACT_PASSIVE.
+		keepCombat := isCreaturePassive(motion)
+		if len(args) > 1 {
+			if kc, ok := args[1].(bool); ok {
+				keepCombat = kc
+			}
+		}
+		endCombat := apply && !keepCombat
 		if endCombat {
 			motion.InCombat = false
 			if motion.ThreatMgr != nil {
@@ -8759,6 +8800,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if endCombat {
 			s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
 			s.broadcastThreatClearInInstance(mapID, instanceID, x, y, z, guid, phase)
+			s.combatExitFlipIfNoPartners(ctx, mapID, instanceID, guid, wasInCombat)
+			for _, other := range partners {
+				s.combatExitFlipIfNoPartners(ctx, mapID, instanceID, other)
+			}
 		}
 		return nil, nil
 	}
@@ -8769,7 +8814,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// combat for REACT_PASSIVE) — the PC-scoped endImmuneCombat leg, NOT
 	// full ClearThreat, so NPC combat survives.
 	// ValidateAttackersAndOwnTarget runs on apply ahead of it.
-	methods["SetImmuneToPC"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SetImmuneToPC"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("apply is required")
 		}
@@ -8788,7 +8833,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		unitFlags := motion.UnitFlags
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
-		endCombat := apply && !isCreaturePassive(motion)
+		// Optional keepCombat arg (Unit.h:1041-1047 2-arg form);
+		// absent, the Creature override defaults it to REACT_PASSIVE.
+		keepCombat := isCreaturePassive(motion)
+		if len(args) > 1 {
+			if kc, ok := args[1].(bool); ok {
+				keepCombat = kc
+			}
+		}
+		endCombat := apply && !keepCombat
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 			map[int]uint32{unitFieldFlags: unitFlags})
@@ -8796,7 +8849,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			s.validateAttackersForImmune(mapID, instanceID, guid, true, false)
 		}
 		if endCombat {
-			s.endImmuneCombat(mapID, instanceID, motion, true, x, y, z, phase)
+			s.endImmuneCombat(ctx, mapID, instanceID, motion, true, x, y, z, phase)
 		}
 		return nil, nil
 	}
@@ -8805,7 +8858,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// combat only against non-player-controlled others (Creature.h:130
 	// keeps combat for REACT_PASSIVE). ValidateAttackersAndOwnTarget
 	// runs on apply ahead of it.
-	methods["SetImmuneToNPC"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SetImmuneToNPC"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("apply is required")
 		}
@@ -8824,7 +8877,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		unitFlags := motion.UnitFlags
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
-		endCombat := apply && !isCreaturePassive(motion)
+		// Optional keepCombat arg (Unit.h:1041-1047 2-arg form);
+		// absent, the Creature override defaults it to REACT_PASSIVE.
+		keepCombat := isCreaturePassive(motion)
+		if len(args) > 1 {
+			if kc, ok := args[1].(bool); ok {
+				keepCombat = kc
+			}
+		}
+		endCombat := apply && !keepCombat
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 			map[int]uint32{unitFieldFlags: unitFlags})
@@ -8832,7 +8893,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			s.validateAttackersForImmune(mapID, instanceID, guid, false, true)
 		}
 		if endCombat {
-			s.endImmuneCombat(mapID, instanceID, motion, false, x, y, z, phase)
+			s.endImmuneCombat(ctx, mapID, instanceID, motion, false, x, y, z, phase)
 		}
 		return nil, nil
 	}

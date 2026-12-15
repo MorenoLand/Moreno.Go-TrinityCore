@@ -3561,7 +3561,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 		// Unit::EngageWithTarget (Unit.cpp:8429-8438) seeds 0.0f threat with
 		// ignoreModifiers/ignoreRedirects; the add still registers the entry
 		// and runs the victim leg (ThreatManager::AddThreat new-target arm).
-		s.creatureAddThreat(motion, playerGUID, 0.0, true, playerSess, nil)
+		s.creatureAddThreat(motion, playerGUID, 0.0, true, playerSess, attackerVM)
 		if !motion.InCombat {
 			enteredCombat = true
 			// Creature::AtEngage (Creature.cpp:3435-3436): entering
@@ -3627,6 +3627,12 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 	// every damage event.
 	if enteredCombat && fireMotion != nil {
 		s.memberEngagingTarget(ctx, fireMotion, firePlayerGUID)
+	}
+	// SetInCombatWith is symmetric (CombatManager.cpp:200ff): the
+	// victim enters combat with the engage, not at first swing.
+	if enteredCombat && playerSess != nil {
+		markPlayerInCombat(ctx, playerSess, creatureGUID)
+		playerSess.sendPlayerUpdate()
 	}
 	if enteredCombat && fireMotion != nil {
 		var target any
@@ -4057,14 +4063,14 @@ func (s *Server) creatureAttackTargetResolve(arg any, mapID, instanceID uint32) 
 	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 		pl := sess.player
 		pos := playerPos{Map: pl.Map, InstanceID: pl.InstanceID, X: pl.X, Y: pl.Y, Z: pl.Z, GUID: sess.playerGUID, Race: pl.Race, Class: pl.Class, Level: pl.Level, IsGM: (pl.ExtraFlags&playerExtraGMOn != 0) || (pl.PlayerFlags&playerFlagGM != 0), IsDead: (pl.Health == 0 && pl.MaxHealth > 0) || pl.PlayerFlags&playerFlagGhost != 0, FactionTemplate: sess.effectiveFactionTemplate(pl.Race), Reputations: playerReputationMap(pl.Reputations), Sess: sess}
-		return creatureAttackTarget{ok: true, isPlayer: true, guid: guid, level: uint32(pl.Level), detected: sess.totalAuraModifier(spellAuraModDetectedRange), x: pl.X, y: pl.Y, z: pl.Z, unitFlags: unitFlagPlayerControlled, playerControlled: true, dead: pos.IsDead, isGM: pos.IsGM, feignDeath: sess.hasAuraType(spellAuraFeignDeath), combatReach: pl.CombatReach, pos: pos, sess: sess}
+		return creatureAttackTarget{ok: true, isPlayer: true, guid: guid, level: uint32(pl.Level), detected: sess.totalAuraModifier(spellAuraModDetectedRange), x: pl.X, y: pl.Y, z: pl.Z, unitFlags: pl.UnitFlags | unitFlagPlayerControlled, playerControlled: true, dead: pos.IsDead, isGM: pos.IsGM, feignDeath: sess.hasAuraType(spellAuraFeignDeath), combatReach: pl.CombatReach, pos: pos, sess: sess}
 	}
 	target := s.findCreatureMotion(mapID, instanceID, guid)
 	if target == nil {
 		return creatureAttackTarget{}
 	}
 	s.motionMu.Lock()
-	tgt := creatureAttackTarget{ok: true, guid: guid, level: target.Level, detected: s.creatureAuraTypeSum(creatureAuraKeyForMotion(target), spellAuraModDetectedRange), x: target.X, y: target.Y, z: target.Z, unitFlags: target.UnitFlags, faction: target.Faction, creatureType: target.CreatureType, playerControlled: target.UnitFlags&unitFlagPlayerControlled != 0, health: target.Health, evading: target.Evading, combatReach: target.CombatReach, victim: target}
+	tgt := creatureAttackTarget{ok: true, guid: guid, level: target.Level, detected: s.creatureAuraTypeSum(creatureAuraKeyForMotion(target), spellAuraModDetectedRange), x: target.X, y: target.Y, z: target.Z, unitFlags: target.UnitFlags, faction: target.Faction, creatureType: target.CreatureType, playerControlled: target.UnitFlags&unitFlagPlayerControlled != 0, health: target.Health, dead: target.Health == 0, feignDeath: target.UnitFlags2&unitFlag2FeignDeath != 0, evading: target.Evading, combatReach: target.CombatReach, victim: target}
 	s.motionMu.Unlock()
 	return tgt
 }
@@ -4232,7 +4238,7 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 		if target.dead || target.isGM || target.unitFlags&(unitFlagNonAttackable|unitFlagNotSelectable) != 0 {
 			return false
 		}
-		if target.isPlayer && target.feignDeath && caller.FlagsExtra&0x8000 == 0 {
+		if target.feignDeath && caller.FlagsExtra&0x8000 == 0 {
 			return false
 		}
 		// Already fighting the target, or hostile to it.

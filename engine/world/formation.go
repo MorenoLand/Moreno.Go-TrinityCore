@@ -455,6 +455,11 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 		}
 		wasInCombat := member.InCombat
 		s.creatureAddThreat(member, targetGUID, 0.0, true, targetSess, nil)
+		// CanBeginCombat refusal (GM/friendly/dead pair) leaves
+		// combat unset in C++ — no stamp, no broadcast.
+		if !member.ThreatMgr.HasThreatEntry(targetGUID) {
+			continue
+		}
 		// Creature::AtEngage (Creature.cpp:3435-3436, 3446-3447) via
 		// CreatureGroup::MemberEngagingTarget (CreatureGroups.cpp:226-255)
 		// -> EngageWithTarget: each freshly engaged member dismounts and

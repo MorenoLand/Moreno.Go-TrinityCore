@@ -2895,14 +2895,16 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 			// under the Minion mask, so the owner faction stamp
 			// applies; the template level already matches
 			// SelectLevel and the npcflag stamp rides the spawn
-			// stats. ImmuneToAll stays out (no immunity model on
-			// motions), as on the creature path.
+			// stats. SetImmuneToAll(true) (SpellEffects.cpp:2315)
+			// flag pair, fresh spawn.
 			summoned := spawnOne(x, y, z)
 			if summoned == nil {
 				return 0
 			}
 			s.server.motionMu.Lock()
 			summoned.Faction = s.effectiveFactionTemplate(s.player.Race)
+			summoned.UnitFlags |= unitFlagImmuneToPC | unitFlagImmuneToNPC
+			summoned.UnitFlagsKnown = true
 			s.server.motionMu.Unlock()
 			// SetMinion add-arm (Unit.cpp:6085-6087): the minipet
 			// overwrites UNIT_FIELD_CRITTER; a prior critter is

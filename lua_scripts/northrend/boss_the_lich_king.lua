@@ -629,7 +629,9 @@ local vileSpiritsDue = {}
 local function randomAlivePlayer(creature, skipFirst, excludeAuras)
     local candidates = {}
     for _, t in ipairs(creature:GetAITargets()) do
-        if t:GetObjectType() == "Player" and not t:IsDead() then
+        -- SelectTarget pool: isTargetableForAttack() default-true
+        -- (boss_the_lich_king.cpp:383 necrotic-plague check).
+        if t:GetObjectType() == "Player" and t:IsTargetableForAttack() then
             candidates[#candidates + 1] = t
         end
     end
@@ -1564,7 +1566,9 @@ end
 local function randomPlayerAnywhere(creature)
     local candidates = {}
     for _, t in ipairs(creature:GetAITargets()) do
-        if t:GetObjectType() == "Player" and not t:IsDead() then
+        -- SelectTarget pool: isTargetableForAttack() default-true
+        -- (boss_the_lich_king.cpp:383 necrotic-plague check).
+        if t:GetObjectType() == "Player" and t:IsTargetableForAttack() then
             candidates[#candidates + 1] = t
         end
     end

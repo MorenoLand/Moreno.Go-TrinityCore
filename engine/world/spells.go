@@ -35763,7 +35763,7 @@ func (s *session) executeSpellHealInternal(ctx context.Context, targetGUID uint6
 		if wrote {
 			s.server.broadcastCreatureValuesUpdateInInstance(creatureMap, creatureInstance, targetGUID, map[int]uint32{unitFieldHealth: newHealth})
 		}
-	} else if targetSess.player.Health > 0 {
+	} else if targetSess.player.Health > 0 && !targetSess.isDeadOrGhost() {
 		if targetSess.player.Health < targetSess.player.MaxHealth {
 			effectiveHeal = heal
 			if missing := targetSess.player.MaxHealth - targetSess.player.Health; effectiveHeal > missing {

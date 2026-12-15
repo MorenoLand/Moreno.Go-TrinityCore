@@ -2995,8 +2995,11 @@ func (s *session) environmentalDamage(ctx context.Context, damageType uint8, dam
 	if s.isDeadOrGhost() {
 		return 0
 	}
-	isGM := (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0
-	if isGM {
+	// Remaining isTargetableForAttack(false) legs (Unit.cpp:8504):
+	// GM mode only (Player.h:959), NON_ATTACKABLE/NOT_SELECTABLE,
+	// in flight (UNIT_STATE_UNATTACKABLE == IN_FLIGHT, Unit.h:249).
+	if sessionIsGameMasterOn(s) || s.inFlight ||
+		s.player.UnitFlags&(unitFlagNonAttackable|unitFlagNotSelectable) != 0 {
 		return 0
 	}
 

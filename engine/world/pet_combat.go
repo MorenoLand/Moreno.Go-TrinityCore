@@ -10145,6 +10145,11 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 	// phase, the owner and heal target included only in-set. Each
 	// branch below sends it after its health write.
 	if targetSess != nil && targetSess.player != nil {
+		// SetHealth death guard (Unit.cpp:9556-9562): a death
+		// landing during absorb/hooks sticks.
+		if targetSess.player.Health == 0 || targetSess.isDeadOrGhost() {
+			heal = 0
+		}
 		newHealth := targetSess.player.Health + heal
 		if newHealth > targetSess.player.MaxHealth {
 			newHealth = targetSess.player.MaxHealth
@@ -10161,7 +10166,7 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 	}
 	s.server.motionMu.Lock()
 	targetMotion := s.server.findCreatureMotionLocked(target.Map, target.InstanceID, target.GUID)
-	if targetMotion != nil {
+	if targetMotion != nil && targetMotion.Health > 0 {
 		newHealth := targetMotion.Health + heal
 		if newHealth > targetMotion.MaxHealth {
 			newHealth = targetMotion.MaxHealth
