@@ -103,7 +103,9 @@ func (s *session) launchPlayerJumpSpline(destX, destY, destZ, speedXY, speedZ fl
 	if s == nil || s.player == nil || s.server == nil {
 		return false
 	}
-	if s.player.Health == 0 || speedXY < 0.01 {
+	// MoveJump gates only on speedXY (MotionMaster.cpp:790) — no
+	// dead-owner gate, as in the creature parabolic core.
+	if speedXY < 0.01 {
 		return false
 	}
 	// MoveSplineInit::Launch caps the velocity (capSplineVelocity, the

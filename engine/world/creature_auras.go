@@ -121,20 +121,54 @@ func (s *Server) creaturePhaseOverrideGUIDs(mapID uint32, observerMask uint32) [
 	return guids
 }
 
+// creaturePhaseOverrideExcludedGUIDs returns the spawn-table GUIDs whose
+// runtime phase override does NOT intersect observerMask (mask 0
+// included): their static c.phaseMask row may still match the query, so
+// they must be excluded explicitly or a phased-away creature re-creates
+// on every re-stream. PHASEMASK_ANYWHERE observers exclude nothing.
+func (s *Server) creaturePhaseOverrideExcludedGUIDs(mapID uint32, observerMask uint32) []uint32 {
+	if s == nil || observerMask == ^uint32(0) {
+		return nil
+	}
+	s.auraMu.Lock()
+	defer s.auraMu.Unlock()
+	var guids []uint32
+	for key, mask := range s.creaturePhaseOverride {
+		if key.Map != mapID || key.GUID>>48 != 0xF130 {
+			continue
+		}
+		if mask&observerMask == 0 {
+			guids = append(guids, uint32(key.GUID&0xFFFFFF))
+		}
+	}
+	return guids
+}
+
 // creaturePhasePredicate builds the SQL phase clause for a creature query:
-// the static row gate plus the runtime 261-phase overrides for observerMask.
-// The override GUID args are returned in clause order for the query args.
-func creaturePhasePredicate(staticClause string, overrideGUIDs []uint32) (string, []any) {
-	if len(overrideGUIDs) == 0 {
-		return staticClause, nil
+// the static row gate plus the runtime phase overrides intersecting
+// observerMask (OR'd in), minus the overrides that do not intersect
+// (excluded outright — the static row alone would re-create a
+// phased-away creature). Args are returned in clause order.
+func creaturePhasePredicate(staticClause string, overrideGUIDs, excludedGUIDs []uint32) (string, []any) {
+	clause := staticClause
+	var args []any
+	if len(overrideGUIDs) > 0 {
+		marks := make([]string, len(overrideGUIDs))
+		for i, g := range overrideGUIDs {
+			marks[i] = "?"
+			args = append(args, g)
+		}
+		clause = "(" + clause + " OR c.guid IN (" + strings.Join(marks, ",") + "))"
 	}
-	marks := make([]string, len(overrideGUIDs))
-	args := make([]any, len(overrideGUIDs))
-	for i, g := range overrideGUIDs {
-		marks[i] = "?"
-		args[i] = g
+	if len(excludedGUIDs) > 0 {
+		marks := make([]string, len(excludedGUIDs))
+		for i, g := range excludedGUIDs {
+			marks[i] = "?"
+			args = append(args, g)
+		}
+		clause = "(" + clause + " AND c.guid NOT IN (" + strings.Join(marks, ",") + "))"
 	}
-	return "(" + staticClause + " OR c.guid IN (" + strings.Join(marks, ",") + "))", args
+	return clause, args
 }
 
 // creatureAuraScaleSum mirrors the creature half of

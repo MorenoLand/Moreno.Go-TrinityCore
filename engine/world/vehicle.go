@@ -2143,20 +2143,29 @@ func (s *Server) removeDepartingCreatureVehicleSeat(ctx context.Context, mapID, 
 // the board cycle guards (Unit.cpp:12074-12077) forbid a loop, but a
 // corrupted chain must not hang a packet handler the way C++'s
 // unbounded GetVehicleRoot loop would.
-func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session) {
+func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session, update bool, visited map[uint64]struct{}) {
 	if s == nil || sess == nil || sess.player == nil || sess.player.VehicleGUID == 0 {
 		return
 	}
-	mask := sess.currentPlayerPhaseMask()
 	// Unit::GetVehicleRoot (Unit.cpp:12084-12100) climbs GetVehicleBase
 	// links, which are the passengers' vehicle stamps — not kit
 	// presence: a base whose kit was dropped or keyed on another map
 	// still links the chain, and a player intermediate base links it
 	// through its own session stamp. Only a creature root takes the
 	// phase write; a player root keeps its derived phase.
+	if visited == nil {
+		visited = map[uint64]struct{}{sess.playerGUID: {}}
+	}
+	mask := sess.currentPlayerPhaseMask()
 	guid := sess.player.VehicleGUID
 	for i := 0; guid != 0 && i < 64; i++ {
 		if baseSess := s.findSessionByGUID(guid); baseSess != nil && baseSess.player != nil {
+			if baseSess.player.VehicleGUID == 0 {
+				// Player root: Player::SetPhaseMask(mask, update)
+				// (Player.cpp:22809-22810).
+				s.miscSetPhaseMaskVisited(baseSess, mask, update, visited)
+				return
+			}
 			guid = baseSess.player.VehicleGUID
 			continue
 		}
@@ -2190,17 +2199,34 @@ func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session) {
 		next := base.VehicleGUID
 		s.motionMu.Unlock()
 		if next == 0 {
-			key := creatureAuraKeyForMotion(base)
-			s.auraMu.Lock()
-			if s.creaturePhaseOverride == nil {
-				s.creaturePhaseOverride = make(map[creatureAuraKey]uint32)
-			}
-			s.creaturePhaseOverride[key] = mask
-			s.auraMu.Unlock()
+			// Creature root: Creature::SetPhaseMask(mask, update)
+			// (Creature.cpp:656-672) — full twin, not an override-only
+			// write: controlled/summon propagation, aura strip,
+			// passengers and the visibility tail all run.
+			s.setCreaturePhaseMaskVisited(base, mask, update, visited)
 			return
 		}
 		guid = next
 	}
+}
+
+// playerPhaseMaskLegs runs the Unit::SetPhaseMask(mask, false) legs for
+// a player whose derived mask just flipped without a stored-mask write
+// (HandlePhase 261 apply/remove, SetGameMaster on/off —
+// SpellAuraEffects.cpp:1604/1617, Player.cpp:2456/2471): controlled
+// units and summon slots take the new mask (update=true per child), the
+// single-target aura strip runs, and the vehicle root takes
+// SetPhaseMask(mask, false). The caller's own UpdateObjectVisibility
+// tail stays at the call site, as in C++.
+func (s *Server) playerPhaseMaskLegs(sess *session) {
+	if s == nil || sess == nil || sess.player == nil {
+		return
+	}
+	mask := sess.currentPlayerPhaseMask()
+	visited := map[uint64]struct{}{sess.playerGUID: {}}
+	s.propagateUnitPhaseMask(sess.playerGUID, sess.player.Map, sess.player.InstanceID, mask, visited)
+	s.removeNotOwnSingleTargetAuras(sess.playerGUID, sess.player.Map, sess.player.InstanceID, mask)
+	s.propagatePlayerPhaseToVehicleRoot(sess, false, visited)
 }
 
 // setCreaturePhaseMask mirrors Creature::SetPhaseMask
@@ -2216,26 +2242,29 @@ func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session) {
 // the same way the player-side twin relies on it. The visited set caps
 // the climb: the board guards forbid a seat cycle, but a corrupted chain
 // must not recurse forever the way C++'s unbounded loop would.
-func (s *Server) setCreaturePhaseMask(motion *creatureMotion, mask uint32) {
+func (s *Server) setCreaturePhaseMask(motion *creatureMotion, mask uint32, update bool) {
 	if s == nil || motion == nil {
 		return
 	}
-	s.setCreaturePhaseMaskVisited(motion, mask, map[uint64]struct{}{})
+	s.setCreaturePhaseMaskVisited(motion, mask, update, map[uint64]struct{}{})
 }
 
-func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32, visited map[uint64]struct{}) {
+func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32, update bool, visited map[uint64]struct{}) {
 	if s == nil || motion == nil || visited == nil {
 		return
 	}
 	s.motionMu.Lock()
-	guid, mapID, instanceID, stored := motion.GUID, motion.Map, motion.InstanceID, motion.PhaseMask
+	guid, mapID, instanceID := motion.GUID, motion.Map, motion.InstanceID
 	x, y := motion.X, motion.Y
 	s.motionMu.Unlock()
 	if _, ok := visited[guid]; ok {
 		return
 	}
 	visited[guid] = struct{}{}
-	if stored == mask && s.creatureEffectivePhaseMask(motion) == mask {
+	// Same-mask early return on the effective (stored) mask alone
+	// (Unit.cpp:12466-12467): a 261 override already at the target mask
+	// returns even when the spawn row differs.
+	if s.creatureEffectivePhaseMask(motion) == mask {
 		return
 	}
 	s.motionMu.Lock()
@@ -2255,15 +2284,11 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 	// the new phase drop.
 	s.propagateUnitPhaseMask(guid, mapID, instanceID, mask, visited)
 	s.removeNotOwnSingleTargetAuras(guid, mapID, instanceID, mask)
-	// Unit::SetPhaseMask's tail (Unit.cpp:12494): UpdateObjectVisibility()
-	// when update is true — the non-forced mark, drained by the next
-	// updateActiveCreatures pass. The same-mask early return above is
-	// C++'s own (Unit.cpp:12466), so an unchanged mask marks nothing.
-	// Placed ahead of the vehicle passenger leg: the passengers mark
-	// themselves through their own SetPhaseMask twins below.
-	s.updateUnitVisibility(context.Background(), mapID, instanceID, guid, x, y, false)
 	kit := s.getVehicleKit(mapID, instanceID, guid)
 	if kit == nil {
+		if update {
+			s.updateUnitVisibility(context.Background(), mapID, instanceID, guid, x, y, true)
+		}
 		return
 	}
 	kit.mu.RLock()
@@ -2276,12 +2301,18 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 	kit.mu.RUnlock()
 	for _, passengerGUID := range guids {
 		if sess := s.findSessionByGUID(passengerGUID); sess != nil && sess.player != nil {
-			s.miscSetPhaseMaskVisited(sess, mask, visited)
+			s.miscSetPhaseMaskVisited(sess, mask, update, visited)
 			continue
 		}
 		if passenger := s.findCreatureMotion(mapID, instanceID, passengerGUID); passenger != nil {
-			s.setCreaturePhaseMaskVisited(passenger, mask, visited)
+			s.setCreaturePhaseMaskVisited(passenger, mask, update, visited)
 		}
+	}
+	// Creature::SetPhaseMask tail (Creature.cpp:670-671): own
+	// UpdateObjectVisibility() — forced by default (Unit.h:1456) —
+	// after the passengers, when update is true.
+	if update {
+		s.updateUnitVisibility(context.Background(), mapID, instanceID, guid, x, y, true)
 	}
 }
 
@@ -2330,12 +2361,14 @@ func (s *Server) propagateUnitPhaseMask(unitGUID uint64, mapID, instanceID uint3
 	}
 	s.motionMu.Unlock()
 	for _, guid := range guids {
+		// Controlled/summon children always take update=true
+		// (Unit.cpp:12476, :12486), whatever the parent's flag.
 		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
-			s.miscSetPhaseMaskVisited(sess, mask, visited)
+			s.miscSetPhaseMaskVisited(sess, mask, true, visited)
 			continue
 		}
 		if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
-			s.setCreaturePhaseMaskVisited(motion, mask, visited)
+			s.setCreaturePhaseMaskVisited(motion, mask, true, visited)
 		}
 	}
 }

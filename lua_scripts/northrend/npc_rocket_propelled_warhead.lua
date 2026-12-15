@@ -56,8 +56,9 @@ local function finishQuest(warhead, success)
     end
     -- 49250 detonate has no SpellScript hook, so its script legs run
     -- inline here and the cast itself is skipped (its DBC carries no
-    -- other effect): eject the passenger, parachute them, and set off
-    -- the lumberboat explosion bunnies in 90yd.
+    -- other effect): eject the passenger, knock them back from the
+    -- warhead (3.0/40.0, zone_grizzly_hills.cpp:1022-1025), parachute
+    -- them, and set off the lumberboat explosion bunnies in 90yd.
     local passenger = nil
     local kit = warhead:GetVehicleKit()
     if kit ~= nil then
@@ -68,6 +69,7 @@ local function finishQuest(warhead, success)
     end
     if passenger ~= nil then
         passenger:ExitVehicle()
+        passenger:KnockBackFrom(warhead:GetX(), warhead:GetY(), 3.0, 40.0)
         warhead:CastSpell(passenger, SPELL_PARACHUTE, true)
     end
     local bunnies = warhead:GetCreaturesInRange(90, NPC_LUMBERBOAT_EXPLOSIONS)

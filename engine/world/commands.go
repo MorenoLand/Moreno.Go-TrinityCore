@@ -1108,16 +1108,16 @@ func (s *session) handleCmdGMOn(ctx context.Context) bool {
 		s.persistExtraFlags()
 		s.sendPlayerUpdate()
 		s.refreshNearbyObjects(ctx)
-		// Player::SetGameMaster (Player.cpp:2496) ends with
-		// UpdateObjectVisibility() — the non-forced mark, drained by the
-		// next updateActiveCreatures pass; the self re-scan above is only
-		// the UpdateVisibilityForPlayer half.
-		s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
 		// Player::SetPhaseMask (Player.cpp:22809-22810): the GM
 		// phase-anywhere flip propagates to the vehicle root.
 		if s.server != nil {
-			s.server.propagatePlayerPhaseToVehicleRoot(s)
+			s.server.playerPhaseMaskLegs(s)
 		}
+		// Player::SetGameMaster (Player.cpp:2496) ends with
+		// UpdateObjectVisibility() — forced by default (Player.h:2014),
+		// so the fan-out runs now; the self re-scan above is the
+		// UpdateVisibilityForPlayer half.
+		s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, true)
 	}
 	// LANG_GM_ON (332).
 	s.sendNotification("GM mode is ON.")
@@ -1142,16 +1142,16 @@ func (s *session) handleCmdGMOff(ctx context.Context) bool {
 		s.persistExtraFlags()
 		s.sendPlayerUpdate()
 		s.refreshNearbyObjects(ctx)
-		// Player::SetGameMaster (Player.cpp:2496) ends with
-		// UpdateObjectVisibility() — the non-forced mark, drained by the
-		// next updateActiveCreatures pass; the self re-scan above is only
-		// the UpdateVisibilityForPlayer half.
-		s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
 		// Player::SetPhaseMask (Player.cpp:22809-22810): the
 		// phase recompute propagates to the vehicle root.
 		if s.server != nil {
-			s.server.propagatePlayerPhaseToVehicleRoot(s)
+			s.server.playerPhaseMaskLegs(s)
 		}
+		// Player::SetGameMaster (Player.cpp:2496) ends with
+		// UpdateObjectVisibility() — forced by default (Player.h:2014),
+		// so the fan-out runs now; the self re-scan above is the
+		// UpdateVisibilityForPlayer half.
+		s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, true)
 	}
 	// LANG_GM_OFF (333).
 	s.sendNotification("GM mode is OFF.")
@@ -1303,16 +1303,15 @@ func (s *session) handleCmdGMVisible(ctx context.Context, args []string) bool {
 	s.persistExtraFlags()
 	s.sendPlayerUpdate()
 	s.refreshNearbyObjects(ctx)
-	// Player::SetGMVisible(false) calls SetGameMaster(true)
-	// (Player.cpp:2504-2523), whose tail is UpdateObjectVisibility()
-	// (:2496) — the non-forced mark, drained by the next
-	// updateActiveCreatures pass.
-	s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
 	// Player::SetPhaseMask (Player.cpp:22809-22810): the GM
 	// phase-anywhere flip propagates to the vehicle root.
 	if s.server != nil {
-		s.server.propagatePlayerPhaseToVehicleRoot(s)
+		s.server.playerPhaseMaskLegs(s)
 	}
+	// Player::SetGMVisible(false) calls SetGameMaster(true)
+	// (Player.cpp:2504-2523), whose tail is UpdateObjectVisibility()
+	// (:2496) — forced by default (Player.h:2014).
+	s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, true)
 	// LANG_INVISIBLE_INVISIBLE (577).
 	s.sendNotification("You are now invisible.")
 	return true

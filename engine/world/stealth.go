@@ -1310,9 +1310,14 @@ func (s *Server) creatureEffectivePhaseMask(m *creatureMotion) uint32 {
 		s.auraMu.Lock()
 		mask, ok := s.creaturePhaseOverride[creatureAuraKeyForMotion(m)]
 		s.auraMu.Unlock()
-		if ok && mask != 0 {
+		if ok {
+			// An explicit SetPhaseMask(0) override is a real mask
+			// (invisible to every phase), not an absent one.
 			return mask
 		}
+	}
+	if m.PhaseMaskKnown {
+		return m.PhaseMask
 	}
 	if m.PhaseMask != 0 {
 		return m.PhaseMask

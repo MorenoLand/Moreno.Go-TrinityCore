@@ -25805,8 +25805,8 @@ func cheatDeathTakenPcts(victim *session) []float32 {
 	if victim == nil || victim.player == nil || victim.server == nil || victim.server.Data == nil {
 		return nil
 	}
-	_, critDmgRed, _ := getResilienceStats(victim.player.Level, victim.player.CombatRatings[CombatRatingCritTakenMelee])
-	mod := -float32(uint32(4 * critDmgRed))
+	reduction, _, _ := getResilienceStats(victim.player.Level, victim.player.CombatRatings[CombatRatingCritTakenMelee])
+	mod := -float32(combatRatingDamageReduction(float64(reduction), 2.2, 33, 400))
 	var pcts []float32
 	for _, aura := range victim.loadedAuras() {
 		if aura == nil || aura.Stopped {
@@ -25853,8 +25853,8 @@ func creatureCheatDeathTakenPcts(server *Server, key creatureAuraKey) []float32 
 	mod := float32(0)
 	if motionIsPet(motion) {
 		if owner := server.findSessionByGUID(motionOwnerGUID(motion)); owner != nil && owner.player != nil {
-			_, critDmgRed, _ := getResilienceStats(owner.player.Level, owner.player.CombatRatings[CombatRatingCritTakenMelee])
-			mod = -float32(uint32(4 * critDmgRed))
+			reduction, _, _ := getResilienceStats(owner.player.Level, owner.player.CombatRatings[CombatRatingCritTakenMelee])
+			mod = -float32(combatRatingDamageReduction(float64(reduction), 2.2, 33, 400))
 		}
 	}
 	var pcts []float32
@@ -35273,9 +35273,10 @@ func (s *session) valueMultiplierForAura(spellID uint32, auraType uint32) float3
 // Spell::EffectPowerDrain and Spell::EffectPowerBurn
 // (SpellEffects.cpp:1285-1287): mana drains are reduced by the target's
 // spell crit damage reduction, i.e. the min(resiliencePct*2.2, 33.0)%
-// slice of getResilienceStats. C++'s GetCombatRatingDamageReduction
-// returns 0 for non-players, and Go's creature motions carry no combat
-// ratings, so the term only fires on player targets.
+// slice of getResilienceStats. C++'s GetCombatRatingReduction returns
+// the owner player's value for a pet target and 0 for other creatures
+// (Unit.cpp:12548-12553) — the creature arms route through
+// spellCritDamageReductionForCreatureMotion.
 func drainManaResilienceReduction(target *session, amount uint32) uint32 {
 	// Unit::GetSpellCritDamageReduction (Unit.h:972) via
 	// combatRatingDamageReduction (Unit.cpp:12558-12563); the (2.2, 33)
@@ -35367,9 +35368,9 @@ func (s *session) applySpellPowerBurn(ctx context.Context, targetGUID uint64, po
 // the caster-gain (drain) or damage (burn) follow-ons. The Mana Burn 8129
 // target/caster cap runs against the motion's max powers on the burn path
 // only (manaBurnCap — SpellEffects.cpp:1358-1364 has no EffectPowerDrain
-// counterpart); the resilience term is dead here because C++'s
-// GetCombatRatingDamageReduction returns 0 for non-players (see
-// drainManaResilienceReduction).
+// counterpart); a pet target takes its owner player's resilience term
+// (GetCombatRatingReduction pet arm, Unit.cpp:12548-12553), other
+// creatures read 0.
 func (s *session) applySpellPowerBurnToCreature(targetGUID uint64, powerType int32, amount int32, spellID uint32, manaBurnCap bool) uint32 {
 	if s == nil || s.player == nil || s.server == nil || targetGUID == 0 {
 		return 0
@@ -35388,6 +35389,9 @@ func (s *session) applySpellPowerBurnToCreature(targetGUID uint64, powerType int
 		if burn > cap {
 			burn = cap
 		}
+	}
+	if powerType == 0 && burn > 0 { // POWER_MANA pet resilience term
+		burn -= int64(s.server.spellCritDamageReductionForCreatureMotion(motion, uint32(burn)))
 	}
 	if burn > int64(motion.Powers[index]) {
 		burn = int64(motion.Powers[index])
@@ -41892,7 +41896,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		s.removeAurasWithInterruptFlags(auraInterruptFlagImmuneOrLostSelection)
 		if s.server != nil {
 			s.server.refreshPlayerVisibility()
-			s.server.propagatePlayerPhaseToVehicleRoot(s)
+			s.server.playerPhaseMaskLegs(s)
 		}
 	}
 	s.sendAuraUpdateWithStack(slot, spellID, false, positive, durationMs, durationMs, stackCount)
@@ -43365,7 +43369,7 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 		if sp, found, _ := s.server.Data.Spell(spellID); found && spellHasAura(sp, spellAuraPhase) {
 			_ = s.write(uint16(protocol.OpcodeSMSG_SET_PHASE_SHIFT), buildPhaseShift(s.currentPlayerPhaseMask()), true)
 			s.server.refreshPlayerVisibility()
-			s.server.propagatePlayerPhaseToVehicleRoot(s)
+			s.server.playerPhaseMaskLegs(s)
 		}
 	}
 	// Improved Spell Reflection (SpellAuras.cpp:1587-1608): when a warrior
@@ -50921,13 +50925,8 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		burnDamage := uint32(max(int32(aura.Amount), 0))
 		// SpellAuraEffects.cpp:5596-5598 — resilience cuts mana burns at
 		// the spell-crit-damage reduction rate (added in 2.4).
-		if burnPowerType == 0 && int(CombatRatingCritTakenSpell) < len(ts.player.CombatRatings) {
-			if rating := ts.player.CombatRatings[CombatRatingCritTakenSpell]; rating != 0 {
-				_, critDmgRed, _ := getResilienceStats(ts.player.Level, rating)
-				if critDmgRed > 0 {
-					burnDamage -= uint32(float64(burnDamage) * float64(critDmgRed) / 100.0)
-				}
-			}
+		if burnPowerType == 0 {
+			burnDamage -= ts.spellCritDamageReductionAmount(burnDamage)
 		}
 		// uint32 gain = uint32(-target->ModifyPower(powerType, -damage)).
 		oldBurnPower := ts.player.Powers[burnPowerType]
@@ -53177,9 +53176,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// reduction (Unit::GetCombatRatingReduction pet arm, Unit.cpp:12548-12553).
 		if powerType == 0 && s.server != nil {
 			if vm := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); vm != nil {
-				if ownerSess := s.server.ownerPlayerSessionOfMotion(vm); ownerSess != nil {
-					drain -= ownerSess.spellCritDamageReductionAmount(drain)
-				}
+				drain -= s.server.spellCritDamageReductionForCreatureMotion(vm, drain)
 			}
 		}
 		// int32 drainedAmount = -target->ModifyPower(powerType, -drainAmount).
@@ -53333,9 +53330,10 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// C++ gates: caster and target alive, target power type matches.
 		// Target liveness is checked at the top of this function; the
 		// power-type gate has no Go creature model (the drain below no-ops
-		// when MaxPowers[burnPowerType] is 0). Creature victims have no
-		// resilience model (consistent with the damage ticks), and the
-		// persistent-area-aura gate stays unbridged.
+		// when MaxPowers[burnPowerType] is 0). A pet victim takes its
+		// owner player's resilience term (SpellAuraEffects.cpp:5601 via
+		// the GetCombatRatingReduction pet arm); the persistent-area-aura
+		// gate stays unbridged.
 		if burnCaster == nil && burnCasterMotion == nil {
 			return true
 		}
@@ -53364,6 +53362,11 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// SpellAuraEffects.cpp:5597 — ignore negative values (can result from
 		// applying spellmods to aura damage): int32 damage = std::max(GetAmount(), 0).
 		burnDrain := uint32(max(int32(aura.Amount), 0))
+		if burnPowerType == 0 && s.server != nil {
+			if vm := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); vm != nil {
+				burnDrain -= s.server.spellCritDamageReductionForCreatureMotion(vm, burnDrain)
+			}
+		}
 		drained := uint32(0)
 		if s.server != nil {
 			s.server.motionMu.Lock()
@@ -54369,7 +54372,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	if wasShapeshift {
 		s.server.syncCreatureShapeshiftForm(key)
 	}
-	if wasTransform || (wasShapeshift && creatureShapeshiftFormDisplayID(s.server.Data, removedShapeshiftForm, spellID) != 0) {
+	if wasTransform || (wasShapeshift && s.server.creatureFormDisplayID(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), removedShapeshiftForm, spellID) != 0) {
 		s.server.restoreCreatureDisplayID(context.Background(), key)
 	}
 	if finalTick != nil {
@@ -54770,7 +54773,7 @@ func (s *Server) restoreCreatureDisplayID(ctx context.Context, key creatureAuraK
 		if shapeshift.miscValue >= 0 && shapeshift.miscValue <= 255 {
 			form = uint8(shapeshift.miscValue)
 		}
-		if modelID := creatureShapeshiftFormDisplayID(s.Data, form, shapeshift.spellID); modelID != 0 {
+		if modelID := s.creatureFormDisplayID(m, form, shapeshift.spellID); modelID != 0 {
 			setCreatureDisplayID(ctx, s, m, modelID)
 			return
 		}
@@ -55062,7 +55065,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	if wasShapeshift {
 		s.syncCreatureShapeshiftForm(key)
 	}
-	if wasTransform || (wasShapeshift && creatureShapeshiftFormDisplayID(s.Data, removedShapeshiftForm, spellID) != 0) {
+	if wasTransform || (wasShapeshift && s.creatureFormDisplayID(s.findCreatureMotion(key.Map, key.InstanceID, key.GUID), removedShapeshiftForm, spellID) != 0) {
 		s.restoreCreatureDisplayID(context.Background(), key)
 	}
 	if wasMounted && auraWasPresent {
@@ -61948,9 +61951,9 @@ func (s *session) handleEffectPullTowards(eff wotlk.SpellEffect, hitTargets []ui
 		var targetSess *session
 		var tm *creatureMotion
 		if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil {
-			if ts.inFlight {
-				continue
-			}
+			// EffectPullTowards[Dest] has no in-flight gate
+			// (SpellEffects.cpp:4667-4731) — JumpTo packets a flying
+			// player too.
 			targetSess = ts
 			tx, ty, tz = ts.player.X, ts.player.Y, ts.player.Z
 		} else if cm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, effectTarget); cm != nil {
@@ -62009,9 +62012,9 @@ func (s *session) handleEffectPullTowardsDest(eff wotlk.SpellEffect, target prot
 		var targetSess *session
 		var tm *creatureMotion
 		if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil {
-			if ts.inFlight {
-				continue
-			}
+			// EffectPullTowards[Dest] has no in-flight gate
+			// (SpellEffects.cpp:4667-4731) — JumpTo packets a flying
+			// player too.
 			targetSess = ts
 			tx, ty, tz = ts.player.X, ts.player.Y, ts.player.Z
 		} else if cm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, effectTarget); cm != nil {
@@ -64556,31 +64559,7 @@ func (s *session) handleEffectKnockBack(ctx context.Context, spell wotlk.Spell, 
 		// Spell::EffectKnockBack (SpellEffects.cpp:4571):
 		// InterruptNonMeleeSpells(true) also stops the auto-repeat slot.
 		targetSess.cancelAutoRepeatOnInterrupt()
-		dx := float64(targetSess.player.X) - fromX
-		dy := float64(targetSess.player.Y) - fromY
-		var vcos, vsin float64
-		if math.Abs(dx) < 0.001 && math.Abs(dy) < 0.001 {
-			angle := rand.Float64() * 2 * math.Pi
-			vcos, vsin = math.Cos(angle), math.Sin(angle)
-		} else {
-			dist := math.Hypot(dx, dy)
-			vcos, vsin = dx/dist, dy/dist
-		}
-		packet := protocol.NewBuffer(32)
-		packet.WritePackedGUID(targetGUID)
-		packet.WriteU32(0)
-		packet.WriteF32(float32(vcos))
-		packet.WriteF32(float32(vsin))
-		packet.WriteF32(speedXY)
-		packet.WriteF32(-speedZ)
-		_ = targetSess.write(uint16(protocol.OpcodeSMSG_MOVE_KNOCK_BACK), packet.Bytes(), true)
-		if targetSess.hasAuraType(spellAuraFly) || targetSess.hasAuraType(spellAuraModIncreaseMountedFlightSpeed) {
-			fly := protocol.NewBuffer(packedGUIDSize(targetGUID) + 4)
-			fly.WritePackedGUID(targetGUID)
-			fly.WriteU32(0)
-			_ = targetSess.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
-			targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
-		}
+		s.server.sendPlayerKnockBackFrom(targetSess, targetGUID, float64(targetSess.player.X), float64(targetSess.player.Y), fromX, fromY, speedXY, speedZ)
 	}
 	_ = ctx
 }

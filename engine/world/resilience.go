@@ -84,15 +84,36 @@ func (s *session) getCombatRatingReduction(cr uint8) float64 {
 }
 
 // getCombatRatingReductionForCreature mirrors the pet arm of
-// Unit::GetCombatRatingReduction (Unit.cpp:12548-12553): a creature
-// owned by a player reads its owner's rating bonus (charm resolves to
-// the pre-charm owner, the UNIT_FIELD_SUMMONEDBY convention used by
-// ownerPlayerSessionOfMotion); a wild creature reads 0.
+// Unit::GetCombatRatingReduction (Unit.cpp:12548-12553): only a PET
+// (IsPet, UNIT_MASK_PET — hunter/warlock/DK pets, not guardians, temp
+// summons, totems or charmed creatures) reads its owner's rating bonus
+// (charm resolves to the pre-charm owner, the UNIT_FIELD_SUMMONEDBY
+// convention used by ownerPlayerSessionOfMotion); every other creature
+// reads 0. This is narrower than ApplyResilience's victim resolution,
+// which takes any player-owned creature.
 func (s *session) getCombatRatingReductionForCreature(guid uint64, cr uint8) float64 {
+	if s == nil || s.server == nil {
+		return 0
+	}
+	if !motionIsPet(s.findCreatureMotion(guid)) {
+		return 0
+	}
 	if owner := s.playerOwnerSessionOfCreature(guid); owner != nil {
 		return owner.ratingBonusValue(cr)
 	}
 	return 0
+}
+
+// spellCritDamageReductionForCreatureMotion is the live-source twin of
+// the pet arm above for the direct GetSpellCritDamageReduction callers
+// (mana drain/burn, Unit.h:972): a pet victim takes its owner player's
+// reduction sourced from getResilienceStats (the DBC-free curve, as in
+// spellCritDamageReductionAmount); non-pets read 0.
+func (srv *Server) spellCritDamageReductionForCreatureMotion(motion *creatureMotion, damage uint32) uint32 {
+	if srv == nil || !motionIsPet(motion) {
+		return 0
+	}
+	return srv.ownerPlayerSessionOfMotion(motion).spellCritDamageReductionAmount(damage)
 }
 
 // combatRatingDamageReduction mirrors Unit::GetCombatRatingDamageReduction
@@ -111,7 +132,10 @@ func combatRatingDamageReduction(reduction float64, rate, cap float32, damage ui
 	if pct <= 0 {
 		return 0
 	}
-	return uint32(float64(damage) * float64(pct) / 100.0)
+	// CalculatePct (Util.h:66-69) is float32 throughout: the base
+	// converts to float32, multiply/divide in float32, truncate to
+	// uint32. float64 here differed by 1 near integer boundaries.
+	return uint32(float32(damage) * pct / 100.0)
 }
 
 // getCombatRatingDamageReduction mirrors Unit::GetCombatRatingDamageReduction
@@ -224,27 +248,16 @@ func (s *session) applyResilienceToDamage(attackerIsPlayer bool, damage *uint32,
 	if rating == 0 {
 		return
 	}
-	_, critDmgRed, dmgRed := getResilienceStats(s.player.Level, rating)
+	reduction, _, _ := getResilienceStats(s.player.Level, rating)
 
-	curDmg := float64(*damage)
-
-	// If attack was a crit, reduce damage by critDamageReduction %
-	if isCrit && critDmgRed > 0 {
-		critLoss := curDmg * float64(critDmgRed) / 100.0
-		curDmg -= critLoss
+	// ApplyResilience subtracts sequentially on the int32 damage, each
+	// leg truncating via CalculatePct (Unit.cpp:12363-12390): crit-damage
+	// (2.2, cap 33) first when crit, then flat (2.0, cap 100) on the
+	// remainder. No rounding, no minimum — a capped hit can reach 0.
+	if isCrit {
+		*damage -= combatRatingDamageReduction(float64(reduction), 2.2, 33, *damage)
 	}
-
-	// Reduce all damage by damageReduction %
-	if dmgRed > 0 {
-		dmgLoss := curDmg * float64(dmgRed) / 100.0
-		curDmg -= dmgLoss
-	}
-
-	if curDmg < 1.0 {
-		*damage = 1
-	} else {
-		*damage = uint32(math.Round(curDmg))
-	}
+	*damage -= combatRatingDamageReduction(float64(reduction), 2.0, 100, *damage)
 }
 
 // ownerPlayerSessionOfMotion resolves the player session that owns the given

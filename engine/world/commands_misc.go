@@ -635,7 +635,7 @@ func (s *session) handleCmdAppear(ctx context.Context, args []string) bool {
 		cx, cy := s.server.miscClosePoint(p.Map, p.X, p.Y, p.Z, p.Orientation, miscPlayerCombatReach(p), miscPlayerCombatReach(s.player), 1)
 		// goDoTeleport carries the C++ flight-stop-or-recall branch.
 		if s.goDoTeleport(ctx, p.Map, cx, cy, p.Z, facing) {
-			miscSetPhaseMask(s, targetPhase)
+			miscSetPhaseMask(s, targetPhase, true)
 		}
 		return true
 	}
@@ -863,7 +863,7 @@ func (s *Server) miscClosePoint(mapID uint32, anchorX, anchorY, anchorZ, anchorO
 // untouched, so a GM's anywhere mask survives appearing to a same-phase
 // target; the visibility fan-out rides the UpdateObjectVisibility mark
 // at the end of miscSetPhaseMaskVisited.
-func miscSetPhaseMask(target *session, mask uint32) {
+func miscSetPhaseMask(target *session, mask uint32, update bool) {
 	if target == nil || target.player == nil || target.currentPlayerPhaseMask() == mask {
 		return
 	}
@@ -872,7 +872,7 @@ func miscSetPhaseMask(target *session, mask uint32) {
 		target.player.PhaseMaskOverrideSet = true
 		return
 	}
-	target.server.miscSetPhaseMaskVisited(target, mask, map[uint64]struct{}{})
+	target.server.miscSetPhaseMaskVisited(target, mask, update, map[uint64]struct{}{})
 }
 
 // miscSetPhaseMaskVisited is the Player::SetPhaseMask twin
@@ -883,7 +883,7 @@ func miscSetPhaseMask(target *session, mask uint32) {
 // early return. The visited set is shared with the creature twin so a
 // player passenger phasing with a vehicle base cannot re-phase the base's
 // controlled units twice.
-func (s *Server) miscSetPhaseMaskVisited(target *session, mask uint32, visited map[uint64]struct{}) {
+func (s *Server) miscSetPhaseMaskVisited(target *session, mask uint32, update bool, visited map[uint64]struct{}) {
 	if s == nil || target == nil || target.player == nil || visited == nil {
 		return
 	}
@@ -900,13 +900,15 @@ func (s *Server) miscSetPhaseMaskVisited(target *session, mask uint32, visited m
 	s.removeNotOwnSingleTargetAuras(target.playerGUID, target.player.Map, target.player.InstanceID, mask)
 	// Player::SetPhaseMask (Player.cpp:22809-22810): the override flip
 	// propagates to the vehicle root the target rides.
-	s.propagatePlayerPhaseToVehicleRoot(target)
+	s.propagatePlayerPhaseToVehicleRoot(target, update, visited)
 	// Player::SetPhaseMask (Player.cpp:22802-22816) ends with
-	// UpdateObjectVisibility() when update is true — the non-forced
-	// mark, drained by the next updateActiveCreatures pass. The
-	// same-mask early return above is C++'s own (Player.cpp:22804),
-	// so an unchanged mask marks nothing.
-	s.updateUnitVisibility(context.Background(), target.player.Map, target.player.InstanceID, target.playerGUID, target.player.X, target.player.Y, false)
+	// UpdateObjectVisibility() when update is true — forced by
+	// default (Player.h:2014), so the fan-out runs now, not on the
+	// next drain. The same-mask early return above is C++'s own
+	// (Player.cpp:22804), so an unchanged mask marks nothing.
+	if update {
+		s.updateUnitVisibility(context.Background(), target.player.Map, target.player.InstanceID, target.playerGUID, target.player.X, target.player.Y, true)
+	}
 }
 
 // spellArgStatus classifies a spell-token parse the way the C++ SpellInfo

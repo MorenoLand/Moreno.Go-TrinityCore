@@ -104,7 +104,7 @@ func (s *Server) applyCreatureShapeshiftAura(ctx context.Context, key creatureAu
 	form := uint8(miscValue)
 	s.removeCreatureAurasByTypeExcept(key, spellAuraModShapeshift, spell.ID)
 	s.setCreatureShapeshiftForm(m, form)
-	modelID := creatureShapeshiftFormDisplayID(s.Data, form, spell.ID)
+	modelID := s.creatureFormDisplayID(m, form, spell.ID)
 	if modelID == 0 {
 		return
 	}
@@ -221,123 +221,141 @@ func updatePlayerShapeshiftForm(state *playerState, data *wotlk.Store, form uint
 	return shapeshiftFormDisplayID(data, state, form, spellID)
 }
 
+// formModelTable is the cat/bear/flight table shared by the player arm
+// of Unit::GetModelForForm (Unit.cpp:12577-12747) and its npcbot-creature
+// twin (:12755-12925): race selects the night-elf hair-color / tauren
+// skin+gender sub-tables, other races take the faction fallback
+// (Player::TeamForRace, default ALLIANCE for unknown races — raceTeam).
+// ok=false for forms the table does not cover (DBC fallback territory).
+func formModelTable(race, hairColor, skin uint8, male bool, form uint8) (uint32, bool) {
+	if form == 1 { // FORM_CAT
+		if race == 4 { // RACE_NIGHTELF, by hair color
+			switch hairColor {
+			case 7, 8:
+				return 29405, true
+			case 3:
+				return 29406, true
+			case 0, 1, 2:
+				return 29407, true
+			case 4:
+				return 29408, true
+			default:
+				return 892, true
+			}
+		}
+		if race == 6 { // RACE_TAUREN, by skin color
+			if male {
+				switch skin {
+				case 12, 13, 14, 18:
+					return 29409, true
+				case 9, 10, 11:
+					return 29410, true
+				case 6, 7, 8:
+					return 29411, true
+				case 0, 1, 2, 3, 4, 5:
+					return 29412, true
+				default:
+					return 8571, true
+				}
+			}
+			switch skin {
+			case 10:
+				return 29409, true
+			case 6, 7:
+				return 29410, true
+			case 4, 5:
+				return 29411, true
+			case 0, 1, 2, 3:
+				return 29412, true
+			default:
+				return 8571, true
+			}
+		}
+		if raceTeam(race) == 1 {
+			return 892, true
+		}
+		return 8571, true
+	}
+	if form == 5 || form == 8 { // FORM_BEAR / FORM_DIREBEAR
+		if race == 4 {
+			switch hairColor {
+			case 0, 1, 2:
+				return 29413, true
+			case 6:
+				return 29414, true
+			case 4:
+				return 29416, true
+			case 3:
+				return 29417, true
+			default:
+				return 2281, true
+			}
+		}
+		if race == 6 {
+			if male {
+				switch skin {
+				case 0, 1, 2:
+					return 29418, true
+				case 3, 4, 5, 12, 13, 14:
+					return 29419, true
+				case 9, 10, 11, 15, 16, 17:
+					return 29420, true
+				case 18:
+					return 29421, true
+				default:
+					return 2289, true
+				}
+			}
+			switch skin {
+			case 0, 1:
+				return 29418, true
+			case 2, 3:
+				return 29419, true
+			case 6, 7, 8, 9:
+				return 29420, true
+			case 10:
+				return 29421, true
+			default:
+				return 2289, true
+			}
+		}
+		if raceTeam(race) == 1 {
+			return 2281, true
+		}
+		return 2289, true
+	}
+	if form == 29 { // FORM_FLIGHT
+		if raceTeam(race) == 1 {
+			return 20857, true
+		}
+		return 20872, true
+	}
+	if form == 27 { // FORM_FLIGHT_EPIC
+		if raceTeam(race) == 1 {
+			return 21243, true
+		}
+		return 21244, true
+	}
+	return 0, false
+}
+
+// shapeshiftFormDisplayID is the player arm of Unit::GetModelForForm
+// (Unit.cpp:12564-12948): hardcoded spell cases, the cat/bear/flight
+// table keyed on the player's race/hair/skin/native gender, then the
+// SpellShapeshiftForm.dbc fallback (alliance [0], horde [1] with [0]
+// fallback when [1] is 0; [0]==0 yields 0 outright).
 func shapeshiftFormDisplayID(data *wotlk.Store, state *playerState, form uint8, spellID uint32) uint32 {
 	if state == nil {
 		return 0
 	}
 	switch spellID {
-	case 7090:
+	case 7090: // Bear Form
 		return 29414
-	case 35200:
+	case 35200: // Roc Form
 		return 4877
 	}
-	if form == 1 {
-		if state.Race == 4 {
-			switch state.HairColor {
-			case 7, 8:
-				return 29405
-			case 3:
-				return 29406
-			case 0, 1, 2:
-				return 29407
-			case 4:
-				return 29408
-			default:
-				return 892
-			}
-		}
-		if state.Race == 6 {
-			if state.Gender == 0 {
-				switch state.Skin {
-				case 12, 13, 14, 18:
-					return 29409
-				case 9, 10, 11:
-					return 29410
-				case 6, 7, 8:
-					return 29411
-				case 0, 1, 2, 3, 4, 5:
-					return 29412
-				default:
-					return 8571
-				}
-			}
-			switch state.Skin {
-			case 10:
-				return 29409
-			case 6, 7:
-				return 29410
-			case 4, 5:
-				return 29411
-			case 0, 1, 2, 3:
-				return 29412
-			default:
-				return 8571
-			}
-		}
-		if isAllianceRace(state.Race) {
-			return 892
-		}
-		return 8571
-	}
-	if form == 5 || form == 8 {
-		if state.Race == 4 {
-			switch state.HairColor {
-			case 0, 1, 2:
-				return 29413
-			case 6:
-				return 29414
-			case 4:
-				return 29416
-			case 3:
-				return 29417
-			default:
-				return 2281
-			}
-		}
-		if state.Race == 6 {
-			if state.Gender == 0 {
-				switch state.Skin {
-				case 0, 1, 2:
-					return 29418
-				case 3, 4, 5, 12, 13, 14:
-					return 29419
-				case 9, 10, 11, 15, 16, 17:
-					return 29420
-				case 18:
-					return 29421
-				default:
-					return 2289
-				}
-			}
-			switch state.Skin {
-			case 0, 1:
-				return 29418
-			case 2, 3:
-				return 29419
-			case 6, 7, 8, 9:
-				return 29420
-			case 10:
-				return 29421
-			default:
-				return 2289
-			}
-		}
-		if isAllianceRace(state.Race) {
-			return 2281
-		}
-		return 2289
-	}
-	if form == 29 {
-		if isAllianceRace(state.Race) {
-			return 20857
-		}
-		return 20872
-	}
-	if form == 27 {
-		if isAllianceRace(state.Race) {
-			return 21243
-		}
-		return 21244
+	if modelID, ok := formModelTable(state.Race, state.HairColor, state.Skin, state.Gender == 0, form); ok {
+		return modelID
 	}
 	if data == nil {
 		return 0
@@ -349,18 +367,18 @@ func shapeshiftFormDisplayID(data *wotlk.Store, state *playerState, form uint8, 
 	if shape.CreatureDisplayIDs[0] == 0 {
 		return 0
 	}
-	if isAllianceRace(state.Race) || shape.CreatureDisplayIDs[1] == 0 {
+	if raceTeam(state.Race) == 1 || shape.CreatureDisplayIDs[1] == 0 {
 		return shape.CreatureDisplayIDs[0]
 	}
 	return shape.CreatureDisplayIDs[1]
 }
 
-// creatureShapeshiftFormDisplayID is the creature arm of Unit::GetModelForForm
-// (Unit.cpp:12564-12948): the hardcoded spell cases, then the
-// SpellShapeshiftForm.dbc CreatureDisplayID[0] for the form — the player
-// race/team arms never apply to creatures, and a creature takes the
-// alliance-slot model outright. 0 when the form has no model, in which
-// case Unit::RestoreDisplayId falls through to the native display.
+// creatureShapeshiftFormDisplayID is the plain-creature DBC leg of
+// Unit::GetModelForForm (Unit.cpp:12927-12948): a non-player takes
+// CreatureDisplayID[0] outright. 0 when the form has no model, in which
+// case Unit::RestoreDisplayId falls through to the native display. The
+// hardcoded spell cases and the npcbot table leg live in
+// creatureFormDisplayID.
 func creatureShapeshiftFormDisplayID(data *wotlk.Store, form uint8, spellID uint32) uint32 {
 	switch spellID {
 	case 7090: // Bear Form
@@ -376,6 +394,68 @@ func creatureShapeshiftFormDisplayID(data *wotlk.Store, form uint8, spellID uint
 		return 0
 	}
 	return shape.CreatureDisplayIDs[0]
+}
+
+// npcBotMasterForMotion resolves GetBotOwner()->ToPlayer() for a creature
+// motion (Creature.cpp:3536-3539): a hired npcbot (Extras entry, owned
+// by the master session, not a pet) reads its master's session and its
+// own race; a bot's pet resolves through the bot to the same master
+// with race 0 (its UNIT_FIELD_BYTES_0 race byte is unset). A free bot
+// (no owner session) and plain creatures resolve to nil — the plain DBC
+// leg, matching GetBotOwner()==nullptr.
+func (s *Server) npcBotMasterForMotion(m *creatureMotion) (master *session, race uint8) {
+	if s == nil || m == nil || s.Features == nil || s.Features.NPCBots == nil {
+		return nil, 0
+	}
+	s.motionMu.Lock()
+	entry, ownerGUID, petID := m.Entry, m.OwnerGUID, m.PetID
+	mapID, instanceID := m.Map, m.InstanceID
+	s.motionMu.Unlock()
+	if extras, ok := s.Features.NPCBots.Extras(entry); ok && petID == 0 {
+		if owner := s.findSessionByGUID(ownerGUID); owner != nil && owner.player != nil && owner.playerGUID == ownerGUID {
+			return owner, extras.Race
+		}
+		return nil, 0
+	}
+	// Bot-pet chain: the owner motion is itself a hired bot.
+	bot := s.findCreatureMotion(mapID, instanceID, ownerGUID)
+	if bot == nil {
+		return nil, 0
+	}
+	s.motionMu.Lock()
+	botEntry, botOwnerGUID, botPetID := bot.Entry, bot.OwnerGUID, bot.PetID
+	s.motionMu.Unlock()
+	if _, ok := s.Features.NPCBots.Extras(botEntry); !ok || botPetID != 0 {
+		return nil, 0
+	}
+	if owner := s.findSessionByGUID(botOwnerGUID); owner != nil && owner.player != nil && owner.playerGUID == botOwnerGUID {
+		return owner, 0
+	}
+	return nil, 0
+}
+
+// creatureFormDisplayID is Unit::GetModelForForm (Unit.cpp:12564-12948)
+// for a creature motion: hardcoded spell cases first, then the npcbot
+// leg (:12749-12925) — race from the creature, hair/skin from the
+// MASTER player's PLAYER_BYTES (not bot appearance data), gender from
+// the creature's display gender (GetGender, not native) — then the
+// plain-creature DBC [0] leg for uncovered forms and non-bot creatures.
+func (s *Server) creatureFormDisplayID(m *creatureMotion, form uint8, spellID uint32) uint32 {
+	switch spellID {
+	case 7090: // Bear Form
+		return 29414
+	case 35200: // Roc Form
+		return 4877
+	}
+	if master, race := s.npcBotMasterForMotion(m); master != nil {
+		s.motionMu.Lock()
+		male := m.DisplayGender == 0
+		s.motionMu.Unlock()
+		if modelID, ok := formModelTable(race, master.player.HairColor, master.player.Skin, male, form); ok {
+			return modelID
+		}
+	}
+	return creatureShapeshiftFormDisplayID(s.Data, form, spellID)
 }
 
 // checkShapeshiftCast mirrors SpellInfo::CheckShapeshift (SpellInfo.cpp:1455):

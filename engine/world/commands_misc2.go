@@ -2448,7 +2448,7 @@ func (s *session) handleCmdSummon(ctx context.Context, args []string) bool {
 		cx, cy := s.server.miscClosePoint(s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, miscPlayerCombatReach(s.player), miscPlayerCombatReach(target.player), 0)
 		gmPhase := s.currentPlayerPhaseMask()
 		if target.teleportTo(s.player.Map, cx, cy, s.player.Z, target.player.Orientation) {
-			miscSetPhaseMask(target, gmPhase)
+			miscSetPhaseMask(target, gmPhase, true)
 		}
 		return true
 	}

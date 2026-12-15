@@ -775,11 +775,9 @@ func (s *session) handleNPCSetModel(ctx context.Context, args []string) bool {
 // fans the mask out over the motion owner graph (CharmerGUID/OwnerGUID,
 // the former flat fan-out precedent — the flat graph cannot
 // separate pure summons from minions, the same documented delta); the
-// fan-out is live-only, C++ saves only the top creature. The mask-equality
-// early return of Unit::SetPhaseMask gates the fan-out: re-setting the
-// current mask leaves controlled units untouched. No visibility fan-out:
-// the streaming re-reads PhaseMask, and RemoveNotOwnSingleTargetAuras has
-// no Go aura model.
+// fan-out is live-only, C++ saves only the top creature. The live leg is
+// the full Creature::SetPhaseMask twin (setCreaturePhaseMask): controlled/
+// summon propagation, single-target strip, passengers, forced tail.
 func (s *session) handleNPCSetPhase(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandNPCSetPhase) {
 		return false
@@ -808,21 +806,11 @@ func (s *session) handleNPCSetPhase(ctx context.Context, args []string) bool {
 	if db == nil {
 		return true
 	}
-	s.server.motionMu.Lock()
-	changed := motion.PhaseMask != mask
-	motion.PhaseMask = mask
-	motion.PhaseMaskKnown = true
-	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-	s.server.motionMu.Unlock()
-	if changed && s.server != nil {
-		s.server.motionMu.Lock()
-		for _, m := range s.server.motionMapLocked(mapID, instanceID) {
-			if m != nil && (m.CharmerGUID == guid || m.OwnerGUID == guid) {
-				m.PhaseMask = mask
-				m.PhaseMaskKnown = true
-			}
-		}
-		s.server.motionMu.Unlock()
+	// cs_npc.cpp:831: creature->SetPhaseMask(mask, true) — the full
+	// twin (controlled/summon propagation, single-target strip,
+	// passengers, forced visibility tail; same-mask early return).
+	if s.server != nil {
+		s.server.setCreaturePhaseMask(motion, mask, true)
 	}
 	if !motionIsPet(motion) {
 		_, _ = db.ExecContext(ctx, "UPDATE creature SET phaseMask = ? WHERE guid = ?", mask, uint32(motion.GUID&0x00FFFFFF))

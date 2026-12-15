@@ -181,13 +181,23 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["GetGUIDLow"] = luaNoArgs(func() any { return uint32(state.GUID) })
 	methods["GetMapId"] = luaNoArgs(func() any { return state.Map })
 	methods["GetInstanceId"] = luaNoArgs(func() any { return state.InstanceID })
-	// GetPhaseMask is WorldObject::GetPhaseMask (WorldObjectMethods.h):
-	// the player's derived phase mask (phase-aura union, PHASEMASK_NORMAL
-	// when none, all phases for GMs — currentPlayerPhaseMask in death.go).
-	// There is no player SetPhaseMask twin: C++ player phase is derived
-	// by the PhaseMgr from auras/conditions, not stored, so a direct set
-	// would be overwritten; it stays out.
+	// GetPhaseMask/SetPhaseMask are WorldObject::GetPhaseMask/SetPhaseMask
+	// (WorldObjectMethods.h:55-61) with virtual dispatch to
+	// Player::SetPhaseMask: the derived mask read (currentPlayerPhaseMask)
+	// and the miscSetPhaseMask twin write (override slot, propagation,
+	// strip, vehicle root, forced tail when update, default true).
 	methods["GetPhaseMask"] = luaNoArgs(func() any { return s.currentPlayerPhaseMask() })
+	methods["SetPhaseMask"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("SetPhaseMask requires a phase mask")
+		}
+		mask, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		miscSetPhaseMask(s, mask, luaOptionalBoolArg(args, 1, true))
+		return nil, nil
+	}
 	// GetMap is WorldObject::GetMap: the DBC-backed Map object for the
 	// player's map/instance (NewMapObject + mapLive, the same
 	// builder behind the creature surface and the instance hooks' map
@@ -6660,6 +6670,34 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		s.clearPlayerScriptMoveSlots()
 		s.launchPlayerJumpSpline(x, y, z, zSpeed, maxHeight)
+		return nil, nil
+	}
+	// KnockBackFrom is Unit::KnockbackFrom (Unit.cpp:12510-12544) player
+	// arm: SMSG_MOVE_KNOCK_BACK away from (x, y) at speedXY/speedZ plus
+	// the fly re-enable leg (sendPlayerKnockBackFrom). Go extension —
+	// Eluna has no KnockBack bridge; the warhead detonate script
+	// (zone_grizzly_hills.cpp:1025) is the caller. No root/stun gate or
+	// interrupt: those belong to Spell::EffectKnockBack, not this unit.
+	methods["KnockBackFrom"] = func(_ context.Context, args []any) ([]any, error) {
+		x, err := luaFloat32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		y, err := luaFloat32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		speedXY, err := luaFloat32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		speedZ, err := luaFloat32Arg(args, 3)
+		if err != nil {
+			return nil, err
+		}
+		if s.server != nil && s.player != nil {
+			s.server.sendPlayerKnockBackFrom(s, s.playerGUID, float64(s.player.X), float64(s.player.Y), float64(x), float64(y), speedXY, speedZ)
+		}
 		return nil, nil
 	}
 	// MoveFleeing is UnitMethods::MoveFleeing (UnitMethods.h:2254-2260) =

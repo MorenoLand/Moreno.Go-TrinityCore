@@ -229,9 +229,9 @@ func (s *session) handleModifyFaction(ctx context.Context, args []string) bool {
 
 // handleModifyPhase mirrors HandleModifyPhaseCommand (cs_modify.cpp:836):
 // the selected unit, falling back to the invoker when nothing resolves
-// (getSelectedUnit nil arm). A selected creature takes the motion
-// PhaseMask write (the Lua SetPhaseMask twin, no visibility fan-out);
-// a selected player takes the session PhaseMaskOverride slot, which
+// (getSelectedUnit nil arm). Both arms run the full SetPhaseMask(mask,
+// true) twins; a selected player takes the session PhaseMaskOverride
+// slot, which
 // currentPlayerPhaseMask reads before the GM/aura legs, matching C++'s
 // stored-mask semantics (Player::SetGameMaster itself writes
 // PHASEMASK_ANYWHERE into that slot). The player-target security guard
@@ -246,11 +246,11 @@ func (s *session) handleModifyPhase(ctx context.Context, args []string) bool {
 	}
 	mask := uint32(cAtoi(args[0]))
 	if motion := s.castCommandSelectedCreature(); motion != nil {
-		srv := s.server
-		srv.motionMu.Lock()
-		motion.PhaseMask = mask
-		motion.PhaseMaskKnown = true
-		srv.motionMu.Unlock()
+		// cs_modify.cpp:848: creature->SetPhaseMask(mask, true) — the
+		// full twin (propagation, strip, passengers, forced tail).
+		if s.server != nil {
+			s.server.setCreaturePhaseMask(motion, mask, true)
+		}
 		return true
 	}
 	target := s.modifyTargetPlayer(ctx)
@@ -260,13 +260,10 @@ func (s *session) handleModifyPhase(ctx context.Context, args []string) bool {
 	if s.modifyTargetLowerSecurity(ctx, target) {
 		return false
 	}
-	target.player.PhaseMaskOverride = mask
-	target.player.PhaseMaskOverrideSet = true
-	// Player::SetPhaseMask (Player.cpp:22809-22810): the override flip
-	// propagates to the vehicle root the target rides.
-	if s.server != nil {
-		s.server.propagatePlayerPhaseToVehicleRoot(target)
-	}
+	// cs_modify.cpp:848: player->SetPhaseMask(mask, true) — the full
+	// twin (override slot, propagation, strip, vehicle root, forced
+	// tail); a same-mask set early-returns as in C++.
+	miscSetPhaseMask(target, mask, true)
 	return true
 }
 

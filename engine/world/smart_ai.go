@@ -4527,7 +4527,7 @@ func (s *Server) smartActionSetIngamePhaseMask(ctx context.Context, motion *crea
 		}
 		if tgt.isPlayer {
 			if sess := s.findSessionByGUID(tgt.guid); sess != nil {
-				miscSetPhaseMask(sess, mask)
+				miscSetPhaseMask(sess, mask, true)
 			}
 			continue
 		}
@@ -4537,7 +4537,7 @@ func (s *Server) smartActionSetIngamePhaseMask(ctx context.Context, motion *crea
 		}
 		// Creature::SetPhaseMask (Creature.cpp:656-668): the write
 		// propagates to seated passengers.
-		s.setCreaturePhaseMask(tm, mask)
+		s.setCreaturePhaseMask(tm, mask, true)
 	}
 }
 

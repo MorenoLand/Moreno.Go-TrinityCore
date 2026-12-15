@@ -6803,6 +6803,47 @@ func (s *Server) creatureEffectKnockBack(ctx context.Context, m *creatureMotion,
 // (SpellEffects.cpp:4683, 4721).
 const jumpToGravity = 19.29110527038574
 
+// sendPlayerKnockBackFrom is the packet arm of Unit::KnockbackFrom
+// (Unit.cpp:12522-12543) once the receiving player is resolved (direct
+// player, or charmer/driver with GetUnitBeingMoved() == unit): the
+// SMSG_MOVE_KNOCK_BACK packet carrying the UNIT guid, a zero counter,
+// GetSinCos(from) direction (Position.cpp:67-79 — random angle when the
+// unit sits on the knock point), speedXY and -speedZ, then the flying
+// re-enable leg reading the RECEIVING player's fly auras and carrying
+// the player's guid (SetCanFly(true, true)). unitX/unitY is the knocked
+// unit's position; the root/stun gate and non-melee interrupt belong to
+// Spell::EffectKnockBack, not KnockbackFrom, so callers run them.
+func (s *Server) sendPlayerKnockBackFrom(player *session, unitGUID uint64, unitX, unitY, fromX, fromY float64, speedXY, speedZ float32) {
+	if s == nil || player == nil || player.player == nil {
+		return
+	}
+	dx := unitX - fromX
+	dy := unitY - fromY
+	var vcos, vsin float64
+	if math.Abs(dx) < 0.001 && math.Abs(dy) < 0.001 {
+		angle := rand.Float64() * 2 * math.Pi
+		vcos, vsin = math.Cos(angle), math.Sin(angle)
+	} else {
+		dist := math.Hypot(dx, dy)
+		vcos, vsin = dx/dist, dy/dist
+	}
+	packet := protocol.NewBuffer(32)
+	packet.WritePackedGUID(unitGUID)
+	packet.WriteU32(0)
+	packet.WriteF32(float32(vcos))
+	packet.WriteF32(float32(vsin))
+	packet.WriteF32(speedXY)
+	packet.WriteF32(-speedZ)
+	_ = player.write(uint16(protocol.OpcodeSMSG_MOVE_KNOCK_BACK), packet.Bytes(), true)
+	if player.hasAuraType(spellAuraFly) || player.hasAuraType(spellAuraModIncreaseMountedFlightSpeed) {
+		fly := protocol.NewBuffer(packedGUIDSize(player.playerGUID) + 4)
+		fly.WritePackedGUID(player.playerGUID)
+		fly.WriteU32(0)
+		_ = player.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
+		player.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
+	}
+}
+
 // sendJumpToKnockBack mirrors the player arm of Unit::JumpTo
 // (Unit.cpp:12950-12972): the SMSG_MOVE_KNOCK_BACK packet carrying the
 // target's own orientation plus the forward/backward angle (forward is
@@ -6855,7 +6896,8 @@ func (s *Server) sendJumpToKnockBackDest(targetSess *session, guid uint64, absol
 // MotionMaster::MoveJumpTo (MotionMaster.cpp:763-777): the flight is
 // dist = 2 * (speedZ / gravity) * speedXY along the target's own
 // orientation plus the forward/backward angle (GetNearPoint2D with a
-// null searcher adds no reach); the dest Z runs through
+// null searcher still adds the owner's own combat reach,
+// Object.cpp:3245-3265); the dest Z runs through
 // UpdateAllowedPositionZ (MotionMaster.cpp:770) before the launch —
 // launched as a parabolic spline (EVENT_JUMP 1004) like the charge
 // arm's creatureEffectJump. MoveJumpTo returns early for players;
@@ -6870,8 +6912,9 @@ func (s *Server) jumpToCreatureTarget(tm *creatureMotion, forward bool, speedXY,
 	}
 	s.motionMu.Lock()
 	ox, oy, oz, orientation := tm.X, tm.Y, tm.Z, tm.Orientation
+	reach := tm.combatReachOrDefault()
 	s.motionMu.Unlock()
-	dist := 2 * (float64(speedZ) / jumpToGravity) * float64(speedXY)
+	dist := 2*(float64(speedZ)/jumpToGravity)*float64(speedXY) + float64(reach)
 	destX := ox + float32(dist*math.Cos(float64(orientation+angle)))
 	destY := oy + float32(dist*math.Sin(float64(orientation+angle)))
 	destZ, _ := s.updateAllowedPositionZForMotion(tm, destX, destY, oz)
@@ -6891,8 +6934,11 @@ func (s *Server) jumpToCreatureTargetDest(tm *creatureMotion, absoluteAngle floa
 	}
 	s.motionMu.Lock()
 	ox, oy, oz := tm.X, tm.Y, tm.Z
+	reach := tm.combatReachOrDefault()
 	s.motionMu.Unlock()
-	dist := 2 * (float64(speedZ) / jumpToGravity) * float64(speedXY)
+	// GetNearPoint2D(nullptr, ...) adds the owner's combat reach
+	// (Object.cpp:3245-3265), as in jumpToCreatureTarget.
+	dist := 2*(float64(speedZ)/jumpToGravity)*float64(speedXY) + float64(reach)
 	destX := ox + float32(dist*math.Cos(absoluteAngle))
 	destY := oy + float32(dist*math.Sin(absoluteAngle))
 	destZ, _ := s.updateAllowedPositionZForMotion(tm, destX, destY, oz)
@@ -7072,8 +7118,10 @@ func (s *Server) knockbackFirstCollisionDest(tm *creatureMotion, tx, ty, tz, des
 // at the call site). The landing point is the spline endpoint: dist =
 // 2 * (speedZ / gravity) * speedXY along the away-from-source direction
 // (GetRelativeAngle + PI through MovePositionToFirstCollision nets the
-// source-to-target direction; the <0.001 coincidence arm takes a random
-// angle, the GetSinCos twin). The landing point takes the
+// source-to-target direction; the <0.001 coincidence arm reads
+// GetRelativeAngle(src)+PI with atan2(0,0)=0, i.e. straight backward
+// from the owner's orientation — the random-angle GetSinCos arm is the
+// player packet path only). The landing point takes the
 // MovePositionToFirstCollision raycast clamp
 // (knockbackFirstCollisionDest): the straight-line endpoint shortens to
 // the first navmesh hit, its z ground-clamped by the path normalizer; on
@@ -7105,12 +7153,13 @@ func (s *Server) knockBackCreatureTarget(tm *creatureMotion, fromX, fromY float6
 	}
 	s.motionMu.Lock()
 	tx, ty, tz := creatureSplinePosition(tm, time.Now())
+	orientation := tm.Orientation
 	s.motionMu.Unlock()
 	ddx := float64(tx) - fromX
 	ddy := float64(ty) - fromY
 	var vcos, vsin float64
 	if math.Abs(ddx) < 0.001 && math.Abs(ddy) < 0.001 {
-		angle := rand.Float64() * 2 * math.Pi
+		angle := float64(orientation) + math.Pi
 		vcos, vsin = math.Cos(angle), math.Sin(angle)
 	} else {
 		dist := math.Hypot(ddx, ddy)
@@ -7160,35 +7209,10 @@ func (s *Server) sendDrivenVehicleKnockBack(mapID, instanceID uint32, vehicleGUI
 	if tm.ScriptRooted || tm.ScriptStunned || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(tm)) {
 		return false
 	}
-	ddx := float64(tm.X) - fromX
-	ddy := float64(tm.Y) - fromY
-	var vcos, vsin float64
-	if math.Abs(ddx) < 0.001 && math.Abs(ddy) < 0.001 {
-		angle := rand.Float64() * 2 * math.Pi
-		vcos, vsin = math.Cos(angle), math.Sin(angle)
-	} else {
-		dist := math.Hypot(ddx, ddy)
-		vcos, vsin = ddx/dist, ddy/dist
+	for _, arm := range s.interruptCreatureNonMeleeCasts(tm) {
+		s.sendCreatureInterruptPackets(tm, arm)
 	}
-	packet := protocol.NewBuffer(32)
-	packet.WritePackedGUID(vehicleGUID)
-	packet.WriteU32(0)
-	packet.WriteF32(float32(vcos))
-	packet.WriteF32(float32(vsin))
-	packet.WriteF32(speedXY)
-	packet.WriteF32(-speedZ)
-	_ = driver.write(uint16(protocol.OpcodeSMSG_MOVE_KNOCK_BACK), packet.Bytes(), true)
-	if driver.hasAuraType(spellAuraFly) || driver.hasAuraType(spellAuraModIncreaseMountedFlightSpeed) {
-		fly := protocol.NewBuffer(packedGUIDSize(driver.playerGUID) + 4)
-		fly.WritePackedGUID(driver.playerGUID)
-		fly.WriteU32(0)
-		_ = driver.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
-		// Unit::KnockbackFrom's flying re-enable (Unit.cpp:12540-12542):
-		// the direct twins carry the strip-102 broadcast of the
-		// re-asserted CAN_FLY state to the visible set; the charmer arms
-		// never did, so nearby players kept the pre-knockback state.
-		driver.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
-	}
+	s.sendPlayerKnockBackFrom(driver, vehicleGUID, float64(tm.X), float64(tm.Y), fromX, fromY, speedXY, speedZ)
 	return true
 }
 
@@ -7236,35 +7260,7 @@ func (s *Server) sendPossessedCreatureKnockBack(mapID, instanceID uint32, target
 	for _, arm := range s.interruptCreatureNonMeleeCasts(tm) {
 		s.sendCreatureInterruptPackets(tm, arm)
 	}
-	ddx := float64(tx) - fromX
-	ddy := float64(ty) - fromY
-	var vcos, vsin float64
-	if math.Abs(ddx) < 0.001 && math.Abs(ddy) < 0.001 {
-		angle := rand.Float64() * 2 * math.Pi
-		vcos, vsin = math.Cos(angle), math.Sin(angle)
-	} else {
-		dist := math.Hypot(ddx, ddy)
-		vcos, vsin = ddx/dist, ddy/dist
-	}
-	packet := protocol.NewBuffer(32)
-	packet.WritePackedGUID(targetGUID)
-	packet.WriteU32(0)
-	packet.WriteF32(float32(vcos))
-	packet.WriteF32(float32(vsin))
-	packet.WriteF32(speedXY)
-	packet.WriteF32(-speedZ)
-	_ = charmer.write(uint16(protocol.OpcodeSMSG_MOVE_KNOCK_BACK), packet.Bytes(), true)
-	if charmer.hasAuraType(spellAuraFly) || charmer.hasAuraType(spellAuraModIncreaseMountedFlightSpeed) {
-		fly := protocol.NewBuffer(packedGUIDSize(charmer.playerGUID) + 4)
-		fly.WritePackedGUID(charmer.playerGUID)
-		fly.WriteU32(0)
-		_ = charmer.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
-		// Unit::KnockbackFrom's flying re-enable (Unit.cpp:12540-12542):
-		// the direct twins carry the strip-102 broadcast of the
-		// re-asserted CAN_FLY state to the visible set; the charmer arms
-		// never did, so nearby players kept the pre-knockback state.
-		charmer.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
-	}
+	s.sendPlayerKnockBackFrom(charmer, targetGUID, float64(tx), float64(ty), fromX, fromY, speedXY, speedZ)
 	return true
 }
 
@@ -8036,8 +8032,12 @@ func (s *Server) creatureEffectPowerTake(ctx context.Context, m *creatureMotion,
 				taken = creatureSpellDamageBonusTakenEx(s, taken, spell, schoolMask, creatureAuraKeyForMotion(tm), m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, schoolMask), 1.0, 0)
 			}
 			take = int64(taken)
-			if powerType == 0 && vs != nil {
-				take -= int64(drainManaResilienceReduction(vs, uint32(take)))
+			if powerType == 0 && take > 0 {
+				if vs != nil {
+					take -= int64(drainManaResilienceReduction(vs, uint32(take)))
+				} else if tm != nil {
+					take -= int64(s.spellCritDamageReductionForCreatureMotion(tm, uint32(take)))
+				}
 			}
 		} else {
 			take = int64(base)
@@ -8047,8 +8047,12 @@ func (s *Server) creatureEffectPowerTake(ctx context.Context, m *creatureMotion,
 					take = cap
 				}
 			}
-			if powerType == 0 && vs != nil {
-				take -= int64(drainManaResilienceReduction(vs, uint32(take)))
+			if powerType == 0 && take > 0 {
+				if vs != nil {
+					take -= int64(drainManaResilienceReduction(vs, uint32(take)))
+				} else if tm != nil {
+					take -= int64(s.spellCritDamageReductionForCreatureMotion(tm, uint32(take)))
+				}
 			}
 		}
 		if take < 0 {

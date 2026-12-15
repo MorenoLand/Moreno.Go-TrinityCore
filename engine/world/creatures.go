@@ -193,7 +193,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 	// SpellAuraEffects.cpp:1581-1632): the query only sees the spawn's
 	// static c.phaseMask row, so spawn GUIDs whose override intersects the
 	// observer's phase mask are OR'd into the phase predicate.
-	phaseClause, phaseOverrideArgs := creaturePhasePredicate("? OR (c.phaseMask & ?) <> 0", s.creaturePhaseOverrideGUIDs(state.Map, phaseMask))
+	phaseClause, phaseOverrideArgs := creaturePhasePredicate("? OR (c.phaseMask & ?) <> 0", s.creaturePhaseOverrideGUIDs(state.Map, phaseMask), s.creaturePhaseOverrideExcludedGUIDs(state.Map, phaseMask))
 	// Event creatures spawn only while their event runs; game_event_npcflag
 	// flags OR into the template npcflag during events (guards gaining
 	// seasonal gossip/questgiver flags).

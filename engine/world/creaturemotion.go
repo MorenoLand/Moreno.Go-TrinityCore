@@ -9026,7 +9026,9 @@ func (s *Server) launchCreatureParabolicSpline(motion *creatureMotion, destX, de
 		return false
 	}
 	s.motionMu.Lock()
-	if motion.Health == 0 || speedXY < 0.01 {
+	// MoveJump/MoveKnockbackFrom gate only on speedXY (MotionMaster.cpp:741,
+	// :790) — no dead-owner gate; corpses jump/knock in C++.
+	if speedXY < 0.01 {
 		s.motionMu.Unlock()
 		return false
 	}
@@ -10740,7 +10742,7 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 		// SpellAuraEffects.cpp:1581-1632): the query only sees the spawn's
 		// static c.phaseMask row, so spawn GUIDs whose override reaches the
 		// normal phase (bit 0 — the motion sweep's gate) are OR'd in.
-		motionPhaseClause, motionPhaseArgs := creaturePhasePredicate("? OR c.phaseMask = 0 OR (c.phaseMask & 1) <> 0", s.creaturePhaseOverrideGUIDs(p.Map, 1))
+		motionPhaseClause, motionPhaseArgs := creaturePhasePredicate("? OR c.phaseMask = 0 OR (c.phaseMask & 1) <> 0", s.creaturePhaseOverrideGUIDs(p.Map, 1), s.creaturePhaseOverrideExcludedGUIDs(p.Map, 1))
 		query := queryHead + motionPhaseClause + queryTail
 		queryArgs := []any{p.Map, float64(p.X) - distance, float64(p.X) + distance, float64(p.Y) - distance, float64(p.Y) + distance, p.IsGM}
 		queryArgs = append(queryArgs, motionPhaseArgs...)

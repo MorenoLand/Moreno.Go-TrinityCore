@@ -213,7 +213,7 @@ func (s *session) sendTaxiNodeStatusMultiple(ctx context.Context) bool {
 	// SpellAuraEffects.cpp:1581-1632): the query only sees the spawn's
 	// static c.phaseMask row, so spawn GUIDs whose override intersects the
 	// player's phase mask are OR'd into the phase predicate.
-	taxiPhaseClause, taxiPhaseArgs := creaturePhasePredicate("? OR (c.phaseMask & ?) <> 0", s.server.creaturePhaseOverrideGUIDs(s.player.Map, phaseMask))
+	taxiPhaseClause, taxiPhaseArgs := creaturePhasePredicate("? OR (c.phaseMask & ?) <> 0", s.server.creaturePhaseOverrideGUIDs(s.player.Map, phaseMask), s.server.creaturePhaseOverrideExcludedGUIDs(s.player.Map, phaseMask))
 	query := `SELECT c.guid, c.id, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), (t.npcflag | ` + npcFlagExpr + `)
 		FROM creature AS c JOIN creature_template AS t ON t.entry = c.id
 		LEFT JOIN game_event_creature AS gec ON gec.guid = c.guid

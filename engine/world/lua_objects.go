@@ -4679,13 +4679,30 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		_, areaID := srv.zoneAndAreaID(state.Map, state.X, state.Y, state.Z, 0)
 		return []any{areaID}, nil
 	}
-	// GetPhaseMask is WorldObject::GetPhaseMask (WorldObjectMethods.h):
-	// the gameobject state's stored phase mask (DB phaseMask for static
-	// spawns, spawn phase for runtime spawns). There is no GO SetPhaseMask
-	// twin: Go carries no live phase-change path for gameobjects (static
-	// phase is spawn-time DB data, runtime phase is stamped at spawn), so
-	// a set would have no live object to write; it stays out.
+	// GetPhaseMask/SetPhaseMask are WorldObject::GetPhaseMask/SetPhaseMask
+	// (WorldObjectMethods.h:55-61): the gameobject state's stored phase
+	// mask; the set materializes a static GO first (setGameObjectPhaseMask)
+	// and runs the forced UpdateObjectVisibility fan-out when update
+	// (default true). Same-mask sets early-return (Object.cpp:3482).
 	methods["GetPhaseMask"] = luaNoArgs(func() any { return state.PhaseMask })
+	methods["SetPhaseMask"] = func(ctx context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("SetPhaseMask requires a phase mask")
+		}
+		mask, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if mask == state.PhaseMask {
+			return nil, nil
+		}
+		srv.setGameObjectPhaseMask(state.Map, state.InstanceID, state.GUID, mask)
+		state.PhaseMask = mask
+		if luaOptionalBoolArg(args, 1, true) {
+			srv.updateUnitVisibility(ctx, state.Map, state.InstanceID, state.GUID, state.X, state.Y, true)
+		}
+		return nil, nil
+	}
 	// GetMap is WorldObject::GetMap: the DBC-backed Map object for the
 	// gameobject's map/instance (NewMapObject + mapLive, the same
 	// builder behind the creature surface and the instance hooks' map

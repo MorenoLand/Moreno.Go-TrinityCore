@@ -5842,17 +5842,13 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{areaID}, nil
 	}
 	// GetPhaseMask/SetPhaseMask are WorldObject::GetPhaseMask/SetPhaseMask
-	// (WorldObjectMethods.h, WotLK branch): the motion's stored phase mask.
-	// SetPhaseMask takes the mask and an optional update flag (default true
-	// in C++); Go broadcasts are phase-filtered at send time, so the stored
-	// mask governs all future broadcasts, but no immediate create/destroy
-	// fan-out runs for the update leg (C++ UpdateObjectVisibility) — Go
-	// keeps no persistent per-player visibility set to refresh.
+	// (WorldObjectMethods.h:55-61): GetPhaseMask reads the effective mask
+	// (261 override included, as C++'s stored mask does); SetPhaseMask
+	// takes the mask and an optional update flag (default true) and runs
+	// the Creature::SetPhaseMask twin (propagation, strip, passengers,
+	// forced visibility tail when update).
 	methods["GetPhaseMask"] = func(_ context.Context, _ []any) ([]any, error) {
-		s.motionMu.Lock()
-		phase := motion.PhaseMask
-		s.motionMu.Unlock()
-		return []any{phase}, nil
+		return []any{s.creatureEffectivePhaseMask(motion)}, nil
 	}
 	methods["SetPhaseMask"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
@@ -5862,9 +5858,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		// Creature::SetPhaseMask (Creature.cpp:656-668): the write
-		// propagates to seated passengers.
-		s.setCreaturePhaseMask(motion, mask)
+		s.setCreaturePhaseMask(motion, mask, luaOptionalBoolArg(args, 1, true))
 		return nil, nil
 	}
 	// GetMap is WorldObject::GetMap (WorldObjectMethods.h): the DBC-backed
@@ -8055,7 +8049,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// MoveJumpTo is MotionMaster::MoveJumpTo (MotionMaster.cpp:763-777):
 	// the hop is dist = 2 * (speedZ / gravity) * speedXY along the
 	// owner's orientation plus the angle (GetNearPoint2D with a null
-	// searcher adds no reach); the dest Z runs through
+	// searcher still adds the owner's combat reach,
+	// Object.cpp:3245-3265); the dest Z runs through
 	// UpdateAllowedPositionZ (MotionMaster.cpp:770) before the launch —
 	// launched as a parabolic spline with the MoveJump default id
 	// (EVENT_JUMP 1004), the jumpToCreatureTarget twin (boss_ai.go).
@@ -8077,8 +8072,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		s.motionMu.Lock()
 		ox, oy, oz, orientation := motion.X, motion.Y, motion.Z, motion.Orientation
+		reach := motion.combatReachOrDefault()
 		s.motionMu.Unlock()
-		dist := 2 * (float64(speedZ) / jumpToGravity) * float64(speedXY)
+		dist := 2*(float64(speedZ)/jumpToGravity)*float64(speedXY) + float64(reach)
 		destX := ox + float32(dist*math.Cos(float64(orientation+angle)))
 		destY := oy + float32(dist*math.Sin(float64(orientation+angle)))
 		destZ, _ := s.updateAllowedPositionZForMotion(motion, destX, destY, oz)
