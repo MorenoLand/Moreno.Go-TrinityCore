@@ -2157,7 +2157,7 @@ func (s *Server) broadcastCreatureCreateToVisibleSet(opcode uint16, payload []by
 		if target.player.Map != mapID || target.player.InstanceID != instanceID {
 			continue
 		}
-		targets = append(targets, recipient{sess: target, state: *target.player, gmSee: target.gmVisibilityDetect != 0, guid: target.player.GUID, farsight: target.player.FarsightGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
+		targets = append(targets, recipient{sess: target, state: *target.player, gmSee: target.gmVisibilityDetect >= secGameMaster, guid: target.player.GUID, farsight: target.player.FarsightGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
 	}
 	s.sessionsMu.RUnlock()
 	targetPhase := uint32(1)
@@ -2186,8 +2186,18 @@ func (s *Server) broadcastCreatureCreateToVisibleSet(opcode uint16, payload []by
 		if spawn != nil && targetPhase&r.sess.currentPlayerPhaseMask() == 0 {
 			continue
 		}
-		if spawn != nil && r.state.Health > 0 && r.state.PlayerFlags&playerFlagGhost != 0 && !r.gmSee && !s.creatureVisibleToGhostSeer(r.state, spawn) && !s.creatureIsSeerAlwaysVisibleTarget(r.sess, r.farsight, creatureGUID) {
+		// IsAlwaysVisibleFor (Unit.cpp:8615-8638) ahead of the ghost
+		// and detect legs (Object.cpp:1581), beside the CanAlwaysSee
+		// farsight/moved-unit exemption.
+		alwaysVisible := spawn != nil && s.creatureSpawnAlwaysVisibleFor(r.sess, spawn)
+		if spawn != nil && !alwaysVisible && r.state.Health > 0 && r.state.PlayerFlags&playerFlagGhost != 0 && !r.gmSee && !s.creatureVisibleToGhostSeer(r.state, spawn) && !s.creatureIsSeerAlwaysVisibleTarget(r.sess, r.farsight, creatureGUID) {
 			continue
+		}
+		if spawn != nil && !alwaysVisible && creatureGUID != 0 {
+			if motion := s.findCreatureMotion(mapID, instanceID, creatureGUID); motion != nil &&
+				!s.playerSeerCanDetectCreature(r.sess, motion) {
+				continue
+			}
 		}
 		_ = r.sess.write(opcode, payload, true)
 		r.sess.sendCreatureAurasForTarget(mapID, instanceID, creatureGUID)

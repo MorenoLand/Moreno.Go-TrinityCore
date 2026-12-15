@@ -35,8 +35,9 @@
 --   conflagration blast 30977 + fire ball 30967 cross-casts,
 --   step-14 quest 9645 completion pass over GetMap():GetPlayers(),
 --   step-15 arca:Kill() (KillSelf twin). Stay-outs, both inside step
---   12 only: setActive(true) (no bridge) + SetSpeedRate(MOVE_FLIGHT,
---   2.0) (MOVE_RUN-only bridge); the flee MovePoint + SetFarVisible +
+--   12 only: setActive(true) (no bridge); the SetSpeedRate(MOVE_FLIGHT,
+--   2.0) leg ports (handler bridge supports MOVE_FLIGHT); the flee
+--   MovePoint + SetFarVisible +
 --   InterruptNonMeleeSpells arms of that step are ported.
 -- * Berthold (SPELL_TELEPORT 39567) and npc_arcane_protector /
 --   npc_mana_feeder / bosses_opera content are untouched by this
@@ -190,11 +191,11 @@ nextStep = function(creature, guid, step)
         return 5000
     elseif step == 12 then
         if arca then
+            arca:SetSpeedRate(6, 2.0) -- MOVE_FLIGHT
             arca:MoveTo(0, ARC_FLEE_X, ARC_FLEE_Y, ARC_FLEE_Z)
             arca:SetFarVisible(true)
             arca:InterruptNonMeleeSpells(true)
-            -- setActive(true) + SetSpeedRate(MOVE_FLIGHT, 2.0) stay
-            -- out: no setActive bridge; SetSpeedRate is MOVE_RUN-only.
+            -- setActive(true) stays out: no setActive bridge.
         end
         return 10000
     elseif step == 13 then

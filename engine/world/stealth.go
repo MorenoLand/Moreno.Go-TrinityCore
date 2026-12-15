@@ -916,18 +916,10 @@ func (s *Server) creatureHasStalkedAuraFrom(tm *creatureMotion, seerGUID uint64)
 	if s == nil || tm == nil || seerGUID == 0 {
 		return false
 	}
-	key := creatureAuraKeyForMotion(tm)
-	if key.GUID == 0 {
-		return false
-	}
-	s.auraMu.Lock()
-	defer s.auraMu.Unlock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura != nil && !aura.Stopped && aura.AuraType == spellAuraModStalked && aura.CasterGUID == seerGUID {
-			return true
-		}
-	}
-	return false
+	// HasAuraTypeWithCaster iterates live effects (Unit.cpp:4672-4677),
+	// so a multi-effect spell whose stored AuraType is not 68 still
+	// counts; the DBC+EffectMask twin is creatureHasAuraTypeWithCaster.
+	return s.creatureHasAuraTypeWithCaster(creatureAuraKeyForMotion(tm), spellAuraModStalked, seerGUID)
 }
 
 // wildCreatureCanDetectInvisibilityOfCreature is the creature-target twin
@@ -1235,13 +1227,35 @@ func (target *session) playerGroupAlwaysDetectable(seer *session) bool {
 	if srv == nil {
 		return false
 	}
-	return srv.sessionsInSameGroupWith(seer, target)
+	return srv.isGroupVisibleFor(seer, target)
+}
+
+// isGroupVisibleFor mirrors Player::IsGroupVisibleFor
+// (Player.cpp:2525-2534): the CONFIG_GROUP_VISIBILITY switch
+// (Visibility.GroupMode, World.cpp:1029 default 1). Mode 1 is
+// IsInSameRaidWith (self, or same group any subgroup), mode 2 same
+// team, mode 3 never (not even self), any other value
+// IsInSameGroupWith (self, or same group same subgroup).
+func (s *Server) isGroupVisibleFor(a, b *session) bool {
+	if s == nil || a == nil || b == nil || a.player == nil || b.player == nil {
+		return false
+	}
+	switch s.Config.VisibilityGroupMode {
+	case 1:
+		return a.playerGUID == b.playerGUID || (a.groupID != 0 && a.groupID == b.groupID)
+	case 2:
+		return raceTeam(a.player.Race) == raceTeam(b.player.Race)
+	case 3:
+		return false
+	default:
+		return s.sessionsInSameGroupWith(a, b)
+	}
 }
 
 // sessionsInSameGroupWith mirrors Player::IsInSameGroupWith
-// (Player.cpp:2537-2541) under the default group-visibility config: the
-// same session, or two sessions in one group in the same subgroup. A
-// missing group row reads as not group-visible.
+// (Player.cpp:2537-2541): the same session, or two sessions in one
+// group in the same subgroup. A missing group row reads as not
+// group-visible.
 func (s *Server) sessionsInSameGroupWith(a, b *session) bool {
 	if s == nil || a == nil || b == nil || a.player == nil || b.player == nil {
 		return false
@@ -1350,19 +1364,23 @@ func (s *Server) spellGateCreatureNeverSeesCreature(m, tm *creatureMotion) bool 
 // creatureOwnerGroupVisibleFor runs the second IsAlwaysVisibleFor leg
 // (Unit.cpp:8624-8628): a unit whose owner is a player is always
 // visible to a player the owner is group-visible for. GetOwner is the
-// owner, not the charmer, so the motion's OwnerGUID is the read, and
-// the group read is the default-config IsInSameGroupWith twin
-// (sessionsInSameGroupWith). An offline owner resolves to no session
+// owner, not the charmer, so the read is motionOwnerGUID (the
+// summoned-by slot, charm-proof), and the group read is the
+// IsGroupVisibleFor twin. An offline owner resolves to no session
 // and the leg stays out.
 func (s *Server) creatureOwnerGroupVisibleFor(seer *session, tm *creatureMotion) bool {
-	if s == nil || seer == nil || seer.player == nil || tm == nil || tm.OwnerGUID == 0 {
+	if s == nil || seer == nil || seer.player == nil || tm == nil {
 		return false
 	}
-	os := s.findSessionByGUID(tm.OwnerGUID)
+	ownerGUID := motionOwnerGUID(tm)
+	if ownerGUID == 0 {
+		return false
+	}
+	os := s.findSessionByGUID(ownerGUID)
 	if os == nil || os.player == nil {
 		return false
 	}
-	return s.sessionsInSameGroupWith(seer, os)
+	return s.isGroupVisibleFor(seer, os)
 }
 
 // playerSeerSpellGateVisibleToPlayer runs the spell gate's visibility
@@ -1393,7 +1411,7 @@ func (s *session) playerSeerSpellGateVisibleToPlayer(ts *session) bool {
 	}
 	seerGhost := s.player.PlayerFlags&playerFlagGhost != 0
 	targetGhost := ts.player.PlayerFlags&playerFlagGhost != 0
-	sameTeamAndGroup := raceTeam(s.player.Race) == raceTeam(ts.player.Race) && s.server.sessionsInSameGroupWith(s, ts)
+	sameTeamAndGroup := raceTeam(s.player.Race) == raceTeam(ts.player.Race) && s.server.isGroupVisibleFor(s, ts)
 	if decided, visible := ghostLegVerdict(playerGhostBits(seerGhost), playerGhostBits(targetGhost), true, true, sameTeamAndGroup); decided {
 		return visible
 	}

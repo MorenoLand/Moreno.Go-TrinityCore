@@ -2529,22 +2529,21 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{mod}, nil
 	}
 	// GetAttackTime(attackType) is Unit::GetAttackTime (Unit.cpp:8609-8613)
-	// for handler creatures: the pristine UNIT_FIELD_BASEATTACKTIME the
-	// motion stores (creatures swing base-only, so OFF_ATTACK and
-	// RANGED_ATTACK read 0, matching the empty C++ fields), in ms.
+	// for handler creatures: the pristine attack times the motion
+	// stores — BASE and OFF both BaseAttackTime, RANGED
+	// RangeAttackTime (Creature.cpp:587-589), in ms.
 	methods["GetAttackTime"] = func(_ context.Context, args []any) ([]any, error) {
 		attackType, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
+		s.motionMu.Lock()
+		defer s.motionMu.Unlock()
 		switch attackType {
-		case 0:
-			s.motionMu.Lock()
-			attackTime := motion.AttackTime
-			s.motionMu.Unlock()
-			return []any{attackTime}, nil
-		case 1, 2:
-			return []any{uint32(0)}, nil
+		case 0, 1:
+			return []any{motion.AttackTime}, nil
+		case 2:
+			return []any{motion.RangedAttackTime}, nil
 		default:
 			return nil, fmt.Errorf("GetAttackTime: invalid attack type %d", attackType)
 		}
@@ -4374,6 +4373,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			value = motion.MaxPowers[powerType]
 		}
 		motion.Powers[powerType] = value
+		if powerType == 0 {
+			motion.Mana = value
+		} else if powerType == 4 {
+			motion.Happiness = value
+		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): value})
@@ -4485,40 +4489,44 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return []any{maxPower}, nil
 	}
-	// ModifyPower is Unit::ModifyPower (Unit.cpp:8577-8607): the signed delta
-	// is added to the current power, floored at 0, then SetPower clamps to
-	// the type's max. Returns the signed gain actually applied (negative
-	// on a drain), NOT the new power: the floor arm returns -curPower,
-	// the cap arm maxPower-curPower, the normal arm the delta.
+	// ModifyPower is Unit::ModifyPower (Unit.cpp:8577-8607) in Eluna's
+	// argument order (UnitMethods.h:1662-1670): (delta, type = -1 for
+	// the current power), types 0-6. The clamp is modifyPowerValue's
+	// exact branch structure; the signed gain actually applied is
+	// returned (Eluna discards it — a handler-side extra scripts may
+	// read). The Mana/Happiness mirrors sync like every other motion
+	// power funnel, or pet save/progression would revert the write.
 	methods["ModifyPower"] = func(_ context.Context, args []any) ([]any, error) {
-		powerType, err := luaUint32Arg(args, 0)
-		if err != nil {
-			return nil, err
-		}
-		if powerType > 4 {
-			return nil, fmt.Errorf("ModifyPower requires a power type 0-4, got %d", powerType)
-		}
-		delta, err := luaInt64Arg(args, 1)
+		delta, err := luaInt64Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
 		s.motionMu.Lock()
-		curPower := int64(motion.Powers[powerType])
-		next := curPower + delta
-		var gain int64
-		if next < 0 {
-			next = 0
-			gain = -curPower
-		} else if next > int64(motion.MaxPowers[powerType]) {
-			next = int64(motion.MaxPowers[powerType])
-			gain = next - curPower
-		} else {
-			gain = delta
+		powerType := motion.PowerType
+		s.motionMu.Unlock()
+		if len(args) >= 2 && args[1] != nil {
+			value, err := luaInt64Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if value < -1 || value >= 7 {
+				return nil, fmt.Errorf("power type %d is invalid", value)
+			}
+			if value >= 0 {
+				powerType = uint32(value)
+			}
 		}
-		motion.Powers[powerType] = uint32(next)
+		s.motionMu.Lock()
+		next, gain := modifyPowerValue(motion.Powers[powerType], motion.MaxPowers[powerType], delta)
+		motion.Powers[powerType] = next
+		if powerType == 0 {
+			motion.Mana = next
+		} else if powerType == 4 {
+			motion.Happiness = next
+		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		s.motionMu.Unlock()
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): uint32(next)})
+		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldPower1 + int(powerType): next})
 		return []any{gain}, nil
 	}
 	// EnergizeBySpell is Unit::EnergizeBySpell (Unit.cpp:6584-6596)
@@ -8296,6 +8304,16 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 		return nil, nil
 	}
+	// IsVisible is Unit::IsVisible (Unit.cpp:8651-8654): false exactly
+	// when the serverside GM-visibility value exceeds SEC_PLAYER, i.e.
+	// the ScriptHidden store SetVisible writes. (Eluna leaves it
+	// commented out; the bridge exists so C++ IsVisible() gates port
+	// without own-state shadow flags.)
+	methods["IsVisible"] = luaNoArgs(func() any {
+		s.motionMu.Lock()
+		defer s.motionMu.Unlock()
+		return !motion.ScriptHidden
+	})
 	// SetFarVisible is WorldObject::SetFarVisible (Object.cpp:1049-1055):
 	// sets the m_isFarVisible flag (no-op for players in C++; this surface
 	// only ever receives creatures). The flag feeds the GetVisibilityRange

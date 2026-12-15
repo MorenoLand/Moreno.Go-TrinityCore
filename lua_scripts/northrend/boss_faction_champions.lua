@@ -426,7 +426,7 @@ end
 local function powerCheck(creature, guid)
     if creature:GetPowerType() == 0 then
         local maxMana = creature:GetMaxPower(0)
-        creature:ModifyPower(0, math.floor(maxMana / 3))
+        creature:ModifyPower(math.floor(maxMana / 3), 0)
     end
     if RANGED_HEALER[creature:GetEntry()] then
         threatCheck(creature)

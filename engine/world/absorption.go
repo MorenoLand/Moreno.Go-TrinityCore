@@ -964,8 +964,11 @@ func (s *session) applyAbsorptionShields(damage uint32, schoolMask uint8) (absor
 				if manaReduction > 0 && manaTaken < uint32(manaReduction) {
 					absorbPossible = uint32(float64(absorbCandidate) * (float64(manaTaken) / float64(manaReduction)))
 				}
+				// ModifyPower(-manaReduction) runs unconditionally
+				// (Unit.cpp:1951): mana is spent even when the scaled
+				// absorb truncates to 0.
+				s.player.Powers[0] -= manaTaken
 				if absorbPossible > 0 {
-					s.player.Powers[0] -= manaTaken
 					aura.Amount -= absorbPossible
 					remainingDamage -= absorbPossible
 					absorbed += absorbPossible

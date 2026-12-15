@@ -148,7 +148,8 @@ RegisterAuraEvent(SPELL_HUNTER_COBRA_STRIKES, 6, cobraStrikesProc)
 -- NOT PORTED: HandleProc (spell_hunter.cpp:179-192) — OBS_MOD_POWER
 --   is not a proc-trigger aura type (procs.go:1025), so the player
 --   proc loop never fires ev6 for 34074; the mana math also needs
---   ranged attack time (no GetAttackTime bridge) and the glyph
+--   ranged attack time (player GetAttackTime bridge exists) and
+--   the glyph
 --   56851 effect amount. In TC the proc works only via a spell_proc
 --   DB row (OBS_MOD_POWER is not a TC trigger aura either,
 --   SpellMgr.cpp:1686-1729), and Go has no spell_proc table — the leg

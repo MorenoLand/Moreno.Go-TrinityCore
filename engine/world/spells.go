@@ -11154,20 +11154,20 @@ func (s *session) applySchoolDMGFamilyArms(effCtx context.Context, spell wotlk.S
 	if eff.Effect == 2 && s.player != nil &&
 		spell.SpellFamilyName == spellFamilyDruid && spell.SpellFamilyFlags[0]&0x800000 != 0 &&
 		spell.SpellVisual[0] == 6587 && effectIndex < len(spell.Effects) {
-		// Unit::ModifyPower clamps at 0 (Unit.cpp:8577):
-		// a partial bar is drained, never negative.
-		extraEnergy := uint32(30)
-		if s.player.Powers[powerEnergy] < extraEnergy {
-			extraEnergy = s.player.Powers[powerEnergy]
-		}
-		s.player.Powers[powerEnergy] -= extraEnergy
-		powerPacket := protocol.NewBuffer(13)
-		powerPacket.WritePackedGUID(s.playerGUID)
-		powerPacket.WriteU8(uint8(powerEnergy))
-		powerPacket.WriteU32(s.player.Powers[powerEnergy])
-		_ = s.write(uint16(protocol.OpcodeSMSG_POWER_UPDATE), powerPacket.Bytes(), true)
-		if s.server != nil {
-			s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_POWER_UPDATE), powerPacket.Bytes())
+		// Unit::ModifyPower(-30) exact (Unit.cpp:8577): over-max energy
+		// snaps to max; extraEnergy is the applied drain (-gain).
+		nextEnergy, gain := modifyPowerValue(s.player.Powers[powerEnergy], s.player.MaxPowers[powerEnergy], -30)
+		extraEnergy := uint32(-gain)
+		if nextEnergy != s.player.Powers[powerEnergy] {
+			s.player.Powers[powerEnergy] = nextEnergy
+			powerPacket := protocol.NewBuffer(13)
+			powerPacket.WritePackedGUID(s.playerGUID)
+			powerPacket.WriteU8(uint8(powerEnergy))
+			powerPacket.WriteU32(s.player.Powers[powerEnergy])
+			_ = s.write(uint16(protocol.OpcodeSMSG_POWER_UPDATE), powerPacket.Bytes(), true)
+			if s.server != nil {
+				s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_POWER_UPDATE), powerPacket.Bytes())
+			}
 		}
 		ap := s.totalAttackPowerValue(false)
 		multiple := ap/410 + spell.Effects[effectIndex].ChainAmplitude
@@ -15235,11 +15235,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 			// (hit-rolls, cooldowns, DB I/O), so concurrent combat can drain
 			// the pool below cost — a raw uint32 subtract would wrap to
 			// ~4.29B and persist to characters.
-			if s.player.Powers[pType] >= cost {
-				s.player.Powers[pType] -= cost
-			} else {
-				s.player.Powers[pType] = 0
-			}
+			s.player.Powers[pType], _ = modifyPowerValue(s.player.Powers[pType], s.player.MaxPowers[pType], -int64(cost))
 			// Spell::TakePower (Spell.cpp:4870-4872): set the five second
 			// timer when mana is spent. C++ gates on powerType == POWER_MANA
 			// (0) && m_powerCost > 0; the timer starts at cast completion
@@ -34838,7 +34834,9 @@ func (s *session) spellPowerBurnGatesPass(targetGUID uint64, powerType int32) bo
 		return false
 	}
 	if target := s.spellPowerTarget(targetGUID); target != nil && target.player != nil {
-		return target.player.Health != 0 && playerPowerType(target.player) == uint8(powerType)
+		// EffectPowerDrain/Burn require IsAlive (SpellEffects.cpp:1274,
+		// 1359): a ghost (Health 1, CORPSE state) is not alive.
+		return target.player.Health != 0 && !target.isDeadOrGhost() && playerPowerType(target.player) == uint8(powerType)
 	}
 	s.server.motionMu.Lock()
 	defer s.server.motionMu.Unlock()
@@ -34859,7 +34857,7 @@ func (s *session) applySpellPowerBurn(ctx context.Context, targetGUID uint64, po
 		// populated max powers stay a no-op via the maximum != 0 gate.
 		return s.applySpellPowerBurnToCreature(targetGUID, powerType, amount, spellID, manaBurnCap)
 	}
-	if target.player == nil || target.player.Health == 0 || playerPowerType(target.player) != uint8(powerType) {
+	if target.player == nil || target.player.Health == 0 || target.isDeadOrGhost() || playerPowerType(target.player) != uint8(powerType) {
 		return 0
 	}
 	maximum := target.player.MaxPowers[uint32(powerType)]
@@ -35001,6 +34999,31 @@ func (s *session) spellPowerTarget(targetGUID uint64) *session {
 	return s.server.findSessionByGUID(targetGUID)
 }
 
+// modifyPowerValue is Unit::ModifyPower's clamp arithmetic
+// (Unit.cpp:8577-8607) as a pure function: a delta landing at or
+// below zero floors to 0, a delta landing strictly inside (0, max)
+// applies verbatim, anything else snaps to max — including the
+// over-max drain (cur > max, small negative delta still snaps down
+// to max, gain magnitude exceeding the request) and the zero-max
+// pool (any nonzero delta zeroes it). Returns the new value and the
+// signed applied gain C++ returns.
+func modifyPowerValue(cur, maximum uint32, delta int64) (uint32, int64) {
+	if delta == 0 {
+		return cur, 0
+	}
+	val := int64(cur) + delta
+	if val <= 0 {
+		return 0, -int64(cur)
+	}
+	if val < int64(maximum) {
+		return uint32(val), delta
+	}
+	if cur != maximum {
+		return maximum, int64(maximum) - int64(cur)
+	}
+	return cur, 0
+}
+
 func (s *session) adjustSpellPower(ctx context.Context, targetGUID uint64, powerType int32, delta int64) {
 	if s == nil || s.player == nil || powerType < 0 || powerType >= 7 || delta == 0 {
 		return
@@ -35011,20 +35034,8 @@ func (s *session) adjustSpellPower(ctx context.Context, targetGUID uint64, power
 		if motion != nil && motion.Health > 0 {
 			index := uint32(powerType)
 			maximum, old := motion.MaxPowers[index], motion.Powers[index]
-			if maximum != 0 {
-				var next uint32
-				if delta < 0 {
-					drain := uint64(-(delta + 1)) + 1
-					if drain >= uint64(old) {
-						next = 0
-					} else {
-						next = old - uint32(drain)
-					}
-				} else if delta >= int64(maximum-old) {
-					next = maximum
-				} else {
-					next = old + uint32(delta)
-				}
+			{
+				next, _ := modifyPowerValue(old, maximum, delta)
 				if next != old {
 					motion.Powers[index] = next
 					if index == 0 {
@@ -35047,24 +35058,8 @@ func (s *session) adjustSpellPower(ctx context.Context, targetGUID uint64, power
 	}
 	index := uint32(powerType)
 	maximum := target.player.MaxPowers[index]
-	if maximum == 0 {
-		return
-	}
 	old := target.player.Powers[index]
-	var newPower uint32
-	if delta < 0 {
-		drain := uint64(-delta)
-		if drain >= uint64(old) {
-			newPower = 0
-		} else {
-			newPower = old - uint32(drain)
-		}
-	} else {
-		newPower = old + uint32(delta)
-		if newPower < old || newPower > maximum {
-			newPower = maximum
-		}
-	}
+	newPower, _ := modifyPowerValue(old, maximum, delta)
 	if newPower == old {
 		return
 	}
@@ -41392,6 +41387,27 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	}
 	if mounted {
 		s.sendRuntimeMovementUpdates(spellAuraMounted)
+	}
+	// AuraEffect speed handlers (SpellAuraEffects.cpp:3012-3096) run
+	// UpdateSpeed on apply for every speed effect, and SetSpeedRate
+	// sends SMSG_FORCE_*_SPEED_CHANGE to the player mover
+	// (Unit.cpp:8847-8872). This funnel (creature/totem/area/dynobj
+	// applies on a player) sent nothing, so a boss snare or Earthbind
+	// pulse changed the live fold but never reached the client —
+	// removal already sent (removeAura), making apply/remove
+	// asymmetric. Mirror the player-cast path: one send per distinct
+	// live speed aura type in the applied effect mask.
+	if s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			sent := map[uint32]bool{}
+			for i, eff := range sp.Effects {
+				if effectMask&(1<<uint(i)) == 0 || !movementSpeedAura(eff.Aura) || sent[eff.Aura] {
+					continue
+				}
+				sent[eff.Aura] = true
+				s.sendRuntimeMovementUpdates(eff.Aura)
+			}
+		}
 	}
 	// AuraEffect::HandleAuraModTotalThreat (SpellAuraEffects.cpp:2746): a
 	// 103-effect self aura recomputes the caster's (own) temp threat modifier.
@@ -51625,7 +51641,12 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 					next = maximum
 				}
 				motion.Powers[cEnergizePT] = next
-				cEnergizeGained = next - old
+				// ModifyPower's signed gain: an over-max pool snaps down
+				// to max (negative gain); the uint32 threat boundary
+				// clamps at 0 instead of wrapping.
+				if next > old {
+					cEnergizeGained = next - old
+				}
 				if cEnergizePower == 0 {
 					motion.Mana = next
 				} else if cEnergizePower == 4 {
@@ -52215,11 +52236,13 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			if motion := s.server.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID); motion != nil && int(obsPowerType) < len(motion.Powers) {
 				old := motion.Powers[obsPowerType]
 				next := old + obsAmount
-				if next > motion.MaxPowers[obsPowerType] {
+				if next < old || next > motion.MaxPowers[obsPowerType] {
 					next = motion.MaxPowers[obsPowerType]
 				}
 				motion.Powers[obsPowerType] = next
-				gained = next - old
+				if next > old {
+					gained = next - old
+				}
 				if obsPowerType == 0 {
 					motion.Mana = motion.Powers[0]
 				}
@@ -52819,7 +52842,9 @@ func (s *session) applyCreaturePeriodicManaLeechGain(ctx context.Context, caster
 		if powerType == 0 {
 			caster.Mana = newPower
 		}
-		gained = newPower - old
+		if newPower > old {
+			gained = newPower - old
+		}
 	}
 	s.server.motionMu.Unlock()
 	if gained == 0 {
@@ -63908,7 +63933,7 @@ func (s *session) handleEffectHealthLeech(ctx context.Context, spell wotlk.Spell
 		// above runs regardless. IsAlive is false for ghosts (CORPSE
 		// state), so the Health>0 check alone passes a ghost caster.
 		if s.player != nil && s.player.Health > 0 && !s.isDeadOrGhost() {
-			s.executeSpellHeal(ctx, s.playerGUID, spellID, effectValueMultiplied(dealt, eff.Amplitude), effIndex, 0, 1.0, 0)
+			s.executeSpellHeal(ctx, s.playerGUID, spellID, effectValueMultiplied(dealt, calcValueMultiplier(spell, effIndex, s)), effIndex, 0, 1.0, 0)
 		}
 	}
 }

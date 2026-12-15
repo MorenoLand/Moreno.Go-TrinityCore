@@ -1892,6 +1892,9 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 			if s.creatureSightInvisibilityBlocked(pet, p.Sess) {
 				continue
 			}
+			if dist := float32(distance3D(p.X, p.Y, p.Z, pet.X, pet.Y, pet.Z)); !s.creatureSightCanDetectStealthOfPlayer(pet, p.Sess, dist) {
+				continue
+			}
 			if playerSightVictimBlocked(pet, p.Sess.player.UnitFlags, p.Sess.player.UnitFlags&unitFlagPlayerControlled != 0) {
 				continue
 			}
@@ -1915,6 +1918,10 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 			continue
 		}
 		if creatureSightVictimBlocked(pet, m) {
+			continue
+		}
+		if creatureCharmerOrOwnerGUID(m) != pet.GUID &&
+			(creatureSightGhostBlocked(pet, m) || !s.creatureSightCanDetectCreature(pet, m)) {
 			continue
 		}
 		consider(guid, m.Level, s.creatureAuraTypeSum(creatureAuraKeyForMotion(m), spellAuraModDetectedRange), m.X, m.Y, m.Z)

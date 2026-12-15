@@ -649,6 +649,11 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["IsAcceptingWhispers"] = luaNoArgs(func() any { return state.ExtraFlags&playerExtraAcceptWhispers != 0 })
 	methods["IsGMChat"] = luaNoArgs(func() any { return state.ExtraFlags&playerExtraGMChat != 0 })
 	methods["IsGMVisible"] = luaNoArgs(func() any { return state.ExtraFlags&playerExtraGMInvisible == 0 })
+	// IsVisible is Unit::IsVisible (Unit.cpp:8651-8654) on the player
+	// store: SetGMVisible(false) writes the account security (> 0 for
+	// any GM), SetGMVisible(true) SEC_PLAYER — the GMInvisible extra
+	// flag is the same state.
+	methods["IsVisible"] = luaNoArgs(func() any { return state.ExtraFlags&playerExtraGMInvisible == 0 })
 	methods["IsTaxiCheater"] = luaNoArgs(func() any { return state.ExtraFlags&playerExtraTaxiCheat != 0 })
 	// extraBool mirrors Eluna CHECKVAL<bool>(L, 2, true): an omitted
 	// argument means true, a non-boolean argument is an error.
@@ -871,11 +876,12 @@ func (s *session) luaPlayer() *scripting.Object {
 			return nil, err
 		}
 		if on {
+			// Player::SetGMVisible(true) leaves the detect side untouched
+			// (Player.cpp:2504-2510); only SetGameMaster writes it.
 			state.ExtraFlags &^= playerExtraGMInvisible
 			if s.hasAura(gmVisualAura) {
 				s.removeAura(gmVisualAura)
 			}
-			s.gmVisibilityDetect = 0
 		} else {
 			state.ExtraFlags |= playerExtraGMInvisible
 			state.ExtraFlags &^= playerExtraAcceptWhispers
@@ -4814,7 +4820,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// (delta, type = -1), the same current-power default as
 	// SetPower, clamped to 0..max like the handler twin. C++ pushes
 	// no return value, so this returns none (the handler twin's
-	// returned new value is a handler-side extra).
+	// returned signed gain is a handler-side extra).
 	methods["ModifyPower"] = func(_ context.Context, args []any) ([]any, error) {
 		delta, err := luaInt64Arg(args, 0)
 		if err != nil {
@@ -7869,14 +7875,11 @@ func (s *session) luaPlayer() *scripting.Object {
 		otherSub, ok := group.memberSubGroup(otherGUID)
 		return []any{ok && sub == otherSub}, nil
 	}
-	// IsGroupVisibleFor is Player::IsGroupVisibleFor (Player.cpp:2525-2535):
-	// a CONFIG_GROUP_VISIBILITY switch whose default (0) leg is
-	// IsInSameGroupWith above, so the Go twin repeats that leg verbatim
-	// (same player, same group, same subgroup). Go has no group-visibility
-	// config surface, so modes 1 (same raid — the bound IsInSameRaidWith),
-	// 2 (same team) and 3 (never visible) stay unmodeled; a missing or
-	// non-object argument errors like Eluna's CHECKOBJ, and a GUID with
-	// no live session reads false.
+	// IsGroupVisibleFor is Player::IsGroupVisibleFor (Player.cpp:2525-2534):
+	// the CONFIG_GROUP_VISIBILITY switch (Visibility.GroupMode, default 1
+	// same-raid) via the stealth.go twin; a missing or non-object
+	// argument errors like Eluna's CHECKOBJ, and a GUID with no live
+	// session reads false.
 	methods["IsGroupVisibleFor"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("player is required")
@@ -7893,19 +7896,10 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{true}, nil
 		}
 		other := s.server.findSessionByGUID(otherGUID)
-		if other == nil || s.groupID == 0 || s.groupID != other.groupID {
+		if other == nil {
 			return []any{false}, nil
 		}
-		group := s.server.findGroupByID(s.groupID)
-		if group == nil {
-			return []any{false}, nil
-		}
-		sub, ok := group.memberSubGroup(s.playerGUID)
-		if !ok {
-			return []any{false}, nil
-		}
-		otherSub, ok := group.memberSubGroup(otherGUID)
-		return []any{ok && sub == otherSub}, nil
+		return []any{s.server.isGroupVisibleFor(s, other)}, nil
 	}
 	// IsVisibleForPlayer is Player::IsVisibleGloballyFor
 	// (PlayerMethods.h:582-588, Player.cpp:22599): note the direction —

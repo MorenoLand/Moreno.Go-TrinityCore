@@ -133,15 +133,15 @@ local function onAstralFlare(creature, guid)
         creature:Talk(SAY_SUMMON)
     end
     -- C++ EVENT_SUMMON_ASTRAL_FLARE (boss_curator.cpp:111-126): the
-    -- summon visual is cast first, then ModifyPower(POWER_MANA,
-    -- -floor(GetMaxPower/10)); the Evocate arm fires when
-    -- GetPower*100/GetMaxPower < 10 (integer form). The whole block is
-    -- skipped when floor(maxPower/10) == 0 (C++ int32-mana gate).
+    -- summon visual is cast unconditionally, then the drain/evocate
+    -- block is gated on floor(GetMaxPower/10) ~= 0 (C++ int32-mana
+    -- gate); the Evocate arm fires when GetPower*100/GetMaxPower < 10
+    -- (integer form).
+    creature:CastSpell(creature, SPELL_SUMMON_ASTRAL_FLARE[math.random(#SPELL_SUMMON_ASTRAL_FLARE)], true)
     local maxMana = creature:GetMaxPower()
     local drain = math.floor(maxMana / 10)
     if drain ~= 0 then
-        creature:CastSpell(creature, SPELL_SUMMON_ASTRAL_FLARE[math.random(#SPELL_SUMMON_ASTRAL_FLARE)], true)
-        creature:ModifyPower(0, -drain)
+        creature:ModifyPower(-drain, 0)
         local newMana = creature:GetPower(0)
         if math.floor(newMana * 100 / maxMana) < 10 then
             creature:Talk(SAY_EVOCATE)

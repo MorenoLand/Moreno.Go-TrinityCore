@@ -129,7 +129,7 @@ func (s *Server) snapshotPlayerPositions() []playerPos {
 			// Phase-anywhere rides on GM_ON; serverside-hidden visibility
 			// rides on the GM visibility detect (see creatures.go) — a GM
 			// after `.gm visible on` keeps phase-anywhere but loses hidden.
-			seesHidden := sess.gmVisibilityDetect != 0
+			seesHidden := sess.gmVisibilityDetect >= secGameMaster
 			isDead := (sess.player.Health == 0 && sess.player.MaxHealth > 0) || sess.player.PlayerFlags&playerFlagGhost != 0
 			players = append(players, playerPos{
 				Map:             sess.player.Map,

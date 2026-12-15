@@ -1286,23 +1286,15 @@ RegisterCreatureEvent(ENTRY_GUARDIAN, 38, kelthuzadGuardianDoAction)
 -- PreventDefaultAction. Drains maxMana/10 (integer division; the
 -- arm is skipped when that is 0); BP0 is the actually-drained mana
 -- x10 — C++ Unit::ModifyPower returns the signed applied gain
--- (Unit.cpp:8577-8605), so -gain*10 is drain*10. The Go creature
--- bridge returns the NEW power instead (lua_creature_events.go:
--- 2743-2771, whose comment claims C++ parity — it does not) and
--- the player bridge returns nil (lua_player.go:3287), so the drain
--- is measured with GetPower(0) before/after; the player and
--- creature ModifyPower arg orders also differ ((delta, type) vs
--- (type, delta)), hence the GetTypeId() == 4 branch (vashj
--- precedent). Returns true, the PreventDefaultAction twin.
+-- (Unit.cpp:8577-8605), so -gain*10 is drain*10. All Go bridges use
+-- Eluna's (delta, type) order; the player bridge returns nil, so
+-- the drain is measured with GetPower(0) before/after uniformly.
+-- Returns true, the PreventDefaultAction twin.
 local function detonateManaTick(event, aura, target)
     local drain = math.floor(target:GetMaxPower(0) / 10)
     if drain > 0 then
         local before = target:GetPower(0)
-        if target:GetTypeId() == 4 then
-            target:ModifyPower(-drain, 0)
-        else
-            target:ModifyPower(0, -drain)
-        end
+        target:ModifyPower(-drain, 0)
         local drained = before - target:GetPower(0)
         target:CastCustomSpell(target, SPELL_MANA_DETONATION_DAMAGE, true, drained * 10)
     end

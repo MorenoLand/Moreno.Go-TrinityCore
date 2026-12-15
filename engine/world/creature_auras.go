@@ -2088,7 +2088,7 @@ func (s *Server) creatureAttackTimeFactor(key creatureAuraKey) float64 {
 			}
 			amount := aura.Amounts[index]
 			switch effect.Aura {
-			case spellAuraModAttackSpeed, spellAuraModMeleeRangedHaste, spellAuraModSpeedSlowAll:
+			case spellAuraModAttackSpeed, spellAuraModMeleeRangedHaste:
 				stack = append(stack, amount)
 			case spellAuraModMeleeHaste:
 				cands138 = append(cands138, statCandidate{
@@ -2099,7 +2099,7 @@ func (s *Server) creatureAttackTimeFactor(key creatureAuraKey) float64 {
 					firstRank:   s.spellFirstRank(aura.SpellID),
 					auraType:    effect.Aura,
 				})
-			case spellAuraMeleeSlow:
+			case spellAuraMeleeSlow, spellAuraModSpeedSlowAll:
 				cands193 = append(cands193, statCandidate{
 					order:       order,
 					spellID:     aura.SpellID,
@@ -2124,6 +2124,12 @@ func (s *Server) creatureAttackTimeFactor(key creatureAuraKey) float64 {
 	for _, c := range cands193 {
 		rivalMax := int32(0)
 		for _, r := range cands193 {
+			// HandleModCombatSpeedPct (SpellAuraEffects.cpp:3956): only
+			// 193 effects rival-gate; a 252 candidate is gated by
+			// stronger same-group 193s, never the reverse.
+			if r.auraType != spellAuraMeleeSlow {
+				continue
+			}
 			if r.spellID == c.spellID && r.effectIndex == c.effectIndex && r.order == c.order {
 				continue
 			}

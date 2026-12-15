@@ -851,7 +851,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 		return
 	}
 	updates := protocol.NewUpdateData()
-	seesHidden := observer.gmVisibilityDetect != 0
+	seesHidden := observer.gmVisibilityDetect >= secGameMaster
 	// Seer distance leg (CanSeeOrDetect GetViewpoint leg,
 	// Object.cpp:1618, as on the creature-create helper): a bound
 	// observer receives a transport passenger when the viewpoint sits

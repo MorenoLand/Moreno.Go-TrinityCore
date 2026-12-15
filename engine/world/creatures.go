@@ -175,13 +175,12 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 	}
 	isGM := state.ExtraFlags&playerExtraGMOn != 0 || state.PlayerFlags&playerFlagGM != 0
 	// seesHidden is the SERVERSIDE_VISIBILITY_GM detect arm of
-	// WorldObject::CanSeeOrDetect (Object.cpp:1622-1630), distinct from the
-	// GM_ON phase-anywhere arm above: Player::SetGMVisible(true) resets the
-	// detect to SEC_PLAYER while GM_ON stays set, so a GM who just ran
-	// `.gm visible on` stops seeing serverside-hidden creatures (spirit
-	// healers/guides, GHOST_VISIBILITY creatures) even though the phase
-	// bypass still applies (Player.cpp:2504-2523).
-	seesHidden := observer != nil && observer.gmVisibilityDetect != 0
+	// WorldObject::CanSeeOrDetect (Object.cpp:1622-1630): a script-hidden
+	// creature carries SEC_GAMEMASTER, so the seer detect must reach it
+	// (a moderator's SEC_MODERATOR detect does not). SetGMVisible(true)
+	// does not clear detect (Player.cpp:2504-2510); SetGameMaster(false)
+	// resets it to SEC_PLAYER.
+	seesHidden := observer != nil && observer.gmVisibilityDetect >= secGameMaster
 	isGhost := state.Health > 0 && state.PlayerFlags&playerFlagGhost != 0
 	// Runtime 261-phase overrides (AuraEffect::HandlePhase creature arm,
 	// SpellAuraEffects.cpp:1581-1632): the query only sees the spawn's
@@ -303,11 +302,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 				count--
 				continue
 			}
-			if !seesHidden && s.creatureScriptHidden(state.Map, state.InstanceID, spawns[index].GUID, spawns[index].Entry) {
-				count--
-				continue
-			}
-			if isGhost && !seesHidden && !s.creatureVisibleToGhostSeer(state, &spawns[index]) {
+			if !s.creatureSpawnGridVisible(state, &spawns[index], observer, seesHidden, isGhost) {
 				count--
 				continue
 			}
@@ -372,11 +367,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 			count--
 			continue
 		}
-		if !seesHidden && s.creatureScriptHidden(state.Map, state.InstanceID, spawns[index].GUID, spawns[index].Entry) {
-			count--
-			continue
-		}
-		if isGhost && !seesHidden && !s.creatureVisibleToGhostSeer(state, &spawns[index]) {
+		if !s.creatureSpawnGridVisible(state, &spawns[index], observer, seesHidden, isGhost) {
 			count--
 			continue
 		}
@@ -384,6 +375,53 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 	}
 	packet, err := updates.BuildPacket(0)
 	return packet, count, err
+}
+
+// creatureSpawnAlwaysVisibleFor is Unit::IsAlwaysVisibleFor
+// (Unit.cpp:8615-8638) over a spawn row's live owner/charmer overlay:
+// the charmer-or-owner seer, or a player seer the player owner is
+// group-visible for. It runs ahead of the distance/GM/ghost/detect
+// legs in CanSeeOrDetect (Object.cpp:1581), so the grid filters below
+// exempt it from the script-hidden, ghost and detect arms (phase
+// already ran in the query).
+func (s *Server) creatureSpawnAlwaysVisibleFor(observer *session, spawn *creatureSpawn) bool {
+	if observer == nil || spawn == nil {
+		return false
+	}
+	charmerOrOwner := spawn.CharmerGUID
+	if charmerOrOwner == 0 {
+		charmerOrOwner = spawn.OwnerGUID
+	}
+	if charmerOrOwner != 0 && charmerOrOwner == observer.playerGUID {
+		return true
+	}
+	if spawn.OwnerGUID != 0 {
+		if os := s.findSessionByGUID(spawn.OwnerGUID); os != nil && os.player != nil {
+			return s.isGroupVisibleFor(observer, os)
+		}
+	}
+	return false
+}
+
+// creatureSpawnGridVisible runs the per-row CanSeeOrDetect tail for
+// the nearby-creature rebuild: script-hidden (GM value), ghost leg,
+// and CanDetect (stalked/invisibility/stealth) — with the
+// IsAlwaysVisibleFor exemption ahead of all three.
+func (s *Server) creatureSpawnGridVisible(state playerState, spawn *creatureSpawn, observer *session, seesHidden, isGhost bool) bool {
+	alwaysVisible := s.creatureSpawnAlwaysVisibleFor(observer, spawn)
+	if !alwaysVisible && !seesHidden && s.creatureScriptHidden(state.Map, state.InstanceID, spawn.GUID, spawn.Entry) {
+		return false
+	}
+	if !alwaysVisible && isGhost && !seesHidden && !s.creatureVisibleToGhostSeer(state, spawn) {
+		return false
+	}
+	if !alwaysVisible && observer != nil {
+		if motion := s.findCreatureMotion(state.Map, state.InstanceID, creatureWorldGUID(spawn.GUID, spawn.Entry)); motion != nil &&
+			!s.playerSeerCanDetectCreature(observer, motion) {
+			return false
+		}
+	}
+	return true
 }
 
 // creatureVisibleToGhostSeer judges one nearby-creature row for a ghost
@@ -778,8 +816,11 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		!observer.canSeeSpellClickOnCreature(ctx, spawn.Entry, spawn.Faction, rawGUID) {
 		values[unitFieldNPCFlags] &^= unitNPCFlagSpellclick
 	}
-	values[unitFieldAttackTime] = maxUint32(spawn.AttackTime, 2000)
-	values[unitFieldAttackTimeOffhand] = maxUint32(spawn.AttackTime, 2000)
+	// Creature::UpdateEntry (Creature.cpp:587-589): BASE and OFF both
+	// take BaseAttackTime verbatim (no floor), RANGED RangeAttackTime.
+	values[unitFieldAttackTime] = spawn.AttackTime
+	values[unitFieldAttackTimeOffhand] = spawn.AttackTime
+	values[unitFieldRangedAttackTime] = spawn.RangedAttack
 	boundingRadius := spawn.BoundingRadius
 	if boundingRadius <= 0 {
 		boundingRadius = 0.306349

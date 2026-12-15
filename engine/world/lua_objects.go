@@ -2040,6 +2040,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			amt = motion.MaxPowers[power]
 		}
 		motion.Powers[power] = amt
+		if power == 0 {
+			motion.Mana = amt
+		} else if power == 4 {
+			motion.Happiness = amt
+		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		s.server.motionMu.Unlock()
 		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
@@ -2099,6 +2104,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			next = int64(motion.MaxPowers[power])
 		}
 		motion.Powers[power] = uint32(next)
+		if power == 0 {
+			motion.Mana = uint32(next)
+		} else if power == 4 {
+			motion.Happiness = uint32(next)
+		}
 		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 		s.server.motionMu.Unlock()
 		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,

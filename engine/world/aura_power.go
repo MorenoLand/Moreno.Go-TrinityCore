@@ -267,10 +267,8 @@ func (s *session) auraManaRegenTerms() (spiritMult float32, mp5PerSec float32, i
 	return spiritMult, mp5PerSec, interruptPct
 }
 
-// Creature targets are out of scope here: the C++ handlers are unit-generic
-// (SpellAuraEffects.cpp:3613-3726) but Go tracks creature power deltas
-// nowhere; bridging the creature leg needs the creature stat-mod model
-// (standing gap, same queue as creature-caster EffectTransmitted). Rune
+// Creature targets are handled in creature_auras.go (the 132 shift
+// leg); this file is the player arm. Rune
 // regen (Player::UpdateRuneRegen, StatSystem.cpp:940) is bridged in
 // runes.go: updatePlayerRuneRegenValues fills the PLAYER_RUNE_REGEN fields
 // on every player update build and runeBaseCooldownMsForSlot folds the 110

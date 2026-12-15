@@ -4812,8 +4812,10 @@ func (s *Server) smartStopFollow(ctx context.Context, motion *creatureMotion, st
 		if tm := s.findCreatureMotion(mapID, instanceID, guid); tm != nil {
 			s.motionMu.Lock()
 			tm.ScriptHidden = true
+			x, y := tm.X, tm.Y
 			s.motionMu.Unlock()
 			s.broadcastCreatureDestroyToPlayers(mapID, instanceID, guid)
+			s.updateUnitVisibility(context.Background(), mapID, instanceID, guid, x, y, false)
 		}
 		time.AfterFunc(5*time.Second, func() {
 			s.despawnCreatureMotion(context.Background(), mapID, instanceID, guid)
@@ -5458,8 +5460,9 @@ func (s *Server) smartUpdatePath(ctx context.Context, motion *creatureMotion, st
 // smartUpdateDespawn is SmartAI::UpdateDespawn (SmartAI.cpp:987-1002):
 // state 1 (armed) never ticks — StartDespawn moves it to 2 — state 2
 // hides the creature after the despawn time, then 5s later state 3
-// despawns it. The hide leg uses motion.ScriptHidden (visible to GM
-// seers only); C++ SetVisible(false) hides from everyone.
+// despawns it. The hide leg is Unit::SetVisible(false)
+// (SmartAI.cpp:996): ScriptHidden (GM seers still see it), destroy
+// broadcast, UpdateObjectVisibility mark.
 func (s *Server) smartUpdateDespawn(ctx context.Context, motion *creatureMotion, st *smartScriptState, diff uint32) {
 	if st == nil || motion == nil || st.escortDespawnState <= 1 || st.escortDespawnState > 3 {
 		return
@@ -5468,7 +5471,11 @@ func (s *Server) smartUpdateDespawn(ctx context.Context, motion *creatureMotion,
 		if st.escortDespawnState == 2 {
 			s.motionMu.Lock()
 			motion.ScriptHidden = true
+			mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+			x, y := motion.X, motion.Y
 			s.motionMu.Unlock()
+			s.broadcastCreatureDestroyToPlayers(mapID, instanceID, guid)
+			s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 			st.escortDespawnTime = 5000
 			st.escortDespawnState++
 		} else {
@@ -8165,9 +8172,9 @@ func (s *Server) smartActionGOFlag(ctx context.Context, motion *creatureMotion, 
 
 // broadcastCreatureDestroyToPlayers pushes SMSG_DESTROY_OBJECT for a
 // creature to every non-GM-seer session in its map/instance — the hide
-// half of the Lua SetVisible twin (lua_creature_events.go:7031). GM
-// seers (gmVisibilityDetect != 0) keep seeing the unit, matching C++
-// server-side visibility SERVERSIDE_VISIBILITY_GM.
+// half of the Lua SetVisible twin. Seers whose detect reaches
+// SEC_GAMEMASTER keep seeing the unit, matching C++ server-side
+// visibility SERVERSIDE_VISIBILITY_GM (Object.cpp:1622-1630).
 func (s *Server) broadcastCreatureDestroyToPlayers(mapID, instanceID uint32, guid uint64) {
 	destroyBuf := protocol.NewBuffer(9)
 	destroyBuf.WriteU64(guid)
@@ -8178,7 +8185,7 @@ func (s *Server) broadcastCreatureDestroyToPlayers(mapID, instanceID uint32, gui
 	for target := range s.sessions {
 		if !target.authed || !target.worldReady.Load() || target.player == nil ||
 			target.player.Map != mapID || target.player.InstanceID != instanceID ||
-			target.gmVisibilityDetect != 0 {
+			target.gmVisibilityDetect >= secGameMaster {
 			continue
 		}
 		_ = target.write(opcode, payload, true)
@@ -8189,11 +8196,11 @@ func (s *Server) broadcastCreatureDestroyToPlayers(mapID, instanceID uint32, gui
 // smartActionSetVisibility is SMART_ACTION_SET_VISIBILITY
 // (SmartScript.cpp:1225-1231): Unit::SetVisible on every target unit
 // (Unit.cpp:8656-8663) — server-side visibility GM/PLAYER plus an
-// object-visibility update. The creature leg is the Lua SetVisible twin
-// (lua_creature_events.go:7031): ScriptHidden set under motionMu, and on
-// hide the destroy object is pushed to the non-GM-seer sessions in the
-// instance; on show the flag clears and the periodic nearby-creature
-// rebuild re-creates the unit. Player targets stay out: Go has no
+// object-visibility update. The creature leg is the Lua SetVisible
+// twin: ScriptHidden set under motionMu, on hide the destroy object
+// is pushed to the non-GM-seer sessions in the instance, and both
+// arms end with the UpdateObjectVisibility mark. Player targets stay
+// out: Go has no
 // player-side server-visibility twin (TDB 26091: the 1 live row
 // targets SELF).
 func (s *Server) smartActionSetVisibility(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
@@ -8209,10 +8216,12 @@ func (s *Server) smartActionSetVisibility(ctx context.Context, motion *creatureM
 		s.motionMu.Lock()
 		tm.ScriptHidden = !visible
 		mapID, instanceID, guid := tm.Map, tm.InstanceID, tm.GUID
+		x, y := tm.X, tm.Y
 		s.motionMu.Unlock()
 		if !visible {
 			s.broadcastCreatureDestroyToPlayers(mapID, instanceID, guid)
 		}
+		s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 	}
 }
 

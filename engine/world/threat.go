@@ -1687,7 +1687,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 	}
 	// Detect arms (CanDetect, checkAlert=false). A guard owner sees a
 	// creature victim whose charmer-or-owner resolves to a player session.
-	detectExempt := false
+	detectExempt := creatureCharmerOrOwnerGUID(vm) == motion.GUID
 	if guard {
 		if cg := creatureCharmerOrOwnerGUID(vm); cg != 0 {
 			if cs := s.findSessionByGUID(cg); cs != nil && cs.player != nil {

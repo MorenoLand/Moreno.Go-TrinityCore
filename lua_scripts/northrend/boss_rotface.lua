@@ -1090,6 +1090,9 @@ local function unstableOozeExplosionSuicide(event, aura, target)
     if target ~= nil and target:GetObjectType() == "Creature" then
         target:RemoveAllAuras()
         target:SetVisible(false)
+        -- npc_big_ooze::UpdateAI (boss_rotface.cpp:331) swings only
+        -- while IsVisible(); the ooze never unhides before despawn.
+        target:SetMeleeAttack(false)
         target:DespawnOrUnsummon(60000)
     end
     return true

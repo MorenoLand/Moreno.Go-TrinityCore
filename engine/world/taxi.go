@@ -206,7 +206,7 @@ func (s *session) sendTaxiNodeStatusMultiple(ctx context.Context) bool {
 	// Serverside-hidden visibility rides on the GM visibility detect, not
 	// GM_ON (see creatures.go): a GM after `.gm visible on` keeps
 	// phase-anywhere but hidden flight masters re-hide.
-	seesHidden := s.gmVisibilityDetect != 0
+	seesHidden := s.gmVisibilityDetect >= secGameMaster
 	isGhost := s.player.Health > 0 && s.player.PlayerFlags&playerFlagGhost != 0
 	phaseMask := s.currentPlayerPhaseMask()
 	// Runtime 261-phase overrides (AuraEffect::HandlePhase creature arm,

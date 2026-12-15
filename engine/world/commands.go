@@ -1200,12 +1200,12 @@ func (s *session) handleCmdGMVisible(ctx context.Context, args []string) bool {
 		if s.hasAura(gmVisualAura) {
 			s.removeAura(gmVisualAura)
 		}
-		// Player::SetGMVisible(true): clear the invisible flag and reset the
-		// GM visibility detect to SEC_PLAYER (Player.cpp:2506-2509) — GM_ON
-		// stays set, but serverside-hidden creatures re-hide from this
-		// session on the refresh below (Object.cpp:1622-1630).
+		// Player::SetGMVisible(true) (Player.cpp:2504-2510): clear the
+		// invisible flag and the serverside visibility value only — the
+		// detect side is untouched (only SetGameMaster writes it), so a
+		// GM who toggled visible off then on still sees serverside-hidden
+		// units (Object.cpp:1622-1630).
 		s.player.ExtraFlags &^= playerExtraGMInvisible
-		s.gmVisibilityDetect = 0
 		s.updateWorldReadyGM()
 		s.persistExtraFlags()
 		s.sendPlayerUpdate()

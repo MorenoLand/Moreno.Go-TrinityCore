@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"math"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -234,10 +233,10 @@ func (s *session) getHastedMeleeSpeed(baseSpeed time.Duration, offhand bool) tim
 		return baseSpeed
 	}
 	hasted := float64(baseSpeed) / divisor * factor
-	if hasted < float64(200*time.Millisecond) {
-		hasted = float64(200 * time.Millisecond)
+	if hasted < 0 {
+		hasted = 0
 	}
-	return time.Duration(math.Round(hasted))
+	return time.Duration(hasted)
 }
 
 // getHastedRangedSpeed modifies base ranged attack speed by ranged haste.
@@ -260,10 +259,10 @@ func (s *session) getHastedRangedSpeed(baseSpeed time.Duration) time.Duration {
 		return baseSpeed
 	}
 	hasted := float64(baseSpeed) / divisor * factor
-	if hasted < float64(200*time.Millisecond) {
-		hasted = float64(200 * time.Millisecond)
+	if hasted < 0 {
+		hasted = 0
 	}
-	return time.Duration(math.Round(hasted))
+	return time.Duration(hasted)
 }
 
 // swingTimerState remembers the swing interval the combat tick last saw

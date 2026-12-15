@@ -443,7 +443,7 @@ func (s *session) totemCreatureInCombatWithOwner(m *creatureMotion) bool {
 // they ride totemCanDetectCreature, which the SingleTarget legs
 // and the sentry ping both apply alongside this GM arm.
 func (s *session) totemCreatureHiddenFromOwner(m *creatureMotion) bool {
-	return m != nil && m.ScriptHidden && (s == nil || s.gmVisibilityDetect == 0)
+	return m != nil && m.ScriptHidden && (s == nil || s.gmVisibilityDetect < secGameMaster)
 }
 
 // totemCreaturePhaseOverlapsOwner is the CanNeverSee phase arm of
@@ -541,14 +541,19 @@ func (s *session) totemCanDetectCreature(m *creatureMotion) bool {
 	if s.player != nil && (s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0 {
 		return true
 	}
+	// IsAlwaysDetectableFor stalked arm (Unit.cpp:8645-8647): the totem's
+	// CanDetect seer routes to its owner (Object.cpp:1672-1674), so a
+	// creature stalked by the owner is always detectable, ahead of the
+	// stealth/invisibility arms. (No 151 TRACK_STEALTHED arm exists in
+	// C++ CanDetect.)
+	if s.server.creatureHasStalkedAuraFrom(m, s.playerGUID) {
+		return true
+	}
 	key := creatureAuraKeyForMotion(m)
 	stealthValue := s.server.creatureAuraTypeSum(key, 16) + s.server.creatureAuraTypeSum(key, 154)
 	if stealthValue > 0 {
 		if s.player == nil {
 			return false
-		}
-		if s.hasAuraType(151) {
-			return true
 		}
 		for misc := range s.server.totemCreatureAuraMiscSums(m, 16) {
 			if s.hasAuraTypeWithMiscValue(spellAuraDetectStealth, misc) {

@@ -1556,14 +1556,17 @@ func creatureSplinePosition(motion *creatureMotion, now time.Time) (x, y, z floa
 // MOD_MINIMUM_SPEED (305).
 // spellHasSpeedAura reports whether a spell carries any aura type the
 // creature speed folds read: the unmounted run/swim arms (31/33/58/129/
-// 171/305) and the mounted MOVE_RUN arms (78/32/130/172, Unit::UpdateSpeed
-// Unit.cpp:8683-8688) — a mount aura landing or leaving flips the fold
-// branch, so it must trigger the same recompute.
+// 171/305), the mounted MOVE_RUN arms (78/32/130/172, Unit::UpdateSpeed
+// Unit.cpp:8683-8688 — a mount aura landing or leaving flips the fold
+// branch), the 191 normalization cap (Unit.cpp:8763) and the flight
+// family 206-211 (Unit.cpp:8702-8730).
 func spellHasSpeedAura(spell wotlk.Spell) bool {
 	for _, effect := range spell.Effects {
 		switch effect.Aura {
 		case spellAuraIncreaseSpeed, spellAuraDecreaseSpeed, spellAuraIncreaseSwimSpeed, spellAuraModSpeedAlways, spellAuraModSpeedNotStack, spellAuraMinimumSpeed,
-			spellAuraMounted, spellAuraIncreaseMountedSpeed, spellAuraMountedSpeedAlways, spellAuraMountedSpeedNotStack:
+			spellAuraMounted, spellAuraIncreaseMountedSpeed, spellAuraMountedSpeedAlways, spellAuraMountedSpeedNotStack,
+			spellAuraUseNormalMovementSpeed, spellAuraIncreaseVehicleFlight, spellAuraMountedFlightSpeed,
+			spellAuraIncreaseFlightSpeed, spellAuraMountedFlightSpeedAlways, spellAuraVehicleSpeedAlways, spellAuraFlightSpeedNotStack:
 			return true
 		}
 	}
@@ -1659,6 +1662,53 @@ func (s *Server) creatureSpeedAlwaysMultiplierFor(key creatureAuraKey, auraType 
 		mult *= 1 + float32(w.amount)/100
 	}
 	return mult
+}
+
+// creatureTotalAuraModifierFor is Unit::GetTotalAuraModifier
+// (Unit.cpp:4831-4856) for one aura type on a creature: the sum over
+// same-effect-group winners (highest |amount| per group), not a raw
+// sum of every live effect.
+func (s *Server) creatureTotalAuraModifierFor(key creatureAuraKey, auraType uint32) int32 {
+	if s == nil || key.GUID == 0 || s.Data == nil {
+		return 0
+	}
+	s.auraMu.Lock()
+	auras := s.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	s.auraMu.Unlock()
+	sort.Slice(copies, func(i, j int) bool {
+		if copies[i] == nil || copies[j] == nil {
+			return copies[j] == nil
+		}
+		return copies[i].Slot < copies[j].Slot
+	})
+	var cands []statCandidate
+	for order, aura := range copies {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		spell, found, err := s.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		for index, effect := range spell.Effects {
+			if effect.Aura != auraType {
+				continue
+			}
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
+				continue
+			}
+			cands = append(cands, statCandidate{order: order, spellID: aura.SpellID, effectIndex: index, amount: aura.Amounts[index], firstRank: s.spellFirstRank(aura.SpellID)})
+		}
+	}
+	var total int32
+	for _, w := range statWinners(cands, s.petAuraStackGroups()) {
+		total += w.amount
+	}
+	return total
 }
 
 // creatureIsMounted mirrors the IsMounted() gate of Unit::UpdateSpeed's
@@ -1951,8 +2001,8 @@ func (s *Server) creatureFlightSpeedRateDepth(key creatureAuraKey, motion *creat
 	}
 	var mainMod int32
 	var stack float32 = 1.0
-	if motion != nil && motion.ControlledByPlayer {
-		// Unit::UpdateSpeed MOVE_FLIGHT (Unit.cpp:8711-8727): a
+	if motion != nil && creatureIsPlayerControlled(motion) {
+		// Unit::UpdateSpeed MOVE_FLIGHT (Unit.cpp:8704,8711-8727): a
 		// player-controlled creature uses the strongest
 		// MOD_INCREASE_VEHICLE_FLIGHT_SPEED (206) of itself and its
 		// charmer, with the MOD_VEHICLE_SPEED_ALWAYS (210) stack —
@@ -1974,12 +2024,11 @@ func (s *Server) creatureFlightSpeedRateDepth(key creatureAuraKey, motion *creat
 		}
 		stack = s.creatureSpeedAlwaysMultiplierFor(key, spellAuraMountedFlightSpeedAlways)
 	} else {
-		for _, a := range s.creatureAuraAmountsByType(key, spellAuraIncreaseFlightSpeed) {
-			mainMod += a
-		}
-		for _, a := range s.creatureAuraAmountsByType(key, spellAuraIncreaseVehicleFlight) {
-			mainMod += a
-		}
+		// GetTotalAuraModifier(208) + GetTotalAuraModifier(206)
+		// (Unit.cpp:8726): each type folds through the same-effect-group
+		// winner rule, not a raw sum.
+		mainMod = s.creatureTotalAuraModifierFor(key, spellAuraIncreaseFlightSpeed) +
+			s.creatureTotalAuraModifierFor(key, spellAuraIncreaseVehicleFlight)
 	}
 	nonStack := float32(1.0)
 	for _, a := range s.creatureAuraAmountsByType(key, spellAuraFlightSpeedNotStack) {
@@ -4355,7 +4404,12 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 	// scanners; the ghost leg itself judges the seer's own bits, not
 	// the controller's). No alert band: checkAlert is false on this
 	// path, as on the spell gate.
-	if !target.isPlayer && target.victim != nil && creatureSightGhostBlocked(caller, target.victim) {
+	// IsAlwaysVisibleFor charmer/owner leg (Unit.cpp:8619-8622) runs
+	// ahead of the ghost/detect legs (Object.cpp:1581): the caller's
+	// own charmed/owned creature victim skips both.
+	alwaysVisible := !target.isPlayer && target.victim != nil &&
+		creatureCharmerOrOwnerGUID(target.victim) == caller.GUID
+	if !alwaysVisible && !target.isPlayer && target.victim != nil && creatureSightGhostBlocked(caller, target.victim) {
 		return false
 	}
 	if target.isPlayer && s.creatureSightInvisibilityBlocked(caller, target.sess) {
@@ -4364,7 +4418,7 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 	if target.isPlayer && !s.creatureSightCanDetectStealthOfPlayer(caller, target.sess, dist3D) {
 		return false
 	}
-	if !target.isPlayer && target.victim != nil && !s.creatureSightCanDetectCreature(caller, target.victim) {
+	if !alwaysVisible && !target.isPlayer && target.victim != nil && !s.creatureSightCanDetectCreature(caller, target.victim) {
 		return false
 	}
 	return s.hasLineOfSight(caller.Map, caller.X, caller.Y, caller.Z, target.x, target.y, target.z)
@@ -10201,11 +10255,18 @@ func (s *Server) stepCreatureMoveInLOSProximity(ctx context.Context, motion *cre
 		if victim == nil || victim.GUID == motion.GUID || victim.Health == 0 || victim.Evading {
 			continue
 		}
-		if s.spellGateCreatureNeverSeesCreature(motion, victim) || creatureSightGhostBlocked(motion, victim) {
+		if s.spellGateCreatureNeverSeesCreature(motion, victim) {
 			continue
 		}
-		if !s.creatureSightCanDetectCreature(motion, victim) {
-			continue
+		// IsAlwaysVisibleFor charmer/owner leg (Unit.cpp:8619-8622)
+		// ahead of ghost/detect (Object.cpp:1581).
+		if creatureCharmerOrOwnerGUID(victim) != motion.GUID {
+			if creatureSightGhostBlocked(motion, victim) {
+				continue
+			}
+			if !s.creatureSightCanDetectCreature(motion, victim) {
+				continue
+			}
 		}
 		dist := float32(distance3D(victim.X, victim.Y, victim.Z, motion.X, motion.Y, motion.Z))
 		if dist > creatureMoveInLOSSightRange {
@@ -16185,19 +16246,24 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// healer/guide, 0x400 flag) is invisible to a normal scanner,
 			// and an alive victim to a ghost-only scanner; the seer's own
 			// bits judge, not the controller's.
-			if creatureSightGhostBlocked(motion, victim) {
-				continue
-			}
-			// WorldObject::CanDetect (Object.cpp:1664-1686) via
-			// creatureSightCanDetectCreature (a controlled scanner judges
-			// through its controller): stalked, then
-			// invisibility, then stealth, all from the victim's live
-			// creature auras. A stealthed or invisible creature victim
-			// the scanner cannot detect never sight-aggros. No alert
-			// band here: the worker's TriggerAlert arm is player-only
-			// (GridNotifiers.cpp:139).
-			if !s.creatureSightCanDetectCreature(motion, victim) {
-				continue
+			// IsAlwaysVisibleFor charmer/owner leg (Unit.cpp:8619-8622)
+			// ahead of ghost/detect (Object.cpp:1581): the scanner's own
+			// charmed/owned victim skips both legs.
+			if creatureCharmerOrOwnerGUID(victim) != motion.GUID {
+				if creatureSightGhostBlocked(motion, victim) {
+					continue
+				}
+				// WorldObject::CanDetect (Object.cpp:1664-1686) via
+				// creatureSightCanDetectCreature (a controlled scanner
+				// judges through its controller): stalked, then
+				// invisibility, then stealth, all from the victim's live
+				// creature auras. A stealthed or invisible creature
+				// victim the scanner cannot detect never sight-aggros.
+				// No alert band here: the worker's TriggerAlert arm is
+				// player-only (GridNotifiers.cpp:139).
+				if !s.creatureSightCanDetectCreature(motion, victim) {
+					continue
+				}
 			}
 			// Axis-delta bounding box ahead of the 3D distance, the
 			// summonedMotionsInRange idiom: 100yd is the visibility

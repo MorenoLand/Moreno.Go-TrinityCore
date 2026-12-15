@@ -4862,21 +4862,30 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		values[unitFieldMaxPower1+i] = state.MaxPowers[i]
 	}
 
-	// Combat & Attack speeds
+	// Combat & Attack speeds: the client fields carry the SCALED
+	// attack time (ApplyAttackTimePercentMod writes the field,
+	// Unit.cpp:10847-10864; GetAttackTime divides the modifier back
+	// out), so haste rating/auras fold in via the same interval
+	// computation the swing gate uses.
 	attackTime := state.AttackTime
 	if attackTime == 0 {
 		attackTime = 2000
 	}
-	values[unitFieldAttackTime] = attackTime
 	offhandAttackTime := state.OffhandAttackTime
 	if offhandAttackTime == 0 {
 		offhandAttackTime = 2000
 	}
-	values[unitFieldAttackTimeOffhand] = offhandAttackTime
 	rangedAttackTime := state.RangedAttackTime
 	if rangedAttackTime == 0 {
 		rangedAttackTime = 2000
 	}
+	if runtime != nil {
+		attackTime = uint32(runtime.getHastedMeleeSpeed(time.Duration(attackTime)*time.Millisecond, false) / time.Millisecond)
+		offhandAttackTime = uint32(runtime.getHastedMeleeSpeed(time.Duration(offhandAttackTime)*time.Millisecond, true) / time.Millisecond)
+		rangedAttackTime = uint32(runtime.getHastedRangedSpeed(time.Duration(rangedAttackTime)*time.Millisecond) / time.Millisecond)
+	}
+	values[unitFieldAttackTime] = attackTime
+	values[unitFieldAttackTimeOffhand] = offhandAttackTime
 	values[unitFieldRangedAttackTime] = rangedAttackTime
 	castSpeed := float32(1)
 	attackPowerMultiplier, rangedAttackPowerMultiplier := float32(0), float32(0)
@@ -5496,12 +5505,10 @@ func canSeePlayer(observer, target *session) bool {
 	if teamForRace(observer.player.Race) != teamForRace(target.player.Race) {
 		return false
 	}
-	// Ghost-branch group arm (Player.cpp:2525-2532, IsGroupVisibleFor
-	// default): same subgroup, not just the same group — group-ID
-	// equality let cross-subgroup raid members see the ghost. The
-	// sessionsInSameGroupWith twin (stealth.go) is the
-	// IsInSameGroupWith read the spell-gate ghost leg already uses.
-	return srv.sessionsInSameGroupWith(observer, target) && detect
+	// Ghost-branch group arm (Object.cpp:1638-1641): the team read
+	// above plus IsGroupVisibleFor (Player.cpp:2525-2534, the
+	// Visibility.GroupMode switch, default same-raid).
+	return srv.isGroupVisibleFor(observer, target) && detect
 }
 
 func playerFieldBytesValue(state playerState) uint32 {

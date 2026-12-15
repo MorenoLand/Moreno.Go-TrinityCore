@@ -94,10 +94,8 @@
 --   never run (GenericMovementGenerator.cpp:83-88; the 10s MOVEMENT
 --   tick drives the first row move). The Lua ev28 handler gates on
 --   POINT_MOTION_TYPE the same way, so no case-11 branch exists.
---   The flight SetSpeedRate(MOVE_FLIGHT, 1.5/1.0) legs stay out:
---   the bridge is MOVE_RUN-only (lua_creature_events.go:6332) and
---   rejects MOVE_FLIGHT, so the SpellHit redirect and the takeoff
---   fly at default spline speed. The evade-home travel
+--   The flight SetSpeedRate(MOVE_FLIGHT, 1.5/1.0) legs are ported
+--   (handler bridge supports MOVE_FLIGHT). The evade-home travel
 --   (EnterEvadeMode MoveTargetedHome) stays out with the rest of
 --   the evade machine — no change from the pre-travel port.
 -- - JustSummoned remainder (summons.Summon, lair-guard setActive) —
@@ -750,8 +748,7 @@ end
 -- diagonal/east-west breath spells -> PointData = GetMoveData();
 -- MovePoint = PointData->LocIdEnd; SetSpeedRate(MOVE_FLIGHT, 1.5);
 -- MovePoint(8, MiddleRoomLocation). The travel PORTS (creature:MoveTo,
--- the MovePoint twin); the flight speed leg stays out (the bridge
--- is MOVE_RUN-only, lua_creature_events.go:6332). The index write
+-- the MovePoint twin) with the flight speed leg. The index write
 -- rides with it, same class as onMovement: the next MOVEMENT tick's
 -- SetNextRandomPoint excludes the DESTINATION row, not the origin
 -- row. ev14 is live
@@ -780,6 +777,7 @@ local function onSpellHit(event, creature, caster, spellId)
     -- C++ :211-212, in order after the index write; IsMoving is NOT
     -- touched here (only the MOVEMENT tick sets it), so a redirect
     -- issued mid-row-flight leaves the bool alone, exactly as C++.
+    creature:SetSpeedRate(6, 1.5) -- MOVE_FLIGHT
     creature:MoveTo(8, MIDDLE_ROOM_LOCATION[1], MIDDLE_ROOM_LOCATION[2],
         MIDDLE_ROOM_LOCATION[3])
     st.flying = true
@@ -865,8 +863,8 @@ local function onMovementInform(event, creature, moveType, pointId)
         -- so the turn is normalized here), the trigger summon at
         -- MiddleRoomLocation, MoveTakeoff(11, Phase2Floating),
         -- Talk SAY_PHASE_2_TRANS, the instance SetData liftoff leg,
-        -- the phase-2 timer seeds. The flight SetSpeedRate(1.0) leg
-        -- stays out (bridge is MOVE_RUN-only).
+        -- the phase-2 timer seeds, with the flight SetSpeedRate(1.0)
+        -- leg after MoveTakeoff (C++ :254).
         creature:SetCanFly(true)
         creature:SetDisableGravity(true)
         local face = creature:GetO() + math.pi
@@ -882,6 +880,7 @@ local function onMovementInform(event, creature, moveType, pointId)
         end
         creature:MoveTakeoff(11, PHASE2_FLOATING[1], PHASE2_FLOATING[2],
             PHASE2_FLOATING[3])
+        creature:SetSpeedRate(6, 1.0) -- MOVE_FLIGHT
         st.flying = true
         creature:Talk(SAY_PHASE_2_TRANS)
         -- C++ MovementInform-10 SetData(DATA_ONYXIA_PHASE, PHASE_BREATH)
@@ -977,10 +976,11 @@ local function onMovementInform(event, creature, moveType, pointId)
     elseif pointId == 8 then
         -- C++ :219-228: redirect arrival. PointData = GetMoveData()
         -- for the post-SpellHit index (already written by onSpellHit);
-        -- the flight SetSpeedRate(1.0) leg stays out (MOVE_RUN-only
-        -- bridge). IsMoving is NOT touched here.
+        -- SetSpeedRate(MOVE_FLIGHT, 1.0) before the row MovePoint.
+        -- IsMoving is NOT touched here.
         if st.movePoint ~= nil then
             local row = MOVE_ROWS[st.movePoint]
+            creature:SetSpeedRate(6, 1.0) -- MOVE_FLIGHT
             creature:MoveTo(st.movePoint, row[1], row[2], row[3])
             st.flying = true
         end

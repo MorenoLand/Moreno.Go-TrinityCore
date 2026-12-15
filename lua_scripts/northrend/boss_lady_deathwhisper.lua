@@ -1583,7 +1583,7 @@ local function manaBarrierTick(event, aura, target)
     if caster then
         local missing = caster:GetMaxHealth() - caster:GetHealth()
         caster:SetHealth(caster:GetMaxHealth())
-        caster:ModifyPower(0, -missing)
+        caster:ModifyPower(-missing, 0)
     end
     return true
 end

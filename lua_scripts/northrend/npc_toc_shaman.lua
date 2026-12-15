@@ -310,7 +310,7 @@ local function threatCheck(creature, guid)
     -- (:721-724): mana only, ModifyPower(MANA, GetMaxPower(MANA) / 3)
     -- (C++ integer division; boss_faction_champions.lua main-file idiom).
     if creature:GetPowerType() == 0 then
-        creature:ModifyPower(0, math.floor(creature:GetMaxPower(0) / 3))
+        creature:ModifyPower(math.floor(creature:GetMaxPower(0) / 3), 0)
     end
     for _, victim in ipairs(creature:GetAITargets()) do
         if victim:GetObjectType() == "Player" then
