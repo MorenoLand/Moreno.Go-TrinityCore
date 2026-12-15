@@ -1943,15 +1943,15 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// SetLevel is the session-creature twin of the handler binding
 	// (UnitMethods.h:1569, Unit.cpp:9539): the UNIT_FIELD_LEVEL write
 	// and broadcast; no stat recompute runs, creature stats come
-	// from the template, not the level field. DELTA: C++ rejects
-	// levels below 1; this twin follows the handler's 0-255 gate.
+	// from the template, not the level field. Eluna rejects levels
+	// below 1 (UnitMethods.h:1573-1574).
 	methods["SetLevel"] = func(_ context.Context, args []any) ([]any, error) {
 		level, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if level > 255 {
-			return nil, fmt.Errorf("SetLevel requires a level 0-255, got %d", level)
+		if level < 1 || level > 255 {
+			return nil, fmt.Errorf("SetLevel requires a level 1-255, got %d", level)
 		}
 		motion := s.luaCreatureMotion(state.GUID, state.Entry)
 		if motion == nil {
@@ -2038,21 +2038,30 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return nil, nil
 	}
 	// GetTotalAttackPowerValue([attackType]) is Unit::GetTotalAttackPowerValue
-	// (Unit.cpp:9507-9521) for session creatures via creatureBaseAttackPower
-	// (spell_threat.go): BASE_ATTACK only — creatures carry no ranged-AP
-	// model, so RANGED_ATTACK (2) and OFF_ATTACK (1) error, like any other
-	// out-of-range type on the player twin.
+	// (Unit.cpp:9507-9521) for session creatures: RANGED_ATTACK (2)
+	// reads the ranged load fields (creatureRangedAttackPower, the
+	// Guardian ranged early-return twin); BASE/OFF take the melee
+	// fields — the guardian composition for pets/guardians, the wild
+	// classlevelstats twin otherwise (combat.go:5035-5047 branch).
 	methods["GetTotalAttackPowerValue"] = func(ctx context.Context, args []any) ([]any, error) {
 		attackType, err := luaOptionalUint32Arg(args, 0, 0)
 		if err != nil {
 			return nil, err
 		}
-		if attackType != 0 {
+		if attackType > 2 {
 			return nil, fmt.Errorf("attack type %d is invalid", attackType)
 		}
 		motion := s.luaCreatureMotion(state.GUID, state.Entry)
 		if motion == nil {
 			return []any{float64(0)}, nil
+		}
+		if attackType == 2 {
+			return []any{s.server.creatureRangedAttackPower(ctx, motion)}, nil
+		}
+		if motion.IsGuardian || motionIsPet(motion) {
+			owner := s.server.findSessionByGUID(motion.OwnerGUID)
+			total, _, _, _ := s.server.petGuardianAttackPower(owner, motion)
+			return []any{total}, nil
 		}
 		return []any{s.server.creatureBaseAttackPower(ctx, motion)}, nil
 	}

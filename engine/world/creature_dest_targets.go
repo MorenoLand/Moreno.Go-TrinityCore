@@ -1641,5 +1641,5 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 			}
 		}
 	}
-	return targets, legBits
+	return s.filterCantTargetCrowdControlled(spell, m.Map, m.InstanceID, targets, 0), legBits
 }

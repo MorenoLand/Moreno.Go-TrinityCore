@@ -4240,6 +4240,13 @@ func (s *session) handleCharacterLevel(ctx context.Context, args []string) bool 
 		// (_ApplyAllLevelScaleItemMods(false/true) around UpdateAllStats);
 		// Go's full stat rebuild at the new level is that re-apply.
 		_ = t.online.calculatePlayerStats(ctx, t.online.player)
+		// Unit::SetLevel's character-cache leg (Unit.cpp:9552):
+		// Go DB-backed readers (who/calendar/mail/arena) substitute
+		// for the cache, so persist like the offline leg instead of
+		// waiting for the periodic save.
+		if chars := s.server.CharactersStore; chars != nil {
+			_, _ = chars.ExecStatement(ctx, database.StatementID("CHAR_UPD_LEVEL"), uint8(newLevel), t.guid)
+		}
 		// AutoBalance_PlayerScript::OnLevelChanged (AutoBalance.cpp).
 		t.online.autoBalanceOnLevelChanged()
 		t.online.sendPlayerUpdate()

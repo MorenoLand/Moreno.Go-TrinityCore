@@ -1610,8 +1610,9 @@ func (s *Server) checkCreatureSpellCheckTarget(ctx context.Context, m *creatureM
 		return false
 	}
 	// SpellInfo::CheckTarget (SpellInfo.cpp:1718-1720): the implicit-only
-	// crowd-control gate is vacuous — C++ passes implicit=false for
-	// creature casters. (SpellInfo.cpp:1723 UNIT_FLAG_NOT_SELECTABLE is
+	// crowd-control gate runs in the implicit collectors
+	// (filterCantTargetCrowdControlled), not this explicit-target
+	// check. (SpellInfo.cpp:1723 UNIT_FLAG_NOT_SELECTABLE is
 	// commented out in C++; vacant.)
 	// SpellInfo::CheckTarget (SpellInfo.cpp:1728): target creature-type
 	// gate, ahead of the aura-state/aura-spell gates in C++ order.
@@ -7515,12 +7516,13 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 		fireDealHealAIHooks(ctx, s, victimMotion, m, m.GUID, guid, &heal)
 		overheal := uint32(0)
 		if vs != nil && vs.player.Health > 0 && !vs.isDeadOrGhost() {
-			if uint64(vs.player.Health)+uint64(heal) > uint64(vs.player.MaxHealth) {
-				overheal = uint32(uint64(vs.player.Health) + uint64(heal) - uint64(vs.player.MaxHealth))
+			maxHealth := vs.effectiveMaxHealth()
+			if uint64(vs.player.Health)+uint64(heal) > uint64(maxHealth) {
+				overheal = uint32(uint64(vs.player.Health) + uint64(heal) - uint64(maxHealth))
 			}
 			vs.player.Health += heal
-			if vs.player.Health > vs.player.MaxHealth {
-				vs.player.Health = vs.player.MaxHealth
+			if vs.player.Health > maxHealth {
+				vs.player.Health = maxHealth
 			}
 			vs.sendPlayerUpdate()
 		} else {
@@ -11495,6 +11497,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 				newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 				existing.EffectMask |= spellEffectMask(spell, eff)
 				s.auraMu.Unlock()
+				s.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
 				if newEffectBit && (eff.Aura == spellAuraModConfuse || eff.Aura == spellAuraModStun) {
 					controlled := s.creatureHasLiveAuraEffectType(targetKey, spellAuraModConfuse)
 					if !controlled {
@@ -11581,6 +11584,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			if eff.Aura == spellAuraModDetaunt {
 				s.applyCreatureDetaunt(targetKey.Map, targetKey.InstanceID, m.GUID, targetKey.GUID, durationMs)
 			}
+			s.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
 			s.syncCreatureLinkedAuraStacks(spell, targetKey, m.GUID, stackCount)
 			s.applyCreatureSpellAreaRows(targetKey, spell.ID)
 			s.propagateCreatureLinkedAuraStacks(ctx, spell, targetKey, m.GUID, stackCount)

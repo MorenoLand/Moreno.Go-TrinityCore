@@ -8894,8 +8894,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		if level > 255 {
-			return nil, fmt.Errorf("SetLevel requires a level 0-255, got %d", level)
+		if level < 1 || level > 255 {
+			return nil, fmt.Errorf("SetLevel requires a level 1-255, got %d", level)
 		}
 		s.motionMu.Lock()
 		motion.Level = level

@@ -411,6 +411,14 @@ func (s *session) attackPowerAuraMultiplier() float32 {
 }
 
 func (s *session) rangedAttackPowerAuraMultiplier() float32 {
+	// CLASSMASK_WAND_USERS (priest/mage/warlock): the 167 handler
+	// early-returns (SpellAuraEffects.cpp:4105-4119), so the ranged
+	// multiplier field never moves for them either.
+	if s != nil && s.player != nil {
+		if class := s.player.Class; class == 5 || class == 8 || class == 9 {
+			return 1
+		}
+	}
 	return ResolveAuraPercentMultiplier(s.auraTypeModifiers(spellAuraRangedAttackPowerPercent))
 }
 

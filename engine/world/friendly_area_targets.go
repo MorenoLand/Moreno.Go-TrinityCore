@@ -534,7 +534,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 			targets = targets[:maxTargets]
 		}
 	}
-	return targets
+	return s.server.filterCantTargetCrowdControlled(spell, s.player.Map, s.player.InstanceID, targets, target.UnitGUID)
 }
 
 // glyphOfHolyLightFilterTargets mirrors

@@ -1,6 +1,10 @@
 package world
 
-import "time"
+import (
+	"time"
+
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
+)
 
 // The Eluna trio HasUnitState / AddUnitState / ClearUnitState
 // (UnitMethods.h:562-684) is a direct read / OR / AND-NOT over
@@ -304,4 +308,62 @@ func (s *session) playerUnitStateClear(clear uint32) {
 		return
 	}
 	s.scriptUnitState &^= clear
+}
+
+// unitStateCanFreeMoveMask is the HasUnitState mask of
+// Unit::CanFreeMove (Unit.cpp:9533-9537).
+const unitStateCanFreeMoveMask = unitStateConfused | unitStateFleeing | unitStateInFlight |
+	unitStateRoot | unitStateStunned | unitStateDistracted
+
+// canFreeMoveGUID is Unit::CanFreeMove (Unit.cpp:9533-9537) for a
+// target GUID: no CONFUSED/FLEEING/IN_FLIGHT/ROOT/STUNNED/DISTRACTED
+// state and an empty owner GUID (UNIT_FIELD_SUMMONEDBY, Unit.h:1147 —
+// pets/minions/spell-summons always fail). Unresolvable GUIDs (GOs,
+// corpses) pass: CheckTarget only runs the arm on unit targets.
+func (s *Server) canFreeMoveGUID(mapID, instanceID uint32, guid uint64) bool {
+	if s == nil || guid == 0 {
+		return true
+	}
+	if ts := s.findSessionByGUID(guid); ts != nil && ts.player != nil {
+		return !ts.playerUnitStateHas(unitStateCanFreeMoveMask) && ts.player.SummonedByGUID == 0
+	}
+	if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {
+		return !s.creatureUnitStateHas(m, unitStateCanFreeMoveMask) && m.OwnerGUID == 0
+	}
+	return true
+}
+
+// filterCantTargetCrowdControlled is the implicit-target arm of
+// SpellInfo::CheckTarget (SpellInfo.cpp:1718-1720): a
+// SPELL_ATTR6_CANT_TARGET_CROWD_CONTROLLED spell's implicit
+// (chain/area/cone/entry) targets must CanFreeMove. keepGUID is the
+// explicit unit target, whose own leg runs implicit=false and is
+// exempt. Session collectors apply this at their return (after their
+// internal MaxAffectedTargets cap — C++ caps after the check, a
+// residual ordering delta); creature wrappers filter before the cap.
+func (s *Server) filterCantTargetCrowdControlled(spell wotlk.Spell, mapID, instanceID uint32, targets []uint64, keepGUID uint64) []uint64 {
+	if s == nil || spell.AttributesEx6&spellAttr6CantTargetCrowdControlled == 0 || len(targets) == 0 {
+		return targets
+	}
+	kept := targets[:0]
+	for _, guid := range targets {
+		if guid == keepGUID || s.canFreeMoveGUID(mapID, instanceID, guid) {
+			kept = append(kept, guid)
+		}
+	}
+	return kept
+}
+
+// filterCantTargetCrowdControlledPlayers is the []*playerPos twin.
+func (s *Server) filterCantTargetCrowdControlledPlayers(spell wotlk.Spell, mapID, instanceID uint32, targets []*playerPos, keepGUID uint64) []*playerPos {
+	if s == nil || spell.AttributesEx6&spellAttr6CantTargetCrowdControlled == 0 || len(targets) == 0 {
+		return targets
+	}
+	kept := targets[:0]
+	for _, hit := range targets {
+		if hit == nil || hit.GUID == keepGUID || s.canFreeMoveGUID(mapID, instanceID, hit.GUID) {
+			kept = append(kept, hit)
+		}
+	}
+	return kept
 }

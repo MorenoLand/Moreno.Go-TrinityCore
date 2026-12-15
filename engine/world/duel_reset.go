@@ -195,8 +195,17 @@ func (s *session) restoreDuelHealth() {
 	if s == nil || s.player == nil || s.server == nil || !s.server.Config.ResetDuelHealthMana {
 		return
 	}
+	// RestoreHealthAfterDuel is SetHealth(healthBeforeDuel)
+	// (Player.h:1803): death-state guard plus clamp to the
+	// aura-inclusive max (Unit.cpp:9556-9568).
+	health := playerSetHealthGuard(s.player.Health, s.player.PlayerFlags&playerFlagGhost != 0, s.duelHealthBefore)
+	if s.player.Health > 0 && s.player.PlayerFlags&playerFlagGhost == 0 {
+		if maxHealth := s.effectiveMaxHealth(); health > maxHealth {
+			health = maxHealth
+		}
+	}
 	s.playerStateMu.Lock()
-	s.player.Health = s.duelHealthBefore
+	s.player.Health = health
 	s.playerStateMu.Unlock()
 	s.sendPlayerUpdate()
 }

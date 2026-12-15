@@ -764,7 +764,7 @@ func (s *session) spellSearchChainTargets(ctx context.Context, spell wotlk.Spell
 		nodeReach = candidates[best].reach
 		candidates = append(candidates[:best], candidates[best+1:]...)
 	}
-	return result
+	return s.server.filterCantTargetCrowdControlled(spell, s.player.Map, s.player.InstanceID, result, 0)
 }
 
 // chainCreatureAssistAlly mirrors the creature arms of friendlyAssistOK
@@ -1570,7 +1570,7 @@ func (s *Server) spellSearchChainTargetsForMotion(ctx context.Context, m *creatu
 		nodeReach = candidates[best].reach
 		candidates = append(candidates[:best], candidates[best+1:]...)
 	}
-	return result
+	return s.filterCantTargetCrowdControlled(spell, m.Map, m.InstanceID, result, 0)
 }
 
 // chainCandidatesForMotion is the Server-level twin of

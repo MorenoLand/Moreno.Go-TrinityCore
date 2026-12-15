@@ -492,6 +492,8 @@ type playerState struct {
 	OffhandSecondDamageSchool       uint32
 	MinRangedDamage                 float32
 	MaxRangedDamage                 float32
+	RawRangedMinDamage              float32
+	RawRangedMaxDamage              float32
 	RangedAttackTime                uint32
 	ShapeshiftBaseAttackTime        uint32
 	ShapeshiftBaseOffhandAttackTime uint32
@@ -2674,6 +2676,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	}
 
 	// 2. Iterate equipped items (slots 0..18)
+	brokenRangedWeapon := false
 	equippedItems, err := s.loadEquippedItemStats(ctx, state)
 	if err != nil {
 		return err
@@ -2715,6 +2718,9 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		// consults the disarm flags.
 		if slot == 16 && item.Class == itemClassWeapon && !broken {
 			state.HasOffhandWeapon = true
+		}
+		if slot == 17 && item.Class == itemClassWeapon && broken {
+			brokenRangedWeapon = true
 		}
 		// Player::_ApplyItemBonuses armor leg (Player.cpp:7708-7729):
 		// unscaled template armor drops ArmorDamageModifier, which
@@ -3101,6 +3107,27 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	state.RangedAttackPower = uint32(int32(state.RangedAttackPower) + apOfArmor)
 	s.attackPowerOfArmorApplied = apOfArmor
 
+	// Unit::GetWeaponDamageRange (Unit.cpp:9525-9531): OFF_ATTACK
+	// without a usable off-hand weapon reads 0 — the 1/2 seed above
+	// is the main-hand BASE fallback only, so a shield/frill/broken/
+	// empty slot 16 zeroes the off-hand row (feral supersedes below).
+	// A broken ranged weapon likewise zeroes its row on unapply
+	// (Player.cpp:7808-7812); no ranged weapon at all keeps the
+	// ctor 1/2 seed.
+	if !feralForm && !state.HasOffhandWeapon {
+		state.MinOffhandDamage = 0
+		state.MaxOffhandDamage = 0
+	}
+	if !feralForm && brokenRangedWeapon {
+		state.MinRangedDamage = 0
+		state.MaxRangedDamage = 0
+	}
+	// Raw ranged rows (both damage slots summed, before ammo/RAP):
+	// GetWeaponDamageRange(RANGED_ATTACK) for the Steady Shot leg
+	// (SpellEffects.cpp:693-706).
+	state.RawRangedMinDamage = state.MinRangedDamage
+	state.RawRangedMaxDamage = state.MaxRangedDamage
+
 	// Apply Ammo DPS to ranged weapon damage (TC StatSystem.cpp:584-588, Player.cpp:8430-8450)
 	if state.AmmoID > 0 && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		var ammoClass, ammoSubclass uint8
@@ -3156,9 +3183,12 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	// Apply Ranged Attack Power bonus to ranged weapon damage (TC StatSystem.cpp:552, 590-591).
 	// The disarm arm (StatSystem.cpp:571-580) returns 0/0 before the ammo/RAP
 	// arms, so a disarmed ranged row stays 0.
-	if state.RangedAttackPower > 0 && state.RangedAttackTime > 0 && !disarmedRanged {
+	// The stored total is signed (base + mods, strip 231): a negative
+	// RAP floors at zero in GetTotalAttackPowerValue (Unit.cpp:9512),
+	// so compare as int32 — the uint32 read wrapped to ~4.29e9.
+	if int32(state.RangedAttackPower) > 0 && state.RangedAttackTime > 0 && !disarmedRanged {
 		speedMod := float32(state.RangedAttackTime) / 1000.0
-		rapBonus := (float32(state.RangedAttackPower) / 14.0) * speedMod
+		rapBonus := (float32(int32(state.RangedAttackPower)) / 14.0) * speedMod
 		state.MinRangedDamage += rapBonus
 		state.MaxRangedDamage += rapBonus
 	}
@@ -3503,18 +3533,23 @@ func (s *session) attackPowerFieldSplit(ranged bool) (base, mods int32) {
 	if s == nil || s.player == nil {
 		return 0, 0
 	}
+	// C++ truncates the mods float once (StatSystem.cpp:485:
+	// SetInt32Value(index_mod, (uint32)attPowerMod) over item + flat
+	// aura + of-stat-percent + of-armor), so the integer legs ride
+	// inside the float before the single truncation — truncating the
+	// negative-fractional of-stat leg alone read 1 AP high.
 	if ranged {
-		mods = s.player.ItemRangedAttackPower + s.attackPowerOfArmorApplied
+		modsFloat := float32(s.player.ItemRangedAttackPower + s.attackPowerOfArmorApplied)
 		if class := s.player.Class; class != 5 && class != 8 && class != 9 {
-			mods += int32(s.rawAuraModifierSum(spellAuraModRangedAttackPower))
-			mods += int32(s.attackPowerOfStatFold(spellAuraModRangedAttackPowerOfStatPercent))
+			modsFloat += s.rawAuraModifierSum(spellAuraModRangedAttackPower)
+			modsFloat += s.attackPowerOfStatFold(spellAuraModRangedAttackPowerOfStatPercent)
 		}
-		return int32(s.player.RangedAttackPower) - s.player.ItemRangedAttackPower - s.attackPowerOfArmorApplied, mods
+		return int32(s.player.RangedAttackPower) - s.player.ItemRangedAttackPower - s.attackPowerOfArmorApplied, int32(modsFloat)
 	}
-	mods = s.player.ItemAttackPower + s.attackPowerOfArmorApplied +
-		int32(s.rawAuraModifierSum(spellAuraModAttackPower)) +
-		int32(s.attackPowerOfStatFold(spellAuraModAttackPowerOfStatPercent))
-	return int32(s.player.AttackPower) - s.player.ItemAttackPower - s.attackPowerOfArmorApplied, mods
+	modsFloat := float32(s.player.ItemAttackPower+s.attackPowerOfArmorApplied) +
+		s.rawAuraModifierSum(spellAuraModAttackPower) +
+		s.attackPowerOfStatFold(spellAuraModAttackPowerOfStatPercent)
+	return int32(s.player.AttackPower) - s.player.ItemAttackPower - s.attackPowerOfArmorApplied, int32(modsFloat)
 }
 
 // totalAttackPowerValue mirrors Unit::GetTotalAttackPowerValue
@@ -3538,9 +3573,11 @@ func (s *session) totalAttackPowerValue(ranged bool) float32 {
 		return 0
 	}
 	var base uint32
+	var itemAP int32
 	var flat, mult float32 = 0, 1
 	if ranged {
 		base = s.player.RangedAttackPower
+		itemAP = s.player.ItemRangedAttackPower
 		// CLASSMASK_WAND_USERS (priest/mage/warlock): the ranged-AP aura
 		// handlers return early, so no 124/167 fold applies.
 		if class := s.player.Class; class != 5 && class != 8 && class != 9 {
@@ -3550,11 +3587,17 @@ func (s *session) totalAttackPowerValue(ranged bool) float32 {
 		}
 	} else {
 		base = s.player.AttackPower
+		itemAP = s.player.ItemAttackPower
 		flat = s.rawAuraModifierSum(spellAuraModAttackPower)
 		flat += s.attackPowerOfStatFold(spellAuraModAttackPowerOfStatPercent)
 		mult = s.attackPowerAuraMultiplier()
 	}
-	ap := int32(base) + int32(flat)
+	// Field sum with the C++ single mods truncation (StatSystem.cpp:485):
+	// base field + trunc(item + of-armor + flat aura + of-stat-percent).
+	// The stored total already carries item + of-armor, so peel them
+	// out of the base before re-adding inside the float.
+	ap := int32(base) - itemAP - s.attackPowerOfArmorApplied +
+		int32(float32(itemAP+s.attackPowerOfArmorApplied)+flat)
 	if ap < 0 {
 		return 0
 	}

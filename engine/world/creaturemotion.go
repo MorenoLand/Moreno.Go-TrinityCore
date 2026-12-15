@@ -17992,6 +17992,12 @@ func creatureWeaponDamageRoll(s *Server, m *creatureMotion, casterLevel uint32, 
 	if m == nil {
 		return 0
 	}
+	// Creature::CalculateMinMaxDamage (StatSystem.cpp:1104-1109):
+	// OFF_ATTACK without haveOffhandWeapon (CREATURE_FLAG_EXTRA_
+	// USE_OFFHAND_ATTACK for non-players, Unit.cpp:489-495) is 0/0.
+	if attType == protocol.OffAttack && m.FlagsExtra&creatureFlagExtraUseOffhandAttack == 0 {
+		return 0
+	}
 	var lo, hi float64
 	if m.MinDamage > 0 && m.MaxDamage >= m.MinDamage {
 		lo, hi = float64(m.MinDamage), float64(m.MaxDamage)

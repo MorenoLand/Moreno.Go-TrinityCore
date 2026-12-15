@@ -697,9 +697,12 @@ func (s *session) handleNPCSetLevel(ctx context.Context, args []string) bool {
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	motion.Level = lvl
 	motion.MaxHealth = health
-	motion.Health = health
+	// SetMaxHealth then SetHealth (cs_npc.cpp:296-297): the
+	// death-state guard forces a corpse's health to 0.
+	motion.Health = creatureSetHealthGuard(motion.DeathState, health)
+	health = motion.Health
 	s.server.motionMu.Unlock()
-	s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldLevel: lvl, unitFieldHealth: health, unitFieldMaxHealth: health})
+	s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldLevel: lvl, unitFieldHealth: health, unitFieldMaxHealth: npcSetLevelHealth(lvl)})
 	_, _ = db.ExecContext(ctx, "UPDATE creature SET curhealth = ? WHERE guid = ?", health, uint32(guid&0x00FFFFFF))
 	return true
 }

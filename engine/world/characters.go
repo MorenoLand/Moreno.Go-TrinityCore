@@ -4572,14 +4572,27 @@ func (s *session) setRooted(root bool) {
 	s.setRootedPlayer(root)
 }
 
+// canFreeMoveForLogout is Unit::CanFreeMove (Unit.cpp:9533-9537) for
+// the logout sit/root/stun-flag legs (MiscHandler.cpp:446/472): no
+// CONFUSED/FLEEING/IN_FLIGHT/ROOT/STUNNED/DISTRACTED state (live
+// auras/flags plus the script mask; player DISTRACTED has no live
+// model) and an empty owner GUID. The vehicle check is extra vs
+// C++ (its ROOT state covers it there; the Go rooted slot may not
+// latch for a passenger). ignoreLogoutLock is the cancel leg: the
+// logout countdown's own root/stun-flag must not block the clear,
+// so that branch reads the aura legs only.
 func (s *session) canFreeMoveForLogout(ignoreLogoutLock bool) bool {
-	if s == nil || s.player == nil || s.inFlight || s.player.VehicleGUID != 0 || s.player.UnitFlags&(unitFlagConfused|unitFlagFleeing) != 0 {
+	if s == nil || s.player == nil || s.inFlight || s.player.VehicleGUID != 0 || s.player.SummonedByGUID != 0 ||
+		s.player.UnitFlags&(unitFlagConfused|unitFlagFleeing) != 0 ||
+		s.scriptUnitState&unitStateCanFreeMoveMask != 0 ||
+		s.hasAuraType(spellAuraConfuse) || s.hasAuraType(spellAuraFear) {
 		return false
 	}
 	if ignoreLogoutLock {
 		return !s.hasAuraType(spellAuraRoot) && !s.hasAuraType(spellAuraStun)
 	}
-	return !s.rooted && s.player.UnitFlags&unitFlagStunned == 0
+	return !s.rooted && s.player.UnitFlags&unitFlagStunned == 0 &&
+		!s.hasAuraType(spellAuraRoot) && !s.hasAuraType(spellAuraStun)
 }
 
 func playerLogoutDecision(inCombat, resting, inFlight, instantPermission, falling, dueling bool) (uint32, bool) {

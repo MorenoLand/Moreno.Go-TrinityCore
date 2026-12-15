@@ -827,7 +827,7 @@ func (s *session) spellFriendlyConeTargets(ctx context.Context, spell wotlk.Spel
 			targets = targets[:maxTargets]
 		}
 	}
-	return targets
+	return s.server.filterCantTargetCrowdControlled(spell, s.player.Map, s.player.InstanceID, targets, target.UnitGUID)
 }
 
 // spellFriendlyRefCenteredAreaTargets ports Spell::SelectImplicitAreaTargets

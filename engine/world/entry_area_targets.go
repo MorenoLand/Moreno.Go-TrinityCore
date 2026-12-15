@@ -245,5 +245,5 @@ func (s *session) spellEntryAreaTargetsWithCenters(ctx context.Context, spell wo
 			targets = targets[:maxTargets]
 		}
 	}
-	return targets
+	return s.server.filterCantTargetCrowdControlled(spell, s.player.Map, s.player.InstanceID, targets, target.UnitGUID)
 }

@@ -1666,14 +1666,15 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// GetTotalAttackPowerValue([attackType]) is Unit::GetTotalAttackPowerValue
 	// (Unit.cpp:9507-9521) via totalAttackPowerValue (player_state.go):
-	// BASE_ATTACK (0, default) or RANGED_ATTACK (2). OFF_ATTACK (1) has no
-	// separate Go model and errors, like any other out-of-range type.
+	// RANGED_ATTACK (2) reads the ranged fields; every other type,
+	// OFF_ATTACK (1) included, takes the C++ else branch to the melee
+	// fields.
 	methods["GetTotalAttackPowerValue"] = func(_ context.Context, args []any) ([]any, error) {
 		attackType, err := luaOptionalUint32Arg(args, 0, 0)
 		if err != nil {
 			return nil, err
 		}
-		if attackType != 0 && attackType != 2 {
+		if attackType > 2 {
 			return nil, fmt.Errorf("attack type %d is invalid", attackType)
 		}
 		return []any{s.totalAttackPowerValue(attackType == 2)}, nil
@@ -5671,12 +5672,21 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		health = playerSetHealthGuard(state.Health, state.PlayerFlags&playerFlagGhost != 0, health)
-		if health > state.MaxHealth {
-			health = state.MaxHealth
+		ghost := state.PlayerFlags&playerFlagGhost != 0
+		health = playerSetHealthGuard(state.Health, ghost, health)
+		// C++ clamps to the aura-inclusive UNIT_FIELD_MAXHEALTH
+		// (Unit.cpp:9564-9568), and the DEAD-player forced 1 is
+		// unconditional — no clamp on the guard-forced arms.
+		if !ghost && state.Health > 0 {
+			if maxHealth := s.effectiveMaxHealth(); health > maxHealth {
+				health = maxHealth
+			}
 		}
 		state.Health = health
 		_, err = s.server.CharactersStore.DB.Exec("UPDATE characters SET health = ? WHERE guid = ?", health, state.GUID)
+		if err == nil {
+			s.sendPlayerUpdate()
+		}
 		return nil, err
 	}
 	// SetStandState is Unit::SetStandState (Unit.cpp:10557-10569):

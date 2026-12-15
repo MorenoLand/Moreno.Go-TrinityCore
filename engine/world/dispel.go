@@ -1067,6 +1067,7 @@ func rescaleAuraAmountsByStack(aura *activeAura, oldCount, newCount uint32) {
 // fireAuraBeforeDispel returns a bool, so scripts can only veto the
 // whole decrement, never a partial charge count.
 func (ts *session) dispelPlayerAuraCharge(spellID uint32) bool {
+	maxima := ts.capturePowerPctMaxima(spellID)
 	ts.castMu.Lock()
 	aura := ts.activeAuras[spellID]
 	dispelCharges := false
@@ -1135,6 +1136,7 @@ func (ts *session) dispelPlayerAuraCharge(spellID uint32) bool {
 		return true
 	}
 	ts.sendAuraUpdateWithStack(slot, spellID, false, positive, maxDuration, remaining, count)
+	ts.recalcAfterAuraAmountChange(aura, maxima)
 	return false
 }
 
@@ -1211,6 +1213,9 @@ func (s *session) dispelCreatureAuraCharge(key creatureAuraKey, spellID uint32, 
 	}
 	updatePkt := protocol.BuildAuraUpdateWithStack(key.GUID, casterGUID, slot, spellID, false, positive, 0, 0, 1, count)
 	s.server.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_AURA_UPDATE), updatePkt, key.Map, key.InstanceID, key.GUID)
+	// ModStackAmount(-1) ChangeAmount refold: derived fields follow
+	// the rescaled amounts.
+	s.server.recomputeCreatureDerivedOnAuraAmountChange(key, spellID)
 	return false
 }
 
@@ -1270,6 +1275,7 @@ func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32
 	}
 	updatePkt := protocol.BuildAuraUpdateWithStack(key.GUID, auraCasterGUID, slot, spellID, false, positive, 0, 0, 1, count)
 	s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_AURA_UPDATE), updatePkt, key.Map, key.InstanceID, key.GUID)
+	s.recomputeCreatureDerivedOnAuraAmountChange(key, spellID)
 	return false
 }
 
@@ -1332,6 +1338,7 @@ func (s *Server) modCreatureAuraStacks(key creatureAuraKey, spellID uint32, delt
 	s.auraMu.Unlock()
 	updatePkt := protocol.BuildAuraUpdateWithStack(key.GUID, casterG, slot, spellID, false, positive, 0, 0, 1, uint8(newCount))
 	s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_AURA_UPDATE), updatePkt, key.Map, key.InstanceID, key.GUID)
+	s.recomputeCreatureDerivedOnAuraAmountChange(key, spellID)
 }
 
 // playerAuraCasterMatches reports whether the session holds an aura of
@@ -1361,6 +1368,7 @@ func (s *session) removePlayerAuraFromStack(spellID uint32, casterGUID uint64) b
 	if s == nil || spellID == 0 {
 		return true
 	}
+	maxima := s.capturePowerPctMaxima(spellID)
 	s.castMu.Lock()
 	aura := s.activeAuras[spellID]
 	if aura != nil && casterGUID != 0 && aura.CasterGUID != casterGUID {
@@ -1402,6 +1410,7 @@ func (s *session) removePlayerAuraFromStack(spellID uint32, casterGUID uint64) b
 		return true
 	}
 	s.sendAuraUpdateWithStack(slot, spellID, false, positive, maxDuration, remaining, count)
+	s.recalcAfterAuraAmountChange(aura, maxima)
 	return false
 }
 

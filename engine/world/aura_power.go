@@ -1,6 +1,9 @@
 package world
 
-import "math"
+import (
+	"context"
+	"math"
+)
 
 // Aura-driven max-power arms: AuraEffect::HandleAuraModIncreaseEnergy
 // (SpellAuraEffects.cpp:3686 — aura type 35, SPELL_AURA_MOD_INCREASE_ENERGY)
@@ -173,6 +176,70 @@ func (s *session) applyPowerAuraArms(spellID, auraType uint32, misc int32, amoun
 		cur = 0
 	}
 	s.player.Powers[powerIdx] = clampPowerToMax(uint32(cur), newMax)
+}
+
+// capturePowerPctMaxima snapshots the effective max for every power a
+// 132 effect of spellID keys, before a merge/stack move rescales the
+// aura's amounts. Callers must not hold castMu (loadedAuras locks it).
+func (s *session) capturePowerPctMaxima(spellID uint32) map[int]uint32 {
+	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
+		return nil
+	}
+	spell, found, err := s.server.Data.Spell(spellID)
+	if err != nil || !found {
+		return nil
+	}
+	var out map[int]uint32
+	for _, eff := range spell.Effects {
+		if eff.Aura != spellAuraModIncreaseEnergyPercent {
+			continue
+		}
+		p := int(eff.MiscValue)
+		if p < 0 || p >= len(s.player.Powers) {
+			continue
+		}
+		if out == nil {
+			out = make(map[int]uint32)
+		}
+		if _, ok := out[p]; !ok {
+			out[p] = s.effectiveMaxPower(p)
+		}
+	}
+	return out
+}
+
+// shiftPowerByCapturedMaxima is the ChangeAmount half of
+// HandleAuraModIncreaseEnergyPercent (SpellAuraEffects.cpp:3698-3727):
+// after a merge/stack move, current power shifts by the max-power
+// delta against the pre-change capture, clamped like ModifyPower.
+func (s *session) shiftPowerByCapturedMaxima(old map[int]uint32) {
+	if s == nil || s.player == nil {
+		return
+	}
+	for p, oldMax := range old {
+		newMax := s.effectiveMaxPower(p)
+		cur := int64(s.player.Powers[p]) + int64(newMax) - int64(oldMax)
+		if cur < 0 {
+			cur = 0
+		}
+		s.player.Powers[p] = clampPowerToMax(uint32(cur), newMax)
+	}
+}
+
+// recalcAfterAuraAmountChange is the player ChangeAmount refold for a
+// stack move that survives (dispel/remove-from-stack/mod-stacks): the
+// stat/resistance rebuild the merge leg runs, plus the 132
+// current-power shift against the pre-change capture. Callers must
+// not hold castMu.
+func (s *session) recalcAfterAuraAmountChange(aura *activeAura, maxima map[int]uint32) {
+	if s == nil || s.player == nil || aura == nil {
+		return
+	}
+	if s.auraTouchesStats(aura) || s.auraTouchesResistance(aura) {
+		_ = s.calculatePlayerStats(context.Background(), s.player)
+	}
+	s.shiftPowerByCapturedMaxima(maxima)
+	s.sendPlayerUpdate()
 }
 
 // removePowerAuraArms runs the current-power half of the max-power-aura

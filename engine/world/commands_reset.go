@@ -236,6 +236,11 @@ func (s *session) handleResetLevel(ctx context.Context, args []string) bool {
 	t.resetStatsOrLevelHelperLegs()
 	t.player.Level = startLevel // Player::SetLevel(startLevel)
 	t.player.XP = 0             // Player::SetXP(0)
+	// SetLevel character-cache leg (Unit.cpp:9552): persist for the
+	// DB-backed readers, like .character level online.
+	if chars := s.server.CharactersStore; chars != nil {
+		_, _ = chars.ExecStatement(ctx, database.StatementID("CHAR_UPD_LEVEL"), startLevel, t.player.GUID)
+	}
 	// Player::GiveLevel (Player.cpp:2747): the reset re-runs
 	// InitGlyphsForLevel; recompute from 0 so the dropped levels
 	// also drop their unlocked glyph slots.

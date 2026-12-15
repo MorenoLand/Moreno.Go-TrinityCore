@@ -20,10 +20,11 @@
 -- Gluth is found — timer accumulates 100ms per ev7 tick (C++ diff);
 -- over 1600ms with dist2d to Gluth > 10.0 and CanFreeMove ->
 -- MoveTo(0, gluth position), timer reset; dist2d <= 10.0 ->
--- StopMoving every tick. CanFreeMove twin is not-rooted/stunned
--- (Unit.cpp:9533 also excludes CONFUSED/FLEEING/IN_FLIGHT/
--- DISTRACTED, which have no Lua bridge — zombies never take those
--- states in this fight). The normal leg is melee, engine-driven.
+-- StopMoving every tick. CanFreeMove (Unit.cpp:9533) rides the
+-- HasUnitState bridge with the full mask (CONFUSED 0x800 |
+-- FLEEING 0x80 | IN_FLIGHT 0x100 | ROOT 0x400 | STUNNED 0x8 |
+-- DISTRACTED 0x1000); the owner leg is vacuous (instance spawn,
+-- ownerless). The normal leg is melee, engine-driven.
 -- DELTAS: GetData(DATA_ZOMBIE_STATE) has no C++ caller in the file
 -- (defined but never read); the 1600ms animation-cycle comment
 -- (:421) is modeled by the timer start (1000 on SetData, first
@@ -109,7 +110,7 @@ local function chowAIUpdate(event, creature)
     end
     st.timer = st.timer + 100
     if st.timer > 1600 and creature:GetDistance2d(gluth) > 10.0
-            and not creature:IsRooted() and not creature:IsStunned() then
+            and not creature:HasUnitState(0x1D88) then
         creature:MoveTo(0, gluth:GetX(), gluth:GetY(), gluth:GetZ())
         st.timer = 0
     end

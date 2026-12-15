@@ -125,6 +125,7 @@ const (
 	spellAttr6LimitPctHealingMods          uint32 = 0x08000000 // SPELL_ATTR6_LIMIT_PCT_HEALING_MODS (SharedDefines.h:661) — ATTR6 is Go's AttributesEx6
 	spellAttr6IgnoreCategoryCooldownMods   uint32 = 0x80000000 // SPELL_ATTR6_IGNORE_CATEGORY_COOLDOWN_MODS (SharedDefines.h:665) — ATTR6 is Go's AttributesEx6
 	spellAttr6CanTargetInvisible           uint32 = 0x00002000 // SPELL_ATTR6_CAN_TARGET_INVISIBLE (SharedDefines.h:647) — ATTR6 is Go's AttributesEx6 (Spell.dbc field 10 = AttributesExF)
+	spellAttr6CantTargetCrowdControlled    uint32 = 0x00000100 // SPELL_ATTR6_CANT_TARGET_CROWD_CONTROLLED (SharedDefines.h:642)
 	spellAttr1DispelAurasOnImmunity        uint32 = 0x00008000 // SPELL_ATTR1_DISPEL_AURAS_ON_IMMUNITY (SharedDefines.h:464) — ATTR1 is Go's AttributesEx (Spell.dbc field 5)
 	spellAttr2UnaffectedByAuraSchoolImmune uint32 = 0x04000000 // SPELL_ATTR2_UNAFFECTED_BY_AURA_SCHOOL_IMMUNE (SharedDefines.h:512) — ATTR2 is Go's AttributesEx1
 	spellAttr2DamageReducedShield          uint32 = 0x00200000 // SPELL_ATTR2_DAMAGE_REDUCED_SHIELD (SharedDefines.h:507) — ATTR2 is Go's AttributesEx1
@@ -1780,7 +1781,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 			targets = targets[:maxTargets]
 		}
 	}
-	return targets
+	return s.server.filterCantTargetCrowdControlled(spell, s.player.Map, s.player.InstanceID, targets, target.UnitGUID)
 }
 
 // spellAffectedBySpellFamilyMask mirrors SpellInfo::IsAffected (SpellInfo.cpp:1305)
@@ -3588,15 +3589,12 @@ func (s *session) handleCastSpell(ctx context.Context, payload []byte) bool {
 		}
 	}
 
-	// Implicit crowd-control gate (SpellInfo::CheckTarget, SpellInfo.cpp:1718-1720):
-	// documented no-bridge. SPELL_ATTR6_CANT_TARGET_CROWD_CONTROLLED
-	// (0x00000100, SharedDefines.h:642) with !unitTarget->CanFreeMove()
-	// rejects crowd-controlled units — but only for implicit targets (chain
-	// and area targeting). handleCastSpell processes explicit client targets
-	// and Go has no CanFreeMove model (no root/snare/stun query on the
-	// target), so the arm has nothing to consult. Sits after the dead-target
-	// gate (1715-1716, bridged at the gauntlet above and in the completion
-	// path) in C++ CheckTarget order.
+	// Implicit crowd-control gate (SpellInfo::CheckTarget,
+	// SpellInfo.cpp:1718-1720): SPELL_ATTR6_CANT_TARGET_CROWD_
+	// CONTROLLED with !CanFreeMove rejects implicit targets only —
+	// handleCastSpell's explicit target is exempt, and the arm runs
+	// in the implicit collectors (filterCantTargetCrowdControlled,
+	// lua_unit_state.go).
 
 	// Target creature-type gate (SpellInfo::CheckTarget, SpellInfo.cpp:1728):
 	// sits ahead of the aura-state/aura-spell gates in C++ CheckTarget order.
@@ -11136,32 +11134,33 @@ func (s *session) applySchoolDMGFamilyArms(effCtx context.Context, spell wotlk.S
 	// SpellFamilyFlags[1] & 0x1). The dazed leg scans the
 	// target's SPELL_AURA_MOD_DECREASE_SPEED auras for
 	// SpellIconID 15 with Dispel 0 and adds
-	// Effects[EFFECT_1].CalcValue() to the damage — bridged
-	// below via targetHasDazedAura; the earlier note
-	// blaming the CalculateSpellDamage standing delta was
-	// wrong (CalcValue is the no-caster flat value, not
-	// CalculateSpellDamage). The bonus stays on the
-	// direct-bonus path (C++ leaves apply_direct_bonus
-	// true), so executeSpellDamage's
-	// SpellDamageBonusDone/Taken legs cover it. The weapon
-	// leg adds a ranged weapon damage roll
-	// (GetWeaponDamageRange(RANGED_ATTACK) summed over the
-	// damage slots) plus GetAmmoDPS() *
-	// GetAttackTime(RANGED_ATTACK) * 0.001f — blocked on
-	// the missing ranged weapon-damage model (AmmoDPS is
-	// modeled in player_state.go, but no weapon damage
-	// range exists anywhere in the tree). The npcbot arm
-	// is structural (no npcbot model). The C++ else-if
-	// with the Gore arm above (663-668) cannot misroute:
-	// Gore-flagged spells carry no Steady Shot flag.
-	// SCHOOL_DAMAGE (effect 2) only — the weapon-damage
-	// effects in this case route to different C++ handlers.
+	// Effects[EFFECT_1].CalcValue(). The weapon leg
+	// (SpellEffects.cpp:688-706) adds irand over the raw
+	// ranged rows summed over both damage slots
+	// (GetWeaponDamageRange(RANGED_ATTACK), snapshotted as
+	// RawRangedMin/MaxDamage before the ammo/RAP legs) plus
+	// int32(GetAmmoDPS() * GetAttackTime(RANGED_ATTACK) *
+	// 0.001f). The npcbot arm is structural (no npcbot
+	// model); the Gore else-if cannot misroute (Gore-flagged
+	// spells carry no Steady Shot flag). SCHOOL_DAMAGE
+	// (effect 2) only.
 	if eff.Effect == 2 && s.player != nil &&
 		spell.SpellFamilyName == spellFamilyHunter && spell.SpellFamilyFlags[1]&0x1 != 0 &&
-		len(spell.Effects) > 1 && s.targetHasDazedAura(effCtx, effectTarget) {
-		if bonus := spell.Effects[1].CalcValue(); bonus != 0 {
-			targetDamage = uint32(max(int64(0), int64(targetDamage)+int64(bonus)))
+		len(spell.Effects) > 1 {
+		if s.targetHasDazedAura(effCtx, effectTarget) {
+			if bonus := spell.Effects[1].CalcValue(); bonus != 0 {
+				targetDamage = uint32(max(int64(0), int64(targetDamage)+int64(bonus)))
+			}
 		}
+		dmgMin := int32(s.player.RawRangedMinDamage)
+		dmgMax := int32(s.player.RawRangedMaxDamage)
+		weaponRoll := dmgMin
+		if dmgMax > dmgMin {
+			weaponRoll = dmgMin + int32(rand.IntN(int(dmgMax-dmgMin)+1))
+		}
+		rangedTime := s.getHastedRangedSpeed(time.Duration(s.player.RangedAttackTime) * time.Millisecond)
+		ammoLeg := int32(s.player.AmmoDPS * float32(rangedTime/time.Millisecond) * 0.001)
+		targetDamage = uint32(max(int64(0), int64(targetDamage)+int64(weaponRoll)+int64(ammoLeg)))
 	}
 	// Spell::EffectSchoolDMG (SpellEffects.cpp:515-524): the
 	// Wrath arm (Druid family, SpellFamilyFlags[0] &
@@ -11297,12 +11296,32 @@ func (s *session) applySchoolDMGFamilyArms(effCtx context.Context, spell wotlk.S
 	}
 	// Spell::EffectSchoolDMG (SpellEffects.cpp:734-759): the Paladin arms.
 	// Hammer of the Righteous (735-752, SpellFamilyFlags[1] &
-	// 0x00040000) stays a documented no-bridge: it sums
-	// CalculateMinMaxDamage(BASE_ATTACK) over the weapon's damage
-	// slots for the weapon DPS and adds CalculateSpellDamage(EFFECT_2)
-	// * average * 1000 / GetAttackTime(BASE_ATTACK) — blocked on
-	// the missing weapon-damage model and the CalculateSpellDamage
-	// standing delta.
+	// 0x00040000): CalculateMinMaxDamage(BASE_ATTACK, normalized=
+	// false, addTotalPct=false) summed over both damage slots —
+	// row 0 composes ((weapon + AP/14*max(speed,0.25)) + flat13/
+	// enchant) with no TOTAL_PCT, row 1 rides raw
+	// (StatSystem.cpp:519-530) — average * CalculateSpellDamage
+	// (EFFECT_2) * 1000 / GetAttackTime(BASE_ATTACK), integer
+	// division truncating like C++.
+	if eff.Effect == 2 && s.player != nil &&
+		spell.SpellFamilyName == spellFamilyPaladin && spell.SpellFamilyFlags[1]&0x00040000 != 0 &&
+		len(spell.Effects) > 2 {
+		attackTime := s.getHastedMeleeSpeed(time.Duration(s.player.AttackTime)*time.Millisecond, false)
+		speedMod := float64(attackTime/time.Millisecond) / 1000.0
+		if speedMod < 0.25 {
+			speedMod = 0.25
+		}
+		apLeg := float64(s.totalAttackPowerValue(false)) / 14.0 * speedMod
+		flat := float64(s.meleeDamageDoneFlat(effCtx, protocol.BaseAttack)) + s.meleeEnchantDamageFlat(effCtx, protocol.BaseAttack)
+		row0Min := float64(s.player.MinDamage-s.player.MinSecondDamage) + apLeg + flat
+		row0Max := float64(s.player.MaxDamage-s.player.MaxSecondDamage) + apLeg + flat
+		average := (row0Min + float64(s.player.MinSecondDamage) + row0Max + float64(s.player.MaxSecondDamage)) / 2
+		count := spell.Effects[2].CalcValue()
+		if attackTime > 0 {
+			bonus := count * int32(average*1000) / int32(attackTime/time.Millisecond)
+			targetDamage = uint32(max(int64(0), int64(targetDamage)+int64(bonus)))
+		}
+	}
 	// Shield of Righteousness (754-759, SpellFamilyFlags[EFFECT_1]
 	// & 0x100000): damage += CalculatePct(GetShieldBlockValue(
 	// level*29.5, level*39.5), Effects[EFFECT_1].CalcValue()) —
@@ -35817,15 +35836,18 @@ func (s *session) executeSpellHealInternal(ctx context.Context, targetGUID uint6
 			s.server.broadcastCreatureValuesUpdateInInstance(creatureMap, creatureInstance, targetGUID, map[int]uint32{unitFieldHealth: newHealth})
 		}
 	} else if targetSess.player.Health > 0 && !targetSess.isDeadOrGhost() {
-		if targetSess.player.Health < targetSess.player.MaxHealth {
+		// ModifyHealth clamps to the aura-inclusive field max
+		// (Unit.cpp:8536-8545 via SetHealth), not the base state max.
+		maxHealth := targetSess.effectiveMaxHealth()
+		if targetSess.player.Health < maxHealth {
 			effectiveHeal = heal
-			if missing := targetSess.player.MaxHealth - targetSess.player.Health; effectiveHeal > missing {
+			if missing := maxHealth - targetSess.player.Health; effectiveHeal > missing {
 				effectiveHeal = missing
 			}
 		}
 		targetSess.player.Health += heal
-		if targetSess.player.Health > targetSess.player.MaxHealth {
-			targetSess.player.Health = targetSess.player.MaxHealth
+		if targetSess.player.Health > maxHealth {
+			targetSess.player.Health = maxHealth
 		}
 	}
 	// Unit::DealHeal (Unit.cpp:6311-6335): ACHIEVEMENT_CRITERIA_TYPE_HEALING_DONE
@@ -40489,6 +40511,7 @@ func (s *session) refreshCommandAura(spellID, durationMs uint32) bool {
 	// taking castMu, like the live merge arm.
 	modOwner := s.server.spellModOwnerSession(s.player.Map, s.player.InstanceID, s.playerGUID)
 	maxCharges := calcAuraMaxChargesFor(spell, modOwner, modOwner != nil && modOwner == s)
+	mergePowerMaxima := s.capturePowerPctMaxima(spellID)
 	s.castMu.Lock()
 	existing, ok := s.activeAuras[spellID]
 	if !ok || existing == nil || existing.Stopped || existing.CasterGUID != s.playerGUID {
@@ -40562,6 +40585,7 @@ func (s *session) refreshCommandAura(spellID, durationMs uint32) bool {
 	if statsDirty || resistDirty {
 		_ = s.calculatePlayerStats(context.Background(), s.player)
 	}
+	s.shiftPowerByCapturedMaxima(mergePowerMaxima)
 	s.refreshSpellModValues(existing)
 	if resetPeriodic && periodMs > 0 {
 		s.schedulePlayerPeriodicTickInitial(existing, periodMs, periodicTickInitialDelay(spell, periodMs))
@@ -45566,6 +45590,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				amount = uint32(int32(amount) - glyphAmt)
 			}
 		}
+		// 132 ChangeAmount capture: pre-merge effective maxima for
+		// the merge arms below (castMu must not be held).
+		mergePowerMaxima := targetSess.capturePowerPctMaxima(spell.ID)
 		targetSess.castMu.Lock()
 		if targetSess.auras == nil {
 			targetSess.auras = make(map[uint32]struct{})
@@ -45629,6 +45656,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 				existing.EffectMask |= spellEffectMask(spell, eff)
 				targetSess.castMu.Unlock()
+				targetSess.shiftPowerByCapturedMaxima(mergePowerMaxima)
 				if newEffectBit {
 					// AuraEffect::HandleAuraModStun (SpellAuraEffects.cpp:2825)
 					// -> SetControlled(STUNNED) -> CastStop (Unit.cpp:11492)
@@ -45827,6 +45855,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			if mergeResistDirty {
 				_ = targetSess.calculatePlayerStats(ctx, targetSess.player)
 			}
+			// 132 ChangeAmount current-power shift (the fresh-apply
+			// and remove legs already ran it; the merge leg did not).
+			targetSess.shiftPowerByCapturedMaxima(mergePowerMaxima)
 			// AuraScript::DoEffectCalcAmount (AuraEffect::CalculateAmount,
 			// SpellAuraEffects.cpp:425-539): a re-cast's first effect
 			// refreshes its amount through SetStackAmount, which C++
@@ -47086,6 +47117,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 			existing.EffectMask |= spellEffectMask(spell, eff)
 			s.server.auraMu.Unlock()
+			// ChangeAmount derived-field refold, later-effects twin
+			// of the first-merge leg below.
+			if s.server != nil {
+				s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
+			}
 			if newEffectBit && (eff.Aura == spellAuraModConfuse || eff.Aura == spellAuraModStun) && s.server != nil {
 				controlled := s.server.creatureHasLiveAuraEffectType(targetKey, spellAuraModConfuse)
 				if !controlled {
@@ -47272,6 +47308,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			} else if s.server != nil {
 				s.server.applyCreatureControlVehicleSeatChange(ctx, targetKey.Map, targetKey.InstanceID, targetGUID, casterGUID, int8(int32(amount)-1))
 			}
+		}
+		// ChangeAmount derived-field refold (pet stats/maxima/AP/
+		// damage, armor/resistances): the merge rescaled the amounts
+		// but only the fresh-apply/remove legs rewrote the fields.
+		if s.server != nil {
+			s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
 		}
 		return
 	}

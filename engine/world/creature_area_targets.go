@@ -1401,6 +1401,8 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 func (s *Server) creatureAIAreaEnemyTargets(ctx context.Context, motion *creatureMotion, spell wotlk.Spell, victim *playerPos, destX, destY, destZ float32, hasDest bool) ([]*playerPos, []uint64) {
 	players := s.creatureAIAreaEnemyPlayers(ctx, motion, spell, victim, destX, destY, destZ, hasDest)
 	creatures := s.creatureAIAreaEnemyCreatures(ctx, motion, spell, victim, destX, destY, destZ, hasDest)
+	players = s.filterCantTargetCrowdControlledPlayers(spell, motion.Map, motion.InstanceID, players, 0)
+	creatures = s.filterCantTargetCrowdControlled(spell, motion.Map, motion.InstanceID, creatures, 0)
 	maxTargets := spell.MaxTargets
 	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(motion), spellAuraModMaxAffectedTargets, spell))
 	if maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
@@ -1501,7 +1503,7 @@ func (s *Server) creatureEnemyConeTargets(ctx context.Context, motion *creatureM
 		seen[guid] = struct{}{}
 		targets = append(targets, guid)
 	}
-	return targets
+	return s.filterCantTargetCrowdControlled(spell, motion.Map, motion.InstanceID, targets, 0)
 }
 
 // creatureAIAreaAllyTargets is the ally twin of
@@ -1511,6 +1513,8 @@ func (s *Server) creatureEnemyConeTargets(ctx context.Context, motion *creatureM
 func (s *Server) creatureAIAreaAllyTargets(ctx context.Context, motion *creatureMotion, spell wotlk.Spell, victim *playerPos, owner *session, destX, destY, destZ float32, hasDest bool) ([]*playerPos, []uint64, map[uint64]uint8) {
 	players, playerChecks := s.creatureAIAreaAllyPlayers(ctx, motion, spell, victim, owner, destX, destY, destZ, hasDest)
 	creatures, creatureChecks := s.creatureAIAreaAllyCreatures(ctx, motion, spell, victim, owner, destX, destY, destZ, hasDest)
+	players = s.filterCantTargetCrowdControlledPlayers(spell, motion.Map, motion.InstanceID, players, 0)
+	creatures = s.filterCantTargetCrowdControlled(spell, motion.Map, motion.InstanceID, creatures, 0)
 	maxTargets := spell.MaxTargets
 	maxTargets += uint32(creatureTotalAuraModifierByAffectMask(s, creatureAuraKeyForMotion(motion), spellAuraModMaxAffectedTargets, spell))
 	if maxTargets > 0 && uint32(len(players))+uint32(len(creatures)) > maxTargets {
@@ -1839,7 +1843,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		}
 		checks = keptChecks
 	}
-	return players, creatures, checks
+	return s.filterCantTargetCrowdControlledPlayers(spell, motion.Map, motion.InstanceID, players, explicitGUID), s.filterCantTargetCrowdControlled(spell, motion.Map, motion.InstanceID, creatures, explicitGUID), checks
 }
 
 // applyInlineCreatureSpellHit runs the per-hit legs of the inline AI

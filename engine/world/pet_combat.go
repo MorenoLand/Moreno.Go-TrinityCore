@@ -9971,10 +9971,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			refreshLaterAuraEffectBasepoints(previous, spell, effect, uint32(amount))
 			previous.EffectMask |= spellEffectMask(spell, effect)
 			s.server.auraMu.Unlock()
-			s.server.recomputePetDerivedOnStatAuraChange(targetKey, spell.ID, true, nil)
-			s.server.recomputePetAttackPowerOnAuraChange(targetKey, spell.ID)
-			s.server.recomputePetDamageFieldsOnAuraChange(targetKey, spell.ID)
-			s.server.recomputeCreatureArmorOnAuraChange(targetKey, spell.ID)
+			s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
 			recalculateScale()
 			return true
 		}
@@ -10018,10 +10015,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		}
 		slot := previous.Slot
 		s.server.auraMu.Unlock()
-		s.server.recomputePetDerivedOnStatAuraChange(targetKey, spell.ID, true, nil)
-		s.server.recomputePetAttackPowerOnAuraChange(targetKey, spell.ID)
-		s.server.recomputePetDamageFieldsOnAuraChange(targetKey, spell.ID)
-		s.server.recomputeCreatureArmorOnAuraChange(targetKey, spell.ID)
+		s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
 		if resetPeriodic && previous.PeriodMs > 0 {
 			s.scheduleCreaturePeriodicTickInitial(previous, previous.PeriodMs, periodicTickInitialDelay(spell, previous.PeriodMs))
 		}
@@ -10388,8 +10382,8 @@ func (s *session) executePetSpellHeal(ctx context.Context, caster *creatureMotio
 			heal = 0
 		}
 		newHealth := targetSess.player.Health + heal
-		if newHealth > targetSess.player.MaxHealth {
-			newHealth = targetSess.player.MaxHealth
+		if maxHealth := targetSess.effectiveMaxHealth(); newHealth > maxHealth {
+			newHealth = maxHealth
 		}
 		targetSess.player.Health = newHealth
 		targetSess.sendPlayerUpdate()

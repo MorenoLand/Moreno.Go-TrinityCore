@@ -222,6 +222,43 @@ func (s *session) rebroadcastPetArmorForOwner(ctx context.Context) {
 // alone — C++ has no offline-owner concept (the pet is dismissed with the
 // owner). Callers must not hold auraMu or motionMu.
 func (s *Server) recomputePetDerivedOnStatAuraChange(key creatureAuraKey, spellID uint32, apply bool, removed *activeAura) {
+	s.recomputePetDerivedOnStatAuraChangeHalves(key, spellID, apply, removed, nil)
+}
+
+// recomputeCreatureDerivedOnAuraAmountChange is the ChangeAmount twin
+// (AuraEffect::ChangeAmount, SpellAuraEffects.cpp:662-683): a merge or
+// stack move rescales the aura's amounts, so every derived field the
+// fresh-apply/remove legs rewrite (pet stats/maxima, pet AP, pet
+// damage fields, armor/resistances) refolds from the live amounts.
+// The flat-health heal/drop delta of a stack move stays unmodeled
+// (halves.flatHealth = 0); the 133 pct re-anchor and the 132
+// current-power max-delta shift ride the halves flags.
+func (s *Server) recomputeCreatureDerivedOnAuraAmountChange(key creatureAuraKey, spellID uint32) {
+	if s == nil || s.Data == nil || key.GUID == 0 || spellID == 0 {
+		return
+	}
+	spell, found, err := s.Data.Spell(spellID)
+	if err != nil || !found {
+		return
+	}
+	var halves auraHealthPowerHalves
+	for _, eff := range spell.Effects {
+		switch eff.Aura {
+		case spellAuraModIncreaseHealthPercent:
+			halves.hasHealthPct = true
+		case spellAuraModIncreaseEnergyPercent:
+			if eff.MiscValue >= 0 && eff.MiscValue < 7 {
+				halves.powerPct[eff.MiscValue] = true
+			}
+		}
+	}
+	s.recomputePetDerivedOnStatAuraChangeHalves(key, spellID, true, nil, &halves)
+	s.recomputePetAttackPowerOnAuraChange(key, spellID)
+	s.recomputePetDamageFieldsOnAuraChange(key, spellID)
+	s.recomputeCreatureArmorOnAuraChange(key, spellID)
+}
+
+func (s *Server) recomputePetDerivedOnStatAuraChangeHalves(key creatureAuraKey, spellID uint32, apply bool, removed *activeAura, halvesOverride *auraHealthPowerHalves) {
 	if s == nil || s.Data == nil || key.GUID == 0 || spellID == 0 {
 		return
 	}
@@ -234,6 +271,9 @@ func (s *Server) recomputePetDerivedOnStatAuraChange(key creatureAuraKey, spellI
 		return
 	}
 	halves := s.creatureAuraHealthPowerHalves(key, spell, spellID, apply, removed)
+	if halvesOverride != nil {
+		halves = *halvesOverride
+	}
 	if !motionIsPet(motion) {
 		s.recomputeCreatureHealthPowerOnAuraChange(key, motion, halves, apply)
 		return
@@ -248,6 +288,10 @@ func (s *Server) recomputePetDerivedOnStatAuraChange(key creatureAuraKey, spellI
 	oldMaxHealth, oldMaxMana := motion.MaxHealth, motion.MaxMana
 	curFocus, oldMaxFocus := motion.Powers[2], motion.MaxPowers[2]
 	curEnergy, oldMaxEnergy := motion.Powers[3], motion.MaxPowers[3]
+	var curExtra, oldMaxExtra [7]uint32
+	for _, p := range []int{1, 4, 5, 6} {
+		curExtra[p], oldMaxExtra[p] = motion.Powers[p], motion.MaxPowers[p]
+	}
 	s.motionMu.Unlock()
 	var healthPct float64
 	if oldMaxHealth > 0 && curHealth > 0 {
@@ -312,6 +356,37 @@ func (s *Server) recomputePetDerivedOnStatAuraChange(key creatureAuraKey, spellI
 	newMaxEnergy := (createEnergy + float64(energyFlat)) * energyTotalPct
 	if newMaxEnergy < 0 {
 		newMaxEnergy = 0
+	}
+	// Guardian::UpdateMaxPower for the remaining powers (rage 1,
+	// happiness 4, rune 5, runic power 6): C++ runs it whenever a
+	// 35/132 aura keyed to that power applies/removes
+	// (Unit::UpdateUnitMod -> GetPowerTypeByAuraGroup, Unit.cpp:9323),
+	// over GetCreatePowerValue (rage/runic 1000, happiness 1050000
+	// hunter-only, rune 0; Unit.cpp:9679-9704). Gated per slot on
+	// this spell actually carrying such an effect, so an unrelated
+	// stat aura never stamps a rage bar onto the pet.
+	var extraTouched [7]bool
+	var newMaxExtra [7]float64
+	for _, eff := range spell.Effects {
+		if eff.Aura != spellAuraModIncreaseEnergy && eff.Aura != spellAuraModIncreaseEnergyPercent {
+			continue
+		}
+		switch eff.MiscValue {
+		case 1, 4, 5, 6:
+			extraTouched[eff.MiscValue] = true
+		}
+	}
+	for _, p := range []int{1, 4, 5, 6} {
+		if !extraTouched[p] {
+			continue
+		}
+		create := float64(getCreatePowerValue(uint32(p), petType == petTypeHunter, 0))
+		flat, totalPct := s.creaturePowerAuraMods(key, uint32(p))
+		v := (create + float64(flat)) * totalPct
+		if v < 0 {
+			v = 0
+		}
+		newMaxExtra[p] = v
 	}
 	// The 137 stamina tail (SpellAuraEffects.cpp:3570-3572): a
 	// SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE aura touching stamina on a
@@ -427,9 +502,36 @@ func (s *Server) recomputePetDerivedOnStatAuraChange(key creatureAuraKey, spellI
 	m.Powers[0], m.MaxPowers[0] = newMana, uint32(newMaxMana)
 	m.Powers[2], m.MaxPowers[2] = newFocus, uint32(newMaxFocus)
 	m.Powers[3], m.MaxPowers[3] = newEnergy, uint32(newMaxEnergy)
+	var newExtra [7]uint32
+	for _, p := range []int{1, 4, 5, 6} {
+		if !extraTouched[p] {
+			continue
+		}
+		newCur := curExtra[p]
+		if halves.powerPct[p] {
+			// 132 current shift, same arm as mana/focus/energy above.
+			if np := int64(newCur) + int64(newMaxExtra[p]) - int64(oldMaxExtra[p]); np < 0 {
+				newCur = 0
+			} else if np > int64(newMaxExtra[p]) {
+				newCur = uint32(newMaxExtra[p])
+			} else {
+				newCur = uint32(np)
+			}
+		} else if newCur > uint32(newMaxExtra[p]) {
+			newCur = uint32(newMaxExtra[p])
+		}
+		newExtra[p] = newCur
+		m.Powers[p], m.MaxPowers[p] = newCur, uint32(newMaxExtra[p])
+	}
 	mapID, instanceID, petGUID := m.Map, m.InstanceID, m.GUID
 	s.motionMu.Unlock()
 	fields := map[int]uint32{unitFieldHealth: newHealth, unitFieldMaxHealth: uint32(newMaxHealth), unitFieldPower1: newMana, unitFieldMaxPower1: uint32(newMaxMana), unitFieldPower1 + 2: newFocus, unitFieldMaxPower1 + 2: uint32(newMaxFocus), unitFieldPower1 + 3: newEnergy, unitFieldMaxPower1 + 3: uint32(newMaxEnergy)}
+	for _, p := range []int{1, 4, 5, 6} {
+		if extraTouched[p] {
+			fields[unitFieldPower1+p] = newExtra[p]
+			fields[unitFieldMaxPower1+p] = uint32(newMaxExtra[p])
+		}
+	}
 	for index, value := range owner.petGuardianFieldStats(m, entry, petType, petID) {
 		fields[unitFieldStat0+index] = value
 	}
