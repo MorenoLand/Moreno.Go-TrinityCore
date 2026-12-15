@@ -1,6 +1,9 @@
 package world
 
-import "math"
+import (
+	"context"
+	"math"
+)
 
 const unitFieldCharmedBy = 12 // UNIT_FIELD_CHARMEDBY (UpdateFields.h)
 
@@ -91,11 +94,30 @@ func (s *Server) setCreatureOwnerGUID(motion *creatureMotion, owner uint64) {
 // notify flag set always carries.
 func (s *Server) creatureOwnerNotifyFields(motion *creatureMotion) map[int]uint32 {
 	owner := motionOwnerGUID(motion)
+	// Unit::UpdateDamagePhysical (StatSystem.cpp:62-92) fields carry the
+	// TOTAL_VALUE/TOTAL_PCT aura legs; the motion rows are the raw weapon
+	// range. Pets compose through Guardian::UpdateDamagePhysical
+	// (petPhysicalDamageRange); other creatures through
+	// Creature::CalculateMinMaxDamage's ((weapon + flat13) * pct79) with
+	// the script mainhand multiplier in the same TOTAL_PCT group.
+	minDmg, maxDmg := float64(motion.MinDamage), float64(motion.MaxDamage)
+	if motionIsPet(motion) {
+		minDmg, maxDmg = s.petPhysicalDamageRange(s.playerSessionForGUID(motion.OwnerGUID), motion)
+	} else {
+		key := creatureAuraKeyForMotion(motion)
+		flat := float64(s.creatureAuraDamageDoneFlat(key))
+		pct := s.creatureAuraDamageDonePct(key)
+		if mp := motion.DamageMainhandPct; mp != 0 && mp != 1.0 {
+			pct *= mp
+		}
+		minDmg = (minDmg + flat) * pct
+		maxDmg = (maxDmg + flat) * pct
+	}
 	fields := map[int]uint32{
 		unitFieldSummonedBy:      uint32(owner),
 		unitFieldSummonedBy + 1:  uint32(owner >> 32),
-		unitFieldMinDamage:       math.Float32bits(motion.MinDamage),
-		unitFieldMaxDamage:       math.Float32bits(motion.MaxDamage),
+		unitFieldMinDamage:       math.Float32bits(float32(minDmg)),
+		unitFieldMaxDamage:       math.Float32bits(float32(maxDmg)),
 		unitFieldPetExperience:   motion.Experience,
 		unitFieldPetNextLevelExp: motion.PetNextLevelXP,
 		unitFieldDynamicFlags:    motion.DynamicFlags,
@@ -122,9 +144,8 @@ func (s *Server) creatureOwnerNotifyFields(motion *creatureMotion) map[int]uint3
 // cleared owner sends no owner packet, and a new owner player with
 // this player at client (the visiblePlayers set is the HaveAtClient
 // twin) additionally receives the UF_FLAG_OWNER notify block built
-// from the modeled state fields. DELTA: aura-folded damage/AP
-// multipliers and resistance buff mods stay out; the raw state values
-// ride instead.
+// from the modeled state fields. DELTA: aura-folded AP multipliers and
+// resistance buff mods stay out; the raw state values ride instead.
 func (s *session) setPlayerOwnerGUID(owner uint64) {
 	if s == nil || s.player == nil || s.player.SummonedByGUID == owner {
 		return
@@ -145,7 +166,7 @@ func (s *session) setPlayerOwnerGUID(owner uint64) {
 	if !atClient {
 		return
 	}
-	packet, err := s.server.buildPlayerValuesUpdate(s.playerGUID, playerOwnerNotifyFields(s.player))
+	packet, err := s.server.buildPlayerValuesUpdate(s.playerGUID, s.playerOwnerNotifyFields())
 	if err != nil || packet == nil {
 		return
 	}
@@ -153,25 +174,33 @@ func (s *session) setPlayerOwnerGUID(owner uint64) {
 }
 
 // playerOwnerNotifyFields is the player twin of
-// creatureOwnerNotifyFields over playerState.
-func playerOwnerNotifyFields(state *playerState) map[int]uint32 {
+// creatureOwnerNotifyFields over playerState. The damage fields compose
+// the TOTAL_VALUE/TOTAL_PCT aura legs live (playerDamageDisplayRanges),
+// matching Unit::UpdateDamagePhysical's baked fields.
+func (s *session) playerOwnerNotifyFields() map[int]uint32 {
+	state := s.player
+	minDmg, maxDmg, minOffDmg, maxOffDmg, minRangedDmg, maxRangedDmg := s.playerDamageDisplayRanges(context.Background())
+	apBase, apMods := s.attackPowerFieldSplit(false)
+	rapBase, rapMods := s.attackPowerFieldSplit(true)
 	fields := map[int]uint32{
-		unitFieldSummonedBy:        uint32(state.SummonedByGUID),
-		unitFieldSummonedBy + 1:    uint32(state.SummonedByGUID >> 32),
-		unitFieldMinDamage:         math.Float32bits(state.MinDamage),
-		unitFieldMaxDamage:         math.Float32bits(state.MaxDamage),
-		unitFieldMinOffhandDamage:  math.Float32bits(state.MinOffhandDamage),
-		unitFieldMaxOffhandDamage:  math.Float32bits(state.MaxOffhandDamage),
-		unitFieldPetExperience:     0,
-		unitFieldPetNextLevelExp:   0,
-		unitFieldDynamicFlags:      state.DynamicFlags,
-		unitFieldNPCFlags:          0,
-		unitFieldBaseHealth:        maxUint32(state.MaxHealth, 1),
-		unitFieldAttackPower:       state.AttackPower,
-		unitFieldRangedAttackPower: state.RangedAttackPower,
-		unitFieldMinRangedDamage:   math.Float32bits(state.MinRangedDamage),
-		unitFieldMaxRangedDamage:   math.Float32bits(state.MaxRangedDamage),
-		unitFieldResistances:       state.Armor,
+		unitFieldSummonedBy:            uint32(state.SummonedByGUID),
+		unitFieldSummonedBy + 1:        uint32(state.SummonedByGUID >> 32),
+		unitFieldMinDamage:             math.Float32bits(minDmg),
+		unitFieldMaxDamage:             math.Float32bits(maxDmg),
+		unitFieldMinOffhandDamage:      math.Float32bits(minOffDmg),
+		unitFieldMaxOffhandDamage:      math.Float32bits(maxOffDmg),
+		unitFieldPetExperience:         0,
+		unitFieldPetNextLevelExp:       0,
+		unitFieldDynamicFlags:          state.DynamicFlags,
+		unitFieldNPCFlags:              0,
+		unitFieldBaseHealth:            maxUint32(state.MaxHealth, 1),
+		unitFieldAttackPower:           uint32(apBase),
+		unitFieldAttackPowerMods:       uint32(apMods),
+		unitFieldRangedAttackPower:     uint32(rapBase),
+		unitFieldRangedAttackPowerMods: uint32(rapMods),
+		unitFieldMinRangedDamage:       math.Float32bits(minRangedDmg),
+		unitFieldMaxRangedDamage:       math.Float32bits(maxRangedDmg),
+		unitFieldResistances:           state.Armor,
 	}
 	for i := 0; i < 5; i++ {
 		fields[unitFieldStat0+i] = state.Stats[i]

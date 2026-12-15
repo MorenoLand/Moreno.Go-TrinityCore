@@ -2912,7 +2912,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	if rangedSpeedMod < 0.25 {
 		rangedSpeedMod = 0.25
 	}
-	rangedAPDelta := (float64(s.totalAttackPowerValue(true)) - float64(s.player.RangedAttackPower)) / 14.0 * rangedSpeedMod
+	rangedAPDelta := (float64(s.totalAttackPowerValue(true)) - float64(int32(s.player.RangedAttackPower))) / 14.0 * rangedSpeedMod
 	// EffectWeaponDmg tail (SpellEffects.cpp:3458-3466): the auto-shot
 	// spell proto rides MeleeDamageBonusDone (school leg keyed on the
 	// spell school, class scripts affected-on-spell), then

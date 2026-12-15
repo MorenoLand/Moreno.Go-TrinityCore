@@ -771,7 +771,8 @@ func (s *session) petOwnerIntellectManaBonus(entry uint32) uint32 {
 // owner bonus. motion.Stats stays the raw DB create-stat (the
 // petGuardianStat base); these fed values go to the UNIT_FIELD_STAT0+index
 // broadcasts at the pet stat-compute points (summon, level-up, owner-stat
-// change). Like the C++ int32 cast, negative totals wrap into uint32 bits.
+// change). SetStat routes through SetStatInt32Value (Object.cpp:764-770),
+// so negative totals clamp at 0 rather than wrapping.
 func (s *session) petGuardianFieldStats(motion *creatureMotion, entry uint32, petType uint8, petNumber uint32) [5]uint32 {
 	return s.petGuardianFieldStatsWithStaminaScale(motion, entry, petType, petNumber, s.petOwnerStaminaScale(entry, petType, petNumber))
 }
@@ -802,6 +803,9 @@ func (s *session) petGuardianFieldStatsWithStaminaScale(motion *creatureMotion, 
 			v += staminaBonus
 		case 3:
 			v += intellectBonus
+		}
+		if v < 0 {
+			v = 0
 		}
 		out[stat] = uint32(int32(v))
 	}

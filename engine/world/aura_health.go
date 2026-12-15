@@ -107,7 +107,7 @@ func (s *session) effectiveMaxHealth() uint32 {
 	}
 	flat, baseMult, totalMult := s.auraHealthMods(0)
 	stamBonus := staminaHealthBonus(s.player.Stats[2])
-	v := (float64(s.player.MaxHealth-stamBonus)*float64(baseMult) + float64(flat) + float64(stamBonus)) * float64(totalMult)
+	v := (float64(int64(s.player.MaxHealth)-int64(stamBonus))*float64(baseMult) + float64(flat) + float64(stamBonus)) * float64(totalMult)
 	if v < 1 {
 		v = 1
 	}
@@ -122,7 +122,7 @@ func (s *session) effectiveMaxHealthExcluding(spellID uint32) uint32 {
 	}
 	flat, baseMult, totalMult := s.auraHealthMods(spellID)
 	stamBonus := staminaHealthBonus(s.player.Stats[2])
-	v := (float64(s.player.MaxHealth-stamBonus)*float64(baseMult) + float64(flat) + float64(stamBonus)) * float64(totalMult)
+	v := (float64(int64(s.player.MaxHealth)-int64(stamBonus))*float64(baseMult) + float64(flat) + float64(stamBonus)) * float64(totalMult)
 	if v < 1 {
 		v = 1
 	}
@@ -200,7 +200,11 @@ func (s *session) removeHealthAuraArms(removed *activeAura) {
 		return
 	}
 	flat, baseMult, totalMult := s.auraHealthMods(0, removed)
-	v := (float64(s.player.MaxHealth)*float64(baseMult) + float64(flat)) * float64(totalMult)
+	// Same composition as effectiveMaxHealth: the stamina bonus rides
+	// TOTAL_VALUE, outside the 282 BASE_PCT multiply
+	// (Player::UpdateMaxHealth, StatSystem.cpp:304-309).
+	stamBonus := staminaHealthBonus(s.player.Stats[2])
+	v := (float64(int64(s.player.MaxHealth)-int64(stamBonus))*float64(baseMult) + float64(flat) + float64(stamBonus)) * float64(totalMult)
 	if v < 1 {
 		v = 1
 	}

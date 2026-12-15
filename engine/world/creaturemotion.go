@@ -10891,50 +10891,34 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			damage += uint32(rand.Intn(int(hiI-loI) + 1))
 		}
 	}
-	// Unit::AttackerStateUpdate with OFF_ATTACK (UnitAI.cpp:78-82) reads
-	// UNIT_FIELD_MIN/MAXOFFHANDDAMAGE, which carry the 50% TOTAL_PCT from
-	// Unit.cpp:353 (m_auraPctModifiersGroup[UNIT_MOD_DAMAGE_OFFHAND]); the
-	// player twin folds the same 0.5 into the pct leg (combat.go). The
-	// halving lands on the weapon base ahead of the flat-13 / pct-79 aura
-	// folds below, matching CalculateMeleeDamage's order (Unit.cpp:8061-8068).
-	if offhand {
-		damage = uint32(float64(damage) * 0.5)
-	}
-	// Unit::ApplyStatPctModifier (Unit.cpp:9237-9255) with
-	// UNIT_MOD_DAMAGE_MAINHAND / TOTAL_PCT: AddPct scales the
-	// weapon-damage base itself (UpdateUnitMod recomputes the
-	// min/max), so the script multiplier lands on the rolled
-	// base ahead of the flat-13 / pct-79 aura folds below —
-	// the arlokk/marli/thekal phase-transform damage hacks.
-	if pct := motion.DamageMainhandPct; pct != 0 && pct != 1.0 {
-		damage = uint32(float64(damage) * pct)
-	}
-	// AuraEffect::HandleModDamageDone (SpellAuraEffects.cpp): the flat
-	// NORMAL-school 13 arm runs on every target type via
-	// Unit::UpdateAllDamageDoneMods (Unit.cpp:9334-9360) — the player
-	// twin is meleeDamageDoneFlat (aura_damage.go). The percent arm
-	// is the separate HandleModDamagePercentDone (79) handler.
-	if flat := s.creatureAuraDamageDoneFlat(creatureAuraKeyForMotion(motion)); flat != 0 {
-		if dmg := int32(damage) + flat; dmg <= 0 {
-			damage = 0
-		} else {
-			damage = uint32(dmg)
-		}
-	}
-	// CalculateMeleeDamage (Unit.cpp:1227-1237): addPctMods is the
-	// component school's NORMAL bit — an elemental dmgschool drops
-	// the TOTAL_PCT fold and takes MeleeDamageBonusDone's 79 max-leg
-	// instead; flat 13 rides either way.
+	// Creature::CalculateMinMaxDamage (StatSystem.cpp:1168-1173) composes
+	// ((weapon + AP base) * ModDamage * basePct + TOTAL_VALUE) * TOTAL_PCT:
+	// the flat aura-13 TOTAL_VALUE (Unit::UpdateDamageDoneMods,
+	// Unit.cpp:9344-9372) lands inside the TOTAL_PCT fold
+	// (Unit::UpdateDamagePctDoneMods, Unit.cpp:9380-9416 — gated 79
+	// NORMAL-school product, plus the gated 122 product and the 0.5 factor
+	// on the off hand), it is not added after a bare halving of the weapon
+	// base. CalculateMeleeDamage's addPctMods (Unit.cpp:1231-1237) drops
+	// the whole TOTAL_PCT fold — 0.5 and the script mainhand multiplier
+	// included — for an elemental damage school, taking
+	// MeleeDamageBonusDone's non-NORMAL 79 leg instead; flat 13 rides
+	// either way. The script multiplier is ApplyStatPctModifier on
+	// UNIT_MOD_DAMAGE_MAINHAND / TOTAL_PCT (Unit.cpp:9237-9255), so it
+	// scales the flat-adjusted main-hand base and never the off hand.
 	swingSchool := s.creatureMeleeDamageSchoolMask(ctx, motion)
+	composed := float64(damage) + float64(s.creatureAuraDamageDoneFlat(creatureAuraKeyForMotion(motion)))
 	if swingSchool&spellSchoolMaskNormal != 0 {
-		// AuraEffect::HandleModDamagePercentDone
-		// (SpellAuraEffects.cpp:4176-4199): the 79 NORMAL-school percent
-		// arm multiplies the flat-adjusted swing damage — the player
-		// twin is meleeDamageDonePctMod (aura_damage.go), applied as
-		// (damage + flat) * pct in executeMeleeSwing.
-		if pct := s.creatureAuraDamageDonePct(creatureAuraKeyForMotion(motion)); pct != 1.0 {
-			damage = uint32(float64(damage) * pct)
+		composed *= s.creatureDamageDoneTotalPct(creatureAuraKeyForMotion(motion), offhand)
+		if !offhand {
+			if pct := motion.DamageMainhandPct; pct != 0 && pct != 1.0 {
+				composed *= pct
+			}
 		}
+	}
+	if composed <= 0 {
+		damage = 0
+	} else {
+		damage = uint32(composed)
 	}
 	// MeleeDamageBonusDone (Unit.cpp:1236,7996): flat 59 + APbonus,
 	// versus 168/303, and the non-NORMAL 79 leg, ahead of Taken.
@@ -17963,13 +17947,8 @@ func creatureSpellDamageComponents(s *Server, spell wotlk.Spell, casterLevel uin
 			// TOTAL_PCT on fixed_bonus (SpellEffects.cpp:3415-3431):
 			// 79 NORMAL product, 122 + 0.5 on the off hand, and the
 			// script mainhand multiplier.
-			mult := s.creatureAuraDamageDonePct(creatureAuraKeyForMotion(m))
-			if attType == protocol.OffAttack {
-				for _, amt := range creatureAuraModifiersUnmasked(s, creatureAuraKeyForMotion(m), auraModOffhandDamagePct) {
-					mult *= 1 + float64(amt)/100
-				}
-				mult *= 0.5
-			} else if m.DamageMainhandPct != 0 && m.DamageMainhandPct != 1.0 {
+			mult := s.creatureDamageDoneTotalPct(creatureAuraKeyForMotion(m), attType == protocol.OffAttack)
+			if attType != protocol.OffAttack && m.DamageMainhandPct != 0 && m.DamageMainhandPct != 1.0 {
 				mult *= m.DamageMainhandPct
 			}
 			fixedBonus = int32(float64(fixedBonus) * mult)
@@ -18046,16 +18025,11 @@ func creatureWeaponDamageRoll(s *Server, m *creatureMotion, casterLevel uint32, 
 	if addPctMods {
 		mult := 1.0
 		if s != nil {
-			mult = s.creatureAuraDamageDonePct(creatureAuraKeyForMotion(m))
+			mult = s.creatureDamageDoneTotalPct(creatureAuraKeyForMotion(m), attType == protocol.OffAttack)
+		} else if attType == protocol.OffAttack {
+			mult = 0.5
 		}
-		if attType == protocol.OffAttack {
-			if s != nil {
-				for _, amt := range creatureAuraModifiersUnmasked(s, creatureAuraKeyForMotion(m), auraModOffhandDamagePct) {
-					mult *= 1 + float64(amt)/100
-				}
-			}
-			mult *= 0.5
-		} else if m.DamageMainhandPct != 0 && m.DamageMainhandPct != 1.0 {
+		if attType != protocol.OffAttack && m.DamageMainhandPct != 0 && m.DamageMainhandPct != 1.0 {
 			mult *= m.DamageMainhandPct
 		}
 		lo *= mult

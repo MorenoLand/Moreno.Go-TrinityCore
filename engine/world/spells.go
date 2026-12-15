@@ -46723,6 +46723,16 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// current-power leg in C++; the 233 arm shifts current power
 			// by the max delta (ModifyPower(change), :3718-3721).
 			targetSess.applyPowerAuraArms(spell.ID, eff.Aura, eff.MiscValue, int32(amount))
+		case spellAuraModResistanceOfStatPercent, spellAuraModRating, spellAuraModRatingFromStat,
+			spellAuraModAttackPower, spellAuraModRangedAttackPower,
+			spellAuraAttackPowerPercent, spellAuraRangedAttackPowerPercent,
+			spellAuraModAttackPowerOfStatPercent, spellAuraModRangedAttackPowerOfStatPercent:
+			// Derived-stat arms whose handlers re-run UpdateArmor (182),
+			// the rating cascade (189/220) or UpdateAttackPowerAndDamage
+			// (99/124/166/167/268/212) without a UNIT_MOD_STAT_* write —
+			// the wholesale rebuild is the Go equivalent (aura_stats.go
+			// auraTouchesStats carries the merge/remove halves).
+			_ = targetSess.calculatePlayerStats(ctx, targetSess.player)
 		case spellAuraModDodgePercent, spellAuraModBlockPercent, spellAuraModWeaponCritPercent, spellAuraModCritPct, spellAuraModExpertise:
 			// AuraEffect::HandleAuraModDodgePercent /
 			// HandleAuraModBlockPercent / HandleAuraModWeaponCritPercent /
@@ -59564,11 +59574,13 @@ func (s *session) spellWeaponSwingDamage(ctx context.Context, p weaponDmgParams)
 		return 0
 	}
 	var minDmg, maxDmg float64
+	var secondMin, secondMax float64
 	var attTime uint32
 	var ap float64
 	switch p.attType {
 	case protocol.OffAttack:
 		minDmg, maxDmg = float64(s.player.MinOffhandDamage), float64(s.player.MaxOffhandDamage)
+		secondMin, secondMax = float64(s.player.MinOffhandSecondDamage), float64(s.player.MaxOffhandSecondDamage)
 		attTime = s.player.OffhandAttackTime
 		// Unit::CalculateDamage (Unit.cpp:2334): the melee/offhand rows are
 		// raw weapon ranges, so the AP leg lands here — with the live
@@ -59582,9 +59594,10 @@ func (s *session) spellWeaponSwingDamage(ctx context.Context, p weaponDmgParams)
 		// fields — the RAP term is already in them, so adding the full AP
 		// leg here double-counts it. Only the live-vs-baked delta rides
 		// (same convention as the ranged white path).
-		ap = float64(s.totalAttackPowerValue(true)) - float64(s.player.RangedAttackPower)
+		ap = float64(s.totalAttackPowerValue(true)) - float64(int32(s.player.RangedAttackPower))
 	default:
 		minDmg, maxDmg = float64(s.player.MinDamage), float64(s.player.MaxDamage)
+		secondMin, secondMax = float64(s.player.MinSecondDamage), float64(s.player.MaxSecondDamage)
 		attTime = s.player.AttackTime
 		ap = float64(s.totalAttackPowerValue(false))
 	}
@@ -59596,8 +59609,13 @@ func (s *session) spellWeaponSwingDamage(ctx context.Context, p weaponDmgParams)
 		attackPowerMod = 0.25
 	}
 	flat := float64(s.meleeDamageDoneFlat(ctx, p.attType)) + s.meleeEnchantDamageFlat(ctx, p.attType)
-	lo := minDmg + ap/14.0*attackPowerMod + flat
-	hi := maxDmg + ap/14.0*attackPowerMod + flat
+	// The state rows sum both weapon-damage rows (UpdateDamagePhysical,
+	// StatSystem.cpp:62-92), but CalculateMinMaxDamage composes only row 0
+	// with the AP/flat/pct legs; row 1 is raw proto damage
+	// (StatSystem.cpp:519-530) added back after the fold. The ranged row
+	// has no separate second-row state, so it stays inside the fold.
+	lo := minDmg - secondMin + ap/14.0*attackPowerMod + flat
+	hi := maxDmg - secondMax + ap/14.0*attackPowerMod + flat
 	if p.addTotalPct {
 		// CalculateMinMaxDamage TOTAL_PCT (StatSystem.cpp:556,590):
 		// the 79 NORMAL + 122 product (meleeDamageDonePctMod) and the
@@ -59611,6 +59629,8 @@ func (s *session) spellWeaponSwingDamage(ctx context.Context, p weaponDmgParams)
 		lo *= pct
 		hi *= pct
 	}
+	lo += secondMin
+	hi += secondMax
 	if lo < 0 {
 		lo = 0
 	}

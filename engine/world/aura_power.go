@@ -1,5 +1,7 @@
 package world
 
+import "math"
+
 // Aura-driven max-power arms: AuraEffect::HandleAuraModIncreaseEnergy
 // (SpellAuraEffects.cpp:3686 — aura type 35, SPELL_AURA_MOD_INCREASE_ENERGY)
 // and HandleAuraModIncreaseEnergyPercent (SpellAuraEffects.cpp:3698 — aura
@@ -41,6 +43,15 @@ const (
 	spellAuraModManaRegenFromStat     = 219 // SPELL_AURA_MOD_MANA_REGEN_FROM_STAT (SpellAuraEffects.cpp:284)
 	// spellAuraModPowerRegen (85) already exists in spells.go.
 )
+
+// manaBonusFromIntellect mirrors Player::GetManaBonusFromIntellect
+// (StatSystem.cpp:295-302): min(20,int) + (int-20)*15 — not int*15.
+func manaBonusFromIntellect(totalInt uint32) uint32 {
+	if totalInt <= 20 {
+		return totalInt
+	}
+	return 20 + (totalInt-20)*15
+}
 
 // auraPowerMods folds the live max-power-modifier aura effects for one power
 // index into the flat TOTAL_VALUE sum (35) and the TOTAL_PCT product (132).
@@ -85,9 +96,10 @@ func (s *session) auraPowerMods(powerIdx int, excludeSpellID uint32, extra ...*a
 	return flat, totalMult
 }
 
-// effectiveMaxPower mirrors Unit::UpdateMaxPower for
-// UNIT_MOD_POWER_START+power (Unit.cpp:9339): (base + totalValue) * totalPct,
-// clamped at 0 like the uint32 field math.
+// effectiveMaxPower mirrors Player::UpdateMaxPower (StatSystem.cpp:318-329)
+// for UNIT_MOD_POWER_START+power: (base + totalValue) * totalPct, rounded
+// with std::lroundf like the C++ (the Guardian arm truncates instead,
+// StatSystem.cpp:1378), clamped at 0 like the uint32 field math.
 func (s *session) effectiveMaxPower(powerIdx int) uint32 {
 	if s == nil || s.player == nil || powerIdx < 0 || powerIdx >= len(s.player.MaxPowers) {
 		return 0
@@ -97,7 +109,7 @@ func (s *session) effectiveMaxPower(powerIdx int) uint32 {
 	if v < 0 {
 		v = 0
 	}
-	return uint32(v)
+	return uint32(math.Round(v))
 }
 
 // effectiveMaxPowerExcluding recomputes the max power for the power index as
@@ -112,7 +124,7 @@ func (s *session) effectiveMaxPowerExcluding(powerIdx int, spellID uint32) uint3
 	if v < 0 {
 		v = 0
 	}
-	return uint32(v)
+	return uint32(math.Round(v))
 }
 
 // auraTouchesPower reports whether any of the aura's effects is a max-power
@@ -195,7 +207,7 @@ func (s *session) removePowerAuraArms(removed *activeAura) {
 		if v < 0 {
 			v = 0
 		}
-		oldMax := uint32(v)
+		oldMax := uint32(math.Round(v))
 		shift := int64(newMax) - int64(oldMax)
 		cur := int64(s.player.Powers[powerIdx]) + shift
 		if cur < 0 {

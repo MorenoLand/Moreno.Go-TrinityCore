@@ -646,10 +646,10 @@ func (s *Server) creatureAuraDamageDoneFlat(key creatureAuraKey) int32 {
 // AuraEffect::HandleModDamagePercentDone calls on every target type
 // (SpellAuraEffects.cpp:4176-4199): the product of (1 + amount/100) over
 // SPELL_AURA_MOD_DAMAGE_PERCENT_DONE (79) effects whose misc value carries
-// the NORMAL school bit. Creatures attack with BASE_ATTACK, so only the 79
-// arm applies here — the 122 off-hand arm of
-// Unit::UpdateDamagePctDoneMods (Unit.cpp:9412-9413) has no creature model,
-// mirroring the player twin meleeDamageDonePctMod (aura_damage.go).
+// NORMAL school bit. This is the 79 arm only; the off-hand 122 product
+// and 0.5 factor of Unit::UpdateDamagePctDoneMods (Unit.cpp:9393-9413)
+// layer on in creatureDamageDoneTotalPct (aura_damage.go), mirroring the
+// player twin meleeDamageDonePctMod.
 func (s *Server) creatureAuraDamageDonePct(key creatureAuraKey) float64 {
 	if s == nil || key.GUID == 0 || s.Data == nil {
 		return 1.0
@@ -792,7 +792,9 @@ func petOwnerArmorValue(petType uint8, ownerArmor uint32) float64 {
 	if petType != petTypeHunter && petType != petTypeSummon {
 		return 0
 	}
-	return float64(ownerArmor) * 0.35
+	// CalculatePct(ownerArmor, 35) is integer math in C++
+	// (StatSystem.cpp:1323-1324): truncates before the float composition.
+	return float64(ownerArmor * 35 / 100)
 }
 
 // petOwnerArmorBonus resolves the 35% owner-armor leg of
@@ -1132,7 +1134,9 @@ func (s *Server) recomputeCreatureMaxHealthPower(key creatureAuraKey, motion *cr
 		if pv < 0 {
 			pv = 0
 		}
-		newMaxPowers[p] = uint32(pv)
+		// Creature::UpdateMaxPower rounds with std::lroundf
+		// (StatSystem.cpp:1040); Guardian::UpdateMaxPower truncates.
+		newMaxPowers[p] = uint32(math.Round(pv))
 	}
 	return newMaxHealth, newMaxPowers
 }
@@ -1197,7 +1201,7 @@ func (s *Server) recomputeCreatureHealthPowerOnAuraChange(key creatureAuraKey, m
 		if pv < 0 {
 			pv = 0
 		}
-		np := uint32(pv)
+		np := uint32(math.Round(pv))
 		newMaxPowers[p] = np
 		newPower := curPower
 		if halves.powerPct[p] {
@@ -1296,7 +1300,13 @@ func (s *Server) petFullArmor(key creatureAuraKey, motion *creatureMotion) float
 	// ungated aura-143 exclusive winner (SpellAuraEffects.cpp:3232-3252),
 	// beside the IsPet-gated 142/83 arms.
 	armor := (float64(motion.Armor) + s.exclusiveResistanceArmorBase(key)) * basePct
-	armor += s.petGuardianStat(key, motion, statAgilityIndex) * 2
+	// GetStat(STAT_AGILITY) reads the SetStat field: truncated, clamped
+	// at 0 (StatSystem.cpp:1325, Object.cpp:764-770).
+	agi := s.petGuardianStat(key, motion, statAgilityIndex)
+	if agi < 0 {
+		agi = 0
+	}
+	armor += float64(int32(agi)) * 2
 	armor += s.petBaseArmorBonus(key, true) + s.petOwnerArmorBonus(motion)
 	armor *= totalPct
 	if armor < 0 {
@@ -1438,7 +1448,9 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 		if tm.PetType == petTypeHunter || tm.PetType == petTypeSummon {
 			if sess := s.playerSessionForGUID(tm.OwnerGUID); sess != nil && sess.player != nil {
 				for x := 1; x < schoolCount; x++ {
-					ownerRes40[x] = float64(sess.player.Resistances[x]) * 0.4
+					// CalculatePct(ownerRes, 40) integer trunc
+					// (StatSystem.cpp:1307-1308).
+					ownerRes40[x] = float64(sess.player.Resistances[x] * 40 / 100)
 				}
 			}
 		}
@@ -1670,7 +1682,7 @@ func (s *Server) recomputeCreatureArmorOnAuraChange(key creatureAuraKey, spellID
 		return
 	}
 	spell, found, err := s.Data.Spell(spellID)
-	if err != nil || !found || !spellHasCreatureArmorAura(spell) {
+	if err != nil || !found || !spellHasCreatureResistanceAura(spell) {
 		return
 	}
 	motion := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
@@ -1678,8 +1690,16 @@ func (s *Server) recomputeCreatureArmorOnAuraChange(key creatureAuraKey, spellID
 		return
 	}
 	armor := uint32(s.liveCreatureArmor(key, motion, float64(motion.Armor)))
-	s.broadcastCreatureValuesUpdateInInstance(key.Map, key.InstanceID, key.GUID,
-		map[int]uint32{unitFieldResistances: armor})
+	fields := map[int]uint32{unitFieldResistances: armor}
+	// The school arms of the same handlers rewrite
+	// UNIT_FIELD_RESISTANCES+school (Creature::UpdateResistances /
+	// Guardian::UpdateResistances, StatSystem.cpp:1007-1014, 1301-1314);
+	// petFoldedResistances is that composition over the template base.
+	resistances := s.petFoldedResistances(key, motion.Resistances)
+	for x := 1; x < schoolCount; x++ {
+		fields[unitFieldResistances+x] = resistances[x]
+	}
+	s.broadcastCreatureValuesUpdateInInstance(key.Map, key.InstanceID, key.GUID, fields)
 }
 
 // creatureAuraSpellHitSum mirrors the creature half of

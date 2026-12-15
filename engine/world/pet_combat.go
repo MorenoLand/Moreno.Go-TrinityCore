@@ -2885,56 +2885,44 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		damage = 1
 	}
 
-	// Guardian::UpdateAttackPowerAndDamage (StatSystem.cpp:1386-1477) +
-	// Guardian::UpdateDamagePhysical (StatSystem.cpp:1505-1510): the pet's
-	// total attack power adds AP/14 * attackSpeed to the BASE_ATTACK swing
-	// ahead of the done-side folds — C++ folds it into the weapon damage the
-	// same CalculateMeleeDamage call then runs MeleeDamageBonusDone over.
-	// The happiness leg multiplies the whole swing (weapon range + AP term)
-	// for hunter pets (StatSystem.cpp:1521-1534), so the AP term rides the
-	// pet's live happiness mod; other pets swing unscaled.
+	// Guardian::UpdateDamagePhysical (StatSystem.cpp:1479-1554) composes
+	// the pet's UNIT_FIELD_MINDAMAGE/MAXDAMAGE as
+	// ((AP/14*att_speed + bonusDamage + weapon) + TOTAL_VALUE) * TOTAL_PCT,
+	// then the hunter-pet happiness multiplier and the 61682/61683
+	// MOD_ATTACKSPEED reduction scale the whole composed range — the
+	// petPhysicalDamageRange composition. TOTAL_VALUE is the flat aura-13
+	// leg (Unit::UpdateDamageDoneMods, Unit.cpp:9344-9372) and TOTAL_PCT
+	// the gated 79 NORMAL-school product (Unit::UpdateDamagePctDoneMods,
+	// Unit.cpp:9380-9416; pets swing BASE_ATTACK only, so no 122/0.5 leg).
+	// CalculateMeleeDamage's addPctMods (Unit.cpp:1231-1237) drops the
+	// TOTAL_PCT fold for an elemental damage school and re-derives through
+	// Creature::CalculateMinMaxDamage, which carries neither the happiness
+	// nor the bonusDamage/debuff legs; flat 13 rides either way.
+	petKey := creatureAuraKeyForMotion(motion)
+	swingSchool := s.creatureMeleeDamageSchoolMask(ctx, motion)
+	composed := float64(damage)
 	if total, _, _, _ := s.petGuardianAttackPower(owner, motion); total != 0 {
 		speed := float64(motion.AttackTime) / 1000
 		if speed <= 0 {
 			speed = 2
 		}
-		happy := 1.0
-		if motion.PetType == petTypeHunter {
-			happy = float64(petHappinessDamageMod(motion.Powers[4]))
-		}
-		damage = uint32(float64(damage) + total/14*speed*happy)
+		composed += total / 14 * speed
 	}
-
-	// Unit::CalculateMeleeDamage (Unit.cpp:1236-1237): MeleeDamageBonusTaken
-	// runs on the victim ahead of the armor reduction for every attacker
-	// type — the pet path never bridged the victim-side flat (14 + 125),
-	// percent (87 + 126) or Cheat Death arms (the player twin rides
-	// meleeWeaponDamageTaken). The Sanctified Wrath 269 clawback reads the
-	// attacker's auras; the pet's auras live in the creature aura store
-	// (applyAuraToTarget's creature-target branch), keyed by the motion.
-	petKey := creatureAuraKeyForMotion(motion)
-	// CalculateMeleeDamage (Unit.cpp:1227-1237): the component school
-	// is the pet's dmgschool (Pet.cpp:879); addPctMods is its NORMAL
-	// bit — an elemental school drops the TOTAL_PCT fold and armor.
-	swingSchool := s.creatureMeleeDamageSchoolMask(ctx, motion)
-	// Unit::MeleeDamageBonusDone (Unit.cpp:7996): the done-side flat
-	// NORMAL-school SPELL_AURA_MOD_DAMAGE_DONE (13) arm and the percent
-	// SPELL_AURA_MOD_DAMAGE_PERCENT_DONE (79) arm (Unit.cpp:9334-9360) run
-	// before the taken leg — same order and shape as the wild-creature
-	// attacker path.
+	composed += float64(s.creatureAuraDamageDoneFlat(petKey))
+	if swingSchool&spellSchoolMaskNormal != 0 {
+		composed += petGuardianBonusDamage(owner, motion)
+		composed *= s.creatureAuraDamageDonePct(petKey)
+		if motion.PetType == petTypeHunter {
+			composed *= float64(petHappinessDamageMod(motion.Powers[4]))
+		}
+		composed *= s.petWeaponDamageSpeedDebuffPct(petKey)
+	}
+	if composed <= 0 {
+		damage = 0
+	} else {
+		damage = uint32(composed)
+	}
 	if damage > 0 {
-		if flat := s.creatureAuraDamageDoneFlat(petKey); flat != 0 {
-			if dmg := int32(damage) + flat; dmg <= 0 {
-				damage = 0
-			} else {
-				damage = uint32(dmg)
-			}
-		}
-		if swingSchool&spellSchoolMaskNormal != 0 {
-			if pct := s.creatureAuraDamageDonePct(petKey); pct != 1.0 {
-				damage = uint32(float64(damage) * pct)
-			}
-		}
 		damage = s.meleeDamageBonusDoneCreature(ctx, motion, nil, damage, protocol.BaseAttack, swingSchool, targetGUID)
 	}
 	if damage > 0 {
@@ -4612,10 +4600,19 @@ func (s *Server) petGuardianAttackPowerWithOwnerAura(owner *session, motion *cre
 	if motion == nil {
 		return 0, 0, 0, 0
 	}
-	// GetStat(STAT_STRENGTH) is the aura-fed stat; the strength owner-bonus
-	// arm is commented out in C++ (StatSystem.cpp:1228), so petGuardianStat
-	// is the whole value.
+	// GetStat(STAT_STRENGTH) is the aura-fed stat plus the ghoul/risen
+	// owner-strength bonus Guardian::UpdateStats adds before SetStat
+	// (StatSystem.cpp:1204-1218; the commented-out arm at :1228 is the
+	// non-ghoul 0.3 variant). SetStat truncates and clamps at 0
+	// (Object.cpp:764-770).
 	str := s.petGuardianStat(creatureAuraKeyForMotion(motion), motion, 0)
+	if owner != nil && owner.player != nil && len(owner.player.Stats) > 0 {
+		str += float64(owner.player.Stats[0]) * owner.petOwnerStrengthScale(motion.Entry)
+	}
+	if str < 0 {
+		str = 0
+	}
+	str = float64(int32(str))
 	val := 2*str - 20
 	if motion.Entry == 416 { // ENTRY_IMP (StatSystem.cpp:1180)
 		val = str - 10

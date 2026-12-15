@@ -54,6 +54,16 @@ func (s *session) sendPlayerUpdate() {
 		}
 		return
 	}
+	// Unit::UpdateDamagePhysical (StatSystem.cpp:62-92) bakes the
+	// TOTAL_VALUE/TOTAL_PCT aura legs into the damage display fields on
+	// every aura/weapon change; the raw weapon rows in playerState do not
+	// carry them, so compose live (playerDamageDisplayRanges) instead of
+	// overwriting the buildValues fields with the unmodified rows.
+	minDmg, maxDmg, minOffDmg, maxOffDmg, minRangedDmg, maxRangedDmg := s.playerDamageDisplayRanges(context.Background())
+	// Player::UpdateAttackPowerAndDamage (StatSystem.cpp:458-487) field
+	// trio: base, mods and multiplier rewrite on every AP change.
+	apBase, apMods := s.attackPowerFieldSplit(false)
+	rapBase, rapMods := s.attackPowerFieldSplit(true)
 	channelGUID, channelSpell := uint64(0), uint32(0)
 	s.castMu.Lock()
 	if s.activeChannel != nil {
@@ -105,10 +115,14 @@ func (s *session) sendPlayerUpdate() {
 		unitFieldAttackTime:               s.player.AttackTime,
 		unitFieldAttackTimeOffhand:        s.player.OffhandAttackTime,
 		unitFieldRangedAttackTime:         s.player.RangedAttackTime,
-		unitFieldMinDamage:                math.Float32bits(s.player.MinDamage),
-		unitFieldMaxDamage:                math.Float32bits(s.player.MaxDamage),
-		unitFieldAttackPower:              s.player.AttackPower,
-		unitFieldRangedAttackPower:        s.player.RangedAttackPower,
+		unitFieldMinDamage:                math.Float32bits(minDmg),
+		unitFieldMaxDamage:                math.Float32bits(maxDmg),
+		unitFieldMinOffhandDamage:         math.Float32bits(minOffDmg),
+		unitFieldMaxOffhandDamage:         math.Float32bits(maxOffDmg),
+		unitFieldMinRangedDamage:          math.Float32bits(minRangedDmg),
+		unitFieldMaxRangedDamage:          math.Float32bits(maxRangedDmg),
+		unitFieldAttackPower:              uint32(apBase),
+		unitFieldRangedAttackPower:        uint32(rapBase),
 		unitFieldResistances:              s.player.Armor,
 		playerFieldKills:                  uint32(s.player.TodayKills) | uint32(s.player.YesterdayKills)<<16,
 		playerFieldTodayContribution:      s.player.TodayHonorPoints,
@@ -147,6 +161,21 @@ func (s *session) sendPlayerUpdate() {
 	}
 	for i := 0; i < 25; i++ {
 		fields[playerFieldCombatRating1+i] = s.player.CombatRatings[i]
+	}
+	// Player::UpdateResistances (StatSystem.cpp:245-258) rewrites every
+	// school field plus the buff-mod display pair on resistance changes;
+	// armor alone left schools 1-6 stale on the values update.
+	for i := 1; i < 7; i++ {
+		fields[unitFieldResistances+i] = s.player.Resistances[i]
+	}
+	fields[unitFieldAttackPowerMods] = uint32(apMods)
+	fields[unitFieldAttackPowerMultiplier] = math.Float32bits(s.attackPowerAuraMultiplier() - 1)
+	fields[unitFieldRangedAttackPowerMods] = uint32(rapMods)
+	fields[unitFieldRangedAttackPowerMultiplier] = math.Float32bits(s.rangedAttackPowerAuraMultiplier() - 1)
+	resPos, resNeg := s.resistanceBuffModDisplay()
+	for i := 0; i < 7; i++ {
+		fields[unitFieldResistanceBuffModsPositive+i] = math.Float32bits(resPos[i])
+		fields[unitFieldResistanceBuffModsNegative+i] = math.Float32bits(resNeg[i])
 	}
 	for i, sk := range s.player.Skills {
 		if i >= playerMaxSkills {

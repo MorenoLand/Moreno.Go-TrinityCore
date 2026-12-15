@@ -295,8 +295,8 @@ func (s *Server) recomputePetDerivedOnStatAuraChange(key creatureAuraKey, spellI
 	}
 	focusFlat, focusTotalPct := s.creaturePowerAuraMods(key, 2)
 	newMaxFocus := (createFocus + float64(focusFlat)) * focusTotalPct
-	if newMaxFocus < 1 {
-		newMaxFocus = 1
+	if newMaxFocus < 0 {
+		newMaxFocus = 0
 	}
 	// Guardian::UpdateMaxPower for POWER_ENERGY (StatSystem.cpp:1362-1382):
 	// GetCreatePowerValue(POWER_ENERGY) is 100 for every unit
@@ -310,8 +310,8 @@ func (s *Server) recomputePetDerivedOnStatAuraChange(key creatureAuraKey, spellI
 	}
 	energyFlat, energyTotalPct := s.creaturePowerAuraMods(key, 3)
 	newMaxEnergy := (createEnergy + float64(energyFlat)) * energyTotalPct
-	if newMaxEnergy < 1 {
-		newMaxEnergy = 1
+	if newMaxEnergy < 0 {
+		newMaxEnergy = 0
 	}
 	// The 137 stamina tail (SpellAuraEffects.cpp:3570-3572): a
 	// SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE aura touching stamina on a

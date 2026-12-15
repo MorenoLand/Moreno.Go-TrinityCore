@@ -244,11 +244,26 @@ func sharesExclusiveSameEffectGroup(first1, first2 uint32, cache *petAuraStackCa
 	return false
 }
 
-// auraTouchesStats reports whether any of the aura's live effects is a
-// stat modifier (29/80/137), mirroring the three handlers' table rows
-// (SpellAuraEffects.cpp:94/145/202).
+// auraTouchesStats reports whether any of the aura's live effects feeds
+// the derived-stat rebuild (calculatePlayerStats): the stat modifiers
+// (29/80/137, SpellAuraEffects.cpp:94/145/202) plus the arms whose C++
+// handlers re-run a derived update without touching UNIT_MOD_STAT_* —
+// 182 -> UpdateArmor (HandleAuraModResistenceOfStatPercent,
+// SpellAuraEffects.cpp:3584-3592), 189/220 -> ApplyRatingMod/UpdateRating
+// cascade (Player.cpp:5596-5636), and the attack-power family
+// 99/124/166/167/268/212 -> UpdateAttackPowerAndDamage via
+// Unit::UpdateUnitMod(UNIT_MOD_ATTACK_POWER[_RANGED]) (Unit.cpp:9336-9337;
+// handlers SpellAuraEffects.cpp:4065-4119). Go materializes armor,
+// CombatRatings and the AP fields in the rebuild, so an apply/merge/remove
+// of any of these must re-run it or the stored fields go stale.
 func (s *session) auraTouchesStats(aura *activeAura) bool {
-	for _, auraType := range []uint32{spellAuraModStat, spellAuraModPercentStat, spellAuraModTotalStatPct} {
+	for _, auraType := range []uint32{
+		spellAuraModStat, spellAuraModPercentStat, spellAuraModTotalStatPct,
+		spellAuraModResistanceOfStatPercent, spellAuraModRating, spellAuraModRatingFromStat,
+		spellAuraModAttackPower, spellAuraModRangedAttackPower,
+		spellAuraAttackPowerPercent, spellAuraRangedAttackPowerPercent,
+		spellAuraModAttackPowerOfStatPercent, spellAuraModRangedAttackPowerOfStatPercent,
+	} {
 		if s.activeAuraHasEffect(aura, auraType) {
 			return true
 		}
@@ -346,6 +361,24 @@ func spellHasPetWeaponDamageAura(spell wotlk.Spell) bool {
 // 1018-1022), rewriting UNIT_FIELD_RESISTANCES (armor) on apply and remove;
 // auras whose misc bit does not cover SPELL_SCHOOL_NORMAL feed only school
 // resistances and never touch the armor field.
+// spellHasCreatureResistanceAura is spellHasCreatureArmorAura without the
+// NORMAL-bit gate: a school-only 22/101/143 aura runs
+// Creature::UpdateResistances / Guardian::UpdateResistances
+// (StatSystem.cpp:1007-1014, 1301-1314) through
+// Unit::UpdateUnitMod(UNIT_MOD_RESISTANCE_*) (Unit.cpp:9328-9335) and
+// rewrites that school's UNIT_FIELD_RESISTANCES+school field.
+func spellHasCreatureResistanceAura(spell wotlk.Spell) bool {
+	for _, eff := range spell.Effects {
+		switch eff.Aura {
+		case spellAuraModResistance, spellAuraModBaseResistance,
+			spellAuraModResistancePct, spellAuraModBaseResistancePct,
+			spellAuraModResistanceExclusive:
+			return true
+		}
+	}
+	return false
+}
+
 func spellHasCreatureArmorAura(spell wotlk.Spell) bool {
 	for _, eff := range spell.Effects {
 		if eff.MiscValue&1 == 0 {

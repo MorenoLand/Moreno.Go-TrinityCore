@@ -228,17 +228,18 @@ func (s *session) meleeEnchantDamageFlat(ctx context.Context, attackType protoco
 	return total
 }
 
-// meleeDamageDonePctMod mirrors the TOTAL_PCT arm of
+// meleeDamageDonePctMod mirrors the aura legs of the TOTAL_PCT arm of
 // Unit::UpdateDamagePctDoneMods (Unit.cpp:9380-9416): per attack type, the
-// product of (1 + amount/100) over SPELL_AURA_MOD_DAMAGE_PERCENT_DONE (79)
-// effects with the NORMAL school bit passing the weapon-fit gate, times the
+// same-effect-gated product of (1 + amount/100) over
+// SPELL_AURA_MOD_DAMAGE_PERCENT_DONE (79) effects with the NORMAL school bit
+// passing the weapon-fit gate, times the gated
 // SPELL_AURA_MOD_OFFHAND_DAMAGE_PCT (122) product for the off hand (122
-// carries no misc gate in C++). The C++ 0.5 off-hand factor is not part of
-// this fold: Go keeps it as the hardcoded halving in executeMeleeSwing,
-// matching Unit::AttackerStateUpdate's off-hand penalty (Unit.cpp:353).
-// Same-spell group stacking is a plain product, matching the spell-side 79
-// fold in spellDamagePctDone; the mutual-dormancy quirk of
-// GetTotalAuraMultiplier stays unmodeled.
+// carries no misc/school gate in C++, only CheckAttackFitToAuraRequirement).
+// The C++ 0.5 off-hand factor seeds the same TOTAL_PCT group
+// (Unit.cpp:9393-9395, constructor :353); Go folds it at the composition
+// sites (executeMeleeSwing, spellWeaponSwingDamage, display ranges) so the
+// elemental-school arm can drop the whole TOTAL_PCT fold, 0.5 included
+// (CalculateMeleeDamage addPctMods, Unit.cpp:1231-1237).
 func (s *session) meleeDamageDonePctMod(ctx context.Context, attackType protocol.WeaponAttackType) float64 {
 	return s.meleeDamageDonePctModForSchool(ctx, attackType, spellSchoolMaskNormal)
 }
@@ -261,6 +262,57 @@ func (s *session) meleeDamageDonePctModForSchool(ctx context.Context, attackType
 		}
 	}
 	return mod
+}
+
+// playerDamageDisplayRanges composes the UNIT_FIELD_MIN/MAXDAMAGE,
+// MIN/MAXOFFHANDDAMAGE and MIN/MAXRANGEDDAMAGE display values from the raw
+// weapon rows in playerState: ((weapon + TOTAL_VALUE) * TOTAL_PCT) per
+// Player::CalculateMinMaxDamage (StatSystem.cpp:590-591), with TOTAL_VALUE
+// the aura-13 flat plus the enchant leg (Player::UpdateDamageDoneMods,
+// Player.cpp:5332-5385) and TOTAL_PCT the 79/122 product with the 0.5
+// off-hand factor (Unit::UpdateDamagePctDoneMods, Unit.cpp:9380-9416). The
+// second weapon-damage row rides inside the main/off state rows and is
+// added back raw after the fold (CalculateMinMaxDamage damageIndex > 0,
+// StatSystem.cpp:519-530; UpdateDamagePhysical sums both rows,
+// StatSystem.cpp:62-92); the ranged row has no separate second-row state,
+// so its extra row stays inside the fold. The AP/14
+// BASE_VALUE leg is not in the state rows and stays out, matching the
+// buildValues display composition in player_state.go.
+func (s *session) playerDamageDisplayRanges(ctx context.Context) (minMain, maxMain, minOff, maxOff, minRanged, maxRanged float32) {
+	if s == nil || s.player == nil {
+		return 0, 0, 0, 0, 0, 0
+	}
+	compose := func(base float32, attackType protocol.WeaponAttackType) float32 {
+		flat := float64(s.meleeDamageDoneFlat(ctx, attackType)) + s.meleeEnchantDamageFlat(ctx, attackType)
+		pct := s.meleeDamageDonePctMod(ctx, attackType)
+		if attackType == protocol.OffAttack {
+			pct *= 0.5
+		}
+		return float32((float64(base) + flat) * pct)
+	}
+	minMain = compose(s.player.MinDamage-s.player.MinSecondDamage, protocol.BaseAttack) + s.player.MinSecondDamage
+	maxMain = compose(s.player.MaxDamage-s.player.MaxSecondDamage, protocol.BaseAttack) + s.player.MaxSecondDamage
+	minOff = compose(s.player.MinOffhandDamage-s.player.MinOffhandSecondDamage, protocol.OffAttack) + s.player.MinOffhandSecondDamage
+	maxOff = compose(s.player.MaxOffhandDamage-s.player.MaxOffhandSecondDamage, protocol.OffAttack) + s.player.MaxOffhandSecondDamage
+	minRanged = compose(s.player.MinRangedDamage, protocol.RangedAttack)
+	maxRanged = compose(s.player.MaxRangedDamage, protocol.RangedAttack)
+	return minMain, maxMain, minOff, maxOff, minRanged, maxRanged
+}
+
+// creatureDamageDoneTotalPct is the creature TOTAL_PCT group value of
+// Unit::UpdateDamagePctDoneMods (Unit.cpp:9380-9416) for one attack type:
+// the gated 79 NORMAL-school product, times the gated 122 product and the
+// 0.5 factor on the off hand. Unit::CheckAttackFitToAuraRequirement returns
+// true for non-players (Unit.h:1416), so no weapon-fit gate applies.
+func (s *Server) creatureDamageDoneTotalPct(key creatureAuraKey, offhand bool) float64 {
+	pct := s.creatureAuraDamageDonePct(key)
+	if offhand {
+		for _, amt := range creatureAuraModifiersUnmasked(s, key, auraModOffhandDamagePct) {
+			pct *= 1 + float64(amt)/100
+		}
+		pct *= 0.5
+	}
+	return pct
 }
 
 // meleeDamageDoneVersusMod mirrors the school-independent versus legs of

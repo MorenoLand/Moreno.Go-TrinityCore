@@ -453,6 +453,8 @@ type playerState struct {
 	Block                           uint32
 	AttackPower                     uint32
 	RangedAttackPower               uint32
+	ItemAttackPower                 int32 // UNIT_MOD_ATTACK_POWER TOTAL_VALUE item+enchant leg (Player.cpp:7657-7664, 14184-14192); rebuilt in calculatePlayerStats
+	ItemRangedAttackPower           int32 // UNIT_MOD_ATTACK_POWER_RANGED TOTAL_VALUE item+enchant leg; rebuilt in calculatePlayerStats
 	BaseFeralAP                     uint32 // m_baseFeralAP (Player.h:2350): druid weapon-DPS feral AP bonus
 	ItemManaRegenBonus              uint32 // m_baseManaRegen (ITEM_MOD_MANA_REGENERATION, 43)
 	ItemHealthRegenBonus            uint32 // m_baseHealthRegen (ITEM_MOD_HEALTH_REGEN, 46)
@@ -2923,8 +2925,12 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		items := int64(state.Stats[i]) - int64(state.BaseStats[i])
 		// GetTotalStatValue keeps float through both pct legs and
 		// truncates once in SetStat (Unit.cpp:9429-9432, StatSystem.cpp:
-		// 105-110); a negative total wraps in the uint32 field.
+		// 105-110); SetStat routes through SetStatInt32Value
+		// (Object.cpp:764-770), clamping a negative total at 0.
 		v := (float64(int64(state.BaseStats[i])+items)*float64(statBaseMult[i]) + float64(statFlat[i]) + float64(state.EnchantStatBonus[i])) * float64(statTotalMult[i])
+		if v < 0 {
+			v = 0
+		}
 		state.Stats[i] = uint32(int32(v))
 		// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151): the display split
 		// is the item-template flat (UNIT_MOD_STAT BASE_VALUE; enchant
@@ -2967,18 +2973,21 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	totalAgi := state.Stats[1]
 
 	state.MaxHealth = uint32(baseHealth) + staminaHealthBonus(totalSta) + state.ItemHealthBonus
-	totalMana := uint32(baseMana) + (totalInte * 15) + state.ItemManaBonus
-	if state.Class == 1 { // Warrior: rage max 1000
-		state.MaxPowers[1] = 1000
-	} else if state.Class == 4 { // Rogue: energy max 100
-		state.MaxPowers[3] = 100
-	} else if state.Class == 6 { // Death Knight: runic power max 1000
-		state.MaxPowers[6] = 1000
-	} else {
-		state.MaxPowers[0] = totalMana
-		if state.Class == 11 {
-			state.MaxPowers[1], state.MaxPowers[3] = 1000, 100
-		}
+	// Player::UpdateMaxPower (StatSystem.cpp:318-329) runs for every power:
+	// ((BASE_VALUE item mana + CreatePower) * BASE_PCT + TOTAL_VALUE +
+	// intellect bonus) * TOTAL_PCT, the intellect bonus gated on a nonzero
+	// create mana. The stored slots carry the aura-free composition
+	// (effectiveMaxPower folds the 35/132 legs live); create values are
+	// Unit::GetCreatePowerValue (Unit.cpp:9679-9701) — rage 1000, energy
+	// 100, runic 1000, focus/happiness/rune 0 for players. Every slot
+	// rewrites so a stale loaded value never survives the rebuild.
+	intBonus := uint32(0)
+	if baseMana > 0 {
+		intBonus = manaBonusFromIntellect(totalInte)
+	}
+	totalMana := uint32(baseMana) + intBonus + state.ItemManaBonus
+	state.MaxPowers = [7]uint32{totalMana, 1000, 0, 100, 0, 0, 1000}
+	if state.Class != 1 && state.Class != 4 && state.Class != 6 {
 		if state.Powers[0] > totalMana || (state.XP == 0 && state.Level == 1) || state.Powers[0] == 0 {
 			state.Powers[0] = totalMana
 		}
@@ -3059,10 +3068,14 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	default:
 		baseAP = int32(totalStr) - 10
 	}
-	if baseAP < 0 {
-		baseAP = 0
-	}
-	state.AttackPower += uint32(baseAP)
+	// Player::UpdateAttackPowerAndDamage (StatSystem.cpp:458-487): the
+	// stat-derived val2 lands in UNIT_MOD_ATTACK_POWER BASE_VALUE signed
+	// (SetInt32Value, no clamp — only GetTotalAttackPowerValue floors the
+	// base+mods sum at 0, Unit.cpp:9507-9521). At this point AttackPower
+	// holds only the item+enchant TOTAL_VALUE leg; snapshot it for the
+	// UNIT_FIELD_ATTACK_POWER_MODS broadcast split.
+	state.ItemAttackPower = int32(state.AttackPower)
+	state.AttackPower = uint32(int32(state.AttackPower) + baseAP)
 
 	var baseRAP int32
 	if state.Class == 3 { // Hunter
@@ -3076,20 +3089,16 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	} else { // Default ranged arm (StatSystem.cpp:376): AGI-10 for all other classes
 		baseRAP = int32(totalAgi) - 10
 	}
-	if baseRAP < 0 {
-		baseRAP = 0
-	}
-	state.RangedAttackPower += uint32(baseRAP)
+	state.ItemRangedAttackPower = int32(state.RangedAttackPower)
+	state.RangedAttackPower = uint32(int32(state.RangedAttackPower) + baseRAP)
 
 	// StatSystem.cpp:479 — the live SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR
 	// total (recomputed every 30s by the periodic tick,
 	// SpellAuraEffects.cpp:5635-5641) feeds both melee and ranged flat
 	// attack power. The tracked field keeps the tick's delta fold in sync.
 	apOfArmor := int32(s.playerAuraModifier(spellAuraModAttackPowerOfArmor))
-	if apOfArmor > 0 {
-		state.AttackPower += uint32(apOfArmor)
-		state.RangedAttackPower += uint32(apOfArmor)
-	}
+	state.AttackPower = uint32(int32(state.AttackPower) + apOfArmor)
+	state.RangedAttackPower = uint32(int32(state.RangedAttackPower) + apOfArmor)
 	s.attackPowerOfArmorApplied = apOfArmor
 
 	// Apply Ammo DPS to ranged weapon damage (TC StatSystem.cpp:584-588, Player.cpp:8430-8450)
@@ -3469,16 +3478,8 @@ func (s *session) refreshAttackPowerOfArmor() {
 		return
 	}
 	s.attackPowerOfArmorApplied = total
-	if ap := int32(s.player.AttackPower) + delta; ap > 0 {
-		s.player.AttackPower = uint32(ap)
-	} else {
-		s.player.AttackPower = 0
-	}
-	if rap := int32(s.player.RangedAttackPower) + delta; rap > 0 {
-		s.player.RangedAttackPower = uint32(rap)
-	} else {
-		s.player.RangedAttackPower = 0
-	}
+	s.player.AttackPower = uint32(int32(s.player.AttackPower) + delta)
+	s.player.RangedAttackPower = uint32(int32(s.player.RangedAttackPower) + delta)
 	// StatSystem.cpp:590-591 — the ranged weapon-damage bonus rides ranged
 	// attack power; rebuild the delta the way calculatePlayerStats bakes it.
 	speedMod := float32(s.player.RangedAttackTime) / 1000.0
@@ -3489,6 +3490,31 @@ func (s *session) refreshAttackPowerOfArmor() {
 	s.player.MinRangedDamage += bonus
 	s.player.MaxRangedDamage += bonus
 	s.sendPlayerUpdate()
+}
+
+// attackPowerFieldSplit splits the stored attack-power total into the
+// UNIT_FIELD_(RANGED_)ATTACK_POWER base field and the _MODS field the way
+// Player::UpdateAttackPowerAndDamage writes them (StatSystem.cpp:458-487):
+// base is the stat-derived val2 (BASE_VALUE * BASE_PCT, no BASE_PCT feeder
+// exists), mods is the TOTAL_VALUE sum — item+enchant AP, the flat 99/124
+// aura leg, the 268/212 of-stat-percent leg and the 285 of-armor leg. The
+// wand-user carve-out gates the ranged aura legs like totalAttackPowerValue.
+func (s *session) attackPowerFieldSplit(ranged bool) (base, mods int32) {
+	if s == nil || s.player == nil {
+		return 0, 0
+	}
+	if ranged {
+		mods = s.player.ItemRangedAttackPower + s.attackPowerOfArmorApplied
+		if class := s.player.Class; class != 5 && class != 8 && class != 9 {
+			mods += int32(s.rawAuraModifierSum(spellAuraModRangedAttackPower))
+			mods += int32(s.attackPowerOfStatFold(spellAuraModRangedAttackPowerOfStatPercent))
+		}
+		return int32(s.player.RangedAttackPower) - s.player.ItemRangedAttackPower - s.attackPowerOfArmorApplied, mods
+	}
+	mods = s.player.ItemAttackPower + s.attackPowerOfArmorApplied +
+		int32(s.rawAuraModifierSum(spellAuraModAttackPower)) +
+		int32(s.attackPowerOfStatFold(spellAuraModAttackPowerOfStatPercent))
+	return int32(s.player.AttackPower) - s.player.ItemAttackPower - s.attackPowerOfArmorApplied, mods
 }
 
 // totalAttackPowerValue mirrors Unit::GetTotalAttackPowerValue
@@ -4885,10 +4911,20 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		}
 	}
 	values[unitFieldHealth] = state.Health
+	// UNIT_FIELD_MAXHEALTH/MAXPOWER carry the aura-folded maxima
+	// (Player::UpdateMaxHealth/UpdateMaxPower); the stored fields are the
+	// aura-free composition, so a create block built while health/power
+	// auras are live must fold them like sendPlayerUpdate does.
 	values[unitFieldMaxHealth] = maxUint32(state.MaxHealth, 1)
 	for i, power := range state.Powers {
 		values[unitFieldPower1+i] = power
 		values[unitFieldMaxPower1+i] = state.MaxPowers[i]
+	}
+	if runtime != nil && runtime.player != nil && runtime.player.GUID == state.GUID {
+		values[unitFieldMaxHealth] = runtime.effectiveMaxHealth()
+		for i := range state.Powers {
+			values[unitFieldMaxPower1+i] = runtime.effectiveMaxPower(i)
+		}
 	}
 
 	// Combat & Attack speeds: the client fields carry the SCALED
@@ -4931,35 +4967,51 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	// display delta), so only the aura legs are layered on here for the
 	// character sheet.
 	dmgFlatMain, dmgFlatOff, dmgFlatRanged := float32(0), float32(0), float32(0)
-	dmgPctMain, dmgPctOff, dmgPctRanged := float32(1), float32(1), float32(1)
+	dmgPctMain, dmgPctOff, dmgPctRanged := float32(1), float32(0.5), float32(1)
 	if runtime != nil {
 		bg := context.Background()
 		dmgFlatMain = float32(runtime.meleeDamageDoneFlat(bg, protocol.BaseAttack)) + float32(runtime.meleeEnchantDamageFlat(bg, protocol.BaseAttack))
 		dmgFlatOff = float32(runtime.meleeDamageDoneFlat(bg, protocol.OffAttack)) + float32(runtime.meleeEnchantDamageFlat(bg, protocol.OffAttack))
 		dmgFlatRanged = float32(runtime.meleeDamageDoneFlat(bg, protocol.RangedAttack)) + float32(runtime.meleeEnchantDamageFlat(bg, protocol.RangedAttack))
 		dmgPctMain = float32(runtime.meleeDamageDonePctMod(bg, protocol.BaseAttack))
-		dmgPctOff = float32(runtime.meleeDamageDonePctMod(bg, protocol.OffAttack))
+		// Unit::UpdateDamagePctDoneMods (Unit.cpp:9393-9396): the
+		// off-hand TOTAL_PCT carries the 0.5 penalty factor.
+		dmgPctOff = float32(runtime.meleeDamageDonePctMod(bg, protocol.OffAttack)) * 0.5
 		dmgPctRanged = float32(runtime.meleeDamageDonePctMod(bg, protocol.RangedAttack))
 	}
 	applyDmgAuras := func(base, flat, pct float32) float32 { return (base + flat) * pct }
-	minDmg := applyDmgAuras(state.MinDamage, dmgFlatMain, dmgPctMain)
+	// Second weapon-damage row added back raw after the fold
+	// (StatSystem.cpp:519-530), matching playerDamageDisplayRanges.
+	minDmg := applyDmgAuras(state.MinDamage-state.MinSecondDamage, dmgFlatMain, dmgPctMain) + state.MinSecondDamage
 	if minDmg <= 0 {
 		minDmg = 1.0
 	}
-	maxDmg := applyDmgAuras(state.MaxDamage, dmgFlatMain, dmgPctMain)
+	maxDmg := applyDmgAuras(state.MaxDamage-state.MaxSecondDamage, dmgFlatMain, dmgPctMain) + state.MaxSecondDamage
 	if maxDmg <= minDmg {
 		maxDmg = minDmg + 1.0
 	}
 	values[unitFieldMinDamage] = math.Float32bits(minDmg)
 	values[unitFieldMaxDamage] = math.Float32bits(maxDmg)
-	values[unitFieldMinOffhandDamage] = math.Float32bits(applyDmgAuras(state.MinOffhandDamage, dmgFlatOff, dmgPctOff))
-	values[unitFieldMaxOffhandDamage] = math.Float32bits(applyDmgAuras(state.MaxOffhandDamage, dmgFlatOff, dmgPctOff))
+	values[unitFieldMinOffhandDamage] = math.Float32bits(applyDmgAuras(state.MinOffhandDamage-state.MinOffhandSecondDamage, dmgFlatOff, dmgPctOff) + state.MinOffhandSecondDamage)
+	values[unitFieldMaxOffhandDamage] = math.Float32bits(applyDmgAuras(state.MaxOffhandDamage-state.MaxOffhandSecondDamage, dmgFlatOff, dmgPctOff) + state.MaxOffhandSecondDamage)
 	values[unitFieldMinRangedDamage] = math.Float32bits(applyDmgAuras(state.MinRangedDamage, dmgFlatRanged, dmgPctRanged))
 	values[unitFieldMaxRangedDamage] = math.Float32bits(applyDmgAuras(state.MaxRangedDamage, dmgFlatRanged, dmgPctRanged))
 	values[unitFieldAttackPowerMultiplier] = math.Float32bits(attackPowerMultiplier)
 	values[unitFieldRangedAttackPowerMultiplier] = math.Float32bits(rangedAttackPowerMultiplier)
-	values[unitFieldAttackPower] = state.AttackPower
-	values[unitFieldRangedAttackPower] = state.RangedAttackPower
+	// Player::UpdateAttackPowerAndDamage (StatSystem.cpp:458-487) writes
+	// base and mods as separate fields; the stored total conflates them,
+	// so split via attackPowerFieldSplit (offline states keep the
+	// item-leg-only mods).
+	apBase, apMods := int32(state.AttackPower)-state.ItemAttackPower, state.ItemAttackPower
+	rapBase, rapMods := int32(state.RangedAttackPower)-state.ItemRangedAttackPower, state.ItemRangedAttackPower
+	if runtime != nil && runtime.player != nil && runtime.player.GUID == state.GUID {
+		apBase, apMods = runtime.attackPowerFieldSplit(false)
+		rapBase, rapMods = runtime.attackPowerFieldSplit(true)
+	}
+	values[unitFieldAttackPower] = uint32(apBase)
+	values[unitFieldAttackPowerMods] = uint32(apMods)
+	values[unitFieldRangedAttackPower] = uint32(rapBase)
+	values[unitFieldRangedAttackPowerMods] = uint32(rapMods)
 
 	// Base stats & Armor (displayed in character sheet)
 	for i := 0; i < 5; i++ {
