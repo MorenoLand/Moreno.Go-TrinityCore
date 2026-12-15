@@ -4897,6 +4897,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		x, y, z := creatureSplinePosition(motion, time.Now())
 		motion.X, motion.Y, motion.Z = x, y, z
 		motion.Moving = false
+		motion.ScriptUnitState &^= unitStateRoamingMove | unitStateConfusedMove | unitStateFleeingMove | unitStateChaseMove | unitStateFollowMove | unitStateFollowFormationMove
 		s.motionMu.Unlock()
 		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
 		return nil, nil

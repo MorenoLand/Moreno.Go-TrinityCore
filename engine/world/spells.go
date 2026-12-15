@@ -16303,9 +16303,8 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 		if s.server != nil && (!spellIsPositive(spell) || spellHasEffect(spell, spellEffectDispel)) {
 			for _, effectTarget := range hitTargets {
 				if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil {
-					if ts.player.StandState != 0 && !s.isFriendlyToPlayer(ts) {
-						ts.player.StandState = 0
-						ts.sendPlayerUpdate()
+					if !s.isFriendlyToPlayer(ts) {
+						ts.standPlayerUp()
 					}
 					continue
 				}
@@ -16328,9 +16327,8 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					continue
 				}
 				if ts := s.server.findSessionByGUID(miss.TargetGUID); ts != nil && ts.player != nil {
-					if ts.player.StandState != 0 && !s.isFriendlyToPlayer(ts) {
-						ts.player.StandState = 0
-						ts.sendPlayerUpdate()
+					if !s.isFriendlyToPlayer(ts) {
+						ts.standPlayerUp()
 					}
 					continue
 				}
@@ -41456,7 +41454,9 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		// (SpellAuraEffects.cpp:1527-1548): the spirit form stands and holds
 		// at 1 HP instead of dying.
 		if s.player != nil {
-			s.player.StandState = 0 // UNIT_STAND_STATE_STAND
+			// SpellAuraEffects.cpp:1543-1544: stand only if
+			// !IsStandState (DEAD/SUBMERGED left alone).
+			s.standPlayerUp()
 			if s.player.Health == 0 {
 				s.player.Health = 1
 			}

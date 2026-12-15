@@ -4232,6 +4232,19 @@ func (s *session) sendPetSelfEngageGrowl(petGUID uint64) {
 	_ = s.write(uint16(protocol.OpcodeSMSG_AI_REACTION), buf.Bytes(), true)
 }
 
+// growlPetSelfEngage is the PetAI::DoAttack growl gate
+// (PetAI.cpp:408-418) for engage paths outside the pet tick:
+// REACT_AGGRESSIVE and not command-attack, owner-only
+// SMSG_AI_REACTION (Unit::SendPetAIReaction, Unit.cpp:10475-10486).
+func (s *Server) growlPetSelfEngage(motion *creatureMotion) {
+	if s == nil || motion == nil || motion.PetReact != PetReactAggressive || motion.PetCommand == PetCommandAttack || motion.OwnerGUID == 0 {
+		return
+	}
+	if owner := s.findSessionByGUID(motion.OwnerGUID); owner != nil {
+		owner.sendPetSelfEngageGrowl(motion.GUID)
+	}
+}
+
 // handlePetAction processes CMSG_PET_ACTION (0x175).
 // Reference: WorldSession::HandlePetAction (PetHandler.cpp:73-259).
 func (s *session) handlePetAction(ctx context.Context, payload []byte) bool {
@@ -4930,8 +4943,11 @@ func (s *session) handlePetCastSpell(ctx context.Context, payload []byte) bool {
 	// every other cast answers the growl. Unlike the action-bar spell
 	// arm there is no self-target exclusion here. Both are owner-only
 	// (Unit.cpp:10463-10486).
-	if owner := s.petOwnerSession(motion); owner != nil {
-		if motionIsPet(motion) && motion.PetType == petTypeSummon && rand.Intn(101) < 10 {
+	// PetHandler.cpp:812-818 gates the whole talk/growl arm on
+	// caster->ToPet(): a guardian (OwnerGUID set, no pet row) casting
+	// via CMSG_PET_CAST_SPELL is silent.
+	if owner := s.petOwnerSession(motion); owner != nil && motionIsPet(motion) {
+		if motion.PetType == petTypeSummon && rand.Intn(101) < 10 {
 			talkBuf := protocol.NewBuffer(12)
 			talkBuf.WriteU64(petGUID)
 			talkBuf.WriteU32(petTalkSpecialSpell)

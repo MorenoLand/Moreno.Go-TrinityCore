@@ -1517,9 +1517,10 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	s.loadMailState(ctx)
 	s.deleteInvalidMailedItems(ctx)
 	s.sendNewMailNotification(ctx)
-	if s.player.StandState != 0 && s.player.UnitFlags&unitFlagStunned == 0 {
-		s.player.StandState = 0
-		s.sendPlayerUpdate()
+	// CharacterHandler.cpp:1001: !IsStandState && !UNIT_STATE_STUNNED
+	// stands the player on login (SetStandState(STAND) leg).
+	if !unitIsStandState(s.player.StandState) && s.player.UnitFlags&unitFlagStunned == 0 {
+		s.standPlayerUp()
 	}
 	if s.player.PlayerFlags&playerFlagGM != 0 || s.player.ExtraFlags&playerExtraGMOn != 0 {
 		s.sendNotification("GM mode is ON")

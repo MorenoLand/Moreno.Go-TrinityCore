@@ -4620,10 +4620,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				continue
 			}
 			if ts := s.findSessionByGUID(guid); ts != nil && ts.player != nil {
-				if ts.player.StandState != 0 {
-					ts.player.StandState = 0
-					ts.sendPlayerUpdate()
-				}
+				ts.standPlayerUp()
 				continue
 			}
 			if tm := s.findCreatureMotion(m.Map, m.InstanceID, guid); tm != nil {

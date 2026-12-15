@@ -48,6 +48,29 @@ func (s *session) handleStandStateChange(ctx context.Context, payload []byte) bo
 	return true
 }
 
+// standPlayerUp is the player half of Unit::SetStandState(STAND)
+// (Unit.cpp:10557-10569) gated on !IsStandState (Unit.cpp:10551-10555,
+// so DEAD/SUBMERGED states are left alone): clears the stand byte,
+// strips NOT_SEATED auras, sends SMSG_STANDSTATE_UPDATE to the player
+// and the bytes1 values update to observers. Returns true when the
+// player was stood up.
+func (s *session) standPlayerUp() bool {
+	if s == nil || s.player == nil || unitIsStandState(s.player.StandState) {
+		return false
+	}
+	s.player.StandState = 0
+	s.removeAurasWithInterruptFlags(auraInterruptFlagNotSeated)
+	buf := protocol.NewBuffer(1)
+	buf.WriteU8(0)
+	_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), buf.Bytes(), true)
+	if s.server != nil {
+		merged := uint32(s.player.StandFlags) << 16
+		s.server.broadcastPlayerValuesUpdateFromSession(s, map[int]uint32{unitFieldBytes1: merged})
+	}
+	s.sendPlayerUpdate()
+	return true
+}
+
 func (s *session) handleEmote(ctx context.Context, payload []byte) bool {
 	// ChatHandler.cpp:644 (HandleEmoteOpcode): the gate is !IsAlive() ||
 	// HasUnitState(UNIT_STATE_DIED) — a feign-deathing player has full

@@ -2638,17 +2638,35 @@ func (s *Server) pauseCreatureMovement(motion *creatureMotion, timer uint32, slo
 		motion.MovementPausedUntil = now.Add(time.Duration(timer) * time.Millisecond)
 		motion.MovementPaused = false
 	}
+	stop := false
+	var stopMap, stopInstance uint32
+	var stopGUID, stopTransport uint64
+	var stopX, stopY, stopZ float32
+	var stopPhase uint32
 	if forced {
 		active := motion.ScriptChaseTargetGUID != 0 || motion.ScriptFollowTargetGUID != 0 || motion.Evading || motion.Fleeing || motion.Confused || (motion.Moving && now.Before(motion.MoveEnds) && motion.ScriptMoveType != 0)
 		currentSlot := uint32(0)
 		if active {
 			currentSlot = 1
 		}
-		if uint32(slot) == currentSlot {
+		if uint32(slot) == currentSlot && motion.Moving {
+			// The forced leg is a full StopMoving (Unit.cpp:10522-10523):
+			// snap to the interpolated spline point and broadcast the
+			// MonsterMoveStop, not a silent Moving=false at destination.
+			stopX, stopY, stopZ = creatureSplinePosition(motion, now)
+			motion.X, motion.Y, motion.Z = stopX, stopY, stopZ
 			motion.Moving = false
+			motion.MoveEnds = time.Time{}
+			motion.ScriptUnitState &^= unitStateRoamingMove | unitStateConfusedMove | unitStateFleeingMove | unitStateChaseMove | unitStateFollowMove | unitStateFollowFormationMove
+			stopMap, stopInstance, stopGUID = motion.Map, motion.InstanceID, motion.GUID
+			stopPhase, stopTransport = motion.PhaseMask, motion.TransportGUID
+			stop = true
 		}
 	}
 	s.motionMu.Unlock()
+	if stop {
+		s.broadcastMonsterMoveStopInInstance(stopMap, stopInstance, stopGUID, stopX, stopY, stopZ, stopPhase, stopTransport)
+	}
 }
 
 // resumeCreatureMovement is Unit::ResumeMovement (Unit.cpp:10526-10533)
@@ -2661,6 +2679,12 @@ func (s *Server) resumeCreatureMovement(motion *creatureMotion, timer uint32, sl
 		return
 	}
 	s.motionMu.Lock()
+	// Resume touches only that slot's generator (Unit.cpp:10530-10532):
+	// resuming the other slot must not clear this slot's pause.
+	if slot != motion.MovementPausedSlot {
+		s.motionMu.Unlock()
+		return
+	}
 	motion.MovementPaused = false
 	if timer > 0 {
 		motion.MovementPausedUntil = time.Now().Add(time.Duration(timer) * time.Millisecond)
@@ -2774,7 +2798,10 @@ func (s *Server) refreshCreatureRunSpeedMotionFrom(motion *creatureMotion, clear
 	} else if motion.Walking {
 		legType = moveTypeWalk
 	}
-	if motion.Moving && oldVel > 0 && touchMask&(1<<uint(legType)) != 0 && !motion.ScriptMoveFalling && motion.ScriptMoveExplicitSpeed <= 0 {
+	// Home/evade and Formation generators inherit the no-op
+	// UnitSpeedChanged (MovementGenerator.h:64): their spline keeps its
+	// launch velocity, only the SPLINE_SET packet below goes out.
+	if motion.Moving && oldVel > 0 && touchMask&(1<<uint(legType)) != 0 && !motion.ScriptMoveFalling && motion.ScriptMoveExplicitSpeed <= 0 && !motion.Evading && !motion.FormationActive {
 		oldLeg, newLeg := oldSpeeds[legType], newSpeeds[legType]
 		if oldLeg > 0 && newLeg > 0 && oldLeg != newLeg {
 			if remaining := motion.MoveEnds.Sub(now); remaining > 0 {
@@ -6342,6 +6369,15 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// ChaseMovementGenerator.cpp:248), which clears the flag.
 	motion.CannotReachTarget = false
 	motion.CannotReachSince = time.Time{}
+	// SetCharmedBy (Unit.cpp:11833-11844): PauseMovement(0,0,false) +
+	// Clear(NORMAL) + StopMoving when no HIGHEST generator remains —
+	// the stop broadcast at the interpolated point rides out below.
+	charmStop := motion.Moving
+	var charmStopX, charmStopY, charmStopZ float32
+	if charmStop {
+		charmStopX, charmStopY, charmStopZ = creatureSplinePosition(motion, time.Now())
+		motion.X, motion.Y, motion.Z = charmStopX, charmStopY, charmStopZ
+	}
 	motion.Moving = false
 	// Unit::SetCharm (Unit.cpp:6233-6237): a charmed unit that was
 	// walking runs instead — SetWalk(false) plus the movement-flag
@@ -6479,6 +6515,9 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	}
 	// Unit::SetCharm (Unit.cpp:6233-6237): the walk flip above rides
 	// out on a movement-flag heartbeat.
+	if charmStop {
+		s.broadcastMonsterMoveStopInInstance(mapID, motion.InstanceID, rawGUID, charmStopX, charmStopY, charmStopZ, motion.PhaseMask, motion.TransportGUID)
+	}
 	if walkFlipped {
 		s.sendMovementFlagUpdate(motion, false)
 	}
@@ -11241,7 +11280,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// Unit::RollMeleeOutcomeAgainst's sitting-victim arm (Unit.cpp:2246-2247):
 	// a non-standing player victim always takes a crit when the attacker
 	// has nonzero crit chance.
-	victimSitting := isPlayerVictim && target.Sess != nil && target.Sess.player != nil && target.Sess.player.StandState != 0
+	victimSitting := isPlayerVictim && target.Sess != nil && target.Sess.player != nil && !unitIsStandState(target.Sess.player.StandState)
 	// Unit::GetUnitCriticalChanceDone's creature arm (Unit.cpp:2836-2844):
 	// 5% base + SPELL_AURA_MOD_WEAPON_CRIT_PERCENT (52) +
 	// SPELL_AURA_MOD_CRIT_PCT (290), gated on

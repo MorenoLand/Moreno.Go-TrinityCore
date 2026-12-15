@@ -1706,7 +1706,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// a non-standing player victim always takes a crit when the attacker
 		// has nonzero crit chance. player.StandState is the Go analog of
 		// UNIT_FIELD_BYTES_1 stand state (0 = stand).
-		victimSitting := isPlayerVictim && vicSess != nil && vicSess.player != nil && vicSess.player.StandState != 0
+		victimSitting := isPlayerVictim && vicSess != nil && vicSess.player != nil && !unitIsStandState(vicSess.player.StandState)
 		// Unit::GetWeaponSkillValue (Unit.cpp:2907): the attacker's weapon
 		// skill for the roll's skill-diff arms; PvP reads the max skill
 		// when the victim is a player or a player-controlled creature.
@@ -2847,7 +2847,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	// has nonzero crit chance.
 	victimSitting := false
 	if isPlayerVictim && s.server != nil {
-		if vs := s.server.findSessionByGUID(target.GUID); vs != nil && vs.player != nil && vs.player.StandState != 0 {
+		if vs := s.server.findSessionByGUID(target.GUID); vs != nil && vs.player != nil && !unitIsStandState(vs.player.StandState) {
 			victimSitting = true
 		}
 	}
@@ -3759,6 +3759,10 @@ func (s *session) notifyPetsOwnerAttacked(ctx context.Context, victim uint64) {
 			return
 		}
 	}
+	// PetAI::OwnerAttacked DoAttack growl (PetAI.cpp:408-418) fires
+	// before onPetCommandAttack stamps command-attack, which would
+	// suppress it via IsCommandAttack.
+	s.server.growlPetSelfEngage(motion)
 	s.server.onPetCommandAttack(ctx, s.player.Map, s.player.InstanceID, s.player.PetGUID, victim)
 }
 

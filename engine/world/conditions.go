@@ -1509,11 +1509,24 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		return s.realmAchievementCompleted(ctx, uint32(row.Value1)), nil
 	case 40: // CONDITION_IN_WATER
 		return s.isSwimming, nil
-	case 42: // CONDITION_STAND_STATE
-		if s.player == nil {
+	case 42: // CONDITION_STAND_STATE (ConditionMgr.cpp:503-513): Value1
+		// 0 = exact stand-state match; else Value2 0 = IsStandState,
+		// Value2 1 = IsSitState, anything else false. Object may be
+		// any unit (ConditionTarget player or creature).
+		unit, ok := s.conditionTargetUnit(row.ConditionTarget, creatureGUID)
+		if !ok {
 			return false, nil
 		}
-		return (row.Value1 == 0 && int64(s.player.StandState) == row.Value2) || (row.Value1 == 1 && row.Value2 == 0 && s.player.StandState == 0), nil
+		if row.Value1 == 0 {
+			return int64(unit.standState) == row.Value2, nil
+		}
+		switch row.Value2 {
+		case 0:
+			return unitIsStandState(unit.standState), nil
+		case 1:
+			return unitIsSitState(unit.standState), nil
+		}
+		return false, nil
 	case 43: // CONDITION_DAILY_QUEST_DONE (ConditionMgr.cpp:518:
 		// condMeets = player->IsDailyQuestDone(ConditionValue1))
 		return s.isDailyQuestDone(ctx, uint32(row.Value1)), nil
@@ -1736,6 +1749,7 @@ type conditionUnit struct {
 	faction     uint32 // faction template id; creatures only
 	entry       uint32 // creature entry; 0 for the player
 	vehicleBase uint64 // player.VehicleGUID; creatures have no Go vehicle model
+	standState  uint8  // UNIT_FIELD_BYTES_1 stand byte (CONDITION_STAND_STATE)
 }
 
 func (s *session) conditionTargetUnit(target int64, creatureGUID uint64) (conditionUnit, bool) {
@@ -1744,7 +1758,7 @@ func (s *session) conditionTargetUnit(target int64, creatureGUID uint64) (condit
 	}
 	switch target {
 	case 0:
-		return conditionUnit{isPlayer: true, guid: s.playerGUID, vehicleBase: s.player.VehicleGUID}, true
+		return conditionUnit{isPlayer: true, guid: s.playerGUID, vehicleBase: s.player.VehicleGUID, standState: s.player.StandState}, true
 	case 1:
 		if s.server == nil || creatureGUID == 0 {
 			return conditionUnit{}, false
@@ -1762,6 +1776,7 @@ func (s *session) conditionTargetUnit(target int64, creatureGUID uint64) (condit
 			charmerGUID: motion.CharmerGUID,
 			faction:     motion.Faction,
 			entry:       motion.Entry,
+			standState:  motion.StandState,
 		}, true
 	default:
 		return conditionUnit{}, false

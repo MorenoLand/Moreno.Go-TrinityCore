@@ -2301,10 +2301,9 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 	// the castCreatureSpellInternal bridge does.
 	if s != nil && s.Data != nil {
 		if spellInfo, found, err := s.Data.Spell(spellID); err == nil && found {
-			if p.Sess != nil && p.Sess.player != nil && p.Sess.player.StandState != 0 &&
+			if p.Sess != nil && p.Sess.player != nil &&
 				(!spellIsPositive(spellInfo) || spellHasEffect(spellInfo, spellEffectDispel)) {
-				p.Sess.player.StandState = 0
-				p.Sess.sendPlayerUpdate()
+				p.Sess.standPlayerUp()
 			}
 			s.fireCreatureSpellHitTarget(ctx, motion, p.GUID, spellID)
 			// Spell::DoTriggersOnSpellHit (Spell.cpp:2652/2913-2957):
@@ -4253,9 +4252,8 @@ func (s *Server) applyInlineReflectReturnTrip(ctx context.Context, motion *creat
 		s.applyInlineReflectReturnTripCore(ctx, live, spell, damage, leechBase, schoolMask, inlineReflectReflector{
 			standUp: func() {
 				if spell.ID != 0 && (!spellIsPositive(spell) || spellHasEffect(spell, spellEffectDispel)) {
-					if reflector.Sess != nil && reflector.Sess.player != nil && reflector.Sess.player.StandState != 0 {
-						reflector.Sess.player.StandState = 0
-						reflector.Sess.sendPlayerUpdate()
+					if reflector.Sess != nil && reflector.Sess.player != nil {
+						reflector.Sess.standPlayerUp()
 					}
 				}
 			},

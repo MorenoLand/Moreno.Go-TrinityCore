@@ -162,9 +162,16 @@ func (s *Server) stopCreatureSpline(m *creatureMotion) {
 		return
 	}
 	mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
-	x, y, z, phase, transportGUID := m.X, m.Y, m.Z, m.PhaseMask, m.TransportGUID
+	phase, transportGUID := m.PhaseMask, m.TransportGUID
+	// UpdateSplinePosition (Unit.cpp:10508-10509): halt at the current
+	// interpolated point, not the launch destination in m.X/Y/Z.
+	x, y, z := creatureSplinePosition(m, time.Now())
+	m.X, m.Y, m.Z = x, y, z
 	m.Moving = false
 	m.MoveEnds = time.Time{}
+	// ClearUnitState(UNIT_STATE_MOVING) (Unit.cpp:10501) also drops the
+	// script-added _MOVE bits; the live bits fold from Moving.
+	m.ScriptUnitState &^= unitStateRoamingMove | unitStateConfusedMove | unitStateFleeingMove | unitStateChaseMove | unitStateFollowMove | unitStateFollowFormationMove
 	s.motionMu.Unlock()
 	s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
 }

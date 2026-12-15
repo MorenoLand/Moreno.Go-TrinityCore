@@ -1402,6 +1402,7 @@ func (s *Server) triggerPetDefensive(ctx context.Context, mapID, instanceID uint
 	// pets reach it through ElunaCreatureAI::JustEngagedWith. Fires only
 	// for fresh engages, after the unlock.
 	for _, e := range entered {
+		s.growlPetSelfEngage(e.motion)
 		s.firePetEnterCombat(ctx, e.motion, e.targetGUID)
 	}
 }
@@ -1524,6 +1525,7 @@ func (s *Server) triggerPetOwnerAttacked(ctx context.Context, mapID, instanceID 
 	// reach it through ElunaCreatureAI::JustEngagedWith. Fresh engages
 	// only, fired after the unlock.
 	for _, m := range entered {
+		s.growlPetSelfEngage(m)
 		s.firePetEnterCombat(ctx, m, targetGUID)
 	}
 }
@@ -2566,6 +2568,7 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 				motion.Moving = motion.PetCommand != PetCommandStay
 				startPkt := buildAttackStart(motion.GUID, next)
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+				s.growlPetSelfEngage(motion)
 				return
 			}
 		}
@@ -3153,7 +3156,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	// Unit::RollMeleeOutcomeAgainst's sitting-victim arm (Unit.cpp:2246-2247):
 	// a non-standing player victim always takes a crit when the attacker
 	// has nonzero crit chance.
-	victimSitting := isTargetPlayer && targetSess != nil && targetSess.player != nil && targetSess.player.StandState != 0
+	victimSitting := isTargetPlayer && targetSess != nil && targetSess.player != nil && !unitIsStandState(targetSess.player.StandState)
 	attackerExpertiseBP := s.creatureExpertiseReductionBP(petKey)
 	// Unit::GetDefenseSkillValue (Unit.cpp:2638): the attacker is a pet
 	// (TYPEID_UNIT), so a player victim reads the CURRENT defense skill;
@@ -10978,10 +10981,7 @@ func (s *Server) standPetReflectReflectorUp(caster *creatureMotion, reflectorGUI
 		return
 	}
 	if rsess := s.findSessionByGUID(reflectorGUID); rsess != nil && rsess.player != nil {
-		if rsess.player.StandState != 0 {
-			rsess.player.StandState = 0
-			rsess.sendPlayerUpdate()
-		}
+		rsess.standPlayerUp()
 		return
 	}
 	if tm := s.findCreatureMotion(caster.Map, caster.InstanceID, reflectorGUID); tm != nil {
@@ -11065,9 +11065,8 @@ func (s *session) executePetSpellZeroDamageTail(ctx context.Context, caster *cre
 	if reflectorGUID != 0 {
 		s.server.standPetReflectReflectorUp(caster, reflectorGUID, spellCopy)
 	} else if victim := s.server.findSessionByGUID(target.GUID); victim != nil && victim.player != nil {
-		if victim.player.StandState != 0 && (!spellIsPositive(spellCopy) || spellHasEffect(spellCopy, spellEffectDispel)) {
-			victim.player.StandState = 0
-			victim.sendPlayerUpdate()
+		if !spellIsPositive(spellCopy) || spellHasEffect(spellCopy, spellEffectDispel) {
+			victim.standPlayerUp()
 		}
 	} else if targetMotion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); targetMotion != nil {
 		if (!spellIsPositive(spellCopy) || spellHasEffect(spellCopy, spellEffectDispel)) && !s.server.creatureFriendlyToTarget(caster, target.GUID) {
@@ -11509,9 +11508,8 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 				s.server.fireCreatureSpellHitTarget(ctx, caster, caster.GUID, spellID)
 				s.server.fireCreatureHitTriggers(ctx, caster, petSpell, spellID, []uint64{caster.GUID})
 			} else if victim := s.server.findSessionByGUID(target.GUID); victim != nil && victim.player != nil {
-				if victim.player.StandState != 0 && (!spellIsPositive(petSpell) || spellHasEffect(petSpell, spellEffectDispel)) {
-					victim.player.StandState = 0
-					victim.sendPlayerUpdate()
+				if !spellIsPositive(petSpell) || spellHasEffect(petSpell, spellEffectDispel) {
+					victim.standPlayerUp()
 				}
 				s.server.fireCreatureSpellHitTarget(ctx, caster, target.GUID, spellID)
 				s.server.fireCreatureHitTriggers(ctx, caster, petSpell, spellID, []uint64{target.GUID})
@@ -11992,9 +11990,8 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		// the damage and proc legs, ahead of the _cast tail, so it fires
 		// here on the pet path too.
 		if hitSpell, found, perr := s.server.Data.Spell(spellID); perr == nil && found {
-			if victim.player.StandState != 0 && (!spellIsPositive(hitSpell) || spellHasEffect(hitSpell, spellEffectDispel)) {
-				victim.player.StandState = 0
-				victim.sendPlayerUpdate()
+			if !spellIsPositive(hitSpell) || spellHasEffect(hitSpell, spellEffectDispel) {
+				victim.standPlayerUp()
 			}
 			s.server.fireCreatureSpellHitTarget(ctx, caster, target.GUID, spellID)
 			s.server.fireCreatureHitTriggers(ctx, caster, hitSpell, spellID, []uint64{target.GUID})
