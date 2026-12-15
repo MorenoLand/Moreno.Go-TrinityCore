@@ -1055,12 +1055,139 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 	}
 }
 
+// petVictimRewardExploit is Unit::Kill's exploit arm (Unit.cpp:11203):
+// creature->IsPet() && creature->GetOwnerGUID().IsPlayer(). IsPet is
+// motionIsPet (PetID != 0 — summon pets carry PetType 0, so a PetType
+// test misses warlock/DK pets, and a hunter-pet-only test would also
+// suppress rewards for creature-owned pets, whose owner GUID is a
+// creature GUID and earns normally in C++). GetOwnerGUID is
+// UNIT_FIELD_SUMMONEDBY (motionOwnerGUID), which charm never rewrites.
+func petVictimRewardExploit(motion *creatureMotion) bool {
+	return motionIsPet(motion) && procActorIsPlayerGUID(motionOwnerGUID(motion))
+}
+
+// charmerOrOwnerSession resolves a creature attacker's
+// GetCharmerOrOwnerPlayerOrPlayerItself player arm (Unit.h:1170:
+// IsCharmed ? GetCharmerGUID() : GetOwnerGUID()) to its online
+// session; a wild creature or an offline owner resolves nil, as
+// ObjectAccessor::GetPlayer does in C++.
+func (s *Server) charmerOrOwnerSession(motion *creatureMotion) *session {
+	if s == nil || motion == nil {
+		return nil
+	}
+	guid := motion.OwnerGUID
+	if motion.Charmed {
+		guid = motion.CharmerGUID
+	}
+	if guid == 0 {
+		return nil
+	}
+	sess := s.findSessionByGUID(guid)
+	if sess == nil || sess.player == nil {
+		return nil
+	}
+	return sess
+}
+
+// creatureKillClaims is the per-death once-guard for the creature
+// funnel, mirroring Unit::Kill's !victim->GetHealth() early return
+// (Unit.cpp:11156-11157): Go callers zero the health before the
+// funnel, so health cannot distinguish the first call from a repeat
+// of the same death. The claim is taken at the funnel head and
+// cleared when the creature respawns (the respawn sweeps and
+// reseatRespawnedEntry), so the next incarnation's kill proceeds.
+// A script/spell resurrection or heal-to-alive that bypasses the
+// respawn sweeps does not clear it — that residual matches the
+// latch's respawn-only clearing contract.
+type creatureKillClaimKey struct {
+	mapID, instanceID uint32
+	guid              uint64
+}
+
+var creatureKillClaims = struct {
+	sync.Mutex
+	at map[creatureKillClaimKey]bool
+}{at: make(map[creatureKillClaimKey]bool)}
+
+func claimCreatureKill(mapID, instanceID uint32, guid uint64) bool {
+	key := creatureKillClaimKey{mapID: mapID, instanceID: instanceID, guid: guid}
+	creatureKillClaims.Lock()
+	defer creatureKillClaims.Unlock()
+	if creatureKillClaims.at[key] {
+		return false
+	}
+	creatureKillClaims.at[key] = true
+	return true
+}
+
+func clearCreatureKillClaim(mapID, instanceID uint32, guid uint64) {
+	creatureKillClaims.Lock()
+	delete(creatureKillClaims.at, creatureKillClaimKey{mapID: mapID, instanceID: instanceID, guid: guid})
+	creatureKillClaims.Unlock()
+}
+
 // onCreatureKilled runs the full death chain for a melee kill: XP and
 // level-ups, lootable corpse flag, respawn scheduling and quest credit.
 // killer is the killing creature motion, or nil when the attacker is the
 // player session s itself.
 func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, killer *creatureMotion) {
 	if s.player == nil {
+		return
+	}
+	// Unit::Kill's `player` resolution (Unit.cpp:11164-11204), captured
+	// before any hook below can mutate the tap: it starts as the
+	// attacker's charmer/owner player or the attacker itself — session
+	// s on every funnel path — and, only when the damage requirement
+	// is met, is overwritten by the corpse's loot recipient (the
+	// first-hit tapper, resolved online-only like
+	// Creature::GetLootRecipient's FindConnectedPlayer) when the
+	// tapper is in the victim's map; a cross-map tapper substitutes
+	// the first in-map member of the tap group, and with no such
+	// member (or no group, or an offline tapper) s stands. The
+	// player-owned-pet-victim exploit arm then suppresses only the
+	// reward block, not this resolution, so the pet-KilledUnit and
+	// battleground tails below still key on rewardPlayer. The
+	// killing-blow criteria and the KILL proc stay on s, the killer.
+	rewardPlayer := s
+	killDamageReqMet := true
+	killPetVictim := false
+	if s.server != nil {
+		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
+			s.server.motionMu.Lock()
+			tapPlayerGUID, tapGroupID := motion.TapPlayerGUID, motion.TapGroupID
+			if motion.FlagsExtra&creatureFlagExtraNoPlayerDamageReq == 0 && motion.PlayerDamageReq != 0 {
+				killDamageReqMet = false
+			}
+			if petVictimRewardExploit(motion) {
+				killPetVictim = true
+			}
+			s.server.motionMu.Unlock()
+			if killDamageReqMet && tapPlayerGUID != 0 {
+				if tap := s.server.findSessionByGUID(tapPlayerGUID); tap != nil && tap.player != nil {
+					if tap.player.Map == target.Map && tap.player.InstanceID == target.InstanceID {
+						rewardPlayer = tap
+					} else if grp := s.server.getGroup(tapGroupID); grp != nil {
+						for _, member := range grp.Members {
+							ms := s.server.findSessionByGUID(member.GUID)
+							if ms != nil && ms.player != nil && ms.player.Map == target.Map && ms.player.InstanceID == target.InstanceID {
+								rewardPlayer = ms
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	// Unit::Kill once-guard (Unit.cpp:11156-11157): a repeat funnel
+	// call for the same death (health already zeroed by the first
+	// caller) must not re-run rewards, loot or hooks. The first call
+	// for a death proceeds even though health is already 0.
+	// Player-owned-pet victims are exempt: their reward block is
+	// already suppressed by the exploit arm, and pet revive/resummon
+	// bypasses the respawn sweeps that clear the claim, so claiming
+	// would strand the pet's next death.
+	if !killPetVictim && !claimCreatureKill(target.Map, target.InstanceID, target.GUID) {
 		return
 	}
 	// ThreatManager::RemoveMeFromThreatLists (ThreatManager.cpp:690-697):
@@ -1150,34 +1277,30 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			s.server.onWGUnitDeath(motion)
 			s.server.stampCreatureCorpseFields(motion)
 		}
-		// Unit::Kill's party-kill broadcast (Unit.cpp:11208-11232): when
-		// the killing blow lands and the creature's player-damage
-		// requirement is satisfied
-		// (Creature::IsDamageEnoughForLootingAndReward, Creature.h:322),
-		// the killer's group receives SMSG_PARTYKILLLOG {killer, victim};
-		// a solo killer gets it direct, plus the no-group-looter
+		// Unit::Kill's party-kill broadcast (Unit.cpp:11206-11240): inside
+		// the reward block (damage requirement met, no player-owned-pet
+		// victim), the reward player's group receives SMSG_PARTYKILLLOG
+		// {rewardPlayer, victim} — rewardPlayer is the loot recipient
+		// resolved at the funnel head, not necessarily the killer; a
+		// solo reward player gets it direct, plus the no-group-looter
 		// SMSG_LOOT_LIST for the creature via SendMessageToSet. The
-		// cross-map loot-recipient fallback (Unit.cpp:11178-11199) is
-		// unreachable in Go — taps are set by same-map hits — so the
-		// killer session is always the C++ `player`. The victim-side
-		// exploit arm (player-owned pet victim) never reaches this
-		// funnel; only wild-creature kills land here. The group looter
-		// election itself stays lazy at loot-open (loot.go).
+		// group looter election itself stays lazy at loot-open
+		// (loot.go), keyed on the loot-owner record written below.
 		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
-			if motion.PlayerDamageReq == 0 || motion.FlagsExtra&creatureFlagExtraNoPlayerDamageReq != 0 {
+			if killDamageReqMet && !killPetVictim {
 				killLog := protocol.NewBuffer(16)
-				killLog.WriteU64(s.playerGUID)
+				killLog.WriteU64(rewardPlayer.playerGUID)
 				killLog.WriteU64(target.GUID)
-				if s.groupID != 0 {
-					s.server.broadcastToGroup(s.groupID, uint16(protocol.OpcodeSMSG_PARTYKILLLOG), killLog.Bytes())
+				if rewardPlayer.groupID != 0 {
+					s.server.broadcastToGroup(rewardPlayer.groupID, uint16(protocol.OpcodeSMSG_PARTYKILLLOG), killLog.Bytes())
 				} else {
-					_ = s.write(uint16(protocol.OpcodeSMSG_PARTYKILLLOG), killLog.Bytes(), true)
+					_ = rewardPlayer.write(uint16(protocol.OpcodeSMSG_PARTYKILLLOG), killLog.Bytes(), true)
 					noLooter := protocol.NewBuffer(10)
 					noLooter.WriteU64(target.GUID)
 					noLooter.WriteU8(0)
 					noLooter.WriteU8(0)
-					_ = s.write(uint16(protocol.OpcodeSMSG_LOOT_LIST), noLooter.Bytes(), true)
-					s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_LOOT_LIST), noLooter.Bytes())
+					_ = rewardPlayer.write(uint16(protocol.OpcodeSMSG_LOOT_LIST), noLooter.Bytes(), true)
+					s.server.broadcastToVisibleSetFromSession(rewardPlayer, uint16(protocol.OpcodeSMSG_LOOT_LIST), noLooter.Bytes())
 				}
 			}
 		}
@@ -1192,8 +1315,17 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 	s.maybePermBindInstance(ctx, target, creatureEntry)
 
 	// KillRewarder::Reward step 5 (KillRewarder.cpp:285-288): a
-	// dungeon-boss kill credits the instance encounter mask.
-	s.creditDungeonEncounterKill(ctx, target, creatureEntry)
+	// dungeon-boss kill credits the instance encounter mask. Reward
+	// itself only runs inside Unit::Kill's reward block
+	// (Unit.cpp:11208: isRewardAllowed && player && player != victim),
+	// so a failed damage requirement, a player-owned-pet victim, or a
+	// reward player resolved off the victim's map (cross-map attacker
+	// nulled at Unit.cpp:11159-11160 with no in-map tapper) credits
+	// no encounter.
+	if killDamageReqMet && !killPetVictim && rewardPlayer.player != nil &&
+		rewardPlayer.player.Map == target.Map && rewardPlayer.player.InstanceID == target.InstanceID {
+		s.creditDungeonEncounterKill(ctx, target, creatureEntry)
+	}
 
 	// Eluna CREATURE_EVENT_ON_DIED (4), with the event-23 On_Reset pre-fire
 	// (Eluna::JustDied, CreatureHooks.cpp:143-152). The motion is already
@@ -1206,23 +1338,22 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			// branch arm in C++ (Unit.cpp:11324-11335 before 11385-11387)
 			// but observes no flag-dependent state, so both fire here.
 			victim := s.server.luaMotionCreature(motion)
+			// Pet arm (Unit.cpp:11324-11335): player->GetPet()->AI()->
+			// KilledUnit(victim), where player is the reward player
+			// resolved at the funnel head — the tapper's pet, not the
+			// killer's, when the two differ. When the killer is the
+			// reward player's own pet this fires on the killer itself,
+			// on top of the branch arm below: C++'s double
+			// pet->AI()->KilledUnit(victim) dispatch.
+			if pet := rewardPlayer.livePetMotion(); pet != nil {
+				s.server.fireCreatureTargetDied(ctx, pet, victim)
+				s.server.smartKilledUnit(ctx, pet, target.GUID)
+			}
 			if killer != nil {
-				if killer.OwnerGUID != 0 {
-					// Pet attacker: the pet arm fires for the owner's pet —
-					// the killer itself — on top of the branch arm, i.e.
-					// C++'s double pet->AI()->KilledUnit(victim) dispatch.
-					s.server.fireCreatureTargetDied(ctx, killer, victim)
-					s.server.smartKilledUnit(ctx, killer, target.GUID)
-				}
 				// Branch arm: attacker->AI()->KilledUnit(victim), after the
 				// lootable flag the caller already set (Unit.cpp:11385-11387).
 				s.server.fireCreatureTargetDied(ctx, killer, victim)
 				s.server.smartKilledUnit(ctx, killer, target.GUID)
-			} else if pet := s.livePetMotion(); pet != nil {
-				// Player attacker: only the pet arm fires (Unit::Kill pet
-				// arm — player = attacker itself).
-				s.server.fireCreatureTargetDied(ctx, pet, victim)
-				s.server.smartKilledUnit(ctx, pet, target.GUID)
 			}
 			// SmartAI::JustDied (SmartAI.cpp:570-575): ProcessEventsFor
 			// (SMART_EVENT_DEATH, killer) — Unit::Kill's JustDied leg
@@ -1343,23 +1474,19 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		// while the player-pet exploit arm gates only the reward block
 		// (PARTY_KILL, loot generation, XP). The loot owner is the
 		// first-hit tapper (DealDamage, Unit.cpp:872-876), not the
-		// killer — the killer fallback covers tap-less kills (GM
-		// commands) where C++ would leave the recipient empty.
-		damageReqMet := true
-		petVictim := false
+		// killer; the killer fallback covers tap-less kills (GM
+		// commands) and an offline tapper, whose recipient C++ cannot
+		// resolve (FindConnectedPlayer) so the reward block's group
+		// looter election runs on the killer's group instead. The
+		// gates themselves were captured at the funnel head
+		// (killDamageReqMet / killPetVictim).
 		tapPlayer, tapGroup := s.playerGUID, s.groupID
-		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
-			if motion.FlagsExtra&creatureFlagExtraNoPlayerDamageReq == 0 && motion.PlayerDamageReq != 0 {
-				damageReqMet = false
-			}
-			if motion.PetType != 0 && motion.OwnerGUID != 0 {
-				petVictim = true
-			}
-			if motion.TapPlayerGUID != 0 {
+		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil && motion.TapPlayerGUID != 0 {
+			if tap := s.server.findSessionByGUID(motion.TapPlayerGUID); tap != nil && tap.player != nil {
 				tapPlayer, tapGroup = motion.TapPlayerGUID, motion.TapGroupID
 			}
 		}
-		if !damageReqMet {
+		if !killDamageReqMet {
 			// Unit::Kill (Unit.cpp:11172-11175): a failed requirement
 			// clears the loot recipient (SetLootRecipient(nullptr),
 			// Creature.cpp:1330-1338) — the corpse sheds LOOTABLE|TAPPED.
@@ -1385,7 +1512,7 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 				s.server.broadcastCreatureValuesUpdateInInstance(target.Map, target.InstanceID, target.GUID, map[int]uint32{unitFieldDynamicFlags: flags})
 			}
 		}
-		if damageReqMet {
+		if killDamageReqMet {
 			s.server.lootMu.Lock()
 			if s.server.creatureLootOwners == nil {
 				s.server.creatureLootOwners = make(map[lootObjectKey]lootOwnerState)
@@ -1412,24 +1539,32 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			s.server.creatureLootOwners[lootObjectKey{MapID: target.Map, InstanceID: target.InstanceID, GUID: standardGUID}] = denied
 			s.server.lootMu.Unlock()
 		}
-		if damageReqMet && !petVictim {
-			s.rewardCreatureKillXP(ctx, target, creatureEntry, mobLevel)
+		if killDamageReqMet && !killPetVictim {
+			// RewardPlayerAndGroupAtKill (Unit.cpp:11275) keys on the
+			// reward player: XP, reputation, honor and the group
+			// fan-out all resolve from rewardPlayer, not the killer.
+			rewardPlayer.rewardCreatureKillXP(ctx, target, creatureEntry, mobLevel)
 		}
 
-		// Unit::Kill (Unit.cpp:11257-11279): after the reward, the KILL proc
-		// leg fires on the killer's auras, then the per-kill GET_KILLING_BLOWS
-		// criteria. The C++ pet/totem arm procs the OWNER with (KILL, NONE);
-		// pet kills already run on the owner session s here, so one KILL
-		// event covers it — the pet's own aura leg is unmodeled (no pet
-		// aura/proc loop). The (KILL, KILLED) general arm is gated on the
-		// victim not being a critter (creatureTypeCritter = 8, SharedDefines.h:2668). The victim-side KILLED and DEATH legs have
-		// no bearer: creature auras live in a server-side map with no
-		// generic proc loop (only the damage-aura break bridge).
-		if creatureType != creatureTypeCritter {
+		// Unit::Kill (Unit.cpp:11277-11297): after the reward, the KILL
+		// proc legs fire, then the per-kill GET_KILLING_BLOWS criteria —
+		// both keyed on the killer, never the reward player. The
+		// pet/totem arm (Unit.cpp:11279-11284) procs the OWNER with
+		// (KILL, NONE) and is NOT critter-gated; pet/totem kills already
+		// run on the owner session s here, so this one KILL event is
+		// that arm. The general arm (Unit.cpp:11286-11287) procs the
+		// attacker itself with (KILL, KILLED) and IS gated on the
+		// victim not being a critter (creatureTypeCritter = 8,
+		// SharedDefines.h:2668): a player attacker reaches it through
+		// this same call, a creature attacker through the
+		// fireCreatureAuraProcLoop leg below.
+		ownerKillProc := killer != nil && (killer.PetID != 0 || killer.IsTotem)
+		if ownerKillProc || creatureType != creatureTypeCritter {
 			// Player::isHonorOrXPTarget (Player.cpp:24064-24083): the
 			// creature must be above the killer's gray level and not a
-			// critter (excluded by the outer gate) or totem.
-			honorTarget := s.player != nil && (mobLevel > grayLevel(uint32(s.player.Level)) || creatureScaledXPRatio(s.server) > 0) && !s.server.isTotemGUID(target.GUID)
+			// critter or totem — the critter term stays even on the
+			// ungated owner arm.
+			honorTarget := s.player != nil && creatureType != creatureTypeCritter && (mobLevel > grayLevel(uint32(s.player.Level)) || creatureScaledXPRatio(s.server) > 0) && !s.server.isTotemGUID(target.GUID)
 			s.procKillAuraTriggers(ctx, target.GUID, s.playerGUID, procFlagKill, honorTarget)
 		}
 		// Unit::Kill (Unit.cpp:11283-11290): the general-arm KILL leg on
@@ -1479,7 +1614,17 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 				actorGUID:      victim.GUID,
 			})
 		}
-		s.creditKillingBlowCriteria(nil)
+		// GET_KILLING_BLOWS (Unit.cpp:11293-11297) credits the attacker's
+		// charmer/owner player, not the funnel session: when s is merely
+		// the tapper (share/split damage, a wild creature's killing blow
+		// on a tapped corpse) s earns nothing, and a pet/charmed killer
+		// credits its owner/charmer even when s is someone else. A nil
+		// killer motion is the player-attacker convention (s itself).
+		if killer == nil {
+			s.creditKillingBlowCriteria(nil)
+		} else if criteriaPlayer := s.server.charmerOrOwnerSession(killer); criteriaPlayer != nil {
+			criteriaPlayer.creditKillingBlowCriteria(nil)
+		}
 
 		// Boss_Announcer::OnCreatureKill (Custom/cs_worldboss_kill_announce.cpp:20-32):
 		// fires from Unit::Kill's ScriptMgr hook block (Unit.cpp:11468-11482),
@@ -1518,23 +1663,66 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		} else {
 			s.server.scheduleInstanceCreatureRespawn(ctx, target, uint32(math.Max(float64(target.MaxHealth), 1)), now)
 		}
-		corpseDynFlags := uint32(1) // UNIT_DYNFLAG_LOOTABLE
-		if s.server != nil {
-			if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil && motion.PetID != 0 && motion.OwnerGUID != 0 && motion.PetType == petTypeHunter {
+		// Unit::Kill's corpse-flag arm (Unit.cpp:11376-11382): only a
+		// non-pet corpse earns UNIT_DYNFLAG_LOOTABLE, and only when its
+		// loot is not already fully taken (!loot.isLooted(), Loot.h:236);
+		// an empty-loot corpse runs AllLootRemovedFromCorpse instead.
+		// Go fills loot lazily at open, so the fresh fill's emptiness
+		// is only partly knowable here: the deterministically-empty
+		// subset (creatureFreshLootDeterministicallyEmpty) takes the
+		// AllLootRemoved arm, while a chance-rolled-empty corpse keeps
+		// the sparkle until opened — the lazy-fill residual. A failed
+		// damage requirement already shed LOOTABLE|TAPPED with the
+		// cleared recipient above; this broadcast must not re-add them.
+		corpseDynFlags := uint32(unitDynFlagLootable)
+		emptyCorpseLoot := false
+		var corpseMotion *creatureMotion
+		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
+			corpseMotion = motion
+			s.server.motionMu.Lock()
+			corpseDynFlags = motion.DynamicFlags
+			lootMode := uint32(motion.LootMode)
+			hunterPet := motion.PetID != 0 && motion.OwnerGUID != 0 && motion.PetType == petTypeHunter
+			isPet := motion.PetID != 0
+			s.server.motionMu.Unlock()
+			switch {
+			case hunterPet:
 				// Pet::setDeathState CORPSE (Pet.cpp:568-574): hunter-pet
 				// corpses are non-lootable — SetUInt32Value(UNIT_DYNAMIC_FLAGS,
 				// UNIT_DYNFLAG_NONE) — and non-skinnable (the skinnable clear
 				// rides the pet-death arm block below).
-				s.server.motionMu.Lock()
-				motion.DynamicFlags = 0
-				s.server.motionMu.Unlock()
 				corpseDynFlags = 0
+			case isPet || killPetVictim:
+				corpseDynFlags &^= unitDynFlagLootable
+			case !killDamageReqMet:
+				corpseDynFlags &^= unitDynFlagTapped | unitDynFlagLootable
+			case s.server.creatureFreshLootDeterministicallyEmpty(ctx, creatureEntry, lootMode):
+				corpseDynFlags &^= unitDynFlagLootable
+				emptyCorpseLoot = true
+			default:
+				corpseDynFlags |= unitDynFlagLootable
 			}
+			s.server.motionMu.Lock()
+			motion.DynamicFlags = corpseDynFlags
+			if emptyCorpseLoot {
+				motion.Looted = true
+			}
+			s.server.motionMu.Unlock()
 		}
 		s.server.broadcastCreatureValuesUpdateInInstance(target.Map, target.InstanceID, target.GUID, map[int]uint32{
 			unitFieldHealth:       0,
 			unitFieldDynamicFlags: corpseDynFlags,
 		})
+		if emptyCorpseLoot && corpseMotion != nil {
+			// Creature::AllLootRemovedFromCorpse (Creature.cpp:2827-2847)
+			// for the empty fresh fill: the skinnable flag when a
+			// skinning template exists and loot rights are held, plus
+			// the corpse-decay shortening on the respawn record the
+			// schedule above just created (a no-op if the pre-death
+			// pickpocket shortening already landed on the same value).
+			s.server.applyAllLootRemovedFromCorpse(now, guid, target.Map, target.InstanceID, false)
+			s.maybeSetMotionSkinnable(corpseMotion, target.Map, target.InstanceID, target.GUID, standardGUID)
+		}
 	}
 
 	if s.server != nil {
@@ -1548,10 +1736,15 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		}
 	}
 
-	// Quest kill credit (KillRewarder::_RewardKillCredit, KillRewarder.cpp:183-191):
-	// RequiredNpcOrGo entries plus KillCredit templates, shared with the
-	// group at reward distance.
-	s.grantCreatureKillQuestCredit(ctx, creatureEntry, creatureType, target)
+	// Quest kill credit rides RewardPlayerAndGroupAtKill
+	// (KillRewarder::_RewardKillCredit, KillRewarder.cpp:186-195):
+	// RequiredNpcOrGo entries plus KillCredit templates, shared with
+	// the reward player's group at reward distance — and, like the
+	// rest of the reward block, only when the damage requirement is
+	// met and the victim is not a player-owned pet.
+	if killDamageReqMet && !killPetVictim {
+		rewardPlayer.grantCreatureKillQuestCredit(ctx, creatureEntry, creatureType, target)
+	}
 	// Complete raid criteria when in a raid group
 	if s.groupID != 0 && s.server != nil {
 		if grp := s.server.getGroup(s.groupID); grp != nil && grp.IsRaid {
@@ -1586,22 +1779,25 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		s.server.clearCreatureAurasOnDeath(key)
 	}
 
-	// Unit::Kill battleground tail (Unit.cpp:11446): player && InBattleground.
-	// bgData.InstanceID is the Go mirror (Player.h:1906: bgInstanceID != 0);
-	// map presence alone is not the gate (see handleNoFunnelBattlegroundKill).
+	// Unit::Kill battleground tail (Unit.cpp:11444-11455): player &&
+	// InBattleground -> bg->HandleKillUnit(creature, player), keyed on
+	// the reward player resolved at the funnel head and not gated on
+	// the reward block. bgData.InstanceID is the Go mirror
+	// (Player.h:1906: bgInstanceID != 0); map presence alone is not
+	// the gate (see handleNoFunnelBattlegroundKill).
 	// Alterac Valley (Map 30) creature kills (Generals, Captains, Mine bosses)
-	if s.server != nil && s.bgData.InstanceID != 0 && (s.player.Map == 30 || s.hasActiveBGMap(30)) {
-		s.server.handleAVCreatureKilled(s, creatureEntry)
+	if s.server != nil && rewardPlayer.player != nil && rewardPlayer.bgData.InstanceID != 0 && (rewardPlayer.player.Map == 30 || rewardPlayer.hasActiveBGMap(30)) {
+		s.server.handleAVCreatureKilled(rewardPlayer, creatureEntry)
 	}
 
 	// Strand of the Ancients (Map 607) creature kills (Demolishers)
-	if s.server != nil && s.bgData.InstanceID != 0 && (s.player.Map == 607 || s.hasActiveBGMap(607)) {
-		s.server.handleSACreatureKilled(s, creatureEntry)
+	if s.server != nil && rewardPlayer.player != nil && rewardPlayer.bgData.InstanceID != 0 && (rewardPlayer.player.Map == 607 || rewardPlayer.hasActiveBGMap(607)) {
+		s.server.handleSACreatureKilled(rewardPlayer, creatureEntry)
 	}
 
 	// Isle of Conquest (Map 628) creature kills (Bosses & Vehicles)
-	if s.server != nil && s.bgData.InstanceID != 0 && (s.player.Map == 628 || s.hasActiveBGMap(628)) {
-		s.server.handleICCreatureKilled(s, creatureEntry)
+	if s.server != nil && rewardPlayer.player != nil && rewardPlayer.bgData.InstanceID != 0 && (rewardPlayer.player.Map == 628 || rewardPlayer.hasActiveBGMap(628)) {
+		s.server.handleICCreatureKilled(rewardPlayer, creatureEntry)
 	}
 
 	// TempSummon corpse/dead legs at death time (TemporarySummon.cpp:66-170):
@@ -1620,6 +1816,46 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			s.server.checkDeadTempSummon(ctx, motion, now)
 		}
 	}
+}
+
+// creatureFreshLootDeterministicallyEmpty reports whether the kill-time
+// loot fill (Unit.cpp:11244-11258) is empty for every possible roll:
+// a zero loot mode fills nothing (money is skipped and every template
+// row is mode-filtered out), money cannot roll when maxGold is zero
+// (Loot::generateMoneyLoot, Loot.cpp:433-444), and no item can roll
+// when lootid is zero or names no creature_loot_template row whose
+// LootMode intersects the creature's mode. Any doubt — a missing
+// template, a schema without the LootMode column that still has rows,
+// a query error — answers false, so a corpse that might hold loot
+// keeps its LOOTABLE sparkle; chance-rolled emptiness is unknowable
+// until Go's lazy fill at loot-open.
+func (s *Server) creatureFreshLootDeterministicallyEmpty(ctx context.Context, creatureEntry, lootMode uint32) bool {
+	if lootMode == 0 {
+		return true
+	}
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return false
+	}
+	wdb := s.WorldStore.DB
+	var lootID, maxGold int64
+	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(lootid, 0), COALESCE(maxGold, 0) FROM creature_template WHERE entry = ? LIMIT 1", creatureEntry).Scan(&lootID, &maxGold); err != nil {
+		return false
+	}
+	if maxGold > 0 {
+		return false
+	}
+	if lootID == 0 {
+		return true
+	}
+	var rows int64
+	if err := wdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM creature_loot_template WHERE Entry = ? AND (COALESCE(LootMode, 1) & ?) != 0", lootID, lootMode).Scan(&rows); err != nil {
+		// Schema without the LootMode column: any row at all counts as
+		// possibly-lootable.
+		if err := wdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM creature_loot_template WHERE Entry = ?", lootID).Scan(&rows); err != nil {
+			return false
+		}
+	}
+	return rows == 0
 }
 
 // fireCreatureDeathCast is the CombatAI::JustDied AICOND_DIE leg
@@ -1689,7 +1925,8 @@ func (s *Server) fireGuardDeathBroadcast(dead, killer *creatureMotion) {
 // clear and re-broadcast) instead of defaulting to allowed. The damage
 // requirement is the funnel's own gate (NO_PLAYER_DAMAGE_REQ flag or a
 // zero requirement). The group-member fallback for an off-map recipient
-// (Unit.cpp:11182-11195) is not modeled, as in the funnel. XP,
+// (Unit.cpp:11182-11195) is not modeled on this path (the funnel
+// resolves it). XP,
 // party-kill and group-looter election stay funnel-only.
 func (s *Server) recordCreatureKillLoot(victim, killer *creatureMotion) {
 	if s == nil || victim == nil {
@@ -1760,7 +1997,8 @@ func (s *Server) recordCreatureKillLoot(victim, killer *creatureMotion) {
 // PARTYKILLLOG, which the funnel never needs to gate because pet victims
 // never reach it. The group-looter election stays lazy at loot-open
 // (loot.go), as in the funnel; the off-map recipient group-member
-// fallback (Unit.cpp:11182-11195) is not modeled, as in the loot leg.
+// fallback (Unit.cpp:11182-11195) is not modeled on this path (the
+// funnel resolves it; the loot leg above likewise skips it).
 // Quest kill credit rides the same RewardPlayerAndGroupAtKill call
 // (KillRewarder::_RewardKillCredit, KillRewarder.cpp:186-195) via the
 // funnel's grantCreatureKillQuestCredit twin, after the XP arm; the
@@ -1777,7 +2015,7 @@ func (s *Server) grantCreatureKillReward(ctx context.Context, victim, killer *cr
 	if victim.FlagsExtra&creatureFlagExtraNoPlayerDamageReq == 0 && victim.PlayerDamageReq != 0 {
 		return
 	}
-	if victim.PetType != 0 && victim.OwnerGUID != 0 {
+	if petVictimRewardExploit(victim) {
 		return
 	}
 	var player *session
@@ -2556,6 +2794,12 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 // Creature.cpp:2156-2215), so a transform never survives death. The latch
 // is cleared so the idle sweep re-affirms DB values again.
 func (s *Server) reseatRespawnedEntry(ctx context.Context, motion *creatureMotion, dbEntry uint32) {
+	if motion != nil {
+		// Respawn re-arms the Unit::Kill once-guard for the new
+		// incarnation (see creatureKillClaims); this helper runs on
+		// every respawn path, including the GM .respawn arm.
+		clearCreatureKillClaim(motion.Map, motion.InstanceID, motion.GUID)
+	}
 	if s == nil || motion == nil || dbEntry == 0 {
 		return
 	}
@@ -2606,6 +2850,10 @@ func (s *Server) respawnCreatureRerollLevel(ctx context.Context, motion *creatur
 // the refill timestamp dies with the old incarnation, so the respawned
 // creature can be pickpocketed again at once.
 func (s *Server) resetCreaturePickpocketRestore(mapID, instanceID uint32, guid uint64) {
+	// Every respawn path runs this helper with the respawn key, so
+	// it also re-arms the Unit::Kill once-guard (creatureKillClaims)
+	// even when no live motion was reseated.
+	clearCreatureKillClaim(mapID, instanceID, guid)
 	if s == nil {
 		return
 	}
@@ -3397,6 +3645,8 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 				}
 			}
 			s.reseatRespawnedEntry(ctx, motion, respawn.Entry)
+			clearCreatureKillClaim(respawn.Map, 0, rawGUID)
+			clearCreatureKillClaim(broadcastMap, 0, rawGUID)
 			rolledLevel := s.respawnCreatureRerollLevel(ctx, motion)
 			s.resetCreaturePickpocketRestore(broadcastMap, 0, rawGUID)
 			s.clearLootState(broadcastMap, 0, rawGUID)
@@ -3525,6 +3775,7 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 		}
 		s.motionMu.Unlock()
 		s.reseatRespawnedEntry(ctx, motion, respawn.Entry)
+		clearCreatureKillClaim(item.key.MapID, item.key.InstanceID, creatureWorldGUID(respawn.GUID, respawn.Entry))
 		rolledLevel := s.respawnCreatureRerollLevel(ctx, motion)
 		s.resetCreaturePickpocketRestore(item.key.MapID, item.key.InstanceID, creatureWorldGUID(respawn.GUID, respawn.Entry))
 		s.clearLootState(item.key.MapID, item.key.InstanceID, creatureWorldGUID(respawn.GUID, respawn.Entry))
@@ -3630,6 +3881,23 @@ func (s *session) grantCreatureKillQuestCredit(ctx context.Context, creatureEntr
 	}
 	if s.server.Data != nil {
 		if mapInfo, found, err := s.server.Data.Map(target.Map); err == nil && found && mapInfo.IsBattleground() {
+			return
+		}
+	}
+	// KillRewarder::_isPvP (KillRewarder.cpp:80-85): a victim whose
+	// charmer or owner is a player (charmed creature, guardian,
+	// totem — player-owned pets never reach the reward block) and
+	// which is not a vehicle grants no kill credit off battlegrounds
+	// (_RewardPlayer, KillRewarder.cpp:210-222; the battleground arm
+	// is already excluded above). The XP/reputation twin of this gate
+	// lives in rewardCreatureKillXP; the owner test is the GUID type
+	// (ObjectGuid::IsPlayer), not session resolvability.
+	if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
+		charmerOrOwner := motion.CharmerGUID
+		if charmerOrOwner == 0 {
+			charmerOrOwner = motionOwnerGUID(motion)
+		}
+		if procActorIsPlayerGUID(charmerOrOwner) && s.server.getVehicleKit(target.Map, target.InstanceID, target.GUID) == nil {
 			return
 		}
 	}

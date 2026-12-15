@@ -3345,21 +3345,20 @@ func (s *session) createTamedPetFromEntry(ctx context.Context, cdb *sql.DB, spel
 }
 
 // hasStabledHunterPet mirrors the InitTamedPet refusal arm
-// (Unit.cpp:11122-11125): taming fails when the stable holds a current
-// (slot 0) or unslotted (slot 100) hunter pet. The live-pet case
-// (PetGUID != 0) is checked by the callers.
+// (Unit.cpp:11123-11128): taming fails when the stable holds a current
+// (slot 0) pet or GetUnslottedHunterPet() is non-null — the latter is
+// exactly one unslotted (slot 100) pet in total and that pet a hunter
+// pet (PetDefines.h:116-119); two or more unslotted rows, or a single
+// non-hunter row, do not block. The live-pet case (PetGUID != 0) is
+// checked by the callers.
 func (s *session) hasStabledHunterPet(ctx context.Context) bool {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return false
 	}
 	cdb := s.server.CharactersStore.DB
 	rows, err := s.queryUnslottedStablePets(ctx, cdb)
-	if err == nil {
-		for _, r := range rows {
-			if r.petType == 1 { // HUNTER_PET
-				return true
-			}
-		}
+	if err == nil && len(rows) == 1 && rows[0].petType == int64(petTypeHunter) {
+		return true
 	}
 	var current int64
 	if err := cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM character_pet WHERE owner = ? AND slot = 0", s.playerGUID).Scan(&current); err == nil && current > 0 {

@@ -3177,7 +3177,8 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 						// takes KilledUnit(victim).
 						s.server.smartKilledUnit(ctx, pet, vicSess.playerGUID)
 					}
-					s.server.handleWGPlayerDeath(vicSess, s)
+					// WG HandleKill rides killPlayer's tail (death.go);
+					// a second call here double-credited promotion.
 					s.autoRepeatSpell = 0
 					s.autoRepeatTarget = 0
 					s.sendAutoRepeatCancel(s.playerGUID)

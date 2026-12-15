@@ -218,7 +218,9 @@ func (s *Server) dealSplitDamageToCaster(ctx context.Context, victimGUID uint64,
 	// original attacker, the aura's spell, and durabilityLoss=false.
 	attackerSess := s.findSessionByGUID(attackerGUID)
 	if casterIsPlayer {
-		s.dealDirectDamageToPlayer(ctx, attackerGUID, attackerSess, casterSess, a.spellID, schoolMask, split)
+		// durabilityLoss=false (Unit.cpp:2014, :2060): the split hit
+		// never rolls the player caster's durability loss.
+		s.dealDirectDamageToPlayerWithDurability(ctx, attackerGUID, attackerSess, casterSess, a.spellID, schoolMask, split, false)
 	} else {
 		s.dealDirectDamageToCreature(ctx, attackerGUID, attackerSess, casterMotion, casterKey, a.spellID, schoolMask, true, split)
 	}

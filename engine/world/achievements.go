@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -1064,7 +1065,42 @@ func (s *session) meetsCriteriaRequirementsWithTarget(criterion achievementCrite
 // asset by quantity, mirroring AchievementMgr::UpdateAchievementCriteria for
 // the counter-style criteria this server tracks.
 func (s *session) updateAchievementCriteria(criterionType, asset uint32, quantity uint32) {
+	if criterionType == criteriaTypeKilledByCreature && s != nil {
+		// Every KILLED_BY_CREATURE site credits the criteria immediately
+		// before killPlayer with the creature attacker's owner session
+		// (or nil) as killer, so the latch is how killPlayer's
+		// centralized player-kill tail knows the attacker was a
+		// creature (Unit.cpp:11461) and must not also fire
+		// KILLED_BY_PLAYER (Unit.cpp:11463, TYPEID_PLAYER attacker only).
+		markKilledByCreatureDeath(s.playerGUID)
+	}
 	s.updateAchievementCriteriaWithTarget(criterionType, asset, quantity, nil)
+}
+
+// killedByCreatureDeaths is the per-death creature-attacker latch: a
+// KILLED_BY_CREATURE credit arms it, killPlayer consumes it exactly once.
+// The timestamp bounds a latch whose killPlayer never ran (no such site
+// today) so it cannot suppress a later, unrelated player kill.
+var killedByCreatureDeaths = struct {
+	sync.Mutex
+	at map[uint64]time.Time
+}{at: make(map[uint64]time.Time)}
+
+func markKilledByCreatureDeath(victimGUID uint64) {
+	if victimGUID == 0 {
+		return
+	}
+	killedByCreatureDeaths.Lock()
+	killedByCreatureDeaths.at[victimGUID] = time.Now()
+	killedByCreatureDeaths.Unlock()
+}
+
+func consumeKilledByCreatureDeath(victimGUID uint64) bool {
+	killedByCreatureDeaths.Lock()
+	at, ok := killedByCreatureDeaths.at[victimGUID]
+	delete(killedByCreatureDeaths.at, victimGUID)
+	killedByCreatureDeaths.Unlock()
+	return ok && time.Since(at) < 5*time.Second
 }
 
 // updateAchievementCriteriaWithTarget threads the kill target to the
@@ -2318,31 +2354,221 @@ func (s *Server) creditBGObjectiveCapture(playerGUID uint64, objectiveID uint32)
 	sess.updateAchievementCriteria(criteriaTypeBGObjective, objectiveID, 1)
 }
 
-// creditHonorableKill mirrors the reference honorable-kill achievement chain
-// (Unit::Kill -> UpdateAchievementCriteria HONORABLE_KILL, HK_CLASS, HK_RACE):
-// the killer gains one honorable kill plus per-class and per-race credit for
-// the victim. Duel kills are excluded, matching the reference honor rules.
+// creditHonorableKill is a deliberate no-op: the honorable-kill chain is
+// centralized in killPlayer (rewardPlayerKillAtDeath below), mirroring
+// Unit::Kill's single RewardPlayerAndGroupAtKill call (Unit.cpp:11275).
+// The melee/ranged/spell/Lua-Kill call sites that still invoke this
+// helper all zero the victim's health and call killPlayer with the same
+// killer immediately after, so crediting here as well would double the
+// honor, quest credit and KILLED_BY_PLAYER criteria; crediting only
+// here (the old model) missed pet, DoT, damage-shield and split-damage
+// player kills, which reach killPlayer without passing a call site.
 func (s *Server) creditHonorableKill(killer, victim *session) {
-	if killer == nil || victim == nil || killer == victim {
+}
+
+// rewardPlayerKillAtDeath is the player-victim arm of Unit::Kill's
+// reward block (Unit.cpp:11208-11275) plus its achievement tail
+// (Unit.cpp:11459-11464), run once from killPlayer for every lethal
+// path when the killer resolves to a player other than the victim:
+// SMSG_PARTYKILLLOG to the killer's group (direct to a solo killer),
+// then KillRewarder (KillRewarder.cpp:210-256) — each group member at
+// group reward distance (the killer always counts) gains honor divided
+// by the counted group size and KilledPlayerCredit quest progress,
+// dead-at-distance members quest credit only (_RewardHonor's IsAlive
+// gate, KillRewarder.cpp:134-138) — and finally the victim's
+// KILLED_BY_PLAYER criteria, unconditional on honorability, unless the
+// attacker was a creature (creatureAttacker, the KILLED_BY_CREATURE
+// latch) whose owner session is merely the reward player. C++ nulls a
+// cross-map attacker (Unit.cpp:11159-11160): a direct player attacker
+// on another map/instance earns nothing here (killPlayer has already
+// nulled it), but a creature attacker in the victim's map keeps its
+// owner as the reward player however far away the owner stands
+// (Unit.cpp:11164-11275) — so the cross-map gate applies only when
+// the attacker was the player itself. There is no duel gate in
+// KillRewarder or the criteria tail; same-team honor is refused inside
+// rewardHonorKillGroup, as in Player::RewardHonor.
+func (s *Server) rewardPlayerKillAtDeath(ctx context.Context, killer, victim *session, creatureAttacker bool) {
+	if s == nil || killer == nil || victim == nil || killer == victim {
 		return
 	}
 	if killer.player == nil || victim.player == nil {
 		return
 	}
-	if killer.duelPartner != 0 && killer.duelPartner == victim.playerGUID {
-		return // duels are not honorable kills
-	}
-	if victim.player.Race == 0 || victim.player.Class == 0 {
+	if !creatureAttacker && (killer.player.Map != victim.player.Map || killer.player.InstanceID != victim.player.InstanceID) {
 		return
 	}
-	// The gated honor chain (Player::RewardHonor, Player.cpp:6865): honor
-	// points, the TodayKills/TotalKills counters, and the HONORABLE_KILL
-	// criteria family all run only when the kill passes the honorability
-	// gates (self, SPELL_AURA_NO_PVP_CREDIT, same team, gray level —
-	// Player.cpp:6898-6936); the duel gate above is the only extra.
-	killer.rewardHonorKill(context.Background(), victim)
-	victim.updateAchievementCriteria(criteriaTypeKilledByPlayer, 0, 1)
-	killer.creditPlayerKillQuest(context.Background())
+	killLog := protocol.NewBuffer(16)
+	killLog.WriteU64(killer.playerGUID)
+	killLog.WriteU64(victim.playerGUID)
+	if killer.groupID != 0 {
+		s.broadcastToGroup(killer.groupID, uint16(protocol.OpcodeSMSG_PARTYKILLLOG), killLog.Bytes())
+	} else {
+		_ = killer.write(uint16(protocol.OpcodeSMSG_PARTYKILLLOG), killLog.Bytes(), true)
+	}
+	dungeon := false
+	if s.Data != nil {
+		if mapInfo, found, err := s.Data.Map(victim.player.Map); err == nil && found {
+			dungeon = mapInfo.IsDungeon()
+		}
+	}
+	victimTarget := combatTarget{GUID: victim.playerGUID, Map: victim.player.Map, InstanceID: victim.player.InstanceID, X: victim.player.X, Y: victim.player.Y, Z: victim.player.Z, CombatReach: victim.player.CombatReach}
+	// KillRewarder::_InitGroupData/_RewardGroup (KillRewarder.cpp:99-128,
+	// 236-256): recipients are the killer plus every member at group
+	// reward distance; the honor divisor counts the killer plus the
+	// alive members at distance.
+	recipients := []*session{killer}
+	count := uint32(1)
+	if group := s.getGroup(killer.groupID); group != nil {
+		s.groupsMu.RLock()
+		members := append([]groupMember(nil), group.Members...)
+		s.groupsMu.RUnlock()
+		recipients = recipients[:0]
+		count = 0
+		seen := make(map[uint64]struct{}, len(members))
+		add := func(member *session, isKiller bool) {
+			if member == nil || member.player == nil {
+				return
+			}
+			if _, dup := seen[member.playerGUID]; dup {
+				return
+			}
+			seen[member.playerGUID] = struct{}{}
+			if !isKiller && !s.atGroupKillRewardDistance(member, victimTarget, dungeon, victim.player.InstanceID) {
+				return
+			}
+			recipients = append(recipients, member)
+			if isKiller || !member.isDeadOrGhost() {
+				count++
+			}
+		}
+		killerFound := false
+		for _, member := range members {
+			isKiller := member.GUID == killer.playerGUID
+			if isKiller {
+				killerFound = true
+			}
+			add(s.findSessionByGUID(member.GUID), isKiller)
+		}
+		if !killerFound {
+			add(killer, true)
+		}
+	}
+	if count == 0 {
+		count = 1
+	}
+	for _, member := range recipients {
+		// KillRewarder::_RewardPlayer (KillRewarder.cpp:210-212): the
+		// isBattleGround flag is false from Unit::Kill, so honor and
+		// player-kill quest credit run in battlegrounds too (the
+		// quest helper's own BG gate is a pre-existing Go delta).
+		if !member.isDeadOrGhost() {
+			member.rewardHonorKillGroup(ctx, victim, count)
+		}
+		member.creditPlayerKillQuest(ctx)
+	}
+	if !creatureAttacker {
+		victim.creditKilledByPlayerCriteria(killer)
+	}
+}
+
+// creditKilledByPlayerCriteria mirrors the KILLED_BY_PLAYER tail of
+// Unit::Kill (Unit.cpp:11463): UpdateAchievementCriteria(type, 1,
+// attacker->GetTeam()) — miscValue1 is the fixed 1, miscValue2 the
+// attacker's C++ Team (ALLIANCE 469 / HORDE 67, SharedDefines.h:800-801;
+// effectiveTeamFor's 0/1 domain compares equal exactly when the C++
+// values do). The type is not misc-value-keyed, so every criterion of
+// the type advances by 1 (AchievementMgr.cpp:804-805); the one
+// team-sensitive arm is CanUpdateCriteria's achievement-318 gate
+// (AchievementMgr.cpp:1821-1825): no credit when the attacker is on
+// the victim's own team.
+func (s *session) creditKilledByPlayerCriteria(attacker *session) {
+	if s.player == nil || s.server == nil || attacker == nil || attacker.player == nil {
+		return
+	}
+	if chatGMMode(s) {
+		return
+	}
+	if s.earnedAchievements == nil {
+		s.earnedAchievements = make(map[uint32]uint32)
+	}
+	if s.criteriaProgress == nil {
+		s.criteriaProgress = make(map[uint32]*criteriaProgressState)
+	}
+	s.server.loadAchievementIndex()
+	achievementIndex.mu.RLock()
+	matched := append([]achievementCriteriaEntry(nil), achievementIndex.byType[criteriaTypeKilledByPlayer]...)
+	achievementIndex.mu.RUnlock()
+	sameTeam := effectiveTeamFor(attacker.player) == effectiveTeamFor(s.player)
+	for _, criterion := range matched {
+		if criterion.AchievementID == 318 && sameTeam {
+			continue
+		}
+		s.applyCriteriaProgress(criterion, 1, 1)
+	}
+}
+
+// rewardHonorKillGroup is Player::RewardHonor's player-victim arm
+// (Player.cpp:6865-7022) with KillRewarder's group size: the honor
+// chain of rewardHonorKill (commands_honor.go, the count-1 command
+// form) plus the groupsize division (Player.cpp:6978-6979) ahead of
+// the honor-gain aura and world-rate folds. Kept beside the kill
+// centralization because commands_honor.go's helper takes no count.
+func (s *session) rewardHonorKillGroup(ctx context.Context, victim *session, groupCount uint32) {
+	if s.player == nil || victim == nil || victim.player == nil || victim == s {
+		return
+	}
+	if s.inArenaNow() {
+		return
+	}
+	if s.hasAura(honorAuraInactiveID) {
+		return
+	}
+	s.updateHonorFields()
+	if victim.hasAuraType(spellAuraNoPVPCredit) {
+		return
+	}
+	if effectiveTeamFor(s.player) == effectiveTeamFor(victim.player) && s.server.Config.GameType != 16 {
+		return
+	}
+	killerLevel := s.player.Level
+	killerGrey := uint8(grayLevel(uint32(killerLevel)))
+	victimLevel := victim.player.Level
+	if victimLevel <= killerGrey {
+		return
+	}
+	var victimGUID uint64
+	var victimRank uint32
+	switch title := victim.player.ChosenTitle; {
+	case title == 0:
+		victimGUID = 0
+	case title < 15:
+		victimGUID = victim.playerGUID
+		victimRank = title + 4
+	case title < 29:
+		victimGUID = victim.playerGUID
+		victimRank = title - 14 + 4
+	default:
+		victimGUID = 0
+	}
+	honorF := math.Ceil(1.55 * float64(killerLevel) * float64(victimLevel-killerGrey) / float64(killerLevel-killerGrey))
+	if s.player.TodayKills < ^uint16(0) {
+		s.player.TodayKills++
+	}
+	s.player.TotalKills++
+	s.updateAchievementCriteriaWithTarget(criteriaTypeHonorableKill, 0, 1, victim)
+	s.setAchievementCriteria(criteriaTypeEarnHonorableKill, 0, s.player.TotalKills)
+	if s.areaID > 0 {
+		s.updateAchievementCriteriaWithTarget(criteriaTypeHKAtArea, s.areaID, 1, victim)
+	}
+	s.updateAchievementCriteria(criteriaTypeHKClass, uint32(victim.player.Class), 1)
+	s.updateAchievementCriteria(criteriaTypeHKRace, uint32(victim.player.Race), 1)
+	s.updateAchievementCriteriaWithTarget(criteriaTypeSpecialPvPKill, 0, 1, victim)
+	if groupCount > 1 {
+		honorF /= float64(groupCount)
+	}
+	honorF *= 1 + float64(s.maxPositiveAuraModifier(spellAuraModHonorGainPct))/100
+	honorF *= s.honorRate()
+	s.grantHonor(ctx, int32(honorF), victimGUID, victimRank)
 }
 
 // exploreArea mirrors Player::CheckAreaExploreAndOutdoor (Player.cpp:6537): set

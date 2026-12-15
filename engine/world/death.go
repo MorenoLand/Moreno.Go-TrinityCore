@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -1170,9 +1171,78 @@ const (
 // (durabilityLoss && !pvp && !inBG) || (pvp && DurabilityLoss.InPvP)
 // (Unit.cpp:11350-11357); the rate is Config.DurabilityLossOnDeath
 // (World.cpp:606-617).
+// playerKillClaims is the per-death once-guard for killPlayer,
+// mirroring Unit::Kill's !victim->GetHealth() early return
+// (Unit.cpp:11156-11157): Go callers zero the health before calling,
+// so health cannot distinguish the first call for a death from a
+// repeat (a second lethal path, a Spirit of Redemption re-hit). The
+// claim is taken at killPlayer's head and cleared on resurrect
+// (resurrectPlayerWithBones, prepareLoginResurrection), so
+// death -> resurrect -> death rewards each time and the SoR deferred
+// cascade (completeSpiritOfRedemptionDeath, which never re-enters
+// killPlayer) still runs exactly once. A heal-to-alive that bypasses
+// resurrect does not clear it — the latch's clearing contract.
+var playerKillClaims = struct {
+	sync.Mutex
+	at map[uint64]bool
+}{at: make(map[uint64]bool)}
+
+func claimPlayerKill(victimGUID uint64) bool {
+	playerKillClaims.Lock()
+	defer playerKillClaims.Unlock()
+	if playerKillClaims.at[victimGUID] {
+		return false
+	}
+	playerKillClaims.at[victimGUID] = true
+	return true
+}
+
+func clearPlayerKillClaim(victimGUID uint64) {
+	playerKillClaims.Lock()
+	delete(playerKillClaims.at, victimGUID)
+	playerKillClaims.Unlock()
+}
+
 func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, durabilityLoss bool) {
 	if s.player == nil || s.player.Health > 0 {
 		return
+	}
+	if !claimPlayerKill(s.playerGUID) {
+		// Repeat call for the same death: no second reward, cascade
+		// or durability. A caller that zeroed the health of a spirit
+		// form or ghost (both hold at 1 HP) must not strand it at 0 —
+		// the deferred SoR cascade and the ghost state key on it.
+		if s.hasAuraType(spellAuraSpiritOfRedemption) || s.player.PlayerFlags&playerFlagGhost != 0 {
+			s.player.Health = 1
+		}
+		return
+	}
+	// Unit::Kill's reward block and achievement tail (Unit.cpp:11208-
+	// 11275, 11459-11464) run ahead of the death-state cascade, while
+	// the victim's NO_PVP_CREDIT aura and the killer's honor auras are
+	// still applied, and regardless of Spirit of Redemption. This is
+	// the single credit point for PARTYKILLLOG, group honor/quest
+	// sharing and KILLED_BY_PLAYER: the old per-site creditHonorableKill
+	// calls are no-ops, so melee/ranged/spell/Lua kills credit exactly
+	// once here and pet/DoT/shield/split kills credit at all. The
+	// creature-attacker latch is consumed on every death so a stale
+	// KILLED_BY_CREATURE credit cannot suppress a later player kill.
+	creatureAttacker := consumeKilledByCreatureDeath(s.playerGUID)
+	// Unit::Kill nulls a cross-map attacker (Unit.cpp:11159-11160):
+	// a direct player attacker on another map/instance (GM .die /
+	// .damage, a Lua Kill) earns no reward and forces no PvP death,
+	// durability-in-PvP arm or battleground tail — every killer-keyed
+	// leg below reads the nulled killer, and pvpDeath falls with it
+	// (SetPvPDeath(player != nullptr), Unit.cpp:11343). A creature
+	// attacker in the victim's map is not nulled however far its
+	// owner stands: the owner session stays the reward player.
+	if killer != nil && killer != s && !creatureAttacker && killer.player != nil &&
+		(killer.player.Map != s.player.Map || killer.player.InstanceID != s.player.InstanceID) {
+		killer = nil
+		pvpDeath = false
+	}
+	if s.server != nil {
+		s.server.rewardPlayerKillAtDeath(ctx, killer, s, creatureAttacker)
 	}
 	// Unit::Kill Spirit of Redemption gate (Unit.cpp:11298-11301): a priest
 	// with the talent defers death — the JUST_DIED cascade below is skipped
@@ -2702,6 +2772,9 @@ func (s *session) prepareLoginResurrection(ctx context.Context, state *playerSta
 	if s == nil || state == nil || state.AtLogin&uint32(atLoginResurrect) == 0 {
 		return
 	}
+	// The AT_LOGIN_RESURRECT leg is a resurrect: re-arm the
+	// Unit::Kill once-guard (see playerKillClaims).
+	clearPlayerKillClaim(state.GUID)
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		// Player::LoadCorpse (Player.cpp:18303-18305): SpawnCorpseBones(false)
 		// runs before the resurrect leg whenever AT_LOGIN_RESURRECT is set, so
@@ -3042,6 +3115,9 @@ func (s *session) resurrectPlayerWithBones(ctx context.Context, restorePercent f
 	if s.player == nil {
 		return
 	}
+	// Resurrect re-arms the Unit::Kill once-guard (see
+	// playerKillClaims) for the next death.
+	clearPlayerKillClaim(s.playerGUID)
 	packet := protocol.NewBuffer(16)
 	packet.WriteU32(0xFFFFFFFF)
 	packet.WriteF32(0)

@@ -158,6 +158,30 @@ func playerFleeDestination(fromX, fromY, fromZ, enemyX, enemyY float32) (float32
 	return fromX + float32(dx/dist*fleeDist), fromY + float32(dy/dist*fleeDist), fromZ
 }
 
+// stopPlayerScriptSpline is the StopMoving spline leg
+// (Unit.cpp:10501-10511) for players, run by SetStunned/SetRooted:
+// an in-flight script spline (a confused hop included) halts with the
+// MonsterMoveStop broadcast and the stamp clears, so the movement
+// gate and GetMovementType stop reporting it. The atomic-spline model
+// already snapped the session position to the destination at launch,
+// so the stop names that position — there is no interpolated point
+// to halt at. Armed generator slots (playerConfused, chase, follow)
+// stay armed: StopMoving stops the spline, not the generator; the
+// tick's playerScriptMoveNotMove gate pauses them while rooted or
+// stunned. A taxi flight is not a script spline and is untouched.
+func (s *session) stopPlayerScriptSpline() {
+	if s == nil || s.player == nil {
+		return
+	}
+	if _, flying := s.playerScriptMoveTypeNow(); !flying {
+		return
+	}
+	s.clearPlayerScriptSplineStamp()
+	if s.server != nil {
+		s.server.broadcastMonsterMoveStopInInstance(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), s.player.TransportGUID)
+	}
+}
+
 // clearPlayerScriptSplineStamp finalizes the in-flight player script
 // spline (Unit::DisableSpline, Unit.cpp:572-576): the spline is done,
 // so the movement-packet drop gate (movement.go) stops dropping and

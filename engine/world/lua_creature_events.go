@@ -7752,6 +7752,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		// engagement.
 		s.clearScriptChaseFollow(motion)
 		s.clearCreatureFleeState(motion)
+		s.clearCreatureConfusedState(motion)
 		s.launchCreatureScriptSpline(motion, homeX, homeY, homeZ, false, movementGeneratorHome, 0, true)
 		return nil, nil
 	}
@@ -7784,10 +7785,19 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// MotionMaster::Add replace arm.
 	methods["MoveConfused"] = func(_ context.Context, args []any) ([]any, error) {
 		s.motionMu.Lock()
+		if motion.Health == 0 {
+			// ConfusedMovementGenerator::DoInitialize returns on a
+			// dead owner before the flag/origin legs (:48-56).
+			s.motionMu.Unlock()
+			return nil, nil
+		}
 		motion.Confused = true
 		motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ = motion.X, motion.Y, motion.Z
 		motion.ConfusedOriginKnown = true
 		s.motionMu.Unlock()
+		// DoInitialize SetFlag(UNIT_FLAG_CONFUSED)
+		// (ConfusedMovementGenerator.cpp:52), ahead of the hop.
+		s.updateCreatureUnitFlag(motion, unitFlagConfused, true)
 		s.launchCreatureConfusedSpline(motion, time.Now())
 		return nil, nil
 	}
@@ -7795,8 +7805,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// for creatures: Unit::SetControlled(apply, UNIT_STATE_CONFUSED)
 	// (Unit.cpp:11484-11564) via the dispatch (unit_control.go): the
 	// CastStop, melee-attack stop and stun gate on apply, the
-	// confuse-aura re-check on clear. The player surface stays out
-	// (client control + no player confused spline).
+	// confuse-aura re-check on clear. The player twin dispatches
+	// through setControlledPlayer (unit_control.go).
 	methods["SetConfused"] = func(_ context.Context, args []any) ([]any, error) {
 		apply := true
 		if len(args) >= 1 {

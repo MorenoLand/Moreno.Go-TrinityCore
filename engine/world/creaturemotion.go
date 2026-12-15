@@ -3084,6 +3084,31 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		}
 		motion.VehicleGUID = 0
 		motion.VehicleSeat = 0
+		// Unit::setDeathState non-alive arm (Unit.cpp:8915-8945):
+		// MotionMaster::Clear finalizes the flee/confused generators
+		// for JUST_DIED, CORPSE and DEAD alike, whose DoFinalize
+		// removes UNIT_FLAG_FLEEING / UNIT_FLAG_CONFUSED
+		// (FleeingMovementGenerator.cpp:129,
+		// ConfusedMovementGenerator.cpp:159) -- SetFeared(false)/
+		// SetConfused(false) themselves no-op on a corpse
+		// (Unit.cpp:11716/:11743), so the latch/flag drop rides here
+		// and in the clear legs' dead arms. The script-mask
+		// CONFUSED/FLEEING bits drop with the generators: a corpse
+		// HasUnitState(CONFUSED) must not survive into the respawn
+		// re-apply (ApplyControlStatesIfNeeded reads the mask).
+		motion.Fleeing = false
+		motion.FleeingUntil = time.Time{}
+		motion.FleeTargetGUID = 0
+		motion.FleeNextAt = time.Time{}
+		motion.FleeSpeedUpdatePending = false
+		motion.Confused = false
+		motion.ConfusedOriginKnown = false
+		motion.ScriptUnitState &^= unitStateConfused | unitStateFleeing
+		if motion.UnitFlags&(unitFlagFleeing|unitFlagConfused) != 0 {
+			motion.UnitFlags &^= unitFlagFleeing | unitFlagConfused
+			motion.UnitFlagsKnown = true
+			values[unitFieldFlags] = motion.UnitFlags
+		}
 		// The vehicle transport stamp clears with the seat
 		// (Vehicle::RemovePassenger :518-529 reset leg): a dead
 		// passenger rides nothing, and a stale GUID would park the
@@ -3106,6 +3131,8 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 			motion.MountKnown = true
 			motion.AlreadySearchedAssistance = false
 			motion.Evading = false
+			// The flee/confused finalize rides the common
+			// non-alive arm above.
 			// PossessedAI::JustDied (PassiveAI.cpp:70-74): a creature
 			// that dies while possessed is not lootable — the
 			// UNIT_DYNFLAG_LOOTABLE bit comes off with the death.
@@ -3125,17 +3152,34 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 			motion.DeathState = state
 		}
 	case creatureDeathJustRespawned:
-		motion.UnitFlags &^= unitFlagSkinnable
+		// Flee/confused bits never survive respawn: the death
+		// finalize removed them in C++; this backstops kill-funnel
+		// deaths that never ran a clear leg. The values broadcast
+		// below is gated on the prior latch or an actual bit
+		// change: motion.UnitFlags is not template-seeded while
+		// UnitFlagsKnown is false, so broadcasting it ungated
+		// would zero the template flags for every observer.
+		priorUnitFlags, priorUnitFlagsKnown := motion.UnitFlags, motion.UnitFlagsKnown
+		motion.UnitFlags &^= unitFlagSkinnable | unitFlagFleeing | unitFlagConfused
 		motion.Health = maxHealth
 		motion.TapPlayerGUID = 0
 		motion.TapGroupID = 0
 		motion.DynamicFlags &^= unitDynFlagTapped | unitDynFlagLootable
 		motion.PlayerDamageReq = motion.Health / 2
 		motion.ScriptRooted = false
+		// Creature::setDeathState JUST_RESPAWNED (Creature.cpp:2127):
+		// the controlled states clear with the fresh creature, the
+		// script stun latch included -- a stun that killed (or a
+		// scripted JUST_DIED under one) must not root the respawn.
+		motion.ScriptStunned = false
 		motion.Fleeing = false
+		motion.Confused = false
+		motion.ConfusedOriginKnown = false
+		motion.ScriptUnitState &^= unitStateConfused | unitStateFleeing
 		motion.FleeingUntil = time.Time{}
 		motion.FleeTargetGUID = 0
 		motion.FleeNextAt = time.Time{}
+		motion.FleeSpeedUpdatePending = false
 		// Creature::setDeathState JUST_RESPAWNED (Creature.cpp:2127):
 		// the fresh creature starts with the cannot-reach flag clear.
 		motion.CannotReachTarget = false
@@ -3150,6 +3194,9 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		motion.Evading = false
 		values[unitFieldHealth] = motion.Health
 		values[unitFieldDynamicFlags] = motion.DynamicFlags
+		if priorUnitFlagsKnown || motion.UnitFlags != priorUnitFlags {
+			values[unitFieldFlags] = motion.UnitFlags
+		}
 		stopMotion = true
 		motion.DeathState = creatureDeathAlive
 	}
@@ -7016,8 +7063,8 @@ func (s *Server) charmerResolvesInInstance(mapID, instanceID uint32, guid uint64
 // pick, FleeingMovementGenerator.cpp:191-228) and the step tick re-paths
 // it on FleeNextAt until FleeingUntil expires, then evades home
 // (CritterAI::OnMovementGeneratorFinalized, PassiveAI.cpp:81-86). The
-// UNIT_FLAG_FLEEING cosmetic and spell-damage engages (Go never engages
-// creatures on damage) are documented deltas. Re-attacks while fleeing are
+// Spell-damage engages (Go never engages creatures on damage) are a
+// documented delta. Re-attacks while fleeing are
 // no-ops, matching the HasUnitState(FLEEING) return in JustEngagedWith.
 func (s *Server) triggerCritterFlee(ctx context.Context, target combatTarget, attackerX, attackerY float32, attackerGUID uint64) {
 	if s == nil || target.GUID == 0 {
@@ -7026,13 +7073,21 @@ func (s *Server) triggerCritterFlee(ctx context.Context, target combatTarget, at
 	now := time.Now()
 	s.motionMu.Lock()
 	motion := s.findCreatureMotionLocked(target.Map, target.InstanceID, target.GUID)
-	if motion == nil || motion.CreatureType != 8 || motion.OwnerGUID != 0 || motion.Health == 0 || now.Before(motion.FleeingUntil) {
+	// The untimed Fleeing latch counts too (CritterAI::JustEngagedWith
+	// returns on HasUnitState(FLEEING), PassiveAI.cpp:76-79): stamping
+	// the timed leg over a live untimed fear would convert the fear
+	// generator into the 7s timed one and drop the latch at expiry.
+	if motion == nil || motion.CreatureType != 8 || motion.OwnerGUID != 0 || motion.Health == 0 || motion.Fleeing || now.Before(motion.FleeingUntil) {
 		s.motionMu.Unlock()
 		return
 	}
 	motion.FleeingUntil = now.Add(7 * time.Second)
 	motion.FleeTargetGUID = attackerGUID
 	s.motionMu.Unlock()
+	// TimedFleeingMovementGenerator inherits the Fleeing DoInitialize
+	// UNIT_FLAG_FLEEING SetFlag (FleeingMovementGenerator.cpp:57); the
+	// step tick's expiry arm removes it (Finalize, :259).
+	s.updateCreatureUnitFlag(motion, unitFlagFleeing, true)
 	s.launchCreatureFleeLeg(motion, attackerX, attackerY, true, now)
 }
 
@@ -7383,6 +7438,40 @@ func (s *Server) repathCreatureSpeedPendingIfDue(ctx context.Context, motion *cr
 	}
 }
 
+// updateCreatureUnitFlag is the SetFlag/RemoveFlag(UNIT_FIELD_FLAGS, ...)
+// leg the flee/confused generators run in DoInitialize/DoFinalize
+// (FleeingMovementGenerator.cpp:57/:129/:259, ConfusedMovementGenerator
+// .cpp:52/:159): the bit rides motion.UnitFlags with the UnitFlagsKnown
+// latch (the setStunnedCreature precedent, so the sweep re-affirm cannot
+// wipe it) and broadcasts only on an actual change, like C++ SetFlag
+// marking the update field. The latch itself only sets on an actual
+// change: motion.UnitFlags is not template-seeded while
+// UnitFlagsKnown is false, so a no-change clear latching Known would
+// zero the template flags on the next sweep re-affirm. Takes
+// motionMu itself; callers must not hold it.
+func (s *Server) updateCreatureUnitFlag(motion *creatureMotion, flag uint32, set bool) {
+	if s == nil || motion == nil || flag == 0 {
+		return
+	}
+	s.motionMu.Lock()
+	before := motion.UnitFlags
+	if set {
+		motion.UnitFlags |= flag
+	} else {
+		motion.UnitFlags &^= flag
+	}
+	if motion.UnitFlags != before {
+		motion.UnitFlagsKnown = true
+	}
+	flags := motion.UnitFlags
+	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+	s.motionMu.Unlock()
+	if flags != before {
+		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
+			map[int]uint32{unitFieldFlags: flags})
+	}
+}
+
 // startCreatureFlee is the MotionMaster::MoveFleeing (MotionMaster.cpp:618-633)
 // engine leg for creatures: the caller already resolved the flee target's
 // position (a nil enemy returns early in C++, so bindings resolve first and
@@ -7391,7 +7480,10 @@ func (s *Server) repathCreatureSpeedPendingIfDue(ctx context.Context, motion *cr
 // duration arms the TimedFleeingMovementGenerator leg (:626-627). The
 // launch is one fleePoint leg and the step tick re-paths it on
 // FleeNextAt while the flee runs. Dead creatures never flee: C++
-// generators never run on a corpse.
+// generators never run on a corpse (DoInitialize returns before the
+// UNIT_FLAG_FLEEING SetFlag, FleeingMovementGenerator.cpp:53-57); a live
+// install sets the flag here, and every finalize twin (fear clear,
+// timed expiry, clearCreatureFleeState, death/respawn) removes it.
 func (s *Server) startCreatureFlee(motion *creatureMotion, casterX, casterY float32, targetGUID uint64, durationMs uint32) {
 	if s == nil || motion == nil {
 		return
@@ -7412,13 +7504,22 @@ func (s *Server) startCreatureFlee(motion *creatureMotion, casterX, casterY floa
 	motion.FleeTargetGUID = targetGUID
 	motion.FleeSpeedUpdatePending = false
 	s.motionMu.Unlock()
+	s.updateCreatureUnitFlag(motion, unitFlagFleeing, true)
 	s.launchCreatureFleeLeg(motion, casterX, casterY, true, now)
 }
 
 // creatureFearAuraCaster returns the caster of a live SPELL_AURA_MOD_FEAR
-// aura on the motion, if one exists (Unit::SetFeared, Unit.cpp:11707-11709,
-// reads the first fear aura's caster). The presence map carries no caster,
-// but activeCreatureAuras rows do.
+// effect on the motion, if one exists (Unit::SetFeared, Unit.cpp:11707-
+// 11709, reads fearAuras.front()->GetCasterGUID()). Effect-aware like
+// creatureHasAuraType: m_modAuras holds every applied effect, so a fear
+// effect that is not the aura's primary AuraType still counts (the
+// EffectMask-gated DBC scan, stored AuraType fallback without a DBC
+// row). C++ front() is apply order; Go's activeCreatureAuras is a map,
+// so with several fear casters the pick is an arbitrary one of them —
+// the front-of-list approximation. A presence-only (Lua-added) fear
+// aura carries no caster record: it reports (0, true) so the caller
+// keeps the untimed duration leg and falls back to the attacker, where
+// C++ resolves the real caster.
 func (s *Server) creatureFearAuraCaster(motion *creatureMotion) (uint64, bool) {
 	if s == nil || motion == nil {
 		return 0, false
@@ -7430,8 +7531,32 @@ func (s *Server) creatureFearAuraCaster(motion *creatureMotion) (uint64, bool) {
 		if aura == nil || aura.Stopped {
 			continue
 		}
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) == 0 {
+						continue
+					}
+					if effect.Aura == spellAuraModFear {
+						return aura.CasterGUID, true
+					}
+				}
+				continue
+			}
+		}
 		if aura.AuraType == spellAuraModFear {
 			return aura.CasterGUID, true
+		}
+	}
+	if s.Data != nil && s.creatureAuras != nil {
+		for spellID := range s.creatureAuras[key] {
+			if spell, found, err := s.Data.Spell(spellID); err == nil && found {
+				for _, effect := range spell.Effects {
+					if effect.Aura == spellAuraModFear {
+						return 0, true
+					}
+				}
+			}
 		}
 	}
 	return 0, false
@@ -7463,65 +7588,94 @@ func (s *Server) unitPositionByGUID(mapID, instanceID uint32, guid uint64) (floa
 	return 0, 0, 0, false
 }
 
-// setCreatureFeared is the Unit::SetControlled(apply, UNIT_STATE_FLEEING)
-// leg Eluna calls for SetFeared on TRINITY (UnitMethods.h:1964-1973,
-// Unit.cpp:11513-11560). Apply runs Unit::SetFeared(true) (Unit.cpp:11700-
-// 11712): the visual target drops, then MoveFleeing runs from the fear
-// aura's caster (untimed leg) or, with no fear aura, from the attacker
-// (getAttackerForHelper, Unit.cpp:5627: the engaged victim) for the
-// CONFIG_CREATURE_FAMILY_FLEE_DELAY 7000ms; no caster means MoveFleeing
-// returns early in C++, so this no-ops too. An already-fleeing creature
-// is a no-op (SetControlled's HasUnitState early return). Clear runs
-// Unit::SetFeared(false) (:11725-11733): the flee legs drop and a live
-// creature re-stares at its threat victim; a fear aura present makes the
-// clear a no-op (SetControlled's HasAuraType early return) since the aura
-// owns the generator. DELTAS: the melee-attack-stop packet of SetControlled
-// is skipped (the flee tick stops swings on its next step anyway), and the
-// out-of-combat MoveTargetedHome leg is skipped (the tick resumes
-// idle/wander instead of walking home immediately).
+// setCreatureFeared is the Unit::SetFeared body (Unit.cpp:11700-11732)
+// for creatures, reached through the Unit::SetControlled dispatch
+// (unit_control.go), whose gates (already-set state, stun/confuse skip,
+// CastStop, melee-attack stop) stay there. Apply clears the visual
+// target unconditionally first (SetTarget(Empty), :11704 — no alive or
+// already-fleeing gate in the body; the dispatch early-returns are what
+// spare those cases in C++), then MoveFleeing runs from the fear
+// effect's caster (untimed) or, when that caster does not resolve, from
+// getAttackerForHelper — still untimed while a fear aura is present
+// (:11710-11712: only an empty fear list takes the
+// CONFIG_CREATURE_FAMILY_FLEE_DELAY 7000ms timed leg). No resolvable
+// enemy means MoveFleeing returns early (MotionMaster.cpp:620-621), so
+// only the target clear stands. A dead creature installs nothing: the
+// generator DoInitialize returns before the flag/leg
+// (FleeingMovementGenerator.cpp:53-57), but the target clear already
+// ran, as in C++. Clear is alive-gated as a whole (:11716): Remove
+// (FLEEING_MOTION_TYPE) drops only the untimed generator — a script
+// timed flee (FleeingUntil) is a different motion type and survives,
+// flag included, until its expiry finalize — then the victim target
+// restores and an out-of-combat creature MoveTargetedHomes (:11718-
+// 11722). The dead clear still drops the latches and UNIT_FLAG_FLEEING:
+// C++ SetFeared(false) no-ops on a corpse, but the death
+// MotionMaster::Clear finalizes the generator, whose DoFinalize removes
+// the flag (FleeingMovementGenerator.cpp:129) — the latch/flag drop is
+// that finalize twin, without the target/home legs. A fear aura present
+// makes the clear a no-op (SetControlled's HasAuraType early return,
+// duplicated here) since the aura owns the generator.
 func (s *Server) setCreatureFeared(motion *creatureMotion, apply bool) {
+	s.setCreatureFearedMode(motion, apply, false)
+}
+
+// setCreatureFearedForce is the ApplyControlStatesIfNeeded re-apply leg
+// (Unit.cpp:11578-11579): SetFeared(true) unconditional, bypassing the
+// already-fleeing gate (a running timed/untimed leg is replaced by the
+// re-resolved MoveFleeing install) with no extra cast interrupt —
+// ApplyControlStatesIfNeeded runs no CastStop. The target still clears
+// before caster resolution, and a dead creature still installs nothing
+// (generator DoInitialize).
+func (s *Server) setCreatureFearedForce(motion *creatureMotion) {
+	s.setCreatureFearedMode(motion, true, true)
+}
+
+func (s *Server) setCreatureFearedMode(motion *creatureMotion, apply, force bool) {
 	if s == nil || motion == nil {
 		return
 	}
 	if apply {
+		s.clearCreatureVisualTarget(motion)
 		s.motionMu.Lock()
 		fleeing := motion.Fleeing || (!motion.FleeingUntil.IsZero() && time.Now().Before(motion.FleeingUntil))
 		dead := motion.Health == 0
 		s.motionMu.Unlock()
-		if fleeing || dead {
+		if dead || (fleeing && !force) {
 			return
 		}
-		var casterX, casterY float32
-		var targetGUID uint64
-		var ok bool
 		var durationMs uint32 = 7000
 		if casterGUID, hasFear := s.creatureFearAuraCaster(motion); hasFear {
 			durationMs = 0
-			targetGUID = casterGUID
-			casterX, casterY, _, ok = s.unitPositionByGUID(motion.Map, motion.InstanceID, casterGUID)
-		} else {
-			// Unit::SetFeared (Unit.cpp:11711): flee from
-			// getAttackerForHelper() — engaged gate, victim leg and
-			// ref fallback, not the raw threat victim.
-			victim := s.attackerForHelper(motion.Map, motion.InstanceID, motion.GUID)
-			if victim == 0 {
+			if casterX, casterY, _, ok := s.unitPositionByGUID(motion.Map, motion.InstanceID, casterGUID); ok {
+				s.startCreatureFlee(motion, casterX, casterY, casterGUID, durationMs)
 				return
 			}
-			targetGUID = victim
-			casterX, casterY, _, ok = s.unitPositionByGUID(motion.Map, motion.InstanceID, victim)
+			// Unresolvable caster (gone, cross-instance, presence-only
+			// aura): fall through to getAttackerForHelper at the
+			// untimed duration (Unit.cpp:11710-11712).
 		}
+		// Unit::SetFeared (Unit.cpp:11711): flee from
+		// getAttackerForHelper() — engaged gate, victim leg and
+		// ref fallback, not the raw threat victim.
+		victim := s.attackerForHelper(motion.Map, motion.InstanceID, motion.GUID)
+		if victim == 0 {
+			return
+		}
+		casterX, casterY, _, ok := s.unitPositionByGUID(motion.Map, motion.InstanceID, victim)
 		if !ok {
 			return
 		}
-		s.clearCreatureVisualTarget(motion)
-		s.startCreatureFlee(motion, casterX, casterY, targetGUID, durationMs)
+		s.startCreatureFlee(motion, casterX, casterY, victim, durationMs)
 		return
 	}
 	if s.creatureHasAuraType(creatureAuraKeyForMotion(motion), spellAuraModFear) {
 		return
 	}
+	now := time.Now()
 	s.motionMu.Lock()
 	alive := motion.Health > 0
+	inCombat := motion.InCombat
+	timedRunning := !motion.FleeingUntil.IsZero() && now.Before(motion.FleeingUntil)
 	victim := uint64(0)
 	if alive {
 		if motion.ThreatMgr != nil {
@@ -7531,13 +7685,27 @@ func (s *Server) setCreatureFeared(motion *creatureMotion, apply bool) {
 			victim = motion.TargetGUID
 		}
 	}
+	// Remove(FLEEING_MOTION_TYPE) only: the untimed latch drops; a live
+	// timed leg keeps FleeingUntil/FleeTargetGUID/FleeNextAt and the
+	// flag. The dead finalize twin drops both legs.
 	motion.Fleeing = false
-	motion.FleeingUntil = time.Time{}
-	motion.FleeTargetGUID = 0
-	motion.FleeNextAt = time.Time{}
-	motion.FleeSpeedUpdatePending = false
+	if !alive {
+		motion.FleeingUntil = time.Time{}
+		timedRunning = false
+	}
+	if !timedRunning {
+		motion.FleeTargetGUID = 0
+		motion.FleeNextAt = time.Time{}
+		motion.FleeSpeedUpdatePending = false
+	}
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	s.motionMu.Unlock()
+	if !timedRunning {
+		s.updateCreatureUnitFlag(motion, unitFlagFleeing, false)
+	}
+	if !alive {
+		return
+	}
 	if victim != 0 {
 		s.motionMu.Lock()
 		motion.ScriptTargetGUID = victim
@@ -7546,6 +7714,64 @@ func (s *Server) setCreatureFeared(motion *creatureMotion, apply bool) {
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 			map[int]uint32{unitFieldTarget: uint32(victim), unitFieldTarget + 1: uint32(victim >> 32)})
 	}
+	if !inCombat && !timedRunning {
+		s.launchCreatureTargetedHome(motion, now)
+	}
+}
+
+// launchCreatureTargetedHome is the MoveTargetedHome leg of
+// Unit::SetFeared(false) (Unit.cpp:11721-11722, MotionMaster.cpp:551-
+// 573) for a live out-of-combat creature: the home spline launches
+// through tryLaunchCreatureHomePath with the straight-line fallback,
+// Evading set so the tick's home finalize (spawn-health restore,
+// JustReachedHome) runs on arrival — the critter-expiry/evade tail
+// shape. Skipped, as documented deltas: a charmer/owner creature (C++
+// follows the owner instead, MotionMaster.cpp:561-572; that leg is not
+// ported here), a confused creature (MoveTargetedHome's Clear would
+// finalize the confused generator; Go's latch has no such finalize on
+// this path), an already-evading creature (its home leg is running),
+// and the already-home / blocked / sub-0.001-speed cases (C++ finalizes
+// the home generator immediately, firing JustReachedHome and restoring
+// spawn health; that immediate finalize is not run here).
+func (s *Server) launchCreatureTargetedHome(motion *creatureMotion, now time.Time) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	skip := motion.Health == 0 || motion.InCombat || motion.Evading || motion.Confused ||
+		motion.OwnerGUID != 0 || motion.CharmerGUID != 0
+	homeDist := float32(math.Hypot(float64(motion.HomeX-motion.X), float64(motion.HomeY-motion.Y)))
+	s.motionMu.Unlock()
+	if skip || homeDist <= 0.5 {
+		return
+	}
+	speed := creatureSplineVelocityExplicit(motion, false)
+	if speed < 0.001 || s.scriptMoveBlockedByState(motion, now) {
+		return
+	}
+	if s.tryLaunchCreatureHomePath(motion, speed, now) {
+		s.motionMu.Lock()
+		motion.Evading = true
+		motion.WaitUntil = motion.MoveEnds
+		s.motionMu.Unlock()
+		return
+	}
+	s.motionMu.Lock()
+	duration := splineDurationMs(float64(distance3D(motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ)), speed)
+	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+	x, y, z := motion.X, motion.Y, motion.Z
+	homeX, homeY, homeZ, homeO := motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO
+	phase, transportGUID := motion.PhaseMask, motion.TransportGUID
+	motion.X, motion.Y, motion.Z = homeX, homeY, homeZ
+	motion.Moving = true
+	motion.ScriptMoveFromKnown = false
+	motion.Evading = true
+	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
+	motion.MoveVelocity = speed
+	motion.ScriptMoveExplicitSpeed = speed
+	motion.WaitUntil = motion.MoveEnds
+	s.motionMu.Unlock()
+	s.broadcastMonsterMoveInInstance(mapID, instanceID, guid, x, y, z, homeX, homeY, homeZ, duration, false, homeO, true, phase, transportGUID)
 }
 
 // MovementGeneratorType values (MovementDefines.h) for the script
@@ -8294,80 +8520,114 @@ func (s *Server) launchCreatureConfusedSpline(motion *creatureMotion, now time.T
 	return true
 }
 
-// setCreatureConfused is Unit::SetControlled(apply, UNIT_STATE_CONFUSED)
-// (Unit.cpp:11484-11560) for creatures, via the Unit::SetConfused arm
-// (Unit.cpp:11734-11752). Apply, unless stunned (SetControlled skips
-// CONFUSED while STUNNED) or already confused (the HasUnitState early
-// return): CastStop for CONTROLLED states, the melee-attack stop
-// packet, visual target cleared (SetTarget(Empty)), then the confused
-// generator starts. The C++ CONFUSED bit itself is the HasUnitState
-// live leg (confuse aura or the Confused latch), not a mask write.
-// Clear returns early while a confuse aura holds the state; otherwise
-// it halts the in-flight hop (StopMoving twin: combat and victim
-// untouched) and restores the visual target to the victim
-// (SetConfused(false)'s SetTarget(EnsureVictim) arm). The player
-// surface stays out: player movement is client-driven and Go has no
-// player confused spline.
+// setCreatureConfused is the Unit::SetConfused body (Unit.cpp:11734-
+// 11757) for creatures, reached through the Unit::SetControlled
+// dispatch (unit_control.go), whose gates (already-set state, stun
+// skip, CastStop, melee-attack stop) stay there. Apply clears the
+// visual target unconditionally first (SetTarget(Empty), :11738 — the
+// dispatch early-returns are what spare the stunned/already cases in
+// C++), then MoveConfused installs the generator: UNIT_FLAG_CONFUSED
+// (ConfusedMovementGenerator.cpp:52), the hop-origin snapshot, and the
+// first hop. A dead creature installs nothing (DoInitialize returns
+// before the flag, :48-52) but the target clear already ran. The
+// internal stun/already/aura gates duplicate the dispatch for direct
+// callers and only spare the install, never the target clear. Clear is
+// alive-gated as a whole (:11743): Remove(CONFUSED_MOTION_TYPE) — whose
+// creature DoFinalize removes the flag and re-sets the victim target
+// but does NOT StopMoving (ConfusedMovementGenerator.cpp:159-163), so
+// an in-flight hop spline finishes — then the victim target restores
+// (:11745-11747) even when no confused generator was installed (Remove
+// is a no-op, the SetTarget still runs). The dead clear still drops
+// the latch and flag: C++ SetConfused(false) no-ops on a corpse, but
+// the death MotionMaster::Clear finalize removes the flag — that
+// finalize twin, without the target restore. A confuse aura present
+// makes the clear a no-op (SetControlled's HasAuraType early return,
+// duplicated here). The player twin is setPlayerConfusedFearedLeg
+// (unit_control.go), which arms the playerConfused hop slot.
 func (s *Server) setCreatureConfused(motion *creatureMotion, apply bool) {
+	s.setCreatureConfusedMode(motion, apply, false)
+}
+
+// setCreatureConfusedForce is the ApplyControlStatesIfNeeded re-apply
+// leg (Unit.cpp:11576-11577): SetConfused(true) unconditional, bypassing
+// the stun/already/aura gates (a running confused leg re-initializes:
+// origin snapshot resets, flag re-affirms, a fresh hop launches) with
+// no extra cast interrupt — ApplyControlStatesIfNeeded runs no
+// CastStop. The target still clears first, a dead creature still
+// installs nothing, and a stunned creature installs latch/flag/origin
+// without a hop (the generator DoUpdate NOT_MOVE stop,
+// ConfusedMovementGenerator.cpp:71-78).
+func (s *Server) setCreatureConfusedForce(motion *creatureMotion) {
+	s.setCreatureConfusedMode(motion, true, true)
+}
+
+func (s *Server) setCreatureConfusedMode(motion *creatureMotion, apply, force bool) {
 	if s == nil || motion == nil {
 		return
 	}
 	key := creatureAuraKeyForMotion(motion)
 	if apply {
-		if s.creatureHasAuraType(key, spellAuraModStun) {
-			return
+		s.clearCreatureVisualTarget(motion)
+		stunned := s.creatureHasAuraType(key, spellAuraModStun)
+		if !force {
+			if stunned {
+				return
+			}
+			s.motionMu.Lock()
+			already := motion.Confused
+			dead := motion.Health == 0
+			s.motionMu.Unlock()
+			if already || dead || s.creatureHasAuraType(key, spellAuraModConfuse) {
+				return
+			}
+			// No CastStop here: Unit::SetConfused runs none, the
+			// dispatch's CONTROLLED CastStop (Unit.cpp:11492) is the
+			// only one, and the force leg (ApplyControlStatesIfNeeded)
+			// runs none either. The only callers are those two
+			// unit_control.go arms, so no direct caller loses it.
 		}
 		s.motionMu.Lock()
-		already := motion.Confused
-		dead := motion.Health == 0
-		s.motionMu.Unlock()
-		if already || dead || s.creatureHasAuraType(key, spellAuraModConfuse) {
+		if motion.Health == 0 {
+			s.motionMu.Unlock()
 			return
 		}
-		s.interruptCreatureCast(motion)
-		s.motionMu.Lock()
+		stunned = stunned || motion.ScriptStunned
 		motion.Confused = true
 		// ConfusedMovementGenerator::DoInitialize
-		// (ConfusedMovementGenerator.cpp:56): the hop origin snapshot.
+		// (ConfusedMovementGenerator.cpp:53-56): StopMoving plus the
+		// hop origin snapshot. The stop has no Go twin on install
+		// (atomic splines finish; the hop launch supersedes), the
+		// same delta as the launch gates.
 		motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ = motion.X, motion.Y, motion.Z
 		motion.ConfusedOriginKnown = true
 		s.motionMu.Unlock()
-		s.clearCreatureVisualTarget(motion)
+		s.updateCreatureUnitFlag(motion, unitFlagConfused, true)
 		// The SMSG_ATTACK_STOP rides the SetControlled dispatch
 		// (unit_control.go); C++ SetConfused sends none.
-		s.launchCreatureConfusedSpline(motion, time.Now())
+		if !stunned {
+			s.launchCreatureConfusedSpline(motion, time.Now())
+		}
 		return
 	}
 	if s.creatureHasAuraType(key, spellAuraModConfuse) {
 		return
 	}
 	s.motionMu.Lock()
-	was := motion.Confused
-	if !was {
-		// No confused generator installed: Remove(CONFUSED_MOTION_TYPE)
-		// is a no-op, and the in-flight spline (if any) is not ours
-		// to halt.
-		s.motionMu.Unlock()
-		return
-	}
+	alive := motion.Health > 0
 	motion.Confused = false
-	moving := motion.Moving
-	motion.Moving = false
-	var victim uint64
-	if motion.ThreatMgr != nil {
-		victim = motion.ThreatMgr.GetCurrentVictim()
-	}
-	if victim == 0 {
-		victim = motion.TargetGUID
+	motion.ConfusedOriginKnown = false
+	victim := uint64(0)
+	if alive {
+		if motion.ThreatMgr != nil {
+			victim = motion.ThreatMgr.GetCurrentVictim()
+		}
+		if victim == 0 {
+			victim = motion.TargetGUID
+		}
 	}
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-	phase := motion.PhaseMask
-	transportGUID := motion.TransportGUID
-	x, y, z := motion.X, motion.Y, motion.Z
 	s.motionMu.Unlock()
-	if moving {
-		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
-	}
+	s.updateCreatureUnitFlag(motion, unitFlagConfused, false)
 	if victim != 0 {
 		s.motionMu.Lock()
 		motion.ScriptTargetGUID = victim
@@ -8424,6 +8684,27 @@ func (s *Server) clearCreatureFleeState(motion *creatureMotion) {
 	motion.FleeNextAt = time.Time{}
 	motion.FleeSpeedUpdatePending = false
 	s.motionMu.Unlock()
+	// The finalize half: DoFinalize removes UNIT_FLAG_FLEEING
+	// (FleeingMovementGenerator.cpp:129, timed :259).
+	s.updateCreatureUnitFlag(motion, unitFlagFleeing, false)
+}
+
+// clearCreatureConfusedState drops the confused-generator state, the
+// MotionMaster::Clear twin clearCreatureFleeState is for flee: Clear
+// finalizes a HIGHEST confused generator
+// (ConfusedMovementGenerator<Creature>::DoFinalize, :159-163), which
+// removes UNIT_FLAG_CONFUSED. The hop origin drops with the latch; an
+// in-flight hop spline finishes, as in the SetConfused clear leg.
+// Takes motionMu itself, like clearCreatureFleeState.
+func (s *Server) clearCreatureConfusedState(motion *creatureMotion) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	motion.Confused = false
+	motion.ConfusedOriginKnown = false
+	s.motionMu.Unlock()
+	s.updateCreatureUnitFlag(motion, unitFlagConfused, false)
 }
 
 // setCreatureCannotReachTarget is Creature::SetCannotReachTarget
@@ -9507,6 +9788,12 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	// flee arm ahead of the evade-home finalize, and Evading never
 	// cleared.
 	s.clearCreatureFleeState(motion)
+	// The same Clear finalizes a confused generator
+	// (ConfusedMovementGenerator<Creature>::DoFinalize, :159-163):
+	// an evade-while-confused kept the latch and UNIT_FLAG_CONFUSED
+	// and the tick kept launching confused hops ahead of the
+	// evade-home finalize, the flee twin's bug in confused form.
+	s.clearCreatureConfusedState(motion)
 	// The same Clear drops a deferred Point/Home launch: the generator
 	// it belonged to is gone, so the tick must not retry or finalize it
 	// after the evade (the escort-return arm below may record a fresh
@@ -11901,7 +12188,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 				s.broadcastThreatClearInInstance(motion.Map, motion.InstanceID, liveX, liveY, liveZ, target.GUID, live.PhaseMask)
 				if liveCreatureType != creatureTypeCritter {
 					s.fireCreatureMeleeAuraProcs(ctx, motion, target.GUID, procEventInfo{typeMask: procFlagKill, spellTypeMask: procSpellTypeMaskAll, spellPhaseMask: procSpellPhaseNone, hitMask: procHitNone, actorGUID: motion.GUID})
-					s.fireCreatureMeleeAuraProcs(ctx, live, motion.GUID, procEventInfo{typeMask: procFlagKilled, spellTypeMask: procSpellTypeMaskAll, spellPhaseMask: procSpellPhaseNone, hitMask: procHitNone, actorGUID: live.GUID})
+					s.fireCreatureMeleeAuraProcs(ctx, live, motion.GUID, procEventInfo{typeMask: procFlagKilled, spellTypeMask: procSpellTypeMaskAll, spellPhaseMask: procSpellPhaseNone, hitMask: procHitNone, actorGUID: motion.GUID})
 				}
 				s.fireCreatureMeleeAuraProcs(ctx, live, target.GUID, procEventInfo{typeMask: procFlagDeath, spellTypeMask: procSpellTypeMaskAll, spellPhaseMask: procSpellPhaseNone, hitMask: procHitNone, actorGUID: live.GUID})
 				s.clearCreatureAurasOnDeath(victimKey)
@@ -12967,6 +13254,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		motion.FleeingUntil = time.Time{}
 		motion.FleeTargetGUID = 0
 		motion.FleeNextAt = time.Time{}
+		// Finalize removes UNIT_FLAG_FLEEING
+		// (FleeingMovementGenerator.cpp:259) unless an untimed leg
+		// still owns it.
+		if !motion.Fleeing {
+			s.updateCreatureUnitFlag(motion, unitFlagFleeing, false)
+		}
 		// TimedFleeingMovementGenerator::Finalize
 		// (FleeingMovementGenerator.cpp:253-269): the timed flee ends
 		// with StopMoving + a re-engage handshake — AttackStop() then

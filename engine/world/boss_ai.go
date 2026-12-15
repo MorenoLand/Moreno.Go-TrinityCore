@@ -5028,11 +5028,26 @@ func (s *Server) creatureEffectInstaKill(ctx context.Context, m *creatureMotion,
 				continue
 			}
 			vs.player.Health = 0
+			// Unit::Kill (Unit.cpp:11461): creature attacker credits
+			// KILLED_BY_CREATURE with the creature's entry, ahead of
+			// the kill like the melee/spell sites.
+			vs.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((m.GUID>>24)&0xFFFFFF), 1)
 			var creatureKiller *session
 			if m.OwnerGUID != 0 {
 				creatureKiller = s.findSessionByGUID(m.OwnerGUID)
 			}
 			vs.killPlayer(ctx, creatureKiller, false, false)
+			// Unit::Kill's PROC_FLAG_KILL leg (Unit.cpp:11283-11290) on
+			// the creature attacker's auras, like the spell-damage site
+			// below: killPlayer fires only the player killer/victim
+			// proc legs (death.go), never the creature actor's.
+			s.fireCreatureMeleeAuraProcs(ctx, m, guid, procEventInfo{
+				typeMask:       procFlagKill,
+				spellTypeMask:  procSpellTypeMaskAll,
+				spellPhaseMask: procSpellPhaseNone,
+				hitMask:        procHitNone,
+				actorGUID:      m.GUID,
+			})
 			// Eluna CREATURE_EVENT_ON_TARGET_DIED (3): the player-victim
 			// branch arm's Eluna twin (Unit.cpp:11359-11361), fired beside
 			// the SmartAI KILL below like the spell-hit site.
@@ -11533,16 +11548,21 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 				// the record's mask must gain this effect's bit or
 				// per-effect folds miss it.
 				// Unit::_ApplyAuraEffect (Unit.cpp:3468-3480): a later
-				// effect still applies its own effect — the confuse /
-				// breakable-stun threat-suppression re-evaluation the
-				// fresh arm runs must run here too when this cast adds
-				// the bit. The control state itself is derived from the
-				// live aura stores (creatureHasAuraType), so no
-				// setControlled twin is needed.
+				// effect still applies its own effect — the control
+				// handler (SpellAuraEffects.cpp:2803-2845) and the
+				// confuse / breakable-stun threat-suppression
+				// re-evaluation the fresh arm runs must run here too
+				// when this cast adds the bit.
 				newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 				existing.EffectMask |= spellEffectMask(spell, eff)
 				s.auraMu.Unlock()
 				s.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
+				if newEffectBit {
+					// Control handler -> SetControlled, ahead of the
+					// EvaluateSuppressed leg below, through the
+					// mask-gated funnel helper (spells.go).
+					s.applyCreatureControlAuraEffect(target, eff.Aura)
+				}
 				if newEffectBit && (eff.Aura == spellAuraModConfuse || eff.Aura == spellAuraModStun) {
 					controlled := s.creatureHasLiveAuraEffectType(targetKey, spellAuraModConfuse)
 					if !controlled {
@@ -11620,6 +11640,10 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			// running here instead of stopped and never re-armed, so a
 			// player-cast upkeep aura merged by a wild re-cast keeps paying.
 			s.auraMu.Unlock()
+			// Control-handler merge leg (SpellAuraEffects.cpp:2803-2845):
+			// mask-gated, so a refresh of an installed state re-sends
+			// nothing (the session-funnel twin, spells.go).
+			s.applyCreatureControlAuraEffect(target, eff.Aura)
 			if eff.Aura == spellAuraModTaunt {
 				s.applyCreatureTaunt(targetKey, m.GUID, durationMs)
 			}
@@ -11900,6 +11924,11 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		if eff.Aura == spellAuraDamageImmunity {
 			s.suppressThreatForSchoolImmuneVictim(targetKey.Map, targetKey.InstanceID, targetGUID, creatureImmuneToDamage(s, targetKey, spellSchoolMaskNormal))
 		}
+		// The control handlers (SpellAuraEffects.cpp:2803-2845) ->
+		// Unit::SetControlled (Unit.cpp:11484-11520) on a fresh effect,
+		// through the mask-gated funnel helper (spells.go): the
+		// creature-caster twin of the session fresh arm.
+		s.applyCreatureControlAuraEffect(target, eff.Aura)
 		// AuraEffect::HandleModConfuse (SpellAuraEffects.cpp:2812) and
 		// HandleAuraModStun (:2834): a fresh confuse or breakable-stun
 		// effect re-evaluates threat suppression on the target's
@@ -12274,6 +12303,10 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 			} else if !godNegated && damage >= victimHealth {
 				overkill = damage - victimHealth
 				vs.player.Health = 0
+				// Unit::Kill (Unit.cpp:11461): creature attacker credits
+				// KILLED_BY_CREATURE with the creature's entry, ahead of
+				// the kill like the melee/spell sites.
+				vs.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((m.GUID>>24)&0xFFFFFF), 1)
 				var creatureKiller *session
 				if m.OwnerGUID != 0 {
 					creatureKiller = s.findSessionByGUID(m.OwnerGUID)
@@ -12640,7 +12673,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 					spellTypeMask:  procSpellTypeMaskAll,
 					spellPhaseMask: procSpellPhaseNone,
 					hitMask:        procHitNone,
-					actorGUID:      live.GUID,
+					actorGUID:      m.GUID,
 				})
 			}
 			s.fireCreatureMeleeAuraProcs(ctx, live, guid, procEventInfo{
@@ -12910,7 +12943,7 @@ func (s *Server) creatureInstaKillVictim(ctx context.Context, m *creatureMotion,
 			spellTypeMask:  procSpellTypeMaskAll,
 			spellPhaseMask: procSpellPhaseNone,
 			hitMask:        procHitNone,
-			actorGUID:      tm.GUID,
+			actorGUID:      m.GUID,
 		})
 	}
 	s.fireCreatureMeleeAuraProcs(ctx, tm, tm.GUID, procEventInfo{
@@ -14692,11 +14725,26 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 		if damage >= victimHealth {
 			overkill = damage - victimHealth
 			vs.player.Health = 0
+			// Unit::Kill (Unit.cpp:11461): creature attacker credits
+			// KILLED_BY_CREATURE with the creature's entry, ahead of
+			// the kill like the melee/spell sites.
+			vs.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((m.GUID>>24)&0xFFFFFF), 1)
 			var creatureKiller *session
 			if m.OwnerGUID != 0 {
 				creatureKiller = s.findSessionByGUID(m.OwnerGUID)
 			}
 			vs.killPlayer(ctx, creatureKiller, false, true)
+			// Unit::Kill's PROC_FLAG_KILL leg (Unit.cpp:11283-11290) on
+			// the creature attacker's auras, like the spell-damage site
+			// above: killPlayer fires only the player killer/victim
+			// proc legs (death.go), never the creature actor's.
+			s.fireCreatureMeleeAuraProcs(ctx, m, victimGUID, procEventInfo{
+				typeMask:       procFlagKill,
+				spellTypeMask:  procSpellTypeMaskAll,
+				spellPhaseMask: procSpellPhaseNone,
+				hitMask:        procHitNone,
+				actorGUID:      m.GUID,
+			})
 			// Eluna PLAYER_EVENT_ON_KILLED_BY_CREATURE (8): Unit::Kill tail
 			// (Unit.cpp:11466-11480), attacker is the creature.
 			s.fireKilledByCreatureHook(ctx, m, vs)

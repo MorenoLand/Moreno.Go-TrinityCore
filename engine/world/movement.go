@@ -1555,6 +1555,21 @@ func (s *session) lastMovementInfoSnapshot() (movementInfo, bool) {
 	return info, exists
 }
 
+// stripPlayerMovingFlags is RemoveUnitMovementFlag(MOVEMENTFLAG_MASK_MOVING)
+// (Unit.cpp:11595, :11659) for players: the banked last client movement
+// info loses the moving bits so create/update blocks built from it
+// (movementInfoForCreate) stop advertising a rooted/stunned player as
+// moving. No banked info, no write — the create leg strips too.
+func (s *session) stripPlayerMovingFlags() {
+	if s == nil {
+		return
+	}
+	if info, ok := s.lastMovementInfoSnapshot(); ok && info.Flags&maskMoving != 0 {
+		info.Flags &^= maskMoving
+		s.setLastMovementInfo(info)
+	}
+}
+
 func (s *session) movementInfoForCreate(state playerState) movementInfo {
 	// Unit::BuildMovementPacket (Unit.cpp:13278) always writes
 	// GameTime::GetGameTimeMS() — milliseconds since server start
@@ -1585,6 +1600,10 @@ func (s *session) movementInfoForCreate(state playerState) movementInfo {
 	}
 	if s != nil && s.rooted {
 		info.Flags |= movementRoot
+		// RemoveUnitMovementFlag(MASK_MOVING) twin on the create leg:
+		// a banked pre-root movement packet must not resurrect the
+		// moving bits next to ROOT (ROOT+MOVING freezes receivers).
+		info.Flags &^= maskMoving
 	} else {
 		info.Flags &^= movementRoot
 	}

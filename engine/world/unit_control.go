@@ -80,11 +80,22 @@ func (s *Server) setControlledCreature(m *creatureMotion, apply bool, state uint
 			}
 		case unitStateConfused:
 			if !s.creatureUnitStateHas(m, unitStateStunned) {
+				// ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+				// (Unit.cpp:11507) ahead of SendMeleeAttackStop:
+				// the inverted suppression latch is that bit.
+				s.motionMu.Lock()
+				m.MeleeAttackSuppressed = true
+				s.motionMu.Unlock()
 				s.sendCreatureMeleeAttackStop(m)
 				s.setCreatureConfused(m, true)
 			}
 		case unitStateFleeing:
 			if !s.creatureUnitStateHas(m, unitStateStunned|unitStateConfused) {
+				// ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+				// (Unit.cpp:11516), the confused arm's twin.
+				s.motionMu.Lock()
+				m.MeleeAttackSuppressed = true
+				s.motionMu.Unlock()
 				s.sendCreatureMeleeAttackStop(m)
 				s.setCreatureFeared(m, true)
 			}
@@ -113,17 +124,42 @@ func (s *Server) setControlledCreature(m *creatureMotion, apply bool, state uint
 			return
 		}
 		s.creatureUnitStateClear(m, state)
+		s.restoreCreatureMeleeAttacking(m, unitStateFleeing)
 		s.setCreatureConfused(m, false)
 	case unitStateFleeing:
 		if s.creatureHasAuraType(key, spellAuraModFear) {
 			return
 		}
 		s.creatureUnitStateClear(m, state)
+		s.restoreCreatureMeleeAttacking(m, unitStateConfused)
 		s.setCreatureFeared(m, false)
 	default:
 		return
 	}
 	s.applyControlStatesIfNeededCreature(m)
+}
+
+// restoreCreatureMeleeAttacking is the remove-side twin of the
+// dispatch apply arms' ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+// (Unit.cpp:11507, :11516). C++ SetControlled remove re-adds nothing:
+// the bit returns on the next Attack(victim, true) toggle
+// (Unit.cpp:5691-5696) and AttackerStateUpdate never gates on it
+// (UNIT_STATE_CANNOT_AUTOATTACK does, Unit.h:253). Go's inverted
+// latch DOES gate the swing (creaturemotion.go melee arm), so
+// leaving it set would silence the creature past the fear/confuse
+// until a re-engage reset; the restore here is that re-engage,
+// gated on the other control state not still holding. The latch
+// has other owners (Attack(victim, false), lua_unit_combat.go) with
+// no refcount, so a pre-existing script suppression is not
+// distinguishable and this restore clears it too -- the minimal
+// safe leg until the slot grows an owner count.
+func (s *Server) restoreCreatureMeleeAttacking(m *creatureMotion, otherState uint32) {
+	if s == nil || m == nil || s.creatureUnitStateHas(m, otherState) {
+		return
+	}
+	s.motionMu.Lock()
+	m.MeleeAttackSuppressed = false
+	s.motionMu.Unlock()
 }
 
 // applyControlStatesIfNeededCreature mirrors
@@ -142,10 +178,10 @@ func (s *Server) applyControlStatesIfNeededCreature(m *creatureMotion) {
 		s.setRootedCreature(m, true)
 	}
 	if s.creatureUnitStateHas(m, unitStateConfused) || s.creatureHasAuraType(key, spellAuraModConfuse) {
-		s.setCreatureConfused(m, true)
+		s.setCreatureConfusedForce(m)
 	}
 	if s.creatureUnitStateHas(m, unitStateFleeing) || s.creatureHasAuraType(key, spellAuraModFear) {
-		s.setCreatureFeared(m, true)
+		s.setCreatureFearedForce(m)
 	}
 }
 
@@ -157,6 +193,11 @@ func (s *Server) stopCreatureSpline(m *creatureMotion) {
 		return
 	}
 	s.motionMu.Lock()
+	// ClearUnitState(UNIT_STATE_MOVING) (Unit.cpp:10501) drops the
+	// script-added _MOVE bits whether or not a spline is in flight —
+	// StopMoving clears the state unconditionally, the spline stop is
+	// the conditional half. The live bits fold from Moving.
+	m.ScriptUnitState &^= unitStateRoamingMove | unitStateConfusedMove | unitStateFleeingMove | unitStateChaseMove | unitStateFollowMove | unitStateFollowFormationMove
 	if !m.Moving {
 		s.motionMu.Unlock()
 		return
@@ -169,9 +210,6 @@ func (s *Server) stopCreatureSpline(m *creatureMotion) {
 	m.X, m.Y, m.Z = x, y, z
 	m.Moving = false
 	m.MoveEnds = time.Time{}
-	// ClearUnitState(UNIT_STATE_MOVING) (Unit.cpp:10501) also drops the
-	// script-added _MOVE bits; the live bits fold from Moving.
-	m.ScriptUnitState &^= unitStateRoamingMove | unitStateConfusedMove | unitStateFleeingMove | unitStateChaseMove | unitStateFollowMove | unitStateFollowFormationMove
 	s.motionMu.Unlock()
 	s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
 }
@@ -250,6 +288,12 @@ func (s *Server) setStunnedCreature(m *creatureMotion, apply bool) {
 	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 		map[int]uint32{unitFieldFlags: flags})
 	if !s.creatureUnitStateHas(m, unitStateRoot) {
+		// ++m_rootTimes (Unit.cpp:11635): the player packet writes
+		// the incremented counter; creatures send no counter, but
+		// the per-unit counter increments on unroot regardless.
+		s.motionMu.Lock()
+		m.RootTimes++
+		s.motionMu.Unlock()
 		s.sendCreatureSplineMoveUnroot(mapID, instanceID, guid, x, y, z, phase)
 	}
 }
@@ -278,12 +322,18 @@ func (s *Server) setRootedCreature(m *creatureMotion, apply bool) {
 		return
 	}
 	if !s.creatureUnitStateHas(m, unitStateStunned) {
+		// ++m_rootTimes (Unit.cpp:11686), the SetStunned unroot
+		// twin: counter maintained even though the creature
+		// spline packet carries none.
+		s.motionMu.Lock()
+		m.RootTimes++
+		s.motionMu.Unlock()
 		s.sendCreatureSplineMoveUnroot(mapID, instanceID, guid, x, y, z, phase)
 	}
 }
 
 // sendForcedRootMovement sends SMSG_FORCE_MOVE_ROOT / UNROOT with the
-// m_rootTimes counter (Unit.cpp:11600-11614, :11638-11647): on apply the
+// m_rootTimes counter (Unit.cpp:11604-11607, :11632-11635): on apply the
 // counter increments only while already nonzero, on unroot it always
 // increments first, so the first root after connect sends counter 0.
 func (s *session) sendForcedRootMovement(opcode uint16, isUnroot bool) {
@@ -297,6 +347,12 @@ func (s *session) sendForcedRootMovement(opcode uint16, isUnroot bool) {
 	packet.WritePackedGUID(s.playerGUID)
 	packet.WriteU32(s.rootTimes)
 	_ = s.write(opcode, packet.Bytes(), true)
+	// SendMessageToSet(&data, true) (Unit.cpp:11607, :11635, :11668,
+	// :11686): the visible set gets the same packet, the self leg
+	// above is the include-self half.
+	if s.server != nil {
+		s.server.broadcastToVisibleSetFromSession(s, opcode, packet.Bytes())
+	}
 }
 
 // setStunnedPlayer is the Unit::SetStunned body (Unit.cpp:11582-11647)
@@ -315,19 +371,26 @@ func (s *session) setStunnedPlayer(apply bool) {
 		return
 	}
 	if apply {
+		// C++ order (Unit.cpp:11586-11616): target clear, flag,
+		// RemoveUnitMovementFlag(MASK_MOVING) + ROOT, StopMoving,
+		// stand, the FORCE_MOVE_ROOT packet, then CastStop last.
 		s.player.Selection = 0
+		s.selection = 0
 		s.player.UnitFlags |= unitFlagStunned
 		s.rooted = true
+		s.stripPlayerMovingFlags()
+		s.stopPlayerScriptSpline()
 		s.setStandState(0) // UNIT_STAND_STATE_STAND
+		s.sendForcedRootMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_ROOT), false)
 		s.interruptCurrentCast()
 		s.interruptCurrentChannel()
 		s.cancelAutoRepeatOnInterrupt()
-		s.sendForcedRootMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_ROOT), false)
 		s.sendPlayerUpdate()
 		return
 	}
 	if s.player.Health > 0 && s.attackTarget != 0 {
 		s.player.Selection = s.attackTarget
+		s.selection = s.attackTarget
 	}
 	s.player.UnitFlags &^= unitFlagStunned
 	if !s.hasAuraType(spellAuraModRoot) && !s.rootedByScript && s.scriptUnitState&unitStateRoot == 0 {
@@ -340,8 +403,9 @@ func (s *session) setStunnedPlayer(apply bool) {
 // setRootedPlayer is the Unit::SetRooted body (Unit.cpp:11649-11699) for
 // players, shared by the SetControlled dispatch and the root-aura
 // apply/remove legs. The rootedByScript marker is owned by
-// session.setRooted (the Lua/vehicle/sit entry), not here, so the aura
-// path never claims a script root. Apply sets the rooted slot and sends
+// session.setRooted (characters.go, the Lua SetRooted / vehicle /
+// sit / logout entry), not here, so the aura path never
+// claims a script root. Apply sets the rooted slot and sends
 // SMSG_FORCE_MOVE_ROOT with the counted counter. Remove sends
 // SMSG_FORCE_MOVE_UNROOT (counter always incremented) only while not
 // stunned; while stunned the root is held and the slot stays set until
@@ -351,7 +415,11 @@ func (s *session) setRootedPlayer(apply bool) {
 		return
 	}
 	if apply {
+		// C++ order (Unit.cpp:11653-11679): RemoveUnitMovementFlag
+		// (MASK_MOVING) + ROOT, StopMoving, then the packet.
 		s.rooted = true
+		s.stripPlayerMovingFlags()
+		s.stopPlayerScriptSpline()
 		s.sendForcedRootMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_ROOT), false)
 		s.sendPlayerUpdate()
 		return
@@ -367,38 +435,157 @@ func (s *session) setRootedPlayer(apply bool) {
 	s.sendPlayerUpdate()
 }
 
-// setPlayerControlLeg is the shared player leg of Unit::SetConfused
-// (Unit.cpp:11734) and Unit::SetFeared (Unit.cpp:11700): both clear the
-// target on apply and, for a player, block/allow control to the real
-// player via SetClientControl (Player.cpp:24256, SMSG_CLIENT_CONTROL_UPDATE)
-// — the m_playerMovingMe arm, which runs whether or not the mover is
-// alive. On clear the victim target is restored only while alive, per
-// the C++ IsAlive gate. The confused/flee movement itself is NOT wired:
-// players have no server spline model (movement.go: the SPLINE_ENABLED
-// strip), so no wander/flee spline can be driven; only the control and
-// target legs are faithful here.
+// setPlayerControlLeg is the shared player target/control leg of
+// Unit::SetConfused (Unit.cpp:11734-11757) and Unit::SetFeared
+// (Unit.cpp:11700-11732): both clear the target on apply and, for a
+// player, block/allow control via m_playerMovingMe->SetClientControl
+// (Unit.cpp:11729-11731, :11754-11756; Player.cpp:24239-24272,
+// SMSG_CLIENT_CONTROL_UPDATE), which runs whether or not the mover
+// is alive. A player's m_playerMovingMe is the player itself
+// (Player.cpp:366) or null while the player moves another unit
+// (Unit::SetMovedUnit, Unit.cpp:10172-10177) -- a charmer never
+// becomes a player target's mover in C++, and Go has no
+// charmer-as-mover slot to wire. On clear the victim target
+// restores only while alive (the IsAlive gate, Unit.cpp:11716,
+// :11743), ahead of the client-control allow, and the allow itself
+// is forced false while FLEEING|CONFUSED still holds
+// (Player.cpp:24252-24253): control returns only on the last such
+// state leaving. The generator/flag legs ride
+// setPlayerConfusedFearedLeg below; this leg stays the shared
+// half the aura funnel's direct callers (spells.go) already use.
 func (s *session) setPlayerControlLeg(apply bool) {
 	if s == nil || s.player == nil {
 		return
 	}
 	// Unit::SetMovedUnit (Unit.cpp:10172-10177): possessing/driving
 	// cleared this player's own m_playerMovingMe, so the fear/confuse
-	// SetClientControl arm (Unit.cpp:11729-11731, :11754-11756) is
-	// null-gated and sends nothing in that state.
+	// SetClientControl arm is null-gated and sends nothing then.
 	movedByMe := s.possessedCreatureGUID() != 0 || s.controlsVehicle()
 	if apply {
 		s.player.Selection = 0
+		s.selection = 0
 		if !movedByMe {
 			s.sendClientControl(s.playerGUID, false)
 		}
 		return
 	}
-	if !movedByMe {
-		s.sendClientControl(s.playerGUID, true)
-	}
 	if s.player.Health > 0 && s.attackTarget != 0 {
 		s.player.Selection = s.attackTarget
+		s.selection = s.attackTarget
 	}
+	if !movedByMe {
+		allowMove := !s.playerUnitStateHas(unitStateFleeing | unitStateConfused)
+		s.sendClientControl(s.playerGUID, allowMove)
+	}
+}
+
+// playerFearAuraCaster is the player twin of creatureFearAuraCaster:
+// the caster of a live SPELL_AURA_MOD_FEAR effect on the session
+// (Unit::SetFeared reads fearAuras.front()->GetCasterGUID(),
+// Unit.cpp:11707-11709). The activeAuras map makes the pick
+// arbitrary among several fear casters, the creature leg's
+// front-of-list approximation.
+func (s *session) playerFearAuraCaster() (uint64, bool) {
+	if s == nil || s.player == nil {
+		return 0, false
+	}
+	s.castMu.Lock()
+	defer s.castMu.Unlock()
+	for _, aura := range s.activeAuras {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		if s.server != nil && s.server.auraHasEffectType(aura, spellAuraModFear) {
+			return aura.CasterGUID, true
+		}
+		if aura.AuraType == spellAuraModFear {
+			return aura.CasterGUID, true
+		}
+	}
+	return 0, false
+}
+
+// setPlayerConfusedFearedLeg is the state-aware player body of
+// Unit::SetConfused / Unit::SetFeared (Unit.cpp:11734-11757,
+// :11700-11732) the SetControlled dispatch and
+// ApplyControlStatesIfNeeded run: the shared target/control leg
+// plus the generator and UNIT_FLAG legs. Confused arms the
+// playerConfused hop slot (lua_player_spline.go stepPlayerConfused,
+// the ConfusedMovementGenerator twin) with UNIT_FLAG_CONFUSED
+// (ConfusedMovementGenerator.cpp:52); the slot replaces chase/
+// follow (one ACTIVE generator). Feared resolves the fear aura's
+// caster, else getAttackerForHelper (Unit.cpp:11710-11711), and
+// launches the single flee spline (playerFleeDestination, the Lua
+// MoveFleeing delta: C++ repaths continuously, Go launches once)
+// with UNIT_FLAG_FLEEING (FleeingMovementGenerator.cpp:57); no
+// resolvable enemy means MoveFleeing returns early
+// (MotionMaster.cpp:620-621) and neither spline nor flag installs.
+// The flee duration leg (untimed with a fear aura, the 7000ms
+// CONFIG_CREATURE_FAMILY_FLEE_DELAY timed leg without) rides the
+// spline stamp type only -- no player flee slot repaths or
+// finalizes on expiry, so a timed leg's flag clears only on the
+// dispatch remove. A dead player installs no generator or flag
+// (DoInitialize returns first) but the target/control leg already
+// ran. Clear drops the flag and, for confused, the hop slot
+// (Remove(CONFUSED_MOTION_TYPE)); an in-flight hop/flee spline
+// finishes, the creature clear legs' shape. The flee clear's
+// MoveTargetedHome arm is creature-only in C++
+// (Unit.cpp:11721-11722), so no player home leg exists here.
+func (s *session) setPlayerConfusedFearedLeg(apply bool, state uint32) {
+	if s == nil || s.player == nil {
+		return
+	}
+	if apply {
+		s.setPlayerControlLeg(true)
+		if s.player.Health == 0 {
+			return
+		}
+		switch state {
+		case unitStateConfused:
+			s.player.UnitFlags |= unitFlagConfused
+			s.playerChaseTargetGUID = 0
+			s.playerChaseDist = 0
+			s.playerChaseAngle = 0
+			s.playerFollowTargetGUID = 0
+			s.playerFollowDist = 0
+			s.playerFollowAngle = 0
+			s.playerConfused = true
+			s.playerConfusedWaitUntil = time.Time{}
+			s.sendPlayerUpdate()
+		case unitStateFleeing:
+			moveType := uint32(movementGeneratorFleeing)
+			enemyGUID, hasFear := s.playerFearAuraCaster()
+			if !hasFear {
+				moveType = movementGeneratorTimedFleeing
+			}
+			if enemyGUID == 0 && s.server != nil {
+				enemyGUID = s.server.attackerForHelper(s.player.Map, s.player.InstanceID, s.playerGUID)
+			}
+			if enemyGUID == 0 || s.server == nil {
+				return
+			}
+			enemyX, enemyY, _, ok := s.server.unitPositionByGUID(s.player.Map, s.player.InstanceID, enemyGUID)
+			if !ok {
+				return
+			}
+			s.player.UnitFlags |= unitFlagFleeing
+			s.clearPlayerScriptMoveSlots()
+			destX, destY, destZ := playerFleeDestination(s.player.X, s.player.Y, s.player.Z, enemyX, enemyY)
+			s.launchPlayerScriptSpline(destX, destY, destZ, false, moveType)
+			s.sendPlayerUpdate()
+		}
+		return
+	}
+	switch state {
+	case unitStateConfused:
+		s.player.UnitFlags &^= unitFlagConfused
+		s.playerConfused = false
+		s.playerConfusedWaitUntil = time.Time{}
+	case unitStateFleeing:
+		s.player.UnitFlags &^= unitFlagFleeing
+	}
+	s.setPlayerControlLeg(false)
+	s.sendPlayerUpdate()
 }
 
 // setControlledPlayer mirrors Unit::SetControlled (Unit.cpp:11484-11564)
@@ -429,18 +616,23 @@ func (s *session) setControlledPlayer(apply bool, state uint32) {
 			}
 		case unitStateConfused:
 			if !s.playerUnitStateHas(unitStateStunned) {
-				// Unit::SetControlled (Unit.cpp:11508): SendMeleeAttackStop
-				// defaults its victim to null — the stop names no victim
-				// even though the player still has an attack target.
+				// ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+				// (Unit.cpp:11507): the inverted suppression latch.
+				// SendMeleeAttackStop (Unit.cpp:11508) defaults its
+				// victim to null -- the stop names no victim even
+				// though the player still has an attack target.
+				s.meleeAttackSuppressed = true
 				_ = s.sendAttackStop(0, false)
-				s.setPlayerControlLeg(true)
+				s.setPlayerConfusedFearedLeg(true, state)
 			}
 		case unitStateFleeing:
 			if !s.playerUnitStateHas(unitStateStunned | unitStateConfused) {
-				// Unit::SetControlled (Unit.cpp:11517): same null-victim
-				// stop as the confused arm above.
+				// ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+				// (Unit.cpp:11516) and the same null-victim
+				// SendMeleeAttackStop (Unit.cpp:11517) as above.
+				s.meleeAttackSuppressed = true
 				_ = s.sendAttackStop(0, false)
-				s.setPlayerControlLeg(true)
+				s.setPlayerConfusedFearedLeg(true, state)
 			}
 		}
 		return
@@ -464,17 +656,33 @@ func (s *session) setControlledPlayer(apply bool, state uint32) {
 			return
 		}
 		s.playerUnitStateClear(state)
-		s.setPlayerControlLeg(false)
+		s.restorePlayerMeleeAttacking(unitStateFleeing)
+		s.setPlayerConfusedFearedLeg(false, state)
 	case unitStateFleeing:
 		if s.hasAuraType(spellAuraModFear) {
 			return
 		}
 		s.playerUnitStateClear(state)
-		s.setPlayerControlLeg(false)
+		s.restorePlayerMeleeAttacking(unitStateConfused)
+		s.setPlayerConfusedFearedLeg(false, state)
 	default:
 		return
 	}
 	s.applyControlStatesIfNeededPlayer()
+}
+
+// restorePlayerMeleeAttacking is the player twin of
+// restoreCreatureMeleeAttacking: the remove-side restore of the
+// dispatch apply arms' ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+// (Unit.cpp:11507, :11516), gated on the other control state not
+// still holding, with the same other-owner caveat (the
+// Attack(victim, false) toggle, lua_unit_combat.go, shares the
+// latch with no refcount).
+func (s *session) restorePlayerMeleeAttacking(otherState uint32) {
+	if s == nil || s.playerUnitStateHas(otherState) {
+		return
+	}
+	s.meleeAttackSuppressed = false
 }
 
 // applyControlStatesIfNeededPlayer mirrors
@@ -490,9 +698,9 @@ func (s *session) applyControlStatesIfNeededPlayer() {
 		s.setRootedPlayer(true)
 	}
 	if s.playerUnitStateHas(unitStateConfused) || s.hasAuraType(spellAuraModConfuse) {
-		s.setPlayerControlLeg(true)
+		s.setPlayerConfusedFearedLeg(true, unitStateConfused)
 	}
 	if s.playerUnitStateHas(unitStateFleeing) || s.hasAuraType(spellAuraModFear) {
-		s.setPlayerControlLeg(true)
+		s.setPlayerConfusedFearedLeg(true, unitStateFleeing)
 	}
 }

@@ -383,6 +383,18 @@ func (s *Server) applyDamageShieldToPlayer(ctx context.Context, victim damageShi
 // attackerGUID/attackerSess identify the original attacker (a nil session for
 // creatures).
 func (s *Server) dealDirectDamageToPlayer(ctx context.Context, attackerGUID uint64, attackerSess *session, ts *session, spellID uint32, schoolMask uint32, damage uint32) {
+	s.dealDirectDamageToPlayerWithDurability(ctx, attackerGUID, attackerSess, ts, spellID, schoolMask, damage, true)
+}
+
+// dealDirectDamageToPlayerWithDurability is dealDirectDamageToPlayer
+// with Unit::DealDamage's durabilityLoss parameter threaded to
+// Unit::Kill (Unit.h:939-940): the damage-shield strike passes true
+// (Unit.cpp:1605), the GM .damage school form false
+// (cs_misc.cpp:2245). The split-damage caller (Unit.cpp:2014/2053,
+// durabilityLoss=false) still rides the true wrapper above —
+// split_damage.go is outside this strip's file set, so that leg's
+// durability threading is a recorded residual.
+func (s *Server) dealDirectDamageToPlayerWithDurability(ctx context.Context, attackerGUID uint64, attackerSess *session, ts *session, spellID uint32, schoolMask uint32, damage uint32, durabilityLoss bool) {
 	// Unit::DealDamageMods (Unit.cpp:686-694): a victim that is dead, in
 	// flight or evading takes no damage — the recursive strikes route
 	// through here (damage shields :1592, split :2008/:2053, share :785),
@@ -440,7 +452,20 @@ func (s *Server) dealDirectDamageToPlayer(ctx context.Context, attackerGUID uint
 		ts.player.Health = 0
 		ts.sendPlayerUpdate()
 		ts.updateAchievementCriteria(criteriaTypeTotalDamageReceived, 0, health)
-		ts.killPlayer(ctx, attackerSess, true, true)
+		// A creature attacker (shield holder, split source, proc
+		// summon) credits KILLED_BY_CREATURE ahead of the kill
+		// (Unit.cpp:11461) and resolves to its charmer/owner session
+		// as the reward player; a wild creature resolves nil, so the
+		// death is not a PvP death (SetPvPDeath(player != nullptr),
+		// Unit.cpp:11343) instead of the old hardcoded true.
+		killer := attackerSess
+		if killer == nil {
+			if motion := s.findCreatureMotion(ts.player.Map, ts.player.InstanceID, attackerGUID); motion != nil {
+				ts.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((motion.GUID>>24)&0xFFFFFF), 1)
+				killer = s.charmerOrOwnerSession(motion)
+			}
+		}
+		ts.killPlayer(ctx, killer, killer != nil, durabilityLoss)
 		// Eluna kill hooks: Unit::Kill tail (Unit.cpp:11466-11480) — the
 		// shield holder is the attacker (Unit::DealDamage(victim, this, ...),
 		// Unit.cpp:1605).
@@ -672,7 +697,7 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 					spellTypeMask:  procSpellTypeMaskAll,
 					spellPhaseMask: procSpellPhaseNone,
 					hitMask:        procHitNone,
-					actorGUID:      m.GUID,
+					actorGUID:      attackerGUID,
 				})
 			}
 			s.fireCreatureMeleeAuraProcs(ctx, m, m.GUID, procEventInfo{

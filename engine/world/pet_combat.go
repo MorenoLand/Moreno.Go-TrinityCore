@@ -3492,6 +3492,17 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			// GetCharmerOrOwnerPlayerOrPlayerItself (Unit.cpp:11164) resolves a
 			// player-owned pet to its owner: PvP death.
 			targetSess.killPlayer(ctx, owner, true, true)
+			// Unit::Kill's PROC_FLAG_KILL leg (Unit.cpp:11283-11290) on
+			// the pet attacker's own auras: killPlayer fires the owner
+			// player's KILL leg (death.go), never the pet actor's — the
+			// boss_ai spell-site twin.
+			s.fireCreatureMeleeAuraProcs(ctx, motion, targetGUID, procEventInfo{
+				typeMask:       procFlagKill,
+				spellTypeMask:  procSpellTypeMaskAll,
+				spellPhaseMask: procSpellPhaseNone,
+				hitMask:        procHitNone,
+				actorGUID:      motion.GUID,
+			})
 			// Eluna CREATURE_EVENT_ON_TARGET_DIED (3): the attacker is the
 			// pet — C++ Unit::Kill fires the pet arm (the owner's pet is the
 			// attacker itself) AND the player-victim branch arm, i.e. two
@@ -3722,7 +3733,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 						spellTypeMask:  procSpellTypeMaskAll,
 						spellPhaseMask: procSpellPhaseNone,
 						hitMask:        procHitNone,
-						actorGUID:      victim.GUID,
+						actorGUID:      motion.GUID,
 					})
 				}
 				s.fireCreatureMeleeAuraProcs(ctx, victim, targetGUID, procEventInfo{
@@ -9782,8 +9793,15 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			}
 			if !firstMerge {
 				refreshLaterAuraEffectBasepoints(previous, spell, effect, uint32(amount))
+				newEffectBit := previous.EffectMask&spellEffectMask(spell, effect) == 0
 				previous.EffectMask |= spellEffectMask(spell, effect)
 				targetSess.castMu.Unlock()
+				if newEffectBit {
+					// Control handler -> SetControlled
+					// (SpellAuraEffects.cpp:2803-2845), the session
+					// merge twin, through the mask-gated helper.
+					targetSess.applyPlayerControlAuraEffect(effect.Aura)
+				}
 				return true
 			}
 			// Unit::_TryStackingOrRefreshingExistingAura (Unit.cpp:3326) -> Aura::ModStackAmount(+1)
@@ -9833,6 +9851,9 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			}
 			slot, effectMask := previous.Slot, previous.EffectMask
 			targetSess.castMu.Unlock()
+			// Control-handler merge leg: mask-gated, so a refresh of
+			// an installed state re-sends nothing.
+			targetSess.applyPlayerControlAuraEffect(effect.Aura)
 			if resetPeriodic && previous.PeriodMs > 0 {
 				targetSess.schedulePlayerPeriodicTickInitial(previous, previous.PeriodMs, periodicTickInitialDelay(spell, previous.PeriodMs))
 			}
@@ -9959,6 +9980,13 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 				targetSess.server.suppressThreatForSchoolImmuneVictim(targetSess.player.Map, targetSess.player.InstanceID, targetSess.playerGUID, targetSess.isImmuneToDamage(spellSchoolMaskNormal))
 			}
 		}
+		// The control handlers (SpellAuraEffects.cpp:2803-2845) ->
+		// Unit::SetControlled on a fresh pet-cast effect, through the
+		// mask-gated funnel helper (spells.go): stun/root/fear/confuse
+		// reach the player dispatch bodies. The remove leg rides
+		// targetSess.removeAura -> removeAuraWithMode's per-state
+		// dispatch (spells.go), so no pet-side remove twin is needed.
+		targetSess.applyPlayerControlAuraEffect(effect.Aura)
 		// AuraEffect::HandleModConfuse (SpellAuraEffects.cpp:2812) and
 		// HandleAuraModStun (:2834): a fresh confuse or breakable-stun
 		// effect re-evaluates threat suppression on the target's
@@ -10069,9 +10097,18 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		}
 		if !firstMerge {
 			refreshLaterAuraEffectBasepoints(previous, spell, effect, uint32(amount))
+			newEffectBit := previous.EffectMask&spellEffectMask(spell, effect) == 0
 			previous.EffectMask |= spellEffectMask(spell, effect)
 			s.server.auraMu.Unlock()
 			s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
+			if newEffectBit {
+				// Control handler -> SetControlled
+				// (SpellAuraEffects.cpp:2803-2845), through the
+				// mask-gated funnel helper.
+				if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+					s.server.applyCreatureControlAuraEffect(m, effect.Aura)
+				}
+			}
 			recalculateScale()
 			return true
 		}
@@ -10116,6 +10153,11 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		slot := previous.Slot
 		s.server.auraMu.Unlock()
 		s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
+		// Control-handler merge leg: mask-gated, so a refresh of an
+		// installed state re-sends nothing.
+		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			s.server.applyCreatureControlAuraEffect(m, effect.Aura)
+		}
 		if resetPeriodic && previous.PeriodMs > 0 {
 			s.scheduleCreaturePeriodicTickInitial(previous, previous.PeriodMs, periodicTickInitialDelay(spell, previous.PeriodMs))
 		}
@@ -10230,6 +10272,12 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 	// the attackers' lists, not the victim's motion.
 	if effect.Aura == spellAuraDamageImmunity {
 		s.server.suppressThreatForSchoolImmuneVictim(targetKey.Map, targetKey.InstanceID, targetGUID, creatureImmuneToDamage(s.server, targetKey, spellSchoolMaskNormal))
+	}
+	// The control handlers (SpellAuraEffects.cpp:2803-2845) ->
+	// Unit::SetControlled on a fresh pet-cast effect, through the
+	// mask-gated funnel helper (spells.go).
+	if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+		s.server.applyCreatureControlAuraEffect(m, effect.Aura)
 	}
 	// AuraEffect::HandleModConfuse (SpellAuraEffects.cpp:2812) and
 	// HandleAuraModStun (:2834): a fresh confuse or breakable-stun effect

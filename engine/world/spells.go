@@ -8183,6 +8183,144 @@ func (s *Server) auraHasEffectType(aura *activeAura, auraType uint32) bool {
 	return false
 }
 
+// controlStateForAuraType maps the four control aura handlers
+// (AuraEffect::HandleModConfuse / HandleModFear / HandleAuraModStun /
+// HandleAuraModRoot, SpellAuraEffects.cpp:2803-2845) to the
+// Unit::SetControlled state each one drives (Unit.cpp:11484-11564).
+// Any other aura type maps to 0 and the apply helpers below no-op.
+func controlStateForAuraType(auraType uint32) uint32 {
+	switch auraType {
+	case spellAuraModStun:
+		return unitStateStunned
+	case spellAuraModRoot:
+		return unitStateRoot
+	case spellAuraModConfuse:
+		return unitStateConfused
+	case spellAuraModFear:
+		return unitStateFleeing
+	}
+	return 0
+}
+
+// applyCreatureControlAuraEffect is the aura-funnel apply leg of
+// Unit::SetControlled (Unit.cpp:11484-11520) for creatures. It cannot
+// call setControlledCreature directly: that dispatch's apply
+// early-return reads creatureUnitStateHas, whose live leg folds the
+// MOD_* aura itself (lua_unit_state.go), so once the funnel has stored
+// the aura record the state always reads already-set and the
+// flag/target/packet/generator/CastStop legs never run. Calling the
+// dispatch BEFORE storing the record is no better: SetFeared resolves
+// its caster from the live fear auras (Unit.cpp:11707-11709), which
+// would miss and fall back to the timed attackerForHelper leg. So this
+// replicates the dispatch gates with the C++ HasUnitState read — the
+// state mask only (ScriptUnitState), C++'s m_state — after the record
+// is stored, and runs the same per-state bodies the dispatch runs,
+// with the Force generator variants whose internal aura gates would
+// otherwise return on the just-stored aura (creaturemotion.go). The
+// stun/confuse gates keep the dispatch's live read: a state held by an
+// older aura whose mask bit a pre-dispatch funnel never set still
+// gates, and the remove-side ApplyControlStatesIfNeeded re-applies
+// the skipped leg when the gating state leaves. The remove side needs
+// no twin: the funnels erase the record first, so
+// setControlledCreature(false, state) reads the post-remove aura set
+// exactly like C++ _UnapplyAura (Unit.cpp:3548).
+func (s *Server) applyCreatureControlAuraEffect(m *creatureMotion, auraType uint32) {
+	if s == nil || m == nil {
+		return
+	}
+	state := controlStateForAuraType(auraType)
+	if state == 0 {
+		return
+	}
+	s.motionMu.Lock()
+	already := m.ScriptUnitState&state != 0
+	s.motionMu.Unlock()
+	if already {
+		return
+	}
+	if state&unitStateControlled != 0 {
+		s.castStopCreature(m)
+	}
+	s.creatureUnitStateAdd(m, state)
+	switch state {
+	case unitStateStunned:
+		s.setStunnedCreature(m, true)
+	case unitStateRoot:
+		if !s.creatureUnitStateHas(m, unitStateStunned) {
+			s.setRootedCreature(m, true)
+		}
+	case unitStateConfused:
+		if !s.creatureUnitStateHas(m, unitStateStunned) {
+			// ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+			// (Unit.cpp:11507) ahead of SendMeleeAttackStop, the
+			// dispatch arm's order (unit_control.go).
+			s.motionMu.Lock()
+			m.MeleeAttackSuppressed = true
+			s.motionMu.Unlock()
+			s.sendCreatureMeleeAttackStop(m)
+			s.setCreatureConfusedForce(m)
+		}
+	case unitStateFleeing:
+		if !s.creatureUnitStateHas(m, unitStateStunned|unitStateConfused) {
+			// ClearUnitState(UNIT_STATE_MELEE_ATTACKING)
+			// (Unit.cpp:11516), the confused arm's twin.
+			s.motionMu.Lock()
+			m.MeleeAttackSuppressed = true
+			s.motionMu.Unlock()
+			s.sendCreatureMeleeAttackStop(m)
+			s.setCreatureFearedForce(m)
+		}
+	}
+}
+
+// applyPlayerControlAuraEffect is the player twin of
+// applyCreatureControlAuraEffect: Unit::SetControlled's apply arm
+// (Unit.cpp:11484-11520) with the mask-only HasUnitState read
+// (scriptUnitState), because playerUnitStateHas folds the just-stored
+// MOD_* aura and setControlledPlayer would early-return on it, and
+// because the fear leg resolves its caster from the live fear auras
+// (Unit.cpp:11707-11709), so the record must be stored first. The
+// per-state bodies are the dispatch's own (unit_control.go); the
+// confused/fleeing arms clear UNIT_STATE_MELEE_ATTACKING (the
+// suppression latch) and SendMeleeAttackStop with its default null
+// victim (Unit.h:827) — the attack target itself survives for the
+// clear-side restore, unlike handleAttackStop, which drops it.
+func (s *session) applyPlayerControlAuraEffect(auraType uint32) {
+	if s == nil || s.player == nil {
+		return
+	}
+	state := controlStateForAuraType(auraType)
+	if state == 0 || s.scriptUnitState&state != 0 {
+		return
+	}
+	if state&unitStateControlled != 0 {
+		s.interruptCurrentCast()
+		s.interruptCurrentChannel()
+		s.cancelAutoRepeatOnInterrupt()
+	}
+	s.playerUnitStateAdd(state)
+	switch state {
+	case unitStateStunned:
+		s.setStunnedPlayer(true)
+	case unitStateRoot:
+		if !s.playerUnitStateHas(unitStateStunned) {
+			s.setRootedPlayer(true)
+		}
+	case unitStateConfused:
+		if !s.playerUnitStateHas(unitStateStunned) {
+			s.meleeAttackSuppressed = true
+			_ = s.sendAttackStop(0, false)
+			s.setPlayerConfusedFearedLeg(true, state)
+		}
+	case unitStateFleeing:
+		if !s.playerUnitStateHas(unitStateStunned | unitStateConfused) {
+			s.meleeAttackSuppressed = true
+			_ = s.sendAttackStop(0, false)
+			s.setPlayerConfusedFearedLeg(true, state)
+		}
+	}
+}
+
 // removeAurasByType mirrors Unit::RemoveAurasByType (Unit.cpp): every
 // applied aura of the given aura type is removed from the player.
 func (s *session) removeAurasByType(auraType uint32) {
@@ -27813,7 +27951,9 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 					// takes KilledUnit(victim).
 					s.server.smartKilledUnit(ctx, pet, playerSess.playerGUID)
 				}
-				s.server.handleWGPlayerDeath(playerSess, s)
+				// No handleWGPlayerDeath here: killPlayer above already
+				// ran it (death.go), so a second call double-credited
+				// the Wintergrasp promotion leg.
 			} else if damage > 0 {
 				playerSess.player.Health -= damage
 				// Unit::DealDamage (Unit.cpp:891-894): TOTAL_DAMAGE_RECEIVED
@@ -41856,7 +41996,8 @@ func (s *session) updateViewpointActive(targetGUID uint64, apply bool) {
 
 func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	wasMounted := false
-	wasMovementControl := false
+	wasStun := false
+	wasRoot := false
 	wasConfused := false
 	wasBindSight := false
 	wasBindSightCaster := uint64(0)
@@ -41958,8 +42099,15 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			wasAttackPowerOfArmor = s.activeAuraHasEffect(aura, spellAuraModAttackPowerOfArmor)
 			wasMounted = aura.AuraType == spellAuraMounted
 			wasMountedFlight = wasMounted && s.activeAuraHasEffect(aura, spellAuraMountedFlightSpeed)
-			wasMovementControl = aura.AuraType == spellAuraStun || aura.AuraType == spellAuraRoot
-			wasConfused = aura.AuraType == spellAuraConfuse
+			// Control-handler remove captures (SpellAuraEffects.cpp:
+			// 2803-2845): per-effect, not the stored primary AuraType —
+			// a multi-effect aura whose stun/root/confuse/fear effect
+			// is not the stored one still ran its handler on apply.
+			// Captured before Stopped is set (activeAuraHasEffect
+			// ignores stopped records).
+			wasStun = s.activeAuraHasEffect(aura, spellAuraModStun)
+			wasRoot = s.activeAuraHasEffect(aura, spellAuraModRoot)
+			wasConfused = s.activeAuraHasEffect(aura, spellAuraModConfuse)
 			// AuraEffect::HandleBindSight remove leg
 			// (SpellAuraEffects.cpp:4754-4766, !apply arm): the caster's
 			// viewpoint returns to the caster (Player::SetViewpoint,
@@ -41968,7 +42116,7 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			wasBindSight = aura.AuraType == spellAuraBindSight
 			wasBindSightCaster = aura.CasterGUID
 			wasBindSightTarget = aura.TargetGUID
-			wasFleeing = aura.AuraType == spellAuraFear
+			wasFleeing = s.activeAuraHasEffect(aura, spellAuraModFear)
 			wasCharmed = aura.AuraType == spellAuraCharm
 			// AuraEffect::HandleAuraModSilence remove leg
 			// (SpellAuraEffects.cpp:2360-2379, via
@@ -42391,27 +42539,30 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 		// leaves. The fold alone would; the marker carries the restore.
 		s.factionNativeAfterRemove = true
 	}
-	if wasMovementControl && !s.hasAuraType(spellAuraStun) && !s.hasAuraType(spellAuraRoot) {
-		// The stun and root legs each own their half of the clear
-		// (Unit::SetStunned / Unit::SetRooted, unit_control.go): the
-		// stun leg restores the target and unroots only while no root
-		// holds the player; the root leg unroots only while not
-		// stunned. A script-held root survives either leg.
-		if removedAuraType == spellAuraStun {
-			s.setStunnedPlayer(false)
-		} else if removedAuraType == spellAuraRoot {
-			s.setRootedPlayer(false)
-		}
+	// The control handlers' remove legs (SpellAuraEffects.cpp:
+	// 2803-2845) -> Unit::SetControlled(false, state)
+	// (Unit.cpp:11522-11564), per state: the record is already erased
+	// above, so each dispatch arm's HasAuraType guard reads the
+	// remaining auras (a second stun/root/confuse/fear aura keeps its
+	// state), the state bit clears, the SetStunned/SetRooted/
+	// SetConfused/SetFeared body runs (flag, target restore,
+	// generator drop, client-control allow gated on the last of
+	// FLEEING|CONFUSED leaving, Player.cpp:24252-24253), and
+	// ApplyControlStatesIfNeeded re-applies any state another aura
+	// still holds. Per-state, not both-gone: a stun leaving while a
+	// root remains still clears the stun flag/bit and re-applies the
+	// root, where the old combined gate left the stun stuck.
+	if wasStun {
+		s.setControlledPlayer(false, unitStateStunned)
 	}
-	if wasConfused && !s.hasAuraType(spellAuraConfuse) && s.player != nil {
-		s.player.UnitFlags &^= unitFlagConfused
-		// SetConfused(false) (Unit.cpp:11734-11755) restores client
-		// control only once no fear/confuse aura remains — the
-		// SetClientControl leg forces allowMove=false while either
-		// state holds (Player.cpp:24252-24253).
-		if !s.hasAuraType(spellAuraFear) {
-			s.setPlayerControlLeg(false)
-		}
+	if wasRoot {
+		s.setControlledPlayer(false, unitStateRoot)
+	}
+	if wasConfused {
+		s.setControlledPlayer(false, unitStateConfused)
+	}
+	if wasFleeing {
+		s.setControlledPlayer(false, unitStateFleeing)
 	}
 	if wasBindSight && s.server != nil {
 		// AuraEffect::HandleBindSight remove leg: the viewpoint lives on the
@@ -42427,14 +42578,6 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			// body neighbourhood is re-streamed here (also resets the
 			// shared lastStream anchor the viewpoint stream moved).
 			casterSess.streamNearbyObjects(context.Background())
-		}
-	}
-	if wasFleeing && !s.hasAuraType(spellAuraFear) && s.player != nil {
-		s.player.UnitFlags &^= unitFlagFleeing
-		// SetFeared(false) (Unit.cpp:11700-11730): same last-aura
-		// restore as the confuse leg above.
-		if !s.hasAuraType(spellAuraConfuse) {
-			s.setPlayerControlLeg(false)
 		}
 	}
 	if wasCharmed && !s.hasAuraType(spellAuraCharm) {
@@ -45722,35 +45865,14 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				targetSess.castMu.Unlock()
 				targetSess.shiftPowerByCapturedMaxima(mergePowerMaxima)
 				if newEffectBit {
-					// AuraEffect::HandleAuraModStun (SpellAuraEffects.cpp:2825)
-					// -> SetControlled(STUNNED) -> CastStop (Unit.cpp:11492)
-					// and SetStunned -> CastStop (Unit.cpp:11616): the merge
-					// twin of the fresh-apply arm below — a stun interrupts
-					// all three current-spell slots; root stays cast-safe.
-					if eff.Aura == spellAuraStun || eff.Aura == spellAuraRoot {
-						if eff.Aura == spellAuraStun {
-							targetSess.setStunnedPlayer(true)
-						} else {
-							targetSess.setRootedPlayer(true)
-						}
-					}
-					// AuraEffect::HandleModConfuse / HandleModFear
-					// (SpellAuraEffects.cpp:2803-2822) -> Unit::SetControlled:
-					// the merge twin of the fresh-apply arm below.
-					if eff.Aura == spellAuraConfuse || eff.Aura == spellAuraFear {
-						targetSess.interruptCurrentCast()
-						targetSess.interruptCurrentChannel()
-						targetSess.cancelAutoRepeatOnInterrupt()
-						if targetSess.attackTarget != 0 {
-							_ = targetSess.handleAttackStop()
-						}
-						if eff.Aura == spellAuraConfuse {
-							targetSess.player.UnitFlags |= unitFlagConfused
-						} else {
-							targetSess.player.UnitFlags |= unitFlagFleeing
-						}
-						targetSess.setPlayerControlLeg(true)
-					}
+					// The control handlers (SpellAuraEffects.cpp:2803-2845)
+					// -> Unit::SetControlled (Unit.cpp:11484): the merge
+					// twin of the fresh-apply arm below, through the
+					// mask-gated funnel helper (the record is stored, so
+					// the dispatch itself would early-return on the live
+					// aura leg). A bit the record already held ran its
+					// handler at its own apply and does not re-run here.
+					targetSess.applyPlayerControlAuraEffect(eff.Aura)
 				}
 				// AuraScript::DoEffectCalcAmount (AuraEffect::CalculateAmount,
 				// SpellAuraEffects.cpp:425-539): a re-cast's later effects
@@ -45900,6 +46022,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// Resistance-aura merge leg: same capture for the resistance fold.
 			mergeResistDirty := targetSess.auraTouchesResistance(existing)
 			targetSess.castMu.Unlock()
+			// Control-handler merge leg (SpellAuraEffects.cpp:2803-2845):
+			// a refresh re-runs no REAL-mode handler in C++, and the
+			// helper's mask gate keeps it that way — it only installs
+			// a state an older funnel left maskless, never re-sends
+			// the root packet or re-runs a generator leg.
+			targetSess.applyPlayerControlAuraEffect(eff.Aura)
 			// AuraEffect::ChangeAmount (SpellAuraEffects.cpp:662-683)
 			// unregisters then re-registers the effect with the refreshed
 			// amount — the live fold recomputes from the merged amounts.
@@ -46403,43 +46531,17 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		if eff.Aura == spellAuraFakeInebriation {
 			targetSess.player.FakeInebriation += amount
 		}
-		if eff.Aura == spellAuraStun || eff.Aura == spellAuraRoot {
-			// AuraEffect::HandleAuraModStun (SpellAuraEffects.cpp:2825)
-			// -> SetControlled(STUNNED) -> CastStop (Unit.cpp:11492) and
-			// SetStunned -> CastStop (Unit.cpp:11616): a fresh stun
-			// interrupts all three current-spell slots with
-			// withDelayed=false. Root (UNIT_STATE_ROOT) is not in
-			// UNIT_STATE_CONTROLLED, so the root arm stays cast-safe.
-			// Both arms run the SetStunned/SetRooted bodies
-			// (unit_control.go), including the counted root packet.
-			if eff.Aura == spellAuraStun {
-				targetSess.setStunnedPlayer(true)
-			} else {
-				targetSess.setRootedPlayer(true)
-			}
-		}
-		if eff.Aura == spellAuraConfuse || eff.Aura == spellAuraFear {
-			targetSess.interruptCurrentCast()
-			targetSess.interruptCurrentChannel()
-			targetSess.cancelAutoRepeatOnInterrupt()
-			if targetSess.attackTarget != 0 {
-				_ = targetSess.handleAttackStop()
-			}
-			if eff.Aura == spellAuraConfuse {
-				targetSess.player.UnitFlags |= unitFlagConfused
-			} else {
-				targetSess.player.UnitFlags |= unitFlagFleeing
-			}
-			// AuraEffect::HandleModConfuse / HandleModFear
-			// (SpellAuraEffects.cpp:2803-2822) -> Unit::SetControlled ->
-			// SetConfused / SetFeared (Unit.cpp:11700-11755): a player
-			// loses client control while feared or confused — the
-			// m_playerMovingMe leg (Unit.cpp:11730, :11755) is the
-			// player itself (Player.cpp:366), so SetClientControl
-			// (Player.cpp:24256) fires on apply and on the last
-			// such aura's removal.
-			targetSess.setPlayerControlLeg(true)
-		}
+		// The control handlers (SpellAuraEffects.cpp:2803-2845) ->
+		// Unit::SetControlled (Unit.cpp:11484-11520): stun/confuse/fear
+		// CastStop and run their SetStunned/SetConfused/SetFeared bodies
+		// (flag, target clear, generator, client-control block); root
+		// is not in UNIT_STATE_CONTROLLED, stays cast-safe, and is
+		// skipped while stunned. Through the mask-gated funnel helper:
+		// the record is stored above, so setControlledPlayer itself
+		// would early-return on the live aura leg, and a second control
+		// aura of the same state must not re-send the root packet or
+		// re-run the generator leg (the C++ HasUnitState early return).
+		targetSess.applyPlayerControlAuraEffect(eff.Aura)
 		if eff.Aura == spellAuraBindSight {
 			// AuraEffect::HandleBindSight apply leg
 			// (SpellAuraEffects.cpp:4754-4766): the CASTER's viewpoint moves
@@ -47169,12 +47271,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// would miss it too — the player-branch mirror of this
 			// path already ORs the bit.
 			// Unit::_ApplyAuraEffect (Unit.cpp:3468-3480): a later
-			// effect still applies its own effect — the confuse /
-			// breakable-stun threat-suppression re-evaluation the
-			// fresh arm runs must run here too when this cast adds
-			// the bit. The control state itself is derived from the
-			// live aura stores (creatureHasAuraType), so no
-			// setControlled twin is needed.
+			// effect still applies its own effect — the control
+			// handler (SpellAuraEffects.cpp:2803-2845) and the
+			// confuse / breakable-stun threat-suppression
+			// re-evaluation the fresh arm runs must run here too
+			// when this cast adds the bit.
 			newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 			existing.EffectMask |= spellEffectMask(spell, eff)
 			s.server.auraMu.Unlock()
@@ -47182,6 +47283,15 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// of the first-merge leg below.
 			if s.server != nil {
 				s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
+			}
+			if newEffectBit && s.server != nil {
+				// HandleModConfuse / HandleModFear / HandleAuraModStun /
+				// HandleAuraModRoot -> SetControlled, ahead of the
+				// EvaluateSuppressed leg below (SpellAuraEffects.cpp:
+				// 2812, :2834), through the mask-gated funnel helper.
+				if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+					s.server.applyCreatureControlAuraEffect(m, eff.Aura)
+				}
 			}
 			if newEffectBit && (eff.Aura == spellAuraModConfuse || eff.Aura == spellAuraModStun) && s.server != nil {
 				controlled := s.server.creatureHasLiveAuraEffectType(targetKey, spellAuraModConfuse)
@@ -47277,6 +47387,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		}
 		slot, effectMask := existing.Slot, existing.EffectMask
 		s.server.auraMu.Unlock()
+		// Control-handler merge leg (SpellAuraEffects.cpp:2803-2845),
+		// the player merge twin above: mask-gated, so a refresh of an
+		// installed state re-sends nothing.
+		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			s.server.applyCreatureControlAuraEffect(m, eff.Aura)
+		}
 		// AuraEffect::HandleModTaunt (SpellAuraEffects.cpp:2772-2781): a
 		// re-applied MOD_TAUNT aura refreshes the creature's taunt state
 		// (ThreatManager::TauntUpdate, ThreatManager.cpp:439-458) keyed on
@@ -47609,6 +47725,16 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	// the attackers' lists, not the victim's motion.
 	if eff.Aura == spellAuraDamageImmunity && s.server != nil {
 		s.server.suppressThreatForSchoolImmuneVictim(targetKey.Map, targetKey.InstanceID, targetGUID, creatureImmuneToDamage(s.server, targetKey, spellSchoolMaskNormal))
+	}
+	// The control handlers (SpellAuraEffects.cpp:2803-2845) ->
+	// Unit::SetControlled (Unit.cpp:11484-11520) on a fresh effect:
+	// flag/target/packet/generator/CastStop legs through the
+	// mask-gated funnel helper (the record is stored above, so the
+	// dispatch itself would early-return on the live aura leg).
+	if s.server != nil {
+		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			s.server.applyCreatureControlAuraEffect(m, eff.Aura)
+		}
 	}
 	// AuraEffect::HandleModConfuse (SpellAuraEffects.cpp:2812) and
 	// HandleAuraModStun (:2834): a fresh confuse or breakable-stun effect
@@ -47961,16 +48087,23 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			s.server.luaVehicleAddPassenger(ctx, &luaVehicleRef{server: s.server, mapID: targetKey.Map, instanceID: targetKey.InstanceID, baseGUID: targetGUID}, casterGUID, int8(int32(amount)-1))
 		}
 	}
-	// AuraEffect::HandlePreventFleeing apply leg (SpellAuraEffects.cpp): a
-	// fresh 92-effect aura cancels the creature's low-health flee
-	// (SetControlled(false, UNIT_STATE_FLEEING)) unless the creature already
-	// carries a fear aura (the C++ apply-leg HasAuraType(SPELL_AURA_MOD_FEAR)
-	// gate; the C++ guard is `!apply || HasAuraType` so re-applies and
-	// removes never touch it). Players have no fleeing state in Go.
+	// AuraEffect::HandlePreventFleeing apply leg
+	// (SpellAuraEffects.cpp:2847-2858): a fresh 92-effect aura runs
+	// SetControlled(false, UNIT_STATE_FLEEING) unless the creature
+	// already carries a fear aura (the C++ apply-leg
+	// HasAuraType(SPELL_AURA_MOD_FEAR) gate; the C++ guard is
+	// `!apply || HasAuraType` so re-applies and removes never touch
+	// it). Through the dispatch, not a bare FleeingUntil clear: the
+	// FLEEING bit and UNIT_FLAG_FLEEING drop, the victim target
+	// restores, and an out-of-combat creature MoveTargetedHomes
+	// (Unit.cpp:11543-11555, :11716-11722). A timed flee leg survives
+	// the dispatch's Remove(FLEEING_MOTION_TYPE) — the C++ motion-type
+	// split the feared-mode body models (creaturemotion.go), and the
+	// reason the C++ handler carries its cancel-fleeing TODO.
 	if eff.Aura == spellAuraPreventsFleeing && s.server != nil {
 		if !s.server.creatureHasAuraType(targetKey, spellAuraModFear) {
 			if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
-				m.FleeingUntil = time.Time{}
+				s.server.setControlledCreature(m, false, unitStateFleeing)
 			}
 		}
 	}
@@ -50491,15 +50624,24 @@ func (ts *session) applyPeriodicTickDamageToPlayer(dmg, targetHealth uint32, aur
 		// interrupts the duel (Unit::Kill, Unit.cpp:11363-11368).
 		ts.player.Health = 0
 		ts.sendPlayerUpdate()
-		// The periodic tick's attacker is the aura caster, a player in
-		// Go's model (Unit::Kill Unit.cpp:11341-11343) — the caster
-		// session is the GetCharmerOrOwnerPlayerOrPlayerItself killer
-		// for the kill procs and killing-blow criteria.
+		// The periodic tick's attacker is the aura caster
+		// (Unit::Kill Unit.cpp:11164, 11341-11343): a player caster
+		// is its own reward player; a creature/pet caster credits
+		// KILLED_BY_CREATURE (Unit.cpp:11461) ahead of the kill and
+		// resolves to its charmer/owner session, nil for a wild
+		// creature — so pvpDeath is tickKiller != nil, not a
+		// hardcoded true.
 		var tickKiller *session
 		if ts.server != nil {
 			tickKiller = ts.server.findSessionByGUID(aura.CasterGUID)
+			if tickKiller == nil {
+				if casterMotion := ts.server.findCreatureMotion(ts.player.Map, ts.player.InstanceID, aura.CasterGUID); casterMotion != nil {
+					ts.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((casterMotion.GUID>>24)&0xFFFFFF), 1)
+					tickKiller = ts.server.charmerOrOwnerSession(casterMotion)
+				}
+			}
 		}
-		ts.killPlayer(context.Background(), tickKiller, true, true)
+		ts.killPlayer(context.Background(), tickKiller, tickKiller != nil, true)
 		// Eluna CREATURE_EVENT_ON_TARGET_DIED (3): C++ Unit::Kill pet
 		// arm — the periodic tick's attacker is the aura caster (a
 		// player in Go's model), so only the caster's live pet gets
@@ -53500,6 +53642,10 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	wasControlVehicle := false
 	controlVehicleCaster := uint64(0)
 	wasPhase := false
+	wasStun := false
+	wasRoot := false
+	wasConfused := false
+	wasFleeing := false
 	wasFeignDeath := false
 	wasTransform := false
 	wasShapeshift := false
@@ -53558,6 +53704,15 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				// handlers, Unit.cpp:3548), so the recompute sums the
 				// REMAINING 261 auras. Captured before the aura is deleted.
 				wasPhase = aura.AuraType == spellAuraPhase
+				// Control-handler remove captures
+				// (SpellAuraEffects.cpp:2803-2845), the
+				// removeCreatureAuraWithMode twin: per-effect, not the
+				// stored primary AuraType. Natural expiry is the main
+				// control-aura exit, so this funnel needs the legs too.
+				wasStun = s.server.auraHasEffectType(aura, spellAuraModStun)
+				wasRoot = s.server.auraHasEffectType(aura, spellAuraModRoot)
+				wasConfused = s.server.auraHasEffectType(aura, spellAuraModConfuse)
+				wasFleeing = s.server.auraHasEffectType(aura, spellAuraModFear)
 				// AuraEffect::HandleFeignDeath creature remove leg
 				// (SpellAuraEffects.cpp:66): captured before the aura is deleted.
 				wasFeignDeath = aura.AuraType == spellAuraFeignDeath
@@ -53617,6 +53772,26 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	// UnitAura::_UnapplyForTarget (SpellAuras.cpp:2633-2641): unregister
 	// the DR group stack, stamping the 15s reset window when it empties.
 	s.server.creatureUnregisterDiminishingAura(key, removedDRGroup)
+	// The control handlers' remove legs -> SetControlled(false, state)
+	// per state, the removeCreatureAuraWithMode twin: record erased
+	// above, so the dispatch guards read the post-remove aura set and
+	// ApplyControlStatesIfNeeded re-applies any state still held.
+	if wasStun || wasRoot || wasConfused || wasFleeing {
+		if m := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
+			if wasStun {
+				s.server.setControlledCreature(m, false, unitStateStunned)
+			}
+			if wasRoot {
+				s.server.setControlledCreature(m, false, unitStateRoot)
+			}
+			if wasConfused {
+				s.server.setControlledCreature(m, false, unitStateConfused)
+			}
+			if wasFleeing {
+				s.server.setControlledCreature(m, false, unitStateFleeing)
+			}
+		}
+	}
 	// Unit::RestoreDisplayId (Unit.cpp:10609-10653) via the transform /
 	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
 	// is already erased above, so the twin re-derives the display from
@@ -54150,6 +54325,10 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	controlVehicleCaster := uint64(0)
 	wasPhase := false
 	wasMounted := false
+	wasStun := false
+	wasRoot := false
+	wasConfused := false
+	wasFleeing := false
 	wasFeignDeath := false
 	wasTransform := false
 	wasShapeshift := false
@@ -54197,6 +54376,13 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				wasControlVehicle = aura.AuraType == spellAuraControlVehicle
 				controlVehicleCaster = aura.CasterGUID
 				wasPhase = aura.AuraType == spellAuraPhase
+				// Control-handler remove captures
+				// (SpellAuraEffects.cpp:2803-2845): per-effect via
+				// auraHasEffectType, not the stored primary AuraType.
+				wasStun = s.auraHasEffectType(aura, spellAuraModStun)
+				wasRoot = s.auraHasEffectType(aura, spellAuraModRoot)
+				wasConfused = s.auraHasEffectType(aura, spellAuraModConfuse)
+				wasFleeing = s.auraHasEffectType(aura, spellAuraModFear)
 				// Unit::RestoreDisplayId trigger (Unit.cpp:10609-10653):
 				// the transform/shapeshift remove arms
 				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
@@ -54265,6 +54451,32 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	// UnitAura::_UnapplyForTarget (SpellAuras.cpp:2633-2641): unregister
 	// the DR group stack, stamping the 15s reset window when it empties.
 	s.creatureUnregisterDiminishingAura(key, removedDRGroup)
+	// The control handlers' remove legs (SpellAuraEffects.cpp:
+	// 2803-2845) -> Unit::SetControlled(false, state)
+	// (Unit.cpp:11522-11564), per state: the record and its presence
+	// entry are erased above, so each dispatch arm's guard reads the
+	// post-remove aura set — MOD_STUN/MOD_CONFUSE/MOD_FEAR remaining
+	// auras keep their state, MOD_ROOT additionally yields to a
+	// vehicle seat or movement-template root — the state bit clears,
+	// the body runs (flag/target/generator/packet), and
+	// ApplyControlStatesIfNeeded (Unit.cpp:11566-11580) re-applies
+	// any state another aura still holds, inside the dispatch.
+	if auraWasPresent && (wasStun || wasRoot || wasConfused || wasFleeing) {
+		if m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
+			if wasStun {
+				s.setControlledCreature(m, false, unitStateStunned)
+			}
+			if wasRoot {
+				s.setControlledCreature(m, false, unitStateRoot)
+			}
+			if wasConfused {
+				s.setControlledCreature(m, false, unitStateConfused)
+			}
+			if wasFleeing {
+				s.setControlledCreature(m, false, unitStateFleeing)
+			}
+		}
+	}
 	// Unit::RestoreDisplayId (Unit.cpp:10609-10653) via the transform /
 	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
 	// is already erased above, so the twin re-derives the display from

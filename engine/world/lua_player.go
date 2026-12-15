@@ -2445,11 +2445,30 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return nil, nil
 	}
+	// SetStunned is Unit::SetControlled(apply, UNIT_STATE_STUNNED)
+	// (UnitMethods.h:1920-1925, commented out in Eluna but exposed on
+	// both creature surfaces) on a player receiver, through the
+	// dispatch (unit_control.go): CastStop, UNIT_FLAG_STUNNED, target
+	// clear/restore, the counted SMSG_FORCE_MOVE_ROOT/UNROOT, and the
+	// MOD_STUN aura re-check on clear. Defaults to true like the
+	// SetConfused/SetFeared twins.
+	methods["SetStunned"] = func(_ context.Context, args []any) ([]any, error) {
+		apply := true
+		if len(args) >= 1 && args[0] != nil {
+			b, ok := args[0].(bool)
+			if !ok {
+				return nil, fmt.Errorf("SetStunned requires a boolean")
+			}
+			apply = b
+		}
+		s.setControlledPlayer(apply, unitStateStunned)
+		return nil, nil
+	}
 	// SetConfused is Unit::SetConfused (UnitMethods.h, Unit.cpp:11734)
 	// on a player receiver, through the SetControlled dispatch
-	// (unit_control.go): CastStop, the stun gate, the attack-stop
-	// and the control/target leg; the MoveConfused spline leg is
-	// unmodeled (no player spline).
+	// (unit_control.go): CastStop, the stun gate, the attack-stop,
+	// the UNIT_FLAG_CONFUSED + confused-generator leg and the
+	// control/target leg (setPlayerConfusedFearedLeg).
 	methods["SetConfused"] = func(_ context.Context, args []any) ([]any, error) {
 		apply := true
 		if len(args) >= 1 && args[0] != nil {
@@ -2465,10 +2484,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// SetFeared is Unit::SetFeared (UnitMethods.h, Unit.cpp:11700)
 	// on a player receiver, through the SetControlled dispatch
 	// (unit_control.go): CastStop, the stun/confuse gates, the
-	// attack-stop and the control/target leg. SetFeared itself
-	// launches no flee spline (the fear-aura caster else engaged
-	// victim, 7000ms else untimed leg) — scripts drive that leg via the
-	// MoveFleeing binding directly, and the non-player MoveTargetedHome
+	// attack-stop, the UNIT_FLAG_FLEEING + flee-spline leg (fear-aura
+	// caster else getAttackerForHelper, untimed with a fear aura else
+	// the 7000ms timed leg) and the control/target leg
+	// (setPlayerConfusedFearedLeg). The non-player MoveTargetedHome
 	// clear leg does not apply to players.
 	methods["SetFeared"] = func(_ context.Context, args []any) ([]any, error) {
 		apply := true
@@ -5038,13 +5057,22 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.sendPlayerUpdate()
 		return nil, nil
 	}
-	// SetRooted is Unit::SetRooted (UnitMethods.h:1932):
+	// SetRooted is Unit::SetRooted (UnitMethods.h:1932-1941):
 	// SetControlled(apply, UNIT_STATE_ROOT), defaulting to true
-	// like C++'s default argument. The session rooted flag (IsRooted
-	// reads it) plus the SMSG_FORCE_MOVE_ROOT/UNROOT send, through
-	// the existing setRooted helper.
+	// like C++'s default argument, through the dispatch
+	// (unit_control.go): the ROOT state bit, the stunned skip on
+	// apply (the bit still sets; ApplyControlStatesIfNeeded installs
+	// the body when the stun leaves), and the MOD_ROOT aura / vehicle
+	// re-checks on clear. The rootedByScript marker is set ahead of
+	// the dispatch so a script root applied while stunned survives
+	// the stun's unroot leg (setStunnedPlayer's gate); the dispatch
+	// remove clears the marker with the bit.
 	methods["SetRooted"] = func(_ context.Context, args []any) ([]any, error) {
-		s.setRooted(luaOptionalBoolArg(args, 0, true))
+		apply := luaOptionalBoolArg(args, 0, true)
+		if apply {
+			s.rootedByScript = true
+		}
+		s.setControlledPlayer(apply, unitStateRoot)
 		return nil, nil
 	}
 	// RemoveAllAuras is Unit::RemoveAllAuras (Unit.cpp:4282): every
@@ -5777,11 +5805,21 @@ func (s *session) luaPlayer() *scripting.Object {
 	// IsPolymorphed is Unit::IsPolymorphed (Unit.cpp:10572-10584),
 	// the session isPolymorphed twin (shapeshift.go).
 	methods["IsPolymorphed"] = luaNoArgs(func() any { return s.isPolymorphed() })
-	// IsRooted is Unit::IsRooted (UnitMethods.h, Trinity arm):
-	// UNIT_STATE_ROOT or MOVEMENTFLAG_ROOT. Go's twin is the
-	// session rooted flag (setRooted + login root-aura scan,
-	// characters.go); a bare movement-flag root has no Go model.
-	methods["IsRooted"] = luaNoArgs(func() any { return s.rooted })
+	// IsRooted is Unit::IsRooted (UnitMethods.h:69-84, Trinity arm):
+	// UNIT_STATE_ROOT or MOVEMENTFLAG_ROOT. Go's twin folds the state
+	// mask, the rooted slot (the movement-flag leg: setRootedPlayer /
+	// login root-aura scan) and a live MOD_ROOT aura, so a root held
+	// only by an aura or only by the script mask still reads true.
+	methods["IsRooted"] = luaNoArgs(func() any {
+		return s.rooted || s.playerUnitStateHas(unitStateRoot)
+	})
+	// IsStunned is Unit::IsStunned over the STUNNED state: the mask
+	// bit (SetStunned), a live MOD_STUN aura, or the UNIT_FLAG_STUNNED
+	// the SetStunned body writes — the creature surfaces' read twin.
+	methods["IsStunned"] = luaNoArgs(func() any {
+		return s.playerUnitStateHas(unitStateStunned) ||
+			(s.player != nil && s.player.UnitFlags&unitFlagStunned != 0)
+	})
 	// LearnSpell is Player::LearnSpell (Player.cpp:3661-3666) via the
 	// session learnSpell path (trainers.go): the DB row, the
 	// in-memory spell list, the supercede handling and the learned
@@ -6688,19 +6726,25 @@ func (s *session) luaPlayer() *scripting.Object {
 	// = MotionMaster::MoveConfused (MotionMaster.cpp:604-616, the
 	// Player arm): arms the player confused slot
 	// (lua_player_spline.go), stepped by the world tick's hop
-	// chain, clearing chase and follow (one ACTIVE slot). It is
-	// distinct from SetConfused, which stays the control/target
-	// leg only — SetConfused installs no spline here, the same
-	// split the previous tick recorded.
+	// chain, clearing chase and follow (one ACTIVE slot), without
+	// the SetControlled side effects (no CastStop, no attack stop,
+	// no target clear). The generator's DoInitialize still sets
+	// UNIT_FLAG_CONFUSED (ConfusedMovementGenerator.cpp:52) and
+	// returns first on a dead owner (:48-52).
 	methods["MoveConfused"] = func(_ context.Context, _ []any) ([]any, error) {
+		if s.player == nil || s.player.Health == 0 {
+			return nil, nil
+		}
 		s.playerChaseTargetGUID = 0
 		s.playerChaseDist = 0
 		s.playerChaseAngle = 0
 		s.playerFollowTargetGUID = 0
 		s.playerFollowDist = 0
 		s.playerFollowAngle = 0
+		s.player.UnitFlags |= unitFlagConfused
 		s.playerConfused = true
 		s.playerConfusedWaitUntil = time.Time{}
+		s.sendPlayerUpdate()
 		return nil, nil
 	}
 	// SetSpeed is UnitMethods::SetSpeed (UnitMethods.h:1532-1546) for

@@ -3685,11 +3685,14 @@ func (s *Server) inheritOrResetCreatureVehicleTransport(mapID, instanceID uint32
 // rootAndSplineBoardingCreaturePassenger runs the VehicleJoinEvent::Execute
 // root and board-spline legs (Vehicle.cpp:884, :887-892) for a creature
 // passenger that just seated, after the clear-target (:883) and before the
-// threat transfer (:895-896): SetControlled(true, UNIT_STATE_ROOT) —
-// ScriptRooted plus SMSG_SPLINE_MOVE_ROOT (Unit::SetRooted,
-// Unit.cpp:11649-11680) — then the MoveTo spline to the seat-offset
-// position with the transport-enter flag, SMSG_MONSTER_MOVE_TRANSPORT
-// via the base GUID as the packet's transport arg. The server snaps the
+// threat transfer (:895-896): SetControlled(true, UNIT_STATE_ROOT)
+// through the dispatch (unit_control.go) -- the mask bit and
+// ScriptRooted latch, StopMoving, SMSG_SPLINE_MOVE_ROOT and the
+// m_rootTimes apply leg (Unit::SetRooted, Unit.cpp:11649-11680),
+// all skipped while stunned exactly as C++ skips the body -- then
+// the MoveTo spline to the seat-offset position with the
+// transport-enter flag, SMSG_MONSTER_MOVE_TRANSPORT via the base
+// GUID as the packet's transport arg. The server snaps the
 // passenger to the seat position at launch (the atomic-spline model, as
 // in the home leg); the following relocate's MonsterMoveStop is the
 // spline's terminator. A base whose position cannot be resolved skips
@@ -3698,12 +3701,13 @@ func (s *Server) rootAndSplineBoardingCreaturePassenger(motion *creatureMotion, 
 	if s == nil || motion == nil {
 		return
 	}
+	s.setControlledCreature(motion, true, unitStateRoot)
 	s.motionMu.Lock()
-	motion.ScriptRooted = true
 	mapID, instanceID := motion.Map, motion.InstanceID
+	// Read after the dispatch: its StopMoving leg halts an in-flight
+	// spline at the interpolated point, the board spline's start.
 	startX, startY, startZ, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 	s.motionMu.Unlock()
-	s.sendCreatureSplineMoveRoot(mapID, instanceID, motion.GUID, startX, startY, startZ, phase)
 	if !hasBase || seatInfo == nil {
 		return
 	}
@@ -3723,38 +3727,50 @@ func (s *Server) rootAndSplineBoardingCreaturePassenger(motion *creatureMotion, 
 
 // unrootExitingCreaturePassenger runs the Unit::_ExitVehicle unroot leg
 // (Unit.cpp:13202-13210) for a creature passenger leaving a vehicle:
-// SetControlled(false, UNIT_STATE_ROOT) clears the board root unless a
-// SPELL_AURA_MOD_ROOT aura holds it or the movement template roots the
-// creature (Unit.cpp:11532-11535), and the exit then sends
-// SMSG_SPLINE_MOVE_UNROOT whenever the root flag survives SetRooted —
-// SetRooted(false) sends it and clears the flag for a non-stunned
-// creature (Unit.cpp:11649-11680), while a stunned creature keeps the
-// flag and the _ExitVehicle arm sends it instead, so exactly one packet
-// goes out either way. The board leg
-// (rootAndSplineBoardingCreaturePassenger, Vehicle.cpp:884) is its pair;
-// a passenger that never took the board root clears nothing and sends
-// nothing. Callers run it after the seat frees, as _ExitVehicle does.
+// SetControlled(false, UNIT_STATE_ROOT) through the dispatch
+// (unit_control.go) clears the board root unless a
+// SPELL_AURA_MOD_ROOT aura holds it or the movement template roots
+// the creature (Unit.cpp:11532-11535), with the m_rootTimes unroot
+// increment and ApplyControlStatesIfNeeded riding the dispatch;
+// the exit then sends SMSG_SPLINE_MOVE_UNROOT whenever the root
+// movement flag survives SetRooted -- SetRooted(false) sends it
+// and clears the flag for a non-stunned creature
+// (Unit.cpp:11683-11696), while a stunned creature or an
+// aura/template-held root keeps the flag and the _ExitVehicle arm
+// sends it instead, so exactly one packet goes out either way.
+// The board leg (rootAndSplineBoardingCreaturePassenger,
+// Vehicle.cpp:884) is its pair; a passenger that never took the
+// board root clears nothing and sends nothing. Callers run it
+// after the seat frees, as _ExitVehicle does: RemovePassenger
+// clears m_vehicle before SetControlled (Unit.cpp:13196, :13202),
+// so a caller that has not yet stamped VehicleGUID=0 gets the
+// stamp held aside for the dispatch's vehicle guard and restored
+// after -- the caller's own clear still lands where it always did.
 func (s *Server) unrootExitingCreaturePassenger(motion *creatureMotion) {
 	if s == nil || motion == nil {
 		return
 	}
 	s.motionMu.Lock()
 	wasRooted := motion.ScriptRooted
-	moveRooted := motion.MoveRooted
 	mapID, instanceID := motion.Map, motion.InstanceID
 	x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
-	key := creatureAuraKeyForMotion(motion)
+	vehicleGUID, vehicleSeat := motion.VehicleGUID, motion.VehicleSeat
+	motion.VehicleGUID, motion.VehicleSeat = 0, 0
 	s.motionMu.Unlock()
-	if !wasRooted || moveRooted {
+	if !wasRooted {
+		s.motionMu.Lock()
+		motion.VehicleGUID, motion.VehicleSeat = vehicleGUID, vehicleSeat
+		s.motionMu.Unlock()
 		return
 	}
-	if s.creatureHasAuraType(key, spellAuraModRoot) {
-		return
-	}
+	s.setControlledCreature(motion, false, unitStateRoot)
 	s.motionMu.Lock()
-	motion.ScriptRooted = false
+	stillRooted := motion.ScriptRooted
+	motion.VehicleGUID, motion.VehicleSeat = vehicleGUID, vehicleSeat
 	s.motionMu.Unlock()
-	s.sendCreatureSplineMoveUnroot(mapID, instanceID, motion.GUID, x, y, z, phase)
+	if stillRooted || s.creatureUnitStateHas(motion, unitStateStunned) {
+		s.sendCreatureSplineMoveUnroot(mapID, instanceID, motion.GUID, x, y, z, phase)
+	}
 }
 
 // removeVehicleControlAuraFromBase strips SPELL_AURA_CONTROL_VEHICLE

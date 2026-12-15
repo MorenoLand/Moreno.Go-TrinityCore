@@ -8335,11 +8335,16 @@ func (s *Server) smartActionInterruptSpell(ctx context.Context, motion *creature
 }
 
 // smartActionSetRoot is SMART_ACTION_SET_ROOT (SmartScript.cpp:2007-2014):
-// SetControlled(root, UNIT_STATE_ROOT) on creature targets only — C++
-// skips non-creatures itself (IsCreature). ROOT is not in
-// UNIT_STATE_CONTROLLED (Unit.h:251), so apply runs no CastStop leg —
-// the plain ScriptRooted set is the exact twin (Lua SetRooted,
-// lua_creature_events.go:5637); the combat-tick chase gate honors it.
+// SetControlled(root, UNIT_STATE_ROOT) on creature targets only -- C++
+// skips non-creatures itself (IsCreature). The dispatch
+// (unit_control.go) carries the whole leg: ROOT is not in
+// UNIT_STATE_CONTROLLED (Unit.h:251), so apply runs no CastStop,
+// but SetRooted still stops the spline and sends
+// SMSG_SPLINE_MOVE_ROOT (Unit.cpp:11649-11680), the stun gate
+// skips the body while stunned, and remove early-returns while a
+// MOD_ROOT aura, a vehicle seat, or the movement template holds
+// the root (Unit.cpp:11532-11535) before the unroot packet and
+// ApplyControlStatesIfNeeded.
 func (s *Server) smartActionSetRoot(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	root := ev.row.actionParam1 != 0
 	for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
@@ -8350,9 +8355,7 @@ func (s *Server) smartActionSetRoot(ctx context.Context, motion *creatureMotion,
 		if tm == nil {
 			continue
 		}
-		s.motionMu.Lock()
-		tm.ScriptRooted = root
-		s.motionMu.Unlock()
+		s.setControlledCreature(tm, root, unitStateRoot)
 	}
 }
 

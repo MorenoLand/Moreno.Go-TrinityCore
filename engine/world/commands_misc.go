@@ -1584,7 +1584,8 @@ func (s *session) handleCmdDamage(ctx context.Context, args []string) bool {
 			dmg = 0
 		}
 		if s.server != nil {
-			s.server.dealDirectDamageToPlayer(ctx, s.playerGUID, s, target, 0, schoolMask, dmg)
+			// DealDamage(..., durabilityLoss=false) (cs_misc.cpp:2245).
+			s.server.dealDirectDamageToPlayerWithDurability(ctx, s.playerGUID, s, target, 0, schoolMask, dmg, false)
 		}
 		packetDamage := dmg - absorb - resist
 		overkill := uint32(0)
@@ -1598,10 +1599,15 @@ func (s *session) handleCmdDamage(ctx context.Context, args []string) bool {
 	if damage >= preHealth {
 		target.player.Health = 0
 		target.sendPlayerUpdate()
-		// GM-issued damage has no player attacker in the kill chain, but
-		// C++ deals it with the GM as attacker (cs_misc.cpp:2207), so the
-		// Unit::Kill tail still fires Eluna PLAYER_EVENT_ON_KILL_PLAYER (6).
-		target.killPlayer(ctx, nil, false, false)
+		// C++ deals .damage with the GM as attacker and
+		// durabilityLoss=false (cs_misc.cpp:2207), so the GM session
+		// is the killer exactly as in .die: PvP death, the
+		// centralized PARTYKILLLOG/group-honor/KILLED_BY_PLAYER tail,
+		// and the Eluna PLAYER_EVENT_ON_KILL_PLAYER (6) hook. A
+		// cross-map GM is nulled inside killPlayer
+		// (Unit.cpp:11159-11160), leaving no PvP death and, with
+		// durabilityLoss=false, no durability loss.
+		target.killPlayer(ctx, s, true, false)
 		s.server.firePVPKillHook(ctx, s, target)
 	} else {
 		target.player.Health -= damage
@@ -1760,10 +1766,17 @@ func (s *session) handleCmdDie(ctx context.Context, args []string) bool {
 	}
 	target.player.Health = 0
 	target.sendPlayerUpdate()
-	// GM .die has no player attacker in the kill chain, but C++ deals it
-	// with the GM as attacker (cs_misc.cpp:628), so the Unit::Kill tail
-	// still fires Eluna PLAYER_EVENT_ON_KILL_PLAYER (6).
-	target.killPlayer(ctx, nil, false, false)
+	// C++ deals .die with the GM as attacker in both modes
+	// (Unit::Kill(GM, target) / Unit::DealDamage(GM, target, health),
+	// cs_misc.cpp:625-628), so the GM session is the killer: PvP death,
+	// PARTYKILLLOG/group honor/KILLED_BY_PLAYER through killPlayer's
+	// centralized tail, and the Eluna PLAYER_EVENT_ON_KILL_PLAYER (6)
+	// hook. Durability: Kill's default durabilityLoss=true, but the
+	// gate (Unit.cpp:11350-11357) collapses to the
+	// CONFIG_DURABILITY_LOSS_IN_PVP arm once the attacker resolves to a
+	// player, and killPlayer applies that single gate once — no
+	// double loss.
+	target.killPlayer(ctx, s, true, true)
 	s.server.firePVPKillHook(ctx, s, target)
 	return true
 }

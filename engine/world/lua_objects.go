@@ -543,14 +543,23 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return nil, nil
 	}
 	// MoveConfused is UnitMethods::MoveConfused (UnitMethods.h:2240-2248),
-	// the session-creature twin of the handler binding.
+	// the session-creature twin of the handler binding: the
+	// ConfusedMovementGenerator installs without the SetControlled
+	// side effects, its DoInitialize returning first on a dead owner
+	// (ConfusedMovementGenerator.cpp:48-52) and setting
+	// UNIT_FLAG_CONFUSED (:52) ahead of the first hop.
 	methods["MoveConfused"] = func(_ context.Context, args []any) ([]any, error) {
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
 			s.server.motionMu.Lock()
+			if motion.Health == 0 {
+				s.server.motionMu.Unlock()
+				return nil, nil
+			}
 			motion.Confused = true
 			motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ = motion.X, motion.Y, motion.Z
 			motion.ConfusedOriginKnown = true
 			s.server.motionMu.Unlock()
+			s.server.updateCreatureUnitFlag(motion, unitFlagConfused, true)
 			s.server.launchCreatureConfusedSpline(motion, time.Now())
 		}
 		return nil, nil
@@ -2289,9 +2298,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// session creatures: the killer is this creature, the target is
 	// the argument — C++-exact, like the player twin, not the
 	// handler twin's receiver-as-victim idiom. A player victim takes
-	// the lethal sequence with a nil session killer (no honorable
-	// credit, no PvP hook, non-PvP death) plus the creature-killer
-	// branch arms (TargetDied, KilledByCreature, KILL); an
+	// the lethal sequence with the creature's charmer/owner session
+	// as the reward player (nil for a wild creature: no honorable
+	// credit, non-PvP death) plus the creature-killer branch arms
+	// (TargetDied, KilledByCreature, KILL); a cross-map killer is
+	// nulled (Unit.cpp:11159-11160) and credits nothing. An
 	// already-dead victim is the C++ early return. A creature victim
 	// takes the insta-kill
 	// funnel, which fires the Died chain itself — no absorb soak,
@@ -2315,11 +2326,33 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			}
 			victimSess.player.Health = 0
 			victimSess.sendPlayerUpdate()
-			// Unit::Kill (Unit.cpp:11461): a creature killer credits
-			// the KILLED_BY_CREATURE criteria ahead of the kill, like
-			// the melee/spell sites.
-			victimSess.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((killer.GUID>>24)&0xFFFFFF), 1)
-			victimSess.killPlayer(ctx, nil, false, durLoss)
+			// Unit::Kill nulls a cross-map attacker
+			// (Unit.cpp:11159-11160): no criteria, no reward player.
+			var ownerSess *session
+			if killer.Map == victimSess.player.Map && killer.InstanceID == victimSess.player.InstanceID {
+				// Unit::Kill (Unit.cpp:11461): a creature killer
+				// credits the KILLED_BY_CREATURE criteria ahead of
+				// the kill, like the melee/spell sites, and its
+				// charmer/owner is the reward player
+				// (Unit.cpp:11164).
+				victimSess.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((killer.GUID>>24)&0xFFFFFF), 1)
+				ownerSess = s.server.charmerOrOwnerSession(killer)
+			}
+			victimSess.killPlayer(ctx, ownerSess, ownerSess != nil, durLoss)
+			// Unit::Kill's PROC_FLAG_KILL leg (Unit.cpp:11283-11290) on
+			// the creature killer's auras: killPlayer fires only the
+			// player killer/victim proc legs (death.go). A cross-map
+			// killer is nulled in C++ (Unit.cpp:11159-11160) and procs
+			// nothing, matching the criteria gate above.
+			if ownerSess != nil || (killer.Map == victimSess.player.Map && killer.InstanceID == victimSess.player.InstanceID) {
+				s.server.fireCreatureMeleeAuraProcs(ctx, killer, targetGUID, procEventInfo{
+					typeMask:       procFlagKill,
+					spellTypeMask:  procSpellTypeMaskAll,
+					spellPhaseMask: procSpellPhaseNone,
+					hitMask:        procHitNone,
+					actorGUID:      killer.GUID,
+				})
+			}
 			// Unit::Kill player-victim branch arm (Unit.cpp:11359-11361):
 			// the creature killer takes KilledUnit on the victim — the
 			// Eluna TargetDied twin, the KilledByCreature player hook,

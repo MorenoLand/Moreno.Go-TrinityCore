@@ -753,6 +753,14 @@ func (s *session) handleDebugSetAuraState(ctx context.Context, args []string) bo
 // the GetUnitMovementFlags word (cs_debug.cpp:1251 display leg): the
 // per-flag bools, the script-rooted bit, the spline-enabled bit while the
 // creature is moving, and the raw unhandled bits stored by the set leg.
+// A script-stunned creature folds MOVEMENTFLAG_ROOT too: SetStunned
+// AddUnitMovementFlag(MOVEMENTFLAG_ROOT) (Unit.cpp:11596) exactly like
+// SetRooted (:11660), and both strip MOVEMENTFLAG_MASK_MOVING first
+// (:11595, :11659) -- ROOT+MOVING freezes receiving clients, so the
+// fold never advertises the pair. This fold is also the
+// SendMovementFlagUpdate heartbeat word (creaturemotion.go); the
+// creature create block (creatures.go) writes its own movement word
+// and does not ride this fold.
 func debugCreatureMovementFlags(motion *creatureMotion) (uint32, uint32) {
 	var flags uint32
 	if motion.Walking {
@@ -761,7 +769,7 @@ func debugCreatureMovementFlags(motion *creatureMotion) (uint32, uint32) {
 	if motion.GravityDisabled {
 		flags |= debugMoveFlagDisableGravity
 	}
-	if motion.ScriptRooted {
+	if motion.ScriptRooted || motion.ScriptStunned {
 		flags |= debugMoveFlagRoot
 	}
 	if motion.Swimming {
@@ -786,6 +794,9 @@ func debugCreatureMovementFlags(motion *creatureMotion) (uint32, uint32) {
 		flags |= debugMoveFlagSplineEnabled
 	}
 	flags |= motion.MoveFlagsRaw
+	if flags&debugMoveFlagRoot != 0 {
+		flags &^= debugMoveFlagMaskMoving
+	}
 	return flags, motion.MoveFlagsExtra
 }
 

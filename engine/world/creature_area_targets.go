@@ -898,7 +898,6 @@ func petAreaAllyWantedMaskForEffect(eff wotlk.SpellEffect) uint8 {
 	}
 }
 
-
 // creatureAIAreaAllyLegGroups is the per-leg-family geometry computation
 // for the pet-caster area-ally sweeps, mirroring creatureAIAreaLegGroups
 // with the friendly-area target types: radius from the friendly-area effects
@@ -2692,7 +2691,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 				spellTypeMask:  procSpellTypeMaskAll,
 				spellPhaseMask: procSpellPhaseNone,
 				hitMask:        procHitNone,
-				actorGUID:      live.GUID,
+				actorGUID:      motion.GUID,
 			})
 		}
 		s.fireCreatureMeleeAuraProcs(ctx, live, victimGUID, procEventInfo{

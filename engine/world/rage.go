@@ -296,9 +296,15 @@ func (s *session) applySharedDamageToPlayer(ctx context.Context, victimGUID, att
 			if km := s.server.findCreatureMotion(ts.player.Map, ts.player.InstanceID, attackerGUID); km != nil {
 				killerMotion = km
 				ts.updateAchievementCriteria(criteriaTypeKilledByCreature, uint32((km.GUID>>24)&0xFFFFFF), 1)
+				// A pet/charmed attacker resolves to its
+				// charmer/owner session as the reward player
+				// (Unit.cpp:11164); a wild creature resolves nil
+				// and the death is not a PvP death
+				// (Unit.cpp:11343).
+				killer = s.server.charmerOrOwnerSession(km)
 			}
 		}
-		ts.killPlayer(ctx, killer, true, true)
+		ts.killPlayer(ctx, killer, killer != nil, true)
 		if killerMotion != nil {
 			s.server.fireCreatureTargetDied(ctx, killerMotion, ts.luaPlayer())
 			s.server.fireKilledByCreatureHook(ctx, killerMotion, ts)
