@@ -5446,7 +5446,7 @@ func (s *Server) creatureEffectAddComboPoints(ctx context.Context, m *creatureMo
 // grantCreatureComboPoints mirrors Unit::AddComboPoints (Unit.cpp:10655-10673)
 // for a creature caster: a new target resets the bank to count, the same
 // target adds clamped 0-5 — then the pet arm of Unit::SendComboPoints
-// (Unit.cpp:10702-10720) notifies the charmer/owner player. The holder
+// (Unit.cpp:10703-10719) notifies the charmer/owner player. The holder
 // reverse index stays out: Go keeps no creature holder registry (the
 // clearComboPointHolders sweep covers creatures by bank scan).
 func (s *Server) grantCreatureComboPoints(m *creatureMotion, targetGUID uint64, count int8) {
@@ -5468,21 +5468,27 @@ func (s *Server) grantCreatureComboPoints(m *creatureMotion, targetGUID uint64, 
 		m.comboPoints = int8(total)
 	}
 	petGUID, moverGUID, ownerGUID, target, points := m.GUID, creatureComboMoverGUID(m), creatureCharmerOrOwnerGUID(m), m.comboTarget, m.comboPoints
+	mapID, instanceID := m.Map, m.InstanceID
 	s.motionMu.Unlock()
-	s.sendCreatureComboPointsUpdate(petGUID, moverGUID, target, points)
+	s.sendCreatureComboPointsUpdate(petGUID, moverGUID, target, points, mapID, instanceID, false)
 	if ownerGUID != moverGUID {
-		s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, points)
+		s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, points, mapID, instanceID, true)
 	}
 }
 
 // sendCreatureComboPointsUpdate is the pet/owner arm of
-// Unit::SendComboPoints (Unit.cpp:10702-10720): SMSG_PET_UPDATE_COMBO_POINTS
+// Unit::SendComboPoints (Unit.cpp:10703-10719): SMSG_PET_UPDATE_COMBO_POINTS
 // carries the pet's packed GUID, the combo target's packed GUID, and the
-// point count, to the mover player and, when distinct, the owner
-// (Unit.cpp:10703-10720).
+// point count, to the mover player and, when distinct, the owner. The
+// owner leg resolves through ObjectAccessor::GetPlayer
+// (ObjectAccessor.cpp:208-220), which requires the owner on the same
+// map/instance as the creature — requireSameScope carries that gate
+// (mapID/instanceID snapshotted from the motion at the grant/clear
+// site); the mover leg (GetPlayerMovingMe) has no map check in C++ and
+// passes requireSameScope=false.
 // creatureComboMoverGUID is GetPlayerMovingMe for a creature motion:
 // set only while possessed (SetMovedUnit, Unit.cpp:10172-10177 — plain
-// charm never moves the unit). SendComboPoints (Unit.cpp:10703-10720)
+// charm never moves the unit). SendComboPoints (Unit.cpp:10703-10719)
 // notifies the mover and, when distinct, the owner.
 func creatureComboMoverGUID(m *creatureMotion) uint64 {
 	if m == nil || !m.Possessed {
@@ -5491,12 +5497,15 @@ func creatureComboMoverGUID(m *creatureMotion) uint64 {
 	return m.CharmerGUID
 }
 
-func (s *Server) sendCreatureComboPointsUpdate(petGUID, ownerGUID, targetGUID uint64, points int8) {
+func (s *Server) sendCreatureComboPointsUpdate(petGUID, ownerGUID, targetGUID uint64, points int8, mapID, instanceID uint32, requireSameScope bool) {
 	if s == nil || petGUID == 0 || ownerGUID == 0 {
 		return
 	}
 	owner := s.findSessionByGUID(ownerGUID)
-	if owner == nil {
+	if owner == nil || owner.player == nil {
+		return
+	}
+	if requireSameScope && (owner.player.Map != mapID || owner.player.InstanceID != instanceID) {
 		return
 	}
 	packet := protocol.NewBuffer(packedGUIDSize(petGUID) + packedGUIDSize(targetGUID) + 1)
@@ -5512,18 +5521,43 @@ func (s *Server) sendCreatureComboPointsUpdate(petGUID, ownerGUID, targetGUID ui
 // target both clear — the owner is notified first, while the packet is
 // still addressed to the old target (the C++ SendComboPoints order).
 func (s *Server) clearCreatureComboPoints(m *creatureMotion) {
-	if s == nil || m == nil || m.comboTarget == 0 {
+	s.clearCreatureComboPointsForTarget(m, 0)
+}
+
+// clearCreatureComboPointsForTarget is clearCreatureComboPoints with an
+// optional expected bank target (0 = any): the holder sweep snapshots
+// holders under motionMu and clears after releasing it, so a holder
+// that retargeted its bank in between must not lose the new bank —
+// comboTarget is rechecked against expectedTarget under motionMu
+// before the RETAIN_COMBO_POINTS strip and again in the lock that
+// zeroes the bank. Narrowed, not closed: a retarget between the
+// first recheck and the strip still loses the new bank's retain
+// auras (the strip cannot run under motionMu — aura removal takes
+// it), though the bank itself survives via the second recheck.
+func (s *Server) clearCreatureComboPointsForTarget(m *creatureMotion, expectedTarget uint64) {
+	if s == nil || m == nil {
+		return
+	}
+	s.motionMu.Lock()
+	banked := m.comboTarget
+	s.motionMu.Unlock()
+	if banked == 0 || (expectedTarget != 0 && banked != expectedTarget) {
 		return
 	}
 	s.removeCreatureAurasByType(creatureAuraKeyForMotion(m), spellAuraRetainComboPoints)
 	s.motionMu.Lock()
+	if m.comboTarget == 0 || (expectedTarget != 0 && m.comboTarget != expectedTarget) {
+		s.motionMu.Unlock()
+		return
+	}
 	petGUID, moverGUID, ownerGUID, target := m.GUID, creatureComboMoverGUID(m), creatureCharmerOrOwnerGUID(m), m.comboTarget
+	mapID, instanceID := m.Map, m.InstanceID
 	m.comboPoints = 0
 	m.comboTarget = 0
 	s.motionMu.Unlock()
-	s.sendCreatureComboPointsUpdate(petGUID, moverGUID, target, 0)
+	s.sendCreatureComboPointsUpdate(petGUID, moverGUID, target, 0, mapID, instanceID, false)
 	if ownerGUID != moverGUID {
-		s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, 0)
+		s.sendCreatureComboPointsUpdate(petGUID, ownerGUID, target, 0, mapID, instanceID, true)
 	}
 }
 

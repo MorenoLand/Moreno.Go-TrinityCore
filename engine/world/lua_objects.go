@@ -3197,7 +3197,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// Unit::ClearComboPointHolders (Unit.cpp:10722-10726).
 	methods["ClearComboPointHolders"] = func(_ context.Context, _ []any) ([]any, error) {
 		if s.server != nil {
-			s.server.clearComboPointHolders(state.GUID)
+			s.server.clearComboPointHoldersInScope(state.GUID, state.Map, state.InstanceID)
 		}
 		return nil, nil
 	}

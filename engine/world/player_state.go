@@ -5081,7 +5081,7 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	castSpeed := float32(1)
 	attackPowerMultiplier, rangedAttackPowerMultiplier := float32(0), float32(0)
 	if runtime != nil {
-		castSpeed = runtime.castSpeedMultiplier()
+		castSpeed = float32(runtime.unitModCastSpeedFactor())
 		attackPowerMultiplier = runtime.attackPowerAuraMultiplier() - 1
 		rangedAttackPowerMultiplier = runtime.rangedAttackPowerAuraMultiplier() - 1
 	}

@@ -734,7 +734,7 @@ func (s *Server) despawnCreatureMotionOpts(ctx context.Context, mapID, instanceI
 	s.removeCreatureAttackers(mapID, instanceID, guid)
 	s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
 	s.clearCreatureComboPoints(m)
-	s.clearComboPointHolders(guid)
+	s.clearComboPointHoldersInScope(guid, mapID, instanceID)
 	if suppressRespawn {
 		return
 	}
@@ -3548,8 +3548,47 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// advisors). Go keeps no holder registry; clearComboPointHolders
 	// sweeps the live sessions and creature motions by bank scan.
 	methods["ClearComboPointHolders"] = func(_ context.Context, _ []any) ([]any, error) {
-		s.clearComboPointHolders(motion.GUID)
+		s.motionMu.Lock()
+		guid, mapID, instanceID := motion.GUID, motion.Map, motion.InstanceID
+		s.motionMu.Unlock()
+		s.clearComboPointHoldersInScope(guid, mapID, instanceID)
 		return nil, nil
+	}
+	// ClearAllReactives is Unit::ClearAllReactives
+	// (Unit.cpp:10754-10767) on the creature surface (fake-death arms:
+	// Mograine): reactive timers drop, the DEFENSE bit drops however
+	// set with its purge, and a hunter pet's combo points clear —
+	// clearCreatureAllReactives (aura_state.go) carries the legs Go
+	// models; creature DEFENSE timers do not exist in Go yet.
+	methods["ClearAllReactives"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.clearCreatureAllReactives(motion)
+		return nil, nil
+	}
+	// SelectNearbyTarget([exclude[, dist]]) is
+	// Unit::SelectNearbyTarget (Unit.cpp:10811-10840, Unit.h:826:
+	// exclude defaults to nullptr, dist to NOMINAL_MELEE_RANGE
+	// 5.0f) on the creature surface — the twin of the player
+	// bridge (lua_player.go) over procs.go
+	// selectNearbyTargetCreature, so a creature Blade Flurry /
+	// Sweeping Strikes holder procs like C++ instead of staying
+	// out. Nil when nothing qualifies.
+	methods["SelectNearbyTarget"] = func(ctx context.Context, args []any) ([]any, error) {
+		var excludeGUID uint64
+		if len(args) > 0 && args[0] != nil {
+			excludeGUID = luaObjectGUID(args[0])
+		}
+		dist, err := luaOptionalFloat32Arg(args, 1, 5)
+		if err != nil {
+			return nil, err
+		}
+		guid, ok := s.selectNearbyTargetCreature(ctx, motion, excludeGUID, dist)
+		if !ok {
+			return []any{nil}, nil
+		}
+		s.motionMu.Lock()
+		mapID, instanceID := motion.Map, motion.InstanceID
+		s.motionMu.Unlock()
+		return []any{s.luaUnitObjectForGUID(mapID, instanceID, guid)}, nil
 	}
 	// ResetAllThreat is ThreatManager::ResetAllThreat
 	// (ThreatManager.h:150-152): ScaleThreat(0.0f) on every entry — the

@@ -853,6 +853,20 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	values[unitFieldAttackTime] = spawn.AttackTime
 	values[unitFieldAttackTimeOffhand] = spawn.AttackTime
 	values[unitFieldRangedAttackTime] = spawn.RangedAttack
+	// The advertised fields carry the SCALED values in C++
+	// (ApplyAttackTimePercentMod / ApplyCastTimePercentMod write the
+	// fields, Unit.cpp:10847-10877): a late observer of a hasted/slowed
+	// creature reads the live-aura fold, aura 9 on BASE_ATTACK only
+	// (SpellAuraEffects.cpp:3980). Same observer key as the aura-state
+	// and scale folds below; observer-less creates stay pristine and
+	// the aura-change broadcast corrects observers on the next change.
+	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
+		key := creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID}
+		values[unitFieldAttackTime] = uint32(float64(spawn.AttackTime) * observer.server.creatureAttackTimeFactor(key))
+		values[unitFieldAttackTimeOffhand] = uint32(float64(spawn.AttackTime) * observer.server.creatureAttackTimeFactorArm(key, true))
+		values[unitFieldRangedAttackTime] = uint32(float64(spawn.RangedAttack) * observer.server.creatureRangedAttackTimeFactor(key))
+		values[unitModCastSpeed] = math.Float32bits(float32(observer.server.creatureCastingSpeedCastFactor(key) * observer.server.creatureCombatSlowCastFactor(key)))
+	}
 	boundingRadius := spawn.BoundingRadius
 	if boundingRadius <= 0 {
 		boundingRadius = 0.306349

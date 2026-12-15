@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"sync/atomic"
+
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 )
 
 type creatureAuraKey struct {
@@ -221,10 +223,14 @@ func (s *Server) creatureSetObjectScale(motion *creatureMotion, scale float32) {
 
 // creatureCanInstantCast mirrors the >=1000 arm of
 // AuraEffect::HandleModCastingSpeed (SpellAuraEffects.cpp:3901-3922): a
-// live SPELL_AURA_MOD_CASTING_SPEED_NOT_STACK (65) effect with amount >=
-// 1000 sets the unit's instant-cast flag (Unit::SetInstantCast), and
+// live SPELL_AURA_MOD_CASTING_SPEED_NOT_STACK (65) or
+// SPELL_AURA_HASTE_SPELLS (216) effect with amount >= 1000 sets the
+// unit's instant-cast flag (Unit::SetInstantCast) — both types share the
+// handler (SpellAuraEffects.cpp:3893-3936) — and
 // WorldObject::ModSpellCastTime (Object.cpp:2471) then reduces the cast
-// time to 0. Only aura 65 takes this path in C++; 216 never does.
+// time to 0. Deliberate deviation: the C++ removal re-check scans
+// only 65 effects (:3910-3920), so a surviving >=1000 216 does not
+// hold the flag there; the live-set read here keeps it.
 func (s *Server) creatureCanInstantCast(key creatureAuraKey) bool {
 	if s == nil || key.GUID == 0 || s.Data == nil {
 		return false
@@ -240,7 +246,7 @@ func (s *Server) creatureCanInstantCast(key creatureAuraKey) bool {
 			continue
 		}
 		for index, effect := range spell.Effects {
-			if effect.Aura != spellAuraCastingSpeedNotStack {
+			if effect.Aura != spellAuraCastingSpeedNotStack && effect.Aura != spellAuraHasteSpells {
 				continue
 			}
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
@@ -1712,6 +1718,62 @@ func (s *Server) liveCreatureArmor(key creatureAuraKey, motion *creatureMotion, 
 	return s.creatureArmorFold(key, storedArmor)
 }
 
+// spellHasCreatureAttackCastAura reports whether the spell carries an
+// effect feeding UNIT_FIELD_BASEATTACKTIME/OFFHAND/RANGED
+// (9/138/140/192/193/218/252) or
+// UNIT_MOD_CAST_SPEED (65/216/193/252) — the gate for
+// recomputeCreatureAttackCastFieldsOnAuraChange.
+func spellHasCreatureAttackCastAura(spell wotlk.Spell) bool {
+	for _, eff := range spell.Effects {
+		switch eff.Aura {
+		case spellAuraModAttackSpeed, spellAuraModMeleeHaste,
+			spellAuraModRangedHaste, spellAuraHasteRanged,
+			spellAuraModMeleeRangedHaste, spellAuraMeleeSlow,
+			spellAuraModSpeedSlowAll, spellAuraCastingSpeedNotStack,
+			spellAuraHasteSpells:
+			return true
+		}
+	}
+	return false
+}
+
+// recomputeCreatureAttackCastFieldsOnAuraChange is the field-broadcast
+// twin of Unit::ApplyAttackTimePercentMod (Unit.cpp:10847-10864) and
+// Unit::ApplyCastTimePercentMod (:10867-10877) for creatures/pets: C++
+// scales UNIT_FIELD_BASEATTACKTIME+arm and UNIT_MOD_CAST_SPEED in place
+// on every feeder apply/remove, so the advertised fields always carry the
+// scaled values. Go's swing/cast folds already read the live auras; this
+// pushes the same scaled values to observers. Aura 9 scales BASE_ATTACK
+// only (SpellAuraEffects.cpp:3980), hence the separate offhand factor.
+// Encoding delta: C++ stores the scaled attack time as float bits
+// (SetFloatValue, Unit.cpp:10863); Go's attack-time fields are
+// integer ms everywhere (create blocks included), so the broadcast
+// truncates to integer ms like the pristine fields it replaces.
+// The >=1000 instant-cast arm never touches UNIT_MOD_CAST_SPEED, and
+// creatureCastingSpeedLiveAmounts already excludes it. Callers must not
+// hold auraMu or motionMu.
+func (s *Server) recomputeCreatureAttackCastFieldsOnAuraChange(key creatureAuraKey, spellID uint32) {
+	if s == nil || s.Data == nil || key.GUID == 0 || spellID == 0 {
+		return
+	}
+	spell, found, err := s.Data.Spell(spellID)
+	if err != nil || !found || !spellHasCreatureAttackCastAura(spell) {
+		return
+	}
+	motion := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if motion == nil {
+		return
+	}
+	base := float64(motion.AttackTime)
+	fields := map[int]uint32{
+		unitFieldAttackTime:        uint32(base * s.creatureAttackTimeFactor(key)),
+		unitFieldAttackTimeOffhand: uint32(base * s.creatureAttackTimeFactorArm(key, true)),
+		unitFieldRangedAttackTime:  uint32(float64(motion.RangedAttackTime) * s.creatureRangedAttackTimeFactor(key)),
+		unitModCastSpeed:           math.Float32bits(float32(s.creatureCastingSpeedCastFactor(key) * s.creatureCombatSlowCastFactor(key))),
+	}
+	s.broadcastCreatureValuesUpdateInInstance(key.Map, key.InstanceID, key.GUID, fields)
+}
+
 // recomputeCreatureArmorOnAuraChange is the SetArmor broadcast twin of the
 // UpdateArmor arms C++ runs when a creature/pet armor aura applies or is
 // removed (Creature::UpdateArmor StatSystem.cpp:1018-1022,
@@ -1728,6 +1790,12 @@ func (s *Server) recomputeCreatureArmorOnAuraChange(key creatureAuraKey, spellID
 	if s == nil || s.Data == nil || key.GUID == 0 || spellID == 0 {
 		return
 	}
+	// Every creature aura apply/remove/amount-change funnel already calls
+	// this hook unconditionally (session, boss-AI and pet-cast applies;
+	// both remove funnels; the amount-change recompute), each recompute
+	// gating on its own aura types — the attack/cast field broadcast
+	// rides the same hook instead of widening every funnel.
+	s.recomputeCreatureAttackCastFieldsOnAuraChange(key, spellID)
 	spell, found, err := s.Data.Spell(spellID)
 	if err != nil || !found || !spellHasCreatureResistanceAura(spell) {
 		return
@@ -2116,15 +2184,16 @@ func attackTimeAuraModFactor(amount int32) float64 {
 // creatureAttackTimeFactor mirrors Unit::ApplyAttackTimePercentMod
 // (Unit.cpp:10847-10864) for the BASE_ATTACK arm over live creature auras —
 // the creature twin of the player-side getHastedMeleeSpeed aura legs
-// (melee_stats.go:271). Pets and creatures swing base-only in C++
-// (Guardian::UpdateAttackPowerAndDamage/UpdateDamagePhysical early-return
-// past BASE_ATTACK; Go has one swing timer per motion), so only the
-// BASE_ATTACK feeders are folded:
+// (melee_stats.go). creatureAttackTimeFactorArm(offhand=true) is the
+// OFF_ATTACK arm: every feeder below folds into both arms except
+// SPELL_AURA_MOD_ATTACKSPEED (9), whose handler scales BASE_ATTACK only
+// (SpellAuraEffects.cpp:3980), so the offhand arm excludes it:
 //   - SPELL_AURA_MOD_ATTACKSPEED (9, HandleModAttackSpeed,
-//     SpellAuraEffects.cpp:3973-3981): every live effect stacks
-//     multiplicatively, and also re-runs UpdateDamagePhysical — the speed
-//     leg is a no-op there (GetAttackTime is pristine), the 61682/61683
-//     damage leg is folded separately by petWeaponDamageSpeedDebuffPct.
+//     SpellAuraEffects.cpp:3973-3981): BASE_ATTACK only; every live effect
+//     stacks multiplicatively, and also re-runs UpdateDamagePhysical — the
+//     speed leg is a no-op there (GetAttackTime is pristine), the
+//     61682/61683 damage leg is folded separately by
+//     petWeaponDamageSpeedDebuffPct.
 //   - SPELL_AURA_MOD_MELEE_RANGED_HASTE (192, HandleModMeleeRangedSpeedPct,
 //     SpellAuraEffects.cpp:3938-3948): every live effect stacks.
 //   - SPELL_AURA_MOD_MELEE_HASTE (138, HandleModMeleeSpeedPct,
@@ -2137,10 +2206,31 @@ func attackTimeAuraModFactor(amount int32) float64 {
 //     shared exclusive group carries |amount| >= its own (ties lose,
 //     C++ :3957 — same rival scan as combatSlowLiveAmounts).
 //
-// Ranged-only arms (140/141/218) have no creature consumer. The fold reads
+// Ranged-only arms 140/218 fold in creatureRangedAttackTimeFactor; 141
+// is player-only. The fold reads
 // the live aura map, so apply/merge/remove need no recalc hook — the same
 // convention as the other creature folds. Callers must not hold auraMu.
 func (s *Server) creatureAttackTimeFactor(key creatureAuraKey) float64 {
+	return s.creatureAttackTimeFactorArm(key, false)
+}
+
+func (s *Server) creatureAttackTimeFactorArm(key creatureAuraKey, offhand bool) float64 {
+	arm := 0
+	if offhand {
+		arm = 1
+	}
+	return s.creatureAttackTimeFactorForArm(key, arm)
+}
+
+// creatureRangedAttackTimeFactor is the RANGED_ATTACK arm: feeders
+// 140/218 (HandleAuraModRangedHaste, SpellAuraEffects.cpp:4003-4011,
+// stacking), 192 and 193/252; 9/138 are melee-only and 141 is
+// player-only (HandleRangedAmmoHaste, :4013-4024).
+func (s *Server) creatureRangedAttackTimeFactor(key creatureAuraKey) float64 {
+	return s.creatureAttackTimeFactorForArm(key, 2)
+}
+
+func (s *Server) creatureAttackTimeFactorForArm(key creatureAuraKey, arm int) float64 {
 	if s == nil || key.GUID == 0 || s.Data == nil {
 		return 1.0
 	}
@@ -2164,9 +2254,27 @@ func (s *Server) creatureAttackTimeFactor(key creatureAuraKey) float64 {
 			}
 			amount := aura.Amounts[index]
 			switch effect.Aura {
-			case spellAuraModAttackSpeed, spellAuraModMeleeRangedHaste:
+			case spellAuraModAttackSpeed:
+				// HandleModAttackSpeed scales BASE_ATTACK only
+				// (SpellAuraEffects.cpp:3980); the offhand and
+				// ranged arms never see aura 9.
+				if arm == 0 {
+					stack = append(stack, amount)
+				}
+			case spellAuraModRangedHaste, spellAuraHasteRanged:
+				// HandleAuraModRangedHaste scales RANGED_ATTACK
+				// only (SpellAuraEffects.cpp:4003-4011).
+				if arm == 2 {
+					stack = append(stack, amount)
+				}
+			case spellAuraModMeleeRangedHaste:
 				stack = append(stack, amount)
 			case spellAuraModMeleeHaste:
+				// HandleModMeleeSpeedPct scales BASE+OFF only
+				// (SpellAuraEffects.cpp:3984-4001).
+				if arm == 2 {
+					continue
+				}
 				cands138 = append(cands138, statCandidate{
 					order:       order,
 					spellID:     aura.SpellID,

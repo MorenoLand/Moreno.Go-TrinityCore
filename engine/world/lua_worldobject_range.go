@@ -699,7 +699,10 @@ func luaRangeMethods(srv *Server, origin func() luaRangeOrigin) map[string]scrip
 	// hit-sphere points), no dynamic-tree check, no phase-mask check —
 	// the raw-position model the spell LOS arms use. A target object
 	// without position fields reads 0,0,0, the objectFloat convention.
-	// Zero Lua callers — engine-correctness, like the range family.
+	// No in-tree Lua callers since Sweeping Strikes moved to the
+	// SelectNearbyTarget bridge (spell_warrior.lua); the creature
+	// surface twin is IsWithinLOS (lua_creature_events.go), which
+	// npc_mellichar.lua:367 and others call — a distinct registration.
 	methods["IsWithinLoS"] = func(_ context.Context, args []any) ([]any, error) {
 		o := origin()
 		if o.srv == nil {

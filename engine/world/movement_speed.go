@@ -391,14 +391,6 @@ func (s *session) movementSpeeds() [9]float32 {
 	return speeds
 }
 
-func (s *session) castSpeedMultiplier() float32 {
-	amounts := make([]int32, 0)
-	for _, auraType := range []uint32{spellAuraCastingSpeedNotStack, spellAuraHasteSpells} {
-		amounts = append(amounts, s.auraTypeModifiers(auraType)...)
-	}
-	return ResolveCastSpeedMultiplier(amounts)
-}
-
 // attackPowerAuraMultiplier is the UNIT_MOD_ATTACK_POWER TOTAL_PCT
 // group value: AuraEffect::HandleAuraModAttackPowerPercent
 // (SpellAuraEffects.cpp:4088-4103) multiplies it on the apply leg via

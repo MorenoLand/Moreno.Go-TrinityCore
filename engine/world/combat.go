@@ -2013,6 +2013,9 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 						cSpeed = 2 * time.Second
 					}
 					cSwing := time.Duration(float64(cSpeed) * s.server.creatureAttackTimeFactor(creatureAuraKeyForMotion(motion)))
+					// Aura 9 scales BASE_ATTACK only (SpellAuraEffects.cpp:3980),
+					// so the offhand remaining reads its own arm's interval.
+					cOffSwing := time.Duration(float64(cSpeed) * s.server.creatureAttackTimeFactorArm(creatureAuraKeyForMotion(motion), true))
 					elapsed := now.Sub(motion.LastAttack)
 					if elapsed < cSwing {
 						rem := cSwing - elapsed
@@ -2027,13 +2030,13 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 						// no-op (0 remaining takes neither band).
 						offRem := time.Duration(-1)
 						if motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 && !motion.LastOffhandAttack.IsZero() {
-							if offElapsed := now.Sub(motion.LastOffhandAttack); offElapsed < cSwing {
-								offRem = cSwing - offElapsed
+							if offElapsed := now.Sub(motion.LastOffhandAttack); offElapsed < cOffSwing {
+								offRem = cOffSwing - offElapsed
 							}
 						}
 						if offRem >= 0 && offRem < rem {
 							offHasted := calcParryHastedRemaining(offRem, cSpeed)
-							motion.LastOffhandAttack = now.Add(-(cSwing - offHasted))
+							motion.LastOffhandAttack = now.Add(-(cOffSwing - offHasted))
 						} else {
 							hasted := calcParryHastedRemaining(rem, cSpeed)
 							motion.LastAttack = now.Add(-(cSwing - hasted))

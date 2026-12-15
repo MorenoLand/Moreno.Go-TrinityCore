@@ -1103,7 +1103,7 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		// Unit::setDeathState (Unit.cpp:8909-8911): any combo points
 		// pointed at the dying unit are lost — every holder's bank is
 		// cleared (ClearComboPointHolders).
-		s.server.clearComboPointHolders(target.GUID)
+		s.server.clearComboPointHoldersInScope(target.GUID, target.Map, target.InstanceID)
 		// Unit::setDeathState (Unit.cpp:8909-8911): a non-melee cast in
 		// flight is interrupted here, ahead of the JustDied hooks below
 		// — the session funnel's setDeathState leg, matching
@@ -1539,6 +1539,11 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 
 	if s.server != nil {
 		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
+			// Unit::setDeathState JUST_DIED (Unit.cpp:8927):
+			// ClearAllReactives for every unit — the owner arm;
+			// clearCreatureDeathState carries the no-owner arm.
+			// Idempotent with the hunter-pet corpse arm.
+			s.server.clearCreatureAllReactives(motion)
 			s.server.applyHunterPetCorpseArm(motion)
 		}
 	}
@@ -2101,7 +2106,7 @@ func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	// already-released summons is a no-op overlap).
 	s.sweepDepartingCreatureControlled(context.Background(), dead.Map, dead.InstanceID, dead.GUID)
 	s.clearCreatureVisualTarget(dead)
-	s.clearComboPointHolders(dead.GUID)
+	s.clearComboPointHoldersInScope(dead.GUID, dead.Map, dead.InstanceID)
 	// Creature::setDeathState(JUST_DIED) (Creature.cpp:2100):
 	// setActive(false) — a dead boss leaves m_activeNonPlayers and
 	// stops updating player-free.
@@ -2124,6 +2129,11 @@ func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	// JustDied hooks the callers fire next. Every clearCreatureDeathState
 	// caller skips onCreatureKilled, so this is the no-owner arm of the
 	// single fire (the owner arm fires in onCreatureKilled).
+	// Unit::setDeathState JUST_DIED (Unit.cpp:8927): ClearAllReactives
+	// for every unit — the no-owner arm; onCreatureKilled carries the
+	// owner arm, applyCreatureDeathState the scripted one. Idempotent
+	// with the hunter-pet corpse arm below.
+	s.clearCreatureAllReactives(dead)
 	s.triggerInstanceUnitDeath(context.Background(), dead)
 	// BattlefieldWG::OnUnitDeath rides the same setDeathState zone-script
 	// fire (BattlefieldWG.cpp:999-1005).

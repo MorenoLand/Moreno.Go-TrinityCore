@@ -8105,10 +8105,15 @@ func (s *session) sessionComboPoints(targetGUID uint64) uint8 {
 }
 
 // sendComboPointsUpdate mirrors the player arm of Unit::SendComboPoints
-// (Unit.cpp:10688-10697): SMSG_UPDATE_COMBO_POINTS (0x39D) carries the
-// packed combo-target GUID and the point count. The npcbot/pet
-// movingMe/owner arms are out of scope — the Go session is always the
-// player.
+// (Unit.cpp:10695-10702): SMSG_UPDATE_COMBO_POINTS (0x39D) carries the
+// packed combo-target GUID and the point count. The mover/owner
+// SMSG_PET_UPDATE_COMBO_POINTS arm (Unit.cpp:10703-10719) also runs
+// for a player in C++ (a charmed/possessed player notifies its
+// controller); Go has no player charm/possession model, so that leg
+// stays out until one exists. The m_cleanupDone early return
+// (Unit.cpp:10691-10692) likewise has no Go twin: finalCleanup is
+// destructor-only in C++, and Go's despawn/prune funnels are
+// RemoveFromWorld/grid-unload (finalCleanup=false) equivalents.
 func (s *session) sendComboPointsUpdate() {
 	if s == nil || s.player == nil {
 		return
@@ -8397,10 +8402,26 @@ func (s *session) clearSessionComboPoints() {
 // clearComboPointHolders mirrors Unit::ClearComboPointHolders
 // (Unit.cpp:10722-10726): every unit banking combo points on victimGUID
 // loses them — in C++ each holder's ClearComboPoints also drops the
-// holder from the victim's m_comboPointHolders list. Go keeps no reverse
-// index, so the sweep runs over the live sessions and the live creature
-// motions instead.
+// holder from the victim's m_comboPointHolders list, a pointer set on
+// the victim object itself, so only holders in the victim's own
+// map/instance can be in it. Go keeps no reverse index, so the sweep
+// runs over the live sessions and the live creature motions instead.
+// Creature GUIDs carry no instance component, so a creature victim's
+// sweep must be scoped (clearComboPointHoldersInScope) or a death in
+// one instance clears banks on the same GUID in another; this unscoped
+// form is only exact for player/pet victims, whose GUIDs are unique.
 func (s *Server) clearComboPointHolders(victimGUID uint64) {
+	s.clearComboPointHoldersScoped(victimGUID, 0, 0, false)
+}
+
+// clearComboPointHoldersInScope is clearComboPointHolders restricted to
+// the victim's map/instance: sessions filtered by player scope, the
+// creature sweep restricted to that scope's motion map.
+func (s *Server) clearComboPointHoldersInScope(victimGUID uint64, mapID, instanceID uint32) {
+	s.clearComboPointHoldersScoped(victimGUID, mapID, instanceID, true)
+}
+
+func (s *Server) clearComboPointHoldersScoped(victimGUID uint64, mapID, instanceID uint32, scoped bool) {
 	if s == nil || victimGUID == 0 {
 		return
 	}
@@ -8410,28 +8431,44 @@ func (s *Server) clearComboPointHolders(victimGUID uint64) {
 		if sess == nil || sess.player == nil || sess.comboTargetGUID != victimGUID {
 			continue
 		}
+		if scoped && (sess.player.Map != mapID || sess.player.InstanceID != instanceID) {
+			continue
+		}
 		holders = append(holders, sess)
 	}
 	s.sessionsMu.RUnlock()
 	for _, sess := range holders {
+		// Recheck at clear time: the snapshot released sessionsMu, and
+		// a holder that retargeted its bank since must keep the new one.
+		if sess.comboTargetGUID != victimGUID {
+			continue
+		}
 		sess.clearSessionComboPoints()
 	}
 	// Creature holders (grantCreatureComboPoints banks, boss_ai.go)
 	// are invisible to the session sweep: snapshot under motionMu,
-	// then clear outside it — clearCreatureComboPoints takes
-	// motionMu itself.
+	// then clear outside it — the clear takes motionMu itself and
+	// rechecks the bank target under it.
 	s.motionMu.Lock()
 	var creatureHolders []*creatureMotion
-	for _, motions := range s.instanceCreatureMotion {
-		for _, m := range motions {
+	if scoped {
+		for _, m := range s.instanceCreatureMotion[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}] {
 			if m != nil && m.comboTarget == victimGUID {
 				creatureHolders = append(creatureHolders, m)
+			}
+		}
+	} else {
+		for _, motions := range s.instanceCreatureMotion {
+			for _, m := range motions {
+				if m != nil && m.comboTarget == victimGUID {
+					creatureHolders = append(creatureHolders, m)
+				}
 			}
 		}
 	}
 	s.motionMu.Unlock()
 	for _, m := range creatureHolders {
-		s.clearCreatureComboPoints(m)
+		s.clearCreatureComboPointsForTarget(m, victimGUID)
 	}
 }
 
@@ -56310,7 +56347,7 @@ func (s *session) activateSpec(ctx context.Context, targetSpec uint8) {
 	// non-melee casts (the Executing guard inside the interrupt helpers skips
 	// the spec spell itself, matching the C++ SPELL_STATE_FINISHED state when
 	// the 162 effect runs), dismiss the pet without saving it to a slot,
-	// clear reactive timers (Player.cpp:26308, ClearAllReactives), unsummon
+	// clear reactive timers (Player.cpp:26311, ClearAllReactives), unsummon
 	// all totems, exit the vehicle, drop single-target auras this
 	// player cast on other units, and clear the client's action bars
 	// (SendActionButtons(2)). The old spec's glyph auras are removed after

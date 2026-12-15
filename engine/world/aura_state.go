@@ -29,48 +29,128 @@ func (s *session) startReactiveTimer(reactive int) {
 	s.reactiveUntil[reactive] = time.Now().Add(reactiveTimerStart)
 }
 
-// clearReactive mirrors Unit::ClearReactive (Unit.cpp:10729-10752): the
+// reactiveAuraStatePresent snapshots whether the reactive's aura-state
+// bit reads set before its timer drops: the manual debug bit or an
+// armed timer (the C++ field bit persists until
+// ClearReactive/UpdateReactives processes it, even past the deadline).
+// The snapshot must precede zeroing the timer — afterwards
+// modifyAuraState(flag, false) would see the bit absent (timer-derived
+// only) and skip the purge C++ ModifyAuraState (Unit.cpp:5916-5931)
+// runs however the bit was set.
+func (s *session) reactiveAuraStatePresent(reactive int, flag uint32) bool {
+	bit, ok := auraStateBit(flag)
+	if !ok {
+		return false
+	}
+	// No aura grants DEFENSE/HUNTER_PARRY (spellAuraState never
+	// returns them; C++ sets those bits only from the proc arms),
+	// so the manual bit and the armed timer are the only sources.
+	return s.debugAuraStateMask&bit != 0 || !s.reactiveUntil[reactive].IsZero()
+}
+
+// purgeReactiveAuraState is the ModifyAuraState(flag, false) leg of a
+// reactive clear/expiry, run after the timer is zeroed: the manual bit
+// drops however it was set and self-cast CasterAuraState auras purge
+// immediately (Unit.cpp:5916-5931). prevAuraStateMask refreshes to the
+// post-clear mask so the world-tick transition diff does not purge a
+// second time for the same drop.
+func (s *session) purgeReactiveAuraState(flag uint32, present bool) {
+	if !present {
+		return
+	}
+	if bit, ok := auraStateBit(flag); ok {
+		s.debugAuraStateMask &^= bit
+	}
+	s.purgeAuraStateAuras(flag)
+	// Only this flag's prev bit refreshes: a full-mask snapshot would
+	// swallow unrelated pending transitions updateAuraStateTransitions
+	// has not fired yet (C++ ModifyAuraState touches only its flag).
+	if bit, ok := auraStateBit(flag); ok {
+		s.prevAuraStateMask = (s.prevAuraStateMask &^ bit) | ((s.unitAuraStateMask() | s.debugAuraStateMask) & bit)
+	}
+	s.auraStatePrevKnown = true
+}
+
+// reactiveAuraStateFlag maps a reactive to the aura-state flag its
+// clear/expiry arm drops, 0 for none: DEFENSE has no class gate,
+// HUNTER_PARRY is hunter-only (Unit.cpp:10729-10751).
+func (s *session) reactiveAuraStateFlag(reactive int) uint32 {
+	switch reactive {
+	case reactiveDefense:
+		return auraStateDefense
+	case reactiveHunterParry:
+		if s.player.Class == 3 { // CLASS_HUNTER
+			return auraStateHunterParry
+		}
+	}
+	return 0
+}
+
+// clearReactive mirrors Unit::ClearReactive (Unit.cpp:10729-10751): the
 // reactive's timer drops; DEFENSE drops AURA_STATE_DEFENSE and
-// HUNTER_PARRY drops AURA_STATE_HUNTER_PARRY for hunters (both bits are
-// timer-derived in unitAuraStateMask, so zeroing the timer is the
-// clear); OVERPOWER clears the warrior's combo points with no
-// TYPEID_PLAYER gate — C++ only gates the UpdateReactives expiry arm
-// that way, not this one. REACTIVE_WOLVERINE_BITE is an explicit
+// HUNTER_PARRY drops AURA_STATE_HUNTER_PARRY for hunters — including a
+// manually set bit and its CasterAuraState purge, not just the
+// timer-derived bit; OVERPOWER clears the warrior's combo points with
+// no TYPEID_PLAYER gate — C++ only gates the UpdateReactives expiry
+// arm that way, not this one. REACTIVE_WOLVERINE_BITE is an explicit
 // no-op in C++ (the //TODO at :10750), so it has no arm here either.
 // No core caller exists yet (the only in-tree caller is npcbot, out of
-// scope); the sweep below is the live consumer of the same arms.
+// scope); the sweep below carries the UpdateReactives expiry arms,
+// whose OVERPOWER leg is warrior+TYPEID_PLAYER-gated where this one
+// is not — they coincide only because the session is a player.
 func (s *session) clearReactive(reactive int) {
 	if s == nil || s.player == nil || reactive < 0 || reactive >= len(s.reactiveUntil) {
 		return
 	}
+	flag := s.reactiveAuraStateFlag(reactive)
+	present := flag != 0 && s.reactiveAuraStatePresent(reactive, flag)
 	s.reactiveUntil[reactive] = time.Time{}
+	if flag != 0 {
+		s.purgeReactiveAuraState(flag, present)
+	}
 	if reactive == reactiveOverpower && s.player.Class == 1 { // CLASS_WARRIOR
 		s.clearSessionComboPoints()
 	}
 }
 
-// sweepReactiveTimers mirrors Unit::UpdateReactives (Unit.cpp:10769-10800):
+// sweepReactiveTimers mirrors Unit::UpdateReactives (Unit.cpp:10769-10809):
 // expired reactives drop. REACTIVE_OVERPOWER expiry clears the warrior's
 // combo points (ClearReactive(REACTIVE_OVERPOWER) -> ClearComboPoints,
 // Unit.cpp:10743-10745, including the RETAIN_COMBO_POINTS aura strip that
 // ClearComboPoints performs, Unit.cpp:10674-10680); the defense and
-// hunter-parry arms only drop their aura-state bits. REACTIVE_WOLVERINE_BITE
-// expiry clears a hunter pet's combo points (Unit.cpp:10794-10797) —
-// Go has no per-motion reactive timer to drive it, so that leg stays
-// unbridged (see clearHunterPetReactives); a player is never
-// IsHunterPet(), so the player sweep is exact without it. The npcbot
-// attacker arms ride the same timers; Go has no npcbot infrastructure
-// (standing no-infra).
+// hunter-parry arms drop their aura-state bits however set, with the
+// ModifyAuraState purge. REACTIVE_WOLVERINE_BITE expiry clears a hunter
+// pet's combo points (Unit.cpp:10796-10799) — the per-motion timer
+// (creatureMotion.wolverineUntil) is driven by the pet melee path
+// (pet_combat.go), and a player is never IsHunterPet(), so the player
+// sweep is exact without it. The npcbot attacker arms ride the same
+// timers; Go has no npcbot infrastructure (standing no-infra).
 func (s *session) sweepReactiveTimers() {
 	if s == nil || s.player == nil {
 		return
 	}
 	now := time.Now()
+	var expired []int
+	present := make(map[int]bool)
 	for i := range s.reactiveUntil {
 		if s.reactiveUntil[i].IsZero() || now.Before(s.reactiveUntil[i]) {
 			continue
 		}
+		expired = append(expired, i)
+		if flag := s.reactiveAuraStateFlag(i); flag != 0 {
+			present[i] = s.reactiveAuraStatePresent(i, flag)
+		}
+	}
+	// Zero every expired timer before any purge: purgeReactiveAuraState
+	// refreshes prevAuraStateMask through unitAuraStateMask, which
+	// re-enters this sweep — no expired timer may still be armed then.
+	for _, i := range expired {
 		s.reactiveUntil[i] = time.Time{}
+	}
+	for _, i := range expired {
+		if flag := s.reactiveAuraStateFlag(i); flag != 0 {
+			s.purgeReactiveAuraState(flag, present[i])
+		}
 		if i == reactiveOverpower && s.player.Class == 1 { // CLASS_WARRIOR
 			s.clearSessionComboPoints()
 		}
@@ -78,18 +158,28 @@ func (s *session) sweepReactiveTimers() {
 }
 
 // clearAllReactives mirrors Unit::ClearAllReactives (Unit.cpp:10754-10767):
-// every reactive timer drops; the overpower arm keeps its combo-point
-// clearing for warriors. Called on JUST_DIED (Unit.cpp:8927) and from
-// Player::CleanupsBeforeDelete (Player.cpp:26311). The hunter-pet
-// combo-point arm (IsHunterPet -> ClearComboPoints, :10766-10767) rides
-// clearHunterPetReactives at the pet-death hook (kill.go), not here —
-// this session method only ever runs for the player.
+// every reactive timer drops, the DEFENSE and (hunter) HUNTER_PARRY bits
+// drop however set with their ModifyAuraState purges, and the overpower
+// arm keeps its combo-point clearing for warriors. Called on JUST_DIED
+// (Unit.cpp:8927) and from Player::ActivateSpec (Player.cpp:26311).
+// No logout caller: Player::CleanupsBeforeDelete never clears them.
+// The hunter-pet combo-point arm (IsHunterPet -> ClearComboPoints,
+// :10765-10766) rides clearHunterPetReactives at the pet-death hook
+// (kill.go), not here — this session method only ever runs for the
+// player.
 func (s *session) clearAllReactives() {
 	if s == nil || s.player == nil {
 		return
 	}
+	defensePresent := s.reactiveAuraStatePresent(reactiveDefense, auraStateDefense)
+	hunterFlag := s.reactiveAuraStateFlag(reactiveHunterParry)
+	hunterPresent := hunterFlag != 0 && s.reactiveAuraStatePresent(reactiveHunterParry, hunterFlag)
 	for i := range s.reactiveUntil {
 		s.reactiveUntil[i] = time.Time{}
+	}
+	s.purgeReactiveAuraState(auraStateDefense, defensePresent)
+	if hunterFlag != 0 {
+		s.purgeReactiveAuraState(hunterFlag, hunterPresent)
 	}
 	if s.player.Class == 1 { // CLASS_WARRIOR
 		s.clearSessionComboPoints()
@@ -97,17 +187,72 @@ func (s *session) clearAllReactives() {
 }
 
 // clearHunterPetReactives is the hunter-pet arm shared by
-// Unit::ClearAllReactives (Unit.cpp:10766-10767, IsHunterPet ->
+// Unit::ClearAllReactives (Unit.cpp:10765-10766, IsHunterPet ->
 // ClearComboPoints) and the REACTIVE_WOLVERINE_BITE expiry arm of
-// Unit::UpdateReactives (Unit.cpp:10794-10797). Creature DEFENSE /
-// HUNTER_PARRY arms are vacuous — creatures carry no reactive timers
-// in Go — so only the combo-point clear is bridged, via the
-// clearCreatureComboPoints packet leg (boss_ai.go).
+// Unit::UpdateReactives (Unit.cpp:10796-10799). ClearAllReactives
+// zeroes every reactive timer (Unit.cpp:10756-10757), so the wolverine
+// deadline drops too — it must not survive pet death to clear a later
+// bank. The combo-point clear rides the clearCreatureComboPoints
+// packet leg (boss_ai.go).
 func (s *Server) clearHunterPetReactives(m *creatureMotion) {
 	if s == nil || m == nil || m.PetType != petTypeHunter {
 		return
 	}
+	s.motionMu.Lock()
+	m.wolverineUntil = time.Time{}
+	s.motionMu.Unlock()
 	s.clearCreatureComboPoints(m)
+}
+
+// clearCreatureAllReactives is the creature twin of
+// Unit::ClearAllReactives (Unit.cpp:10754-10767), behind the Lua
+// ClearAllReactives bridge and the creature JUST_DIED funnels
+// (Unit.cpp:8927): every reactive timer drops, the DEFENSE bit drops
+// however set with its ModifyAuraState purge, and a hunter pet's
+// combo points clear. Go gap, not C++ vacuity: creatures carry no
+// DEFENSE/HUNTER_PARRY reactive timers in Go yet (only the
+// wolverineUntil per-motion timer exists), so the creature DEFENSE
+// timer leg has nothing to zero until those timers land — the
+// manual bit leg below is live regardless. The HUNTER_PARRY arm has
+// no TYPEID gate in C++ (Unit.cpp:10761), only CLASS_HUNTER, which
+// no modelled creature class reaches (Creature.cpp:493-494 class
+// set; pets warrior/mage) — the UnitClass gate below keeps it exact
+// if one ever does. OVERPOWER is warrior+TYPEID_PLAYER in
+// ClearAllReactives, so it has no creature leg.
+func (s *Server) clearCreatureAllReactives(m *creatureMotion) {
+	if s == nil || m == nil {
+		return
+	}
+	bit, _ := auraStateBit(auraStateDefense)
+	hunterBit, _ := auraStateBit(auraStateHunterParry)
+	mask := s.creatureCasterAuraStateMask(m)
+	defensePresent := mask&bit != 0
+	hunterPresent := m.UnitClass == 3 && mask&hunterBit != 0 // CLASS_HUNTER
+	s.motionMu.Lock()
+	m.wolverineUntil = time.Time{}
+	m.DebugAuraStateMask &^= bit
+	if hunterPresent {
+		m.DebugAuraStateMask &^= hunterBit
+	}
+	s.motionMu.Unlock()
+	refreshPrev := func(flagBit uint32) {
+		// Only the purged flag's prev bit refreshes — a full-mask
+		// snapshot would swallow unrelated pending transitions.
+		current := s.creatureCasterAuraStateMask(m)
+		s.motionMu.Lock()
+		m.AuraStatePrevMask = (m.AuraStatePrevMask &^ flagBit) | ((current | m.DebugAuraStateMask) & flagBit)
+		m.AuraStatePrevKnown = true
+		s.motionMu.Unlock()
+	}
+	if defensePresent {
+		s.purgeCreatureAuraStateAuras(m, auraStateDefense)
+		refreshPrev(bit)
+	}
+	if hunterPresent {
+		s.purgeCreatureAuraStateAuras(m, auraStateHunterParry)
+		refreshPrev(hunterBit)
+	}
+	s.clearHunterPetReactives(m)
 }
 
 // procReactiveVictimArms mirrors the victim half of
@@ -142,10 +287,9 @@ func (s *session) procReactiveVictimArms(outcome protocol.MeleeHitOutcome) {
 // Unit::ProcSkillsAndReactives (Unit.cpp:10326-10351): a warrior whose
 // swing is dodged banks a combo point on the dodger and opens the 4000ms
 // Overpower window. The hunter-pet crit arm (REACTIVE_WOLVERINE_BITE +
-// pet combo points, Unit.cpp:10345-10351) has no Go pet-reactive timer
-// model to arm, so it stays unbridged; its expiry leg is
-// clearHunterPetReactives, driven by the pet-death hook until a
-// per-motion timer exists.
+// pet combo points, Unit.cpp:10345-10351) lives in the pet melee path
+// (pet_combat.go): a crit banks the point and arms the per-motion
+// wolverineUntil timer, whose expiry clears the bank.
 func (s *session) procReactiveAttackerArms(targetGUID uint64, outcome protocol.MeleeHitOutcome) {
 	if s == nil || s.player == nil || s.player.Class != 1 { // CLASS_WARRIOR
 		return
@@ -990,7 +1134,7 @@ func (s *session) modifyAuraState(ctx context.Context, flag uint32, apply bool) 
 		s.debugAuraStateMask &^= bit
 		s.purgeAuraStateAuras(flag)
 	}
-	s.prevAuraStateMask = s.unitAuraStateMask() | s.debugAuraStateMask
+	s.prevAuraStateMask = (s.prevAuraStateMask &^ bit) | ((s.unitAuraStateMask() | s.debugAuraStateMask) & bit)
 	s.auraStatePrevKnown = true
 }
 
@@ -1090,7 +1234,7 @@ func (s *Server) modifyCreatureAuraState(ctx context.Context, motion *creatureMo
 	}
 	mask := s.creatureCasterAuraStateMask(motion)
 	s.motionMu.Lock()
-	motion.AuraStatePrevMask = mask | motion.DebugAuraStateMask
+	motion.AuraStatePrevMask = (motion.AuraStatePrevMask &^ bit) | ((mask | motion.DebugAuraStateMask) & bit)
 	motion.AuraStatePrevKnown = true
 	s.motionMu.Unlock()
 }

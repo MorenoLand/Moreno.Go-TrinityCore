@@ -916,7 +916,7 @@ func (s *session) getPetAttributes(ctx context.Context, entry, level uint32, pet
 	return attributes
 }
 
-func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool) []byte {
+func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64) []byte {
 	values := make([]uint32, creatureValuesCount)
 	values[0] = uint32(petGUID)
 	values[1] = uint32(petGUID >> 32)
@@ -935,10 +935,17 @@ func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, model
 	values[unitFieldFaction] = faction
 	values[unitFieldFlags] = unitFlagPlayerControlled
 	values[unitFieldFlags2] = unitFlag2RegeneratePower
-	values[unitModCastSpeed] = math.Float32bits(1)
+	// The advertised fields carry the SCALED values in C++
+	// (ApplyAttackTimePercentMod / ApplyCastTimePercentMod write the
+	// fields, Unit.cpp:10847-10877) over the pet's pristine 2000ms base
+	// (registerPetMotion) — the same factors the pet swing interval
+	// folds (pet_combat.go), aura 9 on BASE_ATTACK only.
+	values[unitModCastSpeed] = math.Float32bits(float32(castFactor))
 	values[unitFieldHoverHeight] = math.Float32bits(1)
-	values[unitFieldAttackTime] = 2000
-	values[unitFieldAttackTimeOffhand] = 2000
+	values[unitFieldAttackTime] = uint32(2000 * attackFactor)
+	values[unitFieldAttackTimeOffhand] = uint32(2000 * offhandAttackFactor)
+	// Pet::Pet sets RANGED_ATTACK to BASE_ATTACK_TIME too (Pet.cpp:885).
+	values[unitFieldRangedAttackTime] = uint32(2000 * rangedAttackFactor)
 	// Guardian::UpdateAttackPowerAndDamage (StatSystem.cpp:1468-1476):
 	// UNIT_FIELD_ATTACK_POWER = (int32)base_attPower,
 	// UNIT_FIELD_ATTACK_POWER_MODS = (int32)attPowerMod,
@@ -1452,7 +1459,15 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 			}
 		}
 		s.server.motionMu.Unlock()
-		updateBlock = buildPetUpdate(petGUID, petID, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)))
+		attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor := 1.0, 1.0, 1.0, 1.0
+		if s.server != nil && s.player != nil {
+			petKey := creatureAuraKey{Map: s.player.Map, InstanceID: s.player.InstanceID, GUID: petGUID}
+			attackFactor = s.server.creatureAttackTimeFactor(petKey)
+			offhandAttackFactor = s.server.creatureAttackTimeFactorArm(petKey, true)
+			rangedAttackFactor = s.server.creatureRangedAttackTimeFactor(petKey)
+			castFactor = s.server.creatureCastingSpeedCastFactor(petKey) * s.server.creatureCombatSlowCastFactor(petKey)
+		}
+		updateBlock = buildPetUpdate(petGUID, petID, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor)
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(updateBlock)
@@ -1519,6 +1534,7 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 	var statAuraSpellID uint32
 	var apAuraSpellID uint32
 	var armorAuraSpellID uint32
+	var attackCastAuraSpellID uint32
 	var dmgAuraSpellID uint32
 	offlineMs := int64(0)
 	var petSaveTime int64
@@ -1639,6 +1655,9 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 		if spellHasCreatureArmorAura(spell) {
 			armorAuraSpellID = uint32(spellID)
 		}
+		if spellHasCreatureAttackCastAura(spell) {
+			attackCastAuraSpellID = uint32(spellID)
+		}
 		if spellHasPetWeaponDamageAura(spell) {
 			dmgAuraSpellID = uint32(spellID)
 		}
@@ -1687,6 +1706,14 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 	// went out aura-free.
 	if armorAuraSpellID != 0 {
 		s.server.recomputeCreatureArmorOnAuraChange(petKey, armorAuraSpellID)
+	}
+	// ApplyAttackTimePercentMod / ApplyCastTimePercentMod on the same
+	// load (Unit.cpp:10847-10877): a restored attack/cast-speed aura
+	// rewrites the scaled attack-time and cast-speed fields — the summon
+	// broadcast above went out aura-free. Rides the armor hook, which
+	// fans out to the attack/cast recompute.
+	if attackCastAuraSpellID != 0 && attackCastAuraSpellID != armorAuraSpellID {
+		s.server.recomputeCreatureArmorOnAuraChange(petKey, attackCastAuraSpellID)
 	}
 	// Guardian::UpdateDamagePhysical on the same load (Unit.cpp:9335,
 	// StatSystem.cpp:1479-1554): a restored 13/79 NORMAL-misc aura rewrites

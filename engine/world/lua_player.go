@@ -4560,6 +4560,31 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{nil}, nil
 	}
+	// SelectNearbyTarget([exclude[, dist]]) is Unit::SelectNearbyTarget
+	// (Unit.cpp:10811-10840, Unit.h:826: exclude defaults to nullptr,
+	// dist to NOMINAL_MELEE_RANGE 5.0f, ObjectDefines.h:42) over the
+	// session twin (procs.go selectNearbyTarget): a uniform random
+	// alive unfriendly unit in range (neutrals count), minus the
+	// current victim and the exclude, minus non-LoS targets, totems,
+	// spirit services and critters, with no attackable filter; nil
+	// when nothing qualifies. Backs the Sweeping Strikes
+	// (spell_warrior.cpp:981) and Blade Flurry (spell_rogue.cpp:79)
+	// CheckProc ports, whose actor is the aura holder on this surface.
+	methods["SelectNearbyTarget"] = func(ctx context.Context, args []any) ([]any, error) {
+		var excludeGUID uint64
+		if len(args) > 0 && args[0] != nil {
+			excludeGUID = luaObjectGUID(args[0])
+		}
+		dist, err := luaOptionalFloat32Arg(args, 1, 5)
+		if err != nil {
+			return nil, err
+		}
+		guid, ok := s.selectNearbyTarget(ctx, excludeGUID, dist)
+		if !ok || s.server == nil {
+			return []any{nil}, nil
+		}
+		return []any{s.server.luaUnitObjectForGUID(state.Map, state.InstanceID, guid)}, nil
+	}
 	// GetOwner is Unit::GetOwner (UnitMethods.h:596): the
 	// UNIT_FIELD_SUMMONEDBY read, here the session-only
 	// SummonedByGUID (the SetOwnerGUID write target); the owning

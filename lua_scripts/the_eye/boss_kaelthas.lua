@@ -49,9 +49,9 @@
 -- spell interrupt) has no bearer, so a lone-leg port would fabricate
 -- phase behavior. The advisors' DamageTaken fake-death latch stays out
 -- on its real blockers, not missing display/stand/flag/health bridges
--- (SetStandState/SetHealth/SetFlag are all bridged): no
--- ModifyAuraState / ClearComboPointHolders / RemoveAllAurasOnDeath
--- bridges (zero Lua-method hits), the resurrection machine
+-- (SetStandState/SetHealth/SetFlag are all bridged, as are
+-- ModifyAuraState, ClearComboPointHolders and ClearAllReactives): no
+-- RemoveAllAurasOnDeath bridge, the resurrection machine
 -- (SPELL_RESSURECTION SpellHit -> EVENT_DELAYED_RESSURECTION) is
 -- PORTED below (advisorSpellHit, dormant until Kael's phase
 -- machine casts 36450), and the JustDied(killer) ->

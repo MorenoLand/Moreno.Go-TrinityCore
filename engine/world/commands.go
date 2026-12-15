@@ -64,6 +64,24 @@ func (s *session) sendPlayerUpdate() {
 	// trio: base, mods and multiplier rewrite on every AP change.
 	apBase, apMods := s.attackPowerFieldSplit(false)
 	rapBase, rapMods := s.attackPowerFieldSplit(true)
+	// UNIT_FIELD_BASEATTACKTIME/OFFHAND/RANGED carry the SCALED attack
+	// time (ApplyAttackTimePercentMod writes the field, Unit.cpp:
+	// 10847-10864), mirroring the create block (player_state.go
+	// buildValues): pristine rows folded through the same hasted
+	// interval computation, 0 defaulting to 2000 first.
+	attackTime, offhandAttackTime, rangedAttackTime := s.player.AttackTime, s.player.OffhandAttackTime, s.player.RangedAttackTime
+	if attackTime == 0 {
+		attackTime = 2000
+	}
+	if offhandAttackTime == 0 {
+		offhandAttackTime = 2000
+	}
+	if rangedAttackTime == 0 {
+		rangedAttackTime = 2000
+	}
+	attackTime = uint32(s.getHastedMeleeSpeed(time.Duration(attackTime)*time.Millisecond, false) / time.Millisecond)
+	offhandAttackTime = uint32(s.getHastedMeleeSpeed(time.Duration(offhandAttackTime)*time.Millisecond, true) / time.Millisecond)
+	rangedAttackTime = uint32(s.getHastedRangedSpeed(time.Duration(rangedAttackTime)*time.Millisecond) / time.Millisecond)
 	channelGUID, channelSpell := uint64(0), uint32(0)
 	s.castMu.Lock()
 	if s.activeChannel != nil {
@@ -112,9 +130,10 @@ func (s *session) sendPlayerUpdate() {
 		unitFieldNextLevelXP:              playerNextLevelXP(s.player.Level),
 		unitFieldCoinage:                  s.player.Money,
 		unitFieldMountDisplayID:           s.player.MountDisplayID,
-		unitFieldAttackTime:               s.player.AttackTime,
-		unitFieldAttackTimeOffhand:        s.player.OffhandAttackTime,
-		unitFieldRangedAttackTime:         s.player.RangedAttackTime,
+		unitFieldAttackTime:               attackTime,
+		unitFieldAttackTimeOffhand:        offhandAttackTime,
+		unitFieldRangedAttackTime:         rangedAttackTime,
+		unitModCastSpeed:                  math.Float32bits(float32(s.unitModCastSpeedFactor())),
 		unitFieldMinDamage:                math.Float32bits(minDmg),
 		unitFieldMaxDamage:                math.Float32bits(maxDmg),
 		unitFieldMinOffhandDamage:         math.Float32bits(minOffDmg),

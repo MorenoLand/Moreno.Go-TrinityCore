@@ -273,7 +273,13 @@ func (s *session) castingSpeedNotStackLiveAmounts() []int32 {
 // Unit::ApplyCastTimePercentMod (Unit.cpp:10867-10876).
 func (s *session) unitModCastSpeedFactor() float64 {
 	factor := s.castingSpeedCastFactor() * s.combatSlowCastFactor()
-	if hastePct := s.getSpellHastePct(); hastePct > 0 {
+	// ApplyRatingMod (Player.cpp:5617-5619) feeds the signed rating
+	// pct to ApplyCastTimePercentMod: a negative pct slows casts.
+	// getSpellHastePct cannot return negative today (the rating
+	// fold clamps at 0, aura_rating.go) — the unclamped
+	// m_baseRatingValue leg is a carry; the divisor form is exact
+	// for either sign.
+	if hastePct := s.getSpellHastePct(); hastePct != 0 && hastePct > -100 {
 		factor /= 1.0 + hastePct/100.0
 	}
 	return factor

@@ -306,9 +306,9 @@ func rescaleSwingTimerOnHasteChange(last *time.Time, oldInterval, newInterval ti
 // interval when the base is unchanged and the interval moved, then
 // records the current pair. A base change (weapon swap) skips the
 // rescale — C++ does not run ApplyAttackTimePercentMod there — and only
-// re-seats the stored pair. All timers sharing one interval (a
-// creature's main + offhand arms, same attackTime) rescale together
-// against the single stored interval.
+// re-seats the stored pair. Timers sharing one interval rescale
+// together against the single stored interval; arms whose intervals
+// diverge (aura 9 scales BASE_ATTACK only) carry separate states.
 func (st *swingTimerState) rescaleSwingTimers(lasts []*time.Time, base, interval time.Duration, now time.Time) {
 	if st.interval != 0 && st.base == base && st.interval != interval {
 		for _, last := range lasts {

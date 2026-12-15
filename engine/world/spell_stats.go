@@ -177,12 +177,16 @@ func (s *session) calculateSpellCastTime(spell wotlk.Spell) uint32 {
 	switch {
 	case s.player != nil && spell.Attributes&(spellAttr0Ability|spellAttr0Tradespell) == 0 && spell.AttributesEx3&spellAttr3NoDoneBonus == 0 && spell.SpellFamilyName != 0:
 		// Unit::CanInstantCast (Object.cpp:2468), set by
-		// AuraEffect::HandleModCastingSpeed (SpellAuraEffects.cpp:3904-3919):
-		// an SPELL_AURA_MOD_CASTING_SPEED_NOT_STACK (65) effect with amount
+		// AuraEffect::HandleModCastingSpeed (SpellAuraEffects.cpp:3904-3919,
+		// the shared 65/216 handler): a SPELL_AURA_MOD_CASTING_SPEED_NOT_STACK
+		// (65) or SPELL_AURA_HASTE_SPELLS (216) effect with amount
 		// >= 1000 flags the unit for instant casts, ahead of the haste
-		// multiplier. C++ re-evaluates on aura remove (the flag clears
-		// unless another >=1000 effect remains); Go reads the live aura set
-		// on every cast, so no cached flag can go stale.
+		// multiplier. Deliberate deviation: C++ re-evaluates on aura
+		// remove scanning ONLY 65 effects (SpellAuraEffects.cpp:
+		// 3910-3920), so removing a >=1000 effect while a >=1000 216
+		// remains clears the flag there; Go reads the live aura set
+		// (both types) on every cast, so no cached flag can go stale
+		// and that removal quirk is not reproduced.
 		if s.hasInstantCastAura() {
 			// No early return: SpellInfo::CalcCastTime
 			// (SpellInfo.cpp:3102) adds the REQ_AMMO +500 AFTER
@@ -204,7 +208,7 @@ func (s *session) calculateSpellCastTime(spell wotlk.Spell) uint32 {
 			if castFactor := s.castingSpeedCastFactor(); castFactor != 1 {
 				castTime = int32(float64(castTime) * castFactor)
 			}
-			if hastePct := s.getSpellHastePct(); hastePct > 0 {
+			if hastePct := s.getSpellHastePct(); hastePct != 0 && hastePct > -100 {
 				castTime = int32(float64(castTime) / (1.0 + hastePct/100.0))
 			}
 		}
@@ -223,14 +227,17 @@ func (s *session) calculateSpellCastTime(spell wotlk.Spell) uint32 {
 }
 
 // hasInstantCastAura mirrors Unit::CanInstantCast (Unit.h:1674): true when
-// the player carries an SPELL_AURA_MOD_CASTING_SPEED_NOT_STACK (65) effect
-// with amount >= 1000 (AuraEffect::HandleModCastingSpeed,
-// SpellAuraEffects.cpp:3904-3919). Amounts below 1000 take the normal
-// cast-speed percent path and do not trigger the flag.
+// the player carries a SPELL_AURA_MOD_CASTING_SPEED_NOT_STACK (65) or
+// SPELL_AURA_HASTE_SPELLS (216) effect with amount >= 1000 — both types
+// share AuraEffect::HandleModCastingSpeed (SpellAuraEffects.cpp:3893-3936),
+// whose >=1000 arm sets the instant-cast flag. Amounts below 1000 take the
+// normal cast-speed percent path and do not trigger the flag.
 func (s *session) hasInstantCastAura() bool {
-	for _, amount := range s.auraTypeModifiers(spellAuraCastingSpeedNotStack) {
-		if amount >= 1000 {
-			return true
+	for _, auraType := range []uint32{spellAuraCastingSpeedNotStack, spellAuraHasteSpells} {
+		for _, amount := range s.auraTypeModifiers(auraType) {
+			if amount >= 1000 {
+				return true
+			}
 		}
 	}
 	return false

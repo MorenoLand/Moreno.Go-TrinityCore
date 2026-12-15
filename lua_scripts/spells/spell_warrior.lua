@@ -432,15 +432,14 @@ local SPELL_WARRIOR_EXECUTE = 20647 -- spell_warrior.cpp:46
 -- (spell_warrior.cpp:979-1004): DoCheckProc + OnEffectProc EFFECT_0 DUMMY.
 -- CheckProc picks a nearby target via SelectNearbyTarget(procTarget) and
 -- vetoes when none; HandleProc calls PreventDefaultAction, which rides
--- the true return. SelectNearbyTarget (Unit.cpp:10811, dist
--- NOMINAL_MELEE_RANGE 5.0f, ObjectDefines.h:42): unfriendly units in
--- range, minus the victim and the exclude (proc target), minus non-LoS /
--- totems / spirit services / critters, random pick. The Go twin is
--- GetUnfriendlyUnitsInRange(5) (unfriendly, self excluded; its alive
--- filter only runs when dead != 0, so IsAlive is applied in Lua) with
--- the victim, proc-target, LoS and totem/critter (GetCreatureType 11/8)
--- filters applied in Lua; spirit-service exclusion has no bridge
--- (negligible). If the proc spell is Bladestorm periodic whirlwind
+-- the true return. SelectNearbyTarget (Unit.cpp:10811-10840, dist
+-- NOMINAL_MELEE_RANGE 5.0f, ObjectDefines.h:42): alive unfriendly units
+-- in range (neutrals count), minus the victim and the exclude (proc
+-- target), minus non-LoS / totems / spirit services / critters, uniform
+-- random pick, no attackable filter. The player/creature-surface
+-- bridges wrap the Go twin in procs.go, so the pick — spirit-
+-- service exclusion included — is engine-side, not reimplemented here.
+-- If the proc spell is Bladestorm periodic whirlwind
 -- (50622) or Execute (20647) while the second target is not under 20%
 -- HP, the holder casts extra attack 2 (26654) on it, triggered; else
 -- extra attack 1 (12723), triggered, BP0 = proc damage. The <20% gate
@@ -451,6 +450,9 @@ local SPELL_WARRIOR_EXECUTE = 20647 -- spell_warrior.cpp:46
 -- no-damage procs.
 -- DORMANT until Spell.dbc ships the 35429 proc entry.
 local function sweepingStrikesProc(event, aura, target, actor, procTarget, damage, procEvent, effectIndex)
+    -- SelectNearbyTarget is bridged on both surfaces
+    -- (lua_player.go, lua_creature_events.go), so a creature
+    -- holder procs like C++.
     if target == nil or procTarget == nil then
         return true
     end
@@ -460,26 +462,10 @@ local function sweepingStrikesProc(event, aura, target, actor, procTarget, damag
     if damage == nil or damage <= 0 then
         return true
     end
-    local victimGuid = 0
-    local victim = target:GetVictim()
-    if victim ~= nil then
-        victimGuid = victim:GetGUID()
-    end
-    local procGuid = procTarget:GetGUID()
-    local picks = {}
-    for _, cand in ipairs(target:GetUnfriendlyUnitsInRange(5)) do
-        local guid = cand:GetGUID()
-        if guid ~= procGuid and guid ~= victimGuid
-            and cand:IsAlive()
-            and cand:GetCreatureType() ~= 11 and cand:GetCreatureType() ~= 8
-            and target:IsWithinLoS(cand) then
-            picks[#picks + 1] = cand
-        end
-    end
-    if #picks == 0 then
+    local second = target:SelectNearbyTarget(procTarget)
+    if second == nil then
         return true
     end
-    local second = picks[math.random(#picks)]
     local procSpell = 0
     if procEvent ~= nil then
         procSpell = procEvent:GetSpellId()

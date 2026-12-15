@@ -86,35 +86,54 @@ func (s *Server) getEnchantProcData(enchantID uint32) (enchantProcData, bool) {
 // shared in-range family (lua_worldobject_range.go: IsWithinDistInMap
 // 3D + both reaches, same map and phase overlap). Only callers in C++
 // are Blade Flurry (spell_rogue.cpp:79) and Sweeping Strikes
-// (spell_warrior.cpp:981); Sweeping Strikes already ports in Lua via
-// GetUnfriendlyUnitsInRange with the same filters.
+// (spell_warrior.cpp:981); both port in Lua through the
+// SelectNearbyTarget bridges (lua_player.go player surface,
+// lua_creature_events.go creature surface) over this twin.
 func (s *session) selectNearbyTarget(ctx context.Context, excludeGUID uint64, dist float32) (uint64, bool) {
 	if s == nil || s.player == nil || s.server == nil || dist < 0 {
 		return 0, false
 	}
-	origin := s.luaRangeOriginForPlayer()
+	return s.server.selectNearbyTargetFromOrigin(ctx, s.luaRangeOriginForPlayer(), s.attackTarget, excludeGUID, dist)
+}
+
+// selectNearbyTargetCreature is the creature twin: GetVictim() reads
+// the motion's current target (the threat victim model).
+func (s *Server) selectNearbyTargetCreature(ctx context.Context, motion *creatureMotion, excludeGUID uint64, dist float32) (uint64, bool) {
+	if s == nil || motion == nil || dist < 0 {
+		return 0, false
+	}
+	s.motionMu.Lock()
+	victimGUID := motion.TargetGUID
+	s.motionMu.Unlock()
+	return s.selectNearbyTargetFromOrigin(ctx, s.luaRangeOriginForMotion(motion), victimGUID, excludeGUID, dist)
+}
+
+func (s *Server) selectNearbyTargetFromOrigin(ctx context.Context, origin luaRangeOrigin, victimGUID, excludeGUID uint64, dist float32) (uint64, bool) {
 	if origin.srv == nil {
 		return 0, false
 	}
-	cands := s.server.luaRangeCollect(ctx, origin, []luaRangeKind{luaRangeKindPlayer, luaRangeKindCreature}, dist)
+	cands := s.luaRangeCollect(ctx, origin, []luaRangeKind{luaRangeKindPlayer, luaRangeKindCreature}, dist)
 	pool := make([]uint64, 0, len(cands))
 	for _, cand := range cands {
-		if _, ok := origin.passes(s.server, cand, float64(dist), 0, 0, 1, 0); !ok {
+		if _, ok := origin.passes(s, cand, float64(dist), 0, 0, 1, 0); !ok {
 			continue
 		}
 		// AnyUnfriendlyUnitInObjectRangeCheck is !IsFriendlyTo, so
 		// neutrals count: the hostile=1 gate reads IsHostileTo and
 		// drops them. The shared friendly twin decides instead.
-		if origin.unit == nil || s.server.luaRangeFriendlyTo(*origin.unit, cand) {
+		if origin.unit == nil || s.luaRangeFriendlyTo(*origin.unit, cand) {
 			continue
 		}
-		if cand.guid == s.attackTarget || cand.guid == excludeGUID {
+		if cand.guid == victimGUID || cand.guid == excludeGUID {
 			continue
 		}
-		if !s.server.hasLineOfSight(origin.mapID, origin.x, origin.y, origin.z, cand.x, cand.y, cand.z) {
+		if !s.hasLineOfSight(origin.mapID, origin.x, origin.y, origin.z, cand.x, cand.y, cand.z) {
 			continue
 		}
-		if s.server.isTotemGUID(cand.guid) {
+		// Unit::IsTotem (Unit.h:841): the totem-GUID registries plus
+		// the motion flag — a creature-summoned totem motion that
+		// never entered either registry still reads IsTotem in C++.
+		if s.isTotemGUID(cand.guid) || (cand.motion != nil && cand.motion.IsTotem) {
 			continue
 		}
 		if cand.motion != nil {
@@ -1527,14 +1546,18 @@ const spellVampiricAura = 20810
 // TriggerSpell == 0. MOD_SPELL_CRIT_CHANCE (SpellMgr.cpp:1718) enters
 // the same way, for the Focus Magic arm (spell_mage.cpp:743-747); its
 // CheckEffectProc gate (SpellAuraEffects.cpp:1023-1026, skip spells that
-// can't crit) already lives in checkEffectProcGates. The remaining
-// isTriggerAura types (reflect, stealth-break, ADD_PCT_MODIFIER) have no
-// Go HandleProc arm yet.
+// can't crit) already lives in checkEffectProcGates. MOD_MELEE_HASTE
+// (SpellMgr.cpp:1709) enters the same way, for Blade Flurry
+// (spell_rogue.cpp:94-98, OnEffectProc EFFECT_0 MOD_MELEE_HASTE): its
+// C++ HandleProc arm is the default no-op (SpellAuraEffects.cpp:
+// 1010-1043), so only the script hook fires. The remaining
+// isTriggerAura types (reflect, stealth-break) have no Go HandleProc
+// arm yet.
 func isProcTriggerAuraType(auraType uint32) bool {
 	switch auraType {
 	case spellAuraDummy, spellAuraProcTriggerSpell, spellAuraProcTriggerDamage, spellAuraProcTriggerSpellWithValue,
 		spellAuraRaidProcFromCharge, spellAuraRaidProcFromChargeWithValue, spellAuraAddFlatModifier, spellAuraAddPctModifier, spellAuraOverrideClassScripts,
-		spellAuraModSpellCritChance:
+		spellAuraModSpellCritChance, spellAuraModMeleeHaste:
 		return true
 	}
 	return false

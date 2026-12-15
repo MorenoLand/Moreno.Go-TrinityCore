@@ -88,18 +88,24 @@
 --   per-level scaling. The tick-294/298 stay-out ("no absorb hook")
 --   is superseded by the ev9 bridge and the 31130 unlimited-pool
 --   leg. DORMANT until Spell.dbc ships the 31130 row.
+-- PORTED (strip 240, RegisterAuraEvent mode 6 = OnProc):
+--   spell_rog_blade_flurry (spell_rogue.cpp:62-107): auras
+--   13877/33735/51211/65956 (census rows 741-744; census hook
+--   label DoEffectCalcAmount is WRONG, real hooks are DoCheckProc
+--   + OnEffectProc EFFECT_0 MOD_MELEE_HASTE). Both former
+--   blockers are closed: MOD_MELEE_HASTE is in
+--   isProcTriggerAuraType (procs.go; SpellMgr.cpp:1709 lists it
+--   in isTriggerAura, and its C++ HandleProc arm is the default
+--   no-op), and SelectNearbyTarget is bridged on the player
+--   and creature surfaces over the procs.go twin. The handler
+--   at the file tail picks the nearby target, vetoes when none,
+--   and casts 22482 on it with BP0 = proc damage, triggered.
+--   The 65956 lua_hit in boss_faction_champions.lua:240 casts
+--   65956 as npc_toc_rogue Blade Flurry, not the aura script;
+--   the registration below is the aura leg. DORMANT until
+--   Spell.dbc ships the proc entries.
 -- STAY-OUT (tick 294, re-verified tick 298 against current
---   runtime): blade_flurry (13877/33735/51211/65956, census rows
---   741-744; census hook label DoEffectCalcAmount is WRONG, real
---   hooks are DoCheckProc + OnEffectProc): EFFECT_0
---   MOD_MELEE_HASTE is not in isProcTriggerAuraType (procs.go),
---   and CheckProc needs SelectNearbyTarget, which has no bridge
---   anywhere in the engine — casting 22482 on the engine's
---   procTarget (the victim) would double-hit the victim instead
---   of the nearby target C++ picks. Engine work. The 65956
---   lua_hit is a false positive (boss_faction_champions.lua:240
---   casts 65956 as npc_toc_rogue Blade Flurry, not the aura
---   script).
+--   runtime):
 --   cheat_death (31228, row 745): PORTED below (ev9 + the new
 --   AddSpellCooldown bridges, this tick); the tick-294/298 stay-out
 --   (no absorb hook, unbridged cooldown writes) is superseded by
@@ -625,3 +631,52 @@ RegisterSpellEvent(SPELL_ROGUE_DEADLY_POISON_R6, 3, deadlyPoisonAfterHit)
 RegisterSpellEvent(SPELL_ROGUE_DEADLY_POISON_R7, 3, deadlyPoisonAfterHit)
 RegisterSpellEvent(SPELL_ROGUE_DEADLY_POISON_R8, 3, deadlyPoisonAfterHit)
 RegisterSpellEvent(SPELL_ROGUE_DEADLY_POISON_R9, 3, deadlyPoisonAfterHit)
+
+local SPELL_ROGUE_BLADE_FLURRY_R1 = 13877 -- spell_rogue.cpp:62
+local SPELL_ROGUE_BLADE_FLURRY_R2 = 33735
+local SPELL_ROGUE_BLADE_FLURRY_R3 = 51211
+local SPELL_ROGUE_BLADE_FLURRY_R4 = 65956
+local SPELL_ROGUE_BLADE_FLURRY_EXTRA_ATTACK = 22482 -- spell_rogue.cpp:38
+
+-- C++ spell_rog_blade_flurry_AuraScript::CheckProc + HandleProc
+-- (spell_rogue.cpp:77-92): DoCheckProc + OnEffectProc EFFECT_0
+-- SPELL_AURA_MOD_MELEE_HASTE. CheckProc picks a nearby target via
+-- SelectNearbyTarget(procTarget) (Unit.cpp:10811-10840: alive
+-- unfriendly units in NOMINAL_MELEE_RANGE, neutrals count, minus
+-- the victim and the exclude, minus non-LoS / totems / spirit
+-- services / critters, uniform random, no attackable filter) and
+-- vetoes when none; HandleProc calls PreventDefaultAction, which
+-- rides the true return, then casts Blade Flurry Extra Attack
+-- (22482) on the pick, triggered, BP0 = proc damage. The
+-- player-surface SelectNearbyTarget bridge (lua_player.go) wraps
+-- the Go twin in procs.go. Zero-damage guard is deliberate, the
+-- sweepingStrikesProc precedent: the Lua surface cannot see
+-- whether DamageInfo exists (damage arrives as a bare uint32), so
+-- a 0-damage fully-absorbed hit's BP0-0 cast is skipped rather
+-- than misfiring on no-damage procs. DORMANT until Spell.dbc
+-- ships the proc entries.
+local function bladeFlurryProc(event, aura, target, actor, procTarget, damage, procEvent, effectIndex)
+    -- SelectNearbyTarget is bridged on both surfaces
+    -- (lua_player.go, lua_creature_events.go), so a creature
+    -- holder (65956 on npc_toc_rogue) procs like C++.
+    if target == nil or procTarget == nil then
+        return true
+    end
+    if effectIndex ~= nil and effectIndex ~= 0 then
+        return
+    end
+    if damage == nil or damage <= 0 then
+        return true
+    end
+    local second = target:SelectNearbyTarget(procTarget)
+    if second == nil then
+        return true
+    end
+    target:CastCustomSpell(second, SPELL_ROGUE_BLADE_FLURRY_EXTRA_ATTACK, true, damage)
+    return true
+end
+
+RegisterAuraEvent(SPELL_ROGUE_BLADE_FLURRY_R1, 6, bladeFlurryProc)
+RegisterAuraEvent(SPELL_ROGUE_BLADE_FLURRY_R2, 6, bladeFlurryProc)
+RegisterAuraEvent(SPELL_ROGUE_BLADE_FLURRY_R3, 6, bladeFlurryProc)
+RegisterAuraEvent(SPELL_ROGUE_BLADE_FLURRY_R4, 6, bladeFlurryProc)

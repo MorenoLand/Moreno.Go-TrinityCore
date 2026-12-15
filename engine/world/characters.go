@@ -4915,9 +4915,10 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 			s.repairStaleLogoutInstanceID()
 		}
 	}
-	// Player::CleanupsBeforeDelete (Player.cpp:26311): reactive timers drop
-	// (ClearAllReactives).
-	s.clearAllReactives()
+	// No ClearAllReactives on logout: Player::CleanupsBeforeDelete
+	// (Player.cpp:469-480) never clears reactives (Player.cpp:26311
+	// is ActivateSpec's clear) — with the purge leg live, a logout
+	// clear would strip self-cast CasterAuraState auras C++ leaves.
 	s.broadcastGuildMemberLogout()
 	s.triggerLogout(ctx, !sendLogoutComplete)
 	s.releaseActiveLoot()

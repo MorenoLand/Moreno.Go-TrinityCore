@@ -601,9 +601,11 @@ type creatureMotion struct {
 	// swingState remembers the last swing interval so a haste change
 	// mid-swing rescales the remaining time
 	// (Unit::ApplyAttackTimePercentMod, Unit.cpp:10847-10864;
-	// swingTimerState in melee_stats.go). Main and offhand share one
-	// attackTime, so one state covers both timers.
-	swingState swingTimerState
+	// swingTimerState in melee_stats.go). Main and offhand carry
+	// separate states: aura 9 scales BASE_ATTACK only
+	// (SpellAuraEffects.cpp:3980), so the arms' intervals diverge.
+	swingState        swingTimerState
+	offhandSwingState swingTimerState
 	// Boundary carries the instance LoadBossBoundaries polygons for this
 	// boss (area_boundary.go; BossAI ctor SetBoundary,
 	// ScriptedCreature.cpp:486-488). Empty for every other creature, so
@@ -3200,13 +3202,19 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 	// until the aura strip / RemoveFromWorld legs release it.
 	if state != creatureDeathAlive && state != creatureDeathJustRespawned {
 		// ClearComboPointHolders (Unit.cpp:8910).
-		s.clearComboPointHolders(guid)
+		s.clearComboPointHoldersInScope(guid, mapID, instanceID)
 		s.sweepDepartingCreatureControlled(ctx, mapID, instanceID, guid)
 		// RemoveAllAurasOnDeath (Unit.cpp:8921), after ExitVehicle
 		// and RemoveAllControlled.
 		s.clearCreatureAurasOnDeath(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid})
 	}
 	if state == creatureDeathJustDied {
+		// Unit::setDeathState JUST_DIED (Unit.cpp:8927):
+		// ClearAllReactives for every unit, after the
+		// RemoveAllAurasOnDeath arm above — DEFENSE bit drop +
+		// purge, hunter-pet combo clear (idempotent with the
+		// corpse arm below).
+		s.clearCreatureAllReactives(motion)
 		// ZoneScript/InstanceScript OnUnitDeath (Unit.cpp:8955-8956)
 		// and the hunter-pet CORPSE arm (Pet.cpp:566-588).
 		s.triggerInstanceUnitDeath(ctx, motion)
@@ -11513,6 +11521,9 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 						cSpeed = 2 * time.Second
 					}
 					cSwing := time.Duration(float64(cSpeed) * s.creatureAttackTimeFactor(creatureAuraKeyForMotion(vm)))
+					// Aura 9 scales BASE_ATTACK only (SpellAuraEffects.cpp:3980),
+					// so the offhand remaining reads its own arm's interval.
+					cOffSwing := time.Duration(float64(cSpeed) * s.creatureAttackTimeFactorArm(creatureAuraKeyForMotion(vm), true))
 					elapsed := now.Sub(vm.LastAttack)
 					if elapsed < cSwing {
 						rem := cSwing - elapsed
@@ -11521,17 +11532,15 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 						// only when its remaining time is shorter than the
 						// base timer's (haveOffhandWeapon() && offtime <
 						// basetime); otherwise only the base timer is cut.
-						// Creatures carry one attack time, so the off-hand
-						// remaining reads the same hasted swing.
 						offRem := time.Duration(-1)
 						if vm.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 && !vm.LastOffhandAttack.IsZero() {
-							if offElapsed := now.Sub(vm.LastOffhandAttack); offElapsed < cSwing {
-								offRem = cSwing - offElapsed
+							if offElapsed := now.Sub(vm.LastOffhandAttack); offElapsed < cOffSwing {
+								offRem = cOffSwing - offElapsed
 							}
 						}
 						if offRem >= 0 && offRem < rem {
 							offHasted := calcParryHastedRemaining(offRem, cSpeed)
-							vm.LastOffhandAttack = now.Add(-(cSwing - offHasted))
+							vm.LastOffhandAttack = now.Add(-(cOffSwing - offHasted))
 						} else {
 							hasted := calcParryHastedRemaining(rem, cSpeed)
 							vm.LastAttack = now.Add(-(cSwing - hasted))
@@ -12206,7 +12215,14 @@ func (s *Server) stepPossessedCreatureMelee(ctx context.Context, motion *creatur
 	if attackTime <= 0 {
 		attackTime = 2 * time.Second
 	}
-	motion.swingState.rescaleSwingTimers([]*time.Time{&motion.LastAttack, &motion.LastOffhandAttack}, time.Duration(motion.AttackTime)*time.Millisecond, attackTime, now)
+	// Aura 9 scales BASE_ATTACK only (SpellAuraEffects.cpp:3980): the
+	// offhand arm folds its own factor and rescales on its own state.
+	offhandAttackTime := time.Duration(float64(motion.AttackTime)*s.creatureAttackTimeFactorArm(creatureAuraKeyForMotion(motion), true)) * time.Millisecond
+	if offhandAttackTime <= 0 {
+		offhandAttackTime = 2 * time.Second
+	}
+	motion.swingState.rescaleSwingTimers([]*time.Time{&motion.LastAttack}, time.Duration(motion.AttackTime)*time.Millisecond, attackTime, now)
+	motion.offhandSwingState.rescaleSwingTimers([]*time.Time{&motion.LastOffhandAttack}, time.Duration(motion.AttackTime)*time.Millisecond, offhandAttackTime, now)
 	if motion.LastAttack.IsZero() || now.Sub(motion.LastAttack) >= attackTime {
 		s.executeCreatureMeleeSwing(ctx, motion, target, now, false, false)
 	}
@@ -12216,9 +12232,9 @@ func (s *Server) stepPossessedCreatureMelee(ctx context.Context, motion *creatur
 			if baseAttackTime <= 0 {
 				baseAttackTime = 2 * time.Second
 			}
-			motion.LastOffhandAttack = now.Add(-(attackTime - baseAttackTime/2))
+			motion.LastOffhandAttack = now.Add(-(offhandAttackTime - baseAttackTime/2))
 		}
-		if now.Sub(motion.LastOffhandAttack) >= attackTime {
+		if now.Sub(motion.LastOffhandAttack) >= offhandAttackTime {
 			s.executeCreatureMeleeSwing(ctx, motion, target, now, false, true)
 		}
 	}
@@ -16464,12 +16480,18 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if attackTime <= 0 {
 			attackTime = 2 * time.Second
 		}
+		// Aura 9 scales BASE_ATTACK only (SpellAuraEffects.cpp:3980):
+		// the OFF_ATTACK interval folds every feeder except 9.
+		offhandAttackTime := time.Duration(float64(motion.AttackTime)*s.creatureAttackTimeFactorArm(creatureAuraKeyForMotion(motion), true)) * time.Millisecond
+		if offhandAttackTime <= 0 {
+			offhandAttackTime = 2 * time.Second
+		}
 		// Unit::ApplyAttackTimePercentMod (Unit.cpp:10847-10864):
 		// a haste change mid-swing preserves the remaining-time
-		// fraction — rescale LastAttack/LastOffhandAttack before the
-		// ready checks (both arms share attackTime; C++ applies the
-		// same modifier to BASE and OFF_ATTACK).
-		motion.swingState.rescaleSwingTimers([]*time.Time{&motion.LastAttack, &motion.LastOffhandAttack}, time.Duration(motion.AttackTime)*time.Millisecond, attackTime, now)
+		// fraction — rescale each arm's timer against its own
+		// interval before the ready checks.
+		motion.swingState.rescaleSwingTimers([]*time.Time{&motion.LastAttack}, time.Duration(motion.AttackTime)*time.Millisecond, attackTime, now)
+		motion.offhandSwingState.rescaleSwingTimers([]*time.Time{&motion.LastOffhandAttack}, time.Duration(motion.AttackTime)*time.Millisecond, offhandAttackTime, now)
 		if motion.LastAttack.IsZero() || now.Sub(motion.LastAttack) >= attackTime {
 			s.executeCreatureMeleeSwing(ctx, motion, target, now, false, false)
 		}
@@ -16495,9 +16517,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				if baseAttackTime <= 0 {
 					baseAttackTime = 2 * time.Second
 				}
-				motion.LastOffhandAttack = now.Add(-(attackTime - baseAttackTime/2))
+				motion.LastOffhandAttack = now.Add(-(offhandAttackTime - baseAttackTime/2))
 			}
-			if now.Sub(motion.LastOffhandAttack) >= attackTime {
+			if now.Sub(motion.LastOffhandAttack) >= offhandAttackTime {
 				s.executeCreatureMeleeSwing(ctx, motion, target, now, false, true)
 			}
 		}
@@ -18910,7 +18932,7 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 		s.removeCreatureAttackers(motion.Map, motion.InstanceID, motion.GUID)
 		s.removeThreatVictimFromAllLists(motion.Map, motion.InstanceID, motion.GUID)
 		s.clearCreatureComboPoints(motion)
-		s.clearComboPointHolders(motion.GUID)
+		s.clearComboPointHoldersInScope(motion.GUID, motion.Map, motion.InstanceID)
 	}
 }
 
