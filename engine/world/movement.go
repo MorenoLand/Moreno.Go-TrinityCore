@@ -387,15 +387,18 @@ func (s *session) nearTeleportMove(x, y, z, orientation float32, keepTransport b
 	movement.HasPitch = movement.Flags&(movementSwimming|movementFlying) != 0 || movement.Flags2&movement2Pitch != 0
 	movement.Flags &^= movementOnTransport
 	movement.Transport = nil
-	if keepTransport && s.player.TransportGUID != 0 && s.server != nil {
-		if spawn, attached := s.server.transportSpawnForGUID(s.player.TransportGUID); attached {
+	if keepTransport && s.server != nil {
+		// Unit::SendTeleportPacket (Unit.cpp:13356-13367) recomputes
+		// the transport offset against GetDirectTransport — the
+		// vehicle while seated, else the MO transport — and the
+		// packet keeps the movement info's transport GUID and seat.
+		// Resolving only MO spawns here detached a vehicle rider in
+		// the packet, and the ack then cleared its transport stamp
+		// while VehicleGUID stayed set.
+		if direct, attached := s.server.playerDirectTransport(s.player); attached && direct.GUID != 0 {
 			movement.Flags |= movementOnTransport
-			if movement.Transport == nil {
-				movement.Transport = &transportMovement{}
-			}
-			movement.Transport.GUID = s.player.TransportGUID
-			movement.Transport.Seat = s.player.TransportSeat
-			movement.Transport.X, movement.Transport.Y, movement.Transport.Z, movement.Transport.Orientation = CalculatePassengerOffset(spawn.X, spawn.Y, spawn.Z, spawn.Orientation, x, y, z, orientation)
+			movement.Transport = &transportMovement{GUID: direct.GUID, Seat: direct.Seat}
+			movement.Transport.X, movement.Transport.Y, movement.Transport.Z, movement.Transport.Orientation = direct.calculatePassengerOffset(x, y, z, orientation)
 		}
 	}
 	s.nearTeleportPending = true
@@ -483,7 +486,7 @@ func (s *session) handleMoveTeleportAck(ctx context.Context, payload []byte) boo
 	} else {
 		s.player.TransportGUID = 0
 		s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
-		s.player.TransportSeat = 0
+		s.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
 	}
 	s.isMoving, s.isFalling, s.isFallingFar = false, false, false
 	s.lastFallZ, s.lastFallTime = dest.Z, 0
@@ -1023,7 +1026,7 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		if info.Flags&movementOnTransport == 0 || info.Transport == nil {
 			s.player.TransportGUID = 0
 			s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
-			s.player.TransportSeat = 0
+			s.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
 		}
 		if previousTransportGUID != s.player.TransportGUID {
 			s.debug("transport attachment changed", "player_guid", s.playerGUID, "previous_transport_guid", previousTransportGUID, "transport_guid", s.player.TransportGUID, "reported_transport_guid", reportedTransportGUID, "reported_on_transport", reportedOnTransport)
@@ -1117,7 +1120,10 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 	// into dark water starts fatigue without a swim-flag transition;
 	// the swim-exit arm above already cleared it. Dark water has no
 	// swimming condition in C++ (Player.cpp:24538-24542); only the
-	// !GetTransport() gate applies to it. Lava state rides the same
+	// !GetTransport() gate applies to it — the MO transport, not the
+	// vehicle a rider sits in (playerTransportGUID, transports.go):
+	// a vehicle rider off a transport deck takes dark water, a deck
+	// passenger who boarded a cannon does not. Lava state rides the same
 	// cell-change query (Player.cpp:24547-24551: UNDERWATER_INLAVA from
 	// the magma type bit + IN_CONTACT = IN_WATER | UNDER_WATER |
 	// WATER_WALK, Map.h:153), but it is NOT swimming-gated and NOT
@@ -1130,7 +1136,7 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		if key := terrainLiquidCellKey(s.player.X, s.player.Y); key != s.darkWaterCell || s.inLava || s.inDarkWater {
 			s.darkWaterCell = key
 			status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight)
-			s.setInDarkWater(s.player.TransportGUID == 0 && status != liquidStatusNoWater && data.typeFlags&liquidTypeDarkWater != 0)
+			s.setInDarkWater(s.server.playerTransportGUID(s.player) == 0 && status != liquidStatusNoWater && data.typeFlags&liquidTypeDarkWater != 0)
 			// Unit::ProcessTerrainStatusUpdate (Unit.cpp:3292-3320) runs
 			// on every position update, gated on the server-computed
 			// liquid status — not on the client swimming flag — so a

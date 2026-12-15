@@ -2091,6 +2091,20 @@ func (s *Server) handleWGPlayerLeave(sess *session) {
 	if queued {
 		delete(wg.ReviveQueue, sess.playerGUID)
 	}
+	wg.mu.Unlock()
+
+	// BattlefieldWG::OnPlayerLeaveWar (BattlefieldWG.cpp:1095-1105):
+	// a wartime war member who is not logging out despawns the
+	// creature vehicle they ride, before the aura strips below.
+	// OnPlayerLeaveWar only fires for a war member in wartime
+	// (Battlefield::HandlePlayerLeaveZone, Battlefield.cpp:108-118),
+	// so a zone-only leaver keeps their vehicle. The despawn runs
+	// after the unlock: ejecting passengers can strip auras whose
+	// remove arms take wg.mu (the 2584 arm below), so despawning
+	// under the lock self-deadlocks.
+	if wasInWar && wasActive && !sess.loggingOut {
+		s.despawnPlayerVehicleCreatureBase(context.Background(), sess)
+	}
 
 	sess.removeAura(WGSpellRecruit)
 	sess.removeAura(WGSpellCorporal)
@@ -2100,11 +2114,10 @@ func (s *Server) handleWGPlayerLeave(sess *session) {
 	sess.removeAura(WGSpellGreatHonor)
 	sess.removeAura(WGSpellGreaterHonor)
 	sess.removeAura(WGSpellGreatestHonor)
-	wg.mu.Unlock()
 
-	// The 2584 strip runs AFTER the unlock: removeAura's 2584 remove arm
-	// dequeues from the WG revive queue (SpellAuraEffects.cpp:4479), which
-	// takes wg.mu — stripping under the lock above self-deadlocks.
+	// The 2584 strip runs after the unlock for the same reason:
+	// removeAura's 2584 remove arm dequeues from the WG revive queue
+	// (SpellAuraEffects.cpp:4479), which takes wg.mu.
 	if queued {
 		sess.removeAura(2584) // SPELL_WAITING_FOR_RESURRECT
 	}

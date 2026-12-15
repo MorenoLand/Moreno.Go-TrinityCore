@@ -2482,20 +2482,47 @@ func disabledIDListContains(list string, id uint32) bool {
 // with no transport GUID passes through unchanged; a transport that no
 // longer resolves leaves the dest untouched, matching C++'s Update
 // (which relocates only when the transport resolves).
+// spellTransportBasePosition resolves a SpellDestination transport GUID
+// to the base's current world position/orientation: a GO transport spawn,
+// or a vehicle base (Unit::GetTransGUID is vehicle-base-first,
+// Unit.cpp:12109-12117, so the GUID may name a creature or player base,
+// which transportSpawnForGUID cannot resolve). C++
+// SpellCastTargets::Update (Spell.cpp:480-499) relocates through
+// ObjectAccessor::GetWorldObject, which resolves any of the three.
+func (s *Server) spellTransportBasePosition(guid uint64) (x, y, z, o float32, ok bool) {
+	if s == nil || guid == 0 {
+		return 0, 0, 0, 0, false
+	}
+	if spawn, found := s.transportSpawnForGUID(guid); found {
+		return spawn.X, spawn.Y, spawn.Z, spawn.Orientation, true
+	}
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		return sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation, true
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	for _, motions := range s.instanceCreatureMotion {
+		if m := motions[guid]; m != nil {
+			return m.X, m.Y, m.Z, m.Orientation, true
+		}
+	}
+	return 0, 0, 0, 0, false
+}
+
 func (s *Server) relocateSpellDestFromTransport(dest protocol.SpellTargetLocation) protocol.SpellTargetLocation {
 	if s == nil || dest.Transport == 0 {
 		return dest
 	}
-	spawn, ok := s.transportSpawnForGUID(dest.Transport)
+	baseX, baseY, baseZ, baseO, ok := s.spellTransportBasePosition(dest.Transport)
 	if !ok {
 		return dest
 	}
 	offX, offY, offZ := dest.X, dest.Y, dest.Z
-	cosO := math.Cos(float64(spawn.Orientation))
-	sinO := math.Sin(float64(spawn.Orientation))
-	dest.X = spawn.X + float32(float64(offX)*cosO-float64(offY)*sinO)
-	dest.Y = spawn.Y + float32(float64(offY)*cosO+float64(offX)*sinO)
-	dest.Z = spawn.Z + offZ
+	cosO := math.Cos(float64(baseO))
+	sinO := math.Sin(float64(baseO))
+	dest.X = baseX + float32(float64(offX)*cosO-float64(offY)*sinO)
+	dest.Y = baseY + float32(float64(offY)*cosO+float64(offX)*sinO)
+	dest.Z = baseZ + offZ
 	dest.Transport = 0
 	return dest
 }
@@ -2542,16 +2569,16 @@ func (s *Server) relocateSpellSrcFromTransport(src protocol.SpellTargetLocation)
 	if s == nil || src.Transport == 0 {
 		return src
 	}
-	spawn, ok := s.transportSpawnForGUID(src.Transport)
+	baseX, baseY, baseZ, baseO, ok := s.spellTransportBasePosition(src.Transport)
 	if !ok {
 		return src
 	}
 	offX, offY, offZ := src.X, src.Y, src.Z
-	cosO := math.Cos(float64(spawn.Orientation))
-	sinO := math.Sin(float64(spawn.Orientation))
-	src.X = spawn.X + float32(float64(offX)*cosO-float64(offY)*sinO)
-	src.Y = spawn.Y + float32(float64(offY)*cosO+float64(offX)*sinO)
-	src.Z = spawn.Z + offZ
+	cosO := math.Cos(float64(baseO))
+	sinO := math.Sin(float64(baseO))
+	src.X = baseX + float32(float64(offX)*cosO-float64(offY)*sinO)
+	src.Y = baseY + float32(float64(offY)*cosO+float64(offX)*sinO)
+	src.Z = baseZ + offZ
 	src.Transport = 0
 	return src
 }
@@ -2566,9 +2593,13 @@ func (s *Server) relocateSpellSrcFromTransport(src protocol.SpellTargetLocation)
 // it; Update, :480-491, re-derives it), and the traj arm (:1635) and
 // the delay leg (:839-847) read it — so on a moving transport it must
 // track the re-derivation instead of freezing at prepare-time coords.
-// The no-packet-src seed needs no twin: Read's else branch leaves the
-// flag clear, so HasSrc is false and C++ Update skips it — Go's frozen
-// seed already matches.
+// The src-needed no-packet seed DOES ride this twin: InitExplicit
+// SetSrc(caster) (Spell.cpp:724-727) sets the flag with the caster's
+// GetTransGUID + trans offset, so Update re-derives it as the vehicle/
+// transport moves; the prepare stamp carries that GUID/offset here.
+// The traj no-need seed has HasSrc false and C++ Update skips it, so
+// ReadSrc keeps the Read-time position (the caster, or the default
+// 0,0,0 when the Read seed took the transport branch).
 func (s *Server) relocateSpellTargetSrc(target protocol.SpellTargetData) protocol.SpellTargetData {
 	if target.SrcTransportGUID == 0 {
 		return target
@@ -2590,6 +2621,80 @@ func (s *Server) relocateSpellTargetSrc(target protocol.SpellTargetData) protoco
 		}
 	}
 	return target
+}
+
+// unitTransGUIDOffset is Unit::GetTransGUID + GetTransOffsetX/Y/Z
+// (Unit.cpp:12109-12117, Object.h:519-521) for a unit GUID: the vehicle
+// base GUID first, else the GO transport GUID, with the movement-info
+// transport offset. The player stamp carries both in TransportGUID/
+// TransportX/Y/Z (the vehicle board stamp overwrites the transport leg,
+// vehicle.go enterVehicle; the exit inherit restores it), and the
+// creature motion stamp mirrors it (stampCreatureVehicleTransport).
+func (s *Server) unitTransGUIDOffset(guid uint64) (uint64, [3]float32, bool) {
+	if s == nil || guid == 0 {
+		return 0, [3]float32{}, false
+	}
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		return playerTransGUID(sess.player), [3]float32{sess.player.TransportX, sess.player.TransportY, sess.player.TransportZ}, true
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	for _, motions := range s.instanceCreatureMotion {
+		if m := motions[guid]; m != nil {
+			return creatureTransGUID(m), [3]float32{m.TransportX, m.TransportY, m.TransportZ}, true
+		}
+	}
+	return 0, [3]float32{}, false
+}
+
+// seedDestTransport stamps the InitExplicit SetDst transport leg
+// (SpellDestination(WorldObject), Spell.cpp:89-94) onto a seeded
+// destination: the seed unit's GetTransGUID + trans offset, so the
+// UpdatePointers twins re-derive the dest as the vehicle/transport
+// moves instead of freezing the prepare-time point. The seed unit is
+// the wire object when it resolves as a unit, else the caster
+// (sessionInitExplicitSeed's own fallback order).
+func (s *session) seedDestTransport(target *protocol.SpellTargetData, wireObjectGUID uint64) {
+	if s == nil || s.server == nil || target == nil {
+		return
+	}
+	if wireObjectGUID != 0 && uint16(wireObjectGUID>>48) != 0xF110 {
+		if guid, offset, ok := s.server.unitTransGUIDOffset(wireObjectGUID); ok {
+			target.DestTransportGUID = guid
+			target.DestTransportOffset = offset
+			return
+		}
+	}
+	if guid, offset, ok := s.server.unitTransGUIDOffset(s.playerGUID); ok {
+		target.DestTransportGUID = guid
+		target.DestTransportOffset = offset
+	}
+}
+
+// seedSrcTransport stamps the InitExplicit SetSrc transport leg onto a
+// seeded source, the src twin of seedDestTransport.
+func (s *session) seedSrcTransport(target *protocol.SpellTargetData) {
+	if s == nil || s.server == nil || target == nil {
+		return
+	}
+	if guid, offset, ok := s.server.unitTransGUIDOffset(s.playerGUID); ok {
+		target.SrcTransportGUID = guid
+		target.SrcTransportOffset = offset
+	}
+}
+
+// readSeedSrcPosition is the SpellCastTargets::Read no-packet-src seed
+// position (Spell.cpp:147-155): the caster position when the caster
+// rides nothing, but the SpellDestination default (0,0,0) when
+// GetTransGUID() is set — Read seeds only the transport GUID and
+// offset on that branch and never relocates the position (Update
+// skips it while HasSrc is clear), so the traj arm and delay leg read
+// the default. Bug-compatible with C++.
+func (s *session) readSeedSrcPosition() protocol.SpellTargetLocation {
+	if s != nil && s.player != nil && playerTransGUID(s.player) != 0 {
+		return protocol.SpellTargetLocation{}
+	}
+	return protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}
 }
 
 // virtualMapForMapAndZone mirrors GetVirtualMapForMapAndZone
@@ -4749,6 +4854,7 @@ func (s *session) beginNormalPlayerCast(ctx context.Context, castID uint8, spell
 			if sx, sy, sz, seeded := s.sessionInitExplicitSeed(ctx, spell, wireObjectGUID); seeded {
 				castTarget.Flags |= protocol.SpellTargetFlagDestLocation
 				castTarget.Destination = protocol.SpellTargetLocation{X: sx, Y: sy, Z: sz}
+				s.seedDestTransport(&castTarget, wireObjectGUID)
 			}
 		}
 		// Src seed snapshot, mirroring the dest stamp above: InitExplicit
@@ -4770,6 +4876,7 @@ func (s *session) beginNormalPlayerCast(ctx context.Context, castID uint8, spell
 		if !packetHasSrc && spellExplicitSourceLocationNeeded(spell) {
 			castTarget.Flags |= protocol.SpellTargetFlagSourceLocation
 			castTarget.Source = protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}
+			s.seedSrcTransport(&castTarget)
 		}
 		// Traj Read-seed snapshot, for spells whose explicit mask needs
 		// NO source location: Read (Spell.cpp:147-155) still seeds m_src
@@ -4790,7 +4897,7 @@ func (s *session) beginNormalPlayerCast(ctx context.Context, castID uint8, spell
 			if packetHasSrc {
 				castTarget.ReadSrc = target.Source
 			} else {
-				castTarget.ReadSrc = protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}
+				castTarget.ReadSrc = s.readSeedSrcPosition()
 			}
 		}
 		s.castMu.Lock()
@@ -16525,6 +16632,60 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				}
 			}
 		}
+		// Spell::TargetInfo::PreprocessTarget (Spell.cpp:2361-2364):
+		// _enablePVP is decided here, before any effect runs — a hit
+		// target (any unit: player, controlled pet/bot, or a
+		// PvP-faction creature) that IsPvP() flags the player caster,
+		// acted on after effects below (Spell.cpp:2654-2655). The
+		// target set is the merged hit list plus the friendly and
+		// ref-centered partitions (TargetInfos too, Spell.cpp:758-
+		// 779; cone members already joined hitTargets), deduped,
+		// missed partition members skipped (no _spellHitTarget). A
+		// clean reflect decides on the reflector (TargetInfo::unit),
+		// not the caster the return trip hits, so clean-reflect miss
+		// entries and the explicit-area-join reflector join the set;
+		// the caster entry a reflect left in hitTargets is dropped
+		// unless the caster is also a genuine hit target — Go cannot
+		// tell the two apart when both hold, so a flagged caster
+		// reflected onto itself still decides true, as the self-hit
+		// arm does in C++.
+		enablePVP := false
+		{
+			seen := make(map[uint64]struct{}, len(hitTargets))
+			decide := func(guid uint64) {
+				if guid == 0 || enablePVP {
+					return
+				}
+				if _, dup := seen[guid]; dup {
+					return
+				}
+				seen[guid] = struct{}{}
+				if s.spellHitTargetIsPvP(guid) {
+					enablePVP = true
+				}
+			}
+			for _, guid := range hitTargets {
+				decide(guid)
+			}
+			for _, guid := range friendlyEffectTargets {
+				if _, missed := missedSet[guid]; !missed {
+					decide(guid)
+				}
+			}
+			for _, guid := range refCenteredFriendlyTargets {
+				if _, missed := missedSet[guid]; !missed {
+					decide(guid)
+				}
+			}
+			for _, miss := range missStatus {
+				if miss.Reason == protocol.SpellMissReflect && miss.ReflectStatus == protocol.SpellMissNone {
+					decide(miss.TargetGUID)
+				}
+			}
+			if explicitAreaJoin == s.playerGUID && target.UnitGUID != 0 && target.UnitGUID != s.playerGUID {
+				decide(target.UnitGUID)
+			}
+		}
 		// Per-(cast, target) first-merge marker for the aura re-apply path
 		// (Spell.cpp:2842): only the first aura effect per target runs the
 		// ModStackAmount(+1) merge, later effects only refresh their amounts.
@@ -21954,29 +22115,21 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 			}
 		}
 		// Spell::TargetInfo::DoDamageAndTriggers (Spell.cpp:2653-2655):
-		// after DoTriggersOnSpellHit per hit target, a player caster whose
-		// spell hit a PvP-flagged player target gets flagged PvP — _enablePVP
-		// is set in PreprocessTarget (Spell.cpp:2361-2364: the target IsPvP(),
-		// the UNIT_BYTE2 PvP byte, and the caster is a player) and acted on
-		// after effects via Player::UpdatePvP(true) (Player.cpp:22196:
-		// PvP-timer restart + SetPvP, which also flags controlled units and
-		// the UNIT_BYTE2 PvP byte flag). UpdatePvP(true) never touches
-		// PLAYER_FLAGS_IN_PVP — that flag is the manual toggle only
-		// (MiscHandler.cpp:491) — so the arm restarts s.pvpEnd and sets the
-		// PvP byte instead of setting IN_PVP; setting IN_PVP here stranded
-		// the armed pvpEnd behind updatePvPFlags and the player never
-		// expired. Missed targets carry no hit here (hitTargets excludes
-		// them), matching the _spellHitTarget gate.
-		if s.server != nil && s.player != nil && s.player.PlayerFlags&playerFlagInPVP == 0 {
-			for _, effectTarget := range hitTargets {
-				if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil &&
-					ts.player.PVPFlags&pvpFlagPvP != 0 {
-					s.setPvPFlag(true)
-					s.pvpEnd = time.Now()
-					s.sendPlayerUpdate()
-					break
-				}
-			}
+		// after DoTriggersOnSpellHit, the _enablePVP decision taken in
+		// PreprocessTarget (snapshot above) acts via
+		// Player::UpdatePvP(true) (Player.cpp:22196-22213) —
+		// unconditional: EndTimer restarts (s.pvpEnd = now) and SetPvP
+		// fans out to controlled units even when the caster already
+		// carries PLAYER_FLAGS_IN_PVP or the PvP byte, which the old
+		// IN_PVP skip and post-effect player-only re-check both
+		// missed. UpdatePvP(true) never touches PLAYER_FLAGS_IN_PVP
+		// (the manual toggle only, MiscHandler.cpp:491). C++ acts once
+		// per qualifying target; the repeat is idempotent within the
+		// cast (same EndTimer second, same byte), so once here matches.
+		if enablePVP && s.player != nil {
+			s.setPvPFlag(true)
+			s.pvpEnd = time.Now()
+			s.sendPlayerUpdate()
 		}
 		// SpellScript AfterHit (Spell.cpp:2659, CallScriptAfterHitHandlers
 		// in Spell::TargetInfo::DoDamageAndTriggers) fires once per unit
@@ -37613,6 +37766,7 @@ func (s *session) queueNextSwingSpell(ctx context.Context, castID uint8, spellID
 		if sx, sy, sz, seeded := s.sessionInitExplicitSeed(ctx, spell, wireObjectGUID); seeded {
 			target.Flags |= protocol.SpellTargetFlagDestLocation
 			target.Destination = protocol.SpellTargetLocation{X: sx, Y: sy, Z: sz}
+			s.seedDestTransport(&target, wireObjectGUID)
 		}
 	}
 	// Src seed snapshot, mirroring the dest stamp above and the cast-bar
@@ -37638,6 +37792,7 @@ func (s *session) queueNextSwingSpell(ctx context.Context, castID uint8, spellID
 	if !packetHasSrc && spellExplicitSourceLocationNeeded(spell) {
 		target.Flags |= protocol.SpellTargetFlagSourceLocation
 		target.Source = protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}
+		s.seedSrcTransport(&target)
 	}
 	// Traj Read-seed snapshot, mirroring the cast-bar stamp: for a
 	// no-explicit-src-need traj spell the queued Spell object keeps its
@@ -37653,7 +37808,7 @@ func (s *session) queueNextSwingSpell(ctx context.Context, castID uint8, spellID
 		if packetHasSrc {
 			target.ReadSrc = target.Source
 		} else {
-			target.ReadSrc = protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}
+			target.ReadSrc = s.readSeedSrcPosition()
 		}
 	}
 	s.castMu.Lock()
@@ -43235,20 +43390,59 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 }
 
 // removePartySpellReflectionAuras runs the Improved Spell Reflection party
-// strip described above.
+// strip described above for a player aura holder.
 func (s *session) removePartySpellReflectionAuras(spellID uint32, removedCasterGUID uint64) {
-	if s == nil || s.server == nil || s.server.Data == nil || s.player == nil || s.groupID == 0 {
+	if s == nil || s.server == nil {
 		return
 	}
-	removedSpell, found, err := s.server.Data.Spell(spellID)
-	if err != nil || !found || removedSpell.SpellFamilyName != spellFamilyWarrior || removedSpell.SpellFamilyFlags[1]&0x2 == 0 {
+	s.server.stripPartySpellReflection(spellID, removedCasterGUID, s, nil)
+}
+
+// removePartySpellReflectionAurasForCreature is the creature-holder twin:
+// HandleAuraSpecificMods runs for any Unit target (SpellAuras.cpp:1595-1610),
+// so a reflect aura coming off the warrior's pet (or any creature) strips
+// the same GetPartyMembers set, with the holder excluded.
+func (s *Server) removePartySpellReflectionAurasForCreature(key creatureAuraKey, spellID uint32, removedCasterGUID uint64) {
+	if s == nil {
+		return
+	}
+	motion := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if motion == nil {
+		// The motion may already be deleted (despawn remove leg); the
+		// owner resolution below needs it, so a gone holder strips
+		// nothing — C++ still has the Unit object at this point, a
+		// documented delta for the despawn ordering.
+		return
+	}
+	s.stripPartySpellReflection(spellID, removedCasterGUID, nil, motion)
+}
+
+// stripPartySpellReflection is Aura::HandleAuraSpecificMods' warrior arm
+// (SpellAuras.cpp:1595-1610) over Unit::GetPartyMembers (Unit.cpp:
+// 12184-12244): owner = charmer/owner-or-self; a grouped player owner
+// yields same-subgroup, in-map, !IsHostileTo members (alive only) plus
+// each such member's alive guardian pet (the pet rides the member gate,
+// with no map/hostile check of its own); an ungrouped owner yields the
+// owner and its guardian pet, each alive and (self or in-map). The aura
+// holder itself is excluded from the strip (itr != target). The npcbot
+// legs stay out (no live bot units in group paths).
+func (s *Server) stripPartySpellReflection(spellID uint32, removedCasterGUID uint64, holderSess *session, holderMotion *creatureMotion) {
+	if s == nil || s.Data == nil {
+		return
+	}
+	removedSpell, found, err := s.Data.Spell(spellID)
+	if err != nil || !found || removedSpell.SpellFamilyName != spellFamilyWarrior || len(removedSpell.SpellFamilyFlags) < 2 || removedSpell.SpellFamilyFlags[1]&0x2 == 0 {
 		return
 	}
 	casterGUID := removedCasterGUID
 	if casterGUID == 0 {
-		casterGUID = s.playerGUID
+		if holderSess != nil {
+			casterGUID = holderSess.playerGUID
+		} else if holderMotion != nil {
+			casterGUID = holderMotion.GUID
+		}
 	}
-	casterSess := s.server.findSessionByGUID(casterGUID)
+	casterSess := s.findSessionByGUID(casterGUID)
 	if casterSess == nil || casterSess.server == nil || casterSess.server.Data == nil {
 		return
 	}
@@ -43270,34 +43464,96 @@ func (s *session) removePartySpellReflectionAuras(spellID uint32, removedCasterG
 	if !hasTalent {
 		return
 	}
-	var subGroup uint8
-	subGroupOK := false
-	if group := s.server.getGroup(s.groupID); group != nil {
-		subGroup, subGroupOK = group.memberSubGroup(s.playerGUID)
-	}
-	var targets []*session
-	for _, other := range s.server.getGroupSessions(s.groupID) {
-		if other == nil || other == s || !other.worldReady.Load() || other.player == nil {
-			continue
+	// Owner resolution (GetCharmerOrOwnerOrSelf): a player holder is its
+	// own owner (Go players carry no charm state); a creature holder
+	// resolves through its charmer, then its owner, each of which may be
+	// a player session or another creature motion.
+	ownerSess := holderSess
+	var ownerMotion *creatureMotion
+	if holderMotion != nil {
+		ownerGUID := holderMotion.CharmerGUID
+		if ownerGUID == 0 {
+			ownerGUID = motionOwnerGUID(holderMotion)
 		}
-		if other.player.Map != s.player.Map || other.player.InstanceID != s.player.InstanceID {
-			continue
-		}
-		if subGroupOK {
-			group := s.server.getGroup(s.groupID)
-			if group == nil {
-				continue
-			}
-			if sg, ok := group.memberSubGroup(other.playerGUID); !ok || sg != subGroup {
-				continue
+		if ownerGUID != 0 && ownerGUID != holderMotion.GUID {
+			if sess := s.findSessionByGUID(ownerGUID); sess != nil && sess.player != nil {
+				ownerSess = sess
+			} else {
+				ownerMotion = s.findCreatureMotion(holderMotion.Map, holderMotion.InstanceID, ownerGUID)
 			}
 		}
-		if !s.isFriendlyToTarget(other.playerGUID, other) {
-			continue
+		if ownerSess == nil && ownerMotion == nil {
+			ownerMotion = holderMotion
 		}
-		targets = append(targets, other)
 	}
-	for _, other := range targets {
+	var memberSessions []*session
+	var petKeys []creatureAuraKey
+	addPet := func(sess *session) {
+		if sess == nil {
+			return
+		}
+		// GetGuardianPet + IsAlive; livePetMotion resolves in the
+		// member's map/instance, so a pet parked on another map is
+		// missed where C++ (no map check on the pet leg) strips it.
+		if pet := sess.livePetMotion(); pet != nil {
+			if holderMotion == nil || pet.GUID != holderMotion.GUID {
+				petKeys = append(petKeys, creatureAuraKey{Map: pet.Map, InstanceID: pet.InstanceID, GUID: pet.GUID})
+			}
+		}
+	}
+	grouped := false
+	if ownerSess != nil && ownerSess.player != nil && ownerSess.groupID != 0 {
+		if group := s.getGroup(ownerSess.groupID); group != nil {
+			if subGroup, ok := group.memberSubGroup(ownerSess.playerGUID); ok {
+				grouped = true
+				for _, other := range s.getGroupSessions(ownerSess.groupID) {
+					if other == nil || !other.worldReady.Load() || other.player == nil {
+						continue
+					}
+					if other.player.Map != ownerSess.player.Map || other.player.InstanceID != ownerSess.player.InstanceID {
+						continue
+					}
+					if sg, ok := group.memberSubGroup(other.playerGUID); !ok || sg != subGroup {
+						continue
+					}
+					// !IsHostileTo(Target) from the holder: the
+					// duel/team model for a player holder, the
+					// faction-reaction twin for a creature holder.
+					if holderMotion != nil {
+						if s.creatureHostileToPlayer(holderMotion, other) {
+							continue
+						}
+					} else if holderSess != nil && !holderSess.isFriendlyToTarget(other.playerGUID, other) {
+						continue
+					}
+					if other.player.Health > 0 && other != holderSess {
+						memberSessions = append(memberSessions, other)
+					}
+					addPet(other)
+				}
+			}
+		}
+	}
+	if !grouped {
+		// No-group leg (also the subgroup-unresolved fallthrough: the
+		// old code failed open and stripped every subgroup; C++ always
+		// resolves the owner's subgroup, so an unresolved owner reads
+		// as ungrouped here rather than raid-wide).
+		if ownerSess != nil && ownerSess.player != nil {
+			if ownerSess.player.Health > 0 && ownerSess != holderSess {
+				memberSessions = append(memberSessions, ownerSess)
+			}
+			addPet(ownerSess)
+		} else if ownerMotion != nil {
+			if ownerMotion.Health > 0 && ownerMotion != holderMotion {
+				petKeys = append(petKeys, creatureAuraKey{Map: ownerMotion.Map, InstanceID: ownerMotion.InstanceID, GUID: ownerMotion.GUID})
+			}
+			// A creature owner's guardian pet has no Go model (the
+			// class-pet bridge is player-side only); when the holder
+			// IS that pet it is excluded above by identity anyway.
+		}
+	}
+	for _, other := range memberSessions {
 		if other.server == nil || other.server.Data == nil {
 			continue
 		}
@@ -43308,7 +43564,7 @@ func (s *session) removePartySpellReflectionAuras(spellID uint32, removedCasterG
 				continue
 			}
 			auraSpell, found, err := other.server.Data.Spell(id)
-			if err != nil || !found || auraSpell.SpellFamilyName != spellFamilyWarrior || auraSpell.SpellFamilyFlags[1]&0x2 == 0 {
+			if err != nil || !found || auraSpell.SpellFamilyName != spellFamilyWarrior || len(auraSpell.SpellFamilyFlags) < 2 || auraSpell.SpellFamilyFlags[1]&0x2 == 0 {
 				continue
 			}
 			strip = append(strip, id)
@@ -43316,6 +43572,24 @@ func (s *session) removePartySpellReflectionAuras(spellID uint32, removedCasterG
 		other.castMu.Unlock()
 		for _, id := range strip {
 			other.removeAura(id)
+		}
+	}
+	for _, key := range petKeys {
+		var strip []uint32
+		s.auraMu.Lock()
+		for id, aura := range s.activeCreatureAuras[key] {
+			if aura == nil || aura.Stopped || aura.CasterGUID != casterGUID {
+				continue
+			}
+			auraSpell, found, err := s.Data.Spell(id)
+			if err != nil || !found || auraSpell.SpellFamilyName != spellFamilyWarrior || len(auraSpell.SpellFamilyFlags) < 2 || auraSpell.SpellFamilyFlags[1]&0x2 == 0 {
+				continue
+			}
+			strip = append(strip, id)
+		}
+		s.auraMu.Unlock()
+		for _, id := range strip {
+			s.removeCreatureAura(key, id)
 		}
 	}
 }
@@ -54994,6 +55268,14 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				casterSess.guardianSpiritGlyphCooldown()
 			}
 		}
+		// Aura::HandleAuraSpecificMods warrior remove arm
+		// (SpellAuras.cpp:1595-1610), creature-target twin of the player
+		// funnel: a Spell Reflection aura leaving a creature by any
+		// non-default mode strips the party set (GetPartyMembers over
+		// the creature's charmer/owner-or-self).
+		if mode != auraRemoveByDefault && removedAura != nil {
+			s.removePartySpellReflectionAurasForCreature(key, spellID, removedAura.CasterGUID)
+		}
 		// Aura::_UnapplyForTarget (SpellAuras.cpp:611-613), creature-target
 		// twin of the player funnel's release above: removing a
 		// cooldown-started-on-event aura releases the caster's infinity
@@ -56163,6 +56445,39 @@ func mirrorImageItemDisplays(ctx context.Context, s *session, state *playerState
 	return displays
 }
 
+// spellHitTargetIsPvP is Unit::IsPvP (Unit.h:914) for a spell hit
+// target: the UNIT_FIELD_BYTES_2 PvP byte, for any unit — a player, a
+// controlled pet/bot (the SetPvP fan-out stamps its motion), or a wild
+// creature whose faction template carries FACTION_TEMPLATE_FLAG_PVP
+// (0x800, the Creature::InitEntry seed, Creature.cpp:615-616). A known
+// motion byte wins; an unknown one reads the faction seed, matching
+// seedCreaturePvPByte for a target whose spawn overlay never stamped
+// the motion.
+func (s *session) spellHitTargetIsPvP(guid uint64) bool {
+	if s == nil || s.server == nil || guid == 0 {
+		return false
+	}
+	if ts := s.server.findSessionByGUID(guid); ts != nil && ts.player != nil {
+		return ts.player.PVPFlags&pvpFlagPvP != 0
+	}
+	motion := s.findCreatureMotion(guid)
+	if motion == nil {
+		return false
+	}
+	s.server.motionMu.Lock()
+	flags, known, faction := motion.PVPFlags, motion.PVPFlagsKnown, motion.Faction
+	s.server.motionMu.Unlock()
+	if known {
+		return flags&pvpFlagPvP != 0
+	}
+	if s.server.Data != nil && faction != 0 {
+		if tpl, found, err := s.server.Data.FactionTemplate(faction); err == nil && found {
+			return tpl.Flags&0x00000800 != 0
+		}
+	}
+	return false
+}
+
 // handleTotemDestroyed processes CMSG_TOTEM_DESTROYED (0x413).
 // Reference: WorldSession::HandleTotemDestroyed (SpellHandler.cpp:582).
 func (s *session) handleTotemDestroyed(ctx context.Context, payload []byte) bool {
@@ -56275,19 +56590,15 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 		// (FRIEND is self-friendly, PARTY/RAID hit the this==unit arm).
 		// The old code passed only own pets and rejected own summons and
 		// charmed units on RAID/PARTY rows.
-		clickerOwned := isPet || (motion != nil && (motion.OwnerGUID == s.playerGUID || motion.CharmerGUID == s.playerGUID))
-		if !clickerOwned {
-			switch click.userType {
-			case 1: // SPELL_CLICK_USER_FRIEND
-				player := playerPos{Race: s.player.Race, Class: s.player.Class, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
-				if !s.server.isFriendlyFaction(motion.Faction, player) {
-					continue
-				}
-			case 2, 3: // SPELL_CLICK_USER_RAID / SPELL_CLICK_USER_PARTY
-				if motion == nil || !s.server.areaAuraInPartyWith(motion, s.playerGUID) {
-					continue
-				}
-			}
+		// Only the pet arm bypasses: motion is nil for a pet here, and
+		// its summoner is the clicker, so every userType passes in C++.
+		// An owned/charmed clickee needs no bypass — the helper
+		// resolves the summoner (own summon: the clicker) and
+		// unitInGroupWith resolves the charmer (own charmed unit: the
+		// clicker) — and a blanket owner bypass wrongly passed a
+		// charmed summon whose summoner is a stranger.
+		if !isPet && !s.spellClickFitsUserType(motion, targetGUID, 0, uint32(click.userType)) {
+			continue
 		}
 		// ConditionMgr::IsObjectMeetingSpellClickConditions
 		// (ConditionMgr.cpp:1008): `conditions` rows for (click entry,

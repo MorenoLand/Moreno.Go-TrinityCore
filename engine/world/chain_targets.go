@@ -191,7 +191,7 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 	// faction call, ownerGUID feeds the party/raid scope. Player
 	// candidates carry the full playerPos: the faction helpers read
 	// Race/Class/Reputations, not just the template.
-	accept := func(guid uint64, x, y, z, reach float32, unitFlags, flagsExtra, health uint32, isPlayer, isGM bool, entry, spawnLow, faction uint32, ownerGUID uint64, pp playerPos) {
+	accept := func(guid uint64, x, y, z, reach float32, unitFlags, flagsExtra, health uint32, isPlayer, isGM bool, entry, spawnLow, faction, typeFlags uint32, ownerGUID uint64, pp playerPos) {
 		if guid == 0 {
 			return
 		}
@@ -228,7 +228,7 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 			} else if s.factionTemplatesHostile(m.Faction, faction) {
 				return
 			}
-			cand := friendlyCandidate{guid: guid, isPlayer: isPlayer, ownerGUID: ownerGUID, faction: faction}
+			cand := friendlyCandidate{guid: guid, isPlayer: isPlayer, ownerGUID: ownerGUID, faction: faction, typeFlags: typeFlags}
 			switch winTarget {
 			case implicitTargetNearbyParty:
 				if !scope.inParty(cand) {
@@ -269,7 +269,7 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 				continue
 			}
 			candidate := playerPos{Map: p.Map, InstanceID: p.InstanceID, X: p.X, Y: p.Y, Z: p.Z, GUID: targetSession.playerGUID, Race: p.Race, Class: p.Class, Level: p.Level, FactionTemplate: targetSession.effectiveFactionTemplate(p.Race), Reputations: playerReputationMap(p.Reputations), Sess: targetSession}
-			accept(targetSession.playerGUID, p.X, p.Y, p.Z, p.CombatReach, p.UnitFlags, 0, p.Health, true, sessionIsGameMaster(targetSession), 0, 0, candidate.FactionTemplate, 0, candidate)
+			accept(targetSession.playerGUID, p.X, p.Y, p.Z, p.CombatReach, p.UnitFlags, 0, p.Health, true, sessionIsGameMaster(targetSession), 0, 0, candidate.FactionTemplate, 0, 0, candidate)
 		}
 		s.sessionsMu.RUnlock()
 	}
@@ -290,16 +290,16 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 			if owner == 0 {
 				owner = cand.CharmOwnerGUID
 			}
-			accept(cand.GUID, cand.X, cand.Y, cand.Z, cand.CombatReach, cand.UnitFlags, cand.FlagsExtra, cand.Health, false, false, cand.Entry, uint32(cand.GUID&0xFFFFFF), cand.Faction, owner, playerPos{})
+			accept(cand.GUID, cand.X, cand.Y, cand.Z, cand.CombatReach, cand.UnitFlags, cand.FlagsExtra, cand.Health, false, false, cand.Entry, uint32(cand.GUID&0xFFFFFF), cand.Faction, cand.TypeFlags, owner, playerPos{})
 		}
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
-			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
+			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
 			if err == nil {
 				defer rows.Close()
 				for rows.Next() {
-					var low, entry, rowMap, faction, unitFlags, flagsExtra, health int64
+					var low, entry, rowMap, faction, unitFlags, flagsExtra, health, typeFlags int64
 					var x, y, z float64
-					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health) != nil {
+					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health, &typeFlags) != nil {
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
@@ -309,7 +309,7 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 					if uint32(rowMap) != m.Map {
 						continue
 					}
-					accept(guid, float32(x), float32(y), float32(z), 0, uint32(unitFlags), uint32(flagsExtra), uint32(health), false, false, uint32(entry), uint32(low), uint32(faction), 0, playerPos{})
+					accept(guid, float32(x), float32(y), float32(z), 0, uint32(unitFlags), uint32(flagsExtra), uint32(health), false, false, uint32(entry), uint32(low), uint32(faction), uint32(typeFlags), 0, playerPos{})
 				}
 			}
 		}
@@ -778,9 +778,11 @@ func (s *session) spellSearchChainTargets(ctx context.Context, spell wotlk.Spell
 // carries ASSIST_IGNORE_IMMUNE_FLAG) followed by the non-friendly
 // both-directions gate (sessionChainWildAssist3149), and a
 // player-controlled candidate with no owner GUID keeps the faction gate.
-// The flag, not resolvability, selects the case. The target-IsPvP
-// exemption has no creature-side Go model, like the friendly twin.
-func (s *session) chainCreatureAssistAlly(spell wotlk.Spell, unitFlags, typeFlags uint32, ownerGUID uint64, candFaction uint32, factionAlly bool) (bool, bool) {
+// The flag, not resolvability, selects the case. targetPvP is the
+// candidate's Unit::IsPvP byte (motion.PVPFlags; false for static rows,
+// which carry no PvP byte) and exempts it from the PvC gate
+// (Object.cpp:3179).
+func (s *session) chainCreatureAssistAlly(spell wotlk.Spell, unitFlags, typeFlags uint32, ownerGUID uint64, candFaction uint32, factionAlly, targetPvP bool) (bool, bool) {
 	if unitFlags&unitFlagPlayerControlled != 0 && ownerGUID != 0 {
 		ownerSess := s.server.findSessionByGUID(ownerGUID)
 		if ownerSess != nil {
@@ -793,7 +795,7 @@ func (s *session) chainCreatureAssistAlly(spell wotlk.Spell, unitFlags, typeFlag
 		}
 		return s.sessionChainOwnedAssist3149(candFaction, ownerSess, factionAlly), false
 	}
-	if unitFlags&unitFlagPlayerControlled == 0 &&
+	if unitFlags&unitFlagPlayerControlled == 0 && !targetPvP &&
 		spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 &&
 		typeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) == 0 {
 		return false, false
@@ -835,10 +837,13 @@ func (s *session) sessionChainWildAssist3149(candFaction uint32, factionAlly boo
 	}
 	forwardHostile := commonFactionRankHostile(casterTpl, candTpl)
 	reverseHostile := commonFactionRankHostile(candTpl, casterTpl)
-	if s.server.factionCanHaveReputation(candTpl.Faction) {
-		if candTpl.Flags&factionTemplateFlagContested != 0 && s.contestedPvPActive(time.Now()) {
-			reverseHostile = true
-		} else if saved, ok := playerReputationMap(s.player.Reputations)[candTpl.Faction]; ok {
+	// The contested-guard term (Object.cpp:2806-2809) precedes the
+	// reputation arm in GetFactionReactionTo and does not require a
+	// reputation row on the guard's faction.
+	if candTpl.Flags&factionTemplateFlagContested != 0 && s.contestedPvPActive(time.Now()) {
+		reverseHostile = true
+	} else if s.server.factionCanHaveReputation(candTpl.Faction) {
+		if saved, ok := playerReputationMap(s.player.Reputations)[candTpl.Faction]; ok {
 			rank := reputationRank(int64(totalReputationStanding(saved)))
 			if saved.Flags&factionFlagAtWar != 0 && rank > 3 {
 				rank = 3
@@ -1239,7 +1244,7 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 	caster := playerPos{Map: s.player.Map, InstanceID: s.player.InstanceID, X: s.player.X, Y: s.player.Y, Z: s.player.Z, GUID: s.playerGUID, Race: s.player.Race, Class: s.player.Class, Level: s.player.Level, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
 	candidates := make([]chainCandidate, 0, 16)
 	seen := make(map[uint64]struct{})
-	accept := func(guid uint64, mapID, instanceID uint32, x, y, z float32, unitFlags, flagsExtra, health, maxHealth uint32, allyToCaster bool, assistPvPBlocked bool, isPlayer bool, isGM bool, entry, spawnLow, faction uint32, ownerGUID uint64, reach float32) {
+	accept := func(guid uint64, mapID, instanceID uint32, x, y, z float32, unitFlags, flagsExtra, health, maxHealth uint32, allyToCaster bool, assistPvPBlocked bool, isPlayer bool, isGM bool, entry, spawnLow, faction, typeFlags uint32, ownerGUID uint64, reach float32) {
 		if guid == 0 || guid == excludeGUID {
 			return
 		}
@@ -1283,7 +1288,7 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 				}
 			}
 		}
-		cand := friendlyCandidate{guid: guid, isPlayer: isPlayer, ownerGUID: ownerGUID, entry: entry, faction: faction}
+		cand := friendlyCandidate{guid: guid, isPlayer: isPlayer, ownerGUID: ownerGUID, entry: entry, faction: faction, typeFlags: typeFlags}
 		switch checkType {
 		case targetCheckEnemy:
 			// TARGET_CHECK_ENEMY: Unit::IsValidAttackTarget (Spell.cpp:8336).
@@ -1364,12 +1369,12 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 		}
 		candAlly, candBlocked := allyOf(motion.Faction), false
 		if checkType == targetCheckAlly || checkType == targetCheckParty || checkType == targetCheckRaid {
-			candAlly, candBlocked = s.chainCreatureAssistAlly(spell, motion.UnitFlags, motion.TypeFlags, motionOwner, motion.Faction, allyOf(motion.Faction))
+			candAlly, candBlocked = s.chainCreatureAssistAlly(spell, motion.UnitFlags, motion.TypeFlags, motionOwner, motion.Faction, allyOf(motion.Faction), motion.PVPFlags&pvpFlagPvP != 0)
 		}
 		if checkType == targetCheckEnemy {
 			candAlly = !chainCreatureAttackHostile(s, motionOwner, motion.UnitFlags, !candAlly)
 		}
-		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.UnitFlags, motion.FlagsExtra, motion.Health, motion.MaxHealth, candAlly, candBlocked, false, false, motion.Entry, 0, motion.Faction, motionOwner, motion.CombatReach)
+		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.UnitFlags, motion.FlagsExtra, motion.Health, motion.MaxHealth, candAlly, candBlocked, false, false, motion.Entry, 0, motion.Faction, motion.TypeFlags, motionOwner, motion.CombatReach)
 	}
 	s.server.sessionsMu.RLock()
 	for targetSession := range s.server.sessions {
@@ -1414,7 +1419,7 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 		if checkType == targetCheckEnemy {
 			playerAlly = !chainPlayerAttackHostile(s, targetSession, !playerAlly)
 		}
-		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerAlly, s.explicitTargetAssistPvPBlocked(targetSession), true, sessionIsGameMaster(targetSession), 0, 0, 0, 0, targetSession.player.CombatReach)
+		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerAlly, s.explicitTargetAssistPvPBlocked(targetSession), true, sessionIsGameMaster(targetSession), 0, 0, 0, 0, 0, targetSession.player.CombatReach)
 	}
 	s.server.sessionsMu.RUnlock()
 	// The CREATURE container is dropped by the GetSearcherTypeMask attribute arm above.
@@ -1431,9 +1436,9 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 						st := s.server.loadCreatureStats(ctx, uint32(entry))
 						candAlly, candBlocked := allyOf(uint32(faction)), false
 						if checkType == targetCheckAlly || checkType == targetCheckParty || checkType == targetCheckRaid {
-							candAlly, candBlocked = s.chainCreatureAssistAlly(spell, uint32(unitFlags), uint32(typeFlags), 0, uint32(faction), allyOf(uint32(faction)))
+							candAlly, candBlocked = s.chainCreatureAssistAlly(spell, uint32(unitFlags), uint32(typeFlags), 0, uint32(faction), allyOf(uint32(faction)), false)
 						}
-						accept(guid, uint32(mapID), primary.InstanceID, float32(x), float32(y), float32(z), uint32(unitFlags), uint32(flagsExtra), uint32(health), st.MaxHealth, candAlly, candBlocked, false, false, uint32(entry), uint32(low), uint32(faction), 0, st.CombatReach)
+						accept(guid, uint32(mapID), primary.InstanceID, float32(x), float32(y), float32(z), uint32(unitFlags), uint32(flagsExtra), uint32(health), st.MaxHealth, candAlly, candBlocked, false, false, uint32(entry), uint32(low), uint32(faction), uint32(typeFlags), 0, st.CombatReach)
 					}
 				}
 			}
@@ -1603,7 +1608,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 	// assist gate below. Resolved before the session scan:
 	// findSessionByGUID takes sessionsMu.RLock.
 	casterOwner := s.creatureAffectingPlayerSession(m)
-	accept := func(guid uint64, mapID, instanceID uint32, x, y, z float32, unitFlags, flagsExtra, health, maxHealth uint32, hostileToCaster, allyToCaster, assistPvPBlocked bool, isPlayer bool, isGM bool, entry, spawnLow, faction uint32, ownerGUID uint64, reach float32) {
+	accept := func(guid uint64, mapID, instanceID uint32, x, y, z float32, unitFlags, flagsExtra, health, maxHealth uint32, hostileToCaster, allyToCaster, assistPvPBlocked bool, isPlayer bool, isGM bool, entry, spawnLow, faction, typeFlags uint32, ownerGUID uint64, reach float32) {
 		if guid == 0 || guid == excludeGUID {
 			return
 		}
@@ -1642,7 +1647,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 				}
 			}
 		}
-		cand := friendlyCandidate{guid: guid, isPlayer: isPlayer, ownerGUID: ownerGUID, entry: entry, faction: faction}
+		cand := friendlyCandidate{guid: guid, isPlayer: isPlayer, ownerGUID: ownerGUID, entry: entry, faction: faction, typeFlags: typeFlags}
 		switch checkType {
 		case targetCheckEnemy:
 			// TARGET_CHECK_ENEMY: Unit::IsValidAttackTarget (Spell.cpp:8336).
@@ -1743,6 +1748,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 				// with a nil owner session, mirroring the session twin.
 				candAlly = s.motionChainOwnedAssist3149(casterOwner, m.Faction, motion.Faction, nil, m.TypeFlags, candAlly)
 			} else if motionOwner == 0 && motion.UnitFlags&unitFlagPlayerControlled == 0 &&
+				motion.PVPFlags&pvpFlagPvP == 0 &&
 				spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 &&
 				motion.TypeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) == 0 {
 				// Wild candidate under a player-owned caster: the PvC
@@ -1771,7 +1777,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 			}
 			candAlly = s.wildCasterAssistAlly(m.Faction, motion.Faction, candOwnerSess, ownerReps, m.TypeFlags, candAlly)
 		}
-		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.UnitFlags, motion.FlagsExtra, motion.Health, motion.MaxHealth, hostile, candAlly, candBlocked, false, false, motion.Entry, 0, motion.Faction, motionOwner, motion.CombatReach)
+		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.UnitFlags, motion.FlagsExtra, motion.Health, motion.MaxHealth, hostile, candAlly, candBlocked, false, false, motion.Entry, 0, motion.Faction, motion.TypeFlags, motionOwner, motion.CombatReach)
 	}
 	s.sessionsMu.RLock()
 	for targetSession := range s.sessions {
@@ -1798,7 +1804,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 			playerAlly = s.wildCasterAssistAlly(m.Faction, candidate.FactionTemplate, targetSession, candidate.Reputations, m.TypeFlags, playerAlly)
 		}
 		playerHostile := chainPlayerAttackHostile(casterOwner, targetSession, s.isAttackableFaction(m.Faction, candidate))
-		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerHostile, playerAlly, playerBlocked, true, sessionIsGameMaster(targetSession), 0, 0, 0, 0, targetSession.player.CombatReach)
+		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerHostile, playerAlly, playerBlocked, true, sessionIsGameMaster(targetSession), 0, 0, 0, 0, 0, targetSession.player.CombatReach)
 	}
 	s.sessionsMu.RUnlock()
 	// The CREATURE container is dropped by the GetSearcherTypeMask attribute arm above.
@@ -1828,7 +1834,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 							// no owner, so no reputation arm can fire.
 							staticAlly = s.wildCasterAssistAlly(m.Faction, uint32(faction), nil, nil, m.TypeFlags, staticAlly)
 						}
-						accept(guid, uint32(mapID), primary.InstanceID, float32(x), float32(y), float32(z), uint32(unitFlags), uint32(flagsExtra), uint32(health), st.MaxHealth, hostile, staticAlly, false, false, false, uint32(entry), uint32(low), uint32(faction), 0, st.CombatReach)
+						accept(guid, uint32(mapID), primary.InstanceID, float32(x), float32(y), float32(z), uint32(unitFlags), uint32(flagsExtra), uint32(health), st.MaxHealth, hostile, staticAlly, false, false, false, uint32(entry), uint32(low), uint32(faction), uint32(typeFlags), 0, st.CombatReach)
 					}
 				}
 			}
@@ -1839,32 +1845,57 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 
 // motionChainRefererScope is the Server-level twin of the creature branch of
 // (*session).friendlyRefererScope: the party/raid scope for a creature
-// referer. Owned/charmed creatures resolve through their owner's group
-// snapshot; ownerless creatures fall back to the C++ unit-unit branch (same
-// faction, Unit.cpp:12126). refererGUID is the looked-up referer (it can
-// differ from m.GUID under the low/entry fallback form), matching the
-// session method's comparisons.
+// referer. A live candidate delegates to unitInGroupWith
+// (Unit.cpp:12126/12155), which resolves the referer through its
+// charmer-or-owner-or-self — an owned/charmed referer takes its owner's
+// group, a wild referer takes the TREAT_AS_RAID_UNIT cross arm against
+// players and the same-faction arm against creatures. A static DB
+// candidate with no live unit falls back to those same arms over the
+// candidate fields. refererGUID is the looked-up referer (it can differ
+// from m.GUID under the low/entry fallback form), matching the session
+// method's comparisons.
 func (s *Server) motionChainRefererScope(m *creatureMotion, refererGUID uint64) friendlyRefererScope {
 	if s == nil || m == nil {
 		return friendlyRefererScope{}
 	}
-	owner := m.OwnerGUID
-	if owner == 0 {
-		owner = m.CharmOwnerGUID
-	}
-	if owner != 0 {
+	if owner := creatureCharmerOrOwnerGUID(m); owner != 0 {
 		if ownerSession := s.findSessionByGUID(owner); ownerSession != nil && ownerSession.player != nil {
 			_, party, raid, inGroup := groupMembershipSnapshot(s, ownerSession.groupID, owner)
-			return playerGroupScope(refererGUID, party, raid, inGroup, 0)
+			return playerGroupScope(s, m.Map, m.InstanceID, refererGUID, party, raid, inGroup, 0)
 		}
 	}
-	refFaction := m.Faction
 	scope := friendlyRefererScope{}
-	sameFaction := func(c friendlyCandidate) bool {
-		return c.guid == refererGUID || (!c.isPlayer && c.faction == refFaction)
+	memberOf := func(c friendlyCandidate) bool {
+		if c.guid == refererGUID {
+			return true
+		}
+		// Static fallback: a TREAT_AS_RAID_UNIT referer is in
+		// party/raid with any player (and any creature resolving to
+		// one); otherwise only a wild creature of the same faction.
+		if m.TypeFlags&creatureTypeFlagTreatAsRaidUnit != 0 &&
+			(c.isPlayer || procActorIsPlayerGUID(c.ownerGUID)) {
+			return true
+		}
+		return !c.isPlayer && c.ownerGUID == 0 && c.faction == m.Faction
 	}
-	scope.inParty = sameFaction
-	scope.inRaid = sameFaction
+	live := func(c friendlyCandidate) bool {
+		if ts := s.findSessionByGUID(c.guid); ts != nil && ts.player != nil {
+			return true
+		}
+		return s.findCreatureMotion(m.Map, m.InstanceID, c.guid) != nil
+	}
+	scope.inParty = func(c friendlyCandidate) bool {
+		if live(c) {
+			return s.unitInGroupWith(m.Map, m.InstanceID, refererGUID, c.guid, false)
+		}
+		return memberOf(c)
+	}
+	scope.inRaid = func(c friendlyCandidate) bool {
+		if live(c) {
+			return s.unitInGroupWith(m.Map, m.InstanceID, refererGUID, c.guid, true)
+		}
+		return memberOf(c)
+	}
 	return scope
 }
 

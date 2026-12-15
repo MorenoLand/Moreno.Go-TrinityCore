@@ -473,7 +473,7 @@ func (s *Server) creatureAttackPlayerPasses(m *creatureMotion, attacker, ts *ses
 		}
 		// Same-group term (Object.cpp:2748-2751): the owner's group/raid
 		// reads friendly, so the pet cannot attack into it.
-		if attacker.sameGroupAs(ts, false) || attacker.sameGroupAs(ts, true) {
+		if attacker.sameRaidGroupAs(ts) {
 			return false
 		}
 		// FFA term (Object.cpp:2753-2754): both sides FFA-flagged are
@@ -718,8 +718,9 @@ func (s *Server) creatureTargetHostileTo(m *creatureMotion, targetGUID uint64) b
 // playerOwnedCreatureAssistPvPBlocked), and the PvC type-flags arm. No-bridge: the dead and GM terms (outcome-equivalent with the
 // bridged CheckTarget arms), CanSeeOrDetect, UNIT_STATE_UNATTACKABLE,
 // UNIT_FLAG_NOT_SELECTABLE, the immunity flags, the caster-on-vehicle
-// exemption, and the npcbot arms. The target-side IsPvP term of the PvC arm
-// has no creature-side Go model and fails open.
+// exemption, and the npcbot arms. The target-side IsPvP term of the PvC
+// arm reads the target motion's PvP byte (motion.PVPFlags, the
+// Unit::IsPvP twin lua IsPvPFlagged reads).
 func (s *Server) creatureExplicitAssistPasses(m *creatureMotion, attacker *session, spell wotlk.Spell, targetGUID uint64) bool {
 	// Can always assist self (Object.cpp:3092).
 	if targetGUID == m.GUID {
@@ -753,59 +754,61 @@ func (s *Server) creatureExplicitAssistPasses(m *creatureMotion, attacker *sessi
 				return !playerOwnedCreatureAssistPvPBlocked(attacker, targetOwner)
 			}
 		}
-		// PvC arm (Object.cpp:3172-3180): a player-controlled caster
+		// PvC arm (Object.cpp:3172-3183): a player-controlled caster
 		// assists a creature only with the raid-unit/can-assist type
-		// flags, unless the spell ignores the immune flag.
-		if spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 {
+		// flags, unless the spell ignores the immune flag or the
+		// target IsPvP (Object.cpp:3179).
+		if spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 && tm.PVPFlags&pvpFlagPvP == 0 {
 			return tm.TypeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) != 0
 		}
 	}
 	return true
 }
 
-// creatureInPartyWith / creatureInRaidWith mirror the PARTY/RAID membership
-// terms of Unit::IsInPartyWith / Unit::IsInRaidWith (Unit.cpp:12126/12152):
-// u1 is the caster's charmer-or-owner-or-self, u2 the target's; both
-// players compare groups, a player+unit pair passes on
-// TREAT_AS_RAID_UNIT, and a unit+unit pair passes on equal faction
-// templates (Unit::GetFaction is UNIT_FIELD_FACTIONTEMPLATE, Unit.h:906).
-// The npcbot arms have no Go model.
+// creatureInPartyWith / creatureInRaidWith are the PARTY/RAID membership
+// terms of Unit::IsInPartyWith / Unit::IsInRaidWith (Unit.cpp:12126/12155)
+// for a creature caster, via unitInGroupWith: the caster resolves through
+// its charmer-or-owner-or-self there, so the affecting-player session
+// (attacker) is not needed separately.
 func (s *Server) creatureInPartyWith(m *creatureMotion, attacker *session, targetGUID uint64) bool {
-	return s.creatureInGroupWith(m, attacker, targetGUID, false)
+	return s.unitInGroupWith(m.Map, m.InstanceID, m.GUID, targetGUID, false)
 }
 
 func (s *Server) creatureInRaidWith(m *creatureMotion, attacker *session, targetGUID uint64) bool {
-	return s.creatureInGroupWith(m, attacker, targetGUID, true)
+	return s.unitInGroupWith(m.Map, m.InstanceID, m.GUID, targetGUID, true)
 }
 
-func (s *Server) creatureInGroupWith(m *creatureMotion, attacker *session, targetGUID uint64, raid bool) bool {
-	if targetGUID == m.GUID {
-		return true
-	}
-	var u1Player *session
-	var u1Motion *creatureMotion
-	if attacker != nil {
-		u1Player = attacker
-	} else {
-		u1Motion = m
-	}
-	var u2Player *session
-	var u2Motion *creatureMotion
-	if ts := s.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
-		u2Player = ts
-	} else if tm := s.findCreatureMotion(m.Map, m.InstanceID, targetGUID); tm != nil {
-		if os := s.findSessionByGUID(tm.OwnerGUID); tm.OwnerGUID != 0 && os != nil {
-			u2Player = os
-		} else {
-			u2Motion = tm
-		}
-	} else {
+// unitInGroupWith mirrors Unit::IsInPartyWith (Unit.cpp:12126, raid=false)
+// and Unit::IsInRaidWith (Unit.cpp:12155, raid=true) for a unit GUID pair
+// in one instance: self passes, both sides resolve through
+// charmer-or-owner-or-self (GetCharmerOrOwnerOrSelf, Object.cpp:2218),
+// player-player compares the live group (same subgroup for party,
+// IsInSameGroupWith Player.cpp:2536; same group for raid,
+// IsInSameRaidWith Player.cpp:2543, neither with a raid-flag check), a
+// player-creature pair passes on TREAT_AS_RAID_UNIT in either direction
+// for BOTH party and raid, and a creature-creature pair on equal faction
+// (UNIT_FIELD_FACTIONTEMPLATE). The npcbot arms need no separate leg in
+// the Go model: a live bot is a creature motion whose OwnerGUID is its
+// owner player (npcbots_runtime.go), so it resolves to that player above
+// exactly as the C++ bot-owner recursion resolves it. An endpoint that
+// is not live fails; a charmer/owner that is not live falls back to the
+// unit itself, as GetCharmerOrOwner's null lookup does in C++.
+func (s *Server) unitInGroupWith(mapID, instanceID uint32, aGUID, bGUID uint64, raid bool) bool {
+	if s == nil || aGUID == 0 || bGUID == 0 {
 		return false
 	}
+	if aGUID == bGUID {
+		return true
+	}
+	u1, u1Player, u1Motion := s.groupWithEndpoint(mapID, instanceID, aGUID)
+	u2, u2Player, u2Motion := s.groupWithEndpoint(mapID, instanceID, bGUID)
+	if u1 == 0 || u2 == 0 {
+		return false
+	}
+	if u1 == u2 {
+		return true
+	}
 	if u1Player != nil && u2Player != nil {
-		if u1Player == u2Player {
-			return true
-		}
 		if raid {
 			return u1Player.sameRaidGroupAs(u2Player)
 		}
@@ -820,54 +823,43 @@ func (s *Server) creatureInGroupWith(m *creatureMotion, attacker *session, targe
 	return u1Motion != nil && u2Motion != nil && u1Motion.Faction == u2Motion.Faction
 }
 
-// unitIsInRaidWith mirrors Unit::IsInRaidWith (Unit.cpp:12155) for a
-// caster/target GUID pair in one instance: self passes, both sides
-// resolve through charmer-or-owner-or-self (GetCharmerOrOwnerOrSelf,
-// Object.cpp:2218), player-player compares the live group with no
-// raid-flag check (sameRaidGroupAs: IsInSameRaidWith is same-group only,
-// Player.cpp:2543), a player-creature pair passes on
-// TREAT_AS_RAID_UNIT, and a creature-creature pair on equal faction
-// (UNIT_FIELD_FACTIONTEMPLATE). The npcbot arms have no Go model. A
-// charmed player has no Go charmer record (lua_player.go GetCharmerGUID
-// reads 0), so a player always resolves to itself; an endpoint whose
-// charmer/owner is not live reads as unresolvable and fails.
-func (s *Server) unitIsInRaidWith(mapID uint32, instanceID uint32, casterGUID, targetGUID uint64) bool {
-	if casterGUID == 0 || targetGUID == 0 {
-		return false
-	}
-	if casterGUID == targetGUID {
-		return true
-	}
-	u1, u1Player, u1Motion := s.raidWithEndpoint(mapID, instanceID, casterGUID)
-	u2, u2Player, u2Motion := s.raidWithEndpoint(mapID, instanceID, targetGUID)
-	if u1 == u2 {
-		return true
-	}
-	if u1Player != nil && u2Player != nil {
-		return u1Player.sameRaidGroupAs(u2Player)
-	}
-	if u1Player != nil && u2Motion != nil {
-		return u2Motion.TypeFlags&creatureTypeFlagTreatAsRaidUnit != 0
-	}
-	if u2Player != nil && u1Motion != nil {
-		return u1Motion.TypeFlags&creatureTypeFlagTreatAsRaidUnit != 0
-	}
-	return u1Motion != nil && u2Motion != nil && u1Motion.Faction == u2Motion.Faction
+// unitIsInPartyWith is Unit::IsInPartyWith (Unit.cpp:12126) via
+// unitInGroupWith.
+func (s *Server) unitIsInPartyWith(mapID, instanceID uint32, casterGUID, targetGUID uint64) bool {
+	return s.unitInGroupWith(mapID, instanceID, casterGUID, targetGUID, false)
 }
 
-// raidWithEndpoint resolves one side of Unit::IsInRaidWith to its
+// unitIsInRaidWith is Unit::IsInRaidWith (Unit.cpp:12155) via
+// unitInGroupWith.
+func (s *Server) unitIsInRaidWith(mapID, instanceID uint32, casterGUID, targetGUID uint64) bool {
+	return s.unitInGroupWith(mapID, instanceID, casterGUID, targetGUID, true)
+}
+
+// groupWithEndpoint resolves one side of unitInGroupWith to its
 // charmer-or-owner-or-self GUID plus its live player session or creature
-// motion, or (guid, nil, nil) when the endpoint itself is not live.
-func (s *Server) raidWithEndpoint(mapID uint32, instanceID uint32, guid uint64) (uint64, *session, *creatureMotion) {
+// motion, or (0, nil, nil) when the endpoint itself is not live. A
+// charmed player resolves through playerState.CharmerGUID
+// (UNIT_FIELD_CHARMEDBY); a creature through creatureCharmerOrOwnerGUID.
+// A charmer/owner that does not resolve live leaves the unit itself as
+// the endpoint (GetCharmerOrOwner returns null, OrSelf keeps self).
+func (s *Server) groupWithEndpoint(mapID, instanceID uint32, guid uint64) (uint64, *session, *creatureMotion) {
 	if ts := s.findSessionByGUID(guid); ts != nil && ts.player != nil {
+		if charmer := ts.player.CharmerGUID; charmer != 0 && charmer != guid {
+			if cs := s.findSessionByGUID(charmer); cs != nil && cs.player != nil {
+				return charmer, cs, nil
+			}
+			if cm := s.findCreatureMotion(mapID, instanceID, charmer); cm != nil {
+				return charmer, nil, cm
+			}
+		}
 		return guid, ts, nil
 	}
 	tm := s.findCreatureMotion(mapID, instanceID, guid)
 	if tm == nil {
-		return guid, nil, nil
+		return 0, nil, nil
 	}
 	resolved := creatureCharmerOrOwnerGUID(tm)
-	if resolved == 0 {
+	if resolved == 0 || resolved == guid {
 		return guid, nil, tm
 	}
 	if ts := s.findSessionByGUID(resolved); ts != nil && ts.player != nil {
@@ -876,7 +868,7 @@ func (s *Server) raidWithEndpoint(mapID uint32, instanceID uint32, guid uint64) 
 	if om := s.findCreatureMotion(mapID, instanceID, resolved); om != nil {
 		return resolved, nil, om
 	}
-	return resolved, nil, nil
+	return guid, nil, tm
 }
 
 // creatureTargetOnCasterVehicle mirrors the TARGET_FLAG_UNIT_PASSENGER arm
@@ -958,7 +950,7 @@ func (s *Server) creatureHostileToCreature(m, tm *creatureMotion) bool {
 // playerHostileToUnit mirrors WorldObject::IsHostileTo from the player side
 // (Object.cpp:2708-2792) for a unit target identified by its faction
 // template id: with a reputation row on the target's faction the verdict is
-// the contested term or the at-war term (anything else reads friendly, so
+// the at-war term (anything else reads friendly, so
 // the template term never runs); without one the faction template term
 // decides (hostile, or HOSTILE_BY_DEFAULT on the player's template). The
 // forced-rank arm has no Go model and is skipped.
@@ -974,9 +966,13 @@ func (s *Server) playerHostileToUnit(ts *session, targetFactionTemplate uint32) 
 		return false
 	}
 	if s.factionCanHaveReputation(tpl.Faction) {
-		if s.creatureContestedHostile(targetFactionTemplate, ts) {
-			return true
-		}
+		// No contested-guard term in this direction: the
+		// GetFactionReactionTo contested check (Object.cpp:2806-2809)
+		// reads the reacting unit's template against the target's
+		// affecting player, so it fires creature->player, not
+		// player->creature (the IsValidAttackTarget exactly-one arm,
+		// Object.cpp:3041-3043, is the player-side exception and
+		// lives in playerAttackCreaturePasses).
 		return s.playerAtWarWith(ts, targetFactionTemplate)
 	}
 	playerTpl, playerFound, playerErr := s.Data.FactionTemplate(ts.effectiveFactionTemplate(ts.player.Race))

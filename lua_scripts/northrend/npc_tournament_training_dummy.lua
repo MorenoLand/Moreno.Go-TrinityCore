@@ -10,9 +10,10 @@
 -- the dummy arms for all three entries. The melee/ranged legs it
 -- documents as unmodelable were stale — C++ has an ungated
 -- thrust-credit cast (33229) and a vulnerable-gated break-shield
--- credit cast (33243); only the 62709 vehicle-base counterattack
--- leg stays out (the aura-stack recast leg is now ported,
--- see arm 1 below).
+-- credit cast (33243); the 62709 vehicle-base counterattack leg
+-- is ported below (caster:GetVehicleBase is bridged,
+-- lua_player.go GetVehicleBase; the old "no vehicle-base bridge"
+-- note was stale).
 -- Entries (TournamentDummy enum, zone_icecrown.cpp:169-191,
 -- C++-verifiable): NPC_CHARGE_TARGET = 33272,
 -- NPC_MELEE_TARGET = 33229, NPC_RANGED_TARGET = 33243.
@@ -44,8 +45,11 @@
 -- DoCast(unitCaster, 62658 SPELL_CHARGE_CREDIT, true);
 -- 33229: 62544 SPELL_PLAYER_THRUST -> DoCast(unitCaster,
 -- 62672 SPELL_MELEE_CREDIT, true), UNGATED (C++ has no
--- isVulnerable gate on the melee arm); the 62709 counterattack on
--- the caster's vehicle base stays out (no vehicle-base bridge);
+-- isVulnerable gate on the melee arm), then the 62709
+-- counterattack on the caster's vehicle base when seated
+-- (GetVehicleBase, zone_icecrown.cpp:253-254; a player base
+-- resolves too — C++ reads GetVehicleBase, not the creature-only
+-- GetVehicleCreatureBase);
 -- 33243: 62626 SPELL_PLAYER_BREAK_SHIELD, isVulnerable-gated ->
 -- DoCast(unitCaster, 62673 SPELL_RANGED_CREDIT, true).
 -- creature:CastSpell(caster, spell, true) convention (zuljin
@@ -65,7 +69,7 @@
 -- the old "unbridged evade machine" note was stale). The evade ->
 -- Reset defend re-arm IS modeled (ev23 then ev2 both re-arm —
 -- see the ev2 registration note below).
--- Unmodeled: the 62709 counterattack; npc_argent_valiant's charge /
+-- Unmodeled: npc_argent_valiant's charge /
 -- shield-breaker combat timers (UpdateAI — entry 33448 TDB-verified;
 -- its DamageTaken kill-credit machine is ported in
 -- npc_argent_valiant.lua); npc_guardian_pavilion (MoveInLineOfSight
@@ -90,6 +94,7 @@ local SPELL_RANGED_CREDIT = 62673
 local SPELL_PLAYER_THRUST = 62544
 local SPELL_PLAYER_BREAK_SHIELD = 62626
 local SPELL_PLAYER_CHARGE = 62874
+local SPELL_COUNTERATTACK = 62709
 local SPELL_RANGED_DEFEND = 62719
 local SPELL_CHARGE_DEFEND = 64100
 
@@ -184,6 +189,10 @@ local function dummySpellHit(event, creature, caster, spellId)
     elseif entry == ENTRY_MELEE_TARGET then
         if spellId == SPELL_PLAYER_THRUST and caster then
             creature:CastSpell(caster, SPELL_MELEE_CREDIT, true)
+            local vehicleBase = caster:GetVehicleBase()
+            if vehicleBase then
+                creature:CastSpell(vehicleBase, SPELL_COUNTERATTACK, true)
+            end
         end
     elseif entry == ENTRY_RANGED_TARGET then
         if spellId == SPELL_PLAYER_BREAK_SHIELD and vulnerable[guid] and caster then

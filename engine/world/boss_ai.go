@@ -5706,6 +5706,31 @@ func (s *Server) creatureEffectTaunt(ctx context.Context, m *creatureMotion, spe
 	}
 }
 
+// summonerPvPByte is the summoner motion's whole UNIT_FIELD_BYTES_2
+// PvP byte for the SetMinion copy (Unit.cpp:6089-6090). A known motion
+// byte (charm/FFA/sanctuary/fan-out write) is verbatim; an unknown one
+// reads the Creature::InitEntry seed (Creature.cpp:615-616): PvP
+// exactly when the faction template carries
+// FACTION_TEMPLATE_FLAG_PVP (0x800), matching seedCreaturePvPByte for
+// a summoner whose spawn overlay never stamped the motion.
+func (s *Server) summonerPvPByte(m *creatureMotion) uint8 {
+	if m == nil {
+		return 0
+	}
+	s.motionMu.Lock()
+	flags, known, faction := m.PVPFlags, m.PVPFlagsKnown, m.Faction
+	s.motionMu.Unlock()
+	if known {
+		return flags
+	}
+	if s.Data != nil && faction != 0 {
+		if tpl, found, err := s.Data.FactionTemplate(faction); err == nil && found && tpl.Flags&0x00000800 != 0 {
+			return pvpFlagPvP
+		}
+	}
+	return 0
+}
+
 // creatureEffectSummonType mirrors Spell::EffectSummonType
 // (SpellEffects.cpp:2194-2440) for a creature caster: the HIT-mode arm that
 // spawns the effect's MiscValue creature entry at the cast's dest position
@@ -5805,10 +5830,23 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				return nil
 			}
 			if guardian || minion || summonPropertiesControllableGuardian(props) {
+				// Guardian/Puppet/Minion are all Minion subclasses
+				// (Object.cpp:1895-1936 mask switch), so Minion::InitStats
+				// runs SetMinion and its whole-PvP-byte copy from the
+				// summoner (Unit.cpp:6089-6090) for every shape stamped
+				// here. The funnel already sent the create block (with
+				// the faction seed), so the copy lands on the motion for
+				// later updates/visibility re-entry, not the initial
+				// create — the handleSummonTypeTemp delta (pets.go).
+				// Plain TempSummons (wild/ally default, vehicle title)
+				// take no copy; their byte stays the faction seed.
+				summonerByte := s.summonerPvPByte(m)
 				s.motionMu.Lock()
 				summoned.IsGuardian = guardian
 				summoned.IsMinion = minion
 				summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
+				summoned.PVPFlags = summonerByte
+				summoned.PVPFlagsKnown = true
 				s.motionMu.Unlock()
 			}
 			// Map::SummonCreature (Object.cpp:1897-1947) mints Totem
@@ -5817,8 +5855,15 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			// neither can hold a threat list; the GUID registry below stays
 			// totem-title-only (the lightwell charge mechanic has no model).
 			if props.Title == summonTitleTotem || props.Title == summonTitleLightwell {
+				// Totem : Minion (Totem.h:38), so the SetMinion
+				// whole-PvP-byte copy (Unit.cpp:6089-6090) runs for
+				// totem/lightwell shapes too, which the guardian/minion
+				// mask stamp above does not cover.
+				summonerByte := s.summonerPvPByte(m)
 				s.motionMu.Lock()
 				summoned.IsTotem = true
+				summoned.PVPFlags = summonerByte
+				summoned.PVPFlagsKnown = true
 				s.motionMu.Unlock()
 			}
 			log := protocol.NewBuffer(32)
@@ -6091,10 +6136,16 @@ func (s *Server) creatureEffectSummonPet(ctx context.Context, m *creatureMotion,
 			continue
 		}
 		if guardian, minion := summonPropertiesMasks(props); guardian || minion || summonPropertiesControllableGuardian(props) {
+			// Minion-subclass shape: SetMinion copies the summoner's
+			// whole PvP byte (Unit.cpp:6089-6090), as in spawnOne above;
+			// the funnel create already went out with the faction seed.
+			summonerByte := s.summonerPvPByte(m)
 			s.motionMu.Lock()
 			summoned.IsGuardian = guardian
 			summoned.IsMinion = minion
 			summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
+			summoned.PVPFlags = summonerByte
+			summoned.PVPFlagsKnown = true
 			s.motionMu.Unlock()
 		}
 		if props.Control == summonCategoryAlly {
@@ -11087,43 +11138,17 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 			enemySet[tm.guid] = struct{}{}
 		}
 	}
-	// PARTY/RAID membership resolves through the caster's owner
-	// (Unit::IsInPartyWith, Unit.cpp:12126): a wild caster has no group,
-	// so only itself passes; a pet/charmed caster's owner's group decides.
-	ownerGUID := m.OwnerGUID
-	if ownerGUID == 0 {
-		ownerGUID = m.CharmOwnerGUID
-	}
-	var partyMembers, raidMembers map[uint64]struct{}
-	var inGroup bool
-	if ownerSess := s.findSessionByGUID(ownerGUID); ownerSess != nil {
-		_, partyMembers, raidMembers, inGroup = ownerSess.friendlyGroupSnapshot()
-	}
-	memberOf := func(guid uint64, members map[uint64]struct{}) bool {
-		if _, ok := members[guid]; ok {
-			return true
-		}
-		if cm := s.findCreatureMotion(m.Map, m.InstanceID, guid); cm != nil {
-			owner := cm.OwnerGUID
-			if owner == 0 {
-				owner = cm.CharmOwnerGUID
-			}
-			_, ok := members[owner]
-			return ok
-		}
-		return false
-	}
+	// PARTY/RAID membership is Unit::IsInPartyWith/IsInRaidWith
+	// (Unit.cpp:12126/12155) from the caster via unitInGroupWith: a
+	// wild caster is in party/raid with same-faction creatures and
+	// with any player when it carries TREAT_AS_RAID_UNIT; an
+	// owned/charmed caster resolves through its owner. The cast-time
+	// twin of updateCreatureDynobjTargetMap (dynamic_spells.go).
 	inParty := func(guid uint64) bool {
-		if guid == m.GUID {
-			return true
-		}
-		return inGroup && memberOf(guid, partyMembers)
+		return s.unitInGroupWith(m.Map, m.InstanceID, m.GUID, guid, false)
 	}
 	inRaid := func(guid uint64) bool {
-		if guid == m.GUID {
-			return true
-		}
-		return inGroup && memberOf(guid, raidMembers)
+		return s.unitInGroupWith(m.Map, m.InstanceID, m.GUID, guid, true)
 	}
 	masks := dynobjTargetMasks(effects, enemySet, friendlySet, defaultSet, inParty, inRaid)
 	for _, vs := range players {
@@ -24445,9 +24470,9 @@ func init() {
 	// DoAction / summon / vehicle / unit-state bridges);
 	// SpellHitTarget Talk(EMOTE_PURSUE 12, passenger) — no
 	// vehicle bridge; boss_flame_leviathan_seat (33114 local
-	// enum — PassengerBoarded -> leviathan AI Talk
-	// (SAY_PLAYER_RIDING 10) — no vehicle bridge; no
-	// registration); boss_flame_leviathan_defense_turret
+	// enum — PassengerBoarded PORTED in the Lua file via
+	// RegisterVehicleEvent 5/6: leviathan Talk(SAY_PLAYER_RIDING
+	// 10) + turret/device flag legs); boss_flame_leviathan_defense_turret
 	// (33142 ulduar.h — no Talk arms; no registration);
 	// boss_flame_leviathan_defense_cannon (no Talk arms; no
 	// registration); boss_flame_leviathan_overload_device

@@ -374,7 +374,10 @@ func partyMemberStatsReplayState(ctx context.Context, requester, target *session
 			status |= memberStatusDead
 		}
 	}
-	if tp.PlayerFlags&0x02 != 0 {
+	// MEMBER_STATUS_PVP reads IsPvP() (GroupHandler.cpp:759-760), the
+	// unit PvP byte — not PLAYER_FLAGS bit 0x02. The group.go twins
+	// already read PVPFlags; this replay copy had drifted.
+	if tp.PVPFlags&0x01 != 0 {
 		status |= memberStatusPvP
 	}
 	if tp.PVPFlags&0x04 != 0 {

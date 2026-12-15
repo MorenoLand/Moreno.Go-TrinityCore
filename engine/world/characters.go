@@ -1461,10 +1461,10 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 			}
 		}
 	}
-	if s.server.Config.GameType == 16 && s.security == 0 && s.player.ExtraFlags&playerExtraGMOn == 0 && s.player.PlayerFlags&playerFlagGM == 0 && s.player.PlayerFlags&playerFlagResting == 0 {
-		s.player.PVPFlags |= 0x04
-		s.sendPlayerUpdate()
-	}
+	// No login FFA re-arm here: Player::UpdatePvPState (Player.cpp:22153)
+	// is the only FFA seeder, and the applyZoneState pass above already
+	// ran it with the NoPvP/GM gates — re-adding the byte here flagged
+	// sanctuary/capital logins FFA whenever the resting flag was clear.
 	if s.player.PlayerFlags&playerFlagContestedPVP != 0 {
 		s.contestedPVPEnd = time.Now().Add(30 * time.Second)
 	}
@@ -1689,9 +1689,11 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 	}
 	// Player::UpdatePvPState (Player.cpp:22163-22164, 22171-22172): the FFA
 	// byte fans out to controlled units on the transition — whole-byte set
-	// on entry, bit-only clear on exit (fanOutBytes2FlagToControlled).
+	// on entry, bit-only clear on exit (fanOutFFAFlagToControlledUnits).
+	// Npcbots are not in m_Controlled, so they take no part here; their
+	// byte syncs whole from UpdatePvPForBots on the next UpdatePvP.
 	if oldFlags&0x04 != state.PVPFlags&0x04 && s.server != nil {
-		s.server.fanOutBytes2FlagToControlled(state.Map, state.InstanceID, s.playerGUID, pvpFlagFFA, state.PVPFlags&0x04 != 0)
+		s.fanOutFFAFlagToControlledUnits(state.PVPFlags&0x04 != 0)
 	}
 	// Player::UpdateArea (Player.cpp:7171): leaving an FFA arena
 	// validates attackers and the own target — attackers that were
@@ -1711,9 +1713,13 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 		// player keeps it until the 5-minute toggle-off timer fires
 		// (Player::UpdatePvPFlag, Player.cpp:20768; the creaturemotion expiry
 		// tick), which is what the pvpEnd countdown below models.
-		if state.PlayerFlags&playerFlagInPVP != 0 || (hostile && state.PlayerFlags&playerFlagGM == 0) {
-			s.setPvPFlag(true)
-		}
+		// No IN_PVP re-arm and no GM gate here: UpdatePvPState
+		// (Player.cpp:22153-22187) reads neither PLAYER_FLAGS_IN_PVP
+		// (InitPvP at load is its only seeder, player_state.go) nor
+		// IsGameMaster on the hostile arm — a GM in a hostile area
+		// flags like anyone else, and a manual-flag player whose byte
+		// expired via UpdatePvPFlag stays unflagged in friendly areas
+		// until a hostile area or a fresh toggle re-flags them.
 		s.pvpHostile = hostile
 		// Player::UpdatePvPState (Player.cpp:22153): hostile areas force PvP on
 		// (UpdatePvP(true, true) = SetPvP(true) + EndTimer = 0) when the player is
@@ -1772,10 +1778,9 @@ func (s *session) applyZoneState(ctx context.Context, state *playerState, zoneID
 // setPvPFlag ports the Unit::SetPvP leg of Player::SetPvP
 // (Player.cpp:22189-22194): the player's own PvP byte flips and the
 // same state fans out to controlled units (charmed + minions, the
-// fanOutBytes2FlagToControlled enumeration). C++ fans out on every
-// SetPvP call, so the fan-out runs even when the player's own bit is
-// already in the target state. The player update itself stays with
-// the caller.
+// motionControlledBy enumeration). C++ fans out on every SetPvP call,
+// so the fan-out runs even when the player's own bit is already in
+// the target state. The player update itself stays with the caller.
 func (s *session) setPvPFlag(apply bool) {
 	if s == nil || s.player == nil {
 		return
@@ -1786,9 +1791,68 @@ func (s *session) setPvPFlag(apply bool) {
 		s.player.PVPFlags &^= pvpFlagPvP
 	}
 	if s.server != nil {
-		s.server.fanOutPvPFlagToControlled(s.player.Map, s.player.InstanceID, s.playerGUID, apply)
+		s.fanOutPvPFlagToControlledUnits(apply)
 		s.updatePvPForBots()
 	}
+}
+
+// forEachControlledMotion walks the player's m_Controlled set as Go
+// models it (motionControlledBy: charmed motions plus Minion-shape
+// motions owned by the player, a charmed minion hitting both its
+// charmer's and its original owner's set). C++ walks the ControlList
+// pointers with no map/instance gate, so every motion map is scanned,
+// not just the player's current one. The flat CharmerGUID/OwnerGUID
+// graph the creaturemotion fan-outs use also swept in pure TempSummons
+// (summon-slot only, never in m_Controlled) and npcbot motions
+// (OwnerGUID-stamped but not controlled), and missed a charmed
+// minion's original owner. DELTA: a charmed player minion has no
+// motion record and is missed, as in motionControlledBy.
+func (s *session) forEachControlledMotion(fn func(*creatureMotion)) {
+	if s == nil || s.server == nil || s.playerGUID == 0 {
+		return
+	}
+	s.server.motionMu.Lock()
+	defer s.server.motionMu.Unlock()
+	for _, motions := range s.server.instanceCreatureMotion {
+		for _, motion := range motions {
+			if motionControlledBy(motion, s.playerGUID) {
+				fn(motion)
+			}
+		}
+	}
+}
+
+// fanOutPvPFlagToControlledUnits is the controlled-unit leg of
+// Player::SetPvP (Player.cpp:22189-22194): each controlled unit takes
+// the same PvP state via Unit::SetPvP (Unit.cpp:12254), which
+// sets/clears only the PvP bit — FFA/sanctuary bits survive either
+// way. The fold into creature update values rides
+// applyCreatureMotionToSpawn (PVPFlagsKnown).
+func (s *session) fanOutPvPFlagToControlledUnits(apply bool) {
+	s.forEachControlledMotion(func(motion *creatureMotion) {
+		if apply {
+			motion.PVPFlags |= pvpFlagPvP
+		} else {
+			motion.PVPFlags &^= pvpFlagPvP
+		}
+		motion.PVPFlagsKnown = true
+	})
+}
+
+// fanOutFFAFlagToControlledUnits is the controlled-unit leg of the
+// FFA arms in Player::UpdatePvPState (Player.cpp:22163-22164,
+// 22171-22172): entry overwrites each controlled unit's whole
+// bytes2 byte 1 with UNIT_BYTE2_FLAG_FFA_PVP (SetByteValue, wiping
+// its PvP bit), exit removes just the FFA bit (RemoveByteFlag).
+func (s *session) fanOutFFAFlagToControlledUnits(apply bool) {
+	s.forEachControlledMotion(func(motion *creatureMotion) {
+		if apply {
+			motion.PVPFlags = pvpFlagFFA
+		} else {
+			motion.PVPFlags &^= pvpFlagFFA
+		}
+		motion.PVPFlagsKnown = true
+	})
 }
 
 // clearPvPState ports Player::UpdatePvP(false,false) (Player.cpp:22196-22200):
@@ -1833,10 +1897,13 @@ func (s *session) persistAckPosition() {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.player == nil {
 		return
 	}
-	transportLow := uint64(0)
-	if s.player.TransportGUID != 0 {
-		transportLow = s.player.TransportGUID & 0xFFFFFFFF
-	}
+	// Player::SaveToDB (Player.cpp:19573/19698): transguid is the
+	// GetTransport low GUID — the MO transport only, never the vehicle
+	// base a seated rider's TransportGUID stamp carries
+	// (playerTransportGUID, transports.go). No motionMu/sessionsMu is
+	// held at either persistAckPosition call site, so the resolver's
+	// internal locking is safe here.
+	transportLow := s.server.playerTransportGUID(s.player) & 0xFFFFFFFF
 	_, _ = s.server.CharactersStore.DB.Exec("UPDATE characters SET map = ?, position_x = ?, position_y = ?, position_z = ?, orientation = ?, instance_id = ?, zone = ?, trans_x = ?, trans_y = ?, trans_z = ?, trans_o = ?, transguid = ? WHERE guid = ?",
 		s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, s.player.InstanceID, s.player.Zone, s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO, transportLow, s.playerGUID)
 }
@@ -5294,6 +5361,24 @@ func (s *session) savePositionInDB(ctx context.Context, tx *sql.Tx, mapID uint32
 	return err
 }
 
+// nearTeleportDestTransportGUID resolves the pending near teleport's
+// dest movement transport GUID — a GetTransGUID value, so the vehicle
+// base while the dest seats the player — to the MO transport GUID the
+// characters row's transguid column carries (GetTransport,
+// Player.cpp:19573/19698): the dest GUID itself when it names a live
+// MO transport spawn, else the vehicle base's own transport through
+// the base chain, else 0. Callers hold no motionMu/sessionsMu.
+func (s *session) nearTeleportDestTransportGUID() uint64 {
+	if s == nil || s.server == nil || s.player == nil || s.nearTeleportDest.Movement.Transport == nil {
+		return 0
+	}
+	destGUID := s.nearTeleportDest.Movement.Transport.GUID
+	if spawn, ok := s.server.transportSpawnForGUID(destGUID); ok {
+		return transportGUID(spawn.GUID)
+	}
+	return s.server.resolveTransportGUID(s.player.Map, s.player.InstanceID, destGUID, 0, 0)
+}
+
 func (s *session) savePlayerPosition(ctx context.Context) error {
 	if !s.playerLoaded || s.player == nil {
 		return nil
@@ -5348,11 +5433,16 @@ func (s *session) savePlayerPosition(ctx context.Context) error {
 	var transX, transY, transZ, transO float32
 	if s.nearTeleportPending {
 		if s.nearTeleportDest.Movement.Flags&movementOnTransport != 0 && s.nearTeleportDest.Movement.Transport != nil {
-			transGUID = s.nearTeleportDest.Movement.Transport.GUID
+			// The dest movement transport GUID is a GetTransGUID
+			// value (the vehicle base while seated); the saved
+			// transguid is GetTransport's low GUID
+			// (Player.cpp:19573/19698), so resolve the dest base
+			// to its MO transport before writing it.
+			transGUID = s.nearTeleportDestTransportGUID()
 			transX, transY, transZ, transO = s.nearTeleportDest.Movement.Transport.X, s.nearTeleportDest.Movement.Transport.Y, s.nearTeleportDest.Movement.Transport.Z, s.nearTeleportDest.Movement.Transport.Orientation
 		}
-	} else if s.player.TransportGUID != 0 {
-		transGUID = s.player.TransportGUID
+	} else if playerTransGUID(s.player) != 0 {
+		transGUID = s.server.playerTransportGUID(s.player)
 		transX, transY, transZ, transO = s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO
 	}
 	_, err = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET trans_x = ?, trans_y = ?, trans_z = ?, trans_o = ?, transguid = ? WHERE guid = ?", transX, transY, transZ, transO, transGUID&0xFFFFFFFF, s.player.GUID)
@@ -5451,7 +5541,7 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 		} else {
 			stateCopy.TransportGUID = 0
 			stateCopy.TransportX, stateCopy.TransportY, stateCopy.TransportZ, stateCopy.TransportO = 0, 0, 0, 0
-			stateCopy.TransportSeat = 0
+			stateCopy.TransportSeat = -1
 		}
 		// Player::SaveToDB (Player.cpp:19672-19690): while being teleported
 		// the row carries the teleport destination with instance 0, not the
@@ -5485,9 +5575,23 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 		titles[i] = strconv.FormatUint(uint64(value), 10)
 	}
 	explored := serializeExploredZones(state.ExploredZones)
+	// Player::SaveToDB (Player.cpp:19573/19698): transguid is the
+	// GetTransport low GUID — the MO transport only. The snapshot's
+	// TransportGUID stamp carries the vehicle base while seated (and
+	// the dest movement GUID under a pending near teleport, likewise
+	// a GetTransGUID value), so resolve through playerTransportGUID /
+	// nearTeleportDestTransportGUID instead of masking the stamp: a
+	// gunship cannon rider saves the gunship, not the cannon. The
+	// trans offsets still ride the stamp verbatim, as C++ writes
+	// GetTransOffset beside GetTransport. No motionMu/sessionsMu is
+	// held here, so the resolvers' internal locking is safe.
 	transportLow := uint64(0)
-	if state.TransportGUID != 0 {
-		transportLow = state.TransportGUID & 0xFFFFFFFF
+	if s.nearTeleportPending {
+		if s.nearTeleportDest.Movement.Flags&movementOnTransport != 0 && s.nearTeleportDest.Movement.Transport != nil {
+			transportLow = s.nearTeleportDestTransportGUID() & 0xFFFFFFFF
+		}
+	} else {
+		transportLow = s.server.playerTransportGUID(s.player) & 0xFFFFFFFF
 	}
 	args := []any{state.Name, state.Race, state.Class, state.Gender, state.Level, state.XP, state.Money, state.Skin, state.Face, state.HairStyle, state.HairColor, state.FacialStyle, state.BankBagSlots, state.RestState, state.PlayerFlags, state.Map, state.InstanceID, state.InstanceModeMask, state.X, state.Y, state.Z, state.Orientation, state.TransportX, state.TransportY, state.TransportZ, state.TransportO, transportLow, strings.Join(taxi, " "), state.Cinematic, state.TotalPlayedTime, state.LevelPlayedTime, state.RestBonus, state.LogoutTime, state.LogoutResting, state.ResetTalentsCost, state.ResetTalentsTime, state.ExtraFlags, state.StableSlots, state.AtLogin, state.Zone, s.deathExpireTime, state.TaxiPath, state.ArenaPoints, state.TotalHonorPoints, state.TodayHonorPoints, state.YesterdayHonorPoints, state.TotalKills, state.TodayKills, state.YesterdayKills, state.ChosenTitle, state.KnownCurrency, state.WatchedFaction, state.DrunkenState, state.Health, state.Powers[0], state.Powers[1], state.Powers[2], state.Powers[3], state.Powers[4], state.Powers[5], state.Powers[6], s.latency.Load(), state.TalentGroupsCount, state.ActiveTalentGroup, explored, state.Equipment, state.AmmoID, strings.Join(titles, " ") + " ", state.ActionBars, state.GrantableLevels, online, state.GUID}
 	store := s.server.CharactersStore

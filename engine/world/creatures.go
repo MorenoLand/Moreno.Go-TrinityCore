@@ -107,6 +107,8 @@ type creatureSpawn struct {
 	TransportY             float32
 	TransportZ             float32
 	TransportO             float32
+	TransportSeat          int8 // vehicle seat id (Unit::GetTransSeat); valid only while transportSeatKnown — a GO-transport passenger keeps the MovementInfo default -1
+	transportSeatKnown     bool
 	FlagsExtra             uint32
 	TypeFlags              uint32
 	PowerType              uint32 // live motion PowerType overlay (Unit::UpdateDisplayPower/SetPowerType); 0 = mana
@@ -551,6 +553,64 @@ func (s *Server) maxVisibilityDistanceOverrideForMap(ctx context.Context, mapID 
 	return max
 }
 
+// applyCreatureTransportToSpawn overlays the live vehicle-seat transport
+// leg onto a create spawn: a creature seated on a vehicle carries
+// MOVEMENTFLAG_ONTRANSPORT with the base GUID, seat offsets and seat id
+// in its movement info (VehicleJoinEvent::Execute, Vehicle.cpp:865-869;
+// Unit::BuildMovementPacket writes guid/offset/time/seat), but the sweep
+// spawn only ever stamps TransportGUID for GO-transport passengers, so a
+// late observer saw the seated creature unattached at world coords with
+// seat -1. The motion stamp (stampCreatureVehicleTransport) is the live
+// record; VehicleGUID gates it so a GO passenger's motion transport leg
+// (relocateTransportCreatureMotions, seat unset) never overwrites the
+// frame leg.
+func applyCreatureTransportToSpawn(spawn *creatureSpawn, motion *creatureMotion) {
+	if spawn == nil || motion == nil || motion.VehicleGUID == 0 || motion.TransportGUID == 0 {
+		return
+	}
+	spawn.TransportGUID = motion.TransportGUID
+	spawn.TransportX, spawn.TransportY, spawn.TransportZ, spawn.TransportO = motion.TransportX, motion.TransportY, motion.TransportZ, motion.TransportO
+	spawn.TransportSeat = motion.TransportSeat
+	spawn.transportSeatKnown = true
+}
+
+// seedCreaturePvPByte is the Creature::InitEntry SetPvP seed
+// (Creature.cpp:615-616): byte 1 of UNIT_FIELD_BYTES_2 takes
+// UNIT_BYTE2_FLAG_PVP exactly when the faction template carries
+// FACTION_TEMPLATE_FLAG_PVP (0x800, DBCEnums.h:319). The addon strip in
+// applyCreatureMotionToSpawn zeroes byte 1 and only a script/engine
+// PVPFlagsKnown overlay re-applied it, so PvP-flagged faction creatures
+// (city guards, PvP quest NPCs) created unflagged. A known motion value
+// wins (charm/FFA/sanctuary writes); otherwise the seed also stamps the
+// motion so IsPvPFlagged reads it. spawn.Faction is the post-overlay
+// live faction, which the sweep re-affirms from the template row unless
+// a script set it — the C++ seed reads the template faction at
+// InitEntry, so a scripted pre-create SetFaction is the documented
+// delta.
+func (s *Server) seedCreaturePvPByte(spawn *creatureSpawn, motion *creatureMotion) {
+	if s == nil || spawn == nil {
+		return
+	}
+	if motion != nil && motion.PVPFlagsKnown {
+		spawn.Bytes2 = (spawn.Bytes2 & 0xFFFF00FF) | uint32(motion.PVPFlags)<<8
+		spawn.pvpFlagsKnown = true
+		return
+	}
+	if s.Data == nil || spawn.Faction == 0 {
+		return
+	}
+	tpl, found, err := s.Data.FactionTemplate(spawn.Faction)
+	if err != nil || !found || tpl.Flags&0x00000800 == 0 {
+		return
+	}
+	spawn.Bytes2 = (spawn.Bytes2 & 0xFFFF00FF) | uint32(pvpFlagPvP)<<8
+	spawn.pvpFlagsKnown = true
+	if motion != nil {
+		motion.PVPFlags |= pvpFlagPvP
+		motion.PVPFlagsKnown = true
+	}
+}
+
 func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSpawn) {
 	if s == nil || spawn == nil {
 		return
@@ -586,6 +646,10 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			spawn.PowerType, spawn.UnitClass = motion.PowerType, motion.UnitClass
 			spawn.Powers, spawn.MaxPowers = motion.Powers, motion.MaxPowers
 			spawn.powerKnown = true
+			applyCreatureTransportToSpawn(spawn, motion)
+			s.seedCreaturePvPByte(spawn, motion)
+		} else {
+			s.seedCreaturePvPByte(spawn, nil)
 		}
 		return
 	}
@@ -655,10 +719,8 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			spawn.Bytes2 = (spawn.Bytes2 & 0xFFFFFF00) | uint32(motion.SheathState)
 			spawn.sheathStateKnown = true
 		}
-		if motion.PVPFlagsKnown {
-			spawn.Bytes2 = (spawn.Bytes2 & 0xFFFF00FF) | uint32(motion.PVPFlags)<<8
-			spawn.pvpFlagsKnown = true
-		}
+		s.seedCreaturePvPByte(spawn, motion)
+		applyCreatureTransportToSpawn(spawn, motion)
 		if motion.ShapeshiftFormKnown {
 			// Unit::SetShapeshiftForm byte (Unit.cpp:9159): the live
 			// MOD_SHAPESHIFT form rides byte 3 over the addon strip
@@ -704,6 +766,8 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			spawn.Scale = motion.ScriptScale
 			spawn.scaleKnown = true
 		}
+	} else {
+		s.seedCreaturePvPByte(spawn, nil)
 	}
 }
 
@@ -741,6 +805,74 @@ func filterNewTransportCreaturePassengers(observer *session, spawns []creatureSp
 	return visible
 }
 
+// spellClickFitsUserType is SpellClickInfo::IsFitToRequirements
+// (ObjectMgr.cpp:194-224) for a player clicker: FRIEND (1) is
+// IsFriendlyTo, RAID (2) is IsInRaidWith (same group, any subgroup),
+// PARTY (3) is IsInPartyWith (same subgroup) — the two group arms are
+// distinct and must not collapse (SharedDefines.h:714-718). Every arm
+// resolves against the clickee's summoner when the clickee is a summon
+// (TempSummon::GetSummonerUnit, TemporarySummon.cpp:48-53), else the
+// clickee itself; a summoner that no longer resolves to a live unit
+// (despawned, or a gameobject summoner, whose ToUnit is null) falls
+// back to the clickee, as C++'s null summoner does. Go has no
+// immutable m_summonerGUID: CreatedByGUID is the funnel's summoner
+// stamp (summonTempCreature) and survives a later charm, unlike
+// OwnerGUID, so it is the summoner twin — a script SetCreatorGUID
+// override therefore also moves this gate, the documented delta.
+// Pets carry no CreatedByGUID stamp, so a minion/guardian shape falls
+// back to OwnerGUID (Minion::InitStats sets creator = owner,
+// TemporarySummon.cpp:356). The group arms ride unitInGroupWith, so
+// both sides still resolve through GetCharmerOrOwnerOrSelf
+// (Unit.cpp:12126/12155): a clicker's own summon, pet or charmed unit
+// passes every userType. userType 0 (ANY) and >= SPELL_CLICK_USER_MAX
+// (4, stored despite the load error) pass, the C++ default arm.
+func (s *session) spellClickFitsUserType(motion *creatureMotion, creatureGUID uint64, creatureFaction uint32, userType uint32) bool {
+	if s == nil || s.player == nil || s.server == nil {
+		return false
+	}
+	requirementGUID := creatureGUID
+	faction := creatureFaction
+	if motion != nil {
+		requirementGUID = motion.GUID
+		if faction == 0 {
+			faction = motion.Faction
+		}
+		if motion.IsTempSummon || motion.IsMinion || motion.IsGuardian {
+			summonerGUID := motion.CreatedByGUID
+			if summonerGUID == 0 {
+				summonerGUID = motion.OwnerGUID
+			}
+			if summonerGUID != 0 && summonerGUID != motion.GUID {
+				// GetSummonerUnit resolves on the clickee's map only
+				// (ObjectAccessor::GetWorldObject): a summoner player
+				// who left the map/instance reads as no summoner.
+				summonerLive := true
+				if ts := s.server.findSessionByGUID(summonerGUID); ts != nil && ts.player != nil && (ts.player.Map != s.player.Map || ts.player.InstanceID != s.player.InstanceID) {
+					summonerLive = false
+				}
+				if guid, _, _ := s.server.groupWithEndpoint(s.player.Map, s.player.InstanceID, summonerGUID); summonerLive && guid != 0 {
+					requirementGUID = summonerGUID
+					if ts := s.server.findSessionByGUID(summonerGUID); ts != nil && ts.player != nil {
+						faction = ts.effectiveFactionTemplate(ts.player.Race)
+					} else if sm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, summonerGUID); sm != nil {
+						faction = sm.Faction
+					}
+				}
+			}
+		}
+	}
+	switch userType {
+	case 1: // SPELL_CLICK_USER_FRIEND
+		player := playerPos{Race: s.player.Race, Class: s.player.Class, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
+		return s.server.isFriendlyFaction(faction, player)
+	case 2: // SPELL_CLICK_USER_RAID
+		return requirementGUID != 0 && s.server.unitIsInRaidWith(s.player.Map, s.player.InstanceID, s.playerGUID, requirementGUID)
+	case 3: // SPELL_CLICK_USER_PARTY
+		return requirementGUID != 0 && s.server.unitIsInPartyWith(s.player.Map, s.player.InstanceID, s.playerGUID, requirementGUID)
+	}
+	return true
+}
+
 // canSeeSpellClickOnCreature mirrors Player::CanSeeSpellClickOn (Player.cpp:25749-25762):
 // the UNIT_NPC_FLAG_SPELLCLICK bit is only sent to a player when the creature
 // carries the flag, at least one npc_spellclick_spells row exists for its
@@ -765,20 +897,11 @@ func (s *session) canSeeSpellClickOnCreature(ctx context.Context, clickEntry uin
 		if err := rows.Scan(&spellID, &userType); err != nil || spellID == 0 {
 			continue
 		}
-		// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194-224):
-		// the gate resolves against the clickee's summoner (a summon) or
-		// the clickee itself, through GetCharmerOrOwnerOrSelf.
-		switch userType {
-		case 1: // SPELL_CLICK_USER_FRIEND
-			player := playerPos{Race: s.player.Race, Class: s.player.Class, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
-			if !s.server.isFriendlyFaction(creatureFaction, player) {
-				return false
-			}
-		case 2, 3: // SPELL_CLICK_USER_RAID / SPELL_CLICK_USER_PARTY
-			motion := s.findCreatureMotion(creatureGUID)
-			if motion == nil || !s.server.areaAuraInPartyWith(motion, s.playerGUID) {
-				return false
-			}
+		// SpellClickInfo::IsFitToRequirements (ObjectMgr.cpp:194-224)
+		// via spellClickFitsUserType: RAID and PARTY are distinct arms
+		// resolving against the clickee's summoner.
+		if !s.spellClickFitsUserType(s.findCreatureMotion(creatureGUID), creatureGUID, creatureFaction, userType) {
+			return false
 		}
 		// A conditions failure skips only this row; a later row may
 		// still pass (Player.cpp:25763-25765).
@@ -1034,7 +1157,14 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		block.WriteF32(spawn.TransportZ)
 		block.WriteF32(spawn.TransportO)
 		block.WriteU32(0)
-		block.WriteI8(-1)
+		// GetTransSeat (Object.h:525): the vehicle seat id for a seated
+		// passenger, -1 for a GO-transport passenger (MovementInfo
+		// default seat, MovementInfo.h:40).
+		if spawn.transportSeatKnown {
+			block.WriteI8(spawn.TransportSeat)
+		} else {
+			block.WriteI8(-1)
+		}
 	}
 	block.WriteU32(0)
 	// Create-block speed order (Object.cpp:337-345): WALK, RUN, RUN_BACK, SWIM,
@@ -1075,6 +1205,24 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		}
 	}
 	return block.Bytes()
+}
+
+// monsterMoveTransportSeat resolves the SMSG_MONSTER_MOVE_TRANSPORT seat
+// byte (MoveSplineInit::Launch, MoveSplineInit.cpp:131-136: the packet
+// carries GetTransGUID + GetTransSeat): a creature seated on the named
+// vehicle base sends its seat id; anything else (GO-transport passenger,
+// exit spline after the seat freed) sends the MovementInfo default -1.
+// The broadcast wrappers receive only the transport GUID, so the seat
+// resolves from the mover's motion stamp here.
+func (s *Server) monsterMoveTransportSeat(mapID, instanceID uint32, rawGUID, transportGUID uint64) int8 {
+	if s == nil || transportGUID == 0 {
+		return -1
+	}
+	if motion := s.findCreatureMotion(mapID, instanceID, rawGUID); motion != nil &&
+		motion.VehicleGUID == transportGUID && motion.TransportGUID == transportGUID {
+		return motion.TransportSeat
+	}
+	return -1
 }
 
 // splineFlagFlying is MoveSplineFlag::Flying (0x00002000,
@@ -1126,17 +1274,18 @@ func buildFlightSplineSync(rawGUID uint64, fraction float32) []byte {
 	return packet.Bytes()
 }
 
-func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, facing float32, hasFacing bool, transportGUID uint64, flying bool, animTier int, transportExit bool) []byte {
+func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, facing float32, hasFacing bool, transportGUID uint64, transportSeat int8, flying bool, animTier int, transportExit bool) []byte {
 	packet := protocol.NewBuffer(64)
 	packet.WritePackedGUID(rawGUID)
 	if transportGUID != 0 {
 		// MoveSplineInit::Launch/Stop (MoveSplineInit.cpp:131-136, 181-186):
 		// an on-transport spline switches opcode to SMSG_MONSTER_MOVE_TRANSPORT
 		// and inserts the transport GUID + seat after the mover GUID; the body
-		// is identical. Go models no creature transport seat; C++ defaults an
-		// unseated passenger to -1 (MovementInfo.h:40).
+		// is identical. The seat is GetTransSeat — the vehicle seat id for a
+		// seated creature, -1 for an unseated (GO-transport) passenger
+		// (MovementInfo.h:40); monsterMoveTransportSeat resolves it.
 		packet.WritePackedGUID(transportGUID)
-		packet.WriteI8(-1)
+		packet.WriteI8(transportSeat)
 	}
 	packet.WriteU8(0) // MOVEMENTFLAG2_UNK7
 	packet.WriteF32(startX)
@@ -1206,19 +1355,19 @@ func appendPackXYZ(packet *protocol.Buffer, x, y, z float32) {
 // first control after the start is never written, exactly as C++
 // writes it. A path under 3 points falls back to the single-point
 // writer, preserving its count-1 form.
-func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, points []pathVec, duration uint32, facing float32, hasFacing bool, transportGUID uint64, flying bool, animTier int) []byte {
+func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, points []pathVec, duration uint32, facing float32, hasFacing bool, transportGUID uint64, transportSeat int8, flying bool, animTier int) []byte {
 	if len(points) < 3 {
 		dest := pathVec{startX, startY, startZ}
 		if len(points) > 0 {
 			dest = points[len(points)-1]
 		}
-		return buildMonsterMove(rawGUID, startX, startY, startZ, dest.X, dest.Y, dest.Z, duration, facing, hasFacing, transportGUID, flying, animTier, false)
+		return buildMonsterMove(rawGUID, startX, startY, startZ, dest.X, dest.Y, dest.Z, duration, facing, hasFacing, transportGUID, transportSeat, flying, animTier, false)
 	}
 	packet := protocol.NewBuffer(64 + 4*len(points))
 	packet.WritePackedGUID(rawGUID)
 	if transportGUID != 0 {
 		packet.WritePackedGUID(transportGUID)
-		packet.WriteI8(-1)
+		packet.WriteI8(transportSeat)
 	}
 	packet.WriteU8(0) // MOVEMENTFLAG2_UNK7
 	packet.WriteF32(startX)
@@ -1349,7 +1498,7 @@ func (s *Server) broadcastMonsterMoveMode(mapID uint32, rawGUID uint64, startX, 
 	// only by Creature::SetWalk, Creature.cpp:3017, i.e. persistent walk state).
 	// Go sends the mode packet per walk node so walk-speed splines animate as
 	// walk instead of run-in-place; deliberate client-visible improvement.
-	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, 0, false, transportGUID, false, animTierNone, false)
+	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, 0, false, transportGUID, s.monsterMoveTransportSeat(mapID, 0, rawGUID, transportGUID), false, animTierNone, false)
 	moveOpcode := protocol.OpcodeSMSG_MONSTER_MOVE
 	if transportGUID != 0 {
 		moveOpcode = protocol.OpcodeSMSG_MONSTER_MOVE_TRANSPORT
@@ -1415,7 +1564,7 @@ func (s *Server) broadcastMonsterMoveTransportExitInInstance(mapID, instanceID u
 // other generator sets either flag, so their packets are byte-identical
 // to before.
 func (s *Server) broadcastMonsterMoveFlagsInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, walk bool, facing float32, hasFacing bool, phase uint32, transportGUID uint64, flying bool, animTier int, transportExit bool) {
-	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, facing, hasFacing, transportGUID, flying, animTier, transportExit)
+	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, facing, hasFacing, transportGUID, s.monsterMoveTransportSeat(mapID, instanceID, rawGUID, transportGUID), flying, animTier, transportExit)
 	s.broadcastMonsterMovePacketInInstance(mapID, instanceID, rawGUID, startX, startY, destX, destY, destZ, walk, phase, transportGUID, packet)
 }
 
@@ -1427,7 +1576,7 @@ func (s *Server) broadcastMonsterMoveFlagsInInstance(mapID, instanceID uint32, r
 // routed path instead of a straight line. A 2-point path falls back
 // to the single-point writer (buildMonsterMoveMulti).
 func (s *Server) broadcastMonsterMoveMultiInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ float32, points []pathVec, duration uint32, walk bool, facing float32, hasFacing bool, phase uint32, transportGUID uint64, flying bool, animTier int) {
-	packet := buildMonsterMoveMulti(rawGUID, startX, startY, startZ, points, duration, facing, hasFacing, transportGUID, flying, animTier)
+	packet := buildMonsterMoveMulti(rawGUID, startX, startY, startZ, points, duration, facing, hasFacing, transportGUID, s.monsterMoveTransportSeat(mapID, instanceID, rawGUID, transportGUID), flying, animTier)
 	end := points[len(points)-1]
 	s.broadcastMonsterMovePacketInInstance(mapID, instanceID, rawGUID, startX, startY, end.X, end.Y, end.Z, walk, phase, transportGUID, packet)
 }

@@ -228,8 +228,21 @@ func (s *Server) creatureSetInFront(motion *creatureMotion, tx, ty float32) {
 // Final_Angle arm). The C++ IsStopped()/movespline-Finalized() gate has no
 // spline model in Go; the Moving/MoveEnds proxy (the swing-tick gate,
 // creaturemotion.go:9814) stands in for it, bypassed when force is true.
-// Returns whether the turn ran.
+// On a transport (MOVEMENTFLAG_ONTRANSPORT with a trans GUID) C++ calls
+// DisableTransportPathTransformations (:13677-13678), so ori is a
+// transport-frame angle: the packet's Final_Angle carries it as given
+// and the unit's world orientation is the direct transport's
+// orientation plus ori. Returns whether the turn ran.
 func (s *Server) creatureSetFacingTo(motion *creatureMotion, ori float32, force bool) bool {
+	return s.creatureSetFacing(motion, ori, force, true)
+}
+
+// creatureSetFacing is the shared SetFacingTo/SetFacingToObject launch.
+// transportFrame selects the SetFacingTo reading of ori above; the
+// SetFacingToObject arm passes a world angle (GetAbsoluteAngle needs no
+// transport transform, Unit.cpp:13685-13699), so its slot write and
+// packet facing both carry the world value.
+func (s *Server) creatureSetFacing(motion *creatureMotion, ori float32, force, transportFrame bool) bool {
 	if s == nil || motion == nil {
 		return false
 	}
@@ -239,22 +252,32 @@ func (s *Server) creatureSetFacingTo(motion *creatureMotion, ori float32, force 
 		s.motionMu.Unlock()
 		return false
 	}
-	motion.Orientation = ori
-	guid, mapID, instID := motion.GUID, motion.Map, motion.InstanceID
+	mapID, instID := motion.Map, motion.InstanceID
+	vehicleGUID, stampedGUID, seat := motion.VehicleGUID, motion.TransportGUID, motion.TransportSeat
+	transGUID := creatureTransGUID(motion)
+	s.motionMu.Unlock()
+	worldOri := ori
+	if transportFrame && transGUID != 0 {
+		if direct, ok := s.creatureDirectTransport(mapID, instID, vehicleGUID, stampedGUID, seat); ok && direct.GUID != 0 {
+			worldOri = normalizeOrientation(direct.Orientation + ori)
+		}
+	}
+	s.motionMu.Lock()
+	motion.Orientation = worldOri
+	guid := motion.GUID
 	phase := motion.PhaseMask
-	transportGUID := motion.TransportGUID
 	x, y, z := motion.X, motion.Y, motion.Z
 	s.motionMu.Unlock()
-	s.broadcastMonsterMoveInInstance(mapID, instID, guid, x, y, z, x, y, z, 1000, false, ori, true, phase, transportGUID)
+	s.broadcastMonsterMoveInInstance(mapID, instID, guid, x, y, z, x, y, z, 1000, false, ori, true, phase, transGUID)
 	return true
 }
 
 // creatureSetFacingToObject is Unit::SetFacingToObject
 // (Unit.cpp:13685-13699): the in-place turn to the absolute angle of a
-// target point, via creatureSetFacingTo. The transport leg differs from
-// SetFacingTo in C++ (no DisableTransportPathTransformations call); Go has
-// no such transform, and both overloads ride the same transport-aware
-// monster-move packet, so the distinction is unmodeled.
+// target point. The transport leg differs from SetFacingTo in C++ (no
+// DisableTransportPathTransformations call): the angle is a world
+// angle even on a transport, so it rides creatureSetFacing's world
+// arm rather than the transport-frame one.
 func (s *Server) creatureSetFacingToObject(motion *creatureMotion, tx, ty float32, force bool) bool {
 	if s == nil || motion == nil {
 		return false
@@ -263,7 +286,7 @@ func (s *Server) creatureSetFacingToObject(motion *creatureMotion, tx, ty float3
 	mx, my := motion.X, motion.Y
 	s.motionMu.Unlock()
 	angle := float32(math.Atan2(float64(ty-my), float64(tx-mx)))
-	return s.creatureSetFacingTo(motion, angle, force)
+	return s.creatureSetFacing(motion, angle, force, false)
 }
 
 // unitCanSwimMotion is Unit::CanSwim (Unit.cpp:13318-13330) for a creature

@@ -3115,7 +3115,7 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		// respawned creature behind the stepCreatureMotion gate.
 		motion.TransportGUID = 0
 		motion.TransportX, motion.TransportY, motion.TransportZ, motion.TransportO = 0, 0, 0, 0
-		motion.TransportSeat = 0
+		motion.TransportSeat = -1
 		motion.Moving = false
 		if state == creatureDeathJustDied {
 			motion.Health = 0
@@ -3380,60 +3380,40 @@ func (s *Server) motionMapLocked(mapID, instanceID uint32) map[uint64]*creatureM
 	return s.instanceCreatureMotion[key]
 }
 
-// fanOutBytes2FlagToControlled mirrors the UnitMethods::SetFFA
-// controlled-unit arm (UnitMethods.h:1851-1890, TRINITY leg): the apply
-// arm overwrites each controlled unit's whole bytes2 byte 1 with the
-// flag (C++ SetByteValue, not SetByteFlag), the clear arm removes just
-// the flag bit (RemoveByteFlag). Controlled here is the motion graph Go
-// models: motions whose CharmerGUID or OwnerGUID is the unit (the
-// IsAttackingPlayer downward walk). DELTA: C++ m_Controlled membership
-// (charm + minion) vs Go's flat owner graph may differ for pure summons,
-// which Go cannot separate from minions.
-func (s *Server) fanOutBytes2FlagToControlled(mapID, instanceID uint32, guid uint64, flag uint8, apply bool) {
+// fanOutFFAFlagToControlled is the controlled-unit arm of
+// UnitMethods::SetFFA (UnitMethods.h:1851-1890, TRINITY leg) for a
+// creature unit: apply overwrites each controlled unit's whole
+// bytes2 byte 1 with UNIT_BYTE2_FLAG_FFA_PVP (SetByteValue, wiping
+// its PvP bit), clear removes just the FFA bit (RemoveByteFlag).
+// C++ walks unit->m_Controlled pointers with no map/instance gate,
+// so every motion map is scanned and membership is motionControlledBy
+// (charmed + Minion shapes, a charmed minion hitting both its
+// charmer's and its original owner's set). The flat CharmerGUID/
+// OwnerGUID graph this replaces also swept pure TempSummons
+// (summon-slot only, never in m_Controlled) and npcbot motions
+// (OwnerGUID-stamped but not controlled), missed a charmed minion's
+// original owner, and never left the caller's map/instance. Player
+// SetFFA rides the session twin in characters.go
+// (fanOutFFAFlagToControlledUnits, same enumeration). DELTA: a
+// charmed player minion has no motion record and is missed.
+func (s *Server) fanOutFFAFlagToControlled(guid uint64, apply bool) {
 	if s == nil || guid == 0 {
 		return
 	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
-	for _, motion := range s.motionMapLocked(mapID, instanceID) {
-		if motion == nil || (motion.CharmerGUID != guid && motion.OwnerGUID != guid) {
-			continue
+	for _, motions := range s.instanceCreatureMotion {
+		for _, motion := range motions {
+			if !motionControlledBy(motion, guid) {
+				continue
+			}
+			if apply {
+				motion.PVPFlags = pvpFlagFFA
+			} else {
+				motion.PVPFlags &^= pvpFlagFFA
+			}
+			motion.PVPFlagsKnown = true
 		}
-		if apply {
-			motion.PVPFlags = flag
-		} else {
-			motion.PVPFlags &^= flag
-		}
-		motion.PVPFlagsKnown = true
-	}
-}
-
-// fanOutPvPFlagToControlled is the controlled-unit leg of
-// Player::SetPvP (Player.cpp:22189-22194): every unit the player
-// controls (the fanOutBytes2FlagToControlled enumeration) takes the
-// same PvP state. Unlike the FFA twin above, which overwrites the
-// whole bytes2 byte 1 (SetByteValue), SetPvP sets/clears only the PvP
-// bit (Unit::SetPvP, Unit.cpp:12254: SetByteFlag/RemoveByteFlag), so
-// the apply arm ORs and the clear arm clears just the bit — a
-// controlled creature keeps its FFA/sanctuary bits either way. The
-// fold into the creature update values rides
-// applyCreatureMotionToSpawn (PVPFlagsKnown), as for FFA.
-func (s *Server) fanOutPvPFlagToControlled(mapID, instanceID uint32, guid uint64, apply bool) {
-	if s == nil || guid == 0 {
-		return
-	}
-	s.motionMu.Lock()
-	defer s.motionMu.Unlock()
-	for _, motion := range s.motionMapLocked(mapID, instanceID) {
-		if motion == nil || (motion.CharmerGUID != guid && motion.OwnerGUID != guid) {
-			continue
-		}
-		if apply {
-			motion.PVPFlags |= pvpFlagPvP
-		} else {
-			motion.PVPFlags &^= pvpFlagPvP
-		}
-		motion.PVPFlagsKnown = true
 	}
 }
 
@@ -19506,8 +19486,12 @@ func (s *Server) broadcastMonsterMoveStop(mapID uint32, guid uint64, x, y, z flo
 	}
 	packet.WritePackedGUID(guid)
 	if transportGUID != 0 {
+		// MoveSplineInit::Stop (MoveSplineInit.cpp:181-186) writes
+		// GetTransSeat, not a hardcoded -1: a vehicle-seated creature
+		// stops with its seat id, a GO-transport passenger with the
+		// MovementInfo default -1 (monsterMoveTransportSeat).
 		packet.WritePackedGUID(transportGUID)
-		packet.WriteI8(-1)
+		packet.WriteI8(s.monsterMoveTransportSeat(mapID, 0, guid, transportGUID))
 	}
 	packet.WriteU8(0) // Transport flag
 	packet.WriteF32(x)
@@ -19566,8 +19550,10 @@ func (s *Server) broadcastMonsterMoveStopInInstance(mapID, instanceID uint32, gu
 	}
 	packet.WritePackedGUID(guid)
 	if transportGUID != 0 {
+		// GetTransSeat leg, as on the map-only twin above
+		// (MoveSplineInit.cpp:181-186).
 		packet.WritePackedGUID(transportGUID)
-		packet.WriteI8(-1)
+		packet.WriteI8(s.monsterMoveTransportSeat(mapID, instanceID, guid, transportGUID))
 	}
 	packet.WriteU8(0)
 	packet.WriteF32(x)

@@ -351,6 +351,237 @@ func (s *Server) transportSpawnForGUID(guid uint64) (gameObjectSpawn, bool) {
 	return gameObjectSpawn{}, false
 }
 
+// playerTransGUID is Unit::GetTransGUID (Unit.cpp:12109-12117) for a
+// player: the vehicle base GUID while seated, else the transport GUID,
+// else 0. Go stamps TransportGUID with the vehicle base at board
+// (VehicleJoinEvent, Vehicle.cpp:865-869), so the two fields usually
+// agree while seated; the VehicleGUID-first read keeps the answer
+// right when the stamp is missing or stale (a seatInfo-less board, a
+// teleport ack that cleared the stamp). This is NOT GetTransport: a
+// vehicle rider's trans GUID is the vehicle, never the MO transport
+// the vehicle itself may ride.
+func playerTransGUID(state *playerState) uint64 {
+	if state == nil {
+		return 0
+	}
+	if state.VehicleGUID != 0 {
+		return state.VehicleGUID
+	}
+	return state.TransportGUID
+}
+
+// creatureTransGUID is Unit::GetTransGUID (Unit.cpp:12109-12117) for a
+// creature motion, the playerTransGUID twin. Pure field read: the
+// caller holds motionMu or owns the snapshot, as with the other
+// motion-field reads.
+func creatureTransGUID(motion *creatureMotion) uint64 {
+	if motion == nil {
+		return 0
+	}
+	if motion.VehicleGUID != 0 {
+		return motion.VehicleGUID
+	}
+	return motion.TransportGUID
+}
+
+// resolveTransportGUID is WorldObject::GetTransport (Object.h:518,
+// m_transport) in GUID form: the MO transport the unit is a passenger
+// of, or 0. Boarding a vehicle does not clear m_transport in C++
+// (VehicleJoinEvent stamps only the movement info, Vehicle.cpp:
+// 865-869), so a rider who boarded from a transport deck still reads
+// that transport here even though GetTransGUID reads the vehicle. Go
+// overwrites TransportGUID with the vehicle base at board, losing the
+// underlying transport, so the seated arm recovers it through the
+// base chain: the base's own GetTransport, recursively. The unseated
+// arm accepts only a GUID that resolves to a live MO transport spawn,
+// so a stale vehicle stamp left by an exit leg reads as no transport,
+// as C++'s cleared m_transport does. A rider put into a seat without
+// ever being a transport passenger (a spell ride from off the deck)
+// reads the base's transport here where C++ reads null — the Go model
+// cannot tell the two boardings apart. Depth-capped against vehicle
+// cycles. Takes no motionMu: the base lookups lock internally, so
+// callers must not hold motionMu.
+func (s *Server) resolveTransportGUID(mapID, instanceID uint32, vehicleGUID, stampedGUID uint64, depth int) uint64 {
+	if s == nil || depth > 8 {
+		return 0
+	}
+	if vehicleGUID == 0 {
+		if stampedGUID == 0 {
+			return 0
+		}
+		if spawn, ok := s.transportSpawnForGUID(stampedGUID); ok {
+			return transportGUID(spawn.GUID)
+		}
+		return 0
+	}
+	if base := s.findCreatureMotion(mapID, instanceID, vehicleGUID); base != nil {
+		s.motionMu.Lock()
+		baseVehicle, baseTransport := base.VehicleGUID, base.TransportGUID
+		s.motionMu.Unlock()
+		return s.resolveTransportGUID(mapID, instanceID, baseVehicle, baseTransport, depth+1)
+	}
+	if baseSess := s.findSessionByGUID(vehicleGUID); baseSess != nil && baseSess.player != nil {
+		return s.resolveTransportGUID(mapID, instanceID, baseSess.player.VehicleGUID, baseSess.player.TransportGUID, depth+1)
+	}
+	return 0
+}
+
+// playerTransportGUID is GetTransport for a player (see
+// resolveTransportGUID): the MO transport GUID or 0, never the
+// vehicle base. The death, dark-water, save and dynobj legs gate on
+// this, not on the conflated TransportGUID field.
+func (s *Server) playerTransportGUID(state *playerState) uint64 {
+	if state == nil {
+		return 0
+	}
+	return s.resolveTransportGUID(state.Map, state.InstanceID, state.VehicleGUID, state.TransportGUID, 0)
+}
+
+// creatureTransportGUID is GetTransport for a creature, from a
+// motionMu snapshot of the motion's vehicle/transport stamps.
+func (s *Server) creatureTransportGUID(mapID, instanceID uint32, vehicleGUID, stampedGUID uint64) uint64 {
+	return s.resolveTransportGUID(mapID, instanceID, vehicleGUID, stampedGUID, 0)
+}
+
+// directTransport is Unit::GetDirectTransport (Unit.cpp:12119-12124):
+// the TransportBase the unit directly rides — the vehicle while
+// seated, else the MO transport, else none. GUID is the base's GUID
+// (the GetTransGUID value), Vehicle distinguishes the two
+// TransportBase kinds, X/Y/Z/Orientation is the base's current world
+// position (the CalculatePassengerPosition/Offset frame), and Seat is
+// the movement-info transport seat (the vehicle seat while seated,
+// the standing-passenger seat otherwise, -1 by C++ default,
+// MovementInfo.h:40).
+type directTransport struct {
+	GUID        uint64
+	Vehicle     bool
+	X           float32
+	Y           float32
+	Z           float32
+	Orientation float32
+	Seat        int8
+}
+
+// calculatePassengerPosition is TransportBase::CalculatePassengerPosition
+// (VehicleDefines.h:134-143) against this direct transport's frame:
+// transport-frame offsets to world coordinates.
+func (d directTransport) calculatePassengerPosition(x, y, z, o float32) (float32, float32, float32, float32) {
+	return CalculatePassengerPosition(d.X, d.Y, d.Z, d.Orientation, x, y, z, o)
+}
+
+// calculatePassengerOffset is TransportBase::CalculatePassengerOffset
+// (VehicleDefines.h:145-156) against this direct transport's frame:
+// world coordinates to transport-frame offsets.
+func (d directTransport) calculatePassengerOffset(x, y, z, o float32) (float32, float32, float32, float32) {
+	return CalculatePassengerOffset(d.X, d.Y, d.Z, d.Orientation, x, y, z, o)
+}
+
+// transportBasePosition resolves a TransportBase GUID — an MO
+// transport spawn, a creature vehicle base, or a player vehicle
+// base — to its current world position. It is the frame lookup
+// behind the direct-transport helpers and the spell-destination
+// transport association, whose GUID is a GetTransGUID value and so
+// may name a vehicle, not only an MO transport. Takes no motionMu.
+func (s *Server) transportBasePosition(mapID, instanceID uint32, guid uint64) (float32, float32, float32, float32, bool) {
+	if s == nil || guid == 0 {
+		return 0, 0, 0, 0, false
+	}
+	if spawn, ok := s.transportSpawnForGUID(guid); ok {
+		return spawn.X, spawn.Y, spawn.Z, spawn.Orientation, true
+	}
+	if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+		s.motionMu.Lock()
+		x, y, z, o := motion.X, motion.Y, motion.Z, motion.Orientation
+		s.motionMu.Unlock()
+		return x, y, z, o, true
+	}
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		return sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation, true
+	}
+	return 0, 0, 0, 0, false
+}
+
+// playerDirectTransport is GetDirectTransport for a player. The bool
+// reports whether the base position resolved; GUID, Vehicle and Seat
+// are filled whenever the player rides anything, so a caller that
+// only needs the identity (the teleport packet's transport leg) can
+// use them even when the frame lookup fails.
+func (s *Server) playerDirectTransport(state *playerState) (directTransport, bool) {
+	if state == nil {
+		return directTransport{}, false
+	}
+	if state.VehicleGUID != 0 {
+		direct := directTransport{GUID: state.VehicleGUID, Vehicle: true, Seat: state.VehicleSeat}
+		x, y, z, o, ok := s.transportBasePosition(state.Map, state.InstanceID, state.VehicleGUID)
+		direct.X, direct.Y, direct.Z, direct.Orientation = x, y, z, o
+		return direct, ok
+	}
+	if state.TransportGUID == 0 {
+		return directTransport{}, false
+	}
+	spawn, ok := s.transportSpawnForGUID(state.TransportGUID)
+	if !ok {
+		return directTransport{}, false
+	}
+	return directTransport{GUID: transportGUID(spawn.GUID), X: spawn.X, Y: spawn.Y, Z: spawn.Z, Orientation: spawn.Orientation, Seat: state.TransportSeat}, true
+}
+
+// creatureDirectTransport is GetDirectTransport for a creature, from
+// a motionMu snapshot of the motion's vehicle/transport stamps and
+// seat. The bool reports whether the base position resolved, as in
+// playerDirectTransport.
+func (s *Server) creatureDirectTransport(mapID, instanceID uint32, vehicleGUID, stampedGUID uint64, seat int8) (directTransport, bool) {
+	if vehicleGUID != 0 {
+		direct := directTransport{GUID: vehicleGUID, Vehicle: true, Seat: seat}
+		x, y, z, o, ok := s.transportBasePosition(mapID, instanceID, vehicleGUID)
+		direct.X, direct.Y, direct.Z, direct.Orientation = x, y, z, o
+		return direct, ok
+	}
+	if stampedGUID == 0 {
+		return directTransport{}, false
+	}
+	spawn, ok := s.transportSpawnForGUID(stampedGUID)
+	if !ok {
+		return directTransport{}, false
+	}
+	return directTransport{GUID: transportGUID(spawn.GUID), X: spawn.X, Y: spawn.Y, Z: spawn.Z, Orientation: spawn.Orientation, Seat: seat}, true
+}
+
+// transportPassengerHomeOrientation is Creature::GetTransportHomePosition's
+// orientation (Creature.h:302) for a static MO-transport passenger:
+// the transport-frame spawn orientation stamped by
+// Transport::CreateNPCPassenger (Transport.cpp:323) and
+// Transport::SummonPassenger (:486), kept on the transport's static
+// passenger row. A creature with no row on the transport (a vehicle
+// rider, a dynamic passenger) reports false; its C++ transport home
+// is whatever an earlier transport leg left, defaulting to 0.
+func (s *Server) transportPassengerHomeOrientation(transportGUIDValue, creatureGUID uint64) (float32, bool) {
+	if s == nil || transportGUIDValue == 0 || creatureGUID == 0 {
+		return 0, false
+	}
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	for _, transport := range s.transports {
+		if transport == nil {
+			continue
+		}
+		if transportGUIDValue != uint64(transport.Spawn.GUID) && transportGUIDValue != transportGUID(transport.Spawn.GUID) && transportGUIDValue != gameObjectGUID(transport.Spawn.GUID, transport.Spawn.Entry) {
+			continue
+		}
+		for _, passenger := range transport.StaticCreatures {
+			guid := passenger.RawGUID
+			if guid == 0 {
+				guid = creatureWorldGUID(passenger.GUID, passenger.Entry)
+			}
+			if guid == creatureGUID {
+				return passenger.TransportO, true
+			}
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
 func (s *Server) loadTransportPassengers(ctx context.Context, transport *continentTransport) bool {
 	if s == nil || transport == nil || transport.TransportMapID == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return false
@@ -669,14 +900,21 @@ func (s *Server) nearbyTransportSpawns(state playerState, distance float64) []ga
 }
 
 func (s *Server) attachedTransportSnapshot(state playerState) (continentTransport, bool) {
-	if s == nil || state.TransportGUID == 0 {
+	if s == nil {
+		return continentTransport{}, false
+	}
+	// GetTransport, not the raw stamp: a vehicle rider's
+	// TransportGUID names its vehicle, but the rider is still a
+	// passenger of the transport under the vehicle.
+	attachedGUID := s.playerTransportGUID(&state)
+	if attachedGUID == 0 {
 		return continentTransport{}, false
 	}
 	var transport continentTransport
 	s.transportMu.Lock()
 	defer s.transportMu.Unlock()
 	for _, candidate := range s.transports {
-		if candidate == nil || (state.TransportGUID != uint64(candidate.Spawn.GUID) && state.TransportGUID != transportGUID(candidate.Spawn.GUID) && state.TransportGUID != gameObjectGUID(candidate.Spawn.GUID, candidate.Spawn.Entry)) {
+		if candidate == nil || (attachedGUID != uint64(candidate.Spawn.GUID) && attachedGUID != transportGUID(candidate.Spawn.GUID) && attachedGUID != gameObjectGUID(candidate.Spawn.GUID, candidate.Spawn.Entry)) {
 			continue
 		}
 		transport = *candidate
@@ -999,7 +1237,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 		observerState := *observer.player
 		for _, passenger := range candidates {
 			_, direct := directGUIDs[passenger.state.GUID]
-			if !direct {
+			if !direct && s.playerTransportGUID(&passenger.state) != transportGUID {
 				if _, ok := creaturePassengerGUIDs[passenger.state.VehicleGUID]; !ok {
 					if _, ok := directGUIDs[passenger.state.VehicleGUID]; !ok {
 						continue
@@ -1186,13 +1424,20 @@ func (s *Server) buildAttachedTransportPlayerUpdates(state playerState, exclude 
 		if sess == nil || !sess.worldReady.Load() || sess.player == nil || sess.player.GUID == exclude || sess.player.Map != state.Map || sess.player.InstanceID != state.InstanceID {
 			continue
 		}
-		if sess.player.TransportGUID != rawGUID && sess.player.TransportGUID != uint64(transport.Spawn.GUID) {
-			continue
-		}
 		players = append(players, *sess.player)
 		runtimeSessions[sess.player.GUID] = sess
 	}
 	s.sessionsMu.RUnlock()
+	// GetTransport membership: direct passengers plus vehicle riders
+	// whose base chain reaches this transport. Resolved after
+	// sessionsMu drops — the chain lookup takes it again.
+	passengers := players[:0]
+	for _, passenger := range players {
+		if passenger.TransportGUID == rawGUID || passenger.TransportGUID == uint64(transport.Spawn.GUID) || s.playerTransportGUID(&passenger) == rawGUID {
+			passengers = append(passengers, passenger)
+		}
+	}
+	players = passengers
 	sort.Slice(players, func(i, j int) bool { return players[i].GUID < players[j].GUID })
 	packets := make([]*protocol.Packet, 0, len(players))
 	guids := make([]uint64, 0, len(players))
@@ -1424,6 +1669,33 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 	refresh := make([]*session, 0)
 	stream := make([]*session, 0)
 	vehicleRiders := make([]*session, 0)
+	// Same-map vehicle riders on this transport, collected before the
+	// loop takes sessionsMu: a steady-state rider's TransportGUID
+	// stamp names its vehicle, not the transport, so the direct arm
+	// below never matches it and the rider was left at its boarding
+	// coords while the transport (and its vehicle) moved on. C++
+	// keeps the rider in the transport passenger set
+	// (GetTransport survives boarding) and UpdatePassengerPositions
+	// skips it for the vehicle's RelocatePassengers
+	// (Transport.cpp:724-727); playerTransportGUID recovers that
+	// membership through the base chain. The chain lookup takes
+	// sessionsMu itself, so it cannot run inside the loop.
+	sameMapRiderGUIDs := make(map[uint64]struct{})
+	if change.OldSpawn.Map == change.Spawn.Map {
+		s.sessionsMu.RLock()
+		var riderCandidates []*session
+		for sess := range s.sessions {
+			if sess != nil && sess.player != nil && sess.player.VehicleGUID != 0 {
+				riderCandidates = append(riderCandidates, sess)
+			}
+		}
+		s.sessionsMu.RUnlock()
+		for _, sess := range riderCandidates {
+			if s.playerTransportGUID(sess.player) == rawGUID {
+				sameMapRiderGUIDs[sess.player.GUID] = struct{}{}
+			}
+		}
+	}
 	s.sessionsMu.RLock()
 	for sess := range s.sessions {
 		if !sess.authed || !sess.worldReady.Load() || sess.player == nil {
@@ -1434,7 +1706,13 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 		// unaffected — their InstanceID is the transport's by
 		// construction.
 		sameInstance := change.InstanceID == 0 || sess.player.InstanceID == change.InstanceID
-		if sess.player.TransportGUID == rawGUID && change.OldSpawn.Map == change.Spawn.Map && !sess.nearTeleportPending && !sess.farTeleportPending {
+		if _, isRider := sameMapRiderGUIDs[sess.player.GUID]; isRider && !sess.nearTeleportPending && !sess.farTeleportPending {
+			// Vehicle rider on this transport (collected above):
+			// defer to the post-loop vehicle relocation, exactly
+			// the UpdatePassengerPositions skip; the update block
+			// below still runs.
+			vehicleRiders = append(vehicleRiders, sess)
+		} else if sess.player.TransportGUID == rawGUID && change.OldSpawn.Map == change.Spawn.Map && !sess.nearTeleportPending && !sess.farTeleportPending {
 			// Transport::UpdatePassengerPositions (Transport.cpp:724-727)
 			// skips vehicle riders: the vehicle is relocated as a
 			// transport passenger and RelocatePassengers moves its
@@ -1638,7 +1916,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			// Same detach shape as the vehicle-cross arm below.
 			passenger.session.player.TransportGUID = 0
 			passenger.session.player.TransportX, passenger.session.player.TransportY, passenger.session.player.TransportZ, passenger.session.player.TransportO = 0, 0, 0, 0
-			passenger.session.player.TransportSeat = 0
+			passenger.session.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
 		}
 	}
 	// Same-map teleport-frame passengers (arm above): the near branch
@@ -1693,7 +1971,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 		if !passenger.session.teleportToStayOnTransport(change.Spawn.Map, passenger.x, passenger.y, passenger.z, passenger.o, true, false, false) {
 			passenger.session.player.TransportGUID = 0
 			passenger.session.player.TransportX, passenger.session.player.TransportY, passenger.session.player.TransportZ, passenger.session.player.TransportO = 0, 0, 0, 0
-			passenger.session.player.TransportSeat = 0
+			passenger.session.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
 		}
 	}
 	// Deferred vehicle riders (same-map arm above): relocate through the
@@ -1704,7 +1982,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 	// resolve via the driver session. If neither resolves, fall back to
 	// the direct transport-offset relocation, never strand the rider.
 	for _, sess := range vehicleRiders {
-		if sess == nil || sess.player == nil || sess.player.VehicleGUID == 0 || sess.player.TransportGUID != rawGUID || sess.nearTeleportPending || sess.farTeleportPending {
+		if sess == nil || sess.player == nil || sess.player.VehicleGUID == 0 || s.playerTransportGUID(sess.player) != rawGUID || sess.nearTeleportPending || sess.farTeleportPending {
 			continue
 		}
 		relocated := false

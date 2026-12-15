@@ -130,49 +130,22 @@ func areaAuraOwnerGUID(m *creatureMotion) uint64 {
 	return m.OwnerGUID
 }
 
-// areaAuraInPartyWith mirrors Unit::IsInPartyWith / IsInRaidWith
-// (Unit.cpp:12126-12156, 12155-12184) for a creature caster: self is
-// always in, the charmer-or-owner collapses both sides (a pet is in
-// party with its owner even groupless), two players share a groupID,
-// and two creatures share a faction. The TREAT_AS_RAID_UNIT carve-out
-// has no Go model and stays out. Party and raid collapse to the one
-// Go groupID; the distinction (same-group vs same-raid) is latent.
+// areaAuraInPartyWith / areaAuraInRaidWith mirror Unit::IsInPartyWith
+// (Unit.cpp:12126) / Unit::IsInRaidWith (Unit.cpp:12155) for a creature
+// caster via unitInGroupWith: party is same-subgroup, raid is same-group,
+// and the TREAT_AS_RAID_UNIT cross arm applies to both.
 func (s *Server) areaAuraInPartyWith(caster *creatureMotion, targetGUID uint64) bool {
-	if s == nil || caster == nil || targetGUID == 0 {
+	if s == nil || caster == nil {
 		return false
 	}
-	if targetGUID == caster.GUID {
-		return true
-	}
-	refGUID := caster.GUID
-	var refSess *session
-	if ownerGUID := areaAuraOwnerGUID(caster); ownerGUID != 0 {
-		refGUID = ownerGUID
-		refSess = s.findSessionByGUID(ownerGUID)
-	}
-	if ts := s.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
-		if targetGUID == refGUID {
-			return true
-		}
-		if refSess != nil && ts.groupID != 0 && ts.groupID == refSess.groupID {
-			return true
-		}
+	return s.unitInGroupWith(caster.Map, caster.InstanceID, caster.GUID, targetGUID, false)
+}
+
+func (s *Server) areaAuraInRaidWith(caster *creatureMotion, targetGUID uint64) bool {
+	if s == nil || caster == nil {
 		return false
 	}
-	tm := s.findCreatureMotion(caster.Map, caster.InstanceID, targetGUID)
-	if tm == nil {
-		return false
-	}
-	if targetRef := areaAuraOwnerGUID(tm); targetRef != 0 && targetRef == refGUID {
-		return true
-	}
-	if targetGUID == refGUID {
-		return true
-	}
-	if refSess != nil {
-		return false
-	}
-	return tm.Faction == caster.Faction
+	return s.unitInGroupWith(caster.Map, caster.InstanceID, caster.GUID, targetGUID, true)
 }
 
 // areaAuraFillTargets runs UnitAura::FillTargetMap (SpellAuras.cpp:2649-
@@ -245,11 +218,15 @@ func (s *Server) areaAuraFillTargets(ctx context.Context, state *areaAuraState, 
 				targets[ownerGUID] |= 1 << uint(ae.index)
 			}
 		case areaAuraParty, areaAuraRaid:
+			inGroupWith := s.areaAuraInPartyWith
+			if ae.selection == areaAuraRaid {
+				inGroupWith = s.areaAuraInRaidWith
+			}
 			for _, vs := range players {
 				if vs.player == nil || (!deadOK && vs.player.Health == 0) || !inRadius(vs.player.X, vs.player.Y, vs.player.Z, ae.radius) {
 					continue
 				}
-				if !s.creatureFriendlyToTarget(caster, vs.playerGUID) || !s.areaAuraInPartyWith(caster, vs.playerGUID) {
+				if !s.creatureFriendlyToTarget(caster, vs.playerGUID) || !inGroupWith(caster, vs.playerGUID) {
 					continue
 				}
 				targets[vs.playerGUID] |= 1 << uint(ae.index)
@@ -258,7 +235,7 @@ func (s *Server) areaAuraFillTargets(ctx context.Context, state *areaAuraState, 
 				if (!deadOK && tm.health == 0) || !inRadius(tm.x, tm.y, tm.z, ae.radius) || s.isTotemGUID(tm.guid) {
 					continue
 				}
-				if !s.creatureFriendlyToTarget(caster, tm.guid) || !s.areaAuraInPartyWith(caster, tm.guid) {
+				if !s.creatureFriendlyToTarget(caster, tm.guid) || !inGroupWith(caster, tm.guid) {
 					continue
 				}
 				targets[tm.guid] |= 1 << uint(ae.index)
@@ -306,36 +283,23 @@ func (s *Server) areaAuraFillTargets(ctx context.Context, state *areaAuraState, 
 	return targets
 }
 
-// playerAreaAuraInPartyWith mirrors Unit::IsInPartyWith (Unit.cpp:12126-12156)
-// for a player caster: self is always in; the target's charmer-or-owner-or-self
-// collapses a pet to its owner, so a pet of the caster or of a same-group player
-// is in; two players share a groupID. A wild creature is never in a player's
-// party (the TREAT_AS_RAID_UNIT carve-out has no Go model, same as the creature
-// twin). Raid collapses to the same groupID, as there.
+// playerAreaAuraInPartyWith / playerAreaAuraInRaidWith mirror
+// Unit::IsInPartyWith (Unit.cpp:12126) / Unit::IsInRaidWith
+// (Unit.cpp:12155) for a player caster via unitInGroupWith: party is
+// same-subgroup, raid is same-group, a wild TREAT_AS_RAID_UNIT creature
+// passes both, and a pet resolves through its owner.
 func (s *Server) playerAreaAuraInPartyWith(caster *session, targetGUID uint64) bool {
-	if s == nil || caster == nil || caster.player == nil || targetGUID == 0 {
+	if s == nil || caster == nil || caster.player == nil {
 		return false
 	}
-	if targetGUID == caster.playerGUID {
-		return true
-	}
-	if ts := s.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
-		return caster.groupID != 0 && caster.groupID == ts.groupID
-	}
-	tm := s.findCreatureMotion(caster.player.Map, caster.player.InstanceID, targetGUID)
-	if tm == nil {
+	return s.unitInGroupWith(caster.player.Map, caster.player.InstanceID, caster.playerGUID, targetGUID, false)
+}
+
+func (s *Server) playerAreaAuraInRaidWith(caster *session, targetGUID uint64) bool {
+	if s == nil || caster == nil || caster.player == nil {
 		return false
 	}
-	if ownerGUID := areaAuraOwnerGUID(tm); ownerGUID != 0 {
-		if ownerGUID == caster.playerGUID {
-			return true
-		}
-		if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
-			return caster.groupID != 0 && caster.groupID == os.groupID
-		}
-		return false
-	}
-	return false
+	return s.unitInGroupWith(caster.player.Map, caster.player.InstanceID, caster.playerGUID, targetGUID, true)
 }
 
 // areaAuraFillTargetsForPlayer runs UnitAura::FillTargetMap (SpellAuras.cpp:2649-
@@ -389,11 +353,15 @@ func (s *Server) areaAuraFillTargetsForPlayer(ctx context.Context, state *areaAu
 			// SpellAuras.cpp:2707-2713: the charmer/owner within radius —
 			// a player caster has none in the Go model.
 		case areaAuraParty, areaAuraRaid:
+			inGroupWith := s.playerAreaAuraInPartyWith
+			if ae.selection == areaAuraRaid {
+				inGroupWith = s.playerAreaAuraInRaidWith
+			}
 			for _, vs := range players {
 				if vs.player == nil || (!deadOK && vs.player.Health == 0) || !inRadius(vs.player.X, vs.player.Y, vs.player.Z, ae.radius) {
 					continue
 				}
-				if !s.playerFriendlyToTarget(caster, vs.playerGUID) || !s.playerAreaAuraInPartyWith(caster, vs.playerGUID) {
+				if !s.playerFriendlyToTarget(caster, vs.playerGUID) || !inGroupWith(caster, vs.playerGUID) {
 					continue
 				}
 				targets[vs.playerGUID] |= 1 << uint(ae.index)
@@ -402,7 +370,7 @@ func (s *Server) areaAuraFillTargetsForPlayer(ctx context.Context, state *areaAu
 				if (!deadOK && tm.health == 0) || !inRadius(tm.x, tm.y, tm.z, ae.radius) || s.isTotemGUID(tm.guid) {
 					continue
 				}
-				if !s.playerFriendlyToTarget(caster, tm.guid) || !s.playerAreaAuraInPartyWith(caster, tm.guid) {
+				if !s.playerFriendlyToTarget(caster, tm.guid) || !inGroupWith(caster, tm.guid) {
 					continue
 				}
 				targets[tm.guid] |= 1 << uint(ae.index)

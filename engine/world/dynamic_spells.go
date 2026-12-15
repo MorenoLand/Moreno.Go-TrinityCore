@@ -493,20 +493,29 @@ func (s *Server) spawnDynamicSpellObject(object *dynamicSpellObjectState, durati
 // a transport, the passenger offset is computed from the transport's
 // current position via CalculatePassengerOffset
 // (TransportBase::CalculatePassengerOffset, VehicleDefines.h:145-156).
-// A caster on no transport, or on a transport Go cannot resolve (an
-// instance transport outside the continent registry), leaves the fields
-// zero and the patch stays world-anchored, as before. Called before
-// registration so the spawn broadcast already carries the world position
-// the offset was computed from.
+// The capture reads GetTransport (DynamicObject.cpp:114), the MO
+// transport only: a caster seated in a vehicle on a transport (a
+// gunship cannon) still captures the gunship, where the raw
+// TransportGUID stamp carries the vehicle base and resolved to no MO
+// spawn. playerTransportGUID/creatureTransportGUID (transports.go)
+// recover the MO leg through the base chain. A caster on no transport,
+// or on a transport Go cannot resolve (an instance transport outside
+// the continent registry), leaves the fields zero and the patch stays
+// world-anchored, as before. Called before registration so the spawn
+// broadcast already carries the world position the offset was computed
+// from; no motionMu/sessionsMu is held at the call site.
 func (s *Server) dynobjCaptureTransport(object *dynamicSpellObjectState) {
 	if s == nil || object == nil {
 		return
 	}
 	var transportGUID uint64
 	if sess := s.findSessionByGUID(object.CasterGUID); sess != nil && sess.player != nil {
-		transportGUID = sess.player.TransportGUID
+		transportGUID = s.playerTransportGUID(sess.player)
 	} else if m := s.findCreatureMotion(object.Map, object.InstanceID, object.CasterGUID); m != nil {
-		transportGUID = m.TransportGUID
+		s.motionMu.Lock()
+		vehicleGUID, stampedGUID := m.VehicleGUID, m.TransportGUID
+		s.motionMu.Unlock()
+		transportGUID = s.creatureTransportGUID(object.Map, object.InstanceID, vehicleGUID, stampedGUID)
 	}
 	if transportGUID == 0 {
 		return
@@ -700,32 +709,15 @@ func (s *Server) updateDynamicSpellAuras(ctx context.Context, now time.Time) {
 		if needsDefault {
 			defaultSet = s.dynobjDefaultTargets(object)
 		}
-		_, partyMembers, raidMembers, inGroup := caster.friendlyGroupSnapshot()
-		dynobjGroupMember := func(guid uint64, members map[uint64]struct{}) bool {
-			if _, ok := members[guid]; ok {
-				return true
-			}
-			if m := s.findCreatureMotion(object.Map, object.InstanceID, guid); m != nil {
-				owner := m.OwnerGUID
-				if owner == 0 {
-					owner = m.CharmOwnerGUID
-				}
-				_, ok := members[owner]
-				return ok
-			}
-			return false
-		}
+		// PARTY/RAID membership is Unit::IsInPartyWith/IsInRaidWith
+		// (Unit.cpp:12126/12155) from the caster via unitInGroupWith:
+		// same subgroup vs same group, charmer/owner resolution, and the
+		// TREAT_AS_RAID_UNIT cross arm.
 		inParty := func(guid uint64) bool {
-			if guid == caster.playerGUID {
-				return true
-			}
-			return inGroup && dynobjGroupMember(guid, partyMembers)
+			return s.unitInGroupWith(object.Map, object.InstanceID, caster.playerGUID, guid, false)
 		}
 		inRaid := func(guid uint64) bool {
-			if guid == caster.playerGUID {
-				return true
-			}
-			return inGroup && dynobjGroupMember(guid, raidMembers)
+			return s.unitInGroupWith(object.Map, object.InstanceID, caster.playerGUID, guid, true)
 		}
 		masks := dynobjTargetMasks(object.AuraEffects, enemySet, friendlySet, defaultSet, inParty, inRaid)
 		inRadius := make(map[uint64]struct{}, len(masks))
@@ -953,43 +945,16 @@ func (s *Server) updateCreatureDynobjTargetMap(ctx context.Context, object *dyna
 			enemySet[tm.guid] = struct{}{}
 		}
 	}
-	// PARTY/RAID membership resolves through the caster's owner
-	// (Unit::IsInPartyWith, Unit.cpp:12126): a wild caster has no group,
-	// so only itself passes; a pet/charmed caster's owner's group decides.
-	ownerGUID := caster.OwnerGUID
-	if ownerGUID == 0 {
-		ownerGUID = caster.CharmOwnerGUID
-	}
-	var partyMembers, raidMembers map[uint64]struct{}
-	var inGroup bool
-	if ownerSess := s.findSessionByGUID(ownerGUID); ownerSess != nil {
-		_, partyMembers, raidMembers, inGroup = ownerSess.friendlyGroupSnapshot()
-	}
-	memberOf := func(guid uint64, members map[uint64]struct{}) bool {
-		if _, ok := members[guid]; ok {
-			return true
-		}
-		if m := s.findCreatureMotion(object.Map, object.InstanceID, guid); m != nil {
-			owner := m.OwnerGUID
-			if owner == 0 {
-				owner = m.CharmOwnerGUID
-			}
-			_, ok := members[owner]
-			return ok
-		}
-		return false
-	}
+	// PARTY/RAID membership is Unit::IsInPartyWith/IsInRaidWith
+	// (Unit.cpp:12126/12155) from the caster via unitInGroupWith: a
+	// wild caster is in party/raid with same-faction creatures and
+	// with any player when it carries TREAT_AS_RAID_UNIT; an
+	// owned/charmed caster resolves through its owner.
 	inParty := func(guid uint64) bool {
-		if guid == caster.GUID {
-			return true
-		}
-		return inGroup && memberOf(guid, partyMembers)
+		return s.unitInGroupWith(object.Map, object.InstanceID, caster.GUID, guid, false)
 	}
 	inRaid := func(guid uint64) bool {
-		if guid == caster.GUID {
-			return true
-		}
-		return inGroup && memberOf(guid, raidMembers)
+		return s.unitInGroupWith(object.Map, object.InstanceID, caster.GUID, guid, true)
 	}
 	masks := dynobjTargetMasks(object.AuraEffects, enemySet, friendlySet, defaultSet, inParty, inRaid)
 	for holderGUID := range object.AuraHolders {

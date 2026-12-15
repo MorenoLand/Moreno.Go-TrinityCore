@@ -5474,6 +5474,7 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 				if sx, sy, sz, seeded := s.sessionInitExplicitSeed(ctx, spell, wireObjectGUID); seeded {
 					castTarget.Flags |= protocol.SpellTargetFlagDestLocation
 					castTarget.Destination = protocol.SpellTargetLocation{X: sx, Y: sy, Z: sz}
+					s.stampSeedDestTransport(&castTarget, wireObjectGUID)
 				}
 			}
 			// Src seed snapshot, mirroring the dest stamp above and the
@@ -5488,6 +5489,7 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 			if !packetHasSrc && spellExplicitSourceLocationNeeded(spell) {
 				castTarget.Flags |= protocol.SpellTargetFlagSourceLocation
 				castTarget.Source = protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}
+				s.seedSrcTransport(&castTarget)
 			}
 			// Traj Read-seed snapshot, mirroring the client cast-bar
 			// stamp (spells.go): for a no-explicit-src-need traj spell
@@ -5504,7 +5506,13 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 				if packetHasSrc {
 					castTarget.ReadSrc = target.Source
 				} else {
-					castTarget.ReadSrc = protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}
+					// Read's no-packet-src seed is the caster position
+					// only when the caster rides nothing; on a
+					// transport/vehicle it seeds GUID+offset and the
+					// position stays the SpellDestination default
+					// (0,0,0) — readSeedSrcPosition (spells.go),
+					// bug-compatible with Spell.cpp:147-155.
+					castTarget.ReadSrc = s.readSeedSrcPosition()
 				}
 			}
 			s.castMu.Lock()

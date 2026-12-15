@@ -1197,12 +1197,16 @@ func (s *Server) creatureHostileNearbyTarget(ctx context.Context, m *creatureMot
 // the entry-subset evaluator (implicitEntryConditionsMet) on the first
 // selecting effect's rows, the session twin's arm; a failing nearer
 // candidate never shrinks the nearest range (Spell.cpp:8394-8399).
-// Party/raid scope resolves through the charmer-or-owner (motion
-// OwnerGUID, CharmOwnerGUID fallback, the hostile twin's pattern):
-// a player owner contributes its group snapshot, a creature owner or
-// ownerless caster contributes same-faction unit-unit membership
-// (Unit.cpp:12126 tail), and the TREAT_AS_RAID_UNIT player-creature
-// arm has no Go template-flag model and stays unmodeled. Totem motions
+// Party/raid scope is Unit::IsInPartyWith / IsInRaidWith
+// (Unit.cpp:12126/12155) via unitInGroupWith for live candidates:
+// both sides resolve through charmer-or-owner-or-self, player-player
+// compares subgroup (party) vs group (raid), a player-creature pair
+// passes on TREAT_AS_RAID_UNIT in either direction for both legs, and
+// a creature-creature pair on equal faction. Static DB spawns have no
+// live endpoint for unitInGroupWith, so they take the snapshot form
+// of the same arms (creature_area_targets.go precedent): TREAT against
+// a player-resolved caster endpoint, same faction against a
+// creature-resolved one. Totem motions
 // are refused (TARGET_CHECK_ALLY/PARTY/RAID reject totems, Spell.cpp:8333).
 // The player gate is the assist gate (isHostileFaction, the session
 // twin's allyOf), not the attack gate: IsValidAssistTarget refuses only
@@ -1250,68 +1254,36 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 		return 0, false
 	}
 	condRows := s.loadImplicitTargetConditionRows(ctx, spell.ID, firstFriendlyNearbyEffectMask(spell))
-	// Party/raid scope (Unit.cpp:12126/12155): the caster's effective
-	// referer is its charmer-or-owner when that is a player, else the
-	// caster creature itself (faction). A candidate's effective referer
-	// is itself for players, its player owner for owned creatures, else
-	// the creature itself (faction). Same referer wins; two players
-	// consult the group snapshot; mixed player/creature pairs fail
-	// (TREAT_AS_RAID_UNIT unmodeled); two creatures compare factions.
-	casterOwnerGUID := m.OwnerGUID
-	if casterOwnerGUID == 0 {
-		casterOwnerGUID = m.CharmOwnerGUID
+	// Party/raid scope (Unit.cpp:12126/12155): live candidates delegate
+	// to unitInGroupWith — TARGET_UNIT_NEARBY_PARTY is IsInPartyWith
+	// (same subgroup), TARGET_UNIT_NEARBY_RAID is IsInRaidWith (same
+	// group), and the TREAT_AS_RAID_UNIT cross arm passes for both.
+	// Static DB spawns are not live endpoints, so they take the
+	// snapshot form against the caster's resolved endpoint: TREAT
+	// when the caster resolves to a player, equal faction when it
+	// resolves to a creature (the creature_area_targets.go static
+	// fallback). scopeOK must not run under sessionsMu/motionMu:
+	// unitInGroupWith locks both internally.
+	_, wantAlly := checks[friendlyCheckAlly]
+	_, wantParty := checks[friendlyCheckParty]
+	_, wantRaid := checks[friendlyCheckRaid]
+	scopeOK := func(guid uint64) bool {
+		return wantAlly ||
+			(wantParty && s.unitInGroupWith(m.Map, m.InstanceID, m.GUID, guid, false)) ||
+			(wantRaid && s.unitInGroupWith(m.Map, m.InstanceID, m.GUID, guid, true))
 	}
-	casterIsPlayerReferer := false
-	var casterParty, casterRaid map[uint64]struct{}
-	casterInGroup := false
-	if casterOwnerGUID != 0 {
-		if ownerSess := s.findSessionByGUID(casterOwnerGUID); ownerSess != nil && ownerSess.player != nil {
-			_, casterParty, casterRaid, casterInGroup = groupMembershipSnapshot(s, ownerSess.groupID, casterOwnerGUID)
-			casterIsPlayerReferer = true
-		}
-	}
-	type referer struct {
-		isPlayer bool
-		guid     uint64
-		faction  uint32
-	}
-	casterReferer := referer{isPlayer: casterIsPlayerReferer, guid: casterOwnerGUID, faction: m.Faction}
-	candidateReferer := func(guid uint64, isPlayer bool, ownerGUID uint64, faction uint32) referer {
-		if isPlayer {
-			return referer{isPlayer: true, guid: guid}
-		}
-		if ownerGUID != 0 {
-			if ownerSess := s.findSessionByGUID(ownerGUID); ownerSess != nil && ownerSess.player != nil {
-				return referer{isPlayer: true, guid: ownerGUID}
-			}
-		}
-		return referer{faction: faction}
-	}
-	inScope := func(check uint8, cand referer) bool {
-		if check == friendlyCheckAlly {
+	_, casterEndpointPlayer, casterEndpointMotion := s.groupWithEndpoint(m.Map, m.InstanceID, m.GUID)
+	staticScopeOK := func(faction, typeFlags uint32) bool {
+		if wantAlly {
 			return true
 		}
-		if cand == casterReferer {
-			return true
-		}
-		if !casterReferer.isPlayer || !cand.isPlayer {
+		if !wantParty && !wantRaid {
 			return false
 		}
-		if !casterInGroup {
-			return false
+		if casterEndpointPlayer != nil {
+			return typeFlags&creatureTypeFlagTreatAsRaidUnit != 0
 		}
-		if check == friendlyCheckParty {
-			_, ok := casterParty[cand.guid]
-			return ok
-		}
-		_, ok := casterRaid[cand.guid]
-		return ok
-	}
-	scopeOK := func(cand referer) bool {
-		_, wantAlly := checks[friendlyCheckAlly]
-		_, wantParty := checks[friendlyCheckParty]
-		_, wantRaid := checks[friendlyCheckRaid]
-		return (wantAlly && inScope(friendlyCheckAlly, cand)) || (wantParty && inScope(friendlyCheckParty, cand)) || (wantRaid && inScope(friendlyCheckRaid, cand))
+		return casterEndpointMotion != nil && faction == casterEndpointMotion.Faction
 	}
 	playersOnly := spellSearchPlayersOnly(spell)
 	bestGUID := uint64(0)
@@ -1326,6 +1298,15 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 			bestDist, bestGUID, bestX, bestY, bestZ = dist, guid, x, y, z
 		}
 	}
+	// Player candidates collect under sessionsMu and scope-filter
+	// after it drops: unitInGroupWith re-takes sessionsMu.RLock via
+	// findSessionByGUID, and a recursive RLock can deadlock behind a
+	// queued writer.
+	type playerCandidate struct {
+		guid           uint64
+		x, y, z, reach float32
+	}
+	var playerCandidates []playerCandidate
 	s.sessionsMu.RLock()
 	for targetSession := range s.sessions {
 		if targetSession == nil || !targetSession.authed || !targetSession.worldReady.Load() || targetSession.player == nil {
@@ -1348,12 +1329,15 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 		if !implicitEntryConditionsMet(condRows, true, 0, 0) {
 			continue
 		}
-		if !scopeOK(candidateReferer(targetSession.playerGUID, true, 0, 0)) {
-			continue
-		}
-		consider(targetSession.playerGUID, p.X, p.Y, p.Z, p.CombatReach)
+		playerCandidates = append(playerCandidates, playerCandidate{guid: targetSession.playerGUID, x: p.X, y: p.Y, z: p.Z, reach: p.CombatReach})
 	}
 	s.sessionsMu.RUnlock()
+	for _, cand := range playerCandidates {
+		if !scopeOK(cand.guid) {
+			continue
+		}
+		consider(cand.guid, cand.x, cand.y, cand.z, cand.reach)
+	}
 	if !playersOnly {
 		s.motionMu.Lock()
 		motionMap := s.motionMapLocked(m.Map, m.InstanceID)
@@ -1379,23 +1363,19 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 			if s.factionTemplatesHostile(m.Faction, cand.Faction) {
 				continue
 			}
-			owner := cand.OwnerGUID
-			if owner == 0 {
-				owner = cand.CharmOwnerGUID
-			}
-			if !scopeOK(candidateReferer(cand.GUID, false, owner, cand.Faction)) {
+			if !scopeOK(cand.GUID) {
 				continue
 			}
 			consider(cand.GUID, cand.X, cand.Y, cand.Z, cand.CombatReach)
 		}
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
-			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
+			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
 			if err == nil {
 				defer rows.Close()
 				for rows.Next() {
-					var low, entry, rowMap, faction, unitFlags, flagsExtra, health int64
+					var low, entry, rowMap, faction, unitFlags, flagsExtra, health, typeFlags int64
 					var x, y, z float64
-					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health) != nil {
+					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health, &typeFlags) != nil {
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
@@ -1414,7 +1394,7 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 					if s.factionTemplatesHostile(m.Faction, uint32(faction)) {
 						continue
 					}
-					if !scopeOK(candidateReferer(guid, false, 0, uint32(faction))) {
+					if !staticScopeOK(uint32(faction), uint32(typeFlags)) {
 						continue
 					}
 					consider(guid, float32(x), float32(y), float32(z), 0)

@@ -121,6 +121,15 @@ func (s *Server) serverSummonFromGameObject(ctx context.Context, obj *dynamicGam
 				continue
 			}
 			if guardian || minion || summonPropertiesControllableGuardian(props) {
+				// No SetMinion PvP-byte copy (Unit.cpp:6089-6090) here:
+				// the summoner is a gameobject, not a unit, so there is
+				// no summoner byte to copy — in C++ these Minion shapes
+				// never spawn from a GO caster at all (SummonGuardian
+				// returns on a null unitCaster, SpellEffects.cpp:5463-
+				// 5465; the puppet/vehicle/minipet arms gate the same
+				// way above). The Go spawn keeps the funnel's faction
+				// seed byte; stamping the GO owner's byte would
+				// fabricate a copy C++ never makes.
 				s.motionMu.Lock()
 				summoned.IsGuardian = guardian
 				summoned.IsMinion = minion

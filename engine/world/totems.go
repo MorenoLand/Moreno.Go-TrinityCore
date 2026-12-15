@@ -936,9 +936,20 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			// Totem::Summon (Totem.cpp:99): the totem's level is the owner's.
 			Level: maxUint32(uint32(s.player.Level), 1),
 			// SetMinion add-arm (Unit.cpp:6054-6058): owner GUID and
-			// UNIT_FLAG_PLAYER_CONTROLLED for a player owner.
-			OwnerGUID: s.playerGUID,
-			UnitFlags: unitFlagPlayerControlled,
+			// UNIT_FLAG_PLAYER_CONTROLLED for a player owner. The
+			// whole PvP byte copies the owner's (Unit.cpp:6089-6090:
+			// Totem is a Minion, Minion::InitStats runs SetMinion) —
+			// PvP, FFA and sanctuary bits alike. This session path's
+			// owner is always the player; creature-owner totems ride
+			// the summon funnel (boss_ai spawnOne), where no copy is
+			// stamped yet, and the npcbot carve-out
+			// (TemporarySummon.cpp:341-360) returns before SetMinion,
+			// so a bot totem correctly keeps the template-faction
+			// seed the funnel now stamps.
+			OwnerGUID:     s.playerGUID,
+			UnitFlags:     unitFlagPlayerControlled,
+			PVPFlags:      s.player.PVPFlags,
+			PVPFlagsKnown: true,
 		}
 		seedCreatureSpeedBanks(s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID])
 		s.server.motionMu.Unlock()
@@ -977,6 +988,10 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			CreatedBySpell: def.SpellID,
 			OwnerGUID:      s.playerGUID,
 			PhaseMask:      s.currentPlayerPhaseMask(),
+			// SetMinion PvP-byte copy (Unit.cpp:6089-6090) on the
+			// create block, mirroring the motion stamp above.
+			Bytes2:        uint32(s.player.PVPFlags) << 8,
+			pvpFlagsKnown: true,
 		}
 		spawn.UnitFlags = stats.UnitFlags
 		spawn.FlagsExtra, spawn.TypeFlags = stats.FlagsExtra, stats.TypeFlags
@@ -1161,6 +1176,10 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		Faction:      totemFaction,
 		OwnerGUID:    s.playerGUID,
 		UnitFlags:    unitFlagPlayerControlled,
+		// SetMinion whole-PvP-byte copy from the player owner
+		// (Unit.cpp:6089-6090), as on the slotted summonTotem path.
+		PVPFlags:      s.player.PVPFlags,
+		PVPFlagsKnown: true,
 	}
 	seedCreatureSpeedBanks(s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID])
 	s.server.motionMu.Unlock()
@@ -1190,6 +1209,8 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		CreatedBySpell: spell.ID,
 		OwnerGUID:      s.playerGUID,
 		PhaseMask:      s.currentPlayerPhaseMask(),
+		Bytes2:         uint32(s.player.PVPFlags) << 8,
+		pvpFlagsKnown:  true,
 	}
 	spawn.UnitFlags = stats.UnitFlags
 	spawn.FlagsExtra, spawn.TypeFlags = stats.FlagsExtra, stats.TypeFlags

@@ -700,25 +700,29 @@ func (s *session) explicitTargetFactionBlocked(spell wotlk.Spell, mask uint32, e
 			return false
 		}
 	}
-	if mask&targetFlagUnitParty != 0 {
+	// PARTY/RAID membership is Unit::IsInPartyWith/IsInRaidWith
+	// (Unit.cpp:12126/12155) via unitInGroupWith, so a charmed player
+	// target resolves through its charmer and a wild creature through
+	// the TREAT_AS_RAID_UNIT arm, not just the session/owner snapshot.
+	if mask&targetFlagUnitParty != 0 && s.server.unitInGroupWith(s.player.Map, s.player.InstanceID, s.playerGUID, explicitUnitGUID, false) {
 		if ownedCreature {
-			if s.explicitOwnedCreatureAssistPasses(targetOwner, ownedFaction, !hostile) && (targetOwner == s || s.sameSubGroupAs(targetOwner)) {
+			if s.explicitOwnedCreatureAssistPasses(targetOwner, ownedFaction, !hostile) {
 				return false
 			}
-		} else if targetSess != nil && !hostile && !s.explicitTargetAssistPvPBlocked(targetSess) && s.sameSubGroupAs(targetSess) {
+		} else if targetSess != nil && !hostile && !s.explicitTargetAssistPvPBlocked(targetSess) {
 			return false
-		} else if targetSess == nil && wildMotion != nil && wildMotion.TypeFlags&creatureTypeFlagTreatAsRaidUnit != 0 && s.explicitWildCreatureAssistPasses(spell, tgt, wildMotion, !hostile) {
+		} else if targetSess == nil && s.explicitWildCreatureAssistPasses(spell, tgt, wildMotion, !hostile) {
 			return false
 		}
 	}
-	if mask&targetFlagUnitRaid != 0 {
+	if mask&targetFlagUnitRaid != 0 && s.server.unitInGroupWith(s.player.Map, s.player.InstanceID, s.playerGUID, explicitUnitGUID, true) {
 		if ownedCreature {
-			if s.explicitOwnedCreatureAssistPasses(targetOwner, ownedFaction, !hostile) && (targetOwner == s || s.sameRaidGroupAs(targetOwner)) {
+			if s.explicitOwnedCreatureAssistPasses(targetOwner, ownedFaction, !hostile) {
 				return false
 			}
-		} else if targetSess != nil && !hostile && !s.explicitTargetAssistPvPBlocked(targetSess) && s.sameRaidGroupAs(targetSess) {
+		} else if targetSess != nil && !hostile && !s.explicitTargetAssistPvPBlocked(targetSess) {
 			return false
-		} else if targetSess == nil && wildMotion != nil && wildMotion.TypeFlags&creatureTypeFlagTreatAsRaidUnit != 0 && s.explicitWildCreatureAssistPasses(spell, tgt, wildMotion, !hostile) {
+		} else if targetSess == nil && s.explicitWildCreatureAssistPasses(spell, tgt, wildMotion, !hostile) {
 			return false
 		}
 	}
@@ -894,15 +898,14 @@ func (s *session) explicitWildCreatureAttackBlocked(tgt combatTarget) bool {
 // player-controlled motion with an unresolvable owner skips the PvC arm
 // (the PvP case owns that flag, its terms unmodeled for an offline owner),
 // and an unresolvable motion skips it too (no flags to read, fail open).
-// The target-IsPvP exemption has no creature-side Go model, as in the
-// chain twin, so the arm also applies to PvP-flagged wild creatures.
+// A target IsPvP (tm.PVPFlags) is exempt from the arm (Object.cpp:3179).
 // Returns true when the cast may proceed; PARTY/RAID membership is the
 // caller's additional term (TREAT_AS_RAID_UNIT, Unit.cpp:12126).
 func (s *session) explicitWildCreatureAssistPasses(spell wotlk.Spell, tgt combatTarget, tm *creatureMotion, factionAlly bool) bool {
 	if !s.sessionChainWildAssist3149(tgt.Faction, factionAlly) {
 		return false
 	}
-	if tm != nil && tm.UnitFlags&unitFlagPlayerControlled == 0 &&
+	if tm != nil && tm.UnitFlags&unitFlagPlayerControlled == 0 && tm.PVPFlags&pvpFlagPvP == 0 &&
 		spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 &&
 		tm.TypeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) == 0 {
 		return false

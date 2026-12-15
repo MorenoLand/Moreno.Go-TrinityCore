@@ -700,7 +700,48 @@ func (s *Server) getVehicleKit(mapID, instanceID uint32, vehicleGUID uint64) *Ve
 	if kit := s.instanceVehicleKits[vehicleKitKey{MapID: mapID, InstanceID: instanceID, GUID: vehicleGUID}]; kit != nil {
 		return kit
 	}
+	// Map fallback: the kit is keyed by its creation map, but
+	// GetVehicleCreatureBase/GetVehicle (Unit.cpp:12100-12124) carry no
+	// map gate — a base that crossed maps with its passengers (GO
+	// transport sailing, teleport) or a reader keying on the passenger's
+	// current map (vehicleCreatureEntry) missed the kit and read the
+	// rider as vehicle-less. Player-base kits live in the GUID map;
+	// creature kits fall back to the same instance on any map. The
+	// instance must still match: the same DB spawn GUID legitimately
+	// carries one kit per instance, and crossing instances would
+	// resolve a stranger's vehicle.
+	if kit := s.vehicleKits[vehicleGUID]; kit != nil {
+		return kit
+	}
+	for key, kit := range s.instanceVehicleKits {
+		if key.GUID == vehicleGUID && key.InstanceID == instanceID {
+			return kit
+		}
+	}
 	return nil
+}
+
+// despawnPlayerVehicleCreatureBase is BattlefieldWG::OnPlayerLeaveWar's
+// vehicle leg (BattlefieldWG.cpp:1100-1101): leaving the war despawns
+// the creature vehicle the player is riding (GetVehicleCreatureBase —
+// a player base is not despawned, ToCreature() nulls it). The caller
+// owns the !PlayerLogout gate and the leave-war ordering; this helper
+// only resolves and despawns. Returns true when a vehicle despawned.
+func (s *Server) despawnPlayerVehicleCreatureBase(ctx context.Context, sess *session) bool {
+	if s == nil || sess == nil || sess.player == nil || sess.player.VehicleGUID == 0 {
+		return false
+	}
+	kit := s.getVehicleKit(sess.player.Map, sess.player.InstanceID, sess.player.VehicleGUID)
+	if kit == nil || kit.IsPlayer {
+		return false
+	}
+	baseGUID := sess.player.VehicleGUID
+	mapID, instanceID := sess.player.Map, sess.player.InstanceID
+	if motion := s.findCreatureMotion(mapID, instanceID, baseGUID); motion != nil {
+		mapID, instanceID = motion.Map, motion.InstanceID
+	}
+	s.despawnCreatureMotion(ctx, mapID, instanceID, baseGUID)
+	return true
 }
 
 // setPlayerVehicleNPCFlag mirrors the player half of the Vehicle NPC-flag
@@ -1908,7 +1949,7 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		occupantMotion.X, occupantMotion.Y, occupantMotion.Z, occupantMotion.Orientation = exitX, exitY, exitZ, exitO
 		phase := occupantMotion.PhaseMask
 		occupantMotion.VehicleGUID = 0
-		occupantMotion.VehicleSeat = 0
+		occupantMotion.VehicleSeat = -1
 		occupantMotion.VehicleAccessoryMinion = false
 		occupantMotion.Moving = false
 		s.motionMu.Unlock()
@@ -2516,7 +2557,7 @@ func (s *Server) removeCreatureVehicleSeat(ctx context.Context, mapID, instanceI
 		if motion := s.findCreatureMotion(mapID, instanceID, passengerGUID); motion != nil {
 			s.motionMu.Lock()
 			motion.VehicleGUID = 0
-			motion.VehicleSeat = 0
+			motion.VehicleSeat = -1
 			motion.Moving = false
 			s.motionMu.Unlock()
 			// Vehicle::RemovePassenger (Vehicle.cpp:518-529): the
@@ -2545,7 +2586,7 @@ func (s *Server) removeCreatureVehicleSeat(ctx context.Context, mapID, instanceI
 			// (MotionMaster.cpp:919-955).
 			s.motionMu.Lock()
 			exitMotion.VehicleGUID = 0
-			exitMotion.VehicleSeat = 0
+			exitMotion.VehicleSeat = -1
 			exitMotion.Moving = false
 			exitMotion.X, exitMotion.Y, exitMotion.Z, exitMotion.Orientation = exitX, exitY, exitZ, exitO
 			s.motionMu.Unlock()
@@ -2889,7 +2930,7 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 				// instead of expiring at once.
 				s.motionMu.Lock()
 				motion.VehicleGUID = 0
-				motion.VehicleSeat = 0
+				motion.VehicleSeat = -1
 				motion.Moving = false
 				s.motionMu.Unlock()
 				// Vehicle::RemovePassenger (Vehicle.cpp:518-529): the
@@ -2914,7 +2955,7 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 		}
 		s.motionMu.Lock()
 		motion.VehicleGUID = 0
-		motion.VehicleSeat = 0
+		motion.VehicleSeat = -1
 		motion.Moving = false
 		s.motionMu.Unlock()
 		// Vehicle::RemovePassenger (Vehicle.cpp:518-529): the
@@ -3877,36 +3918,129 @@ func stampCreatureVehicleTransport(motion *creatureMotion, baseGUID uint64, seat
 // transport leg (Vehicle.cpp:518-529) for a creature passenger leaving a
 // vehicle: a base that itself rides a transport hands the passenger the
 // base's transport (GUID + offsets + seat), otherwise the passenger's
-// transport resets. The base's transport is recoverable only when it was
-// stamped at board (base.VehicleGUID != 0): a base riding a real
-// transport carries no offsets on its motion, so the passenger resets
-// instead of keeping the exited vehicle's stale stamp — a stale GUID
-// would park the creature behind the stepCreatureMotion transport gate
-// forever. Runs after the seat frees, before the OnRemovePassenger hooks,
-// as in C++.
+// transport resets (TransportInfo::Reset: seat -1, MovementInfo.h:40).
+// A base seated on another vehicle carries its seat stamp, which is
+// inherited verbatim. A base riding a real MO transport carries no
+// offsets on its motion, so the inherit resolves the base's
+// GetTransport (creatureTransportGUID, transports.go — MO-only, never
+// the vehicle) and recomputes the base's transport-frame offset from
+// its world position, seat -1 (a standing passenger's seat); the old
+// reset dropped the passenger off a transport C++ keeps it aboard.
+// A base whose transport resolves to nothing resets instead of keeping
+// the exited vehicle's stale stamp — a stale GUID would park the
+// creature behind the stepCreatureMotion transport gate forever.
+// Runs after the seat frees, before the OnRemovePassenger hooks, as in
+// C++. Call with no motionMu held: the base snapshot locks briefly and
+// the transport resolution locks internally.
 func (s *Server) inheritOrResetCreatureVehicleTransport(mapID, instanceID uint32, motion *creatureMotion, baseGUID uint64) {
 	if s == nil || motion == nil {
 		return
 	}
 	var inheritGUID uint64
 	var ix, iy, iz, io float32
-	var iseat int8
+	iseat := int8(-1)
+	var baseX, baseY, baseZ, baseO float32
+	haveBasePos := false
 	if baseGUID != 0 {
 		if base := s.findCreatureMotion(mapID, instanceID, baseGUID); base != nil {
 			s.motionMu.Lock()
+			baseX, baseY, baseZ, baseO, haveBasePos = base.X, base.Y, base.Z, base.Orientation, true
 			if base.TransportGUID != 0 && base.VehicleGUID != 0 {
 				inheritGUID, ix, iy, iz, io, iseat = base.TransportGUID, base.TransportX, base.TransportY, base.TransportZ, base.TransportO, base.TransportSeat
 			}
 			s.motionMu.Unlock()
+		} else if baseSess := s.findSessionByGUID(baseGUID); baseSess != nil && baseSess.player != nil {
+			baseX, baseY, baseZ, baseO, haveBasePos = baseSess.player.X, baseSess.player.Y, baseSess.player.Z, baseSess.player.Orientation, true
+		}
+		if inheritGUID == 0 {
+			if moGUID := s.creatureTransportGUID(mapID, instanceID, baseGUID, 0); moGUID != 0 {
+				inheritGUID = moGUID
+				if haveBasePos {
+					if tx, ty, tz, to, ok := s.transportBasePosition(mapID, instanceID, moGUID); ok {
+						ix, iy, iz, io = CalculatePassengerOffset(tx, ty, tz, to, baseX, baseY, baseZ, baseO)
+					}
+				}
+			}
 		}
 	}
 	s.motionMu.Lock()
 	if inheritGUID != 0 {
 		motion.TransportGUID, motion.TransportX, motion.TransportY, motion.TransportZ, motion.TransportO, motion.TransportSeat = inheritGUID, ix, iy, iz, io, iseat
 	} else {
-		motion.TransportGUID, motion.TransportX, motion.TransportY, motion.TransportZ, motion.TransportO, motion.TransportSeat = 0, 0, 0, 0, 0, 0
+		motion.TransportGUID, motion.TransportX, motion.TransportY, motion.TransportZ, motion.TransportO, motion.TransportSeat = 0, 0, 0, 0, 0, -1
 	}
 	s.motionMu.Unlock()
+}
+
+// inheritOrResetPlayerVehicleTransport is the player twin of
+// inheritOrResetCreatureVehicleTransport (Vehicle::RemovePassenger,
+// Vehicle.cpp:518-529): leaving a vehicle that itself rides a
+// transport hands the passenger the base's transport, leaving one
+// that rides nothing resets it (seat -1, MovementInfo.h:40). The
+// base's transport is its stored m_movementInfo (the kit snapshot,
+// acked from the driver's packets) — or, when the driver never moved,
+// the base motion's stamped transport (a vehicle passenger's seat
+// offsets, VehicleJoinEvent :865-869). A base on a real MO transport
+// with neither snapshot nor stamp previously vetoed the reset and
+// left the passenger's TransportGUID as the stale vehicle base GUID
+// with seat offsets; now the base's GetTransport
+// (creatureTransportGUID — MO-only, the playerTransportGUID semantics
+// for the base) stamps the real transport GUID, the base's
+// transport-frame offset recomputed from its world position, seat
+// -1. A base whose transport resolves to nothing resets. Call with
+// neither motionMu nor sessionsMu held: the resolution locks
+// internally.
+func (s *session) inheritOrResetPlayerVehicleTransport(kit *VehicleKit, baseGUID uint64) {
+	if s == nil || s.player == nil || s.server == nil || kit == nil {
+		return
+	}
+	baseOnTransport := false
+	var baseTransport *transportMovement
+	var baseX, baseY, baseZ, baseO float32
+	haveBasePos := false
+	if snap, ok := kit.movementInfoSnapshot(); ok && snap.Transport != nil && snap.Transport.GUID != 0 {
+		baseTransport = snap.Transport
+		baseOnTransport = true
+	}
+	if !baseOnTransport {
+		if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, baseGUID); motion != nil {
+			s.server.motionMu.Lock()
+			baseX, baseY, baseZ, baseO, haveBasePos = motion.X, motion.Y, motion.Z, motion.Orientation, true
+			if motion.TransportGUID != 0 {
+				baseOnTransport = true
+				if motion.VehicleGUID != 0 {
+					baseTransport = &transportMovement{GUID: motion.TransportGUID, X: motion.TransportX, Y: motion.TransportY, Z: motion.TransportZ, Orientation: motion.TransportO, Seat: motion.TransportSeat}
+				}
+			}
+			s.server.motionMu.Unlock()
+		} else if baseSess := s.server.findSessionByGUID(baseGUID); baseSess != nil && baseSess.player != nil {
+			baseX, baseY, baseZ, baseO, haveBasePos = baseSess.player.X, baseSess.player.Y, baseSess.player.Z, baseSess.player.Orientation, true
+			if baseSess.player.TransportGUID != 0 {
+				baseOnTransport = true
+			}
+		}
+	}
+	if baseTransport != nil {
+		s.player.TransportGUID = baseTransport.GUID
+		s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = baseTransport.X, baseTransport.Y, baseTransport.Z, baseTransport.Orientation
+		s.player.TransportSeat = baseTransport.Seat
+		return
+	}
+	if baseOnTransport {
+		if moGUID := s.server.creatureTransportGUID(s.player.Map, s.player.InstanceID, baseGUID, 0); moGUID != 0 {
+			s.player.TransportGUID = moGUID
+			if haveBasePos {
+				if tx, ty, tz, to, ok := s.server.transportBasePosition(s.player.Map, s.player.InstanceID, moGUID); ok {
+					s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = CalculatePassengerOffset(tx, ty, tz, to, baseX, baseY, baseZ, baseO)
+				}
+			}
+			s.player.TransportSeat = -1
+			return
+		}
+	}
+	s.player.TransportGUID = 0
+	s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
+	s.player.TransportSeat = -1
 }
 
 // rootAndSplineBoardingCreaturePassenger runs the VehicleJoinEvent::Execute
@@ -4844,55 +4978,23 @@ func (s *session) exitVehicle(ctx context.Context) {
 				s.player.UnitFlags &^= 0x02000000
 			}
 		}
-		// Vehicle::RemovePassenger (Vehicle.cpp:518-529): leaving a
-		// vehicle that itself rides a transport hands the passenger
-		// the base's transport (GUID + offsets), so the passenger
-		// stays aboard; leaving a vehicle that rides nothing resets
-		// the passenger's transport. The base's transport is its
-		// stored m_movementInfo (the kit snapshot, acked from the
-		// driver's packets) — or, when the driver never moved, the
-		// base motion's stamped transport (a vehicle passenger's seat
-		// offsets, VehicleJoinEvent :865-869) or its static-passenger
-		// TransportGUID, whose offsets Go cannot recover, so the
-		// passenger keeps its own. The snapshot and the stamped motion
-		// both carry offsets, so both arm the inherit leg; an
-		// unstamped motion GUID — or a player base's session
-		// TransportGUID — only vetoes the reset.
+		// Vehicle::RemovePassenger (Vehicle.cpp:518-529) transport
+		// inherit-or-reset leg.
 		if primary != nil {
-			baseOnTransport := false
-			var baseTransport *transportMovement
-			if snap, ok := primary.movementInfoSnapshot(); ok && snap.Transport != nil && snap.Transport.GUID != 0 {
-				baseTransport = snap.Transport
-				baseOnTransport = true
-			}
-			if !baseOnTransport {
-				if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, oldVehGUID); motion != nil && motion.TransportGUID != 0 {
-					// A base whose transport was stamped at board (a
-					// vehicle passenger, VehicleJoinEvent :865-869)
-					// arms the inherit leg with its stamp; a real-
-					// transport base carries no offsets on its motion
-					// and only vetoes the reset, as before.
-					if motion.VehicleGUID != 0 {
-						s.server.motionMu.Lock()
-						if motion.TransportGUID != 0 {
-							baseTransport = &transportMovement{GUID: motion.TransportGUID, X: motion.TransportX, Y: motion.TransportY, Z: motion.TransportZ, Orientation: motion.TransportO, Seat: motion.TransportSeat}
-						}
-						s.server.motionMu.Unlock()
-					}
-					baseOnTransport = true
-				} else if baseSess := s.server.findSessionByGUID(oldVehGUID); baseSess != nil && baseSess.player != nil && baseSess.player.TransportGUID != 0 {
-					baseOnTransport = true
-				}
-			}
-			if baseTransport != nil {
-				s.player.TransportGUID = baseTransport.GUID
-				s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = baseTransport.X, baseTransport.Y, baseTransport.Z, baseTransport.Orientation
-				s.player.TransportSeat = baseTransport.Seat
-			} else if !baseOnTransport {
-				s.player.TransportGUID = 0
-				s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
-				s.player.TransportSeat = 0
-			}
+			s.inheritOrResetPlayerVehicleTransport(primary, oldVehGUID)
+		} else if moGUID := s.server.playerTransportGUID(s.player); moGUID != 0 {
+			// No kit seats the passenger (stale VehicleGUID): the
+			// board stamp still names the vehicle as TransportGUID.
+			// The base's GetTransport (playerTransportGUID, MO-only)
+			// is the only transport the passenger can still ride;
+			// stamp it with a standing seat instead of the stale
+			// vehicle GUID.
+			s.player.TransportGUID = moGUID
+			s.player.TransportSeat = -1
+		} else {
+			s.player.TransportGUID = 0
+			s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
+			s.player.TransportSeat = -1
 		}
 		// Vehicle::RemovePassenger (Vehicle.cpp:533): a flying
 		// passenger is handed the parachute spell as a triggered
@@ -4994,7 +5096,7 @@ func (s *session) exitVehicle(ctx context.Context) {
 	s.server.exitVehicleTail(ctx, s.player.Map, s.player.InstanceID, oldVehGUID, s.playerGUID)
 
 	s.player.VehicleGUID = 0
-	s.player.VehicleSeat = 0
+	s.player.VehicleSeat = -1
 	if playerVehicleID != 0 {
 		s.sendPlayerVehicleData(0)
 	}
@@ -5149,7 +5251,7 @@ func (s *session) releaseVehicleStateAtLogout(ctx context.Context) {
 			}
 		}
 		s.player.VehicleGUID = 0
-		s.player.VehicleSeat = 0
+		s.player.VehicleSeat = -1
 	}
 }
 
@@ -5319,46 +5421,11 @@ func (s *session) applyControlVehicleSeatChange(ctx context.Context, baseGUID ui
 	if !ok {
 		// A failed re-board leaves the passenger off the vehicle, so
 		// the stamps clear and the transport follows
-		// Vehicle::RemovePassenger (Vehicle.cpp:518-529): a base that
-		// itself rides a transport hands its transport over, otherwise
-		// the transport resets - the exitVehicle arm's check, on this
-		// kit's snapshot.
+		// Vehicle::RemovePassenger (Vehicle.cpp:518-529) — the
+		// exitVehicle arm's inherit-or-reset helper, on this kit.
+		s.inheritOrResetPlayerVehicleTransport(kit, baseGUID)
 		s.player.VehicleGUID = 0
-		s.player.VehicleSeat = 0
-		baseOnTransport := false
-		var baseTransport *transportMovement
-		if snap, ok := kit.movementInfoSnapshot(); ok && snap.Transport != nil && snap.Transport.GUID != 0 {
-			baseTransport = snap.Transport
-			baseOnTransport = true
-		}
-		if !baseOnTransport {
-			if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, baseGUID); motion != nil && motion.TransportGUID != 0 {
-				// A base whose transport was stamped at board (a
-				// vehicle passenger, VehicleJoinEvent :865-869) arms
-				// the inherit leg with its stamp; a real-transport
-				// base carries no offsets on its motion and only
-				// vetoes the reset, as before.
-				if motion.VehicleGUID != 0 {
-					s.server.motionMu.Lock()
-					if motion.TransportGUID != 0 {
-						baseTransport = &transportMovement{GUID: motion.TransportGUID, X: motion.TransportX, Y: motion.TransportY, Z: motion.TransportZ, Orientation: motion.TransportO, Seat: motion.TransportSeat}
-					}
-					s.server.motionMu.Unlock()
-				}
-				baseOnTransport = true
-			} else if baseSess := s.server.findSessionByGUID(baseGUID); baseSess != nil && baseSess.player != nil && baseSess.player.TransportGUID != 0 {
-				baseOnTransport = true
-			}
-		}
-		if baseTransport != nil {
-			s.player.TransportGUID = baseTransport.GUID
-			s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = baseTransport.X, baseTransport.Y, baseTransport.Z, baseTransport.Orientation
-			s.player.TransportSeat = baseTransport.Seat
-		} else if !baseOnTransport {
-			s.player.TransportGUID = 0
-			s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
-			s.player.TransportSeat = 0
-		}
+		s.player.VehicleSeat = -1
 		if oldSeatInfo != nil && oldSeatInfo.CanControl() && !kit.IsPlayer {
 			// RemoveCharmedBy's packet legs (Unit.cpp:11974-11978):
 			// the failed re-board still released control above.
@@ -5447,7 +5514,7 @@ func (s *Server) applyCreatureControlVehicleSeatChange(ctx context.Context, mapI
 	if !ok {
 		s.motionMu.Lock()
 		motion.VehicleGUID = 0
-		motion.VehicleSeat = 0
+		motion.VehicleSeat = -1
 		s.motionMu.Unlock()
 		// Vehicle::RemovePassenger (Vehicle.cpp:518-529): the
 		// failed re-board leaves the creature off the vehicle,
@@ -6235,18 +6302,13 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 
 	haveData := s.server.Data != nil
 	for _, click := range clicks {
-		if !isPet && motion != nil {
-			switch click.userType {
-			case 1: // SPELL_CLICK_USER_FRIEND
-				player := playerPos{Race: s.player.Race, Class: s.player.Class, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
-				if !s.server.isFriendlyFaction(motion.Faction, player) {
-					continue
-				}
-			case 2, 3: // SPELL_CLICK_USER_RAID / SPELL_CLICK_USER_PARTY
-				if !s.server.areaAuraInPartyWith(motion, s.playerGUID) {
-					continue
-				}
-			}
+		// RAID (2) and PARTY (3) are distinct arms resolving against
+		// the clickee's summoner (spellClickFitsUserType,
+		// ObjectMgr.cpp:194-224); the pet arm passes every userType
+		// (summoner is the clicker) and a missing motion keeps the
+		// stale-kit pass this site always had.
+		if !isPet && motion != nil && !s.spellClickFitsUserType(motion, vehUnitGUID, 0, uint32(click.userType)) {
+			continue
 		}
 		// ConditionMgr::IsObjectMeetingSpellClickConditions
 		// (ConditionMgr.cpp:1008).

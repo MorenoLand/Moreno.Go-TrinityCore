@@ -4319,7 +4319,8 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// SetFFA is UnitMethods::SetFFA (UnitMethods.h:1851-1890, TRINITY
 	// leg), the session-creature twin of the handler binding: the
 	// FFA_PVP byte flag on the motion PVPFlags slot plus the
-	// controlled-unit fan-out.
+	// controlled-unit fan-out (fanOutFFAFlagToControlled,
+	// m_Controlled enumeration across all maps).
 	methods["SetFFA"] = func(_ context.Context, args []any) ([]any, error) {
 		apply := true
 		if len(args) >= 1 {
@@ -4341,7 +4342,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		}
 		motion.PVPFlagsKnown = true
 		s.server.motionMu.Unlock()
-		s.server.fanOutBytes2FlagToControlled(state.Map, state.InstanceID, state.GUID, pvpFlagFFA, apply)
+		s.server.fanOutFFAFlagToControlled(state.GUID, apply)
 		return nil, nil
 	}
 	// SetPvP is UnitMethods::SetPvP (UnitMethods.h:1466-1474), the

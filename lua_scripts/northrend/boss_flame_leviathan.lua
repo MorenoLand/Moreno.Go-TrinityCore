@@ -123,8 +123,10 @@
 -- DoBatteringRamIfReady — _pursueTarget + attack-timer legs — no bridges.
 -- SAY_SLAY 1 is defined but never used in C++ (no KilledUnit override) —
 -- no event 3 arm.
--- boss_flame_leviathan_seat (33114) — PassengerBoarded vehicle legs ->
--- Talk(SAY_PLAYER_RIDING 10) — no vehicle / cross-AI Talk bridge.
+-- boss_flame_leviathan_seat (33114) — PassengerBoarded PORTED at the
+-- tail via RegisterVehicleEvent 5/6 (the old "no vehicle / cross-AI
+-- Talk bridge" note was stale: GetVehicleBase/GetVehicleKit/
+-- GetPassenger/Talk/SetFaction/AttackStart all bridged).
 -- boss_flame_leviathan_defense_cannon — SPELL_NAPALM 63666 timer leg is
 -- vehicle-gated random-target (CanAIAttack) — no vehicle/target bridges;
 -- Reset DoCast(me, AURA_STEALTH_DETECTION 18950) rides the same
@@ -177,6 +179,7 @@
 -- spell_auto_repair (62705) is PORTED at the tail (ev5 HandleScript).
 
 local ENTRY_FLAME_LEVIATHAN = 33113
+local ENTRY_SEAT = 33114 -- NPC_SEAT (boss_flame_leviathan.cpp:88)
 local ENTRY_POOL_OF_TAR = 33189
 local ENTRY_MECHANOLIFT = 33214
 local ENTRY_LIQUID = 33189 -- NPC_LIQUID (boss_flame_leviathan.cpp:90), same entry as the pool of tar
@@ -265,6 +268,7 @@ local GO_TOWER_OF_LIFE = 194375
 local towerDestroyed = {}
 
 local SAY_TARGET = 3
+local SAY_PLAYER_RIDING = 10 -- boss_flame_leviathan.cpp:162
 local SAY_DEATH  = 2
 local SAY_OVERLOAD = 11
 local EMOTE_OVERLOAD = 13
@@ -922,3 +926,76 @@ end
 
 RegisterCreatureEvent(ENTRY_FLAME_LEVIATHAN, 15, flameLeviathanSpellHitTarget)
 
+
+-- C++ boss_flame_leviathan_seatAI (boss_flame_leviathan.cpp:610-670):
+-- ctor REACT_PASSIVE (ev5/ev23 below; SetDisplayId(Modelid2) has no
+-- template-model bridge and stays out) + PassengerBoarded, ported via
+-- RegisterVehicleEvent 5 (add) / 6 (remove) — handler shape
+-- (event, vehicle, passenger, seatId), apply rides the event id
+-- (skadi precedent). The vehicle arg is the seat creature itself
+-- (33114); C++ gates on me->GetVehicle() (the seat riding the
+-- leviathan) before either seat leg.
+local SEAT_PLAYER = 0 -- boss_flame_leviathan.cpp:128
+local SEAT_TURRET = 1 -- boss_flame_leviathan.cpp:129
+local SEAT_DEVICE = 2 -- boss_flame_leviathan.cpp:130
+local UNIT_FIELD_NPC_FLAGS = 82
+local UNIT_NPC_FLAG_SPELLCLICK = 0x01000000 -- UnitDefines.h:210
+
+local function seatSpawnOrReset(event, creature)
+    creature:SetReactState(0) -- REACT_PASSIVE
+end
+
+RegisterCreatureEvent(ENTRY_SEAT, 5, seatSpawnOrReset)
+RegisterCreatureEvent(ENTRY_SEAT, 23, seatSpawnOrReset)
+
+local function seatPassengerBoarded(event, seat, passenger, seatId)
+    if seat:GetEntry() ~= ENTRY_SEAT then
+        return
+    end
+    if seat:GetVehicle() == nil then
+        return
+    end
+    if seatId == SEAT_PLAYER then
+        -- apply only (event 5); the remove leg returns in C++.
+        if event ~= 5 then
+            return
+        end
+        local leviathan = seat:GetVehicleBase()
+        if leviathan ~= nil and leviathan:GetObjectType() == "Creature" then
+            leviathan:Talk(SAY_PLAYER_RIDING)
+        end
+        local kit = seat:GetVehicleKit()
+        if kit ~= nil then
+            local turret = kit:GetPassenger(SEAT_TURRET)
+            if turret ~= nil and turret:GetObjectType() == "Creature" then
+                if leviathan ~= nil then
+                    turret:SetFaction(leviathan:GetFaction())
+                end
+                turret:SetUInt32Value(UNIT_FIELD_FLAGS, 0)
+                turret:AttackStart(passenger)
+            end
+            local device = kit:GetPassenger(SEAT_DEVICE)
+            if device ~= nil and device:GetObjectType() == "Creature" then
+                device:SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK)
+                device:RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE)
+            end
+        end
+        seat:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE)
+    elseif seatId == SEAT_TURRET then
+        -- remove only (event 6); the apply leg returns in C++.
+        if event ~= 6 then
+            return
+        end
+        local kit = seat:GetVehicleKit()
+        if kit ~= nil then
+            local device = kit:GetPassenger(SEAT_DEVICE)
+            if device ~= nil and device:GetObjectType() == "Creature" then
+                device:SetFlag(UNIT_FIELD_NPC_FLAGS, UNIT_NPC_FLAG_SPELLCLICK)
+                device:SetUInt32Value(UNIT_FIELD_FLAGS, 0)
+            end
+        end
+    end
+end
+
+RegisterVehicleEvent(5, seatPassengerBoarded)
+RegisterVehicleEvent(6, seatPassengerBoarded)

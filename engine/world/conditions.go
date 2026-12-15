@@ -1758,7 +1758,7 @@ func (s *session) conditionTargetUnit(target int64, creatureGUID uint64) (condit
 	}
 	switch target {
 	case 0:
-		return conditionUnit{isPlayer: true, guid: s.playerGUID, vehicleBase: s.player.VehicleGUID, standState: s.player.StandState}, true
+		return conditionUnit{isPlayer: true, guid: s.playerGUID, charmed: s.player.CharmerGUID != 0, charmerGUID: s.player.CharmerGUID, vehicleBase: s.player.VehicleGUID, standState: s.player.StandState}, true
 	case 1:
 		if s.server == nil || creatureGUID == 0 {
 			return conditionUnit{}, false
@@ -1826,31 +1826,16 @@ func (s *session) relationToMeets(ctx context.Context, u1, u2 conditionUnit, rel
 	case 0: // RELATION_SELF: unit == toUnit
 		return u1.isPlayer == u2.isPlayer && u1.guid == u2.guid
 	case 1, 2: // RELATION_IN_PARTY / RELATION_IN_RAID_OR_PARTY
-		// (Unit.cpp:12126-12153, 12155-12182): charmer/owner-or-self identity
-		// first — a player's pet is in party/raid with the player — then the
-		// TREAT_AS_RAID_UNIT cross arm. The raw this == unit check is subsumed
-		// by the identity arm. The player-player group arms
-		// (IsInSameGroupWith/IsInSameRaidWith) and the same-faction creature
-		// arm cannot fire here — Go's condition targets are always player (0)
-		// versus creature (1) — and the npcbot arms have no Go model.
-		if charmerOrOwnerOrSelfGUID(u1) == charmerOrOwnerOrSelfGUID(u2) {
-			return true
-		}
-		var creature conditionUnit
-		switch {
-		case !u1.isPlayer:
-			creature = u1
-		case !u2.isPlayer:
-			creature = u2
-		default:
+		// Unit::IsInPartyWith (Unit.cpp:12126) / IsInRaidWith
+		// (Unit.cpp:12155) via unitInGroupWith: charmer/owner-or-self
+		// resolution on both sides (a groupmate's pet, a charmed
+		// player), same subgroup for party vs same group for raid,
+		// the TREAT_AS_RAID_UNIT cross arm, and the same-faction
+		// creature arm.
+		if s.server == nil {
 			return false
 		}
-		if s.server == nil || s.server.WorldStore == nil {
-			return false
-		}
-		var typeFlags int64
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(type_flags, 0) FROM creature_template WHERE entry = ?", creature.entry).Scan(&typeFlags)
-		return typeFlags&0x04000000 != 0 // CREATURE_TYPE_FLAG_TREAT_AS_RAID_UNIT (SharedDefines.h:2755)
+		return s.server.unitInGroupWith(s.player.Map, s.player.InstanceID, u1.guid, u2.guid, relation == 2)
 	case 3: // RELATION_OWNED_BY: unit->GetOwnerGUID() == toUnit->GetGUID()
 		return u1.ownerGUID != 0 && u1.ownerGUID == u2.guid
 	case 4: // RELATION_PASSENGER_OF: unit->IsOnVehicle(toUnit)
@@ -1900,23 +1885,31 @@ func (s *session) reactionRankTo(u, toUnit conditionUnit) uint32 {
 		player.FactionTemplate = s.effectiveFactionTemplate(s.player.Race)
 	}
 	if u.isPlayer {
-		return s.playerToCreatureRank(player, creature.faction)
+		return s.playerToCreatureRank(player, creature)
 	}
 	return s.creatureToPlayerRank(creature.faction, player)
 }
 
 // playerToCreatureRank ports the player->creature arms of
 // WorldObject::GetReactionTo (Object.cpp:2737-2790): the reputation branch
-// is hostile only when at war (else friendly), contested guards are hostile
-// to contested-PvP players, and non-reputation factions fall through to the
-// faction-template terms.
-func (s *session) playerToCreatureRank(player playerPos, creatureFaction uint32) uint32 {
-	tpl, found := s.factionTemplateEntry(creatureFaction)
+// is hostile only when at war (else friendly), and non-reputation factions
+// fall through to the faction-template terms. The contested-guard term
+// fires in this direction only for a player-controlled creature (the
+// player-controlled branch, Object.cpp:2763-2785, inside the reputation
+// arm): against a wild guard the reaction falls through to
+// GetFactionReactionTo, whose contested check reads the reacting
+// template against the target's affecting player — creature->player
+// only (Object.cpp:2806-2809).
+func (s *session) playerToCreatureRank(player playerPos, creature conditionUnit) uint32 {
+	tpl, found := s.factionTemplateEntry(creature.faction)
 	if !found {
-		return s.fallbackReactionRank(creatureFaction, player.Race)
+		return s.fallbackReactionRank(creature.faction, player.Race)
 	}
-	if tpl.Flags&0x00001000 != 0 && player.Sess != nil && player.Sess.contestedPvPActive(time.Now()) { // FACTION_TEMPLATE_FLAG_CONTESTED_GUARD (DBCEnums.h:320)
-		return 1 // REP_HOSTILE
+	controlled := procActorIsPlayerGUID(creature.ownerGUID) || procActorIsPlayerGUID(creature.charmerGUID)
+	if controlled && tpl.Flags&0x00001000 != 0 && player.Sess != nil && player.Sess.contestedPvPActive(time.Now()) { // FACTION_TEMPLATE_FLAG_CONTESTED_GUARD (DBCEnums.h:320)
+		if rep, ok, err := s.server.Data.Reputation(tpl.Faction, player.Race, player.Class); err == nil && ok && rep.ReputationList >= 0 {
+			return 1 // REP_HOSTILE
+		}
 	}
 	if rep, ok, err := s.server.Data.Reputation(tpl.Faction, player.Race, player.Class); err == nil && ok && rep.ReputationList >= 0 {
 		if saved, has := player.Reputations[tpl.Faction]; has && saved.Flags&factionFlagAtWar != 0 {

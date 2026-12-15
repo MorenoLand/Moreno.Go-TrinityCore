@@ -197,9 +197,10 @@ func (s *session) friendlyGroupSnapshot() (subGroup uint8, party, raid map[uint6
 // case instead — the resolving owner's duel/group/FFA reaction ahead of
 // the faction gate, plus the portable assist PvP block.
 // TARGET_CHECK_PARTY additionally requires Unit::IsInPartyWith
-// (Unit.cpp:12126): self, same-subgroup group members, or creatures owned by
-// them (charmer/owner resolution). TARGET_CHECK_RAID requires
-// Unit::IsInRaidWith (Unit.cpp:12155): same group regardless of subgroup.
+// (Unit.cpp:12126): self, same-subgroup group members, creatures owned by
+// them (charmer/owner resolution), or a wild TREAT_AS_RAID_UNIT creature.
+// TARGET_CHECK_RAID requires Unit::IsInRaidWith (Unit.cpp:12155): same
+// group regardless of subgroup, with the same TREAT arm.
 // Range uses the C++ cylinder test (2D dist + |dz| <= radius, Spell.cpp:8409),
 // and the CheckEffectTarget default arm (Spell.cpp:7479-7481) gates every
 // candidate on line of sight from the area center (AddUnitTarget with
@@ -307,26 +308,15 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 	}
 	caster := playerPos{Map: s.player.Map, InstanceID: s.player.InstanceID, X: s.player.X, Y: s.player.Y, Z: s.player.Z, GUID: s.playerGUID, Race: s.player.Race, Class: s.player.Class, Level: s.player.Level, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
 	allyOf := func(faction uint32) bool { return !s.server.isHostileFaction(faction, caster) }
-	_, partyMembers, raidMembers, inGroup := s.friendlyGroupSnapshot()
+	// Party/raid membership is Unit::IsInPartyWith/IsInRaidWith
+	// (Unit.cpp:12126/12155) via unitInGroupWith: same subgroup vs
+	// same group, charmer/owner resolution, and the
+	// TREAT_AS_RAID_UNIT cross arm for wild creatures.
 	inParty := func(guid uint64) bool {
-		if guid == s.playerGUID {
-			return true
-		}
-		if !inGroup {
-			return false
-		}
-		_, ok := partyMembers[guid]
-		return ok
+		return s.server.unitInGroupWith(caster.Map, caster.InstanceID, s.playerGUID, guid, false)
 	}
 	inRaid := func(guid uint64) bool {
-		if guid == s.playerGUID {
-			return true
-		}
-		if !inGroup {
-			return false
-		}
-		_, ok := raidMembers[guid]
-		return ok
+		return s.server.unitInGroupWith(caster.Map, caster.InstanceID, s.playerGUID, guid, true)
 	}
 
 	targets := make([]uint64, 0)
@@ -388,12 +378,6 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 			continue
 		}
 		motionGUIDs[motion.GUID] = struct{}{}
-		// Unit.cpp:12126 charmer/owner resolution: a creature counts as party
-		// or raid with the caster when its owner does.
-		owner := motion.OwnerGUID
-		if owner == 0 {
-			owner = motion.CharmOwnerGUID
-		}
 		// IsValidAssistTarget PvC arm (Object.cpp:3178-3183): the caster
 		// is a player, so a creature candidate without
 		// UNIT_FLAG_PLAYER_CONTROLLED is wild and passes only with
@@ -408,9 +392,9 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 		// term out: motion carries no sanctuary byte). An owner
 		// session that cannot resolve keeps the faction gate: the
 		// flag itself, not owner resolvability, selects the PvP case
-		// here. The target-IsPvP exemption has no creature-side Go
-		// model, like the explicit-target twin.
-		if (motion.UnitFlags&unitFlagPlayerControlled) == 0 &&
+		// here. A target IsPvP (motion.PVPFlags) is exempt from the
+		// PvC gate (Object.cpp:3179), like the explicit twin.
+		if (motion.UnitFlags&unitFlagPlayerControlled) == 0 && motion.PVPFlags&pvpFlagPvP == 0 &&
 			spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 &&
 			(motion.TypeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist)) == 0 {
 			continue
@@ -431,7 +415,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 		}
 		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z,
 			motion.UnitFlags, motion.FlagsExtra, motion.Health,
-			ally, inParty(owner), inRaid(owner))
+			ally, inParty(motion.GUID), inRaid(motion.GUID))
 	}
 
 	s.server.sessionsMu.RLock()
@@ -490,11 +474,14 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 							(uint32(typeFlags)&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist)) == 0 {
 							continue
 						}
-						// Static spawns have no owner tracking; party/raid
-						// membership for them resolves through faction only.
+						// Static spawns have no owner tracking, so they
+						// are wild: party/raid membership is the
+						// TREAT_AS_RAID_UNIT cross arm alone
+						// (Unit.cpp:12126/12155).
 						ally := allyOf(uint32(faction))
+						treat := uint32(typeFlags)&creatureTypeFlagTreatAsRaidUnit != 0
 						accept(guid, uint32(mapID), caster.InstanceID, float32(x), float32(y), float32(z),
-							uint32(unitFlags), uint32(flagsExtra), uint32(health), ally, false, false)
+							uint32(unitFlags), uint32(flagsExtra), uint32(health), ally, treat, treat)
 					}
 				}
 			}

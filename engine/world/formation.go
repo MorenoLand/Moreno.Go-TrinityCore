@@ -816,7 +816,7 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 		duration = splineDurationMs(float64(travelDist), memberVel)
 	}
 	heading := float32(math.Atan2(float64(destY-motion.Y), float64(destX-motion.X)))
-	pending := &pendingFormationMove{mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, fromX: motion.X, fromY: motion.Y, fromZ: motion.Z, destX: destX, destY: destY, destZ: leader.Z, duration: duration, facing: leader.Orientation, phase: motion.PhaseMask, transportGUID: motion.TransportGUID, points: polyPoints}
+	pending := &pendingFormationMove{mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, fromX: motion.X, fromY: motion.Y, fromZ: motion.Z, destX: destX, destY: destY, destZ: leader.Z, duration: duration, facing: leader.Orientation, phase: motion.PhaseMask, transportGUID: creatureTransGUID(motion), points: polyPoints}
 	motion.X, motion.Y = destX, destY
 	motion.Z = leader.Z
 	// FormationMovementGenerator::DoUpdate (FormationMovementGenerator.cpp:91):

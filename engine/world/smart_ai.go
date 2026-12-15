@@ -5989,12 +5989,15 @@ func (s *Server) smartContactPoint(motion *creatureMotion, tgt smartTarget, tx, 
 
 // smartActionSetOrientation is SMART_ACTION_SET_ORIENTATION
 // (SmartScript.cpp:1466-1478): me-only facing. SELF faces the home
-// orientation (the on-transport leg reads the transport home position,
-// which Go does not store — a transported creature faces its spawn
-// home instead), POSITION faces the row's target_o, any other target
-// type faces the first resolved target (SetFacingToObject: the
-// GetAbsoluteAngle twin, atan2 normalized to [0, 2pi)). TDB 26091:
-// 1194 live rows.
+// orientation, or the transport home orientation while on a transport
+// (ONTRANSPORT with a trans GUID — the vehicle counts, GetTransGUID
+// is vehicle-first): the static passenger row's transport-frame spawn
+// orientation, defaulting to 0 for a rider with no transport row, as
+// C++'s m_transportHomePosition does. SetFacingTo reads both as
+// transport-frame angles on a transport (unit_movement.go). POSITION
+// faces the row's target_o, any other target type faces the first
+// resolved target through SetFacingToObject (the world-angle arm, not
+// the transport-frame one). TDB 26091: 1194 live rows.
 func (s *Server) smartActionSetOrientation(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	if motion == nil {
 		return
@@ -6002,7 +6005,18 @@ func (s *Server) smartActionSetOrientation(ctx context.Context, motion *creature
 	if ev.row.targetType == smartTargetSelf {
 		s.motionMu.Lock()
 		homeO := motion.HomeO
+		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		vehicleGUID, stampedGUID := motion.VehicleGUID, motion.TransportGUID
+		transGUID := creatureTransGUID(motion)
 		s.motionMu.Unlock()
+		if transGUID != 0 {
+			homeO = 0
+			if moGUID := s.creatureTransportGUID(mapID, instanceID, vehicleGUID, stampedGUID); moGUID != 0 {
+				if o, ok := s.transportPassengerHomeOrientation(moGUID, guid); ok {
+					homeO = o
+				}
+			}
+		}
 		s.smartSetFacing(motion, homeO)
 		return
 	}
@@ -6018,14 +6032,7 @@ func (s *Server) smartActionSetOrientation(ctx context.Context, motion *creature
 	if !ok {
 		return
 	}
-	s.motionMu.Lock()
-	mx, my := motion.X, motion.Y
-	s.motionMu.Unlock()
-	angle := float32(math.Atan2(float64(y-my), float64(x-mx)))
-	if angle < 0 {
-		angle += 2 * math.Pi
-	}
-	s.smartSetFacing(motion, angle)
+	s.creatureSetFacingToObject(motion, x, y, false)
 }
 
 // smartActionPlayMovie is SMART_ACTION_PLAYMOVIE (SmartScript.cpp:1479-1489):
@@ -6058,8 +6065,10 @@ func (s *Server) smartActionPlayMovie(ctx context.Context, motion *creatureMotio
 // through GetContactPoint first. The launch is the Lua MoveTo twin
 // (movementGeneratorPoint, walk false so the persistent Walking flag
 // applies, allowDead true — point splines move a corpse). The transport
-// leg (param 2, CalculatePassengerPosition) has no bridge and is 0 in
-// all 579 rows; disablePathfinding (param 3, 3 rows) is a no-op — Go
+// leg (param 2) converts the row destination from direct-transport
+// offsets through GetDirectTransport's CalculatePassengerPosition
+// (SmartScript.cpp:1513-1515) — the vehicle while seated, else the MO
+// transport; disablePathfinding (param 3, 3 rows) is a no-op — Go
 // has no PathGenerator, every script spline is straight-line. A
 // MovePoint during an escort does not clear the escort path state (no
 // MotionMaster slot replacement in Go); the arrival fires
@@ -6072,6 +6081,15 @@ func (s *Server) smartActionMoveToPos(ctx context.Context, motion *creatureMotio
 	var destX, destY, destZ float32
 	if len(targets) == 0 {
 		destX, destY, destZ = ev.row.targetX, ev.row.targetY, ev.row.targetZ
+		if ev.row.actionParam2 != 0 {
+			s.motionMu.Lock()
+			mapID, instanceID := motion.Map, motion.InstanceID
+			vehicleGUID, stampedGUID, seat := motion.VehicleGUID, motion.TransportGUID, motion.TransportSeat
+			s.motionMu.Unlock()
+			if direct, ok := s.creatureDirectTransport(mapID, instanceID, vehicleGUID, stampedGUID, seat); ok && direct.GUID != 0 {
+				destX, destY, destZ, _ = direct.calculatePassengerPosition(destX, destY, destZ, 0)
+			}
+		}
 	} else {
 		tgt := targets[rand.Intn(len(targets))]
 		x, y, z, _, ok := s.smartTargetPosition(ctx, motion, tgt)
@@ -6857,7 +6875,7 @@ func (s *Server) smartRandomMoveLeg(tm *creatureMotion, distance uint32) {
 		}
 		mapID, instanceID, guid := tm.Map, tm.InstanceID, tm.GUID
 		phase := tm.PhaseMask
-		transportGUID := tm.TransportGUID
+		transportGUID := creatureTransGUID(tm)
 		x, y, z := tm.X, tm.Y, tm.Z
 		tm.Moving = false
 		s.motionMu.Unlock()

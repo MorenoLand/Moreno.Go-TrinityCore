@@ -84,7 +84,7 @@ func (s *session) launchPlayerScriptSplineFacing(destX, destY, destZ float32, wa
 	s.playerScriptMoveType = moveType
 	s.playerScriptMoveEnds = time.Now().Add(time.Duration(duration) * time.Millisecond)
 	if transportExit {
-		s.server.broadcastMonsterMoveTransportExitInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, facing, phase, s.player.TransportGUID)
+		s.server.broadcastMonsterMoveTransportExitInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, facing, phase, playerTransGUID(s.player))
 	} else {
 		s.server.broadcastMonsterMoveInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, walkFlag, facing, hasFacing, phase, 0)
 	}
@@ -178,7 +178,7 @@ func (s *session) stopPlayerScriptSpline() {
 	}
 	s.clearPlayerScriptSplineStamp()
 	if s.server != nil {
-		s.server.broadcastMonsterMoveStopInInstance(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), s.player.TransportGUID)
+		s.server.broadcastMonsterMoveStopInInstance(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), playerTransGUID(s.player))
 	}
 }
 

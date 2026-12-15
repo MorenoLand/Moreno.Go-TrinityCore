@@ -343,13 +343,19 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 			if s.player.TransportGUID != 0 {
 				s.player.TransportGUID = 0
 				s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
-				s.player.TransportSeat = 0
+				s.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
 				s.repopAtGraveyard(context.Background())
 			}
 			s.sendTransferAborted(mapID, transferAbortExpansionLevel, uint8(entry.ExpansionID))
 			return false
 		}
 	}
+	// Capture the transport stamp before the vehicle exit below:
+	// exitVehicle's reset leg clears TransportGUID for a vehicle
+	// passenger, so the hadTransport read at the detach arm saw the
+	// post-exit stamp and the same-map DB transport clear never ran
+	// for exactly the passengers who had a transport row to clear.
+	hadTransport := s.player.TransportGUID != 0
 	// Player::TeleportTo (Player.cpp:1703-1704): a teleport leaves the
 	// vehicle first — after the validity gates above (which return
 	// without exiting, as in C++) and before the transport handling
@@ -507,11 +513,10 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 	// post-detach GetTransport() checks, and a stale TransportGUID can no
 	// longer keep the old map's transport relocating the player after
 	// arrival (broadcastTransportMovement).
-	hadTransport := s.player.TransportGUID != 0
 	if !stayOnTransport {
 		s.player.TransportGUID = 0
 		s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
-		s.player.TransportSeat = 0
+		s.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40), not seat 0
 	}
 	transportGUID := s.player.TransportGUID
 	transportX, transportY, transportZ, transportO := s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO

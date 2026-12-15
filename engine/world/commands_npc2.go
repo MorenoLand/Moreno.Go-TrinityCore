@@ -773,7 +773,7 @@ func (s *session) handleNPCSetModel(ctx context.Context, args []string) bool {
 // (Unit.cpp:12464-12477) also phases the controlled units (m_Controlled:
 // pets, charmed, minions) and the summon-slot creatures, so the live leg
 // fans the mask out over the motion owner graph (CharmerGUID/OwnerGUID,
-// the fanOutBytes2FlagToControlled precedent — the flat graph cannot
+// the former flat fan-out precedent — the flat graph cannot
 // separate pure summons from minions, the same documented delta); the
 // fan-out is live-only, C++ saves only the top creature. The mask-equality
 // early return of Unit::SetPhaseMask gates the fan-out: re-setting the

@@ -72,7 +72,8 @@ func (s *Server) updateAllowedPositionZForMotion(motion *creatureMotion, x, y, z
 		return z, z
 	}
 	s.motionMu.Lock()
-	mapID, transportGUID := motion.Map, motion.TransportGUID
+	mapID, instanceID := motion.Map, motion.InstanceID
+	vehicleGUID, stampedGUID := motion.VehicleGUID, motion.TransportGUID
 	canFly := motion.CanFly || motion.Flying
 	canSwim := creatureCanSwimMotion(motion)
 	hoverOffset := float32(0)
@@ -80,7 +81,12 @@ func (s *Server) updateAllowedPositionZForMotion(motion *creatureMotion, x, y, z
 		hoverOffset = motion.HoverHeight
 	}
 	s.motionMu.Unlock()
-	if transportGUID != 0 {
+	// Object.cpp:1461 gates on GetTransport — the MO transport only.
+	// A vehicle rider's TransportGUID stamp names the vehicle, so the
+	// raw field would skip the clamp for every seated creature; the
+	// chain-resolved transport GUID (transports.go) keeps the skip
+	// for deck passengers, seated or not.
+	if s.creatureTransportGUID(mapID, instanceID, vehicleGUID, stampedGUID) != 0 {
 		return z, z
 	}
 	if canFly {

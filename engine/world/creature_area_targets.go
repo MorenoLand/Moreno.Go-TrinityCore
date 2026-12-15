@@ -1042,37 +1042,24 @@ func creatureAllyGroupPasses(groups []friendlyAreaLegGroup, x, y, z float32, all
 	return false
 }
 
-// petAreaAllyGroupScope resolves the pet owner's party/raid membership for
-// the area-ally sweeps: the owner counts as party/raid with itself (C++
-// IsInPartyWith/IsInRaidWith self arm, Unit.cpp:12126/12155), other players
-// resolve through the owner's group snapshot, and creatures through their
-// charmer/owner GUID (Unit.cpp:12126). A nil owner has no group, so only
-// the (absent) owner self-match could pass and no candidate gains a bit.
-func petAreaAllyGroupScope(server *Server, owner *session) (ownerGUID uint64, inParty, inRaid func(uint64) bool) {
-	if owner == nil {
-		return 0, func(uint64) bool { return false }, func(uint64) bool { return false }
+// petAreaAllyGroupScope resolves party/raid membership for the area-ally
+// sweeps from the caster motion: Unit::IsInPartyWith/IsInRaidWith
+// (Unit.cpp:12126/12155) via unitInGroupWith, so an owned/charmed caster
+// takes its owner's group (same subgroup vs same group), a wild caster
+// takes the TREAT_AS_RAID_UNIT cross arm against players and the
+// same-faction arm against creatures, and candidates resolve through
+// their own charmer/owner. owner is the caster's affecting player when
+// one resolves, kept for the static-spawn fallback in the creature
+// sweep.
+func petAreaAllyGroupScope(server *Server, motion *creatureMotion, owner *session) (ownerGUID uint64, inParty, inRaid func(uint64) bool) {
+	if owner != nil {
+		ownerGUID = owner.playerGUID
 	}
-	ownerGUID = owner.playerGUID
-	_, partyMembers, raidMembers, inGroup := groupMembershipSnapshot(server, owner.groupID, owner.playerGUID)
 	inParty = func(guid uint64) bool {
-		if guid == ownerGUID {
-			return true
-		}
-		if !inGroup {
-			return false
-		}
-		_, ok := partyMembers[guid]
-		return ok
+		return server.unitInGroupWith(motion.Map, motion.InstanceID, motion.GUID, guid, false)
 	}
 	inRaid = func(guid uint64) bool {
-		if guid == ownerGUID {
-			return true
-		}
-		if !inGroup {
-			return false
-		}
-		_, ok := raidMembers[guid]
-		return ok
+		return server.unitInGroupWith(motion.Map, motion.InstanceID, motion.GUID, guid, true)
 	}
 	return ownerGUID, inParty, inRaid
 }
@@ -1138,7 +1125,7 @@ func (s *Server) creatureAIAreaAllyPlayers(ctx context.Context, motion *creature
 	if casterOwner == nil {
 		casterOwner = s.creatureAffectingPlayerSession(motion)
 	}
-	_, inParty, inRaid := petAreaAllyGroupScope(s, casterOwner)
+	_, inParty, inRaid := petAreaAllyGroupScope(s, motion, casterOwner)
 	seen := map[uint64]struct{}{victim.GUID: {}}
 	checks := make(map[uint64]uint8)
 	var hits []*playerPos
@@ -1209,15 +1196,15 @@ func (s *Server) creatureAIAreaAllyPlayers(ctx context.Context, motion *creature
 // raid bits resolve through the candidate's charmer/owner GUID
 // (Unit.cpp:12126), like the session friendly twin. Static DB spawns
 // without a motion join via the WorldStore sweep below (session
-// friendly twin precedent); they carry the ally bit only. With a
+// friendly twin precedent). With a
 // player-owned caster, player-owned motion candidates use the
 // affecting-player reaction arms (duel/group/FFA) ahead of the faction
 // gate, plus the portable assist PvP block, mirroring the player half
 // and the chain twin. With a player-owned caster, a candidate with no
 // resolving player owner is wild for the PvC arm (Object.cpp:3178-3183)
 // and passes only with TREAT_AS_RAID_UNIT/CAN_ASSIST, unless the spell
-// carries ASSIST_IGNORE_IMMUNE_FLAG; the target-IsPvP exemption has no
-// creature-side Go model, like the explicit-target twin. Static DB
+// carries ASSIST_IGNORE_IMMUNE_FLAG or the target IsPvP
+// (cand.PVPFlags, Object.cpp:3179). Static DB
 // spawns are wild by definition (no owner tracking) and take the same
 // gate from their template type_flags.
 func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatureMotion, spell wotlk.Spell, victim *playerPos, owner *session, destX, destY, destZ float32, hasDest bool) ([]uint64, map[uint64]uint8) {
@@ -1241,7 +1228,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 	if casterOwner == nil {
 		casterOwner = s.creatureAffectingPlayerSession(motion)
 	}
-	_, inParty, inRaid := petAreaAllyGroupScope(s, casterOwner)
+	_, inParty, inRaid := petAreaAllyGroupScope(s, motion, casterOwner)
 	s.motionMu.Lock()
 	motionMap := s.motionMapLocked(motion.Map, motion.InstanceID)
 	candidates := make([]*creatureMotion, 0, len(motionMap))
@@ -1294,7 +1281,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 				if playerOwnedCreatureAssistPvPBlocked(casterOwner, candOwnerSess) {
 					continue
 				}
-			} else if spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 &&
+			} else if spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 && cand.PVPFlags&pvpFlagPvP == 0 &&
 				cand.TypeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) == 0 {
 				continue
 			}
@@ -1302,17 +1289,17 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 		if !ally {
 			continue
 		}
-		if !creatureAllyGroupPasses(groups, cand.X, cand.Y, cand.Z, ally, inParty(ownerGUID), inRaid(ownerGUID), func(cx, cy, cz float32) bool {
+		if !creatureAllyGroupPasses(groups, cand.X, cand.Y, cand.Z, ally, inParty(cand.GUID), inRaid(cand.GUID), func(cx, cy, cz float32) bool {
 			return spell.AttributesEx1&spellAttr2CanTargetNotInLOS != 0 || s.hasLineOfSightSpellCheck(motion.Map, cx, cy, cz, cand.X, cand.Y, cand.Z)
 		}) {
 			continue
 		}
 		seen[cand.GUID] = struct{}{}
 		bits := petAreaAllyCheckAlly
-		if inParty(ownerGUID) {
+		if inParty(cand.GUID) {
 			bits |= petAreaAllyCheckParty
 		}
-		if inRaid(ownerGUID) {
+		if inRaid(cand.GUID) {
 			bits |= petAreaAllyCheckRaid
 		}
 		checks[cand.GUID] = bits
@@ -1323,10 +1310,8 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 	// here too — same bounding-box query, same gates (map, alive,
 	// totem, assist flag arm, non-hostile faction, cylinder, LOS from
 	// the center, player-owned-caster PvC type-flag gate),
-	// skipping GUIDs that already have a motion. Static
-	// spawns carry no owner tracking, so they take the ally bit only
-	// (party/raid bits stay clear, like the session twin's
-	// ally/false/false). Their GUIDs resolve through the legs'
+	// skipping GUIDs that already have a motion. Their GUIDs resolve
+	// through the legs'
 	// combatTargetByGUID DB fallback, so heal/aura/dispel legs reach
 	// them.
 	// Union box over the leg groups, so static spawns near a dest
@@ -1367,22 +1352,31 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 				// Static spawns are wild, so a player-owned caster
 				// admits them only under the PvC type-flag arm
 				// (Object.cpp:3178-3183), unless the spell ignores
-				// the immune flag; the target-IsPvP exemption has
-				// no creature-side Go model, like the motion arm.
+				// the immune flag; static rows carry no PvP byte
+				// for the IsPvP exemption.
 				if casterOwner != nil && spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 &&
 					uint32(typeFlags)&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) == 0 {
 					continue
 				}
 				fx, fy, fz := float32(x), float32(y), float32(z)
-				// Static spawns carry no owner tracking, so only an
-				// ally-check family can admit them (party/raid false).
-				if !creatureAllyGroupPasses(groups, fx, fy, fz, true, false, false, func(cx, cy, cz float32) bool {
+				// Static spawns carry no owner tracking, so they
+				// are wild: party/raid membership is the
+				// TREAT_AS_RAID_UNIT arm against a player-owned
+				// caster, or same faction against a wild caster
+				// (Unit.cpp:12126/12155).
+				staticParty := uint32(faction) == motion.Faction && casterOwner == nil ||
+					casterOwner != nil && uint32(typeFlags)&creatureTypeFlagTreatAsRaidUnit != 0
+				if !creatureAllyGroupPasses(groups, fx, fy, fz, true, staticParty, staticParty, func(cx, cy, cz float32) bool {
 					return spell.AttributesEx1&spellAttr2CanTargetNotInLOS != 0 || s.hasLineOfSightSpellCheck(motion.Map, cx, cy, cz, fx, fy, fz)
 				}) {
 					continue
 				}
 				seen[guid] = struct{}{}
-				checks[guid] = petAreaAllyCheckAlly
+				bits := petAreaAllyCheckAlly
+				if staticParty {
+					bits |= petAreaAllyCheckParty | petAreaAllyCheckRaid
+				}
+				checks[guid] = bits
 				hits = append(hits, guid)
 			}
 		}
@@ -1581,22 +1575,29 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 	if sess := s.findSessionByGUID(explicitGUID); sess != nil && sess.player != nil {
 		refX, refY, refZ = sess.player.X, sess.player.Y, sess.player.Z
 		_, party, raid, inGroup := groupMembershipSnapshot(s, sess.groupID, explicitGUID)
-		scope = playerGroupScope(explicitGUID, party, raid, inGroup, sess.player.Class)
+		scope = playerGroupScope(s, motion.Map, motion.InstanceID, explicitGUID, party, raid, inGroup, sess.player.Class)
 		found = true
 	} else if refMotion := s.findCreatureMotion(motion.Map, motion.InstanceID, explicitGUID); refMotion != nil {
 		refX, refY, refZ = refMotion.X, refMotion.Y, refMotion.Z
 		scope = s.motionChainRefererScope(refMotion, explicitGUID)
 		found = true
 	} else if s.WorldStore != nil && s.WorldStore.DB != nil {
-		row := s.WorldStore.DB.QueryRowContext(ctx, `SELECT c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.guid = ?`, uint32(explicitGUID&0xFFFFFF))
+		row := s.WorldStore.DB.QueryRowContext(ctx, `SELECT c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.guid = ?`, uint32(explicitGUID&0xFFFFFF))
 		var mapID int64
 		var x, y, z float64
-		var faction int64
-		if err := row.Scan(&mapID, &x, &y, &z, &faction); err == nil && uint32(mapID) == motion.Map {
+		var faction, typeFlags int64
+		if err := row.Scan(&mapID, &x, &y, &z, &faction, &typeFlags); err == nil && uint32(mapID) == motion.Map {
 			refX, refY, refZ = float32(x), float32(y), float32(z)
 			refFaction := uint32(faction)
+			refTreat := uint32(typeFlags)&creatureTypeFlagTreatAsRaidUnit != 0
 			sameFaction := func(c friendlyCandidate) bool {
-				return c.guid == explicitGUID || (!c.isPlayer && c.faction == refFaction)
+				if c.guid == explicitGUID {
+					return true
+				}
+				if refTreat && (c.isPlayer || procActorIsPlayerGUID(c.ownerGUID)) {
+					return true
+				}
+				return !c.isPlayer && c.ownerGUID == 0 && c.faction == refFaction
 			}
 			scope = friendlyRefererScope{inParty: sameFaction, inRaid: sameFaction}
 			found = true
@@ -1760,7 +1761,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		if ownerGUID == 0 {
 			ownerGUID = cand.CharmOwnerGUID
 		}
-		bits := checkBits(friendlyCandidate{guid: cand.GUID, faction: cand.Faction, ownerGUID: ownerGUID})
+		bits := checkBits(friendlyCandidate{guid: cand.GUID, faction: cand.Faction, ownerGUID: ownerGUID, typeFlags: cand.TypeFlags})
 		if bits == 0 {
 			continue
 		}
@@ -1769,13 +1770,13 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		creatures = append(creatures, cand.GUID)
 	}
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
-		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(refX-radius), float64(refX+radius), float64(refY-radius), float64(refY+radius))
+		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(refX-radius), float64(refX+radius), float64(refY-radius), float64(refY+radius))
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
-				var low, entry, mapID, faction, unitFlags, flagsExtra, health int64
+				var low, entry, mapID, faction, unitFlags, flagsExtra, health, typeFlags int64
 				var x, y, z float64
-				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health) != nil {
+				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health, &typeFlags) != nil {
 					continue
 				}
 				guid := creatureWorldGUID(uint32(low), uint32(entry))
@@ -1802,7 +1803,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 				if !losOK(fx, fy, fz) {
 					continue
 				}
-				bits := checkBits(friendlyCandidate{guid: guid, faction: uint32(faction)})
+				bits := checkBits(friendlyCandidate{guid: guid, faction: uint32(faction), typeFlags: uint32(typeFlags)})
 				if bits == 0 {
 					continue
 				}

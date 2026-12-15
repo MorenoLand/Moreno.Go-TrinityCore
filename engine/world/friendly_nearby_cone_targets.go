@@ -313,6 +313,7 @@ type friendlyCandidate struct {
 	isPlayer      bool
 	isGM          bool    // players: IsGameMaster (Object.cpp:3104)
 	ownerGUID     uint64  // creatures: charmer/owner resolution (Unit.cpp:12126)
+	pvpFlagged    bool    // creatures: Unit::IsPvP over motion.PVPFlags (PvC assist exemption, Object.cpp:3179)
 	entry         uint32  // creatures: template entry (0 for players)
 	reach         float32 // combat reach: GetDistance(Position) minus this, floored 0
 }
@@ -351,7 +352,7 @@ func (s *session) friendlyScanCandidates(ctx context.Context, cx, cy, radius flo
 		visit(friendlyCandidate{guid: motion.GUID, mapID: motion.Map, instanceID: motion.InstanceID,
 			x: motion.X, y: motion.Y, z: motion.Z, unitFlags: motion.UnitFlags, flagsExtra: motion.FlagsExtra,
 			health: motion.Health, faction: motion.Faction, typeFlags: motion.TypeFlags, ownerGUID: owner, entry: motion.Entry,
-			reach: motion.CombatReach})
+			pvpFlagged: motion.PVPFlags&pvpFlagPvP != 0, reach: motion.CombatReach})
 	}
 	s.server.sessionsMu.RLock()
 	for targetSession := range s.server.sessions {
@@ -440,11 +441,10 @@ func (s *session) friendlyAssistOK(spell wotlk.Spell, c friendlyCandidate, caste
 	// caster is a player, so a creature candidate without
 	// UNIT_FLAG_PLAYER_CONTROLLED is wild and passes only with
 	// TREAT_AS_RAID_UNIT/CAN_ASSIST, unless the spell carries
-	// ASSIST_IGNORE_IMMUNE_FLAG. Player-controlled candidates take
-	// the PvP case above, not this gate. The target-IsPvP exemption
-	// has no creature-side Go model, like the explicit-target twin
-	// and the friendly-area arm.
-	if c.unitFlags&unitFlagPlayerControlled == 0 &&
+	// ASSIST_IGNORE_IMMUNE_FLAG, or when the target IsPvP
+	// (Object.cpp:3179, c.pvpFlagged). Player-controlled candidates
+	// take the PvP case above, not this gate.
+	if c.unitFlags&unitFlagPlayerControlled == 0 && !c.pvpFlagged &&
 		spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 &&
 		c.typeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) == 0 {
 		return false
@@ -495,13 +495,20 @@ func groupMembershipSnapshot(server *Server, groupID uint64, guid uint64) (subGr
 	return subGroup, party, raid, true
 }
 
-// playerGroupScope builds party/raid testers from a player's group snapshot:
-// self, same-subgroup members (party), all group members (raid), plus
-// creatures owned by them (charmer/owner resolution, Unit.cpp:12126).
-func playerGroupScope(refererGUID uint64, partyMembers, raidMembers map[uint64]struct{}, inGroup bool, class uint8) friendlyRefererScope {
+// playerGroupScope builds party/raid testers for a player referer (or a
+// creature referer resolving to that player): a live candidate delegates
+// to unitInGroupWith (Unit.cpp:12126/12155 — charmer/owner resolution,
+// TREAT_AS_RAID_UNIT, subgroup vs group), while a static DB candidate
+// with no live unit falls back to the group snapshot plus the
+// TREAT_AS_RAID_UNIT arm its type_flags carry.
+func playerGroupScope(server *Server, mapID, instanceID uint32, refererGUID uint64, partyMembers, raidMembers map[uint64]struct{}, inGroup bool, class uint8) friendlyRefererScope {
 	scope := friendlyRefererScope{class: class, isPlayer: true}
 	memberOf := func(set map[uint64]struct{}, c friendlyCandidate) bool {
 		if c.guid == refererGUID {
+			return true
+		}
+		if !c.isPlayer && c.typeFlags&creatureTypeFlagTreatAsRaidUnit != 0 &&
+			(c.ownerGUID == 0 || !procActorIsPlayerGUID(c.ownerGUID)) {
 			return true
 		}
 		if !inGroup {
@@ -517,8 +524,27 @@ func playerGroupScope(refererGUID uint64, partyMembers, raidMembers map[uint64]s
 		_, ok := set[c.ownerGUID]
 		return ok
 	}
-	scope.inParty = func(c friendlyCandidate) bool { return memberOf(partyMembers, c) }
-	scope.inRaid = func(c friendlyCandidate) bool { return memberOf(raidMembers, c) }
+	live := func(c friendlyCandidate) bool {
+		if server == nil {
+			return false
+		}
+		if ts := server.findSessionByGUID(c.guid); ts != nil && ts.player != nil {
+			return true
+		}
+		return server.findCreatureMotion(mapID, instanceID, c.guid) != nil
+	}
+	scope.inParty = func(c friendlyCandidate) bool {
+		if live(c) {
+			return server.unitInGroupWith(mapID, instanceID, refererGUID, c.guid, false)
+		}
+		return memberOf(partyMembers, c)
+	}
+	scope.inRaid = func(c friendlyCandidate) bool {
+		if live(c) {
+			return server.unitInGroupWith(mapID, instanceID, refererGUID, c.guid, true)
+		}
+		return memberOf(raidMembers, c)
+	}
 	return scope
 }
 
@@ -533,11 +559,11 @@ func (s *session) friendlyRefererScope(refererGUID uint64) friendlyRefererScope 
 	}
 	if refererGUID == s.playerGUID {
 		_, party, raid, inGroup := groupMembershipSnapshot(s.server, s.groupID, s.playerGUID)
-		return playerGroupScope(refererGUID, party, raid, inGroup, s.player.Class)
+		return playerGroupScope(s.server, s.player.Map, s.player.InstanceID, refererGUID, party, raid, inGroup, s.player.Class)
 	}
 	if refererSession := s.server.findSessionByGUID(refererGUID); refererSession != nil && refererSession.player != nil {
 		_, party, raid, inGroup := groupMembershipSnapshot(s.server, refererSession.groupID, refererGUID)
-		return playerGroupScope(refererGUID, party, raid, inGroup, refererSession.player.Class)
+		return playerGroupScope(s.server, refererSession.player.Map, refererSession.player.InstanceID, refererGUID, party, raid, inGroup, refererSession.player.Class)
 	}
 	if motion := s.findCreatureMotion(refererGUID); motion != nil {
 		return s.server.motionChainRefererScope(motion, refererGUID)

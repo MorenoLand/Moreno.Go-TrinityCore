@@ -239,6 +239,33 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 	// all visible players", Object.cpp:3620; C++ AddToWorld itself sends
 	// no packet — Creature.cpp:283-304).
 	s.applyCreatureMotionToSpawn(playerState{Map: mapID, InstanceID: instanceID}, &spawn)
+	// Creature::InitEntry PvP seed (Creature.cpp:615-616): byte 1 of
+	// UNIT_FIELD_BYTES_2 takes UNIT_BYTE2_FLAG_PVP exactly when the
+	// TEMPLATE faction carries FACTION_TEMPLATE_FLAG_PVP (0x800).
+	// applyCreatureMotionToSpawn's seedCreaturePvPByte leg reads
+	// spawn.Faction, which the overlay just set from motion.Faction
+	// — 0 for a fresh summon (motionFor stamps no faction) or the
+	// summoner's on the trigger arm — so the seed never fired here
+	// and a plain TempSummon of a PvP-flagged faction created
+	// unflagged. Seed from the template faction instead, restoring
+	// the create block's faction after: C++ seeds at InitEntry,
+	// before TempSummon/Minion InitStats overwrites the faction,
+	// and a Minion shape's later SetMinion whole-byte copy
+	// (Unit.cpp:6089-6090, stamped by the caller) overwrites this
+	// seed on the motion. A known motion byte already folded by
+	// the overlay wins and skips the query.
+	s.motionMu.Lock()
+	pvpKnown := summoned.PVPFlagsKnown
+	s.motionMu.Unlock()
+	if !pvpKnown && s.WorldStore != nil && s.WorldStore.DB != nil {
+		var templateFaction int64
+		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT faction FROM creature_template WHERE entry = ?", entry).Scan(&templateFaction); err == nil && templateFaction > 0 {
+			createFaction := spawn.Faction
+			spawn.Faction = uint32(templateFaction)
+			s.seedCreaturePvPByte(&spawn, summoned)
+			spawn.Faction = createFaction
+		}
+	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, nil))
 	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
@@ -8127,7 +8154,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// the motion PVPFlags slot (folded into spawn.Bytes2 by
 	// applyCreatureMotionToSpawn, no immediate update packet, the
 	// SetSanctuary precedent), plus the controlled-unit fan-out in
-	// fanOutBytes2FlagToControlled. The player SetFFA twin is
+	// fanOutFFAFlagToControlled (m_Controlled enumeration, all maps;
+	// a creature's controlled minions/charmed take it exactly as a
+	// player's do — UnitMethods::SetFFA walks unit->m_Controlled
+	// with no type gate). The player SetFFA twin is
 	// excluded in this fork (PlayerMethods.h:2086, !TRINITY guard);
 	// this Unit arm applies to players as Units.
 	methods["SetFFA"] = func(_ context.Context, args []any) ([]any, error) {
@@ -8146,9 +8176,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			motion.PVPFlags &^= pvpFlagFFA
 		}
 		motion.PVPFlagsKnown = true
-		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		guid := motion.GUID
 		s.motionMu.Unlock()
-		s.fanOutBytes2FlagToControlled(mapID, instanceID, guid, pvpFlagFFA, apply)
+		s.fanOutFFAFlagToControlled(guid, apply)
 		return nil, nil
 	}
 	// SetPvP is UnitMethods::SetPvP (UnitMethods.h:1466-1474): Unit::SetPvP

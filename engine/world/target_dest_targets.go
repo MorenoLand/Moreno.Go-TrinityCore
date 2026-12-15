@@ -387,15 +387,21 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 		} else {
 			target.Flags &^= protocol.SpellTargetFlagDestLocation
 		}
-		// The seed replaces the packet dest with a world position
-		// (SetDst, Spell.cpp:1430 family) and a dropped dest carries
-		// none — both clear the transport offset; a kept packet dest
-		// keeps it for the UpdatePointers twins.
-		if !dstKept {
+		// A kept packet dest keeps its transport association for the
+		// UpdatePointers twins. The InitExplicit seed is SetDst(*unit)
+		// (Spell.cpp:700-712), so it carries the seed unit's
+		// GetTransGUID + trans offset, not just the xyz
+		// sessionInitExplicitSeed returns: stamp it here so an
+		// instant cast's delayed arrival re-derives the dest as the
+		// vehicle/transport moves, like the cast-bar stamp in
+		// spells.go. A dropped dest carries no association.
+		if seeded && !dstKept {
+			s.stampSeedDestTransport(&target, wireObjectGUID)
+		} else if !dstKept {
 			target.DestTransportGUID = 0
 			target.DestTransportOffset = [3]float32{}
 		}
-		return finalizeSessionSrcTarget(spell, target, target.Flags&protocol.SpellTargetFlagSourceLocation != 0, s.player.X, s.player.Y, s.player.Z), snapshots, 0
+		return s.finalizeSrcTarget(spell, target, target.Flags&protocol.SpellTargetFlagSourceLocation != 0), snapshots, 0
 	}
 	x, y, z := s.player.X, s.player.Y, s.player.Z
 	packetHasDst := target.Flags&protocol.SpellTargetFlagDestLocation != 0
@@ -419,6 +425,12 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 		// the destination unchanged (28/29/87/88) and every effect
 		// before the first dest arm see the seed, not the caster.
 		x, y, z = seedX, seedY, seedZ
+		// SetDst(*unit) also seeds the transport GUID + offset
+		// (SpellDestination(WorldObject), Spell.cpp:89-94): stamp it
+		// so destOpKeep keeps the association for the delayed-arrival
+		// re-derivation and destOpShift re-derives the offset from
+		// it; a destOpReset arm still clears it below.
+		s.stampSeedDestTransport(&target, wireObjectGUID)
 	}
 	var unitTarget combatTarget
 	hasUnitTarget := false
@@ -702,15 +714,20 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 		target.DestTransportGUID = 0
 		target.DestTransportOffset = [3]float32{}
 	case destOpShift:
-		if spawn, ok := s.server.transportSpawnForGUID(target.DestTransportGUID); ok {
-			ox, oy, oz, _ := CalculatePassengerOffset(spawn.X, spawn.Y, spawn.Z, spawn.Orientation, x, y, z, 0)
+		// The dest transport GUID is a GetTransGUID value
+		// (Spell.cpp:150/:167 seed it from the caster), so it may
+		// name a vehicle base, not only an MO transport; resolving
+		// only MO spawns dropped the association for a dest set
+		// from a vehicle seat.
+		if baseX, baseY, baseZ, baseO, ok := s.server.transportBasePosition(s.player.Map, s.player.InstanceID, target.DestTransportGUID); ok {
+			ox, oy, oz, _ := CalculatePassengerOffset(baseX, baseY, baseZ, baseO, x, y, z, 0)
 			target.DestTransportOffset = [3]float32{ox, oy, oz}
 		} else {
 			target.DestTransportGUID = 0
 			target.DestTransportOffset = [3]float32{}
 		}
 	}
-	return finalizeSessionSrcTarget(spell, target, packetHasSrc, s.player.X, s.player.Y, s.player.Z), snapshots, 0
+	return s.finalizeSrcTarget(spell, target, packetHasSrc), snapshots, 0
 }
 
 // finalizeSessionSrcTarget mirrors the SOURCE_LOCATION half of
@@ -736,8 +753,10 @@ func finalizeSessionSrcTarget(spell wotlk.Spell, target protocol.SpellTargetData
 		// (SetSrc, Spell.cpp:930-936): the packet src's transport
 		// association dies with it, so a later UpdatePointers twin
 		// must not re-derive the caster src from the packet offset.
-		// The dest side clears the same way when a seed replaces the
-		// packet dest (target_dest_targets.go, no-dest-family return).
+		// SetSrc(*caster) re-seeds the caster's own GetTransGUID +
+		// offset in its place — the session wrapper finalizeSrcTarget
+		// stamps that leg; this free function has no caster state and
+		// only clears the packet association.
 		target.SrcTransportGUID = 0
 		target.SrcTransportOffset = [3]float32{}
 		return target
@@ -751,6 +770,44 @@ func finalizeSessionSrcTarget(spell wotlk.Spell, target protocol.SpellTargetData
 	}
 	target.Flags &^= protocol.SpellTargetFlagSourceLocation
 	return target
+}
+
+// finalizeSrcTarget is finalizeSessionSrcTarget plus the transport
+// leg of SetSrc(*caster): SpellDestination(WorldObject)
+// (Spell.cpp:89-94) seeds GetTransGUID + the trans offset beside the
+// position, so the UpdatePointers twins re-derive the src as the
+// vehicle/transport moves. Both SetSrc sites take it — the implicit
+// TARGET_SRC_CASTER arm (Spell.cpp:930-936, always, overwriting a
+// kept packet src and any prepare-time stamp) and the InitExplicit
+// seed (Spell.cpp:724-727, only when the packet carried no src; a
+// cast-bar stamp already set the flag and the association at prepare
+// and must not be re-seeded live). playerTransGUID is GetTransGUID
+// (vehicle base first, transports.go); the offset is the movement-info
+// transport offset the stamp carries.
+func (s *session) finalizeSrcTarget(spell wotlk.Spell, target protocol.SpellTargetData, packetHasSrc bool) protocol.SpellTargetData {
+	out := finalizeSessionSrcTarget(spell, target, packetHasSrc, s.player.X, s.player.Y, s.player.Z)
+	if spellHasImplicitSrcCasterTarget(spell) || (spellExplicitSourceLocationNeeded(spell) && !packetHasSrc) {
+		out.SrcTransportGUID = playerTransGUID(s.player)
+		out.SrcTransportOffset = [3]float32{s.player.TransportX, s.player.TransportY, s.player.TransportZ}
+	}
+	return out
+}
+
+// stampSeedDestTransport stamps the InitExplicit SetDst transport leg
+// (seedDestTransport, spells.go) for an instant-cast seed, skipping a
+// gameobject wire target: sessionInitExplicitSeed seeds a resolved
+// GO's position, but seedDestTransport falls back to the caster for a
+// GO, which would attach the GO point to the caster's vehicle/
+// transport and move it at delayed arrival. A GO seed keeps today's
+// fixed world point (C++ carries the GO's own GetTransGUID, which Go
+// does not model for gameobjects).
+func (s *session) stampSeedDestTransport(target *protocol.SpellTargetData, wireObjectGUID uint64) {
+	if wireObjectGUID != 0 && uint16(wireObjectGUID>>48) == 0xF110 {
+		target.DestTransportGUID = 0
+		target.DestTransportOffset = [3]float32{}
+		return
+	}
+	s.seedDestTransport(target, wireObjectGUID)
 }
 
 // startSrcTarget mirrors ONLY the SOURCE_LOCATION half of

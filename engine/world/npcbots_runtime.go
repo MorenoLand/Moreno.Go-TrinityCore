@@ -84,29 +84,42 @@ func (s *session) updatePvPForBots() {
 	botGUIDs := make([]uint64, 0, 4)
 	s.server.motionMu.Lock()
 	defer s.server.motionMu.Unlock()
-	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
-		if motion == nil || motion.OwnerGUID != s.playerGUID || motion.PetID != 0 {
-			continue
+	// BotMgr walks its _bots pointers with no map/instance gate, so
+	// every motion map is scanned. The mirror-image blademaster is a
+	// temp summon, never a _bots entry (the ResolveNpcBotRuntimeCount
+	// exclusion), so it takes no copy either.
+	for _, motions := range s.server.instanceCreatureMotion {
+		for _, motion := range motions {
+			if motion == nil || motion.OwnerGUID != s.playerGUID || motion.PetID != 0 || motion.Entry == npcBotMirrorImageBlademaster {
+				continue
+			}
+			if _, ok := s.server.Features.NPCBots.Extras(motion.Entry); !ok {
+				continue
+			}
+			motion.PVPFlags = pvpFlags
+			motion.PVPFlagsKnown = true
+			botGUIDs = append(botGUIDs, motion.GUID)
 		}
-		if _, ok := s.server.Features.NPCBots.Extras(motion.Entry); !ok {
-			continue
-		}
-		motion.PVPFlags = pvpFlags
-		motion.PVPFlagsKnown = true
-		botGUIDs = append(botGUIDs, motion.GUID)
 	}
 	if len(botGUIDs) == 0 {
 		return
 	}
-	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
-		if motion == nil {
-			continue
-		}
-		for _, botGUID := range botGUIDs {
-			if motion.OwnerGUID == botGUID {
-				motion.PVPFlags = pvpFlags
-				motion.PVPFlagsKnown = true
-				break
+	// GetBotsPet is the bot's pet only: a plain TempSummon the bot
+	// summoned (wild/ally shape, no Minion mask) keeps its own byte,
+	// so the pet leg requires a Minion shape. DELTA: a bot guardian
+	// summon that is not its pet also matches the shape test and
+	// syncs here where C++ leaves it stale.
+	for _, motions := range s.server.instanceCreatureMotion {
+		for _, motion := range motions {
+			if motion == nil || !motionIsMinionShape(motion) {
+				continue
+			}
+			for _, botGUID := range botGUIDs {
+				if motion.OwnerGUID == botGUID {
+					motion.PVPFlags = pvpFlags
+					motion.PVPFlagsKnown = true
+					break
+				}
 			}
 		}
 	}

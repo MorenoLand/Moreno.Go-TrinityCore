@@ -1253,7 +1253,9 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 	// setDeathState(JUST_DIED) on spiritOfRedemption.
 	spiritOfRedemption := s.hasSpiritOfRedemptionTalent()
 	// Player::KillPlayer (Player.cpp:4771-4772): a flying player who is not
-	// on a transport starts a fall — "don't create corpse at this moment,
+	// on a transport (GetTransport, the MO transport — a vehicle
+	// rider still falls, playerTransportGUID in transports.go)
+	// starts a fall — "don't create corpse at this moment,
 	// player might be falling" (Player.cpp:4797), so the corpse spawns at
 	// ground level at release. The Go bridge forces the client's fall state
 	// (the SMSG_MOVE_NORMAL_FALL + MSG_MOVE_FALLING broadcast precedent from
@@ -1261,7 +1263,7 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 	// carries the grounded position. Skipped while the spirit form holds:
 	// Unit::Kill gates setDeathState(JUST_DIED) on spiritOfRedemption, so
 	// KillPlayer only runs at the deferred death.
-	if !spiritOfRedemption && s.player.TransportGUID == 0 {
+	if !spiritOfRedemption && s.server.playerTransportGUID(s.player) == 0 {
 		if mi, ok := s.lastMovementInfoSnapshot(); ok && mi.Flags&movementFlying != 0 {
 			s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_NORMAL_FALL))
 			s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_FALL_LAND, movementFalling)
@@ -2184,12 +2186,15 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 	// Reference auto-revive (Player.cpp:5117-5122): a NEED_FLY zone, a
 	// transport, or below the map minimum height teleports with
 	// TELE_REVIVE_AT_TELEPORT and converts the corpse to bones first. The
-	// transport leg is bridged via s.player.TransportGUID and the NEED_FLY
+	// transport leg is GetTransport (the MO transport, recovered
+	// through the vehicle base chain by playerTransportGUID — a
+	// cannon rider on a gunship deck auto-revives, a rider on a
+	// vehicle elsewhere does not) and the NEED_FLY
 	// leg via the AreaTable DBC entry of the player's area; the
 	// minimum-height leg has no bridge — Go models no terrain min-height, so
 	// the homebind fallback on a missing grave (Player.cpp:5151-5152) is
 	// unreachable too.
-	shouldResurrect := s.player.TransportGUID != 0
+	shouldResurrect := s.server.playerTransportGUID(s.player) != 0
 	if !shouldResurrect && s.isDeadOrGhost() && s.areaID != 0 && s.server != nil && s.server.Data != nil {
 		if area, found, err := s.server.Data.Area(s.areaID); err == nil && found && area.Flags&areaFlagNeedFly != 0 {
 			shouldResurrect = true

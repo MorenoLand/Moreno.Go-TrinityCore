@@ -729,9 +729,16 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// SetFFA is UnitMethods::SetFFA (UnitMethods.h:1851-1890, TRINITY
 	// leg) for players as Units: the FFA_PVP byte flag on the player
-	// PVPFlags byte (folded into bytes2 by the update-values builder)
-	// plus the controlled-unit fan-out. The PlayerMethods SetFFA twin
-	// is excluded in this fork (PlayerMethods.h:2086, !TRINITY guard).
+	// PVPFlags byte (folded into bytes2 by the update-values builder;
+	// SetByteFlag/RemoveByteFlag, so the player's PvP bit survives)
+	// plus the controlled-unit fan-out — whole-byte overwrite on
+	// apply, bit-only clear on remove, over the m_Controlled
+	// enumeration on every map (fanOutFFAFlagToControlledUnits, the
+	// UpdatePvPState FFA arm's twin; the flat owner-graph fan-out
+	// this replaces swept pure TempSummons/npcbots, missed a charmed
+	// minion's original owner, and never left the current map). The
+	// PlayerMethods SetFFA twin is excluded in this fork
+	// (PlayerMethods.h:2086, !TRINITY guard).
 	methods["SetFFA"] = func(_ context.Context, args []any) ([]any, error) {
 		apply, err := extraBool("SetFFA", args)
 		if err != nil {
@@ -742,7 +749,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		} else {
 			state.PVPFlags &^= pvpFlagFFA
 		}
-		s.server.fanOutBytes2FlagToControlled(s.player.Map, s.player.InstanceID, s.player.GUID, pvpFlagFFA, apply)
+		s.fanOutFFAFlagToControlledUnits(apply)
 		s.sendPlayerUpdate()
 		return nil, nil
 	}
@@ -6367,22 +6374,49 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			position[index] = value
 		}
-		// Player::TeleportTo (Player.cpp:1703-1704) leaves the vehicle
-		// before any teleport, the same arm teleportToOptions runs;
-		// without it a script-teleported passenger kept a stale
-		// VehicleGUID pointing at a vehicle on the origin spot while
-		// the ack moved only the player.
+		// Player::TeleportTo (Player.cpp:1703-1716) leaves the vehicle
+		// and then the transport before any teleport branch — both
+		// ahead of the delayed-teleport save, so the detach is
+		// immediate even when nearTeleportMove defers. exitVehicle's
+		// inherit leg can re-stamp a GO transport the vehicle rode;
+		// the RemovePassenger arm below clears that stamp too, where
+		// before only the ack cleared it and the transport tick kept
+		// relocating the player in between. Seat resets to the
+		// MovementInfo default -1 (TransportInfo::Reset,
+		// MovementInfo.h:40), not 0.
 		s.exitVehicle(context.Background())
+		s.player.TransportGUID = 0
+		s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
+		s.player.TransportSeat = -1
 		s.nearTeleportMove(position[0], position[1], position[2], position[3], false)
 		return nil, nil
 	}
 	// NearTeleport is Unit::NearTeleport (UnitMethods.h:2690) for
-	// players: NearTeleportTo's player arm (Unit.cpp:13332) is the
-	// same-map TeleportTo with the NOT_LEAVE flags, which is exactly
-	// what TeleportNear runs via nearTeleportMove — so it aliases it,
-	// keeping the all-four-required shape that matches NearTeleport's
-	// four CHECKVALs.
-	methods["NearTeleport"] = methods["TeleportNear"]
+	// players: NearTeleportTo's player arm (Unit.cpp:13332-13338) is
+	// the same-map TeleportTo with TELE_TO_NOT_LEAVE_TRANSPORT |
+	// NOT_LEAVE_COMBAT | NOT_UNSUMMON_PET. TeleportTo still exits the
+	// vehicle first (Player.cpp:1703-1704; the exit inherit leg hands
+	// back a GO transport the vehicle rode), but the transport itself
+	// is kept — nearTeleportMove(true) recomputes the destination
+	// offset against the direct transport. Aliasing TeleportNear
+	// detached the passenger in the packet and at the ack, the
+	// DoTeleportPlayer leg, not this one.
+	methods["NearTeleport"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 4 {
+			return nil, fmt.Errorf("NearTeleport requires position")
+		}
+		position := make([]float32, 4)
+		for index := range position {
+			value, valueErr := luaFloat32Arg(args, index)
+			if valueErr != nil {
+				return nil, valueErr
+			}
+			position[index] = value
+		}
+		s.exitVehicle(context.Background())
+		s.nearTeleportMove(position[0], position[1], position[2], position[3], true)
+		return nil, nil
+	}
 	// GetSpeed is UnitMethods::GetSpeed (UnitMethods.h:1392-1404) for
 	// players: Unit::GetSpeed (Unit.cpp:8811-8814) = rate *
 	// playerBaseMoveSpeed[type]. Go's movementSpeeds() (movement_speed.go)
