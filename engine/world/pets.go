@@ -1945,10 +1945,29 @@ func (s *session) unsummonPet(ctx context.Context, mode uint8) {
 	if s.server != nil && petGUID != 0 {
 		s.server.removeThreatVictimFromAllLists(s.player.Map, s.player.InstanceID, petGUID)
 	}
+	var petMotion *creatureMotion
 	if s.server != nil {
+		petMotion = s.findCreatureMotion(petGUID)
 		s.server.motionMu.Lock()
 		delete(s.server.motionMapLocked(s.player.Map, s.player.InstanceID), petGUID)
 		s.server.motionMu.Unlock()
+	}
+	if s.server != nil && petMotion != nil {
+		// Unit::RemoveFromWorld + CleanupBeforeRemoveFromMap legs
+		// (Unit.cpp:9793, :9802, :9804, :9845-9847) the unsummon
+		// funnel skipped: followers dropped, own single-target and
+		// owned area auras off others, attackers stopped, combo
+		// holders cleared — then the delete/remove events (31/37),
+		// whose ev37 arm is the LeavingWorld twin (soul trader /
+		// lich pet aura-remove casts, pet_generic.cpp:137-141,
+		// :162-167). Own auras already cleared above; the motion
+		// snapshot rides the fire like the despawn funnel.
+		s.server.removeAllFollowers(petGUID)
+		s.server.removeNotOwnSingleTargetAuras(petGUID, s.player.Map, s.player.InstanceID, 0)
+		s.server.sweepOwnedAurasOnLeaveWorld(petGUID)
+		s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, petGUID)
+		s.server.clearComboPointHolders(petGUID)
+		s.server.fireServerDeleteCreature(ctx, petMotion)
 	}
 
 	s.player.PetGUID = 0

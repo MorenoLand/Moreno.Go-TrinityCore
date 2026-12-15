@@ -264,27 +264,18 @@ func (s *Server) despawnAtEvade(ctx context.Context, m *creatureMotion, delay ti
 		At:         time.Now().Add(delay),
 	}
 	s.motionMu.Lock()
-	delete(s.motionMapLocked(m.Map, m.InstanceID), m.GUID)
 	if s.evadeDespawns == nil {
 		s.evadeDespawns = make(map[uint64]evadeDespawn)
 	}
 	s.evadeDespawns[m.GUID] = rec
 	s.motionMu.Unlock()
-	// The client drops the object now; processEvadeDespawns re-creates it
-	// at expiry.
-	destroyBuf := protocol.NewBuffer(9)
-	destroyBuf.WriteU64(m.GUID)
-	destroyBuf.WriteU8(0)
-	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
-	// Eluna::OnRemoveFromWorld (CreatureHooks.cpp:80-85,
-	// CREATURE_EVENT_ON_REMOVE (37)) fires from Creature::RemoveFromWorld
-	// (Creature.cpp:314) when a creature leaves the world.
-	s.fireCreatureLuaEvent(ctx, m, scripting.CreatureEventOnRemove)
-	// Creature::RemoveFromWorld (Creature.cpp:319-320):
-	// sFormationMgr->RemoveCreatureFromGroup — the evade-despawned
-	// member leaves the live formation roster (group dies when emptied);
-	// the DB row stays and respawn re-adds via SearchFormation.
-	s.removeFormationMember(ctx, m)
+	// DespawnOrUnsummon ends at AddObjectToRemoveList ->
+	// CleanupsBeforeDelete: route through the shared funnel (destroy,
+	// ev31/37, controlled/GO/dynobj/owned-aura/combat/combo legs)
+	// with the generic DB respawn suppressed — the evade record
+	// above is the re-arm, and it must land first so the sweep
+	// skips the GUID while pending.
+	s.despawnCreatureMotionOpts(ctx, m.Map, m.InstanceID, m.GUID, true)
 }
 
 // processEvadeDespawns re-arms expired _DespawnAtEvade removals; called

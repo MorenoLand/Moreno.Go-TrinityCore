@@ -245,10 +245,14 @@ func (s *Server) sweepOwnedAurasOnDeath(casterGUID uint64) {
 // sweepOwnedAurasOnLeaveWorld mirrors the first arm of
 // Unit::RemoveAreaAurasDueToLeaveWorld (Unit.cpp:4249-4266), reached at
 // logout via Unit::RemoveFromWorld (Unit.cpp:9802): auras the leaving
-// unit owns on other targets are removed with the default mode. Unlike
-// the death sweep there is no death-persistent gate — C++ strips every
-// owned application on leave-world. Foreign-owned auras on the leaving
-// unit itself are already cleared by clearActiveAuras.
+// unit owns on OTHER targets are removed with the default mode —
+// applications on the leaving unit itself are skipped (target == this
+// continue, :4261-4262), so a far-teleporting player keeps self-cast
+// buffs. Unlike the death sweep there is no death-persistent gate —
+// C++ strips every owned application on leave-world. Foreign-owned
+// auras on the leaving unit itself are the second arm
+// (removeForeignAurasOnLeaveWorld below; at logout clearActiveAuras
+// already covered them).
 func (s *Server) sweepOwnedAurasOnLeaveWorld(casterGUID uint64) {
 	if s == nil || casterGUID == 0 {
 		return
@@ -267,7 +271,7 @@ func (s *Server) sweepOwnedAurasOnLeaveWorld(casterGUID uint64) {
 		}
 		s.sessionsMu.RUnlock()
 		for _, sess := range sessions {
-			if sess == nil || sess.player == nil {
+			if sess == nil || sess.player == nil || sess.playerGUID == casterGUID {
 				continue
 			}
 			sess.castMu.Lock()
@@ -294,6 +298,9 @@ func (s *Server) sweepOwnedAurasOnLeaveWorld(casterGUID uint64) {
 		var cstrip []ownedStrip
 		if s.activeCreatureAuras != nil {
 			for key, auras := range s.activeCreatureAuras {
+				if key.GUID == casterGUID {
+					continue
+				}
 				for id, aura := range auras {
 					if aura == nil || aura.CasterGUID != casterGUID {
 						continue
@@ -309,6 +316,37 @@ func (s *Server) sweepOwnedAurasOnLeaveWorld(casterGUID uint64) {
 		}
 		if !stripped {
 			break
+		}
+	}
+}
+
+// removeForeignAurasOnLeaveWorld mirrors the second arm of
+// Unit::RemoveAreaAurasDueToLeaveWorld (Unit.cpp:4268-4278): applied
+// auras owned by someone else come off the leaving unit. The far-
+// teleport path is the live caller (Map::RemovePlayerFromMap ->
+// Unit::RemoveFromWorld, Map.cpp:1016) — logout's clearActiveAuras
+// subsumes it. CasterGUID 0 records (system/zone applications with no
+// Go caster) are kept: C++ owner for those is the unit itself in the
+// self-apply funnels, and stripping them would fabricate a removal.
+func (s *session) removeForeignAurasOnLeaveWorld() {
+	if s == nil || s.player == nil {
+		return
+	}
+	for pass := 0; pass < 50; pass++ {
+		s.castMu.Lock()
+		var strip []uint32
+		for id, aura := range s.activeAuras {
+			if aura == nil || aura.Stopped || aura.CasterGUID == 0 || aura.CasterGUID == s.playerGUID {
+				continue
+			}
+			strip = append(strip, id)
+		}
+		s.castMu.Unlock()
+		if len(strip) == 0 {
+			return
+		}
+		for _, id := range strip {
+			s.removeAuraWithMode(id, auraRemoveByDefault)
 		}
 	}
 }

@@ -445,6 +445,14 @@ func (s *Server) onPetSetReaction(ctx context.Context, mapID, instanceID uint32,
 	s.motionMu.Lock()
 	if motion := s.motionMapLocked(mapID, instanceID)[petGUID]; motion != nil {
 		motion.PetReact = reactState
+		if motion.Charmed {
+			// C++ has ONE react field (PetHandler.cpp:269 writes
+			// SetReactState): a charmed creature's bar change must
+			// move ReactState too, or the passive arm / bar byte
+			// keep reading the charm-forced passive.
+			motion.ReactState = reactState
+			motion.ReactStateKnown = true
+		}
 		if reactState == PetReactPassive {
 			// PetHandler.cpp:263-264: the REACT_PASSIVE arm calls
 			// pet->AttackStop() — a pet mid-command-attack disengages
@@ -1705,6 +1713,18 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 		if players[i].GUID == motion.OwnerGUID && players[i].Map == motion.Map && players[i].InstanceID == motion.InstanceID {
 			owner = &players[i]
 			break
+		}
+	}
+	if owner == nil && motion.Charmed {
+		// Creature-charmed creature: PetAI::OnCharmed MoveFollows the
+		// charmer regardless of charmer type (PetAI.cpp:640-645), but
+		// the players list only carries player owners — synthesize
+		// the owner row from the charmer creature's motion so the
+		// follow leg runs instead of the owner-absent freeze below.
+		// Assist legs stay passive-gated (charm forces REACT_PASSIVE);
+		// Sess is nil and every owner.Sess read below is guarded.
+		if cm := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.OwnerGUID); cm != nil {
+			owner = &playerPos{Map: cm.Map, InstanceID: cm.InstanceID, X: cm.X, Y: cm.Y, Z: cm.Z, GUID: cm.GUID, IsDead: cm.Health == 0}
 		}
 	}
 	if owner == nil || owner.IsDead || owner.Map != motion.Map {

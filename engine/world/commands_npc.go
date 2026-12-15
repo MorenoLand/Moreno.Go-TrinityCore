@@ -8,9 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 // npc command port: npc_commandscript (cs_npc.cpp), the "npc" root with the
@@ -649,18 +646,11 @@ func (s *session) handleNPCDelete(ctx context.Context, args []string) bool {
 			return true
 		}
 		if tempSummon {
-			// TempSummon::UnSummon twin: leave the world now, firing
-			// the OnRemove event like RemoveFromWorld does.
+			// TempSummon::UnSummon twin: the shared despawn funnel
+			// (destroy, ev20/31/37, RemoveFromWorld +
+			// CleanupBeforeRemoveFromMap legs).
 			if s.server != nil {
-				s.server.motionMu.Lock()
-				mapID, instanceID, x, y, z, phase := selected.Map, selected.InstanceID, selected.X, selected.Y, selected.Z, selected.PhaseMask
-				delete(s.server.motionMapLocked(selected.Map, selected.InstanceID), selected.GUID)
-				s.server.motionMu.Unlock()
-				destroyBuf := protocol.NewBuffer(9)
-				destroyBuf.WriteU64(selected.GUID)
-				destroyBuf.WriteU8(0)
-				s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), mapID, instanceID, x, y, z, phase)
-				s.server.fireCreatureLuaEvent(ctx, selected, scripting.CreatureEventOnRemove)
+				s.server.despawnCreatureMotion(ctx, selected.Map, selected.InstanceID, selected.GUID)
 			}
 			s.sendSysMessage("Creature deleted.") // LANG_COMMAND_DELCREATMESSAGE 270
 			return true
@@ -699,9 +689,8 @@ func (s *session) npcDespawnLiveSpawn(ctx context.Context, guid, mapID uint32) {
 		return
 	}
 	type doomed struct {
-		motion                   *creatureMotion
-		mapID, instanceID, phase uint32
-		x, y, z                  float32
+		guid              uint64
+		mapID, instanceID uint32
 	}
 	var dead []doomed
 	s.server.motionMu.Lock()
@@ -716,17 +705,15 @@ func (s *session) npcDespawnLiveSpawn(ctx context.Context, guid, mapID uint32) {
 			if motionIsPet(motion) || motion.IsTempSummon || s.server.isTotemGUID(motion.GUID) {
 				continue
 			}
-			dead = append(dead, doomed{motion: motion, mapID: motion.Map, instanceID: motion.InstanceID, x: motion.X, y: motion.Y, z: motion.Z, phase: motion.PhaseMask})
-			delete(motions, motion.GUID)
+			dead = append(dead, doomed{guid: motion.GUID, mapID: motion.Map, instanceID: motion.InstanceID})
 		}
 	}
 	s.server.motionMu.Unlock()
+	// DeleteFromDB despawns through AddObjectToRemoveList ->
+	// CleanupsBeforeDelete: the shared funnel, generic DB respawn
+	// suppressed (the row is being deleted).
 	for _, d := range dead {
-		destroyBuf := protocol.NewBuffer(9)
-		destroyBuf.WriteU64(d.motion.GUID)
-		destroyBuf.WriteU8(0)
-		s.server.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), d.mapID, d.instanceID, d.x, d.y, d.z, d.phase)
-		s.server.fireCreatureLuaEvent(ctx, d.motion, scripting.CreatureEventOnRemove)
+		s.server.despawnCreatureMotionOpts(ctx, d.mapID, d.instanceID, d.guid, true)
 	}
 }
 

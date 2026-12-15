@@ -509,6 +509,15 @@ func luaCastCustomBasePoints(args []any) (map[int]int32, error) {
 // the Eluna Despawn binding so RemoveAllMinionsByEntry can
 // despawn minions through the identical path.
 func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID uint32, guid uint64) {
+	s.despawnCreatureMotionOpts(ctx, mapID, instanceID, guid, false)
+}
+
+// despawnCreatureMotionOpts is the funnel with the DB-respawn tail
+// optionally suppressed: evade despawn (its own re-arm record),
+// spawn-group despawn and DeleteFromDB all end at
+// AddObjectToRemoveList -> CleanupsBeforeDelete in C++ but must not
+// schedule the generic DB respawn.
+func (s *Server) despawnCreatureMotionOpts(ctx context.Context, mapID, instanceID uint32, guid uint64, suppressRespawn bool) {
 	s.motionMu.Lock()
 	motions := s.motionMapLocked(mapID, instanceID)
 	m, ok := motions[guid]
@@ -677,6 +686,25 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	// immediately, not on the tick backstop (which a same-GUID respawn
 	// could defeat entirely).
 	s.despawnAllCasterDynObjects(guid)
+	// CleanupBeforeRemoveFromMap tail (Unit.cpp:9840-9847):
+	// RemoveAllAuras, CombatStop, ClearComboPoints +
+	// ClearComboPointHolders. The funnel never ran them: own auras
+	// (foreign-cast included — the single-target self-leg above is
+	// dead after the motion delete, its findCreatureMotion gate
+	// misses) survived in the GUID-keyed store for a same-GUID
+	// respawn to inherit, attackers kept the despawned victim, and
+	// combo points banked on it survived. removeAll runs the remove
+	// funnel; clearCreatureAuras then prunes the presence map and
+	// stops any timer the funnel left.
+	auraKey := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}
+	s.removeAllCreatureAuras(auraKey)
+	s.clearCreatureAuras(auraKey)
+	s.removeCreatureAttackers(mapID, instanceID, guid)
+	s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
+	s.clearComboPointHolders(guid)
+	if suppressRespawn {
+		return
+	}
 	if maxHealth == 0 {
 		maxHealth = 1
 	}

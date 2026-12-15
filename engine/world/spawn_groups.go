@@ -41,7 +41,6 @@ import (
 	"database/sql"
 	"strings"
 
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -375,25 +374,15 @@ func (s *Server) spawnGroupRemoveCreatureMotion(ctx context.Context, mapID, inst
 	if s == nil {
 		return nil
 	}
-	s.motionMu.Lock()
-	motion := s.findCreatureMotionLocked(mapID, instanceID, worldGUID)
-	if motion != nil {
-		delete(s.motionMapLocked(mapID, instanceID), worldGUID)
-	}
-	s.motionMu.Unlock()
+	motion := s.findCreatureMotion(mapID, instanceID, worldGUID)
 	if motion == nil {
 		return nil
 	}
-	destroyBuf := protocol.NewBuffer(9)
-	destroyBuf.WriteU64(motion.GUID)
-	destroyBuf.WriteU8(0)
-	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
-	s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnRemove)
-	// Creature::RemoveFromWorld (Creature.cpp:319-320):
-	// sFormationMgr->RemoveCreatureFromGroup — the removed member
-	// leaves the live formation roster (group dies when emptied);
-	// the DB row stays and respawn re-adds via SearchFormation.
-	s.removeFormationMember(ctx, motion)
+	// Map::SpawnGroupDespawn removes through AddObjectToRemoveList
+	// -> CleanupsBeforeDelete: the shared funnel with the generic
+	// DB respawn suppressed (a group despawn is not a delayed
+	// respawn; the group machinery owns re-spawn).
+	s.despawnCreatureMotionOpts(ctx, mapID, instanceID, worldGUID, true)
 	return motion
 }
 

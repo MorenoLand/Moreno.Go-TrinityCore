@@ -6268,10 +6268,13 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// on a later disengage.
 	motion.PetStaySet = false
 	motion.PetAtStay = false
-	motion.PetReact = PetReactDefensive
-	// CharmInfo ctor forces REACT_PASSIVE (Unit.cpp:9931-9933), so
-	// SMSG_PET_SPELLS carries 0 for the react byte (Player.cpp:21258
-	// sends GetReactState()), not the pre-charm template value.
+	// CharmInfo ctor forces the single react field to REACT_PASSIVE
+	// (Unit.cpp:9929-9930): PetAI does no defensive assist and attacks
+	// only on explicit command until the charmer changes react on the
+	// bar (PetHandler.cpp:269). Both Go fields carry it — PetReact is
+	// what the assist paths read, ReactState is the SMSG_PET_SPELLS
+	// react byte (Player.cpp:21258 sends GetReactState()).
+	motion.PetReact = PetReactPassive
 	motion.ReactState = creatureReactPassive
 	motion.ReactStateKnown = true
 	motion.InCombat = false
@@ -6392,7 +6395,14 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	}
 	lastCharmer := motion.CharmerGUID
 	wasPossessed := motion.Possessed
-	passive := isCreaturePassive(motion)
+	// RemoveCharmedBy runs DeleteCharmInfo->RestoreState (react
+	// restored, Unit.cpp:12012-12013) BEFORE the restored AI's
+	// OnCharmed (:12020), so CreatureAI::OnCharmed reads the RESTORED
+	// react state for its engage-unless-passive gate
+	// (CreatureAI.cpp:54-70) — not the charm-forced passive still
+	// stamped on the motion here. The banked CharmOldReact is that
+	// restored value.
+	passive := motion.CharmOldReact == creatureReactPassive
 	motion.Charmed = false
 	motion.CharmerGUID = 0
 	motion.Possessed = false
@@ -12226,7 +12236,13 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, opcode, motion.PhaseMask)
 		}
 	}
-	if isCreaturePassive(motion) && motion.InCombat {
+	// A plain-charmed creature runs PetAI, not CreatureAI::UpdateVictim:
+	// PetAI has no passive-stop, and REACT_PASSIVE still attacks on
+	// explicit command (PetAI.cpp:504-505) — the arm below would wipe
+	// a commanded attack the tick after it was ordered. VehicleAI
+	// charmed keeps its AI and the arm (its react is not charm-forced
+	// in the diversion sense; isVehicleAI mirrors the ev7 gate).
+	if isCreaturePassive(motion) && motion.InCombat && !(motion.Charmed && !s.isVehicleAI(motion)) {
 		// CreatureAI::UpdateVictim (CreatureAI.cpp:240-264): REACT_PASSIVE
 		// while engaged stops attacking but does NOT drop combat — the
 		// threat list and IsInCombat() survive the phase (devourer wailing
@@ -12330,6 +12346,19 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// PetAI). A charmed vehicle must therefore not ride this
 	// diversion: its step already ran the vehicle arms above, and
 	// follow-owner/aggressive-pet AI would be a second, wrong AI.
+	if motion.Charmed && (motion.AIName == "NullCreatureAI" || motion.AIName == "TriggerAI") {
+		// NullCreatureAI::OnCharmed (PassiveAI.h:65) overrides without
+		// scheduling an AI change: the null AI stays on top while
+		// charmed — no PetAI follow, no commanded attack. The pet
+		// diversion below would run full pet follow/combat as a
+		// second AI. SmartAI likewise stays (SmartAI.cpp:672) but
+		// its OnCharmed MoveFollows the charmer, which the diversion
+		// now approximates with assist passive-gated; its
+		// no-chase commanded-attack arm (SmartAI.cpp:593-601) is a
+		// documented residual.
+		motion.Moving = false
+		return
+	}
 	if motion.OwnerGUID != 0 && (!summoned || motion.Charmed) && !(motion.Charmed && s.isVehicleAI(motion)) {
 		s.updatePetMotion(ctx, motion, players, now)
 		return
@@ -18623,6 +18652,11 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 	// the world — the grid-unload twin of this TTL prune. The boolean is
 	// discarded (CallAllFunctions).
 	for _, motion := range removed {
+		// CleanupBeforeRemoveFromMap head (Unit.cpp:9826-9829): the
+		// cast interrupt runs before RemoveFromWorld — the prune
+		// funnel skipped it, so a pruned caster's in-flight cast
+		// could still land.
+		s.interruptCreatureCastsOnRemove(motion)
 		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnRemove)
 		// Unit::RemoveFromWorld (Unit.cpp:9791 + :9806-9807), the
 		// grid-unload twin: the pruned creature's own charm releases
@@ -18669,6 +18703,16 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 		// owned auras on other units come off, not just its
 		// single-target ones.
 		s.sweepOwnedAurasOnLeaveWorld(motion.GUID)
+		// CleanupBeforeRemoveFromMap tail (Unit.cpp:9840-9847), the
+		// grid-unload twin of the despawn funnel's legs: own auras
+		// off (presence map pruned), attackers stopped, threat
+		// victim dropped, combo holders cleared.
+		auraKey := creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID}
+		s.removeAllCreatureAuras(auraKey)
+		s.clearCreatureAuras(auraKey)
+		s.removeCreatureAttackers(motion.Map, motion.InstanceID, motion.GUID)
+		s.removeThreatVictimFromAllLists(motion.Map, motion.InstanceID, motion.GUID)
+		s.clearComboPointHolders(motion.GUID)
 	}
 }
 

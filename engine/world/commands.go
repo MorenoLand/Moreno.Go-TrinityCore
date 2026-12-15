@@ -453,6 +453,23 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		s.removeAurasByType(spellAuraBindSight)
 		s.destroyAllTotems()
 		s.server.removeAllControlled(context.Background(), oldMap, s.player.InstanceID, s.playerGUID)
+		// Remaining Unit::RemoveFromWorld legs (Unit.cpp:9793,
+		// :9802, :9804) + Player::RemoveFromWorld combo clear
+		// (Player.cpp:1972-1973), all on the origin map before the
+		// overwrite below: foreign single-target auras off self and
+		// own single-target auras off others, owned area auras off
+		// others + foreign auras off self (both
+		// RemoveAreaAurasDueToLeaveWorld arms; self-cast buffs
+		// survive), followers dropped, combo points and holders
+		// cleared. Logout already ran all four; far teleport ran
+		// none, so followers chased across maps and debuffs rode
+		// through.
+		s.server.removeNotOwnSingleTargetAuras(s.playerGUID, oldMap, s.player.InstanceID, 0)
+		s.server.sweepOwnedAurasOnLeaveWorld(s.playerGUID)
+		s.removeForeignAurasOnLeaveWorld()
+		s.server.removeAllFollowers(s.playerGUID)
+		s.clearSessionComboPoints()
+		s.server.clearComboPointHolders(s.playerGUID)
 	}
 	movement := s.movementInfoForCreate(*s.player)
 	// Player::TeleportTo: the far branch CombatStops unconditionally
