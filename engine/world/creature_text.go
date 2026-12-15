@@ -250,8 +250,9 @@ func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID ui
 	// TEXT_RANGE_NORMAL legs fan out by listen distance, not by map:
 	// SendChatPacket / SendNonChatPacket fall through to PlayerDistWorker /
 	// SendMessageToSetInRange with GetRangeForChatType (CreatureTextMgr.cpp
-	// :285-290, :382; CreatureTextMgrImpl.h:170-173): MONSTER_YELL 300yd,
-	// everything else 25yd (SAY default). AREA/ZONE/MAP rows now fan out
+	// :285-290, :382; CreatureTextMgrImpl.h:170-173): MONSTER_YELL the yell
+	// range, emote types the text-emote range, everything else the
+	// say range (CreatureTextMgr::GetRangeForChatType). AREA/ZONE/MAP rows now fan out
 	// instance-wide (MAP is exact; AREA/ZONE over-deliver, bounded to the
 	// instance — Go models no per-player area/zone for those legs). WORLD
 	// rows keep the world-wide fan-out (exact). MONSTER_PARTY rows keep it
@@ -259,9 +260,12 @@ func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID ui
 	// cannot address and which may span maps. A creature with no motion
 	// entry keeps the instance-wide fan-out rather than dropping the row.
 	motion := s.findCreatureMotion(mapID, instanceID, creatureGUID)
-	listenDist := 25.0
-	if chatType == 0x0E { // CHAT_MSG_MONSTER_YELL
-		listenDist = 300.0
+	listenDist := s.Config.ChatListenRangeSay
+	switch chatType {
+	case 0x0E: // CHAT_MSG_MONSTER_YELL
+		listenDist = s.Config.ChatListenRangeYell
+	case 0x10, 0x29: // CHAT_MSG_MONSTER_EMOTE / CHAT_MSG_RAID_BOSS_EMOTE
+		listenDist = s.Config.ChatListenRangeTextEmote
 	}
 
 	// 1. Play Sound
@@ -299,7 +303,8 @@ func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID ui
 	if whispered && whisperSess == nil {
 		return
 	}
-	chatPkt := protocol.BuildMonsterChatMessage(chatType, uint32(chosen.Language), creatureGUID, creatureName, msg)
+	receiverName, writeReceiverName := s.monsterChatReceiver(ctx, mapID, instanceID, whisperTarget, 0)
+	chatPkt := protocol.BuildMonsterChatMessageTo(chatType, uint32(chosen.Language), creatureGUID, creatureName, whisperTarget, receiverName, writeReceiverName, msg)
 	if whispered {
 		_ = whisperSess.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, true)
 		return
@@ -346,9 +351,12 @@ func (s *Server) broadcastCreatureTalkAsPlayer(ctx context.Context, motion *crea
 	if chatType == 0 {
 		chatType = 12 // CHAT_MSG_MONSTER_SAY
 	}
-	listenDist := 25.0
-	if chatType == 0x0E { // CHAT_MSG_MONSTER_YELL
-		listenDist = 300.0
+	listenDist := s.Config.ChatListenRangeSay
+	switch chatType {
+	case 0x0E: // CHAT_MSG_MONSTER_YELL
+		listenDist = s.Config.ChatListenRangeYell
+	case 0x10, 0x29: // CHAT_MSG_MONSTER_EMOTE / CHAT_MSG_RAID_BOSS_EMOTE
+		listenDist = s.Config.ChatListenRangeTextEmote
 	}
 	whispered := (chatType == 0x0F || chatType == 0x2A) && chosen.TextRange == 0
 	var whisperSess *session
@@ -388,7 +396,8 @@ func (s *Server) broadcastCreatureTalkAsPlayer(ctx context.Context, motion *crea
 	if whispered && whisperSess == nil {
 		return
 	}
-	chatPkt := protocol.BuildMonsterChatMessage(chatType, uint32(chosen.Language), playerGUID, sess.player.Name, msg)
+	receiverName, writeReceiverName := s.monsterChatReceiver(ctx, motion.Map, motion.InstanceID, whisperTarget, 0)
+	chatPkt := protocol.BuildMonsterChatMessageTo(chatType, uint32(chosen.Language), playerGUID, sess.player.Name, whisperTarget, receiverName, writeReceiverName, msg)
 	if whispered {
 		_ = whisperSess.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, true)
 		return

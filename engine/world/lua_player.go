@@ -1492,15 +1492,18 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{}, nil
 	}
-	// WhisperText is Unit::Whisper(uint32 textId, Player* target, bool isBossWhisper)
-	// (Unit.cpp:14103-14119): resolves the broadcast_text row by ID and sends a
-	// CHAT_MSG_MONSTER_WHISPER (0x0F) or CHAT_MSG_RAID_BOSS_WHISPER (0x2A) packet
-	// from this unit to the target player's session, LANG_UNIVERSAL. A missing row
-	// or an offline receiver drops silently (the C++ log-and-return and null-target
-	// arms). DELTA: C++ localizes by the target's locale and the sender's gender
-	// (BroadcastText::GetText); Go reads the enUS Text column only (the npc_text.go
-	// broadcast_text precedent). Unlike playerWhisper above, the bossWhisper flag
-	// is honored: the C++ overload sends 0x2A when true.
+	// WhisperText is Unit::Whisper(uint32 textId, Player* target,
+	// bool isBossWhisper) (Unit.cpp:14103-14119) — the explicit
+	// Unit:: arm C++ scripts reach past the Player::Whisper(textId)
+	// override with (zone_zuldrak.cpp:1023 player->Unit::Whisper):
+	// resolves the broadcast_text row by ID and sends a
+	// CHAT_MSG_MONSTER_WHISPER (0x0F) or CHAT_MSG_RAID_BOSS_WHISPER
+	// (0x2A) packet from this unit to the target player's session
+	// only, LANG_UNIVERSAL, text localized by the target's locale
+	// and the sender's gender (BroadcastText::GetText). A missing
+	// row logs and drops; an offline receiver drops silently (the
+	// C++ null-target arm). Unlike playerWhisper above, the
+	// bossWhisper flag is honored: the Unit overload sends 0x2A.
 	methods["WhisperText"] = func(ctx context.Context, args []any) ([]any, error) {
 		textID, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -1519,41 +1522,50 @@ func (s *session) luaPlayer() *scripting.Object {
 				bossWhisper = boss
 			}
 		}
-		if s.server == nil || s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		if s.server == nil || s.player == nil {
 			return []any{}, nil
 		}
 		receiver := s.server.findSessionByGUID(receiverGUID)
 		if receiver == nil || receiver.player == nil {
 			return []any{}, nil
 		}
-		var text string
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Text FROM broadcast_text WHERE ID = ?", textID).Scan(&text); err != nil || text == "" {
+		row, ok := s.server.lookupBroadcastText(ctx, textID)
+		if !ok {
 			return []any{}, nil
 		}
 		chatType := uint8(0x0F)
 		if bossWhisper {
 			chatType = 0x2A
 		}
-		packet := protocol.BuildChatMessage(chatType, languageUniversal, s.player.GUID, receiverGUID, text, "")
+		gender := s.player.Gender
+		if s.player.DisplayGenderKnown {
+			gender = s.player.DisplayGender
+		}
+		text := s.server.broadcastTextGetText(ctx, textID, row, receiver.locale, gender)
+		packet := protocol.BuildMonsterChatMessageTo(chatType, languageUniversal, s.player.GUID, s.player.Name, receiverGUID, "", false, text)
 		return nil, receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
 	}
-	// Talk/YellText/EmoteText are the Player::Say/Yell/TextEmote (uint32
-	// textId) overloads (Player.cpp:20985-21019) via Unit::Talk(textId)
-	// (Unit.cpp:14074-14087): resolve the broadcast_text row by ID and send
-	// it as CHAT_MSG_SAY (0x01) / CHAT_MSG_YELL (0x06) / CHAT_MSG_EMOTE
-	// (0x0A) to players in the matching listen range, with the self-write
-	// plus broadcastToSetWithin shape of sendAchievementEarnedChat. The
-	// creature twin is broadcastCreatureTalk (lua_creature_events.go:1196);
-	// the player surface had no broadcast-text Talk until this bridge —
-	// player:Say takes a raw string, so the brewfest barker bunny aura
-	// (43259-43262) could not speak. Unlike the string TextEmote (which
-	// passes ownTeamOnly through SendMessageToSetInRange), the textId
-	// overloads go through Unit::Talk, which has no team filter — all
-	// players in range hear them. DELTA: C++ localizes per receiver locale
-	// and the sender's gender (BroadcastText::GetText); Go reads the enUS
-	// Text column only (the WhisperText precedent). The target argument C++
-	// passes (the speaker itself, for $N substitution) has no Go model. A
-	// missing row drops silently (the C++ log-and-return arm). No chat hook
+	// Talk/YellText/EmoteText are the Player::Say/Yell/TextEmote
+	// (uint32 textId) overloads (Player.cpp:20985-21019) via
+	// Unit::Talk(textId) (Unit.cpp:14074-14087): resolve the
+	// broadcast_text row by ID and send it as CHAT_MSG_SAY (0x01) /
+	// CHAT_MSG_YELL (0x06) / CHAT_MSG_EMOTE (0x0A) through the
+	// PlayerDistWorker leg (unitTalkFanout: listen range plus both
+	// combat reaches, the speaker included at distance 0), with the
+	// row's LanguageID (BroadcastTextBuilder, ChatTextBuilder.cpp:
+	// 25-29) and per-recipient BroadcastText::GetText(locale,
+	// GetGender()) text. The creature twin is SayText/YellText/
+	// EmoteText on the creature surfaces; player:Say takes a raw
+	// string, so the brewfest barker bunny aura (43259-43262) speaks
+	// through this bridge. Unlike the string TextEmote (which passes
+	// ownTeamOnly through SendMessageToSetInRange), the textId
+	// overloads go through Unit::Talk, which has no team filter —
+	// all players in range hear them. The optional target argument
+	// rides the packet as the receiver GUID (plus receiver name for
+	// a non-player, non-pet target); these are non-monster chat
+	// types, so BuildChatPacket writes no receiver name for them
+	// (Chat.cpp:203-265 default arm) and only the GUID rides. A
+	// missing row logs and drops (lookupBroadcastText). No chat hook
 	// fires: scripted Talk is not player-typed chat.
 	playerTalkText := func(chatType uint8, listenRange func() float64) scripting.ObjectMethod {
 		return func(ctx context.Context, args []any) ([]any, error) {
@@ -1561,14 +1573,20 @@ func (s *session) luaPlayer() *scripting.Object {
 			if err != nil {
 				return nil, err
 			}
-			if s.server == nil || s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+			if s.server == nil || s.player == nil {
 				return []any{}, nil
 			}
-			var text string
-			var language uint32
-			if err := s.server.WorldStore.DB.QueryRowContext(ctx,
-				"SELECT Text, LanguageID FROM broadcast_text WHERE ID = ?", textID).Scan(&text, &language); err != nil || text == "" {
+			row, ok := s.server.lookupBroadcastText(ctx, textID)
+			if !ok {
 				return []any{}, nil
+			}
+			var targetGUID uint64
+			if len(args) > 1 {
+				targetGUID = luaObjectGUID(args[1])
+			}
+			gender := s.player.Gender
+			if s.player.DisplayGenderKnown {
+				gender = s.player.DisplayGender
 			}
 			opcode := uint16(protocol.OpcodeSMSG_MESSAGECHAT)
 			senderName := ""
@@ -1576,9 +1594,9 @@ func (s *session) luaPlayer() *scripting.Object {
 				opcode = uint16(protocol.OpcodeSMSG_GM_MESSAGECHAT)
 				senderName = s.player.Name
 			}
-			payload := protocol.BuildChatMessageWithOptions(chatType, language, s.player.GUID, 0, text, "", s.gmMessage, senderName, s.chatTag())
-			_ = s.write(opcode, payload, true)
-			s.server.broadcastToSetWithin(opcode, payload, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, listenRange(), s)
+			s.server.unitTalkFanout(opcode, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), listenRange(), float64(s.player.CombatReach), func(locale uint8) []byte {
+				return protocol.BuildChatMessageWithOptions(chatType, row.language, s.player.GUID, targetGUID, s.server.broadcastTextGetText(ctx, textID, row, locale, gender), "", s.gmMessage, senderName, s.chatTag())
+			})
 			return []any{}, nil
 		}
 	}

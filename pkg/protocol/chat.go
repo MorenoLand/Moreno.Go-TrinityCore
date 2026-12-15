@@ -73,14 +73,28 @@ func BuildAreaTriggerMessage(message string) []byte {
 // (say, yell, whisper, emote, boss emote).
 // Reference: TrinityCore Chat.cpp:203-220.
 func BuildMonsterChatMessage(chatType uint8, language uint32, senderGUID uint64, senderName, message string) []byte {
-	packet := NewBuffer(48 + len(senderName) + len(message))
+	return BuildMonsterChatMessageTo(chatType, language, senderGUID, senderName, 0, "", false, message)
+}
+
+// BuildMonsterChatMessageTo is BuildMonsterChatMessage with the
+// ChatHandler::BuildChatPacket monster-arm receiver leg (Chat.cpp:
+// 203-220): the receiver GUID always rides the packet, and the
+// receiver name (length+1 + cstring) follows it only when the receiver
+// is neither a player nor a pet — the caller resolves that rule into
+// writeReceiverName (an empty creature name still writes the field).
+func BuildMonsterChatMessageTo(chatType uint8, language uint32, senderGUID uint64, senderName string, receiverGUID uint64, receiverName string, writeReceiverName bool, message string) []byte {
+	packet := NewBuffer(48 + len(senderName) + len(receiverName) + len(message))
 	packet.WriteU8(chatType)
 	packet.WriteU32(language)
 	packet.WriteU64(senderGUID)
 	packet.WriteU32(0)
 	packet.WriteU32(uint32(len(senderName) + 1))
 	packet.WriteCString(senderName)
-	packet.WriteU64(0)
+	packet.WriteU64(receiverGUID)
+	if writeReceiverName {
+		packet.WriteU32(uint32(len(receiverName) + 1))
+		packet.WriteCString(receiverName)
+	}
 	packet.WriteU32(uint32(len(message) + 1))
 	packet.WriteCString(message)
 	packet.WriteU8(0)

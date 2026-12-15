@@ -6141,19 +6141,16 @@ func (s *session) sendPlayerCollisionHeight() {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return
 	}
-	nativeDisplayID := uint32(0)
-	if race, found, err := s.server.Data.Race(uint32(s.player.Race)); err == nil && found {
-		nativeDisplayID = race.MaleDisplayID
-		if s.player.Gender != 0 {
-			nativeDisplayID = race.FemaleDisplayID
-		}
-	}
 	// Unit::GetCollisionHeight (Unit.cpp:14122-14146): the client's
 	// collision-height packet carries the scale-modulated height —
 	// scaleMod = GetObjectScale() (auraObjectScale), not the raw model
-	// height. A player under a growth/shrink aura mounts with the scaled
-	// height.
-	height, found, err := s.server.Data.CollisionHeight(s.player.MountDisplayID, nativeDisplayID, s.player.MountDisplayID != 0 || s.hasAuraType(spellAuraMounted), s.auraObjectScale())
+	// height, over the NATIVE display (UNIT_FIELD_NATIVEDISPLAYID,
+	// playerLuaNativeDisplayID — a Lua SetNativeDisplayId override
+	// counts, not just the race display). A player under a growth/shrink
+	// aura mounts with the scaled height. Mounted is IsMounted
+	// (UNIT_FLAG_MOUNT, Unit.h:932) via the isPlayerMounted split-state
+	// proxy.
+	height, found, err := s.server.Data.CollisionHeight(s.player.MountDisplayID, playerLuaNativeDisplayID(s, s.player), s.isPlayerMounted(), s.auraObjectScale())
 	if err != nil || !found {
 		return
 	}

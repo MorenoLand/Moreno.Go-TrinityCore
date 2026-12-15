@@ -1208,7 +1208,7 @@ func (s *session) handleNPCEvade(ctx context.Context, args []string) bool {
 // npcCreatureChat is the Unit::Talk fan-out (Unit.cpp:14040) for the npc
 // say/yell/textemote/whisper arms: a monster chat packet built from the
 // motion GUID/name, fanned out in the CONFIG_LISTEN_RANGE_* radius via the
-// set-within-phase path the creature-text rows use. Whisper callers pass
+// PlayerDistWorker leg (unitTalkFanout). Whisper callers pass
 // no range and write direct instead; see handleNPCWhisper.
 func (s *session) npcCreatureChat(motion *creatureMotion, chatType uint8, language uint32, message string, listenRange float64) {
 	if s.server == nil {
@@ -1216,9 +1216,11 @@ func (s *session) npcCreatureChat(motion *creatureMotion, chatType uint8, langua
 	}
 	s.server.motionMu.Lock()
 	mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
+	guid, name, entry, reach := motion.GUID, motion.Name, motion.Entry, float64(motion.CombatReach)
 	s.server.motionMu.Unlock()
-	packet := protocol.BuildMonsterChatMessage(chatType, language, motion.GUID, motion.Name, message)
-	s.server.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, mapID, instanceID, x, y, z, listenRange, phase)
+	s.server.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
+		return protocol.BuildMonsterChatMessage(chatType, language, guid, s.server.creatureNameForLocale(context.Background(), entry, name, locale), message)
+	})
 }
 
 // npcCreatureEmote is the Unit::HandleEmoteCommand fan-out (Unit.cpp):
@@ -1407,7 +1409,7 @@ func (s *session) handleNPCWhisper(ctx context.Context, args []string) bool {
 		s.sendSysMessage("Your security level is too low.")
 		return true
 	}
-	packet := protocol.BuildMonsterChatMessage(0x0F, languageUniversal, motion.GUID, motion.Name, text)
+	packet := protocol.BuildMonsterChatMessageTo(0x0F, languageUniversal, motion.GUID, motion.Name, receiver.playerGUID, "", false, text)
 	_ = receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
 	return true
 }

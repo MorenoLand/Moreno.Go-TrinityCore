@@ -220,9 +220,12 @@ func (s *session) castingSpeedNotStackLiveAmounts() []int32 {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
 			}
-			if aura.Amounts[index] >= 1000 {
-				continue
-			}
+			// Amounts >= 1000 stay in cands as rivals only: C++
+			// GetHighestExclusiveSameEffectSpellGroupValue scans every
+			// registered effect of the type (Unit.cpp:13975), so an
+			// instant-cast rival still gates a sub-1000 effect dormant
+			// (SpellAuraEffects.cpp:3928-3931); the live loop below
+			// skips them as candidates.
 			cands = append(cands, statCandidate{
 				order:       i,
 				spellID:     aura.SpellID,
@@ -239,6 +242,9 @@ func (s *session) castingSpeedNotStackLiveAmounts() []int32 {
 	cache := s.server.petAuraStackGroups()
 	var live []int32
 	for _, c := range cands {
+		if c.amount >= 1000 {
+			continue
+		}
 		rivalMax := int32(0)
 		for _, r := range cands {
 			if r.auraType != c.auraType {

@@ -1384,26 +1384,36 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	}
 	// SendUnitSay/SendUnitYell/SendUnitWhisper/SendUnitEmote are
 	// UnitMethods (UnitMethods.h:2320-2390, Trinity): Unit::Say/Yell/
-	// Whisper/TextEmote (Unit.cpp:14048-14072) over the live motion
-	// coords. Empty messages are dropped by the Eluna binding itself.
-	// Say/Yell/Emote fan out in the CONFIG_LISTEN_RANGE_* radius via
-	// the same set-within-phase path the Talk rows use; Whisper writes
+	// Whisper/TextEmote string overloads (Unit.cpp:14048-14072) over
+	// the live motion coords. Empty messages are dropped by the Eluna
+	// binding itself. Say/Yell/Emote fan out through Unit::Talk's
+	// PlayerDistWorker leg (unitTalkFanout: CONFIG_LISTEN_RANGE_*
+	// plus both combat reaches, per-recipient locale); the optional
+	// target/receiver argument rides the packet as the receiver
+	// GUID (plus the receiver name for a non-player, non-pet target,
+	// Chat.cpp:214-220) without gating delivery. Whisper writes
 	// direct to the receiver session only (the Unit::Whisper
 	// null-target arm: a receiver with no live session drops
-	// silently). The Emote receiver and the Say/Yell target do not gate
-	// delivery in C++ (Talk visits the range set; the target only feeds
-	// the packet locale, and Go is enUS-only), so they are accepted
-	// and ignored here. The session-creature surface keeps its own
-	// gossip-targeted Whisper/TextEmote shorthands (lua_objects.go);
-	// this is the handler-surface Eluna family, which was missing.
-	motionChatRange := func(chatType uint8, language uint32, message string, listenRange float64) {
+	// silently), receiver GUID in the packet. The session-creature
+	// surface keeps its own gossip-targeted Whisper shorthand
+	// (lua_objects.go); this is the handler-surface Eluna family.
+	motionChatRange := func(ctx context.Context, chatType uint8, language uint32, message string, listenRange float64, targetGUID uint64) {
 		s.motionMu.Lock()
 		mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
+		name, entry, reach := motion.Name, motion.Entry, float64(motion.CombatReach)
 		s.motionMu.Unlock()
-		packet := protocol.BuildMonsterChatMessage(chatType, language, state.GUID, state.Name, message)
-		s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, mapID, instanceID, x, y, z, listenRange, phase)
+		s.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
+			receiverName, writeReceiverName := s.monsterChatReceiver(ctx, mapID, instanceID, targetGUID, locale)
+			return protocol.BuildMonsterChatMessageTo(chatType, language, state.GUID, s.creatureNameForLocale(ctx, entry, name, locale), targetGUID, receiverName, writeReceiverName, message)
+		})
 	}
-	methods["SendUnitSay"] = func(_ context.Context, args []any) ([]any, error) {
+	chatTargetArg := func(args []any, idx int) uint64 {
+		if len(args) > idx {
+			return luaObjectGUID(args[idx])
+		}
+		return 0
+	}
+	methods["SendUnitSay"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -1415,10 +1425,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if len(message) == 0 {
 			return []any{}, nil
 		}
-		motionChatRange(0x0C, language, message, s.Config.ChatListenRangeSay)
+		motionChatRange(ctx, 0x0C, language, message, s.Config.ChatListenRangeSay, chatTargetArg(args, 2))
 		return []any{}, nil
 	}
-	methods["SendUnitYell"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SendUnitYell"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -1430,10 +1440,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if len(message) == 0 {
 			return []any{}, nil
 		}
-		motionChatRange(0x0E, language, message, s.Config.ChatListenRangeYell)
+		motionChatRange(ctx, 0x0E, language, message, s.Config.ChatListenRangeYell, chatTargetArg(args, 2))
 		return []any{}, nil
 	}
-	methods["SendUnitEmote"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SendUnitEmote"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -1447,10 +1457,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				chatType = 0x29
 			}
 		}
-		motionChatRange(chatType, languageUniversal, message, s.Config.ChatListenRangeTextEmote)
+		motionChatRange(ctx, chatType, languageUniversal, message, s.Config.ChatListenRangeTextEmote, chatTargetArg(args, 1))
 		return []any{}, nil
 	}
-	methods["SendUnitWhisper"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SendUnitWhisper"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -1479,7 +1489,85 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				chatType = 0x2A
 			}
 		}
-		packet := protocol.BuildMonsterChatMessage(chatType, language, state.GUID, state.Name, message)
+		s.motionMu.Lock()
+		name, entry := motion.Name, motion.Entry
+		s.motionMu.Unlock()
+		packet := protocol.BuildMonsterChatMessageTo(chatType, language, state.GUID, s.creatureNameForLocale(ctx, entry, name, receiver.locale), receiverGUID, "", false, message)
+		return nil, receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
+	}
+	// SayText/YellText/EmoteText/WhisperText are the Unit::Say/Yell/
+	// TextEmote/Whisper broadcast_text overloads (Unit.cpp:
+	// 14088-14119) via Unit::Talk(textId) (Unit.cpp:14074-14087):
+	// resolve the broadcast_text row (a missing row logs and drops,
+	// lookupBroadcastText), then fan out in the matching listen
+	// range with the row's LanguageID and per-recipient
+	// BroadcastText::GetText(locale, GetGender()) text — the
+	// BroadcastTextBuilder leg (ChatTextBuilder.cpp:25-29). Whisper
+	// is the exception C++ hardcodes: LANG_UNIVERSAL and direct
+	// delivery to the target player only. The player surface carries
+	// the same bridge names (lua_player.go); the creature surface had
+	// no textId Talk until this bridge, so C++ Say(textId) ports had
+	// to inline the enUS string through SendUnitSay.
+	motionTalkText := func(chatType uint8, listenRange float64, bossArgIdx int) func(ctx context.Context, args []any) ([]any, error) {
+		return func(ctx context.Context, args []any) ([]any, error) {
+			textID, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			row, ok := s.lookupBroadcastText(ctx, textID)
+			if !ok {
+				return []any{}, nil
+			}
+			if bossArgIdx >= 0 && len(args) > bossArgIdx {
+				if boss, ok := args[bossArgIdx].(bool); ok && boss {
+					chatType = 0x29
+				}
+			}
+			targetGUID := chatTargetArg(args, 1)
+			s.motionMu.Lock()
+			mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
+			name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), motion.DisplayGender
+			s.motionMu.Unlock()
+			s.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
+				receiverName, writeReceiverName := s.monsterChatReceiver(ctx, mapID, instanceID, targetGUID, locale)
+				return protocol.BuildMonsterChatMessageTo(chatType, row.language, state.GUID, s.creatureNameForLocale(ctx, entry, name, locale), targetGUID, receiverName, writeReceiverName, s.broadcastTextGetText(ctx, textID, row, locale, gender))
+			})
+			return []any{}, nil
+		}
+	}
+	methods["SayText"] = motionTalkText(0x0C, s.Config.ChatListenRangeSay, -1)
+	methods["YellText"] = motionTalkText(0x0E, s.Config.ChatListenRangeYell, -1)
+	methods["EmoteText"] = motionTalkText(0x10, s.Config.ChatListenRangeTextEmote, 2)
+	methods["WhisperText"] = func(ctx context.Context, args []any) ([]any, error) {
+		textID, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(args) < 2 {
+			return nil, fmt.Errorf("argument 2 is required")
+		}
+		receiverGUID := luaObjectGUID(args[1])
+		if receiverGUID == 0 {
+			return nil, fmt.Errorf("argument 2 must be a player")
+		}
+		receiver := s.findSessionByGUID(receiverGUID)
+		if receiver == nil || receiver.player == nil {
+			return []any{}, nil
+		}
+		row, ok := s.lookupBroadcastText(ctx, textID)
+		if !ok {
+			return []any{}, nil
+		}
+		chatType := uint8(0x0F)
+		if len(args) > 2 {
+			if boss, ok := args[2].(bool); ok && boss {
+				chatType = 0x2A
+			}
+		}
+		s.motionMu.Lock()
+		name, entry, gender := motion.Name, motion.Entry, motion.DisplayGender
+		s.motionMu.Unlock()
+		packet := protocol.BuildMonsterChatMessageTo(chatType, languageUniversal, state.GUID, s.creatureNameForLocale(ctx, entry, name, receiver.locale), receiverGUID, "", false, s.broadcastTextGetText(ctx, textID, row, receiver.locale, gender))
 		return nil, receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
 	}
 	// SendChatMessageToPlayer is UnitMethods::SendChatMessageToPlayer

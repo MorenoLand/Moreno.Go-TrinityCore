@@ -751,9 +751,9 @@ func luaRangeMethods(srv *Server, origin func() luaRangeOrigin) map[string]scrip
 // (CHAT_MSG_MONSTER_SAY/PARTY/YELL/WHISPER/EMOTE, RAID_BOSS_EMOTE/WHISPER,
 // BATTLENET — Chat.cpp:203-220) route through BuildMonsterChatMessage so
 // the packet carries the sender name; other types use the generic builder.
-// DELTAS: a channel type writes an empty channel name (C++ asserts
-// non-empty); the receiverName leg for non-player/non-pet receivers is
-// unmodeled (no Go caller passes such a receiver).
+// DELTA: a channel type writes an empty channel name (C++ asserts
+// non-empty). The receiver is always a player here, so no receiver
+// name field rides (Chat.cpp:214-220).
 func (s *Server) luaSendChatMessageToPlayer(senderGUID uint64, senderChatTag uint8, senderName string, args []any) ([]any, error) {
 	chatType, err := luaUint32Arg(args, 0)
 	if err != nil {
@@ -794,7 +794,7 @@ func (s *Server) luaSendChatMessageToPlayer(senderGUID uint64, senderChatTag uin
 	var packet []byte
 	switch uint8(chatType) {
 	case 0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x29, 0x2A, 0x2F:
-		packet = protocol.BuildMonsterChatMessage(uint8(chatType), lang, senderGUID, senderName, message)
+		packet = protocol.BuildMonsterChatMessageTo(uint8(chatType), lang, senderGUID, senderName, targetGUID, "", false, message)
 	default:
 		packet = protocol.BuildChatMessageWithOptions(uint8(chatType), lang, senderGUID, targetGUID, message, "", false, "", senderChatTag)
 	}

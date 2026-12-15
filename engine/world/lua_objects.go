@@ -2667,55 +2667,16 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return nil, nil
 	}
 	methods["SendBroadcastMessage"] = s.luaMessageMethod()
-	// Whisper(message) mirrors the botgiver's WhisperTo helper
-	// (botgiver.cpp): me->Whisper(message, LANG_UNIVERSAL, player).
-	// Sends SMSG_MESSAGECHAT with CHAT_MSG_MONSTER_WHISPER (0x0F,
-	// SharedDefines.h:3177), LANG_UNIVERSAL (0), sender = creature GUID,
-	// receiver = the gossiping (session) player's GUID.
-	methods["Whisper"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) == 0 {
-			return nil, fmt.Errorf("message is required")
-		}
-		message, ok := args[0].(string)
-		if !ok {
-			return nil, fmt.Errorf("message must be a string")
-		}
-		if s == nil || s.player == nil {
-			return nil, nil
-		}
-		return nil, s.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), protocol.BuildMonsterChatMessage(0x0F, 0, state.GUID, state.Name, message), true)
-	}
-	// TextEmote(message) is Unit::TextEmote (Unit.cpp:14058): the
-	// plain-string emote == SMSG_MESSAGECHAT with CHAT_MSG_MONSTER_EMOTE
-	// (0x10, SharedDefines.h:3178), LANG_UNIVERSAL, sender = creature
-	// GUID, receiver = the gossiping (session) player — the same
-	// session-player targeting the Whisper binding above uses.
-	methods["TextEmote"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) == 0 {
-			return nil, fmt.Errorf("message is required")
-		}
-		message, ok := args[0].(string)
-		if !ok {
-			return nil, fmt.Errorf("message must be a string")
-		}
-		if s == nil || s.player == nil {
-			return nil, nil
-		}
-		return nil, s.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), protocol.BuildMonsterChatMessage(0x10, 0, state.GUID, state.Name, message), true)
-	}
-	// SendUnitSay/SendUnitYell/SendUnitWhisper/SendUnitEmote are the
-	// UnitMethods twins of the handler-surface family in
-	// lua_creature_events.go (UnitMethods.h:2320-2390, Unit.cpp:14048-14072),
-	// with the same arg shapes, chat types and listen ranges. The phase
-	// decision: a session creature is only constructed while a live motion
-	// exists, and the indexed-value precedent delegates to the motion
-	// backend while it resolves — so these re-resolve the motion at call
-	// time and fan out over its live coords and PhaseMask. A motion that
-	// has since despawned leaves the object stale (C++ would hold a dead
-	// Unit pointer); the call drops silently rather than broadcasting from
-	// snapshot coords under a guessed phase. Whisper's receiver with no
-	// live session drops silently, the Unit::Whisper null-target arm.
-	sessionChatRange := func(chatType uint8, language uint32, message string, listenRange float64) {
+	// sessionChatRange is the Unit::Talk fan-out (Unit.cpp:14040)
+	// for the session-creature chat family below: a live motion is
+	// re-resolved at call time and the packet fans out over its
+	// coords/PhaseMask through unitTalkFanout (PlayerDistWorker:
+	// listen range plus both combat reaches, per-recipient locale).
+	// A motion that has since despawned leaves the object stale
+	// (C++ would hold a dead Unit pointer); the call drops silently
+	// rather than broadcasting from snapshot coords under a guessed
+	// phase.
+	sessionChatRange := func(ctx context.Context, chatType uint8, language uint32, message string, listenRange float64, targetGUID uint64) {
 		if s == nil || s.server == nil {
 			return
 		}
@@ -2725,11 +2686,72 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		}
 		s.server.motionMu.Lock()
 		mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
+		name, entry, reach := motion.Name, motion.Entry, float64(motion.CombatReach)
 		s.server.motionMu.Unlock()
-		packet := protocol.BuildMonsterChatMessage(chatType, language, state.GUID, state.Name, message)
-		s.server.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, mapID, instanceID, x, y, z, listenRange, phase)
+		s.server.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
+			receiverName, writeReceiverName := s.server.monsterChatReceiver(ctx, mapID, instanceID, targetGUID, locale)
+			return protocol.BuildMonsterChatMessageTo(chatType, language, state.GUID, s.server.creatureNameForLocale(ctx, entry, name, locale), targetGUID, receiverName, writeReceiverName, message)
+		})
 	}
-	methods["SendUnitSay"] = func(_ context.Context, args []any) ([]any, error) {
+	chatTargetArg := func(args []any, idx int) uint64 {
+		if len(args) > idx {
+			return luaObjectGUID(args[idx])
+		}
+		return 0
+	}
+	// Whisper(message) mirrors the botgiver's WhisperTo helper
+	// (botgiver.cpp): me->Whisper(message, LANG_UNIVERSAL, player).
+	// Sends SMSG_MESSAGECHAT with CHAT_MSG_MONSTER_WHISPER (0x0F,
+	// SharedDefines.h:3177), LANG_UNIVERSAL (0), sender = creature
+	// GUID/name, receiver = the gossiping (session) player's GUID,
+	// direct to that player only (Unit::Whisper, Unit.cpp:14063).
+	methods["Whisper"] = func(ctx context.Context, args []any) ([]any, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("message is required")
+		}
+		message, ok := args[0].(string)
+		if !ok {
+			return nil, fmt.Errorf("message must be a string")
+		}
+		if s == nil || s.player == nil {
+			return nil, nil
+		}
+		packet := protocol.BuildMonsterChatMessageTo(0x0F, 0, state.GUID, s.server.creatureNameForLocale(ctx, state.Entry, state.Name, s.locale), s.player.GUID, "", false, message)
+		return nil, s.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
+	}
+	// TextEmote(message[, target[, isBossEmote]]) is Unit::TextEmote
+	// (Unit.cpp:14058): CHAT_MSG_MONSTER_EMOTE (0x10) or
+	// CHAT_MSG_RAID_BOSS_EMOTE (0x29), LANG_UNIVERSAL, fanned out in
+	// text-emote listen range through Unit::Talk — not just to the
+	// gossiping player.
+	methods["TextEmote"] = func(ctx context.Context, args []any) ([]any, error) {
+		if len(args) == 0 {
+			return nil, fmt.Errorf("message is required")
+		}
+		message, ok := args[0].(string)
+		if !ok {
+			return nil, fmt.Errorf("message must be a string")
+		}
+		if s == nil || s.server == nil {
+			return nil, nil
+		}
+		chatType := uint8(0x10)
+		if len(args) > 2 {
+			if bossEmote, ok := args[2].(bool); ok && bossEmote {
+				chatType = 0x29
+			}
+		}
+		sessionChatRange(ctx, chatType, languageUniversal, message, s.server.Config.ChatListenRangeTextEmote, chatTargetArg(args, 1))
+		return nil, nil
+	}
+	// SendUnitSay/SendUnitYell/SendUnitWhisper/SendUnitEmote are the
+	// UnitMethods twins of the handler-surface family in
+	// lua_creature_events.go (UnitMethods.h:2320-2390, Unit.cpp:
+	// 14048-14072), with the same arg shapes, chat types, listen
+	// ranges, and receiver-GUID packet leg. Whisper's receiver with
+	// no live session drops silently, the Unit::Whisper null-target
+	// arm.
+	methods["SendUnitSay"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -2741,10 +2763,10 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if len(message) == 0 {
 			return []any{}, nil
 		}
-		sessionChatRange(0x0C, language, message, s.server.Config.ChatListenRangeSay)
+		sessionChatRange(ctx, 0x0C, language, message, s.server.Config.ChatListenRangeSay, chatTargetArg(args, 2))
 		return []any{}, nil
 	}
-	methods["SendUnitYell"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SendUnitYell"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -2756,10 +2778,10 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if len(message) == 0 {
 			return []any{}, nil
 		}
-		sessionChatRange(0x0E, language, message, s.server.Config.ChatListenRangeYell)
+		sessionChatRange(ctx, 0x0E, language, message, s.server.Config.ChatListenRangeYell, chatTargetArg(args, 2))
 		return []any{}, nil
 	}
-	methods["SendUnitEmote"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SendUnitEmote"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -2773,10 +2795,10 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 				chatType = 0x29
 			}
 		}
-		sessionChatRange(chatType, languageUniversal, message, s.server.Config.ChatListenRangeTextEmote)
+		sessionChatRange(ctx, chatType, languageUniversal, message, s.server.Config.ChatListenRangeTextEmote, chatTargetArg(args, 1))
 		return []any{}, nil
 	}
-	methods["SendUnitWhisper"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SendUnitWhisper"] = func(ctx context.Context, args []any) ([]any, error) {
 		message, err := luaStringArg(args, 0)
 		if err != nil {
 			return nil, err
@@ -2808,7 +2830,89 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 				chatType = 0x2A
 			}
 		}
-		packet := protocol.BuildChatMessage(chatType, language, state.GUID, receiverGUID, message, "")
+		packet := protocol.BuildMonsterChatMessageTo(chatType, language, state.GUID, s.server.creatureNameForLocale(ctx, state.Entry, state.Name, receiver.locale), receiverGUID, "", false, message)
+		return nil, receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
+	}
+	// SayText/YellText/EmoteText/WhisperText are the session-creature
+	// twins of the handler-surface Unit::Say/Yell/TextEmote/Whisper
+	// broadcast_text overloads (lua_creature_events.go, Unit.cpp:
+	// 14088-14119): row LanguageID + per-recipient
+	// BroadcastText::GetText(locale, GetGender()) in listen range;
+	// Whisper LANG_UNIVERSAL direct to the target only. A missing
+	// broadcast_text row logs and drops (lookupBroadcastText).
+	sessionTalkText := func(chatType uint8, listenRange float64, bossArgIdx int) func(ctx context.Context, args []any) ([]any, error) {
+		return func(ctx context.Context, args []any) ([]any, error) {
+			textID, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			if s == nil || s.server == nil {
+				return []any{}, nil
+			}
+			row, ok := s.server.lookupBroadcastText(ctx, textID)
+			if !ok {
+				return []any{}, nil
+			}
+			if bossArgIdx >= 0 && len(args) > bossArgIdx {
+				if boss, ok := args[bossArgIdx].(bool); ok && boss {
+					chatType = 0x29
+				}
+			}
+			targetGUID := chatTargetArg(args, 1)
+			motion := s.luaCreatureMotion(state.GUID, state.Entry)
+			if motion == nil {
+				return []any{}, nil
+			}
+			s.server.motionMu.Lock()
+			mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
+			name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), motion.DisplayGender
+			s.server.motionMu.Unlock()
+			s.server.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
+				receiverName, writeReceiverName := s.server.monsterChatReceiver(ctx, mapID, instanceID, targetGUID, locale)
+				return protocol.BuildMonsterChatMessageTo(chatType, row.language, state.GUID, s.server.creatureNameForLocale(ctx, entry, name, locale), targetGUID, receiverName, writeReceiverName, s.server.broadcastTextGetText(ctx, textID, row, locale, gender))
+			})
+			return []any{}, nil
+		}
+	}
+	methods["SayText"] = sessionTalkText(0x0C, s.server.Config.ChatListenRangeSay, -1)
+	methods["YellText"] = sessionTalkText(0x0E, s.server.Config.ChatListenRangeYell, -1)
+	methods["EmoteText"] = sessionTalkText(0x10, s.server.Config.ChatListenRangeTextEmote, 2)
+	methods["WhisperText"] = func(ctx context.Context, args []any) ([]any, error) {
+		textID, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(args) < 2 {
+			return nil, fmt.Errorf("argument 2 is required")
+		}
+		receiverGUID := luaObjectGUID(args[1])
+		if receiverGUID == 0 {
+			return nil, fmt.Errorf("argument 2 must be a player")
+		}
+		if s == nil || s.server == nil {
+			return []any{}, nil
+		}
+		receiver := s.server.findSessionByGUID(receiverGUID)
+		if receiver == nil || receiver.player == nil {
+			return []any{}, nil
+		}
+		row, ok := s.server.lookupBroadcastText(ctx, textID)
+		if !ok {
+			return []any{}, nil
+		}
+		chatType := uint8(0x0F)
+		if len(args) > 2 {
+			if boss, ok := args[2].(bool); ok && boss {
+				chatType = 0x2A
+			}
+		}
+		gender := uint8(0)
+		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
+			s.server.motionMu.Lock()
+			gender = motion.DisplayGender
+			s.server.motionMu.Unlock()
+		}
+		packet := protocol.BuildMonsterChatMessageTo(chatType, languageUniversal, state.GUID, s.server.creatureNameForLocale(ctx, state.Entry, state.Name, receiver.locale), receiverGUID, "", false, s.server.broadcastTextGetText(ctx, textID, row, receiver.locale, gender))
 		return nil, receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
 	}
 	// IsCasting is UnitMethods::IsCasting (UnitMethods.h:546-554, Trinity):

@@ -52,14 +52,17 @@ type Store struct {
 	positivity   map[uint32]uint32
 }
 
+// CalculateCollisionHeight is Unit::GetCollisionHeight's arithmetic
+// (Unit.cpp:14122-14146): scaleMod = GetObjectScale() multiplies the
+// native model's CollisionHeight*ModelScale*CreatureModelScale, or,
+// mounted, MountHeight plus half that product (MountHeight itself is
+// not model/display scaled). A zero result — including a zero object
+// scale — yields DEFAULT_COLLISION_HEIGHT (Object.h:69).
 func CalculateCollisionHeight(mounted bool, objectScale, mountHeight, modelScale, collisionHeight, displayScale float32) float32 {
 	const defaultCollisionHeight = float32(2.03128)
-	if objectScale == 0 {
-		objectScale = 1
-	}
-	height := objectScale * modelScale * collisionHeight * displayScale
+	height := objectScale * collisionHeight * modelScale * displayScale
 	if mounted {
-		height = objectScale * (mountHeight + modelScale*collisionHeight*displayScale*0.5)
+		height = objectScale * (mountHeight + collisionHeight*modelScale*displayScale*0.5)
 	}
 	if height == 0 {
 		return defaultCollisionHeight
@@ -632,6 +635,11 @@ func (s *Store) CreatureFamilyScale(familyID uint32) (minScale float32, minScale
 	return minScale, minLevel, maxScale, maxLevel, true, nil
 }
 
+// CollisionHeight resolves Unit::GetCollisionHeight (Unit.cpp:14122-14146)
+// over CreatureDisplayInfo/CreatureModelData: the mounted arm looks the
+// mount display up softly (a miss falls through to the native arm, as in
+// C++), while the native display/model are AssertEntry in C++ — Go
+// returns the default height instead of crashing on a missing native row.
 func (s *Store) CollisionHeight(mountDisplayID, nativeDisplayID uint32, mounted bool, objectScale float32) (float32, bool, error) {
 	displays, err := s.File("CreatureDisplayInfo")
 	if err != nil {

@@ -102,8 +102,8 @@ RegisterAuraEvent(SPELL_SCOURGE_DISGUISE_INSTABILITY, 1, scourgeDisguiseInstabil
 -- C++ spell_scourge_disguise_expiring::OnApply (zone_zuldrak.cpp:1018-1025):
 -- if the player target still has the disguise, whisper the warning text
 -- to them (Unit::Whisper textId overload, bossWhisper=true -> 0x2A).
--- DELTA: C++ localizes broadcast_text by target locale + sender gender;
--- the Go bridge reads the enUS Text column only.
+-- The Go bridge localizes broadcast_text by target locale + sender
+-- gender (BroadcastText::GetText), like C++.
 local function scourgeDisguiseExpiringApply(event, aura, target)
     if target:GetObjectType() ~= "Player" then
         return

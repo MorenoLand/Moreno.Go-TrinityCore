@@ -361,14 +361,7 @@ func playerCollisionHeightFor(s *session) (float32, bool, error) {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return 0, false, nil
 	}
-	nativeDisplayID := uint32(0)
-	if race, found, err := s.server.Data.Race(uint32(s.player.Race)); err == nil && found {
-		nativeDisplayID = race.MaleDisplayID
-		if s.player.Gender != 0 {
-			nativeDisplayID = race.FemaleDisplayID
-		}
-	}
-	return s.server.Data.CollisionHeight(s.player.MountDisplayID, nativeDisplayID, s.player.MountDisplayID != 0 || s.hasAuraType(spellAuraMounted), s.auraObjectScale())
+	return s.server.Data.CollisionHeight(s.player.MountDisplayID, playerLuaNativeDisplayID(s, s.player), s.isPlayerMounted(), s.auraObjectScale())
 }
 
 // PathGenerator mirrors PathGenerator (PathGenerator.h:55-145).

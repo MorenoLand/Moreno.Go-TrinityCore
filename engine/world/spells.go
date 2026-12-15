@@ -45704,17 +45704,28 @@ func spellEffectIsAreaAura(effect uint32) bool {
 	}
 }
 
-// newSpellAuraEffectMask is the bit mask of the spell effects the aura
-// sweep routes to applyAuraToTarget (eff.Effect == 6 || eff.Aura != 0) —
-// the Go counterpart of the new aura's create-time effect mask used by the
-// IsHighestExclusiveAuraEffect tie-break (Unit.cpp:14001).
-func newSpellAuraEffectMask(spell wotlk.Spell) uint8 {
+// newSpellAuraEffectMask mirrors Aura::BuildEffectMaskForOwner
+// (SpellAuras.cpp:273-301), the create-time base effect mask the
+// IsHighestExclusiveAuraEffect tie-break reads (Unit.cpp:14014): a
+// unit-owned aura carries its IsUnitOwnedAuraEffect bits (APPLY_AURA and
+// the APPLY_AREA_AURA_* family, SpellInfo.cpp:397-400) regardless of
+// ApplyAuraName, a dynobj aura only its PERSISTENT_AREA_AURA bits. The
+// effect being applied identifies the owner kind — a persistent-area
+// effect rides a DynObjAura, anything else a UnitAura. The old
+// eff.Effect == 6 || eff.Aura != 0 form counted non-aura effects carrying
+// an ApplyAuraName and persistent-area bits on unit auras, and missed
+// APPLY_AURA effects with aura type 0.
+func newSpellAuraEffectMask(spell wotlk.Spell, appliedEff wotlk.SpellEffect) uint8 {
 	var mask uint8
 	for index, eff := range spell.Effects {
 		if index >= 8 {
 			break
 		}
-		if eff.Effect == 6 || eff.Aura != 0 {
+		if appliedEff.Effect == spellEffectPersistentAreaAura {
+			if eff.Effect == spellEffectPersistentAreaAura {
+				mask |= 1 << uint(index)
+			}
+		} else if spellEffectIsUnitOwnedAuraEffect(eff) {
 			mask |= 1 << uint(index)
 		}
 	}
@@ -45772,7 +45783,7 @@ func (s *Server) exclusiveHighestVerdict(newSpell wotlk.Spell, eff wotlk.SpellEf
 		return out
 	}
 	newFirst := s.spellFirstRank(newSpell.ID)
-	newMask := newSpellAuraEffectMask(newSpell)
+	newMask := newSpellAuraEffectMask(newSpell, eff)
 	newBits := popcount8(newMask)
 	newAbs := absAuraAmount(newAmount)
 	for id, aura := range existing {
@@ -45797,6 +45808,8 @@ func (s *Server) exclusiveHighestVerdict(newSpell wotlk.Spell, eff wotlk.SpellEf
 		if err != nil || !found {
 			continue
 		}
+		purged := false
+	existingEffects:
 		for index, exEff := range exSpell.Effects {
 			if index >= 8 || exEff.Aura != eff.Aura {
 				continue
@@ -45813,13 +45826,38 @@ func (s *Server) exclusiveHighestVerdict(newSpell wotlk.Spell, eff wotlk.SpellEf
 				out.suppressed = true
 				return out
 			case diff > 0:
+				if dynobj {
+					// IsHighestExclusiveAuraEffect with
+					// removeOtherAuraApplications=true
+					// (Unit.cpp:14020-14028): the area-owner
+					// gate applies, the CanStackWith
+					// trigger-spell exclusion does not — the
+					// removal is immediate, so the existing
+					// aura's remaining same-type effects are
+					// gone (the HasMoreThanOneEffectForType
+					// restart) and cannot suppress.
+					if isExistingAreaAuraOfTarget(aura, exSpell, targetGUID) {
+						continue
+					}
+					if !purged {
+						out.purge = append(out.purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
+					}
+					break existingEffects
+				}
+				// Direct leg: IsHighestExclusiveAuraEffect removes
+				// nothing (removeOther=false, Unit.cpp:3648); the
+				// purge is CanStackWith's rule-4 term
+				// (SpellAuras.cpp:1924-1932), which carries the
+				// trigger-spell exclusion (SpellAuras.cpp:1901-1906)
+				// but no area-owner gate, and a higher same-type
+				// effect of the same aura still suppresses.
 				if auraTriggersSpell(newSpell, id) || auraTriggersSpell(exSpell, newSpell.ID) {
 					continue
 				}
-				if isExistingAreaAuraOfTarget(aura, exSpell, targetGUID) {
-					continue
+				if !purged {
+					out.purge = append(out.purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
+					purged = true
 				}
-				out.purge = append(out.purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
 			default:
 				if dynobj {
 					// Aura::UpdateTargetMap (SpellAuras.cpp:696 + :703):
@@ -45833,7 +45871,10 @@ func (s *Server) exclusiveHighestVerdict(newSpell wotlk.Spell, eff wotlk.SpellEf
 				if auraTriggersSpell(newSpell, id) || auraTriggersSpell(exSpell, newSpell.ID) {
 					continue
 				}
-				out.purge = append(out.purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
+				if !purged {
+					out.purge = append(out.purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
+					purged = true
+				}
 			}
 		}
 	}

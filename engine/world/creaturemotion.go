@@ -2058,7 +2058,7 @@ func (s *Server) creatureTotalAuraModifierFor(key creatureAuraKey, auraType uint
 // MOVE_RUN mounted branch (Unit.cpp:8683, Unit.h:932 UNIT_FLAG_MOUNT):
 // the live flag mirror on the motion (set by the addon seed at spawn,
 // the Lua Mount bridge and the SetFlag twin, read by the IsMounted
-// bridge), or a live 207 mounted aura — C++ HandleAuraMounted sets the
+// bridge), or a live SPELL_AURA_MOUNTED (78) aura — C++ HandleAuraMounted sets the
 // flag on apply, and the aura fallback covers the creature apply path
 // if it has not mirrored it yet. Unit::Mount (Unit.cpp:8310-8318)
 // writes the display AND the flag, so an addon-mounted creature
