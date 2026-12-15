@@ -3857,7 +3857,7 @@ func checkEffectProcGates(srv *Server, extraAttacks uint32, aura *activeAura, ef
 	case spellAuraModSpellCritChance:
 		// Skip spells that can't crit (SpellAuraEffects.cpp:1023-1026);
 		// melee events carry no spell, so they never pass this arm.
-		if ev.eventSpell == nil || ev.eventSpell.Attributes&spellAttr0CuCanCrit == 0 {
+		if ev.eventSpell == nil || ev.eventSpell.AttributesCu&spellAttr0CuCanCrit == 0 {
 			return false
 		}
 	case spellAuraProcTriggerSpell, spellAuraProcTriggerSpellWithValue:

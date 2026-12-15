@@ -228,7 +228,14 @@ func (s *Server) auraDispelChance(mapID, instanceID uint32, aura *activeAura, re
 // WorldObject::GetSpellModOwner (Object.cpp:2246-2261): a player caster GUID
 // resolves to its own session; a pet or totem creature caster resolves to its
 // owner player's session; anything else (offline, unknown, plain creature)
-// yields nil — the C++ null-modOwner path.
+// yields nil — the C++ null-modOwner path. GetOwner reads the summoner
+// field, which charm does not change: a charmed pet's mod owner is its
+// PRE-CHARM owner, but Go's charm overwrites OwnerGUID with the charmer
+// and banks the original in CharmOwnerGUID (creaturemotion.go
+// charmCreatureFaction), so the pet branch resolves CharmOwnerGUID for a
+// charmed pet — the petCritModOwner pattern (pet_combat.go), applied at
+// the source so every GetSpellModOwner twin (crit-owner reads in
+// boss_ai.go / creature_area_targets.go included) gets it.
 func (s *Server) spellModOwnerSession(mapID, instanceID uint32, casterGUID uint64) *session {
 	if s == nil || casterGUID == 0 {
 		return nil
@@ -236,9 +243,15 @@ func (s *Server) spellModOwnerSession(mapID, instanceID uint32, casterGUID uint6
 	if cs := s.findSessionByGUID(casterGUID); cs != nil && cs.player != nil {
 		return cs
 	}
-	if m := s.findCreatureMotion(mapID, instanceID, casterGUID); m != nil && m.PetID != 0 && m.OwnerGUID != 0 {
-		if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
-			return os
+	if m := s.findCreatureMotion(mapID, instanceID, casterGUID); m != nil && m.PetID != 0 {
+		ownerGUID := m.OwnerGUID
+		if m.Charmed {
+			ownerGUID = m.CharmOwnerGUID
+		}
+		if ownerGUID != 0 {
+			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
+				return os
+			}
 		}
 		return nil
 	}
@@ -272,9 +285,15 @@ func (s *Server) spellModOwnerSessionForMotion(m *creatureMotion) *session {
 	if cs := s.findSessionByGUID(m.GUID); cs != nil && cs.player != nil {
 		return cs
 	}
-	if m.PetID != 0 && m.OwnerGUID != 0 {
-		if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
-			return os
+	if m.PetID != 0 {
+		ownerGUID := m.OwnerGUID
+		if m.Charmed {
+			ownerGUID = m.CharmOwnerGUID
+		}
+		if ownerGUID != 0 {
+			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
+				return os
+			}
 		}
 		return nil
 	}
@@ -1901,11 +1920,16 @@ func (s *session) healDevourMagicPet(ctx context.Context, petCaster *creatureMot
 	}
 	heal := healAmount
 	// Spell::EffectHeal on the triggered 19658 runs the pet through
-	// Unit::SpellHealingBonusDone (Unit.cpp:7558-7561) — the same
-	// advertised-benefit arms the pet cast site bridges — not a raw Health
-	// add.
+	// Unit::SpellHealingBonusDone (Unit.cpp:7487-7632) — the full pet
+	// direct-heal composition (pet_combat.go applyHeal), not a raw Health
+	// add and not the flat leg alone: potion-family spells return the raw
+	// amount (Unit.cpp:7494-7496); otherwise the guardian advertised flat
+	// (self-gated on DmgClass-NONE-without-a-bonus-row), the
+	// SpellHealingPctDone leg and the mod-owner SPELLMOD_DAMAGE tail
+	// compose signed with one clamp (signedDoneCompose), the spellmod
+	// tail skipped on the NONE-no-row arm (Unit.cpp:7583-7587).
 	if s.server.Data != nil {
-		if devourHeal, found, err := s.server.Data.Spell(19658); err == nil && found {
+		if devourHeal, found, err := s.server.Data.Spell(19658); err == nil && found && devourHeal.SpellFamilyName != spellFamilyPotion {
 			effIndex := 0
 			for i, eff := range devourHeal.Effects {
 				if eff.Effect == spellEffectHeal || eff.Effect == spellEffectHealMechanical || eff.Effect == spellEffectHealPct {
@@ -1913,13 +1937,12 @@ func (s *session) healDevourMagicPet(ctx context.Context, petCaster *creatureMot
 					break
 				}
 			}
-			if bonus := s.petGuardianDoneHealingBonus(ctx, petCaster, devourHeal, effIndex, petCaster.GUID, false, 1); bonus != 0 {
-				if adjusted := int32(heal) + bonus; adjusted > 0 {
-					heal = uint32(adjusted)
-				} else {
-					heal = 0
-				}
-			}
+			_, hasBonusRow := s.spellBonusRow(devourHeal.ID)
+			applySpellmod := hasBonusRow || devourHeal.DefenseType != spellDamageClassNone
+			flat := s.petGuardianDoneHealingBonus(ctx, petCaster, devourHeal, effIndex, petCaster.GUID, false, 1)
+			pct := s.petHealingPctDone(ctx, petCaster, devourHeal, petCaster.GUID)
+			modOwner := s.server.spellModOwnerSession(petCaster.Map, petCaster.InstanceID, petCaster.GUID)
+			heal = signedDoneCompose(devourHeal, heal, flat, pct, modOwner, spellModDamage, applySpellmod)
 		}
 	}
 	s.executePetSpellHeal(ctx, petCaster, petCaster.GUID, 19658, heal, true, nil)

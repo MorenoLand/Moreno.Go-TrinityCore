@@ -19,6 +19,10 @@ func (s *session) spellDamageOfStatFold(schoolMask uint32) int32 {
 		if err != nil || !found {
 			continue
 		}
+		// The stored-Amount fallback below carries the record's single
+		// primary amount: once per aura, never once per 174 effect
+		// (the auraModifierCandidatesByAffectMask convention).
+		usedStoredAmount := false
 		for index, effect := range spell.Effects {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
@@ -34,10 +38,17 @@ func (s *session) spellDamageOfStatFold(schoolMask uint32) int32 {
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == spellAuraModSpellDamageOfStatPercent &&
+			if amount == 0 && aura.AuraType == spellAuraModSpellDamageOfStatPercent && !usedStoredAmount &&
 				uint32(aura.MiscValue)&schoolMask != 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
+				usedStoredAmount = true
 			}
+			// BasePoints substitution fires only on an unpopulated
+			// record: apply stamps BaseAmounts[index] = eff.BasePoints,
+			// so a legitimately-zero amount on a populated record is
+			// distinguishable — BasePoints -1 (CalcValue 0) is gated
+			// out, BasePoints 0 substitutes 0, and any other BasePoints
+			// leaves BaseAmounts nonzero and blocks the leg.
 			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
@@ -67,7 +78,10 @@ func (s *session) spellDamageOfAttackPowerFold(schoolMask uint32) int32 {
 	if amountSum == 0 {
 		return 0
 	}
-	return int32(int64(s.totalAttackPowerValue(false)) * int64(amountSum) / 100)
+	// CalculatePct<float> (Util.h:66-69): the float attack power is
+	// scaled before the int32 truncation — truncating AP first loses
+	// the fractional leg (D8).
+	return int32(s.totalAttackPowerValue(false) * float32(amountSum) / 100)
 }
 
 // spellHealingOfStatFold mirrors the "healing bonus from stats" leg of
@@ -89,6 +103,7 @@ func (s *session) spellHealingOfStatFold() int32 {
 		if err != nil || !found {
 			continue
 		}
+		usedStoredAmount := false
 		for index, effect := range spell.Effects {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
@@ -101,8 +116,9 @@ func (s *session) spellHealingOfStatFold() int32 {
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == spellAuraModSpellHealingOfStatPercent && aura.BaseAmounts[index] == 0 {
+			if amount == 0 && aura.AuraType == spellAuraModSpellHealingOfStatPercent && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
+				usedStoredAmount = true
 			}
 			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
@@ -132,6 +148,7 @@ func (s *session) spellHealingOfAttackPowerFold(schoolMask uint32) int32 {
 		if err != nil || !found {
 			continue
 		}
+		usedStoredAmount := false
 		for index, effect := range spell.Effects {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 {
 				continue
@@ -143,14 +160,16 @@ func (s *session) spellHealingOfAttackPowerFold(schoolMask uint32) int32 {
 				continue
 			}
 			amount := aura.Amounts[index]
-			if amount == 0 && aura.AuraType == spellAuraModSpellHealingOfAttackPower &&
+			if amount == 0 && aura.AuraType == spellAuraModSpellHealingOfAttackPower && !usedStoredAmount &&
 				uint32(aura.MiscValue)&schoolMask != 0 && aura.BaseAmounts[index] == 0 {
 				amount = int32(aura.Amount)
+				usedStoredAmount = true
 			}
 			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
-			total += int32(int64(s.totalAttackPowerValue(false)) * int64(amount) / 100)
+			// Same float CalculatePct as the 237 twin above.
+			total += int32(s.totalAttackPowerValue(false) * float32(amount) / 100)
 		}
 	}
 	return total

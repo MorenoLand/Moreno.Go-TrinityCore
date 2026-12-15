@@ -48,7 +48,9 @@ const (
 )
 
 // spellAttr0CuCanCrit (SpellInfo.h:185) gates SPELLMOD_CRITICAL_CHANCE
-// application (Player::IsAffectedBySpellmod, Player.cpp:21299).
+// application (Player::IsAffectedBySpellmod, Player.cpp:21299). It is a
+// custom attribute, read from AttributesCu, not Attributes (whose 0x80 bit
+// is SPELL_ATTR0_HIDDEN_CLIENTSIDE, SharedDefines.h:419).
 const spellAttr0CuCanCrit uint32 = 0x00000080
 
 // spellModifier mirrors TrinityCore's SpellModifier (Player.h:143-154): one
@@ -445,7 +447,7 @@ func (s *session) spellModAffectsSpell(modSpellID uint32, mask [3]uint32, op uin
 			return false
 		}
 	}
-	if op == spellModCriticalChance && spell.Attributes&spellAttr0CuCanCrit == 0 {
+	if op == spellModCriticalChance && spell.AttributesCu&spellAttr0CuCanCrit == 0 {
 		return false
 	}
 	affectSpell, found, err := s.server.Data.Spell(modSpellID)

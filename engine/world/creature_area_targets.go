@@ -1861,7 +1861,8 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 	// Spell::EffectSchoolDMG (SpellEffects.cpp:785): the victim-side taken
 	// pct legs run on every inline spell hit, ahead of the taken-mitigation
 	// block — Unit::SpellDamageBonusTaken (Unit.cpp:7052). The caster is a
-	// wild motion (no session), so it arrives as nil.
+	// wild motion (no session), so it arrives by GUID + its 269 amounts
+	// (the Ex twin), keeping the 271/269 arms live.
 	var inlineSpell wotlk.Spell
 	inlineSpellKnown := false
 	if s != nil && s.Data != nil {
@@ -1869,15 +1870,18 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 			inlineSpell, inlineSpellKnown = sp, true
 		}
 	}
-	// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
-	// SpellDamageBonusDone (Unit.cpp:6617): 1.0 under default rates;
-	// totalBase scales with damage so the leech share stays exact.
+	// Unit::SpellDamageBonusDone (Unit.cpp:6598-6736) for the creature
+	// caster: own 13 flat, rank/79/168/303 pct, mod-owner spellmod —
+	// replacing the rank-only scale. totalBase/leechBase scale by the
+	// same ratio so the leech share stays exact.
+	// No damage>0 gate: zero base + positive DoneTotal still applies.
 	if inlineSpellKnown {
-		if rankMod := s.creatureSpellDamageRankMod(motion, inlineSpell); rankMod != 1 {
-			damage = uint32(float64(damage) * rankMod)
-			leechBase = uint32(float64(leechBase) * rankMod)
-			totalBase = uint32(float64(totalBase) * rankMod)
+		doneDamage := s.creatureSpellDamageBonusDone(ctx, motion, inlineSpell, damage, p.GUID, -1, false)
+		if leechBase > 0 && damage > 0 {
+			leechBase = uint32(uint64(leechBase) * uint64(doneDamage) / uint64(damage))
 		}
+		damage = doneDamage
+		totalBase = doneDamage
 	}
 	// Spell::TargetInfo::DoDamageAndTriggers (Spell.cpp:2527-2535): the
 	// IsImmunedToDamage check is the FIRST arm of the damage block —
@@ -1932,7 +1936,7 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 	if p.Sess != nil && p.Sess.player != nil && damage > 0 && !damageImmune {
 		takenBlockRan = true
 		if inlineSpellKnown {
-			damage = spellDamageBonusTaken(damage, inlineSpell, uint32(schoolMask), p.Sess, nil, 1.0)
+			damage = spellDamageBonusTakenEx(damage, inlineSpell, uint32(schoolMask), p.Sess, motion.GUID, casterIgnoreResistAmounts(s, motion.Map, motion.InstanceID, motion.GUID, uint32(schoolMask)), 1.0, 0)
 		}
 		// Unit::IsDamageReducedByArmor (Unit.cpp:1618-1625): physical
 		// schools only, skipped by SPELL_ATTR0_CU_IGNORE_ARMOR; a null
@@ -1964,14 +1968,19 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 		// (Unit.cpp:7228-7240). The melee/ranged-DmgClass taken leg rides
 		// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2858-2901) via
 		// creatureSpellCritChanceTaken — the caster-side scripted arms
-		// (Shatter) read caster OVERRIDE_CLASS_SCRIPTS auras the
-		// creature store never carries and stay unbridged.
+		// (Shatter) read caster OVERRIDE_CLASS_SCRIPTS auras from the
+		// creature store (creatureOverrideClassScriptAuras).
 		var owner *session
 		if motion != nil {
 			owner = s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID)
 		}
-		if damage > 0 && inlineSpellKnown && motion != nil && owner != nil && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
-			chance := s.creatureSpellCritChanceDone(creatureAuraKeyForMotion(motion), motion.FlagsExtra&0x20000 != 0, schoolMask, inlineSpell, true)
+		if damage > 0 && inlineSpellKnown && motion != nil && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
+			// Done chance is zero without a mod owner
+			// (Unit.cpp:7169-7172); the taken fold below still runs.
+			chance := 0.0
+			if owner != nil {
+				chance = s.creatureSpellCritChanceDone(creatureAuraKeyForMotion(motion), motion.FlagsExtra&0x20000 != 0, schoolMask, inlineSpell, true, owner)
+			}
 			// Unit::SpellCritChanceDone (Unit.cpp:7209-7210): the mod
 			// owner's SPELLMOD_CRITICAL_CHANCE folds into the done
 			// chance, and its SPELLMOD_CRIT_DAMAGE_BONUS into the
@@ -1979,9 +1988,6 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 			// twin, never the raw charmer GUID.
 			// Spell::DoEffectOnLaunchTarget (Spell.cpp:7782-7790): the taken
 			// fold runs unconditionally — there is no done-gate before it.
-			if owner != nil && owner.player != nil {
-				chance = float64(owner.applySpellMod(inlineSpell, spellModCriticalChance, int32(math.Round(chance*100)))) / 100.0
-			}
 			// Unit::SpellCritChanceTaken (Unit.cpp:7228-7240): MAGIC
 			// takes 179 pre-resilience and 197 post, MELEE/RANGED take
 			// the GetUnitCriticalChanceTaken leg (Unit.cpp:2858-2901).
@@ -2337,14 +2343,7 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 					// leg over the caster's 136 auras survives, followed by
 					// the mod-owner's SPELLMOD_DAMAGE fold (Unit.cpp:7624;
 					// HEAL is not DOT, so the DOT op never applies here).
-					heal = uint32(float64(heal) * creatureHealingDonePctMultiplier(s, creatureAuraKeyForMotion(motion), spellInfo))
-					if modOwner != nil {
-						if sm := modOwner.applySpellMod(spellInfo, uint8(spellModDamage), int32(heal)); sm > 0 {
-							heal = uint32(sm)
-						} else {
-							heal = 0
-						}
-					}
+					heal = s.creatureLeechHealDoneLegs(ctx, motion, spellInfo, heal)
 					// Unit::SpellHealingBonusTaken (Unit.cpp:7714-7759): the
 					// direct-heal arms — MOD_HEALING_PCT min/max and the
 					// caster-matched MOD_HEALING_RECEIVED — on the caster's
@@ -2434,15 +2433,18 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 			inlineSpell, inlineSpellKnown = sp, true
 		}
 	}
-	// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
-	// SpellDamageBonusDone (Unit.cpp:6617): 1.0 under default rates;
-	// totalBase scales with damage so the leech share stays exact.
+	// Unit::SpellDamageBonusDone (Unit.cpp:6598-6736) for the creature
+	// caster: own 13 flat, rank/79/168/303 pct, mod-owner spellmod —
+	// replacing the rank-only scale. totalBase/leechBase scale by the
+	// same ratio so the leech share stays exact.
+	// No damage>0 gate: zero base + positive DoneTotal still applies.
 	if inlineSpellKnown {
-		if rankMod := s.creatureSpellDamageRankMod(motion, inlineSpell); rankMod != 1 {
-			damage = uint32(float64(damage) * rankMod)
-			leechBase = uint32(float64(leechBase) * rankMod)
-			totalBase = uint32(float64(totalBase) * rankMod)
+		doneDamage := s.creatureSpellDamageBonusDone(ctx, motion, inlineSpell, damage, victimGUID, -1, false)
+		if leechBase > 0 && damage > 0 {
+			leechBase = uint32(uint64(leechBase) * uint64(doneDamage) / uint64(damage))
 		}
+		damage = doneDamage
+		totalBase = doneDamage
 	}
 	var absorbed, resisted, blocked uint32
 	fullBlock := false
@@ -2454,7 +2456,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 	}
 	if !damageImmune {
 		if damage > 0 && inlineSpellKnown {
-			damage = creatureSpellDamageBonusTaken(s, damage, inlineSpell, uint32(schoolMask), victimKey, nil, 1.0)
+			damage = creatureSpellDamageBonusTakenEx(s, damage, inlineSpell, uint32(schoolMask), victimKey, motion.GUID, casterIgnoreResistAmounts(s, motion.Map, motion.InstanceID, motion.GUID, uint32(schoolMask)), 1.0, 0)
 		}
 		isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid &&
@@ -2471,25 +2473,26 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 		// crit — the roll, the bonus and the log crit bit all sit inside
 		// the DmgClass switch the guard wraps.
 		if damage > 0 && inlineSpellKnown && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
-			if owner := s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID); owner != nil {
-				chance := s.creatureSpellCritChanceDone(casterKey, motion.FlagsExtra&0x20000 != 0, schoolMask, inlineSpell, true)
-				if owner.player != nil {
-					chance = float64(owner.applySpellMod(inlineSpell, spellModCriticalChance, int32(math.Round(chance*100)))) / 100.0
+			// Done chance zero without a mod owner; taken fold runs
+			// unconditionally (Spell.cpp:7782-7790).
+			owner := s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID)
+			chance := 0.0
+			if owner != nil {
+				chance = s.creatureSpellCritChanceDone(casterKey, motion.FlagsExtra&0x20000 != 0, schoolMask, inlineSpell, true, owner)
+			}
+			chance = s.creatureSpellCritChanceTaken(chance, nil, victimKey, false, motion.GUID, motion.Level, uint32(victimLevel), schoolMask, inlineSpell, s.creatureCasterCanApplyResilience(motion))
+			isCrit = chance > 0 && rand.Float64() < chance
+			if isCrit {
+				var mask uint32
+				if vehicle != nil {
+					mask, _ = vehicle.targetCreatureTypeMask(ctx, victimGUID)
 				}
-				chance = s.creatureSpellCritChanceTaken(chance, nil, victimKey, false, motion.GUID, motion.Level, uint32(victimLevel), schoolMask, inlineSpell, s.creatureCasterCanApplyResilience(motion))
-				isCrit = chance > 0 && rand.Float64() < chance
-				if isCrit {
-					var mask uint32
-					if vehicle != nil {
-						mask, _ = vehicle.targetCreatureTypeMask(ctx, victimGUID)
-					}
-					if inlineSpell.DefenseType == spellDamageClassMagic {
-						damage = s.creatureSpellCriticalDamageBonus(casterKey, uint32(schoolMask), damage, mask, inlineSpell, owner)
-					} else {
-						damage = s.creatureSpellWeaponCritDamageBonus(casterKey, victimKey, nil, false, uint32(schoolMask), damage, inlineSpell, mask, owner)
-					}
-					hitInfo = 0x02
+				if inlineSpell.DefenseType == spellDamageClassMagic {
+					damage = s.creatureSpellCriticalDamageBonus(casterKey, uint32(schoolMask), damage, mask, inlineSpell, owner)
+				} else {
+					damage = s.creatureSpellWeaponCritDamageBonus(casterKey, victimKey, nil, false, uint32(schoolMask), damage, inlineSpell, mask, owner)
 				}
+				hitInfo = 0x02
 			}
 		}
 		if damage > 0 && inlineSpellKnown {
@@ -2843,14 +2846,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 		modOwner := s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID)
 		multiplier := calcValueMultiplier(inlineSpell, leechIdx, modOwner)
 		if heal := effectValueMultiplied(leechDealt, multiplier); heal > 0 {
-			heal = uint32(float64(heal) * creatureHealingDonePctMultiplier(s, casterKey, inlineSpell))
-			if modOwner != nil {
-				if sm := modOwner.applySpellMod(inlineSpell, uint8(spellModDamage), int32(heal)); sm > 0 {
-					heal = uint32(sm)
-				} else {
-					heal = 0
-				}
-			}
+			heal = s.creatureLeechHealDoneLegs(ctx, motion, inlineSpell, heal)
 			heal = creatureHealingTakenBonus(s, casterKey, motion.GUID, inlineSpell, true, heal, false)
 			absorbed := s.creatureApplyHealAbsorb(casterKey, uint32(schoolMask), heal)
 			netHeal := heal - absorbed
@@ -3790,7 +3786,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 	hitInfo := uint32(0)
 	if !damageImmune {
 		if spell.ID != 0 {
-			damage = creatureSpellDamageBonusTaken(s, damage, spell, uint32(schoolMask), motionKey, nil, 1.0)
+			damage = creatureSpellDamageBonusTakenEx(s, damage, spell, uint32(schoolMask), motionKey, motion.GUID, casterIgnoreResistAmounts(s, motion.Map, motion.InstanceID, motion.GUID, uint32(schoolMask)), 1.0, 0)
 		}
 		isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid &&
@@ -3804,26 +3800,27 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 		// and only a non-null GetSpellModOwner (a player-owned motion) rolls,
 		// mirroring the creature-victim twin. Sits post-armor, pre-block,
 		// like the DmgClass switch (Unit.cpp:1023-1040).
-		if damage > 0 && spell.ID != 0 {
-			if owner := s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID); owner != nil {
-				chance := s.creatureSpellCritChanceDone(motionKey, motion.FlagsExtra&0x20000 != 0, schoolMask, spell, true)
-				if owner.player != nil {
-					chance = float64(owner.applySpellMod(spell, spellModCriticalChance, int32(math.Round(chance*100)))) / 100.0
+		if damage > 0 && spell.ID != 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
+			// Done chance zero without a mod owner; taken fold runs
+			// unconditionally (Spell.cpp:7782-7790).
+			owner := s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID)
+			chance := 0.0
+			if owner != nil {
+				chance = s.creatureSpellCritChanceDone(motionKey, motion.FlagsExtra&0x20000 != 0, schoolMask, spell, true, owner)
+			}
+			chance = s.creatureSpellCritChanceTaken(chance, nil, motionKey, false, motion.GUID, motion.Level, uint32(maxUint32(motion.Level, 1)), schoolMask, spell, s.creatureCasterCanApplyResilience(motion))
+			isCrit = chance > 0 && rand.Float64() < chance
+			if isCrit {
+				var mask uint32
+				if reflector.shareVehicle != nil {
+					mask, _ = reflector.shareVehicle.targetCreatureTypeMask(ctx, motion.GUID)
 				}
-				chance = s.creatureSpellCritChanceTaken(chance, nil, motionKey, false, motion.GUID, motion.Level, uint32(maxUint32(motion.Level, 1)), schoolMask, spell, s.creatureCasterCanApplyResilience(motion))
-				isCrit = chance > 0 && rand.Float64() < chance
-				if isCrit {
-					var mask uint32
-					if reflector.shareVehicle != nil {
-						mask, _ = reflector.shareVehicle.targetCreatureTypeMask(ctx, motion.GUID)
-					}
-					if spell.DefenseType == spellDamageClassMagic {
-						damage = s.creatureSpellCriticalDamageBonus(motionKey, uint32(schoolMask), damage, mask, spell, owner)
-					} else {
-						damage = s.creatureSpellWeaponCritDamageBonus(motionKey, motionKey, nil, false, uint32(schoolMask), damage, spell, mask, owner)
-					}
-					hitInfo = 0x02
+				if spell.DefenseType == spellDamageClassMagic {
+					damage = s.creatureSpellCriticalDamageBonus(motionKey, uint32(schoolMask), damage, mask, spell, owner)
+				} else {
+					damage = s.creatureSpellWeaponCritDamageBonus(motionKey, motionKey, nil, false, uint32(schoolMask), damage, spell, mask, owner)
 				}
+				hitInfo = 0x02
 			}
 		}
 		if damage > 0 && spell.ID != 0 {
@@ -3940,14 +3937,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 			modOwner := s.spellModOwnerSession(motion.Map, motion.InstanceID, motion.GUID)
 			multiplier := calcValueMultiplier(spell, leechIdx, modOwner)
 			if heal := effectValueMultiplied(leechDealt, multiplier); heal > 0 {
-				heal = uint32(float64(heal) * creatureHealingDonePctMultiplier(s, creatureAuraKeyForMotion(motion), spell))
-				if modOwner != nil {
-					if sm := modOwner.applySpellMod(spell, uint8(spellModDamage), int32(heal)); sm > 0 {
-						heal = uint32(sm)
-					} else {
-						heal = 0
-					}
-				}
+				heal = s.creatureLeechHealDoneLegs(ctx, motion, spell, heal)
 				heal = creatureHealingTakenBonus(s, creatureAuraKeyForMotion(motion), motion.GUID, spell, true, heal, false)
 				absorbed := s.creatureApplyHealAbsorb(creatureAuraKeyForMotion(motion), uint32(schoolMask), heal)
 				netHeal := heal - absorbed

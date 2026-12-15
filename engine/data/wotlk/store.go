@@ -199,7 +199,7 @@ type Spell struct {
 	DispelType             uint32 // Spell.dbc field 2 = DispelType (DBCStructure.h:1394)
 	Mechanic               uint32 // Spell.dbc field 3 = Mechanic (DBCStructure.h:1395)
 	Attributes             uint32
-	AttributesCu           uint32 // computed, not DBC: SPELL_ATTR0_CU_NEGATIVE_EFF* bits (SpellInfo.h:190-203), filled by initializeSpellPositivity, plus SPELL_ATTR0_CU_BINARY_SPELL (SpellInfo.h:198), filled by initializeSpellBinaryFlag
+	AttributesCu           uint32 // computed, not DBC: SPELL_ATTR0_CU_NEGATIVE_EFF* bits (SpellInfo.h:190-203), filled by initializeSpellPositivity, plus SPELL_ATTR0_CU_BINARY_SPELL (SpellInfo.h:198), filled by initializeSpellBinaryFlag, plus SPELL_ATTR0_CU_CAN_CRIT (SpellInfo.h:185), filled by initializeSpellCanCrit
 	SpellFamilyName        uint32
 	SpellFamilyFlags       [3]uint32
 	SpellIconID            uint32    // Spell.dbc field 133 = SpellIconID (DBCStructure.h:1465)
@@ -1154,23 +1154,25 @@ func (s *Store) Spell(id uint32) (Spell, bool, error) {
 	// (SpellInfo.cpp:3848-3886); the value is a pure function of DBC data,
 	// so the cache is behavior-identical to recomputing. The lock is not
 	// held across the computation: the trigger arm's s.spell lookup takes
-	// s.mu internally. The binary-spell custom attribute
-	// (SpellMgr::LoadSpellInfoCustomAttributes, SpellMgr.cpp:2755-2825) is
-	// computed in the same memoized block; the cache holds the full
-	// AttributesCu word, not just the positivity bits.
+	// s.mu internally. The binary-spell and can-crit custom attributes
+	// (SpellMgr::LoadSpellInfoCustomAttributes, SpellMgr.cpp:2755-2825 and
+	// 2676-2690/2910-2941) are computed in the same memoized block; the
+	// cache holds the full AttributesCu word, not just the positivity bits.
 	s.positivityMu.RLock()
 	cu, cached := s.positivity[id]
 	s.positivityMu.RUnlock()
 	if !cached {
 		visiting := map[[2]uint32]bool{}
-		initializeSpellPositivity(&spell, func(triggerID uint32) (Spell, bool) {
+		lookup := func(triggerID uint32) (Spell, bool) {
 			triggered, ok, err := s.spell(triggerID)
 			if err != nil || !ok {
 				return Spell{}, false
 			}
 			return triggered, true
-		}, visiting)
+		}
+		initializeSpellPositivity(&spell, lookup, visiting)
 		initializeSpellBinaryFlag(&spell)
+		initializeSpellCanCrit(&spell, lookup)
 		cu = spell.AttributesCu
 		s.positivityMu.Lock()
 		if s.positivity == nil {

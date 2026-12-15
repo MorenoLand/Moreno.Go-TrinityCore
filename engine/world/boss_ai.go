@@ -847,11 +847,32 @@ func (s *Server) creatureSpellPowerCost(spell wotlk.Spell, m *creatureMotion) in
 	return powerCost
 }
 
-// creatureIsPlayerControlled mirrors Unit::IsControlledByPlayer for
-// the CalcPowerCost NPC gate: pets (OwnerGUID) and charmed creatures are
-// player-controlled.
+// creatureIsPlayerControlled mirrors Unit::IsControlledByPlayer
+// (Unit.h:1168, m_ControlledByPlayer): set only by a PLAYER controller —
+// SetMinion with a player owner (Unit.cpp:6054-6058), SetCharm with a
+// player charmer (Unit.cpp:6217-6224; a creature charmer clears it),
+// the uncharm recompute from a player owner (Unit.cpp:6257-6272), and
+// TempSummon::InitStats for a trigger summon of a player
+// (TemporarySummon.cpp:190-198, the ControlledByPlayer field, which
+// carries no UNIT_FLAG_PLAYER_CONTROLLED). A creature-owned guardian or
+// temp summon is NOT player-controlled. Player GUIDs carry a zero high
+// word (HIGHGUID_PLAYER; creature/pet GUIDs are 0xF130/0xF140...), the
+// creatureAttackControlledByPlayer precedent (lua_unit_combat.go), so
+// the owner/charmer GUIDs resolve without a session lookup — which also
+// keeps an offline owner's pet player-controlled, as the C++ flag does.
+// Charmer precedence mirrors SetCharm overwriting the bit: a creature
+// charmer reads false even over a banked player owner.
 func creatureIsPlayerControlled(m *creatureMotion) bool {
-	return m != nil && (m.OwnerGUID != 0 || m.Charmed)
+	if m == nil {
+		return false
+	}
+	if m.CharmerGUID != 0 {
+		return m.CharmerGUID>>48 == 0
+	}
+	if m.ControlledByPlayer {
+		return true
+	}
+	return m.OwnerGUID != 0 && m.OwnerGUID>>48 == 0
 }
 
 // checkCreatureSpellPower mirrors Spell::CheckPower (Spell.cpp:6640-6674)
@@ -7352,6 +7373,17 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 	swiftmend := !pctMode && !rawMode && !mechMode && spell.TargetAuraState == auraStateSwiftmend
 	modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
 	casterKey := creatureAuraKeyForMotion(m)
+	// The wrappers carry the effect value, not its index; recover the
+	// index for the done legs' coefficient reads. Identical duplicate
+	// effects share the BonusCoefficient the index feeds, so the first
+	// match is equivalent.
+	effIndex := 0
+	for i := range spell.Effects {
+		if spell.Effects[i] == eff {
+			effIndex = i
+			break
+		}
+	}
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
 			continue
@@ -7444,40 +7476,7 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 			}
 		}
 		if doneBonus {
-			// Unit::SpellHealingBonusDone (Unit.cpp:7487-7631) for a
-			// creature caster: the flat DoneTotal leg was missing — only
-			// the percent leg ran — so a creature caster's own 135 auras
-			// and the victim's 115 auras never raised its direct heals.
-			// Potion-family spells return the raw amount (Unit.cpp:7495)
-			// and DmgClass-NONE spells without a bonus row take only the
-			// percent leg (Unit.cpp:7582-7586); both skip the flat leg
-			// and the SPELLMOD_DAMAGE tail, while the Taken fold below
-			// still runs.
-			flat := int32(0)
-			skipSpellmod := false
-			if spell.SpellFamilyName == spellFamilyPotion {
-				skipSpellmod = true
-			} else if _, hasBonus := s.spellBonusData(spell.ID); !hasBonus && spell.DefenseType == spellDamageClassNone {
-				skipSpellmod = true
-			} else {
-				var victimKey creatureAuraKey
-				if tm != nil {
-					victimKey = creatureAuraKeyForMotion(tm)
-				}
-				flat = s.creatureHealingDoneFlat(casterKey, m.Level, spell, eff, vs, victimKey, modOwner)
-			}
-			tmp := float64(int32(heal)+flat) * creatureHealingDonePctMultiplier(s, casterKey, spell)
-			if tmp < 0 {
-				tmp = 0
-			}
-			heal = uint32(tmp)
-			if modOwner != nil && !skipSpellmod {
-				if sm := modOwner.applySpellMod(spell, uint8(spellModDamage), int32(heal)); sm > 0 {
-					heal = uint32(sm)
-				} else {
-					heal = 0
-				}
-			}
+			heal = s.creatureDirectHealDoneLegs(ctx, m, spell, eff, effIndex, heal, vs, tm, guid)
 		}
 		if heal == 0 {
 			continue
@@ -7492,15 +7491,21 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 		isCrit := false
 		{
 			// Unit::SpellCritChanceDone (Unit.cpp:7169-7172): a wild
-			// creature with no spell-mod owner never crits with spells,
-			// heals included — the chance stays zero unless a mod owner
-			// (player, pet owner, totem owner) exists.
+			// creature with no spell-mod owner has zero done chance,
+			// heals included. The taken fold still runs
+			// (Spell.cpp:7782-7790): for a positive heal the 179/197/
+			// resilience arms skip, but the 308 gated arm, the
+			// scripted arms and the creature-victim level suppression
+			// (Unit.cpp:7332-7336, 7390-7397) compose on the done
+			// chance via creatureSpellCritChanceTaken.
 			chance := 0.0
 			if modOwner != nil {
-				chance = s.creatureSpellCritChanceDone(casterKey, m.FlagsExtra&0x20000 != 0, uint8(spell.SchoolMask), spell, true)
-				if modOwner.player != nil {
-					chance = float64(modOwner.applySpellMod(spell, spellModCriticalChance, int32(math.Round(chance*100)))) / 100.0
-				}
+				chance = s.creatureSpellCritChanceDone(casterKey, m.FlagsExtra&0x20000 != 0, uint8(spell.SchoolMask), spell, true, modOwner)
+			}
+			if vs != nil {
+				chance = s.creatureSpellCritChanceTaken(chance, vs, creatureAuraKey{}, true, m.GUID, m.Level, uint32(vs.player.Level), uint8(spell.SchoolMask), spell, s.creatureCasterCanApplyResilience(m))
+			} else if tm != nil {
+				chance = s.creatureSpellCritChanceTaken(chance, nil, creatureAuraKeyForMotion(tm), false, m.GUID, m.Level, tm.Level, uint8(spell.SchoolMask), spell, s.creatureCasterCanApplyResilience(m))
 			}
 			isCrit = chance > 0 && rand.Float64() < chance
 			if isCrit {
@@ -7564,6 +7569,82 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 			}
 		}
 	}
+}
+
+// creatureDirectHealDoneLegs mirrors Unit::SpellHealingBonusDone
+// (Unit.cpp:7487-7631) for a creature caster's direct heal — the
+// isDot=false, stack=1 twin of creaturePeriodicApplyDoneLegs'
+// PERIODIC_HEAL arm (combat.go), whose shape this replicates: potion
+// spells return the raw amount (Unit.cpp:7494-7496); a totem funnels
+// to its actual owner (Unit.cpp:7489-7492 — player owner takes the
+// player healing funnel, creature owner recurses here, ownerless
+// falls through to the totem's own legs); DmgClass-NONE spells
+// without a bonus row take only the percent leg, never the flat leg
+// or the SPELLMOD_DAMAGE tail (Unit.cpp:7582-7586); a player owner's
+// guardian folds through petGuardianDoneHealingBonus (advertised
+// 135/115, guardian bonus, owner scripted flat and ap arms together);
+// otherwise the creature flat leg runs with the caller-side
+// owner-or-self scripted compensation (Unit.cpp:7505-7519) that
+// creatureHealingDoneFlatEx reads only from the spell-mod owner —
+// skipped when the script source IS the mod owner (already folded
+// inside) and under the leech/funnel DoneTotal zeroing
+// (Unit.cpp:7607-7619). The percent leg is the full
+// SpellHealingPctDone (136 + owner-or-self scripted arms,
+// Unit.cpp:7634-7711); float through the spellmod, single
+// clamp/trunc (Unit.cpp:7619-7628).
+func (s *Server) creatureDirectHealDoneLegs(ctx context.Context, m *creatureMotion, spell wotlk.Spell, eff wotlk.SpellEffect, effIndex int, heal uint32, vs *session, tm *creatureMotion, targetGUID uint64) uint32 {
+	if spell.SpellFamilyName == spellFamilyPotion {
+		return heal
+	}
+	if m.IsTotem {
+		_, ownerSess, ownerMotion := s.creatureActualOwner(m)
+		if ownerSess != nil {
+			if vs != nil {
+				return ownerSess.spellHealingBonusDone(spell, heal, vs, effIndex, false, 1)
+			}
+			var victimKey creatureAuraKey
+			var health, maxHealth uint32
+			if tm != nil {
+				victimKey = creatureAuraKeyForMotion(tm)
+				health, maxHealth = tm.Health, tm.MaxHealth
+			}
+			return ownerSess.spellHealingBonusDoneCreatureVictim(ctx, spell, heal, victimKey, targetGUID, health, maxHealth, effIndex, false, 1)
+		}
+		if ownerMotion != nil {
+			return s.creatureDirectHealDoneLegs(ctx, ownerMotion, spell, eff, effIndex, heal, vs, tm, targetGUID)
+		}
+		// No owner: fall through to the totem's own legs
+		// (Unit.cpp:7489-7492 recurses only with a non-null owner).
+	}
+	_, hasRow := s.spellBonusData(spell.ID)
+	applyFlatAndSpellmod := hasRow || spell.DefenseType != spellDamageClassNone
+	var flat int32
+	if applyFlatAndSpellmod {
+		// Branch on owner PRESENCE, not the flat value: a zero owner
+		// fold is a real result and must not re-fold the creature
+		// legs (double-counting 135/115/scripted).
+		ownerFolded := false
+		if _, owner, _ := s.creatureActualOwner(m); owner != nil {
+			flat = owner.petGuardianDoneHealingBonus(ctx, m, spell, effIndex, targetGUID, false, 1)
+			ownerFolded = true
+		}
+		if !ownerFolded {
+			modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
+			var victimKey creatureAuraKey
+			if tm != nil {
+				victimKey = creatureAuraKeyForMotion(tm)
+			}
+			flat = s.creatureHealingDoneFlatEx(creatureAuraKeyForMotion(m), m.Level, spell, eff, vs, victimKey, modOwner, false, 1)
+			if !spellHealingDoneZeroed(spell) {
+				src := s.creatureOwnerOrSelfScriptSource(m, spell, nil)
+				if src.ownerSess == nil || src.ownerSess != modOwner {
+					flat += healingFlatScriptedSum(src.override)
+				}
+			}
+		}
+	}
+	modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
+	return creatureFloatDoneCompose(spell, heal, flat, s.creatureHealingPctDone(ctx, m, spell, targetGUID), modOwner, spellModDamage, applyFlatAndSpellmod)
 }
 
 // creatureEffectEnergize mirrors Spell::EffectEnergize
@@ -7759,9 +7840,9 @@ func (s *Server) creatureEffectEnergizeCommon(ctx context.Context, m *creatureMo
 // (SpellEffects.cpp:1265) for a creature caster: the HIT_TARGET arm,
 // player and creature hit targets alike (shared take core in
 // creatureEffectPowerTake). The npcbot Obsidian Destroyer leg is vacuous
-// (no npcbot model); the Done bonus has no creature-side model (see the
-// creatureProcTriggerDamageAuraProc comment), so the amount starts at
-// the Taken leg like the damage pipeline.
+// (no npcbot model); the amount runs caster SpellDamageBonusDone then
+// target SpellDamageBonusTaken (SpellEffects.cpp:1280-1285) through the
+// creature Done twin.
 func (s *Server) creatureEffectPowerDrain(ctx context.Context, m *creatureMotion, spell wotlk.Spell, eff wotlk.SpellEffect, effIndex int, hitTargets []uint64, reflected map[uint64]uint8, evaded map[uint64]bool, immune map[uint64]bool, missed map[uint64]uint8) {
 	s.creatureEffectPowerTake(ctx, m, spell, eff, effIndex, hitTargets, reflected, evaded, immune, missed, true)
 }
@@ -7796,10 +7877,9 @@ func (s *Server) creatureEffectPowerTake(ctx context.Context, m *creatureMotion,
 		return
 	}
 	powerType := uint32(power)
-	schoolMask := uint32(1)
-	if spell.SchoolMask != 0 {
-		schoolMask = spell.SchoolMask
-	}
+	// SpellInfo::GetSchoolMask (SpellMgr.cpp hybrid NORMAL strip):
+	// never fabricate NORMAL for a zero-mask spell.
+	schoolMask := normalizeSchoolMask(spell.SchoolMask)
 	modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
 	effectID := uint32(spellEffectPowerBurn)
 	if drain {
@@ -7846,11 +7926,13 @@ func (s *Server) creatureEffectPowerTake(ctx context.Context, m *creatureMotion,
 		}
 		var take int64
 		if drain {
-			taken := uint32(base)
+			// SpellEffects.cpp:1282-1284: Done (direct, real
+			// effIndex) before Taken; burn takes neither leg.
+			taken := s.creatureSpellDamageBonusDone(ctx, m, spell, uint32(base), guid, effIndex, false)
 			if vs != nil {
-				taken = spellDamageBonusTaken(taken, spell, schoolMask, vs, nil, 1.0)
+				taken = spellDamageBonusTakenEx(taken, spell, schoolMask, vs, m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, schoolMask), 1.0, 0)
 			} else {
-				taken = creatureSpellDamageBonusTaken(s, taken, spell, schoolMask, creatureAuraKeyForMotion(tm), nil, 1.0)
+				taken = creatureSpellDamageBonusTakenEx(s, taken, spell, schoolMask, creatureAuraKeyForMotion(tm), m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, schoolMask), 1.0, 0)
 			}
 			take = int64(taken)
 			if powerType == 0 && vs != nil {
@@ -10785,6 +10867,15 @@ func (s *Server) creatureEffectApplyAura(ctx context.Context, m *creatureMotion,
 				// No non-negative clamp: a negative rolled value is a real
 				// amount (a slow), carried two's-complement into Amounts[i].
 				amount := uint32(bp)
+				// AuraEffect::CalculateAmount (SpellAuraEffects.cpp:505-518):
+				// the periodic done leg bakes at apply for unit auras,
+				// regardless of sign or zero — a zero base still takes
+				// the flat DoneTotal, a negative one is offset by it
+				// (signed compose, one clamp). applyAuraToTarget's own
+				// bake gates on the session player being the caster, so
+				// it never fires for this creature caster — bake here,
+				// mirroring the pet path.
+				amount = s.creaturePeriodicApplyDoneLegsSigned(ctx, m, spell, i, guid, bp, amount)
 				os.applyAuraToTarget(ctx, guid, spell, eff, i, durationMs, eff.AuraPeriod, amount, spell.SchoolMask, castMerged, false, m.GUID, false, 0, false, nil)
 			}
 			continue
@@ -11048,6 +11139,51 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 	}
 }
 
+// creaturePeriodicApplyDoneLegsSigned is creaturePeriodicApplyDoneLegs
+// (combat.go) with the signed-amount handling AuraEffect::CalculateAmount
+// needs (SpellAuraEffects.cpp:505-518): the bake runs regardless of the
+// rolled amount's sign or zero. amount carries bp two's-complement; the
+// compose tails read it back through int32 (signedDoneCompose /
+// creatureFloatDoneCompose), so a negative periodic amount is offset by
+// the flat DoneTotal and clamped once, and a zero base still takes the
+// flat leg. The one unsigned read is the DmgClass-NONE-no-bonus-row
+// early leg of SpellDamageBonusDone (Unit.cpp:6707-6710), whose
+// float64(damage) would turn a negative periodic-damage amount into a
+// ~4e9 bake; that arm is computed signed here (max(bp x pct, 0), the
+// signedDoneCompose reading), totem-owner pct included.
+func (s *Server) creaturePeriodicApplyDoneLegsSigned(ctx context.Context, m *creatureMotion, spell wotlk.Spell, effIndex int, targetGUID uint64, bp int32, amount uint32) uint32 {
+	if bp >= 0 || effIndex < 0 || effIndex >= len(spell.Effects) {
+		return s.creaturePeriodicApplyDoneLegs(ctx, m, spell, effIndex, targetGUID, amount)
+	}
+	auraType := spell.Effects[effIndex].Aura
+	if auraType != spellAuraPeriodicDamage && auraType != spellAuraPeriodicLeech {
+		return s.creaturePeriodicApplyDoneLegs(ctx, m, spell, effIndex, targetGUID, amount)
+	}
+	if spell.AttributesEx3&spellAttr3NoDoneBonus != 0 {
+		return amount
+	}
+	if _, hasRow := s.spellBonusData(spell.ID); hasRow || spell.DefenseType != spellDamageClassNone {
+		return s.creaturePeriodicApplyDoneLegs(ctx, m, spell, effIndex, targetGUID, amount)
+	}
+	if !s.creatureVictimResolvable(m, targetGUID) {
+		return amount
+	}
+	pct := s.creatureSpellDamagePctDone(ctx, m, spell, targetGUID)
+	if m.IsTotem {
+		if owner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); owner != nil {
+			target, ok := owner.getCombatTarget(ctx, targetGUID)
+			if !ok {
+				return amount
+			}
+			pct = owner.spellDamagePctDone(ctx, spell, targetGUID, target)
+		}
+	}
+	if tmp := float64(bp) * pct; tmp > 0 {
+		return uint32(tmp)
+	}
+	return 0
+}
+
 // serverApplyAuraToCreatureTarget is the Server twin of the
 // creature-target branch of applyAuraToTarget for a wild creature
 // caster, which has no player session to delegate through. It records
@@ -11102,6 +11238,16 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 	stats := s.creatureImmunityStats(ctx, target)
 	maxCharges := s.calcAuraMaxCharges(spell, targetKey.Map, targetKey.InstanceID, m.GUID)
 	applyResilience := s.creatureCasterCanApplyResilience(m)
+	// Aura::CalcPeriodicCritChance (SpellAuras.cpp:494-502): the stored
+	// tick crit chance comes from the caster's GetSpellModOwner — a
+	// pet/totem caster stores its owner player's chance (gated on
+	// CanPeriodicTickCrit of the mod owner, inside
+	// periodicCritChanceForAura); a wild boss has no mod owner and
+	// stores 0. Precomputed here, outside auraMu.
+	var periodicCritChance float32
+	if modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); modOwner != nil {
+		periodicCritChance = modOwner.periodicCritChanceForAura(spell, targetGUID, uint8(normalizeSchoolMask(spell.SchoolMask)))
+	}
 	castMerged := make(map[uint64]struct{})
 	armExpiry := func(aura *activeAura) {
 		if aura == nil || durationMs == 0 || durationMs >= 18000000 {
@@ -11180,7 +11326,16 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			continue
 		}
 		bp := s.scaledEffectValue(spell, eff, casterLevel(m), creatureIsPlayerControlled(m), eff.CalcValueForLevel(spell, casterLevel(m)))
-		survivors = append(survivors, wholeAuraSurvivor{index: i, eff: eff, amount: int32(uint32(bp))})
+		amount := uint32(bp)
+		// AuraEffect::CalculateAmount (SpellAuraEffects.cpp:505-518):
+		// unit-aura periodic amounts bake the done leg at apply,
+		// regardless of sign or zero; dynobj (persistent-area) auras
+		// re-run it per tick instead (SpellAuraEffects.cpp:5145), so
+		// they keep the raw amount.
+		if !persistentAreaAura {
+			amount = s.creaturePeriodicApplyDoneLegsSigned(ctx, m, spell, i, targetGUID, bp, amount)
+		}
+		survivors = append(survivors, wholeAuraSurvivor{index: i, eff: eff, amount: int32(amount)})
 	}
 	// WorldObject::ModSpellDuration (Object.cpp:2354-2400), creature-target
 	// twin of the applyAuraToTarget player leg (Spell.cpp:2884): the
@@ -11250,6 +11405,13 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		// No non-negative clamp: a negative rolled value is a real amount
 		// (a slow), carried two's-complement into Amounts[i].
 		amount := uint32(bp)
+		// Periodic done bake at apply (SpellAuraEffects.cpp:505-518),
+		// unit auras only, regardless of sign or zero — dynobj auras
+		// bake per tick. Mirrors the pet path's
+		// petPeriodicApplyDoneLegs call sites.
+		if !persistentAreaAura {
+			amount = s.creaturePeriodicApplyDoneLegsSigned(ctx, m, spell, i, targetGUID, bp, amount)
+		}
 		positive := !isHarmfulAura(eff.Aura) && eff.ImplicitTargetA != 6
 		if isAreaEnemySpell(spell) {
 			positive = false
@@ -11542,6 +11704,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			HideDuration:       spell.AttributesEx5&spellAttr5HideDuration != 0,
 			RemainingCharges:   maxCharges,
 			UsingCharges:       maxCharges != 0,
+			CritChance:         periodicCritChance,
 		}
 		s.activeCreatureAuras[targetKey][spell.ID] = aura
 		if eff.Aura == spellAuraModScale || eff.Aura == spellAuraModScale2 {
@@ -11809,14 +11972,20 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 				}
 			}
 		}
-		// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
-		// SpellDamageBonusDone (Unit.cpp:6617): a non-pet creature
-		// caster's direct spell damage scales by GetSpellDamageMod(rank).
-		// 1.0 under default rates; the leech base scales with it so the
-		// leech share (leechHealBasis) stays exact.
-		if rankMod := s.creatureSpellDamageRankMod(m, spell); rankMod != 1 {
-			targetBase = uint32(float64(targetBase) * rankMod)
-			targetLeechBase = uint32(float64(targetLeechBase) * rankMod)
+		// Unit::SpellDamageBonusDone (Unit.cpp:6598-6736) for the
+		// creature caster: the caster's own 13 flat fold, rank/79/168/303
+		// pct legs and the mod-owner spellmod tail, replacing the
+		// rank-only scale. The leech base scales by the same ratio so
+		// the leech share (leechHealBasis) stays exact.
+		// No damage>0 gate: a zero base with a positive DoneTotal
+		// still applies (C++ calls SpellDamageBonusDone per effect
+		// regardless of base).
+		{
+			doneBase := s.creatureSpellDamageBonusDone(ctx, m, spell, targetBase, guid, -1, false)
+			if targetLeechBase > 0 && targetBase > 0 {
+				targetLeechBase = uint32(uint64(targetLeechBase) * uint64(doneBase) / uint64(targetBase))
+			}
+			targetBase = doneBase
 		}
 		damage := targetBase
 		if rewritten, ok := s.spellScriptOnHitDamage(spell, uint32(maxUint32(m.Level, 1)), m.X, m.Y, vs.player.X, vs.player.Y, vs.player.Health, vs.player.MaxHealth, m.MaxHealth, damage, m.GUID, guid, m.Map, m.InstanceID, false, casterAP); ok {
@@ -11848,30 +12017,34 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 		takenBlockRan := false
 		if damage > 0 && !damageImmune {
 			takenBlockRan = true
-			damage = spellDamageBonusTaken(damage, spell, uint32(schoolMask), vs, nil, 1.0)
+			damage = spellDamageBonusTakenEx(damage, spell, uint32(schoolMask), vs, m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, uint32(schoolMask)), 1.0, 0)
 			isHybridSpell := spell.SchoolMask&spellSchoolMaskNormal != 0 && spell.SchoolMask&0x7E != 0
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&
 				!isHybridSpell && spell.Attributes&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), spell, true)
 				damage = calcArmorReducedDamage(armor, uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 			}
-			if damage > 0 {
-				if owner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); owner != nil {
-					chance := s.creatureSpellCritChanceDone(creatureAuraKeyForMotion(m), m.FlagsExtra&0x20000 != 0, schoolMask, spell, true)
-					if owner.player != nil {
-						chance = float64(owner.applySpellMod(spell, spellModCriticalChance, int32(math.Round(chance*100)))) / 100.0
+			if damage > 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
+				// SpellCritChanceDone is zero for a wild creature with
+				// no spell-mod owner (Unit.cpp:7169-7172), but the
+				// taken fold runs unconditionally
+				// (Spell.cpp:7782-7790) — victim 179/197/308 and the
+				// level arm can still crit a wild caster's spell.
+				owner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
+				chance := 0.0
+				if owner != nil {
+					chance = s.creatureSpellCritChanceDone(creatureAuraKeyForMotion(m), m.FlagsExtra&0x20000 != 0, schoolMask, spell, true, owner)
+				}
+				chance = s.creatureSpellCritChanceTaken(chance, vs, creatureAuraKey{}, true, m.GUID, m.Level, uint32(vs.player.Level), schoolMask, spell, s.creatureCasterCanApplyResilience(m))
+				isCrit = chance > 0 && rand.Float64() < chance
+				if isCrit {
+					mask, _ := vs.targetCreatureTypeMask(ctx, guid)
+					if spell.DefenseType == spellDamageClassMagic {
+						damage = s.creatureSpellCriticalDamageBonus(creatureAuraKeyForMotion(m), uint32(schoolMask), damage, mask, spell, owner)
+					} else {
+						damage = s.creatureSpellWeaponCritDamageBonus(creatureAuraKeyForMotion(m), creatureAuraKey{}, vs, true, uint32(schoolMask), damage, spell, mask, owner)
 					}
-					chance = s.creatureSpellCritChanceTaken(chance, vs, creatureAuraKey{}, true, m.GUID, m.Level, uint32(vs.player.Level), schoolMask, spell, s.creatureCasterCanApplyResilience(m))
-					isCrit = chance > 0 && rand.Float64() < chance
-					if isCrit {
-						mask, _ := vs.targetCreatureTypeMask(ctx, guid)
-						if spell.DefenseType == spellDamageClassMagic {
-							damage = s.creatureSpellCriticalDamageBonus(creatureAuraKeyForMotion(m), uint32(schoolMask), damage, mask, spell, owner)
-						} else {
-							damage = s.creatureSpellWeaponCritDamageBonus(creatureAuraKeyForMotion(m), creatureAuraKey{}, vs, true, uint32(schoolMask), damage, spell, mask, owner)
-						}
-						hitInfo = 0x02
-					}
+					hitInfo = 0x02
 				}
 			}
 			if damage > 0 {
@@ -12112,14 +12285,20 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 				}
 			}
 		}
-		// Unit::SpellDamagePctDone rank arm (Unit.cpp:6766) via
-		// SpellDamageBonusDone (Unit.cpp:6617): a non-pet creature
-		// caster's direct spell damage scales by GetSpellDamageMod(rank).
-		// 1.0 under default rates; the leech base scales with it so the
-		// leech share (leechHealBasis) stays exact.
-		if rankMod := s.creatureSpellDamageRankMod(m, spell); rankMod != 1 {
-			targetBase = uint32(float64(targetBase) * rankMod)
-			targetLeechBase = uint32(float64(targetLeechBase) * rankMod)
+		// Unit::SpellDamageBonusDone (Unit.cpp:6598-6736) for the
+		// creature caster: the caster's own 13 flat fold, rank/79/168/303
+		// pct legs and the mod-owner spellmod tail, replacing the
+		// rank-only scale. The leech base scales by the same ratio so
+		// the leech share (leechHealBasis) stays exact.
+		// No damage>0 gate: a zero base with a positive DoneTotal
+		// still applies (C++ calls SpellDamageBonusDone per effect
+		// regardless of base).
+		{
+			doneBase := s.creatureSpellDamageBonusDone(ctx, m, spell, targetBase, guid, -1, false)
+			if targetLeechBase > 0 && targetBase > 0 {
+				targetLeechBase = uint32(uint64(targetLeechBase) * uint64(doneBase) / uint64(targetBase))
+			}
+			targetBase = doneBase
 		}
 		damage := targetBase
 		if rewritten, ok := s.spellScriptOnHitDamage(spell, uint32(attackerLevel), m.X, m.Y, victim.X, victim.Y, victimHealth, victim.MaxHealth, m.MaxHealth, damage, m.GUID, guid, m.Map, m.InstanceID, false, casterAP); ok {
@@ -12141,33 +12320,33 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 		damageImmune := creatureImmuneToDamageSpell(s, victimKey, spell, uint32(schoolMask))
 		if !damageImmune {
 			if damage > 0 {
-				damage = creatureSpellDamageBonusTaken(s, damage, spell, uint32(schoolMask), victimKey, nil, 1.0)
+				damage = creatureSpellDamageBonusTakenEx(s, damage, spell, uint32(schoolMask), victimKey, m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, uint32(schoolMask)), 1.0, 0)
 			}
 			isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid && spell.Attributes&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), spell, true)
 				damage = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
 			}
-			if damage > 0 {
-				if owner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); owner != nil {
-					chance := s.creatureSpellCritChanceDone(casterKey, m.FlagsExtra&0x20000 != 0, schoolMask, spell, true)
-					if owner.player != nil {
-						chance = float64(owner.applySpellMod(spell, spellModCriticalChance, int32(math.Round(chance*100)))) / 100.0
+			if damage > 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
+				// Wild-caster taken fold, as the player-victim twin above.
+				owner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
+				chance := 0.0
+				if owner != nil {
+					chance = s.creatureSpellCritChanceDone(casterKey, m.FlagsExtra&0x20000 != 0, schoolMask, spell, true, owner)
+				}
+				chance = s.creatureSpellCritChanceTaken(chance, nil, victimKey, false, m.GUID, m.Level, uint32(victimLevel), schoolMask, spell, s.creatureCasterCanApplyResilience(m))
+				isCrit = chance > 0 && rand.Float64() < chance
+				if isCrit {
+					var mask uint32
+					if ownerSess != nil {
+						mask, _ = ownerSess.targetCreatureTypeMask(ctx, guid)
 					}
-					chance = s.creatureSpellCritChanceTaken(chance, nil, victimKey, false, m.GUID, m.Level, uint32(victimLevel), schoolMask, spell, s.creatureCasterCanApplyResilience(m))
-					isCrit = chance > 0 && rand.Float64() < chance
-					if isCrit {
-						var mask uint32
-						if ownerSess != nil {
-							mask, _ = ownerSess.targetCreatureTypeMask(ctx, guid)
-						}
-						if spell.DefenseType == spellDamageClassMagic {
-							damage = s.creatureSpellCriticalDamageBonus(casterKey, uint32(schoolMask), damage, mask, spell, owner)
-						} else {
-							damage = s.creatureSpellWeaponCritDamageBonus(casterKey, victimKey, nil, false, uint32(schoolMask), damage, spell, mask, owner)
-						}
-						hitInfo = 0x02
+					if spell.DefenseType == spellDamageClassMagic {
+						damage = s.creatureSpellCriticalDamageBonus(casterKey, uint32(schoolMask), damage, mask, spell, owner)
+					} else {
+						damage = s.creatureSpellWeaponCritDamageBonus(casterKey, victimKey, nil, false, uint32(schoolMask), damage, spell, mask, owner)
 					}
+					hitInfo = 0x02
 				}
 			}
 			if damage > 0 {
@@ -12487,14 +12666,7 @@ func (s *Server) creatureEffectHealthLeech(ctx context.Context, m *creatureMotio
 	if heal == 0 {
 		return
 	}
-	heal = uint32(float64(heal) * creatureHealingDonePctMultiplier(s, creatureAuraKeyForMotion(m), spell))
-	if modOwner != nil {
-		if sm := modOwner.applySpellMod(spell, uint8(spellModDamage), int32(heal)); sm > 0 {
-			heal = uint32(sm)
-		} else {
-			heal = 0
-		}
-	}
+	heal = s.creatureLeechHealDoneLegs(ctx, m, spell, heal)
 	if heal == 0 {
 		return
 	}
@@ -14229,10 +14401,10 @@ func (s *Server) fireCreaturePeriodicPowerBurnTickProcs(ctx context.Context, cas
 // the aura spell's school on the proc target — no hit roll, no crit roll.
 // C++ goes SpellDamageBonusDone -> SpellDamageBonusTaken ->
 // CalculateSpellDamageTaken -> DealDamageMods -> non-melee damage log ->
-// DealSpellDamage. The done-bonus arm (SpellDamageBonusDone) has no
-// creature-side model (no spell-power or spell mods on wild creatures), so
-// the pipeline starts at the taken leg, mirroring the inline creature
-// spell-damage victim block (creature_area_targets.go): taken fold, armor,
+// DealSpellDamage. The done leg runs through the creature twin
+// (creatureSpellDamageBonusDone, combat.go) before the taken fold,
+// mirroring the inline creature spell-damage victim block
+// (creature_area_targets.go): taken fold, armor,
 // block, resilience, AutoBalance, then the CalcAbsorbResist tail (resist,
 // then absorb with the pre-resist bypass base). DealDamageMods is the
 // dead/in-flight/evading zeroing arm — the dead leg is the Health == 0
@@ -14248,10 +14420,9 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 	if basePoint == 0 {
 		return
 	}
-	schoolMask := uint32(1)
-	if auraSpell.SchoolMask != 0 {
-		schoolMask = auraSpell.SchoolMask
-	}
+	// SpellInfo::GetSchoolMask: never fabricate NORMAL for a
+	// zero-mask spell.
+	schoolMask := normalizeSchoolMask(auraSpell.SchoolMask)
 	vs := s.findSessionByGUID(victimGUID)
 	if vs == nil || vs.player == nil {
 		// Creature trigger target: the SendTickImmune pre-check still
@@ -14289,7 +14460,10 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 	// SpellNonMeleeDamage with crit unset and the handler never rolls one.
 	fixedDamage := auraSpell.AttributesEx4&spellAttr4FixedDamage != 0
 	if damage > 0 {
-		damage = spellDamageBonusTaken(damage, auraSpell, schoolMask, vs, nil, 1.0)
+		// SpellAuraEffects.cpp:5752-5753: Done (direct, real
+		// effIndex) before Taken.
+		damage = s.creatureSpellDamageBonusDone(ctx, m, auraSpell, damage, victimGUID, effIndex, false)
+		damage = spellDamageBonusTakenEx(damage, auraSpell, schoolMask, vs, m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, schoolMask), 1.0, 0)
 		isHybridSpell := auraSpell.SchoolMask&spellSchoolMaskNormal != 0 && auraSpell.SchoolMask&0x7E != 0
 		if !fixedDamage {
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&

@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"math"
 	"math/rand"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -237,88 +236,124 @@ func (s *session) hasInstantCastAura() bool {
 	return false
 }
 
-// calculateSpellCritChance resolves the probability [0.0, 1.0] of a spell critical strike.
-// Mirrors TrinityCore Player::UpdateSpellCritChance (StatSystem.cpp:819):
-// school 0 (SPELL_SCHOOL_NORMAL) is zeroed; other schools sum the Gt-table
-// Intellect contribution (Player::GetSpellCritFromIntellect, Player.cpp:5502),
-// SPELL_AURA_MOD_SPELL_CRIT_CHANCE (57) and SPELL_AURA_MOD_CRIT_PCT (290),
-// the school-masked SPELL_AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL (71) term, and the
-// CR_CRIT_SPELL rating bonus. isPeriodic selects the periodic-tick done side
-// (Aura::CalcPeriodicCritChance, SpellAuras.cpp:494-502); the direct-spell
-// done side runs through Unit::SpellCritChanceDone (Unit.cpp:7167-7214).
-func (s *session) calculateSpellCritChance(targetGUID uint64, schoolMask uint8, spell wotlk.Spell, isPeriodic bool) float64 {
-	if s == nil || s.player == nil {
-		return 0.05
+// normalizeSpellSchoolMask mirrors the SpellMgr load fixup
+// (SpellMgr.cpp:2831-2833): a hybrid school mask (NORMAL plus any magic
+// school) has the NORMAL bit stripped at load, so every downstream C++
+// consumer sees the magic-only mask. Go keeps the raw DBC mask on the
+// spell row, so crit paths normalize before the NORMAL gate and before
+// the school-masked 71/179 aura legs.
+func normalizeSpellSchoolMask(schoolMask uint8) uint8 {
+	if schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0 {
+		return schoolMask &^ spellSchoolMaskNormal
 	}
-
-	// Physical schools never crit via spell crit.
-	if schoolMask == 1 {
-		return 0
-	}
-
-	// 1. Intellect contribution from the Gt tables (includes the class base
-	// crit from gtChanceToSpellCritBase.dbc): crit = critBase +
-	// GetStat(STAT_INTELLECT)*critRatio, *100.
-	critPct := s.getSpellCritFromIntellect(s.player)
-
-	// 2. Flat aura bonuses.
-	critPct += float64(s.playerAuraModifier(spellAuraModSpellCritChance))
-	critPct += float64(s.playerAuraModifier(spellAuraModCritPct))
-
-	// 3. School-specific aura bonus (Unit.cpp:4937: effect MiscValue & school mask).
-	critPct += float64(s.playerAuraModifierByMiscMask(spellAuraModSpellCritChanceSchool, int32(schoolMask)))
-
-	lvl := float64(s.player.Level)
-	if lvl <= 0 {
-		lvl = 80
-	}
-
-	// 4. Spell Crit Rating (CR_CRIT_SPELL = 10): 45.905987 rating per 1.0% crit at level 80
-	rating := float64(s.player.CombatRatings[CombatRatingCritSpell])
-	if rating > 0 {
-		ratingPerPct := 45.905987 * (lvl / 80.0)
-		if ratingPerPct < 5.0 {
-			ratingPerPct = 5.0
-		}
-		critPct += rating / ratingPerPct
-	}
-
-	// 4b. Caster spell mods (Unit::SpellCritChanceDone, Unit.cpp:7207-7211):
-	// SPELLMOD_CRITICAL_CHANCE folds into the done chance before the taken
-	// side (resilience) runs, so PCT mods multiply the pre-resilience base
-	// exactly as in C++. C++ bakes this once at aura apply for periodic
-	// ticks (Aura::SaveCasterInfo); Go recomputes per tick, which matches
-	// the baked value while the caster's mods are unchanged.
-	critPct = s.applySpellModFloat(spell, spellModCriticalChance, critPct)
-
-	// 5. Defender resilience reduction (in PvP)
-	critPct = s.applyTakenCritResilience(targetGUID, critPct)
-
-	if critPct < 0 {
-		critPct = 0
-	}
-	if critPct > 100 {
-		critPct = 100
-	}
-
-	return critPct / 100.0
+	return schoolMask
 }
 
-// applyTakenCritResilience mirrors the resilience arm of
-// Unit::SpellCritChanceTaken (Unit.cpp:7234-7235): the victim's resilience
-// reduces the crit-chance base, in percent units. Extracted from
-// calculateSpellCritChance so the INHERIT_CRIT_FROM_AURA seed path
-// (directSpellCritChance) can run the same taken arm on the inherited base.
-func (s *session) applyTakenCritResilience(targetGUID uint64, chancePct float64) float64 {
-	if s == nil || s.server == nil || targetGUID == 0 || targetGUID == s.playerGUID {
-		return chancePct
+// firstSchoolInMask mirrors GetFirstSchoolInMask (SharedDefines.h:350):
+// the lowest set school bit's index, SPELL_SCHOOL_NORMAL (0) for an empty
+// mask.
+func firstSchoolInMask(schoolMask uint8) int {
+	for school := 0; school < 7; school++ {
+		if schoolMask&(1<<uint(school)) != 0 {
+			return school
+		}
 	}
-	if vicSess := s.server.findSessionByGUID(targetGUID); vicSess != nil {
-		critBP := int32(math.Round(chancePct * 100))
-		vicSess.applyResilienceToMeleeCritChance(true, CombatRatingCritTakenSpell, &critBP)
-		chancePct = float64(critBP) / 100.0
+	return 0
+}
+
+// levelForTargetCreature mirrors Creature::GetLevelForTarget
+// (Creature.cpp:2849-2860): a world boss (type_flags BOSS_MOB, not a pet —
+// Creature::isWorldBoss, Creature.cpp:2353) reads as
+// opponentLevel + CONFIG_WORLD_BOSS_LEVEL_DIFF (World.cpp:1121, default 3;
+// no Go config knob yet) clamped to [1, 255]; every other creature reads
+// its own level (Unit.h:845 identity). A nil motion (unresolvable victim)
+// falls back to the caller's victimLevel.
+func levelForTargetCreature(motion *creatureMotion, opponentLevel, victimLevel uint32) uint32 {
+	if motion == nil || motion.TypeFlags&creatureTypeFlagBossMob == 0 || motionIsPet(motion) {
+		return victimLevel
 	}
-	return chancePct
+	level := opponentLevel + 3
+	if level < 1 {
+		return 1
+	}
+	if level > 255 {
+		return 255
+	}
+	return level
+}
+
+// spellCanCritWithCustomAttr reports the SPELL_ATTR0_CU_CAN_CRIT state
+// SpellMgr::LoadSpellInfoCustomAttributes leaves on a spell: the
+// spell_custom_attr DB bits are ORed into AttributesCu first
+// (SpellMgr.cpp:2646), the per-effect arm sets the bit for
+// crit-capable effects (:2688), and the later pass clears it for
+// SPELL_ATTR2_CANT_CRIT spells (:2917-2918) — so a DB preset of
+// 0x80 makes a spell with no crit-capable effect crittable, but
+// never overrides CANT_CRIT. Go's spell row carries only the
+// computed per-effect/clear/inherit bit (initializeSpellCanCrit);
+// the DB preset rides getSpellCustomAttr and is ORed in here, with
+// the CANT_CRIT clear re-applied ahead of it. A nil server reads the
+// default custom attrs (getSpellCustomAttr's nil arm).
+func spellCanCritWithCustomAttr(srv *Server, spell wotlk.Spell) bool {
+	if spell.AttributesEx1&spellAttr2CantCrit != 0 {
+		return false
+	}
+	if spell.AttributesCu&spellAttr0CuCanCrit != 0 {
+		return true
+	}
+	return srv.getSpellCustomAttr(spell.ID)&spellAttr0CuCanCrit != 0
+}
+
+// calculateSpellCritChance resolves the DONE-side probability [0.0, 1.0]
+// of a spell critical strike: Unit::SpellCritChanceDone
+// (Unit.cpp:7167-7214) for a player caster. The victim-side taken arms
+// (179, resilience, 197, scripted, suppression, 308) live in
+// directSpellTakenCritChance / creatureSpellCritChanceTaken and, for
+// periodic ticks, at the tick sites — C++ stores this done value alone
+// (Aura::CalcPeriodicCritChance, SpellAuras.cpp:494-502) and runs
+// SpellCritChanceTaken per tick, so resilience and the [0,100] clamp do
+// NOT belong here; only the Done max(chance, 0) applies
+// (Unit.cpp:7213). isPeriodic lifts the SPELL_ATTR0_CU_CAN_CRIT gate
+// (Unit.cpp:7176), like C++.
+func (s *session) calculateSpellCritChance(schoolMask uint8, spell wotlk.Spell, isPeriodic bool) float64 {
+	if s == nil || s.player == nil {
+		return 0
+	}
+	if !isPeriodic && !spellCanCritWithCustomAttr(s.server, spell) {
+		return 0
+	}
+	switch spell.DefenseType {
+	case spellDamageClassMagic:
+		mask := normalizeSpellSchoolMask(schoolMask)
+		// Unit.cpp:7186-7189: a NORMAL-school magic spell's base is 0
+		// (the SPELLMOD_CRITICAL_CHANCE tail below still applies);
+		// any other school reads the stored PLAYER_SPELL_CRIT_PERCENTAGE1
+		// + first-school field. The stored field already folds the
+		// intellect contribution, the flat 57/290 terms, the 71 term for
+		// that single school, and the CR_CRIT_SPELL rating bonus
+		// (Player::UpdateSpellCritChance, StatSystem.cpp:819; Go twin
+		// calculatePlayerStats, player_state.go:3243-3251) — recomputing
+		// any of those legs live here would double-count them.
+		critPct := 0.0
+		if mask&spellSchoolMaskNormal == 0 {
+			critPct = float64(s.player.SpellCrit[firstSchoolInMask(mask)])
+		}
+		// SPELLMOD_CRITICAL_CHANCE (Unit.cpp:7207-7211) folds into the
+		// done chance, ahead of every taken arm.
+		critPct = s.applySpellModFloat(spell, spellModCriticalChance, critPct)
+		if critPct < 0 {
+			critPct = 0
+		}
+		return critPct / 100.0
+	case spellDamageClassMelee, spellDamageClassRanged:
+		// Unit.cpp:7196-7201: weapon-crit done leg plus the 71 term.
+		// Periodic melee/ranged spells (Rupture) store this leg too
+		// (Aura::CalcPeriodicCritChance passes GetAttackType()).
+		return s.directWeaponCritChanceDone(context.Background(), spell, schoolMask, spellWeaponAttackType(spell))
+	default:
+		// SPELL_DAMAGE_CLASS_NONE never crits (Unit.cpp:7204-7206).
+		return 0
+	}
 }
 
 // playerAuraModifierByMiscMask sums the active amounts of auras of the given
@@ -493,16 +528,6 @@ func (s *session) hasAuraTypeWithAmount(auraType uint32, value int32) bool {
 	return false
 }
 
-// rollSpellCrit rolls whether the spell achieves a critical strike.
-// C++ Unit::SpellCritChanceDone (Unit.cpp:7167-7170): direct (non-periodic)
-// spells without SPELL_ATTR0_CU_CAN_CRIT never crit.
-func (s *session) rollSpellCrit(targetGUID uint64, schoolMask uint8, spell wotlk.Spell) bool {
-	if spell.Attributes&spellAttr0CuCanCrit == 0 {
-		return false
-	}
-	return rand.Float64() < s.calculateSpellCritChance(targetGUID, schoolMask, spell, false)
-}
-
 // directSpellCritChance is the full direct-spell crit probability: the
 // CU_CAN_CRIT gate, the done side (calculateSpellCritChance), and the
 // victim-side taken arms below. Mirrors Spell::DoEffectOnLaunchTarget
@@ -516,34 +541,33 @@ func (s *session) rollSpellCrit(targetGUID uint64, schoolMask uint8, spell wotlk
 // GetUnitCriticalChanceTaken victim leg (Unit.cpp:2846); SPELL_DAMAGE_CLASS_NONE
 // spells never crit (both legs return 0).
 func (s *session) directSpellCritChance(ctx context.Context, target combatTarget, isPlayerVictim bool, schoolMask uint8, spell wotlk.Spell, inheritCritBase float64) float64 {
-	if spell.Attributes&spellAttr0CuCanCrit == 0 {
+	if s == nil || !spellCanCritWithCustomAttr(s.server, spell) {
 		return 0
 	}
 	switch spell.DefenseType {
 	case spellDamageClassMelee, spellDamageClassRanged:
+		// Spell::DoEffectOnLaunchTarget (Spell.cpp:7782-7788): a
+		// nonzero SPELLVALUE_CRIT_CHANCE seed replaces the weapon
+		// done leg too (damage and heal alike — the crit roll is
+		// shared), and SpellCritChanceTaken's MELEE/RANGED arm
+		// (Rend and Tear / Victory Rush + GetUnitCriticalChanceTaken,
+		// Unit.cpp:7353-7386) runs on the seed.
+		if inheritCritBase != 0 {
+			return s.directWeaponCritChanceTaken(ctx, target, isPlayerVictim, spell, spellWeaponAttackType(spell), inheritCritBase)
+		}
 		return s.directWeaponCritChance(ctx, target, isPlayerVictim, schoolMask, spell)
 	case spellDamageClassMagic:
-		chance := inheritCritBase
-		if chance == 0 {
-			chance = s.calculateSpellCritChance(target.GUID, schoolMask, spell, false)
-		} else {
-			// Spell::DoEffectOnLaunchTarget (Spell.cpp:7782-7788): the
-			// SPELLVALUE_CRIT_CHANCE seed (stored percent/100 at :7890)
-			// replaces the done leg, but the taken arms still run on top —
-			// resilience here (Unit::SpellCritChanceTaken, Unit.cpp:7234-7235),
-			// the 179/197 victim auras below. A zero seed falls back to the
-			// done leg exactly like C++'s if (!critChance). The
-			// melee/ranged-DmgClass seed arm (GetUnitCriticalChanceTaken on
-			// the inherited base) has no Go model and stays unbridged.
-			chance = s.applyTakenCritResilience(target.GUID, chance*100) / 100.0
+		// Spell::DoEffectOnLaunchTarget (Spell.cpp:7782-7788): the
+		// SPELLVALUE_CRIT_CHANCE seed (stored percent/100 at :7890)
+		// replaces the done leg, but the taken arms still run on top of
+		// it — 179, then resilience, then 197, inside
+		// directSpellTakenCritChance. A zero seed falls back to the done
+		// leg exactly like C++'s if (!critChance).
+		done := inheritCritBase
+		if done == 0 {
+			done = s.calculateSpellCritChance(schoolMask, spell, false)
 		}
-		// Unit::SpellCritChanceTaken ends max(chance, 0) (Unit.cpp:7213):
-		// the resilience reduction is unclamped, so the sum clamps here.
-		total := chance + s.directSpellTakenCritBonus(ctx, target, isPlayerVictim, schoolMask, spell)
-		if total < 0 {
-			total = 0
-		}
-		return total
+		return s.directSpellTakenCritChance(ctx, target, isPlayerVictim, schoolMask, spell, done*100)
 	default:
 		return 0
 	}
@@ -621,7 +645,7 @@ func (s *session) directWeaponCritChanceDone(ctx context.Context, spell wotlk.Sp
 	// fields already (see the function comment); re-adding them here
 	// double-counted them — C++ SpellCritChanceDone counts each once
 	// (Unit.cpp:7196-7211 + StatSystem.cpp:624).
-	chance += float64(s.playerAuraModifierByMiscMask(spellAuraModSpellCritChanceSchool, int32(schoolMask)))
+	chance += float64(s.playerAuraModifierByMiscMask(spellAuraModSpellCritChanceSchool, int32(normalizeSpellSchoolMask(schoolMask))))
 	chance = s.applySpellModFloat(spell, spellModCriticalChance, chance)
 	if chance < 0 {
 		chance = 0
@@ -629,64 +653,150 @@ func (s *session) directWeaponCritChanceDone(ctx context.Context, spell wotlk.Sp
 	return chance / 100.0
 }
 
+// victimGUIDForCrit resolves the victim GUID for the scripted arms:
+// player victims pass an empty victimKey, so their session carries it.
+func victimGUIDForCrit(vicSess *session, victimKey creatureAuraKey, isPlayerVictim bool) uint64 {
+	if isPlayerVictim {
+		if vicSess != nil {
+			return vicSess.playerGUID
+		}
+		return 0
+	}
+	return victimKey.GUID
+}
+
+// creatureAuraSnapshot copies a creature's live aura list under auraMu,
+// the snapshot convention the creatureVictimCritChanceForCaster scans use.
+func (srv *Server) creatureAuraSnapshot(key creatureAuraKey) []*activeAura {
+	if srv == nil || key.GUID == 0 {
+		return nil
+	}
+	srv.auraMu.Lock()
+	auras := srv.activeCreatureAuras[key]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	srv.auraMu.Unlock()
+	return copies
+}
+
+// critVictimCreatureTypeMask resolves Unit::GetCreatureTypeMask
+// (Unit.cpp:9153) for the Exorcism scripted arm without a caster session:
+// player victims read the shapeshift/race mask, creature victims the
+// template type row (entry from the motion, else the runtime GUID).
+func (srv *Server) critVictimCreatureTypeMask(vicSess *session, victimKey creatureAuraKey, isPlayerVictim bool, victimMotion *creatureMotion) uint32 {
+	if isPlayerVictim {
+		if vicSess == nil {
+			return 0
+		}
+		return vicSess.playerCreatureTypeMask(vicSess.player)
+	}
+	entry := uint32(0)
+	if victimMotion != nil {
+		entry = victimMotion.Entry
+	}
+	if entry == 0 {
+		entry = uint32(victimKey.GUID>>24) & 0xFFFFFF
+	}
+	if entry == 0 || srv == nil || srv.WorldStore == nil || srv.WorldStore.DB == nil {
+		return 0
+	}
+	var creatureType int64
+	if err := srv.WorldStore.DB.QueryRowContext(context.Background(), "SELECT type FROM creature_template WHERE entry = ?", entry).Scan(&creatureType); err != nil || creatureType < 1 {
+		return 0
+	}
+	return uint32(1) << (uint32(creatureType) - 1)
+}
+
 // creatureSpellCritChanceTaken mirrors the victim-side arms of
-// Unit::SpellCritChanceTaken (Unit.cpp:7228-7240) for creature-cast direct
+// Unit::SpellCritChanceTaken (Unit.cpp:7228-7408) for creature-cast direct
 // spells, returning the full crit chance (done + taken), never negative.
 // SPELL_DAMAGE_CLASS_MAGIC, non-positive only: the victim's 179 (school-
 // masked) runs BEFORE the resilience reduction, which uses CR_CRIT_TAKEN_SPELL,
 // and the victim's 197 folds in AFTER (Unit.cpp:7230-7239) — resilience is a
 // flat subtractive reduction (Unit.cpp:12384), so the order is load-bearing.
-// SPELL_DAMAGE_CLASS_MELEE/RANGED take the Unit::GetUnitCriticalChanceTaken
-// leg (Unit.cpp:2858-2901): victim flat 187/188 by attack type
-// (SpellInfo::GetAttackType via spellWeaponAttackType), victim 308 filtered
-// by the caster GUID, resilience with the melee/ranged taken rating, victim
-// 197 post-resilience (no positivity gate on this leg), then the weapon-skill
-// vs defense-skill bonus (5/level by construction, same convention as
-// directWeaponCritChanceTaken). The Rend and Tear / Victory Rush caster arms
-// (Unit.cpp:7353-7376) read the caster's dummy auras — creature casters never
-// carry them, so they stay unbridged. canResilience gates
-// Unit::CanApplyResilience (Unit.cpp:12333); the reduction itself runs on
-// player victims directly and on creature victims through the owner session
-// (Unit.cpp:12342-12350 — wild creatures resolve to nil and skip it). The
-// taken arms run even when
-// the done chance is zero (Spell::DoEffectOnLaunchTarget, Spell.cpp:7782-7790
-// runs the taken fold unconditionally) — there is no done-gate before them;
-// the non-critting-spell early zero above keeps that unconditional fold from
-// making CU_CAN_CRIT-less spells crittable.
+// The scripted arms (Unit.cpp:7242-7341) run outside the !IsPositive block
+// off the caster creature's own aura snapshot (scriptedTakenCritBonusCore),
+// then creature-victim level suppression (GetLevelForTarget, so a world-
+// boss victim reads casterLevel+3) and the gated 308 fold.
+// SPELL_DAMAGE_CLASS_MELEE/RANGED take the Rend and Tear / Victory Rush
+// caster arms (Unit.cpp:7353-7376) and then the
+// Unit::GetUnitCriticalChanceTaken leg (Unit.cpp:2858-2901): victim flat
+// 187/188 by attack type (SpellInfo::GetAttackType via
+// spellWeaponAttackType), victim 308 filtered by the caster GUID,
+// resilience with the melee/ranged taken rating, victim 197
+// post-resilience (no positivity gate on this leg), then the weapon-skill
+// vs defense-skill bonus. canResilience gates Unit::CanApplyResilience
+// (Unit.cpp:12333); the reduction itself runs on player victims directly
+// and on creature victims through the owner session
+// (Unit.cpp:12342-12350 — wild creatures resolve to nil and skip it, and a
+// non-player vehicle victim takes none at all). The taken arms run even
+// when the done chance is zero (Spell::DoEffectOnLaunchTarget,
+// Spell.cpp:7782-7790 runs the taken fold unconditionally) — there is no
+// done-gate before them; the non-critting-spell early zero above keeps
+// that unconditional fold from making CU_CAN_CRIT-less spells crittable.
 func (srv *Server) creatureSpellCritChanceTaken(doneChance float64, vicSess *session, victimKey creatureAuraKey, isPlayerVictim bool, casterGUID uint64, casterLevel, victimLevel uint32, schoolMask uint8, spell wotlk.Spell, canResilience bool) float64 {
+	return srv.creatureSpellCritChanceTakenEx(doneChance, vicSess, victimKey, isPlayerVictim, casterGUID, casterLevel, victimLevel, schoolMask, spell, canResilience, false)
+}
+
+// creatureSpellCritChanceTakenEx is creatureSpellCritChanceTaken with the
+// Unit::SpellCritChanceTaken isPeriodic flag (Unit.cpp:7216): periodic
+// ticks lift the SPELL_ATTR0_CU_CAN_CRIT gate (Unit.cpp:7220-7222), the
+// done chance is the aura's stored apply-time chance
+// (AuraEffect::GetCritChanceFor, SpellAuraEffects.cpp:843-846), and the
+// taken arms below run per tick exactly as on the direct path.
+func (srv *Server) creatureSpellCritChanceTakenEx(doneChance float64, vicSess *session, victimKey creatureAuraKey, isPlayerVictim bool, casterGUID uint64, casterLevel, victimLevel uint32, schoolMask uint8, spell wotlk.Spell, canResilience, isPeriodic bool) float64 {
 	if srv == nil {
 		return doneChance
 	}
-	// Unit::SpellCritChanceTaken (Unit.cpp:7229-7231): direct (non-periodic)
-	// spells without SPELL_ATTR0_CU_CAN_CRIT never crit — the whole chance
-	// zeroes out before any taken arm runs. Both Go call sites are direct
-	// damage, so the isPeriodic leg has no bridge.
-	if spell.Attributes&spellAttr0CuCanCrit == 0 {
+	// Unit::SpellCritChanceTaken (Unit.cpp:7220-7222): direct
+	// (non-periodic) spells without SPELL_ATTR0_CU_CAN_CRIT never crit —
+	// the whole chance zeroes out before any taken arm runs. Periodic
+	// ticks lift the gate.
+	if !isPeriodic && !spellCanCritWithCustomAttr(srv, spell) {
 		return 0
 	}
 	chance := doneChance * 100.0
+	mask := normalizeSpellSchoolMask(schoolMask)
+	// Victim/caster motions and aura snapshots: the caster shares the
+	// victim's map/instance (player victims pass an empty victimKey, so
+	// their session carries the map), which is how every call site
+	// resolves the caster creature.
+	var victimMotion, casterMotion *creatureMotion
+	casterKey := creatureAuraKey{GUID: casterGUID}
+	if isPlayerVictim {
+		if vicSess != nil && vicSess.player != nil {
+			casterKey.Map = vicSess.player.Map
+			casterKey.InstanceID = vicSess.player.InstanceID
+		}
+	} else {
+		casterKey.Map = victimKey.Map
+		casterKey.InstanceID = victimKey.InstanceID
+		victimMotion = srv.findCreatureMotion(victimKey.Map, victimKey.InstanceID, victimKey.GUID)
+	}
+	if casterGUID != 0 {
+		casterMotion = srv.findCreatureMotion(casterKey.Map, casterKey.InstanceID, casterGUID)
+	}
 	// Unit::ApplyResilience (Unit.cpp:12342-12350): a creature victim owned
 	// by a player takes the owner's resilience — combat ratings live on
 	// player sessions only, so the owner session carries the reduction.
 	// Charm does not change the C++ owner field (UNIT_FIELD_SUMMONEDBY):
 	// a charmed pet victim resolves to its pre-charm owner, and a
-	// creature charmer resolves to nil — wild creatures skip it.
+	// creature charmer resolves to nil — wild creatures skip it. A
+	// non-player vehicle victim takes no resilience at all — the early
+	// return fires before the owner lookup.
 	resilSess := vicSess
-	if !isPlayerVictim && srv != nil {
-		// Unit::ApplyResilience (Unit.cpp:12342-12343): a non-player
-		// vehicle victim takes no resilience at all — the early return
-		// fires before the owner lookup below.
-		if motion := srv.findCreatureMotion(victimKey.Map, victimKey.InstanceID, victimKey.GUID); motion != nil && srv.creatureVictimTakesResilience(motion) {
-			resilSess = srv.ownerPlayerSessionOfMotion(motion)
+	if !isPlayerVictim {
+		resilSess = nil
+		if victimMotion != nil && srv.creatureVictimTakesResilience(victimMotion) {
+			resilSess = srv.ownerPlayerSessionOfMotion(victimMotion)
 		}
 	}
 	applyChanceResilience := func(cr uint8) {
-		if !canResilience || resilSess == nil {
-			return
+		if canResilience {
+			chance -= resilSess.resilienceCritReductionPct(cr)
 		}
-		critBP := int32(math.Round(chance * 100))
-		resilSess.applyResilienceToMeleeCritChance(true, cr, &critBP)
-		chance = float64(critBP) / 100.0
 	}
 	takenFlat := func(auraType uint32) float64 {
 		if isPlayerVictim && vicSess != nil {
@@ -694,28 +804,65 @@ func (srv *Server) creatureSpellCritChanceTaken(doneChance float64, vicSess *ses
 		}
 		return float64(creatureAuraModifierSum(srv, victimKey, auraType))
 	}
+	victimAuras := func() []*activeAura {
+		if isPlayerVictim {
+			if vicSess != nil {
+				return vicSess.loadedAuras()
+			}
+			return nil
+		}
+		return srv.creatureAuraSnapshot(victimKey)
+	}
 	switch spell.DefenseType {
 	case spellDamageClassMagic:
 		if !spellIsPositive(spell) {
 			if isPlayerVictim && vicSess != nil {
-				chance += float64(vicSess.playerAuraModifierByMiscMask(spellAuraModAttackerSpellCritChance, int32(schoolMask)))
+				chance += float64(vicSess.playerAuraModifierByMiscMask(spellAuraModAttackerSpellCritChance, int32(mask)))
 			} else {
-				for _, amt := range creatureAuraModifiersByMiscMask(srv, victimKey, spellAuraModAttackerSpellCritChance, uint32(schoolMask)) {
+				for _, amt := range creatureAuraModifiersByMiscMask(srv, victimKey, spellAuraModAttackerSpellCritChance, uint32(mask)) {
 					chance += float64(amt)
 				}
 			}
 			applyChanceResilience(CombatRatingCritTakenSpell)
 			chance += takenFlat(spellAuraModAttackerSpellAndWeaponCritChance)
 		}
-		// Unit::SpellCritChanceTaken (Unit.cpp:7332-7336, 7390-7397): the
-		// scripted/custom arms sit outside the !IsPositive block, so the
-		// creature-victim level suppression and the gated 308 arm run for
-		// positive spells too. The scripted arms need a player caster's
-		// override-class-script auras and stay unbridged for creature
-		// casters; suppression is creature-victim-only, like C++.
+		// Scripted arms, suppression and the gated 308 sit outside the
+		// !IsPositive block (Unit.cpp:7241-7397) and need a caster.
 		if casterGUID != 0 {
+			var stateMask uint32
+			if isPlayerVictim && vicSess != nil {
+				stateMask = vicSess.unitAuraStateMask()
+			} else if !isPlayerVictim {
+				var health, maxHealth uint32
+				if victimMotion != nil {
+					health, maxHealth = victimMotion.Health, victimMotion.MaxHealth
+				}
+				stateMask = srv.creatureAuraStateMaskFor(victimKey, health, maxHealth)
+			}
+			vAuras := victimAuras()
+			scriptBonus, forceCrit, forceZero := scriptedTakenCritBonusCore(srv, spell, true,
+				srv.creatureAuraSnapshot(casterKey), vAuras, scriptedTakenCritVictim{
+					frozen:           stateMask&(1<<(auraStateFrozen-1)) != 0,
+					hasFlameShock:    flameShockByCaster(srv, vAuras, casterGUID),
+					aura197Total:     int32(takenFlat(spellAuraModAttackerSpellAndWeaponCritChance)),
+					healthless35:     stateMask&(1<<(auraStateHealthless35Pct-1)) != 0,
+					faerieFire:       stateMask&(1<<(auraStateFaerieFire-1)) != 0,
+					creatureTypeMask: srv.critVictimCreatureTypeMask(vicSess, victimKey, isPlayerVictim, victimMotion),
+					victimGUID:       victimGUIDForCrit(vicSess, victimKey, isPlayerVictim),
+				})
+			if forceCrit {
+				return 1.0
+			}
+			if forceZero {
+				chance = 0
+			} else {
+				chance += scriptBonus
+			}
 			if !isPlayerVictim {
-				chance -= float64(int32(victimLevel)-int32(casterLevel)) * 0.7
+				// Spell crit suppression (Unit.cpp:7332-7336) reads
+				// GetLevelForTarget(caster): a world-boss victim
+				// suppresses as casterLevel+3.
+				chance -= float64(int32(levelForTargetCreature(victimMotion, casterLevel, victimLevel))-int32(casterLevel)) * 0.7
 			}
 			if isPlayerVictim && vicSess != nil {
 				chance += vicSess.victimCritChanceForCasterGated(casterGUID, spell)
@@ -724,6 +871,38 @@ func (srv *Server) creatureSpellCritChanceTaken(doneChance float64, vicSess *ses
 			}
 		}
 	case spellDamageClassMelee, spellDamageClassRanged:
+		// Custom crit by class (Unit.cpp:7353-7376) — MELEE DmgClass only,
+		// off the caster creature's aura snapshot.
+		if spell.DefenseType == spellDamageClassMelee && casterGUID != 0 {
+			casterAuras := srv.creatureAuraSnapshot(casterKey)
+			switch spell.SpellFamilyName {
+			case spellFamilyDruid:
+				// Rend and Tear (Unit.cpp:7357-7364).
+				var stateMask uint32
+				if isPlayerVictim && vicSess != nil {
+					stateMask = vicSess.unitAuraStateMask()
+				} else if !isPlayerVictim {
+					var health, maxHealth uint32
+					if victimMotion != nil {
+						health, maxHealth = victimMotion.Health, victimMotion.MaxHealth
+					}
+					stateMask = srv.creatureAuraStateMaskFor(victimKey, health, maxHealth)
+				}
+				if spell.SpellFamilyFlags[0]&0x00800000 != 0 && spell.SpellIconID == 1680 &&
+					stateMask&(1<<(auraStateBleeding-1)) != 0 {
+					if amt, ok := dummyAuraAmountFromAuras(srv, casterAuras, spellFamilyDruid, 2859, 1); ok {
+						chance += float64(amt)
+					}
+				}
+			case spellFamilyWarrior:
+				// Victory Rush (Unit.cpp:7368-7375): glyph 58382 eff 0.
+				if spell.SpellFamilyFlags[1]&0x100 != 0 {
+					if amt, ok := auraEffectAmountFromAuras(casterAuras, 58382, 0); ok {
+						chance += float64(amt)
+					}
+				}
+			}
+		}
 		attackType := spellWeaponAttackType(spell)
 		flatAura := uint32(spellAuraModAttackerMeleeCritChance)
 		if attackType == protocol.RangedAttack {
@@ -741,16 +920,23 @@ func (srv *Server) creatureSpellCritChanceTaken(doneChance float64, vicSess *ses
 		}
 		applyChanceResilience(cr)
 		chance += takenFlat(spellAuraModAttackerSpellAndWeaponCritChance)
-		// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2861): the skill arm
-		// reads the victim's defense skill minus the attacker weapon
-		// skill. A creature attacker reads 5/level for its own weapon
-		// skill; a player victim reads the real defense skill
-		// (GetDefenseSkillValue, Unit.cpp:2638 — max when the caster is
-		// player-controlled, which is exactly the canResilience gate).
-		skillDiff := (int32(victimLevel) - int32(casterLevel)) * 5
+		// Skill arm (Unit.cpp:2861-2895): victim defense skill minus
+		// attacker weapon skill. A creature attacker's weapon skill is
+		// GetMaxSkillValueForLevel(victim) (Unit.cpp:2955) — a world-boss
+		// attacker reads victimLevel+3. A player victim reads the CURRENT
+		// defense skill (GetDefenseSkillValue, Unit.cpp:2638-2646: max
+		// only against a player attacker, and a pet attacker is still
+		// TYPEID_UNIT). A creature victim's defense is
+		// GetMaxSkillValueForLevel(attacker) — a world-boss victim reads
+		// casterLevel+3.
+		attackerSkill := int32(levelForTargetCreature(casterMotion, victimLevel, casterLevel)) * 5
+		var victimDefenseSkill int32
 		if isPlayerVictim && vicSess != nil {
-			skillDiff = int32(vicSess.defenseSkillValue(canResilience)) - int32(casterLevel)*5
+			victimDefenseSkill = int32(vicSess.defenseSkillValue(false))
+		} else {
+			victimDefenseSkill = int32(levelForTargetCreature(victimMotion, casterLevel, victimLevel)) * 5
 		}
+		skillDiff := victimDefenseSkill - attackerSkill
 		if isPlayerVictim {
 			chance += -float64(skillDiff) * 0.04
 		} else {
@@ -760,7 +946,8 @@ func (srv *Server) creatureSpellCritChanceTaken(doneChance float64, vicSess *ses
 			}
 		}
 	default:
-		return doneChance
+		// SPELL_DAMAGE_CLASS_NONE never crits (Unit.cpp:7388-7390).
+		return 0
 	}
 	if chance < 0 {
 		chance = 0
@@ -814,9 +1001,21 @@ func creatureCritPercentVersus(srv *Server, key creatureAuraKey, victimCreatureT
 // arm, mirrored by the net >= 0 guard). The pre-existing nil-session
 // convention carried the base only.
 func (srv *Server) creatureSpellCriticalDamageBonus(casterKey creatureAuraKey, schoolMask uint32, damage uint32, victimCreatureTypeMask uint32, spell wotlk.Spell, modOwner *session) uint32 {
+	return srv.creatureSpellCriticalDamageBonusEx(casterKey, schoolMask, damage, victimCreatureTypeMask, spell, modOwner, spellDamageClassMagic)
+}
+
+// creatureSpellCriticalDamageBonusEx is creatureSpellCriticalDamageBonus
+// with the spell's DmgClass: periodic ticks call SpellCriticalDamageBonus
+// for every DmgClass (SpellAuraEffects.cpp:5175), so a melee/ranged
+// periodic takes the 100% bonus (Unit.cpp:7417-7427) without the victim
+// 203/204 legs of the direct weapon arm.
+func (srv *Server) creatureSpellCriticalDamageBonusEx(casterKey creatureAuraKey, schoolMask uint32, damage uint32, victimCreatureTypeMask uint32, spell wotlk.Spell, modOwner *session, dmgClass uint32) uint32 {
 	critBonus := int64(damage) + int64(damage)/2
+	if dmgClass == spellDamageClassMelee || dmgClass == spellDamageClassRanged {
+		critBonus = int64(damage) * 2
+	}
 	if srv != nil {
-		critMod := (creatureCritDamageAuraMultiplier(srv, casterKey, schoolMask) - 1.0) * 100.0
+		critMod := (creatureCritDamageAuraMultiplier(srv, casterKey, normalizeSchoolMask(schoolMask)) - 1.0) * 100.0
 		critMod += float64(creatureCritPercentVersus(srv, casterKey, victimCreatureTypeMask))
 		if critBonus != 0 && critMod != 0 {
 			// AddPct(int32 base, float pct): base += int32(float32(base) * pct / 100).
@@ -858,13 +1057,13 @@ func (srv *Server) creatureSpellWeaponCritDamageBonus(casterKey creatureAuraKey,
 			auraType = spellAuraModAttackerRangedCritDmg
 		}
 		if isPlayerVictim && vicSess != nil {
-			for _, amount := range vicSess.auraTypeModifiersFiltered(auraType, func(int32) bool { return true }) {
-				critPctDamageMod += float64(amount)
-			}
+			// GetTotalAuraModifier (Unit.cpp:1053-1056): same-effect-gated
+			// per-effect fold, like the creature-victim sum beside it.
+			critPctDamageMod += float64(vicSess.totalAuraModifier(auraType))
 		} else {
 			critPctDamageMod += float64(creatureAuraModifierSum(srv, victimKey, auraType))
 		}
-		critPctDamageMod += (creatureCritDamageAuraMultiplier(srv, casterKey, schoolMask) - 1.0) * 100.0
+		critPctDamageMod += (creatureCritDamageAuraMultiplier(srv, casterKey, normalizeSchoolMask(schoolMask)) - 1.0) * 100.0
 		critPctDamageMod += float64(creatureCritPercentVersus(srv, casterKey, victimCreatureTypeMask))
 		if critPctDamageMod != 0 {
 			// AddPct(int32 base, float pct): base += int32(float32(base) * pct / 100).
@@ -1015,13 +1214,11 @@ func (s *session) directWeaponCritChanceTaken(ctx context.Context, target combat
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
 			chance += float64(vicSess.playerAuraModifier(flatAura))
 			chance += vicSess.victimCritChanceForCaster(s.playerGUID)
-			bp := int32(math.Round(chance * 100))
 			cr := CombatRatingCritTakenMelee
 			if attackType == protocol.RangedAttack {
 				cr = CombatRatingCritTakenRanged
 			}
-			vicSess.applyResilienceToMeleeCritChance(true, cr, &bp)
-			chance = float64(bp) / 100.0
+			chance -= vicSess.resilienceCritReductionPct(cr)
 			chance += float64(vicSess.playerAuraModifier(spellAuraModAttackerSpellAndWeaponCritChance))
 		}
 	} else {
@@ -1032,17 +1229,11 @@ func (s *session) directWeaponCritChanceTaken(ctx context.Context, target combat
 		// owned by a player takes the owner's crit-chance reduction — a
 		// player caster always applies it (Player.h:1628). The 197 total
 		// folds in after resilience (Unit.cpp:2885), like the player arm.
-		if vm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil && s.server.creatureVictimTakesResilience(vm) {
-			if ownerSess := s.server.ownerPlayerSessionOfMotion(vm); ownerSess != nil {
-				bp := int32(math.Round(chance * 100))
-				cr := CombatRatingCritTakenMelee
-				if attackType == protocol.RangedAttack {
-					cr = CombatRatingCritTakenRanged
-				}
-				ownerSess.applyResilienceToMeleeCritChance(true, cr, &bp)
-				chance = float64(bp) / 100.0
-			}
+		cr := CombatRatingCritTakenMelee
+		if attackType == protocol.RangedAttack {
+			cr = CombatRatingCritTakenRanged
 		}
+		chance -= s.server.resilienceCritReductionPctForCreatureVictim(key, cr)
 		chance += float64(creatureAuraModifierSum(s.server, key, spellAuraModAttackerSpellAndWeaponCritChance))
 	}
 	// Skill-diff arm (Unit.cpp:2889-2895): crit suppression from the
@@ -1050,9 +1241,14 @@ func (s *session) directWeaponCritChanceTaken(ctx context.Context, target combat
 	// resilience and spell-and-weapon arms. A player victim reads the
 	// real defense skill (GetDefenseSkillValue, Unit.cpp:2638 — max in
 	// PvP, and the attacker here is a player); a creature victim reads
-	// 5/level.
+	// GetMaxSkillValueForLevel(attacker) — 5/level, with a world-boss
+	// victim at casterLevel+3 (Creature::GetLevelForTarget).
 	if s.player != nil {
 		victimDefenseSkill := int32(target.Level) * 5
+		if !isPlayerVictim {
+			vm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)
+			victimDefenseSkill = int32(levelForTargetCreature(vm, uint32(s.player.Level), uint32(target.Level))) * 5
+		}
 		if isPlayerVictim {
 			if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
 				victimDefenseSkill = int32(vicSess.defenseSkillValue(true))
@@ -1086,12 +1282,14 @@ func (s *session) directWeaponCritChanceTaken(ctx context.Context, target combat
 // GUID. The C++ method runs on the victim (this), so the lambda matches auras
 // cast BY the attacker — not the attacker's own auras. This path has no
 // IsAffectedOnSpell gate (the magic leg's post-switch arm at
-// Unit.cpp:7390-7397 does, and stays unbridged).
+// Unit.cpp:7390-7397 does — victimCritChanceForCasterGated). The fold is
+// GetTotalAuraModifier (Unit.cpp:2862), so the Same Effect Stack Rule
+// gates grouped 308 effects — the raw sum double-counted them.
 func (s *session) victimCritChanceForCaster(attackerGUID uint64) float64 {
 	if s == nil || s.server == nil || s.server.Data == nil || attackerGUID == 0 {
 		return 0
 	}
-	var total float64
+	var cands []auraModifierCandidate
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 || aura.CasterGUID != attackerGUID {
 			continue
@@ -1104,8 +1302,12 @@ func (s *session) victimCritChanceForCaster(attackerGUID uint64) float64 {
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != spellAuraModCritChanceForCaster {
 				continue
 			}
-			total += float64(aura.Amounts[index])
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 		}
+	}
+	var total float64
+	for _, amt := range s.gatedAuraModifierAmounts(spellAuraModCritChanceForCaster, cands) {
+		total += float64(amt)
 	}
 	return total
 }
@@ -1126,7 +1328,7 @@ func creatureVictimCritChanceForCaster(srv *Server, key creatureAuraKey, attacke
 		copies = append(copies, aura)
 	}
 	srv.auraMu.Unlock()
-	var total float64
+	var cands []auraModifierCandidate
 	for _, aura := range copies {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 || aura.CasterGUID != attackerGUID {
 			continue
@@ -1139,8 +1341,12 @@ func creatureVictimCritChanceForCaster(srv *Server, key creatureAuraKey, attacke
 			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != spellAuraModCritChanceForCaster {
 				continue
 			}
-			total += float64(aura.Amounts[index])
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 		}
+	}
+	var total float64
+	for _, amt := range gatedCreatureAuraModifierAmounts(srv, spellAuraModCritChanceForCaster, cands) {
+		total += float64(amt)
 	}
 	return total
 }
@@ -1158,7 +1364,9 @@ func (s *session) victimCritChanceForCasterGated(casterGUID uint64, spell wotlk.
 	if s == nil || s.server == nil || s.server.Data == nil || casterGUID == 0 {
 		return 0
 	}
-	var total float64
+	// GetTotalAuraModifier with the caster/affected predicate
+	// (Unit.cpp:7393): same-effect gated like the ungated twin.
+	var cands []auraModifierCandidate
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 || aura.CasterGUID != casterGUID {
 			continue
@@ -1174,8 +1382,12 @@ func (s *session) victimCritChanceForCasterGated(casterGUID uint64, spell wotlk.
 			if !spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, spell) {
 				continue
 			}
-			total += float64(aura.Amounts[index])
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 		}
+	}
+	var total float64
+	for _, amt := range s.gatedAuraModifierAmounts(spellAuraModCritChanceForCaster, cands) {
+		total += float64(amt)
 	}
 	return total
 }
@@ -1197,7 +1409,7 @@ func creatureVictimCritChanceForCasterGated(srv *Server, key creatureAuraKey, ca
 		copies = append(copies, aura)
 	}
 	srv.auraMu.Unlock()
-	var total float64
+	var cands []auraModifierCandidate
 	for _, aura := range copies {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 || aura.CasterGUID != casterGUID {
 			continue
@@ -1213,8 +1425,12 @@ func creatureVictimCritChanceForCasterGated(srv *Server, key creatureAuraKey, ca
 			if !spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, spell) {
 				continue
 			}
-			total += float64(aura.Amounts[index])
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 		}
+	}
+	var total float64
+	for _, amt := range gatedCreatureAuraModifierAmounts(srv, spellAuraModCritChanceForCaster, cands) {
+		total += float64(amt)
 	}
 	return total
 }
@@ -1246,7 +1462,12 @@ func (s *session) dummyAuraAmountByIconEffIndex(family, iconID uint32, effIndex 
 			continue
 		}
 		amount := aura.Amounts[effIndex]
-		if amount == 0 {
+		// BasePoints substitution only on an unpopulated record
+		// (the tree-wide aura-amount convention): apply stamps
+		// BaseAmounts[effIndex] = eff.BasePoints, so a populated
+		// legitimately-zero amount (BasePoints -1, CalcValue 0)
+		// stays 0 instead of reading -1.
+		if amount == 0 && effIndex < len(aura.BaseAmounts) && aura.BaseAmounts[effIndex] == 0 && eff.BasePoints != -1 {
 			amount = eff.BasePoints
 		}
 		return amount, true
@@ -1254,127 +1475,194 @@ func (s *session) dummyAuraAmountByIconEffIndex(family, iconID uint32, effIndex 
 	return 0, false
 }
 
-// directSpellTakenCritBonus mirrors the MAGIC arm of Unit::SpellCritChanceTaken
-// (Unit.cpp:7228-7240, 7242-7397) for direct (non-periodic) spells cast by the
-// session: the victim's SPELL_AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE (179,
-// school-masked) and SPELL_AURA_MOD_ATTACKER_SPELL_AND_WEAPON_CRIT_CHANCE
-// (197, unfiltered) — non-positive spells only, like C++ (Unit.cpp:7228) — the
-// scripted taken arms (Shatter, Glyph of Shadowburn, Renewed Hope, Glyph of
-// Fire Blast, Improved Faerie Fire, Starfire/Insect Swarm, Exorcism, Lava
-// Burst — Unit.cpp:7242-7341, which sit outside the !IsPositive block and
-// fire for positive spells too), the creature-victim level suppression
-// (Unit.cpp:7332-7336), and the SPELL_AURA_MOD_CRIT_CHANCE_FOR_CASTER (308)
-// fold with the caster-GUID + IsAffectedOnSpell gate (Unit.cpp:7390-7397).
-// The MELEE/RANGED DmgClass arms live in directWeaponCritChanceTaken instead
-// (C++ takes the GetUnitCriticalChanceTaken leg there, never the magic arms).
-// C++ applies 179 before resilience and 197 after; both are flat additions
-// and Go's resilience leg already ran inside calculateSpellCritChance, so the
-// post-resilience fold here is arithmetically identical. A forced crit
-// (Exorcism, Lava Burst — C++ returns 100.0f) returns 1.0, which always wins
-// the roll in rollDirectSpellCrit.
-func (s *session) directSpellTakenCritBonus(ctx context.Context, target combatTarget, isPlayerVictim bool, schoolMask uint8, spell wotlk.Spell) float64 {
+// directSpellTakenCritChance mirrors the MAGIC arm of
+// Unit::SpellCritChanceTaken (Unit.cpp:7228-7408) for direct
+// (non-periodic) spells cast by the session, folding the taken arms onto
+// the done chance (percent points in, probability out): non-positive
+// spells only, the victim's SPELL_AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE
+// (179, school-masked) BEFORE the resilience reduction
+// (CR_CRIT_TAKEN_SPELL; a player victim's own rating, a creature
+// victim's owner rating with the vehicle exemption —
+// Unit::ApplyResilience, Unit.cpp:12342-12350; no self-target skip, C++
+// applies a player's own resilience against their own non-positive
+// spell), then SPELL_AURA_MOD_ATTACKER_SPELL_AND_WEAPON_CRIT_CHANCE (197,
+// unfiltered) AFTER it. The scripted taken arms (Shatter, Glyph of
+// Shadowburn, Renewed Hope, Glyph of Fire Blast, Improved Faerie Fire,
+// Starfire/Insect Swarm, Flash of Light/Sacred Shield, Exorcism, Lava
+// Burst, Shiv poisons — Unit.cpp:7242-7341) sit outside the !IsPositive
+// block and fire for positive spells too; a forced crit (Exorcism, Lava
+// Burst — C++ returns 100.0f) returns 1.0, and the Shiv arm zeroes the
+// running chance before the creature-victim level suppression
+// (Unit.cpp:7332-7336, GetLevelForTarget so a world-boss victim reads
+// casterLevel+3) and the SPELL_AURA_MOD_CRIT_CHANCE_FOR_CASTER (308) fold
+// (Unit.cpp:7390-7397). Ends max(chance, 0) with no upper clamp
+// (Unit.cpp:7407). The MELEE/RANGED DmgClass arms live in
+// directWeaponCritChanceTaken instead (C++ takes the
+// GetUnitCriticalChanceTaken leg there, never the magic arms).
+func (s *session) directSpellTakenCritChance(ctx context.Context, target combatTarget, isPlayerVictim bool, schoolMask uint8, spell wotlk.Spell, donePct float64) float64 {
 	if s == nil || s.server == nil {
-		return 0
-	}
-	positive := spellIsPositive(spell)
-	bonus := float64(0)
-	if isPlayerVictim {
-		vicSess := s.server.findSessionByGUID(target.GUID)
-		if vicSess == nil {
+		if donePct < 0 {
 			return 0
 		}
-		if !positive {
-			bonus += float64(vicSess.playerAuraModifierByMiscMask(spellAuraModAttackerSpellCritChance, int32(schoolMask)))
-			bonus += float64(vicSess.playerAuraModifier(spellAuraModAttackerSpellAndWeaponCritChance))
+		return donePct / 100.0
+	}
+	chance := donePct
+	mask := normalizeSpellSchoolMask(schoolMask)
+	positive := spellIsPositive(spell)
+	var vicSess *session
+	var victimAuras []*activeAura
+	var victim197 int32
+	var stateMask uint32
+	if isPlayerVictim {
+		vicSess = s.server.findSessionByGUID(target.GUID)
+		if vicSess != nil {
+			victimAuras = vicSess.loadedAuras()
+			victim197 = int32(vicSess.playerAuraModifier(spellAuraModAttackerSpellAndWeaponCritChance))
+			stateMask = vicSess.unitAuraStateMask()
+			if !positive {
+				chance += float64(vicSess.playerAuraModifierByMiscMask(spellAuraModAttackerSpellCritChance, int32(mask)))
+				chance -= vicSess.resilienceCritReductionPct(CombatRatingCritTakenSpell)
+				chance += float64(victim197)
+			}
 		}
-		stateMask := vicSess.unitAuraStateMask()
-		scriptBonus, forceCrit := s.scriptedTakenCritBonusCore(ctx, target.GUID, spell, true, scriptedTakenCritVictim{
-			frozen:        stateMask&(1<<(auraStateFrozen-1)) != 0,
-			hasFlameShock: s.victimHasFlameShockByCaster(ctx, target.GUID, s.playerGUID),
-			aura197Total:  int32(vicSess.playerAuraModifier(spellAuraModAttackerSpellAndWeaponCritChance)),
-			healthless35:  stateMask&(1<<(auraStateHealthless35Pct-1)) != 0,
-			faerieFire:    stateMask&(1<<(auraStateFaerieFire-1)) != 0,
-		})
-		if forceCrit {
-			return 1.0
-		}
-		bonus += scriptBonus
-		bonus += vicSess.victimCritChanceForCasterGated(s.playerGUID, spell)
 	} else {
 		key := creatureAuraKeyForTarget(target)
-		victim197 := creatureAuraModifierSum(s.server, key, spellAuraModAttackerSpellAndWeaponCritChance)
+		victimAuras = s.server.creatureAuraSnapshot(key)
+		victim197 = creatureAuraModifierSum(s.server, key, spellAuraModAttackerSpellAndWeaponCritChance)
+		stateMask = s.creatureAuraStateMask(key, target)
 		if !positive {
-			for _, amt := range creatureAuraModifiersByMiscMask(s.server, key, spellAuraModAttackerSpellCritChance, uint32(schoolMask)) {
-				bonus += float64(amt)
+			for _, amt := range creatureAuraModifiersByMiscMask(s.server, key, spellAuraModAttackerSpellCritChance, uint32(mask)) {
+				chance += float64(amt)
 			}
-			bonus += float64(victim197)
+			chance -= s.server.resilienceCritReductionPctForCreatureVictim(key, CombatRatingCritTakenSpell)
+			chance += float64(victim197)
 		}
-		stateMask := s.creatureAuraStateMask(key, target)
-		scriptBonus, forceCrit := s.scriptedTakenCritBonusCore(ctx, target.GUID, spell, true, scriptedTakenCritVictim{
-			frozen:        stateMask&(1<<(auraStateFrozen-1)) != 0,
-			hasFlameShock: s.victimHasFlameShockByCaster(ctx, target.GUID, s.playerGUID),
-			aura197Total:  int32(victim197),
-			healthless35:  stateMask&(1<<(auraStateHealthless35Pct-1)) != 0,
-			faerieFire:    stateMask&(1<<(auraStateFaerieFire-1)) != 0,
-		})
-		if forceCrit {
-			return 1.0
-		}
-		bonus += scriptBonus
-		// Unit::SpellCritChanceTaken (Unit.cpp:7332-7336): a creature victim
-		// suppresses crit by 0.7% per level above the caster; a negative
-		// levelDiff boosts it, like C++.
-		if s.player != nil {
-			bonus -= float64(int32(target.Level)-int32(s.player.Level)) * 0.7
-		}
-		bonus += creatureVictimCritChanceForCasterGated(s.server, key, s.playerGUID, spell)
 	}
-	return bonus / 100.0
+	typeMask, _ := s.targetCreatureTypeMask(ctx, target.GUID)
+	scriptBonus, forceCrit, forceZero := scriptedTakenCritBonusCore(s.server, spell, true,
+		s.loadedAuras(), victimAuras, scriptedTakenCritVictim{
+			frozen:           stateMask&(1<<(auraStateFrozen-1)) != 0,
+			hasFlameShock:    flameShockByCaster(s.server, victimAuras, s.playerGUID),
+			aura197Total:     victim197,
+			healthless35:     stateMask&(1<<(auraStateHealthless35Pct-1)) != 0,
+			faerieFire:       stateMask&(1<<(auraStateFaerieFire-1)) != 0,
+			creatureTypeMask: typeMask,
+			victimGUID:       target.GUID,
+			hasCurrentShiv:   s.hasCurrentSpell(5938),
+		})
+	if forceCrit {
+		return 1.0
+	}
+	if forceZero {
+		chance = 0
+	} else {
+		chance += scriptBonus
+	}
+	if !isPlayerVictim {
+		// Spell crit suppression (Unit.cpp:7332-7336): a creature victim
+		// suppresses crit by 0.7% per level above the caster, reading
+		// GetLevelForTarget(caster) — a world-boss victim suppresses as
+		// casterLevel+3; a negative levelDiff boosts it, like C++.
+		if s.player != nil {
+			vm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)
+			victimLevel := levelForTargetCreature(vm, uint32(s.player.Level), uint32(target.Level))
+			chance -= float64(int32(victimLevel)-int32(s.player.Level)) * 0.7
+		}
+		chance += creatureVictimCritChanceForCasterGated(s.server, creatureAuraKeyForTarget(target), s.playerGUID, spell)
+	} else if vicSess != nil {
+		chance += vicSess.victimCritChanceForCasterGated(s.playerGUID, spell)
+	}
+	if chance < 0 {
+		chance = 0
+	}
+	return chance / 100.0
+}
+
+// hasCurrentSpell mirrors Unit::FindCurrentSpellBySpellId
+// (Unit.cpp:3227-3233) over the Go current-spell slots: the generic cast
+// (activeCast, !Cancelled) then the channel (activeChannel, !Stopped) —
+// the takingContextForActiveSpell slot convention.
+// CURRENT_MELEE_SPELL / CURRENT_AUTOREPEAT_SPELL have no Go state.
+func (s *session) hasCurrentSpell(spellID uint32) bool {
+	if s == nil {
+		return false
+	}
+	s.castMu.Lock()
+	defer s.castMu.Unlock()
+	if cast := s.activeCast; cast != nil && !cast.Cancelled && cast.SpellID == spellID {
+		return true
+	}
+	if channel := s.activeChannel; channel != nil && !channel.Stopped && channel.SpellID == spellID {
+		return true
+	}
+	return false
 }
 
 // creatureSpellCritChanceDone mirrors the creature arms of
-// Unit::SpellCritChanceDone (Unit.cpp:7167-7212). Wild mobs can't crit with
-// spells (Unit.cpp:7169-7172 — the TYPEID_UNIT && !GetSpellModOwner() &&
-// !IsNPCBotOrPet() early return); callers pass canCrit only for
-// player-influenced casters (pets, charmed motions — the Go OwnerGUID != 0
-// convention). Direct (non-periodic) spells without
+// Unit::SpellCritChanceDone (Unit.cpp:7167-7212), including the
+// modOwner SPELLMOD_CRITICAL_CHANCE tail and the max(chance, 0) clamp
+// inside (Unit.cpp:7209-7213) — callers must NOT re-apply either. Wild
+// mobs can't crit with spells (Unit.cpp:7169-7172 — the TYPEID_UNIT &&
+// !GetSpellModOwner() && !IsNPCBotOrPet() early return); callers gate
+// on a resolved modOwner for player-influenced casters (pets, charmed
+// motions). Direct (non-periodic) spells without
 // SPELL_ATTR0_CU_CAN_CRIT never crit. SPELL_DAMAGE_CLASS_MAGIC with the
-// physical school never crits; the done leg is m_baseSpellCritChance
+// physical school has base 0 (Unit.cpp:7185-7186 — no 57/290/71 legs)
+// but still takes the spellmod tail; otherwise the done leg is
+// m_baseSpellCritChance
 // (Unit.cpp:371 base 5, with SPELL_AURA_MOD_SPELL_CRIT_CHANCE (57) and
 // SPELL_AURA_MOD_CRIT_PCT (290) folded into it at aura apply,
 // SpellAuraEffects.cpp:3852/3879 — summed live here) plus
 // SPELL_AURA_MOD_SPELL_CRIT_CHANCE_SCHOOL (71) by school misc mask.
 // MELEE/RANGED-DmgClass spells ride the
-// GetUnitCriticalChanceDone creature arm (Unit.cpp:2836-2844): 5% unless
-// CREATURE_FLAG_EXTRA_NO_CRIT, plus 52/290, plus the 71 school-masked sum.
+// GetUnitCriticalChanceDone creature arm (Unit.cpp:2836-2844): 5% plus
+// 52/290, all three zeroed by CREATURE_FLAG_EXTRA_NO_CRIT (the flag gates
+// the whole GetUnitCriticalChanceDone body), plus the 71 school-masked
+// sum, which SpellCritChanceDone adds outside that gate
+// (Unit.cpp:7199-7200) and so survives NO_CRIT.
 // SPELL_DAMAGE_CLASS_NONE never crits. Returns a fraction, never negative.
-func (s *Server) creatureSpellCritChanceDone(key creatureAuraKey, noCritExtra bool, schoolMask uint8, spell wotlk.Spell, spellKnown bool) float64 {
-	if s == nil || !spellKnown || spell.Attributes&spellAttr0CuCanCrit == 0 {
+func (s *Server) creatureSpellCritChanceDone(key creatureAuraKey, noCritExtra bool, schoolMask uint8, spell wotlk.Spell, spellKnown bool, modOwner *session) float64 {
+	if s == nil || !spellKnown || !spellCanCritWithCustomAttr(s, spell) {
 		return 0
 	}
 	chance := float64(0)
+	mask := normalizeSpellSchoolMask(schoolMask)
 	switch spell.DefenseType {
 	case spellDamageClassMagic:
-		if schoolMask&spellSchoolMaskNormal != 0 {
-			return 0
-		}
-		chance = 5
-		chance += float64(s.creatureAuraTypeSum(key, spellAuraModSpellCritChance))
-		chance += float64(s.creatureAuraTypeSum(key, spellAuraModCritPct))
-		for _, amt := range creatureAuraModifiersByMiscMask(s, key, spellAuraModSpellCritChanceSchool, uint32(schoolMask)) {
-			chance += float64(amt)
+		if mask&spellSchoolMaskNormal == 0 {
+			chance = 5
+			// 57/290 fold into m_baseSpellCritChance raw at apply
+			// (SpellAuraEffects.cpp:3852,3879) — no same-effect gate.
+			for _, amt := range s.creatureAuraAmountsByType(key, spellAuraModSpellCritChance) {
+				chance += float64(amt)
+			}
+			for _, amt := range s.creatureAuraAmountsByType(key, spellAuraModCritPct) {
+				chance += float64(amt)
+			}
+			// The 71 school term sits inside the non-NORMAL creature
+			// branch (Unit.cpp:7191-7195); a NORMAL-school magic
+			// spell's base stays 0 ahead of the spellmod tail.
+			for _, amt := range creatureAuraModifiersByMiscMask(s, key, spellAuraModSpellCritChanceSchool, uint32(mask)) {
+				chance += float64(amt)
+			}
 		}
 	case spellDamageClassMelee, spellDamageClassRanged:
 		if !noCritExtra {
 			chance = 5
+			chance += float64(s.creatureAuraTypeSum(key, spellAuraModWeaponCritPercent))
+			chance += float64(s.creatureAuraTypeSum(key, spellAuraModCritPct))
 		}
-		chance += float64(s.creatureAuraTypeSum(key, spellAuraModWeaponCritPercent))
-		chance += float64(s.creatureAuraTypeSum(key, spellAuraModCritPct))
-		for _, amt := range creatureAuraModifiersByMiscMask(s, key, spellAuraModSpellCritChanceSchool, uint32(schoolMask)) {
+		for _, amt := range creatureAuraModifiersByMiscMask(s, key, spellAuraModSpellCritChanceSchool, uint32(mask)) {
 			chance += float64(amt)
 		}
 	default:
 		return 0
+	}
+	// SPELLMOD_CRITICAL_CHANCE tail (Unit.cpp:7209-7211) before the
+	// max(chance, 0) clamp (:7213) — clamping the base first would
+	// discard negative legs a positive mod offsets.
+	if modOwner != nil && modOwner.player != nil {
+		chance = modOwner.applySpellModFloat(spell, spellModCriticalChance, chance)
 	}
 	if chance < 0 {
 		chance = 0
@@ -1385,22 +1673,21 @@ func (s *Server) creatureSpellCritChanceDone(key creatureAuraKey, noCritExtra bo
 // tickCritChance mirrors the chance arm of AuraEffect::GetCritChanceFor
 // (SpellAuraEffects.cpp:843-846) as used by the periodic tick handlers
 // (HandlePeriodicDamageAurasTick, HandlePeriodicHealAurasTick): the done
-// side is the aura's stored apply-time crit chance (Aura::CalcPeriodicCritChance,
-// SpellAuras.cpp:494-502, stored by Aura::SaveCasterInfo at apply), plus the
-// victim's SPELL_AURA_MOD_ATTACKER_SPELL_CRIT_CHANCE taken modifier,
-// minus resilience crit-chance reduction (folded into
-// calculateSpellCritChance at apply time). The done side is NOT
-// re-evaluated live: a 286 (SPELL_AURA_ABILITY_PERIODIC_CRIT) aura gained
-// or lost mid-duration must not flip eligibility, and a gear/buff change
-// must not move the chance — C++ freezes both at apply.
-// takenCritBonusPct carries the victim-side modifier in percent points (0 for
-// positive spells, where C++ skips the taken arm). The scripted taken arms
-// (Shatter, Glyph of Shadowburn, Renewed Hope, Glyph of Fire Blast,
-// Improved Faerie Fire, Starfire/Insect Swarm, Exorcism, Lava Burst) ride in
-// takenCritBonusPct via tickScriptedTakenCritBonus at the tick call sites;
-// the remaining arms (Shiv poisons, Flash of Light/Sacred Shield, Rend and
-// Tear, Victory Rush) and SPELL_AURA_MOD_CRIT_CHANCE_FOR_CASTER (308) have
-// no Go model and stay unbridged.
+// side is the aura's stored apply-time crit chance
+// (Aura::CalcPeriodicCritChance, SpellAuras.cpp:494-502, stored by
+// Aura::SaveCasterInfo at apply — done only, no resilience, no [0,100]
+// clamp), plus the victim-side taken fold the tick call sites assemble in
+// takenCritBonusPct: for MAGIC non-positive spells 179, minus the
+// resilience reduction (resilienceCritReductionPct /
+// resilienceCritReductionPctForCreatureVictim — C++ runs
+// SpellCritChanceTaken per tick, so resilience is a tick-time leg, never
+// baked into the stored chance), plus 197; then the scripted arms via
+// tickScriptedTakenCritBonus, creature-victim suppression, and the gated
+// 308. The done side is NOT re-evaluated live: a 286
+// (SPELL_AURA_ABILITY_PERIODIC_CRIT) aura gained or lost mid-duration
+// must not flip eligibility, and a gear/buff change must not move the
+// chance — C++ freezes both at apply. Ends max(chance, 0), no upper
+// clamp (Unit.cpp:7407).
 func (s *session) tickCritChance(storedCritPct float32, takenCritBonusPct float64) float64 {
 	chance := float64(storedCritPct) / 100.0
 	chance += takenCritBonusPct / 100.0
@@ -1421,7 +1708,7 @@ func (s *session) periodicCritChanceForAura(spell wotlk.Spell, targetGUID uint64
 	if s == nil || !s.canPeriodicTickCrit(spell) {
 		return 0
 	}
-	return float32(s.calculateSpellCritChance(targetGUID, schoolMask, spell, true) * 100)
+	return float32(s.calculateSpellCritChance(schoolMask, spell, true) * 100)
 }
 
 // nullCasterTickCritChance mirrors the Unit::SpellCritChanceTaken
@@ -1434,14 +1721,68 @@ func (s *session) periodicCritChanceForAura(spell wotlk.Spell, targetGUID uint64
 // and MOD_CRIT_CHANCE_FOR_CASTER (Unit.cpp:7241, 7390) — is skipped, so a
 // periodic tick still rolls (and can crit) when its caster is gone.
 func nullCasterTickCritChance(storedCritPct float32, spell wotlk.Spell, spellKnown bool, victimMod179, victimMod197 float64) float64 {
+	// SPELL_DAMAGE_CLASS_NONE never crits (Unit.cpp:7388-7390), stored
+	// chance included.
+	if spellKnown && spell.DefenseType != spellDamageClassMagic &&
+		spell.DefenseType != spellDamageClassMelee && spell.DefenseType != spellDamageClassRanged {
+		return 0
+	}
 	chance := float64(storedCritPct) / 100.0
-	if spellKnown && !spellIsPositive(spell) {
+	// The 179/197 fold is the MAGIC arm only (Unit.cpp:7228-7239);
+	// MELEE/RANGED taken is caster-gated whole (Unit.cpp:7385-7386), so a
+	// null-caster melee/ranged tick rolls the stored chance bare.
+	if spellKnown && spell.DefenseType == spellDamageClassMagic && !spellIsPositive(spell) {
 		chance += (victimMod179 + victimMod197) / 100.0
 	}
 	if chance < 0 {
 		chance = 0
 	}
 	return chance
+}
+
+// periodicTickCritChance mirrors AuraEffect::GetCritChanceFor
+// (SpellAuraEffects.cpp:843-846) for a player caster: the aura's stored
+// apply-time done chance (percent) folded through the full
+// Unit::SpellCritChanceTaken (Unit.cpp:7216-7408, isPeriodic lifting the
+// CU_CAN_CRIT gate) by DmgClass — MAGIC takes the 179 / resilience / 197
+// / scripted / suppression / gated-308 arms (directSpellTakenCritChance),
+// MELEE/RANGED the weapon taken fold (187/188, ungated 308, melee/ranged
+// resilience rating, 197, skill — directWeaponCritChanceTaken), and
+// SPELL_DAMAGE_CLASS_NONE never crits. schoolMask is the aura's school
+// mask (the C++ GetSchoolMask input); the 179 leg normalizes it. An
+// unknown spell row (data gap; C++ always has the row) keeps the stored
+// chance plus the caller's unknownTakenBonus assembly.
+func (s *session) periodicTickCritChance(ctx context.Context, target combatTarget, isPlayerVictim bool, storedCritPct float32, spell wotlk.Spell, spellKnown bool, schoolMask uint8, unknownTakenBonus float64) float64 {
+	if !spellKnown {
+		return s.tickCritChance(storedCritPct, unknownTakenBonus)
+	}
+	switch spell.DefenseType {
+	case spellDamageClassMagic:
+		return s.directSpellTakenCritChance(ctx, target, isPlayerVictim, schoolMask, spell, float64(storedCritPct))
+	case spellDamageClassMelee, spellDamageClassRanged:
+		return s.directWeaponCritChanceTaken(ctx, target, isPlayerVictim, spell, spellWeaponAttackType(spell), float64(storedCritPct)/100.0)
+	default:
+		return 0
+	}
+}
+
+// periodicTickCritChanceCreatureCaster is the creature-caster twin of
+// periodicTickCritChance: the stored chance folded through
+// creatureSpellCritChanceTakenEx with isPeriodic set, so the scripted
+// arms, gated/ungated 308, resilience (canResilience =
+// Unit::CanApplyResilience on the caster motion) and level suppression
+// run off the live creature caster instead of the null-caster arm.
+// casterLevel/victimLevel feed the suppression and weapon-skill legs
+// (levelForTargetCreature resolves world-boss victims inside).
+func (srv *Server) periodicTickCritChanceCreatureCaster(storedCritPct float32, vicSess *session, victimKey creatureAuraKey, isPlayerVictim bool, casterGUID uint64, casterLevel, victimLevel uint32, schoolMask uint8, spell wotlk.Spell, spellKnown, canResilience bool, unknownTakenBonus float64) float64 {
+	if !spellKnown {
+		chance := float64(storedCritPct)/100.0 + unknownTakenBonus/100.0
+		if chance < 0 {
+			chance = 0
+		}
+		return chance
+	}
+	return srv.creatureSpellCritChanceTakenEx(float64(storedCritPct)/100.0, vicSess, victimKey, isPlayerVictim, casterGUID, casterLevel, victimLevel, schoolMask, spell, canResilience, true)
 }
 
 // canPeriodicTickCrit mirrors Aura::CanPeriodicTickCrit (SpellAuras.cpp:475-491):
@@ -1484,52 +1825,245 @@ func (s *session) canPeriodicTickCrit(spell wotlk.Spell) bool {
 }
 
 // scriptedTakenCritVictim carries the victim-side inputs for the scripted
-// taken-crit arms shared by the direct-spell and periodic-tick paths.
+// taken-crit arms shared by the direct-spell, creature-cast and
+// periodic-tick paths.
 type scriptedTakenCritVictim struct {
 	frozen, hasFlameShock, healthless35, faerieFire bool
 	aura197Total                                    int32
+	creatureTypeMask                                uint32
+	victimGUID                                      uint64
+	hasCurrentShiv                                  bool
 }
 
 // tickScriptedTakenCritBonus is the periodic-tick entry point of the shared
 // scripted taken-crit core (scriptedTakenCritBonusCore); the direct-spell
-// path calls the core from directSpellTakenCritBonus with victim state
-// derived from the hit target.
+// path calls the core from directSpellTakenCritChance and the creature
+// path from creatureSpellCritChanceTaken, both with victim state derived
+// from the hit target.
 func (s *session) tickScriptedTakenCritBonus(ctx context.Context, targetGUID uint64, spell wotlk.Spell, tickKnown bool, victimFrozen, victimHasFlameShock bool, victimAura197Total int32, victimHealthless35, victimFaerieFire bool) (float64, bool) {
-	return s.scriptedTakenCritBonusCore(ctx, targetGUID, spell, tickKnown, scriptedTakenCritVictim{
-		frozen:        victimFrozen,
-		hasFlameShock: victimHasFlameShock,
-		aura197Total:  victimAura197Total,
-		healthless35:  victimHealthless35,
-		faerieFire:    victimFaerieFire,
-	})
+	if s == nil || s.server == nil {
+		return 0, false
+	}
+	typeMask, _ := s.targetCreatureTypeMask(ctx, targetGUID)
+	bonus, forceCrit, forceZero := scriptedTakenCritBonusCore(s.server, spell, tickKnown,
+		s.loadedAuras(), s.victimAurasForLookup(ctx, targetGUID), scriptedTakenCritVictim{
+			frozen:           victimFrozen,
+			hasFlameShock:    victimHasFlameShock,
+			aura197Total:     victimAura197Total,
+			healthless35:     victimHealthless35,
+			faerieFire:       victimFaerieFire,
+			creatureTypeMask: typeMask,
+			victimGUID:       targetGUID,
+			hasCurrentShiv:   s.hasCurrentSpell(5938),
+		})
+	if forceZero {
+		// Shiv (Unit.cpp:7308-7310) zeroes the running chance; the tick
+		// fold only carries a bonus, so swamp it — the tick sites add
+		// suppression/308 into the same bonus before tickCritChance
+		// clamps at zero. Practically unreachable on a tick (Shiv is
+		// instant; its poison ticks evaluate after it finished), exact
+		// on the direct path where the caller zeroes the running chance.
+		return -10000, false
+	}
+	return bonus, forceCrit
+}
+
+// flameShockByCaster mirrors the Lava Burst victim query
+// (Unit.cpp:7315-7321): GetAuraEffect(SPELL_AURA_PERIODIC_DAMAGE,
+// SPELLFAMILY_SHAMAN, 0x10000000, 0, 0, casterGUID) over a victim aura
+// snapshot — the session twin is victimHasFlameShockByCaster.
+func flameShockByCaster(srv *Server, victimAuras []*activeAura, casterGUID uint64) bool {
+	if srv == nil || srv.Data == nil {
+		return false
+	}
+	for _, aura := range victimAuras {
+		if aura == nil || aura.Stopped || aura.CasterGUID != casterGUID {
+			continue
+		}
+		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		if auraSpell.SpellFamilyName != spellFamilyShaman || auraSpell.SpellFamilyFlags[0]&0x10000000 == 0 {
+			continue
+		}
+		for index, eff := range auraSpell.Effects {
+			if index >= len(aura.Amounts) || index >= 8 || aura.EffectMask&(1<<uint(index)) == 0 {
+				continue
+			}
+			if spellEffectIsAuraEffect(eff) && eff.Aura == spellAuraPeriodicDamage {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dummyAuraAmountFromAuras mirrors Unit::GetDummyAuraEffect(family, icon,
+// effIndex) (Unit.cpp:4540-4543 -> 4510-4522) over an aura snapshot: the
+// first live DUMMY aura whose spell matches family+icon (with no family
+// flags set) at exactly the given effect index. The session twin is
+// dummyAuraAmountByIconEffIndex.
+func dummyAuraAmountFromAuras(srv *Server, auras []*activeAura, family, iconID uint32, effIndex int) (int32, bool) {
+	if srv == nil || srv.Data == nil || effIndex < 0 {
+		return 0, false
+	}
+	for _, aura := range auras {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
+		if err != nil || !found || auraSpell.SpellFamilyName != family || auraSpell.SpellIconID != iconID {
+			continue
+		}
+		if auraSpell.SpellFamilyFlags[0] != 0 || auraSpell.SpellFamilyFlags[1] != 0 || auraSpell.SpellFamilyFlags[2] != 0 {
+			continue
+		}
+		if effIndex >= len(aura.Amounts) || effIndex >= len(auraSpell.Effects) || aura.EffectMask&(1<<uint(effIndex)) == 0 {
+			continue
+		}
+		eff := auraSpell.Effects[effIndex]
+		if !spellEffectIsAuraEffect(eff) || eff.Aura != spellAuraDummy {
+			continue
+		}
+		amount := aura.Amounts[effIndex]
+		// BasePoints substitution only on an unpopulated record
+		// (the tree-wide aura-amount convention): apply stamps
+		// BaseAmounts[effIndex] = eff.BasePoints, so a populated
+		// legitimately-zero amount (BasePoints -1, CalcValue 0)
+		// stays 0 instead of reading -1.
+		if amount == 0 && effIndex < len(aura.BaseAmounts) && aura.BaseAmounts[effIndex] == 0 && eff.BasePoints != -1 {
+			amount = eff.BasePoints
+		}
+		return amount, true
+	}
+	return 0, false
+}
+
+// auraEffectAmountFromAuras mirrors Unit::GetAuraEffect(spellId, effIndex)
+// (Unit.h:1290, no caster filter) over an aura snapshot.
+func auraEffectAmountFromAuras(auras []*activeAura, spellID uint32, effIndex int) (int32, bool) {
+	for _, aura := range auras {
+		if aura == nil || aura.Stopped || aura.SpellID != spellID {
+			continue
+		}
+		if effIndex < 0 || effIndex >= len(aura.Amounts) || aura.EffectMask&(1<<uint(effIndex)) == 0 {
+			continue
+		}
+		return aura.Amounts[effIndex], true
+	}
+	return 0, false
+}
+
+// victimHasAuraSpell mirrors Unit::HasAura(spellId) over a victim aura
+// snapshot.
+func victimHasAuraSpell(victimAuras []*activeAura, spellID uint32) bool {
+	for _, aura := range victimAuras {
+		if aura != nil && !aura.Stopped && aura.SpellID == spellID {
+			return true
+		}
+	}
+	return false
+}
+
+// victimHasAuraMechanic mirrors Unit::HasAuraWithMechanic (Unit.cpp:4728)
+// over a victim aura snapshot: spell-level mechanic or any live effect
+// mechanic in the mask. The session twin is targetHasAuraWithMechanic.
+func victimHasAuraMechanic(srv *Server, victimAuras []*activeAura, mechanicMask uint32) bool {
+	if srv == nil || srv.Data == nil {
+		return false
+	}
+	for _, aura := range victimAuras {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		if auraSpell.Mechanic != 0 && mechanicMask&(1<<auraSpell.Mechanic) != 0 {
+			return true
+		}
+		for index, eff := range auraSpell.Effects {
+			if aura.EffectMask&(1<<uint(index)) == 0 || eff.Effect == 0 || eff.Mechanic == 0 {
+				continue
+			}
+			if mechanicMask&(1<<eff.Mechanic) != 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// victimHasFamilyAuraEffect mirrors Unit::GetAuraEffect(auraType, family,
+// familyFlags0, 0, 0) (Unit.cpp:4524-4541) over a victim aura snapshot.
+// The session twin is targetHasFamilyAuraEffect.
+func victimHasFamilyAuraEffect(srv *Server, victimAuras []*activeAura, auraType, family, familyFlags0 uint32) bool {
+	if srv == nil || srv.Data == nil {
+		return false
+	}
+	for _, aura := range victimAuras {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		if auraSpell.SpellFamilyName != family || auraSpell.SpellFamilyFlags[0]&familyFlags0 == 0 {
+			continue
+		}
+		for index, eff := range auraSpell.Effects {
+			if index >= len(aura.Amounts) || index >= 8 || aura.EffectMask&(1<<uint(index)) == 0 {
+				continue
+			}
+			if spellEffectIsAuraEffect(eff) && eff.Aura == auraType {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // scriptedTakenCritBonusCore mirrors the scripted taken-side arms of
 // Unit::SpellCritChanceTaken (Unit.cpp:7242-7341): Shatter, Glyph of
 // Shadowburn, Renewed Hope, Glyph of Fire Blast, Improved Faerie Fire,
-// Starfire/Insect Swarm, Flash of Light/Sacred Shield, Exorcism, Lava Burst.
-// Unlike the 179/197 taken terms, these sit outside the !IsPositive block
-// (Unit.cpp:7242) and fire for positive spells too — which is exactly how
-// the Flash of Light arm reaches its positive-only spell. Returns the bonus
-// in percent points and whether the hit is a forced crit (Exorcism, Lava
-// Burst — C++ returns 100.0f).
-// The remaining arms stay unbridged as verified no-bridges. Shiv poisons
-// (Unit.cpp:7308-7310): the arm sits inside the MAGIC-DmgClass case and
-// requires the caster's current generic spell to be Shiv (5938) at
-// evaluation time — but Shiv is DefenseType MELEE (wowdb spell 5938 lists
-// "Damage Type: Melee"), so its own direct cast takes the
-// GetUnitCriticalChanceTaken leg and never the MAGIC scripted section, and
-// periodic poison ticks evaluate after the instant Shiv cast finished.
-func (s *session) scriptedTakenCritBonusCore(ctx context.Context, targetGUID uint64, spell wotlk.Spell, spellKnown bool, vs scriptedTakenCritVictim) (float64, bool) {
+// Starfire/Insect Swarm, Shiv poisons, Flash of Light/Sacred Shield,
+// Exorcism, Lava Burst. Unlike the 179/197 taken terms, these sit outside
+// the !IsPositive block (Unit.cpp:7242) and fire for positive spells too
+// — which is exactly how the Flash of Light arm reaches its positive-only
+// spell. The caster-side aura source is a snapshot, so player casters
+// (loadedAuras) and creature casters (creatureAuraSnapshot) share the
+// core; C++ reads the caster's override-class-script auras either way.
+// Returns the bonus in percent points, whether the hit is a forced crit
+// (Exorcism, Lava Burst — C++ returns 100.0f), and whether the running
+// chance zeroes (Shiv-applied poisons, Unit.cpp:7308-7310 — the caller
+// zeroes its running total, then suppression/308 still fold on top).
+func scriptedTakenCritBonusCore(srv *Server, spell wotlk.Spell, spellKnown bool, casterAuras, victimAuras []*activeAura, vs scriptedTakenCritVictim) (float64, bool, bool) {
 	bonus := 0.0
-	if s == nil || s.server == nil || s.server.Data == nil || !spellKnown {
-		return bonus, false
+	if srv == nil || srv.Data == nil || !spellKnown {
+		return bonus, false, false
 	}
-	for _, aura := range s.loadedAuras() {
+	// HasAuraState(flag, spellInfo, caster) (Unit.cpp:5946-5954): a
+	// caster SPELL_AURA_ABILITY_IGNORE_AURASTATE (262) effect affecting
+	// the spell makes the state query succeed unconditionally — the
+	// Shatter frozen (Unit.cpp:7261) and Glyph of Shadowburn
+	// healthless-35 (Unit.cpp:7267) arms are the two spell+caster
+	// queries in this core (faerie-fire/bleeding are no-arg queries
+	// and take no bypass).
+	if auraStateBypassApplies(casterAuras, func(spellID uint32) (wotlk.Spell, bool) {
+		granting, found, err := srv.Data.Spell(spellID)
+		return granting, err == nil && found
+	}, spell, -1) {
+		vs.frozen = true
+		vs.healthless35 = true
+	}
+	for _, aura := range casterAuras {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
 		}
-		auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
+		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
 		if err != nil || !found {
 			continue
 		}
@@ -1561,21 +2095,21 @@ func (s *session) scriptedTakenCritBonusCore(ctx context.Context, targetGUID uin
 			case 7997, 7998: // Renewed Hope
 				// Unit.cpp:7267-7269: HasAura(6788) runs on the victim
 				// (this), not the caster — Weakened Soul on the target.
-				if spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, spell) && s.targetHasAura(ctx, targetGUID, 6788) {
+				if spellAffectedBySpellFamilyMask(auraSpell.SpellFamilyName, effect.SpellClassMask, spell) && victimHasAuraSpell(victimAuras, 6788) {
 					bonus += float64(aura.Amounts[index])
 				}
 			}
 		}
 	}
-	// Custom crit by class (Unit.cpp:7279-7313).
+	// Custom crit by class (Unit.cpp:7279-7341).
 	switch spell.SpellFamilyName {
 	case spellFamilyMage:
-		// Glyph of Fire Blast (Unit.cpp:7283-7288): the tick spell is Fire
-		// Blast (SpellFamilyFlags[0] == 0x2 exactly, SpellIconID 12) and the
-		// victim is stunned or knocked out.
+		// Glyph of Fire Blast (Unit.cpp:7283-7288): the spell is Fire
+		// Blast (SpellFamilyFlags[0] == 0x2 exactly, SpellIconID 12) and
+		// the victim is stunned or knocked out.
 		if spell.SpellFamilyFlags[0] == 0x2 && spell.SpellIconID == 12 &&
-			s.targetHasAuraWithMechanic(ctx, targetGUID, (1<<mechanicStun)|(1<<mechanicKnockout)) {
-			if amt, ok := s.auraEffectAmount(56369, 0); ok {
+			victimHasAuraMechanic(srv, victimAuras, (1<<mechanicStun)|(1<<mechanicKnockout)) {
+			if amt, ok := auraEffectAmountFromAuras(casterAuras, 56369, 0); ok {
 				bonus += float64(amt)
 			}
 		}
@@ -1583,31 +2117,44 @@ func (s *session) scriptedTakenCritBonusCore(ctx context.Context, targetGUID uin
 		// Improved Faerie Fire (Unit.cpp:7293-7296): cumulative with the
 		// Starfire arm below — C++ does not break between them.
 		if vs.faerieFire {
-			if amt, ok := s.dummyAuraAmountByIcon(spellFamilyDruid, 109); ok {
+			if amt, ok := dummyAuraAmountFromAuras(srv, casterAuras, spellFamilyDruid, 109, 0); ok {
 				bonus += float64(amt)
 			}
 		}
 		// Starfire / Improved Insect Swarm (Unit.cpp:7300-7306).
 		if spell.SpellFamilyFlags[0]&0x4 != 0 && spell.SpellIconID == 1485 {
-			if amt, ok := s.dummyAuraAmountByIcon(spellFamilyDruid, 1771); ok &&
-				s.targetHasFamilyAuraEffect(ctx, targetGUID, spellAuraPeriodicDamage, spellFamilyDruid, 0x2) {
+			if amt, ok := dummyAuraAmountFromAuras(srv, casterAuras, spellFamilyDruid, 1771, 0); ok &&
+				victimHasFamilyAuraEffect(srv, victimAuras, spellAuraPeriodicDamage, spellFamilyDruid, 0x2) {
 				bonus += float64(amt)
 			}
+		}
+	case spellFamilyRogue:
+		// Shiv-applied poisons can't crit (Unit.cpp:7308-7310): the
+		// poison spell evaluates while Shiv (5938) is the caster's
+		// current spell. Creature casters carry no current-spell slot
+		// in Go, so hasCurrentShiv is player-session only.
+		if vs.hasCurrentShiv {
+			return 0, false, true
 		}
 	case spellFamilyPaladin:
 		// Flash of Light (Unit.cpp:7314-7320): +crit when the victim
 		// carries Sacred Shield (58597) effect 1 cast by the victim
 		// themself (GetAuraEffect(58597, 1, GetGUID())).
 		if spell.SpellFamilyFlags[0]&0x40000000 != 0 {
-			if amt, ok := s.targetAuraEffectAmountByCaster(ctx, targetGUID, 58597, 1, targetGUID); ok {
-				bonus += float64(amt)
+			for _, aura := range victimAuras {
+				if aura == nil || aura.Stopped || aura.SpellID != 58597 || aura.CasterGUID != vs.victimGUID {
+					continue
+				}
+				if 1 < len(aura.Amounts) && aura.EffectMask&(1<<1) != 0 {
+					bonus += float64(aura.Amounts[1])
+					break
+				}
 			}
 		} else if spell.Category == 19 {
-			// Exorcism (Unit.cpp:7321-7327): guaranteed crit against demons
-			// and undead. The creature-type mask resolves lazily — only a
-			// Category-19 tick spell can reach it.
-			if mask, _ := s.targetCreatureTypeMask(ctx, targetGUID); mask&creatureTypeMaskDemonOrUndead != 0 {
-				return bonus, true
+			// Exorcism (Unit.cpp:7321-7327): guaranteed crit against
+			// demons and undead.
+			if vs.creatureTypeMask&creatureTypeMaskDemonOrUndead != 0 {
+				return bonus, true, false
 			}
 		}
 	}
@@ -1616,9 +2163,9 @@ func (s *session) scriptedTakenCritBonusCore(ctx context.Context, targetGUID uin
 	// MOD_ATTACKER_SPELL_AND_WEAPON_CRIT_CHANCE total exceeds -100.
 	if spell.SpellFamilyName == spellFamilyShaman && spell.SpellFamilyFlags[1]&0x1000 != 0 &&
 		vs.hasFlameShock && vs.aura197Total > -100 {
-		return bonus, true
+		return bonus, true, false
 	}
-	return bonus, false
+	return bonus, false, false
 }
 
 // Crit-bonus aura types (SpellAuraDefines.h:50,243,249,283,284).
@@ -1717,58 +2264,86 @@ func (s *session) critDamageTalentMultiplier(schoolMask uint32) float64 {
 	return mult
 }
 
-type versusAuraAmount struct {
-	misc   int32
-	amount int32
+// playerCritPercentVersus mirrors the SPELL_AURA_MOD_CRIT_PERCENT_VERSUS
+// (169) sum in Unit::SpellCriticalDamageBonus (Unit.cpp:7431):
+// GetTotalAuraModifierByMiscMask over the victim's creature-type mask —
+// the same-effect-gated per-effect fold the creature twin
+// (creatureCritPercentVersus) runs. The raw activeAuras scan it replaces
+// read one stored amount per aura record, missing grouped effects and
+// 169 effects riding a multi-effect aura whose primary type differs.
+// The candidate pre-check keeps the victim type-mask lookup (a DB read
+// for creature victims) off casts with no 169 aura at all.
+func (s *session) playerCritPercentVersus(ctx context.Context, targetGUID uint64) int32 {
+	if s == nil || s.player == nil || targetGUID == 0 {
+		return 0
+	}
+	if len(s.auraModifierCandidatesFiltered(spellAuraModCritPercentVersus, nil)) == 0 {
+		return 0
+	}
+	mask, _ := s.targetCreatureTypeMask(ctx, targetGUID)
+	if mask == 0 {
+		return 0
+	}
+	var total int32
+	for _, amount := range s.auraTypeModifiersByMiscMask(spellAuraModCritPercentVersus, mask) {
+		total += amount
+	}
+	return total
 }
 
-// casterVersusAuras collects the caster's live 169
-// (MOD_CRIT_PERCENT_VERSUS) auras; the victim-mask match happens in the
-// callers so the mask is only resolved when such an aura exists.
-func (s *session) casterVersusAuras() []versusAuraAmount {
-	if s == nil || s.player == nil {
-		return nil
+// playerCritPercentVersusMultiplier mirrors the 169 arm in
+// Unit::SpellCriticalHealingBonus (Unit.cpp:7464-7468):
+// GetTotalAuraMultiplierByMiscMask over the victim's creature-type mask,
+// same-effect gated per effect like creatureCritPercentVersusMultiplier.
+func (s *session) playerCritPercentVersusMultiplier(ctx context.Context, targetGUID uint64) float64 {
+	if s == nil || s.player == nil || targetGUID == 0 {
+		return 1.0
 	}
-	var auras []versusAuraAmount
-	s.castMu.Lock()
-	for _, aura := range s.activeAuras {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraModCritPercentVersus {
-			continue
-		}
-		auras = append(auras, versusAuraAmount{misc: aura.MiscValue, amount: int32(aura.Amount)})
+	if len(s.auraModifierCandidatesFiltered(spellAuraModCritPercentVersus, nil)) == 0 {
+		return 1.0
 	}
-	s.castMu.Unlock()
-	return auras
+	mask, _ := s.targetCreatureTypeMask(ctx, targetGUID)
+	if mask == 0 {
+		return 1.0
+	}
+	mult := 1.0
+	for _, amount := range s.auraTypeModifiersByMiscMask(spellAuraModCritPercentVersus, mask) {
+		mult *= 1.0 + float64(amount)/100.0
+	}
+	return mult
 }
 
 // spellCriticalDamageBonus mirrors Unit::SpellCriticalDamageBonus
-// (Unit.cpp:7410-7449): base 50% bonus on the default DmgClass (melee/ranged
-// DmgClass spells take the 100% weapon arm in spellWeaponCritDamageBonus —
-// callers route DefenseType 2/3 away from this function), the 163 aura product by school misc mask, the
-// additive 169 versus arm by victim creature-type mask, then
-// SPELLMOD_CRIT_DAMAGE_BONUS on the bonus when it is non-negative but below
-// the base damage (Unit.cpp:7438-7442; the C++ uint32 cast means a negative
-// bonus skips the mod).
-func (s *session) spellCriticalDamageBonus(ctx context.Context, spell wotlk.Spell, damage uint32, targetGUID uint64) uint32 {
+// (Unit.cpp:7410-7449): melee/ranged-DmgClass spells take a 100% bonus,
+// everything else 50% (Unit.cpp:7417-7427) — direct melee/ranged hits
+// route to spellWeaponCritDamageBonus instead (the
+// CalculateSpellDamageTaken arm, Unit.cpp:1037-1062, adds the victim
+// 203/204 legs this function lacks), but periodic ticks call this
+// function for every DmgClass (SpellAuraEffects.cpp:5175), so a melee
+// periodic (Rupture) crits for double here. Then the 163 aura product by
+// school misc mask, the additive 169 versus arm by victim creature-type
+// mask, then SPELLMOD_CRIT_DAMAGE_BONUS on the bonus when it is
+// non-negative but below the base damage (Unit.cpp:7438-7442; the C++
+// uint32 cast means a negative bonus skips the mod). dmgClass is the
+// spell's DefenseType, passed like the healing twin so synthetic-spell
+// callers keep the 50% default.
+func (s *session) spellCriticalDamageBonus(ctx context.Context, spell wotlk.Spell, damage uint32, targetGUID uint64, dmgClass uint32) uint32 {
+	bonus := int64(damage) / 2
+	if dmgClass == spellDamageClassMelee || dmgClass == spellDamageClassRanged {
+		bonus = int64(damage)
+	}
 	if s == nil || s.player == nil {
-		return damage + damage/2
+		return uint32(int64(damage) + bonus)
 	}
-	critBonus := int64(damage) + int64(damage)/2
-	auraMult := s.critDamageAuraMultiplier(spell.SchoolMask)
+	critBonus := int64(damage) + bonus
+	auraMult := s.critDamageAuraMultiplier(normalizeSchoolMask(spell.SchoolMask))
 	critMod := (auraMult - 1.0) * 100.0
-	if versus := s.casterVersusAuras(); len(versus) > 0 {
-		mask, _ := s.targetCreatureTypeMask(ctx, targetGUID)
-		for _, a := range versus {
-			if mask != 0 && uint32(a.misc)&mask != 0 {
-				critMod += float64(a.amount)
-			}
-		}
-	}
+	critMod += float64(s.playerCritPercentVersus(ctx, targetGUID))
 	if critBonus != 0 {
 		// AddPct(int32 base, float pct): base += int32(float32(base) * pct / 100).
 		critBonus += int64(float32(critBonus) * float32(critMod) / 100.0)
 	}
-	bonus := critBonus - int64(damage)
+	bonus = critBonus - int64(damage)
 	if bonus >= 0 && bonus < int64(damage) {
 		bonus = int64(s.applySpellMod(spell, spellModCritDamageBonus, int32(bonus)))
 	}
@@ -1801,22 +2376,15 @@ func (s *session) spellWeaponCritDamageBonus(ctx context.Context, spell wotlk.Sp
 	}
 	if isPlayerVictim {
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
-			for _, amount := range vicSess.auraTypeModifiersFiltered(auraType, func(int32) bool { return true }) {
-				critPctDamageMod += float64(amount)
-			}
+			// GetTotalAuraModifier (Unit.cpp:1053-1056): same-effect-gated
+			// per-effect fold, like the creature-victim sum beside it.
+			critPctDamageMod += float64(vicSess.totalAuraModifier(auraType))
 		}
 	} else {
 		critPctDamageMod += float64(creatureAuraModifierSum(s.server, creatureAuraKeyForTarget(target), auraType))
 	}
-	critPctDamageMod += (s.critDamageAuraMultiplier(spell.SchoolMask) - 1.0) * 100.0
-	if versus := s.casterVersusAuras(); len(versus) > 0 {
-		mask, _ := s.targetCreatureTypeMask(ctx, target.GUID)
-		for _, a := range versus {
-			if mask != 0 && uint32(a.misc)&mask != 0 {
-				critPctDamageMod += float64(a.amount)
-			}
-		}
-	}
+	critPctDamageMod += (s.critDamageAuraMultiplier(normalizeSchoolMask(spell.SchoolMask)) - 1.0) * 100.0
+	critPctDamageMod += float64(s.playerCritPercentVersus(ctx, target.GUID))
 	if critPctDamageMod != 0 {
 		// AddPct(int32 base, float pct): base += int32(float32(base) * pct / 100).
 		total += int64(float32(total) * float32(critPctDamageMod) / 100.0)
@@ -1857,18 +2425,9 @@ func (s *session) spellCriticalHealingBonus(ctx context.Context, heal uint32, ta
 		}
 		return heal
 	}
-	if applyVersus {
-		if versus := s.casterVersusAuras(); len(versus) > 0 && targetGUID != 0 {
-			mask, _ := s.targetCreatureTypeMask(ctx, targetGUID)
-			versusMult := 1.0
-			for _, a := range versus {
-				if mask != 0 && uint32(a.misc)&mask != 0 {
-					versusMult *= 1.0 + float64(a.amount)/100.0
-				}
-			}
-			if versusMult != 1.0 {
-				critBonus = int64(float64(critBonus) * versusMult)
-			}
+	if applyVersus && targetGUID != 0 {
+		if versusMult := s.playerCritPercentVersusMultiplier(ctx, targetGUID); versusMult != 1.0 {
+			critBonus = int64(float64(critBonus) * versusMult)
 		}
 	}
 	damage := int64(heal)

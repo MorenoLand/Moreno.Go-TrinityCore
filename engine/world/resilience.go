@@ -156,7 +156,11 @@ func (s *session) spellCritDamageReductionAmount(damage uint32) uint32 {
 // reduction compute it as base-minus-result; callers that use the result
 // as a chance clamp at the end of their own fold.
 func (s *session) applyResilienceToMeleeCritChance(attackerIsPlayer bool, cr uint8, critChanceBP *int32) {
-	if !attackerIsPlayer || s == nil || s.player == nil || critChanceBP == nil || *critChanceBP <= 0 {
+	// No <= 0 early return: Unit::ApplyResilience (Unit.cpp:12361-12395)
+	// subtracts the full reduction from the float chance unconditionally,
+	// even when done+flats already went negative; the caller's final
+	// max(chance, 0) is the only clamp.
+	if !attackerIsPlayer || s == nil || s.player == nil || critChanceBP == nil {
 		return
 	}
 	if int(cr) >= len(s.player.CombatRatings) {
@@ -169,6 +173,42 @@ func (s *session) applyResilienceToMeleeCritChance(attackerIsPlayer bool, cr uin
 	critRed, _, _ := getResilienceStats(s.player.Level, rating)
 	reductionBP := int32(math.Round(float64(critRed * 100.0)))
 	*critChanceBP -= reductionBP
+}
+
+// resilienceCritReductionPct is the float crit-chance reduction (percent
+// points) this session's resilience rating grants against an attacker who
+// can apply resilience: the *crit -= Get*CritChanceReduction() arm of
+// Unit::ApplyResilience (Unit.cpp:12361-12395). C++ subtracts the float
+// reduction with no basis-point rounding and no <= 0 early return, so the
+// spell-crit paths use this directly instead of the basis-point twin
+// above; the melee outcome table keeps the BP form for its int32 fold.
+func (s *session) resilienceCritReductionPct(cr uint8) float64 {
+	if s == nil || s.player == nil || int(cr) >= len(s.player.CombatRatings) {
+		return 0
+	}
+	rating := s.player.CombatRatings[cr]
+	if rating == 0 {
+		return 0
+	}
+	critRed, _, _ := getResilienceStats(s.player.Level, rating)
+	return float64(critRed)
+}
+
+// resilienceCritReductionPctForCreatureVictim mirrors the victim resolution
+// of Unit::ApplyResilience (Unit.cpp:12342-12350) for a creature victim: a
+// non-player vehicle victim takes no resilience at all (the early return
+// fires before the owner lookup); otherwise the owner player's rating
+// carries the reduction (wild creatures resolve to nil and skip it). Charm
+// does not change the owner field (ownerPlayerSessionOfMotion).
+func (srv *Server) resilienceCritReductionPctForCreatureVictim(victimKey creatureAuraKey, cr uint8) float64 {
+	if srv == nil || victimKey.GUID == 0 {
+		return 0
+	}
+	motion := srv.findCreatureMotion(victimKey.Map, victimKey.InstanceID, victimKey.GUID)
+	if motion == nil || !srv.creatureVictimTakesResilience(motion) {
+		return 0
+	}
+	return srv.ownerPlayerSessionOfMotion(motion).resilienceCritReductionPct(cr)
 }
 
 // applyResilienceToDamage reduces player damage dealt to this session according to TrinityCore Unit::ApplyResilience.

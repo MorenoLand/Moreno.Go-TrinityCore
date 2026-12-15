@@ -53,18 +53,41 @@ func (s *Server) collectDamageShieldAuras(victimSess *session, key creatureAuraK
 			return
 		}
 		schoolMask := aura.SchoolMask
+		// GetAuraEffectsByType(SPELL_AURA_DAMAGE_SHIELD) is per-effect:
+		// a mixed spell's non-15 effects never strike. The record's
+		// single AuraType only names the primary effect, so the spell
+		// row decides each index; without a row only the primary
+		// (first masked) effect can be the shield the AuraType gate
+		// at the call sites already vouched for.
+		var spellEffects []wotlk.SpellEffect
 		if s != nil && s.Data != nil {
-			if spell, found, err := s.Data.Spell(aura.SpellID); err == nil && found && spell.SchoolMask != 0 {
-				schoolMask = spell.SchoolMask
+			if spell, found, err := s.Data.Spell(aura.SpellID); err == nil && found {
+				if spell.SchoolMask != 0 {
+					schoolMask = spell.SchoolMask
+				}
+				spellEffects = spell.Effects[:]
 			}
 		}
+		primaryTaken := false
+		usedStoredAmount := false
 		for i := 0; i < 3; i++ {
 			if aura.EffectMask&(1<<uint(i)) == 0 {
 				continue
 			}
+			if spellEffects != nil {
+				if i >= len(spellEffects) || spellEffects[i].Aura != spellAuraDamageShield {
+					continue
+				}
+			} else if primaryTaken {
+				continue
+			}
+			primaryTaken = true
 			amount := aura.Amounts[i]
-			if amount == 0 && aura.BaseAmounts[i] == 0 {
+			if amount == 0 && aura.BaseAmounts[i] == 0 && !usedStoredAmount {
+				// Stored Amount is the primary effect's amount:
+				// once per aura, never once per shield effect.
 				amount = int32(aura.Amount)
+				usedStoredAmount = true
 			}
 			if amount <= 0 {
 				continue
@@ -236,13 +259,12 @@ func (s *Server) applyOneDamageShield(ctx context.Context, victim, attacker dama
 			}
 		}
 	}
-	// Unit.cpp:1579-1583: amount scaled by the AURA CASTER's
-	// SpellDamageBonusDone (direct) and the attacker's SpellDamageBonusTaken.
-	// spellDamageDoneFlat already folds the attacker's aura-14
-	// MOD_DAMAGE_TAKEN into the advertised benefit (victimDamageTakenFlat),
-	// matching Unit.cpp:6676-6677 where the victim's aura-14 rides the done
-	// side. An offline/unknown caster deals the flat amount (C++: no caster
-	// -> no bonus legs).
+	// Unit.cpp:1583-1589: only with a live aura caster
+	// (aurEff->GetCaster() re-resolves on the holder's map) does the
+	// amount scale — caster SpellDamageBonusDone (direct, real effIndex,
+	// stack 1) then attacker SpellDamageBonusTaken. A gone caster deals
+	// the raw amount: neither leg runs, Taken's caster-gated 271/269
+	// arms included (the liveCasterGUIDForTaken rule).
 	damage := uint32(sh.amount)
 	var dmgSpell wotlk.Spell
 	spellKnown := false
@@ -252,20 +274,41 @@ func (s *Server) applyOneDamageShield(ctx context.Context, victim, attacker dama
 		}
 	}
 	if spellKnown {
-		if casterSess := s.findSessionByGUID(sh.casterGUID); casterSess != nil && casterSess.player != nil {
-			var target combatTarget
-			if at, ok := casterSess.getCombatTarget(ctx, attacker.guid()); ok {
-				target = at
+		shieldMap, shieldInstance := victim.key.Map, victim.key.InstanceID
+		if victim.isPlayer && victim.sess != nil && victim.sess.player != nil {
+			shieldMap, shieldInstance = victim.sess.player.Map, victim.sess.player.InstanceID
+		}
+		var casterSess *session
+		var casterMotion *creatureMotion
+		if cs := s.findSessionByGUID(sh.casterGUID); cs != nil && cs.player != nil &&
+			cs.player.Map == shieldMap && cs.player.InstanceID == shieldInstance {
+			casterSess = cs
+		} else {
+			casterMotion = s.findCreatureMotion(shieldMap, shieldInstance, sh.casterGUID)
+		}
+		if casterSess != nil || casterMotion != nil {
+			// Full Done leg, not flat-only: a player caster runs
+			// spellDamageBonusDone whole (advertised flat incl. the
+			// attacker's aura-14, pct leg, spellmod tail, ATTR3 /
+			// DmgClass-NONE gates); a creature/pet/totem caster runs
+			// the creature twin (combat.go creatureSpellDamageBonusDone).
+			if casterSess != nil {
+				damage = casterSess.spellDamageBonusDone(ctx, dmgSpell, true, damage, attacker.guid(), sh.effIndex, false, 1)
+			} else {
+				damage = s.creatureSpellDamageBonusDone(ctx, casterMotion, dmgSpell, damage, attacker.guid(), sh.effIndex, false)
 			}
-			if bonus := casterSess.spellDamageDoneFlat(ctx, dmgSpell, attacker.guid(), target, sh.effIndex, false, 1); bonus != 0 {
-				if v := int32(damage) + bonus; v > 0 {
-					damage = uint32(v)
-				} else {
-					damage = 0
-				}
+			// The Taken fold keys on the aura caster by GUID (271)
+			// with its raw 269 amounts pre-read, so a creature shield
+			// caster rides both arms instead of resolving to a nil
+			// session; a creature attacker takes the creature-victim
+			// twin.
+			ignoreResist := casterIgnoreResistAmounts(s, shieldMap, shieldInstance, sh.casterGUID, sh.schoolMask)
+			if attacker.isPlayer {
+				damage = spellDamageBonusTakenEx(damage, dmgSpell, sh.schoolMask, attackerSess, sh.casterGUID, ignoreResist, 1.0, 0)
+			} else {
+				damage = creatureSpellDamageBonusTakenEx(s, damage, dmgSpell, sh.schoolMask, attacker.key, sh.casterGUID, ignoreResist, 1.0, 0)
 			}
 		}
-		damage = spellDamageBonusTaken(damage, dmgSpell, sh.schoolMask, attackerSess, s.findSessionByGUID(sh.casterGUID), 1.0)
 	}
 	// Unit.cpp:1585-1595: SMSG_SPELLDAMAGESHIELD (holder, attacker, spell,
 	// damage, overkill, school) to the holder's set — before DealDamage.

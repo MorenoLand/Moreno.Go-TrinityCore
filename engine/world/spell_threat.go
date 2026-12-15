@@ -661,11 +661,13 @@ func (s *Server) creatureBaseAttackPower(ctx context.Context, caster *creatureMo
 		_ = s.WorldStore.DB.QueryRowContext(ctx, `SELECT attackpower FROM creature_classlevelstats WHERE level = ? AND class = ?`, caster.Level, class).Scan(&ap)
 	}
 	key := creatureAuraKeyForMotion(caster)
-	total := float64(ap+int64(s.creatureAuraAttackPowerFlat(key))) * s.creatureAuraAttackPowerPct(key)
-	if total < 0 {
+	// Unit.cpp:9517-9524: only the pre-multiplier sum floors at zero;
+	// a negative pct product stands.
+	sum := ap + int64(s.creatureAuraAttackPowerFlat(key))
+	if sum < 0 {
 		return 0
 	}
-	return total
+	return float64(sum) * s.creatureAuraAttackPowerPct(key)
 }
 
 // handleCreatureSpellInitialThreat mirrors Spell::HandleThreatSpells
