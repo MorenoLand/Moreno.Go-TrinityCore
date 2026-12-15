@@ -727,6 +727,7 @@ func (s *session) applyPetLevel(ctx context.Context, petID, entry uint32, petTyp
 	motion.Armor = s.petBaseArmor(ctx, entry, newLevel, petType)
 	motion.PetOwnerArmorBonus = petOwnerArmorValue(petType, s.player.Armor)
 	petScale := s.petNativeObjectScale(ctx, entry, newLevel, petType)
+	motion.BaseScale = petScale
 	if petType == 1 {
 		// Guardian::UpdateDamagePhysical's happiness leg (StatSystem.cpp:1521-1534),
 		// read from the pet's live happiness at stat-update time.

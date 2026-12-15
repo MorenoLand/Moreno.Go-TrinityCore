@@ -358,16 +358,19 @@ type playerState struct {
 	// VirtualItemSlots carries the three UNIT_VIRTUAL_ITEM_SLOT_ID values
 	// Player::SetSheath derives from the sheath state (Player.cpp:9655-9682):
 	// the weapon entries shown on the sheathed/unsheathed model.
-	VirtualItemSlots   [3]uint32
-	PVPFlags           uint8
-	CreatedByGUID      uint64 // UNIT_FIELD_CREATEDBY (Unit.h:1149): script-settable via SetCreatorGUID; 0 = Empty, the C++ default for players (Player.cpp:17901)
-	StandFlags         uint8
-	AuraVision         uint8
-	NoReagentMask      [3]uint32
-	TaxiMask           [taxiMaskSize]uint32
-	QuestLog           [playerQuestLogSlots]questLogEntry
-	MountDisplayID     uint32
-	TransformDisplayID uint32
+	VirtualItemSlots      [3]uint32
+	PVPFlags              uint8
+	CreatedByGUID         uint64 // UNIT_FIELD_CREATEDBY (Unit.h:1149): script-settable via SetCreatorGUID; 0 = Empty, the C++ default for players (Player.cpp:17901)
+	StandFlags            uint8
+	AuraVision            uint8
+	NoReagentMask         [3]uint32
+	TaxiMask              [taxiMaskSize]uint32
+	QuestLog              [playerQuestLogSlots]questLogEntry
+	MountDisplayID        uint32
+	TransformDisplayID    uint32
+	TransformDisplayIDSet bool  // SetDisplayId(0) is a real display write, not unset
+	DisplayGender         uint8 // UNIT_FIELD_BYTES_0 gender byte from SetDisplayId model info
+	DisplayGenderKnown    bool
 	// NativeDisplayIDOverride is the SetNativeDisplayId value
 	// (Unit.h:1476): a session-only UNIT_FIELD_NATIVEDISPLAYID
 	// override; while NativeDisplayIDOverrideSet, GetNativeDisplayId
@@ -1133,6 +1136,25 @@ func (s *session) loadArenaTeamInfo(ctx context.Context, state *playerState) {
 	}
 }
 
+// setPlayerDisplayGender is the gender fold of Unit::SetDisplayId
+// (Unit.cpp:10605-10606) for players: model-info gender (load-clamped
+// > GENDER_NONE to male) into the display-gender slot; unknown model
+// leaves it untouched. Native gender (state.Gender) never moves.
+func (s *session) setPlayerDisplayGender(ctx context.Context, state *playerState, modelID uint32) {
+	if s == nil || state == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return
+	}
+	var g sql.NullInt64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Gender FROM creature_model_info WHERE DisplayID = ?", modelID).Scan(&g); err != nil || !g.Valid {
+		return
+	}
+	gender := g.Int64
+	if gender < 0 || gender > 2 {
+		gender = 0
+	}
+	state.DisplayGender, state.DisplayGenderKnown = uint8(gender), true
+}
+
 func (s *session) loadTransformDisplay(ctx context.Context, state *playerState) {
 	if s == nil || state == nil {
 		return
@@ -1155,24 +1177,68 @@ func (s *session) loadTransformDisplay(ctx context.Context, state *playerState) 
 		}
 	}
 	formDisplayID = updatePlayerShapeshiftForm(state, data, form, formSpellID)
+	// Unit::RestoreDisplayId transform scan (Unit.cpp:10609-10637):
+	// newest-to-oldest (reverse slot order — player auras carry no
+	// ApplySeq), first seen is the candidate, first negative wins.
+	type transformCand struct {
+		aura      *activeAura
+		miscValue int32
+	}
+	var transforms []transformCand
 	for _, aura := range auras {
-		miscValue, ok := auraEffectMiscValue(data, aura, spellAuraTransform)
-		if !ok {
+		if aura == nil || aura.Stopped {
 			continue
 		}
-		displayID := specialTransformDisplay(state, aura.SpellID)
-		if displayID == 0 && miscValue > 0 && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-			var dbDisplayID int64
-			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(NULLIF(modelid1, 0), NULLIF(modelid2, 0), NULLIF(modelid3, 0), NULLIF(modelid4, 0), 16358) FROM creature_template WHERE entry = ?", miscValue).Scan(&dbDisplayID); err == nil && dbDisplayID > 0 {
-				displayID = uint32(dbDisplayID)
-			}
-		}
-		if displayID != 0 {
-			state.TransformDisplayID = displayID
-			return
+		if miscValue, ok := auraEffectMiscValue(data, aura, spellAuraTransform); ok {
+			transforms = append(transforms, transformCand{aura, miscValue})
 		}
 	}
-	state.TransformDisplayID = formDisplayID
+	if len(transforms) > 0 {
+		picked := transforms[len(transforms)-1]
+		for i := len(transforms) - 1; i >= 0; i-- {
+			if !s.server.auraApplicationPositive(transforms[i].aura, s.playerGUID, state.Map, state.InstanceID) {
+				picked = transforms[i]
+				break
+			}
+		}
+		displayID := specialTransformDisplay(state, picked.aura.SpellID)
+		sets := displayID != 0
+		if !sets && picked.miscValue != 0 {
+			// Template model, pig fallback on a missing template
+			// (SpellAuraEffects.cpp:2064; negative MiscValue likewise).
+			displayID = 16358
+			sets = true
+			if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+				var dbDisplayID int64
+				if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(NULLIF(modelid1, 0), NULLIF(modelid2, 0), NULLIF(modelid3, 0), NULLIF(modelid4, 0), 0) FROM creature_template WHERE entry = ?", picked.miscValue).Scan(&dbDisplayID); err == nil {
+					displayID = uint32(dbDisplayID)
+				}
+			}
+		}
+		if sets {
+			state.TransformDisplayID = displayID
+			state.TransformDisplayIDSet = true
+			s.setPlayerDisplayGender(ctx, state, displayID)
+		}
+		// HandleEffect re-fire returns without falling through, even
+		// when it sets no display (Unit.cpp:10637).
+		return
+	}
+	if formDisplayID != 0 {
+		state.TransformDisplayID = formDisplayID
+		state.TransformDisplayIDSet = true
+		s.setPlayerDisplayGender(ctx, state, formDisplayID)
+		return
+	}
+	// Native tail: SetDisplayId(GetNativeDisplayId()).
+	if state.NativeDisplayIDOverrideSet {
+		state.TransformDisplayID = state.NativeDisplayIDOverride
+		state.TransformDisplayIDSet = true
+		s.setPlayerDisplayGender(ctx, state, state.NativeDisplayIDOverride)
+	} else {
+		state.TransformDisplayID = 0
+		state.TransformDisplayIDSet = false
+	}
 }
 
 func (s *session) loadMountDisplay(ctx context.Context, state *playerState) {
@@ -4704,6 +4770,11 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	objectScale := float32(1)
 	if runtime != nil {
 		objectScale = runtime.auraObjectScale()
+		if runtime.scale != 0 {
+			// SetObjectScale script value is the current field until
+			// a MOD_SCALE recalc overwrites it.
+			objectScale = runtime.scale
+		}
 	}
 	values[objectFieldScale] = math.Float32bits(objectScale)
 	// AuraEffect::HandleAuraTrackCreatures / HandleAuraTrackResources
@@ -4731,7 +4802,11 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	if class < 1 {
 		class = 1
 	}
-	values[unitFieldBytes0] = uint32(race) | uint32(class)<<8 | uint32(state.Gender)<<16 | uint32(powerType)<<24
+	displayGender := state.Gender
+	if state.DisplayGenderKnown {
+		displayGender = state.DisplayGender
+	}
+	values[unitFieldBytes0] = uint32(race) | uint32(class)<<8 | uint32(displayGender)<<16 | uint32(powerType)<<24
 	values[unitFieldFlags2] = unitFlag2RegeneratePower | state.UnitFlags2
 	// UNIT_FIELD_AURASTATE is per-viewer (Unit::BuildValuesUpdate,
 	// Unit.cpp:13855-13858): per-caster bits only reach their caster.
@@ -4783,7 +4858,7 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 			values[unitFieldNativeDisplayID] = values[unitFieldDisplayID]
 		}
 	}
-	if state.TransformDisplayID != 0 {
+	if state.TransformDisplayID != 0 || state.TransformDisplayIDSet {
 		values[unitFieldDisplayID] = state.TransformDisplayID
 	}
 	if state.NativeDisplayIDOverrideSet {
@@ -6985,13 +7060,7 @@ func (s *session) handleAlterAppearance(ctx context.Context, payload []byte) boo
 	// Unit::SetStandState (Unit.cpp:10557-10569): standing breaks the
 	// NOT_SEATED-interrupt auras and broadcasts SMSG_STANDSTATE_UPDATE, like
 	// handleStandStateChange's stand arm.
-	s.player.StandState = 0
-	s.removeAurasWithInterruptFlags(auraInterruptFlagNotSeated)
-	merged := uint32(0) | uint32(s.player.StandFlags)<<16
-	stBuf := protocol.NewBuffer(1)
-	stBuf.WriteU8(0)
-	_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), stBuf.Bytes(), true)
-	s.server.broadcastPlayerValuesUpdateFromSession(s, map[int]uint32{unitFieldBytes1: merged})
+	s.setStandState(0)
 	s.sendPlayerUpdate()
 	s.debug("alter appearance applied", "account", s.accountName, "hair", hair, "color", color)
 	return true

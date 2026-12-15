@@ -431,36 +431,68 @@ func (s *Server) setMotionDisplayID(ctx context.Context, motion *creatureMotion,
 	}
 	fields := map[int]uint32{unitFieldDisplayID: id}
 	var boundingRadius, combatReach float64
+	var gender int64
+	rowFound := false
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
 		var br, cr sql.NullFloat64
-		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", id).Scan(&br, &cr); err == nil {
-			if br.Valid && br.Float64 > 0 {
+		var g sql.NullInt64
+		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT BoundingRadius, CombatReach, Gender FROM creature_model_info WHERE DisplayID = ?", id).Scan(&br, &cr, &g); err == nil {
+			rowFound = true
+			if br.Valid {
 				boundingRadius = br.Float64
 			}
-			if cr.Valid && cr.Float64 > 0 {
+			if cr.Valid {
 				combatReach = cr.Float64
+			}
+			if g.Valid {
+				gender = g.Int64
 			}
 		}
 	}
 	s.motionMu.Lock()
 	motion.DisplayID = id
 	motion.DisplayIDKnown = true
-	scale := motion.BaseScale
-	if motion.ScriptScaleKnown {
-		scale = motion.ScriptScale
-	}
-	if scale <= 0 {
-		scale = 1
-	}
-	if boundingRadius > 0 {
-		fields[unitFieldBoundingRadius] = math.Float32bits(float32(boundingRadius) * scale)
-	}
-	if combatReach > 0 {
-		fields[unitFieldCombatReach] = math.Float32bits(float32(combatReach) * scale)
-		motion.CombatReach = float32(combatReach) * scale
-	}
+	// Live object scale (GetObjectScale): the current-field twin
+	// while known, else native + aura sum floored at 0.01.
+	scale := motion.ScriptScale
+	scaleKnown := motion.ScriptScaleKnown
+	base := motion.BaseScale
+	isPet := motionIsPet(motion)
+	key := creatureAuraKeyForMotion(motion)
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	s.motionMu.Unlock()
+	if !scaleKnown {
+		if base <= 0 {
+			base = 1
+		}
+		effective := float64(base) + float64(s.creatureAuraScaleSum(key))/100
+		if effective < 0.01 {
+			effective = 0.01
+		}
+		scale = float32(effective)
+	}
+	if rowFound {
+		// Gender fold (Unit.cpp:10605-10606), load-clamped
+		// (ObjectMgr.cpp:1675-1679: > GENDER_NONE reads male).
+		if gender < 0 || gender > 2 {
+			gender = 0
+		}
+		if isPet {
+			boundingRadius, combatReach = 1.0, 1.5
+		}
+		if combatReach < 0.1 {
+			combatReach = 1.5
+		}
+		fields[unitFieldBoundingRadius] = math.Float32bits(float32(boundingRadius) * scale)
+		fields[unitFieldCombatReach] = math.Float32bits(float32(combatReach) * scale)
+		s.motionMu.Lock()
+		motion.DisplayGender, motion.DisplayGenderKnown = uint8(gender), true
+		motion.BoundingRadius = float32(boundingRadius) * scale
+		motion.CombatReach = float32(combatReach) * scale
+		bytes0 := uint32(motion.UnitClass)<<8 | uint32(gender)<<16 | motion.PowerType<<24
+		s.motionMu.Unlock()
+		fields[unitFieldBytes0] = bytes0
+	}
 	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, fields)
 }
 
@@ -701,6 +733,7 @@ func (s *Server) despawnCreatureMotionOpts(ctx context.Context, mapID, instanceI
 	s.clearCreatureAuras(auraKey)
 	s.removeCreatureAttackers(mapID, instanceID, guid)
 	s.removeThreatVictimFromAllLists(mapID, instanceID, guid)
+	s.clearCreatureComboPoints(m)
 	s.clearComboPointHolders(guid)
 	if suppressRespawn {
 		return
@@ -859,44 +892,7 @@ func (s *Server) creatureBackSpeedDepth(key creatureAuraKey, motion *creatureMot
 // overlays motion.DisplayID onto the spawn record (creatures.go), so
 // morph/disguise arms port with real client-visible effect.
 func setCreatureDisplayID(ctx context.Context, s *Server, m *creatureMotion, id uint32) {
-	if s == nil || m == nil {
-		return
-	}
-	fields := map[int]uint32{unitFieldDisplayID: id}
-	var boundingRadius, combatReach float64
-	if s.WorldStore != nil && s.WorldStore.DB != nil {
-		var br, cr sql.NullFloat64
-		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", id).Scan(&br, &cr); err == nil {
-			if br.Valid && br.Float64 > 0 {
-				boundingRadius = br.Float64
-			}
-			if cr.Valid && cr.Float64 > 0 {
-				combatReach = cr.Float64
-			}
-		}
-	}
-	s.motionMu.Lock()
-	m.DisplayID = id
-	m.DisplayIDKnown = true
-	// Creature::SetDisplayId (Creature.cpp:3216-3217) multiplies the
-	// model-info radius/reach by the live object scale (the SetScale
-	// twin: script override while known, else the template base).
-	scale := m.BaseScale
-	if m.ScriptScaleKnown {
-		scale = m.ScriptScale
-	}
-	if scale <= 0 {
-		scale = 1
-	}
-	if boundingRadius > 0 {
-		fields[unitFieldBoundingRadius] = math.Float32bits(float32(boundingRadius) * scale)
-	}
-	if combatReach > 0 {
-		fields[unitFieldCombatReach] = math.Float32bits(float32(combatReach) * scale)
-		m.CombatReach = float32(combatReach) * scale
-	}
-	s.motionMu.Unlock()
-	s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, m.GUID, fields)
+	s.setMotionDisplayID(ctx, m, id)
 }
 
 // creatureMount runs Unit::Mount's creature legs (Unit.cpp:8310-8362; the
@@ -3544,6 +3540,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if motion.ThreatMgr != nil {
 			motion.ThreatMgr.ClearThreat()
 		}
+		return nil, nil
+	}
+	// ClearComboPointHolders is Unit::ClearComboPointHolders
+	// (Unit.cpp:10722-10726): every unit banking combo points on this
+	// creature loses them (fake-death arms: Mograine, Kael'thas
+	// advisors). Go keeps no holder registry; clearComboPointHolders
+	// sweeps the live sessions and creature motions by bank scan.
+	methods["ClearComboPointHolders"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.clearComboPointHolders(motion.GUID)
 		return nil, nil
 	}
 	// ResetAllThreat is ThreatManager::ResetAllThreat
@@ -6737,13 +6742,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if st > 9 {
 			return nil, fmt.Errorf("SetStandState requires a UNIT_STAND_STATE 0-9, got %d", st)
 		}
-		s.motionMu.Lock()
-		motion.StandState = uint8(st)
-		motion.StandStateKnown = true
-		s.motionMu.Unlock()
-		if unitIsStandState(uint8(st)) {
-			s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagNotSeated)
-		}
+		s.creatureSetStandState(motion, uint8(st))
 		return nil, nil
 	}
 	// SetAnimationTier is Unit::SetAnimationTier (Unit.cpp:10585-10590):
@@ -6954,6 +6953,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// model at spawn and re-seated by seatCreatureEntry on entry
 	// change; a SetNativeDisplayId override replaces it without
 	// touching the live display, as C++ SetUInt32Value does.
+	// GetGender is Unit::GetGender (Unit.h:853): the display-model
+	// gender byte SetDisplayId folds in; 0 until a morph sets it.
+	methods["GetGender"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.motionMu.Lock()
+		gender := motion.DisplayGender
+		s.motionMu.Unlock()
+		return []any{gender}, nil
+	}
 	methods["GetNativeDisplayId"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
 		id := motion.NativeDisplayID
@@ -6988,9 +6995,6 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		native := motion.NativeDisplayID
 		s.motionMu.Unlock()
-		if native == 0 {
-			return nil, nil
-		}
 		s.setMotionDisplayID(ctx, motion, native)
 		return nil, nil
 	}
@@ -8220,30 +8224,17 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		s.motionMu.Lock()
 		if scale <= 0 {
-			motion.ScriptScale = 0
-			motion.ScriptScaleKnown = false
-		} else {
-			motion.ScriptScale = scale
-			motion.ScriptScaleKnown = true
+			// Non-positive clears to the native base (the C++ Reset/
+			// JustDied restore arms); the field takes the base value.
+			s.motionMu.Lock()
+			scale = motion.BaseScale
+			s.motionMu.Unlock()
+			if scale <= 0 {
+				scale = 1
+			}
 		}
-		base := motion.BaseScale
-		if motion.ScriptScaleKnown {
-			base = motion.ScriptScale
-		}
-		if base <= 0 {
-			base = 1
-		}
-		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-		key := creatureAuraKeyForMotion(motion)
-		s.motionMu.Unlock()
-		effective := float64(base) + float64(s.creatureAuraScaleSum(key))/100
-		if effective < 0.01 {
-			effective = 0.01
-		}
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
-			map[int]uint32{objectFieldScale: math.Float32bits(float32(effective))})
+		s.creatureSetObjectScale(motion, scale)
 		return nil, nil
 	}
 	// GetScale is Unit::GetObjectScale: the live object-scale base — the

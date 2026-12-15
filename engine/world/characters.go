@@ -4660,7 +4660,7 @@ func (s *session) handleLogoutRequest(ctx context.Context) bool {
 	// SetStandState(UNIT_STAND_STATE_SIT), SetRooted(true), SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_STUNNED)
 	if s.canFreeMoveForLogout(s.logoutFlagsApplied) {
 		if s.player.StandState == 0 { // UNIT_STAND_STATE_STAND
-			s.player.StandState = 1 // UNIT_STAND_STATE_SIT
+			s.setStandState(1) // UNIT_STAND_STATE_SIT
 		}
 		s.player.UnitFlags |= unitFlagStunned
 		s.setRooted(true)
@@ -4682,7 +4682,7 @@ func (s *session) handleLogoutCancel() bool {
 	// Reference MiscHandler.cpp:471-483:
 	// SetRooted(false), SetStandState(UNIT_STAND_STATE_STAND), RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_STUNNED)
 	if s.canFreeMoveForLogout(s.logoutFlagsApplied) {
-		s.player.StandState = 0 // UNIT_STAND_STATE_STAND
+		s.setStandState(0) // UNIT_STAND_STATE_STAND
 		s.player.UnitFlags &^= unitFlagStunned
 		s.setRooted(false)
 		s.sendPlayerUpdate()

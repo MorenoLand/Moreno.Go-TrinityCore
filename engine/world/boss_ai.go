@@ -5467,7 +5467,7 @@ func (s *Server) grantCreatureComboPoints(m *creatureMotion, targetGUID uint64, 
 		}
 		m.comboPoints = int8(total)
 	}
-	petGUID, moverGUID, ownerGUID, target, points := m.GUID, creatureComboMoverGUID(m), m.OwnerGUID, m.comboTarget, m.comboPoints
+	petGUID, moverGUID, ownerGUID, target, points := m.GUID, creatureComboMoverGUID(m), creatureCharmerOrOwnerGUID(m), m.comboTarget, m.comboPoints
 	s.motionMu.Unlock()
 	s.sendCreatureComboPointsUpdate(petGUID, moverGUID, target, points)
 	if ownerGUID != moverGUID {
@@ -5517,7 +5517,7 @@ func (s *Server) clearCreatureComboPoints(m *creatureMotion) {
 	}
 	s.removeCreatureAurasByType(creatureAuraKeyForMotion(m), spellAuraRetainComboPoints)
 	s.motionMu.Lock()
-	petGUID, moverGUID, ownerGUID, target := m.GUID, creatureComboMoverGUID(m), m.OwnerGUID, m.comboTarget
+	petGUID, moverGUID, ownerGUID, target := m.GUID, creatureComboMoverGUID(m), creatureCharmerOrOwnerGUID(m), m.comboTarget
 	m.comboPoints = 0
 	m.comboTarget = 0
 	s.motionMu.Unlock()

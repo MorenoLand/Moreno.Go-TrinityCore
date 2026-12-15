@@ -60,6 +60,9 @@ type creatureSpawn struct {
 	Z                      float32
 	Orientation            float32
 	Model                  uint32
+	NativeModel            uint32 // UNIT_FIELD_NATIVEDISPLAYID overlay; 0 = same as Model
+	Gender                 uint8  // UNIT_FIELD_BYTES_0 gender byte overlay
+	genderKnown            bool
 	Faction                uint32
 	NPCFlags               uint32
 	UnitFlags              uint32
@@ -92,6 +95,7 @@ type creatureSpawn struct {
 	mountKnown             bool  // set by applyCreatureMotionToSpawn when Lua overrode Mount via the motion record (forces the field into the update mask even when dismounting to 0)
 	sheathStateKnown       bool  // set by applyCreatureMotionToSpawn when Lua overrode Bytes2 byte 0 via the motion record (forces the field into the update mask even when unarming to 0)
 	pvpFlagsKnown          bool  // set by applyCreatureMotionToSpawn when Lua overrode Bytes2 byte 1 via the motion record (forces the field into the update mask even when clearing sanctuary to 0)
+	scaleKnown             bool  // set by applyCreatureMotionToSpawn when ScriptScale carries the current OBJECT_FIELD_SCALE_X (create fold must not re-add the aura sum)
 	shapeshiftFormKnown    bool  // set by applyCreatureMotionToSpawn when a MOD_SHAPESHIFT aura set/cleared Bytes2 byte 3 on the motion record (forces the field into the update mask even when shifting back to FORM_NONE)
 	ScriptTargetGUID       uint64
 	targetKnown            bool // set by applyCreatureMotionToSpawn when Lua overrode the visual target via the motion record (forces the field into the update mask even when clearing to 0)
@@ -674,12 +678,23 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			spawn.Mount = motion.Mount
 			spawn.mountKnown = true
 		}
+		spawn.NativeModel = motion.NativeDisplayID
+		if motion.DisplayGenderKnown {
+			spawn.Gender, spawn.genderKnown = motion.DisplayGender, true
+		}
 		if motion.DisplayIDKnown {
 			// A Lua arm overrode the live display model (SetDisplayId): the
 			// spawn must carry the live value, not the DB-template row, or
 			// the next rebuild would clobber it (the EmoteState/StandState
-			// precedent).
+			// precedent). Radius/reach are the morphed model's, not the
+			// template's.
 			spawn.Model = motion.DisplayID
+			if motion.BoundingRadius != 0 {
+				spawn.BoundingRadius = motion.BoundingRadius
+			}
+			if motion.CombatReach != 0 {
+				spawn.CombatReach = motion.CombatReach
+			}
 		}
 		if motion.ScriptScaleKnown {
 			// A Lua arm overrode the live object scale (SetScale): the
@@ -687,6 +702,7 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			// the RecalculateObjectScale twin below would clobber it (and
 			// the aura fold applies on top of the script base).
 			spawn.Scale = motion.ScriptScale
+			spawn.scaleKnown = true
 		}
 	}
 }
@@ -849,6 +865,9 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	values[unitFieldCombatReach] = math.Float32bits(combatReach)
 	values[unitFieldDisplayID] = spawn.Model
 	values[unitFieldNativeDisplayID] = spawn.Model
+	if spawn.NativeModel != 0 {
+		values[unitFieldNativeDisplayID] = spawn.NativeModel
+	}
 	hoverHeight := spawn.HoverHeight
 	if hoverHeight <= 0 {
 		hoverHeight = 1
@@ -909,7 +928,7 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		// UNIT_FIELD_BYTES_0 class/power bytes (strip-217 SetPowerType
 		// broadcast shape) plus every live power pool, so a non-mana
 		// creature recreates with its real bar instead of mana.
-		values[unitFieldBytes0] = spawn.UnitClass<<8 | spawn.PowerType<<24
+		values[unitFieldBytes0] = spawn.UnitClass<<8 | uint32(spawn.Gender)<<16 | spawn.PowerType<<24
 		for i := 0; i < len(spawn.Powers); i++ {
 			values[unitFieldPower1+i] = spawn.Powers[i]
 			values[unitFieldMaxPower1+i] = spawn.MaxPowers[i]
@@ -934,7 +953,7 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// floored at 0.01 for non-players.
 	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
 		scaleSum := observer.server.creatureAuraScaleSum(creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID})
-		if scaleSum != 0 {
+		if scaleSum != 0 && !spawn.scaleKnown {
 			scale := float64(spawn.Scale) + float64(scaleSum)/100
 			if scale < 0.01 {
 				scale = 0.01
@@ -1577,17 +1596,15 @@ func isUnitStandState(s uint8) bool {
 // creature_template_addon.bytes1, else 0. Only the non-stand bytes are
 // ever read from it — byte 0 is the motion's live StandState, and byte 1
 // is forced 0 (LoadCreaturesAddon, Creature.cpp:2642).
-func (s *Server) creatureTemplateBytes1(dbGUID uint32) uint32 {
-	var b uint32
-	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || dbGUID == 0 {
+func (s *Server) creatureTemplateBytes1(motion *creatureMotion) uint32 {
+	if s == nil || motion == nil {
 		return 0
 	}
-	_ = s.WorldStore.DB.QueryRowContext(context.Background(),
-		`SELECT COALESCE(ca.bytes1, cta.bytes1, 0) FROM creature AS c
-		 LEFT JOIN creature_addon AS ca ON ca.guid = c.guid
-		 LEFT JOIN creature_template_addon AS cta ON cta.entry = c.id
-		 WHERE c.guid = ?`, dbGUID).Scan(&b)
-	return b &^ 0xFF00
+	// Whole-row addon read (Creature::GetCreatureAddon,
+	// Creature.cpp:2611-2621): the guid row wins even when its bytes1
+	// is 0, and summons (no creature row) take the template-addon row.
+	row := s.loadCreatureAddonRow(context.Background(), uint32(motion.GUID&0xFFFFFF), motion.Entry)
+	return row.Bytes1 &^ 0xFF00
 }
 
 // standCreatureMotionUp mirrors the creature half of
@@ -1613,7 +1630,7 @@ func (s *Server) standCreatureMotionUp(motion *creatureMotion) bool {
 	cache := motion.bytes1Cache
 	s.motionMu.Unlock()
 	if !cacheKnown {
-		cache = s.creatureTemplateBytes1(uint32(motion.GUID & 0xFFFFFF))
+		cache = s.creatureTemplateBytes1(motion)
 		s.motionMu.Lock()
 		motion.bytes1Cache, motion.bytes1CacheKnown = cache, true
 		s.motionMu.Unlock()
@@ -1657,7 +1674,7 @@ func (s *Server) sitCreatureMotionDown(motion *creatureMotion) bool {
 	cache := motion.bytes1Cache
 	s.motionMu.Unlock()
 	if !cacheKnown {
-		cache = s.creatureTemplateBytes1(uint32(motion.GUID & 0xFFFFFF))
+		cache = s.creatureTemplateBytes1(motion)
 		s.motionMu.Lock()
 		motion.bytes1Cache, motion.bytes1CacheKnown = cache, true
 		s.motionMu.Unlock()
@@ -1724,7 +1741,7 @@ func (s *Server) creatureFoldAnimationTier(motion *creatureMotion) {
 	}
 	if !motion.bytes1CacheKnown {
 		s.motionMu.Unlock()
-		cache := s.creatureTemplateBytes1(uint32(motion.GUID & 0xFFFFFF))
+		cache := s.creatureTemplateBytes1(motion)
 		s.motionMu.Lock()
 		if !motion.bytes1CacheKnown {
 			motion.bytes1Cache, motion.bytes1CacheKnown = cache, true
@@ -1746,6 +1763,74 @@ func (s *Server) creatureFoldAnimationTier(motion *creatureMotion) {
 	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldBytes1: full})
 }
 
+// creatureSetStandState is Unit::SetStandState (Unit.cpp:10557-10570)
+// for creatures: the UNIT_FIELD_BYTES_1 stand-state byte write with
+// the merged values-update broadcast to existing observers (the
+// SetByteValue dirty-field leg, Object.cpp:712-725 — unchanged byte
+// sends nothing), then the NOT_SEATED strip when the new state counts
+// as standing. The player-only SMSG_STANDSTATE_UPDATE leg is N/A.
+// Callers must not hold motionMu.
+func (s *Server) creatureSetStandState(motion *creatureMotion, st uint8) {
+	s.creatureWriteStandByte(motion, st, true)
+}
+
+// creatureStandByte reads the live UNIT_FIELD_BYTES_1 stand-state
+// byte: the motion override while known, else the addon-seeded cache.
+func (s *Server) creatureStandByte(motion *creatureMotion) uint8 {
+	if s == nil || motion == nil {
+		return 0
+	}
+	s.motionMu.Lock()
+	if motion.StandStateKnown {
+		st := motion.StandState
+		s.motionMu.Unlock()
+		return st
+	}
+	known, cache := motion.bytes1CacheKnown, motion.bytes1Cache
+	s.motionMu.Unlock()
+	if !known {
+		cache = s.creatureTemplateBytes1(motion)
+		s.motionMu.Lock()
+		if !motion.bytes1CacheKnown {
+			motion.bytes1Cache, motion.bytes1CacheKnown = cache, true
+		}
+		s.motionMu.Unlock()
+	}
+	return uint8(cache & 0xFF)
+}
+
+// creatureWriteStandByte is the shared byte-write + merged broadcast
+// tail; strip=false is the raw SetByteFlag/RemoveByteFlag shape
+// (SmartAI bytes1 actions), which carries no NOT_SEATED leg.
+func (s *Server) creatureWriteStandByte(motion *creatureMotion, st uint8, strip bool) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	if !motion.bytes1CacheKnown {
+		s.motionMu.Unlock()
+		cache := s.creatureTemplateBytes1(motion)
+		s.motionMu.Lock()
+		if !motion.bytes1CacheKnown {
+			motion.bytes1Cache, motion.bytes1CacheKnown = cache, true
+		}
+	}
+	live := uint8(motion.bytes1Cache & 0xFF)
+	if motion.StandStateKnown {
+		live = motion.StandState
+	}
+	motion.StandState, motion.StandStateKnown = st, true
+	full := motion.bytes1Cache&0xFFFFFF00 | uint32(st)
+	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+	s.motionMu.Unlock()
+	if strip && unitIsStandState(st) {
+		s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagNotSeated)
+	}
+	if live != st {
+		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldBytes1: full})
+	}
+}
+
 // creatureSetAnimationTier is Unit::SetAnimationTier (Unit.cpp:10585-10590):
 // creatures only, SetByteValue(UNIT_FIELD_BYTES_1, UNIT_BYTES_1_OFFSET_ANIM_TIER,
 // tier). The UpdateSplineMovement arrival arm (Unit.cpp:526-533) applies the
@@ -1760,7 +1845,7 @@ func (s *Server) creatureSetAnimationTier(motion *creatureMotion, tier int) {
 	s.motionMu.Lock()
 	if !motion.bytes1CacheKnown {
 		s.motionMu.Unlock()
-		cache := s.creatureTemplateBytes1(uint32(motion.GUID & 0xFFFFFF))
+		cache := s.creatureTemplateBytes1(motion)
 		s.motionMu.Lock()
 		if !motion.bytes1CacheKnown {
 			motion.bytes1Cache, motion.bytes1CacheKnown = cache, true

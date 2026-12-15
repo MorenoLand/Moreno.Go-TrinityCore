@@ -446,7 +446,12 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["SendChatMessageToPlayer"] = func(_ context.Context, args []any) ([]any, error) {
 		return s.server.luaSendChatMessageToPlayer(state.GUID, s.chatTag(), s.player.Name, args)
 	}
-	methods["GetGender"] = luaNoArgs(func() any { return state.Gender })
+	methods["GetGender"] = luaNoArgs(func() any {
+		if state.DisplayGenderKnown {
+			return state.DisplayGender
+		}
+		return state.Gender
+	})
 	// GetDisplayId is Unit::GetDisplayId (Unit.h): the UNIT_FIELD_DISPLAYID
 	// read. Go computes the same value the update-values builder broadcasts
 	// (player_state.go): race male/female display by gender, overridden by
@@ -479,6 +484,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	// form display drops until the next shapeshift recalc, like DeMorph.
 	methods["InitDisplayIds"] = func(_ context.Context, _ []any) ([]any, error) {
 		state.TransformDisplayID = 0
+		state.TransformDisplayIDSet = false
+		state.DisplayGenderKnown = false
 		state.NativeDisplayIDOverride = 0
 		state.NativeDisplayIDOverrideSet = false
 		s.sendPlayerUpdate()
@@ -495,8 +502,12 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["DeMorph"] = func(_ context.Context, _ []any) ([]any, error) {
 		if state.NativeDisplayIDOverrideSet {
 			state.TransformDisplayID = state.NativeDisplayIDOverride
+			state.TransformDisplayIDSet = true
+			s.setPlayerDisplayGender(context.Background(), state, state.NativeDisplayIDOverride)
 		} else {
 			state.TransformDisplayID = 0
+			state.TransformDisplayIDSet = false
+			state.DisplayGenderKnown = false
 		}
 		s.sendPlayerUpdate()
 		return []any{}, nil
@@ -4702,6 +4713,8 @@ func (s *session) luaPlayer() *scripting.Object {
 			return nil, err
 		}
 		state.TransformDisplayID = id
+		state.TransformDisplayIDSet = true
+		s.setPlayerDisplayGender(context.Background(), state, id)
 		s.sendPlayerUpdate()
 		return nil, nil
 	}
@@ -5724,15 +5737,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if st > 9 {
 			return nil, fmt.Errorf("SetStandState requires a UNIT_STAND_STATE 0-9, got %d", st)
 		}
-		state.StandState = uint8(st)
-		if unitIsStandState(uint8(st)) {
-			s.removeAurasWithInterruptFlags(auraInterruptFlagNotSeated)
-		}
-		merged := uint32(st) | uint32(state.StandFlags)<<16
-		buf := protocol.NewBuffer(1)
-		buf.WriteU8(uint8(st))
-		_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), buf.Bytes(), true)
-		s.server.broadcastPlayerValuesUpdateFromSession(s, map[int]uint32{unitFieldBytes1: merged})
+		s.setStandState(uint8(st))
 		return nil, nil
 	}
 	// GetStandState is Unit::GetStandState (Unit.h:921): the
@@ -6816,6 +6821,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			return nil, err
 		}
 		s.scale = value
+		s.sendPlayerUpdate()
 		return nil, nil
 	}
 	methods["EmoteState"] = func(_ context.Context, args []any) ([]any, error) {
@@ -7193,9 +7199,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// GetComboPoints is the no-arg Unit::GetComboPoints overload
 	// (Unit.h:1579): the banked count regardless of target. GetComboTarget
 	// is the TRINITY arm (player->GetComboTarget()): the banked unit as a
-	// Lua object, nil when nothing is banked. ClearComboPoints keeps the
-	// C++ RemoveAurasByType(SPELL_AURA_RETAIN_COMBO_POINTS) arm
-	// (Unit.cpp:10674-10687) that the internal session clear skips.
+	// Lua object, nil when nothing is banked. ClearComboPoints is
+	// Unit::ClearComboPoints (Unit.cpp:10674-10687) via the gated
+	// session clear (retain-aura strip inside, after the no-target
+	// early return).
 	methods["AddComboPoints"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 2 {
 			return nil, fmt.Errorf("AddComboPoints requires a target and a count")
@@ -7216,7 +7223,6 @@ func (s *session) luaPlayer() *scripting.Object {
 		return nil, nil
 	}
 	methods["ClearComboPoints"] = func(_ context.Context, _ []any) ([]any, error) {
-		s.removeAurasByType(spellAuraRetainComboPoints)
 		s.clearSessionComboPoints()
 		return nil, nil
 	}

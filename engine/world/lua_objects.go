@@ -299,6 +299,12 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	}
 	methods["GetEntry"] = luaNoArgs(func() any { return state.Entry })
 	methods["GetDisplayId"] = luaNoArgs(func() any { return state.DisplayID })
+	methods["GetGender"] = luaNoArgs(func() any {
+		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
+			return motion.DisplayGender
+		}
+		return uint8(0)
+	})
 	// GetNativeDisplayId is Unit::GetNativeDisplayId (Unit.h:1474):
 	// the live motion native when the motion is up (a handler
 	// SetNativeDisplayId override wins), else the spawn model this
@@ -1499,13 +1505,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return nil, nil
 		}
-		s.server.motionMu.Lock()
-		motion.StandState = uint8(st)
-		motion.StandStateKnown = true
-		s.server.motionMu.Unlock()
-		if unitIsStandState(uint8(st)) {
-			s.server.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagNotSeated)
-		}
+		s.server.creatureSetStandState(motion, uint8(st))
 		return nil, nil
 	}
 	// SetSheath is Unit::SetSheath (Unit.h:903) over the live
@@ -1905,41 +1905,10 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return nil, nil
 		}
-		fields := map[int]uint32{unitFieldDisplayID: id}
-		var boundingRadius, combatReach float64
-		if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-			var br, cr sql.NullFloat64
-			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", id).Scan(&br, &cr); err == nil {
-				if br.Valid && br.Float64 > 0 {
-					boundingRadius = br.Float64
-				}
-				if cr.Valid && cr.Float64 > 0 {
-					combatReach = cr.Float64
-				}
-			}
-		}
-		s.server.motionMu.Lock()
-		motion.DisplayID = id
-		motion.DisplayIDKnown = true
-		scale := motion.BaseScale
-		if motion.ScriptScaleKnown {
-			scale = motion.ScriptScale
-		}
-		if scale <= 0 {
-			scale = 1
-		}
-		if boundingRadius > 0 {
-			fields[unitFieldBoundingRadius] = math.Float32bits(float32(boundingRadius) * scale)
-		}
-		if combatReach > 0 {
-			fields[unitFieldCombatReach] = math.Float32bits(float32(combatReach) * scale)
-			motion.CombatReach = float32(combatReach) * scale
-		}
-		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-		s.server.motionMu.Unlock()
-		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, fields)
+		s.server.setMotionDisplayID(ctx, motion, id)
 		return nil, nil
 	}
+
 	// SetLevel is the session-creature twin of the handler binding
 	// (UnitMethods.h:1569, Unit.cpp:9539): the UNIT_FIELD_LEVEL write
 	// and broadcast; no stat recompute runs, creature stats come
@@ -2608,35 +2577,19 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if err != nil {
 			return nil, err
 		}
-		s.server.motionMu.Lock()
-		motion := s.server.findCreatureMotionLocked(state.Map, state.InstanceID, state.GUID)
-		if motion == nil || motion.Entry != state.Entry {
-			s.server.motionMu.Unlock()
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
 			return nil, nil
 		}
 		if scale <= 0 {
-			motion.ScriptScale = 0
-			motion.ScriptScaleKnown = false
-		} else {
-			motion.ScriptScale = scale
-			motion.ScriptScaleKnown = true
+			s.server.motionMu.Lock()
+			scale = motion.BaseScale
+			s.server.motionMu.Unlock()
+			if scale <= 0 {
+				scale = 1
+			}
 		}
-		base := motion.BaseScale
-		if motion.ScriptScaleKnown {
-			base = motion.ScriptScale
-		}
-		if base <= 0 {
-			base = 1
-		}
-		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-		key := creatureAuraKeyForMotion(motion)
-		s.server.motionMu.Unlock()
-		effective := float64(base) + float64(s.server.creatureAuraScaleSum(key))/100
-		if effective < 0.01 {
-			effective = 0.01
-		}
-		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
-			map[int]uint32{objectFieldScale: math.Float32bits(float32(effective))})
+		s.server.creatureSetObjectScale(motion, scale)
 		return nil, nil
 	}
 	methods["SendBroadcastMessage"] = s.luaMessageMethod()
@@ -3236,6 +3189,15 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	methods["ClearThreatList"] = func(_ context.Context, _ []any) ([]any, error) {
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil && motion.ThreatMgr != nil {
 			motion.ThreatMgr.ClearThreat()
+		}
+		return nil, nil
+	}
+	// ClearComboPointHolders is the session-surface twin of the
+	// handler-surface bridge (lua_creature_events.go):
+	// Unit::ClearComboPointHolders (Unit.cpp:10722-10726).
+	methods["ClearComboPointHolders"] = func(_ context.Context, _ []any) ([]any, error) {
+		if s.server != nil {
+			s.server.clearComboPointHolders(state.GUID)
 		}
 		return nil, nil
 	}

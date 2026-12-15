@@ -163,9 +163,12 @@ type creatureMotion struct {
 	ShapeshiftForm        uint8  // UNIT_FIELD_BYTES_2 byte 3 live value: Unit::SetShapeshiftForm (Unit.cpp:9159-9162), written by the MOD_SHAPESHIFT aura apply/remove legs (applyCreatureShapeshiftAura / syncCreatureShapeshiftForm, shapeshift.go); addon bytes2 byte 3 is forced 0 at load (Creature.cpp:2668), so only a live aura sets it
 	ShapeshiftFormKnown   bool   // latched once a shapeshift aura set/cleared the form, so the spawn overlay forces bytes2 into the update mask even after shifting back to FORM_NONE
 	DisplayID             uint32 // UNIT_FIELD_DISPLAYID live value: Lua CreatureMethods::SetDisplayId (Unit::SetDisplayId twin, Unit.cpp:10601), init from template model at spawn
-	DisplayIDKnown        bool   // set by the event-surface SetDisplayId bridge; gates the motion->spawn overlay so untouched creatures keep the DB/game-event value
-	NativeDisplayID       uint32 // UNIT_FIELD_NATIVEDISPLAYID live value: Lua UnitMethods::GetNativeDisplayId/SetNativeDisplayId (Unit.h:1474/1476), init from template model at spawn; DeMorph restores DisplayID to this value
-	Mount                 uint32 // UNIT_FIELD_MOUNTDISPLAYID live value: Lua CreatureMethods::Mount/Dismount (Unit::Mount/Unit::Dismount twin), init from template mount at spawn
+	DisplayGender         uint8  // UNIT_FIELD_BYTES_0 gender byte from SetDisplayId model info (Unit.cpp:10605-10606)
+	DisplayGenderKnown    bool
+	BoundingRadius        float32 // live UNIT_FIELD_BOUNDINGRADIUS from the SetDisplayId fold
+	DisplayIDKnown        bool    // set by the event-surface SetDisplayId bridge; gates the motion->spawn overlay so untouched creatures keep the DB/game-event value
+	NativeDisplayID       uint32  // UNIT_FIELD_NATIVEDISPLAYID live value: Lua UnitMethods::GetNativeDisplayId/SetNativeDisplayId (Unit.h:1474/1476), init from template model at spawn; DeMorph restores DisplayID to this value
+	Mount                 uint32  // UNIT_FIELD_MOUNTDISPLAYID live value: Lua CreatureMethods::Mount/Dismount (Unit::Mount/Unit::Dismount twin), init from template mount at spawn
 	MountKnown            bool
 	ScriptRunRate         float32 // m_speed_rate[MOVE_RUN] script override: Lua CreatureMethods::SetSpeedRate (Unit::SetSpeedRate twin, Unit.cpp:8821), replaces the aura fold while known; rate is a multiplier on base move speed
 	ScriptRunRateKnown    bool
@@ -800,12 +803,13 @@ type creatureMotion struct {
 	// Server.auraMu; cleared on JUST_DIED (Unit.cpp:8928).
 	diminishing diminishingStore
 
-	ThreatMgr    *ThreatManager
-	extraAttacks uint32 // Unit::m_extraAttacks (Unit.h:802) — banked SPELL_EFFECT_ADD_EXTRA_ATTACKS swings, the creature twin of session.extraAttacks
-	comboPoints  int8   // Unit::m_comboPoints (Unit.h:1580) — banked combo points from SPELL_EFFECT_ADD_COMBO_POINTS gains, the creature twin of session.comboPoints; the owner is notified via SMSG_PET_UPDATE_COMBO_POINTS (Unit::SendComboPoints, Unit.cpp:10702)
-	comboTarget  uint64 // Unit::m_comboTarget — GUID the banked combo points sit on
-	BossAI       BossAI
-	ScriptName   string
+	ThreatMgr      *ThreatManager
+	extraAttacks   uint32    // Unit::m_extraAttacks (Unit.h:802) — banked SPELL_EFFECT_ADD_EXTRA_ATTACKS swings, the creature twin of session.extraAttacks
+	comboPoints    int8      // Unit::m_comboPoints (Unit.h:1580) — banked combo points from SPELL_EFFECT_ADD_COMBO_POINTS gains, the creature twin of session.comboPoints; the owner is notified via SMSG_PET_UPDATE_COMBO_POINTS (Unit::SendComboPoints, Unit.cpp:10702)
+	comboTarget    uint64    // Unit::m_comboTarget — GUID the banked combo points sit on
+	wolverineUntil time.Time // REACTIVE_WOLVERINE_BITE deadline (Unit.cpp:10337); expiry clears combo points
+	BossAI         BossAI
+	ScriptName     string
 	// LastUsedScriptID is WorldObject::LastUsedScriptID (Object.h:511),
 	// banked at load (Creature.cpp:651) and refreshed by the gossip
 	// script-reload guard (MiscHandler.cpp:165-173). LastUsedScriptIDKnown
@@ -10808,20 +10812,40 @@ func (s *Server) creatureIsPolymorphed(motion *creatureMotion) bool {
 	}
 	key := creatureAuraKeyForMotion(motion)
 	s.auraMu.Lock()
-	defer s.auraMu.Unlock()
+	var transforms []*activeAura
 	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraTransform {
+		// EffectMask scan, not the stored first-effect AuraType:
+		// polymorph-specific spells carry MOD_CONFUSE on effect 0
+		// (the SPELL_SPECIFIC_MAGE_POLYMORPH classifier) and
+		// TRANSFORM on a later effect.
+		if aura == nil || aura.Stopped || !s.auraHasEffectType(aura, spellAuraTransform) {
 			continue
 		}
-		spell, found, err := s.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		if spellSpecific(spell, s.spellFirstRank) == spellSpecificMagePolymorph {
-			return true
-		}
+		transforms = append(transforms, aura)
 	}
-	return false
+	s.auraMu.Unlock()
+	// Active transform (m_transformSpell): application order by
+	// ApplySeq, positive never overwrites negative
+	// (SpellAuraEffects.cpp:1918-1924).
+	sort.Slice(transforms, func(i, j int) bool { return transforms[i].ApplySeq < transforms[j].ApplySeq })
+	var active *activeAura
+	activeNegative := false
+	for _, aura := range transforms {
+		positive := s.auraApplicationPositive(aura, motion.GUID, motion.Map, motion.InstanceID)
+		if positive && activeNegative {
+			continue
+		}
+		active = aura
+		activeNegative = !positive
+	}
+	if active == nil {
+		return false
+	}
+	spell, found, err := s.Data.Spell(active.SpellID)
+	if err != nil || !found {
+		return false
+	}
+	return spellSpecific(spell, s.spellFirstRank) == spellSpecificMagePolymorph
 }
 
 // creatureMoveInLOSSightRange is the proximity radius of the
@@ -18885,6 +18909,7 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 		s.clearCreatureAuras(auraKey)
 		s.removeCreatureAttackers(motion.Map, motion.InstanceID, motion.GUID)
 		s.removeThreatVictimFromAllLists(motion.Map, motion.InstanceID, motion.GUID)
+		s.clearCreatureComboPoints(motion)
 		s.clearComboPointHolders(motion.GUID)
 	}
 }

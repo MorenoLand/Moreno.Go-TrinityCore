@@ -72,7 +72,6 @@ func (s *session) sweepReactiveTimers() {
 		}
 		s.reactiveUntil[i] = time.Time{}
 		if i == reactiveOverpower && s.player.Class == 1 { // CLASS_WARRIOR
-			s.removeAurasByType(spellAuraRetainComboPoints)
 			s.clearSessionComboPoints()
 		}
 	}
@@ -93,7 +92,6 @@ func (s *session) clearAllReactives() {
 		s.reactiveUntil[i] = time.Time{}
 	}
 	if s.player.Class == 1 { // CLASS_WARRIOR
-		s.removeAurasByType(spellAuraRetainComboPoints)
 		s.clearSessionComboPoints()
 	}
 }

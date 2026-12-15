@@ -8096,12 +8096,12 @@ func (s *session) sessionComboPoints(targetGUID uint64) uint8 {
 		return 0
 	}
 	if targetGUID == 0 {
-		return s.comboPoints
+		return uint8(s.comboPoints)
 	}
 	if s.comboTargetGUID != targetGUID {
 		return 0
 	}
-	return s.comboPoints
+	return uint8(s.comboPoints)
 }
 
 // sendComboPointsUpdate mirrors the player arm of Unit::SendComboPoints
@@ -8115,13 +8115,13 @@ func (s *session) sendComboPointsUpdate() {
 	}
 	packet := protocol.NewBuffer(packedGUIDSize(s.comboTargetGUID) + 1)
 	packet.WritePackedGUID(s.comboTargetGUID)
-	packet.WriteU8(s.comboPoints)
+	packet.WriteU8(uint8(s.comboPoints))
 	_ = s.write(uint16(protocol.OpcodeSMSG_UPDATE_COMBO_POINTS), packet.Bytes(), true)
 }
 
 // addSessionComboPoints mirrors Unit::AddComboPoints (Unit.cpp:10655-10673):
-// a new target resets the bank to count, the same target adds clamped to
-// a new target resets the bank to count, the same target adds clamped to
+// a new target resets the bank to count (unclamped, int8 m_comboPoints),
+// the same target adds clamped to
 // 0-5, and the client is notified. The m_comboPointHolders reverse index
 // is swept by clearComboPointHolders on target death, logout, and duel
 // end instead.
@@ -8131,7 +8131,7 @@ func (s *session) addSessionComboPoints(targetGUID uint64, count int8) {
 	}
 	if targetGUID != 0 && targetGUID != s.comboTargetGUID {
 		s.comboTargetGUID = targetGUID
-		s.comboPoints = uint8(count)
+		s.comboPoints = count
 	} else {
 		total := int16(s.comboPoints) + int16(count)
 		if total > 5 {
@@ -8140,7 +8140,7 @@ func (s *session) addSessionComboPoints(targetGUID uint64, count int8) {
 		if total < 0 {
 			total = 0
 		}
-		s.comboPoints = uint8(total)
+		s.comboPoints = int8(total)
 	}
 	s.sendComboPointsUpdate()
 }
@@ -41314,10 +41314,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	if auraInterruptFlags&auraInterruptFlagNotSeated != 0 && s.player != nil {
 		st := s.player.StandState
 		if st != 1 && st != 2 && !(st >= 4 && st <= 6) {
-			s.player.StandState = 1 // UNIT_STAND_STATE_SIT
-			standBuf := protocol.NewBuffer(1)
-			standBuf.WriteU8(1)
-			_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), standBuf.Bytes(), true)
+			s.setStandState(1) // UNIT_STAND_STATE_SIT
 			s.sendPlayerUpdate()
 		}
 	}
@@ -42183,8 +42180,19 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	if spellID == 42016 && s.player != nil && s.player.MountDisplayID == 16314 {
 		s.restoreMountDisplayFromMountedAura(context.Background())
 	}
-	if (wasTransform || wasShapeshift) && s.player != nil {
+	// Shapeshift remove restores only when the removed form had a
+	// model (SpellAuraEffects.cpp:1807-1808); transform remove
+	// always restores (:2114).
+	if s.player != nil && (wasTransform || (wasShapeshift && (s.server == nil || shapeshiftFormDisplayID(s.server.Data, s.player, removedShapeshiftForm, spellID) != 0))) {
 		s.refreshTransformDisplay(context.Background())
+	}
+	// HandleAuraModScale remove leg: RecalculateObjectScale overwrites
+	// any SetObjectScale script value with native + remaining sum
+	// (the builder's aura fold once s.scale clears).
+	if s.server != nil && s.server.Data != nil {
+		if rspell, found, rerr := s.server.Data.Spell(spellID); rerr == nil && found && (spellHasAura(rspell, spellAuraModScale) || spellHasAura(rspell, spellAuraModScale2)) {
+			s.scale = 0
+		}
 	}
 	// Player::SetShapeshiftForm remove leg (Player.cpp:21809-21811): losing
 	// the form re-runs the AP/damage pair; mirror with the wholesale
@@ -46203,10 +46211,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		if spell.AuraInterruptFlags&auraInterruptFlagNotSeated != 0 && targetSess.player != nil {
 			st := targetSess.player.StandState
 			if st != 1 && st != 2 && !(st >= 4 && st <= 6) {
-				targetSess.player.StandState = 1 // UNIT_STAND_STATE_SIT
-				standBuf := protocol.NewBuffer(1)
-				standBuf.WriteU8(1)
-				_ = targetSess.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), standBuf.Bytes(), true)
+				targetSess.setStandState(1) // UNIT_STAND_STATE_SIT
 				targetSess.sendPlayerUpdate()
 			}
 		}
@@ -47425,6 +47430,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		UsingCharges: creatureMaxCharges != 0,
 		CritChance:   s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask)),
 	}
+	// Fresh record Amounts/BaseAmounts for this effect (boss_ai.go
+	// freshAmounts precedent): without it every Amounts fold
+	// (creatureAuraTypeSum, scale included) read a session-applied
+	// creature aura as zero until a re-apply merge.
+	refreshLaterAuraEffectBasepoints(aura, spell, eff, amount)
 	s.server.activeCreatureAuras[targetKey][spell.ID] = aura
 	// UnitAura::_ApplyForTarget (SpellAuras.cpp:2624-2631): register
 	// the fresh application's DR group stack (auraMu held).
@@ -53446,6 +53456,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	wasFeignDeath := false
 	wasTransform := false
 	wasShapeshift := false
+	removedShapeshiftForm := uint8(0)
 	var removedLinkedTriggers []linkedTriggerRef
 	removedLinkedParentCaster := uint64(0)
 	wasQuestTame := false
@@ -53491,6 +53502,9 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				// from the REMAINING auras once this one is erased below.
 				wasTransform = s.server.auraHasEffectType(aura, spellAuraTransform)
 				wasShapeshift = s.server.auraHasEffectType(aura, spellAuraModShapeshift)
+				if miscValue, ok := auraEffectMiscValue(s.server.Data, aura, spellAuraModShapeshift); ok && miscValue >= 0 && miscValue <= 255 {
+					removedShapeshiftForm = uint8(miscValue)
+				}
 				// AuraEffect::HandlePhase remove leg
 				// (SpellAuraEffects.cpp:1581-1632): the aura is already
 				// erased below (Unit::_UnapplyAura erases before the
@@ -53563,7 +53577,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	if wasShapeshift {
 		s.server.syncCreatureShapeshiftForm(key)
 	}
-	if wasTransform || wasShapeshift {
+	if wasTransform || (wasShapeshift && creatureShapeshiftFormDisplayID(s.server.Data, removedShapeshiftForm, spellID) != 0) {
 		s.server.restoreCreatureDisplayID(context.Background(), key)
 	}
 	if finalTick != nil {
@@ -53852,6 +53866,44 @@ func (s *Server) removeCreatureAurasByTypeExcept(key creatureAuraKey, auraType u
 	}
 }
 
+// auraApplicationPositive is AuraApplication::IsPositive
+// (SpellAuras.cpp:127-163, _InitFlags): self-cast / unknown caster /
+// enemy caster reads negative when any applied effect is negative;
+// a friendly caster reads positive when any applied effect is
+// positive. Computed from the spell + caster because the stored
+// aura.Positive heuristic (isHarmfulAura) marks polymorph positive.
+func (s *Server) auraApplicationPositive(aura *activeAura, targetGUID uint64, mapID, instanceID uint32) bool {
+	if s == nil || aura == nil || s.Data == nil {
+		return aura != nil && aura.Positive
+	}
+	spell, found, err := s.Data.Spell(aura.SpellID)
+	if err != nil || !found {
+		return aura.Positive
+	}
+	friendly := false
+	if aura.CasterGUID != 0 && aura.CasterGUID != targetGUID {
+		if casterSess := s.findSessionByGUID(aura.CasterGUID); casterSess != nil {
+			friendly = s.playerFriendlyToTarget(casterSess, targetGUID)
+		} else if casterMotion := s.findCreatureMotion(mapID, instanceID, aura.CasterGUID); casterMotion != nil {
+			friendly = s.creatureFriendlyToTarget(casterMotion, targetGUID)
+		}
+	}
+	if !friendly {
+		for i := range spell.Effects {
+			if aura.EffectMask&(1<<uint(i)) != 0 && !spell.IsPositiveEffect(i) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := range spell.Effects {
+		if aura.EffectMask&(1<<uint(i)) != 0 && spell.IsPositiveEffect(i) {
+			return true
+		}
+	}
+	return false
+}
+
 // restoreCreatureDisplayID is Unit::RestoreDisplayId (Unit.cpp:10609-10653)
 // for creature targets: after a transform (56) or shapeshift (36) aura
 // leaves, the display re-derives from the REMAINING auras — the newest
@@ -53881,13 +53933,13 @@ func (s *Server) restoreCreatureDisplayID(ctx context.Context, key creatureAuraK
 	var shapeshift *displayAura
 	s.auraMu.Lock()
 	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		// auraEffectMiscValue: transform/shapeshift may sit on
 		// EFFECT_1/2, invisible to the stored AuraType/MiscValue.
 		if miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraTransform); ok {
-			transforms = append(transforms, displayAura{spellID: aura.SpellID, miscValue: miscValue, positive: aura.Positive, applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID})
+			transforms = append(transforms, displayAura{spellID: aura.SpellID, miscValue: miscValue, positive: s.auraApplicationPositive(aura, key.GUID, key.Map, key.InstanceID), applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID})
 		}
 		if miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraModShapeshift); ok {
 			if shapeshift == nil || aura.ApplySeq < shapeshift.applySeq {
@@ -53911,7 +53963,7 @@ func (s *Server) restoreCreatureDisplayID(ctx context.Context, key creatureAuraK
 		// A re-fired transform that sets no display (player-gated or
 		// unknown MiscValue==0 spell) returns without falling through —
 		// C++ returns right after the HandleEffect call (Unit.cpp:10637).
-		if displayID := s.creatureTransformDisplayID(ctx, key, m, picked.spellID, picked.miscValue, picked.casterGUID); displayID != 0 {
+		if displayID, sets := s.creatureTransformDisplayID(ctx, key, m, picked.spellID, picked.miscValue, picked.casterGUID); sets {
 			setCreatureDisplayID(ctx, s, m, displayID)
 		}
 		return
@@ -53944,34 +53996,34 @@ func (s *Server) restoreCreatureDisplayID(ctx context.Context, key creatureAuraK
 // return early for creatures and unknown MiscValue==0 spells hit the
 // switch default — so the caller leaves the display alone. A template with
 // no valid model likewise yields 0 rather than writing a 0 model.
-func (s *Server) creatureTransformDisplayID(ctx context.Context, key creatureAuraKey, m *creatureMotion, spellID uint32, miscValue int32, casterGUID uint64) uint32 {
+func (s *Server) creatureTransformDisplayID(ctx context.Context, key creatureAuraKey, m *creatureMotion, spellID uint32, miscValue int32, casterGUID uint64) (uint32, bool) {
 	if miscValue == 0 {
 		switch spellID {
 		case 42365: // Murloc costume
-			return 21723
+			return 21723, true
 		case 53806: // Pygmy Oil
-			return 22512
+			return 22512, true
 		case 65386, 65495: // Honor the Dead
 			if s.creatureNativeGenderIsMale(ctx, m) {
-				return 29203
+				return 29203, true
 			}
-			return 29204
+			return 29204, true
 		case 75532: // Darkspear Pride
 			if s.creatureNativeGenderIsMale(ctx, m) {
-				return 31737
+				return 31737, true
 			}
-			return 31738
+			return 31738, true
 		case 75531: // Gnomeregan Pride
 			if s.creatureNativeGenderIsMale(ctx, m) {
-				return 31654
+				return 31654, true
 			}
-			return 31655
+			return 31655, true
 		default:
-			return 0
+			return 0, false
 		}
 	}
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
-		return 0
+		return 0, false
 	}
 	var m1, m2, m3, m4 uint32
 	// The loadTransformDisplay player-twin query: the first non-zero
@@ -53980,7 +54032,7 @@ func (s *Server) creatureTransformDisplayID(ctx context.Context, key creatureAur
 	// with first-non-zero and the twin follows it). A missing template
 	// is the pig fallback (SpellAuraEffects.cpp:2064).
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(modelid1, 0), COALESCE(modelid2, 0), COALESCE(modelid3, 0), COALESCE(modelid4, 0) FROM creature_template WHERE entry = ?", uint32(miscValue)).Scan(&m1, &m2, &m3, &m4); err != nil {
-		return 16358
+		return 16358, true
 	}
 	for _, model := range []uint32{m1, m2, m3, m4} {
 		if model == 0 {
@@ -53998,13 +54050,15 @@ func (s *Server) creatureTransformDisplayID(ctx context.Context, key creatureAur
 					casterHasGlyph = s.creatureHasAura(casterMotion, 52648)
 				}
 				if casterHasGlyph {
-					return 26452
+					return 26452, true
 				}
 			}
 		}
-		return model
+		return model, true
 	}
-	return 0
+	// All-zero template models: ChooseDisplayId yields 0 and C++
+	// writes it (SpellAuraEffects.cpp:2074-2086).
+	return 0, true
 }
 
 // creatureNativeGenderIsMale reads the creature's native gender from
@@ -54052,6 +54106,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	wasFeignDeath := false
 	wasTransform := false
 	wasShapeshift := false
+	removedShapeshiftForm := uint8(0)
 	wasBindSight := false
 	bindSightCasterGUID := uint64(0)
 	bindSightTargetGUID := uint64(0)
@@ -54101,6 +54156,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				// from the REMAINING auras once this one is erased below.
 				wasTransform = s.auraHasEffectType(aura, spellAuraTransform)
 				wasShapeshift = s.auraHasEffectType(aura, spellAuraModShapeshift)
+				if miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraModShapeshift); ok && miscValue >= 0 && miscValue <= 255 {
+					removedShapeshiftForm = uint8(miscValue)
+				}
 				// AuraEffect::HandleFeignDeath creature remove leg
 				// (SpellAuraEffects.cpp:66): captured before the aura is deleted.
 				wasFeignDeath = aura.AuraType == spellAuraFeignDeath
@@ -54167,7 +54225,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	if wasShapeshift {
 		s.syncCreatureShapeshiftForm(key)
 	}
-	if wasTransform || wasShapeshift {
+	if wasTransform || (wasShapeshift && creatureShapeshiftFormDisplayID(s.Data, removedShapeshiftForm, spellID) != 0) {
 		s.restoreCreatureDisplayID(context.Background(), key)
 	}
 	if wasMounted && auraWasPresent {
@@ -55492,7 +55550,7 @@ func mirrorImageCreatorDisplayID(s *session, state *playerState) uint32 {
 			}
 		}
 	}
-	if state != nil && state.TransformDisplayID != 0 {
+	if state != nil && (state.TransformDisplayID != 0 || state.TransformDisplayIDSet) {
 		displayID = state.TransformDisplayID
 	}
 	return displayID

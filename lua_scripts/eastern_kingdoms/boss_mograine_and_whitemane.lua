@@ -55,8 +55,8 @@
 -- + MovementInform(28) arrival -> face Mograine -> 3s -> cast Scarlet
 -- Resurrection (9232) on him + SpellHitTarget(15) -> MograineResurrected
 -- (Talk SAY_WH_RESURRECT, reschedule heal/shield/smite, _canDie=true,
--- REACT_AGGRESSIVE). ClearComboPointHolders / ClearAllReactives have no
--- bridge (skipped, no observable Lua effect); the MoveChase-victim leg
+-- REACT_AGGRESSIVE). ClearComboPointHolders is PORTED in the fake-death
+-- arm; ClearAllReactives has no bridge (skipped); the MoveChase-victim leg
 -- of MograineResurrected rides the engine combat tick. JustEngagedWith's
 -- CallForHelp(VISIBLE_RANGE) + MoveIdle are PORTED in
 -- mograineEnterCombat (bridged lua_creature_events.go:1704/:2794),
@@ -294,8 +294,7 @@ end
 -- the damage; while !_canDie later lethal hits are also negated. After
 -- the resurrection _canDie is true again, so a further lethal hit kills
 -- him for real (C++ _fakeDeath stays latched, so no second fake-death).
--- ClearComboPointHolders / ClearAllReactives have no bridge and are
--- skipped (no observable Lua effect). Damage rewrite is the reliquary
+-- ClearAllReactives has no bridge and is skipped. Damage rewrite is the reliquary
 -- convention (return false, newDamage); combat timers keep firing
 -- while fake-dead, as in C++ (DamageTaken cancels no events).
 local function mograineDamageTaken(event, creature, attacker, damage)
@@ -318,6 +317,7 @@ local function mograineDamageTaken(event, creature, attacker, damage)
             whitemane:DoZoneInCombat()
         end
         creature:InterruptNonMeleeSpells(true)
+        creature:ClearComboPointHolders()
         creature:RemoveAllAuras()
         creature:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE + UNIT_FLAG_NON_ATTACKABLE)
         creature:SetStandState(UNIT_STAND_STATE_DEAD)

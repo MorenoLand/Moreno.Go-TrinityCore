@@ -4170,6 +4170,10 @@ func (s *session) groupPetStats(ctx context.Context, target *session) groupPetSt
 		hasMotion = true
 		entry, level, health, petType = int64(motion.Entry), int64(motion.Level), int64(motion.Health), int64(motion.PetType)
 		result.health, result.maxHealth = motion.Health, motion.MaxHealth
+		if motion.DisplayIDKnown {
+			// Pet::SetDisplayId group-model leg (Pet.cpp:2009-2011).
+			model = int64(motion.DisplayID)
+		}
 		result.powerType = uint8(motion.PowerType)
 		if motion.PowerType < uint32(len(motion.Powers)) {
 			result.currentPower = uint16(motion.Powers[motion.PowerType])

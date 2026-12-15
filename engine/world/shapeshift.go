@@ -601,42 +601,56 @@ func (s *session) removeOtherShapeshiftAuras(exceptSpellID uint32) {
 // the removePolymorphAura idiom: a live transform aura whose spell's
 // specific is SPELL_SPECIFIC_MAGE_POLYMORPH (Go records auras only for
 // known spells, subsuming the C++ GetSpellInfo null leg).
+// activeTransformAura derives Unit::m_transformSpell
+// (Unit.h:1477-1478) over the live set: HandleAuraTransform's apply
+// leg (SpellAuraEffects.cpp:1918-1924) never lets a positive
+// transform overwrite a negative one; every other apply wins.
+// loadedAuras slot order is the application-order approximation
+// (player auras carry no ApplySeq).
+func (s *session) activeTransformAura() *activeAura {
+	if s == nil || s.server == nil || s.player == nil {
+		return nil
+	}
+	var active *activeAura
+	activeNegative := false
+	for _, aura := range s.loadedAuras() {
+		if aura == nil || aura.Stopped || !s.activeAuraHasEffect(aura, spellAuraTransform) {
+			continue
+		}
+		positive := s.server.auraApplicationPositive(aura, s.playerGUID, s.player.Map, s.player.InstanceID)
+		if positive && activeNegative {
+			continue
+		}
+		active = aura
+		activeNegative = !positive
+	}
+	return active
+}
+
 func (s *session) isPolymorphed() bool {
-	if s == nil || s.server == nil || s.server.Data == nil {
+	if s == nil || s.server == nil || s.server.Data == nil || s.player == nil {
 		return false
 	}
-	for _, aura := range s.loadedAuras() {
-		if !s.activeAuraHasEffect(aura, spellAuraTransform) {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		if spellSpecific(spell, s.server.spellFirstRank) == spellSpecificMagePolymorph {
-			return true
-		}
+	aura := s.activeTransformAura()
+	if aura == nil {
+		return false
 	}
-	return false
+	spell, found, err := s.server.Data.Spell(aura.SpellID)
+	if err != nil || !found {
+		return false
+	}
+	return spellSpecific(spell, s.server.spellFirstRank) == spellSpecificMagePolymorph
 }
 
 func (s *session) removePolymorphAura() {
-	if s == nil || s.server == nil || s.server.Data == nil {
+	if s == nil || s.server == nil || s.server.Data == nil || s.player == nil {
 		return
 	}
-	for _, aura := range s.loadedAuras() {
-		if !s.activeAuraHasEffect(aura, spellAuraTransform) {
-			continue
-		}
-		spell, found, err := s.server.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		if spellSpecific(spell, s.server.spellFirstRank) == spellSpecificMagePolymorph {
-			s.expirePlayerAura(aura.SpellID)
-			return
-		}
+	if !s.isPolymorphed() {
+		return
 	}
+	// RemoveAurasDueToSpell(GetTransformSpell()): the active spell only.
+	s.expirePlayerAura(s.activeTransformAura().SpellID)
 }
 
 // furorProcChance mirrors the Furor lookup in

@@ -2468,6 +2468,16 @@ func (s *Server) petNeedToStopDisengage(ctx context.Context, motion *creatureMot
 
 // petCombatPursuitAndAttack handles pathing towards and attacking the pet's target.
 func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creatureMotion, owner *playerPos, now time.Time) {
+	// REACTIVE_WOLVERINE_BITE expiry (Unit.cpp:10794-10798).
+	s.motionMu.Lock()
+	wolverineExpired := motion.PetType == petTypeHunter && !motion.wolverineUntil.IsZero() && !now.Before(motion.wolverineUntil)
+	if wolverineExpired {
+		motion.wolverineUntil = time.Time{}
+	}
+	s.motionMu.Unlock()
+	if wolverineExpired {
+		s.clearCreatureComboPoints(motion)
+	}
 	// Look up target
 	targetGUID := motion.TargetGUID
 	var targetX, targetY, targetZ float32
@@ -3231,6 +3241,15 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		// pets glance like players (Unit.cpp:2276).
 		damage = glancingReducedDamage(damage, uint8(motion.Level), targetLevel)
 	case protocol.MeleeHitCrit:
+		// Hunter-pet attacker reactive (Unit.cpp:10334-10338): a crit
+		// banks a combo point on the victim and arms the 4000ms
+		// REACTIVE_WOLVERINE_BITE window; expiry clears the bank.
+		if motion.PetType == petTypeHunter {
+			s.grantCreatureComboPoints(motion, targetGUID, 1)
+			s.motionMu.Lock()
+			motion.wolverineUntil = now.Add(reactiveTimerStart)
+			s.motionMu.Unlock()
+		}
 		damage *= 2
 		// Unit::CalculateMeleeDamage MELEE_HIT_CRIT leg (Unit.cpp:1302-1319):
 		// the victim's 203, the attacker's 163 product by the NORMAL

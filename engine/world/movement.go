@@ -811,11 +811,7 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 	isSitState := standState == 1 || standState == 2 || (standState >= 4 && standState <= 6)
 	if !possessedMover && s.player.VehicleGUID == 0 && isSitState &&
 		info.Flags&(movementForward|movementBackward|movementStrafeLeft|movementStrafeRight|movementFalling|movementFallingFar|movementAscending|movementDescending|movementSplineElevation|movementTurnLeft|movementTurnRight|movementPitchUp|movementPitchDown) != 0 {
-		s.player.StandState = 0
-		s.removeAurasWithInterruptFlags(auraInterruptFlagNotSeated)
-		standBuf := protocol.NewBuffer(1)
-		standBuf.WriteU8(0)
-		_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), standBuf.Bytes(), true)
+		s.setStandState(0)
 		s.sendPlayerUpdate()
 	}
 	// MovementHandler.cpp:386-402 — a vehicle passenger's movement packet

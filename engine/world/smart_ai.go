@@ -6801,10 +6801,7 @@ func (s *Server) smartActionRemoveUnitFieldBytes1(ctx context.Context, motion *c
 		if tm == nil {
 			continue
 		}
-		s.motionMu.Lock()
-		tm.StandState &^= uint8(ev.row.actionParam1)
-		tm.StandStateKnown = true
-		s.motionMu.Unlock()
+		s.creatureWriteStandByte(tm, s.creatureStandByte(tm)&^uint8(ev.row.actionParam1), false)
 	}
 }
 
@@ -6897,10 +6894,7 @@ func (s *Server) smartActionSetUnitFieldBytes1(ctx context.Context, motion *crea
 		if tm == nil {
 			continue
 		}
-		s.motionMu.Lock()
-		tm.StandState |= flag
-		tm.StandStateKnown = true
-		s.motionMu.Unlock()
+		s.creatureWriteStandByte(tm, s.creatureStandByte(tm)|flag, false)
 	}
 }
 

@@ -375,7 +375,7 @@ func playerLuaDisplayID(s *session, state *playerState) uint32 {
 			}
 		}
 	}
-	if state.TransformDisplayID != 0 {
+	if state.TransformDisplayID != 0 || state.TransformDisplayIDSet {
 		displayID = state.TransformDisplayID
 	}
 	return displayID
@@ -592,6 +592,7 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 			state.CombatReach = math.Float32frombits(value)
 		case unitFieldDisplayID:
 			state.TransformDisplayID = value
+			state.TransformDisplayIDSet = true
 		case unitFieldMountDisplayID:
 			state.MountDisplayID = value
 		case unitFieldBytes1:
@@ -880,7 +881,6 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 			}
 		}
 		stored, _ := readLocked(index)
-		scaleKey := creatureAuraKeyForMotion(motion)
 		base := motion.BaseScale
 		if motion.ScriptScaleKnown {
 			base = motion.ScriptScale
@@ -890,11 +890,10 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 		}
 		s.motionMu.Unlock()
 		if index == objectFieldScale {
-			effective := float64(base) + float64(s.creatureAuraScaleSum(scaleKey))/100
-			if effective < 0.01 {
-				effective = 0.01
-			}
-			return map[int]uint32{objectFieldScale: math.Float32bits(float32(effective))}, stored != old, true
+			// Raw field write (SetFloatValue): the stored value is the
+			// field; no aura sum rides on top (RecalculateObjectScale
+			// is the only aura-fold writer).
+			return map[int]uint32{objectFieldScale: math.Float32bits(float32(base))}, stored != old, true
 		}
 		return map[int]uint32{index: stored}, stored != old, true
 	}

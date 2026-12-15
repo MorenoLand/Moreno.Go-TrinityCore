@@ -318,7 +318,7 @@ func (s *session) setStunnedPlayer(apply bool) {
 		s.player.Selection = 0
 		s.player.UnitFlags |= unitFlagStunned
 		s.rooted = true
-		s.player.StandState = 0 // UNIT_STAND_STATE_STAND
+		s.setStandState(0) // UNIT_STAND_STATE_STAND
 		s.interruptCurrentCast()
 		s.interruptCurrentChannel()
 		s.cancelAutoRepeatOnInterrupt()

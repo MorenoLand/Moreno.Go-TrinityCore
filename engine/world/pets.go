@@ -1416,6 +1416,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 		s.server.motionMu.Lock()
 		if pm := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, petGUID); pm != nil && pm.PetID == petID {
 			pm.Armor = petArmor
+			pm.BaseScale = petScale // Pet::GetNativeObjectScale band is the recalc base
 			pm.PetOwnerArmorBonus = ownerArmorBonus
 			// Guardian::UpdateStats (StatSystem.cpp:1266-1282) writes the
 			// aura-fed stats to UNIT_FIELD_STAT0+index at summon via
@@ -2026,6 +2027,7 @@ func (s *session) unsummonPet(ctx context.Context, mode uint8) {
 		s.server.removeNotOwnSingleTargetAuras(petGUID, s.player.Map, s.player.InstanceID, 0)
 		s.server.sweepOwnedAurasOnLeaveWorld(petGUID)
 		s.server.removeCreatureAttackers(s.player.Map, s.player.InstanceID, petGUID)
+		s.server.clearCreatureComboPoints(petMotion)
 		s.server.clearComboPointHolders(petGUID)
 		s.server.fireServerDeleteCreature(ctx, petMotion)
 	}

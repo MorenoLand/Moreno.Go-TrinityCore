@@ -66,7 +66,7 @@
 --     (MKII precedent, lua_creature_events.go:4875); PHASE_VOL7RON
 --     stand-DEAD + IsEncounterFinished + SELF_REPAIR 64383, phase read
 --     from the acuState mirror (set in DoAction 6/12). Stay-outs inside
---     it: SetAnimationTier(Ground) (no binding) and GetMotionMaster()->
+--     it: GetMotionMaster()->
 --     Clear() (no binding; MoveTo re-issues the motion). The C++ lethal
 --     leg also runs events.Reset; the Lua arm cancels the summon pumps
 --     on the lethal hit (tick 557) to match.
@@ -331,7 +331,7 @@ end
 
 -- C++ DamageTaken (:1127-1157), in C++ order. The health > 0 guard is
 -- the midnight form (ev9 can fire on an already-dead creature).
--- SetAnimationTier(Ground) has no bridge -- leg skipped, see header.
+-- SetAnimationTier(Ground) is PORTED (bridged lua_creature_events.go).
 -- PHASE_AERIAL_COMMAND_UNIT: MovePoint to WP_AERIAL_P4_POS via the
 -- MoveTo twin (the ev28 arrival below fires on completion);
 -- GetMotionMaster()->Clear() has no bridge (MoveTo re-issues).
@@ -350,6 +350,7 @@ local function aerialDamageTaken(event, creature, attacker, damage)
     creature:SetReactState(REACT_PASSIVE)
     creature:AttackStop()
     creature:SetDisableGravity(true)
+    creature:SetAnimationTier(0) -- AnimationTier::Ground (boss_mimiron.cpp:1135)
     creature:CastSpell(creature, SPELL_VEHICLE_DAMAGED, true)
     local st = acuState[guid]
     local phase = st and st.phase

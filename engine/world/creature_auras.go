@@ -1,6 +1,8 @@
 package world
 
 import (
+	"context"
+	"database/sql"
 	"math"
 	"sort"
 	"strings"
@@ -139,33 +141,9 @@ func creaturePhasePredicate(staticClause string, overrideGUIDs []uint32) (string
 // on the creature's live auras. The player half is auraObjectScale
 // (aura_unit.go); creatures floor at 0.01, not 0.1.
 func (s *Server) creatureAuraScaleSum(key creatureAuraKey) int32 {
-	if s == nil || key.GUID == 0 || s.Data == nil {
-		return 0
-	}
-	var sum int32
-	s.auraMu.Lock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped {
-			continue
-		}
-		spell, found, err := s.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if effect.Aura != spellAuraModScale && effect.Aura != spellAuraModScale2 {
-				continue
-			}
-			if index < len(aura.Amounts) {
-				sum += aura.Amounts[index]
-			}
-		}
-	}
-	s.auraMu.Unlock()
-	return sum
+	// GetTotalAuraModifier applies the Same Effect Stack Rule
+	// (Unit.cpp:4831-4855): gated per-type sums, not a raw total.
+	return s.creatureAuraTypeSum(key, spellAuraModScale) + s.creatureAuraTypeSum(key, spellAuraModScale2)
 }
 
 // recalculateCreatureObjectScale is Unit::RecalculateObjectScale
@@ -181,21 +159,64 @@ func (s *Server) recalculateCreatureObjectScale(motion *creatureMotion) {
 	}
 	s.motionMu.Lock()
 	base := motion.BaseScale
-	if motion.ScriptScaleKnown {
-		base = motion.ScriptScale
-	}
 	if base <= 0 {
 		base = 1
 	}
-	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	key := creatureAuraKeyForMotion(motion)
 	s.motionMu.Unlock()
 	effective := float64(base) + float64(s.creatureAuraScaleSum(key))/100
 	if effective < 0.01 {
 		effective = 0.01
 	}
-	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
-		map[int]uint32{objectFieldScale: math.Float32bits(float32(effective))})
+	// Recalc rebases on native scale: any SetObjectScale script value
+	// is overwritten by the recomputed field (Unit.cpp:10593-10598).
+	s.creatureSetObjectScale(motion, float32(effective))
+}
+
+// creatureSetObjectScale is Creature::SetObjectScale
+// (Creature.cpp:3199-3207): OBJECT_FIELD_SCALE_X plus bounding
+// radius / combat reach from the live display's model info (pet
+// branch 1.0 / 1.5), each times the scale, broadcast live. The
+// script-scale slot is the current-field twin GetScale reads.
+// Callers must not hold motionMu.
+func (s *Server) creatureSetObjectScale(motion *creatureMotion, scale float32) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	displayID := motion.DisplayID
+	isPet := motionIsPet(motion)
+	motion.ScriptScale, motion.ScriptScaleKnown = scale, true
+	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+	s.motionMu.Unlock()
+	fields := map[int]uint32{objectFieldScale: math.Float32bits(scale)}
+	var boundingRadius, combatReach float64
+	rowFound := false
+	if isPet {
+		boundingRadius, combatReach, rowFound = 1.0, 1.5, true
+	} else if displayID != 0 && s.WorldStore != nil && s.WorldStore.DB != nil {
+		var br, cr sql.NullFloat64
+		if err := s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", displayID).Scan(&br, &cr); err == nil {
+			rowFound = true
+			if br.Valid {
+				boundingRadius = br.Float64
+			}
+			if cr.Valid {
+				combatReach = cr.Float64
+			}
+		}
+	}
+	if rowFound {
+		if combatReach < 0.1 {
+			combatReach = 1.5
+		}
+		fields[unitFieldBoundingRadius] = math.Float32bits(float32(boundingRadius) * scale)
+		fields[unitFieldCombatReach] = math.Float32bits(float32(combatReach) * scale)
+		s.motionMu.Lock()
+		motion.CombatReach = float32(combatReach) * scale
+		s.motionMu.Unlock()
+	}
+	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, fields)
 }
 
 // creatureCanInstantCast mirrors the >=1000 arm of

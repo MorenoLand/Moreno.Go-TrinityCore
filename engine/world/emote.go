@@ -10,6 +10,29 @@ import (
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
+// setStandState is Unit::SetStandState (Unit.cpp:10557-10570) for
+// players: the UNIT_FIELD_BYTES_1 stand-state byte write, the
+// NOT_SEATED strip when the new state counts as standing
+// (IsStandState), SMSG_STANDSTATE_UPDATE to the player, and the
+// merged bytes1 values update to observers (stand flags byte 2
+// preserved). Callers keep their own sendPlayerUpdate refreshes.
+func (s *session) setStandState(state uint8) {
+	if s == nil || s.player == nil {
+		return
+	}
+	s.player.StandState = state
+	if unitIsStandState(state) {
+		s.removeAurasWithInterruptFlags(auraInterruptFlagNotSeated)
+	}
+	buf := protocol.NewBuffer(1)
+	buf.WriteU8(state)
+	_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), buf.Bytes(), true)
+	if s.server != nil {
+		merged := uint32(state) | uint32(s.player.StandFlags)<<16
+		s.server.broadcastPlayerValuesUpdateFromSession(s, map[int]uint32{unitFieldBytes1: merged})
+	}
+}
+
 func (s *session) handleStandStateChange(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil || len(payload) < 4 {
 		return true
@@ -26,24 +49,7 @@ func (s *session) handleStandStateChange(ctx context.Context, payload []byte) bo
 	default:
 		return true
 	}
-	s.player.StandState = uint8(state)
-	// Reference: Unit::SetStandState (Unit.cpp:10557-10569). A stand
-	// state (Unit::IsStandState, Unit.cpp:10551-10555 — of the four
-	// client-sendable states only STAND counts) breaks auras flagged
-	// AURA_INTERRUPT_FLAG_NOT_SEATED (food/drink).
-	if unitIsStandState(uint8(state)) {
-		s.removeAurasWithInterruptFlags(auraInterruptFlagNotSeated)
-	}
-	// SetByteValue(UNIT_FIELD_BYTES_1, UNIT_BYTES_1_OFFSET_STAND_STATE, state)
-	// touches only the stand-state byte; the stand flags in byte 2 are
-	// preserved. C++ sends SMSG_STANDSTATE_UPDATE directly to the player
-	// (Unit.cpp:10564-10568); the byte value reaches other clients through
-	// the normal values-update flow.
-	merged := uint32(state) | uint32(s.player.StandFlags)<<16
-	buf := protocol.NewBuffer(1)
-	buf.WriteU8(uint8(state))
-	_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), buf.Bytes(), true)
-	s.server.broadcastPlayerValuesUpdateFromSession(s, map[int]uint32{unitFieldBytes1: merged})
+	s.setStandState(uint8(state))
 	s.debug("stand state changed", "account", s.accountName, "state", state)
 	return true
 }
@@ -58,15 +64,7 @@ func (s *session) standPlayerUp() bool {
 	if s == nil || s.player == nil || unitIsStandState(s.player.StandState) {
 		return false
 	}
-	s.player.StandState = 0
-	s.removeAurasWithInterruptFlags(auraInterruptFlagNotSeated)
-	buf := protocol.NewBuffer(1)
-	buf.WriteU8(0)
-	_ = s.write(uint16(protocol.OpcodeSMSG_STANDSTATE_UPDATE), buf.Bytes(), true)
-	if s.server != nil {
-		merged := uint32(s.player.StandFlags) << 16
-		s.server.broadcastPlayerValuesUpdateFromSession(s, map[int]uint32{unitFieldBytes1: merged})
-	}
+	s.setStandState(0)
 	s.sendPlayerUpdate()
 	return true
 }
