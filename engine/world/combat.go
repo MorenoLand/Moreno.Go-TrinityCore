@@ -1946,10 +1946,10 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// resist (Unit.cpp:1513-1515), so an armor-zeroed hit grants
 		// no factor rage — and an in-flight victim grants none either,
 		// since DealMeleeDamage returns before DealDamage (Unit.cpp:1471).
-		if playerPowerType(s.player) == powerRage && damage+absorbedDmg > 0 && !victimInFlight {
-			factor := uint32(float64(attTime) / 1000.0 * 3.5)
+		if playerPowerType(s.player) == powerRage && damage+absorbedDmg > 0 && !victimInFlight && !(vicSess != nil && vicSess.godCheatActive()) {
+			factor := uint32(float32(attTime) / 1000.0 * 3.5)
 			if attType == protocol.OffAttack {
-				factor = uint32(float64(attTime) / 1000.0 * 1.75)
+				factor = uint32(float32(attTime) / 1000.0 * 1.75)
 			}
 			if outcome == protocol.MeleeHitCrit {
 				factor *= 2
@@ -2230,6 +2230,12 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	}
 
 	if damage == 0 {
+		// Unit::DealDamage (Unit.cpp:815-819): rage from fully
+		// absorbed damage, creature victim arm (the player-victim
+		// arm ran above).
+		if !isPlayerVictim && absorbedDmg > 0 && s.server != nil {
+			s.server.grantCreatureRageFromDamageTaken(creatureAuraKeyForTarget(target), uint32(target.Level), absorbedDmg)
+		}
 		if s.server != nil && (isPlayerVictim || !s.server.isCreatureEvadingInInstance(s.player.Map, s.player.InstanceID, target.GUID)) {
 			s.server.triggerCreatureAggro(ctx, target.GUID, s.playerGUID, true)
 			s.server.engageAttackedTargetOwner(ctx, target.GUID, s.playerGUID)
@@ -2251,10 +2257,10 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 
 	// Eluna CREATURE_EVENT_ON_DAMAGE_TAKEN (9): fires before damage apply;
 	// handlers may rewrite damage via the second return (Unit::DealDamage,
-	// Unit.cpp:697-702). The damage==0 miss/dodge arm above already
-	// returned, matching C++ skipping DealDamage when damage, absorb and
-	// resist are all zero (Unit.cpp:1513); Go has no creature melee absorb
-	// model, so the remaining zero-damage cases are exactly the skipped ones.
+	// Unit.cpp:697-702). The damage==0 arm above already returned,
+	// matching C++ skipping DealDamage when damage, absorb and resist
+	// are all zero (Unit.cpp:1513) and paying the absorbed-rage leg
+	// (:815-819) when absorb alone carried the swing.
 	if s.server != nil {
 		if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, target.GUID); motion != nil {
 			damage = s.server.fireCreatureDamageTaken(ctx, motion, s.luaPlayer(), damage)
@@ -6002,34 +6008,131 @@ func (s *session) loadCombatTarget(ctx context.Context, guid uint64) (combatTarg
 	return s.server.loadCombatTargetForInstance(ctx, guid, s.player.Map, s.player.InstanceID)
 }
 
+// unitFactionID is GetFactionTemplateEntry()->Faction for a unit GUID:
+// the reputation faction id behind its faction template (creature
+// motion.Faction / player effective template are template ids, not
+// faction ids). 0 when unresolvable.
+func (sv *Server) unitFactionID(mapID, instanceID uint32, guid uint64) uint32 {
+	if sv == nil || guid == 0 || sv.Data == nil {
+		return 0
+	}
+	var templateID uint32
+	if sess := sv.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		templateID = sess.effectiveFactionTemplate(sess.player.Race)
+	} else if motion := sv.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+		sv.motionMu.Lock()
+		templateID = motion.Faction
+		sv.motionMu.Unlock()
+	}
+	if templateID == 0 {
+		return 0
+	}
+	tpl, found, err := sv.Data.FactionTemplate(templateID)
+	if err != nil || !found {
+		return 0
+	}
+	return tpl.Faction
+}
+
+// creatureAttackStop is Unit::AttackStop (Unit.cpp:5763-5789) for a
+// creature motion: clear the victim and broadcast SMSG_ATTACK_STOP.
+// Threat and combat state stay — AttackStop alone removes neither.
+func (sv *Server) creatureAttackStop(mapID, instanceID uint32, motion *creatureMotion) {
+	if sv == nil || motion == nil {
+		return
+	}
+	sv.motionMu.Lock()
+	victim := motion.TargetGUID
+	motion.TargetGUID = 0
+	motion.MeleeAttackSuppressed = false
+	sv.motionMu.Unlock()
+	if victim == 0 {
+		return
+	}
+	sv.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(motion.GUID, victim, false), mapID, instanceID, motion.GUID)
+	sv.clearCreatureVisualTarget(motion)
+}
+
+// stopAttacksForFaction is Unit::StopAttackFaction (Unit.cpp:13480-
+// 13530) for the player session, recursing into controlled minions.
+// factionID is a reputation faction id, compared against each unit's
+// GetFactionTemplateEntry()->Faction (unitFactionID). The npcbot leg
+// stays out (no bot entities); the PvE-ref EndCombat leg rides the
+// combatRefPartners approximation (mutual threat removal, no AI leave
+// hooks — Go has no ref objects).
 func (s *session) stopAttacksForFaction(ctx context.Context, factionID uint32) {
 	if s == nil || s.player == nil || factionID == 0 || s.server == nil {
 		return
 	}
-	if s.attackTarget != 0 {
-		if target, ok := s.getCombatTarget(ctx, s.attackTarget); ok && target.Faction == factionID {
-			_ = s.handleAttackStop()
+	s.server.unitStopAttackFaction(s.player.Map, s.player.InstanceID, s.playerGUID, factionID)
+}
+
+func (sv *Server) unitStopAttackFaction(mapID, instanceID uint32, guid uint64, factionID uint32) {
+	if sv == nil || guid == 0 || factionID == 0 {
+		return
+	}
+	sess := sv.findSessionByGUID(guid)
+	var motion *creatureMotion
+	if sess == nil || sess.player == nil {
+		sess = nil
+		motion = sv.findCreatureMotion(mapID, instanceID, guid)
+		if motion == nil {
+			return
 		}
 	}
-	stops := make([]uint64, 0)
-	s.server.motionMu.Lock()
-	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
-		if motion == nil || motion.TargetGUID != s.playerGUID || motion.Faction != factionID {
+	// Own victim leg (:13482-13494).
+	var victim uint64
+	if sess != nil {
+		victim = sess.attackTarget
+	} else {
+		sv.motionMu.Lock()
+		victim = motion.TargetGUID
+		sv.motionMu.Unlock()
+	}
+	if victim != 0 && sv.unitFactionID(mapID, instanceID, victim) == factionID {
+		if sess != nil {
+			_ = sess.handleAttackStop()
+			if sess.isNonMeleeSpellCast() {
+				sess.interruptCurrentCast()
+				sess.interruptCurrentChannel()
+				sess.cancelAutoRepeatOnInterrupt()
+			}
+			sess.sendAttackSwingCancelAttack()
+		} else {
+			sv.creatureAttackStop(mapID, instanceID, motion)
+			sv.interruptCreatureCast(motion)
+		}
+	}
+	// Attackers leg (:13496-13506): AttackStop only, no threat or
+	// combat-state clearing.
+	for _, attackerGUID := range sv.attackersOf(mapID, instanceID, guid) {
+		if sv.unitFactionID(mapID, instanceID, attackerGUID) != factionID {
 			continue
 		}
-		motion.TargetGUID = 0
-		motion.InCombat = false
-		motion.Moving = false
-		if motion.ThreatMgr != nil {
-			motion.ThreatMgr.RemoveThreat(s.playerGUID)
+		if as := sv.findSessionByGUID(attackerGUID); as != nil && as.player != nil {
+			_ = as.handleAttackStop()
+		} else if am := sv.findCreatureMotion(mapID, instanceID, attackerGUID); am != nil {
+			sv.creatureAttackStop(mapID, instanceID, am)
 		}
-		stops = append(stops, motion.GUID)
 	}
-	s.server.motionMu.Unlock()
-	for _, guid := range stops {
-		packet := buildAttackStop(guid, s.playerGUID, false)
-		_ = s.write(uint16(protocol.OpcodeSMSG_ATTACK_STOP), packet, true)
-		s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACK_STOP), packet, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+	// PvE combat refs leg (:13508-13513): EndCombat approximation —
+	// mutual threat removal for faction-matching partners.
+	for _, partnerGUID := range sv.combatRefPartners(mapID, instanceID, guid) {
+		if sv.unitFactionID(mapID, instanceID, partnerGUID) != factionID {
+			continue
+		}
+		sv.motionMu.Lock()
+		if pm := sv.findCreatureMotionLocked(mapID, instanceID, partnerGUID); pm != nil && pm.ThreatMgr != nil {
+			pm.ThreatMgr.RemoveThreat(guid)
+		}
+		if motion != nil && motion.ThreatMgr != nil {
+			motion.ThreatMgr.RemoveThreat(partnerGUID)
+		}
+		sv.motionMu.Unlock()
+	}
+	// Controlled minions recurse (:13515-13516).
+	for _, minion := range sv.controlledUnits(mapID, instanceID, guid) {
+		sv.unitStopAttackFaction(mapID, instanceID, minion.GUID, factionID)
 	}
 }
 
@@ -7419,6 +7522,14 @@ func duelDefeatOnDamage(victim *session, attackerPlayerGUID uint64, damage, heal
 		return false
 	}
 	victim.player.Health = 1
+	// Unit::DealDamage (Unit.cpp:918-923): the surviving-victim rage
+	// leg pays on the clamped damage (health-1) before the duel
+	// completes at :957-973. The absorbed addend is not carried into
+	// this helper; attacker == victim (environmental self-damage)
+	// pays nothing, matching the :919 gate.
+	if attackerPlayerGUID != victim.playerGUID && health > 1 {
+		victim.grantRageFromDamageTaken(context.Background(), health-1)
+	}
 	victim.sendPlayerUpdate()
 	if victim.server != nil {
 		opp := victim.server.findSessionByGUID(victim.duelPartner)

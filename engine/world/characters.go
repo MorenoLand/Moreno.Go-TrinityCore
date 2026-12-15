@@ -2476,7 +2476,7 @@ func (s *session) sendInitialPacketsBeforeAddToMap(ctx context.Context, state pl
 	if err := s.write(uint16(protocol.OpcodeSMSG_LOGIN_SET_TIME_SPEED), buildLoginSetTimeSpeed(time.Now()), true); err != nil {
 		return err
 	}
-	if err := s.write(uint16(protocol.OpcodeSMSG_SET_FORCED_REACTIONS), buildForcedReactions(s.loadedAuras()), true); err != nil {
+	if err := s.write(uint16(protocol.OpcodeSMSG_SET_FORCED_REACTIONS), s.buildForcedReactions(s.loadedAuras()), true); err != nil {
 		return err
 	}
 	return s.sendResyncRunes()

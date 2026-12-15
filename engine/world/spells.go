@@ -42435,7 +42435,6 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	wasSchoolImmunity := false
 	wasForcedReaction := false
 	forcedReactionFaction := uint32(0)
-	forcedReactionRank := uint32(0)
 	wasNoReagentUse := false
 	wasComprehendLanguage := false
 	wasForceMoveForward := false
@@ -42587,10 +42586,15 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			// the bit unconditionally here (no HasAuraType gate), matching
 			// this unguarded restore.
 			wasFactionAura = s.activeAuraHasEffect(aura, spellAuraModFaction)
-			wasForcedReaction = aura.AuraType == 139
-			if wasForcedReaction && aura.MiscValue >= 0 {
-				forcedReactionFaction = uint32(aura.MiscValue)
-				forcedReactionRank = aura.Amount
+			wasForcedReaction = s.activeAuraHasEffect(aura, 139)
+			if wasForcedReaction {
+				var forcedData *wotlk.Store
+				if s.server != nil {
+					forcedData = s.server.Data
+				}
+				if misc, ok := auraEffectMiscValue(forcedData, aura, 139); ok && misc >= 0 {
+					forcedReactionFaction = uint32(misc)
+				}
 			}
 			wasTransform = s.activeAuraHasEffect(aura, spellAuraTransform)
 			var shapeData *wotlk.Store
@@ -43082,19 +43086,12 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	}
 	if wasForcedReaction {
 		_ = s.sendForcedReactions()
-		if forcedReactionFaction != 0 {
-			rank := forcedReactionRank
-			for _, reputation := range s.player.Reputations {
-				if reputation.FactionID == forcedReactionFaction {
-					if current := uint32(reputationRank(int64(reputation.Standing))); current > rank {
-						rank = current
-					}
-					break
-				}
-			}
-			if rank >= 4 {
-				s.stopAttacksForFaction(context.Background(), forcedReactionFaction)
-			}
+		// HandleForceReaction remove leg (SpellAuraEffects.cpp:4786-
+		// 4788): stop only when the REAL rank (base + standing,
+		// GetReputationRank) is friendly — the removed aura's forced
+		// rank plays no part.
+		if forcedReactionFaction != 0 && reputationRank(int64(s.reputationStanding(forcedReactionFaction))) >= 4 {
+			s.stopAttacksForFaction(context.Background(), forcedReactionFaction)
 		}
 	}
 	// AuraEffect::HandleNoReagentUseAura remove leg
@@ -51231,8 +51228,12 @@ func (ts *session) applyPeriodicTickDamageToPlayer(dmg, targetHealth uint32, aur
 		return dmg
 	} else if !godNegated {
 		ts.player.Health -= dmg
-		// Unit::DealDamage (Unit.cpp:915-924): rage from damage received.
-		ts.grantRageFromDamageTaken(context.Background(), dmg)
+		// Unit::DealDamage (Unit.cpp:915-924): rage from damage
+		// received, gated on attacker != victim (:919) — a self-DoT
+		// pays nothing.
+		if aura.CasterGUID != ts.playerGUID {
+			ts.grantRageFromDamageTaken(context.Background(), dmg)
+		}
 		// Unit::DealDamage (Unit.cpp:906-913, 925-931): random durability
 		// loss — HIT TAKEN on the player victim; HIT DONE on the caster when
 		// it is the player itself (findSessionByGUID only resolves player
@@ -54084,11 +54085,14 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 				tappedFlags = motion.DynamicFlags
 			}
 			motion.Health = newHealth
-			// Unit::DealDamage (Unit.cpp:915-924): rage from damage received
-			// (creature victims; no absorbed model on this path).
-			if next, changed := s.server.addCreatureRageLocked(motion, motion.Level, dmg); changed {
-				rageChanged, rageNext = true, next
-				rageMapID, rageInstanceID, rageGUID = motion.Map, motion.InstanceID, motion.GUID
+			// Unit::DealDamage (Unit.cpp:915-924): rage from damage
+			// received (creature victims; no absorbed model on this
+			// path), gated on attacker != victim (:919).
+			if aura.CasterGUID != key.GUID {
+				if next, changed := s.server.addCreatureRageLocked(motion, motion.Level, dmg); changed {
+					rageChanged, rageNext = true, next
+					rageMapID, rageInstanceID, rageGUID = motion.Map, motion.InstanceID, motion.GUID
+				}
 			}
 			// Unit::DealDamage's threat add runs on the victim's pre-damage
 			// engagement state for the step-1 gate (ThreatManager.cpp:315-317):

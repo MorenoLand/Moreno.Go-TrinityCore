@@ -3454,6 +3454,27 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		}
 	}
 
+	// Unit::DealDamage (Unit.cpp:789-813): rage from damage dealt for
+	// a POWER_RAGE pet (scripted SetPowerType; stock pets are
+	// focus/energy/mana), main-hand factor doubled on crit. Skipped
+	// when DealDamage is not reached, for in-flight victims, and for
+	// god victims (the :735 return precedes the leg).
+	switch outcome {
+	case protocol.MeleeHitNormal, protocol.MeleeHitCrit, protocol.MeleeHitGlancing, protocol.MeleeHitCrushing, protocol.MeleeHitBlock:
+		if damage+absorbedDmg > 0 && !victimInFlight && !(isTargetPlayer && targetSess != nil && targetSess.godCheatActive()) {
+			factor := uint32(float32(motion.AttackTime) / 1000.0 * 3.5)
+			if outcome == protocol.MeleeHitCrit {
+				factor *= 2
+			}
+			s.motionMu.Lock()
+			next, changed := s.addCreatureRageDealtLocked(motion, motion.Level, damage+absorbedDmg, factor)
+			s.motionMu.Unlock()
+			if changed {
+				s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, map[int]uint32{unitFieldPower1 + powerRage: next})
+			}
+		}
+	}
+
 	asuPkt := protocol.BuildAttackerStateUpdateFull(motion.GUID, targetGUID, []protocol.AttackerStateUpdateDamage{{SchoolMask: swingSchool, Damage: damage, Absorb: absorbedDmg}}, overkill, hitInfo, targetState, blocked)
 	if isTargetPlayer && targetSess != nil {
 		// Unit::SendAttackStateUpdate: SendMessageToSet on the attacker — the

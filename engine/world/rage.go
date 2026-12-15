@@ -21,17 +21,19 @@ func rewardRagePoints(level, damage, weaponSpeedHitFactor uint32, attacker bool,
 	if level == 0 {
 		level = 1
 	}
-	lvl := float64(level)
+	// C++ computes in float (Unit.cpp:13451-13477); float64 diverges by
+	// one power unit in ~3.5% of inputs, so mirror the float32 math.
+	lvl := float32(level)
 	rageconversion := 0.0091107836*lvl*lvl + 3.225598133*lvl + 4.2652911
 	if level > 70 {
-		rageconversion += 13.27 * float64(level-70)
+		rageconversion += 13.27 * float32(level-70)
 	}
-	var addRage float64
+	var addRage float32
 	if attacker {
-		addRage = (float64(damage)/rageconversion*7.5 + float64(weaponSpeedHitFactor)) / 2
-		addRage += addRage * float64(rageFromDamageDealtPct) / 100
+		addRage = (float32(damage)/rageconversion*7.5 + float32(weaponSpeedHitFactor)) / 2
+		addRage += addRage * float32(rageFromDamageDealtPct) / 100
 	} else {
-		addRage = float64(damage) / rageconversion * 2.5
+		addRage = float32(damage) / rageconversion * 2.5
 		if berserkerRage {
 			addRage *= 2
 		}
@@ -40,7 +42,8 @@ func rewardRagePoints(level, damage, weaponSpeedHitFactor uint32, attacker bool,
 }
 
 // rageFromDamageDealtPct sums the attacker's SPELL_AURA_MOD_RAGE_FROM_DAMAGE_DEALT
-// (213) modifiers (Unit::RewardRage, Unit.cpp:13464, via GetTotalAuraModifier).
+// (213) modifiers (Unit::RewardRage, Unit.cpp:13464, via
+// GetTotalAuraModifier — every effect index, not just the primary).
 func (s *session) rageFromDamageDealtPct() int32 {
 	if s == nil || s.player == nil {
 		return 0
@@ -49,12 +52,63 @@ func (s *session) rageFromDamageDealtPct() int32 {
 	s.castMu.Lock()
 	defer s.castMu.Unlock()
 	for _, aura := range s.activeAuras {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraModRageFromDamageDealt {
+		if aura == nil || aura.Stopped {
 			continue
 		}
-		total += int32(aura.Amount)
+		if s.server != nil && s.server.Data != nil {
+			if spell, found, err := s.server.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == spellAuraModRageFromDamageDealt {
+						total += aura.Amounts[index]
+					}
+				}
+				continue
+			}
+		}
+		if aura.AuraType == spellAuraModRageFromDamageDealt {
+			total += int32(aura.Amount)
+		}
 	}
 	return total
+}
+
+// creatureRageAuraFolds reads a creature's 213 pct sum and Berserker
+// Rage (18499) presence for RewardRage. Callers hold motionMu, and
+// auraMu nests under it nowhere else, so the read TryLocks: a
+// contended aura store skips the folds rather than inverting the
+// lock order.
+func (sv *Server) creatureRageAuraFolds(motion *creatureMotion) (int32, bool) {
+	if sv == nil || motion == nil {
+		return 0, false
+	}
+	if !sv.auraMu.TryLock() {
+		return 0, false
+	}
+	defer sv.auraMu.Unlock()
+	var pct int32
+	berserker := false
+	for _, aura := range sv.activeCreatureAuras[creatureAuraKeyForMotion(motion)] {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		if aura.SpellID == spellBerserkerRage {
+			berserker = true
+		}
+		if sv.Data != nil {
+			if spell, found, err := sv.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == spellAuraModRageFromDamageDealt {
+						pct += aura.Amounts[index]
+					}
+				}
+				continue
+			}
+		}
+		if aura.AuraType == spellAuraModRageFromDamageDealt {
+			pct += int32(aura.Amount)
+		}
+	}
+	return pct, berserker
 }
 
 // hasBerserkerRage reports the victim-side Berserker Rage (18499) arm of
@@ -118,7 +172,8 @@ func (sv *Server) addCreatureRageLocked(motion *creatureMotion, level uint32, dm
 	if motion == nil || dmg == 0 || motion.PowerType != powerRage || motion.Health == 0 {
 		return 0, false
 	}
-	pts := rewardRagePoints(level, dmg, 0, false, 0, false)
+	_, berserker := sv.creatureRageAuraFolds(motion)
+	pts := rewardRagePoints(level, dmg, 0, false, 0, berserker)
 	if pts == 0 {
 		return 0, false
 	}
@@ -150,7 +205,8 @@ func (sv *Server) addCreatureRageDealtLocked(motion *creatureMotion, level uint3
 	if motion == nil || motion.PowerType != powerRage || motion.Health == 0 {
 		return 0, false
 	}
-	pts := rewardRagePoints(level, dmg, weaponSpeedHitFactor, true, 0, false)
+	pct, _ := sv.creatureRageAuraFolds(motion)
+	pts := rewardRagePoints(level, dmg, weaponSpeedHitFactor, true, pct, false)
 	if pts == 0 {
 		return 0, false
 	}
@@ -320,8 +376,10 @@ func (s *session) applySharedDamageToPlayer(ctx context.Context, victimGUID, att
 		as.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, share)
 	}
 	// Rage from damage received runs on NODAMAGE hits (Unit.cpp:915-924 is not
-	// damagetype-gated).
-	ts.grantRageFromDamageTaken(ctx, share)
+	// damagetype-gated), gated on attacker != victim (:919).
+	if attackerGUID != victimGUID {
+		ts.grantRageFromDamageTaken(ctx, share)
+	}
 	// Unit::DealDamage (Unit.cpp:906-913, 925-931): the recursive NODAMAGE
 	// split is a full DealDamage — HIT TAKEN on the player victim, HIT DONE
 	// on the attacker when it is a player (findSessionByGUID only resolves
@@ -391,6 +449,8 @@ func (s *session) applySharedDamageToCreature(ctx context.Context, key creatureA
 		}
 	}
 	killed := share >= motion.Health
+	var rageNext uint32
+	rageChanged := false
 	if killed {
 		motion.Health = 0
 		motion.DynamicFlags |= unitDynFlagLootable
@@ -400,6 +460,12 @@ func (s *session) applySharedDamageToCreature(ctx context.Context, key creatureA
 		motion.ThreatMgr.ClearThreat()
 	} else {
 		motion.Health -= share
+		// Unit::DealDamage (Unit.cpp:915-924): rage from damage
+		// received runs on the NODAMAGE share hit, gated on
+		// attacker != victim (:919).
+		if attackerGUID != motion.GUID {
+			rageNext, rageChanged = s.server.addCreatureRageLocked(motion, motion.Level, share)
+		}
 	}
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	x, y, z := motion.X, motion.Y, motion.Z
@@ -440,7 +506,9 @@ func (s *session) applySharedDamageToCreature(ctx context.Context, key creatureA
 		}
 		return
 	}
-	s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{
-		unitFieldHealth: newHealth,
-	})
+	updates := map[int]uint32{unitFieldHealth: newHealth}
+	if rageChanged {
+		updates[unitFieldPower1+powerRage] = rageNext
+	}
+	s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, updates)
 }

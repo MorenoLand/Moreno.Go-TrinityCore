@@ -2188,7 +2188,7 @@ func (s *session) handleDebugEnterVehicle(ctx context.Context, args []string) bo
 		// of the AI PassengerBoarded / OnAddPassenger hooks below.
 		// VehicleJoinEvent::Execute (Vehicle.cpp:883): the board
 		// breaks the passenger's target for everyone in range.
-		s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, passenger.GUID, passenger.X, passenger.Y, passenger.Z, passenger.PhaseMask)
+		s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, passenger.GUID, passenger.X, passenger.Y, passenger.Z, passenger.PhaseMask, s.server.creatureVisibilityRange(s.player.Map, passenger.FarVisible, passenger.VisibilityDistType))
 		// VehicleJoinEvent::Execute (Vehicle.cpp:884, :887-892): the
 		// board roots the passenger and runs the seat-offset spline
 		// with the transport-enter flag, ahead of the threat transfer

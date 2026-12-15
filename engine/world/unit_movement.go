@@ -323,11 +323,15 @@ func (s *Server) creatureSetInFront(motion *creatureMotion, tx, ty float32) {
 
 // creatureSetFacingTo is Unit::SetFacingTo (Unit.cpp:13669-13684): the
 // in-place turn to an orientation — the logical slot write plus the
-// in-place broadcastMonsterMove turn packet (start == dest, 1000ms, the
-// Final_Angle arm). The C++ IsStopped()/movespline-Finalized() gate has no
-// spline model in Go; the Moving/MoveEnds proxy (the swing-tick gate,
-// creaturemotion.go:9814) stands in for it, bypassed when force is true.
-// On a transport (MOVEMENTFLAG_ONTRANSPORT with a trans GUID) C++ calls
+// in-place broadcastMonsterMove turn packet (start == dest, the
+// Final_Angle arm, 1ms: the zero-length spline takes minimal_duration,
+// MoveSpline.cpp:104,145-149). The C++ IsStopped()/movespline-
+// Finalized() gate has no spline model in Go; the Moving/MoveEnds
+// proxy plus the UNIT_STATE_MOVING mask bits and the rotate window
+// stand in for it, bypassed when force is true — and force defaults
+// TRUE in C++ (Unit.h:1135-1136), so only explicit-false internal
+// callers (spell focus, attack-state facing) ever see the gate. On a
+// transport (MOVEMENTFLAG_ONTRANSPORT with a trans GUID) C++ calls
 // DisableTransportPathTransformations (:13677-13678), so ori is a
 // transport-frame angle: the packet's Final_Angle carries it as given
 // and the unit's world orientation is the direct transport's
@@ -338,16 +342,26 @@ func (s *Server) creatureSetFacingTo(motion *creatureMotion, ori float32, force 
 
 // creatureSetFacing is the shared SetFacingTo/SetFacingToObject launch.
 // transportFrame selects the SetFacingTo reading of ori above; the
-// SetFacingToObject arm passes a world angle (GetAbsoluteAngle needs no
-// transport transform, Unit.cpp:13685-13699), so its slot write and
-// packet facing both carry the world value.
+// SetFacingToObject arm passes a world angle for the slot write, but
+// its packet facing is transport-local when on a transport: with
+// transformations enabled SetFacing subtracts the transport
+// orientation (MoveSplineInit.cpp:221-226), where SetFacingTo's
+// DisableTransportPathTransformations leaves ori as given. The
+// packet start/dest ride world coords like every other transport
+// spline launch in the tree (the local-coords frame is a systemic
+// residual, not this launch's alone). A CANNOT_TURN unit still gets
+// the packet but its server orientation is pinned
+// (UpdateSplinePosition, Unit.cpp:555-556).
 func (s *Server) creatureSetFacing(motion *creatureMotion, ori float32, force, transportFrame bool) bool {
 	if s == nil || motion == nil {
 		return false
 	}
 	ori = normalizeOrientation(ori)
+	now := time.Now()
 	s.motionMu.Lock()
-	if !force && (motion.Moving || time.Now().Before(motion.MoveEnds)) {
+	if !force && (motion.Moving || now.Before(motion.MoveEnds) ||
+		motion.ScriptUnitState&(unitStateRoamingMove|unitStateConfusedMove|unitStateFleeingMove|unitStateChaseMove|unitStateFollowMove|unitStateFollowFormationMove) != 0 ||
+		(!motion.RotateUntil.IsZero() && now.Before(motion.RotateUntil))) {
 		s.motionMu.Unlock()
 		return false
 	}
@@ -356,18 +370,31 @@ func (s *Server) creatureSetFacing(motion *creatureMotion, ori float32, force, t
 	transGUID := creatureTransGUID(motion)
 	s.motionMu.Unlock()
 	worldOri := ori
-	if transportFrame && transGUID != 0 {
+	packetOri := ori
+	if transGUID != 0 {
 		if direct, ok := s.creatureDirectTransport(mapID, instID, vehicleGUID, stampedGUID, seat); ok && direct.GUID != 0 {
-			worldOri = normalizeOrientation(direct.Orientation + ori)
+			if transportFrame {
+				worldOri = normalizeOrientation(direct.Orientation + ori)
+			} else {
+				packetOri = normalizeOrientation(ori - direct.Orientation)
+			}
 		}
 	}
+	cannotTurn := s.creatureCannotTurn(motion)
 	s.motionMu.Lock()
-	motion.Orientation = worldOri
+	if !cannotTurn {
+		motion.Orientation = worldOri
+	}
 	guid := motion.GUID
 	phase := motion.PhaseMask
 	x, y, z := motion.X, motion.Y, motion.Z
 	s.motionMu.Unlock()
-	s.broadcastMonsterMoveInInstance(mapID, instID, guid, x, y, z, x, y, z, 1000, false, ori, true, phase, transGUID)
+	s.broadcastMonsterMoveInInstance(mapID, instID, guid, x, y, z, x, y, z, 1, false, packetOri, true, phase, transGUID)
+	if !cannotTurn {
+		// The spline tick's UpdatePosition relocates a vehicle base's
+		// passengers when the base turns.
+		s.relocatePassengers(mapID, instID, guid, x, y, z, worldOri)
+	}
 	return true
 }
 
@@ -376,7 +403,8 @@ func (s *Server) creatureSetFacing(motion *creatureMotion, ori float32, force, t
 // target point. The transport leg differs from SetFacingTo in C++ (no
 // DisableTransportPathTransformations call): the angle is a world
 // angle even on a transport, so it rides creatureSetFacing's world
-// arm rather than the transport-frame one.
+// arm (slot world, packet transport-local) rather than the
+// transport-frame one.
 func (s *Server) creatureSetFacingToObject(motion *creatureMotion, tx, ty float32, force bool) bool {
 	if s == nil || motion == nil {
 		return false
@@ -424,7 +452,8 @@ func playerCanSwim(unitFlags, unitFlags2 uint32) bool {
 // creatureSendClearTarget is Unit::SendClearTarget (Unit.cpp:13574-13579)
 // for a creature motion: SMSG_BREAK_TARGET with the unit's own packed GUID,
 // broadcast to the visibility set. It rides sendPassengerClearTarget's
-// fan-out (100.0 range + phase filter), the general SendMessageToSet twin.
+// fan-out (the unit's GetVisibilityRange + phase filter), the general
+// SendMessageToSet twin.
 func (s *Server) creatureSendClearTarget(motion *creatureMotion) {
 	if s == nil || motion == nil {
 		return
@@ -432,6 +461,7 @@ func (s *Server) creatureSendClearTarget(motion *creatureMotion) {
 	s.motionMu.Lock()
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
+	farVisible, distType := motion.FarVisible, motion.VisibilityDistType
 	s.motionMu.Unlock()
-	s.sendPassengerClearTarget(mapID, instanceID, guid, x, y, z, phase)
+	s.sendPassengerClearTarget(mapID, instanceID, guid, x, y, z, phase, s.creatureVisibilityRange(mapID, farVisible, distType))
 }

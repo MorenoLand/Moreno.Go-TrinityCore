@@ -1617,8 +1617,8 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// orientation slot write plus the in-place broadcastMonsterMove
 	// turn packet. The broadcast arm is a pure Server method over the
 	// session list (creatures.go:869), so it reaches every session
-	// receiver from s.server exactly as from the handler surface; the
-	// mid-spline race delta of the handler twin carries over.
+	// receiver from s.server exactly as from the handler surface.
+	// force defaults true in C++ (Unit.h:1135-1136).
 	methods["SetFacingTo"] = func(_ context.Context, args []any) ([]any, error) {
 		ori, err := luaFloat32Arg(args, 0)
 		if err != nil {
@@ -1628,7 +1628,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return nil, nil
 		}
-		s.server.creatureSetFacingTo(motion, ori, false)
+		s.server.creatureSetFacingTo(motion, ori, true)
 		return nil, nil
 	}
 	methods["SetFacing"] = methods["SetFacingTo"]
@@ -1652,7 +1652,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return nil, nil
 		}
-		s.server.creatureSetFacingToObject(motion, tx, ty, false)
+		s.server.creatureSetFacingToObject(motion, tx, ty, true)
 		return nil, nil
 	}
 	// SetSpeed/SetSpeedRate/UpdateSpeed are the session-creature

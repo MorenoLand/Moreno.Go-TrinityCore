@@ -151,8 +151,12 @@ func (s *Server) creatureSetSpellFocus(m *creatureMotion, spellID uint32, spellI
 		s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, m.GUID, map[int]uint32{unitFieldTarget: uint32(newTarget), unitFieldTarget + 1: uint32(newTarget >> 32)})
 	}
 	if !turnDisabled && noTurnDuringCast && targetGUID != 0 {
+		// Creature::SetSpellFocus faces the target through
+		// SetFacingToObject(target, false) (Creature.cpp:3278): the
+		// gated in-place spline + packet, not SetInFront's raw slot
+		// write.
 		if tx, ty, ok := s.creatureUnitTargetPos(m, targetGUID); ok {
-			s.creatureSetInFront(m, tx, ty)
+			s.creatureSetFacingToObject(m, tx, ty, false)
 		}
 	}
 	if noTurnDuringCast {
@@ -226,8 +230,11 @@ func (s *Server) creatureReacquireSpellFocusTarget(m *creatureMotion) {
 	}
 	if m.UnitFlags2&unitFlag2DisableTurn == 0 {
 		if target != 0 {
+			// ReacquireSpellFocusTarget faces through
+			// SetFacingToObject(objTarget, false)
+			// (Creature.cpp:3346), like SetSpellFocus.
 			if tx, ty, ok := s.creatureUnitTargetPos(m, target); ok {
-				s.creatureSetInFront(m, tx, ty)
+				s.creatureSetFacingToObject(m, tx, ty, false)
 			}
 		} else {
 			s.creatureSetFacingTo(m, m.SpellFocusOrientation, false)

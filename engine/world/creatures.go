@@ -50,6 +50,21 @@ func visibilityDistanceOverride(typ uint8) (float64, bool) {
 	}
 }
 
+// creatureVisibilityRange is WorldObject::GetVisibilityRange
+// (Object.cpp:1534-1542) for a creature: the DB visibility-distance
+// override wins, then far-visible reads MAX_VISIBILITY_DISTANCE,
+// else the map range. Players take the map range directly (both
+// override arms exclude them in C++).
+func (s *Server) creatureVisibilityRange(mapID uint32, farVisible bool, distType uint8) float64 {
+	if override, ok := visibilityDistanceOverride(distType); ok {
+		return override
+	}
+	if farVisible {
+		return maxVisibilityDistance
+	}
+	return s.visibilityRangeForMap(mapID)
+}
+
 type creatureSpawn struct {
 	GUID                   uint32
 	RawGUID                uint64

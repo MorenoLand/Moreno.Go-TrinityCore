@@ -1107,7 +1107,7 @@ func (s *Server) reinstallVehicleMinionAccessories(ctx context.Context, motion *
 		// interrupts the passenger's non-melee casts and strips its
 		// mount aura, ahead of the clear-target below.
 		s.interruptBoardingCreaturePassenger(summoned)
-		s.sendPassengerClearTarget(origin.Map, origin.InstanceID, summoned.GUID, summoned.X, summoned.Y, summoned.Z, summoned.PhaseMask)
+		s.sendPassengerClearTarget(origin.Map, origin.InstanceID, summoned.GUID, summoned.X, summoned.Y, summoned.Z, summoned.PhaseMask, s.creatureVisibilityRange(origin.Map, summoned.FarVisible, summoned.VisibilityDistType))
 		// VehicleJoinEvent::Execute (Vehicle.cpp:884, :887-892): the
 		// board roots the passenger and runs the seat-offset spline
 		// with the transport-enter flag, ahead of the threat
@@ -1770,7 +1770,7 @@ func (s *Server) installVehicleAccessoriesFromOrigin(ctx context.Context, origin
 		// interrupts the passenger's non-melee casts and strips its
 		// mount aura, ahead of the clear-target below.
 		s.interruptBoardingCreaturePassenger(summoned)
-		s.sendPassengerClearTarget(origin.Map, origin.InstanceID, summoned.GUID, summoned.X, summoned.Y, summoned.Z, summoned.PhaseMask)
+		s.sendPassengerClearTarget(origin.Map, origin.InstanceID, summoned.GUID, summoned.X, summoned.Y, summoned.Z, summoned.PhaseMask, s.creatureVisibilityRange(origin.Map, summoned.FarVisible, summoned.VisibilityDistType))
 		// VehicleJoinEvent::Execute (Vehicle.cpp:884, :887-892): the
 		// board roots the passenger and runs the seat-offset spline
 		// with the transport-enter flag, ahead of the threat
@@ -2025,7 +2025,7 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		// of the AI PassengerBoarded / OnAddPassenger hooks below.
 		// VehicleJoinEvent::Execute (Vehicle.cpp:883): the board
 		// breaks the passenger's target for everyone in range.
-		s.sendPassengerClearTarget(origin.Map, origin.InstanceID, summoned.GUID, summoned.X, summoned.Y, summoned.Z, summoned.PhaseMask)
+		s.sendPassengerClearTarget(origin.Map, origin.InstanceID, summoned.GUID, summoned.X, summoned.Y, summoned.Z, summoned.PhaseMask, s.creatureVisibilityRange(origin.Map, summoned.FarVisible, summoned.VisibilityDistType))
 		s.transferPassengerThreatToVehicleBase(origin.Map, origin.InstanceID, summoned.GUID, baseGUID)
 		if base := s.findCreatureMotion(origin.Map, origin.InstanceID, baseGUID); base != nil {
 			// VehicleJoinEvent::Execute (Vehicle.cpp:900-902): the
@@ -3831,12 +3831,17 @@ func (s *session) dropBattlegroundFlagIfCarried() {
 // (VehicleJoinEvent::Execute, Vehicle.cpp:883): SMSG_BREAK_TARGET with
 // the passenger's packed GUID, broadcast to every session in range on
 // the passenger's map/instance — SendMessageToSet, not the hostile-only
-// ForceDeselect fan-out. A 0 phase reads as PHASEMASK_NORMAL. The
-// fan-out never sends to the passenger itself (MessageDistDeliverer
-// never delivers to self, GridNotifiers.h:139-143) and the range is the
-// map's visibility range (Map::GetVisibilityRange, Object.cpp:1534-1541),
-// 2D (GridNotifiers.cpp:261) — not a fixed 100.0 3D radius.
-func (s *Server) sendPassengerClearTarget(mapID, instanceID uint32, passengerGUID uint64, x, y, z float32, phase uint32) {
+// ForceDeselect fan-out. A 0 phase reads as PHASEMASK_NORMAL (the Go
+// unset convention; C++ phasemask 0 would match nobody). The fan-out
+// never sends to the passenger itself (MessageDistDeliverer never
+// delivers to self, GridNotifiers.h:139-143) and the range is the
+// passenger's GetVisibilityRange (Object.cpp:1534-1542: creature
+// override / far-visible / map range via creatureVisibilityRange;
+// player passengers pass 0 for the map range), 2D
+// (GridNotifiers.cpp:261) — not a fixed 100.0 3D radius. The
+// HaveAtClient / seer / shared-vision recipient legs
+// (GridNotifiers.h:145, GridNotifiers.cpp:261-275) have no Go model.
+func (s *Server) sendPassengerClearTarget(mapID, instanceID uint32, passengerGUID uint64, x, y, z float32, phase uint32, visibilityRange float64) {
 	if s == nil || passengerGUID == 0 {
 		return
 	}
@@ -3845,7 +3850,9 @@ func (s *Server) sendPassengerClearTarget(mapID, instanceID uint32, passengerGUI
 	}
 	breakPkt := protocol.NewBuffer(9)
 	breakPkt.WritePackedGUID(passengerGUID)
-	visibilityRange := s.visibilityRangeForMap(mapID)
+	if visibilityRange <= 0 {
+		visibilityRange = s.visibilityRangeForMap(mapID)
+	}
 	if visibilityRange <= 0 {
 		visibilityRange = 100.0
 	}
@@ -4651,7 +4658,7 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 			// Target->GetBase() regardless of its type.
 			// VehicleJoinEvent::Execute (Vehicle.cpp:883): the board
 			// breaks the passenger's target for everyone in range.
-			s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask())
+			s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), 0)
 			s.server.transferPassengerThreatToVehicleBase(s.player.Map, s.player.InstanceID, s.playerGUID, vehicleGUID)
 			// Vehicle::AddPassenger (Vehicle.cpp:899-902) fires
 			// OnAddPassenger for creature bases only; player bases
@@ -5641,7 +5648,7 @@ func (s *session) fireVehicleSeatAdd(ctx context.Context, kit *VehicleKit, newSe
 	// the passenger's threat value a second time, as in C++.
 	// VehicleJoinEvent::Execute (Vehicle.cpp:883): the re-board breaks
 	// the passenger's target for everyone in range.
-	s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask())
+	s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), 0)
 	s.server.transferPassengerThreatToVehicleBase(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.VehicleGUID)
 	s.server.smartPassengerBoarded(ctx, base, s.playerGUID, newSeat, true)
 	s.server.triggerVehicleEvent(scripting.VehicleEventOnAddPassenger, s.server.luaMotionCreature(base), s.luaPlayer(), newSeat)
@@ -5779,7 +5786,7 @@ func (s *Server) fireCreatureVehicleSeatAdd(ctx context.Context, mapID, instance
 	if passenger == nil {
 		return
 	}
-	s.sendPassengerClearTarget(mapID, instanceID, passengerGUID, passenger.X, passenger.Y, passenger.Z, passenger.PhaseMask)
+	s.sendPassengerClearTarget(mapID, instanceID, passengerGUID, passenger.X, passenger.Y, passenger.Z, passenger.PhaseMask, s.creatureVisibilityRange(mapID, passenger.FarVisible, passenger.VisibilityDistType))
 	// VehicleJoinEvent::Execute (Vehicle.cpp:884, :887-892): the
 	// re-board roots the passenger and runs the seat-offset spline,
 	// between the clear-target (:883) and the threat transfer

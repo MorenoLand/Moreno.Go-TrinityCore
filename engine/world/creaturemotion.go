@@ -271,6 +271,13 @@ type creatureMotion struct {
 	// SIGHTLESS (Unit.h:252/254). Zero when not jumping; set only by
 	// launchCreatureJumpSpline, never refreshed by other spline launches.
 	JumpUntil time.Time
+	// ChargeUntil is the MoveCharge spline window (MotionMaster::
+	// MoveCharge, MotionMaster.cpp:698-733): the PointMovementGenerator
+	// holds UNIT_STATE_CHARGING for the spline's duration. Zero when
+	// not charging; stamped from MoveEnds by the charge launches (the
+	// spell prepath walk and the Lua MoveCharge bridge). The snap
+	// fallbacks launch no spline and stamp nothing, like Go's model.
+	ChargeUntil time.Time
 	// Fleeing is the untimed FleeingMovementGenerator leg
 	// (MotionMaster::MoveFleeing with time 0, MotionMaster.cpp:628-629):
 	// the creature flees until the generator is removed (SetFeared(false))
@@ -12136,6 +12143,10 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// Unit::DealDamage (Unit.cpp:815-819): rage from fully absorbed
 	// damage — ahead of the application block the god arm skips (the
 	// god arm itself returns before this leg in C++).
+	if !isPlayerVictim && damage == 0 && absorbedDmg > 0 && !victimInFlight {
+		// Creature-victim arm of the same absorbed-rage leg.
+		s.grantCreatureRageFromDamageTaken(creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, uint32(target.Level), absorbedDmg)
+	}
 	if isPlayerVictim && damage == 0 && absorbedDmg > 0 && !target.Sess.godCheatActive() && !victimInFlight {
 		target.Sess.grantRageFromDamageTaken(ctx, absorbedDmg)
 		// Unit::DealDamage (Unit.cpp:742-747): absorbed damage still
@@ -12156,9 +12167,9 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		switch outcome {
 		case protocol.MeleeHitNormal, protocol.MeleeHitCrit, protocol.MeleeHitGlancing, protocol.MeleeHitCrushing, protocol.MeleeHitBlock:
 			if damage+absorbedDmg > 0 {
-				factor := uint32(float64(motion.AttackTime) / 1000.0 * 3.5)
+				factor := uint32(float32(motion.AttackTime) / 1000.0 * 3.5)
 				if offhand {
-					factor = uint32(float64(motion.AttackTime) / 1000.0 * 1.75)
+					factor = uint32(float32(motion.AttackTime) / 1000.0 * 1.75)
 				}
 				if outcome == protocol.MeleeHitCrit {
 					factor *= 2

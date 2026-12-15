@@ -11,7 +11,7 @@ import (
 // (Unit::CalcAbsorbResist, Unit.cpp:1977-2060): Soul Link, Blessing of
 // Sacrifice. The flat leg runs before the pct leg; each aura's split is
 // absorbed from the victim's running damage first, then dealt to the caster
-// as a full SPELL_DIRECT_DAMAGE recursive hit (DealDamageMods zeroing, the
+// as a full DIRECT_DAMAGE recursive hit (DealDamageMods zeroing, the
 // immunity miss, the attacker's non-melee damage log, then the shared
 // direct-damage tails — which run the nested split legs again, matching
 // C++'s recursive DealDamage).
@@ -103,7 +103,7 @@ func (s *Server) collectSplitDamageAuras(victimGUID uint64, victimIsPlayer bool,
 // splitDamageToCaster mirrors Unit::CalcAbsorbResist's split-damage legs
 // (Unit.cpp:1977-2060): each live 153/81 effect on the victim absorbs its
 // share from the running damage and redirects it to the aura's caster as a
-// full SPELL_DIRECT_DAMAGE hit. Returns the victim's remaining damage. The
+// full DIRECT_DAMAGE hit. Returns the victim's remaining damage. The
 // split runs only when the victim is not damaging itself, and only while
 // damage remains. The pct leg's CallScriptEffectSplitHandlers has no Go
 // bridge (documented delta). The god-mode corner deviates: C++ runs the
@@ -216,7 +216,30 @@ func (s *Server) dealSplitDamageToCaster(ctx context.Context, victimGUID uint64,
 	s.sendSplitDamageLog(attackerGUID, a.casterGUID, a.spellID, split, absorbed, casterHealth, schoolMask, key.Map, key.InstanceID, isPeriodic)
 	// Unit.cpp:2014, 2060: the recursive hit is a full DealDamage with the
 	// original attacker, the aura's spell, and durabilityLoss=false.
+	// Its CleanDamage is BASE_ATTACK/MELEE_HIT_NORMAL, so the attacker
+	// dealt-rage leg (Unit.cpp:789-813) pays again on split+absorbed
+	// with the main-hand factor and no crit doubling — even when
+	// DealDamageMods zeroed the split into absorb. A god caster
+	// returns from DealDamage before the leg (:735).
 	attackerSess := s.findSessionByGUID(attackerGUID)
+	if attackerGUID != a.casterGUID && !(casterIsPlayer && casterSess.godCheatActive()) {
+		if attackerSess != nil && attackerSess.player != nil {
+			if playerPowerType(attackerSess.player) == powerRage {
+				factor := uint32(float32(attackerSess.player.AttackTime) / 1000.0 * 3.5)
+				if pts := rewardRagePoints(uint32(attackerSess.player.Level), split+absorbed, factor, true, attackerSess.rageFromDamageDealtPct(), false); pts > 0 {
+					attackerSess.adjustSpellPower(ctx, attackerGUID, powerRage, int64(pts))
+				}
+			}
+		} else if am := s.findCreatureMotion(key.Map, key.InstanceID, attackerGUID); am != nil {
+			factor := uint32(float32(am.AttackTime) / 1000.0 * 3.5)
+			s.motionMu.Lock()
+			next, changed := s.addCreatureRageDealtLocked(am, am.Level, split+absorbed, factor)
+			s.motionMu.Unlock()
+			if changed {
+				s.broadcastCreatureValuesUpdateInInstance(am.Map, am.InstanceID, am.GUID, map[int]uint32{unitFieldPower1 + powerRage: next})
+			}
+		}
+	}
 	if casterIsPlayer {
 		// durabilityLoss=false (Unit.cpp:2014, :2060): the split hit
 		// never rolls the player caster's durability loss.

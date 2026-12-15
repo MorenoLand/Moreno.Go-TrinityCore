@@ -8871,6 +8871,7 @@ func (s *Server) creatureEffectChargePrepath(ctx context.Context, m *creatureMot
 	// inform id is re-stamped after, the smooth-path shape.
 	s.motionMu.Lock()
 	m.ScriptMovePointID = 1005 // EVENT_CHARGE_PREPATH (SharedDefines.h:3348)
+	m.ChargeUntil = m.MoveEnds
 	s.motionMu.Unlock()
 	s.syncCreatureVehiclePassengers(m)
 	return true

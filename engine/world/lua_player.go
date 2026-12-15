@@ -1665,6 +1665,11 @@ func (s *session) luaPlayer() *scripting.Object {
 		if school > 6 {
 			return nil, fmt.Errorf("GetResistance requires a spell school 0-6, got %d", school)
 		}
+		if school == 0 {
+			// UNIT_FIELD_RESISTANCES+0 is armor (GetArmor,
+			// Unit.h:860); state.Resistances[0] is never seeded.
+			return []any{state.Armor}, nil
+		}
 		return []any{state.Resistances[school]}, nil
 	}
 	methods["GetHealthPct"] = luaNoArgs(func() any {
@@ -6928,11 +6933,12 @@ func (s *session) luaPlayer() *scripting.Object {
 	// MoveTo+SetFacing spline, but Go has no player spline, so the twin
 	// writes state.Orientation and replays the current position with the
 	// new facing as a MSG_MOVE_HEARTBEAT to self and the visible set —
-	// the heartbeat replay for server-driven player movement. DELTA: the
-	// C++ IsStopped gate is ungated, same delta as the creature twin; the
-	// spline turn is a snap, not an interpolated turn.
+	// the heartbeat replay for server-driven player movement. Ungated
+	// like C++ (force defaults true, Unit.h:1135-1136); ori wraps to
+	// [0, 2pi) like MoveSplineInit::SetFacing. DELTA: the packet is a
+	// heartbeat replay, not SMSG_MONSTER_MOVE, and no spline installs.
 	applyPlayerFacing := func(ori float32) {
-		s.player.Orientation = ori
+		s.player.Orientation = normalizeOrientation(ori)
 		info := s.movementInfoForCreate(*s.player)
 		packet := protocol.NewBuffer(96)
 		writeMovementInfo(packet, info)
@@ -6956,7 +6962,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	methods["SetFacingTo"] = methods["SetFacing"]
 	// SetFacingToObject is UnitMethods::SetFacingToObject
 	// (UnitMethods.h:1778-1783) for players: Unit::SetFacingToObject
-	// computes the absolute angle to the target (Unit.cpp:13677, the
+	// computes the absolute angle to the target (Unit.cpp:13685, the
 	// GetAbsoluteAngle twin: atan2 normalized to [0, 2pi)) and turns in
 	// place, so this resolves the target's X/Y through the object fields
 	// (creature/player/GO objects all carry them) and rides the same

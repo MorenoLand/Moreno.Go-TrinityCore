@@ -289,7 +289,7 @@ func (s *Server) luaVehicleAddPassenger(ctx context.Context, ref *luaVehicleRef,
 	// interrupts the passenger's non-melee casts and strips its
 	// mount aura, ahead of the clear-target below.
 	s.interruptBoardingCreaturePassenger(motion)
-	s.sendPassengerClearTarget(effMap, effInstance, passengerGUID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+	s.sendPassengerClearTarget(effMap, effInstance, passengerGUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, s.creatureVisibilityRange(effMap, motion.FarVisible, motion.VisibilityDistType))
 	// VehicleJoinEvent::Execute (Vehicle.cpp:884, :887-892): the
 	// board roots the passenger and runs the seat-offset spline
 	// with the transport-enter flag, ahead of the threat transfer

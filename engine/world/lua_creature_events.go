@@ -4418,6 +4418,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		s.motionMu.Lock()
 		resistance := motion.Resistances[school]
+		if school == 0 {
+			// UNIT_FIELD_RESISTANCES+0 is armor (GetArmor,
+			// Unit.h:860); motion.Resistances[0] is never seeded.
+			resistance = motion.Armor
+		}
 		s.motionMu.Unlock()
 		return []any{resistance}, nil
 	}
@@ -7224,14 +7229,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return nil, nil
 	}
 	// SetFacingTo is Unit::SetFacingTo (Unit.cpp:13669): an in-place
-	// MoveTo + SetFacing spline that turns the unit without moving it. The
-	// Go twin reuses the DistractMovementGenerator facing pattern — an
-	// in-place broadcastMonsterMoveInInstance with the Final_Angle arm
-	// (creaturemotion.go:2458) — plus the logical motion.Orientation slot
-	// write the chase worker and the values snapshot read. C++ skips the
-	// turn when the unit is moving (the IsStopped gate); the Go twin
-	// documents that instead of gating: a mid-spline call sets the logical
-	// orientation but the client turn packet can race the spline.
+	// MoveTo + SetFacing spline that turns the unit without moving it,
+	// via creatureSetFacingTo — the slot write plus the in-place
+	// Final_Angle turn packet. force defaults true in C++
+	// (Unit.h:1135), so the IsStopped gate never applies to script
+	// calls: a mid-spline call turns, exactly like Eluna.
 	// SetFacingToObject(obj) rides the SetFacingToObject bridge below
 	// (the Unit::GetAbsoluteAngle twin, atan2 normalized to [0, 2pi)).
 	// SetOrientation is WorldObject::SetOrientation (Object.h, via
@@ -7255,31 +7257,28 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		s.creatureSetFacingTo(motion, ori, false)
+		s.creatureSetFacingTo(motion, ori, true)
 		return nil, nil
 	}
 	// SetFacing is UnitMethods::SetFacing (UnitMethods.h:1766-1771):
-	// SetFacingTo(o) verbatim, so it is the SetFacingTo bridge below
-	// with the same in-place turn packet and the same mid-spline
-	// race delta (C++ skips the turn when the unit is moving; Go
-	// sets the logical orientation and the client packet races).
+	// SetFacingTo(o) verbatim, force defaulting true like the
+	// SetFacingTo bridge above.
 	methods["SetFacing"] = func(_ context.Context, args []any) ([]any, error) {
 		ori, err := luaFloat32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.creatureSetFacingTo(motion, ori, false)
+		s.creatureSetFacingTo(motion, ori, true)
 		return nil, nil
 	}
 	// SetFacingToObject is UnitMethods::SetFacingToObject
 	// (UnitMethods.h:1778-1783): Unit::SetFacingToObject computes the
-	// absolute angle to the target (Unit.cpp:13677, the GetAbsoluteAngle
+	// absolute angle to the target (Unit.cpp:13685, the GetAbsoluteAngle
 	// twin: atan2 normalized to [0, 2pi)) and turns in place, so this
 	// bridge resolves the target's X/Y through the object fields
 	// (creature/player/GO objects all carry them) and rides the same
-	// SetFacingTo turn packet. An argument without X/Y fields errors
-	// (the Eluna CHECKOBJ leg); the C++ IsStopped gate is not gated,
-	// same delta as SetFacingTo.
+	// turn packet. An argument without X/Y fields errors (the Eluna
+	// CHECKOBJ leg); force defaults true (Unit.h:1136).
 	methods["SetFacingToObject"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("SetFacingToObject requires a WorldObject target")
@@ -7296,7 +7295,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if !ok {
 			return nil, fmt.Errorf("SetFacingToObject requires a WorldObject target with a position")
 		}
-		s.creatureSetFacingToObject(motion, tx, ty, false)
+		s.creatureSetFacingToObject(motion, tx, ty, true)
 		return nil, nil
 	}
 	// SetInFront is Unit::SetInFront (Unit.cpp:13663-13667): face the
@@ -7691,6 +7690,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		// (MotionMaster.h:173), so the charge stays straight-line by
 		// C++ design even though it shares the Point generator type.
 		s.launchCreatureScriptSplineSpeed(motion, x, y, z, false, movementGeneratorPoint, id, true, speed, false, animTierNone, false, explicitSpeed, 0, false)
+		s.motionMu.Lock()
+		motion.ChargeUntil = motion.MoveEnds
+		s.motionMu.Unlock()
 		return nil, nil
 	}
 	// MoveAlongSplineChain is MotionMaster::MoveAlongSplineChain

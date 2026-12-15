@@ -59,8 +59,9 @@ const (
 	// unitStateCannotTurn is UNIT_STATE_CANNOT_TURN (Unit.h:255):
 	// LOST_CONTROL | ROTATING | FOCUSING, i.e. CONFUSED | STUNNED |
 	// FLEEING | POSSESSED | JUMPING | CHARGING | ROTATING | FOCUSING.
-	// JUMPING / CHARGING / ROTATING / FOCUSING have no live legs beyond
-	// the script mask, same semantics as the rest of the mask system.
+	// FOCUSING reads from the script mask (the spell-focus arm writes
+	// it); ROTATING / JUMPING / CHARGING ride the RotateUntil /
+	// JumpUntil / ChargeUntil spline windows.
 	unitStateCannotTurn = unitStateConfused | unitStateStunned | unitStateFleeing | unitStatePossessed | unitStateJumping | unitStateCharging | unitStateRotating | unitStateFocusing
 )
 
@@ -74,8 +75,9 @@ const (
 //     a Known-guarded last-position record (reset on pause, MoveChase
 //     install, and speed change), so CHASE and CHASE_MOVE are
 //     mask-only too — the record alone cannot say a chase is live.
-//   - FOCUSING / ISOLATED / CHARGING / JUMPING / ROTATING /
-//     IGNORE_PATHFINDING: no model on either surface.
+//   - FOCUSING / ISOLATED / IGNORE_PATHFINDING: no live model on
+//     either surface (FOCUSING rides the script mask the spell-focus
+//     arm writes).
 //   - ATTACK_PLAYER (contested PvP, Player.cpp:20727 SetContestedPvP):
 //     no contested-PvP model; mapping it to "victim is a player" would
 //     misreport ordinary PvE aggro, which never sets it in C++.
@@ -95,6 +97,9 @@ type unitStateFacts struct {
 	Possessed       bool
 	Distracted      bool
 	Moving          bool
+	Rotating        bool
+	Jumping         bool
+	Charging        bool
 	Evading         bool
 	InFlight        bool
 	FollowFormation bool
@@ -133,6 +138,15 @@ func unitStateLiveMask(f unitStateFacts) uint32 {
 	}
 	if f.Moving {
 		mask |= unitStateMove
+	}
+	if f.Rotating {
+		mask |= unitStateRotating
+	}
+	if f.Jumping {
+		mask |= unitStateJumping
+	}
+	if f.Charging {
+		mask |= unitStateCharging
 	}
 	if f.Evading {
 		mask |= unitStateEvade
@@ -198,6 +212,9 @@ func (s *Server) creatureUnitStateHas(m *creatureMotion, requested uint32) bool 
 		Possessed:       m.Possessed || possessedAura,
 		Distracted:      now.Before(m.DistractedUntil),
 		Moving:          m.Moving,
+		Rotating:        !m.RotateUntil.IsZero() && now.Before(m.RotateUntil),
+		Jumping:         now.Before(m.JumpUntil),
+		Charging:        now.Before(m.ChargeUntil),
 		Evading:         m.Evading,
 		FollowFormation: m.FormationActive,
 	}

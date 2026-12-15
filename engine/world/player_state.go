@@ -3843,13 +3843,29 @@ func buildInitialReputations(state playerState) []byte {
 	return packet.Bytes()
 }
 
-func buildForcedReactions(auras []*activeAura) []byte {
+// buildForcedReactions is ReputationMgr::SendForceReactions'
+// SMSG_SET_FORCED_REACTIONS payload: every live SPELL_AURA_FORCE_REACTION
+// (139) effect's faction -> forced rank, on any effect index (the
+// primary-effect fields alone miss a 139 on effect 1/2).
+func (s *session) buildForcedReactions(auras []*activeAura) []byte {
 	forced := make(map[uint32]uint32)
 	for _, aura := range auras {
-		if aura == nil || aura.AuraType != 139 || aura.MiscValue < 0 {
+		if aura == nil || aura.Stopped {
 			continue
 		}
-		forced[uint32(aura.MiscValue)] = aura.Amount
+		if s != nil && s.server != nil && s.server.Data != nil {
+			if spell, found, err := s.server.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == 139 && effect.MiscValue >= 0 {
+						forced[uint32(effect.MiscValue)] = uint32(aura.Amounts[index])
+					}
+				}
+				continue
+			}
+		}
+		if aura.AuraType == 139 && aura.MiscValue >= 0 {
+			forced[uint32(aura.MiscValue)] = aura.Amount
+		}
 	}
 	factions := make([]uint32, 0, len(forced))
 	for factionID := range forced {
@@ -3869,7 +3885,7 @@ func (s *session) sendForcedReactions() error {
 	if s == nil {
 		return nil
 	}
-	return s.write(uint16(protocol.OpcodeSMSG_SET_FORCED_REACTIONS), buildForcedReactions(s.loadedAuras()), true)
+	return s.write(uint16(protocol.OpcodeSMSG_SET_FORCED_REACTIONS), s.buildForcedReactions(s.loadedAuras()), true)
 }
 
 func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerState) error {

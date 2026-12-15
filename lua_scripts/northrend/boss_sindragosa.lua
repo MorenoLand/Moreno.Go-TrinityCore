@@ -130,8 +130,9 @@
 -- The remaining 6 Sindragosa-specific legs + the 2 generic
 -- spell_trigger_spell_from_caster with-args legs stay out, each for a
 -- named missing bridge, not a class queue: s_fury (BeforeCast dest
--- select + resistance damage split, no GetResistance / DealSpellDamage
--- bridge), frost_breath (Shadowmourne quest infusion, no GetQuestStatus
+-- select + FilterTargets count + resistance damage split; per-school
+-- GetResistance bridges exist now, but no mask overload, no
+-- DealSpellDamage bridge, and 70608's SchoolMask is DBC-side), frost_breath (Shadowmourne quest infusion, no GetQuestStatus
 -- bridge), instability (OnRemove expire -> BACKLASH with AddSpellBP0,
 -- no cast-mod bridge), ice_tomb_trap (trap-aura summon + SetGUID,
 -- binding not C++-verifiable), focus_fire + focus_fire_aura (AddThreat

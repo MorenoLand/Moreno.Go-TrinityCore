@@ -171,7 +171,7 @@ func (s *session) auraTouchesResistance(aura *activeAura) bool {
 
 // effectiveResistances mirrors Player::UpdateResistances (StatSystem.cpp:245)
 // for schools 1..6: (BASE_VALUE*BASE_PCT + TOTAL_VALUE)*TOTAL_PCT, clamped at
-// 0 (Unit::GetResistance, Unit.cpp:863 — the field is uint32). base carries
+// 0 (Unit::GetResistance, Unit.h:863 — the field is uint32). base carries
 // the non-aura total (item resists). School 0 is armor
 // (UNIT_MOD_RESISTANCE_START == UNIT_MOD_ARMOR, Unit.h:178) and folds in
 // the armor composition, not here.

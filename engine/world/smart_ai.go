@@ -5925,16 +5925,15 @@ func (s *Server) smartActionSetCounter(ctx context.Context, motion *creatureMoti
 	}
 }
 
-// smartSetFacing is the SetFacingTo half of the Lua bridge
-// (lua_creature_events.go:5930): Unit::SetFacingTo (Unit.cpp:13669), an
-// in-place turn — the logical orientation slot plus the in-place
-// broadcastMonsterMove with the Final_Angle arm. Same mid-spline race
-// delta as the Lua bridge (C++ skips the turn when the unit is moving).
+// smartSetFacing is SMART_ACTION_SET_ORIENTATION's SetFacingTo arm
+// (SmartScript.cpp:1472-1476): Unit::SetFacingTo (Unit.cpp:13669) with
+// force defaulting true (Unit.h:1135), so the turn runs even while
+// the creature is moving.
 func (s *Server) smartSetFacing(motion *creatureMotion, ori float32) {
 	if motion == nil {
 		return
 	}
-	s.creatureSetFacingTo(motion, ori, false)
+	s.creatureSetFacingTo(motion, ori, true)
 }
 
 // smartContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
@@ -6013,7 +6012,7 @@ func (s *Server) smartActionSetOrientation(ctx context.Context, motion *creature
 	if !ok {
 		return
 	}
-	s.creatureSetFacingToObject(motion, x, y, false)
+	s.creatureSetFacingToObject(motion, x, y, true)
 }
 
 // smartActionPlayMovie is SMART_ACTION_PLAYMOVIE (SmartScript.cpp:1479-1489):
