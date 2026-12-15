@@ -5982,12 +5982,14 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			// CharmInfo, UNIT_STATE_CHARMED — while the POSSESSED flag,
 			// client control, and PossessSpellInitialize are
 			// playerCharmer-gated (Unit.cpp:11872-11887) and stay out.
-			// charmCreatureFaction with possess=false is exactly that
-			// leg (the spells.go creature-caster MOD_POSSESS fallback
-			// precedent); carried: InitPossessCreateSpells casts up to
-			// MAX_CREATURE_SPELLS (8) passives where the Go charm stamp
-			// caps at MAX_SPELL_CHARM (4). The player-caster puppet
-			// possess lives on the session summon path (pets.go).
+			// charmCreatureFaction with charmTypePossess is exactly
+			// that leg: InitPossessCreateSpells casts up to
+			// MAX_CREATURE_SPELLS (8) passives, no autocast seed, no
+			// demon leg, and the POSSESSED-flag/client legs stay
+			// playerCharmer-gated inside (Unit.cpp:11872), so the
+			// creature charmer stamps none of them. The player-caster
+			// puppet possess lives on the session summon path
+			// (pets.go).
 			if summoned := spawnOne(baseX, baseY, baseZ); summoned != nil {
 				stampOwnerFaction(summoned)
 				s.motionMu.Lock()
@@ -5995,7 +5997,7 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				summoned.ReactState = creatureReactPassive
 				summoned.IsPuppet = true
 				s.motionMu.Unlock()
-				s.charmCreatureFaction(ctx, creatureAuraKeyForMotion(summoned), m.GUID, m.Faction, false)
+				s.charmCreatureFaction(ctx, creatureAuraKeyForMotion(summoned), m.GUID, m.Faction, charmTypePossess)
 			}
 		case summonCategoryVehicle:
 			// Vehicle-control arm (SpellEffects.cpp:2361-2400): single Map

@@ -41842,14 +41842,225 @@ func (s *session) removeAuraFromCaster(spellID uint32, casterGUID uint64) {
 	}
 }
 
+// applyPlayerCharm is the player-target twin of Unit::SetCharmedBy
+// (Unit.cpp:11759-11924) for CHARM_TYPE_CHARM / CONVERT / POSSESS,
+// reached from the HandleModCharm / HandleCharmConvert /
+// HandleModPossess apply legs. Residuals with no Go model: the
+// CharmInfo spell bar for a possessed player (PossessSpellInitialize
+// reads the charmed unit's CharmInfo spells; players carry none here),
+// the AI OnCharmed/ScheduleAIChange tail (players have no AI), and
+// PauseMovement/motion-master clearing (player movement is
+// client-driven; client-control off below is the wire leg).
+func applyPlayerCharm(ctx context.Context, targetSess *session, spellID uint32, charmerGUID uint64, ctype charmType) bool {
+	if targetSess == nil || targetSess.player == nil || targetSess.server == nil || charmerGUID == 0 {
+		return false
+	}
+	srv := targetSess.server
+	// Dismount both players first (Unit.cpp:11765-11769), ahead of the
+	// refusal guards below, exactly as C++ orders it.
+	targetSess.clearOtherMountedAuras(0)
+	var charmerSess *session
+	if cs := srv.findSessionByGUID(charmerGUID); cs != nil && cs.player != nil {
+		charmerSess = cs
+		charmerSess.removeAurasByType(spellAuraMounted)
+	}
+	// Guards (Unit.cpp:11779-11800): self-charm, player on transport,
+	// already charmed. The aura record itself still stands (C++
+	// SetCharmedBy returning false does not remove the aura).
+	if charmerGUID == targetSess.playerGUID || targetSess.player.TransportGUID != 0 || targetSess.player.CharmerGUID != 0 {
+		return false
+	}
+	// Resolve the charmer's live faction; an unresolvable charmer is
+	// C++'s null caster and refuses. HandleModPossess falls back to
+	// HandleModCharm for a creature caster (SpellAuraEffects.cpp:
+	// 2875-2880), so possess requires a player charmer.
+	var charmerFaction uint32
+	var charmerPVPFlags uint8
+	if charmerSess != nil {
+		charmerFaction = charmerSess.effectiveFactionTemplate(charmerSess.player.Race)
+		charmerPVPFlags = charmerSess.player.PVPFlags
+	} else if cm := srv.findCreatureMotion(targetSess.player.Map, targetSess.player.InstanceID, charmerGUID); cm != nil {
+		srv.motionMu.Lock()
+		charmerFaction = cm.Faction
+		charmerPVPFlags = cm.PVPFlags
+		srv.motionMu.Unlock()
+		if ctype == charmTypePossess {
+			ctype = charmTypeCharm
+		}
+	} else {
+		return false
+	}
+	// CastStop + CombatStop (Unit.cpp:11802-11803).
+	targetSess.interruptCurrentCast()
+	targetSess.interruptCurrentChannel()
+	targetSess.cancelAutoRepeatOnInterrupt()
+	if targetSess.attackTarget != 0 {
+		_ = targetSess.handleAttackStop()
+	}
+	if targetSess.player.UnitFlags&unitFlagInCombat != 0 {
+		markPlayerOutOfCombat(ctx, targetSess)
+	}
+	// Charmer stop charming / bind sight, then charmed stop charming /
+	// bind sight (Unit.cpp:11805-11819).
+	if charmerSess != nil {
+		charmerSess.stopCastingCharm(ctx)
+		charmerSess.stopCastingBindSight()
+	}
+	targetSess.stopCastingCharm(ctx)
+	targetSess.stopCastingBindSight()
+	// aurApp remove-mode guard (Unit.cpp:11827-11830): a stop leg above
+	// may have removed the applying aura itself; do not charm on a
+	// dead aura.
+	if spellID != 0 {
+		targetSess.castMu.Lock()
+		aura := targetSess.activeAuras[spellID]
+		alive := aura != nil && !aura.Stopped
+		targetSess.castMu.Unlock()
+		if !alive {
+			return false
+		}
+	}
+	// Bank + set faction (Unit.cpp:11830-11831: _oldFactionId =
+	// GetFaction(), SetFaction(charmer->GetFaction())). The charmed
+	// faction rides FactionOverride so effectiveFactionTemplate and
+	// the values builder read it live; the displaced override state
+	// banks for the exact uncharm restore.
+	targetSess.player.CharmOldFaction = targetSess.effectiveFactionTemplate(targetSess.player.Race)
+	targetSess.player.CharmPrevFactionOverride = targetSess.player.FactionOverride
+	targetSess.player.CharmPrevFactionOverrideSet = targetSess.player.FactionOverrideSet
+	targetSess.player.CharmPrevFactionRaceOverride = targetSess.player.FactionRaceOverride
+	targetSess.player.CharmPrevFactionRaceOverSet = targetSess.player.FactionRaceOverrideSet
+	targetSess.player.FactionOverride = charmerFaction
+	targetSess.player.FactionOverrideSet = true
+	targetSess.player.CharmOldPVPFlags = targetSess.player.PVPFlags
+	targetSess.player.PVPFlags = charmerPVPFlags
+	// SetCharm (Unit.cpp:6209-6241): CHARMEDBY on the victim, CHARM on
+	// a player charmer, PLAYER_CONTROLLED for a player charmer.
+	targetSess.player.CharmerGUID = charmerGUID
+	targetSess.player.CharmType = uint8(ctype)
+	if charmerSess != nil {
+		targetSess.player.UnitFlags |= unitFlagPlayerControlled
+		if charmerSess.player.CharmedGUID != targetSess.playerGUID {
+			charmerSess.player.CharmedGUID = targetSess.playerGUID
+			charmerSess.sendPlayerUpdate()
+		}
+	}
+	// AFK toggle + client control off (Unit.cpp:11852-11858).
+	if targetSess.player.PlayerFlags&playerFlagAFK != 0 {
+		targetSess.setPlayerAFK(false)
+	}
+	targetSess.sendClientControl(targetSess.playerGUID, false)
+	// CHARM_TYPE_POSSESS charmer legs (Unit.cpp:11879-11885): the
+	// player charmer loses self-control and gains control of the
+	// target. The possess bar itself is the documented residual above.
+	if ctype == charmTypePossess && charmerSess != nil {
+		charmerSess.player.UnitFlags |= unitFlagRemoveClientControl
+		charmerSess.sendPlayerUnitFlagsUpdate()
+		charmerSess.sendClientControl(targetSess.playerGUID, true)
+		charmerSess.setPossessViewpoint(targetSess.playerGUID)
+	}
+	targetSess.sendPlayerUpdate()
+	return true
+}
+
+// removePlayerCharm is the player-target twin of Unit::RemoveCharmedBy
+// (Unit.cpp:11926-12025) for the charm-family aura remove legs. A
+// removal whose caster is not the recorded charmer (a second charm
+// aura SetCharmedBy refused) is a no-op, matching the creature
+// uncharmCreature mismatch gate.
+func removePlayerCharm(s *session, charmerGUID uint64) bool {
+	if s == nil || s.player == nil || s.player.CharmerGUID == 0 {
+		return false
+	}
+	if charmerGUID != 0 && charmerGUID != s.player.CharmerGUID {
+		return false
+	}
+	lastCharmer := s.player.CharmerGUID
+	ctype := charmType(s.player.CharmType)
+	// CastStop + CombatStop (Unit.cpp:11946-11947).
+	s.interruptCurrentCast()
+	s.interruptCurrentChannel()
+	s.cancelAutoRepeatOnInterrupt()
+	if s.attackTarget != 0 {
+		_ = s.handleAttackStop()
+	}
+	if s.player.UnitFlags&unitFlagInCombat != 0 {
+		markPlayerOutOfCombat(context.Background(), s)
+	}
+	// Faction restore (Unit.cpp:11949-11956): banked _oldFactionId
+	// verbatim, else RestoreFaction's race leg. Restoring the banked
+	// override state reproduces the old field exactly; a banked old
+	// faction with no override behind it (a 243 value) rides
+	// FactionOverride until a 243 remove clears it.
+	switch {
+	case s.player.CharmPrevFactionOverrideSet || s.player.CharmPrevFactionRaceOverSet:
+		s.player.FactionOverride = s.player.CharmPrevFactionOverride
+		s.player.FactionOverrideSet = s.player.CharmPrevFactionOverrideSet
+		s.player.FactionRaceOverride = s.player.CharmPrevFactionRaceOverride
+		s.player.FactionRaceOverrideSet = s.player.CharmPrevFactionRaceOverSet
+	case s.player.CharmOldFaction != 0 && s.server != nil && s.player.CharmOldFaction != s.server.raceFaction(s.player.Race):
+		s.player.FactionOverride = s.player.CharmOldFaction
+		s.player.FactionOverrideSet = true
+		s.player.FactionRaceOverrideSet = false
+	default:
+		s.player.FactionOverrideSet = false
+		s.player.FactionRaceOverrideSet = false
+	}
+	s.player.PVPFlags = s.player.CharmOldPVPFlags
+	// SetCharm remove leg (Unit.cpp:6242-6274) player arm:
+	// PLAYER_CONTROLLED stays set and PvP recomputes — the banked
+	// byte restore above is the Go twin of UpdatePvPState here.
+	s.player.UnitFlags |= unitFlagPlayerControlled
+	s.player.CharmerGUID = 0
+	s.player.CharmOldFaction = 0
+	s.player.CharmType = 0
+	s.player.CharmPrevFactionOverride = 0
+	s.player.CharmPrevFactionOverrideSet = false
+	s.player.CharmPrevFactionRaceOverride = 0
+	s.player.CharmPrevFactionRaceOverSet = false
+	s.player.CharmOldPVPFlags = 0
+	var charmerSess *session
+	if s.server != nil {
+		charmerSess = s.server.findSessionByGUID(lastCharmer)
+	}
+	if charmerSess != nil && charmerSess.player != nil {
+		if charmerSess.player.CharmedGUID == s.playerGUID {
+			charmerSess.player.CharmedGUID = 0
+			charmerSess.sendPlayerUpdate()
+		}
+		// CHARM_TYPE_POSSESS charmer restore (Unit.cpp:11979-11986).
+		if ctype == charmTypePossess {
+			charmerSess.player.UnitFlags &^= unitFlagRemoveClientControl
+			charmerSess.sendPlayerUnitFlagsUpdate()
+			charmerSess.sendClientControl(lastCharmer, true)
+			if charmerSess.removeViewpoint(s.playerGUID) {
+				charmerSess.sendPlayerUpdate()
+			}
+		}
+		// SendRemoveControlBar (Unit.cpp:12008-12009): player charmer
+		// only, unless the removed unit is still first-controlled
+		// (the pet fallback in firstControlledGUID).
+		if s.server.firstControlledGUID(s.player.Map, s.player.InstanceID, lastCharmer) != s.playerGUID {
+			charmerSess.sendRemoveControlBar()
+		}
+	}
+	// Player target regains self-control (Unit.cpp:12005-12006), for
+	// CHARM, CONVERT, and POSSESS alike.
+	s.sendClientControl(s.playerGUID, true)
+	// ApplyControlStatesIfNeeded (Unit.cpp:12014-12015).
+	s.applyControlStatesIfNeededPlayer()
+	s.sendPlayerUpdate()
+	return true
+}
+
 // stopCastingCharm is Player::StopCastingCharm (Player.cpp:20940-20973):
 // a ghouled player removes the Raise Ally aura and returns; otherwise the
 // single charmed unit is released — a puppet is UnSummoned (despawned), a
 // vehicle is exited first, then the charm auras are removed (which
 // uncharms via the aura-removal path) with a force-uncharm fallback for a
-// unit still charmed afterwards. A charmed player has no Go charm model,
-// so only creature motions are released; the C++ fatal log + ABORT() on a
-// still-charmed unit has no Go analog and stays out.
+// unit still charmed afterwards. A charmed player releases through the
+// player charm twin (removePlayerCharm); the C++ fatal log + ABORT() on
+// a still-charmed unit has no Go analog and stays out.
 func (s *session) stopCastingCharm(ctx context.Context) {
 	if s == nil || s.player == nil || s.server == nil {
 		return
@@ -41860,6 +42071,18 @@ func (s *session) stopCastingCharm(ctx context.Context) {
 	}
 	charmGUID := s.server.unitCharmedGUID(s.player.Map, s.player.InstanceID, s.playerGUID)
 	if charmGUID == 0 {
+		// Charmed-player arm: UNIT_FIELD_CHARM points at a player
+		// whose CharmerGUID is this player — strip its charm-family
+		// auras from this caster (removePlayerCharm rides the remove
+		// funnel), with the direct twin as the force fallback.
+		if s.player.CharmedGUID != 0 {
+			if ts := s.server.findSessionByGUID(s.player.CharmedGUID); ts != nil && ts.player != nil && ts.player.CharmerGUID == s.playerGUID {
+				for _, auraType := range charmAuraTypes {
+					ts.removeAurasByTypeFromCaster(auraType, s.playerGUID)
+				}
+				removePlayerCharm(ts, s.playerGUID)
+			}
+		}
 		return
 	}
 	motion := s.findCreatureMotion(charmGUID)
@@ -42117,7 +42340,10 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			wasBindSightCaster = aura.CasterGUID
 			wasBindSightTarget = aura.TargetGUID
 			wasFleeing = s.activeAuraHasEffect(aura, spellAuraModFear)
-			wasCharmed = aura.AuraType == spellAuraCharm
+			// Charm-family remove legs (HandleModCharm /
+			// HandleCharmConvert / HandleModPossess !apply ->
+			// RemoveCharmedBy): per-effect capture for 6/177/2.
+			wasCharmed = s.activeAuraHasEffect(aura, spellAuraCharm) || s.activeAuraHasEffect(aura, spellAuraAoeCharm) || s.activeAuraHasEffect(aura, spellAuraModPossess)
 			// AuraEffect::HandleAuraModSilence remove leg
 			// (SpellAuraEffects.cpp:2360-2379, via
 			// HandleAuraModPacifyAndSilence): the silenced flag clears only
@@ -42537,7 +42763,12 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 		// native faction unconditionally — no remaining-aura gate — so a
 		// second live 243 aura does not keep its faction after this one
 		// leaves. The fold alone would; the marker carries the restore.
+		// RestoreFaction's player leg is SetFactionForRace(GetRace())
+		// (Unit.cpp:12029-12030), which also overwrites any direct
+		// SetFaction / SetFactionForRace override standing.
 		s.factionNativeAfterRemove = true
+		s.player.FactionOverrideSet = false
+		s.player.FactionRaceOverrideSet = false
 	}
 	// The control handlers' remove legs (SpellAuraEffects.cpp:
 	// 2803-2845) -> Unit::SetControlled(false, state)
@@ -42580,8 +42811,13 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			casterSess.streamNearbyObjects(context.Background())
 		}
 	}
-	if wasCharmed && !s.hasAuraType(spellAuraCharm) {
-		s.sendClientControl(s.playerGUID, true)
+	if wasCharmed {
+		// RemoveCharmedBy player twin: faction/CHARMEDBY restore,
+		// client-control restore for 6/177/2, Cast/CombatStop,
+		// SendRemoveControlBar for a player charmer,
+		// ApplyControlStatesIfNeeded. A mismatched-caster removal
+		// (refused second charm) no-ops inside.
+		removePlayerCharm(s, removedCasterGUID)
 	}
 	if wasSilenced && !s.hasAuraType(spellAuraModSilence) && !s.hasAuraType(spellAuraModPacifySilence) && s.player != nil {
 		s.player.UnitFlags &^= unitFlagSilenced
@@ -46559,22 +46795,22 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				s.streamFarsightNeighborhood(ctx, targetGUID)
 			}
 		}
-		if eff.Aura == spellAuraCharm {
-			targetSess.clearOtherMountedAuras(0)
-			targetSess.interruptCurrentCast()
-			targetSess.interruptCurrentChannel()
-			targetSess.cancelAutoRepeatOnInterrupt()
-			if targetSess.attackTarget != 0 {
-				_ = targetSess.handleAttackStop()
+		// AuraEffect::HandleModCharm / HandleCharmConvert /
+		// HandleModPossess (SpellAuraEffects.cpp:2866-2958) on a player
+		// target: Unit::SetCharmedBy player twin (applyPlayerCharm).
+		if eff.Aura == spellAuraCharm || eff.Aura == spellAuraAoeCharm || eff.Aura == spellAuraModPossess {
+			ctype := charmTypeCharm
+			switch eff.Aura {
+			case spellAuraAoeCharm:
+				ctype = charmTypeConvert
+			case spellAuraModPossess:
+				ctype = charmTypePossess
 			}
-			targetSess.sendClientControl(targetSess.playerGUID, false)
-		}
-		// Unit::SetCharmedBy (Unit.cpp:11765-11766) via HandleCharmConvert
-		// (SpellAuraEffects.cpp:2946-2958): CHARM_TYPE_CONVERT dismounts
-		// the charmed player too — the MOD_CHARM leg above covers aura 6
-		// only, and both handlers funnel through SetCharmedBy.
-		if eff.Aura == spellAuraAoeCharm {
-			targetSess.clearOtherMountedAuras(0)
+			charmer := casterGUID
+			if charmer == 0 {
+				charmer = s.playerGUID
+			}
+			applyPlayerCharm(ctx, targetSess, spell.ID, charmer, ctype)
 		}
 		if eff.Aura == spellAuraModSilence || eff.Aura == spellAuraModPacifySilence {
 			// AuraEffect::HandleAuraModSilence apply leg
@@ -47815,15 +48051,31 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		s.fireLinkedAuraTrigger(ctx, spell, eff, amount, targetGUID, targetKey)
 	}
 	// AuraEffect::HandleCharmConvert (SpellAuraEffects.cpp:2946-2958) and
-	// HandleAuraModCharm: 177 SPELL_AURA_AOE_CHARM applies the same
-	// SetCharmedBy as 6 SPELL_AURA_MOD_CHARM (CHARM_TYPE_CONVERT vs
-	// CHARM_TYPE_CHARM — Go's charmCreature does not model the charm
-	// type). Both run only in AURA_EFFECT_HANDLE_REAL mode.
+	// HandleAuraModCharm: 177 SPELL_AURA_AOE_CHARM applies SetCharmedBy
+	// as CHARM_TYPE_CONVERT, 6 SPELL_AURA_MOD_CHARM as CHARM_TYPE_CHARM
+	// — convert runs InitCharmCreateSpells/autocast but sends no charm
+	// bar and no warlock-demon leg (Unit.cpp:11872-11908 switch). Both
+	// run only in AURA_EFFECT_HANDLE_REAL mode.
 	// AuraEffect::HandleModPossess (SpellAuraEffects.cpp:2866-2886):
 	// a creature caster falls back to HandleModCharm, so only a player
 	// charmer takes the CHARM_TYPE_POSSESS arm (POSSESSED flag on the
 	// target, REMOVE_CLIENT_CONTROL on the charmer, PossessSpellInitialize
 	// bar); a creature-cast possess rides the charm body below.
+	// AuraEffect::HandleAuraModFaction apply leg (SpellAuraEffects.cpp:
+	// 4808-4820) for creature targets: SetFaction(GetMiscValue()) — the
+	// effect's misc value verbatim (the player side reads the same misc
+	// through forcedFactionAura, aura_unit.go). FactionKnown latches so
+	// the motion sweep does not re-affirm the template over it; the
+	// remove funnels restore via restoreCreatureFaction.
+	if eff.Aura == spellAuraModFaction && eff.MiscValue >= 0 {
+		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			s.server.motionMu.Lock()
+			m.Faction = uint32(eff.MiscValue)
+			m.FactionKnown = true
+			s.server.motionMu.Unlock()
+			s.server.broadcastCreatureValuesUpdateInInstance(targetKey.Map, targetKey.InstanceID, targetGUID, map[int]uint32{unitFieldFaction: uint32(eff.MiscValue)})
+		}
+	}
 	if eff.Aura == spellAuraCharm || eff.Aura == spellAuraAoeCharm || eff.Aura == spellAuraModPossess {
 		// Unit::SetCharmedBy (Unit.cpp): the charmer is the aura's caster —
 		// the recorded CasterGUID, not the casting session — and the charmed
@@ -47851,16 +48103,26 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// charmer resolves to a live player session; anything else
 		// (a creature caster, an unresolvable GUID) rides the charm
 		// fallback C++ itself uses for creature casters.
-		possess := eff.Aura == spellAuraModPossess && charmerSess != nil && charmerSess.player != nil
-		charmerFaction := s.server.raceFaction(s.player.Race)
+		ctype := charmTypeCharm
+		switch {
+		case eff.Aura == spellAuraAoeCharm:
+			ctype = charmTypeConvert
+		case eff.Aura == spellAuraModPossess && charmerSess != nil && charmerSess.player != nil:
+			ctype = charmTypePossess
+		}
+		possess := ctype == charmTypePossess
+		// SetCharmedBy SetFaction(charmer->GetFaction()): a player
+		// charmer's live UNIT_FIELD_FACTIONTEMPLATE (243 aura /
+		// SetFaction overrides included), not the bare race faction.
+		charmerFaction := s.effectiveFactionTemplate(s.player.Race)
 		if charmer != s.playerGUID && s.server != nil {
 			if cs := s.server.findSessionByGUID(charmer); cs != nil && cs.player != nil {
-				charmerFaction = s.server.raceFaction(cs.player.Race)
+				charmerFaction = cs.effectiveFactionTemplate(cs.player.Race)
 			} else if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, charmer); m != nil {
 				charmerFaction = m.Faction
 			}
 		}
-		spells, reactState, commandState, controlled := s.server.charmCreatureFaction(ctx, targetKey, charmer, charmerFaction, possess)
+		spells, reactState, commandState, controlled := s.server.charmCreatureFaction(ctx, targetKey, charmer, charmerFaction, ctype)
 		if controlled {
 			if possess {
 				// Unit::SetCharmedBy CHARM_TYPE_POSSESS
@@ -47889,11 +48151,15 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				} else {
 					charmerSess.sendPossessPetSpells(targetGUID, spells)
 				}
-			} else {
-				// Unit::SetCharmedBy (Unit.cpp:11887-11902): the
-				// CHARM_TYPE_CHARM and CHARM_TYPE_CONVERT arms send
-				// no client-control packet — only VEHICLE and POSSESS
-				// hand the charmer control of the target, and a
+			} else if ctype == charmTypeCharm && charmerSess != nil && charmerSess.player != nil {
+				// Unit::SetCharmedBy CHARM_TYPE_CHARM (Unit.cpp:11887-11902):
+				// CharmSpellInitialize goes to the PLAYER charmer only —
+				// the whole switch is playerCharmer-gated (Unit.cpp:11872)
+				// and CHARM_TYPE_CONVERT's arm is empty, so a convert or a
+				// creature charmer sends no bar, and the casting/proxy
+				// session (s) never receives one for another charmer.
+				// No client-control packet either — only VEHICLE and
+				// POSSESS hand the charmer control of the target, and a
 				// creature-cast possess funnels into the charm arm
 				// (HandleModPossess, SpellAuraEffects.cpp:2866-2886).
 				// A plain-charmed creature is driven through its
@@ -47904,16 +48170,16 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				// m_spells charm bar.
 				motion := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID)
 				if motionIsPet(motion) {
-					s.sendCharmPetActionBar(ctx, targetGUID, motion.PetID, reactState, commandState)
+					charmerSess.sendCharmPetActionBar(ctx, targetGUID, motion.PetID, reactState, commandState)
 				} else if motion != nil {
 					// Player.cpp:21226: the charm bar reads the fixed
 					// m_spells[] slots positionally (MAX_SPELL_CHARM
 					// = 4); reload by Index so a template gap does
 					// not shift the addlist.
 					indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, motion.Entry)
-					s.sendCharmPetSpells(targetGUID, indexedSpells[:], reactState, commandState)
+					charmerSess.sendCharmPetSpells(targetGUID, indexedSpells[:], reactState, commandState)
 				} else {
-					s.sendCharmPetSpells(targetGUID, spells, reactState, commandState)
+					charmerSess.sendCharmPetSpells(targetGUID, spells, reactState, commandState)
 				}
 			}
 		}
@@ -47939,7 +48205,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				// Unit::SetCharmedBy (Unit.cpp:11768-11769): a player
 				// charmer is dismounted when the charm lands.
 				charmerSess.removeAurasByType(spellAuraMounted)
-				_, _, _, controlled := s.server.charmCreatureFaction(ctx, targetKey, charmer, s.server.raceFaction(charmerSess.player.Race), true)
+				_, _, _, controlled := s.server.charmCreatureFaction(ctx, targetKey, charmer, charmerSess.effectiveFactionTemplate(charmerSess.player.Race), charmTypePossess)
 				if controlled {
 					// Unit::SetCharmedBy CHARM_TYPE_POSSESS
 					// (Unit.cpp:11879-11885): the charmer loses client
@@ -53635,6 +53901,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	wasCharm := false
 	wasPossessPet := false
 	charmerGUID := uint64(0)
+	wasFactionAura := false
 	wasTaunt := false
 	taunterGUID := uint64(0)
 	wasDetaunt := false
@@ -53668,6 +53935,10 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				wasCharm = aura.AuraType == spellAuraCharm || aura.AuraType == spellAuraAoeCharm || aura.AuraType == spellAuraModPossess
 				wasPossessPet = aura.AuraType == spellAuraModPossessPet
 				charmerGUID = aura.CasterGUID
+				// AuraEffect::HandleAuraModFaction remove leg
+				// (SpellAuraEffects.cpp:4821-4826): RestoreFaction,
+				// captured per-effect before the erase.
+				wasFactionAura = s.server.auraHasEffectType(aura, spellAuraModFaction)
 				// The remove arm of AuraEffect::HandleModTaunt
 				// (SpellAuraEffects.cpp:2772-2781): dropping the MOD_TAUNT
 				// aura clears the caster's taunt state
@@ -53824,6 +54095,9 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	}
 	if wasDetaunt {
 		s.server.clearCreatureDetaunt(key.Map, key.InstanceID, detaunterGUID, key.GUID)
+	}
+	if wasFactionAura {
+		s.server.restoreCreatureFaction(key)
 	}
 	if wasCharm {
 		possessed := false
@@ -54317,6 +54591,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	wasCharm := false
 	wasPossessPet := false
 	charmerGUID := uint64(0)
+	wasFactionAura := false
 	wasTaunt := false
 	taunterGUID := uint64(0)
 	wasDetaunt := false
@@ -54361,6 +54636,10 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				wasCharm = aura.AuraType == spellAuraCharm || aura.AuraType == spellAuraAoeCharm || aura.AuraType == spellAuraModPossess
 				wasPossessPet = aura.AuraType == spellAuraModPossessPet
 				charmerGUID = aura.CasterGUID
+				// AuraEffect::HandleAuraModFaction remove leg
+				// (SpellAuraEffects.cpp:4821-4826): RestoreFaction,
+				// captured per-effect before the erase.
+				wasFactionAura = s.auraHasEffectType(aura, spellAuraModFaction)
 				wasTaunt = aura.AuraType == spellAuraModTaunt
 				taunterGUID = aura.CasterGUID
 				wasDetaunt = aura.AuraType == spellAuraModDetaunt
@@ -54508,6 +54787,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	}
 	if wasDetaunt {
 		s.clearCreatureDetaunt(key.Map, key.InstanceID, detaunterGUID, key.GUID)
+	}
+	if wasFactionAura {
+		s.restoreCreatureFaction(key)
 	}
 	if wasCharm {
 		possessed := false

@@ -2069,12 +2069,17 @@ func (s *session) luaPlayer() *scripting.Object {
 		return s.server.luaMotionCreature(motion)
 	})
 	// GetCharmerGUID is Unit::GetCharmerGUID (Unit.h:1158):
-	// UNIT_FIELD_CHARMEDBY. Go stores no charmer for players (the
-	// GetControllerGUID precedent), so this reads 0.
-	methods["GetCharmerGUID"] = luaNoArgs(func() any { return uint64(0) })
-	// GetCharmGUID is Unit::GetCharmedGUID (Unit.h:1161) via the
-	// shared instance scan for a motion charmed by this player.
+	// UNIT_FIELD_CHARMEDBY, the playerState.CharmerGUID slot the
+	// player-target charm twin (spells.go applyPlayerCharm) stamps.
+	methods["GetCharmerGUID"] = luaNoArgs(func() any { return state.CharmerGUID })
+	// GetCharmGUID is Unit::GetCharmedGUID (Unit.h:1161): the
+	// UNIT_FIELD_CHARM slot (a charmed player is invisible to the
+	// creature scan), falling back to the shared instance scan for a
+	// motion charmed by this player.
 	methods["GetCharmGUID"] = luaNoArgs(func() any {
+		if state.CharmedGUID != 0 {
+			return state.CharmedGUID
+		}
 		return s.server.unitCharmedGUID(state.Map, state.InstanceID, state.GUID)
 	})
 	// StopCastingCharm is Player::StopCastingCharm (Player.cpp:20940-20973),
@@ -4691,9 +4696,8 @@ func (s *session) luaPlayer() *scripting.Object {
 		return []any{maxRange}, nil
 	}
 	// IsCharmed is Unit::IsCharmed (UnitMethods.h:376): the
-	// UNIT_FIELD_CHARMEDBY read. Go stores no charmer for players
-	// (GetCharmerGUID reads 0), so this reads false.
-	methods["IsCharmed"] = luaNoArgs(func() any { return false })
+	// UNIT_FIELD_CHARMEDBY read (playerState.CharmerGUID).
+	methods["IsCharmed"] = luaNoArgs(func() any { return state.CharmerGUID != 0 })
 	// GetFaction is Unit::GetFaction (UnitMethods.h:1222): the
 	// UNIT_FIELD_FACTIONTEMPLATE read, which sendPlayerUpdate
 	// already broadcasts from the same source — the live faction

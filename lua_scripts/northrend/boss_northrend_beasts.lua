@@ -85,9 +85,16 @@
 -- vehicle-passenger walk (GetVehicleKit()->GetPassenger(i) ->
 -- ExitVehicle + RemoveFlag(NON_ATTACKABLE | NOT_SELECTABLE) +
 -- cross-AI snobold DoAction(ACTION_DISABLE_FIRE_BOMB) + CastSpell(me,
--- SPELL_JUMP_TO_HAND 66342)) (no vehicle / cross-AI DoAction bridges);
+-- SPELL_JUMP_TO_HAND 66342)) — STALE "no vehicle bridge" retracted
+-- strip 243: GetVehicleKit/GetPassenger/AddPassenger/RemovePassenger
+-- are bridged (lua_vehicle.go) and EnterVehicle/ExitVehicle on the
+-- creature surface (lua_creature_events.go), and
+-- CreateVehicleKit/RemoveVehicleKit join the creature surface in
+-- strip 243; EVENT_THROW stays unported as a whole machine (the
+-- snobold senders/receivers below), not for a missing bridge.
 -- PassengerBoarded seat GORMOK_HAND_SEAT (4) -> CastSpell(
--- SPELL_RISING_ANGER 66636) (no vehicle bridge); JustDied —
+-- SPELL_RISING_ANGER 66636) (vehicle bridges exist per above; the
+-- PassengerBoarded hook leg itself stays unported); JustDied —
 -- PORTED tick 405 U2 (disengage was already ported; GORMOK_DONE
 -- count leg now via beastsCountDeath; the Tirion DoAction(
 -- ACTION_START_JORMUNGARS) leg has no Tirion Lua; the combatStalker
@@ -99,7 +106,10 @@
 -- SetGuidData(24) latch, stalker only exists via the unported
 -- EVENT_ENGAGE summon), summons.DespawnAll (:290) PORTED hook strip
 -- 8 row 1 via the per-GUID wormSummons list (novos precedent), and the instance FAIL cascade's
--- vehicle-removal leg stays out (no vehicle bridge; SnoboldCount = 0
+-- vehicle-removal leg stays out (HandlePlayerVehicle(false) is
+-- player RemoveVehicleKit, instance :347-358 — the creature-surface
+-- RemoveVehicleKit bridge lands strip 243, the player-surface leg is
+-- not asserted here; SnoboldCount = 0
 -- is PORTED tick 411 U3 in beastsEvaded — it resets the achievement
 -- counter mirror) — the Tirion wipe DoAction + heroic TrialCounter
 -- decrement legs are PORTED tick 406 U2 in beastsEvaded
@@ -108,7 +118,9 @@
 -- npc_snobold_vassal (34800 — header constant; instance OnCreatureCreate
 -- tracks NPC_SNOBOLD_VASSAL GUIDs — entry-evidence exists but the
 -- ScriptName binding is DB-side): the whole vehicle mount machine —
--- MountOnBoss EnterVehicle(gormok, seat) (no vehicle bridge);
+-- MountOnBoss EnterVehicle(gormok, seat) (EnterVehicle IS bridged on
+-- the creature surface, strip-243 retraction; the mount machine as a
+-- whole stays unported);
 -- SetGUID(DATA_NEW_TARGET) -> AttackStart + EVENT_BATTER /
 -- EVENT_SNOBOLLED / EVENT_HEAD_CRACK (no SetGUID hook); DoAction
 -- ACTION_ENABLE_FIRE_BOMB / ACTION_DISABLE_FIRE_BOMB /
@@ -130,8 +142,10 @@
 -- beastsEvaded — the "ZERO readers" claim is STALE: the reader is
 -- CheckAchievementCriteriaMeet (UPPER_BACK_PAIN, instance :626-631),
 -- wired to the Go DATA_TYPE_INSTANCE_SCRIPT gate tick 411 U3. The
--- mirror is dormant until the vehicle machine lands (snobolds arrive
--- as Gormok's passengers); CanAIAttack /
+-- mirror is dormant until the vehicle machine is ported (snobolds
+-- arrive as Gormok's passengers; the kit/passenger bridges exist per
+-- above, CreateVehicleKit/RemoveVehicleKit on the creature surface
+-- from strip 243); CanAIAttack /
 -- AttackStart / AttackStartCaster movement legs (no motion bridges).
 -- npc_beasts_combat_stalker (36549 — kalecgos pass; instance binds
 -- NPC_BEASTS_COMBAT_STALKER -> DATA_BEASTS_COMBAT_STALKER): Reset —
@@ -632,7 +646,11 @@ local function enterCombat(event, creature, target)
     -- C++ HandleInstanceProgress GORMOK_IN_PROGRESS
     -- (boss_northrend_beasts.cpp:264-266 -> instance :380-383):
     -- NorthrendBeastsCount = 4 + SetBossState(DATA_NORTHREND_BEASTS,
-    -- IN_PROGRESS). The HandlePlayerVehicle(true) leg has no bridge.
+    -- IN_PROGRESS). The HandlePlayerVehicle(true) leg (player
+    -- CreateVehicleKit, instance :347-358) stays out: the
+    -- CreateVehicleKit/RemoveVehicleKit bridges land on the creature
+    -- surface in strip 243; GetVehicleKit/AddPassenger/
+    -- RemovePassenger already exist (lua_vehicle.go).
     -- Re-init on every Gormok engage, exactly like C++ (each
     -- GORMOK_IN_PROGRESS re-arms the count); Go's DONE-never-backwards
     -- guard keeps a finished encounter DONE. This init is the
@@ -692,7 +710,8 @@ local function beastsEvaded(event, creature)
     -- boss-state store (the Lua instanceData table tracks no TYPE_
     -- value); DONE-never-backwards is the engine backstop
     -- (instance_boss_states.go:190-196). The cascade's
-    -- HandlePlayerVehicle(false) leg has no vehicle bridge and
+    -- HandlePlayerVehicle(false) leg (player RemoveVehicleKit) stays
+    -- out per the header note (creature-surface bridge strip 243) and
     -- SnoboldCount = 0 is PORTED tick 411 U3 above (it resets the
     -- achievement counter mirror, whose reader is the
     -- instance-criteria gate). The Tirion

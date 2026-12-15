@@ -1748,7 +1748,7 @@ type conditionUnit struct {
 	charmerGUID uint64
 	faction     uint32 // faction template id; creatures only
 	entry       uint32 // creature entry; 0 for the player
-	vehicleBase uint64 // player.VehicleGUID; creatures have no Go vehicle model
+	vehicleBase uint64 // VehicleGUID stamp: player.VehicleGUID / motion.VehicleGUID
 	standState  uint8  // UNIT_FIELD_BYTES_1 stand byte (CONDITION_STAND_STATE)
 }
 
@@ -1776,6 +1776,7 @@ func (s *session) conditionTargetUnit(target int64, creatureGUID uint64) (condit
 			charmerGUID: motion.CharmerGUID,
 			faction:     motion.Faction,
 			entry:       motion.Entry,
+			vehicleBase: motion.VehicleGUID,
 			standState:  motion.StandState,
 		}, true
 	default:

@@ -77,6 +77,12 @@ type VehicleKit struct {
 	// (player create block, creature teleport twin). Set from the DBC
 	// flags in hand at creation, like the VehicleInfo rows above, so
 	// readers take no extra lock.
+	// RESIDUAL (persistence): C++ ORs these bits into the base's
+	// m_movementInfo.flags2 (InitMovementInfoForBase, Vehicle.cpp:617-631)
+	// and RemoveVehicleKit never clears them, so they outlive the kit on
+	// the unit. Go stores them on the kit only, so they die with it; the
+	// base motion/session movement-info fields that would persist them
+	// live outside vehicle.go.
 	BaseMovementFlags2   uint16
 	Seats                map[int8]*VehicleSeat
 	UsableSeatNum        uint32
@@ -602,9 +608,18 @@ func vehicleBaseMovementFlags2(vehicleFlags uint32) uint16 {
 }
 
 // createVehicleKit initializes a VehicleKit for a given GUID, caching seats and accessories.
-// Reference: Unit::CreateVehicleKit (Unit.cpp:8320-8336) & Vehicle::Vehicle (Vehicle.cpp:36-58).
+// Reference: Unit::CreateVehicleKit (Unit.cpp:12047-12057) & Vehicle::Vehicle (Vehicle.cpp:36-58).
+// A missing Vehicle.dbc row (id 0, no DBC store, lookup miss/error) is
+// C++'s return false: no kit is registered and nil returns, so callers
+// must nil-check. A DBC row whose seats are all absent/unresolvable
+// still creates a kit, with zero seats and UsableSeatNum 0, as the
+// Vehicle ctor does — there is no fabricated fallback seat set.
 func (s *Server) createVehicleKit(mapID, instanceID uint32, vehicleGUID uint64, vehicleID uint32, creatureEntry uint32, isPlayer bool) *VehicleKit {
-	if s == nil {
+	if s == nil || vehicleID == 0 || s.Data == nil {
+		return nil
+	}
+	vehEntry, ok, err := s.Data.Vehicle(vehicleID)
+	if err != nil || !ok {
 		return nil
 	}
 	s.vehicleMu.Lock()
@@ -617,50 +632,27 @@ func (s *Server) createVehicleKit(mapID, instanceID uint32, vehicleGUID uint64, 
 		VehicleID:     vehicleID,
 		CreatureEntry: creatureEntry,
 		IsPlayer:      isPlayer,
+		VehicleInfo:   &vehEntry,
 		Seats:         make(map[int8]*VehicleSeat),
 	}
 
-	if s.Data != nil && vehicleID != 0 {
-		if vehEntry, ok, err := s.Data.Vehicle(vehicleID); err == nil && ok {
-			kit.VehicleInfo = &vehEntry
-			for seatIdx := int8(0); seatIdx < wotlk.MaxVehicleSeats; seatIdx++ {
-				seatDBCID := vehEntry.SeatIDs[seatIdx]
-				if seatDBCID == 0 {
-					continue
-				}
-				if seatEntry, ok, err := s.Data.VehicleSeat(seatDBCID); err == nil && ok {
-					var addon *VehicleSeatAddon
-					if s.vehicleSeatAddons != nil {
-						addon = s.vehicleSeatAddons[seatDBCID]
-					}
-					kit.Seats[seatIdx] = &VehicleSeat{
-						SeatInfo:  &seatEntry,
-						SeatAddon: addon,
-					}
-					if seatEntry.CanEnterOrExit() {
-						kit.UsableSeatNum++
-					}
-				}
-			}
+	for seatIdx := int8(0); seatIdx < wotlk.MaxVehicleSeats; seatIdx++ {
+		seatDBCID := vehEntry.SeatIDs[seatIdx]
+		if seatDBCID == 0 {
+			continue
 		}
-	}
-
-	// Default fallback seats if no DBC entry was loaded
-	if len(kit.Seats) == 0 {
-		for i := int8(0); i < 8; i++ {
-			flags := wotlk.VehicleSeatFlagCanEnterOrExit | wotlk.VehicleSeatFlagCanSwitch
-			if i == 0 {
-				flags |= wotlk.VehicleSeatFlagCanControl
+		if seatEntry, ok, err := s.Data.VehicleSeat(seatDBCID); err == nil && ok {
+			var addon *VehicleSeatAddon
+			if s.vehicleSeatAddons != nil {
+				addon = s.vehicleSeatAddons[seatDBCID]
 			}
-			flagsB := wotlk.VehicleSeatFlagBEjectable
-			kit.Seats[i] = &VehicleSeat{
-				SeatInfo: &wotlk.VehicleSeatEntry{
-					ID:     uint32(i + 1),
-					Flags:  flags,
-					FlagsB: flagsB,
-				},
+			kit.Seats[seatIdx] = &VehicleSeat{
+				SeatInfo:  &seatEntry,
+				SeatAddon: addon,
 			}
-			kit.UsableSeatNum++
+			if seatEntry.CanEnterOrExit() {
+				kit.UsableSeatNum++
+			}
 		}
 	}
 
@@ -795,6 +787,15 @@ func (s *Server) syncVehicleBaseNPCFlag(mapID, instanceID uint32, baseGUID uint6
 			}
 			return
 		}
+	}
+	if kit.isUninstalling() {
+		// Vehicle::Uninstall is mid-sweep: RemovePassenger's flag restore
+		// (Vehicle.cpp:508-509) is immediately undone by
+		// RemoveVehicleKit's clear (Unit.cpp:12072), which
+		// removeVehicleKitWithBase runs directly after the sweep — a
+		// sync here would only re-set SPELLCLICK/PLAYER_VEHICLE on a
+		// base whose kit is going away.
+		return
 	}
 	kit.mu.RLock()
 	usable := kit.UsableSeatNum > 0
@@ -996,14 +997,12 @@ func (s *Server) reinstallVehicleMinionAccessories(ctx context.Context, motion *
 	if s == nil || motion == nil || kit == nil {
 		return
 	}
-	kit.mu.RLock()
 	var minions []VehicleAccessory
-	for _, acc := range kit.Accessories {
+	for _, acc := range s.vehicleAccessoryList(kit, vehicleSpawnID(motion)) {
 		if acc.IsMinion {
 			minions = append(minions, acc)
 		}
 	}
-	kit.mu.RUnlock()
 	if len(minions) == 0 {
 		return
 	}
@@ -1113,39 +1112,126 @@ func (s *Server) removeVehicleKitWithBase(mapID, instanceID uint32, vehicleGUID 
 	if s == nil {
 		return
 	}
-	s.vehicleMu.Lock()
 	key := vehicleKitKey{MapID: mapID, InstanceID: instanceID, GUID: vehicleGUID}
+	s.vehicleMu.Lock()
 	kit := s.instanceVehicleKits[key]
-	if kit != nil && s.vehicleKits[vehicleGUID] == kit {
+	if kit == nil {
+		s.vehicleMu.Unlock()
+		// Unit::RemoveVehicleKit (Unit.cpp:12059-12062) no-ops without
+		// a kit: no Uninstall, no OnUninstall, and the NPC flags are
+		// NOT cleared — a kit-less base keeps whatever SPELLCLICK /
+		// PLAYER_VEHICLE bit it carries.
+		return
+	}
+	// Vehicle::Uninstall (Vehicle.cpp:108-118) sets STATUS_UNINSTALLING
+	// before RemoveAllPassengers runs and refuses a recursive uninstall.
+	// The flag doubles as the removal claim: the kit stays registered
+	// through the passenger sweep below (the aura-strip exit legs and
+	// exitVehicle resolve it through findVehicleKits, as C++ resolves
+	// m_vehicleKit until RemoveVehicleKit deletes it), so a second
+	// removal racing on another goroutine must not sweep twice.
+	// Lock order is vehicleMu before the kit's mu: no VehicleKit method
+	// takes vehicleMu, and no caller holds the kit's mu across a server
+	// call, so the order never inverts.
+	kit.mu.Lock()
+	already := kit.uninstalling
+	kit.uninstalling = true
+	kit.mu.Unlock()
+	s.vehicleMu.Unlock()
+	if already {
+		return
+	}
+	// Vehicle::Uninstall (Vehicle.cpp:120) -> RemoveAllPassengers
+	// (Vehicle.cpp:231-257): the CONTROL_VEHICLE auras on the base go
+	// first and their remove legs exit the aura-boarded passengers;
+	// the sweep then exits whoever is still seated (aura-less Lua /
+	// spell-click boards). base is the departing motion on despawn /
+	// prune kit-drops, nil for a live base.
+	if base == nil {
+		s.stripVehicleControlAuras(mapID, instanceID, vehicleGUID)
+		s.exitCreatureVehiclePassengers(mapID, instanceID, kit, false, base)
+	} else {
+		// Departing base: the sweep runs first so its departing-base
+		// arm fires OnRemovePassenger on the departing motion — the
+		// aura strip's exitVehicle leg resolves no base motion and
+		// would free the seat with no ev6. The strip afterwards drops
+		// the ride/dummy auras; its remove legs no-op on the already
+		// cleared VehicleGUID stamps.
+		s.exitCreatureVehiclePassengers(mapID, instanceID, kit, false, base)
+		s.stripVehicleControlAuras(mapID, instanceID, vehicleGUID)
+	}
+	// Vehicle::Uninstall (Vehicle.cpp:122-124) fires OnUninstall for
+	// creature bases after RemoveAllPassengers; a player base stays
+	// silent per the TYPEID_UNIT gate. The departing motion stands in
+	// for the base object on despawn/prune, as C++ fires the hook
+	// while the base is still in the world.
+	if !kit.IsPlayer {
+		baseMotion := s.findCreatureMotion(mapID, instanceID, vehicleGUID)
+		if baseMotion == nil {
+			baseMotion = base
+		}
+		if baseMotion != nil {
+			s.triggerVehicleEvent(scripting.VehicleEventOnUninstall, s.luaMotionCreature(baseMotion))
+		}
+	}
+	// Deregister only now, and only if the maps still hold THIS kit: a
+	// createVehicleKit racing the sweep may have registered a fresh
+	// kit under the same GUID, which this removal must not delete.
+	s.vehicleMu.Lock()
+	if s.instanceVehicleKits[key] == kit {
+		delete(s.instanceVehicleKits, key)
+	}
+	if s.vehicleKits[vehicleGUID] == kit {
 		delete(s.vehicleKits, vehicleGUID)
 	}
-	delete(s.instanceVehicleKits, key)
-	if kit != nil {
-		// Vehicle::Uninstall (Vehicle.cpp:118) sets
-		// STATUS_UNINSTALLING before RemoveAllPassengers runs: the
-		// flag is set under vehicleMu beside the map delete, so a
-		// board racing the removal on another goroutine sees it
-		// (AddPassenger refuses) and the exit sweep below
-		// snapshots a seat set no later board can join. Lock order
-		// is vehicleMu before the kit's mu: no VehicleKit method
-		// takes vehicleMu, and no caller holds the kit's mu across
-		// a server call, so the order never inverts.
-		kit.mu.Lock()
-		kit.uninstalling = true
-		kit.mu.Unlock()
-	}
 	s.vehicleMu.Unlock()
-	if kit != nil {
-		s.exitCreatureVehiclePassengers(mapID, instanceID, kit, false, base)
-	}
-	// Unit::RemoveVehicleKit (Unit.cpp:12070-12071) clears
-	// UNIT_NPC_FLAG_SPELLCLICK | UNIT_NPC_FLAG_PLAYER_VEHICLE: the player
-	// half clears through the session here (the creature half rides the
-	// motion, which the despawn callers already dropped; a live creature
-	// base keeps its flag until its own sync runs).
-	if sess := s.findSessionByGUID(vehicleGUID); sess != nil {
+	// Unit::RemoveVehicleKit (Unit.cpp:12072) clears
+	// UNIT_NPC_FLAG_SPELLCLICK | UNIT_NPC_FLAG_PLAYER_VEHICLE on the
+	// base, whichever kind it is. A live creature base clears on its
+	// motion with a broadcast; a departing base's motion clears
+	// silently (it already left the world). The player half clears
+	// through the session.
+	if sess := s.findSessionByGUID(vehicleGUID); sess != nil && sess.player != nil {
 		sess.setPlayerVehicleNPCFlag(nil)
 	}
+	liveBase := s.findCreatureMotion(mapID, instanceID, vehicleGUID)
+	clearBase := liveBase
+	if clearBase == nil {
+		clearBase = base
+	}
+	if clearBase != nil {
+		s.motionMu.Lock()
+		changed := clearBase.NPCFlags&(unitNPCFlagSpellclick|unitNPCFlagPlayerVehicle) != 0
+		clearBase.NPCFlags &^= unitNPCFlagSpellclick | unitNPCFlagPlayerVehicle
+		if changed {
+			clearBase.NPCFlagsKnown = true
+		}
+		flags := clearBase.NPCFlags
+		s.motionMu.Unlock()
+		if changed && liveBase != nil {
+			s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, vehicleGUID, map[int]uint32{unitFieldNPCFlags: flags})
+		}
+	}
+}
+
+// stripVehicleControlAuras is the Vehicle::RemoveAllPassengers
+// (Vehicle.cpp:231-257) aura leg: passengers always cast a
+// SPELL_AURA_CONTROL_VEHICLE aura on the base, and removing every such
+// aura exits them through its remove leg (SpellAuraEffects.cpp:
+// 2987-3008). A player base holds the auras on its session, a creature
+// base on its aura key — both equivalents exist
+// (session.removeAurasByType, Server.removeCreatureAurasByType). The
+// caller sweeps the kit afterwards for passengers boarded without the
+// aura, whom the strip cannot reach.
+func (s *Server) stripVehicleControlAuras(mapID, instanceID uint32, baseGUID uint64) {
+	if s == nil || baseGUID == 0 {
+		return
+	}
+	if bs := s.findSessionByGUID(baseGUID); bs != nil && bs.player != nil {
+		bs.removeAurasByType(spellAuraControlVehicle)
+		return
+	}
+	s.removeCreatureAurasByType(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: baseGUID}, spellAuraControlVehicle)
 }
 
 // vehicleKitLocation pairs a kit with the instance key it lives under.
@@ -1331,18 +1417,11 @@ func (s *Server) despawnVehicleMotion(ctx context.Context, motion *creatureMotio
 	// CleanupBeforeRemoveFromMap (Unit.cpp:9826-9829) cancels a
 	// cast in flight before RemoveFromWorld, ahead of destroy.
 	s.interruptCreatureCastsOnRemove(m)
-	// Unit::RemoveVehicleKit (Unit.cpp:12060-12062) no-ops without a kit,
-	// so OnUninstall fires only when one existed.
-	hadKit := s.getVehicleKit(mapID, instanceID, guid) != nil
+	// Unit::RemoveVehicleKit -> Vehicle::Uninstall (Vehicle.cpp:120-124):
+	// removeVehicleKitWithBase runs RemoveAllPassengers and fires
+	// OnUninstall on the departing motion after the ev6 sweep, in C++
+	// order, and no-ops entirely when no kit exists.
 	s.removeVehicleKitWithBase(mapID, instanceID, guid, m)
-	// Vehicle::Uninstall (Vehicle.cpp:123-124) fires OnUninstall for
-	// creature bases after RemoveAllPassengers — the ev6 fires above
-	// ride removeVehicleKit's exitCreatureVehiclePassengers, so this
-	// lands after them, in C++ order. The motion struct is still valid
-	// for the object snapshot after its map deletion above.
-	if hadKit {
-		s.triggerVehicleEvent(scripting.VehicleEventOnUninstall, s.luaMotionCreature(m))
-	}
 	destroyBuf := protocol.NewBuffer(9)
 	destroyBuf.WriteU64(guid)
 	destroyBuf.WriteU8(0)
@@ -1391,9 +1470,18 @@ func (s *Server) despawnVehicleMotion(ctx context.Context, motion *creatureMotio
 }
 
 // loadVehicleSeatAddons queries vehicle_seat_addon from world database.
-// Reference: ObjectMgr::LoadVehicleSeatAddons (ObjectMgr.cpp:3638-3685).
+// Reference: ObjectMgr::LoadVehicleSeatAddon (ObjectMgr.cpp:3630).
+// The store clears first (the C++ reload leg), so a reload never
+// merges stale rows into the fresh set; the reload caller need not
+// nil the map itself.
 func (s *Server) loadVehicleSeatAddons(ctx context.Context) {
-	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+	if s == nil {
+		return
+	}
+	s.vehicleMu.Lock()
+	s.vehicleSeatAddons = make(map[uint32]*VehicleSeatAddon)
+	s.vehicleMu.Unlock()
+	if s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
 	}
 	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT SeatEntry, SeatOrientation, ExitParamX, ExitParamY, ExitParamZ, ExitParamO, ExitParamValue FROM vehicle_seat_addon")
@@ -1402,53 +1490,129 @@ func (s *Server) loadVehicleSeatAddons(ctx context.Context) {
 	}
 	defer rows.Close()
 
-	s.vehicleMu.Lock()
-	defer s.vehicleMu.Unlock()
-	if s.vehicleSeatAddons == nil {
-		s.vehicleSeatAddons = make(map[uint32]*VehicleSeatAddon)
-	}
+	addons := make(map[uint32]*VehicleSeatAddon)
 	for rows.Next() {
 		var addon VehicleSeatAddon
 		var paramVal int
 		if err := rows.Scan(&addon.SeatEntry, &addon.SeatOrientationOffset, &addon.ExitParamX, &addon.ExitParamY, &addon.ExitParamZ, &addon.ExitParamO, &paramVal); err == nil {
 			addon.ExitParameter = uint8(paramVal)
-			s.vehicleSeatAddons[addon.SeatEntry] = &addon
+			addons[addon.SeatEntry] = &addon
 		}
 	}
+	s.vehicleMu.Lock()
+	s.vehicleSeatAddons = addons
+	s.vehicleMu.Unlock()
 }
 
-// loadVehicleAccessories queries vehicle_template_accessory from world database.
-// Reference: ObjectMgr::LoadVehicleTemplateAccessories (ObjectMgr.cpp:3540-3585).
-func (s *Server) loadVehicleAccessories(ctx context.Context) {
-	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
-		return
-	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT entry, accessory_entry, seat_id, minion, summontype, summontimer FROM vehicle_template_accessory")
-	if err != nil {
-		return
-	}
-	defer rows.Close()
+// vehicleGUIDAccessoryStores holds the vehicle_accessory (GUID-keyed)
+// rows per Server: ObjectMgr::_vehicleAccessoryStore
+// (ObjectMgr.cpp:3586-3627), keyed by creature spawn id. The Server
+// struct carries only the template store (vehicleAccessories), so the
+// GUID store lives here keyed by server pointer; each map is guarded
+// by that server's vehicleMu, like the template store.
+var vehicleGUIDAccessoryStores sync.Map // *Server -> map[uint32][]VehicleAccessory
 
-	s.vehicleMu.Lock()
-	defer s.vehicleMu.Unlock()
-	if s.vehicleAccessories == nil {
-		s.vehicleAccessories = make(map[uint32][]VehicleAccessory)
+// loadVehicleAccessories queries vehicle_template_accessory and
+// vehicle_accessory from the world database.
+// Reference: ObjectMgr::LoadVehicleTemplateAccessories
+// (ObjectMgr.cpp:3536-3584) and ObjectMgr::LoadVehicleAccessories
+// (ObjectMgr.cpp:3586-3627). Both stores clear first (the C++
+// "needed for reload case" leg), so a reload replaces rather than
+// merges, and the reload caller need not nil the maps itself. A
+// missing table reads as zero rows, as in C++.
+func (s *Server) loadVehicleAccessories(ctx context.Context) {
+	if s == nil {
+		return
 	}
-	for rows.Next() {
-		var entry, accEntry, timer uint32
-		var seatID int8
-		var minion bool
-		var summonType uint8
-		if err := rows.Scan(&entry, &accEntry, &seatID, &minion, &summonType, &timer); err == nil {
-			s.vehicleAccessories[entry] = append(s.vehicleAccessories[entry], VehicleAccessory{
-				AccessoryEntry: accEntry,
-				SeatID:         seatID,
-				IsMinion:       minion,
-				SummonType:     summonType,
-				SummonTime:     timer,
-			})
+	s.vehicleMu.Lock()
+	s.vehicleAccessories = make(map[uint32][]VehicleAccessory)
+	vehicleGUIDAccessoryStores.Delete(s)
+	s.vehicleMu.Unlock()
+	if s.WorldStore == nil || s.WorldStore.DB == nil {
+		return
+	}
+	template := make(map[uint32][]VehicleAccessory)
+	if rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT entry, accessory_entry, seat_id, minion, summontype, summontimer FROM vehicle_template_accessory"); err == nil {
+		for rows.Next() {
+			var entry, accEntry, timer uint32
+			var seatID int8
+			var minion bool
+			var summonType uint8
+			if err := rows.Scan(&entry, &accEntry, &seatID, &minion, &summonType, &timer); err == nil {
+				template[entry] = append(template[entry], VehicleAccessory{
+					AccessoryEntry: accEntry,
+					SeatID:         seatID,
+					IsMinion:       minion,
+					SummonType:     summonType,
+					SummonTime:     timer,
+				})
+			}
+		}
+		rows.Close()
+	}
+	byGUID := make(map[uint32][]VehicleAccessory)
+	if rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT guid, accessory_entry, seat_id, minion, summontype, summontimer FROM vehicle_accessory"); err == nil {
+		for rows.Next() {
+			var spawnID, accEntry, timer uint32
+			var seatID int8
+			var minion bool
+			var summonType uint8
+			if err := rows.Scan(&spawnID, &accEntry, &seatID, &minion, &summonType, &timer); err == nil {
+				byGUID[spawnID] = append(byGUID[spawnID], VehicleAccessory{
+					AccessoryEntry: accEntry,
+					SeatID:         seatID,
+					IsMinion:       minion,
+					SummonType:     summonType,
+					SummonTime:     timer,
+				})
+			}
+		}
+		rows.Close()
+	}
+	s.vehicleMu.Lock()
+	s.vehicleAccessories = template
+	vehicleGUIDAccessoryStores.Store(s, byGUID)
+	s.vehicleMu.Unlock()
+}
+
+// vehicleAccessoryList resolves the accessory rows to install for a
+// kit at install time: ObjectMgr::GetVehicleAccessoryList
+// (ObjectMgr.cpp:10233-10249) prefers the GUID-based vehicle_accessory
+// list for a creature base with a spawn id, and falls back to the
+// entry-based vehicle_template_accessory list otherwise (a player base
+// never takes the GUID list). Resolution is live against the loaded
+// stores, so a reload between kit creation and install is honored;
+// the kit's creation-time entry copy is only the fallback when the
+// template store was never loaded.
+func (s *Server) vehicleAccessoryList(kit *VehicleKit, spawnID uint32) []VehicleAccessory {
+	if s == nil || kit == nil {
+		return nil
+	}
+	s.vehicleMu.RLock()
+	defer s.vehicleMu.RUnlock()
+	if spawnID != 0 && !kit.IsPlayer {
+		if raw, ok := vehicleGUIDAccessoryStores.Load(s); ok {
+			if rows, ok := raw.(map[uint32][]VehicleAccessory)[spawnID]; ok {
+				return append([]VehicleAccessory(nil), rows...)
+			}
 		}
 	}
+	if s.vehicleAccessories != nil {
+		return append([]VehicleAccessory(nil), s.vehicleAccessories[kit.CreatureEntry]...)
+	}
+	kit.mu.RLock()
+	defer kit.mu.RUnlock()
+	return append([]VehicleAccessory(nil), kit.Accessories...)
+}
+
+// vehicleSpawnID is the Creature::GetSpawnId twin for accessory
+// resolution: the DB spawn guid (low GUID bits) for a DB-spawned
+// motion, 0 for summons/pets, whose C++ spawn id is likewise 0.
+func vehicleSpawnID(motion *creatureMotion) uint32 {
+	if motion == nil || !motion.SpawnKnown {
+		return 0
+	}
+	return uint32(motion.GUID & 0x00FFFFFF)
 }
 
 // installVehicleAccessories bridges Vehicle::InstallAllAccessories
@@ -1470,13 +1634,13 @@ func (s *Server) loadVehicleAccessories(ctx context.Context) {
 // player may already have boarded the accessory's seat, so the
 // AddPassenger eject leg is live here. A failed board
 // despawns the just-summoned accessory (the VehicleJoinEvent::Abort
-// twin). GUID-based vehicle_accessory rows are not loaded in Go, so
-// the install covers the template list only.
+// twin). The row list resolves at install time through
+// vehicleAccessoryList (GUID rows preferred, ObjectMgr.cpp:10233-10244).
 func (s *Server) installVehicleAccessories(ctx context.Context, motion *creatureMotion, kit *VehicleKit) {
 	if s == nil || motion == nil || kit == nil {
 		return
 	}
-	s.installVehicleAccessoriesFromOrigin(ctx, s.summonOriginFromMotion(motion), motion.GUID, motion.X, motion.Y, motion.Z, motion.Orientation, kit)
+	s.installVehicleAccessoriesFromOrigin(ctx, s.summonOriginFromMotion(motion), motion.GUID, vehicleSpawnID(motion), motion.X, motion.Y, motion.Z, motion.Orientation, kit)
 }
 
 // installVehicleAccessoriesFromOrigin is the shared InstallAllAccessories
@@ -1485,16 +1649,19 @@ func (s *Server) installVehicleAccessories(ctx context.Context, motion *creature
 // failed-board despawn are identical; only the origin differs. The
 // creature caller passes a motion snapshot, the player caller a session
 // snapshot, because a player base has no creatureMotion.
-func (s *Server) installVehicleAccessoriesFromOrigin(ctx context.Context, origin tempSummonOrigin, baseGUID uint64, x, y, z, o float32, kit *VehicleKit) {
+func (s *Server) installVehicleAccessoriesFromOrigin(ctx context.Context, origin tempSummonOrigin, baseGUID uint64, spawnID uint32, x, y, z, o float32, kit *VehicleKit) {
 	if s == nil || kit == nil {
 		return
 	}
+	// GetVehicleAccessoryList resolves at install time
+	// (ObjectMgr.cpp:10233-10249): GUID rows for this spawn win over
+	// the entry rows the kit copied at creation.
+	accessories := s.vehicleAccessoryList(kit, spawnID)
 	kit.mu.Lock()
-	if kit.AccessoriesInstalled || len(kit.Accessories) == 0 {
+	if kit.AccessoriesInstalled || len(accessories) == 0 {
 		kit.mu.Unlock()
 		return
 	}
-	accessories := append([]VehicleAccessory(nil), kit.Accessories...)
 	kit.AccessoriesInstalled = true
 	kit.mu.Unlock()
 	for _, acc := range accessories {
@@ -1658,18 +1825,22 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 	if kit == nil || motion.Health <= 0 {
 		return
 	}
-	kit.mu.Lock()
 	// No early return on an empty accessory list: InstallAllAccessories
 	// (Vehicle.cpp:86-87) removes all passengers on every respawn
 	// regardless of whether any rows install after — the eject below is
 	// the RemoveAllPassengers half, and the reinstall loop no-ops on an
 	// empty list.
-	accessories := append([]VehicleAccessory(nil), kit.Accessories...)
+	accessories := s.vehicleAccessoryList(kit, vehicleSpawnID(motion))
+	kit.mu.Lock()
 	kit.AccessoriesInstalled = true
 	kit.mu.Unlock()
 	// Vehicle::InstallAllAccessories(false) (Vehicle.cpp:86-87):
 	// RemoveAllPassengers first — every seated passenger leaves before
-	// any row reinstalls.
+	// any row reinstalls. The CONTROL_VEHICLE aura strip
+	// (Vehicle.cpp:253) exits the aura-boarded passengers through
+	// their remove legs; the loop below sweeps the aura-less
+	// remainder (Lua/spell-click boards) with the same exit legs.
+	s.stripVehicleControlAuras(motion.Map, motion.InstanceID, motion.GUID)
 	for _, guid := range kit.seatedPassengerGUIDs() {
 		if sess := s.findSessionByGUID(guid); sess != nil {
 			sess.exitVehicle(ctx)
@@ -1685,8 +1856,10 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 				// parachute run here, ahead of the hooks.
 				sess.applyVehicleSeatNotSelectable(seatInfo, nil, wasUnselectable)
 				if seatInfo != nil && seatInfo.CanControl() && !kit.IsPlayer {
+					sess.clearVehicleCharmState(ctx, kit.VehicleGUID)
 					sess.sendClientControl(kit.VehicleGUID, false)
 					sess.sendVehiclePetSpells(ctx, 0, 0, nil)
+					sess.sendPlayerUpdate()
 				}
 				sess.castVehicleExitParachute(ctx, kit.VehicleGUID)
 				if base := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.GUID); base != nil {
@@ -1837,7 +2010,7 @@ func (s *Server) installPlayerVehicleAccessories(ctx context.Context, sess *sess
 		return
 	}
 	origin := tempSummonOrigin{Map: sess.player.Map, InstanceID: sess.player.InstanceID, GUID: sess.playerGUID, X: sess.player.X, Y: sess.player.Y, Z: sess.player.Z, O: sess.player.Orientation}
-	s.installVehicleAccessoriesFromOrigin(ctx, origin, sess.playerGUID, sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation, kit)
+	s.installVehicleAccessoriesFromOrigin(ctx, origin, sess.playerGUID, 0, sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation, kit)
 	kit.setPosition(sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation)
 	s.relocatePassengers(sess.player.Map, sess.player.InstanceID, sess.playerGUID, sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation)
 }
@@ -1917,12 +2090,15 @@ func (s *Server) removeDepartingCreatureVehicleSeat(ctx context.Context, mapID, 
 // their VehicleGUID (nested vehicles); the write lands in the runtime
 // 261-phase override map — the lever Go's visibility actually reads
 // (creatureEffectivePhaseMask, creaturePhaseOverrideGUIDs) — not
-// motion.PhaseMask, which the creature queries never consult. The entry
+// motion.PhaseMask, which the creature queries never consult. The climb
+// follows the session/motion VehicleGUID stamps regardless of kit
+// presence, through player intermediate bases. The entry
 // is deliberately never cleared on unseat: C++ never resets the base's
 // phase either, and the base's own 261 recompute overwrites the key
-// when its own phase next changes. A player base at the root keeps its
-// derived phase — Go has no stored player phase mask to write, and
-// forcing an override would outlive the ride. The climb is capped:
+// when its own phase next changes. A player root keeps its derived
+// phase — Go has no stored player phase mask to write, and forcing an
+// override would outlive the ride; only a creature root is written.
+// The climb is capped:
 // the board cycle guards (Unit.cpp:12074-12077) forbid a loop, but a
 // corrupted chain must not hang a packet handler the way C++'s
 // unbounded GetVehicleRoot loop would.
@@ -1931,14 +2107,40 @@ func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session) {
 		return
 	}
 	mask := sess.currentPlayerPhaseMask()
+	// Unit::GetVehicleRoot (Unit.cpp:12084-12100) climbs GetVehicleBase
+	// links, which are the passengers' vehicle stamps — not kit
+	// presence: a base whose kit was dropped or keyed on another map
+	// still links the chain, and a player intermediate base links it
+	// through its own session stamp. Only a creature root takes the
+	// phase write; a player root keeps its derived phase.
 	guid := sess.player.VehicleGUID
 	for i := 0; guid != 0 && i < 64; i++ {
-		var base *creatureMotion
-		for _, loc := range s.findVehicleKits(guid) {
-			if m := s.findCreatureMotion(loc.key.MapID, loc.key.InstanceID, guid); m != nil {
-				base = m
-				break
+		if baseSess := s.findSessionByGUID(guid); baseSess != nil && baseSess.player != nil {
+			guid = baseSess.player.VehicleGUID
+			continue
+		}
+		base := s.findCreatureMotion(sess.player.Map, sess.player.InstanceID, guid)
+		if base == nil {
+			for _, loc := range s.findVehicleKits(guid) {
+				if m := s.findCreatureMotion(loc.key.MapID, loc.key.InstanceID, guid); m != nil {
+					base = m
+					break
+				}
 			}
+		}
+		if base == nil {
+			// Last resort: any instance's motion for this GUID (the
+			// base teleported without its kit re-keying). Instance
+			// copies share a GUID, so this only runs when the
+			// passenger-map and kit-key lookups both missed.
+			s.motionMu.Lock()
+			for _, motions := range s.instanceCreatureMotion {
+				if m := motions[guid]; m != nil {
+					base = m
+					break
+				}
+			}
+			s.motionMu.Unlock()
 		}
 		if base == nil {
 			return
@@ -2417,6 +2619,11 @@ func (s *Server) exitDeadPlayerBasePassengers(ctx context.Context, mapID, instan
 	if kit == nil {
 		return
 	}
+	// Vehicle::RemoveAllPassengers (Vehicle.cpp:253): the
+	// CONTROL_VEHICLE auras on the base go first; any the death strip
+	// already took make this a no-op, and the sweep below exits the
+	// aura-less remainder.
+	s.stripVehicleControlAuras(mapID, instanceID, playerGUID)
 	for _, pg := range kit.seatedPassengerGUIDs() {
 		if ps := s.findSessionByGUID(pg); ps != nil && ps.player != nil {
 			ps.exitVehicle(ctx)
@@ -2573,6 +2780,7 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 			// ahead of the hooks.
 			sess.applyVehicleSeatNotSelectable(seatInfo, nil, wasUnselectable)
 			if seatInfo != nil && seatInfo.CanControl() && !kit.IsPlayer {
+				sess.clearVehicleCharmState(context.Background(), kit.VehicleGUID)
 				sess.sendClientControl(kit.VehicleGUID, false)
 				sess.sendVehiclePetSpells(context.Background(), 0, 0, nil)
 			}
@@ -2589,6 +2797,22 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 		}
 		motion := s.findCreatureMotion(mapID, instanceID, guid)
 		if motion == nil {
+			// Passenger resolves to neither session nor motion (a
+			// stale seat: the unit left the world without an exit
+			// leg). C++ RemoveAllPassengers still clears the seat —
+			// the aura strip reaches the caster object regardless —
+			// so free the bookkeeping entry instead of leaving the
+			// seat occupied forever; there are no VehicleGUID stamps
+			// left to clear and no passenger object for ev6, but the
+			// SmartAI passenger-removed event needs only the GUID.
+			if seatID, _, _, ok := kit.RemovePassenger(guid); ok {
+				if s.Logger != nil {
+					s.Logger.Error("stale vehicle seat passenger has no unit", "baseGUID", kit.VehicleGUID, "seat", seatID, "passengerGUID", guid)
+				}
+				if baseMotion != nil {
+					s.smartPassengerBoarded(context.Background(), baseMotion, guid, seatID, false)
+				}
+			}
 			continue
 		}
 		// Unit::_ExitVehicle (Unit.cpp:13215-13234): the exit position
@@ -2713,6 +2937,9 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 	// Vehicle NPC-flag lifecycle (Vehicle.cpp:508-509, :825-832): the
 	// sweep freed every usable seat, so the base's spell-click flag is
 	// restored; a departing base resolves to no motion and no-ops.
+	// While the kit is uninstalling the sync itself refuses, so the
+	// kit-drop sweep cannot restore a flag RemoveVehicleKit is about
+	// to clear (Unit.cpp:12072).
 	s.syncVehicleBaseNPCFlag(mapID, instanceID, kit.VehicleGUID)
 }
 
@@ -3818,17 +4045,20 @@ func (s *Server) removeVehicleControlAuraFromBaseExcept(mapID, instanceID uint32
 // instead of UnSummon; a charmed player target has no Go charm model
 // either (checkCharmCast). The charmed-vehicle ExitVehicle leg is a
 // no-op here: the _EnterVehicle exit-first arm above already seated
-// the player out of any previous vehicle. The 236 ride aura never
-// sets CharmerGUID on the boarded base, so the scan cannot catch the
-// base being boarded — only a separately mind-controlled unit.
-func (s *session) stopPlayerCharmOnVehicleBoard(ctx context.Context) {
+// the player out of any previous vehicle. The base being (re)boarded
+// is excluded by GUID: on a seat switch its vehicle charm
+// (setVehicleCharmState) is still live when the JoinEvent legs run,
+// and in C++ RemovePassenger's RemoveCharmedBy has already released
+// it before StopCastingCharm reads GetCharmed — the scan must only
+// catch a separately mind-controlled unit.
+func (s *session) stopPlayerCharmOnVehicleBoard(ctx context.Context, baseGUID uint64) {
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
 	s.server.motionMu.Lock()
 	var charmed []creatureAuraKey
 	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
-		if motion != nil && motion.Charmed && motion.CharmerGUID == s.playerGUID {
+		if motion != nil && motion.GUID != baseGUID && motion.Charmed && motion.CharmerGUID == s.playerGUID {
 			charmed = append(charmed, creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID})
 		}
 	}
@@ -3850,6 +4080,223 @@ func (s *session) stopPlayerCharmOnVehicleBoard(ctx context.Context) {
 			s.sendPlayerUpdate()
 		}
 	}
+}
+
+// setVehicleCharmState is the CHARM_TYPE_VEHICLE arm of
+// Unit::SetCharmedBy (Unit.cpp:11785-11924) for a player passenger
+// taking a CAN_CONTROL seat on a creature base (VehicleJoinEvent::
+// Execute, Vehicle.cpp:871-881): the base becomes charmed by the
+// passenger — CharmerGUID/Charmed, UNIT_FLAG_POSSESSED, the charmer's
+// faction and PvP byte, UNIT_FLAG_PLAYER_CONTROLLED (SetCharm,
+// Unit.cpp:6211-6245) — with the pre-charm faction/flags/walk banked
+// in the Charm* motion fields for the exit restore. It deliberately
+// does NOT run the generic charm legs vehicle charm skips in C++: no
+// CharmInfo init (Unit.cpp:11862-11868), no OwnerGUID change, no
+// react/command reset, and Possessed stays false (that marker is
+// CHARM_TYPE_POSSESS; vehicle sets only the POSSESSED flag, never
+// UNIT_STATE_POSSESSED). The CastStop/CombatStop head
+// (Unit.cpp:11798-11799) and the charmer-side UNIT_FIELD_CHARM write
+// (player.CharmedGUID) do run. A player base never reaches here:
+// both C++ charm legs gate on a creature base (Vehicle.cpp:871-876,
+// :517-518), so there is no player-base charmer state to set — the
+// session carries no CharmerGUID field and none is needed for the
+// vehicle arm. An already-charmed base keeps its charmer
+// (SetCharmedBy refuses, Unit.cpp:11794-11799; the JoinEvent Abort
+// that refusal triggers in C++ is not modeled — the seat is already
+// taken by the time Go runs this leg).
+func (s *session) setVehicleCharmState(ctx context.Context, baseGUID uint64) {
+	if s == nil || s.server == nil || s.player == nil || baseGUID == 0 {
+		return
+	}
+	srv := s.server
+	motion := srv.findCreatureMotion(s.player.Map, s.player.InstanceID, baseGUID)
+	if motion == nil {
+		for _, loc := range srv.findVehicleKits(baseGUID) {
+			if m := srv.findCreatureMotion(loc.key.MapID, loc.key.InstanceID, baseGUID); m != nil {
+				motion = m
+				break
+			}
+		}
+	}
+	if motion == nil {
+		return
+	}
+	srv.motionMu.Lock()
+	if motion.Charmed && motion.CharmerGUID != s.playerGUID {
+		srv.motionMu.Unlock()
+		return
+	}
+	already := motion.Charmed && motion.CharmerGUID == s.playerGUID
+	if !already {
+		motion.CharmUnitFlags = motion.UnitFlags
+		motion.CharmFaction = motion.Faction
+		motion.CharmFactionKnown = motion.FactionKnown
+		motion.CharmUnitFlagsKnown = motion.UnitFlagsKnown
+		motion.CharmWasWalking = motion.Walking
+		motion.CharmOwnerGUID = motion.OwnerGUID
+	}
+	motion.CharmerGUID = s.playerGUID
+	motion.Charmed = true
+	motion.UnitFlags |= unitFlagPossessed | unitFlagPlayerControlled
+	motion.UnitFlagsKnown = true
+	motion.ControlledByPlayer = true
+	motion.Faction = s.effectiveFactionTemplate(s.player.Race)
+	motion.FactionKnown = true
+	motion.PVPFlags = s.player.PVPFlags
+	motion.PVPFlagsKnown = true
+	// SetCharmedBy head (Unit.cpp:11798-11799): CastStop, then
+	// CombatStop — the base leaves combat as the driver takes over.
+	interrupted := srv.interruptCreatureNonMeleeCasts(motion)
+	if len(interrupted) == 0 {
+		motion.CastingUntil = time.Time{}
+		srv.cancelPendingCreatureCast(motion)
+	}
+	motion.InCombat = false
+	motion.TargetGUID = 0
+	motion.CannotReachTarget = false
+	motion.CannotReachSince = time.Time{}
+	motion.Moving = false
+	if motion.ThreatMgr != nil {
+		motion.ThreatMgr.ClearThreat()
+	}
+	// SetCharm (Unit.cpp:6233-6237): a walking charmed unit runs.
+	walkFlipped := false
+	if motion.Walking {
+		motion.Walking = false
+		walkFlipped = true
+	}
+	mapID, instanceID := motion.Map, motion.InstanceID
+	flags, faction := motion.UnitFlags, motion.Faction
+	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
+	srv.motionMu.Unlock()
+	for _, arm := range interrupted {
+		srv.sendCreatureInterruptPackets(motion, arm)
+	}
+	srv.removeThreatVictimFromAllLists(mapID, instanceID, baseGUID)
+	srv.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, baseGUID, map[int]uint32{
+		unitFieldFlags: flags, unitFieldFaction: faction,
+		unitFieldCharmedBy: uint32(s.playerGUID), unitFieldCharmedBy + 1: uint32(s.playerGUID >> 32),
+		unitFieldBytes2: bytes2,
+	})
+	if s.player.CharmedGUID != baseGUID {
+		s.player.CharmedGUID = baseGUID
+	}
+	if walkFlipped {
+		srv.sendMovementFlagUpdate(motion, false)
+	}
+	if !already {
+		srv.smartOnCharmed(ctx, motion, true)
+	}
+}
+
+// clearVehicleCharmState is the CHARM_TYPE_VEHICLE arm of
+// Unit::RemoveCharmedBy (Unit.cpp:11927-12026) for a player passenger
+// leaving a CAN_CONTROL seat on a creature base (Vehicle::
+// RemovePassenger, Vehicle.cpp:517-518): CastStop/CombatStop, faction
+// restore from the banked pre-charm value, SetCharm(false)'s
+// PLAYER_CONTROLLED/PvP recompute from the owner (Unit.cpp:
+// 6254-6274), UNIT_FLAG_POSSESSED removal, and the charmer-side
+// UNIT_FIELD_CHARM clear. It deliberately does NOT call
+// uncharmCreature: that funnel's engage/evade tails, LastCharmerGUID
+// stamp (explicitly skipped for vehicles, Unit.cpp:11960-11962 — the
+// vehicle must not attack its exiting passenger), CharmInfo delete,
+// and react restore are generic-charm legs the vehicle arm never
+// runs. Client-control and action-bar packets stay with the callers,
+// as they already send them.
+func (s *session) clearVehicleCharmState(ctx context.Context, baseGUID uint64) {
+	if s == nil || s.server == nil || s.player == nil || baseGUID == 0 {
+		return
+	}
+	srv := s.server
+	if s.player.CharmedGUID == baseGUID {
+		s.player.CharmedGUID = 0
+	}
+	motion := srv.findCreatureMotion(s.player.Map, s.player.InstanceID, baseGUID)
+	if motion == nil {
+		for _, loc := range srv.findVehicleKits(baseGUID) {
+			if m := srv.findCreatureMotion(loc.key.MapID, loc.key.InstanceID, baseGUID); m != nil {
+				motion = m
+				break
+			}
+		}
+	}
+	if motion == nil {
+		return
+	}
+	srv.motionMu.Lock()
+	if !motion.Charmed || motion.CharmerGUID != s.playerGUID {
+		srv.motionMu.Unlock()
+		return
+	}
+	motion.Charmed = false
+	motion.CharmerGUID = 0
+	motion.UnitFlags &^= unitFlagPossessed
+	motion.Faction = motion.CharmFaction
+	motion.FactionKnown = motion.CharmFactionKnown
+	motion.UnitFlagsKnown = motion.CharmUnitFlagsKnown || motion.UnitFlags != motion.CharmUnitFlags
+	ownerGUID := motion.OwnerGUID
+	// RemoveCharmedBy head (Unit.cpp:11946-11947): CastStop, then
+	// CombatStop.
+	interrupted := srv.interruptCreatureNonMeleeCasts(motion)
+	if len(interrupted) == 0 {
+		motion.CastingUntil = time.Time{}
+		srv.cancelPendingCreatureCast(motion)
+	}
+	motion.InCombat = false
+	motion.TargetGUID = 0
+	motion.CannotReachTarget = false
+	motion.CannotReachSince = time.Time{}
+	motion.Moving = false
+	if motion.ThreatMgr != nil {
+		motion.ThreatMgr.ClearThreat()
+	}
+	// SetCharm(false) walk restore (Unit.cpp:6275-6279).
+	walkRestored := false
+	if motion.Walking != motion.CharmWasWalking {
+		motion.Walking = motion.CharmWasWalking
+		walkRestored = true
+	}
+	motion.CharmUnitFlags = 0
+	motion.CharmFaction = 0
+	motion.CharmWasWalking = false
+	motion.CharmOwnerGUID = 0
+	motion.CharmFactionKnown = false
+	motion.CharmUnitFlagsKnown = false
+	mapID, instanceID := motion.Map, motion.InstanceID
+	x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
+	srv.motionMu.Unlock()
+	// SetCharm(false) (Unit.cpp:6261-6274): PLAYER_CONTROLLED,
+	// m_ControlledByPlayer and the PvP byte follow a player owner,
+	// else clear.
+	ownerSession := srv.findSessionByGUID(ownerGUID)
+	srv.motionMu.Lock()
+	if ownerSession != nil && ownerSession.player != nil {
+		motion.UnitFlags |= unitFlagPlayerControlled
+		motion.ControlledByPlayer = true
+		motion.PVPFlags = ownerSession.player.PVPFlags
+	} else {
+		motion.UnitFlags &^= unitFlagPlayerControlled
+		motion.ControlledByPlayer = false
+		motion.PVPFlags = 0
+	}
+	motion.PVPFlagsKnown = true
+	flags, faction := motion.UnitFlags, motion.Faction
+	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
+	srv.motionMu.Unlock()
+	for _, arm := range interrupted {
+		srv.sendCreatureInterruptPackets(motion, arm)
+	}
+	srv.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, baseGUID, map[int]uint32{
+		unitFieldFlags: flags, unitFieldFaction: faction,
+		unitFieldCharmedBy: 0, unitFieldCharmedBy + 1: 0,
+		unitFieldBytes2: bytes2,
+	})
+	srv.removeThreatVictimFromAllLists(mapID, instanceID, baseGUID)
+	srv.broadcastThreatClearInInstance(mapID, instanceID, x, y, z, baseGUID, phase)
+	if walkRestored {
+		srv.sendMovementFlagUpdate(motion, true)
+	}
+	srv.smartOnCharmed(ctx, motion, false)
 }
 
 // enterVehicle places the session's player into the specified vehicle and seat.
@@ -4007,6 +4454,11 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 				// board charms only on a creature base — a player
 				// kit never charms its passenger.
 				if seatInfo.CanControl() && !kit.IsPlayer {
+					// VehicleJoinEvent::Execute (Vehicle.cpp:871-881):
+					// SetCharmedBy(CHARM_TYPE_VEHICLE) — the base
+					// charm state lands before the client-control
+					// and vehicle-bar packets it sends in C++.
+					s.setVehicleCharmState(ctx, vehicleGUID)
 					s.sendClientControl(vehicleGUID, true)
 					indexedSpells := s.server.loadCreatureSpellsIndexed(context.Background(), kit.CreatureEntry)
 					s.sendVehiclePetSpells(ctx, vehicleGUID, kit.CreatureEntry, indexedSpells[:])
@@ -4067,7 +4519,7 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 	s.clearOtherMountedAuras(0)
 	if !sameSeatReentry {
 		s.stopCastingBindSight()
-		s.stopPlayerCharmOnVehicleBoard(ctx)
+		s.stopPlayerCharmOnVehicleBoard(ctx, vehicleGUID)
 	}
 	if seatInfo == nil || !seatInfo.HasFlag(wotlk.VehicleSeatFlagBKeepPet) {
 		s.temporarilyUnsummonPet(ctx)
@@ -4372,6 +4824,10 @@ func (s *session) exitVehicle(ctx context.Context) {
 			// charm drops only off a creature base — a player kit
 			// never charmed, so there is nothing to release.
 			if seatInfo.CanControl() && primary != nil && !primary.IsPlayer {
+				// Vehicle::RemovePassenger (Vehicle.cpp:517-518):
+				// RemoveCharmedBy's vehicle arm clears the base
+				// charm state ahead of the client-control packets.
+				s.clearVehicleCharmState(ctx, oldVehGUID)
 				s.sendClientControl(oldVehGUID, false)
 				// Unit::RemoveCharmedBy CHARM_TYPE_VEHICLE
 				// (Unit.cpp:11975-11976): leaving the vehicle also
@@ -4460,10 +4916,10 @@ func (s *session) exitVehicle(ctx context.Context) {
 
 	// VehicleAI::OnCharmed (CombatAI.cpp:295-306): when the last passenger
 	// leaves a conditioned vehicle that is no longer in use and no longer
-	// charmed, the vehicle is marked for dismiss. Go sets no charm state
-	// on boarding, so the exit itself is the OnCharmed twin; the 5s timer
-	// is armed here and consumed by the vehicle step, and boarding again
-	// clears it (enterVehicle).
+	// charmed, the vehicle is marked for dismiss. The charm state cleared
+	// above (clearVehicleCharmState) plus the freed seat are exactly the
+	// OnCharmed inputs; the 5s timer is armed here and consumed by the
+	// vehicle step, and boarding again clears it (enterVehicle).
 	if s.server != nil && oldVehGUID != 0 {
 		kits := s.server.findVehicleKits(oldVehGUID)
 		inUse := false
@@ -4645,24 +5101,33 @@ func (s *session) releaseVehicleStateAtLogout(ctx context.Context) {
 		kits := s.server.findVehicleKits(vehGUID)
 		vehicleFired := false
 		for _, loc := range kits {
-			if seatID, _, _, ok := loc.kit.RemovePassenger(s.playerGUID); ok && !vehicleFired && !loc.kit.IsPlayer {
-				// Logout removal is still a Vehicle::RemovePassenger
-				// fire for creature bases (Vehicle.cpp:538-539); the
-				// first successful removal fires once, matching the
-				// single C++ vehicle the passenger sat in.
-				if base := s.server.findCreatureMotion(loc.key.MapID, loc.key.InstanceID, vehGUID); base != nil {
-					// Vehicle::RemovePassenger (Vehicle.cpp:536-539):
-					// the AI PassengerBoarded(false) call precedes
-					// the OnRemovePassenger script hook.
-					s.server.smartPassengerBoarded(ctx, base, s.playerGUID, seatID, false)
-					s.server.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.server.luaMotionCreature(base), s.luaPlayer())
-					vehicleFired = true
+			if seatID, removedSeatInfo, _, ok := loc.kit.RemovePassenger(s.playerGUID); ok {
+				if removedSeatInfo != nil && removedSeatInfo.CanControl() && !loc.kit.IsPlayer {
+					// RemovePassenger's RemoveCharmedBy leg
+					// (Vehicle.cpp:517-518): the base must not stay
+					// charmed by a departed passenger. No packets —
+					// the session is being discarded.
+					s.clearVehicleCharmState(ctx, vehGUID)
 				}
-				// Vehicle::RemovePassenger (Vehicle.cpp:508-509):
-				// freeing a usable seat restores the base's
-				// spell-click flag; the helper resolves a kit
-				// keyed on another map.
-				s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, vehGUID)
+				if !vehicleFired && !loc.kit.IsPlayer {
+					// Logout removal is still a Vehicle::RemovePassenger
+					// fire for creature bases (Vehicle.cpp:538-539); the
+					// first successful removal fires once, matching the
+					// single C++ vehicle the passenger sat in.
+					if base := s.server.findCreatureMotion(loc.key.MapID, loc.key.InstanceID, vehGUID); base != nil {
+						// Vehicle::RemovePassenger (Vehicle.cpp:536-539):
+						// the AI PassengerBoarded(false) call precedes
+						// the OnRemovePassenger script hook.
+						s.server.smartPassengerBoarded(ctx, base, s.playerGUID, seatID, false)
+						s.server.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.server.luaMotionCreature(base), s.luaPlayer())
+						vehicleFired = true
+					}
+					// Vehicle::RemovePassenger (Vehicle.cpp:508-509):
+					// freeing a usable seat restores the base's
+					// spell-click flag; the helper resolves a kit
+					// keyed on another map.
+					s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, vehGUID)
+				}
 			}
 		}
 		if len(kits) > 0 {
@@ -4831,6 +5296,13 @@ func (s *session) applyControlVehicleSeatChange(ctx context.Context, baseGUID ui
 	if !removed {
 		return
 	}
+	// Vehicle::RemovePassenger (Vehicle.cpp:517-518): the unapply
+	// drops the vehicle charm when the old seat could control, before
+	// the re-board's JoinEvent legs (StopCastingCharm must not see
+	// the base as the player's charm).
+	if oldSeatInfo != nil && oldSeatInfo.CanControl() && !kit.IsPlayer {
+		s.clearVehicleCharmState(ctx, baseGUID)
+	}
 	// Vehicle::RemovePassenger (Vehicle.cpp:512-514): the unapply
 	// restores the NOT_SELECTABLE flag when the old seat carried it
 	// and the passenger did not before boarding.
@@ -4887,6 +5359,13 @@ func (s *session) applyControlVehicleSeatChange(ctx context.Context, baseGUID ui
 			s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
 			s.player.TransportSeat = 0
 		}
+		if oldSeatInfo != nil && oldSeatInfo.CanControl() && !kit.IsPlayer {
+			// RemoveCharmedBy's packet legs (Unit.cpp:11974-11978):
+			// the failed re-board still released control above.
+			s.sendClientControl(kit.VehicleGUID, false)
+			s.sendClientControl(s.playerGUID, true)
+			s.sendVehiclePetSpells(ctx, 0, 0, nil)
+		}
 		s.sendPlayerUpdate()
 		s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, baseGUID)
 		return
@@ -4903,6 +5382,7 @@ func (s *session) applyControlVehicleSeatChange(ctx context.Context, baseGUID ui
 	// VehicleJoinEvent::Execute (Vehicle.cpp:871-876): the charm legs
 	// fire only on a creature base — a player kit never charms.
 	if seatInfo != nil && !kit.IsPlayer && seatInfo.CanControl() {
+		s.setVehicleCharmState(ctx, kit.VehicleGUID)
 		s.sendClientControl(kit.VehicleGUID, true)
 		indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, kit.CreatureEntry)
 		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, indexedSpells[:])
@@ -5081,7 +5561,7 @@ func (s *session) applyVehicleSeatSwitchExecuteLegs(ctx context.Context, kit *Ve
 	// VehicleJoinEvent::Execute (Vehicle.cpp:849-850): the re-board
 	// stops charm and bind-sight casting.
 	s.stopCastingBindSight()
-	s.stopPlayerCharmOnVehicleBoard(ctx)
+	s.stopPlayerCharmOnVehicleBoard(ctx, baseGUID)
 	// VehicleJoinEvent::Execute (Vehicle.cpp:851): the re-board sends
 	// the cancel-expected-ride packet again.
 	s.sendCancelExpectedRideVehicleAura()
@@ -5128,10 +5608,12 @@ func (s *session) sendVehicleSeatControlChange(ctx context.Context, kit *Vehicle
 		return
 	}
 	if newSeatInfo != nil && newSeatInfo.CanControl() {
+		s.setVehicleCharmState(ctx, kit.VehicleGUID)
 		s.sendClientControl(kit.VehicleGUID, true)
 		indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, kit.CreatureEntry)
 		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, indexedSpells[:])
 	} else if oldSeatInfo != nil && oldSeatInfo.CanControl() {
+		s.clearVehicleCharmState(ctx, kit.VehicleGUID)
 		s.sendClientControl(kit.VehicleGUID, false)
 		s.sendClientControl(s.playerGUID, true)
 		s.sendVehiclePetSpells(ctx, 0, 0, nil)

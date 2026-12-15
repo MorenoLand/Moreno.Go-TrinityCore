@@ -1150,7 +1150,7 @@ func (s *Server) stripDynobjCreatureAura(key creatureAuraKey, spellID uint32, ca
 	}
 	var removed bool
 	var removedDRGroup DiminishingGroup
-	var wasCharm, wasTaunt, wasDetaunt, wasPossessPet bool
+	var wasCharm, wasTaunt, wasDetaunt, wasPossessPet, wasFactionAura bool
 	var charmerGUID, taunterGUID, detaunterGUID uint64
 	var slot uint8
 	s.auraMu.Lock()
@@ -1161,6 +1161,10 @@ func (s *Server) stripDynobjCreatureAura(key creatureAuraKey, spellID uint32, ca
 				wasCharm = aura.AuraType == spellAuraCharm || aura.AuraType == spellAuraAoeCharm || aura.AuraType == spellAuraModPossess
 				wasPossessPet = aura.AuraType == spellAuraModPossessPet
 				charmerGUID = aura.CasterGUID
+				// AuraEffect::HandleAuraModFaction remove leg
+				// (SpellAuraEffects.cpp:4821-4826): RestoreFaction,
+				// captured per-effect before the erase.
+				wasFactionAura = s.auraHasEffectType(aura, spellAuraModFaction)
 				wasTaunt = aura.AuraType == spellAuraModTaunt
 				taunterGUID = aura.CasterGUID
 				wasDetaunt = aura.AuraType == spellAuraModDetaunt
@@ -1198,6 +1202,9 @@ func (s *Server) stripDynobjCreatureAura(key creatureAuraKey, spellID uint32, ca
 	}
 	if wasDetaunt {
 		s.clearCreatureDetaunt(key.Map, key.InstanceID, detaunterGUID, key.GUID)
+	}
+	if wasFactionAura {
+		s.restoreCreatureFaction(key)
 	}
 	if wasCharm {
 		s.uncharmCreature(key, charmerGUID)

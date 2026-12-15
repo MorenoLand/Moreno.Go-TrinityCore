@@ -6259,22 +6259,50 @@ func (s *Server) rearmAISpellWithCastTime(m *creatureMotion, spell wotlk.Spell, 
 	m.SpellEventTimes[spellID] = now.Add(time.Duration(delay) * time.Millisecond)
 }
 
+// charmType mirrors the C++ CharmType enum (Unit.h:618-624) minus
+// CHARM_TYPE_VEHICLE (2), which rides the vehicle kit path and never
+// reaches charmCreatureFaction. The numeric values match C++ so a
+// stored type (playerState.CharmType) reads as the C++ enum.
+type charmType uint8
+
+const (
+	charmTypeCharm   charmType = 0 // CHARM_TYPE_CHARM (SPELL_AURA_MOD_CHARM 6)
+	charmTypePossess charmType = 1 // CHARM_TYPE_POSSESS (SPELL_AURA_MOD_POSSESS 2, puppet summons)
+	charmTypeConvert charmType = 3 // CHARM_TYPE_CONVERT (SPELL_AURA_AOE_CHARM 177)
+)
+
 func (s *Server) charmCreature(ctx context.Context, key creatureAuraKey, charmerGUID uint64, charmerRace uint8) ([]uint32, uint8, uint8, bool) {
-	return s.charmCreatureFaction(ctx, key, charmerGUID, s.raceFaction(charmerRace), false)
+	return s.charmCreatureFaction(ctx, key, charmerGUID, s.raceFaction(charmerRace), charmTypeCharm)
 }
 
 // charmCreatureFaction is the charmCreature twin keyed on the charmer's
 // faction directly: Unit::SetCharmedBy sets the charmed unit's faction from
 // the charmer's faction (Unit.cpp), and a creature charmer has no race to
-// map — the call site resolves its motion faction instead. possess selects
-// the CHARM_TYPE_POSSESS arm (AuraEffect::HandleModPossess): the target
-// also gains UNIT_FLAG_POSSESSED, and the passive-cast cap is
-// MAX_CREATURE_SPELLS (8, CreatureData.h:144) instead of MAX_SPELL_CHARM
-// (4). A creature caster never reaches this arm — HandleModPossess falls
-// back to HandleModCharm for TYPEID_UNIT casters, so the call site passes
-// possess only for a player charmer.
-func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, charmerGUID uint64, charmerFaction uint32, possess bool) ([]uint32, uint8, uint8, bool) {
+// map — the call site resolves its motion faction instead. ctype selects
+// the SetCharmedBy arm (Unit.cpp:11872-11908): POSSESS casts passives up
+// to MAX_CREATURE_SPELLS (8, CreatureData.h:144) with no autocast seed and
+// (player charmer only) UNIT_FLAG_POSSESSED; CHARM casts/seeds up to
+// MAX_SPELL_CHARM (4) and carries the warlock-demon pet-number leg;
+// CONVERT (HandleCharmConvert, SpellAuraEffects.cpp:2946-2958) runs the
+// same InitCharmCreateSpells/autocast seed as CHARM but no charm bar and
+// no demon leg — the switch's default arm is empty. A creature caster
+// never reaches the POSSESS aura arm (HandleModPossess falls back to
+// HandleModCharm for TYPEID_UNIT casters); the one creature-charmer
+// POSSESS caller is the puppet summon (Puppet::InitSummon,
+// TemporarySummon.cpp:464-469), whose POSSESSED-flag/client legs stay
+// playerCharmer-gated below.
+func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, charmerGUID uint64, charmerFaction uint32, ctype charmType) ([]uint32, uint8, uint8, bool) {
 	if s == nil || key.GUID == 0 || charmerGUID == 0 {
+		return nil, 0, 0, false
+	}
+	possess := ctype == charmTypePossess
+	// Unit::SetCharmedBy guards (Unit.cpp:11779-11800), all before the
+	// CastStop/CombatStop and the player charmer's StopCastingCharm /
+	// StopCastingBindSight legs below: self-charm refuses, and an
+	// already-charmed unit refuses whoever the charmer is — a refused
+	// charm must not strip the charmer's prior charm or viewpoint.
+	// The peek here is re-checked under the main lock below.
+	if key.GUID == charmerGUID {
 		return nil, 0, 0, false
 	}
 	// Unit::SetCharm (Unit.cpp:6211-6226) sets UNIT_FLAG_PLAYER_CONTROLLED
@@ -6285,13 +6313,41 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// resolution the charm apply leg already uses.
 	charmerSession := s.findSessionByGUID(charmerGUID)
 	charmerIsPlayer := charmerSession != nil
+	// An unresolvable charmer GUID is not a creature charmer: C++
+	// SetCharmedBy takes a live Unit* (null refuses, Unit.cpp:11761),
+	// so a GUID resolving to neither a player session nor a creature
+	// motion on the target's map/instance refuses instead of stamping
+	// faction/PvP 0 as a phantom creature charmer.
+	var charmerMotion *creatureMotion
+	if charmerSession == nil {
+		charmerMotion = s.findCreatureMotion(key.Map, key.InstanceID, charmerGUID)
+		if charmerMotion == nil {
+			return nil, 0, 0, false
+		}
+	}
+	// Already-charmed peek (Unit.cpp:11794-11799) ahead of the
+	// StopCastingCharm/BindSight legs: the authoritative check under
+	// the main lock below still runs for the race window.
+	s.motionMu.Lock()
+	peek := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
+	alreadyCharmed := peek == nil || peek.Charmed
+	s.motionMu.Unlock()
+	if alreadyCharmed {
+		return nil, 0, 0, false
+	}
 	// SetCharmedBy (Unit.cpp:11804-11808): a player charmer releases
 	// any prior charm first (StopCastingCharm), so AOE/triggered
 	// charms still end with one controlled unit, and drops its
 	// bind-sight viewpoint (StopCastingBindSight, :11807) whether or
 	// not a prior charm existed.
 	if charmerSession != nil {
-		if prior := s.unitCharmedGUID(key.Map, key.InstanceID, charmerGUID); prior != 0 && prior != key.GUID {
+		prior := s.unitCharmedGUID(key.Map, key.InstanceID, charmerGUID)
+		if prior == 0 && charmerSession.player != nil {
+			// A charmed PLAYER is invisible to the creature scan;
+			// the charmer's UNIT_FIELD_CHARM slot carries it.
+			prior = charmerSession.player.CharmedGUID
+		}
+		if prior != 0 && prior != key.GUID {
 			charmerSession.stopCastingCharm(ctx)
 		}
 		charmerSession.stopCastingBindSight()
@@ -6301,9 +6357,9 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	var charmerPVPFlags uint8
 	if charmerSession != nil && charmerSession.player != nil {
 		charmerPVPFlags = charmerSession.player.PVPFlags
-	} else if cm := s.findCreatureMotion(key.Map, key.InstanceID, charmerGUID); cm != nil {
+	} else if charmerMotion != nil {
 		s.motionMu.Lock()
-		charmerPVPFlags = cm.PVPFlags
+		charmerPVPFlags = charmerMotion.PVPFlags
 		s.motionMu.Unlock()
 	}
 	s.motionMu.Lock()
@@ -6367,12 +6423,15 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	motion.CharmerGUID = charmerGUID
 	firstCharm := !motion.Charmed
 	motion.Charmed = true
-	if possess {
+	if possess && charmerIsPlayer {
 		motion.Possessed = true
 		// Unit::SetCharmedBy CHARM_TYPE_POSSESS (Unit.cpp:11879-11885):
 		// the target gains UNIT_FLAG_POSSESSED (the charmer's
 		// REMOVE_CLIENT_CONTROL bit is the caller's, on the player
-		// session, not the motion).
+		// session, not the motion). The whole switch sits under
+		// if (playerCharmer) (Unit.cpp:11872), so a creature-charmer
+		// puppet possess stamps neither the flag nor Possessed — its
+		// cap-8/no-autocast semantics ride ctype alone.
 		motion.UnitFlags |= unitFlagPossessed
 	}
 	if charmerIsPlayer {
@@ -6387,6 +6446,19 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// them until uncharm restores the banked values (and their latches).
 	motion.FactionKnown = true
 	motion.UnitFlagsKnown = true
+	// DEVIATION (documented, no behavior change): C++ SetCharm
+	// (Unit.cpp:6209-6241) never touches the owner field
+	// (UNIT_FIELD_SUMMONEDBY / GetOwnerGUID) — charm state lives in
+	// m_charmer / UNIT_FIELD_CHARMEDBY alone. Go overwrites OwnerGUID
+	// with the charmer so the pet tick, follow/assist, and command
+	// paths drive the charmed unit off the one owner slot; the true
+	// pre-charm owner banks in CharmOwnerGUID above and uncharm
+	// restores it. Dependents that must see the TRUE owner while
+	// charmed read CharmOwnerGUID instead (ownerPlayerSessionOfMotion
+	// resilience.go, boss_ai.go/chain_targets.go owner legs,
+	// combat.go attacker fallback); anything reading OwnerGUID plain
+	// during charm sees the charmer, which is the intended Go model
+	// but not the C++ field.
 	motion.OwnerGUID = charmerGUID
 	if freshCharmInfo {
 		// CharmInfo ctor defaults (Unit.cpp:9919-9932): _CommandState =
@@ -6415,7 +6487,7 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// a second enslaved demon does not inherit the first one's name.
 	// The number is display-only — no character_pet row is minted.
 	var demonPetNumber uint32
-	if !possess && charmerSession != nil && charmerSession.player != nil &&
+	if ctype == charmTypeCharm && charmerSession != nil && charmerSession.player != nil &&
 		charmerSession.player.Class == 9 && motion.CreatureType == creatureTypeDemon {
 		demonPetNumber = s.generatePetNumber()
 		motion.CharmPetNumber = demonPetNumber
@@ -6431,6 +6503,11 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// SetCharmedBy (Unit.cpp:11833-11844): PauseMovement(0,0,false) +
 	// Clear(NORMAL) + StopMoving when no HIGHEST generator remains —
 	// the stop broadcast at the interpolated point rides out below.
+	// DEVIATION (documented, no behavior change): Go motions carry no
+	// MOTION_PRIORITY marker, so the HasMovementGenerator(HIGHEST)
+	// gate cannot be read and the spline stop below runs
+	// unconditionally — a charmed unit mid involuntary (HIGHEST)
+	// movement halts where C++ would let that generator finish.
 	charmStop := motion.Moving
 	var charmStopX, charmStopY, charmStopZ float32
 	if charmStop {
@@ -6593,6 +6670,71 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	return spells, reactState, commandState, true
 }
 
+// restoreCreatureFaction is the creature twin of Unit::RestoreFaction
+// (Unit.cpp:12027-12045): a minion (UNIT_MASK_MINION) with a resolvable
+// owner takes the owner's live faction — a player owner's effective
+// template (the GetFaction field read), a creature owner's motion
+// faction — and every other creature takes its creature_template
+// faction. The owner read uses CharmOwnerGUID while charmed, since
+// Go's OwnerGUID carries the charmer during charm (the deviation
+// documented in charmCreatureFaction) where C++ GetOwner() never
+// moves. The restored value broadcasts on UNIT_FIELD_FACTIONTEMPLATE.
+// A template lookup that fails (no world DB) leaves the faction at 0
+// with FactionKnown clear so the motion sweep re-affirms the DB row.
+func (s *Server) restoreCreatureFaction(key creatureAuraKey) {
+	if s == nil || key.GUID == 0 {
+		return
+	}
+	s.motionMu.Lock()
+	motion := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
+	if motion == nil {
+		s.motionMu.Unlock()
+		return
+	}
+	ownerGUID := motion.OwnerGUID
+	if motion.Charmed {
+		ownerGUID = motion.CharmOwnerGUID
+	}
+	minion := motionIsMinionShape(motion)
+	entry := motion.Entry
+	mapID, instanceID, rawGUID := motion.Map, motion.InstanceID, motion.GUID
+	s.motionMu.Unlock()
+	var faction uint32
+	restored := false
+	if minion && ownerGUID != 0 {
+		if ownerSess := s.findSessionByGUID(ownerGUID); ownerSess != nil && ownerSess.player != nil {
+			faction = ownerSess.effectiveFactionTemplate(ownerSess.player.Race)
+			restored = true
+		} else if ownerMotion := s.findCreatureMotion(key.Map, key.InstanceID, ownerGUID); ownerMotion != nil {
+			s.motionMu.Lock()
+			faction = ownerMotion.Faction
+			s.motionMu.Unlock()
+			restored = true
+		}
+	}
+	if !restored && s.WorldStore != nil && s.WorldStore.DB != nil && entry != 0 {
+		var templateFaction int64
+		if err := s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT COALESCE(faction, 0) FROM creature_template WHERE entry = ?", entry).Scan(&templateFaction); err == nil && templateFaction >= 0 {
+			faction = uint32(templateFaction)
+			restored = true
+		}
+	}
+	s.motionMu.Lock()
+	motion = s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
+	if motion == nil {
+		s.motionMu.Unlock()
+		return
+	}
+	motion.Faction = faction
+	// A minion's owner faction must survive the sweep's template
+	// re-affirm; a template restore lets the sweep keep maintaining
+	// the DB value, and an unresolved restore (faction 0) must not
+	// latch either.
+	motion.FactionKnown = restored && minion && ownerGUID != 0
+	s.motionMu.Unlock()
+	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, rawGUID, map[int]uint32{unitFieldFaction: faction})
+}
+
 func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	if s == nil || key.GUID == 0 {
 		return
@@ -6605,6 +6747,15 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	}
 	lastCharmer := motion.CharmerGUID
 	wasPossessed := motion.Possessed
+	// RemoveCharmedBy faction leg (Unit.cpp:11949-11956): a banked
+	// _oldFactionId restores verbatim; a banked 0 falls to
+	// RestoreFaction (restoreCreatureFaction below, after the main
+	// values broadcast so the wire never carries the 0).
+	bankedFaction := motion.CharmFaction
+	// CombatStop's AttackStop leg: the victim slot before it clears
+	// below, for the SMSG_ATTACK_STOP broadcast after the unlock.
+	priorVictim := motion.TargetGUID
+	creatureDead := motion.Health == 0
 	// RemoveCharmedBy deletes the CharmInfo only for non-guardians
 	// (Unit.cpp:12012-12013: if (!IsGuardian()) DeleteCharmInfo()):
 	// DeleteCharmInfo->RestoreState restores the banked react before
@@ -6642,8 +6793,10 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	if wasPossessed {
 		motion.UnitFlags &^= unitFlagPossessed
 	}
-	motion.Faction = motion.CharmFaction
-	motion.FactionKnown = motion.CharmFactionKnown
+	if bankedFaction != 0 {
+		motion.Faction = bankedFaction
+		motion.FactionKnown = motion.CharmFactionKnown
+	}
 	// The restore above touches only the PLAYER_CONTROLLED and
 	// POSSESSED bits, so a flag raised or cleared mid-charm
 	// (SetFlag/RemoveFlag(59), Mount, SetImmuneToAll) survives
@@ -6738,8 +6891,39 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	// SetCharm remove leg (Unit.cpp:6254-6274) recomputes from the
 	// restored owner, not the banked pre-charm state: PLAYER_CONTROLLED
 	// and m_ControlledByPlayer follow a player owner, and the PvP byte
-	// is the owner-player's byte or 0.
-	ownerSession := s.findSessionByGUID(restoredOwner)
+	// is the owner-player's byte or 0. The owner-player resolution
+	// walks the owner chain (ownerPlayerSessionOfMotion per hop): a
+	// minion of a creature that is itself a player's minion/pet still
+	// resolves to that player, where a direct session lookup on the
+	// restored owner alone would clear both. The walk is cycle-guarded
+	// and reads each hop's true owner (CharmOwnerGUID while charmed).
+	var ownerSession *session
+	{
+		seen := map[uint64]bool{rawGUID: true}
+		hop := restoredOwner
+		for hop != 0 && !seen[hop] {
+			seen[hop] = true
+			if sess := s.findSessionByGUID(hop); sess != nil && sess.player != nil {
+				ownerSession = sess
+				break
+			}
+			hopMotion := s.findCreatureMotion(mapID, instanceID, hop)
+			if hopMotion == nil {
+				break
+			}
+			if sess := s.ownerPlayerSessionOfMotion(hopMotion); sess != nil && sess.player != nil {
+				ownerSession = sess
+				break
+			}
+			s.motionMu.Lock()
+			next := hopMotion.OwnerGUID
+			if hopMotion.Charmed {
+				next = hopMotion.CharmOwnerGUID
+			}
+			s.motionMu.Unlock()
+			hop = next
+		}
+	}
 	s.motionMu.Lock()
 	if ownerSession != nil && ownerSession.player != nil {
 		motion.UnitFlags |= unitFlagPlayerControlled
@@ -6763,7 +6947,20 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 		uncharmValues[unitFieldPetNumber] = 0
 		uncharmValues[unitFieldBytes0] = restoredUnitClass<<8 | uncharmPowerType<<24
 	}
+	if bankedFaction == 0 {
+		// RestoreFaction twin below broadcasts the real value; the
+		// main update must not carry the banked 0 first.
+		delete(uncharmValues, unitFieldFaction)
+	}
 	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, rawGUID, uncharmValues)
+	if bankedFaction == 0 {
+		s.restoreCreatureFaction(key)
+	}
+	// CombatStop (Unit.cpp:11946-11947) -> AttackStop: a victim was
+	// set, so observers get SMSG_ATTACK_STOP for the dropped swing.
+	if priorVictim != 0 {
+		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(rawGUID, priorVictim, false), mapID, instanceID, x, y, z, phase)
+	}
 	if lastCharmer != 0 {
 		if cs := s.findSessionByGUID(lastCharmer); cs != nil && cs.player != nil && cs.player.CharmedGUID == rawGUID {
 			cs.player.CharmedGUID = 0
@@ -6805,6 +7002,12 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 			cs.sendRemoveControlBar()
 		}
 	}
+	// RemoveCharmedBy (Unit.cpp:12014-12015): ApplyControlStatesIfNeeded
+	// re-applies any stun/root/confuse/fear another aura still holds,
+	// ahead of the OnCharmed engage/evade tail below.
+	if m := s.findCreatureMotion(mapID, instanceID, rawGUID); m != nil {
+		s.applyControlStatesIfNeededCreature(m)
+	}
 	// SmartAI::OnCharmed (SmartAI.cpp:672-705) uncharm arm, ahead of
 	// the last-charmer engage below: out of evade mode, a repeating
 	// waypoint path restarts (StartPath(_run, path id, true) — the
@@ -6838,7 +7041,22 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	// nothing too.
 	engaged := false
 	ownerCharmer := lastCharmer != 0 && restoredOwner == lastCharmer
-	if lastCharmer != 0 && !passive && !ownerCharmer && s.charmerResolvesInInstance(mapID, instanceID, lastCharmer) {
+	// Dead gates: EngageWithTarget on a dead creature or against a
+	// dead charmer never starts a fight (Unit::EngageWithTarget /
+	// CanAttack alive legs) — the corpse/ghost charmer is not
+	// engaged, and the evade tail below is skipped for a dead
+	// creature (EnterEvadeMode on a corpse would restore health).
+	charmerDead := false
+	if lastCharmer != 0 {
+		if cs := s.findSessionByGUID(lastCharmer); cs != nil && cs.player != nil {
+			charmerDead = (cs.player.Health == 0 && cs.player.MaxHealth > 0) || cs.player.PlayerFlags&playerFlagGhost != 0
+		} else if cm := s.findCreatureMotion(mapID, instanceID, lastCharmer); cm != nil {
+			s.motionMu.Lock()
+			charmerDead = cm.Health == 0
+			s.motionMu.Unlock()
+		}
+	}
+	if lastCharmer != 0 && !passive && !ownerCharmer && !creatureDead && !charmerDead && s.charmerResolvesInInstance(mapID, instanceID, lastCharmer) {
 		s.motionMu.Lock()
 		m := s.findCreatureMotionLocked(mapID, instanceID, rawGUID)
 		if m != nil && !m.Charmed {
@@ -6872,7 +7090,7 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 			s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, mapID, instanceID, rawGUID)
 		}
 	}
-	if lastCharmer != 0 && !engaged && !ownerCharmer {
+	if lastCharmer != 0 && !engaged && !ownerCharmer && !creatureDead {
 		// The no-engage tail: C++ clears LastCharmerGUID and, still out of
 		// combat, evades home (EnterEvadeMode(EVADE_REASON_NO_HOSTILES)) —
 		// the evade clears the threat table CombatStop kept, restores health,

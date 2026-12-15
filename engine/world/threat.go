@@ -1083,8 +1083,14 @@ func (s *Server) threatVehicleBlocked(motion *creatureMotion, victimGUID uint64)
 	if motion.VehicleGUID == victimGUID {
 		return true
 	}
-	if base := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.VehicleGUID); base != nil && base.VehicleGUID == victimGUID {
-		return true
+	// Nested leg: m_vehicle->GetBase()->IsOnVehicle(target) — the
+	// base's own vehicle stamp, whether the base is a creature
+	// motion or a player session.
+	if base := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.VehicleGUID); base != nil {
+		return base.VehicleGUID == victimGUID
+	}
+	if baseSess := s.findSessionByGUID(motion.VehicleGUID); baseSess != nil && baseSess.player != nil {
+		return baseSess.player.VehicleGUID == victimGUID
 	}
 	return false
 }
@@ -1602,7 +1608,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 		if sess.player.UnitFlags&(unitFlagNonAttackable|unitFlagNotSelectable) != 0 || isGM {
 			return true
 		}
-		if motion.VehicleGUID != 0 && motion.VehicleGUID == victimGUID {
+		if s.threatVehicleBlocked(motion, victimGUID) {
 			return true
 		}
 		isDead := sess.player.Health == 0 && sess.player.MaxHealth > 0 || sess.player.PlayerFlags&playerFlagGhost != 0
@@ -1670,7 +1676,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 		// (CanCreatureAttack, Creature.cpp:2589-2591) and the
 		// owner-trigger leg (FlagsAllowFighting,
 		// ThreatManager.cpp:84-86).
-		if motion.VehicleGUID != 0 && motion.VehicleGUID == victimGUID {
+		if s.threatVehicleBlocked(motion, victimGUID) {
 			return true
 		}
 		if motion.Evading {
@@ -1714,7 +1720,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 	if vm.UnitFlags&(unitFlagNonAttackable|unitFlagNotSelectable) != 0 {
 		return true
 	}
-	if motion.VehicleGUID != 0 && motion.VehicleGUID == victimGUID {
+	if s.threatVehicleBlocked(motion, victimGUID) {
 		return true
 	}
 	if vm.Health == 0 || (s.creatureHasAuraType(creatureAuraKeyForMotion(vm), spellAuraFeignDeath) && !guard) {

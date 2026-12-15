@@ -985,7 +985,22 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	block.WriteU8(protocol.UpdateCreateObject2)
 	block.WritePackedGUID(rawGUID)
 	block.WriteU8(3)
-	block.WriteU16(creatureUpdateFlags)
+	// UPDATEFLAG_VEHICLE (0x80, Object.cpp:463-473): Unit::CreateVehicleKit
+	// sets it beside m_vehicleKit (Unit.cpp:12053-12054), so a creature
+	// base with a live kit carries the bit plus the trailer written after
+	// the speeds below. The kit is keyed on the base's own map
+	// (creaturemotion.go materialization) and the observer's instance,
+	// the same key the aura folds above use; the lookup also feeds the
+	// movementFlags2 leg below.
+	var vehicleKit *VehicleKit
+	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
+		vehicleKit = observer.server.getVehicleKit(spawn.Map, observer.player.InstanceID, rawGUID)
+	}
+	updateFlags := creatureUpdateFlags
+	if vehicleKit != nil {
+		updateFlags |= 0x0080
+	}
+	block.WriteU16(updateFlags)
 	if spawn.TransportGUID != 0 {
 		block.WriteU32(movementOnTransport)
 	} else {
@@ -1001,14 +1016,10 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// OR the kit bits in; the creature create block wrote 0 here, so a
 	// vehicle base spawned without NO_STRAFE / NO_JUMPING /
 	// FULL_SPEED_TURNING / ALWAYS_ALLOW_PITCHING / FULL_SPEED_PITCHING
-	// until its first teleport. The kit is keyed on the base's own map
-	// (creaturemotion.go materialization) and the observer's instance,
-	// the same key the aura folds above use.
+	// until its first teleport.
 	var movementFlags2 uint16
-	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
-		if kit := observer.server.getVehicleKit(spawn.Map, observer.player.InstanceID, rawGUID); kit != nil {
-			movementFlags2 = kit.BaseMovementFlags2
-		}
+	if vehicleKit != nil {
+		movementFlags2 = vehicleKit.BaseMovementFlags2
 	}
 	block.WriteU16(movementFlags2)
 	block.WriteU32(uint32(time.Now().UnixMilli()))
@@ -1040,6 +1051,21 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// SetSpeedRate broadcast.
 	for _, speed := range []float32{2.5 * normalizeTemplateWalkRate(spawn.WalkSpeed), 7 * normalizeTemplateRunRate(spawn.RunSpeed), 4.5, 4.722222, 2.5, 7, 4.5, 3.141594, 3.14} {
 		block.WriteF32(speed)
+	}
+	// UPDATEFLAG_VEHICLE trailer (Object.cpp:463-473), after the LIVING
+	// speeds (and the spline leg, which this block never writes): the
+	// Vehicle.dbc id, then the transport-offset orientation when
+	// MOVEMENTFLAG_ONTRANSPORT is set (spawn.TransportO, the same leg
+	// that wrote movementOnTransport above), else the world orientation.
+	// No HAS_TARGET/TRANSPORT updateflags ride this block (0x0060 base),
+	// so the trailer follows the speeds directly.
+	if vehicleKit != nil {
+		block.WriteU32(vehicleKit.VehicleID)
+		if spawn.TransportGUID != 0 {
+			block.WriteF32(spawn.TransportO)
+		} else {
+			block.WriteF32(spawn.Orientation)
+		}
 	}
 	block.WriteU8(uint8(mask.BlockCount()))
 	mask.AppendTo(block)

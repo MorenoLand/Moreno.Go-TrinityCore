@@ -3355,9 +3355,13 @@ func (s *Server) smartProcessAction(ctx context.Context, motion *creatureMotion,
 // in-world twin), GM off (playerExtraGMOn) — plus the controlled-unit
 // leg: each qualifying player's pet motions (OwnerGUID,
 // creaturemotion.go:1160) are engaged too, like C++'s m_Controlled
-// loop. The vehicle-base leg has no Go twin (no vehicle model; the
-// same gap is documented on AddThreat in threat.go). EngageWithTarget
-// sends no packets in C++ (SMSG_ATTACK_START rides Unit::Attack, not
+// loop. The vehicle-base leg (CreatureAI.cpp:99-100) needs no separate
+// engage: EngageWithTarget(player) seeds through creatureAddThreat,
+// whose vehicle-base recursion (threat.go, ThreatManager.cpp:319-325)
+// already puts the full zero-seed on the base and zeroes the pilot, so
+// C++'s explicit vehicle engage is a redundant second zero-seed.
+// EngageWithTarget sends no packets in C++ (SMSG_ATTACK_START rides
+// Unit::Attack, not
 // the engage), so this twin seeds threat and sets InCombat without
 // broadcasting. sessionsMu is never taken under motionMu: the player
 // targets resolve first, then one motion lock applies the seeds.

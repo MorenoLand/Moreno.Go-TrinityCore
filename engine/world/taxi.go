@@ -1072,8 +1072,17 @@ func (s *session) playerDismount() bool {
 	// player passengers exit while the kit still exists, the packet goes
 	// before the kit drop.
 	if s.server != nil {
-		if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID); kit != nil {
-			for _, pg := range kit.seatedPassengerGUIDs() {
+		// GUID scan, not the exact current key (the logout twin,
+		// releaseVehicleStateAtLogout): a player base that far-teleported
+		// left its kit keyed on the origin map/instance, and Dismount's
+		// RemoveVehicleKit (Unit.cpp:8393-8401) drops the unit's kit
+		// wherever it lives — an exact-key lookup would leave the
+		// origin-keyed kit (ghost seats and all) behind. Passengers
+		// exit from every kit first, the 0 packet goes once, then each
+		// kit drops under its own key.
+		kits := s.server.findVehicleKits(s.playerGUID)
+		for _, loc := range kits {
+			for _, pg := range loc.kit.seatedPassengerGUIDs() {
 				if pg == s.playerGUID {
 					continue
 				}
@@ -1081,8 +1090,12 @@ func (s *session) playerDismount() bool {
 					ps.exitVehicle(context.Background())
 				}
 			}
+		}
+		if len(kits) != 0 {
 			s.sendPlayerVehicleData(0)
-			s.server.removeVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID)
+			for _, loc := range kits {
+				s.server.removeVehicleKit(loc.key.MapID, loc.key.InstanceID, s.playerGUID)
+			}
 		}
 	}
 	s.removeAurasWithInterruptFlags(auraInterruptFlagNotMounted)

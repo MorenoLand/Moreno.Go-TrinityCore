@@ -344,7 +344,20 @@ func (s *Server) luaVehicleRemovePassenger(ctx context.Context, ref *luaVehicleR
 		return
 	}
 	motion := s.findCreatureMotion(effMap, effInstance, passengerGUID)
-	if motion == nil || motion.VehicleGUID != ref.baseGUID {
+	if motion == nil {
+		// Stale seat: the passenger resolves to neither session nor
+		// motion. Vehicle::RemovePassenger still frees the seat
+		// (Vehicle.cpp:515); leaving it occupied strands the seat
+		// with no unit to exit. No stamps or hooks can run without
+		// a passenger object.
+		if kit != nil {
+			if _, _, _, ok := kit.RemovePassenger(passengerGUID); ok {
+				s.syncVehicleBaseNPCFlag(effMap, effInstance, ref.baseGUID)
+			}
+		}
+		return
+	}
+	if motion.VehicleGUID != ref.baseGUID {
 		return
 	}
 	var seatID int8

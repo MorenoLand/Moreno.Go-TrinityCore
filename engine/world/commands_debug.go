@@ -2040,7 +2040,17 @@ func (s *session) handleDebugSpawnVehicle(ctx context.Context, args []string) bo
 	if summoned == nil {
 		return false
 	}
-	if hasVehicleID {
+	if hasVehicleID && s.server.getVehicleKit(summoned.Map, summoned.InstanceID, summoned.GUID) == nil {
+		// Guarded like the Mount leg: C++ creates the creature with the
+		// given id outright (cs_debug.cpp:997), so exactly one kit ever
+		// exists; the Go summon funnel already materialized the
+		// template's kit when the template carries a VehicleId, and an
+		// unguarded createVehicleKit here would clobber that kit in the
+		// maps, orphaning its seated passengers/accessories (the
+		// Unit::CreateVehicleKit m_vehicleKit overwrite leak,
+		// Unit.cpp:12053). Delta: when a template kit exists the
+		// requested id is ignored and the template kit stands, where
+		// C++ would have built the requested one.
 		s.server.createVehicleKit(summoned.Map, summoned.InstanceID, summoned.GUID, vehicleID, entry, false)
 		// Vehicle ctor (Vehicle.cpp:52-55): the fresh kit's usable seats
 		// set the base's spell-click flag, overwriting the template

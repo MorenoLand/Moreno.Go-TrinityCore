@@ -211,8 +211,26 @@ type playerState struct {
 	CritterGUID uint64
 	// CharmedGUID is UNIT_FIELD_CHARM (Unit.cpp:6215/6248 SetCharm
 	// charmer-side write): the unit this player currently charms.
-	CharmedGUID  uint64
-	CritterPetID uint32
+	CharmedGUID uint64
+	// CharmerGUID is UNIT_FIELD_CHARMEDBY (Unit.cpp:6229/6253 SetCharm
+	// victim-side write): the unit currently charming this player,
+	// 0 when uncharmed. CharmOldFaction is Unit::_oldFactionId
+	// (Unit.cpp:11830 bank, :11949-11956 restore; 0 = RestoreFaction
+	// race leg) and CharmType the SetCharmedBy CharmType
+	// (creaturemotion.go charmType values). The charmed faction itself
+	// rides FactionOverride so effectiveFactionTemplate reads it live;
+	// CharmPrevFactionOverride* banks the override state the charm
+	// displaced so uncharm restores it exactly. Session-only: charm
+	// auras do not survive relog.
+	CharmerGUID                  uint64
+	CharmOldFaction              uint32
+	CharmType                    uint8
+	CharmPrevFactionOverride     uint32
+	CharmPrevFactionOverrideSet  bool
+	CharmPrevFactionRaceOverride uint8
+	CharmPrevFactionRaceOverSet  bool
+	CharmOldPVPFlags             uint8 // UNIT_BYTES_2 PvP byte bank (SetCharm overwrites it with the charmer's, Unit.cpp:6227)
+	CritterPetID                 uint32
 	// SummonedByGUID is the Unit::SetOwnerGUID write target
 	// (UNIT_FIELD_SUMMONEDBY, UpdateFields.h:90): the session-only
 	// owner GUID, which the values builder mirrors into field 14;
@@ -4982,6 +5000,10 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		values[unitFieldCharm] = uint32(state.CharmedGUID)
 		values[unitFieldCharm+1] = uint32(state.CharmedGUID >> 32)
 	}
+	if state.CharmerGUID != 0 {
+		values[unitFieldCharmedBy] = uint32(state.CharmerGUID)
+		values[unitFieldCharmedBy+1] = uint32(state.CharmerGUID >> 32)
+	}
 	if state.PetGUID != 0 {
 		values[unitFieldSummon] = uint32(state.PetGUID)
 		values[unitFieldSummon+1] = uint32(state.PetGUID >> 32)
@@ -5270,7 +5292,21 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	block.WriteU8(protocol.UpdateCreateObject2)
 	block.WritePackedGUID(state.GUID)
 	block.WriteU8(4)
+	// UPDATEFLAG_VEHICLE (0x80, Object.cpp:463-473): a player carrying
+	// a vehicle kit (CreateVehicleKit sets m_updateFlag, Unit.cpp:
+	// 12056) appends the vehicle id + orientation after the attack
+	// target below. The kit lookup is the same-package getVehicleKit
+	// (vehicle.go) — no import cycle, player_state.go already calls it.
+	var vehicleKitID uint32
+	hasVehicleKit := false
+	if kit := s.getVehicleKit(state.Map, state.InstanceID, state.GUID); kit != nil {
+		vehicleKitID = kit.VehicleID
+		hasVehicleKit = true
+	}
 	flags := PlayerCreateUpdateFlags(targetSelf, runtime != nil && runtime.attackTarget != 0)
+	if hasVehicleKit {
+		flags |= 0x0080
+	}
 	block.WriteU16(flags)
 	writeRawMovementInfo(block, runtime.movementInfoForCreate(state))
 	// speeds is UnitMoveType order (Unit.h:262); the create-block wire
@@ -5291,6 +5327,15 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	if flags&0x0004 != 0 {
 		block.WritePackedGUID(runtime.attackTarget)
+	}
+	if flags&0x0080 != 0 {
+		// Object.cpp:463-473 order: vehicle id, then orientation —
+		// the trans-offset orientation when on transport, else the
+		// unit orientation. Go playerState carries no trans-offset
+		// orientation slot, so state.Orientation rides both legs
+		// (documented residual for a transported vehicle base).
+		block.WriteU32(vehicleKitID)
+		block.WriteF32(state.Orientation)
 	}
 	block.WriteU8(uint8(mask.BlockCount()))
 	mask.AppendTo(block)

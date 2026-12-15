@@ -978,8 +978,10 @@ func drainGainThreatBlocked(tickSpell wotlk.Spell, tickKnown bool, auraSpellID u
 // false so the caster's redirect registry consumes (splitThreatRedirects,
 // ThreatManager.cpp:347-373). Step 1 (ThreatManager.cpp:308-317): NO_THREAT
 // spells add nothing, and NO_INITIAL_AGGRO adds nothing while the victim is
-// not engaged (motion.InCombat is the engagement proxy). The vehicle leg has
-// no Go analog (no vehicle model). Victims that cannot have a threat list
+// not engaged (motion.InCombat is the engagement proxy). The vehicle leg
+// (ThreatManager.cpp:319-325) rides creatureAddThreat's vehicle-base
+// recursion below: a drainer seated on a vehicle credits the base, not
+// the pilot. Victims that cannot have a threat list
 // (players included) take combat state only (ThreatManager.cpp:328-339).
 func (s *session) addDrainGainThreat(targetGUID uint64, auraSpellID uint32, tickSpell wotlk.Spell, tickKnown bool, gained uint32) {
 	if s == nil || s.server == nil || s.player == nil || targetGUID == 0 || gained == 0 {

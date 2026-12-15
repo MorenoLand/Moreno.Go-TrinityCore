@@ -2995,7 +2995,7 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 		// is dismounted when the possess lands.
 		s.removeAurasByType(spellAuraMounted)
 		key := creatureAuraKey{Map: summoned.Map, InstanceID: summoned.InstanceID, GUID: summoned.GUID}
-		if _, _, _, controlled := s.server.charmCreatureFaction(ctx, key, s.playerGUID, faction, true); controlled {
+		if _, _, _, controlled := s.server.charmCreatureFaction(ctx, key, s.playerGUID, faction, charmTypePossess); controlled {
 			s.player.UnitFlags |= unitFlagRemoveClientControl
 			s.sendPlayerUnitFlagsUpdate()
 			s.sendClientControl(summoned.GUID, true)

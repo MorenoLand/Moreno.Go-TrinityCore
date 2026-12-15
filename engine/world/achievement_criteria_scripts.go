@@ -119,14 +119,17 @@ func vehicleCreatureEntry(source *session) (uint32, bool) {
 
 // vehicleID is the Go form of Unit::GetVehicle()->GetVehicleInfo()->ID:
 // the DBC vehicle ID of the vehicle the player is riding (VehicleKit.VehicleID,
-// vehicle.go:68). A player base reads false, as does a missing kit or a
-// player who is not seated — the same lookup vehicleCreatureEntry uses.
+// vehicle.go:68). Unlike vehicleCreatureEntry (GetVehicleCreatureBase,
+// whose ToCreature() nulls a player base), GetVehicle() resolves for a
+// player base too (zone_wintergrasp.cpp:482-483 reads the ID with no
+// creature gate), so an IsPlayer kit reads its ID here. A missing kit
+// or a player who is not seated reads false.
 func vehicleID(source *session) (uint32, bool) {
 	if source == nil || source.player == nil || source.server == nil || source.player.VehicleGUID == 0 {
 		return 0, false
 	}
 	kit := source.server.getVehicleKit(source.player.Map, source.player.InstanceID, source.player.VehicleGUID)
-	if kit == nil || kit.IsPlayer {
+	if kit == nil {
 		return 0, false
 	}
 	return kit.VehicleID, true

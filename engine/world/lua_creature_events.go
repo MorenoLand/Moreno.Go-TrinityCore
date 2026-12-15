@@ -5156,7 +5156,73 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if motion == nil {
 			return []any{false}, nil
 		}
-		return []any{s.getVehicleKit(motion.Map, motion.InstanceID, motion.GUID) != nil}, nil
+		// The kit is normally keyed on the base's map/instance; a
+		// teleported base leaves it keyed on the origin, so the GUID
+		// scan (findVehicleKits) is the fallback, as in luaVehicleRef.
+		if s.getVehicleKit(motion.Map, motion.InstanceID, motion.GUID) != nil {
+			return []any{true}, nil
+		}
+		return []any{len(s.findVehicleKits(motion.GUID)) > 0}, nil
+	}
+	// CreateVehicleKit(id[, entry]) is Unit::CreateVehicleKit
+	// (Unit.cpp:12047-12057) for handler creatures: a missing
+	// Vehicle.dbc row returns false and creates nothing; a seatless
+	// row creates a zero-seat kit. The Vehicle ctor NPC-flag arm
+	// (Vehicle.cpp:52-55) rides syncVehicleBaseNPCFlag. An existing
+	// kit is removed first (C++ overwrites m_vehicleKit and leaks the
+	// old Vehicle with its passengers seated; Go ejects through the
+	// uninstall twin instead). The player-surface twin is not built
+	// here.
+	methods["CreateVehicleKit"] = func(_ context.Context, args []any) ([]any, error) {
+		id, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		entry := uint32(0)
+		if len(args) >= 2 {
+			entry, err = luaUint32Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if motion == nil {
+			return []any{false}, nil
+		}
+		s.motionMu.Lock()
+		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		s.motionMu.Unlock()
+		for _, loc := range s.findVehicleKits(guid) {
+			s.removeVehicleKit(loc.key.MapID, loc.key.InstanceID, guid)
+		}
+		kit := s.createVehicleKit(mapID, instanceID, guid, id, entry, false)
+		if kit == nil {
+			return []any{false}, nil
+		}
+		s.syncVehicleBaseNPCFlag(mapID, instanceID, guid)
+		return []any{true}, nil
+	}
+	// RemoveVehicleKit() is Unit::RemoveVehicleKit
+	// (Unit.cpp:12059-12073) for handler creatures: no kit is a
+	// no-op (flags untouched); a live kit uninstalls — passengers
+	// exit, OnUninstall fires, SPELLCLICK/PLAYER_VEHICLE clear.
+	methods["RemoveVehicleKit"] = func(_ context.Context, _ []any) ([]any, error) {
+		if motion == nil {
+			return nil, nil
+		}
+		s.motionMu.Lock()
+		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		s.motionMu.Unlock()
+		// The kit may be keyed on the origin map (teleported base);
+		// remove every registration for this GUID.
+		removed := false
+		for _, loc := range s.findVehicleKits(guid) {
+			s.removeVehicleKit(loc.key.MapID, loc.key.InstanceID, guid)
+			removed = true
+		}
+		if !removed {
+			s.removeVehicleKit(mapID, instanceID, guid)
+		}
+		return nil, nil
 	}
 	// GetVehicleKit / IsOnVehicle are the motion-creature twins of the
 	// player arms in lua_player.go (UnitMethods.h). GetVehicle,
