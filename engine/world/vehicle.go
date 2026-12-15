@@ -3062,11 +3062,19 @@ func buildCharmActionBar(spells []uint32, spellFn func(uint32) (wotlk.Spell, boo
 		}
 		// InitCharmCreateSpells flips the _charmspells addlist entry to
 		// ACT_ENABLED for autocastable + explicit-target spells
-		// (ToggleCreatureAutocast, Unit.cpp:10043), and a later toggle
-		// keeps it enabled (Unit.cpp:10104-10112); the bar slot itself
-		// carries newState.
+		// (ToggleCreatureAutocast, Unit.cpp:10043); a later toggle
+		// flips it either way (Unit.cpp:10104-10112), so when the
+		// caller passes the live autocast set the addlist mirrors it
+		// exactly — an explicit-target spell the player toggled off
+		// reads ACT_DISABLED, not the initial ACT_ENABLED. A nil set
+		// (no live motion) keeps the initial-state rule. The bar slot
+		// itself carries newState.
 		addState := charmActDisabled
-		if newState == charmActEnabled || autocast[spellID] {
+		if autocast != nil {
+			if autocast[spellID] {
+				addState = charmActEnabled
+			}
+		} else if newState == charmActEnabled {
 			addState = charmActEnabled
 		}
 		charmSpells = append(charmSpells, spellID|(uint32(addState)<<24))
@@ -3104,7 +3112,7 @@ func buildCharmActionBar(spells []uint32, spellFn func(uint32) (wotlk.Spell, boo
 // the _charmspells addlist rebuild (CharmInfo::ToggleCreatureAutocast,
 // Unit.cpp:10104).
 func charmAutocastSet(motion *creatureMotion) map[uint32]bool {
-	if motion == nil || len(motion.AutocastSpells) == 0 {
+	if motion == nil {
 		return nil
 	}
 	set := make(map[uint32]bool, len(motion.AutocastSpells))
@@ -3225,6 +3233,73 @@ func (s *Server) charmedActionBarSeed(motion *creatureMotion) [10]uint32 {
 	return bar
 }
 
+// initControllableGuardianCharmSpells is Guardian::InitStats'
+// InitCharmCreateSpells leg (TemporarySummon.cpp:422-427): a
+// controllable guardian with a player owner materializes its
+// charm-shaped bar (InitPetActionBar + first MAX_SPELL_CHARM template
+// spells), _charmspells list and explicit-target autocast seed at
+// summon, and casts its passive charm spells triggered. Without it a
+// first possess rebuilt the empty-bar shape (SetCharmedBy skips
+// InitPossessCreateSpells when a CharmInfo exists, Unit.cpp:
+// 11862-11868) and the guardian never autocast. The stored bar rides
+// the charm/possess sends via CharmActionBarSet and survives uncharm
+// with the rest of the guardian CharmInfo.
+func (s *Server) initControllableGuardianCharmSpells(ctx context.Context, motion *creatureMotion) {
+	if s == nil || motion == nil {
+		return
+	}
+	indexed := s.loadCreatureSpellsIndexed(ctx, motion.Entry)
+	bar, _ := buildCharmActionBar(indexed[:], func(id uint32) (wotlk.Spell, bool) {
+		if s.Data == nil {
+			return wotlk.Spell{}, false
+		}
+		spell, found, err := s.Data.Spell(id)
+		if err != nil {
+			return wotlk.Spell{}, false
+		}
+		return spell, found
+	}, nil, s.getFirstSpellInChain)
+	var seed, passives []uint32
+	if s.Data != nil {
+		for x := 0; x < 4; x++ {
+			spellID := indexed[x]
+			if spellID == 0 {
+				continue
+			}
+			spell, found, err := s.Data.Spell(spellID)
+			if err != nil || !found {
+				continue
+			}
+			if spell.Attributes&spellAttributePassive != 0 {
+				passives = append(passives, spellID)
+			} else if spell.AttributesEx&spellAttr1UnautocastableByPet == 0 &&
+				spellNeedsExplicitUnitTarget(spell) {
+				seed = append(seed, spellID)
+			}
+		}
+	}
+	s.motionMu.Lock()
+	motion.CharmActionBar = bar
+	motion.CharmActionBarSet = true
+	motion.CharmSpellIDs = [4]uint32{indexed[0], indexed[1], indexed[2], indexed[3]}
+	for _, spellID := range seed {
+		known := false
+		for _, sp := range motion.AutocastSpells {
+			if sp == spellID {
+				known = true
+				break
+			}
+		}
+		if !known {
+			motion.AutocastSpells = append(motion.AutocastSpells, spellID)
+		}
+	}
+	s.motionMu.Unlock()
+	for _, spellID := range passives {
+		s.castCreatureSpellTriggered(ctx, motion, spellID, motion.GUID)
+	}
+}
+
 // setCharmedActionBarSpellState mirrors CharmInfo::SetSpellAutocast
 // (Unit.cpp:10160): the bar slot carrying the spell flips to
 // ACT_ENABLED/ACT_DISABLED. A toggle with no stored bar materializes
@@ -3260,8 +3335,15 @@ func (s *Server) setCharmedActionBarSpellState(mapID, instanceID uint32, guid ui
 			flipped = true
 		}
 	}
-	motion.CharmActionBar = bar
-	motion.CharmActionBarSet = true
+	// SetSpellAutocast with no matching slot is a no-op in C++
+	// (Unit.cpp:10160-10170); materializing the seed anyway would
+	// freeze the current bar shape as a player-rearranged override —
+	// a guardian toggled under possess would keep the possess bar
+	// into its next charm send.
+	if flipped {
+		motion.CharmActionBar = bar
+		motion.CharmActionBarSet = true
+	}
 }
 
 func (s *session) sendCharmPetSpells(creatureGUID uint64, spells []uint32, reactState, commandState uint8) {

@@ -562,32 +562,60 @@ func (s *Server) onPetToggleAutocast(mapID, instanceID uint32, petGUID uint64, s
 	if s == nil || petGUID == 0 || spellID == 0 {
 		return
 	}
-	// Pet::ToggleAutocast (Pet.cpp): the spell must be autocastable
-	// (SpellInfo::IsAutocastable, SpellInfo.cpp:1101-1108 — not passive and
-	// without SPELL_ATTR1_UNAUTOCASTABLE_BY_PET) and known by the pet;
-	// otherwise the toggle is ignored.
-	if s.Data != nil {
-		if spell, found, err := s.Data.Spell(spellID); err != nil || !found ||
-			spell.Attributes&spellAttributePassive != 0 ||
-			spell.AttributesEx&spellAttr1UnautocastableByPet != 0 {
-			return
-		}
-	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	motion := s.motionMapLocked(mapID, instanceID)[petGUID]
 	if motion == nil {
 		return
 	}
-	known := false
-	for _, sp := range motion.Spells {
-		if sp == spellID {
-			known = true
-			break
+	if motion.PetID != 0 {
+		// Pet::ToggleAutocast (Pet.cpp:1792-1827): the spell must be
+		// autocastable (SpellInfo::IsAutocastable, SpellInfo.cpp:
+		// 1101-1108 — not passive and without
+		// SPELL_ATTR1_UNAUTOCASTABLE_BY_PET) and known by the pet;
+		// otherwise the toggle is ignored.
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(spellID); err != nil || !found ||
+				spell.Attributes&spellAttributePassive != 0 ||
+				spell.AttributesEx&spellAttr1UnautocastableByPet != 0 {
+				return
+			}
 		}
-	}
-	if !known {
-		return
+		known := false
+		for _, sp := range motion.Spells {
+			if sp == spellID {
+				known = true
+				break
+			}
+		}
+		if !known {
+			return
+		}
+	} else {
+		// CharmInfo::ToggleCreatureAutocast (Unit.cpp:10104-10112):
+		// the only spell gate is passive, and the flip lands only on
+		// a _charmspells entry — a possess-initialized creature (no
+		// _charmspells), a spell past the first MAX_SPELL_CHARM
+		// template slots, or another rank of a charm spell toggles
+		// nothing, while an unautocastable charm spell set to
+		// ACT_ENABLED on the bar does autocast (PetAI reads
+		// _charmspells ACT_ENABLED entries, Creature.cpp:2973-2979).
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(spellID); err != nil || !found ||
+				spell.Attributes&spellAttributePassive != 0 {
+				return
+			}
+		}
+		member := false
+		for _, id := range motion.CharmSpellIDs {
+			if id == spellID {
+				member = true
+				break
+			}
+		}
+		if !member {
+			return
+		}
 	}
 
 	foundIdx := -1

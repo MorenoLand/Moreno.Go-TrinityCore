@@ -788,10 +788,10 @@ func (s *session) updatePetLevelSpells(ctx context.Context, petID, entry, oldLev
 			// deleted: the replacing rank inherits it (Pet.cpp:1432).
 			var rowActive int64 = -1
 			if err := cdb.QueryRowContext(ctx, "SELECT active FROM pet_spell WHERE guid = ? AND spell = ?", petID, oldRank.spellID).Scan(&rowActive); err == nil {
-				oldActive[oldRank.spellID] = 0
-				if rowActive != 0 {
-					oldActive[oldRank.spellID] = 1
-				}
+				// pet_spell.active is the ActiveStates byte
+				// (Pet.cpp:1194-1196); inherit it verbatim, not as
+				// a 0/1 boolean (ACT_DISABLED 0x81 is nonzero).
+				oldActive[oldRank.spellID] = petSpellActiveByte(uint8(rowActive))
 			}
 			if _, err := cdb.ExecContext(ctx, "DELETE FROM pet_spell WHERE guid = ? AND spell = ?", petID, oldRank.spellID); err != nil {
 				s.debug("pet rank removal failed", "account", s.accountName, "petID", petID, "spell", oldRank.spellID, "error", err)
@@ -804,9 +804,9 @@ func (s *session) updatePetLevelSpells(ctx context.Context, petID, entry, oldLev
 			unlearned = append(unlearned, oldRank.spellID)
 		}
 		if newRank != nil && (oldRank == nil || oldRank.spellID != newRank.spellID) {
-			active := uint8(0)
+			active := uint8(petActionDisabled)
 			if newRank.autocast {
-				active = 1
+				active = petActionEnabled
 			}
 			swapped := oldRank != nil && oldRank.spellID != newRank.spellID
 			if swapped {
@@ -867,7 +867,7 @@ func (s *session) updatePetLevelSpells(ctx context.Context, petID, entry, oldLev
 				if !known {
 					motion.Spells = append(motion.Spells, swap.newSpell)
 				}
-				if swap.inheritedActive != 0 {
+				if swap.inheritedActive == petActionEnabled {
 					auto := false
 					for _, sp := range motion.AutocastSpells {
 						if sp == swap.newSpell {
@@ -889,29 +889,22 @@ func (s *session) updatePetLevelSpells(ctx context.Context, petID, entry, oldLev
 			}
 		}
 	}
-	// CharmInfo::AddSpellToActionBar (Unit.cpp:10053): a ranked replacement
-	// does not vacate the bar slot — the slot's action is swapped to the new
-	// rank in place, keeping the autocast type. Go's rank swap left the old
-	// rank's action in abdata, so the client bar kept a spell the pet no
-	// longer knew.
+	// CharmInfo::AddSpellToActionBar (Unit.cpp:10053): a ranked
+	// replacement swaps the slot's action to the new rank in place,
+	// keeping the autocast type, and a fresh learn (no old rank, or
+	// no chain slot on the bar) takes the first empty spell-type
+	// slot at ACT_DECIDE. Go's rank swap left the old rank's action
+	// in abdata and never persisted a fresh learn's slot at all.
 	if len(swaps) > 0 && s.server != nil {
 		if slots, ok := s.loadPetActionBar(ctx, cdb, petID, s.playerGUID); ok {
 			changed := false
 			for _, swap := range swaps {
-				if swap.oldSpell == 0 || swap.newSpell == 0 {
+				if swap.newSpell == 0 {
 					continue
 				}
-				first := s.server.getFirstSpellInChain(swap.newSpell)
-				for i, slot := range slots {
-					actionType := uint8(slot >> 24)
-					if !petSpellActionType(actionType) {
-						continue
-					}
-					if action := slot & 0x00FFFFFF; action != 0 && s.server.getFirstSpellInChain(action) == first {
-						slots[i] = makePetActionSlot(actionType, swap.newSpell)
-						changed = true
-						break
-					}
+				if next, placed := s.addSpellToPetActionBar(slots, swap.newSpell); placed {
+					slots = next
+					changed = true
 				}
 			}
 			if changed {

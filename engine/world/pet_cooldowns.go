@@ -2,6 +2,8 @@ package world
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -21,12 +23,48 @@ func (s *session) registerPetMotion(ctx context.Context, petGUID uint64, petID u
 				var active uint8
 				if rows.Scan(&spellID, &active) == nil && spellID > 0 {
 					spells = append(spells, spellID)
-					if active != 0 {
+					// pet_spell.active stores the ActiveStates byte
+					// (Pet.cpp:1194-1196) and Pet::addSpell re-arms
+					// autocast only for ACT_ENABLED (Pet.cpp:
+					// 1471-1472): ACT_DISABLED (0x81) and ACT_PASSIVE
+					// (0x01) are both nonzero and must not autocast
+					// after a resummon.
+					if active == petActionEnabled {
 						autocast = append(autocast, spellID)
 					}
 				}
 			}
 			_ = rows.Close()
+		}
+		// Pet::CleanupActionBar (Pet.cpp:1604-1618): a bar slot left
+		// ACT_ENABLED re-arms autocast at load even when
+		// pet_spell.active disagrees. The unknown-spell bar-clearing
+		// arm is display-side (normalizePetActionBarSlot).
+		var abdata string
+		if err := cdb.QueryRowContext(ctx, "SELECT COALESCE(abdata, '') FROM character_pet WHERE id = ?", petID).Scan(&abdata); err == nil {
+			if tokens := strings.Fields(abdata); len(tokens) == 20 {
+				for i := 0; i < 10; i++ {
+					t, tErr := strconv.ParseUint(tokens[i*2], 10, 8)
+					a, aErr := strconv.ParseUint(tokens[i*2+1], 10, 32)
+					if tErr != nil || aErr != nil || uint8(t) != petActionEnabled || a == 0 {
+						continue
+					}
+					known, already := false, false
+					for _, sp := range spells {
+						if sp == uint32(a) {
+							known = true
+						}
+					}
+					for _, sp := range autocast {
+						if sp == uint32(a) {
+							already = true
+						}
+					}
+					if known && !already {
+						autocast = append(autocast, uint32(a))
+					}
+				}
+			}
 		}
 	}
 	powerType := uint32(0)

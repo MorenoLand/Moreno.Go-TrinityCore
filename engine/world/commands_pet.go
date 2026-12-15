@@ -345,6 +345,16 @@ func (s *session) handlePetLearnCommand(ctx context.Context, args []string) bool
 		if _, err := db.ExecContext(ctx, "INSERT OR REPLACE INTO pet_spell (guid, spell, active) VALUES (?, ?, ?)", petID, spellID, learnActive); err != nil {
 			return true
 		}
+		// Pet::addSpell -> CharmInfo::AddSpellToActionBar
+		// (Pet.cpp:1469, Unit.cpp:10053-10082): the learned spell
+		// takes a bar slot in abdata at learn time (rank swap in
+		// place, else first empty spell-type slot at ACT_DECIDE),
+		// not only in the send-time refill.
+		if slots, ok := ts.loadPetActionBar(ctx, db, petID, ts.playerGUID); ok {
+			if next, placed := ts.addSpellToPetActionBar(slots, spellID); placed {
+				savePetActionBar(ctx, db, petID, ts.playerGUID, next)
+			}
+		}
 	}
 	if replacedOld != 0 && motion != nil && ts.server != nil {
 		// Pet::addSpell unlearns the old rank (Pet::unlearnSpell):

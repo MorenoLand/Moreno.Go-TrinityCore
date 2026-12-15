@@ -105,7 +105,12 @@ func (s *session) loadPetActionBar(ctx context.Context, cdb interface {
 	}
 	tokens := strings.Fields(abdata)
 	if len(tokens) != 20 {
-		return slots, false
+		// LoadPetActionBar returns the InitPetActionBar default bar
+		// whole on a token-count mismatch (Unit.cpp:10128-10130);
+		// later Add/Remove/SetSpellAutocast arms operate on that
+		// default and GenerateActionBarData persists it, so the bar
+		// is usable, not absent. Only a missing row reports false.
+		return slots, true
 	}
 	for i := 0; i < 10; i++ {
 		t, tErr := strconv.ParseUint(tokens[i*2], 10, 8)
@@ -135,6 +140,61 @@ func savePetActionBar(ctx context.Context, cdb interface {
 		sb.WriteString(strconv.FormatUint(uint64(slot&0x00FFFFFF), 10))
 	}
 	_, _ = cdb.ExecContext(ctx, "UPDATE character_pet SET abdata = ? WHERE id = ? AND owner = ?", sb.String(), petID, ownerGUID)
+}
+
+// petSpellActiveByte normalizes a pet_spell.active value for the
+// wire: the column stores the ActiveStates byte verbatim
+// (Pet.cpp:1194-1196), but legacy level-up rows wrote 0/1 — 0 is no
+// ActiveStates value and reads as ACT_DISABLED, the ACT_DECIDE
+// autocastable default (Pet.cpp:1404-1411).
+func petSpellActiveByte(active uint8) uint8 {
+	if active == 0 {
+		return petActionDisabled
+	}
+	return active
+}
+
+// addSpellToPetActionBar mirrors CharmInfo::AddSpellToActionBar
+// (Unit.cpp:10053-10082) with the Pet::addSpell defaults (ACT_DECIDE,
+// preferredSlot 0, Pet.cpp:1469): a rank of a chain already on the
+// bar swaps the action in place keeping the slot type; else the
+// first empty spell-type slot takes the spell as ACT_DISABLED when
+// autocastable, ACT_PASSIVE otherwise. Passive spells never reach
+// the bar (Pet::addSpell casts them instead, Pet.cpp:1465-1469).
+func (s *session) addSpellToPetActionBar(slots [10]uint32, spellID uint32) ([10]uint32, bool) {
+	if s == nil || spellID == 0 {
+		return slots, false
+	}
+	newType := uint8(petActionPassive)
+	if s.server != nil && s.server.Data != nil {
+		if spell, found, err := s.server.Data.Spell(spellID); err == nil && found {
+			if spell.Attributes&petSpellPassive != 0 {
+				return slots, false
+			}
+			if spell.AttributesEx&petSpellNoAutocast == 0 {
+				newType = petActionDisabled
+			}
+		}
+	}
+	if s.server != nil {
+		first := s.server.getFirstSpellInChain(spellID)
+		for i, slot := range slots {
+			if !petSpellActionType(uint8(slot >> 24)) {
+				continue
+			}
+			if action := slot & 0x00FFFFFF; action != 0 && s.server.getFirstSpellInChain(action) == first {
+				slots[i] = makePetActionSlot(uint8(slot>>24), spellID)
+				return slots, true
+			}
+		}
+	}
+	for i, slot := range slots {
+		if slot&0x00FFFFFF == 0 && petSpellActionType(uint8(slot>>24)) {
+			slots[i] = makePetActionSlot(newType, spellID)
+			return slots, true
+		}
+	}
+	return slots, false
 }
 
 func (s *session) normalizePetActionBarSlot(slot uint32) uint32 {
@@ -2248,7 +2308,7 @@ func (s *session) petActionBarSlots(ctx context.Context, petID uint32) [10]uint3
 				if typeErr != nil || actionErr != nil {
 					continue
 				}
-				slots[i] = uint32(a) | (uint32(t) << 24)
+				slots[i] = makePetActionSlot(uint8(t), uint32(a))
 			}
 		}
 	}
@@ -2266,7 +2326,15 @@ func (s *session) petActionBarSlots(ctx context.Context, petID uint32) [10]uint3
 			continue
 		}
 		if s.server.Data != nil {
-			if _, found, spellErr := s.server.Data.Spell(uint32(spID)); spellErr != nil || !found {
+			spell, found, spellErr := s.server.Data.Spell(uint32(spID))
+			if spellErr != nil || !found {
+				continue
+			}
+			// Pet::addSpell (Pet.cpp:1465-1469) casts passive spells
+			// instead of AddSpellToActionBar, so a learned passive
+			// (family passives ride pet_spell in Go) never takes a
+			// bar slot on the load refill.
+			if spell.Attributes&petSpellPassive != 0 {
 				continue
 			}
 		}
@@ -2292,12 +2360,16 @@ func (s *session) petActionBarSlots(ctx context.Context, petID uint32) [10]uint3
 		if placed {
 			continue
 		}
-		for slot := 3; slot < 7; slot++ {
+		// The empty-slot scan runs the whole bar from preferredSlot 0
+		// (Unit.cpp:10072-10080), not just the middle four: a
+		// player-rearranged bar can hold an empty spell-type slot in
+		// the command/reaction rows, and the load refill lands there.
+		for slot := 0; slot < 10; slot++ {
 			if !petSpellActionType(uint8(slots[slot] >> 24)) {
 				continue
 			}
 			if slots[slot]&0x00FFFFFF == 0 {
-				slots[slot] = uint32(spID) | (uint32(act) << 24)
+				slots[slot] = makePetActionSlot(petSpellActiveByte(uint8(act)), uint32(spID))
 				break
 			}
 		}
@@ -2410,7 +2482,7 @@ func (s *session) sendPetSpells(ctx context.Context, petID uint32, entry uint32,
 	if permanent {
 		buf.WriteU8(uint8(len(allSpells)))
 		for _, sp := range allSpells {
-			actType := uint32(sp.active)
+			actType := uint32(petSpellActiveByte(sp.active))
 			buf.WriteU32(sp.spellID | (actType << 24))
 		}
 	} else {
@@ -2798,6 +2870,15 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 			summoned.IsMinion = minion
 			summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
 			s.server.motionMu.Unlock()
+		}
+		if summonPropertiesControllableGuardian(props) {
+			// Guardian::InitStats (TemporarySummon.cpp:422-427): a
+			// controllable guardian with a player owner runs
+			// InitCharmCreateSpells at summon — charm-shaped bar,
+			// _charmspells and autocast seed materialize here, so a
+			// later possess/charm sends that bar instead of
+			// rebuilding the empty-bar shape.
+			s.server.initControllableGuardianCharmSpells(ctx, summoned)
 		}
 		return summoned
 	}
@@ -5467,6 +5548,27 @@ func (s *session) handlePetSetAction(ctx context.Context, payload []byte) bool {
 	if motion == nil || motion.Health == 0 {
 		return true
 	}
+	// PetHandler.cpp:515-518 + 553-577: the mutation block runs per
+	// same-entry alive controlled unit and ToggleAutocast fans out to
+	// each of them (both Spirit Wolves toggle), while SetActionBar
+	// stays on the addressed pet's CharmInfo. Snapshot the siblings
+	// for the toggle fanout below.
+	type setActionSibling struct {
+		guid  uint64
+		petID uint32
+	}
+	var siblings []setActionSibling
+	if s.server != nil {
+		s.server.motionMu.Lock()
+		for _, m := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
+			if m == nil || m.Entry != motion.Entry || m.Health == 0 || m.GUID == petGUID ||
+				(m.OwnerGUID != s.playerGUID && m.CharmerGUID != s.playerGUID) {
+				continue
+			}
+			siblings = append(siblings, setActionSibling{guid: m.GUID, petID: m.PetID})
+		}
+		s.server.motionMu.Unlock()
+	}
 
 	var existingAbdata string
 	_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(abdata, '') FROM character_pet WHERE owner = ? AND slot = 0", s.playerGUID).Scan(&existingAbdata)
@@ -5506,9 +5608,15 @@ func (s *session) handlePetSetAction(ctx context.Context, payload []byte) bool {
 		tokens := strings.Fields(existingAbdata)
 		if len(tokens) == 20 {
 			for i := 0; i < 10; i++ {
-				t, _ := strconv.ParseUint(tokens[i*2], 10, 8)
-				a, _ := strconv.ParseUint(tokens[i*2+1], 10, 32)
-				slots[i] = actionSlot{actType: uint8(t), action: uint32(a)}
+				// LoadPetActionBar keep-default (Unit.cpp:10133-10141):
+				// a bad token pair leaves the InitPetActionBar slot
+				// standing instead of zeroing it.
+				t, tErr := strconv.ParseUint(tokens[i*2], 10, 8)
+				a, aErr := strconv.ParseUint(tokens[i*2+1], 10, 32)
+				if tErr != nil || aErr != nil {
+					continue
+				}
+				slots[i] = actionSlot{actType: uint8(t), action: uint32(a & 0x00FFFFFF)}
 			}
 		}
 	}
@@ -5588,6 +5696,16 @@ func (s *session) handlePetSetAction(ctx context.Context, payload []byte) bool {
 					s.server.onPetToggleAutocast(s.player.Map, s.player.InstanceID, petGUID, p.action, false)
 				}
 			}
+			if p.actType == petActEnabled || p.actType == petActDisabled {
+				for _, sib := range siblings {
+					if sib.petID != 0 && sib.petID != petNumber {
+						_, _ = cdb.ExecContext(ctx, "UPDATE pet_spell SET active = ? WHERE guid = ? AND spell = ?", p.actType, sib.petID, p.action)
+					}
+					if s.server != nil {
+						s.server.onPetToggleAutocast(s.player.Map, s.player.InstanceID, sib.guid, p.action, p.actType == petActEnabled)
+					}
+				}
+			}
 		}
 	}
 
@@ -5631,9 +5749,19 @@ func (s *session) handleCharmedCreatureSetAction(ctx context.Context, payload []
 	s.server.motionMu.Lock()
 	bar := s.server.charmedActionBarSeed(motion)
 	var sameEntry []sameEntryUnit
+	var toggleGUIDs []uint64
 	for _, m := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
-		if m == nil || m.Entry != motion.Entry || m.Health == 0 ||
+		if m == nil || m.Entry != motion.Entry ||
 			(m.OwnerGUID != s.playerGUID && m.CharmerGUID != s.playerGUID) {
+			continue
+		}
+		// The outer mutation loop is alive-filtered
+		// (PetHandler.cpp:515-518), but the inner
+		// ToggleCreatureAutocast fanout (PetHandler.cpp:565-577)
+		// walks m_Controlled with no alive check — a dead sibling's
+		// _charmspells flips too.
+		toggleGUIDs = append(toggleGUIDs, m.GUID)
+		if m.Health == 0 {
 			continue
 		}
 		sameEntry = append(sameEntry, sameEntryUnit{guid: m.GUID, spells: append([]uint32(nil), m.Spells...)})
@@ -5691,6 +5819,7 @@ func (s *session) handleCharmedCreatureSetAction(ctx context.Context, payload []
 			}
 		}
 	}
+	applied := false
 	for _, p := range pairs {
 		// PetHandler.cpp:547-551: a spell-type button whose action no
 		// same-entry controlled unit knows is skipped entirely. C++
@@ -5716,22 +5845,28 @@ func (s *session) handleCharmedCreatureSetAction(ctx context.Context, payload []
 			// every same-entry controlled unit (ToggleCreatureAutocast
 			// for non-pets); the bar entry below is addressed-only.
 			if p.actType == charmActEnabled || p.actType == charmActDisabled {
-				for _, u := range sameEntry {
-					s.server.onPetToggleAutocast(s.player.Map, s.player.InstanceID, u.guid, p.action, p.actType == charmActEnabled)
+				for _, guid := range toggleGUIDs {
+					s.server.onPetToggleAutocast(s.player.Map, s.player.InstanceID, guid, p.action, p.actType == charmActEnabled)
 				}
 			}
 		}
 		bar[p.pos] = p.action | (uint32(p.actType) << 24)
+		applied = true
 	}
 	// Write back only while still charmed by this player: an uncharm in
 	// between already cleared the override, and re-storing it here
 	// would resurrect a dead CharmInfo's bar.
-	s.server.motionMu.Lock()
-	if m := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, petGUID); m != nil && m.Charmed && m.CharmerGUID == s.playerGUID {
-		m.CharmActionBar = bar
-		m.CharmActionBarSet = true
+	// A packet whose pairs all skipped (unknown spell buttons) never
+	// calls SetActionBar in C++; storing the seed anyway would freeze
+	// the current bar shape as a rearranged override.
+	if applied {
+		s.server.motionMu.Lock()
+		if m := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, petGUID); m != nil && m.Charmed && m.CharmerGUID == s.playerGUID {
+			m.CharmActionBar = bar
+			m.CharmActionBarSet = true
+		}
+		s.server.motionMu.Unlock()
 	}
-	s.server.motionMu.Unlock()
 	s.debug("charmed creature set action updated", "account", s.accountName, "creature", petGUID)
 	return true
 }
@@ -5757,29 +5892,40 @@ func (s *session) syncPetSpellAutocast(ctx context.Context, petID uint32, spellI
 		}
 	}
 
-	// Update abdata if pet is currently active (slot = 0)
+	// Update abdata if pet is currently active (slot = 0).
+	// CharmInfo::SetSpellAutocast (Unit.cpp:10160-10170) flips the
+	// FIRST spell-type slot carrying the spell and breaks — duplicate
+	// buttons and command/reaction slots keep their type. The bar it
+	// flips is the LoadPetActionBar result (Unit.cpp:10123-10152):
+	// InitPetActionBar defaults, bad-token slots kept at default, a
+	// token count other than 20 resetting to the default bar whole;
+	// GenerateActionBarData then persists that bar.
 	var abdata string
 	_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(abdata, '') FROM character_pet WHERE owner = ? AND id = ? AND slot = 0", s.playerGUID, petID).Scan(&abdata)
 	if abdata != "" {
+		slots := [10]uint32{0x07000002, 0x07000001, 0x07000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x06000002, 0x06000001, 0x06000000}
 		tokens := strings.Fields(abdata)
 		if len(tokens) == 20 {
-			changed := false
 			for i := 0; i < 10; i++ {
-				action, _ := strconv.ParseUint(tokens[i*2+1], 10, 32)
-				if uint32(action) == spellID {
-					newType := uint8(0x81) // ACT_DISABLED
-					if active != 0 {
-						newType = 0xC1 // ACT_ENABLED
-					}
-					tokens[i*2] = strconv.FormatUint(uint64(newType), 10)
-					changed = true
+				t, tErr := strconv.ParseUint(tokens[i*2], 10, 8)
+				a, aErr := strconv.ParseUint(tokens[i*2+1], 10, 32)
+				if tErr != nil || aErr != nil {
+					continue
 				}
-			}
-			if changed {
-				newAbdata := strings.Join(tokens, " ")
-				_, _ = cdb.ExecContext(ctx, "UPDATE character_pet SET abdata = ? WHERE owner = ? AND id = ?", newAbdata, s.playerGUID, petID)
+				slots[i] = makePetActionSlot(uint8(t), uint32(a))
 			}
 		}
+		newType := uint8(petActionDisabled)
+		if active != 0 {
+			newType = petActionEnabled
+		}
+		for i, slot := range slots {
+			if slot&0x00FFFFFF == spellID && petSpellActionType(uint8(slot>>24)) {
+				slots[i] = makePetActionSlot(newType, spellID)
+				break
+			}
+		}
+		savePetActionBar(ctx, cdb, petID, s.playerGUID, slots)
 	}
 
 	if s.server != nil {
@@ -5841,6 +5987,23 @@ func (s *session) handlePetSpellAutocast(ctx context.Context, payload []byte) bo
 			(m.OwnerGUID != s.playerGUID && m.CharmerGUID != s.playerGUID) {
 			continue
 		}
+		units = append(units, m)
+	}
+	s.server.motionMu.Unlock()
+	// m_Controlled order is insertion order in C++; Go's motion map
+	// has none, so the addressed unit leads (it is the guardian/
+	// charmed head of the controlled list) and siblings follow by
+	// GUID for determinism.
+	sort.Slice(units, func(i, j int) bool {
+		if units[i].GUID == petGUID {
+			return true
+		}
+		if units[j].GUID == petGUID {
+			return false
+		}
+		return units[i].GUID < units[j].GUID
+	})
+	for _, m := range units {
 		hasSpell := false
 		for _, sp := range m.Spells {
 			if sp == spellID {
@@ -5849,13 +6012,8 @@ func (s *session) handlePetSpellAutocast(ctx context.Context, payload []byte) bo
 			}
 		}
 		if !hasSpell {
-			s.server.motionMu.Unlock()
 			return true
 		}
-		units = append(units, m)
-	}
-	s.server.motionMu.Unlock()
-	for _, m := range units {
 		// Pet::ToggleAutocast persists (pet_spell + bar) for the
 		// addressed pet; the non-Pet arm (CharmInfo::ToggleCreatureAutocast)
 		// is in-memory only, so siblings and wild charmed units take the

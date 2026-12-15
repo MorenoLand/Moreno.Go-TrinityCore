@@ -875,7 +875,7 @@ func (s *session) validateSavedPetSpellPayload(ctx context.Context, trace protoc
 				typ, typeErr := strconv.ParseUint(tokens[index*2], 10, 8)
 				value, valueErr := strconv.ParseUint(tokens[index*2+1], 10, 32)
 				if typeErr == nil && valueErr == nil {
-					actionBarSlots[index] = uint32(value) | uint32(typ)<<24
+					actionBarSlots[index] = makePetActionSlot(uint8(typ), uint32(value))
 				}
 			}
 		}
@@ -884,8 +884,9 @@ func (s *session) validateSavedPetSpellPayload(ctx context.Context, trace protoc
 		actionBarSlots[index] = s.normalizePetActionBarSlot(actionBarSlots[index])
 	}
 	type petSpell struct {
-		id     uint32
-		active uint8
+		id      uint32
+		active  uint8
+		passive bool
 	}
 	spells := make([]petSpell, 0)
 	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT spell, active FROM pet_spell WHERE guid = ? ORDER BY spell", petID)
@@ -895,12 +896,15 @@ func (s *session) validateSavedPetSpellPayload(ctx context.Context, trace protoc
 			if rows.Scan(&id, &active) != nil || id <= 0 || id > int64(^uint32(0)) {
 				continue
 			}
+			passive := false
 			if s.server.Data != nil {
-				if _, found, spellErr := s.server.Data.Spell(uint32(id)); spellErr == nil && !found {
+				if spell, found, spellErr := s.server.Data.Spell(uint32(id)); spellErr == nil && !found {
 					continue
+				} else if spellErr == nil && found && spell.Attributes&petSpellPassive != 0 {
+					passive = true
 				}
 			}
-			spells = append(spells, petSpell{id: uint32(id), active: uint8(active)})
+			spells = append(spells, petSpell{id: uint32(id), active: uint8(active), passive: passive})
 		}
 		rowsErr := rows.Err()
 		rows.Close()
@@ -909,9 +913,29 @@ func (s *session) validateSavedPetSpellPayload(ctx context.Context, trace protoc
 		}
 	}
 	for _, spell := range spells {
-		for slot := 3; slot < 7; slot++ {
-			if actionBarSlots[slot]&0x00FFFFFF == 0 {
-				actionBarSlots[slot] = spell.id | uint32(spell.active)<<24
+		if spell.passive {
+			continue
+		}
+		placed := false
+		if s.server != nil {
+			first := s.server.getFirstSpellInChain(spell.id)
+			for slot := 0; slot < 10; slot++ {
+				if !petSpellActionType(uint8(actionBarSlots[slot] >> 24)) {
+					continue
+				}
+				if action := actionBarSlots[slot] & 0x00FFFFFF; action != 0 && s.server.getFirstSpellInChain(action) == first {
+					actionBarSlots[slot] = makePetActionSlot(uint8(actionBarSlots[slot]>>24), spell.id)
+					placed = true
+					break
+				}
+			}
+		}
+		if placed {
+			continue
+		}
+		for slot := 0; slot < 10; slot++ {
+			if actionBarSlots[slot]&0x00FFFFFF == 0 && petSpellActionType(uint8(actionBarSlots[slot]>>24)) {
+				actionBarSlots[slot] = makePetActionSlot(petSpellActiveByte(spell.active), spell.id)
 				break
 			}
 		}

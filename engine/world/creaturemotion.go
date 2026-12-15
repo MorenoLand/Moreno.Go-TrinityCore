@@ -862,8 +862,25 @@ type creatureMotion struct {
 	// guardians (Pet.cpp:56, TemporarySummon.cpp:415), set when a fresh
 	// charm creates one, cleared by the non-guardian uncharm delete.
 	CharmInfoExists bool
-	PetCommand      uint8 // 0: stay, 1: follow, 2: attack
-	PetReturning    bool  // CharmInfo::_isReturning twin (PetAI.cpp:392-402,
+	// CharmSpellIDs is the CharmInfo::_charmspells action list twin
+	// (Unit.cpp:10013-10050): the first MAX_SPELL_CHARM template spells
+	// InitCharmCreateSpells recorded, zero for empty slots. It is the
+	// ToggleCreatureAutocast membership gate (Unit.cpp:10104-10112
+	// flips only matching _charmspells entries) and stays zero for a
+	// possess-initialized CharmInfo, whose _charmspells never fill.
+	CharmSpellIDs [4]uint32
+	// CharmPetNumber is the CharmInfo::_petnumber twin for a warlock's
+	// enslaved demon (Unit.cpp:11895 SetPetNumber(GeneratePetNumber,
+	// true)): stat-window display only, never a character_pet row, so
+	// it lives apart from PetID (motionIsPet). Cleared on uncharm
+	// (Unit.cpp:11994 SetPetNumber(0, true)).
+	CharmPetNumber uint32
+	// CharmOldUnitClass banks the UNIT_FIELD_BYTES_0 class byte across
+	// the warlock-demon SetClass(CLASS_MAGE) (Unit.cpp:11892) for the
+	// uncharm restore to the template class (Unit.cpp:11991).
+	CharmOldUnitClass uint32
+	PetCommand        uint8 // 0: stay, 1: follow, 2: attack
+	PetReturning      bool  // CharmInfo::_isReturning twin (PetAI.cpp:392-402,
 	// HandleReturnMovement COMMAND_FOLLOW arm): set when the owner
 	// clicks follow while the pet is not already following, cleared
 	// by the follow-arrival MovementInform arm (PetAI.cpp:465-475).
@@ -6304,6 +6321,21 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 		motion.ReactStateKnown = true
 	}
 	motion.CharmInfoExists = true
+	// Unit::SetCharmedBy CHARM_TYPE_CHARM warlock-demon arm
+	// (Unit.cpp:11886-11902): an enslaved demon gets a generated pet
+	// number with the stat window on (SetPetNumber(number, true),
+	// Unit.cpp:10114-10121) and SetClass(CLASS_MAGE) so the client
+	// stat window does not crash; the pet-name timestamp refreshes so
+	// a second enslaved demon does not inherit the first one's name.
+	// The number is display-only — no character_pet row is minted.
+	var demonPetNumber uint32
+	if !possess && charmerSession != nil && charmerSession.player != nil &&
+		charmerSession.player.Class == 9 && motion.CreatureType == creatureTypeDemon {
+		demonPetNumber = s.generatePetNumber()
+		motion.CharmPetNumber = demonPetNumber
+		motion.CharmOldUnitClass = motion.UnitClass
+		motion.UnitClass = 8 // CLASS_MAGE
+	}
 	motion.InCombat = false
 	motion.TargetGUID = 0
 	// CombatStop clears the motion master (chase Deactivate,
@@ -6349,6 +6381,7 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	}
 	mapID, rawGUID := motion.Map, motion.GUID
 	flags, faction := motion.UnitFlags, motion.Faction
+	powerType := motion.PowerType
 	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
 	s.motionMu.Unlock()
 	// Spell::cancel packets for the CastStop arms go out after the
@@ -6386,10 +6419,60 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 			}
 		}
 	}
+	if freshCharmInfo && !possess {
+		// InitCharmCreateSpells records the first MAX_SPELL_CHARM
+		// template spells in _charmspells (Unit.cpp:10013-10050) and
+		// ToggleCreatureAutocast(spellInfo, true) seeds autocast on
+		// for every autocastable spell needing an explicit unit
+		// target (Unit.cpp:10038-10044) — the bar slot and addlist
+		// already showed ACT_ENABLED, but the live autocast list was
+		// never seeded, so a charmed creature never autocast until
+		// the player toggled the spell by hand.
+		var seed []uint32
+		if s.Data != nil {
+			for x := 0; x < 4; x++ {
+				spellID := indexedSpells[x]
+				if spellID == 0 {
+					continue
+				}
+				spell, found, err := s.Data.Spell(spellID)
+				if err != nil || !found || spell.Attributes&spellAttributePassive != 0 {
+					continue
+				}
+				if spell.AttributesEx&spellAttr1UnautocastableByPet == 0 &&
+					spellNeedsExplicitUnitTarget(spell) {
+					seed = append(seed, spellID)
+				}
+			}
+		}
+		s.motionMu.Lock()
+		if m := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID); m == motion {
+			m.CharmSpellIDs = [4]uint32{indexedSpells[0], indexedSpells[1], indexedSpells[2], indexedSpells[3]}
+			for _, spellID := range seed {
+				known := false
+				for _, sp := range m.AutocastSpells {
+					if sp == spellID {
+						known = true
+						break
+					}
+				}
+				if !known {
+					m.AutocastSpells = append(m.AutocastSpells, spellID)
+				}
+			}
+		}
+		s.motionMu.Unlock()
+	}
 	// SetCharm writes UNIT_FIELD_CHARMEDBY on the victim and
 	// UNIT_FIELD_CHARM on the charmer (Unit.cpp:6215/6229); both ride
 	// values updates so existing observers see the change.
-	s.broadcastCreatureValuesUpdateInInstance(mapID, motion.InstanceID, rawGUID, map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction, unitFieldCharmedBy: uint32(charmerGUID), unitFieldCharmedBy + 1: uint32(charmerGUID >> 32), unitFieldBytes2: bytes2})
+	charmValues := map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction, unitFieldCharmedBy: uint32(charmerGUID), unitFieldCharmedBy + 1: uint32(charmerGUID >> 32), unitFieldBytes2: bytes2}
+	if demonPetNumber != 0 {
+		charmValues[unitFieldPetNumber] = demonPetNumber
+		charmValues[unitFieldPetNameTimestamp] = uint32(time.Now().Unix())
+		charmValues[unitFieldBytes0] = 8<<8 | powerType<<24 // CLASS_MAGE
+	}
+	s.broadcastCreatureValuesUpdateInInstance(mapID, motion.InstanceID, rawGUID, charmValues)
 	if charmerSession != nil && charmerSession.player != nil && charmerSession.player.CharmedGUID != rawGUID {
 		charmerSession.player.CharmedGUID = rawGUID
 		charmerSession.sendPlayerUpdate()
@@ -6498,7 +6581,21 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 		motion.CharmActionBar = [10]uint32{}
 		motion.CharmActionBarSet = false
 		motion.AutocastSpells = nil
+		motion.CharmSpellIDs = [4]uint32{}
 		motion.CharmInfoExists = false
+	}
+	// Unit::RemoveCharmedBy warlock-demon arm (Unit.cpp:11985-11999):
+	// SetPetNumber(0, true) clears the stat-window number and the
+	// class byte restores to the template class, ahead of the
+	// DeleteCharmInfo leg above in C++ order — a guardian demon keeps
+	// its CharmInfo but still loses the number.
+	demonRestore := motion.CharmPetNumber != 0
+	var restoredUnitClass uint32
+	if demonRestore {
+		motion.CharmPetNumber = 0
+		motion.UnitClass = motion.CharmOldUnitClass
+		restoredUnitClass = motion.UnitClass
+		motion.CharmOldUnitClass = 0
 	}
 	motion.CharmUnitFlags = 0
 	motion.CharmFaction = 0
@@ -6558,11 +6655,17 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	motion.PVPFlagsKnown = true
 	flags = motion.UnitFlags
 	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
+	uncharmPowerType := motion.PowerType
 	s.motionMu.Unlock()
 	for _, arm := range interrupted {
 		s.sendCreatureInterruptPackets(motion, arm)
 	}
-	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, rawGUID, map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction, unitFieldCharmedBy: 0, unitFieldCharmedBy + 1: 0, unitFieldBytes2: bytes2})
+	uncharmValues := map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction, unitFieldCharmedBy: 0, unitFieldCharmedBy + 1: 0, unitFieldBytes2: bytes2}
+	if demonRestore {
+		uncharmValues[unitFieldPetNumber] = 0
+		uncharmValues[unitFieldBytes0] = restoredUnitClass<<8 | uncharmPowerType<<24
+	}
+	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, rawGUID, uncharmValues)
 	if lastCharmer != 0 {
 		if cs := s.findSessionByGUID(lastCharmer); cs != nil && cs.player != nil && cs.player.CharmedGUID == rawGUID {
 			cs.player.CharmedGUID = 0
