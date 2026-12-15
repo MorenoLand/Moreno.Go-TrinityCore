@@ -41,7 +41,7 @@ const (
 	movementDescending       uint32 = 0x00800000
 	movement2Pitch           uint16 = 0x00000020
 	movement2Interpolated    uint16 = 0x00000400
-	maxPositionCoordinate           = 17066.666015625
+	maxPositionCoordinate           = 17066.166015625 // MAP_HALFSIZE - 0.5 (GridDefines.h:216-218, IsValidMapCoord bound)
 )
 
 // movement2NoStrafe..movement2AlwaysAllowPitching port the MovementFlags2
@@ -185,9 +185,12 @@ func (s *Server) broadcastTeleportMovement(source *session, payload []byte, x, y
 // payload for a creature (packed GUID + raw movement info, the
 // Unit::SendTeleportPacket shape, Unit.cpp:13348) to every session whose
 // player shares the creature's map/instance and stands within visibility
-// distance of the destination. It is the creature twin of
+// distance of the broadcast center (centerX, centerY) — the mover's
+// pre-teleport position, since C++ sends the packet before relocating
+// (Unit.cpp:13342,13388). (x, y, z) is the destination, used for the
+// farsight re-stream. It is the creature twin of
 // broadcastTeleportMovement, which centers on a player session.
-func (s *Server) broadcastCreatureTeleportMovement(mapID, instanceID uint32, guid uint64, x, y, z float32, payload []byte, phase uint32) {
+func (s *Server) broadcastCreatureTeleportMovement(mapID, instanceID uint32, guid uint64, x, y, z, centerX, centerY float32, payload []byte, phase uint32) {
 	if s == nil || s.visibilityRangeForMap(mapID) <= 0 {
 		return
 	}
@@ -214,18 +217,16 @@ func (s *Server) broadcastCreatureTeleportMovement(mapID, instanceID uint32, gui
 		// Seer distance leg (CanSeeOrDetect GetViewpoint leg,
 		// Object.cpp:1618, as on the monster-move helper): a bound
 		// observer receives the viewpoint creature's teleport packet when
-		// the viewpoint sits near the destination, not only when the
-		// observer's body does — the motion already holds the new coords,
-		// so a bound observer's viewpoint distance is zero and the packet
-		// always reaches it. Unresolvable viewpoints fail open to the
-		// body coords, preserving the old gate exactly.
+		// the viewpoint sits near the broadcast center, not only when
+		// the observer's body does. Unresolvable viewpoints fail open to
+		// the body coords.
 		rx, ry := target.sess.player.X, target.sess.player.Y
 		if target.farsight != 0 {
 			if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); ok {
 				rx, ry = vx, vy
 			}
 		}
-		if math.Hypot(float64(rx-x), float64(ry-y)) > distance {
+		if math.Hypot(float64(rx-centerX), float64(ry-centerY)) > distance {
 			continue
 		}
 		if err := target.sess.write(uint16(protocol.OpcodeMSG_MOVE_TELEPORT), payload, true); err != nil {
@@ -360,9 +361,23 @@ func (s *Server) broadcastFlightSplineSync(mapID, instanceID uint32, x, y float3
 // Player::TeleportTo (ScriptedAI::DoTeleportPlayer, NOT_LEAVE_COMBAT only),
 // which removes the passenger ahead of the branch (Player.cpp:1711-1716).
 // An unresolvable transport falls back to detaching, as in teleportToOptions.
-func (s *session) nearTeleportMove(x, y, z, orientation float32, keepTransport bool) {
+// exitVehicle distinguishes the NearTeleportTo arm (Player::TeleportTo
+// exits the vehicle first, Player.cpp:1703-1704, after its validity
+// gates and before the delay-window save) from the spline arms, which
+// keep the seat. Callers that already exited (Lua TeleportNear) and
+// the delay-window drain (exit ran at the original call) pass false.
+func (s *session) nearTeleportMove(x, y, z, orientation float32, keepTransport, exitVehicle bool) {
 	if s == nil || s.player == nil {
 		return
+	}
+	if exitVehicle {
+		// TeleportTo's validity gates (Player.cpp:1663-1701) precede
+		// the vehicle exit: an invalid destination teleports nothing
+		// and keeps the seat.
+		if !validMovementPosition(x, y, z, orientation) {
+			return
+		}
+		s.exitVehicle(context.Background())
 	}
 	// Player::TeleportTo (Player.cpp:1730-1740, via Unit::NearTeleportTo,
 	// Unit.cpp:13332-13338): inside a delay window the teleport only
@@ -443,14 +458,15 @@ func (s *session) handleMoveTeleportAck(ctx context.Context, payload []byte) boo
 	s.nearTeleportDest = nearTeleportDestination{}
 	oldZone := s.player.Zone
 	oldOrientation := s.player.Orientation
-	s.player.X, s.player.Y, s.player.Z, s.player.Orientation = dest.X, dest.Y, dest.Z, dest.Orientation
+	destO := normalizeOrientation(dest.Orientation)
+	s.player.X, s.player.Y, s.player.Z, s.player.Orientation = dest.X, dest.Y, dest.Z, destO
 	// A near-teleporting base keeps its kit (only far teleports eject at
 	// initiation), so the kit's position follows the acked destination
 	// the same way the walking arm syncs it on packets; a ridden kit is
 	// untouched here — its base, not the acking passenger, owns it.
 	if s.server != nil {
 		if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID); kit != nil {
-			kit.setPosition(dest.X, dest.Y, dest.Z, dest.Orientation)
+			kit.setPosition(dest.X, dest.Y, dest.Z, destO)
 		}
 		// UpdatePosition(dest, true) runs Map::PlayerRelocation
 		// (Map.cpp:1095), which fans out through
@@ -463,7 +479,7 @@ func (s *session) handleMoveTeleportAck(ctx context.Context, payload []byte) boo
 		// MovementHandler.cpp:232, ToPlayer() null), and a
 		// passenger's own UpdatePosition never moves its base's
 		// other seats — the ridden base's own relocation owns them.
-		s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.playerGUID, dest.X, dest.Y, dest.Z, dest.Orientation)
+		s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.playerGUID, dest.X, dest.Y, dest.Z, destO)
 	}
 	// HandleMoveTeleportAck (MovementHandler.cpp:232) applies the destination
 	// via UpdatePosition(dest, true), which forces _positionUpdateInfo.Relocated
@@ -478,7 +494,7 @@ func (s *session) handleMoveTeleportAck(ctx context.Context, payload []byte) boo
 	if s.player.VehicleGUID == 0 {
 		s.removeAurasWithInterruptFlags(auraInterruptFlagMove)
 	}
-	if dest.Orientation != oldOrientation {
+	if unitTurned(oldOrientation, dest.Orientation) {
 		s.removeAurasWithInterruptFlags(auraInterruptFlagTurning)
 	}
 	if dest.Movement.Flags&movementOnTransport != 0 && dest.Movement.Transport != nil {
@@ -787,13 +803,15 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); kit != nil {
 			if _, seatInfo, _ := kit.GetSeatForPassenger(s.playerGUID); seatInfo != nil {
 				if seatInfo.HasFlag(wotlk.VehicleSeatFlagAllowTurning) {
+					// MovementHandler.cpp:392-405 compares orientations
+					// exactly here (no UpdatePosition fuzzy turn test).
 					if info.Orientation != s.player.Orientation {
 						// On a turning seat the reported orientation is
 						// applied to the mover (mover->SetOrientation); the
 						// passenger path returns before UpdatePosition, so
 						// the orientation apply must not depend on the gated
 						// bulk position apply below.
-						s.player.Orientation = info.Orientation
+						s.player.Orientation = normalizeOrientation(info.Orientation)
 						s.removeAurasWithInterruptFlags(auraInterruptFlagTurning)
 					}
 				} else {
@@ -867,14 +885,37 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			// write the motion too, unlocked before the relocate like
 			// the possessed branch (relocate locks motionMu itself).
 			s.server.motionMu.Lock()
-			if motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); motion != nil {
-				motion.X, motion.Y, motion.Z, motion.Orientation = info.X, info.Y, info.Z, info.Orientation
+			motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, s.player.VehicleGUID)
+			turned, relocated := true, true
+			onVehicle := false
+			baseX, baseY, baseZ, baseO := info.X, info.Y, info.Z, normalizeOrientation(info.Orientation)
+			if motion != nil {
+				// Unit::UpdatePosition (Unit.cpp:13401-13418) for the base:
+				// sub-threshold deltas drop, orientation normalizes, and
+				// _positionUpdateInfo feeds the aura strip below. A
+				// driven base can itself be seated (GetVehicle()
+				// non-null), which gates the MOVE strip.
+				turned = unitTurned(motion.Orientation, info.Orientation)
+				relocated = unitRelocated(motion.X, motion.Y, motion.Z, info.X, info.Y, info.Z)
+				if relocated {
+					motion.X, motion.Y, motion.Z = info.X, info.Y, info.Z
+				}
+				if relocated || turned {
+					motion.Orientation = baseO
+				}
+				baseX, baseY, baseZ, baseO = motion.X, motion.Y, motion.Z, motion.Orientation
+				onVehicle = motion.VehicleGUID != 0
 			}
 			s.server.motionMu.Unlock()
-			if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); kit != nil {
-				kit.setPosition(info.X, info.Y, info.Z, info.Orientation)
+			if motion != nil {
+				s.server.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 			}
-			s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.player.VehicleGUID, info.X, info.Y, info.Z, info.Orientation)
+			if relocated || turned {
+				if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); kit != nil {
+					kit.setPosition(baseX, baseY, baseZ, baseO)
+				}
+				s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.player.VehicleGUID, baseX, baseY, baseZ, baseO)
+			}
 		}
 		// The driver rides the vehicle: zone and duel state follow the
 		// driver's relocated position. Go-model compensation — C++ runs no
@@ -892,8 +933,19 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			s.server.motionMu.Lock()
 			motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, possessedGUID)
 			var onTransportOrVehicle bool
+			turned, relocated, onVehicle := false, false, false
 			if motion != nil {
-				motion.X, motion.Y, motion.Z, motion.Orientation = info.X, info.Y, info.Z, info.Orientation
+				// Unit::UpdatePosition (Unit.cpp:13401-13418) for the
+				// possessed mover, as on the vehicle-mover arm above.
+				turned = unitTurned(motion.Orientation, info.Orientation)
+				relocated = unitRelocated(motion.X, motion.Y, motion.Z, info.X, info.Y, info.Z)
+				if relocated {
+					motion.X, motion.Y, motion.Z = info.X, info.Y, info.Z
+				}
+				if relocated || turned {
+					motion.Orientation = normalizeOrientation(info.Orientation)
+				}
+				onVehicle = motion.VehicleGUID != 0
 				onTransportOrVehicle = motion.TransportGUID != 0 || motion.VehicleGUID != 0
 			}
 			s.server.motionMu.Unlock()
@@ -915,8 +967,13 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 						broadcastInfo.Transport = nil
 					}
 				}
-				// Unlocked first: relocate locks motionMu itself.
-				s.server.syncCreatureVehiclePassengers(motion)
+				s.server.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
+				// Unlocked first: relocate locks motionMu itself. The
+				// passenger fan-out rides the relocated/turn legs only
+				// (Unit.cpp:13409-13418).
+				if relocated || turned {
+					s.server.syncCreatureVehiclePassengers(motion)
+				}
 			}
 		}
 	} else if !vehiclePassenger {
@@ -932,18 +989,23 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		// destination directly), matching C++ Relocate which sets no
 		// _positionUpdateInfo. Vehicle passengers return above; the
 		// turning-seat arm already strips their TURNING auras.
-		turned := info.Orientation != s.player.Orientation
-		relocated := math.Abs(float64(info.X-s.player.X)) > 0.001 ||
-			math.Abs(float64(info.Y-s.player.Y)) > 0.001 ||
-			math.Abs(float64(info.Z-s.player.Z)) > 0.001
-		s.player.X, s.player.Y, s.player.Z, s.player.Orientation = info.X, info.Y, info.Z, info.Orientation
-		if s.player.VehicleGUID == 0 {
-			if turned {
-				s.removeAurasWithInterruptFlags(auraInterruptFlagTurning)
-			}
-			if relocated {
-				s.removeAurasWithInterruptFlags(auraInterruptFlagMove)
-			}
+		turned := unitTurned(s.player.Orientation, info.Orientation)
+		relocated := unitRelocated(s.player.X, s.player.Y, s.player.Z, info.X, info.Y, info.Z)
+		// Unit::UpdatePosition (Unit.cpp:13409-13418) applies the packet
+		// coords only on the relocated leg and the orientation only on
+		// relocated||turn; sub-threshold deltas are dropped, not snapped,
+		// and Relocate/SetOrientation normalizes the stored orientation.
+		if relocated {
+			s.player.X, s.player.Y, s.player.Z = info.X, info.Y, info.Z
+		}
+		if relocated || turned {
+			s.player.Orientation = normalizeOrientation(info.Orientation)
+		}
+		if turned {
+			s.removeAurasWithInterruptFlags(auraInterruptFlagTurning)
+		}
+		if relocated && s.player.VehicleGUID == 0 {
+			s.removeAurasWithInterruptFlags(auraInterruptFlagMove)
 		}
 		// MovementHandler.cpp:408-426 (HandleMovementOpcodes undermap leg):
 		// below the map's minimum height the player is out of bounds — set
@@ -1033,7 +1095,7 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		if previousTransportGUID != s.player.TransportGUID {
 			s.debug("transport attachment changed", "player_guid", s.playerGUID, "previous_transport_guid", previousTransportGUID, "transport_guid", s.player.TransportGUID, "reported_transport_guid", reportedTransportGUID, "reported_on_transport", reportedOnTransport)
 		}
-		if s.server != nil {
+		if s.server != nil && (relocated || turned) {
 			// The vehicle-mover branch above (579) and the creature sync
 			// both set the kit's position before relocating; the walking
 			// branch never did, so a player base's kit sat at its
@@ -1044,14 +1106,14 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			// walking as a base.
 			if s.player.VehicleGUID != 0 {
 				if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); kit != nil {
-					kit.setPosition(info.X, info.Y, info.Z, info.Orientation)
+					kit.setPosition(s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 				}
-				s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.player.VehicleGUID, info.X, info.Y, info.Z, info.Orientation)
+				s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.player.VehicleGUID, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 			} else {
 				if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID); kit != nil {
-					kit.setPosition(info.X, info.Y, info.Z, info.Orientation)
+					kit.setPosition(s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 				}
-				s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.playerGUID, info.X, info.Y, info.Z, info.Orientation)
+				s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 			}
 		}
 		s.checkDuelBounds()
@@ -1426,6 +1488,10 @@ func readMovementInfo(b *protocol.Buffer) (movementInfo, error) {
 			return result, err
 		}
 	}
+	// The XYZO streamer relocates through SetOrientation
+	// (Position.cpp:210-215), so the stored orientation is normalized
+	// before any comparison or broadcast.
+	result.Orientation = normalizeOrientation(result.Orientation)
 	if result.Flags&movementOnTransport != 0 {
 		transport := &transportMovement{}
 		if transport.GUID, err = b.ReadPackedGUID(); err != nil {
@@ -1437,6 +1503,7 @@ func readMovementInfo(b *protocol.Buffer) (movementInfo, error) {
 				return result, err
 			}
 		}
+		transport.Orientation = normalizeOrientation(transport.Orientation)
 		if transport.Time, err = b.ReadU32(); err != nil {
 			return result, err
 		}

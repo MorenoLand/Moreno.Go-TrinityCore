@@ -5020,10 +5020,10 @@ func (s *session) hasCharmedCreature() bool {
 // teleport block runs: dead, falling, fatigued, vehicled, charmed and
 // freeze-blocked players all skip the teleport. FATIGUE is 0 in C++
 // (LFGMgr.h:91, "Original - 4"), so the final != OK send never fires for
-// it — the player is blocked silently, not teleported. Unit::IsFalling
-// (Unit.cpp:13313) covers MOVEMENTFLAG_FALLING_FAR as well as FALLING,
-// so the falling arm reads isFallingFar too. The server-driven
-// UNIT_STATE_JUMPING arm has no Go producer to flag: MoveJumpTo
+// it — the player is blocked silently, not teleported. The falling
+// arm holds a Player*, so it reads Player::IsFalling (Player.h:920,
+// Z < m_lastFallZ), which hides the Unit::IsFalling flag form. The
+// server-driven UNIT_STATE_JUMPING arm has no Go producer to flag: MoveJumpTo
 // early-returns for players (MotionMaster.cpp:763), Unit::JumpTo(float)
 // for a player sends a knockback packet (Unit.cpp:12950-12966, covered
 // by the client's falling flags), EffectJump/JumpDest launch the player
@@ -5040,7 +5040,7 @@ func (s *session) lfgTeleportInError() (uint32, bool) {
 	if s.player.Health == 0 || (s.player.PlayerFlags&playerFlagGhost != 0) {
 		return LFGTeleportErrorPlayerDead, false
 	}
-	if s.isFalling || s.isFallingFar {
+	if s.playerIsFalling() {
 		return LFGTeleportErrorFalling, false
 	}
 	if s.isFatigueActive() {

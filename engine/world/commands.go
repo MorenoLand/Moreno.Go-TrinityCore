@@ -286,7 +286,7 @@ func (s *session) drainPendingTeleport() {
 		return
 	}
 	if req.near {
-		s.nearTeleportMove(req.x, req.y, req.z, req.orientation, req.stayOnTransport)
+		s.nearTeleportMove(req.x, req.y, req.z, req.orientation, req.stayOnTransport, false) // vehicle exit ran at the original call, before the delay save
 		return
 	}
 	s.teleportToOptions(req.mapID, req.x, req.y, req.z, req.orientation, req.stayOnTransport, req.teleToSpell, req.notLeaveCombat, req.notUnsummonPet)

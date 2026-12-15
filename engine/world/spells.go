@@ -19434,14 +19434,14 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						ori = completedCast.SelectionOrientation
 					}
 					s.teleportSpellEffectCaster(hbMap, hbX, hbY, hbZ, ori)
-					s.teleportEffectUnitTargets(teleList, hbMap, hbX, hbY, hbZ, ori)
+					s.teleportEffectUnitTargets(ctx, teleList, hbMap, hbX, hbY, hbZ, ori)
 				} else if x, y, z, ori, mapID, ok := s.spellTargetPositionDest(effCtx, spell, spellID, uint32(effectIndex)); ok {
 					// Spell::SelectImplicitCasterDestTargets
 					// (Spell.cpp:1342-1357): TARGET_DEST_DB (17) — fixed
 					// teleports (e.g. 3561 Teleport: Stormwind) resolve the
 					// destination from `spell_target_position`.
 					s.teleportSpellEffectCaster(mapID, x, y, z, ori)
-					s.teleportEffectUnitTargets(teleList, mapID, x, y, z, ori)
+					s.teleportEffectUnitTargets(ctx, teleList, mapID, x, y, z, ori)
 				} else if target.Flags&protocol.SpellTargetFlagDestLocation != 0 {
 					// Spell::EffectTeleportUnits (SpellEffects.cpp:1214-1218):
 					// with a resolved destination the unit targets teleport
@@ -19467,7 +19467,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						}
 					}
 					s.teleportSpellEffectCaster(s.player.Map, dx, dy, dz, ori)
-					s.teleportEffectUnitTargets(teleList, s.player.Map, dx, dy, dz, ori)
+					s.teleportEffectUnitTargets(ctx, teleList, s.player.Map, dx, dy, dz, ori)
 				} else {
 					// Spell::SelectImplicitCasterDestTargets
 					// (Spell.cpp:1353-1357): no row falls back to the object
@@ -19486,10 +19486,10 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 								ori = s.player.Orientation
 							}
 							s.teleportSpellEffectCaster(s.player.Map, obj.X, obj.Y, obj.Z, ori)
-							s.teleportEffectUnitTargets(teleList, s.player.Map, obj.X, obj.Y, obj.Z, ori)
+							s.teleportEffectUnitTargets(ctx, teleList, s.player.Map, obj.X, obj.Y, obj.Z, ori)
 						}
 					} else {
-						s.teleportEffectUnitTargets(teleList, s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
+						s.teleportEffectUnitTargets(ctx, teleList, s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 					}
 					// No reflected AoE trip for effect 5: every branch above
 					// already teleports the caster (teleportSpellEffectCaster),
@@ -33151,7 +33151,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				if teleCasterTarget {
 					s.teleportSpellEffectCaster(mapID, x, y, z, ori)
 				}
-				s.teleportEffectUnitTargets(teleGUIDs, mapID, x, y, z, ori)
+				s.teleportEffectUnitTargets(ctx, teleGUIDs, mapID, x, y, z, ori)
 			}
 			if spellID == 8690 || spellID == 556 {
 				hbMap, hbX, hbY, hbZ := s.player.HomebindMap, s.player.HomebindX, s.player.HomebindY, s.player.HomebindZ
@@ -33177,7 +33177,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 						if targetSess.inFlight {
 							continue
 						}
-						targetSess.nearTeleportMove(dx, dy, dz, targetSess.player.Orientation, true)
+						targetSess.nearTeleportMove(dx, dy, dz, targetSess.player.Orientation, true, true)
 						continue
 					}
 					if uint16(teleGUID>>48) != 0xF130 {
@@ -33187,15 +33187,14 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 					if motion == nil {
 						continue
 					}
-					s.server.motionMu.Lock()
-					motion.X, motion.Y, motion.Z = dx, dy, dz
-					instMap, instanceID, phase, transportGUID := motion.Map, motion.InstanceID, motion.PhaseMask, motion.TransportGUID
-					s.server.motionMu.Unlock()
-					s.server.broadcastMonsterMoveStopInInstance(instMap, instanceID, teleGUID, dx, dy, dz, phase, transportGUID)
 					// EffectTeleportUnits (SpellEffects.cpp:1223) runs
-					// NearTeleportTo per target, so a moved vehicle
-					// base fans out like the teleport-units arm above.
-					s.server.syncCreatureVehiclePassengers(motion)
+					// NearTeleportTo per target with the target's own
+					// orientation (the zero-orientation substitute,
+					// :1222), via the shared creatureNearTeleportTo twin.
+					s.server.motionMu.Lock()
+					ori := motion.Orientation
+					s.server.motionMu.Unlock()
+					s.server.creatureNearTeleportTo(ctx, motion, dx, dy, dz, ori)
 				}
 			}
 		}
@@ -61395,7 +61394,7 @@ func (s *session) handleEffectCharge(ctx context.Context, targetGUID uint64, spe
 	chargeDist := distance3D(s.player.X, s.player.Y, s.player.Z, destX, destY, target.Z)
 	s.playerScriptMoveType = movementGeneratorPoint
 	s.playerScriptMoveEnds = time.Now().Add(time.Duration(splineDurationMs(chargeDist, 42)) * time.Millisecond)
-	s.nearTeleportMove(destX, destY, target.Z, facing, true)
+	s.nearTeleportMove(destX, destY, target.Z, facing, true, false) // MoveCharge spline arm: seat kept
 	if !spellIsPositive(spell) && target.Health != 0 {
 		s.startAttackOn(ctx, targetGUID)
 	}
@@ -61419,7 +61418,7 @@ func (s *session) handleEffectLeap(ctx context.Context, targetGUID uint64, targe
 	if targetSess == nil || targetSess.player == nil || targetSess.inFlight {
 		return
 	}
-	targetSess.nearTeleportMove(target.Destination.X, target.Destination.Y, target.Destination.Z, targetSess.player.Orientation, true)
+	targetSess.nearTeleportMove(target.Destination.X, target.Destination.Y, target.Destination.Z, targetSess.player.Orientation, true, true)
 }
 
 // calculatePlayerJumpSpeeds mirrors Spell::CalculateJumpSpeeds
@@ -61538,7 +61537,7 @@ func (s *session) handleEffectJumpDest(ctx context.Context, spell wotlk.Spell, e
 // skip (:1229-1232). The caster keeps its own existing teleport calls in
 // the case arms above (the playtested homebind/DB paths), so this skips
 // the caster session.
-func (s *session) teleportEffectUnitTargets(hitTargets []uint64, mapID uint32, x, y, z, ori float32) {
+func (s *session) teleportEffectUnitTargets(ctx context.Context, hitTargets []uint64, mapID uint32, x, y, z, ori float32) {
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
@@ -61551,7 +61550,7 @@ func (s *session) teleportEffectUnitTargets(hitTargets []uint64, mapID uint32, x
 				continue
 			}
 			if targetSess.player.Map == mapID {
-				targetSess.nearTeleportMove(x, y, z, ori, true)
+				targetSess.nearTeleportMove(x, y, z, ori, true, true)
 			} else {
 				targetSess.teleportTo(mapID, x, y, z, ori)
 			}
@@ -61566,24 +61565,15 @@ func (s *session) teleportEffectUnitTargets(hitTargets []uint64, mapID uint32, x
 		}
 		s.server.motionMu.Lock()
 		sameMap := motion.Map == mapID
-		if sameMap {
-			// Unit::NearTeleportTo (Unit.cpp:13332) carries the full
-			// position including the substituted orientation
-			// (SpellEffects.cpp:1222, folded into ori by the callers).
-			motion.X, motion.Y, motion.Z = x, y, z
-			motion.Orientation = ori
-		}
-		instMap, instanceID, phase, transportGUID := motion.Map, motion.InstanceID, motion.PhaseMask, motion.TransportGUID
 		s.server.motionMu.Unlock()
 		if !sameMap {
 			continue
 		}
-		s.server.broadcastMonsterMoveStopInInstance(instMap, instanceID, effectTarget, x, y, z, phase, transportGUID)
-		// EffectTeleportUnits (SpellEffects.cpp:1223) runs
-		// NearTeleportTo per target, so a moved vehicle base fans out
-		// like the teleport-units arm in boss_ai.go; cross-map
-		// targets skip above and keep no fan-out here.
-		s.server.syncCreatureVehiclePassengers(motion)
+		// Unit::NearTeleportTo (Unit.cpp:13332) carries the full
+		// position including the substituted orientation
+		// (SpellEffects.cpp:1222, folded into ori by the callers),
+		// via the shared creatureNearTeleportTo twin.
+		s.server.creatureNearTeleportTo(ctx, motion, x, y, z, ori)
 	}
 }
 
@@ -61614,7 +61604,7 @@ func (s *session) teleportSpellEffectCaster(mapID uint32, x, y, z, ori float32) 
 		if s.server != nil && !s.validTrinityMapLocation(mapID, x, y, z, ori) {
 			return
 		}
-		s.nearTeleportMove(x, y, z, ori, true)
+		s.nearTeleportMove(x, y, z, ori, true, true)
 		s.isFalling = false
 		s.isMoving = false
 		return
@@ -61663,6 +61653,7 @@ func (s *session) handleEffectTeleUnitsFaceCaster(ctx context.Context, targetGUI
 		sy,
 		s.player.Z,
 		-s.player.Orientation,
+		true,
 		true,
 	)
 }
@@ -64442,7 +64433,7 @@ func (s *session) handleEffectChargeDest(ctx context.Context, target protocol.Sp
 	chargeDist := distance3D(s.player.X, s.player.Y, s.player.Z, target.Destination.X, target.Destination.Y, target.Destination.Z)
 	s.playerScriptMoveType = movementGeneratorPoint
 	s.playerScriptMoveEnds = time.Now().Add(time.Duration(splineDurationMs(chargeDist, 42)) * time.Millisecond)
-	s.nearTeleportMove(target.Destination.X, target.Destination.Y, target.Destination.Z, s.player.Orientation, true)
+	s.nearTeleportMove(target.Destination.X, target.Destination.Y, target.Destination.Z, s.player.Orientation, true, false) // MoveCharge spline arm: seat kept
 }
 
 // jumpToSpellTarget runs the Unit::JumpTo leg of Spell::EffectLeapBack
@@ -64979,6 +64970,7 @@ func (s *session) handleEffectStuck(ctx context.Context) {
 		s.player.Y+5*float32(math.Sin(angle)),
 		s.player.Z,
 		s.player.Orientation,
+		true,
 		true,
 	)
 }

@@ -1222,6 +1222,25 @@ func (s *Server) monsterMoveTransportSeat(mapID, instanceID uint32, rawGUID, tra
 	return -1
 }
 
+// splineCanSwimForGUID resolves the MoveSplineInit ctor's canswim bit
+// (MoveSplineInit.cpp:196: args.flags.canswim = unit->CanSwim()) for a
+// spline mover at broadcast time: creatures dispatch to
+// Creature::CanSwim (creatureCanSwimMotion), players to the
+// Unit::CanSwim flag chain (playerCanSwim). An unresolvable mover
+// reads false, matching a unit that cannot swim.
+func (s *Server) splineCanSwimForGUID(mapID, instanceID uint32, guid uint64) bool {
+	if s == nil {
+		return false
+	}
+	if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+		return creatureCanSwimMotion(motion)
+	}
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		return playerCanSwim(sess.player.UnitFlags, sess.player.UnitFlags2)
+	}
+	return false
+}
+
 // splineFlagFlying is MoveSplineFlag::Flying (0x00002000,
 // MoveSplineFlag.h:40): smooth (catmullrom) interpolation + flying
 // animation. Set on the wire only where C++ calls MoveSplineInit::SetFly
@@ -1240,6 +1259,7 @@ const (
 	splineFlagFlying           uint32 = 0x00002000
 	splineFlagAnimation        uint32 = 0x00200000
 	splineFlagParabolic        uint32 = 0x00000800
+	splineFlagCanSwim          uint32 = 0x00001000 // MoveSplineFlag::CanSwim (MoveSplineFlag.h:38), set by the MoveSplineInit ctor on every spline (MoveSplineInit.cpp:196)
 	splineFlagFalling          uint32 = 0x00000200 // MoveSplineFlag::Falling (MoveSplineFlag.h:35)
 	splineFlagOrientationFixed uint32 = 0x00004000
 	// splineFlagTransportExit is MoveSplineFlag::TransportExit
@@ -1271,7 +1291,7 @@ func buildFlightSplineSync(rawGUID uint64, fraction float32) []byte {
 	return packet.Bytes()
 }
 
-func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, facing float32, hasFacing bool, transportGUID uint64, transportSeat int8, flying bool, animTier int, transportExit bool) []byte {
+func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, facing float32, hasFacing bool, transportGUID uint64, transportSeat int8, flying bool, animTier int, transportExit bool, canSwim bool) []byte {
 	packet := protocol.NewBuffer(64)
 	packet.WritePackedGUID(rawGUID)
 	if transportGUID != 0 {
@@ -1305,6 +1325,9 @@ func buildMonsterMove(rawGUID uint64, startX, startY, startZ, destX, destY, dest
 	splineFlags := uint32(0)
 	if flying {
 		splineFlags |= splineFlagFlying
+	}
+	if canSwim {
+		splineFlags |= splineFlagCanSwim
 	}
 	if transportExit {
 		splineFlags |= splineFlagTransportExit
@@ -1352,13 +1375,13 @@ func appendPackXYZ(packet *protocol.Buffer, x, y, z float32) {
 // first control after the start is never written, exactly as C++
 // writes it. A path under 3 points falls back to the single-point
 // writer, preserving its count-1 form.
-func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, points []pathVec, duration uint32, facing float32, hasFacing bool, transportGUID uint64, transportSeat int8, flying bool, animTier int) []byte {
+func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, points []pathVec, duration uint32, facing float32, hasFacing bool, transportGUID uint64, transportSeat int8, flying bool, animTier int, canSwim bool) []byte {
 	if len(points) < 3 {
 		dest := pathVec{startX, startY, startZ}
 		if len(points) > 0 {
 			dest = points[len(points)-1]
 		}
-		return buildMonsterMove(rawGUID, startX, startY, startZ, dest.X, dest.Y, dest.Z, duration, facing, hasFacing, transportGUID, transportSeat, flying, animTier, false)
+		return buildMonsterMove(rawGUID, startX, startY, startZ, dest.X, dest.Y, dest.Z, duration, facing, hasFacing, transportGUID, transportSeat, flying, animTier, false, canSwim)
 	}
 	packet := protocol.NewBuffer(64 + 4*len(points))
 	packet.WritePackedGUID(rawGUID)
@@ -1380,6 +1403,9 @@ func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, point
 	splineFlags := uint32(0)
 	if flying {
 		splineFlags |= splineFlagFlying
+	}
+	if canSwim {
+		splineFlags |= splineFlagCanSwim
 	}
 	if animTier >= 0 {
 		splineFlags |= splineFlagAnimation
@@ -1410,7 +1436,7 @@ func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, point
 // Mask_No_Monster_Move, so it survives onto the wire) and, unlike
 // Parabolic, adds no leg between Duration and the point count — the
 // client derives the fall elevation from the flag + duration.
-func buildMonsterMoveFalling(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, transportGUID uint64) []byte {
+func buildMonsterMoveFalling(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, transportGUID uint64, canSwim bool) []byte {
 	packet := protocol.NewBuffer(64)
 	packet.WritePackedGUID(rawGUID)
 	if transportGUID != 0 {
@@ -1423,9 +1449,13 @@ func buildMonsterMoveFalling(rawGUID uint64, startX, startY, startZ, destX, dest
 	packet.WriteF32(startZ)
 	packet.WriteU32(uint32(time.Now().UnixMilli())) // SplineID
 	packet.WriteU8(0)                               // MonsterMoveNormal
-	packet.WriteU32(splineFlagFalling)              // SplineFlags (Falling)
-	packet.WriteU32(duration)                       // Duration in ms
-	packet.WriteU32(1)                              // Points count
+	splineFlags := splineFlagFalling
+	if canSwim {
+		splineFlags |= splineFlagCanSwim
+	}
+	packet.WriteU32(splineFlags) // SplineFlags (Falling [+ CanSwim])
+	packet.WriteU32(duration)    // Duration in ms
+	packet.WriteU32(1)           // Points count
 	packet.WriteF32(destX)
 	packet.WriteF32(destY)
 	packet.WriteF32(destZ)
@@ -1444,7 +1474,7 @@ func buildMonsterMoveFalling(rawGUID uint64, startX, startY, startZ, destX, dest
 // likewise outside Mask_No_Monster_Move): MoveKnockbackFrom sets it, so
 // the client keeps the model orientation instead of re-facing along the
 // spline; MoveJump never sets it.
-func buildMonsterMoveParabolic(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, verticalAccel float32, transportGUID uint64, orientationFixed bool) []byte {
+func buildMonsterMoveParabolic(rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, verticalAccel float32, transportGUID uint64, orientationFixed bool, canSwim bool) []byte {
 	packet := protocol.NewBuffer(64)
 	packet.WritePackedGUID(rawGUID)
 	if transportGUID != 0 {
@@ -1460,6 +1490,9 @@ func buildMonsterMoveParabolic(rawGUID uint64, startX, startY, startZ, destX, de
 	splineFlags := splineFlagParabolic
 	if orientationFixed {
 		splineFlags |= splineFlagOrientationFixed
+	}
+	if canSwim {
+		splineFlags |= splineFlagCanSwim
 	}
 	packet.WriteU32(splineFlags)   // SplineFlags (Parabolic [+ OrientationFixed])
 	packet.WriteU32(duration)      // Duration in ms
@@ -1495,7 +1528,7 @@ func (s *Server) broadcastMonsterMoveMode(mapID uint32, rawGUID uint64, startX, 
 	// only by Creature::SetWalk, Creature.cpp:3017, i.e. persistent walk state).
 	// Go sends the mode packet per walk node so walk-speed splines animate as
 	// walk instead of run-in-place; deliberate client-visible improvement.
-	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, 0, false, transportGUID, s.monsterMoveTransportSeat(mapID, 0, rawGUID, transportGUID), false, animTierNone, false)
+	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, 0, false, transportGUID, s.monsterMoveTransportSeat(mapID, 0, rawGUID, transportGUID), false, animTierNone, false, s.splineCanSwimForGUID(mapID, 0, rawGUID))
 	moveOpcode := protocol.OpcodeSMSG_MONSTER_MOVE
 	if transportGUID != 0 {
 		moveOpcode = protocol.OpcodeSMSG_MONSTER_MOVE_TRANSPORT
@@ -1561,7 +1594,7 @@ func (s *Server) broadcastMonsterMoveTransportExitInInstance(mapID, instanceID u
 // other generator sets either flag, so their packets are byte-identical
 // to before.
 func (s *Server) broadcastMonsterMoveFlagsInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, walk bool, facing float32, hasFacing bool, phase uint32, transportGUID uint64, flying bool, animTier int, transportExit bool) {
-	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, facing, hasFacing, transportGUID, s.monsterMoveTransportSeat(mapID, instanceID, rawGUID, transportGUID), flying, animTier, transportExit)
+	packet := buildMonsterMove(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, facing, hasFacing, transportGUID, s.monsterMoveTransportSeat(mapID, instanceID, rawGUID, transportGUID), flying, animTier, transportExit, s.splineCanSwimForGUID(mapID, instanceID, rawGUID))
 	s.broadcastMonsterMovePacketInInstance(mapID, instanceID, rawGUID, startX, startY, destX, destY, destZ, walk, phase, transportGUID, packet)
 }
 
@@ -1573,7 +1606,7 @@ func (s *Server) broadcastMonsterMoveFlagsInInstance(mapID, instanceID uint32, r
 // routed path instead of a straight line. A 2-point path falls back
 // to the single-point writer (buildMonsterMoveMulti).
 func (s *Server) broadcastMonsterMoveMultiInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ float32, points []pathVec, duration uint32, walk bool, facing float32, hasFacing bool, phase uint32, transportGUID uint64, flying bool, animTier int) {
-	packet := buildMonsterMoveMulti(rawGUID, startX, startY, startZ, points, duration, facing, hasFacing, transportGUID, s.monsterMoveTransportSeat(mapID, instanceID, rawGUID, transportGUID), flying, animTier)
+	packet := buildMonsterMoveMulti(rawGUID, startX, startY, startZ, points, duration, facing, hasFacing, transportGUID, s.monsterMoveTransportSeat(mapID, instanceID, rawGUID, transportGUID), flying, animTier, s.splineCanSwimForGUID(mapID, instanceID, rawGUID))
 	end := points[len(points)-1]
 	s.broadcastMonsterMovePacketInInstance(mapID, instanceID, rawGUID, startX, startY, end.X, end.Y, end.Z, walk, phase, transportGUID, packet)
 }
@@ -1644,7 +1677,7 @@ func (s *Server) broadcastMonsterMovePacketInInstance(mapID, instanceID uint32, 
 // packet plus the parabolic move packet to the same in-instance,
 // in-range, phase-visible set. The jump carries no walk-mode leg.
 func (s *Server) broadcastMonsterMoveJumpInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, verticalAccel float32, phase uint32, transportGUID uint64, orientationFixed bool) {
-	packet := buildMonsterMoveParabolic(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, verticalAccel, transportGUID, orientationFixed)
+	packet := buildMonsterMoveParabolic(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, verticalAccel, transportGUID, orientationFixed, s.splineCanSwimForGUID(mapID, instanceID, rawGUID))
 	moveOpcode := protocol.OpcodeSMSG_MONSTER_MOVE
 	if transportGUID != 0 {
 		moveOpcode = protocol.OpcodeSMSG_MONSTER_MOVE_TRANSPORT
@@ -1694,7 +1727,7 @@ func (s *Server) broadcastMonsterMoveJumpInInstance(mapID, instanceID uint32, ra
 // packet plus the falling move packet to the same in-instance,
 // in-range, phase-visible set. The fall carries no walk-mode leg.
 func (s *Server) broadcastMonsterMoveFallInInstance(mapID, instanceID uint32, rawGUID uint64, startX, startY, startZ, destX, destY, destZ float32, duration uint32, phase uint32, transportGUID uint64) {
-	packet := buildMonsterMoveFalling(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, transportGUID)
+	packet := buildMonsterMoveFalling(rawGUID, startX, startY, startZ, destX, destY, destZ, duration, transportGUID, s.splineCanSwimForGUID(mapID, instanceID, rawGUID))
 	moveOpcode := protocol.OpcodeSMSG_MONSTER_MOVE
 	if transportGUID != 0 {
 		moveOpcode = protocol.OpcodeSMSG_MONSTER_MOVE_TRANSPORT

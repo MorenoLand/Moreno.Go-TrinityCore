@@ -34,16 +34,56 @@ const (
 func normalizeOrientation(o float32) float32 {
 	const twoPi = float32(2 * math.Pi)
 	if o < 0 {
-		rem := float32(math.Mod(float64(o), float64(twoPi)))
-		if rem < 0 {
-			rem += twoPi
-		}
-		return rem
+		// Position::NormalizeOrientation (Position.cpp:160-166):
+		// -fmod(|o|, 2pi) + 2pi, so an exact negative multiple of
+		// 2pi yields 2pi, not 0.
+		rem := float32(math.Mod(float64(-o), float64(twoPi)))
+		return -rem + twoPi
 	}
 	if o >= twoPi {
 		return float32(math.Mod(float64(o), float64(twoPi)))
 	}
 	return o
+}
+
+// unitTurned is Unit::UpdatePosition's turn test (Unit.cpp:13401):
+// G3D::fuzzyGt(M_PI - fabs(fabs(old-new) - M_PI), 0.0f), the angular
+// distance past the fuzzy epsilon 5e-7*(d+1) (g3dmath.h:825-868).
+// Wrap-equivalent angles (0 vs 2pi) do not turn.
+func unitTurned(old, new float32) bool {
+	// C++ subtracts in float32 (both orientations are float) before
+	// promoting; near 2pi that rounding is comparable to the epsilon.
+	d := math.Pi - math.Abs(math.Abs(float64(old-new))-math.Pi)
+	return d > g3dFuzzyEpsilon64*(d+1)
+}
+
+// unitRelocated is Unit::UpdatePosition's relocated test
+// (Unit.cpp:13404-13407) without the teleport forcing: any XYZ axis
+// delta past 0.001.
+func unitRelocated(oldX, oldY, oldZ, x, y, z float32) bool {
+	// C++ compares against 0.001f, not the float64 0.001.
+	const threshold = float64(float32(0.001))
+	return math.Abs(float64(oldX-x)) > threshold ||
+		math.Abs(float64(oldY-y)) > threshold ||
+		math.Abs(float64(oldZ-z)) > threshold
+}
+
+// positionFuzzyEq is G3D::fuzzyEq(float, float) (g3dmath.h:854-856):
+// a == b or |a-b| <= 1e-5*(|a|+1), the per-component test behind
+// Position::operator== (Position.cpp:28-34).
+func positionFuzzyEq(a, b float32) bool {
+	if a == b {
+		return true
+	}
+	diff := a - b
+	if diff < 0 {
+		diff = -diff
+	}
+	aa := a
+	if aa < 0 {
+		aa = -aa
+	}
+	return diff <= float32(0.00001)*(aa+1)
 }
 
 // hasInArc checks if the target position is within the observer's frontal arc.

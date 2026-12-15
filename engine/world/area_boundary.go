@@ -335,7 +335,7 @@ func pointWithinBoundary(boundary []areaBoundary, x, y, z float32) bool {
 // to a player session (Unit::IsControlledByPlayer, Unit.h:1168).
 // In-flight players skip, like the engine's own spell-teleport arm
 // (spells.go) — a taxi rider cannot be a combat ref in practice.
-func (s *Server) teleportCheaters(motion *creatureMotion) {
+func (s *Server) teleportCheaters(ctx context.Context, motion *creatureMotion) {
 	if s == nil || motion == nil {
 		return
 	}
@@ -359,7 +359,7 @@ func (s *Server) teleportCheaters(motion *creatureMotion) {
 			if sess.inFlight || inBounds(sess.player.X, sess.player.Y, sess.player.Z) {
 				continue
 			}
-			sess.nearTeleportMove(bossX, bossY, bossZ, 0, true)
+			sess.nearTeleportMove(bossX, bossY, bossZ, 0, true, true)
 			continue
 		}
 		victim := s.findCreatureMotion(mapID, instanceID, victimGUID)
@@ -375,6 +375,9 @@ func (s *Server) teleportCheaters(motion *creatureMotion) {
 		if !controlled {
 			continue
 		}
+		// The in-bounds recheck under motionMu stays ahead of the
+		// teleport: a victim that stepped back inside since the
+		// snapshot is not moved.
 		s.motionMu.Lock()
 		motions := s.motionMapLocked(mapID, instanceID)
 		m, ok := motions[victimGUID]
@@ -382,12 +385,7 @@ func (s *Server) teleportCheaters(motion *creatureMotion) {
 			s.motionMu.Unlock()
 			continue
 		}
-		m.X, m.Y, m.Z, m.Orientation = bossX, bossY, bossZ, 0
-		m.Moving = false
-		phase := m.PhaseMask
 		s.motionMu.Unlock()
-		_, nearby := buildTeleportMovementPackets(victimGUID, movementInfo{Time: s.gameTimeMilliseconds(), X: bossX, Y: bossY, Z: bossZ, Orientation: 0})
-		s.broadcastCreatureTeleportMovement(mapID, instanceID, victimGUID, bossX, bossY, bossZ, nearby, phase)
-		s.syncCreatureVehiclePassengers(m)
+		s.creatureNearTeleportTo(ctx, m, bossX, bossY, bossZ, 0)
 	}
 }

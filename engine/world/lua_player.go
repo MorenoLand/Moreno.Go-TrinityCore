@@ -106,6 +106,7 @@ func (s *session) playerHoverHeightFold(enable bool) {
 		}
 		if ok && z-floorZ < hoverHeight {
 			state.Z = z + hoverHeight
+			s.playerUpdateHeightPassengers()
 		}
 	} else {
 		// Unit::SetHover disable leg (Unit.cpp:13795-13802): drop by
@@ -148,7 +149,18 @@ func (s *session) playerHoverHeightFold(enable bool) {
 			}
 		}
 		state.Z = newZ
+		s.playerUpdateHeightPassengers()
 	}
+}
+
+// playerUpdateHeightPassengers is the vehicle leg of
+// Unit::UpdateHeight (Unit.cpp:13442-13447): a player vehicle base
+// changing height relocates its passengers to the new Z. No kit, no-op.
+func (s *session) playerUpdateHeightPassengers() {
+	if s == nil || s.player == nil || s.server == nil {
+		return
+	}
+	s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 }
 
 func (s *session) luaPlayer() *scripting.Object {
@@ -1094,10 +1106,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// any SPELL_AURA_SCHOOL_IMMUNITY effect whose misc OR covers a
 	// school, via the session fold in immunity.go.
 	methods["IsImmuneToDamage"] = luaNoArgs(func() any { return s.isTotalImmune() })
-	// IsFalling is Unit::IsFalling (Unit.cpp:13313): the
-	// FALLING/FALLING_FAR movement flags. The movespline-falling
-	// leg has no Go model, so a spline-driven fall reads false.
-	methods["IsFalling"] = luaNoArgs(func() any { return s.isFalling || s.isFallingFar })
+	// IsFalling is Player::IsFalling (Player.h:920) via
+	// PlayerMethods::IsFalling: the Z < m_lastFallZ test, which hides
+	// the non-virtual Unit::IsFalling flag form for Player* callers.
+	methods["IsFalling"] = luaNoArgs(func() any { return s.playerIsFalling() })
 	// GetFallTime is Player::m_movementInfo.fallTime (Player.cpp:
 	// UpdateFallInformationIfNeed, Player.cpp:25704-25708): the
 	// client-reported milliseconds since the current fall started,
@@ -6449,16 +6461,17 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.player.TransportGUID = 0
 		s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
 		s.player.TransportSeat = -1
-		s.nearTeleportMove(position[0], position[1], position[2], position[3], false)
+		s.nearTeleportMove(position[0], position[1], position[2], position[3], false, false)
 		return nil, nil
 	}
 	// NearTeleport is Unit::NearTeleport (UnitMethods.h:2690) for
 	// players: NearTeleportTo's player arm (Unit.cpp:13332-13338) is
 	// the same-map TeleportTo with TELE_TO_NOT_LEAVE_TRANSPORT |
 	// NOT_LEAVE_COMBAT | NOT_UNSUMMON_PET. TeleportTo still exits the
-	// vehicle first (Player.cpp:1703-1704; the exit inherit leg hands
-	// back a GO transport the vehicle rode), but the transport itself
-	// is kept — nearTeleportMove(true) recomputes the destination
+	// vehicle first (Player.cpp:1703-1704, inside nearTeleportMove's
+	// exitVehicle arm after the validity gates; the exit inherit leg
+	// hands back a GO transport the vehicle rode), but the transport
+	// itself is kept — nearTeleportMove recomputes the destination
 	// offset against the direct transport. Aliasing TeleportNear
 	// detached the passenger in the packet and at the ack, the
 	// DoTeleportPlayer leg, not this one.
@@ -6474,8 +6487,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			position[index] = value
 		}
-		s.exitVehicle(context.Background())
-		s.nearTeleportMove(position[0], position[1], position[2], position[3], true)
+		s.nearTeleportMove(position[0], position[1], position[2], position[3], true, true)
 		return nil, nil
 	}
 	// GetSpeed is UnitMethods::GetSpeed (UnitMethods.h:1392-1404) for

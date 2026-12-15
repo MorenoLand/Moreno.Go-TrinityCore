@@ -1254,13 +1254,9 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	}
 	// NearTeleport is Unit::NearTeleport (UnitMethods.h:2690) for
 	// session creatures: the NearTeleportTo creature arm
-	// (Unit.cpp:13332-13346) — DisableSpline (the in-flight spline
-	// twin) + SendTeleportPacket + UpdatePosition — mirroring the
-	// handler-creature Teleport twin, re-resolved at call time like
-	// the session SendUnit arms, plus the UpdateObjectVisibility tail
-	// (Unit.cpp:13344, non-forced mark drained by the next
-	// updateActiveCreatures pass). All four CHECKVALs are required, as
-	// in C++; a motion that no longer resolves reads a no-op.
+	// (Unit.cpp:13332-13346) via the shared creatureNearTeleportTo
+	// twin. All four CHECKVALs are required, as in C++; a motion that
+	// no longer resolves reads a no-op (the helper re-resolves).
 	methods["NearTeleport"] = func(ctx context.Context, args []any) ([]any, error) {
 		x, err := luaFloat32Arg(args, 0)
 		if err != nil {
@@ -1281,25 +1277,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if s.server == nil {
 			return nil, nil
 		}
-		s.server.motionMu.Lock()
-		motions := s.server.motionMapLocked(state.Map, state.InstanceID)
-		m, ok := motions[state.GUID]
-		if !ok {
-			s.server.motionMu.Unlock()
+		motion := s.server.findCreatureMotion(state.Map, state.InstanceID, state.GUID)
+		if motion == nil {
 			return nil, nil
 		}
-		m.X, m.Y, m.Z, m.Orientation = x, y, z, o
-		m.Moving = false
-		mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
-		phase := m.PhaseMask
-		s.server.motionMu.Unlock()
-		_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.server.gameTimeMilliseconds(), X: x, Y: y, Z: z, Orientation: o})
-		s.server.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, nearby, phase)
-		s.server.syncCreatureVehiclePassengers(m)
-		// Unit::NearTeleportTo's tail (Unit.cpp:13344):
-		// UpdateObjectVisibility(), the non-forced mark drained by the
-		// next updateActiveCreatures pass.
-		s.server.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
+		s.server.creatureNearTeleportTo(ctx, motion, x, y, z, o)
 		return nil, nil
 	}
 	// stopSessionCreatureMotion is the session-creature twin of the

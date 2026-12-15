@@ -1,6 +1,7 @@
 package world
 
 import (
+	"context"
 	"math"
 	"time"
 
@@ -11,6 +12,104 @@ import (
 // The Lua bridges used to inline these bodies once per surface (handler,
 // session-creature, SmartAI); the helpers below are the single Unit-level
 // twin each bridge now calls, with the C++ early-out and flag transitions.
+
+// creatureNearTeleportTo is Unit::NearTeleportTo (Unit.cpp:13332-13346)
+// for a creature motion, with Unit::SendTeleportPacket
+// (Unit.cpp:13348-13389) folded in, in C++ order: DisableSpline, the
+// MSG_MOVE_TELEPORT broadcast (built from the unit's own m_movementInfo
+// relocated to the destination, transport offset recomputed against the
+// direct transport, centered on the pre-teleport position),
+// UpdatePosition(pos, true), then UpdateObjectVisibility (forced, the
+// Unit.h:1456 default). The packet's ACK leg is player-only in C++
+// (m_unitMovedByMe is only ever set for players, Unit.h:1761), so a
+// creature sends no ACK even when possessed or driven. An invalid
+// destination still kills the spline, broadcasts the packet carrying
+// the bad coords, and marks visibility — only UpdatePosition's
+// IsValidMapCoord gate (Unit.cpp:13394) refuses the relocation itself.
+// No movement-aura strip: DisableSpline finalizes the spline and
+// creature Unit::Update skips InterruptMovementBasedAuras when
+// finalized (Unit.cpp:477-482), so MOVE/TURNING auras survive. Returns
+// whether the relocation ran. The motion is re-resolved under
+// motionMu; callers pass the motion they hold.
+func (s *Server) creatureNearTeleportTo(ctx context.Context, motion *creatureMotion, x, y, z, o float32) bool {
+	if s == nil || motion == nil {
+		return false
+	}
+	valid := validMovementPosition(x, y, z, o)
+	o = normalizeOrientation(o)
+	s.motionMu.Lock()
+	m, ok := s.motionMapLocked(motion.Map, motion.InstanceID)[motion.GUID]
+	if !ok || m == nil {
+		s.motionMu.Unlock()
+		return false
+	}
+	// Unit::DisableSpline (Unit.cpp:572-576), called first by
+	// NearTeleportTo (Unit.cpp:13334): the in-flight spline dies and
+	// MOVEMENTFLAG_SPLINE_ENABLED|MOVEMENTFLAG_FORWARD clear from
+	// m_movementInfo before SendTeleportPacket builds its packet.
+	m.Moving = false
+	m.MovementInfo.Flags &^= movementSplineEnabled | movementForward
+	mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
+	phase := m.PhaseMask
+	originX, originY := m.X, m.Y
+	vehicleGUID, stampedGUID, seat := m.VehicleGUID, m.TransportGUID, m.TransportSeat
+	// Unit::SendTeleportPacket (Unit.cpp:13353-13355) copies the unit's
+	// own m_movementInfo and relocates only the position — the acked
+	// flags/time/transport of a mover creature (possessed, or a driven
+	// vehicle base), not a fresh zero-flags packet. The motion store is
+	// that info's home; a never-moved creature keeps the fresh packet:
+	// Go maintains no engine-side movement-flags word for creatures
+	// (MoveSplineInit sets them in C++), so the store is the only
+	// faithful source. BuildMovementPacket always stamps current game
+	// time; the stored ack time must not ride.
+	packetInfo := movementInfo{Time: s.gameTimeMilliseconds(), X: x, Y: y, Z: z, Orientation: o}
+	if m.MovementInfoSet {
+		packetInfo = m.MovementInfo
+		packetInfo.X, packetInfo.Y, packetInfo.Z, packetInfo.Orientation = x, y, z, o
+		packetInfo.Time = gameTimeMS()
+	}
+	// UpdatePosition(pos, true) (Unit.cpp:13343): teleport forces
+	// relocated, so valid coords apply unconditionally; an invalid
+	// destination leaves the position untouched.
+	finalX, finalY := originX, originY
+	if valid {
+		m.X, m.Y, m.Z, m.Orientation = x, y, z, o
+		finalX, finalY = x, y
+	}
+	s.motionMu.Unlock()
+	// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631): the base's
+	// m_movementInfo.flags2 carries the DBC-mapped bits from kit
+	// creation, so the teleport packet built from it carries them on
+	// both arms above. After the Unlock: the kit lookup takes vehicleMu.
+	if kit := s.getVehicleKit(mapID, instanceID, guid); kit != nil {
+		packetInfo.Flags2 |= kit.BaseMovementFlags2
+	}
+	// SendTeleportPacket's transport leg (Unit.cpp:13356-13367): the
+	// destination's offset against the direct transport recomputes
+	// (CalculatePassengerOffset); teleportingTransport is false on
+	// every NearTeleportTo call. GetDirectTransport is the vehicle kit
+	// while seated, else the MO transport (Unit.cpp:12119-12124) —
+	// NearTeleportTo does not exit a creature's vehicle — so the leg
+	// resolves from the motion's stamps, not only the acked packet: a
+	// never-mover passenger still carries its transport block.
+	if direct, attached := s.creatureDirectTransport(mapID, instanceID, vehicleGUID, stampedGUID, seat); attached && direct.GUID != 0 {
+		ox, oy, oz, oo := direct.calculatePassengerOffset(x, y, z, o)
+		packetInfo.Flags |= movementOnTransport
+		packetInfo.Transport = &transportMovement{GUID: direct.GUID, X: ox, Y: oy, Z: oz, Orientation: oo, Seat: direct.Seat}
+	} else if packetInfo.Transport == nil {
+		packetInfo.Flags &^= movementOnTransport
+	}
+	_, nearby := buildTeleportMovementPackets(guid, packetInfo)
+	s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, originX, originY, nearby, phase)
+	if valid {
+		s.syncCreatureVehiclePassengers(m)
+	}
+	// Unit::NearTeleportTo's tail (Unit.cpp:13344):
+	// UpdateObjectVisibility() with the forced default (Unit.h:1456),
+	// at the unit's final position.
+	s.updateUnitVisibility(ctx, mapID, instanceID, guid, finalX, finalY, true)
+	return valid
+}
 
 // creatureSetWalk is Unit::SetWalk (Unit.cpp:13700-13710) as overridden by
 // Creature::SetWalk (Creature.cpp:3012-3021): no-op false when unchanged,
@@ -289,37 +388,20 @@ func (s *Server) creatureSetFacingToObject(motion *creatureMotion, tx, ty float3
 	return s.creatureSetFacing(motion, angle, force, false)
 }
 
-// unitCanSwimMotion is Unit::CanSwim (Unit.cpp:13318-13330) for a creature
-// motion: CANNOT_SWIM denies, PLAYER_CONTROLLED allows, the raw
-// UNIT_FIELD_FLAGS_2 0x1000000 bit denies, a pet in combat allows, else the
-// RENAME|SWIMMING flags decide. IsPet() is the UNIT_MASK_PET type test
-// (Unit.h:839), whose Go twin is motionIsPet (PetID != 0, set only for Pet
-// objects) — charmed creatures and guardians/temp summons carry an owner
-// but are not pets and must not take the pet leg. This is the Unit-level
-// flag chain, not Creature::CanSwim (Creature.h:105, template-based) — the
-// two answer different questions and must not be conflated.
-func unitCanSwimMotion(motion *creatureMotion) bool {
-	if motion == nil {
-		return false
-	}
-	if motion.UnitFlags&unitFlagCannotSwim != 0 {
-		return false
-	}
-	if motion.UnitFlags&unitFlagPlayerControlled != 0 {
-		return true
-	}
-	if motion.UnitFlags2&unitFlag2SwimDeny != 0 {
-		return false
-	}
-	// The pet leg reads the PetAI chasing bit (PetAI.cpp:405/415),
-	// which Go derives instead of maintaining (petChasingTarget).
-	if motionIsPet(motion) && petChasingTarget(motion) {
-		return true
-	}
-	return motion.UnitFlags&(unitFlagRename|unitFlagSwimming) != 0
+// playerIsFalling is Player::IsFalling (Player.h:920), which HIDES the
+// non-virtual Unit::IsFalling (Unit.h:1645) for every caller holding a
+// Player*: GetPositionZ() < m_lastFallZ, not the movement flags. Lua
+// PlayerMethods::IsFalling and LFGMgr's falling gate both hold a
+// Player*, so both read this Z-test; Unit*-holding callers
+// (PathGenerator) read the flag form instead.
+func (s *session) playerIsFalling() bool {
+	return s != nil && s.player != nil && s.player.Z < s.lastFallZ
 }
 
-// playerCanSwim is Unit::CanSwim (Unit.cpp:13318-13330) for a player: the
+// playerCanSwim is Unit::CanSwim (Unit.cpp:13318-13330) for a player.
+// CanSwim is virtual and Creature::CanSwim (Creature.h:105) overrides
+// it, so the Unit flag chain only ever executes for players — creature
+// sites read creatureCanSwimMotion, never this chain: the
 // PLAYER_CONTROLLED arm always allows, but a MOD_FACTION aura can clear
 // PLAYER_CONTROLLED on a player (SpellAuraEffects.cpp:4815-4819, applied
 // in player_auras.go), after which the chain continues — the FLAGS_2 leg

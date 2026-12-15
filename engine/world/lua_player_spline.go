@@ -125,7 +125,9 @@ func (s *session) launchPlayerJumpSpline(destX, destY, destZ, speedXY, speedZ fl
 	// jump/knockback flight otherwise keeps a channel the flight
 	// should have broken. No TURNING strip: the flight changes no
 	// orientation.
-	if math.Abs(float64(destX-fromX)) > 0.001 || math.Abs(float64(destY-fromY)) > 0.001 || math.Abs(float64(destZ-fromZ)) > 0.001 {
+	// InterruptMovementBasedAuras (Unit.cpp:562-570) strips MOVE only
+	// when relocated and not on a vehicle.
+	if unitRelocated(fromX, fromY, fromZ, destX, destY, destZ) && s.player.VehicleGUID == 0 {
 		s.removeAurasWithInterruptFlags(auraInterruptFlagMove)
 	}
 	s.playerScriptMoveType = movementGeneratorEffect

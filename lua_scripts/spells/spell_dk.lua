@@ -909,9 +909,11 @@ local PLAYER_COMBAT_REACH = 1.5 -- ObjectDefines.h:40 DEFAULT_PLAYER_COMBAT_REAC
 -- closer than 8 yards fails SPELL_FAILED_TOO_CLOSE. The jumping
 -- leg is unported, not ported dead: HasUnitState(JUMPING) has no
 -- live model, it reads the script mask only (lua_unit_state.go),
--- so it could never fire; the falling leg rides the player-only
--- IsFalling session flag (lua_player.go:838), gated on the caster
--- being a player. The 8-yard leg is C++-exact:
+-- so it could never fire. The falling leg
+-- (HasUnitMovementFlag(MOVEMENTFLAG_FALLING), spell_dk.cpp:2753) is
+-- covered Go-side at spells.go (death grip initial gate, s.isFalling);
+-- it must NOT ride Lua IsFalling, which is Player::IsFalling's
+-- Z < m_lastFallZ test, not the movement flag. The 8-yard leg is C++-exact:
 -- WorldObject::GetDistance subtracts both combat reaches
 -- (Object.cpp:1169-1173) while the Go twin is raw 3D, so the
 -- player reaches come off as the 1.5 constant (maiden_of_virtue
@@ -925,9 +927,6 @@ local function deathGripInitialCheckCast(event, spell)
     local caster = spell:GetCaster()
     if caster == nil then
         return SPELL_CAST_OK
-    end
-    if caster:GetObjectType() == "Player" and caster:IsFalling() then
-        return SPELL_FAILED_MOVING
     end
     local target = spell:GetTarget()
     if target ~= nil and target:GetObjectType() == "Player" then

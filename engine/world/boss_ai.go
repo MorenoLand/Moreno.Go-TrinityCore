@@ -6328,7 +6328,6 @@ func (s *Server) creatureEffectTeleportUnits(ctx context.Context, m *creatureMot
 	if s == nil || m == nil || !hasDest {
 		return
 	}
-	_ = ctx
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
 			continue
@@ -6344,7 +6343,7 @@ func (s *Server) creatureEffectTeleportUnits(ctx context.Context, m *creatureMot
 				continue
 			}
 			if ts.player.Map == m.Map {
-				ts.nearTeleportMove(dx, dy, dz, ts.player.Orientation, true)
+				ts.nearTeleportMove(dx, dy, dz, ts.player.Orientation, true, true)
 			} else {
 				ts.teleportTo(ts.player.Map, dx, dy, dz, ts.player.Orientation)
 			}
@@ -6356,11 +6355,9 @@ func (s *Server) creatureEffectTeleportUnits(ctx context.Context, m *creatureMot
 			s.motionMu.Unlock()
 			continue
 		}
-		motion.X, motion.Y, motion.Z = dx, dy, dz
-		mapID, instanceID, phase, transportGUID := motion.Map, motion.InstanceID, motion.PhaseMask, motion.TransportGUID
+		ori := motion.Orientation
 		s.motionMu.Unlock()
-		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, dx, dy, dz, phase, transportGUID)
-		s.syncCreatureVehiclePassengers(motion)
+		s.creatureNearTeleportTo(ctx, motion, dx, dy, dz, ori)
 	}
 }
 
@@ -8622,14 +8619,13 @@ func (s *Server) creatureEffectForceCast(ctx context.Context, m *creatureMotion,
 
 // creatureMoveTargetTo moves a hit target of a creature cast to a point:
 // player targets ride nearTeleportMove (in-flight players skip, like the
-// teleport-units arm); creature targets ride the teleport arm's
-// position-set + monster-move-stop broadcast. setOri false keeps the
-// target's orientation (leap, pull); true sets it (tele-face-caster).
-// keepTransport rides nearTeleportMove's arm: all four current effects
-// (leap, tele-face-caster, pull, pull-dest) are NearTeleportTo or spline
-// arms that never call TeleportTo, so they never detach; a future
-// plain-TeleportTo analog must pass false.
-func (s *Server) creatureMoveTargetTo(m *creatureMotion, guid uint64, x, y, z, ori float32, setOri, keepTransport bool) {
+// teleport-units arm); creature targets ride the shared
+// creatureNearTeleportTo twin. setOri false keeps the target's
+// orientation (leap); true sets it (tele-face-caster). Both callers
+// are NearTeleportTo arms (EffectLeap SpellEffects.cpp:4346,
+// EffectTeleUnitsFaceCaster :2634), so keepTransport is true and a
+// seated player exits the vehicle first.
+func (s *Server) creatureMoveTargetTo(ctx context.Context, m *creatureMotion, guid uint64, x, y, z, ori float32, setOri, keepTransport bool) {
 	if s == nil || m == nil || guid == 0 {
 		return
 	}
@@ -8641,7 +8637,9 @@ func (s *Server) creatureMoveTargetTo(m *creatureMotion, guid uint64, x, y, z, o
 		if setOri {
 			o = ori
 		}
-		ts.nearTeleportMove(x, y, z, o, keepTransport)
+		// Both callers (EffectLeap, EffectTeleUnitsFaceCaster) are
+		// NearTeleportTo arms, so a seated player exits first.
+		ts.nearTeleportMove(x, y, z, o, keepTransport, true)
 		return
 	}
 	s.motionMu.Lock()
@@ -8650,18 +8648,12 @@ func (s *Server) creatureMoveTargetTo(m *creatureMotion, guid uint64, x, y, z, o
 		s.motionMu.Unlock()
 		return
 	}
-	motion.X, motion.Y, motion.Z = x, y, z
+	o := motion.Orientation
 	if setOri {
-		motion.Orientation = ori
+		o = ori
 	}
-	mapID, instanceID, phase, transportGUID := motion.Map, motion.InstanceID, motion.PhaseMask, motion.TransportGUID
 	s.motionMu.Unlock()
-	s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
-	// NearTeleportTo (Unit.cpp:13342-13344) runs UpdatePosition, so a
-	// moved vehicle base fans out through CreatureRelocation
-	// (Map.cpp:1136) — the teleport-units arm above already syncs,
-	// this leap/pull/tele-face arm never did.
-	s.syncCreatureVehiclePassengers(motion)
+	s.creatureNearTeleportTo(ctx, motion, x, y, z, o)
 }
 
 // creatureTargetPosition returns a hit target's position and combat reach
@@ -8713,7 +8705,7 @@ func (s *Server) creatureEffectLeap(ctx context.Context, m *creatureMotion, hasD
 			}
 			guid = m.GUID
 		}
-		s.creatureMoveTargetTo(m, guid, dx, dy, dz, 0, false, true)
+		s.creatureMoveTargetTo(ctx, m, guid, dx, dy, dz, 0, false, true)
 	}
 }
 
@@ -8757,7 +8749,7 @@ func (s *Server) creatureEffectTeleUnitsFaceCaster(ctx context.Context, m *creat
 		dist := m.combatReachOrDefault() + dis + targetReach
 		fx := m.X + dist*float32(math.Cos(float64(m.Orientation)))
 		fy := m.Y + dist*float32(math.Sin(float64(m.Orientation)))
-		s.creatureMoveTargetTo(m, guid, fx, fy, m.Z, -m.Orientation, true, true)
+		s.creatureMoveTargetTo(ctx, m, guid, fx, fy, m.Z, -m.Orientation, true, true)
 	}
 }
 

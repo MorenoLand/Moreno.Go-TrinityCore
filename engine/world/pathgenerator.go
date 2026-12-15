@@ -38,13 +38,14 @@
 //     behind the constructor, via the cached server-level disables check
 //     (DISABLE_TYPE_MMAP rows disable on mere presence, DisableMgr.cpp:
 //     397-399).
-//   - Unit::CanSwim (Unit.cpp:13318-13326) vs Creature::CanSwim
-//     (Creature.h:105): the Unit flag chain (pathUnitCanSwim) gates
-//     UpdateAllowedPositionZ (Object.cpp:1473) and the far-from-poly
-//     underwater shortcut (PathGenerator.cpp:225); the template flag
-//     (pathCanSwim, creatureCanSwimMotion) gates the waterPath leg
-//     (:181) and CreateFilter (:659), which read the creature twin.
-//     Players read the same flag chain (PLAYER_CONTROLLED leg).
+//   - CanSwim is virtual: creature sources dispatch to
+//     Creature::CanSwim (Creature.h:105, template-based
+//     creatureCanSwimMotion) at every site — UpdateAllowedPositionZ
+//     (Object.cpp:1473), the far-from-poly underwater shortcut
+//     (PathGenerator.cpp:225), the waterPath leg (:181) and
+//     CreateFilter (:659) alike. The Unit::CanSwim flag chain
+//     (Unit.cpp:13318-13330) only ever runs for players
+//     (playerCanSwim).
 //   - UNIT_STATE_IGNORE_PATHFINDING shortcut arm (PathGenerator.cpp:
 //     102-104): the snapshot carries the live mask bit (creature
 //     ScriptUnitState / session mask), so a flagged source takes the
@@ -250,7 +251,7 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 		creature:        true,
 		walk:            creatureCanWalkMotion(m),
 		swim:            creatureCanSwimMotion(m),
-		unitSwim:        unitCanSwimMotion(m),
+		unitSwim:        creatureCanSwimMotion(m),
 		fly:             m.CanFly || m.Flying,
 		inCombat:        m.InCombat,
 		evade:           m.Evading,

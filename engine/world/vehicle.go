@@ -1968,7 +1968,7 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		// teleport broadcast, as in the Lua ExitVehicle arm.
 		if !s.fallAfterVehicleExitAllowDead(motion.Map, motion.InstanceID, motion.GUID, occupantMotion, true) {
 			_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
-			s.broadcastCreatureTeleportMovement(motion.Map, motion.InstanceID, guid, exitX, exitY, exitZ, nearby, phase)
+			s.broadcastCreatureTeleportMovement(motion.Map, motion.InstanceID, guid, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 		}
 		s.unsummonEjectedVehicleAccessory(occupantMotion, wasAccessoryMinion)
 	}
@@ -2625,7 +2625,7 @@ func (s *Server) removeCreatureVehicleSeat(ctx context.Context, mapID, instanceI
 			s.motionMu.Unlock()
 			if !s.fallAfterVehicleExitAllowDead(exitMapID, exitInstanceID, baseGUID, exitMotion, true) {
 				_, nearby := buildTeleportMovementPackets(passengerGUID, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
-				s.broadcastCreatureTeleportMovement(exitMapID, exitInstanceID, passengerGUID, exitX, exitY, exitZ, nearby, exitPhase)
+				s.broadcastCreatureTeleportMovement(exitMapID, exitInstanceID, passengerGUID, exitX, exitY, exitZ, exitX, exitY, nearby, exitPhase)
 			}
 		}
 		// Unit::_ExitVehicle tail (Unit.cpp:13254-13256): a minion
@@ -2955,7 +2955,7 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 				// position. The move there rides the teleport
 				// broadcast, as in the Lua ExitVehicle arm.
 				_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
-				s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, nearby, phase)
+				s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 				s.applyCreatureDeathState(context.Background(), motion, creatureDeathJustDied)
 			} else {
 				// The kit is dropped, so the passenger has exited:
@@ -2980,7 +2980,7 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 				// Lua ExitVehicle arm.
 				if !s.fallAfterVehicleExitAllowDead(mapID, instanceID, kit.VehicleGUID, motion, true) {
 					_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
-					s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, nearby, phase)
+					s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 				}
 				s.unsummonEjectedVehicleAccessory(motion, true)
 			}
@@ -3005,7 +3005,7 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 		// ExitVehicle arm.
 		if !s.fallAfterVehicleExitAllowDead(mapID, instanceID, kit.VehicleGUID, motion, true) {
 			_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
-			s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, nearby, phase)
+			s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 		}
 	}
 	// Vehicle NPC-flag lifecycle (Vehicle.cpp:508-509, :825-832): the
@@ -4910,7 +4910,7 @@ func (s *Server) ejectVehicleSeatOccupant(ctx context.Context, mapID, instanceID
 	}
 	if !falling {
 		_, nearby := buildTeleportMovementPackets(occupant, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
-		s.broadcastCreatureTeleportMovement(mapID, instanceID, occupant, exitX, exitY, exitZ, nearby, phase)
+		s.broadcastCreatureTeleportMovement(mapID, instanceID, occupant, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 	}
 	s.syncCreatureVehiclePassengers(occMotion)
 	// Unit::_ExitVehicle tail (Unit.cpp:13251-13266), shared with the

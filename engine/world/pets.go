@@ -2632,7 +2632,7 @@ func (s *session) refreshActivePetOnResummon(ctx context.Context, petID uint32, 
 	petX := s.player.X + (reach+petFollowDistance)*float32(math.Cos(float64(petO)+math.Pi/2))
 	petY := s.player.Y + (reach+petFollowDistance)*float32(math.Sin(float64(petO)+math.Pi/2))
 	petZ := s.player.Z
-	motion.X, motion.Y, motion.Z = petX, petY, petZ
+	petOri := motion.Orientation
 	restore := petType == petTypeSummon
 	if restore {
 		motion.Health = motion.MaxHealth
@@ -2646,11 +2646,11 @@ func (s *session) refreshActivePetOnResummon(ctx context.Context, petID uint32, 
 		motion.SpellCooldownCategoryEnds = make(map[uint32]time.Time)
 	}
 	maxHealth, maxMana := motion.MaxHealth, motion.MaxMana
-	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-	phase := motion.PhaseMask
-	transportGUID := motion.TransportGUID
 	s.server.motionMu.Unlock()
-	s.server.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, petX, petY, petZ, phase, transportGUID)
+	// EffectSummonPet's same-pet arm NearTeleportTo's the pet to the
+	// owner's close point keeping its orientation
+	// (SpellEffects.cpp:3058), via the shared twin.
+	s.server.creatureNearTeleportTo(ctx, motion, petX, petY, petZ, petOri)
 	if restore {
 		if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM pet_spell_cooldown WHERE guid = ?", petID)
@@ -3188,10 +3188,12 @@ func (s *session) handleResurrectPet(ctx context.Context, spellID uint32, eff wo
 			motion.DynamicFlags = 0
 			motion.InCombat = false
 			motion.TargetGUID = 0
-			motion.Moving = false
-			motion.X, motion.Y, motion.Z = s.player.X, s.player.Y, s.player.Z
-			motion.Orientation = s.player.Orientation
 			s.server.motionMu.Unlock()
+			// EffectRevivePet NearTeleportTo's the corpse to the owner
+			// (SpellEffects.cpp:4793) via the shared twin; the revive
+			// fields above are already written, as the helper has no
+			// alive gate.
+			s.server.creatureNearTeleportTo(ctx, motion, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 			_, _ = cdb.ExecContext(ctx,
 				"UPDATE character_pet SET slot = 0, curhealth = ?, savetime = ? WHERE id = ? AND owner = ?",
 				reviveHP, time.Now().Unix(), petID, s.playerGUID)
@@ -3199,7 +3201,6 @@ func (s *session) handleResurrectPet(ctx context.Context, spellID uint32, eff wo
 				unitFieldHealth:       reviveHP,
 				unitFieldDynamicFlags: 0,
 			})
-			s.server.broadcastMonsterMoveStopInInstance(s.player.Map, s.player.InstanceID, s.player.PetGUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
 			return
 		}
 		s.server.motionMu.Unlock()

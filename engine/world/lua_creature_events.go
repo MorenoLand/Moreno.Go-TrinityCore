@@ -3545,14 +3545,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// NearTeleportTo'd to the boss position. The engine twin is
 	// teleportCheaters (area_boundary.go); the sole C++ caller is
 	// Heigan's EVENT_ERUPT (boss_heigan.cpp:189).
-	methods["TeleportCheaters"] = func(_ context.Context, _ []any) ([]any, error) {
+	methods["TeleportCheaters"] = func(ctx context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
 		live := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, motion.GUID)
 		s.motionMu.Unlock()
 		if live == nil {
 			return nil, nil
 		}
-		s.teleportCheaters(live)
+		s.teleportCheaters(ctx, live)
 		return nil, nil
 	}
 	// ClearThreatList is UnitMethods::ClearThreatList
@@ -5371,13 +5371,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{s.luaUnitObjectForGUID(mapID, instanceID, helper)}, nil
 	}
-	// Teleport is Unit::NearTeleportTo (Unit.cpp:13332-13346) for creatures:
-	// DisableSpline (motion.Moving cleared, the in-flight spline twin) +
-	// SendTeleportPacket (MSG_MOVE_TELEPORT carrying the creature GUID to
-	// nearby players, Unit.cpp:13348) + UpdatePosition (motion X/Y/Z/
-	// Orientation under motionMu) + the UpdateObjectVisibility tail
-	// (Unit.cpp:13344, non-forced mark drained by the next
-	// updateActiveCreatures pass). The
+	// Teleport is Unit::NearTeleportTo (Unit.cpp:13332-13346) for
+	// creatures, via the shared creatureNearTeleportTo twin. The
 	// orientation argument is optional and defaults to the current facing.
 	methods["Teleport"] = func(ctx context.Context, args []any) ([]any, error) {
 		x, err := luaFloat32Arg(args, 0)
@@ -5393,80 +5388,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, err
 		}
 		s.motionMu.Lock()
-		motions := s.motionMapLocked(motion.Map, motion.InstanceID)
-		m, ok := motions[motion.GUID]
-		if !ok {
-			s.motionMu.Unlock()
-			return nil, nil
+		o := motion.Orientation
+		if m, ok := s.motionMapLocked(motion.Map, motion.InstanceID)[motion.GUID]; ok && m != nil {
+			o = m.Orientation
 		}
-		o := m.Orientation
+		s.motionMu.Unlock()
 		if len(args) > 3 {
 			o, err = luaFloat32Arg(args, 3)
 			if err != nil {
-				s.motionMu.Unlock()
 				return nil, err
 			}
 		}
-		m.X, m.Y, m.Z, m.Orientation = x, y, z, o
-		m.Moving = false
-		// Unit::DisableSpline (Unit.cpp:572-576), called by
-		// NearTeleportTo (Unit.cpp:13334): clears
-		// MOVEMENTFLAG_SPLINE_ENABLED|MOVEMENTFLAG_FORWARD from
-		// m_movementInfo before SendTeleportPacket, so the teleport
-		// packet built from the stored acked info below never re-emits
-		// a spline the teleport just killed.
-		m.MovementInfo.Flags &^= movementSplineEnabled | movementForward
-		mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
-		phase := m.PhaseMask
-		// Unit::SendTeleportPacket (Unit.cpp:13353-13355) builds the
-		// teleport packet from the teleported unit's own
-		// m_movementInfo — the acked flags/time/transport of a mover
-		// creature (possessed, or a driven vehicle base) — not a fresh
-		// zero-flags packet. The motion store
-		// (MovementHandler.cpp:389 twin) is that info's home; seed
-		// from it when set, relocating only the position, and
-		// recompute the transport offsets from the destination when
-		// the unit rides a transport (Unit.cpp:13355-13367,
-		// CalculatePassengerOffset twin). A never-moved creature
-		// keeps the fresh packet: Go maintains no engine-side
-		// movement-flags word for creatures (MoveSplineInit sets
-		// them in C++), so the store is the only faithful source.
-		packetInfo := movementInfo{Time: s.gameTimeMilliseconds(), X: x, Y: y, Z: z, Orientation: o}
-		if m.MovementInfoSet {
-			packetInfo = m.MovementInfo
-			packetInfo.X, packetInfo.Y, packetInfo.Z, packetInfo.Orientation = x, y, z, o
-			// Unit::BuildMovementPacket (Unit.cpp:13278) always stamps
-			// current game time; the stored ack time must not ride.
-			packetInfo.Time = gameTimeMS()
-		}
-		s.motionMu.Unlock()
-		// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631): the
-		// base's m_movementInfo.flags2 carries the DBC-mapped bits from
-		// kit creation (Vehicle ctor, Vehicle.cpp:57), so the teleport
-		// packet built from it (Unit::SendTeleportPacket,
-		// Unit.cpp:13353-13355) carries them. The OR covers both arms
-		// above: a never-moved base keeps the fresh packet but still
-		// gains the bits, and a moved base keeps its acked packet with
-		// the bits merged in. Placed after the Unlock: the kit lookup
-		// takes vehicleMu, and no lock is held here.
-		if kit := s.getVehicleKit(mapID, instanceID, guid); kit != nil {
-			packetInfo.Flags2 |= kit.BaseMovementFlags2
-		}
-		if packetInfo.Transport != nil && packetInfo.Flags&movementOnTransport != 0 {
-			if spawn, found := s.transportSpawnForGUID(packetInfo.Transport.GUID); found {
-				ox, oy, oz, oo := CalculatePassengerOffset(spawn.X, spawn.Y, spawn.Z, spawn.Orientation, x, y, z, o)
-				transport := *packetInfo.Transport
-				transport.X, transport.Y, transport.Z, transport.Orientation = ox, oy, oz, oo
-				packetInfo.Transport = &transport
-			}
-		}
-		_, nearby := buildTeleportMovementPackets(guid, packetInfo)
-		s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, nearby, phase)
-		s.syncCreatureVehiclePassengers(m)
-		// Unit::NearTeleportTo's tail (Unit.cpp:13344):
-		// UpdateObjectVisibility(), the non-forced mark drained by the
-		// next updateActiveCreatures pass.
-		s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
+		s.creatureNearTeleportTo(ctx, motion, x, y, z, o)
 		return nil, nil
 	}
 	// NearTeleport aliases Teleport: the handler Teleport above is
@@ -5611,7 +5544,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		if !falling {
 			_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: x, Y: y, Z: z, Orientation: o})
-			s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, nearby, phase)
+			s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, x, y, z, x, y, nearby, phase)
 		}
 		s.syncCreatureVehiclePassengers(m)
 		// Unit::_ExitVehicle tail (Unit.cpp:13251-13266), shared with the

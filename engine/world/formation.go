@@ -670,7 +670,9 @@ func (s *Server) stepFormationMember(ctx context.Context, motion *creatureMotion
 		return true
 	}
 	motion.FormationNextCheck = now.Add(1200 * time.Millisecond)
-	if leader.X != motion.FormationLeaderX || leader.Y != motion.FormationLeaderY || leader.Z != motion.FormationLeaderZ || leader.Orientation != motion.FormationLeaderO {
+	// Position::operator== is per-component G3D::fuzzyEq
+	// (Position.cpp:28-34), not exact inequality.
+	if !positionFuzzyEq(leader.X, motion.FormationLeaderX) || !positionFuzzyEq(leader.Y, motion.FormationLeaderY) || !positionFuzzyEq(leader.Z, motion.FormationLeaderZ) || !positionFuzzyEq(leader.Orientation, motion.FormationLeaderO) {
 		s.launchFormationLeg(motion, leader, now)
 	}
 	return true

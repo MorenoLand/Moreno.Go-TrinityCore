@@ -202,7 +202,7 @@ type creatureMotion struct {
 	MovementInfoSet       bool                // a stored packet exists; written under the server motionMu at the ack sites
 	FeatherFalling        bool                // MOVEMENTFLAG_FALLING_SLOW live value: .debug moveflags SetFeatherFall twin (Unit.cpp:13767); zero value = normal fall (the C++ default), broadcast leg only
 	Falling               bool                // MOVEMENTFLAG_FALLING live value: set by launchCreatureFallSpline (MotionMaster::MoveFall twin, MotionMaster.cpp:938), cleared by the UpdateMovementFlags fold when !isInAir (Creature.cpp:2813-2814) and by the fly/gravity-disable enable transitions (Unit.cpp:13720/:13748); the flag leg survives a mid-air supersede/stop, unlike the ScriptMoveFalling spline marker — together they are Unit::IsFalling (Unit.cpp:13313-13316)
-	FallingFar            bool                // MOVEMENTFLAG_FALLING_FAR live value (Unit.cpp:13314): the second flag leg of Unit::IsFalling, folded into creatureIsFalling. No Go setter source exists yet — creatures take no client movement acks, and MoveFall launches set FALLING only — so it reads false until a fall source sets it; the storage and the read are the port, not the trigger.
+	FallingFar            bool                // MOVEMENTFLAG_FALLING_FAR live value (Unit.cpp:13314): the second flag leg of Unit::IsFalling, folded into creatureIsFalling. MoveFall launches set FALLING only; FALLING_FAR arrives via possessed/driven movement acks (setCreatureMovementInfo/setCreatureMovementFlags sync the latch).
 	MoveFlagsRaw          uint32              // unhandled movement-flag bits stored by .debug moveflags (cs_debug.cpp:1251): the SetUnitMovementFlags word minus the handled set; folded into the moveflags display, never read by engine gates
 	MoveFlagsExtra        uint32              // MovementFlags2 extra flags stored by .debug moveflags (SetExtraUnitMovementFlags twin); display only
 	DebugAuraStateMask    uint32              // .debug setaurastate override bits (Unit::ModifyAuraState twin): ORed into creatureAuraStateMask except the health-derived bits, which Unit::Update re-derives every tick
@@ -3550,6 +3550,12 @@ func (s *Server) setCreatureMovementInfo(mapID, instanceID uint32, guid uint64, 
 	defer s.motionMu.Unlock()
 	if motion := s.findCreatureMotionLocked(mapID, instanceID, guid); motion != nil {
 		motion.MovementInfo, motion.MovementInfoSet = info, true
+		// m_movementInfo is the single store Unit::IsFalling reads
+		// (Unit.cpp:13313-13316); the acked FALLING/FALLING_FAR bits
+		// must reach the latch creatureIsFalling reads, or a
+		// possessed/driven creature acking a fall reads not-falling.
+		motion.Falling = info.Flags&movementFalling != 0
+		motion.FallingFar = info.Flags&movementFallingFar != 0
 	}
 }
 
@@ -3565,6 +3571,8 @@ func (s *Server) setCreatureMovementFlags(mapID, instanceID uint32, guid uint64,
 	if motion := s.findCreatureMotionLocked(mapID, instanceID, guid); motion != nil {
 		motion.MovementInfo.Flags = flags
 		motion.MovementInfoSet = true
+		motion.Falling = flags&movementFalling != 0
+		motion.FallingFar = flags&movementFallingFar != 0
 	}
 }
 
@@ -8326,8 +8334,8 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	// no per-tick step, so the strip rides the launch like the poly
 	// leg — the straight-line fallthrough otherwise keeps a channel
 	// the spline should have broken.
-	turned := hasFacing && facing != oldOrientation
-	relocated := math.Abs(float64(destX-fromX)) > 0.001 || math.Abs(float64(destY-fromY)) > 0.001 || math.Abs(float64(destZ-fromZ)) > 0.001
+	turned := hasFacing && unitTurned(oldOrientation, facing)
+	relocated := unitRelocated(fromX, fromY, fromZ, destX, destY, destZ)
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, flying, animTier, false)
 	// Creature::SignalFormationMovement (Creature.cpp:362-369): the point
@@ -8594,12 +8602,12 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	// only there) plus the script stun/confuse/flee latches.
 	cannotTurn := motion.ScriptUnitState&unitStateCannotTurn != 0 || motion.ScriptStunned || motion.Confused || motion.Fleeing || now.Before(motion.FleeingUntil)
 	if hasFacing && !cannotTurn {
-		motion.Orientation = facing
+		motion.Orientation = normalizeOrientation(facing)
 	}
 	// Unit::UpdatePosition thresholds (Unit.cpp:13401-13404): any XYZ
 	// delta past 0.001 relocates; any orientation change turns.
-	turned := hasFacing && !cannotTurn && facing != oldOrientation
-	relocated := math.Abs(float64(end.X-curX)) > 0.001 || math.Abs(float64(end.Y-curY)) > 0.001 || math.Abs(float64(end.Z-curZ)) > 0.001
+	turned := hasFacing && !cannotTurn && unitTurned(oldOrientation, facing)
+	relocated := unitRelocated(curX, curY, curZ, end.X, end.Y, end.Z)
 	s.motionMu.Unlock()
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	if len(points) > 2 {
@@ -9073,7 +9081,7 @@ func (s *Server) launchCreatureParabolicSpline(motion *creatureMotion, destX, de
 	// No orientation change on a jump/knockback spline (orientationFixed
 	// only affects the wire flags), so turned is false; relocated reads
 	// the 0.001 UpdatePosition threshold (Unit.cpp:13401-13404).
-	relocated := math.Abs(float64(destX-fromX)) > 0.001 || math.Abs(float64(destY-fromY)) > 0.001 || math.Abs(float64(destZ-fromZ)) > 0.001
+	relocated := unitRelocated(fromX, fromY, fromZ, destX, destY, destZ)
 	onVehicle := motion.VehicleGUID != 0
 	s.motionMu.Unlock()
 	s.interruptCreatureMovementBasedAuras(motion, false, relocated, onVehicle)
@@ -9252,7 +9260,7 @@ func (s *Server) launchCreatureFallSplineAllowDead(motion *creatureMotion, destX
 	// A fall spline never turns; relocated reads the 0.001
 	// UpdatePosition threshold (Unit.cpp:13401-13404) — the drop gate
 	// above already guarantees it, but the strip rides the same test.
-	relocated := math.Abs(float64(destX-fromX)) > 0.001 || math.Abs(float64(destY-fromY)) > 0.001 || math.Abs(float64(destZ-fromZ)) > 0.001
+	relocated := unitRelocated(fromX, fromY, fromZ, destX, destY, destZ)
 	onVehicle := motion.VehicleGUID != 0
 	s.motionMu.Unlock()
 	s.interruptCreatureMovementBasedAuras(motion, false, relocated, onVehicle)
@@ -9683,7 +9691,7 @@ func (s *Server) startCreatureSeekAssistance(ctx context.Context, motion *creatu
 	// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570): the seek
 	// leg is a direct snap with no poly launch to ride, so the strip
 	// runs here — a relocated creature loses MOVE-interrupt auras.
-	s.interruptCreatureMovementBasedAuras(motion, false, dist > 0.001, onVehicle)
+	s.interruptCreatureMovementBasedAuras(motion, false, unitRelocated(fromX, fromY, fromZ, x, y, z), onVehicle)
 	s.broadcastMonsterMoveInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, x, y, z, duration, false, 0, false, phase, transportGUID)
 }
 
@@ -17979,7 +17987,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			motion.X, motion.Y, motion.Z = destX, destY, destZ
 			motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
 			motion.Moving = false
-			s.interruptCreatureMovementBasedAuras(motion, false, math.Abs(float64(destX-curX)) > 0.001 || math.Abs(float64(destY-curY)) > 0.001 || math.Abs(float64(destZ-curZ)) > 0.001, motion.VehicleGUID != 0)
+			s.interruptCreatureMovementBasedAuras(motion, false, unitRelocated(curX, curY, curZ, destX, destY, destZ), motion.VehicleGUID != 0)
 			// The degenerate leg still starts the node (StartMove
 			// fires WaypointStarted ahead of the immediate arrival),
 			// so the start event precedes the arrival here as in C++.
@@ -18038,8 +18046,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	motion.WaitUntil = motion.MoveEnds.Add(wait)
 	// The direct leg has no poly launch to ride, so the strip runs
 	// here — same thresholds as launchCreaturePolySpline.
-	turned := hasFacing && facing != oldOrientation
-	relocated := math.Abs(float64(destX-curX)) > 0.001 || math.Abs(float64(destY-curY)) > 0.001 || math.Abs(float64(destZ-curZ)) > 0.001
+	turned := hasFacing && unitTurned(oldOrientation, facing)
+	relocated := unitRelocated(curX, curY, curZ, destX, destY, destZ)
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	// WaypointMovementGenerator::StartMove
 	// (WaypointMovementGenerator.cpp:289,327): the direct-leg launch
