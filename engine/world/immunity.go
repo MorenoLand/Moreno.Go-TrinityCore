@@ -121,14 +121,20 @@ func (s *session) isImmuneToDamage(schoolMask uint32) bool {
 	defer s.castMu.Unlock()
 
 	// 1. Total damage immunities (all damage schools)
-	// Divine Shield (642), Ice Block (45438), Cyclone (33786), Banish (710, 18647)
-	totalImmunitySpells := []uint32{642, 45438, 33786, 710, 18647}
-	for _, id := range totalImmunitySpells {
-		if _, ok := s.auras[id]; ok {
-			return true
-		}
-		if _, ok := s.activeAuras[id]; ok {
-			return true
+	// Divine Shield (642), Ice Block (45438), Cyclone (33786), Banish (710, 18647).
+	// Their granting misc is SPELL_SCHOOL_MASK_ALL (127), so the arm only
+	// fires when the incoming mask is fully covered by it — a mask with
+	// bits outside 127 falls through to the folds (Unit.cpp:7806-7813
+	// full-coverage test).
+	if schoolMask&^0x7F == 0 {
+		totalImmunitySpells := []uint32{642, 45438, 33786, 710, 18647}
+		for _, id := range totalImmunitySpells {
+			if _, ok := s.auras[id]; ok {
+				return true
+			}
+			if _, ok := s.activeAuras[id]; ok {
+				return true
+			}
 		}
 	}
 
@@ -275,7 +281,17 @@ func (s *session) playerScriptDamageImmunityMasksLocked(spell wotlk.Spell, schoo
 // A spell with zero school mask never immunizes via this path
 // (Unit.cpp:7830).
 func (s *session) isImmuneToDamageSpell(spell wotlk.Spell, schoolMask uint32) bool {
-	if s == nil || s.player == nil || schoolMask == 0 {
+	if s == nil || s.player == nil {
+		return false
+	}
+	// C++ reads spellInfo->GetSchoolMask() (Unit.cpp:7830), whose load
+	// strips NORMAL from hybrid masks (SpellMgr.cpp:2831-2833): derive
+	// the mask from the spell and ignore the caller's. A zero spell
+	// keeps the parameter (the mask-overload twin).
+	if spell.ID != 0 {
+		schoolMask = normalizeSchoolMask(spell.SchoolMask)
+	}
+	if schoolMask == 0 {
 		return false
 	}
 	// Unit.cpp:7824-7825 — e.g. 40175.
@@ -292,19 +308,26 @@ func (s *session) isImmuneToDamageSpell(spell wotlk.Spell, schoolMask uint32) bo
 	s.castMu.Lock()
 	defer s.castMu.Unlock()
 
-	// Hardcoded total/physical arms agree with the folds below for
-	// non-piercing spells (Divine Shield etc. grant all-school misc rows);
-	// the attribute gates above already handled the piercing case.
-	totalImmunitySpells := []uint32{642, 45438, 33786, 710, 18647}
-	for _, id := range totalImmunitySpells {
-		if _, ok := s.auras[id]; ok {
-			return true
-		}
-		if _, ok := s.activeAuras[id]; ok {
-			return true
+	// Hardcoded total/physical arms for presence-only records the folds
+	// below cannot see, gated to the fold semantics: the total arms'
+	// granting misc is SPELL_SCHOOL_MASK_ALL (127), so the normalized
+	// mask must be fully covered by it, and each arm runs the per-entry
+	// CanPierceImmuneAura test the school fold applies
+	// (Unit.cpp:7831-7841).
+	if schoolMask&^0x7F == 0 {
+		totalImmunitySpells := []uint32{642, 45438, 33786, 710, 18647}
+		for _, id := range totalImmunitySpells {
+			if _, ok := s.auras[id]; ok && !s.spellPiercesImmunityGrant(spell, id) {
+				return true
+			}
+			if _, ok := s.activeAuras[id]; ok && !s.spellPiercesImmunityGrant(spell, id) {
+				return true
+			}
 		}
 	}
-	if schoolMask&1 != 0 {
+	// Blessing of Protection covers physical only: full coverage means
+	// the normalized mask is exactly NORMAL.
+	if schoolMask == 1 {
 		for _, id := range []uint32{1022, 5599, 10278} {
 			if _, ok := s.auras[id]; ok {
 				return true
@@ -417,7 +440,7 @@ func (s *session) playerSpellImmuneHas(op, immType uint32) bool {
 // Mirrors TrinityCore Unit::IsImmunedToSpell (Unit.cpp:7852-7922), the
 // whole-spell immunity gate C++ consults in Unit::AddAura (Unit.cpp:12282)
 // before applying any aura of the spell. The pre-existing arms below
-// (Cyclone/Banish, Divine Shield, Blessing of Protection, Anti-Magic Shell,
+// (Cyclone/Banish, Divine Shield, Anti-Magic Shell,
 // Cloak of Shadows, school/damage aura scan) are the Go engine's live
 // approximations of the C++ state/mechanic immunity model; the
 // UNAFFECTED_BY_INVULNERABILITY arm keeps its C++ position ahead of the
@@ -512,6 +535,34 @@ func (s *session) spellPiercesImmunityGrant(spell wotlk.Spell, grantID uint32) b
 	return canSpellPierceImmuneAura(spell, grant)
 }
 
+// hardcodedSchoolImmunityArmApplies gates a presence-only hardcoded
+// school-immunity arm (s.auras records the live-aura fold cannot see) to
+// the C++ school-fold semantics (Unit.cpp:7900-7922): the normalized
+// incoming mask must be non-zero and fully covered by coverMask (the
+// granting aura's misc — 127 total, 126 magic), the spell must not
+// pierce the granting aura, and, for the Divine Shield/Ice Block/AMS/
+// Cloak arms, the school leg's positivity/friendly condition must hold,
+// with an unresolvable granting spell counting as condition-true (the
+// fold's !found leg). Caller holds castMu.
+func (s *session) hardcodedSchoolImmunityArmApplies(spell wotlk.Spell, grantID, normalizedMask, coverMask uint32, casterFriendly, positivityGate bool) bool {
+	if normalizedMask == 0 || normalizedMask&^coverMask != 0 {
+		return false
+	}
+	if s.spellPiercesImmunityGrant(spell, grantID) {
+		return false
+	}
+	if !positivityGate {
+		return true
+	}
+	grantKnown, grantPositive := false, false
+	if s.server != nil && s.server.Data != nil {
+		if grant, found, err := s.server.Data.Spell(grantID); err == nil && found {
+			grantKnown, grantPositive = true, spellIsPositive(grant)
+		}
+	}
+	return !grantKnown || !grantPositive || !spellIsPositive(spell) || !casterFriendly
+}
+
 func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, requireHarmful bool, friendlyOverride *bool) bool {
 	if s == nil || s.player == nil {
 		return false
@@ -534,6 +585,14 @@ func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, re
 	}
 
 	harmful := isHarmfulSpell(spell)
+	// GetSchoolMask normalization (SpellMgr.cpp:2831-2833) for every
+	// school-mask read below, and the caster-friendliness verdict the
+	// school fold and the hardcoded arms share (Unit.cpp:7909).
+	normalizedSchoolMask := normalizeSchoolMask(spell.SchoolMask)
+	casterFriendly := caster != nil && s.isFriendlyToPlayer(caster)
+	if friendlyOverride != nil {
+		casterFriendly = *friendlyOverride
+	}
 
 	// Cyclone (33786) and Banish (710, 18647) make the unit immune to ALL spells (beneficial or harmful),
 	// including a re-cast Banish on a banished target: C++ has no self-exemption in
@@ -543,24 +602,27 @@ func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, re
 	// a school-piercing spell still reports immune when the granting
 	// spell's mechanic is IMMUNE_SHIELD/INVULNERABILITY/BANISH, and an
 	// unresolvable granting spell cannot be pierced, preserving the old
-	// behavior where the DBC row is absent.
+	// behavior where the DBC row is absent. The arms also require the
+	// normalized school mask to be non-zero and covered by the granting
+	// misc (127), as the fold's full-coverage test does — a zero-school
+	// spell never immunizes through the school list.
 	if _, ok := s.auras[33786]; ok {
-		if !s.spellPiercesImmunityGrant(spell, 33786) {
+		if s.hardcodedSchoolImmunityArmApplies(spell, 33786, normalizedSchoolMask, 0x7F, casterFriendly, false) {
 			return true
 		}
 	}
 	if _, ok := s.activeAuras[33786]; ok {
-		if !s.spellPiercesImmunityGrant(spell, 33786) {
+		if s.hardcodedSchoolImmunityArmApplies(spell, 33786, normalizedSchoolMask, 0x7F, casterFriendly, false) {
 			return true
 		}
 	}
 	if s.hasAuraInLock(710) {
-		if !s.spellPiercesImmunityGrant(spell, 710) {
+		if s.hardcodedSchoolImmunityArmApplies(spell, 710, normalizedSchoolMask, 0x7F, casterFriendly, false) {
 			return true
 		}
 	}
 	if s.hasAuraInLock(18647) {
-		if !s.spellPiercesImmunityGrant(spell, 18647) {
+		if s.hardcodedSchoolImmunityArmApplies(spell, 18647, normalizedSchoolMask, 0x7F, casterFriendly, false) {
 			return true
 		}
 	}
@@ -661,11 +723,7 @@ func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, re
 	// apply. IMMUNITY_DAMAGE has no arm in IsImmunedToSpell (damage
 	// immunity is consulted only by IsImmunedToDamage), so a live
 	// aura-40 row no longer blocks whole-spell application here.
-	if schoolMask := spell.SchoolMask; schoolMask != 0 {
-		casterFriendly := caster != nil && s.isFriendlyToPlayer(caster)
-		if friendlyOverride != nil {
-			casterFriendly = *friendlyOverride
-		}
+	if schoolMask := normalizedSchoolMask; schoolMask != 0 {
 		var schoolImmunityMask uint32
 		for _, aura := range s.activeAuras {
 			if aura == nil {
@@ -724,25 +782,23 @@ func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, re
 	}
 
 	// Unit.cpp:7884-7898 — immune to the whole spell when immune to all of
-	// its effects, via the per-effect model. C++ counts a zero-effect spell
-	// as immune here, but IsImmunedToSpell only ever runs on aura spells in
-	// C++ (Unit::AddAura); Go consults this gate at hit resolution for every
-	// spell, so an effectless spell reports no immunity (the same gate the
-	// IMMUNE2 strip uses at AddUnitTarget, Spell.cpp:2105).
+	// its effects, via the per-effect model. immuneToAllEffects starts
+	// true in C++, so a zero-effect spell reports immune here too; the
+	// IMMUNE2 strip helpers keep their anyEffect guard (AddUnitTarget
+	// returns at the "no effects left" gate, Spell.cpp:2105), but this
+	// whole-spell gate does not.
 	snap := s.immuneAuraSnapshotLocked()
-	anyEffect := false
 	immuneToAllEffects := true
 	for i := range spell.Effects {
 		if spell.Effects[i].Effect == 0 {
 			continue
 		}
-		anyEffect = true
 		if !immunedToSpellEffectEval(spell, i, s, caster, snap, friendlyOverride) {
 			immuneToAllEffects = false
 			break
 		}
 	}
-	if anyEffect && immuneToAllEffects {
+	if immuneToAllEffects {
 		return true
 	}
 
@@ -752,35 +808,34 @@ func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, re
 	// immune-spell-positive / spell-positive / caster / friendly gate in
 	// the school fold), so both folds above already ran ahead of this
 	// bail. Only the hardcoded arms below stay behind it: the Divine
-	// Shield/Blessing of Protection/Anti-Magic Shell/Cloak of Shadows
-	// arms are harmful-only approximations with no C++ IsImmunedToSpell
-	// counterpart, and letting them fire on non-harmful spells would
+	// Shield/Ice Block/Anti-Magic Shell/Cloak of Shadows arms are
+	// presence-only approximations of the school fold for records it
+	// cannot see, gated to the fold's coverage/pierce/positivity
+	// semantics, and letting them fire on non-harmful spells would
 	// over-block the friendly-positive cases the school gate exempts.
+	// Blessing of Protection has no arm here: IMMUNITY_DAMAGE is never
+	// consulted by IsImmunedToSpell (only IsImmunedToDamage reads it).
 	if requireHarmful && !harmful {
 		return false
 	}
 
-	// Harmful spell immunities:
-	// Divine Shield (642) and Ice Block (45438) make the caster immune to all harmful spells
-	if s.hasAuraInLock(642) || s.hasAuraInLock(45438) {
-		return true
-	}
-
-	// Blessing of Protection (1022, 5599, 10278) makes target immune to physical spells
-	if spell.SchoolMask == 0 || spell.SchoolMask&1 != 0 {
-		if s.hasAuraInLock(1022) || s.hasAuraInLock(5599) || s.hasAuraInLock(10278) {
+	// Harmful spell immunities, presence-only arms gated to the school
+	// fold: Divine Shield (642) and Ice Block (45438) grant all-school
+	// (127) misc rows.
+	for _, id := range []uint32{642, 45438} {
+		if s.hasAuraInLock(id) && s.hardcodedSchoolImmunityArmApplies(spell, id, normalizedSchoolMask, 0x7F, casterFriendly, true) {
 			return true
 		}
 	}
 
-	// Anti-Magic Shell (48707) grants immunity to harmful magical debuffs
-	if spell.SchoolMask&1 == 0 && s.hasAuraInLock(48707) {
-		return true
-	}
-
-	// Cloak of Shadows (31224) grants immunity to harmful magical spells
-	if spell.SchoolMask&1 == 0 && s.hasAuraInLock(31224) {
-		return true
+	// Anti-Magic Shell (48707) and Cloak of Shadows (31224) grant
+	// magic-school (126) misc rows: the normalized mask must be
+	// non-zero and fully magic-covered, so a zero-school spell never
+	// fires these arms.
+	for _, id := range []uint32{48707, 31224} {
+		if s.hasAuraInLock(id) && s.hardcodedSchoolImmunityArmApplies(spell, id, normalizedSchoolMask, 0x7E, casterFriendly, true) {
+			return true
+		}
 	}
 
 	// No second school fold here: the activeAuras fold above is the same
@@ -923,7 +978,18 @@ func auraHasEffectType(aura *activeAura, spell wotlk.Spell, spellFound bool, aur
 // scan is exact on those paths and narrower — correctly — on single-effect
 // records (dynobj, steal, pet-owner), whose other effects are not live.
 func auraMechanicImmuneMask(aura *activeAura, spell wotlk.Spell, spellFound bool) uint32 {
-	if aura == nil || !spellFound {
+	if aura == nil {
+		return 0
+	}
+	// Stored-type fallback, mirroring snapshotMechanicMask's mask-less
+	// read: when the granting spell is unknown or the record carries no
+	// effect mask, a stored SPELL_AURA_MECHANIC_IMMUNITY (77) effect
+	// still grants its misc mechanic (mechanicImmuneMaskForEffect's
+	// default leg), capped to the valid mechanic range.
+	if !spellFound || aura.EffectMask == 0 {
+		if aura.AuraType == spellAuraMechanicImmunity && aura.MiscValue >= 1 && aura.MiscValue <= 31 {
+			return 1 << uint32(aura.MiscValue)
+		}
 		return 0
 	}
 	var mask uint32
@@ -1481,8 +1547,10 @@ func immunedToSpellEffectEval(spell wotlk.Spell, effIndex int, target, caster *s
 		return false
 	}
 	// Player::IsImmunedToSpellEffect pre-arms (Player.cpp:2018-2022):
-	// players are immune to taunt — the aura and the spell effect.
-	if eff.Aura == spellAuraModTaunt || eff.Effect == spellEffectAttackMe {
+	// players are immune to taunt — the aura and the spell effect. The
+	// aura leg is IsAura(SPELL_AURA_MOD_TAUNT) (SpellInfo.cpp:370-377):
+	// a non-aura effect carrying the taunt aura id does not count.
+	if (eff.Aura == spellAuraModTaunt && spellEffectIsAuraEffect(eff)) || eff.Effect == spellEffectAttackMe {
 		return true
 	}
 	if spell.Attributes&spellAttr0UnaffectedByInvulnerability != 0 {
@@ -1561,7 +1629,7 @@ func immunedToSpellEffectEval(spell wotlk.Spell, effIndex int, target, caster *s
 				if a.auraType != spellAuraModImmuneAuraApplySchool {
 					continue
 				}
-				if uint32(a.misc)&spell.SchoolMask == 0 {
+				if uint32(a.misc)&normalizeSchoolMask(spell.SchoolMask) == 0 {
 					continue
 				}
 				// (caster && !IsFriendlyTo(caster)) || !IsPositiveEffect(index) (Unit.cpp:7987)
@@ -2091,7 +2159,10 @@ func (srv *Server) creatureSpellImmunityMasks(key creatureAuraKey) (schoolMask, 
 	}
 	schoolMask |= srv.cachedTemplateSchoolImmuneMask(key)
 	mechanicMask |= srv.cachedTemplateMechanicImmuneMask(key)
-	schoolMask, _ = creatureAuraDamageImmunityMasks(srv, key, wotlk.Spell{}, 0x7F, schoolMask, 0)
+	// The C++ getter ORs every IMMUNITY_SCHOOL key unfiltered
+	// (Unit.cpp:7922-7931), so the live-aura leg passes an all-bits
+	// mask: a misc with bits outside 0x7F still counts in full.
+	schoolMask, _ = creatureAuraDamageImmunityMasks(srv, key, wotlk.Spell{}, ^uint32(0), schoolMask, 0)
 	if mech, _ := creatureLiveMechanicImmunityMasks(srv, key); mech != 0 {
 		mechanicMask |= mech
 	}
@@ -2251,13 +2322,25 @@ func (srv *Server) templateSchoolImmuneMaskByEntry(entry uint32) uint32 {
 	srv.statsMu.RLock()
 	defer srv.statsMu.RUnlock()
 	if st, ok := srv.creatureStatsCache[entry]; ok {
-		return st.SpellSchoolImmuneMask
+		// LoadTemplateImmunities writes only school bits 0..6
+		// (Creature.cpp:2303-2312); stray template bits never become
+		// IMMUNITY_SCHOOL rows.
+		return st.SpellSchoolImmuneMask & 0x7F
 	}
 	return 0
 }
 
 func creatureImmuneToDamageSpell(srv *Server, key creatureAuraKey, spell wotlk.Spell, schoolMask uint32) bool {
-	if srv == nil || schoolMask == 0 {
+	if srv == nil {
+		return false
+	}
+	// GetSchoolMask derivation, as in isImmuneToDamageSpell: a real
+	// spell's normalized mask replaces the caller's; a zero spell keeps
+	// the parameter (creatureImmuneToDamage, the mask overload).
+	if spell.ID != 0 {
+		schoolMask = normalizeSchoolMask(spell.SchoolMask)
+	}
+	if schoolMask == 0 {
 		return false
 	}
 	// Unit.cpp:7824-7828 attribute gates.
@@ -2634,6 +2717,36 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 	if eff.Effect == 0 {
 		return false
 	}
+	// Totem::IsImmunedToSpellEffect (Totem.cpp:183-194) and
+	// Creature::IsImmunedToSpellEffect (Creature.cpp:2336-2341) run
+	// ahead of Unit::IsImmunedToSpellEffect, so their arms sit above
+	// the UNAFFECTED_BY_INVULNERABILITY gate: an invulnerability-piercing
+	// positive spell still cannot land on a totem, and a piercing heal
+	// still cannot land on a mechanical creature.
+	// Totem: immune to all positive spells except DUMMY/SCRIPT_EFFECT
+	// effects, effects whose first implicit target is the caster,
+	// TARGET_CHECK_ENTRY area effects (Go models the entry-area target
+	// ids 7/8 via isEntryAreaTargetType), and the stoneclaw-absorb /
+	// sentry-bind-sight spells. The aura switch requires an aura effect
+	// (SpellEffectInfo::IsAura, SpellInfo.cpp:370-373).
+	if isTotem {
+		if eff.Effect != spellEffectDummy && eff.Effect != spellEffectScriptEffect &&
+			spellIsPositive(spell) && eff.ImplicitTargetA != targetUnitCaster &&
+			!isEntryAreaTargetType(eff.ImplicitTargetA) &&
+			spell.ID != sentryStoneclawSpellID && spell.ID != sentryBindSightSpellID {
+			return true
+		}
+		if spellEffectIsAuraEffect(eff) {
+			switch eff.Aura {
+			case spellAuraPeriodicDamage, spellAuraPeriodicLeech, spellAuraModFear, spellAuraTransform:
+				return true
+			}
+		}
+	}
+	// Creature: mechanical creatures are immune to SPELL_EFFECT_HEAL.
+	if stats.CreatureType == creatureTypeMechanical && eff.Effect == spellEffectHeal {
+		return true
+	}
 	// Unit::IsImmunedToSpellEffect (Unit.cpp:7958-7959).
 	if spell.Attributes&spellAttr0UnaffectedByInvulnerability != 0 {
 		return false
@@ -2653,28 +2766,6 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 	// effect's id blocks the effect, ungated like the script row above.
 	liveEffectGrants, liveStateGrants := creatureLiveEffectStateImmunity(srv, key)
 	if liveEffectGrants[eff.Effect] {
-		return true
-	}
-	// Totem::IsImmunedToSpellEffect (Totem.cpp:183-194): immune to all
-	// positive spells except DUMMY/SCRIPT_EFFECT effects, effects whose
-	// first implicit target is the caster, TARGET_CHECK_ENTRY area effects
-	// (Go models the entry-area target ids 7/8 via isEntryAreaTargetType),
-	// and the stoneclaw-absorb / sentry-bind-sight spells.
-	if isTotem {
-		if eff.Effect != spellEffectDummy && eff.Effect != spellEffectScriptEffect &&
-			spellIsPositive(spell) && eff.ImplicitTargetA != targetUnitCaster &&
-			!isEntryAreaTargetType(eff.ImplicitTargetA) &&
-			spell.ID != sentryStoneclawSpellID && spell.ID != sentryBindSightSpellID {
-			return true
-		}
-		switch eff.Aura {
-		case spellAuraPeriodicDamage, spellAuraPeriodicLeech, spellAuraModFear, spellAuraTransform:
-			return true
-		}
-	}
-	// Creature::IsImmunedToSpellEffect (Creature.cpp:2336-2341):
-	// mechanical creatures are immune to SPELL_EFFECT_HEAL.
-	if stats.CreatureType == creatureTypeMechanical && eff.Effect == spellEffectHeal {
 		return true
 	}
 	// IMMUNITY_EFFECT (Unit.cpp:7962-7966): the NO_TAUNT flags_extra arm
@@ -2700,9 +2791,11 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 	if liveMask, liveEffectGrants := creatureLiveMechanicImmunityMasks(srv, key); (eff.Mechanic != 0 && liveMask&(1<<eff.Mechanic) != 0) || liveEffectGrants[eff.Effect] {
 		return true
 	}
-	// IMMUNITY_STATE (Unit.cpp:7977-7989): the NO_TAUNT arm's MOD_TAUNT row.
+	// IMMUNITY_STATE (Unit.cpp:7977-7989): the NO_TAUNT arm's MOD_TAUNT
+	// row, gated to aura effects (IsAura, SpellInfo.cpp:370-373) like
+	// the player pre-arm.
 	if spell.AttributesEx3&spellAttr3IgnoreHitResult == 0 && eff.Aura != 0 {
-		if stats.FlagsExtra&creatureFlagExtraNoTaunt != 0 && eff.Aura == spellAuraModTaunt {
+		if stats.FlagsExtra&creatureFlagExtraNoTaunt != 0 && eff.Aura == spellAuraModTaunt && spellEffectIsAuraEffect(eff) {
 			return true
 		}
 		// IMMUNITY_STATE script row (Unit.cpp:7977-7980): the aura id
@@ -2724,7 +2817,7 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 		// live-caster signal: C++ always passes a Unit here (AddAura
 		// passes `this`), while Go creature casters carry no session.
 		if spell.AttributesEx1&spellAttr2UnaffectedByAuraSchoolImmune == 0 {
-			if mask := srv.creatureImmuneAuraApplySchoolMask(key); mask&spell.SchoolMask != 0 &&
+			if mask := srv.creatureImmuneAuraApplySchoolMask(key); mask&normalizeSchoolMask(spell.SchoolMask) != 0 &&
 				((casterLive && !friendly) || !spell.IsPositiveEffect(effIndex)) {
 				return true
 			}
@@ -2742,11 +2835,39 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 // has no template writer, so the script arm stays vacuous without a live
 // 41 aura — the live fold below covers that case.
 func creatureImmuneToSpell(srv *Server, key creatureAuraKey, spell wotlk.Spell, stats creatureStats, isTotem bool, caster *session, casterLive bool, targetFaction uint32, friendlyToCaster func(uint32) bool) bool {
+	scriptRows := scriptSpellImmuneRows(srv, key)
+	// The friendly verdict defers to the callback even when caster is nil: the
+	// only in-tree callback (creatureTargetImmuneToSpell) already reports false
+	// for a nil caster, so this is behavior-identical there, and it lets a
+	// return-trip caller pass an always-friendly verdict for a caster that is
+	// the target itself (Unit.cpp:7909 IsFriendlyTo(caster) with caster == self).
+	// casterLive rides through to the per-effect 267 arm: a nil-session
+	// creature caster is still a live C++ Unit (Unit.cpp:7987).
+	friendly := friendlyToCaster != nil && friendlyToCaster(targetFaction)
+	// Creature::IsImmunedToSpell (Creature.cpp:2315-2333) runs the
+	// all-effects fold before delegating to Unit::IsImmunedToSpell, so
+	// the fold precedes the IMMUNITY_ID / invulnerability / dispel arms
+	// below: a totem or mechanical creature immune to every effect
+	// reports immune even to an invulnerability-piercing spell.
+	// immunedToAllEffects starts true, so a zero-effect spell reports
+	// immune here, as in C++.
+	immunedToAllEffects := true
+	for i := range spell.Effects {
+		if spell.Effects[i].Effect == 0 {
+			continue
+		}
+		if !creatureImmuneToSpellEffect(srv, key, spell, i, stats, isTotem, caster, casterLive, friendly) {
+			immunedToAllEffects = false
+			break
+		}
+	}
+	if immunedToAllEffects {
+		return true
+	}
 	// Unit::IsImmunedToSpell checks IMMUNITY_ID before the
 	// UNAFFECTED_BY_INVULNERABILITY gate (Unit.cpp:7858-7862): a
 	// single-spell immunity blocks even a piercing spell, while the
 	// dispel arm below sits behind the gate (:7865-7869).
-	scriptRows := scriptSpellImmuneRows(srv, key)
 	if scriptImmuneHas(scriptRows, immunityOpID, spell.ID) {
 		return true
 	}
@@ -2762,29 +2883,6 @@ func creatureImmuneToSpell(srv *Server, key creatureAuraKey, spell wotlk.Spell, 
 	// folds these, the creature arm did not — a creature carrying a live
 	// dispel-immunity aura still took the dispel spell in full.
 	if spell.DispelType != 0 && creatureLiveDispelImmune(srv, key, spell.DispelType) {
-		return true
-	}
-	// The friendly verdict defers to the callback even when caster is nil: the
-	// only in-tree callback (creatureTargetImmuneToSpell) already reports false
-	// for a nil caster, so this is behavior-identical there, and it lets a
-	// return-trip caller pass an always-friendly verdict for a caster that is
-	// the target itself (Unit.cpp:7909 IsFriendlyTo(caster) with caster == self).
-	// casterLive rides through to the per-effect 267 arm: a nil-session
-	// creature caster is still a live C++ Unit (Unit.cpp:7987).
-	friendly := friendlyToCaster != nil && friendlyToCaster(targetFaction)
-	anyEffect := false
-	immunedToAllEffects := true
-	for i := range spell.Effects {
-		if spell.Effects[i].Effect == 0 {
-			continue
-		}
-		anyEffect = true
-		if !creatureImmuneToSpellEffect(srv, key, spell, i, stats, isTotem, caster, casterLive, friendly) {
-			immunedToAllEffects = false
-			break
-		}
-	}
-	if anyEffect && immunedToAllEffects {
 		return true
 	}
 	// Spell-level mechanic (Unit.cpp:7870-7876): the template
@@ -2813,7 +2911,7 @@ func creatureImmuneToSpell(srv *Server, key creatureAuraKey, spell wotlk.Spell, 
 	// target friendly to its caster; the caster is a live Unit, never nil,
 	// so the exemption keys on the friendly verdict alone, not on a
 	// non-nil session caster.
-	if schoolMask := spell.SchoolMask; schoolMask != 0 {
+	if schoolMask := normalizeSchoolMask(spell.SchoolMask); schoolMask != 0 {
 		var schoolImmunityMask uint32
 		for row := stats.SpellSchoolImmuneMask; row != 0; row &= row - 1 {
 			bit := row & -row

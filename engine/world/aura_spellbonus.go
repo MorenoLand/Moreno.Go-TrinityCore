@@ -177,16 +177,23 @@ func (s *session) spellHealingOfAttackPowerFold(schoolMask uint32) int32 {
 
 // spellBaseHealingBonusDone mirrors Unit::SpellBaseHealingBonusDone
 // (Unit.cpp:7764-7795): the caster's own SPELL_AURA_MOD_HEALING_DONE (135)
-// auras gated by school, plus spellpower and the of-stat (175) /
+// auras gated by school, plus m_baseSpellPower (Unit.cpp:7780,
+// GetBaseSpellPowerBonus — Go's BaseSpellPower, accumulated alongside
+// SpellPower from the same equipment bonus) and the of-stat (175) /
 // of-attack-power (238) percent legs. No victim fold — that is
-// SpellHealingBonusDone, not the base.
+// SpellHealingBonusDone, not the base. No school-mask normalization here
+// (the spellBaseDamageBonusDone convention): the hybrid NORMAL strip is a
+// SpellMgr load-time property of spell school masks, so spell-derived
+// call sites normalize and the arbitrary-mask caller (the character-sheet
+// SPELL_SCHOOL_MASK_ALL fold, StatSystem.cpp:193) reads raw — a
+// NORMAL-misc 135 aura counts there.
 func (s *session) spellBaseHealingBonusDone(schoolMask uint32) int32 {
 	if s == nil {
 		return 0
 	}
 	total := s.healingDoneAuraModifier(schoolMask)
 	if s.player != nil {
-		total += int32(s.player.SpellPower)
+		total += int32(s.player.BaseSpellPower)
 		total += s.spellHealingOfStatFold()
 		total += s.spellHealingOfAttackPowerFold(schoolMask)
 	}

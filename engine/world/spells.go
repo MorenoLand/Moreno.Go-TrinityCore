@@ -23766,32 +23766,211 @@ func (s *session) auraEffectAmountByFamilyIcon(auraType uint32, family uint32, i
 	return 0, false
 }
 
-// sacredShieldCalcBonus mirrors spell_pal_sacred_shield::CalculateAmount
-// (spell_paladin.cpp:1991-2015): the DoEffectCalcAmount leg on EFFECT_0
-// SPELL_AURA_SCHOOL_ABSORB. bonus is 75% of the caster's
-// SpellBaseHealingBonusDone(school), folded through ApplyEffectModifiers
-// (SPELLMOD_ALL_EFFECTS then the EFFECT_0 op) and the spellpower coefficient
-// level penalty; dampenPct/iccPct are the AddPct folds applied to the running
-// total afterwards (arena dampening 74410 EFFECT_0, else battleground
-// dampening 74411; Strength of Wrynn icon 1704, else Hellscream's Warsong
-// icon 937, MOD_HEALING_DONE_PERCENT EFFECT_2). The caller adds bonus to the
-// rolled base and folds the pcts in order.
-func (s *session) sacredShieldCalcBonus(spell wotlk.Spell, casterLevel uint32) (bonus, dampenPct, iccPct int32) {
-	bonus = int32(int64(s.spellBaseHealingBonusDone(uint32(spell.SchoolMask))) * 75 / 100)
-	bonus = s.applySpellMod(spell, spellModAllEffects, bonus)
-	bonus = s.applySpellMod(spell, spellModEffect1, bonus)
-	bonus = int32(float64(bonus) * spellCoefficientLevelFactor(spell, casterLevel))
-	if amt, ok := s.auraEffectAmount(74410, 0); ok {
-		dampenPct = amt
-	} else if amt, ok := s.auraEffectAmount(74411, 0); ok {
-		dampenPct = amt
+// Scripted absorption-shield CalculateAmount legs (DoEffectCalcAmount on
+// EFFECT_0), one shape in C++: amount += int32(coeff *
+// caster->SpellBaseHealingBonusDone(school) [* ApplyEffectModifiers]
+// * CalculateSpellpowerCoefficientLevelPenalty), then per-script AddPct
+// folds on the running total. The TDB spell_script_names bindings are
+// negative-id all-ranks rows; the rank sets below are the TDB spell_ranks
+// chains for each chain head.
+//   - spell_pal_sacred_shield (spell_paladin.cpp:1991-2015): 58597, 75%,
+//     ApplyEffectModifiers, dampening + ICC AddPct.
+//   - spell_mage_fire_frost_ward (spell_mage.cpp:645-659): 543/6143
+//     chains, 80.68%, no spellmods, no AddPct.
+//   - spell_pri_power_word_shield (spell_priest.cpp:1111-1153): 17 chain,
+//     80.68% + Borrowed Time, ApplyEffectModifiers, Twin Disciplines /
+//     Focused Power / dampening / ICC AddPct.
+//   - spell_mage_ice_barrier (spell_mage.cpp:988-1005): 11426 chain,
+//     80.68%, ApplyEffectModifiers.
+//   - spell_mage_mana_shield (spell_mage.cpp:1192-1205): 1463 chain,
+//     80.53% on SPELL_AURA_MANA_SHIELD, no spellmods.
+//   - spell_warl_shadow_ward (spell_warlock.cpp:1308-1321): 6229 chain,
+//     80.68%, no spellmods.
+//
+// C++ sets canBeRecalculated = false in each; auraEffectCanBeRecalculated
+// already excludes SCHOOL_ABSORB (69) and MANA_SHIELD (97).
+func shieldScriptCoeff(spellID uint32) (coeff float64, auraType uint32, ok bool) {
+	switch {
+	case spellID == 58597: // Sacred Shield
+		return 0.75, SpellAuraSchoolAbsorb, true
+	case isFireFrostWardSpellID(spellID) || isPowerWordShieldSpellID(spellID) ||
+		isIceBarrierSpellID(spellID) ||
+		spellID == 6229 || spellID == 11739 || spellID == 11740 ||
+		spellID == 28610 || spellID == 47890 || spellID == 47891: // Shadow Ward chain
+		return 0.8068, SpellAuraSchoolAbsorb, true
+	case spellID == 1463 || spellID == 8494 || spellID == 8495 ||
+		spellID == 10191 || spellID == 10192 || spellID == 10193 ||
+		spellID == 27131 || spellID == 43019 || spellID == 43020: // Mana Shield chain
+		return 0.8053, SpellAuraManaShield, true
 	}
-	if amt, ok := s.auraEffectAmountByFamilyIcon(auraModHealingDonePercent, spellFamilyGeneric, 1704, 2); ok {
-		iccPct = amt
-	} else if amt, ok := s.auraEffectAmountByFamilyIcon(auraModHealingDonePercent, spellFamilyGeneric, 937, 2); ok {
-		iccPct = amt
+	return 0, 0, false
+}
+
+func isPowerWordShieldSpellID(spellID uint32) bool {
+	switch spellID {
+	case 17, 592, 600, 3747, 6065, 6066, 10898, 10899, 10900, 10901, 25217, 25218, 48065, 48066:
+		return true
 	}
-	return bonus, dampenPct, iccPct
+	return false
+}
+
+// isScriptedShieldEffect reports whether spellID/effectIndex/auraType is a
+// scripted shield CalculateAmount leg — the generic absorption bonus in
+// auraEffectParams must not also fire for these (the double-count: the
+// scripted leg adds coeff*base-healing at apply time).
+func isScriptedShieldEffect(spellID uint32, effectIndex int, auraType uint32) bool {
+	if effectIndex != 0 {
+		return false
+	}
+	_, scriptAura, ok := shieldScriptCoeff(spellID)
+	return ok && auraType == scriptAura
+}
+
+// auraEffectAmountByFamilyFlags mirrors the family-flags overload of
+// Unit::GetAuraEffect (Unit.cpp:4524-4538): the first live effect of the
+// given aura type whose spell matches family and carries flag0 in
+// SpellFamilyFlags[0], caster-filtered when casterGUID is nonzero.
+func (s *session) auraEffectAmountByFamilyFlags(auraType, family, flag0 uint32, casterGUID uint64) (int32, bool) {
+	if s == nil || s.server == nil || s.server.Data == nil {
+		return 0, false
+	}
+	for _, aura := range s.loadedAuras() {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
+			continue
+		}
+		if casterGUID != 0 && aura.CasterGUID != casterGUID {
+			continue
+		}
+		auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
+		if err != nil || !found || auraSpell.SpellFamilyName != family || auraSpell.SpellFamilyFlags[0]&flag0 == 0 {
+			continue
+		}
+		for index, effect := range auraSpell.Effects {
+			if index >= len(aura.Amounts) || aura.EffectMask&(1<<uint(index)) == 0 || effect.Aura != auraType {
+				continue
+			}
+			amount := aura.Amounts[index]
+			if amount == 0 && index < len(aura.BaseAmounts) && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
+				amount = effect.BasePoints
+			}
+			return amount, true
+		}
+	}
+	return 0, false
+}
+
+// shieldCalcComponents computes the scripted shield bonus and the ordered
+// AddPct folds for one EFFECT_0 application, resolving the caster from
+// casterGUID: a player caster folds spellBaseHealingBonusDone (135 +
+// m_baseSpellPower + of-stat/of-AP) and reads the talent/buff legs on its
+// own session; a creature caster folds only its SPELL_AURA_MOD_HEALING_DONE
+// (135) auras (Unit::SpellBaseHealingBonusDone's creature arm — the
+// player-only legs and the talent reads have no creature model, and the
+// dampening/ICC auras are player buffs). ApplyEffectModifiers
+// (Object.cpp:2304-2322) rides the spell-mod owner, so a pet/totem caster
+// folds its owner's mods. An unresolvable or zero caster is C++'s null
+// GetCaster: no bonus, no pcts (ok=false). casterLevel 0 derives from the
+// resolved caster, else the spell's SpellLevel. mapID/instanceID locate a
+// creature caster (the target's map at both apply funnels).
+func (s *session) shieldCalcComponents(spell wotlk.Spell, casterGUID uint64, casterLevel, mapID, instanceID uint32) (bonus int32, pcts []int32, ok bool) {
+	coeff, _, scripted := shieldScriptCoeff(spell.ID)
+	if !scripted || casterGUID == 0 || s == nil || s.server == nil {
+		return 0, nil, false
+	}
+	schoolMask := normalizeSchoolMask(spell.SchoolMask)
+	var casterSess *session
+	if casterGUID == s.playerGUID {
+		casterSess = s
+	} else if cs := s.server.findSessionByGUID(casterGUID); cs != nil && cs.player != nil {
+		casterSess = cs
+	}
+	var baseHealing int32
+	if casterSess != nil {
+		baseHealing = casterSess.spellBaseHealingBonusDone(schoolMask)
+		if casterLevel == 0 {
+			casterLevel = uint32(casterSess.player.Level)
+		}
+	} else if motion := s.server.findCreatureMotion(mapID, instanceID, casterGUID); motion != nil {
+		baseHealing = s.server.creatureHealingDoneAuraFold(creatureAuraKeyForMotion(motion), schoolMask)
+		if casterLevel == 0 {
+			casterLevel = motion.Level
+			if casterLevel == 0 {
+				casterLevel = 1
+			}
+		}
+	} else {
+		return 0, nil, false
+	}
+	if casterLevel == 0 {
+		casterLevel = spell.SpellLevel
+	}
+	// Borrowed Time (spell_priest.cpp:1117-1119): the dummy aura's
+	// EFFECT_1 amount adds CalculatePct(1.0f, amount) to the coefficient.
+	if casterSess != nil && isPowerWordShieldSpellID(spell.ID) {
+		if amt, found := casterSess.dummyAuraAmountByIconEffIndex(spellFamilyPriest, 2899, 1); found {
+			coeff += float64(amt) / 100
+		}
+	}
+	bonusF := coeff * float64(baseHealing)
+	// ApplyEffectModifiers: Sacred Shield, Power Word: Shield and Ice
+	// Barrier only (the ward/mana/shadow scripts omit it).
+	if spell.ID == 58597 || isPowerWordShieldSpellID(spell.ID) || isIceBarrierSpellID(spell.ID) {
+		if modOwner := s.server.spellModOwnerSession(mapID, instanceID, casterGUID); modOwner != nil {
+			bonusF = modOwner.applySpellModFloat(spell, spellModAllEffects, bonusF)
+			bonusF = modOwner.applySpellModFloat(spell, spellModEffect1, bonusF)
+		}
+	}
+	bonusF *= spellCoefficientLevelFactor(spell, casterLevel)
+	bonus = int32(bonusF)
+	if casterSess != nil {
+		if isPowerWordShieldSpellID(spell.ID) {
+			// Twin Disciplines (spell_priest.cpp:1130-1132):
+			// ADD_PCT_MODIFIER, priest family flag 0x400000, own cast.
+			if amt, found := casterSess.auraEffectAmountByFamilyFlags(spellAuraAddPctModifier, spellFamilyPriest, 0x400000, casterGUID); found {
+				pcts = append(pcts, amt)
+			}
+			// Focused Power (spell_priest.cpp:1135-1137):
+			// MOD_HEALING_DONE_PERCENT, priest icon 2210, EFFECT_2.
+			if amt, found := casterSess.auraEffectAmountByFamilyIcon(auraModHealingDonePercent, spellFamilyPriest, 2210, 2); found {
+				pcts = append(pcts, amt)
+			}
+		}
+		if spell.ID == 58597 || isPowerWordShieldSpellID(spell.ID) {
+			// Arena/Battleground dampening (74410 else 74411, EFFECT_0),
+			// then the ICC buff (Strength of Wrynn icon 1704 else
+			// Hellscream's Warsong icon 937, EFFECT_2).
+			if amt, found := casterSess.auraEffectAmount(74410, 0); found {
+				pcts = append(pcts, amt)
+			} else if amt, found := casterSess.auraEffectAmount(74411, 0); found {
+				pcts = append(pcts, amt)
+			}
+			if amt, found := casterSess.auraEffectAmountByFamilyIcon(auraModHealingDonePercent, spellFamilyGeneric, 1704, 2); found {
+				pcts = append(pcts, amt)
+			} else if amt, found := casterSess.auraEffectAmountByFamilyIcon(auraModHealingDonePercent, spellFamilyGeneric, 937, 2); found {
+				pcts = append(pcts, amt)
+			}
+		}
+	}
+	return bonus, pcts, true
+}
+
+func isIceBarrierSpellID(spellID uint32) bool {
+	switch spellID {
+	case 11426, 13031, 13032, 13033, 27134, 33405, 43038, 43039:
+		return true
+	}
+	return false
+}
+
+// applyShieldCalc folds a shieldCalcComponents result into the rolled base
+// amount: amount += bonus, then each AddPct in order (Util.h:72-75,
+// truncating int32 division).
+func applyShieldCalc(amount, bonus int32, pcts []int32) int32 {
+	total := amount + bonus
+	for _, pct := range pcts {
+		total += total * pct / 100
+	}
+	return total
 }
 
 // isFireFrostWardSpellID reports whether spellID is a Fire Ward (543
@@ -23838,18 +24017,6 @@ func isVehicleScalingSpellID(spellID uint32) bool {
 		return true
 	}
 	return false
-}
-
-// fireFrostWardCalcBonus mirrors spell_mage_fire_frost_ward::CalculateAmount
-// (spell_mage.cpp:645-659): the DoEffectCalcAmount leg on EFFECT_0
-// SPELL_AURA_SCHOOL_ABSORB — +80.68% of the caster's
-// SpellBaseHealingBonusDone for the ward's school, times the
-// spellpower-coefficient level penalty (the Sacred Shield
-// sacredShieldCalcBonus precedent, same twin). C++ sets
-// canBeRecalculated = false; auraEffectCanBeRecalculated already
-// excludes SCHOOL_ABSORB (69), so no mask change is needed.
-func (s *session) fireFrostWardCalcBonus(spell wotlk.Spell, casterLevel uint32) int32 {
-	return int32(0.8068 * float64(s.spellBaseHealingBonusDone(uint32(spell.SchoolMask))) * spellCoefficientLevelFactor(spell, casterLevel))
 }
 
 // dummyAuraAmountByIcon mirrors Unit::GetDummyAuraEffect(family, icon, 0): the
@@ -24566,7 +24733,7 @@ func (s *session) spellHealingDoneFlatExtra(spell wotlk.Spell, target *session, 
 	// before the spellpower base and the of-stat/of-AP legs.
 	advertised += s.healingDoneAuraModifier(uint32(spell.SchoolMask))
 	if s.player != nil {
-		advertised += int32(s.player.SpellPower)
+		advertised += int32(s.player.BaseSpellPower)
 		// Unit::SpellBaseHealingBonusDone (Unit.cpp:7783-7795): the of-stat
 		// (175) and of-attack-power (238) percent legs ride the same
 		// advertised benefit the spellpower base does.
@@ -24636,9 +24803,12 @@ func (s *session) spellHealingApFlat(spell wotlk.Spell, targetGUID uint64, targe
 // healingDoneAuraModifier mirrors the SPELL_AURA_MOD_HEALING_DONE (135) leg of
 // Unit::SpellBaseHealingBonusDone (Unit.cpp:7764-7771): the caster's own flat
 // healing-benefit auras, gated by MiscValue — an unset misc applies to every
-// school, otherwise the misc mask must intersect the spell's school mask.
+// school, otherwise the misc mask must intersect the given school mask. The
+// mask is read raw (the spellBaseDamageBonusDone convention): spell-derived
+// callers pass the load-time-normalized spell mask, and the character-sheet
+// SPELL_SCHOOL_MASK_ALL caller keeps the NORMAL bit so a NORMAL-misc 135
+// aura counts (StatSystem.cpp:193).
 func (s *session) healingDoneAuraModifier(schoolMask uint32) int32 {
-	schoolMask = normalizeSchoolMask(schoolMask)
 	// Unit.cpp:7764-7771: GetTotalAuraModifier with the misc predicate —
 	// an unset misc applies to every school, otherwise the misc mask must
 	// intersect the spell's school mask — folded through the Same Effect
@@ -26403,6 +26573,68 @@ func creatureHealingTakenBonus(server *Server, key creatureAuraKey, casterGUID u
 	return uint32(math.Max(float64(heal)*takenMult, 0))
 }
 
+// creatureHealingDoneAuraFold is the creature-caster arm of
+// Unit::SpellBaseHealingBonusDone (Unit.cpp:7764-7771): the caster's own
+// SPELL_AURA_MOD_HEALING_DONE (135) auras under the misc predicate — an
+// unset misc applies to every school, otherwise the misc mask must
+// intersect schoolMask (read raw; spell-derived callers normalize) —
+// folded through the Same Effect Stack Rule. The player-only legs
+// (m_baseSpellPower, of-stat, of-attack-power) never apply to a creature
+// caster. Shared by creatureHealingDoneFlatEx and the scripted shield
+// CalculateAmount legs (shieldCalcComponents).
+func (srv *Server) creatureHealingDoneAuraFold(casterKey creatureAuraKey, schoolMask uint32) int32 {
+	if srv == nil || srv.Data == nil || casterKey.GUID == 0 {
+		return 0
+	}
+	srv.auraMu.Lock()
+	auras := srv.activeCreatureAuras[casterKey]
+	copies := make([]*activeAura, 0, len(auras))
+	for _, aura := range auras {
+		copies = append(copies, aura)
+	}
+	srv.auraMu.Unlock()
+	sort.Slice(copies, func(i, j int) bool {
+		if copies[i] == nil || copies[j] == nil {
+			return copies[j] == nil
+		}
+		return copies[i].Slot < copies[j].Slot
+	})
+	cands := make([]auraModifierCandidate, 0)
+	for _, aura := range copies {
+		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
+			continue
+		}
+		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
+		if err != nil || !found {
+			continue
+		}
+		usedStoredAmount := false
+		for index, effect := range auraSpell.Effects {
+			if index >= len(aura.Amounts) || effect.Aura != auraModHealingDone || aura.EffectMask&(1<<uint(index)) == 0 {
+				continue
+			}
+			// Unit.cpp:7764-7771: unset misc applies to every school.
+			if uint32(effect.MiscValue) != 0 && uint32(effect.MiscValue)&schoolMask == 0 {
+				continue
+			}
+			amount := aura.Amounts[index]
+			if amount == 0 && aura.AuraType == auraModHealingDone && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
+				amount = int32(aura.Amount)
+				usedStoredAmount = true
+			}
+			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
+				amount = effect.BasePoints
+			}
+			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
+		}
+	}
+	var total int32
+	for _, amt := range gatedCreatureAuraModifierAmounts(srv, auraModHealingDone, cands) {
+		total += amt
+	}
+	return total
+}
+
 // creatureHealingDoneFlat mirrors the flat DoneTotal leg of
 // Unit::SpellHealingBonusDone (Unit.cpp:7487-7631) for a creature caster:
 // the caster's SPELL_AURA_MOD_HEALING_DONE (135) auras, the victim's
@@ -26435,54 +26667,7 @@ func (srv *Server) creatureHealingDoneFlatEx(casterKey creatureAuraKey, casterLe
 	if srv == nil {
 		return 0
 	}
-	advertised := int32(0)
-	if srv.Data != nil && casterKey.GUID != 0 {
-		srv.auraMu.Lock()
-		auras := srv.activeCreatureAuras[casterKey]
-		copies := make([]*activeAura, 0, len(auras))
-		for _, aura := range auras {
-			copies = append(copies, aura)
-		}
-		srv.auraMu.Unlock()
-		sort.Slice(copies, func(i, j int) bool {
-			if copies[i] == nil || copies[j] == nil {
-				return copies[j] == nil
-			}
-			return copies[i].Slot < copies[j].Slot
-		})
-		cands := make([]auraModifierCandidate, 0)
-		for _, aura := range copies {
-			if aura == nil || aura.Stopped || aura.EffectMask == 0 {
-				continue
-			}
-			auraSpell, found, err := srv.Data.Spell(aura.SpellID)
-			if err != nil || !found {
-				continue
-			}
-			usedStoredAmount := false
-			for index, effect := range auraSpell.Effects {
-				if index >= len(aura.Amounts) || effect.Aura != auraModHealingDone || aura.EffectMask&(1<<uint(index)) == 0 {
-					continue
-				}
-				// Unit.cpp:7764-7771: unset misc applies to every school.
-				if uint32(effect.MiscValue) != 0 && uint32(effect.MiscValue)&spell.SchoolMask == 0 {
-					continue
-				}
-				amount := aura.Amounts[index]
-				if amount == 0 && aura.AuraType == auraModHealingDone && !usedStoredAmount && aura.BaseAmounts[index] == 0 {
-					amount = int32(aura.Amount)
-					usedStoredAmount = true
-				}
-				if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
-					amount = effect.BasePoints
-				}
-				cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
-			}
-		}
-		for _, amt := range gatedCreatureAuraModifierAmounts(srv, auraModHealingDone, cands) {
-			advertised += amt
-		}
-	}
+	advertised := srv.creatureHealingDoneAuraFold(casterKey, spell.SchoolMask)
 	if spell.SchoolMask != 0 {
 		if victimSess != nil {
 			for _, amt := range victimSess.auraTypeModifiersByMiscMask(auraModHealing, spell.SchoolMask) {
@@ -35103,12 +35288,17 @@ func (s *session) healingTakenBonus(target *session, casterGUID uint64, spellID 
 				target.hasAuraOfType(spellAuraPeriodicHeal, spellFamilyDruid, 0x50, 0x4000010, 0) {
 				takenMult *= 1.2
 			}
-			// SPELL_AURA_MOD_HEALING_RECEIVED (Unit.cpp:7746-7754): gated
+			// SPELL_AURA_MOD_HEALING_RECEIVED (Unit.cpp:7744-7754): gated
 			// generic multiplier over caster-matching effects whose spell
 			// affects the heal spell (empty class mask passes, per
-			// SpellInfo::IsAffected, SpellInfo.cpp:1313).
-			for _, amount := range target.gatedAuraModifierAmounts(spellAuraModHealingReceived, target.auraModifierCandidatesByAffectMask(spellAuraModHealingReceived, healSpell, casterGUID, true)) {
-				takenMult *= float64(100+amount) / 100
+			// SpellInfo::IsAffected, SpellInfo.cpp:1313). The whole leg is
+			// inside C++'s if (caster): a null caster must not match
+			// records whose CasterGUID is 0 (the creature twin's
+			// casterGUID != 0 gate).
+			if casterGUID != 0 {
+				for _, amount := range target.gatedAuraModifierAmounts(spellAuraModHealingReceived, target.auraModifierCandidatesByAffectMask(spellAuraModHealingReceived, healSpell, casterGUID, true)) {
+					takenMult *= float64(100+amount) / 100
+				}
 			}
 		}
 	}
@@ -40460,32 +40650,18 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		casterControlled = creatureIsPlayerControlled(casterMotion)
 	}
 
-	// spell_pal_sacred_shield::CalculateAmount (spell_paladin.cpp:1991-2015):
-	// the DoEffectCalcAmount leg on EFFECT_0 SPELL_AURA_SCHOOL_ABSORB.
-	// Computed before castMu is taken — the bonus fold locks the caster's
-	// castMu itself (the charge fold above follows the same pattern). A
-	// creature caster has no Go healing-bonus model, so the leg only fires
-	// on a self-cast by the session player; otherwise the DBC base stands.
-	var sacredShieldBonus, sacredShieldDampen, sacredShieldICC int32
-	sacredShieldCalc := false
-	if spellID == 58597 && casterGUID == s.playerGUID && s.server != nil && s.server.Data != nil {
-		if sp, found, _ := s.server.Data.Spell(spellID); found && len(sp.Effects) > 0 && sp.Effects[0].Aura == SpellAuraSchoolAbsorb {
-			sacredShieldBonus, sacredShieldDampen, sacredShieldICC = s.sacredShieldCalcBonus(sp, uint32(casterLevel))
-			sacredShieldCalc = true
-		}
-	}
-	// spell_mage_fire_frost_ward::CalculateAmount (spell_mage.cpp:645-659):
-	// the DoEffectCalcAmount leg on EFFECT_0 SPELL_AURA_SCHOOL_ABSORB.
-	// Computed before castMu is taken — the bonus fold locks the caster's
-	// castMu itself (the charge fold above follows the same pattern). A
-	// creature caster has no Go healing-bonus model, so the leg only fires
-	// on a self-cast by the session player; otherwise the DBC base stands.
-	var wardBonus int32
-	wardCalc := false
-	if isFireFrostWardSpellID(spellID) && casterGUID == s.playerGUID && s.server != nil && s.server.Data != nil {
-		if sp, found, _ := s.server.Data.Spell(spellID); found && len(sp.Effects) > 0 && sp.Effects[0].Aura == SpellAuraSchoolAbsorb {
-			wardBonus = s.fireFrostWardCalcBonus(sp, uint32(casterLevel))
-			wardCalc = true
+	// Scripted shield CalculateAmount legs (shieldCalcComponents): the
+	// DoEffectCalcAmount bonus + AddPct folds on EFFECT_0. Computed before
+	// castMu is taken — the bonus fold locks the caster's castMu itself
+	// (the charge fold above follows the same pattern). Player casters
+	// (self or foreign) fold SpellBaseHealingBonusDone; creature casters
+	// fold their 135 auras (creatureHealingDoneAuraFold).
+	var shieldBonus int32
+	var shieldPcts []int32
+	shieldCalc := false
+	if _, _, scripted := shieldScriptCoeff(spellID); scripted && s.server != nil && s.server.Data != nil && s.player != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found && len(sp.Effects) > 0 && isScriptedShieldEffect(spellID, 0, sp.Effects[0].Aura) {
+			shieldBonus, shieldPcts, shieldCalc = s.shieldCalcComponents(sp, casterGUID, uint32(casterLevel), s.player.Map, s.player.InstanceID)
 		}
 	}
 	s.castMu.Lock()
@@ -40604,15 +40780,8 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 							amounts[index] -= glyphAmt
 						}
 					}
-					if sacredShieldCalc && index == 0 {
-						total := rolled + sacredShieldBonus
-						total += total * sacredShieldDampen / 100
-						total += total * sacredShieldICC / 100
-						amounts[index] = total
-					}
-					if wardCalc && index == 0 {
-						total := rolled + wardBonus
-						amounts[index] = total
+					if shieldCalc && index == 0 {
+						amounts[index] = applyShieldCalc(rolled, shieldBonus, shieldPcts)
 					}
 					baseAmounts[index] = effect.BasePoints
 					if auraEffectCanBeRecalculated(effect.Aura) {
@@ -43302,10 +43471,17 @@ func (s *session) auraEffectParams(spell wotlk.Spell, eff wotlk.SpellEffect, eff
 	// frozen done-pct, so it runs per target in applyAuraToTarget via
 	// bakePeriodicAuraAmount. PERIODIC_DAMAGE_PERCENT (89),
 	// OBS_MOD_HEALTH (20) and PERIODIC_TRIGGER_SPELL (23) never carry it.
-	if s.player != nil && s.player.SpellPower > 0 {
-		if eff.Aura == SpellAuraSchoolAbsorb || eff.Aura == SpellAuraManaShield {
-			shieldBonus := uint32(math.Round(float64(s.player.SpellPower) * 0.8068))
-			amount += shieldBonus
+	// Generic absorption bonus for absorb/mana-shield spells WITHOUT a
+	// scripted CalculateAmount leg: 80.68% of the caster's
+	// SpellBaseHealingBonusDone (135 + m_baseSpellPower + of-stat/of-AP),
+	// truncating like the scripted legs. Scripted shields are excluded —
+	// their leg fires once at apply time (shieldCalcComponents via
+	// applyAuraToTarget / applyAuraFromCaster); folding it here too was
+	// the Sacred Shield / ward double-count.
+	if s.player != nil && (eff.Aura == SpellAuraSchoolAbsorb || eff.Aura == SpellAuraManaShield) &&
+		!isScriptedShieldEffect(spell.ID, effectIndex, eff.Aura) {
+		if base := s.spellBaseHealingBonusDone(normalizeSchoolMask(spell.SchoolMask)); base > 0 {
+			amount = uint32(int32(amount) + int32(0.8068*float64(base)))
 		}
 	}
 	// spell_dk_anti_magic_zone::CalculateAmount (spell_dk.cpp:396-410):
@@ -44981,6 +45157,21 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	}
 	mountEffectMask, mountMiscValue, mountAmounts, mountBaseAmounts, mountedFlight := mountedFlightAuraEffects(spell)
 
+	// Scripted shield CalculateAmount legs (shieldCalcComponents): the
+	// DoEffectCalcAmount bonus + AddPct folds on EFFECT_0, adjusted here
+	// before the player/creature split so both branches and both merge
+	// arms take the bonused amount exactly once. The generic
+	// auraEffectParams leg excludes scripted shields, so the cast path
+	// does not double-count. A stolen aura (skipSingleCastReg) carries
+	// its pre-baked amount and never re-runs the leg. Player casters
+	// (self or foreign) fold SpellBaseHealingBonusDone; creature casters
+	// fold their 135 auras (creatureHealingDoneAuraFold).
+	if !skipSingleCastReg && isScriptedShieldEffect(spell.ID, effIndex, eff.Aura) && s.player != nil {
+		if bonus, pcts, ok := s.shieldCalcComponents(spell, casterGUID, 0, s.player.Map, s.player.InstanceID); ok {
+			amount = uint32(applyShieldCalc(int32(amount), bonus, pcts))
+		}
+	}
+
 	positive := !isHarmfulAura(eff.Aura) && eff.ImplicitTargetA != 6
 	if isAreaEnemySpell(spell) {
 		positive = false
@@ -45095,31 +45286,6 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				amount = uint32(int32(amount) - glyphAmt)
 			}
 		}
-		if spell.ID == 58597 && effIndex == 0 && eff.Aura == SpellAuraSchoolAbsorb {
-			// spell_pal_sacred_shield::CalculateAmount (spell_paladin.cpp:1991-2015):
-			// the DoEffectCalcAmount leg on EFFECT_0 — s is the caster session
-			// here, so the caster's bonuses fold into the applied amount. A
-			// creature or otherwise non-player caster has no Go healing-bonus
-			// model, so the DBC base stands there.
-			if s.player != nil && casterGUID == s.playerGUID {
-				bonus, dampenPct, iccPct := s.sacredShieldCalcBonus(spell, uint32(s.player.Level))
-				total := int32(amount) + bonus
-				total += total * dampenPct / 100
-				total += total * iccPct / 100
-				amount = uint32(total)
-			}
-		}
-		if isFireFrostWardSpellID(spell.ID) && effIndex == 0 && eff.Aura == SpellAuraSchoolAbsorb {
-			// spell_mage_fire_frost_ward::CalculateAmount (spell_mage.cpp:645-659):
-			// the DoEffectCalcAmount leg on EFFECT_0 — s is the caster session
-			// here, so the caster's bonuses fold into the applied amount. A
-			// creature or otherwise non-player caster has no Go healing-bonus
-			// model, so the DBC base stands there.
-			if s.player != nil && casterGUID == s.playerGUID {
-				amount = uint32(int32(amount) + s.fireFrostWardCalcBonus(spell, uint32(s.player.Level)))
-			}
-		}
-
 		targetSess.castMu.Lock()
 		if targetSess.auras == nil {
 			targetSess.auras = make(map[uint32]struct{})

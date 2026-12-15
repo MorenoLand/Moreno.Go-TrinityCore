@@ -4944,7 +4944,16 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		values[playerFieldModDamageDonePct+i] = math.Float32bits(damageDoneMultiplier)
 		values[playerSpellCritPercentage1+i] = math.Float32bits(state.SpellCrit[i])
 	}
-	values[playerFieldModHealingDonePos] = state.SpellPower
+	// Player::UpdateSpellDamageAndHealingBonus (StatSystem.cpp:193): the
+	// character-sheet healing field is SpellBaseHealingBonusDone over
+	// SPELL_SCHOOL_MASK_ALL (0x7F, raw — a NORMAL-misc 135 aura counts),
+	// not the bare equipment spellpower. Offline states keep the
+	// equipment-only fallback.
+	if runtime != nil {
+		values[playerFieldModHealingDonePos] = uint32(runtime.spellBaseHealingBonusDone(0x7F))
+	} else {
+		values[playerFieldModHealingDonePos] = state.SpellPower
+	}
 	for school := 1; school < 7; school++ {
 		positive := state.SpellDamagePositive[school]
 		if positive > 0 {

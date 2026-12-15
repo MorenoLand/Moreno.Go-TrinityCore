@@ -244,10 +244,22 @@ func (s *Server) applyOneDamageShield(ctx context.Context, victim, attacker dama
 			}
 		}
 	}
-	// Unit.cpp:1573-1577: immunity check. Matches the direct-spell path's
-	// creature arm (creatureImmuneToDamageSpell, Unit.cpp:7818-7860).
+	// Unit.cpp:1573-1577: immunity check — IsImmunedToDamage(spellInfo),
+	// the spell variant for both attacker kinds (Unit.cpp:7818-7860).
+	// An unresolvable shield spell falls back to the mask-only fold,
+	// matching the direct-damage player leg (spells.go).
 	if attacker.isPlayer {
-		if attackerSess.isImmuneToDamage(sh.schoolMask) {
+		immune := false
+		if s != nil && s.Data != nil {
+			if spell, found, err := s.Data.Spell(sh.spellID); err == nil && found {
+				immune = attackerSess.isImmuneToDamageSpell(spell, sh.schoolMask)
+			} else {
+				immune = attackerSess.isImmuneToDamage(sh.schoolMask)
+			}
+		} else {
+			immune = attackerSess.isImmuneToDamage(sh.schoolMask)
+		}
+		if immune {
 			s.sendDamageShieldImmune(victim, attacker, sh.spellID)
 			return
 		}

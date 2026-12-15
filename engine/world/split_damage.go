@@ -188,18 +188,17 @@ func (s *Server) dealSplitDamageToCaster(ctx context.Context, victimGUID uint64,
 	}
 	// Unit.cpp:1995-2000, 2041-2046: an immune caster takes nothing — the
 	// victim still absorbed the split above, and the victim sends the miss.
+	// Both caster kinds use the school-mask variant,
+	// IsImmunedToDamage(damageInfo.GetSchoolMask()) — no aura-spell
+	// resolvability gate on the creature leg.
 	if casterIsPlayer {
 		if casterSess.isImmuneToDamage(schoolMask) {
 			s.sendSplitImmuneMiss(victimGUID, victimIsPlayer, a.casterGUID, a.spellID)
 			return
 		}
-	} else if s.Data != nil {
-		if spell, found, err := s.Data.Spell(a.spellID); err == nil && found {
-			if creatureImmuneToDamageSpell(s, casterKey, spell, schoolMask) {
-				s.sendSplitImmuneMiss(victimGUID, victimIsPlayer, a.casterGUID, a.spellID)
-				return
-			}
-		}
+	} else if creatureImmuneToDamage(s, casterKey, schoolMask) {
+		s.sendSplitImmuneMiss(victimGUID, victimIsPlayer, a.casterGUID, a.spellID)
+		return
 	}
 	// Unit::DealDamageMods (Unit.cpp:686-694, called :2008/:2054) is the
 	// only pre-log fold: an in-flight (player) or evading-attacks
