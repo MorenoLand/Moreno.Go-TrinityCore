@@ -78,7 +78,7 @@ func (s *session) sendPlayerUpdate() {
 		unitFieldChannelSpell:             channelSpell,
 		unitFieldGuildID:                  s.player.GuildID,
 		unitFieldGuildRank:                uint32(s.player.GuildRank),
-		unitFieldBytes2:                   uint32(s.player.SheathState) | uint32(s.player.PVPFlags)<<8,
+		unitFieldBytes2:                   uint32(s.player.SheathState) | uint32(s.player.PVPFlags)<<8 | uint32(s.player.ShapeshiftForm)<<24,
 		unitFieldPlayerBytes2:             uint32(s.player.FacialStyle) | uint32(s.player.BankBagSlots)<<16 | uint32(s.player.RestState)<<24,
 		playerFieldRestStateExperience:    uint32(s.player.RestBonus),
 		playerFieldBytes2:                 uint32(s.player.AuraVision) << 24,

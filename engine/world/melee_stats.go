@@ -105,10 +105,10 @@ var critToDodgeByClass = [...]float64{
 // clamped to GT_MAX_LEVEL; base_agility = GetCreateStat(STAT_AGILITY) *
 // GetPctModifierValue(UNIT_MOD_STAT_START + STAT_AGILITY, BASE_PCT).
 // Go stores the create stats in BaseStats (same player_levelstats source as
-// C++ GetCreateStat); Go has no aura pct-modifier group
-// (C++ m_auraPctModifiersGroup, Unit.cpp:9290), and the C++ BASE_PCT
-// multiplier initializes to 1.0, changing only under specific stat auras
-// (SpellAuraEffects.cpp:3436), so base_agility = BaseStats[1].
+// C++ GetCreateStat); the BASE_PCT multiplier is the aura-80 ungated
+// apply-leg product from auraStatMods (HandleModPercentStat,
+// SpellAuraEffects.cpp:3415-3450) — it was previously dropped, so an
+// 80-agility aura wrongly counted its whole gain as diminishing.
 func (s *session) getDodgeFromAgility(state *playerState) (diminishing, nondiminishing float64) {
 	if s == nil || s.server == nil || s.server.Data == nil || state == nil {
 		return 0, 0
@@ -125,7 +125,8 @@ func (s *session) getDodgeFromAgility(state *playerState) (diminishing, nondimin
 	if err != nil || !found {
 		return 0, 0
 	}
-	baseAgility := float64(state.BaseStats[1])
+	_, statBaseMult, _, _, _, _ := s.auraStatMods(0)
+	baseAgility := float64(state.BaseStats[1]) * float64(statBaseMult[statAgilityIndex])
 	bonusAgility := float64(state.Stats[1]) - baseAgility
 	idx := classID - 1
 	diminishing = 100.0 * bonusAgility * float64(ratio) * critToDodgeByClass[idx]

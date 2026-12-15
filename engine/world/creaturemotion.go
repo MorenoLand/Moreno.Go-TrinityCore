@@ -160,6 +160,8 @@ type creatureMotion struct {
 	SheathStateKnown      bool
 	PVPFlags              uint8 // UNIT_FIELD_BYTES_2 byte 1 script override: Lua UnitMethods::SetSanctuary (SetByteFlag twin, UnitMethods.h:1898); folded over the template byte only while PVPFlagsKnown, so untouched creatures keep the DB value; only the sanctuary bit (0x08) is script-writable, the PvP/FFA bits are never set by scripts (the engine PvP/FFA fan-outs set them)
 	PVPFlagsKnown         bool
+	ShapeshiftForm        uint8  // UNIT_FIELD_BYTES_2 byte 3 live value: Unit::SetShapeshiftForm (Unit.cpp:9159-9162), written by the MOD_SHAPESHIFT aura apply/remove legs (applyCreatureShapeshiftAura / syncCreatureShapeshiftForm, shapeshift.go); addon bytes2 byte 3 is forced 0 at load (Creature.cpp:2668), so only a live aura sets it
+	ShapeshiftFormKnown   bool   // latched once a shapeshift aura set/cleared the form, so the spawn overlay forces bytes2 into the update mask even after shifting back to FORM_NONE
 	DisplayID             uint32 // UNIT_FIELD_DISPLAYID live value: Lua CreatureMethods::SetDisplayId (Unit::SetDisplayId twin, Unit.cpp:10601), init from template model at spawn
 	DisplayIDKnown        bool   // set by the event-surface SetDisplayId bridge; gates the motion->spawn overlay so untouched creatures keep the DB/game-event value
 	NativeDisplayID       uint32 // UNIT_FIELD_NATIVEDISPLAYID live value: Lua UnitMethods::GetNativeDisplayId/SetNativeDisplayId (Unit.h:1474/1476), init from template model at spawn; DeMorph restores DisplayID to this value
@@ -6300,7 +6302,7 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	reactState, commandState := motion.ReactState, motion.PetCommand
 	mapID, rawGUID := motion.Map, motion.GUID
 	flags, faction := motion.UnitFlags, motion.Faction
-	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8
+	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
 	s.motionMu.Unlock()
 	// Spell::cancel packets for the CastStop arms go out after the
 	// lock drops, ahead of the CombatStop leg below (C++ order:
@@ -6502,7 +6504,7 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	}
 	motion.PVPFlagsKnown = true
 	flags = motion.UnitFlags
-	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8
+	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
 	s.motionMu.Unlock()
 	for _, arm := range interrupted {
 		s.sendCreatureInterruptPackets(motion, arm)

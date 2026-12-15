@@ -761,7 +761,7 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 		case unitFieldNPCEmoteState:
 			return motion.EmoteState, true
 		case unitFieldBytes2:
-			return uint32(motion.SheathState), true
+			return uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24, true
 		}
 		if index >= unitFieldPower1 && index < unitFieldPower1+7 {
 			return motion.Powers[index-unitFieldPower1], true
@@ -853,6 +853,10 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 		case unitFieldBytes2:
 			motion.SheathState = uint8(value)
 			motion.SheathStateKnown = true
+			motion.PVPFlags = uint8(value >> 8)
+			motion.PVPFlagsKnown = true
+			motion.ShapeshiftForm = uint8(value >> 24)
+			motion.ShapeshiftFormKnown = true
 		default:
 			if index >= unitFieldPower1 && index < unitFieldPower1+7 {
 				motion.Powers[index-unitFieldPower1] = value

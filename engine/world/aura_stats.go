@@ -7,6 +7,7 @@ type statCandidate struct {
 	spellID     uint32
 	effectIndex int
 	amount      int32
+	misc        int32 // Effect MiscValue; the aura-29 gate rivals only same-misc peers
 	firstRank   uint32
 	auraType    uint32 // Aura type of the candidate effect (0 when unused)
 }
@@ -19,28 +20,38 @@ type statCandidate struct {
 // C++ log-and-return), aura 80 (MOD_PERCENT_STAT) multiplies the
 // BASE_PCT per stat (misc 0..4; -1 = all five), and aura 137
 // (MOD_TOTAL_STAT_PERCENTAGE) multiplies the TOTAL_PCT per stat
-// (misc 0..4; -1 = all five). C++ gates 80/137 to players; Go has no
-// creature stat model, so the whole fold is player-scoped and the
-// 29-on-creature leg stays a documented gap.
+// (misc 0..4; -1 = all five). The composition differs per handler:
+// 29's flat leg is rival-gated per misc value (below), 80's apply leg
+// is Unit::ApplyStatPctModifier (Unit.cpp:9237) with NO same-effect
+// gate — grouped 80s all multiply into BASE_PCT while co-active (the
+// remove leg's gated rebuild, SpellAuraEffects.cpp:3440-3446, is
+// stateful and stays a documented recompute delta) — and 137 sets
+// TOTAL_PCT from the gated GetTotalAuraMultiplier on both legs
+// (:3550-3562). The display factor (Unit::UpdateStatBuffMod,
+// Unit.cpp:5128-5142) instead multiplies the GATED 80 and 137
+// multipliers, so it returns separately as displayMult. C++ gates
+// 80/137 to players; Go has no creature stat model, so the whole fold
+// is player-scoped and the 29-on-creature leg stays a documented gap.
 //
-// The exclusive-same-effect gate (Unit::GetHighestExclusiveSameEffectSpellGroupValue,
-// Unit.cpp:13967; SpellMgr::AddSameEffectStackRuleSpellGroups,
-// SpellMgr.cpp:404; and the remove-leg reinstatement in
-// HandleAuraModStat:3404-3413) reduces to winner-takes-all per stat:
-// among contending effects in a common group carrying
+// The aura-29 exclusive gate (Unit::GetHighestExclusiveSameEffectSpellGroupValue,
+// Unit.cpp:13967, checkMiscValue=true; and the remove-leg reinstatement in
+// HandleAuraModStat:3396-3413) reduces to winner-takes-all per stat AND
+// misc value: among same-misc effects in a common group carrying
 // SPELL_GROUP_STACK_RULE_EXCLUSIVE_SAME_EFFECT, only the highest-|amount|
-// one applies. Ties resolve to the earliest-applied record (Slot order),
-// matching C++'s first-wins on the apply leg; C++'s mutual-dormancy
-// quirk for exact same-spell ties is not replicated. A spell is assumed
-// to sit in at most one EXCLUSIVE_SAME_EFFECT group per aura type, as
-// C++ itself asserts (SpellMgr.cpp:404).
-func (s *session) auraStatMods(excludeSpellID uint32, extra ...*activeAura) (flat [5]int32, baseMult, totalMult [5]float32, posFlat, negFlat [5]int32) {
+// one applies (statWinners). Ties resolve to the earliest-applied record
+// (Slot order), matching C++'s first-wins on the apply leg; C++'s
+// mutual-dormancy quirk for exact same-spell ties is not replicated. The
+// gated folds (display 29, 137, display 80) instead run the
+// SpellMgr::AddSameEffectStackRuleSpellGroups gate (SpellMgr.cpp:404)
+// via gatedAuraModifierAmounts, guessed-aura check included.
+func (s *session) auraStatMods(excludeSpellID uint32, extra ...*activeAura) (flat [5]int32, baseMult, totalMult, displayMult [5]float32, posFlat, negFlat [5]int32) {
 	for i := range baseMult {
 		baseMult[i] = 1
 		totalMult[i] = 1
+		displayMult[i] = 1
 	}
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
-		return flat, baseMult, totalMult, posFlat, negFlat
+		return flat, baseMult, totalMult, displayMult, posFlat, negFlat
 	}
 	var c29, c80, c137 [5][]statCandidate
 	// Display (UpdateStatBuffMod, Unit.cpp:5119-5130) gates the 29 fold
@@ -78,7 +89,7 @@ func (s *session) auraStatMods(excludeSpellID uint32, extra ...*activeAura) (fla
 			if amount == 0 && aura.BaseAmounts[index] == 0 && effect.BasePoints != -1 {
 				amount = effect.BasePoints
 			}
-			c := statCandidate{order: i, spellID: aura.SpellID, effectIndex: index, amount: amount, firstRank: s.server.spellFirstRank(aura.SpellID)}
+			c := statCandidate{order: i, spellID: aura.SpellID, effectIndex: index, amount: amount, misc: effect.MiscValue, firstRank: s.server.spellFirstRank(aura.SpellID)}
 			switch effect.Aura {
 			case spellAuraModStat:
 				// Display leg first: misc < 0 covers every stat with no
@@ -133,39 +144,61 @@ func (s *session) auraStatMods(excludeSpellID uint32, extra ...*activeAura) (fla
 		}
 		// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151) splits the aura-29
 		// flat leg by sign before the pct factor applies, gating each
-		// sign separately, so the POSSTAT/NEGSTAT display fields carry
-		// the split, not the net.
-		for _, w := range statWinners(c29Pos[st], cache) {
-			posFlat[st] += w.amount
+		// sign separately through GetTotalAuraModifier (the guessed-aura
+		// same-effect gate, unlike the handler's misc-rival gate), so
+		// the POSSTAT/NEGSTAT display fields carry the split, not the net.
+		for _, amount := range s.gatedAuraModifierAmounts(spellAuraModStat, statCandidatesAsAura(c29Pos[st])) {
+			posFlat[st] += amount
 		}
-		for _, w := range statWinners(c29Neg[st], cache) {
-			negFlat[st] += w.amount
+		for _, amount := range s.gatedAuraModifierAmounts(spellAuraModStat, statCandidatesAsAura(c29Neg[st])) {
+			negFlat[st] += amount
 		}
+		// Aura 80 BASE_PCT: ungated apply-leg product (above); the
+		// display factor takes the gated multiplier instead.
 		m := float32(1)
-		for _, w := range statWinners(c80[st], cache) {
-			m *= (100 + float32(w.amount)) / 100
+		for _, c := range c80[st] {
+			m *= (100 + float32(c.amount)) / 100
 		}
 		baseMult[st] = m
-		m = 1
-		for _, w := range statWinners(c137[st], cache) {
-			m *= (100 + float32(w.amount)) / 100
-		}
-		totalMult[st] = m
+		displayMult[st] = ResolveAuraPercentMultiplier(s.gatedAuraModifierAmounts(spellAuraModPercentStat, statCandidatesAsAura(c80[st])))
+		// Aura 137 TOTAL_PCT: gated multiplier on both legs, and the
+		// display factor multiplies that same gated value.
+		totalMult[st] = ResolveAuraPercentMultiplier(s.gatedAuraModifierAmounts(spellAuraModTotalStatPct, statCandidatesAsAura(c137[st])))
+		displayMult[st] *= totalMult[st]
 	}
-	return flat, baseMult, totalMult, posFlat, negFlat
+	return flat, baseMult, totalMult, displayMult, posFlat, negFlat
+}
+
+// statCandidatesAsAura drops the stat-fold fields down to the
+// spellID/amount pairs the gated GetTotalAuraModifier/Multiplier folds
+// (gatedAuraModifierAmounts) consume, preserving apply order.
+func statCandidatesAsAura(cands []statCandidate) []auraModifierCandidate {
+	out := make([]auraModifierCandidate, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, auraModifierCandidate{spellID: c.spellID, amount: c.amount})
+	}
+	return out
 }
 
 // statWinners applies the exclusive-same-effect gate to one stat's
-// candidate list: a candidate is suppressed when a peer sharing a
-// common EXCLUSIVE_SAME_EFFECT group has a strictly larger |amount|,
-// or an equal |amount| with an earlier application order. Ungrouped
-// candidates always apply.
+// candidate list: a candidate is suppressed when a peer with the same
+// misc value sharing a common EXCLUSIVE_SAME_EFFECT group has a
+// strictly larger |amount|, or an equal |amount| with an earlier
+// application order. Ungrouped candidates always apply. The
+// misc-equality leg is HandleAuraModStat's checkMiscValue=true rival
+// scan (Unit.cpp:13978): a misc=-1 all-stats aura and a misc=0
+// strength aura in one group never rival each other. Callers whose
+// candidates carry no misc (the haste folds) all read misc 0 and keep
+// the plain gate.
 func statWinners(cands []statCandidate, cache *petAuraStackCache) []statCandidate {
 	var out []statCandidate
 	for _, c := range cands {
 		suppressed := false
 		for _, p := range cands {
 			if p.spellID == c.spellID && p.effectIndex == c.effectIndex && p.order == c.order {
+				continue
+			}
+			if p.misc != c.misc {
 				continue
 			}
 			if !sharesExclusiveSameEffectGroup(c.firstRank, p.firstRank, cache) {

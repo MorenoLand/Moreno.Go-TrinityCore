@@ -6348,6 +6348,13 @@ func (s *session) weaponSkillValue(ctx context.Context, attType protocol.WeaponA
 	}
 	maxSkill := int32(level) * 5
 	if s.player.isInFeralForm() {
+		// C++ order (Unit.cpp:2912-2919): GetWeaponForAttack(useable)
+		// is null in feral form, so the attType != BASE_ATTACK &&
+		// !item arm returns 0 before the feral max-skill arm —
+		// only base attack reads the maximized feral skill.
+		if attType != protocol.BaseAttack {
+			return 0
+		}
 		return maxSkill
 	}
 	slot := uint8(equipSlotMainhand)

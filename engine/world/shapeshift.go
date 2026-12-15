@@ -29,6 +29,134 @@ func (s *playerState) isInFeralForm() bool {
 	return s.ShapeshiftForm == formCat || s.ShapeshiftForm == formBear || s.ShapeshiftForm == formDirebear
 }
 
+// auraEffectMiscValue resolves the MiscValue of an aura record's live
+// effect of the given type. The record's AuraType/MiscValue pair is
+// only the first applied effect's, so a MOD_SHAPESHIFT/TRANSFORM
+// effect on EFFECT_1/2 is invisible to stored-type tests (the
+// auraHasEffectType precedent, spells.go); the DBC effect list gated
+// by EffectMask carries the real form/entry. Falls back to the stored
+// pair when the spell row cannot resolve.
+func auraEffectMiscValue(data *wotlk.Store, aura *activeAura, auraType uint32) (int32, bool) {
+	if aura == nil {
+		return 0, false
+	}
+	if data != nil {
+		if spell, found, err := data.Spell(aura.SpellID); err == nil && found {
+			for index, effect := range spell.Effects {
+				if aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == auraType {
+					return effect.MiscValue, true
+				}
+			}
+			return 0, false
+		}
+	}
+	if aura.AuraType == auraType {
+		return aura.MiscValue, true
+	}
+	return 0, false
+}
+
+// isInFeralForm is Unit::IsInFeralForm (Unit.cpp:9164-9168) for a
+// creature motion: the same cat/bear/direbear test over the form byte
+// the MOD_SHAPESHIFT aura legs maintain.
+func (m *creatureMotion) isInFeralForm() bool {
+	if m == nil {
+		return false
+	}
+	return m.ShapeshiftForm == formCat || m.ShapeshiftForm == formBear || m.ShapeshiftForm == formDirebear
+}
+
+// setCreatureShapeshiftForm is Unit::SetShapeshiftForm (Unit.cpp:9159-9162)
+// for a creature motion: the UNIT_FIELD_BYTES_2 byte 3 write plus the
+// values-update broadcast C++'s field write produces. The known latch
+// keeps the byte in spawn create blocks after a shift back to
+// FORM_NONE (applyCreatureMotionToSpawn overlay, creatures.go).
+func (s *Server) setCreatureShapeshiftForm(m *creatureMotion, form uint8) {
+	if s == nil || m == nil {
+		return
+	}
+	s.motionMu.Lock()
+	m.ShapeshiftForm = form
+	m.ShapeshiftFormKnown = true
+	bytes2 := uint32(m.SheathState) | uint32(m.PVPFlags)<<8 | uint32(form)<<24
+	mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
+	s.motionMu.Unlock()
+	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldBytes2: bytes2})
+}
+
+// applyCreatureShapeshiftAura is the creature-target slice of
+// AuraEffect::HandleAuraModShapeshift's apply leg
+// (SpellAuraEffects.cpp:1696-1790): other shapeshift auras come off
+// first (RemoveAurasByType(SPELL_AURA_MOD_SHAPESHIFT, Empty, GetBase()),
+// :1712), then SetShapeshiftForm(form) (:1781), then the form model
+// (GetModelForForm, :1786-1790) unless a live transform spell holds
+// the display against a positive shapeshift spell. The player-only
+// arms (Furor power, preset spells, InitDataForForm, boosts) stay on
+// the session path; UpdateDisplayPower for creatures rides the
+// existing power-type folds. A refresh of the same record re-runs
+// this idempotently, like the mounted twin's fresh-record gate is
+// unnecessary here: the strip excepts this spell and the form/model
+// writes repeat the same values.
+func (s *Server) applyCreatureShapeshiftAura(ctx context.Context, key creatureAuraKey, m *creatureMotion, spell wotlk.Spell, miscValue int32) {
+	if s == nil || m == nil || miscValue < 0 || miscValue > 255 {
+		return
+	}
+	form := uint8(miscValue)
+	s.removeCreatureAurasByTypeExcept(key, spellAuraModShapeshift, spell.ID)
+	s.setCreatureShapeshiftForm(m, form)
+	modelID := creatureShapeshiftFormDisplayID(s.Data, form, spell.ID)
+	if modelID == 0 {
+		return
+	}
+	// :1788-1789: a live transform spell keeps its display against a
+	// positive shapeshift spell; a negative shapeshift overrides it.
+	if spellIsPositive(spell) && s.creatureHasAuraType(key, spellAuraTransform) {
+		return
+	}
+	setCreatureDisplayID(ctx, s, m, modelID)
+}
+
+// syncCreatureShapeshiftForm is the remove-leg form reset of
+// AuraEffect::HandleAuraModShapeshift (SpellAuraEffects.cpp:1796-1808):
+// once no MOD_SHAPESHIFT aura remains, SetShapeshiftForm(FORM_NONE).
+// While another shapeshift aura remains (the apply leg's strip order),
+// the byte keeps the surviving form — re-derived from the oldest
+// remaining shapeshift aura, the RestoreDisplayId front() order
+// (Unit.cpp:10641). Called from both creature-aura remove funnels
+// post-erase, ahead of restoreCreatureDisplayID.
+func (s *Server) syncCreatureShapeshiftForm(key creatureAuraKey) {
+	if s == nil || key.GUID == 0 {
+		return
+	}
+	m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if m == nil {
+		return
+	}
+	form := uint8(0)
+	var oldestSeq uint64
+	found := false
+	s.auraMu.Lock()
+	for _, aura := range s.activeCreatureAuras[key] {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraModShapeshift)
+		if !ok || miscValue < 0 || miscValue > 255 {
+			continue
+		}
+		if !found || aura.ApplySeq < oldestSeq {
+			form, oldestSeq, found = uint8(miscValue), aura.ApplySeq, true
+		}
+	}
+	s.auraMu.Unlock()
+	s.motionMu.Lock()
+	current := m.ShapeshiftForm
+	s.motionMu.Unlock()
+	if current != form {
+		s.setCreatureShapeshiftForm(m, form)
+	}
+}
+
 // isUseEquippedWeapon is Player::IsUseEquipedWeapon (Player.cpp:13657-13661):
 // the weapon is usable unless the player is in a feral form; for the
 // mainhand the UNIT_FLAG_DISARMED flag also blocks it (disarm applies only
@@ -478,7 +606,7 @@ func (s *session) isPolymorphed() bool {
 		return false
 	}
 	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraTransform {
+		if !s.activeAuraHasEffect(aura, spellAuraTransform) {
 			continue
 		}
 		spell, found, err := s.server.Data.Spell(aura.SpellID)
@@ -497,7 +625,7 @@ func (s *session) removePolymorphAura() {
 		return
 	}
 	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraTransform {
+		if !s.activeAuraHasEffect(aura, spellAuraTransform) {
 			continue
 		}
 		spell, found, err := s.server.Data.Spell(aura.SpellID)
@@ -884,7 +1012,7 @@ func (s *session) newShapeshiftStanceMask(removedSpellID uint32) uint64 {
 		return 0
 	}
 	for _, aura := range s.loadedAuras() {
-		if aura == nil || aura.Stopped || aura.AuraType != spellAuraModShapeshift || aura.SpellID == removedSpellID {
+		if aura == nil || aura.Stopped || !s.activeAuraHasEffect(aura, spellAuraModShapeshift) || aura.SpellID == removedSpellID {
 			continue
 		}
 		spell, found, err := s.server.Data.Spell(aura.SpellID)

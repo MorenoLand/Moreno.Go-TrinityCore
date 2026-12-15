@@ -7665,18 +7665,46 @@ func (s *session) isInDisallowedMountForm() bool {
 		return false
 	}
 	if s.server.Data != nil {
+		// GetTransformSpell() is the single ACTIVE transform spell
+		// (Unit.h:1477), set by HandleAuraTransform's apply leg
+		// (SpellAuraEffects.cpp:1918-1924): a positive transform
+		// never overwrites a negative one, every other apply wins.
+		// Over the live set that is the last-applied negative
+		// transform, else the last-applied positive one; player
+		// auras carry no ApplySeq, so loadedAuras slot order is the
+		// application-order approximation. Only that spell's
+		// CASTABLE_WHILE_MOUNTED exempts — a masked-out or
+		// superseded transform aura does not. The transform effect
+		// itself resolves through activeAuraHasEffect: AuraType is
+		// only the stored (first) effect, so a transform on
+		// EFFECT_1/2 was missed by the stored-type test.
+		var activeTransform *wotlk.Spell
+		activeNegative := false
 		for _, aura := range s.loadedAuras() {
-			if aura == nil || aura.Stopped || aura.AuraType != spellAuraTransform {
+			if !s.activeAuraHasEffect(aura, spellAuraTransform) {
 				continue
 			}
-			if sp, found, err := s.server.Data.Spell(aura.SpellID); err == nil && found && sp.Attributes&spellAttr0CastableWhileMounted != 0 {
-				return false
+			sp, found, err := s.server.Data.Spell(aura.SpellID)
+			if err != nil || !found {
+				continue
 			}
+			if spellIsPositive(sp) && activeNegative {
+				continue
+			}
+			candidate := sp
+			activeTransform = &candidate
+			activeNegative = !spellIsPositive(sp)
+		}
+		if activeTransform != nil && activeTransform.Attributes&spellAttr0CastableWhileMounted != 0 {
+			return false
 		}
 	}
-	if form := s.player.ShapeshiftForm; form != 0 {
+	if form := s.player.ShapeshiftForm; form != 0 && s.server.Data != nil {
+		// A missing SpellShapeshiftForm row rejects (Unit.cpp:9178-9184);
+		// a DBC file that cannot load at all stays permissive
+		// (terrain.go convention, as the display leg below).
 		shape, found, err := s.server.Data.ShapeshiftForm(uint32(form))
-		if err != nil || !found || shape.Flags&0x1 == 0 {
+		if err == nil && (!found || shape.Flags&0x1 == 0) {
 			return true
 		}
 	}
@@ -41918,10 +41946,16 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 				forcedReactionFaction = uint32(aura.MiscValue)
 				forcedReactionRank = aura.Amount
 			}
-			wasTransform = aura.AuraType == 56
-			wasShapeshift = aura.AuraType == 36
-			if wasShapeshift && aura.MiscValue >= 0 && aura.MiscValue <= 255 {
-				removedShapeshiftForm = uint8(aura.MiscValue)
+			wasTransform = s.activeAuraHasEffect(aura, spellAuraTransform)
+			var shapeData *wotlk.Store
+			if s.server != nil {
+				shapeData = s.server.Data
+			}
+			if miscValue, ok := auraEffectMiscValue(shapeData, aura, spellAuraModShapeshift); ok {
+				wasShapeshift = true
+				if miscValue >= 0 && miscValue <= 255 {
+					removedShapeshiftForm = uint8(miscValue)
+				}
 			}
 			wasStealth = aura.AuraType == spellAuraStealth
 			wasInvisibility = aura.AuraType == spellAuraInvisibility
@@ -47439,6 +47473,15 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			s.server.broadcastCreatureValuesUpdateInInstance(targetKey.Map, targetKey.InstanceID, targetGUID, map[int]uint32{unitFieldFlags: m.UnitFlags})
 		}
 		s.server.suppressThreatForSchoolImmuneVictim(targetKey.Map, targetKey.InstanceID, targetGUID, creatureImmuneToDamage(s.server, targetKey, spellSchoolMaskNormal))
+	}
+	// AuraEffect::HandleAuraModShapeshift apply leg
+	// (SpellAuraEffects.cpp:1696-1790), creature-target twin of the
+	// serverApplyAuraToCreatureTarget leg: form byte + model once the
+	// record is in place.
+	if eff.Aura == spellAuraModShapeshift && s.server != nil {
+		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
+			s.server.applyCreatureShapeshiftAura(ctx, targetKey, m, spell, eff.MiscValue)
+		}
 	}
 	// AuraEffect::HandleAuraModDmgImmunity (SpellAuraEffects.cpp:3211-3212):
 	// a fresh 40 effect re-evaluates threat suppression on the target's
@@ -53385,8 +53428,8 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				// the transform/shapeshift remove arms
 				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
 				// from the REMAINING auras once this one is erased below.
-				wasTransform = aura.AuraType == spellAuraTransform
-				wasShapeshift = aura.AuraType == spellAuraModShapeshift
+				wasTransform = s.server.auraHasEffectType(aura, spellAuraTransform)
+				wasShapeshift = s.server.auraHasEffectType(aura, spellAuraModShapeshift)
 				// AuraEffect::HandlePhase remove leg
 				// (SpellAuraEffects.cpp:1581-1632): the aura is already
 				// erased below (Unit::_UnapplyAura erases before the
@@ -53456,6 +53499,9 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
 	// is already erased above, so the twin re-derives the display from
 	// the REMAINING auras.
+	if wasShapeshift {
+		s.server.syncCreatureShapeshiftForm(key)
+	}
 	if wasTransform || wasShapeshift {
 		s.server.restoreCreatureDisplayID(context.Background(), key)
 	}
@@ -53777,12 +53823,14 @@ func (s *Server) restoreCreatureDisplayID(ctx context.Context, key creatureAuraK
 		if aura == nil {
 			continue
 		}
-		switch aura.AuraType {
-		case spellAuraTransform:
-			transforms = append(transforms, displayAura{spellID: aura.SpellID, miscValue: aura.MiscValue, positive: aura.Positive, applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID})
-		case spellAuraModShapeshift:
+		// auraEffectMiscValue: transform/shapeshift may sit on
+		// EFFECT_1/2, invisible to the stored AuraType/MiscValue.
+		if miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraTransform); ok {
+			transforms = append(transforms, displayAura{spellID: aura.SpellID, miscValue: miscValue, positive: aura.Positive, applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID})
+		}
+		if miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraModShapeshift); ok {
 			if shapeshift == nil || aura.ApplySeq < shapeshift.applySeq {
-				picked := displayAura{spellID: aura.SpellID, miscValue: aura.MiscValue, positive: aura.Positive, applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID}
+				picked := displayAura{spellID: aura.SpellID, miscValue: miscValue, positive: aura.Positive, applySeq: aura.ApplySeq, casterGUID: aura.CasterGUID}
 				shapeshift = &picked
 			}
 		}
@@ -53990,8 +54038,8 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				// the transform/shapeshift remove arms
 				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
 				// from the REMAINING auras once this one is erased below.
-				wasTransform = aura.AuraType == spellAuraTransform
-				wasShapeshift = aura.AuraType == spellAuraModShapeshift
+				wasTransform = s.auraHasEffectType(aura, spellAuraTransform)
+				wasShapeshift = s.auraHasEffectType(aura, spellAuraModShapeshift)
 				// AuraEffect::HandleFeignDeath creature remove leg
 				// (SpellAuraEffects.cpp:66): captured before the aura is deleted.
 				wasFeignDeath = aura.AuraType == spellAuraFeignDeath
@@ -54055,6 +54103,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	// shapeshift remove arms (SpellAuraEffects.cpp:2114/:1808): the aura
 	// is already erased above, so the twin re-derives the display from
 	// the REMAINING auras.
+	if wasShapeshift {
+		s.syncCreatureShapeshiftForm(key)
+	}
 	if wasTransform || wasShapeshift {
 		s.restoreCreatureDisplayID(context.Background(), key)
 	}
@@ -59442,6 +59493,14 @@ func (s *session) equippedWeaponSubclass(ctx context.Context, attType protocol.W
 // dagger 1.7, default the weapon delay), floored at 0.25. No usable weapon
 // falls back to BASE_ATTACK_TIME (2.0s), like C++.
 func (s *session) normalizedAPMultiplier(ctx context.Context, attType protocol.WeaponAttackType) float64 {
+	// Feral forms never see the weapon: GetWeaponForAttack(useable)
+	// returns nullptr for IsInFeralForm (Player.cpp:10105), so
+	// GetAPMultiplier(normalized=true) takes the !weapon
+	// BASE_ATTACK_TIME arm (Unit.cpp:11036-11049) — the
+	// attackPowerMultiplier twin already gates this way.
+	if s != nil && s.player != nil && s.player.isInFeralForm() {
+		return 2.0
+	}
 	subclass, ok := s.equippedWeaponSubclass(ctx, attType)
 	if !ok {
 		return 2.0

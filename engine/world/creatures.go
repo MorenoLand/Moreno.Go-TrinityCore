@@ -92,6 +92,7 @@ type creatureSpawn struct {
 	mountKnown             bool  // set by applyCreatureMotionToSpawn when Lua overrode Mount via the motion record (forces the field into the update mask even when dismounting to 0)
 	sheathStateKnown       bool  // set by applyCreatureMotionToSpawn when Lua overrode Bytes2 byte 0 via the motion record (forces the field into the update mask even when unarming to 0)
 	pvpFlagsKnown          bool  // set by applyCreatureMotionToSpawn when Lua overrode Bytes2 byte 1 via the motion record (forces the field into the update mask even when clearing sanctuary to 0)
+	shapeshiftFormKnown    bool  // set by applyCreatureMotionToSpawn when a MOD_SHAPESHIFT aura set/cleared Bytes2 byte 3 on the motion record (forces the field into the update mask even when shifting back to FORM_NONE)
 	ScriptTargetGUID       uint64
 	targetKnown            bool // set by applyCreatureMotionToSpawn when Lua overrode the visual target via the motion record (forces the field into the update mask even when clearing to 0)
 	Item1                  uint32
@@ -654,6 +655,13 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			spawn.Bytes2 = (spawn.Bytes2 & 0xFFFF00FF) | uint32(motion.PVPFlags)<<8
 			spawn.pvpFlagsKnown = true
 		}
+		if motion.ShapeshiftFormKnown {
+			// Unit::SetShapeshiftForm byte (Unit.cpp:9159): the live
+			// MOD_SHAPESHIFT form rides byte 3 over the addon strip
+			// above, which forced it 0 (Creature.cpp:2668).
+			spawn.Bytes2 = (spawn.Bytes2 & 0x00FFFFFF) | uint32(motion.ShapeshiftForm)<<24
+			spawn.shapeshiftFormKnown = true
+		}
 		if motion.ScriptTargetKnown {
 			// A Lua arm overrode the visual target (SetTarget): the spawn
 			// must carry the live value, not the default empty field, or
@@ -878,7 +886,7 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	if spawn.Emote != 0 || spawn.emoteStateKnown {
 		values[unitNPCEmoteState] = spawn.Emote
 	}
-	if spawn.Bytes2 != 0 || spawn.sheathStateKnown || spawn.pvpFlagsKnown {
+	if spawn.Bytes2 != 0 || spawn.sheathStateKnown || spawn.pvpFlagsKnown || spawn.shapeshiftFormKnown {
 		values[unitFieldBytes2] = spawn.Bytes2
 	}
 	if spawn.ScriptTargetGUID != 0 || spawn.targetKnown {

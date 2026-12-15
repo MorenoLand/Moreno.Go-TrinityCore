@@ -399,12 +399,32 @@ func (s *session) castSpeedMultiplier() float32 {
 	return ResolveCastSpeedMultiplier(amounts)
 }
 
+// attackPowerAuraMultiplier is the UNIT_MOD_ATTACK_POWER TOTAL_PCT
+// group value: AuraEffect::HandleAuraModAttackPowerPercent
+// (SpellAuraEffects.cpp:4088-4103) multiplies it on the apply leg via
+// Unit::ApplyStatPctModifier (Unit.cpp:9237) with NO same-effect
+// gate, so grouped 166s all multiply while co-active (the remove
+// leg's gated rebuild is stateful and stays a documented recompute
+// delta). The ranged twin (167, :4105-4123) is identical.
 func (s *session) attackPowerAuraMultiplier() float32 {
-	return ResolveAuraPercentMultiplier(s.gatedAuraModifierAmounts(spellAuraAttackPowerPercent, s.auraModifierCandidatesFiltered(spellAuraAttackPowerPercent, nil)))
+	return ResolveAuraPercentMultiplier(s.auraTypeModifiers(spellAuraAttackPowerPercent))
 }
 
 func (s *session) rangedAttackPowerAuraMultiplier() float32 {
-	return ResolveAuraPercentMultiplier(s.gatedAuraModifierAmounts(spellAuraRangedAttackPowerPercent, s.auraModifierCandidatesFiltered(spellAuraRangedAttackPowerPercent, nil)))
+	return ResolveAuraPercentMultiplier(s.auraTypeModifiers(spellAuraRangedAttackPowerPercent))
+}
+
+// rawAuraModifierSum is the ungated flat sum for the
+// HandleStatFlatModifier TOTAL_VALUE handlers (aura 99/124 attack
+// power, SpellAuraEffects.cpp:4065-4087): every live effect adds,
+// grouped or not — unlike the GetTotalAuraModifier readers
+// (playerAuraModifier), which gate.
+func (s *session) rawAuraModifierSum(auraType uint32) float32 {
+	var total float32
+	for _, amount := range s.auraTypeModifiers(auraType) {
+		total += float32(amount)
+	}
+	return total
 }
 
 func (s *session) damageDoneAuraMultiplier(school uint8) float32 {

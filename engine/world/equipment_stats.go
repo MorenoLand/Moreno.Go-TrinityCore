@@ -55,6 +55,10 @@ type equippedItemStats struct {
 	// (Player::_ApplyItemBonuses, Player.cpp:7506-7533).
 	ScalingStatDistribution uint32
 	ScalingStatValue        uint32
+	// ArmorDamageModifier (ItemTemplate float): Player::_ApplyItemBonuses
+	// (Player.cpp:7708-7729) subtracts it from the template armor and
+	// re-adds it as UNIT_MOD_ARMOR TOTAL_VALUE.
+	ArmorDamageModifier float64
 }
 
 const (
@@ -242,7 +246,7 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 		holy_res, fire_res, nature_res, frost_res, shadow_res, arcane_res,
 		stat_type1, stat_value1, stat_type2, stat_value2, stat_type3, stat_value3, stat_type4, stat_value4,
 		stat_type5, stat_value5, stat_type6, stat_value6, stat_type7, stat_value7, stat_type8, stat_value8,
-		stat_type9, stat_value9, stat_type10, stat_value10, MaxDurability, ItemLevel, Quality, InventoryType, RandomSuffix, SocketColor_1, SocketColor_2, SocketColor_3, ScalingStatDistribution, ScalingStatValue FROM item_template WHERE entry = ?`)
+		stat_type9, stat_value9, stat_type10, stat_value10, MaxDurability, ItemLevel, Quality, InventoryType, RandomSuffix, SocketColor_1, SocketColor_2, SocketColor_3, ScalingStatDistribution, ScalingStatValue, ArmorDamageModifier FROM item_template WHERE entry = ?`)
 	if err != nil {
 		return nil, err
 	}
@@ -261,7 +265,7 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 			&item.Resists[0], &item.Resists[1], &item.Resists[2], &item.Resists[3], &item.Resists[4], &item.Resists[5],
 			&item.StatTypes[0], &item.StatValues[0], &item.StatTypes[1], &item.StatValues[1], &item.StatTypes[2], &item.StatValues[2], &item.StatTypes[3], &item.StatValues[3],
 			&item.StatTypes[4], &item.StatValues[4], &item.StatTypes[5], &item.StatValues[5], &item.StatTypes[6], &item.StatValues[6], &item.StatTypes[7], &item.StatValues[7],
-			&item.StatTypes[8], &item.StatValues[8], &item.StatTypes[9], &item.StatValues[9], &item.MaxDurability, &item.ItemLevel, &item.Quality, &item.InventoryType, &item.RandomSuffix, &item.SocketColors[0], &item.SocketColors[1], &item.SocketColors[2], &item.ScalingStatDistribution, &item.ScalingStatValue)
+			&item.StatTypes[8], &item.StatValues[8], &item.StatTypes[9], &item.StatValues[9], &item.MaxDurability, &item.ItemLevel, &item.Quality, &item.InventoryType, &item.RandomSuffix, &item.SocketColors[0], &item.SocketColors[1], &item.SocketColors[2], &item.ScalingStatDistribution, &item.ScalingStatValue, &item.ArmorDamageModifier)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
@@ -491,16 +495,32 @@ func (s *session) applyItemStatEnchantment(state *playerState, enchantID uint32,
 		}
 		switch effect {
 		case itemEnchantmentTypeStat:
-			s.applyPlayerItemStat(state, entry.EffectArg[index], int64(amount))
+			// Enchant stats land in UNIT_MOD_STAT_* TOTAL_VALUE
+			// (Player.cpp:14045-14076), unlike item-template stats in
+			// BASE_VALUE (:7542-7564): the aura-80 BASE_PCT multiply
+			// must not cover them, and UpdateStatBuffMod's display
+			// split (BASE_VALUE + aura-29) excludes them. Health/mana
+			// enchants stay BASE_VALUE like the item legs, so only
+			// the five stat mods divert.
+			if bonus := ResolvePlayerItemStatBonus(entry.EffectArg[index], int64(amount)); bonus.Stats != [5]uint32{} {
+				for i := range bonus.Stats {
+					state.EnchantStatBonus[i] += bonus.Stats[i]
+				}
+			} else {
+				s.applyPlayerItemStat(state, entry.EffectArg[index], int64(amount))
+			}
 		case itemEnchantmentTypeResistance:
 			// ITEM_ENCHANTMENT_TYPE_RESISTANCE (Player.cpp:14002-14021):
 			// HandleStatFlatModifier(UNIT_MOD_RESISTANCE_START + EffectArg,
-			// TOTAL_VALUE, amount): EffectArg 0..5 = Holy..Arcane, and Go's
-			// Resistances[0] is armor, so the school lands at index +1. The
-			// random-suffix amount arm (Player.cpp:14004-14018) rides the
-			// suffixAmount computed by the caller, like the stat arm.
-			if entry.EffectArg[index] <= 5 {
-				state.Resistances[entry.EffectArg[index]+1] += amount
+			// TOTAL_VALUE, amount) — EffectArg is the SpellSchools index
+			// itself (0 = armor, 1 = holy .. 6 = arcane), and the bucket
+			// is TOTAL_VALUE, unlike template resists in BASE_VALUE
+			// (:7734-7749), so the aura-142 BASE_PCT multiply must not
+			// cover it. The random-suffix amount arm
+			// (Player.cpp:14004-14018) rides the suffixAmount computed
+			// by the caller, like the stat arm.
+			if entry.EffectArg[index] <= 6 {
+				state.EnchantResistBonus[entry.EffectArg[index]] += amount
 			}
 		}
 	}

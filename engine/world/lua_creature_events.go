@@ -1089,15 +1089,23 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return unitClassRaceMask(motion.UnitClass)
 	})
 	methods["GetRaceMask"] = luaNoArgs(func() any { return uint32(0) })
-	// GetShapeshiftForm is Unit::GetShapeshiftForm (Unit.h): creatures
-	// carry no shapeshift form in the Go model, so this reads FORM_NONE
-	// (0, SpellAuraDefines.h:409) — the C++ default for a unit whose
-	// form was never set. The player-surface twin reads the live state.
-	methods["GetShapeshiftForm"] = luaNoArgs(func() any { return uint32(0) })
+	// GetShapeshiftForm is Unit::GetShapeshiftForm (Unit.h:1389): the
+	// UNIT_FIELD_BYTES_2 byte 3 the MOD_SHAPESHIFT aura legs maintain
+	// on the motion record (shapeshift.go), FORM_NONE (0) until a
+	// shapeshift aura lands. The player-surface twin reads the
+	// player state.
+	methods["GetShapeshiftForm"] = luaNoArgs(func() any {
+		s.motionMu.Lock()
+		defer s.motionMu.Unlock()
+		return uint32(motion.ShapeshiftForm)
+	})
 	// IsInFeralForm is Unit::IsInFeralForm (Unit.cpp:9164-9168):
-	// creatures carry no shapeshift form in the Go model (see
-	// GetShapeshiftForm above), so this reads false.
-	methods["IsInFeralForm"] = luaNoArgs(func() any { return false })
+	// cat/bear/direbear over the same motion form byte.
+	methods["IsInFeralForm"] = luaNoArgs(func() any {
+		s.motionMu.Lock()
+		defer s.motionMu.Unlock()
+		return motion.isInFeralForm()
+	})
 	methods["IsPvPFlagged"] = luaNoArgs(func() any {
 		s.motionMu.Lock()
 		defer s.motionMu.Unlock()

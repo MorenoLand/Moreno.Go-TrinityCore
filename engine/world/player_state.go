@@ -333,6 +333,9 @@ type playerState struct {
 	BaseMana                    uint32
 	ItemHealthBonus             uint32
 	ItemManaBonus               uint32
+	EnchantStatBonus            [5]uint32 // enchant TOTAL_VALUE stat bucket (Player.cpp:14053-14073); rebuilt in calculatePlayerStats
+	EnchantResistBonus          [7]uint32 // enchant TOTAL_VALUE resistance bucket, school-indexed (Player.cpp:14020)
+	TotalArmorBonus             uint32    // UNIT_MOD_ARMOR TOTAL_VALUE item leg: non-armor-class armor + ArmorDamageModifier (Player.cpp:7714-7729)
 	Powers                      [7]uint32
 	MaxPowers                   [7]uint32
 	Cinematic                   uint32
@@ -1139,20 +1142,24 @@ func (s *session) loadTransformDisplay(ctx context.Context, state *playerState) 
 	form := uint8(0)
 	var formSpellID uint32
 	for _, aura := range auras {
-		if aura != nil && aura.AuraType == 36 && aura.MiscValue > 0 && aura.MiscValue <= 255 {
-			form, formSpellID = uint8(aura.MiscValue), aura.SpellID
+		// auraEffectMiscValue: the MOD_SHAPESHIFT effect may sit on
+		// EFFECT_1/2, where the record's stored AuraType/MiscValue
+		// (first effect's) never shows the form.
+		if miscValue, ok := auraEffectMiscValue(data, aura, spellAuraModShapeshift); ok && miscValue > 0 && miscValue <= 255 {
+			form, formSpellID = uint8(miscValue), aura.SpellID
 			break
 		}
 	}
 	formDisplayID = updatePlayerShapeshiftForm(state, data, form, formSpellID)
 	for _, aura := range auras {
-		if aura == nil || aura.AuraType != 56 {
+		miscValue, ok := auraEffectMiscValue(data, aura, spellAuraTransform)
+		if !ok {
 			continue
 		}
 		displayID := specialTransformDisplay(state, aura.SpellID)
-		if displayID == 0 && aura.MiscValue > 0 && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		if displayID == 0 && miscValue > 0 && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 			var dbDisplayID int64
-			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(NULLIF(modelid1, 0), NULLIF(modelid2, 0), NULLIF(modelid3, 0), NULLIF(modelid4, 0), 16358) FROM creature_template WHERE entry = ?", aura.MiscValue).Scan(&dbDisplayID); err == nil && dbDisplayID > 0 {
+			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(NULLIF(modelid1, 0), NULLIF(modelid2, 0), NULLIF(modelid3, 0), NULLIF(modelid4, 0), 16358) FROM creature_template WHERE entry = ?", miscValue).Scan(&dbDisplayID); err == nil && dbDisplayID > 0 {
 				displayID = uint32(dbDisplayID)
 			}
 		}
@@ -2654,6 +2661,9 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	}
 	state.ItemHealthBonus = 0
 	state.ItemManaBonus = 0
+	state.EnchantStatBonus = [5]uint32{}
+	state.EnchantResistBonus = [7]uint32{}
+	state.TotalArmorBonus = 0
 	state.SpellPower = 0
 	state.BaseSpellPower = 0
 	state.SpellPenetration = 0
@@ -2704,8 +2714,26 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		if slot == 16 && item.Class == itemClassWeapon && !broken {
 			state.HasOffhandWeapon = true
 		}
-		if !broken && armor > 0 {
-			state.Armor += uint32(armor)
+		// Player::_ApplyItemBonuses armor leg (Player.cpp:7708-7729):
+		// unscaled template armor drops ArmorDamageModifier, which
+		// re-lands as TOTAL_VALUE; the armor itself is BASE_VALUE
+		// only for cloth/leather/mail/plate/shield armor-class items
+		// and TOTAL_VALUE otherwise, so the aura-142 BASE_PCT
+		// multiply covers only the BASE leg (state.Armor).
+		if !broken {
+			if !scaled && armor > 0 && item.ArmorDamageModifier != 0 {
+				armor = int64(uint32(armor) - uint32(item.ArmorDamageModifier))
+			}
+			if armor > 0 {
+				if item.Class == 4 && (item.SubClass == 1 || item.SubClass == 2 || item.SubClass == 3 || item.SubClass == 4 || item.SubClass == 6) {
+					state.Armor += uint32(armor)
+				} else {
+					state.TotalArmorBonus += uint32(armor)
+				}
+			}
+			if item.ArmorDamageModifier > 0 {
+				state.TotalArmorBonus += uint32(item.ArmorDamageModifier)
+			}
 		}
 		if !broken && block > 0 {
 			state.Block += uint32(block)
@@ -2890,20 +2918,20 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	// basePct multiply covers them too, not just the create stat. At this
 	// point state.Stats holds base + items only (aura residue is
 	// impossible: every entry path rebuilds from BaseStats).
-	statFlat, statBaseMult, statTotalMult, statPosFlat, statNegFlat := s.auraStatMods(0)
+	statFlat, statBaseMult, statTotalMult, statDisplayMult, statPosFlat, statNegFlat := s.auraStatMods(0)
 	for i := 0; i < 5; i++ {
 		items := int64(state.Stats[i]) - int64(state.BaseStats[i])
 		// GetTotalStatValue keeps float through both pct legs and
 		// truncates once in SetStat (Unit.cpp:9429-9432, StatSystem.cpp:
 		// 105-110); a negative total wraps in the uint32 field.
-		v := (float64(int64(state.BaseStats[i])+items)*float64(statBaseMult[i]) + float64(statFlat[i])) * float64(statTotalMult[i])
+		v := (float64(int64(state.BaseStats[i])+items)*float64(statBaseMult[i]) + float64(statFlat[i]) + float64(state.EnchantStatBonus[i])) * float64(statTotalMult[i])
 		state.Stats[i] = uint32(int32(v))
 		// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151): the display split
-		// is the items/enchants flat (UNIT_MOD_STAT BASE_VALUE) plus the
-		// aura-29 flat leg, each split by sign, times the 80/137 pct
-		// factor. The level base stat never enters it, and the guardian
+		// is the item-template flat (UNIT_MOD_STAT BASE_VALUE; enchant
+		// stats are TOTAL_VALUE and stay out) plus the aura-29 flat
+		// leg, each split by sign, times the gated 80/137 pct factor. The level base stat never enters it, and the guardian
 		// leg stays out (no Go guardian stat model).
-		factor := statBaseMult[i] * statTotalMult[i]
+		factor := statDisplayMult[i]
 		var pos, neg float32
 		if items > 0 {
 			pos += float32(items)
@@ -2920,7 +2948,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	// (BASE_VALUE*BASE_PCT + TOTAL_VALUE)*TOTAL_PCT bucket math re-runs on
 	// every rebuild like Player::UpdateResistances (StatSystem.cpp:245); the
 	// item totals accumulated above are the non-aura base the fold builds on.
-	state.Resistances = s.effectiveResistances(state.Resistances)
+	state.Resistances = s.effectiveResistances(state.Resistances, state.EnchantResistBonus)
 
 	// Aura rating modifiers (aura_rating.go): HandleModRating (189) flat folds
 	// plus the MOD_RATING_FROM_STAT (220) stat-pct leg of Player::UpdateRating
@@ -2965,6 +2993,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	armorFold := s.auraResistanceMods(0)
 	armorValue := (float64(state.Armor)+float64(armorFold.exclusive[0]))*float64(armorFold.basePct[0]) +
 		float64(totalAgi)*2 + float64(armorFold.flat[0]) +
+		float64(state.TotalArmorBonus) + float64(state.EnchantResistBonus[0]) +
 		float64(s.auraArmorOfStatPercentFold(state.Stats))
 	armorValue *= float64(armorFold.totalPct[0])
 	if armorValue < 0 {
@@ -3489,13 +3518,13 @@ func (s *session) totalAttackPowerValue(ranged bool) float32 {
 		// CLASSMASK_WAND_USERS (priest/mage/warlock): the ranged-AP aura
 		// handlers return early, so no 124/167 fold applies.
 		if class := s.player.Class; class != 5 && class != 8 && class != 9 {
-			flat = s.playerAuraModifier(spellAuraModRangedAttackPower)
+			flat = s.rawAuraModifierSum(spellAuraModRangedAttackPower)
 			flat += s.attackPowerOfStatFold(spellAuraModRangedAttackPowerOfStatPercent)
 			mult = s.rangedAttackPowerAuraMultiplier()
 		}
 	} else {
 		base = s.player.AttackPower
-		flat = s.playerAuraModifier(spellAuraModAttackPower)
+		flat = s.rawAuraModifierSum(spellAuraModAttackPower)
 		flat += s.attackPowerOfStatFold(spellAuraModAttackPowerOfStatPercent)
 		mult = s.attackPowerAuraMultiplier()
 	}

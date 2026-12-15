@@ -11933,6 +11933,16 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			s.applyCreatureMountedAura(ctx, target, spell.ID, mountedMisc)
 		}
 	}
+	// AuraEffect::HandleAuraModShapeshift apply leg
+	// (SpellAuraEffects.cpp:1696-1790), creature target: the form byte
+	// + model ride applyCreatureShapeshiftAura once the record is in
+	// place (its strip of other shapeshift auras excepts this spell).
+	for _, sv := range survivors {
+		if sv.eff.Aura == spellAuraModShapeshift {
+			s.applyCreatureShapeshiftAura(ctx, targetKey, target, spell, sv.eff.MiscValue)
+			break
+		}
+	}
 }
 
 // spellHasAreaDamageEffect mirrors the Spell.cpp:7759 gate for the
@@ -15987,11 +15997,10 @@ func (s *Server) creatureHasAuraMechanic(m *creatureMotion, mask uint32) bool {
 
 // checkCreatureSpellShapeshift mirrors the shapeshift leg of
 // Spell::CheckCast (Spell.cpp:5247-5277, strict=true from prepare,
-// Spell.cpp:3100) for a creature caster. Creatures carry no shapeshift
-// form (no MOD_SHAPESHIFT apply path on creatureMotion), so the form is
-// 0 and SpellInfo::CheckShapeshift (SpellInfo.cpp:1450-1493, the
-// checkShapeshiftCastForm core) reduces to the Stances != 0 arm:
-// SPELL_FAILED_ONLY_SHAPESHIFT unless ATTR2_NOT_NEED_SHAPESHIFT. The
+// Spell.cpp:3100) for a creature caster: SpellInfo::CheckShapeshift
+// (SpellInfo.cpp:1450-1493, the checkShapeshiftCastForm core) over
+// the motion's live shapeshift form byte (Unit::GetShapeshiftForm,
+// maintained by the MOD_SHAPESHIFT aura legs in shapeshift.go). The
 // MOD_IGNORE_SHAPESHIFT exemption (IsAffectedOnSpell,
 // SpellAuraEffects.cpp:848) and the ATTR0_ONLY_STEALTHED arm (needs a
 // live STEALTH aura effect, the HasStealthAura analog, Unit.cpp) still
@@ -16001,7 +16010,13 @@ func (s *Server) checkCreatureSpellShapeshift(m *creatureMotion, spell wotlk.Spe
 	if s.creatureHasIgnoreShapeshiftAura(m, spell) {
 		return true
 	}
-	if checkShapeshiftCastForm(s.Data, spell, 0) != 0 {
+	var form uint64
+	if m != nil {
+		s.motionMu.Lock()
+		form = uint64(m.ShapeshiftForm)
+		s.motionMu.Unlock()
+	}
+	if checkShapeshiftCastForm(s.Data, spell, form) != 0 {
 		return false
 	}
 	if spell.Attributes&spellAttr0OnlyStealthed != 0 &&

@@ -622,8 +622,10 @@ func (s *Server) creatureIgnoreTargetResistArmor(key creatureAuraKey, armor floa
 // AuraEffect::HandleModDamageDone calls on every target type
 // (SpellAuraEffects.cpp: the NORMAL-school gate into
 // Unit::UpdateAllDamageDoneMods → Unit::UpdateDamageDoneMods,
-// Unit.cpp:9334-9360): the summed amounts of SPELL_AURA_MOD_DAMAGE_DONE (13)
-// effects whose misc value carries the NORMAL school bit.
+// Unit.cpp:9334-9360): the same-effect-gated sum (the SetStatFlatModifier
+// TOTAL_VALUE value is GetTotalAuraModifier's gated fold) of
+// SPELL_AURA_MOD_DAMAGE_DONE (13) effects whose misc value carries the
+// NORMAL school bit.
 // Unit::CheckAttackFitToAuraRequirement (Unit.h:1416) returns true for
 // non-players, so creatures skip the weapon-fit gate C++-exactly; the player
 // twin meleeDamageDoneFlat (aura_damage.go) applies it via
@@ -634,28 +636,9 @@ func (s *Server) creatureAuraDamageDoneFlat(key creatureAuraKey) int32 {
 		return 0
 	}
 	var sum int32
-	s.auraMu.Lock()
-	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil || aura.Stopped {
-			continue
-		}
-		spell, found, err := s.Data.Spell(aura.SpellID)
-		if err != nil || !found {
-			continue
-		}
-		for index, effect := range spell.Effects {
-			if aura.EffectMask&(1<<uint(index)) == 0 {
-				continue
-			}
-			if effect.Aura != spellAuraModDamageDone || effect.MiscValue&1 == 0 {
-				continue
-			}
-			if index < len(aura.Amounts) {
-				sum += aura.Amounts[index]
-			}
-		}
+	for _, amount := range creatureAuraModifiersByMiscMask(s, key, spellAuraModDamageDone, spellSchoolMaskNormal) {
+		sum += amount
 	}
-	s.auraMu.Unlock()
 	return sum
 }
 
@@ -853,10 +836,10 @@ const statAgilityIndex = 1
 // strictly larger |amount| (ties to the earliest-applied record, matching
 // the C++ apply leg's first-wins). The aura-137
 // (SPELL_AURA_MOD_TOTAL_STAT_PERCENTAGE, SpellAuraEffects.cpp:3525-3566) pct
-// leg multiplies (1 + amount/100) over the live effects with misc == stat or
-// == -1 — misc -2 is NOT all-stats for 137, unlike 29 — ungated, matching
-// the handler's recompute-from-live semantics (the apply-time no-stack purge
-// is shared with the other creature folds).
+// leg is the handler's gated GetTotalAuraMultiplier product over the live
+// effects with misc == stat or == -1 — misc -2 is NOT all-stats for 137,
+// unlike 29 (both legs SetStatPctModifier from the gated fold,
+// SpellAuraEffects.cpp:3550-3562).
 func (s *Server) petGuardianStat(key creatureAuraKey, motion *creatureMotion, stat int) float64 {
 	var base float64
 	if motion != nil && stat >= 0 && stat < len(motion.Stats) {
@@ -889,7 +872,7 @@ func (s *Server) petGuardianStat(key creatureAuraKey, motion *creatureMotion, st
 		firstRank   uint32
 	}
 	var cands []stat29Candidate
-	totalPct := 1.0
+	var cands137 []auraModifierCandidate
 	for order, aura := range copies {
 		if aura == nil || aura.Stopped || aura.EffectMask == 0 {
 			continue
@@ -924,7 +907,7 @@ func (s *Server) petGuardianStat(key creatureAuraKey, motion *creatureMotion, st
 					continue
 				}
 				if effect.MiscValue == -1 || int(effect.MiscValue) == stat {
-					totalPct *= 1 + float64(amount)/100
+					cands137 = append(cands137, auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 				}
 			}
 		}
@@ -952,6 +935,10 @@ func (s *Server) petGuardianStat(key creatureAuraKey, motion *creatureMotion, st
 		if !suppressed {
 			flat += int64(c.amount)
 		}
+	}
+	totalPct := 1.0
+	for _, amount := range gatedCreatureAuraModifierAmounts(s, spellAuraModTotalStatPct, cands137) {
+		totalPct *= 1 + float64(amount)/100
 	}
 	return (base + float64(flat)) * totalPct
 }
@@ -1365,7 +1352,7 @@ func (s *Server) petResistanceBonus(key creatureAuraKey, isPet bool) [schoolCoun
 // for magic-resistance mitigation at damage time. The pet path mirrors
 // Guardian::UpdateResistances (StatSystem.cpp:1301-1314): GetTotalAuraModValue
 // per school — the ungated aura-143 exclusive winner and aura-22 flat sum
-// into the flat leg, the aura-101 product multiplies, all for schools 1-6 —
+// into the flat leg, the gated aura-101 product multiplies, all for schools 1-6 —
 // plus the IsPet-gated 40% of the owner's live resistance
 // (hunter/warlock pets only; offline owners resolve to no bonus).
 // School 0 (armor) keeps the old 22-only fold here — the armor composition
@@ -1376,7 +1363,7 @@ func (s *Server) petResistanceBonus(key creatureAuraKey, isPet bool) [schoolCoun
 // HandleModResistancePercent (SpellAuraEffects.cpp:3313-3331) all fold into
 // UNIT_MOD_RESISTANCE for every unit, so regular creature victims get
 // Creature::UpdateResistances (StatSystem.cpp:1007-1014): (DB base + 143
-// winner + 22 flat) x 101 product per school. School 0 (armor) routes to
+// winner + 22 flat) x gated 101 product per school. School 0 (armor) routes to
 // UpdateArmor in C++ and is folded by liveCreatureArmor, so it stays out
 // here; aura-83 is IsPet-gated (:3344) and stays out for non-pet creatures.
 func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uint32) [schoolCount]uint32 {
@@ -1390,13 +1377,14 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 		}
 		bonus := s.petResistanceBonus(key, true)
 		out := base
-		// The aura-143 exclusive winner and the aura-101 pct product are
-		// ungated (SpellAuraEffects.cpp:3232-3252, :3313-3331), so the pet
+		// The aura-143 exclusive winner is ungated and the aura-101
+		// TOTAL_PCT is the gated multiplier (SpellAuraEffects.cpp:3232-3252,
+		// :3313-3331), so the pet
 		// schools fold them exactly like Creature::UpdateResistances:
 		// (base + winner + flat) x totalPct (GetTotalAuraModValue,
 		// Unit.cpp:9437-9448).
 		var exclusive [schoolCount]int64
-		totalPct := [schoolCount]float64{1, 1, 1, 1, 1, 1, 1}
+		var cands101 [schoolCount][]auraModifierCandidate
 		s.auraMu.Lock()
 		for _, aura := range s.activeCreatureAuras[key] {
 			if aura == nil || aura.Stopped {
@@ -1420,12 +1408,21 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 							exclusive[x] = a
 						}
 					case spellAuraModResistancePct:
-						totalPct[x] *= 1 + float64(aura.Amounts[index])/100
+						cands101[x] = append(cands101[x], auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 					}
 				}
 			}
 		}
 		s.auraMu.Unlock()
+		// Aura 101 TOTAL_PCT is SetStatPctModifier from the gated
+		// GetTotalAuraMultiplierByMiscMask on both legs
+		// (SpellAuraEffects.cpp:3313-3331), never the raw product.
+		totalPct := [schoolCount]float64{1, 1, 1, 1, 1, 1, 1}
+		for x := 1; x < schoolCount; x++ {
+			for _, amount := range gatedCreatureAuraModifierAmounts(s, spellAuraModResistancePct, cands101[x]) {
+				totalPct[x] *= 1 + float64(amount)/100
+			}
+		}
 		// School 0 (armor) keeps the old 22-only fold — the armor composition
 		// lives in liveCreatureArmor/petFullArmor, not here. Signed: a
 		// negative bonus lowers the field, clamped at 0 like the schools.
@@ -1457,7 +1454,7 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 	}
 	var flat [schoolCount]int64
 	var exclusive [schoolCount]int64
-	totalPct := [schoolCount]float64{1, 1, 1, 1, 1, 1, 1}
+	var cands101 [schoolCount][]auraModifierCandidate
 	s.auraMu.Lock()
 	for _, aura := range s.activeCreatureAuras[key] {
 		if aura == nil || aura.Stopped {
@@ -1484,12 +1481,18 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 						exclusive[x] = a
 					}
 				case spellAuraModResistancePct:
-					totalPct[x] *= 1 + float64(amount)/100
+					cands101[x] = append(cands101[x], auraModifierCandidate{spellID: aura.SpellID, amount: amount})
 				}
 			}
 		}
 	}
 	s.auraMu.Unlock()
+	totalPct := [schoolCount]float64{1, 1, 1, 1, 1, 1, 1}
+	for x := 1; x < schoolCount; x++ {
+		for _, amount := range gatedCreatureAuraModifierAmounts(s, spellAuraModResistancePct, cands101[x]) {
+			totalPct[x] *= 1 + float64(amount)/100
+		}
+	}
 	out := base
 	for x := 1; x < schoolCount; x++ {
 		v := (float64(base[x]) + float64(exclusive[x]) + float64(flat[x])) * totalPct[x]
@@ -1503,15 +1506,17 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 
 // petArmorPctBonus mirrors the pet arms of
 // AuraEffect::HandleAuraModBaseResistancePCT (142,
-// SpellAuraEffects.cpp:3343-3351) and AuraEffect::HandleModResistancePercent
+// SpellAuraEffects.cpp:3278-3311) and AuraEffect::HandleModResistancePercent
 // (101, SpellAuraEffects.cpp:3313-3331): pets (only) multiply UNIT_MOD_ARMOR
 // BASE_PCT by the product of (1 + amount/100) over live 142 effects carrying
-// the NORMAL school misc bit (GetTotalAuraMultiplierByMiscMask,
-// Unit.cpp:4947), and UNIT_MOD_ARMOR TOTAL_PCT by the product over live 101
-// effects carrying the NORMAL bit (UNIT_MOD_RESISTANCE_START+0 is
-// UNIT_MOD_ARMOR). Returns (basePct, totalPct) as multipliers; the pet armor
-// composition lives in petFullArmor, which applies basePct to the flat base
-// only per Guardian::UpdateArmor (StatSystem.cpp:1316-1330). Like
+// the NORMAL school misc bit — the apply leg is ApplyStatPctModifier with
+// no same-effect gate, so the product is raw (the remove leg's gated
+// rebuild is stateful, a documented recompute delta) — and UNIT_MOD_ARMOR
+// TOTAL_PCT by the gated product over live 101 effects carrying the NORMAL
+// bit (UNIT_MOD_RESISTANCE_START+0 is UNIT_MOD_ARMOR). Returns (basePct,
+// totalPct) as multipliers; the pet armor composition lives in
+// petFullArmor, which applies basePct to the flat base only per
+// Guardian::UpdateArmor (StatSystem.cpp:1316-1330). Like
 // petBaseArmorBonus, non-pet creatures get nothing (C++ gates both on
 // IsPet()).
 func (s *Server) petArmorPctBonus(key creatureAuraKey, isPet bool) (float64, float64) {
@@ -1519,7 +1524,7 @@ func (s *Server) petArmorPctBonus(key creatureAuraKey, isPet bool) (float64, flo
 		return 1.0, 1.0
 	}
 	basePct, totalPct := 1.0, 1.0
-	for _, amount := range creatureAuraModifiersByMiscMask(s, key, spellAuraModBaseResistancePct, spellSchoolMaskNormal) {
+	for _, amount := range creatureRawAuraAmountsByMiscMask(s, key, spellAuraModBaseResistancePct, spellSchoolMaskNormal) {
 		basePct *= 1 + float64(amount)/100
 	}
 	for _, amount := range creatureAuraModifiersByMiscMask(s, key, spellAuraModResistancePct, spellSchoolMaskNormal) {
@@ -1578,8 +1583,8 @@ func (s *Server) exclusiveResistanceArmorBase(key creatureAuraKey) float64 {
 // so Sunder Armor / Faerie Fire land on regular creatures too — plus the
 // ungated aura-143 (SPELL_AURA_MOD_RESISTANCE_EXCLUSIVE, misc NORMAL) max
 // positive winner into BASE_VALUE (SpellAuraEffects.cpp:3232-3252) — and the
-// pct leg is the ungated aura-101 (SPELL_AURA_MOD_RESISTANCE_PCT, misc NORMAL)
-// product (:3313-3331). Aura-83 (SPELL_AURA_MOD_BASE_RESISTANCE) is
+// pct leg is the gated aura-101 (SPELL_AURA_MOD_RESISTANCE_PCT, misc NORMAL)
+// multiplier (:3313-3331). Aura-83 (SPELL_AURA_MOD_BASE_RESISTANCE) is
 // IsPet-gated (:3344) and stays out, like the 35% owner bonus. Negative
 // totals clamp at 0, matching the pet fold's convention (C++ SetArmor takes
 // the raw int32).
@@ -1591,7 +1596,7 @@ func (s *Server) creatureArmorFold(key creatureAuraKey, storedArmor float64) flo
 		return storedArmor
 	}
 	var flat int64
-	totalPct := 1.0
+	var cands101 []auraModifierCandidate
 	s.auraMu.Lock()
 	for _, aura := range s.activeCreatureAuras[key] {
 		if aura == nil || aura.Stopped {
@@ -1609,11 +1614,15 @@ func (s *Server) creatureArmorFold(key creatureAuraKey, storedArmor float64) flo
 			case spellAuraModResistance:
 				flat += int64(aura.Amounts[index])
 			case spellAuraModResistancePct:
-				totalPct *= 1 + float64(aura.Amounts[index])/100
+				cands101 = append(cands101, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 			}
 		}
 	}
 	s.auraMu.Unlock()
+	totalPct := 1.0
+	for _, amount := range gatedCreatureAuraModifierAmounts(s, spellAuraModResistancePct, cands101) {
+		totalPct *= 1 + float64(amount)/100
+	}
 	// C++: (flat(BASE)*pct(BASE_PCT) + flat(TOTAL)) * pct(TOTAL_PCT); the
 	// only BASE_PCT feeder (142) is IsPet-gated so it stays 1.0 here, and the
 	// 143 winner joins the BASE_VALUE leg beside the stored template base.
