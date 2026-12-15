@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"math"
+	"sort"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -954,7 +955,7 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// Unit::BuildValuesUpdate (Unit.cpp:13874-13880): Gamemasters should
 	// always be able to select units — the UNIT_FLAG_NOT_SELECTABLE bit
 	// is stripped for GM observers.
-	if observer != nil && sessionIsGameMaster(observer) {
+	if observer != nil && sessionIsGameMasterOn(observer) {
 		values[unitFieldFlags] &^= unitFlagNotSelectable
 	}
 	values[unitFieldFlags2] = spawn.UnitFlags2
@@ -968,12 +969,27 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	values[unitFieldCreatedBySpell] = spawn.CreatedBySpell
 	values[unitModCastSpeed] = math.Float32bits(1)
 	if spawn.Health == 0 {
-		values[unitFieldDynamicFlags] = 1 // UNIT_DYNFLAG_LOOTABLE
-		// Unit::BuildValuesUpdateBlockForPlayer (Unit.cpp:13921-13931) masks
-		// UNIT_DYNFLAG_LOOTABLE per viewer via Player::isAllowedToLoot: a dead
-		// spawn only sparkles for the observer when the sparkle-visibility
-		// check passes for them.
-		if observer != nil && observer.server != nil && observer.player != nil &&
+		values[unitFieldDynamicFlags] |= unitDynFlagLootable
+	}
+	// UNIT_DYNAMIC_FLAGS arm (Unit.cpp:13908-13931) on the create path:
+	// stored TAPPED bits strip and rebuild from the loot recipient,
+	// LOOTABLE masks per viewer via Player::isAllowedToLoot, and
+	// TRACK_UNIT strips here (the stalked fold below re-adds it only
+	// for the aura's caster).
+	values[unitFieldDynamicFlags] &^= unitDynFlagTapped | unitDynFlagTappedByPlayer | unitDynFlagTrackUnit
+	if observer != nil && observer.server != nil && observer.player != nil {
+		if motion := observer.server.findCreatureMotion(spawn.Map, observer.player.InstanceID, rawGUID); motion != nil {
+			observer.server.motionMu.Lock()
+			tapPlayer, tapGroup := motion.TapPlayerGUID, motion.TapGroupID
+			observer.server.motionMu.Unlock()
+			if tapPlayer != 0 || tapGroup != 0 {
+				values[unitFieldDynamicFlags] |= unitDynFlagTapped
+				if tapPlayer == observer.player.GUID || tapGroup != 0 && tapGroup == observer.groupID {
+					values[unitFieldDynamicFlags] |= unitDynFlagTappedByPlayer
+				}
+			}
+		}
+		if values[unitFieldDynamicFlags]&unitDynFlagLootable != 0 &&
 			!observer.server.creatureLootSparkleVisible(spawn.Map, observer.player.InstanceID, rawGUID, observer.player.GUID, observer.groupID, observer.hasPendingBind()) {
 			values[unitFieldDynamicFlags] &^= unitDynFlagLootable
 		}
@@ -1016,6 +1032,17 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	values[unitFieldBoundingRadius] = math.Float32bits(boundingRadius)
 	values[unitFieldCombatReach] = math.Float32bits(combatReach)
 	values[unitFieldDisplayID] = spawn.Model
+	// UNIT_FIELD_DISPLAYID arm (Unit.cpp:13882-13906): trigger
+	// creatures show the first visible model to GM-mode observers.
+	if observer != nil && sessionIsGameMasterOn(observer) && observer.server != nil && observer.player != nil {
+		displayEntry, displayFlagsExtra := spawn.Entry, spawn.FlagsExtra
+		if motion := observer.server.findCreatureMotion(spawn.Map, observer.player.InstanceID, rawGUID); motion != nil {
+			displayEntry, displayFlagsExtra = observer.server.creatureDisplayTemplate(motion)
+		}
+		if displayFlagsExtra&creatureFlagExtraTrigger != 0 {
+			values[unitFieldDisplayID] = observer.server.creatureFirstVisibleModel(displayEntry)
+		}
+	}
 	values[unitFieldNativeDisplayID] = spawn.Model
 	if spawn.NativeModel != 0 {
 		values[unitFieldNativeDisplayID] = spawn.NativeModel
@@ -1048,8 +1075,8 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// target unless the target IS the aura's caster
 	// (HasAuraTypeWithCaster, :4672), so the gate is the observer's GUID,
 	// not a plain type check — every nearby player used to see the track
-	// marker. The player-target arm has no Go model (UNIT_FIELD_DYNAMIC_FLAGS
-	// is not written on player updates).
+	// marker. The player-target arm rides buildPlayerUpdate's dynamic
+	// rebuild.
 	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 &&
 		observer.server.creatureHasAuraTypeWithCaster(creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID}, spellAuraModStalked, observer.player.GUID) {
 		values[unitFieldDynamicFlags] |= unitDynFlagTrackUnit
@@ -1059,6 +1086,18 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	}
 	if spawn.Bytes2 != 0 || spawn.sheathStateKnown || spawn.pvpFlagsKnown || spawn.shapeshiftFormKnown {
 		values[unitFieldBytes2] = spawn.Bytes2
+	}
+	// BYTES_2/FACTIONTEMPLATE arm (Unit.cpp:13933-13952) on the create
+	// path: a player-controlled creature pretends to a same-raid
+	// viewer's faction when AllowTwoSideInteractionGroup is on.
+	if observer != nil && observer.server != nil && observer.player != nil {
+		createFields := map[int]uint32{unitFieldFaction: values[unitFieldFaction], unitFieldBytes2: values[unitFieldBytes2]}
+		if faction, bytes2, _, _, adjusted := observer.server.creatureFactionFieldsForViewer(spawn.Map, observer.player.InstanceID, rawGUID, observer.player.GUID, observer.groupID, createFields); adjusted {
+			values[unitFieldFaction] = faction
+			if spawn.Bytes2 != 0 || spawn.sheathStateKnown || spawn.pvpFlagsKnown || spawn.shapeshiftFormKnown {
+				values[unitFieldBytes2] = bytes2
+			}
+		}
 	}
 	if spawn.ScriptTargetGUID != 0 || spawn.targetKnown {
 		// UNIT_FIELD_TARGET is unwritten unless a script arm set it
@@ -1092,10 +1131,12 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	}
 	// UNIT_FIELD_AURASTATE is per-viewer (Unit::BuildValuesUpdate,
 	// Unit.cpp:13855-13858): per-caster bits only reach their caster.
+	auraStateStored := false
 	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
+		key := creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID}
 		values[unitFieldAuraState] = observer.server.creatureBuildAuraStateUpdateForTarget(
-			creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID},
-			spawn.Health, values[unitFieldMaxHealth], observer.player.GUID)
+			key, spawn.Health, values[unitFieldMaxHealth], observer.player.GUID)
+		auraStateStored = observer.server.creatureAuraStateMaskFor(key, spawn.Health, values[unitFieldMaxHealth]) != 0
 	}
 	if spawn.Scale > 0 {
 		values[objectFieldScale] = math.Float32bits(spawn.Scale)
@@ -1115,9 +1156,26 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	}
 	mask := protocol.NewUpdateMask(len(values))
 	for index, value := range values {
-		if value != 0 {
-			_ = mask.Set(index)
+		// DYNAMIC fields (79/82) are forced into every block even at
+		// zero (_fieldNotifyFlags = UF_FLAG_DYNAMIC, Object.cpp:76;
+		// Unit.cpp:13837), and AURASTATE rides whenever the stored
+		// any-caster mask is nonzero even when this viewer's rebuild
+		// is 0 (Unit.cpp:13840). Owner/private fields follow the visibleFlag
+		// leg (Unit.cpp:13818-13840): only the owner observer receives
+		// UF_FLAG_OWNER fields, private-only fields nobody.
+		if value == 0 && index != unitFieldDynamicFlags && index != unitFieldNPCFlags &&
+			!(index == unitFieldAuraState && auraStateStored) {
+			continue
 		}
+		switch creatureFieldVisibility(index) {
+		case 2:
+			continue
+		case 1:
+			if observer == nil || observer.player == nil || spawn.OwnerGUID == 0 || observer.player.GUID != spawn.OwnerGUID {
+				continue
+			}
+		}
+		_ = mask.Set(index)
 	}
 	block := protocol.NewBuffer(256)
 	block.WriteU8(protocol.UpdateCreateObject2)
@@ -1154,17 +1212,32 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	if vehicleKit != nil {
 		movementFlags2 = vehicleKit.BaseMovementFlags2
 	}
+	// Unit::BuildMovementPacket writes the live m_movementInfo word
+	// (Unit.cpp:13274-13277): the latch fold is its Go twin. The
+	// SPLINE_ENABLED bit stays masked — the create spline leg
+	// (Object.cpp:348-349) is not ported, so advertising it would
+	// misparse. FALLING's jump fields ride writeRawMovementInfo.
+	var movementFlags uint32
+	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
+		if motion := observer.server.findCreatureMotion(spawn.Map, observer.player.InstanceID, rawGUID); motion != nil {
+			observer.server.motionMu.Lock()
+			flags, extra := debugCreatureMovementFlags(motion)
+			observer.server.motionMu.Unlock()
+			movementFlags = flags &^ debugMoveFlagSplineEnabled
+			movementFlags2 |= uint16(extra)
+		}
+	}
 	// Unit::BuildMovementPacket (Unit.cpp:13274-13311) via the shared
 	// serializer: game-time stamp (not wall-clock epoch ms) and the
 	// flag-gated pitch f32 a ALWAYS_ALLOW_PITCHING vehicle base
 	// obligates before fallTime — the hand-rolled block omitted it,
 	// shifting the create-block speeds by 4 bytes for such bases.
 	createInfo := movementInfo{
-		Flags2: movementFlags2, Time: gameTimeMS(),
+		Flags: movementFlags, Flags2: movementFlags2, Time: gameTimeMS(),
 		X: spawn.X, Y: spawn.Y, Z: spawn.Z, Orientation: spawn.Orientation,
 	}
 	if spawn.TransportGUID != 0 {
-		createInfo.Flags = movementOnTransport
+		createInfo.Flags |= movementOnTransport
 		// GetTransSeat (Object.h:525): the vehicle seat id for a seated
 		// passenger, -1 for a GO-transport passenger (MovementInfo
 		// default seat, MovementInfo.h:40).
@@ -2108,14 +2181,17 @@ func (s *Server) creatureSetAnimationTier(motion *creatureMotion, tier int) {
 // floor, then clamped through the UpdateAllowedPositionZ twin. The
 // coordinates are the flip-time snapshot; the floor lookups run without
 // motionMu and the Z write retakes it, the bridge's lock pattern. The
-// disable leg's !isDying() reads alive (motion.Health > 0, the per-tick
-// hover leg's alive gate); Go models no JUST_DIED state, so a corpse
-// skips the drop where C++ would still drop it once out of JUST_DIED.
+// disable leg's !isDying() gate (Unit.cpp:13797) needs no parameter:
+// JUST_DIED is unobservable outside Creature::setDeathState, which
+// promotes to CORPSE synchronously (Creature.cpp:2114) and whose own
+// SetHover(false) leg (kill.go creatureDeathFallLeg) never folds — so
+// every caller reaching this helper is past JUST_DIED and the drop
+// runs, corpse included, exactly as C++.
 // Both legs are server-side only (Unit::UpdateHeight, Unit.cpp:13442-13447,
 // does not broadcast to client), so the spline hover packet is the whole
 // movement broadcast — no MSG_MOVE_TELEPORT goes out. Callers fold the
 // animation tier after the fold, ahead of the spline packet.
-func (s *Server) creatureHoverHeightFold(motion *creatureMotion, enable bool, mapID, instanceID uint32, x, y, z, o float32, guid uint64, hoverHeight float32, alive bool) {
+func (s *Server) creatureHoverHeightFold(motion *creatureMotion, enable bool, mapID, instanceID uint32, x, y, z, o float32, guid uint64, hoverHeight float32) {
 	if hoverHeight == 0 {
 		return
 	}
@@ -2136,7 +2212,7 @@ func (s *Server) creatureHoverHeightFold(motion *creatureMotion, enable bool, ma
 			// plus the vehicle-passenger relocate; no kit is a no-op.
 			s.creatureUpdateHeight(motion, z+hoverHeight)
 		}
-	} else if alive {
+	} else {
 		// Unit::SetHover disable leg (Unit.cpp:13795-13802): drop by
 		// hoverHeight, floored at the floor, then the
 		// UpdateAllowedPositionZ twin — which reads the already
@@ -2186,6 +2262,44 @@ func (s *Server) broadcastCreatureValuesUpdateInInstance(mapID, instanceID uint3
 		s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, stored)
 		return
 	}
+	for index := range fields {
+		if creatureFieldVisibility(index) != 0 {
+			// Owner/private fields are per-viewer (Unit.cpp:
+			// 13818-13840); the unit-flags fan-out filters them.
+			s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, fields[unitFieldFlags])
+			return
+		}
+	}
+	if _, ok := fields[unitFieldDisplayID]; ok {
+		if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+			_, flagsExtra := s.creatureDisplayTemplate(motion)
+			if flagsExtra&creatureFlagExtraTrigger != 0 {
+				// UNIT_FIELD_DISPLAYID arm (Unit.cpp:13882-13906):
+				// GM-mode viewers get the first visible model.
+				s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, 0)
+				return
+			}
+		}
+	}
+	if s.Config.AllowTwoSideInteractionGroup {
+		if _, hasFaction := fields[unitFieldFaction]; hasFaction {
+			// BYTES_2/FACTIONTEMPLATE arm (Unit.cpp:13933-13952):
+			// per-viewer for player-controlled creatures.
+			s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, fields[unitFieldFlags])
+			return
+		}
+		if _, hasBytes2 := fields[unitFieldBytes2]; hasBytes2 {
+			s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, fields[unitFieldFlags])
+			return
+		}
+	}
+	if stored, ok := fields[unitFieldNPCFlags]; ok && stored&unitNPCFlagSpellclick != 0 {
+		// UNIT_NPC_FLAGS arm (Unit.cpp:13844-13854): the spellclick
+		// bit is per-viewer, so the update fans out per viewer even
+		// without unit/dynamic flags riding along.
+		s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, 0)
+		return
+	}
 	packet, err := s.buildCreatureValuesUpdate(guid, fields)
 	if err != nil || packet == nil {
 		return
@@ -2201,11 +2315,296 @@ func (s *Server) broadcastCreatureValuesUpdateInInstance(mapID, instanceID uint3
 	s.fanOutCreatureValuesUpdate(packet, mapID, instanceID, guid, false, 0, 0, 0, 0)
 }
 
+// creatureFieldVisibility classifies a unit field by its
+// UnitUpdateFieldFlags row (UpdateFieldFlags.cpp:162-310): 0 = sent to
+// every viewer (PUBLIC/DYNAMIC), 1 = owner-only (PRIVATE|OWNER or
+// OWNER, incl. the SPECIAL_INFO rows — the empathy-caster leg has no
+// Go model, UNIT_DYNFLAG_SPECIALINFO is never set), 2 = never sent to
+// another viewer (PRIVATE-only / NONE; a creature's self view never
+// reaches a client).
+func creatureFieldVisibility(index int) int {
+	switch {
+	case index == 5 || index == 10 || index == 11 || index == 64 || index == 147:
+		return 2
+	case index >= 40 && index <= 53, index >= 70 && index <= 73,
+		index == 77 || index == 78, index >= 84 && index <= 119,
+		index == 121, index >= 123 && index <= 145:
+		return 1
+	}
+	return 0
+}
+
+// creatureFieldsForViewer applies the visibleFlag leg of
+// Unit::BuildValuesUpdate (Unit.cpp:13818-13840) to a caller field
+// map: owner fields (UF_FLAG_OWNER) reach only the owner viewer
+// (GetOwnerGUID == target, Unit.cpp:13824-13825; ownerGUID is the
+// UNIT_FIELD_SUMMONEDBY value), private-only fields reach nobody.
+// Returns the input map unchanged when nothing drops.
+func creatureFieldsForViewer(fields map[int]uint32, viewerGUID, ownerGUID uint64) map[int]uint32 {
+	isOwner := ownerGUID != 0 && viewerGUID == ownerGUID
+	needsFilter := false
+	for index := range fields {
+		switch creatureFieldVisibility(index) {
+		case 2:
+			needsFilter = true
+		case 1:
+			if !isOwner {
+				needsFilter = true
+			}
+		}
+	}
+	if !needsFilter {
+		return fields
+	}
+	filtered := make(map[int]uint32, len(fields))
+	for index, value := range fields {
+		switch creatureFieldVisibility(index) {
+		case 2:
+			continue
+		case 1:
+			if !isOwner {
+				continue
+			}
+		}
+		filtered[index] = value
+	}
+	return filtered
+}
+
+// creatureOwnerGUIDForValues resolves GetOwnerGUID (UNIT_FIELD_
+// SUMMONEDBY, Unit.h:1147) for the values visibility filter: charm
+// never touches it, so a charmed creature keeps its pre-charm owner
+// (motion.CharmOwnerGUID; creatureMinSpeedBase precedent).
+func (s *Server) creatureOwnerGUIDForValues(mapID, instanceID uint32, guid uint64) uint64 {
+	motion := s.findCreatureMotion(mapID, instanceID, guid)
+	if motion == nil {
+		return 0
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	if motion.Charmed {
+		return motion.CharmOwnerGUID
+	}
+	return motion.OwnerGUID
+}
+
+// creatureNPCFlagsForViewer applies the UNIT_NPC_FLAGS arm of
+// Unit::BuildValuesUpdate (Unit.cpp:13844-13854): the
+// UNIT_NPC_FLAG_SPELLCLICK bit reaches only viewers who pass
+// Player::CanSeeSpellClickOn (the create block's mask,
+// buildCreatureUpdate, on the values-update path).
+func (s *Server) creatureNPCFlagsForViewer(mapID, instanceID uint32, guid, viewerGUID uint64, stored uint32) uint32 {
+	if stored&unitNPCFlagSpellclick == 0 {
+		return stored
+	}
+	motion := s.findCreatureMotion(mapID, instanceID, guid)
+	if motion == nil {
+		return stored &^ unitNPCFlagSpellclick
+	}
+	s.motionMu.Lock()
+	entry, faction := motion.Entry, motion.Faction
+	s.motionMu.Unlock()
+	sess := s.findSessionByGUID(viewerGUID)
+	if sess == nil || !sess.canSeeSpellClickOnCreature(context.Background(), entry, faction, guid) {
+		return stored &^ unitNPCFlagSpellclick
+	}
+	return stored
+}
+
+// creatureDynamicFlagsTrackForViewer applies the UNIT_DYNFLAG_TRACK_UNIT
+// arm of Unit::BuildValuesUpdate (Unit.cpp:13925-13929): the bit is
+// rebuilt per viewer from the live SPELL_AURA_MOD_STALKED set — only
+// the aura's caster sees the track marker. The stored word never
+// carries the bit in Go (the create block folds it per observer), so
+// without this rebuild any dynamic-flags broadcast would clear the
+// marker for the caster too.
+func (s *Server) creatureDynamicFlagsTrackForViewer(mapID, instanceID uint32, guid, viewerGUID uint64, flags uint32) uint32 {
+	flags &^= unitDynFlagTrackUnit
+	if s.creatureHasAuraTypeWithCaster(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}, spellAuraModStalked, viewerGUID) {
+		flags |= unitDynFlagTrackUnit
+	}
+	return flags
+}
+
+// creatureFirstVisibleModel is CreatureTemplate::GetFirstVisibleModel
+// (Creature.cpp:155-176): the first template model whose
+// creature_model_info row exists and is not a trigger model; 17519
+// (the C++ fallthrough) when none qualifies.
+func (s *Server) creatureFirstVisibleModel(entry uint32) uint32 {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || entry == 0 {
+		return 17519
+	}
+	var models [4]int64
+	if err := s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT COALESCE(modelid1, 0), COALESCE(modelid2, 0), COALESCE(modelid3, 0), COALESCE(modelid4, 0) FROM creature_template WHERE entry = ?", entry).Scan(&models[0], &models[1], &models[2], &models[3]); err != nil {
+		return 17519
+	}
+	for _, model := range models {
+		if model == 0 {
+			continue
+		}
+		var trigger int64
+		if err := s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT COALESCE(is_trigger, 0) FROM creature_model_info WHERE DisplayID = ?", model).Scan(&trigger); err == nil && trigger == 0 {
+			return uint32(model)
+		}
+	}
+	return 17519
+}
+
+// creatureDisplayTemplate resolves the template the DISPLAYID arm
+// reads (Unit.cpp:13887-13903): the base template, swapped to the
+// active transform aura's MiscValue template when one stands
+// (m_transformSpell derivation as in creatureIsPolymorphed:
+// ApplySeq order, positive never overwrites negative). A transform
+// entry with no template row keeps the base, as C++'s null
+// GetCreatureTemplate leg does.
+func (s *Server) creatureDisplayTemplate(motion *creatureMotion) (uint32, uint32) {
+	s.motionMu.Lock()
+	entry, flagsExtra := motion.Entry, motion.FlagsExtra
+	s.motionMu.Unlock()
+	if s.Data == nil {
+		return entry, flagsExtra
+	}
+	key := creatureAuraKeyForMotion(motion)
+	s.auraMu.Lock()
+	var transforms []*activeAura
+	for _, aura := range s.activeCreatureAuras[key] {
+		if aura == nil || aura.Stopped || !s.auraHasEffectType(aura, spellAuraTransform) {
+			continue
+		}
+		transforms = append(transforms, aura)
+	}
+	s.auraMu.Unlock()
+	if len(transforms) == 0 {
+		return entry, flagsExtra
+	}
+	sort.Slice(transforms, func(i, j int) bool { return transforms[i].ApplySeq < transforms[j].ApplySeq })
+	var active *activeAura
+	activeNegative := false
+	for _, aura := range transforms {
+		positive := s.auraApplicationPositive(aura, motion.GUID, motion.Map, motion.InstanceID)
+		if positive && activeNegative {
+			continue
+		}
+		active = aura
+		activeNegative = !positive
+	}
+	if active == nil {
+		return entry, flagsExtra
+	}
+	spell, found, err := s.Data.Spell(active.SpellID)
+	if err != nil || !found {
+		return entry, flagsExtra
+	}
+	for _, effect := range spell.Effects {
+		if effect.Aura != spellAuraTransform || effect.MiscValue <= 0 {
+			continue
+		}
+		if s.WorldStore == nil || s.WorldStore.DB == nil {
+			return entry, flagsExtra
+		}
+		var transformFlagsExtra int64
+		if err := s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT COALESCE(flags_extra, 0) FROM creature_template WHERE entry = ?", effect.MiscValue).Scan(&transformFlagsExtra); err != nil {
+			return entry, flagsExtra
+		}
+		return uint32(effect.MiscValue), uint32(transformFlagsExtra)
+	}
+	return entry, flagsExtra
+}
+
+// creatureDisplayIDForViewer applies the UNIT_FIELD_DISPLAYID arm of
+// Unit::BuildValuesUpdate (Unit.cpp:13882-13906): a
+// CREATURE_FLAG_EXTRA_TRIGGER creature (base or transform template)
+// shows its first visible model to GM-mode viewers
+// (Player::IsGameMaster, Player.h:959) instead of the stored
+// (invisible trigger) display.
+func (s *Server) creatureDisplayIDForViewer(mapID, instanceID uint32, guid, viewerGUID uint64, stored uint32) uint32 {
+	motion := s.findCreatureMotion(mapID, instanceID, guid)
+	if motion == nil {
+		return stored
+	}
+	entry, flagsExtra := s.creatureDisplayTemplate(motion)
+	if flagsExtra&creatureFlagExtraTrigger == 0 {
+		return stored
+	}
+	if !sessionIsGameMasterOn(s.findSessionByGUID(viewerGUID)) {
+		return stored
+	}
+	return s.creatureFirstVisibleModel(entry)
+}
+
 // fanOutCreatureDynamicFlagsUpdate mirrors Unit::BuildValuesUpdate
-// (Unit.cpp:13653-13670): the stored TAPPED bits are rebuilt per viewer from
-// the creature's loot recipient — TAPPED for everyone, plus TAPPED_BY_PLAYER
-// for the tapper and its group — and LOOTABLE is masked by
-// Player::isAllowedToLoot. One block is built per distinct value.
+// creatureGroupFactionForViewer is the UNIT_FIELD_BYTES_2 /
+// UNIT_FIELD_FACTIONTEMPLATE arm of Unit::BuildValuesUpdate
+// (Unit.cpp:13933-13952) for a player-controlled creature: with
+// AllowTwoSideInteractionGroup on and the viewer in the owner's raid,
+// a hostile-template creature pretends to the viewer's faction and
+// its bytes2 keeps only the sanctuary bit. faction/bytes2 are the
+// stored field values being sent.
+func (s *Server) creatureGroupFactionForViewer(mapID, instanceID uint32, guid, viewerGUID, viewerGroupID uint64, faction, bytes2 uint32) (uint32, uint32, bool) {
+	if s == nil || s.Data == nil || !s.Config.AllowTwoSideInteractionGroup || viewerGroupID == 0 {
+		return faction, bytes2, false
+	}
+	// IsControlledByPlayer / IsInRaidWith read the charmer-or-owner
+	// player, not the UNIT_FIELD_SUMMONEDBY owner: a charmed creature
+	// follows its charmer's raid.
+	motion := s.findCreatureMotion(mapID, instanceID, guid)
+	if motion == nil {
+		return faction, bytes2, false
+	}
+	s.motionMu.Lock()
+	controllerGUID := motion.OwnerGUID
+	if motion.Charmed && motion.CharmerGUID != 0 {
+		controllerGUID = motion.CharmerGUID
+	}
+	s.motionMu.Unlock()
+	owner := s.findSessionByGUID(controllerGUID)
+	if owner == nil || owner.groupID == 0 || owner.groupID != viewerGroupID || viewerGUID == guid {
+		return faction, bytes2, false
+	}
+	viewer := s.findSessionByGUID(viewerGUID)
+	if viewer == nil || viewer.player == nil {
+		return faction, bytes2, false
+	}
+	viewerFaction := viewer.effectiveFactionTemplate(viewer.player.Race)
+	ft1, found1, err1 := s.Data.FactionTemplate(faction)
+	ft2, found2, err2 := s.Data.FactionTemplate(viewerFaction)
+	if err1 != nil || err2 != nil || !found1 || !found2 || factionTemplateFriendly(ft1, ft2) {
+		return faction, bytes2, false
+	}
+	return viewerFaction, bytes2 & (unitByte2FlagSanctuary << 8), true
+}
+
+// creatureFactionFieldsForViewer resolves the group-faction transform
+// for a values field map: adjusted faction/bytes2 for whichever of
+// the two fields rides along (stored motion values fill the absent
+// leg's template read).
+func (s *Server) creatureFactionFieldsForViewer(mapID, instanceID uint32, guid, viewerGUID, viewerGroupID uint64, fields map[int]uint32) (faction, bytes2 uint32, hasFaction, hasBytes2, adjusted bool) {
+	faction, hasFaction = fields[unitFieldFaction]
+	bytes2, hasBytes2 = fields[unitFieldBytes2]
+	if !hasFaction && !hasBytes2 {
+		return faction, bytes2, hasFaction, hasBytes2, false
+	}
+	if !hasFaction || !hasBytes2 {
+		if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+			if !hasFaction {
+				faction = motion.Faction
+			}
+			if !hasBytes2 {
+				bytes2 = uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
+			}
+		}
+	}
+	faction, bytes2, adjusted = s.creatureGroupFactionForViewer(mapID, instanceID, guid, viewerGUID, viewerGroupID, faction, bytes2)
+	return faction, bytes2, hasFaction, hasBytes2, adjusted
+}
+
+// fanOutCreatureDynamicFlagsUpdate mirrors the UNIT_DYNAMIC_FLAGS arm
+// of Unit::BuildValuesUpdate (Unit.cpp:13908-13931): the stored TAPPED
+// bits are rebuilt per viewer from the creature's loot recipient —
+// TAPPED for everyone, plus TAPPED_BY_PLAYER for the tapper and its
+// group — LOOTABLE is masked by Player::isAllowedToLoot, and
+// TRACK_UNIT reaches only the stalked aura's caster. One block is
+// built per distinct variant.
 func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid uint64, fields map[int]uint32, stored uint32) {
 	var tapPlayer, tapGroup uint64
 	var tapped, gated bool
@@ -2228,16 +2627,27 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 		if flags&unitDynFlagLootable != 0 && !s.creatureLootSparkleVisible(mapID, instanceID, guid, viewerGUID, viewerGroupID, pendingBind) {
 			flags &^= unitDynFlagLootable
 		}
+		flags = s.creatureDynamicFlagsTrackForViewer(mapID, instanceID, guid, viewerGUID, flags)
 		unitFlags, hasUnitFlags := fields[unitFieldFlags]
 		if hasUnitFlags {
 			unitFlags = s.unitFlagsForViewer(viewerGUID, unitFlags)
 		}
-		key := creatureFlagsVariant{dynamic: flags, unit: unitFlags, hasUnit: hasUnitFlags}
+		npcFlags, hasNPCFlags := fields[unitFieldNPCFlags]
+		if hasNPCFlags {
+			npcFlags = s.creatureNPCFlagsForViewer(mapID, instanceID, guid, viewerGUID, npcFlags)
+		}
+		displayID, hasDisplayID := fields[unitFieldDisplayID]
+		if hasDisplayID {
+			displayID = s.creatureDisplayIDForViewer(mapID, instanceID, guid, viewerGUID, displayID)
+		}
+		faction, bytes2, hasFaction, hasBytes2, _ := s.creatureFactionFieldsForViewer(mapID, instanceID, guid, viewerGUID, viewerGroupID, fields)
+		ownerGUID := s.creatureOwnerGUIDForValues(mapID, instanceID, guid)
+		key := creatureFlagsVariant{dynamic: flags, unit: unitFlags, hasUnit: hasUnitFlags, npc: npcFlags, hasNPC: hasNPCFlags, display: displayID, hasDisplay: hasDisplayID, faction: faction, hasFaction: hasFaction, bytes2: bytes2, hasBytes2: hasBytes2, owner: ownerGUID != 0 && viewerGUID == ownerGUID}
 		if variant, ok := variants[key]; ok {
 			return variant
 		}
 		variantFields := fields
-		if flags != stored || (hasUnitFlags && unitFlags != fields[unitFieldFlags]) {
+		if flags != stored || (hasUnitFlags && unitFlags != fields[unitFieldFlags]) || (hasNPCFlags && npcFlags != fields[unitFieldNPCFlags]) || (hasDisplayID && displayID != fields[unitFieldDisplayID]) || (hasFaction && faction != fields[unitFieldFaction]) || (hasBytes2 && bytes2 != fields[unitFieldBytes2]) {
 			variantFields = make(map[int]uint32, len(fields))
 			for index, value := range fields {
 				variantFields[index] = value
@@ -2246,7 +2656,20 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 			if hasUnitFlags {
 				variantFields[unitFieldFlags] = unitFlags
 			}
+			if hasNPCFlags {
+				variantFields[unitFieldNPCFlags] = npcFlags
+			}
+			if hasDisplayID {
+				variantFields[unitFieldDisplayID] = displayID
+			}
+			if hasFaction {
+				variantFields[unitFieldFaction] = faction
+			}
+			if hasBytes2 {
+				variantFields[unitFieldBytes2] = bytes2
+			}
 		}
+		variantFields = creatureFieldsForViewer(variantFields, viewerGUID, ownerGUID)
 		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
 		if err != nil {
 			packet = nil
@@ -2257,13 +2680,22 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 }
 
 // creatureFlagsVariant keys the per-viewer values-update variants by the
-// two viewer-dependent fields: the rebuilt dynamic flags and the
-// GM-stripped unit flags (hasUnit distinguishes an absent
-// UNIT_FIELD_FLAGS from a present zero).
+// viewer-dependent fields: the rebuilt dynamic flags, the GM-stripped
+// unit flags, and the spellclick-masked NPC flags (hasUnit/hasNPC
+// distinguish an absent field from a present zero).
 type creatureFlagsVariant struct {
-	dynamic uint32
-	unit    uint32
-	hasUnit bool
+	dynamic    uint32
+	unit       uint32
+	hasUnit    bool
+	npc        uint32
+	hasNPC     bool
+	display    uint32
+	hasDisplay bool
+	faction    uint32
+	hasFaction bool
+	bytes2     uint32
+	hasBytes2  bool
+	owner      bool
 }
 
 // unitFlagsForViewer applies the UNIT_FIELD_FLAGS arm of
@@ -2271,7 +2703,9 @@ type creatureFlagsVariant struct {
 // always be able to select units, so UNIT_FLAG_NOT_SELECTABLE is
 // stripped for GM viewers.
 func (s *Server) unitFlagsForViewer(viewerGUID uint64, stored uint32) uint32 {
-	if sessionIsGameMaster(s.findSessionByGUID(viewerGUID)) {
+	// Player::IsGameMaster is GM mode only (Player.h:959), not mere
+	// account security.
+	if sessionIsGameMasterOn(s.findSessionByGUID(viewerGUID)) {
 		return stored &^ unitFlagNotSelectable
 	}
 	return stored
@@ -2288,25 +2722,59 @@ func (s *Server) fanOutCreatureUnitFlagsUpdate(mapID, instanceID uint32, guid ui
 	if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
 		gated, cx, cy, cz, phase = true, motion.X, motion.Y, motion.Z, motion.PhaseMask
 	}
-	variants := make(map[uint32]*protocol.Packet, 2)
-	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, _ uint64, _ bool) *protocol.Packet {
-		flags := s.unitFlagsForViewer(viewerGUID, stored)
-		if variant, ok := variants[flags]; ok {
+	_, hasUnitFlags := fields[unitFieldFlags]
+	type variantKey struct {
+		unit, npc, display, faction, bytes2 uint32
+		owner                               bool
+	}
+	variants := make(map[variantKey]*protocol.Packet, 4)
+	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, viewerGroupID uint64, _ bool) *protocol.Packet {
+		flags := stored
+		if hasUnitFlags {
+			flags = s.unitFlagsForViewer(viewerGUID, stored)
+		}
+		npcFlags, hasNPCFlags := fields[unitFieldNPCFlags]
+		if hasNPCFlags {
+			npcFlags = s.creatureNPCFlagsForViewer(mapID, instanceID, guid, viewerGUID, npcFlags)
+		}
+		displayID, hasDisplayID := fields[unitFieldDisplayID]
+		if hasDisplayID {
+			displayID = s.creatureDisplayIDForViewer(mapID, instanceID, guid, viewerGUID, displayID)
+		}
+		faction, bytes2, hasFaction, hasBytes2, _ := s.creatureFactionFieldsForViewer(mapID, instanceID, guid, viewerGUID, viewerGroupID, fields)
+		ownerGUID := s.creatureOwnerGUIDForValues(mapID, instanceID, guid)
+		key := variantKey{flags, npcFlags, displayID, faction, bytes2, ownerGUID != 0 && viewerGUID == ownerGUID}
+		if variant, ok := variants[key]; ok {
 			return variant
 		}
 		variantFields := fields
-		if flags != stored {
+		if flags != stored || (hasNPCFlags && npcFlags != fields[unitFieldNPCFlags]) || (hasDisplayID && displayID != fields[unitFieldDisplayID]) || (hasFaction && faction != fields[unitFieldFaction]) || (hasBytes2 && bytes2 != fields[unitFieldBytes2]) {
 			variantFields = make(map[int]uint32, len(fields))
 			for index, value := range fields {
 				variantFields[index] = value
 			}
-			variantFields[unitFieldFlags] = flags
+			if hasUnitFlags {
+				variantFields[unitFieldFlags] = flags
+			}
+			if hasNPCFlags {
+				variantFields[unitFieldNPCFlags] = npcFlags
+			}
+			if hasDisplayID {
+				variantFields[unitFieldDisplayID] = displayID
+			}
+			if hasFaction {
+				variantFields[unitFieldFaction] = faction
+			}
+			if hasBytes2 {
+				variantFields[unitFieldBytes2] = bytes2
+			}
 		}
+		variantFields = creatureFieldsForViewer(variantFields, viewerGUID, ownerGUID)
 		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
 		if err != nil {
 			packet = nil
 		}
-		variants[flags] = packet
+		variants[key] = packet
 		return packet
 	}, mapID, instanceID, guid, gated, cx, cy, cz, phase)
 }
@@ -2327,7 +2795,10 @@ func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid ui
 		health, maxHealth = motion.Health, motion.MaxHealth
 	}
 	key := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}
-	type variantKey struct{ auraState, dynamic, unit uint32 }
+	type variantKey struct {
+		auraState, dynamic, unit, npc, display, faction, bytes2 uint32
+		owner                                                   bool
+	}
 	variants := make(map[variantKey]*protocol.Packet, 4)
 	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, viewerGroupID uint64, pendingBind bool) *protocol.Packet {
 		auraState := s.creatureBuildAuraStateUpdateForTarget(key, health, maxHealth, viewerGUID)
@@ -2337,9 +2808,12 @@ func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid ui
 		}
 		variantFields[unitFieldAuraState] = auraState
 		if stored, ok := fields[unitFieldDynamicFlags]; ok {
-			flags := stored
+			// C++ strips the stored TAPPED bits unconditionally and
+			// rebuilds them from the loot recipient
+			// (Unit.cpp:13910-13920), the dynamic fan-out's leg.
+			flags := stored &^ (unitDynFlagTapped | unitDynFlagTappedByPlayer)
 			if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil && (motion.TapPlayerGUID != 0 || motion.TapGroupID != 0) {
-				flags = flags&^(unitDynFlagTapped|unitDynFlagTappedByPlayer) | unitDynFlagTapped
+				flags |= unitDynFlagTapped
 				if motion.TapPlayerGUID == viewerGUID || motion.TapGroupID != 0 && motion.TapGroupID == viewerGroupID {
 					flags |= unitDynFlagTappedByPlayer
 				}
@@ -2347,15 +2821,32 @@ func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid ui
 			if flags&unitDynFlagLootable != 0 && !s.creatureLootSparkleVisible(mapID, instanceID, guid, viewerGUID, viewerGroupID, pendingBind) {
 				flags &^= unitDynFlagLootable
 			}
+			flags = s.creatureDynamicFlagsTrackForViewer(mapID, instanceID, guid, viewerGUID, flags)
 			variantFields[unitFieldDynamicFlags] = flags
 		}
 		if stored, ok := fields[unitFieldFlags]; ok {
 			variantFields[unitFieldFlags] = s.unitFlagsForViewer(viewerGUID, stored)
 		}
-		cacheKey := variantKey{auraState, variantFields[unitFieldDynamicFlags], variantFields[unitFieldFlags]}
+		if stored, ok := fields[unitFieldNPCFlags]; ok {
+			variantFields[unitFieldNPCFlags] = s.creatureNPCFlagsForViewer(mapID, instanceID, guid, viewerGUID, stored)
+		}
+		if stored, ok := fields[unitFieldDisplayID]; ok {
+			variantFields[unitFieldDisplayID] = s.creatureDisplayIDForViewer(mapID, instanceID, guid, viewerGUID, stored)
+		}
+		if faction, bytes2, hasFaction, hasBytes2, adjusted := s.creatureFactionFieldsForViewer(mapID, instanceID, guid, viewerGUID, viewerGroupID, fields); adjusted {
+			if hasFaction {
+				variantFields[unitFieldFaction] = faction
+			}
+			if hasBytes2 {
+				variantFields[unitFieldBytes2] = bytes2
+			}
+		}
+		ownerGUID := s.creatureOwnerGUIDForValues(mapID, instanceID, guid)
+		cacheKey := variantKey{auraState, variantFields[unitFieldDynamicFlags], variantFields[unitFieldFlags], variantFields[unitFieldNPCFlags], variantFields[unitFieldDisplayID], variantFields[unitFieldFaction], variantFields[unitFieldBytes2], ownerGUID != 0 && viewerGUID == ownerGUID}
 		if packet, ok := variants[cacheKey]; ok {
 			return packet
 		}
+		variantFields = creatureFieldsForViewer(variantFields, viewerGUID, ownerGUID)
 		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
 		if err != nil {
 			packet = nil
@@ -2374,6 +2865,25 @@ func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid ui
 // and the one lock-held site carrying that flag deadlocked on the mask
 // path before this variant existed.
 func (s *Server) broadcastCreatureValuesUpdateAtInInstance(mapID, instanceID uint32, guid uint64, fields map[int]uint32, x, y, z float32, phase uint32) {
+	// Owner/private rows (Unit.cpp:13818-13840) cannot fan out raw:
+	// the owner resolution takes motionMu, which the caller holds, so
+	// they drop here instead of leaking to every viewer (the owner
+	// still reads them from the create block / next unlocked update).
+	for index := range fields {
+		if creatureFieldVisibility(index) != 0 {
+			public := make(map[int]uint32, len(fields))
+			for i, value := range fields {
+				if creatureFieldVisibility(i) == 0 {
+					public[i] = value
+				}
+			}
+			fields = public
+			break
+		}
+	}
+	if len(fields) == 0 {
+		return
+	}
 	packet, err := s.buildCreatureValuesUpdate(guid, fields)
 	if err != nil || packet == nil {
 		return

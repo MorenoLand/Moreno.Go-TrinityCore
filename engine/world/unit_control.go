@@ -378,6 +378,7 @@ func (s *session) setStunnedPlayer(apply bool) {
 		s.selection = 0
 		s.player.UnitFlags |= unitFlagStunned
 		s.rooted = true
+		s.rootedBitCleared = false
 		s.stripPlayerMovingFlags()
 		s.stopPlayerScriptSpline()
 		s.setStandState(0) // UNIT_STAND_STATE_STAND
@@ -418,6 +419,7 @@ func (s *session) setRootedPlayer(apply bool) {
 		// C++ order (Unit.cpp:11653-11679): RemoveUnitMovementFlag
 		// (MASK_MOVING) + ROOT, StopMoving, then the packet.
 		s.rooted = true
+		s.rootedBitCleared = false
 		s.stripPlayerMovingFlags()
 		s.stopPlayerScriptSpline()
 		s.sendForcedRootMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_ROOT), false)

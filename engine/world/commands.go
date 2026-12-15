@@ -168,8 +168,8 @@ func (s *session) sendPlayerUpdate() {
 		fields[unitFieldStat0+i] = s.player.Stats[i]
 		// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151) display split,
 		// recomputed with the stat fold in calculatePlayerStats.
-		fields[unitFieldPosStat0+i] = math.Float32bits(s.player.PosStatMods[i])
-		fields[unitFieldNegStat0+i] = math.Float32bits(s.player.NegStatMods[i])
+		fields[unitFieldPosStat0+i] = uint32(int32(s.player.PosStatMods[i]))
+		fields[unitFieldNegStat0+i] = uint32(int32(s.player.NegStatMods[i]))
 	}
 	for i, p := range s.player.Powers {
 		fields[unitFieldPower1+i] = p
@@ -193,8 +193,8 @@ func (s *session) sendPlayerUpdate() {
 	fields[unitFieldRangedAttackPowerMultiplier] = math.Float32bits(s.rangedAttackPowerAuraMultiplier() - 1)
 	resPos, resNeg := s.resistanceBuffModDisplay()
 	for i := 0; i < 7; i++ {
-		fields[unitFieldResistanceBuffModsPositive+i] = math.Float32bits(resPos[i])
-		fields[unitFieldResistanceBuffModsNegative+i] = math.Float32bits(resNeg[i])
+		fields[unitFieldResistanceBuffModsPositive+i] = uint32(int32(resPos[i]))
+		fields[unitFieldResistanceBuffModsNegative+i] = uint32(int32(resNeg[i]))
 	}
 	for i, sk := range s.player.Skills {
 		if i >= playerMaxSkills {
@@ -231,7 +231,38 @@ func (s *session) sendPlayerValuesUpdate(fields map[int]uint32) {
 	if s == nil || s.server == nil || s.player == nil || len(fields) == 0 {
 		return
 	}
-	packet, err := s.server.buildPlayerValuesUpdateForTarget(s.playerGUID, fields, true)
+	// Self-view BuildValuesUpdate arms (Unit.cpp:13873-13880,
+	// :13910-13929): a GM-mode player strips NOT_SELECTABLE from
+	// their own block too, tapped bits strip unconditionally, and
+	// TRACK_UNIT shows only when self cast the stalked aura. The
+	// broadcast below keeps the shared map; other viewers transform
+	// in broadcastPlayerValuesUpdateFromSession.
+	selfFields := fields
+	copied := false
+	if flags, has := fields[unitFieldFlags]; has && flags&unitFlagNotSelectable != 0 && sessionIsGameMasterOn(s) {
+		selfFields = make(map[int]uint32, len(fields))
+		for index, value := range fields {
+			selfFields[index] = value
+		}
+		copied = true
+		selfFields[unitFieldFlags] = flags &^ unitFlagNotSelectable
+	}
+	if dynFlags, has := fields[unitFieldDynamicFlags]; has && dynFlags&(unitDynFlagTrackUnit|unitDynFlagTapped|unitDynFlagTappedByPlayer) != 0 {
+		adjusted := dynFlags &^ (unitDynFlagTapped | unitDynFlagTappedByPlayer)
+		if !s.hasAuraTypeWithCaster(spellAuraModStalked, s.playerGUID) {
+			adjusted &^= unitDynFlagTrackUnit
+		}
+		if adjusted != dynFlags {
+			if !copied {
+				selfFields = make(map[int]uint32, len(fields))
+				for index, value := range fields {
+					selfFields[index] = value
+				}
+			}
+			selfFields[unitFieldDynamicFlags] = adjusted
+		}
+	}
+	packet, err := s.server.buildPlayerValuesUpdateForTarget(s.playerGUID, selfFields, true)
 	if err != nil || packet == nil {
 		return
 	}

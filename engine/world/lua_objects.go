@@ -881,32 +881,76 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// LAND_WALK broadcast. A motion that no longer resolves is a
 	// silent no-op (SetNativeDisplayId precedent).
 	methods["SetWaterWalk"] = func(_ context.Context, args []any) ([]any, error) {
-		enable := true
-		if len(args) >= 1 && args[0] != nil {
-			b, ok := args[0].(bool)
-			if !ok {
-				return nil, fmt.Errorf("SetWaterWalk requires a bool")
-			}
-			enable = b
-		}
+		enable := !(len(args) >= 1 && args[0] == false)
 		motion := s.luaCreatureMotion(state.GUID, state.Entry)
 		if motion == nil {
 			return nil, nil
 		}
-		s.server.motionMu.Lock()
-		if motion.WaterWalking == enable {
-			s.server.motionMu.Unlock()
+		s.server.creatureSetWaterWalking(motion, enable)
+		return nil, nil
+	}
+	// SetHover is Creature::SetHover (Creature.cpp:3105), the
+	// session-creature twin of the handler binding, via the shared
+	// creatureSetHover helper. Eluna defaults enable to true
+	// (CreatureMethods.h:1133). A motion that no longer resolves is a
+	// silent no-op (SetWaterWalk precedent above).
+	methods["SetHover"] = func(_ context.Context, args []any) ([]any, error) {
+		enable := !(len(args) >= 1 && args[0] == false)
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
 			return nil, nil
 		}
-		motion.WaterWalking = enable
-		mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
-		phase := motion.PhaseMask
-		s.server.motionMu.Unlock()
-		opcode := protocol.OpcodeSMSG_SPLINE_MOVE_LAND_WALK
-		if enable {
-			opcode = protocol.OpcodeSMSG_SPLINE_MOVE_WATER_WALK
+		s.server.creatureSetHover(motion, enable)
+		return nil, nil
+	}
+	// SetFeatherFall is Unit::SetFeatherFall (Unit.cpp:13767), the
+	// session-creature twin of the handler binding, via the shared
+	// creatureSetFeatherFall helper. A motion that no longer resolves
+	// is a silent no-op (SetWaterWalk precedent above).
+	methods["SetFeatherFall"] = func(_ context.Context, args []any) ([]any, error) {
+		enable := !(len(args) >= 1 && args[0] == false)
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return nil, nil
 		}
-		s.server.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, opcode, phase)
+		s.server.creatureSetFeatherFall(motion, enable)
+		return nil, nil
+	}
+	// SetDisableGravity is Creature::SetDisableGravity
+	// (Creature.cpp:3023), the session-creature twin of the handler
+	// binding, via creatureSetDisableGravity. Eluna CHECKVAL<bool>
+	// has no default: missing/nil reads false (enable gravity).
+	methods["SetDisableGravity"] = func(_ context.Context, args []any) ([]any, error) {
+		disable := len(args) >= 1 && args[0] != nil && args[0] != false
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return nil, nil
+		}
+		s.server.creatureSetDisableGravity(motion, disable)
+		return nil, nil
+	}
+	// SetCanFly is Creature::SetCanFly (Creature.cpp:3063), the
+	// session-creature twin of the handler binding, via
+	// creatureSetCanFly. Default true (SmartAI.h:185).
+	methods["SetCanFly"] = func(_ context.Context, args []any) ([]any, error) {
+		enable := !(len(args) >= 1 && args[0] == false)
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return nil, nil
+		}
+		s.server.creatureSetCanFly(motion, enable)
+		return nil, nil
+	}
+	// SetSwim is Creature::SetSwim (Creature.cpp:3049), the
+	// session-creature twin of the handler binding, via
+	// creatureSetSwim. Default true (SmartAI.h:189).
+	methods["SetSwim"] = func(_ context.Context, args []any) ([]any, error) {
+		enable := !(len(args) >= 1 && args[0] == false)
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return nil, nil
+		}
+		s.server.creatureSetSwim(motion, enable)
 		return nil, nil
 	}
 	// CanStartAttack is Creature::CanStartAttack (Creature.cpp:1960-2004),
@@ -4298,14 +4342,8 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// SetWalk is Creature::SetWalk (Creature.cpp:3012-3021), the
 	// session-creature twin of the handler binding.
 	methods["SetWalk"] = func(_ context.Context, args []any) ([]any, error) {
-		enable := true
-		if len(args) >= 1 {
-			b, ok := args[0].(bool)
-			if !ok {
-				return nil, fmt.Errorf("SetWalk requires a bool")
-			}
-			enable = b
-		}
+		// CHECKVAL<bool>(L, 2, true) twin: only literal false disables.
+		enable := !(len(args) >= 1 && args[0] == false)
 		motion := luaTapMotion()
 		if motion == nil {
 			return nil, nil

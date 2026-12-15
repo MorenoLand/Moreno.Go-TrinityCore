@@ -317,11 +317,10 @@ func (s *Server) luaSpawnSavedCreature(ctx context.Context, args scripting.Spawn
 		WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)),
 	}
 	s.applyCreatureMotionToSpawn(playerState{Map: args.MapID, InstanceID: args.InstanceID}, &spawn)
-	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, nil))
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-		s.broadcastCreatureCreateToVisibleSet(packet.Opcode, packet.Payload.Bytes(), args.MapID, args.InstanceID, spawn.X, spawn.Y, spawn.Z, &spawn, nil)
-	}
+	s.broadcastCreatureCreateToVisibleSetBuilt(args.MapID, args.InstanceID, spawn.X, spawn.Y, spawn.Z, &spawn, nil,
+		func(observer *session) (uint16, []byte) {
+			return creatureCreatePacketForObserver(ctx, spawn, observer)
+		})
 	return s.luaMotionCreature(motion)
 }
 

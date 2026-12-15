@@ -984,6 +984,7 @@ func (s *Server) applyVehicleImmunities(motion *creatureMotion) {
 	if rooted {
 		s.motionMu.Lock()
 		motion.ScriptRooted = true
+		motion.MoveRootBitCleared = false
 		s.motionMu.Unlock()
 	}
 }
@@ -4337,6 +4338,7 @@ func (s *session) setVehicleCharmState(ctx context.Context, baseGUID uint64) {
 	walkFlipped := false
 	if motion.Walking {
 		motion.Walking = false
+		syncCreatureMovementInfoFlag(motion, movementWalking, false)
 		walkFlipped = true
 	}
 	mapID, instanceID := motion.Map, motion.InstanceID
@@ -4356,6 +4358,7 @@ func (s *session) setVehicleCharmState(ctx context.Context, baseGUID uint64) {
 		s.player.CharmedGUID = baseGUID
 	}
 	if walkFlipped {
+		srv.broadcastCreatureSplineMove(mapID, instanceID, motion.X, motion.Y, baseGUID, protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE, motion.PhaseMask)
 		srv.sendMovementFlagUpdate(motion, false)
 	}
 	if !already {
@@ -4428,6 +4431,7 @@ func (s *session) clearVehicleCharmState(ctx context.Context, baseGUID uint64) {
 	walkRestored := false
 	if motion.Walking != motion.CharmWasWalking {
 		motion.Walking = motion.CharmWasWalking
+		syncCreatureMovementInfoFlag(motion, movementWalking, motion.Walking)
 		walkRestored = true
 	}
 	motion.CharmUnitFlags = 0
@@ -4468,6 +4472,11 @@ func (s *session) clearVehicleCharmState(ctx context.Context, baseGUID uint64) {
 	srv.removeThreatVictimFromAllLists(mapID, instanceID, baseGUID)
 	srv.broadcastThreatClearInInstance(mapID, instanceID, x, y, z, baseGUID, phase)
 	if walkRestored {
+		opcode := protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE
+		if motion.Walking {
+			opcode = protocol.OpcodeSMSG_SPLINE_MOVE_SET_WALK_MODE
+		}
+		srv.broadcastCreatureSplineMove(mapID, instanceID, x, y, baseGUID, opcode, phase)
 		srv.sendMovementFlagUpdate(motion, true)
 	}
 	srv.smartOnCharmed(ctx, motion, false)

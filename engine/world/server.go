@@ -785,6 +785,11 @@ type session struct {
 	// script-held root from a stun-held one when deciding whether
 	// to send the unroot packet (Unit::SetStunned, Unit.cpp:11617).
 	rootedByScript bool
+	// rootedBitCleared: .debug moveflags wholesale overwrite dropped
+	// the ROOT bit while the controlled state stands (cs_debug.cpp:
+	// 1290-1291); movementInfoForCreate suppresses its derived ROOT
+	// bit until a root apply re-sets it.
+	rootedBitCleared bool
 	// forcedSpeedChanges mirrors Player::m_forced_speed_changes (Player.h:2023):
 	// pending forced-speed-change ACKs per UnitMoveType, incremented for every
 	// real SMSG_FORCE_*_SPEED_CHANGE sent.
@@ -861,7 +866,7 @@ type session struct {
 	isMoving                  bool
 	isFalling                 bool
 	isFallingFar              bool // MOVEMENTFLAG_FALLING_FAR (UnitDefines.h:236): the STUCK-spell movement exemptions key on this flag exactly (Spell.cpp:3814, 5319)
-	runtimeCanFly             bool // last flight state sent by sendRuntimeFlightState; its true→false transition starts the MoveFall leg
+	runtimeCanFly             bool // last flight state sent by sendRuntimeFlightStateMode; its true→false transition starts the MoveFall leg
 	lastMovementInfo          movementInfo
 	lastMovementInfoSet       bool
 	transportContactProbeGUID uint64

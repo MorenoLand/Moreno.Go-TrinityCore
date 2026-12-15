@@ -2417,14 +2417,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// the flag in the sanitize gate while a water-walk aura stands
 	// (the aura leg re-asserts on its own packets).
 	methods["SetWaterWalk"] = func(_ context.Context, args []any) ([]any, error) {
-		enable := true
-		if len(args) >= 1 && args[0] != nil {
-			b, ok := args[0].(bool)
-			if !ok {
-				return nil, fmt.Errorf("SetWaterWalk requires a bool")
-			}
-			enable = b
-		}
+		enable := !(len(args) >= 1 && args[0] == false)
 		if s == nil || s.player == nil {
 			return nil, nil
 		}
@@ -2460,13 +2453,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// packets without an aura (WorldSession.cpp:967-968), Go honors the
 	// slot instead, the WaterWalking exception's precedent.
 	methods["SetHover"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("SetHover requires a bool, got no args")
-		}
-		enable, ok := args[0].(bool)
-		if !ok {
-			return nil, fmt.Errorf("SetHover requires a bool")
-		}
+		// Eluna's creature SetHover defaults enable to true
+		// (CreatureMethods.h:1133); the player twin keeps the
+		// default and the lua_toboolean coercion.
+		enable := !(len(args) >= 1 && args[0] == false)
 		if s == nil || s.player == nil {
 			return nil, nil
 		}

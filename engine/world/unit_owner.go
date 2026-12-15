@@ -37,8 +37,7 @@ func motionOwnerGUID(motion *creatureMotion) uint64 {
 // DELTA: owner fields Go does not model on the motion (power-regen
 // modifiers, pos/neg stat and resistance buff mods, attack-power
 // mods/multiplier, ranged damage, power-cost modifiers, base health)
-// stay out of the notify block; the NPC-flags spellclick mask is not
-// applied per owner.
+// stay out of the notify block.
 func (s *Server) setCreatureOwnerGUID(motion *creatureMotion, owner uint64) {
 	if s == nil || motion == nil {
 		return
@@ -113,6 +112,25 @@ func (s *Server) creatureOwnerNotifyFields(motion *creatureMotion) map[int]uint3
 		minDmg = (minDmg + flat) * pct
 		maxDmg = (maxDmg + flat) * pct
 	}
+	// The notify block is a full BuildValuesUpdate for the owner
+	// (Unit.cpp:5971-5994), so the dynamic/NPC words carry the
+	// per-viewer transforms (Unit.cpp:13844-13854, :13908-13931),
+	// not the stored raw words.
+	dynFlags := motion.DynamicFlags &^ (unitDynFlagTapped | unitDynFlagTappedByPlayer)
+	var ownerGroupID uint64
+	if ownerSess := s.findSessionByGUID(owner); ownerSess != nil {
+		ownerGroupID = ownerSess.groupID
+	}
+	if motion.TapPlayerGUID != 0 || motion.TapGroupID != 0 {
+		dynFlags |= unitDynFlagTapped
+		if motion.TapPlayerGUID == owner || motion.TapGroupID != 0 && motion.TapGroupID == ownerGroupID {
+			dynFlags |= unitDynFlagTappedByPlayer
+		}
+	}
+	if dynFlags&unitDynFlagLootable != 0 && !s.creatureLootSparkleVisible(motion.Map, motion.InstanceID, motion.GUID, owner, ownerGroupID, false) {
+		dynFlags &^= unitDynFlagLootable
+	}
+	dynFlags = s.creatureDynamicFlagsTrackForViewer(motion.Map, motion.InstanceID, motion.GUID, owner, dynFlags)
 	fields := map[int]uint32{
 		unitFieldSummonedBy:      uint32(owner),
 		unitFieldSummonedBy + 1:  uint32(owner >> 32),
@@ -120,8 +138,8 @@ func (s *Server) creatureOwnerNotifyFields(motion *creatureMotion) map[int]uint3
 		unitFieldMaxDamage:       math.Float32bits(float32(maxDmg)),
 		unitFieldPetExperience:   motion.Experience,
 		unitFieldPetNextLevelExp: motion.PetNextLevelXP,
-		unitFieldDynamicFlags:    motion.DynamicFlags,
-		unitFieldNPCFlags:        motion.NPCFlags,
+		unitFieldDynamicFlags:    dynFlags,
+		unitFieldNPCFlags:        s.creatureNPCFlagsForViewer(motion.Map, motion.InstanceID, motion.GUID, owner, motion.NPCFlags),
 	}
 	for i := 0; i < 5; i++ {
 		fields[unitFieldStat0+i] = motion.Stats[i]
@@ -166,7 +184,7 @@ func (s *session) setPlayerOwnerGUID(owner uint64) {
 	if !atClient {
 		return
 	}
-	packet, err := s.server.buildPlayerValuesUpdate(s.playerGUID, s.playerOwnerNotifyFields())
+	packet, err := s.server.buildPlayerValuesUpdate(s.playerGUID, s.playerOwnerNotifyFields(owner))
 	if err != nil || packet == nil {
 		return
 	}
@@ -177,8 +195,16 @@ func (s *session) setPlayerOwnerGUID(owner uint64) {
 // creatureOwnerNotifyFields over playerState. The damage fields compose
 // the TOTAL_VALUE/TOTAL_PCT aura legs live (playerDamageDisplayRanges),
 // matching Unit::UpdateDamagePhysical's baked fields.
-func (s *session) playerOwnerNotifyFields() map[int]uint32 {
+func (s *session) playerOwnerNotifyFields(owner uint64) map[int]uint32 {
 	state := s.player
+	// Full BuildValuesUpdate for the owner (Unit.cpp:5971-5994): the
+	// dynamic word carries the per-viewer transform
+	// (Unit.cpp:13910-13929) — tapped bits strip, TRACK_UNIT only
+	// for the stalked aura's caster.
+	dynFlags := state.DynamicFlags &^ (unitDynFlagTapped | unitDynFlagTappedByPlayer)
+	if !s.hasAuraTypeWithCaster(spellAuraModStalked, owner) {
+		dynFlags &^= unitDynFlagTrackUnit
+	}
 	minDmg, maxDmg, minOffDmg, maxOffDmg, minRangedDmg, maxRangedDmg := s.playerDamageDisplayRanges(context.Background())
 	apBase, apMods := s.attackPowerFieldSplit(false)
 	rapBase, rapMods := s.attackPowerFieldSplit(true)
@@ -191,7 +217,7 @@ func (s *session) playerOwnerNotifyFields() map[int]uint32 {
 		unitFieldMaxOffhandDamage:      math.Float32bits(maxOffDmg),
 		unitFieldPetExperience:         0,
 		unitFieldPetNextLevelExp:       0,
-		unitFieldDynamicFlags:          state.DynamicFlags,
+		unitFieldDynamicFlags:          dynFlags,
 		unitFieldNPCFlags:              0,
 		unitFieldBaseHealth:            maxUint32(state.MaxHealth, 1),
 		unitFieldAttackPower:           uint32(apBase),
@@ -204,8 +230,8 @@ func (s *session) playerOwnerNotifyFields() map[int]uint32 {
 	}
 	for i := 0; i < 5; i++ {
 		fields[unitFieldStat0+i] = state.Stats[i]
-		fields[unitFieldPosStat0+i] = math.Float32bits(state.PosStatMods[i])
-		fields[unitFieldNegStat0+i] = math.Float32bits(state.NegStatMods[i])
+		fields[unitFieldPosStat0+i] = uint32(int32(state.PosStatMods[i]))
+		fields[unitFieldNegStat0+i] = uint32(int32(state.NegStatMods[i]))
 	}
 	for i := 1; i < 7; i++ {
 		fields[unitFieldResistances+i] = state.Resistances[i]

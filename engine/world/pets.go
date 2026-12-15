@@ -916,7 +916,13 @@ func (s *session) getPetAttributes(ctx context.Context, entry, level uint32, pet
 	return attributes
 }
 
-func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64, pvpFlags uint8) []byte {
+func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64, pvpFlags uint8, movementFlags, movementFlagsExtra uint32) []byte {
+	return buildPetUpdateForViewer(petGUID, petNumber, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, attributes, curHappiness, ownerGUID, faction, petType, createdBySpell, petExperience, petNextLevelXP, boundingRadius, combatReach, scale, x, y, z, o, apBase, apMods, apMult, minDmg, maxDmg, permanent, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, pvpFlags, movementFlags, movementFlagsExtra, true)
+}
+
+// buildPetUpdateForViewer: UF_FLAG_OWNER fields (stats, AP, damage,
+// pet XP) reach only the owner viewer (Unit.cpp:13824-13825).
+func buildPetUpdateForViewer(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64, pvpFlags uint8, movementFlags, movementFlagsExtra uint32, ownerViewer bool) []byte {
 	values := make([]uint32, creatureValuesCount)
 	values[0] = uint32(petGUID)
 	values[1] = uint32(petGUID >> 32)
@@ -1005,23 +1011,32 @@ func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, model
 
 	mask := protocol.NewUpdateMask(len(values))
 	for index, value := range values {
-		if value != 0 {
-			_ = mask.Set(index)
+		// DYNAMIC fields (79/82) forced even at zero (Object.cpp:76).
+		// This create goes to the owner, so UF_FLAG_OWNER fields ride
+		// along; private-only fields (e.g. RANGEDATTACKTIME) do not
+		// (Unit.cpp:13818-13840).
+		if value == 0 && index != unitFieldDynamicFlags && index != unitFieldNPCFlags {
+			continue
 		}
+		if creatureFieldVisibility(index) == 2 {
+			continue
+		}
+		if !ownerViewer && creatureFieldVisibility(index) == 1 {
+			continue
+		}
+		_ = mask.Set(index)
 	}
 	block := protocol.NewBuffer(256)
 	block.WriteU8(protocol.UpdateCreateObject2)
 	block.WritePackedGUID(petGUID)
 	block.WriteU8(3) // Type: Unit
 	block.WriteU16(creatureUpdateFlags)
-	block.WriteU32(0)
-	block.WriteU16(0)
-	block.WriteU32(gameTimeMS()) // Unit::BuildMovementPacket game time (Unit.cpp:13278)
-	block.WriteF32(x)
-	block.WriteF32(y)
-	block.WriteF32(z)
-	block.WriteF32(o)
-	block.WriteU32(0)
+	// Unit::BuildMovementPacket live word (Unit.cpp:13274-13277),
+	// spline bit masked by the caller (no create spline leg).
+	writeRawMovementInfo(block, movementInfo{
+		Flags: movementFlags, Flags2: uint16(movementFlagsExtra), Time: gameTimeMS(),
+		X: x, Y: y, Z: z, Orientation: o,
+	})
 	for _, speed := range []float32{2.5, 7.0, 4.5, 4.722222, 2.5, 7.0, 4.5, 3.141594, 3.14} {
 		block.WriteF32(speed)
 	}
@@ -1385,6 +1400,8 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 	}
 
 	var updateBlock []byte
+	var updateBlockNonOwner []byte
+	var critterSpawn *creatureSpawn
 	if critter {
 		stats := s.server.loadCreatureStats(ctx, entry)
 		var npcFlags, dynamicFlags, rangeAttack int64
@@ -1401,7 +1418,9 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 		// (Unit.cpp:6089-6090) rides Bytes2 byte 1 the same way; the
 		// critter has no motion record, so later PvP/FFA fan-outs
 		// cannot reach it (a Go model delta, not a C++ one).
-		updateBlock = buildCreatureUpdate(ctx, creatureSpawn{GUID: uint32(petGUID), RawGUID: petGUID, Entry: entry, Map: s.player.Map, X: petX, Y: petY, Z: petZ, Orientation: petO, Model: modelID, Faction: faction, NPCFlags: uint32(npcFlags), UnitFlags: stats.UnitFlags | unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, DynamicFlags: uint32(dynamicFlags), CreatedBySpell: uint32(createdBySpell), OwnerGUID: s.playerGUID, Level: stats.Level, Health: stats.Health, MaxHealth: stats.MaxHealth, Scale: float32(scale), HoverHeight: float32(hoverHeight), BoundingRadius: petBoundingRadius, CombatReach: petCombatReach, WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)), AttackTime: stats.AttackTime, RangedAttack: uint32(rangeAttack), Bytes2: uint32(s.player.PVPFlags) << 8, pvpFlagsKnown: true}, s)
+		spawn := creatureSpawn{GUID: uint32(petGUID), RawGUID: petGUID, Entry: entry, Map: s.player.Map, X: petX, Y: petY, Z: petZ, Orientation: petO, Model: modelID, Faction: faction, NPCFlags: uint32(npcFlags), UnitFlags: stats.UnitFlags | unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, DynamicFlags: uint32(dynamicFlags), CreatedBySpell: uint32(createdBySpell), OwnerGUID: s.playerGUID, Level: stats.Level, Health: stats.Health, MaxHealth: stats.MaxHealth, Scale: float32(scale), HoverHeight: float32(hoverHeight), BoundingRadius: petBoundingRadius, CombatReach: petCombatReach, WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)), AttackTime: stats.AttackTime, RangedAttack: uint32(rangeAttack), Bytes2: uint32(s.player.PVPFlags) << 8, pvpFlagsKnown: true}
+		critterSpawn = &spawn
+		updateBlock = buildCreatureUpdate(ctx, spawn, s)
 	} else {
 		attributes := s.getPetAttributes(ctx, entry, level, uint8(petType))
 		// The UNIT_FIELD_STAT0+index broadcast carries the aura-fed stats
@@ -1486,7 +1505,17 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 			rangedAttackFactor = s.server.creatureRangedAttackTimeFactor(petKey)
 			castFactor = s.server.creatureCastingSpeedCastFactor(petKey) * s.server.creatureCombatSlowCastFactor(petKey)
 		}
-		updateBlock = buildPetUpdate(petGUID, petID, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, s.player.PVPFlags)
+		var petMoveFlags, petMoveFlagsExtra uint32
+		if s.server != nil && s.player != nil {
+			if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, petGUID); motion != nil {
+				s.server.motionMu.Lock()
+				petMoveFlags, petMoveFlagsExtra = debugCreatureMovementFlags(motion)
+				s.server.motionMu.Unlock()
+				petMoveFlags &^= debugMoveFlagSplineEnabled
+			}
+		}
+		updateBlockNonOwner = buildPetUpdateForViewer(petGUID, petID, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, s.player.PVPFlags, petMoveFlags, petMoveFlagsExtra, false)
+		updateBlock = buildPetUpdate(petGUID, petID, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, s.player.PVPFlags, petMoveFlags, petMoveFlagsExtra)
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(updateBlock)
@@ -1500,7 +1529,19 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 			petStats := s.server.loadCreatureStats(ctx, entry)
 			filterSpawn := creatureSpawn{Entry: entry, X: petX, Y: petY, Z: petZ, PhaseMask: s.currentPlayerPhaseMask(),
 				NPCFlags: petStats.NPCFlags, FlagsExtra: petStats.FlagsExtra, TypeFlags: petStats.TypeFlags}
-			s.server.broadcastCreatureCreateToVisibleSetFromSession(s, packet.Opcode, packet.Payload.Bytes(), &filterSpawn)
+			s.server.broadcastCreatureCreateToVisibleSetFromSessionBuilt(s, &filterSpawn,
+				func(observer *session) (uint16, []byte) {
+					if critterSpawn != nil {
+						return creatureCreatePacketForObserver(ctx, *critterSpawn, observer)
+					}
+					updates := protocol.NewUpdateData()
+					updates.AddUpdateBlock(updateBlockNonOwner)
+					pkt, err := updates.BuildPacket(0)
+					if err != nil || pkt == nil {
+						return 0, nil
+					}
+					return pkt.Opcode, pkt.Payload.Bytes()
+				})
 		}
 	}
 
@@ -1703,6 +1744,23 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 	s.server.auraMu.Unlock()
 	if len(loaded) == 0 {
 		return
+	}
+	// Pet::_LoadAuras (Pet.cpp:1216-1290) ApplyForTargets runs the
+	// full handler dispatch, so restored movement/control auras set
+	// their latches (104/105/106/201/207) like a live apply; the
+	// records are stored first, the funnel's post-store contract.
+	if motion := s.server.findCreatureMotion(petKey.Map, petKey.InstanceID, petKey.GUID); motion != nil {
+		for _, aura := range loaded {
+			spell, found, err := s.server.Data.Spell(aura.SpellID)
+			if err != nil || !found {
+				continue
+			}
+			for i, eff := range spell.Effects {
+				if aura.EffectMask&(1<<uint(i)) != 0 {
+					s.server.applyCreatureControlAuraEffect(motion, eff.Aura)
+				}
+			}
+		}
 	}
 	// Guardian::UpdateStats on pet aura load (StatSystem.cpp:1266-1282): the
 	// DB-restored auras apply through the same UpdateStats path as live

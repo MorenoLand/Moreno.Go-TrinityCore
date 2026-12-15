@@ -2678,11 +2678,31 @@ func (s *session) broadcastLoginMovementState(opcode protocol.Opcode, movementFl
 	} else {
 		info.Flags = info.Flags&^stateFlag | movementFlags&stateFlag
 	}
+	if opcode == protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY && movementFlags&0x01000000 != 0 {
+		// Unit::SetCanFly(true) clears FALLING (Unit.cpp:13748).
+		info.Flags &^= movementFalling
+	}
 	if s.player.TransportGUID != 0 {
 		info.Flags |= movementOnTransport
 	}
 	info.Time = gameTimeMS()
 	s.setLastMovementInfo(info)
+	packet := protocol.NewBuffer(112)
+	writeMovementInfo(packet, info)
+	s.server.broadcastToVisibleSetFromSession(s, uint16(opcode), packet.Bytes())
+}
+
+// broadcastMovementStatePacketOnly is the packetOnly broadcast leg
+// (Player::SetCanFly(true, true), Player.cpp:26862-26867, from
+// KnockbackFrom Unit.cpp:12542): MSG_MOVE_UPDATE_CAN_FLY carrying the
+// untouched movement word — CAN_FLY is not forced in, FALLING is not
+// cleared, and the word is not banked.
+func (s *session) broadcastMovementStatePacketOnly(opcode protocol.Opcode) {
+	if s == nil || s.server == nil || s.player == nil || opcode == 0 {
+		return
+	}
+	info := s.movementInfoForCreate(*s.player)
+	info.Time = gameTimeMS()
 	packet := protocol.NewBuffer(112)
 	writeMovementInfo(packet, info)
 	s.server.broadcastToVisibleSetFromSession(s, uint16(opcode), packet.Bytes())

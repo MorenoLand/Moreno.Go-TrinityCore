@@ -602,6 +602,13 @@ func (s *session) handleMoveSetCanFlyAck(payload []byte) bool {
 	if !s.controlsVehicle() && !possessedMover {
 		s.isFalling = info.Flags&movementFalling != 0
 		s.isFallingFar = info.Flags&movementFallingFar != 0
+		// Same single-word model for the can-fly latch and the
+		// player status latches: the acked (sanitized) word is what
+		// the next SetCanFly/SetHover early-false reads in C++.
+		s.runtimeCanFly = info.Flags&movementCanFly != 0
+		s.player.WaterWalking = info.Flags&movementWaterWalking != 0
+		s.player.FeatherFalling = info.Flags&movementFallingSlow != 0
+		s.player.Hovering = info.Flags&movementHover != 0
 	}
 	return true
 }
@@ -1673,7 +1680,7 @@ func (s *session) movementInfoForCreate(state playerState) movementInfo {
 		info.Flags &^= movementOnTransport
 		info.Transport = nil
 	}
-	if s != nil && s.rooted {
+	if s != nil && s.rooted && !s.rootedBitCleared {
 		info.Flags |= movementRoot
 		// RemoveUnitMovementFlag(MASK_MOVING) twin on the create leg:
 		// a banked pre-root movement packet must not resurrect the
@@ -2227,6 +2234,16 @@ func (s *Server) creatureIsSeerAlwaysVisibleTarget(seer *session, farsightGUID, 
 }
 
 func (s *Server) broadcastCreatureCreateToVisibleSet(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, spawn *creatureSpawn, source *session) {
+	s.broadcastCreatureCreateToVisibleSetBuilt(mapID, instanceID, cx, cy, cz, spawn, source,
+		func(*session) (uint16, []byte) { return opcode, payload })
+}
+
+// broadcastCreatureCreateToVisibleSetBuilt rebuilds the create block
+// per recipient: Unit::BuildValuesUpdate (Unit.cpp:13807) is
+// target-relative (OWNER fields, GM NOT_SELECTABLE strip, spellclick
+// mask, tapped/lootable/track rebuild, trigger display), so a shared
+// owner-built or observer-less payload leaks/drops those legs.
+func (s *Server) broadcastCreatureCreateToVisibleSetBuilt(mapID, instanceID uint32, cx, cy, cz float32, spawn *creatureSpawn, source *session, build func(*session) (uint16, []byte)) {
 	if s == nil {
 		return
 	}
@@ -2289,6 +2306,10 @@ func (s *Server) broadcastCreatureCreateToVisibleSet(opcode uint16, payload []by
 				continue
 			}
 		}
+		opcode, payload := build(r.sess)
+		if payload == nil {
+			continue
+		}
 		_ = r.sess.write(opcode, payload, true)
 		r.sess.sendCreatureAurasForTarget(mapID, instanceID, creatureGUID)
 	}
@@ -2309,6 +2330,27 @@ func (s *Server) broadcastCreatureCreateToVisibleSetFromSession(sess *session, o
 		return
 	}
 	s.broadcastCreatureCreateToVisibleSet(opcode, payload, sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, spawn, sess)
+}
+
+// broadcastCreatureCreateToVisibleSetFromSessionBuilt is the
+// per-recipient-rebuild twin of the FromSession fan-out (pet/totem
+// creates, whose owner-built block must not leak OWNER fields).
+func (s *Server) broadcastCreatureCreateToVisibleSetFromSessionBuilt(sess *session, spawn *creatureSpawn, build func(*session) (uint16, []byte)) {
+	if s == nil || sess == nil || sess.player == nil {
+		return
+	}
+	s.broadcastCreatureCreateToVisibleSetBuilt(sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, spawn, sess, build)
+}
+
+// creatureCreatePacketForObserver builds one observer's create packet.
+func creatureCreatePacketForObserver(ctx context.Context, spawn creatureSpawn, observer *session) (uint16, []byte) {
+	updates := protocol.NewUpdateData()
+	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, observer))
+	packet, err := updates.BuildPacket(0)
+	if err != nil || packet == nil {
+		return 0, nil
+	}
+	return packet.Opcode, packet.Payload.Bytes()
 }
 
 // broadcastGameObjectCreateToVisibleSet is the dynamic-GO-create twin of

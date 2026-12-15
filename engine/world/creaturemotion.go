@@ -205,6 +205,7 @@ type creatureMotion struct {
 	FallingFar            bool                // MOVEMENTFLAG_FALLING_FAR live value (Unit.cpp:13314): the second flag leg of Unit::IsFalling, folded into creatureIsFalling. MoveFall launches set FALLING only; FALLING_FAR arrives via possessed/driven movement acks (setCreatureMovementInfo/setCreatureMovementFlags sync the latch).
 	MoveFlagsRaw          uint32              // unhandled movement-flag bits stored by .debug moveflags (cs_debug.cpp:1251): the SetUnitMovementFlags word minus the handled set; folded into the moveflags display, never read by engine gates
 	MoveFlagsExtra        uint32              // MovementFlags2 extra flags stored by .debug moveflags (SetExtraUnitMovementFlags twin); display only
+	MoveRootBitCleared    bool                // .debug moveflags wholesale overwrite (cs_debug.cpp:1290-1291) dropped the ROOT bit while the controlled state stands; the fold suppresses its derived ROOT bit until a root apply re-sets it
 	DebugAuraStateMask    uint32              // .debug setaurastate override bits (Unit::ModifyAuraState twin): ORed into creatureAuraStateMask except the health-derived bits, which Unit::Update re-derives every tick
 	AuraStatePrevMask     uint32              // pet aura-state mask at the last updateAuraStateTransitions tick; transitions fire the ModifyAuraState legs (Unit.cpp:5880)
 	AuraStatePrevKnown    bool                // AuraStatePrevMask seeded (first tick after spawn fires no legs; spawn passive casts already ran)
@@ -3543,6 +3544,23 @@ func (s *Server) findCreatureMotion(mapID, instanceID uint32, guid uint64) *crea
 	return s.findCreatureMotionLocked(mapID, instanceID, guid)
 }
 
+// syncCreatureLatchesFromFlags back-fills the latch bools from an
+// acked movement word: C++ keeps one m_movementInfo word and the
+// setters early-false against it (Unit.cpp:13700-13805), so an ack
+// clearing CAN_FLY/HOVER must clear the Go latch too or the next
+// apply early-outs where C++ re-flips. Caller holds motionMu.
+func syncCreatureLatchesFromFlags(motion *creatureMotion, flags uint32) {
+	motion.Walking = flags&movementWalking != 0
+	motion.GravityDisabled = flags&movementDisableGravity != 0
+	motion.Swimming = flags&movementSwimming != 0
+	motion.Flying = flags&movementCanFly != 0
+	motion.WaterWalking = flags&movementWaterWalking != 0
+	motion.FeatherFalling = flags&movementFallingSlow != 0
+	motion.Hovering = flags&movementHover != 0
+	motion.Falling = flags&movementFalling != 0
+	motion.FallingFar = flags&movementFallingFar != 0
+}
+
 // setCreatureMovementInfo stores a wholesale movement packet on a creature
 // motion (MovementHandler.cpp:389: mover->m_movementInfo = movementInfo).
 func (s *Server) setCreatureMovementInfo(mapID, instanceID uint32, guid uint64, info movementInfo) {
@@ -3557,12 +3575,7 @@ func (s *Server) setCreatureMovementInfo(mapID, instanceID uint32, guid uint64, 
 	defer s.motionMu.Unlock()
 	if motion := s.findCreatureMotionLocked(mapID, instanceID, guid); motion != nil {
 		motion.MovementInfo, motion.MovementInfoSet = info, true
-		// m_movementInfo is the single store Unit::IsFalling reads
-		// (Unit.cpp:13313-13316); the acked FALLING/FALLING_FAR bits
-		// must reach the latch creatureIsFalling reads, or a
-		// possessed/driven creature acking a fall reads not-falling.
-		motion.Falling = info.Flags&movementFalling != 0
-		motion.FallingFar = info.Flags&movementFallingFar != 0
+		syncCreatureLatchesFromFlags(motion, info.Flags)
 	}
 }
 
@@ -3578,8 +3591,7 @@ func (s *Server) setCreatureMovementFlags(mapID, instanceID uint32, guid uint64,
 	if motion := s.findCreatureMotionLocked(mapID, instanceID, guid); motion != nil {
 		motion.MovementInfo.Flags = flags
 		motion.MovementInfoSet = true
-		motion.Falling = flags&movementFalling != 0
-		motion.FallingFar = flags&movementFallingFar != 0
+		syncCreatureLatchesFromFlags(motion, flags)
 	}
 }
 
@@ -5349,6 +5361,7 @@ func (s *Server) startCreatureWaypoint(ctx context.Context, motion *creatureMoti
 	clearWalk := motion.Walking && defaultReplaceActive(motion)
 	if clearWalk {
 		motion.Walking = false
+		syncCreatureMovementInfoFlag(motion, movementWalking, false)
 	}
 	mapID, instanceID, x, y, guid, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, motion.PhaseMask
 	s.motionMu.Unlock()
@@ -5396,6 +5409,7 @@ func (s *Server) startCreaturePath(ctx context.Context, motion *creatureMotion, 
 	clearWalk := motion.Walking && defaultReplaceActive(motion)
 	if clearWalk {
 		motion.Walking = false
+		syncCreatureMovementInfoFlag(motion, movementWalking, false)
 	}
 	mapID, instanceID, x, y, guid, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, motion.PhaseMask
 	s.motionMu.Unlock()
@@ -6516,6 +6530,7 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	walkFlipped := false
 	if motion.Walking {
 		motion.Walking = false
+		syncCreatureMovementInfoFlag(motion, movementWalking, false)
 		walkFlipped = true
 	}
 	// Unit::SetCharmedBy (Unit.cpp:11798-11799) CastStops before
@@ -6650,6 +6665,9 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 		s.broadcastMonsterMoveStopInInstance(mapID, motion.InstanceID, rawGUID, charmStopX, charmStopY, charmStopZ, motion.PhaseMask, motion.TransportGUID)
 	}
 	if walkFlipped {
+		// Creature::SetWalk virtual dispatch also emits the spline
+		// run-mode packet (Creature.cpp:3012-3021).
+		s.broadcastCreatureSplineMove(mapID, motion.InstanceID, motion.X, motion.Y, rawGUID, protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE, motion.PhaseMask)
 		s.sendMovementFlagUpdate(motion, false)
 	}
 	// SmartAI::OnCharmed (SmartAI.cpp:672-705): a charmed escort ends its
@@ -6809,6 +6827,7 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	walkRestored := false
 	if motion.Walking != motion.CharmWasWalking {
 		motion.Walking = motion.CharmWasWalking
+		syncCreatureMovementInfoFlag(motion, movementWalking, motion.Walking)
 		walkRestored = true
 	}
 	if !guardian {
@@ -6963,6 +6982,11 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 		}
 	}
 	if walkRestored {
+		opcode := protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE
+		if motion.Walking {
+			opcode = protocol.OpcodeSMSG_SPLINE_MOVE_SET_WALK_MODE
+		}
+		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, rawGUID, opcode, phase)
 		s.sendMovementFlagUpdate(motion, true)
 	}
 	s.removeThreatVictimFromAllLists(mapID, instanceID, rawGUID)
@@ -9251,6 +9275,7 @@ func (s *Server) launchCreatureFallSplineAllowDead(motion *creatureMotion, destX
 	// that clears the marker above, so it is set here and cleared only by
 	// the UpdateMovementFlags fold (grounded / fly / gravity-disable legs).
 	motion.Falling = true
+	syncCreatureMovementInfoFlag(motion, movementFalling, true)
 	motion.ScriptMoveType = movementGeneratorEffect
 	motion.ScriptMoveExplicitSpeed = 0
 	motion.ScriptMovePointID = id
@@ -10184,6 +10209,9 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 			// as the else-if chain guard: exactly one arm runs.
 			if st := s.smartStateFor(ctx, motion); st != nil && st.escortState&smartEscortEscorting != 0 {
 				st.escortState |= smartEscortReturning
+				// ReturnToLastOOCPos SetWalk(false) (SmartAI.cpp:280):
+				// clears the persistent flag + run-mode packet.
+				s.creatureSetWalk(motion, false)
 				if !s.launchCreatureScriptSpline(motion, motion.HomeX, motion.HomeY, motion.HomeZ, false, movementGeneratorPoint, smartEscortLastOOCPoint, false) {
 					// MoveSplineInit::Launch validation failed (speed
 					// below 0.001): no spline, and the point generator
@@ -10405,6 +10433,7 @@ func applyCreatureAddonToMotion(motion *creatureMotion, addon creatureAddonRow) 
 		// creature skips that update, so only this arm can hover it.
 		if motion.MoveGround == 2 || motion.Hovering {
 			motion.Hovering = true
+			syncCreatureMovementInfoFlag(motion, movementHover, true)
 		}
 	}
 	motion.bytes1Cache = addon.Bytes1 &^ 0xFF00
@@ -12896,33 +12925,47 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				if motion.MoveFlight == 2 { // CreatureFlightMovementType::CanFly
 					if !motion.Flying {
 						motion.Flying = true
+						syncCreatureMovementInfoFlag(motion, movementCanFly, true)
 						// Unit::SetCanFly(true) clears FALLING (Unit.cpp:13748).
 						motion.Falling = false
+						motion.MoveFlagsRaw &^= movementFalling
+						syncCreatureMovementInfoFlag(motion, movementFalling, false)
 						s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_SET_FLYING, motion.PhaseMask)
 					}
 				} else if !motion.GravityDisabled { // DisableGravity
 					motion.GravityDisabled = true
+					syncCreatureMovementInfoFlag(motion, movementDisableGravity, true)
 					// Unit::SetDisableGravity(true) clears FALLING (Unit.cpp:13720).
 					motion.Falling = false
+					motion.MoveFlagsRaw &^= movementFalling
+					syncCreatureMovementInfoFlag(motion, movementFalling, false)
 					s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_GRAVITY_DISABLE, motion.PhaseMask)
 				}
 				if !hasHoverAura && motion.Hovering {
 					motion.Hovering = false
-					s.creatureHoverHeightFold(motion, false, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID, motion.HoverHeight, motion.Health > 0)
+					syncCreatureMovementInfoFlag(motion, movementHover, false)
+					s.creatureHoverHeightFold(motion, false, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID, motion.HoverHeight)
 					s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_HOVER, motion.PhaseMask)
 				}
 			} else {
 				if motion.Flying {
 					motion.Flying = false
+					syncCreatureMovementInfoFlag(motion, movementCanFly, false)
+					// SetCanFly(false) MASK_MOVING_FLY clear (:13751).
+					maskMovingFly := movementFlying | movementAscending | movementDescending
+					syncCreatureMovementInfoFlag(motion, maskMovingFly, false)
+					motion.MoveFlagsRaw &^= maskMovingFly
 					s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_FLYING, motion.PhaseMask)
 				}
 				if motion.GravityDisabled {
 					motion.GravityDisabled = false
+					syncCreatureMovementInfoFlag(motion, movementDisableGravity, false)
 					s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_GRAVITY_ENABLE, motion.PhaseMask)
 				}
 				if motion.Health > 0 && (canHover || hasHoverAura) && !motion.Hovering {
 					motion.Hovering = true
-					s.creatureHoverHeightFold(motion, true, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID, motion.HoverHeight, true)
+					syncCreatureMovementInfoFlag(motion, movementHover, true)
+					s.creatureHoverHeightFold(motion, true, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID, motion.HoverHeight)
 					s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_SET_HOVER, motion.PhaseMask)
 				}
 			}
@@ -12941,6 +12984,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// launch/abort and never reaches this leg.
 			if !isInAir {
 				motion.Falling = false
+				motion.MoveFlagsRaw &^= movementFalling
+				syncCreatureMovementInfoFlag(motion, movementFalling, false)
 			}
 		}
 		// Creature::UpdateMovementFlags swim leg (Creature.cpp:2779-2816):
@@ -12959,6 +13004,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		wantSwim := motion.MoveSwim && s.mapIsInWater(motion.Map, motion.X, motion.Y, motion.Z)
 		if wantSwim != motion.Swimming {
 			motion.Swimming = wantSwim
+			syncCreatureMovementInfoFlag(motion, movementSwimming, wantSwim)
 			opcode := protocol.OpcodeSMSG_SPLINE_MOVE_STOP_SWIM
 			if wantSwim {
 				opcode = protocol.OpcodeSMSG_SPLINE_MOVE_START_SWIM
@@ -17880,7 +17926,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			motion.HomeO = motion.Orientation
 			motion.LastWaypointID = 0
 			motion.MoveType = 0
-			motion.Walking = false
+			if motion.Walking {
+				// DoFinalize owner->SetWalk(false)
+				// (WaypointMovementGenerator.cpp:227) broadcasts
+				// SET_RUN_MODE on the flip.
+				motion.Walking = false
+				syncCreatureMovementInfoFlag(motion, movementWalking, false)
+				s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE, motion.PhaseMask)
+			}
 			motion.PathOneShot = false
 			motion.PathStarted = false
 			motion.WaypointInterrupted = false
@@ -17894,23 +17947,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		point := motion.Points[motion.NextIdx]
 		destX, destY, destZ = point.X, point.Y, point.Z
 		waypointNodeID, waypointPathID = point.Point, motion.PathID
-		// WaypointMovementGenerator.cpp:355-366: RUN calls SetWalk(false)
-		// (clears the persistent flag), WALK calls SetWalk(true), and
-		// LAND/TAKEOFF set no walk leg, so they inherit the persistent
-		// flag via the MoveSplineInit ctor default.
+		// WaypointMovementGenerator.cpp:355-366: RUN/WALK call
+		// init.SetWalk(false/true) — MoveSplineInit velocity selection
+		// only (MoveSplineInit.h:147, MoveSplineInit.cpp:108), NOT the
+		// persistent Unit::SetWalk flag; LAND/TAKEOFF set no walk leg
+		// and inherit the persistent flag via the MoveSplineInit ctor.
 		walk = point.MoveType == 0 || ((point.MoveType == 2 || point.MoveType == 3) && motion.Walking) // WAYPOINT_MOVE_TYPE_WALK (WaypointDefines.h:26); default RUN
-		// WaypointMovementGenerator::StartMove (WaypointMovementGenerator
-		// .cpp:359-366): RUN calls SetWalk(false) and WALK calls
-		// SetWalk(true) — the persistent walk flag — while LAND/TAKEOFF
-		// set no walk leg and inherit it. The per-leg walk above read
-		// the old flag for LAND/TAKEOFF, so the write lands here, after
-		// the read: without it a RUN node followed by a LAND/TAKEOFF
-		// node walked in Go but ran in C++ (and vice versa for WALK).
-		if point.MoveType == 0 {
-			motion.Walking = true
-		} else if point.MoveType == 1 {
-			motion.Walking = false
-		}
 		speed = creatureSplineVelocityExplicit(motion, walk)
 		// WaypointMovementGenerator.cpp:353-359: LAND sets
 		// SetAnimation(Ground) and TAKEOFF SetAnimation(Hover); the

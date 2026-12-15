@@ -357,11 +357,10 @@ func (s *Server) respawnEvadedCreature(ctx context.Context, rec evadeDespawn) {
 	spawn.FlagsExtra, spawn.TypeFlags = stats.FlagsExtra, stats.TypeFlags
 	spawn.Level = stats.Level
 	s.applyCreatureMotionToSpawn(playerState{Map: rec.Map, InstanceID: rec.InstanceID}, &spawn)
-	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, nil))
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-		s.broadcastCreatureCreateToVisibleSet(packet.Opcode, packet.Payload.Bytes(), rec.Map, rec.InstanceID, float32(x), float32(y), float32(z), &spawn, nil)
-	}
+	s.broadcastCreatureCreateToVisibleSetBuilt(rec.Map, rec.InstanceID, float32(x), float32(y), float32(z), &spawn, nil,
+		func(observer *session) (uint16, []byte) {
+			return creatureCreatePacketForObserver(ctx, spawn, observer)
+		})
 	// motionFor already fired the Eluna spawn pair (23+5) when it created
 	// the motion; the native AI reset still runs after, matching the
 	// ElunaCreatureAI::JustAppeared sEluna-before-ScriptedAI order.
@@ -6789,7 +6788,7 @@ func (s *Server) creatureEffectKnockBack(ctx context.Context, m *creatureMotion,
 			fly.WritePackedGUID(guid)
 			fly.WriteU32(0)
 			_ = targetSess.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
-			targetSess.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
+			targetSess.broadcastMovementStatePacketOnly(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY)
 		}
 	}
 }
@@ -6837,7 +6836,7 @@ func (s *Server) sendPlayerKnockBackFrom(player *session, unitGUID uint64, unitX
 		fly.WritePackedGUID(player.playerGUID)
 		fly.WriteU32(0)
 		_ = player.write(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY), fly.Bytes(), true)
-		player.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
+		player.broadcastMovementStatePacketOnly(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY)
 	}
 }
 

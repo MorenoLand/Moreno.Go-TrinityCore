@@ -4844,12 +4844,14 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	values[unitFieldFlags2] = unitFlag2RegeneratePower | state.UnitFlags2
 	// UNIT_FIELD_AURASTATE is per-viewer (Unit::BuildValuesUpdate,
 	// Unit.cpp:13855-13858): per-caster bits only reach their caster.
+	auraStateStored := false
 	if runtime != nil {
 		viewerGUID := state.GUID
 		if recipient != nil {
 			viewerGUID = recipient.GUID
 		}
 		values[unitFieldAuraState] = runtime.buildAuraStateUpdateForTarget(viewerGUID)
+		auraStateStored = runtime.unitAuraStateMask() != 0
 	}
 	values[unitFieldHoverHeight] = math.Float32bits(1)
 	values[unitFieldBytes1] = uint32(state.StandState) | uint32(state.StandFlags)<<16
@@ -4869,6 +4871,12 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		unitFlags |= unitFlagPetInCombat
 	} else {
 		unitFlags &^= unitFlagPetInCombat
+	}
+	// Unit::BuildValuesUpdate UNIT_FIELD_FLAGS arm (Unit.cpp:
+	// 13873-13880): Gamemasters (GM mode, Player.h:959) always select.
+	if (recipient != nil && recipient.ExtraFlags&playerExtraGMOn != 0) ||
+		(targetSelf && state.ExtraFlags&playerExtraGMOn != 0) {
+		unitFlags &^= unitFlagNotSelectable
 	}
 	values[unitFieldFlags] = unitFlags
 	// UNIT_NPC_FLAGS rides the create block from the live player state
@@ -4903,7 +4911,24 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	values[unitFieldNPCEmoteState] = state.EmoteState
 	values[unitFieldPlayerFlags] = state.PlayerFlags
-	values[unitFieldDynamicFlags] = state.DynamicFlags
+	// TAPPED/TAPPED_BY_PLAYER strip unconditionally in the
+	// UNIT_DYNAMIC_FLAGS arm (Unit.cpp:13910-13919); only creatures
+	// re-add them from the tap recipient.
+	values[unitFieldDynamicFlags] = state.DynamicFlags &^ (unitDynFlagTapped | unitDynFlagTappedByPlayer)
+	// UNIT_DYNAMIC_FLAGS arm (Unit.cpp:13908-13931): TRACK_UNIT reaches
+	// only the stalked aura's caster; the lootable leg is
+	// creature-only. Rebuilt from the live aura set like the creature
+	// create fold.
+	if runtime != nil {
+		viewerGUID := state.GUID
+		if recipient != nil {
+			viewerGUID = recipient.GUID
+		}
+		values[unitFieldDynamicFlags] &^= unitDynFlagTrackUnit
+		if runtime.hasAuraTypeWithCaster(spellAuraModStalked, viewerGUID) {
+			values[unitFieldDynamicFlags] |= unitDynFlagTrackUnit
+		}
+	}
 	values[unitFieldTarget] = uint32(state.Selection)
 	values[unitFieldTarget+1] = uint32(state.Selection >> 32)
 	values[unitFieldCreatedBy] = uint32(state.CreatedByGUID)
@@ -5185,9 +5210,11 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		}
 		values[unitFieldStat0+i] = statVal
 		// Unit::UpdateStatBuffMod (Unit.cpp:5094-5151) display split,
-		// recomputed with the stat fold in calculatePlayerStats.
-		values[unitFieldPosStat0+i] = math.Float32bits(state.PosStatMods[i])
-		values[unitFieldNegStat0+i] = math.Float32bits(state.NegStatMods[i])
+		// recomputed with the stat fold in calculatePlayerStats. The
+		// fields store float server-side but go on the wire as
+		// uint32(float) (Unit::BuildValuesUpdate, Unit.cpp:13866-13872).
+		values[unitFieldPosStat0+i] = uint32(int32(state.PosStatMods[i]))
+		values[unitFieldNegStat0+i] = uint32(int32(state.NegStatMods[i]))
 	}
 	armor := state.Armor
 	if armor == 0 {
@@ -5203,8 +5230,8 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	if runtime != nil {
 		modPos, modNeg := runtime.resistanceBuffModDisplay()
 		for i := 0; i < 7; i++ {
-			values[unitFieldResistanceBuffModsPositive+i] = math.Float32bits(modPos[i])
-			values[unitFieldResistanceBuffModsNegative+i] = math.Float32bits(modNeg[i])
+			values[unitFieldResistanceBuffModsPositive+i] = uint32(int32(modPos[i]))
+			values[unitFieldResistanceBuffModsNegative+i] = uint32(int32(modNeg[i]))
 		}
 	}
 
@@ -5298,7 +5325,11 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 
 	mask := protocol.NewUpdateMask(len(values))
 	for index, value := range values {
-		if value != 0 && playerFieldVisibleToRecipient(index, targetSelf, partyMember) {
+		// DYNAMIC fields (79/82) are forced into every block even at
+		// zero (_fieldNotifyFlags = UF_FLAG_DYNAMIC, Object.cpp:76;
+		// Unit.cpp:13837).
+		if (value != 0 || index == unitFieldDynamicFlags || index == unitFieldNPCFlags ||
+			(index == unitFieldAuraState && auraStateStored)) && playerFieldVisibleToRecipient(index, targetSelf, partyMember) {
 			if err := mask.Set(index); err != nil {
 				return nil, err
 			}
@@ -5382,11 +5413,12 @@ func playerFieldPublic(index int) bool {
 		return true
 	case index >= 74 && index <= 76:
 		return true
-	case index == 80 || index == 81 || index == 82 || index == 83:
-		// 82 is UNIT_NPC_FLAGS: DYNAMIC, not PUBLIC, in UpdateFields.h —
-		// but C++ sends DYNAMIC fields to every viewer in every values
-		// update (Object.cpp:481-498 _fieldNotifyFlags leg), so it is
-		// public here, matching the creature broadcast.
+	case index == 79 || index == 80 || index == 81 || index == 82 || index == 83:
+		// 79 (UNIT_DYNAMIC_FLAGS) and 82 (UNIT_NPC_FLAGS) are DYNAMIC,
+		// not PUBLIC, in UpdateFields.h — but C++ sends DYNAMIC fields
+		// to every viewer in every values update (Object.cpp:481-498
+		// _fieldNotifyFlags leg), so they are public here, matching the
+		// creature broadcast.
 		return true
 	case index == 120 || index == 122:
 		return true
@@ -5405,7 +5437,7 @@ func playerFieldPartyMember(index int) bool {
 }
 
 var playerFieldSourceVisibleToSelf = [...]uint32{
-	0xFFFFFFDF, 0xFFFFFFFF, 0xFFFB1FFF, 0xFFFFFFFF, 0xBFF7FFFF, 0xEF7BDEF7, 0x7BDEF7BD, 0xDEF7BDEF,
+	0xFFFFFFDF, 0xFFFFFFFF, 0xFFFF9FFF, 0xFFFFFFFF, 0xBFF7FFFF, 0xEF7BDEF7, 0x7BDEF7BD, 0xDEF7BDEF,
 	0xFFBDEF7B, 0xFFFFFFFF, 0xFFFFFFF7, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
 	0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
 	0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
@@ -5867,7 +5899,21 @@ func (s *Server) buildPlayerValuesUpdateForTarget(guid uint64, fields map[int]ui
 }
 
 func (s *Server) buildPlayerValuesUpdateForRecipient(guid uint64, fields map[int]uint32, targetSelf, partyMember bool, source, recipient *playerState) (*protocol.Packet, error) {
-	if !targetSelf {
+	if targetSelf {
+		// Unit::BuildValuesUpdate self leg (Unit.cpp:13818-13825):
+		// visibleFlag is PUBLIC|PRIVATE for self — OWNER-only and
+		// NONE rows stay excluded even in the self block.
+		visible := make(map[int]uint32, len(fields))
+		for index, value := range fields {
+			if playerFieldVisibleToRecipient(index, true, partyMember) {
+				visible[index] = value
+			}
+		}
+		if len(visible) == 0 {
+			return nil, nil
+		}
+		fields = visible
+	} else {
 		public := make(map[int]uint32, len(fields))
 		for index, value := range fields {
 			if playerFieldVisibleToRecipient(index, false, partyMember) {
@@ -5972,15 +6018,42 @@ func (s *Server) broadcastPlayerValuesUpdateFromSession(source *session, fields 
 			continue
 		}
 		viewerFields := fields
+		if flags, hasFlags := fields[unitFieldFlags]; hasFlags && flags&unitFlagNotSelectable != 0 && sessionIsGameMasterOn(target.sess) {
+			// UNIT_FIELD_FLAGS arm (Unit.cpp:13873-13880): strip
+			// NOT_SELECTABLE for GM-mode viewers.
+			viewerFields = make(map[int]uint32, len(fields))
+			for index, value := range fields {
+				viewerFields[index] = value
+			}
+			viewerFields[unitFieldFlags] = flags &^ unitFlagNotSelectable
+		}
+		if dynFlags, hasDyn := fields[unitFieldDynamicFlags]; hasDyn && dynFlags&(unitDynFlagTrackUnit|unitDynFlagTapped|unitDynFlagTappedByPlayer) != 0 {
+			// UNIT_DYNAMIC_FLAGS arm (Unit.cpp:13910-13929): tapped
+			// bits strip unconditionally for players; TRACK_UNIT
+			// only reaches the stalked aura's caster.
+			adjusted := dynFlags &^ (unitDynFlagTapped | unitDynFlagTappedByPlayer)
+			if !source.hasAuraTypeWithCaster(spellAuraModStalked, target.guid) {
+				adjusted &^= unitDynFlagTrackUnit
+			}
+			if adjusted != dynFlags {
+				copied := make(map[int]uint32, len(viewerFields))
+				for index, value := range viewerFields {
+					copied[index] = value
+				}
+				viewerFields = copied
+				viewerFields[unitFieldDynamicFlags] = adjusted
+			}
+		}
 		if _, hasAuraState := fields[unitFieldAuraState]; hasAuraState {
 			// UNIT_FIELD_AURASTATE is rebuilt per viewer
 			// (Unit::BuildAuraStateUpdateForTarget, Unit.cpp:5935): the
 			// shared map carries the self view, other viewers only get
 			// the per-caster bits for auras they cast.
-			viewerFields = make(map[int]uint32, len(fields))
-			for index, value := range fields {
-				viewerFields[index] = value
+			copied := make(map[int]uint32, len(viewerFields))
+			for index, value := range viewerFields {
+				copied[index] = value
 			}
+			viewerFields = copied
 			viewerFields[unitFieldAuraState] = source.buildAuraStateUpdateForTarget(target.guid)
 		}
 		packet, err := s.buildPlayerValuesUpdateForRecipient(state.GUID, viewerFields, false, target.partyMember, &state, &target.recipient)

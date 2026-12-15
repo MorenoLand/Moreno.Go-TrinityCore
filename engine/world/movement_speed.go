@@ -558,7 +558,7 @@ func ResolveMovementSpeedUpdatePlan(auraType uint32, hasFlightSpeedAura, hasFlig
 		return false, false, false, false, false, false, false
 	}
 	back := movementBackSpeedAura(auraType)
-	return movementRunSpeedAura(auraType), movementSwimSpeedAura(auraType), movementFlightSpeedAura(auraType) || auraType == spellAuraMounted && hasFlightSpeedAura, back, back, back, auraType == 201 || auraType == spellAuraMountedFlightSpeed || auraType == spellAuraMounted && hasFlightCapability
+	return movementRunSpeedAura(auraType), movementSwimSpeedAura(auraType), movementFlightSpeedAura(auraType) || auraType == spellAuraMounted && hasFlightSpeedAura, back, back, back, auraType == 201 || auraType == spellAuraMountedFlightSpeed
 }
 
 func (s *session) hasFlightSpeedAura() bool {
@@ -788,12 +788,20 @@ func (s *session) sendRuntimeMovementSpeed(opcode protocol.Opcode, nearbyOpcode 
 	s.server.broadcastToVisibleSetFromSession(s, uint16(nearbyOpcode), nearby.Bytes())
 }
 
-func (s *session) sendRuntimeFlightState() {
+// sendRuntimeFlightStateMode is Player::SetCanFly (Player.cpp:26852)
+// driven by the 201/207 aura handlers: on a remove leg with another
+// fly aura remaining the C++ handler early-returns
+// (SpellAuraEffects.cpp:2636-2639, :3040) and no packet goes out at
+// all; on apply the self packet goes out every call.
+func (s *session) sendRuntimeFlightStateMode(remove bool) {
 	if s == nil || s.player == nil {
 		return
 	}
 	canFly := s.hasActiveFlightCapability()
 	wasFlying := s.runtimeCanFly
+	if remove && canFly {
+		return
+	}
 	s.runtimeCanFly = canFly
 	packet := protocol.NewBuffer(packedGUIDSize(s.playerGUID) + 4)
 	packet.WritePackedGUID(s.playerGUID)
@@ -815,6 +823,9 @@ func (s *session) sendRuntimeFlightState() {
 			s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, 0x01000000)
 		}
 	} else {
+		// Player::SetCanFly(false) SetFallInformation(0, z) runs on
+		// every disable call, flip or not (Player.cpp:26854-26855).
+		s.lastFallZ, s.lastFallTime = s.player.Z, 0
 		_ = s.write(uint16(protocol.OpcodeSMSG_MOVE_UNSET_CAN_FLY), packet.Bytes(), true)
 		if canFly != wasFlying {
 			// Unit::SetCanFly disable (Unit.cpp:13751) removes CAN_FLY |
@@ -867,12 +878,16 @@ func (s *session) startFallAfterFlightLoss() {
 }
 
 func (s *session) sendRuntimeMovementUpdates(auraType uint32) {
+	s.sendRuntimeMovementUpdatesMode(auraType, false)
+}
+
+func (s *session) sendRuntimeMovementUpdatesMode(auraType uint32, remove bool) {
 	if s == nil || s.player == nil {
 		return
 	}
 	runSpeed, swimSpeed, flightSpeed, runBackSpeed, swimBackSpeed, flightBackSpeed, canFly := ResolveMovementSpeedUpdatePlan(auraType, s.hasFlightSpeedAura(), s.hasActiveFlightCapability())
 	if canFly {
-		s.sendRuntimeFlightState()
+		s.sendRuntimeFlightStateMode(remove)
 	}
 	// C++ UpdateSpeed overwrites m_speed_rate via SetSpeedRate
 	// (Unit.cpp:8779): a .modify/script override is transient and dies

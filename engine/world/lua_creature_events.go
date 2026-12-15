@@ -266,11 +266,10 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 			spawn.Faction = createFaction
 		}
 	}
-	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, nil))
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-		s.broadcastCreatureCreateToVisibleSet(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, spawn.X, spawn.Y, spawn.Z, &spawn, nil)
-	}
+	s.broadcastCreatureCreateToVisibleSetBuilt(mapID, instanceID, spawn.X, spawn.Y, spawn.Z, &spawn, nil,
+		func(observer *session) (uint16, []byte) {
+			return creatureCreatePacketForObserver(ctx, spawn, observer)
+		})
 	if origin.SummonerMotion != nil {
 		s.fireCreatureSummoned(ctx, origin.SummonerMotion, scripting.CreatureEventOnJustSummonedCreature, summoned)
 		// Eluna::OnSummoned (CreatureHooks.cpp:86-94): the summoned
@@ -5765,7 +5764,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{uint32(0)}, nil
 	}
-	// SetDisableGravity is Creature::SetDisableGravity (Creature.cpp:3027):
+	// SetDisableGravity is Creature::SetDisableGravity (Creature.cpp:3023):
 	// flips MOVEMENTFLAG_DISABLE_GRAVITY (and clears MOVEMENTFLAG_FALLING)
 	// with the C++ no-op-on-unchanged early-out, then broadcasts
 	// SMSG_SPLINE_MOVE_GRAVITY_DISABLE/ENABLE (packed GUID only,
@@ -5779,13 +5778,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// has no splines, so the broadcast always goes (matching the ported
 	// arms, which always pair it with a visible motion change).
 	methods["SetDisableGravity"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("SetDisableGravity requires a bool, got no args")
-		}
-		disable, ok := args[0].(bool)
-		if !ok {
-			return nil, fmt.Errorf("SetDisableGravity requires a bool")
-		}
+		// Eluna CHECKVAL<bool> with no default (CreatureMethods.h:923):
+		// lua_toboolean of a missing/nil arg is false (enable gravity);
+		// any other non-false value is true, never an error.
+		disable := len(args) >= 1 && args[0] != nil && args[0] != false
 		s.creatureSetDisableGravity(motion, disable)
 		return nil, nil
 	}
@@ -5872,58 +5868,29 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		sx, sy := s.sweepNearPointLOS(mapID, x, y, z, r, a)
 		return []any{sx, sy, z}, nil
 	}
-	// SetHover is Creature::SetHover (Creature.cpp:3105): flips
-	// MOVEMENTFLAG_HOVER with the C++ no-op-on-unchanged early-out, then
-	// broadcasts SMSG_SPLINE_MOVE_SET_HOVER/UNSET_HOVER (packed GUID only,
-	// Creature.cpp:3121-3126). The hover-height Z fold (Unit::SetHover,
-	// Unit.cpp:13789-13803) rides along via creatureHoverHeightFold
-	// (creatures.go). The animation-tier fold (Creature.cpp:3110-3117) rides
-	// along via creatureFoldAnimationTier (creatures.go).
+	// SetHover is Creature::SetHover (Creature.cpp:3105) via the shared
+	// creatureSetHover helper (unit_movement.go): the C++ no-op-on-
+	// unchanged early-out, the hover-height Z fold, the animation-tier
+	// fold, and the SMSG_SPLINE_MOVE_SET_HOVER/UNSET_HOVER broadcast.
+	// Eluna defaults enable to true (CreatureMethods.h:1133).
 	methods["SetHover"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("SetHover requires a bool, got no args")
-		}
-		enable, ok := args[0].(bool)
-		if !ok {
-			return nil, fmt.Errorf("SetHover requires a bool")
-		}
-		s.motionMu.Lock()
-		if motion.Hovering == enable {
-			s.motionMu.Unlock()
-			return nil, nil
-		}
-		motion.Hovering = enable
-		mapID, instanceID, x, y, z, o, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID
-		phase := motion.PhaseMask
-		hoverHeight := motion.HoverHeight
-		alive := motion.Health > 0
-		s.motionMu.Unlock()
-		s.creatureHoverHeightFold(motion, enable, mapID, instanceID, x, y, z, o, guid, hoverHeight, alive)
-		// Creature::SetHover folds the animation tier before the
-		// packet (Creature.cpp:3110-3117, then :3121-3126).
-		s.creatureFoldAnimationTier(motion)
-		opcode := protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_HOVER
-		if enable {
-			opcode = protocol.OpcodeSMSG_SPLINE_MOVE_SET_HOVER
-		}
-		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, opcode, phase)
+		// CHECKVAL<bool>(L, 2, true): nil/missing keeps true,
+		// lua_toboolean coerces the rest.
+		enable := !(len(args) >= 1 && args[0] == false)
+		s.creatureSetHover(motion, enable)
 		return nil, nil
 	}
-	// SetCanFly is Creature::SetCanFly (Creature.cpp:3060): flips
+	// SetCanFly is Creature::SetCanFly (Creature.cpp:3063): flips
 	// MOVEMENTFLAG_CAN_FLY (and clears MOVEMENTFLAG_FALLING on enable,
 	// Unit.cpp:13748; the moving-fly mask clears on disable, :13751) with
 	// the C++ no-op-on-unchanged early-out, then broadcasts
 	// SMSG_SPLINE_MOVE_SET_FLYING/UNSET_FLYING (packed GUID only,
-	// Creature.cpp:3067-3071). Creature::SetCanFly carries no tier fold
-	// (Creature.cpp:3060-3071), so none runs here.
+	// Creature.cpp:3071-3074). Creature::SetCanFly carries no tier fold
+	// (Creature.cpp:3063-3075), so none runs here.
 	methods["SetCanFly"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("SetCanFly requires a bool, got no args")
-		}
-		enable, ok := args[0].(bool)
-		if !ok {
-			return nil, fmt.Errorf("SetCanFly requires a bool")
-		}
+		// Default true (commented Eluna body, UnitMethods.h:1975;
+		// SmartAI.h:185); lua_toboolean coercion, nil keeps default.
+		enable := !(len(args) >= 1 && args[0] == false)
 		s.creatureSetCanFly(motion, enable)
 		return nil, nil
 	}
@@ -5936,67 +5903,35 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// until cleared — the persistent state C++ keeps, distinct from the
 	// per-spline walk velocity of waypoint/wander legs.
 	methods["SetWalk"] = func(_ context.Context, args []any) ([]any, error) {
-		enable := true
-		if len(args) >= 1 {
-			b, ok := args[0].(bool)
-			if !ok {
-				return nil, fmt.Errorf("SetWalk requires a bool")
-			}
-			enable = b
-		}
+		// CHECKVAL<bool>(L, 2, true) (CreatureMethods.h:967): nil or
+		// missing keeps the true default; lua_toboolean coerces the
+		// rest, so only literal false disables.
+		enable := !(len(args) >= 1 && args[0] == false)
 		s.creatureSetWalk(motion, enable)
 		return nil, nil
 	}
-	// SetSwim is Unit::SetSwim (Unit.cpp:13728): flips
-	// MOVEMENTFLAG_SWIMMING with the C++ no-op-on-unchanged early-out.
-	// Unlike Creature::SetHover, C++ SetSwim itself sends no packet (a
-	// flag flip only); the Go twin broadcasts SMSG_SPLINE_MOVE_START_SWIM/
-	// STOP_SWIM (packed GUID only, via broadcastCreatureSplineMove) so
-	// clients observe the change, the same broadcast-leg approach as
-	// SetHover/SetCanFly.
+	// SetSwim is Unit::SetSwim (Unit.cpp:13728) as overridden by
+	// Creature::SetSwim (Creature.cpp:3049-3061): flips
+	// MOVEMENTFLAG_SWIMMING with the C++ no-op-on-unchanged early-out
+	// and broadcasts SMSG_SPLINE_MOVE_START_SWIM/STOP_SWIM (packed
+	// GUID only, via broadcastCreatureSplineMove).
 	methods["SetSwim"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("SetSwim requires a bool, got no args")
-		}
-		enable, ok := args[0].(bool)
-		if !ok {
-			return nil, fmt.Errorf("SetSwim requires a bool")
-		}
+		// No Eluna binding exists; default true matches SmartAI.h:189,
+		// lua_toboolean coercion as in SetWalk.
+		enable := !(len(args) >= 1 && args[0] == false)
 		s.creatureSetSwim(motion, enable)
 		return nil, nil
 	}
 	// SetWaterWalk is Unit::SetWaterWalk (UnitMethods.h:1822,
-	// Unit.cpp:13755): flips MOVEMENTFLAG_WATERWALKING with the C++
-	// no-op-on-unchanged early-out. Like SetSwim, C++ itself sends no
-	// packet for the flip, so the Go twin broadcasts
-	// SMSG_SPLINE_MOVE_WATER_WALK / LAND_WALK (packed GUID only, via
-	// broadcastCreatureSplineMove) so clients observe the change; the
-	// latch follows the SetCanFly/SetSwim motion-bool pattern and no
-	// creature movement-flag emission folds it (the sibling slots are
-	// broadcast-leg only too).
+	// Unit.cpp:13755) via the shared creatureSetWaterWalking helper
+	// (unit_movement.go): the C++ no-op-on-unchanged early-out, the
+	// WaterWalking latch, and the Creature::SetWaterWalking spline
+	// broadcast (Creature.cpp:3077-3089). Eluna defaults enable to
+	// true (UnitMethods.h:1824).
 	methods["SetWaterWalk"] = func(_ context.Context, args []any) ([]any, error) {
-		enable := true
-		if len(args) >= 1 && args[0] != nil {
-			b, ok := args[0].(bool)
-			if !ok {
-				return nil, fmt.Errorf("SetWaterWalk requires a bool")
-			}
-			enable = b
-		}
-		s.motionMu.Lock()
-		if motion.WaterWalking == enable {
-			s.motionMu.Unlock()
-			return nil, nil
-		}
-		motion.WaterWalking = enable
-		mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
-		phase := motion.PhaseMask
-		s.motionMu.Unlock()
-		opcode := protocol.OpcodeSMSG_SPLINE_MOVE_LAND_WALK
-		if enable {
-			opcode = protocol.OpcodeSMSG_SPLINE_MOVE_WATER_WALK
-		}
-		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, opcode, phase)
+		// CHECKVAL<bool>(L, 2, true) coercion, SetHover twin.
+		enable := !(len(args) >= 1 && args[0] == false)
+		s.creatureSetWaterWalking(motion, enable)
 		return nil, nil
 	}
 	// SetCombatPulseDelay is Creature::SetCombatPulseDelay (Creature.h:270):
@@ -7322,18 +7257,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return nil, nil
 	}
 	// SetFeatherFall is Unit::SetFeatherFall (Unit.cpp:13767-13777) as
-	// overridden by Creature::SetFeatherFall (Creature.cpp:3099-3110):
+	// overridden by Creature::SetFeatherFall (Creature.cpp:3091-3103):
 	// the shared helper flips MOVEMENTFLAG_FALLING_SLOW with the C++
 	// no-op-on-unchanged early-out and broadcasts
 	// SMSG_SPLINE_MOVE_FEATHER_FALL / SMSG_SPLINE_MOVE_NORMAL_FALL.
 	methods["SetFeatherFall"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("SetFeatherFall requires a bool, got no args")
-		}
-		enable, ok := args[0].(bool)
-		if !ok {
-			return nil, fmt.Errorf("SetFeatherFall requires a bool")
-		}
+		// No Eluna/SmartAI binding exists; default true +
+		// lua_toboolean coercion match the SetCanFly/SetSwim twins.
+		enable := !(len(args) >= 1 && args[0] == false)
 		s.creatureSetFeatherFall(motion, enable)
 		return nil, nil
 	}

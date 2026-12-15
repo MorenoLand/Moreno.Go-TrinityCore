@@ -758,9 +758,9 @@ func (s *session) handleDebugSetAuraState(ctx context.Context, args []string) bo
 // SetRooted (:11660), and both strip MOVEMENTFLAG_MASK_MOVING first
 // (:11595, :11659) -- ROOT+MOVING freezes receiving clients, so the
 // fold never advertises the pair. This fold is also the
-// SendMovementFlagUpdate heartbeat word (creaturemotion.go); the
-// creature create block (creatures.go) writes its own movement word
-// and does not ride this fold.
+// SendMovementFlagUpdate heartbeat word (creaturemotion.go) and the
+// creature/pet create-block movement word (creatures.go, pets.go;
+// spline bit masked there, no create spline leg).
 func debugCreatureMovementFlags(motion *creatureMotion) (uint32, uint32) {
 	var flags uint32
 	if motion.Walking {
@@ -769,7 +769,7 @@ func debugCreatureMovementFlags(motion *creatureMotion) (uint32, uint32) {
 	if motion.GravityDisabled {
 		flags |= debugMoveFlagDisableGravity
 	}
-	if motion.ScriptRooted || motion.ScriptStunned {
+	if (motion.ScriptRooted || motion.ScriptStunned) && !motion.MoveRootBitCleared {
 		flags |= debugMoveFlagRoot
 	}
 	if motion.Swimming {
@@ -890,52 +890,87 @@ func (s *session) debugSetCreatureMoveflags(motion *creatureMotion, moveFlags ui
 	if newFlags&(debugMoveFlagDisableGravity|debugMoveFlagCanFly) != 0 {
 		newFlags &^= debugMoveFlagFalling
 	}
-	if newFlags&debugMoveFlagRoot != 0 {
+	rootLeg := newFlags&debugMoveFlagRoot != 0
+	wasRooted := current&debugMoveFlagRoot != 0
+	if rootLeg {
 		motion.ScriptRooted = true
+		motion.MoveRootBitCleared = false
 		newFlags &^= debugMoveFlagMaskMoving
 	}
 	hadSpline := current&debugMoveFlagSplineEnabled != 0
 	gravityBefore, hoverBefore := motion.GravityDisabled, motion.Hovering
 	var broadcasts []protocol.Opcode
-	flip := func(currentValue, want bool, setOpcode, unsetOpcode protocol.Opcode, apply func(bool)) {
+	flip := func(currentValue, want bool, bit uint32, setOpcode, unsetOpcode protocol.Opcode, apply func(bool)) {
 		if currentValue == want {
 			return
 		}
 		apply(want)
+		syncCreatureMovementInfoFlag(motion, bit, want)
 		if want {
 			broadcasts = append(broadcasts, setOpcode)
 		} else {
 			broadcasts = append(broadcasts, unsetOpcode)
 		}
 	}
-	flip(motion.Walking, newFlags&debugMoveFlagWalking != 0,
+	flip(motion.Walking, newFlags&debugMoveFlagWalking != 0, debugMoveFlagWalking,
 		protocol.OpcodeSMSG_SPLINE_MOVE_SET_WALK_MODE, protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE,
 		func(v bool) { motion.Walking = v })
-	flip(motion.GravityDisabled, newFlags&debugMoveFlagDisableGravity != 0,
+	flip(motion.GravityDisabled, newFlags&debugMoveFlagDisableGravity != 0, debugMoveFlagDisableGravity,
 		protocol.OpcodeSMSG_SPLINE_MOVE_GRAVITY_DISABLE, protocol.OpcodeSMSG_SPLINE_MOVE_GRAVITY_ENABLE,
-		func(v bool) { motion.GravityDisabled = v })
-	flip(motion.Swimming, newFlags&debugMoveFlagSwimming != 0,
+		func(v bool) {
+			motion.GravityDisabled = v
+			if v {
+				// Unit::SetDisableGravity(true) clears FALLING
+				// (Unit.cpp:13720) in every home.
+				motion.Falling = false
+				motion.MoveFlagsRaw &^= debugMoveFlagFalling
+				syncCreatureMovementInfoFlag(motion, movementFalling, false)
+			}
+		})
+	flip(motion.Swimming, newFlags&debugMoveFlagSwimming != 0, debugMoveFlagSwimming,
 		protocol.OpcodeSMSG_SPLINE_MOVE_START_SWIM, protocol.OpcodeSMSG_SPLINE_MOVE_STOP_SWIM,
 		func(v bool) { motion.Swimming = v })
-	flip(motion.Flying, newFlags&debugMoveFlagCanFly != 0,
+	flip(motion.Flying, newFlags&debugMoveFlagCanFly != 0, debugMoveFlagCanFly,
 		protocol.OpcodeSMSG_SPLINE_MOVE_SET_FLYING, protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_FLYING,
-		func(v bool) { motion.Flying = v })
-	flip(motion.WaterWalking, newFlags&debugMoveFlagWaterWalking != 0,
+		func(v bool) {
+			motion.Flying = v
+			if v {
+				// Unit::SetCanFly(true) clears FALLING (Unit.cpp:13748).
+				motion.Falling = false
+				motion.MoveFlagsRaw &^= debugMoveFlagFalling
+				syncCreatureMovementInfoFlag(motion, movementFalling, false)
+			} else {
+				// Unit::SetCanFly(false) clears MASK_MOVING_FLY
+				// (Unit.cpp:13751); no wholesale overwrite resurrects it.
+				maskMovingFly := movementFlying | movementAscending | movementDescending
+				motion.MoveFlagsRaw &^= maskMovingFly
+				syncCreatureMovementInfoFlag(motion, maskMovingFly, false)
+			}
+		})
+	flip(motion.WaterWalking, newFlags&debugMoveFlagWaterWalking != 0, debugMoveFlagWaterWalking,
 		protocol.OpcodeSMSG_SPLINE_MOVE_WATER_WALK, protocol.OpcodeSMSG_SPLINE_MOVE_LAND_WALK,
 		func(v bool) { motion.WaterWalking = v })
-	flip(motion.FeatherFalling, newFlags&debugMoveFlagFallingSlow != 0,
+	flip(motion.FeatherFalling, newFlags&debugMoveFlagFallingSlow != 0, debugMoveFlagFallingSlow,
 		protocol.OpcodeSMSG_SPLINE_MOVE_FEATHER_FALL, protocol.OpcodeSMSG_SPLINE_MOVE_NORMAL_FALL,
 		func(v bool) { motion.FeatherFalling = v })
-	flip(motion.Hovering, newFlags&debugMoveFlagHover != 0,
+	flip(motion.Hovering, newFlags&debugMoveFlagHover != 0, debugMoveFlagHover,
 		protocol.OpcodeSMSG_SPLINE_MOVE_SET_HOVER, protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_HOVER,
 		func(v bool) { motion.Hovering = v })
 	tierFold := motion.GravityDisabled != gravityBefore || motion.Hovering != hoverBefore
-	// FALLING is the one unhandled bit with a live bool: the display
-	// leg ORs motion.Falling back in, so the final word drives it —
-	// the gravity/fly enable clear and the wholesale overwrite both
-	// land here (Unit.cpp:13720/:13748; cs_debug.cpp:1281-1286).
-	motion.Falling = newFlags&debugMoveFlagFalling != 0
-	motion.MoveFlagsRaw = newFlags &^ debugMoveFlagsWithHandlers
+	// The wholesale overwrite runs only when an unhandled bit changed
+	// (cs_debug.cpp:1290-1291); otherwise the live word keeps the
+	// setter side-effects alone — a retained FALLING beside DG/CanFly
+	// and a cleared MASK_MOVING_FLY both survive. On overwrite the
+	// requested word is exact, ROOT bit included: a missing ROOT
+	// clears the display bit while the controlled state stands.
+	if unhandled {
+		motion.Falling = newFlags&debugMoveFlagFalling != 0
+		syncCreatureMovementInfoFlag(motion, movementFalling, motion.Falling)
+		motion.MoveFlagsRaw = newFlags &^ debugMoveFlagsWithHandlers
+		if !rootLeg && (motion.ScriptRooted || motion.ScriptStunned) {
+			motion.MoveRootBitCleared = true
+		}
+	}
 	if moveFlagsExtra != nil {
 		motion.MoveFlagsExtra = *moveFlagsExtra
 	}
@@ -943,13 +978,13 @@ func (s *session) debugSetCreatureMoveflags(motion *creatureMotion, moveFlags ui
 	phase := motion.PhaseMask
 	hoverEnable := newFlags&debugMoveFlagHover != 0
 	hoverChanged := hoverBefore != hoverEnable
-	hoverHeight, hoverAlive, hoverO := motion.HoverHeight, motion.Health > 0, motion.Orientation
+	hoverHeight, hoverO := motion.HoverHeight, motion.Orientation
 	stopSpline := hadSpline && newFlags&debugMoveFlagSplineEnabled == 0
 	s.server.motionMu.Unlock()
 	if hoverChanged {
 		// C++ folds the hover height inside SetHover (Unit.cpp:13779),
 		// ahead of the tier fold and the spline packet below.
-		s.server.creatureHoverHeightFold(motion, hoverEnable, mapID, instanceID, x, y, z, hoverO, guid, hoverHeight, hoverAlive)
+		s.server.creatureHoverHeightFold(motion, hoverEnable, mapID, instanceID, x, y, z, hoverO, guid, hoverHeight)
 	}
 	if tierFold {
 		// C++ folds the tier inside each setter call (cs_debug.cpp:1271
@@ -958,6 +993,12 @@ func (s *session) debugSetCreatureMoveflags(motion *creatureMotion, moveFlags ui
 	}
 	for _, opcode := range broadcasts {
 		s.server.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, opcode, phase)
+	}
+	if rootLeg && !wasRooted {
+		// SetControlled(true, UNIT_STATE_ROOT) after the setters
+		// (cs_debug.cpp:1281-1285): SMSG_SPLINE_MOVE_ROOT
+		// (Unit.cpp:11649-11680).
+		s.server.sendCreatureSplineMoveRoot(mapID, instanceID, guid, x, y, z, phase)
 	}
 	if stopSpline {
 		s.server.stopCreatureMotionInInstance(mapID, instanceID, guid, x, y, z)
@@ -975,18 +1016,17 @@ func (s *session) debugSetCreatureMoveflags(motion *creatureMotion, moveFlags ui
 	}
 }
 
-// debugSetPlayerMoveflags applies the moveflags set leg to a player: the
-// status-opcode flags send their SMSG_MOVE_* packet to the player plus
-// the MSG_MOVE_* broadcast (Player::Set* overrides, Player.cpp:26840-
-// 26925) on change, walking and swimming flip the stored flags with no
-// self packet (Unit::SetWalk/SetSwim send none), root latches s.rooted
-// via setRooted (SMSG_FORCE_MOVE_ROOT), the hover and water-walk flips
-// latch the script slots (playerState.Hovering/WaterWalking, so the
-// sanitize gate keeps the flag on the next client packet) with the
-// hover-height Z fold via playerHoverHeightFold, and the final flag
-// word plus extra flags are banked on the last movement info. The
-// heartbeat leg (SendMovementFlagUpdate) goes out when extra flags were
-// passed or any unhandled bit changed.
+// debugSetPlayerMoveflags applies the moveflags set leg to a player in
+// C++ setter order (cs_debug.cpp:1270-1299): SetWalk, SetDisableGravity,
+// SetSwim, SetCanFly, SetWaterWalking, SetFeatherFall, SetHover, then
+// the root leg, then the wholesale overwrite only when an unhandled bit
+// changed (:1290-1291). Each status broadcast carries the live word at
+// its setter (intermediate state), not the final requested word; the
+// final word banks silently when no heartbeat fires. Walking/swimming
+// flip silently (Unit::SetWalk/SetSwim send no player packet); the
+// hover/water-walk flips latch the script slots so the sanitize gate
+// keeps the flag on the next client packet, with the hover-height Z
+// fold ahead of the hover packets (Unit::SetHover, Unit.cpp:13779).
 func (s *session) debugSetPlayerMoveflags(target *session, moveFlags uint32, moveFlagsExtra *uint32) {
 	current, currentExtra := s.debugPlayerMovementFlags(target)
 	unhandled := ((moveFlags ^ current) &^ debugMoveFlagsWithHandlers) != 0
@@ -994,40 +1034,62 @@ func (s *session) debugSetPlayerMoveflags(target *session, moveFlags uint32, mov
 	if newFlags&(debugMoveFlagDisableGravity|debugMoveFlagCanFly) != 0 {
 		newFlags &^= debugMoveFlagFalling
 	}
-	if newFlags&debugMoveFlagRoot != 0 {
-		if current&debugMoveFlagRoot == 0 {
-			// SetControlled(true, UNIT_STATE_ROOT) latches the root
-			// state (cs_debug.cpp:1289); setRooted sends the same
-			// packet and latches s.rooted, the UNIT_STATE_ROOT
-			// mirror the movement-info builder and spell gates read.
-			target.setRooted(true)
-		}
-		newFlags &^= debugMoveFlagMaskMoving
-	}
 	newExtra := currentExtra
 	if moveFlagsExtra != nil {
 		newExtra = *moveFlagsExtra
 	}
-	statusChanged := false
-	if current&debugMoveFlagCanFly != newFlags&debugMoveFlagCanFly {
-		if newFlags&debugMoveFlagCanFly != 0 {
-			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY))
+	// running is the live word as each setter lands; setter flips read
+	// the requested word, side-effect clears read the flip.
+	running := current
+	applyBit := func(bit uint32) bool {
+		want := newFlags&bit != 0
+		changed := running&bit != 0 != want
+		if want {
+			running |= bit
 		} else {
-			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_UNSET_CAN_FLY))
+			running &^= bit
 		}
-		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, newFlags, newExtra)
-		statusChanged = true
+		return changed
 	}
-	if current&debugMoveFlagDisableGravity != newFlags&debugMoveFlagDisableGravity {
+	applyBit(debugMoveFlagWalking)
+	if applyBit(debugMoveFlagDisableGravity) {
 		if newFlags&debugMoveFlagDisableGravity != 0 {
+			// Unit::SetDisableGravity(true) clears FALLING
+			// (Unit.cpp:13720).
+			running &^= debugMoveFlagFalling
 			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_GRAVITY_DISABLE))
 		} else {
 			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_GRAVITY_ENABLE))
 		}
-		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_GRAVITY_CHNG, newFlags, newExtra)
-		statusChanged = true
+		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_GRAVITY_CHNG, running, newExtra)
 	}
-	if current&debugMoveFlagWaterWalking != newFlags&debugMoveFlagWaterWalking {
+	applyBit(debugMoveFlagSwimming)
+	// Player::SetCanFly (Player.cpp:26852-26872) sends the self
+	// SET/UNSET packet on every call; the broadcast rides only the
+	// flip. SetFallInformation(0, z) runs on every disable.
+	canFlyChanged := applyBit(debugMoveFlagCanFly)
+	if newFlags&debugMoveFlagCanFly != 0 {
+		if canFlyChanged {
+			// Unit::SetCanFly(true) clears FALLING (Unit.cpp:13748).
+			running &^= debugMoveFlagFalling
+		}
+		target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_SET_CAN_FLY))
+	} else {
+		if target.player != nil {
+			target.lastFallZ, target.lastFallTime = target.player.Z, 0
+		}
+		if canFlyChanged {
+			// Unit::SetCanFly(false) clears MASK_MOVING_FLY
+			// (Unit.cpp:13751).
+			running &^= movementFlying | movementAscending | movementDescending
+		}
+		target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_UNSET_CAN_FLY))
+	}
+	target.runtimeCanFly = newFlags&debugMoveFlagCanFly != 0
+	if canFlyChanged {
+		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_UPDATE_CAN_FLY, running, newExtra)
+	}
+	if applyBit(debugMoveFlagWaterWalking) {
 		if target.player != nil {
 			target.player.WaterWalking = newFlags&debugMoveFlagWaterWalking != 0
 		}
@@ -1036,10 +1098,9 @@ func (s *session) debugSetPlayerMoveflags(target *session, moveFlags uint32, mov
 		} else {
 			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_LAND_WALK))
 		}
-		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_WATER_WALK, newFlags, newExtra)
-		statusChanged = true
+		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_WATER_WALK, running, newExtra)
 	}
-	if current&debugMoveFlagFallingSlow != newFlags&debugMoveFlagFallingSlow {
+	if applyBit(debugMoveFlagFallingSlow) {
 		if target.player != nil {
 			target.player.FeatherFalling = newFlags&debugMoveFlagFallingSlow != 0
 		}
@@ -1048,33 +1109,51 @@ func (s *session) debugSetPlayerMoveflags(target *session, moveFlags uint32, mov
 		} else {
 			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_NORMAL_FALL))
 		}
-		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_FEATHER_FALL, newFlags, newExtra)
-		statusChanged = true
+		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_FEATHER_FALL, running, newExtra)
 	}
-	if current&debugMoveFlagHover != newFlags&debugMoveFlagHover {
+	if applyBit(debugMoveFlagHover) {
 		if target.player != nil {
 			target.player.Hovering = newFlags&debugMoveFlagHover != 0
 		}
-		// The Z fold runs ahead of the packets below: the broadcast
-		// banks the folded Z into the movement info (Unit::SetHover,
-		// Unit.cpp:13779-13803; Player.cpp:26874-26891).
 		target.playerHoverHeightFold(newFlags&debugMoveFlagHover != 0)
 		if newFlags&debugMoveFlagHover != 0 {
 			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_SET_HOVER))
 		} else {
 			target.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_UNSET_HOVER))
 		}
-		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_HOVER, newFlags, newExtra)
-		statusChanged = true
+		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_HOVER, running, newExtra)
+	}
+	// Root leg after the setters (cs_debug.cpp:1281-1285):
+	// SetControlled(true, UNIT_STATE_ROOT) latches the root state;
+	// setRooted sends the same packet and latches s.rooted.
+	if newFlags&debugMoveFlagRoot != 0 {
+		if current&debugMoveFlagRoot == 0 {
+			target.setRooted(true)
+		}
+		target.rootedBitCleared = false
+		running |= debugMoveFlagRoot
+		running &^= debugMoveFlagMaskMoving
+		newFlags &^= debugMoveFlagMaskMoving
+	}
+	// Wholesale overwrite only on an unhandled change
+	// (cs_debug.cpp:1290-1291); otherwise the setter result stands —
+	// retained FALLING beside DG/CanFly and cleared MASK_MOVING_FLY
+	// included. On overwrite a missing ROOT clears the display bit
+	// while the controlled state stands.
+	finalFlags := running
+	if unhandled {
+		finalFlags = newFlags
+		if newFlags&debugMoveFlagRoot == 0 && target.rooted {
+			target.rootedBitCleared = true
+		}
 	}
 	if moveFlagsExtra != nil || unhandled {
-		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_HEARTBEAT, newFlags, newExtra)
-	} else if !statusChanged {
-		// No packet fired (a walking/swimming flip, or nothing
-		// changed): bank the new word silently, the way the C++
-		// flag word sits in m_movementInfo until the next update.
+		s.debugBroadcastPlayerMovement(target, protocol.OpcodeMSG_MOVE_HEARTBEAT, finalFlags, newExtra)
+	} else {
+		// No heartbeat: bank the final word silently, the way the
+		// C++ flag word sits in m_movementInfo until the next update.
 		info := target.movementInfoForCreate(*target.player)
-		info.Flags = newFlags
+		info.Flags = finalFlags
 		info.Flags2 = uint16(newExtra)
 		info.Time = gameTimeMS()
 		target.setLastMovementInfo(info)

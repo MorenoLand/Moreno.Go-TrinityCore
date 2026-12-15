@@ -111,6 +111,22 @@ func (s *Server) creatureNearTeleportTo(ctx context.Context, motion *creatureMot
 	return valid
 }
 
+// syncCreatureMovementInfoFlag mirrors a movement-flag flip into the
+// acked MovementInfo word when one is stored. C++ keeps a single
+// m_movementInfo flag word; Go splits the latch bools from the acked
+// packet, so a mover (possessed/driven) creature's teleport/heartbeat
+// word would otherwise carry the stale bit. Caller holds motionMu.
+func syncCreatureMovementInfoFlag(motion *creatureMotion, bit uint32, on bool) {
+	if !motion.MovementInfoSet {
+		return
+	}
+	if on {
+		motion.MovementInfo.Flags |= bit
+	} else {
+		motion.MovementInfo.Flags &^= bit
+	}
+}
+
 // creatureSetWalk is Unit::SetWalk (Unit.cpp:13700-13710) as overridden by
 // Creature::SetWalk (Creature.cpp:3012-3021): no-op false when unchanged,
 // else flip MOVEMENTFLAG_WALKING and broadcast
@@ -126,6 +142,7 @@ func (s *Server) creatureSetWalk(motion *creatureMotion, enable bool) bool {
 		return false
 	}
 	motion.Walking = enable
+	syncCreatureMovementInfoFlag(motion, movementWalking, enable)
 	mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
 	phase := motion.PhaseMask
 	s.motionMu.Unlock()
@@ -137,12 +154,13 @@ func (s *Server) creatureSetWalk(motion *creatureMotion, enable bool) bool {
 	return true
 }
 
-// creatureSetSwim is Unit::SetSwim (Unit.cpp:13728-13738): no-op false when
-// unchanged, else flip MOVEMENTFLAG_SWIMMING only. C++ itself sends no
-// packet for the flip; the Go twin broadcasts
-// SMSG_SPLINE_MOVE_START_SWIM / STOP_SWIM (packed GUID only, via
-// broadcastCreatureSplineMove) so clients observe the change, the same
-// broadcast-leg approach as SetHover/SetCanFly.
+// creatureSetSwim is Unit::SetSwim (Unit.cpp:13728-13738) as overridden
+// by Creature::SetSwim (Creature.cpp:3049-3061): no-op false when
+// unchanged, else flip MOVEMENTFLAG_SWIMMING and broadcast
+// SMSG_SPLINE_MOVE_START_SWIM / STOP_SWIM (packed GUID only). C++
+// skips the packet when the move spline is uninitialized; the Go
+// movement model has no splines, so the broadcast always goes,
+// matching the SetHover/SetCanFly broadcast-leg precedent.
 func (s *Server) creatureSetSwim(motion *creatureMotion, enable bool) bool {
 	if s == nil || motion == nil {
 		return false
@@ -153,6 +171,7 @@ func (s *Server) creatureSetSwim(motion *creatureMotion, enable bool) bool {
 		return false
 	}
 	motion.Swimming = enable
+	syncCreatureMovementInfoFlag(motion, movementSwimming, enable)
 	mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
 	phase := motion.PhaseMask
 	s.motionMu.Unlock()
@@ -165,14 +184,15 @@ func (s *Server) creatureSetSwim(motion *creatureMotion, enable bool) bool {
 }
 
 // creatureSetCanFly is Unit::SetCanFly (Unit.cpp:13740-13753) as overridden
-// by Creature::SetCanFly (Creature.cpp:3060-3071): no-op false when
+// by Creature::SetCanFly (Creature.cpp:3063-3075): no-op false when
 // unchanged; on enable add MOVEMENTFLAG_CAN_FLY and clear
-// MOVEMENTFLAG_FALLING; on disable remove CAN_FLY. The
-// MOVEMENTFLAG_MASK_MOVING_FLY disable-clear (Unit.cpp:13751) has no Go
-// model — the only fly state is the Flying bool — so the disable leg
-// clears that and nothing else. Broadcasts
+// MOVEMENTFLAG_FALLING; on disable remove CAN_FLY and
+// MOVEMENTFLAG_MASK_MOVING_FLY (FLYING|ASCENDING|DESCENDING,
+// UnitDefines.h:258-259) from the acked MovementInfo word and the
+// .debug moveflags raw store, the two Go homes for those bits.
+// Broadcasts
 // SMSG_SPLINE_MOVE_SET_FLYING / UNSET_FLYING (packed GUID only); no
-// animation-tier fold (Creature.cpp:3060-3071 carries none).
+// animation-tier fold (Creature.cpp:3063-3075 carries none).
 func (s *Server) creatureSetCanFly(motion *creatureMotion, enable bool) bool {
 	if s == nil || motion == nil {
 		return false
@@ -183,9 +203,17 @@ func (s *Server) creatureSetCanFly(motion *creatureMotion, enable bool) bool {
 		return false
 	}
 	motion.Flying = enable
+	syncCreatureMovementInfoFlag(motion, movementCanFly, enable)
 	if enable {
 		// Unit::SetCanFly(true) clears FALLING (Unit.cpp:13748).
 		motion.Falling = false
+		motion.MoveFlagsRaw &^= movementFalling
+		syncCreatureMovementInfoFlag(motion, movementFalling, false)
+	} else {
+		// Unit::SetCanFly(false) clears MASK_MOVING_FLY (:13751).
+		maskMovingFly := movementFlying | movementAscending | movementDescending
+		syncCreatureMovementInfoFlag(motion, maskMovingFly, false)
+		motion.MoveFlagsRaw &^= maskMovingFly
 	}
 	mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
 	phase := motion.PhaseMask
@@ -207,8 +235,12 @@ func (s *Server) creatureSetCanFly(motion *creatureMotion, enable bool) bool {
 // SMSG_SPLINE_MOVE_GRAVITY_DISABLE / ENABLE (packed GUID only,
 // Creature.cpp:3040-3045). C++ skips the packet when the move spline is
 // uninitialized; the Go movement model has no splines, so the broadcast
-// always goes. The packetOnly / updateAnimationTier parameters are ignored
-// at Unit level, as in C++.
+// always goes. packetOnly/updateAnimationTier are not modeled: at
+// Creature level packetOnly would bypass the early-false, skip the
+// flag write, and still fold tier + send the packet
+// (Creature.cpp:3025) — its only C++ caller is the unported svala
+// intro (boss_svala.cpp:333), and no caller passes
+// updateAnimationTier=false.
 func (s *Server) creatureSetDisableGravity(motion *creatureMotion, disable bool) bool {
 	if s == nil || motion == nil {
 		return false
@@ -219,9 +251,12 @@ func (s *Server) creatureSetDisableGravity(motion *creatureMotion, disable bool)
 		return false
 	}
 	motion.GravityDisabled = disable
+	syncCreatureMovementInfoFlag(motion, movementDisableGravity, disable)
 	if disable {
 		// Unit::SetDisableGravity(true) clears FALLING (Unit.cpp:13720).
 		motion.Falling = false
+		motion.MoveFlagsRaw &^= movementFalling
+		syncCreatureMovementInfoFlag(motion, movementFalling, false)
 	}
 	mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
 	phase := motion.PhaseMask
@@ -238,7 +273,7 @@ func (s *Server) creatureSetDisableGravity(motion *creatureMotion, disable bool)
 }
 
 // creatureSetFeatherFall is Unit::SetFeatherFall (Unit.cpp:13767-13777) as
-// overridden by Creature::SetFeatherFall (Creature.cpp:3099-3110): no-op
+// overridden by Creature::SetFeatherFall (Creature.cpp:3091-3103): no-op
 // false when unchanged, else flip MOVEMENTFLAG_FALLING_SLOW and broadcast
 // SMSG_SPLINE_MOVE_FEATHER_FALL / SMSG_SPLINE_MOVE_NORMAL_FALL (packed GUID only).
 // C++ skips the packet when the move spline is uninitialized; the Go
@@ -254,12 +289,83 @@ func (s *Server) creatureSetFeatherFall(motion *creatureMotion, enable bool) boo
 		return false
 	}
 	motion.FeatherFalling = enable
+	syncCreatureMovementInfoFlag(motion, movementFallingSlow, enable)
 	mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
 	phase := motion.PhaseMask
 	s.motionMu.Unlock()
 	opcode := protocol.OpcodeSMSG_SPLINE_MOVE_NORMAL_FALL
 	if enable {
 		opcode = protocol.OpcodeSMSG_SPLINE_MOVE_FEATHER_FALL
+	}
+	s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, opcode, phase)
+	return true
+}
+
+// creatureSetWaterWalking is Unit::SetWaterWalking
+// (Unit.cpp:13755-13765) as overridden by Creature::SetWaterWalking
+// (Creature.cpp:3077-3089): no-op false when unchanged, else flip
+// MOVEMENTFLAG_WATERWALKING and broadcast SMSG_SPLINE_MOVE_WATER_WALK /
+// SMSG_SPLINE_MOVE_LAND_WALK (packed GUID only). C++ skips the packet
+// when the move spline is uninitialized; the Go movement model has no
+// splines, so the broadcast always goes, matching the SetSwim
+// broadcast-leg precedent. The packetOnly parameter is ignored at Unit
+// level, as in C++; no caller passes it.
+func (s *Server) creatureSetWaterWalking(motion *creatureMotion, enable bool) bool {
+	if s == nil || motion == nil {
+		return false
+	}
+	s.motionMu.Lock()
+	if motion.WaterWalking == enable {
+		s.motionMu.Unlock()
+		return false
+	}
+	motion.WaterWalking = enable
+	syncCreatureMovementInfoFlag(motion, movementWaterWalking, enable)
+	mapID, instanceID, x, y, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID
+	phase := motion.PhaseMask
+	s.motionMu.Unlock()
+	opcode := protocol.OpcodeSMSG_SPLINE_MOVE_LAND_WALK
+	if enable {
+		opcode = protocol.OpcodeSMSG_SPLINE_MOVE_WATER_WALK
+	}
+	s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, opcode, phase)
+	return true
+}
+
+// creatureSetHover is Unit::SetHover (Unit.cpp:13779-13805) as
+// overridden by Creature::SetHover (Creature.cpp:3105-3127): no-op
+// false when unchanged; else flip MOVEMENTFLAG_HOVER, run the
+// hover-height Z fold (creatureHoverHeightFold, creatures.go), fold
+// the animation tier (Creature.cpp:3110-3117 via
+// creatureFoldAnimationTier), then broadcast
+// SMSG_SPLINE_MOVE_SET_HOVER / UNSET_HOVER (packed GUID only). C++
+// skips the packet when the move spline is uninitialized; the Go
+// movement model has no splines, so the broadcast always goes,
+// matching the SetSwim broadcast-leg precedent. The packetOnly /
+// updateAnimationTier parameters are ignored at Unit level, as in
+// C++; no caller passes them.
+func (s *Server) creatureSetHover(motion *creatureMotion, enable bool) bool {
+	if s == nil || motion == nil {
+		return false
+	}
+	s.motionMu.Lock()
+	if motion.Hovering == enable {
+		s.motionMu.Unlock()
+		return false
+	}
+	motion.Hovering = enable
+	syncCreatureMovementInfoFlag(motion, movementHover, enable)
+	mapID, instanceID, x, y, z, o, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Orientation, motion.GUID
+	phase := motion.PhaseMask
+	hoverHeight := motion.HoverHeight
+	s.motionMu.Unlock()
+	s.creatureHoverHeightFold(motion, enable, mapID, instanceID, x, y, z, o, guid, hoverHeight)
+	// Creature::SetHover folds the animation tier before the packet
+	// (Creature.cpp:3110-3117, then :3121-3126).
+	s.creatureFoldAnimationTier(motion)
+	opcode := protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_HOVER
+	if enable {
+		opcode = protocol.OpcodeSMSG_SPLINE_MOVE_SET_HOVER
 	}
 	s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, opcode, phase)
 	return true

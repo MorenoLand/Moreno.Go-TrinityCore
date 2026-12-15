@@ -1002,7 +1002,10 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 		updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, s))
 		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
 			_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
-			s.server.broadcastCreatureCreateToVisibleSetFromSession(s, packet.Opcode, packet.Payload.Bytes(), &spawn)
+			s.server.broadcastCreatureCreateToVisibleSetFromSessionBuilt(s, &spawn,
+				func(observer *session) (uint16, []byte) {
+					return creatureCreatePacketForObserver(ctx, spawn, observer)
+				})
 		}
 	}
 
@@ -1221,7 +1224,10 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, s))
 	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
 		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
-		s.server.broadcastCreatureCreateToVisibleSetFromSession(s, packet.Opcode, packet.Payload.Bytes(), &spawn)
+		s.server.broadcastCreatureCreateToVisibleSetFromSessionBuilt(s, &spawn,
+			func(observer *session) (uint16, []byte) {
+				return creatureCreatePacketForObserver(ctx, spawn, observer)
+			})
 	}
 	srv, mapID, instanceID := s.server, s.player.Map, s.player.InstanceID
 	go func() {

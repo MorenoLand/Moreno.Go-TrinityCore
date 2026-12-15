@@ -8335,6 +8335,44 @@ func (s *Server) applyCreatureControlAuraEffect(m *creatureMotion, auraType uint
 	if s == nil || m == nil {
 		return
 	}
+	// The movement-flag aura handlers (SpellAuraEffects.cpp:2649-2705)
+	// target any Unit; the creature legs ride this funnel, which every
+	// creature aura apply path calls per fresh effect. The helpers'
+	// no-op-on-unchanged early-outs are the C++ Set* gates, so a
+	// second concurrent aura of the type sends nothing, and a reapply
+	// refresh is inert. Hover's per-tick fold (creaturemotion.go
+	// UpdateMovementFlags) remains the template-ground leg; this is
+	// the aura leg C++ runs at apply time.
+	switch auraType {
+	case spellAuraWaterWalk:
+		s.creatureSetWaterWalking(m, true)
+		return
+	case spellAuraFeatherFall:
+		s.creatureSetFeatherFall(m, true)
+		return
+	case spellAuraHover:
+		s.creatureSetHover(m, true)
+		return
+	case spellAuraFly, spellAuraModIncreaseMountedFlightSpeed:
+		// AuraEffect::HandleAuraAllowFlight /
+		// HandleAuraModIncreaseFlightSpeed apply legs
+		// (SpellAuraEffects.cpp:2630-2646, :3030-3048): SetCanFly(true)
+		// on any Unit target; the helper's early-out covers the
+		// second-aura case.
+		s.creatureSetCanFly(m, true)
+		return
+	case spellAuraModStalked:
+		// AuraEffect::HandleAuraModStalked apply leg
+		// (SpellAuraEffects.cpp:2499-2520): SetFlag(TRACK_UNIT) marks
+		// UNIT_DYNAMIC_FLAGS for a values update; the fan-out rebuilds
+		// the bit per viewer (only this aura's caster sees it,
+		// Unit.cpp:13925-13929). The stored word never carries it.
+		s.motionMu.Lock()
+		dynFlags, mapID, instanceID, guid := m.DynamicFlags, m.Map, m.InstanceID, m.GUID
+		s.motionMu.Unlock()
+		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldDynamicFlags: dynFlags})
+		return
+	}
 	state := controlStateForAuraType(auraType)
 	if state == 0 {
 		return
@@ -8377,6 +8415,66 @@ func (s *Server) applyCreatureControlAuraEffect(m *creatureMotion, auraType uint
 			s.sendCreatureMeleeAttackStop(m)
 			s.setCreatureFearedForce(m)
 		}
+	}
+}
+
+// removeCreatureMovementAuraEffects is the remove leg of the
+// movement-flag aura handlers (SpellAuraEffects.cpp:2649-2705) for
+// creature targets: each type clears only when no same-type aura
+// remains (the handlers' HasAuraType recheck, read post-erase), via
+// the shared Set* helpers whose early-outs keep a script-cleared flag
+// silent. Hover clears here even on Hover-ground templates; the
+// per-tick UpdateMovementFlags leg re-asserts it next tick, as C++.
+func (s *Server) removeCreatureMovementAuraEffects(key creatureAuraKey, wasWaterWalk, wasFeatherFall, wasHover, wasStalked, wasFly bool) {
+	if s == nil || (!wasWaterWalk && !wasFeatherFall && !wasHover && !wasStalked && !wasFly) {
+		return
+	}
+	m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if m == nil {
+		return
+	}
+	if wasWaterWalk && !s.creatureHasAuraType(key, spellAuraWaterWalk) {
+		s.creatureSetWaterWalking(m, false)
+	}
+	if wasFeatherFall && !s.creatureHasAuraType(key, spellAuraFeatherFall) {
+		s.creatureSetFeatherFall(m, false)
+	}
+	if wasHover && !s.creatureHasAuraType(key, spellAuraHover) {
+		s.creatureSetHover(m, false)
+	}
+	if wasFly && !s.creatureHasAuraType(key, spellAuraFly) && !s.creatureHasAuraType(key, spellAuraModIncreaseMountedFlightSpeed) {
+		// HandleAuraAllowFlight / HandleAuraModIncreaseFlightSpeed
+		// remove legs (SpellAuraEffects.cpp:2630-2646, :3030-3048):
+		// SetCanFly(false), and a flip starts MoveFall unless gravity
+		// is disabled.
+		if s.creatureSetCanFly(m, false) {
+			s.motionMu.Lock()
+			gravityDisabled, hovering, hoverHeight := m.GravityDisabled, m.Hovering, m.HoverHeight
+			x, y, z := creatureSplinePosition(m, time.Now())
+			s.motionMu.Unlock()
+			if !gravityDisabled {
+				if ground, ok := s.mapHeight(key.Map, x, y, z, true, terrainMaxFallSearch); ok {
+					// MoveFall dest is tz + GetHoverOffset()
+					// (MotionMaster.cpp:949, Unit.h:1648-1651).
+					if hovering {
+						ground += hoverHeight
+					}
+					s.launchCreatureFallSpline(m, x, y, ground, 0)
+				}
+			}
+		}
+	}
+	if wasStalked {
+		// HandleAuraModStalked remove leg (SpellAuraEffects.cpp:
+		// 2511-2518): RemoveFlag(TRACK_UNIT) marks the field only
+		// when no same-type aura remains, but UpdateObjectVisibility
+		// runs unconditionally — the departing caster loses the
+		// marker while a remaining caster keeps it, which the
+		// per-viewer fan-out rebuild produces either way.
+		s.motionMu.Lock()
+		dynFlags := m.DynamicFlags
+		s.motionMu.Unlock()
+		s.broadcastCreatureValuesUpdateInInstance(key.Map, key.InstanceID, key.GUID, map[int]uint32{unitFieldDynamicFlags: dynFlags})
 	}
 }
 
@@ -42457,6 +42555,7 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	wasVisibilityAura := false
 	wasMovementSpeedAura := false
 	wasMountedFlight := false
+	wasFly := false
 	wasParryAura := false
 	wasAttackPowerOfArmor := false
 	removedAuraType := uint32(0)
@@ -42635,6 +42734,9 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			}
 			wasVisibilityAura = affectsPlayerVisibility(aura.AuraType)
 			wasMovementSpeedAura = movementSpeedAura(aura.AuraType)
+			// 201/207 remove capture is per-effect (apply is too): a
+			// non-primary fly effect must still run the remove leg.
+			wasFly = s.activeAuraHasEffect(aura, spellAuraFly) || s.activeAuraHasEffect(aura, spellAuraModIncreaseMountedFlightSpeed)
 			if aura.AuraType == spellAuraFakeInebriation {
 				removedFakeInebriation = aura.Amount
 			}
@@ -43042,10 +43144,15 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	// height", :2683-2684) — lastFallZ/lastFallTime, the
 	// startFallAfterFlightLoss idiom. The FeatherFalling slot is the
 	// Unit::SetFeatherFall no-change gate (Unit.cpp:13769).
-	if wasFeatherFall && !s.hasAuraType(spellAuraFeatherFall) && s.player != nil && s.player.FeatherFalling {
-		s.player.FeatherFalling = false
-		s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_NORMAL_FALL))
-		s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_FEATHER_FALL, 0)
+	if wasFeatherFall && !s.hasAuraType(spellAuraFeatherFall) && s.player != nil {
+		if s.player.FeatherFalling {
+			s.player.FeatherFalling = false
+			s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_NORMAL_FALL))
+			s.broadcastLoginMovementState(protocol.OpcodeMSG_MOVE_FEATHER_FALL, 0)
+		}
+		// SetFallInformation(0, z) runs even when SetFeatherFall
+		// early-returned on an already-clear flag
+		// (SpellAuraEffects.cpp:2680-2684).
 		s.lastFallZ, s.lastFallTime = s.player.Z, 0
 	}
 	// AuraEffect::HandleAuraHover remove leg (SpellAuraEffects.cpp:2692-2704):
@@ -43323,10 +43430,15 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 		s.server.refreshPlayerVisibility()
 	}
 	if wasMovementSpeedAura {
-		s.sendRuntimeMovementUpdates(removedAuraType)
+		s.sendRuntimeMovementUpdatesMode(removedAuraType, true)
 	}
 	if wasMountedFlight {
-		s.sendRuntimeMovementUpdates(spellAuraMountedFlightSpeed)
+		s.sendRuntimeMovementUpdatesMode(spellAuraMountedFlightSpeed, true)
+	}
+	if wasFly && !wasMountedFlight && removedAuraType != spellAuraFly && removedAuraType != spellAuraModIncreaseMountedFlightSpeed {
+		// Non-primary 201/207 effect: the primary-type plan above
+		// never reaches the flight leg.
+		s.sendRuntimeMovementUpdatesMode(spellAuraFly, true)
 	}
 	// AuraEffect::HandleAuraAllowFlight REAL arm, !apply
 	// (SpellAuraEffects.cpp:3047-3050): dropping the last 207 effect
@@ -51902,6 +52014,10 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 	if !ok || target.Map != key.Map || target.InstanceID != key.InstanceID || target.Health == 0 || (s.server != nil && s.server.isCreatureEvadingInInstance(key.Map, key.InstanceID, key.GUID)) {
 		dispatchSecondaries = false
 		if s.server != nil {
+			// Remove funnel, not the raw clear: a live evading
+			// creature must not keep movement latches (hover
+			// self-sustains) with no aura behind them.
+			s.server.removeAllCreatureAuras(key)
 			s.server.clearCreatureAuras(key)
 		}
 		return false
@@ -54219,6 +54335,11 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	wasConfused := false
 	wasFleeing := false
 	wasFeignDeath := false
+	wasWaterWalk := false
+	wasFeatherFall := false
+	wasHover := false
+	wasStalked := false
+	wasFly := false
 	wasTransform := false
 	wasShapeshift := false
 	removedShapeshiftForm := uint8(0)
@@ -54289,6 +54410,14 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				wasRoot = s.server.auraHasEffectType(aura, spellAuraModRoot)
 				wasConfused = s.server.auraHasEffectType(aura, spellAuraModConfuse)
 				wasFleeing = s.server.auraHasEffectType(aura, spellAuraModFear)
+				// Movement-flag handler remove captures
+				// (SpellAuraEffects.cpp:2649-2705), per-effect like the
+				// control captures above.
+				wasWaterWalk = s.server.auraHasEffectType(aura, spellAuraWaterWalk)
+				wasFeatherFall = s.server.auraHasEffectType(aura, spellAuraFeatherFall)
+				wasHover = s.server.auraHasEffectType(aura, spellAuraHover)
+				wasStalked = s.server.auraHasEffectType(aura, spellAuraModStalked)
+				wasFly = s.server.auraHasEffectType(aura, spellAuraFly) || s.server.auraHasEffectType(aura, spellAuraModIncreaseMountedFlightSpeed)
 				// AuraEffect::HandleFeignDeath creature remove leg
 				// (SpellAuraEffects.cpp:66): captured before the aura is deleted.
 				wasFeignDeath = aura.AuraType == spellAuraFeignDeath
@@ -54352,6 +54481,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	// per state, the removeCreatureAuraWithMode twin: record erased
 	// above, so the dispatch guards read the post-remove aura set and
 	// ApplyControlStatesIfNeeded re-applies any state still held.
+	s.server.removeCreatureMovementAuraEffects(key, wasWaterWalk, wasFeatherFall, wasHover, wasStalked, wasFly)
 	if wasStun || wasRoot || wasConfused || wasFleeing {
 		if m := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
 			if wasStun {
@@ -54910,6 +55040,11 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	wasConfused := false
 	wasFleeing := false
 	wasFeignDeath := false
+	wasWaterWalk := false
+	wasFeatherFall := false
+	wasHover := false
+	wasStalked := false
+	wasFly := false
 	wasTransform := false
 	wasShapeshift := false
 	removedShapeshiftForm := uint8(0)
@@ -54967,6 +55102,14 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				wasRoot = s.auraHasEffectType(aura, spellAuraModRoot)
 				wasConfused = s.auraHasEffectType(aura, spellAuraModConfuse)
 				wasFleeing = s.auraHasEffectType(aura, spellAuraModFear)
+				// Movement-flag handler remove captures
+				// (SpellAuraEffects.cpp:2649-2705), per-effect like the
+				// control captures above.
+				wasWaterWalk = s.auraHasEffectType(aura, spellAuraWaterWalk)
+				wasFeatherFall = s.auraHasEffectType(aura, spellAuraFeatherFall)
+				wasHover = s.auraHasEffectType(aura, spellAuraHover)
+				wasStalked = s.auraHasEffectType(aura, spellAuraModStalked)
+				wasFly = s.auraHasEffectType(aura, spellAuraFly) || s.auraHasEffectType(aura, spellAuraModIncreaseMountedFlightSpeed)
 				// Unit::RestoreDisplayId trigger (Unit.cpp:10609-10653):
 				// the transform/shapeshift remove arms
 				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
@@ -55045,6 +55188,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	// the body runs (flag/target/generator/packet), and
 	// ApplyControlStatesIfNeeded (Unit.cpp:11566-11580) re-applies
 	// any state another aura still holds, inside the dispatch.
+	if auraWasPresent {
+		s.removeCreatureMovementAuraEffects(key, wasWaterWalk, wasFeatherFall, wasHover, wasStalked, wasFly)
+	}
 	if auraWasPresent && (wasStun || wasRoot || wasConfused || wasFleeing) {
 		if m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
 			if wasStun {

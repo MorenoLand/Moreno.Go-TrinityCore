@@ -3627,8 +3627,6 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		var killX, killY, killZ float32
 		var killPhase uint32
 		var pendingValues map[int]uint32
-		var pendingVX, pendingVY, pendingVZ float32
-		var pendingVPhase uint32
 		// SmartAI DAMAGED (32) / DAMAGED_TARGET (33) fire ahead of the lock
 		// (smartDamagedPreLock): the attacker is the pet motion (no SmartAI,
 		// so 33 is a no-op); the victim resolves by GUID. Gated on the
@@ -3699,7 +3697,6 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 				// The corpse keeps TAPPED when the tap survived to death
 				// (Unit.cpp:11172-11175), so broadcast the real flags.
 				pendingValues = map[int]uint32{unitFieldHealth: 0, unitFieldDynamicFlags: cMotion.DynamicFlags}
-				pendingVX, pendingVY, pendingVZ, pendingVPhase = cMotion.X, cMotion.Y, cMotion.Z, cMotion.PhaseMask
 				killed = true
 			} else {
 				cMotion.Health -= damage
@@ -3712,12 +3709,11 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 					healthUpdate[unitFieldDynamicFlags] = cMotion.DynamicFlags
 				}
 				pendingValues = healthUpdate
-				pendingVX, pendingVY, pendingVZ, pendingVPhase = cMotion.X, cMotion.Y, cMotion.Z, cMotion.PhaseMask
 			}
 		}
 		s.motionMu.Unlock()
 		if pendingValues != nil {
-			s.broadcastCreatureValuesUpdateAtInInstance(motion.Map, motion.InstanceID, targetGUID, pendingValues, pendingVX, pendingVY, pendingVZ, pendingVPhase)
+			s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, targetGUID, pendingValues)
 		}
 		if killed {
 			// Eluna CREATURE_EVENT_ON_TARGET_DIED (3): pet attacker → pet arm

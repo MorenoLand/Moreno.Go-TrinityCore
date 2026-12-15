@@ -239,6 +239,7 @@ func (s *Server) creatureUnitStateAdd(m *creatureMotion, add uint32) {
 	m.ScriptUnitState |= add
 	if add&unitStateRoot != 0 {
 		m.ScriptRooted = true
+		m.MoveRootBitCleared = false
 	}
 	if add&unitStateStunned != 0 {
 		m.ScriptStunned = true

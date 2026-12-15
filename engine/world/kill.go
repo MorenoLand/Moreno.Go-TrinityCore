@@ -2217,10 +2217,10 @@ func (s *Server) handleNoFunnelBattlegroundKill(victim, killer *creatureMotion) 
 // (Creature.cpp:2108-2111): needsFalling is (IsFlying() || IsHovering())
 // && !IsUnderWater(); SetHover(false, false) and
 // SetDisableGravity(false, false) run unconditionally, and a creature
-// that needs falling gets MotionMaster::MoveFall. IsFlying for creatures
-// rides the archerVictimFlying twin (CanFly || Flying) plus the live
-// disable-gravity flag — IsFlying is FLYING | DISABLE_GRAVITY
-// (Unit.h:1644) — and IsUnderWater is the all-liquids Unit version
+// that needs falling gets MotionMaster::MoveFall. IsFlying is the
+// FLYING | DISABLE_GRAVITY movement bits (Unit.h:1644) — FLYING the
+// moving-fly bit, not CAN_FLY — read from the acked/raw words plus
+// the gravity latch, and IsUnderWater is the all-liquids Unit version
 // (Unit.cpp:3281-3284). The helper owns the hover/gravity clears: callers
 // must not clear them first, or the broadcasts below never fire. A
 // grounded flyer needs no fall — the launch gates on a drop of 0.1yd or
@@ -2232,14 +2232,23 @@ func (s *Server) creatureDeathFallLeg(dead *creatureMotion) {
 		return
 	}
 	s.motionMu.Lock()
-	wasFlying := creatureCanFlyMotion(dead)
+	wasFlying := dead.GravityDisabled || dead.MoveFlagsRaw&movementFlying != 0 ||
+		dead.MovementInfoSet && dead.MovementInfo.Flags&movementFlying != 0
 	wasHovering := dead.Hovering
 	wasGravityDisabled := dead.GravityDisabled
 	mapID, instanceID, guid := dead.Map, dead.InstanceID, dead.GUID
 	x, y, z, phase := dead.X, dead.Y, dead.Z, dead.PhaseMask
 	dead.Hovering = false
 	dead.GravityDisabled = false
+	syncCreatureMovementInfoFlag(dead, movementHover, false)
+	syncCreatureMovementInfoFlag(dead, movementDisableGravity, false)
 	s.motionMu.Unlock()
+	if wasHovering || wasGravityDisabled {
+		// Creature::SetHover/SetDisableGravity fold the animation
+		// tier even on the death path (Creature.cpp:3030-3037,
+		// :3110-3117); the hover Z fold stays skipped (isDying).
+		s.creatureFoldAnimationTier(dead)
+	}
 	if wasHovering {
 		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, protocol.OpcodeSMSG_SPLINE_MOVE_UNSET_HOVER, phase)
 	}
