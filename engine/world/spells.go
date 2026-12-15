@@ -56715,10 +56715,17 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 			}
 		}
 	}
-	// Unit::HandleSpellClick (Unit.cpp:13069-13070): the AI hook runs after
-	// every row, with the handled flag above. Pets resolve no Creature
-	// (motion is nil on the pet arm), matching C++'s ToCreature gate.
-	if motion != nil {
+	// Unit::HandleSpellClick (Unit.cpp:13069-13070): the AI hook runs
+	// after every row, with the handled flag above. A pet clickee
+	// fires it too — Pet is a Creature (Object.h:171-173), so
+	// ToCreature() is non-null; motion is nil on the pet arm only
+	// because the row loop resolves pets separately.
+	hookMotion := motion
+	if hookMotion == nil && isPet {
+		hookMotion = s.findCreatureMotion(targetGUID)
+	}
+	if hookMotion != nil {
+		motion = hookMotion
 		s.server.fireCreatureSpellClick(ctx, motion, s.luaPlayer(), handled)
 		// SmartAI::OnSpellClick (SmartAI.cpp:879-884) fires
 		// SMART_EVENT_ON_SPELLCLICK (73) on the same hook, gated on

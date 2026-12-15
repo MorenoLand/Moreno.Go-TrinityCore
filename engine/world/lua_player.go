@@ -4258,6 +4258,34 @@ func (s *session) luaPlayer() *scripting.Object {
 	// tail (Unit.cpp:13251-13266): the temporarily-unsummoned pet
 	// resummon and the minion-base 1ms despawn ride exitVehicleTail
 	// there. A player who rides nothing no-ops there, like C++.
+	// EnterVehicle is Unit::EnterVehicle (Unit.cpp:13073-13078):
+	// cast VEHICLE_SPELL_RIDE_HARDCODED (46598) on the base with
+	// bp0 = seatId+1 (seat defaults -1, first available); the aura
+	// apply leg boards through _EnterVehicle. Script player-boards
+	// (e.g. Ignis slag pot) had no twin — only the creature bridge
+	// and the packet handler boarded players.
+	methods["EnterVehicle"] = func(ctx context.Context, args []any) ([]any, error) {
+		if s == nil || s.player == nil {
+			return nil, nil
+		}
+		if len(args) < 1 {
+			return nil, fmt.Errorf("argument 1 is required")
+		}
+		vehicleGUID := luaObjectGUID(args[0])
+		if vehicleGUID == 0 {
+			return nil, fmt.Errorf("argument 1 must be a unit")
+		}
+		seat := int8(-1)
+		if len(args) > 1 {
+			var err error
+			seat, err = luaVehicleSeatArg(args, 1)
+			if err != nil {
+				return nil, err
+			}
+		}
+		s.castSpellDirectWithBasePoints(ctx, wotlk.VehicleSpellRideHardcoded, vehicleGUID, []int32{int32(seat) + 1})
+		return nil, nil
+	}
 	methods["ExitVehicle"] = func(ctx context.Context, _ []any) ([]any, error) {
 		if s != nil && s.server != nil && s.player != nil && s.player.VehicleGUID != 0 {
 			s.server.removeVehicleControlAuraFromBase(s.player.Map, s.player.InstanceID, s.player.VehicleGUID, s.playerGUID)

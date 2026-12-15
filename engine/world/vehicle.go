@@ -4505,12 +4505,11 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 		}
 	}
 
-	// Arena check: players cannot board player vehicles in arena
-	if s.server != nil && IsArenaMap(s.player.Map) {
-		if targetSess := s.server.findSessionByGUID(vehicleGUID); targetSess != nil {
-			return
-		}
-	}
+	// No arena gate here: Unit::_EnterVehicle (Unit.cpp:13080-13131)
+	// has none — the arena refusal is HandleEnterPlayerVehicle's
+	// (VehicleHandler.cpp:143-144, gated in handlePlayerVehicleEnter),
+	// so aura/spellclick/debug boards onto player vehicles in arena
+	// still board, as in C++.
 
 	// Unit::_EnterVehicle (Unit.cpp:13088-13101): boarding a different
 	// vehicle exits the current one first through ExitVehicle() — the
@@ -4588,6 +4587,16 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 			// current seat, so there is no seat to take.
 			if seatID >= 0 && s.player.VehicleGUID != vehicleGUID {
 				s.server.ejectVehicleSeatOccupant(ctx, s.player.Map, s.player.InstanceID, kit, vehicleGUID, seatID, s.playerGUID)
+			}
+			// Unit::_EnterVehicle (Unit.cpp:13124-13127): a
+			// fixed-position vehicle (cannons; entries 30236/39759
+			// hardcoded) roots the passenger BEFORE AddPassenger,
+			// so a failed board leaves the passenger rooted (the
+			// Abort aura strip's _ExitVehicle early-returns on
+			// !m_vehicle and never unroots). Success re-roots via
+			// the JoinEvent leg below.
+			if kit.CreatureEntry == 30236 || kit.CreatureEntry == 39759 || (kit.VehicleInfo != nil && kit.VehicleInfo.Flags&wotlk.VehicleFlagFixedPosition != 0) {
+				s.setRooted(true)
 			}
 			wasUnselectable := s.player.UnitFlags&0x02000000 != 0 // UNIT_FLAG_NOT_SELECTABLE
 			assigned, si, ok := kit.AddPassenger(s.playerGUID, seatID, wasUnselectable)
@@ -5043,11 +5052,16 @@ func (s *session) exitVehicle(ctx context.Context) {
 		s.endDuel(false, s.duelPartner, true)
 	}
 
-	// Unit::_ExitVehicle (Unit.cpp:13199): SetControlled(false, ROOT)
+	// Unit::_ExitVehicle (Unit.cpp:13202): SetControlled(false, ROOT)
 	// runs before the exit position is computed — the unroot packet
 	// precedes the exit spline launch (:13246). VehicleJoinEvent::Execute
-	// (Vehicle.cpp:881) roots the passenger on board; the exit clears it.
-	s.setRooted(false)
+	// (Vehicle.cpp:881) roots the passenger on board; the exit clears
+	// it — unless a MOD_ROOT aura holds the root, where
+	// SetControlled early-returns (Unit.cpp:11537-11543) with no
+	// unroot packet and the ROOT state retained.
+	if !s.hasAuraType(spellAuraModRoot) {
+		s.setRooted(false)
+	}
 
 	// VehicleAI::OnCharmed (CombatAI.cpp:295-306): when the last passenger
 	// leaves a conditioned vehicle that is no longer in use and no longer
@@ -5322,7 +5336,16 @@ func (s *session) vehicleExitPosition(vehicleGUID uint64, addon *VehicleSeatAddo
 	}
 	baseX, baseY, baseZ := s.player.X, s.player.Y, s.player.Z
 	if s.server != nil {
-		if baseSess := s.server.findSessionByGUID(vehicleGUID); baseSess != nil && baseSess.player != nil {
+		// Unit::_ExitVehicle (Unit.cpp:13222): the exit position is
+		// the vehicle BASE position — a creature base resolves
+		// through the motion registry, not only a player base
+		// through its session; the passenger's own seat-offset
+		// position is only the unresolvable-base fallback.
+		if base := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, vehicleGUID); base != nil {
+			s.server.motionMu.Lock()
+			baseX, baseY, baseZ = base.X, base.Y, base.Z
+			s.server.motionMu.Unlock()
+		} else if baseSess := s.server.findSessionByGUID(vehicleGUID); baseSess != nil && baseSess.player != nil {
 			baseX, baseY, baseZ = baseSess.player.X, baseSess.player.Y, baseSess.player.Z
 		}
 	}
@@ -5860,6 +5883,7 @@ func (s *session) handleChangeSeatsOnControlledVehicle(ctx context.Context, payl
 				if assigned, seatInfo, switched := kit.SwitchSeat(s.playerGUID, nextSeat); switched {
 					oldSeat := s.player.VehicleSeat
 					s.player.VehicleSeat = assigned
+					s.server.setControlVehicleAuraAmount(s.player.Map, s.player.InstanceID, kit.VehicleGUID, s.playerGUID, int32(assigned)+1)
 					s.applyVehicleSeatSwitchExecuteLegs(ctx, kit, kit.VehicleGUID, assigned, seatInfo)
 					s.sendVehicleSeatControlChange(ctx, kit, oldSeatInfo, seatInfo)
 					// Unit::ChangeSeat (Unit.cpp:13133-13170) re-applies the
@@ -6067,7 +6091,7 @@ func (s *session) handlePlayerVehicleEnter(ctx context.Context, payload []byte) 
 	// 46598) triggered with bp0 = seatId+1 = 0, whose apply leg boards
 	// at amount-1 = -1; the direct enterVehicle call skipped the ride
 	// aura the board rides on.
-	s.castSpellDirect(ctx, wotlk.VehicleSpellRideHardcoded, vehGUID)
+	s.castSpellDirectWithBasePoints(ctx, wotlk.VehicleSpellRideHardcoded, vehGUID, []int32{0})
 	return true
 }
 
@@ -6109,6 +6133,53 @@ func (s *session) handleRequestVehicleExit(ctx context.Context, payload []byte) 
 	return true
 }
 
+// setControlVehicleAuraAmount is the stored-amount leg of
+// AuraEffect::ChangeAmount (SpellAuraEffects.cpp:662-695) for the
+// CMSG seat switches: Unit::ChangeSeat (Unit.cpp:13162) writes
+// seat+1 into the ride aura's CONTROL_VEHICLE effect amount, so a
+// later merge comparison / GetAmount reads the current seat, not
+// the boarding seat. Aura-less boards no-op. The base holds the
+// aura on its session (player base) or aura key (creature base).
+func (s *Server) setControlVehicleAuraAmount(mapID, instanceID uint32, baseGUID, casterGUID uint64, amount int32) {
+	if s == nil || baseGUID == 0 {
+		return
+	}
+	var auras []*activeAura
+	if bs := s.findSessionByGUID(baseGUID); bs != nil && bs.player != nil {
+		bs.castMu.Lock()
+		for _, aura := range bs.activeAuras {
+			if aura != nil {
+				auras = append(auras, aura)
+			}
+		}
+		bs.castMu.Unlock()
+	} else {
+		s.auraMu.Lock()
+		for _, aura := range s.activeCreatureAuras[creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: baseGUID}] {
+			if aura != nil {
+				auras = append(auras, aura)
+			}
+		}
+		s.auraMu.Unlock()
+	}
+	for _, aura := range auras {
+		if aura.CasterGUID != casterGUID || !s.auraHasEffectType(aura, spellAuraControlVehicle) {
+			continue
+		}
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(aura.SpellID); err == nil && found {
+				for index, effect := range spell.Effects {
+					if index < len(aura.Amounts) && effect.Aura == spellAuraControlVehicle {
+						aura.Amounts[index] = amount
+					}
+				}
+				continue
+			}
+		}
+		aura.Amounts[0] = amount
+	}
+}
+
 // handleRequestVehicleNextSeat processes CMSG_REQUEST_VEHICLE_NEXT_SEAT (0x478).
 // Reference: WorldSession::HandleChangeSeatsOnControlledVehicle (VehicleHandler.cpp:77).
 func (s *session) handleRequestVehicleNextSeat(ctx context.Context, payload []byte) bool {
@@ -6122,6 +6193,7 @@ func (s *session) handleRequestVehicleNextSeat(ctx context.Context, payload []by
 				if assigned, seatInfo, switched := kit.SwitchSeat(s.playerGUID, nextSeat); switched {
 					oldSeat := s.player.VehicleSeat
 					s.player.VehicleSeat = assigned
+					s.server.setControlVehicleAuraAmount(s.player.Map, s.player.InstanceID, kit.VehicleGUID, s.playerGUID, int32(assigned)+1)
 					s.applyVehicleSeatSwitchExecuteLegs(ctx, kit, kit.VehicleGUID, assigned, seatInfo)
 					s.sendVehicleSeatControlChange(ctx, kit, oldSeatInfo, seatInfo)
 					// Unit::ChangeSeat (Unit.cpp:13133-13170) re-applies the
@@ -6162,6 +6234,7 @@ func (s *session) handleRequestVehiclePrevSeat(ctx context.Context, payload []by
 				if assigned, seatInfo, switched := kit.SwitchSeat(s.playerGUID, prevSeat); switched {
 					oldSeat := s.player.VehicleSeat
 					s.player.VehicleSeat = assigned
+					s.server.setControlVehicleAuraAmount(s.player.Map, s.player.InstanceID, kit.VehicleGUID, s.playerGUID, int32(assigned)+1)
 					s.applyVehicleSeatSwitchExecuteLegs(ctx, kit, kit.VehicleGUID, assigned, seatInfo)
 					s.sendVehicleSeatControlChange(ctx, kit, oldSeatInfo, seatInfo)
 					// Unit::ChangeSeat (Unit.cpp:13133-13170) re-applies the
@@ -6253,6 +6326,15 @@ func (s *session) handleRequestVehicleSwitchSeat(ctx context.Context, payload []
 	if s.server != nil {
 		if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); kit != nil {
 			_, oldSeatInfo, _ := kit.GetSeatForPassenger(s.playerGUID)
+			// Unit::ChangeSeat (Unit.cpp:13142): ANY negative seatId
+			// means GetNextEmptySeat(current, next=true), not only -1.
+			if seat < 0 {
+				nextSeat, ok := kit.GetNextEmptySeat(s.player.VehicleSeat, true)
+				if !ok {
+					return true
+				}
+				seat = nextSeat
+			}
 			if assigned, seatInfo, switched := kit.SwitchSeat(s.playerGUID, seat); switched {
 				oldSeat := s.player.VehicleSeat
 				s.player.VehicleSeat = assigned
@@ -6334,6 +6416,10 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 	}
 
 	haveData := s.server.Data != nil
+	// Unit::HandleSpellClick (Unit.cpp:12984,13065-13070): handled is
+	// set once a row's cast runs; the AI OnSpellClick hook fires after
+	// the loop either way. The seat arm previously tracked neither.
+	handled := false
 	for _, click := range clicks {
 		// RAID (2) and PARTY (3) are distinct arms resolving against
 		// the clickee's summoner (spellClickFitsUserType,
@@ -6368,17 +6454,24 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 		if effIndex < 0 {
 			continue
 		}
-		if click.castFlags&0x01 == 0 {
-			// NPC_CLICK_CAST_CASTER_CLICKER unset: the creature casts. With
-			// caster==target the C++ aura apply is a no-op
-			// (SpellAuraEffects.cpp:2975); the reverse arm (the creature
-			// boarding the clicker's own kit) has no Go model —
-			// AddPassenger is player-only — so the row is skipped.
-			continue
-		}
 		targetGUID := vehUnitGUID
 		if click.castFlags&0x02 != 0 { // NPC_CLICK_CAST_TARGET_CLICKER
 			targetGUID = s.playerGUID
+		}
+		if click.castFlags&0x01 == 0 {
+			// NPC_CLICK_CAST_CASTER_CLICKER unset: the clicked creature
+			// casts (Unit.cpp:12999), seat amount on the CONTROL_VEHICLE
+			// effect only (Unit.cpp:13029-13031). Caster==target boards
+			// the creature onto its own kit's seat via the aura leg;
+			// target==clicker boards it onto the clicker's kit. The old
+			// skip claimed AddPassenger was player-only — stale:
+			// creature ride-aura legs board creatures today
+			// (spells.go creature-caster CONTROL_VEHICLE apply).
+			if motion != nil {
+				s.server.castCreatureSpellInternalWithBasePoints(ctx, motion, click.spellID, targetGUID, true, map[int]int32{effIndex: int32(seatID) + 1}, nil, false, 0, 0)
+				handled = true
+			}
+			continue
 		}
 		// Only effect effIndex is overridden; the other base points ride
 		// the inverse of the funnel's DieSides adjustment
@@ -6419,5 +6512,13 @@ func (s *session) spellClickEnterVehicleSeat(ctx context.Context, vehUnitGUID ui
 			s.triggeredByAuraCasterGUID = origCasterGUID
 		}
 		s.castSpellDirectWithBasePoints(ctx, click.spellID, targetGUID, bp)
+		handled = true
+	}
+	// Unit::HandleSpellClick (Unit.cpp:13069-13070): OnSpellClick
+	// after every row, handled as tracked above; SmartAI gated on
+	// handled inside its twin.
+	if motion != nil {
+		s.server.fireCreatureSpellClick(ctx, motion, s.luaPlayer(), handled)
+		s.server.smartSpellClick(ctx, motion, s.playerGUID, handled)
 	}
 }

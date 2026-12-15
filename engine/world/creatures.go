@@ -1124,11 +1124,6 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		updateFlags |= 0x0080
 	}
 	block.WriteU16(updateFlags)
-	if spawn.TransportGUID != 0 {
-		block.WriteU32(movementOnTransport)
-	} else {
-		block.WriteU32(0)
-	}
 	// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631): a vehicle
 	// base's m_movementInfo.flags2 carries the DBC-mapped bits from kit
 	// creation (Vehicle ctor, Vehicle.cpp:57; Creature::CreateFromProto,
@@ -1144,29 +1139,31 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	if vehicleKit != nil {
 		movementFlags2 = vehicleKit.BaseMovementFlags2
 	}
-	block.WriteU16(movementFlags2)
-	block.WriteU32(uint32(time.Now().UnixMilli()))
-	block.WriteF32(spawn.X)
-	block.WriteF32(spawn.Y)
-	block.WriteF32(spawn.Z)
-	block.WriteF32(spawn.Orientation)
+	// Unit::BuildMovementPacket (Unit.cpp:13274-13311) via the shared
+	// serializer: game-time stamp (not wall-clock epoch ms) and the
+	// flag-gated pitch f32 a ALWAYS_ALLOW_PITCHING vehicle base
+	// obligates before fallTime — the hand-rolled block omitted it,
+	// shifting the create-block speeds by 4 bytes for such bases.
+	createInfo := movementInfo{
+		Flags2: movementFlags2, Time: gameTimeMS(),
+		X: spawn.X, Y: spawn.Y, Z: spawn.Z, Orientation: spawn.Orientation,
+	}
 	if spawn.TransportGUID != 0 {
-		block.WritePackedGUID(spawn.TransportGUID)
-		block.WriteF32(spawn.TransportX)
-		block.WriteF32(spawn.TransportY)
-		block.WriteF32(spawn.TransportZ)
-		block.WriteF32(spawn.TransportO)
-		block.WriteU32(0)
+		createInfo.Flags = movementOnTransport
 		// GetTransSeat (Object.h:525): the vehicle seat id for a seated
 		// passenger, -1 for a GO-transport passenger (MovementInfo
 		// default seat, MovementInfo.h:40).
+		seat := int8(-1)
 		if spawn.transportSeatKnown {
-			block.WriteI8(spawn.TransportSeat)
-		} else {
-			block.WriteI8(-1)
+			seat = spawn.TransportSeat
+		}
+		createInfo.Transport = &transportMovement{
+			GUID: spawn.TransportGUID,
+			X:    spawn.TransportX, Y: spawn.TransportY, Z: spawn.TransportZ, Orientation: spawn.TransportO,
+			Seat: seat,
 		}
 	}
-	block.WriteU32(0)
+	writeRawMovementInfo(block, createInfo)
 	// Create-block speed order (Object.cpp:337-345): WALK, RUN, RUN_BACK, SWIM,
 	// SWIM_BACK, FLIGHT, FLIGHT_BACK, TURN_RATE, PITCH_RATE; bases from
 	// baseMoveSpeed (Unit.cpp:88-98). Only WALK and RUN carry the template

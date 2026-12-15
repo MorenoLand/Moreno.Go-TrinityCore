@@ -123,11 +123,13 @@ func buildTeleportMovementPackets(guid uint64, info movementInfo) ([]byte, []byt
 	return self.Bytes(), nearby.Bytes()
 }
 
+// gameTimeMilliseconds is GameTime::GetGameTimeMS (GameTime.cpp:41-44):
+// ms since application start, the gameTimeMS epoch. The old
+// worldTimeStartedAt epoch offset creature-path movement timestamps
+// from player-path ones for the same unit, and a zero-value Server
+// emitted time 0.
 func (s *Server) gameTimeMilliseconds() uint32 {
-	if s == nil || s.worldTimeStartedAt.IsZero() {
-		return 0
-	}
-	return uint32(time.Since(s.worldTimeStartedAt) / time.Millisecond)
+	return gameTimeMS()
 }
 
 func (s *Server) broadcastTeleportMovement(source *session, payload []byte, x, y, z float32) {

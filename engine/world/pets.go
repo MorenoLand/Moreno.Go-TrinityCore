@@ -1016,7 +1016,7 @@ func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, model
 	block.WriteU16(creatureUpdateFlags)
 	block.WriteU32(0)
 	block.WriteU16(0)
-	block.WriteU32(uint32(time.Now().UnixMilli()))
+	block.WriteU32(gameTimeMS()) // Unit::BuildMovementPacket game time (Unit.cpp:13278)
 	block.WriteF32(x)
 	block.WriteF32(y)
 	block.WriteF32(z)

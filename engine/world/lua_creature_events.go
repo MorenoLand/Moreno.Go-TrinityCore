@@ -5435,6 +5435,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if m.MovementInfoSet {
 			packetInfo = m.MovementInfo
 			packetInfo.X, packetInfo.Y, packetInfo.Z, packetInfo.Orientation = x, y, z, o
+			// Unit::BuildMovementPacket (Unit.cpp:13278) always stamps
+			// current game time; the stored ack time must not ride.
+			packetInfo.Time = gameTimeMS()
 		}
 		s.motionMu.Unlock()
 		// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631): the
@@ -5491,6 +5494,20 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	methods["ExitVehicle"] = func(ctx context.Context, args []any) ([]any, error) {
 		if motion == nil || motion.VehicleGUID == 0 {
 			return nil, nil
+		}
+		// Unit::ExitVehicle (Unit.cpp:13165-13171) only strips the
+		// CONTROL_VEHICLE aura off the base (caster = passenger);
+		// its unapply runs _ExitVehicle. The direct body below is
+		// the aura-less-board fallback (and the explicit-position
+		// compensation, which C++ ExitVehicle ignores) — without
+		// the strip first, a real ride aura and its dummy leaked
+		// on the base/caster permanently, as the player arm
+		// (lua_player.go) already avoided.
+		if len(args) == 0 {
+			s.removeVehicleControlAuraFromBase(motion.Map, motion.InstanceID, motion.VehicleGUID, motion.GUID)
+			if pm := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.GUID); pm == nil || pm.VehicleGUID == 0 {
+				return nil, nil
+			}
 		}
 		s.motionMu.Lock()
 		m, ok := s.motionMapLocked(motion.Map, motion.InstanceID)[motion.GUID]
@@ -5646,8 +5663,24 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				return nil, err
 			}
 		}
-		if pm := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.GUID); pm == nil || pm.Health == 0 {
+		pm := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.GUID)
+		if pm == nil || pm.Health == 0 {
 			return nil, nil
+		}
+		// Unit::_EnterVehicle (Unit.cpp:13095-13101): same vehicle,
+		// same seat is a no-op return (no JoinEvent legs re-run);
+		// same vehicle with seat -1 strips/exits and re-boards
+		// head-first (AddPassenger seat -1 scan), possibly into a
+		// lower seat — the kit already-seated shortcut kept the
+		// current seat and re-ran the tail instead.
+		if pm.VehicleGUID == vehicleGUID && seat >= 0 && seat == pm.VehicleSeat {
+			return nil, nil
+		}
+		if pm.VehicleGUID == vehicleGUID && seat < 0 {
+			s.removeVehicleControlAuraFromBase(pm.Map, pm.InstanceID, vehicleGUID, motion.GUID)
+			if pm2 := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.GUID); pm2 != nil && pm2.VehicleGUID == vehicleGUID {
+				s.luaVehicleRemovePassenger(ctx, &luaVehicleRef{server: s, mapID: pm2.Map, instanceID: pm2.InstanceID, baseGUID: vehicleGUID}, motion.GUID)
+			}
 		}
 		mapID, instanceID := motion.Map, motion.InstanceID
 		if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, vehicleGUID); vm != nil {
