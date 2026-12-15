@@ -12,62 +12,68 @@ import (
 	protocol "github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
-// Weapon enchantment IDs matching SpellItemEnchantment.dbc
+// Enchant proc attributes (SpellMgr.h:268-272) and the combat-spell
+// enchantment effect type (DBCEnums.h:356).
 const (
-	EnchantIDFieryWeapon = 803
-	EnchantIDCrusader    = 1900
-	EnchantIDMongoose    = 2673
-	EnchantIDExecutioner = 3225
-	EnchantIDBerserking  = 3789
-	EnchantIDBlackMagic  = 3790
-	EnchantIDCrippling   = 22
-	EnchantIDInstantPois = 3729
-	EnchantIDDeadlyPois  = 3731
-	EnchantIDWoundPois   = 3734
+	enchantProcAttrWhiteHit uint32 = 0x00000001 // ENCHANT_PROC_ATTR_WHITE_HIT
+	enchantProcAttrLimit60  uint32 = 0x00000002 // ENCHANT_PROC_ATTR_LIMIT_60
+
+	itemEnchantmentTypeCombatSpell uint32 = 1 // ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL
+
+	// Enchantment slots (ItemDefines.h:146-160): the item_instance
+	// enchantments column packs (id, duration, charges) triplets.
+	tempEnchantmentSlot = 1  // TEMP_ENCHANTMENT_SLOT
+	maxEnchantmentSlot  = 12 // MAX_ENCHANTMENT_SLOT
 )
 
-// enchantProcAttrWhiteHit is ENCHANT_PROC_ATTR_WHITE_HIT (SpellMgr.h:270):
-// the enchant shall only proc off white hits, never from abilities/spells.
-const enchantProcAttrWhiteHit uint32 = 0x00000001
+// enchantProcData mirrors SpellEnchantProcEntry (SpellMgr.h:274-280), one
+// spell_enchant_proc_data row.
+type enchantProcData struct {
+	Chance         float32
+	ProcsPerMinute float32
+	HitMask        uint32
+	AttributesMask uint32
+}
 
-// getEnchantProcAttr returns the spell_enchant_proc_data AttributesMask for an
-// enchant ID, mirroring SpellMgr::LoadSpellEnchantProcData (SpellMgr.cpp:2080).
+// getEnchantProcData returns the spell_enchant_proc_data row for an enchant
+// ID, mirroring SpellMgr::LoadSpellEnchantProcData (SpellMgr.cpp:2080-2120).
 // A missing table or query error degrades to an empty map, matching C++'s
 // load-empty behavior; ok is false when no row exists.
-func (s *Server) getEnchantProcAttr(enchantID uint32) (uint32, bool) {
+func (s *Server) getEnchantProcData(enchantID uint32) (enchantProcData, bool) {
 	if s == nil {
-		return 0, false
+		return enchantProcData{}, false
 	}
 	s.enchantProcAttrMu.RLock()
 	if s.enchantProcAttrLoaded {
-		attr, ok := s.enchantProcAttrs[enchantID]
+		data, ok := s.enchantProcAttrs[enchantID]
 		s.enchantProcAttrMu.RUnlock()
-		return attr, ok
+		return data, ok
 	}
 	s.enchantProcAttrMu.RUnlock()
 
 	s.enchantProcAttrMu.Lock()
 	defer s.enchantProcAttrMu.Unlock()
 	if s.enchantProcAttrLoaded {
-		attr, ok := s.enchantProcAttrs[enchantID]
-		return attr, ok
+		data, ok := s.enchantProcAttrs[enchantID]
+		return data, ok
 	}
-	s.enchantProcAttrs = make(map[uint32]uint32)
+	s.enchantProcAttrs = make(map[uint32]enchantProcData)
 	s.enchantProcAttrLoaded = true
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
-		rows, err := s.WorldStore.DB.Query(`SELECT EnchantID, AttributesMask FROM spell_enchant_proc_data`)
+		rows, err := s.WorldStore.DB.Query(`SELECT EnchantID, Chance, ProcsPerMinute, HitMask, AttributesMask FROM spell_enchant_proc_data`)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
-				var entry, attr uint32
-				if err := rows.Scan(&entry, &attr); err == nil && entry > 0 {
-					s.enchantProcAttrs[entry] = attr
+				var entry uint32
+				var data enchantProcData
+				if err := rows.Scan(&entry, &data.Chance, &data.ProcsPerMinute, &data.HitMask, &data.AttributesMask); err == nil && entry > 0 {
+					s.enchantProcAttrs[entry] = data
 				}
 			}
 		}
 	}
-	attr, ok := s.enchantProcAttrs[enchantID]
-	return attr, ok
+	data, ok := s.enchantProcAttrs[enchantID]
+	return data, ok
 }
 
 // selectNearbyTarget mirrors Unit::SelectNearbyTarget (Unit.cpp:10811-10840):
@@ -126,19 +132,11 @@ func (s *session) selectNearbyTarget(ctx context.Context, excludeGUID uint64, di
 	return pool[rand.Intn(len(pool))], true
 }
 
-// enchantProcWhiteHitOnly reports whether the enchant's spell_enchant_proc_data
-// row flags ENCHANT_PROC_ATTR_WHITE_HIT (SpellMgr.h:270). C++ applies the arm
-// only when a row exists (Player.cpp:8180: entry && ...), so a missing row
-// fails open.
-func (s *session) enchantProcWhiteHitOnly(enchantID uint32) bool {
-	if s == nil || s.server == nil {
-		return false
-	}
-	attr, ok := s.server.getEnchantProcAttr(enchantID)
-	return ok && attr&enchantProcAttrWhiteHit != 0
-}
-
-// Proc spell IDs triggered by weapon enchantments, trinkets, and talents
+// Proc spell IDs triggered by weapon enchantments, trinkets, and talents.
+// Weapon-enchant proc spells resolve generically from
+// SpellItemEnchantment.dbc EffectArg (Player::CastItemCombatSpell,
+// Player.cpp:8149-8223); these constants name the well-known ones for
+// duration fallbacks elsewhere, not for proc resolution.
 const (
 	ProcSpellFieryWeapon = 13897 // Fiery Weapon damage
 	ProcSpellCrusader    = 20007 // Holy Strength (+100 Str + Heal)
@@ -280,41 +278,27 @@ func spellHitCanTriggerItemProcs(isHit, immune, fullyResisted bool, absorbed uin
 	return true
 }
 
-// RollPPMChance rolls whether a weapon proc occurs based on Procs Per Minute (PPM)
-// and weapon attack speed in milliseconds.
-// Formula: chance = floor((weaponSpeedMs * PPM) / 600.0) percent, rolled as
-// roll_chance_f (rand*100 < chance).
-// Reference: TrinityCore Unit::GetPPMProcChance (Unit.cpp:8296-8308) — the
-// percent is floored before the roll, so a 2.6s weapon at 1.0 PPM procs at
-// 4.0%, not 4.33%.
-func RollPPMChance(ppm float64, weaponSpeedMs uint32) bool {
-	if ppm <= 0 || weaponSpeedMs == 0 {
-		return false
+// ppmChancePercent mirrors Unit::GetPPMProcChance (Unit.cpp:8296-8309):
+// a non-positive PPM returns 0 BEFORE the SPELLMOD_PROC_PER_MINUTE fold, so
+// a flat op-26 mod can never resurrect a zero/negative PPM; the percent
+// floor((speed * PPM) / 600) is computed in float32 like the C++ float
+// arithmetic, so a 2.6s weapon at 1.0 PPM procs at 4.0%, not 4.33%.
+// modOwner is the caster's spell-mod owner (GetSpellModOwner); a nil
+// owner leaves the PPM unmodified.
+func ppmChancePercent(modOwner *session, procSpell wotlk.Spell, ppm float32, weaponSpeedMs uint32) float64 {
+	if ppm <= 0 {
+		return 0
 	}
-	chancePct := math.Floor((float64(weaponSpeedMs) * ppm) / 600.0)
-	if chancePct <= 0 {
-		return false
+	if modOwner != nil {
+		ppm = float32(modOwner.applySpellModFloat(procSpell, spellModProcPerMinute, float64(ppm)))
 	}
-	if chancePct >= 100 {
-		return true
-	}
-	return rand.Float64()*100 < chancePct
+	return float64(float32(math.Floor(float64(float32(weaponSpeedMs) * ppm / 600.0))))
 }
 
-// ppmWithProcMod folds SPELLMOD_PROC_PER_MINUTE over a PPM chance
-// (Unit::GetPPMProcChance, Unit.cpp:8304-8306): the mod owner applies
-// its op-26 modifiers to the proc spell's PPM before the roll. An
-// unresolvable proc spell carries no family mask to match mods
-// against, so the base PPM stands.
-func (s *session) ppmWithProcMod(procSpellID uint32, ppm float64) float64 {
-	if s == nil || s.server == nil || s.server.Data == nil {
-		return ppm
-	}
-	spell, found, err := s.server.Data.Spell(procSpellID)
-	if err != nil || !found {
-		return ppm
-	}
-	return s.applySpellModFloat(spell, spellModProcPerMinute, ppm)
+// rollChancePercent mirrors roll_chance_f: rand*100 < chance. A chance at
+// or below 0 never fires; 100 or more always does.
+func rollChancePercent(chance float64) bool {
+	return rand.Float64()*100 < chance
 }
 
 // procChanceDefault resolves the proc roll chance for a triggered proc spell.
@@ -670,41 +654,6 @@ func (s *session) canUseAttackType(attType protocol.WeaponAttackType) bool {
 	}
 }
 
-// weaponEnchantIDs returns the equipped item's GUID plus its permanent
-// (enchantment slot 0) and temporary (slot 1) enchantment IDs, read live
-// from item_instance. Player::CastItemCombatSpell (Player.cpp:8149-8153)
-// reads every enchantment slot of the item, permanent and temporary alike;
-// the Equipment snapshot packs both into one visible-enchant word (and the
-// equip-time refresh stores the permanent ID only), so it cannot supply
-// the two IDs separately — a poison-only weapon read through it as
-// temp<<16 and never matched a proc, and a dual-enchanted weapon matched
-// neither ID.
-func (s *session) weaponEnchantIDs(ctx context.Context, slot uint8) (itemGUID uint64, permID, tempID uint32) {
-	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || ctx == nil {
-		return 0, 0, 0
-	}
-	var itemGUIDRow int64
-	var enchantments string
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT ci.item, COALESCE(ii.enchantments, '')
-		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
-		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, slot).Scan(&itemGUIDRow, &enchantments); err != nil {
-		return 0, 0, 0
-	}
-	itemGUID = uint64(itemGUIDRow)
-	fields := strings.Fields(enchantments)
-	if len(fields) > 0 {
-		if id, err := strconv.ParseUint(fields[0], 10, 32); err == nil {
-			permID = uint32(id)
-		}
-	}
-	if len(fields) > 3 {
-		if id, err := strconv.ParseUint(fields[3], 10, 32); err == nil {
-			tempID = uint32(id)
-		}
-	}
-	return itemGUID, permID, tempID
-}
-
 // windfuryWeaponProc resolves the spell_sha_windfury_weapon CheckProc
 // (spell_shaman.cpp:2387-2435) for the aura's cast item: the item must
 // still be equipped, in the mainhand or offhand slot matching the swing's
@@ -763,8 +712,12 @@ func (s *session) getEquipmentItem(slot uint8) uint32 {
 	return uint32(itemID)
 }
 
-// procWeaponEnchantments evaluates and triggers weapon enchantment procs upon a successful melee hit.
-// Mirrors TrinityCore Unit::ProcDamageAndSpellFor (Unit.cpp:10800-11200).
+// procWeaponEnchantments evaluates item combat spells and combat-spell
+// enchantments on a successful melee swing, mirroring
+// Player::CastItemCombatSpell (Player.cpp:8055-8223) via DealMeleeDamage
+// (Unit.cpp:1549). The hit mask derives from the outcome alone: the
+// absorb/block amounts are not threaded from the combat.go caller, so a
+// fully absorbed swing reads as a plain normal/critical hit here.
 func (s *session) procWeaponEnchantments(ctx context.Context, target combatTarget, attType protocol.WeaponAttackType, outcome protocol.MeleeHitOutcome) {
 	if s == nil || s.player == nil || target.Health == 0 {
 		return
@@ -777,39 +730,35 @@ func (s *session) procWeaponEnchantments(ctx context.Context, target combatTarge
 		return
 	}
 
-	// Only hits, crits, blocks, and glancing blows can proc on-hit effects
+	// DamageInfo hit mask from the outcome (Unit.cpp:139-185): avoidance
+	// outcomes still evaluate, since a spell_enchant_proc_data HitMask
+	// naming miss/dodge/parry fires there (Player.cpp:8165-8170) even
+	// though the template arm's canTrigger gate stays shut.
+	var hitMask uint32
 	switch outcome {
-	case protocol.MeleeHitNormal, protocol.MeleeHitCrit, protocol.MeleeHitBlock, protocol.MeleeHitGlancing, protocol.MeleeHitCrushing:
-		// valid hit outcome
+	case protocol.MeleeHitCrit:
+		hitMask = procHitCritical
+	case protocol.MeleeHitBlock:
+		hitMask = procHitNormal | procHitBlock
+	case protocol.MeleeHitNormal, protocol.MeleeHitGlancing, protocol.MeleeHitCrushing:
+		hitMask = procHitNormal
+	case protocol.MeleeHitMiss:
+		hitMask = procHitMiss
+	case protocol.MeleeHitDodge:
+		hitMask = procHitDodge
+	case protocol.MeleeHitParry:
+		hitMask = procHitParry
+	case protocol.MeleeHitEvade, protocol.MeleeHitImmune:
+		hitMask = procHitEvade
 	default:
 		return
 	}
 
-	slot := uint8(15) // equipSlotMainHand
-	attTime := s.player.AttackTime
-	if attType == protocol.OffAttack {
-		slot = 16 // equipSlotOffHand
-		attTime = s.player.OffhandAttackTime
-	}
-	if attTime == 0 {
-		attTime = 2000
-	}
-
-	// Player::CastItemCombatSpell (Player.cpp:8055): the item-template
-	// CHANCE_ON_HIT arm runs on every damaging melee event, independent of
-	// whether the swinging weapon carries a combat enchant.
-	if s.procItemCombatSpells(ctx, target, attType) {
-		// An extra-attack spell on the swinging weapon aborts that item's
-		// overload-2 call, enchant arm included (Player.cpp:8135-8136).
-		return
-	}
-	itemGUID, permID, tempID := s.weaponEnchantIDs(ctx, slot)
-	if permID != 0 {
-		s.fireWeaponEnchantProc(ctx, target, permID, attTime, itemGUID)
-	}
-	if tempID != 0 {
-		s.fireWeaponEnchantProc(ctx, target, tempID, attTime, itemGUID)
-	}
+	s.procItemCombatSpells(ctx, target, itemCombatProcEvent{
+		attType:  attType,
+		hitMask:  hitMask,
+		swinging: true,
+	})
 }
 
 // itemSpellTriggerChanceOnHit mirrors ITEM_SPELLTRIGGER_CHANCE_ON_HIT
@@ -817,17 +766,77 @@ func (s *session) procWeaponEnchantments(ctx context.Context, target combatTarge
 // Player::CastItemCombatSpell (Player.cpp:8105) on damaging melee events.
 const itemSpellTriggerChanceOnHit = 2
 
-// weaponProcChancePercent mirrors Unit::GetWeaponProcChance (Unit.cpp:8285-8294):
-// the normalized proc chance for weapon attack speed. In the swing path the
-// just-fired attack's timer is still ready, so attType selects the arm
-// directly: mainhand swings use attackTime*1.8/1000, offhand swings use
-// attackTime*1.6/1000 (the C++ isAttackReady/haveOffhandWeapon gates collapse
-// to this at the call site inside AttackerStateUpdate).
-func weaponProcChancePercent(attType protocol.WeaponAttackType, mainTime, offTime uint32) float64 {
-	if attType == protocol.OffAttack {
-		return float64(offTime) * 1.6 / 1000.0
+// itemCombatProcEvent carries the DamageInfo inputs
+// Player::CastItemCombatSpell reads: the attack type, the proc hit mask
+// (DamageInfo::GetHitMask), whether the event carries a spell info
+// (DamageInfo::GetSpellInfo, the white-hit gate), and whether the event
+// is the swing itself. swinging matters for GetWeaponProcChance: C++
+// resets the swing timer only after AttackerStateUpdate returns
+// (Player.cpp:1158,1176), so the swinging arm is still attack-ready
+// during its own procs, while Go stamps lastSwing at swing start
+// (combat.go) — the flag restores the C++ readiness for that arm. Spell
+// hits are not swings: both melee timers are checked as they stand.
+// No caller passes RANGED_ATTACK yet (the spell-hit path carries no
+// per-spell attack type), so ranged-weapon item procs on auto-shot do
+// not evaluate — the weapon-slot match reads BASE_ATTACK there.
+type itemCombatProcEvent struct {
+	attType  protocol.WeaponAttackType
+	hitMask  uint32
+	spellHit bool
+	swinging bool
+}
+
+// weaponProcChancePercent mirrors Unit::GetWeaponProcChance
+// (Unit.cpp:8285-8295) exactly: a ready base attack yields
+// mainTime*1.8/1000, else a ready off-hand (with an offhand weapon)
+// yields offTime*1.6/1000, else 0. Float32 arithmetic like the C++.
+func weaponProcChancePercent(baseReady, offReady, haveOffhand bool, mainTime, offTime uint32) float64 {
+	if baseReady {
+		return float64(float32(mainTime) * 1.8 / 1000.0)
 	}
-	return float64(mainTime) * 1.8 / 1000.0
+	if haveOffhand && offReady {
+		return float64(float32(offTime) * 1.6 / 1000.0)
+	}
+	return 0
+}
+
+// weaponAttackTime is Unit::GetAttackTime for the attack type, with the
+// 2000ms seed default the player fields carry before equipment loads.
+func (s *session) weaponAttackTime(attType protocol.WeaponAttackType) uint32 {
+	t := s.player.AttackTime
+	switch attType {
+	case protocol.OffAttack:
+		t = s.player.OffhandAttackTime
+	case protocol.RangedAttack:
+		t = s.player.RangedAttackTime
+	}
+	if t == 0 {
+		t = 2000
+	}
+	return t
+}
+
+// weaponProcChance resolves GetWeaponProcChance against the live swing
+// timers: readiness is elapsed-since-last-swing against the hasted swing
+// duration (the server.go Player::Update ready-check shape), with the
+// swinging arm ready by construction (see itemCombatProcEvent). A zero
+// last-swing stamp reads ready, like a C++ attack timer at 0.
+func (s *session) weaponProcChance(ev itemCombatProcEvent) float64 {
+	now := time.Now()
+	mainSpeed := 2 * time.Second
+	if s.player.AttackTime > 0 {
+		mainSpeed = s.getHastedMeleeSpeed(time.Duration(s.player.AttackTime)*time.Millisecond, false)
+	}
+	offSpeed := 2 * time.Second
+	if s.player.OffhandAttackTime > 0 {
+		offSpeed = s.getHastedMeleeSpeed(time.Duration(s.player.OffhandAttackTime)*time.Millisecond, true)
+	}
+	baseReady := (ev.swinging && ev.attType == protocol.BaseAttack) ||
+		s.lastSwing.IsZero() || now.Sub(s.lastSwing) >= mainSpeed
+	offReady := (ev.swinging && ev.attType == protocol.OffAttack) ||
+		s.lastOffhandSwing.IsZero() || now.Sub(s.lastOffhandSwing) >= offSpeed
+	return weaponProcChancePercent(baseReady, offReady, s.haveOffhandWeapon(),
+		s.weaponAttackTime(protocol.BaseAttack), s.weaponAttackTime(protocol.OffAttack))
 }
 
 // itemCombatSpellEntry is one item_template spell row relevant to
@@ -838,17 +847,20 @@ type itemCombatSpellEntry struct {
 	ppm     float64
 }
 
-// itemCombatSpellInfo caches an item template's class plus its spell rows
-// for the CastItemCombatSpell evaluation.
+// itemCombatSpellInfo caches an item template's class, delay, and spell
+// rows for the CastItemCombatSpell evaluation. Delay is the carrying
+// item's template delay (ItemTemplate::Delay), the enchant PPM speed
+// (Player.cpp:8195).
 type itemCombatSpellInfo struct {
 	class  uint32
+	delay  uint32
 	spells [5]itemCombatSpellEntry
 }
 
-// getItemCombatSpellInfo returns the cached class + spell rows for an item
-// template, loading them from the world DB's item_template on first use.
-// Mirrors the ItemTemplate::Spells data Player::CastItemCombatSpell
-// (Player.cpp:8055-8148) reads.
+// getItemCombatSpellInfo returns the cached class + delay + spell rows
+// for an item template, loading them from the world DB's item_template
+// on first use. Mirrors the ItemTemplate data
+// Player::CastItemCombatSpell (Player.cpp:8055-8223) reads.
 func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *itemCombatSpellInfo {
 	if s == nil || entry == 0 {
 		return nil
@@ -864,16 +876,16 @@ func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *item
 	if s.WorldStore == nil || s.WorldStore.DB == nil || ctx == nil {
 		return nil
 	}
-	var class uint32
+	var class, delay uint32
 	var ids, triggers [5]uint32
 	var ppms [5]float64
-	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT class,
+	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT class, delay,
 		spellid_1, spelltrigger_1, spellppmRate_1,
 		spellid_2, spelltrigger_2, spellppmRate_2,
 		spellid_3, spelltrigger_3, spellppmRate_3,
 		spellid_4, spelltrigger_4, spellppmRate_4,
 		spellid_5, spelltrigger_5, spellppmRate_5
-		FROM item_template WHERE entry = ? LIMIT 1`, entry).Scan(&class,
+		FROM item_template WHERE entry = ? LIMIT 1`, entry).Scan(&class, &delay,
 		&ids[0], &triggers[0], &ppms[0],
 		&ids[1], &triggers[1], &ppms[1],
 		&ids[2], &triggers[2], &ppms[2],
@@ -882,7 +894,7 @@ func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *item
 	if err != nil {
 		return nil
 	}
-	info := &itemCombatSpellInfo{class: class}
+	info := &itemCombatSpellInfo{class: class, delay: delay}
 	for i := 0; i < 5; i++ {
 		info.spells[i] = itemCombatSpellEntry{spellID: ids[i], trigger: triggers[i], ppm: ppms[i]}
 	}
@@ -895,32 +907,27 @@ func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *item
 	return info
 }
 
-// procItemCombatSpells mirrors the item-template arm of
-// Player::CastItemCombatSpell (Player.cpp:8055-8148): every equipped item's
-// ITEM_SPELLTRIGGER_CHANCE_ON_HIT template spells are evaluated on the
-// damaging melee event. Broken items are skipped; weapon-class items only
-// proc from the slot matching the swing (mainhand/offhand/ranged). The
+// procItemCombatSpells mirrors Player::CastItemCombatSpell
+// (Player.cpp:8055-8223): every equipped item evaluates its
+// ITEM_SPELLTRIGGER_CHANCE_ON_HIT template spells and then its
+// combat-spell enchantments, in equipment-slot order. Broken items are
+// skipped; weapon-class items only proc from the slot matching the
+// attack type (mainhand/offhand/ranged), non-weapons from any hit. The
 // extra-attacks gate (m_extraAttacks + SPELL_EFFECT_ADD_EXTRA_ATTACKS,
-// Player.cpp:8135) aborts that item's evaluation only — later items still
-// evaluate, and only the swinging weapon loses its enchant arm (reported
-// to the caller). Chance resolution:
-// SpellPPMRate -> PPM chance on the swing's weapon speed, else the DBC
-// ProcChance, else (chance > 100, i.e. unset) the GetWeaponProcChance
-// normalized fallback. Documented deltas: the CanUseAttackType disarm
-// gate rides the callers (the overload-1 position, Player.cpp:8066); the
-// BASE_ATTACK IsUseEquipedWeapon/feral-form arm (Player.cpp:8094) is
-// vacuous behind that gate — reaching it implies !UNIT_FLAG_DISARMED, so
+// Player.cpp:8135) aborts that item's evaluation only — its enchant arm
+// included — and later items still evaluate. Documented deltas: the
+// CanUseAttackType disarm gate rides the callers (the overload-1
+// position, Player.cpp:8066); the BASE_ATTACK
+// IsUseEquipedWeapon/feral-form arm (Player.cpp:8094) is vacuous behind
+// that gate — reaching it implies !UNIT_FLAG_DISARMED, so
 // !IsUseEquipedWeapon(true) && !IsInFeralForm() reduces to feral &&
 // !feral and never skips (Unit::CanUseAttackType, Unit.cpp:2462-2476).
-// The bool result reports whether an extra-attack spell on the swinging
-// weapon aborted that item's overload-2 call (Player.cpp:8135-8136) — the
-// caller skips the swinging weapon's enchant arm on true.
-func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget, attType protocol.WeaponAttackType) bool {
+func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget, ev itemCombatProcEvent) {
 	if s == nil || s.player == nil || target.GUID == 0 || target.GUID == s.playerGUID || ctx == nil {
-		return false
+		return
 	}
-	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
-		return false
+	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.Data == nil {
+		return
 	}
 	type slotEntry struct {
 		slot  uint8
@@ -937,27 +944,19 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 		if info == nil {
 			continue
 		}
-		hasOnHit := false
-		for i := 0; i < 5; i++ {
-			if info.spells[i].spellID != 0 && info.spells[i].trigger == itemSpellTriggerChanceOnHit {
-				hasOnHit = true
-				break
-			}
-		}
-		if !hasOnHit {
-			continue
-		}
 		candidates = append(candidates, slotEntry{slot: slot, entry: entry, info: info})
 	}
 	if len(candidates) == 0 {
-		return false
+		return
 	}
-	// Broken-item skip (Player.cpp:8063: !item->IsBroken()): one durability
-	// lookup for the equipped candidates.
+	// Broken-item skip (Player.cpp:8063: !item->IsBroken()) plus the
+	// per-item GUID and enchantments string: one inventory lookup for
+	// the equipped candidates.
 	broken := make(map[uint8]bool)
 	guidBySlot := make(map[uint8]uint64)
+	enchBySlot := make(map[uint8]string)
 	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.slot, ii.durability, ci.item
+		rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.slot, ii.durability, ci.item, COALESCE(ii.enchantments, '')
 			FROM character_inventory AS ci
 			JOIN item_instance AS ii ON ii.guid = ci.item
 			WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot < ?`, s.playerGUID, equipmentSlotEnd)
@@ -966,8 +965,10 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 			for rows.Next() {
 				var slot, itemGUID int64
 				var dur uint32
-				if rows.Scan(&slot, &dur, &itemGUID) == nil && slot >= 0 && slot < int64(equipmentSlotEnd) {
+				var ench string
+				if rows.Scan(&slot, &dur, &itemGUID, &ench) == nil && slot >= 0 && slot < int64(equipmentSlotEnd) {
 					durBySlot[uint8(slot)] = dur
+					enchBySlot[uint8(slot)] = ench
 					if itemGUID != 0 {
 						guidBySlot[uint8(slot)] = uint64(itemGUID)
 					}
@@ -986,26 +987,17 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 	// Weapon-class slot match (Player.cpp:8068-8089): the swinging slot's
 	// weapon alone procs — mainhand for BASE, offhand for OFF, ranged for RANGED.
 	wantSlot := uint8(255)
-	if attType == protocol.BaseAttack {
+	if ev.attType == protocol.BaseAttack {
 		wantSlot = 15 // EQUIPMENT_SLOT_MAINHAND
-	} else if attType == protocol.OffAttack {
+	} else if ev.attType == protocol.OffAttack {
 		wantSlot = 16 // EQUIPMENT_SLOT_OFFHAND
-	} else if attType == protocol.RangedAttack {
+	} else if ev.attType == protocol.RangedAttack {
 		wantSlot = 17 // EQUIPMENT_SLOT_RANGED
 	}
-	mainTime := s.player.AttackTime
-	if mainTime == 0 {
-		mainTime = 2000
-	}
-	offTime := s.player.OffhandAttackTime
-	if offTime == 0 {
-		offTime = 2000
-	}
-	rangedTime := s.player.RangedAttackTime
-	if rangedTime == 0 {
-		rangedTime = 2000
-	}
-	abortSwingWeapon := false
+	// Player.cpp:8110: the template arm runs only when the hit mask
+	// intersects normal/critical/absorb; the enchant arm has its own
+	// per-enchant gate below.
+	canTrigger := ev.hitMask&(procHitNormal|procHitCritical|procHitAbsorb) != 0
 	for _, c := range candidates {
 		if broken[c.slot] {
 			continue
@@ -1013,126 +1005,179 @@ func (s *session) procItemCombatSpells(ctx context.Context, target combatTarget,
 		if c.info.class == itemClassWeapon && c.slot != wantSlot {
 			continue
 		}
-		for i := 0; i < 5; i++ {
-			sp := c.info.spells[i]
-			if sp.spellID == 0 || sp.trigger != itemSpellTriggerChanceOnHit {
+		aborted := false
+		if canTrigger {
+			for i := 0; i < 5; i++ {
+				sp := c.info.spells[i]
+				if sp.spellID == 0 || sp.trigger != itemSpellTriggerChanceOnHit {
+					continue
+				}
+				spell, ok, err := s.server.Data.Spell(sp.spellID)
+				if err != nil || !ok {
+					continue
+				}
+				// Player.cpp:8135-8136: an extra-attack swing never procs an
+				// extra-attack spell — aborts this item's overload-2 call,
+				// enchant arm included; later items still evaluate.
+				if s.extraAttacks > 0 && spellHasEffect(spell, spellEffectAddExtraAttacks) {
+					aborted = true
+					break
+				}
+				var chance float64
+				if sp.ppm != 0 {
+					// Player.cpp:8140-8143: PPM chance on the swing's weapon
+					// speed. A negative rate enters the arm and yields 0
+					// (GetPPMProcChance), never the ProcChance fallback.
+					chance = ppmChancePercent(s, spell, float32(sp.ppm), s.weaponAttackTime(ev.attType))
+				} else {
+					chance = float64(spell.ProcChance)
+					// Player.cpp:8144-8145: unset ProcChance (>100 in C++'s
+					// float compare) falls back to the normalized weapon
+					// proc chance.
+					if chance > 100 {
+						chance = s.weaponProcChance(ev)
+					}
+				}
+				if !rollChancePercent(chance) {
+					continue
+				}
+				// CastSpell(victim, spellId, item) — triggered (Player.cpp:8146):
+				// the weapon rides as the cast item (CastSpellExtraArgs(Item*),
+				// SpellDefines.h:165 -> Object.cpp:2900), so prepare's CheckCast
+				// runs the CheckItems charge gate (Spell.cpp:6699-6703), bridged
+				// in castSpellDirectWithOverrides. A missing row keeps the
+				// item-less direct cast.
+				s.castSpellDirectWithItem(ctx, sp.spellID, target.GUID, guidBySlot[c.slot])
+			}
+		}
+		if aborted {
+			continue
+		}
+		s.procItemCombatEnchantments(ctx, target, ev, guidBySlot[c.slot], c.info.delay, enchBySlot[c.slot])
+	}
+}
+
+// procItemCombatEnchantments mirrors the enchant arm of
+// Player::CastItemCombatSpell (Player.cpp:8149-8223) for one equipped
+// item: every enchantment slot resolves through SpellItemEnchantment.dbc,
+// every ITEM_ENCHANTMENT_TYPE_COMBAT_SPELL effect evaluates its
+// spell_enchant_proc_data row (HitMask, white-hit attribute) and the
+// chance chain EffectPointsMin/GetWeaponProcChance, overridden by the
+// row's ProcsPerMinute (on the carrying item's template delay) or
+// Chance, folded through SPELLMOD_CHANCE_OF_SUCCESS, with Shiv forcing
+// the temporary slot to 100. Positive spells cast on the player, the
+// rest on the victim; the cast carries the item, and
+// ENCHANT_PROC_ATTR_LIMIT_60 scales effect base points past level 60.
+// There is no per-enchant internal cooldown in this path: the old
+// hardcoded Black Magic 35s ICD had no C++ counterpart (no script, no
+// spell_proc arm — the enchant casts its buff directly) and is gone.
+func (s *session) procItemCombatEnchantments(ctx context.Context, target combatTarget, ev itemCombatProcEvent, itemGUID uint64, itemDelay uint32, enchantments string) {
+	if s.server.Data == nil || enchantments == "" {
+		return
+	}
+	fields := strings.Fields(enchantments)
+	canTrigger := ev.hitMask&(procHitNormal|procHitCritical|procHitAbsorb) != 0
+	shiv := s.hasCurrentSpell(5938)
+	for eSlot := 0; eSlot < maxEnchantmentSlot; eSlot++ {
+		if eSlot*3 >= len(fields) {
+			break
+		}
+		enchantID64, err := strconv.ParseUint(fields[eSlot*3], 10, 32)
+		if err != nil || enchantID64 == 0 {
+			continue
+		}
+		enchantID := uint32(enchantID64)
+		pEnchant, found, err := s.server.Data.SpellItemEnchantment(enchantID)
+		if err != nil || !found {
+			continue
+		}
+		for i := 0; i < 3; i++ {
+			if pEnchant.Effects[i] != itemEnchantmentTypeCombatSpell {
 				continue
 			}
-			spell, ok, err := s.server.Data.Spell(sp.spellID)
+			entry, hasEntry := s.server.getEnchantProcData(enchantID)
+			if hasEntry && entry.HitMask != 0 {
+				// Player.cpp:8165-8170: the row's hit mask decides.
+				if entry.HitMask&ev.hitMask == 0 {
+					continue
+				}
+			} else if !canTrigger {
+				// Player.cpp:8171-8176: default normal/critical/absorb.
+				continue
+			}
+			// Player.cpp:8179-8180: white-hit-only enchants never fire
+			// from a spell hit.
+			if hasEntry && entry.AttributesMask&enchantProcAttrWhiteHit != 0 && ev.spellHit {
+				continue
+			}
+			spellID := pEnchant.EffectArg[i]
+			spell, ok, err := s.server.Data.Spell(spellID)
 			if err != nil || !ok {
 				continue
 			}
-			// Player.cpp:8135-8136: an extra-attack swing never procs an
-			// extra-attack spell — aborts this item's overload-2 call;
-			// later items still evaluate.
-			if s.extraAttacks > 0 && spellHasEffect(spell, spellEffectAddExtraAttacks) {
-				if c.slot == wantSlot {
-					abortSwingWeapon = true
-				}
-				break
-			}
-			chance := float64(spell.ProcChance)
-			if sp.ppm > 0 {
-				// Player.cpp:8140-8143: PPM chance on the swinging weapon's speed.
-				speed := mainTime
-				if attType == protocol.OffAttack {
-					speed = offTime
-				}
-				if attType == protocol.RangedAttack {
-					speed = rangedTime
-				}
-				if !RollPPMChance(s.ppmWithProcMod(sp.spellID, sp.ppm), speed) {
-					continue
-				}
+			// Player.cpp:8191-8201: the chance chain.
+			var chance float64
+			if pEnchant.EffectPointsMin[i] != 0 {
+				chance = float64(float32(pEnchant.EffectPointsMin[i]))
 			} else {
-				// Player.cpp:8144-8145: unset ProcChance (>100 in C++'s
-				// float compare) falls back to the normalized weapon proc
-				// chance.
-				if chance > 100 {
-					chance = weaponProcChancePercent(attType, mainTime, offTime)
-				}
-				if chance <= 0 || rand.Float64()*100 >= chance {
-					continue
+				chance = s.weaponProcChance(ev)
+			}
+			if hasEntry {
+				if entry.ProcsPerMinute != 0 {
+					chance = ppmChancePercent(s, spell, entry.ProcsPerMinute, itemDelay)
+				} else if entry.Chance != 0 {
+					chance = float64(entry.Chance)
 				}
 			}
-			// CastSpell(victim, spellId, item) — triggered (Player.cpp:8146):
-			// the weapon rides as the cast item (CastSpellExtraArgs(Item*),
-			// SpellDefines.h:165 -> Object.cpp:2900), so prepare's CheckCast
-			// runs the CheckItems charge gate (Spell.cpp:6699-6703), bridged
-			// in castSpellDirectWithOverrides. A missing row keeps the
-			// item-less direct cast.
-			s.castSpellDirectWithItem(ctx, sp.spellID, target.GUID, guidBySlot[c.slot])
-		}
-	}
-	return abortSwingWeapon
-}
-
-// fireWeaponEnchantProc evaluates the PPM/chance roll for one weapon enchant ID
-// and casts the proc spell. Shared by the white-hit path and the spell-driven
-// path (which pre-applies the ENCHANT_PROC_ATTR_WHITE_HIT gate). The proc
-// cast carries the weapon as cast item (Player.cpp:8219,
-// CastSpellExtraArgs(Item*)), like the template arm.
-func (s *session) fireWeaponEnchantProc(ctx context.Context, target combatTarget, encID uint32, attTime uint32, itemGUID uint64) {
-	castProc := func(spellID uint32, targetGUID uint64) {
-		if itemGUID != 0 {
-			s.castSpellDirectWithItem(ctx, spellID, targetGUID, itemGUID)
-		} else {
-			s.castSpellDirect(ctx, spellID, targetGUID)
-		}
-	}
-	switch encID {
-	case EnchantIDBerserking:
-		if RollPPMChance(s.ppmWithProcMod(ProcSpellBerserking, 1.0), attTime) {
-			castProc(ProcSpellBerserking, s.playerGUID)
-		}
-	case EnchantIDMongoose:
-		if RollPPMChance(s.ppmWithProcMod(ProcSpellMongoose, 1.0), attTime) {
-			castProc(ProcSpellMongoose, s.playerGUID)
-		}
-	case EnchantIDExecutioner:
-		if RollPPMChance(s.ppmWithProcMod(ProcSpellExecutioner, 1.0), attTime) {
-			castProc(ProcSpellExecutioner, s.playerGUID)
-		}
-	case EnchantIDCrusader:
-		if RollPPMChance(s.ppmWithProcMod(ProcSpellCrusader, 1.0), attTime) {
-			castProc(ProcSpellCrusader, s.playerGUID)
-		}
-	case EnchantIDBlackMagic:
-		if !s.isProcOnCooldown(ProcSpellBlackMagic) && RollPPMChance(s.ppmWithProcMod(ProcSpellBlackMagic, 1.0), attTime) {
-			castProc(ProcSpellBlackMagic, s.playerGUID)
-			s.triggerProcCooldown(ProcSpellBlackMagic, 35*time.Second)
-		}
-	case EnchantIDFieryWeapon:
-		if RollPPMChance(s.ppmWithProcMod(ProcSpellFieryWeapon, 6.0), attTime) {
-			castProc(ProcSpellFieryWeapon, target.GUID)
-		}
-	case EnchantIDInstantPois:
-		if rand.Float64() < s.procChanceDefault(ProcSpellInstantPois, 0.20) {
-			castProc(ProcSpellInstantPois, target.GUID)
-		}
-	case EnchantIDDeadlyPois:
-		if rand.Float64() < s.procChanceDefault(ProcSpellDeadlyPois, 0.30) {
-			castProc(ProcSpellDeadlyPois, target.GUID)
-		}
-	case EnchantIDWoundPois:
-		if rand.Float64() < s.procChanceDefault(ProcSpellWoundPois, 0.50) {
-			castProc(ProcSpellWoundPois, target.GUID)
-		}
-	case EnchantIDCrippling:
-		if rand.Float64() < s.procChanceDefault(ProcSpellCrippling, 0.50) {
-			castProc(ProcSpellCrippling, target.GUID)
+			// Player.cpp:8204: SPELLMOD_CHANCE_OF_SUCCESS folds over the
+			// resolved chance, PPM percent included.
+			chance = s.applySpellModFloat(spell, spellModChanceOfSuccess, chance)
+			// Player.cpp:8206-8208: Shiv forces the temporary enchant.
+			if shiv && eSlot == tempEnchantmentSlot {
+				chance = 100
+			}
+			if !rollChancePercent(chance) {
+				continue
+			}
+			targetGUID := target.GUID
+			targetLevel := uint32(target.Level)
+			// SpellInfo::IsPositive (SpellInfo.cpp:1205) is the
+			// CU_NEGATIVE mask alone, not an effect heuristic.
+			if spell.AttributesCu&spellAttr0CuNegativeMask == 0 {
+				targetGUID = s.playerGUID
+				targetLevel = uint32(s.player.Level)
+			}
+			// Player.cpp:8212-8220: LIMIT_60 scales effect values down
+			// 4% per level past 60 (CalculatePct on CalcValue(this),
+			// caster-level scaling included).
+			var overrides map[int]int32
+			if hasEntry && entry.AttributesMask&enchantProcAttrLimit60 != 0 && targetLevel > 60 {
+				effectPct := 100 - int32(targetLevel-60)*4
+				if effectPct < 0 {
+					effectPct = 0
+				}
+				overrides = make(map[int]int32)
+				for j := range spell.Effects {
+					if spell.Effects[j].Effect != 0 {
+						overrides[j] = int32(int64(spell.Effects[j].CalcValueForLevel(spell, uint32(s.player.Level))) * int64(effectPct) / 100)
+					}
+				}
+			}
+			s.castSpellDirectWithOverrides(ctx, spellID, targetGUID, false, overrides, itemGUID, nil, 0)
 		}
 	}
 }
 
 // procWeaponEnchantProcsFromSpellHit mirrors the spell-driven arm of
 // Player::CastItemCombatSpell (Spell.cpp:2588-2596): melee/ranged
-// damage-class spell hits evaluate weapon combat-spell enchants too, but an
-// enchant flagged ENCHANT_PROC_ATTR_WHITE_HIT in spell_enchant_proc_data
-// never fires from a spell hit (Player.cpp:8180). Go's spell pipeline carries
-// no per-spell attack type (C++ Spell::m_attackType), so the mainhand slot
-// drives the lookup, matching the common BASE_ATTACK case; offhand-driven
-// instant strikes (Shiv) keep their white-hit-path procs only.
+// damage-class spell hits evaluate item combat spells and combat-spell
+// enchants too, with white-hit-only enchants suppressed (Player.cpp:8180).
+// Go's spell pipeline carries no per-spell attack type (C++
+// Spell::m_attackType) and threads no crit/absorb state to this call, so
+// the mainhand slot drives the weapon match and the hit mask reads as a
+// plain normal hit — offhand-driven instant strikes (Shiv) evaluate the
+// mainhand weapon's enchants instead of the offhand's. Readiness checks
+// both swing timers as they stand: a spell hit is not a swing.
 func (s *session) procWeaponEnchantProcsFromSpellHit(ctx context.Context, target combatTarget, targetAlive bool) {
 	if s == nil || s.player == nil || !targetAlive || target.GUID == 0 || target.GUID == s.playerGUID {
 		return
@@ -1143,26 +1188,11 @@ func (s *session) procWeaponEnchantProcsFromSpellHit(ctx context.Context, target
 	if !s.canUseAttackType(protocol.BaseAttack) {
 		return
 	}
-	attTime := s.player.AttackTime
-	if attTime == 0 {
-		attTime = 2000
-	}
-	// The item-template CHANCE_ON_HIT arm of Player::CastItemCombatSpell
-	// (Player.cpp:8055) also evaluates on melee/ranged damage-class spell
-	// hits; the mainhand slot drives the weapon match, like the enchant
-	// arm below. It runs independent of the enchant lookup.
-	if s.procItemCombatSpells(ctx, target, protocol.BaseAttack) {
-		// An extra-attack spell on the mainhand aborts its enchant arm
-		// (Player.cpp:8135-8136).
-		return
-	}
-	itemGUID, permID, tempID := s.weaponEnchantIDs(ctx, uint8(15)) // equipSlotMainHand
-	if permID != 0 && !s.enchantProcWhiteHitOnly(permID) {
-		s.fireWeaponEnchantProc(ctx, target, permID, attTime, itemGUID)
-	}
-	if tempID != 0 && !s.enchantProcWhiteHitOnly(tempID) {
-		s.fireWeaponEnchantProc(ctx, target, tempID, attTime, itemGUID)
-	}
+	s.procItemCombatSpells(ctx, target, itemCombatProcEvent{
+		attType:  protocol.BaseAttack,
+		hitMask:  procHitNormal,
+		spellHit: true,
+	})
 }
 
 // deathbringersWillForms mirrors spell_item_deathbringers_will::
@@ -1903,34 +1933,118 @@ func (s *Server) fireScriptProcCast(ctx context.Context, holderMap uint32, holde
 	}
 }
 
-// spellProcEntry mirrors SpellProcEntry (SpellMgr.h:270-284) for the
-// generated-default branch of SpellMgr::LoadSpellProc (SpellMgr.cpp:1816-1869).
-// This server has no spell_proc DB table, so every aura spell carrying DBC
-// ProcFlags (Spell.dbc field 34) plus a proc-trigger aura effect gets the
-// generated entry, exactly as C++ does when the table holds no row for it.
+// spellProcEntry mirrors SpellProcEntry (SpellMgr.h:249-264). Entries
+// come from the spell_proc DB table when a row exists
+// (SpellMgr::LoadSpellProcs, SpellMgr.cpp:1516-1680), else from the
+// generated-default branch (SpellMgr.cpp:1755-1869) for aura spells
+// carrying DBC ProcFlags (Spell.dbc field 34) plus a proc-trigger aura
+// effect, exactly as C++ does when the table holds no row for it.
 type spellProcEntry struct {
-	SchoolMask      uint32
-	SpellFamilyName uint32
-	SpellFamilyMask [3]uint32
-	ProcFlags       uint32
-	SpellTypeMask   uint32
-	SpellPhaseMask  uint32
-	HitMask         uint32
-	AttributesMask  uint32
-	Chance          uint32
-	Charges         uint32
+	SchoolMask         uint32
+	SpellFamilyName    uint32
+	SpellFamilyMask    [3]uint32
+	ProcFlags          uint32
+	SpellTypeMask      uint32
+	SpellPhaseMask     uint32
+	HitMask            uint32
+	AttributesMask     uint32
+	DisableEffectsMask uint32
+	// ProcsPerMinute is SpellProcEntry::ProcsPerMinute (SpellMgr.h:260):
+	// nonzero replaces Chance with the PPM percent on damage events
+	// (Aura::CalcProcChance, SpellAuras.cpp:2177-2182). Generated
+	// entries never carry it.
+	ProcsPerMinute float32
+	// Chance is SpellProcEntry::Chance (SpellMgr.h:261), a float percent;
+	// the DB row wins, else the DBC ProcChance.
+	Chance float32
 	// CooldownMs is SpellProcEntry::Cooldown (SpellMgr.h:262), loaded from
-	// spell_proc field 14 (SpellMgr.cpp:1578); the generated-default branch
-	// zeroes it (SpellMgr.cpp:1871), and this server builds generated
-	// entries only, so it is 0 until a spell_proc table import exists.
+	// spell_proc field 14 (SpellMgr.cpp:1578); the generated-default
+	// branch zeroes it (SpellMgr.cpp:1871).
 	CooldownMs uint32
-	// FromSpellProcTable marks an entry built from the spell_proc-row
-	// twin (spellProcTableRows) rather than generated from DBC: the
-	// spell's proc behavior comes from the DB row in C++
-	// (SpellMgr::LoadSpellProc), whose DisableEffectsMask is 0, so
-	// every effect of the aura is proc-eligible (GetProcEffectMask,
-	// SpellAuras.cpp:2104-2112) even when none is a trigger aura.
+	Charges    uint32
+	// FromSpellProcTable marks an entry built from a spell_proc DB row
+	// (or the spellProcTableRows twin) rather than generated from DBC:
+	// every effect of the aura is proc-eligible subject to
+	// DisableEffectsMask (GetProcEffectMask, SpellAuras.cpp:2104-2112),
+	// even when none is a trigger aura.
 	FromSpellProcTable bool
+	// allRanks marks a raw DB row keyed by a negative SpellId
+	// (SpellMgr.cpp:1547-1553): it applies to every rank of the chain.
+	// Only set on loader-cache rows, never on resolved entries.
+	allRanks bool
+}
+
+// getSpellProcRow returns the raw spell_proc DB row for an aura spell,
+// mirroring the mSpellProcMap lookup after LoadSpellProcs
+// (SpellMgr.cpp:1516-1680): an exact row wins; otherwise an all-ranks
+// row on the chain's first rank applies. A missing table or query error
+// degrades to an empty map, matching C++'s load-empty behavior. The
+// row's DBC defaults and negative-value clamps apply at resolution in
+// serverSpellProcEntryFor, per rank, like the C++ load loop.
+func (s *Server) getSpellProcRow(spellID uint32) (spellProcEntry, bool) {
+	if s == nil {
+		return spellProcEntry{}, false
+	}
+	s.spellProcMu.RLock()
+	loaded := s.spellProcLoaded
+	s.spellProcMu.RUnlock()
+	if !loaded {
+		s.spellProcMu.Lock()
+		if !s.spellProcLoaded {
+			s.spellProcRows = make(map[uint32]spellProcEntry)
+			s.spellProcLoaded = true
+			if s.WorldStore != nil && s.WorldStore.DB != nil {
+				rows, err := s.WorldStore.DB.Query(`SELECT SpellId, SchoolMask, SpellFamilyName, SpellFamilyMask0, SpellFamilyMask1, SpellFamilyMask2, ProcFlags, SpellTypeMask, SpellPhaseMask, HitMask, AttributesMask, DisableEffectsMask, ProcsPerMinute, Chance, Cooldown, Charges FROM spell_proc`)
+				if err == nil {
+					defer rows.Close()
+					for rows.Next() {
+						var id, schoolMask int32
+						var e spellProcEntry
+						if err := rows.Scan(&id, &schoolMask, &e.SpellFamilyName,
+							&e.SpellFamilyMask[0], &e.SpellFamilyMask[1], &e.SpellFamilyMask[2],
+							&e.ProcFlags, &e.SpellTypeMask, &e.SpellPhaseMask, &e.HitMask,
+							&e.AttributesMask, &e.DisableEffectsMask, &e.ProcsPerMinute,
+							&e.Chance, &e.CooldownMs, &e.Charges); err == nil && id != 0 {
+							// C++ field widths (SpellMgr.cpp:1568-1580):
+							// SchoolMask GetInt8, SpellFamilyName
+							// GetUInt16, Charges GetUInt8.
+							e.SchoolMask = uint32(int32(int8(schoolMask)))
+							e.SpellFamilyName &= 0xFFFF
+							e.Charges &= 0xFF
+							if id < 0 {
+								e.allRanks = true
+								id = -id
+							}
+							e.FromSpellProcTable = true
+							// First row wins per spell (SpellMgr.cpp:1584:
+							// an existing entry aborts the row).
+							if _, exists := s.spellProcRows[uint32(id)]; !exists {
+								s.spellProcRows[uint32(id)] = e
+							}
+						}
+					}
+				}
+			}
+		}
+		s.spellProcMu.Unlock()
+	}
+	s.spellProcMu.RLock()
+	row, ok := s.spellProcRows[spellID]
+	s.spellProcMu.RUnlock()
+	// An all-ranks row keyed off the chain's first rank is skipped at
+	// load (SpellMgr.cpp:1560-1564), so it never resolves exactly.
+	if ok && (!row.allRanks || s.getFirstSpellInChain(spellID) == spellID) {
+		return row, true
+	}
+	if first := s.getFirstSpellInChain(spellID); first != 0 && first != spellID {
+		s.spellProcMu.RLock()
+		row, ok = s.spellProcRows[first]
+		s.spellProcMu.RUnlock()
+		if ok && row.allRanks {
+			return row, true
+		}
+	}
+	return spellProcEntry{}, false
 }
 
 // spellProcTableRows is the Go twin of the spell_proc DB rows C++
@@ -1956,16 +2070,16 @@ var spellProcTableRows = map[uint32]uint32{
 	48085: procFlagTakenDamage, // R6
 }
 
-// serverSpellProcEntryFor builds the generated spell_proc entry for an aura
-// spell. Returns the entry and the DBC spell; ok is false when the spell
-// has no DBC ProcFlags or no proc-trigger aura effect
-// (SpellMgr::LoadSpellProc, SpellMgr.cpp:1755-1869). The session twin
-// delegates here: the logic needs only the DBC spell store, so the
-// creature proc path (boss_ai.go) reuses it exactly. A spell_proc-row
-// twin (spellProcTableRows) is checked first: the row supplies
-// ProcFlags for spells the DBC cannot generate an entry for, and the
-// DBC lookup above still gates — with no Spell.dbc the row twin stays
-// dormant like every generated entry.
+// serverSpellProcEntryFor builds the spell_proc entry for an aura
+// spell: the spell_proc DB row when one exists (getSpellProcRow), else
+// the spellProcTableRows twin, else the generated entry. Returns the
+// entry and the DBC spell; ok is false when the spell has no DB row, no
+// DBC ProcFlags, or no proc-trigger aura effect
+// (SpellMgr::LoadSpellProcs, SpellMgr.cpp:1516-1869). The session twin
+// delegates here: the logic needs only the DBC spell store and the
+// spell_proc cache, so the creature proc path (boss_ai.go) reuses it
+// exactly. The DBC lookup gates every arm — with no Spell.dbc a DB row
+// stays dormant like every generated entry.
 func (s *Server) serverSpellProcEntryFor(auraSpellID uint32) (entry spellProcEntry, auraSpell wotlk.Spell, ok bool) {
 	if s == nil || s.Data == nil {
 		return entry, auraSpell, false
@@ -1974,11 +2088,36 @@ func (s *Server) serverSpellProcEntryFor(auraSpellID uint32) (entry spellProcEnt
 	if err != nil || !found {
 		return entry, auraSpell, false
 	}
+	if row, ok := s.getSpellProcRow(auraSpellID); ok {
+		// SpellMgr.cpp:1593-1597: DBC defaults fill the row's zero
+		// fields, per rank; the Chance default applies only when both
+		// Chance and ProcsPerMinute are zero, before the negative
+		// clamps below (SpellMgr.cpp:1606-1615), so a negative PPM
+		// leaves Chance at 0 rather than resurrecting the DBC chance.
+		entry = row
+		entry.allRanks = false
+		if entry.ProcFlags == 0 {
+			entry.ProcFlags = spell.ProcTypeMask
+		}
+		if entry.Charges == 0 {
+			entry.Charges = spell.ProcCharges
+		}
+		if entry.Chance == 0 && entry.ProcsPerMinute == 0 {
+			entry.Chance = float32(spell.ProcChance)
+		}
+		if entry.Chance < 0 {
+			entry.Chance = 0
+		}
+		if entry.ProcsPerMinute < 0 {
+			entry.ProcsPerMinute = 0
+		}
+		return entry, spell, true
+	}
 	if flags, ok := spellProcTableRows[auraSpellID]; ok {
 		entry.ProcFlags = flags
 		entry.SpellTypeMask = procSpellTypeMaskAll
 		entry.SpellPhaseMask = procSpellPhaseHit
-		entry.Chance = spell.ProcChance
+		entry.Chance = float32(spell.ProcChance)
 		entry.Charges = spell.ProcCharges
 		entry.FromSpellProcTable = true
 		return entry, spell, true
@@ -2057,7 +2196,7 @@ func (s *Server) serverSpellProcEntryFor(auraSpellID uint32) (entry spellProcEnt
 	}
 	entry.SpellTypeMask = procSpellTypeMaskAll
 	entry.SpellPhaseMask = procSpellPhaseHit
-	entry.Chance = spell.ProcChance
+	entry.Chance = float32(spell.ProcChance)
 	entry.Charges = spell.ProcCharges
 	// The HitMask scan above already holds the first matching effect's
 	// mask (NONE when a MOD_HIT_CHANCE effect did not qualify); a zero
@@ -2109,11 +2248,12 @@ type procEventInfo struct {
 	actorGUID       uint64
 	damage          uint32
 	// attackType is DamageInfo::GetAttackType (Unit.h:465-500): the
-	// weapon attack type of the event's damage. Only the melee
-	// done-side site threads it (procAuraTriggers); every other
-	// construction site reads BASE_ATTACK (0), the C++ DamageInfo
-	// default for spell, kill, and creature damage. Backs the Deep
-	// Wounds main/off-hand weapon-damage leg (spell_warrior.cpp:353-357).
+	// weapon attack type of the event's damage. The melee done-side
+	// site (procAuraTriggers) and the ranged auto-attack sites thread
+	// it; every other construction site reads BASE_ATTACK (0), the
+	// C++ DamageInfo default for spell, kill, and creature damage.
+	// Backs the Deep Wounds main/off-hand weapon-damage leg
+	// (spell_warrior.cpp:353-357) and the CalcProcChance PPM speed.
 	attackType protocol.WeaponAttackType
 	// heal / effectiveHeal carry HealInfo::GetHeal / GetEffectiveHeal
 	// (Spell.cpp:2512) on heal proc events: the pre-absorb, pre-overheal
@@ -2394,11 +2534,10 @@ func spellFinishPhaseProcTypeMask(spell wotlk.Spell) uint32 {
 // procSpellHealAuraTriggers, Spell.cpp:2603), carried RAW — the
 // PROC_HIT_NORMAL normalization (Spell.cpp:3541-3543) is a _cast-phase leg
 // only; the empty-target arm (Spell.cpp:3605) seeds PROC_HIT_NORMAL.
-// The generated proc model (spellProcEntryFor, mirroring SpellMgr.cpp:1828)
-// only carries PROC_SPELL_PHASE_HIT, so like a C++ build with no
-// spell_proc DB rows bearing PHASE_FINISH, the event currently triggers
-// nothing — the bridge is structural, and any future PHASE_FINISH entry
-// fires through the real CanSpellTriggerProcOnEvent phase gate.
+// Generated proc entries only carry PROC_SPELL_PHASE_HIT
+// (spellProcEntryFor, mirroring SpellMgr.cpp:1828); spell_proc DB rows
+// bearing PHASE_FINISH fire through the real CanSpellTriggerProcOnEvent
+// phase gate.
 func (s *session) procSpellFinishAuraTriggers(ctx context.Context, spell wotlk.Spell) {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return
@@ -2450,9 +2589,8 @@ func (s *session) procSpellFinishAuraTriggers(ctx context.Context, spell wotlk.S
 // event's triggered state mirrors the other phases
 // (s.triggeredNoProcEvents), so triggered casts pass through the same
 // CanSpellTriggerProcOnEvent gate. Generated proc entries only carry
-// PROC_SPELL_PHASE_HIT (spellProcEntryFor, mirroring SpellMgr.cpp:1828) with
-// no spell_proc DB table — like a C++ build with no PHASE_CAST rows, the
-// event currently triggers nothing; the bridge is structural.
+// PROC_SPELL_PHASE_HIT (spellProcEntryFor, mirroring SpellMgr.cpp:1828);
+// spell_proc DB rows bearing PHASE_CAST fire through the phase gate.
 func (s *session) procSpellCastPhaseAuraTriggers(ctx context.Context, spell wotlk.Spell) {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return
@@ -3607,37 +3745,91 @@ func procEventKeepsProcCharges(ev procEventInfo) bool {
 	return ev.eventSpell != nil && ev.eventSpell.AttributesEx6&spellAttr6DontConsumeProcCharges != 0
 }
 
-// rollAuraProcChance mirrors Aura::CalcProcChance (SpellAuras.cpp:2164-2190)
-// for generated entries: DBC ProcChance, the SPELLMOD_CHANCE_OF_SUCCESS
-// modifier, and the over-60 level reduction. Generated entries never carry
-// ProcsPerMinute, so the PPM arm is vacuous.
-func (s *session) rollAuraProcChance(entry spellProcEntry, auraSpell wotlk.Spell) bool {
+// procEventHasDamageInfo reports whether the event carries a DamageInfo
+// (ProcEventInfo::GetDamageInfo), the gate on the PPM arm of
+// Aura::CalcProcChance (SpellAuras.cpp:2177). Go's procEventInfo has no
+// damage-info pointer, so presence derives from the event shape the C++
+// ProcSkillsAndAuras call sites produce: melee/ranged auto-attack and
+// main/off-hand events always carry one (Unit.cpp:2169, misses included),
+// spell/periodic damage events carry one at phase HIT with spell type
+// DAMAGE (Spell.cpp:2584, SpellAuraEffects.cpp:5632), while heal events
+// carry a HealInfo instead and cast/finish/kill events carry neither
+// (Spell.cpp:3545,3777; Unit.cpp:11283-11290). A taken-damage event
+// (lightwell renew) is a damage event by construction.
+func procEventHasDamageInfo(ev procEventInfo) bool {
+	if ev.typeMask&(autoAttackProcFlagMask|procFlagDoneMainhandAttack|procFlagDoneOffhandAttack|procFlagTakenDamage) != 0 {
+		return true
+	}
+	return ev.spellTypeMask&procSpellTypeDamage != 0 && ev.spellPhaseMask&procSpellPhaseHit != 0
+}
+
+// rollAuraProcChance mirrors Aura::CalcProcChance (SpellAuras.cpp:2164-2190):
+// the entry Chance, replaced by the PPM percent on damage events when the
+// entry carries ProcsPerMinute (speed = the caster's attack time for the
+// damage's attack type), then SPELLMOD_CHANCE_OF_SUCCESS over the result
+// (floored PPM percent included), then the over-60 level reduction. The
+// session is the aura holder; for self-cast auras holder and caster
+// coincide, and the caster!=holder spell-mod/speed delta is pre-existing.
+func (s *session) rollAuraProcChance(entry spellProcEntry, auraSpell wotlk.Spell, ev procEventInfo) bool {
 	chance := float64(entry.Chance)
-	if s != nil {
+	if s != nil && s.player != nil {
+		if entry.ProcsPerMinute != 0 && procEventHasDamageInfo(ev) {
+			chance = ppmChancePercent(s, auraSpell, entry.ProcsPerMinute, s.weaponAttackTime(ev.attackType))
+		}
 		chance = s.applySpellModFloat(auraSpell, spellModChanceOfSuccess, chance)
-		if entry.AttributesMask&procAttrReduceProc60 != 0 && s.player != nil && s.player.Level > 60 {
+		if entry.AttributesMask&procAttrReduceProc60 != 0 && s.player.Level > 60 {
 			chance = math.Max(0, (1-float64(s.player.Level-60)/30)*chance)
 		}
 	}
-	return rand.Float64()*100 < chance
+	return rollChancePercent(chance)
 }
 
-// rollCreatureProcChance mirrors Aura::CalcProcChance (SpellAuras.cpp:2164-2190)
-// for the creature proc path: the DBC ProcChance roll, folded through the
-// aura caster's spell-mod owner (SPELLMOD_CHANCE_OF_SUCCESS,
-// SpellAuras.cpp:2181 via WorldObject::GetSpellModOwner, Object.cpp:2246-2261):
-// a true pet's aura caster resolves to the owner player's session, so owner
-// talents modifying the aura's proc chance apply; a player caster resolves
-// to its own session; a wild creature's caster resolves to nil and the roll
-// stays plain. The PPM arm is vacuous (generated entries carry no
-// ProcsPerMinute) and the REDUCE_PROC_60 arm is vacuous too (generated
-// entries never set the attribute).
-func (s *Server) rollCreatureProcChance(mapID, instanceID uint32, casterGUID uint64, entry spellProcEntry, auraSpell wotlk.Spell) bool {
+// rollCreatureProcChanceEv mirrors Aura::CalcProcChance
+// (SpellAuras.cpp:2164-2190) for the creature proc path: the entry
+// Chance, replaced by the PPM percent on damage events when the entry
+// carries ProcsPerMinute (speed = the aura caster's attack time for the
+// damage's attack type: a player caster's session times, else the
+// creature motion's base/ranged times — creatures carry no offhand
+// attack-time field, so OFF_ATTACK reads the base time), folded through
+// the aura caster's spell-mod owner (SPELLMOD_CHANCE_OF_SUCCESS,
+// SpellAuras.cpp:2181 via WorldObject::GetSpellModOwner,
+// Object.cpp:2246-2261): a true pet's aura caster resolves to the owner
+// player's session, a player caster to its own session, a wild
+// creature's caster to nil and the roll stays plain. The REDUCE_PROC_60
+// arm reads the event actor's level (SpellAuras.cpp:2185), which this
+// path does not thread, so it stays unapplied here.
+func (s *Server) rollCreatureProcChanceEv(mapID, instanceID uint32, casterGUID uint64, entry spellProcEntry, auraSpell wotlk.Spell, ev procEventInfo) bool {
 	chance := float64(entry.Chance)
-	if modOwner := s.spellModOwnerSession(mapID, instanceID, casterGUID); modOwner != nil {
+	modOwner := s.spellModOwnerSession(mapID, instanceID, casterGUID)
+	if entry.ProcsPerMinute != 0 && procEventHasDamageInfo(ev) {
+		speed := uint32(2000)
+		if caster := s.findSessionByGUID(casterGUID); caster != nil && caster.player != nil {
+			speed = caster.weaponAttackTime(ev.attackType)
+		} else if motion := s.findCreatureMotion(mapID, instanceID, casterGUID); motion != nil {
+			speed = motion.AttackTime
+			if ev.attackType == protocol.RangedAttack {
+				speed = motion.RangedAttackTime
+			}
+			if speed == 0 {
+				speed = 2000
+			}
+		}
+		chance = ppmChancePercent(modOwner, auraSpell, entry.ProcsPerMinute, speed)
+	}
+	if modOwner != nil {
 		chance = modOwner.applySpellModFloat(auraSpell, spellModChanceOfSuccess, chance)
 	}
-	return rand.Float64()*100 < chance
+	return rollChancePercent(chance)
+}
+
+// rollCreatureProcChance is the ev-less form of rollCreatureProcChanceEv
+// kept for the boss_ai.go creature loop, which does not thread its
+// procEventInfo into the roll: without the event the PPM arm cannot
+// engage (damageInfo presence and attack type unknown), so PPM entries
+// roll their Chance (0 when the row set only ProcsPerMinute) until that
+// caller passes ev.
+func (s *Server) rollCreatureProcChance(mapID, instanceID uint32, casterGUID uint64, entry spellProcEntry, auraSpell wotlk.Spell) bool {
+	return s.rollCreatureProcChanceEv(mapID, instanceID, casterGUID, entry, auraSpell, procEventInfo{})
 }
 
 // procAuraTriggers evaluates real aura procs on a melee hit: the done-side
@@ -3759,6 +3951,7 @@ func (s *session) procRangedAutoAttackAuraTriggers(ctx context.Context, targetGU
 		triggeredByAuraSpell: s.castTriggerAuraSpell,
 		actorGUID:            s.playerGUID,
 		damage:               damage,
+		attackType:           protocol.RangedAttack,
 	})
 }
 
@@ -3790,6 +3983,7 @@ func (s *session) procRangedVictimAuraTriggers(ctx context.Context, attackerGUID
 		hitMask:        rangedAutoProcHitMask(outcome, hitInfo, targetState, blocked),
 		actorGUID:      attackerGUID,
 		damage:         damage,
+		attackType:     protocol.RangedAttack,
 	})
 }
 
@@ -3900,7 +4094,7 @@ func (s *Server) checkCreatureEffectProc(m *creatureMotion, aura *activeAura, ef
 }
 
 // procAuraTriggerLoop runs one aura-proc pass over the player's active auras:
-// each aura with a generated spell_proc entry runs the
+// each aura with a spell_proc entry runs the
 // CanSpellTriggerProcOnEvent gate against the event; on pass, the chance roll
 // fires each eligible aura effect's trigger spell on triggerTargetGUID
 // (Aura::TriggerProcOnEvent, SpellAuras.cpp:2192-2212, calls
@@ -4147,6 +4341,12 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 			if eff.Effect == 0 || (!isProcTriggerAuraType(eff.Aura) && !entry.FromSpellProcTable) {
 				continue
 			}
+			// SpellProcEntry::DisableEffectsMask (SpellMgr.h:259): a
+			// disabled effect never procs (GetProcEffectMask,
+			// SpellAuras.cpp:2104-2112).
+			if entry.DisableEffectsMask&(1<<uint(i)) != 0 {
+				continue
+			}
 			if !s.checkEffectProc(aura, eff, ev) {
 				continue
 			}
@@ -4155,7 +4355,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 		if len(eligible) == 0 {
 			continue
 		}
-		if !s.rollAuraProcChance(entry, auraSpell) {
+		if !s.rollAuraProcChance(entry, auraSpell, ev) {
 			continue
 		}
 		// C++ PrepareProcToTrigger (SpellAuras.cpp:2032): a charge is taken

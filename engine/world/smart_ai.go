@@ -6620,36 +6620,27 @@ func (s *Server) smartActionSetInvincibilityHPLevel(ctx context.Context, motion 
 }
 
 // smartActionMountToEntryOrModel is SMART_ACTION_MOUNT_TO_ENTRY_OR_MODEL
-// (SmartScript.cpp:1133-1153): Unit::Mount on every target unit — the
-// Lua Mount/Dismount twin (lua_creature_events.go:7183-7221) on the
-// motion's Mount display + UNIT_FLAG_MOUNT. A nonzero creature entry
-// mounts the template's ChooseDisplayId (ObjectMgr.cpp:1581-1593);
-// a zero entry with a nonzero model mounts the model id directly;
-// both zero dismounts. A missing template skips the target outright.
-// Player targets stay out: Go has no player-side Mount twin for this
-// path. TDB 26091: 42 rows (creature-entry mounts x3, model mounts
-// x14, dismounts x25 — e.g. 19592/19594->19596, 24238->22657;
+// (SmartScript.cpp:1136-1155): Unit::Mount/Unit::Dismount on every target
+// unit through creatureMount/creatureDismount (lua_creature_events.go) or,
+// for player targets, playerMount/playerDismount (taxi.go). A nonzero
+// creature entry mounts the template's ChooseDisplayId
+// (ObjectMgr.cpp:1581-1593); a zero entry with a nonzero model mounts the
+// model id directly; both zero dismounts. A missing template skips the
+// target outright. TDB 26091: 42 rows (creature-entry mounts x3, model
+// mounts x14, dismounts x25 — e.g. 19592/19594->19596, 24238->22657;
 // 18294->14375, 22448->20964; 23030, 23580, 30703, 30704).
 func (s *Server) smartActionMountToEntryOrModel(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
-		if tgt.isPlayer {
-			continue
-		}
-		tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid)
-		if tm == nil {
-			continue
-		}
 		if ev.row.actionParam1 == 0 && ev.row.actionParam2 == 0 {
-			s.motionMu.Lock()
-			if tm.UnitFlags&0x08000000 == 0 { // not IsMounted
-				s.motionMu.Unlock()
+			if tgt.isPlayer {
+				if sess := s.findSessionByGUID(tgt.guid); sess != nil {
+					sess.playerDismount()
+				}
 				continue
 			}
-			tm.Mount = 0
-			tm.UnitFlags &^= 0x08000000
-			tm.UnitFlagsKnown = true
-			tm.MountKnown = true
-			s.motionMu.Unlock()
+			if tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid); tm != nil {
+				s.creatureDismount(tm)
+			}
 			continue
 		}
 		displayID := ev.row.actionParam2
@@ -6660,14 +6651,15 @@ func (s *Server) smartActionMountToEntryOrModel(ctx context.Context, motion *cre
 				continue
 			}
 		}
-		s.motionMu.Lock()
-		if displayID != 0 {
-			tm.Mount = displayID
+		if tgt.isPlayer {
+			if sess := s.findSessionByGUID(tgt.guid); sess != nil {
+				sess.playerMount(ctx, displayID)
+			}
+			continue
 		}
-		tm.UnitFlags |= 0x08000000 // UNIT_FLAG_MOUNT
-		tm.UnitFlagsKnown = true
-		tm.MountKnown = true
-		s.motionMu.Unlock()
+		if tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid); tm != nil {
+			s.creatureMount(tm, displayID)
+		}
 	}
 }
 

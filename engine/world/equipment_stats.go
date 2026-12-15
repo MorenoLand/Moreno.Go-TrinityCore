@@ -17,8 +17,11 @@ type equippedItemStats struct {
 	Delay     int64
 	MinDamage float64
 	MaxDamage float64
-	Class     uint32
-	SubClass  uint32
+	// DamageType is Damage[0].DamageType (dmg_type1): the primary
+	// weapon school (Player::GetMeleeDamageSchoolMask, Player.cpp:7832).
+	DamageType uint32
+	Class      uint32
+	SubClass   uint32
 	// Player::_ApplyWeaponDamage (Player.cpp:7772-7812) stores all five
 	// damage rows; UpdateDamagePhysical sums only the first two
 	// (MAX_ITEM_PROTO_DAMAGES=2, StatSystem.cpp:62-92) — rows 3..5 are
@@ -233,7 +236,7 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 		return nil, err
 	}
 	defer rows.Close()
-	template, err := s.server.WorldStore.DB.PrepareContext(ctx, `SELECT armor, block, delay, dmg_min1, dmg_max1, class, subclass,
+	template, err := s.server.WorldStore.DB.PrepareContext(ctx, `SELECT armor, block, delay, dmg_min1, dmg_max1, dmg_type1, class, subclass,
 		dmg_min2, dmg_max2, dmg_min3, dmg_max3, dmg_min4, dmg_max4, dmg_min5, dmg_max5,
 		dmg_type2, dmg_type3, dmg_type4, dmg_type5,
 		holy_res, fire_res, nature_res, frost_res, shadow_res, arcane_res,
@@ -251,7 +254,7 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 		if err := rows.Scan(&item.Slot, &entry, &item.Enchantments, &item.Durability, &item.RandomProperty); err != nil {
 			return nil, err
 		}
-		err := template.QueryRowContext(ctx, entry).Scan(&item.Armor, &item.Block, &item.Delay, &item.MinDamage, &item.MaxDamage, &item.Class, &item.SubClass,
+		err := template.QueryRowContext(ctx, entry).Scan(&item.Armor, &item.Block, &item.Delay, &item.MinDamage, &item.MaxDamage, &item.DamageType, &item.Class, &item.SubClass,
 			&item.ExtraMinDamage[0], &item.ExtraMaxDamage[0], &item.ExtraMinDamage[1], &item.ExtraMaxDamage[1],
 			&item.ExtraMinDamage[2], &item.ExtraMaxDamage[2], &item.ExtraMinDamage[3], &item.ExtraMaxDamage[3],
 			&item.ExtraDamageType[0], &item.ExtraDamageType[1], &item.ExtraDamageType[2], &item.ExtraDamageType[3],

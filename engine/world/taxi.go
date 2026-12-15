@@ -1021,30 +1021,98 @@ func (s *session) unstunCharmedUnit() {
 	}
 }
 
+// playerMount runs Unit::Mount's player legs (Unit.cpp:8310-8362) for a
+// bare display-id mount with no vehicle id — the .modify mount command
+// (cs_modify.cpp:540), the Lua Mount bridge, and the taxi SendDoFlight
+// mount (TaxiHandler.cpp:122): the display write under C++'s `if (mount)`
+// gate, the flag + collision-height update (sendPlayerMountUpdate), the
+// arena pet stun or temp-unsummon, the charmed-NPC stun, and the
+// AURA_INTERRUPT_FLAG_MOUNT strip. The mounted-aura path keeps its own
+// applyMountedDisplay (spells.go), which adds the vehicle-kit leg. The
+// internal UNIT_FLAG_MOUNT bit derives from the mounted aura or the taxi
+// latch inside sendPlayerMountUpdate, so a bare display mount carries the
+// flag on the wire (the values build derives it from the display) but not
+// in player.UnitFlags.
+func (s *session) playerMount(ctx context.Context, displayID uint32) {
+	if s == nil || s.player == nil {
+		return
+	}
+	if displayID != 0 {
+		s.player.MountDisplayID = displayID
+	}
+	s.sendPlayerMountUpdate()
+	if !s.stunPetForMount() {
+		s.temporarilyUnsummonPet(ctx)
+	}
+	s.stunCharmedUnit()
+	s.removeAurasWithInterruptFlags(auraInterruptFlagMount)
+}
+
+// playerDismount runs Unit::Dismount's player legs (Unit.cpp:8365-8415)
+// for the non-aura funnels — the .dismount command (cs_misc.cpp:675, ahead
+// of its RemoveAurasByType strip), the Lua Dismount bridge, and the taxi
+// flight end. The mounted-aura remove leg (spells.go) carries the same
+// legs inline. The guard is Dismount's `if (!IsMounted()) return;`
+// (flag-only, Unit.h:932) with the display id as co-guard: a bare
+// .modify/Lua display mount never sets the internal flag (playerMount),
+// but C++ Mount sets it, so the legs must still fire. Returns whether the
+// legs ran.
+func (s *session) playerDismount() bool {
+	if s == nil || s.player == nil {
+		return false
+	}
+	if s.player.UnitFlags&unitFlagMount == 0 && s.player.MountDisplayID == 0 {
+		return false
+	}
+	s.player.MountDisplayID = 0
+	s.sendPlayerMountUpdate()
+	s.sendPlayerDismount()
+	// Unit::Dismount's vehicle leg (Unit.cpp:8393-8401): the mount kit
+	// drops with SMSG_PLAYER_VEHICLE_DATA carrying 0 and RemoveVehicleKit;
+	// player passengers exit while the kit still exists, the packet goes
+	// before the kit drop.
+	if s.server != nil {
+		if kit := s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID); kit != nil {
+			for _, pg := range kit.seatedPassengerGUIDs() {
+				if pg == s.playerGUID {
+					continue
+				}
+				if ps := s.server.findSessionByGUID(pg); ps != nil && ps.player != nil {
+					ps.exitVehicle(context.Background())
+				}
+			}
+			s.sendPlayerVehicleData(0)
+			s.server.removeVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID)
+		}
+	}
+	s.removeAurasWithInterruptFlags(auraInterruptFlagNotMounted)
+	// Unit::Dismount's pet/charm legs (Unit.cpp:8405-8414): a live pet
+	// unstuns when the Mount stun flag is set without a stun state;
+	// otherwise the temp-unsummoned pet returns. A charmed NPC unstuns on
+	// the same guard.
+	if s.player.PetGUID != 0 {
+		s.unstunPetOnDismount()
+	} else {
+		s.resummonTemporaryPet(context.Background())
+	}
+	s.unstunCharmedUnit()
+	return true
+}
+
 // taxiDismount runs the Unit::Dismount legs (Unit.cpp:8365-8415) for a taxi
 // flight end — natural arrival (finishTaxiArrival) and interruption
 // (endTaxiFlight) alike, matching CleanupAfterTaxiFlight
 // (Player.cpp:21713-21718) and FlightPathMovementGenerator::DoFinalize.
-// The guard is Dismount's `if (!IsMounted()) return;` (IsMounted is
-// flag-only, Unit.h:932) with the display id as the co-guard the
-// spell-dismount twin uses. The vehicle leg is vacuous (SendDoFlight
-// mounts with no VehicleId); the arena pet-unstun leg is vacuous too
-// (the Mount arena leg never stuns — no taxi starts in an arena — and
-// the temp-unsummoned pet returns through resummonTemporaryPet).
+// The taxi latch clears first so sendPlayerMountUpdate drops the flag; the
+// vehicle and arena pet-unstun legs are vacuous on this path (SendDoFlight
+// mounts with no VehicleId and no taxi starts in an arena) but run through
+// the shared playerDismount like C++'s unconditional Dismount.
 func (s *session) taxiDismount() {
 	if s == nil || s.player == nil {
 		return
 	}
-	if s.player.UnitFlags&unitFlagMount == 0 && s.player.MountDisplayID == 0 {
-		return
-	}
 	s.setTaxiMounted(false)
-	s.player.MountDisplayID = 0
-	s.sendPlayerMountUpdate()
-	s.sendPlayerDismount()
-	s.removeAurasWithInterruptFlags(auraInterruptFlagNotMounted)
-	s.resummonTemporaryPet(context.Background())
-	s.unstunCharmedUnit()
+	s.playerDismount()
 }
 
 func (s *session) beginTaxiFlight(ctx context.Context, nodes []uint32, pathIDs []uint32, prices []uint64, discount float64, faction, mount uint32, resumePt int, chargeFirstHop bool) bool {
@@ -1110,11 +1178,7 @@ func (s *session) beginTaxiFlight(ctx context.Context, nodes []uint32, pathIDs [
 	// C++'s `if (mountDisplayId)` gate.
 	if mount != 0 {
 		s.setTaxiMounted(true)
-		s.player.MountDisplayID = mount
-		s.sendPlayerMountUpdate()
-		s.temporarilyUnsummonPet(ctx)
-		s.stunCharmedUnit()
-		s.removeAurasWithInterruptFlags(auraInterruptFlagMount)
+		s.playerMount(ctx, mount)
 	}
 	// FlightPathMovementGenerator::DoReset (FlightPathMovementGenerator.cpp:74):
 	// taking off combat-stops the owner with pets (includingCast=false

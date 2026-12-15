@@ -1347,13 +1347,27 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	// component: its CalculateMinMaxDamage arm ignores mods entirely.
 	secondMin, secondMax := float32(0), float32(0)
 	secondSchool := uint32(spellSchoolMaskNormal)
+	primarySchool := s.player.MainhandDamageSchool
 	if attType == protocol.OffAttack {
 		secondMin, secondMax, secondSchool = s.player.MinOffhandSecondDamage, s.player.MaxOffhandSecondDamage, s.player.OffhandSecondDamageSchool
+		primarySchool = s.player.OffhandDamageSchool
 	} else {
 		secondMin, secondMax, secondSchool = s.player.MinSecondDamage, s.player.MaxSecondDamage, s.player.SecondDamageSchool
 	}
 	if secondSchool == 0 {
 		secondSchool = spellSchoolMaskNormal
+	}
+	if primarySchool == 0 {
+		primarySchool = spellSchoolMaskNormal
+	}
+	// MeleeDamageBonusTaken keys its 14/87 arms on
+	// attacker->GetMeleeDamageSchoolMask() with default args
+	// (Unit.cpp:8162/8176): the MAINHAND primary school, even for
+	// off-hand components; only the 269 clawback reads the
+	// component school.
+	mainhandSchool := s.player.MainhandDamageSchool
+	if mainhandSchool == 0 {
+		mainhandSchool = spellSchoolMaskNormal
 	}
 	if secondMax > 0 && maxDmg > secondMax {
 		minDmg -= secondMin
@@ -1413,15 +1427,25 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// weapon base: Done's APbonus/creature flat lands after the halving
 		// and before the versus product (Unit.cpp:8061-8068), then Taken's
 		// flat/pct arms (Unit.cpp:8154-8271).
-		pct := s.meleeDamageDonePctMod(ctx, attType)
-		if attType == protocol.OffAttack {
-			// Off-hand weapon attacks suffer a 50% damage penalty by default (TrinityCore Unit.cpp:353)
-			pct *= 0.5
+		// CalculateMeleeDamage (Unit.cpp:1231-1237): addPctMods is the
+		// component school's NORMAL bit — an elemental primary drops
+		// the TOTAL_PCT fold (79 NORMAL + 122 + the 0.5 off-hand
+		// factor, StatSystem.cpp:556) and takes MeleeDamageBonusDone's
+		// 79 max-leg instead; the flat 13/enchant TOTAL_VALUE rides
+		// either way.
+		pct := 1.0
+		if primarySchool&spellSchoolMaskNormal != 0 {
+			pct = s.meleeDamageDonePctMod(ctx, attType)
+			if attType == protocol.OffAttack {
+				pct *= 0.5
+			}
 		}
-		done := (float64(damage)+float64(s.meleeDamageDoneFlat(ctx, attType))+s.meleeEnchantDamageFlat(ctx, attType))*pct +
-			float64(s.swingDoneFlatBonus(ctx, false, false, target.GUID, target))
-		damage = uint32(done * s.meleeDamageDoneVersusMod(ctx, target.GUID))
-		damage, _ = s.meleeWeaponDamageTaken(ctx, damage, spellSchoolMaskNormal, spellSchoolMaskNormal, target.GUID, target, false, true)
+		done := (float64(damage) + float64(s.meleeDamageDoneFlat(ctx, attType)) + s.meleeEnchantDamageFlat(ctx, attType)) * pct
+		if done < 0 {
+			done = 0
+		}
+		damage = s.meleeDamageBonusDonePlayer(ctx, nil, uint32(done), attType, primarySchool, target.GUID, target)
+		damage, _ = s.meleeWeaponDamageTaken(ctx, damage, primarySchool, mainhandSchool, target.GUID, target, false, true)
 	}
 
 	// Apply target armor damage reduction
@@ -1432,9 +1456,11 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	if armor < 0 {
 		armor = 0
 	}
-	if armor > 0 {
+	if armor > 0 && primarySchool&spellSchoolMaskNormal != 0 {
 		// The 123/269 ignore-resist arms run ahead of the ArP leg on the
 		// auto-swing path (Unit.cpp:1632-1650, null spellInfo).
+		// IsDamageReducedByArmor (Unit.cpp:1618-1622): elemental
+		// primaries skip armor entirely.
 		armor = s.ignoreTargetResistArmorSwing(armor)
 		damage = calcArmorReducedDamage(armor, s.player.Level, target.Level, damage, s.getArmorPenPct(ctx, attType))
 	}
@@ -1457,13 +1483,15 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		if variance := float64(secondMax - secondMin); variance > 0 {
 			raw2 += rand.Float64() * variance
 		}
-		done2 := (raw2+float64(s.meleeDamageDoneFlatForSchool(ctx, attType, secondSchool)))*s.meleeDamageDonePctModForSchool(ctx, attType, secondSchool) +
-			float64(s.swingDoneFlatBonus(ctx, false, false, target.GUID, target))
-		damage2 = uint32(done2 * s.meleeDamageDoneVersusMod(ctx, target.GUID))
-		// The 86/87 taken arms filter by the attacker's PRIMARY melee school
-		// (Unit.cpp:8162/8176), NORMAL here — only the 269 clawback reads the
-		// component school, so secondSchool stays the first mask.
-		damage2, _ = s.meleeWeaponDamageTaken(ctx, damage2, secondSchool, spellSchoolMaskNormal, target.GUID, target, false, true)
+		// damageIndex != 0 is raw proto only (StatSystem.cpp:520-530):
+		// no flat 13, no pct 79 fold — MeleeDamageBonusDone's own legs
+		// (59/AP flat duplicated per component, 79 max-leg iff the
+		// second school is non-NORMAL, 168/303) are the whole fold.
+		damage2 = s.meleeDamageBonusDonePlayer(ctx, nil, uint32(raw2), attType, secondSchool, target.GUID, target)
+		// The 14/87 taken arms filter by the attacker's MAINHAND
+		// primary school (Unit.cpp:8162/8176) — only the 269
+		// clawback reads the component school.
+		damage2, _ = s.meleeWeaponDamageTaken(ctx, damage2, secondSchool, mainhandSchool, target.GUID, target, false, true)
 		if secondSchool&spellSchoolMaskNormal != 0 && armor > 0 {
 			damage2 = calcArmorReducedDamage(armor, s.player.Level, target.Level, damage2, s.getArmorPenPct(ctx, attType))
 		}
@@ -1696,7 +1724,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			// needs immunity to BOTH component schools (immunedMask ==
 			// (1<<0)|(1<<1)) — physical-only immunity with an elemental
 			// second row still lets that component through.
-			if vicSess.isImmuneToDamage(1) && vicSess.isImmuneToDamage(secondSchool) {
+			if vicSess.isImmuneToDamage(primarySchool) && vicSess.isImmuneToDamage(secondSchool) {
 				outcome = protocol.MeleeHitImmune
 				// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
 				// immune arm sets HITINFO_NORMALSWING (0), not MISS.
@@ -1709,7 +1737,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// runs on any victim ahead of the outcome roll — IS_IMMUNE needs
 		// immunity to both component schools (see above), ahead of the
 		// evade leg below.
-		if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), 1) && creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), secondSchool) {
+		if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), primarySchool) && creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), secondSchool) {
 			outcome = protocol.MeleeHitImmune
 			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
 			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
@@ -1735,14 +1763,14 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			damage2 = 0
 		}
 	}
-	// The mirror arm: a victim immune to the primary (NORMAL) school alone
+	// The mirror arm: a victim immune to the primary school alone
 	// zeroes the primary component only — the second component still lands.
 	if damage > 0 && s.server != nil {
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
-			if vicSess.isImmuneToDamage(1) {
+			if vicSess.isImmuneToDamage(primarySchool) {
 				damage = 0
 			}
-		} else if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), 1) {
+		} else if creatureImmuneToDamage(s.server, creatureAuraKeyForTarget(target), primarySchool) {
 			damage = 0
 		}
 	}
@@ -1781,7 +1809,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// 203/204 + 163 + 169 arms AddPct after the doubling, ahead of the
 		// resilience reduction below. The x2 and the bonus run per
 		// component, the 163 fold on each component's school.
-		damage = s.meleeCritDamageBonus(ctx, damage, target.GUID, target, false)
+		damage = s.meleeCritDamageBonusForSchool(ctx, damage, target.GUID, target, false, primarySchool)
 		damage2 *= 2
 		damage2 = s.meleeCritDamageBonusForSchool(ctx, damage2, target.GUID, target, false, secondSchool)
 	case protocol.MeleeHitGlancing:
@@ -1809,9 +1837,9 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 				// the comp1 flags drop entirely in that last case.
 				absorbFull0, absorbPart0, absorbFull1, absorbPart1 := false, false, false, false
 				if damage > 0 {
-					bypass := absorbIgnoreBypass(damage, s.absorbIgnorePct(1))
+					bypass := absorbIgnoreBypass(damage, s.absorbIgnorePct(primarySchool))
 					var remaining uint32
-					absorbed, remaining = vicSess.applyAbsorptionShields(damage-bypass, 1)
+					absorbed, remaining = vicSess.applyAbsorptionShields(damage-bypass, uint8(primarySchool))
 					absorbedDmg = absorbed
 					damage = remaining + bypass
 					absorbFull0 = remaining == 0 && absorbed > 0 && bypass == 0
@@ -1856,9 +1884,9 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		// merge as the player-victim arm above (Unit.cpp:1455-1470).
 		absorbFull0, absorbPart0, absorbFull1, absorbPart1 := false, false, false, false
 		if damage > 0 {
-			bypass := absorbIgnoreBypass(damage, s.absorbIgnorePct(1))
+			bypass := absorbIgnoreBypass(damage, s.absorbIgnorePct(primarySchool))
 			var remaining uint32
-			absorbed, remaining = s.server.applyCreatureAbsorptionShields(creatureAuraKeyForTarget(target), damage-bypass, 1)
+			absorbed, remaining = s.server.applyCreatureAbsorptionShields(creatureAuraKeyForTarget(target), damage-bypass, uint8(primarySchool))
 			damage = remaining + bypass
 			absorbFull0 = remaining == 0 && absorbed > 0 && bypass == 0
 			absorbPart0 = absorbed > 0 && !absorbFull0
@@ -2367,7 +2395,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			}
 			dist := distance3D(s.player.X, s.player.Y, s.player.Z, motion.X, motion.Y, motion.Z)
 			inMelee := inMeleeThreatRange(motion.CombatReach, s.player.CombatReach, dist)
-			threat := float32(damage) * s.getThreatMultiplier(1)
+			threat := float32(damage) * s.getThreatMultiplier(primarySchool)
 			// Unit::DealDamage (Unit.cpp:906) calls AddThreat with default
 			// args (ignoreRedirects=false): the caster's redirect registry
 			// applies to damage threat. The whole arm is skipped for units
@@ -2870,11 +2898,37 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		rangedSpeedMod = 0.25
 	}
 	rangedAPDelta := (float64(s.totalAttackPowerValue(true)) - float64(s.player.RangedAttackPower)) / 14.0 * rangedSpeedMod
-	done := (float64(minDmg)+float64(rand.Float32()*(maxDmg-minDmg))+rangedAPDelta+float64(s.meleeDamageDoneFlat(ctx, protocol.RangedAttack))+s.meleeEnchantDamageFlat(ctx, protocol.RangedAttack))*
-		s.meleeDamageDonePctMod(ctx, protocol.RangedAttack) +
-		float64(s.swingDoneFlatBonus(ctx, true, false, target.GUID, target))
-	damage := uint32(done * s.meleeDamageDoneVersusMod(ctx, target.GUID))
-	damage, _ = s.meleeWeaponDamageTaken(ctx, damage, spellSchoolMaskNormal, spellSchoolMaskNormal, target.GUID, target, true, true)
+	// EffectWeaponDmg tail (SpellEffects.cpp:3458-3466): the auto-shot
+	// spell proto rides MeleeDamageBonusDone (school leg keyed on the
+	// spell school, class scripts affected-on-spell), then
+	// MeleeDamageBonusTaken — its 14/87 arms key on the MAINHAND
+	// primary school (Unit.cpp:8162/8176, default args), the 269
+	// clawback on the spell school. addPctMods (SpellEffects.cpp:3414)
+	// drops the TOTAL_PCT fold for a non-NORMAL or ATTR6 spell school;
+	// the flat TOTAL_VALUE rides either way.
+	var rangedSpell *wotlk.Spell
+	rangedSchool := uint32(spellSchoolMaskNormal)
+	if s.server != nil && s.server.Data != nil {
+		if spellInfo, found, err := s.server.Data.Spell(spellID); err == nil && found {
+			rangedSpell = &spellInfo
+			rangedSchool = normalizeSchoolMask(spellInfo.SchoolMask)
+		}
+	}
+	rangedPct := 1.0
+	if rangedSchool&spellSchoolMaskNormal != 0 && (rangedSpell == nil || rangedSpell.AttributesEx6&spellAttr6LimitPctDamageMods == 0) {
+		rangedPct = s.meleeDamageDonePctMod(ctx, protocol.RangedAttack)
+	}
+	done := (float64(minDmg) + float64(rand.Float32()*(maxDmg-minDmg)) + rangedAPDelta + float64(s.meleeDamageDoneFlat(ctx, protocol.RangedAttack)) + s.meleeEnchantDamageFlat(ctx, protocol.RangedAttack)) *
+		rangedPct
+	if done < 0 {
+		done = 0
+	}
+	mainhandSchool := s.player.MainhandDamageSchool
+	if mainhandSchool == 0 {
+		mainhandSchool = spellSchoolMaskNormal
+	}
+	damage := s.meleeDamageBonusDonePlayer(ctx, rangedSpell, uint32(done), protocol.RangedAttack, rangedSchool, target.GUID, target)
+	damage, _ = s.meleeWeaponDamageTaken(ctx, damage, rangedSchool, mainhandSchool, target.GUID, target, true, true)
 	// Unit::CalculateMeleeDamage with RANGED_ATTACK (Unit.cpp:1216-1262):
 	// the armor reduction runs in the pre-roll damage loop — Done, Taken,
 	// armor, then the outcome roll and the crit doubling (Unit.cpp:1302-1319).
@@ -3783,6 +3837,7 @@ type creatureStats struct {
 	Resistances      [7]uint32
 	MinDamage        float32
 	MaxDamage        float32
+	DmgSchool        uint32 // creature_template.dmgschool (Creature.cpp:602 SetMeleeDamageSchool; Pet.cpp:879)
 	AttackTime       uint32
 	RangedAttackTime uint32 // creature_template.RangeAttackTime (Creature.cpp:589, SetAttackTime(RANGED_ATTACK)); the shoot-fallback value for creature/pet StartCooldown (SpellHistory.cpp:308-311)
 	BoundingRadius   float32
@@ -4477,10 +4532,7 @@ func (s *Server) creatureCasterDamagePctClassScripts(m *creatureMotion, spell wo
 			if _, ok := s.familyAuraEffectSpellID(victimAuras, spellAuraModStalked, spellFamilyHunter, 0x400, 0, 0, 0); ok {
 				addPct(ae.amount)
 			}
-		case 6427, 6428, 6579, 6580: // Dirty Deeds
-			if (ae.misc == 6579 || ae.misc == 6580) && spellHasWeaponDamageEffect(spell) {
-				break
-			}
+		case 6427, 6428, 6579, 6580: // Dirty Deeds (6579/6580 spell-funnel only)
 			if victimHealthless35 {
 				addPct(-ae.eff0)
 			}
@@ -4843,7 +4895,7 @@ func (s *Server) creatureDummyAuraAmountByIconAnyFamily(key creatureAuraKey, ico
 // spells (Unit.cpp:7996).
 func (s *Server) creatureVictimDamageTakenFlat(m *creatureMotion, spell wotlk.Spell, victimGUID uint64) int32 {
 	spell.SchoolMask = normalizeSchoolMask(spell.SchoolMask)
-	if s == nil || m == nil || spell.SchoolMask == 0 || spellHasWeaponDamageEffect(spell) {
+	if s == nil || m == nil || spell.SchoolMask == 0 || (spellHasWeaponDamageEffect(spell) && !spellHasSchoolOrLeechDamage(spell)) {
 		return 0
 	}
 	var total int32
@@ -4985,6 +5037,187 @@ func (s *Server) creatureSpellDamageDoneFlat(ctx context.Context, m *creatureMot
 	return flat
 }
 
+// creatureMeleeDamageSchoolMask mirrors Creature::GetMeleeDamageSchoolMask
+// (Creature.h:164): 1 << template dmgschool (Creature.cpp:602, pet
+// twin Pet.cpp:879), replaced by a script SetMeleeDamageSchool
+// override when one is stamped on the motion.
+func (s *Server) creatureMeleeDamageSchoolMask(ctx context.Context, m *creatureMotion) uint32 {
+	if m == nil {
+		return spellSchoolMaskNormal
+	}
+	if m.MeleeDamageSchoolOverride != 0 {
+		return m.MeleeDamageSchoolOverride
+	}
+	if s == nil || m.Entry == 0 {
+		return spellSchoolMaskNormal
+	}
+	school := s.loadCreatureStats(ctx, m.Entry).DmgSchool
+	if school > 6 {
+		return spellSchoolMaskNormal
+	}
+	return uint32(1) << school
+}
+
+// meleeDamageBonusDoneCreature mirrors Unit::MeleeDamageBonusDone
+// (Unit.cpp:7996-8153) for a creature/pet attacker: flat 59 by victim
+// creature-type mask, APbonus (victim 165/127 + attacker 102/131 by
+// type mask) / 14 * attackTime/1000 (GetAPMultiplier non-player arm,
+// Unit.cpp:11036-11037), the non-NORMAL school 79 product (ATTR6
+// gates this leg only), versus 168, versus-aurastate 303 (no-arg
+// HasAuraState, same-effect gated), the OVERRIDE_CLASS_SCRIPTS melee
+// table from owner-or-self (a nil spellProto fires none) and Glacier
+// Rot. Float32 compose, >= 0 clamp, zero pdamage returns 0.
+func (s *Server) meleeDamageBonusDoneCreature(ctx context.Context, m *creatureMotion, spell *wotlk.Spell, damage uint32, attType protocol.WeaponAttackType, damageSchoolMask uint32, victimGUID uint64) uint32 {
+	if s == nil || m == nil || damage == 0 || victimGUID == 0 {
+		return 0
+	}
+	key := creatureAuraKeyForMotion(m)
+	typMask, _ := s.creatureTargetCreatureTypeMask(ctx, m, victimGUID)
+	var flat int32
+	if typMask != 0 {
+		for _, amt := range creatureAuraModifiersByMiscMask(s, key, spellAuraModDamageDoneCreature, typMask) {
+			flat += amt
+		}
+	}
+	bonusAura, versusAura := uint32(spellAuraMeleeAttackPowerAttackerBonus), uint32(spellAuraModMeleeAttackPowerVersus)
+	attackTime := m.AttackTime
+	if attType == protocol.RangedAttack {
+		bonusAura, versusAura = uint32(spellAuraRangedAttackPowerAttackerBonus), uint32(spellAuraModRangedAttackPowerVersus)
+		attackTime = m.RangedAttackTime
+	}
+	var apBonus int32
+	if vs := s.findSessionByGUID(victimGUID); vs != nil && vs.player != nil {
+		for _, amt := range vs.gatedAuraModifierAmounts(bonusAura, vs.auraModifierCandidatesFiltered(bonusAura, nil)) {
+			apBonus += amt
+		}
+	} else if vm := s.findCreatureMotion(m.Map, m.InstanceID, victimGUID); vm != nil {
+		apBonus += creatureAuraModifierSum(s, creatureAuraKeyForMotion(vm), bonusAura)
+	}
+	if typMask != 0 {
+		for _, amt := range creatureAuraModifiersByMiscMask(s, key, versusAura, typMask) {
+			apBonus += amt
+		}
+	}
+	if apBonus != 0 {
+		flat += int32(float32(apBonus) / 14.0 * (float32(attackTime) / 1000.0))
+	}
+	schoolMask := damageSchoolMask
+	if spell != nil {
+		schoolMask = normalizeSchoolMask(spell.SchoolMask)
+	}
+	mod := float32(1)
+	if schoolMask&spellSchoolMaskNormal == 0 && (spell == nil || spell.AttributesEx6&spellAttr6LimitPctDamageMods == 0) {
+		for _, amt := range creatureAuraModifiersByMiscMask(s, key, auraModDamagePercentDone, schoolMask) {
+			mod *= 1 + float32(amt)/100
+		}
+	}
+	if typMask != 0 {
+		for _, amt := range creatureAuraModifiersByMiscMask(s, key, auraModDamageDoneVersus, typMask) {
+			mod *= 1 + float32(amt)/100
+		}
+	}
+	var versusState []classScriptAura
+	for _, ae := range petAuraTypeMiscAmountsRaw(s, key, auraModDamageDoneVersusAurastate) {
+		if s.creatureVictimHasAuraStateNoArg(m, victimGUID, uint32(ae.misc)) {
+			versusState = append(versusState, ae)
+		}
+	}
+	for _, ae := range (&session{server: s}).sameEffectGatedMiscAmounts(auraModDamageDoneVersusAurastate, versusState) {
+		mod *= 1 + float32(ae.amount)/100
+	}
+	if spell != nil {
+		addPct := func(amt int32) { mod *= 1 + float32(amt)/100 }
+		src := s.creatureOwnerOrSelfScriptSource(m, *spell, nil)
+		victimAuras := s.creatureVictimAuras(m, victimGUID)
+		for _, ae := range src.override {
+			switch ae.misc {
+			case 7277:
+				iconID := uint32(0)
+				if s.Data != nil {
+					if asp, found, err := s.Data.Spell(ae.spellID); err == nil && found {
+						iconID = asp.SpellIconID
+					}
+				}
+				if iconID == 2656 {
+					if health, maxHealth, _, ok := s.creatureVictimHealthLevel(m, victimGUID); ok && maxHealth > 0 &&
+						uint64(health)*100 <= uint64(maxHealth)*35 {
+						addPct(ae.amount)
+					}
+				} else if s.creatureSpellTargetHasAura(m, victimGUID, 55095) {
+					addPct(ae.amount)
+				}
+			case 7293:
+				if _, ok := s.familyAuraEffectSpellID(victimAuras, spellAuraPeriodicDamage, spellFamilyDeathKnight, 0, 0x02000000, 0, 0); ok {
+					rank := uint32(1)
+					if s.Data != nil {
+						if cost, err := s.Data.TalentSpellCost(ae.spellID); err == nil && cost > 0 {
+							rank = cost
+						}
+					}
+					addPct(int32(rank * 2))
+				}
+			case 7598, 7599, 7600, 7601, 7602:
+				if _, ok := s.familyAuraEffectSpellID(victimAuras, spellAuraModStalked, spellFamilyHunter, 0x400, 0, 0, 0); ok {
+					addPct(ae.amount)
+				}
+			case 6427, 6428:
+				if s.creatureSpellTargetHasAuraState(m, *spell, victimGUID, auraStateHealthless35Pct) {
+					addPct(-ae.eff0)
+				}
+			}
+		}
+		if spell.SpellFamilyName == spellFamilyDeathKnight &&
+			(spell.SpellFamilyFlags[0]&0x2 != 0 || spell.SpellFamilyFlags[1]&0x6 != 0) {
+			if amt, ok := s.creatureDummyAuraAmountByIconEffIndex(key, spellFamilyDeathKnight, 196, 0); ok &&
+				s.creatureVictimDiseasesByCaster(victimAuras, src.ownerGUID) > 0 {
+				addPct(amt)
+			}
+		}
+	}
+	tmp := float32(int32(damage)+flat) * mod
+	if tmp < 0 {
+		tmp = 0
+	}
+	return uint32(tmp)
+}
+
+// weaponSpellDamageDoneCreature is the EffectWeaponDmg done tail
+// (SpellEffects.cpp:3458-3466) for a creature/pet caster:
+// SPELLMOD_DAMAGE (mod owner) first, then MeleeDamageBonusDone.
+func (s *Server) weaponSpellDamageDoneCreature(ctx context.Context, m *creatureMotion, spell wotlk.Spell, damage uint32, victimGUID uint64) uint32 {
+	if modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); modOwner != nil {
+		tmp := modOwner.applySpellModFloat(spell, spellModDamage, float64(damage))
+		if tmp < 0 {
+			tmp = 0
+		}
+		damage = uint32(tmp)
+	}
+	return s.meleeDamageBonusDoneCreature(ctx, m, &spell, damage, spellWeaponAttackType(spell), normalizeSchoolMask(spell.SchoolMask), victimGUID)
+}
+
+// creatureSpellDamageDoneSplit runs the per-component done funnels
+// for an aggregated creature cast: the school/leech component
+// through SpellDamageBonusDone, the weapon component through
+// EffectWeaponDmg's melee funnel, merging like C++ m_damage. The
+// components come from creatureSpellDamageComponents; a zero school
+// component still takes its flat leg when the spell carries a
+// school/leech effect (C++ calls per effect regardless of base),
+// and a zero weapon component returns 0 from the melee funnel.
+func (s *Server) creatureSpellDamageDoneSplit(ctx context.Context, m *creatureMotion, spell wotlk.Spell, totalBase, weaponBase uint32, victimGUID uint64) (doneTotal, doneWeapon uint32) {
+	schoolBase := totalBase - weaponBase
+	if spellHasSchoolOrLeechDamage(spell) {
+		doneTotal = s.creatureSpellDamageBonusDone(ctx, m, spell, schoolBase, victimGUID, -1, false)
+	}
+	if spellHasWeaponDamageEffect(spell) {
+		doneWeapon = s.weaponSpellDamageDoneCreature(ctx, m, spell, weaponBase, victimGUID)
+		doneTotal += doneWeapon
+	}
+	if !spellHasSchoolOrLeechDamage(spell) && !spellHasWeaponDamageEffect(spell) {
+		doneTotal = s.creatureSpellDamageBonusDone(ctx, m, spell, totalBase, victimGUID, -1, false)
+	}
+	return doneTotal, doneWeapon
+}
+
 // creatureSpellDamageBonusDone mirrors Unit::SpellDamageBonusDone
 // (Unit.cpp:6598-6736) for a creature caster: ATTR3 returns the raw damage,
 // a DmgClass-NONE spell without a spell_bonus_data row takes only the pct
@@ -4996,6 +5229,19 @@ func (s *Server) creatureSpellDamageDoneFlat(ctx context.Context, m *creatureMot
 func (s *Server) creatureSpellDamageBonusDone(ctx context.Context, m *creatureMotion, spell wotlk.Spell, damage uint32, victimGUID uint64, effIndex int, isDot bool) uint32 {
 	if s == nil || m == nil {
 		return damage
+	}
+	// EffectWeaponDmg dispatch (SpellEffects.cpp:3466), the creature
+	// twin of spellDamageBonusDone's: a weapon effect (or a
+	// weapon-only aggregated cast) takes the melee funnel, never
+	// the spell funnel — no rank mod, advertised, flat scripts,
+	// 180 or AP-coeff legs, no ATTR3 gate. Mixed aggregated casts
+	// split at the call sites via creatureSpellDamageDoneSplit.
+	if !isDot && ((effIndex >= 0 && effIndex < len(spell.Effects) && spellEffectIsWeaponDamage(spell.Effects[effIndex].Effect)) ||
+		(effIndex < 0 && spellHasWeaponDamageEffect(spell) && !spellHasSchoolOrLeechDamage(spell))) {
+		if !s.creatureVictimResolvable(m, victimGUID) {
+			return damage
+		}
+		return s.weaponSpellDamageDoneCreature(ctx, m, spell, damage, victimGUID)
 	}
 	if spell.AttributesEx3&spellAttr3NoDoneBonus != 0 {
 		return damage
@@ -5328,6 +5574,7 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 	var vehicleID int64
 	var hoverHeight float64
 	var regenHealth int64
+	var dmgSchool int64
 	var scriptName string
 
 	row := s.WorldStore.DB.QueryRowContext(ctx, `SELECT 
@@ -5361,9 +5608,10 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 		COALESCE(ct.VehicleId, 0),
 		COALESCE(ct.HoverHeight, 1.0),
 		COALESCE(ct.RegenHealth, 1),
+		COALESCE(ct.dmgschool, 0),
 		COALESCE(ct.ScriptName, '')
 		FROM creature_template ct LEFT JOIN creature_template_movement ctm ON ctm.CreatureId = ct.entry WHERE ct.entry = ?`, entry)
-	if err := row.Scan(&maxlevel, &minlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth, &scriptName); err != nil {
+	if err := row.Scan(&maxlevel, &minlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth, &dmgSchool, &scriptName); err != nil {
 		return stats
 	}
 	if reactState, known, aiName := s.loadCreatureReaction(ctx, entry); known {
@@ -5377,6 +5625,9 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 	stats.Model = uint32(modelid1)
 	stats.VehicleID = uint32(vehicleID)
 	stats.RegenHealth = regenHealth != 0
+	if dmgSchool >= 0 && dmgSchool <= 6 {
+		stats.DmgSchool = uint32(dmgSchool)
+	}
 	stats.ScriptName = scriptName
 
 	if maxlevel < 1 {

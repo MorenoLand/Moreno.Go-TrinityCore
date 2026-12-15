@@ -11368,6 +11368,25 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 	// aura landing or refreshing on this target recomputes the object
 	// scale once, after the per-effect loop settles all amounts.
 	scaleChanged := false
+	// AuraEffect::HandleAuraMounted apply leg (SpellAuraEffects.cpp:2584):
+	// a fresh SPELL_AURA_MOUNTED record mounts the creature after the loop
+	// (applyCreatureMountedAura); a refresh of the same record does not
+	// re-run the handler, so the pre-loop record identity gates it. A
+	// caster-replace creates a new record and mounts again, matching
+	// C++'s remove-then-apply.
+	var mountedMisc int32
+	hasMountedEff := false
+	for _, sv := range survivors {
+		if sv.eff.Aura == spellAuraMounted {
+			mountedMisc, hasMountedEff = sv.eff.MiscValue, true
+		}
+	}
+	var preMountRecord *activeAura
+	if hasMountedEff {
+		s.auraMu.Lock()
+		preMountRecord = s.activeCreatureAuras[targetKey][spell.ID]
+		s.auraMu.Unlock()
+	}
 	for _, i := range orderedEffects {
 		eff := spell.Effects[i]
 		if eff.Aura == 0 {
@@ -11877,6 +11896,14 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 	// and recalculateCreatureObjectScale takes each briefly in turn.
 	if scaleChanged {
 		s.recalculateCreatureObjectScale(target)
+	}
+	if hasMountedEff {
+		s.auraMu.Lock()
+		curMountRecord := s.activeCreatureAuras[targetKey][spell.ID]
+		s.auraMu.Unlock()
+		if curMountRecord != nil && curMountRecord != preMountRecord {
+			s.applyCreatureMountedAura(ctx, target, spell.ID, mountedMisc)
+		}
 	}
 }
 

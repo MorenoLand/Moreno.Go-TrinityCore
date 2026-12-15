@@ -1836,23 +1836,28 @@ func (s *session) handleCmdDismount(ctx context.Context, args []string) bool {
 		s.sendSysMessage(miscCharInFlight)
 		return true
 	}
+	// cs_misc.cpp:675-676: Dismount() first, then the mounted-aura strip.
+	// playerDismount runs the full legs even for a bare .modify/Lua
+	// display mount with no aura behind it; the aura remove leg then sees
+	// flag and display already clear and does not re-fire them.
+	target.playerDismount()
 	for _, aura := range target.loadedAuras() {
 		if aura != nil && s.server.auraHasEffectType(aura, spellAuraMounted) {
 			target.removeAura(aura.SpellID)
 		}
 	}
-	target.player.MountDisplayID = 0
-	target.sendPlayerUpdate()
 	return true
 }
 
-// isPlayerMounted mirrors Player::IsMounted: the mount display id or any
-// SPELL_AURA_MOUNTED aura marks the player mounted.
+// isPlayerMounted mirrors Unit::IsMounted (Unit.h:932, UNIT_FLAG_MOUNT)
+// over Go's split state: the internal flag, the mount display id (a bare
+// .modify/Lua mount sets no internal flag), or any SPELL_AURA_MOUNTED aura
+// (a summon-vehicle mount shows no display) marks the player mounted.
 func (s *session) isPlayerMounted() bool {
 	if s == nil || s.player == nil {
 		return false
 	}
-	if s.player.MountDisplayID != 0 {
+	if s.player.UnitFlags&unitFlagMount != 0 || s.player.MountDisplayID != 0 {
 		return true
 	}
 	for _, aura := range s.loadedAuras() {

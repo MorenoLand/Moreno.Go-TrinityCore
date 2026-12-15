@@ -1604,11 +1604,10 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.setControlledCreature(motion, stunned, unitStateStunned)
 		return nil, nil
 	}
-	// Mount/Dismount are Unit::Mount/Unit::Dismount (Unit.cpp:8310/
-	// 8365) over the live motion's Mount slot, MOUNT flag, and
-	// MountKnown flag, the handler twins' writes (Mount's `if
-	// (mount)` display gate, Dismount's not-mounted early return);
-	// neither handler twin broadcasts.
+	// Mount/Dismount are LuaUnit::Mount/Dismount (UnitMethods.h:2007/
+	// 2020) through the shared creatureMount/creatureDismount
+	// (lua_creature_events.go): display + UNIT_FLAG_MOUNT + interrupt
+	// strips, SMSG_DISMOUNT on dismount, then the mounted-aura strip.
 	methods["Mount"] = func(_ context.Context, args []any) ([]any, error) {
 		displayID, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -1618,14 +1617,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return nil, nil
 		}
-		s.server.motionMu.Lock()
-		if displayID != 0 {
-			motion.Mount = displayID
-		}
-		motion.UnitFlags |= 0x08000000
-		motion.UnitFlagsKnown = true
-		motion.MountKnown = true
-		s.server.motionMu.Unlock()
+		s.server.creatureMount(motion, displayID)
 		return nil, nil
 	}
 	methods["Dismount"] = func(_ context.Context, _ []any) ([]any, error) {
@@ -1634,15 +1626,13 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			return nil, nil
 		}
 		s.server.motionMu.Lock()
-		if motion.UnitFlags&0x08000000 == 0 {
-			s.server.motionMu.Unlock()
+		mounted := motion.UnitFlags&unitFlagMount != 0
+		s.server.motionMu.Unlock()
+		if !mounted {
 			return nil, nil
 		}
-		motion.Mount = 0
-		motion.UnitFlags &^= 0x08000000
-		motion.UnitFlagsKnown = true
-		motion.MountKnown = true
-		s.server.motionMu.Unlock()
+		s.server.creatureDismount(motion)
+		s.server.removeCreatureAurasByType(creatureAuraKeyForMotion(motion), spellAuraMounted)
 		return nil, nil
 	}
 	// SetFacingTo/SetFacing/SetFacingToObject are the session-creature

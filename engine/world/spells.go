@@ -24066,7 +24066,7 @@ func (s *session) victimDamageTakenFlat(spell wotlk.Spell, targetGUID uint64, ta
 	// for weapon-damage spells the aura-14 flat rides the taken side
 	// (meleeWeaponDamageTaken), matching Unit::MeleeDamageBonusTaken
 	// (Unit.cpp:8163).
-	if spellHasWeaponDamageEffect(spell) {
+	if spellHasWeaponDamageEffect(spell) && !spellHasSchoolOrLeechDamage(spell) {
 		return 0
 	}
 	if vs := s.server.findSessionByGUID(targetGUID); vs != nil && vs.player != nil {
@@ -24243,14 +24243,10 @@ func (s *session) spellDamageDoneFlat(ctx context.Context, spell wotlk.Spell, ta
 	// (plus the victim's melee/ranged attack-power-attacker-bonus auras) by
 	// the Impurity-adjusted ApCoeffMod.
 	flat += s.spellDamageApFlat(ctx, spell, targetGUID, target, isDot, stack)
-	// Unit::MeleeDamageBonusDone flat half (Unit.cpp:8003-8034): weapon-damage
-	// spells take the melee flat arms — MOD_DAMAGE_DONE_CREATURE and the
-	// attack-power-attacker-bonus leg — on top of the shared fold. (The
-	// spell-power advertised benefit above is the standing pipeline delta:
-	// C++ EffectWeaponDmg never calls SpellDamageBonusDone.)
-	if spellHasWeaponDamageEffect(spell) {
-		flat += s.weaponDamageDoneFlatBonus(ctx, spell, targetGUID, target)
-	}
+	// Weapon-damage effects never reach this fold: EffectWeaponDmg
+	// (SpellEffects.cpp:3466) funnels them through
+	// MeleeDamageBonusDone (meleeDamageBonusDonePlayer), dispatched in
+	// spellDamageBonusDone by effect type.
 	return flat
 }
 
@@ -24342,27 +24338,19 @@ func (s *session) spellDamagePctDone(ctx context.Context, spell wotlk.Spell, tar
 	if targetGUID == 0 || target.GUID == 0 {
 		return 1.0
 	}
-	// Unit.cpp:6743-6748 — ATTR3 and ATTR6 return 1.0 wholesale in the
-	// spell twin, but a weapon-damage spell rides the Melee funnel
-	// (SpellEffects.cpp:3466), where ATTR6 gates only the school leg
-	// (Unit.cpp:8043-8044), ATTR3 has no gate at all, and the versus /
-	// aurastate / class-script legs still apply — so the wholesale
-	// early-out runs only for non-weapon spells.
-	if (spell.AttributesEx3&spellAttr3NoDoneBonus != 0 ||
-		spell.AttributesEx6&spellAttr6LimitPctDamageMods != 0) &&
-		!spellHasWeaponDamageEffect(spell) {
+	// Unit.cpp:6743-6748 — ATTR3 and ATTR6 return 1.0 wholesale.
+	// Weapon-damage effects never reach this fold (melee funnel,
+	// SpellEffects.cpp:3466), where ATTR6 gates only the school leg
+	// and ATTR3 has no gate.
+	if spell.AttributesEx3&spellAttr3NoDoneBonus != 0 ||
+		spell.AttributesEx6&spellAttr6LimitPctDamageMods != 0 {
 		return 1.0
 	}
 	mod := 1.0
 	// MOD_DAMAGE_PERCENT_DONE (Unit.cpp:6771-6779): C++ reads the player's baked
 	// PLAYER_FIELD_MOD_DAMAGE_DONE_PCT for players; Go has no baked field, so the
 	// live aura fold (the field's only source) serves both unit kinds.
-	// On the weapon-damage funnel (Unit::MeleeDamageBonusDone, Unit.cpp:8040-8045)
-	// the arm is skipped for physical spells — NORMAL-school mods are already
-	// factored into base melee damage. Non-physical weapon spells keep the arm.
-	// The ATTR6 gate rides here too (Unit.cpp:8043-8044): an ATTR6
-	// weapon-damage spell skips the school leg even when non-physical.
-	if !(spellHasWeaponDamageEffect(spell) && spell.SchoolMask&spellSchoolMaskNormal != 0) && spell.AttributesEx6&spellAttr6LimitPctDamageMods == 0 {
+	if spell.AttributesEx6&spellAttr6LimitPctDamageMods == 0 {
 		// Unit.cpp:6768-6778 (melee twin :8048-8057): a player caster takes
 		// the MAXIMUM per-school MOD_DAMAGE_PERCENT_DONE multiplier over
 		// the schools in the mask (the baked PLAYER_FIELD_MOD_DAMAGE_DONE_PCT
@@ -24463,13 +24451,9 @@ func (s *session) spellDamagePctClassScripts(ctx context.Context, spell wotlk.Sp
 				addPct(ae.amount)
 			}
 		case 6427, 6428, 6579, 6580: // Dirty Deeds: effect 0 carries the expected value in negative state
-			// Unit.cpp:8119-8120 — MeleeDamageBonusDone lists only
-			// 6427/6428; 6579/6580 exist only in SpellDamagePctDone
-			// (:6899-6900), so a weapon-damage spell (the C++ Melee
-			// funnel, SpellEffects.cpp:3466) never fires them.
-			if (ae.misc == 6579 || ae.misc == 6580) && spellHasWeaponDamageEffect(spell) {
-				break
-			}
+			// 6579/6580 exist only in SpellDamagePctDone
+			// (:6899-6900); the melee funnel's table
+			// (meleeDamageBonusDonePlayer) lists only 6427/6428.
 			if victimHealthless35 {
 				addPct(-ae.eff0)
 			}
@@ -24575,8 +24559,7 @@ func (s *session) spellDamagePctClassScripts(ctx context.Context, spell wotlk.Sp
 		}
 		// Glacier Rot (Unit.cpp:7040-7045): +dmg when the victim carries any
 		// of the caster's diseases. The MeleeDamageBonusDone twin arm
-		// (Unit.cpp:8137-8144) has no Go model — the melee done leg is
-		// unbridged (see the note at the melee damage call site).
+		// (Unit.cpp:8137-8144) rides meleeDamageBonusDonePlayer.
 		if spell.SpellFamilyFlags[0]&0x2 != 0 || spell.SpellFamilyFlags[1]&0x6 != 0 {
 			if amt, ok := s.dummyAuraAmountByIconEffIndex(spellFamilyDeathKnight, 196, 0); ok &&
 				s.targetDiseasesByCaster(ctx, targetGUID, s.playerGUID) > 0 {
@@ -24593,7 +24576,26 @@ func (s *session) spellDamagePctClassScripts(ctx context.Context, spell wotlk.Sp
 // SPELL_ATTR3_NO_DONE_BONUS skip the whole leg (Unit.cpp:6603-6604). isDot selects
 // the DOT coefficient/spellmod like C++'s DamageEffectType.
 func (s *session) spellDamageBonusDone(ctx context.Context, spell wotlk.Spell, spellKnown bool, damage uint32, targetGUID uint64, effIndex int, isDot bool, stack uint32) uint32 {
-	if !spellKnown || spell.AttributesEx3&spellAttr3NoDoneBonus != 0 {
+	if !spellKnown {
+		return damage
+	}
+	// EffectWeaponDmg (SpellEffects.cpp:3458-3466): a weapon-damage
+	// effect takes SPELLMOD_DAMAGE then MeleeDamageBonusDone — never
+	// SpellDamageBonusDone, so no spellpower/flat-script/180/AP-coeff
+	// legs, no ATTR3 gate, and a zero base stays zero. The dispatch
+	// keys on the effect being dealt; an out-of-range effIndex (the
+	// aggregated call sites) dispatches only when the spell's damage
+	// is weapon-only, so a mixed spell's school component keeps the
+	// spell funnel.
+	if !isDot && ((effIndex >= 0 && effIndex < len(spell.Effects) && spellEffectIsWeaponDamage(spell.Effects[effIndex].Effect)) ||
+		((effIndex < 0 || effIndex >= len(spell.Effects)) && spellHasWeaponDamageEffect(spell) && !spellHasSchoolOrLeechDamage(spell))) {
+		target, targetOK := s.getCombatTarget(ctx, targetGUID)
+		if !targetOK {
+			return damage
+		}
+		return s.weaponSpellDamageDonePlayer(ctx, spell, damage, targetGUID, target)
+	}
+	if spell.AttributesEx3&spellAttr3NoDoneBonus != 0 {
 		return damage
 	}
 	spell.SchoolMask = normalizeSchoolMask(spell.SchoolMask)
@@ -25723,7 +25725,7 @@ func (s *session) swingVictimAuraSum(targetGUID uint64, target combatTarget, aur
 // GetAPMultiplier(attType, normalized)) (Unit.cpp:8033). White swings call
 // with normalized=false (C++ passes spellProto=nullptr, so the normalized
 // arm is unreachable); weapon-damage spells pass their normalized state.
-func (s *session) swingDoneFlatBonus(ctx context.Context, ranged, normalized bool, targetGUID uint64, target combatTarget) int32 {
+func (s *session) swingDoneFlatBonus(ctx context.Context, attType protocol.WeaponAttackType, normalized bool, targetGUID uint64, target combatTarget) int32 {
 	if s == nil || s.server == nil {
 		return 0
 	}
@@ -25735,33 +25737,161 @@ func (s *session) swingDoneFlatBonus(ctx context.Context, ranged, normalized boo
 		}
 	}
 	bonusAura, versusAura := uint32(spellAuraMeleeAttackPowerAttackerBonus), uint32(spellAuraModMeleeAttackPowerVersus)
-	if ranged {
+	if attType == protocol.RangedAttack {
 		bonusAura, versusAura = uint32(spellAuraRangedAttackPowerAttackerBonus), uint32(spellAuraModRangedAttackPowerVersus)
 	}
+	// Unit.cpp:8017-8031: the 165/127 attacker-bonus fold reads the
+	// VICTIM, the 102/131 versus fold reads the ATTACKER (this session).
 	apBonus := s.swingVictimAuraSum(targetGUID, target, bonusAura, 0, false)
 	if typMask != 0 {
-		apBonus += s.swingVictimAuraSum(targetGUID, target, versusAura, typMask, true)
+		for _, amt := range s.auraTypeModifiersByMiscMask(versusAura, typMask) {
+			apBonus += amt
+		}
 	}
 	if apBonus != 0 {
-		total += int32(float64(apBonus) / 14.0 * s.attackPowerMultiplier(ctx, ranged, normalized))
+		total += int32(float32(apBonus) / 14.0 * float32(s.attackPowerMultiplier(ctx, attType, normalized)))
 	}
 	return total
 }
 
-// weaponDamageDoneFlatBonus is swingDoneFlatBonus for weapon-damage spells:
-// the percent half (DoneTotalMod) rides the shared spellDamagePctDone fold —
-// MOD_DAMAGE_PERCENT_DONE, MOD_DAMAGE_DONE_VERSUS (168) and
-// MOD_DAMAGE_DONE_VERSUS_AURASTATE (303) are identical arms in both C++
-// functions — and the class-script arms ride spellDamagePctClassScripts.
-func (s *session) weaponDamageDoneFlatBonus(ctx context.Context, spell wotlk.Spell, targetGUID uint64, target combatTarget) int32 {
-	normalized := false
+// spellEffectIsWeaponDamage reports whether an effect type is handled by
+// Spell::EffectWeaponDmg (SpellEffects.cpp:3171): 58/17/31/121.
+func spellEffectIsWeaponDamage(effect uint32) bool {
+	switch effect {
+	case spellEffectWeaponDamage, spellEffectWeaponDamageNoschool, spellEffectWeaponPercentDamage, spellEffectNormalizedWeaponDmg:
+		return true
+	}
+	return false
+}
+
+// spellHasSchoolOrLeechDamage reports whether the spell carries a
+// school-damage or health-leech effect — the effects C++ funnels through
+// SpellDamageBonusDone/Taken (EffectSchoolDMG / EffectHealthLeech), as
+// opposed to the weapon-damage effects' melee funnel.
+func spellHasSchoolOrLeechDamage(spell wotlk.Spell) bool {
 	for _, eff := range spell.Effects {
-		if eff.Effect == spellEffectNormalizedWeaponDmg {
-			normalized = true
-			break
+		if eff.Effect == spellEffectSchoolDamage || eff.Effect == spellEffectHealthLeech {
+			return true
 		}
 	}
-	return s.swingDoneFlatBonus(ctx, isRangedWeaponSpell(spell), normalized, targetGUID, target)
+	return false
+}
+
+// meleeDamageBonusDonePlayer mirrors Unit::MeleeDamageBonusDone
+// (Unit.cpp:7996-8153) for a player attacker: the flat 59 + APbonus/14
+// legs (swingDoneFlatBonus), the non-NORMAL school 79 max-leg (seeded 0,
+// ATTR6 gates this leg only, ATTR3 has no gate), versus 168,
+// versus-aurastate 303 (victim HasAuraState with no spell/caster,
+// same-effect gated), the OVERRIDE_CLASS_SCRIPTS melee table
+// (7277/7293/7598-7602/6427-6428, owner-or-self = self for a player;
+// a nil spellProto fires none, IsAffectedOnSpell(nullptr) is false)
+// and Glacier Rot. Compose is float32 with the >= 0 clamp; a zero
+// pdamage returns 0 (no flat gain).
+func (s *session) meleeDamageBonusDonePlayer(ctx context.Context, spell *wotlk.Spell, damage uint32, attType protocol.WeaponAttackType, damageSchoolMask uint32, targetGUID uint64, target combatTarget) uint32 {
+	if damage == 0 || targetGUID == 0 {
+		return 0
+	}
+	normalized := false
+	schoolMask := damageSchoolMask
+	if spell != nil {
+		schoolMask = normalizeSchoolMask(spell.SchoolMask)
+		for _, eff := range spell.Effects {
+			if eff.Effect == spellEffectNormalizedWeaponDmg {
+				normalized = true
+			}
+		}
+	}
+	flat := s.swingDoneFlatBonus(ctx, attType, normalized, targetGUID, target)
+	mod := float32(1)
+	if schoolMask&spellSchoolMaskNormal == 0 && (spell == nil || spell.AttributesEx6&spellAttr6LimitPctDamageMods == 0) {
+		maxMod := float32(0)
+		for school := uint8(1); school < 7; school++ {
+			if schoolMask&(1<<school) != 0 {
+				if m := s.damageDoneAuraMultiplier(school); m > maxMod {
+					maxMod = m
+				}
+			}
+		}
+		mod *= maxMod
+	}
+	if typMask, _ := s.targetCreatureTypeMask(ctx, targetGUID); typMask != 0 {
+		for _, amt := range s.auraTypeModifiersByMiscMask(auraModDamageDoneVersus, typMask) {
+			mod *= 1 + float32(amt)/100
+		}
+	}
+	var versusState []classScriptAura
+	for _, ae := range s.auraTypeMiscAmounts(auraModDamageDoneVersusAurastate) {
+		if s.targetHasAuraStateNoArg(ctx, targetGUID, uint32(ae.misc)) {
+			versusState = append(versusState, ae)
+		}
+	}
+	for _, ae := range s.sameEffectGatedMiscAmounts(auraModDamageDoneVersusAurastate, versusState) {
+		mod *= 1 + float32(ae.amount)/100
+	}
+	if spell != nil {
+		addPct := func(amt int32) { mod *= 1 + float32(amt)/100 }
+		for _, ae := range s.overrideClassScriptAuras(*spell) {
+			switch ae.misc {
+			case 7277: // Tundra Stalker / Merciless Combat
+				iconID := uint32(0)
+				if s.server != nil && s.server.Data != nil {
+					if asp, found, err := s.server.Data.Spell(ae.spellID); err == nil && found {
+						iconID = asp.SpellIconID
+					}
+				}
+				if iconID == 2656 {
+					if s.victimHealthAtOrBelowPct(ctx, targetGUID, target, 35) {
+						addPct(ae.amount)
+					}
+				} else if s.targetHasAura(ctx, targetGUID, 55095) {
+					addPct(ae.amount)
+				}
+			case 7293: // Rage of Rivendare
+				if s.targetHasDKDiseaseDot(ctx, targetGUID) {
+					rank := uint32(1)
+					if s.server != nil && s.server.Data != nil {
+						if cost, err := s.server.Data.TalentSpellCost(ae.spellID); err == nil && cost > 0 {
+							rank = cost
+						}
+					}
+					addPct(int32(rank * 2))
+				}
+			case 7598, 7599, 7600, 7601, 7602: // Marked for Death
+				if s.targetHasFamilyAuraEffect(ctx, targetGUID, spellAuraModStalked, spellFamilyHunter, 0x400) {
+					addPct(ae.amount)
+				}
+			case 6427, 6428: // Dirty Deeds
+				if s.targetHasAuraState(ctx, targetGUID, auraStateHealthless35Pct, *spell) {
+					addPct(-ae.eff0)
+				}
+			}
+		}
+		// Glacier Rot (Unit.cpp:8137-8144).
+		if spell.SpellFamilyName == spellFamilyDeathKnight &&
+			(spell.SpellFamilyFlags[0]&0x2 != 0 || spell.SpellFamilyFlags[1]&0x6 != 0) {
+			if amt, ok := s.dummyAuraAmountByIconEffIndex(spellFamilyDeathKnight, 196, 0); ok &&
+				s.targetDiseasesByCaster(ctx, targetGUID, s.playerGUID) > 0 {
+				addPct(amt)
+			}
+		}
+	}
+	tmp := float32(int32(damage)+flat) * mod
+	if tmp < 0 {
+		tmp = 0
+	}
+	return uint32(tmp)
+}
+
+// weaponSpellDamageDonePlayer is the EffectWeaponDmg done tail
+// (SpellEffects.cpp:3458-3466) for a player caster: SPELLMOD_DAMAGE
+// first (clamped >= 0), then MeleeDamageBonusDone with the spell's
+// attack type (SpellInfo::GetAttackType via spellWeaponAttackType).
+func (s *session) weaponSpellDamageDonePlayer(ctx context.Context, spell wotlk.Spell, damage uint32, targetGUID uint64, target combatTarget) uint32 {
+	tmp := s.applySpellModFloat(spell, spellModDamage, float64(damage))
+	if tmp < 0 {
+		tmp = 0
+	}
+	return s.meleeDamageBonusDonePlayer(ctx, &spell, uint32(tmp), spellWeaponAttackType(spell), normalizeSchoolMask(spell.SchoolMask), targetGUID, target)
 }
 
 // attackPowerMultiplier mirrors Unit::GetAPMultiplier (Unit.cpp:11034-11071):
@@ -25772,14 +25902,17 @@ func (s *session) weaponDamageDoneFlatBonus(ctx context.Context, spell wotlk.Spe
 // falls back to BASE_ATTACK_TIME/1000 = 2.0 like the C++ !weapon arm. Feral
 // forms without normalization use the live attack time. The caster on this
 // path is always the player session, so the TYPEID_PLAYER arm is the live one.
-func (s *session) attackPowerMultiplier(ctx context.Context, ranged, normalized bool) float64 {
+func (s *session) attackPowerMultiplier(ctx context.Context, attType protocol.WeaponAttackType, normalized bool) float64 {
 	const baseAttackTimeMs = 2000.0
 	if s == nil || s.player == nil {
 		return baseAttackTimeMs / 1000.0
 	}
 	feral := s.player.isInFeralForm() // FORM_CAT, FORM_BEAR, FORM_DIREBEAR
 	attackTime, slot := s.player.AttackTime, equipSlotMainhand
-	if ranged {
+	switch attType {
+	case protocol.OffAttack:
+		attackTime, slot = s.player.OffhandAttackTime, equipSlotOffhand
+	case protocol.RangedAttack:
 		attackTime, slot = s.player.RangedAttackTime, equipSlotRanged
 	}
 	if feral && !normalized {
@@ -27095,7 +27228,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 						// not the spell school, and FIXED_DAMAGE does not
 						// skip the 87/271 arms on this funnel.
 						weaponSchoolMask = s.meleeDamageSchoolMask(ctx)
-						damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), weaponSchoolMask, targetGUID, target, isRangedWeaponSpell(spell), false)
+						damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), weaponSchoolMask, targetGUID, target, spellWeaponAttackType(spell) == protocol.RangedAttack, false)
 					}
 					damage = spellDamageBonusTakenEx(damage, spell, uint32(schoolMask), playerSess, s.playerGUID, s.rawAuraAmountsByMiscMask(spellAuraModIgnoreTargetResist, normalizeSchoolMask(uint32(schoolMask))), meleePctMod, weaponSchoolMask)
 				}
@@ -27234,7 +27367,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			weaponSchoolMask := uint32(0)
 			if spellHasWeaponDamageEffect(spell) && damage > 0 {
 				weaponSchoolMask = s.meleeDamageSchoolMask(ctx)
-				damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), weaponSchoolMask, targetGUID, target, isRangedWeaponSpell(spell), false)
+				damage, meleePctMod = s.meleeWeaponDamageTaken(ctx, damage, uint32(schoolMask), weaponSchoolMask, targetGUID, target, spellWeaponAttackType(spell) == protocol.RangedAttack, false)
 			}
 			damage = creatureSpellDamageBonusTakenEx(s.server, damage, spell, uint32(schoolMask), creatureAuraKeyForTarget(target), s.playerGUID, s.rawAuraAmountsByMiscMask(spellAuraModIgnoreTargetResist, normalizeSchoolMask(uint32(schoolMask))), meleePctMod, weaponSchoolMask)
 		}
@@ -41830,7 +41963,6 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 		if s.player.UnitFlags&unitFlagMount != 0 || s.player.MountDisplayID != 0 {
 			s.player.MountDisplayID = 0
 			s.sendPlayerMountUpdate()
-			s.sendPlayerCollisionHeight()
 			s.sendPlayerDismount()
 			// Unit::Dismount's vehicle leg (Unit.cpp:8393-8401): the
 			// mount kit drops with SMSG_PLAYER_VEHICLE_DATA carrying 0
@@ -42829,9 +42961,11 @@ func (s *session) applyMountedDisplay(ctx context.Context, aura *activeAura) {
 			vehicleID = v
 		}
 	} else if entry > 0 {
-		if displayID, v, ok := s.mountTemplateDisplayAndVehicle(ctx, entry); ok && displayID > 0 {
-			s.player.MountDisplayID = uint32(displayID)
+		if displayID, v, ok := s.mountTemplateDisplayAndVehicle(ctx, entry); ok {
 			vehicleID = v
+			if displayID > 0 {
+				s.player.MountDisplayID = uint32(displayID)
+			}
 		}
 	}
 	s.sendPlayerMountUpdate()
@@ -53610,6 +53744,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	wasControlVehicle := false
 	controlVehicleCaster := uint64(0)
 	wasPhase := false
+	wasMounted := false
 	wasFeignDeath := false
 	wasTransform := false
 	wasShapeshift := false
@@ -53677,6 +53812,11 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				if s.Data != nil {
 					if rspell, found, rerr := s.Data.Spell(spellID); rerr == nil && found {
 						wasSchoolImmunity = spellHasAura(rspell, spellAuraSchoolImmunity)
+						for index, eff := range rspell.Effects {
+							if eff.Aura == spellAuraMounted && aura.EffectMask&(1<<uint(index)) != 0 {
+								wasMounted = true
+							}
+						}
 						removedLinkedTriggers = linkedTriggersOfSpell(s, rspell, key.Map, key.InstanceID)
 						removedLinkedParentCaster = aura.CasterGUID
 						// The quest-tame arm of AuraEffect::HandleAuraDummy AT
@@ -53716,6 +53856,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	// the REMAINING auras.
 	if wasTransform || wasShapeshift {
 		s.restoreCreatureDisplayID(context.Background(), key)
+	}
+	if wasMounted && auraWasPresent {
+		s.removeCreatureMountedAura(key)
 	}
 	// AuraEffect::HandlePhase remove leg (SpellAuraEffects.cpp:1581-1632):
 	// the 261 aura is already erased above (Unit::_UnapplyAura erases before
@@ -59037,9 +59180,7 @@ type weaponDmgParams struct {
 // weaponDamagePercentMod via ApplyPct. The addPctMods gate decides whether
 // the UNIT_MOD_DAMAGE_* TOTAL_PCT fold rides inside the swing roll
 // (Unit::CalculateDamage, Unit.cpp:2334) — when it is off, C++ defers the
-// pct legs to Unit::MeleeDamageBonusDone, and Go's spellDamagePctDone fold
-// in the damage pipeline covers them instead (the two multiplications
-// distribute over the sum, so deferring is exact).
+// pct legs to Unit::MeleeDamageBonusDone's non-NORMAL 79 max-leg.
 func weaponDmgParamsForSpell(spell wotlk.Spell, casterLevel uint32) weaponDmgParams {
 	p := weaponDmgParams{attType: spellWeaponAttackType(spell), pctMod: 1.0}
 	p.addTotalPct = spell.AttributesEx6&spellAttr6LimitPctDamageMods == 0 && spell.SchoolMask&spellSchoolMaskNormal != 0
@@ -59146,11 +59287,11 @@ func (s *session) normalizedAPMultiplier(ctx context.Context, attType protocol.W
 // pair (RAP + ammo DPS, player_state.go), so only the live-vs-baked RAP delta
 // rides there — adding the full AP leg would double-count it
 // (Unit.cpp:2358-2363 rolls the baked fields directly). TOTAL_VALUE rides
-// meleeDamageDoneFlat, and TOTAL_PCT rides the off-hand 122 fold only when
-// addTotalPct is set — the 79 NORMAL fold stays out because the damage
-// pipeline's spellDamagePctDone applies it once downstream (distributive with
-// C++'s per-piece fold, matching Unit::MeleeDamageBonusDone's NORMAL-school
-// skip, Unit.cpp:8084). Versus auras and armor are not part of CalculateDamage
+// meleeDamageDoneFlat, and TOTAL_PCT (79 NORMAL + 122 + the 0.5 off-hand
+// factor) rides when addTotalPct is set, matching CalculateMinMaxDamage
+// (StatSystem.cpp:556,590) — MeleeDamageBonusDone skips its 79 leg for
+// NORMAL school (Unit.cpp:8040), so no downstream fold covers it. Versus
+// auras and armor are not part of CalculateDamage
 // (they ride the later DealDamage/MeleeDamageBonusTaken legs — the pipeline's
 // melee taken leg covers them), and the 50% off-hand penalty is likewise
 // excluded (Unit::CalculateDamage has no such leg; the swing path applies it
@@ -59197,13 +59338,18 @@ func (s *session) spellWeaponSwingDamage(ctx context.Context, p weaponDmgParams)
 	flat := float64(s.meleeDamageDoneFlat(ctx, p.attType)) + s.meleeEnchantDamageFlat(ctx, p.attType)
 	lo := minDmg + ap/14.0*attackPowerMod + flat
 	hi := maxDmg + ap/14.0*attackPowerMod + flat
-	if p.addTotalPct && p.attType == protocol.OffAttack {
-		offhandPct := 1.0
-		for _, amt := range s.damageDoneAuraAmounts(ctx, auraModOffhandDamagePct, 0, p.attType) {
-			offhandPct *= 1 + float64(amt)/100
+	if p.addTotalPct {
+		// CalculateMinMaxDamage TOTAL_PCT (StatSystem.cpp:556,590):
+		// the 79 NORMAL + 122 product (meleeDamageDonePctMod) and the
+		// 0.5 off-hand factor (Unit.cpp:353) fold the whole base.
+		// MeleeDamageBonusDone skips its 79 leg for NORMAL school
+		// (Unit.cpp:8040), so the fold must land here, not downstream.
+		pct := s.meleeDamageDonePctMod(ctx, p.attType)
+		if p.attType == protocol.OffAttack {
+			pct *= 0.5
 		}
-		lo *= offhandPct
-		hi *= offhandPct
+		lo *= pct
+		hi *= pct
 	}
 	if lo < 0 {
 		lo = 0
@@ -59229,8 +59375,7 @@ func (s *session) spellWeaponSwingDamage(ctx context.Context, p weaponDmgParams)
 // weaponDamagePercentMod. The addPctMods UNIT_MOD_DAMAGE_* TOTAL_PCT fold on
 // fixed_bonus lands inline above when wd.addTotalPct (physical school, no
 // ATTR6 limit); when the fold is off, C++ defers the pct legs to
-// Unit::MeleeDamageBonusDone and Go's spellDamagePctDone covers them by
-// distributivity — see weaponDmgParamsForSpell.
+// Unit::MeleeDamageBonusDone — see weaponDmgParamsForSpell.
 func (s *session) weaponDmgEffectBase(ctx context.Context, spell wotlk.Spell, wd weaponDmgParams) uint32 {
 	base := int64(s.spellWeaponSwingDamage(ctx, wd))
 	fixedBonus := wd.fixedBonus
@@ -59238,11 +59383,13 @@ func (s *session) weaponDmgEffectBase(ctx context.Context, spell wotlk.Spell, wd
 		// Spell::EffectWeaponDmg (SpellEffects.cpp:3426-3432): the addPctMods
 		// UNIT_MOD_DAMAGE_* TOTAL_PCT fold lands on fixed_bonus — the
 		// NORMAL-school SPELL_AURA_MOD_DAMAGE_PERCENT_DONE product with the
-		// CheckAttackFitToAuraRequirement gate, i.e. meleeDamageDonePctMod.
-		// The swing already carries it (baked player damage fields), but the
-		// pipeline's spellDamagePctDone skips the arm for physical weapon
-		// spells, so the fold lands here rather than riding distributivity.
-		if mult := s.meleeDamageDonePctMod(ctx, wd.attType); mult != 1 {
+		// CheckAttackFitToAuraRequirement gate, i.e. meleeDamageDonePctMod,
+		// plus the 0.5 off-hand TOTAL_PCT factor (Unit.cpp:353).
+		mult := s.meleeDamageDonePctMod(ctx, wd.attType)
+		if wd.attType == protocol.OffAttack {
+			mult *= 0.5
+		}
+		if mult != 1 {
 			fixedBonus = int32(float64(fixedBonus) * mult)
 		}
 	}

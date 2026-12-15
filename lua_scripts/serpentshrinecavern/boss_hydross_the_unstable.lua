@@ -42,7 +42,8 @@
 -- (summonBeams, C++ order after ResetThreatList); the 4x
 -- DoSpawnCreature(ENTRY_PURE_SPAWN 22035) arm is PORTED 2026-10-25
 -- (spawnAdds, C++ order after SummonBeams) and SetMeleeDamageSchool
--- (frost) stays out (no bridge); the ApplySpellImmune
+-- (frost) is PORTED (creature:SetMeleeDamageSchool bridge,
+-- strip 225); the ApplySpellImmune
 -- school arms are ported
 -- (below). Clean form: MarkOfHydross 15s then 15s —
 -- DoCastVictim of 38215/38216/38217/38218/38231/40584 by stack
@@ -58,8 +59,8 @@
 -- DeSummonBeams is PORTED 2026-10-24 (despawnBeams, C++ order
 -- after ResetThreatList); the 4x DoSpawnCreature(ENTRY_TAINTED_
 -- SPAWN 22036) arm is PORTED 2026-10-25 (spawnAdds, C++ order after
--- DeSummonBeams) and SetMeleeDamageSchool(nature) stays out
--- (no bridge);
+-- DeSummonBeams) and SetMeleeDamageSchool(nature) is PORTED
+-- (strip 225);
 -- the ApplySpellImmune school arms are PORTED at the switch
 -- points (below). Enrage (both
 -- forms): 27680 10min then 60s, non-triggered self-cast
@@ -73,7 +74,7 @@
 -- 2026-10-24; the adds despawn via despawnAdds, PORTED 2026-10-25
 -- — beams are NOT in Summons);
 -- the instance SetData(NOT_STARTED) arm is PORTED below (the
--- SetMeleeDamageSchool arm has no bridge); the ApplySpellImmune Reset/tick arms are PORTED
+-- SetMeleeDamageSchool arm is PORTED, strip 225); the ApplySpellImmune Reset/tick arms are PORTED
 -- 2026-10-20 (creature:ApplySpellImmune bridge,
 -- lua_creature_events.go); the SetDisplayId arm is ported).
 -- Deliberate deviations (all await engine bridges): the beam pair
@@ -95,8 +96,8 @@
 -- MODEL_CORRUPT/MODEL_CLEAN SetDisplayId swaps are PORTED
 -- 2026-10-20 (handler-surface creature:SetDisplayId bridge,
 -- lua_creature_events.go — C++ arm order, first at both switches
--- and at Reset); no school bridge — SetMeleeDamageSchool
--- unmodeled; the Reset + both form-switch ApplySpellImmune
+-- and at Reset); SetMeleeDamageSchool is PORTED (strip 225,
+-- creature:SetMeleeDamageSchool bridge); the Reset + both form-switch ApplySpellImmune
 -- frost/nature arms are PORTED 2026-10-20 (the karazhan mana-feeder
 -- convention); instance-script model PORTED
 -- (instance_serpent_shrine.lua) — boss admission via the
@@ -334,7 +335,7 @@ local function hydrossTick(creature, guid)
         end
 
         -- PosCheck: switch back to clean form inside the radius.
-        -- The melee-school arm stays out (no bridge); the
+        -- The melee-school arm is PORTED (strip 225); the
         -- SetDisplayId(MODEL_CLEAN 20162) arm is
         -- PORTED 2026-10-20 (C++ arm order — first); the school
         -- immunity arms ride
@@ -356,8 +357,10 @@ local function hydrossTick(creature, guid)
                 creature:ResetAllThreat()
                 summonBeams(creature, guid)
                 spawnAdds(creature, guid, ENTRY_PURE_SPAWN)
-                -- C++ :304-305: clean form is frost-school immune,
-                -- nature explicitly not (IMMUNITY_SCHOOL).
+                -- C++ :303-305: frost melee school; clean form is
+                -- frost-school immune, nature explicitly not
+                -- (IMMUNITY_SCHOOL).
+                creature:SetMeleeDamageSchool(4)
                 creature:ApplySpellImmune(0, 2, 16, true)
                 creature:ApplySpellImmune(0, 2, 8, false)
             end
@@ -387,7 +390,7 @@ local function hydrossTick(creature, guid)
         end
 
         -- PosCheck: switch to corrupted form outside the radius.
-        -- The melee-school arm stays out (no bridge); the
+        -- The melee-school arm is PORTED (strip 225); the
         -- SetDisplayId(MODEL_CORRUPT 20609) arm is
         -- PORTED 2026-10-20 (C++ arm order — first); the school
         -- immunity arms ride
@@ -409,8 +412,10 @@ local function hydrossTick(creature, guid)
                 creature:ResetAllThreat()
                 despawnBeams(guid)
                 spawnAdds(creature, guid, ENTRY_TAINTED_SPAWN)
-                -- C++ :388-389: corrupted form is nature-school immune,
-                -- frost explicitly not (IMMUNITY_SCHOOL).
+                -- C++ :387-389: nature melee school; corrupted form is
+                -- nature-school immune, frost explicitly not
+                -- (IMMUNITY_SCHOOL).
+                creature:SetMeleeDamageSchool(3)
                 creature:ApplySpellImmune(0, 2, 8, true)
                 creature:ApplySpellImmune(0, 2, 16, false)
             end
@@ -516,9 +521,11 @@ local function hydrossReset(event, creature)
     despawnBeams(creature:GetGUIDLow())
     despawnAdds(creature:GetGUIDLow())
     resetState(creature:GetGUIDLow())
-    -- C++ Reset() :140-141: clean-form school immunities (frost-school
-    -- immune, nature explicitly not) — the creature:ApplySpellImmune
-    -- bridge (lua_creature_events.go).
+    -- C++ Reset() :139-141: frost melee school + clean-form school
+    -- immunities (frost-school immune, nature explicitly not) — the
+    -- creature:SetMeleeDamageSchool / ApplySpellImmune bridges
+    -- (lua_creature_events.go).
+    creature:SetMeleeDamageSchool(4)
     creature:ApplySpellImmune(0, 2, 16, true)
     creature:ApplySpellImmune(0, 2, 8, false)
     -- C++ Reset() :143: SetDisplayId(MODEL_CLEAN) — C++ arm order

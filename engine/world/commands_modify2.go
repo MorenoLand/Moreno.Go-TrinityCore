@@ -16,11 +16,11 @@ import (
 // drunk arms. Chunk 2b will cover bit, faction, gender, phase, reputation,
 // the speed sub-table and talentpoints.
 //
-// mount is partial: the CreatureDisplayInfo.dbc gate and MountDisplayID are
-// native, and the SetSpeedRate(MOVE_RUN/MOVE_FLIGHT) legs ride the
-// setGMSpeedRate bridge (movement_speed.go); the Go mount itself stays
-// display-only (no mount aura), so a later aura-driven speed recompute
-// clears the override exactly like C++ UpdateSpeed overwriting m_speed_rate.
+// mount runs Unit::Mount's player legs through playerMount (taxi.go) with
+// no mount aura behind it, and the SetSpeedRate(MOVE_RUN/MOVE_FLIGHT) legs
+// ride the setGMSpeedRate bridge (movement_speed.go), so a later
+// aura-driven speed recompute clears the override exactly like C++
+// UpdateSpeed overwriting m_speed_rate.
 
 // modifyAtof mirrors C atof as used by CheckModifySpeed (cs_modify.cpp:379):
 // the longest leading numeric prefix parses and trailing junk is ignored,
@@ -325,12 +325,14 @@ func (s *session) handleModifyMount(ctx context.Context, args []string) bool {
 	s.notifyModify(target,
 		fmt.Sprintf("You give %s a mount.", target.player.Name),
 		fmt.Sprintf("%s gives you a mount.", s.player.Name))
-	target.player.MountDisplayID = mount
-	target.sendPlayerUpdate()
-	target.sendPlayerCollisionHeight()
 	// C++: Mount(mount) then SetSpeedRate(MOVE_RUN, speed) and
-	// SetSpeedRate(MOVE_FLIGHT, speed) (cs_modify.cpp:541-542). The Go mount
-	// is display-only (no mount aura), so the rates land directly.
+	// SetSpeedRate(MOVE_FLIGHT, speed) (cs_modify.cpp:540-542).
+	// playerMount runs Mount's full player legs (display, collision
+	// height, pet temp-unsummon/arena stun, charmed-NPC stun,
+	// AURA_INTERRUPT_FLAG_MOUNT strip); no mount aura backs it, so the
+	// rates land directly.
+	target.playerMount(ctx, mount)
+	target.sendPlayerUpdate()
 	target.setGMSpeedRate(moveTypeRun, speed)
 	target.setGMSpeedRate(moveTypeFlight, speed)
 	return true

@@ -466,6 +466,12 @@ type playerState struct {
 	MinSecondDamage                 float32
 	MaxSecondDamage                 float32
 	SecondDamageSchool              uint32
+	// Primary weapon schools (1 << Damage[0].DamageType per slot,
+	// Player::GetMeleeDamageSchoolMask Player.cpp:7832-7838):
+	// NORMAL when unarmed, broken, non-weapon or feral.
+	MainhandDamageSchool uint32
+	OffhandDamageSchool  uint32
+	RangedDamageSchool   uint32
 	MinOffhandDamage                float32
 	MaxOffhandDamage                float32
 	// HasOffhandWeapon is Unit::haveOffhandWeapon (Unit.cpp:489-495)
@@ -2597,6 +2603,9 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	state.MinSecondDamage = 0
 	state.MaxSecondDamage = 0
 	state.SecondDamageSchool = spellSchoolMaskNormal
+	state.MainhandDamageSchool = spellSchoolMaskNormal
+	state.OffhandDamageSchool = spellSchoolMaskNormal
+	state.RangedDamageSchool = spellSchoolMaskNormal
 	if !feralForm {
 		state.AttackTime = 2000
 	}
@@ -2726,6 +2735,28 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 			// rows are gated at their assignments.
 			if item.broken() {
 				minDmg, maxDmg = 0, 0
+			}
+			// GetMeleeDamageSchoolMask (Player.cpp:7832-7838) reads the
+			// useable weapon per slot — GetWeaponForAttack(useable=true)
+			// (Player.cpp:10083-10109) returns nil for broken/non-weapon
+			// and, via GetUseableItemByPos -> CanUseAttackType
+			// (Player.cpp:10045-10050, Unit.cpp:2462-2475), for a
+			// disarmed slot; all read NORMAL.
+			if !item.broken() && item.Class == itemClassWeapon && item.DamageType <= 6 {
+				switch slot {
+				case 15:
+					if !disarmedMain {
+						state.MainhandDamageSchool = uint32(1) << item.DamageType
+					}
+				case 16:
+					if !disarmedOffhand {
+						state.OffhandDamageSchool = uint32(1) << item.DamageType
+					}
+				case 17:
+					if !disarmedRanged {
+						state.RangedDamageSchool = uint32(1) << item.DamageType
+					}
+				}
 			}
 			if slot == 15 && !disarmedMain {
 				if minDmg > 0 {
@@ -5683,13 +5714,15 @@ func (s *session) sendPlayerQuestLogUpdate(slot int) {
 // C++ IsMounted() is flag-only (Unit.h:932): the flag follows the mounted
 // aura — and a taxi flight, whose SendDoFlight runs Unit::Mount
 // (TaxiHandler.cpp:115-125) with no mounted aura behind it. A bare
-// .modify-mount display still rides the display field without the flag.
+// .modify-mount/Lua/SmartAI display also sets it (Unit::Mount sets the
+// flag whenever it writes the display); every dismount path zeroes the
+// display before calling, so the flag cannot stick.
 func (s *session) sendPlayerMountUpdate() {
 	if s.player == nil {
 		return
 	}
 	flags := s.player.UnitFlags
-	if s.hasAuraType(spellAuraMounted) || s.isTaxiMounted() {
+	if s.hasAuraType(spellAuraMounted) || s.isTaxiMounted() || s.player.MountDisplayID != 0 {
 		flags |= unitFlagMount
 	} else {
 		flags &^= unitFlagMount

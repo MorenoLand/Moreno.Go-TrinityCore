@@ -2020,7 +2020,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		return channel.ChannelObjectGUID
 	})
 	methods["IsFullHealth"] = luaNoArgs(func() any { return state.MaxHealth > 0 && state.Health >= state.MaxHealth })
-	methods["IsMounted"] = luaNoArgs(func() any { return state.MountDisplayID != 0 })
+	methods["IsMounted"] = luaNoArgs(func() any { return s.isPlayerMounted() })
 	methods["GetMountId"] = luaNoArgs(func() any { return state.MountDisplayID })
 	methods["GetPetGUID"] = luaNoArgs(func() any { return state.PetGUID })
 	// GetPet is Player::GetPet (Player.h): the player's pet from the
@@ -4641,38 +4641,34 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.sendPlayerUpdate()
 		return nil, nil
 	}
-	// Mount is Unit::Mount (Unit.cpp:8310): the
-	// UNIT_FIELD_MOUNTDISPLAYID write plus the MOUNT flag, through
-	// sendPlayerMountUpdate (which derives the flag from the display
-	// and any mounted aura). A 0 display leaves the field untouched,
-	// matching C++'s `if (mount)` gate; the vehicle-kit legs of the
-	// full C++ Mount are N/A (Eluna passes no vehicle id).
-	methods["Mount"] = func(_ context.Context, args []any) ([]any, error) {
+	// Mount is Unit::Mount (Unit.cpp:8310) through playerMount
+	// (taxi.go): the UNIT_FIELD_MOUNTDISPLAYID write under C++'s
+	// `if (mount)` gate, the flag/collision update, the pet and
+	// charmed-NPC legs, and the AURA_INTERRUPT_FLAG_MOUNT strip; the
+	// vehicle-kit leg is N/A (Eluna passes no vehicle id).
+	methods["Mount"] = func(ctx context.Context, args []any) ([]any, error) {
 		displayID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if displayID != 0 {
-			state.MountDisplayID = displayID
-		}
-		s.sendPlayerMountUpdate()
+		s.playerMount(ctx, displayID)
 		return nil, nil
 	}
-	// Dismount is Unit::Dismount (Unit.cpp:8365): the IsMounted
-	// early return, then the mounted-aura strip and the display
-	// clear, in handleCmdDismount's order (the SMSG_DISMOUNT packet
-	// rides the aura-remove path when a mounted aura existed).
+	// Dismount is LuaUnit::Dismount (UnitMethods.h:2020-2028): the
+	// IsMounted early return, Unit::Dismount's legs through
+	// playerDismount (display/flag clear, SMSG_DISMOUNT, vehicle-kit
+	// drop, NOT_MOUNTED strip, pet/charm legs), then
+	// RemoveAurasByType(SPELL_AURA_MOUNTED).
 	methods["Dismount"] = func(_ context.Context, _ []any) ([]any, error) {
 		if !s.isPlayerMounted() {
 			return nil, nil
 		}
+		s.playerDismount()
 		for _, aura := range s.loadedAuras() {
 			if aura != nil && s.server.auraHasEffectType(aura, spellAuraMounted) {
 				s.removeAura(aura.SpellID)
 			}
 		}
-		state.MountDisplayID = 0
-		s.sendPlayerUpdate()
 		return nil, nil
 	}
 	// SetDisplayId is Unit::SetDisplayId (UnitMethods.h:1742): the

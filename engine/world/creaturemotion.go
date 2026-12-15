@@ -484,6 +484,11 @@ type creatureMotion struct {
 	Resistances [7]uint32
 	MinDamage   float32
 	MaxDamage   float32
+	// MeleeDamageSchoolOverride is Creature::SetMeleeDamageSchool
+	// (Creature.cpp:602 template seed, script overrides after): a
+	// nonzero school mask replaces the template dmgschool mask in
+	// creatureMeleeDamageSchoolMask. Zero reads the template.
+	MeleeDamageSchoolOverride uint32
 
 	Health    uint32
 	MaxHealth uint32
@@ -10385,14 +10390,28 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			damage = uint32(dmg)
 		}
 	}
-	// AuraEffect::HandleModDamagePercentDone
-	// (SpellAuraEffects.cpp:4176-4199): the 79 NORMAL-school percent
-	// arm multiplies the flat-adjusted swing damage — the player
-	// twin is meleeDamageDonePctMod (aura_damage.go), applied as
-	// (damage + flat) * pct in executeMeleeSwing.
-	if pct := s.creatureAuraDamageDonePct(creatureAuraKeyForMotion(motion)); pct != 1.0 {
-		damage = uint32(float64(damage) * pct)
+	// CalculateMeleeDamage (Unit.cpp:1227-1237): addPctMods is the
+	// component school's NORMAL bit — an elemental dmgschool drops
+	// the TOTAL_PCT fold and takes MeleeDamageBonusDone's 79 max-leg
+	// instead; flat 13 rides either way.
+	swingSchool := s.creatureMeleeDamageSchoolMask(ctx, motion)
+	if swingSchool&spellSchoolMaskNormal != 0 {
+		// AuraEffect::HandleModDamagePercentDone
+		// (SpellAuraEffects.cpp:4176-4199): the 79 NORMAL-school percent
+		// arm multiplies the flat-adjusted swing damage — the player
+		// twin is meleeDamageDonePctMod (aura_damage.go), applied as
+		// (damage + flat) * pct in executeMeleeSwing.
+		if pct := s.creatureAuraDamageDonePct(creatureAuraKeyForMotion(motion)); pct != 1.0 {
+			damage = uint32(float64(damage) * pct)
+		}
 	}
+	// MeleeDamageBonusDone (Unit.cpp:1236,7996): flat 59 + APbonus,
+	// versus 168/303, and the non-NORMAL 79 leg, ahead of Taken.
+	swingAttType := protocol.BaseAttack
+	if offhand {
+		swingAttType = protocol.OffAttack
+	}
+	damage = s.meleeDamageBonusDoneCreature(ctx, motion, nil, damage, swingAttType, swingSchool, target.GUID)
 	// AutoBalance_UnitScript::ModifyMeleeDamage analog. The victim
 	// split is declared here, ahead of the armor leg that used to
 	// dereference target.Sess unconditionally below.
@@ -10418,19 +10437,21 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// (269) clawback reads the creature's own aura store.
 	if damage > 0 {
 		attackerKey := creatureAuraKeyForMotion(motion)
-		ignoreResist := creatureAuraModifiersByMiscMask(s, attackerKey, spellAuraModIgnoreTargetResist, spellSchoolMaskNormal)
-		damage, _ = s.applyMeleeDamageTaken(damage, spellSchoolMaskNormal, ignoreResist, target.GUID, combatTarget{
+		ignoreResist := creatureAuraModifiersByMiscMask(s, attackerKey, spellAuraModIgnoreTargetResist, swingSchool)
+		damage, _ = s.applyMeleeDamageTaken(damage, swingSchool, ignoreResist, target.GUID, combatTarget{
 			GUID: target.GUID, Map: target.Map, InstanceID: target.InstanceID,
 		}, false, true)
 	}
-	if isPlayerVictim && target.Sess.player.Armor > 0 {
+	// IsDamageReducedByArmor (Unit.cpp:1618-1622): elemental
+	// dmgschool swings skip armor entirely.
+	if swingSchool&spellSchoolMaskNormal != 0 && isPlayerVictim && target.Sess.player.Armor > 0 {
 		armor := float64(target.Sess.player.Armor)
 		// The attacker's 123/269 ignore-resist arms run on the
 		// creature auto-swing path (Unit.cpp:1632-1650, null
 		// spellInfo).
 		armor = s.creatureIgnoreTargetResistArmor(creatureAuraKeyForMotion(motion), armor)
 		damage = calcArmorReducedDamage(armor, uint8(motion.Level), target.Sess.player.Level, damage)
-	} else if !isPlayerVictim {
+	} else if swingSchool&spellSchoolMaskNormal != 0 && !isPlayerVictim {
 		// Creature victims fold their live armor the same way the
 		// spell twin does (liveCreatureArmor + ignore-resist arms).
 		if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
@@ -10617,14 +10638,14 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// gate — the flag alone would let it crush.
 	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, false, isPlayerVictim, false, motion.FlagsExtra&0x00000020 != 0, motion.UnitFlags&unitFlagPlayerControlled == 0 && !motion.ControlledByPlayer, victimSitting, false, canBlock, canParry, canDodge, critReductionBP, 0, 0, s.creatureExpertiseReductionBP(attackerKey), victimDodgeBP, s.creatureDodgeReductionBP(attackerKey)+s.creatureEnemyDodgeBP(attackerKey), s.creatureExpertiseReductionBP(attackerKey), victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
 	if isPlayerVictim && target.Sess != nil {
-		if target.Sess.isImmuneToDamage(1) {
+		if target.Sess.isImmuneToDamage(swingSchool) {
 			outcome = protocol.MeleeHitImmune
 			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
 			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
 			hitInfo = protocol.HitInfoNormalSwing
 			targetState = protocol.VictimStateIsImmune
 		}
-	} else if creatureImmuneToDamage(s, creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, 1) {
+	} else if creatureImmuneToDamage(s, creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, swingSchool) {
 		// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): the physical
 		// immune check runs on any victim ahead of the outcome roll.
 		outcome = protocol.MeleeHitImmune
@@ -10817,8 +10838,8 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	if damage > 0 && isPlayerVictim {
 		// Unit::CalcAbsorbResist (Unit.cpp:1839-1857): the creature
 		// attacker's MOD_TARGET_ABSORB_SCHOOL (194) pct bypasses absorbs.
-		bypass := absorbIgnoreBypass(damage, s.creatureAbsorbIgnorePct(creatureAuraKeyForMotion(motion), 1))
-		absorbed, rem := target.Sess.applyAbsorptionShields(damage-bypass, 1)
+		bypass := absorbIgnoreBypass(damage, s.creatureAbsorbIgnorePct(creatureAuraKeyForMotion(motion), swingSchool))
+		absorbed, rem := target.Sess.applyAbsorptionShields(damage-bypass, uint8(swingSchool))
 		absorbedDmg = absorbed
 		damage = rem + bypass
 		if rem == 0 && absorbed > 0 && bypass == 0 {
@@ -10833,8 +10854,8 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		// not the victim's — the attacker key, as in the player-victim
 		// twin above.
 		victimKey := creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}
-		bypass := absorbIgnoreBypass(damage, s.creatureAbsorbIgnorePct(creatureAuraKeyForMotion(motion), 1))
-		absorbed, rem := s.applyCreatureAbsorptionShields(victimKey, damage-bypass, 1)
+		bypass := absorbIgnoreBypass(damage, s.creatureAbsorbIgnorePct(creatureAuraKeyForMotion(motion), swingSchool))
+		absorbed, rem := s.applyCreatureAbsorptionShields(victimKey, damage-bypass, uint8(swingSchool))
 		absorbedDmg = absorbed
 		damage = rem + bypass
 		if rem == 0 && absorbed > 0 && bypass == 0 {
@@ -17287,7 +17308,19 @@ func (s *Server) scaledEffectValue(spell wotlk.Spell, effect wotlk.SpellEffect, 
 }
 
 func creatureSpellDamage(s *Server, spell wotlk.Spell, casterLevel uint32, controlledByPlayer bool, overrides map[int]int32, m *creatureMotion) (uint32, uint32, bool) {
-	var damage, leechDamage uint32
+	damage, _, leechDamage, found := creatureSpellDamageComponents(s, spell, casterLevel, controlledByPlayer, overrides, m)
+	return damage, leechDamage, found
+}
+
+// creatureSpellDamageComponents is creatureSpellDamage with the
+// weapon-damage component reported separately: C++ funnels the
+// school/leech effects through SpellDamageBonusDone/Taken and the
+// weapon effects through MeleeDamageBonusDone/Taken
+// (SpellEffects.cpp:322 vs :3171), merging only into m_damage, so
+// the done/taken call sites need the split. Returns (total,
+// weaponComponent, leechComponent, found).
+func creatureSpellDamageComponents(s *Server, spell wotlk.Spell, casterLevel uint32, controlledByPlayer bool, overrides map[int]int32, m *creatureMotion) (uint32, uint32, uint32, bool) {
+	var damage, leechDamage, weaponDamage uint32
 	found := false
 	// Spell::EffectWeaponDmg (SpellEffects.cpp:3171-3469) accumulation:
 	// fixedBonus sums the 58/17/121 CalcValues, pctMod compounds the 31
@@ -17389,12 +17422,23 @@ func creatureSpellDamage(s *Server, spell wotlk.Spell, casterLevel uint32, contr
 		// legs to Unit::MeleeDamageBonusDone and CalculateDamage
 		// re-derives without the fold (Unit.cpp:2334).
 		addPctMods := spell.AttributesEx6&spellAttr6LimitPctDamageMods == 0 && spell.SchoolMask&spellSchoolMaskNormal != 0
-		if addPctMods {
-			if m != nil && m.DamageMainhandPct != 0 && m.DamageMainhandPct != 1.0 {
-				fixedBonus = int32(float64(fixedBonus) * m.DamageMainhandPct)
+		attType := spellWeaponAttackType(spell)
+		if addPctMods && m != nil {
+			// TOTAL_PCT on fixed_bonus (SpellEffects.cpp:3415-3431):
+			// 79 NORMAL product, 122 + 0.5 on the off hand, and the
+			// script mainhand multiplier.
+			mult := s.creatureAuraDamageDonePct(creatureAuraKeyForMotion(m))
+			if attType == protocol.OffAttack {
+				for _, amt := range creatureAuraModifiersUnmasked(s, creatureAuraKeyForMotion(m), auraModOffhandDamagePct) {
+					mult *= 1 + float64(amt)/100
+				}
+				mult *= 0.5
+			} else if m.DamageMainhandPct != 0 && m.DamageMainhandPct != 1.0 {
+				mult *= m.DamageMainhandPct
 			}
+			fixedBonus = int32(float64(fixedBonus) * mult)
 		}
-		wd := int64(creatureWeaponDamageRoll(m, casterLevel, addPctMods))
+		wd := int64(creatureWeaponDamageRoll(s, m, casterLevel, attType, addPctMods))
 		// "Sequence is important" (SpellEffects.cpp:3440): each
 		// 58/17/121 effect adds the total fixed_bonus, each 31 effect
 		// multiplies by the compounded weaponDamagePercentMod.
@@ -17410,8 +17454,9 @@ func creatureSpellDamage(s *Server, spell wotlk.Spell, casterLevel uint32, contr
 			wd = 0
 		}
 		damage += uint32(wd)
+		weaponDamage = uint32(wd)
 	}
-	return damage, leechDamage, found
+	return damage, weaponDamage, leechDamage, found
 }
 
 // creatureWeaponDamageRoll mirrors Unit::CalculateDamage (Unit.cpp:2334)
@@ -17419,17 +17464,16 @@ func creatureSpellDamage(s *Server, spell wotlk.Spell, casterLevel uint32, contr
 // UNIT_FIELD_MINDAMAGE/MAXDAMAGE range — Go's motion.Min/MaxDamage, the
 // same roll the melee swing uses (executeCreatureMeleeSwing), with the
 // same level-based fallback when the template range is unset. The
-// TOTAL_PCT fold rides the roll like the fields (UpdateDamagePhysical,
-// StatSystem.cpp:1508-1555) when addPctMods holds; without it C++
-// re-derives the base without the fold (Unit::CalculateDamage,
-// Unit.cpp:2334). The 13/79 MeleeDamageBonusDone folds stay out
-// — they ride the later pipeline legs in C++, which this path does not
-// model for any spell type. The normalized re-derivation
+// TOTAL_PCT fold (79 NORMAL + 122/0.5 off hand + script mainhand pct)
+// rides when addPctMods holds; without it C++ re-derives the base
+// without the fold (Unit::CalculateDamage, Unit.cpp:2334) and
+// MeleeDamageBonusDone's non-NORMAL 79 leg covers the pct downstream.
+// Flat 13 TOTAL_VALUE rides either way. The normalized re-derivation
 // (Creature::CalculateMinMaxDamage, StatSystem.cpp:1075) collapses to the
 // same roll for creatures: GetAPMultiplier returns attackTime/1000 for
 // non-players regardless of normalized, and BaseVariance has no Go model
 // (template default 1.0).
-func creatureWeaponDamageRoll(m *creatureMotion, casterLevel uint32, addPctMods bool) uint32 {
+func creatureWeaponDamageRoll(s *Server, m *creatureMotion, casterLevel uint32, attType protocol.WeaponAttackType, addPctMods bool) uint32 {
 	if m == nil {
 		return 0
 	}
@@ -17454,6 +17498,39 @@ func creatureWeaponDamageRoll(m *creatureMotion, casterLevel uint32, addPctMods 
 			hi = lo + 1
 		}
 	}
+	// Creature::CalculateMinMaxDamage (StatSystem.cpp:1075-1160):
+	// ((weapon + AP base) + TOTAL_VALUE flat 13) * TOTAL_PCT. The AP
+	// base rides the motion range already (template damage); flat 13
+	// lands regardless of addPctMods, TOTAL_PCT only with it.
+	if s != nil {
+		flat := float64(s.creatureAuraDamageDoneFlat(creatureAuraKeyForMotion(m)))
+		lo += flat
+		hi += flat
+	}
+	if addPctMods {
+		mult := 1.0
+		if s != nil {
+			mult = s.creatureAuraDamageDonePct(creatureAuraKeyForMotion(m))
+		}
+		if attType == protocol.OffAttack {
+			if s != nil {
+				for _, amt := range creatureAuraModifiersUnmasked(s, creatureAuraKeyForMotion(m), auraModOffhandDamagePct) {
+					mult *= 1 + float64(amt)/100
+				}
+			}
+			mult *= 0.5
+		} else if m.DamageMainhandPct != 0 && m.DamageMainhandPct != 1.0 {
+			mult *= m.DamageMainhandPct
+		}
+		lo *= mult
+		hi *= mult
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi < lo {
+		hi = lo
+	}
 	roll := lo
 	if hi > lo {
 		// Unit::CalculateDamage (Unit.cpp:2383): discrete urand over
@@ -17461,11 +17538,6 @@ func creatureWeaponDamageRoll(m *creatureMotion, casterLevel uint32, addPctMods 
 		loI, hiI := uint32(lo), uint32(hi)
 		if hiI > loI {
 			roll = float64(loI + uint32(rand.Intn(int(hiI-loI)+1)))
-		}
-	}
-	if addPctMods {
-		if pct := m.DamageMainhandPct; pct != 0 && pct != 1.0 {
-			roll *= pct
 		}
 	}
 	if roll < 0 {

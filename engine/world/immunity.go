@@ -47,6 +47,15 @@ const (
 	immunityOpDispel   uint32 = 4 // IMMUNITY_DISPEL: DispelType
 	immunityOpMechanic uint32 = 5 // IMMUNITY_MECHANIC: Mechanics
 	immunityOpID       uint32 = 6 // IMMUNITY_ID: spell id
+	// immunityOpRemovedBit marks a tombstone row: a script
+	// ApplySpellImmune(0, op, type, false) removal of a spell-id-0 row
+	// (Unit.cpp:8272-8280) also erases the flags_extra rows
+	// Creature::LoadFromDB writes with spell id 0 (Creature.cpp:636-637,
+	// 1185-1186), which Go derives from stats.FlagsExtra instead of
+	// storing — the tombstone is how the derived arms learn the row was
+	// removed (Supremus/Gurtogg/Deathwhisper taunt phases). It rides a
+	// high-bit op key so presence folds on the real op never see it.
+	immunityOpRemovedBit uint32 = 1 << 31
 
 	mechanicPolymorph uint32 = 17 // MECHANIC_POLYMORPH (SharedDefines.h:1374)
 )
@@ -698,6 +707,10 @@ func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, re
 			}
 			auraSpell, found, err := s.server.Data.Spell(aura.SpellID)
 			if err != nil || !found {
+				if auraMechanicImmuneMask(aura, wotlk.Spell{}, false)&(1<<spell.Mechanic) != 0 {
+					mechanicImmune = true
+					break
+				}
 				continue
 			}
 			if auraMechanicImmuneMask(aura, auraSpell, found)&(1<<spell.Mechanic) != 0 {
@@ -1487,7 +1500,7 @@ func snapshotMechanic147Grants(spell wotlk.Spell, effMask uint32) (auraTypes []u
 func (s *session) immuneAuraSnapshotLocked() []immuneAura {
 	var auras []immuneAura
 	for _, aura := range s.activeAuras {
-		if aura == nil {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		switch aura.AuraType {
@@ -1575,10 +1588,19 @@ func immunedToSpellEffectEval(spell wotlk.Spell, effIndex int, target, caster *s
 				continue
 			}
 			if target.server == nil || target.server.Data == nil {
+				if a.misc >= 1 && a.misc <= 31 && uint32(a.misc) == eff.Mechanic {
+					return true
+				}
 				continue
 			}
 			auraSpell, found, err := target.server.Data.Spell(a.spellID)
 			if err != nil || !found {
+				// Stored-leg fallback (auraMechanicImmuneMask's): an
+				// unresolvable granting spell still grants its misc
+				// mechanic, as the 37/38 stored legs grant theirs.
+				if a.misc >= 1 && a.misc <= 31 && uint32(a.misc) == eff.Mechanic {
+					return true
+				}
 				continue
 			}
 			if snapshotMechanicMask(auraSpell, a.effMask)&(1<<eff.Mechanic) != 0 {
@@ -1607,6 +1629,12 @@ func immunedToSpellEffectEval(spell wotlk.Spell, effIndex int, target, caster *s
 		}
 		for _, a := range auras {
 			if a.auraType == spellAuraStateImmunity && a.misc == int32(eff.Aura) { // IMMUNITY_STATE (SpellInfo.cpp:2913)
+				return true
+			}
+			// PvP trinket / Every Man for Himself 77 carve-out inserts
+			// SPELL_AURA_USE_NORMAL_MOVEMENT_SPEED (SpellInfo.cpp:2752-2757).
+			if a.auraType == spellAuraMechanicImmunity && eff.Aura == spellAuraUseNormalMovementSpeed &&
+				(a.spellID == 42292 || a.spellID == 59752) {
 				return true
 			}
 			// 147 AuraTypeImmune inserts (SpellInfo.cpp:2594-2742) also land
@@ -1691,6 +1719,13 @@ func immunityInfoForEffect(spell wotlk.Spell, effIndex int) spellEffectImmunityI
 		}
 		for _, s := range spellEffects {
 			info.spellEffects[s] = true
+		}
+	case spellAuraMechanicImmunity:
+		// PvP trinket / Every Man for Himself insert
+		// SPELL_AURA_USE_NORMAL_MOVEMENT_SPEED into AuraTypeImmune
+		// alongside the mechanic mask (SpellInfo.cpp:2752-2757).
+		if spell.ID == 42292 || spell.ID == 59752 {
+			info.auraTypes[spellAuraUseNormalMovementSpeed] = true
 		}
 	}
 	return info
@@ -1843,6 +1878,10 @@ func dispelAurasOnImmunityApply(target *session, spell wotlk.Spell, eff wotlk.Sp
 	case spellAuraMechanicImmunityMask:
 		types, _ := mechanicMask147Grants(spell.ID, eff)
 		auraTypes = append(auraTypes, types...)
+	case spellAuraMechanicImmunity:
+		if spell.ID == 42292 || spell.ID == 59752 {
+			auraTypes = append(auraTypes, spellAuraUseNormalMovementSpeed)
+		}
 	}
 	if schoolMask == 0 && mechanicMask == 0 && dispelImmune == 0 && len(auraTypes) == 0 {
 		return
@@ -1925,6 +1964,10 @@ func (s *Server) dispelCreatureAurasOnImmunityApply(key creatureAuraKey, spell w
 	case spellAuraMechanicImmunityMask:
 		types, _ := mechanicMask147Grants(spell.ID, eff)
 		auraTypes = append(auraTypes, types...)
+	case spellAuraMechanicImmunity:
+		if spell.ID == 42292 || spell.ID == 59752 {
+			auraTypes = append(auraTypes, spellAuraUseNormalMovementSpeed)
+		}
 	}
 	if schoolMask == 0 && mechanicMask == 0 && dispelImmune == 0 && len(auraTypes) == 0 {
 		return
@@ -2084,6 +2127,14 @@ func scriptImmuneHas(rows map[uint64][]uint32, op, immType uint32) bool {
 	return len(rows[uint64(op)<<32|uint64(immType)]) > 0
 }
 
+// scriptImmuneRemoved reports whether a script ApplySpellImmune(0, op,
+// type, false) tombstone is recorded (see immunityOpRemovedBit): the
+// derived flags_extra arms consult it so a removed spell-id-0 row stops
+// granting, exactly as the C++ equal_range erase removes the stored row.
+func scriptImmuneRemoved(rows map[uint64][]uint32, op, immType uint32) bool {
+	return len(rows[uint64(op|immunityOpRemovedBit)<<32|uint64(immType)]) > 0
+}
+
 // playerSpellImmunityMasks mirrors Unit::GetSchoolImmunityMask /
 // GetMechanicImmunityMask (Unit.cpp:7922-7955) for the player caster: the
 // raw OR of the m_spellImmune[IMMUNITY_SCHOOL] keys and the (1<<mechanic)
@@ -2208,8 +2259,11 @@ func (srv *Server) removeCreatureSpellImmuneRows(key creatureAuraKey, op, immTyp
 	srv.motionMu.Lock()
 	defer srv.motionMu.Unlock()
 	motion := srv.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
-	if motion == nil || motion.ScriptSpellImmune == nil {
+	if motion == nil {
 		return
+	}
+	if motion.ScriptSpellImmune == nil {
+		motion.ScriptSpellImmune = map[uint64][]uint32{}
 	}
 	k := uint64(op)<<32 | uint64(immType)
 	ids := motion.ScriptSpellImmune[k]
@@ -2223,6 +2277,12 @@ func (srv *Server) removeCreatureSpellImmuneRows(key creatureAuraKey, op, immTyp
 		delete(motion.ScriptSpellImmune, k)
 	} else {
 		motion.ScriptSpellImmune[k] = kept
+	}
+	if grantingSpellID == 0 {
+		tk := uint64(op|immunityOpRemovedBit)<<32 | uint64(immType)
+		if len(motion.ScriptSpellImmune[tk]) == 0 {
+			motion.ScriptSpellImmune[tk] = []uint32{0}
+		}
 	}
 }
 
@@ -2521,7 +2581,7 @@ func (s *Server) creatureImmuneAuraApplySchoolMask(key creatureAuraKey) uint32 {
 	defer s.auraMu.Unlock()
 	var mask uint32
 	for _, aura := range s.activeCreatureAuras[key] {
-		if aura == nil {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		if aura.AuraType == spellAuraModImmuneAuraApplySchool {
@@ -2564,11 +2624,12 @@ func creatureLiveMechanicImmunityMasks(srv *Server, key creatureAuraKey) (uint32
 	var mask uint32
 	effectGrants := make(map[uint32]bool)
 	for _, aura := range srv.activeCreatureAuras[key] {
-		if aura == nil {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		auraSpell, found, err := srv.Data.Spell(aura.SpellID)
 		if err != nil || !found {
+			mask |= auraMechanicImmuneMask(aura, wotlk.Spell{}, false)
 			continue
 		}
 		// Mask-gated, not stored-type: a 77/147 effect that is not the
@@ -2609,7 +2670,7 @@ func creatureLiveEffectStateImmunity(srv *Server, key creatureAuraKey) (map[uint
 	effectGrants := make(map[uint32]bool)
 	stateGrants := make(map[uint32]bool)
 	for _, aura := range srv.activeCreatureAuras[key] {
-		if aura == nil {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		switch aura.AuraType {
@@ -2617,6 +2678,10 @@ func creatureLiveEffectStateImmunity(srv *Server, key creatureAuraKey) (map[uint
 			effectGrants[uint32(aura.MiscValue)] = true
 		case spellAuraStateImmunity:
 			stateGrants[uint32(aura.MiscValue)] = true
+		case spellAuraMechanicImmunity:
+			if aura.SpellID == 42292 || aura.SpellID == 59752 {
+				stateGrants[spellAuraUseNormalMovementSpeed] = true
+			}
 		}
 		// A record keeps only its first effect's stored type/misc, so a
 		// 37/38/147 effect that is not the first aura effect never
@@ -2638,6 +2703,10 @@ func creatureLiveEffectStateImmunity(srv *Server, key creatureAuraKey) (map[uint
 				effectGrants[uint32(eff.MiscValue)] = true
 			case spellAuraStateImmunity:
 				stateGrants[uint32(eff.MiscValue)] = true
+			case spellAuraMechanicImmunity:
+				if auraSpell.ID == 42292 || auraSpell.ID == 59752 {
+					stateGrants[spellAuraUseNormalMovementSpeed] = true
+				}
 			case spellAuraMechanicImmunityMask:
 				auraTypes, _ := mechanicMask147Grants(auraSpell.ID, eff)
 				for _, at := range auraTypes {
@@ -2669,7 +2738,7 @@ func creatureLiveDispelImmune(srv *Server, key creatureAuraKey, dispelType uint3
 	srv.auraMu.Lock()
 	defer srv.auraMu.Unlock()
 	for _, aura := range srv.activeCreatureAuras[key] {
-		if aura == nil {
+		if aura == nil || aura.Stopped {
 			continue
 		}
 		if aura.AuraType == spellAuraDispelImmunity && uint32(aura.MiscValue) == dispelType {
@@ -2727,8 +2796,8 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 	// effects, effects whose first implicit target is the caster,
 	// TARGET_CHECK_ENTRY area effects (Go models the entry-area target
 	// ids 7/8 via isEntryAreaTargetType), and the stoneclaw-absorb /
-	// sentry-bind-sight spells. The aura switch requires an aura effect
-	// (SpellEffectInfo::IsAura, SpellInfo.cpp:370-373).
+	// sentry-bind-sight spells. The aura switch is a raw ApplyAuraName
+	// switch in C++ (Totem.cpp:196-202), not IsAura-gated.
 	if isTotem {
 		if eff.Effect != spellEffectDummy && eff.Effect != spellEffectScriptEffect &&
 			spellIsPositive(spell) && eff.ImplicitTargetA != targetUnitCaster &&
@@ -2736,11 +2805,9 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 			spell.ID != sentryStoneclawSpellID && spell.ID != sentryBindSightSpellID {
 			return true
 		}
-		if spellEffectIsAuraEffect(eff) {
-			switch eff.Aura {
-			case spellAuraPeriodicDamage, spellAuraPeriodicLeech, spellAuraModFear, spellAuraTransform:
-				return true
-			}
+		switch eff.Aura {
+		case spellAuraPeriodicDamage, spellAuraPeriodicLeech, spellAuraModFear, spellAuraTransform:
+			return true
 		}
 	}
 	// Creature: mechanical creatures are immune to SPELL_EFFECT_HEAL.
@@ -2771,11 +2838,13 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 	// IMMUNITY_EFFECT (Unit.cpp:7962-7966): the NO_TAUNT flags_extra arm
 	// (Creature.cpp:634-638) and the knockback-immunity arm
 	// (Creature.cpp:1184-1187).
-	if stats.FlagsExtra&creatureFlagExtraNoTaunt != 0 && eff.Effect == spellEffectAttackMe {
+	if stats.FlagsExtra&creatureFlagExtraNoTaunt != 0 && eff.Effect == spellEffectAttackMe &&
+		!scriptImmuneRemoved(scriptRows, immunityOpEffect, spellEffectAttackMe) {
 		return true
 	}
 	if stats.FlagsExtra&creatureFlagExtraImmunityKnockback != 0 &&
-		(eff.Effect == spellEffectKnockBack || eff.Effect == spellEffectKnockBackDest) {
+		(eff.Effect == spellEffectKnockBack || eff.Effect == spellEffectKnockBackDest) &&
+		!scriptImmuneRemoved(scriptRows, immunityOpEffect, eff.Effect) {
 		return true
 	}
 	// IMMUNITY_MECHANIC (Unit.cpp:7968-7973): the template mask stores bit
@@ -2792,10 +2861,11 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 		return true
 	}
 	// IMMUNITY_STATE (Unit.cpp:7977-7989): the NO_TAUNT arm's MOD_TAUNT
-	// row, gated to aura effects (IsAura, SpellInfo.cpp:370-373) like
-	// the player pre-arm.
+	// row — the Unit arm tests ApplyAuraName raw, with no IsAura gate
+	// (unlike Player::IsImmunedToSpellEffect's pre-arm, Player.cpp:2018).
 	if spell.AttributesEx3&spellAttr3IgnoreHitResult == 0 && eff.Aura != 0 {
-		if stats.FlagsExtra&creatureFlagExtraNoTaunt != 0 && eff.Aura == spellAuraModTaunt && spellEffectIsAuraEffect(eff) {
+		if stats.FlagsExtra&creatureFlagExtraNoTaunt != 0 && eff.Aura == spellAuraModTaunt &&
+			!scriptImmuneRemoved(scriptRows, immunityOpState, spellAuraModTaunt) {
 			return true
 		}
 		// IMMUNITY_STATE script row (Unit.cpp:7977-7980): the aura id

@@ -880,6 +880,119 @@ func setCreatureDisplayID(ctx context.Context, s *Server, m *creatureMotion, id 
 	s.broadcastCreatureValuesUpdateInInstance(m.Map, m.InstanceID, m.GUID, fields)
 }
 
+// creatureMount runs Unit::Mount's creature legs (Unit.cpp:8310-8362; the
+// vehicle/pet/charm/collision legs are player-only): the display write
+// under C++'s `if (mount)` gate, UNIT_FLAG_MOUNT, then
+// RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_MOUNT). Shared by the
+// Lua Mount bridges, SMART_ACTION_MOUNT_TO_ENTRY_OR_MODEL, and the
+// SPELL_AURA_MOUNTED creature apply leg. MountKnown/UnitFlagsKnown latch
+// the writes into the values update, mirroring the EmoteState bridge.
+func (s *Server) creatureMount(motion *creatureMotion, displayID uint32) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	if displayID != 0 {
+		motion.Mount = displayID
+	}
+	motion.UnitFlags |= unitFlagMount
+	motion.UnitFlagsKnown = true
+	motion.MountKnown = true
+	s.motionMu.Unlock()
+	s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagMount)
+}
+
+// creatureDismount runs Unit::Dismount's creature legs (Unit.cpp:8365-8415;
+// the collision/vehicle/pet/charm legs are player-only): the IsMounted
+// early return, display + flag clear, the SMSG_DISMOUNT broadcast, then
+// RemoveAurasWithInterruptFlags(AURA_INTERRUPT_FLAG_NOT_MOUNTED). Returns
+// whether the legs ran.
+func (s *Server) creatureDismount(motion *creatureMotion) bool {
+	if s == nil || motion == nil {
+		return false
+	}
+	s.motionMu.Lock()
+	if motion.UnitFlags&unitFlagMount == 0 { // not IsMounted
+		s.motionMu.Unlock()
+		return false
+	}
+	motion.Mount = 0
+	motion.UnitFlags &^= unitFlagMount
+	motion.UnitFlagsKnown = true
+	motion.MountKnown = true
+	mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
+	guid := motion.GUID
+	s.motionMu.Unlock()
+	packet := protocol.NewBuffer(packedGUIDSize(guid))
+	packet.WritePackedGUID(guid)
+	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DISMOUNT), packet.Bytes(), mapID, instanceID, x, y, z, phase)
+	s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagNotMounted)
+	return true
+}
+
+// applyCreatureMountedAura is AuraEffect::HandleAuraMounted's apply leg
+// (SpellAuraEffects.cpp:2584-2616) for a creature target: the mount
+// display resolves from the aura MiscValue creature entry
+// (ObjectMgr::ChooseDisplayId + the 50% GetCreatureModelRandomGender
+// other-gender swap), the festive Holiday Mount 62061 entry swap reads
+// the target's live aura set, a summon-vehicle mount spell shows no model
+// (display 0, flag still set), and Unit::Mount runs through
+// creatureMount. The vehicle-kit leg is player-only in C++ and stays out.
+func (s *Server) applyCreatureMountedAura(ctx context.Context, motion *creatureMotion, spellID uint32, miscValue int32) {
+	if s == nil || motion == nil {
+		return
+	}
+	entry := uint32(miscValue)
+	if s.creatureHasAura(motion, 62061) {
+		entry = 15665
+		if s.Data != nil {
+			if sp, found, err := s.Data.Spell(spellID); err == nil && found && spellHasAura(sp, spellAuraModIncreaseMountedFlightSpeed) {
+				entry = 24906
+			}
+		}
+	}
+	summonVehicle := false
+	if s.Data != nil {
+		if sp, found, err := s.Data.Spell(spellID); err == nil && found {
+			for _, eff := range sp.Effects {
+				if eff.Effect == spellEffectSummon && eff.MiscValue == miscValue {
+					summonVehicle = true
+					break
+				}
+			}
+		}
+	}
+	var displayID uint32
+	if !summonVehicle && entry != 0 {
+		if chosen, ok := s.smartChooseDisplayID(ctx, entry); ok {
+			displayID = chosen
+			if displayID != 0 && s.WorldStore != nil && s.WorldStore.DB != nil {
+				var otherGender uint32
+				if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT DisplayID_Other_Gender FROM creature_model_info WHERE DisplayID = ?", displayID).Scan(&otherGender); err == nil && otherGender != 0 && rand.Intn(2) == 0 {
+					displayID = otherGender
+				}
+			}
+		}
+	}
+	s.creatureMount(motion, displayID)
+}
+
+// removeCreatureMountedAura is AuraEffect::HandleAuraMounted's remove leg
+// (SpellAuraEffects.cpp:2618-2625) for a creature target: Dismount, then
+// the REAL-mode nested RemoveAurasByType(SPELL_AURA_MOUNTED) strips every
+// remaining mounted aura. The nested removals re-enter here through
+// removeCreatureAuraWithMode, but the flag is already clear so
+// creatureDismount early-returns and the strip terminates.
+func (s *Server) removeCreatureMountedAura(key creatureAuraKey) {
+	if s == nil {
+		return
+	}
+	if motion := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); motion != nil {
+		s.creatureDismount(motion)
+	}
+	s.removeCreatureAurasByType(key, spellAuraMounted)
+}
+
 func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	if s == nil || motion == nil {
 		return nil
@@ -8263,7 +8376,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				}
 			}
 			motion.ScriptSpellImmune[key] = append(motion.ScriptSpellImmune[key], spellID)
-		} else if motion.ScriptSpellImmune != nil {
+		} else {
+			if motion.ScriptSpellImmune == nil {
+				motion.ScriptSpellImmune = map[uint64][]uint32{}
+			}
 			ids := motion.ScriptSpellImmune[key]
 			kept := ids[:0]
 			for _, id := range ids {
@@ -8276,69 +8392,71 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			} else {
 				motion.ScriptSpellImmune[key] = kept
 			}
+			if spellID == 0 {
+				tk := uint64(op|immunityOpRemovedBit)<<32 | uint64(immType)
+				if len(motion.ScriptSpellImmune[tk]) == 0 {
+					motion.ScriptSpellImmune[tk] = []uint32{0}
+				}
+			}
 		}
+		s.motionMu.Unlock()
+		return nil, nil
+	}
+	// SetMeleeDamageSchool is Creature::SetMeleeDamageSchool
+	// (Creature.h:163): stamps the dmgschool override the swing
+	// school reads (creatureMeleeDamageSchoolMask); the argument is
+	// a SpellSchools value, stored as its mask.
+	methods["SetMeleeDamageSchool"] = func(_ context.Context, args []any) ([]any, error) {
+		school, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if school > 6 {
+			return nil, fmt.Errorf("SetMeleeDamageSchool supports schools 0-6, got %d", school)
+		}
+		s.motionMu.Lock()
+		motion.MeleeDamageSchoolOverride = uint32(1) << school
 		s.motionMu.Unlock()
 		return nil, nil
 	}
 	// GetMountId is Unit::GetMountID (Unit.h:933): the
 	// UNIT_FIELD_MOUNTDISPLAYID read over the live motion Mount slot
-	// (Mount/Dismount write it); unmounted creatures read 0.
+	// (creatureMount/creatureDismount write it); unmounted creatures
+	// read 0.
 	methods["GetMountId"] = luaNoArgs(func() any {
 		s.motionMu.Lock()
 		defer s.motionMu.Unlock()
 		return motion.Mount
 	})
-	// Mount is Unit::Mount (Unit.cpp:8310): SetUInt32Value(
-	// UNIT_FIELD_MOUNTDISPLAYID, mount) when the id is nonzero, then
-	// SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_MOUNT 0x08000000,
-	// UnitDefines.h:151), then RemoveAurasWithInterruptFlags(
-	// AURA_INTERRUPT_FLAG_MOUNT) (Unit.cpp:8361) — the player-only
-	// vehicle/pet/charm legs are vacuous for creatures, so the aura
-	// leg is the only one beyond display + flag. applyCreatureMotionToSpawn overlays motion.Mount
-	// onto the spawn record (creatures.go), so intro / phase mount arms
-	// (mandokir Reset MODEL_OHGAN_MOUNT 15271, ...) port with real
+	// Mount is LuaUnit::Mount (UnitMethods.h:2007-2013) ->
+	// Unit::Mount (Unit.cpp:8310) through creatureMount: display +
+	// UNIT_FLAG_MOUNT + the AURA_INTERRUPT_FLAG_MOUNT strip (the
+	// player-only legs are vacuous for creatures).
+	// applyCreatureMotionToSpawn overlays motion.Mount onto the spawn
+	// record (creatures.go), so intro / phase mount arms (mandokir
+	// Reset MODEL_OHGAN_MOUNT 15271, ...) port with real
 	// client-visible effect.
 	methods["Mount"] = func(_ context.Context, args []any) ([]any, error) {
 		displayID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.motionMu.Lock()
-		if displayID != 0 {
-			motion.Mount = displayID
-		}
-		motion.UnitFlags |= 0x08000000 // UNIT_FLAG_MOUNT
-		motion.UnitFlagsKnown = true
-		motion.MountKnown = true
-		s.motionMu.Unlock()
-		s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagMount)
+		s.creatureMount(motion, displayID)
 		return nil, nil
 	}
-	// Dismount is Unit::Dismount (Unit.cpp:8365): early-return when not
-	// mounted (the UNIT_FLAG_MOUNT check is IsMounted), then clear
-	// UNIT_FIELD_MOUNTDISPLAYID and the flag, broadcast SMSG_DISMOUNT
-	// (Unit.cpp:8384-8386), and RemoveAurasWithInterruptFlags(
-	// AURA_INTERRUPT_FLAG_NOT_MOUNTED) (Unit.cpp:8403). The collision
-	// height and vehicle legs are player-only in C++ and correctly
-	// omitted. MountKnown forces the 0
-	// clear into the update mask, mirroring the EmoteState bridge.
+	// Dismount is LuaUnit::Dismount (UnitMethods.h:2020-2028): the
+	// IsMounted early return, Unit::Dismount through creatureDismount
+	// (display/flag clear, SMSG_DISMOUNT, NOT_MOUNTED strip), then
+	// RemoveAurasByType(SPELL_AURA_MOUNTED).
 	methods["Dismount"] = func(_ context.Context, args []any) ([]any, error) {
 		s.motionMu.Lock()
-		if motion.UnitFlags&0x08000000 == 0 { // not IsMounted
-			s.motionMu.Unlock()
+		mounted := motion.UnitFlags&unitFlagMount != 0
+		s.motionMu.Unlock()
+		if !mounted {
 			return nil, nil
 		}
-		motion.Mount = 0
-		motion.UnitFlags &^= 0x08000000
-		motion.UnitFlagsKnown = true
-		motion.MountKnown = true
-		mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
-		guid := motion.GUID
-		s.motionMu.Unlock()
-		packet := protocol.NewBuffer(packedGUIDSize(guid))
-		packet.WritePackedGUID(guid)
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DISMOUNT), packet.Bytes(), mapID, instanceID, x, y, z, phase)
-		s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagNotMounted)
+		s.creatureDismount(motion)
+		s.removeCreatureAurasByType(creatureAuraKeyForMotion(motion), spellAuraMounted)
 		return nil, nil
 	}
 	// IsMounted is Unit::IsMounted (Unit.cpp): HasFlag(UNIT_FIELD_FLAGS,

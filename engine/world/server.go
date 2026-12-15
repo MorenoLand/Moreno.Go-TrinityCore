@@ -418,7 +418,10 @@ type Server struct {
 	spellCustomAttr       map[uint32]uint32
 	enchantProcAttrMu     sync.RWMutex
 	enchantProcAttrLoaded bool
-	enchantProcAttrs      map[uint32]uint32
+	enchantProcAttrs      map[uint32]enchantProcData
+	spellProcMu           sync.RWMutex
+	spellProcLoaded       bool
+	spellProcRows         map[uint32]spellProcEntry
 	itemTemplateMu        sync.RWMutex
 	itemTemplates         map[uint32]itemTemplateClassInfo
 	// itemCombatSpellMu guards itemCombatSpells: per-item-template cache of

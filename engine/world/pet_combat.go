@@ -2740,6 +2740,10 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	// attacker's auras; the pet's auras live in the creature aura store
 	// (applyAuraToTarget's creature-target branch), keyed by the motion.
 	petKey := creatureAuraKeyForMotion(motion)
+	// CalculateMeleeDamage (Unit.cpp:1227-1237): the component school
+	// is the pet's dmgschool (Pet.cpp:879); addPctMods is its NORMAL
+	// bit — an elemental school drops the TOTAL_PCT fold and armor.
+	swingSchool := s.creatureMeleeDamageSchoolMask(ctx, motion)
 	// Unit::MeleeDamageBonusDone (Unit.cpp:7996): the done-side flat
 	// NORMAL-school SPELL_AURA_MOD_DAMAGE_DONE (13) arm and the percent
 	// SPELL_AURA_MOD_DAMAGE_PERCENT_DONE (79) arm (Unit.cpp:9334-9360) run
@@ -2753,18 +2757,21 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 				damage = uint32(dmg)
 			}
 		}
-		if pct := s.creatureAuraDamageDonePct(petKey); pct != 1.0 {
-			damage = uint32(float64(damage) * pct)
+		if swingSchool&spellSchoolMaskNormal != 0 {
+			if pct := s.creatureAuraDamageDonePct(petKey); pct != 1.0 {
+				damage = uint32(float64(damage) * pct)
+			}
 		}
+		damage = s.meleeDamageBonusDoneCreature(ctx, motion, nil, damage, protocol.BaseAttack, swingSchool, targetGUID)
 	}
 	if damage > 0 {
-		ignoreResist := creatureAuraModifiersByMiscMask(s, creatureAuraKeyForMotion(motion), spellAuraModIgnoreTargetResist, spellSchoolMaskNormal)
-		damage, _ = s.applyMeleeDamageTaken(damage, spellSchoolMaskNormal, ignoreResist, targetGUID, combatTarget{
+		ignoreResist := creatureAuraModifiersByMiscMask(s, creatureAuraKeyForMotion(motion), spellAuraModIgnoreTargetResist, swingSchool)
+		damage, _ = s.applyMeleeDamageTaken(damage, swingSchool, ignoreResist, targetGUID, combatTarget{
 			GUID: targetGUID, Map: motion.Map, InstanceID: motion.InstanceID,
 		}, false, true)
 	}
 
-	if targetArmor > 0 {
+	if swingSchool&spellSchoolMaskNormal != 0 && targetArmor > 0 {
 		armor := float64(targetArmor)
 		if !isTargetPlayer {
 			if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil {
@@ -2948,7 +2955,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	if isTargetPlayer && targetSess != nil {
 		// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): the physical
 		// immune check runs on any victim ahead of the outcome roll.
-		if targetSess.isImmuneToDamage(1) {
+		if targetSess.isImmuneToDamage(swingSchool) {
 			outcome = protocol.MeleeHitImmune
 			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
 			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
@@ -2956,7 +2963,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			targetState = protocol.VictimStateIsImmune
 		}
 	} else if !isTargetPlayer {
-		if creatureImmuneToDamage(s, creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, 1) {
+		if creatureImmuneToDamage(s, creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, swingSchool) {
 			outcome = protocol.MeleeHitImmune
 			// Unit::CalculateMeleeDamage (Unit.cpp:1215-1222): the
 			// immune arm sets HITINFO_NORMALSWING (0), not MISS.
@@ -3055,9 +3062,9 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	// the rage legs below (Unit.cpp:915-924: damage + absorbed).
 	absorbedDmg := uint32(0)
 	if damage > 0 {
-		bypass := absorbIgnoreBypass(damage, s.creatureAbsorbIgnorePct(petKey, 1))
+		bypass := absorbIgnoreBypass(damage, s.creatureAbsorbIgnorePct(petKey, swingSchool))
 		if isTargetPlayer && targetSess != nil {
-			absorbed, rem := targetSess.applyAbsorptionShields(damage-bypass, 1)
+			absorbed, rem := targetSess.applyAbsorptionShields(damage-bypass, uint8(swingSchool))
 			absorbedDmg = absorbed
 			damage = rem + bypass
 			if rem == 0 && absorbed > 0 && bypass == 0 {
@@ -3176,7 +3183,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		}
 	}
 
-	asuPkt := protocol.BuildAttackerStateUpdateFull(motion.GUID, targetGUID, []protocol.AttackerStateUpdateDamage{{SchoolMask: spellSchoolMaskNormal, Damage: damage, Absorb: absorbedDmg}}, overkill, hitInfo, targetState, blocked)
+	asuPkt := protocol.BuildAttackerStateUpdateFull(motion.GUID, targetGUID, []protocol.AttackerStateUpdateDamage{{SchoolMask: swingSchool, Damage: damage, Absorb: absorbedDmg}}, overkill, hitInfo, targetState, blocked)
 	if isTargetPlayer && targetSess != nil {
 		// Unit::SendAttackStateUpdate: SendMessageToSet on the attacker — the
 		// pet's visibility set; the pet has no session leg.
@@ -3276,7 +3283,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		// targets the victim.
 		s.fireCreatureAuraProcLoop(ctx, motion, targetGUID, procEventInfo{
 			typeMask:       procFlagDoneMeleeAutoAttack | procFlagDoneMainhandAttack,
-			schoolMask:     spellSchoolMaskNormal,
+			schoolMask:     swingSchool,
 			spellTypeMask:  procSpellTypeNone,
 			spellPhaseMask: procSpellPhaseNone,
 			hitMask:        meleeOutcomeProcHitMask(outcome, hitInfo, targetState, 0),
@@ -3579,7 +3586,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		if victimMotion := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); victimMotion != nil {
 			s.fireCreatureAuraProcLoop(ctx, victimMotion, motion.GUID, procEventInfo{
 				typeMask:       takenMeleeTypeMask(damage),
-				schoolMask:     spellSchoolMaskNormal,
+				schoolMask:     swingSchool,
 				spellTypeMask:  procSpellTypeNone,
 				spellPhaseMask: procSpellPhaseNone,
 				hitMask:        meleeOutcomeProcHitMask(outcome, hitInfo, targetState, 0),
@@ -3593,7 +3600,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		// lethality; the pet's auras are unaffected by the victim's death.
 		s.fireCreatureAuraProcLoop(ctx, motion, targetGUID, procEventInfo{
 			typeMask:       procFlagDoneMeleeAutoAttack | procFlagDoneMainhandAttack,
-			schoolMask:     spellSchoolMaskNormal,
+			schoolMask:     swingSchool,
 			spellTypeMask:  procSpellTypeNone,
 			spellPhaseMask: procSpellPhaseNone,
 			hitMask:        meleeOutcomeProcHitMask(outcome, hitInfo, targetState, 0),
