@@ -2792,10 +2792,11 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 		if summoned == nil {
 			return nil
 		}
-		if guardian, minion := summonPropertiesMasks(props); guardian || minion {
+		if guardian, minion := summonPropertiesMasks(props); guardian || minion || summonPropertiesControllableGuardian(props) {
 			s.server.motionMu.Lock()
 			summoned.IsGuardian = guardian
 			summoned.IsMinion = minion
+			summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
 			s.server.motionMu.Unlock()
 		}
 		return summoned
@@ -5946,6 +5947,13 @@ func (s *session) handleRequestPetInfo(ctx context.Context, payload []byte) bool
 		// charmed-but-not-possessed unit gets CharmSpellInitialize
 		// (Player.cpp:21226, the charm arm below).
 		if possessedGUID := s.possessedCreatureGUID(); possessedGUID != 0 {
+			// PossessSpellInitialize sends the live CharmInfo bar
+			// verbatim (Player.cpp:21147-21173): a pet target keeps
+			// its stored bar, as on the aura-apply path.
+			if m := s.findCreatureMotion(possessedGUID); motionIsPet(m) {
+				s.sendPossessPetActionBar(ctx, possessedGUID, m.PetID)
+				return true
+			}
 			var spells []uint32
 			if m := s.findCreatureMotion(possessedGUID); m != nil && s.server != nil {
 				indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, m.Entry)

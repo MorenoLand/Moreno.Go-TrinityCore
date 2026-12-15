@@ -120,10 +120,11 @@ func (s *Server) serverSummonFromGameObject(ctx context.Context, obj *dynamicGam
 			if summoned == nil {
 				continue
 			}
-			if guardian || minion {
+			if guardian || minion || summonPropertiesControllableGuardian(props) {
 				s.motionMu.Lock()
 				summoned.IsGuardian = guardian
 				summoned.IsMinion = minion
+				summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
 				s.motionMu.Unlock()
 			}
 			// Default leg (SpellEffects.cpp:2333-2337): an ALLY summon

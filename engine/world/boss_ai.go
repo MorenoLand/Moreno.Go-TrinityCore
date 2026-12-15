@@ -5741,10 +5741,11 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			if summoned == nil {
 				return nil
 			}
-			if guardian || minion {
+			if guardian || minion || summonPropertiesControllableGuardian(props) {
 				s.motionMu.Lock()
 				summoned.IsGuardian = guardian
 				summoned.IsMinion = minion
+				summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
 				s.motionMu.Unlock()
 			}
 			// Map::SummonCreature (Object.cpp:1897-1947) mints Totem
@@ -6024,10 +6025,11 @@ func (s *Server) creatureEffectSummonPet(ctx context.Context, m *creatureMotion,
 		if summoned == nil {
 			continue
 		}
-		if guardian, minion := summonPropertiesMasks(props); guardian || minion {
+		if guardian, minion := summonPropertiesMasks(props); guardian || minion || summonPropertiesControllableGuardian(props) {
 			s.motionMu.Lock()
 			summoned.IsGuardian = guardian
 			summoned.IsMinion = minion
+			summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
 			s.motionMu.Unlock()
 		}
 		if props.Control == summonCategoryAlly {

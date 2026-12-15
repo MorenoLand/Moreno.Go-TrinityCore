@@ -805,6 +805,15 @@ func summonPropertiesIsGuardian(props wotlk.SummonProperties) bool {
 	}
 }
 
+// summonPropertiesControllableGuardian is the Guardian ctor
+// InitCharmInfo gate (TemporarySummon.cpp:411-416): a guardian whose
+// SummonProperties title is SUMMON_TYPE_PET or whose control is
+// SUMMON_CATEGORY_PET carries a CharmInfo from creation, so a later
+// charm/possess skips InitCharmInfo (Unit.cpp:11862-11868).
+func summonPropertiesControllableGuardian(props wotlk.SummonProperties) bool {
+	return props.Title == summonTitlePet || props.Control == summonCategoryPet
+}
+
 // summonPropertiesMasks mirrors Map::SummonCreature's mask rule
 // (Object.cpp:1897-1947) for a SummonProperties row, as the
 // (guardian, minion) bits it mints: Guardian and Puppet both inherit

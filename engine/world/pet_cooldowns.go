@@ -69,6 +69,7 @@ func (s *session) registerPetMotion(ctx context.Context, petGUID uint64, petID u
 	seedCreatureSpeedBanks(motion)
 	motion.IsGuardian = true
 	motion.IsMinion = true
+	motion.CharmInfoExists = true // Pet ctor InitCharmInfo (Pet.cpp:56)
 	motion.Stats = attributes
 	s.loadPetCooldowns(ctx, petID, motion)
 	s.server.motionMu.Lock()

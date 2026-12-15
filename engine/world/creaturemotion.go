@@ -855,8 +855,15 @@ type creatureMotion struct {
 	// because a rearranged bar can legitimately hold empty spell slots.
 	CharmActionBar    [10]uint32
 	CharmActionBarSet bool
-	PetCommand        uint8 // 0: stay, 1: follow, 2: attack
-	PetReturning      bool  // CharmInfo::_isReturning twin (PetAI.cpp:392-402,
+	// CharmInfoExists is the m_charmInfo != nullptr twin (Unit.cpp:9901
+	// InitCharmInfo is idempotent, :11862-11868 SetCharmedBy skips Init
+	// when one exists, :12012-12013 RemoveCharmedBy deletes it only for
+	// non-guardians). Stamped at summon for pets and controllable
+	// guardians (Pet.cpp:56, TemporarySummon.cpp:415), set when a fresh
+	// charm creates one, cleared by the non-guardian uncharm delete.
+	CharmInfoExists bool
+	PetCommand      uint8 // 0: stay, 1: follow, 2: attack
+	PetReturning    bool  // CharmInfo::_isReturning twin (PetAI.cpp:392-402,
 	// HandleReturnMovement COMMAND_FOLLOW arm): set when the owner
 	// clicks follow while the pet is not already following, cleared
 	// by the follow-arrival MovementInform arm (PetAI.cpp:465-475).
@@ -6203,10 +6210,11 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 		return nil, 0, 0, false
 	}
 	// Unit::SetCharmedBy (Unit.cpp:11794-11799) refuses a unit that is
-	// already charmed; a second charmer's aura records but wins no
-	// control, and its later removal is a mismatch no-op in
-	// uncharmCreature. A same-charmer re-apply stays idempotent.
-	if motion.Charmed && motion.CharmerGUID != 0 && motion.CharmerGUID != charmerGUID {
+	// already charmed, whoever the charmer is; a second aura records
+	// but wins no control, flips no charm type, and resets no
+	// CharmInfo state, and its later removal is a mismatch no-op in
+	// uncharmCreature.
+	if motion.Charmed {
 		s.motionMu.Unlock()
 		return nil, 0, 0, false
 	}
@@ -6220,6 +6228,20 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	if len(motion.Spells) == 0 && !petTarget {
 		motion.Spells = s.loadCreatureSpells(ctx, motion.Entry)
 	}
+	// SetCharmedBy runs InitCharmInfo + InitCharm/InitPossessCreateSpells
+	// only when no CharmInfo exists yet (Unit.cpp:11862-11868): pets and
+	// controllable guardians carry one from creation, and a guardian
+	// charmed once keeps it past uncharm (Unit.cpp:12012-12013), so the
+	// ctor legs below (bank, passive, follow, stay/returning clear) and
+	// the passive-spell casts run on the fresh-CharmInfo leg only.
+	freshCharmInfo := !petTarget && !motion.CharmInfoExists
+	var indexedSpells [8]uint32
+	if freshCharmInfo {
+		// InitCharm/InitPossessCreateSpells iterate the fixed m_spells[]
+		// positionally (Unit.cpp:9986, :10013); the compacting
+		// motion.Spells would pull a passive past the 4/8 cap into it.
+		indexedSpells = s.loadCreatureSpellsIndexed(ctx, motion.Entry)
+	}
 	if !motion.Charmed {
 		motion.CharmUnitFlags = motion.UnitFlags
 		motion.CharmFaction = motion.Faction
@@ -6227,6 +6249,8 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 		motion.CharmFactionKnown = motion.FactionKnown
 		motion.CharmUnitFlagsKnown = motion.UnitFlagsKnown
 		motion.CharmWasWalking = motion.Walking
+	}
+	if freshCharmInfo {
 		// CharmInfo ctor banks _oldReactState (Unit.cpp:9919-9934) for
 		// the DeleteCharmInfo restore below: the creature ReactState,
 		// falling back to PetReact only when no ReactState was ever
@@ -6261,22 +6285,25 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	motion.FactionKnown = true
 	motion.UnitFlagsKnown = true
 	motion.OwnerGUID = charmerGUID
-	motion.PetCommand = PetCommandFollow
-	// A fresh charm builds a fresh CharmInfo (Unit.cpp:11926+
-	// DeleteCharmInfo drops it on uncharm): no stay position
-	// survives, so a stale stay record must not restore Stay
-	// on a later disengage.
-	motion.PetStaySet = false
-	motion.PetAtStay = false
-	// CharmInfo ctor forces the single react field to REACT_PASSIVE
-	// (Unit.cpp:9929-9930): PetAI does no defensive assist and attacks
-	// only on explicit command until the charmer changes react on the
-	// bar (PetHandler.cpp:269). Both Go fields carry it — PetReact is
-	// what the assist paths read, ReactState is the SMSG_PET_SPELLS
-	// react byte (Player.cpp:21258 sends GetReactState()).
-	motion.PetReact = PetReactPassive
-	motion.ReactState = creatureReactPassive
-	motion.ReactStateKnown = true
+	if freshCharmInfo {
+		// CharmInfo ctor defaults (Unit.cpp:9919-9932): _CommandState =
+		// COMMAND_FOLLOW, the stay/returning bools false, and the single
+		// react field forced to REACT_PASSIVE — PetAI does no defensive
+		// assist and attacks only on explicit command until the charmer
+		// changes react on the bar (PetHandler.cpp:269). Both Go fields
+		// carry it — PetReact is what the assist paths read, ReactState
+		// is the SMSG_PET_SPELLS react byte (Player.cpp:21258 sends
+		// GetReactState()). A pre-existing CharmInfo keeps its live
+		// command/react/stay state instead.
+		motion.PetCommand = PetCommandFollow
+		motion.PetStaySet = false
+		motion.PetAtStay = false
+		motion.PetReturning = false
+		motion.PetReact = PetReactPassive
+		motion.ReactState = creatureReactPassive
+		motion.ReactStateKnown = true
+	}
+	motion.CharmInfoExists = true
 	motion.InCombat = false
 	motion.TargetGUID = 0
 	// CombatStop clears the motion master (chase Deactivate,
@@ -6315,6 +6342,11 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	}
 	spells := append([]uint32(nil), motion.Spells...)
 	reactState, commandState := motion.ReactState, motion.PetCommand
+	if petTarget && !motion.ReactStateKnown {
+		// A pet's live react rides PetReact (registerPetMotion); the
+		// CharmSpellInitialize react byte is GetReactState().
+		reactState = motion.PetReact
+	}
 	mapID, rawGUID := motion.Map, motion.GUID
 	flags, faction := motion.UnitFlags, motion.Faction
 	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
@@ -6335,25 +6367,22 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	// spells (MAX_SPELL_CHARM = 4, like the packet addlist) are cast on
 	// the charmed unit as triggered self-casts at charm time; the
 	// possess arm casts the creature's own spells up to
-	// MAX_CREATURE_SPELLS (8). Pets skip both: a pet already has a
-	// properly initialized CharmInfo (Unit.cpp:11862-11868), so C++
-	// never re-casts its passives at charm time. First-charm only:
-	// SetCharmedBy refuses an already-charmed unit (Unit.cpp:11792-11796),
-	// so a same-charmer re-apply (a second charm spell while the first
-	// still holds) casts nothing — the merge path never reaches here
-	// for a refresh, but a fresh second charm aura would.
+	// MAX_CREATURE_SPELLS (8), read positionally from m_spells[].
+	// Fresh-CharmInfo only: a pre-existing CharmInfo (pet, controllable
+	// or previously charmed guardian) skips Init entirely
+	// (Unit.cpp:11862-11868), so its passives never re-cast.
 	passiveCap := 4
 	if possess {
 		passiveCap = 8
 	}
-	if s.Data != nil && !petTarget && firstCharm {
-		for x := 0; x < len(spells) && x < passiveCap; x++ {
-			if spells[x] == 0 {
+	if s.Data != nil && freshCharmInfo {
+		for x := 0; x < passiveCap; x++ {
+			if indexedSpells[x] == 0 {
 				continue
 			}
-			if spell, found, err := s.Data.Spell(spells[x]); err == nil && found &&
+			if spell, found, err := s.Data.Spell(indexedSpells[x]); err == nil && found &&
 				spell.Attributes&spellAttributePassive != 0 {
-				s.castCreatureSpellTriggered(ctx, motion, spells[x], rawGUID)
+				s.castCreatureSpellTriggered(ctx, motion, indexedSpells[x], rawGUID)
 			}
 		}
 	}
@@ -6395,14 +6424,23 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	}
 	lastCharmer := motion.CharmerGUID
 	wasPossessed := motion.Possessed
-	// RemoveCharmedBy runs DeleteCharmInfo->RestoreState (react
-	// restored, Unit.cpp:12012-12013) BEFORE the restored AI's
-	// OnCharmed (:12020), so CreatureAI::OnCharmed reads the RESTORED
-	// react state for its engage-unless-passive gate
-	// (CreatureAI.cpp:54-70) — not the charm-forced passive still
-	// stamped on the motion here. The banked CharmOldReact is that
-	// restored value.
-	passive := motion.CharmOldReact == creatureReactPassive
+	// RemoveCharmedBy deletes the CharmInfo only for non-guardians
+	// (Unit.cpp:12012-12013: if (!IsGuardian()) DeleteCharmInfo()):
+	// DeleteCharmInfo->RestoreState restores the banked react before
+	// the restored AI's OnCharmed (:12020), so CreatureAI::OnCharmed
+	// reads the RESTORED react for its engage-unless-passive gate
+	// (CreatureAI.cpp:54-70). Guardians (pets included) keep the
+	// CharmInfo whole — live react/command/stay/bar/autocast persist,
+	// including mid-charm changes — so their gate reads the live react.
+	guardian := motion.IsGuardian || motionIsPet(motion)
+	react := motion.CharmOldReact
+	if guardian {
+		react = motion.ReactState
+		if !motion.ReactStateKnown {
+			react = motion.PetReact
+		}
+	}
+	passive := react == creatureReactPassive
 	motion.Charmed = false
 	motion.CharmerGUID = 0
 	motion.Possessed = false
@@ -6433,7 +6471,9 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	// mid-charm change on the next tick.
 	motion.UnitFlagsKnown = motion.CharmUnitFlagsKnown || motion.UnitFlags != motion.CharmUnitFlags
 	motion.OwnerGUID = motion.CharmOwnerGUID
-	motion.PetCommand = PetCommandStay
+	if !guardian {
+		motion.PetCommand = PetCommandStay
+	}
 	// Unit::SetCharm (Unit.cpp:6275-6279) on uncharm restores the
 	// pre-charm walk state with a self-addressed movement-flag
 	// heartbeat when it differs (sent after the unlock below).
@@ -6442,32 +6482,23 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 		motion.Walking = motion.CharmWasWalking
 		walkRestored = true
 	}
-	// DeleteCharmInfo (Unit.cpp:11926+) drops the stay position
-	// with the charm: the restored Stay carries no recorded
-	// point, so the stay branch must not return the wild
-	// creature anywhere.
-	motion.PetStaySet = false
-	motion.PetAtStay = false
-	// CharmInfo::RestoreState (Unit.cpp:9936-9940): the pre-charm react
-	// state is restored (DeleteCharmInfo), not forced to passive.
-	motion.PetReact = motion.CharmOldReact
-	motion.ReactState = motion.CharmOldReact
-	motion.CharmOldReact = 0
-	// The transient CharmInfo bar dies with the charm (DeleteCharmInfo,
-	// Unit.cpp:11926+): a re-charm rebuilds the default bar from the
-	// creature's spells, so a rearranged bar must not survive uncharm.
-	motion.CharmActionBar = [10]uint32{}
-	motion.CharmActionBarSet = false
-	// RemoveCharmedBy drops the CharmInfo for non-guardians
-	// (Unit.cpp:12012-12013: if (!IsGuardian()) DeleteCharmInfo()), so
-	// a toggled autocast dies with the charm too and a re-charm
-	// rebuilds the addlist from the creature's spells. Guardians keep
-	// their CharmInfo (and Pet::ToggleAutocast persists to pet_spell) —
-	// pets are guardians (Pet : Guardian, Pet.h:39) but so are
-	// spell-summon guardians (IsGuardian, PetID=0), so the gate is the
-	// conjunction, not the pet test alone.
-	if !motionIsPet(motion) && !motion.IsGuardian {
+	if !guardian {
+		// DeleteCharmInfo (Unit.cpp:9909-9917) drops the whole
+		// CharmInfo: RestoreState (Unit.cpp:9936-9940) restores the
+		// pre-charm react (not forced passive), and the stay
+		// position, returning flag, rearranged bar and toggled
+		// autocast die with it — a re-charm rebuilds from the
+		// creature's spells.
+		motion.PetStaySet = false
+		motion.PetAtStay = false
+		motion.PetReturning = false
+		motion.PetReact = motion.CharmOldReact
+		motion.ReactState = motion.CharmOldReact
+		motion.CharmOldReact = 0
+		motion.CharmActionBar = [10]uint32{}
+		motion.CharmActionBarSet = false
 		motion.AutocastSpells = nil
+		motion.CharmInfoExists = false
 	}
 	motion.CharmUnitFlags = 0
 	motion.CharmFaction = 0
@@ -6676,9 +6707,8 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 // remove arm does not re-check own-pet (its ownership check is commented
 // out), but Go's dismiss is session-bound, so the dismiss/bar arms run
 // only while the charmer still owns this pet; a non-owned record still
-// uncharms. The stay-command gate is unrecoverable in Go (uncharm
-// restores Stay unconditionally and uncharm clears the victim), so the
-// follow arm runs for every in-range own pet — the common follow case.
+// uncharms. The stay-command gate reads the pet's preserved
+// CharmInfo command state (guardians keep it past uncharm).
 // Cross-map pets take the dismiss arm (IsWithinDistInMap is false across
 // maps); unsummonPet is player-map-keyed, so a leftover motion in the
 // pet's own map is swept.
@@ -6727,14 +6757,13 @@ func (s *Server) unpossessPetTail(key creatureAuraKey, charmerGUID uint64) {
 		return
 	}
 	entry, react, petID := motion.Entry, motion.PetReact, motion.PetID
+	// HandleModPossessPet remove arm (SpellAuraEffects.cpp:2924-2926):
+	// MoveFollow only with no victim and no stay command; the command
+	// state itself is not rewritten.
 	s.motionMu.Lock()
-	if m := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID); m != nil {
+	if m := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID); m != nil &&
+		m.TargetGUID == 0 && m.PetCommand != PetCommandStay {
 		m.PetCommand = PetCommandFollow
-		// Fresh command state on the re-own: a stale stay record
-		// from before the uncharm must not restore Stay on a
-		// later disengage.
-		m.PetStaySet = false
-		m.PetAtStay = false
 	}
 	s.motionMu.Unlock()
 	charmer.sendPetSpells(context.Background(), petID, entry, react)

@@ -3029,7 +3029,7 @@ const (
 // and the _charmspells addlist (Player.cpp:21263-21271). autocast holds
 // the motion's toggled-on autocast spells (CharmInfo::ToggleCreatureAutocast,
 // Unit.cpp:10104): their addlist entries stay ACT_ENABLED on re-send.
-func buildCharmActionBar(spells []uint32, spellFn func(uint32) (wotlk.Spell, bool), autocast map[uint32]bool) ([10]uint32, []uint32) {
+func buildCharmActionBar(spells []uint32, spellFn func(uint32) (wotlk.Spell, bool), autocast map[uint32]bool, firstChain func(uint32) uint32) ([10]uint32, []uint32) {
 	bar := [10]uint32{0x07000002, 0x07000001, 0x07000000, 0x01000000, 0x01000000, 0x01000000, 0x01000000, 0x06000002, 0x06000001, 0x06000000}
 	var charmSpells []uint32
 	n := len(spells)
@@ -3070,8 +3070,26 @@ func buildCharmActionBar(spells []uint32, spellFn func(uint32) (wotlk.Spell, boo
 			addState = charmActEnabled
 		}
 		charmSpells = append(charmSpells, spellID|(uint32(addState)<<24))
-		// AddSpellToActionBar: first empty spell-type slot (the middle four;
-		// IsActionBarForSpell admits ACT_DISABLED/ENABLED/PASSIVE, Unit.h:594).
+		// AddSpellToActionBar (Unit.cpp:10053-10082): a new rank of a
+		// chain already on the bar swaps the action in place, keeping
+		// the slot type; else the first empty spell-type slot (the
+		// middle four; IsActionBarForSpell admits
+		// ACT_DISABLED/ENABLED/PASSIVE, Unit.h:594).
+		placed := false
+		if firstChain != nil {
+			if first := firstChain(spellID); first != 0 {
+				for j := 3; j < 7; j++ {
+					if action := bar[j] & 0x00FFFFFF; action != 0 && firstChain(action) == first {
+						bar[j] = spellID | (bar[j] & 0xFF000000)
+						placed = true
+						break
+					}
+				}
+			}
+		}
+		if placed {
+			continue
+		}
 		for j := 3; j < 7; j++ {
 			if bar[j]&0x00FFFFFF == 0 {
 				bar[j] = spellID | (uint32(newState) << 24)
@@ -3177,8 +3195,13 @@ func (s *Server) charmedActionBarSeed(motion *creatureMotion) [10]uint32 {
 	if motion.CharmActionBarSet {
 		return motion.CharmActionBar
 	}
+	// The builders iterate the fixed m_spells[] positionally
+	// (Unit.cpp:9986, :10013); motion.Spells is the compacting load, so
+	// a gapped template would shift preferred slots left of the bar
+	// that was sent.
+	indexedSpells := s.loadCreatureSpellsIndexed(context.Background(), motion.Entry)
 	if motion.Possessed {
-		return buildPossessActionBar(motion.Entry, motion.Spells, func(id uint32) (wotlk.Spell, bool) {
+		return buildPossessActionBar(motion.Entry, indexedSpells[:], func(id uint32) (wotlk.Spell, bool) {
 			if s == nil || s.Data == nil {
 				return wotlk.Spell{}, false
 			}
@@ -3189,7 +3212,7 @@ func (s *Server) charmedActionBarSeed(motion *creatureMotion) [10]uint32 {
 			return spell, found
 		}, s.getFirstSpellInChain)
 	}
-	bar, _ := buildCharmActionBar(motion.Spells, func(id uint32) (wotlk.Spell, bool) {
+	bar, _ := buildCharmActionBar(indexedSpells[:], func(id uint32) (wotlk.Spell, bool) {
 		if s == nil || s.Data == nil {
 			return wotlk.Spell{}, false
 		}
@@ -3198,7 +3221,7 @@ func (s *Server) charmedActionBarSeed(motion *creatureMotion) [10]uint32 {
 			return wotlk.Spell{}, false
 		}
 		return spell, found
-	}, charmAutocastSet(motion))
+	}, charmAutocastSet(motion), s.getFirstSpellInChain)
 	return bar
 }
 
@@ -3267,7 +3290,7 @@ func (s *session) sendCharmPetSpells(creatureGUID uint64, spells []uint32, react
 			return wotlk.Spell{}, false
 		}
 		return spell, found
-	}, charmAutocastSet(s.findCreatureMotion(creatureGUID)))
+	}, charmAutocastSet(s.findCreatureMotion(creatureGUID)), s.server.getFirstSpellInChain)
 	// A player-rearranged bar (HandlePetSetAction SetActionBar on the
 	// CharmInfo) replaces the rebuilt bar wholesale; the addlist above
 	// still derives from the creature's spells, as C++ keeps _charmspells
