@@ -11841,8 +11841,8 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			}
 			s.suppressThreatForControlledVictim(targetKey.Map, targetKey.InstanceID, targetGUID, controlled)
 		}
-		if spellHasSpeedAura(spell) {
-			s.refreshCreatureRunSpeed(targetKey, targetGUID)
+		if mask := speedAuraMoveMask(spell); mask != 0 {
+			s.refreshCreatureSpeedMask(targetKey, targetGUID, mask)
 		}
 		s.recomputePetDerivedOnStatAuraChange(targetKey, spell.ID, true, nil)
 		s.recomputePetAttackPowerOnAuraChange(targetKey, spell.ID)

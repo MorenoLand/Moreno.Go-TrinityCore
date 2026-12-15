@@ -52,8 +52,8 @@
 -- The phase-1 trigger is the C++ position gate itself
 -- (IsWithinDist3d middle 5yd, 1s check) — no timer fabrication,
 -- the MovePoint leg just never delivers the herald. The
--- JustSummoned Nazan SetSpeedRate(MOVE_FLIGHT, 2.5) leg stays
--- out (SetSpeedRate supports MOVE_RUN=1 only) and the
+-- JustSummoned Nazan SetSpeedRate(MOVE_FLIGHT, 2.5) leg is
+-- ported (all-9-types bridge) and the
 -- AttackStartNoMove(victim) leg stays out (no bridge);
 -- the UnsummonAdds sweep is PORTED below (Reset() leg:
 -- FindNearestCreature(5000) fallback + Despawn + SetRooted(false)
@@ -236,8 +236,7 @@ RegisterCreatureEvent(ENTRY_VAZRUDEN_THE_HERALD, 1,
 -- (boss_vazruden_the_herald.cpp:372-383): entry-gated on the
 -- SUMMON — event 19 fires on the summoner's entry bindings
 -- with (event, summoner, summon). Nazan: SetDisableGravity
--- (true); SetSpeedRate(MOVE_FLIGHT, 2.5) stays out
--- (MOVE_RUN=1 only) and AttackStartNoMove(victim) on the
+-- (true) + SetSpeedRate(MOVE_FLIGHT, 2.5); AttackStartNoMove(victim) on the
 -- herald stays out (no bridge). Any other summon:
 -- AttackStart(herald's victim) via EngageWithTarget.
 local function heraldJustSummoned(_, creature, summon)
@@ -246,6 +245,7 @@ local function heraldJustSummoned(_, creature, summon)
     end
     if summon:GetEntry() == ENTRY_NAZAN then
         summon:SetDisableGravity(true)
+        summon:SetSpeedRate(6, 2.5) -- MOVE_FLIGHT, boss_vazruden_the_herald.cpp:382
     else
         local victim = creature:GetVictim()
         if victim then

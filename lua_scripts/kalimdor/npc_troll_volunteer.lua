@@ -23,10 +23,8 @@
 -- Mount-check aura PORTED 2026-11-11 (RegisterAuraEvent 75420 ev1 tick,
 -- zone_durotar.cpp:388-403): ownerless tick returns; owner mounted +
 -- target not -> Mount(state mountModel); owner not mounted + target
--- mounted -> Dismount; RUN rate copied from the owner (GetSpeed(1)/7.0,
--- playerBaseMoveSpeed[1] = creatureBaseRunSpeed = 7.0).
--- Deliberate deviation: the WALK rate leg stays out (SetSpeedRate is
--- RUN-only, lua_creature_events.go:5641).
+-- mounted -> Dismount; RUN and WALK rates copied from the owner
+-- (GetSpeedRate, zone_durotar.cpp:401-402).
 -- Melee is engine-driven in Go, like C++ DoMeleeAttackIfReady
 -- (the volunteer is REACT_PASSIVE, so this never fires in practice).
 
@@ -45,7 +43,6 @@ local POINT_URUZIN = 4026400 -- zone_durotar.cpp:94
 local REACT_PASSIVE = 0
 
 local MOVE_RUN = 1
-local BASE_RUN_SPEED = 7.0
 
 local VOLUNTEER_ENTRIES = { 40264, 40260 }
 
@@ -140,8 +137,7 @@ end
 -- Owner mounted + target not -> Mount(state mountModel, the
 -- InitializeAI pick, C++-exact incl. the 0-model case); owner not
 -- mounted + target mounted -> Dismount; RUN rate copied from the
--- owner every tick. C++ also copies the WALK rate — stays out, no
--- walk-rate setter bridge.
+-- owner every tick, WALK rate included (zone_durotar.cpp:401-402).
 local function mountCheckTick(_, _, target)
     if target == nil then
         return
@@ -156,7 +152,8 @@ local function mountCheckTick(_, _, target)
     elseif not owner:IsMounted() and target:IsMounted() then
         target:Dismount()
     end
-    target:SetSpeedRate(MOVE_RUN, owner:GetSpeed(MOVE_RUN) / BASE_RUN_SPEED)
+    target:SetSpeedRate(MOVE_RUN, owner:GetSpeedRate(MOVE_RUN))
+    target:SetSpeedRate(0, owner:GetSpeedRate(0)) -- MOVE_WALK
 end
 
 RegisterAuraEvent(SPELL_MOUNTING_CHECK, 1, mountCheckTick)

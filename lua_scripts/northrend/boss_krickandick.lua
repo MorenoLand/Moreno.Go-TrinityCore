@@ -138,9 +138,8 @@
 --   (OUTRO_10 2) + tyrannus MovePoint(0, outroPos[7]); OUTRO_END
 --   tyrannus DespawnOrUnsummon + krick DespawnOrUnsummon (the
 --   DisappearAndDie twin — no DisappearAndDie bridge, whole-engine
---   grep). Stays out inside the chain: OUTRO_6 SetSpeedRate(
---   MOVE_FLIGHT, 3.5) — the bridge takes MOVE_RUN=1 only
---   (lua_creature_events.go:5455, lua_objects.go:1534); OUTRO_8/10
+--   grep). OUTRO_6 SetSpeedRate(MOVE_FLIGHT, 3.5) is ported
+--   (all-9-types bridge); OUTRO_8/10
 --   Add/RemoveUnitMovementFlag(MOVEMENTFLAG_FLYING/FALLING_FAR) — no
 --   bridge (whole-engine grep); the team reads use
 --   instanceData.teamInInstance or 0 (the C++ ctor default).
@@ -825,11 +824,11 @@ local function advanceOutro(creature, guid, step)
         creature:Talk(SAY_KRICK_OUTRO_5)
         scheduleNext(1000, 6)
     elseif step == 6 then
-        -- C++ :431-438 EVENT_OUTRO_6: tyrannus MovePoint(1,
-        -- outroPos[4]); schedule OUTRO_7 5s. The SetSpeedRate(
-        -- MOVE_FLIGHT, 3.5) leg stays out — the bridge takes
-        -- MOVE_RUN=1 only (lua_creature_events.go:5455).
+        -- C++ :431-438 EVENT_OUTRO_6: tyrannus SetSpeedRate(
+        -- MOVE_FLIGHT, 3.5) + MovePoint(1, outroPos[4]); schedule
+        -- OUTRO_7 5s.
         if data and data.tyrannusEvents then
+            data.tyrannusEvents:SetSpeedRate(6, 3.5) -- MOVE_FLIGHT, boss_krickandick.cpp:432
             data.tyrannusEvents:MoveTo(1, OUTRO_FLYDOWN_X, OUTRO_FLYDOWN_Y, OUTRO_FLYDOWN_Z)
         end
         scheduleNext(5000, 7)

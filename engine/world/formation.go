@@ -742,7 +742,7 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 	leaderMoving := leader.Moving && now.Before(leader.MoveEnds)
 	var frame float32
 	vel := leader.Speed
-	if vel <= 0 {
+	if vel <= 0 && !leader.SpeedBankKnown[moveTypeWalk] {
 		vel = creatureBaseWalkSpeed
 	}
 	if leaderMoving {

@@ -1561,13 +1561,13 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 	// every tick ("to prevent dropping too far behind and despawning").
 	// WALK is a no-op in C++ (Unit::UpdateSpeed returns early, Unit.cpp:
 	// 8679) and FLIGHT is read live in Go (creatureFlightSpeedRate), so
-	// the RUN+SWIM refresh below is the whole leg. It must run per tick,
+	// the RUN+FLIGHT refresh below is the whole leg. It must run per tick,
 	// not just on pet aura events: the minion-follow borrow folds the
 	// owner's live rate, so an owner who mounts up leaves the pet's
 	// banked RunSpeed stale until the next pet aura event, and the pet
 	// falls behind instead of catching up. The DB-row sweep's refresh
 	// never reaches pets (PetID motions are excluded from its set).
-	s.refreshCreatureRunSpeedMotion(motion)
+	s.refreshCreatureRunSpeedMotionFrom(motion, speedClearPetTick, speedClearPetTick)
 
 	// 1. Pet Stay Command
 	if motion.PetCommand == PetCommandStay {
@@ -2678,6 +2678,9 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		s.triggerCreatureAggro(ctx, targetGUID, motion.GUID, true)
 		s.engageAttackedTargetOwner(ctx, targetGUID, motion.GUID)
 	}
+	// AtTargetAttacked PvP arm (Unit.cpp:8983-8990): a pet/charmed
+	// attacker flags its owner-player.
+	s.flagTargetAttackedContestedPvP(motion.GUID, targetGUID, motion.Map, motion.InstanceID)
 	s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagMeleeAttack)
 	// Unit::AttackerStateUpdate (Unit.cpp:2147-2148): a creature turns
 	// to face its victim on every swing unless possessed or
@@ -11932,6 +11935,9 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		if !threatGated {
 			s.server.triggerCreatureAggro(ctx, targetMotion.GUID, caster.OwnerGUID, true)
 			s.server.engageAttackedTargetOwner(ctx, targetMotion.GUID, caster.GUID)
+			// AtTargetAttacked PvP arm (Unit.cpp:8983-8990) for the
+			// pet spell hit.
+			s.server.flagTargetAttackedContestedPvP(caster.GUID, targetMotion.GUID, targetMotion.Map, targetMotion.InstanceID)
 		}
 	}
 	// The pet caster's done-side leg (DoDamageAndTriggers, Spell.cpp:2581)

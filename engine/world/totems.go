@@ -792,14 +792,14 @@ func (s *session) totemTemplateFaction(ctx context.Context, entry uint32) uint32
 // totemTemplateSpeeds mirrors the template walk/run rates carried into
 // buildCreatureUpdate (Object.cpp:337-345 order).
 func (s *session) totemTemplateSpeeds(ctx context.Context, entry uint32) (float32, float32) {
-	walk, run := float32(1.0), float32(1.0)
+	walk, run := float32(1.0), float32(1.14286)
 	if s != nil && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		var walkSpeed, runSpeed float64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1) FROM creature_template WHERE entry = ?", entry).Scan(&walkSpeed, &runSpeed); err == nil {
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1.14286) FROM creature_template WHERE entry = ?", entry).Scan(&walkSpeed, &runSpeed); err == nil {
 			walk, run = float32(walkSpeed), float32(runSpeed)
 		}
 	}
-	return walk, run
+	return normalizeTemplateWalkRate(walk), normalizeTemplateRunRate(run)
 }
 
 func (s *session) summonTotem(ctx context.Context, spellID uint32) {
@@ -916,8 +916,11 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			}
 		}
 		// Register creature in creatureMotion
+		totemWalkRate, totemRunRate := s.totemTemplateSpeeds(ctx, def.Entry)
 		s.server.motionMu.Lock()
 		s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID] = &creatureMotion{
+			Speed: creatureWalkVelocity(float64(totemWalkRate)), RunSpeed: creatureRunVelocity(float64(totemRunRate)),
+			BaseWalkRate: totemWalkRate, BaseRunRate: totemRunRate,
 			GUID:       totemGUID,
 			Entry:      def.Entry,
 			IsTotem:    true,
@@ -935,6 +938,7 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			OwnerGUID: s.playerGUID,
 			UnitFlags: unitFlagPlayerControlled,
 		}
+		seedCreatureSpeedBanks(s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID])
 		s.server.motionMu.Unlock()
 
 		// Sentry Totem (Totem.cpp:103-104): Totem::InitStats sets
@@ -1130,8 +1134,11 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		totemHealth = uint32(v)
 	}
 	totemFaction := s.totemTemplateFaction(ctx, entry)
+	totemWalkRate, totemRunRate := s.totemTemplateSpeeds(ctx, entry)
 	s.server.motionMu.Lock()
 	s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID] = &creatureMotion{
+		Speed: creatureWalkVelocity(float64(totemWalkRate)), RunSpeed: creatureRunVelocity(float64(totemRunRate)),
+		BaseWalkRate: totemWalkRate, BaseRunRate: totemRunRate,
 		GUID:        totemGUID,
 		Entry:       entry,
 		IsTotem:     true,
@@ -1152,6 +1159,7 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		OwnerGUID:   s.playerGUID,
 		UnitFlags:   unitFlagPlayerControlled,
 	}
+	seedCreatureSpeedBanks(s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID])
 	s.server.motionMu.Unlock()
 	s.server.registerCreatureTotemGUIDSpell(totemGUID, spell.ID)
 	s.sendSummonObjectLog(spell.ID, spellEffectSummon, totemGUID)

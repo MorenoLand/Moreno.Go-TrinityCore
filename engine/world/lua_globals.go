@@ -296,7 +296,7 @@ func (s *Server) luaSpawnSavedCreature(ctx context.Context, args scripting.Spawn
 	}
 	var walkSpeed, runSpeed float64 = 1.0, 1.14286
 	_ = s.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1) FROM creature_template WHERE entry = ?",
+		"SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1.14286) FROM creature_template WHERE entry = ?",
 		args.Entry).Scan(&walkSpeed, &runSpeed)
 	motion := s.motionFor(ctx, guid, args.Entry, args.MapID, args.InstanceID, args.X, args.Y, args.Z, args.O, 0, 0, float32(walkSpeed), float32(runSpeed), 0)
 	if motion == nil {
@@ -314,7 +314,7 @@ func (s *Server) luaSpawnSavedCreature(ctx context.Context, args scripting.Spawn
 		Health: stats.Health, MaxHealth: stats.MaxHealth,
 		Scale: stats.Scale, Mana: stats.Mana,
 		FlagsExtra: stats.FlagsExtra, TypeFlags: stats.TypeFlags,
-		WalkSpeed: float32(walkSpeed), RunSpeed: float32(runSpeed),
+		WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)),
 	}
 	s.applyCreatureMotionToSpawn(playerState{Map: args.MapID, InstanceID: args.InstanceID}, &spawn)
 	updates := protocol.NewUpdateData()

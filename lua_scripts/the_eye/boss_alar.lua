@@ -224,6 +224,11 @@ local alarPump = {}
 -- (boss_alar.cpp:164/:340 SetDisplayId(GetNativeDisplayId()) —
 -- the black-knight nativeDisplay idiom).
 local alarNative = {}
+-- DefaultMoveSpeedRate capture (boss_alar.cpp:117 ctor
+-- GetSpeedRate(MOVE_RUN)): captured at engage/reset before any
+-- script rate lands; the Reset/WE_REVIVE arms restore it verbatim
+-- (a stored 0 would freeze Al'ar, Unit.cpp:8823).
+local alarBaseRate = {}
 
 local MODEL_INVISIBLE = 11686 -- boss_alar.cpp:224 (dive-bomb visual)
 
@@ -413,10 +418,9 @@ local function combatTick(creature, guid)
             -- boss_alar.cpp:295 — SetFullHealth() before the flag clear.
             creature:SetHealth(creature:GetMaxHealth())
             -- boss_alar.cpp:296 — SetSpeedRate(MOVE_RUN,
-            -- DefaultMoveSpeedRate): restores the template rate
-            -- after the WE_DIE 5.0 flight (rate <= 0 clears the
-            -- script override, same idiom as ev23 below).
-            creature:SetSpeedRate(1, 0)
+            -- DefaultMoveSpeedRate): restores the captured template
+            -- rate after the WE_DIE 5.0 flight.
+            creature:SetSpeedRate(1, alarBaseRate[guid] or 1.0)
             -- boss_alar.cpp:297 — C++ arm order before DoZoneInCombat/REBIRTH
             creature:RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE)
             creature:DoZoneInCombat()
@@ -580,6 +584,9 @@ RegisterCreatureEvent(ENTRY_ALAR, 1, function(_, creature)
     if alarNative[guid] == nil then
         alarNative[guid] = creature:GetDisplayId()
     end
+    if alarBaseRate[guid] == nil then
+        alarBaseRate[guid] = creature:GetSpeedRate(1)
+    end
     alarState[guid] = {
         phase = 1,
         berserk = 1200000,
@@ -678,8 +685,8 @@ RegisterCreatureEvent(ENTRY_ALAR, 9, function(_, creature, attacker, damage)
         -- (ObjectGuid::Empty).
         creature:SetTarget(0)
         -- boss_alar.cpp:213 — SetSpeedRate(MOVE_RUN, 5.0f) for the
-        -- death flight; the WE_REVIVE arm restores the template
-        -- rate below (SetSpeedRate(1, 0) clears the override).
+        -- death flight; the WE_REVIVE arm restores the captured
+        -- template rate below.
         creature:SetSpeedRate(1, 5.0)
         -- boss_alar.cpp:214-215 — GetMotionMaster()->Clear() then
         -- MovePoint(0, waypoint[5]); the Clear has no twin but the
@@ -702,9 +709,13 @@ RegisterCreatureEvent(ENTRY_ALAR, 23, function(_, creature)
         alarNative[guid] = nil
     end
     -- C++ Reset() :165: SetSpeedRate(MOVE_RUN, DefaultMoveSpeedRate) —
-    -- the template rate captured in the AI constructor (:117); rate <= 0
-    -- clears the script override, restoring it.
-    creature:SetSpeedRate(1, 0)
+    -- the template rate captured in the AI constructor (:117), here
+    -- at engage (or this reset, on first spawn before any script
+    -- rate); restored verbatim.
+    if alarBaseRate[guid] == nil then
+        alarBaseRate[guid] = creature:GetSpeedRate(1)
+    end
+    creature:SetSpeedRate(1, alarBaseRate[guid])
     -- C++ Reset() :168: ApplySpellImmune(0, IMMUNITY_SCHOOL,
     -- SPELL_SCHOOL_MASK_FIRE=4, true) — fire-school immunity in phase 1
     -- (removed :307 on the phase-2 dive; flight machine unported).

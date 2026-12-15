@@ -1473,9 +1473,10 @@ local function razorscaleMovementInform(event, creature, moveType, id)
     end
     local guid = creature:GetGUIDLow()
     if id == POINT_RAZORSCALE_FLIGHT then
-        -- C++ :443-448: UpdateSpeed (no bridge — the run rate was
-        -- already applied by SetSpeedRate in ACTION_START_FIGHT),
+        -- C++ :443-448: UpdateSpeed(MOVE_RUN) — overwrites the 3.0
+        -- script rate from ACTION_START_FIGHT with the aura fold —
         -- SetFacingTo, DoZoneInCombat.
+        creature:UpdateSpeed(1)
         creature:SetFacingTo(1.526665)
         creature:DoZoneInCombat()
     elseif id == RS.POINT_RAZORSCALE_TAKEOFF then
@@ -1484,8 +1485,7 @@ local function razorscaleMovementInform(event, creature, moveType, id)
         creature:MoveTo(POINT_RAZORSCALE_FLIGHT_2, RS.RAZORSCALE_FLIGHT_2[1], RS.RAZORSCALE_FLIGHT_2[2], RS.RAZORSCALE_FLIGHT_2[3])
     elseif id == POINT_RAZORSCALE_FLIGHT_2 then
         -- C++ :472-478: SetFacingTo, SetReactState AGGRESSIVE,
-        -- ScheduleAirPhaseEvents, ++_flyCount; UpdateSpeed skipped
-        -- (no bridge).
+        -- ScheduleAirPhaseEvents, ++_flyCount, UpdateSpeed(MOVE_RUN).
         creature:SetFacingTo(1.423917)
         creature:SetReactState(RS.REACT_AGGRESSIVE)
         RS.scheduleAirPhaseEvents(creature, guid)
@@ -1494,9 +1494,11 @@ local function razorscaleMovementInform(event, creature, moveType, id)
         if count > 1 then
             creature:SetData(DATA_QUICK_SHAVE, 0)
         end
+        creature:UpdateSpeed(1)
     elseif id == RS.POINT_RAZORSCALE_LAND then
-        -- C++ :479-483: UpdateSpeed skipped, SetFacingTo, MoveLand
+        -- C++ :479-483: UpdateSpeed(MOVE_RUN), SetFacingTo, MoveLand
         -- GROUND (new MoveLand bridge — EFFECT_MOTION_TYPE arrival).
+        creature:UpdateSpeed(1)
         creature:SetFacingTo(1.570796)
         creature:MoveLand(RS.POINT_RAZORSCALE_GROUND, RS.RAZORSCALE_GROUND[1], RS.RAZORSCALE_GROUND[2], RS.RAZORSCALE_GROUND[3])
     elseif id == RS.POINT_RAZORSCALE_GROUND then

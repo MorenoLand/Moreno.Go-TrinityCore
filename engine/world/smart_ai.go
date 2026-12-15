@@ -385,6 +385,7 @@ const (
 	smartActionInvokerCast                    uint32 = 134
 	smartActionOverrideLight                  uint32 = 138
 	smartActionOverrideWeather                uint32 = 139
+	smartActionSetMovementSpeed               uint32 = 136
 	smartActionEnd                            uint32 = 140 // SMART_ACTION_END (SmartScriptMgr.h:600)
 	smartActionTriggerRandomTimedEvent        uint32 = 125
 	smartActionRespawnBySpawnID               uint32 = 133
@@ -3282,6 +3283,30 @@ func (s *Server) smartProcessAction(ctx context.Context, motion *creatureMotion,
 		// 26091: 2 rows, Rhonin script 3 (zone 4395, area 1802,
 		// override 1773 / 0, transition 1000 / 5000).
 		s.setZoneLightOverride(ev.row.actionParam1, ev.row.actionParam2, ev.row.actionParam3, ev.row.actionParam4)
+	case smartActionSetMovementSpeed:
+		// SMART_ACTION_SET_MOVEMENT_SPEED (SmartScript.cpp:2338-2348):
+		// param1 movement type, param2 speed integer, param3 speed
+		// fraction (digits after the point by magnitude); absolute
+		// SetSpeed on creature targets only — script slot =
+		// speed / base (Unit::SetSpeed, Unit.cpp:8816-8819).
+		speed := float32(ev.row.actionParam2)
+		if ev.row.actionParam3 != 0 {
+			digits := float32(1)
+			for f := ev.row.actionParam3; f > 0; f /= 10 {
+				digits *= 10
+			}
+			speed += float32(ev.row.actionParam3) / digits
+		}
+		if ev.row.actionParam1 < 9 {
+			for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
+				if tgt.isPlayer || tgt.isGameObject {
+					continue
+				}
+				if tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid); tm != nil {
+					s.setCreatureSpeedRate(tm, int(ev.row.actionParam1), speed/s.creatureSpeedBase(tm, int(ev.row.actionParam1)))
+				}
+			}
+		}
 	case smartActionOverrideWeather:
 		// SMART_ACTION_OVERRIDE_WEATHER (SmartScript.cpp:2360-2370):
 		// the base object's map sets the zone weather — zone

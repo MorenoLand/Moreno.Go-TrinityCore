@@ -954,11 +954,6 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		}
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
 			s.server.applyCreatureDeathState(ctx, motion, uint8(st))
-			// Unit::setDeathState (Unit.cpp:8921) RemoveAllAurasOnDeath
-			// arm — see the handler twin in lua_creature_events.go.
-			if st != 0 && st != 4 {
-				s.server.clearCreatureAurasOnDeath(creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID})
-			}
 		}
 		return nil, nil
 	}
@@ -1455,53 +1450,37 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		motion := s.luaCreatureMotion(state.GUID, state.Entry)
 		return motion != nil && motion.ScriptStunned
 	})
-	// GetSpeed is UnitMethods::GetSpeed over the live motion's walk,
-	// run and swim speeds with the handler twin's base fallbacks and
-	// move-type gate (MOVE_WALK=0, MOVE_RUN=1, MOVE_RUN_BACK=2,
-	// MOVE_SWIM=3, MOVE_SWIM_BACK=4, MOVE_FLIGHT=6,
-	// MOVE_FLIGHT_BACK=7); MOVE_FLIGHT folds creatureFlightSpeedRate
-	// like the handler twin, and the back types read
-	// creatureBackSpeed. A motion that no longer resolves reads the
-	// bases directly (a nil motion is aura-less, so the folds read 1.0).
+	// GetSpeed/GetSpeedRate are the session-creature twins of the
+	// handler bindings (Unit.cpp:8811-8814 / Unit.h:1543), all 9
+	// UnitMoveTypes over the live motion. A motion that no longer
+	// resolves reads the bases / rate 1.0.
 	methods["GetSpeed"] = func(_ context.Context, args []any) ([]any, error) {
 		mt, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		walk, run := float32(creatureBaseWalkSpeed), float32(creatureBaseRunSpeed)
-		swim, baseRunRate := float32(creatureBaseSwimSpeed), float32(1.0)
-		var motion *creatureMotion
-		if m := s.luaCreatureMotion(state.GUID, state.Entry); m != nil {
-			motion = m
-			walk, run = m.Speed, m.RunSpeed
-			swim, baseRunRate = m.SwimSpeed, m.BaseRunRate
+		if mt >= 9 {
+			return nil, fmt.Errorf("GetSpeed requires a valid UnitMoveType, got %d", mt)
 		}
-		switch mt {
-		case 0:
-			if walk <= 0 {
-				walk = creatureBaseWalkSpeed
-			}
-			return []any{walk}, nil
-		case 1:
-			if run <= 0 {
-				run = creatureBaseRunSpeed
-			}
-			return []any{run}, nil
-		case 2, 4, 7:
-			return []any{s.server.creatureBackSpeed(creatureAuraKeyForMotion(motion), motion, int(mt))}, nil
-		case 3:
-			if swim <= 0 {
-				if baseRunRate <= 0 {
-					baseRunRate = 1.0
-				}
-				swim = baseRunRate * creatureBaseSwimSpeed
-			}
-			return []any{swim}, nil
-		case 6:
-			return []any{float32(creatureBaseFlightSpeed) * s.server.creatureFlightSpeedRate(creatureAuraKeyForMotion(motion), motion)}, nil
-		default:
-			return nil, fmt.Errorf("GetSpeed supports MOVE_WALK=0, MOVE_RUN=1, MOVE_RUN_BACK=2, MOVE_SWIM=3, MOVE_SWIM_BACK=4, MOVE_FLIGHT=6, MOVE_FLIGHT_BACK=7 only, got %d", mt)
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return []any{creatureBaseMoveSpeeds[mt]}, nil
 		}
+		return []any{s.server.creatureSpeedAbsolute(motion, int(mt))}, nil
+	}
+	methods["GetSpeedRate"] = func(_ context.Context, args []any) ([]any, error) {
+		mt, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if mt >= 9 {
+			return nil, fmt.Errorf("GetSpeedRate requires a valid UnitMoveType, got %d", mt)
+		}
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return []any{float32(1)}, nil
+		}
+		return []any{s.server.creatureSpeedRate(motion, int(mt))}, nil
 	}
 	// SetStandState is Unit::SetStandState (Unit.cpp:10557) over the
 	// live motion's StandState + Known flag, the handler twin's
@@ -1685,19 +1664,18 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.creatureSetFacingToObject(motion, tx, ty, false)
 		return nil, nil
 	}
-	// SetSpeed/SetSpeedRate are the session-creature twins of the
-	// handler bindings (UnitMethods.h:1532-1546): MOVE_RUN=1 only, rate
-	// <= 0 stores 0 with the slot known (Unit.cpp:8823), and
-	// refreshCreatureRunSpeed recomputes the rate and broadcasts
-	// SMSG_SPLINE_SET_RUN_SPEED to the visibility set — again a Server
-	// method, reachable from s.server with no handler-only state.
-	methods["SetSpeed"] = func(_ context.Context, args []any) ([]any, error) {
+	// SetSpeed/SetSpeedRate/UpdateSpeed are the session-creature
+	// twins of the handler bindings (UnitMethods.h:1532-1546 rate
+	// form, all 9 UnitMoveTypes; Unit.cpp:8823 store-0; UpdateSpeed
+	// overwrites the script slot for its type). A motion that no
+	// longer resolves is a silent no-op.
+	setSpeedRate := func(_ context.Context, args []any) ([]any, error) {
 		mt, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if mt != 1 {
-			return nil, fmt.Errorf("SetSpeed supports MOVE_RUN=1 only, got %d", mt)
+		if mt >= 9 {
+			return nil, fmt.Errorf("SetSpeedRate requires a valid UnitMoveType, got %d", mt)
 		}
 		rate, err := luaFloat32Arg(args, 1)
 		if err != nil {
@@ -1707,18 +1685,26 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return nil, nil
 		}
-		s.server.motionMu.Lock()
-		if rate <= 0 {
-			motion.ScriptRunRate = 0
-		} else {
-			motion.ScriptRunRate = rate
-		}
-		motion.ScriptRunRateKnown = true
-		s.server.motionMu.Unlock()
-		s.server.refreshCreatureRunSpeed(creatureAuraKeyForMotion(motion), motion.GUID)
+		s.server.setCreatureSpeedRate(motion, int(mt), rate)
 		return nil, nil
 	}
-	methods["SetSpeedRate"] = methods["SetSpeed"]
+	methods["SetSpeed"] = setSpeedRate
+	methods["SetSpeedRate"] = setSpeedRate
+	methods["UpdateSpeed"] = func(_ context.Context, args []any) ([]any, error) {
+		mt, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if mt >= 9 {
+			return nil, fmt.Errorf("UpdateSpeed requires a valid UnitMoveType, got %d", mt)
+		}
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return nil, nil
+		}
+		s.server.updateCreatureSpeed(motion, int(mt))
+		return nil, nil
+	}
 	// SetSanctuary is the session-creature twin of the handler binding
 	// (UnitMethods.h:1892-1906): the PVPFlags sanctuary bit plus the
 	// true-leg CombatStop() + CombatStopWithPets() teardown —

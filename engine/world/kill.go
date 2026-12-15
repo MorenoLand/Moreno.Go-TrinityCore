@@ -1149,6 +1149,7 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			// BattlefieldWG::OnUnitDeath rides the same setDeathState
 			// zone-script fire (BattlefieldWG.cpp:999-1005).
 			s.server.onWGUnitDeath(motion)
+			s.server.stampCreatureCorpseFields(motion)
 		}
 		// Unit::Kill's party-kill broadcast (Unit.cpp:11208-11232): when
 		// the killing blow lands and the creature's player-damage
@@ -1537,41 +1538,9 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		})
 	}
 
-	// Pet::setDeathState (Pet.cpp:566-588): the CORPSE arm for hunter pets
-	// (PetType 1 = HUNTER_PET, petTypeHunter): the corpse is non-lootable
-	// (dynamic flags cleared above) and non-skinnable, and the pet loses
-	// one happiness level (ModifyPower(POWER_HAPPINESS, -HAPPINESS_LEVEL_SIZE),
-	// unsigned-clamped at zero) unless it died in a battleground or arena.
-	// Powers[4] is POWER_HAPPINESS (aura_power.go) and motion.Happiness is
-	// the persisted source (pet_save.go), so both are updated.
 	if s.server != nil {
-		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil && motion.PetID != 0 && motion.OwnerGUID != 0 && motion.PetType == petTypeHunter {
-			bgOrArena := false
-			if s.server.Data != nil {
-				if mapInfo, found, err := s.server.Data.Map(target.Map); err == nil && found {
-					bgOrArena = mapInfo.IsBattleground() || mapInfo.IsBattleArena()
-				}
-			}
-			s.server.motionMu.Lock()
-			motion.UnitFlags &^= unitFlagSkinnable
-			if !bgOrArena {
-				if motion.Powers[4] > petHappinessLevelSize {
-					motion.Powers[4] -= petHappinessLevelSize
-				} else {
-					motion.Powers[4] = 0
-				}
-				motion.Happiness = motion.Powers[4]
-			}
-			happiness, unitFlags := motion.Powers[4], motion.UnitFlags
-			s.server.motionMu.Unlock()
-			s.server.broadcastCreatureValuesUpdateInInstance(target.Map, target.InstanceID, target.GUID, map[int]uint32{
-				unitFieldPower1 + 4: happiness,
-				unitFieldFlags:      unitFlags,
-			})
-			// Unit::ClearAllReactives (Unit.cpp:10766-10767): a dying
-			// hunter pet clears its combo points (the JUST_DIED arm,
-			// Unit.cpp:8927).
-			s.server.clearHunterPetReactives(motion)
+		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
+			s.server.applyHunterPetCorpseArm(motion)
 		}
 	}
 
@@ -2048,6 +2017,62 @@ func (s *Server) creatureDeathFallLeg(dead *creatureMotion) {
 	s.launchCreatureFallSplineAllowDead(dead, x, y, ground, 0, true)
 }
 
+// applyHunterPetCorpseArm is Pet::setDeathState's CORPSE arm
+// (Pet.cpp:566-588) for hunter pets: non-skinnable corpse, one
+// happiness level lost (unsigned-clamped) unless battleground/arena,
+// combo reactives cleared (Unit.cpp:8927). No-op for non-hunter-pets.
+func (s *Server) applyHunterPetCorpseArm(motion *creatureMotion) {
+	if s == nil || motion == nil || motion.PetID == 0 || motion.OwnerGUID == 0 || motion.PetType != petTypeHunter {
+		return
+	}
+	bgOrArena := false
+	if s.Data != nil {
+		if mapInfo, found, err := s.Data.Map(motion.Map); err == nil && found {
+			bgOrArena = mapInfo.IsBattleground() || mapInfo.IsBattleArena()
+		}
+	}
+	s.motionMu.Lock()
+	motion.DynamicFlags = 0
+	motion.UnitFlags &^= unitFlagSkinnable
+	if !bgOrArena {
+		if motion.Powers[4] > petHappinessLevelSize {
+			motion.Powers[4] -= petHappinessLevelSize
+		} else {
+			motion.Powers[4] = 0
+		}
+		motion.Happiness = motion.Powers[4]
+	}
+	happiness, unitFlags := motion.Powers[4], motion.UnitFlags
+	s.motionMu.Unlock()
+	s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, map[int]uint32{
+		unitFieldPower1 + 4:   happiness,
+		unitFieldFlags:        unitFlags,
+		unitFieldDynamicFlags: 0,
+	})
+	s.clearHunterPetReactives(motion)
+}
+
+// stampCreatureCorpseFields is the Unit::setDeathState JUST_DIED
+// field arm (Unit.cpp:8950-8953) for the combat kill funnels:
+// DeathState CORPSE (Creature::setDeathState promotes), current
+// power zeroed, emote state zeroed — with the values broadcast.
+func (s *Server) stampCreatureCorpseFields(motion *creatureMotion) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	motion.DeathState = creatureDeathCorpse
+	values := map[int]uint32{unitFieldNPCEmoteState: 0}
+	if motion.PowerType < uint32(len(motion.Powers)) {
+		motion.Powers[motion.PowerType] = 0
+		values[unitFieldPower1+int(motion.PowerType)] = 0
+	}
+	motion.EmoteState = 0
+	motion.EmoteStateKnown = true
+	s.motionMu.Unlock()
+	s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, values)
+}
+
 func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	if s == nil || dead == nil {
 		return
@@ -2104,6 +2129,8 @@ func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	// BattlefieldWG::OnUnitDeath rides the same setDeathState zone-script
 	// fire (BattlefieldWG.cpp:999-1005).
 	s.onWGUnitDeath(dead)
+	s.stampCreatureCorpseFields(dead)
+	s.applyHunterPetCorpseArm(dead)
 }
 
 // firePVPKillHook fires Eluna PLAYER_EVENT_ON_KILL_PLAYER (6):
@@ -3301,6 +3328,8 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 			if m := s.findCreatureMotionLocked(respawn.Map, 0, rawGUID); m != nil {
 				motion = m
 				motion.Health = respawn.Health
+				motion.DeathState = creatureDeathAlive
+				motion.UnitFlags &^= unitFlagSkinnable
 				motion.MaxHealth = respawn.Health
 				motion.BaseMaxHealth = respawn.Health
 				motion.X, motion.Y, motion.Z = respawn.X, respawn.Y, respawn.Z
@@ -3449,6 +3478,8 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 		motion = s.findCreatureMotionLocked(item.key.MapID, item.key.InstanceID, creatureWorldGUID(respawn.GUID, respawn.Entry))
 		if motion != nil {
 			motion.Health, motion.MaxHealth, motion.DynamicFlags = respawn.Health, respawn.Health, 0
+			motion.DeathState = creatureDeathAlive
+			motion.UnitFlags &^= unitFlagSkinnable
 			motion.X, motion.Y, motion.Z = respawn.X, respawn.Y, respawn.Z
 			motion.InCombat, motion.Evading, motion.TargetGUID, motion.Moving = false, false, 0, false
 			motion.Looted = false

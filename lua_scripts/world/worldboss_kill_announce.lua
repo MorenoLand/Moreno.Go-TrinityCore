@@ -29,10 +29,11 @@ RegisterPlayerEvent(7, onKillCreature)
 -- SetSpeed arm is live. The zone hook fires as Eluna player event 27
 -- from updateZoneAndArea (terrain.go) whenever the zone or area changes,
 -- and SetSpeed is the player UnitMethods::SetSpeed bridge
--- (lua_player.go) — absolute speed, rate 2.0 / base run 7.0.
+-- (lua_player.go) in RATE form (Trinity Eluna arm), so the C++
+-- absolute 2.0 (Unit::SetSpeed) divides by base run 7.0 here.
 local function onUpdateZone(event, player, newZone, newArea)
     if newArea == 420 then
-        player:SetSpeed(1, 2.0)
+        player:SetSpeedRate(1, 2.0 / 7.0)
     end
 end
 

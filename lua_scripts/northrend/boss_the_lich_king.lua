@@ -308,8 +308,8 @@
 -- randomAlivePlayer skipFirst idiom). VileSpiritActivateEvent
 -- REACT_AGGRESSIVE (:472-484) + JustSummoned vile-spirit leg (:774-781)
 -- PORTED 2026-11-08 (lichKingJustSummoned + onVileSpiritActivate):
--- flight-speed leg stays out (SetSpeedRate rejects MOVE_FLIGHT, no
--- script flight-rate field); the Frostmourne-phase activate gate is
+-- flight-speed leg ported (SetSpeedRate MOVE_FLIGHT=6, 0.5);
+-- the Frostmourne-phase activate gate is
 -- PORTED 2026-11-08 (lkPhase read in lichKingJustSummoned);
 -- EVENT_VILE_SPIRITS 79.5s/:1034 timer + DoCastAOE 70498 PORTED
 -- 2026-11-08 (onVileSpirits, PHASE_THREE-gated on the lkPhase model).
@@ -1659,15 +1659,13 @@ local function lichKingJustSummoned(_, creature, summoned)
         end
     -- C++ :774-781: vile spirit REACT_PASSIVE + flight speed 0.5 +
     -- MoveRandom(10.0) + VileSpiritActivateEvent at 15s (unless in the
-    -- Frostmourne phase). The flight-speed leg stays out: SetSpeedRate
-    -- rejects MOVE_FLIGHT and Go models flight speed as a constant 7.0
-    -- with no script-rate field (creaturemotion.go:679), so the spirit
-    -- wanders at base speed; the Go MoveRandom is a single walk spline,
+    -- Frostmourne phase). The Go MoveRandom is a single walk spline,
     -- not the repeating C++ wander generator. The Frostmourne-phase gate
     -- is PORTED 2026-11-08 (lkPhase read below — a spirit summoned
     -- during Frostmourne gets no 15s activate, per C++ :780).
     elseif summoned:GetEntry() == ENTRY_VILE_SPIRIT then
         summoned:SetReactState(0) -- REACT_PASSIVE
+        summoned:SetSpeedRate(6, 0.5) -- MOVE_FLIGHT, boss_the_lich_king.cpp:778
         summoned:MoveRandom(10.0)
         -- C++ :780: no VileSpiritActivateEvent while in PHASE_FROSTMOURNE
         -- (phase model landed 2026-11-08; the phase is only ever written

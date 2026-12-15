@@ -985,10 +985,11 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// FLIGHT are set to 1.0 (Creature.cpp:529-532); the back-speed UpdateSpeed
 	// arms only apply debuffs (Unit.cpp:8675-8677), so the template multipliers
 	// never reach RUN_BACK/SWIM/SWIM_BACK/FLIGHT/FLIGHT_BACK at spawn.
-	// Documented delta: a later UpdateSpeed(MOVE_SWIM/MOVE_FLIGHT) would fold
-	// the template speed_run into the rate (Unit.cpp:8750); Go never re-sends
-	// creature speeds after create, so the init-time rates stand.
-	for _, speed := range []float32{2.5 * spawn.WalkSpeed, 7 * spawn.RunSpeed, 4.5, 4.722222, 2.5, 7, 4.5, 3.141594, 3.14} {
+	// Documented delta: the create block carries init-time rates, not
+	// live GetSpeed values (Object.cpp:337-345) — a late observer of a
+	// slowed/scripted creature reads template speeds until the next
+	// SetSpeedRate broadcast.
+	for _, speed := range []float32{2.5 * normalizeTemplateWalkRate(spawn.WalkSpeed), 7 * normalizeTemplateRunRate(spawn.RunSpeed), 4.5, 4.722222, 2.5, 7, 4.5, 3.141594, 3.14} {
 		block.WriteF32(speed)
 	}
 	block.WriteU8(uint8(mask.BlockCount()))

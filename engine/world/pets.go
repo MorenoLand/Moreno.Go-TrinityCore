@@ -1311,7 +1311,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 		var npcFlags, dynamicFlags, rangeAttack int64
 		var scale, hoverHeight, walkSpeed, runSpeed float64
 		if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(npcflag, 0), COALESCE(dynamicflags, 0), COALESCE(scale, 1), COALESCE(HoverHeight, 1), COALESCE(speed_walk, 1), COALESCE(speed_run, 1), COALESCE(RangeAttackTime, 2000) FROM creature_template WHERE entry = ?", entry).Scan(&npcFlags, &dynamicFlags, &scale, &hoverHeight, &walkSpeed, &runSpeed, &rangeAttack)
+			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(npcflag, 0), COALESCE(dynamicflags, 0), COALESCE(scale, 1), COALESCE(HoverHeight, 1), COALESCE(speed_walk, 1), COALESCE(speed_run, 1.14286), COALESCE(RangeAttackTime, 2000) FROM creature_template WHERE entry = ?", entry).Scan(&npcFlags, &dynamicFlags, &scale, &hoverHeight, &walkSpeed, &runSpeed, &rangeAttack)
 		}
 		// Unit::SetMinion (Unit.cpp:6053-6057) sets
 		// UNIT_FLAG_PLAYER_CONTROLLED on every player-owned minion;
@@ -1319,7 +1319,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 		// broadcast it too. Non-critter pets hardcode it (pet_cooldowns.go)
 		// and charmed creatures get it (creaturemotion.go) — only the
 		// critter branch missed the OR.
-		updateBlock = buildCreatureUpdate(ctx, creatureSpawn{GUID: uint32(petGUID), RawGUID: petGUID, Entry: entry, Map: s.player.Map, X: petX, Y: petY, Z: petZ, Orientation: petO, Model: modelID, Faction: faction, NPCFlags: uint32(npcFlags), UnitFlags: stats.UnitFlags | unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, DynamicFlags: uint32(dynamicFlags), CreatedBySpell: uint32(createdBySpell), OwnerGUID: s.playerGUID, Level: stats.Level, Health: stats.Health, MaxHealth: stats.MaxHealth, Scale: float32(scale), HoverHeight: float32(hoverHeight), BoundingRadius: petBoundingRadius, CombatReach: petCombatReach, WalkSpeed: float32(walkSpeed), RunSpeed: float32(runSpeed), AttackTime: stats.AttackTime, RangedAttack: uint32(rangeAttack)}, s)
+		updateBlock = buildCreatureUpdate(ctx, creatureSpawn{GUID: uint32(petGUID), RawGUID: petGUID, Entry: entry, Map: s.player.Map, X: petX, Y: petY, Z: petZ, Orientation: petO, Model: modelID, Faction: faction, NPCFlags: uint32(npcFlags), UnitFlags: stats.UnitFlags | unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, DynamicFlags: uint32(dynamicFlags), CreatedBySpell: uint32(createdBySpell), OwnerGUID: s.playerGUID, Level: stats.Level, Health: stats.Health, MaxHealth: stats.MaxHealth, Scale: float32(scale), HoverHeight: float32(hoverHeight), BoundingRadius: petBoundingRadius, CombatReach: petCombatReach, WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)), AttackTime: stats.AttackTime, RangedAttack: uint32(rangeAttack)}, s)
 	} else {
 		attributes := s.getPetAttributes(ctx, entry, level, uint8(petType))
 		// The UNIT_FIELD_STAT0+index broadcast carries the aura-fed stats
@@ -3021,6 +3021,7 @@ func (s *session) handleResurrectPet(ctx context.Context, spellID uint32, eff wo
 			// to PET_FOLLOW_DIST on its next step), dynamic flags cleared
 			// (UNIT_DYNFLAG_NONE), health set to the revive percent.
 			motion.Health = reviveHP
+			motion.DeathState = creatureDeathAlive
 			motion.DynamicFlags = 0
 			motion.InCombat = false
 			motion.TargetGUID = 0

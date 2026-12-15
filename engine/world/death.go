@@ -1213,6 +1213,9 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		// then unsummons all totems and removes all remaining
 		// controlled units (charmed, guardians, minions, puppets).
 		s.removePet(ctx, petSaveNotInSlot, true)
+		// ExitVehicle (Unit.cpp:8915) before UnsummonAllTotems /
+		// RemoveAllControlled (:8919-8920) and the aura strip.
+		s.exitVehicle(ctx)
 		s.destroyAllTotems()
 		if s.server != nil {
 			s.server.removeAllControlled(ctx, s.player.Map, s.player.InstanceID, s.playerGUID)
@@ -1417,12 +1420,8 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		}
 	}
 	if !spiritOfRedemption {
-		// Unit::setDeathState JUST_DIED (Unit.cpp:8915, 8951-8953):
-		// ExitVehicle before the aura strip, and UNIT_NPC_EMOTESTATE to
-		// 0 with health/power (health is already 0, power zeroed above).
-		// Aura-carrying rides are already stripped by clearDeathAuras;
-		// only aura-less Lua boarding is missed without the exit call.
-		s.exitVehicle(ctx)
+		// UNIT_NPC_EMOTESTATE to 0 with health/power (Unit.cpp:8953;
+		// ExitVehicle ran ahead of the controlled sweep above).
 		s.player.EmoteState = 0
 		s.clearDiminishings()
 		s.stopMirrorTimers()
@@ -1558,10 +1557,19 @@ func (s *session) completeSpiritOfRedemptionDeath(ctx context.Context) {
 	// no temporary-guardian exemption (Player.cpp:1407), then
 	// UnsummonAllTotems + RemoveAllControlled (Unit.cpp:8919-8920).
 	s.removePet(ctx, petSaveNotInSlot, true)
+	s.exitVehicle(ctx)
 	s.destroyAllTotems()
 	if s.server != nil {
 		s.server.removeAllControlled(ctx, s.player.Map, s.player.InstanceID, s.playerGUID)
+		s.server.clearComboPointHolders(s.playerGUID)
 	}
+	// Player::setDeathState arms (Player.cpp:1385-1404) + reactives
+	// (Unit.cpp:8927) + emote zero (:8953), deferred with the cascade.
+	s.player.DrunkenState = 0
+	s.clearSessionComboPoints()
+	s.clearAllReactives()
+	s.resurrection = nil
+	s.player.EmoteState = 0
 	if s.playerLoaded && s.player.PlayerFieldBytes&playerFieldByteReleaseTimer == 0 {
 		s.player.PlayerFieldBytes |= playerFieldByteReleaseTimer
 	}
@@ -2392,6 +2400,10 @@ func (s *session) handleRepopRequest(ctx context.Context, payload []byte) bool {
 	// WorldSession::HandleRepopRequest (MiscHandler.cpp:84) fires it after the
 	// guards, before the pet dismissal and the ghost conversion.
 	s.triggerPlayerEvent(ctx, scripting.PlayerEventRepop, s.luaPlayer())
+	// MiscHandler.cpp:88: RemoveGhoul ahead of the pet dismissal — a
+	// ghouled player who releases spirit stops being ghouled
+	// (Unit::IsGhouled, Unit.cpp:8896).
+	s.removeAura(spellRaiseAlly)
 	// WorldSession::HandleRepopRequest, MiscHandler.cpp:87-89 — dismiss any
 	// pet before the repop (e.g. a warlock re-summon while dead), with no
 	// temporary-guardian exemption, then sweep any remaining controlled
@@ -3210,7 +3222,17 @@ func (s *session) handleResurrectResponse(ctx context.Context, payload []byte) b
 	// (spell_dk_raise_ally, 46619) stays unbridged — applyAura holds
 	// the shell until the spell-script summon model exists.
 	if data.Aura != 0 {
-		s.applyAura(data.Aura)
+		// CastSpell(this, aura) (Player.cpp:24206): the aura runs
+		// its DBC duration, not applyAura's 30-minute shell default.
+		durationMs := uint32(1800000)
+		if s.server != nil && s.server.Data != nil {
+			if spell, found, err := s.server.Data.Spell(data.Aura); err == nil && found && spell.DurationIndex > 0 {
+				if dur, ok, derr := s.server.Data.SpellDuration(spell.DurationIndex, uint32(s.player.Level)); derr == nil && ok && dur > 0 {
+					durationMs = uint32(dur)
+				}
+			}
+		}
+		s.applyAuraWithDuration(data.Aura, durationMs)
 		s.sendRaiseAllyWhisper(ctx, data.GUID)
 		s.resurrection = nil
 		return true

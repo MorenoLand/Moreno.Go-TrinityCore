@@ -801,7 +801,14 @@ type session struct {
 	// not "cleared" — without the flag it would be indistinguishable from
 	// unset and movementSpeeds() would fall back to the aura speed.
 	gmSpeedRatesKnown [9]bool
-	attackTarget      uint64
+	// lastEffectiveSpeeds banks the last absolute speed actually sent
+	// per UnitMoveType (the m_speed_rate value SetSpeedRate's
+	// no-op-on-unchanged gate compares against, Unit.cpp:8827), so an
+	// aura recompute that lands on the same speed sends no packet and
+	// registers no forced-speed-change ACK.
+	lastEffectiveSpeeds      [9]float32
+	lastEffectiveSpeedsKnown [9]bool
+	attackTarget             uint64
 	// meleeAttackSuppressed is !UNIT_STATE_MELEE_ATTACKING for the
 	// current attackTarget (Unit::Attack meleeAttack=false / same-
 	// victim toggle off, Unit.cpp:5686-5723): the victim stays

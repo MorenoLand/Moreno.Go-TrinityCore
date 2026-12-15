@@ -100,6 +100,8 @@ type Config struct {
 	RateDropItemReferenced                  float64 // CONFIG_RATE_DROP_ITEM_REFERENCED (World.cpp:544, "Rate.Drop.Item.Referenced", default 1)
 	RateDropItemReferencedAmount            float64 // CONFIG_RATE_DROP_ITEM_REFERENCED_AMOUNT (World.cpp:545, "Rate.Drop.Item.ReferencedAmount", default 1)
 	RateDropMoney                           float64 // CONFIG_RATE_DROP_MONEY (World.cpp:546, "Rate.Drop.Money", default 1)
+	RateMoveSpeed                           float64 // RATE_MOVESPEED (World.cpp:597, "Rate.MoveSpeed", default 1; scales playerBaseMoveSpeed, World.cpp:603)
+	RateMoveSpeedSet                        bool    // Rate.MoveSpeed was set explicitly (an explicit 0 is kept, World.cpp:598)
 	GMFreezeAuraDuration                    uint32
 	EnableMmaps                             bool
 	MaxGroupXPDistance                      float64
@@ -414,6 +416,7 @@ func Default() Config {
 	c.RateDropItemReferenced = 1
 	c.RateDropItemReferencedAmount = 1
 	c.RateDropMoney = 1
+	c.RateMoveSpeed = 1
 	c.GMFreezeAuraDuration = 0
 	c.EnableMmaps = true
 	c.MaxGroupXPDistance = 74
@@ -1191,6 +1194,16 @@ func (c *Config) set(key, value string) error {
 		return setFloat64(&c.RateDropItemReferencedAmount, key, value)
 	case "Rate.Drop.Money":
 		return setFloat64(&c.RateDropMoney, key, value)
+	case "Rate.MoveSpeed":
+		// World.cpp:597-602: Rate.MoveSpeed < 0 becomes 1.
+		if err := setFloat64(&c.RateMoveSpeed, key, value); err != nil {
+			return err
+		}
+		if c.RateMoveSpeed < 0 {
+			c.RateMoveSpeed = 1
+		}
+		c.RateMoveSpeedSet = true
+		return nil
 	case "Rate.RepairCost":
 		// World.cpp:555-558: Rate.RepairCost must be >= 0; negatives become 0.
 		if err := setFloat64(&c.RateRepairCost, key, value); err != nil {

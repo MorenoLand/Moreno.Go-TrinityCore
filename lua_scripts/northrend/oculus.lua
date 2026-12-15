@@ -60,9 +60,8 @@
 --   via RegisterVehicleEvent 5 (add) / 6 (remove), kologarn
 --   precedent; the UpdateAI health check rides a 1s CreateLuaEvent
 --   pump (no UpdateAI tick surface — check granularity is the one
---   deviation). SetSpeedRate(MOVE_FLIGHT, 1.0) stays out (the
---   bridge rejects non-RUN types; 1.0 is the default flight rate,
---   so the leg is a no-op); SetOrientation(2.5) rides
+--   deviation). SetSpeedRate(MOVE_FLIGHT, 1.0) is ported;
+--   SetOrientation(2.5) rides
 --   SetFacingTo(2.5), the absolute-facing twin.
 -- - The remaining SpellScripts/AuraScripts: shock lance damage
 --   calc (49840) ports Go-side
@@ -347,12 +346,12 @@ end
 local function drakeTakeOffTick(vehicle, guid)
     -- C++ EVENT_TAKE_OFF (oculus.cpp:397-410) in C++ order:
     -- DespawnOrUnsummon(2050ms), SetOrientation(2.5) via the
-    -- absolute-facing twin SetFacingTo, Talk, position + offset
-    -- (10, 10, 12), SetDisableGravity(true), MovePoint.
-    -- SetSpeedRate(MOVE_FLIGHT, 1.0) stays out: the bridge rejects
-    -- non-RUN types, and 1.0 is the default flight rate (no-op).
+    -- absolute-facing twin SetFacingTo, SetSpeedRate(MOVE_FLIGHT,
+    -- 1.0), Talk, position + offset (10, 10, 12),
+    -- SetDisableGravity(true), MovePoint.
     vehicle:DespawnOrUnsummon(2050)
     vehicle:SetFacingTo(2.5)
+    vehicle:SetSpeedRate(6, 1.0) -- MOVE_FLIGHT, oculus.cpp:382
     vehicle:Talk(SAY_DRAKES_TAKEOFF)
     vehicle:SetDisableGravity(true)
     vehicle:MoveTo(POINT_TAKE_OFF, vehicle:GetX() + 10, vehicle:GetY() + 10, vehicle:GetZ() + 12)

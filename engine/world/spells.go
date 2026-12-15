@@ -47303,8 +47303,10 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	}
 	// Unit::UpdateSpeed (Unit.cpp:8666): a fresh speed aura recomputes the
 	// creature's run rate — previously snares never slowed creatures.
-	if s.server != nil && spellHasSpeedAura(spell) {
-		s.server.refreshCreatureRunSpeed(targetKey, targetGUID)
+	if s.server != nil {
+		if mask := speedAuraMoveMask(spell); mask != 0 {
+			s.server.refreshCreatureSpeedMask(targetKey, targetGUID, mask)
+		}
 	}
 	// AuraEffect::HandleAuraModScale (SpellAuraEffects.cpp:2139): a fresh
 	// MOD_SCALE/MOD_SCALE_2 application recomputes the target's object
@@ -53182,7 +53184,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	removedLinkedParentCaster := uint64(0)
 	wasQuestTame := false
 	questTameCaster := uint64(0)
-	wasSpeedAura := false
+	var speedAuraMask uint16
 	// Pre-erase snapshot of the removed aura's stored effect amounts: the
 	// 34/132 remove halves read them like C++ reads the erased AuraEffect's
 	// GetAmount() (SpellAuraEffects.cpp:3658), not DBC base points.
@@ -53211,7 +53213,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				// creature's run rate once the aura is erased below.
 				if s.server.Data != nil {
 					if saura, sfound, serr := s.server.Data.Spell(spellID); serr == nil && sfound {
-						wasSpeedAura = spellHasSpeedAura(saura)
+						speedAuraMask = speedAuraMoveMask(saura)
 					}
 				}
 				wasControlVehicle = aura.AuraType == spellAuraControlVehicle
@@ -53389,8 +53391,8 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	s.server.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_AURA_UPDATE), removePkt, key.Map, key.InstanceID, key.GUID)
 	// Unit::UpdateSpeed remove arm (Unit.cpp:8666): a dropped speed aura
 	// recomputes the creature's run rate.
-	if wasSpeedAura {
-		s.server.refreshCreatureRunSpeed(key, key.GUID)
+	if speedAuraMask != 0 {
+		s.server.refreshCreatureSpeedMask(key, key.GUID, speedAuraMask)
 	}
 	// Guardian::UpdateStats on pet aura remove (StatSystem.cpp:1266-1282 via
 	// Unit::UpdateUnitMod -> UpdateStats, Unit.cpp:9304-9310) — the timed
@@ -53780,7 +53782,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	removedLinkedParentCaster := uint64(0)
 	wasQuestTame := false
 	questTameCaster := uint64(0)
-	wasSpeedAura := false
+	var speedAuraMask uint16
 	wasSchoolImmunity := false
 	// Pre-erase snapshot of the removed aura's stored effect amounts: the
 	// 34/132 remove halves read them like C++ reads the erased AuraEffect's
@@ -53809,7 +53811,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				// creature's run rate once the aura is erased below.
 				if s.Data != nil {
 					if saura, sfound, serr := s.Data.Spell(spellID); serr == nil && sfound {
-						wasSpeedAura = spellHasSpeedAura(saura)
+						speedAuraMask = speedAuraMoveMask(saura)
 					}
 				}
 				wasControlVehicle = aura.AuraType == spellAuraControlVehicle
@@ -54051,8 +54053,8 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_AURA_UPDATE), removePkt, key.Map, key.InstanceID, key.GUID)
 	// Unit::UpdateSpeed remove arm (Unit.cpp:8666): a dropped speed aura
 	// recomputes the creature's run rate.
-	if wasSpeedAura {
-		s.refreshCreatureRunSpeed(key, key.GUID)
+	if speedAuraMask != 0 {
+		s.refreshCreatureSpeedMask(key, key.GUID, speedAuraMask)
 	}
 	// Aura::HandleAuraSpecificMods table-driven remove arms
 	// (SpellAuras.cpp:1352-1378) for creature targets: the spell_linked rows

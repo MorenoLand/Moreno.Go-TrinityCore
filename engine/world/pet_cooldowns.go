@@ -53,9 +53,17 @@ func (s *session) registerPetMotion(ctx context.Context, petGUID uint64, petID u
 		mod := petHappinessDamageMod(happiness)
 		minDamage, maxDamage = minDamage*mod, maxDamage*mod
 	}
-	motion := &creatureMotion{GUID: petGUID, Entry: entry, LootMode: lootModeDefault, Map: s.player.Map, InstanceID: s.player.InstanceID, HomeX: x, HomeY: y, HomeZ: z, X: x, Y: y, Z: z, Orientation: orientation, Speed: 2.5, RunSpeed: 7, Faction: faction, Level: level, UnitFlags: unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, AttackTime: 2000, RangedAttackTime: 2000, CombatReach: combatReach, Health: health, MaxHealth: maxHealth, Mana: mana, MaxMana: maxMana, PowerType: powerType, Powers: powers, MaxPowers: maxPowers, PetID: petID, PetType: petType, PetNextLevelXP: nextLevelXP, FocusRegenTimer: 4 * time.Second, HappinessTimer: 7500 * time.Millisecond, Happiness: happiness, Experience: experience, OwnerGUID: s.playerGUID, Spells: spells, SpellCooldowns: make(map[uint32]time.Time), SpellCategoryCooldowns: make(map[uint32]time.Time), SpellCooldownCategories: make(map[uint32]uint32), SpellCooldownCategoryEnds: make(map[uint32]time.Time), PetCommand: PetCommandFollow, PetReact: reactState, AutocastSpells: autocast, MinDamage: minDamage, MaxDamage: maxDamage, Refreshed: time.Now(), PhaseMask: s.currentPlayerPhaseMask()}
+	walkRate, runRate := float32(1.0), float32(1.14286)
+	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		var walkSpeed, runSpeed float64
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1.14286) FROM creature_template WHERE entry = ?", entry).Scan(&walkSpeed, &runSpeed); err == nil {
+			walkRate, runRate = normalizeTemplateWalkRate(float32(walkSpeed)), normalizeTemplateRunRate(float32(runSpeed))
+		}
+	}
+	motion := &creatureMotion{GUID: petGUID, Entry: entry, LootMode: lootModeDefault, Map: s.player.Map, InstanceID: s.player.InstanceID, HomeX: x, HomeY: y, HomeZ: z, X: x, Y: y, Z: z, Orientation: orientation, Speed: creatureWalkVelocity(float64(walkRate)), RunSpeed: creatureRunVelocity(float64(runRate)), BaseWalkRate: walkRate, BaseRunRate: runRate, Faction: faction, Level: level, UnitFlags: unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, AttackTime: 2000, RangedAttackTime: 2000, CombatReach: combatReach, Health: health, MaxHealth: maxHealth, Mana: mana, MaxMana: maxMana, PowerType: powerType, Powers: powers, MaxPowers: maxPowers, PetID: petID, PetType: petType, PetNextLevelXP: nextLevelXP, FocusRegenTimer: 4 * time.Second, HappinessTimer: 7500 * time.Millisecond, Happiness: happiness, Experience: experience, OwnerGUID: s.playerGUID, Spells: spells, SpellCooldowns: make(map[uint32]time.Time), SpellCategoryCooldowns: make(map[uint32]time.Time), SpellCooldownCategories: make(map[uint32]uint32), SpellCooldownCategoryEnds: make(map[uint32]time.Time), PetCommand: PetCommandFollow, PetReact: reactState, AutocastSpells: autocast, MinDamage: minDamage, MaxDamage: maxDamage, Refreshed: time.Now(), PhaseMask: s.currentPlayerPhaseMask()}
 	// Pet : Guardian : Minion (Pet.cpp:43-57): a true pet carries
 	// UNIT_MASK_GUARDIAN and UNIT_MASK_MINION alongside UNIT_MASK_PET.
+	seedCreatureSpeedBanks(motion)
 	motion.IsGuardian = true
 	motion.IsMinion = true
 	motion.Stats = attributes

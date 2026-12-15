@@ -393,6 +393,15 @@ func (s *session) damageThreatAmountWithModFold(ctx context.Context, spellID uin
 
 // spellHasInitialThreat mirrors SpellInfo::HasInitialAggro (SpellInfo.cpp:1261).
 func spellHasInitialThreat(spell wotlk.Spell) bool {
+	// SpellMgr::LoadSpellInfoCorrections NO_INITIAL_AGGRO fixes:
+	// added to 50526/15290 (SpellMgr.cpp:3665-3673) and 17466/17467
+	// (:4890-4895), removed from 72347 (:4281-4286).
+	switch spell.ID {
+	case 50526, 15290, 17466, 17467:
+		return false
+	case 72347:
+		return spell.AttributesEx&spellAttr1NoThreat == 0
+	}
 	return spell.AttributesEx&spellAttr1NoThreat == 0 && spell.AttributesEx3&spellAttr3NoInitialAggro == 0
 }
 

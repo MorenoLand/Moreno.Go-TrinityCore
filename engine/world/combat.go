@@ -2594,6 +2594,21 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	// (PassiveAI.cpp:76-79), bridged in triggerCritterFlee.
 	if s.server != nil && s.player != nil {
 		s.server.triggerCritterFlee(ctx, target, s.player.X, s.player.Y, s.player.GUID)
+		// AtTargetAttacked (Unit.cpp:8969-8991) pre-roll arms, as on
+		// the melee swing: PvP flag, engage (+ owner), tap — a missed
+		// shot still engages/taps/flags.
+		s.server.flagTargetAttackedContestedPvP(s.playerGUID, target.GUID, s.player.Map, s.player.InstanceID)
+		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil && vicSess.player != nil {
+			markPlayerInCombat(ctx, vicSess, s.playerGUID)
+		} else if !s.server.isCreatureEvadingInInstance(s.player.Map, s.player.InstanceID, target.GUID) {
+			s.server.triggerCreatureAggro(ctx, target.GUID, s.playerGUID, true)
+			s.server.engageAttackedTargetOwner(ctx, target.GUID, s.playerGUID)
+			s.server.motionMu.Lock()
+			if motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, target.GUID); motion != nil {
+				s.server.recordCreatureTap(motion, s.playerGUID, s.groupID, 0, motion.Health, true)
+			}
+			s.server.motionMu.Unlock()
+		}
 	}
 	// Unit::AttackerStateUpdate (Unit.cpp:2141-2144): the MELEE_ATTACK strip
 	// fires ahead of the ranged early-out, so shots break these auras too.

@@ -204,7 +204,7 @@ local marrowgarState = {}
 local function getMarrowgarState(guid)
     local st = marrowgarState[guid]
     if not st then
-        st = {boneSlice = false, spikeImmune = {}, baseRunRate = 1.0, stormDuration = 20000}
+        st = {boneSlice = false, spikeImmune = {}, baseRunRate = nil, stormDuration = 20000}
         marrowgarState[guid] = st
     end
     return st
@@ -298,7 +298,7 @@ end
 -- (_boneStormDuration), SetSpeedRate x3, Talk(SAY_BONE_STORM 2), END @
 -- duration+1ms, fallthrough to MOVE. Duration RAID_MODE(20s, 30s, 20s,
 -- 30s) = 10-man 20s / 25-man 30s (:136); the x3 rate multiplies the
--- GetSpeed(1)/7.0 rate captured at engage.
+-- GetSpeedRate(1) captured at engage.
 onBoneStormBegin = function(creature, guid)
     -- Gated-loop arm (pre-loop :193): the whole BEGIN leg waits out a
     -- cast in flight (speed/Talk/END schedule ride the event).
@@ -355,7 +355,8 @@ onBoneStormEnd = function(creature, guid)
     if victim then
         creature:MoveChase(victim)
     end
-    creature:SetSpeedRate(1, 0)
+    local st = getMarrowgarState(guid)
+    creature:SetSpeedRate(1, st.baseRunRate or 1.0)
     schedule(guid, "enableSlice", 10000, function() onEnableBoneSlice(creature, guid) end)
     if not creature:IsHeroic() then
         schedule(guid, "graveyard", 15000, function() onGraveyard(creature, guid) end)
@@ -560,10 +561,10 @@ local function marrowgarJustEngagedWith(event, creature, target)
     -- COLDFLAME 5s, WARN_BONE_STORM {45s,50s}, ENRAGE 10min (above).
     -- Seeded here (engage follows reset; the enrage precedent). The
     -- bone-slice poller starts now and reads the _boneSlice latch.
-    local runSpeed = creature:GetSpeed(1)
-    if runSpeed <= 0 then runSpeed = 7.0 end
     local st = getMarrowgarState(guid)
-    st.baseRunRate = runSpeed / 7.0
+    if st.baseRunRate == nil then
+        st.baseRunRate = creature:GetSpeedRate(1)
+    end
     st.stormDuration = 20000
     if creature:Is25ManRaid() then st.stormDuration = 30000 end
     schedule(guid, "graveyard", 15000, function() onGraveyard(creature, guid) end)
@@ -591,12 +592,16 @@ local function marrowgarReset(event, creature)
     end
     -- C++ Reset() :144-146: SetSpeedRate(MOVE_RUN, _baseSpeed) restores the
     -- template rate (_baseSpeed is GetSpeedRate(MOVE_RUN) captured in the AI
-    -- constructor); rate <= 0 clears the script override, restoring the
-    -- template rate. Then RemoveAurasDueToSpell(SPELL_BONE_STORM) and
+    -- constructor, here at engage or this reset on first spawn),
+    -- restored verbatim. Then RemoveAurasDueToSpell(SPELL_BONE_STORM) and
     -- RemoveAurasDueToSpell(SPELL_BERSERK) — order kept (RemoveAura bridge,
     -- boss_lady_deathwhisper.lua precedent). Without this an evade during
     -- bone storm re-seeds the storm phase with the aura still on.
-    creature:SetSpeedRate(1, 0)
+    local rst0 = getMarrowgarState(creature:GetGUIDLow())
+    if rst0.baseRunRate == nil then
+        rst0.baseRunRate = creature:GetSpeedRate(1)
+    end
+    creature:SetSpeedRate(1, rst0.baseRunRate)
     creature:RemoveAura(SPELL_BONE_STORM)
     creature:RemoveAura(SPELL_BERSERK)
     -- C++ Reset() :153-154: _boneSlice = false, _boneSpikeImmune.clear().

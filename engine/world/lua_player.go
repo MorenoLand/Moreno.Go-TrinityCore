@@ -6280,9 +6280,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	// playerBaseMoveSpeed[type]. Go's movementSpeeds() (movement_speed.go)
 	// is that product already folded: the aura-derived absolute speeds,
 	// shadowed by any live GM/script rate override (gmSpeedOverride).
-	// All 9 UnitMoveType indices resolve here, unlike the creature
-	// surface's WALK/RUN/FLIGHT-only model — players carry no
-	// template-speed gap. A type >= MAX_MOVE_TYPE (9) errors, mirroring
+	// All 9 UnitMoveType indices resolve here. A type >=
+	// MAX_MOVE_TYPE (9) errors, mirroring
 	// C++'s luaL_argerror "valid UnitMoveType expected".
 	methods["GetSpeed"] = func(_ context.Context, args []any) ([]any, error) {
 		mt, err := luaUint32Arg(args, 0)
@@ -6310,31 +6309,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if mt >= 9 {
 			return nil, fmt.Errorf("GetSpeedRate requires a valid UnitMoveType, got %d", mt)
 		}
-		return []any{s.movementSpeeds()[mt] / playerBaseMoveSpeed[mt]}, nil
-	}
-	// SetSpeed is UnitMethods::SetSpeed (UnitMethods.h:1406-1418) for
-	// players: Unit::SetSpeed (Unit.cpp:8816-8819) sets the absolute speed
-	// for a move type, i.e. SetSpeedRate(type, speed / base). Go's
-	// setGMSpeedRate (movement_speed.go) is the SetSpeedRate twin — it
-	// stores the rate and sends the forced-speed-change packets — so the
-	// bridge divides by playerBaseMoveSpeed first. A type >= MAX_MOVE_TYPE
-	// (9) errors, mirroring the GetSpeed gate. Backs the
-	// Boss_Announcer OnUpdateZone arm (area 420 run speed,
-	// cs_worldboss_kill_announce.cpp:32-46).
-	methods["SetSpeed"] = func(_ context.Context, args []any) ([]any, error) {
-		mt, err := luaUint32Arg(args, 0)
-		if err != nil {
-			return nil, err
-		}
-		if mt >= 9 {
-			return nil, fmt.Errorf("SetSpeed requires a valid UnitMoveType, got %d", mt)
-		}
-		speed, err := luaFloat32Arg(args, 1)
-		if err != nil {
-			return nil, err
-		}
-		s.setGMSpeedRate(int(mt), speed/playerBaseMoveSpeed[mt])
-		return nil, nil
+		return []any{s.movementSpeeds()[mt] / (playerBaseMoveSpeed[mt] * s.moveSpeedRateConfig())}, nil
 	}
 	// GetMovementType is UnitMethods::GetMovementType
 	// (UnitMethods.h:1430-1444) for players: client-driven movement
@@ -6674,9 +6649,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	// it so movementSpeeds() returns 0 instead of falling back to the
 	// aura speed — until the next aura-driven recompute clears it, as
 	// C++ UpdateSpeed overwriting m_speed_rate does.
-	// DELTAS: PropagateSpeedChange is MotionMaster-only (no Go bridge);
-	// the pet propagation (Unit.cpp:8855, out-of-combat only) needs no
-	// bridge since Go pets have no speed model.
+	// The pet propagation (Unit.cpp:8854-8856, out-of-combat only)
+	// rides setGMSpeedRate.
 	methods["SetSpeed"] = func(_ context.Context, args []any) ([]any, error) {
 		mt, err := luaUint32Arg(args, 0)
 		if err != nil {

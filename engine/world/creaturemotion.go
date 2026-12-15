@@ -90,6 +90,22 @@ type creatureMotion struct {
 	// SwimSpeed; the first refresh banks it and broadcasts
 	// SMSG_SPLINE_SET_FLIGHT_SPEED (Unit::SetSpeedRate, Unit.cpp:8876-8880).
 	FlightSpeed float32
+	// Back/turn/pitch banks (yd/s, turn/pitch rad/s): the remaining
+	// m_speed_rate slots banked by refreshCreatureRunSpeedMotion so a
+	// script-set or slow-aura change diffs and broadcasts the matching
+	// SMSG_SPLINE_SET_* packet (Unit::SetSpeedRate, Unit.cpp:8837-8880).
+	RunBackSpeed    float32
+	SwimBackSpeed   float32
+	FlightBackSpeed float32
+	TurnRateSpeed   float32
+	PitchRateSpeed  float32
+	// SpeedBankKnown distinguishes a banked 0 (script rate 0 or a 100%
+	// slow: GetSpeed reads 0, Unit.cpp:8823) from an unbanked slot
+	// (seeded at motion creation / first refresh, LOW13).
+	SpeedBankKnown [9]bool
+	// BaseWalkRate banks creature_template speed_walk (normalized,
+	// ObjectMgr.cpp:1109-1113) like BaseRunRate; 0 = unset, read as 1.
+	BaseWalkRate float32
 	// BaseRunRate banks the creature_template speed_run rate feeding
 	// refreshCreatureRunSpeed (the Unit::UpdateSpeed twin): the aura fold
 	// multiplies this DB rate, so it must survive aura changes. Walk has
@@ -152,6 +168,13 @@ type creatureMotion struct {
 	ScriptRunRateKnown    bool
 	ScriptFlightRate      float32 // m_speed_rate[MOVE_FLIGHT] script override: Lua CreatureMethods::SetSpeedRate (Unit::SetSpeedRate twin, Unit.cpp:8821), multiplies the base flight speed while known; rate is a multiplier on base flight speed (7.0 yd/s)
 	ScriptFlightRateKnown bool
+	// ScriptSpeedRates/Known are the m_speed_rate script slots for the
+	// remaining move types (walk/run-back/swim/swim-back/turn/
+	// flight-back/pitch; Eluna SetSpeedRate accepts all 9). RUN and
+	// FLIGHT keep their dedicated fields above; setCreatureSpeedRate
+	// is the single writer and keeps both views in sync.
+	ScriptSpeedRates      [9]float32
+	ScriptSpeedRateKnown  [9]bool
 	ScriptHidden          bool    // m_serverSideVisibility SERVERSIDE_VISIBILITY_GM arm script override: Lua CreatureMethods::SetVisible (Unit::SetVisible twin, Unit.cpp:8656); true = visible to GM seers only (SEC_GAMEMASTER), false = normal visibility (SEC_PLAYER); honored by the nearby-creature update filter, so script hide/unhide arms port with real effect
 	FarVisible            bool    // m_isFarVisible script override: Lua CreatureMethods::SetFarVisible (WorldObject::SetFarVisible twin, Object.cpp:1049-1055); true = visible out to MAX_VISIBILITY_DISTANCE (Object.cpp:1521, GetVisibilityRange arm) instead of the map default; honored by the nearby-creature update filter, so script far-visible arms port with real effect
 	VisibilityDistType    uint8   // creature_addon / creature_template_addon visibilityDistanceType (Creature.cpp:2675-2676, Object.cpp:1063): the DB visibility override, 0 = Normal (no override); the GetVisibilityRange arm (Object.cpp:1534-1542) reads it ahead of FarVisible, so the spell-focus search and any motion-anchored range check use it; re-affirmed from the DB row on every motion sweep, like Faction (no Lua bridge mutates it)
@@ -1189,6 +1212,274 @@ const (
 // (Creature.cpp:2353-2357).
 const creatureTypeFlagBossMob = 0x4
 
+// creatureBaseMoveSpeeds is baseMoveSpeed[MAX_MOVE_TYPE] (Unit.cpp:88-99),
+// indexed by UnitMoveType (walk, run, runBack, swim, swimBack, turn,
+// flight, flightBack, pitch).
+var creatureBaseMoveSpeeds = [9]float32{2.5, 7.0, 4.5, 4.722222, 2.5, 3.141594, 7.0, 4.5, 3.14}
+
+// splineSpeedOpcodes is the AI-controlled column of SetSpeedRate's
+// moveTypeToOpcode table (Unit.cpp:8837-8847).
+var splineSpeedOpcodes = [9]protocol.Opcode{
+	protocol.OpcodeSMSG_SPLINE_SET_WALK_SPEED,
+	protocol.OpcodeSMSG_SPLINE_SET_RUN_SPEED,
+	protocol.OpcodeSMSG_SPLINE_SET_RUN_BACK_SPEED,
+	protocol.OpcodeSMSG_SPLINE_SET_SWIM_SPEED,
+	protocol.OpcodeSMSG_SPLINE_SET_SWIM_BACK_SPEED,
+	protocol.OpcodeSMSG_SPLINE_SET_TURN_RATE,
+	protocol.OpcodeSMSG_SPLINE_SET_FLIGHT_SPEED,
+	protocol.OpcodeSMSG_SPLINE_SET_FLIGHT_BACK_SPEED,
+	protocol.OpcodeSMSG_SPLINE_SET_PITCH_RATE,
+}
+
+// Script-slot clear masks for the UpdateSpeed twin: C++ UpdateSpeed
+// recomputes (and so overwrites a script-set rate for) RUN, RUN_BACK,
+// SWIM, SWIM_BACK, FLIGHT and FLIGHT_BACK; WALK returns early
+// (Unit.cpp:8675) and TURN/PITCH are unsupported, so those script
+// slots survive every aura recompute.
+const (
+	speedClearUpdateSpeed uint16 = 1<<moveTypeRun | 1<<moveTypeRunBack | 1<<moveTypeSwim | 1<<moveTypeSwimBack | 1<<moveTypeFlight | 1<<moveTypeFlightBack
+	speedClearPetTick     uint16 = 1<<moveTypeRun | 1<<moveTypeFlight
+)
+
+// moveSpeedRateConfig is Rate.MoveSpeed (World.cpp:597-603): it scales
+// playerBaseMoveSpeed only. A zero/unset config reads 1 (the Go zero
+// value; C++ loads the 1.0 default), a negative reads 1 (World.cpp:598).
+func (s *Server) moveSpeedRateConfig() float32 {
+	if s == nil {
+		return 1
+	}
+	if s.Config.RateMoveSpeedSet {
+		return float32(s.Config.RateMoveSpeed) // explicit 0 stays 0 (World.cpp:598)
+	}
+	if s.Config.RateMoveSpeed <= 0 {
+		return 1
+	}
+	return float32(s.Config.RateMoveSpeed)
+}
+
+func (s *session) moveSpeedRateConfig() float32 {
+	if s == nil {
+		return 1
+	}
+	return s.server.moveSpeedRateConfig()
+}
+
+// creatureSpeedBase is the GetSpeed/SetSpeed base table select
+// (Unit.cpp:8813/8818): player-controlled creatures read
+// playerBaseMoveSpeed (baseMoveSpeed scaled by Rate.MoveSpeed), all
+// others baseMoveSpeed.
+func (s *Server) creatureSpeedBase(motion *creatureMotion, mtype int) float32 {
+	base := creatureBaseMoveSpeeds[mtype]
+	if creatureIsPlayerControlled(motion) {
+		base *= s.moveSpeedRateConfig()
+	}
+	return base
+}
+
+// scriptSpeedRate reads the m_speed_rate script slot for a move type,
+// syncing the legacy RUN/FLIGHT fields.
+func (motion *creatureMotion) scriptSpeedRate(mtype int) (float32, bool) {
+	if motion == nil || mtype < 0 || mtype >= 9 {
+		return 0, false
+	}
+	switch mtype {
+	case moveTypeRun:
+		if motion.ScriptRunRateKnown {
+			return motion.ScriptRunRate, true
+		}
+	case moveTypeFlight:
+		if motion.ScriptFlightRateKnown {
+			return motion.ScriptFlightRate, true
+		}
+	}
+	return motion.ScriptSpeedRates[mtype], motion.ScriptSpeedRateKnown[mtype]
+}
+
+func (motion *creatureMotion) setScriptSpeedRate(mtype int, rate float32) {
+	motion.ScriptSpeedRates[mtype] = rate
+	motion.ScriptSpeedRateKnown[mtype] = true
+	switch mtype {
+	case moveTypeRun:
+		motion.ScriptRunRate, motion.ScriptRunRateKnown = rate, true
+	case moveTypeFlight:
+		motion.ScriptFlightRate, motion.ScriptFlightRateKnown = rate, true
+	}
+}
+
+func (motion *creatureMotion) clearScriptSpeedRate(mtype int) {
+	motion.ScriptSpeedRates[mtype] = 0
+	motion.ScriptSpeedRateKnown[mtype] = false
+	switch mtype {
+	case moveTypeRun:
+		motion.ScriptRunRate, motion.ScriptRunRateKnown = 0, false
+	case moveTypeFlight:
+		motion.ScriptFlightRate, motion.ScriptFlightRateKnown = 0, false
+	}
+}
+
+// creatureSpeedBank reads/writes the banked absolute speed per type.
+func (motion *creatureMotion) creatureSpeedBank(mtype int) float32 {
+	switch mtype {
+	case moveTypeWalk:
+		return motion.Speed
+	case moveTypeRun:
+		return motion.RunSpeed
+	case moveTypeRunBack:
+		return motion.RunBackSpeed
+	case moveTypeSwim:
+		return motion.SwimSpeed
+	case moveTypeSwimBack:
+		return motion.SwimBackSpeed
+	case moveTypeTurnRate:
+		return motion.TurnRateSpeed
+	case moveTypeFlight:
+		return motion.FlightSpeed
+	case moveTypeFlightBack:
+		return motion.FlightBackSpeed
+	case moveTypePitchRate:
+		return motion.PitchRateSpeed
+	}
+	return 0
+}
+
+func (motion *creatureMotion) setCreatureSpeedBank(mtype int, speed float32) {
+	switch mtype {
+	case moveTypeWalk:
+		motion.Speed = speed
+	case moveTypeRun:
+		motion.RunSpeed = speed
+	case moveTypeRunBack:
+		motion.RunBackSpeed = speed
+	case moveTypeSwim:
+		motion.SwimSpeed = speed
+	case moveTypeSwimBack:
+		motion.SwimBackSpeed = speed
+	case moveTypeTurnRate:
+		motion.TurnRateSpeed = speed
+	case moveTypeFlight:
+		motion.FlightSpeed = speed
+	case moveTypeFlightBack:
+		motion.FlightBackSpeed = speed
+	case moveTypePitchRate:
+		motion.PitchRateSpeed = speed
+	}
+	motion.SpeedBankKnown[mtype] = true
+}
+
+// seedCreatureSpeedBanks banks the C++ init rates (Unit.cpp:376
+// m_speed_rate = 1.0; Creature::Initialize sets WALK/RUN from the
+// template and SWIM/FLIGHT to 1.0, Creature.cpp:529-532) for any
+// unbanked slot, so the first refresh diffs against the init value
+// instead of a spurious 0. Existing nonzero banks are kept and marked
+// known; a banked 0 (SpeedBankKnown) is never reseeded. Caller holds
+// motionMu or owns the fresh motion.
+func seedCreatureSpeedBanks(motion *creatureMotion) {
+	if motion == nil {
+		return
+	}
+	walkRate := normalizeTemplateWalkRate(motion.BaseWalkRate)
+	if motion.BaseWalkRate == 0 && motion.Speed > 0 {
+		walkRate = motion.Speed / creatureBaseWalkSpeed
+	}
+	runRate := motion.BaseRunRate
+	if runRate == 0 && motion.RunSpeed > 0 {
+		runRate = motion.RunSpeed / creatureBaseRunSpeed
+	}
+	init := [9]float32{
+		walkRate * creatureBaseWalkSpeed,
+		normalizeTemplateRunRate(runRate) * creatureBaseRunSpeed,
+		creatureBaseMoveSpeeds[moveTypeRunBack],
+		creatureBaseSwimSpeed,
+		creatureBaseMoveSpeeds[moveTypeSwimBack],
+		creatureBaseMoveSpeeds[moveTypeTurnRate],
+		creatureBaseFlightSpeed,
+		creatureBaseMoveSpeeds[moveTypeFlightBack],
+		creatureBaseMoveSpeeds[moveTypePitchRate],
+	}
+	for mtype := 0; mtype < 9; mtype++ {
+		if motion.SpeedBankKnown[mtype] {
+			continue
+		}
+		if motion.creatureSpeedBank(mtype) == 0 {
+			motion.setCreatureSpeedBank(mtype, init[mtype])
+		} else {
+			motion.SpeedBankKnown[mtype] = true
+		}
+	}
+}
+
+// creatureSpeedRate is Unit::GetSpeedRate (Unit.h:1543): the current
+// m_speed_rate for a move type — the script slot while known, else the
+// UpdateSpeed aura fold (RUN/SWIM/FLIGHT/backs), the template walk
+// rate, or 1.0 for turn/pitch. A script 0 and a 100% slow both read 0.
+func (s *Server) creatureSpeedRate(motion *creatureMotion, mtype int) float32 {
+	if motion == nil || mtype < 0 || mtype >= 9 {
+		return 1
+	}
+	if rate, known := motion.scriptSpeedRate(mtype); known {
+		return rate
+	}
+	key := creatureAuraKeyForMotion(motion)
+	switch mtype {
+	case moveTypeWalk:
+		if motion.SpeedBankKnown[moveTypeWalk] || motion.Speed != 0 {
+			return motion.Speed / creatureBaseWalkSpeed
+		}
+		return normalizeTemplateWalkRate(motion.BaseWalkRate)
+	case moveTypeRun:
+		return s.creatureRunSpeedRate(key, motion)
+	case moveTypeSwim:
+		return s.creatureSwimSpeedRate(key, motion)
+	case moveTypeFlight:
+		return s.creatureFlightSpeedRate(key, motion)
+	case moveTypeRunBack, moveTypeSwimBack, moveTypeFlightBack:
+		return s.creatureBackSpeed(key, motion, mtype) / creatureBaseMoveSpeeds[mtype]
+	case moveTypeTurnRate, moveTypePitchRate:
+		if motion.SpeedBankKnown[mtype] {
+			return motion.creatureSpeedBank(mtype) / creatureBaseMoveSpeeds[mtype]
+		}
+		return 1
+	}
+	return 1
+}
+
+// creatureSpeedAbsolute is Unit::GetSpeed (Unit.cpp:8811-8814).
+func (s *Server) creatureSpeedAbsolute(motion *creatureMotion, mtype int) float32 {
+	return s.creatureSpeedRate(motion, mtype) * s.creatureSpeedBase(motion, mtype)
+}
+
+// setCreatureSpeedRate is Unit::SetSpeedRate (Unit.cpp:8821-8880) for
+// creatures, all 9 move types: clamp negative to 0 and store it (a
+// stored 0 is a live speed-0 rate, not a clear), then refresh — the
+// refresh's bank diff is the no-op-on-unchanged gate and broadcasts
+// the matching spline (or player-mover) packet per changed type.
+func (s *Server) setCreatureSpeedRate(motion *creatureMotion, mtype int, rate float32) {
+	if s == nil || motion == nil || mtype < 0 || mtype >= 9 {
+		return
+	}
+	if rate < 0 {
+		rate = 0
+	}
+	s.motionMu.Lock()
+	motion.setScriptSpeedRate(mtype, rate)
+	s.motionMu.Unlock()
+	s.refreshCreatureRunSpeedMotionFrom(motion, 0, 1<<uint(mtype))
+}
+
+// updateCreatureSpeed is Unit::UpdateSpeed (Unit.cpp:8666) for one
+// move type: the aura fold recomputes and overwrites any script rate
+// for that type. WALK returns early and TURN/PITCH are unsupported in
+// C++, so those are no-ops.
+func (s *Server) updateCreatureSpeed(motion *creatureMotion, mtype int) {
+	if s == nil || motion == nil {
+		return
+	}
+	switch mtype {
+	case moveTypeRun, moveTypeRunBack, moveTypeSwim, moveTypeSwimBack, moveTypeFlight, moveTypeFlightBack:
+		s.refreshCreatureRunSpeedMotionFrom(motion, 1<<uint(mtype), 1<<uint(mtype))
+	}
+}
+
 // creatureSplineVelocity mirrors the velocity selection of
 // MoveSplineInit::Launch (MoveSplineInit.cpp:106-124): without an explicit
 // SetVelocity the spline runs at SelectSpeedType(unit movement flags), and
@@ -1220,7 +1511,7 @@ func creatureSplineVelocity(motion *creatureMotion, walk bool) float32 {
 		// Banked SwimSpeed carries the MOVE_SWIM aura fold
 		// (creatureSwimSpeedRate); zero means no refresh has run yet,
 		// so fall back to the unfolded template rate.
-		if motion.SwimSpeed > 0 {
+		if motion.SpeedBankKnown[moveTypeSwim] || motion.SwimSpeed > 0 {
 			speed = motion.SwimSpeed
 		} else {
 			base := float32(1.0)
@@ -1251,7 +1542,7 @@ func creatureSplineVelocity(motion *creatureMotion, walk bool) float32 {
 func creatureSplineVelocityExplicit(motion *creatureMotion, walk bool) float32 {
 	var speed float32
 	if motion != nil && motion.Swimming {
-		if motion.SwimSpeed > 0 {
+		if motion.SpeedBankKnown[moveTypeSwim] || motion.SwimSpeed > 0 {
 			speed = motion.SwimSpeed
 		} else {
 			base := float32(1.0)
@@ -1780,12 +2071,13 @@ func (s *Server) creatureMinSpeedBase(motion *creatureMotion, base float32) floa
 func (s *Server) creatureRunSpeedRate(key creatureAuraKey, motion *creatureMotion) float32 {
 	// A script-set rate replaces the aura fold outright: C++ keeps a
 	// single m_speed_rate[MOVE_RUN] slot that SetSpeedRate writes raw and
-	// UpdateSpeed recomputes from auras. Deviation documented: a Go
-	// aura-triggered refresh keeps the script slot where C++ UpdateSpeed
-	// would clobber it — no ported arm has speed auras, so the corner is
-	// unreached.
-	if motion != nil && motion.ScriptRunRateKnown {
-		return motion.ScriptRunRate
+	// UpdateSpeed recomputes from auras — the aura-driven refresh
+	// (refreshCreatureRunSpeed) clears the slot first, the script-set
+	// and idle-sweep refreshes keep it.
+	if motion != nil {
+		if rate, known := motion.scriptSpeedRate(moveTypeRun); known {
+			return rate
+		}
 	}
 	base := float32(1.0)
 	if motion != nil && motion.BaseRunRate > 0 {
@@ -1873,6 +2165,11 @@ func (s *Server) creatureRunSpeedRate(key creatureAuraKey, motion *creatureMotio
 // the MOD_MINIMUM_SPEED (305) floor. The result is a rate; multiply by
 // creatureBaseSwimSpeed for yd/s, as refreshCreatureRunSpeedMotion does.
 func (s *Server) creatureSwimSpeedRate(key creatureAuraKey, motion *creatureMotion) float32 {
+	if motion != nil {
+		if rate, known := motion.scriptSpeedRate(moveTypeSwim); known {
+			return rate
+		}
+	}
 	base := float32(1.0)
 	if motion != nil && motion.BaseRunRate > 0 {
 		base = motion.BaseRunRate
@@ -1992,8 +2289,10 @@ func (s *Server) creatureFlightSpeedRate(key creatureAuraKey, motion *creatureMo
 // but the Go creature-owner leg reads the live rate, which would recurse
 // without it.
 func (s *Server) creatureFlightSpeedRateDepth(key creatureAuraKey, motion *creatureMotion, depth int) float32 {
-	if motion != nil && motion.ScriptFlightRateKnown {
-		return motion.ScriptFlightRate
+	if motion != nil {
+		if rate, known := motion.scriptSpeedRate(moveTypeFlight); known {
+			return rate
+		}
 	}
 	base := float32(1.0)
 	if motion != nil && motion.BaseRunRate > 0 {
@@ -2135,6 +2434,44 @@ func (s *Server) minionFollowBorrowDepth(rate float32, motion *creatureMotion, s
 	return rate * factor
 }
 
+// minionFollowBorrowBack is the back-type leg of the minion follow
+// borrow: the owner rate is GetSpeedRate(back type) — a player owner
+// reads movementSpeeds, a creature owner its own back fold (depth
+// capped like the flight borrow).
+func (s *Server) minionFollowBorrowBack(rate float32, motion *creatureMotion, moveType, depth int) float32 {
+	if motion == nil || !motion.IsMinion || motion.InCombat || motion.OwnerGUID == 0 || depth > 2 ||
+		(motion.ScriptFollowTargetGUID != motion.OwnerGUID && motion.PetCommand != PetCommandFollow) {
+		return rate
+	}
+	var ownerRate, ownerDist float32
+	var ownerInCombat, ok bool
+	if sess := s.findSessionByGUID(motion.OwnerGUID); sess != nil && sess.player != nil {
+		ownerRate = sess.movementSpeeds()[moveType] / creatureBaseMoveSpeeds[moveType]
+		ownerDist = float32(distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z))
+		ownerInCombat = sess.player.UnitFlags&unitFlagInCombat != 0
+		ok = true
+	} else if cm := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.OwnerGUID); cm != nil {
+		ownerRate = s.creatureBackSpeedDepth(creatureAuraKeyForMotion(cm), cm, moveType, depth+1) / creatureBaseMoveSpeeds[moveType]
+		ownerDist = float32(distance3D(motion.X, motion.Y, motion.Z, cm.X, cm.Y, cm.Z))
+		ownerInCombat = cm.InCombat
+		ok = true
+	}
+	if !ok || ownerInCombat {
+		return rate
+	}
+	if rate < ownerRate || ownerDist <= 10.0 {
+		rate = ownerRate
+	}
+	factor := float32(0.75 + (ownerDist-petFollowDistanceDBC)*0.05)
+	if factor < 1 {
+		factor = 1
+	}
+	if factor > 1.3 {
+		factor = 1.3
+	}
+	return rate * factor
+}
+
 // minionFollowOwnerRate resolves the followed owner's speed rate, distance,
 // and combat state for the UpdateSpeed borrow: a player owner reads the
 // session's live speed and UNIT_FLAG_IN_COMBAT, a creature owner its
@@ -2171,7 +2508,7 @@ func (s *Server) minionFollowOwnerRateDepth(motion *creatureMotion, swim, flight
 			rate = s.creatureFlightSpeedRateDepth(creatureAuraKeyForMotion(cm), cm, depth+1)
 		} else if swim {
 			speed := cm.SwimSpeed
-			if speed <= 0 {
+			if speed <= 0 && !cm.SpeedBankKnown[moveTypeSwim] {
 				base := float32(1.0)
 				if cm.BaseRunRate > 0 {
 					base = cm.BaseRunRate
@@ -2187,23 +2524,55 @@ func (s *Server) minionFollowOwnerRateDepth(motion *creatureMotion, swim, flight
 	return 0, 0, false, false
 }
 
-// refreshCreatureRunSpeed mirrors Unit::SetSpeedRate (Unit.cpp:8825-8880)
-// for AI-driven creatures: the no-op-on-unchanged gate, the run/swim/
-// flight-speed stores, the PropagateSpeedChange in-flight leg rescale
-// (MotionMaster::PropagateSpeedChange, MotionMaster.cpp — the current
-// generator's UnitSpeedChanged recalculates the spline velocity mid-leg),
-// and SMSG_SPLINE_SET_RUN_SPEED (packed GUID + yd/s speed) to the
-// creature's visibility set, matching the AI-controlled arm of SetSpeedRate
-// (Unit.cpp:8876-8880: spline opcode, SendMessageToSet(false)).
+// refreshCreatureRunSpeed is the aura-driven Unit::UpdateSpeed twin:
+// the fold overwrites script rates for the UpdateSpeed-supported types
+// (speedClearUpdateSpeed) before recomputing, exactly as C++
+// UpdateSpeed ends in SetSpeedRate over the single m_speed_rate slot.
 func (s *Server) refreshCreatureRunSpeed(key creatureAuraKey, guid uint64) {
-	if s == nil || guid == 0 {
+	s.refreshCreatureSpeedMask(key, guid, speedClearUpdateSpeed)
+}
+
+// refreshCreatureSpeedMask is refreshCreatureRunSpeed for an explicit
+// UpdateSpeed type mask (the per-handler masks of
+// speedAuraMoveMask): only masked types recompute, clear their
+// script slot, and broadcast.
+func (s *Server) refreshCreatureSpeedMask(key creatureAuraKey, guid uint64, mask uint16) {
+	if s == nil || guid == 0 || mask == 0 {
 		return
 	}
 	motion := s.findCreatureMotion(key.Map, key.InstanceID, guid)
 	if motion == nil {
 		return
 	}
-	s.refreshCreatureRunSpeedMotion(motion)
+	s.refreshCreatureRunSpeedMotionFrom(motion, mask, mask)
+}
+
+// speedAuraMoveMask is the UpdateSpeed type set each speed-aura
+// handler recomputes (SpellAuraEffects.cpp handler table + bodies
+// :3012-3097): 31/32/129/130/171/172/305 -> RUN, 58 -> SWIM,
+// 206-211 -> FLIGHT, 191 -> RUN/SWIM/FLIGHT, 33 -> all six. The
+// mounted aura (78) itself recomputes nothing (HandleAuraMounted
+// :2579); mount spells carry 32/207 for the speed legs.
+func speedAuraMoveMask(spell wotlk.Spell) uint16 {
+	var mask uint16
+	for _, effect := range spell.Effects {
+		switch effect.Aura {
+		case spellAuraIncreaseSpeed, spellAuraIncreaseMountedSpeed, spellAuraModSpeedAlways,
+			spellAuraMountedSpeedAlways, spellAuraModSpeedNotStack, spellAuraMountedSpeedNotStack,
+			spellAuraMinimumSpeed:
+			mask |= 1 << moveTypeRun
+		case spellAuraDecreaseSpeed:
+			mask |= speedClearUpdateSpeed
+		case spellAuraIncreaseSwimSpeed:
+			mask |= 1 << moveTypeSwim
+		case spellAuraUseNormalMovementSpeed:
+			mask |= 1<<moveTypeRun | 1<<moveTypeSwim | 1<<moveTypeFlight
+		case spellAuraIncreaseVehicleFlight, spellAuraMountedFlightSpeed, spellAuraIncreaseFlightSpeed,
+			spellAuraMountedFlightSpeedAlways, spellAuraVehicleSpeedAlways, spellAuraFlightSpeedNotStack:
+			mask |= 1 << moveTypeFlight
+		}
+	}
+	return mask
 }
 
 // pauseCreatureMovement is Unit::PauseMovement (Unit.cpp:10514-10524):
@@ -2297,50 +2666,87 @@ func (s *Server) sendMovementFlagUpdate(motion *creatureMotion, self bool) {
 	}
 }
 
-// refreshCreatureRunSpeedMotion is refreshCreatureRunSpeed for a motion
-// already in hand (the idle sweep re-affirms DB rates then recomputes).
+// refreshCreatureRunSpeedMotion is the idle DB sweep's recompute:
+// RUN only (the sweep re-affirms the template run rate; C++ has no
+// sweep, and swim/flight/backs only move on their own UpdateSpeed).
+// Script slots are kept — the sweep is not an UpdateSpeed.
 func (s *Server) refreshCreatureRunSpeedMotion(motion *creatureMotion) {
+	s.refreshCreatureRunSpeedMotionFrom(motion, 0, 1<<moveTypeRun)
+}
+
+// refreshCreatureRunSpeedMotionFrom mirrors Unit::SetSpeedRate
+// (Unit.cpp:8825-8880) over the touchMask move types: clearMask
+// names the script slots an UpdateSpeed recompute overwrites first;
+// the new absolute speeds fold from auras/template/script slots;
+// unchanged types send nothing (the Unit.cpp:8827 gate, per type);
+// changed types rescale an in-flight leg by its selected type's
+// ratio (PropagateSpeedChange) and broadcast SMSG_SPLINE_SET_*.
+// The player-mover FORCE arm (Unit.cpp:8859-8874) never fires for a
+// creature in C++ — m_unitMovedByMe is only set on players, so
+// ToPlayer(GetUnitBeingMoved()) is null for vehicle bases and
+// possessed creatures alike and the spline packet is sent.
+func (s *Server) refreshCreatureRunSpeedMotionFrom(motion *creatureMotion, clearMask, touchMask uint16) {
 	if s == nil || motion == nil {
 		return
 	}
-	key := creatureAuraKeyForMotion(motion)
-	newSpeed := creatureBaseRunSpeed * s.creatureRunSpeedRate(key, motion)
-	newSwimSpeed := creatureBaseSwimSpeed * s.creatureSwimSpeedRate(key, motion)
-	newFlightSpeed := creatureBaseFlightSpeed * s.creatureFlightSpeedRate(key, motion)
+	if clearMask != 0 {
+		s.motionMu.Lock()
+		for mtype := 0; mtype < 9; mtype++ {
+			if clearMask&(1<<uint(mtype)) != 0 {
+				motion.clearScriptSpeedRate(mtype)
+			}
+		}
+		s.motionMu.Unlock()
+	}
+	var newSpeeds [9]float32
+	for mtype := 0; mtype < 9; mtype++ {
+		if touchMask&(1<<uint(mtype)) != 0 {
+			newSpeeds[mtype] = s.creatureSpeedAbsolute(motion, mtype)
+		}
+	}
 	now := time.Now()
 	s.motionMu.Lock()
-	oldSpeed := motion.RunSpeed
-	oldSwimSpeed := motion.SwimSpeed
-	oldFlightSpeed := motion.FlightSpeed
-	if oldSpeed == newSpeed && oldSwimSpeed == newSwimSpeed && oldFlightSpeed == newFlightSpeed {
+	seedCreatureSpeedBanks(motion)
+	var oldSpeeds [9]float32
+	changed := false
+	for mtype := 0; mtype < 9; mtype++ {
+		oldSpeeds[mtype] = motion.creatureSpeedBank(mtype)
+		if touchMask&(1<<uint(mtype)) != 0 && oldSpeeds[mtype] != newSpeeds[mtype] {
+			changed = true
+		}
+	}
+	if !changed {
 		s.motionMu.Unlock()
 		return
 	}
 	oldVel := motion.MoveVelocity
-	motion.RunSpeed = newSpeed
-	motion.SwimSpeed = newSwimSpeed
-	motion.FlightSpeed = newFlightSpeed
-	// A fall spline's duration derives from its drop (computeFallTime),
-	// not run speed, so a speed change must not rescale its MoveEnds.
-	// A leg carrying a banked explicit speed (MoveCharge / spline-chain
-	// link) is likewise exempt: C++ re-applies _speed on the
-	// UnitSpeedChanged relaunch (PointMovementGenerator.cpp:120-121),
-	// so the remaining time at unchanged velocity is unchanged — the
-	// rescale below would stretch it by oldVel/newSpeed. The pending
-	// flag still arms (the formation signal re-issues, :126-127).
-	if motion.Moving && oldVel > 0 && newSpeed > 0 && !motion.ScriptMoveFalling && motion.ScriptMoveExplicitSpeed <= 0 {
-		if remaining := motion.MoveEnds.Sub(now); remaining > 0 {
-			motion.MoveEnds = now.Add(time.Duration(float64(remaining) * float64(oldVel) / float64(newSpeed)))
-			motion.MoveVelocity = newSpeed
+	for mtype := 0; mtype < 9; mtype++ {
+		if touchMask&(1<<uint(mtype)) != 0 {
+			motion.setCreatureSpeedBank(mtype, newSpeeds[mtype])
 		}
 	}
-	// UnitSpeedChanged (FollowMovementGenerator.h:46,
-	// FleeingMovementGenerator.h:43, ChaseMovementGenerator.h:44): a
-	// speed change resets the follow and chase dedups (forcing a fresh
-	// re-path evaluation on the next tick) and arms the flee
-	// SPEED_UPDATE_PENDING flag (an immediate re-path while the flee
-	// spline is in flight). The chase generator sets no pending flag —
-	// its UnitSpeedChanged only clears _lastTargetPosition.
+	// PropagateSpeedChange rescale by the leg's selected type
+	// (MoveSplineInit::SelectSpeedType: swimming -> SWIM, walking ->
+	// WALK, else RUN; creature splines never select FLIGHT). A fall
+	// spline's duration derives from its drop and an explicit-speed
+	// leg re-applies its banked speed, so both are exempt.
+	legType := moveTypeRun
+	if motion.Swimming {
+		legType = moveTypeSwim
+	} else if motion.Walking {
+		legType = moveTypeWalk
+	}
+	if motion.Moving && oldVel > 0 && touchMask&(1<<uint(legType)) != 0 && !motion.ScriptMoveFalling && motion.ScriptMoveExplicitSpeed <= 0 {
+		oldLeg, newLeg := oldSpeeds[legType], newSpeeds[legType]
+		if oldLeg > 0 && newLeg > 0 && oldLeg != newLeg {
+			if remaining := motion.MoveEnds.Sub(now); remaining > 0 {
+				motion.MoveEnds = now.Add(time.Duration(float64(remaining) * float64(oldLeg) / float64(newLeg)))
+			}
+			motion.MoveVelocity = oldVel * newLeg / oldLeg
+		} else if newLeg == 0 {
+			motion.MoveVelocity = 0
+		}
+	}
 	if motion.ScriptFollowTargetGUID != 0 {
 		motion.FollowLastTargetKnown = false
 	}
@@ -2350,25 +2756,6 @@ func (s *Server) refreshCreatureRunSpeedMotion(motion *creatureMotion) {
 	if motion.Fleeing || (!motion.FleeingUntil.IsZero() && now.Before(motion.FleeingUntil)) {
 		motion.FleeSpeedUpdatePending = true
 	}
-	// UnitSpeedChanged (ConfusedMovementGenerator.h:40,
-	// RandomMovementGenerator.h:44, WaypointMovementGenerator.h:42,
-	// PointMovementGenerator.h:40): a speed change arms
-	// MOVEMENTGENERATOR_FLAG_SPEED_UPDATE_PENDING
-	// (MovementGenerator.h:35, 0x004) on each live generator; its
-	// DoUpdate re-paths immediately while the spline is still in
-	// flight (ConfusedMovementGenerator.cpp:86-87,
-	// RandomMovementGenerator.cpp:215-216,
-	// WaypointMovementGenerator.cpp:177-178,
-	// PointMovementGenerator.cpp:112-114). Armed only while a spline
-	// is in flight: C++ sets the flag unconditionally, but its only
-	// observable effect needs an unfinalized spline — a flag armed
-	// while idle would survive to the next leg and fire a spurious
-	// mid-leg repath, where C++'s timer arm consumes it at launch
-	// (the next Go launch already reads the new speed live). The
-	// in-flight re-path runs in repathCreatureSpeedPendingIfDue,
-	// called from the step tick's mid-flight gate; a landing
-	// consumes any flag the tick did not (the landing gate clears
-	// all four).
 	if motion.Moving {
 		if motion.Confused {
 			motion.ConfusedSpeedUpdatePending = true
@@ -2383,32 +2770,17 @@ func (s *Server) refreshCreatureRunSpeedMotion(motion *creatureMotion) {
 			motion.PointSpeedUpdatePending = true
 		}
 	}
+	guid, mapID, instanceID := motion.GUID, motion.Map, motion.InstanceID
+	x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
 	s.motionMu.Unlock()
-	if newSpeed != oldSpeed {
+	for mtype := 0; mtype < 9; mtype++ {
+		if touchMask&(1<<uint(mtype)) == 0 || newSpeeds[mtype] == oldSpeeds[mtype] {
+			continue
+		}
 		packet := protocol.NewBuffer(16)
-		packet.WritePackedGUID(motion.GUID)
-		packet.WriteF32(newSpeed)
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPLINE_SET_RUN_SPEED), packet.Bytes(), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
-	}
-	if newSwimSpeed != oldSwimSpeed {
-		// Unit::SetSpeedRate (Unit.cpp:8821-8880) sends
-		// SMSG_SPLINE_SET_SWIM_SPEED on a swim-rate change, the MOVE_SWIM
-		// twin of the run-speed broadcast above.
-		packet := protocol.NewBuffer(16)
-		packet.WritePackedGUID(motion.GUID)
-		packet.WriteF32(newSwimSpeed)
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPLINE_SET_SWIM_SPEED), packet.Bytes(), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
-	}
-	if newFlightSpeed != oldFlightSpeed {
-		// Unit::SetSpeedRate (Unit.cpp:8821-8880, moveTypeToOpcode table
-		// Unit.cpp:8837-8847) sends SMSG_SPLINE_SET_FLIGHT_SPEED
-		// (0x385) on a flight-rate change for an AI-controlled unit, the
-		// MOVE_FLIGHT twin of the run/swim broadcasts above: packed GUID
-		// + f32 yd/s speed to the visibility set.
-		packet := protocol.NewBuffer(16)
-		packet.WritePackedGUID(motion.GUID)
-		packet.WriteF32(newFlightSpeed)
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPLINE_SET_FLIGHT_SPEED), packet.Bytes(), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+		packet.WritePackedGUID(guid)
+		packet.WriteF32(newSpeeds[mtype])
+		s.broadcastToVisibleSetFromPhase(uint16(splineSpeedOpcodes[mtype]), packet.Bytes(), mapID, instanceID, x, y, z, phase)
 	}
 }
 
@@ -2590,9 +2962,8 @@ func scriptIDForName(name string) uint32 {
 // health, loot-recipient clear, damage-req reset, controlled-state
 // clear, NPC-flags overlay latch cleared so the spawn value re-affirms,
 // motion stop), then promotes to ALIVE. ALIVE sets the field only.
-// NOT carried: UnsummonAllTotems /
-// RemoveAllAurasOnDeath (no creature-side primitives), zoneScript
-// OnUnitDeath (no Go twin), MoveFall,
+// NOT carried: UnsummonAllTotems as a slot walk (the controlled
+// sweep's totem leg covers owned totems), MoveFall,
 // ChooseCreatureFlags unit/dynamic-flags re-init (no template bank on
 // the motion; only the NPC-flags latch exists), the LoadCreaturesAddon
 // value legs (the auras leg rides the JUST_RESPAWNED arm below),
@@ -2759,7 +3130,19 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 	// RemoveCharmedBy, so a charmed creature that dies stays charmed
 	// until the aura strip / RemoveFromWorld legs release it.
 	if state != creatureDeathAlive && state != creatureDeathJustRespawned {
+		// ClearComboPointHolders (Unit.cpp:8910).
+		s.clearComboPointHolders(guid)
 		s.sweepDepartingCreatureControlled(ctx, mapID, instanceID, guid)
+		// RemoveAllAurasOnDeath (Unit.cpp:8921), after ExitVehicle
+		// and RemoveAllControlled.
+		s.clearCreatureAurasOnDeath(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid})
+	}
+	if state == creatureDeathJustDied {
+		// ZoneScript/InstanceScript OnUnitDeath (Unit.cpp:8955-8956)
+		// and the hunter-pet CORPSE arm (Pet.cpp:566-588).
+		s.triggerInstanceUnitDeath(ctx, motion)
+		s.onWGUnitDeath(motion)
+		s.applyHunterPetCorpseArm(motion)
 	}
 	// SmartAI::JustDied (SmartAI.cpp:570-575) runs
 	// ProcessEventsFor(SMART_EVENT_DEATH, killer); the SmartAI engine
@@ -2803,7 +3186,7 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 	// motion-master clear, but that arm runs only for JUST_DIED while
 	// Creature passes CORPSE, so no clear follows the fall there.
 	// ALIVE and JUST_RESPAWNED take no leg.
-	if state != creatureDeathAlive && state != creatureDeathJustRespawned {
+	if state == creatureDeathJustDied {
 		s.creatureDeathFallLeg(motion)
 	}
 	if armRespawn {
@@ -2831,18 +3214,35 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 	}
 }
 
-func creatureWalkVelocity(multiplier float64) float32 {
-	if multiplier <= 0 {
-		return creatureBaseWalkSpeed
+// normalizeTemplateWalkRate / normalizeTemplateRunRate are the
+// ObjectMgr.cpp:1109-1118 load-time fixes: speed_walk == 0 reads 1.0,
+// speed_run == 0 reads 1.14286. Only an exact 0 is rewritten.
+func normalizeTemplateWalkRate(rate float32) float32 {
+	if rate == 0 {
+		return 1.0
 	}
-	return float32(multiplier) * creatureBaseWalkSpeed
+	if rate < 0 {
+		return 0 // InitEntry SetSpeedRate clamp (Unit.cpp:8823)
+	}
+	return rate
+}
+
+func normalizeTemplateRunRate(rate float32) float32 {
+	if rate == 0 {
+		return 1.14286
+	}
+	if rate < 0 {
+		return 0 // InitEntry SetSpeedRate clamp (Unit.cpp:8823)
+	}
+	return rate
+}
+
+func creatureWalkVelocity(multiplier float64) float32 {
+	return normalizeTemplateWalkRate(float32(multiplier)) * creatureBaseWalkSpeed
 }
 
 func creatureRunVelocity(multiplier float64) float32 {
-	if multiplier <= 0 {
-		return creatureBaseRunSpeed
-	}
-	return float32(multiplier) * creatureBaseRunSpeed
+	return normalizeTemplateRunRate(float32(multiplier)) * creatureBaseRunSpeed
 }
 
 func (s *Server) motionMapLocked(mapID, instanceID uint32) map[uint64]*creatureMotion {
@@ -3199,34 +3599,35 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			moveType = 0
 		}
 		motion = &creatureMotion{
-			GUID:        key,
-			LootMode:    lootModeDefault,
-			Entry:       entry,
-			Map:         mapID,
-			InstanceID:  instanceID,
-			HomeX:       x,
-			HomeY:       y,
-			HomeZ:       spawnZ,
-			HomeO:       orientation,
-			WanderRefX:  x,
-			WanderRefY:  y,
-			WanderRefZ:  spawnZ,
-			SpawnX:      x,
-			SpawnY:      y,
-			SpawnZ:      spawnZ,
-			SpawnO:      orientation,
-			SpawnKnown:  true,
-			Orientation: orientation,
-			X:           x,
-			Y:           y,
-			Z:           spawnZ,
-			Speed:       creatureWalkVelocity(float64(walkSpeedRate)),
-			RunSpeed:    creatureRunVelocity(float64(runSpeedRate)),
-			BaseRunRate: runSpeedRate,
-			MoveType:    moveType,
-			Wander:      wander,
-			WanderSteps: 2 + rand.Intn(9), // urand(2,10), RandomMovementGenerator.cpp:DoInitialize
-			Health:      health,
+			GUID:         key,
+			LootMode:     lootModeDefault,
+			Entry:        entry,
+			Map:          mapID,
+			InstanceID:   instanceID,
+			HomeX:        x,
+			HomeY:        y,
+			HomeZ:        spawnZ,
+			HomeO:        orientation,
+			WanderRefX:   x,
+			WanderRefY:   y,
+			WanderRefZ:   spawnZ,
+			SpawnX:       x,
+			SpawnY:       y,
+			SpawnZ:       spawnZ,
+			SpawnO:       orientation,
+			SpawnKnown:   true,
+			Orientation:  orientation,
+			X:            x,
+			Y:            y,
+			Z:            spawnZ,
+			Speed:        creatureWalkVelocity(float64(walkSpeedRate)),
+			RunSpeed:     creatureRunVelocity(float64(runSpeedRate)),
+			BaseWalkRate: normalizeTemplateWalkRate(walkSpeedRate),
+			BaseRunRate:  normalizeTemplateRunRate(runSpeedRate),
+			MoveType:     moveType,
+			Wander:       wander,
+			WanderSteps:  2 + rand.Intn(9), // urand(2,10), RandomMovementGenerator.cpp:DoInitialize
+			Health:       health,
 			// Creature::ResetPlayerDamageReq (Creature.h:324): GetHealth()/2.
 			PlayerDamageReq:    health / 2,
 			MaxHealth:          st.MaxHealth,
@@ -3285,6 +3686,7 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			motion.Mana = st.Mana
 			motion.BaseMaxPowers[0] = st.Mana
 		}
+		seedCreatureSpeedBanks(motion)
 		applyCreatureAddonToMotion(motion, addon)
 		if motion.ThreatMgr == nil {
 			motion.ThreatMgr = NewThreatManager(motion)
@@ -8153,6 +8555,35 @@ func (s *Server) launchCreatureFallSplineAllowDead(motion *creatureMotion, destX
 	return true
 }
 
+// removeAllFollowers is Unit::RemoveAllFollowers (Unit.cpp:8890):
+// every follower/chaser/formation member of a departing unit loses
+// its target (AbstractFollower::SetTarget(nullptr)). C++ walks the
+// global m_followingMe set; Go sweeps every motion map.
+func (s *Server) removeAllFollowers(guid uint64) {
+	if s == nil || guid == 0 {
+		return
+	}
+	s.motionMu.Lock()
+	for _, motions := range s.instanceCreatureMotion {
+		for _, other := range motions {
+			if other == nil {
+				continue
+			}
+			if other.ScriptFollowTargetGUID == guid {
+				other.ScriptFollowTargetGUID = 0
+			}
+			if other.ScriptChaseTargetGUID == guid {
+				other.ScriptChaseTargetGUID = 0
+			}
+			if other.FormationLeadGUID == guid {
+				other.FormationLeadGUID = 0
+				other.FormationActive = false
+			}
+		}
+	}
+	s.motionMu.Unlock()
+}
+
 // scriptFollowTarget resolves a MoveFollow target to a live position:
 // the sweep's player list first (with session orientation/reach),
 // then any live session, then a creature motion — the
@@ -8170,7 +8601,8 @@ func (s *Server) scriptFollowTarget(motion *creatureMotion, players []playerPos,
 			return players[i].X, players[i].Y, players[i].Z, players[i].Sess.player.Orientation, reach, true
 		}
 	}
-	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil &&
+		sess.player.Map == motion.Map && sess.player.InstanceID == motion.InstanceID {
 		reach = sess.player.CombatReach
 		if reach <= 0 {
 			reach = 1.5
@@ -8937,6 +9369,12 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 		if !procActorIsPlayerGUID(creatureCharmerOrOwnerGUID(motion)) {
 			s.removeCreatureAurasExceptTypes(creatureAuraKeyForMotion(motion), spellAuraControlVehicle, spellAuraCloneCaster)
 		}
+		// CombatStop -> AtExitCombat (Unit.cpp:8964): LEAVE_COMBAT
+		// auras drop on the combat exit even for player-owned/charmed
+		// creatures, whose RemoveAurasOnEvade above is a no-op.
+		if wasInCombat {
+			s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagLeaveCombat)
+		}
 		// CreatureAI::_EnterEvadeMode (CreatureAI.cpp:308): LoadCreaturesAddon
 		// re-applies the addon auras right after the evade clear above
 		// (RemoveAurasOnEvade, CombatStop, then the addon leg, in C++ order).
@@ -9670,8 +10108,12 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 				// snare applied since the last sweep can't be wiped by the
 				// re-affirm. Walk is re-affirmed directly — C++ UpdateSpeed
 				// returns early for MOVE_WALK, so it never changes.
-				motion.BaseRunRate = float32(runSpeed)
-				motion.Speed = creatureWalkVelocity(walkSpeed)
+				motion.BaseRunRate = normalizeTemplateRunRate(float32(runSpeed))
+				motion.BaseWalkRate = normalizeTemplateWalkRate(float32(walkSpeed))
+				if _, scriptWalk := motion.scriptSpeedRate(moveTypeWalk); !scriptWalk {
+					motion.Speed = creatureWalkVelocity(walkSpeed)
+					motion.SpeedBankKnown[moveTypeWalk] = true
+				}
 				s.refreshCreatureRunSpeedMotion(motion)
 				if motion.MaxHealth == 0 {
 					health := uint32(curHealth)
@@ -10366,6 +10808,9 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		s.triggerCreatureAggro(ctx, target.GUID, motion.GUID, true)
 		s.engageAttackedTargetOwner(ctx, target.GUID, motion.GUID)
 	}
+	// AtTargetAttacked PvP arm (Unit.cpp:8983-8990): a charmed
+	// attacker flags its owner-player (wild creatures no-op inside).
+	s.flagTargetAttackedContestedPvP(motion.GUID, target.GUID, motion.Map, motion.InstanceID)
 	s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagMeleeAttack)
 	// Unit::AttackerStateUpdate (Unit.cpp:2147-2148): a creature turns
 	// to face its victim on every swing unless possessed or
@@ -18147,8 +18592,9 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 				if _, gone := removedGUIDs[other.ScriptChaseTargetGUID]; gone {
 					other.ScriptChaseTargetGUID = 0
 				}
-				if _, gone := removedGUIDs[other.FollowLeaderGUID]; gone {
-					other.FollowLeaderGUID = 0
+				if _, gone := removedGUIDs[other.FormationLeadGUID]; gone {
+					other.FormationLeadGUID = 0
+					other.FormationActive = false
 				}
 			}
 		}

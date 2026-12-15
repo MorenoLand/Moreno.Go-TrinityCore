@@ -136,7 +136,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 	}
 	var walkSpeed, runSpeed float64 = 1.0, 1.14286
 	_ = s.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1) FROM creature_template WHERE entry = ?",
+		"SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1.14286) FROM creature_template WHERE entry = ?",
 		entry).Scan(&walkSpeed, &runSpeed)
 	low := s.nextDynamicCreatureLowGUID()
 	summoned := s.motionFor(ctx, low, entry, mapID, instanceID, x, y, z, o, 0, 0, float32(walkSpeed), float32(runSpeed), 0)
@@ -218,7 +218,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 		Health: stats.Health, MaxHealth: stats.MaxHealth,
 		Scale: stats.Scale, Mana: stats.Mana,
 		FlagsExtra: stats.FlagsExtra, TypeFlags: stats.TypeFlags,
-		WalkSpeed: float32(walkSpeed), RunSpeed: float32(runSpeed),
+		WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)),
 	}
 	s.motionMu.Unlock()
 	// Temp-summon phase (WorldObject::GetPhaseMaskForSpawn): a creature
@@ -565,30 +565,9 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	isTotem = m.IsTotem
 	x, y, z := m.X, m.Y, m.Z
 	s.motionMu.Unlock()
-	// Unit::RemoveAllFollowers (Unit.cpp:8890-8894), sole caller
-	// Unit::RemoveFromWorld (:9804): a departing unit's followers lose
-	// their target (AbstractFollower::SetTarget(nullptr)). Go has no
-	// m_followingMe set, so sweep the same map/instance motions and
-	// clear the follow (creaturemotion.go:417), chase (:409) and
-	// formation-leader (:918) slots pointing at the despawned GUID.
-	// The player-logout hook is OUT of scope (location unverified) —
-	// GAP-NOTED: no logout-time follower sweep exists yet.
-	s.motionMu.Lock()
-	for _, other := range s.motionMapLocked(mapID, instanceID) {
-		if other == nil {
-			continue
-		}
-		if other.ScriptFollowTargetGUID == guid {
-			other.ScriptFollowTargetGUID = 0
-		}
-		if other.ScriptChaseTargetGUID == guid {
-			other.ScriptChaseTargetGUID = 0
-		}
-		if other.FollowLeaderGUID == guid {
-			other.FollowLeaderGUID = 0
-		}
-	}
-	s.motionMu.Unlock()
+	// Unit::RemoveAllFollowers (Unit.cpp:8890-8894) via
+	// Unit::RemoveFromWorld (:9804).
+	s.removeAllFollowers(guid)
 	// CleanupBeforeRemoveFromMap (Unit.cpp:9826-9829) cancels a
 	// cast in flight before RemoveFromWorld, ahead of destroy.
 	s.interruptCreatureCastsOnRemove(m)
@@ -786,6 +765,10 @@ var vehiclePassengerExitPosOverrides = map[uint32][4]float32{
 // Base speeds are baseMoveSpeed (Unit.cpp:88-99): 4.5 run-back,
 // 2.5 swim-back, 4.5 flight-back.
 func (s *Server) creatureBackSpeed(key creatureAuraKey, motion *creatureMotion, moveType int) float32 {
+	return s.creatureBackSpeedDepth(key, motion, moveType, 0)
+}
+
+func (s *Server) creatureBackSpeedDepth(key creatureAuraKey, motion *creatureMotion, moveType, depth int) float32 {
 	var base float32
 	switch moveType {
 	case 2:
@@ -797,7 +780,15 @@ func (s *Server) creatureBackSpeed(key creatureAuraKey, motion *creatureMotion, 
 	default:
 		return 0
 	}
+	if motion != nil {
+		if rate, known := motion.scriptSpeedRate(moveType); known {
+			return base * rate
+		}
+	}
 	rate := float32(1.0)
+	// Minion follow borrow (Unit.cpp:8774-8788) applies to the back
+	// types too — only WALK returns early and TURN/PITCH error.
+	rate = s.minionFollowBorrowBack(rate, motion, moveType, depth)
 	var slow int32
 	for _, a := range s.creatureAuraAmountsByType(key, spellAuraDecreaseSpeed) {
 		if a < slow {
@@ -3466,15 +3457,6 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, fmt.Errorf("SetDeathState requires a DeathState 0-4, got %d", st)
 		}
 		s.applyCreatureDeathState(ctx, motion, uint8(st))
-		// Unit::setDeathState (Unit.cpp:8921) runs RemoveAllAurasOnDeath
-		// after ExitVehicle / RemoveAllControlled (both already inside
-		// applyCreatureDeathState): strip non-death-persistent auras on
-		// JUST_DIED / CORPSE / DEAD (s != ALIVE && s != JUST_RESPAWNED).
-		// This also releases a script-killed creature charmer's victim
-		// via the owned-aura sweep, so no separate uncharm sweep here.
-		if st != 0 && st != 4 {
-			s.clearCreatureAurasOnDeath(creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID})
-		}
 		return nil, nil
 	}
 	// ResetPlayerDamageReq is Creature::ResetPlayerDamageReq
@@ -8065,152 +8047,64 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return nil, nil
 	}
-	// GetSpeed is UnitMethods::GetSpeed (UnitMethods.h:1392-1404):
-	// Unit::GetSpeed (Unit.cpp:8811-8814) = rate * baseMoveSpeed[type].
-	// MOVE_WALK=0 reads the motion walk speed (template walk speed,
-	// 2.5 fallback), MOVE_RUN=1 the engine run speed (base 7.0 times
-	// the creatureRunSpeedRate fold, 7.0 fallback), MOVE_FLIGHT=6 the
-	// creatureFlightSpeedRate fold (Unit::UpdateSpeed MOVE_FLIGHT arm,
-	// base 7.0; a script-set MOVE_FLIGHT rate replaces the fold while
-	// known, as in creatureRunSpeedRate). MOVE_SWIM=3 reads the banked
-	// SwimSpeed (BaseRunRate * 4.722222 fallback, the
-	// creatureSplineVelocity pattern). The back types MOVE_RUN_BACK=2,
-	// MOVE_SWIM_BACK=4, MOVE_FLIGHT_BACK=7 read creatureBackSpeed —
-	// Unit::UpdateSpeed applies only the slow/min tail to back rates.
-	// MOVE_TURN_RATE=5 and MOVE_PITCH_RATE=8 have no Go creature model
-	// and error, mirroring the SetSpeedRate rejection.
+	// GetSpeed/GetSpeedRate/SetSpeed/SetSpeedRate/UpdateSpeed are the
+	// Unit speed trio (Unit.cpp:8811-8880) for all 9 UnitMoveTypes,
+	// the Eluna surface: GetSpeed = rate * base table (player table
+	// for player-controlled creatures), GetSpeedRate = the current
+	// m_speed_rate (script slot, else aura fold/template), SetSpeed
+	// and SetSpeedRate both take the RATE form on the Trinity Eluna
+	// arm (UnitMethods.h:1532-1546 calls SetSpeedRate directly; the
+	// forced flag is voided) — scripts wanting an absolute speed
+	// divide by the base with a citation. rate <= 0 stores 0 with the
+	// slot known (Unit.cpp:8823), it does NOT clear the override.
+	// UpdateSpeed recomputes the fold for one type, overwriting any
+	// script rate (WALK/TURN/PITCH no-op as in C++).
 	methods["GetSpeed"] = func(_ context.Context, args []any) ([]any, error) {
 		mt, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.motionMu.Lock()
-		walk, run, swim, baseRunRate := motion.Speed, motion.RunSpeed, motion.SwimSpeed, motion.BaseRunRate
-		s.motionMu.Unlock()
-		switch mt {
-		case 0:
-			if walk <= 0 {
-				walk = creatureBaseWalkSpeed
-			}
-			return []any{walk}, nil
-		case 1:
-			if run <= 0 {
-				run = creatureBaseRunSpeed
-			}
-			return []any{run}, nil
-		case 2, 4, 7:
-			return []any{s.creatureBackSpeed(creatureAuraKeyForMotion(motion), motion, int(mt))}, nil
-		case 3:
-			if swim <= 0 {
-				if baseRunRate <= 0 {
-					baseRunRate = 1.0
-				}
-				swim = baseRunRate * creatureBaseSwimSpeed
-			}
-			return []any{swim}, nil
-		case 6:
-			return []any{creatureBaseFlightSpeed * s.creatureFlightSpeedRate(creatureAuraKeyForMotion(motion), motion)}, nil
-		default:
-			return nil, fmt.Errorf("GetSpeed supports MOVE_WALK=0, MOVE_RUN=1, MOVE_RUN_BACK=2, MOVE_SWIM=3, MOVE_SWIM_BACK=4, MOVE_FLIGHT=6, MOVE_FLIGHT_BACK=7 only, got %d", mt)
+		if mt >= 9 {
+			return nil, fmt.Errorf("GetSpeed requires a valid UnitMoveType, got %d", mt)
 		}
+		return []any{s.creatureSpeedAbsolute(motion, int(mt))}, nil
 	}
-	// SetSpeed is UnitMethods::SetSpeed (UnitMethods.h:1532-1546) for
-	// creatures: the Trinity arm calls SetSpeedRate(type, rate) with
-	// the rate form (the forced flag is voided in C++), so this is the
-	// SetSpeedRate bridge below with the third argument ignored:
-	// MOVE_RUN=1 and MOVE_FLIGHT=6. rate <= 0 stores 0 with the slot
-	// known (Unit::SetSpeedRate Unit.cpp:8823 clamps rate < 0 to 0 and
-	// stores it; a stored 0 rate reads back as 0 from GetSpeed), it
-	// does NOT clear the script override. Both legs refresh via
-	// refreshCreatureRunSpeedMotion, which recomputes the banked speeds
-	// and broadcasts SMSG_SPLINE_SET_FLIGHT_SPEED (0x385) on a flight
-	// change. No launched spline ever selects MOVE_FLIGHT for a creature
-	// (MOVEMENTFLAG_FLYING is player-only), so neither MoveCirclePath
-	// nor creatureSplineVelocity reads the flight rate.
-	methods["SetSpeed"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["GetSpeedRate"] = func(_ context.Context, args []any) ([]any, error) {
 		mt, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if mt != 1 && mt != 6 {
-			return nil, fmt.Errorf("SetSpeed supports MOVE_RUN=1 and MOVE_FLIGHT=6 only, got %d", mt)
+		if mt >= 9 {
+			return nil, fmt.Errorf("GetSpeedRate requires a valid UnitMoveType, got %d", mt)
+		}
+		return []any{s.creatureSpeedRate(motion, int(mt))}, nil
+	}
+	setSpeedRate := func(_ context.Context, args []any) ([]any, error) {
+		mt, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if mt >= 9 {
+			return nil, fmt.Errorf("SetSpeedRate requires a valid UnitMoveType, got %d", mt)
 		}
 		rate, err := luaFloat32Arg(args, 1)
 		if err != nil {
 			return nil, err
 		}
-		if mt == 6 {
-			s.motionMu.Lock()
-			if rate <= 0 {
-				motion.ScriptFlightRate = 0
-			} else {
-				motion.ScriptFlightRate = rate
-			}
-			motion.ScriptFlightRateKnown = true
-			s.motionMu.Unlock()
-			s.refreshCreatureRunSpeedMotion(motion)
-			return nil, nil
-		}
-		s.motionMu.Lock()
-		if rate <= 0 {
-			motion.ScriptRunRate = 0
-		} else {
-			motion.ScriptRunRate = rate
-		}
-		motion.ScriptRunRateKnown = true
-		s.motionMu.Unlock()
-		s.refreshCreatureRunSpeed(creatureAuraKeyForMotion(motion), motion.GUID)
+		s.setCreatureSpeedRate(motion, int(mt), rate)
 		return nil, nil
 	}
-	// SetSpeedRate is Unit::SetSpeedRate (Unit.cpp:8821) for MOVE_RUN=1
-	// and MOVE_FLIGHT=6: the rate is the raw m_speed_rate multiplier on
-	// base move speed (7.0 yd/s run, 7.0 yd/s flight; C++ SetSpeed's
-	// absolute form divides by that base in Lua with a citation). The
-	// The flight leg stores the m_speed_rate[MOVE_FLIGHT] slot and
-	// refreshes via refreshCreatureRunSpeedMotion, which broadcasts
-	// SMSG_SPLINE_SET_FLIGHT_SPEED (0x385) on a flight change; the rate
-	// feeds GetSpeed(MOVE_FLIGHT) reads, and no launched spline ever
-	// selects MOVE_FLIGHT for a creature (MOVEMENTFLAG_FLYING is
-	// player-only). Other move types have no Go
-	// creature model and are rejected. rate <= 0 stores 0 with the slot
-	// known (Unit.cpp:8823 clamps rate < 0 to 0 and stores it), it does
-	// NOT clear the script override. The normal refresh path recomputes
-	// RunSpeed, rescales in-flight legs (PropagateSpeedChange) and
-	// broadcasts SMSG_SPLINE_SET_RUN_SPEED to the creature's visibility
-	// set.
-	methods["SetSpeedRate"] = func(_ context.Context, args []any) ([]any, error) {
+	methods["SetSpeed"] = setSpeedRate
+	methods["SetSpeedRate"] = setSpeedRate
+	methods["UpdateSpeed"] = func(_ context.Context, args []any) ([]any, error) {
 		mt, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if mt != 1 && mt != 6 {
-			return nil, fmt.Errorf("SetSpeedRate supports MOVE_RUN=1 and MOVE_FLIGHT=6 only, got %d", mt)
+		if mt >= 9 {
+			return nil, fmt.Errorf("UpdateSpeed requires a valid UnitMoveType, got %d", mt)
 		}
-		rate, err := luaFloat32Arg(args, 1)
-		if err != nil {
-			return nil, err
-		}
-		if mt == 6 {
-			s.motionMu.Lock()
-			if rate <= 0 {
-				motion.ScriptFlightRate = 0
-			} else {
-				motion.ScriptFlightRate = rate
-			}
-			motion.ScriptFlightRateKnown = true
-			s.motionMu.Unlock()
-			s.refreshCreatureRunSpeedMotion(motion)
-			return nil, nil
-		}
-		s.motionMu.Lock()
-		if rate <= 0 {
-			motion.ScriptRunRate = 0
-		} else {
-			motion.ScriptRunRate = rate
-		}
-		motion.ScriptRunRateKnown = true
-		s.motionMu.Unlock()
-		s.refreshCreatureRunSpeed(creatureAuraKeyForMotion(motion), motion.GUID)
+		s.updateCreatureSpeed(motion, int(mt))
 		return nil, nil
 	}
 	// SetScale is Creature::SetObjectScale (Creature.cpp:3199): sets
@@ -9833,7 +9727,16 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	motion.ScriptScaleKnown = false
 	motion.RegenHealthDisabled = regenHealth == 0
 	motion.Speed = creatureWalkVelocity(speedWalk)
-	motion.BaseRunRate = float32(speedRun)
+	motion.SpeedBankKnown[moveTypeWalk] = true
+	motion.BaseWalkRate = normalizeTemplateWalkRate(float32(speedWalk))
+	motion.BaseRunRate = normalizeTemplateRunRate(float32(speedRun))
+	// InitEntry re-seats the speed rates from the new template
+	// (Creature.cpp:529-532): WALK/RUN from the template, SWIM and
+	// FLIGHT raw 1.0; backs/turn/pitch slots are untouched.
+	motion.clearScriptSpeedRate(moveTypeWalk)
+	motion.clearScriptSpeedRate(moveTypeRun)
+	motion.setScriptSpeedRate(moveTypeSwim, 1.0)
+	motion.setScriptSpeedRate(moveTypeFlight, 1.0)
 	if !hasAddon {
 		motion.SheathState = 1 // SHEATH_STATE_MELEE (UnitDefines.h:71-77)
 		motion.SheathStateKnown = true
@@ -9868,9 +9771,10 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	s.motionMu.Unlock()
 	s.reapplyCreatureAddonAuras(ctx, motion)
 
-	// Unit::UpdateSpeed twin: the new template run rate feeds the aura
-	// fold (the SetSpeedRate twin's refresh path).
-	s.refreshCreatureRunSpeed(auraKey, guid)
+	// The re-seated rates broadcast per changed type (InitEntry's
+	// SetSpeedRate calls); the run fold reads the new template rate
+	// plus any addon speed auras reapplied above.
+	s.refreshCreatureRunSpeedMotionFrom(motion, 0, 1<<moveTypeWalk|1<<moveTypeRun|1<<moveTypeSwim|1<<moveTypeFlight)
 
 	fields[objectFieldEntry] = newEntry
 	fields[unitFieldDisplayID] = model
@@ -10540,7 +10444,13 @@ func (s *Server) firePetEnterCombat(ctx context.Context, motion *creatureMotion,
 // creaturemotion.go:2025's inline twin. Call after the InCombat clear, with
 // motionMu released.
 func (s *Server) firePetLeaveCombat(ctx context.Context, motion *creatureMotion) {
-	if s == nil || motion == nil || s.Features == nil || s.Features.Scripts == nil {
+	if s == nil || motion == nil {
+		return
+	}
+	// CombatStop -> AtExitCombat (Unit.cpp:8964): the LEAVE_COMBAT
+	// strip runs on every pet disengage, scripted or not.
+	s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagLeaveCombat)
+	if s.Features == nil || s.Features.Scripts == nil {
 		return
 	}
 	creature := s.luaMotionCreature(motion)

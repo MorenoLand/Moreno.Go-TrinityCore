@@ -294,15 +294,15 @@ func (s *session) mountedRunSpeed() float32 {
 	if main != 0 {
 		multiplier *= 1 + float32(main)/100
 	}
-	return s.adjustMovementSpeed(7, 7*multiplier, true)
+	return s.adjustMovementSpeed(7, 7*multiplier, true) * s.moveSpeedRateConfig()
 }
 
 // Mounted flight speed mirrors Unit::UpdateSpeed's MOVE_FLIGHT mounted branch (Unit.cpp:8714-8722):
 // max-positive 207 main, total-multiplier 209 stack, max-positive 211 non-stack — verified equal here,
-// as is the unmounted total-of-208 + total-of-206 arm below it. No bridge: the vehicle-flight arms
-// (TYPEID_UNIT controlled-by-player 206-with-vehicle + GetCharmer owner max, and the
-// GetVehicleBase()->UpdateSpeed(MOVE_FLIGHT) propagation at the MOVE_FLIGHT tail) and the minion
-// follow-speed leg (Unit.cpp:8774-8788, FOLLOW-motion pets borrowing the owner's rate near 10yd);
+// as is the unmounted total-of-208 + total-of-206 arm below it. The
+// GetVehicleBase()->UpdateSpeed(MOVE_FLIGHT) propagation rides
+// sendRuntimeMovementUpdates; the creature vehicle-flight fold is
+// creatureFlightSpeedRate.
 // the 191 normalization snare/daze immune-mask skip is vacuous for players.
 func (s *session) mountedFlightSpeed() float32 {
 	// A .modify speed override shadows the aura computation while active,
@@ -322,7 +322,7 @@ func (s *session) mountedFlightSpeed() float32 {
 	if main != 0 {
 		multiplier *= 1 + float32(main)/100
 	}
-	return s.adjustMovementSpeed(7, 7*multiplier, true)
+	return s.adjustMovementSpeed(7, 7*multiplier, true) * s.moveSpeedRateConfig()
 }
 
 // adjustMovementSpeed mirrors the tail of Unit::UpdateSpeed
@@ -382,6 +382,10 @@ func (s *session) movementSpeeds() [9]float32 {
 	for mtype := 0; mtype < len(speeds); mtype++ {
 		if ov, known := s.gmSpeedOverride(mtype); known {
 			speeds[mtype] = ov
+		} else if mtype != moveTypeRun && mtype != moveTypeFlight {
+			// Rate.MoveSpeed scales playerBaseMoveSpeed (World.cpp:603);
+			// RUN/FLIGHT already scaled in mountedRun/FlightSpeed.
+			speeds[mtype] *= s.moveSpeedRateConfig()
 		}
 	}
 	return speeds
@@ -598,14 +602,14 @@ var speedForceOpcodes = [9][2]protocol.Opcode{
 	moveTypePitchRate:  {protocol.OpcodeSMSG_FORCE_PITCH_RATE_CHANGE, protocol.OpcodeMSG_MOVE_SET_PITCH_RATE},
 }
 
-// setGMSpeedRate mirrors Unit::SetSpeedRate (Unit.cpp:8825-8880) for the
-// .modify speed command: the no-op-on-unchanged gate, the m_speed_rate
-// store (here gmSpeedRates, with gmSpeedRatesKnown so a stored 0 stays a
-// live override per the Unit.cpp:8823 clamp-and-store), the
-// forced-speed-change ACK registration, and
-// the SMSG_FORCE_*_SPEED_CHANGE to self plus MSG_MOVE_SET_*_SPEED to
-// nearby. PropagateSpeedChange is MotionMaster-only (no Go bridge) and the
-// pet propagation needs no bridge (Go pets have no speed model).
+// setGMSpeedRate mirrors Unit::SetSpeedRate (Unit.cpp:8825-8880): the
+// no-op-on-unchanged gate (against the stored override, or the live
+// aura-derived rate when no override is stored), the m_speed_rate
+// store (here gmSpeedRates, with gmSpeedRatesKnown so a stored 0 stays
+// a live override per the Unit.cpp:8823 clamp-and-store), the
+// forced-speed-change ACK registration, the SMSG_FORCE_*_SPEED_CHANGE
+// to self plus MSG_MOVE_SET_*_SPEED to nearby, and the out-of-combat
+// pet propagation (Unit.cpp:8854-8856).
 func (s *session) setGMSpeedRate(mtype int, rate float32) {
 	if s == nil || s.player == nil || mtype < 0 || mtype >= len(speedForceOpcodes) {
 		return
@@ -617,16 +621,35 @@ func (s *session) setGMSpeedRate(mtype int, rate float32) {
 	// live override (Unit.cpp:8823 clamps and stores it), so the gate
 	// must also require the known flag — a 0 in an unset slot is not a
 	// no-op, it is the first store of the override.
-	if s.gmSpeedRates[mtype] == rate && s.gmSpeedRatesKnown[mtype] {
+	if s.gmSpeedRatesKnown[mtype] {
+		if s.gmSpeedRates[mtype] == rate {
+			return
+		}
+	} else if s.movementSpeeds()[mtype] == rate*playerBaseMoveSpeed[mtype]*s.moveSpeedRateConfig() {
+		// No override stored and the aura fold already sits at this
+		// rate: C++ m_speed_rate equals rate, early return — but the
+		// slot still stores so a later aura recompute is what clears
+		// it, exactly like the single C++ slot.
+		s.gmSpeedRates[mtype] = rate
+		s.gmSpeedRatesKnown[mtype] = true
+		s.lastEffectiveSpeeds[mtype] = rate * playerBaseMoveSpeed[mtype] * s.moveSpeedRateConfig()
+		s.lastEffectiveSpeedsKnown[mtype] = true
 		return
 	}
 	s.gmSpeedRates[mtype] = rate
 	s.gmSpeedRatesKnown[mtype] = true
+	// Pet propagation (Unit.cpp:8854-8856): out of combat, the pet
+	// takes the player's new rate for the type.
+	if s.server != nil && s.player.UnitFlags&unitFlagInCombat == 0 && s.player.PetGUID != 0 {
+		if pet := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, s.player.PetGUID); pet != nil {
+			s.server.setCreatureSpeedRate(pet, mtype, rate)
+		}
+	}
 	opcodes := speedForceOpcodes[mtype]
 	if opcodes[0] == 0 {
 		return
 	}
-	s.sendRuntimeMovementSpeed(opcodes[0], opcodes[1], rate*playerBaseMoveSpeed[mtype], mtype == moveTypeRun)
+	s.sendRuntimeMovementSpeed(opcodes[0], opcodes[1], rate*playerBaseMoveSpeed[mtype]*s.moveSpeedRateConfig(), mtype == moveTypeRun)
 }
 
 // gmSpeedOverride returns the absolute GM-forced speed for a move type
@@ -643,7 +666,7 @@ func (s *session) gmSpeedOverride(mtype int) (float32, bool) {
 	if !s.gmSpeedRatesKnown[mtype] {
 		return 0, false
 	}
-	return s.gmSpeedRates[mtype] * playerBaseMoveSpeed[mtype], true
+	return s.gmSpeedRates[mtype] * playerBaseMoveSpeed[mtype] * s.moveSpeedRateConfig(), true
 }
 
 // clearGMSpeedRate drops the GM override for a move type, mirroring C++
@@ -717,9 +740,11 @@ func (s *session) sendRuntimeMovementSpeed(opcode protocol.Opcode, nearbyOpcode 
 	// speed packet so WorldSession::HandleForceSpeedChangeAck can skip all
 	// but the last ACK per type.
 	if mt, ok := forcedSpeedMoveType(opcode); ok {
-		if s.forcedSpeedChanges[mt] < 255 {
-			s.forcedSpeedChanges[mt]++
-		}
+		// Player::m_forced_speed_changes is uint8 (Player.h:2023):
+		// the counter wraps, it does not cap.
+		s.forcedSpeedChanges[mt]++
+		s.lastEffectiveSpeeds[mt] = speed
+		s.lastEffectiveSpeedsKnown[mt] = true
 	}
 	self := protocol.NewBuffer(packedGUIDSize(s.playerGUID) + 9)
 	self.WritePackedGUID(s.playerGUID)
@@ -829,31 +854,58 @@ func (s *session) sendRuntimeMovementUpdates(auraType uint32) {
 	if canFly {
 		s.sendRuntimeFlightState()
 	}
+	// C++ UpdateSpeed overwrites m_speed_rate via SetSpeedRate
+	// (Unit.cpp:8779): a .modify/script override is transient and dies
+	// on the next aura-driven recompute for its type. SetSpeedRate
+	// then early-returns when the recomputed rate equals the stored
+	// one (Unit.cpp:8827): no FORCE/MSG_MOVE_SET packet and no
+	// forced-speed-change ACK registration for an unchanged type —
+	// the override slot still clears either way.
+	send := func(mtype int, force, nearby protocol.Opcode, run bool) {
+		s.clearGMSpeedRate(mtype)
+		speed := s.movementSpeeds()[mtype]
+		if s.lastEffectiveSpeedsKnown[mtype] && s.lastEffectiveSpeeds[mtype] == speed {
+			return
+		}
+		// Pet propagation (Unit.cpp:8854-8856): the aura-driven
+		// SetSpeedRate propagates to the pet out of combat too,
+		// before the player's own FORCE packet.
+		if s.server != nil && s.player.UnitFlags&unitFlagInCombat == 0 && s.player.PetGUID != 0 {
+			if pet := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, s.player.PetGUID); pet != nil {
+				rate := float32(0)
+				if base := playerBaseMoveSpeed[mtype] * s.moveSpeedRateConfig(); base != 0 {
+					rate = speed / base
+				}
+				s.server.setCreatureSpeedRate(pet, mtype, rate)
+			}
+		}
+		s.sendRuntimeMovementSpeed(force, nearby, speed, run)
+	}
 	if runSpeed {
-		// C++ UpdateSpeed overwrites m_speed_rate via SetSpeedRate
-		// (Unit.cpp:8779): a .modify speed override is transient and dies
-		// on the next aura-driven recompute for its type.
-		s.clearGMSpeedRate(moveTypeRun)
-		s.sendRuntimeMovementSpeed(protocol.OpcodeSMSG_FORCE_RUN_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_RUN_SPEED, s.mountedRunSpeed(), true)
+		send(moveTypeRun, protocol.OpcodeSMSG_FORCE_RUN_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_RUN_SPEED, true)
 	}
 	if swimSpeed {
-		s.clearGMSpeedRate(moveTypeSwim)
-		s.sendRuntimeMovementSpeed(protocol.OpcodeSMSG_FORCE_SWIM_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_SWIM_SPEED, s.movementSpeeds()[moveTypeSwim], false)
+		send(moveTypeSwim, protocol.OpcodeSMSG_FORCE_SWIM_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_SWIM_SPEED, false)
 	}
 	if flightSpeed {
-		s.clearGMSpeedRate(moveTypeFlight)
-		s.sendRuntimeMovementSpeed(protocol.OpcodeSMSG_FORCE_FLIGHT_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_FLIGHT_SPEED, s.mountedFlightSpeed(), false)
+		// Unit::UpdateSpeed MOVE_FLIGHT tail (Unit.cpp:8727-8728): a
+		// player on a vehicle refreshes the vehicle base's flight
+		// speed too — before the player's own no-change gate, as in
+		// C++ where it runs inside UpdateSpeed.
+		if s.server != nil && s.player.VehicleGUID != 0 {
+			if vehicle := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, s.player.VehicleGUID); vehicle != nil {
+				s.server.updateCreatureSpeed(vehicle, moveTypeFlight)
+			}
+		}
+		send(moveTypeFlight, protocol.OpcodeSMSG_FORCE_FLIGHT_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_FLIGHT_SPEED, false)
 	}
 	if runBackSpeed {
-		s.clearGMSpeedRate(moveTypeRunBack)
-		s.sendRuntimeMovementSpeed(protocol.OpcodeSMSG_FORCE_RUN_BACK_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_RUN_BACK_SPEED, s.movementSpeeds()[moveTypeRunBack], false)
+		send(moveTypeRunBack, protocol.OpcodeSMSG_FORCE_RUN_BACK_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_RUN_BACK_SPEED, false)
 	}
 	if swimBackSpeed {
-		s.clearGMSpeedRate(moveTypeSwimBack)
-		s.sendRuntimeMovementSpeed(protocol.OpcodeSMSG_FORCE_SWIM_BACK_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_SWIM_BACK_SPEED, s.movementSpeeds()[moveTypeSwimBack], false)
+		send(moveTypeSwimBack, protocol.OpcodeSMSG_FORCE_SWIM_BACK_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_SWIM_BACK_SPEED, false)
 	}
 	if flightBackSpeed {
-		s.clearGMSpeedRate(moveTypeFlightBack)
-		s.sendRuntimeMovementSpeed(protocol.OpcodeSMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_FLIGHT_BACK_SPEED, s.movementSpeeds()[moveTypeFlightBack], false)
+		send(moveTypeFlightBack, protocol.OpcodeSMSG_FORCE_FLIGHT_BACK_SPEED_CHANGE, protocol.OpcodeMSG_MOVE_SET_FLIGHT_BACK_SPEED, false)
 	}
 }

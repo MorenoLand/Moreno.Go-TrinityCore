@@ -4871,6 +4871,12 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 	// bind-sight aura lingers on the viewpoint target.
 	s.stopCastingCharm(ctx)
 	s.stopCastingBindSight()
+	// Unit::RemoveFromWorld -> RemoveAllFollowers (Unit.cpp:9804,
+	// :8890): creatures following/chasing the departing player lose
+	// their target.
+	if s.server != nil {
+		s.server.removeAllFollowers(s.playerGUID)
+	}
 	// Player::CleanupsBeforeDelete (Player.cpp:1974): the logging-out
 	// player's banked combo points are lost (ClearComboPoints), and so
 	// are any points other players banked on the logging-out player
