@@ -26914,6 +26914,43 @@ func periodicTickEffectIsArea(eff wotlk.SpellEffect) bool {
 // aoeDamageAvoidanceMultiplier above (no same-effect stack-rule highest-wins
 // arm); the victim amounts arrive resolved by the caller (player session
 // amounts vs creature-key amounts).
+// guidIsAnyTypeCreature mirrors ObjectGuid::IsAnyTypeCreature
+// (ObjectGuid.h:170): creature (0xF130), pet (0xF140) or vehicle
+// (0xF150) high word — a pure GUID-type test, so a despawned caster
+// still counts, unlike a motion lookup.
+func guidIsAnyTypeCreature(guid uint64) bool {
+	switch uint16(guid >> 48) {
+	case 0xF130, 0xF140, 0xF150:
+		return true
+	}
+	return false
+}
+
+// calculateAOEAvoidance mirrors Unit::CalculateAOEAvoidance
+// (Unit.cpp:12397-12404) with its exact arithmetic: float32 product
+// per arm, truncated to int32 after the 229 arm and again after the
+// 310 arm (the 310 arm only when casterGuid.IsAnyTypeCreature()).
+// Combining both products and truncating once can differ by 1 damage.
+func calculateAOEAvoidance(damage uint32, amounts229, amounts310 []int32, casterGUID uint64) uint32 {
+	result := int32(damage)
+	mult := float32(1)
+	for _, amount := range amounts229 {
+		mult *= 1 + float32(amount)/100
+	}
+	result = int32(float32(result) * mult)
+	if guidIsAnyTypeCreature(casterGUID) {
+		mult = 1
+		for _, amount := range amounts310 {
+			mult *= 1 + float32(amount)/100
+		}
+		result = int32(float32(result) * mult)
+	}
+	if result < 0 {
+		return 0
+	}
+	return uint32(result)
+}
+
 func periodicTickAoeAvoidanceMultiplier(amounts229, amounts310 []int32, casterIsCreature bool) float64 {
 	mult := 1.0
 	for _, amount := range amounts229 {
@@ -49806,10 +49843,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// creature-caster twin (310) when the caster is a creature.
 		if !fixedDamage && tickKnown {
 			if effIdx := periodicTickEffectIndex(tickSpell, aura.AuraType); effIdx >= 0 && periodicTickEffectIsArea(tickSpell.Effects[effIdx]) {
-				casterIsCreature := ts.findCreatureMotion(aura.CasterGUID) != nil
-				if avoid := periodicTickAoeAvoidanceMultiplier(ts.auraTypeModifiersByMiscMask(spellAuraModAoeDamageAvoidance, aura.SchoolMask), ts.auraTypeModifiersByMiscMask(spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), casterIsCreature); avoid != 1 {
-					dmg = uint32(float64(dmg) * avoid)
-				}
+				dmg = calculateAOEAvoidance(dmg, ts.auraTypeModifiersByMiscMask(spellAuraModAoeDamageAvoidance, aura.SchoolMask), ts.auraTypeModifiersByMiscMask(spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), aura.CasterGUID)
 			}
 		}
 		// Resilience (SpellAuraEffects.cpp:5190-5192): skipped for fixed
@@ -50432,10 +50466,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// (310) when the caster is a creature (Unit.cpp:12401-12402).
 		if !fixedDamage && tickKnown {
 			if effIdx := periodicTickEffectIndex(tickSpell, 53); effIdx >= 0 && periodicTickEffectIsArea(tickSpell.Effects[effIdx]) {
-				casterIsCreature := ts.findCreatureMotion(aura.CasterGUID) != nil
-				if avoid := periodicTickAoeAvoidanceMultiplier(ts.auraTypeModifiersByMiscMask(spellAuraModAoeDamageAvoidance, aura.SchoolMask), ts.auraTypeModifiersByMiscMask(spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), casterIsCreature); avoid != 1 {
-					dmg = uint32(float64(dmg) * avoid)
-				}
+				dmg = calculateAOEAvoidance(dmg, ts.auraTypeModifiersByMiscMask(spellAuraModAoeDamageAvoidance, aura.SchoolMask), ts.auraTypeModifiersByMiscMask(spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), aura.CasterGUID)
 			}
 		}
 		// Aura::_casterInfo.ApplyResilience (SpellAuras.cpp:450) caster gate:
@@ -52116,10 +52147,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// (310) when the caster is a creature.
 		if !fixedDamage && tickKnown {
 			if effIdx := periodicTickEffectIndex(tickSpell, aura.AuraType); effIdx >= 0 && periodicTickEffectIsArea(tickSpell.Effects[effIdx]) {
-				casterIsCreature := s.server.findCreatureMotion(key.Map, key.InstanceID, aura.CasterGUID) != nil
-				if avoid := periodicTickAoeAvoidanceMultiplier(creatureAuraModifiersByMiscMask(s.server, key, spellAuraModAoeDamageAvoidance, aura.SchoolMask), creatureAuraModifiersByMiscMask(s.server, key, spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), casterIsCreature); avoid != 1 {
-					dmg = uint32(float64(dmg) * avoid)
-				}
+				dmg = calculateAOEAvoidance(dmg, creatureAuraModifiersByMiscMask(s.server, key, spellAuraModAoeDamageAvoidance, aura.SchoolMask), creatureAuraModifiersByMiscMask(s.server, key, spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), aura.CasterGUID)
 			}
 		}
 		// Resilience (SpellAuraEffects.cpp:5190-5192): skipped for fixed
@@ -52841,10 +52869,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// (310) when the caster is a creature (Unit.cpp:12401-12402).
 		if !fixedDamage && tickKnown {
 			if effIdx := periodicTickEffectIndex(tickSpell, 53); effIdx >= 0 && periodicTickEffectIsArea(tickSpell.Effects[effIdx]) {
-				casterIsCreature := s.server.findCreatureMotion(key.Map, key.InstanceID, aura.CasterGUID) != nil
-				if avoid := periodicTickAoeAvoidanceMultiplier(creatureAuraModifiersByMiscMask(s.server, key, spellAuraModAoeDamageAvoidance, aura.SchoolMask), creatureAuraModifiersByMiscMask(s.server, key, spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), casterIsCreature); avoid != 1 {
-					dmg = uint32(float64(dmg) * avoid)
-				}
+				dmg = calculateAOEAvoidance(dmg, creatureAuraModifiersByMiscMask(s.server, key, spellAuraModAoeDamageAvoidance, aura.SchoolMask), creatureAuraModifiersByMiscMask(s.server, key, spellAuraModCreatureAoeDamageAvoidance, aura.SchoolMask), aura.CasterGUID)
 			}
 		}
 		// Resilience (HandlePeriodicHealthLeechAuraTick runs the damage-tick

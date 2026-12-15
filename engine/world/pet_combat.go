@@ -3201,7 +3201,17 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		victimDefenseSkill = int32(targetSess.defenseSkillValue(false))
 		victimMissFromDefenseBP = targetSess.missPercentageFromDefenseBP()
 	}
-	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, true, isTargetPlayer, isPetVictim, false, false, victimSitting, false, canBlock, canParry, canDodge, critReductionBP, 0, 0, attackerExpertiseBP, victimDodgeBP, s.creatureDodgeReductionBP(petKey)+s.creatureEnemyDodgeBP(petKey), attackerExpertiseBP, victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
+	// Unit::MeleeSpellMissChance (Unit.cpp:12425-12459) pet-attacker legs:
+	// CanDualWield via the offhand flag (Unit.cpp:489-495), attacker
+	// SPELL_AURA_MOD_HIT_CHANCE (54) and victim
+	// SPELL_AURA_MOD_ATTACKER_MELEE_HIT_CHANCE (184) totals.
+	hitBonusBP := s.creatureAuraTypeSum(petKey, spellAuraModHitChance) * 100
+	if isTargetPlayer && targetSess != nil {
+		hitBonusBP += targetSess.totalAuraModifier(spellAuraModAttackerMeleeHitChance) * 100
+	} else if !isTargetPlayer {
+		hitBonusBP += s.creatureAuraTypeSum(creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, spellAuraModAttackerMeleeHitChance) * 100
+	}
+	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, true, isTargetPlayer, isPetVictim, false, false, victimSitting, motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0, canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, attackerExpertiseBP, victimDodgeBP, s.creatureDodgeReductionBP(petKey)+s.creatureEnemyDodgeBP(petKey), attackerExpertiseBP, victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
 	if isTargetPlayer && targetSess != nil {
 		// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): the physical
 		// immune check runs on any victim ahead of the outcome roll.
@@ -11363,6 +11373,23 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 				missKind = protocol.SpellMissDeflect
 				damage = 0
 				hitInfo = 0x01
+			}
+		}
+	}
+	// Unit::CalculateAOEAvoidance (Unit.cpp:12397-12404) via
+	// Spell::DoEffectOnLaunchTarget (Spell.cpp:7759): a pet caster's
+	// GUID IsAnyTypeCreature, so area-effect damage takes both the
+	// victim's 229 product and the 310 creature-caster arm, ahead of
+	// the taken pipeline.
+	if damage > 0 && s.server.Data != nil {
+		if aoeSpell, found, perr := s.server.Data.Spell(spellID); perr == nil && found && spellHasAreaDamageEffect(aoeSpell) && aoeSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
+			if isPlayerVictim {
+				if victim := s.server.findSessionByGUID(target.GUID); victim != nil {
+					damage = calculateAOEAvoidance(damage, victim.auraTypeModifiersByMiscMask(spellAuraModAoeDamageAvoidance, uint32(schoolMask)), victim.auraTypeModifiersByMiscMask(spellAuraModCreatureAoeDamageAvoidance, uint32(schoolMask)), caster.GUID)
+				}
+			} else {
+				victimKey := creatureAuraKeyForTarget(target)
+				damage = calculateAOEAvoidance(damage, creatureAuraModifiersByMiscMask(s.server, victimKey, spellAuraModAoeDamageAvoidance, uint32(schoolMask)), creatureAuraModifiersByMiscMask(s.server, victimKey, spellAuraModCreatureAoeDamageAvoidance, uint32(schoolMask)), caster.GUID)
 			}
 		}
 	}

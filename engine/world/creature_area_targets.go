@@ -2449,6 +2449,14 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 		damage = doneDamage
 		totalBase = doneDamage
 	}
+	// Unit::CalculateAOEAvoidance (Unit.cpp:12397-12404) via
+	// Spell::DoEffectOnLaunchTarget (Spell.cpp:7759): area-effect
+	// damage scales by the victim's 229 product plus the 310
+	// creature-caster arm, before the taken pipeline — the
+	// boss_ai.go creature-caster twin of this leg.
+	if damage > 0 && inlineSpellKnown && spellHasAreaDamageEffect(inlineSpell) && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
+		damage = calculateAOEAvoidance(damage, creatureAuraModifiersByMiscMask(s, victimKey, spellAuraModAoeDamageAvoidance, uint32(schoolMask)), creatureAuraModifiersByMiscMask(s, victimKey, spellAuraModCreatureAoeDamageAvoidance, uint32(schoolMask)), motion.GUID)
+	}
 	var absorbed, resisted, blocked uint32
 	fullBlock := false
 	isCrit := false
@@ -3776,6 +3784,14 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 	// the CalcAbsorbResist tail (resist, absorb). The old code dealt
 	// the raw base damage with zero absorbed/resisted in the log.
 	motionKey := creatureAuraKeyForMotion(motion)
+	// Unit::CalculateAOEAvoidance (Unit.cpp:12397-12404) via
+	// Spell::DoEffectOnLaunchTarget (Spell.cpp:7759): the reflected
+	// area spell's launch target is the caster itself, so its own
+	// 229/310 products scale the return-trip damage (original caster
+	// is the motion, a creature GUID).
+	if damage > 0 && spell.ID != 0 && spellHasAreaDamageEffect(spell) && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
+		damage = calculateAOEAvoidance(damage, creatureAuraModifiersByMiscMask(s, motionKey, spellAuraModAoeDamageAvoidance, uint32(schoolMask)), creatureAuraModifiersByMiscMask(s, motionKey, spellAuraModCreatureAoeDamageAvoidance, uint32(schoolMask)), motion.GUID)
+	}
 	stats := s.loadCreatureStats(ctx, motion.Entry)
 	// DoDamageAndTriggers' first arm (Spell.cpp:2538-2546): a
 	// damage-immune victim takes nothing and sends no log. The

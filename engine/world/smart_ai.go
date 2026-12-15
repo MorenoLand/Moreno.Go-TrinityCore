@@ -6249,14 +6249,9 @@ func (s *Server) smartActionCloseGossip(ctx context.Context, motion *creatureMot
 // smartActionAddAura is SMART_ACTION_ADD_AURA (SmartScript.cpp:680-692):
 // every unit target takes AddAura(spell, self) — the aura is applied
 // with the target as its own caster, no cast bar and no SMSG_SPELL_GO.
-// The Go twin is the Lua creature:AddAura bridge's presence store
-// (lua_creature_events.go:3447): the spell id lands in creatureAuras,
-// which is what HasAura / AURA_NOT_PRESENT read; the full effect
-// application (amounts, periodics) rides the cast path only, so an
-// AddAura'd aura has no stat/periodic legs yet. Player targets ride
-// the session applyAura instead (the .aura command's self-cast leg),
-// which applies the full aura at a fixed 30-minute duration rather
-// than the spell's DBC duration. TDB 26091: 0 rows.
+// Both legs ride the Unit::AddAura twins (add_aura.go): full apply
+// funnel, dead/immunity gates, DBC duration, same-caster merge.
+// TDB 26091: 0 rows.
 func (s *Server) smartActionAddAura(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	spell := ev.row.actionParam1
 	if spell == 0 {
@@ -6268,7 +6263,7 @@ func (s *Server) smartActionAddAura(ctx context.Context, motion *creatureMotion,
 		}
 		if tgt.isPlayer {
 			if sess := s.findSessionByGUID(tgt.guid); sess != nil && sess.player != nil {
-				sess.applyAura(spell)
+				sess.unitAddAuraSelf(spell)
 			}
 			continue
 		}
@@ -6276,16 +6271,7 @@ func (s *Server) smartActionAddAura(ctx context.Context, motion *creatureMotion,
 		if tm == nil {
 			continue
 		}
-		key := creatureAuraKeyForMotion(tm)
-		s.auraMu.Lock()
-		if s.creatureAuras == nil {
-			s.creatureAuras = make(map[creatureAuraKey]map[uint32]struct{})
-		}
-		if s.creatureAuras[key] == nil {
-			s.creatureAuras[key] = make(map[uint32]struct{})
-		}
-		s.creatureAuras[key][spell] = struct{}{}
-		s.auraMu.Unlock()
+		s.unitAddAuraToCreature(ctx, tm, tm.GUID, spell)
 	}
 }
 

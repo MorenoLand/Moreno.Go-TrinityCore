@@ -4278,12 +4278,35 @@ func (s *session) luaPlayer() *scripting.Object {
 		transportMethods["GetEntry"] = luaNoArgs(func() any { return spawn.Entry })
 		return []any{&scripting.Object{Type: "Transport", Fields: map[string]any{"GUID": guid, "Entry": spawn.Entry}, Methods: transportMethods}}, nil
 	}
+	// AddAura(spell) is Unit::AddAura(spell, this) (Unit.cpp:12262):
+	// DBC duration and the same-caster TryRefresh merge, not the
+	// fixed 30-minute replace.
 	methods["AddAura"] = func(_ context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		s.applyAura(spell)
+		s.unitAddAuraSelf(spell)
+		return nil, nil
+	}
+	// SetAuraStack(spell, target, stack) is Unit::SetAuraStack
+	// (Unit.cpp:12308); the self-target form is wired (a player caster
+	// on another unit has no caster-attributed funnel yet).
+	methods["SetAuraStack"] = func(_ context.Context, args []any) ([]any, error) {
+		spell, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(args) < 3 {
+			return nil, nil
+		}
+		stack, err := luaUint32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		if targetGUID := luaObjectGUID(args[1]); targetGUID == 0 || targetGUID == s.playerGUID {
+			s.unitSetAuraStackSelf(spell, stack)
+		}
 		return nil, nil
 	}
 	// CastSpell(target, spellId[, triggered]) is Unit::CastSpell on the
@@ -8110,6 +8133,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// Eluna WorldObject sound methods (WorldObjectMethods.h:1161-1242) —
 	// replaces the old no-op PlayDirectSound stub.
 	luaWorldObjectSoundMethods(s.server, s, s.playerGUID, methods)
+	luaUnitVisualMethods(s.server, s.playerGUID, methods)
 	// SetVisibleItemEnchantment ports the visual-only enchant write of the
 	// custom weapon-visual scripts
 	// (src/server/scripts/Custom/cs_npc_weapon_visual.cpp,

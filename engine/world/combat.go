@@ -2862,7 +2862,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 			targetControlledByPlayer = creatureIsPlayerControlled(tm)
 		}
 	}
-	outcome, _, _ := rollMeleeOutcome(s.player.Level, target.Level, true, isPlayerVictim, isPetVictim, false, false, victimSitting, false, canBlock, false, canDodge, critReductionBP, hitBonusBP, critBonusBP, expertiseBP, victimDodgeBP, dodgeReductionBP, expertiseBP, 0, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, 0, victimDefenseSkill, victimMissFromDefenseBP, s.weaponSkillValue(ctx, protocol.RangedAttack, targetControlledByPlayer))
+	outcome, _, _ := rollMeleeOutcome(s.player.Level, target.Level, true, isPlayerVictim, isPetVictim, false, false, victimSitting, s.haveOffhandWeapon(), canBlock, false, canDodge, critReductionBP, hitBonusBP, critBonusBP, expertiseBP, victimDodgeBP, dodgeReductionBP, expertiseBP, 0, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, 0, victimDefenseSkill, victimMissFromDefenseBP, s.weaponSkillValue(ctx, protocol.RangedAttack, targetControlledByPlayer))
 	if isPlayerVictim && s.server != nil {
 		if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
 			if vicSess.isImmuneToDamage(1) {
@@ -6660,6 +6660,10 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 		// attackerWeaponSkill; diff>0 adds diff*0.04%, else diff*0.02%
 		// (percent) = 4/2 basis points per skill point.
 		missChance = 500 + victimMissFromDefenseBP
+		// Dual-wield +19% (Unit.cpp:12425-12426); no scaling on this arm.
+		if isDualWielding {
+			missChance += 1900
+		}
 		if skillDiff > 0 {
 			missChance += skillDiff * 4
 		} else {
@@ -6674,15 +6678,15 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 		} else {
 			missChance += skillDiff * 10
 		}
+		// Dual-wield +19% (Unit.cpp:12425-12426) lands BEFORE the
+		// low-level scaling below in C++ order, so it is scaled too.
+		if isDualWielding {
+			missChance += 1900
+		}
 		// Low level mob scaling matching TC: if victimLevel < 10, missChance *= victimLevel / 10
 		if victimLevel < 10 {
 			missChance = int32(float64(missChance) * (float64(victimLevel) / 10.0))
 		}
-	}
-	// Dual-wielding auto-attacks have +19% chance to miss (+1900 / 10000)
-	// Reference: TrinityCore Unit::MeleeSpellMissChance (Unit.cpp:12425).
-	if isDualWielding {
-		missChance += 1900
 	}
 	// Unit::MeleeSpellMissChance (Unit.cpp:12449-12459) subtracts the
 	// m_modMelee/RangedHitChance, aura-54 and victim-184/185 sums

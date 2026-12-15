@@ -11861,7 +11861,18 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// m_ControlledByPlayer with no flag (TempSummon::InitStats,
 	// TemporarySummon.cpp:190-198), so ControlledByPlayer joins the
 	// gate — the flag alone would let it crush.
-	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, false, isPlayerVictim, false, motion.FlagsExtra&0x00000020 != 0, motion.UnitFlags&unitFlagPlayerControlled == 0 && !motion.ControlledByPlayer, victimSitting, false, canBlock, canParry, canDodge, critReductionBP, 0, 0, s.creatureExpertiseReductionBP(attackerKey), victimDodgeBP, s.creatureDodgeReductionBP(attackerKey)+s.creatureEnemyDodgeBP(attackerKey), s.creatureExpertiseReductionBP(attackerKey), victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
+	// Unit::MeleeSpellMissChance (Unit.cpp:12425-12459) creature-attacker
+	// legs: haveOffhandWeapon is CanDualWield for creatures
+	// (Unit.cpp:489-495), and the miss roll subtracts the attacker's
+	// SPELL_AURA_MOD_HIT_CHANCE (54) total plus the victim's
+	// SPELL_AURA_MOD_ATTACKER_MELEE_HIT_CHANCE (184) total.
+	hitBonusBP := s.creatureAuraTypeSum(attackerKey, spellAuraModHitChance) * 100
+	if isPlayerVictim && target.Sess != nil {
+		hitBonusBP += target.Sess.totalAuraModifier(spellAuraModAttackerMeleeHitChance) * 100
+	} else if !isPlayerVictim {
+		hitBonusBP += s.creatureAuraTypeSum(creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, spellAuraModAttackerMeleeHitChance) * 100
+	}
+	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, false, isPlayerVictim, false, motion.FlagsExtra&0x00000020 != 0, motion.UnitFlags&unitFlagPlayerControlled == 0 && !motion.ControlledByPlayer, victimSitting, motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0, canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, s.creatureExpertiseReductionBP(attackerKey), victimDodgeBP, s.creatureDodgeReductionBP(attackerKey)+s.creatureEnemyDodgeBP(attackerKey), s.creatureExpertiseReductionBP(attackerKey), victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
 	if isPlayerVictim && target.Sess != nil {
 		if target.Sess.isImmuneToDamage(swingSchool) {
 			outcome = protocol.MeleeHitImmune

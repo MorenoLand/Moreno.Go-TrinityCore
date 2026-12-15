@@ -2113,6 +2113,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	}
 	// Eluna WorldObject sound methods (WorldObjectMethods.h:1161-1242).
 	luaWorldObjectSoundMethods(s, nil, motion.GUID, methods)
+	luaUnitVisualMethods(s, motion.GUID, methods)
 	// Eluna event handlers call creature/victim methods that the
 	// session-bound luaCreature also exposes; without them every
 	// RegisterCreatureEvent handler calling e.g. creature:IsInEvadeMode()
@@ -4313,27 +4314,39 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// RegisterCreatureEvent handlers, where the session-only registration
 	// nil-called and aborted the arm before its cleanup legs.
 	luaWorldObjectSoundMethods(s, nil, motion.GUID, methods)
+	luaUnitVisualMethods(s, motion.GUID, methods)
 	// GetGUIDLow is ObjectMethods::GetGUIDLow: the counter half of the
 	// packed GUID. Handler-surface twin of the session binding
 	// (lua_objects.go:196): the blackfathom_deeps ports key their timer
 	// tables on it from RegisterCreatureEvent handlers, where the
 	// session-only registration nil-called.
 	methods["GetGUIDLow"] = luaNoArgs(func() any { return uint32(motion.GUID & 0x00FFFFFF) })
-	methods["AddAura"] = func(_ context.Context, args []any) ([]any, error) {
+	// AddAura(spell) is Unit::AddAura(spell, this) (Unit.cpp:12262):
+	// the full apply funnel (dead/immunity gates, DBC duration,
+	// same-caster merge), not a presence-only store.
+	methods["AddAura"] = func(ctx context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		key := auraKey()
-		s.auraMu.Lock()
-		if s.creatureAuras == nil {
-			s.creatureAuras = make(map[creatureAuraKey]map[uint32]struct{})
+		s.unitAddAuraToCreature(ctx, motion, motion.GUID, spell)
+		return nil, nil
+	}
+	// SetAuraStack(spell, target, stack) is Unit::SetAuraStack
+	// (Unit.cpp:12308) on a creature target.
+	methods["SetAuraStack"] = func(ctx context.Context, args []any) ([]any, error) {
+		spell, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
 		}
-		if s.creatureAuras[key] == nil {
-			s.creatureAuras[key] = make(map[uint32]struct{})
+		if len(args) < 3 {
+			return nil, nil
 		}
-		s.creatureAuras[key][spell] = struct{}{}
-		s.auraMu.Unlock()
+		stack, err := luaUint32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		s.unitSetAuraStackCreature(ctx, motion, luaObjectGUID(args[1]), spell, stack)
 		return nil, nil
 	}
 	// SetHealth mirrors the session-bound binding: clamp, write the

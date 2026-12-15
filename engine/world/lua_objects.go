@@ -2546,21 +2546,36 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return nil, nil
 	}
 	methods["IsAlive"] = luaNoArgs(func() any { return state.Health > 0 })
-	methods["AddAura"] = func(_ context.Context, args []any) ([]any, error) {
+	// AddAura(spell) is Unit::AddAura(spell, this) (Unit.cpp:12262):
+	// the full apply funnel (dead/immunity gates, DBC duration,
+	// same-caster merge), not a presence-only store.
+	methods["AddAura"] = func(ctx context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		key := creatureAuraKey{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID}
-		s.server.auraMu.Lock()
-		if s.server.creatureAuras == nil {
-			s.server.creatureAuras = make(map[creatureAuraKey]map[uint32]struct{})
+		if motion := s.server.findCreatureMotion(state.Map, state.InstanceID, state.GUID); motion != nil {
+			s.server.unitAddAuraToCreature(ctx, motion, state.GUID, spell)
 		}
-		if s.server.creatureAuras[key] == nil {
-			s.server.creatureAuras[key] = make(map[uint32]struct{})
+		return nil, nil
+	}
+	// SetAuraStack(spell, target, stack) is Unit::SetAuraStack
+	// (Unit.cpp:12308) on a creature target.
+	methods["SetAuraStack"] = func(ctx context.Context, args []any) ([]any, error) {
+		spell, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
 		}
-		s.server.creatureAuras[key][spell] = struct{}{}
-		s.server.auraMu.Unlock()
+		if len(args) < 3 {
+			return nil, nil
+		}
+		stack, err := luaUint32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		if motion := s.server.findCreatureMotion(state.Map, state.InstanceID, state.GUID); motion != nil {
+			s.server.unitSetAuraStackCreature(ctx, motion, luaObjectGUID(args[1]), spell, stack)
+		}
 		return nil, nil
 	}
 	methods["SetHealth"] = func(_ context.Context, args []any) ([]any, error) {
@@ -4463,6 +4478,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	}
 	// Eluna WorldObject sound methods (WorldObjectMethods.h:1161-1242).
 	luaWorldObjectSoundMethods(s.server, nil, state.GUID, methods)
+	luaUnitVisualMethods(s.server, state.GUID, methods)
 	// Indexed values (ObjectMethods.h) delegate to the motion backend
 	// when the motion resolves, else read the snapshot; see
 	// sessionCreatureIndexedValueBackend in lua_values.go.

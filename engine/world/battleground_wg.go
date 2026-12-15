@@ -819,22 +819,9 @@ func (s *Server) setWGPlayerAuraStacks(sess *session, spellID uint32, stacks int
 		sess.removeAura(spellID)
 		return
 	}
-	sess.applyAura(spellID)
-	sess.castMu.Lock()
-	aura := sess.activeAuras[spellID]
-	if aura == nil || aura.Stopped {
-		sess.castMu.Unlock()
-		return
-	}
-	oldCount := int(aura.StackCount)
-	if oldCount == 0 {
-		oldCount = 1
-	}
-	aura.StackCount = uint8(stacks)
-	rescaleAuraAmountsByStack(aura, uint32(oldCount), uint32(stacks))
-	slot, positive, maxDur, dur := aura.Slot, aura.Positive, aura.DurationMs, aura.RemainingMs
-	sess.castMu.Unlock()
-	sess.sendAuraUpdateWithStack(slot, spellID, false, positive, maxDur, dur, uint8(stacks))
+	// Unit::SetAuraStack (Unit.cpp:12308): GetAura-first, so a present
+	// aura keeps its duration and only rescales; absent applies first.
+	sess.unitSetAuraStackSelf(spellID, uint32(stacks))
 }
 
 // setWGTowerControlStacks mirrors Aura::SetStackAmount for Tower Control
@@ -1656,7 +1643,10 @@ func (s *Server) UpdateWGTenacity() {
 	for guid, pTeam := range wg.PlayersInWar {
 		if sess := s.findSessionByGUID(guid); sess != nil {
 			if teamToBuff >= 0 && uint32(teamToBuff) == pTeam {
-				sess.applyAura(WGSpellTenacity)
+				// BattlefieldWG.cpp:1352 player->SetAuraStack(
+				// SPELL_TENACITY, player, newStack): the stack count
+				// is the tenacity magnitude, not a bare 1-stack apply.
+				sess.unitSetAuraStackSelf(WGSpellTenacity, uint32(absStack))
 				if absStack >= 15 {
 					sess.applyAura(WGSpellGreatestHonor)
 				} else if absStack >= 10 {

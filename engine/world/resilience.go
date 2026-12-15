@@ -292,7 +292,10 @@ func (s *session) casterCanApplyResilience(casterGUID uint64) bool {
 	if s == nil || s.server == nil || casterGUID == 0 {
 		return false
 	}
-	if caster := s.server.findSessionByGUID(casterGUID); caster != nil {
+	// C++ GetOwnerGUID().IsPlayer() / the Player override are GUID-type
+	// tests, not session-resolvability tests: an offline player caster
+	// still applies resilience (rating reads resolve the session later).
+	if procActorIsPlayerGUID(casterGUID) {
 		return true
 	}
 	return s.server.creatureCasterCanApplyResilience(s.findCreatureMotion(casterGUID))
@@ -307,11 +310,18 @@ func (s *session) casterCanApplyResilience(casterGUID uint64) bool {
 // does not change the C++ owner field (UNIT_FIELD_SUMMONEDBY), so a charmed
 // unit resolves to its pre-charm owner via ownerPlayerSessionOfMotion.
 func (srv *Server) creatureCasterCanApplyResilience(motion *creatureMotion) bool {
-	if srv == nil || srv.ownerPlayerSessionOfMotion(motion) == nil {
+	if srv == nil || motion == nil {
 		return false
 	}
-	if motion == nil {
-		return true
+	// IsPlayer() on the owner GUID is a type test (ObjectGuid::IsPlayer):
+	// a pet whose owner is offline or not yet world-ready still applies
+	// resilience in C++; only the rating application needs the session.
+	ownerGUID := motion.OwnerGUID
+	if motion.Charmed {
+		ownerGUID = motion.CharmOwnerGUID
+	}
+	if !procActorIsPlayerGUID(ownerGUID) {
+		return false
 	}
 	return srv.getVehicleKit(motion.Map, motion.InstanceID, motion.GUID) == nil
 }

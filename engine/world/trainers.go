@@ -342,18 +342,14 @@ func (s *session) handleTrainerBuySpell(ctx context.Context, payload []byte) boo
 	s.questMoneyChanged(ctx)
 	_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
 
-	// 7. Play visual on trainer NPC (TC: npc->SendPlaySpellVisual(179))
-	visualBuf := buildPlaySpellVisualPacket(trainerGUID, 179) // SpellVisualKit 179: Trainer Teach
-	_ = s.write(uint16(protocol.OpcodeSMSG_PLAY_SPELL_VISUAL), visualBuf, true)
+	// 7. Play visual on trainer NPC (TC: npc->SendPlaySpellVisual(179),
+	// SpellVisualKit 179: Trainer Teach) and 8. impact on the player
+	// (npc->SendPlaySpellImpact(player->GetGUID(), 362), kit 362: Spell
+	// Learn Chime & Impact) through the generic Unit senders: the
+	// creature source's visibility set, keyed on the trainer's phase.
 	if s.server != nil {
-		s.server.broadcastToVisibleSetForCreatureSession(s, uint16(protocol.OpcodeSMSG_PLAY_SPELL_VISUAL), visualBuf, trainerGUID)
-	}
-
-	// 8. Play impact on player with sound chime (TC: npc->SendPlaySpellImpact(player->GetGUID(), 362))
-	impactBuf := buildPlaySpellImpactPacket(s.playerGUID, 362) // SpellVisualKit 362: Spell Learn Chime & Impact
-	_ = s.write(uint16(protocol.OpcodeSMSG_PLAY_SPELL_IMPACT), impactBuf, true)
-	if s.server != nil {
-		s.server.broadcastToVisibleSetForCreatureSession(s, uint16(protocol.OpcodeSMSG_PLAY_SPELL_IMPACT), impactBuf, trainerGUID)
+		s.server.sendPlaySpellVisual(trainerGUID, 179)
+		s.server.sendPlaySpellImpact(trainerGUID, s.playerGUID, 362)
 	}
 
 	// 9. Check if trainerSpell is castable (C++ Trainer::Spell::IsCastable =

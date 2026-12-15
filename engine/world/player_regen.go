@@ -1,10 +1,6 @@
 package world
 
-import (
-	"math"
-
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
-)
+import "math"
 
 // octRegenHPPerSpiritFormula mirrors the formula of Player::OCTRegenHPPerSpirit
 // (Player.cpp:5562-5574): baseSpirit = min(spirit, 50), moreSpirit = spirit -
@@ -100,7 +96,5 @@ func (s *session) sendFoodEmoteVisual() {
 	if food {
 		kit = spellVisualKitFood
 	}
-	buf := buildPlaySpellVisualPacket(s.playerGUID, kit)
-	_ = s.write(uint16(protocol.OpcodeSMSG_PLAY_SPELL_VISUAL), buf, true)
-	s.server.broadcastToVisibleSetForCreatureSession(s, uint16(protocol.OpcodeSMSG_PLAY_SPELL_VISUAL), buf, s.playerGUID)
+	s.server.sendPlaySpellVisual(s.playerGUID, kit)
 }
