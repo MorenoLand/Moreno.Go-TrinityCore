@@ -2426,6 +2426,25 @@ func (s *Server) creatureDynamicFlagsTrackForViewer(mapID, instanceID uint32, gu
 	return flags
 }
 
+// creatureModelInfoTrigger resolves one CreatureModelInfo row
+// (ObjectMgr::LoadCreatureModelInfo, ObjectMgr.cpp:1653-1690): the row
+// exists only when creature_model_info carries the display AND
+// CreatureDisplayInfo does; is_trigger is the DBC InvisibleStalker
+// derivation, not a DB column.
+func (s *Server) creatureModelInfoTrigger(ctx context.Context, model uint32) (exists, trigger bool) {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || model == 0 {
+		return false, false
+	}
+	var count int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM creature_model_info WHERE DisplayID = ?", model).Scan(&count); err != nil || count == 0 {
+		return false, false
+	}
+	if s.Data == nil {
+		return true, false
+	}
+	return s.Data.DisplayIsInvisibleStalker(model)
+}
+
 // creatureFirstVisibleModel is CreatureTemplate::GetFirstVisibleModel
 // (Creature.cpp:155-176): the first template model whose
 // creature_model_info row exists and is not a trigger model; 17519
@@ -2439,11 +2458,7 @@ func (s *Server) creatureFirstVisibleModel(entry uint32) uint32 {
 		return 17519
 	}
 	for _, model := range models {
-		if model == 0 {
-			continue
-		}
-		var trigger int64
-		if err := s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT COALESCE(is_trigger, 0) FROM creature_model_info WHERE DisplayID = ?", model).Scan(&trigger); err == nil && trigger == 0 {
+		if exists, trigger := s.creatureModelInfoTrigger(context.Background(), uint32(model)); exists && !trigger {
 			return uint32(model)
 		}
 	}

@@ -190,7 +190,14 @@ type expandedVendorRow struct {
 }
 
 func (s *session) expandedVendorRows(ctx context.Context, vendorEntry uint32) []expandedVendorRow {
-	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+	if s.server == nil {
+		return nil
+	}
+	return s.server.expandedVendorRows(ctx, vendorEntry)
+}
+
+func (s *Server) expandedVendorRows(ctx context.Context, vendorEntry uint32) []expandedVendorRow {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return nil
 	}
 	// ObjectMgr::IsVendorItemValid (ObjectMgr.cpp:9617) drops rows at load
@@ -205,8 +212,8 @@ func (s *session) expandedVendorRows(ctx context.Context, vendorEntry uint32) []
 			return ok
 		}
 		ok := false
-		if s.server.Data != nil {
-			_, found, err := s.server.Data.ItemExtendedCost(uint32(ec))
+		if s.Data != nil {
+			_, found, err := s.Data.ItemExtendedCost(uint32(ec))
 			ok = err == nil && found
 		}
 		extCostOK[ec] = ok
@@ -234,7 +241,7 @@ func (s *session) expandedVendorRows(ctx context.Context, vendorEntry uint32) []
 			return nil
 		}
 		visited[entry] = true
-		rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT item, maxcount, incrtime, ExtendedCost FROM npc_vendor WHERE entry = ? ORDER BY slot`, entry)
+		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT item, maxcount, incrtime, ExtendedCost FROM npc_vendor WHERE entry = ? ORDER BY slot`, entry)
 		if err != nil {
 			return nil
 		}
@@ -262,7 +269,75 @@ func (s *session) expandedVendorRows(ctx context.Context, vendorEntry uint32) []
 			rows = append(rows, r)
 		}
 	}
-	return rows
+	// VendorItemData::RemoveItem (Creature.cpp:92-102) removes rows from
+	// the in-memory vector only; reference/event copies return on reload.
+	// Go re-expands from DB per call, so removed pairs are suppressed here.
+	s.vendorMu.Lock()
+	defer s.vendorMu.Unlock()
+	if len(s.vendorRemoved) == 0 {
+		return rows
+	}
+	kept := rows[:0]
+	for _, r := range rows {
+		if !s.vendorRemoved[vendorRemovedKey{entry: vendorEntry, item: uint32(r.item), extCost: uint32(r.extCost)}] {
+			kept = append(kept, r)
+		}
+	}
+	return kept
+}
+
+type vendorRemovedKey struct {
+	entry, item, extCost uint32
+}
+
+// removeVendorItemLive is ObjectMgr::RemoveVendorItem
+// (ObjectMgr.cpp:9595-9615) over VendorItemData::RemoveItem
+// (Creature.cpp:92-102): every expanded row for the item (any
+// ExtendedCost, reference/event copies included) leaves the live list;
+// the DB delete runs only when a live row was found, so an invalid
+// base row C++ dropped at load persists. False when not in the list.
+func (s *Server) removeVendorItemLive(ctx context.Context, entry, item uint32) bool {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return false
+	}
+	found := false
+	rows := s.expandedVendorRows(ctx, entry)
+	s.vendorMu.Lock()
+	for _, r := range rows {
+		if uint32(r.item) == item {
+			found = true
+			if s.vendorRemoved == nil {
+				s.vendorRemoved = make(map[vendorRemovedKey]bool)
+			}
+			s.vendorRemoved[vendorRemovedKey{entry: entry, item: item, extCost: uint32(r.extCost)}] = true
+		}
+	}
+	s.vendorMu.Unlock()
+	if !found {
+		return false
+	}
+	_, _ = s.WorldStore.DB.ExecContext(ctx, "DELETE FROM npc_vendor WHERE entry = ? AND item = ?", entry, item)
+	return true
+}
+
+// vendorItemCostPairPresent is VendorItemData::FindItemCostPair
+// (Creature.cpp:104-110) over the live expanded list, the
+// IsVendorItemValid duplicate gate (ObjectMgr.cpp:9680-9692).
+func (s *Server) vendorItemCostPairPresent(ctx context.Context, entry, item, extCost uint32) bool {
+	for _, r := range s.expandedVendorRows(ctx, entry) {
+		if uint32(r.item) == item && uint32(r.extCost) == extCost {
+			return true
+		}
+	}
+	return false
+}
+
+// clearVendorItemRemoved un-suppresses one pair after a successful add:
+// C++ appends the new row to the vector the removal shrank.
+func (s *Server) clearVendorItemRemoved(entry, item, extCost uint32) {
+	s.vendorMu.Lock()
+	defer s.vendorMu.Unlock()
+	delete(s.vendorRemoved, vendorRemovedKey{entry: entry, item: item, extCost: extCost})
 }
 
 // gameEventVendorRows loads the active events' vendor additions for one
@@ -273,11 +348,11 @@ func (s *session) expandedVendorRows(ctx context.Context, vendorEntry uint32) []
 // order. The (template | event) vendor-flag validity leg
 // (ObjectMgr::IsVendorItemValid, ObjectMgr.cpp:9629) rides the gossip
 // option gate, which already ORs the event npcflag into the live flags.
-func (s *session) gameEventVendorRows(ctx context.Context, vendorEntry uint32) []expandedVendorRow {
-	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+func (s *Server) gameEventVendorRows(ctx context.Context, vendorEntry uint32) []expandedVendorRow {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return nil
 	}
-	active := s.server.activeEventList(ctx)
+	active := s.activeEventList(ctx)
 	if len(active) == 0 {
 		return nil
 	}
@@ -290,7 +365,7 @@ func (s *session) gameEventVendorRows(ctx context.Context, vendorEntry uint32) [
 		placeholders += "?"
 		args = append(args, entry)
 	}
-	rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT gev.item, gev.maxcount, gev.incrtime, gev.ExtendedCost FROM game_event_npc_vendor gev JOIN creature c ON c.guid = gev.guid WHERE c.id = ? AND gev.eventEntry IN (`+placeholders+`) ORDER BY gev.eventEntry, gev.guid, gev.slot`, args...)
+	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT gev.item, gev.maxcount, gev.incrtime, gev.ExtendedCost FROM game_event_npc_vendor gev JOIN creature c ON c.guid = gev.guid WHERE c.id = ? AND gev.eventEntry IN (`+placeholders+`) ORDER BY gev.eventEntry, gev.guid, gev.slot`, args...)
 	if err != nil {
 		return nil
 	}

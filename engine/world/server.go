@@ -385,6 +385,7 @@ type Server struct {
 	pickpocketLootRestore  map[lootObjectKey]int64
 	vendorMu               sync.Mutex
 	vendorStock            map[vendorStockKey]*vendorStockState
+	vendorRemoved          map[vendorRemovedKey]bool
 	statsMu                sync.RWMutex
 	creatureStatsCache     map[uint32]creatureStats
 	groupRolls             map[lootRollKey]*activeGroupRoll

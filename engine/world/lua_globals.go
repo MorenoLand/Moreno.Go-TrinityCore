@@ -483,13 +483,14 @@ func (s *Server) luaAddVendorItem(entry, item uint32, maxCount int32, incrTime, 
 	if (maxCount > 0 && incrTime == 0) || (maxCount == 0 && incrTime > 0) {
 		return
 	}
-	if err := s.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM npc_vendor WHERE entry = ? AND item = ? AND ExtendedCost = ?", entry, item, extCost).Scan(&exists); err != nil || exists != 0 {
+	if s.vendorItemCostPairPresent(ctx, entry, item, extCost) {
 		return
 	}
-	_, _ = s.WorldStore.DB.ExecContext(ctx,
+	if _, err := s.WorldStore.DB.ExecContext(ctx,
 		"INSERT INTO npc_vendor (entry, item, maxcount, incrtime, extendedcost) VALUES (?, ?, ?, ?, ?)",
-		entry, item, maxCount, incrTime, extCost)
+		entry, item, maxCount, incrTime, extCost); err == nil {
+		s.clearVendorItemRemoved(entry, item, extCost)
+	}
 }
 
 // luaVendorRemoveItem is the VendorRemoveProvider behind the Eluna
@@ -507,21 +508,27 @@ func (s *Server) luaVendorRemoveItem(entry, item uint32) error {
 		"SELECT COUNT(*) FROM creature_template WHERE entry = ?", entry).Scan(&exists); err != nil || exists == 0 {
 		return fmt.Errorf("valid CreatureEntry expected")
 	}
-	_, _ = s.WorldStore.DB.ExecContext(ctx,
-		"DELETE FROM npc_vendor WHERE entry = ? AND item = ?", entry, item)
+	s.removeVendorItemLive(ctx, entry, item)
 	return nil
 }
 
 // luaVendorRemoveAllItems is the VendorRemoveAllProvider behind the Eluna
-// VendorRemoveAllItems global: the C++ loop removes each listed item by
-// (entry, item), which is exactly one delete of every row for the entry.
-// No template check exists on this arm in C++.
+// VendorRemoveAllItems global (GlobalMethods.h:1923-1941): the C++ loop
+// copies the vendor list and RemoveVendorItem's each listed item by
+// (entry, item) — an empty list returns before any DB delete, so rows
+// C++ dropped at load persist. No template check exists on this arm.
 func (s *Server) luaVendorRemoveAllItems(entry uint32) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
 	}
-	_, _ = s.WorldStore.DB.ExecContext(context.Background(),
-		"DELETE FROM npc_vendor WHERE entry = ?", entry)
+	ctx := context.Background()
+	seen := make(map[uint32]bool)
+	for _, r := range s.expandedVendorRows(ctx, entry) {
+		if !seen[uint32(r.item)] {
+			seen[uint32(r.item)] = true
+			s.removeVendorItemLive(ctx, entry, uint32(r.item))
+		}
+	}
 }
 
 // luaKickPlayer is the KickProvider behind the Eluna Kick global:

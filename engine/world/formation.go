@@ -372,6 +372,10 @@ func (s *Server) removeFormationMember(ctx context.Context, motion *creatureMoti
 	}
 	if len(members) == 0 {
 		delete(s.formationLeaders, row.leaderGUID)
+		// The group object dies with its last member
+		// (FormationMgr::RemoveCreatureFromGroup, CreatureGroups.cpp:
+		// 79-94): a later respawn forms a fresh unformed group.
+		delete(s.formationFormed, row.leaderGUID)
 	} else {
 		s.formationLeaders[row.leaderGUID] = members
 	}
@@ -506,8 +510,10 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 // (CreatureGroups.cpp:298-308) via Creature::IsFormationLeaderMoveAllowed
 // (Creature.cpp:372-378): a formation leader may start its waypoint leg only
 // when no other alive group member is engaged (CreatureAI::IsEngaged —
-// Go's InCombat) or returning home (Creature::IsReturningHome — the
-// HOME_MOTION_TYPE leg; Go's Evading home-return move is the twin). The C++
+// Go's InCombat) or returning home (Creature::IsReturningHome,
+// Creature.cpp:332-338: current generator is HOME_MOTION_TYPE — a script
+// spline in flight stamps its type, so script MoveHome counts and an
+// evading creature under a script point spline does not). The C++
 // gate sits in WaypointMovementGenerator::DoUpdate
 // (WaypointMovementGenerator.cpp:273), before the waypoint index advances,
 // so a blocked leader retries the same node on the next tick.
@@ -538,7 +544,11 @@ func (s *Server) canFormationLeaderStartMoving(ctx context.Context, motion *crea
 			if m == motion || uint32(guid&0x00FFFFFF) != memberLow {
 				continue
 			}
-			if m.Health > 0 && (m.InCombat || m.Evading) {
+			returningHome := m.Evading
+			if m.Moving && time.Now().Before(m.MoveEnds) && m.ScriptMoveType != 0 {
+				returningHome = m.ScriptMoveType == movementGeneratorHome
+			}
+			if m.Health > 0 && (m.InCombat || returningHome) {
 				return false
 			}
 			break

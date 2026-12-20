@@ -3367,15 +3367,21 @@ func (s *session) createTamedPetFromEntry(ctx context.Context, cdb *sql.DB, spel
 	// and no valid model fails CreateFromProto.
 	modelID := displayID
 	if modelID == 0 {
+		// InitEntry gate (Creature.cpp:497-501): no valid model at all
+		// fails creation before ChooseDisplayId, trigger arm included.
+		hasValidModel := false
+		for _, m := range models {
+			if m > 0 {
+				hasValidModel = true
+			}
+		}
+		if !hasValidModel {
+			return false
+		}
 		if flagsExtra&0x80 != 0 { // CREATURE_FLAG_EXTRA_TRIGGER
 			modelID = 11686
 			for _, m := range models {
-				if m <= 0 {
-					continue
-				}
-				var isTrigger int64
-				if err := s.server.WorldStore.DB.QueryRowContext(ctx,
-					"SELECT COALESCE(is_trigger, 0) FROM creature_model_info WHERE DisplayID = ?", m).Scan(&isTrigger); err == nil && isTrigger != 0 {
+				if exists, trigger := s.server.creatureModelInfoTrigger(ctx, uint32(m)); exists && trigger {
 					modelID = uint32(m)
 					break
 				}

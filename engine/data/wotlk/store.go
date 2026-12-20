@@ -6,6 +6,7 @@ import (
 	"math/rand/v2"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/dbc"
@@ -698,6 +699,39 @@ func (s *Store) CollisionHeight(mountDisplayID, nativeDisplayID uint32, mounted 
 		}
 	}
 	return height, true, nil
+}
+
+// DisplayIsInvisibleStalker mirrors the is_trigger derivation in
+// ObjectMgr::LoadCreatureModelInfo (ObjectMgr.cpp:1653-1690):
+// CreatureDisplayInfo.ModelID (field 1) -> CreatureModelData.ModelName
+// (field 2, DBCStructure.h:514-518) contains "InvisibleStalker". A
+// missing display or model row reads false, as C++ leaves is_trigger
+// false then; there is no is_trigger DB column. found reports the
+// CreatureDisplayInfo row itself: LoadCreatureModelInfo skips (no
+// CreatureModelInfo at all) a DB row whose display id has none.
+func (s *Store) DisplayIsInvisibleStalker(displayID uint32) (found, trigger bool) {
+	displays, err := s.File("CreatureDisplayInfo")
+	if err != nil {
+		return false, false
+	}
+	display, found := displays.Find(displayID)
+	if !found {
+		return false, false
+	}
+	modelID, err := display.Uint32(1)
+	if err != nil {
+		return true, false
+	}
+	models, err := s.File("CreatureModelData")
+	if err != nil {
+		return true, false
+	}
+	model, found := models.Find(modelID)
+	if !found {
+		return true, false
+	}
+	name, err := model.String(2)
+	return true, err == nil && strings.Contains(name, "InvisibleStalker")
 }
 
 // IsDisplayMountDisallowed mirrors the display-id arms of

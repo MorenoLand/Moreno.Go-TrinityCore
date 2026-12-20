@@ -6750,10 +6750,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// (kelthuzad minion JustEngagedWith). DB-spawned motions carry the
 	// template reaction (loadCreatureReaction, combat.go) and scripted
 	// SetReactState stamps ReactStateKnown, so the read is reliable for
-	// registered handlers; an unset motion reads 0 (Go zero value).
+	// registered handlers; an unset motion reads the ctor default
+	// REACT_AGGRESSIVE (Creature.cpp:256-281 m_reactState).
 	methods["GetReactState"] = luaNoArgs(func() any {
 		s.motionMu.Lock()
 		st := motion.ReactState
+		if !motion.ReactStateKnown {
+			st = creatureReactAggressive
+		}
 		s.motionMu.Unlock()
 		return st
 	})
@@ -10114,6 +10118,12 @@ func (s *Server) fireCreatureLuaEvent(ctx context.Context, motion *creatureMotio
 	args = append(args, event, creature)
 	args = append(args, extra...)
 	results, _ := s.Features.Scripts.TriggerCreatureEvent(ctx, motion.Entry, event, args...)
+	if event == scripting.CreatureEventOnAdd || event == scripting.CreatureEventOnRemove {
+		// Eluna::OnAddToWorld/OnRemoveFromWorld CallAllFunctions over both
+		// binding families (CreatureHooks.cpp:73-78): unique handlers too.
+		uniqueResults, _ := s.Features.Scripts.TriggerUniqueCreatureEvent(ctx, motion.GUID, motion.InstanceID, event, args...)
+		results = append(results, uniqueResults...)
+	}
 	return luaHookVeto(results)
 }
 

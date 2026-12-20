@@ -329,8 +329,7 @@ func (s *session) handleNPCAddItem(ctx context.Context, args []string) bool {
 		s.sendSysMessage("MaxCount == 0 but IncrTime<>= 0")
 		return true
 	}
-	var exists int64
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM npc_vendor WHERE entry = ? AND item = ? AND ExtendedCost = ?", vendorEntry, itemID, extendedcost).Scan(&exists); err != nil || exists != 0 {
+	if s.server.vendorItemCostPairPresent(ctx, vendorEntry, itemID, extendedcost) {
 		s.sendSysMessage(fmt.Sprintf("Item %d is already in the list (extended cost %d).", itemID, extendedcost))
 		return true
 	}
@@ -338,6 +337,7 @@ func (s *session) handleNPCAddItem(ctx context.Context, args []string) bool {
 		s.sendSysMessage("Failed to store the vendor row.")
 		return true
 	}
+	s.server.clearVendorItemRemoved(vendorEntry, itemID, extendedcost)
 	s.sendSysMessage(fmt.Sprintf("Item %d (%s) added to vendor list (maxcount %d, incrtime %d, extendedcost %d).", itemID, itemName, maxcount, incrtime, extendedcost))
 	return true
 }

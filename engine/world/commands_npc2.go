@@ -469,12 +469,7 @@ func (s *session) handleNPCDeleteItem(ctx context.Context, args []string) bool {
 		s.sendSysMessage("You need to send an item.")
 		return true
 	}
-	res, err := db.ExecContext(ctx, "DELETE FROM npc_vendor WHERE entry = ? AND item = ?", entry, itemID)
-	if err != nil {
-		return true
-	}
-	removed, _ := res.RowsAffected()
-	if removed == 0 {
+	if !s.server.removeVendorItemLive(ctx, entry, itemID) {
 		s.sendSysMessage(fmt.Sprintf("Item %d is not in the list.", itemID))
 		return true
 	}
@@ -1598,9 +1593,9 @@ func (s *session) npcInfoFlagLines(mask uint32, table []npcInfoFlagBit) {
 // LANG wordings are plain-English recalls (no in-tree seed). DELTAS: the
 // AI-type line has none either (no C++ AI class model — ScriptName is the Go AI
 // identity); equipment ids have no Go slot and read 0; the movement
-// Chase/Random legs read the C++ default-ctor values (Run/Walk — Go loads
-// only Ground/Swim/Flight); the template Rooted bit has no Go slot, so
-// only the script-rooted latch appends ", Rooted"; compatibility mode
+// line is CreatureMovementData::ToString (Creature.cpp:64-82) over the
+// template movement fields (creature_movement_override has no Go load,
+// so override creatures print template values); compatibility mode
 // reads the spawn group flag (spawnGroupCompatModeFor); the current
 // respawn delay reads 0, exact for a live selection (C++ clamps a live
 // creature's zero m_respawnTime up to now in both branches, cs_npc.cpp:502);
@@ -1640,25 +1635,35 @@ func (s *session) handleNPCInfo(ctx context.Context) bool {
 	if phaseMask == 0 {
 		phaseMask = 1
 	}
-	ground := "Run"
-	swim := true
-	flight := "None"
+	// CreatureMovementData::ToString (Creature.cpp:64-82): template enum
+	// names, not live CanFly/GravityDisabled/ScriptRooted state. Out-of-range
+	// DB values clamp to the CheckCreatureMovement defaults
+	// (ObjectMgr.cpp:1208-1245); an unknown motion reads the default ctor
+	// (Ground Run, Flight None, Swim true, Chase Run, Random Walk).
+	groundNames := [3]string{"None", "Run", "Hover"}
+	flightNames := [3]string{"None", "DisableGravity", "CanFly"}
+	chaseNames := [3]string{"Run", "CanWalk", "AlwaysWalk"}
+	randomNames := [3]string{"Walk", "CanRun", "AlwaysRun"}
+	ground, flight, chase, random := uint32(1), uint32(0), uint32(0), uint32(0)
+	swim, rooted := true, false
 	if snap.MoveKnown {
-		switch snap.MoveGround {
-		case 0:
-			ground = "None"
-		case 2:
-			ground = "Hover"
+		ground, flight, chase, random = snap.MoveGround, snap.MoveFlight, snap.MoveChase, snap.MoveRandom
+		swim, rooted = snap.MoveSwim, snap.MoveRooted
+		if ground >= 3 {
+			ground = 1
 		}
-		swim = snap.MoveSwim
-		if snap.CanFly {
-			flight = "CanFly"
-		} else if snap.GravityDisabled {
-			flight = "DisableGravity"
+		if flight >= 3 {
+			flight = 0
+		}
+		if chase >= 3 {
+			chase = 0
+		}
+		if random >= 3 {
+			random = 0
 		}
 	}
-	movement := fmt.Sprintf("Ground: %s, Swim: %t, Flight: %s, Chase: Run, Random: Walk", ground, swim, flight)
-	if snap.ScriptRooted {
+	movement := fmt.Sprintf("Ground: %s, Swim: %t, Flight: %s, Chase: %s, Random: %s", groundNames[ground], swim, flightNames[flight], chaseNames[chase], randomNames[random])
+	if rooted {
 		movement += ", Rooted"
 	}
 	reactState := snap.ReactState

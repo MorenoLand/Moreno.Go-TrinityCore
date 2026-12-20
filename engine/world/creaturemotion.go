@@ -4339,10 +4339,9 @@ func (s *Server) callCreatureAssistance(ctx context.Context, caller *creatureMot
 		return
 	}
 	radius := s.Config.CreatureFamilyAssistanceRadius
+	// Explicit config 0 fires next update (Creature.cpp:2426
+	// CalculateTime(0)); the 1500 default lives in config.go.
 	delayMs := s.Config.CreatureFamilyAssistanceDelay
-	if delayMs == 0 {
-		delayMs = 1500
-	}
 	// Resolve the victim's session before taking motionMu: findSessionByGUID
 	// takes sessionsMu, and sessionsMu is never taken under motionMu.
 	mapID, instanceID, callerGUID, targetGUID := caller.Map, caller.InstanceID, caller.GUID, caller.TargetGUID
@@ -4464,8 +4463,9 @@ func canCreatureAssistTo(s *Server, assistant, caller *creatureMotion, enemy pla
 		return false
 	}
 	// skip fighting creature (Creature.cpp:2480); only free creatures
-	// (Creature.cpp:2483) — pets/charmed carry OwnerGUID.
-	if assistant.InCombat || assistant.OwnerGUID != 0 {
+	// (Creature.cpp:2483: GetCharmerOrOwnerGUID) — a charmed assistant
+	// with no owner refuses too, as in creatureCanAssistTo.
+	if assistant.InCombat || assistant.OwnerGUID != 0 || assistant.CharmerGUID != 0 {
 		return false
 	}
 	// only from same creature faction (Creature.cpp:2486-2490).
@@ -9748,9 +9748,6 @@ func (s *Server) finishCreatureSeekAssistance(ctx context.Context, motion *creat
 	motion.NoCallAssistance = false
 	alive := motion.Health > 0
 	delayMs := s.Config.CreatureFamilyAssistanceDelay
-	if delayMs == 0 {
-		delayMs = 1500
-	}
 	if alive {
 		motion.DistractedUntil = at.Add(time.Duration(delayMs) * time.Millisecond)
 		motion.DistractedFromAssist = true
@@ -17987,6 +17984,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// (WaypointMovementGenerator.cpp:289,327) for the node it starts,
 			// even when the launch itself validates out.
 			s.smartWaypointStarted(ctx, motion, point.Point, motion.PathID)
+			// StartMove signals unconditionally after Launch
+			// (WaypointMovementGenerator.cpp:372), failed validation included.
+			s.formationLeaderStartedMoving(ctx, motion, now)
 			return
 		}
 		// WaypointMovementGenerator::DoUpdate (WaypointMovementGenerator.cpp:169-175):
@@ -18045,6 +18045,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// fires WaypointStarted ahead of the immediate arrival),
 			// so the start event precedes the arrival here as in C++.
 			s.smartWaypointStarted(ctx, motion, waypointNodeID, waypointPathID)
+			s.formationLeaderStartedMoving(ctx, motion, now)
 			s.waypointNodeArrival(ctx, motion, now)
 		}
 		return

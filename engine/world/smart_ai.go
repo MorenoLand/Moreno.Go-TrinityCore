@@ -6693,10 +6693,11 @@ func (s *Server) smartActionMountToEntryOrModel(ctx context.Context, motion *cre
 // (CREATURE_FLAG_EXTRA_TRIGGER, 0x80) takes its first is_trigger model,
 // any other template takes a uniform random valid model
 // (CreatureTemplate::GetRandomValidModelId, Creature.cpp:112-125;
-// GetFirstInvisibleModel, Creature.cpp:134-145). False when the template
-// is missing — C++ skips the mount then — and a 0 display with true means
-// the template has no valid model, which still mounts the flag
-// (Unit::Mount(0), Unit.cpp:8310-8315).
+// GetFirstInvisibleModel, Creature.cpp:136-151, 11686 fallthrough
+// included). False when the template is missing — C++ skips the mount
+// then — and a 0 display with true means a non-trigger template has no
+// valid model, which still mounts the flag (Unit::Mount(0),
+// Unit.cpp:8310-8315).
 func (s *Server) smartChooseDisplayID(ctx context.Context, entry uint32) (uint32, bool) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return 0, false
@@ -6708,15 +6709,12 @@ func (s *Server) smartChooseDisplayID(ctx context.Context, entry uint32) (uint32
 	models := []int64{model1, model2, model3, model4}
 	if flagsExtra&0x80 != 0 {
 		for _, m := range models {
-			if m == 0 {
-				continue
-			}
-			var trigger int64
-			if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(is_trigger, 0) FROM creature_model_info WHERE DisplayID = ?", m).Scan(&trigger); err == nil && trigger != 0 {
+			if exists, trigger := s.creatureModelInfoTrigger(ctx, uint32(m)); exists && trigger {
 				return uint32(m), true
 			}
 		}
-		return 0, true
+		// GetFirstInvisibleModel fallthrough (Creature.cpp:134-153).
+		return 11686, true
 	}
 	var valid []uint32
 	for _, m := range models {
