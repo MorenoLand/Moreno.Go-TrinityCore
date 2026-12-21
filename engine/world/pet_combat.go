@@ -6534,7 +6534,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 	// CastingUntil stamp — the UNIT_STATE_CASTING window CheckPetCast
 	// reads.
 	if !triggered && !deferredFire {
-		if castMs := s.server.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(motion), spell); castMs > 0 {
+		if castMs := s.server.creatureAISpellCastTimeMs(motion, spell); castMs > 0 {
 			startTarget := finalizeSessionSrcTarget(spell, spellGoPacketTarget(spell, target), target.Flags&protocol.SpellTargetFlagSourceLocation != 0, motion.X, motion.Y, motion.Z)
 			schoolMask, mechanicMask := s.server.creatureSpellImmunityMasks(creatureAuraKeyForMotion(motion))
 			s.server.sendCreatureSpellStart(motion, targetGUID, protocol.BuildSpellStartWithPower(motion.GUID, motion.GUID, castCount, spell.ID, creatureStartCastFlags(spell, schoolMask, mechanicMask), castMs, startTarget, nil, s.server.creatureSpellAmmoData(ctx, motion), spellStartImmunities(schoolMask, mechanicMask)))

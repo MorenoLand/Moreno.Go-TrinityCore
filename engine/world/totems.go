@@ -2528,6 +2528,66 @@ func (srv *Server) unregisterCreatureTotemGUID(guid uint64) {
 	srv.totemMu.Lock()
 	defer srv.totemMu.Unlock()
 	delete(srv.creatureTotemGUIDs, guid)
+	if info, ok := srv.botTotems[guid]; ok {
+		delete(srv.botTotems, guid)
+		if info.slot >= 0 && info.slot < 4 {
+			if slots, ok := srv.botTotemSlots[info.botGUID]; ok && slots[info.slot] == guid {
+				slots[info.slot] = 0
+				srv.botTotemSlots[info.botGUID] = slots
+			}
+		}
+	}
+}
+
+// botTotemInfo records one NPCBot-summoned totem: the master player
+// who owns it in C++ (Object.cpp:1965-1967, Totem owner =
+// GetBotOwner), the bot that created it (creator GUID, Object.cpp
+// :1985-1987), and the shaman slot it occupies in the bot's own
+// totem tracking (bot_shaman_ai.cpp OnBotSummon), -1 when untracked
+// (non-shaman bot or no totem slot). The master's own summon slots
+// are never touched: TempSummon::InitStats skips the slot
+// replacement for bot totems (TemporarySummon.cpp:205-211), so bot
+// totems must not enter activeTotems/TotemSlots either.
+type botTotemInfo struct {
+	ownerGUID uint64
+	botGUID   uint64
+	slot      int32
+}
+
+// registerBotTotem records a bot totem and returns the previous
+// same-slot totem GUID the shaman OnBotSummon unsummons, or 0.
+func (srv *Server) registerBotTotem(totemGUID, ownerGUID, botGUID uint64, slot int32) uint64 {
+	if srv == nil || totemGUID == 0 {
+		return 0
+	}
+	srv.totemMu.Lock()
+	defer srv.totemMu.Unlock()
+	if srv.botTotems == nil {
+		srv.botTotems = make(map[uint64]botTotemInfo)
+	}
+	srv.botTotems[totemGUID] = botTotemInfo{ownerGUID: ownerGUID, botGUID: botGUID, slot: slot}
+	if slot < 0 || slot >= 4 {
+		return 0
+	}
+	if srv.botTotemSlots == nil {
+		srv.botTotemSlots = make(map[uint64][4]uint64)
+	}
+	slots := srv.botTotemSlots[botGUID]
+	prev := slots[slot]
+	slots[slot] = totemGUID
+	srv.botTotemSlots[botGUID] = slots
+	return prev
+}
+
+// botTotemOwnerGUID returns the master player GUID owning a bot
+// totem, or 0 for any other GUID.
+func (srv *Server) botTotemOwnerGUID(totemGUID uint64) uint64 {
+	if srv == nil || totemGUID == 0 {
+		return 0
+	}
+	srv.totemMu.RLock()
+	defer srv.totemMu.RUnlock()
+	return srv.botTotems[totemGUID].ownerGUID
 }
 
 // totemOwnerSessionGUID returns the owner player GUID of a live totem, for
@@ -2553,7 +2613,9 @@ func (srv *Server) totemOwnerSessionGUID(totemGUID uint64) uint64 {
 			}
 		}
 	}
-	return 0
+	// A bot totem's owner is the bot's master (Object.cpp:1965-1967);
+	// it holds no activeTotems slot, so resolve the bot registry.
+	return srv.botTotems[totemGUID].ownerGUID
 }
 
 // removeTotemCasterSpellAuras drops every creature record and session aura

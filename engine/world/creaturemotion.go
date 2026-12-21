@@ -5892,10 +5892,15 @@ func (s *Server) aiSpellCastTimeMs(spell wotlk.Spell) uint32 {
 // otherwise the creature's UNIT_MOD_CAST_SPEED multiplies — the 65/216
 // cast-speed factor composed with the 193/252 combat-slow factor; the
 // SPELL_ATTR0_REQ_AMMO non-autorepeat +500 arm (CalcCastTime:3102) runs
-// after that multiply, so it also applies to an instant-zeroed cast. Go's npcbot spell-cast-time
-// mods (IsNPCBot arm) have no twin, and player SPELLMOD_CASTING_TIME is
-// null for creature casters (GetSpellModOwner), so both stay unmodeled.
-func (s *Server) creatureAISpellCastTimeMs(key creatureAuraKey, spell wotlk.Spell) uint32 {
+// after that multiply, so it also applies to an instant-zeroed cast.
+// SPELLMOD_CASTING_TIME folds through GetSpellModOwner
+// (Object.cpp:2454-2455): a pet/totem caster takes its owner
+// player's cast-time mods; a wild creature or an NPCBot itself
+// resolves nil. The bot's ApplyCreatureSpellCastTimeMods class
+// hook (Object.cpp:2458-2459, single-bit IsNPCBot, castTime > 0,
+// between the spellmod and UNIT_MOD_CAST_SPEED) belongs to the
+// unported bot class AIs and stays out.
+func (s *Server) creatureAISpellCastTimeMs(m *creatureMotion, spell wotlk.Spell) uint32 {
 	if s == nil || s.Data == nil || spell.CastingTimeIndex == 0 {
 		return 0
 	}
@@ -5903,7 +5908,8 @@ func (s *Server) creatureAISpellCastTimeMs(key creatureAuraKey, spell wotlk.Spel
 	if err != nil || !ok || value <= 0 {
 		return 0
 	}
-	castTime := value
+	key := creatureAuraKeyForMotion(m)
+	castTime := s.spellModOwnerSessionForMotion(m).applySpellMod(spell, spellModCastingTime, value)
 	if spell.Attributes&(spellAttr0Ability|spellAttr0Tradespell) == 0 && spell.AttributesEx3&spellAttr3NoDoneBonus == 0 {
 		// WorldObject::ModSpellCastTime (Object.cpp:2468-2471): the
 		// instant-cast flag zeroes the cast time only inside this
@@ -6411,7 +6417,7 @@ func (s *Server) scheduleCasterAISpellEvents(ctx context.Context, m *creatureMot
 			// time to the re-arm.
 			if tgt := s.resolveAISpellTargetGUID(m, infos[i], victimGUID, players, allowMotionLookup); tgt != 0 {
 				s.castCreatureSpell(ctx, m, spellID, tgt)
-				delay += s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), infos[i])
+				delay += s.creatureAISpellCastTimeMs(m, infos[i])
 			}
 		}
 		m.SpellEventTimes[spellID] = now.Add(time.Duration(delay) * time.Millisecond)
@@ -6475,7 +6481,7 @@ func (s *Server) dueAISpell(ctx context.Context, m *creatureMotion, victimGUID u
 // above (CombatAI.cpp:97, 159) — the schedule keeps ticking during the
 // cast exactly as C++'s EventMap does past the early-out return.
 func (s *Server) rearmAISpell(m *creatureMotion, spell wotlk.Spell, spellID uint32, now time.Time) {
-	s.rearmAISpellWithCastTime(m, spell, spellID, now, s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spell))
+	s.rearmAISpellWithCastTime(m, spell, spellID, now, s.creatureAISpellCastTimeMs(m, spell))
 }
 
 // rearmAISpellWithCastTime is the rearmAISpell body with the CasterAI
@@ -14853,7 +14859,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					// like any completed cast. The START CastTime is the cast
 					// time (Spell.cpp:4260: CastTime = m_timer).
 					if !firingPendingInline {
-						if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(motion), dueSpell); castMs > 0 {
+						if castMs := s.creatureAISpellCastTimeMs(motion, dueSpell); castMs > 0 {
 							if inlineStartKnown {
 								schoolMask, mechanicMask := s.creatureSpellImmunityMasks(creatureAuraKeyForMotion(motion))
 								s.sendCreatureSpellStart(motion, inlineStartTargetGUID, protocol.BuildSpellStartWithPower(motion.GUID, motion.GUID, castID, castSpellID, creatureStartCastFlags(inlineSpell, schoolMask, mechanicMask), castMs, inlineStartTarget, nil, s.creatureSpellAmmoData(ctx, motion), spellStartImmunities(schoolMask, mechanicMask)))
@@ -15583,7 +15589,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				// the packet only. Dedupe against hitTargets: a jump already selected
 				// by an area leg would otherwise double-hit.
 				if len(hitTargets) > 0 {
-					if jumps, isChainHeal, checkType, effectMask := chainSpellJumps(nil, inlineSpell); jumps > 0 {
+					if jumps, isChainHeal, checkType, effectMask := chainSpellJumps(s.spellModOwnerSessionForMotion(motion), inlineSpell); jumps > 0 {
 						anchor := hitTargets[0]
 						winTarget := uint32(0)
 						for i, eff := range inlineSpell.Effects {
@@ -15663,7 +15669,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// ChainTarget fold is a pass-through. The winning effect is skipped:
 			// its jumps are already listed.
 			if inlineSpellKnown {
-				_, _, _, winMask := chainSpellJumps(nil, inlineSpell)
+				_, _, _, winMask := chainSpellJumps(s.spellModOwnerSessionForMotion(motion), inlineSpell)
 				joinInlineChainGUID := func(guid uint64) {
 					if guid == 0 {
 						return
@@ -15798,7 +15804,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				// an unknown miss or wire victim chains nothing (the non-winning
 				// precedent: no family-pick fallback; the object leg anchors
 				// strictly on the wire victim, never on a nearby pick).
-				if jumps, _, _, winMask := chainSpellJumps(nil, inlineSpell); jumps > 0 {
+				if jumps, _, _, winMask := chainSpellJumps(s.spellModOwnerSessionForMotion(motion), inlineSpell); jumps > 0 {
 					if secondTarget, ok := winningSecondChainLeg(inlineSpell, winMask); ok {
 						anchor := uint64(0)
 						if targetObjectTarget(secondTarget) {
@@ -16185,7 +16191,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// arms, untouched by the area legs), and its wire target
 			// is the channel object unless the spell has a
 			// destination, in which case C++ uses the caster.
-			if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(motion), dueSpell); isChanneledSpell(dueSpell) && s != nil && s.Data != nil {
+			if castMs := s.creatureAISpellCastTimeMs(motion, dueSpell); isChanneledSpell(dueSpell) && s != nil && s.Data != nil {
 				if dur, ok, derr := s.Data.SpellDuration(dueSpell.DurationIndex, 1); derr == nil && ok && dur > 0 {
 					channelUntil := now.Add(time.Duration(castMs+uint32(dur)) * time.Millisecond)
 					channelObj := spellTarget.UnitGUID
@@ -16849,7 +16855,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// for its DBC cast time; the tick's early-out above bridges
 			// CombatAI.cpp:97 / CasterAI.cpp:159. A firing pending cast skips
 			// this stamp: its window already ran from t0.
-			if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(motion), dueSpell); castMs > 0 && !firingPendingInline {
+			if castMs := s.creatureAISpellCastTimeMs(motion, dueSpell); castMs > 0 && !firingPendingInline {
 				motion.CastingUntil = now.Add(time.Duration(castMs) * time.Millisecond)
 				motion.CastingMoveAllowed = spellIsMoveAllowedChannel(dueSpell)
 				if isChanneledSpell(dueSpell) {
@@ -16867,7 +16873,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// motion would swing or fire the next spell event mid-channel.
 			// The re-arm below keeps ticking during the channel exactly as
 			// C++'s EventMap does past the early-out return.
-			if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(motion), dueSpell); isChanneledSpell(dueSpell) && s != nil && s.Data != nil {
+			if castMs := s.creatureAISpellCastTimeMs(motion, dueSpell); isChanneledSpell(dueSpell) && s != nil && s.Data != nil {
 				if dur, ok, derr := s.Data.SpellDuration(dueSpell.DurationIndex, 1); derr == nil && ok && dur > 0 {
 					channelMs := castMs + uint32(dur)
 					if firingPendingInline {
@@ -16894,7 +16900,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// Channeled casts skip it here: C++ runs finish at natural
 			// channel end, and Go has no creature channel-end event.
 			if !isChanneledSpell(dueSpell) {
-				s.resetCreatureAttackTimersOnSpellFinish(motion, dueSpell, s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(motion), dueSpell), false, now)
+				s.resetCreatureAttackTimersOnSpellFinish(motion, dueSpell, s.creatureAISpellCastTimeMs(motion, dueSpell), false, now)
 			}
 			s.rearmAISpell(motion, dueSpell, spellID, now)
 			// CombatAI::UpdateAI (CombatAI.cpp:90-106): a fired spell event

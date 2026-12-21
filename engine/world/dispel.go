@@ -268,6 +268,15 @@ func (s *Server) spellModOwnerSession(mapID, instanceID uint32, casterGUID uint6
 				}
 			}
 		}
+		// An NPCBot's totem is owned by the bot's master player
+		// (Object.cpp:1965-1967) but holds no activeTotems slot
+		// (TemporarySummon.cpp:205-211), so its spell-mod owner
+		// resolves through the bot totem registry.
+		if ownerGUID := s.botTotems[casterGUID].ownerGUID; ownerGUID != 0 {
+			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
+				return os
+			}
+		}
 	}
 	return nil
 }
@@ -308,6 +317,15 @@ func (s *Server) spellModOwnerSessionForMotion(m *creatureMotion) *session {
 					}
 					return nil
 				}
+			}
+		}
+		// An NPCBot's totem is owned by the bot's master player
+		// (Object.cpp:1965-1967) but holds no activeTotems slot
+		// (TemporarySummon.cpp:205-211), so its spell-mod owner
+		// resolves through the bot totem registry.
+		if ownerGUID := s.botTotems[m.GUID].ownerGUID; ownerGUID != 0 {
+			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
+				return os
 			}
 		}
 	}

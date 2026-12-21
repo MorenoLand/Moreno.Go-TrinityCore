@@ -774,9 +774,8 @@ func creaturePower(m *creatureMotion, powerType uint32) uint32 {
 // non-player-controlled casters, plus the caster's own
 // SPELL_AURA_MOD_POWER_COST_SCHOOL flat add (73) and
 // MOD_POWER_COST_SCHOOL_PCT multiplier (72), folded in C++ order (flat
-// before the NPC scaler, multiplier after it). The Shiv energy leg,
-// SPELLMOD_COST (no owner-session plumbing on the creature path; the pet
-// cast path wires it), and the npcbot legs stay out; RUNE/RUNIC_POWER pct
+// before SPELLMOD_COST and the NPC scaler, multiplier after them). The
+// Shiv energy leg and the npcbot class-hook leg stay out; RUNE/RUNIC_POWER pct
 // costs are unimplemented in C++ too ("Not implemented yet!").
 func (s *Server) creatureSpellPowerCost(spell wotlk.Spell, m *creatureMotion) int32 {
 	powerType := spell.PowerType
@@ -823,6 +822,16 @@ func (s *Server) creatureSpellPowerCost(spell wotlk.Spell, m *creatureMotion) in
 	}
 	for _, mod := range s.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(m), spellAuraModPowerCostSchool, 1<<school) {
 		powerCost += mod
+	}
+	// SPELLMOD_COST (SpellInfo.cpp:3220-3221) folds through
+	// GetSpellModOwner: a pet/totem caster takes its owner player's
+	// cost mods, while a wild creature or an NPCBot itself resolves
+	// nil (Object.cpp:2246-2268) — the bot's ApplyCreatureSpellCostMods
+	// class hook (SpellInfo.cpp:3235-3236, single-bit IsNPCBot,
+	// powerCost > 0, between the scaler and the school pct) belongs
+	// to the unported bot class AIs and stays out.
+	if m != nil {
+		powerCost = s.spellModOwnerSessionForMotion(m).applySpellMod(spell, spellModCost, powerCost)
 	}
 	// GtNPCManaCostScaler (SpellInfo.cpp:3228-3235): NPC spells carrying
 	// SPELL_ATTR0_LEVEL_DAMAGE_CALCULATION scale by the caster/spell level
@@ -874,6 +883,16 @@ func creatureIsPlayerControlled(m *creatureMotion) bool {
 	}
 	if m.ControlledByPlayer {
 		return true
+	}
+	// An NPCBot's owner is its master player (botmgr.cpp:918
+	// SetOwnerGUID) but m_ControlledByPlayer is never set for a bot,
+	// so the OwnerGUID arm must not read a hired bot as
+	// player-controlled (the GtNPCManaCostScaler gate depends on
+	// it: C++ scales hired-bot LEVEL_DAMAGE_CALCULATION costs).
+	// Single-bit IsNPCBot; a bot pet's owner is the bot creature
+	// and already reads uncontrolled.
+	if m.FlagsExtra&creatureFlagExtraNPCBot != 0 {
+		return false
 	}
 	return m.OwnerGUID != 0 && m.OwnerGUID>>48 == 0
 }
@@ -2298,7 +2317,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// triggered casts too (5494-5496, "Triggered spells also have
 		// range check"), after the unit-target LOS arm and before
 		// CheckPower (5502)/CheckCasterAuras (5509).
-		if !s.checkCreatureSpellRange(m, spellInfo, targetGUID, nil) {
+		if !s.checkCreatureSpellRange(m, spellInfo, targetGUID, s.spellModOwnerSessionForMotion(m)) {
 			return
 		}
 		// Spell::CheckPower (Spell.cpp:5502): the affordability check runs in
@@ -2465,7 +2484,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// The START CastTime is the cast time (Spell.cpp:4260: CastTime =
 		// m_timer, set to m_casttime by ReSetTimer in prepare).
 		if !triggered && !deferredFire {
-			if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spellInfo); castMs > 0 {
+			if castMs := s.creatureAISpellCastTimeMs(m, spellInfo); castMs > 0 {
 				if startTargetKnown {
 					schoolMask, mechanicMask := s.creatureSpellImmunityMasks(creatureAuraKeyForMotion(m))
 					s.sendCreatureSpellStart(m, targetGUID, protocol.BuildSpellStartWithPower(m.GUID, m.GUID, castID, spellID, creatureStartCastFlags(spellInfo, schoolMask, mechanicMask), castMs, startTarget, nil, s.creatureSpellAmmoData(ctx, m), spellStartImmunities(schoolMask, mechanicMask)))
@@ -2950,7 +2969,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// fails the cast (Spell.cpp:1111) instead, an unknown miss
 		// keeps the fallback.
 		if spellKnown && targetGUID != 0 {
-			if jumps, isChainHeal, checkType, effectMask := chainSpellJumps(nil, spellInfo); jumps > 0 {
+			if jumps, isChainHeal, checkType, effectMask := chainSpellJumps(s.spellModOwnerSessionForMotion(m), spellInfo); jumps > 0 {
 				anchor := targetGUID
 				winTarget := uint32(0)
 				for i, eff := range spellInfo.Effects {
@@ -3007,7 +3026,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// spell-mod owner, so the ChainTarget fold is a pass-through. The
 		// winning effect is skipped: its jumps are already listed.
 		if spellKnown {
-			_, _, _, winMask := chainSpellJumps(nil, spellInfo)
+			_, _, _, winMask := chainSpellJumps(s.spellModOwnerSessionForMotion(m), spellInfo)
 			for i, eff := range spellInfo.Effects {
 				if eff.Effect == 0 && eff.Aura == 0 {
 					continue
@@ -3077,7 +3096,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// ChainTarget fold is a pass-through. The winning effect is
 		// skipped: its jumps are already listed.
 		if spellKnown {
-			_, _, _, winMask := chainSpellJumps(nil, spellInfo)
+			_, _, _, winMask := chainSpellJumps(s.spellModOwnerSessionForMotion(m), spellInfo)
 			for i, eff := range spellInfo.Effects {
 				if eff.Effect == 0 && eff.Aura == 0 {
 					continue
@@ -3155,7 +3174,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// family-pick fallback; the object leg anchors strictly on the
 		// wire target, never on a nearby pick).
 		if spellKnown {
-			if jumps, _, _, winMask := chainSpellJumps(nil, spellInfo); jumps > 0 {
+			if jumps, _, _, winMask := chainSpellJumps(s.spellModOwnerSessionForMotion(m), spellInfo); jumps > 0 {
 				if secondTarget, ok := winningSecondChainLeg(spellInfo, winMask); ok {
 					anchor := uint64(0)
 					if targetObjectTarget(secondTarget) {
@@ -3399,7 +3418,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// so the triggered stamp below is inert.
 		// Deferred-fire casts skip this stamp: the t0 window already ran,
 		// and re-stamping would hold CASTING for a second cast time.
-		if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spellInfo); castMs > 0 && !deferredFire {
+		if castMs := s.creatureAISpellCastTimeMs(m, spellInfo); castMs > 0 && !deferredFire {
 			m.CastingUntil = now.Add(time.Duration(castMs) * time.Millisecond)
 			m.CastingMoveAllowed = spellIsMoveAllowedChannel(spellInfo)
 			if isChanneledSpell(spellInfo) {
@@ -3438,7 +3457,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// cast's. The stamp inputs are computed here with the
 		// CastingUntil extension; the stamp itself lands after the
 		// script-hook block below, before the GO packet.
-		if castMs := s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spellInfo); isChanneledSpell(spellInfo) && s != nil && s.Data != nil {
+		if castMs := s.creatureAISpellCastTimeMs(m, spellInfo); isChanneledSpell(spellInfo) && s != nil && s.Data != nil {
 			if dur, ok, derr := s.Data.SpellDuration(spellInfo.DurationIndex, 1); derr == nil && ok && dur > 0 {
 				channelMs := castMs + uint32(dur)
 				if deferredFire {
@@ -4834,7 +4853,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 	// Channeled casts skip it here: C++ runs finish at natural
 	// channel end, and Go has no creature channel-end event.
 	if spellKnown && !isChanneledSpell(spellInfo) {
-		s.resetCreatureAttackTimersOnSpellFinish(m, spellInfo, s.creatureAISpellCastTimeMs(creatureAuraKeyForMotion(m), spellInfo), triggered, now)
+		s.resetCreatureAttackTimersOnSpellFinish(m, spellInfo, s.creatureAISpellCastTimeMs(m, spellInfo), triggered, now)
 	}
 }
 
@@ -5971,6 +5990,51 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 					stampOwnerFaction(summoned)
 					if props.Title == summonTitleTotem {
 						s.registerCreatureTotemGUIDSpell(summoned.GUID, spell.ID)
+						// NPCBot totem emulation (Object.cpp:1965-1992):
+						// a hired bot's totem is owned by the bot's
+						// master player, not the bot — creator stays
+						// the bot — and Totem::InitStats sends
+						// SMSG_TOTEM_CREATED to the master and sets
+						// the level to the master's (Totem.cpp:72-105).
+						// The master's own summon slot is untouched
+						// (TemporarySummon.cpp:205-211 skip); a shaman
+						// bot instead unsummons its previous same-slot
+						// totem (Creature::OnBotSummon, Creature.cpp
+						// :3634, bot_shaman_ai.cpp OnBotSummon). The
+						// create block already went out with the bot
+						// as owner, so the stamp lands on the motion
+						// for later updates, like the PvP byte above.
+						if masterGUID, hired := s.npcBotMasterGUID(m); hired {
+							slot := int32(-1)
+							if extras, ok := s.Features.NPCBots.Extras(m.Entry); ok && extras.Class == npcBotClassShaman && props.Slot >= 1 && props.Slot <= 4 {
+								slot = int32(props.Slot) - 1
+							}
+							prev := s.registerBotTotem(summoned.GUID, masterGUID, m.GUID, slot)
+							master := s.findSessionByGUID(masterGUID)
+							s.motionMu.Lock()
+							summoned.OwnerGUID = masterGUID
+							summoned.CreatedByGUID = m.GUID
+							summoned.UnitFlags |= unitFlagPlayerControlled
+							summoned.UnitFlagsKnown = true
+							if master != nil && master.player != nil {
+								summoned.Level = uint32(master.player.Level)
+								summoned.LevelKnown = true
+								summoned.PVPFlags = master.player.PVPFlags
+								summoned.PVPFlagsKnown = true
+							}
+							s.motionMu.Unlock()
+							if master != nil && props.Slot >= 1 && props.Slot <= 4 {
+								resp := protocol.NewBuffer(17)
+								resp.WriteU8(uint8(props.Slot) - 1)
+								resp.WritePackedGUID(summoned.GUID)
+								resp.WriteU32(uint32(duration))
+								resp.WriteU32(spell.ID)
+								_ = master.write(uint16(protocol.OpcodeSMSG_TOTEM_CREATED), resp.Bytes(), true)
+							}
+							if prev != 0 && prev != summoned.GUID {
+								s.despawnCreatureMotion(ctx, m.Map, m.InstanceID, prev)
+							}
+						}
 					}
 					damage := value
 					if spell.ID == 16190 {

@@ -280,7 +280,9 @@ type Server struct {
 	wgState                   *wgBattlegroundState
 	totemMu                   sync.RWMutex
 	activeTotems              map[uint64][4]*activeTotem
-	creatureTotemGUIDs        map[uint64]uint32 // creature-cast TOTEM-arm summons -> creating spell, guarded by totemMu
+	creatureTotemGUIDs        map[uint64]uint32       // creature-cast TOTEM-arm summons -> creating spell, guarded by totemMu
+	botTotems                 map[uint64]botTotemInfo // NPCBot-summoned totems -> master/bot/slot, guarded by totemMu
+	botTotemSlots             map[uint64][4]uint64    // shaman bot GUID -> its totem GUID per slot, guarded by totemMu
 	nextDynamicCreatureGUID   uint32
 	nextPetGUID               map[instanceAdmissionKey]uint32
 	creatureAuras             map[creatureAuraKey]map[uint32]struct{}

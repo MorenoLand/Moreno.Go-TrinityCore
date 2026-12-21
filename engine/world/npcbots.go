@@ -937,3 +937,23 @@ func (s *Server) botHealingConfigMultiplier(flagsExtra uint32) float64 {
 	}
 	return s.Config.NPCBots.HealingMultiplier
 }
+
+// npcBotMasterGUID resolves the master player GUID of a hired NPCBot
+// motion: the single-bit IsNPCBot template flag plus the persisted
+// NpcBotData.Owner (characters_npcbot). Go stamps no live bot owner
+// on the motion, so the persisted owner is the bridge (the
+// commands_npcbot.go free-bot predicate reads the same field). A
+// free bot (Owner 0) and any non-bot motion resolve false.
+func (s *Server) npcBotMasterGUID(m *creatureMotion) (uint64, bool) {
+	if s == nil || m == nil || m.FlagsExtra&creatureFlagExtraNPCBot == 0 {
+		return 0, false
+	}
+	if s.Features == nil || s.Features.NPCBots == nil {
+		return 0, false
+	}
+	data, ok := s.Features.NPCBots.Get(m.Entry)
+	if !ok || data.Owner == 0 {
+		return 0, false
+	}
+	return uint64(data.Owner), true
+}
