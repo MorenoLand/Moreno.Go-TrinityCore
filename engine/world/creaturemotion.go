@@ -12098,6 +12098,11 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			GUID: target.GUID, Map: target.Map, InstanceID: target.InstanceID,
 		}, false, true)
 	}
+	// NpcBot white-attack multiplier (Unit.cpp:1243-1250): an
+	// IsNPCBotOrPet attacker scales by NpcBot.Mult.Damage.Physical
+	// after MeleeDamageBonusTaken, before armor; the class hook
+	// (bot_AI only) stays out with the bot class AIs.
+	damage = s.applyBotDamageMultiplier(motion.FlagsExtra, spellSchoolMaskNormal, damage)
 	// IsDamageReducedByArmor (Unit.cpp:1618-1622): elemental
 	// dmgschool swings skip armor entirely.
 	if swingSchool&spellSchoolMaskNormal != 0 && isPlayerVictim && target.Sess.player.Armor > 0 {

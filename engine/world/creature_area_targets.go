@@ -1959,6 +1959,11 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 			armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(motion), float64(p.Sess.player.Armor), inlineSpell, inlineSpellKnown)
 			damage = calcArmorReducedDamage(armor, uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, damage)
 		}
+		// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
+		// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
+		if damage > 0 && inlineSpellKnown && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
+			damage = s.applyBotDamageMultiplier(motion.FlagsExtra, uint32(schoolMask), damage)
+		}
 		// Unit::SpellCritChanceDone (Unit.cpp:7167-7212): wild mobs can't
 		// crit with spells; only a caster with a non-null GetSpellModOwner
 		// (Object.cpp:2246-2261 — a player, a pet, or a player-owned
@@ -2475,6 +2480,11 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 			(!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), inlineSpell, inlineSpellKnown)
 			damage = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
+		}
+		// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
+		// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
+		if damage > 0 && inlineSpellKnown && inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
+			damage = s.applyBotDamageMultiplier(motion.FlagsExtra, uint32(schoolMask), damage)
 		}
 		// Unit::SpellCritChanceDone (Unit.cpp:7167-7212): wild mobs roll no
 		// crits; only a caster with a non-null GetSpellModOwner (a
@@ -3812,6 +3822,11 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 			(spell.ID == 0 || spell.Attributes&spellAttr0CUIgnoreArmor == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(motionKey, s.liveCreatureArmor(motionKey, motion, float64(stats.Armor)), spell, spell.ID != 0)
 			damage = calcArmorReducedDamage(armor, uint8(maxUint32(motion.Level, 1)), uint8(motion.Level), damage)
+		}
+		// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
+		// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
+		if damage > 0 && spell.ID != 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
+			damage = s.applyBotDamageMultiplier(motion.FlagsExtra, uint32(schoolMask), damage)
 		}
 		// Unit::SpellCritChanceDone (Unit.cpp:7167-7212) / DoEffectOnLaunchTarget
 		// (Spell.cpp:7782-7790): the return trip rolls crit fresh per TargetInfo,

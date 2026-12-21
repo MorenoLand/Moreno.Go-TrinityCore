@@ -891,3 +891,49 @@ func asEquips(value any) ([BotInventorySize]uint32, error) {
 		return result, fmt.Errorf("value is not equipment")
 	}
 }
+
+// botDamageConfigMultiplier mirrors the BotMgr config legs of the
+// Creature::ApplyBotDamageMultiplier* call sites (Unit.cpp:1014-1022,
+// 1088-1095, 1243-1250): an IsNPCBotOrPet attacker (combined
+// NPCBOT|NPCBOT_PET mask) scales by NpcBot.Mult.Damage.Physical for a
+// NORMAL school and NpcBot.Mult.Damage.Spell for a MAGIC school
+// (SPELL_SCHOOL_MASK_MAGIC 0x7E), verbatim from config like
+// creatureRankDamageMod. The per-class ApplyClassDamageMultiplier*
+// hooks behind the Creature wrappers (bot_ai.cpp:5136-5150, bot_pet
+// spell leg bpet_ai.cpp:1904) belong to the unported bot class AIs
+// and stay out; only the config legs are bridged.
+func (s *Server) botDamageConfigMultiplier(flagsExtra, schoolMask uint32) float64 {
+	if s == nil || flagsExtra&npcbotCreatureFlagMask == 0 {
+		return 1
+	}
+	if schoolMask&spellSchoolMaskNormal != 0 {
+		return s.Config.NPCBots.DamagePhysicalMultiplier
+	}
+	if schoolMask&0x7E != 0 {
+		return s.Config.NPCBots.DamageSpellMultiplier
+	}
+	return 1
+}
+
+// applyBotDamageMultiplier applies botDamageConfigMultiplier to a
+// damage amount (C++ damage *= mod, truncating).
+func (s *Server) applyBotDamageMultiplier(flagsExtra, schoolMask, damage uint32) uint32 {
+	mult := s.botDamageConfigMultiplier(flagsExtra, schoolMask)
+	if mult == 1 {
+		return damage
+	}
+	return uint32(float64(damage) * mult)
+}
+
+// botHealingConfigMultiplier mirrors the BotMgr::GetBotHealingMod leg
+// of Creature::ApplyBotDamageMultiplierHeal (bot_ai.cpp:5151-5156),
+// applied in Unit::SpellHealingBonusDone (Unit.cpp:7627-7629) behind
+// the single-bit IsNPCBot gate — bot pets get no healing multiplier.
+// The per-class ApplyClassDamageMultiplierHeal hook stays out with
+// the bot class AIs.
+func (s *Server) botHealingConfigMultiplier(flagsExtra uint32) float64 {
+	if s == nil || flagsExtra&creatureFlagExtraNPCBot == 0 {
+		return 1
+	}
+	return s.Config.NPCBots.HealingMultiplier
+}

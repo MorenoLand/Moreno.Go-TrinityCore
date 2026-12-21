@@ -3043,6 +3043,10 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		}, false, true)
 	}
 
+	// NpcBot white-attack multiplier (Unit.cpp:1243-1250): a bot pet
+	// (IsNPCBotOrPet) scales by NpcBot.Mult.Damage.Physical after
+	// MeleeDamageBonusTaken, before armor.
+	damage = s.applyBotDamageMultiplier(motion.FlagsExtra, spellSchoolMaskNormal, damage)
 	if swingSchool&spellSchoolMaskNormal != 0 && targetArmor > 0 {
 		armor := float64(targetArmor)
 		if !isTargetPlayer {
@@ -11502,6 +11506,13 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		if !petResistInput.hybrid && (!armorSpellKnown || armorSpell.Attributes&spellAttr0CUIgnoreArmor == 0) && (!armorSpellKnown || armorSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			damage = calcArmorReducedDamage(armor, uint8(maxUint32(caster.Level, 1)), target.Level, damage)
 		}
+	}
+	// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095): an
+	// IsNPCBotOrPet caster scales post-armor, pre-crit, inside the
+	// SPELL_ATTR4_FIXED_DAMAGE guard; NORMAL school takes the
+	// physical mod, MAGIC the spell mod.
+	if damage > 0 && petSpellKnown && petSpell.AttributesEx4&spellAttr4FixedDamage == 0 {
+		damage = s.server.applyBotDamageMultiplier(caster.FlagsExtra, uint32(schoolMask), damage)
 	}
 	// Unit::SpellCritChanceDone (Unit.cpp:7167-7212) creature arm: pets may
 	// crit with spells (the IsNPCBotOrPet exception to the "mobs can't crit"

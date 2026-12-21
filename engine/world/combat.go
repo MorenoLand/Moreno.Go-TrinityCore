@@ -4436,11 +4436,15 @@ func (s *Server) creatureCasterAuraEffectAmount(key creatureAuraKey, spellID uin
 // 7619-7628): tmpDamage stays float through the mod-owner spellmod and the
 // clamp/truncation run once, at the return. applySpellmod=false is the
 // DmgClass-NONE-no-row / potion shape: pct only, never the spellmod tail.
-func creatureFloatDoneCompose(spell wotlk.Spell, base uint32, flat int32, pct float64, modOwner *session, op uint8, applySpellmod bool) uint32 {
+func creatureFloatDoneCompose(spell wotlk.Spell, base uint32, flat int32, pct float64, modOwner *session, op uint8, applySpellmod bool, botMult float64) uint32 {
 	tmp := float64(int32(base)+flat) * pct
 	if applySpellmod && modOwner != nil {
 		tmp = modOwner.applySpellModFloat(spell, op, tmp)
 	}
+	// NpcBot healing multiplier (Unit.cpp:7627-7629, bot_ai.cpp:5155):
+	// after the spellmod, before the clamp/trunc; 1 for non-bot
+	// casters and for the damage compose caller.
+	tmp *= botMult
 	if tmp < 0 {
 		tmp = 0
 	}
@@ -5330,7 +5334,7 @@ func (s *Server) creatureSpellDamageBonusDone(ctx context.Context, m *creatureMo
 	if isDot {
 		op = spellModDot
 	}
-	return creatureFloatDoneCompose(spell, damage, flat, pct, s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID), op, true)
+	return creatureFloatDoneCompose(spell, damage, flat, pct, s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID), op, true, 1)
 }
 
 // creatureHealingPctScripted folds the scripted arms of
@@ -5513,7 +5517,7 @@ func (s *Server) creaturePeriodicApplyDoneLegs(ctx context.Context, m *creatureM
 			}
 		}
 		modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
-		return creatureFloatDoneCompose(spell, amount, flat, s.creatureHealingPctDone(ctx, m, spell, targetGUID), modOwner, spellModDot, applyFlatAndSpellmod)
+		return creatureFloatDoneCompose(spell, amount, flat, s.creatureHealingPctDone(ctx, m, spell, targetGUID), modOwner, spellModDot, applyFlatAndSpellmod, s.botHealingConfigMultiplier(m.FlagsExtra))
 	default:
 		return amount
 	}
@@ -5549,7 +5553,7 @@ func (s *Server) creatureLeechHealDoneLegsEx(ctx context.Context, m *creatureMot
 	if isDot {
 		op = spellModDot
 	}
-	return creatureFloatDoneCompose(spell, heal, 0, pct, modOwner, op, applySpellmod)
+	return creatureFloatDoneCompose(spell, heal, 0, pct, modOwner, op, applySpellmod, s.botHealingConfigMultiplier(m.FlagsExtra))
 }
 
 func (s *Server) loadCreatureStats(ctx context.Context, entry uint32) creatureStats {

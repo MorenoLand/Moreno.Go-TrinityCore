@@ -7744,7 +7744,7 @@ func (s *Server) creatureDirectHealDoneLegs(ctx context.Context, m *creatureMoti
 		}
 	}
 	modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID)
-	return creatureFloatDoneCompose(spell, heal, flat, s.creatureHealingPctDone(ctx, m, spell, targetGUID), modOwner, spellModDamage, applyFlatAndSpellmod)
+	return creatureFloatDoneCompose(spell, heal, flat, s.creatureHealingPctDone(ctx, m, spell, targetGUID), modOwner, spellModDamage, applyFlatAndSpellmod, s.botHealingConfigMultiplier(m.FlagsExtra))
 }
 
 // creatureEffectEnergize mirrors Spell::EffectEnergize
@@ -12197,6 +12197,11 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), spell, true)
 				damage = calcArmorReducedDamage(armor, uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 			}
+			// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
+			// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
+			if damage > 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
+				damage = s.applyBotDamageMultiplier(m.FlagsExtra, uint32(schoolMask), damage)
+			}
 			if damage > 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
 				// SpellCritChanceDone is zero for a wild creature with
 				// no spell-mod owner (Unit.cpp:7169-7172), but the
@@ -12503,6 +12508,11 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid && spell.Attributes&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), spell, true)
 				damage = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
+			}
+			// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
+			// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
+			if damage > 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
+				damage = s.applyBotDamageMultiplier(m.FlagsExtra, uint32(schoolMask), damage)
 			}
 			if damage > 0 && spell.AttributesEx4&spellAttr4FixedDamage == 0 {
 				// Wild-caster taken fold, as the player-victim twin above.
