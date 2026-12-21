@@ -2163,7 +2163,7 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 			(creatureSightGhostBlocked(pet, m) || !s.creatureSightCanDetectCreature(pet, m)) {
 			continue
 		}
-		consider(guid, m.Level, s.creatureAuraTypeSum(creatureAuraKeyForMotion(m), spellAuraModDetectedRange), m.X, m.Y, m.Z)
+		consider(guid, s.levelForTargetCreature(m, pet.Level, m.Level), s.creatureAuraTypeSum(creatureAuraKeyForMotion(m), spellAuraModDetectedRange), m.X, m.Y, m.Z)
 	}
 	return bestGUID
 }

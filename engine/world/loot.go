@@ -2927,7 +2927,7 @@ func (s *session) clearCreatureLoot(loot *activeLootState) {
 // pet motions never reach here. The RATE_CORPSE_DECAY_LOOTED shortening
 // (Creature.cpp:2835-2845) rides applyAllLootRemovedFromCorpse
 // (kill.go), which sets the corpse-remove time to now +
-// CorpseDelay/2 at the default rate.
+// CorpseDelay * RATE_CORPSE_DECAY_LOOTED.
 func (s *session) maybeSetMotionSkinnable(motion *creatureMotion, mapID, instanceID uint32, targetGUID, stdGUID uint64) {
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || motion == nil {
 		return

@@ -270,23 +270,29 @@ func firstSchoolInMask(schoolMask uint8) int {
 
 // levelForTargetCreature mirrors Creature::GetLevelForTarget
 // (Creature.cpp:2849-2860): a world boss (type_flags BOSS_MOB, not a pet —
-// Creature::isWorldBoss, Creature.cpp:2353) reads as
-// opponentLevel + CONFIG_WORLD_BOSS_LEVEL_DIFF (World.cpp:1121, default 3;
-// no Go config knob yet) clamped to [1, 255]; every other creature reads
-// its own level (Unit.h:845 identity). A nil motion (unresolvable victim)
-// falls back to the caller's victimLevel.
-func levelForTargetCreature(motion *creatureMotion, opponentLevel, victimLevel uint32) uint32 {
+// Creature::isWorldBoss, Creature.cpp:2353) reads as the opponent's level
+// + CONFIG_WORLD_BOSS_LEVEL_DIFF (WorldBossLevelDiff, World.cpp:1121,
+// default 3) through the C++ uint16 store, then clamped to [1, 255] — a
+// negative diff that wraps the uint16 reads 255, as in C++. Every other
+// creature reads its own level (Unit.h:845 identity). A nil motion
+// (unresolvable victim) falls back to the caller's victimLevel; a nil
+// server reads the default diff.
+func (s *Server) levelForTargetCreature(motion *creatureMotion, opponentLevel, victimLevel uint32) uint32 {
 	if motion == nil || motion.TypeFlags&creatureTypeFlagBossMob == 0 || motionIsPet(motion) {
 		return victimLevel
 	}
-	level := opponentLevel + 3
+	diff := int32(3)
+	if s != nil {
+		diff = s.Config.WorldBossLevelDiff
+	}
+	level := uint16(int32(uint8(opponentLevel)) + diff)
 	if level < 1 {
 		return 1
 	}
 	if level > 255 {
 		return 255
 	}
-	return level
+	return uint32(level)
 }
 
 // spellCanCritWithCustomAttr reports the SPELL_ATTR0_CU_CAN_CRIT state
@@ -869,7 +875,7 @@ func (srv *Server) creatureSpellCritChanceTakenEx(doneChance float64, vicSess *s
 				// Spell crit suppression (Unit.cpp:7332-7336) reads
 				// GetLevelForTarget(caster): a world-boss victim
 				// suppresses as casterLevel+3.
-				chance -= float64(int32(levelForTargetCreature(victimMotion, casterLevel, victimLevel))-int32(casterLevel)) * 0.7
+				chance -= float64(int32(srv.levelForTargetCreature(victimMotion, casterLevel, victimLevel))-int32(casterLevel)) * 0.7
 			}
 			if isPlayerVictim && vicSess != nil {
 				chance += vicSess.victimCritChanceForCasterGated(casterGUID, spell)
@@ -936,12 +942,12 @@ func (srv *Server) creatureSpellCritChanceTakenEx(doneChance float64, vicSess *s
 		// TYPEID_UNIT). A creature victim's defense is
 		// GetMaxSkillValueForLevel(attacker) — a world-boss victim reads
 		// casterLevel+3.
-		attackerSkill := int32(levelForTargetCreature(casterMotion, victimLevel, casterLevel)) * 5
+		attackerSkill := int32(srv.levelForTargetCreature(casterMotion, victimLevel, casterLevel)) * 5
 		var victimDefenseSkill int32
 		if isPlayerVictim && vicSess != nil {
 			victimDefenseSkill = int32(vicSess.defenseSkillValue(false))
 		} else {
-			victimDefenseSkill = int32(levelForTargetCreature(victimMotion, casterLevel, victimLevel)) * 5
+			victimDefenseSkill = int32(srv.levelForTargetCreature(victimMotion, casterLevel, victimLevel)) * 5
 		}
 		skillDiff := victimDefenseSkill - attackerSkill
 		if isPlayerVictim {
@@ -1254,7 +1260,7 @@ func (s *session) directWeaponCritChanceTaken(ctx context.Context, target combat
 		victimDefenseSkill := int32(target.Level) * 5
 		if !isPlayerVictim {
 			vm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)
-			victimDefenseSkill = int32(levelForTargetCreature(vm, uint32(s.player.Level), uint32(target.Level))) * 5
+			victimDefenseSkill = int32(s.server.levelForTargetCreature(vm, uint32(s.player.Level), uint32(target.Level))) * 5
 		}
 		if isPlayerVictim {
 			if vicSess := s.server.findSessionByGUID(target.GUID); vicSess != nil {
@@ -1572,7 +1578,7 @@ func (s *session) directSpellTakenCritChance(ctx context.Context, target combatT
 		// casterLevel+3; a negative levelDiff boosts it, like C++.
 		if s.player != nil {
 			vm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)
-			victimLevel := levelForTargetCreature(vm, uint32(s.player.Level), uint32(target.Level))
+			victimLevel := s.server.levelForTargetCreature(vm, uint32(s.player.Level), uint32(target.Level))
 			chance -= float64(int32(victimLevel)-int32(s.player.Level)) * 0.7
 		}
 		chance += creatureVictimCritChanceForCasterGated(s.server, creatureAuraKeyForTarget(target), s.playerGUID, spell)

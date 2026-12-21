@@ -80,9 +80,86 @@ func (s *Server) currentVendorStockFor(vendor, item, slot, extendedCost uint32, 
 	return s.currentVendorStockForGUID(uint64(vendor), item, slot, extendedCost, maxCount, increment, buyCount)
 }
 
+// currentVendorStockForGUID is Creature::GetVendorItemCurrentCount
+// (Creature.cpp:2886-2918) over the per-vendor stock map. The -1 return
+// for maxCount <= 0 is the Go unlimited sentinel (C++ returns 0 there and
+// its list caller substitutes 0xFFFFFFFF, ItemHandler.cpp:674; buy
+// callers gate on maxcount > 0 first). With no stock entry the count
+// reads maxCount and NO entry is created — the restock clock only starts
+// at the first purchase (VendorItemCount ctor, Creature.cpp:83-84). An
+// elapsed restock that reaches maxCount erases the entry and reads
+// maxCount, so a later row for the same item with a larger maxcount
+// starts full again; a partial restock resets lastIncrementTime to now
+// (ptime), not to the increment boundary. A count above this row's
+// maxcount (shared counter, smaller-maxcount variant) stands until an
+// elapsed restock erases it — C++ never clamps on read.
 func (s *Server) currentVendorStockForGUID(vendorGUID uint64, item, slot, extendedCost uint32, maxCount int32, increment time.Duration, buyCount uint32) int32 {
 	if maxCount <= 0 {
 		return -1
+	}
+	if buyCount == 0 {
+		buyCount = 1
+	}
+	s.vendorMu.Lock()
+	defer s.vendorMu.Unlock()
+	key := vendorStockKey{VendorGUID: vendorGUID, Item: item}
+	stock := s.vendorStock[key]
+	if stock == nil {
+		return maxCount
+	}
+	now := time.Now()
+	if vendorRestockElapsed(stock, increment, now) {
+		if vendorRestockReachesMax(stock, maxCount, increment, buyCount, now) {
+			delete(s.vendorStock, key)
+			return maxCount
+		}
+		stock.Current += int32(vendorRestockSteps(stock, increment, now) * int64(buyCount))
+		stock.Updated = now
+	}
+	return stock.Current
+}
+
+// vendorRestockElapsed is the Creature.cpp:2907/2936 gate:
+// lastIncrementTime + incrtime <= ptime. A non-positive increment never
+// elapses (C++ would divide by it; IsVendorItemValid drops maxcount > 0
+// rows with incrtime 0 at load, ObjectMgr.cpp:9662).
+func vendorRestockElapsed(stock *vendorStockState, increment time.Duration, now time.Time) bool {
+	return increment > 0 && !stock.Updated.Add(increment).After(now)
+}
+
+// vendorRestockSteps is diff = (ptime - lastIncrementTime) / incrtime
+// (Creature.cpp:2911/2940), whole elapsed increments.
+func vendorRestockSteps(stock *vendorStockState, increment time.Duration, now time.Time) int64 {
+	return int64(now.Sub(stock.Updated) / increment)
+}
+
+// vendorRestockReachesMax is count + diff * BuyCount >= maxcount
+// (Creature.cpp:2912), in int64 so a long-idle counter cannot overflow.
+func vendorRestockReachesMax(stock *vendorStockState, maxCount int32, increment time.Duration, buyCount uint32, now time.Time) bool {
+	return int64(stock.Current)+vendorRestockSteps(stock, increment, now)*int64(buyCount) >= int64(maxCount)
+}
+
+func (s *Server) consumeVendorStock(vendor, item uint32, amount uint32, maxCount int32, increment time.Duration, buyCount uint32) (int32, bool) {
+	return s.consumeVendorStockForGUID(uint64(vendor), item, 0, 0, amount, maxCount, increment, buyCount)
+}
+
+func (s *Server) consumeVendorStockFor(vendor, item, slot, extendedCost, amount uint32, maxCount int32, increment time.Duration, buyCount uint32) (int32, bool) {
+	return s.consumeVendorStockForGUID(uint64(vendor), item, slot, extendedCost, amount, maxCount, increment, buyCount)
+}
+
+// consumeVendorStockForGUID is Creature::UpdateVendorItemCurrentCount
+// (Creature.cpp:2920-2946): maxcount 0 returns 0 with no entry; a first
+// purchase creates the entry at maxcount - used (floored at 0) with the
+// restock clock at now; later purchases fold elapsed restock first
+// (capped at maxcount, never erased on this arm), subtract floored at 0,
+// and reset lastIncrementTime to now unconditionally. The feasibility
+// refusal (Current < amount) has no C++ twin — BuyItemFromVendorSlot
+// pre-checks GetVendorItemCurrentCount on the single world thread
+// (Player.cpp:21985); Go sessions buy concurrently, so the gate keeps a
+// drained counter from overselling instead of flooring through.
+func (s *Server) consumeVendorStockForGUID(vendorGUID uint64, item, slot, extendedCost, amount uint32, maxCount int32, increment time.Duration, buyCount uint32) (int32, bool) {
+	if maxCount <= 0 {
+		return 0, true
 	}
 	if buyCount == 0 {
 		buyCount = 1
@@ -94,73 +171,26 @@ func (s *Server) currentVendorStockForGUID(vendorGUID uint64, item, slot, extend
 	}
 	key := vendorStockKey{VendorGUID: vendorGUID, Item: item}
 	stock := s.vendorStock[key]
+	now := time.Now()
 	if stock == nil {
-		stock = &vendorStockState{Current: maxCount, Updated: time.Now()}
-		s.vendorStock[key] = stock
+		current := maxCount - int32(amount)
+		if current < 0 {
+			current = 0
+		}
+		s.vendorStock[key] = &vendorStockState{Current: current, Updated: now}
+		return current, true
 	}
-	if stock.Current > maxCount {
-		stock.Current = maxCount
-	}
-	// Creature::GetVendorItemCurrentCount (Creature.cpp:2907):
-	// lastIncrementTime is reset to the current time (ptime), not to the
-	// last increment boundary — the next restock step lands a full
-	// incrtime after the query that observed the increment.
-	applyVendorRestockLocked(stock, maxCount, increment, buyCount, time.Now())
-	return stock.Current
-}
-
-// applyVendorRestockLocked applies pending restock steps to a vendor stock
-// entry under the caller's vendorMu hold. Creature::UpdateVendorItemCurrentCount
-// (Creature.cpp:2936-2944) runs this same arm before subtracting the purchase,
-// so the stock read and the subtract are one atomic step — a restock boundary
-// crossed during buy validation still grants the increments.
-func applyVendorRestockLocked(stock *vendorStockState, maxCount int32, increment time.Duration, buyCount uint32, now time.Time) {
-	if increment > 0 && stock.Current < maxCount {
-		steps := int32(now.Sub(stock.Updated) / increment)
-		if steps > 0 {
-			stock.Current += steps * int32(buyCount)
-			if stock.Current > maxCount {
-				stock.Current = maxCount
-			}
-			stock.Updated = now
+	if vendorRestockElapsed(stock, increment, now) {
+		if vendorRestockReachesMax(stock, maxCount, increment, buyCount, now) {
+			stock.Current = maxCount
+		} else {
+			stock.Current += int32(vendorRestockSteps(stock, increment, now) * int64(buyCount))
 		}
 	}
-}
-
-func (s *Server) consumeVendorStock(vendor, item uint32, amount uint32, maxCount int32, increment time.Duration, buyCount uint32) (int32, bool) {
-	return s.consumeVendorStockForGUID(uint64(vendor), item, 0, 0, amount, maxCount, increment, buyCount)
-}
-
-func (s *Server) consumeVendorStockFor(vendor, item, slot, extendedCost, amount uint32, maxCount int32, increment time.Duration, buyCount uint32) (int32, bool) {
-	return s.consumeVendorStockForGUID(uint64(vendor), item, slot, extendedCost, amount, maxCount, increment, buyCount)
-}
-
-func (s *Server) consumeVendorStockForGUID(vendorGUID uint64, item, slot, extendedCost, amount uint32, maxCount int32, increment time.Duration, buyCount uint32) (int32, bool) {
-	s.vendorMu.Lock()
-	defer s.vendorMu.Unlock()
-	if s.vendorStock == nil {
-		s.vendorStock = make(map[vendorStockKey]*vendorStockState)
-	}
-	key := vendorStockKey{VendorGUID: vendorGUID, Item: item}
-	stock := s.vendorStock[key]
-	if stock == nil {
-		stock = &vendorStockState{Current: maxCount, Updated: time.Now()}
-		s.vendorStock[key] = stock
-	}
-	if stock.Current > maxCount {
-		stock.Current = maxCount
-	}
-	// Creature::UpdateVendorItemCurrentCount (Creature.cpp:2936-2944): pending
-	// restock increments apply BEFORE the purchase subtracts, in one step.
-	now := time.Now()
-	applyVendorRestockLocked(stock, maxCount, increment, buyCount, now)
 	if stock.Current < int32(amount) {
 		return 0, false
 	}
 	stock.Current -= int32(amount)
-	// Creature.cpp:2944: a purchase resets lastIncrementTime to now — the
-	// restock clock restarts from the purchase, it does not continue from
-	// the pre-purchase boundary.
 	stock.Updated = now
 	return stock.Current, true
 }
@@ -221,7 +251,7 @@ func (s *Server) expandedVendorRows(ctx context.Context, vendorEntry uint32) []e
 	}
 	seenPair := make(map[uint64]bool)
 	validRow := func(r expandedVendorRow) bool {
-		if r.item <= 0 || r.maxCount < 0 || (r.maxCount > 0 && r.incrTime == 0) || (r.maxCount == 0 && r.incrTime > 0) {
+		if r.item <= 0 || (r.maxCount > 0 && r.incrTime == 0) || (r.maxCount == 0 && r.incrTime > 0) {
 			return false
 		}
 		if r.extCost != 0 && !checkExtCost(r.extCost) {
@@ -251,6 +281,13 @@ func (s *Server) expandedVendorRows(ctx context.Context, vendorEntry uint32) []e
 			if err := rows.Scan(&r.item, &r.maxCount, &r.incrTime, &r.extCost); err != nil {
 				continue
 			}
+			// LoadVendors/LoadReferenceVendor field widths
+			// (ObjectMgr.cpp:9387-9389, 9437-9439): maxcount reads
+			// GetUInt8, incrtime/ExtendedCost GetUInt32 — a DB
+			// maxcount of 300 stocks 44, -1 stocks 255.
+			r.maxCount = int64(uint8(r.maxCount))
+			r.incrTime = int64(uint32(r.incrTime))
+			r.extCost = int64(uint32(r.extCost))
 			if r.item < 0 {
 				out = append(out, expand(uint32(-r.item))...)
 				continue
@@ -376,6 +413,13 @@ func (s *Server) gameEventVendorRows(ctx context.Context, vendorEntry uint32) []
 		if err := rows.Scan(&r.item, &r.maxCount, &r.incrTime, &r.extCost); err != nil {
 			continue
 		}
+		// GameEventMgr load widths (GameEventMgr.cpp:849-852):
+		// item/maxcount/incrtime/ExtendedCost all GetUInt32 — no
+		// uint8 maxcount truncation on the event arm.
+		r.item = int64(uint32(r.item))
+		r.maxCount = int64(uint32(r.maxCount))
+		r.incrTime = int64(uint32(r.incrTime))
+		r.extCost = int64(uint32(r.extCost))
 		out = append(out, r)
 	}
 	return out

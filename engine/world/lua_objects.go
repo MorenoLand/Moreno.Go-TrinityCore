@@ -4412,7 +4412,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return []any{float32(0)}, nil
 		}
-		targetLevel, targetDetected, ok := s.server.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
+		targetLevel, targetDetected, _, ok := s.server.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
 		if !ok {
 			return nil, fmt.Errorf("GetAttackDistance requires a Unit target")
 		}
@@ -4425,7 +4425,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if motion == nil {
 			return []any{float32(0)}, nil
 		}
-		targetLevel, targetDetected, ok := s.server.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
+		targetLevel, targetDetected, targetMotion, ok := s.server.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
 		if !ok {
 			return nil, fmt.Errorf("GetAggroRange requires a Unit target")
 		}
@@ -4433,7 +4433,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			return []any{float32(0)}, nil
 		}
 		ownDetect := s.server.creatureAuraTypeSum(creatureAuraKeyForMotion(motion), spellAuraModDetectRange)
-		return []any{creatureAggroRange(motion, targetLevel, ownDetect, targetDetected)}, nil
+		return []any{creatureAggroRange(motion, s.server.levelForTargetCreature(targetMotion, motion.Level, targetLevel), ownDetect, targetDetected)}, nil
 	}
 	// SelectVictim is Creature::SelectVictim (Creature.cpp:1194-1258),
 	// the session-creature twin of the handler binding: threat-list

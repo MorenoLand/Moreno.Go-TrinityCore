@@ -89,6 +89,8 @@ type Config struct {
 	PlayerSaveStatsSaveOnlyOnLogout         bool
 	FocusRate                               float64
 	RateHonor                               float64
+	RateCorpseDecayLooted                   float64 // RATE_CORPSE_DECAY_LOOTED (World.cpp:604, "Rate.Corpse.Decay.Looted", default 0.5)
+	WorldBossLevelDiff                      int32   // CONFIG_WORLD_BOSS_LEVEL_DIFF (World.cpp:1121, "WorldBossLevelDiff", default 3)
 	RateRepairCost                          float64
 	RateDropItemPoor                        float64 // CONFIG_RATE_DROP_ITEM_POOR (World.cpp:537, "Rate.Drop.Item.Poor", default 1)
 	RateDropItemNormal                      float64 // CONFIG_RATE_DROP_ITEM_NORMAL (World.cpp:538, "Rate.Drop.Item.Normal", default 1)
@@ -405,6 +407,8 @@ func Default() Config {
 	c.RestInGameRate = 1
 	c.FocusRate = 1
 	c.RateHonor = 1
+	c.RateCorpseDecayLooted = 0.5
+	c.WorldBossLevelDiff = 3
 	c.RateRepairCost = 1
 	c.RateDropItemPoor = 1
 	c.RateDropItemNormal = 1
@@ -633,6 +637,8 @@ func (c *Config) ApplyEnv() {
 	values["MORENOCORE_RATE_REST_OFFLINE_IN_WILDERNESS"] = "Rate.Rest.Offline.InWilderness"
 	values["MORENOCORE_RATE_FOCUS"] = "Rate.Focus"
 	values["MORENOCORE_RATE_HONOR"] = "Rate.Honor"
+	values["MORENOCORE_RATE_CORPSE_DECAY_LOOTED"] = "Rate.Corpse.Decay.Looted"
+	values["MORENOCORE_WORLD_BOSS_LEVEL_DIFF"] = "WorldBossLevelDiff"
 	values["MORENOCORE_RATE_DROP_ITEM_POOR"] = "Rate.Drop.Item.Poor"
 	values["MORENOCORE_RATE_DROP_ITEM_NORMAL"] = "Rate.Drop.Item.Normal"
 	values["MORENOCORE_RATE_DROP_ITEM_UNCOMMON"] = "Rate.Drop.Item.Uncommon"
@@ -1174,6 +1180,10 @@ func (c *Config) set(key, value string) error {
 		return setFloat64(&c.FocusRate, key, value)
 	case "Rate.Honor":
 		return setFloat64(&c.RateHonor, key, value)
+	case "Rate.Corpse.Decay.Looted":
+		return setFloat64(&c.RateCorpseDecayLooted, key, value)
+	case "WorldBossLevelDiff":
+		return setInt32(&c.WorldBossLevelDiff, key, value)
 	case "Rate.Drop.Item.Poor":
 		return setFloat64(&c.RateDropItemPoor, key, value)
 	case "Rate.Drop.Item.Normal":

@@ -52221,7 +52221,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			// (negative levelDiff boosts it, like C++), reading
 			// GetLevelForTarget(caster) — a world boss reads as
 			// casterLevel+3 (levelForTargetCreature), not its raw level.
-			takenCritBonus -= float64(int32(levelForTargetCreature(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), uint32(tickCaster.player.Level), uint32(target.Level)))-int32(tickCaster.player.Level)) * 0.7
+			takenCritBonus -= float64(int32(s.server.levelForTargetCreature(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), uint32(tickCaster.player.Level), uint32(target.Level)))-int32(tickCaster.player.Level)) * 0.7
 			// Unit::SpellCritChanceTaken (Unit.cpp:7236-7341): scripted
 			// taken arms — Shatter/Shadowburn/Renewed Hope/Fire Blast/
 			// Faerie Fire/Insect Swarm/Exorcism/Lava Burst.
@@ -52552,7 +52552,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			// victims suppress crit by 0.7% per level above the caster,
 			// reading GetLevelForTarget(caster) — a world boss reads as
 			// casterLevel+3 (levelForTargetCreature), not its raw level.
-			takenCritBonus -= float64(int32(levelForTargetCreature(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), uint32(tickCaster.player.Level), uint32(target.Level)))-int32(tickCaster.player.Level)) * 0.7
+			takenCritBonus -= float64(int32(s.server.levelForTargetCreature(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), uint32(tickCaster.player.Level), uint32(target.Level)))-int32(tickCaster.player.Level)) * 0.7
 			// Unit::SpellCritChanceTaken (Unit.cpp:7236-7341): the scripted
 			// taken arms (Shatter/Shadowburn/Renewed Hope/Fire Blast/
 			// Faerie Fire/Insect Swarm/Exorcism/Lava Burst) are NOT gated
@@ -52971,7 +52971,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			// (negative levelDiff boosts it, like C++), reading
 			// GetLevelForTarget(caster) — a world boss reads as
 			// casterLevel+3 (levelForTargetCreature), not its raw level.
-			takenCritBonus -= float64(int32(levelForTargetCreature(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), uint32(tickCaster.player.Level), uint32(target.Level)))-int32(tickCaster.player.Level)) * 0.7
+			takenCritBonus -= float64(int32(s.server.levelForTargetCreature(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), uint32(tickCaster.player.Level), uint32(target.Level)))-int32(tickCaster.player.Level)) * 0.7
 			// Unit::SpellCritChanceTaken (Unit.cpp:7236-7341): scripted
 			// taken arms — Shatter/Shadowburn/Renewed Hope/Fire Blast/
 			// Faerie Fire/Insect Swarm/Exorcism/Lava Burst.

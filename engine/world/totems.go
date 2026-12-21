@@ -2036,7 +2036,7 @@ func (s *session) sentryTotemPing(def TotemDef, totem *activeTotem) {
 		if math.Abs(float64(totem.Z)-float64(m.Z)) > 3.0+totemReach+victimReach {
 			continue
 		}
-		if noGrayAggroBlocked(uint32(m.Level), uint32(s.player.Level), s.server.Config.NoGrayAggroAbove, s.server.Config.NoGrayAggroBelow) {
+		if noGrayAggroBlocked(s.server.levelForTargetCreature(m, uint32(s.player.Level), m.Level), uint32(s.player.Level), s.server.Config.NoGrayAggroAbove, s.server.Config.NoGrayAggroBelow) {
 			continue
 		}
 		if !s.server.hasLineOfSight(totem.Map, totem.X, totem.Y, totem.Z, m.X, m.Y, m.Z) {

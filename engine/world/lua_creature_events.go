@@ -6624,7 +6624,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// the caller's map/instance; an unresolvable target errors, the Eluna
 	// CHECKOBJ twin.
 	methods["GetAttackDistance"] = func(ctx context.Context, args []any) ([]any, error) {
-		targetLevel, targetDetected, ok := s.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
+		targetLevel, targetDetected, _, ok := s.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
 		if !ok {
 			return nil, fmt.Errorf("GetAttackDistance requires a Unit target")
 		}
@@ -6634,7 +6634,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// the pet-only variant via creatureAggroRange; non-pets read 0, the
 	// C++ Default arm. Go approximates IsPet with a nonzero OwnerGUID.
 	methods["GetAggroRange"] = func(ctx context.Context, args []any) ([]any, error) {
-		targetLevel, targetDetected, ok := s.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
+		targetLevel, targetDetected, targetMotion, ok := s.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
 		if !ok {
 			return nil, fmt.Errorf("GetAggroRange requires a Unit target")
 		}
@@ -6645,7 +6645,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return []any{float32(0)}, nil
 		}
 		ownDetect := s.creatureAuraTypeSum(creatureAuraKeyForMotion(motion), spellAuraModDetectRange)
-		return []any{creatureAggroRange(motion, targetLevel, ownDetect, targetDetected)}, nil
+		return []any{creatureAggroRange(motion, s.levelForTargetCreature(targetMotion, motion.Level, targetLevel), ownDetect, targetDetected)}, nil
 	}
 	// SelectVictim is Creature::SelectVictim (Creature.cpp:1194-1258): the
 	// threat-list current victim when the creature can have a threat list,

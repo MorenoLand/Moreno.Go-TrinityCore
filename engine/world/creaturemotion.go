@@ -3779,6 +3779,17 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 		// runs at spawn: the addon row seeds the live motion below and
 		// the hover Z bump rides the same row (bytes1 arm).
 		s.applyCreatureMovementOverride(ctx, &st, guid)
+		// Creature::GetScriptId (Creature.cpp:2872-2879): the spawn
+		// row's ScriptName wins over the template's, so the banked
+		// ScriptName (GetScriptName/GetScriptId, BossAI selection)
+		// carries the override from spawn. Temp summons bypass this
+		// funnel or carry no creature row, reading no override.
+		if s.WorldStore != nil && s.WorldStore.DB != nil && guid != 0 {
+			var spawnScriptName string
+			if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ScriptName, '') FROM creature WHERE guid = ? AND id = ?", guid, entry).Scan(&spawnScriptName); err == nil && spawnScriptName != "" {
+				st.ScriptName = spawnScriptName
+			}
+		}
 		addon := s.loadCreatureAddonRow(ctx, guid, entry)
 		spawnZ := z + s.creatureHoverSpawnOffset(mapID, x, y, z, st.MoveGround, st.MoveFlight, st.HoverHeight, st.FlagsExtra, addon.Bytes1)
 		// Creature::InitEntry (Creature.cpp:542-543): a RANDOM default
@@ -3857,10 +3868,15 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			CreatureType:        st.CreatureType,
 			AIName:              st.AIName,
 			ScriptName:          st.ScriptName,
-			Name:                st.Name,
-			BaseScale:           st.Scale,
-			DisplayID:           st.Model, // UNIT_FIELD_DISPLAYID init: template-native display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
-			NativeDisplayID:     st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model; Lua SetNativeDisplayId overrides, seatCreatureEntry re-seats on entry change
+			// Creature::LoadFromDB (Creature.cpp:651): the last-used
+			// script id is banked at load, so the first gossip select
+			// after spawn never trips the reload guard.
+			LastUsedScriptID:      scriptIDForName(st.ScriptName),
+			LastUsedScriptIDKnown: true,
+			Name:                  st.Name,
+			BaseScale:             st.Scale,
+			DisplayID:             st.Model, // UNIT_FIELD_DISPLAYID init: template-native display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
+			NativeDisplayID:       st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model; Lua SetNativeDisplayId overrides, seatCreatureEntry re-seats on entry change
 		}
 		// Creature::Create (Creature.cpp:1180-1181): the template
 		// IGNORE_PATHFINDING extra adds UNIT_STATE_IGNORE_PATHFINDING
@@ -4141,6 +4157,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				ReactState:          st.ReactState,
 				ReactStateKnown:     st.ReactStateKnown,
 				CreatureType:        st.CreatureType,
+				AIName:              st.AIName,
 				Name:                name,
 				ScriptName:          scriptName,
 				// Creature::LoadFromDB (Creature.cpp:651): the last-used
@@ -4885,7 +4902,8 @@ func (s *Server) creatureNeutralToAll(faction uint32) bool {
 // victims carry no spell-band model; the home gate's charmer/owner
 // arm measures from a resolvable owner motion, else the caller home;
 // the NPC-bot GM-controlled faction-35 arm is vacuous (no bots in
-// the motion map); GetLevelForTarget is the identity (Unit.h:845).
+// the motion map); GetLevelForTarget reads the world-boss arm
+// (Creature.cpp:2849-2860) on both sides of the gray-aggro check.
 // creatureBossBoundaryOK mirrors BossAI::CanAIAttack
 // (ScriptedCreature.cpp:591-594) via Creature::CanCreatureAttack
 // (Creature.cpp:2571-2574): a boss stops attacking the instant its
@@ -5071,9 +5089,10 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 	if !s.creatureSightHomeDistanceOK(caller, target.x, target.y, target.z, target.combatReach) {
 		return false
 	}
-	// No aggro from gray creatures (Creature.cpp:2000-2013 via
-	// noGrayAggroBlocked); GetLevelForTarget is the identity.
-	if noGrayAggroBlocked(target.level, caller.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) {
+	// No aggro from gray creatures (Creature.cpp:1993, 2000-2013 via
+	// noGrayAggroBlocked): both sides read GetLevelForTarget, so a
+	// world-boss caller (or target) reads opponent level + diff.
+	if noGrayAggroBlocked(s.levelForTargetCreature(target.victim, caller.Level, target.level), s.levelForTargetCreature(caller, target.level, caller.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) {
 		return false
 	}
 	// CanStartAttack itself carries no CanSeeOrDetect leg: the
@@ -5193,23 +5212,25 @@ func creatureAggroRange(motion *creatureMotion, targetLevel uint32, ownDetect, t
 }
 
 // creatureDistanceTarget resolves a Lua Unit argument for the distance
-// reads: the target's level and SPELL_AURA_MOD_DETECTED_RANGE total, on
-// the caller's map/instance. ok=false is the Eluna CHECKOBJ failure twin.
-func (s *Server) creatureDistanceTarget(args []any, mapID, instanceID uint32) (uint32, int32, bool) {
+// reads: the target's level, SPELL_AURA_MOD_DETECTED_RANGE total, and
+// motion (nil for a player target), on the caller's map/instance.
+// ok=false is the Eluna CHECKOBJ failure twin. The level is the raw
+// GetLevel; GetAggroRange callers fold GetLevelForTarget over the motion.
+func (s *Server) creatureDistanceTarget(args []any, mapID, instanceID uint32) (uint32, int32, *creatureMotion, bool) {
 	if s == nil || len(args) < 1 {
-		return 0, 0, false
+		return 0, 0, nil, false
 	}
 	targetGUID := luaObjectGUID(args[0])
 	if targetGUID == 0 {
-		return 0, 0, false
+		return 0, 0, nil, false
 	}
 	if sess := s.findSessionByGUID(targetGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
-		return uint32(sess.player.Level), sess.totalAuraModifier(spellAuraModDetectedRange), true
+		return uint32(sess.player.Level), sess.totalAuraModifier(spellAuraModDetectedRange), nil, true
 	}
 	if target := s.findCreatureMotion(mapID, instanceID, targetGUID); target != nil {
-		return target.Level, s.creatureAuraTypeSum(creatureAuraKeyForMotion(target), spellAuraModDetectedRange), true
+		return target.Level, s.creatureAuraTypeSum(creatureAuraKeyForMotion(target), spellAuraModDetectedRange), target, true
 	}
-	return 0, 0, false
+	return 0, 0, nil, false
 }
 
 // aiThreatCandidate is one filtered victim for selectAIThreatTarget.
@@ -17647,7 +17668,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if p.Sess != nil && p.Sess.player != nil && p.Sess.player.CombatReach > 0 {
 			victimReach = p.Sess.player.CombatReach
 		}
-		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), motion.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, p.X, p.Y, p.Z) {
+		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), s.levelForTargetCreature(motion, uint32(p.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, p.X, p.Y, p.Z) {
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "player_guid", p.GUID, "player_zone", p.Sess.player.Zone)
 			// Eluna CREATURE_EVENT_ON_MOVE_IN_LOS (27): a boolean true vetoes
 			// the default aggro engage, mirroring ElunaCreatureAI::
@@ -17919,7 +17940,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if victim.CombatReach > 0 {
 				victimReach = victim.CombatReach
 			}
-			if !canCreatureStartAttack(motion, victimPos, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(uint32(victim.Level), motion.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {
+			if !canCreatureStartAttack(motion, victimPos, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(s.levelForTargetCreature(victim, motion.Level, uint32(victim.Level)), s.levelForTargetCreature(motion, uint32(victim.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {
 				continue
 			}
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "victim_guid", victim.GUID, "victim_entry", victim.Entry)

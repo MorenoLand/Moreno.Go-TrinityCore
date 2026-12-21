@@ -496,23 +496,36 @@ func (s *Server) processCreatureCorpseRemovals(ctx context.Context, now time.Tim
 	}
 }
 
+// lootedCorpseDecaySeconds is the AllLootRemovedFromCorpse removal
+// offset (Creature.cpp:2844): uint32(m_corpseDelay *
+// RATE_CORPSE_DECAY_LOOTED), float32 arithmetic truncated toward zero.
+// A non-positive rate reads 0 (the C++ conversion of a negative product
+// is undefined; no shipped config sets one).
+func lootedCorpseDecaySeconds(corpseDelay uint32, rate float64) uint32 {
+	if rate <= 0 {
+		return 0
+	}
+	return uint32(float32(corpseDelay) * float32(rate))
+}
+
 // applyCorpseDecay applies one AllLootRemovedFromCorpse shortening to a
-// respawn record: removal moves to now + corpseDelay/2 (now itself for
-// skinning loot, which despawns on the next update) and respawn pushes to
-// max(new removal + respawnDelay, old respawn). Already-removed corpses
-// are untouched, and a shortening never extends a removal.
-func applyCorpseDecay(respawn *creatureRespawn, now time.Time, skinning bool) {
-	if respawn == nil || respawn.CorpseRemoved || respawn.CorpseRemoveAt.IsZero() || !respawn.CorpseRemoveAt.After(now) || respawn.CorpseDelay == 0 {
+// respawn record (Creature.cpp:2835-2847): removal moves to now +
+// corpseDelay * RATE_CORPSE_DECAY_LOOTED (now itself for skinning loot,
+// which despawns on the next update) and respawn pushes to max(new
+// removal + respawnDelay, old respawn). The assignment is unconditional
+// once the corpse-remove time is still ahead — looting late in the decay
+// window extends the removal past the original time, exactly as C++
+// writes m_corpseRemoveTime without a shortening check, and a zero
+// corpse delay removes at once.
+func applyCorpseDecay(respawn *creatureRespawn, now time.Time, skinning bool, decayRate float64) {
+	if respawn == nil || respawn.CorpseRemoved || respawn.CorpseRemoveAt.IsZero() || !respawn.CorpseRemoveAt.After(now) {
 		return
 	}
 	var newRemove time.Time
 	if skinning {
 		newRemove = now
 	} else {
-		newRemove = now.Add(time.Duration(respawn.CorpseDelay/2) * time.Second)
-	}
-	if !newRemove.Before(respawn.CorpseRemoveAt) {
-		return
+		newRemove = now.Add(time.Duration(lootedCorpseDecaySeconds(respawn.CorpseDelay, decayRate)) * time.Second)
 	}
 	respawn.CorpseRemoveAt = newRemove
 	if pushed := newRemove.Add(time.Duration(respawn.RespawnDelay) * time.Second); pushed.After(respawn.At) {
@@ -522,8 +535,9 @@ func applyCorpseDecay(respawn *creatureRespawn, now time.Time, skinning bool) {
 
 // applyAllLootRemovedFromCorpse ports Creature::AllLootRemovedFromCorpse
 // (Creature.cpp:2827-2847) for a fully-looted corpse release: the corpse
-// removal shortens to now + corpseDelay * RATE_CORPSE_DECAY_LOOTED (0.5
-// default, World.cpp:604) and respawn pushes to max(new removal +
+// removal shortens to now + corpseDelay * RATE_CORPSE_DECAY_LOOTED
+// (Rate.Corpse.Decay.Looted, default 0.5, World.cpp:604) and respawn
+// pushes to max(new removal +
 // respawnDelay, old respawn). The record lookup is itself the dead
 // gate: only deaths create a record, so a live pickpocketed creature's
 // release is a no-op here. Called from the DoLootRelease fully-looted
@@ -540,14 +554,14 @@ func (s *Server) applyAllLootRemovedFromCorpse(now time.Time, dbGUID, mapID, ins
 				continue
 			}
 			if r, ok := respawns[dbGUID]; ok {
-				applyCorpseDecay(&r, now, skinning)
+				applyCorpseDecay(&r, now, skinning, s.Config.RateCorpseDecayLooted)
 				respawns[dbGUID] = r
 			}
 		}
 		return
 	}
 	if r, ok := s.creatureRespawns[dbGUID]; ok {
-		applyCorpseDecay(&r, now, skinning)
+		applyCorpseDecay(&r, now, skinning, s.Config.RateCorpseDecayLooted)
 		s.creatureRespawns[dbGUID] = r
 	}
 }
@@ -2826,7 +2840,8 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 	// AllLootRemovedFromCorpse at death when the victim's loot is already
 	// fully taken (a pickpocketed creature): the stash captured by
 	// recordCreatureKillLoot/onCreatureKilled shortens this record's
-	// removal to death + corpseDelay/2, with the respawn push of
+	// removal to death + corpseDelay * RATE_CORPSE_DECAY_LOOTED, with
+	// the respawn push of
 	// applyAllLootRemovedFromCorpse.
 	corpseDelay := s.creatureCorpseDelaySeconds(ctx, uint32(entry))
 	preDeathLooted := false
@@ -2855,7 +2870,7 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 		respawnAt = respawnAt.Add(time.Duration(corpseDelay) * time.Second)
 	}
 	if preDeathLooted {
-		corpseRemoveAt = now.Add(time.Duration(corpseDelay/2) * time.Second)
+		corpseRemoveAt = now.Add(time.Duration(lootedCorpseDecaySeconds(corpseDelay, s.Config.RateCorpseDecayLooted)) * time.Second)
 		if pushed := corpseRemoveAt.Add(time.Duration(seconds) * time.Second); pushed.After(respawnAt) {
 			respawnAt = pushed
 		}
@@ -3029,7 +3044,7 @@ func (s *Server) scheduleInstanceCreatureRespawn(ctx context.Context, target com
 		respawnAt = respawnAt.Add(time.Duration(corpseDelay) * time.Second)
 	}
 	if preDeathLooted {
-		corpseRemoveAt = now.Add(time.Duration(corpseDelay/2) * time.Second)
+		corpseRemoveAt = now.Add(time.Duration(lootedCorpseDecaySeconds(corpseDelay, s.Config.RateCorpseDecayLooted)) * time.Second)
 		if pushed := corpseRemoveAt.Add(time.Duration(seconds) * time.Second); pushed.After(respawnAt) {
 			respawnAt = pushed
 		}
