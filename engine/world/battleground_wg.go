@@ -1342,7 +1342,7 @@ func (wg *wgBattlegroundState) HandlePromotion(s *Server, killerGUID uint64, kil
 				// sender is the promoted player (srcPlr = killer), hence
 				// killerGUID as both source GUID and whisper target.
 				// Instance 0 is the open-world Northrend instance.
-				s.broadcastCreatureTalk(context.Background(), WGMapID, 0, killerGUID, WGCreatureStalker, sess.player.Name, WGTextRankCorporal, killerGUID)
+				s.broadcastCreatureTalkRepeat(context.Background(), WGMapID, 0, killerGUID, 0, WGCreatureStalker, sess.player.Name, WGTextRankCorporal, killerGUID)
 			}
 		} else if sess := s.findSessionByGUID(killerGUID); sess != nil {
 			// PromotePlayer's per-kill CastSpell (BattlefieldWG.cpp:1036):
@@ -1362,7 +1362,7 @@ func (wg *wgBattlegroundState) HandlePromotion(s *Server, killerGUID uint64, kil
 				sess.applyAura(WGSpellLieutenant)
 				// PromotePlayer's stalker SendChat (BattlefieldWG.cpp:1042),
 				// same row-driven path as the Corporal arm above.
-				s.broadcastCreatureTalk(context.Background(), WGMapID, 0, killerGUID, WGCreatureStalker, sess.player.Name, WGTextRankFirstLieutenant, killerGUID)
+				s.broadcastCreatureTalkRepeat(context.Background(), WGMapID, 0, killerGUID, 0, WGCreatureStalker, sess.player.Name, WGTextRankFirstLieutenant, killerGUID)
 			}
 		} else if sess := s.findSessionByGUID(killerGUID); sess != nil {
 			// Same per-kill stack arm as the Recruit leg above

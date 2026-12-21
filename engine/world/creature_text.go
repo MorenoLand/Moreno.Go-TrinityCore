@@ -47,6 +47,7 @@ type creatureTextRepeatKey struct {
 	MapID      uint32
 	InstanceID uint32
 	GUID       uint64
+	Entry      uint32
 	Group      uint8
 }
 
@@ -136,7 +137,10 @@ func (s *Server) creatureTextGroups(ctx context.Context, entry uint32) map[uint8
 // on selection, like C++ line 275 (SetTextRepeatId, which appends
 // only a new id).
 func (mgr *creatureTextMgr) pickCreatureTextRow(key creatureTextRepeatKey, list []CreatureText) CreatureText {
-	if mgr == nil || len(list) == 0 {
+	if len(list) == 0 {
+		return CreatureText{}
+	}
+	if mgr == nil {
 		return list[0]
 	}
 	pool := list
@@ -200,6 +204,16 @@ func (mgr *creatureTextMgr) pickCreatureTextRow(key creatureTextRepeatKey, list 
 
 // broadcastCreatureTalk emits sound, emote, and chat message matching TrinityCore CreatureTextMgr::SendChat.
 func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID uint32, creatureGUID uint64, entry uint32, creatureName string, groupID uint8, whisperTarget uint64) {
+	s.broadcastCreatureTalkRepeat(ctx, mapID, instanceID, creatureGUID, creatureGUID, entry, creatureName, groupID, whisperTarget)
+}
+
+// broadcastCreatureTalkRepeat is broadcastCreatureTalk with the
+// m_textRepeat cycle keyed on repeatGUID instead of the sender:
+// SendChat's repeat state lives on the source creature
+// (Creature.cpp:3389-3416) even when srcPlr makes the packet carry
+// a player (CreatureTextMgr.cpp:229-275), so a shared source with
+// per-player senders (the WG stalker) cycles once for everyone.
+func (s *Server) broadcastCreatureTalkRepeat(ctx context.Context, mapID, instanceID uint32, creatureGUID, repeatGUID uint64, entry uint32, creatureName string, groupID uint8, whisperTarget uint64) {
 	if s == nil || entry == 0 {
 		return
 	}
@@ -212,7 +226,7 @@ func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID ui
 		return
 	}
 
-	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: mapID, InstanceID: instanceID, GUID: creatureGUID, Group: groupID}, list)
+	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: mapID, InstanceID: instanceID, GUID: repeatGUID, Entry: entry, Group: groupID}, list)
 
 	msg := chosen.Text
 	if strings.Contains(msg, "%s") {
@@ -342,7 +356,7 @@ func (s *Server) broadcastCreatureTalkAsPlayer(ctx context.Context, motion *crea
 	if len(list) == 0 {
 		return
 	}
-	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID, Group: groupID}, list)
+	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID, Entry: motion.Entry, Group: groupID}, list)
 	msg := chosen.Text
 	if strings.Contains(msg, "%s") {
 		msg = fmt.Sprintf(msg, sess.player.Name)

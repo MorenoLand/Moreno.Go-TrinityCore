@@ -835,8 +835,7 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 			// DealDamage engage dismounts and re-homes (Unit::DealDamage
 			// :906 AddThreat -> JustStartedThreateningMe -> EngagementStart).
 			if !wasInCombat {
-				atEngageDismount(m)
-				atEngageSetHomePosition(m)
+				creatureAtEngage(m)
 			}
 			if switched && newVictim != m.TargetGUID {
 				m.TargetGUID = newVictim

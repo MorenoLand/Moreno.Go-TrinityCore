@@ -3416,8 +3416,7 @@ func (s *Server) creatureDoZoneInCombat(mapID, instanceID uint32, guid uint64) {
 			return
 		}
 		if !wasInCombat {
-			atEngageDismount(m)
-			atEngageSetHomePosition(m)
+			creatureAtEngage(m)
 		}
 		m.InCombat = true
 	}

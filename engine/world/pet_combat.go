@@ -12311,8 +12311,7 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 			// EngagementStart). The tail triggerCreatureAggro below cannot
 			// fire them, since InCombat is already true by then.
 			if !wasInCombat && !step1Gate {
-				atEngageDismount(targetMotion)
-				atEngageSetHomePosition(targetMotion)
+				creatureAtEngage(targetMotion)
 			}
 			consumeKillCommandStack(caster)
 			// Unit::DealDamage (Unit.cpp:915-924): rage from damage received;

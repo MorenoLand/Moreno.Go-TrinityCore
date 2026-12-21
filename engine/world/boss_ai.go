@@ -5217,8 +5217,7 @@ func (s *Server) creatureEffectThreat(ctx context.Context, m *creatureMotion, sp
 		// EngagementStart), so the legs run here on the pre-add
 		// engagement state, in C++ order.
 		if !wasInCombat {
-			atEngageDismount(motion)
-			atEngageSetHomePosition(motion)
+			creatureAtEngage(motion)
 		}
 		motion.TargetGUID = victim
 		motion.InCombat = true

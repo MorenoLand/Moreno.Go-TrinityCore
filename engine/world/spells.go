@@ -10443,8 +10443,9 @@ func (s *session) launchTargetFaction(ctx context.Context, targetGUID uint64) (u
 
 // isTargetEngaged mirrors the unit->IsEngaged() arm shared by the launch
 // engage (Spell.cpp:7748) and the hit-time Unit::AtTargetAttacked gate
-// (Unit.cpp:8971): Unit::IsEngaged is IsInCombat (Unit.h:1031) — the
-// player's UNIT_FLAG_IN_COMBAT bit, the creature motion's InCombat.
+// (Unit.cpp:8971): a player reads IsInCombat (Unit.h:1031), a creature
+// the Creature::IsEngaged override (Creature.cpp:3424-3429) via
+// creatureIsEngaged.
 func (s *session) isTargetEngaged(targetGUID uint64) bool {
 	if s == nil || s.server == nil {
 		return false
@@ -10453,7 +10454,7 @@ func (s *session) isTargetEngaged(targetGUID uint64) bool {
 		return targetSess.player.UnitFlags&unitFlagInCombat != 0
 	}
 	if motion := s.findCreatureMotion(targetGUID); motion != nil {
-		return motion.InCombat
+		return creatureIsEngaged(motion)
 	}
 	return false
 }
@@ -28494,8 +28495,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			// tail triggerCreatureAggro below cannot fire them, since
 			// InCombat is already true by then.
 			if !wasInCombat && !step1Gate {
-				atEngageDismount(motion)
-				atEngageSetHomePosition(motion)
+				creatureAtEngage(motion)
 			}
 			motion.Moving = true
 		}
@@ -35720,8 +35720,7 @@ func (s *session) applySpellThreat(ctx context.Context, spell wotlk.Spell, targe
 		// threat-effect engage dismounts and re-homes (Spell::EffectThreat
 		// :3485 AddThreat -> JustStartedThreateningMe -> EngagementStart).
 		if !wasInCombat {
-			atEngageDismount(motion)
-			atEngageSetHomePosition(motion)
+			creatureAtEngage(motion)
 		}
 		motion.TargetGUID = victim
 	}
@@ -54315,8 +54314,7 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 			// above). The tail triggerCreatureAggro below cannot fire them,
 			// since InCombat is already true by then.
 			if !wasInCombat && !step1Gate {
-				atEngageDismount(motion)
-				atEngageSetHomePosition(motion)
+				creatureAtEngage(motion)
 			}
 			motion.Moving = true
 		}

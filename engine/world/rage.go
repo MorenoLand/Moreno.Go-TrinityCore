@@ -444,8 +444,7 @@ func (s *session) applySharedDamageToCreature(ctx context.Context, key creatureA
 		// is a full DealDamage (Unit.cpp:766-788 -> :906 AddThreat ->
 		// JustStartedThreateningMe -> EngagementStart).
 		if !wasInCombat {
-			atEngageDismount(motion)
-			atEngageSetHomePosition(motion)
+			creatureAtEngage(motion)
 		}
 	}
 	killed := share >= motion.Health

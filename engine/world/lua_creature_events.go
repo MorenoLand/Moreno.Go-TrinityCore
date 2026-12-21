@@ -2566,9 +2566,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, nil
 		}
 		// Passive / list-less engagers take the bare seed only:
-		// C++ EngageWithTarget never fires AtEngage/ATTACK_START
-		// for them (PassiveAI never attacks; pets/totems have no
-		// threat list, SetInCombatWith only).
+		// no ATTACK_START, but AtEngage still fires inside
+		// engageWithTargetBare (see its header).
 		s.motionMu.Lock()
 		bare := isCreaturePassive(motion) || !motionCanHaveThreatList(motion)
 		s.motionMu.Unlock()
@@ -10128,6 +10127,7 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	motion.UnitFlags = flags
 	motion.UnitFlags2 = uint32(unitFlags2)
 	motion.DynamicFlags = uint32(dynamicFlags)
+	motion.TemplateDynamicFlags = uint32(dynamicFlags)
 	motion.NPCFlags = uint32(npcFlag)
 	motion.NPCFlagsKnown = true
 	// The remaining template fields re-seat with the entry (Creature.cpp:
@@ -10946,7 +10946,17 @@ func (s *Server) fireCreaturePetSummoned(ctx context.Context, motion *creatureMo
 // ScriptedAI::JustEngagedWith base, so Go discards it. Call after the
 // InCombat mutation, with motionMu released.
 func (s *Server) firePetEnterCombat(ctx context.Context, motion *creatureMotion, targetGUID uint64) {
-	if s == nil || motion == nil || s.Features == nil || s.Features.Scripts == nil {
+	if s == nil || motion == nil {
+		return
+	}
+	// PetAI::JustEnteredCombat -> EngagementStart -> Creature::AtEngage
+	// (PetAI.h:47, Creature.cpp:3431-3453): a fresh pet engage
+	// dismounts and re-homes like any creature; the speed leg rides
+	// the pet tick refresh. Runs scripted or not, ahead of the hook.
+	if !motion.Engaged {
+		creatureAtEngage(motion)
+	}
+	if s.Features == nil || s.Features.Scripts == nil {
 		return
 	}
 	creature := s.luaMotionCreature(motion)
@@ -10973,6 +10983,9 @@ func (s *Server) firePetLeaveCombat(ctx context.Context, motion *creatureMotion)
 	// CombatStop -> AtExitCombat (Unit.cpp:8964): the LEAVE_COMBAT
 	// strip runs on every pet disengage, scripted or not.
 	s.removeCreatureAurasWithInterruptFlags(motion, auraInterruptFlagLeaveCombat)
+	// PetAI::JustExitedCombat -> EngagementOver -> Creature::AtDisengage
+	// (PetAI.h:48, Creature.cpp:3455-3469), after the AtExitCombat strip.
+	creatureAtDisengage(motion)
 	if s.Features == nil || s.Features.Scripts == nil {
 		return
 	}

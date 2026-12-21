@@ -139,7 +139,9 @@ type creatureMotion struct {
 	UnitFlagsKnown        bool // set by the event-surface SetFlag/RemoveFlag(59) bridges; gates the sweep re-affirm so scripted UNIT_FIELD_FLAGS survive until respawn (NPCFlagsKnown precedent)
 	petCombatFlagSent     bool // last derived UNIT_FLAG_PET_IN_COMBAT value the tick reconciler (updatePetCombatFlags) pushed for this creature
 	DynamicFlags          uint32
-	DynamicFlagsKnown     bool // set by the SetFlag/RemoveFlag(79) bridges and the indexed SetUInt32Value(79) twin; gates the sweep re-affirm so scripted UNIT_DYNAMIC_FLAGS survive until respawn (FactionKnown precedent)
+	TemplateDynamicFlags  uint32 // creature_template.dynamicflags, banked at sweep/UpdateEntry for the Creature::AtDisengage reset (Creature.cpp:3460-3461)
+	Engaged               bool   // CreatureAI::_isEngaged (CreatureAI.h:105): set by creatureAtEngage on a fresh engage, cleared by creatureAtDisengage; survives CombatStop/ClearInCombat like C++ (only EngagementOver clears it)
+	DynamicFlagsKnown     bool   // set by the SetFlag/RemoveFlag(79) bridges and the indexed SetUInt32Value(79) twin; gates the sweep re-affirm so scripted UNIT_DYNAMIC_FLAGS survive until respawn (FactionKnown precedent)
 	FlagsExtra            uint32
 	DualWieldOverride     bool // Creature::SetCanDualWield live slot (Creature.cpp:1785-1789, Unit::m_canDualWield); valid only while DualWieldOverrideSet — unset reads the template flags_extra USE_OFFHAND_ATTACK bit InitEntry/UpdateEntry seat it from (Creature.cpp:539/585)
 	DualWieldOverrideSet  bool
@@ -3113,6 +3115,7 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		motion.Assistants = nil
 		motion.AssistQueue = nil
 		motion.InCombat = false
+		creatureAtDisengage(motion)
 		if motion.ThreatMgr != nil {
 			motion.ThreatMgr.ClearThreat()
 		}
@@ -3202,6 +3205,7 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		motion.Health = maxHealth
 		motion.TapPlayerGUID = 0
 		motion.TapGroupID = 0
+		motion.Engaged = false
 		motion.DynamicFlags &^= unitDynFlagTapped | unitDynFlagLootable
 		motion.PlayerDamageReq = motion.Health / 2
 		motion.ScriptRooted = false
@@ -4045,6 +4049,65 @@ func atEngageSetHomePosition(motion *creatureMotion) {
 	motion.HomeO = motion.Orientation
 }
 
+// creatureAtEngage is the lock-free leg set of Creature::AtEngage
+// (Creature.cpp:3431-3453) every fresh-engage site runs: the
+// _isEngaged latch (CreatureAI::EngagementStart, CreatureAI.cpp:
+// 270-280), the dismount leg, and the home-position leg, in C++
+// order. The pet/guardian UpdateSpeed leg (3438-3444) is not here:
+// refreshCreatureRunSpeedMotionFrom takes motionMu and these sites
+// hold it — pets refresh RUN/FLIGHT every tick (pet_combat.go
+// PetAI tail) and the minion-follow borrow reads InCombat live, so
+// the banked rate converges on the next tick; SWIM and guardian
+// rates are the residual. JustEngagedWith and the formation leg
+// stay at the call sites (they need ctx/target). A trigger runs
+// NullCreatureAI, whose JustStartedThreateningMe/JustEnteredCombat
+// are empty (PassiveAI.h:57-58): it never engages, so no leg runs.
+func creatureAtEngage(motion *creatureMotion) {
+	if motion == nil || motion.FlagsExtra&creatureFlagExtraTrigger != 0 {
+		return
+	}
+	motion.Engaged = true
+	atEngageDismount(motion)
+	atEngageSetHomePosition(motion)
+}
+
+// creatureIsEngaged is Creature::IsEngaged (Creature.cpp:3424-3429):
+// the AI _isEngaged latch, false with no AI. Go motions always carry
+// an AI model except triggers (NullCreatureAI never engages). The
+// InCombat leg backstops engage sites that set combat without the
+// AtEngage legs (healing-assist casters, bare SetInCombatWith), so
+// the latch only adds the engaged-but-out-of-combat window C++
+// keeps between CombatStop and EngagementOver.
+func creatureIsEngaged(motion *creatureMotion) bool {
+	if motion == nil || motion.FlagsExtra&creatureFlagExtraTrigger != 0 {
+		return false
+	}
+	return motion.Engaged || motion.InCombat
+}
+
+// creatureAtDisengage is Creature::AtDisengage (Creature.cpp:
+// 3455-3469) minus the pet/guardian UpdateSpeed leg (see
+// creatureAtEngage): the _isEngaged latch clears
+// (CreatureAI::EngagementOver), and a live creature still carrying
+// UNIT_DYNFLAG_TAPPED has UNIT_DYNAMIC_FLAGS overwritten with the
+// template value — the full overwrite, not a tapped clear, so
+// script-set dynamic flags die with it. On the evade funnel the
+// tap reset ahead of it (SetLootRecipient(nullptr) twin) already
+// cleared TAPPED, matching C++ order, so the reset only fires on
+// disengages that skip that leg. The UNIT_STATE_ATTACK_PLAYER
+// clear has no per-creature Go model (lua_worldobject_range.go
+// creatureIsAttackingPlayer note). Caller owns the motion and
+// broadcasts DynamicFlags if it changed.
+func creatureAtDisengage(motion *creatureMotion) {
+	if motion == nil {
+		return
+	}
+	motion.Engaged = false
+	if motion.Health > 0 && motion.DynamicFlags&unitDynFlagTapped != 0 {
+		motion.DynamicFlags = motion.TemplateDynamicFlags
+	}
+}
+
 func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerGUID uint64, fromAttack bool) {
 	playerSess := s.findSessionByGUID(playerGUID)
 	mapID, instanceID := uint32(0), uint32(0)
@@ -4245,11 +4308,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 			// Creature::AtEngage (Creature.cpp:3435-3436): entering
 			// combat dismounts unless the template allows mounted
 			// combat; the home leg (3446-3447) follows in C++ order.
-			atEngageDismount(motion)
-			// Creature::AtEngage (Creature.cpp:3446-3447): the home
-			// position becomes the current position on a waypoint /
-			// point generator or an escorted AI.
-			atEngageSetHomePosition(motion)
+			creatureAtEngage(motion)
 			s.broadcastAIReactionAt(motion.Map, motion.InstanceID, creatureGUID, 2, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 			startPkt := buildAttackStart(creatureGUID, playerGUID)
 			if playerSess != nil {
@@ -7278,8 +7337,7 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 			charmerNew := !m.ThreatMgr.HasThreatEntry(lastCharmer)
 			s.creatureAddThreat(m, lastCharmer, 0, true, charmerSess, charmerMotion)
 			if charmerNew {
-				atEngageDismount(m)
-				atEngageSetHomePosition(m)
+				creatureAtEngage(m)
 			}
 			m.TargetGUID = lastCharmer
 			m.InCombat = true
@@ -10316,6 +10374,11 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	motion.TapPlayerGUID, motion.TapGroupID = 0, 0
 	motion.PlayerDamageReq = motion.MaxHealth / 2
 	motion.DynamicFlags &^= unitDynFlagTapped
+	// CreatureAI::EngagementOver -> Creature::AtDisengage
+	// (CreatureAI.cpp:316, Creature.cpp:3455-3469) closes the evade:
+	// the engaged latch clears; the tapped reset is already spent
+	// by the SetLootRecipient(nullptr) twin above, as in C++.
+	creatureAtDisengage(motion)
 	if s != nil {
 		// Unit::RemoveAurasOnEvade (Unit.cpp:4343-4351): a player-owned or
 		// charmed creature keeps its auras on evade
@@ -11096,6 +11159,7 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 				if !motion.DynamicFlagsKnown {
 					motion.DynamicFlags = uint32(dynamicFlags)
 				}
+				motion.TemplateDynamicFlags = uint32(dynamicFlags)
 				motion.FlagsExtra = uint32(flagsExtra)
 				motion.VisibilityDistType = uint8(visDistType)
 				if !motion.PhaseMaskKnown {
@@ -12737,8 +12801,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 						// 3446-3447): a fresh DealDamage engage dismounts
 						// and re-homes.
 						if !wasInCombat {
-							atEngageDismount(live)
-							atEngageSetHomePosition(live)
+							creatureAtEngage(live)
 						}
 						if switched && newVictim != live.TargetGUID {
 							live.TargetGUID = newVictim
@@ -17732,11 +17795,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// Creature::AtEngage (Creature.cpp:3435-3436): entering
 			// combat dismounts unless the template allows mounted
 			// combat; the home leg (3446-3447) follows in C++ order.
-			atEngageDismount(motion)
-			// Creature::AtEngage (Creature.cpp:3446-3447): the home
-			// position becomes the current position on a waypoint /
-			// point generator or an escorted AI.
-			atEngageSetHomePosition(motion)
+			creatureAtEngage(motion)
 			if motion.ThreatMgr == nil {
 				motion.ThreatMgr = NewThreatManager(motion)
 			}
@@ -17976,8 +18035,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// the dismount leg and the home leg, in C++ order — the
 			// creature-victim arm of this scan ran the full engage
 			// tail without either (tick 376).
-			atEngageDismount(motion)
-			atEngageSetHomePosition(motion)
+			creatureAtEngage(motion)
 			if motion.ThreatMgr == nil {
 				motion.ThreatMgr = NewThreatManager(motion)
 			}

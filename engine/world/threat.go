@@ -3272,9 +3272,13 @@ func (s *Server) engageFriendly(motion *creatureMotion, sess *session, vm *creat
 // engageWithTargetBare is Unit::EngageWithTarget (Unit.cpp:8429-8438)
 // without the AttackStart funnel: CanHaveThreatList seeds 0.0f threat,
 // otherwise plain SetInCombatWith (both sides enter combat). Used for
-// passive and list-less (pet/totem/minion) engagers, where C++ never
-// fires AtEngage/JustEngagedWith/ATTACK_START (PassiveAI never
-// attacks; list-less units have no AI engagement).
+// passive and list-less (pet/totem/minion) engagers. No ATTACK_START
+// fires, but AtEngage does: a passive engager's threat seed runs
+// JustStartedThreateningMe (CreatureAI.h:124 — PassiveAI does not
+// override it) and a list-less engager's combat entry runs
+// JustEnteredCombat (CreatureAI.cpp:208-212); only NullCreatureAI
+// (trigger) suppresses both. The victim side engages only when
+// list-less, by the same JustEnteredCombat leg.
 func (s *Server) engageWithTargetBare(ctx context.Context, motion *creatureMotion, targetGUID uint64) {
 	if s == nil || motion == nil || targetGUID == 0 || targetGUID == motion.GUID {
 		return
@@ -3303,8 +3307,14 @@ func (s *Server) engageWithTargetBare(ctx context.Context, motion *creatureMotio
 		}
 		s.creatureAddThreat(motion, targetGUID, 0.0, true, sess, vm)
 	}
+	if !motion.InCombat {
+		creatureAtEngage(motion)
+	}
 	motion.InCombat = true
 	if vm != nil {
+		if !vm.InCombat && !motionCanHaveThreatList(vm) {
+			creatureAtEngage(vm)
+		}
 		vm.InCombat = true
 	}
 	s.motionMu.Unlock()

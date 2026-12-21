@@ -844,8 +844,7 @@ func (s *Server) addCreatureInitialNegativeThreat(caster *creatureMotion, target
 	// EngagementStart, Creature.cpp:3435-3436, 3446-3447): a zero or
 	// negative add still creates the ref and engages.
 	if !wasInCombat {
-		atEngageDismount(motion)
-		atEngageSetHomePosition(motion)
+		creatureAtEngage(motion)
 	}
 	if switched && newVictim != motion.TargetGUID {
 		motion.TargetGUID = newVictim
@@ -923,8 +922,7 @@ func (s *session) addInitialNegativeThreatLocked(targetGUID uint64, amount float
 	// (ThreatManager::AddThreat -> JustStartedThreateningMe ->
 	// EngagementStart, Creature.cpp:3435-3436, 3446-3447).
 	if !wasInCombat {
-		atEngageDismount(motion)
-		atEngageSetHomePosition(motion)
+		creatureAtEngage(motion)
 	}
 	if switched && newVictim != motion.TargetGUID {
 		motion.TargetGUID = newVictim
@@ -1030,8 +1028,7 @@ func (s *session) addDrainGainThreat(targetGUID uint64, auraSpellID uint32, tick
 	// engage (ThreatManager::AddThreat -> JustStartedThreateningMe ->
 	// EngagementStart, Creature.cpp:3435-3436, 3446-3447).
 	if !wasInCombat {
-		atEngageDismount(motion)
-		atEngageSetHomePosition(motion)
+		creatureAtEngage(motion)
 	}
 	if switched && newVictim != motion.TargetGUID {
 		motion.TargetGUID = newVictim
@@ -1107,8 +1104,7 @@ func (s *Server) addCreatureDrainGainThreat(caster *creatureMotion, targetGUID u
 	// engage (ThreatManager::AddThreat -> JustStartedThreateningMe ->
 	// EngagementStart, Creature.cpp:3435-3436, 3446-3447).
 	if !wasInCombat {
-		atEngageDismount(motion)
-		atEngageSetHomePosition(motion)
+		creatureAtEngage(motion)
 	}
 	if switched && newVictim != motion.TargetGUID {
 		motion.TargetGUID = newVictim

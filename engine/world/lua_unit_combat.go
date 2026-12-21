@@ -309,8 +309,7 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 		// Unit::Attack (Unit.cpp:5734) engages wild creatures via
 		// EngageWithTarget -> AddThreat, so a fresh Attack dismounts and
 		// re-homes (Creature::AtEngage, Creature.cpp:3435-3436, 3446-3447).
-		atEngageDismount(motion)
-		atEngageSetHomePosition(motion)
+		creatureAtEngage(motion)
 	}
 	emoteCleared := false
 	if engageTail && motion.EmoteState != 0 {

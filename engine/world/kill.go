@@ -784,14 +784,20 @@ func (s *Server) adjustCreatureKillXP(ctx context.Context, target combatTarget, 
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
 		_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(type, 0), COALESCE(rank, 0), COALESCE(ExperienceModifier, 1), COALESCE(flags_extra, 0) FROM creature_template WHERE entry = ?", creatureEntry).Scan(&creatureType, &rank, &experienceModifier, &flagsExtra)
 	}
-	if uint32(creatureType) == creatureTypeCritter || uint32(creatureType) == creatureTypeTotem || uint32(flagsExtra)&creatureFlagExtraNoXPAtKill != 0 {
+	// Creature::CanGiveExperience (Creature.cpp:3416-3422): critter
+	// is the template type, but pet and totem are the unit-type-mask
+	// bits (Unit.h:839-841) — a DB-spawned type-11 creature that is
+	// not a Totem object still gives XP, and a summoned totem whose
+	// template type is not 11 (lightwell) does not. PetID alone is
+	// the IsPet twin; the owner link is not part of the mask.
+	if uint32(creatureType) == creatureTypeCritter || uint32(flagsExtra)&creatureFlagExtraNoXPAtKill != 0 {
 		return 0
 	}
 	s.motionMu.Lock()
 	motion := s.findCreatureMotionLocked(target.Map, target.InstanceID, target.GUID)
-	isPet := motion != nil && motion.PetID != 0 && motion.OwnerGUID != 0
+	isPetOrTotem := motion != nil && (motionIsPet(motion) || motion.IsTotem)
 	s.motionMu.Unlock()
-	if isPet {
+	if isPetOrTotem {
 		return 0
 	}
 	multiplier := float32(1)

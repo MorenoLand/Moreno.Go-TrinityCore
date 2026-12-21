@@ -398,12 +398,12 @@ func (s *Server) removeFormationMember(ctx context.Context, motion *creatureMoti
 // engages; FLAG_LEADER_ASSISTS_MEMBER (0x2) makes the leader engage when a
 // member engages (FLAG_MEMBERS_ASSIST_MEMBER, 0x3, is both). Each assist
 // mirrors Unit::EngageWithTarget (Unit.cpp:8429-8438): a zero-threat seed
-// plus combat state. Like C++, assisted engages never cascade —
-// EngageWithTarget does not run AtEngage, so no _engaging recursion guard
-// is needed. Members already fighting the same target are skipped (C++'s
-// AddThreat is idempotent; Go's explicit attack-start broadcast is not).
-// The charm re-engage path deliberately does not call this: its C++ owner
-// is Unit::EngageWithTarget, which never runs AtEngage/MemberEngagingTarget.
+// plus combat state, and the assisted member's AtEngage legs below.
+// Assisted engages never cascade: C++'s _engaging guard
+// (CreatureGroups.cpp:229-231) blocks the recursive
+// MemberEngagingTarget, and this loop never recurses. Members already
+// fighting the same target are skipped (C++'s AddThreat is idempotent;
+// Go's explicit attack-start broadcast is not).
 func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotion, targetGUID uint64) {
 	if s == nil || motion == nil || targetGUID == 0 {
 		return
@@ -471,8 +471,7 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 		// ::EngagementStart is _isEngaged-guarded), so the legs ride the
 		// pre-add engagement state.
 		if !wasInCombat {
-			atEngageDismount(member)
-			atEngageSetHomePosition(member)
+			creatureAtEngage(member)
 		}
 		member.TargetGUID = targetGUID
 		member.InCombat = true
@@ -548,7 +547,7 @@ func (s *Server) canFormationLeaderStartMoving(ctx context.Context, motion *crea
 			if m.Moving && time.Now().Before(m.MoveEnds) && m.ScriptMoveType != 0 {
 				returningHome = m.ScriptMoveType == movementGeneratorHome
 			}
-			if m.Health > 0 && (m.InCombat || returningHome) {
+			if m.Health > 0 && (creatureIsEngaged(m) || returningHome) {
 				return false
 			}
 			break

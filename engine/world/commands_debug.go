@@ -1350,7 +1350,7 @@ func (s *session) debugThreatTarget() (name string, guid uint64, alive, engaged 
 		return "", 0, false, false, nil
 	}
 	if m := s.debugSelectedCreatureMotion(); m != nil {
-		return m.Name, m.GUID, m.Health != 0, m.InCombat, m
+		return m.Name, m.GUID, m.Health != 0, creatureIsEngaged(m), m
 	}
 	if s.selection != 0 {
 		if ts := s.server.playerSessionForGUID(s.selection); ts != nil && ts.player != nil {
