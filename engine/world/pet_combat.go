@@ -2097,7 +2097,9 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 // the per-target Creature::GetAggroRange (Creature.cpp:3130-3174 — 20
 // minus the target-minus-pet level difference, clamped [10, 45], plus
 // both detect-range aura terms, via creatureAggroRange),
-// IsValidAttackTarget, line of sight, and no civilians. The nearest
+// IsValidAttackTarget, line of sight, and no civilians. The distance
+// leg is IsWithinDistInMap (Object.h:357 defaults): 3D, same phase,
+// and both combat reaches added to the aggro range. The nearest
 // passing candidate wins across players and creatures; the old fixed
 // 15.0 yd 2D scan ignored its players argument, used any-different-faction
 // instead of IsHostileTo, and returned the first map-iteration hit with
@@ -2109,10 +2111,10 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 	ownDetect := s.creatureAuraTypeSum(creatureAuraKeyForMotion(pet), spellAuraModDetectRange)
 	bestGUID := uint64(0)
 	bestDist := float32(0)
-	consider := func(guid uint64, level uint32, targetDetected int32, x, y, z float32) {
+	consider := func(guid uint64, level uint32, targetDetected int32, targetReach, x, y, z float32) {
 		aggroRange := creatureAggroRange(pet, level, ownDetect, targetDetected)
 		dist := float32(distance3D(x, y, z, pet.X, pet.Y, pet.Z))
-		if dist > aggroRange || (bestGUID != 0 && dist >= bestDist) {
+		if dist > aggroRange+pet.combatReachOrDefault()+targetReach || (bestGUID != 0 && dist >= bestDist) {
 			return
 		}
 		if !s.hasLineOfSight(pet.Map, pet.X, pet.Y, pet.Z, x, y, z) {
@@ -2138,16 +2140,23 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 				continue
 			}
 		}
+		if p.Sess != nil && pet.PhaseMask&p.Sess.currentPlayerPhaseMask() == 0 {
+			continue
+		}
 		targetDetected := int32(0)
+		targetReach := float32(1.5)
 		if p.Sess != nil {
 			targetDetected = p.Sess.totalAuraModifier(spellAuraModDetectedRange)
+			if p.Sess.player != nil && p.Sess.player.CombatReach > 0 {
+				targetReach = p.Sess.player.CombatReach
+			}
 		}
-		consider(p.GUID, uint32(p.Level), targetDetected, p.X, p.Y, p.Z)
+		consider(p.GUID, uint32(p.Level), targetDetected, targetReach, p.X, p.Y, p.Z)
 	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	for guid, m := range s.motionMapLocked(pet.Map, pet.InstanceID) {
-		if guid == pet.GUID || m == nil || m.OwnerGUID != 0 || m.Health == 0 || m.InstanceID != pet.InstanceID {
+		if guid == pet.GUID || m == nil || m.Health == 0 || m.InstanceID != pet.InstanceID || m.PhaseMask&pet.PhaseMask == 0 {
 			continue
 		}
 		if m.FlagsExtra&0x2 != 0 {
@@ -2163,7 +2172,7 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 			(creatureSightGhostBlocked(pet, m) || !s.creatureSightCanDetectCreature(pet, m)) {
 			continue
 		}
-		consider(guid, s.levelForTargetCreature(m, pet.Level, m.Level), s.creatureAuraTypeSum(creatureAuraKeyForMotion(m), spellAuraModDetectedRange), m.X, m.Y, m.Z)
+		consider(guid, s.levelForTargetCreature(m, pet.Level, m.Level), s.creatureAuraTypeSum(creatureAuraKeyForMotion(m), spellAuraModDetectedRange), m.combatReachOrDefault(), m.X, m.Y, m.Z)
 	}
 	return bestGUID
 }

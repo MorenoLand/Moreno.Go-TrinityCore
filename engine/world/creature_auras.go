@@ -228,17 +228,19 @@ func (s *Server) creatureSetObjectScale(motion *creatureMotion, scale float32) {
 	fields := map[int]uint32{objectFieldScale: math.Float32bits(scale)}
 	var boundingRadius, combatReach float64
 	rowFound := false
-	if isPet {
-		boundingRadius, combatReach, rowFound = 1.0, 1.5, true
-	} else if displayID != 0 && s.WorldStore != nil && s.WorldStore.DB != nil {
+	if s.WorldStore != nil && s.WorldStore.DB != nil {
 		var br, cr sql.NullFloat64
 		if err := s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", displayID).Scan(&br, &cr); err == nil {
 			rowFound = true
-			if br.Valid {
-				boundingRadius = br.Float64
-			}
-			if cr.Valid {
-				combatReach = cr.Float64
+			if isPet {
+				boundingRadius, combatReach = 1.0, 1.5
+			} else {
+				if br.Valid {
+					boundingRadius = br.Float64
+				}
+				if cr.Valid {
+					combatReach = cr.Float64
+				}
 			}
 		}
 	}
@@ -249,6 +251,7 @@ func (s *Server) creatureSetObjectScale(motion *creatureMotion, scale float32) {
 		fields[unitFieldBoundingRadius] = math.Float32bits(float32(boundingRadius) * scale)
 		fields[unitFieldCombatReach] = math.Float32bits(float32(combatReach) * scale)
 		s.motionMu.Lock()
+		motion.BoundingRadius = float32(boundingRadius) * scale
 		motion.CombatReach = float32(combatReach) * scale
 		s.motionMu.Unlock()
 	}

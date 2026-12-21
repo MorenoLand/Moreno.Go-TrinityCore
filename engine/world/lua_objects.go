@@ -4429,7 +4429,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if !ok {
 			return nil, fmt.Errorf("GetAggroRange requires a Unit target")
 		}
-		if motion.OwnerGUID == 0 {
+		if !motionIsPet(motion) {
 			return []any{float32(0)}, nil
 		}
 		ownDetect := s.server.creatureAuraTypeSum(creatureAuraKeyForMotion(motion), spellAuraModDetectRange)

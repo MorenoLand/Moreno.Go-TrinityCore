@@ -6631,15 +6631,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{s.creatureAttackDistance(ctx, motion, targetLevel, targetDetected)}, nil
 	}
 	// GetAggroRange is Creature::GetAggroRange (Creature.cpp:3130-3174),
-	// the pet-only variant via creatureAggroRange; non-pets read 0, the
-	// C++ Default arm. Go approximates IsPet with a nonzero OwnerGUID.
+	// the pet-only variant via creatureAggroRange; non-pets (guardian
+	// summons included) read 0, the C++ Default arm.
 	methods["GetAggroRange"] = func(ctx context.Context, args []any) ([]any, error) {
 		targetLevel, targetDetected, targetMotion, ok := s.creatureDistanceTarget(args, motion.Map, motion.InstanceID)
 		if !ok {
 			return nil, fmt.Errorf("GetAggroRange requires a Unit target")
 		}
 		s.motionMu.Lock()
-		isPet := motion.OwnerGUID != 0
+		isPet := motionIsPet(motion)
 		s.motionMu.Unlock()
 		if !isPet {
 			return []any{float32(0)}, nil
