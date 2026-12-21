@@ -492,10 +492,9 @@ func (s *Server) scriptAbsorbPct(spellID uint32, casterLevel uint8) (uint32, boo
 // reports exhaustion for the caller's removal pass. 49145 Spell
 // Deflection (spell_dk.cpp:2345-2358) adds a parry roll on top of the
 // pct: the victim's parry chance (PLAYER_PARRY_PERCENTAGE for a player;
-// pass a negative parryChancePct when the victim has no parry model,
-// which reports the hit handled with zero absorbed — the C++ creature
-// arm needs GetCreatureParryChance plus the attacker's expertise
-// reduction, neither of which the absorb call sites carry). A failed
+// Creature::GetCreatureParryChance for a creature — the C++ creature
+// arm rolls that raw chance with no expertise reduction,
+// spell_dk.cpp:2359). A failed
 // roll absorbs nothing and leaves the pool untouched; the pool itself
 // is unlimited (-1 in C++), like 50462, so it is never consumed.
 // 52284 Will of the Necropolis (spell_dk.cpp:2711-2726) absorbs
@@ -1123,7 +1122,7 @@ func (s *Server) applyCreatureAbsorptionShields(key creatureAuraKey, damage uint
 					// (Unit.cpp:1881), not the aura spell's school — see
 					// the player leg above. 256 is not an absorb type.
 					if aura.MiscValue&int32(schoolMask) != 0 {
-						if absorbThis, depleted, ok := s.scriptAbsorbHit(aura, remainingDamage, -1, creatureHealth, creatureMaxHealth); ok {
+						if absorbThis, depleted, ok := s.scriptAbsorbHit(aura, remainingDamage, s.creatureParryChancePct(motion), creatureHealth, creatureMaxHealth); ok {
 							remainingDamage -= absorbThis
 							absorbed += absorbThis
 							if depleted {

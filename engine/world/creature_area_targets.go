@@ -3380,13 +3380,24 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 			canBlock = false
 		} else {
 			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent) * 100
-			if victimMotion.FlagsExtra&0x00000004 == 0 {
+			// Creature::CanDodge/CanParry npcbot gates
+			// (Creature.cpp:3661/:3656, Unit.cpp:2678-2680, 2738-2740).
+			if !s.creatureCanDodge(victimMotion) {
+				canDodge = false
+			}
+			if victimMotion.FlagsExtra&0x00000004 == 0 && s.creatureCanParry(victimMotion) {
 				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
 			} else {
 				canParry = false
 			}
 			if victimMotion.FlagsExtra&0x00000010 == 0 {
 				victimBlockBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
+				// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811):
+				// bot block stat replaces the 5% base, 0 for
+				// non-blocking classes; aura 51 and skill still add.
+				if !s.creatureBotBlocks(victimMotion) {
+					victimBlockBonusBP -= 500
+				}
 			} else {
 				canBlock = false
 			}

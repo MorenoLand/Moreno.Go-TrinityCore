@@ -1689,6 +1689,25 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			if (attackerInFront || ignoreHitDirection) && tm.FlagsExtra&0x00000010 == 0 {
 				canBlock = true
 				victimBlockBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
+				// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811)
+				// replaces the 5% base with the bot block stat, which
+				// is 0 for non-blocking classes; the aura-51 and skill
+				// arms still add (Unit.cpp:2812-2817).
+				if !s.server.creatureBotBlocks(tm) {
+					victimBlockBonusBP -= 500
+				}
+			}
+			// Creature::CanParry/CanDodge npcbot gates (Creature.cpp
+			// :3656/:3661): GetUnitParryChance/GetUnitDodgeChance
+			// return 0 outright for a bot that cannot parry/dodge
+			// (Unit.cpp:2678-2680, 2738-2740), and a bot victim
+			// attacked from behind cannot dodge at all — player
+			// rules (Unit.cpp:2225-2227).
+			if !s.server.creatureCanParry(tm) {
+				canParry = false
+			}
+			if !s.server.creatureCanDodge(tm) || (!attackerInFront && !ignoreHitDirection && tm.FlagsExtra&creatureFlagExtraNPCBot != 0) {
+				canDodge = false
 			}
 		}
 	}

@@ -957,3 +957,123 @@ func (s *Server) npcBotMasterGUID(m *creatureMotion) (uint64, bool) {
 	}
 	return uint64(data.Owner), true
 }
+
+// npcBotClassOf resolves the bot class of an NPCBot motion: the
+// single-bit IsNPCBot template flag (Creature.cpp:3545) plus the
+// persisted extras class (bot_ai::_botclass). ok=false for non-bots
+// and for bots whose extras row is missing — callers then keep the
+// non-bot Creature::Can* answers, since the class gates cannot be
+// evaluated without the class.
+func (s *Server) npcBotClassOf(m *creatureMotion) (uint8, bool) {
+	if s == nil || m == nil || m.FlagsExtra&creatureFlagExtraNPCBot == 0 {
+		return 0, false
+	}
+	if s.Features == nil || s.Features.NPCBots == nil {
+		return 0, false
+	}
+	extras, ok := s.Features.NPCBots.Extras(m.Entry)
+	if !ok || extras.Class == 0 {
+		return 0, false
+	}
+	return extras.Class, true
+}
+
+// creatureCanParry mirrors Creature::CanParry (Creature.cpp:3656):
+// true without a bot AI, else bot_ai::CanParry (bot_ai.cpp:12423) —
+// a virtual mainhand item, CanUseAttackType(BASE_ATTACK) (not
+// disarmed, Unit.cpp:2466), and the class/level gate. An unloaded
+// VirtualItems slot assumes armed; only a known-empty mainhand
+// clears the gate.
+func (s *Server) creatureCanParry(m *creatureMotion) bool {
+	class, isBot := s.npcBotClassOf(m)
+	if !isBot {
+		return true
+	}
+	if m.VirtualItemsKnown && m.VirtualItems[0] == 0 {
+		return false
+	}
+	if m.UnitFlags&unitFlagDisarmed != 0 {
+		return false
+	}
+	switch class {
+	case BotClassObsidianDestroyer, BotClassSpellbreaker:
+		return true
+	case npcBotClassWarrior, npcBotClassPaladin, npcBotClassRogue, npcBotClassHunter:
+		return m.Level >= 10
+	case npcBotClassShaman:
+		return m.Level >= 30
+	case BotClassDeathKnight:
+		return m.Level >= 55
+	}
+	return false
+}
+
+// creatureCanDodge mirrors Creature::CanDodge (Creature.cpp:3661) /
+// bot_ai::CanDodge (bot_ai.cpp:12447): only blademasters cannot dodge.
+func (s *Server) creatureCanDodge(m *creatureMotion) bool {
+	class, isBot := s.npcBotClassOf(m)
+	return !isBot || class != BotClassBlademaster
+}
+
+// creatureCanBlock mirrors Creature::CanBlock (Creature.cpp:3666) /
+// bot_ai::CanBlock (bot_ai.cpp:12418): CanUseAttackType(OFF_ATTACK)
+// (Unit.cpp:2468) and spellbreaker or no CREATURE_FLAG_EXTRA_NO_BLOCK.
+// No Unit.cpp consumer reads it (the //unused note); the swing-table
+// block leg keys on the block stat instead — see creatureBotBlocks.
+func (s *Server) creatureCanBlock(m *creatureMotion) bool {
+	class, isBot := s.npcBotClassOf(m)
+	if !isBot {
+		return true
+	}
+	if m.UnitFlags2&unitFlag2DisarmOffhand != 0 {
+		return false
+	}
+	return class == BotClassSpellbreaker || m.FlagsExtra&0x00000010 == 0
+}
+
+// creatureCanCrit mirrors Creature::CanCrit (Creature.cpp:3671) /
+// bot_ai::CanCrit (bot_ai.cpp:12451): only blademasters cannot crit.
+func (s *Server) creatureCanCrit(m *creatureMotion) bool {
+	class, isBot := s.npcBotClassOf(m)
+	return !isBot || class != BotClassBlademaster
+}
+
+// creatureCanMiss mirrors Creature::CanMiss (Creature.cpp:3675) /
+// bot_ai::CanMiss (bot_ai.cpp:12455): hero-ex classes (BOT_CLASS_BM
+// and up, BOT_CLASS_EX_START) never miss.
+func (s *Server) creatureCanMiss(m *creatureMotion) bool {
+	class, isBot := s.npcBotClassOf(m)
+	return !isBot || class < BotClassBlademaster
+}
+
+// creatureBotBlocks reports whether a bot victim's block stat can be
+// nonzero: bot_ai::SetStats fills block only for IsBlockingClass
+// (warrior/paladin/shaman/spellbreaker, bot_ai.cpp:12371, 2792) and
+// GetUnitBlockChance's bot arm (Unit.cpp:2810-2811) replaces the 5%
+// creature base with that stat, so a non-blocking bot victim blocks
+// only via SPELL_AURA_MOD_BLOCK_PERCENT. Non-bots answer true (the
+// plain creature arm).
+func (s *Server) creatureBotBlocks(m *creatureMotion) bool {
+	class, isBot := s.npcBotClassOf(m)
+	if !isBot {
+		return true
+	}
+	switch class {
+	case npcBotClassWarrior, npcBotClassPaladin, npcBotClassShaman, BotClassSpellbreaker:
+		return true
+	}
+	return false
+}
+
+// creatureParryChancePct mirrors Creature::GetCreatureParryChance
+// (Creature.cpp:3680): 5.0 without a bot AI, else the bot parry
+// stat. The stat itself (bot_ai::SetStats, bot_ai.cpp:2706-2741)
+// has no Go model; its gate is exact — !CanParry leaves parry at
+// 0 — and a parrying bot keeps the 5.0 base the stat starts from
+// (rating/defense/class additions stay unmodeled).
+func (s *Server) creatureParryChancePct(m *creatureMotion) float64 {
+	if _, isBot := s.npcBotClassOf(m); isBot && !s.creatureCanParry(m) {
+		return 0
+	}
+	return 5.0
+}

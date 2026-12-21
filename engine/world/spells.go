@@ -39583,13 +39583,26 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 			} else {
 				victimKey := creatureAuraKeyForPlayer(*s.player, targetGUID)
 				victimDodgeBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent) * 100
-				if tm.FlagsExtra&0x00000004 == 0 {
+				// Creature::CanDodge/CanParry npcbot gates
+				// (Creature.cpp:3661/:3656): GetUnitDodgeChance /
+				// GetUnitParryChance return 0 for a bot that cannot
+				// dodge/parry (Unit.cpp:2678-2680, 2738-2740).
+				if !s.server.creatureCanDodge(tm) {
+					canDodge = false
+				}
+				if tm.FlagsExtra&0x00000004 == 0 && s.server.creatureCanParry(tm) {
 					victimParryBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
 				} else {
 					canParry = false
 				}
 				if tm.FlagsExtra&0x00000010 == 0 {
 					victimBlockBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
+					// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811):
+					// bot block stat replaces the 5% base, 0 for
+					// non-blocking classes; aura 51 and skill still add.
+					if !s.server.creatureBotBlocks(tm) {
+						victimBlockBonusBP -= 500
+					}
 				} else {
 					canBlock = false
 				}

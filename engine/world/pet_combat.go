@@ -3179,13 +3179,30 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			victimSpellWeaponCritBP = creatureAuraModifierSum(s, victimKey, spellAuraModAttackerSpellAndWeaponCritChance) * 100
 			inFront := hasInArc(vm.Orientation, vm.X, vm.Y, motion.X, motion.Y, math.Pi) ||
 				s.creatureAuraTypeSum(victimKey, spellAuraIgnoreHitDirection) != 0
-			if inFront && vm.FlagsExtra&0x00000004 == 0 {
+			// The casting/CC kill above (Unit.cpp:2238-2242) must not
+			// be undone by this block re-enabling parry/block.
+			avoidKilled := time.Now().Before(vm.CastingUntil) || victimIsControlled(s, false, nil, combatTarget{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID})
+			// Creature::CanParry npcbot gate (Creature.cpp:3656,
+			// Unit.cpp:2738-2740).
+			if inFront && vm.FlagsExtra&0x00000004 == 0 && !avoidKilled && s.creatureCanParry(vm) {
 				canParry = true
 				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
 			}
-			if inFront && vm.FlagsExtra&0x00000010 == 0 {
+			if inFront && vm.FlagsExtra&0x00000010 == 0 && !avoidKilled {
 				canBlock = true
 				victimBlockBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
+				// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811):
+				// bot block stat replaces the 5% base, 0 for
+				// non-blocking classes; aura 51 and skill still add.
+				if !s.creatureBotBlocks(vm) {
+					victimBlockBonusBP -= 500
+				}
+			}
+			// Creature::CanDodge npcbot gate (Creature.cpp:3661,
+			// Unit.cpp:2678-2680) and the bot-victim behind-arc
+			// dodge kill — player rules (Unit.cpp:2225-2227).
+			if !s.creatureCanDodge(vm) || (!inFront && vm.FlagsExtra&creatureFlagExtraNPCBot != 0) {
+				canDodge = false
 			}
 		}
 	}

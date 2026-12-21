@@ -76,9 +76,9 @@
 --   applied in the Go bot model (the GM toggle at bot_ai.cpp:7360
 --   is unported), so the reason -1 arm stays unreachable, and
 --   the attack leg has no live combat-AI bridge (03:04 audit).
--- - The hello arm's me->isMoving() -> BotStopMovement() leg: no
---   movement bridge on the session creature object (botgiver.lua
---   precedent).
+-- - The hello arm's me->isMoving() -> BotStopMovement() leg is ported
+--   as creature:MoveIdle() (no-op when not moving, like the isMoving
+--   gate; botgiver.lua precedent).
 -- - The GM debug menu item (GOSSIP_SENDER_DEBUG arm): the Lua
 --   surface has no IsGameMaster binding; the item is not ported.
 -- - BotSay("...") on failed hire and in the reason 1-4 arms: no
@@ -187,6 +187,8 @@ local function onBotHireHello(event, player, creature)
         player:GossipComplete()
         return
     end
+    -- C++: if (me->isMoving()) me->BotStopMovement(); (bot_ai.cpp:5245)
+    creature:MoveIdle()
     -- C++: if (player guid != _ownerGuid) { if (IAmFree()) { ... } }.
     -- Owned bots fall through to the owner-only menus, which this
     -- port does not implement.
