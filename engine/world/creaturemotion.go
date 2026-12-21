@@ -3869,6 +3869,7 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			if _, ok, err := s.Data.Vehicle(st.VehicleID); err == nil && ok {
 				if kit := s.createVehicleKit(mapID, instanceID, motion.GUID, st.VehicleID, entry, false); kit != nil {
 					s.applyVehicleCtorNPCFlag(motion, kit)
+					applyVehicleDisplayPower(motion, kit)
 				}
 			}
 		}
@@ -4102,6 +4103,16 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				DisplayID:             st.Model, // UNIT_FIELD_DISPLAYID init: template-native display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
 				NativeDisplayID:       st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model; Lua SetNativeDisplayId overrides, seatCreatureEntry re-seats on entry change
 			}
+			// Creature::UpdateLevelDependantStats (Creature.cpp:1519-1530):
+			// SetCreateMana runs for every class; only paladin/mage get the
+			// max-mana field set at full power (0 hides the bar otherwise).
+			motion.BaseMaxPowers[0] = st.Mana
+			if st.UnitClass == 2 || st.UnitClass == 8 {
+				motion.MaxPowers[0] = st.Mana
+				motion.Powers[0] = st.Mana
+				motion.MaxMana = st.Mana
+				motion.Mana = st.Mana
+			}
 			motions := s.motionMapLocked(motion.Map, instanceID)
 			motions[creatureGUID] = motion
 			motions[stdKey] = motion
@@ -4114,6 +4125,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				if _, ok, err := s.Data.Vehicle(st.VehicleID); err == nil && ok {
 					if kit := s.createVehicleKit(motion.Map, instanceID, creatureGUID, st.VehicleID, entry, false); kit != nil {
 						s.applyVehicleCtorNPCFlag(motion, kit)
+						applyVehicleDisplayPower(motion, kit)
 					}
 				}
 			}

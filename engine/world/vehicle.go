@@ -898,6 +898,26 @@ func (s *Server) applyVehicleCtorNPCFlag(motion *creatureMotion, kit *VehicleKit
 	motion.NPCFlagsKnown = true
 }
 
+// applyVehicleDisplayPower mirrors the vehicle leg of
+// Unit::UpdateDisplayPower (Unit.cpp:5593-5601), called from
+// Creature::CreateFromProto (Creature.cpp:1656-1658) after a
+// successful CreateVehicleKit: a PowerDisplay.dbc entry sets the
+// display power to its ActualType; without one a rogue-class base
+// shows energy and every other class keeps mana. Go has no
+// PowerDisplay store, so a nonzero PowerDisplayID leaves the mana
+// default (residual); the no-entry leg is exact — SetPowerType
+// (Unit.cpp:5523-5566) only re-derives max/current power, and a
+// creature's create-energy is 0 (Unit.cpp:365), so the energy
+// pools stay at their zero values. Callers hold motionMu.
+func applyVehicleDisplayPower(motion *creatureMotion, kit *VehicleKit) {
+	if motion == nil || kit == nil || kit.VehicleInfo == nil {
+		return
+	}
+	if kit.VehicleInfo.PowerDisplayID == 0 && motion.UnitClass == 4 {
+		motion.PowerType = 3 // POWER_ENERGY
+	}
+}
+
 // applyVehicleImmunities mirrors Vehicle::ApplyAllImmunities
 // (Vehicle.cpp:160-223): the immunity + root arms of Vehicle::Reset.
 // Every vehicle base is immune to the knockback effects; a mechanical

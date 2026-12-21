@@ -3953,57 +3953,52 @@ func selectCreatureLevel(minLevel, maxLevel uint32) uint32 {
 // the rank-selected Rate.Creature.*.HP value (World.cpp:570-574, defaults 1.0).
 // Rank order is CreatureEliteType (SharedDefines.h): Normal 0, Elite 1,
 // RAREELITE 2, WORLDBOSS 3, RARE 4; an unknown rank falls through to the elite
-// rate, matching the C++ default arm. A non-positive configured rate reads as
-// 1.0 (C++ GetFloatDefault supplies 1.0 for an unset key; a zero Config must
-// not zero every creature's health).
+// rate, matching the C++ default arm. The configured rate is verbatim, like
+// creatureRankSpellDamageMod: config.Default/Load seed 1.0 for an unset key
+// and NewServer defaults the whole Config, so a non-positive value here is
+// an operator-set rate, exactly what C++ getRate returns — clamping it to 1
+// silently overrode an explicit 0/negative rate.
 func (s *Server) creatureRankHealthMod(rank uint32) float64 {
-	rate := float64(1)
-	if s != nil {
-		switch rank {
-		case 0:
-			rate = s.Config.RateCreatureNormalHP
-		case 1:
-			rate = s.Config.RateCreatureEliteHP
-		case 2:
-			rate = s.Config.RateCreatureRareEliteHP
-		case 3:
-			rate = s.Config.RateCreatureWorldBossHP
-		case 4:
-			rate = s.Config.RateCreatureRareHP
-		default:
-			rate = s.Config.RateCreatureEliteHP
-		}
-	}
-	if rate <= 0 {
+	if s == nil {
 		return 1
 	}
-	return rate
+	switch rank {
+	case 0:
+		return s.Config.RateCreatureNormalHP
+	case 1:
+		return s.Config.RateCreatureEliteHP
+	case 2:
+		return s.Config.RateCreatureRareEliteHP
+	case 3:
+		return s.Config.RateCreatureWorldBossHP
+	case 4:
+		return s.Config.RateCreatureRareHP
+	default:
+		return s.Config.RateCreatureEliteHP
+	}
 }
 
 // creatureRankDamageMod mirrors Creature::_GetDamageMod (Creature.cpp:1583-1601):
 // the rank-selected Rate.Creature.*.Damage value (World.cpp:565-569, defaults 1.0).
+// Verbatim like creatureRankHealthMod: an operator-set 0/negative rate stands.
 func (s *Server) creatureRankDamageMod(rank uint32) float64 {
-	rate := float64(1)
-	if s != nil {
-		switch rank {
-		case 0:
-			rate = s.Config.RateCreatureNormalDamage
-		case 1:
-			rate = s.Config.RateCreatureEliteDamage
-		case 2:
-			rate = s.Config.RateCreatureRareEliteDamage
-		case 3:
-			rate = s.Config.RateCreatureWorldBossDamage
-		case 4:
-			rate = s.Config.RateCreatureRareDamage
-		default:
-			rate = s.Config.RateCreatureEliteDamage
-		}
-	}
-	if rate <= 0 {
+	if s == nil {
 		return 1
 	}
-	return rate
+	switch rank {
+	case 0:
+		return s.Config.RateCreatureNormalDamage
+	case 1:
+		return s.Config.RateCreatureEliteDamage
+	case 2:
+		return s.Config.RateCreatureRareEliteDamage
+	case 3:
+		return s.Config.RateCreatureWorldBossDamage
+	case 4:
+		return s.Config.RateCreatureRareDamage
+	default:
+		return s.Config.RateCreatureEliteDamage
+	}
 }
 
 // creatureRankSpellDamageMod mirrors Creature::GetSpellDamageMod (Creature.cpp:1602-1620):
@@ -5988,6 +5983,16 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 			Refreshed:           time.Now(),
 		}
 		applyCreatureAddonToMotion(motion, addon)
+		// Creature::UpdateLevelDependantStats (Creature.cpp:1519-1530):
+		// SetCreateMana runs for every class; only paladin/mage get the
+		// max-mana field set at full power (0 hides the bar otherwise).
+		motion.BaseMaxPowers[0] = st.Mana
+		if st.UnitClass == 2 || st.UnitClass == 8 {
+			motion.MaxPowers[0] = st.Mana
+			motion.Powers[0] = st.Mana
+			motion.MaxMana = st.Mana
+			motion.Mana = st.Mana
+		}
 		motions := s.motionMapLocked(target.Map, instanceID)
 		motions[target.GUID] = motion
 		if guid != target.GUID {
@@ -6002,6 +6007,7 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 			if _, ok, err := s.Data.Vehicle(st.VehicleID); err == nil && ok {
 				if kit := s.createVehicleKit(target.Map, instanceID, target.GUID, st.VehicleID, uint32(entry), false); kit != nil {
 					s.applyVehicleCtorNPCFlag(motion, kit)
+					applyVehicleDisplayPower(motion, kit)
 				}
 			}
 		}
