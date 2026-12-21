@@ -1452,6 +1452,7 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			motion.AssistAt = time.Time{}
 			motion.AssistVictim = 0
 			motion.Assistants = nil
+			motion.AssistQueue = nil
 			// BossAI::_JustDied (ScriptedCreature.cpp:512-518): native death
 			// hook after the Eluna event-23/4 fire, matching the
 			// Eluna-first/native-second order used at respawn (kill.go:865).
@@ -1706,8 +1707,8 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		// creature landed the blow, where C++ attacker->ToPlayer() is null
 		// and the hook never fires) and the victim is a world boss
 		// (Creature::isWorldBoss, Creature.cpp:2353-2359: type_flags &
-		// CREATURE_TYPE_FLAG_BOSS_MOB, 0x4, SharedDefines.h:2731; the IsPet()
-		// exclusion is vacuous — Go kill targets are creature motions only).
+		// CREATURE_TYPE_FLAG_BOSS_MOB, 0x4, SharedDefines.h:2731, and
+		// !IsPet() — the killPetVictim gate above).
 		// Broadcasts via World::SendServerMessage(SERVER_MSG_STRING, msg, 0)
 		// (World.cpp:3074), bridged by broadcastServerMessageAll; the killer
 		// link mirrors ChatHandler::playerLink (Chat.h:119). The companion
@@ -1716,7 +1717,7 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		// (lua_scripts/world/worldboss_kill_announce.lua, event 27) via
 		// the player SetSpeed bridge — only the SendServerMessage lines
 		// are commented out in C++, the SetSpeed is live.
-		if killer == nil && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		if killer == nil && !killPetVictim && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 			var bossName string
 			var typeFlags uint32
 			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(name, ''), COALESCE(type_flags, 0) FROM creature_template WHERE entry = ?", creatureEntry).Scan(&bossName, &typeFlags); err == nil && typeFlags&0x4 != 0 {
@@ -2444,6 +2445,7 @@ func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	dead.AssistAt = time.Time{}
 	dead.AssistVictim = 0
 	dead.Assistants = nil
+	dead.AssistQueue = nil
 	// Unit::setDeathState (Unit.cpp:8956): the JUST_DIED arm calls
 	// zoneScript->OnUnitDeath — the instance fire, ahead of the
 	// JustDied hooks the callers fire next. Every clearCreatureDeathState

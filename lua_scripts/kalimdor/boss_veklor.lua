@@ -46,7 +46,7 @@
 --   SetAfterTeleport halves (visual 26638, 800 cast, 2s engage +
 --   AddThreat 10000) run on the veklor handle from veknilash's arm.
 --   Stays out: the UNIT_STATE_STUNNED legs, the 2s other-arm
---   suppression, SelectNearestTarget pet picks, and the post-teleport
+--   suppression, and the post-teleport
 --   ArcaneBurst 5s re-arm (cross-file timer tables unreachable).
 -- - Arcane Burst 568: PORTED (the old "no range bridge" claim was
 --   stale — GetDistance / IsWithinDist are bridged, blizzard-arm

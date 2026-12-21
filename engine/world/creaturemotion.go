@@ -43,6 +43,16 @@ type creatureMotionSpawnKey struct {
 	GUID       uint32
 }
 
+// pendingCreatureAssist is one queued AssistDelayEvent
+// (Creature.h:523-536): C++ queues a fresh event per CallAssistance
+// call, so a flag reset + re-call inside the delay window fires both
+// events, each with its own victim and assistant list.
+type pendingCreatureAssist struct {
+	at         time.Time
+	victim     uint64
+	assistants []uint64
+}
+
 // creatureMotion tracks live server-side creature movement state, the role
 // TrinityCore's MotionMaster fills: home position (for random wander around
 // spawn), current position, waypoint path/point and the next move deadline.
@@ -664,6 +674,7 @@ type creatureMotion struct {
 	AssistAt          time.Time
 	AssistVictim      uint64
 	Assistants        []uint64
+	AssistQueue       []pendingCreatureAssist
 	SeekAssistPending bool // AssistanceMovementGenerator leg armed by creatureFleeToGetAssistance: the step tick fires the arrival arm when the seek spline lands
 	// LastDamaged mirrors Creature::m_lastDamagedTime as stamped by the
 	// evade arm of Unit::DealDamage (Unit.cpp:900-907): direct (melee,
@@ -3100,6 +3111,7 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		motion.AssistAt = time.Time{}
 		motion.AssistVictim = 0
 		motion.Assistants = nil
+		motion.AssistQueue = nil
 		motion.InCombat = false
 		if motion.ThreatMgr != nil {
 			motion.ThreatMgr.ClearThreat()
@@ -3531,6 +3543,7 @@ func (s *Server) stopControlledCreatureAttacks(mapID, instanceID uint32, guid ui
 		motion.AssistAt = time.Time{}
 		motion.AssistVictim = 0
 		motion.Assistants = nil
+		motion.AssistQueue = nil
 		motion.InCombat = false
 		if motion.ThreatMgr != nil {
 			motion.ThreatMgr.ClearThreat()
@@ -4365,6 +4378,24 @@ func (s *Server) engageAttackedTargetOwner(ctx context.Context, creatureGUID, at
 	s.triggerCreatureAggro(ctx, ownerGUID, attackerGUID, true)
 }
 
+// motionFieldPhaseMask is the field-only phase mask read for sweeps
+// holding motionMu: an unset mask reads PHASEMASK_NORMAL (1), a known
+// mask reads verbatim (an explicit 0 is invisible to every phase).
+// The auraMu-guarded phase-override store stays out, matching the
+// flee-to-assistance search.
+func motionFieldPhaseMask(m *creatureMotion) uint32 {
+	if m == nil {
+		return 1
+	}
+	if m.PhaseMaskKnown {
+		return m.PhaseMask
+	}
+	if m.PhaseMask != 0 {
+		return m.PhaseMask
+	}
+	return 1
+}
+
 // callCreatureAssistance mirrors Creature::CallAssistance
 // (Creature.cpp:2402-2425): once per engagement (m_AlreadyCallAssistance,
 // gated here; reset on combat stop and death), same-faction, aggressive,
@@ -4403,7 +4434,9 @@ func (s *Server) callCreatureAssistance(ctx context.Context, caller *creatureMot
 	}
 	s.motionMu.Lock()
 	m := s.findCreatureMotionLocked(mapID, instanceID, callerGUID)
-	if m == nil || m.AlreadyCallAssistance || m.TargetGUID == 0 {
+	// Re-check !IsPet() && !IsCharmed() on the live motion: the
+	// pre-lock read rode the caller's possibly-stale pointer.
+	if m == nil || m.AlreadyCallAssistance || m.TargetGUID == 0 || motionIsPet(m) || m.Charmed {
 		s.motionMu.Unlock()
 		return
 	}
@@ -4431,9 +4464,18 @@ func (s *Server) callCreatureAssistance(ctx context.Context, caller *creatureMot
 	// even when the radius check below skips the search.
 	m.AlreadyCallAssistance = true
 	if radius > 0 {
+		var gathered []uint64
 		motions := s.motionMapLocked(m.Map, m.InstanceID)
 		for guid, a := range motions {
 			if guid == m.GUID || a == nil {
+				continue
+			}
+			// IsWithinDistInMap's InSamePhase leg (Object.cpp:1240):
+			// an assistant phased away from the caller never gathers.
+			// Field masks only (the phase-override store is
+			// auraMu-guarded; this sweep holds motionMu), unset masks
+			// read PHASEMASK_NORMAL — the flee-search precedent.
+			if motionFieldPhaseMask(m)&motionFieldPhaseMask(a) == 0 {
 				continue
 			}
 			if creatureEnemy.ok {
@@ -4445,19 +4487,27 @@ func (s *Server) callCreatureAssistance(ctx context.Context, caller *creatureMot
 				continue
 			}
 			// AnyAssistCreatureInRangeCheck (GridNotifiers.h:1277-1280):
-			// 3D distance, no combat-reach slop, absolute value.
-			if distance3D(m.X, m.Y, m.Z, a.X, a.Y, a.Z) > radius {
+			// 3D distance, no combat-reach slop, absolute value;
+			// IsWithinDistInMap is strict (Position.h:148 IsInDist).
+			if distance3D(m.X, m.Y, m.Z, a.X, a.Y, a.Z) >= radius {
 				continue
 			}
 			// GridNotifiers.h:1282-1284: the caller must see the assistant.
 			if !s.hasLineOfSight(m.Map, m.X, m.Y, m.Z, a.X, a.Y, a.Z) {
 				continue
 			}
-			m.Assistants = append(m.Assistants, guid)
+			gathered = append(gathered, guid)
 		}
-		if len(m.Assistants) > 0 {
-			m.AssistAt = time.Now().Add(time.Duration(delayMs) * time.Millisecond)
-			m.AssistVictim = m.TargetGUID
+		if len(gathered) > 0 {
+			// One AssistDelayEvent per call (Creature.cpp:2419-2426):
+			// queue it beside any still-pending earlier event instead
+			// of merging lists and pushing the first event's fire
+			// time/victim out to this call's.
+			m.AssistQueue = append(m.AssistQueue, pendingCreatureAssist{
+				at:         time.Now().Add(time.Duration(delayMs) * time.Millisecond),
+				victim:     m.TargetGUID,
+				assistants: gathered,
+			})
 		}
 	}
 	s.motionMu.Unlock()
@@ -4467,7 +4517,10 @@ func (s *Server) callCreatureAssistance(ctx context.Context, caller *creatureMot
 // needs (isAttackableFaction reads FactionTemplate, Race, Class and
 // Reputations), mirroring the battleground.go:1682 construction.
 func playerPosForAssist(sess *session) playerPos {
-	p := playerPos{GUID: sess.playerGUID}
+	// Sess rides along for isHostileFaction's contested-guard leg
+	// (Object.cpp:2813-2815): a contested-guard assistant is hostile
+	// to a contested-PvP player even when the templates are neutral.
+	p := playerPos{GUID: sess.playerGUID, Sess: sess}
 	if sess.player != nil {
 		p.FactionTemplate = sess.effectiveFactionTemplate(sess.player.Race)
 		p.Race = sess.player.Race
@@ -4519,8 +4572,11 @@ func canCreatureAssistTo(s *Server, assistant, caller *creatureMotion, enemy pla
 	if assistant.Faction != caller.Faction {
 		return false
 	}
-	// skip non hostile to enemy creatures (Creature.cpp:2493-2495).
-	if !s.isAttackableFaction(assistant.Faction, enemy) {
+	// skip non hostile to enemy creatures (Creature.cpp:2493-2495):
+	// IsHostileTo (GetReactionTo <= REP_HOSTILE), not the attackable
+	// at-war extension — an at-war player with friendly standing
+	// clamps to neutral (Object.cpp:2820-2823) and draws no assists.
+	if !s.isHostileFaction(assistant.Faction, enemy) {
 		return false
 	}
 	return true
@@ -4571,25 +4627,46 @@ func (s *Server) resolveAssistParty(arg any, mapID, instanceID uint32) assistPar
 }
 
 // creatureTemplateFriendlyTo is the creature-vs-creature twin of
-// Unit::IsFriendlyTo (FactionTemplateEntry::IsFriendlyTo,
-// DBCStructure.h:697-709, via factionTemplateFriendlyTo): friend lists
-// and friend groups, checked in both directions like the reaction
-// computation. It must NOT reuse isFriendlyFaction with a synthetic
-// playerPos: that helper takes the player-reputation branch, and a
-// race-0 synthetic position can match a raceMask-0 faction row's base
-// standing. A missing template on either side reads not-friendly. The
-// hostile arm reuses the in-tree creatureFactionHostileTo
-// (chain_targets.go, FactionTemplateEntry::IsHostileTo twin).
+// Unit::IsFriendlyTo with no affecting player on either side: the
+// friendly leg of creatureTemplateReaction below. It must NOT reuse
+// isFriendlyFaction with a synthetic playerPos: that helper takes the
+// player-reputation branch, and a race-0 synthetic position can match
+// a raceMask-0 faction row's base standing.
 func (s *Server) creatureTemplateFriendlyTo(a, b uint32) bool {
+	_, friendly := s.creatureTemplateReaction(a, b)
+	return friendly
+}
+
+// creatureTemplateReaction is the creature-vs-creature leg of
+// WorldObject::GetFactionReactionTo (Object.cpp:2806-2840) with no
+// affecting player on either side: a missing template on either side
+// reads neutral; a's IsHostileTo(b) decides hostile first (even when
+// a friend list also matches); IsFriendlyTo in either direction
+// decides friendly next; FACTION_TEMPLATE_FLAG_HOSTILE_BY_DEFAULT
+// (0x2000, DBCEnums.h:321) decides hostile last. The affecting-player
+// legs (contested guard, forced rank, reputation rank/at-war clamp)
+// and the same-charmer-or-owner friendly leg of GetReactionTo
+// (Object.cpp:2713-2719) stay out: assistParty carries no owner, and
+// the assistant itself is always free by the CanAssistTo owner gate.
+func (s *Server) creatureTemplateReaction(a, b uint32) (hostile, friendly bool) {
 	if s == nil || s.Data == nil {
-		return false
+		return false, false
 	}
 	at, aFound, aErr := s.Data.FactionTemplate(a)
 	bt, bFound, bErr := s.Data.FactionTemplate(b)
 	if aErr != nil || bErr != nil || !aFound || !bFound {
-		return false
+		return false, false
 	}
-	return factionTemplateFriendlyTo(at, bt) || factionTemplateFriendlyTo(bt, at)
+	if factionTemplateHostileTo(at, bt) {
+		return true, false
+	}
+	if factionTemplateFriendlyTo(at, bt) || factionTemplateFriendlyTo(bt, at) {
+		return false, true
+	}
+	if at.Flags&0x00002000 != 0 {
+		return true, false
+	}
+	return false, false
 }
 
 // creatureCanAssistTo is the Lua CreatureMethods::CanAssistTo twin
@@ -4645,6 +4722,11 @@ func (s *Server) creatureCanAssistTo(assistantFaction uint32, assistantNonAggres
 		}
 	} else {
 		if friend.isPlayer {
+			// Contested-guard leg (Object.cpp:2813-2815): hostile to
+			// a contested-PvP friend is never friendly.
+			if s.creatureContestedHostile(assistantFaction, friend.pos.Sess) {
+				return false
+			}
 			if !s.isFriendlyFaction(assistantFaction, friend.pos) {
 				return false
 			}
@@ -4652,12 +4734,16 @@ func (s *Server) creatureCanAssistTo(assistantFaction uint32, assistantNonAggres
 			return false
 		}
 	}
-	// skip non hostile to enemy creatures (Creature.cpp:2493-2495).
+	// skip non hostile to enemy creatures (Creature.cpp:2493-2495):
+	// IsHostileTo, not the attackable at-war extension (see
+	// canCreatureAssistTo); the creature arm is the exact
+	// GetFactionReactionTo hostile leg, not the chain-target
+	// different-template fallback.
 	if enemy.isPlayer {
-		if !s.isAttackableFaction(assistantFaction, enemy.pos) {
+		if !s.isHostileFaction(assistantFaction, enemy.pos) {
 			return false
 		}
-	} else if !s.creatureFactionHostileTo(assistantFaction, enemy.faction) {
+	} else if hostile, _ := s.creatureTemplateReaction(assistantFaction, enemy.faction); !hostile {
 		return false
 	}
 	return true
@@ -5268,14 +5354,19 @@ func (s *Server) callCreatureForHelp(ctx context.Context, caller *creatureMotion
 	// the locked section below, on the caller's map/instance.
 	var enemy assistParty
 	var enemyX, enemyY, enemyZ float32
-	if enemySess := s.findSessionByGUID(victimGUID); enemySess != nil && enemySess.player != nil {
+	if enemySess := s.findSessionByGUID(victimGUID); enemySess != nil && enemySess.player != nil &&
+		enemySess.player.Map == caller.Map && enemySess.player.InstanceID == caller.InstanceID &&
+		enemySess.player.Health > 0 && !enemySess.isDeadOrGhost() {
 		enemy = assistParty{ok: true, isPlayer: true, pos: playerPosForAssist(enemySess)}
 		enemyX, enemyY, enemyZ = enemySess.player.X, enemySess.player.Y, enemySess.player.Z
 	}
 	mapID, instanceID, callerGUID := caller.Map, caller.InstanceID, caller.GUID
 	s.motionMu.Lock()
 	live := s.findCreatureMotionLocked(mapID, instanceID, callerGUID)
-	if live == nil || live.Health == 0 || !live.InCombat || live.OwnerGUID != 0 || live.CharmerGUID != 0 {
+	// !IsPet() && !IsCharmed() (Creature.cpp:2434): a creature-owned
+	// summon (owner set, neither pet nor charmed) may still call for
+	// help — the CallAssistance gate twin, not an owner proxy.
+	if live == nil || live.Health == 0 || !live.InCombat || motionIsPet(live) || live.CharmerGUID != 0 {
 		s.motionMu.Unlock()
 		return
 	}
@@ -5303,7 +5394,12 @@ func (s *Server) callCreatureForHelp(ctx context.Context, caller *creatureMotion
 		if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, enemy, false) {
 			continue
 		}
-		if float32(distance3D(live.X, live.Y, live.Z, a.X, a.Y, a.Z)) > radius {
+		// IsWithinDistInMap (GridNotifiers.h:1146): InSamePhase leg
+		// plus strict absolute 3D range, no combat-reach slop.
+		if motionFieldPhaseMask(live)&motionFieldPhaseMask(a) == 0 {
+			continue
+		}
+		if float32(distance3D(live.X, live.Y, live.Z, a.X, a.Y, a.Z)) >= radius {
 			continue
 		}
 		if !s.hasLineOfSight(mapID, a.X, a.Y, a.Z, enemyX, enemyY, enemyZ) {
@@ -5494,76 +5590,84 @@ func (s *Server) creatureRespawnDelaySeconds(ctx context.Context, mapID, instanc
 	return uint32(raw)
 }
 
-// fireCreatureAssistance runs the AssistDelayEvent arm
-// (Creature.h:523-536, Creature.cpp:226-243) from stepCreatureMotion: the
-// whole event no-ops when the victim no longer resolves
-// (ObjectAccessor::GetUnit, Creature.cpp:228); each assistant that still
-// passes CanAssistTo is marked SetNoCallAssistance(true) so assistants
-// never cascade-call (Creature.cpp:237), then engages through the normal
-// funnel. C++ engages via Unit::EngageWithTarget and reaches AtEngage /
-// JustEngagedWith on the next AI tick (CreatureAI::EngagementStart);
-// Go fuses that into the engage, matching its other engage sites.
+// fireCreatureAssistance runs the due AssistDelayEvent arms
+// (Creature.h:523-536, Creature.cpp:226-243) from stepCreatureMotion:
+// each queued event no-ops when its victim no longer resolves
+// (ObjectAccessor::GetUnit, Creature.cpp:228); each assistant that
+// still passes CanAssistTo is marked SetNoCallAssistance(true) so
+// assistants never cascade-call (Creature.cpp:237), then engages
+// through the normal funnel. C++ engages via Unit::EngageWithTarget
+// and reaches AtEngage / JustEngagedWith on the next AI tick
+// (CreatureAI::EngagementStart); Go fuses that into the engage,
+// matching its other engage sites. A dead victim drains with zero
+// engages: C++ still iterates, but EngageWithTarget's AddThreat
+// refuses a dead victim (CanBeginCombat), so the outcome matches.
 func (s *Server) fireCreatureAssistance(ctx context.Context, motion *creatureMotion, players []playerPos, now time.Time) {
 	if s == nil || motion == nil {
 		return
 	}
-	var enemy playerPos
-	enemyOK := false
-	for i := range players {
-		if players[i].GUID == motion.AssistVictim {
-			if players[i].Sess == nil || players[i].Sess.player == nil || players[i].IsDead || players[i].Sess.isDeadOrGhost() {
+	s.motionMu.Lock()
+	var due []pendingCreatureAssist
+	keep := motion.AssistQueue[:0]
+	for _, ev := range motion.AssistQueue {
+		if !now.Before(ev.at) {
+			due = append(due, ev)
+		} else {
+			keep = append(keep, ev)
+		}
+	}
+	motion.AssistQueue = keep
+	s.motionMu.Unlock()
+	for _, ev := range due {
+		var enemy playerPos
+		enemyOK := false
+		for i := range players {
+			if players[i].GUID == ev.victim && players[i].Map == motion.Map && players[i].InstanceID == motion.InstanceID {
+				if players[i].Sess == nil || players[i].Sess.player == nil || players[i].IsDead || players[i].Sess.isDeadOrGhost() {
+					break
+				}
+				enemy, enemyOK = players[i], true
 				break
 			}
-			enemy, enemyOK = players[i], true
-			break
 		}
-	}
-	s.motionMu.Lock()
-	victimGUID := motion.AssistVictim
-	assistants := motion.Assistants
-	motion.AssistAt = time.Time{}
-	motion.AssistVictim = 0
-	motion.Assistants = nil
-	var qualified []uint64
-	if victimGUID != 0 {
-		if enemyOK {
-			for _, guid := range assistants {
-				a := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, guid)
-				if a == nil {
-					continue
+		s.motionMu.Lock()
+		var qualified []uint64
+		if ev.victim != 0 {
+			if enemyOK {
+				for _, guid := range ev.assistants {
+					a := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, guid)
+					if a == nil {
+						continue
+					}
+					if !canCreatureAssistTo(s, a, motion, enemy) {
+						continue
+					}
+					a.AlreadyCallAssistance = true
+					qualified = append(qualified, guid)
 				}
-				if !canCreatureAssistTo(s, a, motion, enemy) {
-					continue
+			} else if victim := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, ev.victim); victim != nil && victim.Health > 0 {
+				// Creature-victim twin: an evading victim is NOT
+				// pre-dropped — each assistant fails CanAssistTo via
+				// the enemy-evade leg the generic twin carries.
+				creatureEnemy := assistParty{ok: true, faction: victim.Faction, evading: victim.Evading}
+				friend := assistParty{ok: true, faction: motion.Faction}
+				for _, guid := range ev.assistants {
+					a := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, guid)
+					if a == nil {
+						continue
+					}
+					if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, creatureEnemy, true) {
+						continue
+					}
+					a.AlreadyCallAssistance = true
+					qualified = append(qualified, guid)
 				}
-				a.AlreadyCallAssistance = true
-				qualified = append(qualified, guid)
-			}
-		} else if victim := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, victimGUID); victim != nil && victim.Health > 0 {
-			// AttackStart funnel S5: the delayed arm's creature-victim
-			// twin. A missing or dead victim drains with zero engages
-			// (the player dead-victim twin; C++ drops the event only on
-			// GetUnit failure, Creature.cpp:228). An evading victim is
-			// NOT pre-dropped: C++ iterates assistants and each fails
-			// CanAssistTo via the enemy-evade leg, which the generic
-			// twin carries in enemy.evading.
-			creatureEnemy := assistParty{ok: true, faction: victim.Faction, evading: victim.Evading}
-			friend := assistParty{ok: true, faction: motion.Faction}
-			for _, guid := range assistants {
-				a := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, guid)
-				if a == nil {
-					continue
-				}
-				if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, creatureEnemy, true) {
-					continue
-				}
-				a.AlreadyCallAssistance = true
-				qualified = append(qualified, guid)
 			}
 		}
-	}
-	s.motionMu.Unlock()
-	for _, guid := range qualified {
-		s.triggerCreatureAggro(ctx, guid, victimGUID, false)
+		s.motionMu.Unlock()
+		for _, guid := range qualified {
+			s.triggerCreatureAggro(ctx, guid, ev.victim, false)
+		}
 	}
 }
 
@@ -7155,6 +7259,9 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 		}
 		s.motionMu.Unlock()
 		if engaged {
+			if m := s.findCreatureMotion(mapID, instanceID, rawGUID); m != nil {
+				s.sendAIReactionHostileOnAttack(m)
+			}
 			startPkt := buildAttackStart(rawGUID, lastCharmer)
 			s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, mapID, instanceID, rawGUID)
 		}
@@ -10122,6 +10229,7 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	motion.AssistAt = time.Time{}
 	motion.AssistVictim = 0
 	motion.Assistants = nil
+	motion.AssistQueue = nil
 	// CombatAI::Reset (CombatAI.cpp:64-67): evade clears the AI event
 	// schedule; the next engage re-arms it via the JustEngagedWith pre-arm.
 	motion.SpellEventTimes = nil
@@ -12661,15 +12769,15 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// carries no kit and still can be. Creature victims daze too
 	// (Unit.cpp:1525: player OR !isWorldBoss); the behind-arc test
 	// reads the victim motion's orientation and the world-boss gate
-	// is type_flags BOSS_MOB (Creature.cpp:2353, !IsPet() via the
-	// OwnerGUID==0 twin, lua_creature_events.go:3530).
+	// is type_flags BOSS_MOB (Creature.cpp:2353) and !IsPet() via the
+	// motionIsPet twin (Unit.h:839).
 	victimBehind := false
 	victimWorldBoss := false
 	if isPlayerVictim {
 		victimBehind = !hasInArc(target.Sess.player.Orientation, target.Sess.player.X, target.Sess.player.Y, motion.X, motion.Y, math.Pi)
 	} else if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
 		victimBehind = !hasInArc(vm.Orientation, vm.X, vm.Y, motion.X, motion.Y, math.Pi)
-		victimWorldBoss = vm.TypeFlags&creatureTypeFlagBossMob != 0 && vm.OwnerGUID == 0
+		victimWorldBoss = vm.TypeFlags&creatureTypeFlagBossMob != 0 && !motionIsPet(vm)
 	}
 	if (isPlayerVictim || !victimWorldBoss) &&
 		(outcome == protocol.MeleeHitNormal || outcome == protocol.MeleeHitCrit ||
@@ -13366,6 +13474,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if switched, newVictim, dirty := motion.ThreatMgr.Update(100, inMeleeOf); !passive && switched && newVictim != 0 {
 			motion.TargetGUID = newVictim
 			s.broadcastHighestThreatUpdateInInstance(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.GUID, newVictim, motion.ThreatMgr.SortedEntriesAvailable(), motion.PhaseMask)
+			s.sendAIReactionHostileOnAttack(motion)
 			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), buildAttackStart(motion.GUID, newVictim), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 		} else if !passive && switched && newVictim == 0 && motion.ThreatMgr.IsOffline(oldTarget) {
 			// Every entry is offline (ReselectVictim null): C++
@@ -13398,6 +13507,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		} else if !passive && motion.TargetGUID == 0 {
 			if victim := motion.ThreatMgr.GetCurrentVictim(); victim != 0 {
 				motion.TargetGUID = victim
+				s.sendAIReactionHostileOnAttack(motion)
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), buildAttackStart(motion.GUID, victim), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 				s.broadcastHighestThreatUpdateInInstance(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.GUID, victim, motion.ThreatMgr.SortedEntriesAvailable(), motion.PhaseMask)
 			}
@@ -13693,8 +13803,15 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if victimAlive {
 				stopPkt := buildAttackStop(motion.GUID, motion.TargetGUID, false)
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+				// AttackStop resets SetNoCallAssistance(false)
+				// (Unit.cpp:5783), so the re-Attack's tail
+				// (Unit.cpp:5736-5737) sends AI_REACTION_HOSTILE and
+				// calls assistance again.
+				motion.AlreadyCallAssistance = false
+				s.sendAIReactionHostileOnAttack(motion)
 				startPkt := buildAttackStart(motion.GUID, motion.TargetGUID)
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+				s.callCreatureAssistance(ctx, motion)
 			}
 		}
 		// A timed flee on a non-critter expires into the normal tick below
@@ -13760,7 +13877,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// gathered assistants re-check CanAssistTo and engage the victim. Fires
 	// from the caller's combat tick; pets never carry a pending assist, but
 	// temp summons are not pets, so the summoned step runs it.
-	if !motion.AssistAt.IsZero() && (motion.OwnerGUID == 0 || summoned) && !now.Before(motion.AssistAt) {
+	if len(motion.AssistQueue) > 0 && (motion.OwnerGUID == 0 || summoned) && !now.Before(motion.AssistQueue[0].at) {
 		s.fireCreatureAssistance(ctx, motion, players, now)
 	}
 
@@ -13827,6 +13944,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				motion.ChaseArrived = false
 				entries := motion.ThreatMgr.SortedEntriesAvailable()
 				s.broadcastHighestThreatUpdateInInstance(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.GUID, nextVictim, entries, motion.PhaseMask)
+				s.sendAIReactionHostileOnAttack(motion)
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), buildAttackStart(motion.GUID, nextVictim), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 				return
 			}
@@ -14010,7 +14128,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		} else if !inDungeon && homeDist > leashDist {
 			taunted := motion.ThreatMgr != nil && motion.ThreatMgr.HasAnyTaunt()
 			recentlyDamaged := !motion.LastDamaged.IsZero() && now.Sub(motion.LastDamaged) < 10*time.Second
-			bossMob := motion.TypeFlags&creatureTypeFlagBossMob != 0
+			bossMob := motion.TypeFlags&creatureTypeFlagBossMob != 0 && !motionIsPet(motion)
 			leashBreach = bossMob || (!recentlyDamaged && !taunted)
 		}
 		if leashBreach {
@@ -14032,6 +14150,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				motion.ChaseArrived = false
 				entries := motion.ThreatMgr.SortedEntriesAvailable()
 				s.broadcastHighestThreatUpdateInInstance(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.GUID, nextVictim, entries, motion.PhaseMask)
+				s.sendAIReactionHostileOnAttack(motion)
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), buildAttackStart(motion.GUID, nextVictim), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 				return
 			}
@@ -18556,7 +18675,7 @@ func (s *Server) creatureSightHomeDistanceOK(caller *creatureMotion, victimX, vi
 		if dungeon {
 			return true
 		}
-		worldBoss := caller.TypeFlags&creatureTypeFlagBossMob != 0
+		worldBoss := caller.TypeFlags&creatureTypeFlagBossMob != 0 && !motionIsPet(caller)
 		recentlyDamaged := !caller.LastDamaged.IsZero() && time.Since(caller.LastDamaged) < 10*time.Second
 		taunted := s.creatureHasAuraType(creatureAuraKeyForMotion(caller), spellAuraModTaunt)
 		if !worldBoss && (recentlyDamaged || taunted) {
@@ -19825,6 +19944,21 @@ func (s *Server) broadcastAIReactionAt(mapID, instanceID uint32, guid uint64, re
 	buf.WriteU64(guid)
 	buf.WriteU32(reactionType)
 	s.broadcastToVisibleSetFromPhaseLocked(uint16(protocol.OpcodeSMSG_AI_REACTION), buf.Bytes(), mapID, instanceID, x, y, z, phase)
+}
+
+// sendAIReactionHostileOnAttack is the Unit::Attack engage tail
+// (Unit.cpp:5729-5741): a new-victim Attack sends
+// SendAIReaction(AI_REACTION_HOSTILE) (Creature.cpp:2390-2398) unless
+// the attacker is controlled by a player or an NPC-bot/pet. Fresh
+// engages send it at their engage sites; victim switches reach
+// Attack through CreatureAI::UpdateVictim's AttackStart
+// (CreatureAI.cpp:251-257), so every switch twin that broadcasts
+// SMSG_ATTACK_START sends the reaction first, in C++ order.
+func (s *Server) sendAIReactionHostileOnAttack(motion *creatureMotion) {
+	if s == nil || motion == nil || creatureAttackControlledByPlayer(motion) || motionIsPet(motion) {
+		return
+	}
+	s.broadcastAIReactionAt(motion.Map, motion.InstanceID, motion.GUID, 2, motion.X, motion.Y, motion.Z, motion.PhaseMask)
 }
 
 // loadCreatureSpells queries spells configured for this creature entry from creature_template_spell.

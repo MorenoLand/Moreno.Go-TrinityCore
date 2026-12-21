@@ -3580,6 +3580,42 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return []any{s.creatureCanAssistTo(faction, nonAggressive, health, evading, inCombat, unitFlags, flagsExtra, ownerGUID, charmerGUID, friend, enemy, checkfaction)}, nil
 	}
+	// SelectNearestTarget([dist[, playerOnly]]) is
+	// Creature::SelectNearestTarget (Creature.cpp:2362-2372): the
+	// nearest hostile unit within dist (0 = MAX_VISIBILITY_DISTANCE),
+	// threat-list independent; nil when none. Backs the twin-emperor
+	// teleport engage and the Ramstein summon engage, whose Lua ports
+	// previously hand-rolled a players-only pool.
+	methods["SelectNearestTarget"] = func(_ context.Context, args []any) ([]any, error) {
+		var dist float32
+		if len(args) >= 1 && args[0] != nil {
+			d, err := luaGenericFloat32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			dist = d
+		}
+		playerOnly := luaOptionalBoolArg(args, 1, false)
+		guid, isPlayer := s.selectNearestTarget(motion, dist, playerOnly)
+		return []any{s.luaNearestTargetObject(motion, guid, isPlayer)}, nil
+	}
+	// SelectNearestTargetInAttackDistance([dist]) is
+	// Creature::SelectNearestTargetInAttackDistance
+	// (Creature.cpp:2375-2388): dist 0 runs the CanStartAttack arm
+	// over an unbounded range, a positive dist forces the
+	// IsValidAttackTarget arm within dist; nil when none.
+	methods["SelectNearestTargetInAttackDistance"] = func(ctx context.Context, args []any) ([]any, error) {
+		var dist float32
+		if len(args) >= 1 && args[0] != nil {
+			d, err := luaGenericFloat32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			dist = d
+		}
+		guid, isPlayer := s.selectNearestTargetInAttackDistance(ctx, motion, dist)
+		return []any{s.luaNearestTargetObject(motion, guid, isPlayer)}, nil
+	}
 	// CanSwim is Creature::CanSwim (Creature.h:105):
 	// GetMovementTemplate().IsSwimAllowed() || IsPet(). The template
 	// row rides loadCreatureStats (creature_template_movement, with
@@ -4411,12 +4447,13 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// IsWorldBoss is CreatureMethods::IsWorldBoss:
 	// Creature::isWorldBoss (Creature.cpp:2353-2358) — type_flags &
 	// CREATURE_TYPE_FLAG_BOSS_MOB (0x4, SharedDefines.h:2731), not a pet.
-	// Handler-surface twin of the session binding (lua_objects.go:689);
-	// pets are motions with a nonzero OwnerGUID (the pet_combat.go
-	// isPet twin).
+	// Handler-surface twin of the session binding (lua_objects.go);
+	// IsPet is the UNIT_MASK_PET bit (Unit.h:839), the motionIsPet
+	// twin — a guardian/temp-summon/charmed boss-flag creature with
+	// an owner is still a world boss (isElite precedent below).
 	methods["IsWorldBoss"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
-		boss := motion.TypeFlags&0x4 != 0 && motion.OwnerGUID == 0
+		boss := motion.TypeFlags&0x4 != 0 && !motionIsPet(motion)
 		s.motionMu.Unlock()
 		return []any{boss}, nil
 	}
@@ -5032,6 +5069,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		motion.AssistAt = time.Time{}
 		motion.AssistVictim = 0
 		motion.Assistants = nil
+		motion.AssistQueue = nil
 		motion.InCombat = false
 		if motion.ThreatMgr != nil {
 			motion.ThreatMgr.ClearThreat()
@@ -8193,6 +8231,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			motion.AssistAt = time.Time{}
 			motion.AssistVictim = 0
 			motion.Assistants = nil
+			motion.AssistQueue = nil
 			motion.InCombat = false
 			if motion.ThreatMgr != nil {
 				motion.ThreatMgr.ClearThreat()

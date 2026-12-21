@@ -824,6 +824,47 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.motionMu.Unlock()
 		return []any{s.server.creatureCanAssistTo(faction, nonAggressive, health, evading, inCombat, unitFlags, flagsExtra, ownerGUID, charmerGUID, friend, enemy, checkfaction)}, nil
 	}
+	// SelectNearestTarget([dist[, playerOnly]]) is
+	// Creature::SelectNearestTarget (Creature.cpp:2362-2372), the
+	// session-creature twin of the handler binding; a motion that no
+	// longer resolves reads nil.
+	methods["SelectNearestTarget"] = func(_ context.Context, args []any) ([]any, error) {
+		var dist float32
+		if len(args) >= 1 && args[0] != nil {
+			d, err := luaGenericFloat32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			dist = d
+		}
+		playerOnly := luaOptionalBoolArg(args, 1, false)
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return []any{nil}, nil
+		}
+		guid, isPlayer := s.server.selectNearestTarget(motion, dist, playerOnly)
+		return []any{s.server.luaNearestTargetObject(motion, guid, isPlayer)}, nil
+	}
+	// SelectNearestTargetInAttackDistance([dist]) is
+	// Creature::SelectNearestTargetInAttackDistance
+	// (Creature.cpp:2375-2388), the session-creature twin of the
+	// handler binding; a motion that no longer resolves reads nil.
+	methods["SelectNearestTargetInAttackDistance"] = func(ctx context.Context, args []any) ([]any, error) {
+		var dist float32
+		if len(args) >= 1 && args[0] != nil {
+			d, err := luaGenericFloat32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			dist = d
+		}
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return []any{nil}, nil
+		}
+		guid, isPlayer := s.server.selectNearestTargetInAttackDistance(ctx, motion, dist)
+		return []any{s.server.luaNearestTargetObject(motion, guid, isPlayer)}, nil
+	}
 	// CanSwim is Creature::CanSwim (Creature.h:105), the
 	// session-creature twin of the handler binding: template Swim or
 	// pet (nonzero OwnerGUID). A motion that no longer resolves reads
@@ -1783,6 +1824,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			motion.AssistAt = time.Time{}
 			motion.AssistVictim = 0
 			motion.Assistants = nil
+			motion.AssistQueue = nil
 			motion.InCombat = false
 			if motion.ThreatMgr != nil {
 				motion.ThreatMgr.ClearThreat()
@@ -3631,7 +3673,10 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if state.TypeFlags&0x4 == 0 {
 			return false
 		}
-		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil && motion.OwnerGUID != 0 {
+		// IsPet is the UNIT_MASK_PET bit (Unit.h:839), the motionIsPet
+		// twin — a guardian/temp-summon/charmed boss-flag creature with
+		// an owner is still a world boss (isElite precedent above).
+		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motionIsPet(motion) {
 			return false
 		}
 		return true

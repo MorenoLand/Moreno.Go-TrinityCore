@@ -971,7 +971,7 @@ func (s *Server) applyVehicleImmunities(motion *creatureMotion) {
 	}
 	add(immunityOpEffect, spellEffectKnockBack)
 	add(immunityOpEffect, spellEffectKnockBackDest)
-	if creatureType == creatureTypeMechanical && typeFlags&creatureTypeFlagBossMob == 0 {
+	if creatureType == creatureTypeMechanical && (typeFlags&creatureTypeFlagBossMob == 0 || motionIsPet(motion)) {
 		add(immunityOpEffect, spellEffectHeal)
 		add(immunityOpEffect, spellEffectHealPct)
 		add(immunityOpEffect, spellEffectDispel)

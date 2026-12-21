@@ -64704,7 +64704,7 @@ func (s *session) handleEffectKnockBack(ctx context.Context, spell wotlk.Spell, 
 			// leg as the creature-caster twin, and plain creature targets
 			// run the MoveKnockbackFrom leg through the shared helper.
 			tm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, targetGUID)
-			if tm != nil && (tm.TypeFlags&creatureTypeFlagBossMob != 0 || s.server.autoBalanceIsDungeonBoss(ctx, tm.Entry)) {
+			if tm != nil && ((tm.TypeFlags&creatureTypeFlagBossMob != 0 && !motionIsPet(tm)) || s.server.autoBalanceIsDungeonBoss(ctx, tm.Entry)) {
 				continue
 			}
 			if s.server.sendDrivenVehicleKnockBack(s.player.Map, s.player.InstanceID, targetGUID, fromX, fromY, speedXY, speedZ) {

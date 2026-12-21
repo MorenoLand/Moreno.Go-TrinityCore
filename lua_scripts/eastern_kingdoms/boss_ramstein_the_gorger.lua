@@ -47,7 +47,7 @@
 --   pet_combat.go:595), 30min=1800000ms) via
 --   creature:SummonCreature + the
 --   mob->AI()->AttackStart(SelectNearestTarget(100)) leg PORTED
---   below (nearest-alive-player twin + EngageWithTarget).
+--   below (bridged SelectNearestTarget + EngageWithTarget).
 -- Unmodeled (documented-only, no bridges on the Lua surface):
 -- - JustDied's AttackStart leg: PORTED above (see Ported arms).
 -- - JustDied's instance->SetData(TYPE_RAMSTEIN, DONE) leg and
@@ -113,32 +113,16 @@ end
 -- TEMPSUMMON_TIMED_OR_DEAD_DESPAWN, 30min); irand is inclusive
 -- on both ends, matching math.random(-10, 10). Each mob then
 -- AttackStarts the nearest target within 100 yd (C++
--- SelectNearestTarget(100): nearest HOSTILE unit — the
--- players-only twin below is the EngageWithTarget funnel's
--- player-target-only limit, so a non-player C++ pick no-ops
--- through it; the pick is computed once — positions are
+-- SelectNearestTarget(100): nearest HOSTILE unit, bridged — pets
+-- and hostile creatures are in the pool as in C++; the pick is
+-- computed once — positions are
 -- static across the synchronous loop and the new summons
 -- share Ramstein's faction, so they are never candidates).
 -- The instance SetData(TYPE_RAMSTEIN, DONE) leg stays out
 -- (no instance bridge).
-local function nearestAlivePlayer(creature, maxDist)
-    local mapId, instanceId = creature:GetMapId(), creature:GetInstanceId()
-    local best, bestDist = nil, nil
-    for _, p in ipairs(GetPlayersInWorld()) do
-        if p:GetMapId() == mapId and p:GetInstanceId() == instanceId
-                and not p:IsDead() then
-            local dist = creature:GetDistance(p)
-            if dist - creature:GetCombatReach() - 1.5 < maxDist and (bestDist == nil or dist < bestDist) then
-                best, bestDist = p, dist
-            end
-        end
-    end
-    return best
-end
-
 local function onJustDied(_, creature)
     cancelTimers(creature:GetGUIDLow())
-    local target = nearestAlivePlayer(creature, 100)
+    local target = creature:SelectNearestTarget(100)
     for _ = 1, 30 do
         local mob = creature:SummonCreature(NPC_MINDLESS_UNDEAD,
             3969.35 + math.random(-10, 10),

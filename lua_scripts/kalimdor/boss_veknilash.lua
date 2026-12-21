@@ -46,7 +46,7 @@
 --   engage + AddThreat(10000) at 2s. Stays out: the UNIT_STATE_STUNNED
 --   legs (no stun bridge — SetRooted is a different state), the 2s
 --   other-arm suppression (Lua timer chains keep running through the
---   window), SelectNearestTarget pet picks (player pool only), and
+--   window), and
 --   veklor's post-teleport ArcaneBurst 5s re-arm (cross-file timer
 --   tables are unreachable from this file). Veklor's own 30s pump is
 --   the C++ early-return no-op (timer reset only) and needs no arm.
@@ -260,24 +260,9 @@ local function onHealBrother(creature, guid)
 end
 
 -- C++ Creature::SelectNearestTarget(100) (Creature.cpp:2362): nearest
--- hostile unit within 100y, threat-list independent. Lua pool is
--- players only (pets not in GetPlayersInWorld) — documented
--- approximation; the engage + AddThreat(10000) order is C++-exact.
-local function nearestAlivePlayer(creature, maxDist)
-    local mapId, instanceId = creature:GetMapId(), creature:GetInstanceId()
-    local nearest, nearestDist = nil, nil
-    local reach = creature:GetCombatReach()
-    for _, p in ipairs(GetPlayersInWorld()) do
-        if p:GetMapId() == mapId and p:GetInstanceId() == instanceId
-                and not p:IsDead() then
-            local d = creature:GetDistance(p)
-            if d - reach - 1.5 < maxDist and (nearestDist == nil or d < nearestDist) then
-                nearest, nearestDist = p, d
-            end
-        end
-    end
-    return nearest
-end
+-- hostile unit within 100y, threat-list independent — bridged
+-- (lua_creature_events.go SelectNearestTarget), so pets and hostile
+-- creatures are in the pool exactly as in C++.
 
 -- C++ boss_twinemperorsAI::SetAfterTeleport (boss_twinemperors.cpp:241-250)
 -- per twin, in C++ order: InterruptNonMeleeSpells (no-op twin under
@@ -294,7 +279,7 @@ end
 -- C++ TryActivateAfterTTelep engage half (boss_twinemperors.cpp:267-272):
 -- nearest target within 100y -> AttackStart + AddThreat(10000).
 local function teleportEngage(twin)
-    local target = nearestAlivePlayer(twin, 100)
+    local target = twin:SelectNearestTarget(100)
     if target ~= nil then
         twin:EngageWithTarget(target)
         twin:AddThreat(target, 10000)

@@ -454,6 +454,7 @@ const (
 	smartTargetClosestPlayer     uint32 = 21
 	smartTargetOwnerOrSummoner   uint32 = 23
 	smartTargetThreatList        uint32 = 24
+	smartTargetClosestEnemy      uint32 = 25
 	smartTargetLootRecipients    uint32 = 27
 	smartTargetVehiclePassenger  uint32 = 29
 )
@@ -4476,6 +4477,7 @@ func (s *Server) smartActionCombatStop(ctx context.Context, motion *creatureMoti
 	motion.AssistAt = time.Time{}
 	motion.AssistVictim = 0
 	motion.Assistants = nil
+	motion.AssistQueue = nil
 	motion.InCombat = false
 	if motion.ThreatMgr != nil {
 		motion.ThreatMgr.ClearThreat()
@@ -7564,11 +7566,11 @@ func (s *Server) smartActionSetHomePos(ctx context.Context, motion *creatureMoti
 		s.motionMu.Unlock()
 	case smartTargetPosition:
 		// Dead leg: no targets resolve for POSITION, so nothing homes.
-	case smartTargetActionInvoker, smartTargetCreatureRange, smartTargetCreatureGUID, smartTargetCreatureDist, smartTargetGameObjectRange, smartTargetGameObjectGUID, smartTargetGameObjectDist, smartTargetClosestCreature, smartTargetClosestGameObject, smartTargetOwnerOrSummoner:
-		// C++ also lists CLOSEST_ENEMY (25), CLOSEST_FRIENDLY (26)
-		// and CLOSEST_UNSPAWNED_GAMEOBJECT (30); Go has no consts
-		// for them and smartTargets resolves none, so no row can
-		// reach this leg through them.
+	case smartTargetActionInvoker, smartTargetCreatureRange, smartTargetCreatureGUID, smartTargetCreatureDist, smartTargetGameObjectRange, smartTargetGameObjectGUID, smartTargetGameObjectDist, smartTargetClosestCreature, smartTargetClosestGameObject, smartTargetOwnerOrSummoner, smartTargetClosestEnemy:
+		// C++ also lists CLOSEST_FRIENDLY (26) and
+		// CLOSEST_UNSPAWNED_GAMEOBJECT (30); Go has no consts for
+		// them and smartTargets resolves none, so no row can reach
+		// this leg through them.
 		for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
 			if tgt.isPlayer {
 				continue
@@ -8488,6 +8490,15 @@ func (s *Server) smartTargets(ctx context.Context, motion *creatureMotion, st *s
 		return s.smartOwnerOrSummonerTarget(motion, ev.row.targetParam1)
 	case smartTargetThreatList:
 		return s.smartThreatListTargets(motion, float32(ev.row.targetParam1))
+	case smartTargetClosestEnemy:
+		// SMART_TARGET_CLOSEST_ENEMY (SmartScript.cpp:2815-2822):
+		// SelectNearestTarget(maxDist, playerOnly) — param1 is the
+		// max distance (0 = MAX_VISIBILITY_DISTANCE), param2 the
+		// playerOnly flag.
+		if guid, isPlayer := s.selectNearestTarget(motion, float32(ev.row.targetParam1), ev.row.targetParam2 != 0); guid != 0 {
+			return []smartTarget{{guid: guid, isPlayer: isPlayer}}
+		}
+		return nil
 	case smartTargetLootRecipients:
 		return s.smartLootRecipientTargets(motion)
 	case smartTargetVehiclePassenger:

@@ -3045,6 +3045,13 @@ func (s *Server) broadcastPendingAttackStarts(pending ...pendingAttackStart) {
 		if p.creature == 0 || p.victim == 0 {
 			continue
 		}
+		// Unit::Attack (Unit.cpp:5736): the switch Attack sends
+		// AI_REACTION_HOSTILE ahead of SMSG_ATTACK_START, gated on
+		// !IsControlledByPlayer && !IsNPCBotOrPet. A motion that no
+		// longer resolves keeps the packet pair.
+		if m := s.findCreatureMotion(p.mapID, p.instanceID, p.creature); m == nil || (!creatureAttackControlledByPlayer(m) && !motionIsPet(m)) {
+			s.broadcastAIReactionAt(p.mapID, p.instanceID, p.creature, 2, p.x, p.y, p.z, p.phase)
+		}
 		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), buildAttackStart(p.creature, p.victim), p.mapID, p.instanceID, p.x, p.y, p.z, p.phase)
 	}
 }

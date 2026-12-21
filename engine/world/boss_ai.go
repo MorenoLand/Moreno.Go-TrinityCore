@@ -6729,7 +6729,7 @@ func (s *Server) creatureEffectKnockBack(ctx context.Context, m *creatureMotion,
 			var tm *creatureMotion
 			if affectingPlayer {
 				tm = s.findCreatureMotion(m.Map, m.InstanceID, guid)
-				if tm != nil && (tm.TypeFlags&creatureTypeFlagBossMob != 0 || s.autoBalanceIsDungeonBoss(ctx, tm.Entry)) {
+				if tm != nil && ((tm.TypeFlags&creatureTypeFlagBossMob != 0 && !motionIsPet(tm)) || s.autoBalanceIsDungeonBoss(ctx, tm.Entry)) {
 					continue
 				}
 			}
