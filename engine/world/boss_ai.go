@@ -10442,7 +10442,7 @@ func (s *Server) creatureEffectEnvironmentalDamage(ctx context.Context, m *creat
 			if isHybrid {
 				armor := s.liveCreatureArmor(key, motion, float64(victimArmor))
 				armor = s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), armor, spell, true)
-				hybridArmorReduced = calcArmorReducedDamage(armor, uint8(m.Level), uint8(level), damage)
+				hybridArmorReduced = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), uint8(m.Level), uint8(level), damage)
 			}
 			resisted, _ = calcMagicSpellResistance(damage, schoolMask, resistances, uint8(m.Level), uint8(level), true, false, s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(m), spell, true, uint32(schoolMask)), spellResistInput{
 				ignoreResistances:  spell.AttributesEx4&spellAttr4IgnoreResistances != 0,
@@ -10450,7 +10450,7 @@ func (s *Server) creatureEffectEnvironmentalDamage(ctx context.Context, m *creat
 				hybrid:             isHybrid,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
-			})
+			}, s.creatureSpellPenetration(m))
 		}
 		var absorbed uint32
 		bypass := absorbIgnoreBypass(damage, 0)
@@ -12259,7 +12259,7 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&
 				!isHybridSpell && spell.Attributes&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), spell, true)
-				damage = calcArmorReducedDamage(armor, uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
+				damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 			}
 			// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
 			// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
@@ -12329,7 +12329,7 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 				hybridArmorReduced := uint32(0)
 				if isHybridSpell {
 					armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), spell, true)
-					hybridArmorReduced = calcArmorReducedDamage(armor, uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
+					hybridArmorReduced = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 				}
 				if isTwilightBloodbolt(spell.ID) {
 					// spell_blood_queen_twilight_bloodbolt::HandleResistance
@@ -12354,7 +12354,7 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 						hybrid:             isHybridSpell,
 						hybridArmorReduced: hybridArmorReduced,
 						targetResistMod:    targetResistMod,
-					})
+					}, s.creatureSpellPenetration(m))
 				}
 			}
 			if damage > 0 {
@@ -12571,7 +12571,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 			isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid && spell.Attributes&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), spell, true)
-				damage = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
+				damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), attackerLevel, victimLevel, damage)
 			}
 			// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
 			// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
@@ -12645,7 +12645,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 				hybridArmorReduced := uint32(0)
 				if isHybrid {
 					armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), spell, true)
-					hybridArmorReduced = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
+					hybridArmorReduced = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), attackerLevel, victimLevel, damage)
 				}
 				resistances := s.petFoldedResistances(victimKey, stats.Resistances)
 				if isTwilightBloodbolt(spell.ID) {
@@ -12668,7 +12668,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 						hybrid:             isHybrid,
 						hybridArmorReduced: hybridArmorReduced,
 						targetResistMod:    targetResistMod,
-					})
+					}, s.creatureSpellPenetration(m))
 				}
 			}
 			if damage > 0 {
@@ -14729,7 +14729,7 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&
 				!isHybridSpell && auraSpell.Attributes&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), auraSpell, true)
-				damage = calcArmorReducedDamage(armor, uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
+				damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 			}
 			if damage > 0 {
 				victimTarget := combatTarget{
@@ -14771,7 +14771,7 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 			hybridArmorReduced := uint32(0)
 			if isHybridSpell {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), auraSpell, true)
-				hybridArmorReduced = calcArmorReducedDamage(armor, uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
+				hybridArmorReduced = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 			}
 			resisted, damage = calcMagicSpellResistance(damage, uint8(schoolMask), vs.player.Resistances, uint8(maxUint32(m.Level, 1)), vs.player.Level, false, false, s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(m), auraSpell, true, uint32(schoolMask)), spellResistInput{
 				ignoreResistances:  auraSpell.AttributesEx4&spellAttr4IgnoreResistances != 0,
@@ -14779,7 +14779,7 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 				hybrid:             isHybridSpell,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
-			})
+			}, s.creatureSpellPenetration(m))
 			if resisted > 0 {
 				if damage == 0 {
 					hitInfo |= protocol.HitInfoFullResist

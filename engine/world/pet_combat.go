@@ -3167,7 +3167,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			// Unit::GetUnitDodgeChance (Unit.cpp:2676-2681): the victim's
 			// SPELL_AURA_MOD_DODGE_PERCENT (49) total adds to the 5% base
 			// (dodge is not arc-gated for creatures).
-			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent) * 100
+			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent)*100 + s.creatureDodgeBonusBP(vm)
 			// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2858-2880): the
 			// victim's 187 total and caster-matched 308 total are
 			// pre-resilience; ApplyResilience no-ops for a creature victim
@@ -3186,17 +3186,16 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			// Unit.cpp:2738-2740).
 			if inFront && vm.FlagsExtra&0x00000004 == 0 && !avoidKilled && s.creatureCanParry(vm) {
 				canParry = true
-				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
+				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent)*100 + s.creatureParryBonusBP(vm)
 			}
 			if inFront && vm.FlagsExtra&0x00000010 == 0 && !avoidKilled {
 				canBlock = true
 				victimBlockBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
-				// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811):
-				// bot block stat replaces the 5% base, 0 for
-				// non-blocking classes; aura 51 and skill still add.
-				if !s.creatureBotBlocks(vm) {
-					victimBlockBonusBP -= 500
-				}
+				// GetUnitBlockChance's npcbot arm (Unit.cpp:2803-2804)
+				// replaces the 5% base with the bot block stat (0 for
+				// non-blocking classes, spellbreaker +90); aura 51 and
+				// skill still add.
+				victimBlockBonusBP += s.creatureBlockBonusBP(vm)
 			}
 			// Creature::CanDodge npcbot gate (Creature.cpp:3661,
 			// Unit.cpp:2678-2680) and the bot-victim behind-arc

@@ -27378,6 +27378,9 @@ func (srv *Server) creatureHealingDoneFlatEx(casterKey creatureAuraKey, casterLe
 	// gated, 0 for wild creatures).
 	if casterKey.GUID != 0 {
 		if motion := srv.findCreatureMotion(casterKey.Map, casterKey.InstanceID, casterKey.GUID); motion != nil {
+			// SpellBaseHealingBonusDone npcbot arm (Unit.cpp:7771-7773):
+			// bot spell power joins the advertised benefit.
+			advertised += int32(srv.creatureSpellPower(motion))
 			ownerSess := modOwner
 			if ownerSess == nil {
 				_, ownerSess, _ = srv.creatureActualOwner(motion)
@@ -39334,6 +39337,14 @@ func (srv *Server) spellTakenBlockAmountFrom(target combatTarget, isPlayerVictim
 		blockChanceBP = int32(math.Round(float64(vicSess.player.BlockPercentage)*100)) + skillDiff*4
 	} else {
 		blockChanceBP = 500 + creatureAuraModifierSum(srv, creatureAuraKeyForTarget(target), spellAuraModBlockPercent)*100 + skillDiff*10
+		// GetUnitBlockChance npcbot arm (Unit.cpp:2803-2804): the bot
+		// block stat replaces the 5% base (0 non-blocking, spellbreaker
+		// +90) on this isSpellBlocked roll too.
+		if srv != nil {
+			if tm := srv.findCreatureMotion(target.Map, target.InstanceID, target.GUID); tm != nil {
+				blockChanceBP += srv.creatureBlockBonusBP(tm)
+			}
+		}
 	}
 	if blockChanceBP <= 0 || rand.IntN(10000) >= int(blockChanceBP) {
 		return 0, false
@@ -39582,7 +39593,7 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 				canBlock = false
 			} else {
 				victimKey := creatureAuraKeyForPlayer(*s.player, targetGUID)
-				victimDodgeBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent) * 100
+				victimDodgeBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent)*100 + s.server.creatureDodgeBonusBP(tm)
 				// Creature::CanDodge/CanParry npcbot gates
 				// (Creature.cpp:3661/:3656): GetUnitDodgeChance /
 				// GetUnitParryChance return 0 for a bot that cannot
@@ -39591,18 +39602,17 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 					canDodge = false
 				}
 				if tm.FlagsExtra&0x00000004 == 0 && s.server.creatureCanParry(tm) {
-					victimParryBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
+					victimParryBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModParryPercent)*100 + s.server.creatureParryBonusBP(tm)
 				} else {
 					canParry = false
 				}
 				if tm.FlagsExtra&0x00000010 == 0 {
 					victimBlockBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
-					// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811):
-					// bot block stat replaces the 5% base, 0 for
-					// non-blocking classes; aura 51 and skill still add.
-					if !s.server.creatureBotBlocks(tm) {
-						victimBlockBonusBP -= 500
-					}
+					// GetUnitBlockChance's npcbot arm (Unit.cpp:2803-2804)
+					// replaces the 5% base with the bot block stat (0 for
+					// non-blocking classes, spellbreaker +90); aura 51 and
+					// skill still add.
+					victimBlockBonusBP += s.server.creatureBlockBonusBP(tm)
 				} else {
 					canBlock = false
 				}
@@ -50029,6 +50039,10 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			pen := uint32(0)
 			if tickCaster != nil && tickCaster.player != nil {
 				pen = tickCaster.player.SpellPenetration
+			} else if ts.server != nil {
+				// CalcAbsorbResist npcbot arm (Unit.cpp:1793-1794): a bot
+				// caster's spell penetration subtracts from resistance.
+				pen = ts.server.creatureSpellPenetrationByGUID(ts.player.Map, ts.player.InstanceID, aura.CasterGUID)
 			}
 			// Unit::CalcSpellResistedDamage (Unit.cpp:1764-1770): the hybrid
 			// armor figure is evaluated on the post-resilience damage, like
@@ -50647,6 +50661,10 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			pen := uint32(0)
 			if tickCaster != nil && tickCaster.player != nil {
 				pen = tickCaster.player.SpellPenetration
+			} else if ts.server != nil {
+				// CalcAbsorbResist npcbot arm (Unit.cpp:1793-1794): a bot
+				// caster's spell penetration subtracts from resistance.
+				pen = ts.server.creatureSpellPenetrationByGUID(ts.player.Map, ts.player.InstanceID, aura.CasterGUID)
 			}
 			// Unit::CalcSpellResistedDamage (Unit.cpp:1764-1770): the hybrid
 			// armor figure is evaluated on the post-resilience damage, like
@@ -51125,11 +51143,11 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		burnResisted := uint32(0)
 		burnPreResistDmg := dmg
 		if aura.SchoolMask > 1 && burnCasterLevel > 0 {
-			// Spell penetration is a player-only stat; a creature caster
-			// contributes none (like the other tick pipelines).
 			pen := uint32(0)
 			if burnCaster != nil && burnCaster.player != nil {
 				pen = burnCaster.player.SpellPenetration
+			} else if ts.server != nil {
+				pen = ts.server.creatureSpellPenetrationByGUID(ts.player.Map, ts.player.InstanceID, aura.CasterGUID)
 			}
 			// Unit::CalcSpellResistedDamage (Unit.cpp:1764-1770): the hybrid
 			// armor figure is evaluated on the post-resilience damage, like
@@ -52339,6 +52357,8 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			pen := uint32(0)
 			if tickCaster != nil && tickCaster.player != nil {
 				pen = tickCaster.player.SpellPenetration
+			} else if s.server != nil {
+				pen = s.server.creatureSpellPenetrationByGUID(key.Map, key.InstanceID, aura.CasterGUID)
 			}
 			// AuraEffect::HandleAuraModResistance (SpellAuraEffects.cpp:3255):
 			// the live resistance fold (22/101/143) lands on every creature
@@ -53056,6 +53076,8 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			pen := uint32(0)
 			if tickCaster != nil && tickCaster.player != nil {
 				pen = tickCaster.player.SpellPenetration
+			} else if s.server != nil {
+				pen = s.server.creatureSpellPenetrationByGUID(key.Map, key.InstanceID, aura.CasterGUID)
 			}
 			// AuraEffect::HandleAuraModResistance (SpellAuraEffects.cpp:3255):
 			// the live resistance fold (22/101/143) lands on every creature
@@ -53598,11 +53620,11 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		burnResisted := uint32(0)
 		burnPreResistDmg := dmg
 		if aura.SchoolMask > 1 && burnCasterLevel > 0 {
-			// Spell penetration is a player-only stat; a creature caster
-			// contributes none (like the other tick pipelines).
 			pen := uint32(0)
 			if burnCaster != nil && burnCaster.player != nil {
 				pen = burnCaster.player.SpellPenetration
+			} else if s.server != nil {
+				pen = s.server.creatureSpellPenetrationByGUID(key.Map, key.InstanceID, aura.CasterGUID)
 			}
 			// AuraEffect::HandleAuraModResistance (SpellAuraEffects.cpp:3255):
 			// the live resistance fold (22/101/143) lands on every creature

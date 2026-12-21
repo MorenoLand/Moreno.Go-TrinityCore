@@ -1662,7 +1662,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			if tm.FlagsExtra&0x00000004 != 0 {
 				canParry = false
 			} else {
-				victimParryBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
+				victimParryBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModParryPercent)*100 + s.server.creatureParryBonusBP(tm)
 			}
 			// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2858-2880): the
 			// victim's SPELL_AURA_MOD_ATTACKER_MELEE_CRIT_CHANCE (187) total
@@ -1685,17 +1685,15 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			// Unit::GetUnitDodgeChance (Unit.cpp:2676-2681): the victim's
 			// SPELL_AURA_MOD_DODGE_PERCENT (49) total adds to the 5% base for
 			// creature victims (totems gated above, like the parry arm).
-			victimDodgeBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent) * 100
+			victimDodgeBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent)*100 + s.server.creatureDodgeBonusBP(tm)
 			if (attackerInFront || ignoreHitDirection) && tm.FlagsExtra&0x00000010 == 0 {
 				canBlock = true
 				victimBlockBonusBP = s.server.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
-				// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811)
-				// replaces the 5% base with the bot block stat, which
-				// is 0 for non-blocking classes; the aura-51 and skill
-				// arms still add (Unit.cpp:2812-2817).
-				if !s.server.creatureBotBlocks(tm) {
-					victimBlockBonusBP -= 500
-				}
+				// GetUnitBlockChance's npcbot arm (Unit.cpp:2803-2804)
+				// replaces the 5% base with the bot block stat (0 for
+				// non-blocking classes, spellbreaker +90); the aura-51
+				// and skill arms still add (Unit.cpp:2805-2817).
+				victimBlockBonusBP += s.server.creatureBlockBonusBP(tm)
 			}
 			// Creature::CanParry/CanDodge npcbot gates (Creature.cpp
 			// :3656/:3661): GetUnitParryChance/GetUnitDodgeChance
@@ -2809,7 +2807,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	// (canBlock stays false), so only the dodge fold is wired here.
 	if !isPlayerVictim && s.server != nil {
 		if tm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); tm != nil && !s.server.isTotemGUID(target.GUID) {
-			victimDodgeBonusBP = s.server.creatureAuraTypeSum(creatureAuraKeyForTarget(target), spellAuraModDodgePercent) * 100
+			victimDodgeBonusBP = s.server.creatureAuraTypeSum(creatureAuraKeyForTarget(target), spellAuraModDodgePercent)*100 + s.server.creatureDodgeBonusBP(tm)
 			// Unit::GetUnitCriticalChanceTaken (Unit.cpp:2858-2880): the
 			// victim's SPELL_AURA_MOD_ATTACKER_RANGED_CRIT_CHANCE (188)
 			// total and caster-matched
@@ -2864,6 +2862,16 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		canBlock = false
 		if isPlayerVictim {
 			canDodge = false
+		}
+	}
+	// Creature::CanDodge npcbot gate + bot behind-arc dodge kill
+	// (Creature.cpp:3661, Unit.cpp:2225-2227), ranged twin of the
+	// melee arm.
+	if !isPlayerVictim && s.server != nil {
+		if tm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); tm != nil {
+			if !s.server.creatureCanDodge(tm) || (!attackerInFront && !ignoreHitDirection && tm.FlagsExtra&creatureFlagExtraNPCBot != 0) {
+				canDodge = false
+			}
 		}
 	}
 	// Unit::RollMeleeOutcomeAgainst's casting/cc'd victim arm
@@ -5020,6 +5028,12 @@ func (s *Server) creatureSpellDamageDoneFlat(ctx context.Context, m *creatureMot
 	advertised := int32(0)
 	for _, amt := range creatureAuraModifiersByMiscMask(s, creatureAuraKeyForMotion(m), spellAuraModDamageDone, uint32(spell.SchoolMask)) {
 		advertised += amt
+	}
+	// SpellBaseDamageBonusDone npcbot arm (Unit.cpp:7138-7140): bot
+	// spell power joins the advertised benefit on magic schools
+	// (SPELL_SCHOOL_MASK_MAGIC 0x7E).
+	if spell.SchoolMask&0x7E != 0 {
+		advertised += int32(s.creatureSpellPower(m))
 	}
 	advertised += s.creatureVictimDamageTakenFlat(m, spell, victimGUID)
 	// Guardian GetBonusDamage (Unit.cpp:6681-6683) rides whenever the

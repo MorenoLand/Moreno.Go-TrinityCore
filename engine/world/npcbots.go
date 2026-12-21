@@ -1067,13 +1067,458 @@ func (s *Server) creatureBotBlocks(m *creatureMotion) bool {
 
 // creatureParryChancePct mirrors Creature::GetCreatureParryChance
 // (Creature.cpp:3680): 5.0 without a bot AI, else the bot parry
-// stat. The stat itself (bot_ai::SetStats, bot_ai.cpp:2706-2741)
-// has no Go model; its gate is exact — !CanParry leaves parry at
-// 0 — and a parrying bot keeps the 5.0 base the stat starts from
-// (rating/defense/class additions stay unmodeled).
+// stat (bot_ai.cpp:2706-2741) — 0 when !CanParry, else 5 + free
+// level/8 + the Deflection flat (+5 warrior/rogue/paladin >= 10,
+// +3 hunter >= 20). Parry-rating and defense-bonus terms stay
+// unmodeled (strip 272 deterministic-legs convention, shared
+// with the dodge/block helpers below).
 func (s *Server) creatureParryChancePct(m *creatureMotion) float64 {
-	if _, isBot := s.npcBotClassOf(m); isBot && !s.creatureCanParry(m) {
+	class, _, free, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 5.0
+	}
+	if !s.creatureCanParry(m) {
 		return 0
 	}
-	return 5.0
+	value := 5.0
+	if free {
+		value += float64(m.Level / 8)
+	}
+	switch class {
+	case npcBotClassWarrior, npcBotClassRogue, npcBotClassPaladin:
+		if m.Level >= 10 {
+			value += 5.0
+		}
+	case npcBotClassHunter:
+		if m.Level >= 20 {
+			value += 3.0
+		}
+	}
+	return value
+}
+
+// npcBotStatInputs resolves the bot_ai::SetStats inputs Go can see
+// for a motion: bot class (extras), spec and free-vs-hired
+// (characters_npcbot; no row or Owner 0 reads free, the
+// npcBotMasterGUID convention). ok=false for non-bots and bots
+// without an extras row — the class gates cannot be evaluated
+// then and callers keep the non-bot Creature:: answers. The
+// equip-rating / primary-stat / Gt terms of SetStats
+// (bot_ai.cpp:1929) have no Go model (Equips are bare item IDs,
+// never aggregated), so the stat helpers below port only the
+// deterministic legs — free-bot level terms and class/spec flats
+// — as lower bounds on the C++ stat. mylevel (master level + rank
+// bonus, bot_ai.cpp:1935-1963) is approximated by the motion
+// level, which SetStats itself stamps via SetLevel.
+func (s *Server) npcBotStatInputs(m *creatureMotion) (class, spec uint8, free, ok bool) {
+	class, ok = s.npcBotClassOf(m)
+	if !ok {
+		return 0, 0, false, false
+	}
+	free = true
+	if s.Features != nil && s.Features.NPCBots != nil {
+		if data, found := s.Features.NPCBots.Get(m.Entry); found {
+			spec = data.Spec
+			free = data.Owner == 0
+		}
+	}
+	return class, spec, free, true
+}
+
+// creatureDodgeChancePct mirrors Creature::GetCreatureDodgeChance
+// (Creature.cpp:3684): 5.0 without a bot AI, else the bot dodge
+// stat (bot_ai.cpp:2742-2788) — 0 for blademasters (CanDodge
+// gate), else 5 + free level/8 + the +5 anticipation flat
+// (warrior/rogue/paladin/DK/shaman >= 15) + dark ranger 30.
+// Agility, dodge rating and defense-bonus terms stay unmodeled.
+func (s *Server) creatureDodgeChancePct(m *creatureMotion) float64 {
+	class, _, free, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 5.0
+	}
+	if class == BotClassBlademaster {
+		return 0
+	}
+	value := 5.0
+	if free {
+		value += float64(m.Level / 8)
+	}
+	switch class {
+	case npcBotClassWarrior, npcBotClassRogue, npcBotClassPaladin, BotClassDeathKnight, npcBotClassShaman:
+		if m.Level >= 15 {
+			value += 5.0
+		}
+	case BotClassDarkRanger:
+		value += 30.0
+	}
+	return value
+}
+
+// creatureBlockChancePct mirrors Creature::GetCreatureBlockChance
+// (Creature.cpp:3688): 5.0 without a bot AI, else the bot block
+// stat (bot_ai.cpp:2790-2833) — 0 for non-blocking classes, else
+// 5 + free level/4 capped at 75, spellbreaker +90 after the cap.
+// Block-rating and defense-bonus terms stay unmodeled.
+func (s *Server) creatureBlockChancePct(m *creatureMotion) float64 {
+	class, _, free, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 5.0
+	}
+	if !s.creatureBotBlocks(m) {
+		return 0
+	}
+	value := 5.0
+	if free {
+		value += float64(m.Level / 4)
+	}
+	if value > 75.0 {
+		value = 75.0
+	}
+	if class == BotClassSpellbreaker {
+		value += 90.0
+	}
+	return value
+}
+
+// creatureCritChancePct mirrors Creature::GetCreatureCritChance
+// (Creature.cpp:3692): 0 without a bot AI, else the bot crit stat
+// (bot_ai.cpp:2555-2693) — 0 for blademasters (CanCrit gate),
+// else free level/4 + the common +5 talent flat (>= 10, non-caster
+// classes) + class/spec flats, dreadlord doubled, dark ranger
+// +20. The Gt base/agility/intellect and crit-rating terms stay
+// unmodeled, so this is a lower bound; consumers that fold it
+// against the 5% creature base (GetUnitCriticalChanceDone,
+// Unit.cpp:2836-2844) must not let the missing Gt leg pull a bot
+// below that base.
+func (s *Server) creatureCritChancePct(m *creatureMotion) float64 {
+	class, spec, free, isBot := s.npcBotStatInputs(m)
+	if !isBot || class == BotClassBlademaster {
+		return 0
+	}
+	value := 0.0
+	if free {
+		value += float64(m.Level / 4)
+	}
+	if m.Level >= 10 {
+		switch class {
+		case npcBotClassMage, npcBotClassPriest, npcBotClassDruid, npcBotClassWarlock:
+		default:
+			value += 5.0
+		}
+	}
+	switch class {
+	case npcBotClassPaladin:
+		if spec == 6 && m.Level >= 25 { // retribution
+			value += 3.0
+		}
+		if spec == 5 && m.Level >= 45 { // protection
+			value += 6.0
+		}
+	case npcBotClassHunter:
+		if spec == 7 && m.Level >= 30 { // beast mastery
+			value += 3.0
+		}
+		if spec == 8 && m.Level >= 45 { // marksmanship
+			value += 5.0
+		}
+	case npcBotClassPriest:
+		if spec == 13 && m.Level >= 40 { // discipline
+			value += 3.0
+		}
+	case BotClassDeathKnight:
+		if m.Level >= 57 {
+			value += 3.0
+		}
+	case npcBotClassWarlock:
+		if m.Level >= 30 {
+			value += 3.0
+		}
+		if spec == 26 && m.Level >= 45 { // demonology
+			value += 10.0
+		}
+	case npcBotClassMage:
+		if spec == 22 && m.Level >= 35 { // arcane
+			value += 3.0
+		}
+	case BotClassDreadlord:
+		value *= 2.0
+	case BotClassDarkRanger:
+		value += 20.0
+	}
+	return value
+}
+
+// creatureBotHitChancePct is the bot hit stat behind
+// Creature::GetCreatureMissChance (Creature.cpp:3696,
+// GetBotMissChance = -hit, bot_ai.h:126): free level/8 + class
+// flats (bot_ai.cpp:2455-2497). Hero-ex classes (CanMiss false)
+// carry hit 100 — MeleeSpellMissChance returns 0 for them before
+// reading the stat (Unit.cpp:12416-12419), while the spell-hit
+// arm reads -miss directly (Object.cpp:2559). Hit-rating terms
+// stay unmodeled. Non-bots answer 0.
+func (s *Server) creatureBotHitChancePct(m *creatureMotion) float64 {
+	class, spec, free, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 0
+	}
+	if class >= BotClassBlademaster {
+		return 100.0
+	}
+	value := 0.0
+	if free {
+		value += float64(m.Level / 8)
+	}
+	switch class {
+	case npcBotClassRogue:
+		if m.Level >= 15 {
+			value += 5.0
+		}
+	case npcBotClassPaladin:
+		if spec == 4 && m.Level >= 55 { // holy
+			value += 4.0
+		}
+	case BotClassDeathKnight:
+		value += 3.0
+	case npcBotClassShaman:
+		if m.Level >= 40 && m.VirtualItemsKnown && m.VirtualItems[1] != 0 {
+			value += 6.0
+		}
+	case npcBotClassWarrior:
+		if spec == 2 && m.Level >= 30 { // fury
+			value += 3.0
+		}
+	case npcBotClassHunter:
+		if m.Level >= 10 {
+			value += 3.0
+		}
+	case npcBotClassPriest:
+		if m.Level >= 15 {
+			value += 3.0
+		}
+	case npcBotClassMage:
+		if m.Level >= 15 {
+			value += 6.0
+		} else if m.Level >= 10 {
+			value += 3.0
+		}
+	case npcBotClassWarlock:
+		if m.Level >= 10 {
+			value += 3.0
+		}
+	}
+	return value
+}
+
+// creatureArmorPenetrationCoef mirrors
+// Creature::GetCreatureArmorPenetrationCoef (Creature.cpp:3700):
+// 0 without a bot AI, else the bot armor-penetration percent
+// (bot_ai.cpp:2499-2513 plus the class overrides) — free
+// 5 + level/4, DK blood +10, dark ranger +50, blademaster +80
+// (bot_bm_ai.cpp:673), rogue serrated +9. ArP-rating, warrior
+// stance and mace-spec terms stay unmodeled. The consumer
+// (CalcArmorReducedDamage, Unit.cpp:1683-1688) applies it as an
+// uncapped percent of the full armor, unlike the player cap.
+func (s *Server) creatureArmorPenetrationCoef(m *creatureMotion) float64 {
+	class, spec, free, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 0
+	}
+	value := 0.0
+	if free {
+		value += 5.0 + float64(m.Level/4)
+	}
+	switch class {
+	case BotClassDeathKnight:
+		if spec == 16 && m.Level >= 64 { // blood
+			value += 10.0
+		}
+	case BotClassDarkRanger:
+		value += 50.0
+	case BotClassBlademaster:
+		value += 80.0
+	case npcBotClassRogue:
+		if m.Level >= 20 {
+			value += 9.0
+		}
+	}
+	return value
+}
+
+// creatureExpertise mirrors Creature::GetCreatureExpertise
+// (Creature.cpp:3704): 0 without a bot AI, else the bot expertise
+// (bot_ai.cpp:2515-2553) — free level/2 + spec flats, dreadlord
+// +40. Expertise-rating terms stay unmodeled. The consumer
+// (RollMeleeOutcomeAgainst, Unit.cpp:2211-2216) subtracts
+// expertise/4 percent from dodge and parry, white swings only.
+func (s *Server) creatureExpertise(m *creatureMotion) uint32 {
+	class, spec, free, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 0
+	}
+	value := uint32(0)
+	if free {
+		value += m.Level / 2
+	}
+	switch class {
+	case npcBotClassRogue:
+		if spec == 11 && m.Level >= 35 { // combat
+			value += 10
+		}
+	case npcBotClassPaladin:
+		if spec == 5 && m.Level >= 45 { // protection
+			value += 6
+		}
+	case npcBotClassWarrior:
+		if spec == 3 && m.Level >= 45 { // protection
+			value += 10
+		} else if spec == 1 && m.Level >= 40 { // arms
+			value += 4
+		}
+	case BotClassDeathKnight:
+		if (spec == 17 || spec == 18) && m.Level >= 64 { // frost/unholy
+			value += 5
+		} else if spec == 16 && m.Level >= 59 { // blood
+			value += 6
+		}
+	case BotClassDreadlord:
+		value += 40
+	}
+	return value
+}
+
+// npcBotIsCastingClass mirrors bot_ai::IsCastingClass
+// (bot_ai.cpp:12376): the classes whose spellpen/spellpower
+// SetStats block runs at all (bot_ai.cpp:2838).
+func npcBotIsCastingClass(class uint8) bool {
+	switch class {
+	case npcBotClassPaladin, npcBotClassPriest, npcBotClassShaman,
+		npcBotClassMage, npcBotClassWarlock, npcBotClassDruid,
+		BotClassObsidianDestroyer, BotClassArchmage, BotClassDreadlord,
+		BotClassSpellbreaker, BotClassDarkRanger:
+		return true
+	}
+	return false
+}
+
+// creatureSpellPenetration mirrors
+// Creature::GetCreatureSpellPenetration (Creature.cpp:3708): 0
+// without a bot AI, else the bot spell penetration
+// (bot_ai.cpp:2840-2844) — casting classes only, free level.
+// Equip spell-penetration terms stay unmodeled. The consumer
+// (CalcAbsorbResist, Unit.cpp:1793-1794) subtracts it from the
+// victim resistance.
+func (s *Server) creatureSpellPenetration(m *creatureMotion) uint32 {
+	class, _, free, isBot := s.npcBotStatInputs(m)
+	if !isBot || !npcBotIsCastingClass(class) {
+		return 0
+	}
+	if free {
+		return m.Level
+	}
+	return 0
+}
+
+// creatureSpellPower mirrors Creature::GetCreatureSpellPower
+// (Creature.cpp:3712): 0 without a bot AI, else the bot spell
+// power (bot_ai.cpp:2846-2945). Every deterministic leg there is
+// primary-stat- or attack-power-derived (equip spell power,
+// intellect/spirit/agility/strength shares), none of which Go
+// models for bots, and the free-bot base is commented out in
+// C++ — so the bridgeable value today is the exact non-bot 0 and
+// a lower bound of 0 for bots. The consumers
+// (SpellBaseDamageBonusDone Unit.cpp:7140, SpellBaseHealingBonusDone
+// :7773) still fold it so the stat lands when SetStats does.
+func (s *Server) creatureSpellPower(m *creatureMotion) uint32 {
+	return 0
+}
+
+// Victim-side bonus-BP deltas for the swing tables, which build
+// dodge/parry/block on the 5% creature base: (stat - 5) * 100.
+// The dodge/parry deltas answer 0 when the Can* gate kills the
+// leg outright (GetUnitDodgeChance/GetUnitParryChance return 0
+// before aura/skill, Unit.cpp:2678-2680, 2738-2740 — the call
+// sites' canDodge/canParry kills carry that), while block has no
+// gate, so its delta carries the non-blocking -500 itself.
+func (s *Server) creatureDodgeBonusBP(m *creatureMotion) int32 {
+	if !s.creatureCanDodge(m) {
+		return 0
+	}
+	return int32((s.creatureDodgeChancePct(m) - 5.0) * 100)
+}
+
+func (s *Server) creatureParryBonusBP(m *creatureMotion) int32 {
+	if !s.creatureCanParry(m) {
+		return 0
+	}
+	return int32((s.creatureParryChancePct(m) - 5.0) * 100)
+}
+
+func (s *Server) creatureBlockBonusBP(m *creatureMotion) int32 {
+	return int32((s.creatureBlockChancePct(m) - 5.0) * 100)
+}
+
+// creatureBotCritAdjustBP is the bot arm of
+// GetUnitCriticalChanceDone (Unit.cpp:2842-2844) as an adjustment
+// to the 5% creature base the swing tables build on: blademaster
+// crit stat is 0, so -500 (aura 52/290 still add in the caller,
+// like C++); other bots raise the base only by the known-leg
+// excess over 5, since the unmodeled Gt/rating legs mean the
+// lower-bound stat must not pull a bot below the base. Non-bots
+// answer 0. CREATURE_FLAG_EXTRA_NO_CRIT still overrides in the
+// caller (the C++ gate wraps the bot arm).
+func (s *Server) creatureBotCritAdjustBP(m *creatureMotion) int32 {
+	class, _, _, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 0
+	}
+	if class == BotClassBlademaster {
+		return -500
+	}
+	if excess := s.creatureCritChancePct(m) - 5.0; excess > 0 {
+		return int32(excess * 100)
+	}
+	return 0
+}
+
+// creatureBotHitBonusBP is the bot hit stat as a hit-bonus BP for
+// the melee tables (MeleeSpellMissChance adds GetCreatureMissChance
+// = -hit, Unit.cpp:12419): hit * 100. Hero-ex bots never miss —
+// MeleeSpellMissChance returns 0 before dual-wield/skill/aura
+// terms (Unit.cpp:12416-12418) — so they answer a dominating
+// bonus that clamps the table's miss leg to 0. Non-bots answer 0.
+func (s *Server) creatureBotHitBonusBP(m *creatureMotion) int32 {
+	class, _, _, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 0
+	}
+	if class >= BotClassBlademaster {
+		return 1000000
+	}
+	return int32(s.creatureBotHitChancePct(m) * 100)
+}
+
+// creatureBotArmorAfterPen applies the CalcArmorReducedDamage bot
+// arm (Unit.cpp:1683-1688): armor -= CalculatePct(armor, coef),
+// uncapped, floored at 0. Non-bots pass through unchanged.
+func (s *Server) creatureBotArmorAfterPen(m *creatureMotion, armor float64) float64 {
+	if coef := s.creatureArmorPenetrationCoef(m); coef != 0 {
+		armor -= armor * coef / 100.0
+		if armor < 0 {
+			armor = 0
+		}
+	}
+	return armor
+}
+
+// creatureSpellPenetrationByGUID resolves creatureSpellPenetration
+// for a caster known only by GUID (periodic tick pipelines, where
+// the caster session is nil for creature casters).
+func (s *Server) creatureSpellPenetrationByGUID(mapID, instanceID uint32, guid uint64) uint32 {
+	if s == nil || guid == 0 {
+		return 0
+	}
+	if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {
+		return s.creatureSpellPenetration(m)
+	}
+	return 0
 }

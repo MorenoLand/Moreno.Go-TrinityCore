@@ -1957,7 +1957,7 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 			!isHybridSpell && (!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) &&
 			(!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(motion), float64(p.Sess.player.Armor), inlineSpell, inlineSpellKnown)
-			damage = calcArmorReducedDamage(armor, uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, damage)
+			damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, damage)
 		}
 		// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
 		// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
@@ -2090,7 +2090,7 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 			hybridArmorReduced := uint32(0)
 			if isHybridSpell {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(motion), float64(p.Sess.player.Armor), inlineSpell, inlineSpellKnown)
-				hybridArmorReduced = calcArmorReducedDamage(armor, uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, damage)
+				hybridArmorReduced = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, damage)
 			}
 			resisted, damage = calcMagicSpellResistance(damage, schoolMask, p.Sess.player.Resistances, uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, false, false, s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(motion), inlineSpell, inlineSpellKnown, uint32(schoolMask)), spellResistInput{
 				ignoreResistances:  inlineSpellKnown && inlineSpell.AttributesEx4&spellAttr4IgnoreResistances != 0,
@@ -2098,7 +2098,7 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 				hybrid:             isHybridSpell,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
-			})
+			}, s.creatureSpellPenetration(motion))
 		}
 		// Unit::CalcAbsorbResist (Unit.cpp:1839-1857) absorb leg: max(194
 		// misc-masked pct, 245 ability pct affecting the cast spell) of the
@@ -2479,7 +2479,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 			(!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) &&
 			(!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), inlineSpell, inlineSpellKnown)
-			damage = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
+			damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), attackerLevel, victimLevel, damage)
 		}
 		// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
 		// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
@@ -2561,7 +2561,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 			hybridArmorReduced := uint32(0)
 			if isHybrid {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), inlineSpell, inlineSpellKnown)
-				hybridArmorReduced = calcArmorReducedDamage(armor, attackerLevel, victimLevel, damage)
+				hybridArmorReduced = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), attackerLevel, victimLevel, damage)
 			}
 			resistances := s.petFoldedResistances(victimKey, stats.Resistances)
 			resisted, damage = calcMagicSpellResistance(damage, schoolMask, resistances, attackerLevel, victimLevel, true, false, s.creatureIgnoreResistPctForSpell(casterKey, inlineSpell, inlineSpellKnown, uint32(schoolMask)), spellResistInput{
@@ -2570,7 +2570,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 				hybrid:             isHybrid,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
-			})
+			}, s.creatureSpellPenetration(motion))
 		}
 		if damage > 0 {
 			bypass := absorbIgnoreBypass(preResistDmg, s.creatureAbsorbIgnorePctForSpell(casterKey, uint32(schoolMask), spellID))
@@ -3148,7 +3148,9 @@ func (s *Server) serverCreatureSpellMissVerdict(ctx context.Context, m *creature
 		return protocol.SpellMissNone
 	}
 	casterLevel := uint8(maxUint32(m.Level, 1))
-	bonusHit := float64(s.creatureAuraSpellHitSum(creatureAuraKeyForMotion(m)))
+	// Bot spell-hit arm (Object.cpp:2558-2559): HitChance -= miss*100,
+	// i.e. += hit percent; hero-ex hit 100 never misses.
+	bonusHit := float64(s.creatureAuraSpellHitSum(creatureAuraKeyForMotion(m))) + s.creatureBotHitChancePct(m)
 	if isPlayerVictim && victimSess != nil {
 		bonusHit += float64(victimSess.playerAuraModifierByMiscMask(spellAuraModAttackerSpellHitChance, int32(spell.SchoolMask)))
 		bonusHit -= spellRatingHitPct(float64(victimSess.player.CombatRatings[CombatRatingHitTakenSpell]), victimSess.player.Level)
@@ -3300,7 +3302,7 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 			missChance = int32(float64(missChance) * (float64(victimLevel) / 10.0))
 		}
 	}
-	missChance -= s.creatureAuraTypeSum(casterKey, spellAuraModHitChance) * 100
+	missChance -= s.creatureAuraTypeSum(casterKey, spellAuraModHitChance)*100 + s.creatureBotHitBonusBP(m)
 	if isPlayerVictim && victimSess != nil {
 		if ranged {
 			missChance -= victimSess.totalAuraModifier(spellAuraModAttackerRangedHitChance) * 100
@@ -3379,25 +3381,24 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 			canParry = false
 			canBlock = false
 		} else {
-			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent) * 100
+			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent)*100 + s.creatureDodgeBonusBP(victimMotion)
 			// Creature::CanDodge/CanParry npcbot gates
 			// (Creature.cpp:3661/:3656, Unit.cpp:2678-2680, 2738-2740).
 			if !s.creatureCanDodge(victimMotion) {
 				canDodge = false
 			}
 			if victimMotion.FlagsExtra&0x00000004 == 0 && s.creatureCanParry(victimMotion) {
-				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
+				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent)*100 + s.creatureParryBonusBP(victimMotion)
 			} else {
 				canParry = false
 			}
 			if victimMotion.FlagsExtra&0x00000010 == 0 {
 				victimBlockBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
-				// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811):
-				// bot block stat replaces the 5% base, 0 for
-				// non-blocking classes; aura 51 and skill still add.
-				if !s.creatureBotBlocks(victimMotion) {
-					victimBlockBonusBP -= 500
-				}
+				// GetUnitBlockChance's npcbot arm (Unit.cpp:2803-2804)
+				// replaces the 5% base with the bot block stat (0 for
+				// non-blocking classes, spellbreaker +90); aura 51 and
+				// skill still add.
+				victimBlockBonusBP += s.creatureBlockBonusBP(victimMotion)
 			} else {
 				canBlock = false
 			}
@@ -3832,7 +3833,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid &&
 			(spell.ID == 0 || spell.Attributes&spellAttr0CUIgnoreArmor == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(motionKey, s.liveCreatureArmor(motionKey, motion, float64(stats.Armor)), spell, spell.ID != 0)
-			damage = calcArmorReducedDamage(armor, uint8(maxUint32(motion.Level, 1)), uint8(motion.Level), damage)
+			damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), uint8(maxUint32(motion.Level, 1)), uint8(motion.Level), damage)
 		}
 		// NpcBot spell multiplier (Unit.cpp:1014-1022, 1088-1095):
 		// IsNPCBotOrPet caster, post-armor, pre-crit, FIXED-gated.
@@ -3918,7 +3919,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 			hybridArmorReduced := uint32(0)
 			if isHybrid {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(motionKey, s.liveCreatureArmor(motionKey, motion, float64(stats.Armor)), spell, spell.ID != 0)
-				hybridArmorReduced = calcArmorReducedDamage(armor, uint8(maxUint32(motion.Level, 1)), uint8(motion.Level), damage)
+				hybridArmorReduced = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), uint8(maxUint32(motion.Level, 1)), uint8(motion.Level), damage)
 			}
 			resistances := s.petFoldedResistances(motionKey, stats.Resistances)
 			resisted, damage = calcMagicSpellResistance(damage, schoolMask, resistances, uint8(maxUint32(motion.Level, 1)), uint8(motion.Level), true, false, s.creatureIgnoreResistPctForSpell(motionKey, spell, spell.ID != 0, uint32(schoolMask)), spellResistInput{
@@ -3927,7 +3928,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 				hybrid:             isHybrid,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
-			})
+			}, s.creatureSpellPenetration(motion))
 		}
 		if damage > 0 {
 			bypass := absorbIgnoreBypass(preResistDmg, s.creatureAbsorbIgnorePctForSpell(motionKey, uint32(schoolMask), spell.ID))

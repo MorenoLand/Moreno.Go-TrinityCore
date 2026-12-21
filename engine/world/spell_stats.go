@@ -962,6 +962,13 @@ func (srv *Server) creatureSpellCritChanceTakenEx(doneChance float64, vicSess *s
 		// SPELL_DAMAGE_CLASS_NONE never crits (Unit.cpp:7388-7390).
 		return 0
 	}
+	// ApplyBotCritMultiplierAll tail (Unit.cpp:7403-7404,
+	// bot_ai.cpp:5157-5162): a bot caster adds its crit stat again
+	// for every damage class (class multiplier leg stay-out with
+	// the bot class AIs). Known-leg lower bound; blademaster +0.
+	if casterMotion != nil {
+		chance += srv.creatureCritChancePct(casterMotion)
+	}
 	if chance < 0 {
 		chance = 0
 	}
@@ -1661,7 +1668,13 @@ func (s *Server) creatureSpellCritChanceDone(key creatureAuraKey, noCritExtra bo
 		}
 	case spellDamageClassMelee, spellDamageClassRanged:
 		if !noCritExtra {
+			// GetUnitCriticalChanceDone npcbot arm (Unit.cpp:2842-2844)
+			// via SpellCritChanceDone (:7199-7200): bot crit stat
+			// replaces the 5% base (blademaster 0).
 			chance = 5
+			if m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
+				chance += float64(s.creatureBotCritAdjustBP(m)) / 100
+			}
 			chance += float64(s.creatureAuraTypeSum(key, spellAuraModWeaponCritPercent))
 			chance += float64(s.creatureAuraTypeSum(key, spellAuraModCritPct))
 		}

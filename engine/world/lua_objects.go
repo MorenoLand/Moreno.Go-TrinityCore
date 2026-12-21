@@ -4302,7 +4302,8 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		ranged := attackType == uint32(protocol.RangedAttack)
 		attackerKey := creatureAuraKeyForMotion(motion)
 		adjustBP := s.server.creatureAuraTypeSum(attackerKey, spellAuraModWeaponCritPercent)*100 +
-			s.server.creatureAuraTypeSum(attackerKey, spellAuraModCritPct)*100
+			s.server.creatureAuraTypeSum(attackerKey, spellAuraModCritPct)*100 +
+			s.server.creatureBotCritAdjustBP(motion)
 		if motion.FlagsExtra&0x00020000 != 0 {
 			adjustBP = -500
 		}

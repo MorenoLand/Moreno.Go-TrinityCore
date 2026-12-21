@@ -12117,6 +12117,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		// creature auto-swing path (Unit.cpp:1632-1650, null
 		// spellInfo).
 		armor = s.creatureIgnoreTargetResistArmor(creatureAuraKeyForMotion(motion), armor)
+		armor = s.creatureBotArmorAfterPen(motion, armor)
 		damage = calcArmorReducedDamage(armor, uint8(motion.Level), target.Sess.player.Level, damage)
 	} else if swingSchool&spellSchoolMaskNormal != 0 && !isPlayerVictim {
 		// Creature victims fold their live armor the same way the
@@ -12124,6 +12125,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
 			armor := s.liveCreatureArmor(creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, vm, float64(vm.Armor))
 			armor = s.creatureIgnoreTargetResistArmor(creatureAuraKeyForMotion(motion), armor)
+			armor = s.creatureBotArmorAfterPen(motion, armor)
 			if armor > 0 {
 				damage = calcArmorReducedDamage(armor, uint8(motion.Level), uint8(vm.Level), damage)
 			}
@@ -12199,7 +12201,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			// Unit::GetUnitDodgeChance (Unit.cpp:2676-2681): the victim's
 			// SPELL_AURA_MOD_DODGE_PERCENT (49) total adds to the 5% base
 			// (dodge is not arc-gated for creatures).
-			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent) * 100
+			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent)*100 + s.creatureDodgeBonusBP(vm)
 			inFront := hasInArc(vm.Orientation, vm.X, vm.Y, motion.X, motion.Y, math.Pi) ||
 				s.creatureAuraTypeSum(victimKey, spellAuraIgnoreHitDirection) != 0
 			// Creature::CanParry npcbot gate (Creature.cpp:3656):
@@ -12207,17 +12209,16 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			// parry (Unit.cpp:2738-2740).
 			if inFront && vm.FlagsExtra&0x00000004 == 0 && s.creatureCanParry(vm) {
 				canParry = true
-				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent) * 100
+				victimParryBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModParryPercent)*100 + s.creatureParryBonusBP(vm)
 			}
 			if inFront && vm.FlagsExtra&0x00000010 == 0 {
 				canBlock = true
 				victimBlockBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModBlockPercent) * 100
-				// GetUnitBlockChance's npcbot arm (Unit.cpp:2810-2811)
-				// replaces the 5% base with the bot block stat, 0 for
-				// non-blocking classes; aura 51 and skill still add.
-				if !s.creatureBotBlocks(vm) {
-					victimBlockBonusBP -= 500
-				}
+				// GetUnitBlockChance's npcbot arm (Unit.cpp:2803-2804)
+				// replaces the 5% base with the bot block stat (0 for
+				// non-blocking classes, spellbreaker +90); aura 51 and
+				// skill still add.
+				victimBlockBonusBP += s.creatureBlockBonusBP(vm)
 			}
 			// Creature::CanDodge npcbot gate (Creature.cpp:3661,
 			// Unit.cpp:2678-2680) and the bot-victim behind-arc
@@ -12262,7 +12263,8 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// whole base, so the adjustment is -500 flat and the aura totals are dropped.
 	attackerKey := creatureAuraKeyForMotion(motion)
 	attackerCritAdjustBP := s.creatureAuraTypeSum(attackerKey, spellAuraModWeaponCritPercent)*100 +
-		s.creatureAuraTypeSum(attackerKey, spellAuraModCritPct)*100
+		s.creatureAuraTypeSum(attackerKey, spellAuraModCritPct)*100 +
+		s.creatureBotCritAdjustBP(motion)
 	if motion.FlagsExtra&0x00020000 != 0 {
 		attackerCritAdjustBP = -500
 	}
@@ -12323,13 +12325,15 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	// (Unit.cpp:489-495), and the miss roll subtracts the attacker's
 	// SPELL_AURA_MOD_HIT_CHANCE (54) total plus the victim's
 	// SPELL_AURA_MOD_ATTACKER_MELEE_HIT_CHANCE (184) total.
-	hitBonusBP := s.creatureAuraTypeSum(attackerKey, spellAuraModHitChance) * 100
+	// Bot hit stat (GetCreatureMissChance = -hit, Unit.cpp:12419);
+	// hero-ex bots never miss (Unit.cpp:12416-12418).
+	hitBonusBP := s.creatureAuraTypeSum(attackerKey, spellAuraModHitChance)*100 + s.creatureBotHitBonusBP(motion)
 	if isPlayerVictim && target.Sess != nil {
 		hitBonusBP += target.Sess.totalAuraModifier(spellAuraModAttackerMeleeHitChance) * 100
 	} else if !isPlayerVictim {
 		hitBonusBP += s.creatureAuraTypeSum(creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, spellAuraModAttackerMeleeHitChance) * 100
 	}
-	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, false, isPlayerVictim, false, motion.FlagsExtra&0x00000020 != 0, motion.UnitFlags&unitFlagPlayerControlled == 0 && !motion.ControlledByPlayer, victimSitting, motion.canDualWield(), canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, s.creatureExpertiseReductionBP(attackerKey), victimDodgeBP, s.creatureDodgeReductionBP(attackerKey)+s.creatureEnemyDodgeBP(attackerKey), s.creatureExpertiseReductionBP(attackerKey), victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
+	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, false, isPlayerVictim, false, motion.FlagsExtra&0x00000020 != 0, motion.UnitFlags&unitFlagPlayerControlled == 0 && !motion.ControlledByPlayer, victimSitting, motion.canDualWield(), canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, s.creatureExpertiseReductionBP(attackerKey)+int32(s.creatureExpertise(motion))*25, victimDodgeBP, s.creatureDodgeReductionBP(attackerKey)+s.creatureEnemyDodgeBP(attackerKey), s.creatureExpertiseReductionBP(attackerKey)+int32(s.creatureExpertise(motion))*25, victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
 	if isPlayerVictim && target.Sess != nil {
 		if target.Sess.isImmuneToDamage(swingSchool) {
 			outcome = protocol.MeleeHitImmune
