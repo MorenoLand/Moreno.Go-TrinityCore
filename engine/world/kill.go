@@ -303,9 +303,14 @@ func (s *Server) removeCreatureCorpseNow(ctx context.Context, motion *creatureMo
 			// unsummons instead of AddObjectToRemoveList — a direct Lua
 			// RemoveCorpse on a dead temp summon (no respawn record)
 			// otherwise no-ops here while C++ removes it at once.
-			// Respawn delay is 0: temp summons never respawn.
-			_ = s.fireCreatureCorpseRemoved(ctx, motion, 0)
-			s.smartCorpseRemoved(ctx, motion, 0)
+			// CorpseRemoved receives m_respawnDelay even for temp
+			// summons (Creature.cpp:429); the rewrite is discarded.
+			delay := uint32(300)
+			if motion.RespawnDelayKnown {
+				delay = motion.RespawnDelaySec
+			}
+			_ = s.fireCreatureCorpseRemoved(ctx, motion, delay)
+			s.smartCorpseRemoved(ctx, motion, delay)
 			s.despawnCreatureMotion(ctx, motion.Map, motion.InstanceID, motion.GUID)
 		}
 		return
@@ -320,6 +325,11 @@ func (s *Server) removeCreatureCorpseNow(ctx context.Context, motion *creatureMo
 	finalDelay := s.fireCreatureCorpseRemoved(ctx, motion, record.RespawnDelay)
 	s.smartCorpseRemoved(ctx, motion, record.RespawnDelay)
 	pushed := now.Add(time.Duration(finalDelay) * time.Second)
+	if !pushed.After(record.At) {
+		// SaveRespawnTime runs unconditionally in the setSpawnTime arm
+		// (Creature.cpp:433-439), even when max() keeps the old time.
+		s.saveCreatureRespawnRow(ctx, dbGUID, record.At, record.Map, record.InstanceID)
+	}
 	if pushed.After(record.At) {
 		s.motionMu.Lock()
 		if inInstance {
@@ -344,6 +354,58 @@ func (s *Server) removeCreatureCorpseNow(ctx context.Context, motion *creatureMo
 	if broadcastMap != record.Map {
 		s.clearLootState(record.Map, instanceID, rawGUID)
 	}
+	s.finishCreatureCorpseRemoval(ctx, motion, dbGUID)
+}
+
+// finishCreatureCorpseRemoval is the Creature::RemoveCorpse tail the
+// kept-motion model still owes: the DEAD death-state transition
+// (Creature.cpp:388 compat arm; the non-compat object is deleted, so
+// DEAD is the closest kept-motion state) and, in respawn-compatibility
+// mode, RemoveAllAuras, the falling stop, and the relocation to the
+// respawn position with home re-seated (Creature.cpp:390-424;
+// transport-passenger coordinate rewrite stays with the revive path).
+func (s *Server) finishCreatureCorpseRemoval(ctx context.Context, motion *creatureMotion, dbGUID uint32) {
+	if s == nil || motion == nil {
+		return
+	}
+	s.motionMu.Lock()
+	mapID, instanceID := motion.Map, motion.InstanceID
+	spawnX, spawnY, spawnZ, spawnO := motion.SpawnX, motion.SpawnY, motion.SpawnZ, motion.SpawnO
+	s.motionMu.Unlock()
+	compat := s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, dbGUID, mapID, instanceID)
+	if compat {
+		spawnZ, _ = s.updateAllowedPositionZForMotion(motion, spawnX, spawnY, spawnZ)
+	}
+	s.motionMu.Lock()
+	motion.DeathState = creatureDeathDead
+	if compat {
+		motion.Falling = false
+		motion.FallingFar = false
+		motion.ScriptMoveFalling = false
+		motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO = spawnX, spawnY, spawnZ, spawnO
+		motion.X, motion.Y, motion.Z, motion.Orientation = spawnX, spawnY, spawnZ, spawnO
+	}
+	s.motionMu.Unlock()
+	if compat {
+		s.clearCreatureAuras(creatureAuraKeyForMotion(motion))
+	}
+}
+
+// activeGroupRollGUIDs reports a live group-loot roll on the corpse:
+// Creature::Update's CORPSE arm runs the group-loot timer in an
+// else-if ahead of corpse removal (Creature.cpp:787-806), so removal
+// waits until the roll resolves.
+func (s *Server) activeGroupRollGUIDs() map[uint64]struct{} {
+	if s == nil {
+		return nil
+	}
+	s.lootMu.Lock()
+	defer s.lootMu.Unlock()
+	guids := make(map[uint64]struct{}, len(s.groupRolls))
+	for key := range s.groupRolls {
+		guids[key.Object.GUID] = struct{}{}
+	}
+	return guids
 }
 
 // processCreatureCorpseRemovals applies the Creature::Update CORPSE branch
@@ -365,9 +427,13 @@ func (s *Server) processCreatureCorpseRemovals(ctx context.Context, now time.Tim
 		respawn creatureRespawn
 	}
 	due := make([]removal, 0, 8)
+	rollGUIDs := s.activeGroupRollGUIDs()
 	s.motionMu.Lock()
 	for guid, respawn := range s.creatureRespawns {
 		if respawn.CorpseRemoved || respawn.CorpseRemoveAt.IsZero() || !now.After(respawn.CorpseRemoveAt) || !now.Before(respawn.At) {
+			continue
+		}
+		if _, rolling := rollGUIDs[creatureWorldGUID(respawn.GUID, respawn.Entry)]; rolling {
 			continue
 		}
 		respawn.CorpseRemoved = true
@@ -377,6 +443,9 @@ func (s *Server) processCreatureCorpseRemovals(ctx context.Context, now time.Tim
 	for _, respawns := range s.instanceCreatureRespawns {
 		for guid, respawn := range respawns {
 			if respawn.CorpseRemoved || respawn.CorpseRemoveAt.IsZero() || !now.After(respawn.CorpseRemoveAt) || !now.Before(respawn.At) {
+				continue
+			}
+			if _, rolling := rollGUIDs[creatureWorldGUID(respawn.GUID, respawn.Entry)]; rolling {
 				continue
 			}
 			respawn.CorpseRemoved = true
@@ -400,10 +469,11 @@ func (s *Server) processCreatureCorpseRemovals(ctx context.Context, now time.Tim
 		// revived there is no corpse left to remove.
 		var corpsePhase uint32
 		corpsePhaseKnown := false
-		if motion := s.findCreatureMotion(broadcastMap, instanceID, rawGUID); motion != nil {
-			_ = s.fireCreatureCorpseRemoved(ctx, motion, item.respawn.RespawnDelay)
-			s.smartCorpseRemoved(ctx, motion, item.respawn.RespawnDelay)
-			corpsePhase, corpsePhaseKnown = motion.PhaseMask, true
+		corpseMotion := s.findCreatureMotion(broadcastMap, instanceID, rawGUID)
+		if corpseMotion != nil {
+			_ = s.fireCreatureCorpseRemoved(ctx, corpseMotion, item.respawn.RespawnDelay)
+			s.smartCorpseRemoved(ctx, corpseMotion, item.respawn.RespawnDelay)
+			corpsePhase, corpsePhaseKnown = corpseMotion.PhaseMask, true
 		}
 		destroyBuf := protocol.NewBuffer(9)
 		destroyBuf.WriteU64(rawGUID)
@@ -419,6 +489,9 @@ func (s *Server) processCreatureCorpseRemovals(ctx context.Context, now time.Tim
 		s.clearLootState(broadcastMap, instanceID, rawGUID)
 		if broadcastMap != item.respawn.Map {
 			s.clearLootState(item.respawn.Map, instanceID, rawGUID)
+		}
+		if corpseMotion != nil {
+			s.finishCreatureCorpseRemoval(ctx, corpseMotion, item.respawn.GUID)
 		}
 	}
 }

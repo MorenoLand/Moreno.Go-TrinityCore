@@ -7221,18 +7221,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// hooks after the transform (LastUsedScriptID leg), and Go dispatches
 	// on the live motion.Entry.
 	//
-	// Not modeled: the guardian-stats leg (the handler surface does not
-	// serve pets), the vehicle branch, trigger NOT_SELECTABLE,
-	// CREATURE_FLAG_EXTRA_NO_TAUNT immunities, IgnoringCombat, melee
-	// damage school, the faction-template PvP flag, and threat
-	// EvaluateSuppressed. The data/updateLevel parameters stay at their
-	// C++ defaults (nil/true) — every scripted call site uses them.
+	// Not modeled: the vehicle branch (owner faction +
+	// VehicleSpellInitialize, Creature.cpp:619-626) and the data
+	// parameter (spawn-row overrides); NO_TAUNT/IgnoringCombat/melee
+	// school/template immunities resolve read-time from FlagsExtra and
+	// entry. The optional second argument is updateLevel (default
+	// true, Creature.h UpdateEntry default).
 	methods["UpdateEntry"] = func(ctx context.Context, args []any) ([]any, error) {
 		newEntry, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		ok := s.seatCreatureEntry(ctx, motion, newEntry, true)
+		ok := s.seatCreatureEntry(ctx, motion, newEntry, luaOptionalBoolArg(args, 1, true))
 		return []any{ok}, nil
 	}
 	//
@@ -9787,30 +9787,43 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	var minLevel, maxLevel int64
 	var templateScale, speedWalk, speedRun float64
 	var baseAttackTime, regenHealth int64
+	var templateName string
+	var movementType int64
 	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT
 		COALESCE(modelid1, 0), COALESCE(modelid2, 0), COALESCE(modelid3, 0), COALESCE(modelid4, 0),
 		COALESCE(faction, 0), COALESCE(npcflag, 0), COALESCE(unit_flags, 0), COALESCE(unit_flags2, 0),
 		COALESCE(dynamicflags, 0), COALESCE(minlevel, 1), COALESCE(maxlevel, 1), COALESCE(scale, 1.0),
 		COALESCE(speed_walk, 0), COALESCE(speed_run, 0), COALESCE(BaseAttackTime, 2000),
-		COALESCE(RegenHealth, 0)
+		COALESCE(RegenHealth, 0), COALESCE(name, ''), COALESCE(MovementType, 0)
 		FROM creature_template WHERE entry = ?`, newEntry).Scan(
 		&model1, &model2, &model3, &model4,
 		&faction, &npcFlag, &unitFlags, &unitFlags2,
 		&dynamicFlags, &minLevel, &maxLevel, &templateScale,
-		&speedWalk, &speedRun, &baseAttackTime, &regenHealth)
+		&speedWalk, &speedRun, &baseAttackTime, &regenHealth, &templateName, &movementType)
 	if err != nil {
 		return false
 	}
-	// Creature::GetFirstValidModelId: first nonzero of modelid1..4.
-	var model uint32
+	// Creature::InitEntry (Creature.cpp:497-513): no valid model fails;
+	// otherwise ObjectMgr::ChooseDisplayId (random valid model, trigger
+	// templates take the first is_trigger model) and
+	// GetCreatureModelRandomGender's 50% other-gender swap.
+	hasModel := false
 	for _, m := range []int64{model1, model2, model3, model4} {
 		if m > 0 {
-			model = uint32(m)
+			hasModel = true
 			break
 		}
 	}
+	if !hasModel {
+		return false
+	}
+	model, _ := s.smartChooseDisplayID(ctx, newEntry)
 	if model == 0 {
 		return false
+	}
+	var otherGender uint32
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT DisplayID_Other_Gender FROM creature_model_info WHERE DisplayID = ?", model).Scan(&otherGender); err == nil && otherGender != 0 && rand.Intn(2) == 0 {
+		model = otherGender
 	}
 	// Creature::UpdateEntry (Creature.cpp:652): LastUsedScriptID follows
 	// the new entry — the gossip reload guard keys off it, so the old
@@ -9819,8 +9832,10 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// scriptIDForName(motion.ScriptName).
 	var scriptName string
 	_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ScriptName, '') FROM creature_template WHERE entry = ?", newEntry).Scan(&scriptName)
-	stats := s.loadCreatureStats(ctx, newEntry)
-	// Creature::SelectLevel (Creature.cpp:1489-1498): urand(min, max).
+	// Creature::SelectLevel (Creature.cpp:1489-1498): urand(min, max),
+	// gated on updateLevel (Creature.cpp:591-592); the level-dependent
+	// stats derive at that level (UpdateLevelDependantStats), not at
+	// template maxlevel.
 	minL, maxL := minLevel, maxLevel
 	if minL > maxL {
 		minL, maxL = maxL, minL
@@ -9832,11 +9847,23 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	if maxL > minL {
 		level = uint32(minL) + uint32(rand.Intn(int(maxL-minL)+1))
 	}
+	if !updateLevel {
+		s.motionMu.Lock()
+		level = motion.Level
+		s.motionMu.Unlock()
+		if level == 0 {
+			level = uint32(minL)
+		}
+	}
+	_ = s.loadCreatureStats(ctx, newEntry)
+	stats := s.loadCreatureStatsAtLevel(ctx, newEntry, level)
 	// CreatureModelInfo radius/reach for the new display (the SetDisplayId
 	// twin's Creature.cpp:3210-3218 fold).
 	var boundingRadius, combatReach float64
 	var br, cr sql.NullFloat64
-	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", model).Scan(&br, &cr); err == nil {
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT BoundingRadius, CombatReach FROM creature_model_info WHERE DisplayID = ?", model).Scan(&br, &cr); err == sql.ErrNoRows {
+		return false
+	} else if err == nil {
 		if br.Valid && br.Float64 > 0 {
 			boundingRadius = br.Float64
 		}
@@ -9859,35 +9886,75 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// game_event_npcflag rows for this spawn OR into the template
 	// npcflag — a transform onto a WORLDEVENT template must not drop
 	// the event flag.
-	if active := s.activeEventList(ctx); len(active) > 0 {
-		q := "SELECT COALESCE(SUM(npcflag), 0) FROM game_event_npcflag WHERE guid = ? AND eventEntry IN ("
-		args := []any{lowGUID}
-		for i, e := range active {
-			if i > 0 {
-				q += ", "
+	if stats.FlagsExtra&0x00004000 != 0 {
+		if active := s.activeEventList(ctx); len(active) > 0 {
+			q := "SELECT npcflag FROM game_event_npcflag WHERE guid = ? AND eventEntry IN ("
+			args := []any{lowGUID}
+			for i, e := range active {
+				if i > 0 {
+					q += ", "
+				}
+				q += "?"
+				args = append(args, e)
 			}
-			q += "?"
-			args = append(args, e)
-		}
-		q += ")"
-		var eventFlag int64
-		if err := s.WorldStore.DB.QueryRowContext(ctx, q, args...).Scan(&eventFlag); err == nil {
-			npcFlag |= eventFlag
+			q += ")"
+			if rows, err := s.WorldStore.DB.QueryContext(ctx, q, args...); err == nil {
+				for rows.Next() {
+					var eventFlag int64
+					if err := rows.Scan(&eventFlag); err == nil {
+						npcFlag |= eventFlag
+					}
+				}
+				rows.Close()
+			}
 		}
 	}
-	var addonProbe int64
-	hasAddon := s.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM creature_addon WHERE guid = ? LIMIT 1", lowGUID).Scan(&addonProbe) == nil
+	addon := s.loadCreatureAddonRow(ctx, lowGUID, newEntry)
+	hasAddon := addon.Found
+	spells := s.loadCreatureSpells(ctx, newEntry)
+	pathID := s.loadCreaturePathID(ctx, lowGUID, newEntry)
+	points := s.loadWaypoints(ctx, pathID)
 	reactState, reactKnown, _ := s.loadCreatureReaction(ctx, newEntry)
 	// Default equipment for the new entry (C++ InitEntry with data=nil
 	// calls LoadEquipment()).
 	var item1, item2, item3 sql.NullInt64
-	_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT ItemID1, ItemID2, ItemID3 FROM creature_equip_template WHERE CreatureID = ? AND ID = 1", newEntry).Scan(&item1, &item2, &item3)
+	equipErr := s.WorldStore.DB.QueryRowContext(ctx, "SELECT ItemID1, ItemID2, ItemID3 FROM creature_equip_template WHERE CreatureID = ? AND ID = 1", newEntry).Scan(&item1, &item2, &item3)
+	hasEquipRow := equipErr == nil
 
 	fields := make(map[int]uint32)
 	s.motionMu.Lock()
 	prevHealth := motion.Health
 	motion.Entry = newEntry
 	motion.EntryOverride = true
+	if templateName != "" {
+		motion.Name = templateName
+	}
+	motion.UnitClass = stats.UnitClass
+	motion.HoverHeight = stats.HoverHeight
+	motion.Spells = spells
+	motion.PathID = pathID
+	motion.Points = points
+	motion.NextIdx = 0
+	// InitEntry default movement type (Creature.cpp:542-544): template
+	// MovementType (data is nil on this path), RANDOM demoted to IDLE
+	// when the wander distance is zero.
+	motion.MoveType = uint32(movementType)
+	if motion.MoveType == 1 && motion.Wander == 0 {
+		motion.MoveType = 0
+	}
+	// Faction-template PvP byte (Creature.cpp:615-616): SetPvP from the
+	// new faction's template flag, clearing a stale flag on transform
+	// to a non-PvP faction; other bytes2 bits are preserved.
+	if s.Data != nil {
+		if tpl, found, err := s.Data.FactionTemplate(uint32(faction)); err == nil && found {
+			if tpl.Flags&0x00000800 != 0 {
+				motion.PVPFlags |= pvpFlagPvP
+			} else {
+				motion.PVPFlags &^= pvpFlagPvP
+			}
+			motion.PVPFlagsKnown = true
+		}
+	}
 	motion.ScriptName = scriptName
 	motion.LastUsedScriptID = scriptIDForName(scriptName)
 	motion.LastUsedScriptIDKnown = true
@@ -9900,6 +9967,9 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	flags := uint32(unitFlags) &^ unitFlagInCombat
 	if motion.InCombat {
 		flags |= unitFlagInCombat
+	}
+	if stats.FlagsExtra&creatureFlagExtraTrigger != 0 {
+		flags |= unitFlagNotSelectable
 	}
 	motion.UnitFlags = flags
 	motion.UnitFlags2 = uint32(unitFlags2)
@@ -9943,26 +10013,40 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// only SelectLevel is gated on updateLevel — with false the creature
 	// keeps its current level (SMART_ACTION_UPDATE_TEMPLATE rows all
 	// carry updateLevel=0).
-	if !updateLevel {
-		level = motion.Level
-	}
 	motion.Level = level
-	// UpdateLevelDependantStats + the previous-health preservation
-	// (Creature.cpp:597-600): the new max applies, the current health
-	// carries over clamped (a dead creature stays dead).
-	motion.MaxHealth = stats.MaxHealth
-	if prevHealth > 0 {
-		if prevHealth > stats.MaxHealth {
-			prevHealth = stats.MaxHealth
+	// Guardian leg (Creature.cpp:595): UpdateLevelDependantStats, melee
+	// school, resistances, and UpdateAllStats are skipped — guardian
+	// stats ride Guardian::InitStatsForLevel.
+	if !motion.IsGuardian {
+		// UpdateLevelDependantStats + the previous-health preservation
+		// (Creature.cpp:597-600): the new max applies, the current
+		// health carries over clamped (a dead creature stays dead).
+		motion.MaxHealth = stats.MaxHealth
+		motion.BaseMaxHealth = stats.MaxHealth
+		motion.PlayerDamageReq = stats.MaxHealth / 2
+		if prevHealth > 0 {
+			if prevHealth > stats.MaxHealth {
+				prevHealth = stats.MaxHealth
+			}
+			motion.Health = prevHealth
+		} else {
+			motion.Health = 0
 		}
-		motion.Health = prevHealth
-	} else {
-		motion.Health = 0
+		motion.Armor = stats.Armor
+		motion.Resistances = stats.Resistances
+		motion.MinDamage = stats.MinDamage
+		motion.MaxDamage = stats.MaxDamage
+		motion.MeleeDamageSchoolOverride = 0
+		// CreateMana for every class; paladin/mage also take the
+		// max-mana field at full power (Creature.cpp:1519-1530).
+		motion.BaseMaxPowers[0] = stats.Mana
+		if stats.UnitClass == 2 || stats.UnitClass == 8 {
+			motion.MaxPowers[0] = stats.Mana
+			motion.Powers[0] = stats.Mana
+			motion.MaxMana = stats.Mana
+			motion.Mana = stats.Mana
+		}
 	}
-	motion.Armor = stats.Armor
-	motion.Resistances = stats.Resistances
-	motion.MinDamage = stats.MinDamage
-	motion.MaxDamage = stats.MaxDamage
 	// SetObjectScale(GetNativeObjectScale()) (Creature.cpp:3195-3198 via
 	// InitEntry): the template scale replaces any script override.
 	motion.BaseScale = stats.Scale
@@ -9994,8 +10078,21 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 		}
 		motion.CombatReach = float32(combatReach) * scale
 	}
+	if boundingRadius > 0 {
+		scale := motion.BaseScale
+		if scale <= 0 {
+			scale = 1
+		}
+		motion.BoundingRadius = float32(boundingRadius) * scale
+	}
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	newHealth := motion.Health
+	newMaxHealth := motion.MaxHealth
+	newArmor := motion.Armor
+	newResistances := motion.Resistances
+	newBytes0 := motion.UnitClass<<8 | uint32(motion.DisplayGender)<<16 | motion.PowerType<<24
+	newBytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
+	isGuardian := motion.IsGuardian
 	newCombatReach := motion.CombatReach
 	auraKey := creatureAuraKeyForMotion(motion)
 	s.motionMu.Unlock()
@@ -10004,12 +10101,12 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// the new entry's addon mount/bytes/emote/auras apply on transform,
 	// not just the sheath probe above — same order as the spawn path
 	// (apply under the lock, auras after it).
-	addon := s.loadCreatureAddonRow(ctx, lowGUID, newEntry)
 	s.motionMu.Lock()
 	applyCreatureAddonToMotion(motion, addon)
 	// The addon can raise the mount flag, so the values broadcast below
 	// must carry the post-addon flags, not the pre-addon template word.
 	flags = motion.UnitFlags
+	newBytes2 = uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
 	s.motionMu.Unlock()
 	s.reapplyCreatureAddonAuras(ctx, motion)
 
@@ -10028,7 +10125,18 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	fields[unitFieldNPCFlags] = uint32(npcFlag)
 	fields[unitFieldLevel] = level
 	fields[unitFieldHealth] = newHealth
-	fields[unitFieldMaxHealth] = stats.MaxHealth
+	fields[unitFieldMaxHealth] = newMaxHealth
+	fields[unitFieldResistances] = newArmor
+	for x := 1; x < len(newResistances); x++ {
+		fields[unitFieldResistances+x] = newResistances[x]
+	}
+	fields[unitFieldBytes0] = newBytes0
+	fields[unitFieldBytes2] = newBytes2
+	fields[unitFieldHoverHeight] = math.Float32bits(stats.HoverHeight)
+	if !isGuardian && (stats.UnitClass == 2 || stats.UnitClass == 8) {
+		fields[unitFieldMaxPower1] = stats.Mana
+		fields[unitFieldPower1] = stats.Mana
+	}
 	fields[unitFieldAttackTime] = attackTime
 	fields[unitFieldRangedAttackTime] = stats.RangedAttackTime
 	if boundingRadius > 0 {
@@ -10052,31 +10160,41 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 		effective = 0.01
 	}
 	fields[objectFieldScale] = math.Float32bits(float32(effective))
-	if item1.Valid && item1.Int64 > 0 {
-		fields[unitVirtualItemSlotID] = uint32(item1.Int64)
-	}
-	if item2.Valid && item2.Int64 > 0 {
-		fields[unitVirtualItemSlotID+1] = uint32(item2.Int64)
-	}
-	if item3.Valid && item3.Int64 > 0 {
-		fields[unitVirtualItemSlotID+2] = uint32(item3.Int64)
+	if hasEquipRow {
+		// LoadEquipment writes all three slots, zeros included
+		// (Creature.cpp:1791-1817); no row leaves slots untouched.
+		var slot1, slot2, slot3 uint32
+		if item1.Valid && item1.Int64 > 0 {
+			slot1 = uint32(item1.Int64)
+		}
+		if item2.Valid && item2.Int64 > 0 {
+			slot2 = uint32(item2.Int64)
+		}
+		if item3.Valid && item3.Int64 > 0 {
+			slot3 = uint32(item3.Int64)
+		}
+		fields[unitVirtualItemSlotID] = slot1
+		fields[unitVirtualItemSlotID+1] = slot2
+		fields[unitVirtualItemSlotID+2] = slot3
 	}
 	// The re-seated entry's default equipment replaces the motion's
 	// cached virtual items (C++ InitEntry LoadEquipment,
 	// Creature.cpp:494-496) so later casts read the new entry's ammo
 	// data (creatureSpellAmmoData, boss_ai.go).
-	virtualItems := [3]uint32{}
-	if item1.Valid && item1.Int64 > 0 {
-		virtualItems[0] = uint32(item1.Int64)
+	if hasEquipRow {
+		virtualItems := [3]uint32{}
+		if item1.Valid && item1.Int64 > 0 {
+			virtualItems[0] = uint32(item1.Int64)
+		}
+		if item2.Valid && item2.Int64 > 0 {
+			virtualItems[1] = uint32(item2.Int64)
+		}
+		if item3.Valid && item3.Int64 > 0 {
+			virtualItems[2] = uint32(item3.Int64)
+		}
+		motion.VirtualItems = virtualItems
+		motion.VirtualItemsKnown = true
 	}
-	if item2.Valid && item2.Int64 > 0 {
-		virtualItems[1] = uint32(item2.Int64)
-	}
-	if item3.Valid && item3.Int64 > 0 {
-		virtualItems[2] = uint32(item3.Int64)
-	}
-	motion.VirtualItems = virtualItems
-	motion.VirtualItemsKnown = true
 	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, fields)
 	return true
 }

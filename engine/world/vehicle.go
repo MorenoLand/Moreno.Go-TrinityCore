@@ -2144,7 +2144,13 @@ func (s *Server) removeDepartingCreatureVehicleSeat(ctx context.Context, mapID, 
 // the board cycle guards (Unit.cpp:12074-12077) forbid a loop, but a
 // corrupted chain must not hang a packet handler the way C++'s
 // unbounded GetVehicleRoot loop would.
-func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session, update bool, visited map[uint64]struct{}) {
+type phaseVisitKey struct {
+	MapID      uint32
+	InstanceID uint32
+	GUID       uint64
+}
+
+func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session, update bool, visited map[phaseVisitKey]struct{}) {
 	if s == nil || sess == nil || sess.player == nil || sess.player.VehicleGUID == 0 {
 		return
 	}
@@ -2155,7 +2161,7 @@ func (s *Server) propagatePlayerPhaseToVehicleRoot(sess *session, update bool, v
 	// through its own session stamp. Only a creature root takes the
 	// phase write; a player root keeps its derived phase.
 	if visited == nil {
-		visited = map[uint64]struct{}{sess.playerGUID: {}}
+		visited = map[phaseVisitKey]struct{}{{sess.player.Map, sess.player.InstanceID, sess.playerGUID}: {}}
 	}
 	mask := sess.currentPlayerPhaseMask()
 	guid := sess.player.VehicleGUID
@@ -2224,7 +2230,7 @@ func (s *Server) playerPhaseMaskLegs(sess *session) {
 		return
 	}
 	mask := sess.currentPlayerPhaseMask()
-	visited := map[uint64]struct{}{sess.playerGUID: {}}
+	visited := map[phaseVisitKey]struct{}{{sess.player.Map, sess.player.InstanceID, sess.playerGUID}: {}}
 	s.propagateUnitPhaseMask(sess.playerGUID, sess.player.Map, sess.player.InstanceID, mask, visited)
 	s.removeNotOwnSingleTargetAuras(sess.playerGUID, sess.player.Map, sess.player.InstanceID, mask)
 	s.propagatePlayerPhaseToVehicleRoot(sess, false, visited)
@@ -2247,10 +2253,10 @@ func (s *Server) setCreaturePhaseMask(motion *creatureMotion, mask uint32, updat
 	if s == nil || motion == nil {
 		return
 	}
-	s.setCreaturePhaseMaskVisited(motion, mask, update, map[uint64]struct{}{})
+	s.setCreaturePhaseMaskVisited(motion, mask, update, map[phaseVisitKey]struct{}{})
 }
 
-func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32, update bool, visited map[uint64]struct{}) {
+func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32, update bool, visited map[phaseVisitKey]struct{}) {
 	if s == nil || motion == nil || visited == nil {
 		return
 	}
@@ -2258,10 +2264,11 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 	guid, mapID, instanceID := motion.GUID, motion.Map, motion.InstanceID
 	x, y := motion.X, motion.Y
 	s.motionMu.Unlock()
-	if _, ok := visited[guid]; ok {
+	visitKey := phaseVisitKey{mapID, instanceID, guid}
+	if _, ok := visited[visitKey]; ok {
 		return
 	}
-	visited[guid] = struct{}{}
+	visited[visitKey] = struct{}{}
 	// Same-mask early return on the effective (stored) mask alone
 	// (Unit.cpp:12466-12467): a 261 override already at the target mask
 	// returns even when the spawn row differs.
@@ -2301,7 +2308,7 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 	}
 	kit.mu.RUnlock()
 	for _, passengerGUID := range guids {
-		if sess := s.findSessionByGUID(passengerGUID); sess != nil && sess.player != nil {
+		if sess := s.findSessionByGUID(passengerGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 			s.miscSetPhaseMaskVisited(sess, mask, update, visited)
 			continue
 		}
@@ -2332,7 +2339,7 @@ func (s *Server) setCreaturePhaseMaskVisited(motion *creatureMotion, mask uint32
 // charmed player (sessions carry no CharmerGUID), the MINIPET/QUEST
 // summon slots (no Go model), and the npcbot UpdatePhaseForBots leg (no
 // npcbot).
-func (s *Server) propagateUnitPhaseMask(unitGUID uint64, mapID, instanceID uint32, mask uint32, visited map[uint64]struct{}) {
+func (s *Server) propagateUnitPhaseMask(unitGUID uint64, mapID, instanceID uint32, mask uint32, visited map[phaseVisitKey]struct{}) {
 	if s == nil || unitGUID == 0 || visited == nil {
 		return
 	}
@@ -2364,7 +2371,7 @@ func (s *Server) propagateUnitPhaseMask(unitGUID uint64, mapID, instanceID uint3
 	for _, guid := range guids {
 		// Controlled/summon children always take update=true
 		// (Unit.cpp:12476, :12486), whatever the parent's flag.
-		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 			s.miscSetPhaseMaskVisited(sess, mask, true, visited)
 			continue
 		}

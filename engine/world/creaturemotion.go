@@ -3809,6 +3809,7 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			CreatureType:        st.CreatureType,
 			AIName:              st.AIName,
 			ScriptName:          st.ScriptName,
+			Name:                st.Name,
 			BaseScale:           st.Scale,
 			DisplayID:           st.Model, // UNIT_FIELD_DISPLAYID init: template-native display (Creature::GetNativeDisplayId); Lua SetDisplayId overrides via DisplayIDKnown
 			NativeDisplayID:     st.Model, // UNIT_FIELD_NATIVEDISPLAYID init: same template model; Lua SetNativeDisplayId overrides, seatCreatureEntry re-seats on entry change
@@ -11309,6 +11310,12 @@ func (s *Server) stepCreatureCombatPulse(ctx context.Context, motion *creatureMo
 // and SPELL_AURA_MOD_REGEN (84) flat folds are unmodeled — Go tracks creature
 // auras but evaluates neither modifier for creatures.
 func (s *Server) regenerateCreatureHealth(motion *creatureMotion) {
+	// Creature::Update ALIVE arm rechecks IsAlive() after AIUpdateTick
+	// before the regen block (Creature.cpp:883-887): a creature killed
+	// by its own AI arm that tick must not regen back to life.
+	if motion.Health == 0 {
+		return
+	}
 	if motion.RegenHealthDisabled {
 		return
 	}

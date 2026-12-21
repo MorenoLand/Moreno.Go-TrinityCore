@@ -3899,6 +3899,7 @@ type creatureStats struct {
 	// with the spawn row's ScriptName preferred (see the motion banking
 	// sites in creaturemotion.go and the lazy branch below).
 	ScriptName string
+	Name       string // creature_template.name (Creature::InitEntry SetName, Creature.cpp:525)
 	// MechanicImmuneMask / SpellSchoolImmuneMask mirror the
 	// creature_template columns feeding Creature::LoadTemplateImmunities
 	// (Creature.cpp:2279-2313): bit (i-1) of MechanicImmuneMask is an
@@ -5600,6 +5601,7 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 	var regenHealth int64
 	var dmgSchool int64
 	var scriptName string
+	var templateName string
 
 	row := s.WorldStore.DB.QueryRowContext(ctx, `SELECT 
 		COALESCE(maxlevel, 1), 
@@ -5633,9 +5635,10 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 		COALESCE(ct.HoverHeight, 1.0),
 		COALESCE(ct.RegenHealth, 1),
 		COALESCE(ct.dmgschool, 0),
-		COALESCE(ct.ScriptName, '')
+		COALESCE(ct.ScriptName, ''),
+		COALESCE(ct.name, '')
 		FROM creature_template ct LEFT JOIN creature_template_movement ctm ON ctm.CreatureId = ct.entry WHERE ct.entry = ?`, entry)
-	if err := row.Scan(&maxlevel, &minlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth, &dmgSchool, &scriptName); err != nil {
+	if err := row.Scan(&maxlevel, &minlevel, &unitClass, &exp, &baseAttackTime, &rangeAttackTime, &healthMod, &manaMod, &armorMod, &damageMod, &unitFlags, &flagsExtra, &typeFlags, &rank, &npcFlags, &flight, &moveGround, &moveSwim, &moveChase, &moveRandom, &moveRooted, &creatureType, &mechanicImmuneMask, &spellSchoolImmuneMask, &baseVariance, &templateScale, &modelid1, &vehicleID, &hoverHeight, &regenHealth, &dmgSchool, &scriptName, &templateName); err != nil {
 		return stats
 	}
 	if reactState, known, aiName := s.loadCreatureReaction(ctx, entry); known {
@@ -5653,6 +5656,7 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 		stats.DmgSchool = uint32(dmgSchool)
 	}
 	stats.ScriptName = scriptName
+	stats.Name = templateName
 
 	if maxlevel < 1 {
 		maxlevel = 1
@@ -5811,6 +5815,20 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 		stats.CombatReach = float32(modelCombatReach.Float64) * reachScale
 	}
 
+	// ObjectMgr::LoadCreatureTemplateResistances (ObjectMgr.cpp:614-656):
+	// creature_template_resistance rows seat resistance[school] for
+	// schools 1..6 (NORMAL and out-of-range rows are load errors in C++);
+	// Creature::UpdateEntry writes them via SetStatFlatModifier
+	// (Creature.cpp:603-608). A missing table leaves zeros.
+	if rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT School, Resistance FROM creature_template_resistance WHERE CreatureID = ?", entry); err == nil {
+		for rows.Next() {
+			var school, resistance int64
+			if err := rows.Scan(&school, &resistance); err == nil && school >= 1 && school < int64(len(stats.Resistances)) && resistance > 0 {
+				stats.Resistances[school] = uint32(resistance)
+			}
+		}
+		rows.Close()
+	}
 	if level == 0 {
 		s.statsMu.Lock()
 		if s.creatureStatsCache == nil {

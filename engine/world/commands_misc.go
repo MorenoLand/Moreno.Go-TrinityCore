@@ -872,7 +872,7 @@ func miscSetPhaseMask(target *session, mask uint32, update bool) {
 		target.player.PhaseMaskOverrideSet = true
 		return
 	}
-	target.server.miscSetPhaseMaskVisited(target, mask, update, map[uint64]struct{}{})
+	target.server.miscSetPhaseMaskVisited(target, mask, update, map[phaseVisitKey]struct{}{})
 }
 
 // miscSetPhaseMaskVisited is the Player::SetPhaseMask twin
@@ -883,17 +883,18 @@ func miscSetPhaseMask(target *session, mask uint32, update bool) {
 // early return. The visited set is shared with the creature twin so a
 // player passenger phasing with a vehicle base cannot re-phase the base's
 // controlled units twice.
-func (s *Server) miscSetPhaseMaskVisited(target *session, mask uint32, update bool, visited map[uint64]struct{}) {
+func (s *Server) miscSetPhaseMaskVisited(target *session, mask uint32, update bool, visited map[phaseVisitKey]struct{}) {
 	if s == nil || target == nil || target.player == nil || visited == nil {
 		return
 	}
 	if target.currentPlayerPhaseMask() == mask {
 		return
 	}
-	if _, ok := visited[target.playerGUID]; ok {
+	visitKey := phaseVisitKey{target.player.Map, target.player.InstanceID, target.playerGUID}
+	if _, ok := visited[visitKey]; ok {
 		return
 	}
-	visited[target.playerGUID] = struct{}{}
+	visited[visitKey] = struct{}{}
 	target.player.PhaseMaskOverride = mask
 	target.player.PhaseMaskOverrideSet = true
 	s.propagateUnitPhaseMask(target.playerGUID, target.player.Map, target.player.InstanceID, mask, visited)
