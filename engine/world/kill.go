@@ -2779,12 +2779,20 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 	// SetRespawnDelay override: setDeathState reads the live m_respawnDelay
 	// field, not the DB row, so a scripted override replaces the
 	// spawntimesecs value before the dungeon-boss/zero arms below.
+	overrideKnown := false
 	if m := s.findCreatureMotion(uint32(mapID), 0, creatureWorldGUID(guid, uint32(entry))); m != nil {
 		s.motionMu.Lock()
 		if m.RespawnDelayKnown {
 			rawSeconds = int64(m.RespawnDelaySec)
+			overrideKnown = true
 		}
 		s.motionMu.Unlock()
+	}
+	// Creature::Create (Creature.cpp:1146-1147) zeroes a dungeon boss's
+	// m_respawnDelay on a dungeon map over the DB spawntimesecs; only a
+	// SetRespawnDelay override (above) re-arms it.
+	if !overrideKnown && s.creatureCreateRespawnDelayZero(ctx, uint32(entry), uint32(mapID)) {
+		rawSeconds = 0
 	}
 	if rawSeconds == 0 && s.autoBalanceIsDungeonBoss(ctx, uint32(entry)) {
 		// Creature::setDeathState JUST_DIED (Creature.cpp:2085-2093): a
@@ -2962,12 +2970,17 @@ func (s *Server) scheduleInstanceCreatureRespawn(ctx context.Context, target com
 		spawnEntry = int64(entry)
 	}
 	// SetRespawnDelay override, same live-field read as the world path.
+	overrideKnown := false
 	if m := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); m != nil {
 		s.motionMu.Lock()
 		if m.RespawnDelayKnown {
 			rawSeconds = int64(m.RespawnDelaySec)
+			overrideKnown = true
 		}
 		s.motionMu.Unlock()
+	}
+	if !overrideKnown && s.creatureCreateRespawnDelayZero(ctx, uint32(spawnEntry), target.Map) {
+		rawSeconds = 0
 	}
 	neverRespawn := rawSeconds == 0 && s.autoBalanceIsDungeonBoss(ctx, uint32(spawnEntry))
 	// Creature::setDeathState JUST_DIED (Creature.cpp:2077-2085): a dungeon
@@ -3484,7 +3497,7 @@ func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatur
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT id, COALESCE(spawntimesecs, 0) FROM creature WHERE guid = ?", linkedGuid).Scan(&masterEntry, &rawSeconds); err != nil || masterEntry == 0 {
 		return time.Time{}, false, false
 	}
-	if rawSeconds == 0 && s.autoBalanceIsDungeonBoss(ctx, masterEntry) {
+	if (rawSeconds == 0 || s.creatureCreateRespawnDelayZero(ctx, masterEntry, respawn.Map)) && s.autoBalanceIsDungeonBoss(ctx, masterEntry) {
 		s.motionMu.Lock()
 		master := s.findCreatureMotionLocked(respawn.Map, respawn.InstanceID, creatureWorldGUID(linkedGuid, masterEntry))
 		dead := master != nil && master.Health == 0

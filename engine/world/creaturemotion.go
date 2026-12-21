@@ -5420,10 +5420,27 @@ func (s *Server) startCreaturePath(ctx context.Context, motion *creatureMotion, 
 	return true
 }
 
+// creatureCreateRespawnDelayZero is the Creature::Create dungeon-boss
+// arm (Creature.cpp:1146-1147): a CREATURE_FLAG_EXTRA_DUNGEON_BOSS
+// creature created on a dungeon map gets m_respawnDelay = 0 over
+// whatever CreateFromProto loaded from spawntimesecs, preventing
+// respawn unless a script later calls SetRespawnDelay.
+func (s *Server) creatureCreateRespawnDelayZero(ctx context.Context, entry, mapID uint32) bool {
+	if s == nil || s.Data == nil || entry == 0 {
+		return false
+	}
+	mapEntry, found, err := s.Data.Map(mapID)
+	if err != nil || !found || !mapEntry.IsDungeon() {
+		return false
+	}
+	return s.autoBalanceIsDungeonBoss(ctx, entry)
+}
+
 // creatureRespawnDelaySeconds resolves Creature::GetRespawnDelay
 // (Creature.h:262): the live SetRespawnDelay override while known, else
 // the creature.spawntimesecs DB row (the value C++ loads into
-// m_respawnDelay). A missing row or DB reads 0, the temp-summon value.
+// m_respawnDelay), zeroed for a dungeon boss on a dungeon map by
+// Creature::Create. A missing row or DB reads 0, the temp-summon value.
 func (s *Server) creatureRespawnDelaySeconds(ctx context.Context, mapID, instanceID uint32, guid uint64) uint32 {
 	if s != nil {
 		s.motionMu.Lock()
@@ -5438,8 +5455,11 @@ func (s *Server) creatureRespawnDelaySeconds(ctx context.Context, mapID, instanc
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return 0
 	}
-	var raw int64
-	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(spawntimesecs, 0) FROM creature WHERE guid = ?", uint32(guid&0x00FFFFFF)).Scan(&raw); err != nil || raw < 0 {
+	var raw, entry int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(spawntimesecs, 0), COALESCE(id, 0) FROM creature WHERE guid = ?", uint32(guid&0x00FFFFFF)).Scan(&raw, &entry); err != nil || raw < 0 {
+		return 0
+	}
+	if s.creatureCreateRespawnDelayZero(ctx, uint32(entry), mapID) {
 		return 0
 	}
 	return uint32(raw)
@@ -9658,6 +9678,20 @@ func (s *Server) creatureFleeToGetAssistance(ctx context.Context, caller *creatu
 		if !s.creatureCanAssistTo(a.Faction, !creatureIsSightAggressive(a), a.Health, a.Evading, a.InCombat, a.UnitFlags, a.FlagsExtra, a.OwnerGUID, a.CharmerGUID, friend, enemy, true) {
 			continue
 		}
+		// IsWithinDistInMap's InSamePhase leg (Object.cpp:1240): an ally
+		// phased away from the caller is never sought. Field masks only
+		// (the 261 override store is auraMu-guarded; this sweep holds
+		// motionMu), unset masks read PHASEMASK_NORMAL.
+		callerPhase, allyPhase := live.PhaseMask, a.PhaseMask
+		if callerPhase == 0 && !live.PhaseMaskKnown {
+			callerPhase = 1
+		}
+		if allyPhase == 0 && !a.PhaseMaskKnown {
+			allyPhase = 1
+		}
+		if callerPhase&allyPhase == 0 {
+			continue
+		}
 		d := float32(distance3D(live.X, live.Y, live.Z, a.X, a.Y, a.Z))
 		if d > bestDist {
 			continue
@@ -11211,11 +11245,12 @@ func (s *Server) waypointNodeArrival(ctx context.Context, motion *creatureMotion
 // stepCreatureRegen runs the Creature::Update regen arm (Creature.cpp:887-921):
 // every CREATURE_REGEN_INTERVAL (2s, CreatureData.h:137) an alive,
 // non-evading creature regens health while not engaged or polymorphed, then
-// regens its current power. Only the health leg is modeled: the power leg is
-// gated on UNIT_FIELD_FLAGS_2 UNIT_FLAG2_REGENERATE_POWER, which C++ sets only
-// on pets (Pet.cpp:1868) and players (Player.cpp:544) — pets are covered by
-// advancePetRuntime (pet_runtime.go) and non-pet creatures never carry the
-// flag. The CanNotReachTarget leg has no Go twin (the flag can never be set,
+// regens its current power. The power leg (regenerateCreaturePower) is
+// gated on UNIT_FIELD_FLAGS_2 UNIT_FLAG2_REGENERATE_POWER: C++ sets it on
+// pets (Pet.cpp:1868, covered by advancePetRuntime) and players, but
+// UpdateEntry also seats it from template unit_flags2 (Creature.cpp:581)
+// and scripts can set it, so a flagged non-pet regens here. The power
+// call sits outside the evade gate in C++ — only health is evade-gated. The CanNotReachTarget leg has no Go twin (the flag can never be set,
 // see the no-path evade note in the combat tick below), so engaged creatures
 // never regen here. Placed after the AI-update hook, mirroring C++ where the
 // regen block follows UpdateAI; tickDiff is the sweep's fixed 100ms cadence.
@@ -11234,12 +11269,9 @@ func (s *Server) stepCreatureRegen(motion *creatureMotion) {
 		return
 	}
 	motion.RegenTimer = creatureRegenInterval
-	if motion.Evading {
-		return
-	}
-	if !motion.InCombat || s.creatureIsPolymorphed(motion) {
+	if !motion.Evading && (!motion.InCombat || s.creatureIsPolymorphed(motion)) {
 		s.regenerateCreatureHealth(motion)
-	} else if motion.CannotReachTarget {
+	} else if !motion.Evading && motion.CannotReachTarget {
 		// Creature::Update (Creature.cpp:902-910): an engaged creature
 		// that cannot reach its target regenerates health on the 2s
 		// tick — the raid-map opt-out (CONFIG_REGEN_HP_CANNOT_REACH_
@@ -11247,6 +11279,64 @@ func (s *Server) stepCreatureRegen(motion *creatureMotion) {
 		// so the leg runs unconditionally.
 		s.regenerateCreatureHealth(motion)
 	}
+	// Creature::Update (Creature.cpp:914-917): the power regen runs on
+	// the same 2s tick, evading or not — ENERGY for energy creatures,
+	// MANA for everyone else (focus/rage/runic never reach Regenerate
+	// from Update; hunter-pet focus rides the Pet 4s timer).
+	if motion.PowerType == petPowerTypeEnergy {
+		s.regenerateCreaturePower(motion, petPowerTypeEnergy)
+	} else {
+		s.regenerateCreaturePower(motion, petPowerTypeMana)
+	}
+}
+
+// regenerateCreaturePower is Creature::Regenerate (Creature.cpp:939-994)
+// for a non-pet creature: UNIT_FLAG2_REGENERATE_POWER gate, cur<max gate,
+// ENERGY flat +20, MANA spirit formula in combat or while controlled
+// (suppressed under the 5s last-mana-use effect) else maxValue/3, then
+// the MOD_POWER_REGEN_PERCENT (110) multiplier and MOD_POWER_REGEN (85)
+// flat folds by power misc value, flat scaled by the 2s interval over
+// the 5s aura window. RATE_POWER_MANA is unmodeled (= 1.0, the
+// player_regen.go default). Pets never reach here (advancePetRuntime).
+func (s *Server) regenerateCreaturePower(motion *creatureMotion, power uint32) {
+	if motion.Health == 0 || motion.UnitFlags2&unitFlag2RegeneratePower == 0 {
+		return
+	}
+	if int(power) >= len(motion.Powers) || motion.Powers[power] >= motion.MaxPowers[power] {
+		return
+	}
+	var addvalue float32
+	switch power {
+	case petPowerTypeEnergy:
+		addvalue = 20
+	case petPowerTypeMana:
+		if motion.InCombat || motion.OwnerGUID != 0 || motion.CharmerGUID != 0 {
+			if time.Since(motion.LastManaUse) >= 5*time.Second {
+				addvalue = float32(uint32((float32(motion.Stats[4])/5.0 + 17.0)))
+			}
+		} else {
+			addvalue = float32(motion.MaxPowers[power] / 3)
+		}
+	default:
+		return
+	}
+	key := creatureAuraKeyForMotion(motion)
+	addvalue *= ResolveAuraPercentMultiplier(s.creatureAuraTypeAmountsByMisc(key, spellAuraPowerRegenPercent, int32(power)))
+	addvalue += float32(s.creatureAuraTypeSumByMisc(key, spellAuraPowerRegen, int32(power)) * 2000 / 5000)
+	add := int32(addvalue)
+	if add <= 0 {
+		return
+	}
+	value := motion.Powers[power] + uint32(add)
+	if value > motion.MaxPowers[power] {
+		value = motion.MaxPowers[power]
+	}
+	motion.Powers[power] = value
+	fields := map[int]uint32{unitFieldPower1 + int(power): value}
+	if power == petPowerTypeMana {
+		motion.Mana = value
+	}
+	s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, fields)
 }
 
 // stepCreatureCombatPulse runs the Creature::Update combat-pulse arm
@@ -11306,9 +11396,9 @@ func (s *Server) stepCreatureCombatPulse(ctx context.Context, motion *creatureMo
 // SetRegenerateHealth bridge and SmartAI toggle it at runtime. Controlled creatures (pet/charmed) use the spirit formula
 // with RATE_HEALTH = 1.0 (Go models no rate config — the player_regen.go:51
 // default); everyone else regens a third of max health per interval.
-// Documented deltas: the SPELL_AURA_MOD_HEALTH_REGEN_PERCENT (88) multiplier
-// and SPELL_AURA_MOD_REGEN (84) flat folds are unmodeled — Go tracks creature
-// auras but evaluates neither modifier for creatures.
+// The SPELL_AURA_MOD_HEALTH_REGEN_PERCENT (88) multiplier and
+// SPELL_AURA_MOD_REGEN (84) flat folds apply after the base value, flat
+// scaled by CREATURE_REGEN_INTERVAL/(5s) in integer arithmetic.
 func (s *Server) regenerateCreatureHealth(motion *creatureMotion) {
 	// Creature::Update ALIVE arm rechecks IsAlive() after AIUpdateTick
 	// before the regen block (Creature.cpp:883-887): a creature killed
@@ -11333,10 +11423,13 @@ func (s *Server) regenerateCreatureHealth(motion *creatureMotion) {
 	} else {
 		addvalue = motion.MaxHealth / 3
 	}
-	if addvalue == 0 {
+	key := creatureAuraKeyForMotion(motion)
+	addvalue = uint32(float32(addvalue) * ResolveAuraPercentMultiplier(creatureAuraModifiersUnmasked(s, key, spellAuraModHealthRegenPercent)))
+	total := int64(addvalue) + int64(s.creatureAuraTypeSum(key, spellAuraModRegen))*2000/5000
+	if total <= 0 {
 		return
 	}
-	newHealth := motion.Health + addvalue
+	newHealth := motion.Health + uint32(total)
 	if newHealth > motion.MaxHealth {
 		newHealth = motion.MaxHealth
 	}

@@ -78,7 +78,7 @@ func ResolvePetFocusRegen(rate float64, modifiers []PetFocusModifier) int32 {
 	for _, groupID := range groupIDs {
 		flatTotal += flatGroups[groupID]
 	}
-	flatGain := uint32(flatTotal) * uint32(petFocusRegenInterval/time.Millisecond) / 5000
+	flatGain := flatTotal * int32(petFocusRegenInterval/time.Millisecond) / 5000
 	return int32(float32(24*float32(rate))*ResolveAuraPercentMultiplierByType(modifiers, spellAuraPowerRegenPercent) + float32(flatGain))
 }
 
@@ -156,8 +156,12 @@ func resolvePetPowerRegen(power int32, base uint32, modifiers []PetFocusModifier
 	for _, groupID := range groupIDs {
 		flatTotal += flatGroups[groupID]
 	}
-	flatGain := uint32(flatTotal) * uint32(petPowerRegenInterval/time.Millisecond) / 5000
-	return uint32(float32(base)*ResolveAuraPercentMultiplierByType(filtered, spellAuraPowerRegenPercent)) + flatGain
+	flatGain := flatTotal * int32(petPowerRegenInterval/time.Millisecond) / 5000
+	add := int32(float32(base)*ResolveAuraPercentMultiplierByType(filtered, spellAuraPowerRegenPercent)) + flatGain
+	if add < 0 {
+		return 0
+	}
+	return uint32(add)
 }
 
 func (s *Server) petAuraStackGroups() *petAuraStackCache {

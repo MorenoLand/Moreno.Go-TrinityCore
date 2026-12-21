@@ -1949,8 +1949,20 @@ func (s *Server) creatureAuraTypeSum(key creatureAuraKey, auraType uint32) int32
 // gated on the spell's DispelType. The sum runs through the Same Effect
 // Stack Rule like the predicate form it delegates to in C++.
 func (s *Server) creatureAuraTypeSumByMisc(key creatureAuraKey, auraType uint32, miscValue int32) int32 {
+	var sum int32
+	for _, amount := range s.creatureAuraTypeAmountsByMisc(key, auraType, miscValue) {
+		sum += amount
+	}
+	return sum
+}
+
+// creatureAuraTypeAmountsByMisc is the amounts-list form of
+// creatureAuraTypeSumByMisc: Unit::GetTotalAuraMultiplierByMiscValue
+// (Unit.cpp:4999-5007) folds the same gated per-effect amounts as a
+// percent-multiplier product instead of a sum.
+func (s *Server) creatureAuraTypeAmountsByMisc(key creatureAuraKey, auraType uint32, miscValue int32) []int32 {
 	if s == nil || key.GUID == 0 || s.Data == nil {
-		return 0
+		return nil
 	}
 	s.auraMu.Lock()
 	auras := s.activeCreatureAuras[key]
@@ -1986,11 +1998,7 @@ func (s *Server) creatureAuraTypeSumByMisc(key creatureAuraKey, auraType uint32,
 			cands = append(cands, auraModifierCandidate{spellID: aura.SpellID, amount: aura.Amounts[index]})
 		}
 	}
-	var sum int32
-	for _, amount := range gatedCreatureAuraModifierAmounts(s, auraType, cands) {
-		sum += amount
-	}
-	return sum
+	return gatedCreatureAuraModifierAmounts(s, auraType, cands)
 }
 
 // amounts of SPELL_AURA_MOD_SPELL_HIT_CHANCE (55) effects on the creature's
