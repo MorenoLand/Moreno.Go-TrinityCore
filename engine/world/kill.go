@@ -1490,9 +1490,8 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			// Guards ride CREATURE_FLAG_EXTRA_GUARD (0x8000); s is the
 			// kill-attributed session (the C++ charmer/owner-player arm).
 			if motion.FlagsExtra&creatureFlagExtraGuard != 0 && s.player != nil {
-				if _, areaID := s.server.zoneAndAreaID(motion.Map, motion.X, motion.Y, motion.Z, 0); areaID != 0 {
-					s.server.broadcastZoneUnderAttack(teamForRace(s.player.Race), areaID)
-				}
+				_, areaID := s.server.zoneAndAreaID(motion.Map, motion.X, motion.Y, motion.Z, 0)
+				s.server.broadcastZoneUnderAttack(effectiveTeamFor(s.player), areaID)
 			}
 			// Unit::Kill's SummonedCreatureDies leg
 			// (Unit.cpp:11393-11401): the owner-path twin of the
@@ -1968,19 +1967,25 @@ func (s *Server) fireCreatureDeathCast(ctx context.Context, dead *creatureMotion
 // offline, resolves to nil and broadcasts nothing; the funnel path
 // keeps its own session-player gate (a player killer has no motion).
 func (s *Server) fireGuardDeathBroadcast(dead, killer *creatureMotion) {
-	if s == nil || dead == nil || killer == nil || killer.OwnerGUID == 0 {
+	if s == nil || dead == nil || killer == nil {
 		return
 	}
 	if dead.FlagsExtra&creatureFlagExtraGuard == 0 {
 		return
 	}
-	owner := s.findSessionByGUID(killer.OwnerGUID)
+	// GetCharmerOrOwnerPlayerOrPlayerItself is charmer-first
+	// (Object.cpp:2226-2232): a charmed killer counts through its
+	// charmer player, not only an owned one through its owner.
+	ownerGUID := creatureCharmerOrOwnerGUID(killer)
+	if ownerGUID == 0 {
+		return
+	}
+	owner := s.findSessionByGUID(ownerGUID)
 	if owner == nil || owner.player == nil {
 		return
 	}
-	if _, areaID := s.zoneAndAreaID(dead.Map, dead.X, dead.Y, dead.Z, 0); areaID != 0 {
-		s.broadcastZoneUnderAttack(teamForRace(owner.player.Race), areaID)
-	}
+	_, areaID := s.zoneAndAreaID(dead.Map, dead.X, dead.Y, dead.Z, 0)
+	s.broadcastZoneUnderAttack(effectiveTeamFor(owner.player), areaID)
 }
 
 // recordCreatureKillLoot is the Unit::Kill loot leg (Unit.cpp:11169-11267)

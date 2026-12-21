@@ -4873,8 +4873,7 @@ func (s *Server) creatureNeutralToAll(faction uint32) bool {
 // aggro, LOS. The arms are conjunctive, so the two immunity pairings
 // (CanStartAttack's caller-immune arms and IsValidAttackTarget's
 // target-immune arms, Object.cpp:2990-3003) are both evaluated.
-// DELTAS, all documented at the arm: the vehicle arms of
-// _IsTargetAcceptable (no vehicle-target model on this path); the
+// DELTAS, all documented at the arm: the
 // UNIT_STATE_UNATTACKABLE arm of IsValidAttackTarget (no such state
 // in Go); no CanSeeOrDetect leg (see the tail arm); the
 // isInAccessiblePlaceFor victim-in-water leg rides the grid-liquid
@@ -4969,6 +4968,12 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 			return false
 		}
 		if target.feignDeath && caller.FlagsExtra&0x8000 == 0 {
+			return false
+		}
+		// Vehicle leg (Creature.cpp:2512): a seated caller never
+		// accepts its own vehicle, nor a vehicle its own vehicle is
+		// seated on.
+		if s.threatVehicleBlocked(caller, target.guid) {
 			return false
 		}
 		// Already fighting the target, or hostile to it.
@@ -10605,8 +10610,14 @@ func applyCreatureAddonToMotion(motion *creatureMotion, addon creatureAddonRow) 
 			syncCreatureMovementInfoFlag(motion, movementHover, true)
 		}
 	}
-	motion.bytes1Cache = addon.Bytes1 &^ 0xFF00
-	motion.bytes1CacheKnown = true
+	// The bytes1==0 arm touches nothing in C++ (Creature.cpp:2635):
+	// script-set stand/vis/animation-tier bytes survive a re-apply
+	// (evade, respawn, UpdateEntry) whose addon row carries no
+	// bytes1, so the cache banks only when the arm runs.
+	if addon.Bytes1 != 0 {
+		motion.bytes1Cache = addon.Bytes1 &^ 0xFF00
+		motion.bytes1CacheKnown = true
+	}
 	if addon.Bytes2 != 0 {
 		motion.SheathState = uint8(addon.Bytes2 & 0xFF)
 		motion.SheathStateKnown = true
@@ -12200,11 +12211,10 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		if isPlayerVictim && target.Sess != nil {
 			blockValue, critChance = target.Sess.shieldBlockParams()
 		} else if !isPlayerVictim {
-			// Creature::GetShieldBlockValue (Creature.cpp:2715-2728):
-			// a creature victim blocks its level/2, like the other
-			// block sites — the old twin left it at 0 here even when
-			// the outcome roll said Block.
-			blockValue = creatureShieldBlockValue(uint32(targetLevel))
+			// Creature::GetShieldBlockValue (Creature.cpp:2715-2728),
+			// like the other block sites — the old twin left it at 0
+			// here even when the outcome roll said Block.
+			blockValue = s.creatureShieldBlockValueFor(target.Map, target.InstanceID, target.GUID, uint32(targetLevel))
 			critChance = creatureAuraModifierSum(s, creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, spellAuraModBlockCritChance)
 		}
 		var fullBlock bool
@@ -17480,13 +17490,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// a seated scanner never acquires its own vehicle, or a vehicle
 		// its own vehicle is seated on. Same-vehicle passengers are not
 		// excluded by C++.
-		if motion.VehicleGUID != 0 {
-			if motion.VehicleGUID == p.GUID {
-				continue
-			}
-			if base := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.VehicleGUID); base != nil && base.VehicleGUID == p.GUID {
-				continue
-			}
+		if s.threatVehicleBlocked(motion, p.GUID) {
+			continue
 		}
 		// WorldObject::CanNeverSee's phase arm (Object.cpp:1661): a
 		// player in a disjoint phase never sight-aggros, GM
@@ -17755,13 +17760,15 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// (m_vehicle && (IsOnVehicle(target) || base->IsOnVehicle(target))).
 			// This is scanner-on-victim, NOT same-vehicle passengers: two
 			// passengers of one vehicle are not excluded by C++.
-			if motion.VehicleGUID != 0 {
-				if motion.VehicleGUID == victim.GUID {
-					continue
-				}
-				if base := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.VehicleGUID); base != nil && base.VehicleGUID == victim.GUID {
-					continue
-				}
+			if s.threatVehicleBlocked(motion, victim.GUID) {
+				continue
+			}
+			// Creature::_IsTargetAcceptable's UNIT_STATE_DIED arm
+			// (Creature.cpp:2514-2522), creature-victim form: a
+			// feign-death creature is not an acceptable aggro target
+			// except to guards, like the player loop above.
+			if motion.FlagsExtra&0x00008000 == 0 && s.creatureHasAuraType(creatureAuraKeyForMotion(victim), spellAuraFeignDeath) {
+				continue
 			}
 			// WorldObject::CanNeverSee's phase arm (Object.cpp:1661):
 			// different-phase victims never sight-aggro; the helper folds
@@ -18682,9 +18689,16 @@ func (s *Server) creatureSightHomeDistanceOK(caller *creatureMotion, victimX, vi
 			return true
 		}
 	}
-	limit := float32(s.Config.VisibilityDistanceContinents)
+	// dist = min(GetVisibilityRange(), SIZE_OF_GRID_CELL*2)
+	// (Creature.cpp:2593): the range is per map type (continents /
+	// instances / BG-arenas, Map.cpp:311/3823/4326), capped at
+	// 2*66.6667 = 133.3333.
+	limit := float32(s.visibilityRangeForMap(caller.Map))
 	if limit > 133.3333 {
 		limit = 133.3333
+	}
+	if victimReach <= 0 {
+		victimReach = 1.5
 	}
 	// Charmer/owner arm (Creature.cpp:2595-2599): the victim must be
 	// within dist of the owner — 3D, both radii (the victim's and the
@@ -18711,9 +18725,13 @@ func (s *Server) creatureSightHomeDistanceOK(caller *creatureMotion, victimX, vi
 	}
 	// Home arm (Creature.cpp:2601-2607): dist plus the caller's and the
 	// victim's reaches; flight measures 2D.
-	limit += caller.CombatReach + victimReach
+	limit += caller.combatReachOrDefault() + victimReach
 	var homeDist float32
-	if caller.CanFly || caller.Flying {
+	// IsFlightAllowed is the movement template's Flight != None
+	// (CreatureData.h:128), which is exactly motion.CanFly
+	// (combat.go loadCreatureStats) — a live Flying flag on a
+	// ground-template creature still measures 3D.
+	if caller.CanFly {
 		homeDist = float32(math.Hypot(float64(victimX-caller.HomeX), float64(victimY-caller.HomeY)))
 	} else {
 		homeDist = float32(distance3D(victimX, victimY, victimZ, caller.HomeX, caller.HomeY, caller.HomeZ))

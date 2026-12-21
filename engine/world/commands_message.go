@@ -161,7 +161,8 @@ func (s *Server) broadcastServerMessageAll(messageID int32, stringParam string) 
 // SMSG_ZONE_UNDER_ATTACK packet (area id, uint32) goes to every in-game
 // session on the opposite team of the killer.
 func (s *Server) broadcastZoneUnderAttack(killerTeam uint32, areaID uint32) {
-	if s == nil || areaID == 0 {
+	// C++ sends GetAreaId() verbatim, 0 included (Creature.cpp:2710).
+	if s == nil {
 		return
 	}
 	payload := make([]byte, 4)
@@ -169,7 +170,7 @@ func (s *Server) broadcastZoneUnderAttack(killerTeam uint32, areaID uint32) {
 	s.sessionsMu.RLock()
 	targets := make([]*session, 0, len(s.sessions))
 	for sess := range s.sessions {
-		if sess != nil && sess.worldReady.Load() && sess.player != nil && teamForRace(sess.player.Race) != killerTeam {
+		if sess != nil && sess.worldReady.Load() && sess.player != nil && effectiveTeamFor(sess.player) != killerTeam {
 			targets = append(targets, sess)
 		}
 	}

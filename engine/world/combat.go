@@ -1184,18 +1184,34 @@ func (s *Server) creatureMeleeRedirectVisible(m *creatureMotion, attacker *sessi
 // GetStat(STAT_STRENGTH)/20. The aura legs (flat 158 add, then the 150-pct
 // product) live only in the bot_AI branch, which is vacuous in Go — no live
 // BotAI exists (npcbots.go:605) — so plain creatures take no aura legs.
-// combatTarget carries no Strength, so the STR/20 leg stays unbridged and
-// the helper returns the level/2 stand-in the block sites already use.
-func creatureShieldBlockValue(level uint32) uint32 {
-	return level / 2
+// Creature strength has no template feeder (UpdateLevelDependantStats
+// sets no primary stat): GetStat(STAT_STRENGTH) is the pet attribute bank
+// plus the aura-29/137 fold, which petGuardianStat already computes.
+func creatureShieldBlockValue(level uint32, strength float64) uint32 {
+	value := level / 2
+	if strength > 0 {
+		value += uint32(strength / 20)
+	}
+	return value
+}
+
+// creatureShieldBlockValueFor resolves the victim motion for the STR leg;
+// an unresolvable victim keeps the level/2 term alone.
+func (s *Server) creatureShieldBlockValueFor(mapID, instanceID uint32, guid uint64, level uint32) uint32 {
+	var strength float64
+	if s != nil {
+		if vm := s.findCreatureMotion(mapID, instanceID, guid); vm != nil {
+			strength = s.petGuardianStat(creatureAuraKeyForMotion(vm), vm, 0)
+		}
+	}
+	return creatureShieldBlockValue(level, strength)
 }
 
 // swingBlockValue folds the victim-side inputs of the MELEE_HIT_BLOCK arm of
 // Unit::CalculateMeleeDamage (Unit.cpp:1340-1376): the victim's shield block
 // value — Player::GetShieldBlockValue (Player.cpp:5426-5430) for player
-// victims, the Creature::GetShieldBlockValue (Creature.cpp:2715) level/2
-// stand-in for creature victims (combatTarget carries no Strength, so the
-// STR/20 leg stays unbridged — the same stand-in spellTakenBlockAmount uses)
+// victims, Creature::GetShieldBlockValue (Creature.cpp:2715) for creature
+// victims (the same fold spellTakenBlockAmount uses)
 // — plus the SPELL_AURA_MOD_BLOCK_CRIT_CHANCE (253) total feeding
 // Unit::isBlockCritical (Unit.cpp:2432-2437).
 func (s *session) swingBlockValue(target combatTarget, isPlayerVictim bool) (uint32, int32) {
@@ -1208,7 +1224,7 @@ func (s *session) swingBlockValue(target combatTarget, isPlayerVictim bool) (uin
 			}
 		}
 	} else if s.server != nil {
-		blockValue = creatureShieldBlockValue(uint32(target.Level))
+		blockValue = s.server.creatureShieldBlockValueFor(target.Map, target.InstanceID, target.GUID, uint32(target.Level))
 		critChance = creatureAuraModifierSum(s.server, creatureAuraKeyForTarget(target), spellAuraModBlockCritChance)
 	}
 	return blockValue, critChance

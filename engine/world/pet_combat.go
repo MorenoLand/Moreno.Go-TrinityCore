@@ -3275,7 +3275,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		if isTargetPlayer && targetSess != nil {
 			blockValue, critChance = targetSess.shieldBlockParams()
 		} else {
-			blockValue = creatureShieldBlockValue(uint32(targetLevel))
+			blockValue = s.creatureShieldBlockValueFor(motion.Map, motion.InstanceID, targetGUID, uint32(targetLevel))
 			critChance = s.creatureAuraTypeSum(creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, spellAuraModBlockCritChance)
 		}
 		var fullBlock bool

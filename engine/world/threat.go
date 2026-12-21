@@ -1184,7 +1184,7 @@ func (s *Server) threatHomeDistanceOK(motion *creatureMotion, players []playerPo
 		if sess := s.findSessionByGUID(ownerGUID); sess != nil && sess.player != nil {
 			for i := range players {
 				if players[i].GUID == ownerGUID && players[i].Sess != nil {
-					limit := float32(s.Config.VisibilityDistanceContinents)
+					limit := float32(s.visibilityRangeForMap(motion.Map))
 					if limit > 133.3333 {
 						limit = 133.3333
 					}
@@ -1209,7 +1209,9 @@ func (s *Server) threatHomeDistanceOK(motion *creatureMotion, players []playerPo
 // distance. IsInMap is resolver-guaranteed (player rows and creature
 // motions come from this map/instance), so it takes no code. The
 // valid-target leg reuses the sight-scan twins (IsValidAttackTarget's
-// flag set and immune pairings); the turret band reuses
+// flag set and immune pairings); the BossAI boundary leg of
+// CanAIAttack rides creatureBossBoundaryOK, as in the sight scan; the
+// turret band reuses
 // turretCanAIAttack, with a playerPos shim for creature victims the
 // way the creature-victim scan builds one. Owner evade rides the
 // motion Evading flag and victim evade the victim motion's, the same
@@ -1252,6 +1254,10 @@ func (s *Server) threatAttackOfflineSet(motion *creatureMotion, players []player
 				off[guid] = true
 				continue
 			}
+			if !creatureBossBoundaryOK(motion, row.X, row.Y, row.Z) {
+				off[guid] = true
+				continue
+			}
 			if !s.threatHomeDistanceOK(motion, players, row.X, row.Y, row.Z, victimReach) {
 				off[guid] = true
 			}
@@ -1268,6 +1274,10 @@ func (s *Server) threatAttackOfflineSet(motion *creatureMotion, players []player
 			}
 			shim := playerPos{Map: vm.Map, InstanceID: vm.InstanceID, GUID: vm.GUID, X: vm.X, Y: vm.Y, Z: vm.Z}
 			if !s.turretCanAIAttack(motion, shim, float32(distance3D(motion.X, motion.Y, motion.Z, vm.X, vm.Y, vm.Z))) {
+				off[guid] = true
+				continue
+			}
+			if !creatureBossBoundaryOK(motion, vm.X, vm.Y, vm.Z) {
 				off[guid] = true
 				continue
 			}

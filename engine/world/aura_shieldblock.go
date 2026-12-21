@@ -9,8 +9,8 @@
 // base-pct mod, whose remove leg re-sets GetTotalAuraMultiplier over the
 // remaining auras — identical to a live product fold). The live-aura fold
 // needs no apply/remove recalc hook, like the haste and damage folds.
-// Documented delta: creature victims keep the Creature::GetShieldBlockValue
-// (Creature.cpp:2715) level/2 stand-in at the block-amount site.
+// Creature victims take Creature::GetShieldBlockValue (Creature.cpp:2715)
+// at the block-amount sites instead.
 package world
 
 func (s *session) getShieldBlockValue() uint32 {
