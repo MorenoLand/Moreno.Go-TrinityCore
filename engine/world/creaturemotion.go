@@ -3140,6 +3140,10 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 			motion.Mount = 0
 			motion.MountKnown = true
 			motion.AlreadySearchedAssistance = false
+			// setActive(false) (Creature.cpp:2100): a scripted
+			// JUST_DIED leaves the active set like a kill-funnel
+			// death (kill.go) does.
+			motion.Active = false
 			motion.Evading = false
 			// The flee/confused finalize rides the common
 			// non-alive arm above.
@@ -3185,11 +3189,21 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 		motion.Fleeing = false
 		motion.Confused = false
 		motion.ConfusedOriginKnown = false
-		motion.ScriptUnitState &^= unitStateConfused | unitStateFleeing
+		// ClearUnitState(UNIT_STATE_ALL_ERASABLE) (Creature.cpp:2127;
+		// Unit.h:258): every supported state except
+		// IGNORE_PATHFINDING clears — FOLLOW_FORMATION is not in
+		// ALL_STATE_SUPPORTED and survives, as in C++.
+		motion.ScriptUnitState &^= unitStateAllErasable
 		motion.FleeingUntil = time.Time{}
 		motion.FleeTargetGUID = 0
 		motion.FleeNextAt = time.Time{}
 		motion.FleeSpeedUpdatePending = false
+		// SetMeleeDamageSchool(template dmgschool) inside the
+		// !IsPet arm (Creature.cpp:2130-2145): a script
+		// SetMeleeDamageSchool override does not survive respawn.
+		if !motionIsPet(motion) {
+			motion.MeleeDamageSchoolOverride = 0
+		}
 		// Creature::setDeathState JUST_RESPAWNED (Creature.cpp:2127):
 		// the fresh creature starts with the cannot-reach flag clear.
 		motion.CannotReachTarget = false
@@ -3216,6 +3230,12 @@ func (s *Server) applyCreatureDeathState(ctx context.Context, motion *creatureMo
 	// default movement and the group unforms, so a member respawning
 	// later does not wait idle for a dead leader.
 	if state == creatureDeathJustDied {
+		// ReleaseSpellFocus(nullptr, false) +
+		// DoNotReacquireSpellFocusTarget (Creature.cpp:2092-2093),
+		// ahead of the visual-target clear below; the kill funnel
+		// runs the same pair (kill.go), the scripted path did not.
+		s.creatureReleaseSpellFocus(motion, 0, false, time.Now())
+		s.creatureDoNotReacquireSpellFocusTarget(motion)
 		s.formationReset(ctx, mapID, instanceID, guid, true)
 	}
 	// Unit::setDeathState (Unit.cpp:8915-8921): ExitVehicle runs before
@@ -4758,9 +4778,7 @@ func (s *Server) creatureNeutralToAll(faction uint32) bool {
 // DELTAS, all documented at the arm: the vehicle arms of
 // _IsTargetAcceptable (no vehicle-target model on this path); the
 // UNIT_STATE_UNATTACKABLE arm of IsValidAttackTarget (no such state
-// in Go); the CanSeeOrDetect creature-target legs ride the victim
-// motion the resolver now carries (creatureSightCanDetectCreature,
-// live creature auras); the
+// in Go); no CanSeeOrDetect leg (see the tail arm); the
 // isInAccessiblePlaceFor victim-in-water leg rides the grid-liquid
 // twin (mapIsInWater, the IsInWater binding's helper), not per-unit
 // liquid status; CanAIAttack is the TurretAI band plus the BossAI
@@ -4882,7 +4900,14 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 		if s.creatureNeutralToAll(caller.Faction) {
 			return false
 		}
-		if dist3D > s.creatureAttackDistance(ctx, caller, target.level, target.detected)+combatDist {
+		// IsWithinDistInMap defaults incOwnRadius/incTargetRadius
+		// (Object.cpp:1238-1241, _IsWithinDist :1147-1152): both
+		// combat reaches add to GetAttackDistance + m_CombatDistance.
+		targetReach := target.combatReach
+		if targetReach <= 0 {
+			targetReach = 1.5
+		}
+		if dist3D > s.creatureAttackDistance(ctx, caller, target.level, target.detected)+combatDist+caller.combatReachOrDefault()+targetReach {
 			return false
 		}
 	}
@@ -4946,45 +4971,23 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 	if noGrayAggroBlocked(target.level, caller.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) {
 		return false
 	}
-	// CanSeeOrDetect (Object.cpp:1573-1581, the MoveInLineOfSight gate
-	// the query mirrors): its CanNeverSee head (Object.cpp:1659-1662)
-	// fails disjoint-phase targets ahead of the detect legs, via the
-	// scan helpers (same-map/instance by resolver construction, so
-	// phase-only here; GM PHASEMASK_ANYWHERE passes). The gate follows
-	// the unconditional detect mirror, not the strict !force dist arm
-	// (IsWithinDistInMap, Creature.cpp:1987, skipped under force).
-	if target.isPlayer && s.spellGateCreatureNeverSeesPlayer(caller, target.sess) {
-		return false
-	}
-	if !target.isPlayer && target.victim != nil && s.spellGateCreatureNeverSeesCreature(caller, target.victim) {
-		return false
-	}
-	// CanSeeOrDetect (Object.cpp:1649-1686): the ghost leg first
-	// (creature targets only: ghost players resolve dead, so the dead
-	// arms above already exclude them), then player targets via
-	// creatureSightInvisibilityBlocked plus the stealth half below;
-	// creature targets via creatureSightCanDetectCreature (stalked,
-	// then invisibility, then stealth, all from the victim's live
-	// creature auras, through the resolved seer for controlled
-	// scanners; the ghost leg itself judges the seer's own bits, not
-	// the controller's). No alert band: checkAlert is false on this
-	// path, as on the spell gate.
-	// IsAlwaysVisibleFor charmer/owner leg (Unit.cpp:8619-8622) runs
-	// ahead of the ghost/detect legs (Object.cpp:1581): the caller's
-	// own charmed/owned creature victim skips both.
-	alwaysVisible := !target.isPlayer && target.victim != nil &&
-		creatureCharmerOrOwnerGUID(target.victim) == caller.GUID
-	if !alwaysVisible && !target.isPlayer && target.victim != nil && creatureSightGhostBlocked(caller, target.victim) {
-		return false
-	}
-	if target.isPlayer && s.creatureSightInvisibilityBlocked(caller, target.sess) {
-		return false
-	}
-	if target.isPlayer && !s.creatureSightCanDetectStealthOfPlayer(caller, target.sess, dist3D) {
-		return false
-	}
-	if !alwaysVisible && !target.isPlayer && target.victim != nil && !s.creatureSightCanDetectCreature(caller, target.victim) {
-		return false
+	// CanStartAttack itself carries no CanSeeOrDetect leg: the
+	// relocation worker gates MoveInLineOfSight on CanSeeOrDetect
+	// (GridNotifiers.cpp:135) before CreatureAI::MoveInLineOfSight
+	// calls CanStartAttack (CreatureAI.cpp:122), and the Lua
+	// CanStartAttack binding calls the function directly
+	// (CreatureMethods.h:377-385) — a stealthed/invisible/ghost
+	// target still reads true here. The one sight-adjacent leg
+	// inside the function is InSamePhase, inside
+	// IsWithinDistInMap (Object.cpp:1240), so it applies only on
+	// the !force dist arm; force skips it, as in C++.
+	if !force {
+		if target.isPlayer && s.spellGateCreatureNeverSeesPlayer(caller, target.sess) {
+			return false
+		}
+		if !target.isPlayer && target.victim != nil && s.spellGateCreatureNeverSeesCreature(caller, target.victim) {
+			return false
+		}
 	}
 	return s.hasLineOfSight(caller.Map, caller.X, caller.Y, caller.Z, target.x, target.y, target.z)
 }
@@ -17433,7 +17436,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if len(motion.Spells) == 0 && s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 				motion.Spells = s.loadCreatureSpells(ctx, motion.Entry)
 			}
-			aggroDist += combatDistanceSpellRange(s, motion)
+			aggroDist += spellMaxRangeHostile(s, motion) // m_CombatDistance is the raw spell[0] max range (CombatAI.cpp:195,241); reaches add at the dist check below, not via the contactDist-relative combatDistanceSpellRange
 		}
 		if !s.creatureSightCanDetectStealthOfPlayer(motion, p.Sess, dist) {
 			// CreatureAI::TriggerAlert (CreatureAI.cpp) via
@@ -17466,7 +17469,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if p.Sess != nil && p.Sess.player != nil && p.Sess.player.CombatReach > 0 {
 			victimReach = p.Sess.player.CombatReach
 		}
-		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, dist, aggroDist, zAttackRange) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), motion.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, p.X, p.Y, p.Z) {
+		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), motion.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, p.X, p.Y, p.Z) {
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "player_guid", p.GUID, "player_zone", p.Sess.player.Zone)
 			// Eluna CREATURE_EVENT_ON_MOVE_IN_LOS (27): a boolean true vetoes
 			// the default aggro engage, mirroring ElunaCreatureAI::
@@ -17721,7 +17724,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				if len(motion.Spells) == 0 && s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 					motion.Spells = s.loadCreatureSpells(ctx, motion.Entry)
 				}
-				aggroDist += combatDistanceSpellRange(s, motion)
+				aggroDist += spellMaxRangeHostile(s, motion) // m_CombatDistance is the raw spell[0] max range (CombatAI.cpp:195,241); reaches add at the dist check below, not via the contactDist-relative combatDistanceSpellRange
 			}
 			zAttackRange := float32(3.0)
 			if motion.AIName == "TurretAI" || motion.AIName == "ArcherAI" {
@@ -17736,7 +17739,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if victim.CombatReach > 0 {
 				victimReach = victim.CombatReach
 			}
-			if !canCreatureStartAttack(motion, victimPos, dist, aggroDist, zAttackRange) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(uint32(victim.Level), motion.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {
+			if !canCreatureStartAttack(motion, victimPos, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(uint32(victim.Level), motion.Level, s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {
 				continue
 			}
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "victim_guid", victim.GUID, "victim_entry", victim.Entry)
@@ -18638,7 +18641,7 @@ func (s *Server) creatureSightInvisibilityBlocked(motion *creatureMotion, ts *se
 	if motion == nil || ts == nil || ts.player == nil {
 		return false
 	}
-	if motion.FlagsExtra&creatureFlagExtraGuard != 0 && motion.TargetGUID != 0 && ts.playerGUID == motion.TargetGUID {
+	if guardCanSeeAlways(motion, ts.playerGUID) {
 		return false
 	}
 	seer := s.canDetectSeerFor(motion)

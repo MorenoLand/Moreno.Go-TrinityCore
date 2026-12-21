@@ -56,6 +56,11 @@ const (
 	unitStateFollowMove          = 0x08000000
 	unitStateIgnorePathfinding   = 0x10000000
 	unitStateFollowFormationMove = 0x20000000
+	// unitStateAllErasable is UNIT_STATE_ALL_ERASABLE (Unit.h:258):
+	// ALL_STATE_SUPPORTED (Unit.h:243-247) minus IGNORE_PATHFINDING.
+	// FOLLOW_FORMATION (0x80000) is supported-list-excluded and the
+	// _MOVE bits are included, so this is not a contiguous mask.
+	unitStateAllErasable = 0x2FF7FFFF
 	// unitStateCannotTurn is UNIT_STATE_CANNOT_TURN (Unit.h:255):
 	// LOST_CONTROL | ROTATING | FOCUSING, i.e. CONFUSED | STUNNED |
 	// FLEEING | POSSESSED | JUMPING | CHARGING | ROTATING | FOCUSING.

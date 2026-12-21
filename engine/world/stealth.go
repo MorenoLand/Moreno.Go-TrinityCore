@@ -241,6 +241,37 @@ func (s *session) canDetectInvisibilityOfPlayer(target *session) bool {
 	return true
 }
 
+// guardCanSeeAlways is Creature::CanAlwaysSee (Creature.cpp:1952-1958)
+// narrowed to its only override, GuardAI::CanSeeAlways
+// (GuardAI.cpp:45-51): the creature must actually run GuardAI — a
+// template ScriptName wins in SelectAI (CreatureAISelector.cpp:90-94)
+// and a non-empty AIName wins in SelectFactory (:70-73), so a
+// scripted/AIName guard-flagged creature does not bypass — and the
+// player-controlled target must be engaged by it: IsEngagedBy is
+// IsThreatenedBy for a threat-list owner (Unit.h:1032), i.e. any
+// threat entry, not only the current victim. The TargetGUID leg
+// covers the no-threat-list combat state. Callers pass a player
+// session GUID, satisfying IsControlledByPlayer by construction.
+func guardCanSeeAlways(motion *creatureMotion, playerGUID uint64) bool {
+	if motion == nil || playerGUID == 0 || motion.FlagsExtra&creatureFlagExtraGuard == 0 {
+		return false
+	}
+	if motion.ScriptName != "" || (motion.AIName != "" && motion.AIName != "GuardAI") {
+		return false
+	}
+	if motion.TargetGUID == playerGUID {
+		return true
+	}
+	if motion.ThreatMgr != nil {
+		for _, guid := range motion.ThreatMgr.EntryGUIDs() {
+			if guid == playerGUID {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // canCreatureDetectStealthOfPlayer determines if a creature can detect a stealthed player.
 // Mirrors TrinityCore WorldObject::CanDetectStealthOf for Creature observers.
 func canCreatureDetectStealthOfPlayer(motion *creatureMotion, targetSess *session, dist float32) bool {
@@ -251,12 +282,10 @@ func canCreatureDetectStealthOfPlayer(motion *creatureMotion, targetSess *sessio
 		return true
 	}
 
-	// GuardAI::CanSeeAlways (GuardAI.cpp:45-51): a guard always sees a
-	// player-controlled unit it is engaged by. Guards ride
-	// CREATURE_FLAG_EXTRA_GUARD (0x8000); engagement is the current combat
-	// victim (motion.TargetGUID). Dormant while guards map to passive in
-	// creatureReactState (they never acquire a TargetGUID via the scan).
-	if motion != nil && motion.FlagsExtra&creatureFlagExtraGuard != 0 && motion.TargetGUID != 0 && targetSess.playerGUID == motion.TargetGUID {
+	// GuardAI::CanSeeAlways via guardCanSeeAlways: a guard always
+	// sees a player-controlled unit it is engaged by (threat entry
+	// or current victim).
+	if guardCanSeeAlways(motion, targetSess.playerGUID) {
 		return true
 	}
 
@@ -723,7 +752,7 @@ func (s *Server) creatureSightCanDetectStealthOfPlayer(motion *creatureMotion, t
 	if ts == nil || ts.player == nil || !ts.isStealthed() {
 		return true
 	}
-	if motion != nil && motion.FlagsExtra&creatureFlagExtraGuard != 0 && motion.TargetGUID != 0 && ts.playerGUID == motion.TargetGUID {
+	if guardCanSeeAlways(motion, ts.playerGUID) {
 		return true
 	}
 	seer := s.canDetectSeerFor(motion)
