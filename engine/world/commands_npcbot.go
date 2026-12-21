@@ -28,10 +28,17 @@ import (
 // must carry the NPCBOT mask (== Creature::IsNPCBot), and the entry's persisted
 // owner must be 0 (== !GetBotAI()->GetBotOwnerGuid(); Go has no live BotAI state).
 
-// npcbotCreatureFlagMask mirrors the npcbot gate in npcbotEntryBlocked
-// (commands_npc.go:62): CREATURE_FLAG_EXTRA_NPCBOT|_NPCBOT_PET
-// (CreatureData.h:63-64).
-const npcbotCreatureFlagMask = 0x04000000 | 0x08000000
+// creatureFlagExtraNPCBot / creatureFlagExtraNPCBotPet are the
+// Creature::IsNPCBot / IsNPCBotPet template bits (Creature.cpp:3545-3553,
+// CreatureData.h:63-64); npcbotCreatureFlagMask is their union ==
+// Creature::IsNPCBotOrPet. The .npcbot command gates are IsNPCBot-only
+// (botcommands.cpp) and must use the single bit — the combined mask
+// would also accept NPCBOT_PET-only templates.
+const (
+	creatureFlagExtraNPCBot    = uint32(0x04000000)
+	creatureFlagExtraNPCBotPet = uint32(0x08000000)
+	npcbotCreatureFlagMask     = creatureFlagExtraNPCBot | creatureFlagExtraNPCBotPet
+)
 
 // Base player classes (SharedDefines.h), needed by the default roles/spec
 // mirrors. The custom bot classes live in npcbots.go (BotClassBlademaster etc.).
@@ -46,8 +53,8 @@ const (
 	npcBotClassMage        = uint8(8)
 	npcBotClassWarlock     = uint8(9)
 	npcBotClassDruid       = uint8(11)
-	npcBotSpecDefault      = uint8(31)          // BOT_SPEC_DEFAULT (botcommon.h:799)
-	npcBotSpawnFlagNPCBot  = uint32(0x04000000) // CREATURE_FLAG_EXTRA_NPCBOT (CreatureData.h:63)
+	npcBotSpecDefault      = uint8(31) // BOT_SPEC_DEFAULT (botcommon.h:799)
+	npcBotSpawnFlagNPCBot  = creatureFlagExtraNPCBot
 
 	// Bot template entry range and class/race bounds for the lookup arm.
 	npcBotEntryBegin       = uint32(70001) // BOT_ENTRY_BEGIN (botcommon.h:13)
@@ -186,7 +193,7 @@ func (s *session) handleNpcBotAddCommand(ctx context.Context) bool {
 	// C++: !bot->IsNPCBot() || bot->GetBotAI()->GetBotOwnerGuid() →
 	// "You must select uncontrolled npcbot".
 	flagsExtra, ok := s.npcTemplateGate(ctx, entry)
-	if !ok || flagsExtra&npcbotCreatureFlagMask == 0 {
+	if !ok || flagsExtra&creatureFlagExtraNPCBot == 0 {
 		s.sendSysMessage("You must select uncontrolled npcbot")
 		return true
 	}
@@ -287,7 +294,7 @@ func (s *session) handleNpcBotRemoveCommand(ctx context.Context) bool {
 	}
 	entry := uint32((sel >> 24) & 0x00FFFFFF)
 	flagsExtra, ok := s.npcTemplateGate(ctx, entry)
-	if !ok || flagsExtra&npcbotCreatureFlagMask == 0 {
+	if !ok || flagsExtra&creatureFlagExtraNPCBot == 0 {
 		s.sendSysMessage("You must select player or controlled npcbot")
 		return true
 	}
@@ -540,7 +547,7 @@ func (s *session) handleNpcBotDeleteCommand(ctx context.Context) bool {
 	}
 	entry := uint32((s.selection >> 24) & 0x00FFFFFF)
 	flagsExtra, ok := s.npcTemplateGate(ctx, entry)
-	if !ok || flagsExtra&npcbotCreatureFlagMask == 0 {
+	if !ok || flagsExtra&creatureFlagExtraNPCBot == 0 {
 		s.sendSysMessage("No npcbot selected")
 		return true
 	}
@@ -867,7 +874,7 @@ func (s *session) handleNpcBotReviveCommand(ctx context.Context) bool {
 	}
 	entry := uint32((sel >> 24) & 0x00FFFFFF)
 	flagsExtra, ok := s.npcTemplateGate(ctx, entry)
-	if !ok || flagsExtra&npcbotCreatureFlagMask == 0 {
+	if !ok || flagsExtra&creatureFlagExtraNPCBot == 0 {
 		s.sendSysMessage("You must select player or npcbot")
 		return true
 	}
@@ -1354,7 +1361,7 @@ func (s *session) npcbotSelectedOwnedBot(ctx context.Context, mgr *NPCBotManager
 	}
 	entry := uint32((sel >> 24) & 0x00FFFFFF)
 	flagsExtra, ok := s.npcTemplateGate(ctx, entry)
-	if !ok || flagsExtra&npcbotCreatureFlagMask == 0 {
+	if !ok || flagsExtra&creatureFlagExtraNPCBot == 0 {
 		return zero, false
 	}
 	data, ok := mgr.Get(entry)
@@ -1490,7 +1497,7 @@ func (s *session) handleNpcBotSetFactionCommand(ctx context.Context, args []stri
 	switch uint16(sel >> 48) {
 	case 0xF130, 0xF140, 0xF150: // unit/pet/vehicle: the IsAnyTypeCreature set (mail.go:157)
 		entry = uint32((sel >> 24) & 0x00FFFFFF)
-		if flagsExtra, ok := s.npcTemplateGate(ctx, entry); ok && flagsExtra&npcbotCreatureFlagMask != 0 {
+		if flagsExtra, ok := s.npcTemplateGate(ctx, entry); ok && flagsExtra&creatureFlagExtraNPCBot != 0 {
 			if data, ok := mgr.Get(entry); ok && data.Owner == 0 {
 				free = true // == !bot->GetBotAI()->GetBotOwnerGuid()
 			}
@@ -1563,7 +1570,7 @@ func (s *session) handleNpcBotSetOwnerCommand(ctx context.Context, args []string
 	switch uint16(sel >> 48) {
 	case 0xF130, 0xF140, 0xF150: // unit/pet/vehicle: the IsAnyTypeCreature set (mail.go:157)
 		entry = uint32((sel >> 24) & 0x00FFFFFF)
-		if flagsExtra, ok := s.npcTemplateGate(ctx, entry); ok && flagsExtra&npcbotCreatureFlagMask != 0 {
+		if flagsExtra, ok := s.npcTemplateGate(ctx, entry); ok && flagsExtra&creatureFlagExtraNPCBot != 0 {
 			isBot = true
 		}
 	}
@@ -1651,7 +1658,7 @@ func (s *session) handleNpcBotSetSpecCommand(ctx context.Context, args []string)
 	switch uint16(sel >> 48) {
 	case 0xF130, 0xF140, 0xF150: // unit/pet/vehicle: the IsAnyTypeCreature set (mail.go:157)
 		entry = uint32((sel >> 24) & 0x00FFFFFF)
-		if flagsExtra, ok := s.npcTemplateGate(ctx, entry); ok && flagsExtra&npcbotCreatureFlagMask != 0 {
+		if flagsExtra, ok := s.npcTemplateGate(ctx, entry); ok && flagsExtra&creatureFlagExtraNPCBot != 0 {
 			isBot = true
 		}
 	}
