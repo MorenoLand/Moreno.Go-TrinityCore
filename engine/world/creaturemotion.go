@@ -3778,6 +3778,7 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 		// Creature::LoadCreaturesAddon (Creature.cpp:645, UpdateEntry)
 		// runs at spawn: the addon row seeds the live motion below and
 		// the hover Z bump rides the same row (bytes1 arm).
+		s.applyCreatureMovementOverride(ctx, &st, guid)
 		addon := s.loadCreatureAddonRow(ctx, guid, entry)
 		spawnZ := z + s.creatureHoverSpawnOffset(mapID, x, y, z, st.MoveGround, st.MoveFlight, st.HoverHeight, st.FlagsExtra, addon.Bytes1)
 		// Creature::InitEntry (Creature.cpp:542-543): a RANDOM default
@@ -4076,6 +4077,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				st = s.loadCreatureStatsAtLevel(ctx, entry, rolled)
 				levelKnown = true
 			}
+			s.applyCreatureMovementOverride(ctx, &st, guid)
 			health := st.Health
 			if curHealth > 0 {
 				health = uint32(curHealth)
@@ -10668,6 +10670,46 @@ func (s *Server) creatureHoverSpawnOffset(mapID uint32, x, y, z float32, moveGro
 		return 0
 	}
 	return hoverHeight
+}
+
+// applyCreatureMovementOverride folds the creature_movement_override row
+// for one spawn into the template stats: Creature::GetMovementTemplate
+// (Creature.cpp:2819-2825) returns sObjectMgr->GetCreatureMovementOverride
+// (m_spawnId) wholesale when a row exists (ObjectMgr.cpp:1425-1428,
+// LoadCreatureMovementOverrides :1533-1570), keyed by spawn id only, so
+// the override survives UpdateEntry and feeds every movement-template
+// reader (UpdateMovementFlags, CanWalk/CanSwim/CanFly/CanHover,
+// LoadTemplateRoot, the hover spawn bump). Out-of-range enum values
+// clamp per CheckCreatureMovement (ObjectMgr.cpp:1208-1245): Ground to
+// Run, Flight to None, Chase to Run, Random to Walk. A missing row, or a
+// temp summon's zero spawn id, leaves the template movement standing.
+func (s *Server) applyCreatureMovementOverride(ctx context.Context, stats *creatureStats, spawnGUID uint32) {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || stats == nil || spawnGUID == 0 {
+		return
+	}
+	var ground, swim, flight, rooted, chase, random int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT Ground, Swim, Flight, Rooted, Chase, Random FROM creature_movement_override WHERE SpawnId = ?", spawnGUID).Scan(&ground, &swim, &flight, &rooted, &chase, &random); err != nil {
+		return
+	}
+	stats.MoveGround = uint32(ground)
+	if ground < 0 || ground >= 3 {
+		stats.MoveGround = 1
+	}
+	stats.MoveSwim = swim != 0
+	stats.MoveFlight = uint32(flight)
+	if flight < 0 || flight >= 3 {
+		stats.MoveFlight = 0
+	}
+	stats.CanFly = stats.MoveFlight != 0
+	stats.MoveRooted = rooted != 0
+	stats.MoveChase = uint32(chase)
+	if chase < 0 || chase >= 3 {
+		stats.MoveChase = 0
+	}
+	stats.MoveRandom = uint32(random)
+	if random < 0 || random >= 3 {
+		stats.MoveRandom = 0
+	}
 }
 
 func (s *Server) loadCreaturePathID(ctx context.Context, guid, entry uint32) uint32 {

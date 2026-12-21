@@ -10020,6 +10020,10 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// Creature::UpdateEntry sheathes melee when no addon row exists
 	// (Creature.cpp:562-563).
 	lowGUID := uint32(motion.GUID & 0x00FFFFFF)
+	// GetMovementTemplate (Creature.cpp:2819-2825) reads the spawn-id
+	// override live, so a transform re-seats the override movement,
+	// not the new template's.
+	s.applyCreatureMovementOverride(ctx, &stats, lowGUID)
 	// Creature::GetScriptId (Creature.cpp:2872-2879): the spawn row's
 	// ScriptName wins over the template's after UpdateEntry too — the
 	// creatureData scriptId does not change with the entry.

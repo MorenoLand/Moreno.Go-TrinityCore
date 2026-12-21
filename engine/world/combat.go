@@ -5963,6 +5963,7 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 		// at spawn, so this materialization seeds the addon legs and
 		// the hover Z bump like the motionForLocked fresh branch; the
 		// DB-row target.Z above is raw.
+		s.applyCreatureMovementOverride(ctx, &st, lowGUID)
 		addon := s.loadCreatureAddonRow(ctx, lowGUID, uint32(entry))
 		combatZ := target.Z + s.creatureHoverSpawnOffset(target.Map, target.X, target.Y, target.Z, st.MoveGround, st.MoveFlight, st.HoverHeight, st.FlagsExtra, addon.Bytes1)
 		motion := &creatureMotion{
@@ -5994,6 +5995,7 @@ func (s *Server) loadCombatTargetForInstance(ctx context.Context, guid uint64, m
 			MoveFlight:         st.MoveFlight,
 			MoveRooted:         st.MoveRooted,
 			ScriptRooted:       st.MoveRooted, // Creature::LoadTemplateRoot (Creature.cpp:1845-1848): a rooted movement template roots the creature at materialization
+			MoveKnown:          true,
 			CanFly:             st.CanFly,
 			HoverHeight:        st.HoverHeight,
 			MechanicImmuneMask: st.MechanicImmuneMask,

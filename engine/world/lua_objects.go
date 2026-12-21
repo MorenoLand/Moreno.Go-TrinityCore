@@ -4159,8 +4159,12 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return nil, nil
 	}
 	// HasSpell is CreatureMethods::HasSpell (CreatureMethods.h:287-294):
-	// Creature::HasSpell (Creature.cpp:2730-2733) scans m_spells — Go's
-	// motion.Spells slice.
+	// Creature::HasSpell (Creature.cpp:2730-2733) scans the fixed
+	// m_spells[MAX_CREATURE_SPELLS] array — Go's motion.Spells slice
+	// (template spells with no SpellInfo were already zeroed at load,
+	// ObjectMgr.cpp:1159-1164, matching loadCreatureSpells' DBC gate).
+	// The zero padding is part of the array, so HasSpell(0) is true
+	// whenever fewer than 8 slots are filled.
 	methods["HasSpell"] = func(_ context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -4169,6 +4173,9 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		motion := luaTapMotion()
 		if motion == nil {
 			return []any{false}, nil
+		}
+		if spell == 0 {
+			return []any{len(motion.Spells) < 8}, nil
 		}
 		for _, id := range motion.Spells {
 			if id == spell {

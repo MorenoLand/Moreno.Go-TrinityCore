@@ -1661,8 +1661,8 @@ func (s *session) npcInfoFlagLines(mask uint32, table []npcInfoFlagBit) {
 // AI-type line has none either (no C++ AI class model — ScriptName is the Go AI
 // identity); equipment ids have no Go slot and read 0; the movement
 // line is CreatureMovementData::ToString (Creature.cpp:64-82) over the
-// template movement fields (creature_movement_override has no Go load,
-// so override creatures print template values); compatibility mode
+// template movement fields (the motion snapshot already carries the
+// creature_movement_override fold from materialization); compatibility mode
 // reads the spawn group flag (spawnGroupCompatModeFor); the current
 // respawn delay reads 0, exact for a live selection (C++ clamps a live
 // creature's zero m_respawnTime up to now in both branches, cs_npc.cpp:502);
