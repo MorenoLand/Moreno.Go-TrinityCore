@@ -98,10 +98,15 @@ const lootTypeMilling uint8 = 8
 // (Loot.h:113): "Your target has already had its pockets picked".
 const lootErrorAlreadyPickpocketed uint8 = 15
 
-// pickpocketRefillSeconds mirrors CONFIG_CREATURE_PICKPOCKET_REFILL's default
-// (World.cpp:1229): Creature.PickPocketRefillDelay = 10 * MINUTE. Go reads no
-// world-int config, so the C++ default is the constant.
-const pickpocketRefillSeconds = 600
+// pickpocketRefillSeconds is CONFIG_CREATURE_PICKPOCKET_REFILL
+// (World.cpp:1229, "Creature.PickPocketRefillDelay", default 10 * MINUTE)
+// read through the server config (default set at config load).
+func (s *Server) pickpocketRefillSeconds() int64 {
+	if s == nil {
+		return 600
+	}
+	return int64(s.Config.CreaturePickPocketRefillDelay)
+}
 
 // maxQuestLootItems mirrors MAX_NR_QUEST_ITEMS (Loot.h:57).
 const maxQuestLootItems = 32
@@ -3110,8 +3115,10 @@ func (s *session) openPickpocketLoot(ctx context.Context, targetGUID uint64, ent
 		s.interruptCurrentCast()
 		return s.finishLootOpen(ctx, loot)
 	}
-	// Creature::CanGeneratePickPocketLoot (Creature.cpp:3384).
-	if s.server.pickpocketLootRestore[key] > time.Now().Unix() {
+	// Creature::CanGeneratePickPocketLoot (Creature.cpp:3384). The restore
+	// stamp is keyed under both guid forms like the loot itself, so either
+	// form answers the gate.
+	if s.server.pickpocketLootRestore[key] > time.Now().Unix() || s.server.pickpocketLootRestore[standardKey] > time.Now().Unix() {
 		s.server.lootMu.Unlock()
 		return s.sendLootError(targetGUID, lootErrorAlreadyPickpocketed) == nil
 	}
@@ -3148,7 +3155,9 @@ func (s *session) openPickpocketLoot(ctx context.Context, targetGUID uint64, ent
 	if s.server.pickpocketLootRestore == nil {
 		s.server.pickpocketLootRestore = make(map[lootObjectKey]int64)
 	}
-	s.server.pickpocketLootRestore[key] = time.Now().Unix() + pickpocketRefillSeconds
+	restoreAt := time.Now().Unix() + s.server.pickpocketRefillSeconds()
+	s.server.pickpocketLootRestore[key] = restoreAt
+	s.server.pickpocketLootRestore[standardKey] = restoreAt
 	s.server.lootMu.Unlock()
 	var pickpocketLootID int64
 	_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(pickpocketLootId, 0) FROM creature_template WHERE entry = ? LIMIT 1", entry).Scan(&pickpocketLootID)

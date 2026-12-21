@@ -2970,7 +2970,14 @@ func (s *Server) resetCreaturePickpocketRestore(mapID, instanceID uint32, guid u
 		return
 	}
 	s.lootMu.Lock()
-	delete(s.pickpocketLootRestore, lootObjectKey{MapID: mapID, InstanceID: instanceID, GUID: guid})
+	// The stamp lives under both guid forms (cast target and standard);
+	// callers pass either, so delete by spawn counter (low 24 bits) on
+	// this map/instance.
+	for key := range s.pickpocketLootRestore {
+		if key.MapID == mapID && key.InstanceID == instanceID && uint32(key.GUID&0x00FFFFFF) == uint32(guid&0x00FFFFFF) {
+			delete(s.pickpocketLootRestore, key)
+		}
+	}
 	s.lootMu.Unlock()
 }
 

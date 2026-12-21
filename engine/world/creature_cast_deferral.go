@@ -99,6 +99,38 @@ func (s *Server) scheduleDeferredTwinCast(m *creatureMotion, spellID uint32, tar
 	})
 }
 
+// creatureSetTargetLocked is Creature::SetTarget (Creature.cpp:3221-3226):
+// while a spell focus (or its re-acquire delay tail) is live the write
+// diverts to the saved focus target and the visual UNIT_FIELD_TARGET is
+// untouched — the re-acquire restores the diverted value; otherwise the
+// visual field takes the guid. The caller holds motionMu and broadcasts
+// unitFieldTarget only when this returns true (the visual write ran).
+func creatureSetTargetLocked(m *creatureMotion, guid uint64) bool {
+	if creatureMotionHasSpellFocus(m) {
+		m.SpellFocusTargetGUID = guid
+		return false
+	}
+	m.ScriptTargetGUID = guid
+	m.ScriptTargetKnown = true
+	return true
+}
+
+// creatureFocusTargetPos resolves a spell-focus facing target: C++ holds
+// a WorldObject (SetSpellFocus target, ReacquireSpellFocusTarget's
+// ObjectAccessor::GetWorldObject, Creature.cpp:3344), so a gameobject
+// target faces too — creatureUnitTargetPos alone rejects GO guids.
+func (s *Server) creatureFocusTargetPos(m *creatureMotion, targetGUID uint64) (float32, float32, bool) {
+	if tx, ty, ok := s.creatureUnitTargetPos(m, targetGUID); ok {
+		return tx, ty, true
+	}
+	if uint16(targetGUID>>48) == 0xF110 {
+		if x, y, _, _, ok := s.gameObjectPositionInInstance(m.Map, m.InstanceID, targetGUID); ok {
+			return x, y, true
+		}
+	}
+	return 0, 0, false
+}
+
 // creatureSetSpellFocus is Creature::SetSpellFocus (Creature.cpp:3229-3280):
 // a cast-time creature cast focuses its target — the pre-cast visual target
 // and orientation are saved, the visual target is set to the cast target
@@ -127,8 +159,13 @@ func (s *Server) creatureSetSpellFocus(m *creatureMotion, spellID uint32, spellI
 	if isChanneledSpell(spellInfo) && spellInfo.AttributesEx&spellAttr1ChannelTrackTarget == 0 {
 		return
 	}
-	if s.creatureHasAuraType(creatureAuraKeyForMotion(m), spellAuraControlVehicle) {
-		return
+	// spellInfo->HasAura(SPELL_AURA_CONTROL_VEHICLE) (Creature.cpp:3250):
+	// the spell's own aura effect (SpellInfo.cpp:890-896), not an aura
+	// the caster currently carries.
+	for _, eff := range spellInfo.Effects {
+		if spellEffectIsAuraEffect(eff) && eff.Aura == spellAuraControlVehicle {
+			return
+		}
 	}
 	if targetGUID == 0 && castMs == 0 && !isChanneledSpell(spellInfo) {
 		return
@@ -155,7 +192,7 @@ func (s *Server) creatureSetSpellFocus(m *creatureMotion, spellID uint32, spellI
 		// SetFacingToObject(target, false) (Creature.cpp:3278): the
 		// gated in-place spline + packet, not SetInFront's raw slot
 		// write.
-		if tx, ty, ok := s.creatureUnitTargetPos(m, targetGUID); ok {
+		if tx, ty, ok := s.creatureFocusTargetPos(m, targetGUID); ok {
 			s.creatureSetFacingToObject(m, tx, ty, false)
 		}
 	}
@@ -189,7 +226,8 @@ func creatureMotionHasSpellFocus(m *creatureMotion) bool {
 
 // creatureReleaseSpellFocus is Creature::ReleaseSpellFocus (Creature.cpp:3301-3329):
 // clears UNIT_STATE_FOCUSING for DONT_TURN_DURING_CAST spells; player pets
-// re-acquire immediately, others arm the 1s (withDelay) or 1ms delay tail.
+// and npcbots re-acquire immediately, others arm the 1s (withDelay) or 1ms
+// delay tail.
 // A non-matching spell id releases nothing.
 func (s *Server) creatureReleaseSpellFocus(m *creatureMotion, spellID uint32, withDelay bool, now time.Time) {
 	if s == nil || m == nil || m.SpellFocusSpellID == 0 {
@@ -203,7 +241,10 @@ func (s *Server) creatureReleaseSpellFocus(m *creatureMotion, spellID uint32, wi
 			s.creatureUnitStateClear(m, unitStateFocusing)
 		}
 	}
-	if m.PetID != 0 {
+	// IsPet, and the npcbot arm (IsNPCBot/IsNPCBotPet, Creature.cpp:3315-3322):
+	// neither uses the delay system. npcbotCreatureFlagMask is the
+	// flags_extra NPCBOT|NPCBOT_PET mask (Creature.cpp:3545-3558).
+	if m.PetID != 0 || m.FlagsExtra&npcbotCreatureFlagMask != 0 {
 		if m.UnitFlags2&unitFlag2DisableTurn == 0 {
 			s.creatureReacquireSpellFocusTarget(m)
 		}
@@ -233,7 +274,7 @@ func (s *Server) creatureReacquireSpellFocusTarget(m *creatureMotion) {
 			// ReacquireSpellFocusTarget faces through
 			// SetFacingToObject(objTarget, false)
 			// (Creature.cpp:3346), like SetSpellFocus.
-			if tx, ty, ok := s.creatureUnitTargetPos(m, target); ok {
+			if tx, ty, ok := s.creatureFocusTargetPos(m, target); ok {
 				s.creatureSetFacingToObject(m, tx, ty, false)
 			}
 		} else {

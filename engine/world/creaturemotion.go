@@ -8129,12 +8129,15 @@ func (s *Server) setCreatureFearedMode(motion *creatureMotion, apply, force bool
 		return
 	}
 	if victim != 0 {
+		// SetTarget(GetCurrentVictim) is the virtual Creature::SetTarget:
+		// a live spell focus diverts it (Creature.cpp:3223-3224).
 		s.motionMu.Lock()
-		motion.ScriptTargetGUID = victim
-		motion.ScriptTargetKnown = true
+		visual := creatureSetTargetLocked(motion, victim)
 		s.motionMu.Unlock()
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
-			map[int]uint32{unitFieldTarget: uint32(victim), unitFieldTarget + 1: uint32(victim >> 32)})
+		if visual {
+			s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
+				map[int]uint32{unitFieldTarget: uint32(victim), unitFieldTarget + 1: uint32(victim >> 32)})
+		}
 	}
 	if !inCombat && !timedRunning {
 		s.launchCreatureTargetedHome(motion, now)
@@ -9051,12 +9054,15 @@ func (s *Server) setCreatureConfusedMode(motion *creatureMotion, apply, force bo
 	s.motionMu.Unlock()
 	s.updateCreatureUnitFlag(motion, unitFlagConfused, false)
 	if victim != 0 {
+		// SetTarget(GetCurrentVictim) is the virtual Creature::SetTarget:
+		// a live spell focus diverts it (Creature.cpp:3223-3224).
 		s.motionMu.Lock()
-		motion.ScriptTargetGUID = victim
-		motion.ScriptTargetKnown = true
+		visual := creatureSetTargetLocked(motion, victim)
 		s.motionMu.Unlock()
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
-			map[int]uint32{unitFieldTarget: uint32(victim), unitFieldTarget + 1: uint32(victim >> 32)})
+		if visual {
+			s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
+				map[int]uint32{unitFieldTarget: uint32(victim), unitFieldTarget + 1: uint32(victim >> 32)})
+		}
 	}
 }
 
@@ -9979,7 +9985,14 @@ func (s *Server) finishCreatureSeekAssistance(ctx context.Context, motion *creat
 func (s *Server) clearCreatureVisualTarget(motion *creatureMotion) {
 	s.motionMu.Lock()
 	known := motion.ScriptTargetKnown
-	motion.ScriptTargetGUID = 0
+	// SetTarget(Empty) under a live spell focus only clears the saved
+	// focus target; the visual field keeps the focus target until the
+	// re-acquire restores the empty value (Creature.cpp:3223-3224). A
+	// dead creature never focuses, so the death clear always writes.
+	if !creatureSetTargetLocked(motion, 0) {
+		s.motionMu.Unlock()
+		return
+	}
 	motion.ScriptTargetKnown = false
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	s.motionMu.Unlock()

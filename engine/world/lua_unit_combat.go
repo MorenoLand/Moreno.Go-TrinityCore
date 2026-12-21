@@ -320,16 +320,21 @@ func luaUnitAttack(ctx context.Context, attacker luaUnitRef, victimGUID uint64, 
 	}
 	motion.TargetGUID = victimGUID
 	motion.MeleeAttackSuppressed = !meleeAttack
-	motion.ScriptTargetGUID = victimGUID
-	motion.ScriptTargetKnown = true
+	// Unit::Attack's SetTarget (Unit.cpp:5720) is the virtual
+	// Creature::SetTarget: a live spell focus diverts it to the saved
+	// focus target (Creature.cpp:3223-3224).
+	visualTarget := creatureSetTargetLocked(motion, victimGUID)
 	motion.InCombat = true
 	mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
 	srv.motionMu.Unlock()
 	// Unit::Attack (Unit.cpp:5720) SetTarget writes the visible target
 	// field — a bare ScriptTargetGUID write does not propagate (the
-	// SetTarget bridge broadcasts unitFieldTarget the same way).
-	srv.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, attacker.guid,
-		map[int]uint32{unitFieldTarget: uint32(victimGUID), unitFieldTarget + 1: uint32(victimGUID >> 32)})
+	// SetTarget bridge broadcasts unitFieldTarget the same way). A
+	// focus-diverted write leaves the field (and the wire) untouched.
+	if visualTarget {
+		srv.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, attacker.guid,
+			map[int]uint32{unitFieldTarget: uint32(victimGUID), unitFieldTarget + 1: uint32(victimGUID >> 32)})
+	}
 	if emoteCleared {
 		srv.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, attacker.guid,
 			map[int]uint32{unitNPCEmoteState: 0})

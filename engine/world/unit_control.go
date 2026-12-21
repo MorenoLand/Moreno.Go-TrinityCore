@@ -278,12 +278,15 @@ func (s *Server) setStunnedCreature(m *creatureMotion, apply bool) {
 	x, y, z, phase := m.X, m.Y, m.Z, m.PhaseMask
 	s.motionMu.Unlock()
 	if victim != 0 {
+		// SetTarget(GetCurrentVictim) is the virtual Creature::SetTarget:
+		// a live spell focus diverts it (Creature.cpp:3223-3224).
 		s.motionMu.Lock()
-		m.ScriptTargetGUID = victim
-		m.ScriptTargetKnown = true
+		visual := creatureSetTargetLocked(m, victim)
 		s.motionMu.Unlock()
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
-			map[int]uint32{unitFieldTarget: uint32(victim), unitFieldTarget + 1: uint32(victim >> 32)})
+		if visual {
+			s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
+				map[int]uint32{unitFieldTarget: uint32(victim), unitFieldTarget + 1: uint32(victim >> 32)})
+		}
 	}
 	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
 		map[int]uint32{unitFieldFlags: flags})

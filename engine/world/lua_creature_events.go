@@ -8592,12 +8592,16 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			guid = luaObjectGUID(args[0])
 		}
 		s.motionMu.Lock()
-		motion.ScriptTargetGUID = guid
-		motion.ScriptTargetKnown = true
+		// Creature::SetTarget diverts to the saved focus target while a
+		// spell focus is live (Creature.cpp:3223-3224); only the visual
+		// write broadcasts.
+		visual := creatureSetTargetLocked(motion, guid)
 		mapID, instanceID, motionGUID := motion.Map, motion.InstanceID, motion.GUID
 		s.motionMu.Unlock()
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, motionGUID,
-			map[int]uint32{unitFieldTarget: uint32(guid), unitFieldTarget + 1: uint32(guid >> 32)})
+		if visual {
+			s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, motionGUID,
+				map[int]uint32{unitFieldTarget: uint32(guid), unitFieldTarget + 1: uint32(guid >> 32)})
+		}
 		return nil, nil
 	}
 	// GetTarget is Unit::GetTarget: the live visual target GUID — the script
