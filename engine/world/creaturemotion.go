@@ -11461,10 +11461,10 @@ func (s *Server) waypointNodeArrival(ctx context.Context, motion *creatureMotion
 // pets (Pet.cpp:1868, covered by advancePetRuntime) and players, but
 // UpdateEntry also seats it from template unit_flags2 (Creature.cpp:581)
 // and scripts can set it, so a flagged non-pet regens here. The power
-// call sits outside the evade gate in C++ — only health is evade-gated. The CanNotReachTarget leg has no Go twin (the flag can never be set,
-// see the no-path evade note in the combat tick below), so engaged creatures
-// never regen here. Placed after the AI-update hook, mirroring C++ where the
-// regen block follows UpdateAI; tickDiff is the sweep's fixed 100ms cadence.
+// call sits outside the evade gate in C++ — only health is evade-gated. The
+// CanNotReachTarget leg below is the engaged-creature regen arm. Placed
+// after the AI-update hook, mirroring C++ where the regen block follows
+// UpdateAI; tickDiff is the sweep's fixed 100ms cadence.
 func (s *Server) stepCreatureRegen(motion *creatureMotion) {
 	const creatureRegenInterval = 2 * time.Second
 	const tickDiff = 100 * time.Millisecond
