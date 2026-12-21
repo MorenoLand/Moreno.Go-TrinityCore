@@ -6839,6 +6839,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldDynamicFlags: dynFlags})
 		return nil, nil
 	}
+	// SaveToDB is CreatureMethods::SaveToDB (CreatureMethods.h:1255):
+	// Creature::SaveToDB() (Creature.cpp:1374) via saveCreatureToDB.
+	methods["SaveToDB"] = func(ctx context.Context, _ []any) ([]any, error) {
+		s.saveCreatureToDB(ctx, motion)
+		return nil, nil
+	}
 	// EmoteState is Creature::SetUInt32Value(UNIT_NPC_EMOTESTATE, state):
 	// the persistent emote-state update field the client renders
 	// (SharedDefines.h: EMOTE_STATE_SUBMERGED=373, EMOTE_STATE_STUN=64,

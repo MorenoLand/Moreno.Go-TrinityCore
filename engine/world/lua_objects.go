@@ -3947,6 +3947,75 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		motion := luaTapMotion()
 		return motion != nil && (motion.TapPlayerGUID != 0 || motion.TapGroupID != 0)
 	})
+	// SetLootRecipient is Creature::SetLootRecipient (Creature.cpp:1328-1355,
+	// withGroup defaults true), the session-creature twin of the handler
+	// binding (lua_creature_events.go): nil clears the recipient and sheds
+	// LOOTABLE|TAPPED; a player sets TapPlayerGUID plus the player's group
+	// when withGroup holds and the player has one (a groupless player
+	// leaves the previous group untouched, Creature.cpp:1350-1352), else
+	// clears the group; TAPPED is set with a broadcast. A pet/charmed
+	// arg resolves through its charmer/owner player; a wild creature or
+	// vehicle arg resolves to nil and stays a no-op.
+	methods["SetLootRecipient"] = func(_ context.Context, args []any) ([]any, error) {
+		motion := luaTapMotion()
+		if motion == nil {
+			return nil, nil
+		}
+		withGroup := true
+		if len(args) > 1 {
+			if b, ok := args[1].(bool); ok {
+				withGroup = b
+			}
+		}
+		if len(args) == 0 || args[0] == nil {
+			s.server.motionMu.Lock()
+			motion.TapPlayerGUID, motion.TapGroupID = 0, 0
+			motion.DynamicFlags &^= unitDynFlagTapped | unitDynFlagLootable
+			dynFlags := motion.DynamicFlags
+			mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+			s.server.motionMu.Unlock()
+			s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldDynamicFlags: dynFlags})
+			return nil, nil
+		}
+		playerGUID := luaObjectGUID(args[0])
+		if playerGUID == 0 {
+			return nil, nil
+		}
+		sess := s.server.findSessionByGUID(playerGUID)
+		if sess == nil {
+			if argMotion := s.server.findCreatureMotion(motion.Map, motion.InstanceID, playerGUID); argMotion != nil {
+				sess = s.server.ownerPlayerSessionOfMotion(argMotion)
+			}
+			if sess == nil {
+				return nil, nil
+			}
+			playerGUID = sess.playerGUID
+		}
+		s.server.motionMu.Lock()
+		motion.TapPlayerGUID = playerGUID
+		if withGroup {
+			if sess.groupID != 0 {
+				motion.TapGroupID = sess.groupID
+			}
+		} else {
+			motion.TapGroupID = 0
+		}
+		motion.DynamicFlags |= unitDynFlagTapped
+		dynFlags := motion.DynamicFlags
+		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+		s.server.motionMu.Unlock()
+		s.server.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldDynamicFlags: dynFlags})
+		return nil, nil
+	}
+	// SaveToDB is CreatureMethods::SaveToDB (CreatureMethods.h:1255):
+	// Creature::SaveToDB() (Creature.cpp:1374) via saveCreatureToDB, the
+	// session-creature twin of the handler binding.
+	methods["SaveToDB"] = func(ctx context.Context, _ []any) ([]any, error) {
+		if motion := luaTapMotion(); motion != nil {
+			s.server.saveCreatureToDB(ctx, motion)
+		}
+		return nil, nil
+	}
 	// GetLootRecipient is CreatureMethods::GetLootRecipient: the tapping
 	// player object, nil when untapped (Eluna::Push((Player*)nullptr)).
 	methods["GetLootRecipient"] = func(_ context.Context, _ []any) ([]any, error) {

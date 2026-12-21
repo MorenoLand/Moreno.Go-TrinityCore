@@ -712,6 +712,73 @@ func npcStoredModelID(display, m1, m2, m3, m4 uint32) uint32 {
 	return display
 }
 
+// saveCreatureToDB is the Creature::SaveToDB() no-arg twin
+// (Creature.cpp:1374-1387 + the :1389 overload's row write): the spawn
+// row must already exist (GetCreatureData(m_spawnId) null logs and
+// returns — a temp summon/pet with no row saves nothing), then the row
+// is replaced (DELETE + INSERT, WORLD_DEL_CREATURE/WORLD_INS_CREATURE)
+// with the live entry, map, phase, position, curhealth and curmana;
+// modelid/npcflag/unit_flags/dynamicflags store 0 when they equal the
+// template values (Creature.cpp:1408-1425) and currentwaypoint resets
+// to 0. Columns Go has no live model for (spawnMask, equipment_id,
+// wander_distance, MovementType, and spawntimesecs unless a script set
+// RespawnDelay) carry over from the existing row instead of the C++
+// live reads. The transport map-id leg (Creature.cpp:1385) has no Go
+// twin: a transport passenger saves its motion map.
+func (s *Server) saveCreatureToDB(ctx context.Context, motion *creatureMotion) {
+	if s == nil || motion == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return
+	}
+	db := s.WorldStore.DB
+	spawnID := uint32(motion.GUID & 0x00FFFFFF)
+	var spawnMask, equipmentID, movementType, spawnSecs int64
+	var wander float64
+	if err := db.QueryRowContext(ctx,
+		"SELECT COALESCE(spawnMask, 1), COALESCE(equipment_id, 0), COALESCE(wander_distance, 0), COALESCE(MovementType, 0), COALESCE(spawntimesecs, 0) FROM creature WHERE guid = ?",
+		spawnID).Scan(&spawnMask, &equipmentID, &wander, &movementType, &spawnSecs); err != nil {
+		return
+	}
+	s.motionMu.Lock()
+	entry, mapID, phase := motion.Entry, motion.Map, motion.PhaseMask
+	x, y, z, o := motion.X, motion.Y, motion.Z, motion.Orientation
+	health, mana := motion.Health, motion.Mana
+	displayID, npcFlags := motion.NativeDisplayID, motion.NPCFlags
+	unitFlags, dynFlags := motion.UnitFlags, motion.DynamicFlags
+	if motion.RespawnDelayKnown {
+		spawnSecs = int64(motion.RespawnDelaySec)
+	}
+	s.motionMu.Unlock()
+	var m1, m2, m3, m4, tmplNPC, tmplUnit, tmplDyn int64
+	if err := db.QueryRowContext(ctx,
+		"SELECT COALESCE(modelid1, 0), COALESCE(modelid2, 0), COALESCE(modelid3, 0), COALESCE(modelid4, 0), COALESCE(npcflag, 0), COALESCE(unit_flags, 0), COALESCE(dynamicflags, 0) FROM creature_template WHERE entry = ?",
+		entry).Scan(&m1, &m2, &m3, &m4, &tmplNPC, &tmplUnit, &tmplDyn); err == nil {
+		displayID = npcStoredModelID(displayID, uint32(m1), uint32(m2), uint32(m3), uint32(m4))
+		if int64(npcFlags) == tmplNPC {
+			npcFlags = 0
+		}
+		if int64(unitFlags) == tmplUnit {
+			unitFlags = 0
+		}
+		if int64(dynFlags) == tmplDyn {
+			dynFlags = 0
+		}
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "DELETE FROM creature WHERE guid = ?", spawnID); err != nil {
+		return
+	}
+	if _, err := tx.ExecContext(ctx,
+		"INSERT INTO creature (guid, id, map, spawnMask, phaseMask, modelid, equipment_id, position_x, position_y, position_z, orientation, spawntimesecs, wander_distance, currentwaypoint, curhealth, curmana, MovementType, npcflag, unit_flags, dynamicflags) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)",
+		spawnID, entry, mapID, spawnMask, phase, displayID, equipmentID, x, y, z, o, spawnSecs, wander, health, mana, movementType, npcFlags, unitFlags, dynFlags); err != nil {
+		return
+	}
+	_ = tx.Commit()
+}
+
 // handleNPCSetModel mirrors HandleNpcSetModelCommand (cs_npc.cpp:678):
 // ".npc set model <displayId>". C++ requires a selected non-pet
 // creature (LANG_SELECT_CREATURE), then gates the id on the

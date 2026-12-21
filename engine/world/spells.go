@@ -54677,9 +54677,10 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 }
 
 // clearCreatureFeignDeath mirrors the AuraEffect::HandleFeignDeath remove
-// leg for creature targets (SpellAuraEffects.cpp:66): the feign-death flags
-// clear and the react state restores via InitializeReactState — the
-// creatureReactState recompute (npcFlags has no motion model, 0 rides).
+// leg for creature targets (SpellAuraEffects.cpp:2252): the feign-death
+// flags clear and the react state restores via InitializeReactState — the
+// creatureReactState recompute over the motion's live NPCFlags, so a
+// spirit healer/guide (IsSpiritService) restores REACT_PASSIVE.
 func (s *Server) clearCreatureFeignDeath(key creatureAuraKey) {
 	if s == nil || key.GUID == 0 {
 		return
@@ -54688,7 +54689,7 @@ func (s *Server) clearCreatureFeignDeath(key creatureAuraKey) {
 		m.UnitFlags &^= unitFlagUnk29
 		m.UnitFlags2 &^= unitFlag2FeignDeath
 		m.DynamicFlags &^= unitDynFlagDead
-		m.ReactState = creatureReactState(m.CreatureType, 0, m.FlagsExtra, m.AIName)
+		m.ReactState = creatureReactState(m.CreatureType, m.NPCFlags, m.FlagsExtra, m.AIName)
 		m.ReactStateKnown = true
 		s.broadcastCreatureValuesUpdateInInstance(key.Map, key.InstanceID, key.GUID, map[int]uint32{unitFieldFlags: m.UnitFlags, unitFieldFlags2: m.UnitFlags2, unitFieldDynamicFlags: m.DynamicFlags})
 	}

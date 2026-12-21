@@ -2263,7 +2263,20 @@ func consumeKillCommandStack(motion *creatureMotion) {
 // Go tracks no separate owner-victim, a creature the owner is fighting
 // carries the owner as its target/threat victim in this model.
 func (s *Server) petSelectNextTarget(motion *creatureMotion, ownerGUID uint64) uint64 {
-	if s == nil || motion == nil || motion.PetReact == PetReactPassive {
+	// The passive gate is HasReactState(REACT_PASSIVE) (PetAI.cpp:324,
+	// Creature.cpp:1200): C++ has one react field, Go splits it — a real
+	// pet or charmed creature reads the bar state (PetReact), anything
+	// else (guardian summon, totem, critter) reads ReactState. PetReact
+	// is never stamped on summons, so gating on it alone read every
+	// guardian as passive and killed the SelectVictim helper leg.
+	if s == nil || motion == nil {
+		return 0
+	}
+	if motion.PetID != 0 || motion.Charmed {
+		if motion.PetReact == PetReactPassive {
+			return 0
+		}
+	} else if isCreaturePassive(motion) {
 		return 0
 	}
 	var petAttackers, ownerAttackers []uint64

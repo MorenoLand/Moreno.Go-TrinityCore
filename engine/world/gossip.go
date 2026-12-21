@@ -1320,9 +1320,15 @@ func (s *session) loadCreatureGossipOptions(ctx context.Context, menuID, npcFlag
 			continue
 		}
 		if optionType == 12 { // GOSSIP_OPTION_BATTLEFIELD
-			// Creature::isCanInteractWithBattleMaster (Creature.cpp:1271): the
-			// entry must map to a battleground template and the player must
-			// pass the level gate.
+			// Creature::isCanInteractWithBattleMaster (Creature.cpp:1271-1278,
+			// msg=false): IsBattleMaster (UNIT_NPC_FLAG_BATTLEMASTER on the
+			// creature, Unit.h:1012) first, then the entry's battleground
+			// template and the player's level gate. The OptionNpcFlag gate
+			// above is the option row's flag, not the creature's battlemaster
+			// bit, so it cannot stand in for IsBattleMaster.
+			if npcFlags&unitNPCFlagBattlemaster == 0 {
+				continue
+			}
 			if bgTypeID := s.battlemasterBGType(ctx, creatureEntry); bgTypeID == battlegroundTypeNone || !s.bgAccessByLevel(ctx, bgTypeID) {
 				continue
 			}
