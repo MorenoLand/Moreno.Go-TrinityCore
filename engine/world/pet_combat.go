@@ -3224,7 +3224,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	} else if !isTargetPlayer {
 		hitBonusBP += s.creatureAuraTypeSum(creatureAuraKey{Map: motion.Map, InstanceID: motion.InstanceID, GUID: targetGUID}, spellAuraModAttackerMeleeHitChance) * 100
 	}
-	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, true, isTargetPlayer, isPetVictim, false, false, victimSitting, motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0, canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, attackerExpertiseBP, victimDodgeBP, s.creatureDodgeReductionBP(petKey)+s.creatureEnemyDodgeBP(petKey), attackerExpertiseBP, victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
+	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, true, isTargetPlayer, isPetVictim, false, false, victimSitting, motion.canDualWield(), canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, attackerExpertiseBP, victimDodgeBP, s.creatureDodgeReductionBP(petKey)+s.creatureEnemyDodgeBP(petKey), attackerExpertiseBP, victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
 	if isTargetPlayer && targetSess != nil {
 		// Unit::CalculateMeleeDamage (Unit.cpp:1209-1223): the physical
 		// immune check runs on any victim ahead of the outcome roll.
@@ -3448,7 +3448,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 						// base timer's (haveOffhandWeapon() && offtime <
 						// basetime); otherwise only the base timer is cut.
 						offRem := time.Duration(-1)
-						if vm.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 && !vm.LastOffhandAttack.IsZero() {
+						if vm.canDualWield() && !vm.LastOffhandAttack.IsZero() {
 							if offElapsed := now.Sub(vm.LastOffhandAttack); offElapsed < cOffSwing {
 								offRem = cOffSwing - offElapsed
 							}

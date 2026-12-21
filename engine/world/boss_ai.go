@@ -608,13 +608,15 @@ func creatureStartCastFlags(spell wotlk.Spell, schoolMask, mechanicMask uint32) 
 // the three equipment slots from the creature_equip_template row for this
 // creature's equipment_id — the creature + creature_equip_template JOIN,
 // the same resolution buildCreatureUpdate uses — falling back to the
-// entry's default row (equipment_id from creature_template, else ID 1)
-// for temp summons and pets with no creature row (C++ InitEntry
-// LoadEquipment, Creature.cpp:494-496). The result is cached on the
-// motion; scripted SetEquipmentSlots writes win over the DB row once
-// stored. A creature with no equipment row caches zeros. An
+// entry's default row (ID 1, the LoadEquipment() default argument,
+// Creature.h:83) for temp summons and pets with no creature row (C++
+// InitEntry LoadEquipment, Creature.cpp:516). The result is cached on
+// the motion; scripted SetEquipmentSlots writes win over the DB row
+// once stored. A creature with no equipment row caches zeros. An
 // equipment_id of 0 clears the slots (LoadEquipment(0),
-// Creature.cpp:1798-1807) — the JOIN only fires for nonzero ids.
+// Creature.cpp:1798-1807) — the JOIN only fires for nonzero ids — and
+// equipment_id -1 picks a random row (GetEquipmentInfo,
+// ObjectMgr.cpp:1439-1445), cached here so the choice is stable.
 func (s *Server) creatureVirtualItems(ctx context.Context, m *creatureMotion) [3]uint32 {
 	if m == nil {
 		return [3]uint32{}
@@ -625,14 +627,20 @@ func (s *Server) creatureVirtualItems(ctx context.Context, m *creatureMotion) [3
 	var items [3]uint32
 	if s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 		dbGUID := uint32(m.GUID & 0x00FFFFFF)
-		var i1, i2, i3 int64
-		err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(eq.ItemID1, 0), COALESCE(eq.ItemID2, 0), COALESCE(eq.ItemID3, 0) FROM creature c LEFT JOIN creature_equip_template eq ON eq.CreatureID = c.id AND c.equipment_id != 0 AND eq.ID = c.equipment_id WHERE c.guid = ?`, dbGUID).Scan(&i1, &i2, &i3)
+		var equipmentID, i1, i2, i3 int64
+		err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(c.equipment_id, 0), COALESCE(eq.ItemID1, 0), COALESCE(eq.ItemID2, 0), COALESCE(eq.ItemID3, 0) FROM creature c LEFT JOIN creature_equip_template eq ON eq.CreatureID = c.id AND c.equipment_id > 0 AND eq.ID = c.equipment_id WHERE c.guid = ?`, dbGUID).Scan(&equipmentID, &i1, &i2, &i3)
 		if err != nil {
 			var e1, e2, e3 sql.NullInt64
-			_ = s.WorldStore.DB.QueryRowContext(ctx, `SELECT ItemID1, ItemID2, ItemID3 FROM creature_equip_template WHERE CreatureID = ? AND ID = COALESCE((SELECT NULLIF(equipment_id, 0) FROM creature_template WHERE entry = ?), 1)`, m.Entry, m.Entry).Scan(&e1, &e2, &e3)
+			_ = s.WorldStore.DB.QueryRowContext(ctx, `SELECT ItemID1, ItemID2, ItemID3 FROM creature_equip_template WHERE CreatureID = ? AND ID = 1`, m.Entry).Scan(&e1, &e2, &e3)
 			i1, i2, i3 = e1.Int64, e2.Int64, e3.Int64
+			items = [3]uint32{uint32(i1), uint32(i2), uint32(i3)}
+		} else if equipmentID == -1 {
+			if random, ok := s.smartEquipmentInfo(ctx, m.Entry, -1); ok {
+				items = random
+			}
+		} else {
+			items = [3]uint32{uint32(i1), uint32(i2), uint32(i3)}
 		}
-		items = [3]uint32{uint32(i1), uint32(i2), uint32(i3)}
 	}
 	m.VirtualItems = items
 	m.VirtualItemsKnown = true

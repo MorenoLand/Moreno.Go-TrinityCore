@@ -131,6 +131,8 @@ type creatureMotion struct {
 	DynamicFlags          uint32
 	DynamicFlagsKnown     bool // set by the SetFlag/RemoveFlag(79) bridges and the indexed SetUInt32Value(79) twin; gates the sweep re-affirm so scripted UNIT_DYNAMIC_FLAGS survive until respawn (FactionKnown precedent)
 	FlagsExtra            uint32
+	DualWieldOverride     bool // Creature::SetCanDualWield live slot (Creature.cpp:1785-1789, Unit::m_canDualWield); valid only while DualWieldOverrideSet — unset reads the template flags_extra USE_OFFHAND_ATTACK bit InitEntry/UpdateEntry seat it from (Creature.cpp:539/585)
+	DualWieldOverrideSet  bool
 	ControlledByPlayer    bool   // Unit::m_ControlledByPlayer (Unit.h:1168/1716) WITHOUT the UNIT_FLAG_PLAYER_CONTROLLED flag: TempSummon::InitStats (TemporarySummon.cpp:190-198) sets it for a trigger (flags_extra 0x80) temp summon with a first template spell (m_spells[0]) summoned by a player; charm (Unit.cpp:6219-6224) and SetMinion (Unit.cpp:6056-6057) set the flag alongside it, so they need no separate bit. Read only by the crush gate (RollMeleeOutcomeAgainst, Unit.cpp:2312)
 	TypeFlags             uint32 // creature_template.type_flags (CreatureData.h:180); the BOSS_MOB bit (0x4, SharedDefines.h:2731) feeds Creature::isWorldBoss (Creature.cpp:2353) gates
 	Rank                  uint32 // creature_template.rank (SharedDefines.h CreatureEliteType: 0 NORMAL, 4 RARE); feeds Creature::isElite (Creature.cpp:2344-2350), banked at spawn via loadCreatureStats
@@ -5794,7 +5796,7 @@ func (s *Server) resetCreatureAttackTimersOnSpellFinish(m *creatureMotion, spell
 		return
 	}
 	m.LastAttack = now
-	if m.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 {
+	if m.canDualWield() {
 		m.LastOffhandAttack = now
 	}
 }
@@ -12027,7 +12029,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	} else if !isPlayerVictim {
 		hitBonusBP += s.creatureAuraTypeSum(creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}, spellAuraModAttackerMeleeHitChance) * 100
 	}
-	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, false, isPlayerVictim, false, motion.FlagsExtra&0x00000020 != 0, motion.UnitFlags&unitFlagPlayerControlled == 0 && !motion.ControlledByPlayer, victimSitting, motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0, canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, s.creatureExpertiseReductionBP(attackerKey), victimDodgeBP, s.creatureDodgeReductionBP(attackerKey)+s.creatureEnemyDodgeBP(attackerKey), s.creatureExpertiseReductionBP(attackerKey), victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
+	outcome, hitInfo, targetState := rollMeleeOutcome(uint8(motion.Level), targetLevel, false, isPlayerVictim, false, motion.FlagsExtra&0x00000020 != 0, motion.UnitFlags&unitFlagPlayerControlled == 0 && !motion.ControlledByPlayer, victimSitting, motion.canDualWield(), canBlock, canParry, canDodge, critReductionBP, hitBonusBP, 0, s.creatureExpertiseReductionBP(attackerKey), victimDodgeBP, s.creatureDodgeReductionBP(attackerKey)+s.creatureEnemyDodgeBP(attackerKey), s.creatureExpertiseReductionBP(attackerKey), victimParryBonusBP, victimBlockBonusBP, victimParryBP, victimBlockBP, victimDodgeBonusBP, victimFlatCritTakenBP, victimSpellWeaponCritBP, attackerCritAdjustBP, victimDefenseSkill, victimMissFromDefenseBP)
 	if isPlayerVictim && target.Sess != nil {
 		if target.Sess.isImmuneToDamage(swingSchool) {
 			outcome = protocol.MeleeHitImmune
@@ -12184,7 +12186,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 						// base timer's (haveOffhandWeapon() && offtime <
 						// basetime); otherwise only the base timer is cut.
 						offRem := time.Duration(-1)
-						if vm.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 && !vm.LastOffhandAttack.IsZero() {
+						if vm.canDualWield() && !vm.LastOffhandAttack.IsZero() {
 							if offElapsed := now.Sub(vm.LastOffhandAttack); offElapsed < cOffSwing {
 								offRem = cOffSwing - offElapsed
 							}
@@ -12881,7 +12883,7 @@ func (s *Server) stepPossessedCreatureMelee(ctx context.Context, motion *creatur
 	if motion.LastAttack.IsZero() || now.Sub(motion.LastAttack) >= attackTime {
 		s.executeCreatureMeleeSwing(ctx, motion, target, now, false, false)
 	}
-	if motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 {
+	if motion.canDualWield() {
 		if motion.LastOffhandAttack.IsZero() {
 			baseAttackTime := time.Duration(motion.AttackTime) * time.Millisecond
 			if baseAttackTime <= 0 {
@@ -17184,7 +17186,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// so the delay counts from the first in-range tick instead — the
 		// first offhand swing can land up to half an interval late after a
 		// long chase; steady-state cadence is exact.
-		if motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 {
+		if motion.canDualWield() {
 			if motion.LastOffhandAttack.IsZero() {
 				// Unit::Attack (Unit.cpp:5743-5744) delays the offhand
 				// timer by 50% of the UNHASTED UNIT_FIELD_BASEATTACKTIME
@@ -18939,7 +18941,7 @@ func creatureWeaponDamageRoll(s *Server, m *creatureMotion, casterLevel uint32, 
 	// Creature::CalculateMinMaxDamage (StatSystem.cpp:1104-1109):
 	// OFF_ATTACK without haveOffhandWeapon (CREATURE_FLAG_EXTRA_
 	// USE_OFFHAND_ATTACK for non-players, Unit.cpp:489-495) is 0/0.
-	if attType == protocol.OffAttack && m.FlagsExtra&creatureFlagExtraUseOffhandAttack == 0 {
+	if attType == protocol.OffAttack && !m.canDualWield() {
 		return 0
 	}
 	var lo, hi float64

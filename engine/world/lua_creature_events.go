@@ -9683,6 +9683,32 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return []any{questRelationExists(ctx, s.WorldStore.DB, "creature_questender", entry, questID)}, nil
 	}
+	// SetCanDualWield is Creature::SetCanDualWield (Creature.cpp:1785-1789):
+	// the live m_canDualWield slot over the template flags_extra bit, so
+	// Reset/phase arms (malchezaar false, legoso/erekem true) land on the
+	// offhand swing, parry-haste and damage-roll gates. The
+	// UpdateDamagePhysical(OFF_ATTACK) leg has no baked Go field to
+	// refresh — the offhand range derives per swing.
+	methods["SetCanDualWield"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("SetCanDualWield requires a bool, got no args")
+		}
+		value, ok := args[0].(bool)
+		if !ok {
+			return nil, fmt.Errorf("SetCanDualWield requires a bool")
+		}
+		s.motionMu.Lock()
+		motion.DualWieldOverride = value
+		motion.DualWieldOverrideSet = true
+		s.motionMu.Unlock()
+		return nil, nil
+	}
+	// CanDualWield is Unit::CanDualWield (Unit.h:794), the read twin.
+	methods["CanDualWield"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.motionMu.Lock()
+		defer s.motionMu.Unlock()
+		return []any{motion.canDualWield()}, nil
+	}
 	// CanFly is Creature::CanFly (Creature.h:106) =
 	// GetMovementTemplate().IsFlightAllowed() || IsFlying(): the
 	// spawn-seeded template flag (motion.CanFly), the live
@@ -9988,6 +10014,9 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	// immunity behind. SpellSchoolImmuneMask needs no copy — the immunity
 	// evals resolve it by entry (templateSchoolImmuneMaskByEntry).
 	motion.FlagsExtra = stats.FlagsExtra
+	// UpdateEntry re-seats CanDualWield from the new template
+	// (Creature.cpp:585): a scripted override dies with the old entry.
+	motion.DualWieldOverrideSet = false
 	motion.TypeFlags = stats.TypeFlags
 	motion.Rank = stats.Rank
 	motion.CreatureType = stats.CreatureType

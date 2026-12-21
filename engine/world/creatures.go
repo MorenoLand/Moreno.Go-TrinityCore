@@ -116,6 +116,7 @@ type creatureSpawn struct {
 	ScriptTargetGUID       uint64
 	targetKnown            bool // set by applyCreatureMotionToSpawn when Lua overrode the visual target via the motion record (forces the field into the update mask even when clearing to 0)
 	Item1                  uint32
+	EquipmentID            int32 // creature.equipment_id (CreatureData equipmentId, int8): -1 = random equip row, resolved by resolveRandomEquipment
 	Item2                  uint32
 	Item3                  uint32
 	TransportGUID          uint64
@@ -171,6 +172,36 @@ func applyGameEventModelEquip(spawn *creatureSpawn, over gameEventModelEquipOver
 	} else {
 		spawn.Item1, spawn.Item2, spawn.Item3 = over.item1, over.item2, over.item3
 	}
+}
+
+// resolveRandomEquipment is the equipment_id -1 arm of
+// Creature::LoadEquipment (Creature.cpp:1791-1817) via GetEquipmentInfo
+// (ObjectMgr.cpp:1439-1445): a random creature_equip_template row for
+// the entry. C++ rolls once at ObjectMgr load and stores the chosen id
+// (ObjectMgr.cpp:2174-2180); Go has no stored choice, so the pick is
+// hashed from the spawn guid — stable across sweeps, spread across
+// spawns. No equip rows leaves the slots zero (the C++ null-info arm).
+func (s *Server) resolveRandomEquipment(ctx context.Context, spawn *creatureSpawn) {
+	if s == nil || spawn == nil || spawn.EquipmentID != -1 || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return
+	}
+	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT ItemID1, ItemID2, ItemID3 FROM creature_equip_template WHERE CreatureID = ? ORDER BY ID`, spawn.Entry)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	var all [][3]uint32
+	for rows.Next() {
+		var row [3]uint32
+		if err := rows.Scan(&row[0], &row[1], &row[2]); err == nil {
+			all = append(all, row)
+		}
+	}
+	if len(all) == 0 {
+		return
+	}
+	pick := all[(spawn.GUID*2654435761)%uint32(len(all))]
+	spawn.Item1, spawn.Item2, spawn.Item3 = pick[0], pick[1], pick[2]
 }
 
 func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerState, phaseMask uint32, observer *session) (*protocol.Packet, int, error) {
@@ -238,7 +269,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 		COALESCE(eq.ItemID1, 0),
 		COALESCE(eq.ItemID2, 0),
 		COALESCE(eq.ItemID3, 0),
-		COALESCE(t.flags_extra, 0), COALESCE(t.type_flags, 0)
+		COALESCE(t.flags_extra, 0), COALESCE(t.type_flags, 0), COALESCE(c.equipment_id, 0)
 		FROM creature AS c
 		JOIN creature_template AS t ON t.entry = c.id
 		LEFT JOIN creature_addon AS ca ON ca.guid = c.guid
@@ -341,9 +372,9 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 	spawns := make([]creatureSpawn, 0)
 	count := 0
 	for rows.Next() {
-		var guid, entry, mapID, model, faction, npcFlags, unitFlags, dynamicFlags, level, health, regenerateHealth, mana, attackTime, rangedAttack, mount, bytes1, bytes2, emote, visDistType, item1, item2, item3, flagsExtra, typeFlags int64
+		var guid, entry, mapID, model, faction, npcFlags, unitFlags, dynamicFlags, level, health, regenerateHealth, mana, attackTime, rangedAttack, mount, bytes1, bytes2, emote, visDistType, item1, item2, item3, flagsExtra, typeFlags, equipmentID int64
 		var x, y, z, orientation, scale, hoverHeight, walkSpeed, runSpeed float64
-		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &model, &faction, &npcFlags, &unitFlags, &dynamicFlags, &level, &health, &regenerateHealth, &mana, &scale, &hoverHeight, &walkSpeed, &runSpeed, &attackTime, &rangedAttack, &mount, &bytes1, &bytes2, &emote, &visDistType, &item1, &item2, &item3, &flagsExtra, &typeFlags); err != nil {
+		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &model, &faction, &npcFlags, &unitFlags, &dynamicFlags, &level, &health, &regenerateHealth, &mana, &scale, &hoverHeight, &walkSpeed, &runSpeed, &attackTime, &rangedAttack, &mount, &bytes1, &bytes2, &emote, &visDistType, &item1, &item2, &item3, &flagsExtra, &typeFlags, &equipmentID); err != nil {
 			return nil, count, err
 		}
 		if _, dup := seenGUIDs[uint32(guid)]; dup {
@@ -359,7 +390,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 		if math.Hypot(x-float64(state.X), y-float64(state.Y)) > visRange || !validMovementPosition(float32(x), float32(y), float32(z), float32(orientation)) {
 			continue
 		}
-		spawn := creatureSpawn{GUID: uint32(guid), Entry: uint32(entry), Map: uint32(mapID), X: float32(x), Y: float32(y), Z: float32(z), Orientation: float32(orientation), Model: uint32(model), Faction: uint32(faction), NPCFlags: uint32(npcFlags), UnitFlags: uint32(unitFlags), DynamicFlags: uint32(dynamicFlags), Level: uint32(level), Health: uint32(health), RegenerateHealth: regenerateHealth != 0, Mana: uint32(mana), Scale: float32(scale), HoverHeight: float32(hoverHeight), WalkSpeed: float32(walkSpeed), RunSpeed: float32(runSpeed), AttackTime: uint32(attackTime), RangedAttack: uint32(rangedAttack), Mount: uint32(mount), Bytes1: uint32(bytes1), Bytes2: uint32(bytes2), Emote: uint32(emote), VisibilityDistanceType: uint8(visDistType), Item1: uint32(item1), Item2: uint32(item2), Item3: uint32(item3), FlagsExtra: uint32(flagsExtra), TypeFlags: uint32(typeFlags)}
+		spawn := creatureSpawn{GUID: uint32(guid), Entry: uint32(entry), Map: uint32(mapID), X: float32(x), Y: float32(y), Z: float32(z), Orientation: float32(orientation), Model: uint32(model), Faction: uint32(faction), NPCFlags: uint32(npcFlags), UnitFlags: uint32(unitFlags), DynamicFlags: uint32(dynamicFlags), Level: uint32(level), Health: uint32(health), RegenerateHealth: regenerateHealth != 0, Mana: uint32(mana), Scale: float32(scale), HoverHeight: float32(hoverHeight), WalkSpeed: float32(walkSpeed), RunSpeed: float32(runSpeed), AttackTime: uint32(attackTime), RangedAttack: uint32(rangedAttack), Mount: uint32(mount), Bytes1: uint32(bytes1), Bytes2: uint32(bytes2), Emote: uint32(emote), VisibilityDistanceType: uint8(visDistType), Item1: uint32(item1), Item2: uint32(item2), Item3: uint32(item3), EquipmentID: int32(equipmentID), FlagsExtra: uint32(flagsExtra), TypeFlags: uint32(typeFlags)}
 		if over, ok := modelEquipOverrides[spawn.GUID]; ok {
 			applyGameEventModelEquip(&spawn, over)
 		}
@@ -381,6 +412,9 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 		stats := s.loadCreatureStats(ctx, spawns[index].Entry)
 		spawns[index].BoundingRadius, spawns[index].CombatReach, spawns[index].MaxHealth = stats.BoundingRadius, stats.CombatReach, stats.MaxHealth
 		spawns[index].Health = creatureSpawnHealth(spawns[index].RegenerateHealth, spawns[index].Health, stats.MaxHealth, s.creatureRankHealthMod(stats.Rank))
+		if _, eventEquip := modelEquipOverrides[spawns[index].GUID]; !eventEquip {
+			s.resolveRandomEquipment(ctx, &spawns[index])
+		}
 		s.applyCreatureMotionToSpawn(state, &spawns[index])
 		if s.creatureCorpseRemoved(spawns[index].GUID, state.Map, state.InstanceID) {
 			count--
@@ -662,6 +696,12 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			spawn.PowerType, spawn.UnitClass = motion.PowerType, motion.UnitClass
 			spawn.Powers, spawn.MaxPowers = motion.Powers, motion.MaxPowers
 			spawn.powerKnown = true
+			if motion.VirtualItemsKnown {
+				// Live UNIT_VIRTUAL_ITEM_SLOT_ID values (Creature::LoadEquipment,
+				// Creature.cpp:1791-1817): a scripted equip must reach late
+				// observers, not just the DB row.
+				spawn.Item1, spawn.Item2, spawn.Item3 = motion.VirtualItems[0], motion.VirtualItems[1], motion.VirtualItems[2]
+			}
 			applyCreatureTransportToSpawn(spawn, motion)
 			s.seedCreaturePvPByte(spawn, motion)
 		} else {
@@ -687,6 +727,12 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		spawn.PowerType, spawn.UnitClass = motion.PowerType, motion.UnitClass
 		spawn.Powers, spawn.MaxPowers = motion.Powers, motion.MaxPowers
 		spawn.powerKnown = true
+		if motion.VirtualItemsKnown {
+			// Live UNIT_VIRTUAL_ITEM_SLOT_ID values (Creature::LoadEquipment,
+			// Creature.cpp:1791-1817): a scripted equip must reach late
+			// observers, not just the DB row.
+			spawn.Item1, spawn.Item2, spawn.Item3 = motion.VirtualItems[0], motion.VirtualItems[1], motion.VirtualItems[2]
+		}
 		if motion.EntryOverride && motion.Entry != spawn.Entry {
 			// A scripted UpdateEntry transform re-seated the motion on a
 			// new template (Creature::UpdateEntry, Creature.cpp:552): the

@@ -51,6 +51,21 @@ const (
 	sheathStateRanged  = 2
 )
 
+// canDualWield is Unit::CanDualWield (Unit.h:794) for a creature motion:
+// the live SetCanDualWield slot (Creature.cpp:1785-1789) when a script arm
+// set it, else the template flags_extra USE_OFFHAND_ATTACK bit InitEntry /
+// UpdateEntry seat it from (Creature.cpp:539/585). haveOffhandWeapon for a
+// non-player is exactly this (Unit.cpp:489-495).
+func (m *creatureMotion) canDualWield() bool {
+	if m == nil {
+		return false
+	}
+	if m.DualWieldOverrideSet {
+		return m.DualWieldOverride
+	}
+	return m.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0
+}
+
 // haveOffhandWeapon checks if the player has an offhand weapon equipped.
 func (s *session) haveOffhandWeapon() bool {
 	if s == nil || s.player == nil {
@@ -2029,7 +2044,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 						// basetime — and an expired offhand timer is a C++
 						// no-op (0 remaining takes neither band).
 						offRem := time.Duration(-1)
-						if motion.FlagsExtra&creatureFlagExtraUseOffhandAttack != 0 && !motion.LastOffhandAttack.IsZero() {
+						if motion.canDualWield() && !motion.LastOffhandAttack.IsZero() {
 							if offElapsed := now.Sub(motion.LastOffhandAttack); offElapsed < cOffSwing {
 								offRem = cOffSwing - offElapsed
 							}

@@ -3705,6 +3705,10 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 				motion.DynamicFlagsKnown = false
 				motion.PhaseMaskKnown = false
 				motion.ReactStateKnown = false
+				// Respawn UpdateEntry(m_originalEntry) re-seats CanDualWield
+				// from the template (Creature.cpp:2180, :585) ahead of
+				// ai->Reset(); a scripted override dies at respawn.
+				motion.DualWieldOverrideSet = false
 				// Creature::JUST_RESPAWNED (Creature.cpp:2121-2125):
 				// SetLootRecipient(nullptr) + ResetPlayerDamageReq().
 				motion.TapPlayerGUID, motion.TapGroupID = 0, 0
@@ -3853,6 +3857,7 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 			motion.DynamicFlagsKnown = false
 			motion.PhaseMaskKnown = false
 			motion.ReactStateKnown = false
+			motion.DualWieldOverrideSet = false // Respawn UpdateEntry re-seat (Creature.cpp:2180, :585)
 			motion.Refreshed = now
 			// Creature::JUST_RESPAWNED (Creature.cpp:2121-2125):
 			// SetLootRecipient(nullptr) + ResetPlayerDamageReq().
