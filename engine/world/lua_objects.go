@@ -3612,13 +3612,14 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	}
 	// IsElite is CreatureMethods::IsElite: Creature::isElite
 	// (Creature.cpp:2344-2350) — rank neither NORMAL (0) nor RARE (4),
-	// and not a pet. Go pets are motions with a nonzero OwnerGUID (the
-	// pet_combat.go isPet twin).
+	// and not a pet. IsPet is the UNIT_MASK_PET bit (Unit.h:839), the
+	// motionIsPet twin — a guardian/temp-summon/charmed elite with an
+	// owner is still elite.
 	methods["IsElite"] = luaNoArgs(func() any {
 		if state.Rank == 0 || state.Rank == 4 {
 			return false
 		}
-		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil && motion.OwnerGUID != 0 {
+		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motionIsPet(motion) {
 			return false
 		}
 		return true

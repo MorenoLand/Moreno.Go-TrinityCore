@@ -2170,7 +2170,7 @@ func (s *Server) creatureRunSpeedRate(key creatureAuraKey, motion *creatureMotio
 	// normalization / baseMoveSpeed[MOVE_RUN] (creatureBaseRunSpeed 7.0),
 	// unless the template MechanicImmuneMask carries SNARE (11) or DAZE
 	// (27) immunity — bits (mech-1), i.e. 10 and 26.
-	if motion != nil && motion.MechanicImmuneMask&(1<<10|1<<26) == 0 {
+	if motion != nil && motionTemplateMechanicImmuneMask(motion)&(1<<10|1<<26) == 0 {
 		var norm int32
 		for _, a := range s.creatureAuraAmountsByType(key, spellAuraUseNormalMovementSpeed) {
 			if a > norm {
@@ -2210,6 +2210,18 @@ func (s *Server) creatureRunSpeedRate(key creatureAuraKey, motion *creatureMotio
 	return rate
 }
 
+// motionTemplateMechanicImmuneMask is the motion's template
+// MechanicImmuneMask as Creature::LoadTemplateImmunities
+// (Creature.cpp:2279-2313) leaves it in m_spellImmune: hunter pets
+// inherit no template immunities (:2293), so their seated template
+// mask reads as zero for the Unit::UpdateSpeed 191-cap gate.
+func motionTemplateMechanicImmuneMask(motion *creatureMotion) uint32 {
+	if motion == nil || (motion.OwnerGUID != 0 && motion.PetType == petTypeHunter) {
+		return 0
+	}
+	return motion.MechanicImmuneMask
+}
+
 // creatureSwimSpeedRate mirrors the MOVE_SWIM arm of Unit::UpdateSpeed
 // (Unit.cpp:8694-8700, 8744-8772, 8795-8810) for AI-driven creatures:
 // strongest MOD_INCREASE_SWIM_SPEED (58) as the main mod, the template
@@ -2239,7 +2251,7 @@ func (s *Server) creatureSwimSpeedRate(key creatureAuraKey, motion *creatureMoti
 		rate *= 1 + float32(mainMod)/100
 	}
 	rate *= base
-	if motion != nil && motion.MechanicImmuneMask&(1<<10|1<<26) == 0 {
+	if motion != nil && motionTemplateMechanicImmuneMask(motion)&(1<<10|1<<26) == 0 {
 		var norm int32
 		for _, a := range s.creatureAuraAmountsByType(key, spellAuraUseNormalMovementSpeed) {
 			if a > norm {
@@ -2397,7 +2409,7 @@ func (s *Server) creatureFlightSpeedRateDepth(key creatureAuraKey, motion *creat
 		rate *= 1 + float32(mainMod)/100
 	}
 	rate *= base
-	if motion != nil && motion.MechanicImmuneMask&(1<<10|1<<26) == 0 {
+	if motion != nil && motionTemplateMechanicImmuneMask(motion)&(1<<10|1<<26) == 0 {
 		var norm int32
 		for _, a := range s.creatureAuraAmountsByType(key, spellAuraUseNormalMovementSpeed) {
 			if a > norm {

@@ -6602,8 +6602,15 @@ func (s *Server) smartActionForceDespawn(ctx context.Context, motion *creatureMo
 			})
 			continue
 		}
+		// The delay event rides the creature object's event queue
+		// (Creature.cpp:2221-2224): a same-GUID respawned incarnation
+		// is not despawned by the stale timer (motion identity).
+		target := s.findCreatureMotion(mapID, instanceID, guid)
 		time.AfterFunc(time.Duration(delay)*time.Millisecond, func() {
-			s.despawnCreatureMotion(context.Background(), mapID, instanceID, guid)
+			if target == nil || s.findCreatureMotion(mapID, instanceID, guid) != target {
+				return
+			}
+			s.despawnCreatureMotionForced(context.Background(), mapID, instanceID, guid)
 			if timer > 0 {
 				s.overrideCreatureRespawnTime(context.Background(), uint32(guid&0x00FFFFFF), mapID, instanceID, time.Now().Add(time.Duration(timer)*time.Second))
 			}

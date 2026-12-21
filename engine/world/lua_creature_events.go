@@ -570,12 +570,23 @@ func (s *Server) despawnCreatureMotion(ctx context.Context, mapID, instanceID ui
 	s.despawnCreatureMotionOpts(ctx, mapID, instanceID, guid, false)
 }
 
+// despawnCreatureMotionForced is the Creature::ForcedDespawn /
+// DespawnOrUnsummon (Creature.cpp:2219/2271) entry: the funnel plus
+// the compatibility-mode respawn-time leg below.
+func (s *Server) despawnCreatureMotionForced(ctx context.Context, mapID, instanceID uint32, guid uint64) {
+	s.despawnCreatureMotionFull(ctx, mapID, instanceID, guid, false, true)
+}
+
 // despawnCreatureMotionOpts is the funnel with the DB-respawn tail
 // optionally suppressed: evade despawn (its own re-arm record),
 // spawn-group despawn and DeleteFromDB all end at
 // AddObjectToRemoveList -> CleanupsBeforeDelete in C++ but must not
 // schedule the generic DB respawn.
 func (s *Server) despawnCreatureMotionOpts(ctx context.Context, mapID, instanceID uint32, guid uint64, suppressRespawn bool) {
+	s.despawnCreatureMotionFull(ctx, mapID, instanceID, guid, suppressRespawn, false)
+}
+
+func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceID uint32, guid uint64, suppressRespawn, forcedDespawn bool) {
 	s.motionMu.Lock()
 	motions := s.motionMapLocked(mapID, instanceID)
 	m, ok := motions[guid]
@@ -590,7 +601,19 @@ func (s *Server) despawnCreatureMotionOpts(ctx context.Context, mapID, instanceI
 	// removeAllControlled totem leg). Creature-owned and no-slot
 	// totems keep the generic path.
 	isTotem, ownerGUID := m.IsTotem, m.OwnerGUID
+	isPet := motionIsPet(m)
 	s.motionMu.Unlock()
+	// DespawnOrUnsummon on a pet runs TempSummon::UnSummon, whose
+	// IsPet arm is Pet::Remove(PET_SAVE_NOT_IN_SLOT)
+	// (TemporarySummon.cpp:270-275), not the generic delete below:
+	// the owner session's unsummon saves the pet row and clears the
+	// pet slot (the removeAllMinionsByEntry precedent).
+	if isPet && ownerGUID != 0 {
+		if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil && os.player.PetGUID == guid {
+			os.unsummonPet(ctx, petSaveNotInSlot)
+			return
+		}
+	}
 	if isTotem && ownerGUID != 0 {
 		if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
 			if slot := os.totemSlotForGUID(guid); slot >= 0 {
@@ -776,11 +799,52 @@ func (s *Server) despawnCreatureMotionOpts(ctx context.Context, mapID, instanceI
 	if !dbSpawned {
 		return
 	}
+	var preExistingAt time.Time
+	if forcedDespawn {
+		s.motionMu.Lock()
+		if rec, ok := s.creatureRespawns[dbGUID]; ok && instanceID == 0 {
+			preExistingAt = rec.At
+		} else if respawns, ok := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; ok {
+			if rec, ok := respawns[dbGUID]; ok {
+				preExistingAt = rec.At
+			}
+		}
+		s.motionMu.Unlock()
+	}
 	if instanceID == 0 {
 		_, _ = s.WorldStore.DB.ExecContext(ctx, "UPDATE creature SET curhealth = 0 WHERE guid = ?", dbGUID)
 		s.scheduleCreatureRespawn(ctx, dbGUID, maxHealth, time.Now())
 	} else {
 		s.scheduleInstanceCreatureRespawn(ctx, combatTarget{GUID: guid, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, MaxHealth: maxHealth}, maxHealth, time.Now())
+	}
+	if forcedDespawn && s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, dbGUID, mapID, instanceID) {
+		// Creature::ForcedDespawn compatibility arm (Creature.cpp:
+		// 2227-2254): RemoveCorpse(!overrideRespawnTime, false) skips
+		// the corpse decay, so the respawn time is
+		// max(now + respawnDelay, existing) (RemoveCorpse
+		// setSpawnTime, Creature.cpp:405-406) — never the death
+		// path's death + delay + corpseDelay the schedule above
+		// seated. The record's RespawnDelay is the effective delay
+		// (SetRespawnDelay override / spawntimesecs / dynamic
+		// scaling already folded by the schedule).
+		s.motionMu.Lock()
+		var delay uint32
+		found := false
+		if rec, ok := s.creatureRespawns[dbGUID]; ok && instanceID == 0 {
+			delay, found = rec.RespawnDelay, true
+		} else if respawns, ok := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; ok {
+			if rec, ok := respawns[dbGUID]; ok {
+				delay, found = rec.RespawnDelay, true
+			}
+		}
+		s.motionMu.Unlock()
+		if found {
+			at := time.Now().Add(time.Duration(delay) * time.Second)
+			if preExistingAt.After(at) {
+				at = preExistingAt
+			}
+			s.overrideCreatureRespawnTime(ctx, dbGUID, mapID, instanceID, at)
+		}
 	}
 	return
 }
@@ -4360,11 +4424,12 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// Creature::isElite (Creature.cpp:2344-2350) — not a pet, and rank
 	// neither CREATURE_ELITE_NORMAL (0) nor CREATURE_ELITE_RARE (4)
 	// (SharedDefines.h:2764-2771). Handler-surface twin of the session
-	// binding (lua_objects.go:670); pets are motions with a nonzero
-	// OwnerGUID (the pet_combat.go isPet twin).
+	// binding (lua_objects.go); IsPet is the UNIT_MASK_PET bit
+	// (Unit.h:839), the motionIsPet twin — a guardian/temp-summon/
+	// charmed elite with an owner is still elite.
 	methods["IsElite"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
-		elite := motion.OwnerGUID == 0 && motion.Rank != 0 && motion.Rank != 4
+		elite := !motionIsPet(motion) && motion.Rank != 0 && motion.Rank != 4
 		s.motionMu.Unlock()
 		return []any{elite}, nil
 	}
@@ -5164,58 +5229,59 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// (SummonedCreatureDespawn) on its summoner creature below,
 	// the UnSummon leg; see the inline note at the fire site.
 	methods["Despawn"] = func(ctx context.Context, _ []any) ([]any, error) {
-		s.despawnCreatureMotion(ctx, motion.Map, motion.InstanceID, motion.GUID)
+		s.despawnCreatureMotionForced(ctx, motion.Map, motion.InstanceID, motion.GUID)
 		return nil, nil
 	}
-	// Respawn is Creature::Respawn (Creature.cpp:2156-2215, force=true
-	// path): a dead creature returns to life at full health. The Go twin
-	// mirrors the instance-respawn restoration in kill.go
-	// (processCreatureRespawns): full health, home position, combat/loot/
-	// tap state cleared, loot state cleared, values broadcast, then
-	// fireCreatureSpawned (event-23 OnReset pre-fire, then event 5) so
-	// the creature's Reset arm runs as C++ ai->Reset() does. A live
-	// creature is a no-op: C++ force-respawn on an alive creature only
-	// cycles it through JUST_DIED and skips the DEAD-gated restore
-	// block. Pending scheduled respawns for the GUID are dropped so
-	// the timer cannot double-fire the restore. The transformed-entry
-	// revert (m_originalEntry) is not modeled: Go tracks no original
-	// entry apart from the current one.
+	// Respawn is CreatureMethods::Respawn (CreatureMethods.h:1178-1182):
+	// creature->Respawn() with the default force=false
+	// (Creature.h:259, Creature.cpp:2156-2217). Compatibility mode:
+	// DestroyForNearbyPlayers + RemoveCorpse(false, false), then the
+	// DEAD-gated restore (loot clear, original-entry revert,
+	// SelectLevel re-roll, JUST_RESPAWNED, random-gender display,
+	// motion/react re-init, ai->Reset, pool update) and
+	// UpdateObjectVisibility. Non-compat: Map::Respawn(spawnId) sets
+	// a pending respawn time to now; a live spawn carries no respawn
+	// info, so the alive leg is a no-op there. The dead DB-spawn leg
+	// delegates to respawnCreatureNow (the .respawn twin: record/DB
+	// half, reseatRespawnedEntry original-entry revert,
+	// respawnCreatureRerollLevel, pickpocket reset, addon re-seed,
+	// visibility mark, spawn hooks + BossAI OnReset). A dead
+	// no-DB-row creature (temp summon/pet, spawnId 0) is a no-op in
+	// non-compat C++ and stays one here. Residuals: random-gender
+	// display re-roll and PoolMgr UpdatePool have no Go twin on any
+	// respawn path; the alive compat leg approximates
+	// DestroyForNearbyPlayers + UpdateObjectVisibility with a destroy
+	// broadcast plus the visibility-dirty mark.
 	methods["Respawn"] = func(ctx context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
 		m, ok := s.motionMapLocked(motion.Map, motion.InstanceID)[motion.GUID]
-		if !ok || m.Health > 0 {
+		if !ok {
 			s.motionMu.Unlock()
 			return nil, nil
 		}
-		maxHealth := m.MaxHealth
-		if maxHealth == 0 {
-			maxHealth = m.BaseMaxHealth
-		}
-		if maxHealth == 0 {
-			maxHealth = 1
-		}
-		m.Health, m.MaxHealth = maxHealth, maxHealth
-		m.X, m.Y, m.Z = m.HomeX, m.HomeY, m.HomeZ
-		m.Orientation = m.HomeO
-		m.InCombat, m.Evading, m.TargetGUID, m.Moving = false, false, 0, false
-		m.Looted = false
-		m.TapPlayerGUID, m.TapGroupID = 0, 0
-		m.DynamicFlags &^= unitDynFlagTapped | unitDynFlagLootable
-		m.PlayerDamageReq = maxHealth / 2
-		dbGUID := uint32(m.GUID & 0x00FFFFFF)
-		delete(s.creatureRespawns, dbGUID)
-		if respawns := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: m.Map, InstanceID: m.InstanceID}]; respawns != nil {
-			delete(respawns, dbGUID)
-			if len(respawns) == 0 {
-				delete(s.instanceCreatureRespawns, instanceAdmissionKey{MapID: m.Map, InstanceID: m.InstanceID})
-			}
-		}
+		alive := m.Health > 0
 		mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
+		x, y, z, phaseMask := m.X, m.Y, m.Z, m.PhaseMask
+		dbGUID := uint32(guid & 0x00FFFFFF)
 		s.motionMu.Unlock()
-		s.deleteCreatureRespawnRow(ctx, dbGUID, mapID, instanceID)
-		s.clearLootState(mapID, instanceID, guid)
-		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldHealth: maxHealth, unitFieldDynamicFlags: 0})
-		s.fireCreatureSpawned(ctx, m)
+		var dbEntry int64
+		dbSpawned := false
+		if s.WorldStore != nil && s.WorldStore.DB != nil {
+			dbSpawned = s.WorldStore.DB.QueryRowContext(ctx, "SELECT id FROM creature WHERE guid = ?", dbGUID).Scan(&dbEntry) == nil && dbEntry > 0
+		}
+		if alive {
+			if dbSpawned && s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, dbGUID, mapID, instanceID) {
+				destroyBuf := protocol.NewBuffer(9)
+				destroyBuf.WriteU64(guid)
+				destroyBuf.WriteU8(0)
+				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), mapID, instanceID, x, y, z, phaseMask)
+				s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
+			}
+			return nil, nil
+		}
+		if dbSpawned {
+			s.respawnCreatureNow(ctx, m, dbGUID, uint32(dbEntry))
+		}
 		return nil, nil
 	}
 	// Kill is Unit::Kill (Unit.cpp:11188-11387) with the caller as both
@@ -9780,8 +9846,17 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if ms == 0 {
 			return despawn(ctx, nil)
 		}
+		// ForcedDespawnDelayEvent / ForcedUnsummonDelayEvent ride the
+		// creature object's own event queue (Creature.cpp:2221-2224,
+		// TemporarySummon.cpp:261-266): deletion cancels the event,
+		// so a same-GUID respawned incarnation is never despawned by
+		// the stale timer. The motion-pointer identity check is the
+		// Go twin.
+		target := motion
 		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
-			_, _ = despawn(context.Background(), nil)
+			if s.findCreatureMotion(target.Map, target.InstanceID, target.GUID) == target {
+				_, _ = despawn(context.Background(), nil)
+			}
 		})
 		return nil, nil
 	}

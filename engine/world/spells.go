@@ -6210,10 +6210,9 @@ func (s *session) checkSkinningCast(spell wotlk.Spell, target protocol.SpellTarg
 // checkSkinningCast. The UpdateGatherSkill leg (SpellEffects.cpp:4489-4491)
 // runs after the loot window opens: reqValue = targetLevel < 10 ? 0 :
 // (targetLevel < 20 ? (targetLevel-10)*10 : targetLevel*5), doubled for
-// elites (Creature::isElite, Creature.cpp:2344: template rank not in
-// {NORMAL, RARE}); the skill is the creature's required loot skill, matching
-// the cast gate. The dead-pet exclusion in Creature::isElite has no Go model
-// (documented delta).
+// elites (Creature::isElite, Creature.cpp:2344: not a pet, template
+// rank not in {NORMAL, RARE}); the skill is the creature's required
+// loot skill, matching the cast gate.
 func (s *session) handleEffectSkinning(ctx context.Context, targetGUID uint64, spell wotlk.Spell, eff wotlk.SpellEffect) {
 	if s == nil || s.player == nil || s.server == nil {
 		return
@@ -6252,7 +6251,7 @@ func (s *session) handleEffectSkinning(ctx context.Context, targetGUID uint64, s
 		reqValue = (targetLevel - 10) * 10
 	}
 	multiplicator := uint32(1)
-	if rank != 0 && rank != 4 { // CREATURE_ELITE_NORMAL=0, CREATURE_ELITE_RARE=4
+	if !motionIsPet(motion) && rank != 0 && rank != 4 { // Creature::isElite (Creature.cpp:2344)
 		multiplicator = 2
 	}
 	s.updateGatherSkill(ctx, skillID, s.getSkillValue(skillID), reqValue, multiplicator)
