@@ -2570,6 +2570,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 				hybrid:             isHybrid,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
+				victimResistBonus:  s.creatureResistanceBonus(victim),
 			}, s.creatureSpellPenetration(motion))
 		}
 		if damage > 0 {
@@ -3229,8 +3230,7 @@ func (s *Server) serverCreatureSpellMissVerdict(ctx context.Context, m *creature
 // DODGE > PARRY > BLOCK (melee), in C++ order. Deltas vs C++: GetSpellModOwner resolves the owner player
 // for a pet/totem caster (Object.cpp:2246), so the SPELLMOD_RESIST_MISS_CHANCE
 // fold below runs for them; m_modMelee/RangedHitChance
-// has no creature model; GetUnitMissChance's player-defense and
-// creature-defense arms have no model (session twin precedent); the ranged
+// has no creature model; the ranged
 // deflect leg uses the single cumulative roll, where the session ranged
 // helper rolls separately. Callers run it after the immune/evade/reflect
 // verdicts, matching C++ order inside SpellHitResult.
@@ -3292,7 +3292,10 @@ func (s *Server) serverCreatureMeleeMissVerdict(ctx context.Context, m *creature
 			missChance += skillDiff * 2
 		}
 	} else {
-		missChance = 500
+		// GetUnitMissChance's creature arm (Unit.cpp:2770-2771):
+		// (defense - level*5)*0.04% for a bot victim
+		// (GetCreatureDefense, Creature.cpp:3716).
+		missChance = 500 + s.creatureDefenseMissBP(victimMotion)
 		if skillDiff > 10 {
 			missChance += 100 + (skillDiff-10)*40
 		} else {
@@ -3928,6 +3931,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 				hybrid:             isHybrid,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
+				victimResistBonus:  s.creatureResistanceBonus(motion),
 			}, s.creatureSpellPenetration(motion))
 		}
 		if damage > 0 {

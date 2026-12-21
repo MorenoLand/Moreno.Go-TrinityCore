@@ -413,6 +413,70 @@ func (t *session) grantRacialLeaderHonor(ctx context.Context, victimGUID uint64,
 	t.grantHonor(ctx, int32(honorF), victimGUID, 19)
 }
 
+// botHonorVictim resolves the npcbot honor arm's victim motion
+// (Player.cpp:6950): an IsNPCBot creature that is not a temp bot
+// (IsTempBot, Creature.cpp:3735 — blademaster mirror images grant
+// no honor), without SPELL_AURA_NO_PVP_CREDIT, off battlegrounds
+// (KillRewarder skips the honor arm on BG maps). Nil otherwise.
+func (s *session) botHonorVictim(target combatTarget, onBattleground bool) *creatureMotion {
+	if s == nil || s.server == nil || onBattleground {
+		return nil
+	}
+	motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)
+	if motion == nil || motion.FlagsExtra&creatureFlagExtraNPCBot == 0 ||
+		s.server.creatureIsTempBot(motion) {
+		return nil
+	}
+	if s.server.creatureHasAuraType(creatureAuraKeyForTarget(target), spellAuraNoPVPCredit) {
+		return nil
+	}
+	return motion
+}
+
+// grantBotHonor mirrors the npcbot arm of Player::RewardHonor
+// (Player.cpp:6950-6975) as fired per member by
+// KillRewarder::_RewardHonor (KillRewarder.cpp:134-138): the
+// same-faction gate (free bot: killer faction vs bot faction;
+// hired bot: killer team vs owner team; FFA-PvP realms skip it),
+// the gray-level gate, then the player-HK honor formula with the
+// victim GUID cleared and no kill counters or achievements. The
+// group count divides, then the MOD_HONOR_GAIN_PCT aura and the
+// world honor rate fold, like the shared tail. Dead members and
+// inactive-aura bearers are excluded, like C++.
+func (t *session) grantBotHonor(ctx context.Context, target combatTarget, motion *creatureMotion, groupCount uint32) {
+	if t.player == nil || motion == nil || t.isDeadOrGhost() {
+		return
+	}
+	if t.hasAura(honorAuraInactiveID) {
+		return
+	}
+	if t.server.Config.GameType != 16 {
+		if ownerGUID, hired := t.server.npcBotMasterGUID(motion); hired {
+			if owner := t.server.findSessionByGUID(ownerGUID); owner != nil && owner.player != nil &&
+				effectiveTeamFor(t.player) == effectiveTeamFor(owner.player) {
+				return
+			}
+		} else if t.server.unitFactionID(t.player.Map, t.player.InstanceID, t.playerGUID) ==
+			t.server.unitFactionID(target.Map, target.InstanceID, target.GUID) {
+			return
+		}
+	}
+	killerLevel := t.player.Level
+	killerGrey := uint8(grayLevel(uint32(killerLevel)))
+	victimLevel := uint8(motion.Level)
+	if victimLevel <= killerGrey {
+		return
+	}
+	t.updateHonorFields()
+	honorF := math.Ceil(1.55 * float64(killerLevel) * float64(victimLevel-killerGrey) / float64(killerLevel-killerGrey))
+	if groupCount > 1 {
+		honorF /= float64(groupCount)
+	}
+	honorF *= 1 + float64(t.maxPositiveAuraModifier(spellAuraModHonorGainPct))/100
+	honorF *= t.honorRate()
+	t.grantHonor(ctx, int32(honorF), 0, 0)
+}
+
 // sendPVPCredit writes SMSG_PVP_CREDIT (Player.cpp:6993): uint32 honor,
 // uint64 victim guid, uint32 victim rank.
 func (s *session) sendPVPCredit(honor int32, victimGUID uint64, victimRank uint32) {

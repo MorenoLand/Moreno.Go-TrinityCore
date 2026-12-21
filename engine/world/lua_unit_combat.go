@@ -428,7 +428,7 @@ func luaUnitDealDamage(ctx context.Context, attacker luaUnitRef, victimGUID uint
 			// by the spell-damage paths); physical damage is never
 			// resisted (mask 1 returns the damage untouched).
 			var remaining uint32
-			resist, remaining = calcMagicSpellResistance(dmg, uint8(schoolMask), victimSnap.resistances, uint8(attackerSnap.level), uint8(victimSnap.level), !victim.isPlayer, false, 0, spellResistInput{})
+			resist, remaining = calcMagicSpellResistance(dmg, uint8(schoolMask), victimSnap.resistances, uint8(attackerSnap.level), uint8(victimSnap.level), !victim.isPlayer, false, 0, spellResistInput{victimResistBonus: srv.creatureResistanceBonus(victim.motion)})
 			dmg = remaining
 		}
 		// DealDamageMods (Unit.cpp:686): a dead, in-flight, or

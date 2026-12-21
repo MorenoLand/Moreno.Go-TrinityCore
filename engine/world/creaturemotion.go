@@ -12295,6 +12295,14 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		victimMissFromDefenseBP = target.Sess.missPercentageFromDefenseBP()
 	} else if !isPlayerVictim {
 		victimKey := creatureAuraKey{Map: target.Map, InstanceID: target.InstanceID, GUID: target.GUID}
+		// GetCreatureDefense (Creature.cpp:3716) via
+		// GetDefenseSkillValue's bot arm (Unit.cpp:2650-2651):
+		// crit-taken skill arm (:2861), crushing min-arm (:2310)
+		// and GetUnitMissChance's creature arm (:2770-2771).
+		if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
+			victimDefenseSkill = int32(s.creatureDefense(vm))
+			victimMissFromDefenseBP = s.creatureDefenseMissBP(vm)
+		}
 		victimFlatCritTakenBP = creatureAuraModifierSum(s, victimKey, spellAuraModAttackerMeleeCritChance)*100 +
 			int32(math.Round(creatureVictimCritChanceForCaster(s, victimKey, motion.GUID)*100))
 		victimSpellWeaponCritBP = creatureAuraModifierSum(s, victimKey, spellAuraModAttackerSpellAndWeaponCritChance) * 100
@@ -12982,6 +12990,12 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			if def := target.Sess.defenseSkillValue(false); def > 0 {
 				victimDefense = float64(def)
 			}
+		} else if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil {
+			// GetCreatureDefense (Creature.cpp:3716): a bot victim's
+			// defense stat lowers the daze chance (Unit.cpp:1535).
+			if def := s.creatureDefense(vm); def > 0 {
+				victimDefense = float64(def)
+			}
 		}
 		dazeChance *= attackerLvl * 5 / victimDefense * 0.16
 		if dazeChance < 0 {
@@ -12993,6 +13007,20 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		if rand.Float64()*100 < dazeChance {
 			s.castCreatureSpellTriggered(ctx, motion, 1604, target.GUID)
 		}
+	}
+	// CastCreatureItemCombatSpell (Creature.cpp:3745) npcbot arm of
+	// DealMeleeDamage (Unit.cpp:1550-1556): a bot attacker's equip
+	// chance-on-hit spells evaluate on a damaging swing — the
+	// PROC_FLAG_TAKEN_DAMAGE gate is pre-absorb (Unit.cpp:1430), so
+	// a fully absorbed swing still procs; an in-flight victim
+	// returns before this leg. Creatures swing BASE_ATTACK only
+	// (offhand twin included).
+	if !victimInFlight && shieldGateDamage+absorbedDmg > 0 {
+		swingType := protocol.BaseAttack
+		if offhand {
+			swingType = protocol.OffAttack
+		}
+		s.castCreatureItemCombatSpells(ctx, motion, target.GUID, swingType, true)
 	}
 	// Unit::ProcSkillsAndAuras (Unit.cpp:2169) — the actor leg for a
 	// creature melee swing: TriggerAurasProcOnEvent with ProcAttacker
@@ -16451,7 +16479,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					if spellInfo.SchoolMask != 0 {
 						schoolMask = uint8(spellInfo.SchoolMask)
 					}
-					damage, leechDamage, hasDBCSpell = creatureSpellDamage(s, spellInfo, motion.Level, false, nil, motion)
+					damage, leechDamage, hasDBCSpell = creatureSpellDamage(ctx, s, spellInfo, motion.Level, false, nil, motion)
 				}
 			}
 			if !hasDBCSpell {
@@ -19089,8 +19117,8 @@ func (s *Server) scaledEffectValue(spell wotlk.Spell, effect wotlk.SpellEffect, 
 	return value
 }
 
-func creatureSpellDamage(s *Server, spell wotlk.Spell, casterLevel uint32, controlledByPlayer bool, overrides map[int]int32, m *creatureMotion) (uint32, uint32, bool) {
-	damage, _, leechDamage, found := creatureSpellDamageComponents(s, spell, casterLevel, controlledByPlayer, overrides, m)
+func creatureSpellDamage(ctx context.Context, s *Server, spell wotlk.Spell, casterLevel uint32, controlledByPlayer bool, overrides map[int]int32, m *creatureMotion) (uint32, uint32, bool) {
+	damage, _, leechDamage, found := creatureSpellDamageComponents(ctx, s, spell, casterLevel, controlledByPlayer, overrides, m)
 	return damage, leechDamage, found
 }
 
@@ -19101,7 +19129,7 @@ func creatureSpellDamage(s *Server, spell wotlk.Spell, casterLevel uint32, contr
 // (SpellEffects.cpp:322 vs :3171), merging only into m_damage, so
 // the done/taken call sites need the split. Returns (total,
 // weaponComponent, leechComponent, found).
-func creatureSpellDamageComponents(s *Server, spell wotlk.Spell, casterLevel uint32, controlledByPlayer bool, overrides map[int]int32, m *creatureMotion) (uint32, uint32, uint32, bool) {
+func creatureSpellDamageComponents(ctx context.Context, s *Server, spell wotlk.Spell, casterLevel uint32, controlledByPlayer bool, overrides map[int]int32, m *creatureMotion) (uint32, uint32, uint32, bool) {
 	var damage, leechDamage, weaponDamage uint32
 	found := false
 	// Spell::EffectWeaponDmg (SpellEffects.cpp:3171-3469) accumulation:
@@ -19215,7 +19243,7 @@ func creatureSpellDamageComponents(s *Server, spell wotlk.Spell, casterLevel uin
 			}
 			fixedBonus = int32(float64(fixedBonus) * mult)
 		}
-		wd := int64(creatureWeaponDamageRoll(s, m, casterLevel, attType, addPctMods))
+		wd := int64(creatureWeaponDamageRoll(ctx, s, m, casterLevel, attType, addPctMods))
 		// "Sequence is important" (SpellEffects.cpp:3440): each
 		// 58/17/121 effect adds the total fixed_bonus, each 31 effect
 		// multiplies by the compounded weaponDamagePercentMod.
@@ -19250,7 +19278,7 @@ func creatureSpellDamageComponents(s *Server, spell wotlk.Spell, casterLevel uin
 // same roll for creatures: GetAPMultiplier returns attackTime/1000 for
 // non-players regardless of normalized, and BaseVariance has no Go model
 // (template default 1.0).
-func creatureWeaponDamageRoll(s *Server, m *creatureMotion, casterLevel uint32, attType protocol.WeaponAttackType, addPctMods bool) uint32 {
+func creatureWeaponDamageRoll(ctx context.Context, s *Server, m *creatureMotion, casterLevel uint32, attType protocol.WeaponAttackType, addPctMods bool) uint32 {
 	if m == nil {
 		return 0
 	}
@@ -19279,6 +19307,23 @@ func creatureWeaponDamageRoll(s *Server, m *creatureMotion, casterLevel uint32, 
 		}
 		if hi < lo {
 			hi = lo + 1
+		}
+	}
+	// Creature::CalculateMinMaxDamage's npcbot ammo arm
+	// (StatSystem.cpp:1154-1159): a ranged weapon range gains
+	// GetCreatureAmmoDPS (Creature.cpp:3730) * attack speed on both
+	// ends, inside the flat/pct folds below.
+	if attType == protocol.RangedAttack && s != nil {
+		if ammo := s.creatureAmmoDPS(ctx, m); ammo != 0 {
+			attSpeed := float64(m.RangedAttackTime) / 1000.0
+			if attSpeed <= 0 {
+				attSpeed = float64(m.AttackTime) / 1000.0
+			}
+			if attSpeed <= 0 {
+				attSpeed = 2.0
+			}
+			lo += ammo * attSpeed
+			hi += ammo * attSpeed
 		}
 	}
 	// Creature::CalculateMinMaxDamage (StatSystem.cpp:1075-1160):

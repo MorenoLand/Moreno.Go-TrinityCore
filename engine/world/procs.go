@@ -872,9 +872,10 @@ type itemCombatSpellEntry struct {
 // item's template delay (ItemTemplate::Delay), the enchant PPM speed
 // (Player.cpp:8195).
 type itemCombatSpellInfo struct {
-	class  uint32
-	delay  uint32
-	spells [5]itemCombatSpellEntry
+	class    uint32
+	subclass uint32
+	delay    uint32
+	spells   [5]itemCombatSpellEntry
 }
 
 // getItemCombatSpellInfo returns the cached class + delay + spell rows
@@ -896,16 +897,16 @@ func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *item
 	if s.WorldStore == nil || s.WorldStore.DB == nil || ctx == nil {
 		return nil
 	}
-	var class, delay uint32
+	var class, subclass, delay uint32
 	var ids, triggers [5]uint32
 	var ppms [5]float64
-	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT class, delay,
+	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT class, subclass, delay,
 		spellid_1, spelltrigger_1, spellppmRate_1,
 		spellid_2, spelltrigger_2, spellppmRate_2,
 		spellid_3, spelltrigger_3, spellppmRate_3,
 		spellid_4, spelltrigger_4, spellppmRate_4,
 		spellid_5, spelltrigger_5, spellppmRate_5
-		FROM item_template WHERE entry = ? LIMIT 1`, entry).Scan(&class, &delay,
+		FROM item_template WHERE entry = ? LIMIT 1`, entry).Scan(&class, &subclass, &delay,
 		&ids[0], &triggers[0], &ppms[0],
 		&ids[1], &triggers[1], &ppms[1],
 		&ids[2], &triggers[2], &ppms[2],
@@ -914,7 +915,7 @@ func (s *Server) getItemCombatSpellInfo(ctx context.Context, entry uint32) *item
 	if err != nil {
 		return nil
 	}
-	info := &itemCombatSpellInfo{class: class, delay: delay}
+	info := &itemCombatSpellInfo{class: class, subclass: subclass, delay: delay}
 	for i := 0; i < 5; i++ {
 		info.spells[i] = itemCombatSpellEntry{spellID: ids[i], trigger: triggers[i], ppm: ppms[i]}
 	}

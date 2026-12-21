@@ -997,8 +997,12 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 			}
 		}
 		// KillRewarder::_RewardHonor (KillRewarder.cpp:134-138): the
-		// racial-leader honor arm also fires for solo kills.
-		if s.racialLeaderHonorEligible(ctx, target, creatureEntry, targetMapIsBattleground) {
+		// npcbot honor arm (Player.cpp:6950) and the racial-leader
+		// arm also fire for solo kills; the arms are exclusive in
+		// C++ order.
+		if motion := s.botHonorVictim(target, targetMapIsBattleground); motion != nil {
+			s.grantBotHonor(ctx, target, motion, 1)
+		} else if s.racialLeaderHonorEligible(ctx, target, creatureEntry, targetMapIsBattleground) {
 			s.grantRacialLeaderHonor(ctx, target.GUID, 1)
 		}
 		// KillRewarder::_RewardReputation (KillRewarder.cpp:179-184,
@@ -1089,7 +1093,11 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 	// KillRewarder::_RewardGroup (KillRewarder.cpp:236-256): the honor arm
 	// runs even when the victim is gray for every member — a null
 	// _maxNotGrayMember still enters the reward loop off battlegrounds.
-	if s.racialLeaderHonorEligible(ctx, target, creatureEntry, targetMapIsBattleground) {
+	if motion := s.botHonorVictim(target, targetMapIsBattleground); motion != nil {
+		for _, member := range recipients {
+			member.session.grantBotHonor(ctx, target, motion, count)
+		}
+	} else if s.racialLeaderHonorEligible(ctx, target, creatureEntry, targetMapIsBattleground) {
 		for _, member := range recipients {
 			member.session.grantRacialLeaderHonor(ctx, target.GUID, count)
 		}

@@ -3215,7 +3215,9 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	isPetVictim := false
 	if !isTargetPlayer {
 		if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil {
-			isPetVictim = vm.OwnerGUID != 0
+			// No glancing blows on NPCBots or their pets
+			// (Unit.cpp:2273-2275, IsNPCBotOrPet).
+			isPetVictim = vm.OwnerGUID != 0 || vm.FlagsExtra&npcbotCreatureFlagMask != 0
 			// Unit::ApplyResilience's owner lookup (Unit.cpp:12342-12351):
 			// a player-owned pet victim takes crit-chance reduction from the
 			// owner's resilience rating, against an attacker that can apply
@@ -3242,6 +3244,14 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	if isTargetPlayer && targetSess != nil {
 		victimDefenseSkill = int32(targetSess.defenseSkillValue(false))
 		victimMissFromDefenseBP = targetSess.missPercentageFromDefenseBP()
+	} else if !isTargetPlayer {
+		// GetCreatureDefense (Creature.cpp:3716) pet-swing twin:
+		// crit-taken skill arm (Unit.cpp:2861) and
+		// GetUnitMissChance's creature arm (:2770-2771).
+		if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil {
+			victimDefenseSkill = int32(s.creatureDefense(vm))
+			victimMissFromDefenseBP = s.creatureDefenseMissBP(vm)
+		}
 	}
 	// Unit::MeleeSpellMissChance (Unit.cpp:12425-12459) pet-attacker legs:
 	// CanDualWield via the offhand flag (Unit.cpp:489-495), attacker
@@ -8288,7 +8298,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 				}
 			}
 		}
-		damage, _, hasDamage := creatureSpellDamage(s.server, spell, motion.Level, true, nil, motion)
+		damage, _, hasDamage := creatureSpellDamage(ctx, s.server, spell, motion.Level, true, nil, motion)
 		// Spell::SelectImplicitAreaTargets effect-mask rule (Spell.cpp:866-897):
 		// an area-selected target takes only the effects that selected it, so
 		// the damage leg fans out to the area hits only when a damage effect
@@ -11476,6 +11486,9 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		}
 	}
 	var petResistInput spellResistInput
+	// GetCreatureResistanceBonus (Creature.cpp:3720) bot-victim leg
+	// (Unit.cpp:1796-1797); a player victim resolves no motion.
+	petResistInput.victimResistBonus = s.server.creatureResistanceBonusByGUID(target.Map, target.InstanceID, targetGUID)
 	petPenetration := uint32(0)
 	var petSpell wotlk.Spell
 	petSpellKnown := false

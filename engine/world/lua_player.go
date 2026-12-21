@@ -2303,6 +2303,12 @@ func (s *session) luaPlayer() *scripting.Object {
 		var victimDefenseSkill uint32
 		if isPlayerVictim && victimSess != nil {
 			victimDefenseSkill = victimSess.defenseSkillValue(true)
+		} else if !isPlayerVictim {
+			// GetCreatureDefense (Creature.cpp:3716) bot-victim arm
+			// of GetDefenseSkillValue (Unit.cpp:2650-2651).
+			if vm := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, targetGUID); vm != nil {
+				victimDefenseSkill = s.server.creatureDefense(vm)
+			}
 		}
 		targetControlled := isPlayerVictim
 		if !targetControlled {

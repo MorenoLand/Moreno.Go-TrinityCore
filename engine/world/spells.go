@@ -13895,7 +13895,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					pen = s.player.SpellPenetration
 				}
 				chaosBolt := spell.SpellFamilyName == spellFamilyWarlock && spell.SpellIconID == 3178
-				if checkBinarySpellResist(resistances, uint8(spell.SchoolMask), pen, s.player.Level, targetLevel, chaosBolt, s.casterTargetResistMod(uint32(spell.SchoolMask))) {
+				if checkBinarySpellResist(resistances, uint8(spell.SchoolMask), pen, s.player.Level, targetLevel, chaosBolt, s.casterTargetResistMod(uint32(spell.SchoolMask)), s.server.creatureResistanceBonusByGUID(s.player.Map, s.player.InstanceID, targetGUID)) {
 					if !listRollRan {
 						dropWireTarget(targetGUID)
 					}
@@ -27857,6 +27857,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 					hybrid:             isHybridSpell,
 					hybridArmorReduced: hybridArmorReduced,
 					targetResistMod:    s.casterTargetResistMod(uint32(schoolMask)),
+					victimResistBonus:  s.server.creatureResistanceBonusByGUID(target.Map, target.InstanceID, targetGUID),
 				}, s.player.SpellPenetration)
 				if resisted > 0 && damage == 0 {
 					// PROC_HIT_FULL_RESIST (createProcHitMask, Unit.cpp:10179):
@@ -28001,6 +28002,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 				hybrid:             isHybridSpell,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    s.casterTargetResistMod(uint32(schoolMask)),
+				victimResistBonus:  s.server.creatureResistanceBonusByGUID(target.Map, target.InstanceID, targetGUID),
 			}, s.player.SpellPenetration)
 			if resisted > 0 && damage == 0 {
 				// PROC_HIT_FULL_RESIST (createProcHitMask, Unit.cpp:10179):
@@ -29042,7 +29044,7 @@ func (s *session) triggeredSpellTableResult(ctx context.Context, spell wotlk.Spe
 				pen = s.player.SpellPenetration
 			}
 			chaosBolt := spell.SpellFamilyName == spellFamilyWarlock && spell.SpellIconID == 3178
-			if checkBinarySpellResist(resistances, uint8(spell.SchoolMask), pen, s.player.Level, targetLevel, chaosBolt, s.casterTargetResistMod(uint32(spell.SchoolMask))) {
+			if checkBinarySpellResist(resistances, uint8(spell.SchoolMask), pen, s.player.Level, targetLevel, chaosBolt, s.casterTargetResistMod(uint32(spell.SchoolMask)), s.server.creatureResistanceBonusByGUID(s.player.Map, s.player.InstanceID, targetGUID)) {
 				return protocol.SpellMissResist
 			}
 		}
@@ -39432,8 +39434,18 @@ func (s *session) meleeSpellHitResult(ctx context.Context, targetGUID uint64, ta
 		}
 	} else {
 		// PvE against creatures (Unit.cpp:12438-12444): diff>10 adds
-		// 1% + (diff-10)*0.4%, else diff*0.1% (percent).
+		// 1% + (diff-10)*0.4%, else diff*0.1% (percent). The base is
+		// GetUnitMissChance (Unit.cpp:2762-2774), whose creature arm
+		// adds (defense - level*5)*0.04% for a bot victim
+		// (GetCreatureDefense, Creature.cpp:3716).
 		missChance = 500
+		if s.server != nil {
+			if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
+				if tm := s.server.findCreatureMotion(tgt.Map, tgt.InstanceID, tgt.GUID); tm != nil {
+					missChance += s.server.creatureDefenseMissBP(tm)
+				}
+			}
+		}
 		if skillDiff > 10 {
 			missChance += 100 + (skillDiff-10)*40
 		} else {
@@ -39923,7 +39935,7 @@ func (s *session) spellTargetMissResult(ctx context.Context, targetGUID uint64, 
 			resistances = tgt.Resistances
 		}
 		chaosBolt := spell.SpellFamilyName == spellFamilyWarlock && spell.SpellIconID == 3178
-		if checkBinarySpellResist(resistances, uint8(spell.SchoolMask), s.player.SpellPenetration, s.player.Level, targetLevel, chaosBolt, s.casterTargetResistMod(uint32(spell.SchoolMask))) {
+		if checkBinarySpellResist(resistances, uint8(spell.SchoolMask), s.player.SpellPenetration, s.player.Level, targetLevel, chaosBolt, s.casterTargetResistMod(uint32(spell.SchoolMask)), s.server.creatureResistanceBonusByGUID(s.player.Map, s.player.InstanceID, targetGUID)) {
 			return protocol.SpellMissResist
 		}
 	}
@@ -40241,6 +40253,10 @@ type spellResistInput struct {
 	// The caster's SPELL_AURA_MOD_TARGET_RESISTANCE (123) aura sum by
 	// (stripped) school misc mask (Unit.cpp:1784-1792).
 	targetResistMod int32
+	// The bot victim's GetCreatureResistanceBonus (Creature.cpp:3720),
+	// added to the victim resistance after penetration
+	// (Unit.cpp:1796-1797). 0 for non-bot victims.
+	victimResistBonus int32
 }
 
 // casterTargetResistMod sums the caster's SPELL_AURA_MOD_TARGET_RESISTANCE
@@ -40365,14 +40381,18 @@ func spellBinaryResistApplies(spell wotlk.Spell) bool {
 // spell penetration; holy template resistance and Chaos Bolt (warlock, icon
 // 3178) template resistance are ignored; the level-based term (+5 per level
 // the victim out-levels the caster, impenetrable) is skipped for binary
-// spells. The npcbot penetration/resistance legs (Unit.cpp:1797-1801) have no
-// Go model.
-func averageResistReduction(resistances [7]uint32, schoolMask uint8, casterPenetration uint32, casterLevel, victimLevel uint8, binary, chaosBolt bool, targetResistMod int32) float64 {
+// spells. The npcbot penetration leg (Unit.cpp:1793-1794) rides
+// casterPenetration; the bot victim resistance bonus (:1796-1797)
+// rides victimResistBonus.
+func averageResistReduction(resistances [7]uint32, schoolMask uint8, casterPenetration uint32, casterLevel, victimLevel uint8, binary, chaosBolt bool, targetResistMod, victimResistBonus int32) float64 {
 	var res float64
 	if schoolMask&2 == 0 && !chaosBolt {
-		// Unit.cpp:1784-1795: the caster's 123-term lands on the template
-		// resistance before penetration is subtracted.
-		eff := int64(minResistanceForMask(resistances, schoolMask)) + int64(targetResistMod) - int64(casterPenetration)
+		// Unit.cpp:1784-1797: the caster's 123-term lands on the template
+		// resistance before penetration is subtracted; the bot
+		// victim's resistance bonus adds after penetration, before
+		// the holy zero and max(0) clamp (:1799-1805 — the holy arm
+		// is the schoolMask&2 gate here).
+		eff := int64(minResistanceForMask(resistances, schoolMask)) + int64(targetResistMod) - int64(casterPenetration) + int64(victimResistBonus)
 		if eff < 0 {
 			eff = 0
 		}
@@ -40397,8 +40417,8 @@ func averageResistReduction(resistances [7]uint32, schoolMask uint8, casterPenet
 // checkBinarySpellResist rolls the full resist for a binary spell, with the
 // average resist reduction as the resist chance. Mirrors the binary branch of
 // WorldObject::MagicSpellHitResult (Object.cpp:2585-2592).
-func checkBinarySpellResist(resistances [7]uint32, schoolMask uint8, casterPenetration uint32, casterLevel, victimLevel uint8, chaosBolt bool, targetResistMod int32) bool {
-	averageResist := averageResistReduction(resistances, schoolMask, casterPenetration, casterLevel, victimLevel, true, chaosBolt, targetResistMod)
+func checkBinarySpellResist(resistances [7]uint32, schoolMask uint8, casterPenetration uint32, casterLevel, victimLevel uint8, chaosBolt bool, targetResistMod, victimResistBonus int32) bool {
+	averageResist := averageResistReduction(resistances, schoolMask, casterPenetration, casterLevel, victimLevel, true, chaosBolt, targetResistMod, victimResistBonus)
 	if averageResist <= 0.0 {
 		return false
 	}
@@ -40459,7 +40479,7 @@ func calcMagicSpellResistance(damage uint32, schoolMask uint8, resistances [7]ui
 		pen = casterPenetration[0]
 	}
 
-	averageResist := averageResistReduction(resistances, schoolMask, pen, casterLevel, victimLevel, input.binary, chaosBolt, input.targetResistMod)
+	averageResist := averageResistReduction(resistances, schoolMask, pen, casterLevel, victimLevel, input.binary, chaosBolt, input.targetResistMod, input.victimResistBonus)
 	if averageResist <= 0.0 {
 		return 0, damage
 	}
@@ -40535,9 +40555,9 @@ func isTwilightBloodbolt(spellID uint32) bool {
 // gate. The per-school ignore-resist percentages and target-resistance
 // modifiers are the caller's per-school values; the sum is clamped to
 // the damage like DamageInfo::ResistDamage clamps each leg.
-func twilightBloodboltResist(damage uint32, resistances [7]uint32, casterLevel, victimLevel uint8, victimIsCreature bool, ignoreShadowPct, ignoreArcanePct, targetResistModShadow, targetResistModArcane int32) (resisted uint32, remainingDamage uint32) {
-	shadowResisted, _ := calcMagicSpellResistance(damage, 0x20, resistances, casterLevel, victimLevel, victimIsCreature, false, ignoreShadowPct, spellResistInput{targetResistMod: targetResistModShadow})
-	arcaneResisted, _ := calcMagicSpellResistance(damage, 0x40, resistances, casterLevel, victimLevel, victimIsCreature, false, ignoreArcanePct, spellResistInput{targetResistMod: targetResistModArcane})
+func twilightBloodboltResist(damage uint32, resistances [7]uint32, casterLevel, victimLevel uint8, victimIsCreature bool, ignoreShadowPct, ignoreArcanePct, targetResistModShadow, targetResistModArcane, victimResistBonus int32) (resisted uint32, remainingDamage uint32) {
+	shadowResisted, _ := calcMagicSpellResistance(damage, 0x20, resistances, casterLevel, victimLevel, victimIsCreature, false, ignoreShadowPct, spellResistInput{targetResistMod: targetResistModShadow, victimResistBonus: victimResistBonus})
+	arcaneResisted, _ := calcMagicSpellResistance(damage, 0x40, resistances, casterLevel, victimLevel, victimIsCreature, false, ignoreArcanePct, spellResistInput{targetResistMod: targetResistModArcane, victimResistBonus: victimResistBonus})
 	resisted = shadowResisted + arcaneResisted
 	if resisted > damage {
 		resisted = damage
@@ -52390,6 +52410,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 				hybrid:             isHybridTick,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    tickCasterTargetResistMod(s.server, tickCaster, key.Map, key.InstanceID, aura),
+				victimResistBonus:  s.server.creatureResistanceBonusByGUID(key.Map, key.InstanceID, key.GUID),
 			}, pen)
 		}
 		if dmg < 1 && resisted == 0 {
@@ -53109,6 +53130,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 				hybrid:             isHybridTick,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    tickCasterTargetResistMod(s.server, tickCaster, key.Map, key.InstanceID, aura),
+				victimResistBonus:  s.server.creatureResistanceBonusByGUID(key.Map, key.InstanceID, key.GUID),
 			}, pen)
 		}
 		if dmg < 1 && resisted == 0 {
@@ -53653,6 +53675,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 				hybrid:             isHybridBurn,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    tickCasterTargetResistMod(s.server, burnCaster, key.Map, key.InstanceID, aura),
+				victimResistBonus:  s.server.creatureResistanceBonusByGUID(key.Map, key.InstanceID, key.GUID),
 			}, pen)
 		}
 		if dmg < 1 && burnResisted == 0 {
@@ -61946,6 +61969,7 @@ func (s *session) handleEffectEnvironmentalDamage(ctx context.Context, spell wot
 				hybrid:             isHybrid,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    s.casterTargetResistMod(uint32(schoolMask)),
+				victimResistBonus:  s.server.creatureResistanceBonus(motion),
 			}, s.player.SpellPenetration)
 		}
 		// Unit::CalcAbsorbResist (Unit.cpp:1839-1857, 1977-2060): the

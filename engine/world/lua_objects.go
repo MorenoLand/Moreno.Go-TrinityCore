@@ -4311,6 +4311,12 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		var victimDefenseSkill uint32
 		if isPlayerVictim && victimSess != nil {
 			victimDefenseSkill = victimSess.defenseSkillValue(false)
+		} else if !isPlayerVictim {
+			// GetCreatureDefense (Creature.cpp:3716) bot-victim arm
+			// of GetDefenseSkillValue (Unit.cpp:2650-2651).
+			if vm := s.server.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID); vm != nil {
+				victimDefenseSkill = s.server.creatureDefense(vm)
+			}
 		}
 		critReductionBP := int32(0)
 		if s.server.creatureCasterCanApplyResilience(motion) {

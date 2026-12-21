@@ -12,6 +12,7 @@ import (
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/config"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/database"
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 const (
@@ -1521,4 +1522,257 @@ func (s *Server) creatureSpellPenetrationByGUID(mapID, instanceID uint32, guid u
 		return s.creatureSpellPenetration(m)
 	}
 	return 0
+}
+
+// creatureDefense mirrors Creature::GetCreatureDefense
+// (Creature.cpp:3716): GetMaxSkillValueForLevel (5*level) without a
+// bot AI, else the bot defense stat (bot_ai.cpp:2696-2701) —
+// mylevel*5 plus the equip defense-rating term, the aura-189
+// CR_DEFENSE_SKILL sum and the SPELL_AURA_MOD_SKILL defense sum.
+// The equip/aura bonus terms have no Go bot model (strip 272
+// deterministic-legs convention), so the bridgeable value is the
+// exact non-bot 5*level and a lower bound for bots. Consumers:
+// GetDefenseSkillValue's bot arm (Unit.cpp:2650-2651) feeding the
+// crit-taken skill arm (:2861), the glancing/crushing arms
+// (:2287, :2310) and the daze ratio (:1535); GetUnitMissChance's
+// creature arm (:2770-2771) via creatureDefenseMissBP.
+func (s *Server) creatureDefense(m *creatureMotion) uint32 {
+	if m == nil {
+		return 0
+	}
+	return m.Level * 5
+}
+
+// creatureDefenseMissBP is GetUnitMissChance's creature arm
+// (Unit.cpp:2770-2771) in basis points: (defense - level*5) * 0.04
+// percent. Non-bots answer exactly 0 (defense is 5*level); a bot's
+// unmodeled defense bonus would raise it.
+func (s *Server) creatureDefenseMissBP(m *creatureMotion) int32 {
+	if m == nil {
+		return 0
+	}
+	return (int32(s.creatureDefense(m)) - int32(m.Level)*5) * 4
+}
+
+// creatureResistanceBonus mirrors Creature::GetCreatureResistanceBonus
+// (Creature.cpp:3720): 0 without a bot AI, else the bot resistance
+// bonus (bot_ai.cpp:2250-2264, read as the min over the mask's
+// schools at :12083-12091). The deterministic legs are uniform
+// across schools — hired bots +level, sphynx +5*level, dreadlord
+// +3*level, dark ranger +2*level (free bots get no base) — so the
+// mask minimum is the value itself; the per-school equip
+// resistance term stays unmodeled. The consumer
+// (CalculateAverageResistReduction, Unit.cpp:1796-1797) adds it to
+// the victim resistance after penetration, before the holy zero
+// and the max(0) clamp.
+func (s *Server) creatureResistanceBonus(m *creatureMotion) int32 {
+	class, _, free, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 0
+	}
+	value := int32(0)
+	if !free {
+		value += int32(m.Level)
+	}
+	switch class {
+	case BotClassObsidianDestroyer:
+		value += int32(m.Level) * 5
+	case BotClassDreadlord:
+		value += int32(m.Level) * 3
+	case BotClassDarkRanger:
+		value += int32(m.Level) * 2
+	}
+	return value
+}
+
+// creatureResistanceBonusByGUID resolves creatureResistanceBonus
+// for a victim known only by GUID (periodic tick pipelines).
+func (s *Server) creatureResistanceBonusByGUID(mapID, instanceID uint32, guid uint64) int32 {
+	if s == nil || guid == 0 {
+		return 0
+	}
+	if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {
+		return s.creatureResistanceBonus(m)
+	}
+	return 0
+}
+
+// creatureComboPoints mirrors Creature::GetCreatureComboPoints
+// (Creature.cpp:3725): 0 without a bot AI, else the bot AI's combo
+// counter (bot_ai.cpp:12297-12300, BOTAI_MISC_COMBO_POINTS). Go has
+// no bot class-AI state, so the counter has no model and the
+// bridgeable value is the exact non-bot 0 (a lower bound for
+// bots). Consumers read it for combo-scaled durations
+// (Object.cpp:2336), the combo-spend cast gate (Spell.cpp:6194),
+// PointsPerComboPoint value folds (SpellInfo.cpp:449) and the
+// Ferocious Bite / Envenom / Eviscerate bot arms
+// (SpellEffects.cpp:514, 583, 644) — all of which already read 0
+// for creature casters in Go.
+func (s *Server) creatureComboPoints(m *creatureMotion) uint8 {
+	return 0
+}
+
+// npcBotAmmoDPSForLevel is bot_ai's AmmoDPSForLevel table
+// (bot_ai.cpp:37-51): {min level, ammo DPS} rows.
+var npcBotAmmoDPSForLevel = [][2]uint32{
+	{1, 1}, {5, 2}, {10, 3}, {15, 4}, {25, 7}, {30, 8}, {37, 12},
+	{44, 15}, {52, 17}, {57, 26}, {62, 43}, {72, 67}, {80, 91},
+}
+
+// creatureAmmoDPS mirrors Creature::GetCreatureAmmoDPS
+// (Creature.cpp:3730): 0 without a bot AI, else the bot ammo DPS
+// (bot_ai.cpp:12302-12315) — the AmmoDPSForLevel row for the bot's
+// level when CanUseAmmo (:12491-12505) holds: hunter/rogue/
+// warrior/dark ranger with a bow, crossbow or gun in the ranged
+// equip slot (BOT_SLOT_RANGED). The ranged item's template class
+// and subclass ride the item-combat-spell cache. Consumers:
+// Creature::CalculateMinMaxDamage's ranged arm
+// (StatSystem.cpp:1154-1159, ammoDPS * attack speed added to the
+// weapon range) and the hunter weapon-damage bot arm
+// (SpellEffects.cpp:722).
+func (s *Server) creatureAmmoDPS(ctx context.Context, m *creatureMotion) float64 {
+	class, _, _, isBot := s.npcBotStatInputs(m)
+	if !isBot {
+		return 0
+	}
+	switch class {
+	case npcBotClassHunter, npcBotClassRogue, npcBotClassWarrior, BotClassDarkRanger:
+	default:
+		return 0
+	}
+	data, ok := s.Features.NPCBots.Get(m.Entry)
+	if !ok {
+		return 0
+	}
+	info := s.getItemCombatSpellInfo(ctx, data.Equips[2])
+	if info == nil || info.class != itemClassWeapon {
+		return 0
+	}
+	switch info.subclass {
+	case itemSubclassWeaponBow, itemSubclassWeaponCrossbow, itemSubclassWeaponGun:
+	default:
+		return 0
+	}
+	for i := len(npcBotAmmoDPSForLevel) - 1; i >= 0; i-- {
+		if m.Level >= npcBotAmmoDPSForLevel[i][0] {
+			return float64(npcBotAmmoDPSForLevel[i][1])
+		}
+	}
+	return float64(npcBotAmmoDPSForLevel[0][1])
+}
+
+// creatureIsTempBot mirrors Creature::IsTempBot (Creature.cpp:3735):
+// a bot AI whose entry is BOT_ENTRY_MIRROR_IMAGE_BM (70552,
+// bot_ai.h:114) — blademaster mirror images. Go has no live bot AI
+// object, so the IsNPCBot template bit plus the entry is the
+// bridge. Engine consumers: the bot honor arm (Player.cpp:6950)
+// and Map::GetPlayersCount's bot count (Map.cpp:3662, no Go
+// LimitBots model); the rest are bot class-AI internals.
+func (s *Server) creatureIsTempBot(m *creatureMotion) bool {
+	return m != nil && m.FlagsExtra&creatureFlagExtraNPCBot != 0 &&
+		m.Entry == npcBotEntryMirrorImage
+}
+
+// castCreatureItemCombatSpells mirrors
+// Creature::CastCreatureItemCombatSpell (Creature.cpp:3745) /
+// bot_ai::CastBotItemCombatSpell (bot_ai.cpp:11099-11144): every
+// equip slot evaluates its ITEM_SPELLTRIGGER_CHANCE_ON_HIT template
+// spells when the hit dealt damage (procVictim &
+// PROC_FLAG_TAKEN_DAMAGE, set pre-absorb at Unit.cpp:1430);
+// weapon-class items only proc from the slot matching the attack
+// type (bot slots mainhand 0 / offhand 1 / ranged 2). The chance
+// chain is the template PPM on the attack time, else ProcChance
+// with the >100 GetWeaponProcChance fallback (Unit.cpp:8285-8294:
+// mainhand attack time * 1.8/1000 — the swing that just landed
+// reads attack-ready in C++ only when its timer expired, which
+// the landed swing itself proves for the main hand; the offhand
+// 1.6 arm needs its own readiness and stays unmodeled). The proc
+// spell casts on the bot itself (bot_ai.cpp:11195), unlike the
+// player twin's victim cast. The enchantment arm
+// (bot_ai.cpp:11200-11266) stays out: Go bot equips are bare item
+// IDs with no enchantment instances. Non-bots answer nothing —
+// the C++ gate is bot_AI presence, bridged by the IsNPCBot bit
+// plus a persisted equips row.
+func (s *Server) castCreatureItemCombatSpells(ctx context.Context, m *creatureMotion, targetGUID uint64, attType protocol.WeaponAttackType, takenDamage bool) {
+	if s == nil || m == nil || !takenDamage || targetGUID == 0 || targetGUID == m.GUID {
+		return
+	}
+	if m.FlagsExtra&creatureFlagExtraNPCBot == 0 {
+		return
+	}
+	if s.Features == nil || s.Features.NPCBots == nil || s.Data == nil {
+		return
+	}
+	// CanUseAttackType disarm gate (bot_ai.cpp:11104, Unit.cpp:2462-2476).
+	switch attType {
+	case protocol.BaseAttack:
+		if m.UnitFlags&unitFlagDisarmed != 0 {
+			return
+		}
+	case protocol.OffAttack:
+		if m.UnitFlags2&unitFlag2DisarmOffhand != 0 {
+			return
+		}
+	case protocol.RangedAttack:
+		if m.UnitFlags2&unitFlag2DisarmRanged != 0 {
+			return
+		}
+	}
+	data, ok := s.Features.NPCBots.Get(m.Entry)
+	if !ok {
+		return
+	}
+	wantSlot := -1
+	switch attType {
+	case protocol.BaseAttack:
+		wantSlot = 0
+	case protocol.OffAttack:
+		wantSlot = 1
+	case protocol.RangedAttack:
+		wantSlot = 2
+	}
+	attackTime := m.AttackTime
+	if attType == protocol.RangedAttack && m.RangedAttackTime != 0 {
+		attackTime = m.RangedAttackTime
+	}
+	for slot := 0; slot < BotInventorySize; slot++ {
+		entry := data.Equips[slot]
+		if entry == 0 {
+			continue
+		}
+		info := s.getItemCombatSpellInfo(ctx, entry)
+		if info == nil {
+			continue
+		}
+		if info.class == itemClassWeapon && slot != wantSlot {
+			continue
+		}
+		for i := 0; i < 5; i++ {
+			sp := info.spells[i]
+			if sp.spellID == 0 || sp.trigger != itemSpellTriggerChanceOnHit {
+				continue
+			}
+			spell, found, err := s.Data.Spell(sp.spellID)
+			if err != nil || !found {
+				continue
+			}
+			// m_extraAttacks + SPELL_EFFECT_ADD_EXTRA_ATTACKS aborts
+			// this item's evaluation (bot_ai.cpp:11173-11174).
+			if m.extraAttacks != 0 && spellHasEffect(spell, spellEffectAddExtraAttacks) {
+				break
+			}
+			var chance float64
+			if sp.ppm != 0 {
+				chance = ppmChancePercent(nil, spell, float32(sp.ppm), attackTime)
+			} else {
+				chance = float64(spell.ProcChance)
+				if chance > 100 {
+					chance = float64(m.AttackTime) * 1.8 / 1000.0
+				}
+			}
+			if rollChancePercent(chance) {
+				s.castCreatureSpellTriggered(ctx, m, sp.spellID, m.GUID)
+			}
+		}
+	}
 }

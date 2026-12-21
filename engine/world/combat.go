@@ -1707,6 +1707,20 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			if !s.server.creatureCanDodge(tm) || (!attackerInFront && !ignoreHitDirection && tm.FlagsExtra&creatureFlagExtraNPCBot != 0) {
 				canDodge = false
 			}
+			// GetCreatureDefense (Creature.cpp:3716) via
+			// GetDefenseSkillValue's bot arm (Unit.cpp:2650-2651):
+			// the crit-taken skill arm (:2861) and crushing min-arm
+			// (:2310) read it, and GetUnitMissChance's creature arm
+			// (:2770-2771) adds (defense - level*5)*0.04% miss.
+			// Non-bot creature defense is 5*level, so both terms
+			// are exact there and lower bounds for bots.
+			victimDefenseSkill = int32(s.server.creatureDefense(tm))
+			victimMissFromDefenseBP = s.server.creatureDefenseMissBP(tm)
+			// No glancing blows on NPCBots or their pets
+			// (Unit.cpp:2273-2275, IsNPCBotOrPet).
+			if tm.FlagsExtra&npcbotCreatureFlagMask != 0 {
+				isPetVictim = true
+			}
 		}
 	}
 	// Unit::GetUnitDodgeChance (Unit.cpp:2676-2681): the whole creature arm
@@ -2871,6 +2885,14 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		if tm := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); tm != nil {
 			if !s.server.creatureCanDodge(tm) || (!attackerInFront && !ignoreHitDirection && tm.FlagsExtra&creatureFlagExtraNPCBot != 0) {
 				canDodge = false
+			}
+			// GetCreatureDefense (Creature.cpp:3716) ranged twin of
+			// the melee arm: crit-taken skill arm (Unit.cpp:2861)
+			// and GetUnitMissChance's creature arm (:2770-2771).
+			victimDefenseSkill = int32(s.server.creatureDefense(tm))
+			victimMissFromDefenseBP = s.server.creatureDefenseMissBP(tm)
+			if tm.FlagsExtra&npcbotCreatureFlagMask != 0 {
+				isPetVictim = true
 			}
 		}
 	}
@@ -6443,7 +6465,7 @@ func meleeCritChanceAgainstBP(attackerLevel, victimLevel uint8, isPlayerVictim b
 	// GetWeaponSkillValue (Unit.cpp:2907); 0 is legitimate (off-hand with
 	// no weapon), so callers always pass a real value here.
 	skillDiff := int32(victimLevel)*5 - attackerWeaponSkill
-	if victimDefenseSkill > 0 && isPlayerVictim {
+	if victimDefenseSkill > 0 {
 		skillDiff = int32(victimDefenseSkill) - attackerWeaponSkill
 	}
 	critChance := int32(500)
@@ -6809,19 +6831,23 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 	if len(modifiers) > 14 {
 		attackerCritAdjustBP = modifiers[14]
 	}
-	// Optional 16th modifier: the player victim's defense skill in skill
+	// Optional 16th modifier: the victim's defense skill in skill
 	// points (Unit::GetDefenseSkillValue, Unit.cpp:2638-2656) — the crit
 	// leg (Unit.cpp:2861) and the crushing min-arm (Unit.cpp:2310-2320)
 	// read defense skill, not 5/level. Absent or 0 keeps the 5/level
-	// model; creature victims never pass it (defense is 5*level there).
+	// model; non-bot creature victims never pass it (defense is
+	// 5*level there), bot victims pass GetCreatureDefense
+	// (Creature.cpp:3716).
 	victimDefenseSkill := int32(0)
 	if len(modifiers) > 15 {
 		victimDefenseSkill = modifiers[15]
 	}
-	// Optional 17th modifier: the player victim's miss chance from
-	// defense (Player::GetMissPercentageFromDefense, StatSystem.cpp:
-	// 729-737) in basis points; absent means none. Creature victims
-	// never pass it (the creature arm is 0 outside NpcBots, :2762).
+	// Optional 17th modifier: the victim's miss chance from defense
+	// in basis points — a player victim's
+	// GetMissPercentageFromDefense (StatSystem.cpp:729-737), a bot
+	// victim's GetUnitMissChance creature arm (Unit.cpp:2770-2771).
+	// Absent means none; non-bot creature victims never pass it
+	// (their arm is exactly 0).
 	victimMissFromDefenseBP := int32(0)
 	if len(modifiers) > 16 {
 		victimMissFromDefenseBP = modifiers[16]
@@ -6868,8 +6894,10 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 		}
 	} else {
 		// PvE against creatures (Unit.cpp:12438-12444): diff>10 adds
-		// 1% + (diff-10)*0.4%, else diff*0.1% (percent).
-		missChance = 500
+		// 1% + (diff-10)*0.4%, else diff*0.1% (percent). The base is
+		// GetUnitMissChance (Unit.cpp:2762-2774), whose creature arm
+		// adds (defense - level*5)*0.04% ([16]/[17] bot leg).
+		missChance = 500 + victimMissFromDefenseBP
 		if skillDiff > 10 {
 			missChance += 100 + (skillDiff-10)*40
 		} else {
@@ -6950,7 +6978,9 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 
 	// 4. Glancing blow: players/pets against higher level mobs; pets can
 	// never be the victim (Unit.cpp:2276-2279:
-	// victim->GetTypeId() != TYPEID_PLAYER && !victim->IsPet()).
+	// victim->GetTypeId() != TYPEID_PLAYER && !victim->IsPet()), and
+	// neither can NPCBots or their pets (Unit.cpp:2273-2275,
+	// IsNPCBotOrPet) — callers fold both into isPetVictim.
 	glancingChance := int32(0)
 	if isPlayerOrPetAttacker && !isPlayerVictim && !isPetVictim && victimLevel > attackerLevel {
 		glancingChance = 600 + (int32(victimLevel)-int32(attackerLevel))*600
@@ -6988,15 +7018,15 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 	// rating lowers crit taken. The attacker side is the weapon skill
 	// ([17] when passed, else 5/level).
 	critSkillDiff := skillDiff
-	if victimDefenseSkill > 0 && isPlayerVictim {
+	if victimDefenseSkill > 0 {
 		critSkillDiff = victimDefenseSkill - attackerWeaponSkill
 	}
 	critChance := int32(500)
 	if isPlayerVictim {
 		critChance -= critSkillDiff * 4
 	} else {
-		critChance -= skillDiff * 12
-		if skillDiff >= 15 {
+		critChance -= critSkillDiff * 12
+		if critSkillDiff >= 15 {
 			critChance -= 300
 		}
 	}
@@ -7046,7 +7076,7 @@ func rollMeleeOutcome(attackerLevel, victimLevel uint8, isPlayerOrPetAttacker, i
 	crushingChance := int32(0)
 	if attackerCanCrush && !attackerNoCrush && attackerLevel >= victimLevel+4 {
 		skillDiff := int32(attackerLevel-victimLevel) * 5
-		if victimDefenseSkill > 0 && isPlayerVictim {
+		if victimDefenseSkill > 0 {
 			capped := victimDefenseSkill
 			if capped > int32(victimLevel)*5 {
 				capped = int32(victimLevel) * 5

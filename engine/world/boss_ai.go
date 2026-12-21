@@ -10450,6 +10450,7 @@ func (s *Server) creatureEffectEnvironmentalDamage(ctx context.Context, m *creat
 				hybrid:             isHybrid,
 				hybridArmorReduced: hybridArmorReduced,
 				targetResistMod:    targetResistMod,
+				victimResistBonus:  s.creatureResistanceBonus(motion),
 			}, s.creatureSpellPenetration(m))
 		}
 		var absorbed uint32
@@ -12157,7 +12158,7 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 	if s == nil || m == nil {
 		return 0, nil
 	}
-	baseDamage, baseLeechDamage, found := creatureSpellDamage(s, spell, m.Level, m.Charmed, nil, m)
+	baseDamage, baseLeechDamage, found := creatureSpellDamage(ctx, s, spell, m.Level, m.Charmed, nil, m)
 	if !found {
 		return 0, nil
 	}
@@ -12204,7 +12205,7 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 		targetBase, targetLeechBase := baseDamage, baseLeechDamage
 		if launch != nil {
 			if ov := launch.overridesForTarget(guid); len(ov) > 0 {
-				if d, ld, ok := creatureSpellDamage(s, spell, m.Level, m.Charmed, ov, m); ok {
+				if d, ld, ok := creatureSpellDamage(ctx, s, spell, m.Level, m.Charmed, ov, m); ok {
 					targetBase, targetLeechBase = d, ld
 				}
 			}
@@ -12346,7 +12347,7 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 					for _, amount := range s.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(m), spellAuraModTargetResistance, 0x40) {
 						modArcane += amount
 					}
-					resisted, damage = twilightBloodboltResist(damage, vs.player.Resistances, uint8(maxUint32(m.Level, 1)), vs.player.Level, false, s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(m), spell, true, 0x20), s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(m), spell, true, 0x40), modShadow, modArcane)
+					resisted, damage = twilightBloodboltResist(damage, vs.player.Resistances, uint8(maxUint32(m.Level, 1)), vs.player.Level, false, s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(m), spell, true, 0x20), s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(m), spell, true, 0x40), modShadow, modArcane, 0)
 				} else {
 					resisted, damage = calcMagicSpellResistance(damage, schoolMask, vs.player.Resistances, uint8(maxUint32(m.Level, 1)), vs.player.Level, false, false, s.creatureIgnoreResistPctForSpell(creatureAuraKeyForMotion(m), spell, true, uint32(schoolMask)), spellResistInput{
 						ignoreResistances:  spell.AttributesEx4&spellAttr4IgnoreResistances != 0,
@@ -12478,7 +12479,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 	if s == nil || m == nil {
 		return 0, nil
 	}
-	baseDamage, baseLeechDamage, found := creatureSpellDamage(s, spell, m.Level, m.Charmed, nil, m)
+	baseDamage, baseLeechDamage, found := creatureSpellDamage(ctx, s, spell, m.Level, m.Charmed, nil, m)
 	if !found {
 		return 0, nil
 	}
@@ -12526,7 +12527,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 		targetBase, targetLeechBase := baseDamage, baseLeechDamage
 		if launch != nil {
 			if ov := launch.overridesForTarget(guid); len(ov) > 0 {
-				if d, ld, ok := creatureSpellDamage(s, spell, m.Level, m.Charmed, ov, m); ok {
+				if d, ld, ok := creatureSpellDamage(ctx, s, spell, m.Level, m.Charmed, ov, m); ok {
 					targetBase, targetLeechBase = d, ld
 				}
 			}
@@ -12660,7 +12661,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 					for _, amount := range s.creatureAuraTypeAmountsByMiscMask(casterKey, spellAuraModTargetResistance, 0x40) {
 						modArcane += amount
 					}
-					resisted, damage = twilightBloodboltResist(damage, resistances, attackerLevel, victimLevel, true, s.creatureIgnoreResistPctForSpell(casterKey, spell, true, 0x20), s.creatureIgnoreResistPctForSpell(casterKey, spell, true, 0x40), modShadow, modArcane)
+					resisted, damage = twilightBloodboltResist(damage, resistances, attackerLevel, victimLevel, true, s.creatureIgnoreResistPctForSpell(casterKey, spell, true, 0x20), s.creatureIgnoreResistPctForSpell(casterKey, spell, true, 0x40), modShadow, modArcane, s.creatureResistanceBonus(victim))
 				} else {
 					resisted, damage = calcMagicSpellResistance(damage, schoolMask, resistances, attackerLevel, victimLevel, true, false, s.creatureIgnoreResistPctForSpell(casterKey, spell, true, uint32(schoolMask)), spellResistInput{
 						ignoreResistances:  spell.AttributesEx4&spellAttr4IgnoreResistances != 0,
@@ -12668,6 +12669,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 						hybrid:             isHybrid,
 						hybridArmorReduced: hybridArmorReduced,
 						targetResistMod:    targetResistMod,
+						victimResistBonus:  s.creatureResistanceBonus(victim),
 					}, s.creatureSpellPenetration(m))
 				}
 			}
