@@ -8625,7 +8625,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if s.server == nil {
 			return []any{nil}, nil
 		}
-		origin := tempSummonOrigin{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID, X: state.X, Y: state.Y, Z: state.Z, O: state.Orientation, Reach: float64(state.CombatReach)}
+		origin := tempSummonOrigin{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID, X: state.X, Y: state.Y, Z: state.Z, O: state.Orientation, Reach: float64(state.CombatReach), ClosePointFallback: true}
 		summoned := s.server.summonTempCreature(ctx, origin, entry, x, y, z, o, uint8(summonType), despawnMs)
 		if summoned == nil {
 			return []any{nil}, nil

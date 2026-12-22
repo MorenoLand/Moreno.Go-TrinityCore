@@ -35,6 +35,13 @@ func (s *Server) storeGameObjectState(state *dynamicGameObjectState) {
 		return
 	}
 	s.objectsMu.Lock()
+	// SetMap (Object.cpp:1833) seats an object on one map only: evict any
+	// prior bucket entry so a re-store under a new instance cannot leave
+	// the GUID live in two registries.
+	delete(s.dynamicGameObjects, state.GUID)
+	for _, states := range s.instanceGameObjects {
+		delete(states, state.GUID)
+	}
 	if state.InstanceID == 0 {
 		if s.dynamicGameObjects == nil {
 			s.dynamicGameObjects = make(map[uint64]*dynamicGameObjectState)
@@ -1077,12 +1084,20 @@ func (s *Server) gameObjectVisibilityRange(mapID, instanceID uint32, guid uint64
 	}
 	s.objectsMu.RUnlock()
 	if st != nil {
-		if override, ok := gameObjectVisibilityOverride(goType, s.gameObjectTemplateLarge(entry, goType)); ok {
-			return override
-		}
-		if farVisible {
-			return maxVisibilityDistance
-		}
+		return s.gameObjectVisibilityRangeForState(mapID, entry, goType, farVisible)
+	}
+	return s.visibilityRangeForMap(mapID)
+}
+
+// gameObjectVisibilityRangeForState is gameObjectVisibilityRange for a
+// state already captured (despawn paths delete the state before the
+// SendObjectDeSpawnAnim fan-out, so the lookup form would miss).
+func (s *Server) gameObjectVisibilityRangeForState(mapID, entry uint32, goType uint8, farVisible bool) float64 {
+	if override, ok := gameObjectVisibilityOverride(goType, s.gameObjectTemplateLarge(entry, goType)); ok {
+		return override
+	}
+	if farVisible {
+		return maxVisibilityDistance
 	}
 	return s.visibilityRangeForMap(mapID)
 }
@@ -1269,6 +1284,7 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	// Resolved before deletion: the ev13 fire below runs after the map
 	// delete, when a fresh resolve would always miss.
 	goObj := s.serverLuaGameObject(context.Background(), guid)
+	despawnRadius := s.gameObjectVisibilityRange(mapID, instanceID, guid)
 	s.objectsMu.Lock()
 	var x, y, z float32
 	var phase uint32
@@ -1331,7 +1347,7 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	// The state was deleted above, so the lookup-based despawn twin would
 	// always miss and fall back instance-wide — fan out from the captured
 	// coordinates instead (SendObjectDeSpawnAnim, Object.cpp:1826).
-	s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase)
+	s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase, despawnRadius)
 	s.broadcastDestroyObjectAt(mapID, instanceID, guid, x, y, z, phase)
 	// Eluna WORLD_EVENT_ON_DELETE_GAMEOBJECT (32): same Delete /
 	// DespawnOrUnsummon twin as the world despawn path above, fired

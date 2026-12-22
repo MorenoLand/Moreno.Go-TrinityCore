@@ -1544,7 +1544,7 @@ func (s *Server) triggerPetOwnerAttacked(ctx context.Context, mapID, instanceID 
 // Returns true when the timer fired and the guardian was unsummoned — the
 // caller must stop driving the motion.
 func (s *Server) checkTempSummonExpiry(ctx context.Context, motion *creatureMotion, now time.Time) bool {
-	if s == nil || motion == nil || motion.TempSummonLifetime <= 0 {
+	if s == nil || motion == nil || (motion.TempSummonLifetime <= 0 && motion.TempSummonExpiresAt.IsZero()) {
 		return false
 	}
 	// The corpse/dead legs (4/5/6) and MANUAL (7) carry no live timer:

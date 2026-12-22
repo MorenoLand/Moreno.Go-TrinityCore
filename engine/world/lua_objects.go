@@ -5251,7 +5251,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 				return nil, err
 			}
 		}
-		origin := tempSummonOrigin{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID, X: state.X, Y: state.Y, Z: state.Z, O: state.Orientation, Reach: 0}
+		origin := tempSummonOrigin{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID, X: state.X, Y: state.Y, Z: state.Z, O: state.Orientation, Reach: 0, Phase: state.PhaseMask, HasPhase: true, ClosePointFallback: true}
 		summoned := srv.summonTempCreature(ctx, origin, entry, x, y, z, o, uint8(summonType), despawnMs)
 		if summoned == nil {
 			return []any{nil}, nil

@@ -2961,7 +2961,7 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 		summonType = uint8(tempSummonTimedDespawn)
 		despawnMs = uint32(duration)
 	}
-	origin := tempSummonOrigin{Map: s.player.Map, InstanceID: s.player.InstanceID, GUID: s.playerGUID, X: s.player.X, Y: s.player.Y, Z: s.player.Z, O: s.player.Orientation, Reach: float64(s.player.CombatReach)}
+	origin := tempSummonOrigin{Map: s.player.Map, InstanceID: s.player.InstanceID, GUID: s.playerGUID, X: s.player.X, Y: s.player.Y, Z: s.player.Z, O: s.player.Orientation, Reach: float64(s.player.CombatReach), CreatedBySpell: spell.ID}
 	// spawnOne mirrors the creature path's spawnOne (boss_ai.go): the
 	// timed/dead-despawn choice, the creator stamp from the funnel, and
 	// the Map::SummonCreature mask bits (summonPropertiesMasks).

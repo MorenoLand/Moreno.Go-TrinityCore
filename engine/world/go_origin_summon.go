@@ -54,7 +54,7 @@ func (s *Server) serverSummonFromGameObject(ctx context.Context, obj *dynamicGam
 	if durationMs > 0 {
 		summonType = uint8(tempSummonTimedDespawn)
 	}
-	origin := tempSummonOrigin{Map: obj.Map, InstanceID: obj.InstanceID, GUID: obj.GUID, X: obj.X, Y: obj.Y, Z: obj.Z, O: obj.Orientation, Phase: obj.PhaseMask, HasPhase: true}
+	origin := tempSummonOrigin{Map: obj.Map, InstanceID: obj.InstanceID, GUID: obj.GUID, X: obj.X, Y: obj.Y, Z: obj.Z, O: obj.Orientation, Phase: obj.PhaseMask, HasPhase: true, CreatedBySpell: spell.ID}
 	// GetRandomPoint (Object.cpp:1422) for the GO caster: non-unit, so
 	// collision height and hover offset are both 0.
 	randomPoint := func(cx, cy, cz float32, dist float32) (float32, float32, float32) {
@@ -71,7 +71,7 @@ func (s *Server) serverSummonFromGameObject(ctx context.Context, obj *dynamicGam
 		}
 		entry := uint32(eff.MiscValue)
 		props, found, err := s.Data.SummonProperties(uint32(eff.MiscValueB))
-		if err != nil || !found {
+		if err != nil || !found || !summonControlKnown(props) {
 			continue
 		}
 		// No unit caster: the VEHICLE-control and PUPPET arms, and the

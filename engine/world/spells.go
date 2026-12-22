@@ -836,6 +836,20 @@ func summonPropertiesMasks(props wotlk.SummonProperties) (guardian, minion bool)
 	return guardian, guardian
 }
 
+// summonControlKnown is Map::SummonCreature's Control switch gate
+// (Object.cpp:1895-1937): PET/PUPPET/VEHICLE/WILD/ALLY/UNK mint a
+// summon, every other Control returns nullptr before any spawn. The
+// creature spell path already drops unknown controls in its default
+// arm; the player and gameobject paths gate on this instead of
+// routing an unknown control into the permanent-pet summon.
+func summonControlKnown(props wotlk.SummonProperties) bool {
+	switch props.Control {
+	case summonCategoryWild, summonCategoryAlly, summonCategoryPet, summonCategoryPuppet, summonCategoryVehicle, summonCategoryUnk:
+		return true
+	}
+	return false
+}
+
 // summonPropsNeedsTemp reports whether a SummonProperties row takes a
 // Map::SummonCreature temp summon on the player path instead of the
 // guardian/pet row: the VEHICLE and PUPPET controls, and under
@@ -19652,7 +19666,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 								}
 							}
 						}
-						if summonPropsKnown && summonTitle != summonTitleTotem && summonTitle != summonTitleLightwell {
+						if summonPropsKnown && summonControlKnown(summonProps) && summonTitle != summonTitleTotem && summonTitle != summonTitleLightwell {
 							if summonPropsNeedsTemp(summonProps) {
 								if guid := s.handleSummonTypeTemp(effCtx, spell, eff, sessionDestSnapshotAt(sessionDestSnapshots, effectIndex), summonProps); guid != 0 {
 									s.sendSummonObjectLog(spellID, eff.Effect, guid)
@@ -33034,7 +33048,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 						}
 					}
 				}
-				if summonPropsKnown && summonTitle != summonTitleTotem && summonTitle != summonTitleLightwell {
+				if summonPropsKnown && summonControlKnown(summonProps) && summonTitle != summonTitleTotem && summonTitle != summonTitleLightwell {
 					if summonPropsNeedsTemp(summonProps) {
 						if guid := s.handleSummonTypeTemp(ctx, spell, eff, sessionDestSnapshotAt(triggeredDestSnapshots, effectIndex), summonProps); guid != 0 {
 							s.sendSummonObjectLog(spellID, eff.Effect, guid)

@@ -93,6 +93,9 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 	if !luaTrue && s.server.smartFireAreaTrigger(ctx, s, triggerID) {
 		return true
 	}
+	if !luaTrue && s.handleAncientLeafAreaTrigger(ctx, triggerID) {
+		return true
+	}
 
 	wdb := s.server.WorldStore.DB
 	if wdb == nil {
@@ -253,4 +256,45 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 
 	s.debug("areatrigger handled", "account", s.accountName, "trigger", triggerID)
 	return true
+}
+
+// handleAncientLeafAreaTrigger is at_ancient_leaf (zone_felwood.cpp:52-72),
+// the sole Map::SummonCreatureGroup caller: bound through
+// areatrigger_scripts like the SmartTrigger rows, it summons the ancients
+// group (CREATURE_GROUP_ANCIENTS 1) on the player's map when quest 7632
+// (Ancient Leaf) is complete or rewarded, unless Vartrus/Stoma/Hastat is
+// already within 50 yards — that already-spawned arm is the only true
+// return (vetoing the quest/tavern arms below, MiscHandler.cpp:678-679);
+// GM-mode and dead players return false, and the summon arm itself also
+// returns false so the remaining arms still run.
+func (s *session) handleAncientLeafAreaTrigger(ctx context.Context, triggerID uint32) bool {
+	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.player == nil {
+		return false
+	}
+	var bound int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx,
+		"SELECT COUNT(*) FROM areatrigger_scripts WHERE id = ? AND ScriptName = 'at_ancient_leaf'", triggerID).Scan(&bound); err != nil || bound == 0 {
+		return false
+	}
+	if sessionIsGameMasterOn(s) || s.isDeadOrGhost() {
+		return false
+	}
+	status, _ := s.characterQuestStatus(ctx, 7632)
+	if status != questStatusComplete && status != questStatusRewarded {
+		return false
+	}
+	s.server.motionMu.Lock()
+	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
+		if motion.Entry != 14524 && motion.Entry != 14525 && motion.Entry != 14526 {
+			continue
+		}
+		dx, dy, dz := float64(motion.X-s.player.X), float64(motion.Y-s.player.Y), float64(motion.Z-s.player.Z)
+		if dx*dx+dy*dy+dz*dz <= 50*50 {
+			s.server.motionMu.Unlock()
+			return true
+		}
+	}
+	s.server.motionMu.Unlock()
+	s.server.summonMapCreatureGroup(ctx, s.player.Map, s.player.InstanceID, 1)
+	return false
 }

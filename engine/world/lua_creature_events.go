@@ -82,6 +82,17 @@ type tempSummonOrigin struct {
 	// origin-based spawns keep the summoner phase.
 	Phase    uint32
 	HasPhase bool
+	// CreatedBySpell is Map::SummonCreature's spellId leg
+	// (Object.cpp:1982): UNIT_CREATED_BY_SPELL stamped before
+	// InitStats/AddToMap. Spell summon paths set it; the Lua
+	// WorldObject::SummonCreature bridges leave 0, the C++ default.
+	CreatedBySpell uint32
+	// ClosePointFallback marks the WorldObject::SummonCreature float
+	// overload (Object.cpp:2056-2063): only its callers (the Lua
+	// SummonCreature/SpawnCreature bridges) take the zero-xyz close
+	// point and zero-o orientation fallbacks. Map::SummonCreature and
+	// the Position overload summon at the exact position given.
+	ClosePointFallback bool
 }
 
 // summonOriginFromMotion snapshots a creature summoner under motionMu.
@@ -121,7 +132,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 	// x, y, and z are all 0, and to the summoner's orientation when
 	// o is 0 (anubarak's scarab arm passes the 4-arg default
 	// o=0.0f intending exactly this).
-	if x == 0 && y == 0 && z == 0 {
+	if origin.ClosePointFallback && x == 0 && y == 0 && z == 0 {
 		// GetClosePoint(x,y,z,GetCombatReach()) ->
 		// GetNearPoint(nullptr,x,y,z,R,O) -> GetNearPoint2D adds
 		// effectiveReach (R) on top of distance2d (R): 2*R in facing
@@ -131,7 +142,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 		x, y = s.sweepNearPointLOS(mapID, sx, sy, sz, float32(2*reach), summonerO)
 		z = sz
 	}
-	if o == 0 {
+	if origin.ClosePointFallback && o == 0 {
 		o = summonerO
 	}
 	var walkSpeed, runSpeed float64 = 1.0, 1.14286
@@ -174,6 +185,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 		}
 	}
 	s.motionMu.Lock()
+	summoned.CreatedBySpell = origin.CreatedBySpell
 	summoned.OwnerGUID = ownerGUID
 	summoned.CreatedByGUID = ownerGUID // TempSummon::InitStats (TemporarySummon.cpp:356): creator is the owner
 	summoned.IsTempSummon = true
@@ -203,9 +215,14 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 	// duration for the corpse timer checkDeadTempSummon starts at
 	// death, and CORPSE_DESPAWN (4) / DEAD_DESPAWN (6) / MANUAL (7)
 	// carry no live timer.
-	if despawnMs > 0 {
+	if despawnMs > 0 || summonType <= 3 {
 		summoned.TempSummonLifetime = time.Duration(despawnMs) * time.Millisecond
 		if summonType <= 3 {
+			// A timed-family type with a zero duration unsummons on
+			// the first TempSummon::Update tick (m_timer 0 <= diff,
+			// TemporarySummon.cpp:80-168): SetTempSummonType after
+			// InitStats (Object.cpp:2048) keeps the zero timer, so
+			// the expiry arms at spawn even when despawnMs is 0.
 			summoned.TempSummonExpiresAt = time.Now().Add(summoned.TempSummonLifetime)
 		}
 	}
@@ -219,6 +236,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 		Scale: stats.Scale, Mana: stats.Mana,
 		FlagsExtra: stats.FlagsExtra, TypeFlags: stats.TypeFlags,
 		WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)),
+		CreatedBySpell: origin.CreatedBySpell,
 	}
 	s.motionMu.Unlock()
 	// Temp-summon phase (WorldObject::GetPhaseMaskForSpawn): a creature
@@ -363,6 +381,49 @@ func (s *Server) summonCreatureGroup(ctx context.Context, motion *creatureMotion
 	return out
 }
 
+// summonMapCreatureGroup is Map::SummonCreatureGroup (Object.cpp:2009-2019):
+// the summonerType 2 (SUMMONER_TYPE_MAP, ObjectMgr.h:66) rows keyed by map
+// id, summoned with nullptr properties, no summoner, and itr->time as the
+// Map::SummonCreature duration — so phase is PHASEMASK_NORMAL, no owner or
+// creator stamps, no InitSummon JustSummoned/IsSummonedBy hooks, and the
+// TempSummon ctor's MANUAL_DESPAWN converts in InitStats to TIMED_DESPAWN
+// (2) when the row time is positive, DEAD_DESPAWN (6) otherwise
+// (TemporarySummon.cpp:180-188). The row summonType column is not read on
+// this path (C++ passes only entry/pos/time). Successes collect into the
+// returned list, the C++ out-param twin; no rows yields nil.
+func (s *Server) summonMapCreatureGroup(ctx context.Context, mapID, instanceID, groupID uint32) []*creatureMotion {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return nil
+	}
+	rows, err := s.WorldStore.DB.QueryContext(ctx,
+		"SELECT entry, position_x, position_y, position_z, orientation, summonTime FROM creature_summon_groups WHERE summonerId = ? AND summonerType = 2 AND groupId = ?",
+		mapID, groupID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	origin := tempSummonOrigin{Map: mapID, InstanceID: instanceID, Phase: 1, HasPhase: true}
+	var out []*creatureMotion
+	for rows.Next() {
+		var entry int64
+		var x, y, z, o float64
+		var summonTime int64
+		if err := rows.Scan(&entry, &x, &y, &z, &o, &summonTime); err != nil {
+			continue
+		}
+		summonType := uint8(tempSummonDeadDespawn)
+		var despawnMs uint32
+		if summonTime > 0 {
+			summonType = uint8(tempSummonTimedDespawn)
+			despawnMs = uint32(summonTime)
+		}
+		if summoned := s.summonTempCreature(ctx, origin, uint32(entry), float32(x), float32(y), float32(z), float32(o), summonType, despawnMs); summoned != nil {
+			out = append(out, summoned)
+		}
+	}
+	return out
+}
+
 // spawnCreatureFromOrigin is the WorldObject::SpawnCreature
 // (WorldObjectMethods.h) twin behind the SpawnCreature bridge on the
 // creature, player, and gameobject surfaces: it shares summonTempCreature
@@ -417,6 +478,7 @@ func (s *Server) spawnCreatureFromOrigin(ctx context.Context, origin tempSummonO
 			despawnMs = despawnSecs * 1000
 		}
 	}
+	origin.ClosePointFallback = true
 	return s.summonTempCreature(ctx, origin, entry, x, y, z, o, uint8(spawnType-1), despawnMs), nil
 }
 
@@ -6220,7 +6282,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				return nil, err
 			}
 		}
-		summoned := s.summonTempCreature(ctx, s.summonOriginFromMotion(motion), entry, x, y, z, o, uint8(summonType), despawnMs)
+		origin := s.summonOriginFromMotion(motion)
+		origin.ClosePointFallback = true
+		summoned := s.summonTempCreature(ctx, origin, entry, x, y, z, o, uint8(summonType), despawnMs)
 		if summoned == nil {
 			return []any{nil}, nil
 		}

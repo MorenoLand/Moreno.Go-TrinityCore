@@ -689,6 +689,7 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			// on the create block like players do.
 			spawn.UnitFlags = foldPetInCombatFlag(motion.UnitFlags, s.unitPetInCombatFlag(state.Map, state.InstanceID, motion.GUID, motion))
 			spawn.CreatedByGUID = motion.CreatedByGUID
+			spawn.CreatedBySpell = motion.CreatedBySpell
 			spawn.OwnerGUID = motionOwnerGUID(motion)
 			if motion.Charmed {
 				spawn.CharmerGUID = motion.CharmerGUID
@@ -717,6 +718,7 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		// the create block like players do.
 		spawn.UnitFlags = foldPetInCombatFlag(motion.UnitFlags, s.unitPetInCombatFlag(state.Map, state.InstanceID, motion.GUID, motion))
 		spawn.CreatedByGUID = motion.CreatedByGUID
+		spawn.CreatedBySpell = motion.CreatedBySpell
 		spawn.OwnerGUID = motionOwnerGUID(motion)
 		if motion.Charmed {
 			spawn.CharmerGUID = motion.CharmerGUID

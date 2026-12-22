@@ -1226,16 +1226,11 @@ func (s *Server) despawnDynamicSpellObject(guid uint64) {
 	// DestroyForNearbyPlayers leg sends SMSG_DESTROY_OBJECT.
 	packet := protocol.NewBuffer(8)
 	packet.WriteU64(object.GUID)
-	if object.PhaseMask != 0 {
-		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
-		s.broadcastDestroyObjectAt(object.Map, object.InstanceID, object.GUID, object.X, object.Y, object.Z, object.PhaseMask)
-	} else {
-		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, nil)
-		destroyBuf := protocol.NewBuffer(9)
-		destroyBuf.WriteU64(object.GUID)
-		destroyBuf.WriteU8(0)
-		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, nil)
-	}
+	// A 0 phase reads as PHASEMASK_NORMAL in the phase form, matching
+	// the dynobj's stamped phase; the nil-source form skipped the
+	// MessageDistDeliverer phase leg entirely.
+	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
+	s.broadcastDestroyObjectAt(object.Map, object.InstanceID, object.GUID, object.X, object.Y, object.Z, object.PhaseMask)
 	// DynamicObject::RemoveFromWorld (DynamicObject.cpp:63-83): the dynobj's
 	// own aura is removed, which strips it from every target
 	// (Aura::_Remove) — target auras never linger past the dynobj.

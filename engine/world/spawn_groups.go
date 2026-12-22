@@ -446,7 +446,8 @@ func (s *Server) spawnGroupSpawn(ctx context.Context, db *sql.DB, mapID, instanc
 			if !force {
 				continue
 			}
-			s.broadcastGameObjectDespawn(mapID, gameObjectGUID(m.SpawnID, m.Entry))
+			guid := gameObjectGUID(m.SpawnID, m.Entry)
+			s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, m.X, m.Y, m.Z, m.PhaseMask, s.gameObjectVisibilityRange(mapID, instanceID, guid))
 		}
 		count++
 	}
@@ -483,7 +484,8 @@ func (s *Server) spawnGroupDespawn(ctx context.Context, db *sql.DB, mapID, insta
 		}
 		if wasActive {
 			count++
-			s.broadcastGameObjectDespawn(mapID, gameObjectGUID(m.SpawnID, m.Entry))
+			guid := gameObjectGUID(m.SpawnID, m.Entry)
+			s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, m.X, m.Y, m.Z, m.PhaseMask, s.gameObjectVisibilityRange(mapID, instanceID, guid))
 		}
 	}
 	s.spawnGroupSetActive(mapID, instanceID, tmpl, false)

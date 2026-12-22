@@ -5861,7 +5861,9 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				summonType = uint8(tempSummonTimedDespawn)
 				despawnMs = uint32(duration)
 			}
-			summoned := s.summonTempCreature(ctx, s.summonOriginFromMotion(m), entry, x, y, z, m.Orientation, summonType, despawnMs)
+			origin := s.summonOriginFromMotion(m)
+			origin.CreatedBySpell = spell.ID
+			summoned := s.summonTempCreature(ctx, origin, entry, x, y, z, m.Orientation, summonType, despawnMs)
 			if summoned == nil {
 				return nil
 			}
@@ -6206,7 +6208,9 @@ func (s *Server) creatureEffectSummonPet(ctx context.Context, m *creatureMotion,
 			summonType = uint8(tempSummonTimedDespawn)
 			despawnMs = uint32(duration)
 		}
-		summoned := s.summonTempCreature(ctx, s.summonOriginFromMotion(m), entry, baseX, baseY, baseZ, m.Orientation, summonType, despawnMs)
+		origin := s.summonOriginFromMotion(m)
+		origin.CreatedBySpell = spell.ID
+		summoned := s.summonTempCreature(ctx, origin, entry, baseX, baseY, baseZ, m.Orientation, summonType, despawnMs)
 		if summoned == nil {
 			continue
 		}

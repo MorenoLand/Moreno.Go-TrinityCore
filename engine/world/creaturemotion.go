@@ -852,6 +852,7 @@ type creatureMotion struct {
 
 	OwnerGUID           uint64
 	CreatedByGUID       uint64    // UNIT_FIELD_CREATEDBY (Unit.h:1149): the summoner/owner GUID, script-settable via SetCreatorGUID; seeded by summonTempCreature from the summoner (TempSummon::InitStats, TemporarySummon.cpp:356), 0 = Empty otherwise
+	CreatedBySpell      uint32    // UNIT_CREATED_BY_SPELL (Object.cpp:1982): the summoning spell id, 0 for non-spell summons
 	ObjectSlots         [4]uint64 // Unit::m_ObjectSlot[4] (Unit.h): the GUIDs of the game objects summoned by SPELL_EFFECT_SUMMON_OBJECT_SLOT1-4 on this creature, mirroring the player ObjectSlots twin (player_state.go)
 	CharmerGUID         uint64
 	CritterGUID         uint64 // UNIT_FIELD_CRITTER mirror (Unit.h:1156): the vanity-critter GUID, script-settable via SetCritterGUID; creatures carry none unless a script sets one.
@@ -3693,6 +3694,9 @@ func (s *Server) storeCreatureMotion(mapID, instanceID uint32, guid uint64, moti
 		return
 	}
 	s.motionMu.Lock()
+	if motion.Map != mapID || motion.InstanceID != instanceID {
+		delete(s.motionMapLocked(motion.Map, motion.InstanceID), guid)
+	}
 	motion.Map, motion.InstanceID = mapID, instanceID
 	s.motionMapLocked(mapID, instanceID)[guid] = motion
 	s.motionMu.Unlock()

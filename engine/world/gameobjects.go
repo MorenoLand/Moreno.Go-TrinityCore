@@ -1269,7 +1269,7 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 			// GO_JUST_DEACTIVATED has no Go analog; the instance copy is
 			// hidden and a despawn goes out to viewers.
 			s.server.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, guid, true)
-			s.server.broadcastGameObjectDespawn(goState.Map, guid)
+			s.server.broadcastGameObjectDespawnInInstance(goState.Map, goState.InstanceID, guid)
 		}
 		// The C++ TRAP arm re-arms m_cooldownTime with the template cooldown
 		// or a 4-second default (GameObject.cpp:1543); admitGameObjectUse only
@@ -1358,7 +1358,7 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 				s.server.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, guid)
 			} else {
 				s.server.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, guid, true)
-				s.server.broadcastGameObjectDespawn(goState.Map, guid)
+				s.server.broadcastGameObjectDespawnInInstance(goState.Map, goState.InstanceID, guid)
 			}
 		}
 
@@ -2217,7 +2217,7 @@ func (s *Server) broadcastGameObjectDespawn(mapID uint32, guid uint64) {
 	s.broadcastToVisibleSetForGameObjectOnMap(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), buf.Bytes(), mapID, guid)
 }
 
-func (s *Server) broadcastGameObjectDespawnAt(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32) {
+func (s *Server) broadcastGameObjectDespawnAt(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32, radius float64) {
 	if s == nil {
 		return
 	}
@@ -2225,9 +2225,14 @@ func (s *Server) broadcastGameObjectDespawnAt(mapID, instanceID uint32, guid uin
 	buf.WriteU64(guid)
 	// SendObjectDeSpawnAnim (Object.cpp:1826) fans out through the GO's
 	// own SendMessageToSet, so the despawn keys on the GO's stamped phase
-	// (0 reads as PHASEMASK_NORMAL in the phase form); callers capture it
-	// before deleting the state.
-	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), buf.Bytes(), mapID, instanceID, x, y, z, phase)
+	// (0 reads as PHASEMASK_NORMAL in the phase form) and its
+	// GetVisibilityRange (Large/Infinite/far-visible overrides included,
+	// Object.cpp:1534-1542); callers capture both before deleting the
+	// state. A non-positive radius reads as the map range.
+	if radius <= 0 {
+		radius = s.visibilityRangeForMap(mapID)
+	}
+	s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), buf.Bytes(), mapID, instanceID, x, y, z, radius, phase)
 }
 
 // broadcastDestroyObjectAt is the DestroyForNearbyPlayers leg of
@@ -2886,8 +2891,19 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 	var spellID uint32
 	var fishingHandled bool
 	var goType uint8
+	var entry uint32
+	var farVisible bool
 	removed := false
-	if dyn, ok := s.dynamicGameObjects[guid]; ok && dyn != nil {
+	dyn, ok := s.dynamicGameObjects[guid]
+	if !ok || dyn == nil {
+		for _, states := range s.instanceGameObjects {
+			if st := states[guid]; st != nil {
+				dyn, ok = st, true
+				break
+			}
+		}
+	}
+	if ok && dyn != nil {
 		mapID = dyn.Map
 		instanceID = dyn.InstanceID
 		x, y, z = dyn.X, dyn.Y, dyn.Z
@@ -2896,6 +2912,8 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		spellID = dyn.SpellID
 		fishingHandled = dyn.FishingHandled
 		goType = dyn.Type
+		entry = dyn.Entry
+		farVisible = dyn.FarVisible
 		removed = true
 		if dyn.AutoCloseTimer != nil {
 			dyn.AutoCloseTimer.Stop()
@@ -2904,6 +2922,9 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 			dyn.DespawnTimer.Stop()
 		}
 		delete(s.dynamicGameObjects, guid)
+		if bucket := s.instanceGameObjects[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; bucket != nil {
+			delete(bucket, guid)
+		}
 	}
 	s.objectsMu.Unlock()
 
@@ -2928,7 +2949,7 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		}
 	}
 	if removed {
-		s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase)
+		s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase, s.gameObjectVisibilityRangeForState(mapID, entry, goType, farVisible))
 		s.broadcastDestroyObjectAt(mapID, instanceID, guid, x, y, z, phase)
 	} else {
 		s.broadcastGameObjectDespawn(mapID, guid)

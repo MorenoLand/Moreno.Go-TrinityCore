@@ -123,6 +123,7 @@ func (s *session) registerPetMotion(ctx context.Context, petGUID uint64, petID u
 	// fireCreatureSpawned mirrors JustRespawned (reset + spawn, both
 	// binding families); the summon fires after the unlock since Lua
 	// handlers lock motionMu on demand.
+	s.server.triggerInstanceCreatureCreate(motion)
 	s.server.fireCreatureSpawned(ctx, motion)
 	s.server.fireCreaturePetSummoned(ctx, motion, s.luaPlayer())
 }
