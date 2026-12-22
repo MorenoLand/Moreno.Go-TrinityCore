@@ -1147,7 +1147,14 @@ func (s *Server) creatureFriendlyToTarget(m *creatureMotion, targetGUID uint64) 
 		})
 	}
 	if tm := s.findCreatureMotion(m.Map, m.InstanceID, targetGUID); tm != nil {
-		return s.isFriendlyFaction(m.Faction, playerPos{FactionTemplate: tm.Faction})
+		if creatureSameOwner(m, targetGUID, tm, nil) {
+			return true
+		}
+		// Creature-vs-creature with no affecting player on the
+		// reacting side is the common check alone (Object.cpp:
+		// 2826-2839); isFriendlyFaction would take the
+		// player-reputation branch on a synthetic race-0 position.
+		return s.creatureTemplateFriendlyTo(m.Faction, tm.Faction)
 	}
 	return false
 }

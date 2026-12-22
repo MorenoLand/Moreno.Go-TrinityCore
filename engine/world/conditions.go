@@ -1917,8 +1917,8 @@ func (s *session) relationToMeets(ctx context.Context, u1, u2 conditionUnit, rel
 // returning the full ReputationRank (SharedDefines.h:209-220: HATED 0,
 // HOSTILE 1, UNFRIENDLY 2, NEUTRAL 3, FRIENDLY 4, HONORED 5, REVERED 6,
 // EXALTED 7). Self and charmer/owner-or-self identity are always friendly;
-// the forced-reputation arm (SPELL_AURA_FORCE_REACTION) has no Go model;
-// the duel/group/FFA_PVP player-controlled arms and the
+// the forced-reputation arm (SPELL_AURA_FORCE_REACTION) runs in the
+// directional helpers; the duel/group/FFA_PVP player-controlled arms and the
 // UNIT_FLAG2_IGNORE_REPUTATION check cannot fire here — endpoints are
 // always player (0) versus creature (1), and Go models no creature FFA or
 // ignore-reputation state.
@@ -1965,19 +1965,35 @@ func (s *session) playerToCreatureRank(player playerPos, creature conditionUnit)
 	if !found {
 		return s.fallbackReactionRank(creature.faction, player.Race)
 	}
+	// Forced rank (Object.cpp:2720-2727): the reacting player's
+	// SPELL_AURA_FORCE_REACTION rank against the target faction
+	// decides before every other arm.
+	if player.Sess != nil {
+		if rank, forced := player.Sess.forcedReactionRank(tpl.Faction); forced {
+			return rank
+		}
+	}
+	// The contested/at-war binary (Object.cpp:2763-2785) runs only
+	// when BOTH units are player-controlled; against a wild creature
+	// the reaction falls through to GetFactionReactionTo with the
+	// player's template as the reacting side (Object.cpp:2790).
 	controlled := procActorIsPlayerGUID(creature.ownerGUID) || procActorIsPlayerGUID(creature.charmerGUID)
-	if controlled && tpl.Flags&0x00001000 != 0 && player.Sess != nil && player.Sess.contestedPvPActive(time.Now()) { // FACTION_TEMPLATE_FLAG_CONTESTED_GUARD (DBCEnums.h:320)
+	if controlled {
 		if rep, ok, err := s.server.Data.Reputation(tpl.Faction, player.Race, player.Class); err == nil && ok && rep.ReputationList >= 0 {
-			return 1 // REP_HOSTILE
+			if tpl.Flags&0x00001000 != 0 && player.Sess != nil && player.Sess.contestedPvPActive(time.Now()) { // FACTION_TEMPLATE_FLAG_CONTESTED_GUARD (DBCEnums.h:320)
+				return 1 // REP_HOSTILE
+			}
+			if saved, has := player.Reputations[tpl.Faction]; has && saved.Flags&factionFlagAtWar != 0 {
+				return 1 // REP_HOSTILE
+			}
+			return 4 // REP_FRIENDLY
 		}
 	}
-	if rep, ok, err := s.server.Data.Reputation(tpl.Faction, player.Race, player.Class); err == nil && ok && rep.ReputationList >= 0 {
-		if saved, has := player.Reputations[tpl.Faction]; has && saved.Flags&factionFlagAtWar != 0 {
-			return 1 // REP_HOSTILE
-		}
-		return 4 // REP_FRIENDLY
+	playerTpl, found := s.factionTemplateEntry(player.FactionTemplate)
+	if !found {
+		return 3 // REP_NEUTRAL — null reacting template (Object.cpp:2797-2799)
 	}
-	return s.factionTemplateCommonRank(tpl, player.FactionTemplate)
+	return s.factionTemplateCommonRank(playerTpl, tpl)
 }
 
 // creatureToPlayerRank ports the creature->player direction, which is the
@@ -1989,6 +2005,14 @@ func (s *session) creatureToPlayerRank(creatureFaction uint32, player playerPos)
 	tpl, found := s.factionTemplateEntry(creatureFaction)
 	if !found {
 		return 3 // REP_NEUTRAL — null faction template entry (Object.cpp:2797-2799)
+	}
+	// Forced rank (Object.cpp:2728-2733): with no affecting player on
+	// the creature side, the target player's forced rank against the
+	// creature faction decides before the GetFactionReactionTo tail.
+	if player.Sess != nil {
+		if rank, forced := player.Sess.forcedReactionRank(tpl.Faction); forced {
+			return rank
+		}
 	}
 	if tpl.Flags&0x00001000 != 0 && player.Sess != nil && player.Sess.contestedPvPActive(time.Now()) { // FACTION_TEMPLATE_FLAG_CONTESTED_GUARD (DBCEnums.h:320)
 		return 1 // REP_HOSTILE
@@ -2006,7 +2030,11 @@ func (s *session) creatureToPlayerRank(creatureFaction uint32, player playerPos)
 		}
 		return rank
 	}
-	return s.factionTemplateCommonRank(tpl, player.FactionTemplate)
+	playerTpl, found := s.factionTemplateEntry(player.FactionTemplate)
+	if !found {
+		return 3 // REP_NEUTRAL — null target template (Object.cpp:2800-2803)
+	}
+	return s.factionTemplateCommonRank(tpl, playerTpl)
 }
 
 // factionTemplateEntry looks up a FactionTemplate row, failing closed to the
@@ -2025,18 +2053,14 @@ func (s *session) factionTemplateEntry(faction uint32) (wotlk.FactionTemplate, b
 // factionTemplateCommonRank ports the common faction based check tail of
 // WorldObject::GetFactionReactionTo (Object.cpp:2826-2842) using
 // FactionTemplateEntry::IsHostileTo/IsFriendlyTo (DBCStructure.h:697-722).
-func (s *session) factionTemplateCommonRank(creatureTpl wotlk.FactionTemplate, playerFaction uint32) uint32 {
-	playerTpl, found := s.factionTemplateEntry(playerFaction)
-	if !found {
-		return s.fallbackReactionRank(creatureTpl.ID, 0)
-	}
-	if factionTemplateHostileTo(creatureTpl, playerTpl) {
+func (s *session) factionTemplateCommonRank(fromTpl, toTpl wotlk.FactionTemplate) uint32 {
+	if factionTemplateHostileTo(fromTpl, toTpl) {
 		return 1 // REP_HOSTILE
 	}
-	if factionTemplateFriendlyTo(creatureTpl, playerTpl) || factionTemplateFriendlyTo(playerTpl, creatureTpl) {
+	if factionTemplateFriendlyTo(fromTpl, toTpl) || factionTemplateFriendlyTo(toTpl, fromTpl) {
 		return 4 // REP_FRIENDLY
 	}
-	if creatureTpl.Flags&0x00002000 != 0 { // FACTION_TEMPLATE_FLAG_HOSTILE_BY_DEFAULT (DBCEnums.h:321)
+	if fromTpl.Flags&0x00002000 != 0 { // FACTION_TEMPLATE_FLAG_HOSTILE_BY_DEFAULT (DBCEnums.h:321)
 		return 1 // REP_HOSTILE
 	}
 	return 3 // REP_NEUTRAL

@@ -4999,8 +4999,14 @@ func (s *Server) creatureNeutralToAll(faction uint32) bool {
 		return false
 	}
 	tpl, found, err := s.Data.FactionTemplate(faction)
-	if err != nil || !found {
+	if err != nil {
 		return false
+	}
+	if !found {
+		// Absent id in a loaded store is C++'s null template, which
+		// reads neutral everywhere else (Object.cpp:2797-2803); the
+		// unchecked deref at :2868 has no defined behavior to match.
+		return true
 	}
 	if tpl.Faction == 0 {
 		return true

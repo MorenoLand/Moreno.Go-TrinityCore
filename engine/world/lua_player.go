@@ -2023,13 +2023,23 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{false}, nil
 		}
 		if tm := s.server.findCreatureMotion(state.Map, state.InstanceID, targetGUID); tm != nil {
-			if tm.OwnerGUID != 0 && tm.OwnerGUID == s.playerGUID {
+			if creatureSameOwner(tm, s.playerGUID, nil, s) {
 				return []any{false}, nil
 			}
-			return []any{s.server.playerHostileToUnit(s, tm.Faction)}, nil
+			return []any{!s.server.playerFriendlyToTarget(s, targetGUID) && s.server.playerHostileToUnit(s, tm.Faction)}, nil
 		}
 		if ts := s.server.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
-			return []any{s.server.playerHostileToUnit(s, ts.effectiveFactionTemplate(ts.player.Race))}, nil
+			// Player target: the both-controlled arms (duel/group/FFA,
+			// Object.cpp:2744-2762) decide ahead of the template tail;
+			// a forced rank against the target faction decides first.
+			if s.server.Data != nil {
+				if tpl, found, err := s.server.Data.FactionTemplate(ts.effectiveFactionTemplate(ts.player.Race)); err == nil && found {
+					if rank, forced := s.forcedReactionRank(tpl.Faction); forced {
+						return []any{rank <= 1}, nil
+					}
+				}
+			}
+			return []any{!s.playerReactionAlly(ts)}, nil
 		}
 		return []any{false}, nil
 	}

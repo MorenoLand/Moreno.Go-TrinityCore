@@ -158,13 +158,34 @@ func creatureSameOwner(m *creatureMotion, targetGUID uint64, tm *creatureMotion,
 	if m == nil {
 		return false
 	}
+	// GetCharmerOrOwnerOrSelf (Object.cpp:2218-2225): the charmer
+	// when charmed, else the owner, else self — a charmed creature
+	// shares identity with its charmer and the charmer's other units.
+	identity := creatureCharmerOrOwnerGUID(m)
+	if identity == 0 {
+		identity = m.GUID
+	}
 	if ts != nil && ts.player != nil {
-		return m.OwnerGUID != 0 && ts.playerGUID == m.OwnerGUID
+		// The player side resolves the same way: charmer-or-owner,
+		// else self (a player charmed by this creature shares its
+		// identity).
+		pick := ts.player.CharmerGUID
+		if pick == 0 {
+			pick = ts.player.SummonedByGUID
+		}
+		if pick == 0 {
+			pick = ts.playerGUID
+		}
+		return identity == pick
 	}
 	if tm == nil {
 		return false
 	}
-	return m.OwnerGUID != 0 && tm.OwnerGUID == m.OwnerGUID
+	tidentity := creatureCharmerOrOwnerGUID(tm)
+	if tidentity == 0 {
+		tidentity = tm.GUID
+	}
+	return identity == tidentity
 }
 
 // playerAtWarWith reports the at-war term of the PvC attack path
@@ -348,13 +369,13 @@ func (s *Server) creatureExplicitAttackPasses(m *creatureMotion, attacker *sessi
 // roles swapped: player targets resolve through playerReactionAlly
 // (explicit_target_faction.go: the self/duel/group/alliance/FFA arms
 // of GetReactionTo, Object.cpp:2744-2762), creature targets through
-// isFriendlyFaction (the reputation-rank + template tail). Self is
+// the player-side arms below (forced rank, both-controlled binary,
+// wild common check). Self is
 // always friendly (Object.cpp:2711); unresolvable targets read not
 // friendly. The charmer/owner arm (Object.cpp:2712-2714) runs for
 // creature targets via creatureSameOwner — a player's own pet shares
 // the owner's faction template, but the owner check is C++-exact
-// where the template read is only incidental. Forced-rank
-// (SPELL_AURA_FORCE_REACTION) has no Go model.
+// where the template read is only incidental.
 func (s *Server) playerFriendlyToTarget(ts *session, targetGUID uint64) bool {
 	if s == nil || ts == nil || ts.player == nil {
 		return false
@@ -372,7 +393,48 @@ func (s *Server) playerFriendlyToTarget(ts *session, targetGUID uint64) bool {
 	if creatureSameOwner(tm, ts.playerGUID, nil, ts) {
 		return true
 	}
-	return s.isFriendlyFaction(tm.Faction, s.creatureExplicitTargetPlayerPos(ts))
+	if s.Data == nil {
+		return s.isFriendlyFaction(tm.Faction, s.creatureExplicitTargetPlayerPos(ts))
+	}
+	tpl, found, err := s.Data.FactionTemplate(tm.Faction)
+	if err != nil || !found {
+		return false // null target template reads neutral (Object.cpp:2800-2803)
+	}
+	// Forced rank (Object.cpp:2720-2727) decides outright.
+	if rank, forced := ts.forcedReactionRank(tpl.Faction); forced {
+		return rank >= 4
+	}
+	// Both player-controlled (Object.cpp:2738-2785): the other owner's
+	// duel/group/FFA arms run first, then a reputation subject
+	// faction reads friendly exactly when not at war (contested guard
+	// hostile to a contested-PvP player).
+	if tm.UnitFlags&unitFlagPlayerControlled != 0 {
+		if owner := s.creatureAffectingPlayerSession(tm); owner != nil && owner.player != nil && owner.playerGUID != ts.playerGUID {
+			if ts.duelPartner != 0 && ts.duelPartner == owner.playerGUID && ts.player.DuelTeam != 0 && owner.player.DuelTeam != 0 {
+				return false
+			}
+			if ts.groupID != 0 && ts.groupID == owner.groupID {
+				return true
+			}
+			if ts.player.PVPFlags&pvpFlagFFA != 0 && tm.PVPFlags&pvpFlagFFA != 0 {
+				return false
+			}
+			if s.factionCanHaveReputation(tpl.Faction) {
+				if s.creatureContestedHostile(tm.Faction, ts) {
+					return false
+				}
+				return !s.playerAtWarWith(ts, tm.Faction)
+			}
+		}
+	}
+	// Wild target: GetFactionReactionTo with the player's template as
+	// the reacting side (Object.cpp:2790) — common check only, no
+	// reputation-rank or contested leg in this direction.
+	casterTpl := ts.effectiveFactionTemplate(ts.player.Race)
+	if s.factionTemplatesHostile(casterTpl, tm.Faction) {
+		return false
+	}
+	return s.factionTemplatesFriendly(casterTpl, tm.Faction) || s.factionTemplatesFriendly(tm.Faction, casterTpl)
 }
 
 // playerExplicitAttackPasses mirrors WorldObject::IsValidAttackTarget
@@ -384,12 +446,16 @@ func (s *Server) playerFriendlyToTarget(ts *session, targetGUID uint64) bool {
 // the CheckCast LOS arm — C++ evaluates them here at Spell.cpp:5365
 // but the cast fizzles either way on these silent paths — while
 // CanSeeOrDetect, UNIT_STATE_UNATTACKABLE, the immunity flags, the
-// PLAYER_FLAGS_UBER arm, the UNIT_BYTE2_FLAG_UNK1 PvP term and the
+// UNIT_BYTE2_FLAG_UNK1 PvP term and the
 // npcbot arms have no Go model (documented no-bridge). Self never
 // attacks (Object.cpp:2936, no bySpell in the CheckCast call).
 // Unresolvable targets fail open, like the creature twin.
 func (s *Server) playerExplicitAttackPasses(ts *session, targetGUID uint64) bool {
 	if s == nil || ts == nil || ts.player == nil {
+		return false
+	}
+	// PLAYER_FLAGS_UBER attacker never attacks (Object.cpp:2975-2979).
+	if sessionIsUber(ts) {
 		return false
 	}
 	if targetGUID == ts.playerGUID {
@@ -436,20 +502,54 @@ func (s *Server) playerAttackCreaturePasses(ts *session, tm *creatureMotion) boo
 	if creatureSameOwner(tm, ts.playerGUID, nil, ts) {
 		return false
 	}
+	casterTpl := ts.effectiveFactionTemplate(ts.player.Race)
+	// Both-affecting arm: another player's pet/charmed unit never
+	// runs the exactly-one arm; decided duel/group/FFA, the friendly
+	// refusal, the duel admit and the PvP tail decide (Object.cpp:
+	// 3026-3080), mirroring creatureAttackCreaturePasses.
+	if tm.UnitFlags&unitFlagPlayerControlled != 0 {
+		if owner := s.creatureAffectingPlayerSession(tm); owner != nil && owner.player != nil && owner.playerGUID != ts.playerGUID {
+			if reactionAlly, decided := playerOwnedCreatureReactionAlly(ts, owner); decided {
+				if reactionAlly {
+					return false
+				}
+				if ts.duelPartner != 0 && ts.duelPartner == owner.playerGUID && ts.player.DuelTeam != 0 && owner.player.DuelTeam != 0 {
+					return true
+				}
+				return !ts.explicitTargetAttackPvPBlocked(owner, false)
+			}
+			if s.creatureAffectingReactionFriendly(ts, owner, casterTpl, tm.Faction) || s.creatureAffectingReactionFriendly(owner, ts, tm.Faction, casterTpl) {
+				return false
+			}
+			return !ts.explicitTargetAttackPvPBlocked(owner, false)
+		}
+	}
+	// Friendly refusal first (Object.cpp:3026-3027), both directions:
+	// creature->player is the GetFactionReactionTo tail
+	// (isFriendlyFaction), player->creature the common check.
+	if s.isFriendlyFaction(tm.Faction, s.creatureExplicitTargetPlayerPos(ts)) {
+		return false
+	}
+	if !s.factionTemplatesHostile(casterTpl, tm.Faction) &&
+		(s.factionTemplatesFriendly(casterTpl, tm.Faction) || s.factionTemplatesFriendly(tm.Faction, casterTpl)) {
+		return false
+	}
+	// Exactly-one-affecting-player arm (Object.cpp:3036-3053): a
+	// contested guard admits against a contested-PvP player; a
+	// reputation faction refuses unless at war, unless a forced rank
+	// exists (the arm is skipped outright then). Anything else —
+	// neutral templates included — admits.
 	if s.creatureContestedHostile(tm.Faction, ts) {
 		return true
 	}
-	casterTpl := ts.effectiveFactionTemplate(ts.player.Race)
 	if s.Data != nil {
 		if tpl, found, err := s.Data.FactionTemplate(tm.Faction); err == nil && found && s.factionCanHaveReputation(tpl.Faction) {
-			if !s.playerAtWarWith(ts, tm.Faction) {
+			if _, forced := ts.forcedReactionRank(tpl.Faction); !forced && !s.playerAtWarWith(ts, tm.Faction) {
 				return false
 			}
-		} else if !s.factionTemplatesHostile(casterTpl, tm.Faction) {
-			return false
 		}
 	}
-	return !s.isFriendlyFaction(tm.Faction, s.creatureExplicitTargetPlayerPos(ts)) && !s.factionTemplatesFriendly(tm.Faction, casterTpl)
+	return true
 }
 
 // creatureAttackPlayerPasses mirrors IsValidAttackTarget against a player
@@ -496,10 +596,31 @@ func (s *Server) creatureAttackPlayerPasses(m *creatureMotion, attacker, ts *ses
 		// PvP tail (Object.cpp:3059-3080) via the player-path twin.
 		return !attacker.explicitTargetAttackPvPBlocked(ts, false)
 	}
+	// Friendly refusal first (Object.cpp:3026-3027), both directions.
+	if s.isFriendlyFaction(m.Faction, tpos) {
+		return false
+	}
+	if !s.factionTemplatesHostile(tpos.FactionTemplate, m.Faction) &&
+		(s.factionTemplatesFriendly(tpos.FactionTemplate, m.Faction) || s.factionTemplatesFriendly(m.Faction, tpos.FactionTemplate)) {
+		return false
+	}
+	// Exactly-one-affecting-player arm (Object.cpp:3036-3053) with the
+	// roles swapped: contested guard admits, a reputation caster
+	// faction refuses unless the player is at war with it (skipped
+	// outright under a forced rank); anything else admits.
 	if s.creatureContestedHostile(m.Faction, ts) {
 		return true
 	}
-	return !s.isFriendlyFaction(m.Faction, tpos) && !s.factionTemplatesFriendly(tpos.FactionTemplate, m.Faction)
+	if s.Data != nil {
+		if tpl, found, err := s.Data.FactionTemplate(m.Faction); err == nil && found && s.factionCanHaveReputation(tpl.Faction) {
+			if _, forced := ts.forcedReactionRank(tpl.Faction); !forced {
+				if saved, ok := playerReputationMap(ts.player.Reputations)[tpl.Faction]; ok && saved.Flags&factionFlagAtWar == 0 {
+					return false
+				}
+			}
+		}
+	}
+	return true
 }
 
 // creatureAffectingReactionFriendly mirrors one direction of
@@ -604,7 +725,9 @@ func (s *Server) creatureAttackCreaturePasses(m *creatureMotion, attacker *sessi
 	if creatureSameOwner(m, tm.GUID, tm, nil) {
 		return false
 	}
-	hostile := s.factionTemplatesHostile(m.Faction, tm.Faction) || s.factionTemplatesHostile(tm.Faction, m.Faction)
+	// CvC arm (Object.cpp:3013-3016): hostile in either direction via
+	// the full common check, HOSTILE_BY_DEFAULT included.
+	hostile := s.creatureHostileToCreature(m, tm) || s.creatureHostileToCreature(tm, m)
 	if attacker == nil || attacker.player == nil {
 		if tm.UnitFlags&unitFlagPlayerControlled != 0 && tm.OwnerGUID != 0 {
 			if targetOwner := s.findSessionByGUID(tm.OwnerGUID); targetOwner != nil && targetOwner.player != nil {
@@ -641,15 +764,22 @@ func (s *Server) creatureAttackCreaturePasses(m *creatureMotion, attacker *sessi
 	}
 	tpl, found, err := s.Data.FactionTemplate(tm.Faction)
 	if err != nil || !found {
-		return hostile
+		return true
 	}
 	if tpl.Flags&factionTemplateFlagContested != 0 && attacker.contestedPvPActive(time.Now()) {
 		return true
 	}
-	if saved, ok := playerReputationMap(attacker.player.Reputations)[tpl.Faction]; ok {
-		return saved.Flags&factionFlagAtWar != 0
+	// Exactly-one arm (Object.cpp:3045-3053): a reputation faction
+	// refuses unless at war, skipped outright under a forced rank;
+	// neutral templates admit (no template-hostile requirement).
+	if s.factionCanHaveReputation(tpl.Faction) {
+		if _, forced := attacker.forcedReactionRank(tpl.Faction); !forced {
+			if saved, ok := playerReputationMap(attacker.player.Reputations)[tpl.Faction]; ok && saved.Flags&factionFlagAtWar == 0 {
+				return false
+			}
+		}
 	}
-	return hostile
+	return true
 }
 
 // wildCasterAttackOwnedPasses mirrors IsValidAttackTarget
@@ -675,8 +805,10 @@ func (s *Server) wildCasterAttackOwnedPasses(m, tm *creatureMotion, targetOwner 
 		return true
 	}
 	if tpl, found, err := s.Data.FactionTemplate(m.Faction); err == nil && found && s.factionCanHaveReputation(tpl.Faction) {
-		if saved, ok := playerReputationMap(targetOwner.player.Reputations)[tpl.Faction]; ok && saved.Flags&factionFlagAtWar == 0 {
-			return false
+		if _, forced := targetOwner.forcedReactionRank(tpl.Faction); !forced {
+			if saved, ok := playerReputationMap(targetOwner.player.Reputations)[tpl.Faction]; ok && saved.Flags&factionFlagAtWar == 0 {
+				return false
+			}
 		}
 	}
 	if m.TypeFlags&creatureTypeFlagTreatAsRaidUnit != 0 {
