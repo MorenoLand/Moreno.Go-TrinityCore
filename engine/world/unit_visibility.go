@@ -35,18 +35,44 @@ func (s *Server) updateUnitVisibility(ctx context.Context, mapID, instanceID uin
 		s.visibilityDirtyMu.Unlock()
 		return
 	}
-	s.updateUnitVisibilityForced(ctx, mapID, instanceID, x, y)
+	s.updateUnitVisibilityForced(ctx, mapID, instanceID, guid, x, y)
 }
 
 // updateUnitVisibilityForced runs the forced arm of
 // Unit::UpdateObjectVisibility immediately for the unit at (x, y).
-func (s *Server) updateUnitVisibilityForced(ctx context.Context, mapID, instanceID uint32, x, y float32) {
+func (s *Server) updateUnitVisibilityForced(ctx context.Context, mapID, instanceID uint32, guid uint64, x, y float32) {
 	if s == nil {
 		return
 	}
-	// VisibleChangesNotifier leg: Go keeps no persistent per-player
-	// visibility set, so the rebuild runs for every observer, as the
-	// existing invisibility/phase-change call sites do.
+	// VisibleChangesNotifier leg (Object.cpp:3543-3548): nearby
+	// observers re-evaluate this object — a phase-disjoint observer
+	// gets the destroy (CanNeverSee, Object.cpp:1659-1662), an
+	// intersecting one re-streams its neighbourhood (additive create
+	// for a newly-visible creature/GO, and the phased player's own
+	// UpdateVisibilityForPlayer re-stream). Go keeps no persistent
+	// per-player creature/GO created-set, so the destroy is sent
+	// without a HaveAtClient gate (client no-op when absent).
+	if phase, known := s.visibilityObjectPhase(mapID, instanceID, guid); known {
+		visRange := s.visibilityRangeForMap(mapID)
+		s.sessionsMu.RLock()
+		var observers []*session
+		for sess := range s.sessions {
+			if sess.authed && sess.worldReady.Load() && sess.player != nil &&
+				sess.player.Map == mapID && sess.player.InstanceID == instanceID &&
+				math.Hypot(float64(sess.player.X-x), float64(sess.player.Y-y)) <= visRange {
+				observers = append(observers, sess)
+			}
+		}
+		s.sessionsMu.RUnlock()
+		for _, obs := range observers {
+			if obs.playerGUID != guid && phase&obs.currentPlayerPhaseMask() == 0 {
+				obs.sendDestroyObject(guid, false)
+				obs.removeVisiblePlayers([]uint64{guid})
+				continue
+			}
+			obs.streamNearbyObjects(ctx)
+		}
+	}
 	s.refreshPlayerVisibility()
 	players := s.snapshotPlayerPositions()
 	if len(players) == 0 {
@@ -152,4 +178,28 @@ func (s *Server) snapshotPlayerPositions() []playerPos {
 	}
 	s.sessionsMu.RUnlock()
 	return players
+}
+
+// visibilityObjectPhase resolves the stored phase mask of the object
+// an UpdateObjectVisibility fan-out is about: a player session's
+// derived mask, a creature motion's effective mask, or a gameobject
+// state's mask. known=false when no live object resolves (the
+// fan-out then keeps the player-visibility rebuild only).
+func (s *Server) visibilityObjectPhase(mapID, instanceID uint32, guid uint64) (uint32, bool) {
+	if s == nil || guid == 0 {
+		return 0, false
+	}
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		return sess.currentPlayerPhaseMask(), true
+	}
+	if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {
+		return s.creatureEffectivePhaseMask(m), true
+	}
+	if _, _, _, phase, ok := s.gameObjectPositionInInstance(mapID, instanceID, guid); ok {
+		if phase == 0 {
+			phase = 1
+		}
+		return phase, true
+	}
+	return 0, false
 }

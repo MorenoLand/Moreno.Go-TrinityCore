@@ -7068,30 +7068,45 @@ func (s *Server) unitJumpToObject(sess *session, tm *creatureMotion, targetGUID 
 	if s == nil || speedZ == 0 {
 		return
 	}
-	var jx, jy, jReach float32
+	var jx, jy, jReach, jHover float32
 	var jumpPlayer *session
 	var jumpMotion *creatureMotion
+	var jumpSrc pathGeneratorSource
 	if tm != nil {
 		jumpMotion = tm
 		s.motionMu.Lock()
 		jx, jy = tm.X, tm.Y
 		jReach = tm.combatReachOrDefault()
+		if tm.Hovering {
+			jHover = tm.HoverHeight
+		}
+		jumpSrc = newCreaturePathSource(s, tm)
 		s.motionMu.Unlock()
 	} else if sess != nil && sess.player != nil {
 		jumpPlayer = sess
 		jx, jy = sess.player.X, sess.player.Y
-		jReach = 1.5
+		jReach = miscPlayerCombatReach(sess.player)
+		if sess.hasAuraType(spellAuraHover) {
+			jHover = 1.0
+		}
+		jumpSrc = newPlayerPathSource(sess)
 	} else {
 		return
 	}
-	var tx, ty, tz, tReach float32
+	var tx, ty, tz, tReach, tHover float32
 	if ts := s.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
 		tx, ty, tz = ts.player.X, ts.player.Y, ts.player.Z
-		tReach = 1.5
+		tReach = miscPlayerCombatReach(ts.player)
+		if ts.hasAuraType(spellAuraHover) {
+			tHover = 1.0
+		}
 	} else if tmo := s.findCreatureMotion(targetMap, targetInstance, targetGUID); tmo != nil {
 		s.motionMu.Lock()
 		tx, ty, tz = tmo.X, tmo.Y, tmo.Z
 		tReach = tmo.combatReachOrDefault()
+		if tmo.Hovering {
+			tHover = tmo.HoverHeight
+		}
 		s.motionMu.Unlock()
 	} else if gx, gy, gz, _, ok := s.gameObjectPositionInInstance(targetMap, targetInstance, targetGUID); ok {
 		tx, ty, tz = gx, gy, gz
@@ -7099,21 +7114,18 @@ func (s *Server) unitJumpToObject(sess *session, tm *creatureMotion, targetGUID 
 	} else {
 		return
 	}
-	// WorldObject::GetContactPoint (Object.cpp:3334-3338) + GetNearPoint2D
-	// (:3243-3270): the point at targetReach + jumperReach + 0.5 from the
-	// target along the target-to-jumper angle, z pinned to the target's z.
-	// The hover-offset correction stays out (both legs 0 on this path);
-	// the LoS sweep runs through sweepNearPointLOS, the smartContactPoint
-	// twin's convention.
-	angle := math.Atan2(float64(jy-ty), float64(jx-tx))
-	dist := tReach + jReach + 0.5
-	px, py := s.sweepNearPointLOS(targetMap, tx, ty, tz, dist, float32(angle))
+	// WorldObject::GetContactPoint (Object.cpp:3334-3338) via
+	// contactPoint (terrain.go): live reaches, hover correction, LoS
+	// sweep, jumper UpdateAllowedPositionZ z clamp; dist is
+	// CONTACT_DISTANCE 0.5.
+	angle := float32(math.Atan2(float64(jy-ty), float64(jx-tx)))
+	px, py, pz := s.contactPoint(targetMap, tx, ty, tz, tReach, jReach, 0.5, angle, tHover-jHover, jumpSrc)
 	// speedXY = GetExactDist2d(contact) * 10 / speedZ (Unit.cpp:12977).
 	speedXY := float32(math.Hypot(float64(px-jx), float64(py-jy))) * 10.0 / speedZ
 	// GetAbsoluteAngle(obj): the jumper's absolute angle to the target.
 	absAngle := math.Atan2(float64(ty-jy), float64(tx-jx))
 	if jumpMotion != nil {
-		if s.launchCreatureJumpSpline(jumpMotion, px, py, tz, speedXY, speedZ, 1004) && withOrientation {
+		if s.launchCreatureJumpSpline(jumpMotion, px, py, pz, speedXY, speedZ, 1004) && withOrientation {
 			s.motionMu.Lock()
 			jumpMotion.Orientation = float32(absAngle)
 			s.motionMu.Unlock()
@@ -7121,7 +7133,7 @@ func (s *Server) unitJumpToObject(sess *session, tm *creatureMotion, targetGUID 
 		return
 	}
 	if jumpPlayer != nil {
-		if jumpPlayer.launchPlayerJumpSpline(px, py, tz, speedXY, speedZ) && withOrientation {
+		if jumpPlayer.launchPlayerJumpSpline(px, py, pz, speedXY, speedZ) && withOrientation {
 			jumpPlayer.player.Orientation = float32(absAngle)
 		}
 	}
@@ -7140,8 +7152,7 @@ func (s *Server) unitJumpToObject(sess *session, tm *creatureMotion, targetGUID 
 // returning a hit point), so the shortcut end stands there, its z already
 // ground-clamped by the path normalizer. The ray starts at the
 // interpolated spline position (tx, ty, tz), the owner's live position
-// C++ tracks along the spline — not the snapped destination. Returns the
-// straight-line dest unchanged when no raycast result is usable.
+// C++ tracks along the spline — not the snapped destination.
 func (s *Server) knockbackFirstCollisionDest(tm *creatureMotion, tx, ty, tz, destX, destY float32) (float32, float32, float32) {
 	if s == nil || tm == nil {
 		return destX, destY, tz
@@ -7149,6 +7160,7 @@ func (s *Server) knockbackFirstCollisionDest(tm *creatureMotion, tx, ty, tz, des
 	s.motionMu.Lock()
 	src := newCreaturePathSource(s, tm)
 	mapID := tm.Map
+	orientation := tm.Orientation
 	s.motionMu.Unlock()
 	if snap, ok := src.(*pathSourceSnapshot); ok {
 		// Start the ray at the interpolated spline position, not the
@@ -7160,21 +7172,13 @@ func (s *Server) knockbackFirstCollisionDest(tm *creatureMotion, tx, ty, tz, des
 		// (PathGenerator.cpp:680), which reads the Unit version.
 		snap.underWater = s.mapUnitIsUnderWater(mapID, tx, ty, tz)
 	}
-	gen := NewPathGenerator(s, src)
-	gen.SetUseRaycast(true)
-	if !gen.CalculatePath(destX, destY, tz, false) {
-		return destX, destY, tz
-	}
-	pt := gen.PathType()
-	if pt&pathfindNotUsingPath == 0 && pt&^(pathfindNormal|pathfindShortcut|pathfindIncomplete|pathfindFarFromPolyEnd) != 0 {
-		return tx, ty, tz
-	}
-	pts := gen.PathPoints()
-	if len(pts) == 0 {
-		return tx, ty, tz
-	}
-	last := pts[len(pts)-1]
-	return last.X, last.Y, last.Z
+	// The full MovePositionToFirstCollision twin (terrain.go): raycast
+	// shortening plus the UpdateAllowedPositionZ / grid-height tail
+	// the old raycast-only leg skipped. dist/angle re-derive the
+	// caller's straight-line endpoint from the spline position.
+	dist := float32(math.Hypot(float64(destX-tx), float64(destY-ty)))
+	angle := float32(math.Atan2(float64(destY-ty), float64(destX-tx))) - orientation
+	return s.movePositionToFirstCollision(src, tx, ty, tz, orientation, dist, angle)
 }
 
 // knockBackCreatureTarget mirrors MotionMaster::MoveKnockbackFrom

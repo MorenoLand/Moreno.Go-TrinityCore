@@ -25,8 +25,8 @@ func (srv *Server) sendPlaySpellVisual(sourceGUID uint64, visualKit uint32) {
 		srv.broadcastToVisibleSetFromSession(sess, opcode, payload)
 		return
 	}
-	if mapID, instanceID, x, y, z, phase, ok := srv.luaSoundSourcePosition(sourceGUID); ok {
-		srv.broadcastToVisibleSetFromPhase(opcode, payload, mapID, instanceID, x, y, z, phase)
+	if mapID, instanceID, x, y, z, phase, radius, ok := srv.luaSoundSourcePosition(sourceGUID); ok {
+		srv.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, x, y, z, radius, phase)
 		return
 	}
 	srv.broadcastToNearby(opcode, payload, nil)
@@ -46,8 +46,8 @@ func (srv *Server) sendPlaySpellImpact(senderGUID, targetGUID uint64, visualKit 
 		srv.broadcastToVisibleSetFromSession(sess, opcode, payload)
 		return
 	}
-	if mapID, instanceID, x, y, z, phase, ok := srv.luaSoundSourcePosition(senderGUID); ok {
-		srv.broadcastToVisibleSetFromPhase(opcode, payload, mapID, instanceID, x, y, z, phase)
+	if mapID, instanceID, x, y, z, phase, radius, ok := srv.luaSoundSourcePosition(senderGUID); ok {
+		srv.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, x, y, z, radius, phase)
 		return
 	}
 	srv.broadcastToNearby(opcode, payload, nil)

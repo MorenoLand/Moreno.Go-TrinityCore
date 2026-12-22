@@ -72,11 +72,12 @@ func casterDestDirectionAngle(target uint32) float32 {
 // resolveCasterDestPosition mirrors the default branch of
 // Spell::SelectImplicitCasterDestTargets (Spell.cpp:1393-1424): the spell
 // destination is the caster's position moved by dist along the direction
-// angle (angle is relative, added to orientation like
-// WorldObject::MovePosition, Object.cpp:3340). Go has no collision or map
-// height queries, so MovePositionToFirstCollision degrades to a plain
-// offset and z is kept.
-func resolveCasterDestPosition(store *wotlk.Store, target uint32, radiusIndex uint32, level uint32, x, y, z, orientation, combatReach float32, modRadius func(float32) float32) (float32, float32, float32) {
+// angle (relative, added to orientation inside
+// WorldObject::MovePositionToFirstCollision, Object.cpp:3386, which
+// shortens the point to the first raycast collision and clamps z —
+// movePositionToFirstCollision, terrain.go; nil server/source keeps
+// the plain offset).
+func resolveCasterDestPosition(srv *Server, src pathGeneratorSource, store *wotlk.Store, target uint32, radiusIndex uint32, level uint32, x, y, z, orientation, combatReach float32, modRadius func(float32) float32) (float32, float32, float32) {
 	if target == implicitTargetDestCaster {
 		return x, y, z
 	}
@@ -124,6 +125,9 @@ func resolveCasterDestPosition(store *wotlk.Store, target uint32, radiusIndex ui
 	// CalcRadius alone.
 	if target != implicitTargetDestCasterFrontLeap && dist < combatReach {
 		dist = combatReach
+	}
+	if srv != nil && src != nil {
+		return srv.movePositionToFirstCollision(src, x, y, z, orientation, dist, angle)
 	}
 	angle += orientation
 	return x + dist*float32(math.Cos(float64(angle))), y + dist*float32(math.Sin(float64(angle))), z

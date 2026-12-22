@@ -766,10 +766,10 @@ func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceI
 		s.cascadeTotemMinions(ctx, mapID, instanceID, ownerGUID, creatingSpellID)
 		s.unregisterCreatureTotemGUID(guid)
 	}
-	destroyBuf := protocol.NewBuffer(9)
-	destroyBuf.WriteU64(guid)
-	destroyBuf.WriteU8(0)
-	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), mapID, instanceID, x, y, z, m.PhaseMask)
+	// RemoveFromWorld -> DestroyForNearbyPlayers (Object.cpp:3512-3541):
+	// onDeath = IsDuringRemoveFromWorld && isDead, creature visibility
+	// range + effective phase, charmer skipped, arena leg included.
+	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, s.creatureEffectivePhaseMask(m), s.creatureVisibilityRange(mapID, m.FarVisible, m.VisibilityDistType), m.Health == 0, charm.charmerGUID)
 	// DespawnOrUnsummon on a TempSummon runs UnSummon
 	// (TemporarySummon.cpp:274-284) FIRST, firing
 	// SummonedCreatureDespawn on the summoner creature's AI;
@@ -6131,9 +6131,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// (WorldObjectMethods.h:630-646): WorldObject::GetClosePoint(x, y, z,
 	// 0, dist, relAngle) = GetNearPoint with absAngle = orientation +
 	// relAngle at (combatReach + dist) (Object.cpp:3307-3311, 3272-3269).
-	// The point takes the GetNearPoint LoS sweep (sweepNearPointLOS);
-	// the UpdateAllowedPositionZ ground clamp has no Go model, so z
-	// stays the creature's z. Same twin as the session-creature
+	// The point takes the GetNearPoint LoS sweep (sweepNearPointLOS)
+	// and the UpdateAllowedPositionZ z clamp. Same twin as the session-creature
 	// surface (lua_objects.go); the motion builder never had it, so
 	// king_dred's raptor-call summon point died on the call.
 	methods["GetRelativePoint"] = func(_ context.Context, args []any) ([]any, error) {
@@ -6152,7 +6151,35 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		r := reach + dist
 		a := orientation + rad
 		sx, sy := s.sweepNearPointLOS(mapID, x, y, z, r, a)
-		return []any{sx, sy, z}, nil
+		s.motionMu.Lock()
+		src := newCreaturePathSource(s, motion)
+		s.motionMu.Unlock()
+		sz, _ := s.allowedPositionZ(src, sx, sy, z)
+		return []any{sx, sy, sz}, nil
+	}
+	// GetNearPosition is WorldObject::GetNearPosition (Object.cpp:3313-3318)
+	// via luaNearPosition (lua_objects.go).
+	methods["GetNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		s.motionMu.Lock()
+		src := newCreaturePathSource(s, motion)
+		mapID, x, y, z, o := motion.Map, motion.X, motion.Y, motion.Z, motion.Orientation
+		s.motionMu.Unlock()
+		return luaNearPosition(s, mapID, x, y, z, o, src.pathCollisionHeight(), src.pathHoverOffset(), args)
+	}
+	// GetContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
+	// via luaContactPoint (lua_objects.go): this creature is the target,
+	// args[0] the searcher, args[1] the optional distance.
+	methods["GetContactPoint"] = func(_ context.Context, args []any) ([]any, error) {
+		s.motionMu.Lock()
+		mapID, instanceID := motion.Map, motion.InstanceID
+		x, y, z := motion.X, motion.Y, motion.Z
+		reach := motion.combatReachOrDefault()
+		var hover float32
+		if motion.Hovering {
+			hover = motion.HoverHeight
+		}
+		s.motionMu.Unlock()
+		return luaContactPoint(s, mapID, instanceID, x, y, z, reach, hover, args)
 	}
 	// SetHover is Creature::SetHover (Creature.cpp:3105) via the shared
 	// creatureSetHover helper (unit_movement.go): the C++ no-op-on-

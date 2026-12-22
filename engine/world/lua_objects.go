@@ -106,8 +106,10 @@ func (srv *Server) luaDeliverSound(self *session, sourceGUID uint64, opcode uint
 		srv.broadcastToVisibleSetFromSession(self, opcode, payload)
 		return nil
 	}
-	if mapID, instanceID, x, y, z, phase, ok := srv.luaSoundSourcePosition(sourceGUID); ok {
-		srv.broadcastToVisibleSetFromPhase(opcode, payload, mapID, instanceID, x, y, z, phase)
+	if mapID, instanceID, x, y, z, phase, radius, ok := srv.luaSoundSourcePosition(sourceGUID); ok {
+		// SendMessageToSet radius is the source's GetVisibilityRange
+		// (Object.cpp:1534-1542), not the flat map range.
+		srv.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, x, y, z, radius, phase)
 		return nil
 	}
 	srv.broadcastToNearby(opcode, payload, nil)
@@ -115,38 +117,58 @@ func (srv *Server) luaDeliverSound(self *session, sourceGUID uint64, opcode uint
 }
 
 // luaSoundSourcePosition resolves a nil-session sound source (creature or
-// gameobject) to its live position and phase for the visibility-set fan-out: creature
+// gameobject) to its live position, phase and GetVisibilityRange radius
+// for the visibility-set fan-out: creature
 // motions are scanned across instances (the handler surface carries no map),
 // gameobject states across both dynamic maps. Static gameobjects live in no
 // runtime map, so they report not-found and the caller keeps the map-wide
 // fan-out rather than dropping the sound.
-func (srv *Server) luaSoundSourcePosition(sourceGUID uint64) (mapID, instanceID uint32, x, y, z float32, phase uint32, ok bool) {
+func (srv *Server) luaSoundSourcePosition(sourceGUID uint64) (mapID, instanceID uint32, x, y, z float32, phase uint32, radius float64, ok bool) {
 	if srv == nil || sourceGUID == 0 {
-		return 0, 0, 0, 0, 0, 0, false
+		return 0, 0, 0, 0, 0, 0, 0, false
 	}
 	srv.motionMu.Lock()
+	var farVisible bool
+	var distType uint8
+	var srcMotion *creatureMotion
 	for scope := range srv.instanceCreatureMotion {
 		if m := srv.findCreatureMotionLocked(scope.MapID, scope.InstanceID, sourceGUID); m != nil {
-			mapID, instanceID, x, y, z, phase = m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask
+			mapID, instanceID, x, y, z = m.Map, m.InstanceID, m.X, m.Y, m.Z
+			farVisible, distType = m.FarVisible, m.VisibilityDistType
+			srcMotion = m
 			ok = true
 			break
 		}
 	}
 	srv.motionMu.Unlock()
+	if srcMotion != nil {
+		// The deliverer phase leg reads the stored mask
+		// (GridNotifiers.cpp:253): the 261/SetPhaseMask override
+		// wins over the spawn-row motion mask.
+		phase = srv.creatureEffectivePhaseMask(srcMotion)
+	}
 	if ok {
-		return mapID, instanceID, x, y, z, phase, true
+		return mapID, instanceID, x, y, z, phase, srv.creatureVisibilityRange(mapID, farVisible, distType), true
 	}
 	srv.objectsMu.RLock()
-	defer srv.objectsMu.RUnlock()
-	if st := srv.dynamicGameObjects[sourceGUID]; st != nil {
-		return st.Map, st.InstanceID, st.X, st.Y, st.Z, st.PhaseMask, true
-	}
-	for _, byGUID := range srv.instanceGameObjects {
-		if st := byGUID[sourceGUID]; st != nil {
-			return st.Map, st.InstanceID, st.X, st.Y, st.Z, st.PhaseMask, true
+	var st *dynamicGameObjectState
+	if dyn := srv.dynamicGameObjects[sourceGUID]; dyn != nil {
+		st = dyn
+	} else {
+		for _, byGUID := range srv.instanceGameObjects {
+			if dyn := byGUID[sourceGUID]; dyn != nil {
+				st = dyn
+				break
+			}
 		}
 	}
-	return 0, 0, 0, 0, 0, 0, false
+	if st == nil {
+		srv.objectsMu.RUnlock()
+		return 0, 0, 0, 0, 0, 0, 0, false
+	}
+	mapID, instanceID, x, y, z, phase = st.Map, st.InstanceID, st.X, st.Y, st.Z, st.PhaseMask
+	srv.objectsMu.RUnlock()
+	return mapID, instanceID, x, y, z, phase, srv.gameObjectVisibilityRange(mapID, instanceID, sourceGUID), true
 }
 
 // luaWorldObjectSoundMethods registers the three Eluna WorldObject sound
@@ -179,6 +201,89 @@ func luaWorldObjectSoundMethods(srv *Server, self *session, sourceGUID uint64, m
 		}
 		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_OBJECT_SOUND), buildPlayObjectSound(soundID, sourceGUID), args)
 	}
+}
+
+// luaNearPosition is the shared Eluna WorldObject::GetNearPosition
+// (Object.cpp:3313-3318) bridge: args are (dist, angle), angle
+// relative — MovePosition adds the object's orientation inside
+// (movePosition, terrain.go), so a caller passing an absolute angle
+// gets the C++ double-add verbatim.
+func luaNearPosition(srv *Server, mapID uint32, x, y, z, orientation, collisionHeight, hoverOffset float32, args []any) ([]any, error) {
+	dist, err := luaFloat32Arg(args, 0)
+	if err != nil {
+		return nil, err
+	}
+	angle, err := luaFloat32Arg(args, 1)
+	if err != nil {
+		return nil, err
+	}
+	px, py, pz := srv.movePosition(mapID, x, y, z, orientation, dist, angle, collisionHeight, hoverOffset)
+	return []any{px, py, pz}, nil
+}
+
+// luaContactPoint is the shared Eluna WorldObject::GetContactPoint
+// (Object.cpp:3334-3338) bridge for the gameobject/creature/player
+// surfaces: args[0] is the searcher object, args[1] the optional
+// distance2d (default CONTACT_DISTANCE 0.5, ObjectDefines.h:23).
+// The searcher's combat reach and hover offset resolve live
+// (creature motion, player session, gameobject 0); an unresolvable
+// searcher keeps the 1.5 UNIT_FIELD_COMBATREACH default and no
+// z clamp. The point itself is contactPoint (terrain.go).
+func luaContactPoint(srv *Server, mapID, instanceID uint32, tx, ty, tz, targetReach, targetHover float32, args []any) ([]any, error) {
+	if len(args) < 1 {
+		return nil, fmt.Errorf("GetContactPoint requires a WorldObject target")
+	}
+	searcher, ok := args[0].(*scripting.Object)
+	if !ok || searcher == nil {
+		return nil, fmt.Errorf("GetContactPoint requires a WorldObject target")
+	}
+	sx, ok := objectFloat32Field(searcher, "X")
+	if !ok {
+		return nil, fmt.Errorf("GetContactPoint requires a WorldObject target with a position")
+	}
+	sy, ok := objectFloat32Field(searcher, "Y")
+	if !ok {
+		return nil, fmt.Errorf("GetContactPoint requires a WorldObject target with a position")
+	}
+	dist := float32(0.5)
+	if len(args) >= 2 && args[1] != nil {
+		d, err := luaFloat32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		dist = d
+	}
+	reach := float32(1.5)
+	var hover float32
+	var src pathGeneratorSource
+	guid := luaObjectGUID(searcher)
+	switch searcher.Type {
+	case "Creature":
+		if guid != 0 {
+			if motion := srv.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+				srv.motionMu.Lock()
+				reach = motion.combatReachOrDefault()
+				if motion.Hovering {
+					hover = motion.HoverHeight
+				}
+				src = newCreaturePathSource(srv, motion)
+				srv.motionMu.Unlock()
+			}
+		}
+	case "Player":
+		if sess := srv.findSessionByGUID(guid); sess != nil && sess.player != nil {
+			reach = miscPlayerCombatReach(sess.player)
+			if sess.hasAuraType(spellAuraHover) {
+				hover = 1.0
+			}
+			src = newPlayerPathSource(sess)
+		}
+	case "GameObject":
+		reach = 0
+	}
+	angle := float32(math.Atan2(float64(sy-ty), float64(sx-tx)))
+	px, py, pz := srv.contactPoint(mapID, tx, ty, tz, targetReach, reach, dist, angle, targetHover-hover, src)
+	return []any{px, py, pz}, nil
 }
 
 func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Object {
@@ -3633,9 +3738,9 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// (WorldObjectMethods.h:630-646): WorldObject::GetClosePoint(x, y, z,
 	// 0, dist, relAngle) = GetNearPoint with absAngle = orientation +
 	// relAngle at (combatReach + dist) (Object.cpp:3307-3311, 3272-3269).
-	// The point takes the GetNearPoint LoS sweep (sweepNearPointLOS);
-	// the UpdateAllowedPositionZ ground clamp has no Go model, so z
-	// stays the creature's z.
+	// The point takes the GetNearPoint LoS sweep (sweepNearPointLOS)
+	// and the searcher=self UpdateAllowedPositionZ z clamp
+	// (allowedPositionZ, terrain.go).
 	methods["GetRelativePoint"] = func(_ context.Context, args []any) ([]any, error) {
 		dist, err := luaFloat32Arg(args, 0)
 		if err != nil {
@@ -3652,7 +3757,24 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		r := motion.CombatReach + dist
 		a := motion.Orientation + rad
 		sx, sy := s.server.sweepNearPointLOS(state.Map, motion.X, motion.Y, motion.Z, r, a)
-		return []any{sx, sy, motion.Z}, nil
+		s.server.motionMu.Lock()
+		src := newCreaturePathSource(s.server, motion)
+		s.server.motionMu.Unlock()
+		sz, _ := s.server.allowedPositionZ(src, sx, sy, motion.Z)
+		return []any{sx, sy, sz}, nil
+	}
+	// GetNearPosition is WorldObject::GetNearPosition (Object.cpp:3313-3318)
+	// via luaNearPosition, the session-creature twin of the handler binding.
+	methods["GetNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return []any{state.X, state.Y, state.Z}, nil
+		}
+		s.server.motionMu.Lock()
+		src := newCreaturePathSource(s.server, motion)
+		x, y, z, o := motion.X, motion.Y, motion.Z, motion.Orientation
+		s.server.motionMu.Unlock()
+		return luaNearPosition(s.server, state.Map, x, y, z, o, src.pathCollisionHeight(), src.pathHoverOffset(), args)
 	}
 	// GetMap is WorldObjectMethods::GetMap: the DBC-backed Map object for
 	// the creature's map/instance (NewMapObject + mapLive, the
@@ -3963,6 +4085,52 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// methods below (Creature.cpp:1328-1355 SetLootRecipient state:
 	// TapPlayerGUID/TapGroupID).
 	luaTapMotion := func() *creatureMotion { return s.luaCreatureMotion(state.GUID, state.Entry) }
+	// GetPhaseMask/SetPhaseMask are WorldObject::GetPhaseMask/SetPhaseMask
+	// (WorldObjectMethods.h:55-61) with Creature dispatch, the
+	// session-creature twin of the handler binding
+	// (lua_creature_events.go): effective-mask read, setCreaturePhaseMask
+	// write (propagation, strip, passengers, forced tail when update,
+	// default true). A despawned motion reads PHASEMASK_NORMAL and
+	// sets nothing.
+	methods["GetPhaseMask"] = func(_ context.Context, _ []any) ([]any, error) {
+		motion := luaTapMotion()
+		if motion == nil || s.server == nil {
+			return []any{uint32(1)}, nil
+		}
+		return []any{s.server.creatureEffectivePhaseMask(motion)}, nil
+	}
+	methods["SetPhaseMask"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("SetPhaseMask requires a phase mask")
+		}
+		mask, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		if motion := luaTapMotion(); motion != nil && s.server != nil {
+			s.server.setCreaturePhaseMask(motion, mask, luaOptionalBoolArg(args, 1, true))
+		}
+		return nil, nil
+	}
+	// GetContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
+	// via luaContactPoint, the session-creature twin of the handler
+	// binding: this creature is the target, args[0] the searcher.
+	methods["GetContactPoint"] = func(_ context.Context, args []any) ([]any, error) {
+		motion := luaTapMotion()
+		if motion == nil || s.server == nil {
+			return []any{state.X, state.Y, state.Z}, nil
+		}
+		s.server.motionMu.Lock()
+		mapID, instanceID := motion.Map, motion.InstanceID
+		x, y, z := motion.X, motion.Y, motion.Z
+		reach := motion.combatReachOrDefault()
+		var hover float32
+		if motion.Hovering {
+			hover = motion.HoverHeight
+		}
+		s.server.motionMu.Unlock()
+		return luaContactPoint(s.server, mapID, instanceID, x, y, z, reach, hover, args)
+	}
 	// IsTappedBy is CreatureMethods::IsTappedBy
 	// (CreatureMethods.h:104-113, Trinity): Creature::isTappedBy
 	// (Creature.cpp:1362-1375) — the player GUID matches the loot
@@ -4848,50 +5016,19 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		}
 		return []any{nil}, nil
 	}
-	// GetContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338):
-	// GetNearPoint(searcher, CONTACT_DISTANCE, GetAbsoluteAngle(searcher)).
-	// GetNearPoint2D folds both combat reaches plus the default 0.5yd
-	// CONTACT_DISTANCE (ObjectDefines.h:23) into the offset along the angle
-	// from this object to the searcher, and GetNearPoint pins z to this
-	// object's z. A GameObject's own combat reach is 0 (Object.h:313, the
-	// virtual returns 0.0f, overridden only in Unit), so the offset is the
-	// searcher's combat reach + 0.5; a creature searcher resolves its live
-	// motion reach, anything else falls back to the 1.5 C++
-	// UNIT_FIELD_COMBATREACH default. DELTAS: the hover-offset reach
-	// correction (both legs 0 here — a GO is not a unit, and no hover
-	// applies) and UpdateAllowedPositionZ (no terrain-height query on this
-	// path) are out; the LoS sweep runs through sweepNearPointLOS below.
-	// Backs the scarlet courier stage machine (chapter2.cpp:405-411).
+	// GetContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
+	// via luaContactPoint: searcher reach/hover live-resolved, optional
+	// distance (default CONTACT_DISTANCE 0.5), hover correction, LoS
+	// sweep, searcher UpdateAllowedPositionZ. A GameObject's own combat
+	// reach is 0 (Object.h:313). Backs the scarlet courier stage
+	// machine (chapter2.cpp:405-411).
 	methods["GetContactPoint"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) < 1 {
-			return nil, fmt.Errorf("GetContactPoint requires a WorldObject target")
-		}
-		searcher, ok := args[0].(*scripting.Object)
-		if !ok || searcher == nil {
-			return nil, fmt.Errorf("GetContactPoint requires a WorldObject target")
-		}
-		sx, ok := objectFloat32Field(searcher, "X")
-		if !ok {
-			return nil, fmt.Errorf("GetContactPoint requires a WorldObject target with a position")
-		}
-		sy, ok := objectFloat32Field(searcher, "Y")
-		if !ok {
-			return nil, fmt.Errorf("GetContactPoint requires a WorldObject target with a position")
-		}
-		reach := float32(1.5)
-		if searcher.Type == "Creature" {
-			if guid := luaObjectGUID(searcher); guid != 0 {
-				if motion := srv.findCreatureMotion(state.Map, state.InstanceID, guid); motion != nil {
-					srv.motionMu.Lock()
-					reach = motion.combatReachOrDefault()
-					srv.motionMu.Unlock()
-				}
-			}
-		}
-		angle := math.Atan2(float64(sy-state.Y), float64(sx-state.X))
-		dist := float32(reach) + 0.5
-		px, py := srv.sweepNearPointLOS(state.Map, state.X, state.Y, state.Z, dist, float32(angle))
-		return []any{px, py, state.Z}, nil
+		return luaContactPoint(srv, state.Map, state.InstanceID, state.X, state.Y, state.Z, 0, 0, args)
+	}
+	// GetNearPosition is WorldObject::GetNearPosition (Object.cpp:3313-3318)
+	// via luaNearPosition; a GO is not a unit (collision/hover 0).
+	methods["GetNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		return luaNearPosition(srv, state.Map, state.X, state.Y, state.Z, state.Orientation, 0, 0, args)
 	}
 	// AddUse/GetUseCount are GameObject::AddUse/GetUseCount
 	// (GameObject.h:202-204): the soulwell charge counter. Static DB
@@ -4984,7 +5121,9 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	// (WorldObjectMethods.h:55-61): the gameobject state's stored phase
 	// mask; the set materializes a static GO first (setGameObjectPhaseMask)
 	// and runs the forced UpdateObjectVisibility fan-out when update
-	// (default true). Same-mask sets early-return (Object.cpp:3482).
+	// (default true). WorldObject::SetPhaseMask (Object.cpp:3480-3486)
+	// has no same-mask early return (that is the Unit/Player override),
+	// so an unchanged mask still refreshes visibility.
 	methods["GetPhaseMask"] = luaNoArgs(func() any { return state.PhaseMask })
 	methods["SetPhaseMask"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
@@ -4993,9 +5132,6 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		mask, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
-		}
-		if mask == state.PhaseMask {
-			return nil, nil
 		}
 		srv.setGameObjectPhaseMask(state.Map, state.InstanceID, state.GUID, mask)
 		state.PhaseMask = mask

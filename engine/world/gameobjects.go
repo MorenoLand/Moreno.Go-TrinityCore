@@ -2243,13 +2243,55 @@ func (s *Server) broadcastGameObjectDespawnAt(mapID, instanceID uint32, guid uin
 // and DynamicObject::Remove (DynamicObject.cpp:170-177) both end in
 // RemoveFromWorld, so their Go despawn twins send anim then destroy.
 func (s *Server) broadcastDestroyObjectAt(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32) {
+	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, phase, s.gameObjectVisibilityRange(mapID, instanceID, guid), false, 0)
+}
+
+// destroyForNearbyPlayers is WorldObject::DestroyForNearbyPlayers
+// (Object.cpp:3512-3541) over DestroyForPlayer (:250-273): every
+// player within the object's GetVisibilityRange (radius; dead
+// included, reqAlive=false) who shares its phase gets
+// SMSG_DESTROY_OBJECT (GUID + onDeath byte), preceded by
+// SMSG_ARENA_UNIT_DESTROYED for unit/player GUIDs in an arena.
+// Skipped: the object itself and its charmer (puppet leg). The
+// HaveAtClient gate has no per-player created-set for
+// creatures/GOs in Go (players track visiblePlayers, erased here),
+// so range+phase stand in for it; IsWithinDistInMap's size terms
+// are likewise unmodeled (plain 3D distance).
+func (s *Server) destroyForNearbyPlayers(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32, radius float64, onDeath bool, charmerGUID uint64) {
 	if s == nil || guid == 0 {
 		return
 	}
-	buf := protocol.NewBuffer(9)
-	buf.WriteU64(guid)
-	buf.WriteU8(0)
-	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), buf.Bytes(), mapID, instanceID, x, y, z, phase)
+	if phase == 0 {
+		phase = 1
+	}
+	if radius <= 0 {
+		radius = s.visibilityRangeForMap(mapID)
+	}
+	type recipient struct {
+		sess *session
+		guid uint64
+	}
+	s.sessionsMu.RLock()
+	var targets []recipient
+	for target := range s.sessions {
+		if !target.authed || !target.worldReady.Load() || target.player == nil ||
+			target.player.Map != mapID || target.player.InstanceID != instanceID ||
+			target.playerGUID == guid || target.playerGUID == charmerGUID {
+			continue
+		}
+		if distance3D(target.player.X, target.player.Y, target.player.Z, x, y, z) > radius {
+			continue
+		}
+		targets = append(targets, recipient{sess: target, guid: target.playerGUID})
+	}
+	s.sessionsMu.RUnlock()
+	for _, target := range targets {
+		if phase&target.sess.currentPlayerPhaseMask() == 0 {
+			continue
+		}
+		target.sess.sendDestroyObject(guid, onDeath)
+		target.sess.removeVisiblePlayers([]uint64{guid})
+	}
 }
 
 func (s *Server) nextDynamicGameObjectLowGUID() uint32 {

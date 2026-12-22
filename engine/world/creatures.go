@@ -2962,7 +2962,7 @@ func (s *Server) broadcastCreatureValuesUpdateAtInInstance(mapID, instanceID uin
 	if err != nil || packet == nil {
 		return
 	}
-	s.fanOutCreatureValuesUpdate(packet, mapID, instanceID, guid, true, x, y, z, phase)
+	s.fanOutCreatureValuesUpdateLocked(packet, mapID, instanceID, guid, x, y, z, phase)
 }
 
 // fanOutCreatureValuesUpdate delivers a built creature values-update block
@@ -2981,11 +2981,22 @@ func (s *Server) fanOutCreatureValuesUpdate(packet *protocol.Packet, mapID, inst
 	s.fanOutCreatureValuesUpdateByViewer(func(uint64, uint64, bool) *protocol.Packet { return packet }, mapID, instanceID, guid, gated, cx, cy, cz, phase)
 }
 
+// fanOutCreatureValuesUpdateLocked is the motionMu-held form: the
+// motion and seer lookups take their Locked twins so the autobalance
+// caller (motionMu held) cannot self-deadlock re-locking motionMu.
+func (s *Server) fanOutCreatureValuesUpdateLocked(packet *protocol.Packet, mapID, instanceID uint32, guid uint64, cx, cy, cz float32, phase uint32) {
+	s.fanOutCreatureValuesUpdateByViewerLocked(func(uint64, uint64, bool) *protocol.Packet { return packet }, mapID, instanceID, guid, true, cx, cy, cz, phase, true)
+}
+
 func (s *Server) fanOutCreatureValuesUpdateByViewer(packetFor func(viewerGUID, viewerGroupID uint64, pendingBind bool) *protocol.Packet, mapID, instanceID uint32, guid uint64, gated bool, cx, cy, cz float32, phase uint32) {
+	s.fanOutCreatureValuesUpdateByViewerLocked(packetFor, mapID, instanceID, guid, gated, cx, cy, cz, phase, false)
+}
+
+func (s *Server) fanOutCreatureValuesUpdateByViewerLocked(packetFor func(viewerGUID, viewerGroupID uint64, pendingBind bool) *protocol.Packet, mapID, instanceID uint32, guid uint64, gated bool, cx, cy, cz float32, phase uint32, locked bool) {
 	s.sessionsMu.RLock()
 	targets := make([]seerRecipient, 0, len(s.sessions))
 	for sess := range s.sessions {
-		if !sess.worldReady.Load() || sess.player == nil || sess.player.Map != mapID || sess.player.InstanceID != instanceID {
+		if !sess.authed || !sess.worldReady.Load() || sess.player == nil || sess.player.Map != mapID || sess.player.InstanceID != instanceID {
 			continue
 		}
 		targets = append(targets, seerRecipient{sess: sess, guid: sess.player.GUID, farsight: sess.player.FarsightGUID, x: sess.player.X, y: sess.player.Y, z: sess.player.Z})
@@ -2999,15 +3010,29 @@ func (s *Server) fanOutCreatureValuesUpdateByViewer(packetFor func(viewerGUID, v
 	// map range), not a flat 100yd; the distance leg is 2D.
 	visRange := s.visibilityRangeForMap(mapID)
 	if gated {
-		if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+		var motion *creatureMotion
+		if locked {
+			motion = s.findCreatureMotionLocked(mapID, instanceID, guid)
+		} else {
+			motion = s.findCreatureMotion(mapID, instanceID, guid)
+		}
+		if motion != nil {
 			visRange = s.creatureVisibilityRange(mapID, motion.FarVisible, motion.VisibilityDistType)
+			// BuildPacket's HaveAtClient leg keys on the stored
+			// mask: the 261/SetPhaseMask override wins over the
+			// spawn-row phase callers pass.
+			phase = s.creatureEffectivePhaseMask(motion)
 		}
 	}
 	for _, target := range targets {
 		sess := target.sess
 		if gated {
 			if math.Hypot(float64(target.x-cx), float64(target.y-cy)) > visRange {
-				if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); !ok || math.Hypot(float64(vx-cx), float64(vy-cy)) > visRange {
+				seer := s.seerDeliveryPosition
+				if locked {
+					seer = s.seerDeliveryPositionLocked
+				}
+				if vx, vy, _, ok := seer(mapID, instanceID, target.guid, target.farsight); !ok || math.Hypot(float64(vx-cx), float64(vy-cy)) > visRange {
 					continue
 				}
 			}

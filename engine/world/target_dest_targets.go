@@ -106,9 +106,10 @@ func destDirectionAngle(target uint32) float32 {
 // target position moved by CalcRadius(nullptr) along CalcDirectionAngle (74
 // scales the distance by rand_norm, 75 uses a random angle). There is no
 // combat-reach floor on this path, and the angle is relative to the target's
-// orientation (target->MovePositionToFirstCollision). Go has no collision or
-// map height queries, so the move degrades to a plain offset and z is kept.
-func resolveTargetDestPosition(store *wotlk.Store, target uint32, radiusIndex uint32, tx, ty, tz, tOrientation float32) (float32, float32, float32) {
+// orientation (target->MovePositionToFirstCollision, Object.cpp:3386 —
+// movePositionToFirstCollision, terrain.go; nil server/source keeps the
+// plain offset).
+func resolveTargetDestPosition(srv *Server, src pathGeneratorSource, store *wotlk.Store, target uint32, radiusIndex uint32, tx, ty, tz, tOrientation float32) (float32, float32, float32) {
 	if target == implicitTargetDestTargetEnemy || target == implicitTargetDestTargetAny {
 		return tx, ty, tz
 	}
@@ -123,6 +124,9 @@ func resolveTargetDestPosition(store *wotlk.Store, target uint32, radiusIndex ui
 	if target == implicitTargetDestTargetRandom {
 		dist *= rand.Float32()
 	}
+	if srv != nil && src != nil {
+		return srv.movePositionToFirstCollision(src, tx, ty, tz, tOrientation, dist, destDirectionAngle(target))
+	}
 	angle := destDirectionAngle(target) + tOrientation
 	return tx + dist*float32(math.Cos(float64(angle))), ty + dist*float32(math.Sin(float64(angle))), tz
 }
@@ -132,11 +136,12 @@ func resolveTargetDestPosition(store *wotlk.Store, target uint32, radiusIndex ui
 // C++ early return); otherwise the current destination moved by
 // CalcRadius(m_caster) along CalcDirectionAngle (86 scales the distance by
 // rand_norm, 91 uses a random angle). The angle is relative to the caster's
-// orientation (m_caster->MovePositionToFirstCollision), the start position
-// is the current destination, and there is no combat-reach floor. Collision
-// degrades to a plain offset, z is kept. changed reports whether the
-// destination was modified.
-func resolveDestDestPosition(store *wotlk.Store, target uint32, radiusIndex uint32, level uint32, dx, dy, dz, cOrientation float32, modRadius func(float32) float32) (float32, float32, float32, bool) {
+// orientation (m_caster->MovePositionToFirstCollision, Object.cpp:3386 —
+// movePositionToFirstCollision, terrain.go; the ray still starts at the
+// caster snapshot, as in C++), the start position is the current
+// destination, and there is no combat-reach floor. changed reports whether
+// the destination was modified.
+func resolveDestDestPosition(srv *Server, src pathGeneratorSource, store *wotlk.Store, target uint32, radiusIndex uint32, level uint32, dx, dy, dz, cOrientation float32, modRadius func(float32) float32) (float32, float32, float32, bool) {
 	switch target {
 	case implicitTargetDestDynobjEnemy, implicitTargetDestDynobjAlly,
 		implicitTargetDestDest, implicitTargetDestDynobjNone:
@@ -157,8 +162,37 @@ func resolveDestDestPosition(store *wotlk.Store, target uint32, radiusIndex uint
 	if target == implicitTargetDestDestRandom {
 		dist *= rand.Float32()
 	}
+	if srv != nil && src != nil {
+		nx, ny, nz := srv.movePositionToFirstCollision(src, dx, dy, dz, cOrientation, dist, destDirectionAngle(target))
+		return nx, ny, nz, true
+	}
 	angle := destDirectionAngle(target) + cOrientation
 	return dx + dist*float32(math.Cos(float64(angle))), dy + dist*float32(math.Sin(float64(angle))), dz, true
+}
+
+// pathSourceForDestTarget snapshots the unit a target-dest arm moves
+// from (target->MovePositionToFirstCollision): a live player session
+// or creature motion resolves its real snapshot; anything else (a
+// gameobject anchor, an unregistered motion) gets a generic walker
+// snapshot at the anchor so the raycast/ground legs still run.
+func pathSourceForDestTarget(srv *Server, mapID, instanceID uint32, guid uint64, x, y, z float32) pathGeneratorSource {
+	if srv == nil {
+		return nil
+	}
+	if sess := srv.findSessionByGUID(guid); sess != nil && sess.player != nil {
+		return newPlayerPathSource(sess)
+	}
+	if m := srv.findCreatureMotion(mapID, instanceID, guid); m != nil {
+		srv.motionMu.Lock()
+		src := newCreaturePathSource(srv, m)
+		srv.motionMu.Unlock()
+		return src
+	}
+	return &pathSourceSnapshot{
+		x: x, y: y, z: z, mapID: mapID, instanceID: instanceID, phaseMask: 1,
+		walk: true, swim: true, unitSwim: true,
+		collisionHeight: terrainDefaultCollisionHeight, combatReach: 1.5,
+	}
 }
 
 // spellHasCasterDestTarget reports whether any active effect carries a
@@ -523,7 +557,7 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 				modRadius := func(r float32) float32 {
 					return float32(s.applySpellModFloat(spell, spellModRadius, float64(r)))
 				}
-				x, y, z = resolveCasterDestPosition(s.server.Data, targetType, eff.RadiusIndex, uint32(s.player.Level), s.player.X, s.player.Y, s.player.Z, s.player.Orientation, combatReach, modRadius)
+				x, y, z = resolveCasterDestPosition(s.server, newPlayerPathSource(s), s.server.Data, targetType, eff.RadiusIndex, uint32(s.player.Level), s.player.X, s.player.Y, s.player.Z, s.player.Orientation, combatReach, modRadius)
 				hasDst = true
 				destOp = destOpReset
 				// SpellScript OnDestinationTargetSelect RelocateOffset
@@ -555,8 +589,8 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 						// TARGET_DEST_CASTER_SUMMON destination moves to the
 						// caster's near position at CalcRadius, angle
 						// frand(0.75, 1.25) * pi — MovePosition adds the
-						// caster orientation (Object.cpp:3340) and z is kept
-						// (no map-height model), like the resolver above.
+						// caster orientation inside MovePosition (Object.cpp:3340,
+						// movePosition terrain.go: ground/floor nearer-pick, >6 step-back).
 						// Distinct from the 48682 dummy leg (a5affd0d),
 						// which casts this spell; this is the spell's own
 						// destination leg.
@@ -568,9 +602,8 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 						}
 						dist = modRadius(dist)
 						angle := (0.75 + rand.Float32()*0.5) * float32(math.Pi)
-						angle += s.player.Orientation
-						x = s.player.X + dist*float32(math.Cos(float64(angle)))
-						y = s.player.Y + dist*float32(math.Sin(float64(angle)))
+						src := newPlayerPathSource(s)
+						x, y, z = s.server.movePosition(s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, dist, angle, src.pathCollisionHeight(), src.pathHoverOffset())
 					}
 				}
 			case targetType == implicitTargetDestCasterFishing:
@@ -593,7 +626,7 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 				if !hasUnitTarget {
 					continue
 				}
-				x, y, z = resolveTargetDestPosition(s.server.Data, targetType, eff.RadiusIndex, unitTarget.X, unitTarget.Y, unitTarget.Z, unitTarget.Orientation)
+				x, y, z = resolveTargetDestPosition(s.server, pathSourceForDestTarget(s.server, unitTarget.Map, unitTarget.InstanceID, unitTarget.GUID, unitTarget.X, unitTarget.Y, unitTarget.Z), s.server.Data, targetType, eff.RadiusIndex, unitTarget.X, unitTarget.Y, unitTarget.Z, unitTarget.Orientation)
 				hasDst = true
 				destOp = destOpReset
 			case isDestDestTarget(targetType):
@@ -609,7 +642,7 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 				modRadius := func(r float32) float32 {
 					return float32(s.applySpellModFloat(spell, spellModRadius, float64(r)))
 				}
-				nx, ny, nz, changed := resolveDestDestPosition(s.server.Data, targetType, eff.RadiusIndex, uint32(s.player.Level), x, y, z, s.player.Orientation, modRadius)
+				nx, ny, nz, changed := resolveDestDestPosition(s.server, newPlayerPathSource(s), s.server.Data, targetType, eff.RadiusIndex, uint32(s.player.Level), x, y, z, s.player.Orientation, modRadius)
 				if changed {
 					x, y, z = nx, ny, nz
 					destOp = destOpShift

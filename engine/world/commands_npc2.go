@@ -864,15 +864,17 @@ func (s *session) handleNPCSetPhase(ctx context.Context, args []string) bool {
 		s.sendSysMessage("Select a creature first.")
 		return true
 	}
+	// cs_npc.cpp:831: creature->SetPhaseMask(mask, true) runs BEFORE
+	// SaveToDB — the full twin (controlled/summon propagation,
+	// single-target strip, passengers, forced visibility tail;
+	// same-mask early return). A missing world DB skips only the
+	// save, never the live set.
+	if s.server != nil {
+		s.server.setCreaturePhaseMask(motion, mask, true)
+	}
 	db := s.npcWorldDB()
 	if db == nil {
 		return true
-	}
-	// cs_npc.cpp:831: creature->SetPhaseMask(mask, true) — the full
-	// twin (controlled/summon propagation, single-target strip,
-	// passengers, forced visibility tail; same-mask early return).
-	if s.server != nil {
-		s.server.setCreaturePhaseMask(motion, mask, true)
 	}
 	if !motionIsPet(motion) {
 		_, _ = db.ExecContext(ctx, "UPDATE creature SET phaseMask = ? WHERE guid = ?", mask, uint32(motion.GUID&0x00FFFFFF))

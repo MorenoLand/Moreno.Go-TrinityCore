@@ -499,8 +499,12 @@ local function whitemaneDamageTaken(event, creature, attacker, damage)
             local dx = mograine:GetX() - creature:GetX()
             local dy = mograine:GetY() - creature:GetY()
             local angle = math.atan2(dy, dx)
-            local tx = mograine:GetX() - 2.0 * math.cos(angle)
-            local ty = mograine:GetY() - 2.0 * math.sin(angle)
+            -- C++ me->MovePosition(mograinePos, 2.0, me->GetRelativeAngle(mograinePos))
+            -- (boss_mograine_and_whitemane.cpp:377): MovePosition adds me's
+            -- orientation, netting the absolute me->mograine angle, so the
+            -- point lands 2yd BEYOND Mograine, not before him.
+            local tx = mograine:GetX() + 2.0 * math.cos(angle)
+            local ty = mograine:GetY() + 2.0 * math.sin(angle)
             creature:MoveTo(POINT_WHITEMANE_MOVE_TO_MOGRAINE, tx, ty, mograine:GetZ())
         end
     end

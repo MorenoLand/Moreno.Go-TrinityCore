@@ -210,6 +210,23 @@ func (s *session) luaPlayer() *scripting.Object {
 		miscSetPhaseMask(s, mask, luaOptionalBoolArg(args, 1, true))
 		return nil, nil
 	}
+	// GetContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
+	// via luaContactPoint (lua_objects.go): this player is the target,
+	// args[0] the searcher, args[1] the optional distance (felmyst's
+	// GetContactPoint(me, 70) breath point).
+	methods["GetContactPoint"] = func(_ context.Context, args []any) ([]any, error) {
+		var hover float32
+		if s.hasAuraType(spellAuraHover) {
+			hover = 1.0
+		}
+		return luaContactPoint(s.server, state.Map, state.InstanceID, state.X, state.Y, state.Z, miscPlayerCombatReach(state), hover, args)
+	}
+	// GetNearPosition is WorldObject::GetNearPosition (Object.cpp:3313-3318)
+	// via luaNearPosition (lua_objects.go).
+	methods["GetNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		src := newPlayerPathSource(s)
+		return luaNearPosition(s.server, state.Map, state.X, state.Y, state.Z, state.Orientation, src.pathCollisionHeight(), src.pathHoverOffset(), args)
+	}
 	// GetMap is WorldObject::GetMap: the DBC-backed Map object for the
 	// player's map/instance (NewMapObject + mapLive, the same
 	// builder behind the creature surface and the instance hooks' map

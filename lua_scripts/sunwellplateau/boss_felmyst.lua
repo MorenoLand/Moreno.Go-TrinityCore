@@ -78,10 +78,8 @@
 -- FLIGHT) with MoveTo arrivals driving steps 1/5/7 through
 -- MovementInform (ev28, POINT_MOTION_TYPE gate) and timers driving
 -- the rest. Approximations, all documented at the arm: case 5's
--- GetContactPoint is computed in Lua from the target->felmyst ray
--- (math.atan2, the GetAbsoluteAngle twin): target + 81.5 (target
--- reach 1.5 + felmyst reach 10 + 70) along that ray, z = target Z
--- + 10 (Object.cpp:3334-3348); EVENT_SUMMON_FOG's
+-- GetContactPoint(me, 70) rides the player-surface bridge
+-- (Object.cpp:3334-3338), z = target Z + 10; EVENT_SUMMON_FOG's
 -- UpdateGroundPositionZ has no bridge, so the fog trail spawns at
 -- the current Z; case 9 chases via MoveChase (DoStartMovement twin)
 -- but the Go chase never fires ev28 (creaturemotion.go:5725), so
@@ -500,14 +498,11 @@ felmystFlightSequence = function(creature, guid)
         end
         st.breathX = target:GetX()
         st.breathY = target:GetY()
-        local angle = math.atan2(creature:GetY() - target:GetY(), creature:GetX() - target:GetX())
-        -- GetContactPoint is target-based (Object.cpp:3334-3348):
-        -- target + (target reach 1.5 + felmyst reach 10 + 70) along
-        -- the target->felmyst ray, z = target Z + 10.
-        creature:MoveTo(0,
-            target:GetX() + 81.5 * math.cos(angle),
-            target:GetY() + 81.5 * math.sin(angle),
-            target:GetZ() + 10)
+        -- GetContactPoint(me, 70) (Object.cpp:3334-3338): target +
+        -- (both live combat reaches + 70) along the target->felmyst
+        -- ray; z = target Z + 10 (the C++ +10 after the call).
+        local cx, cy = target:GetContactPoint(creature, 70)
+        creature:MoveTo(0, cx, cy, target:GetZ() + 10)
         st.flightCount = 6
     elseif step == 6 then
         -- :367-371: face the breath target, next step in 10s

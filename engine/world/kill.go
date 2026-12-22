@@ -346,10 +346,15 @@ func (s *Server) removeCreatureCorpseNow(ctx context.Context, motion *creatureMo
 	}
 	broadcastMap, instanceID := s.corpseRemovalBroadcastMap(record)
 	rawGUID := creatureWorldGUID(record.GUID, record.Entry)
-	destroyBuf := protocol.NewBuffer(9)
-	destroyBuf.WriteU64(rawGUID)
-	destroyBuf.WriteU8(0)
-	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), broadcastMap, instanceID, record.X, record.Y, record.Z, motion.PhaseMask)
+	// RemoveCorpse calls DestroyForNearbyPlayers directly
+	// (Creature.cpp:396, not via RemoveFromWorld), so
+	// IsDuringRemoveFromWorld is false and onDeath=0; the fan-out
+	// runs at the creature's visibility range and effective phase,
+	// charmer skipped.
+	s.motionMu.Lock()
+	farVisible, distType, charmerGUID := motion.FarVisible, motion.VisibilityDistType, motion.CharmerGUID
+	s.motionMu.Unlock()
+	s.destroyForNearbyPlayers(broadcastMap, instanceID, rawGUID, record.X, record.Y, record.Z, s.creatureEffectivePhaseMask(motion), s.creatureVisibilityRange(broadcastMap, farVisible, distType), false, charmerGUID)
 	s.clearLootState(broadcastMap, instanceID, rawGUID)
 	if broadcastMap != record.Map {
 		s.clearLootState(record.Map, instanceID, rawGUID)
@@ -467,25 +472,26 @@ func (s *Server) processCreatureCorpseRemovals(ctx context.Context, now time.Tim
 		// Records whose respawn already won (At reached first) never
 		// reach this sweep, matching the single-motion model: once
 		// revived there is no corpse left to remove.
-		var corpsePhase uint32
-		corpsePhaseKnown := false
 		corpseMotion := s.findCreatureMotion(broadcastMap, instanceID, rawGUID)
 		if corpseMotion != nil {
 			_ = s.fireCreatureCorpseRemoved(ctx, corpseMotion, item.respawn.RespawnDelay)
 			s.smartCorpseRemoved(ctx, corpseMotion, item.respawn.RespawnDelay)
-			corpsePhase, corpsePhaseKnown = corpseMotion.PhaseMask, true
 		}
-		destroyBuf := protocol.NewBuffer(9)
-		destroyBuf.WriteU64(rawGUID)
-		destroyBuf.WriteU8(0)
-		// Creature::RemoveCorpse (Creature.cpp:393) destroys through the
-		// corpse's own SendMessageToSet; without a motion the phase is
-		// unknown, so the old phase-blind fan-out is kept there.
-		if corpsePhaseKnown {
-			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), broadcastMap, instanceID, item.respawn.X, item.respawn.Y, item.respawn.Z, corpsePhase)
-		} else {
-			s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), broadcastMap, instanceID, item.respawn.X, item.respawn.Y, item.respawn.Z, nil)
+		// Creature::RemoveCorpse (Creature.cpp:393) calls
+		// DestroyForNearbyPlayers directly (onDeath=0, not via
+		// RemoveFromWorld); without a motion the phase/range fall back to
+		// PHASEMASK_NORMAL / map range inside the helper.
+		var corpsePhase uint32
+		var corpseRadius float64
+		var charmerGUID uint64
+		if corpseMotion != nil {
+			corpsePhase = s.creatureEffectivePhaseMask(corpseMotion)
+			s.motionMu.Lock()
+			corpseRadius = s.creatureVisibilityRange(broadcastMap, corpseMotion.FarVisible, corpseMotion.VisibilityDistType)
+			charmerGUID = corpseMotion.CharmerGUID
+			s.motionMu.Unlock()
 		}
+		s.destroyForNearbyPlayers(broadcastMap, instanceID, rawGUID, item.respawn.X, item.respawn.Y, item.respawn.Z, corpsePhase, corpseRadius, false, charmerGUID)
 		s.clearLootState(broadcastMap, instanceID, rawGUID)
 		if broadcastMap != item.respawn.Map {
 			s.clearLootState(item.respawn.Map, instanceID, rawGUID)

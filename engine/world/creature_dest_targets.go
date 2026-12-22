@@ -433,7 +433,7 @@ func (s *Server) resolveCreatureSpellDestinationWithTrajSnapshots(ctx context.Co
 			switch {
 			case isCasterDestTarget(targetType):
 				otherDest = true
-				x, y, z = resolveCasterDestPosition(s.Data, targetType, eff.RadiusIndex, m.Level, m.X, m.Y, m.Z, m.Orientation, combatReach, modRadius)
+				x, y, z = resolveCasterDestPosition(s, newCreaturePathSource(s, m), s.Data, targetType, eff.RadiusIndex, m.Level, m.X, m.Y, m.Z, m.Orientation, combatReach, modRadius)
 				// SpellScript OnDestinationTargetSelect RelocateOffset leg
 				// (spell_prince_taldaram_flame_sphere_summon,
 				// boss_prince_taldaram.cpp:496-501): the EFFECT_0
@@ -462,10 +462,10 @@ func (s *Server) resolveCreatureSpellDestinationWithTrajSnapshots(ctx context.Co
 				if !hasUnitTarget {
 					continue
 				}
-				x, y, z = resolveTargetDestPosition(s.Data, targetType, eff.RadiusIndex, unitX, unitY, unitZ, unitO)
+				x, y, z = resolveTargetDestPosition(s, pathSourceForDestTarget(s, m.Map, m.InstanceID, targetGUID, unitX, unitY, unitZ), s.Data, targetType, eff.RadiusIndex, unitX, unitY, unitZ, unitO)
 			case isDestDestTarget(targetType):
 				otherDest = true
-				if nx, ny, nz, changed := resolveDestDestPosition(s.Data, targetType, eff.RadiusIndex, m.Level, x, y, z, m.Orientation, modRadius); changed {
+				if nx, ny, nz, changed := resolveDestDestPosition(s, newCreaturePathSource(s, m), s.Data, targetType, eff.RadiusIndex, m.Level, x, y, z, m.Orientation, modRadius); changed {
 					x, y, z = nx, ny, nz
 				}
 			case targetType == implicitTargetDestTraj:

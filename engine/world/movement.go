@@ -2282,12 +2282,19 @@ func (s *Server) broadcastCreatureCreateToVisibleSetBuilt(mapID, instanceID uint
 			creatureGUID = creatureWorldGUID(spawn.GUID, spawn.Entry)
 		}
 	}
+	// Create range is the object's GetVisibilityRange (Object.cpp:
+	// 1534-1542: DB override, far-visible, else map range), 2D
+	// (CanSeeOrDetect sight leg, Object.cpp:1618) — not flat 100yd 3D.
+	visRange := s.visibilityRangeForMap(mapID)
+	if spawn != nil {
+		visRange = s.creatureVisibilityRange(mapID, s.creatureScriptFarVisible(mapID, instanceID, spawn.GUID, spawn.Entry), spawn.VisibilityDistanceType)
+	}
 	for _, r := range targets {
-		rx, ry, rz := r.x, r.y, r.z
-		if vx, vy, vz, ok := s.seerDeliveryPosition(mapID, instanceID, r.guid, r.farsight); ok {
-			rx, ry, rz = vx, vy, vz
+		rx, ry := r.x, r.y
+		if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, r.guid, r.farsight); ok {
+			rx, ry = vx, vy
 		}
-		if distance3D(rx, ry, rz, cx, cy, cz) > 100.0 {
+		if math.Hypot(float64(rx-cx), float64(ry-cy)) > visRange {
 			continue
 		}
 		if spawn != nil && targetPhase&r.sess.currentPlayerPhaseMask() == 0 {
@@ -2397,12 +2404,13 @@ func (s *Server) broadcastGameObjectCreateToVisibleSetAt(opcode uint16, payload 
 		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
 	}
 	s.sessionsMu.RUnlock()
+	visRange := s.visibilityRangeForMap(mapID)
 	for _, target := range targets {
-		rx, ry, rz := target.x, target.y, target.z
-		if vx, vy, vz, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); ok {
-			rx, ry, rz = vx, vy, vz
+		rx, ry := target.x, target.y
+		if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); ok {
+			rx, ry = vx, vy
 		}
-		if distance3D(rx, ry, rz, x, y, z) > 100.0 {
+		if math.Hypot(float64(rx-x), float64(ry-y)) > visRange {
 			continue
 		}
 		if targetPhase&target.sess.currentPlayerPhaseMask() == 0 {

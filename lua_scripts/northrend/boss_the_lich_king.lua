@@ -2779,8 +2779,8 @@ end
 -- C++ npc_strangulate_vehicle UpdateAI EVENT_MOVE_TO_LICH_KING
 -- (:1660-1669): if farther than 10yd from the Lich King, MovePoint(0)
 -- to a near position 7.5-12.5yd from the LK on the LK->vehicle angle.
--- GetNearPosition / GetAbsoluteAngle have no bridge — computed here
--- with math.atan2 + GetX/GetY at the LK's Z (the SetFacingToObject
+-- GetAbsoluteAngle has no bridge — computed here with math.atan2;
+-- GetNearPosition rides the creature-surface bridge (the SetFacingToObject
 -- comment's atan2 twin, lua_creature_events.go:4341); the LK is
 -- resolved via FindNearestCreature (the terenasDamageTaken precedent)
 -- instead of instance GetGuidData. GetExactDist rides the object.go
@@ -2794,7 +2794,11 @@ local function onVehicleMoveToLichKing(creature, guid)
     if creature:GetExactDistance(lichKing) > 10.0 then
         local angle = math.atan2(creature:GetY() - lichKing:GetY(), creature:GetX() - lichKing:GetX())
         local dist = math.random() * 5.0 + 7.5
-        creature:MoveTo(0, lichKing:GetX() + dist * math.cos(angle), lichKing:GetY() + dist * math.sin(angle), lichKing:GetZ())
+        -- GetNearPosition(dist, angle): MovePosition adds the LK
+        -- orientation to the absolute angle (Object.cpp:3340), the
+        -- C++ double-add verbatim.
+        local x, y, z = lichKing:GetNearPosition(dist, angle)
+        creature:MoveTo(0, x, y, z)
     end
 end
 

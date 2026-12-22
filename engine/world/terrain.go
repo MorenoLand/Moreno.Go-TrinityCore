@@ -177,6 +177,177 @@ func (s *Server) updateAllowedPositionZForMotion(motion *creatureMotion, x, y, z
 	return z, ground
 }
 
+// movePosition is WorldObject::MovePosition (Object.cpp:3340-3384):
+// the position moved dist along orientation+angle, ground-snapped.
+// An invalid destination (Trinity::IsValidMapCoord on dest x/y and
+// the start z) leaves the position unchanged. Otherwise destz is
+// the nearer of the from-MAX_HEIGHT ground and the from-z floor
+// (GetMapHeight, collision height lifting the floor search origin);
+// while |z-destz| > 6 the point steps back dist/10 toward the start,
+// at most 10 steps — if every step still exceeds 6 the position is
+// NOT relocated (C++ falls out of the loop with pos untouched), but
+// the NormalizeMapCoord + UpdateGroundPositionZ tail still runs on
+// it. A missing height reads INVALID_HEIGHT, as C++ GetMapHeight
+// returns it, so a heightless destination steps back / stays put
+// rather than snapping to a fabricated z. Orientation is the
+// caller's to stamp (C++ sets pos orientation to the object's).
+func (s *Server) movePosition(mapID uint32, x, y, z, orientation, dist, angle, collisionHeight, hoverOffset float32) (float32, float32, float32) {
+	angle += orientation
+	destX := x + dist*float32(math.Cos(float64(angle)))
+	destY := y + dist*float32(math.Sin(float64(angle)))
+	if !validTrinityMapCoordinates(destX, destY, z, 0) {
+		return x, y, z
+	}
+	heightAt := func(hx, hy float32) float32 {
+		ground, ok := s.mapHeight(mapID, hx, hy, terrainMaxHeight, true, terrainDefaultHeightSearch)
+		if !ok {
+			ground = terrainInvalidHeight
+		}
+		floor, ok := s.mapHeight(mapID, hx, hy, z+collisionHeight, true, terrainDefaultHeightSearch)
+		if !ok {
+			floor = terrainInvalidHeight
+		}
+		if math.Abs(float64(ground-z)) <= math.Abs(float64(floor-z)) {
+			return ground
+		}
+		return floor
+	}
+	destZ := heightAt(destX, destY)
+	step := dist / 10.0
+	relocated := false
+	for j := 0; j < 10; j++ {
+		if math.Abs(float64(z-destZ)) > 6 {
+			destX -= step * float32(math.Cos(float64(angle)))
+			destY -= step * float32(math.Sin(float64(angle)))
+			destZ = heightAt(destX, destY)
+		} else {
+			relocated = true
+			break
+		}
+	}
+	if !relocated {
+		destX, destY, destZ = x, y, z
+	}
+	destX = normalizeMapCoord(destX)
+	destY = normalizeMapCoord(destY)
+	destZ = s.updateGroundPositionZ(mapID, destX, destY, destZ, collisionHeight, hoverOffset)
+	return destX, destY, destZ
+}
+
+// movePositionToFirstCollision is WorldObject::
+// MovePositionToFirstCollision (Object.cpp:3386-3478) for a unit
+// source snapshot: the position moved dist along
+// orientation+angle, shortened to the detour raycast's last point
+// under the PATHFIND type gate (a type carrying a bit outside
+// NORMAL/SHORTCUT/INCOMPLETE/FARFROMPOLY_END while NOT_USING_PATH
+// is clear leaves the position unchanged), then
+// UpdateAllowedPositionZ with its groundZ out-leg: no ground under
+// a non-flyer falls back to the grid height + hover. The ray starts
+// at the snapshot position (the object's live position, which for
+// the dest-dest spell arm differs from the moved position, as in
+// C++). Residual: the static-VMAP and dynamic-GO getObjectHitPos
+// back-off legs (Object.cpp:3416-3453) have no hit-point model in
+// Go (terrain.go vmapDisable note), so a NOT_USING_PATH shortcut
+// end stands unshortened by walls/GOs; the transport early-out of
+// UpdateAllowedPositionZ likewise has no source model.
+func (s *Server) movePositionToFirstCollision(src pathGeneratorSource, x, y, z, orientation, dist, angle float32) (float32, float32, float32) {
+	if s == nil || src == nil {
+		return x, y, z
+	}
+	angle += orientation
+	destX := x + dist*float32(math.Cos(float64(angle)))
+	destY := y + dist*float32(math.Sin(float64(angle)))
+	destZ := z
+	if !validTrinityMapCoordinates(destX, destY, 0, 0) {
+		return x, y, z
+	}
+	gen := NewPathGenerator(s, src)
+	gen.SetUseRaycast(true)
+	gen.CalculatePath(destX, destY, destZ, false)
+	pt := gen.PathType()
+	if pt&pathfindNotUsingPath == 0 && pt&^(pathfindNormal|pathfindShortcut|pathfindIncomplete|pathfindFarFromPolyEnd) != 0 {
+		return x, y, z
+	}
+	pts := gen.PathPoints()
+	if len(pts) == 0 {
+		return x, y, z
+	}
+	last := pts[len(pts)-1]
+	destX, destY, destZ = last.X, last.Y, last.Z
+	// C++ normalizes the START position here (Object.cpp:3456-3457
+	// reads pos, not dest — an upstream quirk: the returned point
+	// is the un-normalized raycast end, so no clamp applies here).
+	var groundZ float32
+	destZ, groundZ = s.allowedPositionZ(src, destX, destY, destZ)
+	if groundZ <= terrainInvalidHeight && !src.pathCanFly() {
+		if gridHeight, ok := s.mapGridHeight(src.pathMapID(), destX, destY); ok && gridHeight > terrainInvalidHeight {
+			destZ = gridHeight + src.pathHoverOffset()
+		}
+	}
+	return destX, destY, destZ
+}
+
+// allowedPositionZ is WorldObject::UpdateAllowedPositionZ
+// (Object.cpp:1458-1511) for a unit source snapshot, returning the
+// clamped z and the groundZ out-leg. The transport early-out has
+// no source model (pathgenerator.go header).
+func (s *Server) allowedPositionZ(src pathGeneratorSource, x, y, z float32) (float32, float32) {
+	mapID := src.pathMapID()
+	hoverOffset := src.pathHoverOffset()
+	var groundZ float32
+	if src.pathCanFly() {
+		ground, ok := s.mapHeight(mapID, x, y, z+src.pathCollisionHeight(), true, terrainDefaultHeightSearch)
+		if !ok {
+			ground = terrainInvalidHeight
+		}
+		groundZ = ground + hoverOffset
+		if z < groundZ {
+			z = groundZ
+		}
+	} else {
+		var maxZ float32
+		if src.pathUnitCanSwim() {
+			maxZ, groundZ = s.mapWaterOrGroundLevel(mapID, x, y, z, src.pathCollisionHeight())
+		} else {
+			ground, ok := s.mapHeight(mapID, x, y, z+src.pathCollisionHeight(), true, terrainDefaultHeightSearch)
+			if !ok {
+				ground = terrainInvalidHeight
+			}
+			maxZ, groundZ = ground, ground
+		}
+		if maxZ > terrainInvalidHeight {
+			maxZ += hoverOffset
+			groundZ += hoverOffset
+			if z > maxZ {
+				z = maxZ
+			} else if z < groundZ {
+				z = groundZ
+			}
+		}
+	}
+	return z, groundZ
+}
+
+// contactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
+// over GetNearPoint/GetNearPoint2D (:3243-3305): effective reach is
+// target+searcher combat reach shrunk by the hover-offset delta
+// (sqrt(max(reach^2-hoverDelta^2,0))), the point sits dist beyond it
+// along angle (target-to-searcher), takes the LoS sweep, and z
+// starts at the target z clamped by the SEARCHER's
+// UpdateAllowedPositionZ. A nil searcher source keeps z at tz.
+func (s *Server) contactPoint(mapID uint32, tx, ty, tz, targetReach, searcherReach, dist, angle, hoverDelta float32, searcher pathGeneratorSource) (float32, float32, float32) {
+	reach := targetReach + searcherReach
+	if hoverDelta != 0 {
+		reach = float32(math.Sqrt(math.Max(float64(reach*reach-hoverDelta*hoverDelta), 0)))
+	}
+	px, py := s.sweepNearPointLOS(mapID, tx, ty, tz, reach+dist, angle)
+	pz := tz
+	if searcher != nil {
+		pz, _ = s.allowedPositionZ(searcher, px, py, tz)
+	}
+	return px, py, pz
+}
+
 // vmapDisable* mirror the VMAP::VMAP_DISABLE_* bits (VMapManager2.h:71-74),
 // the disables-table flags for DISABLE_TYPE_VMAP rows (DisableMgr.h:33).
 // getObjectHitPos (VMapManager2.cpp:189) has no Go twin — no Go caller needs

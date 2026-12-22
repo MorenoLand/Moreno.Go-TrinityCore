@@ -3990,14 +3990,26 @@ func (s *Server) smartPlaySound(motion *creatureMotion, tgt smartTarget, sound u
 			_ = sess.write(opcode, payload, true)
 			return
 		}
-		s.broadcastToVisibleSetFromPhase(opcode, payload, sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, motion.PhaseMask)
+		// SendMessageToSet(data, true) from the TARGET player
+		// (Object.cpp:3490-3493): self leg plus the visible set in
+		// the target's phase — not the script creature's phase,
+		// which could exclude the target themself.
+		_ = sess.write(opcode, payload, true)
+		s.broadcastToVisibleSetFromSession(sess, opcode, payload)
 		return
 	}
 	tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid)
 	if tm == nil {
 		return
 	}
-	s.broadcastToVisibleSetFromPhase(opcode, payload, tm.Map, tm.InstanceID, tm.X, tm.Y, tm.Z, tm.PhaseMask)
+	s.motionMu.Lock()
+	mapID, instanceID, x, y, z := tm.Map, tm.InstanceID, tm.X, tm.Y, tm.Z
+	farVisible, distType := tm.FarVisible, tm.VisibilityDistType
+	s.motionMu.Unlock()
+	phase := s.creatureEffectivePhaseMask(tm)
+	// SendMessageToSet radius is the source's GetVisibilityRange
+	// (Object.cpp:1534-1542), not the flat map range.
+	s.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, x, y, z, s.creatureVisibilityRange(mapID, farVisible, distType), phase)
 }
 
 // smartActionSound is SMART_ACTION_SOUND (SmartScript.cpp:346-361):
@@ -4521,10 +4533,9 @@ func (s *Server) smartActionCombatStop(ctx context.Context, motion *creatureMoti
 // the GO leg is setGameObjectPhaseMask (the materialize-then-write
 // twin of setGameObjectLootState). Not carried, same as the Lua
 // bridge: the controlled-unit / summon-slot propagation
-// (Unit.cpp:12474-12485), the single-target-aura strip, and the
-// UpdateObjectVisibility fan-out (Go keeps no persistent per-player
-// visibility set to refresh; phase-filtered broadcasts read the
-// stored mask). TDB 26091: 42 rows, 36 live (src0+9); masks 1/2/3/
+// (Unit.cpp:12474-12485) and the single-target-aura strip — both
+// now carried by setCreaturePhaseMask/miscSetPhaseMask; the GO leg
+// runs the UpdateObjectVisibility fan-out below. TDB 26091: 42 rows, 36 live (src0+9); masks 1/2/3/
 // 8/64/256, ap2-6 all 0; targets SELF (35), CREATURE_RANGE (3),
 // CREATURE_GUID (2), CLOSEST_GAMEOBJECT (1, GO-sourced),
 // ACTION_INVOKER (1). The 6 src1 GO-source rows stay residual
@@ -4537,6 +4548,12 @@ func (s *Server) smartActionSetIngamePhaseMask(ctx context.Context, motion *crea
 	for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
 		if tgt.isGameObject {
 			s.setGameObjectPhaseMask(motion.Map, motion.InstanceID, tgt.guid, mask)
+			// WorldObject::SetPhaseMask(mask, true) tail
+			// (Object.cpp:3483-3485): UpdateObjectVisibility runs
+			// even on an unchanged mask.
+			if gx, gy, _, _, ok := s.gameObjectPositionInInstance(motion.Map, motion.InstanceID, tgt.guid); ok {
+				s.updateUnitVisibility(ctx, motion.Map, motion.InstanceID, tgt.guid, gx, gy, true)
+			}
 			continue
 		}
 		if tgt.isPlayer {
@@ -5951,34 +5968,41 @@ func (s *Server) smartSetFacing(motion *creatureMotion, ori float32) {
 }
 
 // smartContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
-// + GetNearPoint2D (:3243-3270): the point at targetReach + meReach +
-// dist from the target along the target-to-me angle, z pinned to the
-// target's z. A creature target reads its live combat reach, a player
-// target the 1.5 UNIT_FIELD_COMBATREACH default, a GO target 0
-// (Object.h:313). The hover-offset correction and
-// UpdateAllowedPositionZ stay out; the LoS sweep runs through
-// sweepNearPointLOS below, the Lua GetContactPoint deltas.
+// + GetNearPoint2D (:3243-3270) via contactPoint (terrain.go): live
+// reaches (player target reads its stored combat reach, not the 1.5
+// default), hover-offset correction, LoS sweep, and the searcher
+// (me) UpdateAllowedPositionZ z clamp.
 func (s *Server) smartContactPoint(motion *creatureMotion, tgt smartTarget, tx, ty, tz float32, dist float32) (float32, float32, float32) {
 	targetReach := float32(1.5)
+	var targetHover float32
 	if tgt.isGameObject {
 		targetReach = 0
-	} else if !tgt.isPlayer {
-		if tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid); tm != nil {
-			s.motionMu.Lock()
-			targetReach = tm.combatReachOrDefault()
-			s.motionMu.Unlock()
+	} else if tgt.isPlayer {
+		if sess := s.findSessionByGUID(tgt.guid); sess != nil && sess.player != nil {
+			targetReach = miscPlayerCombatReach(sess.player)
+			if sess.hasAuraType(spellAuraHover) {
+				targetHover = 1.0
+			}
 		}
+	} else if tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid); tm != nil {
+		s.motionMu.Lock()
+		targetReach = tm.combatReachOrDefault()
+		if tm.Hovering {
+			targetHover = tm.HoverHeight
+		}
+		s.motionMu.Unlock()
 	}
 	s.motionMu.Lock()
 	meReach := motion.combatReachOrDefault()
 	mx, my := motion.X, motion.Y
+	var meHover float32
+	if motion.Hovering {
+		meHover = motion.HoverHeight
+	}
+	src := newCreaturePathSource(s, motion)
 	s.motionMu.Unlock()
-	angle := math.Atan2(float64(my-ty), float64(mx-tx))
-	d := float64(targetReach + meReach + dist)
-	// GetContactPoint is a GetNearPoint call (Object.cpp:3334-3338),
-	// so the point takes the LoS sweep (Object.cpp:3272-3309).
-	sx, sy := s.sweepNearPointLOS(motion.Map, tx, ty, tz, float32(d), float32(angle))
-	return sx, sy, tz
+	angle := float32(math.Atan2(float64(my-ty), float64(mx-tx)))
+	return s.contactPoint(motion.Map, tx, ty, tz, targetReach, meReach, dist, angle, targetHover-meHover, src)
 }
 
 // smartActionSetOrientation is SMART_ACTION_SET_ORIENTATION
@@ -8205,26 +8229,45 @@ func (s *Server) smartActionGOFlag(ctx context.Context, motion *creatureMotion, 
 }
 
 // broadcastCreatureDestroyToPlayers pushes SMSG_DESTROY_OBJECT for a
-// creature to every non-GM-seer session in its map/instance — the hide
+// creature to nearby non-GM-seer sessions in its phase — the hide
 // half of the Lua SetVisible twin. Seers whose detect reaches
 // SEC_GAMEMASTER keep seeing the unit, matching C++ server-side
-// visibility SERVERSIDE_VISIBILITY_GM (Object.cpp:1622-1630).
+// visibility SERVERSIDE_VISIBILITY_GM (Object.cpp:1622-1630). The
+// fan-out is the DestroyForNearbyPlayers shape (Object.cpp:3512-
+// 3541: creature GetVisibilityRange, phase intersect, arena leg via
+// sendDestroyObject) rather than instance-wide; the HaveAtClient
+// gate has no creature known-set to read.
 func (s *Server) broadcastCreatureDestroyToPlayers(mapID, instanceID uint32, guid uint64) {
-	destroyBuf := protocol.NewBuffer(9)
-	destroyBuf.WriteU64(guid)
-	destroyBuf.WriteU8(0)
-	payload := destroyBuf.Bytes()
-	opcode := uint16(protocol.OpcodeSMSG_DESTROY_OBJECT)
+	m := s.findCreatureMotion(mapID, instanceID, guid)
+	if m == nil {
+		return
+	}
+	s.motionMu.Lock()
+	x, y, z := m.X, m.Y, m.Z
+	farVisible, distType := m.FarVisible, m.VisibilityDistType
+	s.motionMu.Unlock()
+	phase := s.creatureEffectivePhaseMask(m)
+	radius := s.creatureVisibilityRange(mapID, farVisible, distType)
 	s.sessionsMu.RLock()
+	var targets []*session
 	for target := range s.sessions {
 		if !target.authed || !target.worldReady.Load() || target.player == nil ||
 			target.player.Map != mapID || target.player.InstanceID != instanceID ||
 			target.gmVisibilityDetect >= secGameMaster {
 			continue
 		}
-		_ = target.write(opcode, payload, true)
+		if distance3D(target.player.X, target.player.Y, target.player.Z, x, y, z) > radius {
+			continue
+		}
+		targets = append(targets, target)
 	}
 	s.sessionsMu.RUnlock()
+	for _, target := range targets {
+		if phase&target.currentPlayerPhaseMask() == 0 {
+			continue
+		}
+		target.sendDestroyObject(guid, false)
+	}
 }
 
 // smartActionSetVisibility is SMART_ACTION_SET_VISIBILITY
