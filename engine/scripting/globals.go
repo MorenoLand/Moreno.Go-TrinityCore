@@ -1011,6 +1011,67 @@ func NewItemObject(guid uint64, entry, count uint32, live ItemLive) *Object {
 					} else {
 						flags &^= itemFlagSoulbound
 					}
+					if flags != inst.Flags {
+						live.UpdateInstance(ItemInstanceUpdate{Flags: &flags})
+					}
+				}
+			}
+			return []any{}, nil
+		},
+		// HasFlag/SetFlag/RemoveFlag are Object::HasFlag/SetFlag/
+		// RemoveFlag (Object.cpp:843/804/819) on the one item slot
+		// with a live backing word, ITEM_FIELD_FLAGS (21,
+		// UpdateFields.h:42): any-bit test, OR, AND-NOT, and a
+		// no-change write stores and queues nothing. Other slots
+		// have no item backing in Go and read false / ignore
+		// writes, the indexed-value precedent.
+		"HasFlag": func(_ context.Context, args []any) ([]any, error) {
+			field, err := objectArgumentUint32(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			flag, err := objectArgumentUint32(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if field != 21 || live.LoadInstance == nil {
+				return []any{false}, nil
+			}
+			inst, ok := live.LoadInstance()
+			if !ok {
+				return []any{false}, nil
+			}
+			return []any{inst.Flags&flag != 0}, nil
+		},
+		"SetFlag": func(_ context.Context, args []any) ([]any, error) {
+			field, err := objectArgumentUint32(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			flag, err := objectArgumentUint32(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if field == 21 && live.LoadInstance != nil && live.UpdateInstance != nil {
+				if inst, ok := live.LoadInstance(); ok && inst.Flags|flag != inst.Flags {
+					flags := inst.Flags | flag
+					live.UpdateInstance(ItemInstanceUpdate{Flags: &flags})
+				}
+			}
+			return []any{}, nil
+		},
+		"RemoveFlag": func(_ context.Context, args []any) ([]any, error) {
+			field, err := objectArgumentUint32(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			flag, err := objectArgumentUint32(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if field == 21 && live.LoadInstance != nil && live.UpdateInstance != nil {
+				if inst, ok := live.LoadInstance(); ok && inst.Flags&^flag != inst.Flags {
+					flags := inst.Flags &^ flag
 					live.UpdateInstance(ItemInstanceUpdate{Flags: &flags})
 				}
 			}

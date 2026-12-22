@@ -542,8 +542,8 @@ func (s *Server) serverUseGooberGameObject(ctx context.Context, guid uint64, ent
 }
 
 // setGameObjectFlag mirrors GameObject::SetFlag(GAMEOBJECT_FLAGS, flag)
-// (GameObject.cpp ApplyModFlag path): ORs the bits into the live dynamic
-// state and broadcasts the flags field, the same values-update twin
+// (Object.cpp:804): ORs the bits into the live dynamic state and
+// broadcasts the flags field on change only, the same values-update twin
 // useDoorOrButton uses for GO_FLAG_IN_USE. Only the flags field exists
 // on the Go GO model, so the Lua SetFlag bridge gates on it. A static DB
 // spawn gains its live state on its first flag write, the
@@ -568,10 +568,13 @@ func (s *Server) setGameObjectFlag(mapID, instanceID uint32, guid uint64, flag u
 			return
 		}
 	}
+	old := st.Flags
 	st.Flags |= flag
 	flags := st.Flags
 	s.objectsMu.Unlock()
-	s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags})
+	if flags != old {
+		s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags})
+	}
 }
 
 // clearGameObjectFlag mirrors GameObject::RemoveFlag(GAMEOBJECT_FLAGS, flag)
@@ -599,10 +602,13 @@ func (s *Server) clearGameObjectFlag(mapID, instanceID uint32, guid uint64, flag
 			return
 		}
 	}
+	old := st.Flags
 	st.Flags &^= flag
 	flags := st.Flags
 	s.objectsMu.Unlock()
-	s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags})
+	if flags != old {
+		s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags})
+	}
 }
 
 // setGameObjectFlagsValue mirrors GameObject::SetUInt32Value(GAMEOBJECT_FLAGS, flags)
@@ -628,9 +634,12 @@ func (s *Server) setGameObjectFlagsValue(mapID, instanceID uint32, guid uint64, 
 			return
 		}
 	}
+	old := st.Flags
 	st.Flags = flags
 	s.objectsMu.Unlock()
-	s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags})
+	if flags != old {
+		s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags})
+	}
 }
 
 // setGameObjectActive mirrors WorldObject::setActive (Object.cpp:1011)
@@ -1133,13 +1142,14 @@ func (s *Server) applyGameObjectFlag(mapID, instanceID uint32, guid uint64, flag
 			return
 		}
 	}
+	old := st.Flags
 	if set {
 		st.Flags |= flag
 	} else {
 		st.Flags &^= flag
 	}
 	flags = st.Flags
-	found = true
+	found = flags != old
 	s.objectsMu.Unlock()
 	if found {
 		s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags})

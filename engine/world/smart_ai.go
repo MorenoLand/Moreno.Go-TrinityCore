@@ -6864,9 +6864,12 @@ func (s *Server) smartRandomMoveLeg(tm *creatureMotion, distance uint32) {
 
 // smartActionSetUnitFieldBytes1 is SMART_ACTION_SET_UNIT_FIELD_BYTES_1
 // (SmartScript.cpp:1844-1850): SetByteFlag(UNIT_FIELD_BYTES_1, type, byte1)
-// — param1 is the flag byte, param2 the byte offset. The flag ORs into the
-// byte (Object::SetByteFlag, Object.cpp:854-864); the Go twin is the same
-// OR onto motion.StandState for offset 0 (the Lua SetStandState stamp,
+// — param1 is the flag byte, param2 the byte offset. Object::SetByteFlag
+// (Object.cpp:854-864) ORs only when NONE of the flag bits are already
+// present — a partial overlap is a complete no-op, so a multi-bit flag
+// (SLEEP 3, DEAD 7, SUBMERGED 9) over a byte sharing one bit never lands
+// the remaining bits. The Go twin applies that gate onto
+// motion.StandState for offset 0 (the Lua SetStandState stamp,
 // spawn-overlay applied). Live rows are near-uniformly offset 0: KNEEL 8
 // (210), SUBMERGED 9 (7), SIT 1 (25), SLEEP 3 (12), DEAD 7 (37) and the
 // small values 2/4/5; the uint8 truncation is the fidelity — the Bjorn
@@ -6888,7 +6891,9 @@ func (s *Server) smartActionSetUnitFieldBytes1(ctx context.Context, motion *crea
 		if tm == nil {
 			continue
 		}
-		s.creatureWriteStandByte(tm, s.creatureStandByte(tm)|flag, false)
+		if current := s.creatureStandByte(tm); current&flag == 0 {
+			s.creatureWriteStandByte(tm, current|flag, false)
+		}
 	}
 }
 

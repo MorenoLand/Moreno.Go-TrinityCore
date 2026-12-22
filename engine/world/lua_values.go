@@ -37,6 +37,11 @@ type indexedValueBackend struct {
 	read      func(index int) (uint32, bool)
 	write     func(index int, update func(old uint32) uint32) (map[int]uint32, bool, bool)
 	broadcast func(fields map[int]uint32)
+	// flagFold adjusts a stored word for HasFlag reads only: the
+	// derived UNIT_FLAG_PET_IN_COMBAT bit is never stored, so the
+	// unit backends fold it in exactly like the hand-rolled
+	// HasFlag bridges this registration replaced.
+	flagFold func(index int, value, flag uint32) uint32
 }
 
 func replaceValueByte(old uint32, offset int, value uint8) uint32 {
@@ -372,6 +377,67 @@ func registerIndexedValueMethods(methods map[string]scripting.ObjectMethod, back
 		}
 		return nil, nil
 	}
+	// HasFlag/SetFlag/RemoveFlag are Object::HasFlag/SetFlag/
+	// RemoveFlag (Object.cpp:843/804/819, ObjectMethods.h:34/243/
+	// 390) over the same backend slots: HasFlag is the any-bit
+	// test, SetFlag ORs, RemoveFlag AND-NOTs, and a write that
+	// changes nothing stores nothing and queues no update — the
+	// pre-read gate also keeps a no-change write from latching a
+	// backend Known flag or materializing a gameobject record,
+	// which the unconditional hand-rolled bridges used to do.
+	// Slots with no backing read false and ignore writes, like
+	// the Get/Set*Value arms above.
+	methods["HasFlag"] = func(_ context.Context, args []any) ([]any, error) {
+		index, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		flag, err := luaUint32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		value, _ := backend.read(int(index))
+		if backend.flagFold != nil {
+			value = backend.flagFold(int(index), value, flag)
+		}
+		return []any{value&flag != 0}, nil
+	}
+	flagWrite := func(args []any, set bool) error {
+		index, err := luaUint32Arg(args, 0)
+		if err != nil {
+			return err
+		}
+		flag, err := luaUint32Arg(args, 1)
+		if err != nil {
+			return err
+		}
+		old, ok := backend.read(int(index))
+		if !ok {
+			return nil
+		}
+		if set && old|flag == old {
+			return nil
+		}
+		if !set && old&^flag == old {
+			return nil
+		}
+		fields, changed, ok := backend.write(int(index), func(current uint32) uint32 {
+			if set {
+				return current | flag
+			}
+			return current &^ flag
+		})
+		if ok && changed && len(fields) > 0 {
+			backend.broadcast(fields)
+		}
+		return nil
+	}
+	methods["SetFlag"] = func(_ context.Context, args []any) ([]any, error) {
+		return nil, flagWrite(args, true)
+	}
+	methods["RemoveFlag"] = func(_ context.Context, args []any) ([]any, error) {
+		return nil, flagWrite(args, false)
+	}
 }
 
 func playerLuaDisplayID(s *session, state *playerState) uint32 {
@@ -505,6 +571,10 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 			return state.MountDisplayID, true
 		case unitFieldBytes1:
 			return uint32(state.StandState) | uint32(state.StandFlags)<<16, true
+		case unitFieldDynamicFlags:
+			return state.DynamicFlags, true
+		case unitFieldNPCFlags:
+			return state.NPCFlags, true
 		case unitFieldNPCEmoteState:
 			return state.EmoteState, true
 		case unitFieldBytes2:
@@ -625,6 +695,10 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		case unitFieldBytes1:
 			state.StandState = uint8(value)
 			state.StandFlags = uint8(value >> 16)
+		case unitFieldDynamicFlags:
+			state.DynamicFlags = value
+		case unitFieldNPCFlags:
+			state.NPCFlags = value
 		case unitFieldNPCEmoteState:
 			state.EmoteState = value
 		case unitFieldBytes2:
@@ -712,6 +786,12 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		read:      read,
 		write:     write,
 		broadcast: func(fields map[int]uint32) { s.sendPlayerValuesUpdate(fields) },
+		flagFold: func(index int, value, flag uint32) uint32 {
+			if index == unitFieldFlags && flag&unitFlagPetInCombat != 0 && s.server != nil {
+				return foldPetInCombatFlag(value, s.server.controlledMinionInCombat(state.Map, state.InstanceID, state.GUID))
+			}
+			return value
+		},
 	}
 }
 
@@ -930,6 +1010,12 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 		broadcast: func(fields map[int]uint32) {
 			s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, fields)
 		},
+		flagFold: func(index int, value, flag uint32) uint32 {
+			if index == unitFieldFlags && flag&unitFlagPetInCombat != 0 {
+				return foldPetInCombatFlag(value, s.unitPetInCombatFlag(motion.Map, motion.InstanceID, motion.GUID, motion))
+			}
+			return value
+		},
 	}
 }
 
@@ -994,6 +1080,12 @@ func sessionCreatureIndexedValueBackend(s *session, state luaCreatureState) inde
 			if backend, ok := motionBackend(); ok {
 				backend.broadcast(fields)
 			}
+		},
+		flagFold: func(index int, value, flag uint32) uint32 {
+			if index == unitFieldFlags && flag&unitFlagPetInCombat != 0 && s != nil && s.server != nil {
+				return foldPetInCombatFlag(value, s.server.unitPetInCombatFlag(state.Map, state.InstanceID, state.GUID, s.luaCreatureMotion(state.GUID, state.Entry)))
+			}
+			return value
 		},
 	}
 }
