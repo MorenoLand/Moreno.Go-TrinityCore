@@ -409,6 +409,75 @@ func (s *session) handleDebugObjectCount(ctx context.Context, args []string) boo
 	return true
 }
 
+// handleDebugLoadCells mirrors HandleDebugLoadCellsCommand
+// (cs_debug.cpp:1344-1384): ".debug loadcells [mapId] [tileX] [tileY]"
+// resolves the base non-instance map for mapId (FindBaseNonInstanceMap,
+// MapManager.cpp:115-121 — an instanceable mapId resolves to nothing and
+// the command fails), else the invoker's own map, then LoadGrid for the
+// single tile when both tile coords are given (a lone tileX falls into
+// the whole-map arm, cs_debug.cpp:1359) or LoadAllCells otherwise,
+// bracketing the load with live GameObject/Creature counts. Go has no
+// grid object data to load — DB spawns materialize lazily per nearby
+// sweep (strip 333/334 residuals) — so the load itself is a no-op and
+// the before/after counts are the same live-motion/runtime-GO counts
+// .debug objectcount reports for the target (map, instance).
+func (s *session) handleDebugLoadCells(ctx context.Context, args []string) bool {
+	if !s.commandAllowed(ctx, permissionCommandDebug) {
+		return false
+	}
+	if len(args) > 3 {
+		return false
+	}
+	var opts [3]*uint32
+	for i, arg := range args {
+		v, ok := parseCommandUint32(arg)
+		if !ok {
+			s.sendSysMessage("Invalid map ID.")
+			return true
+		}
+		opts[i] = &v
+	}
+	if s.server == nil || s.player == nil {
+		return false
+	}
+	mapID, instanceID := s.player.Map, s.player.InstanceID
+	if opts[0] != nil {
+		if instanceableMapID(s.server, *opts[0]) {
+			return false
+		}
+		if s.server.Data != nil {
+			if _, ok, err := s.server.Data.Map(*opts[0]); err == nil && !ok {
+				return false
+			}
+		}
+		mapID, instanceID = *opts[0], 0
+	}
+	counts := func() (gameobjects, creatures int) {
+		for _, row := range s.server.debugObjectCountRows(&mapID, mapID, instanceID) {
+			if row.instanceID == instanceID {
+				return row.gameobjects, row.creatures
+			}
+		}
+		return 0, 0
+	}
+	if opts[1] != nil && opts[2] != nil {
+		gameobjects, creatures := counts()
+		s.sendSysMessage(fmt.Sprintf("Loading cell (mapId: %d tile: %d, %d). Current GameObjects %d, Creatures %d",
+			mapID, *opts[1], *opts[2], gameobjects, creatures))
+		gameobjects, creatures = counts()
+		s.sendSysMessage(fmt.Sprintf("Cell loaded (mapId: %d tile: %d, %d) After load - GameObject %d, Creatures %d",
+			mapID, *opts[1], *opts[2], gameobjects, creatures))
+	} else {
+		gameobjects, creatures := counts()
+		s.sendSysMessage(fmt.Sprintf("Loading all cells (mapId: %d). Current GameObjects %d, Creatures %d",
+			mapID, gameobjects, creatures))
+		gameobjects, creatures = counts()
+		s.sendSysMessage(fmt.Sprintf("Cells loaded (mapId: %d) After load - GameObject %d, Creatures %d",
+			mapID, gameobjects, creatures))
+	}
+	return true
+}
+
 // debugObjectCountRows is the countable core of handleDebugObjectCount:
 // live creature motions per (map, instance) plus runtime gameobjects,
 // with the top 5 creature entries per map. The invoker's own map always

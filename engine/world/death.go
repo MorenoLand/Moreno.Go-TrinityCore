@@ -1057,7 +1057,7 @@ func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState
 		// LoadCorpseData (:4576) re-mints one per loaded row — the low
 		// 32 bits are never the owner GUID.
 		corpseGUID := uint64(0xF101)<<48 | uint64(s.corpseLowGUID(state.Map, state.InstanceID, guid))
-		block := buildCorpseCreateBlockWithFields(corpseGUID, corpseObjectFields{OwnerGUID: ownerGUID, DisplayID: uint32(c.displayID), Items: caches[i], Bytes1: uint32(c.bytes1), Bytes2: uint32(c.bytes2), GuildID: uint32(c.guildID), Flags: uint32(c.flags), DynamicFlags: uint32(c.dynamicFlags)}, float32(c.x), float32(c.y), float32(c.z), float32(c.orientation))
+		block := buildCorpseCreateBlockWithFields(corpseGUID, corpseObjectFields{OwnerGUID: ownerGUID, DisplayID: uint32(c.displayID), Items: caches[i], Bytes1: uint32(c.bytes1), Bytes2: uint32(c.bytes2), GuildID: uint32(c.guildID), Flags: uint32(c.flags), DynamicFlags: uint32(c.dynamicFlags)}, float32(c.x), float32(c.y), float32(c.z), float32(c.orientation), false)
 		updates.AddUpdateBlock(block)
 		count++
 	}
@@ -1079,7 +1079,7 @@ func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState
 				continue
 			}
 			corpseGUID := uint64(0xF101)<<48 | uint64(b.lowGUID)
-			block := buildCorpseCreateBlockWithFields(corpseGUID, corpseObjectFields{DisplayID: b.displayID, Bytes1: b.bytes1, Bytes2: b.bytes2, GuildID: b.guildID, Flags: b.flags, DynamicFlags: b.dynamicFlags}, b.x, b.y, b.z, b.orientation)
+			block := buildCorpseCreateBlockWithFields(corpseGUID, corpseObjectFields{DisplayID: b.displayID, Bytes1: b.bytes1, Bytes2: b.bytes2, GuildID: b.guildID, Flags: b.flags, DynamicFlags: b.dynamicFlags}, b.x, b.y, b.z, b.orientation, false)
 			updates.AddUpdateBlock(block)
 			count++
 		}
@@ -1806,16 +1806,16 @@ type corpseObjectFields struct {
 	Items [19]uint32
 }
 
-func buildCorpseCreateBlock(corpseGUID, ownerGUID uint64, displayID uint32, posX, posY, posZ, orientation float32, isBones bool) []byte {
+func buildCorpseCreateBlock(corpseGUID, ownerGUID uint64, displayID uint32, posX, posY, posZ, orientation float32, isBones, isNew bool) []byte {
 	fields := corpseObjectFields{OwnerGUID: ownerGUID, DisplayID: displayID, Flags: corpseFlagUnk2}
 	if isBones {
 		fields.OwnerGUID = 0
 		fields.Flags |= corpseFlagBones
 	}
-	return buildCorpseCreateBlockWithFields(corpseGUID, fields, posX, posY, posZ, orientation)
+	return buildCorpseCreateBlockWithFields(corpseGUID, fields, posX, posY, posZ, orientation, isNew)
 }
 
-func buildCorpseCreateBlockWithFields(corpseGUID uint64, fields corpseObjectFields, posX, posY, posZ, orientation float32) []byte {
+func buildCorpseCreateBlockWithFields(corpseGUID uint64, fields corpseObjectFields, posX, posY, posZ, orientation float32, isNew bool) []byte {
 	values := make([]uint32, 36)
 	values[0] = uint32(corpseGUID)
 	values[1] = uint32(corpseGUID >> 32)
@@ -1844,7 +1844,7 @@ func buildCorpseCreateBlockWithFields(corpseGUID uint64, fields corpseObjectFiel
 	_ = mask.Set(34) // CORPSE_FIELD_DYNAMIC_FLAGS: UF_FLAG_DYNAMIC, forced even at zero (Object.cpp:76,496)
 
 	block := protocol.NewBuffer(128)
-	block.WriteU8(protocol.UpdateCreateObject2)
+	block.WriteU8(createObjectUpdateType(isNew))
 	block.WritePackedGUID(corpseGUID)
 	block.WriteU8(7)       // TYPEID_CORPSE
 	block.WriteU16(0x0150) // UPDATEFLAG_POSITION (0x0100) | UPDATEFLAG_STATIONARY_POSITION (0x0040) | UPDATEFLAG_LOWGUID (0x0010)
@@ -1996,7 +1996,7 @@ func (s *session) spawnCorpseObject(ctx context.Context, displayID uint32, battl
 		worldDB = s.server.WorldStore.DB
 	}
 	fields := corpseObjectFields{OwnerGUID: s.playerGUID, DisplayID: displayID, Bytes1: bytes1, Bytes2: bytes2, GuildID: s.player.GuildID, Flags: corpseFlags(s.player, battlegroundLootable), Items: resolveCorpseItemCache(ctx, worldDB, s.player.Equipment)}
-	block := buildCorpseCreateBlockWithFields(corpseGUID, fields, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
+	block := buildCorpseCreateBlockWithFields(corpseGUID, fields, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, true)
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block)
 	packet, err := updates.BuildPacket(s.compressionLevel())
@@ -3076,7 +3076,7 @@ func (s *session) createCorpseBones(mapID, instanceID, displayID, bytes1, bytes2
 	lowGUID := s.server.corpseLowGUID(mapID, instanceID, s.playerGUID)
 	corpseGUID := uint64(0xF101)<<48 | uint64(lowGUID)
 	fields := corpseObjectFields{DisplayID: displayID, Bytes1: bytes1, Bytes2: bytes2, GuildID: guildID, Flags: corpseFlagUnk2 | corpseFlagBones, DynamicFlags: dynamicFlags}
-	block := buildCorpseCreateBlockWithFields(corpseGUID, fields, x, y, z, orientation)
+	block := buildCorpseCreateBlockWithFields(corpseGUID, fields, x, y, z, orientation, true)
 	s.server.registerCorpseBones(mapID, instanceID, s.playerGUID, corpseBonesEntry{lowGUID: lowGUID, displayID: displayID, bytes1: bytes1, bytes2: bytes2, guildID: guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: dynamicFlags, phaseMask: phaseMask, x: x, y: y, z: z, orientation: orientation, createdAt: time.Now()})
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block)
@@ -3167,7 +3167,7 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 				// bones flags with UNK2|BONES; the corpse's hide-helm,
 				// hide-cloak and BG-lootable bits do not carry over.
 				fields := corpseObjectFields{DisplayID: c.displayID, Bytes1: c.bytes1, Bytes2: c.bytes2, GuildID: c.guildID, Flags: corpseFlagUnk2 | corpseFlagBones, DynamicFlags: c.dynFlags}
-				block := buildCorpseCreateBlockWithFields(corpseGUID, fields, c.x, c.y, c.z, c.orientation)
+				block := buildCorpseCreateBlockWithFields(corpseGUID, fields, c.x, c.y, c.z, c.orientation, true)
 				s.registerCorpseBones(c.mapID, c.instanceID, c.guid, corpseBonesEntry{lowGUID: lowGUID, displayID: c.displayID, bytes1: c.bytes1, bytes2: c.bytes2, guildID: c.guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: c.dynFlags, phaseMask: c.phaseMask, x: c.x, y: c.y, z: c.z, orientation: c.orientation, createdAt: time.Now()})
 				updates := protocol.NewUpdateData()
 				updates.AddUpdateBlock(block)

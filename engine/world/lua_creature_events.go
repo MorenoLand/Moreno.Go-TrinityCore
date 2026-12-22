@@ -157,6 +157,11 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 	if origin.ClosePointFallback && o == 0 {
 		o = summonerO
 	}
+	// Map::AddToMap invalid-coordinate rejection (Map.cpp:651-655):
+	// the summon is deleted by the caller, never added.
+	if !validTrinityMapCoordinates(x, y, z, o) {
+		return nil
+	}
 	var walkSpeed, runSpeed float64 = 1.0, 1.14286
 	_ = s.WorldStore.DB.QueryRowContext(ctx,
 		"SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1.14286) FROM creature_template WHERE entry = ?",
@@ -298,7 +303,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 	}
 	s.broadcastCreatureCreateToVisibleSetBuilt(mapID, instanceID, spawn.X, spawn.Y, spawn.Z, &spawn, nil,
 		func(observer *session) (uint16, []byte) {
-			return creatureCreatePacketForObserver(ctx, spawn, observer)
+			return creatureCreatePacketForObserver(ctx, spawn, observer, true)
 		})
 	// TempSummon::InitSummon (TemporarySummon.cpp:229-247) order: the
 	// owner's JustSummoned (Lua ev19 + SmartAI SUMMONED_UNIT 17) first,

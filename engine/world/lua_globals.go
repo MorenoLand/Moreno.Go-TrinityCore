@@ -246,6 +246,12 @@ func (s *Server) luaPerformIngameSpawn(args scripting.SpawnArgs) *scripting.Obje
 	if _, found, err := s.Data.Map(args.MapID); err != nil || !found {
 		return nil
 	}
+	// Map::AddToMap rejects invalid coordinates and the caller
+	// deletes the object (Map.cpp:651-655): a script spawn at
+	// out-of-bounds coords persists no row, motion, or state.
+	if !validTrinityMapCoordinates(args.X, args.Y, args.Z, args.O) {
+		return nil
+	}
 	ctx := context.Background()
 	switch args.SpawnType {
 	case 1:
@@ -294,21 +300,34 @@ func (s *Server) luaSpawnSavedCreature(ctx context.Context, args scripting.Spawn
 		guid, args.Entry, args.MapID, s.luaSpawnMask(args.InstanceID), args.Phase, args.X, args.Y, args.Z, args.O); err != nil {
 		return nil
 	}
+	motion := s.materializeSavedCreatureSpawn(ctx, guid, args.Entry, args.MapID, args.InstanceID, args.Phase, args.X, args.Y, args.Z, args.O)
+	if motion == nil {
+		return nil
+	}
+	return s.luaMotionCreature(motion)
+}
+
+// materializeSavedCreatureSpawn is the LoadFromDB(addToMap=true) live
+// leg shared by the PerformIngameSpawn creature-save arm and .npc add
+// (cs_npc.cpp:165-173): motion materialization plus the immediate
+// create broadcast to the visible set, instead of waiting for the
+// next streaming sweep.
+func (s *Server) materializeSavedCreatureSpawn(ctx context.Context, guid, entry, mapID, instanceID, phase uint32, x, y, z, o float32) *creatureMotion {
 	var walkSpeed, runSpeed float64 = 1.0, 1.14286
 	_ = s.WorldStore.DB.QueryRowContext(ctx,
 		"SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1.14286) FROM creature_template WHERE entry = ?",
-		args.Entry).Scan(&walkSpeed, &runSpeed)
-	motion := s.motionFor(ctx, guid, args.Entry, args.MapID, args.InstanceID, args.X, args.Y, args.Z, args.O, 0, 0, float32(walkSpeed), float32(runSpeed), 0)
+		entry).Scan(&walkSpeed, &runSpeed)
+	motion := s.motionFor(ctx, guid, entry, mapID, instanceID, x, y, z, o, 0, 0, float32(walkSpeed), float32(runSpeed), 0)
 	if motion == nil {
 		return nil
 	}
 	s.motionMu.Lock()
-	motion.PhaseMask = args.Phase
+	motion.PhaseMask = phase
 	s.motionMu.Unlock()
-	stats := s.loadCreatureStats(ctx, args.Entry)
+	stats := s.loadCreatureStats(ctx, entry)
 	spawn := creatureSpawn{
-		GUID: guid, RawGUID: motion.GUID, Entry: args.Entry, Map: args.MapID,
-		X: args.X, Y: args.Y, Z: args.Z, Orientation: args.O, PhaseMask: args.Phase,
+		GUID: guid, RawGUID: motion.GUID, Entry: entry, Map: mapID,
+		X: x, Y: y, Z: z, Orientation: o, PhaseMask: phase,
 		Model: stats.Model, Faction: motion.Faction, NPCFlags: stats.NPCFlags,
 		UnitFlags: stats.UnitFlags, Level: stats.Level,
 		Health: stats.Health, MaxHealth: stats.MaxHealth,
@@ -316,12 +335,12 @@ func (s *Server) luaSpawnSavedCreature(ctx context.Context, args scripting.Spawn
 		FlagsExtra: stats.FlagsExtra, TypeFlags: stats.TypeFlags,
 		WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)),
 	}
-	s.applyCreatureMotionToSpawn(playerState{Map: args.MapID, InstanceID: args.InstanceID}, &spawn)
-	s.broadcastCreatureCreateToVisibleSetBuilt(args.MapID, args.InstanceID, spawn.X, spawn.Y, spawn.Z, &spawn, nil,
+	s.applyCreatureMotionToSpawn(playerState{Map: mapID, InstanceID: instanceID}, &spawn)
+	s.broadcastCreatureCreateToVisibleSetBuilt(mapID, instanceID, spawn.X, spawn.Y, spawn.Z, &spawn, nil,
 		func(observer *session) (uint16, []byte) {
-			return creatureCreatePacketForObserver(ctx, spawn, observer)
+			return creatureCreatePacketForObserver(ctx, spawn, observer, true)
 		})
-	return s.luaMotionCreature(motion)
+	return motion
 }
 
 // luaSpawnSavedGameObject is the PerformIngameSpawn gameobject-save arm.
@@ -346,7 +365,7 @@ func (s *Server) luaSpawnSavedGameObject(ctx context.Context, args scripting.Spa
 		Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: args.Phase,
 	}
 	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+	updates.AddUpdateBlock(buildGameObjectUpdate(spawn, true))
 	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		s.broadcastGameObjectCreateToVisibleSetAt(packet.Opcode, packet.Payload.Bytes(), args.MapID, args.InstanceID, args.X, args.Y, args.Z, args.Phase)
 	}

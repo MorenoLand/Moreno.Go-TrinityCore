@@ -5570,7 +5570,10 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		}
 	}
 	block := protocol.NewBuffer(256)
-	block.WriteU8(protocol.UpdateCreateObject2)
+	// Players enter via AddPlayerToMap, never the template AddToMap
+	// IsNewObject window (Map.cpp:676-678), so player creates are
+	// always CREATE_OBJECT (Object.cpp:193).
+	block.WriteU8(protocol.UpdateCreateObject)
 	block.WritePackedGUID(state.GUID)
 	block.WriteU8(4)
 	// UPDATEFLAG_VEHICLE (0x80, Object.cpp:463-473): a player carrying
@@ -6597,7 +6600,9 @@ func buildItemCreateBlockForLocationWithState(fullGUID uint64, itemEntry, count 
 	_ = mask.Set(1)
 
 	block := protocol.NewBuffer(128)
-	block.WriteU8(protocol.UpdateCreateObject2)
+	// Items never pass through AddToMap: always CREATE_OBJECT
+	// (Object.cpp:193).
+	block.WriteU8(protocol.UpdateCreateObject)
 	block.WritePackedGUID(fullGUID)
 	block.WriteU8(objectTypeId)
 	block.WriteU16(0x0010)                        // update flags: UPDATEFLAG_LOWGUID (0x0010)

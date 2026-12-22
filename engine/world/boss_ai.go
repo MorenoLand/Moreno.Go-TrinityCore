@@ -359,7 +359,7 @@ func (s *Server) respawnEvadedCreature(ctx context.Context, rec evadeDespawn) {
 	s.applyCreatureMotionToSpawn(playerState{Map: rec.Map, InstanceID: rec.InstanceID}, &spawn)
 	s.broadcastCreatureCreateToVisibleSetBuilt(rec.Map, rec.InstanceID, float32(x), float32(y), float32(z), &spawn, nil,
 		func(observer *session) (uint16, []byte) {
-			return creatureCreatePacketForObserver(ctx, spawn, observer)
+			return creatureCreatePacketForObserver(ctx, spawn, observer, false)
 		})
 	// motionFor already fired the Eluna spawn pair (23+5) when it created
 	// the motion; the native AI reset still runs after, matching the

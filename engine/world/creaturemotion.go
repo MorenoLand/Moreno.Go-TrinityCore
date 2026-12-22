@@ -3629,6 +3629,30 @@ func (s *Server) findCreatureMotion(mapID, instanceID uint32, guid uint64) *crea
 	return s.findCreatureMotionLocked(mapID, instanceID, guid)
 }
 
+// findCreatureMotionAnyInstance resolves a motion by (map, guid) across
+// every instance of the map, preferring the base map — for callers that
+// hold only the DB spawn guid (scheduleCreatureRespawn) while the live
+// object may sit in an instance copy.
+func (s *Server) findCreatureMotionAnyInstance(mapID uint32, guid uint64) *creatureMotion {
+	if s == nil {
+		return nil
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	if motion := s.findCreatureMotionLocked(mapID, 0, guid); motion != nil {
+		return motion
+	}
+	for key := range s.instanceCreatureMotion {
+		if key.MapID != mapID || key.InstanceID == 0 {
+			continue
+		}
+		if motion := s.findCreatureMotionLocked(mapID, key.InstanceID, guid); motion != nil {
+			return motion
+		}
+	}
+	return nil
+}
+
 // syncCreatureLatchesFromFlags back-fills the latch bools from an
 // acked movement word: C++ keeps one m_movementInfo word and the
 // setters early-false against it (Unit.cpp:13700-13805), so an ack
@@ -11055,7 +11079,10 @@ func (s *Server) stepPlayerFreeActiveCreatures(ctx context.Context, now time.Tim
 	}
 	var actives []*creatureMotion
 	for _, m := range all {
-		if m.Active && m.Health > 0 {
+		// VisitNearbyCellsOf early-returns on !IsPositionValid
+		// (Map.cpp:726): an active motion at invalid coords
+		// neither updates nor visits its neighbors.
+		if m.Active && m.Health > 0 && validMovementPosition(m.X, m.Y, m.Z, m.Orientation) {
 			actives = append(actives, m)
 		}
 	}
@@ -11082,7 +11109,7 @@ func (s *Server) stepPlayerFreeActiveCreatures(ctx context.Context, now time.Tim
 			if _, dup := seen[m]; dup {
 				continue
 			}
-			if math.Abs(float64(m.X-a.X)) > distance || math.Abs(float64(m.Y-a.Y)) > distance {
+			if !cellAreaContains(float64(a.X), float64(a.Y), distance, float64(m.X), float64(m.Y)) {
 				continue
 			}
 			seen[m] = struct{}{}
@@ -11097,6 +11124,37 @@ func (s *Server) stepPlayerFreeActiveCreatures(ctx context.Context, now time.Tim
 		}
 		s.stepCreatureMotion(ctx, m, nil, now, m.IsTempSummon)
 	}
+}
+
+// gridCellSize is SIZE_OF_GRID_CELL (GridDefines.h:38-49):
+// SIZE_OF_GRIDS 533.3333 / MAX_NUMBER_OF_CELLS 8. ComputeCellCoord
+// (GridDefines.h:193-204) puts cell boundaries on multiples of it.
+const gridCellSize = 533.3333 / 8
+
+// cellAreaBounds is one axis of Cell::CalculateCellArea
+// (CellImpl.h:48-59) as world bounds: Map::VisitNearbyCellsOf
+// (Map.cpp:723-750) visits every cell containing the ±radius box, so
+// the visited square extends past the exact box to the cell
+// boundaries — up to one cell (66.67y) extra per side, depending on
+// where the center sits inside its cell. Radius <= 0 visits the
+// center cell only. The high bound is exclusive (the next cell's
+// start); callers feeding SQL BETWEEN shave it themselves.
+func cellAreaBounds(center, radius float64) (lo, hi float64) {
+	if radius <= 0 {
+		lo = math.Floor(center/gridCellSize) * gridCellSize
+		return lo, lo + gridCellSize
+	}
+	lo = math.Floor((center-radius)/gridCellSize) * gridCellSize
+	hi = (math.Floor((center+radius)/gridCellSize) + 1) * gridCellSize
+	return lo, hi
+}
+
+// cellAreaContains reports whether (x, y) lies in the visited cell
+// area around (cx, cy) at the given grid activation radius.
+func cellAreaContains(cx, cy, radius, x, y float64) bool {
+	loX, hiX := cellAreaBounds(cx, radius)
+	loY, hiY := cellAreaBounds(cy, radius)
+	return x >= loX && x < hiX && y >= loY && y < hiY
 }
 
 // creatureSweepCenters is the range-center list for the creature
@@ -11131,29 +11189,26 @@ func (s *Server) creatureSweepCenters(players []playerPos) []playerPos {
 }
 
 // stepActiveCreaturesFarFromPlayers steps Active motions (and the
-// live non-pet motions around them, the VisitNearbyCellsOf twin)
-// that the player/viewpoint sweep centers do not reach, while
-// players are online. stepPlayerFreeActiveCreatures covers the
-// zero-player case only, so an active creature far from every body
-// and viewpoint froze whenever anyone was online anywhere — C++
-// m_activeNonPlayers update regardless of player presence
-// (Map.cpp:859-870). Motions inside a sweep center's box already
-// stepped in the DB/summon passes and are excluded, so nothing
+// live non-pet motions in their visited cell area, the
+// VisitNearbyCellsOf twin) that the player/viewpoint sweep passes
+// did not already step, while players are online.
+// stepPlayerFreeActiveCreatures covers the zero-player case only, so
+// an active creature far from every body and viewpoint froze
+// whenever anyone was online anywhere — C++ m_activeNonPlayers
+// update regardless of player presence (Map.cpp:859-870). The
+// stepped set excludes DB/summon-pass motions so nothing
 // double-steps; pets ride updatePetRuntime and are excluded as in
 // the player-free twin. Stepped motions stamp Refreshed against
 // the TTL prune.
-func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, centers []playerPos, now time.Time) {
+func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, stepped map[*creatureMotion]struct{}, now time.Time) {
+	// Exclusion is the sweep passes' actually-stepped set (the
+	// marked-cells dedup twin, Map.cpp:736-742), not a re-derived
+	// near-center box: an Active motion inside a center's box that
+	// the DB sweep gated out (phase clause, flags_extra/npcflag
+	// arms, evadePending) steps here instead of in neither pass.
 	nearCenter := func(m *creatureMotion) bool {
-		for _, c := range centers {
-			// Per-center grid activation range (Object.cpp:1518-1532):
-			// centers span maps, so the band is the center's map range.
-			distance := s.gridActivationRange(c.Map)
-			if c.Map == m.Map && c.InstanceID == m.InstanceID &&
-				math.Abs(float64(m.X-c.X)) <= distance && math.Abs(float64(m.Y-c.Y)) <= distance {
-				return true
-			}
-		}
-		return false
+		_, ok := stepped[m]
+		return ok
 	}
 	s.motionMu.Lock()
 	var all []*creatureMotion
@@ -11166,7 +11221,7 @@ func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, centers 
 	}
 	var actives []*creatureMotion
 	for _, m := range all {
-		if m.Active && m.Health > 0 && !nearCenter(m) {
+		if m.Active && m.Health > 0 && !nearCenter(m) && validMovementPosition(m.X, m.Y, m.Z, m.Orientation) {
 			actives = append(actives, m)
 		}
 	}
@@ -11191,7 +11246,7 @@ func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, centers 
 			if _, dup := seen[m]; dup || nearCenter(m) {
 				continue
 			}
-			if math.Abs(float64(m.X-a.X)) > distance || math.Abs(float64(m.Y-a.Y)) > distance {
+			if !cellAreaContains(float64(a.X), float64(a.Y), distance, float64(m.X), float64(m.Y)) {
 				continue
 			}
 			seen[m] = struct{}{}
@@ -11262,6 +11317,7 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 	// while stepCreatureMotion below still receives the body list
 	// so a viewpoint pseudo-position never becomes an aggro target.
 	centers := s.creatureSweepCenters(players)
+	stepped := make(map[*creatureMotion]struct{})
 	for _, p := range centers {
 		// Runtime 261-phase overrides (AuraEffect::HandlePhase creature arm,
 		// SpellAuraEffects.cpp:1581-1632): the query only sees the spawn's
@@ -11272,7 +11328,13 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 		// Player grid activation range (Object.cpp:1518-1532): the
 		// center's map range, so instance/BG sweeps reach 170/533.
 		distance := s.gridActivationRange(p.Map)
-		queryArgs := []any{p.Map, float64(p.X) - distance, float64(p.X) + distance, float64(p.Y) - distance, float64(p.Y) + distance, p.IsGM}
+		// VisitNearbyCellsOf visits whole cells (cellAreaBounds), so
+		// the DB box is the cell-quantized area, not the exact
+		// ±distance square; BETWEEN is inclusive, shave the
+		// exclusive high bounds.
+		loX, hiX := cellAreaBounds(float64(p.X), distance)
+		loY, hiY := cellAreaBounds(float64(p.Y), distance)
+		queryArgs := []any{p.Map, loX, hiX - 0.001, loY, hiY - 0.001, p.IsGM}
 		queryArgs = append(queryArgs, motionPhaseArgs...)
 		queryArgs = append(queryArgs, p.SeesHidden, p.IsDead)
 		rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
@@ -11373,6 +11435,7 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 			// OnAllCreatureUpdate analog: re-evaluate AutoBalance attributes;
 			// the recalc early-out keeps this cheap when nothing changed.
 			s.autoBalanceModifyCreatureAttributes(ctx, motion, false)
+			stepped[motion] = struct{}{}
 			s.stepCreatureMotion(ctx, motion, players, now, false)
 			s.syncCreatureVehiclePassengers(motion)
 		}
@@ -11380,10 +11443,13 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 	}
 	s.stepSummonedVehicleMotions(ctx, players, now)
 	s.stepSummonedNonVehicleMotions(ctx, players, now)
+	for _, motion := range s.summonedMotionsInRange(players) {
+		stepped[motion] = struct{}{}
+	}
 	// Active motions beyond every body/viewpoint center still tick
 	// (m_activeNonPlayers, Map.cpp:859-870) — the player-free twin
 	// above only covers the zero-player case.
-	s.stepActiveCreaturesFarFromPlayers(ctx, centers, now)
+	s.stepActiveCreaturesFarFromPlayers(ctx, stepped, now)
 }
 
 // summonedMotionsInRange collects the temp-summon motions the DB-row sweep
@@ -11419,7 +11485,7 @@ func (s *Server) summonedMotionsInRange(players []playerPos) []*creatureMotion {
 			if motion.Map != p.Map || motion.InstanceID != p.InstanceID {
 				continue
 			}
-			if math.Abs(float64(motion.X-p.X)) > distance || math.Abs(float64(motion.Y-p.Y)) > distance {
+			if !cellAreaContains(float64(p.X), float64(p.Y), distance, float64(motion.X), float64(motion.Y)) {
 				continue
 			}
 			seen[motion] = struct{}{}

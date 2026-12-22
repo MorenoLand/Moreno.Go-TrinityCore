@@ -377,7 +377,7 @@ func (s *Server) nextDynamicSpellLowGUID() uint32 {
 	return s.nextDynamicSpellGUID
 }
 
-func buildDynamicSpellObjectUpdate(object *dynamicSpellObjectState) []byte {
+func buildDynamicSpellObjectUpdate(object *dynamicSpellObjectState, isNew bool) []byte {
 	values := make([]uint32, 12)
 	values[0] = uint32(object.GUID)
 	values[1] = uint32(object.GUID >> 32)
@@ -403,7 +403,7 @@ func buildDynamicSpellObjectUpdate(object *dynamicSpellObjectState) []byte {
 		}
 	}
 	block := protocol.NewBuffer(128)
-	block.WriteU8(protocol.UpdateCreateObject2)
+	block.WriteU8(createObjectUpdateType(isNew))
 	block.WritePackedGUID(object.GUID)
 	block.WriteU8(6)
 	block.WriteU16(dynamicObjectFlags)
@@ -494,11 +494,21 @@ func (s *Server) spawnDynamicSpellObject(object *dynamicSpellObjectState, durati
 	if s.dynamicSpellObjects == nil {
 		s.dynamicSpellObjects = make(map[uint64]*dynamicSpellObjectState)
 	}
-	if _, exists := s.dynamicSpellObjects[object.GUID]; exists {
-		// AddToWorld's IsInWorld guard (DynamicObject.cpp:55): a
-		// second add of the same object registers and broadcasts
-		// nothing (and must not leak the first despawn timer).
+	if existing, exists := s.dynamicSpellObjects[object.GUID]; exists {
+		// Re-adding an in-world object runs UpdateObjectVisibility
+		// (true) and returns (Map.cpp:639-644): refresh the create
+		// to the visible set instead of dropping it silently. The
+		// first registration and its despawn timer stand.
 		s.objectsMu.Unlock()
+		updates := protocol.NewUpdateData()
+		updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(existing, false))
+		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
+			if existing.PhaseMask != 0 {
+				s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), existing.Map, existing.InstanceID, existing.X, existing.Y, existing.Z, existing.PhaseMask)
+			} else {
+				s.broadcastToVisibleSet(packet.Opcode, packet.Payload.Bytes(), existing.Map, existing.InstanceID, existing.X, existing.Y, existing.Z, nil)
+			}
+		}
 		return
 	}
 	s.dynamicSpellObjects[object.GUID] = object
@@ -508,7 +518,7 @@ func (s *Server) spawnDynamicSpellObject(object *dynamicSpellObjectState, durati
 	}
 	s.objectsMu.Unlock()
 	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object))
+	updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object, true))
 	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		if object.PhaseMask != 0 {
 			s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
@@ -1519,7 +1529,7 @@ func (s *session) streamDynamicSpellObjectsAt(x, y float32) {
 		if !isGM && phase&s.currentPlayerPhaseMask() == 0 {
 			continue
 		}
-		updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object))
+		updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object, false))
 	}
 	s.server.objectsMu.RUnlock()
 	if updates.HasData() {

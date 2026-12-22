@@ -984,12 +984,12 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 		spawn.CombatReach = stats.CombatReach
 		spawn.WalkSpeed, spawn.RunSpeed = s.totemTemplateSpeeds(ctx, def.Entry)
 		updates := protocol.NewUpdateData()
-		updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, s))
+		updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, s, true))
 		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 			_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 			s.server.broadcastCreatureCreateToVisibleSetFromSessionBuilt(s, &spawn,
 				func(observer *session) (uint16, []byte) {
-					return creatureCreatePacketForObserver(ctx, spawn, observer)
+					return creatureCreatePacketForObserver(ctx, spawn, observer, true)
 				})
 		}
 	}
@@ -1223,12 +1223,12 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 	spawn.CombatReach = stats.CombatReach
 	spawn.WalkSpeed, spawn.RunSpeed = s.totemTemplateSpeeds(ctx, entry)
 	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, s))
+	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, s, true))
 	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 		s.server.broadcastCreatureCreateToVisibleSetFromSessionBuilt(s, &spawn,
 			func(observer *session) (uint16, []byte) {
-				return creatureCreatePacketForObserver(ctx, spawn, observer)
+				return creatureCreatePacketForObserver(ctx, spawn, observer, true)
 			})
 	}
 	if s.server.spellIsCooldownStartedOnEvent(spell) {

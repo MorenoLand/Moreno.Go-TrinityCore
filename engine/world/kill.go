@@ -2772,9 +2772,11 @@ func dynamicRespawnScalingDelay(delay uint32, rate float64, minimum uint32, play
 // (World.cpp:1319, default 0), never on battleground or arena maps, and
 // only for spawns whose group carries SPAWNGROUP_FLAG_DYNAMIC_SPAWN_RATE.
 // The zone player count is the live session count on this (map, instance,
-// zone) — the Go twin of Map::_zonePlayerCountMap (Map.cpp:760-764,
-// maintained on every player zone change); the spawn's zone comes from
-// its spawn position via zoneAndAreaID. The rate/minimum pair is per
+// zone) — the Go twin of Map::_zonePlayerCountMap (Map.cpp:752-766,
+// maintained on every player zone change); the object's zone is its live
+// m_zoneId (Object.cpp:1097-1100), so callers pass the current position,
+// not the spawn position, and zone 0 counts like any other zone
+// (Map.cpp:764 increments unconditionally). The rate/minimum pair is per
 // spawn type (Map.cpp:3340-3347): creature keys for creatures, gameobject
 // keys for gameobjects. The count runs only on the flagged+enabled path,
 // so the default-off mode costs nothing per kill.
@@ -2790,9 +2792,6 @@ func (s *Server) dynamicModeRespawnDelay(ctx context.Context, spawnType uint8, m
 		return delay
 	}
 	zoneID, _ := s.zoneAndAreaID(mapID, x, y, z, 0)
-	if zoneID == 0 {
-		return delay
-	}
 	var playerCount uint32
 	s.sessionsMu.RLock()
 	for sess := range s.sessions {
@@ -2821,14 +2820,29 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 	var entry, mapID int64
 	var x, y, z float64
 	_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT id, map, position_x, position_y, position_z FROM creature WHERE guid = ?", guid).Scan(&entry, &mapID, &x, &y, &z)
+	// The dying motion carries the live instance and position the
+	// dynamic-respawn scaling reads (Map::_zonePlayerCountMap is
+	// per-Map-instance, Map.cpp:752-766; the zone is the live m_zoneId).
+	// This path's callers pass only the DB guid, so resolve the motion
+	// across instances of the spawn map, preferring the base map; the
+	// respawn record itself stays base-map keyed below.
+	motion := s.findCreatureMotionAnyInstance(uint32(mapID), creatureWorldGUID(guid, uint32(entry)))
+	instanceID := uint32(0)
+	liveX, liveY, liveZ := float32(x), float32(y), float32(z)
+	if motion != nil {
+		s.motionMu.Lock()
+		instanceID = motion.InstanceID
+		liveX, liveY, liveZ = motion.X, motion.Y, motion.Z
+		s.motionMu.Unlock()
+	}
 	// SetRespawnDelay override: setDeathState reads the live m_respawnDelay
 	// field, not the DB row, so a scripted override replaces the
 	// spawntimesecs value before the dungeon-boss/zero arms below.
 	overrideKnown := false
-	if m := s.findCreatureMotion(uint32(mapID), 0, creatureWorldGUID(guid, uint32(entry))); m != nil {
+	if motion != nil {
 		s.motionMu.Lock()
-		if m.RespawnDelayKnown {
-			rawSeconds = int64(m.RespawnDelaySec)
+		if motion.RespawnDelayKnown {
+			rawSeconds = int64(motion.RespawnDelaySec)
 			overrideKnown = true
 		}
 		s.motionMu.Unlock()
@@ -2856,7 +2870,7 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 	// runs on the effective delay — after the SetRespawnDelay override
 	// above and the 300s default. C++ scales m_respawnDelay, which the
 	// override already replaced; a 0 delay scales to itself.
-	seconds = int64(s.dynamicModeRespawnDelay(ctx, spawnTypeCreature, uint32(mapID), 0, guid, float32(x), float32(y), float32(z), uint32(seconds)))
+	seconds = int64(s.dynamicModeRespawnDelay(ctx, spawnTypeCreature, uint32(mapID), instanceID, guid, liveX, liveY, liveZ, uint32(seconds)))
 	// Creature::RemoveCorpse (Creature.cpp:393/429) is the sole
 	// CREATURE_EVENT_ON_CORPSE_REMOVED (26) fire site; it now fires from
 	// processCreatureCorpseRemovals at removal time, not here. The
@@ -2869,7 +2883,7 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 	// applyAllLootRemovedFromCorpse.
 	corpseDelay := s.creatureCorpseDelaySeconds(ctx, uint32(entry))
 	preDeathLooted := false
-	if motion := s.findCreatureMotion(uint32(mapID), 0, creatureWorldGUID(guid, uint32(entry))); motion != nil {
+	if motion != nil {
 		s.motionMu.Lock()
 		preDeathLooted = motion.PreDeathLooted
 		motion.PreDeathLooted = false
@@ -2887,7 +2901,7 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 	// can only shorten the compat time to corpseRemoveAt + delay, which
 	// is still earlier than death + delay + corpseDelay, so the compat
 	// time stands — the C++ RemoveCorpse max() arm (Creature.cpp:429).
-	compat := s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, guid, uint32(mapID), 0)
+	compat := s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, guid, uint32(mapID), instanceID)
 	corpseRemoveAt := now.Add(time.Duration(corpseDelay) * time.Second)
 	respawnAt := now.Add(time.Duration(seconds) * time.Second)
 	if compat {
@@ -3049,7 +3063,7 @@ func (s *Server) scheduleInstanceCreatureRespawn(ctx context.Context, target com
 		seconds = 300
 	}
 	// Map::ApplyDynamicModeRespawnScaling, same as the world path above.
-	seconds = int64(s.dynamicModeRespawnDelay(ctx, spawnTypeCreature, target.Map, target.InstanceID, guid, float32(x), float32(y), float32(z), uint32(seconds)))
+	seconds = int64(s.dynamicModeRespawnDelay(ctx, spawnTypeCreature, target.Map, target.InstanceID, guid, target.X, target.Y, target.Z, uint32(seconds)))
 	// Corpse-removed hook and DealDamage pickpocket arm: same as the
 	// world path above (Creature::RemoveCorpse; Unit.cpp:11376-11381).
 	corpseDelay := s.creatureCorpseDelaySeconds(ctx, uint32(spawnEntry))

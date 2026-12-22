@@ -252,6 +252,31 @@ func (s *Server) createInstanceTransport(ctx context.Context, entry, mapID, inst
 	s.transports[guid] = transport
 	s.transportMu.Unlock()
 	s.relocateTransportCreatureMotions(ctx, transport.passengerCreatures())
+	// Map::AddToMap(Transport) broadcasts the create block to every
+	// player already on the map who is not a passenger
+	// (Map.cpp:700-713); without it a player already inside the
+	// instance only ever receives movement updates for an unknown
+	// GUID. The entering player is not worldReady yet and receives
+	// the transport through SendInitTransports instead, so no
+	// duplicate create.
+	s.sessionsMu.RLock()
+	for sess := range s.sessions {
+		if sess == nil || sess.player == nil || !sess.worldReady.Load() {
+			continue
+		}
+		if sess.player.Map != mapID || sess.player.InstanceID != instanceID {
+			continue
+		}
+		if sess.player.TransportGUID == transportGUID(guid) || sess.player.TransportGUID == uint64(guid) {
+			continue
+		}
+		updates := protocol.NewUpdateData()
+		updates.AddUpdateBlock(buildTransportGameObjectUpdate(transport.Spawn, protocol.UpdateCreateObject))
+		if packet, err := updates.BuildPacket(sess.compressionLevel()); err == nil {
+			_ = sess.write(packet.Opcode, packet.Payload.Bytes(), true)
+		}
+	}
+	s.sessionsMu.RUnlock()
 	return transport
 }
 
@@ -1347,7 +1372,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 		passenger.BoundingRadius, passenger.CombatReach, passenger.MaxHealth = stats.BoundingRadius, stats.CombatReach, stats.MaxHealth
 		passenger.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, stats.MaxHealth, s.creatureRankHealthMod(stats.Rank))
 		s.applyCreatureMotionToSpawn(*observer.player, &passenger)
-		updates.AddUpdateBlock(buildCreatureUpdate(ctx, passenger, observer))
+		updates.AddUpdateBlock(buildCreatureUpdate(ctx, passenger, observer, false))
 	}
 	for _, passenger := range transport.passengerObjects() {
 		guid := gameObjectGUID(passenger.GUID, passenger.Entry)
@@ -1373,7 +1398,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 			continue
 		}
 		objectGUIDs = append(objectGUIDs, guid)
-		updates.AddUpdateBlock(buildGameObjectUpdate(passenger))
+		updates.AddUpdateBlock(buildGameObjectUpdate(passenger, false))
 	}
 	// Player passengers (same arrival gap as the creature/GO loop):
 	// C++ re-visits every player around m_seer on its own update
@@ -1585,7 +1610,7 @@ func (s *Server) buildAttachedTransportPassengerUpdates(ctx context.Context, sta
 		passenger.BoundingRadius, passenger.CombatReach, passenger.MaxHealth = stats.BoundingRadius, stats.CombatReach, stats.MaxHealth
 		passenger.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, stats.MaxHealth, s.creatureRankHealthMod(stats.Rank))
 		s.applyCreatureMotionToSpawn(state, &passenger)
-		updates.AddUpdateBlock(buildCreatureUpdate(ctx, passenger, observer))
+		updates.AddUpdateBlock(buildCreatureUpdate(ctx, passenger, observer, false))
 	}
 	for _, passenger := range transport.passengerObjects() {
 		passengerPhase := passenger.PhaseMask
@@ -1598,7 +1623,7 @@ func (s *Server) buildAttachedTransportPassengerUpdates(ctx context.Context, sta
 		if observer != nil && !observer.markTransportPassengerVisible(gameObjectGUID(passenger.GUID, passenger.Entry), transportGUID(transport.Spawn.GUID)) {
 			continue
 		}
-		updates.AddUpdateBlock(buildGameObjectUpdate(passenger))
+		updates.AddUpdateBlock(buildGameObjectUpdate(passenger, false))
 	}
 	if !updates.HasData() {
 		return nil, nil

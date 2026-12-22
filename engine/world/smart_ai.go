@@ -2558,9 +2558,12 @@ func (s *Server) smartUpdateGOTimers(ctx context.Context, motion *creatureMotion
 // player's grid activation range (Object.cpp:1518-1532, the map
 // range): C++ only updates a GO while its grid is active, so a
 // distant GO's UPDATE rows hold their timers instead of summoning or
-// talking into an empty map. An active GO (m_isActive) ticks
-// regardless of player proximity (m_activeNonPlayers, Map.cpp:
-// 859-870), including with no players online. Transports gate on
+// talking into an empty map. Only a GO registered in
+// m_activeNonPlayers ticks regardless of player proximity
+// (Map.cpp:859-870) — registration happens solely at AddToMap for
+// an already-active GO (Map.cpp:671-672); setActive in-world never
+// registers a GO (Object.cpp:1035-1038), so the m_isActive latch
+// alone does not tick. Transports gate on
 // their live spawn position the same way.
 func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 	if s == nil {
@@ -2570,17 +2573,20 @@ func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 	s.sessionsMu.RLock()
 	for sess := range s.sessions {
 		if sess.worldReady.Load() && sess.player != nil {
-			players = append(players, playerPos{Map: sess.player.Map, InstanceID: sess.player.InstanceID, X: sess.player.X, Y: sess.player.Y})
+			players = append(players, playerPos{Map: sess.player.Map, InstanceID: sess.player.InstanceID, X: sess.player.X, Y: sess.player.Y, GUID: sess.playerGUID, Sess: sess})
 		}
 	}
 	s.sessionsMu.RUnlock()
+	// Map::Update visits the viewpoint's cells too (Map.cpp:817), so a
+	// GO near a farsight viewpoint ticks even far from the body.
+	players = s.creatureSweepCenters(players)
 	near := func(mapID, instanceID uint32, x, y float32) bool {
 		for _, p := range players {
 			if p.Map != mapID || p.InstanceID != instanceID {
 				continue
 			}
 			distance := s.gridActivationRange(p.Map)
-			if math.Abs(float64(x-p.X)) <= distance && math.Abs(float64(y-p.Y)) <= distance {
+			if cellAreaContains(float64(p.X), float64(p.Y), distance, float64(x), float64(y)) {
 				return true
 			}
 		}
@@ -2597,13 +2603,13 @@ func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 	s.objectsMu.RLock()
 	for _, st := range s.dynamicGameObjects {
 		if st != nil {
-			refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y, st.Active})
+			refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y, st.ActiveRegistered})
 		}
 	}
 	for _, m := range s.instanceGameObjects {
 		for _, st := range m {
 			if st != nil {
-				refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y, st.Active})
+				refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y, st.ActiveRegistered})
 			}
 		}
 	}

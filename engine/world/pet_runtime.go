@@ -578,6 +578,18 @@ func (s *Server) updatePetRuntime(ctx context.Context, now time.Time, diff time.
 	s.motionMu.Unlock()
 	for _, petMotion := range motions {
 		motion := petMotion.motion
+		// C++ updates a pet through its owner's cells plus the
+		// summon-slot leg (Map.cpp:813, 845-855), so an ownerless pet
+		// never ticks; logout removes the pet outright
+		// (characters.go removePet/despawnTemporaryGuardian), making an
+		// absent owner a leaked motion — skip it unstamped so the
+		// motion TTL prune can reap it instead of refreshing forever.
+		s.motionMu.Lock()
+		ownerGUID := motion.OwnerGUID
+		s.motionMu.Unlock()
+		if owner := s.findSessionByGUID(ownerGUID); owner == nil || !owner.worldReady.Load() {
+			continue
+		}
 		// TempSummon::Update timed arms (TemporarySummon.cpp:66-170): the
 		// guardian despawn sweep runs on the live per-tick pet sweep — pet
 		// motions never reach updatePetMotion through updateActiveCreatures

@@ -361,7 +361,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 				count--
 				continue
 			}
-			updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawns[index], observer))
+			updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawns[index], observer, false))
 		}
 		packet, err := updates.BuildPacket(s.compressionLevel())
 		return packet, count, err
@@ -429,7 +429,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 			count--
 			continue
 		}
-		updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawns[index], observer))
+		updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawns[index], observer, false))
 	}
 	packet, err := updates.BuildPacket(s.compressionLevel())
 	return packet, count, err
@@ -978,7 +978,19 @@ func (s *session) canSeeSpellClickOnCreature(ctx context.Context, clickEntry uin
 	return false
 }
 
-func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *session) []byte {
+// createObjectUpdateType is Object::BuildCreateUpdateBlockForPlayer's
+// update-type arm (Object.cpp:193): CREATE_OBJECT2 only inside the
+// Map::AddToMap IsNewObject window (Map.cpp:676-678, the OnCreate
+// broadcast); every later create — nearby streaming, respawn
+// visibility refresh, player/item creates — is CREATE_OBJECT.
+func createObjectUpdateType(isNew bool) uint8 {
+	if isNew {
+		return protocol.UpdateCreateObject2
+	}
+	return protocol.UpdateCreateObject
+}
+
+func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *session, isNew bool) []byte {
 	values := make([]uint32, creatureValuesCount)
 	rawGUID := spawn.RawGUID
 	if rawGUID == 0 {
@@ -1248,7 +1260,7 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		_ = mask.Set(index)
 	}
 	block := protocol.NewBuffer(256)
-	block.WriteU8(protocol.UpdateCreateObject2)
+	block.WriteU8(createObjectUpdateType(isNew))
 	block.WritePackedGUID(rawGUID)
 	block.WriteU8(3)
 	// UPDATEFLAG_VEHICLE (0x80, Object.cpp:463-473): Unit::CreateVehicleKit

@@ -1034,6 +1034,8 @@ func buildPetUpdateForViewer(petGUID uint64, petNumber, entry uint32, level uint
 		_ = mask.Set(index)
 	}
 	block := protocol.NewBuffer(256)
+	// Both callers are spawnPet's AddToMap broadcast, inside the
+	// IsNewObject window (Map.cpp:676-678): CREATE_OBJECT2.
 	block.WriteU8(protocol.UpdateCreateObject2)
 	block.WritePackedGUID(petGUID)
 	block.WriteU8(3) // Type: Unit
@@ -1427,7 +1429,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 		// cannot reach it (a Go model delta, not a C++ one).
 		spawn := creatureSpawn{GUID: uint32(petGUID), RawGUID: petGUID, Entry: entry, Map: s.player.Map, X: petX, Y: petY, Z: petZ, Orientation: petO, Model: modelID, Faction: faction, NPCFlags: uint32(npcFlags), UnitFlags: stats.UnitFlags | unitFlagPlayerControlled, UnitFlags2: unitFlag2RegeneratePower, DynamicFlags: uint32(dynamicFlags), CreatedBySpell: uint32(createdBySpell), OwnerGUID: s.playerGUID, Level: stats.Level, Health: stats.Health, MaxHealth: stats.MaxHealth, Scale: float32(scale), HoverHeight: float32(hoverHeight), BoundingRadius: petBoundingRadius, CombatReach: petCombatReach, WalkSpeed: normalizeTemplateWalkRate(float32(walkSpeed)), RunSpeed: normalizeTemplateRunRate(float32(runSpeed)), AttackTime: stats.AttackTime, RangedAttack: uint32(rangeAttack), Bytes2: uint32(s.player.PVPFlags) << 8, pvpFlagsKnown: true}
 		critterSpawn = &spawn
-		updateBlock = buildCreatureUpdate(ctx, spawn, s)
+		updateBlock = buildCreatureUpdate(ctx, spawn, s, true)
 	} else {
 		attributes := s.getPetAttributes(ctx, entry, level, uint8(petType))
 		// The UNIT_FIELD_STAT0+index broadcast carries the aura-fed stats
@@ -1539,7 +1541,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 			s.server.broadcastCreatureCreateToVisibleSetFromSessionBuilt(s, &filterSpawn,
 				func(observer *session) (uint16, []byte) {
 					if critterSpawn != nil {
-						return creatureCreatePacketForObserver(ctx, *critterSpawn, observer)
+						return creatureCreatePacketForObserver(ctx, *critterSpawn, observer, true)
 					}
 					updates := protocol.NewUpdateData()
 					updates.AddUpdateBlock(updateBlockNonOwner)

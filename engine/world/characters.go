@@ -1130,6 +1130,14 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 			s.sendSysMessage(s.server.Config.PlayerStartString)
 		}
 	}
+	// Instance transports are created on instance entry
+	// (TransportMgr.cpp:459-469 sweep twin, createInstanceTransports);
+	// the worldport route already does this, but a first login into
+	// the instance after a restart never created the gunship, so
+	// buildMapTransportUpdates below streamed nothing.
+	if mapEntry.IsDungeon() && state.InstanceID != 0 {
+		s.server.createInstanceTransports(ctx, state.Map, state.InstanceID)
+	}
 	updates, err := s.server.buildPlayerUpdate(state)
 	if err != nil {
 		return true
@@ -2167,6 +2175,15 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	// origin on a login-ack path; near teleports never reach this site.
 	if !s.initialLoginPending && (s.farTeleportOriginMap != s.player.Map || s.farTeleportOriginInstanceID != s.player.InstanceID) {
 		s.triggerMapLeaveEvent(ctx, s.farTeleportOriginMap, s.farTeleportOriginInstanceID)
+	}
+	// Map::AddPlayerToMap converts the player's corpse to bones on
+	// every alive entry, before the enter hook (Map.cpp:613-616);
+	// the login route arms it via loadedCorpseBones, but a player who
+	// resurrected away from their corpse and teleports back alive
+	// kept the reclaimable corpse. spawnLoadedCorpseBones is already
+	// scoped to this map+instance and no-ops on a miss.
+	if !s.isDeadOrGhost() {
+		s.spawnLoadedCorpseBones(ctx)
 	}
 	s.triggerPlayerEvent(ctx, scripting.PlayerEventMapChange, s.luaPlayer())
 	s.triggerMapEntryEvent(ctx)

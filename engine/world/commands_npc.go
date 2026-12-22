@@ -458,9 +458,9 @@ func (s *session) handleNPCAddMove(ctx context.Context, args []string) bool {
 }
 
 // handleNPCAdd mirrors HandleNpcAddCommand (cs_npc.cpp:117): the entry must
-// exist in creature_template and must not be an npcbot entry. The live spawn
-// legs (Creature::Create/AddToMap/grid) have no Go bridge, but creature
-// visibility is DB-driven, so the creature row insert IS the spawn. The
+// exist in creature_template and must not be an npcbot entry. The row
+// insert is followed by the LoadFromDB(addToMap=true) live leg
+// (materializeSavedCreatureSpawn: motion + immediate create broadcast). The
 // transport leg (cs_npc.cpp:135-146) is ported: aboard a transport the row
 // takes the transport map id + the player's transport offsets, and the
 // passenger list is reloaded so the new row goes live.
@@ -532,6 +532,7 @@ func (s *session) handleNPCAdd(ctx context.Context, args []string) bool {
 		guid, entry, p.Map, 1<<spawnMode, phaseMask, p.X, p.Y, p.Z, p.Orientation); err != nil {
 		return true
 	}
+	s.server.materializeSavedCreatureSpawn(ctx, guid, entry, p.Map, p.InstanceID, phaseMask, p.X, p.Y, p.Z, p.Orientation)
 	// C++ reports success silently.
 	return true
 }

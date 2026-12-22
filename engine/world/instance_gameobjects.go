@@ -992,7 +992,10 @@ func (s *Server) setGameObjectFlagsValue(mapID, instanceID uint32, guid uint64, 
 }
 
 // setGameObjectActive mirrors WorldObject::setActive (Object.cpp:1011)
-// for game objects: flips the m_isActive twin. No packet — active is
+// for game objects: flips the m_isActive twin only — in-world
+// setActive registers only Unit/DynamicObject in m_activeNonPlayers
+// (Object.cpp:1035-1038), so this never sets ActiveRegistered. No
+// packet — active is
 // not a sent field — and the no-op-when-unchanged early return rides
 // the same guard. A static DB GO materializes on the true leg (the
 // C++ object always exists to latch the flag: Battlefield::
@@ -1804,7 +1807,7 @@ func (s *Server) broadcastGameObjectCreateForState(st *dynamicGameObjectState) {
 			st.LootRecipientGUID, st.LootRecipientGroupID, viewer.playerGUID, viewer.groupID)
 		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, viewer, st.Entry, st.Type, st.Map, st.InstanceID, st.GUID, isGM)
 		updates := protocol.NewUpdateData()
-		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+		updates.AddUpdateBlock(buildGameObjectUpdate(spawn, true))
 		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 			_ = viewer.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}

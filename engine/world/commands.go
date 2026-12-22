@@ -1512,6 +1512,7 @@ func cheatOnOff(enabled bool) string {
 
 // handleCmdDebug mirrors the debug_commandscript table (cs_debug.cpp:99):
 // the "debug" root with the areatriggers, anim, worldstate, objectcount,
+// loadcells,
 // dummy, neargraveyard, lootrecipient, instancespawn, los, play, send,
 // threat, threatinfo, combat, guidlimits, wpgps, transport, arena, bg,
 // questreset, raidreset, spawnvehicle, entervehicle, getvalue, setvalue,
@@ -1522,7 +1523,7 @@ func (s *session) handleCmdDebug(ctx context.Context, args []string) bool {
 		return true
 	}
 	if len(args) == 0 {
-		s.sendSysMessage("Syntax: .debug areatriggers|anim|worldstate|objectcount|dummy|neargraveyard|lootrecipient|instancespawn|los|play|send|threat|threatinfo|combat|guidlimits|wpgps|transport|arena|bg|questreset|raidreset|spawnvehicle|entervehicle|getvalue|setvalue|setbit|Mod32Value|update|getitemvalue|getitemstate|setitemvalue|setaurastate|itemexpire|moveflags")
+		s.sendSysMessage("Syntax: .debug areatriggers|anim|worldstate|objectcount|loadcells|dummy|neargraveyard|lootrecipient|instancespawn|los|play|send|threat|threatinfo|combat|guidlimits|wpgps|transport|arena|bg|questreset|raidreset|spawnvehicle|entervehicle|getvalue|setvalue|setbit|Mod32Value|update|getitemvalue|getitemstate|setitemvalue|setaurastate|itemexpire|moveflags")
 		return true
 	}
 	switch strings.ToLower(args[0]) {
@@ -1530,7 +1531,7 @@ func (s *session) handleCmdDebug(ctx context.Context, args []string) bool {
 		// No-arg debug arms take no further tokens (ChatCommand.h:112
 		// whole-string-consumed); the handlers below used to drop them.
 		if len(args) > 1 {
-			s.sendSysMessage("Syntax: .debug areatriggers|anim|worldstate|objectcount|dummy|neargraveyard|lootrecipient|instancespawn|los|play|send|threat|threatinfo|combat|guidlimits|wpgps|transport|arena|bg|questreset|raidreset|spawnvehicle|entervehicle|getvalue|setvalue|setbit|Mod32Value|update|getitemvalue|getitemstate|setitemvalue|setaurastate|itemexpire|moveflags")
+			s.sendSysMessage("Syntax: .debug areatriggers|anim|worldstate|objectcount|loadcells|dummy|neargraveyard|lootrecipient|instancespawn|los|play|send|threat|threatinfo|combat|guidlimits|wpgps|transport|arena|bg|questreset|raidreset|spawnvehicle|entervehicle|getvalue|setvalue|setbit|Mod32Value|update|getitemvalue|getitemstate|setitemvalue|setaurastate|itemexpire|moveflags")
 			return true
 		}
 		switch strings.ToLower(args[0]) {
@@ -1562,6 +1563,8 @@ func (s *session) handleCmdDebug(ctx context.Context, args []string) bool {
 		return s.handleDebugWorldState(ctx, args[1:])
 	case "objectcount":
 		return s.handleDebugObjectCount(ctx, args[1:])
+	case "loadcells":
+		return s.handleDebugLoadCells(ctx, args[1:])
 	case "neargraveyard":
 		return s.handleDebugNearGraveyard(ctx, args[1:])
 	case "instancespawn":
@@ -1605,7 +1608,7 @@ func (s *session) handleCmdDebug(ctx context.Context, args []string) bool {
 	case "moveflags":
 		return s.handleDebugMoveflags(ctx, args[1:])
 	default:
-		s.sendSysMessage("Syntax: .debug areatriggers|anim|worldstate|objectcount|dummy|neargraveyard|lootrecipient|instancespawn|los|play|send|threat|threatinfo|combat|guidlimits|wpgps|transport|arena|bg|questreset|raidreset|spawnvehicle|entervehicle|getvalue|setvalue|setbit|Mod32Value|update|getitemvalue|getitemstate|setitemvalue|setaurastate|itemexpire|moveflags")
+		s.sendSysMessage("Syntax: .debug areatriggers|anim|worldstate|objectcount|loadcells|dummy|neargraveyard|lootrecipient|instancespawn|los|play|send|threat|threatinfo|combat|guidlimits|wpgps|transport|arena|bg|questreset|raidreset|spawnvehicle|entervehicle|getvalue|setvalue|setbit|Mod32Value|update|getitemvalue|getitemstate|setitemvalue|setaurastate|itemexpire|moveflags")
 	}
 	return true
 }
@@ -9360,7 +9363,7 @@ func (s *session) buildCommandTree() *commandNode {
 	root := &commandNode{name: "", children: make(map[string]*commandNode)}
 	root.addWithPerms("gm", func(ctx context.Context, args []string) bool { return s.handleCmdGM(ctx, args) }, map[string]uint32{"chat": permissionCommandGMChat, "fly": permissionCommandGMFly, "ingame": permissionCommandGMIngame, "list": permissionCommandGMList, "visible": permissionCommandGMVisible, "on": permissionCommandGM, "off": permissionCommandGM}, map[string]string{"vis": "visible"})
 	root.addWithPerms("cheat", func(ctx context.Context, args []string) bool { return s.handleCmdCheat(ctx, args) }, map[string]uint32{"god": permissionCommandCheatGod, "casttime": permissionCommandCheatCasttime, "cooldown": permissionCommandCheatCooldown, "power": permissionCommandCheatPower, "waterwalk": permissionCommandCheatWaterwalk, "status": permissionCommandCheatStatus, "taxi": permissionCommandCheatTaxi, "explore": permissionCommandCheatExplore}, nil)
-	debugNode := root.addWithPerms("debug", func(ctx context.Context, args []string) bool { return s.handleCmdDebug(ctx, args) }, map[string]uint32{"areatriggers": permissionCommandDebug, "anim": permissionCommandDebug, "worldstate": permissionCommandDebug, "objectcount": permissionCommandDebug, "dummy": permissionCommandDebug, "neargraveyard": permissionCommandDebug, "lootrecipient": permissionCommandDebug, "instancespawn": permissionCommandDebug, "los": permissionCommandDebug, "play": permissionCommandDebug, "send": permissionCommandDebug, "threat": permissionCommandDebug, "threatinfo": permissionCommandDebug, "combat": permissionCommandDebug, "guidlimits": permissionCommandDebug, "wpgps": permissionCommandDebug, "transport": permissionCommandDebug, "arena": permissionCommandDebug, "bg": permissionCommandDebug, "questreset": permissionCommandDebug, "raidreset": permissionCommandDebug, "spawnvehicle": permissionCommandDebug, "entervehicle": permissionCommandDebug, "getvalue": permissionCommandDebug, "setvalue": permissionCommandDebug, "setbit": permissionCommandDebug, "mod32value": permissionCommandDebug, "update": permissionCommandDebug, "getitemvalue": permissionCommandDebug, "setitemvalue": permissionCommandDebug, "setaurastate": permissionCommandDebug, "itemexpire": permissionCommandDebug, "moveflags": permissionCommandDebug}, nil)
+	debugNode := root.addWithPerms("debug", func(ctx context.Context, args []string) bool { return s.handleCmdDebug(ctx, args) }, map[string]uint32{"areatriggers": permissionCommandDebug, "anim": permissionCommandDebug, "worldstate": permissionCommandDebug, "objectcount": permissionCommandDebug, "loadcells": permissionCommandDebug, "dummy": permissionCommandDebug, "neargraveyard": permissionCommandDebug, "lootrecipient": permissionCommandDebug, "instancespawn": permissionCommandDebug, "los": permissionCommandDebug, "play": permissionCommandDebug, "send": permissionCommandDebug, "threat": permissionCommandDebug, "threatinfo": permissionCommandDebug, "combat": permissionCommandDebug, "guidlimits": permissionCommandDebug, "wpgps": permissionCommandDebug, "transport": permissionCommandDebug, "arena": permissionCommandDebug, "bg": permissionCommandDebug, "questreset": permissionCommandDebug, "raidreset": permissionCommandDebug, "spawnvehicle": permissionCommandDebug, "entervehicle": permissionCommandDebug, "getvalue": permissionCommandDebug, "setvalue": permissionCommandDebug, "setbit": permissionCommandDebug, "mod32value": permissionCommandDebug, "update": permissionCommandDebug, "getitemvalue": permissionCommandDebug, "setitemvalue": permissionCommandDebug, "setaurastate": permissionCommandDebug, "itemexpire": permissionCommandDebug, "moveflags": permissionCommandDebug}, nil)
 	// cs_debug.cpp:128: `.wpgps` is a top-level command (HandleWPGPSCommand,
 	// RBAC_PERM_COMMAND_DEBUG, Console::No) alongside `.debug`; Go only
 	// registered the `.debug wpgps` spelling. The handler checks the

@@ -2367,9 +2367,9 @@ func (s *Server) broadcastCreatureCreateToVisibleSetFromSessionBuilt(sess *sessi
 }
 
 // creatureCreatePacketForObserver builds one observer's create packet.
-func creatureCreatePacketForObserver(ctx context.Context, spawn creatureSpawn, observer *session) (uint16, []byte) {
+func creatureCreatePacketForObserver(ctx context.Context, spawn creatureSpawn, observer *session, isNew bool) (uint16, []byte) {
 	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, observer))
+	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, observer, isNew))
 	packet, err := updates.BuildPacket(observer.compressionLevel())
 	if err != nil || packet == nil {
 		return 0, nil

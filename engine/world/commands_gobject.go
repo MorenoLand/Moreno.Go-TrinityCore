@@ -416,7 +416,7 @@ func (s *session) gobjectRefreshSpawn(ctx context.Context, db *sql.DB, spawnID u
 		ParentRotation: validatedParentRotation([4]float32{float32(pr0), float32(pr1), float32(pr2), float32(pr3)}),
 	}
 	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+	updates.AddUpdateBlock(buildGameObjectUpdate(spawn, true))
 	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		s.server.broadcastGameObjectCreateToVisibleSetAt(packet.Opcode, packet.Payload.Bytes(), row.mapID, s.player.InstanceID, row.x, row.y, row.z, row.phaseMask)
 	}

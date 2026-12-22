@@ -132,6 +132,7 @@ type dynamicGameObjectState struct {
 	RespawnDelaySec      int32             // m_respawnDelayTime twin (GameObject.cpp:1330-1336); valid only when RespawnDelaySet
 	RespawnDelaySet      bool
 	Active               bool                // m_isActive twin (Object.h:501); set by Battlefield::SpawnGameObject, instance OnGameObjectCreate arms and SMART_ACTION_SET_ACTIVE (48) via setGameObjectActive
+	ActiveRegistered     bool                // m_activeNonPlayers membership: Map::AddToMap registers a GO only if already active at add time (Map.cpp:671-672), and WorldObject::setActive in-world registers only Unit/DynamicObject (Object.cpp:1035-1038) — a GO latched active after AddToMap (Battlefield.cpp:826-827, SmartAI/Lua SetActive) never registers and never ticks player-free
 	FarVisible           bool                // m_isFarVisible twin (Object.h:503); WorldObject::SetFarVisible (Object.cpp:1049) via setGameObjectFarVisible; honored by the nearby-GO filter at MAX_VISIBILITY_DISTANCE unless a Large/Infinite override wins (GetVisibilityRange order)
 	UseCount             uint32              // m_usetimes twin (GameObject.h:320); AddUse increments, GetUseCount reads
 	RitualOwnerGUID      uint64              // summoning-ritual owner for ownerless GOs (m_ritualOwnerGUID twin, GameObject.cpp:1803)
@@ -559,7 +560,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 				liveDyn.LootRecipientGUID, liveDyn.LootRecipientGroupID, observer.playerGUID, observer.groupID)
 		}
 		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, observer, spawn.Entry, spawn.Type, state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry), isGM)
-		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+		updates.AddUpdateBlock(buildGameObjectUpdate(spawn, false))
 		count++
 	}
 	if err := rows.Err(); err != nil {
@@ -585,7 +586,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 				continue
 			}
 		}
-		updates.AddUpdateBlock(buildGameObjectUpdate(passenger))
+		updates.AddUpdateBlock(buildGameObjectUpdate(passenger, false))
 		count++
 	}
 	for _, dyn := range s.gameObjectStatesInInstance(state.Map, state.InstanceID) {
@@ -666,12 +667,12 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 				dyn.LootRecipientGUID, dyn.LootRecipientGroupID, observer.playerGUID, observer.groupID)
 		}
 		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, observer, spawn.Entry, spawn.Type, state.Map, state.InstanceID, dyn.GUID, isGM)
-		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+		updates.AddUpdateBlock(buildGameObjectUpdate(spawn, false))
 		count++
 	}
 	if includeTransportRoots {
 		for _, transport := range s.nearbyTransportSpawns(state, distance) {
-			updates.AddUpdateBlock(buildGameObjectUpdate(transport))
+			updates.AddUpdateBlock(buildGameObjectUpdate(transport, false))
 			count++
 		}
 	}
@@ -682,7 +683,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	return packet, count, err
 }
 
-func buildGameObjectUpdate(spawn gameObjectSpawn) []byte {
+func buildGameObjectUpdate(spawn gameObjectSpawn, isNew bool) []byte {
 	if spawn.Type == GameObjectTypeMOTransport {
 		return buildTransportGameObjectUpdate(spawn, protocol.UpdateCreateObject)
 	}
@@ -719,7 +720,7 @@ func buildGameObjectUpdate(spawn gameObjectSpawn) []byte {
 		}
 	}
 	block := protocol.NewBuffer(256)
-	block.WriteU8(protocol.UpdateCreateObject2)
+	block.WriteU8(createObjectUpdateType(isNew))
 	block.WritePackedGUID(rawGUID)
 	block.WriteU8(5)
 	block.WriteU16(gameObjectUpdateFlags)
