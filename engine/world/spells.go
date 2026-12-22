@@ -13876,10 +13876,16 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 			isPlayerVictim := targetSess != nil
 			bonusHit := 0.0
 			if s.player != nil {
-				bonusHit = s.spellHitTableBonus(spell, targetSess)
+				bonusHit = s.spellHitTableBonus(spell, targetSess, targetGUID)
 			}
 			var missInfo uint8
-			if spell.DefenseType == spellDamageClassMelee || spell.DefenseType == spellDamageClassRanged {
+			// WorldObject::SpellHitResult (Object.cpp:2650-2651):
+			// IGNORE_HIT_RESULT skips the whole DmgClass dispatch
+			// (after immune/evade/reflect above); missInfo stays NONE
+			// and the MAGIC resist/deflect legs below are gated on it.
+			ignoreHitResult := spell.AttributesEx3&spellAttr3IgnoreHitResult != 0
+			if ignoreHitResult {
+			} else if spell.DefenseType == spellDamageClassMelee || spell.DefenseType == spellDamageClassRanged {
 				// WorldObject::SpellHitResult (Object.cpp:2656-2660) routes
 				// DmgClass MELEE/RANGED spells through Unit::MeleeSpellHitResult
 				// (Unit.cpp:2478) instead of the magic hit table.
@@ -13903,7 +13909,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					dropWireTarget(targetGUID)
 				}
 				missStatus = append(missStatus, protocol.SpellMissStatus{TargetGUID: targetGUID, Reason: missInfo})
-			} else if spell.DefenseType == spellDamageClassMagic && s.spellMechanicResisted(ctx, spell, targetGUID, targetSess) {
+			} else if !ignoreHitResult && spell.DefenseType == spellDamageClassMagic && s.spellMechanicResisted(ctx, spell, targetGUID, targetSess) {
 				// WorldObject::MagicSpellHitResult (Object.cpp:2585-2591):
 				// the GetMechanicResistChance leg, ahead of the
 				// debuff-resistance leg in C++'s combined resist chance.
@@ -13911,7 +13917,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					dropWireTarget(targetGUID)
 				}
 				missStatus = append(missStatus, protocol.SpellMissStatus{TargetGUID: targetGUID, Reason: protocol.SpellMissResist})
-			} else if spell.DefenseType == spellDamageClassMagic && s.spellDebuffResisted(ctx, spell, targetGUID, targetSess) {
+			} else if !ignoreHitResult && spell.DefenseType == spellDamageClassMagic && s.spellDebuffResisted(ctx, spell, targetGUID, targetSess) {
 				// WorldObject::MagicSpellHitResult (Object.cpp:2585-2592):
 				// the SPELL_AURA_MOD_DEBUFF_RESISTANCE (178) arm — a
 				// non-positive aura-carrying spell can be fully resisted by
@@ -13920,7 +13926,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					dropWireTarget(targetGUID)
 				}
 				missStatus = append(missStatus, protocol.SpellMissStatus{TargetGUID: targetGUID, Reason: protocol.SpellMissResist})
-			} else if spell.DefenseType == spellDamageClassMagic && spellBinaryResistApplies(spell) {
+			} else if !ignoreHitResult && spell.DefenseType == spellDamageClassMagic && spellBinaryResistApplies(spell) {
 				var resistances [7]uint32
 				if targetSess != nil && targetSess.player != nil {
 					resistances = targetSess.player.Resistances
@@ -13939,7 +13945,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					missStatus = append(missStatus, protocol.SpellMissStatus{TargetGUID: targetGUID, Reason: protocol.SpellMissResist})
 				}
 			}
-			if len(missStatus) == 0 && s.player != nil && spell.DefenseType == spellDamageClassMagic && s.spellDeflectedByVictim(ctx, targetGUID, targetSess, s.player.X, s.player.Y) {
+			if len(missStatus) == 0 && s.player != nil && !ignoreHitResult && spell.DefenseType == spellDamageClassMagic && s.spellDeflectedByVictim(ctx, targetGUID, targetSess, s.player.X, s.player.Y) {
 				// WorldObject::MagicSpellHitResult (Object.cpp:2597-2604) runs
 				// only for SPELL_DAMAGE_CLASS_MAGIC (Object.cpp:2655-2666 routes
 				// MELEE/RANGED through Unit::MeleeSpellHitResult, whose only
@@ -25847,11 +25853,62 @@ func applyModSpellDuration(durationMs uint32, spell wotlk.Spell, positive bool, 
 	if positive || durationMs == 0 || spell.AttributesEx7&spellAttr7IgnoreDurationMods != 0 {
 		return durationMs
 	}
+	// AddPct (Util.h:66): base += int32(base * float32(pct)/100), float32
+	// truncation; C++ clamps max(duration, 0) once at return
+	// (Object.cpp:2445), so a below--100% first leg can recover on the
+	// second instead of pinning at 0.
+	duration := int32(durationMs)
 	if durationMod := min(total232, maxNeg234); durationMod != 0 {
-		durationMs = uint32(max(int64(durationMs)+int64(durationMs)*int64(durationMod)/100, 0))
+		duration += int32(float32(duration) * float32(durationMod) / 100.0)
 	}
 	if durationMod := min(total245, maxNeg246); durationMod != 0 {
-		durationMs = uint32(max(int64(durationMs)+int64(durationMs)*int64(durationMod)/100, 0))
+		duration += int32(float32(duration) * float32(durationMod) / 100.0)
+	}
+	return uint32(max(duration, 0))
+}
+
+// modSpellDurationPositiveLegs folds the positive/self-cast arms of
+// WorldObject::ModSpellDuration (Object.cpp:2395-2443) for a player
+// target: Mixology doubles an elixir-group potion duration when the
+// target carries 53042 and knows the trigger spell, then the self-cast
+// glyph legs add amount minutes (Glyph of Thorns 57862, Glyph of
+// Blessing of Might 57958, Glyph of Blessing of Wisdom 57979). The
+// ATTR7_IGNORE_DURATION_MODS early-out (Object.cpp:2360) precedes both.
+func (targetSess *session) modSpellDurationPositiveLegs(durationMs uint32, spell wotlk.Spell, positive, selfCast bool) uint32 {
+	if durationMs == 0 || spell.AttributesEx7&spellAttr7IgnoreDurationMods != 0 {
+		return durationMs
+	}
+	if positive && spell.SpellFamilyName == spellFamilyPotion && targetSess.hasAura(spellMixology) &&
+		len(spell.Effects) > 0 && targetSess.player != nil && playerHasSpell(targetSess.player, spell.Effects[0].TriggerSpell) {
+		if targetSess.server != nil {
+			cache := targetSess.server.petAuraStackGroups()
+			groups := cache.spellGroups[targetSess.server.spellFirstRank(spell.ID)]
+			if _, battle := groups[1]; battle {
+				durationMs *= 2
+			} else if _, guardian := groups[2]; guardian {
+				durationMs *= 2
+			}
+		}
+	}
+	if selfCast {
+		switch spell.SpellFamilyName {
+		case spellFamilyDruid:
+			if len(spell.SpellFamilyFlags) > 0 && spell.SpellFamilyFlags[0]&0x100 != 0 {
+				if amt, ok := targetSess.auraEffectAmount(57862, 0); ok {
+					durationMs = uint32(max(int64(durationMs)+int64(amt)*60*1000, 0))
+				}
+			}
+		case spellFamilyPaladin:
+			if len(spell.SpellFamilyFlags) > 0 && spell.SpellFamilyFlags[0]&0x00000002 != 0 && spell.SpellIconID == 298 {
+				if amt, ok := targetSess.auraEffectAmount(57958, 0); ok {
+					durationMs = uint32(max(int64(durationMs)+int64(amt)*60*1000, 0))
+				}
+			} else if len(spell.SpellFamilyFlags) > 0 && spell.SpellFamilyFlags[0]&0x00010000 != 0 && spell.SpellIconID == 306 {
+				if amt, ok := targetSess.auraEffectAmount(57979, 0); ok {
+					durationMs = uint32(max(int64(durationMs)+int64(amt)*60*1000, 0))
+				}
+			}
+		}
 	}
 	return durationMs
 }
@@ -29060,7 +29117,7 @@ func (s *session) triggeredSpellTableResult(ctx context.Context, spell wotlk.Spe
 		// WorldObject::MagicSpellHitResult (Object.cpp:2534-2561): the
 		// SPELLMOD_RESIST_MISS_CHANCE fold applies to the level-diff base
 		// before the 199/186/160/rating legs inside bonusHit.
-		bonusHit := s.spellHitTableBonus(spell, targetSess)
+		bonusHit := s.spellHitTableBonus(spell, targetSess, targetGUID)
 		baseHit := int32(magicSpellHitBase(s.player.Level, targetLevel, isPlayerVictim))
 		baseHit = s.applySpellMod(spell, spellModResistMissChance, baseHit)
 		if missInfo := magicSpellHitResultFromBase(float64(baseHit), bonusHit); missInfo != protocol.SpellMissNone {
@@ -39939,6 +39996,11 @@ func (s *session) spellTargetMissResult(ctx context.Context, targetGUID uint64, 
 			}
 		}
 	}
+	// WorldObject::SpellHitResult (Object.cpp:2650-2651): IGNORE_HIT_RESULT
+	// returns NONE after the reflect arm, before the DmgClass dispatch.
+	if spell.AttributesEx3&spellAttr3IgnoreHitResult != 0 {
+		return protocol.SpellMissNone
+	}
 	targetLevel := uint8(1)
 	if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
 		targetLevel = tgt.Level
@@ -39958,7 +40020,7 @@ func (s *session) spellTargetMissResult(ctx context.Context, targetGUID uint64, 
 	// casting player) over the int32 level-diff base before the aura legs.
 	baseHit := int32(magicSpellHitBase(s.player.Level, targetLevel, targetSess != nil))
 	baseHit = s.applySpellMod(spell, spellModResistMissChance, baseHit)
-	missInfo := magicSpellHitResultFromBase(float64(baseHit), s.spellHitTableBonus(spell, targetSess))
+	missInfo := magicSpellHitResultFromBase(float64(baseHit), s.spellHitTableBonus(spell, targetSess, targetGUID))
 	if missInfo != protocol.SpellMissNone {
 		return missInfo
 	}
@@ -40405,22 +40467,15 @@ func tickCasterArmorLegs(server *Server, mapID, instanceID uint32, aura *activeA
 
 // spellBinaryResistApplies mirrors the gate around the binary-spell resist
 // arm of WorldObject::MagicSpellHitResult (Object.cpp:2580-2592): inside the
-// !positive && !ATTR4_IGNORE_RESISTANCES block, a spell carrying at least one
-// aura effect, the SPELL_ATTR0_CU_BINARY_SPELL custom attribute and a magic
-// school mask rolls the average-resist full resist ("bounce").
+// !positive && !ATTR4_IGNORE_RESISTANCES block, a spell carrying the
+// SPELL_ATTR0_CU_BINARY_SPELL custom attribute and a magic school mask rolls
+// the average-resist full resist ("bounce"). Unlike the 178 debuff leg
+// above it, the binary arm is NOT gated on carrying an aura effect.
 func spellBinaryResistApplies(spell wotlk.Spell) bool {
 	if spellIsPositive(spell) || spell.AttributesEx4&spellAttr4IgnoreResistances != 0 {
 		return false
 	}
-	if spell.AttributesCu&spellAttr0CuBinarySpell == 0 || spell.SchoolMask&0x7E == 0 {
-		return false
-	}
-	for i := range spell.Effects {
-		if spellEffectIsAuraEffect(spell.Effects[i]) {
-			return true
-		}
-	}
-	return false
+	return spell.AttributesCu&spellAttr0CuBinarySpell != 0 && spell.SchoolMask&0x7E != 0
 }
 
 // averageResistReduction mirrors Unit::CalculateAverageResistReduction
@@ -44635,8 +44690,21 @@ func (s *session) hasPeriodicHasteAura(spell wotlk.Spell) bool {
 
 func (s *session) auraEffectParams(spell wotlk.Spell, eff wotlk.SpellEffect, effectIndex int) (durationMs, periodMs, amount uint32) {
 	if spell.DurationIndex > 0 && s.server != nil && s.server.Data != nil && s.player != nil {
-		if val, ok, err := s.server.Data.SpellDuration(spell.DurationIndex, uint32(s.player.Level)); err == nil && ok && val > 0 {
-			durationMs = uint32(val)
+		// WorldObject::CalcSpellDuration (Object.cpp:2331-2352) via
+		// Aura::CalcMaxDuration: GetDuration() is the raw base column
+		// (abs, -1 infinite, NO per-level scaling), scaled toward
+		// GetMaxDuration() by combo points:
+		// min + (max-min)*cp/5 in truncating integer arithmetic.
+		if val, ok, err := s.server.Data.SpellDurationBase(spell.DurationIndex); err == nil && ok && val > 0 {
+			duration := val
+			if cp := int32(s.comboPoints); cp != 0 {
+				if maxVal, ok, err := s.server.Data.SpellMaxDuration(spell.DurationIndex); err == nil && ok && val != maxVal {
+					duration = val + (maxVal-val)*cp/5
+				}
+			}
+			if duration > 0 {
+				durationMs = uint32(duration)
+			}
 		}
 	}
 	// Aura::CalcMaxDuration (SpellAuras.cpp:871-886): the DBC duration folds
@@ -46572,6 +46640,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				targetSess.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
 				targetSess.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel),
 			)
+		}
+		if !drLaterEffect && !persistentAreaAura {
+			durationMs = targetSess.modSpellDurationPositiveLegs(durationMs, spell, positive, casterGUID == targetGUID)
 		}
 
 		// Aura::_casterInfo.ApplyResilience (SpellAuras.cpp:450): captured at

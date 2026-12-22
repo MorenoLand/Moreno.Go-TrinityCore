@@ -268,11 +268,10 @@ func (s *session) handleEffectInterruptCast(ctx context.Context, targetGUID uint
 			}
 		}
 	}
-	// Not bridged: the lockout duration's victim-side mechanic/dispel
-	// duration mods (unitTarget->ModSpellDuration, Object.cpp:2354-2400) —
-	// Go has no victim-side duration-mod application model (applySpellMod
-	// is the caster-side Player::ApplySpellMod, the wrong model here); and
-	// the ProcSkillsAndAuras interrupt procs (SpellEffects.cpp:3540-3545) —
+	// The lockout duration's victim-side mechanic/dispel duration mods
+	// (unitTarget->ModSpellDuration, Object.cpp:2354-2400) fold above via
+	// applyModSpellDuration. Not bridged: the ProcSkillsAndAuras interrupt
+	// procs (SpellEffects.cpp:3540-3545) —
 	// Go has no unit-aura proc trigger model (procs.go is item/enchant
 	// only; procHitInterrupt is defined but unwired).
 }

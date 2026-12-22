@@ -75,13 +75,12 @@ func (s *session) getSpellHitPct() float64 {
 // getSpellHitPct), the caster-side school-masked 199 leg, the victim-side
 // school-masked 186 leg, the victim-side 160 AoE-avoidance leg (AoE spells
 // only), and the victim player's CR_HIT_TAKEN_SPELL rating leg.
-// Documented deltas: the mechanic/debuff-resist and deflect rolls,
-// creature-victim 186/160 auras (no misc-masked creature aura sum), the
-// SPELLMOD_RESIST_MISS_CHANCE arm on the periodic-tick path
+// Documented deltas: the mechanic/debuff-resist and deflect rolls (the
+// callers run them), the SPELLMOD_RESIST_MISS_CHANCE arm on the periodic-tick path
 // (persistentAreaTickMissed has no caster session) — on the player-cast
 // paths it folds the level-diff base at the call sites via
 // magicSpellHitResultFromBase (Object.cpp:2534-2536).
-func (s *session) spellHitTableBonus(spell wotlk.Spell, targetSess *session) float64 {
+func (s *session) spellHitTableBonus(spell wotlk.Spell, targetSess *session, targetGUID uint64) float64 {
 	bonusHit := s.getSpellHitPct()
 	bonusHit += float64(s.playerAuraModifierByMiscMask(spellAuraModIncreasesSpellPctToHit, int32(spell.SchoolMask)))
 	if targetSess != nil && targetSess.player != nil {
@@ -89,6 +88,16 @@ func (s *session) spellHitTableBonus(spell wotlk.Spell, targetSess *session) flo
 		bonusHit -= spellRatingHitPct(float64(targetSess.player.CombatRatings[CombatRatingHitTakenSpell]), targetSess.player.Level)
 		if isAreaEnemySpell(spell) {
 			bonusHit -= float64(targetSess.playerAuraModifier(spellAuraModAoeAvoidance))
+		}
+	} else if s.server != nil && s.player != nil && targetGUID != 0 {
+		// Creature victim: the 186/160 legs run for any victim type
+		// (Object.cpp:2543-2549); only the rating leg is player-gated.
+		key := creatureAuraKeyForPlayer(*s.player, targetGUID)
+		for _, amount := range s.server.creatureAuraTypeAmountsByMiscMask(key, spellAuraModAttackerSpellHitChance, uint32(spell.SchoolMask)) {
+			bonusHit += float64(amount)
+		}
+		if isAreaEnemySpell(spell) {
+			bonusHit -= float64(s.server.creatureAuraTypeSum(key, spellAuraModAoeAvoidance))
 		}
 	}
 	return bonusHit
@@ -159,9 +168,8 @@ func (s *session) rollSpellHit(targetLevel uint8, isTargetPlayer bool) bool {
 // and, for players, spells with no spell family name (Object.cpp:2462-2468).
 // Player spell mods (SPELLMOD_CASTING_TIME) apply to the base before the
 // haste multiplier (Object.cpp:2455, ahead of Object.cpp:2462).
-// Noted gaps (not stubs): the ranged-attack-speed
-// branch (m_modAttackSpeedPct[RANGED_ATTACK], Object.cpp:2470) has no Go
-// ranged-haste infra, so that branch is a no-op here.
+// The ranged-attack-speed branch (m_modAttackSpeedPct[RANGED_ATTACK],
+// Object.cpp:2470) folds rangedAttackSpeedPct.
 func (s *session) calculateSpellCastTime(spell wotlk.Spell) uint32 {
 	baseCastTime := int32(0)
 	if s.server != nil && s.server.Data != nil && spell.CastingTimeIndex > 0 {
@@ -213,7 +221,9 @@ func (s *session) calculateSpellCastTime(spell wotlk.Spell) uint32 {
 			}
 		}
 	case reqAmmo:
-		// Ranged-attack-speed branch (Object.cpp:2470) — no Go ranged-haste infra, no-op.
+		// Ranged-attack-speed branch (Object.cpp:2469-2470):
+		// castTime *= m_modAttackSpeedPct[RANGED_ATTACK].
+		castTime = int32(float32(castTime) * float32(s.rangedAttackSpeedPct()))
 	case len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3881 && s.hasAura(67556):
 		castTime = 500 // cooking with Chef Hat (Object.cpp:2471)
 	}

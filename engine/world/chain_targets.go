@@ -1454,15 +1454,19 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 // of which bottom out in the faction-template reaction
 // (FactionTemplateEntry::IsHostileTo, DBCStructure.h:710-722). When DBC
 // faction-template data is unavailable the fallback treats a different
-// template as hostile and the caster's own template as not — the C++
-// zeroed-entry read of IsHostileTo degrades the same way (no enemies, no
-// enemy group).
+// template as hostile and the caster's own template as not. That fallback
+// covers only a missing FactionTemplate.dbc (lookup error); an id absent
+// from a loaded store is C++ GetFactionTemplateEntry nullptr, whose
+// reaction is REP_NEUTRAL (Object.cpp:2798-2803) — not hostile.
 func (s *Server) creatureFactionHostileTo(casterFaction, targetFaction uint32) bool {
 	if s != nil && s.Data != nil && casterFaction != 0 && targetFaction != 0 {
-		if casterTpl, ok, err := s.Data.FactionTemplate(casterFaction); err == nil && ok {
-			if targetTpl, ok, err := s.Data.FactionTemplate(targetFaction); err == nil && ok {
-				return factionTemplateHostileTo(casterTpl, targetTpl)
+		casterTpl, casterOK, casterErr := s.Data.FactionTemplate(casterFaction)
+		targetTpl, targetOK, targetErr := s.Data.FactionTemplate(targetFaction)
+		if casterErr == nil && targetErr == nil {
+			if !casterOK || !targetOK {
+				return false
 			}
+			return factionTemplateHostileTo(casterTpl, targetTpl)
 		}
 	}
 	return casterFaction != targetFaction

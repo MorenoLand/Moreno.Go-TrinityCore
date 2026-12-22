@@ -5959,6 +5959,11 @@ func (s *Server) creatureAISpellCastTimeMs(m *creatureMotion, spell wotlk.Spell)
 		} else {
 			castTime = int32(float64(castTime) * s.creatureCastingSpeedCastFactor(key) * s.creatureCombatSlowCastFactor(key))
 		}
+	} else if spell.Attributes&spellAttr0ReqAmmo != 0 && spell.AttributesEx1&spellAttr2AutorepeatFlag == 0 {
+		// Object.cpp:2469-2470: castTime *= m_modAttackSpeedPct[RANGED_ATTACK].
+		castTime = int32(float32(castTime) * float32(s.creatureRangedAttackTimeFactor(key)))
+	} else if len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3881 && s.creatureHasAura(m, 67556) {
+		castTime = 500 // cooking with Chef Hat (Object.cpp:2471)
 	}
 	// SpellInfo::CalcCastTime (SpellInfo.cpp:3102): the +500 REQ_AMMO
 	// arm runs AFTER ModSpellCastTime, so the speed factor never scales
@@ -19715,6 +19720,11 @@ func (s *Server) isHostileFaction(creatureFaction uint32, player playerPos) bool
 			}
 			return creatureTemplate.Flags&0x00002000 != 0
 		}
+		if creatureErr == nil && playerErr == nil {
+			// Loaded store, absent id: C++ nullptr entry, REP_NEUTRAL
+			// (Object.cpp:2798-2803), not the no-DBC fallback table.
+			return false
+		}
 	}
 	return isHostileFactionFallback(creatureFaction, player.Race)
 }
@@ -19790,6 +19800,9 @@ func (s *Server) isFriendlyFaction(creatureFaction uint32, player playerPos) boo
 			if creatureTemplate.FriendGroup&playerTemplate.FactionGroup != 0 || creatureTemplate.FactionGroup&playerTemplate.FriendGroup != 0 || playerTemplate.FriendGroup&creatureTemplate.FactionGroup != 0 || playerTemplate.FactionGroup&creatureTemplate.FriendGroup != 0 {
 				return true
 			}
+		}
+		if creatureErr == nil && playerErr == nil {
+			return false
 		}
 	}
 	return isFriendlyFactionFallback(creatureFaction, player.Race)

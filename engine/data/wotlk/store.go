@@ -2671,6 +2671,11 @@ func (s *Store) SpellMaxDuration(id uint32) (int32, bool, error) {
 	if err != nil {
 		return 0, false, err
 	}
+	// SpellInfo::GetMaxDuration (SpellInfo.cpp:3084-3089): abs(), with
+	// -1 kept as the infinite sentinel, like GetDuration.
+	if maxDuration < 0 && maxDuration != -1 {
+		maxDuration = -maxDuration
+	}
 	return maxDuration, true, nil
 }
 

@@ -3167,9 +3167,20 @@ func (s *Server) serverCreatureSpellMissVerdict(ctx context.Context, m *creature
 		return protocol.SpellMissNone
 	}
 	casterLevel := uint8(maxUint32(m.Level, 1))
+	// WorldObject::MagicSpellHitResult (Object.cpp:2522-2523): a trigger
+	// creature (flags_extra & CREATURE_FLAG_EXTRA_TRIGGER) rolls at
+	// max(own level, spell level).
+	if m.FlagsExtra&creatureFlagExtraTrigger != 0 && spell.SpellLevel > uint32(casterLevel) {
+		casterLevel = uint8(spell.SpellLevel)
+	}
 	// Bot spell-hit arm (Object.cpp:2558-2559): HitChance -= miss*100,
-	// i.e. += hit percent; hero-ex hit 100 never misses.
+	// i.e. += hit percent; hero-ex hit 100 never misses. The caster
+	// SPELL_AURA_MOD_INCREASES_SPELL_PCT_TO_HIT (199) school-masked sum
+	// (Object.cpp:2540-2541) rides bonusHit beside the aura-55 sum.
 	bonusHit := float64(s.creatureAuraSpellHitSum(creatureAuraKeyForMotion(m))) + s.creatureBotHitChancePct(m)
+	for _, amount := range s.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(m), spellAuraModIncreasesSpellPctToHit, uint32(spell.SchoolMask)) {
+		bonusHit += float64(amount)
+	}
 	if isPlayerVictim && victimSess != nil {
 		bonusHit += float64(victimSess.playerAuraModifierByMiscMask(spellAuraModAttackerSpellHitChance, int32(spell.SchoolMask)))
 		bonusHit -= spellRatingHitPct(float64(victimSess.player.CombatRatings[CombatRatingHitTakenSpell]), victimSess.player.Level)

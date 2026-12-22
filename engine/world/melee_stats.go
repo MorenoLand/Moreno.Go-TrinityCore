@@ -249,6 +249,20 @@ func (s *session) getHastedMeleeSpeed(baseSpeed time.Duration, offhand bool) tim
 // C++ too), SPELL_AURA_MOD_MELEE_RANGED_HASTE (192), and
 // SPELL_AURA_MELEE_SLOW (193) / SPELL_AURA_MOD_SPEED_SLOW_ALL (252)
 // (ranged arm of HandleModCombatSpeedPct, combatSlowLiveAmounts).
+// rangedAttackSpeedPct is m_modAttackSpeedPct[RANGED_ATTACK]
+// (Object.cpp:2470): the same divisor/factor composition
+// getHastedRangedSpeed applies to the swing interval, as a bare
+// multiplier for ModSpellCastTime/ModSpellDurationTime.
+func (s *session) rangedAttackSpeedPct() float64 {
+	divisor := 1.0 + s.getRangedHastePct()/100.0
+	factor := s.attackSpeedAuraFactor(spellAuraModRangedHaste)
+	factor *= s.attackSpeedAuraFactor(spellAuraHasteRanged)
+	factor *= s.attackSpeedAuraFactor(spellAuraRangedAmmoHaste)
+	factor *= s.attackSpeedAuraFactor(spellAuraModMeleeRangedHaste)
+	factor *= attackTimeAuraFactor(s.combatSlowLiveAmounts())
+	return factor / divisor
+}
+
 func (s *session) getHastedRangedSpeed(baseSpeed time.Duration) time.Duration {
 	divisor := 1.0 + s.getRangedHastePct()/100.0
 	factor := s.attackSpeedAuraFactor(spellAuraModRangedHaste)

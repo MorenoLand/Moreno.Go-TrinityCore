@@ -10115,7 +10115,7 @@ func (s *Server) creatureEffectGameObjectDamage(ctx context.Context, m *creature
 		if faction, ok := s.gameObjectTargetFaction(ctx, m.Map, m.InstanceID, goGUID); ok && faction != 0 {
 			targetTpl, targetOK, _ := s.Data.FactionTemplate(faction)
 			casterTpl, casterOK, _ := s.Data.FactionTemplate(m.Faction)
-			if targetOK && (!casterOK || factionTemplateFriendlyTo(casterTpl, targetTpl)) {
+			if targetOK && casterOK && factionTemplateFriendlyTo(casterTpl, targetTpl) {
 				continue
 			}
 		}
@@ -10132,7 +10132,7 @@ func (s *Server) creatureEffectGameObjectDamageMasked(ctx context.Context, m *cr
 		if faction, ok := s.gameObjectTargetFaction(ctx, m.Map, m.InstanceID, goGUID); ok && faction != 0 {
 			targetTpl, targetOK, _ := s.Data.FactionTemplate(faction)
 			casterTpl, casterOK, _ := s.Data.FactionTemplate(m.Faction)
-			if targetOK && (!casterOK || factionTemplateFriendlyTo(casterTpl, targetTpl)) {
+			if targetOK && casterOK && factionTemplateFriendlyTo(casterTpl, targetTpl) {
 				continue
 			}
 		}
