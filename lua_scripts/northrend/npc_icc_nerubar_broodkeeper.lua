@@ -28,10 +28,10 @@
 -- creature:DoAction, lua_creature_events.go:802; ev28 MovementInform
 -- bridged, EFFECT_MOTION_TYPE 16 per the MoveLand comment,
 -- lua_creature_events.go:4994): the fall arm casts WEB_BEAM 69887,
--- sets home to the floor below the current position (GetFloorZ has
--- no bridge — the floor height rides Map:GetHeight(x, y),
--- engine/scripting/globals.go:1411, nil read falls back to the live
--- Z), MoveLands down to it and clears the emote; the land arrival
+-- sets home to the floor below the current position (creature:
+-- GetFloorZ, lua_creature_events.go; an INVALID_HEIGHT read falls
+-- back to the live Z), MoveLands down to it and clears the emote;
+-- the land arrival
 -- clears gravity. SetImmuneToAll(false) on the arrival stays out —
 -- no bridge (same gap as the InitializeAI leg). The driver chain is
 -- ported end to end: area trigger at_icc_nerubar_broodkeeper.lua ->
@@ -166,12 +166,9 @@ local function broodkeeperDoAction(event, creature, action)
     creature:CastSpell(creature, SPELL_WEB_BEAM)
     local x, y = creature:GetX(), creature:GetY()
     local z = creature:GetZ()
-    local mapObj = creature:GetMap()
-    if mapObj then
-        local floorZ = mapObj:GetHeight(x, y)
-        if floorZ ~= nil then
-            z = floorZ
-        end
+    local floorZ = creature:GetFloorZ()
+    if floorZ ~= nil and floorZ > -100000 then
+        z = floorZ
     end
     creature:SetHomePosition(x, y, z, creature:GetO())
     creature:MoveLand(POINT_LAND, x, y, z)

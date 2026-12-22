@@ -5952,6 +5952,22 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return nil, nil
 	}
+	// GetFloorZ is WorldObject::GetFloorZ (Object.cpp:3647-3652) via
+	// worldObjectFloorZ at the creature's own collision height; an
+	// unresolved floor reads INVALID_HEIGHT, as C++ returns it.
+	methods["GetFloorZ"] = func(_ context.Context, args []any) ([]any, error) {
+		if motion == nil {
+			return []any{terrainInvalidHeight}, nil
+		}
+		s.motionMu.Lock()
+		mapID, x, y, z := motion.Map, motion.X, motion.Y, motion.Z
+		collisionHeight := creatureCollisionHeightOrDefault(s, motion)
+		s.motionMu.Unlock()
+		if floorZ, ok := s.worldObjectFloorZ(mapID, x, y, z, collisionHeight); ok {
+			return []any{floorZ}, nil
+		}
+		return []any{terrainInvalidHeight}, nil
+	}
 	// MoveFall is MotionMaster::MoveFall (MotionMaster.cpp:919-955)
 	// for creatures: AddUnitMovementFlag(MOVEMENTFLAG_FALLING) plus a
 	// fall spline to the ground height (SetFall, MoveSplineInit.h:150),

@@ -100,10 +100,7 @@ func (s *session) playerHoverHeightFold(enable bool) {
 		// creature arm's pattern). A failed floor lookup skips the
 		// raise, matching C++ where an INVALID floor leaves Z - floorZ
 		// above the height.
-		floorZ, ok := s.server.mapStaticFloorZ(mapID, x, y, z)
-		if !ok {
-			floorZ, ok = s.server.mapHeight(mapID, x, y, z, true, terrainDefaultHeightSearch)
-		}
+		floorZ, ok := s.server.worldObjectFloorZ(mapID, x, y, z, s.playerLiquidCollisionHeight())
 		if ok && z-floorZ < hoverHeight {
 			state.Z = z + hoverHeight
 			s.playerUpdateHeightPassengers()
@@ -117,10 +114,7 @@ func (s *session) playerHoverHeightFold(enable bool) {
 		// lookup leaves newZ at Z - hoverHeight and the clamp
 		// no-ops, matching C++ with an INVALID floor.
 		newZ := z - hoverHeight
-		floorZ, ok := s.server.mapStaticFloorZ(mapID, x, y, z)
-		if !ok {
-			floorZ, ok = s.server.mapHeight(mapID, x, y, z, true, terrainDefaultHeightSearch)
-		}
+		floorZ, ok := s.server.worldObjectFloorZ(mapID, x, y, z, s.playerLiquidCollisionHeight())
 		if ok && floorZ > newZ {
 			newZ = floorZ
 		}
@@ -137,10 +131,10 @@ func (s *session) playerHoverHeightFold(enable bool) {
 		// the walker snap-to-ground.
 		if state.TransportGUID == 0 {
 			if s.runtimeCanFly {
-				if ground, ok := s.server.mapHeight(mapID, x, y, newZ+terrainDefaultCollisionHeight, true, terrainDefaultHeightSearch); ok && newZ < ground {
+				if ground, ok := s.server.worldObjectMapHeight(mapID, x, y, newZ, s.playerLiquidCollisionHeight(), true, terrainDefaultHeightSearch); ok && newZ < ground {
 					newZ = ground
 				}
-			} else if maxZ, ground := s.server.mapWaterOrGroundLevel(mapID, x, y, newZ, terrainDefaultCollisionHeight); maxZ > terrainInvalidHeight {
+			} else if maxZ, ground := s.server.mapWaterOrGroundLevel(mapID, x, y, newZ, s.playerLiquidCollisionHeight()); maxZ > terrainInvalidHeight {
 				if newZ > maxZ {
 					newZ = maxZ
 				} else if newZ < ground {

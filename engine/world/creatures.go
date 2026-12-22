@@ -2262,10 +2262,7 @@ func (s *Server) creatureHoverHeightFold(motion *creatureMotion, enable bool, ma
 		// per-tick leg's pattern). A failed floor lookup skips the
 		// raise, matching C++ where an INVALID floor leaves Z - floorZ
 		// above the height.
-		floorZ, ok := s.mapStaticFloorZ(mapID, x, y, z)
-		if !ok {
-			floorZ, ok = s.mapHeight(mapID, x, y, z, true, terrainDefaultHeightSearch)
-		}
+		floorZ, ok := s.worldObjectFloorZ(mapID, x, y, z, creatureCollisionHeightOrDefault(s, motion))
 		if ok && z-floorZ < hoverHeight {
 			// Unit::UpdateHeight (Unit.cpp:13442-13447): the Z write
 			// plus the vehicle-passenger relocate; no kit is a no-op.
@@ -2280,10 +2277,7 @@ func (s *Server) creatureHoverHeightFold(motion *creatureMotion, enable bool, ma
 		// lookup leaves newZ at Z - hoverHeight and the clamp
 		// no-ops, matching C++ with an INVALID floor.
 		newZ := z - hoverHeight
-		floorZ, ok := s.mapStaticFloorZ(mapID, x, y, z)
-		if !ok {
-			floorZ, ok = s.mapHeight(mapID, x, y, z, true, terrainDefaultHeightSearch)
-		}
+		floorZ, ok := s.worldObjectFloorZ(mapID, x, y, z, creatureCollisionHeightOrDefault(s, motion))
 		if ok && floorZ > newZ {
 			newZ = floorZ
 		}

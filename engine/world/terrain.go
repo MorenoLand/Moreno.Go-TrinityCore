@@ -74,11 +74,7 @@ func normalizeMapCoord(c float32) float32 {
 // collision height lifts the search origin unless z is MAX_HEIGHT
 // (Object.cpp:3661-3668); non-unit callers pass collision/hover 0.
 func (s *Server) updateGroundPositionZ(mapID uint32, x, y, z, collisionHeight, hoverOffset float32) float32 {
-	searchZ := z
-	if z != terrainMaxHeight {
-		searchZ += collisionHeight
-	}
-	if ground, ok := s.mapHeight(mapID, x, y, searchZ, true, terrainDefaultHeightSearch); ok {
+	if ground, ok := s.worldObjectMapHeight(mapID, x, y, z, collisionHeight, true, terrainDefaultHeightSearch); ok {
 		return ground + hoverOffset
 	}
 	return z
@@ -115,8 +111,8 @@ func (s *Server) randomPointAround(mapID uint32, cx, cy, cz, dist, collisionHeig
 // clamps z into [ground + hover, max + hover], where max is the
 // water-or-ground level when the creature can swim (creatureCanSwimMotion)
 // and the ground otherwise. Heights read through the
-// WorldObject::GetMapHeight member twin (z + the default collision height,
-// Object.cpp:3665-3672). The motion is snapshotted under motionMu; the
+// WorldObject::GetMapHeight member twin (worldObjectMapHeight,
+// Object.cpp:3661-3668) at the creature's own collision height. The motion is snapshotted under motionMu; the
 // height queries run after the unlock, on the MoveFall-bridge precedent.
 // Returns the clamped z and the ground z (terrainInvalidHeight when the
 // ground lookup fails on the plain-height leg).
@@ -133,6 +129,7 @@ func (s *Server) updateAllowedPositionZForMotion(motion *creatureMotion, x, y, z
 	if motion.Hovering {
 		hoverOffset = motion.HoverHeight
 	}
+	collisionHeight := creatureCollisionHeightOrDefault(s, motion)
 	s.motionMu.Unlock()
 	// Object.cpp:1461 gates on GetTransport — the MO transport only.
 	// A vehicle rider's TransportGUID stamp names the vehicle, so the
@@ -143,7 +140,7 @@ func (s *Server) updateAllowedPositionZForMotion(motion *creatureMotion, x, y, z
 		return z, z
 	}
 	if canFly {
-		ground, ok := s.mapHeight(mapID, x, y, z+terrainDefaultCollisionHeight, true, terrainDefaultHeightSearch)
+		ground, ok := s.worldObjectMapHeight(mapID, x, y, z, collisionHeight, true, terrainDefaultHeightSearch)
 		if !ok {
 			return z, terrainInvalidHeight + hoverOffset
 		}
@@ -155,13 +152,13 @@ func (s *Server) updateAllowedPositionZForMotion(motion *creatureMotion, x, y, z
 	}
 	var ground, maxZ float32
 	if canSwim {
-		maxZ, ground = s.mapWaterOrGroundLevel(mapID, x, y, z, terrainDefaultCollisionHeight)
+		maxZ, ground = s.mapWaterOrGroundLevel(mapID, x, y, z, collisionHeight)
 		if maxZ <= terrainInvalidHeight {
 			return z, z
 		}
 	} else {
 		var ok bool
-		ground, ok = s.mapHeight(mapID, x, y, z+terrainDefaultCollisionHeight, true, terrainDefaultHeightSearch)
+		ground, ok = s.worldObjectMapHeight(mapID, x, y, z, collisionHeight, true, terrainDefaultHeightSearch)
 		if !ok {
 			return z, terrainInvalidHeight
 		}
@@ -1758,6 +1755,35 @@ func (s *Server) mapHeight(mapID uint32, x, y, z float32, checkVMap bool, maxSea
 		}
 	}
 	return mapHeight, mapOK
+}
+
+// worldObjectMapHeight is WorldObject::GetMapHeight (Object.cpp:
+// 3661-3668): the search origin lifts by the object's collision
+// height (0 for non-units, Object.h:537; Unit::GetCollisionHeight
+// otherwise) unless z is MAX_HEIGHT, then Map::GetHeight with the
+// phasemask overload's dynamic-tree leg unmodeled (mapVMapHeight
+// comment). The second return is false for INVALID_HEIGHT.
+func (s *Server) worldObjectMapHeight(mapID uint32, x, y, z, collisionHeight float32, vmap bool, distanceToSearch float32) (float32, bool) {
+	if z != terrainMaxHeight {
+		z += collisionHeight
+	}
+	return s.mapHeight(mapID, x, y, z, vmap, distanceToSearch)
+}
+
+// worldObjectFloorZ is WorldObject::GetFloorZ (Object.cpp:3647-3652)
+// for an in-world object: max(m_staticFloorZ, GetGameObjectFloor(
+// phase, x, y, z + collisionHeight)). Go has no dynamic GO collision
+// tree, so the bounded-ray mapHeight searched from the same lifted
+// origin stands in for the game-object floor when the static floor
+// fails to resolve; when the static floor resolves it wins outright,
+// where C++ could still take a higher dynamic floor (residual). The
+// !IsInWorld arm (static floor only) has no Go caller: every call
+// site is a live unit or a spawn being placed.
+func (s *Server) worldObjectFloorZ(mapID uint32, x, y, z, collisionHeight float32) (float32, bool) {
+	if floorZ, ok := s.mapStaticFloorZ(mapID, x, y, z); ok {
+		return floorZ, true
+	}
+	return s.mapHeight(mapID, x, y, z+collisionHeight, true, terrainDefaultHeightSearch)
 }
 
 // mapStaticFloorZ is the m_staticFloorZ twin (WorldObject::GetFloorZ's first

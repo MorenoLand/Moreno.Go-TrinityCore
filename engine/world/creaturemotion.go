@@ -10838,10 +10838,7 @@ func (s *Server) creatureHoverSpawnOffset(mapID uint32, x, y, z float32, moveGro
 	if moveFlight == 0 {
 		return hoverHeight
 	}
-	ground, ok := s.mapStaticFloorZ(mapID, x, y, z)
-	if !ok {
-		ground, ok = s.mapHeight(mapID, x, y, z, true, terrainDefaultHeightSearch)
-	}
+	ground, ok := s.worldObjectFloorZ(mapID, x, y, z, terrainDefaultCollisionHeight)
 	if !ok {
 		return hoverHeight
 	}
@@ -13468,10 +13465,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// clears the latch below, ahead of the swim leg. The hover-height
 		// Z fold (Unit.cpp:13789-13803) rides the hover flips below via
 		// creatureHoverHeightFold, the SetHover bridge's helper.
-		ground, groundOK := s.mapStaticFloorZ(motion.Map, motion.X, motion.Y, motion.Z)
-		if !groundOK {
-			ground, groundOK = s.mapHeight(motion.Map, motion.X, motion.Y, motion.Z, true, terrainDefaultHeightSearch)
-		}
+		ground, groundOK := s.worldObjectFloorZ(motion.Map, motion.X, motion.Y, motion.Z, terrainDefaultCollisionHeight)
 		if groundOK {
 			canHover := motion.MoveGround == 2 || motion.Hovering // Creature::CanHover (Creature.h:107)
 			hoverH := float32(0)

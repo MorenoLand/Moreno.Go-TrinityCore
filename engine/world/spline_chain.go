@@ -538,8 +538,10 @@ func splineChainClosedLength(points []splineChainPoint) float64 {
 // sends one point at a time and wraps to point 0 at the end with
 // no wait and no inform, matching the C++ cyclic spline. The
 // flying branch takes the passed z; the ground branch takes
-// GetMapHeight(x, y, z) + GetHoverOffset() per point — the hover
-// offset has no Go creature model and reads 0. After the first
+// GetMapHeight(x, y, z) + GetHoverOffset() per point (the search
+// origin lifts by the creature's collision height, and the hover
+// offset is HoverHeight while the HOVER flag is set, Unit.h:1648).
+// After the first
 // revolution the owner's starting point is removed and the
 // velocity re-derived to preserve the first cycle's duration
 // (MoveSpline.cpp:290-330, the enter-cycle arm in
@@ -580,6 +582,11 @@ func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, cen
 	// walks: speed is the walk speed and the run carries Walk so
 	// the chain link's mode packet walks too.
 	flying := motion.Flying || motion.GravityDisabled
+	hoverOffset := float32(0)
+	if motion.Hovering {
+		hoverOffset = motion.HoverHeight
+	}
+	collisionHeight := creatureCollisionHeightOrDefault(s, motion)
 	walk := !flying || motion.Walking
 	speed := creatureSplineVelocity(motion, walk)
 	// MoveSplineInit::Launch (MoveSplineInit.cpp:123) caps the velocity at
@@ -609,8 +616,8 @@ func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, cen
 		py := centerY + radius*float32(math.Sin(angle))
 		pz := centerZ
 		if !flying {
-			if ground, ok := s.mapHeight(mapID, px, py, centerZ, true, terrainDefaultHeightSearch); ok {
-				pz = ground
+			if ground, ok := s.worldObjectMapHeight(mapID, px, py, centerZ, collisionHeight, true, terrainDefaultHeightSearch); ok {
+				pz = ground + hoverOffset
 			}
 		}
 		points = append(points, splineChainPoint{X: px, Y: py, Z: pz})

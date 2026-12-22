@@ -366,6 +366,16 @@ func creatureCollisionHeightFor(srv *Server, m *creatureMotion) (float32, bool) 
 	return h, err == nil && found
 }
 
+// creatureCollisionHeightOrDefault is creatureCollisionHeightFor
+// with the DEFAULT_COLLISION_HEIGHT fallback (Object.h:69) the
+// height-query callers use when the model does not resolve.
+func creatureCollisionHeightOrDefault(srv *Server, m *creatureMotion) float32 {
+	if h, found := creatureCollisionHeightFor(srv, m); found {
+		return h
+	}
+	return terrainDefaultCollisionHeight
+}
+
 // playerCollisionHeightFor is the sendPlayerCollisionHeight lookup
 // (player_state.go:5043-5061) as a value: Unit::GetCollisionHeight
 // (Unit.cpp:14122-14146) with the scale-modulated height.

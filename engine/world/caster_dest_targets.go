@@ -220,14 +220,15 @@ func (s *session) fishingDestPoint(spell wotlk.Spell) (x, y, z float32, failReas
 	// Map::GetLiquidStatus reporting no water leaves liquidLevel at
 	// INVALID_HEIGHT, which is <= ground. The Go status already folds
 	// that comparison (a non-NoWater status implies level > ground).
-	status, liquid := s.server.mapLiquidStatus(s.player.Map, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight)
+	collisionHeight := s.playerLiquidCollisionHeight()
+	status, liquid := s.server.mapLiquidStatus(s.player.Map, x, y, z, liquidTypeAll, collisionHeight)
 	if status == liquidStatusNoWater {
 		return x, y, z, spellFailedNotHere
 	}
 	// Spell.cpp:1376-1382: water shallower than 0.75 over the ground
 	// fails TOO_SHALLOW.
 	ground := terrainInvalidHeight
-	if h, ok := s.server.mapHeight(s.player.Map, x, y, z, true, 50); ok {
+	if h, ok := s.server.worldObjectMapHeight(s.player.Map, x, y, z, collisionHeight, true, terrainDefaultHeightSearch); ok {
 		ground = h
 	}
 	if ground+0.75 > liquid.level {
