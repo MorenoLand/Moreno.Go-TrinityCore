@@ -2139,6 +2139,14 @@ func (s *session) handleDebugEnterVehicle(ctx context.Context, args []string) bo
 	if kit == nil {
 		return false
 	}
+	// Vehicle::AddPassenger (Vehicle.cpp:428-434): an uninstalling
+	// vehicle refuses before anything exits or ejects, with no
+	// Abort legs. The message still prints, as in C++
+	// (cs_debug.cpp:975 prints it unconditionally).
+	if kit.isUninstalling() {
+		s.sendSysMessage(fmt.Sprintf("Unit %d entered vehicle %d", entry, seatID))
+		return true
+	}
 	// VehicleJoinEvent::Execute (Vehicle.cpp:808-813): a passenger
 	// that died before the board aborts instead of seating.
 	if passenger.Health <= 0 {
@@ -2168,13 +2176,17 @@ func (s *session) handleDebugEnterVehicle(ctx context.Context, args []string) bo
 	if passenger.VehicleGUID != 0 && passenger.VehicleGUID != vehicleGUID {
 		s.server.luaVehicleRemovePassenger(ctx, &luaVehicleRef{server: s.server, mapID: s.player.Map, instanceID: s.player.InstanceID, baseGUID: passenger.VehicleGUID}, passenger.GUID)
 	}
-	// VehicleJoinEvent::Execute (Vehicle.cpp:813-815): a passenger
-	// already on a vehicle exits it first — including a same-base
-	// seat change, where the JoinEvent exits then boards the
-	// requested seat. Same-seat re-entry keeps the seat
-	// (Unit.cpp:13095-13096). The unseat clears VehicleGUID, so
-	// the eject below still runs for the new seat.
-	if passenger.VehicleGUID == vehicleGUID && seatID >= 0 && seatID != passenger.VehicleSeat {
+	// The debug board rides Unit::EnterVehicle (cs_debug.cpp:969),
+	// the ride spell into Unit::_EnterVehicle: a same-vehicle
+	// same-seat re-entry returns before AddPassenger
+	// (Unit.cpp:13095-13096) — no JoinEvent legs re-run — while
+	// any other same-vehicle request, seatId < 0 included, exits
+	// first (Unit.cpp:13097-13101) and then boards.
+	if passenger.VehicleGUID == vehicleGUID && seatID >= 0 && seatID == passenger.VehicleSeat {
+		s.sendSysMessage(fmt.Sprintf("Unit %d entered vehicle %d", entry, seatID))
+		return true
+	}
+	if passenger.VehicleGUID == vehicleGUID {
 		s.server.luaVehicleRemovePassenger(ctx, &luaVehicleRef{server: s.server, mapID: s.player.Map, instanceID: s.player.InstanceID, baseGUID: vehicleGUID}, passenger.GUID)
 	}
 	// Vehicle::AddPassenger (Vehicle.cpp:471-478): boarding a specific
@@ -2191,6 +2203,10 @@ func (s *session) handleDebugEnterVehicle(ctx context.Context, args []string) bo
 		passenger.VehicleSeat = assigned
 		passenger.Moving = false
 		s.server.motionMu.Unlock()
+		// VehicleJoinEvent::Execute (Vehicle.cpp:855-856): a seat
+		// carrying VEHICLE_SEAT_FLAG_PASSENGER_NOT_SELECTABLE sets
+		// UNIT_FLAG_NOT_SELECTABLE on the passenger.
+		s.server.setCreatureVehicleNotSelectable(passenger, seatInfo)
 		// VehicleJoinEvent::Execute (Vehicle.cpp:836-837): the board
 		// interrupts the passenger's non-melee casts and strips its
 		// mount aura, ahead of the clear-target below.
@@ -2221,19 +2237,31 @@ func (s *session) handleDebugEnterVehicle(ctx context.Context, args []string) bo
 		}
 		s.server.rootAndSplineBoardingCreaturePassenger(passenger, vehicleGUID, seatInfo, seatAddon, baseX, baseY, baseZ, baseO, hasBase)
 		s.server.transferPassengerThreatToVehicleBase(s.player.Map, s.player.InstanceID, passenger.GUID, vehicleGUID)
+		// VehicleJoinEvent::Execute (Vehicle.cpp:825-832): boarding the
+		// last usable seat clears the base's spell-click flag,
+		// before the hooks below observe it.
+		s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, vehicleGUID)
 		if base := s.findCreatureMotion(vehicleGUID); base != nil {
-			// VehicleJoinEvent::Execute (Vehicle.cpp:900-902): the AI
+			// VehicleJoinEvent::Execute (Vehicle.cpp:900-906): the AI
 			// PassengerBoarded(true) call precedes the OnAddPassenger
 			// script hook — the debug board fires it like every other
-			// board, not just the hook.
+			// board, not just the hook — and OnInstallAccessory
+			// follows for a UNIT_MASK_ACCESSORY passenger.
 			s.server.smartPassengerBoarded(ctx, base, passenger.GUID, assigned, true)
 			s.server.triggerVehicleEvent(scripting.VehicleEventOnAddPassenger, s.server.luaMotionCreature(base), s.server.luaMotionCreature(passenger), assigned)
+			if passenger.VehicleAccessoryMinion {
+				s.server.triggerVehicleEvent(scripting.VehicleEventOnInstallAccessory, s.server.luaMotionCreature(base), s.server.luaMotionCreature(passenger))
+			}
 		}
-		// VehicleJoinEvent::Execute (Vehicle.cpp:825-832): boarding the
-		// last usable seat clears the base's spell-click flag.
-		s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, vehicleGUID)
 		s.sendSysMessage(fmt.Sprintf("Unit %d entered vehicle %d", entry, seatID))
 	} else {
+		// VehicleJoinEvent::Abort (Vehicle.cpp:937, :943-944): a
+		// failed board strips the control-vehicle aura from the
+		// base and despawns an in-world accessory passenger.
+		s.server.removeVehicleControlAuraFromBase(s.player.Map, s.player.InstanceID, vehicleGUID, passenger.GUID)
+		if passenger.VehicleAccessoryMinion {
+			s.server.expireTempSummonGuardian(ctx, passenger)
+		}
 		s.sendSysMessage(fmt.Sprintf("Unit %d could not enter vehicle %d", entry, seatID))
 	}
 	return true

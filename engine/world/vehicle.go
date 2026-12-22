@@ -357,6 +357,44 @@ func (v *VehicleKit) GetNextEmptySeat(currSeatID int8, forward bool) (int8, bool
 	}
 }
 
+// sortedSeatIDsLocked returns the seat ids in ascending order, the
+// C++ SeatMap (std::map) iteration order. Caller holds v.mu.
+func (v *VehicleKit) sortedSeatIDsLocked() []int8 {
+	ids := make([]int8, 0, len(v.Seats))
+	for id := range v.Seats {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	return ids
+}
+
+// hasSeat reports whether seatID exists on the kit, the
+// Seats.find(seatId) != Seats.end() leg of Vehicle::AddPassenger
+// (Vehicle.cpp:464-469): a specific-seat board onto a missing seat
+// aborts before any passenger exits.
+func (v *VehicleKit) hasSeat(seatID int8) bool {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	_, ok := v.Seats[seatID]
+	return ok
+}
+
+// firstEmptyEnterableSeat is the seatId < 0 scan of
+// Vehicle::AddPassenger (Vehicle.cpp:448-460): the lowest empty seat
+// that CanEnterOrExit or IsUsableByOverride, resolved BEFORE the
+// passenger exits its current seat — the JoinEvent boards the seat
+// chosen here even when the exit frees a lower one.
+func (v *VehicleKit) firstEmptyEnterableSeat() (int8, bool) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	for _, id := range v.sortedSeatIDsLocked() {
+		if s := v.Seats[id]; s != nil && s.IsEmpty() && s.SeatInfo != nil && (s.SeatInfo.CanEnterOrExit() || s.SeatInfo.IsUsableByOverride()) {
+			return id, true
+		}
+	}
+	return -1, false
+}
+
 // isUninstalling reports whether the kit is being uninstalled
 // (Vehicle::Uninstall, Vehicle.cpp:118 sets STATUS_UNINSTALLING
 // before RemoveAllPassengers). A board racing the removal reads it
@@ -370,6 +408,9 @@ func (v *VehicleKit) isUninstalling() bool {
 // AddPassenger attempts to board a passenger onto the vehicle at seatID (-1 for first available).
 // Reference: Vehicle::AddPassenger (Vehicle.cpp:426-484).
 func (v *VehicleKit) AddPassenger(passengerGUID uint64, seatID int8, wasUnselectable bool) (assignedSeat int8, seatInfo *wotlk.VehicleSeatEntry, ok bool) {
+	if passengerGUID == 0 {
+		return -1, nil, false
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
@@ -382,9 +423,16 @@ func (v *VehicleKit) AddPassenger(passengerGUID uint64, seatID int8, wasUnselect
 		return -1, nil, false
 	}
 
-	// If already in vehicle, return current seat
-	for id, s := range v.Seats {
-		if s.Passenger.GUID == passengerGUID {
+	// If already in vehicle, return current seat. Seat-id order, the
+	// C++ SeatMap order: a GUID duplicated across seats by a stale
+	// entry resolves to the lowest seat, where a Go map range would
+	// pick at random (the GetSeatForPassenger rule above). Callers
+	// that ride Vehicle::AddPassenger directly must exit a seated
+	// passenger first (VehicleJoinEvent::Execute, Vehicle.cpp:813-815);
+	// this return is the same-seat no-op backstop
+	// (Unit::_EnterVehicle, Unit.cpp:13095-13096), not a re-board.
+	for _, id := range v.sortedSeatIDsLocked() {
+		if s := v.Seats[id]; s != nil && s.Passenger.GUID == passengerGUID {
 			return id, s.SeatInfo, true
 		}
 	}
@@ -429,10 +477,19 @@ func (v *VehicleKit) AddPassenger(passengerGUID uint64, seatID int8, wasUnselect
 // RemovePassenger removes the passenger from the vehicle kit.
 // Reference: Vehicle::RemovePassenger (Vehicle.cpp:498-543).
 func (v *VehicleKit) RemovePassenger(passengerGUID uint64) (seatID int8, seatInfo *wotlk.VehicleSeatEntry, wasUnselectable bool, ok bool) {
+	// GUID 0 is every empty seat's Passenger.Guid: without the guard
+	// a zero removal matched the first empty seat and incremented
+	// UsableSeatNum for a passenger who never boarded. C++
+	// GetSeatIteratorForPassenger (Vehicle.cpp:668-676) matches on a
+	// live unit's GUID, never 0.
+	if passengerGUID == 0 {
+		return -1, nil, false, false
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	for id, s := range v.Seats {
-		if s.Passenger.GUID == passengerGUID {
+	for _, id := range v.sortedSeatIDsLocked() {
+		s := v.Seats[id]
+		if s != nil && s.Passenger.GUID == passengerGUID {
 			// C++ finds the seat iterator before resetting the passenger;
 			// the recorded pre-boarding unselectable state rides back out
 			// so the exit leg can restore it exactly (Vehicle.cpp:928-930).
@@ -689,6 +746,17 @@ func (s *Server) createVehicleKit(mapID, instanceID uint32, vehicleGUID uint64, 
 		IsPlayer:      isPlayer,
 		VehicleInfo:   &vehEntry,
 		Seats:         make(map[int8]*VehicleSeat),
+		// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631),
+		// called from the Vehicle ctor (Vehicle.cpp:57): mapped
+		// here, before the kit is published in the server maps
+		// below, so a concurrent create-block/teleport reader
+		// never observes the zero value. Stored on the kit, not
+		// written into the base's motion/session store: the
+		// creature-materialization call sites run under motionMu,
+		// which a motion-store write would need to re-take, and
+		// the base's movement-info consumers OR the bits in at
+		// read time.
+		BaseMovementFlags2: vehicleBaseMovementFlags2(vehEntry.Flags),
 	}
 
 	for seatIdx := int8(0); seatIdx < wotlk.MaxVehicleSeats; seatIdx++ {
@@ -731,17 +799,6 @@ func (s *Server) createVehicleKit(mapID, instanceID uint32, vehicleGUID uint64, 
 			s.instanceVehicleKits = make(map[vehicleKitKey]*VehicleKit)
 		}
 		s.instanceVehicleKits[key] = kit
-	}
-	// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631), called from
-	// the Vehicle ctor (Vehicle.cpp:57): the base's m_movementInfo.flags2
-	// gains the DBC-mapped bits at kit creation. Stored on the kit, not
-	// written into the base's motion/session store here: the
-	// creature-materialization call sites run under motionMu, which a
-	// motion-store write would need to re-take, and the kit is the
-	// existing home for creation-time DBC facts (VehicleInfo above); the
-	// base's movement-info consumers OR the bits in at read time.
-	if kit.VehicleInfo != nil {
-		kit.BaseMovementFlags2 = vehicleBaseMovementFlags2(kit.VehicleInfo.Flags)
 	}
 	return kit
 }
@@ -1194,6 +1251,10 @@ func (s *Server) reinstallVehicleMinionAccessories(ctx context.Context, motion *
 		s.motionMu.Unlock()
 		s.rootAndSplineBoardingCreaturePassenger(summoned, baseGUID, seatInfo, seatAddon, motion.X, motion.Y, motion.Z, motion.Orientation, true)
 		s.transferPassengerThreatToVehicleBase(origin.Map, origin.InstanceID, summoned.GUID, baseGUID)
+		// VehicleJoinEvent::Execute (Vehicle.cpp:825-832): taking
+		// the last usable seat clears the base's spell-click flag
+		// before the hooks below, not after the whole install loop.
+		s.syncVehicleBaseNPCFlag(origin.Map, origin.InstanceID, baseGUID)
 		if base := s.findCreatureMotion(origin.Map, origin.InstanceID, baseGUID); base != nil {
 			// VehicleJoinEvent::Execute (Vehicle.cpp:900-902): the
 			// AI PassengerBoarded(true) call precedes the
@@ -1929,6 +1990,10 @@ func (s *Server) installVehicleAccessoriesFromOrigin(ctx context.Context, origin
 		s.motionMu.Unlock()
 		s.rootAndSplineBoardingCreaturePassenger(summoned, baseGUID, seatInfo, seatAddon, x, y, z, o, true)
 		s.transferPassengerThreatToVehicleBase(origin.Map, origin.InstanceID, summoned.GUID, baseGUID)
+		// VehicleJoinEvent::Execute (Vehicle.cpp:825-832): taking
+		// the last usable seat clears the base's spell-click flag
+		// before the hooks below, not after the whole install loop.
+		s.syncVehicleBaseNPCFlag(origin.Map, origin.InstanceID, baseGUID)
 		if base := s.findCreatureMotion(origin.Map, origin.InstanceID, baseGUID); base != nil {
 			// VehicleJoinEvent::Execute (Vehicle.cpp:900-902): the
 			// AI PassengerBoarded(true) call precedes the
@@ -2143,6 +2208,12 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		if summoned == nil {
 			continue
 		}
+		// Vehicle::AddPassenger (Vehicle.cpp:471-478) ejects the
+		// seat's occupant before the fresh summon boards — the
+		// respawn sweep above cleared the old passengers, but a
+		// duplicate accessory row on one seat still meets the
+		// first row's summon here, as at the evade/spawn installs.
+		s.ejectVehicleSeatOccupant(ctx, motion.Map, motion.InstanceID, kit, baseGUID, acc.SeatID, summoned.GUID)
 		wasUnselectable := summoned.UnitFlags&0x02000000 != 0
 		assigned, seatInfo, ok := kit.AddPassenger(summoned.GUID, acc.SeatID, wasUnselectable)
 		if !ok {
@@ -2181,8 +2252,19 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		// of the AI PassengerBoarded / OnAddPassenger hooks below.
 		// VehicleJoinEvent::Execute (Vehicle.cpp:883): the board
 		// breaks the passenger's target for everyone in range.
+		// VehicleJoinEvent::Execute (Vehicle.cpp:836-837, :884,
+		// :887-892): interrupt + mount strip and the root +
+		// transport-enter spline — the evade/spawn install legs
+		// this respawn copy lacked, so a respawned accessory was
+		// never rooted.
+		s.interruptBoardingCreaturePassenger(summoned)
 		s.sendPassengerClearTarget(origin.Map, origin.InstanceID, summoned.GUID, summoned.X, summoned.Y, summoned.Z, summoned.PhaseMask, s.creatureVisibilityRange(origin.Map, summoned.FarVisible, summoned.VisibilityDistType))
+		s.rootAndSplineBoardingCreaturePassenger(summoned, baseGUID, seatInfo, seatAddon, motion.X, motion.Y, motion.Z, motion.Orientation, true)
 		s.transferPassengerThreatToVehicleBase(origin.Map, origin.InstanceID, summoned.GUID, baseGUID)
+		// VehicleJoinEvent::Execute (Vehicle.cpp:825-832): taking
+		// the last usable seat clears the base's spell-click flag
+		// before the hooks below, not after the whole install loop.
+		s.syncVehicleBaseNPCFlag(origin.Map, origin.InstanceID, baseGUID)
 		if base := s.findCreatureMotion(origin.Map, origin.InstanceID, baseGUID); base != nil {
 			// VehicleJoinEvent::Execute (Vehicle.cpp:900-902): the
 			// AI PassengerBoarded(true) call precedes the
@@ -2267,6 +2349,10 @@ func (s *Server) removeDepartingCreatureVehicleSeat(ctx context.Context, mapID, 
 		if !ok {
 			continue
 		}
+		// Vehicle::RemovePassenger (Vehicle.cpp:508-509): freeing a
+		// usable seat restores the live base's spell-click flag —
+		// the departing passenger is gone, the base is not.
+		s.syncVehicleBaseNPCFlag(loc.key.MapID, loc.key.InstanceID, baseGUID)
 		if baseMotion != nil {
 			// Vehicle::RemovePassenger (Vehicle.cpp:536-539): the
 			// AI PassengerBoarded(false) call precedes the
@@ -2725,12 +2811,16 @@ func (s *Server) removeCreatureVehicleSeat(ctx context.Context, mapID, instanceI
 			continue
 		}
 		removed = true
-		// Vehicle::RemovePassenger (Vehicle.cpp:512-514, :533): the
-		// NOT_SELECTABLE flag restores — the seat carried it and the
-		// passenger did not before boarding — and a flying passenger
-		// is handed the parachute spell, both ahead of the remove
-		// hooks below.
+		// Vehicle::RemovePassenger order (Vehicle.cpp:508-539):
+		// NPC-flag restore, NOT_SELECTABLE restore, transport leg,
+		// parachute, then the hooks below. The sync/transport legs
+		// used to run after the whole sweep, so a hook handler
+		// observed the stale flag and transport stamp.
+		s.syncVehicleBaseNPCFlag(loc.key.MapID, loc.key.InstanceID, baseGUID)
 		s.clearCreatureVehicleNotSelectable(passengerMotion, seatInfo, wasUnselectable)
+		if passengerMotion != nil {
+			s.inheritOrResetCreatureVehicleTransport(loc.key.MapID, loc.key.InstanceID, passengerMotion, baseGUID)
+		}
 		s.castCreatureVehicleExitParachute(ctx, baseGUID, passengerMotion)
 		if baseMotion != nil {
 			// Vehicle::RemovePassenger (Vehicle.cpp:536-539): the
@@ -2756,10 +2846,6 @@ func (s *Server) removeCreatureVehicleSeat(ctx context.Context, mapID, instanceI
 			motion.VehicleSeat = -1
 			motion.Moving = false
 			s.motionMu.Unlock()
-			// Vehicle::RemovePassenger (Vehicle.cpp:518-529): the
-			// transport leg runs here, after the seat frees and
-			// before the unroot below.
-			s.inheritOrResetCreatureVehicleTransport(mapID, instanceID, motion, baseGUID)
 		}
 		// Unit::_ExitVehicle (Unit.cpp:13202-13210): the seat freed
 		// above, the board root clears unless a MOD_ROOT aura or the
@@ -2827,10 +2913,6 @@ func (s *Server) removeCreatureVehicleSeat(ctx context.Context, mapID, instanceI
 				s.unsummonEjectedVehicleAccessory(exitMotion, true)
 			}
 		}
-		// Vehicle NPC-flag lifecycle (Vehicle.cpp:508-509, :825-832):
-		// freeing a usable seat restores the base's spell-click flag;
-		// the helper resolves a base whose kit is keyed on another map.
-		s.syncVehicleBaseNPCFlag(mapID, instanceID, baseGUID)
 	}
 	return removed
 }
@@ -3248,56 +3330,99 @@ func (s *Server) syncCreatureVehiclePassengers(motion *creatureMotion) {
 // are idempotent under the throttle, so a driver seated on its own
 // vehicle is not double-processed.
 func (s *Server) relocatePassengers(mapID, instanceID uint32, vehicleGUID uint64, transX, transY, transZ, transO float32) {
-	if s == nil {
+	s.relocatePassengersVisited(mapID, instanceID, vehicleGUID, transX, transY, transZ, transO, map[uint64]bool{})
+}
+
+// relocatePassengersVisited is relocatePassengers with the cycle guard
+// the nested fan-out needs: a passenger that is itself a vehicle base
+// relocates its own passengers from its new position
+// (Map::PlayerRelocation / CreatureRelocation re-fan-out,
+// Map.cpp:1094-1095, :1135-1136), and a stale seat cycle must not
+// recurse forever where C++'s boarding guards made it unreachable.
+func (s *Server) relocatePassengersVisited(mapID, instanceID uint32, vehicleGUID uint64, transX, transY, transZ, transO float32, visited map[uint64]bool) {
+	if s == nil || vehicleGUID == 0 || visited[vehicleGUID] {
 		return
 	}
+	visited[vehicleGUID] = true
 	kit := s.getVehicleKit(mapID, instanceID, vehicleGUID)
 	if kit == nil {
 		return
 	}
 
+	// Snapshot in seat-id order (the C++ SeatMap walk,
+	// Vehicle.cpp:562) before any UpdatePosition runs
+	// (Vehicle.cpp:558-576), carrying the seat attachment as the
+	// fallback offset only.
 	kit.mu.RLock()
 	type passPos struct {
-		guid       uint64
-		x, y, z, o float32
+		guid             uint64
+		attX, attY, attZ float32
+		attO             float32
 	}
-	var relocations []passPos
-	for _, seat := range kit.Seats {
-		if !seat.IsEmpty() {
-			pGuid := seat.Passenger.GUID
-			attX := float32(0)
-			attY := float32(0)
-			attZ := float32(0)
-			attO := float32(0)
-			if seat.SeatInfo != nil {
-				attX = seat.SeatInfo.AttachmentOffsetX
-				attY = seat.SeatInfo.AttachmentOffsetY
-				attZ = seat.SeatInfo.AttachmentOffsetZ
-			}
-			if seat.SeatAddon != nil {
-				attO = seat.SeatAddon.SeatOrientationOffset
-			}
-			outX, outY, outZ, outO := CalculatePassengerPosition(transX, transY, transZ, transO, attX, attY, attZ, attO)
-			relocations = append(relocations, passPos{guid: pGuid, x: outX, y: outY, z: outZ, o: outO})
+	var passengers []passPos
+	for _, id := range kit.sortedSeatIDsLocked() {
+		seat := kit.Seats[id]
+		if seat == nil || seat.IsEmpty() {
+			continue
 		}
+		pp := passPos{guid: seat.Passenger.GUID}
+		if seat.SeatInfo != nil {
+			pp.attX = seat.SeatInfo.AttachmentOffsetX
+			pp.attY = seat.SeatInfo.AttachmentOffsetY
+			pp.attZ = seat.SeatInfo.AttachmentOffsetZ
+		}
+		if seat.SeatAddon != nil {
+			pp.attO = seat.SeatAddon.SeatOrientationOffset
+		}
+		passengers = append(passengers, pp)
 	}
 	kit.mu.RUnlock()
 
-	for _, rel := range relocations {
-		if sess := s.findSessionByGUID(rel.guid); sess != nil && sess.worldReady.Load() && sess.player != nil {
-			sess.player.X = rel.x
-			sess.player.Y = rel.y
-			sess.player.Z = rel.z
-			sess.player.Orientation = rel.o
-			sess.updateZoneAndArea(context.Background(), false)
-			sess.checkDuelBounds()
-			dx := float64(rel.x - sess.lastStreamX)
-			dy := float64(rel.y - sess.lastStreamY)
-			if dx*dx+dy*dy > 30*30 {
-				sess.streamNearbyObjects(context.Background())
+	for _, pp := range passengers {
+		// Vehicle::RelocatePassengers (Vehicle.cpp:564-571) resolves
+		// the passenger on the base's map (ObjectAccessor::GetUnit)
+		// and transforms the passenger's LIVE transport position
+		// (m_movementInfo.transport.pos), not the seat attachment:
+		// a passenger who turned or shifted in the seat keeps that
+		// offset instead of snapping back to the attachment on
+		// every base move. The attachment is the fallback when the
+		// transport stamp does not name this base (a seat stamped
+		// before the transport fields existed).
+		var x, y, z, o float32
+		moved := false
+		if sess := s.findSessionByGUID(pp.guid); sess != nil && sess.player != nil {
+			if sess.player.Map != mapID || sess.player.InstanceID != instanceID {
+				continue
 			}
-		} else {
-			s.relocateCreaturePassenger(mapID, instanceID, rel.guid, rel.x, rel.y, rel.z, rel.o)
+			offX, offY, offZ, offO := pp.attX, pp.attY, pp.attZ, pp.attO
+			if sess.player.TransportGUID == vehicleGUID {
+				offX, offY, offZ, offO = sess.player.TransportX, sess.player.TransportY, sess.player.TransportZ, sess.player.TransportO
+			}
+			x, y, z, o = CalculatePassengerPosition(transX, transY, transZ, transO, offX, offY, offZ, offO)
+			sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation = x, y, z, o
+			moved = true
+			if sess.worldReady.Load() {
+				sess.updateZoneAndArea(context.Background(), false)
+				sess.checkDuelBounds()
+				dx := float64(x - sess.lastStreamX)
+				dy := float64(y - sess.lastStreamY)
+				if dx*dx+dy*dy > 30*30 {
+					sess.streamNearbyObjects(context.Background())
+				}
+			}
+		} else if motion := s.findCreatureMotion(mapID, instanceID, pp.guid); motion != nil {
+			offX, offY, offZ, offO := pp.attX, pp.attY, pp.attZ, pp.attO
+			s.motionMu.Lock()
+			if motion.TransportGUID == vehicleGUID {
+				offX, offY, offZ, offO = motion.TransportX, motion.TransportY, motion.TransportZ, motion.TransportO
+			}
+			s.motionMu.Unlock()
+			x, y, z, o = CalculatePassengerPosition(transX, transY, transZ, transO, offX, offY, offZ, offO)
+			s.relocateCreaturePassenger(mapID, instanceID, pp.guid, x, y, z, o)
+			moved = true
+		}
+		if moved {
+			s.relocatePassengersVisited(mapID, instanceID, pp.guid, x, y, z, o, visited)
 		}
 	}
 }
@@ -3305,12 +3430,8 @@ func (s *Server) relocatePassengers(mapID, instanceID uint32, vehicleGUID uint64
 // relocateCreaturePassenger moves a creature passenger with its base.
 // Reference: Vehicle::RelocatePassengers (Vehicle.cpp:554-578) resolves
 // every seat through ObjectAccessor::GetUnit, not players only, so a
-// creature passenger's UpdatePosition follows the base. Go seats are
-// player-only today (the sole AddPassenger call site boards
-// s.playerGUID; template accessories are data-only in createVehicleKit
-// and InstallAccessory has no bridge), so this arm is currently
-// unreachable — it closes the fan-out at the shared helper so a future
-// creature-boarding path cannot silently strand its passengers.
+// creature passenger's UpdatePosition follows the base; accessories
+// and Lua-boarded creatures ride this arm on every base move.
 // Creatures carry no zone/duel/stream state, so only the coords move,
 // plus a MonsterMoveStop at the new position (the
 // instantaneous-reposition twin the Lua Teleport bridge uses) so nearby
@@ -4714,7 +4835,15 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 		if s.player.VehicleGUID != 0 {
 			s.exitVehicle(ctx)
 		}
-	} else if s.player.VehicleGUID == vehicleGUID && seatID >= 0 && seatID != s.player.VehicleSeat {
+	} else if s.player.VehicleGUID == vehicleGUID && !(seatID >= 0 && seatID == s.player.VehicleSeat) {
+		// Same vehicle, any other seat request — including
+		// seatId < 0: _EnterVehicle's else arm (Unit.cpp:13097-13101)
+		// strips the old ride aura, whose unapply exits, before
+		// AddPassenger scans. The old seatID >= 0 gate left a
+		// seatId < 0 re-board seated, so kit.AddPassenger returned
+		// the current seat and the whole JoinEvent tail re-ran on
+		// it (threat re-transfer, OnAddPassenger re-fire) instead
+		// of moving to the first empty enterable seat.
 		s.exitVehicle(ctx)
 	}
 
@@ -4747,6 +4876,7 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 
 	actualSeat := seatID
 	playerVehicleID := uint32(0)
+	var boardHookBase *creatureMotion
 	var seatInfo *wotlk.VehicleSeatEntry
 	var seatAddon *VehicleSeatAddon
 	if s.server != nil {
@@ -4804,6 +4934,12 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 			}
 			actualSeat = assigned
 			seatInfo = si
+			// VehicleJoinEvent::Execute (Vehicle.cpp:820-822): the
+			// passenger's vehicle/seat stamp lands before every
+			// other Execute leg, so hooks and packets below
+			// observe a seated passenger.
+			s.player.VehicleGUID = vehicleGUID
+			s.player.VehicleSeat = assigned
 			_, _, seatAddon = kit.GetSeatForPassenger(s.playerGUID)
 			if kit.IsPlayer {
 				playerVehicleID = kit.VehicleID
@@ -4836,17 +4972,14 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 			// breaks the passenger's target for everyone in range.
 			s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), 0)
 			s.server.transferPassengerThreatToVehicleBase(s.player.Map, s.player.InstanceID, s.playerGUID, vehicleGUID)
-			// Vehicle::AddPassenger (Vehicle.cpp:899-902) fires
-			// OnAddPassenger for creature bases only; player bases
-			// (mount kits) stay silent per the C++ TYPEID_UNIT gate.
+			// VehicleJoinEvent::Execute (Vehicle.cpp:897-906): the
+			// PassengerBoarded / OnAddPassenger hooks run LAST,
+			// after the interrupt, pet, transport-stamp and root
+			// legs below — captured here, fired at the tail.
+			// Creature bases only; player bases (mount kits) stay
+			// silent per the C++ TYPEID_UNIT gate.
 			if !kit.IsPlayer {
-				if base := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, vehicleGUID); base != nil {
-					// VehicleJoinEvent::Execute (Vehicle.cpp:900-902):
-					// the AI PassengerBoarded(true) call precedes
-					// the OnAddPassenger script hook.
-					s.server.smartPassengerBoarded(ctx, base, s.playerGUID, assigned, true)
-					s.server.triggerVehicleEvent(scripting.VehicleEventOnAddPassenger, s.server.luaMotionCreature(base), s.luaPlayer(), assigned)
-				}
+				boardHookBase = s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, vehicleGUID)
 			}
 			// VehicleJoinEvent::Execute (Vehicle.cpp:825-832): boarding
 			// the last usable seat clears the base's spell-click flag;
@@ -4906,6 +5039,13 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 	// VehicleJoinEvent::Execute (Vehicle.cpp:881): the board roots the
 	// passenger (SetControlled(true, UNIT_STATE_ROOT), SMSG_FORCE_ROOT).
 	s.setRooted(true)
+	if boardHookBase != nil && s.server != nil {
+		// VehicleJoinEvent::Execute (Vehicle.cpp:900-902): the AI
+		// PassengerBoarded(true) call precedes the OnAddPassenger
+		// script hook.
+		s.server.smartPassengerBoarded(ctx, boardHookBase, s.playerGUID, actualSeat, true)
+		s.server.triggerVehicleEvent(scripting.VehicleEventOnAddPassenger, s.server.luaMotionCreature(boardHookBase), s.luaPlayer(), actualSeat)
+	}
 	if playerVehicleID != 0 {
 		s.sendPlayerVehicleData(playerVehicleID)
 	}
@@ -5166,18 +5306,6 @@ func (s *session) exitVehicle(ctx context.Context) {
 		// Vehicle::RemovePassenger (Vehicle.cpp:508-509): freeing a
 		// usable seat restores the base's spell-click flag.
 		s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, oldVehGUID)
-		// Vehicle::RemovePassenger (Vehicle.cpp:538-539) fires
-		// OnRemovePassenger for creature bases only; seatInfo is set
-		// exactly when the primary-kit removal succeeded.
-		if primary != nil && !primary.IsPlayer && seatInfo != nil {
-			if base := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, oldVehGUID); base != nil {
-				// Vehicle::RemovePassenger (Vehicle.cpp:536-539):
-				// the AI PassengerBoarded(false) call precedes the
-				// OnRemovePassenger script hook.
-				s.server.smartPassengerBoarded(ctx, base, s.playerGUID, seatID, false)
-				s.server.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.server.luaMotionCreature(base), s.luaPlayer())
-			}
-		}
 		if seatInfo != nil {
 			// Vehicle::RemovePassenger (Vehicle.cpp:517-518): the
 			// charm drops only off a creature base — a player kit
@@ -5225,6 +5353,21 @@ func (s *session) exitVehicle(ctx context.Context) {
 		// passenger is handed the parachute spell as a triggered
 		// cast from the base.
 		s.castVehicleExitParachute(ctx, oldVehGUID)
+		// Vehicle::RemovePassenger (Vehicle.cpp:535-539): the AI
+		// PassengerBoarded(false) and OnRemovePassenger hooks run
+		// LAST in the removal — after the NPC-flag restore, the
+		// charm drop, the NOT_SELECTABLE restore, the transport
+		// leg and the parachute — for creature bases only;
+		// seatInfo is set exactly when the primary-kit removal
+		// succeeded. The old position fired them before the charm
+		// and flag legs, so a handler observed state C++ had
+		// already cleared.
+		if primary != nil && !primary.IsPlayer && seatInfo != nil {
+			if base := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, oldVehGUID); base != nil {
+				s.server.smartPassengerBoarded(ctx, base, s.playerGUID, seatID, false)
+				s.server.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.server.luaMotionCreature(base), s.luaPlayer())
+			}
+		}
 	}
 
 	// Unit::_ExitVehicle (Unit.cpp:13199-13200): a player leaving a vehicle
@@ -5441,6 +5584,12 @@ func (s *session) releaseVehicleStateAtLogout(ctx context.Context) {
 					// the session is being discarded.
 					s.clearVehicleCharmState(ctx, vehGUID)
 				}
+				// Vehicle::RemovePassenger (Vehicle.cpp:508-509):
+				// freeing a usable seat restores the base's NPC flag
+				// for either base kind — SPELLCLICK on a creature,
+				// PLAYER_VEHICLE on a player base, whose flag the
+				// creature-only gate below never restored.
+				s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, vehGUID)
 				if !vehicleFired && !loc.kit.IsPlayer {
 					// Logout removal is still a Vehicle::RemovePassenger
 					// fire for creature bases (Vehicle.cpp:538-539); the
@@ -5454,11 +5603,6 @@ func (s *session) releaseVehicleStateAtLogout(ctx context.Context) {
 						s.server.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.server.luaMotionCreature(base), s.luaPlayer())
 						vehicleFired = true
 					}
-					// Vehicle::RemovePassenger (Vehicle.cpp:508-509):
-					// freeing a usable seat restores the base's
-					// spell-click flag; the helper resolves a kit
-					// keyed on another map.
-					s.server.syncVehicleBaseNPCFlag(s.player.Map, s.player.InstanceID, vehGUID)
 				}
 			}
 		}
@@ -5578,8 +5722,11 @@ func (s *session) castVehicleExitParachute(ctx context.Context, baseGUID uint64)
 // castVehicleExitParachute: Vehicle::RemovePassenger (Vehicle.cpp:533)
 // hands a flying passenger the parachute spell (VEHICLE_SPELL_PARACHUTE,
 // 45472) as a triggered cast from the vehicle base. The flying check is
-// Unit::IsFlying (Unit.h:1644) — the CanFly/Flying twin the board legs
-// already use. The cast rides the triggered funnel, so it lands as the
+// Unit::IsFlying (Unit.h:1644) — MOVEMENTFLAG_FLYING or
+// MOVEMENTFLAG_DISABLE_GRAVITY on the passenger's movement info, the
+// kill.go wasFlying twin — not the template CanFly capability: a
+// grounded flight-capable creature is not flying, and a
+// gravity-disabled one is. The cast rides the triggered funnel, so it lands as the
 // slow-fall aura once the 45472 row is seeded; the seed DBC carries no
 // 45472 row today, so the funnel fails closed until the seed axis
 // resumes — the same dormancy as the player leg.
@@ -5587,7 +5734,8 @@ func (s *Server) castCreatureVehicleExitParachute(ctx context.Context, baseGUID 
 	if s == nil || baseGUID == 0 || passenger == nil {
 		return
 	}
-	if !passenger.CanFly && !passenger.Flying {
+	if !passenger.GravityDisabled && passenger.MoveFlagsRaw&movementFlying == 0 &&
+		!(passenger.MovementInfoSet && passenger.MovementInfo.Flags&movementFlying != 0) {
 		return
 	}
 	if motion := s.findCreatureMotion(passenger.Map, passenger.InstanceID, baseGUID); motion != nil {

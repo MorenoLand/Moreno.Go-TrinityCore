@@ -192,12 +192,14 @@ func (s *Server) vehicleCarriesPassenger(mapID, instanceID uint32, baseGUID, pas
 // looks the kit up on the passenger's own map/instance, so a passenger
 // on another map than the kit is a no-op rather than a cross-map board.
 // Creature passengers go through the kit call directly (the accessory
-// install twin): an occupied specific seat ejects its occupant first
-// (Vehicle.cpp:471-478, the ejectVehicleSeatOccupant twin),
-// an already-seated passenger keeps its seat, and a passenger seated on
-// another vehicle is unseated from it first (the _EnterVehicle
-// exit-first arm), with ev6 on the old creature base and ev5 on the new
-// one, matching the RemovePassenger/AddPassenger event sequence.
+// install twin), as Vehicle::AddPassenger itself runs: the seat is
+// chosen first (Vehicle.cpp:448-478 — a missing specific seat or no
+// empty enterable seat aborts with the passenger still seated wherever
+// it was), an occupied specific seat ejects its occupant, and only
+// then does the JoinEvent exit a passenger seated elsewhere —
+// including the same base, where a seatId < 0 board moves to the
+// pre-chosen empty seat and a same-seat board exits and re-boards —
+// with ev6 on the old creature base and ev5 on the new one.
 // Relocation rides the base's own fan-out (creature sync, player
 // relocate) so the new passenger lands on its seat offsets at once.
 func (s *Server) luaVehicleAddPassenger(ctx context.Context, ref *luaVehicleRef, passengerGUID uint64, seat int8) {
@@ -217,6 +219,14 @@ func (s *Server) luaVehicleAddPassenger(ctx context.Context, ref *luaVehicleRef,
 	}
 	motion := s.findCreatureMotion(effMap, effInstance, passengerGUID)
 	if motion == nil {
+		return
+	}
+	// Vehicle::AddPassenger (Vehicle.cpp:428-434): an uninstalling
+	// vehicle refuses before the JoinEvent is even scheduled, so
+	// no Abort legs run — no control-aura strip, no accessory
+	// despawn, and the passenger keeps its current seat. The kit
+	// refusal below would otherwise run the Abort twin.
+	if kit.isUninstalling() {
 		return
 	}
 
@@ -241,25 +251,50 @@ func (s *Server) luaVehicleAddPassenger(ctx context.Context, ref *luaVehicleRef,
 			return
 		}
 	}
+	// Vehicle::AddPassenger (Vehicle.cpp:448-478) chooses the seat
+	// before anything exits: seatId < 0 scans for the first empty
+	// enterable seat (the passenger's current seat is occupied, so
+	// it is never the choice), a specific seat must exist, and
+	// either failure schedules the JoinEvent abort — control aura
+	// stripped, accessory despawned (Vehicle.cpp:923-945) — with
+	// the passenger still seated on its old vehicle. The old
+	// exit-first order unseated the passenger and then failed.
+	if seat < 0 {
+		chosen, found := kit.firstEmptyEnterableSeat()
+		if !found {
+			s.removeVehicleControlAuraFromBase(effMap, effInstance, ref.baseGUID, passengerGUID)
+			if motion.VehicleAccessoryMinion {
+				s.expireTempSummonGuardian(ctx, motion)
+			}
+			return
+		}
+		seat = chosen
+	} else if !kit.hasSeat(seat) {
+		s.removeVehicleControlAuraFromBase(effMap, effInstance, ref.baseGUID, passengerGUID)
+		if motion.VehicleAccessoryMinion {
+			s.expireTempSummonGuardian(ctx, motion)
+		}
+		return
+	}
 	if motion.VehicleGUID != 0 && motion.VehicleGUID != ref.baseGUID {
 		s.luaVehicleRemovePassenger(ctx, &luaVehicleRef{server: s, mapID: effMap, instanceID: effInstance, baseGUID: motion.VehicleGUID}, passengerGUID)
 	}
 	// VehicleJoinEvent::Execute (Vehicle.cpp:813-815): a passenger
 	// already on a vehicle exits it first — including a same-base
-	// seat change, where the JoinEvent exits then boards the
-	// requested seat. The unseat clears VehicleGUID, so the eject
-	// below still runs for the new seat. Same-seat re-entry keeps
-	// the seat (Unit.cpp:13095-13096): kit.AddPassenger returns
-	// the current seat, so the board below no-ops into it.
-	if motion.VehicleGUID == ref.baseGUID && seat >= 0 && seat != motion.VehicleSeat {
+	// board, where the JoinEvent exits then boards the chosen seat.
+	// A direct Vehicle::AddPassenger has no same-seat no-op: that
+	// return is Unit::_EnterVehicle's (Unit.cpp:13095-13096), which
+	// the Eluna bridge does not ride (VehicleMethods.h:90 calls
+	// AddPassenger directly), so a same-seat board fires ev6 then
+	// ev5. The unseat clears VehicleGUID, so the eject below still
+	// runs for an occupant who took the seat in between.
+	if motion.VehicleGUID == ref.baseGUID {
 		s.luaVehicleRemovePassenger(ctx, ref, passengerGUID)
 	}
 	// Vehicle::AddPassenger (Vehicle.cpp:471-478): boarding a specific
 	// occupied seat ejects its current occupant first, of either kind;
 	// the kit allocator fails on an occupied seat without the eject.
-	// Skipped when already seated on this base on the requested seat:
-	// the board no-ops into the current seat, so there is no seat to take.
-	if seat >= 0 && motion.VehicleGUID != ref.baseGUID {
+	if motion.VehicleGUID != ref.baseGUID {
 		s.ejectVehicleSeatOccupant(ctx, effMap, effInstance, kit, ref.baseGUID, seat, passengerGUID)
 	}
 	wasUnselectable := motion.UnitFlags&0x02000000 != 0
@@ -323,6 +358,13 @@ func (s *Server) luaVehicleAddPassenger(ctx context.Context, ref *luaVehicleRef,
 		// script hook.
 		s.smartPassengerBoarded(ctx, base, passengerGUID, assigned, true)
 		s.triggerVehicleEvent(scripting.VehicleEventOnAddPassenger, s.luaMotionCreature(base), s.luaMotionCreature(motion), assigned)
+		// VehicleJoinEvent::Execute (Vehicle.cpp:905-906):
+		// OnInstallAccessory follows OnAddPassenger when the
+		// passenger carries UNIT_MASK_ACCESSORY (the minion mask
+		// InstallAccessory set), on any board path.
+		if motion.VehicleAccessoryMinion {
+			s.triggerVehicleEvent(scripting.VehicleEventOnInstallAccessory, s.luaMotionCreature(base), s.luaMotionCreature(motion))
+		}
 		s.syncCreatureVehiclePassengers(base)
 		return
 	}
@@ -382,16 +424,14 @@ func (s *Server) luaVehicleRemovePassenger(ctx context.Context, ref *luaVehicleR
 	// NOT_SELECTABLE flag restores and a flying passenger is handed
 	// the parachute spell, ahead of the hooks below.
 	s.clearCreatureVehicleNotSelectable(motion, seatInfo, wasUnselectable)
-	s.castCreatureVehicleExitParachute(ctx, ref.baseGUID, motion)
-	s.motionMu.Lock()
-	motion.VehicleGUID = 0
-	motion.VehicleSeat = 0
-	motion.Moving = false
-	s.motionMu.Unlock()
 	// Vehicle::RemovePassenger (Vehicle.cpp:518-529): the
-	// transport leg runs here, after the seat frees and
-	// before the OnRemovePassenger hooks below.
+	// transport leg runs after the seat frees, before the
+	// parachute cast (:532-533) and the hooks below; the
+	// VehicleGUID stamp clears only after the hooks
+	// (SetVehicle(nullptr), :541), so a handler still sees the
+	// passenger on the vehicle it is leaving.
 	s.inheritOrResetCreatureVehicleTransport(effMap, effInstance, motion, ref.baseGUID)
+	s.castCreatureVehicleExitParachute(ctx, ref.baseGUID, motion)
 	if base := s.findCreatureMotion(effMap, effInstance, ref.baseGUID); base != nil && seatOK {
 		// Vehicle::RemovePassenger (Vehicle.cpp:536-539): the AI
 		// PassengerBoarded(false) call precedes the OnRemovePassenger
@@ -402,6 +442,11 @@ func (s *Server) luaVehicleRemovePassenger(ctx context.Context, ref *luaVehicleR
 		s.smartPassengerBoarded(ctx, base, passengerGUID, seatID, false)
 		s.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.luaMotionCreature(base), s.luaMotionCreature(motion))
 	}
+	s.motionMu.Lock()
+	motion.VehicleGUID = 0
+	motion.VehicleSeat = 0
+	motion.Moving = false
+	s.motionMu.Unlock()
 	// Unit::_ExitVehicle (Unit.cpp:13202-13210): the seat freed
 	// above, the board root clears unless a MOD_ROOT aura or the
 	// movement template holds it, and exactly one

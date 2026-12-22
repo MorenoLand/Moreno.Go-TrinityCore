@@ -864,6 +864,11 @@ func (s *session) debugBroadcastCreatureMovement(motion *creatureMotion, opcode 
 	info.GUID = guid
 	info.Flags = flags
 	info.Flags2 = uint16(extra)
+	// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631): the
+	// heartbeat twin above ORs the kit's DBC-mapped flags2 bits in.
+	if kit := s.server.getVehicleKit(mapID, instanceID, guid); kit != nil {
+		info.Flags2 |= kit.BaseMovementFlags2
+	}
 	info.Time = s.server.gameTimeMilliseconds()
 	info.X, info.Y, info.Z, info.Orientation = x, y, z, orientation
 	packet := protocol.NewBuffer(112)

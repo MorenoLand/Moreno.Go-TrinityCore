@@ -2769,6 +2769,13 @@ func (s *Server) sendMovementFlagUpdate(motion *creatureMotion, self bool) {
 	info.GUID = guid
 	info.Flags = flags
 	info.Flags2 = uint16(extra)
+	// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631): the
+	// DBC-mapped flags2 bits live in the base's m_movementInfo, so
+	// the heartbeat carries them; the extra word alone (the debug
+	// SetExtraUnitMovementFlags store) dropped them.
+	if kit := s.getVehicleKit(mapID, instanceID, guid); kit != nil {
+		info.Flags2 |= kit.BaseMovementFlags2
+	}
 	info.Time = s.gameTimeMilliseconds()
 	info.X, info.Y, info.Z, info.Orientation = x, y, z, orientation
 	packet := protocol.NewBuffer(112)
