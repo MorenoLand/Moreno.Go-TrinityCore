@@ -2000,6 +2000,12 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 	if s == nil || m == nil || spellID == 0 {
 		return
 	}
+	// WorldObject::CastSpell npcbot gate (Object.cpp:2888-2895): a
+	// bot custom spell (Creature::IsBotCustomSpell) aborts unless
+	// the caster is an NPCBot or NPCBotPet.
+	if m.FlagsExtra&npcbotCreatureFlagMask == 0 && s.isBotCustomSpell(spellID) {
+		return
+	}
 	now := time.Now()
 	castID := uint8(0)
 	castFlags := uint32(spellCastFlagGo)
@@ -3388,6 +3394,11 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 			// drain at 3449). TakeReagents (3455) is player-only
 			// (Spell.cpp:5048), vacuous for creatures.
 			takeCreatureSpellPower(spellInfo, m, powerCost)
+			// Spell::TakePower npcbot arm (Spell.cpp:4843-4848):
+			// SpendBotRunes for DK bots (runic-power gain leg).
+			if spellInfo.PowerType == creaturePowerRune {
+				s.spendBotRunes(m, spellInfo.ID, spellInfo.RuneCostID)
+			}
 			// Spell::SendSpellCooldown (Spell.cpp:3463, 3780-3791):
 			// non-triggered casts start the spell-history cooldown
 			// (HandleCooldowns returns early for IsIgnoringCooldowns,

@@ -3009,6 +3009,15 @@ func (s *session) handleCastSpell(ctx context.Context, payload []byte) bool {
 	// so the record is re-fetched here. The resolver fails open to the
 	// source spell, so the re-fetch can only miss on a DBC load error.
 	spellID = s.spellDifficultyID(spellID)
+	// WorldObject::CastSpell npcbot gate (Object.cpp:2888-2895): a
+	// bot custom spell (Creature::IsBotCustomSpell) from a non-bot
+	// caster aborts with SPELL_FAILED_SPELL_UNAVAILABLE. The gate
+	// reads the wire id, as the handler passes it to CastSpell.
+	if s.server.isBotCustomSpell(wireSpellID) {
+		_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedSpellUnavailable), true)
+		s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "npcbot custom spell", "failure", spellFailedSpellUnavailable)
+		return true
+	}
 	if spell, found, err = s.server.Data.Spell(spellID); err != nil {
 		s.debug("spell lookup failed", "account", s.accountName, "spell", spellID, "error", err)
 		return true
@@ -41850,6 +41859,10 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		if sp, found, _ := s.server.Data.Spell(spellID); found && s.server.spellIsCooldownStartedOnEvent(sp) {
 			if casterSess := s.server.findSessionByGUID(casterGUID); casterSess != nil && casterSess.playerGUID == casterGUID {
 				casterSess.startSpellCooldownOnHold(context.Background(), sp, 0)
+			} else if s.player != nil {
+				// npcbot arm (SpellAuras.cpp:583-584): a bot caster
+				// parks the infinity bot cooldown instead.
+				s.server.parkBotCooldownOnHold(s.player.Map, s.player.InstanceID, casterGUID, spellID)
 			}
 		}
 	}
@@ -42808,6 +42821,9 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 			if auraSpell, found, err := s.server.Data.Spell(spellID); err == nil && found && s.server.spellIsCooldownStartedOnEvent(auraSpell) {
 				casterSess.sendSpellCooldownEvent(auraSpell)
 			}
+		} else if s.player != nil {
+			// npcbot arm (SpellAuras.cpp:616-617): ReleaseBotSpellCooldown.
+			s.server.releaseBotCooldownOnUnapply(s.player.Map, s.player.InstanceID, removedCasterGUID, spellID)
 		}
 	}
 	if removedEffectMask != 0 {
@@ -43004,6 +43020,9 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	if spellID == 47788 && mode == auraRemoveByExpire && auraWasPresent && removedCasterGUID != 0 && s.server != nil {
 		if casterSess := s.server.findSessionByGUID(removedCasterGUID); casterSess != nil && casterSess.playerGUID == removedCasterGUID {
 			casterSess.guardianSpiritGlyphCooldown()
+		} else if s.player != nil {
+			// npcbot branch (SpellAuras.cpp:1714-1725).
+			s.server.guardianSpiritBotGlyphCooldown(s.player.Map, s.player.InstanceID, removedCasterGUID)
 		}
 	}
 	// Aura::HandleAuraSpecificMods mage remove arm (SpellAuras.cpp:1581-1588):
@@ -47139,6 +47158,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		if casterGUID != 0 && s.server.spellIsCooldownStartedOnEvent(spell) {
 			if casterSess := s.server.findSessionByGUID(casterGUID); casterSess != nil && casterSess.playerGUID == casterGUID {
 				casterSess.startSpellCooldownOnHold(ctx, spell, castItemGUID)
+			} else if targetSess.player != nil {
+				// npcbot arm (SpellAuras.cpp:583-584).
+				s.server.parkBotCooldownOnHold(targetSess.player.Map, targetSess.player.InstanceID, casterGUID, spell.ID)
 			}
 		}
 		// Aura::HandleAuraSpecificMods (SpellAuras.cpp:1405-1407): applying
@@ -48396,6 +48418,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	if casterGUID != 0 && s.server.spellIsCooldownStartedOnEvent(spell) {
 		if casterSess := s.server.findSessionByGUID(casterGUID); casterSess != nil && casterSess.playerGUID == casterGUID {
 			casterSess.startSpellCooldownOnHold(ctx, spell, castItemGUID)
+		} else {
+			// npcbot arm (SpellAuras.cpp:583-584).
+			s.server.parkBotCooldownOnHold(targetKey.Map, targetKey.InstanceID, casterGUID, spell.ID)
 		}
 	}
 	// Unit::_ApplyAura (Unit.cpp:3505-3506), creature-target twin of the
@@ -55540,6 +55565,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 		if spellID == 47788 && mode == auraRemoveByExpire && removedAura != nil && removedAura.CasterGUID != 0 {
 			if casterSess := s.findSessionByGUID(removedAura.CasterGUID); casterSess != nil && casterSess.playerGUID == removedAura.CasterGUID {
 				casterSess.guardianSpiritGlyphCooldown()
+			} else {
+				// npcbot branch (SpellAuras.cpp:1714-1725).
+				s.guardianSpiritBotGlyphCooldown(key.Map, key.InstanceID, removedAura.CasterGUID)
 			}
 		}
 		// Aura::HandleAuraSpecificMods warrior remove arm
@@ -55561,6 +55589,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				if auraSpell, found, err := s.Data.Spell(spellID); err == nil && found && s.spellIsCooldownStartedOnEvent(auraSpell) {
 					casterSess.sendSpellCooldownEvent(auraSpell)
 				}
+			} else {
+				// npcbot arm (SpellAuras.cpp:616-617): ReleaseBotSpellCooldown.
+				s.releaseBotCooldownOnUnapply(key.Map, key.InstanceID, removedAura.CasterGUID, spellID)
 			}
 		}
 	}
@@ -56496,8 +56527,8 @@ func (s *session) modifyPlayerSpellCooldown(spellID uint32, cooldownModMs int32)
 // and re-added at the glyph aura's effect-0 amount in seconds, with the
 // SMSG_SPELL_COOLDOWN packet carrying the same amount in milliseconds. The
 // AddCooldown overload takes category 0 (SpellHistory.h:87-90), so the
-// entry carries no category end. The npcbot branch (SpellAuras.cpp:1721-1730)
-// has no Go model. Runs on the caster's session: both remove funnels
+// entry carries no category end. The npcbot branch (SpellAuras.cpp:1714-1725)
+// rides guardianSpiritBotGlyphCooldown at both remove funnels. Runs on the caster's session: both remove funnels
 // resolve the caster session before calling here, so a priest casting on
 // another player still gets the glyph cooldown, not the target. A zero or
 // negative glyph amount takes no cooldown (C++ would write a past end).
@@ -56568,9 +56599,10 @@ func (s *session) handleFarSight(ctx context.Context, payload []byte) bool {
 // visible equipment slots with the PLAYER_FLAGS_HIDE_HELM/HIDE_CLOAK
 // suppression, item DisplayInfoID) or the creature arm (skipped player data).
 //
-// DOCUMENTED DELTA: the npcbot outfit arms stay no-bridge — Go has
-// NpcBotAppearanceData but no CreatureOutfitMap equivalent and Go bots never
-// route through this handler's clone path. A non-player aura caster has no
+// DOCUMENTED DELTA: the creature-outfit arm (SpellHandler.cpp:646-670)
+// stays no-bridge — Go has no CreatureOutfitMap equivalent. The npcbot
+// arm (:672-737) is ported below (appearance + GetBotEquips displays).
+// A non-player aura caster has no
 // race/gender/class/display model on creature motions, so the creature arm
 // writes zeros for those fields alongside the skipped player-data block.
 func (s *session) handleGetMirrorImageData(ctx context.Context, payload []byte) bool {
@@ -56587,6 +56619,16 @@ func (s *session) handleGetMirrorImageData(ctx context.Context, payload []byte) 
 			if s.findCreatureMotion(guid) == nil {
 				return true
 			}
+		}
+	}
+
+	// SpellHandler.cpp:672-737 — npcbot arm: a bot creature answers
+	// from its appearance row and equip displays (GetBotEquips,
+	// Creature.cpp:3790), ahead of the clone-caster gate.
+	if s.server != nil {
+		if m := s.findCreatureMotion(guid); m != nil && m.FlagsExtra&creatureFlagExtraNPCBot != 0 {
+			s.writeBotMirrorImageData(ctx, guid, m)
+			return true
 		}
 	}
 
@@ -56632,6 +56674,108 @@ func (s *session) handleGetMirrorImageData(ctx context.Context, payload []byte) 
 	}
 	_ = s.write(uint16(protocol.OpcodeSMSG_MIRRORIMAGE_DATA), buf.Bytes(), true)
 	return true
+}
+
+// writeBotMirrorImageData is the npcbot arm of
+// HandleMirrorImageDataRequest (SpellHandler.cpp:672-737): display,
+// race, appearance gender/skin/face/hair/haircolor/features, bot
+// class, guild 0, then the 11 visible equip displays in BOT_SLOT
+// order (head 3, shoulders 4, body 12, chest 5, waist 6, legs 7,
+// feet 8, wrist 9, hands 10, back 11, tabard none) — head/back
+// suppressed by the ShowHelm/ShowCloak config, empty chest/legs
+// filled with the Haliscan displays (50566/50567) so bots never
+// render naked.
+func (s *session) writeBotMirrorImageData(ctx context.Context, guid uint64, m *creatureMotion) {
+	var appear NpcBotAppearanceData
+	var botClass, botRace uint8
+	showHelm, showCloak := false, true
+	if s.server.Features != nil && s.server.Features.NPCBots != nil {
+		appear, _ = s.server.Features.NPCBots.Appearance(m.Entry)
+		cfg := s.server.Features.NPCBots.Config()
+		showHelm, showCloak = cfg.ShowHelm, cfg.ShowCloak
+	}
+	if class, ok := s.server.npcBotClassOf(m); ok {
+		botClass = class
+	}
+	if s.server.Features != nil && s.server.Features.NPCBots != nil {
+		if extras, ok := s.server.Features.NPCBots.Extras(m.Entry); ok {
+			botRace = extras.Race
+		}
+	}
+	slots := []int{3, 4, 12, 5, 6, 7, 8, 9, 10, 11, -1}
+	entries := make([]uint32, len(slots))
+	for i, slot := range slots {
+		if slot < 0 || (slot == 3 && !showHelm) || (slot == 11 && !showCloak) {
+			continue
+		}
+		entries[i] = s.server.botEquipEntry(m, slot)
+	}
+	displays := s.itemDisplayIDs(ctx, entries)
+	buf := protocol.NewBuffer(68)
+	buf.WriteU64(guid)
+	buf.WriteU32(m.DisplayID)
+	buf.WriteU8(botRace)
+	buf.WriteU8(appear.Gender)
+	buf.WriteU8(botClass)
+	buf.WriteU8(appear.Skin)
+	buf.WriteU8(appear.Face)
+	buf.WriteU8(appear.Hair)
+	buf.WriteU8(appear.HairColor)
+	buf.WriteU8(appear.Features)
+	buf.WriteU32(0) // guildId
+	for i, slot := range slots {
+		display := displays[i]
+		if display == 0 && entries[i] == 0 {
+			if slot == 5 {
+				display = 50566 // CHEST_HALISCAN
+			} else if slot == 7 {
+				display = 50567 // LEGS_HALISCAN
+			}
+		}
+		buf.WriteU32(display)
+	}
+	_ = s.write(uint16(protocol.OpcodeSMSG_MIRRORIMAGE_DATA), buf.Bytes(), true)
+}
+
+// itemDisplayIDs resolves item_template.displayid per entry (0 for
+// empty/missing), the mirrorImageItemDisplays query shape.
+func (s *session) itemDisplayIDs(ctx context.Context, entries []uint32) []uint32 {
+	displays := make([]uint32, len(entries))
+	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return displays
+	}
+	var want []uint32
+	for _, entry := range entries {
+		if entry != 0 {
+			want = append(want, entry)
+		}
+	}
+	if len(want) == 0 {
+		return displays
+	}
+	placeholders := strings.Repeat("?,", len(want))
+	query := "SELECT entry, displayid FROM item_template WHERE entry IN (" + placeholders[:len(placeholders)-1] + ")"
+	args := make([]any, len(want))
+	for i, entry := range want {
+		args[i] = entry
+	}
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, query, args...)
+	if err != nil {
+		return displays
+	}
+	defer rows.Close()
+	byEntry := make(map[uint32]uint32, len(want))
+	for rows.Next() {
+		var entry, display uint32
+		if rows.Scan(&entry, &display) != nil {
+			continue
+		}
+		byEntry[entry] = display
+	}
+	for i, entry := range entries {
+		displays[i] = byEntry[entry]
+	}
+	return displays
 }
 
 // mirrorImageCreatorDisplayID mirrors creator->GetDisplayId() for a player

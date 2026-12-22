@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/config"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/database"
@@ -1773,6 +1774,253 @@ func (s *Server) castCreatureItemCombatSpells(ctx context.Context, m *creatureMo
 			if rollChancePercent(chance) {
 				s.castCreatureSpellTriggered(ctx, m, sp.spellID, m.GUID)
 			}
+		}
+	}
+}
+
+// creatureHasBotSpellCooldown mirrors Creature::HasSpellCooldown
+// (Creature.cpp:3759-3766): false without a bot/bot-pet AI, else
+// !IsSpellReady(firstRank, lastDiff, false) over the bot spell map
+// (bot_ai.cpp:4496-4504 / bpet_ai.cpp:1681-1689). Go has no bot
+// class-AI spell map (strip 273 OnSpellGo stay-out); the observable
+// cooldown store is the creature SpellHistory twin
+// (motion.SpellCooldowns, recordCreatureSpellCooldown), which the
+// Lua HasSpellCooldown bridge and the cheat-death/ardent-defender
+// script arms already read — so the bot leg reads the same store,
+// keyed by first rank as C++ keys its map. The enabled/spellId
+// terms of IsSpellReady have no Go model (a disabled bot spell
+// reads ready in C++); the GCD term is excluded by checkGCD=false.
+// Consumers: Spell::CheckCast's bot-pet gate (Spell.cpp:5210-5211,
+// !IsNPCBot so only the bpet leg binds — creatureSpellHistoryReady
+// already gates every creature cast on this store), the Guardian
+// Spirit glyph bot arm (SpellAuras.cpp:1717), Ardent Defender
+// (spell_paladin.cpp:197) and Cheat Death (spell_rogue.cpp:147)
+// script arms via the Lua bridge.
+func (s *Server) creatureHasBotSpellCooldown(m *creatureMotion, spellID uint32) bool {
+	if s == nil || m == nil || m.FlagsExtra&npcbotCreatureFlagMask == 0 {
+		return false
+	}
+	now := time.Now()
+	s.pruneCreatureSpellCooldowns(m, now)
+	end, ok := m.SpellCooldowns[s.spellFirstRank(spellID)]
+	return ok && now.Before(end)
+}
+
+// addBotSpellCooldown mirrors Creature::AddBotSpellCooldown
+// (Creature.cpp:3768-3773) / bot_ai::SetSpellCooldown
+// (bot_ai.cpp:4506-4520): the first-rank entry's cooldown is set
+// outright (a zero ms on an unknown spell creates nothing; the
+// uint32-max infinity park of SpellAuras.cpp:584 maps to
+// infinityCooldownDuration). Writes the shared creature
+// SpellHistory store — see creatureHasBotSpellCooldown.
+func (s *Server) addBotSpellCooldown(m *creatureMotion, spellID, cooldownMs uint32) {
+	if s == nil || m == nil || m.FlagsExtra&npcbotCreatureFlagMask == 0 {
+		return
+	}
+	base := s.spellFirstRank(spellID)
+	if cooldownMs == 0 {
+		if _, ok := m.SpellCooldowns[base]; !ok {
+			return
+		}
+	}
+	now := time.Now()
+	s.pruneCreatureSpellCooldowns(m, now)
+	if m.SpellCooldowns == nil {
+		m.SpellCooldowns = make(map[uint32]time.Time)
+	}
+	if cooldownMs == ^uint32(0) {
+		m.SpellCooldowns[base] = now.Add(infinityCooldownDuration)
+		return
+	}
+	m.SpellCooldowns[base] = now.Add(time.Duration(cooldownMs) * time.Millisecond)
+}
+
+// releaseBotSpellCooldown mirrors Creature::ReleaseBotSpellCooldown
+// (Creature.cpp:3775-3780) / bot_ai::ReleaseSpellCooldown
+// (bot_ai.cpp:4551-4570): a cooldown-started-on-event spell's
+// infinity park is replaced by its real RecoveryTime (and category
+// cooldown, unless SPELL_ATTR6_IGNORE_CATEGORY_COOLDOWN_MODS); a
+// non-on-event spell is a logged no-op in C++. The
+// ApplyBotSpellCooldownMods spellmod terms have no Go creature
+// model (recordCreatureSpellCooldown precedent).
+func (s *Server) releaseBotSpellCooldown(m *creatureMotion, spellID uint32) {
+	if s == nil || m == nil || m.FlagsExtra&npcbotCreatureFlagMask == 0 || s.Data == nil {
+		return
+	}
+	spell, found, err := s.Data.Spell(s.spellFirstRank(spellID))
+	if err != nil || !found || !s.spellIsCooldownStartedOnEvent(spell) {
+		return
+	}
+	now := time.Now()
+	s.pruneCreatureSpellCooldowns(m, now)
+	if m.SpellCooldowns == nil {
+		m.SpellCooldowns = make(map[uint32]time.Time)
+	}
+	recMs := int64(spell.RecoveryTime)
+	if recMs < 0 {
+		recMs = 0
+	}
+	m.SpellCooldowns[spell.ID] = now.Add(time.Duration(recMs) * time.Millisecond)
+	catMs := int64(spell.CategoryRecoveryTime)
+	if catMs > 0 && spell.Category != 0 && spell.AttributesEx6&spellAttr6IgnoreCategoryCooldownMods == 0 {
+		catEnd := now.Add(time.Duration(catMs) * time.Millisecond)
+		if m.SpellCategoryCooldowns == nil {
+			m.SpellCategoryCooldowns = make(map[uint32]time.Time)
+		}
+		if m.SpellCooldownCategories == nil {
+			m.SpellCooldownCategories = make(map[uint32]uint32)
+		}
+		if m.SpellCooldownCategoryEnds == nil {
+			m.SpellCooldownCategoryEnds = make(map[uint32]time.Time)
+		}
+		m.SpellCategoryCooldowns[spell.Category] = catEnd
+		m.SpellCooldownCategories[spell.ID] = spell.Category
+		m.SpellCooldownCategoryEnds[spell.ID] = catEnd
+	}
+}
+
+// parkBotCooldownOnHold is the npcbot arm of Aura::_ApplyForTarget
+// (SpellAuras.cpp:583-584): a bot caster's cooldown-started-on-event
+// aura parks the infinity cooldown (AddBotSpellCooldown(id,
+// uint32 max)) until _UnapplyForTarget releases it. Caster known
+// only by GUID at the aura funnels; non-bot casters park nothing
+// here (the player arm rides startSpellCooldownOnHold).
+func (s *Server) parkBotCooldownOnHold(mapID, instanceID uint32, casterGUID uint64, spellID uint32) {
+	if s == nil || casterGUID == 0 {
+		return
+	}
+	if m := s.findCreatureMotion(mapID, instanceID, casterGUID); m != nil &&
+		m.FlagsExtra&creatureFlagExtraNPCBot != 0 {
+		s.addBotSpellCooldown(m, spellID, ^uint32(0))
+	}
+}
+
+// releaseBotCooldownOnUnapply is the npcbot arm of
+// Aura::_UnapplyForTarget (SpellAuras.cpp:616-617).
+func (s *Server) releaseBotCooldownOnUnapply(mapID, instanceID uint32, casterGUID uint64, spellID uint32) {
+	if s == nil || casterGUID == 0 {
+		return
+	}
+	if m := s.findCreatureMotion(mapID, instanceID, casterGUID); m != nil &&
+		m.FlagsExtra&creatureFlagExtraNPCBot != 0 {
+		s.releaseBotSpellCooldown(m, spellID)
+	}
+}
+
+// guardianSpiritBotGlyphCooldown is the npcbot branch of
+// Aura::HandleAuraSpecificMods' Guardian Spirit arm
+// (SpellAuras.cpp:1714-1725): Guardian Spirit (47788) leaving by
+// expiry, cast by a bot still holding its cooldown, resets that
+// cooldown to a flat 60s (AddBotSpellCooldown(47788, 60000) plus
+// the SpellHistory reset/re-add — one store in Go). Unlike the
+// player arm there is no glyph-aura gate. Returns true when the
+// bot arm consumed the expiry (C++ breaks out of the switch).
+func (s *Server) guardianSpiritBotGlyphCooldown(mapID, instanceID uint32, casterGUID uint64) bool {
+	if s == nil || casterGUID == 0 {
+		return false
+	}
+	m := s.findCreatureMotion(mapID, instanceID, casterGUID)
+	if m == nil || m.FlagsExtra&creatureFlagExtraNPCBot == 0 {
+		return false
+	}
+	if !s.creatureHasBotSpellCooldown(m, 47788) {
+		return false
+	}
+	s.addBotSpellCooldown(m, 47788, 60000)
+	return true
+}
+
+// botEquipEntry mirrors Creature::GetBotEquips (Creature.cpp:
+// 3790-3792): the bot's equip item in a BOT_SLOT_* slot, 0 without
+// a bot AI. Go equips are bare item entry IDs (characters_npcbot
+// equips columns), never Item instances, so the entry ID is the
+// bridgeable value; GetBotEquipsByGuid (:3794-3796) has no model
+// (no item GUIDs exist to match — the shaman imbue arms,
+// spell_shaman.cpp:730/777/2378/2431, stay out with it).
+// Consumers: wand school mask (Spell.cpp:560-565), hunter
+// weapon-damage arm (SpellEffects.cpp:708, equip-template damage
+// leg unmodeled — strip 273), rogue dagger arm
+// (SpellEffects.cpp:3248), inspect display (SpellHandler.cpp:720),
+// plus the strip-273 ammo/item-proc readers of data.Equips.
+func (s *Server) botEquipEntry(m *creatureMotion, slot int) uint32 {
+	if s == nil || m == nil || m.FlagsExtra&creatureFlagExtraNPCBot == 0 ||
+		slot < 0 || slot >= BotInventorySize || s.Features == nil || s.Features.NPCBots == nil {
+		return 0
+	}
+	data, ok := s.Features.NPCBots.Get(m.Entry)
+	if !ok {
+		return 0
+	}
+	return data.Equips[slot]
+}
+
+// botCustomSpells is bot_ai::BotCustomSpells as filled by
+// InitBotCustomSpells (bot_ai.cpp:12554-12580; ids botcommon.h:
+// 624-663) — the modified spells only bot/bot-pet casters may cast.
+var botCustomSpells = map[uint32]bool{
+	44816: true, // SPELL_TRANSPARENCY_50
+	31599: true, // SPELL_NETHERWALK
+	69936: true, // SPELL_MIRROR_IMAGE_BM
+	38085: true, // SPELL_SHADOW_BLAST
+	16408: true, // SPELL_SHADOW_BOLT
+	17012: true, // SPELL_DEVOUR_MAGIC
+	25755: true, // SPELL_DRAIN_MANA
+	33394: true, // SPELL_REPLENISH_MANA
+	34756: true, // SPELL_REPLENISH_HEALTH
+	1234:  true, // SPELL_BRILLIANCE_AURA
+	9488:  true, // SPELL_FIREBALL
+	15783: true, // SPELL_BLIZZARD
+	35593: true, // SPELL_SUMMON_WATER_ELEMENTAL
+	72898: true, // SPELL_WATERBOLT
+	20810: true, // SPELL_VAMPIRIC_AURA
+	20663: true, // SPELL_SLEEP
+	34240: true, // SPELL_CARRION_SWARM
+	12740: true, // SPELL_INFERNO
+	32897: true, // SPELL_FEEDBACK
+}
+
+// isBotCustomSpell mirrors Creature::IsBotCustomSpell
+// (Creature.cpp:3800-3803) / bot_ai::IsBotCustomSpell
+// (bot_ai.cpp:12535-12538). The set is only filled when bots are
+// enabled (BotMgr::Initialize, botmgr.cpp:147-154), so the
+// predicate is config-gated. Sole consumer: WorldObject::CastSpell
+// (Object.cpp:2888-2895) rejects a custom spell from any caster
+// that is not an NPCBot or NPCBotPet.
+func (s *Server) isBotCustomSpell(spellID uint32) bool {
+	if s == nil || s.Features == nil || s.Features.NPCBots == nil ||
+		!s.Features.NPCBots.Config().Enable {
+		return false
+	}
+	return botCustomSpells[spellID]
+}
+
+// spendBotRunes mirrors Creature::SpendBotRunes (Creature.cpp:
+// 3783-3786) for the only override, bot_death_knight_ai::SpendRunes
+// (bot_death_knight_ai.cpp:232-294), called from Spell::TakePower's
+// POWER_RUNE arm for DK bots (Spell.cpp:4843-4848). The rune-state
+// legs (per-rune cooldowns, death-rune conversion, Freezing Fog
+// zeroing, Blade Barrier / T10 procs on cooled-rune counts) are bot
+// class-AI state with no Go model — stay-out. The observable leg
+// is the runic-power gain: ModifyPower(POWER_RUNIC_POWER,
+// RunicPower * RATE_POWER_RUNICPOWER_INCOME) (:286); Go has no
+// runic-income rate config, so the rate-1 value applies, clamped
+// to the motion's runic-power max like ModifyPower.
+func (s *Server) spendBotRunes(m *creatureMotion, spellID, runeCostID uint32) {
+	if s == nil || m == nil || s.Data == nil || runeCostID == 0 {
+		return
+	}
+	class, ok := s.npcBotClassOf(m)
+	if !ok || class != BotClassDeathKnight {
+		return
+	}
+	cost, found, err := s.Data.SpellRuneCost(runeCostID)
+	if err != nil || !found || cost.RunicPower == 0 {
+		return
+	}
+	if powerRunicPower < len(m.Powers) {
+		m.Powers[powerRunicPower] += cost.RunicPower
+		if max := m.MaxPowers[powerRunicPower]; max != 0 && m.Powers[powerRunicPower] > max {
+			m.Powers[powerRunicPower] = max
 		}
 	}
 }

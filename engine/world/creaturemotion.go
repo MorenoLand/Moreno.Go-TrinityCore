@@ -16214,6 +16214,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// GO packet — a failed CheckCast above never drains or records, matching C++.
 			if inlineSpellKnown {
 				takeCreatureSpellPower(inlineSpell, motion, inlinePowerCost)
+				if inlineSpell.PowerType == creaturePowerRune {
+					s.spendBotRunes(motion, inlineSpell.ID, inlineSpell.RuneCostID)
+				}
 				s.recordCreatureSpellCooldown(motion, inlineSpell)
 				// Spell::cast (Spell.cpp:3196-3197) + CanHaveGlobalCooldown
 				// (Spell.cpp:8215-8222), the inline twin of the
@@ -19253,6 +19256,21 @@ func creatureSpellDamageComponents(ctx context.Context, s *Server, spell wotlk.S
 				wd += int64(fixedBonus)
 			case spellEffectWeaponPercentDamage:
 				wd = int64(float64(wd) * pctMod)
+			}
+		}
+		// Spell::EffectWeaponDmg rogue dagger arm, npcbot leg
+		// (SpellEffects.cpp:3246-3252): a bot caster whose equip in
+		// the attack slot (GetBotEquips(m_attackType),
+		// Creature.cpp:3790) is a dagger deals 50% more weapon
+		// damage (totalDamagePercentMod *= 1.5, applied to the
+		// fixed-bonus-inclusive total at :3456).
+		if wd > 0 && s != nil && m != nil && spell.SpellFamilyName == spellFamilyRogue &&
+			(spell.SpellFamilyFlags[1]&0x40000 != 0 || spell.SpellFamilyFlags[0]&0x6000000 != 0) {
+			if entry := s.botEquipEntry(m, int(attType)); entry != 0 {
+				if info := s.getItemCombatSpellInfo(ctx, entry); info != nil &&
+					info.class == itemClassWeapon && info.subclass == itemSubclassWeaponDagger {
+					wd = wd * 3 / 2
+				}
 			}
 		}
 		if wd < 0 {

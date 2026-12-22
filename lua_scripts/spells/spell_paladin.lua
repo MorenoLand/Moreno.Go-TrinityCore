@@ -1047,10 +1047,13 @@ RegisterAuraEvent(SPELL_PALADIN_ARDENT_DEFENDER, 11, ardentDefenderCalcAmount)
 -- takes it under 35% (or the full damage if already under 35%).
 -- The pcts are DBC CalcValue reads (aura:GetSpellEffectCalcValue) —
 -- NOT aura:GetAmount(0), which the ev11 leg above has set to -1.
--- The NPCBot fork (:173-176, :195-229) has no Go model; the lethal
--- leg is player-only (HasSpellCooldown/AddSpellCooldown are bridged
--- on the player surface only), the below-35% leg uses generic
--- getters. DORMANT until Spell.dbc ships the 31850 row (the pcts
+-- The NPCBot fork arm (:173-176 Load gate, :195-229 creature leg)
+-- rides the creature HasSpellCooldown/AddSpellCooldown bridges
+-- (the shared creature cooldown store; C++ additionally gates on
+-- the bot spell map, HasSpellCooldown Creature.cpp:3759 — one
+-- store in Go). Creature defense is GetDefenseSkillValue's
+-- 5*level bridgeable value (GetCreatureDefense lower bound for
+-- bots). DORMANT until Spell.dbc ships the 31850 row (the pcts
 -- read 0 without it).
 local function ardentDefenderAbsorb(event, aura, target, damage, absorbAmount)
     if target == nil or damage == nil then
@@ -1058,8 +1061,12 @@ local function ardentDefenderAbsorb(event, aura, target, damage, absorbAmount)
     end
     local remainingHealth = target:GetHealth() - damage
     local allowedHealth = target:CountPctFromMaxHealth(35)
-    if remainingHealth <= 0 and target:GetObjectType() == "Player" and not target:HasSpellCooldown(SPELL_PALADIN_ARDENT_DEFENDER_HEAL) then
-        local defenseFactor = math.min(1, target:GetSkillValue(SKILL_DEFENSE) / (target:GetLevel() * 5 + 140))
+    if remainingHealth <= 0 and not target:HasSpellCooldown(SPELL_PALADIN_ARDENT_DEFENDER_HEAL) then
+        local defenseSkill = target:GetLevel() * 5
+        if target:GetObjectType() == "Player" then
+            defenseSkill = target:GetSkillValue(SKILL_DEFENSE)
+        end
+        local defenseFactor = math.min(1, defenseSkill / (target:GetLevel() * 5 + 140))
         local healPct = aura:GetSpellEffectCalcValue(SPELL_PALADIN_ARDENT_DEFENDER, 1)
         local bp0 = target:CountPctFromMaxHealth(math.floor(healPct * defenseFactor + 0.5))
         target:CastCustomSpell(target, SPELL_PALADIN_ARDENT_DEFENDER_HEAL, true, bp0)
