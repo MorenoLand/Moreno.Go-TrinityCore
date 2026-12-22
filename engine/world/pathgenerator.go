@@ -443,6 +443,10 @@ func NewPathGenerator(srv *Server, source pathGeneratorSource) *PathGenerator {
 		filter:         detour.NewQueryFilter(),
 	}
 	if srv != nil && source != nil && srv.mmapPathfindingEnabled(source.pathMapID()) {
+		// Map::LoadMMap twin: C++ loads the tile when the source's
+		// grid is created, before any PathGenerator exists.
+		x, y, _ := source.pathPosition()
+		srv.loadMMapTile(source.pathMapID(), x, y)
 		mgr := srv.mmapManager()
 		g.navMesh = mgr.GetNavMesh(source.pathMapID())
 		g.navMeshQuery = mgr.GetNavMeshQuery(source.pathMapID(), source.pathInstanceID())
@@ -507,6 +511,19 @@ func (g *PathGenerator) CalculatePath(destX, destY, destZ float32, forceDest boo
 	g.startPosition = start
 
 	g.forceDestination = forceDest
+
+	// Map::LoadMMap twin for the destination grid (and a start tile
+	// that only became loadable since construction): C++ grid
+	// presence loads both before HaveTile is asked.
+	if g.srv != nil && g.source != nil && !g.source.pathIgnorePathfinding() {
+		g.srv.loadMMapTile(g.source.pathMapID(), dest.X, dest.Y)
+		if g.navMesh == nil || g.navMeshQuery == nil {
+			g.srv.loadMMapTile(g.source.pathMapID(), start.X, start.Y)
+			mgr := g.srv.mmapManager()
+			g.navMesh = mgr.GetNavMesh(g.source.pathMapID())
+			g.navMeshQuery = mgr.GetNavMeshQuery(g.source.pathMapID(), g.source.pathInstanceID())
+		}
+	}
 
 	// make sure navMesh works - we can run on map w/o mmap
 	// (PathGenerator.cpp:84-90): the UNIT_STATE_IGNORE_PATHFINDING arm

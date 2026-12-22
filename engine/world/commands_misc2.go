@@ -353,10 +353,11 @@ func (s *session) gpsHyperlinkTarget(arg string) (mapID, instanceID, phase uint3
 // handleCmdGPS mirrors HandleGPSCommand (cs_misc.cpp:183-302, RBAC 505):
 // map/zone/area names come from the DBC stores, grid and cell coords from
 // the GridDefines math, ground/floor Z from the terrain height model,
-// VMap presence from the loaded VMap tile, and liquid status from the
-// liquid model. Deltas: zone coords fall back to world coords (no
-// WorldMapArea store — the C++ not-listed fallback), MMap reads 0 (no
-// navmesh model), the transport line is omitted (no moTransport
+// VMap/MMap presence from the Map::ExistMap/ExistVMap file probes
+// and the navmesh manager, and liquid status from the liquid model.
+// Deltas: zone coords fall back to world coords (no
+// WorldMapArea store — the C++ not-listed fallback), the transport
+// line is omitted (no moTransport
 // map/entry/name leg), and outdoors rides the zone area flags (the
 // non-WMO fallback twin). LANG texts are TDB enUS recalls (no in-tree
 // trinity_string seed), per tree convention.
@@ -400,13 +401,21 @@ func (s *session) handleCmdGPS(ctx context.Context, args []string) bool {
 	}
 	gridX, gridY := gpsGridCoord(x, y)
 	cellGridX, cellGridY, cellX, cellY := gpsCellCoord(x, y)
+	// cs_misc.cpp:264-268: the file coords flip once
+	// (gx = 63 - gridCoord.x_coord), then Map::ExistMap /
+	// Map::ExistVMap probe the files; haveMMap keys on the
+	// handler player's own map, not the target's.
 	haveMap := uint32(0)
-	if _, ok := s.server.mapGridHeight(mapID, x, y); ok {
+	if s.server.existMapFile(mapID, 63-gridX, 63-gridY) {
 		haveMap = 1
 	}
 	haveVMap := uint32(0)
-	if len(s.server.terrainTile(mapID, 63-gridX, 63-gridY)) > 0 {
+	if s.server.existVMapFile(mapID, 63-gridX, 63-gridY) {
 		haveVMap = 1
+	}
+	haveMMap := uint32(0)
+	if s.server.mmapPathfindingEnabled(mapID) && s.server.mmapManager().GetNavMesh(s.player.Map) != nil {
+		haveMMap = 1
 	}
 	if haveVMap == 1 {
 		outdoors := true
@@ -433,7 +442,7 @@ Position: %f %f %f %f`, mapID, mapName, zoneID, zoneName, areaID, areaName, phas
 	if !floorOK {
 		floorZ = terrainInvalidHeight
 	}
-	s.sendSysMessage(fmt.Sprintf("Grid: %d %d Cell: %d %d Instance: %d Zone: %f %f Ground: %f Floor: %f Map: %d VMap: %d MMap: %d", cellGridX, cellGridY, cellX, cellY, instanceID, x, y, groundZ, floorZ, haveMap, haveVMap, 0)) // LANG_GRID_POSITION 178 recall
+	s.sendSysMessage(fmt.Sprintf("Grid: %d %d Cell: %d %d Instance: %d Zone: %f %f Ground: %f Floor: %f Map: %d VMap: %d MMap: %d", cellGridX, cellGridY, cellX, cellY, instanceID, x, y, groundZ, floorZ, haveMap, haveVMap, haveMMap)) // LANG_GRID_POSITION 178 recall
 	if status, data := s.server.mapLiquidStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight); status != liquidStatusNoWater {
 		s.sendSysMessage(fmt.Sprintf("Liquid level: %f, depth: %f, entry: %d, type: %d, status: %d", data.level, data.depthLevel, data.entry, data.typeFlags, status)) // LANG_LIQUID_STATUS 175 recall
 	}

@@ -1251,7 +1251,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 		return
 	}
 	transportGUID := transportGUID(transport.Spawn.GUID)
-	distance := float64(s.Config.VisibilityDistanceContinents)
+	distance := s.visibilityRangeForMap(transport.Spawn.Map)
 	if observer.player.Map != transport.Spawn.Map {
 		guids := observer.clearTransportPassengerVisibility(transportGUID)
 		// Same gap as the cross-map broadcast arm: the branch cleared

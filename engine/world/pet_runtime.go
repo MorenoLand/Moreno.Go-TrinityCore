@@ -670,10 +670,7 @@ func (s *Server) updatePetRuntime(ctx context.Context, now time.Time, diff time.
 		if owner.player.Map != petMotion.mapID || owner.player.InstanceID != petMotion.instanceID || possessed {
 			continue
 		}
-		if s.Config.VisibilityDistanceContinents <= 0 {
-			continue
-		}
-		if distance3D(x, y, z, owner.player.X, owner.player.Y, owner.player.Z) <= float64(s.Config.VisibilityDistanceContinents) {
+		if distance3D(x, y, z, owner.player.X, owner.player.Y, owner.player.Z) <= s.visibilityRangeForMap(owner.player.Map) {
 			continue
 		}
 		// TempSummon::Update (TemporarySummon.cpp:66-170) has no

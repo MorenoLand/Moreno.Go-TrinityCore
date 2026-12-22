@@ -7560,12 +7560,10 @@ func (s *Server) unpossessPetTail(key creatureAuraKey, charmerGUID uint64) {
 		return
 	}
 	// WorldObject::IsWithinDistInMap (Object.cpp): same map and within
-	// the map's visibility range; Go's range twin is
-	// VisibilityDistanceContinents, and a zero/negative config never
-	// dismisses on a misconfiguration.
+	// the map's visibility range (Map::InitVisibilityDistance by map
+	// type, Map.cpp:308-313).
 	inRange := charmer.player.Map == key.Map && charmer.player.InstanceID == key.InstanceID &&
-		(s.Config.VisibilityDistanceContinents <= 0 ||
-			distance3D(motion.X, motion.Y, motion.Z, charmer.player.X, charmer.player.Y, charmer.player.Z) <= float64(s.Config.VisibilityDistanceContinents))
+		distance3D(motion.X, motion.Y, motion.Z, charmer.player.X, charmer.player.Y, charmer.player.Z) <= s.visibilityRangeForMap(key.Map)
 	if !inRange {
 		charmer.removePet(context.Background(), petSaveNotInSlot, true)
 		if m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {

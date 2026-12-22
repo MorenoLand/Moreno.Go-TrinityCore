@@ -1126,6 +1126,83 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 	}
 }
 
+// existMapFile mirrors Map::ExistMap (Map.cpp:108-139): the .map file
+// for the already-flipped grid coords exists and its header carries
+// the MAPS / v1.9 magics. Nothing else about the file is validated.
+func (s *Server) existMapFile(mapID uint32, gx, gy int) bool {
+	if s == nil {
+		return false
+	}
+	path := filepath.Join(s.Config.GameDataDir, "maps", fmt.Sprintf("%03d%02d%02d.map", mapID, gx, gy))
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	header := make([]byte, 8)
+	if _, err := io.ReadFull(file, header); err != nil {
+		return false
+	}
+	return string(header[:4]) == "MAPS" && string(header[4:8]) == "v1.9"
+}
+
+// existVMapFile mirrors Map::ExistVMap (Map.cpp:140-166) over
+// StaticMapTree::CanLoadMap (MapTree.cpp:239-276): with vmap loading
+// disabled (vmap.enableLOS and vmap.enableHeight both off,
+// IVMapManager.h:117) it reports true; otherwise the .vmtree must
+// exist with the VMAP_4.7 magic, and a tiled map's .vmtile for the
+// already-flipped grid coords must exist with the same magic. A
+// non-tiled map needs no tile file.
+func (s *Server) existVMapFile(mapID uint32, gx, gy int) bool {
+	if s == nil {
+		return false
+	}
+	if s.Config.DisableVmapLOS && s.Config.DisableVmapHeight {
+		return true
+	}
+	tree, err := os.ReadFile(filepath.Join(s.Config.GameDataDir, "vmaps", fmt.Sprintf("%03d.vmtree", mapID)))
+	if err != nil || len(tree) < 9 || string(tree[:8]) != "VMAP_4.7" {
+		return false
+	}
+	if tree[8] == 0 {
+		return true
+	}
+	tile, err := os.Open(filepath.Join(s.Config.GameDataDir, "vmaps", fmt.Sprintf("%03d_%02d_%02d.vmtile", mapID, gy, gx)))
+	if err != nil {
+		return false
+	}
+	defer tile.Close()
+	magic := make([]byte, 8)
+	if _, err := io.ReadFull(tile, magic); err != nil {
+		return false
+	}
+	return string(magic) == "VMAP_4.7"
+}
+
+// untiledVMapSpawn mirrors the non-tiled arm of
+// StaticMapTree::InitMap (MapTree.cpp:290-322): a map whose .vmtree
+// tiled byte is zero carries exactly one global ModelSpawn after the
+// NODE BIH and the GOBJ tag, and LoadMapTile fake-succeeds for every
+// tile (MapTree.cpp:345-350), so the spawn serves all tiles. Tiled
+// or unreadable trees report no spawn.
+func (s *Server) untiledVMapSpawn(mapID uint32) (terrainSpawn, bool) {
+	var spawn terrainSpawn
+	data, err := os.ReadFile(filepath.Join(s.Config.GameDataDir, "vmaps", fmt.Sprintf("%03d.vmtree", mapID)))
+	if err != nil || len(data) < 13 || string(data[:8]) != "VMAP_4.7" || data[8] != 0 || string(data[9:13]) != "NODE" {
+		return spawn, false
+	}
+	reader := bytes.NewReader(data[13:])
+	if skipTerrainBIH(reader) != nil {
+		return spawn, false
+	}
+	tag := make([]byte, 4)
+	if _, err := io.ReadFull(reader, tag); err != nil || string(tag) != "GOBJ" {
+		return spawn, false
+	}
+	spawn, err = readTerrainSpawn(reader)
+	return spawn, err == nil
+}
+
 func (s *Server) terrainTile(mapID uint32, tileX, tileY int) []terrainSpawn {
 	key := uint64(mapID)<<32 | uint64(tileX&0xFFFF)<<16 | uint64(tileY&0xFFFF)
 	s.terrainMu.Lock()
@@ -1139,10 +1216,16 @@ func (s *Server) terrainTile(mapID uint32, tileX, tileY int) []terrainSpawn {
 	path := filepath.Join(s.Config.GameDataDir, "vmaps", fmt.Sprintf("%03d_%02d_%02d.vmtile", mapID, tileY, tileX))
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) < 12 || string(data[:8]) != "VMAP_4.7" {
+		// Non-tiled maps have no .vmtile by design; their single
+		// global spawn (untiledVMapSpawn) serves every tile.
+		var spawns []terrainSpawn
+		if spawn, ok := s.untiledVMapSpawn(mapID); ok {
+			spawns = []terrainSpawn{spawn}
+		}
 		s.terrainMu.Lock()
-		s.terrainTiles[key] = nil
+		s.terrainTiles[key] = spawns
 		s.terrainMu.Unlock()
-		return nil
+		return spawns
 	}
 	reader := bytes.NewReader(data[8:])
 	var count uint32
@@ -1738,9 +1821,10 @@ func (s *Server) hasLineOfSightFlags(mapID uint32, x1, y1, z1, x2, y2, z2 float3
 	if s == nil || s.terrainTileKnown == nil || s.terrainTiles == nil || s.terrainModels == nil || x1 == x2 && y1 == y2 && z1 == z2 {
 		return true
 	}
-	// VMapManager2::isInLineOfSight (VMapManager2.cpp:166-167): a
-	// VMAP_DISABLE_LOS row for the map makes every LOS check pass.
-	if s.vmapDisabledFor(mapID, vmapDisableLOS) {
+	// VMapManager2::isInLineOfSight (VMapManager2.cpp:166-167):
+	// vmap.enableLOS off, or a VMAP_DISABLE_LOS row for the map,
+	// makes every LOS check pass.
+	if s.Config.DisableVmapLOS || s.vmapDisabledFor(mapID, vmapDisableLOS) {
 		return true
 	}
 	gridX1 := int(float64(x1)/terrainGridSize + terrainCenterGrid)
@@ -1819,13 +1903,13 @@ func (s *Server) mapWMOAreaID(mapID uint32, x, y, z float32) (uint32, bool) {
 
 // mapVMapHeight mirrors VMapManager2::getHeight (VMapManager2.cpp:217-237) over
 // the single tile's static tree: the bounded from-z ray across every spawn
-// (WMO and M2 alike), nearest hit winning. No height-calc toggle exists in
-// Go; an absent tile file reads no hit, the same as a disabled manager.
+// (WMO and M2 alike), nearest hit winning. vmap.enableHeight off
+// (VMapManager2.cpp:219) or an absent tile file reads no hit.
 // The phasemask overload's dynamic-tree leg (GetGameObjectFloor, Map.h:576)
 // is not modeled: Go has no dynamic GO collision tree. A VMAP_DISABLE_HEIGHT
 // row for the map (VMapManager2.cpp:219-220) makes the leg report no height.
 func (s *Server) mapVMapHeight(mapID uint32, x, y, z, maxSearchDist float32) (float32, bool) {
-	if s.vmapDisabledFor(mapID, vmapDisableHeight) {
+	if s.Config.DisableVmapHeight || s.vmapDisabledFor(mapID, vmapDisableHeight) {
 		return 0, false
 	}
 	tileX := int(float64(x)/terrainGridSize + terrainCenterGrid)

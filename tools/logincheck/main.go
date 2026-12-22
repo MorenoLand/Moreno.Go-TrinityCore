@@ -715,12 +715,12 @@ func checkTransportTrajectory() error {
 
 func checkMapEntryEvent() error {
 	runtime := scripting.NewRuntime(scripting.Config{Enabled: true})
-	if err := runtime.LoadString(`RegisterMapEvent(530, 21, function(event, map, player) return event + map:GetMapId() + player:GetInstanceId() end)`); err != nil {
+	if err := runtime.LoadString(`RegisterServerEvent(21, function(event, map, player) return event + map:GetMapId() + player:GetInstanceId() end)`); err != nil {
 		return err
 	}
 	mapObject := &scripting.Object{Type: "Map", Fields: map[string]any{"MapId": uint32(530), "InstanceId": uint32(4)}}
 	playerObject := &scripting.Object{Type: "Player", Fields: map[string]any{"MapId": uint32(530), "InstanceId": uint32(7)}}
-	values, err := runtime.TriggerMapEvent(context.Background(), 530, scripting.MapEventOnPlayerEnter, mapObject, playerObject)
+	values, err := runtime.TriggerServerEvent(context.Background(), scripting.ServerEventMapPlayerEnter, mapObject, playerObject)
 	if err != nil {
 		return err
 	}

@@ -1909,10 +1909,9 @@ func (s *session) sendQuestgiverStatusMultiple(ctx context.Context) bool {
 	if s == nil || s.server == nil || s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return s.write(uint16(protocol.OpcodeSMSG_QUESTGIVER_STATUS_MULTIPLE), []byte{0, 0, 0, 0}, true) == nil
 	}
-	distance := float64(s.server.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 150
-	}
+	// C++ sweeps m_clientGUIDs, bounded by the map visibility
+	// range; the DB sweep uses the same bound.
+	distance := s.server.visibilityRangeForMap(s.player.Map)
 	rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0)
 		FROM creature AS c JOIN creature_template AS t ON t.entry = c.id
 		WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?

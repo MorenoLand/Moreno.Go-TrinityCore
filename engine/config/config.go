@@ -107,6 +107,8 @@ type Config struct {
 	RateMoveSpeedSet                        bool    // Rate.MoveSpeed was set explicitly (an explicit 0 is kept, World.cpp:598)
 	GMFreezeAuraDuration                    uint32
 	EnableMmaps                             bool
+	DisableVmapLOS                          bool // vmap.enableLOS inverted (World.cpp:1391, default enabled; zero value keeps vmaps on)
+	DisableVmapHeight                       bool // vmap.enableHeight inverted (World.cpp:1392, default enabled)
 	MaxGroupXPDistance                      float64
 	XPRateKill                              float64
 	XPRateQuest                             float64
@@ -179,6 +181,7 @@ type Config struct {
 	DeathSicknessLevel                      uint32
 	DeathBonesWorld                         bool
 	DeathBonesBattleground                  bool
+	RespawnMinCheckIntervalMS               int // Respawn.MinCheckIntervalMS (World.cpp:1318, default 5000)
 	RespawnDynamicMode                      int // Respawn.DynamicMode (World.cpp:1319)
 	RespawnDynamicEscortNPC                 bool
 	RespawnDynamicRateCreature              float64
@@ -465,6 +468,7 @@ func Default() Config {
 	c.AutoBalance.DebugLevel = 2
 	c.AutoBalance.PlayerChangeNotify = true
 	c.AutoBalance.MinHPModifier = 0.1
+	c.RespawnMinCheckIntervalMS = 5000
 	// Respawn.Dynamic* defaults (World.cpp:1319-1357): mode 0 (off) and
 	// escort off are the zero values; rates/minimums default to 10.
 	c.RespawnDynamicRateCreature = 10
@@ -486,6 +490,7 @@ func Load(path string) (Config, error) {
 	c := Default()
 	c.seenKeys = map[string]struct{}{}
 	if path == "" {
+		c.clampVisibilityDistances()
 		c.clampStartValues()
 		c.finalizeAutoBalance()
 		return c, nil
@@ -536,9 +541,29 @@ func Load(path string) (Config, error) {
 	if c.RespawnDynamicRateGameObject < 0 {
 		c.RespawnDynamicRateGameObject = 10
 	}
+	c.clampVisibilityDistances()
 	c.clampStartValues()
 	c.finalizeAutoBalance()
 	return c, nil
+}
+
+// clampVisibilityDistances mirrors World::LoadConfigSettings
+// (World.cpp:1250-1286): each Visibility.Distance.* value clamps into
+// [45*Rate.Creature.Aggro, MAX_VISIBILITY_DISTANCE] and the server
+// runs — an out-of-range value is never a startup error.
+func (c *Config) clampVisibilityDistances() {
+	min := 45 * c.RateCreatureAggro
+	clamp := func(v *float64) {
+		if *v < min {
+			*v = min
+		}
+		if *v > 533.3333 {
+			*v = 533.3333
+		}
+	}
+	clamp(&c.VisibilityDistanceContinents)
+	clamp(&c.VisibilityDistanceInstances)
+	clamp(&c.VisibilityDistanceBGArenas)
 }
 
 // finalizeAutoBalance mirrors the default cascade in
@@ -1240,8 +1265,12 @@ func (c *Config) set(key, value string) error {
 		return nil
 	case "GM.FreezeAuraDuration":
 		return setUint32(&c.GMFreezeAuraDuration, key, value)
-	case "EnableMmaps":
+	case "EnableMmaps", "mmap.enablePathFinding":
 		return setBool(&c.EnableMmaps, key, value)
+	case "vmap.enableLOS":
+		return setBoolInverted(&c.DisableVmapLOS, key, value)
+	case "vmap.enableHeight":
+		return setBoolInverted(&c.DisableVmapHeight, key, value)
 	case "MaxGroupXPDistance":
 		return setFloat64(&c.MaxGroupXPDistance, key, value)
 	case "Rate.XP.Kill":
@@ -1380,6 +1409,8 @@ func (c *Config) set(key, value string) error {
 		return setBool(&c.DeathBonesWorld, key, value)
 	case "Death.Bones.BattlegroundOrArena":
 		return setBool(&c.DeathBonesBattleground, key, value)
+	case "Respawn.MinCheckIntervalMS":
+		return setInt(&c.RespawnMinCheckIntervalMS, key, value)
 	case "Respawn.DynamicMode":
 		return setInt(&c.RespawnDynamicMode, key, value)
 	case "Respawn.DynamicEscortNPC":
@@ -1673,6 +1704,18 @@ func setBool(dst *bool, key, value string) error {
 	return nil
 }
 
+// setBoolInverted stores the negation, for config keys whose C++
+// default is enabled (vmap.enableLOS/enableHeight): the zero value
+// then means enabled, matching a config that never sets the key.
+func setBoolInverted(dst *bool, key, value string) error {
+	b, err := strconv.ParseBool(value)
+	if err != nil {
+		return fmt.Errorf("%s must be boolean: %w", key, err)
+	}
+	*dst = !b
+	return nil
+}
+
 func setUint32(dst *uint32, key, value string) error {
 	n, err := strconv.ParseUint(value, 10, 32)
 	if err != nil {
@@ -1797,15 +1840,6 @@ func (c Config) Validate() error {
 	}
 	if c.NPCBots.DamagePhysicalMultiplier < 0.1 || c.NPCBots.DamagePhysicalMultiplier > 10 || c.NPCBots.DamageSpellMultiplier < 0.1 || c.NPCBots.DamageSpellMultiplier > 10 || c.NPCBots.HealingMultiplier < 0.1 || c.NPCBots.HealingMultiplier > 10 {
 		return errors.New("NpcBot damage and healing multipliers must be between 0.1 and 10")
-	}
-	if c.VisibilityDistanceContinents <= 0 || c.VisibilityDistanceContinents > 1000 {
-		return errors.New("Visibility.Distance.Continents must be between 0 and 1000")
-	}
-	if c.VisibilityDistanceInstances <= 0 || c.VisibilityDistanceInstances > 1000 {
-		return errors.New("Visibility.Distance.Instances must be between 0 and 1000")
-	}
-	if c.VisibilityDistanceBGArenas <= 0 || c.VisibilityDistanceBGArenas > 1000 {
-		return errors.New("Visibility.Distance.BGArenas must be between 0 and 1000")
 	}
 	return nil
 }

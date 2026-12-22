@@ -9276,7 +9276,27 @@ func (s *session) triggerMapEntryEvent(ctx context.Context) {
 		return
 	}
 	mapObject := scripting.NewMapObject(s.player.Map, s.player.InstanceID, s.server.mapLive(s.player.Map, s.player.InstanceID))
-	if _, err := s.server.Features.Scripts.TriggerMapEvent(ctx, s.player.Map, scripting.MapEventOnPlayerEnter, mapObject, s.luaPlayer()); err != nil {
+	// MAP_EVENT_ON_CREATE (17) fires from the Map ctor
+	// (Map.cpp:306, ServerHooks.cpp:324-329); Go has no ctor moment,
+	// so it fires once per (map, instance) at first player entry,
+	// ahead of the enter event. MAP_EVENT_ON_DESTROY (18) has no
+	// unload moment and stays unfired.
+	s.server.instanceAdmissionMu.Lock()
+	if s.server.mapCreated == nil {
+		s.server.mapCreated = make(map[instanceAdmissionKey]struct{})
+	}
+	key := instanceAdmissionKey{MapID: s.player.Map, InstanceID: s.player.InstanceID}
+	_, created := s.server.mapCreated[key]
+	if !created {
+		s.server.mapCreated[key] = struct{}{}
+	}
+	s.server.instanceAdmissionMu.Unlock()
+	if !created {
+		if _, err := s.server.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventMapCreate, mapObject); err != nil {
+			s.debug("lua map create event failed", "map", s.player.Map, "instance", s.player.InstanceID, "error", err)
+		}
+	}
+	if _, err := s.server.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventMapPlayerEnter, mapObject, s.luaPlayer()); err != nil {
 		s.debug("lua map entry event failed", "map", s.player.Map, "instance", s.player.InstanceID, "error", err)
 	}
 }
@@ -9291,7 +9311,7 @@ func (s *session) triggerMapLeaveEvent(ctx context.Context, mapID, instanceID ui
 		return
 	}
 	mapObject := scripting.NewMapObject(mapID, instanceID, s.server.mapLive(mapID, instanceID))
-	if _, err := s.server.Features.Scripts.TriggerMapEvent(ctx, mapID, scripting.MapEventOnPlayerLeave, mapObject, s.luaPlayer()); err != nil {
+	if _, err := s.server.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventMapPlayerLeave, mapObject, s.luaPlayer()); err != nil {
 		s.debug("lua map leave event failed", "map", mapID, "instance", instanceID, "error", err)
 	}
 }

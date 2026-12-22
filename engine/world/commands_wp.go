@@ -128,6 +128,17 @@ func (s *session) playerSpawnMode() uint32 {
 	if s == nil || s.player == nil {
 		return 0
 	}
+	// Map::i_spawnMode is frozen at map creation (Map.cpp:280); inside
+	// a live instance the instance row's difficulty is that value, so
+	// toggling the player's difficulty setting mid-instance does not
+	// move it. Missing rows fall through to the setting.
+	if s.player.InstanceID != 0 && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+		var difficulty int64
+		if err := s.server.CharactersStore.DB.QueryRowContext(context.Background(),
+			"SELECT difficulty FROM instance WHERE id = ?", s.player.InstanceID).Scan(&difficulty); err == nil && difficulty >= 0 && difficulty <= 30 {
+			return uint32(difficulty)
+		}
+	}
 	if raidMapID(s.server, s.player.Map) {
 		return uint32(s.player.RaidDifficulty)
 	}

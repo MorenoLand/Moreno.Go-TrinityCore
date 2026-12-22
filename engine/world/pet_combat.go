@@ -2803,15 +2803,15 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 
 	// PetAI::NeedToStop owner-distance arm (PetAI.cpp:575-578): a pet stops
 	// attacking when it strays beyond the owner's visibility range minus 10
-	// yards. C++ GetVisibilityRange on continents is 100 (ObjectDefines.h:35),
-	// matching Go's VisibilityDistanceContinents default; the per-map-type
-	// C++ ranges (instances/BGs) have no Go config analog. The charmed-victim
-	// arm (PetAI.cpp:572-573) and the validity arm (:580) run above this
-	// block, ahead of the distance check as in C++ NeedToStop's order.
+	// yards. The owner is a player, so GetVisibilityRange is the map
+	// range (Object.cpp:1534-1542; Map::InitVisibilityDistance by map
+	// type, Map.cpp:308-313). The charmed-victim arm (PetAI.cpp:572-573)
+	// and the validity arm (:580) run above this block, ahead of the
+	// distance check as in C++ NeedToStop's order.
 	if owner != nil {
 		visRange := float32(100)
-		if s != nil && s.Config.VisibilityDistanceContinents > 0 {
-			visRange = float32(s.Config.VisibilityDistanceContinents)
+		if s != nil {
+			visRange = float32(s.visibilityRangeForMap(owner.Map))
 		}
 		if ownerDist := float32(distance3D(owner.X, owner.Y, owner.Z, motion.X, motion.Y, motion.Z)); ownerDist >= visRange-10.0 {
 			// PetAI::StopAttack (PetAI.cpp:583-601): clear the victim and

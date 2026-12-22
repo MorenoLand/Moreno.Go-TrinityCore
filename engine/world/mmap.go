@@ -36,9 +36,12 @@
 //     bytes past the header); only the header's magic, mmap version and
 //     size are validated, never its dtVersion, matching C++.
 //
-// Unwired callers (faithful manager, no fabricated driver): no Go Map/Grid
-// driver exists for Map::LoadMMap / Map::UnloadGrid (Map.cpp:167-175, 1722),
-// so nothing calls LoadMap/UnloadMap yet; no Map.dbc enumeration exists
+// Driver: Go has no Map/Grid creation moment for Map::LoadMMap
+// (Map.cpp:167-179), so tiles load lazily at the points C++ grid
+// presence would already have loaded them — PathGenerator start/dest
+// (pathgenerator.go) and the .mmap command arms (commands_mmaps.go)
+// call loadMMapTile. Map::UnloadGrid (Map.cpp:1722) has no twin:
+// loaded tiles stay for the server's life. No Map.dbc enumeration exists
 // for World::LoadDBCStores' InitializeThreadUnsafe call (World.cpp:1620-1626),
 // so the manager starts in thread-safe mode with no pre-registered ids and
 // registers maps lazily on first loadMapData, exactly the C++ thread-safe
@@ -193,6 +196,24 @@ func (s *Server) mmapManager() *MMapManager {
 		s.mmaps = newMMapManager(s.Config.GameDataDir)
 	}
 	return s.mmaps
+}
+
+// loadMMapTile mirrors Map::LoadMMap (Map.cpp:167-179) at a world
+// position: the DisableMgr::IsPathfindingEnabled gate, then the tile
+// load with the grid coords flipped once (EnsureGridCreated_i,
+// Map.cpp:514-518: gx = 63 - gridX), matching the .map/.vmtile
+// loaders. Duplicate or missing tiles report false from LoadMap and
+// are not errors here, exactly as C++ only logs the result.
+func (s *Server) loadMMapTile(mapID uint32, x, y float32) {
+	if s == nil || !s.mmapPathfindingEnabled(mapID) {
+		return
+	}
+	gridX := int(float64(x)/terrainGridSize + terrainCenterGrid)
+	gridY := int(float64(y)/terrainGridSize + terrainCenterGrid)
+	if gridX < 0 || gridX >= 64 || gridY < 0 || gridY >= 64 {
+		return
+	}
+	s.mmapManager().LoadMap(mapID, int32(63-gridX), int32(63-gridY))
 }
 
 // InitializeThreadUnsafe mirrors MMapManager::InitializeThreadUnsafe

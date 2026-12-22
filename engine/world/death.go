@@ -924,10 +924,10 @@ func (s *Server) expireCorpseBones(ctx context.Context) int {
 }
 
 func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState, phaseMask uint32) (*protocol.Packet, int, error) {
-	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil || s.Config.VisibilityDistanceContinents <= 0 {
+	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return nil, 0, nil
 	}
-	distance := float64(s.Config.VisibilityDistanceContinents)
+	distance := s.visibilityRangeForMap(state.Map)
 	// Reference Map::LoadCorpseData (Map.cpp:4551-4583) scopes the map's
 	// corpse grid by (mapId, instanceId): corpses from another dungeon
 	// instance of the same map are never visible.

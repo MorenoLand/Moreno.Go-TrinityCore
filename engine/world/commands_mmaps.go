@@ -85,6 +85,9 @@ func (s *session) handleCmdMMap(ctx context.Context, args []string) bool {
 		}
 		return false
 	}
+	// Map::LoadMMap twin: the player's grid presence loads the
+	// current tile in C++ before any .mmap arm reads the mesh.
+	s.server.loadMMapTile(s.player.Map, s.player.X, s.player.Y)
 	switch sub {
 	case "loadedtiles":
 		return s.handleMmapLoadedTilesCommand(ctx)

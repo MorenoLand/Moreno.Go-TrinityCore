@@ -3630,6 +3630,14 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
 	}
+	// Map::_respawnCheckTimer (Map.cpp:784-790, ctor 0 at :285): the
+	// first update processes, then checks run at most every
+	// Respawn.MinCheckIntervalMS. C++ timers are per map; Go's single
+	// sweep takes one global gate.
+	if interval := time.Duration(s.Config.RespawnMinCheckIntervalMS) * time.Millisecond; interval > 0 && !s.lastRespawnCheck.IsZero() && now.Sub(s.lastRespawnCheck) < interval {
+		return
+	}
+	s.lastRespawnCheck = now
 	s.motionMu.Lock()
 	due := make([]creatureRespawn, 0, 8)
 	type instanceRespawn struct {

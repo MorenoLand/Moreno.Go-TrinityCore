@@ -191,10 +191,9 @@ func (s *session) sendTaxiNodeStatusMultiple(ctx context.Context) bool {
 	if s == nil || s.server == nil || s.player == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.Data == nil {
 		return true
 	}
-	distance := float64(s.server.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 150
-	}
+	// C++ sweeps m_clientGUIDs (Player.cpp:21770-21772), bounded by
+	// the map visibility range; the DB sweep uses the same bound.
+	distance := s.server.visibilityRangeForMap(s.player.Map)
 	var selectArgs []any
 	npcFlagExpr := "0"
 	if flagClause, ok := s.server.gameEventNPCFlagClause(ctx, &selectArgs); ok {

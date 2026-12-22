@@ -60,8 +60,6 @@ const (
 	PlayerEventQuestStatusChange = 40 // OnQuestStatusChange fires from Player::AddQuest/RewardQuest/SetQuestStatus/quest-abandon/EffectQuestClear (ScriptMgr.cpp:2194); Hooks.h marks 40 UNUSED and ScriptMgr::OnQuestStatusChange is PlayerScript-only (no Eluna call), so Go event 40 is a custom extension surfacing that hook to Lua as (event, player, questId), void
 	PlayerEventMoneyLimit        = 41 // OnMoneyLimit fires from Player::ModifyMoney (Player.cpp:22836) when a gain would exceed MAX_MONEY_AMOUNT; Hooks.h marks 41 UNUSED and ScriptMgr::OnPlayerMoneyLimit is PlayerScript-only (no Eluna call, ScriptMgr.cpp:2021-2025), so Go event 41 is a custom extension surfacing that hook to Lua as (event, player, amount), void
 	PlayerEventCommand           = 42
-	MapEventOnPlayerEnter        = 21
-	MapEventOnPlayerLeave        = 22
 )
 
 // Eluna GuildEvents contract for RegisterGuildEvent. Numbering is the
@@ -279,6 +277,22 @@ const (
 	// map has no materialized update at all, so it never fires (the
 	// same scope rule as updateInstanceScriptTicks).
 	ServerEventMapUpdate = 23
+	// ServerEventMapCreate/Destroy are MAP_EVENT_ON_CREATE/DESTROY
+	// (LuaEngine/Hooks.h:126-127 = 17/18, args (event, map)):
+	// ServerHooks.cpp:324-336 fires them from ScriptMgr::OnCreateMap
+	// (Map ctor, Map.cpp:306) and OnDestroyMap (Map dtor,
+	// Map.cpp:87) into ServerEventBindings. Go has no Map ctor/dtor
+	// moment: create fires once per (map, instance) at first player
+	// entry (triggerMapEntryEvent); destroy has no unload moment
+	// and stays unfired.
+	ServerEventMapCreate  = 17
+	ServerEventMapDestroy = 18
+	// ServerEventMapPlayerEnter/Leave are MAP_EVENT_ON_PLAYER_ENTER/
+	// LEAVE (LuaEngine/Hooks.h:130-131 = 21/22, args (event, map,
+	// player)): ServerHooks.cpp:338-352, ServerEventBindings — not
+	// the RegisterMapEvent instance bindings.
+	ServerEventMapPlayerEnter = 21
+	ServerEventMapPlayerLeave = 22
 	// ServerEventGameEventStart is GAME_EVENT_START
 	// (LuaEngine/Hooks.h:155 = 34, args (event, gameeventid)):
 	// GameEventMgr::StartEvent fires it via Eluna::OnGameEventStart
