@@ -756,7 +756,7 @@ func (s *Server) groupMemberOutOfRange(owner, target *session) bool {
 		ownerReach = 1.5
 	}
 	return distance2D(target.player.X, target.player.Y,
-		owner.player.X, owner.player.Y) > sightRange+float64(memberReach+ownerReach)
+		owner.player.X, owner.player.Y) >= sightRange+float64(memberReach+ownerReach)
 }
 
 // sendGroupStatsToOutOfRange mirrors Group::UpdatePlayerOutOfRange

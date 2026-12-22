@@ -8752,18 +8752,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return []any{mounted}, nil
 	}
-	// IsWithinLOS is WorldObject::IsWithinLOSInMap (Object.cpp:1272-1284):
-	// IsInMap(target) (same map AND instance — the C++ compares Map
-	// pointers) && the eye-to-target segment clears terrain via the
-	// default (aggro/assist/melee) LOS form — hasLineOfSight, i.e.
-	// hasLineOfSightFlags(..., ignoreM2=false) (the M2-ignore form is
-	// spell-CheckCast-only, Spell.cpp:5394). C++ adds the target's
-	// collision height and shoots from the collision-height eye point
-	// (players) or the hit-sphere point (creatures); the bridge uses
-	// raw motion positions on both ends, the same shape as every other
-	// hasLineOfSight caller in the tree (chain/area/pet/item legs).
-	// The target may be a creature/player object or a raw GUID; an
-	// unknown or non-live target is false (C++ IsInMap fails).
+	// IsWithinLOS is WorldObject::IsWithinLOSInMap
+	// (Object.cpp:1272-1296): IsInMap(target) (same map AND
+	// instance — the C++ compares Map pointers) and the
+	// collision-height / hit-sphere segment
+	// (isWithinLOSInMapPoints) clears the default-checks LOS —
+	// hasLineOfSight, i.e. hasLineOfSightFlags(...,
+	// ignoreM2=false); the M2-ignore form is spell-CheckCast-only
+	// (Spell.cpp:5394). Collision heights resolve the DBC model
+	// data with the default fallback. The target may be a
+	// creature/player object or a raw GUID; an unknown or
+	// non-live target is false (C++ IsInMap fails). A gameobject
+	// target has no resolver here and reads false.
 	methods["IsWithinLOS"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return nil, fmt.Errorf("IsWithinLOS requires a target")
@@ -8773,20 +8773,29 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return []any{false}, nil
 		}
 		s.motionMu.Lock()
-		mx, my, mz := motion.X, motion.Y, motion.Z
+		origin := losEndpoint{x: motion.X, y: motion.Y, z: motion.Z, collision: terrainDefaultCollisionHeight, reach: motion.combatReachOrDefault()}
+		if h, found := creatureCollisionHeightFor(s, motion); found {
+			origin.collision = h
+		}
 		mmap, miid := motion.Map, motion.InstanceID
 		s.motionMu.Unlock()
-		var tx, ty, tz float32
+		var target losEndpoint
 		var tmap, tiid uint32
 		found := false
 		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
-			tx, ty, tz = sess.player.X, sess.player.Y, sess.player.Z
+			target = losEndpoint{x: sess.player.X, y: sess.player.Y, z: sess.player.Z, collision: terrainDefaultCollisionHeight, reach: miscPlayerCombatReach(sess.player), isPlayer: true}
+			if h, ok, err := playerCollisionHeightFor(sess); err == nil && ok {
+				target.collision = h
+			}
 			tmap, tiid = sess.player.Map, sess.player.InstanceID
 			found = true
 		} else {
 			s.motionMu.Lock()
 			if m := s.findCreatureMotionLocked(mmap, miid, guid); m != nil {
-				tx, ty, tz = m.X, m.Y, m.Z
+				target = losEndpoint{x: m.X, y: m.Y, z: m.Z, collision: terrainDefaultCollisionHeight, reach: m.combatReachOrDefault()}
+				if h, found := creatureCollisionHeightFor(s, m); found {
+					target.collision = h
+				}
 				tmap, tiid = m.Map, m.InstanceID
 				found = true
 			}
@@ -8795,7 +8804,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if !found || tmap != mmap || tiid != miid {
 			return []any{false}, nil
 		}
-		return []any{s.hasLineOfSight(mmap, mx, my, mz, tx, ty, tz)}, nil
+		return []any{s.isWithinLOSInMapPoints(mmap, origin, target)}, nil
 	}
 	// SetImmuneToAll is Unit::SetImmuneToAll (Unit.cpp:8440) via the
 	// Creature override (Creature.h:124: keepCombat =
@@ -9711,6 +9720,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		"InstanceId":  motion.InstanceID,
 		"InWorld":     true,
 		"CombatReach": motion.combatReachOrDefault(),
+		"PhaseMask":   motion.PhaseMask,
 	}, Methods: methods}
 }
 

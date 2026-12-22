@@ -1287,6 +1287,78 @@ func (s *Server) hasLineOfSight(mapID uint32, x1, y1, z1, x2, y2, z2 float32) bo
 	return s.hasLineOfSightFlags(mapID, x1, y1, z1, x2, y2, z2, false)
 }
 
+// losEndpoint is one WorldObject end of an IsWithinLOS /
+// IsWithinLOSInMap test: position plus the GetCollisionHeight /
+// GetCombatReach values the C++ arms read (0 for non-unit objects,
+// Object.h:313/537).
+type losEndpoint struct {
+	x, y, z   float32
+	collision float32
+	reach     float32
+	isPlayer  bool
+}
+
+// hitSpherePointForXYZ mirrors WorldObject::GetHitSpherePointFor
+// (Object.cpp:1243-1250) xyz leg: the eye point (position +
+// collision height) stepped toward dest by
+// min(exactDist(dest, position), combatReach) along the
+// direction-or-zero. The returned Position's absolute-angle leg has
+// no Go caller and stays unmodeled.
+func hitSpherePointForXYZ(e losEndpoint, dx, dy, dz float32) (float32, float32, float32) {
+	ex, ey, ez := e.x, e.y, e.z+e.collision
+	vx, vy, vz := dx-ex, dy-ey, dz-ez
+	length := float32(math.Sqrt(float64(vx*vx + vy*vy + vz*vz)))
+	if length == 0 {
+		return ex, ey, ez
+	}
+	ddx, ddy, ddz := dx-e.x, dy-e.y, dz-e.z
+	step := float32(math.Sqrt(float64(ddx*ddx + ddy*ddy + ddz*ddz)))
+	if e.reach < step {
+		step = e.reach
+	}
+	return ex + vx/length*step, ey + vy/length*step, ez + vz/length*step
+}
+
+// isWithinLOSXYZ mirrors WorldObject::IsWithinLOS(x, y, z)
+// (Object.cpp:1252-1270) for an in-world origin: the dest z rises
+// by the origin's collision height, the origin shoots from its eye
+// point (players) or hit-sphere point, and the segment runs the
+// default-checks LOS (VMAP leg; the GOBJECT dynamic-tree leg and
+// the phase-mask leg have no Go model — hasLineOfSightFlags).
+func (s *Server) isWithinLOSXYZ(mapID uint32, origin losEndpoint, x, y, z float32) bool {
+	z += origin.collision
+	var ox, oy, oz float32
+	if origin.isPlayer {
+		ox, oy, oz = origin.x, origin.y, origin.z+origin.collision
+	} else {
+		ox, oy, oz = hitSpherePointForXYZ(origin, x, y, z)
+	}
+	return s.hasLineOfSight(mapID, ox, oy, oz, x, y, z)
+}
+
+// isWithinLOSInMapPoints mirrors WorldObject::IsWithinLOSInMap
+// (Object.cpp:1272-1296) once IsInMap has passed: a player target's
+// z rises by the ORIGIN's collision height (the C++ arm reads the
+// unqualified GetCollisionHeight, Object.cpp:1279), a non-player
+// target shoots from its hit-sphere point toward the origin eye,
+// and the origin mirrors that against the target. Same dynamic-tree
+// / phase residual as isWithinLOSXYZ.
+func (s *Server) isWithinLOSInMapPoints(mapID uint32, origin, target losEndpoint) bool {
+	var tx, ty, tz float32
+	if target.isPlayer {
+		tx, ty, tz = target.x, target.y, target.z+origin.collision
+	} else {
+		tx, ty, tz = hitSpherePointForXYZ(target, origin.x, origin.y, origin.z+origin.collision)
+	}
+	var ox, oy, oz float32
+	if origin.isPlayer {
+		ox, oy, oz = origin.x, origin.y, origin.z+origin.collision
+	} else {
+		ox, oy, oz = hitSpherePointForXYZ(origin, target.x, target.y, target.z+target.collision)
+	}
+	return s.hasLineOfSight(mapID, ox, oy, oz, tx, ty, tz)
+}
+
 // sweepNearPointLOS is the WorldObject::GetNearPoint LoS walk
 // (Object.cpp:3272-3309): the first point is GetNearPoint2D at
 // absAngle (radius already folds both combat reaches, the caller's

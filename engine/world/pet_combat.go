@@ -2114,7 +2114,7 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 	consider := func(guid uint64, level uint32, targetDetected int32, targetReach, x, y, z float32) {
 		aggroRange := creatureAggroRange(pet, level, ownDetect, targetDetected)
 		dist := float32(distance3D(x, y, z, pet.X, pet.Y, pet.Z))
-		if dist > aggroRange+pet.combatReachOrDefault()+targetReach || (bestGUID != 0 && dist >= bestDist) {
+		if dist >= aggroRange+pet.combatReachOrDefault()+targetReach || (bestGUID != 0 && dist >= bestDist) {
 			return
 		}
 		if !s.hasLineOfSight(pet.Map, pet.X, pet.Y, pet.Z, x, y, z) {

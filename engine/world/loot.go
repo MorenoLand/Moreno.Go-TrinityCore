@@ -1167,6 +1167,7 @@ func lootHasItemForViewer(loot *activeLootState, viewerGUID uint64) bool {
 // INTERACTION_DISTANCE) (Object.cpp:1147): the 5.0-yard interaction check
 // adds both combat reaches (Object.cpp:1149-1152), so a large creature stays
 // lootable from farther out than a flat 5.0 center-distance check allows.
+// The bound is strict < (Position::IsInDist, Position.h:146-148).
 func withinLootDistance(s *session, target combatTarget) bool {
 	targetReach := float64(target.CombatReach)
 	if targetReach <= 0 {
@@ -1176,7 +1177,7 @@ func withinLootDistance(s *session, target combatTarget) bool {
 	if s != nil && s.player != nil && s.player.CombatReach > 0 {
 		playerReach = float64(s.player.CombatReach)
 	}
-	return distance3D(s.player.X, s.player.Y, s.player.Z, target.X, target.Y, target.Z) <= 5.0+playerReach+targetReach
+	return distance3D(s.player.X, s.player.Y, s.player.Z, target.X, target.Y, target.Z) < 5.0+playerReach+targetReach
 }
 
 // sendLootReleaseResponse mirrors Player::SendLootRelease (Player.cpp:8519):

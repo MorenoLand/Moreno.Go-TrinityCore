@@ -6145,8 +6145,12 @@ func playerVehicleEntryAllowed(player, target *session) bool {
 	if player.player.Map != target.player.Map || player.player.InstanceID != target.player.InstanceID {
 		return false
 	}
-	interactionDistance := 5.0 // INTERACTION_DISTANCE, flat (ObjectDefines.h:24); no combat-reach fold.
-	return distance3D(player.player.X, player.player.Y, player.player.Z, target.player.X, target.player.Y, target.player.Z) <= interactionDistance
+	// VehicleHandler.cpp:141: IsWithinDistInMap(_player,
+	// INTERACTION_DISTANCE) — both combat reaches fold into the
+	// bound and the test is strict < (Object.cpp:1238-1241,
+	// Position.h:146-148).
+	interactionDistance := 5.0 + float64(miscPlayerCombatReach(player.player)) + float64(miscPlayerCombatReach(target.player))
+	return distance3D(player.player.X, player.player.Y, player.player.Z, target.player.X, target.player.Y, target.player.Z) < interactionDistance
 }
 
 // handleRequestVehicleExit processes CMSG_REQUEST_VEHICLE_EXIT (0x476).

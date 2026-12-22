@@ -6358,7 +6358,7 @@ func (srv *Server) nextRaidMemberOrPetGUID(h raidProcHolder, radius float32) uin
 	anchor := h.anchor
 	holderIsAnchor := h.guid == anchor.playerGUID
 	within := func(x, y, z, reach float32) bool {
-		return distance3D(h.x, h.y, h.z, x, y, z) <= float64(radius)+float64(h.reach)+float64(reach)
+		return distance3D(h.x, h.y, h.z, x, y, z) < float64(radius)+float64(h.reach)+float64(reach)
 	}
 	// Duel opponent (Object.cpp:2749-2751): both duel teams stamped.
 	var duelOpponent uint64

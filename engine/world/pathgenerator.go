@@ -284,17 +284,8 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 	// under auraMu, which the MoveFall precedent keeps out from under
 	// motionMu — a scale- or mount-aura'd creature keeps its un-aura'd
 	// height here. A failed lookup keeps the default.
-	if srv != nil && srv.Data != nil {
-		scale := m.BaseScale
-		if m.ScriptScaleKnown {
-			scale = m.ScriptScale
-		}
-		if scale < 0.01 {
-			scale = 0.01
-		}
-		if h, found, err := srv.Data.CollisionHeight(m.Mount, m.NativeDisplayID, m.UnitFlags&0x08000000 != 0, scale); err == nil && found {
-			snap.collisionHeight = h
-		}
+	if h, found := creatureCollisionHeightFor(srv, m); found {
+		snap.collisionHeight = h
 	}
 	if srv != nil {
 		snap.inWater = srv.mapIsInWater(m.Map, m.X, m.Y, m.Z)
@@ -352,6 +343,27 @@ func newPlayerPathSource(sess *session) pathGeneratorSource {
 		}
 	}
 	return snap
+}
+
+// creatureCollisionHeightFor is the Unit::GetCollisionHeight
+// (Unit.cpp:14122-14146) DBC resolution for a creature motion at
+// its live scale (script scale while known, else the template
+// base, floored at 0.01), mounted branch on UNIT_FLAG_MOUNT. The
+// aura-scale fold and mount-aura leg stay out (see
+// newCreaturePathSource); found=false keeps the caller's default.
+func creatureCollisionHeightFor(srv *Server, m *creatureMotion) (float32, bool) {
+	if srv == nil || srv.Data == nil || m == nil {
+		return 0, false
+	}
+	scale := m.BaseScale
+	if m.ScriptScaleKnown {
+		scale = m.ScriptScale
+	}
+	if scale < 0.01 {
+		scale = 0.01
+	}
+	h, found, err := srv.Data.CollisionHeight(m.Mount, m.NativeDisplayID, m.UnitFlags&0x08000000 != 0, scale)
+	return h, err == nil && found
 }
 
 // playerCollisionHeightFor is the sendPlayerCollisionHeight lookup

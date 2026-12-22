@@ -308,7 +308,7 @@ func (s *session) handleWhoIs(ctx context.Context, payload []byte) bool {
 func inspectWithinDistance(requester, target *playerState) bool {
 	dx := float64(requester.X - target.X)
 	dy := float64(requester.Y - target.Y)
-	return math.Sqrt(dx*dx+dy*dy) <= inspectDistance+inspectCombatReach(requester)+inspectCombatReach(target)
+	return math.Sqrt(dx*dx+dy*dy) < inspectDistance+inspectCombatReach(requester)+inspectCombatReach(target)
 }
 
 func inspectCombatReach(p *playerState) float64 {

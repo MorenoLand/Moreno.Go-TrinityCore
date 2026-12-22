@@ -86,8 +86,13 @@ type luaRangeOrigin struct {
 	instance uint32
 	x, y, z  float32
 	reach    float32
-	phase    uint32
-	selfGUID uint64
+	// collision/isPlayer feed the IsWithinLoS endpoint
+	// (Object.cpp:1252-1296); a gameobject origin carries the
+	// WorldObject defaults (0, false).
+	collision float32
+	isPlayer  bool
+	phase     uint32
+	selfGUID  uint64
 	// unit is the origin's unit for hostility, or nil for an
 	// ownerless gameobject origin (reads not-hostile).
 	unit *luaRangeUnit
@@ -122,6 +127,10 @@ func (srv *Server) luaRangeOriginForMotion(motion *creatureMotion) luaRangeOrigi
 	origin.mapID, origin.instance = motion.Map, motion.InstanceID
 	origin.x, origin.y, origin.z = motion.X, motion.Y, motion.Z
 	origin.reach = float32(motion.combatReachOrDefault())
+	origin.collision = terrainDefaultCollisionHeight
+	if h, found := creatureCollisionHeightFor(srv, motion); found {
+		origin.collision = h
+	}
 	origin.phase = luaRangePhase(motion.PhaseMask)
 	origin.selfGUID = motion.GUID
 	origin.unit = &luaRangeUnit{motion: motion, faction: motion.Faction, alive: motion.Health > 0}
@@ -139,6 +148,11 @@ func (s *session) luaRangeOriginForPlayer() luaRangeOrigin {
 	origin.x, origin.y, origin.z = s.player.X, s.player.Y, s.player.Z
 	if s.player.CombatReach > 0 {
 		origin.reach = s.player.CombatReach
+	}
+	origin.isPlayer = true
+	origin.collision = terrainDefaultCollisionHeight
+	if h, found, err := playerCollisionHeightFor(s); err == nil && found {
+		origin.collision = h
 	}
 	origin.phase = luaRangePhase(s.currentPlayerPhaseMask())
 	origin.selfGUID = s.playerGUID
@@ -691,23 +705,26 @@ func luaRangeMethods(srv *Server, origin func() luaRangeOrigin) map[string]scrip
 	}
 	// IsWithinLoS is WorldObject::IsWithinLOS (WorldObjectMethods.h:932,
 	// Object.cpp:1252/1272): the object form runs IsWithinLOSInMap (a
-	// target on another map reads false, following the generic IsInMap
-	// map-equality precedent), the xyz form runs IsWithinLOS. Both
-	// raycast through Server.hasLineOfSight, the default M2-kept VMap
-	// form matching C++'s default ignoreFlags. DELTAS: no collision-
-	// height offset on either end (C++ adds GetCollisionHeight and
-	// hit-sphere points), no dynamic-tree check, no phase-mask check —
-	// the raw-position model the spell LOS arms use. A target object
-	// without position fields reads 0,0,0, the objectFloat convention.
-	// No in-tree Lua callers since Sweeping Strikes moved to the
-	// SelectNearbyTarget bridge (spell_warrior.lua); the creature
-	// surface twin is IsWithinLOS (lua_creature_events.go), which
+	// target on another map/instance reads false, the IsInMap leg),
+	// the xyz form runs IsWithinLOS. Both shoot the collision-height
+	// / hit-sphere segment (isWithinLOSXYZ /
+	// isWithinLOSInMapPoints) through the default M2-kept VMap form
+	// matching C++'s default ignoreFlags; the GOBJECT dynamic-tree
+	// and phase-mask legs have no Go model. Target collision height
+	// resolves live by GUID (player/creature), else the default for
+	// unit types and 0 for gameobjects/corpse; target reach rides
+	// the CombatReach field. A target object without position
+	// fields reads 0,0,0, the objectFloat convention. No in-tree Lua
+	// callers since Sweeping Strikes moved to the SelectNearbyTarget
+	// bridge (spell_warrior.lua); the creature surface twin is
+	// IsWithinLOS (lua_creature_events.go), which
 	// npc_mellichar.lua:367 and others call — a distinct registration.
 	methods["IsWithinLoS"] = func(_ context.Context, args []any) ([]any, error) {
 		o := origin()
 		if o.srv == nil {
 			return []any{false}, nil
 		}
+		originEnd := losEndpoint{x: o.x, y: o.y, z: o.z, collision: o.collision, reach: o.reach, isPlayer: o.isPlayer}
 		if len(args) > 0 {
 			if target, ok := args[0].(*scripting.Object); ok && target != nil {
 				targetMap, _ := objectUint32Field(target, "MapId")
@@ -721,7 +738,25 @@ func luaRangeMethods(srv *Server, origin func() luaRangeOrigin) map[string]scrip
 				tx, _ := objectFloat32Field(target, "X")
 				ty, _ := objectFloat32Field(target, "Y")
 				tz, _ := objectFloat32Field(target, "Z")
-				return []any{o.srv.hasLineOfSight(o.mapID, o.x, o.y, o.z, tx, ty, tz)}, nil
+				targetEnd := losEndpoint{x: tx, y: ty, z: tz, isPlayer: target.Type == "Player"}
+				targetEnd.reach, _ = objectFloat32Field(target, "CombatReach")
+				if target.Type == "Player" || target.Type == "Creature" || target.Type == "Unit" {
+					targetEnd.collision = terrainDefaultCollisionHeight
+				}
+				if guid, ok := objectUint64Field(target, "GUID"); ok && guid != 0 {
+					if sess := o.srv.findSessionByGUID(guid); sess != nil && sess.player != nil {
+						if h, found, err := playerCollisionHeightFor(sess); err == nil && found {
+							targetEnd.collision = h
+						}
+					} else if motion := o.srv.findCreatureMotion(o.mapID, o.instance, guid); motion != nil {
+						o.srv.motionMu.Lock()
+						if h, found := creatureCollisionHeightFor(o.srv, motion); found {
+							targetEnd.collision = h
+						}
+						o.srv.motionMu.Unlock()
+					}
+				}
+				return []any{o.srv.isWithinLOSInMapPoints(o.mapID, originEnd, targetEnd)}, nil
 			}
 		}
 		x, err := luaFloat32Arg(args, 0)
@@ -736,7 +771,7 @@ func luaRangeMethods(srv *Server, origin func() luaRangeOrigin) map[string]scrip
 		if err != nil {
 			return nil, err
 		}
-		return []any{o.srv.hasLineOfSight(o.mapID, o.x, o.y, o.z, x, y, z)}, nil
+		return []any{o.srv.isWithinLOSXYZ(o.mapID, originEnd, x, y, z)}, nil
 	}
 	return methods
 }

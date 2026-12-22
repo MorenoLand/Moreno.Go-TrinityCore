@@ -5266,7 +5266,7 @@ func (s *session) lootReleaseCleanupAllowed(loot *activeLootState) bool {
 	if (motion.Health != 0) != isRoguePickpocket {
 		return false
 	}
-	return distance3D(s.player.X, s.player.Y, s.player.Z, motion.X, motion.Y, motion.Z) <= 5.0+1.5+1.5
+	return distance3D(s.player.X, s.player.Y, s.player.Z, motion.X, motion.Y, motion.Z) < 5.0+1.5+1.5
 }
 
 func (s *session) releaseActiveLoot() {

@@ -4739,6 +4739,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	fields := map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "GossipMenuID": state.GossipMenuID, "NPCFlags": state.NPCFlags, "Map": state.Map, "MapId": state.Map, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Health": state.Health, "MaxHealth": state.MaxHealth, "Level": state.Level, "InWorld": true}
 	if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
 		fields["CombatReach"] = motion.combatReachOrDefault()
+		fields["PhaseMask"] = motion.PhaseMask
 	}
 	return &scripting.Object{Type: "Creature", Fields: fields, Methods: methods}
 }
@@ -5574,7 +5575,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	// Indexed values (ObjectMethods.h); see goIndexedValueBackend in
 	// lua_values.go for the dyn/static read model and write rules.
 	registerIndexedValueMethods(methods, goIndexedValueBackend(srv, state))
-	goObj = &scripting.Object{Type: "GameObject", Fields: map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "Map": state.Map, "MapId": state.Map, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Orientation": state.Orientation, "DisplayID": state.DisplayID, "GoState": state.GoState, "LootState": state.LootState, "InWorld": true}, Methods: methods}
+	goObj = &scripting.Object{Type: "GameObject", Fields: map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "Map": state.Map, "MapId": state.Map, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Orientation": state.Orientation, "DisplayID": state.DisplayID, "GoState": state.GoState, "LootState": state.LootState, "InWorld": true, "PhaseMask": state.PhaseMask}, Methods: methods}
 	return goObj
 }
 

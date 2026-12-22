@@ -353,9 +353,31 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			return []any{float32(math.Sqrt(dx*dx + dy*dy + dz*dz))}, nil
 		}, true
 	case "IsWithinDist", "IsWithinDistInMap":
+		// WorldObject::IsWithinDist (Object.cpp:1233-1236) is
+		// obj && _IsWithinDist with both radii included (the
+		// _IsWithinDist defaults, Object.h:583); the Eluna target
+		// is nullable (WorldObjectMethods.h:1015), so a nil target
+		// reads false. IsWithinDistInMap (Object.cpp:1238-1241)
+		// adds IsInMap (both in world, map identity incl.
+		// instance) and InSamePhase (phase-mask overlap,
+		// Object.h:324-325) ahead of the same distance test; its
+		// Eluna target is required (:1034). _IsWithinDist
+		// (Object.cpp:1147-1167) folds BOTH combat reaches into
+		// the bound and Position::IsInDist/IsInDist2d
+		// (Position.h:143-148) test strict < on the squared
+		// distance, so a negative effective bound behaves as its
+		// absolute value. CombatReach rides Fields (player and
+		// creature builders populate it; gameobjects and corpses
+		// carry none, matching the WorldObject default reach 0,
+		// Object.h:313). The same-transport position leg and,
+		// for objects whose builders carry no PhaseMask field,
+		// the phase leg stay unmodeled.
 		return func(_ context.Context, args []any) ([]any, error) {
 			if len(args) < 2 {
 				return nil, fmt.Errorf("%s requires an object and distance", name)
+			}
+			if name == "IsWithinDist" && args[0] == nil {
+				return []any{false}, nil
 			}
 			other, err := objectArgument(args[:1])
 			if err != nil {
@@ -365,18 +387,13 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			if !ok {
 				return nil, fmt.Errorf("distance must be numeric")
 			}
-			if name == "IsWithinDistInMap" && !objectSameMap(object, other) {
+			if name == "IsWithinDistInMap" && !(objectInWorld(object) && objectInWorld(other) && objectSameMap(object, other) && objectSamePhase(object, other)) {
 				return []any{false}, nil
 			}
-			// WorldObject::_IsWithinDist (Object.cpp:1147-1167) tests
-			// strict < on the squared distance (Position::IsInDist,
-			// Position.h:146-148), 3D or 2D per the is3D argument
-			// (Eluna WorldObjectMethods.h:1013/1032, default true);
-			// the combat-reach fold and the InSamePhase leg stay
-			// unmodeled — generic objects carry neither reach nor
-			// phase in Fields.
 			twoDimensional := len(args) > 2 && args[2] == false
-			return []any{float64(objectDistance(object, other, twoDimensional)) < distance}, nil
+			limit := distance + float64(objectFloat(object, "CombatReach")) + float64(objectFloat(other, "CombatReach"))
+			dist := float64(objectDistance(object, other, twoDimensional))
+			return []any{dist*dist < limit*limit}, nil
 		}, true
 	case "IsWithinDist3d", "IsWithinDist2d":
 		// Point forms (WorldObjectMethods.h:973-1001):
@@ -418,13 +435,12 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			return []any{distSq < limit*limit}, nil
 		}, true
 	case "IsInRange":
-		// Object band form (Object.cpp:1329): IsInRange(target, minRange,
-		// maxRange, is3D = true) checks the center distance against the
-		// band — below min (when min > 0) fails, at or above max fails
-		// (strict upper bound). Previously this fell into the
-		// object+single-distance shape, which is IsWithinDist semantics,
-		// not the C++ band. Reaches are uncarried on generic objects, so
-		// the sizefactor term is 0.
+		// Object band form (Object.cpp:1329-1352): IsInRange(target,
+		// minRange, maxRange, is3D = true) checks the squared center
+		// distance against the band widened by the sizefactor (own +
+		// target combat reach, carried in Fields as in IsWithinDist
+		// above) — below min+sizefactor (when min > 0) fails, at or
+		// above max+sizefactor fails (strict upper bound).
 		return func(_ context.Context, args []any) ([]any, error) {
 			if len(args) < 3 {
 				return nil, fmt.Errorf("IsInRange requires an object, minRange and maxRange")
@@ -448,17 +464,21 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				}
 			}
 			dist := float64(objectDistance(object, other, twoDimensional))
-			if minRange > 0 && dist < minRange {
-				return []any{false}, nil
+			sizefactor := float64(objectFloat(object, "CombatReach")) + float64(objectFloat(other, "CombatReach"))
+			if minRange > 0 {
+				mindist := minRange + sizefactor
+				if dist*dist < mindist*mindist {
+					return []any{false}, nil
+				}
 			}
-			return []any{dist < maxRange}, nil
+			maxdist := maxRange + sizefactor
+			return []any{dist*dist < maxdist*maxdist}, nil
 		}, true
 	case "IsInRange2d", "IsInRange3d":
-		// Point band forms (Object.cpp:1354/1374): IsInRange2d(x, y, min,
-		// max) and IsInRange3d(x, y, z, min, max) with the same band
-		// rule as IsInRange and a zero sizefactor (see above). Previously
-		// these fell into the object+single-distance shape and errored
-		// on a numeric first argument.
+		// Point band forms (Object.cpp:1354-1392): IsInRange2d(x, y,
+		// min, max) and IsInRange3d(x, y, z, min, max) with the same
+		// squared band rule as IsInRange and an own-reach-only
+		// sizefactor.
 		return func(_ context.Context, args []any) ([]any, error) {
 			twoDimensional := name == "IsInRange2d"
 			need := 5
@@ -486,10 +506,15 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				dist = math.Sqrt(dx*dx + dy*dy + dz*dz)
 			}
 			minRange, maxRange := point[need-2], point[need-1]
-			if minRange > 0 && dist < minRange {
-				return []any{false}, nil
+			sizefactor := float64(objectFloat(object, "CombatReach"))
+			if minRange > 0 {
+				mindist := minRange + sizefactor
+				if dist*dist < mindist*mindist {
+					return []any{false}, nil
+				}
 			}
-			return []any{dist < maxRange}, nil
+			maxdist := maxRange + sizefactor
+			return []any{dist*dist < maxdist*maxdist}, nil
 		}, true
 	case "GetAngle":
 		return func(_ context.Context, args []any) ([]any, error) {
@@ -584,6 +609,25 @@ func objectInWorld(object *Object) bool {
 		return true
 	}
 	return value
+}
+
+// objectSamePhase is the InSamePhase leg (Object.h:324-325):
+// phase-mask overlap. Builders that carry no PhaseMask field skip
+// the leg (reads true); a carried 0 normalizes to PHASEMASK_NORMAL,
+// the in-tree convention for unset spawn phases.
+func objectSamePhase(first, second *Object) bool {
+	firstMask, firstOK := objectUint32(first, "PhaseMask")
+	secondMask, secondOK := objectUint32(second, "PhaseMask")
+	if !firstOK || !secondOK {
+		return true
+	}
+	if firstMask == 0 {
+		firstMask = 1
+	}
+	if secondMask == 0 {
+		secondMask = 1
+	}
+	return firstMask&secondMask != 0
 }
 
 func objectFloat(object *Object, field string) float32 {

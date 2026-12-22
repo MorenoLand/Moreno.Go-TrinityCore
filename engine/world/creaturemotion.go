@@ -5096,12 +5096,14 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 		}
 		// IsWithinDistInMap defaults incOwnRadius/incTargetRadius
 		// (Object.cpp:1238-1241, _IsWithinDist :1147-1152): both
-		// combat reaches add to GetAttackDistance + m_CombatDistance.
+		// combat reaches add to GetAttackDistance + m_CombatDistance,
+		// and the bound is strict < (Position::IsInDist,
+		// Position.h:146-148), so equality refuses.
 		targetReach := target.combatReach
 		if targetReach <= 0 {
 			targetReach = 1.5
 		}
-		if dist3D > s.creatureAttackDistance(ctx, caller, target.level, target.detected)+combatDist+caller.combatReachOrDefault()+targetReach {
+		if dist3D >= s.creatureAttackDistance(ctx, caller, target.level, target.detected)+combatDist+caller.combatReachOrDefault()+targetReach {
 			return false
 		}
 	}
