@@ -1152,15 +1152,21 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 	}
 
 	// Swimming state and breath mirror timer updates (TC MovementHandler.cpp:366-369):
-	// InWater follows the MOVEMENTFLAG_SWIMMING bit on a flag/state mismatch;
-	// C++ keeps InWater when the reported position is still under water
-	// (jumping under water with the flag absent) — no bridge, Go has no
-	// water-volume model. START_SWIM/STOP_SWIM carry no override in C++.
+	// on a flag/latch mismatch SetInWater(!latch || Map::IsUnderWater(pos))
+	// — entering follows the MOVEMENTFLAG_SWIMMING bit, but leaving keeps
+	// InWater while the reported position is still under water (jumping
+	// under water with the flag absent); the Map twin queries water and
+	// ocean only (Map.cpp:2919-2922). START_SWIM/STOP_SWIM carry no
+	// override in C++.
 	// The swim arm is plrMover-gated in C++ (MovementHandler.cpp:366-369);
 	// a driven vehicle's packets never touch the driver's swim state.
 	if !vehicleMover && !possessedMover {
 		wasSwimming := s.isSwimming
 		isSwimming := info.Flags&movementSwimming != 0
+		if !isSwimming && wasSwimming && s.server != nil && s.player != nil &&
+			s.server.mapIsUnderWater(s.player.Map, info.X, info.Y, info.Z) {
+			isSwimming = true
+		}
 		s.isSwimming = isSwimming
 		if isSwimming && !wasSwimming {
 			// Player::SetInWater (Player.cpp:2401-2415): entering

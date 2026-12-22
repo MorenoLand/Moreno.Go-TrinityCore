@@ -2520,7 +2520,8 @@ func (s *session) handleCmdGoGraveyard(ctx context.Context, args []string) bool 
 // GetWaterLevel(x, y)); from MAX_HEIGHT the vmap leg provably never hits, so
 // mapHeight is exactly the GetHeight half, and mapWaterLevel is the
 // GetWaterLevel half (cs_go.cpp:228), so a water cell now reads the
-// surface; a missing grid keeps the player's Z.
+// surface; a missing height grid keeps the player's Z, while
+// GetWaterLevel's no-grid arm still contributes its 0 to the max.
 func (s *session) handleCmdGoGrid(ctx context.Context, args []string) bool {
 	if len(args) < 2 || len(args) > 3 {
 		return false
@@ -2548,7 +2549,9 @@ func (s *session) handleCmdGoGrid(ctx context.Context, args []string) bool {
 	if height, ok := s.server.mapHeight(mapID, x, y, terrainMaxHeight, true, terrainDefaultHeightSearch); ok {
 		z = height
 	}
-	if water, ok := s.server.mapWaterLevel(mapID, x, y); ok && water > z {
+	// GetWaterLevel's no-grid arm returns 0 (Map.cpp:2884), so the
+	// max runs on the returned value even when no tile loaded.
+	if water, _ := s.server.mapWaterLevel(mapID, x, y); water > z {
 		z = water
 	}
 	s.goDoTeleport(ctx, mapID, x, y, z, s.player.Orientation)
@@ -2695,7 +2698,7 @@ func (s *session) handleCmdGoZoneXY(ctx context.Context, args []string) bool {
 	if height, ok := s.server.mapHeight(zoneEntry.ContinentID, fx, fy, terrainMaxHeight, true, terrainDefaultHeightSearch); ok {
 		z = height
 	}
-	if water, ok := s.server.mapWaterLevel(zoneEntry.ContinentID, fx, fy); ok && water > z {
+	if water, _ := s.server.mapWaterLevel(zoneEntry.ContinentID, fx, fy); water > z {
 		z = water
 	}
 	s.goDoTeleport(ctx, zoneEntry.ContinentID, fx, fy, z, s.player.Orientation)
@@ -2716,7 +2719,7 @@ func zoneToMapCoordinates(x, y, locLeft, locRight, locTop, locBottom float32) (f
 // given coordinates on the player's map (or the given map), keeping the given
 // orientation or 0. With Z omitted, the height is max(GetHeight,
 // GetWaterLevel) of cs_go.cpp:331 via mapHeight + mapWaterLevel; a
-// missing grid keeps the player's Z.
+// missing height grid keeps the player's Z.
 func (s *session) handleCmdGoXYZ(ctx context.Context, args []string) bool {
 	if len(args) < 2 || len(args) > 5 {
 		return false
@@ -2762,13 +2765,13 @@ func (s *session) handleCmdGoXYZ(ctx context.Context, args []string) bool {
 	}
 	// cs_go.cpp:331: with Z omitted C++ uses max(GetHeight(x, y, MAX_HEIGHT),
 	// GetWaterLevel(x, y)); mapHeight is exactly the GetHeight half from
-	// MAX_HEIGHT and mapWaterLevel the water half, and a missing grid
-	// keeps the player's Z.
+	// MAX_HEIGHT and mapWaterLevel the water half, and a missing
+	// height grid keeps the player's Z.
 	if !zGiven {
 		if height, ok := s.server.mapHeight(mapID, float32(x), float32(y), terrainMaxHeight, true, terrainDefaultHeightSearch); ok {
 			z = float64(height)
 		}
-		if water, ok := s.server.mapWaterLevel(mapID, float32(x), float32(y)); ok && water > float32(z) {
+		if water, _ := s.server.mapWaterLevel(mapID, float32(x), float32(y)); water > float32(z) {
 			z = float64(water)
 		}
 	}

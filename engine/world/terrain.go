@@ -1861,7 +1861,7 @@ func (s *Server) hasLineOfSightSpellCheck(mapID uint32, x1, y1, z1, x2, y2, z2 f
 }
 
 func (s *Server) hasLineOfSightFlags(mapID uint32, x1, y1, z1, x2, y2, z2 float32, ignoreM2 bool) bool {
-	if s == nil || s.terrainTileKnown == nil || s.terrainTiles == nil || s.terrainModels == nil || x1 == x2 && y1 == y2 && z1 == z2 {
+	if s == nil || s.terrainTileKnown == nil || s.terrainTiles == nil || s.terrainModels == nil {
 		return true
 	}
 	// VMapManager2::isInLineOfSight (VMapManager2.cpp:166-167):
@@ -1870,15 +1870,26 @@ func (s *Server) hasLineOfSightFlags(mapID uint32, x1, y1, z1, x2, y2, z2 float3
 	if s.Config.DisableVmapLOS || s.vmapDisabledFor(mapID, vmapDisableLOS) {
 		return true
 	}
+	// StaticMapTree::isInLineOfSight (MapTree.cpp:157-166): a
+	// non-finite or float-max segment length reads obstructed (the
+	// cheater-teleport guard), a sub-1e-10 segment reads clear.
+	dx, dy, dz := x2-x1, y2-y1, z2-z1
+	maxDist := float32(math.Sqrt(float64(dx*dx + dy*dy + dz*dz)))
+	if maxDist == math.MaxFloat32 || math.IsInf(float64(maxDist), 0) || math.IsNaN(float64(maxDist)) {
+		return false
+	}
+	if maxDist < 1e-10 {
+		return true
+	}
 	gridX1 := int(float64(x1)/terrainGridSize + terrainCenterGrid)
 	gridY1 := int(float64(y1)/terrainGridSize + terrainCenterGrid)
 	gridX2 := int(float64(x2)/terrainGridSize + terrainCenterGrid)
 	gridY2 := int(float64(y2)/terrainGridSize + terrainCenterGrid)
-	minX, maxX := min(gridX1, gridX2), max(gridX1, gridX2)
-	minY, maxY := min(gridY1, gridY2), max(gridY1, gridY2)
-	if minX < 0 || maxX >= 64 || minY < 0 || maxY >= 64 {
-		return true
-	}
+	// An endpoint past the map edge still tests the tiles the
+	// segment crosses (the C++ tree query has no grid-bounds bail);
+	// clamp the tile range instead of passing the check outright.
+	minX, maxX := max(min(gridX1, gridX2), 0), min(max(gridX1, gridX2), 63)
+	minY, maxY := max(min(gridY1, gridY2), 0), min(max(gridY1, gridY2), 63)
 	start := terrainVector{terrainMapHalfSize - x1, terrainMapHalfSize - y1, z1}
 	end := terrainVector{terrainMapHalfSize - x2, terrainMapHalfSize - y2, z2}
 	for gridX := minX; gridX <= maxX; gridX++ {
@@ -3073,7 +3084,7 @@ func liquidTypeOverride(s *Server, areaID uint32, soundBank uint32) uint32 {
 	return parent.LiquidTypeID[soundBank]
 }
 
-// mapIsInWater mirrors Map::IsInWater (Map.cpp:2916-2921): the Map-level
+// mapIsInWater mirrors Map::IsInWater (Map.cpp:2912-2917): the Map-level
 // liquid status over all liquid types, in or under water.
 func (s *Server) mapIsInWater(mapID uint32, x, y, z float32) bool {
 	status, _ := s.mapLiquidStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight)

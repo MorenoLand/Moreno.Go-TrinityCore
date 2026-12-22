@@ -1202,11 +1202,16 @@ func (s *session) resetTransportPassengerVisibility() {
 
 // sendRemoveTransports is Map::SendRemoveTransports (Map.cpp:2985-2996)
 // from RemovePlayerFromMap (:1017): an out-of-range update block for
-// every transport on the origin map except the player's own.
+// every transport on the origin map except the player's own. The own
+// transport resolves through GetTransport (playerTransportGUID): a
+// vehicle rider's TransportGUID stamp names the vehicle, not the MO
+// transport under it, so the raw stamp alone would out-of-range the
+// rider's own transport.
 func (s *session) sendRemoveTransports(mapID, instanceID uint32) {
 	if s == nil || s.server == nil || s.player == nil {
 		return
 	}
+	ownGUID := s.server.playerTransportGUID(s.player)
 	updates := protocol.NewUpdateData()
 	count := 0
 	s.server.transportMu.Lock()
@@ -1216,7 +1221,9 @@ func (s *session) sendRemoveTransports(mapID, instanceID uint32) {
 			continue
 		}
 		rawGUID := transportGUID(transport.Spawn.GUID)
-		if rawGUID == s.player.TransportGUID {
+		if rawGUID == s.player.TransportGUID || rawGUID == ownGUID ||
+			uint64(transport.Spawn.GUID) == ownGUID ||
+			gameObjectGUID(transport.Spawn.GUID, transport.Spawn.Entry) == ownGUID {
 			continue
 		}
 		updates.AddOutOfRangeGUID(rawGUID)
@@ -1729,6 +1736,12 @@ func (s *Server) buildMapTransportUpdates(state playerState, exclude uint64) (*p
 	if s == nil {
 		return nil, nil
 	}
+	// Map::SendInitTransports (Map.cpp:2972-2983) skips the player's
+	// own transport by GetTransport identity; the caller's exclude is
+	// the raw TransportGUID stamp, which names the vehicle for a
+	// rider, so resolve the MO transport through playerTransportGUID
+	// as well or the rider gets a duplicate create for its own deck.
+	ownGUID := s.playerTransportGUID(&state)
 	spawns := make([]gameObjectSpawn, 0)
 	s.transportMu.Lock()
 	for _, transport := range s.transports {
@@ -1736,7 +1749,9 @@ func (s *Server) buildMapTransportUpdates(state playerState, exclude uint64) (*p
 			continue
 		}
 		rawGUID := transportGUID(transport.Spawn.GUID)
-		if rawGUID == exclude {
+		if rawGUID == exclude || rawGUID == ownGUID ||
+			uint64(transport.Spawn.GUID) == ownGUID ||
+			gameObjectGUID(transport.Spawn.GUID, transport.Spawn.Entry) == ownGUID {
 			continue
 		}
 		spawns = append(spawns, transport.Spawn)
