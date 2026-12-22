@@ -195,6 +195,7 @@ type pathGeneratorSource interface {
 	pathCombatReach() float32
 	pathIgnorePathfinding() bool
 	pathHoverOffset() float32
+	pathTransportStamps() (vehicleGUID, transportGUID uint64)
 }
 
 // pathSourceSnapshot is the point-in-time source state. Adapters fill it
@@ -212,6 +213,8 @@ type pathSourceSnapshot struct {
 	hoverOffset              float32
 	collisionHeight          float32
 	combatReach              float32
+	vehicleGUID              uint64
+	transportGUID            uint64
 }
 
 func (s *pathSourceSnapshot) pathPosition() (float32, float32, float32) {
@@ -238,6 +241,9 @@ func (s *pathSourceSnapshot) pathIgnorePathfinding() bool {
 	return s.ignorePathfinding
 }
 func (s *pathSourceSnapshot) pathHoverOffset() float32 { return s.hoverOffset }
+func (s *pathSourceSnapshot) pathTransportStamps() (uint64, uint64) {
+	return s.vehicleGUID, s.transportGUID
+}
 
 // newCreaturePathSource snapshots a creatureMotion as a point read — the
 // way the cast arms read a selected motion (castCommandSelectedCreature);
@@ -267,6 +273,8 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 		falling:         creatureIsFalling(m),
 		collisionHeight: terrainDefaultCollisionHeight,
 		combatReach:     m.combatReachOrDefault(),
+		vehicleGUID:     m.VehicleGUID,
+		transportGUID:   m.TransportGUID,
 	}
 	// UNIT_STATE_IGNORE_PATHFINDING (PathGenerator.cpp:102-104) reads the
 	// live mask: creatureUnitStateAdd writes ScriptUnitState
@@ -307,8 +315,9 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 }
 
 // newPlayerPathSource snapshots a player session: players always walk,
-// swim per the full Unit::CanSwim flag chain (Unit.cpp:13318-13330), fly only while
-// the session reports flight, and fall per the session falling flags
+// swim per the full Unit::CanSwim flag chain (Unit.cpp:13318-13330), fly per
+// Player::CanFly (MOVEMENTFLAG_CAN_FLY, Player.h:2172 — runtimeCanFly, not the
+// taxi inFlight latch), and fall per the session falling flags
 // (lua_player.go:949). Collision height resolves the race display
 // lookup (sendPlayerCollisionHeight) with the default fallback.
 func newPlayerPathSource(sess *session) pathGeneratorSource {
@@ -324,11 +333,13 @@ func newPlayerPathSource(sess *session) pathGeneratorSource {
 		walk:            true,
 		swim:            true,
 		unitSwim:        playerCanSwim(p.UnitFlags, p.UnitFlags2),
-		fly:             sess.inFlight,
+		fly:             sess.runtimeCanFly,
 		inCombat:        sess.isInCombat(),
 		falling:         sess.isFalling || sess.isFallingFar,
 		collisionHeight: terrainDefaultCollisionHeight,
 		combatReach:     miscPlayerCombatReach(p),
+		vehicleGUID:     p.VehicleGUID,
+		transportGUID:   p.TransportGUID,
 	}
 	// UNIT_STATE_IGNORE_PATHFINDING rides the session mask
 	// (playerUnitStateHas, lua_unit_state.go:259).
@@ -599,9 +610,14 @@ func (g *PathGenerator) normalizePath() {
 // swimmers clamp into [ground, water-or-ground], walkers clamp into
 // [ground, ground]; hovering units cannot go below their hover height
 // (GetHoverOffset lifts both clamps). A nil server leaves Z untouched.
-// The transport early-out (:1460-1467) has no Go source model.
+// A transport passenger returns z unchanged (Object.cpp:1460-1467): the
+// snapshot stamps resolve through the MO-transport chain, so a vehicle
+// rider off-transport still clamps.
 func (g *PathGenerator) updateAllowedPositionZ(x, y float32, z *float32) {
 	if g.srv == nil {
+		return
+	}
+	if vehicleGUID, transportGUID := g.source.pathTransportStamps(); g.srv.resolveTransportGUID(g.source.pathMapID(), g.source.pathInstanceID(), vehicleGUID, transportGUID, 0) != 0 {
 		return
 	}
 	mapID := g.source.pathMapID()
@@ -612,12 +628,11 @@ func (g *PathGenerator) updateAllowedPositionZ(x, y float32, z *float32) {
 	if g.source.pathCanFly() {
 		// GetMapHeight adds the collision height to the search origin
 		// (Object.cpp:3661-3668), as the swim leg below already does.
-		ground, ok := g.srv.mapHeight(mapID, x, y, *z+g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch)
+		ground, ok := g.srv.worldObjectMapHeight(mapID, x, y, *z, g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch)
 		if !ok {
 			ground = terrainInvalidHeight
-		} else {
-			ground += hoverOffset
 		}
+		ground += hoverOffset
 		if *z < ground {
 			*z = ground
 		}
@@ -627,7 +642,7 @@ func (g *PathGenerator) updateAllowedPositionZ(x, y float32, z *float32) {
 	if g.source.pathUnitCanSwim() {
 		maxZ, groundZ = g.srv.mapWaterOrGroundLevel(mapID, x, y, *z, g.source.pathCollisionHeight())
 	} else {
-		groundZ, ok := g.srv.mapHeight(mapID, x, y, *z+g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch)
+		groundZ, ok := g.srv.worldObjectMapHeight(mapID, x, y, *z, g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch)
 		if !ok {
 			groundZ = terrainInvalidHeight
 		}

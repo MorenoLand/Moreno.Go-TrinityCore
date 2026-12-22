@@ -245,8 +245,7 @@ func (s *Server) movePosition(mapID uint32, x, y, z, orientation, dist, angle, c
 // C++). Residual: the static-VMAP and dynamic-GO getObjectHitPos
 // back-off legs (Object.cpp:3416-3453) have no hit-point model in
 // Go (terrain.go vmapDisable note), so a NOT_USING_PATH shortcut
-// end stands unshortened by walls/GOs; the transport early-out of
-// UpdateAllowedPositionZ likewise has no source model.
+// end stands unshortened by walls/GOs.
 func (s *Server) movePositionToFirstCollision(src pathGeneratorSource, x, y, z, orientation, dist, angle float32) (float32, float32, float32) {
 	if s == nil || src == nil {
 		return x, y, z
@@ -286,14 +285,18 @@ func (s *Server) movePositionToFirstCollision(src pathGeneratorSource, x, y, z, 
 
 // allowedPositionZ is WorldObject::UpdateAllowedPositionZ
 // (Object.cpp:1458-1511) for a unit source snapshot, returning the
-// clamped z and the groundZ out-leg. The transport early-out has
-// no source model (pathgenerator.go header).
+// clamped z and the groundZ out-leg. A transport passenger returns
+// z unchanged with groundZ = z (Object.cpp:1460-1467), resolved
+// from the snapshot stamps through the MO-transport chain.
 func (s *Server) allowedPositionZ(src pathGeneratorSource, x, y, z float32) (float32, float32) {
+	if vehicleGUID, transportGUID := src.pathTransportStamps(); s.resolveTransportGUID(src.pathMapID(), src.pathInstanceID(), vehicleGUID, transportGUID, 0) != 0 {
+		return z, z
+	}
 	mapID := src.pathMapID()
 	hoverOffset := src.pathHoverOffset()
 	var groundZ float32
 	if src.pathCanFly() {
-		ground, ok := s.mapHeight(mapID, x, y, z+src.pathCollisionHeight(), true, terrainDefaultHeightSearch)
+		ground, ok := s.worldObjectMapHeight(mapID, x, y, z, src.pathCollisionHeight(), true, terrainDefaultHeightSearch)
 		if !ok {
 			ground = terrainInvalidHeight
 		}
@@ -305,8 +308,15 @@ func (s *Server) allowedPositionZ(src pathGeneratorSource, x, y, z float32) (flo
 		var maxZ float32
 		if src.pathUnitCanSwim() {
 			maxZ, groundZ = s.mapWaterOrGroundLevel(mapID, x, y, z, src.pathCollisionHeight())
+			if maxZ <= terrainInvalidHeight {
+				// Map::GetWaterOrGroundLevel's no-grid leg returns
+				// INVALID_HEIGHT without touching *ground, which
+				// UpdateAllowedPositionZ initialized to z
+				// (Object.cpp:1476-1480, Map.cpp:2463-2487).
+				groundZ = z
+			}
 		} else {
-			ground, ok := s.mapHeight(mapID, x, y, z+src.pathCollisionHeight(), true, terrainDefaultHeightSearch)
+			ground, ok := s.worldObjectMapHeight(mapID, x, y, z, src.pathCollisionHeight(), true, terrainDefaultHeightSearch)
 			if !ok {
 				ground = terrainInvalidHeight
 			}
@@ -341,6 +351,10 @@ func (s *Server) contactPoint(mapID uint32, tx, ty, tz, targetReach, searcherRea
 	pz := tz
 	if searcher != nil {
 		pz, _ = s.allowedPositionZ(searcher, px, py, tz)
+	} else if ground, ok := s.mapHeight(mapID, px, py, tz, true, terrainDefaultHeightSearch); ok && ground > terrainInvalidHeight {
+		// Non-unit searcher (a game object): UpdateAllowedPositionZ
+		// snaps z to the ground outright (Object.cpp:1507-1515).
+		pz = ground
 	}
 	return px, py, pz
 }

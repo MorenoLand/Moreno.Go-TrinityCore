@@ -124,22 +124,28 @@ func (s *session) playerHoverHeightFold(enable bool) {
 		// offset is 0; a transport skips the clamp
 		// (Object.cpp:1460-1467). Flyers floor at ground
 		// (runtimeCanFly is the CAN_FLY-flag twin,
-		// Player.h:2172); players always CanSwim
-		// (Unit::CanSwim, Unit.cpp:13318-13327,
-		// PLAYER_CONTROLLED), so the swim branch
-		// (water-or-ground level) applies otherwise — never
-		// the walker snap-to-ground.
-		if state.TransportGUID == 0 {
+		// Player.h:2172). The transport skip reads GetTransport
+		// (the MO transport only): a vehicle rider's stamp names
+		// the vehicle and still clamps. CanSwim
+		// (Unit.cpp:13318-13330) denies on UNIT_FLAG_CANNOT_SWIM
+		// ahead of the PLAYER_CONTROLLED arm, so a cannot-swim
+		// player takes the walker snap-to-ground, not the
+		// water-or-ground clamp.
+		if s.server.playerTransportGUID(state) == 0 {
 			if s.runtimeCanFly {
 				if ground, ok := s.server.worldObjectMapHeight(mapID, x, y, newZ, s.playerLiquidCollisionHeight(), true, terrainDefaultHeightSearch); ok && newZ < ground {
 					newZ = ground
 				}
-			} else if maxZ, ground := s.server.mapWaterOrGroundLevel(mapID, x, y, newZ, s.playerLiquidCollisionHeight()); maxZ > terrainInvalidHeight {
-				if newZ > maxZ {
-					newZ = maxZ
-				} else if newZ < ground {
-					newZ = ground
+			} else if playerCanSwim(state.UnitFlags, state.UnitFlags2) {
+				if maxZ, ground := s.server.mapWaterOrGroundLevel(mapID, x, y, newZ, s.playerLiquidCollisionHeight()); maxZ > terrainInvalidHeight {
+					if newZ > maxZ {
+						newZ = maxZ
+					} else if newZ < ground {
+						newZ = ground
+					}
 				}
+			} else if ground, ok := s.server.worldObjectMapHeight(mapID, x, y, newZ, s.playerLiquidCollisionHeight(), true, terrainDefaultHeightSearch); ok && ground > terrainInvalidHeight {
+				newZ = ground
 			}
 		}
 		state.Z = newZ

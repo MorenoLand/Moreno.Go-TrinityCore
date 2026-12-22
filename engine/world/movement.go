@@ -2033,8 +2033,9 @@ func (s *Server) reStreamFarsightObservers(mapID, instanceID uint32, checkInstan
 // broadcastMovement mirrors mover->SendMessageToSet (MovementHandler.cpp:387):
 // MessageDistDeliverer (GridNotifiers.cpp:253-274) visits same-map players
 // in the mover's phase (InSamePhase) within GetVisibilityRange 2D distance —
-// it runs no CanSeeOrDetect (ghost/corpse/GM/detect legs) and no HaveAtClient
-// gate, so neither is added here; the pre-existing stealth arm stays, since a
+// it runs no CanSeeOrDetect (ghost/corpse/GM/detect legs); the deliverer's
+// HaveAtClient gate (GridNotifiers.h:146-147) has no Go created-set to read
+// and stays out. The pre-existing stealth arm stays, since a
 // stealthed mover is absent from non-detector client sets and the packet is a
 // client no-op there. The distance gate centers on the packet coords (the
 // mover's new position); a non-positive range fails open to the old fan-out.
@@ -2304,21 +2305,23 @@ func (s *Server) broadcastCreatureCreateToVisibleSetBuilt(mapID, instanceID uint
 		visRange = s.creatureVisibilityRange(mapID, s.creatureScriptFarVisible(mapID, instanceID, spawn.GUID, spawn.Entry), spawn.VisibilityDistanceType)
 	}
 	for _, r := range targets {
+		// CanNeverSee phase leg first (Object.cpp:1578), then
+		// IsAlwaysVisibleFor/CanAlwaysSee (Object.cpp:1581) ahead of
+		// the sight-distance check (Object.cpp:1618): an
+		// always-visible target (charmer/owner, owner group, or the
+		// seer's farsight/moved unit) is created at any range.
+		if spawn != nil && targetPhase&r.sess.currentPlayerPhaseMask() == 0 {
+			continue
+		}
+		alwaysVisible := spawn != nil && (s.creatureSpawnAlwaysVisibleFor(r.sess, spawn) || s.creatureIsSeerAlwaysVisibleTarget(r.sess, r.farsight, creatureGUID))
 		rx, ry := r.x, r.y
 		if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, r.guid, r.farsight); ok {
 			rx, ry = vx, vy
 		}
-		if math.Hypot(float64(rx-cx), float64(ry-cy)) > visRange {
+		if !alwaysVisible && math.Hypot(float64(rx-cx), float64(ry-cy)) > visRange {
 			continue
 		}
-		if spawn != nil && targetPhase&r.sess.currentPlayerPhaseMask() == 0 {
-			continue
-		}
-		// IsAlwaysVisibleFor (Unit.cpp:8615-8638) ahead of the ghost
-		// and detect legs (Object.cpp:1581), beside the CanAlwaysSee
-		// farsight/moved-unit exemption.
-		alwaysVisible := spawn != nil && s.creatureSpawnAlwaysVisibleFor(r.sess, spawn)
-		if spawn != nil && !alwaysVisible && r.state.Health > 0 && r.state.PlayerFlags&playerFlagGhost != 0 && !r.gmSee && !s.creatureVisibleToGhostSeer(r.state, spawn) && !s.creatureIsSeerAlwaysVisibleTarget(r.sess, r.farsight, creatureGUID) {
+		if spawn != nil && !alwaysVisible && r.state.Health > 0 && r.state.PlayerFlags&playerFlagGhost != 0 && !r.gmSee && !s.creatureVisibleToGhostSeer(r.state, spawn) {
 			continue
 		}
 		if spawn != nil && !alwaysVisible && creatureGUID != 0 {

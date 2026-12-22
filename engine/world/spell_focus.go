@@ -133,7 +133,7 @@ func (s *Server) motionSpellFocusObject(ctx context.Context, m *creatureMotion, 
 	if override, ok := visibilityDistanceOverride(m.VisibilityDistType); ok {
 		visibility = override
 	} else if m.FarVisible {
-		visibility = terrainGridSize
+		visibility = maxVisibilityDistance
 	} else {
 		visibility = s.visibilityRangeForMap(m.Map)
 	}

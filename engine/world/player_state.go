@@ -6000,7 +6000,9 @@ func (s *Server) visibilityRangeForMap(mapID uint32) float64 {
 		if v > maxVisibilityDistance {
 			v = maxVisibilityDistance
 		}
-		return v
+		// Map::m_VisibleDistance is a float (Map.cpp:311): the
+		// configured range rounds through float32.
+		return float64(float32(v))
 	}
 	if s.Data != nil {
 		if entry, found, err := s.Data.Map(mapID); err == nil && found {
@@ -6019,8 +6021,10 @@ func (s *Server) visibilityRangeForMap(mapID uint32) float64 {
 // WorldObject::GetGridActivationRange (Object.cpp:1518-1532): an
 // active object (every player, active creatures/GOs) activates cells
 // out to the map visibility range. The cinematic max(170, map) leg
-// has no Go CinematicMgr/viewpoint twin and the inactive-creature
-// m_SightDistance leg has no per-creature field; both stay out.
+// has no Go CinematicMgr twin and stays out; the inactive-creature
+// m_SightDistance leg (creatureSightRangeFor) has no Go consumer —
+// no far-combat/aura-caster/summon cell visitation replicates
+// Map.cpp:820-855 — so it stays out too.
 func (s *Server) gridActivationRange(mapID uint32) float64 {
 	return s.visibilityRangeForMap(mapID)
 }

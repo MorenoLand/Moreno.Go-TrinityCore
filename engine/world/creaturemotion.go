@@ -11944,7 +11944,8 @@ const creatureMoveInLOSSightRange = 50.0
 // (Creature.cpp:271, World.cpp:772): MonsterSight, default 50.
 func (s *Server) creatureSightRange() float64 {
 	if s != nil && s.Config.MonsterSight > 0 {
-		return s.Config.MonsterSight
+		// Creature::m_SightDistance is a float (Creature.cpp:271).
+		return float64(float32(s.Config.MonsterSight))
 	}
 	return creatureMoveInLOSSightRange
 }

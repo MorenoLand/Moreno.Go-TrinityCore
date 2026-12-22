@@ -297,6 +297,7 @@ func (s *Server) playerCanDetectGameObject(observer *session, state playerState,
 				detect[aura.MiscValue] += int32(aura.Amount)
 			}
 		}
+		observer.addPassiveAuraSumsByMisc(spellAuraInvisibilityDetect, detect)
 		observer.addDrunkDetect(detect)
 		for misc, value := range invis {
 			if got, ok := detect[misc]; !ok || got < value {

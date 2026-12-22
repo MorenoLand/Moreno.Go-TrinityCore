@@ -46,6 +46,36 @@ func (s *session) auraModifierByMiscWithPassives(auraType uint32, miscValue int3
 	return total
 }
 
+// addPassiveAuraSumsByMisc folds the learned-passive leg of
+// auraModifierByMiscWithPassives into a per-misc sum map built from
+// loaded auras: C++ m_stealthDetect/m_invisibilityDetect stores count
+// passive MOD_STEALTH_DETECT (17) / MOD_INVISIBILITY_DETECT (19)
+// effects (HandleModStealthDetect/HandleModInvisibilityDetect apply
+// on learn), which the loaded-auras-only sums missed. A passive
+// already present in activeAuras is skipped, as in the scalar twin.
+func (s *session) addPassiveAuraSumsByMisc(auraType uint32, sums map[int32]int32) {
+	if s.player == nil || s.server == nil || s.server.Data == nil {
+		return
+	}
+	for _, pSpell := range s.player.Spells {
+		if !pSpell.Active || pSpell.Disabled {
+			continue
+		}
+		if aura, applied := s.activeAuras[pSpell.ID]; applied && aura != nil {
+			continue
+		}
+		spell, found, err := s.server.Data.Spell(pSpell.ID)
+		if err != nil || !found || spell.Attributes&0x00000040 == 0 {
+			continue
+		}
+		for _, eff := range spell.Effects {
+			if eff.Aura == auraType {
+				sums[eff.MiscValue] += eff.BasePoints
+			}
+		}
+	}
+}
+
 // stealthValueForType is the target's m_stealth value for one stealth
 // type: MOD_STEALTH (16) plus MOD_STEALTH_LEVEL (154) amounts of that
 // type only (Object.cpp:1770).
@@ -279,6 +309,10 @@ func (s *session) canDetectInvisibilityOfPlayer(target *session) bool {
 		detectSum[detectAura.MiscValue] += int32(detectAura.Amount)
 		detectHas[detectAura.MiscValue] = true
 	}
+	s.addPassiveAuraSumsByMisc(spellAuraInvisibilityDetect, detectSum)
+	for misc := range detectSum {
+		detectHas[misc] = true
+	}
 	s.addDrunkDetect(detectSum)
 	if _, ok := detectSum[invisibilityTypeDrunk]; ok {
 		detectHas[invisibilityTypeDrunk] = true
@@ -451,8 +485,10 @@ func creatureStealthAlertBand(motion *creatureMotion, targetSess *session, dist 
 	// (17) sum for that type widens the range before the +8%/+1.5 alert
 	// addition. The band holds only when every type is inside its alert
 	// range and at least one type sits outside its normal range; the
-	// returned range is the widest alert range, so the caller's
-	// aggro-distance no-alert arm suppresses when any type reaches it.
+	// returned range is the widest alert range over ALL types, so
+	// the caller's aggro-distance no-alert arm suppresses when any
+	// type's alert range reaches it (Object.cpp:1784 judges each
+	// type in loop order, alerted or not).
 	alerted := false
 	maxAlert := float32(0)
 	for _, mv := range targetSess.stealthMiscValues() {
@@ -470,15 +506,15 @@ func creatureStealthAlertBand(motion *creatureMotion, targetSess *session, dist 
 		visibilityRange := float32(detectionValue)*0.3 + combatReach
 		// No <= 0 guard: the alert addition (Object.cpp:1779-1781)
 		// can lift a slightly negative range back above zero.
-		alertRange := visibilityRange*1.08 + 1.5
+		alertRange := visibilityRange + (visibilityRange*0.08 + 1.5)
+		if alertRange > maxAlert {
+			maxAlert = alertRange
+		}
 		if dist > alertRange {
 			return false, 0
 		}
 		if dist > visibilityRange {
 			alerted = true
-			if alertRange > maxAlert {
-				maxAlert = alertRange
-			}
 		}
 	}
 	if !alerted {
@@ -571,6 +607,7 @@ func (s *Server) canDetectSeerInvisibility(seer canDetectSeer) (map[int32]int32,
 				invis[aura.MiscValue] = true
 			}
 		}
+		seer.sess.addPassiveAuraSumsByMisc(spellAuraInvisibilityDetect, detect)
 		seer.sess.addDrunkDetect(detect)
 		return detect, invis
 	}
@@ -701,6 +738,7 @@ func (s *Server) seerCanDetectStealthOfPlayer(seer canDetectSeer, ts *session) b
 			}
 			seerDetect[aura.MiscValue] += int32(aura.Amount)
 		}
+		ctrl.addPassiveAuraSumsByMisc(spellAuraStealthDetect, seerDetect)
 		seerLevel := uint32(1)
 		if ctrl.player.Level > 0 {
 			seerLevel = uint32(ctrl.player.Level)
@@ -912,6 +950,7 @@ func (s *Server) creatureSightAlertBand(motion *creatureMotion, ts *session, dis
 			}
 			seerDetect[aura.MiscValue] += int32(aura.Amount)
 		}
+		ctrl.addPassiveAuraSumsByMisc(spellAuraStealthDetect, seerDetect)
 		alerted := false
 		maxAlert := float32(0)
 		for _, mv := range ts.stealthMiscValues() {
@@ -923,15 +962,15 @@ func (s *Server) creatureSightAlertBand(motion *creatureMotion, ts *session, dis
 			if visibilityRange > 30.0 {
 				visibilityRange = 30.0
 			}
-			alertRange := visibilityRange*1.08 + 1.5
+			alertRange := visibilityRange + (visibilityRange*0.08 + 1.5)
+			if alertRange > maxAlert {
+				maxAlert = alertRange
+			}
 			if cdist > alertRange {
 				return false, 0
 			}
 			if cdist > visibilityRange {
 				alerted = true
-				if alertRange > maxAlert {
-					maxAlert = alertRange
-				}
 			}
 		}
 		if !alerted {
@@ -1104,6 +1143,7 @@ func (s *Server) playerSeerCanDetectInvisibilityOfCreature(seer *session, tm *cr
 			seerInvis[aura.MiscValue] = true
 		}
 	}
+	seer.addPassiveAuraSumsByMisc(spellAuraInvisibilityDetect, seerDetect)
 	for misc, value := range targetInvis {
 		detect, ok := seerDetect[misc]
 		if !ok || detect < value {
@@ -1153,6 +1193,7 @@ func (s *Server) playerSeerCanDetectStealthOfCreature(seer *session, tm *creatur
 		}
 		seerDetect[aura.MiscValue] += int32(aura.Amount)
 	}
+	seer.addPassiveAuraSumsByMisc(spellAuraStealthDetect, seerDetect)
 	seerLevel := uint32(1)
 	if seer.player.Level > 0 {
 		seerLevel = uint32(seer.player.Level)
@@ -1611,9 +1652,15 @@ func (s *Server) creatureSeerSpellGateVisibleToPlayer(m *creatureMotion, ts *ses
 	if s.spellGateCreatureNeverSeesPlayer(m, ts) {
 		return false
 	}
-	// No always leg: CanAlwaysSee is base-false for creatures, and
-	// the target player's charmer-or-owner leg has no Go model
-	// (sessions carry no charmer GUID for mind-controlled players).
+	// CanAlwaysSee (Object.cpp:1581): Creature::CanAlwaysSee
+	// (Creature.cpp:1952-1958) delegates to the AI, whose only
+	// override is GuardAI::CanSeeAlways (guardCanSeeAlways). The
+	// target player's charmer-or-owner IsAlwaysVisibleFor leg has
+	// no Go model (sessions carry no charmer GUID for
+	// mind-controlled players).
+	if guardCanSeeAlways(m, ts.playerGUID) {
+		return true
+	}
 	if decided, visible := gmLegVerdict(0, playerTargetGMValue(ts)); decided {
 		return visible
 	}
@@ -1683,6 +1730,11 @@ func (s *Server) controlledCreatureSeerSpellGateVisibleToPlayer(m *creatureMotio
 	if s.spellGateCreatureNeverSeesPlayer(m, ts) {
 		return false
 	}
+	// CanAlwaysSee reads the caster creature's AI (guardCanSeeAlways),
+	// not the controller's.
+	if guardCanSeeAlways(m, ts.playerGUID) {
+		return true
+	}
 	if decided, visible := gmLegVerdict(0, playerTargetGMValue(ts)); decided {
 		return visible
 	}
@@ -1739,6 +1791,9 @@ func (s *Server) petSeerSpellGateVisibleToPlayer(motion *creatureMotion, detectS
 	// CanNeverSee reads the pet motion, not the driving session.
 	if s.spellGateCreatureNeverSeesPlayer(motion, ts) {
 		return false
+	}
+	if guardCanSeeAlways(motion, ts.playerGUID) {
+		return true
 	}
 	if decided, visible := gmLegVerdict(0, playerTargetGMValue(ts)); decided {
 		return visible
