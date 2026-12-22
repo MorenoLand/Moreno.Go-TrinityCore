@@ -59708,9 +59708,9 @@ func (s *session) handleEffectSummonObject(ctx context.Context, spell wotlk.Spel
 		x, y, z = target.Destination.X, target.Destination.Y, target.Destination.Z
 	} else {
 		// WorldObject::GetClosePoint(DEFAULT_PLAYER_BOUNDING_RADIUS)
-		// (Object.cpp:3307, ObjectDefines.h:39): 0.389 in front of the caster.
-		x = s.player.X + 0.389*float32(math.Cos(float64(s.player.Orientation)))
-		y = s.player.Y + 0.389*float32(math.Sin(float64(s.player.Orientation)))
+		// (Object.cpp:3307, ObjectDefines.h:39): caster combat reach +
+		// 0.389 in front of the caster, through the GetNearPoint sweep.
+		x, y = s.server.sweepNearPointLOS(s.player.Map, s.player.X, s.player.Y, s.player.Z, float32(inspectCombatReach(s.player))+0.389, s.player.Orientation)
 		z = s.player.Z
 	}
 	lowGUID := s.server.nextDynamicGameObjectLowGUID()
@@ -66033,9 +66033,9 @@ func (s *session) handleEffectSummonObjectWild(ctx context.Context, spell wotlk.
 		x, y, z = target.Destination.X, target.Destination.Y, target.Destination.Z
 	} else {
 		// WorldObject::GetClosePoint(DEFAULT_PLAYER_BOUNDING_RADIUS)
-		// (Object.cpp:3307, ObjectDefines.h:39): 0.389 in front of the caster.
-		x = s.player.X + 0.389*float32(math.Cos(float64(s.player.Orientation)))
-		y = s.player.Y + 0.389*float32(math.Sin(float64(s.player.Orientation)))
+		// (Object.cpp:3307, ObjectDefines.h:39): caster combat reach +
+		// 0.389 in front of the caster, through the GetNearPoint sweep.
+		x, y = s.server.sweepNearPointLOS(s.player.Map, s.player.X, s.player.Y, s.player.Z, float32(inspectCombatReach(s.player))+0.389, s.player.Orientation)
 		z = s.player.Z
 	}
 	lowGUID := s.server.nextDynamicGameObjectLowGUID()

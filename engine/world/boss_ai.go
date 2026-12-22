@@ -6288,9 +6288,9 @@ func (s *Server) creatureEffectSummonObject(ctx context.Context, m *creatureMoti
 		x, y, z = snapshots[effIndex].X, snapshots[effIndex].Y, snapshots[effIndex].Z
 	} else if !hasDest {
 		// WorldObject::GetClosePoint(DEFAULT_PLAYER_BOUNDING_RADIUS)
-		// (Object.cpp:3307, ObjectDefines.h:39): 0.389 in front of the caster.
-		x = m.X + 0.389*float32(math.Cos(float64(m.Orientation)))
-		y = m.Y + 0.389*float32(math.Sin(float64(m.Orientation)))
+		// (Object.cpp:3307, ObjectDefines.h:39): caster combat reach +
+		// 0.389 in front of the caster, through the GetNearPoint sweep.
+		x, y = s.sweepNearPointLOS(m.Map, m.X, m.Y, m.Z, float32(m.combatReachOrDefault())+0.389, m.Orientation)
 		z = m.Z
 	}
 	lowGUID := s.nextDynamicGameObjectLowGUID()
@@ -6362,8 +6362,9 @@ func (s *Server) creatureEffectSummonObjectWild(ctx context.Context, m *creature
 	if effIndex < len(snapshots) && snapshots[effIndex].Has {
 		x, y, z = snapshots[effIndex].X, snapshots[effIndex].Y, snapshots[effIndex].Z
 	} else if !hasDest {
-		x = m.X + 0.389*float32(math.Cos(float64(m.Orientation)))
-		y = m.Y + 0.389*float32(math.Sin(float64(m.Orientation)))
+		// GetClosePoint(DEFAULT_PLAYER_BOUNDING_RADIUS): caster combat
+		// reach + 0.389 through the GetNearPoint sweep.
+		x, y = s.sweepNearPointLOS(m.Map, m.X, m.Y, m.Z, float32(m.combatReachOrDefault())+0.389, m.Orientation)
 		z = m.Z
 	}
 	lowGUID := s.nextDynamicGameObjectLowGUID()

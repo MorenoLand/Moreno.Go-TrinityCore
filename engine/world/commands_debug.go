@@ -1975,13 +1975,19 @@ func (s *session) handleDebugRaidReset(ctx context.Context, args []string) bool 
 
 // debugClosePoint mirrors the spawnvehicle position leg
 // (cs_debug.cpp:977-978): GetClosePoint(x, y, z, combatReach) resolves
-// through GetNearPoint to a point combatReach away along the player's
-// orientation (Object.cpp:3307-3311).
+// through GetNearPoint/GetNearPoint2D (Object.cpp:3307-3311, 3243-3270):
+// the anchor's own combat reach adds to the size argument, so the point
+// sits 2*combatReach along the player's orientation, taking the
+// GetNearPoint LoS sweep (sweepNearPointLOS).
 func (s *session) debugClosePoint() (x, y, z, o float32) {
 	p := s.player
-	reach := float64(p.CombatReach)
-	return p.X + float32(math.Cos(float64(p.Orientation))*reach),
-		p.Y + float32(math.Sin(float64(p.Orientation))*reach),
+	reach := float32(inspectCombatReach(p))
+	if s.server != nil {
+		cx, cy := s.server.sweepNearPointLOS(p.Map, p.X, p.Y, p.Z, 2*reach, p.Orientation)
+		return cx, cy, p.Z, p.Orientation
+	}
+	return p.X + float32(math.Cos(float64(p.Orientation))*float64(2*reach)),
+		p.Y + float32(math.Sin(float64(p.Orientation))*float64(2*reach)),
 		p.Z, p.Orientation
 }
 

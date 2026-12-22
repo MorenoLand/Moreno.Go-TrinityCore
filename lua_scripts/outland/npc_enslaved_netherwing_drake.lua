@@ -145,8 +145,10 @@ local function onAIUpdate(_, creature, diff)
             y = dummy:GetY()
             z = dummy:GetZ()
         else
-            x = creature:GetX()
-            y = creature:GetY()
+            -- GetRandomNearPosition(20) + 25z (zone_shadowmoon_valley.cpp:439-440).
+            local r, a = 20 * math.random(), math.random() * 2 * math.pi
+            x = creature:GetX() + r * math.cos(a)
+            y = creature:GetY() + r * math.sin(a)
             z = creature:GetZ() + 25
         end
         creature:SetCanFly(true)

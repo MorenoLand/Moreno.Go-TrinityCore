@@ -9297,19 +9297,21 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		dist32, err := luaFloat32Arg(args, 1)
-		if err != nil {
-			return nil, err
-		}
-		if dist32 < 0 {
-			return []any{[]any{}}, nil
+		dist32 := float32(250)
+		if len(args) > 1 {
+			var err error
+			dist32, err = luaFloat32Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
 		}
 		s.motionMu.Lock()
 		mapID, instanceID := motion.Map, motion.InstanceID
 		x, y := motion.X, motion.Y
+		srcReach, srcPhase := float32(motion.combatReachOrDefault()), motion.PhaseMask
 		s.motionMu.Unlock()
 		out := make([]any, 0)
-		for _, goObj := range s.gameObjectsInGridByEntry(ctx, mapID, instanceID, x, y, entry, dist32) {
+		for _, goObj := range s.gameObjectsInGridByEntry(ctx, mapID, instanceID, x, y, srcReach, srcPhase, entry, dist32) {
 			out = append(out, goObj)
 		}
 		return []any{out}, nil
@@ -9328,21 +9330,33 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		dist32, err := luaFloat32Arg(args, 1)
-		if err != nil {
-			return nil, err
+		dist32 := float32(250)
+		if len(args) > 1 {
+			var err error
+			dist32, err = luaFloat32Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
 		}
 		dist := float64(dist32)
 		srcReach := float64(motion.combatReachOrDefault())
 		s.motionMu.Lock()
 		var matches []*creatureMotion
 		for _, m := range s.motionMapLocked(motion.Map, motion.InstanceID) {
-			if m.Entry != entry {
+			if entry != 0 && m.Entry != entry {
 				continue
 			}
+			if luaRangePhase(m.PhaseMask)&luaRangePhase(motion.PhaseMask) == 0 {
+				continue
+			}
+			// AllCreaturesOfEntryInRange (GridNotifiers.h:1456-1484):
+			// range 0 = no range check, negative = outside |range|,
+			// positive = strict 2D with both reaches.
 			dx := float64(m.X - motion.X)
 			dy := float64(m.Y - motion.Y)
-			if d := math.Sqrt(dx*dx + dy*dy); d <= dist+srcReach+float64(m.combatReachOrDefault()) {
+			d := math.Sqrt(dx*dx + dy*dy)
+			limit := math.Abs(dist) + srcReach + float64(m.combatReachOrDefault())
+			if dist == 0 || dist > 0 && d < limit || dist < 0 && d >= limit {
 				matches = append(matches, m)
 			}
 		}
@@ -9383,10 +9397,13 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			if sess.isDeadOrGhost() {
 				continue
 			}
+			if luaRangePhase(sess.currentPlayerPhaseMask())&luaRangePhase(motion.PhaseMask) == 0 {
+				continue
+			}
 			dx := float64(sess.player.X - motion.X)
 			dy := float64(sess.player.Y - motion.Y)
 			dz := float64(sess.player.Z - motion.Z)
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+srcReach+1.5 {
+			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+srcReach+inspectCombatReach(sess.player) {
 				matches = append(matches, sess)
 			}
 		}

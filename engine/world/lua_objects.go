@@ -5062,20 +5062,29 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		if err != nil {
 			return nil, err
 		}
-		dist32, err := luaFloat32Arg(args, 1)
-		if err != nil {
-			return nil, err
+		dist32 := float32(250)
+		if len(args) > 1 {
+			var err error
+			dist32, err = luaFloat32Arg(args, 1)
+			if err != nil {
+				return nil, err
+			}
 		}
 		dist := float64(dist32)
 		srv.motionMu.Lock()
 		var matches []*creatureMotion
 		for _, m := range srv.motionMapLocked(state.Map, state.InstanceID) {
-			if m.Entry != entry {
+			if entry != 0 && m.Entry != entry {
+				continue
+			}
+			if luaRangePhase(m.PhaseMask)&luaRangePhase(state.PhaseMask) == 0 {
 				continue
 			}
 			dx := float64(m.X - state.X)
 			dy := float64(m.Y - state.Y)
-			if d := math.Sqrt(dx*dx + dy*dy); d <= dist+float64(m.combatReachOrDefault()) {
+			d := math.Sqrt(dx*dx + dy*dy)
+			limit := math.Abs(dist) + float64(m.combatReachOrDefault())
+			if dist == 0 || dist > 0 && d < limit || dist < 0 && d >= limit {
 				matches = append(matches, m)
 			}
 		}
@@ -5116,10 +5125,13 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 			if sess.isDeadOrGhost() {
 				continue
 			}
+			if luaRangePhase(sess.currentPlayerPhaseMask())&luaRangePhase(state.PhaseMask) == 0 {
+				continue
+			}
 			dx := float64(sess.player.X - state.X)
 			dy := float64(sess.player.Y - state.Y)
 			dz := float64(sess.player.Z - state.Z)
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+1.5 {
+			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+inspectCombatReach(sess.player) {
 				matches = append(matches, sess)
 			}
 		}
@@ -5788,11 +5800,25 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 // WorldObject::GetGameObjectListWithEntryInGrid (Object.cpp:3220, default
 // range 250.0f): every gameobject of entry within range using the 2D
 // metric (AllGameObjectsWithEntryInRange, GridNotifiers.h:1437-1454:
-// IsWithinDist(go, range, false) — no combat-reach additions, unlike
-// the creature list). DB-spawn model only, instance-hidden skipped,
+// IsWithinDist(go, range, false) — source combat reach added, GO reach
+// 0, strict, phase-filtered; entry 0 wildcards). DB-spawn model only,
+// instance-hidden skipped,
 // GUID-sorted for determinism (the C++ grid-visit order is unspecified).
-func (srv *Server) gameObjectsInGridByEntry(ctx context.Context, mapID, instanceID uint32, x, y float32, entry uint32, distance float32) []*scripting.Object {
-	rows, err := srv.WorldStore.DB.QueryContext(ctx, "SELECT g.guid, g.id, t.displayId, t.name, g.position_x, g.position_y, g.position_z, g.orientation, COALESCE(g.phaseMask, 0) FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id WHERE g.map = ? AND g.id = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ? ORDER BY g.guid", mapID, entry, float64(x-distance), float64(x+distance), float64(y-distance), float64(y+distance))
+func (srv *Server) gameObjectsInGridByEntry(ctx context.Context, mapID, instanceID uint32, x, y, srcReach float32, srcPhase uint32, entry uint32, distance float32) []*scripting.Object {
+	// AllGameObjectsWithEntryInRange (GridNotifiers.h:1437-1454): entry 0
+	// is a wildcard; the metric is IsWithinDist(go, range, false) — 2D,
+	// strict, source combat reach added (GO reach is 0); the searcher
+	// pre-filters InSamePhase.
+	range2d := distance + srcReach
+	entryClause := " AND g.id = ?"
+	args := []any{mapID}
+	if entry == 0 {
+		entryClause = ""
+	} else {
+		args = append(args, entry)
+	}
+	args = append(args, float64(x-range2d), float64(x+range2d), float64(y-range2d), float64(y+range2d))
+	rows, err := srv.WorldStore.DB.QueryContext(ctx, "SELECT g.guid, g.id, t.displayId, t.name, g.position_x, g.position_y, g.position_z, g.orientation, COALESCE(g.phaseMask, 0) FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id WHERE g.map = ?"+entryClause+" AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ? ORDER BY g.guid", args...)
 	if err != nil {
 		return nil
 	}
@@ -5810,7 +5836,10 @@ func (srv *Server) gameObjectsInGridByEntry(ctx context.Context, mapID, instance
 		if srv.isGameObjectHiddenInInstance(candidate.Map, candidate.InstanceID, candidate.GUID) {
 			continue
 		}
-		if currentDistance := float32(math.Hypot(float64(candidate.X-x), float64(candidate.Y-y))); currentDistance <= distance {
+		if luaRangePhase(candidate.PhaseMask)&luaRangePhase(srcPhase) == 0 {
+			continue
+		}
+		if currentDistance := float32(math.Hypot(float64(candidate.X-x), float64(candidate.Y-y))); currentDistance < range2d {
 			matches = append(matches, candidate)
 		}
 	}

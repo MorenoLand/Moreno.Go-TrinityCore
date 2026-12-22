@@ -204,11 +204,14 @@ func (s *session) fishingDestPoint(spell wotlk.Spell) (x, y, z float32, failReas
 	// Spell.cpp:1364: angle = rand_norm() * 35° - 17.5°, in radians.
 	angle := rand.Float32()*float32(35.0*math.Pi/180.0) - float32(17.5*math.Pi/180.0)
 	a := s.player.Orientation + angle
-	offset := dist + defaultPlayerBoundingRadius
-	x, y = x+offset*float32(math.Cos(float64(a))), y+offset*float32(math.Sin(float64(a)))
+	// GetClosePoint(size=0.389, distance2d=dist, relAngle=angle):
+	// GetNearPoint2D adds the caster's own combat reach on top.
+	offset := float32(inspectCombatReach(s.player)) + defaultPlayerBoundingRadius + dist
 	if s.server == nil {
+		x, y = normalizeMapCoord(x+offset*float32(math.Cos(float64(a)))), normalizeMapCoord(y+offset*float32(math.Sin(float64(a))))
 		return x, y, z, 0
 	}
+	x, y = s.server.sweepNearPointLOS(s.player.Map, x, y, z, offset, a)
 	// Spell.cpp:1367-1374: no liquid at the point fails NOT_HERE —
 	// Map::GetLiquidStatus reporting no water leaves liquidLevel at
 	// INVALID_HEIGHT, which is <= ground. The Go status already folds

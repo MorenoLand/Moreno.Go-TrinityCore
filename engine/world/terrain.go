@@ -1427,16 +1427,16 @@ func (s *Server) isWithinLOSInMapPoints(mapID uint32, origin, target losEndpoint
 // terrain/VMAP data hasLineOfSight fails open, so the first point
 // stands exactly as before on such maps.
 func (s *Server) sweepNearPointLOS(mapID uint32, anchorX, anchorY, anchorZ, radius, absAngle float32) (float32, float32) {
-	x := anchorX + radius*float32(math.Cos(float64(absAngle)))
-	y := anchorY + radius*float32(math.Sin(float64(absAngle)))
+	x := normalizeMapCoord(anchorX + radius*float32(math.Cos(float64(absAngle))))
+	y := normalizeMapCoord(anchorY + radius*float32(math.Sin(float64(absAngle))))
 	if s.hasLineOfSight(mapID, anchorX, anchorY, anchorZ, x, y, anchorZ) {
 		return x, y
 	}
 	firstX, firstY := x, y
 	for k := 1; k <= 15; k++ {
 		a := absAngle + float32(k)*float32(math.Pi)/8
-		x = anchorX + radius*float32(math.Cos(float64(a)))
-		y = anchorY + radius*float32(math.Sin(float64(a)))
+		x = normalizeMapCoord(anchorX + radius*float32(math.Cos(float64(a))))
+		y = normalizeMapCoord(anchorY + radius*float32(math.Sin(float64(a))))
 		if s.hasLineOfSight(mapID, anchorX, anchorY, anchorZ, x, y, anchorZ) {
 			return x, y
 		}

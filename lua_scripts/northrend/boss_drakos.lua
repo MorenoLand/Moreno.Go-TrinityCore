@@ -188,9 +188,12 @@ local function bombTick(creature, guid)
     local cx, cy, cz = creature:GetX(), creature:GetY(), creature:GetZ()
     for _ = 1, count do
         local angle = math.random() * math.pi * 2
-        local r = math.random() * 10
+        -- GetRandomNearPosition(frand(0,10)): radius is the product
+        -- U1*10*U2; returned orientation is the boss's own.
+        local r = math.random() * math.random() * 10
         creature:SummonCreature(NPC_UNSTABLE_SPHERE,
-            cx + r * math.cos(angle), cy + r * math.sin(angle), cz, 0, 7, 0)
+            cx + r * math.cos(angle), cy + r * math.sin(angle), cz,
+            creature:GetO(), 7, 0)
     end
     schedule(guid, "bomb", 2000, function()
         bombTick(creature, guid)

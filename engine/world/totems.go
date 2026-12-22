@@ -2169,7 +2169,8 @@ func (s *session) groundingTotemMagnetGUID(ctx context.Context, spell wotlk.Spel
 	}
 	// Spell.cpp:728-731: the redirect only runs for explicit enemy-unit
 	// targets, or plain unit targets not friendly to the caster.
-	explicitMask := spellExplicitUnitTargetMask(spell)
+	explicitMask := spell.Targets | spellExplicitUnitTargetMask(spell)
+	explicitMask |= spellMissingExplicitTargetMask(spell, explicitMask)
 	var victimSess *session
 	if victimGUID == s.playerGUID {
 		victimSess = s
@@ -2203,7 +2204,9 @@ func (s *session) groundingTotemMagnetGUID(ctx context.Context, spell wotlk.Spel
 	// Object.cpp:3200: the magnet must pass CheckExplicitTarget and
 	// IsValidAttackTarget — Go's unit-block and faction gates on the totem.
 	tgt, ok := s.getCombatTarget(ctx, totemGUID)
-	if !ok || tgt.Health == 0 {
+	// IsValidAttackTarget dead arm (Object.cpp:2968): passive /
+	// CAN_TARGET_DEAD spells may redirect onto a dead magnet.
+	if !ok || tgt.Health == 0 && spell.Attributes&spellAttr0Passive == 0 && spell.AttributesEx1&spellAttr2CanTargetDead == 0 {
 		return 0, false
 	}
 	if spellTargetUnitBlocked(spell, tgt.UnitFlags, tgt.FlagsExtra, false) {
@@ -2257,7 +2260,8 @@ func (s *Server) creatureGroundingTotemRedirect(ctx context.Context, m *creature
 	}
 	// Spell.cpp:728-731: the redirect only runs for explicit enemy-unit
 	// targets, or plain unit targets not friendly to the caster.
-	explicitMask := spellExplicitUnitTargetMask(spell)
+	explicitMask := spell.Targets | spellExplicitUnitTargetMask(spell)
+	explicitMask |= spellMissingExplicitTargetMask(spell, explicitMask)
 	victimSess := s.findSessionByGUID(victimGUID)
 	if victimSess == nil || victimSess.player == nil {
 		// The magnet aura lives on the totem's owner; without a live player
@@ -2296,7 +2300,7 @@ func (s *Server) creatureGroundingTotemRedirect(ctx context.Context, m *creature
 	// The totem must be a live motion on the caster's map (C++ operates on
 	// the in-map object; a despawned totem cannot redirect).
 	tm := s.findCreatureMotion(m.Map, m.InstanceID, totemGUID)
-	if tm == nil || tm.Health == 0 {
+	if tm == nil || tm.Health == 0 && spell.Attributes&spellAttr0Passive == 0 && spell.AttributesEx1&spellAttr2CanTargetDead == 0 {
 		return 0, false
 	}
 	// Object.cpp:3200: the magnet must pass CheckExplicitTarget and
