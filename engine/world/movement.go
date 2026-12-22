@@ -1206,7 +1206,7 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 	if !vehicleMover && !possessedMover && s.player != nil {
 		if key := terrainLiquidCellKey(s.player.X, s.player.Y); key != s.darkWaterCell || s.inLava || s.inDarkWater {
 			s.darkWaterCell = key
-			status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight)
+			status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, s.playerLiquidCollisionHeight())
 			s.setInDarkWater(s.server.playerTransportGUID(s.player) == 0 && status != liquidStatusNoWater && data.typeFlags&liquidTypeDarkWater != 0)
 			// Unit::ProcessTerrainStatusUpdate (Unit.cpp:3292-3320) runs
 			// on every position update, gated on the server-computed

@@ -348,10 +348,13 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			}
 			// WorldObject::_IsWithinDist (Object.cpp:1147-1167) tests
 			// strict < on the squared distance (Position::IsInDist,
-			// Position.h:146-148); the combat-reach fold and the
-			// InSamePhase leg stay unmodeled — generic objects carry
-			// neither reach nor phase in Fields.
-			return []any{float64(objectDistance(object, other, false)) < distance}, nil
+			// Position.h:146-148), 3D or 2D per the is3D argument
+			// (Eluna WorldObjectMethods.h:1013/1032, default true);
+			// the combat-reach fold and the InSamePhase leg stay
+			// unmodeled — generic objects carry neither reach nor
+			// phase in Fields.
+			twoDimensional := len(args) > 2 && args[2] == false
+			return []any{float64(objectDistance(object, other, twoDimensional)) < distance}, nil
 		}, true
 	case "IsWithinDist3d", "IsWithinDist2d":
 		// Point forms (WorldObjectMethods.h): IsWithinDist3d(x, y, z, dist)

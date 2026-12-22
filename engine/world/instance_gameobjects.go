@@ -1304,6 +1304,7 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	// always miss and fall back instance-wide — fan out from the captured
 	// coordinates instead (SendObjectDeSpawnAnim, Object.cpp:1826).
 	s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase)
+	s.broadcastDestroyObjectAt(mapID, instanceID, guid, x, y, z, phase)
 	// Eluna WORLD_EVENT_ON_DELETE_GAMEOBJECT (32): same Delete /
 	// DespawnOrUnsummon twin as the world despawn path above, fired
 	// with the same pre-delete object. C++ order is 32 at queue time,

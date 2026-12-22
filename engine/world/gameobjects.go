@@ -2116,6 +2116,23 @@ func (s *Server) broadcastGameObjectDespawnAt(mapID, instanceID uint32, guid uin
 	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), buf.Bytes(), mapID, instanceID, x, y, z, phase)
 }
 
+// broadcastDestroyObjectAt is the DestroyForNearbyPlayers leg of
+// WorldObject::RemoveFromWorld (Object.cpp:1112-1120, :3512-3541):
+// SMSG_DESTROY_OBJECT (GUID + onDeath byte, 0 for non-units) fanned
+// out from the removed object's captured position/phase, after any
+// despawn-anim packet. GameObject::Delete (GameObject.cpp:924-940)
+// and DynamicObject::Remove (DynamicObject.cpp:170-177) both end in
+// RemoveFromWorld, so their Go despawn twins send anim then destroy.
+func (s *Server) broadcastDestroyObjectAt(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32) {
+	if s == nil || guid == 0 {
+		return
+	}
+	buf := protocol.NewBuffer(9)
+	buf.WriteU64(guid)
+	buf.WriteU8(0)
+	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), buf.Bytes(), mapID, instanceID, x, y, z, phase)
+}
+
 func (s *Server) nextDynamicGameObjectLowGUID() uint32 {
 	s.objectsMu.Lock()
 	defer s.objectsMu.Unlock()
@@ -2798,6 +2815,7 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 	}
 	if removed {
 		s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase)
+		s.broadcastDestroyObjectAt(mapID, instanceID, guid, x, y, z, phase)
 	} else {
 		s.broadcastGameObjectDespawn(mapID, guid)
 	}

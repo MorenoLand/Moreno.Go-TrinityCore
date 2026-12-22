@@ -107,6 +107,21 @@ func (s *session) handleExitSwimming() {
 	}
 }
 
+// playerLiquidCollisionHeight is the GetCollisionHeight() argument
+// WorldObject::UpdatePositionData (Object.cpp:1088-1093) passes to
+// the terrain-status query: Unit::GetCollisionHeight
+// (Unit.cpp:14122-14146), model/mount/scale specific, with
+// DEFAULT_COLLISION_HEIGHT (Object.h:69) when the model resolves to
+// zero or no DBC row exists. It sets the UNDER_WATER threshold
+// (liquid depth > collisionHeight), so the flat default misreads
+// the in/under-water boundary for large or small models.
+func (s *session) playerLiquidCollisionHeight() float32 {
+	if h, found, err := playerCollisionHeightFor(s); err == nil && found && h > 0 {
+		return h
+	}
+	return terrainDefaultCollisionHeight
+}
+
 // updateLiquidSpell is the liquid-aura leg of
 // Unit::ProcessTerrainStatusUpdate (Unit.cpp:3294-3320): when the liquid
 // the player swims in changes, the old liquid's spell is removed and
@@ -130,7 +145,7 @@ func (s *session) updateLiquidSpell(ctx context.Context) {
 	// on swim transitions and liquid-cell changes; the swap itself is a
 	// no-op unless the liquid changed.
 	var curEntry uint32
-	if status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight); status&(liquidStatusInWater|liquidStatusUnderWater) != 0 {
+	if status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, s.playerLiquidCollisionHeight()); status&(liquidStatusInWater|liquidStatusUnderWater) != 0 {
 		curEntry = data.entry
 	}
 	if curEntry == s.lastLiquidEntry {

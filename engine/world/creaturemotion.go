@@ -5019,13 +5019,20 @@ func (s *Server) creatureCanStartAttack(ctx context.Context, caller *creatureMot
 	}
 	// Non-flyer Z arm (Creature.cpp:1974, CREATURE_Z_ATTACK_RANGE = 3,
 	// Creature.h:57). C++ CanFly is template flight OR live flying;
-	// Go splits those into CanFly and the Flying movement flag.
+	// Go splits those into CanFly and the Flying movement flag. The
+	// compared value is GetDistanceZ (Object.cpp:1139-1145): |dz|
+	// minus BOTH combat reaches, floored at 0 — so the raw |dz|
+	// bound is 3 + m_CombatDistance + ownReach + targetReach.
 	if !caller.CanFly && !caller.Flying {
 		dz := target.z - caller.Z
 		if dz < 0 {
 			dz = -dz
 		}
-		if dz > 3+combatDist {
+		targetReach := target.combatReach
+		if targetReach <= 0 {
+			targetReach = 1.5
+		}
+		if dz > 3+combatDist+caller.combatReachOrDefault()+targetReach {
 			return false
 		}
 	}
@@ -17805,7 +17812,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if p.Sess != nil && p.Sess.player != nil && p.Sess.player.CombatReach > 0 {
 			victimReach = p.Sess.player.CombatReach
 		}
-		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), s.levelForTargetCreature(motion, uint32(p.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, p.X, p.Y, p.Z) {
+		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange, victimReach) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), s.levelForTargetCreature(motion, uint32(p.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, p.X, p.Y, p.Z) {
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "player_guid", p.GUID, "player_zone", p.Sess.player.Zone)
 			// Eluna CREATURE_EVENT_ON_MOVE_IN_LOS (27): a boolean true vetoes
 			// the default aggro engage, mirroring ElunaCreatureAI::
@@ -18073,7 +18080,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if victim.CombatReach > 0 {
 				victimReach = victim.CombatReach
 			}
-			if !canCreatureStartAttack(motion, victimPos, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(s.levelForTargetCreature(victim, motion.Level, uint32(victim.Level)), s.levelForTargetCreature(motion, uint32(victim.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {
+			if !canCreatureStartAttack(motion, victimPos, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange, victimReach) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(s.levelForTargetCreature(victim, motion.Level, uint32(victim.Level)), s.levelForTargetCreature(motion, uint32(victim.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {
 				continue
 			}
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "victim_guid", victim.GUID, "victim_entry", victim.Entry)
@@ -18813,8 +18820,12 @@ func (s *Server) stepVehicleAI(ctx context.Context, motion *creatureMotion, now 
 	return false
 }
 
-func canCreatureStartAttack(motion *creatureMotion, target playerPos, distance, attackDistance, zAttackRange float32) bool {
-	return motion != nil && (motion.CanFly || math.Abs(float64(target.Z-motion.Z)) <= float64(zAttackRange)) && distance <= attackDistance
+func canCreatureStartAttack(motion *creatureMotion, target playerPos, distance, attackDistance, zAttackRange, targetReach float32) bool {
+	// The Z arm compares GetDistanceZ (Object.cpp:1139-1145), |dz|
+	// minus both combat reaches, against CREATURE_Z_ATTACK_RANGE +
+	// m_CombatDistance (Creature.cpp:1974); zAttackRange carries the
+	// latter sum, so both reaches widen the raw |dz| bound here.
+	return motion != nil && (motion.CanFly || math.Abs(float64(target.Z-motion.Z)) <= float64(zAttackRange+motion.combatReachOrDefault()+targetReach)) && distance <= attackDistance
 }
 
 // creatureSightAccessiblePlaceOK is Unit::isInAccessiblePlaceFor

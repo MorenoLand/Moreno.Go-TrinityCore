@@ -1219,17 +1219,22 @@ func (s *Server) despawnDynamicSpellObject(guid uint64) {
 	if !ok || object == nil {
 		return
 	}
-	// DynamicObject::Remove (DynamicObject.cpp:176-182) sends the
-	// despawn anim FIRST, before RemoveFromWorld's viewpoint/aura legs:
-	// SMSG_GAMEOBJECT_DESPAWN_ANIM carrying only the GUID — never
-	// SMSG_DESTROY_OBJECT (WorldObject::SendObjectDeSpawnAnim,
-	// Object.cpp:1826-1831).
+	// DynamicObject::Remove (DynamicObject.cpp:170-177) sends the
+	// despawn anim FIRST (SendObjectDeSpawnAnim, Object.cpp:1826),
+	// then RemoveFromWorld (DynamicObject.cpp:63-83) ends in
+	// WorldObject::RemoveFromWorld (Object.cpp:1112-1120), whose
+	// DestroyForNearbyPlayers leg sends SMSG_DESTROY_OBJECT.
 	packet := protocol.NewBuffer(8)
 	packet.WriteU64(object.GUID)
 	if object.PhaseMask != 0 {
 		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
+		s.broadcastDestroyObjectAt(object.Map, object.InstanceID, object.GUID, object.X, object.Y, object.Z, object.PhaseMask)
 	} else {
 		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, nil)
+		destroyBuf := protocol.NewBuffer(9)
+		destroyBuf.WriteU64(object.GUID)
+		destroyBuf.WriteU8(0)
+		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, nil)
 	}
 	// DynamicObject::RemoveFromWorld (DynamicObject.cpp:63-83): the dynobj's
 	// own aura is removed, which strips it from every target

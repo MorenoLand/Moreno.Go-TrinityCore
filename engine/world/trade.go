@@ -627,9 +627,8 @@ func (s *session) handleInitiateTrade(ctx context.Context, payload []byte) bool 
 			return true
 		}
 	}
-	// Reference: TradeHandler.cpp:695-699 — IsWithinDistInMap(..., false) is a
-	// 2D (X/Y only) check at TRADE_DISTANCE.
-	if targetSess.player.Map != s.player.Map || distance2D(s.player.X, s.player.Y, targetSess.player.X, targetSess.player.Y) > tradeDistance {
+	// Reference: TradeHandler.cpp:695-699 — IsWithinDistInMap(..., false).
+	if !s.tradeWithinDist(targetSess) {
 		_ = s.sendTradeStatus(tradeStatusTargetTooFar, 0, 0, 0, 0, 0)
 		return true
 	}
@@ -641,6 +640,32 @@ func (s *session) handleInitiateTrade(ctx context.Context, payload []byte) bool 
 	_ = targetSess.sendTradeStatus(tradeStatusBeginTrade, s.playerGUID, 0, 0, 0, 0)
 	s.debug("trade initiated", "from", s.accountName, "to", targetSess.accountName)
 	return true
+}
+
+// tradeWithinDist is IsWithinDistInMap(other, TRADE_DISTANCE, false)
+// (TradeHandler.cpp:271/695, Object.cpp:1238-1241 + _IsWithinDist
+// :1147-1167): same map (instance included) and same phase, then the
+// 2D distance against TRADE_DISTANCE plus BOTH combat reaches
+// (incOwnRadius/incTargetRadius default true), strict <
+// (Position::IsInDist2d, Position.h:143-148).
+func (s *session) tradeWithinDist(other *session) bool {
+	if s == nil || s.player == nil || other == nil || other.player == nil {
+		return false
+	}
+	if s.player.Map != other.player.Map || s.player.InstanceID != other.player.InstanceID {
+		return false
+	}
+	if s.currentPlayerPhaseMask()&other.currentPlayerPhaseMask() == 0 {
+		return false
+	}
+	reach := func(c float32) float64 {
+		if c <= 0 {
+			return 1.5
+		}
+		return float64(c)
+	}
+	maxDist := tradeDistance + reach(s.player.CombatReach) + reach(other.player.CombatReach)
+	return distance2D(s.player.X, s.player.Y, other.player.X, other.player.Y) < maxDist
 }
 
 // handleBeginTrade processes CMSG_BEGIN_TRADE (0x117).
@@ -1237,7 +1262,7 @@ func (s *session) handleAcceptTrade(ctx context.Context) bool {
 	// BACK_TO_TRADE notice to the trader (partner), not to the acceptor.
 	// The trade window stays open — neither side tears down.
 	// C++ uses IsWithinDistInMap(..., false): 2D at TRADE_DISTANCE.
-	if partner.player == nil || s.player.Map != partner.player.Map || distance2D(s.player.X, s.player.Y, partner.player.X, partner.player.Y) > tradeDistance {
+	if partner.player == nil || !s.tradeWithinDist(partner) {
 		_ = s.sendTradeStatus(tradeStatusTargetTooFar, 0, 0, 0, 0, 0)
 		s.trade.Accepted = false
 		_ = partner.sendTradeStatus(tradeStatusBackToTrade, 0, 0, 0, 0, 0)
