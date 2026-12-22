@@ -4330,13 +4330,24 @@ func (s *Server) ownerPlayerForGUID(guid uint64, mapID, instanceID uint32) *sess
 			}
 			return nil
 		}
+		// Owned but uncharmed: the owner GUID is the pick
+		// (Unit.h:1170); player-typed owner resolves (no self
+		// fallback), creature owner keeps the ToPlayer self leg.
+		if sess.player.CharmerGUID == 0 {
+			if owner := sess.player.SummonedByGUID; owner != 0 && uint16(owner>>48) == 0 {
+				if os := s.findSessionByGUID(owner); os != nil && os.player != nil && os.player.Map == mapID && os.player.InstanceID == instanceID {
+					return os
+				}
+				return nil
+			}
+		}
 		return sess
 	}
 	if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {
-		for _, ownerGUID := range []uint64{m.CharmerGUID, m.OwnerGUID} {
-			if ownerGUID == 0 {
-				continue
-			}
+		// Single pick (Unit.h:1170): charmer while charmed, else
+		// owner; only a player-typed pick resolves (a creature
+		// charmer with a player owner reads nil, Object.cpp:2226).
+		if ownerGUID := creatureCharmerOrOwnerGUID(m); ownerGUID != 0 && uint16(ownerGUID>>48) == 0 {
 			if sess := s.findSessionByGUID(ownerGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 				return sess
 			}

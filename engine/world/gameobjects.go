@@ -90,6 +90,7 @@ type dynamicGameObjectState struct {
 	LastUsedScriptIDKnown bool
 	OwnerGUID             uint64
 	OwnerListed           bool   // in the owner's m_gameObj list (Unit::AddGameObject, Unit.cpp:5208); owner-stamped-but-unlisted GOs (transmitted chest/default, creature ritual) are invisible to GetGameObject/RemoveGameObject(spellid)/RemoveAllGameObjects
+	NotSpawnedByDefault   bool   // !m_spawnedByDefault (GameObject.cpp:127 ctor true; only SummonGameObject's unlisted arm sets false, Object.cpp:2089) — respawn expiry despawns only when set (GameObject.cpp:607)
 	SpellID               uint32 // creating spell, for Spell::cancel's RemoveGameObject(spellId) sweep (Spell.cpp:3255)
 	FishingHandled        bool
 	FishingUses           uint32
@@ -2956,6 +2957,96 @@ func summonGOAnimProgress(goType uint8) uint8 {
 		return 0
 	}
 	return 255
+}
+
+// armSummonGameObjectRespawn is the SetRespawnTime(respawnSecs)
+// expiry (Object.cpp:2085 -> GameObject.cpp:552-627, respawn-
+// compatibility mode): the timer is NOT a plain despawn. At expiry
+// m_respawnTime zeroes (one-shot), usetimes reset, and:
+//   - fishing node: GO_JUST_DEACTIVATED -> Delete (even listed;
+//     the player-owner SMSG_FISH_ESCAPED leg has no Go twin here);
+//   - !spawnedByDefault (the SummonGameObject unlisted arm):
+//     GO_JUST_DEACTIVATED -> Delete, except a chest/goober without
+//     IsDespawnAtAction and without owner/spell, which restocks /
+//     re-readies and persists (GameObject.cpp:809-826);
+//   - spawnedByDefault (listed summon): door/button reset, AI
+//     Reset, AddToMap — a refresh; the GO persists until the owner
+//     removal sweep (RemoveAllGameObjects) deletes it.
+//
+// respawnSecs == 0 arms nothing (SetRespawnTime(0) sets no timer).
+// The AI-Reset leg rides the smart state when present; the
+// AddToMap leg re-broadcasts the create block.
+func (s *Server) armSummonGameObjectRespawn(dyn *dynamicGameObjectState, respawnSecs uint32) {
+	if s == nil || dyn == nil || respawnSecs == 0 {
+		return
+	}
+	dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
+		st := s.gameObjectState(dyn.Map, dyn.InstanceID, dyn.GUID)
+		if st == nil {
+			return
+		}
+		if st.Type == GameObjectTypeFishingNode {
+			s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
+			return
+		}
+		if st.NotSpawnedByDefault {
+			if (st.Type == GameObjectTypeChest || st.Type == GameObjectTypeGoober) &&
+				st.OwnerGUID == 0 && st.SpellID == 0 && !s.gameObjectTemplateDespawnAtAction(st.Entry, st.Type) {
+				// Restock/re-ready and persist; no second timer
+				// (m_respawnTime already zeroed in C++).
+				s.objectsMu.Lock()
+				if cur := s.gameObjectStateLocked(dyn.Map, dyn.InstanceID, dyn.GUID); cur != nil {
+					cur.LootState = goLootStateReady
+					cur.LootStateSet = true
+					cur.RestockTime = 0
+				}
+				s.objectsMu.Unlock()
+				return
+			}
+			s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
+			return
+		}
+		// Listed refresh: door/button back to spawn state, usetimes
+		// cleared, create re-broadcast (AddToMap twin).
+		if (st.Type == GameObjectTypeDoor || st.Type == GameObjectTypeButton) && st.State != GameObjectStateReady {
+			s.setGameObjectStateInInstance(dyn.Map, dyn.InstanceID, dyn.GUID, st.SpawnState)
+		}
+		s.objectsMu.Lock()
+		var snapshot *dynamicGameObjectState
+		if cur := s.gameObjectStateLocked(dyn.Map, dyn.InstanceID, dyn.GUID); cur != nil {
+			cur.FishingUses = 0
+			cp := *cur
+			snapshot = &cp
+		}
+		s.objectsMu.Unlock()
+		if snapshot != nil {
+			s.broadcastGameObjectCreateForState(snapshot)
+		}
+	})
+}
+
+// gameObjectTemplateDespawnAtAction is
+// GameObjectTemplate::IsDespawnAtAction (GameObjectData.h:425-433):
+// chest.consumable (data3) / goober.consumable (data5).
+func (s *Server) gameObjectTemplateDespawnAtAction(entry uint32, goType uint8) bool {
+	col := ""
+	switch goType {
+	case GameObjectTypeChest:
+		col = "data3"
+	case GameObjectTypeGoober:
+		col = "data5"
+	default:
+		return false
+	}
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return false
+	}
+	var d int64
+	if err := s.WorldStore.DB.QueryRowContext(context.Background(),
+		"SELECT COALESCE("+col+", 0) FROM gameobject_template WHERE entry = ? LIMIT 1", entry).Scan(&d); err != nil {
+		return false
+	}
+	return d != 0
 }
 
 func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {

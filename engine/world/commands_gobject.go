@@ -21,7 +21,6 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
@@ -991,6 +990,10 @@ func (s *session) handleGObjectAddTemp(ctx context.Context, args []string) bool 
 		spawnSecs = int64(v)
 	}
 	lowGUID := s.server.nextDynamicGameObjectLowGUID()
+	size := tmpl.size
+	if size <= 0 {
+		size = 1.0
+	}
 	dyn := &dynamicGameObjectState{
 		GUID:           gameObjectGUID(lowGUID, entry),
 		LowGUID:        lowGUID,
@@ -1004,16 +1007,20 @@ func (s *session) handleGObjectAddTemp(ctx context.Context, args []string) bool 
 		Z:              s.player.Z,
 		Orientation:    s.player.Orientation,
 		State:          GameObjectStateReady,
+		AnimProgress:   summonGOAnimProgress(tmpl.goType), // Create animprogress 255 (Object.cpp:2079)
 		Type:           tmpl.goType,
 		DisplayID:      tmpl.displayID,
-		Size:           tmpl.size,
+		Size:           size,
 		ParentRotation: [4]float32{0, 0, 0, 1},
 		LocalRotation:  [4]float32{rotX, rotY, rotZ, rotW},
+		PhaseMask:      s.currentPlayerPhaseMask(), // GetPhaseMask (Object.cpp:2079)
 		IsRuntimeSpawn: true,
 	}
-	dyn.DespawnTimer = time.AfterFunc(time.Duration(spawnSecs)*time.Second, func() {
-		s.server.despawnDynamicGameObject(dyn.GUID)
-	})
+	// Listed summon: expiry refreshes, never despawns; spawntime 0
+	// arms no timer (armSummonGameObjectRespawn).
+	if spawnSecs > 0 {
+		s.server.armSummonGameObjectRespawn(dyn, uint32(spawnSecs))
+	}
 	s.server.spawnDynamicGameObject(dyn)
 	return true
 }

@@ -1336,7 +1336,15 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		if !ok {
 			return false, nil
 		}
-		return s.nearestGameObjectEntryInRange(ctx, uint32(row.Value1), float32(row.Value2), ox, oy, oz, oReach), nil
+		originPhase := s.currentPlayerPhaseMask()
+		if row.ConditionTarget == 1 {
+			s.server.motionMu.Lock()
+			if m := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, creatureGUID); m != nil {
+				originPhase = m.PhaseMask
+			}
+			s.server.motionMu.Unlock()
+		}
+		return s.nearestGameObjectEntryInRange(ctx, uint32(row.Value1), float32(row.Value2), ox, oy, oz, oReach, originPhase), nil
 	case 31: // CONDITION_OBJECT_ENTRY_GUID (ConditionMgr.cpp:358-380: type id
 		// must match, then the entry matches unless Value2 is 0, then the
 		// spawn id matches when Value3 is set)
@@ -1676,11 +1684,20 @@ func (s *session) nearestCreatureEntryGUIDInRange(entry uint32, radius float32, 
 		}
 		// Winner by GetDistance (raw minus both reaches, floored at 0,
 		// Object.cpp:1169-1173) under the shrinking i_range, strictly.
-		adj := distance3D(x, y, z, motion.X, motion.Y, motion.Z) - originReach - float64(motion.combatReachOrDefault())
+		// The entry gate is IsWithinDistInMap (raw < radius + reaches),
+		// so radius 0 still matches raw < reachSum (adj 0) — the
+		// adj < bestDist test alone would drop it (bestDist starts at
+		// radius); the found flag keeps the first such match (ties
+		// keep the first grid-visited, strict <).
+		raw := distance3D(x, y, z, motion.X, motion.Y, motion.Z)
+		if raw >= float64(radius)+originReach+float64(motion.combatReachOrDefault()) {
+			continue
+		}
+		adj := raw - originReach - float64(motion.combatReachOrDefault())
 		if adj < 0 {
 			adj = 0
 		}
-		if adj < bestDist {
+		if !found || adj < bestDist {
 			bestDist = adj
 			bestGUID = motion.GUID
 			found = true
@@ -1701,15 +1718,16 @@ func (s *session) nearestCreatureEntryGUIDInRange(entry uint32, radius float32, 
 // spell-target scan's semantics. The checker's GUID self-exclusion is
 // vacuous here — the search origin is always the player or a gossip/vendor
 // creature while gameobject GUIDs carry the 0xF110 high part, so they can
-// never collide. Phase masks have no Go model (same as condition 29).
-// Reports whether any gameobject qualifies.
-func (s *session) nearestGameObjectEntryInRange(ctx context.Context, entry uint32, radius float32, x, y, z float32, originReach float64) bool {
+// never collide. The InSamePhase leg rides the scan's phaseMask
+// (IsWithinDistInMap, Object.cpp:1238-1241). Reports whether any
+// gameobject qualifies.
+func (s *session) nearestGameObjectEntryInRange(ctx context.Context, entry uint32, radius float32, x, y, z float32, originReach float64, originPhase uint32) bool {
 	if s == nil || s.player == nil || s.server == nil {
 		return false
 	}
 	found := false
 	s.scanNearbyGameObjectsAt(ctx, s.player.Map, s.player.InstanceID, x, y, radius+float32(originReach), func(g nearbyGameObject) {
-		if found || g.entry != entry {
+		if found || g.entry != entry || luaRangePhase(g.phaseMask)&luaRangePhase(originPhase) == 0 {
 			return
 		}
 		// IsWithinDistInMap with GO combat reach 0: raw strictly under

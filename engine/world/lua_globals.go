@@ -368,12 +368,11 @@ func (s *Server) luaSpawnRuntimeGameObject(args scripting.SpawnArgs, tmpl *gobje
 	if size <= 0 {
 		size = 1.0
 	}
-	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: args.Entry, Map: args.MapID, InstanceID: args.InstanceID, X: args.X, Y: args.Y, Z: args.Z, Orientation: args.O, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: args.Phase, IsRuntimeSpawn: true}
-	if args.DurOrRespawnTime > 0 {
-		dyn.DespawnTimer = time.AfterFunc(time.Duration(args.DurOrRespawnTime)*time.Second, func() {
-			s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
-		})
-	}
+	rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(args.O), 0, 0)
+	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: args.Entry, NotSpawnedByDefault: true, Map: args.MapID, InstanceID: args.InstanceID, X: args.X, Y: args.Y, Z: args.Z, Orientation: args.O, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: args.Phase, IsRuntimeSpawn: true}
+	// Ownerless dynamic spawn: expiry despawns (chest/goober
+	// restock exception inside armSummonGameObjectRespawn).
+	s.armSummonGameObjectRespawn(dyn, args.DurOrRespawnTime)
 	s.spawnDynamicGameObject(dyn)
 	state := luaGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: args.Entry, DisplayID: tmpl.displayID, Name: tmpl.name, Map: args.MapID, InstanceID: args.InstanceID, X: args.X, Y: args.Y, Z: args.Z, Orientation: args.O, Type: uint32(tmpl.goType), GoState: 1, LootState: 1, PhaseMask: args.Phase}
 	return s.luaGameObjectObject(state)

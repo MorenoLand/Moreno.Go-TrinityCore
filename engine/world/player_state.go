@@ -7438,7 +7438,11 @@ func (s *session) handleAlterAppearance(ctx context.Context, payload []byte) boo
 		// scanNearbyGameObjectsAt skips hidden GOs, so an unspawned
 		// chair is a residual miss.
 		reach := float64(s.player.CombatReach)
+		originPhase := s.currentPlayerPhaseMask()
 		s.scanNearbyGameObjectsAt(ctx, s.player.Map, s.player.InstanceID, px, py, 5.0+float32(reach), func(g nearbyGameObject) {
+			if luaRangePhase(g.phaseMask)&luaRangePhase(originPhase) == 0 {
+				return
+			}
 			raw := distance3D(px, py, pz, g.x, g.y, g.z)
 			if raw >= 5.0+reach {
 				return

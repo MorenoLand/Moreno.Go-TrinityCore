@@ -1086,6 +1086,21 @@ func (s *Server) creatureAffectingPlayerSession(m *creatureMotion) *session {
 	charmed := m.CharmerGUID != 0
 	if sess := s.findSessionByGUID(coGUID); sess != nil && sess.player != nil &&
 		(charmed || sess.player.Map == m.Map && sess.player.InstanceID == m.InstanceID) {
+		// owner->GetCharmerOrOwnerPlayerOrPlayerItself (Object.cpp:2241):
+		// an owner player itself charmed/owned by a player resolves
+		// to that player (same map, no fallback); creature-typed
+		// pick keeps the owner player (ToPlayer leg).
+		pick := sess.player.CharmerGUID
+		if pick == 0 {
+			pick = sess.player.SummonedByGUID
+		}
+		if pick != 0 && uint16(pick>>48) == 0 {
+			if ps := s.findSessionByGUID(pick); ps != nil && ps.player != nil &&
+				ps.player.Map == sess.player.Map && ps.player.InstanceID == sess.player.InstanceID {
+				return ps
+			}
+			return nil
+		}
 		return sess
 	}
 	owner := s.findCreatureMotion(m.Map, m.InstanceID, coGUID)

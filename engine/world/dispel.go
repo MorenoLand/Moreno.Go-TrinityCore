@@ -249,7 +249,10 @@ func (s *Server) spellModOwnerSession(mapID, instanceID uint32, casterGUID uint6
 			ownerGUID = m.CharmOwnerGUID
 		}
 		if ownerGUID != 0 {
-			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
+			// GetOwner is same-map scoped (Object.cpp:2203-2206):
+			// a cross-map owner player reads nil mod owner.
+			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil &&
+				os.player.Map == mapID && os.player.InstanceID == instanceID {
 				return os
 			}
 		}
@@ -279,16 +282,22 @@ func (s *Server) spellModOwnerSession(mapID, instanceID uint32, casterGUID uint6
 		}
 		// A no-slot player totem (Anti-Magic Zone, Lightwell) holds no
 		// activeTotems slot; its motion OwnerGUID is the GetOwner read.
-		if m := s.findCreatureMotion(mapID, instanceID, casterGUID); m != nil && m.OwnerGUID != 0 {
-			if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
-				return os
+		if m := s.findCreatureMotion(mapID, instanceID, casterGUID); m != nil {
+			// motionOwnerGUID: pre-charm banked owner (charm does
+			// not rewrite UNIT_FIELD_SUMMONEDBY in C++).
+			if ownerGUID := motionOwnerGUID(m); ownerGUID != 0 {
+				if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil &&
+					os.player.Map == mapID && os.player.InstanceID == instanceID {
+					return os
+				}
 			}
 		}
 	}
 	// GameObject leg (Object.cpp:2260-2266): a player-owned GO caster's
 	// mod owner is its owner player; a creature owner reads nil.
 	if goState := s.gameObjectState(mapID, instanceID, casterGUID); goState != nil && goState.OwnerGUID != 0 {
-		if os := s.findSessionByGUID(goState.OwnerGUID); os != nil && os.player != nil {
+		if os := s.findSessionByGUID(goState.OwnerGUID); os != nil && os.player != nil &&
+			os.player.Map == mapID && os.player.InstanceID == instanceID {
 			return os
 		}
 	}
@@ -314,7 +323,8 @@ func (s *Server) spellModOwnerSessionForMotion(m *creatureMotion) *session {
 			ownerGUID = m.CharmOwnerGUID
 		}
 		if ownerGUID != 0 {
-			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
+			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil &&
+				os.player.Map == m.Map && os.player.InstanceID == m.InstanceID {
 				return os
 			}
 		}
@@ -344,8 +354,9 @@ func (s *Server) spellModOwnerSessionForMotion(m *creatureMotion) *session {
 		}
 		// No-slot totem (Anti-Magic Zone, Lightwell): the motion's own
 		// OwnerGUID is the GetOwner read.
-		if m.OwnerGUID != 0 {
-			if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
+		if ownerGUID := motionOwnerGUID(m); ownerGUID != 0 {
+			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil &&
+				os.player.Map == m.Map && os.player.InstanceID == m.InstanceID {
 				return os
 			}
 		}
@@ -353,7 +364,8 @@ func (s *Server) spellModOwnerSessionForMotion(m *creatureMotion) *session {
 	// GameObject leg (Object.cpp:2260-2266) for a synthetic GO motion:
 	// BaseIsGameObject with the owner stamped by syntheticGOMotion.
 	if m.BaseIsGameObject && m.OwnerGUID != 0 {
-		if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
+		if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil &&
+			os.player.Map == m.Map && os.player.InstanceID == m.InstanceID {
 			return os
 		}
 	}

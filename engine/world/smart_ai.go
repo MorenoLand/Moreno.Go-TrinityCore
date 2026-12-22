@@ -3589,6 +3589,10 @@ func (s *Server) smartActionSummonCreature(ctx context.Context, motion *creature
 		return
 	}
 	origin := s.summonOriginFromMotion(motion)
+	// SmartScript.cpp:1265,1273 calls the float SummonCreature
+	// overload (Object.cpp:2056-2063): all-zero coords take the
+	// close point and o == 0 the summoner orientation.
+	origin.ClosePointFallback = true
 	attackInvoker := ev.row.actionParam4 != 0
 	summonAt := func(x, y, z, o float32, attackGUID uint64) {
 		summoned := s.summonTempCreature(ctx, origin, ev.row.actionParam1, x, y, z, o, uint8(summonType-1), ev.row.actionParam3)
@@ -4441,7 +4445,21 @@ func (s *Server) smartActionCallAreaExploredOrEventHappens(ctx context.Context, 
 // session, else the charmer-or-owner player of an invoker creature (one
 // level — GetCharmerOrOwnerGUID, Unit.h:1170), else nil.
 func (s *Server) smartInvokerPlayerSession(motion *creatureMotion, invokerGUID uint64) *session {
-	if sess := s.findSessionByGUID(invokerGUID); sess != nil {
+	if sess := s.findSessionByGUID(invokerGUID); sess != nil && sess.player != nil {
+		// Player invoker: charmer-or-owner GUID player-typed picks
+		// that player (same map, no self fallback, Object.cpp:2226);
+		// creature-typed pick keeps the ToPlayer self leg.
+		pick := sess.player.CharmerGUID
+		if pick == 0 {
+			pick = sess.player.SummonedByGUID
+		}
+		if pick != 0 && uint16(pick>>48) == 0 {
+			if ps := s.findSessionByGUID(pick); ps != nil && ps.player != nil &&
+				ps.player.Map == sess.player.Map && ps.player.InstanceID == sess.player.InstanceID {
+				return ps
+			}
+			return nil
+		}
 		return sess
 	}
 	if motion == nil {
@@ -4451,8 +4469,11 @@ func (s *Server) smartInvokerPlayerSession(motion *creatureMotion, invokerGUID u
 	if tm == nil {
 		return nil
 	}
-	if ownerGUID := creatureCharmerOrOwnerGUID(tm); ownerGUID != 0 {
-		return s.findSessionByGUID(ownerGUID)
+	if ownerGUID := creatureCharmerOrOwnerGUID(tm); ownerGUID != 0 && uint16(ownerGUID>>48) == 0 {
+		if sess := s.findSessionByGUID(ownerGUID); sess != nil && sess.player != nil &&
+			sess.player.Map == motion.Map && sess.player.InstanceID == motion.InstanceID {
+			return sess
+		}
 	}
 	return nil
 }
@@ -4722,12 +4743,10 @@ func (s *Server) smartActionSummonGO(ctx context.Context, motion *creatureMotion
 			size = 1.0
 		}
 		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: ev.row.actionParam1, OwnerGUID: ownerGUID, OwnerListed: listed, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
-		if ev.row.actionParam2 > 0 {
-			dyn.DespawnTimer = time.AfterFunc(time.Duration(ev.row.actionParam2)*time.Second, func() {
-				s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
-			})
-		}
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: ev.row.actionParam1, OwnerGUID: ownerGUID, OwnerListed: listed, NotSpawnedByDefault: !listed, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		// Type-0 listed rows refresh at expiry, type-1/GO-source
+		// unlisted rows despawn (armSummonGameObjectRespawn).
+		s.armSummonGameObjectRespawn(dyn, ev.row.actionParam2)
 		s.spawnDynamicGameObject(dyn)
 	}
 	if ev.row.targetType == smartTargetPosition {
@@ -6142,16 +6161,17 @@ func (s *Server) smartActionMoveToPos(ctx context.Context, motion *creatureMotio
 
 // smartGameObjectSpawnedByDefault is GameObject::isSpawnedByDefault
 // (GameObject.cpp:1081-1110): the DB spawntimesecs sign — >= 0 means
-// spawned by default. A live runtime spawn reads as not spawned by
-// default first (SummonGameObject sets SetSpawnedByDefault(false),
-// Object.cpp:2089); a static GO with no readable row reads as spawned
-// by default, matching Create's default (GameObject.cpp:127).
+// spawned by default. A live runtime spawn reads its stamped
+// m_spawnedByDefault (ctor true, GameObject.cpp:127; only
+// SummonGameObject's unlisted arm sets false, Object.cpp:2089 — a
+// listed summon stays true); a static GO with no readable row reads
+// as spawned by default, matching Create's default.
 func (s *Server) smartGameObjectSpawnedByDefault(ctx context.Context, mapID, instanceID uint32, guid uint64) bool {
 	if s == nil {
 		return true
 	}
 	if st := s.gameObjectState(mapID, instanceID, guid); st != nil && st.IsRuntimeSpawn {
-		return false
+		return !st.NotSpawnedByDefault
 	}
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
 		return true

@@ -651,6 +651,28 @@ func (s *Server) luaUnitObjectForGUID(mapID, instanceID uint32, guid uint64) any
 	return nil
 }
 
+// luaUnitObjectForGUIDSameMap is luaUnitObjectForGUID with the
+// ObjectAccessor::GetUnit map scope (ObjectAccessor.cpp:187-215):
+// a player owner/charmer-or-owner on another map/instance resolves
+// nil, as does a creature motion outside the map/instance registry.
+// The GetOwner bridges (Object.cpp:2203-2206) ride this; the
+// charmer-pointer twins keep the unscoped luaUnitObjectForGUID.
+func (s *Server) luaUnitObjectForGUIDSameMap(mapID, instanceID uint32, guid uint64) any {
+	if s == nil || guid == 0 {
+		return nil
+	}
+	if ts := s.findSessionByGUID(guid); ts != nil && ts.player != nil {
+		if ts.player.Map != mapID || ts.player.InstanceID != instanceID {
+			return nil
+		}
+		return ts.luaPlayer()
+	}
+	if tm := s.findCreatureMotion(mapID, instanceID, guid); tm != nil {
+		return s.luaMotionCreature(tm)
+	}
+	return nil
+}
+
 // controlledMinionInCombat is the Unit::UpdatePetCombatState scan
 // (Unit.cpp:8992-9008): any m_Controlled minion in combat. The
 // UNIT_FLAG_PET_IN_COMBAT wire bit derives from it in the values

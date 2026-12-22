@@ -326,6 +326,41 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 	return summoned
 }
 
+// worldTriggerEntry is WORLD_TRIGGER (Unit.h:33).
+const worldTriggerEntry uint32 = 12999
+
+// summonTrigger is WorldObject::SummonTrigger (Object.cpp:2107-2124):
+// a WORLD_TRIGGER temp summon through the float SummonCreature
+// overload (close-point/orientation fallbacks ride the origin flag),
+// DEAD_DESPAWN when despawnMs is 0 else TIMED_DESPAWN (Go 0-based
+// 6/2), then the summoner's faction+level stamped when the summoner
+// is a player or unit (stampFactionLevel; a GO base stamps neither).
+// The C++ GetAI factory leg has no Lua twin and no in-tree caller
+// passes one — residual. The stamp lands after the create broadcast
+// with a values update, the SetFaction/SetLevel bridge pattern
+// (C++ likewise stamps after SummonCreature returns).
+func (s *Server) summonTrigger(ctx context.Context, origin tempSummonOrigin, x, y, z, ang float32, despawnMs uint32, faction, level uint32, stampFactionLevel bool) *creatureMotion {
+	origin.ClosePointFallback = true
+	summonType := uint8(tempSummonTimedDespawn)
+	if despawnMs == 0 {
+		summonType = uint8(tempSummonDeadDespawn)
+	}
+	summoned := s.summonTempCreature(ctx, origin, worldTriggerEntry, x, y, z, ang, summonType, despawnMs)
+	if summoned == nil || !stampFactionLevel {
+		return summoned
+	}
+	s.motionMu.Lock()
+	summoned.Faction = faction
+	summoned.FactionKnown = true
+	summoned.Level = level
+	summoned.LevelKnown = true
+	mapID, instanceID, guid := summoned.Map, summoned.InstanceID, summoned.GUID
+	s.motionMu.Unlock()
+	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid,
+		map[int]uint32{unitFieldFaction: faction, unitFieldLevel: level})
+	return summoned
+}
+
 // summonCreatureGroup is WorldObject::SummonCreatureGroup
 // (Object.cpp:2132-2151): looks up (GetEntry(), SUMMONER_TYPE_CREATURE
 // or SUMMONER_TYPE_GAMEOBJECT for a GO base, group) in
@@ -416,8 +451,9 @@ func (s *Server) summonMapCreatureGroup(ctx context.Context, mapID, instanceID, 
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return nil
 	}
+	groupID &= 0xFF // C++ group param is uint8 (Object.cpp:2009)
 	rows, err := s.WorldStore.DB.QueryContext(ctx,
-		"SELECT entry, position_x, position_y, position_z, orientation, summonTime FROM creature_summon_groups WHERE summonerId = ? AND summonerType = 2 AND groupId = ?",
+		"SELECT entry, position_x, position_y, position_z, orientation, summonType, summonTime FROM creature_summon_groups WHERE summonerId = ? AND summonerType = 2 AND groupId = ?",
 		mapID, groupID)
 	if err != nil {
 		return nil
@@ -428,8 +464,14 @@ func (s *Server) summonMapCreatureGroup(ctx context.Context, mapID, instanceID, 
 	for rows.Next() {
 		var entry int64
 		var x, y, z, o float64
-		var summonTime int64
-		if err := rows.Scan(&entry, &x, &y, &z, &o, &summonTime); err != nil {
+		var rowType, summonTime int64
+		if err := rows.Scan(&entry, &x, &y, &z, &o, &rowType, &summonTime); err != nil {
+			continue
+		}
+		// The loader drops rows with summonType > TEMPSUMMON_MANUAL_DESPAWN
+		// whole (ObjectMgr.cpp:2057-2063), map groups included, even
+		// though this path never reads the type itself.
+		if rowType > 8 {
 			continue
 		}
 		summonType := uint8(tempSummonDeadDespawn)
@@ -1452,21 +1494,22 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.setCreatureOwnerGUID(motion, guid)
 		return nil, nil
 	}
-	// GetOwner returns the owning player object for a pet/guardian motion
-	// (Unit::GetOwner, Unit.h) or nil when the motion has no owner or the
-	// owner session is gone. Lets Lua port owner-targeted arms such as
+	// GetOwner is WorldObject::GetOwner (Object.cpp:2203-2206):
+	// ObjectAccessor::GetUnit(*this, GetOwnerGUID()) — the owner unit
+	// (player or creature) on the SAME map/instance, nil cross-map or
+	// when unowned/gone. Lets Lua port owner-targeted arms such as
 	// the ebon gargoyle's JustDied owner-aura strip; the ev4 killer arg
 	// is the killer session's player, not the owner, so handlers must not
 	// use it as the owner.
 	methods["GetOwner"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
-		ownerGUID := motionOwnerGUID(motion)
+		mapID, instanceID, ownerGUID := motion.Map, motion.InstanceID, motionOwnerGUID(motion)
 		s.motionMu.Unlock()
 		if ownerGUID == 0 {
 			return []any{nil}, nil
 		}
-		if owner := s.findSessionByGUID(ownerGUID); owner != nil {
-			return []any{owner.luaPlayer()}, nil
+		if obj := s.luaUnitObjectForGUIDSameMap(mapID, instanceID, ownerGUID); obj != nil {
+			return []any{obj}, nil
 		}
 		return []any{nil}, nil
 	}
@@ -6378,6 +6421,44 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{out}, nil
 	}
+	// SummonTrigger(x, y, z, ang, despawnMs) is
+	// WorldObject::SummonTrigger (Object.cpp:2107-2124) on the
+	// creature surface: WORLD_TRIGGER (12999), despawnMs 0 =
+	// DEAD_DESPAWN else TIMED_DESPAWN, summoner faction+level
+	// stamped. Backs the akilzon storm/cloud trigger arms.
+	methods["SummonTrigger"] = func(ctx context.Context, args []any) ([]any, error) {
+		x, err := luaFloat32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		y, err := luaFloat32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		z, err := luaFloat32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		ang, err := luaFloat32Arg(args, 3)
+		if err != nil {
+			return nil, err
+		}
+		var despawnMs uint32
+		if len(args) > 4 {
+			if despawnMs, err = luaUint32Arg(args, 4); err != nil {
+				return nil, err
+			}
+		}
+		origin := s.summonOriginFromMotion(motion)
+		s.motionMu.Lock()
+		faction, level := motion.Faction, motion.Level
+		s.motionMu.Unlock()
+		summoned := s.summonTrigger(ctx, origin, x, y, z, ang, despawnMs, faction, level, true)
+		if summoned == nil {
+			return []any{nil}, nil
+		}
+		return []any{s.luaMotionCreature(summoned)}, nil
+	}
 	// SpawnCreature is WorldObject::SpawnCreature (WorldObjectMethods.h),
 	// the Eluna 1-8 spawn-type twin of SummonCreature; the shared
 	// spawnCreatureFromOrigin funnel above documents the type translation
@@ -6403,10 +6484,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// GetClosePoint(combatReach) -> GetNearPoint2D: effectiveReach (R) on
 	// top of distance2d (R); the collision/ground folds have no Go model,
 	// documented). The summon
-	// type is the C++ default GO_SUMMON_TIMED_OR_CORPSE_DESPAWN: a positive
-	// respawnTime despawns the object when it elapses (time.AfterFunc, the
-	// gobject-add-temp precedent; the respawn scheduler is unmodeled), 0
-	// persists. The summoner-GO tracking leg (Unit::AddGameObject, Unit.cpp)
+	// type is the C++ default GO_SUMMON_TIMED_OR_CORPSE_DESPAWN (listed,
+	// spawnedByDefault): respawnTime expiry refreshes, it does not
+	// despawn (GameObject.cpp:552-627; armSummonGameObjectRespawn);
+	// only the type-1 unlisted arm despawns at expiry. The
+	// summoner-GO tracking leg (Unit::AddGameObject, Unit.cpp)
 	// has no Lua-visible effect — Go carries OwnerGUID on the dyn state,
 	// which is what the instance hooks and rituals read.
 	// spawnDynamicGameObject broadcasts the create block to the map/instance
@@ -6486,12 +6568,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			size = 1.0
 		}
 		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: summonType == 0, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
-		if respawnSecs > 0 {
-			dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
-				s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
-			})
-		}
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: summonType == 0, NotSpawnedByDefault: summonType != 0, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		s.armSummonGameObjectRespawn(dyn, respawnSecs)
 		s.spawnDynamicGameObject(dyn)
 		return []any{newGUID}, nil
 	}
@@ -9363,7 +9441,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		mapID, instanceID := motion.Map, motion.InstanceID
 		x, y, z := motion.X, motion.Y, motion.Z
-		reach := motion.CombatReach
+		reach := motion.combatReachOrDefault()
 		phase, selfGUID := motion.PhaseMask, motion.GUID
 		s.motionMu.Unlock()
 		return []any{s.nearestGameObjectByEntry(ctx, mapID, instanceID, x, y, z, entry, dist32, reach, phase, selfGUID)}, nil

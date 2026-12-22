@@ -5018,18 +5018,20 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		}
 		return float64(1)
 	})
-	// GetOwner is GameObject::GetOwner (Object.h:429, Unit::GetOwner
-	// via UNIT_FIELD_SUMMONEDBY): the owning player object, or nil
-	// when the GO has no owner or the owner session is gone. DB
-	// spawns carry no owner in Go (OwnerGUID 0); only runtime-spawned
-	// GOs populate it (dynamicGameObjects / instanceGameObjects).
+	// GetOwner is GameObject::GetOwner (Object.h:429 ->
+	// WorldObject::GetOwner, Object.cpp:2203-2206):
+	// ObjectAccessor::GetUnit on UNIT_FIELD_SUMMONEDBY — the owner
+	// unit (player or creature) on the SAME map/instance, nil
+	// cross-map/unowned/gone. DB spawns carry no owner in Go
+	// (OwnerGUID 0); only runtime-spawned GOs populate it
+	// (dynamicGameObjects / instanceGameObjects).
 	// Backs the soulwell gossip gate (go_scripts.cpp:538-564).
 	methods["GetOwner"] = func(_ context.Context, _ []any) ([]any, error) {
 		if state.OwnerGUID == 0 {
 			return []any{nil}, nil
 		}
-		if owner := srv.findSessionByGUID(state.OwnerGUID); owner != nil {
-			return []any{owner.luaPlayer()}, nil
+		if obj := srv.luaUnitObjectForGUIDSameMap(state.Map, state.InstanceID, state.OwnerGUID); obj != nil {
+			return []any{obj}, nil
 		}
 		return []any{nil}, nil
 	}
@@ -5464,6 +5466,42 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		}
 		return []any{out}, nil
 	}
+	// SummonTrigger(x, y, z, ang, despawnMs) is
+	// WorldObject::SummonTrigger (Object.cpp:2107-2124) on a
+	// gameobject base: WORLD_TRIGGER (12999), despawnMs 0 =
+	// DEAD_DESPAWN else TIMED_DESPAWN, and NO faction/level stamp
+	// (the C++ copy leg is player/unit only). Backs the gnomeregan
+	// GO-base trigger arm.
+	methods["SummonTrigger"] = func(ctx context.Context, args []any) ([]any, error) {
+		x, err := luaFloat32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		y, err := luaFloat32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		z, err := luaFloat32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		ang, err := luaFloat32Arg(args, 3)
+		if err != nil {
+			return nil, err
+		}
+		var despawnMs uint32
+		if len(args) > 4 {
+			if despawnMs, err = luaUint32Arg(args, 4); err != nil {
+				return nil, err
+			}
+		}
+		origin := tempSummonOrigin{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID, X: state.X, Y: state.Y, Z: state.Z, O: state.Orientation, Reach: 0, Phase: state.PhaseMask, HasPhase: true}
+		summoned := srv.summonTrigger(ctx, origin, x, y, z, ang, despawnMs, 0, 0, false)
+		if summoned == nil {
+			return []any{nil}, nil
+		}
+		return []any{srv.luaMotionCreature(summoned)}, nil
+	}
 	// SpawnCreature is WorldObject::SpawnCreature (WorldObjectMethods.h),
 	// the Eluna 1-8 spawn-type twin of SummonCreature; the shared
 	// spawnCreatureFromOrigin funnel (lua_creature_events.go) documents
@@ -5538,12 +5576,8 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 			size = 1.0
 		}
 		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, Map: state.Map, InstanceID: state.InstanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: state.PhaseMask, IsRuntimeSpawn: true}
-		if respawnSecs > 0 {
-			dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
-				srv.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
-			})
-		}
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, NotSpawnedByDefault: true, Map: state.Map, InstanceID: state.InstanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: state.PhaseMask, IsRuntimeSpawn: true}
+		srv.armSummonGameObjectRespawn(dyn, respawnSecs)
 		srv.spawnDynamicGameObject(dyn)
 		return []any{newGUID}, nil
 	}
@@ -5893,6 +5927,22 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 		}
 		return mask&originPhase != 0
 	}
+	// A hidden runtime GO duplicating a static row suppresses that
+	// row (the smart scan's dynHidden twin, smart_ai.go): the C++
+	// grid holds ONE object per GUID, unspawned when hidden.
+	hiddenDyn := map[uint64]bool{}
+	srv.objectsMu.RLock()
+	for _, dyn := range srv.dynamicGameObjects {
+		if dyn != nil && dyn.Hidden && dyn.Map == mapID && dyn.InstanceID == instanceID {
+			hiddenDyn[dyn.GUID] = true
+		}
+	}
+	for _, dyn := range srv.instanceGameObjects[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}] {
+		if dyn != nil && dyn.Hidden {
+			hiddenDyn[dyn.GUID] = true
+		}
+	}
+	srv.objectsMu.RUnlock()
 	goArgs := make([]any, 0, 4)
 	eventClause := gameEventSpawnClause("geg.eventEntry", srv.activeEventList(ctx), &goArgs)
 	queryArgs := append([]any{mapID, entry, float64(x - distance - originReach), float64(x + distance + originReach), float64(y - distance - originReach), float64(y + distance + originReach)}, goArgs...)
@@ -5904,9 +5954,11 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 	var nearest luaGameObjectState
 	// GridNotifiers.h:743-745: gate IsWithinDistInMap(range) (raw <
 	// range+originReach, GO reach 0), narrowing by GetDistance
-	// (raw-originReach clamped) — together: adjusted < best, best
-	// starting at the requested range.
+	// (raw-originReach clamped). Range 0 still matches raw <
+	// originReach (adjusted 0), so the gate is the raw test and the
+	// winner test is found-or-strictly-nearer, not adjusted < range.
 	nearestDistance := float64(distance)
+	found := false
 	for rows.Next() {
 		var candidate luaGameObjectState
 		if err := rows.Scan(&candidate.LowGUID, &candidate.Entry, &candidate.DisplayID, &candidate.Name, &candidate.X, &candidate.Y, &candidate.Z, &candidate.Orientation, &candidate.PhaseMask); err != nil {
@@ -5916,13 +5968,17 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 		candidate.InstanceID = instanceID
 		candidate.GoState, candidate.LootState = 1, 1
 		candidate.GUID = gameObjectGUID(candidate.LowGUID, candidate.Entry)
-		if candidate.GUID == selfGUID || !samePhase(candidate.PhaseMask) || srv.isGameObjectHiddenInInstance(candidate.Map, candidate.InstanceID, candidate.GUID) {
+		if candidate.GUID == selfGUID || hiddenDyn[candidate.GUID] || !samePhase(candidate.PhaseMask) || srv.isGameObjectHiddenInInstance(candidate.Map, candidate.InstanceID, candidate.GUID) {
 			continue
 		}
 		dx, dy, dz := float64(candidate.X-x), float64(candidate.Y-y), float64(candidate.Z-z)
-		currentDistance := pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(originReach))
-		if currentDistance < nearestDistance {
-			nearest, nearestDistance = candidate, currentDistance
+		raw := math.Sqrt(dx*dx + dy*dy + dz*dz)
+		if raw >= float64(distance)+float64(originReach) {
+			continue
+		}
+		currentDistance := pointDistance(raw, float64(originReach))
+		if !found || currentDistance < nearestDistance {
+			nearest, nearestDistance, found = candidate, currentDistance, true
 		}
 	}
 	// Runtime GOs live in the dynamic/instance stores, not the spawn table,
@@ -5940,10 +5996,11 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 			return
 		}
 		dx, dy, dz := float64(dyn.X-x), float64(dyn.Y-y), float64(dyn.Z-z)
-		currentDistance := float32(pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(originReach)))
-		if float64(currentDistance) >= float64(distance) {
+		raw := math.Sqrt(dx*dx + dy*dy + dz*dz)
+		if raw >= float64(distance)+float64(originReach) {
 			return
 		}
+		currentDistance := float32(pointDistance(raw, float64(originReach)))
 		dynCandidates = append(dynCandidates, dynCandidate{state: luaGameObjectState{GUID: dyn.GUID, LowGUID: dyn.LowGUID, Entry: dyn.Entry, DisplayID: dyn.DisplayID, Map: dyn.Map, InstanceID: dyn.InstanceID, X: dyn.X, Y: dyn.Y, Z: dyn.Z, Orientation: dyn.Orientation, Type: uint32(dyn.Type), GoState: uint32(dyn.State), LootState: 1, PhaseMask: dyn.PhaseMask}, distance: currentDistance})
 	}
 	for _, dyn := range srv.dynamicGameObjects {
@@ -5958,12 +6015,12 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 		if srv.isGameObjectHiddenInInstance(cand.state.Map, cand.state.InstanceID, cand.state.GUID) {
 			continue
 		}
-		if float64(cand.distance) < nearestDistance {
+		if !found || float64(cand.distance) < nearestDistance {
 			return srv.luaGameObjectObject(cand.state)
 		}
 		break
 	}
-	if nearest.GUID == 0 {
+	if !found {
 		return nil
 	}
 	return srv.luaGameObjectObject(nearest)

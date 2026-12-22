@@ -375,12 +375,22 @@ func (s *session) luaPlayer() *scripting.Object {
 	// GetControllerGUID/GetControllerGUIDS are Unit::GetCharmerOrOwnerGUID
 	// (Unit.h:1170) and WorldObject::GetCharmerOrOwnerOrOwnGUID
 	// (Object.cpp:2196): charmer else owner, else the unit's own GUID.
-	// Players carry no owner leg, so both read the live charmer slot
-	// (UNIT_FIELD_CHARMEDBY); the S form falls back to the own GUID.
-	methods["GetControllerGUID"] = luaNoArgs(func() any { return state.CharmerGUID })
+	// Charmer slot (UNIT_FIELD_CHARMEDBY) first, else the owner slot
+	// (UNIT_FIELD_SUMMONEDBY, state.SummonedByGUID — an owned but
+	// uncharmed player resolves to its owner, Object.cpp:2196-2201);
+	// the S form falls back to the own GUID.
+	methods["GetControllerGUID"] = luaNoArgs(func() any {
+		if state.CharmerGUID != 0 {
+			return state.CharmerGUID
+		}
+		return state.SummonedByGUID
+	})
 	methods["GetControllerGUIDS"] = luaNoArgs(func() any {
 		if state.CharmerGUID != 0 {
 			return state.CharmerGUID
+		}
+		if state.SummonedByGUID != 0 {
+			return state.SummonedByGUID
 		}
 		return state.GUID
 	})
@@ -4654,20 +4664,16 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{s.server.luaUnitObjectForGUID(state.Map, state.InstanceID, guid)}, nil
 	}
-	// GetOwner is Unit::GetOwner (UnitMethods.h:596): the
-	// UNIT_FIELD_SUMMONEDBY read, here the session-only
-	// SummonedByGUID (the SetOwnerGUID write target); the owning
-	// player object, or nil when no owner is set or the owner
-	// session is gone (the GO GetOwner precedent). DELTA: a
-	// creature owner resolves to nil, as on the GO surface.
+	// GetOwner is WorldObject::GetOwner (Object.cpp:2203-2206,
+	// UnitMethods.h:596): ObjectAccessor::GetUnit on the
+	// UNIT_FIELD_SUMMONEDBY read (state.SummonedByGUID, the
+	// SetOwnerGUID write target) — the owner unit (player or
+	// creature) on the SAME map/instance, nil cross-map/unowned/gone.
 	methods["GetOwner"] = luaNoArgs(func() any {
 		if state.SummonedByGUID == 0 {
 			return nil
 		}
-		if owner := s.server.findSessionByGUID(state.SummonedByGUID); owner != nil {
-			return owner.luaPlayer()
-		}
-		return nil
+		return s.server.luaUnitObjectForGUIDSameMap(state.Map, state.InstanceID, state.SummonedByGUID)
 	})
 	// GetTotem(slot) is the m_SummonSlot totem-slot read (Unit.h): Go's
 	// TotemSlots are 0..3 (Fire/Earth/Water/Air, totems.go), where C++
@@ -8647,6 +8653,43 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		return []any{s.server.luaMotionCreature(summoned)}, nil
 	}
+	// SummonTrigger(x, y, z, ang, despawnMs) is
+	// WorldObject::SummonTrigger (Object.cpp:2107-2124) on the player
+	// surface: WORLD_TRIGGER (12999), despawnMs 0 = DEAD_DESPAWN else
+	// TIMED_DESPAWN, player faction+level stamped.
+	methods["SummonTrigger"] = func(ctx context.Context, args []any) ([]any, error) {
+		x, err := luaFloat32Arg(args, 0)
+		if err != nil {
+			return nil, err
+		}
+		y, err := luaFloat32Arg(args, 1)
+		if err != nil {
+			return nil, err
+		}
+		z, err := luaFloat32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		ang, err := luaFloat32Arg(args, 3)
+		if err != nil {
+			return nil, err
+		}
+		var despawnMs uint32
+		if len(args) > 4 {
+			if despawnMs, err = luaUint32Arg(args, 4); err != nil {
+				return nil, err
+			}
+		}
+		if s.server == nil {
+			return []any{nil}, nil
+		}
+		origin := tempSummonOrigin{Map: state.Map, InstanceID: state.InstanceID, GUID: state.GUID, X: state.X, Y: state.Y, Z: state.Z, O: state.Orientation, Reach: float64(state.CombatReach)}
+		summoned := s.server.summonTrigger(ctx, origin, x, y, z, ang, despawnMs, s.effectiveFactionTemplate(state.Race), uint32(state.Level), true)
+		if summoned == nil {
+			return []any{nil}, nil
+		}
+		return []any{s.server.luaMotionCreature(summoned)}, nil
+	}
 	// SpawnCreature is WorldObject::SpawnCreature (WorldObjectMethods.h),
 	// the Eluna 1-8 spawn-type twin of SummonCreature; the shared
 	// spawnCreatureFromOrigin funnel (lua_creature_events.go) documents
@@ -8677,9 +8720,10 @@ func (s *session) luaPlayer() *scripting.Object {
 	// coords fall back to a close point 2*combatReach in facing
 	// direction at the summoner (Object.cpp:2095-2099 -> GetClosePoint
 	// -> GetNearPoint2D; collision/ground folds unmodeled). The summon
-	// type is the C++ default GO_SUMMON_TIMED_OR_CORPSE_DESPAWN: a
-	// positive respawnTime despawns the object when it elapses
-	// (time.AfterFunc, the gobject-add-temp precedent), 0 persists.
+	// type is the C++ default GO_SUMMON_TIMED_OR_CORPSE_DESPAWN; a
+	// player summon is always listed/spawnedByDefault, so respawnTime
+	// expiry refreshes instead of despawning (GameObject.cpp:552-627;
+	// armSummonGameObjectRespawn), 0 arms no timer.
 	// The summoner-GO tracking leg (Unit::AddGameObject, Unit.cpp) has
 	// no Lua-visible effect — Go carries OwnerGUID on the dyn state,
 	// which is what the instance hooks and rituals read. Backs the
@@ -8740,11 +8784,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
 		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: true, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
-		if respawnSecs > 0 {
-			dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
-				s.server.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
-			})
-		}
+		s.server.armSummonGameObjectRespawn(dyn, respawnSecs)
 		s.server.spawnDynamicGameObject(dyn)
 		return []any{newGUID}, nil
 	}

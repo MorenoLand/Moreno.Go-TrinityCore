@@ -3053,7 +3053,10 @@ func (m *creatureMotion) matchesLiveState(alive bool) bool {
 	if m.DeathState == creatureDeathDead {
 		return false
 	}
-	return (m.DeathState == creatureDeathAlive && m.Health > 0) == alive
+	// JUST_RESPAWNED is Go's post-respawn state (health restored,
+	// creaturemotion.go respawn leg): C++ reads ALIVE there, so it
+	// matches alive=true, never alive=false.
+	return ((m.DeathState == creatureDeathAlive && m.Health > 0) || m.DeathState == creatureDeathJustRespawned) == alive
 }
 
 // scriptNameIDs is the Go twin of ObjectMgr::_scriptNamesStore

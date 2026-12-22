@@ -761,19 +761,17 @@ func (s *Server) diminishingSource(mapID, instanceID uint32, casterGUID uint64) 
 	if m == nil {
 		return diminishingSourceInfo{}
 	}
-	// GetCharmerOrOwner: charmer first, then owner. Go's OwnerGUID is
-	// overwritten by charm in places (creaturemotion.go:2024), so both
-	// slots are consulted, charmer first.
-	for _, guid := range []uint64{m.CharmerGUID, m.OwnerGUID} {
-		if guid == 0 || guid == casterGUID {
-			continue
-		}
-		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+	// GetCharmerOrOwner (Unit.h:1175) picks ONE unit: the charmer
+	// while charmed, else the owner — never a fallback loop (a
+	// creature charmer with a player owner sources from the charmer).
+	if guid := creatureCharmerOrOwnerGUID(m); guid != 0 && guid != casterGUID {
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil &&
+			sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 			return diminishingSourceInfo{isPlayer: true}
 		}
 		if owner := s.findCreatureMotion(mapID, instanceID, guid); owner != nil {
-			// Source is the owner creature (an npcbot whose pet
-			// cast, a creature-owned summon): only its npcbot
+			// Source is the charmer/owner creature (an npcbot whose
+			// pet cast, a creature-owned summon): only its npcbot
 			// verdict matters for the cap.
 			return diminishingSourceInfo{isNPCBot: owner.FlagsExtra&npcbotCreatureFlagMask != 0}
 		}
@@ -795,11 +793,10 @@ func (s *Server) diminishingTargetForMotion(m *creatureMotion) diminishingTarget
 		info.affected = m.FlagsExtra&creatureFlagExtraAllDiminish != 0
 		return info
 	}
-	for _, guid := range []uint64{m.CharmerGUID, m.OwnerGUID} {
-		if guid == 0 || guid == m.GUID {
-			continue
-		}
-		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+	// Single pick (Unit.h:1175): charmer while charmed, else owner.
+	if guid := creatureCharmerOrOwnerGUID(m); guid != 0 && guid != m.GUID {
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil &&
+			sess.player.Map == m.Map && sess.player.InstanceID == m.InstanceID {
 			info.affected = true
 			return info
 		}
@@ -822,15 +819,16 @@ func (s *Server) motionHasPlayerCharmerOrOwner(m *creatureMotion) bool {
 	if s == nil || m == nil {
 		return false
 	}
-	for _, guid := range []uint64{m.CharmerGUID, m.OwnerGUID} {
-		if guid == 0 || guid == m.GUID {
-			continue
-		}
-		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
-			return true
-		}
+	// Single pick (Object.cpp:2226-2233): the charmer-or-owner GUID
+	// must itself be the player (same map, ObjectAccessor::GetPlayer);
+	// a creature charmer with a player owner reads nil here.
+	guid := creatureCharmerOrOwnerGUID(m)
+	if guid == 0 || guid == m.GUID || uint16(guid>>48) != 0 {
+		return false
 	}
-	return false
+	sess := s.findSessionByGUID(guid)
+	return sess != nil && sess.player != nil &&
+		sess.player.Map == m.Map && sess.player.InstanceID == m.InstanceID
 }
 
 // playerDiminishingTarget is the target verdict for a player target:
