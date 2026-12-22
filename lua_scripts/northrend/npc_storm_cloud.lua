@@ -1,6 +1,6 @@
 -- Storm Cloud (Zul'Drak) --
 -- Lua port of src/server/scripts/Northrend/zone_zuldrak.cpp
--- (npc_storm_cloudAI — Reset()/JustAppeared() arm only).
+-- (npc_storm_cloudAI — Reset()/JustAppeared() + SpellHit arms).
 -- Zone-script unit per northrend_script_loader.cpp order
 -- (wintergrasp done; zuldrak: npc_drakuru_shackles, npc_
 -- captured_rageclaw, npc_released_offspring_harkoa, npc_
@@ -13,7 +13,7 @@
 -- sources): 29939 (STORM_COULD — the file's own spelling). The
 -- creature_template ScriptName binding is DB-side (no TDB in
 -- this workspace).
--- Eluna creature events: 5 OnSpawn, 23 OnReset.
+-- Eluna creature events: 5 OnSpawn, 14 OnSpellHit, 23 OnReset.
 -- Ported arm (C++ Reset() / JustAppeared()): CastSpell(me,
 -- STORM_VISUAL 55708, true) — the triggered non-targeted
 -- self-cast — creature:CastSpell(creature, spell, true) is the
@@ -24,12 +24,15 @@
 -- re-arms the same Reset fragment (C++ Reset semantics —
 -- mushroom precedent); no timers, no per-GUID state (the
 -- blessed_banner shape — no Talk arm on this one).
--- Unmodeled: the SpellHit arm (spell 55516 GYMERS_GRAB: unit-
--- caster gate -> vehicle-kit seat-count gate -> me->CastSpell(
--- caster, RIDE_VEHICLE 43671, true) + me->CastSpell(caster,
--- HEALING_WINDS 55549, true)) has no vehicle / passenger bridges (SpellHit IS bridged — event 14
--- — fizzule / wintergrasp vehicle_teleporter precedent; the seat-count
--- + ride-vehicle legs are the blockers) — documented-only.
+-- Ported arm (C++ SpellHit, zone_zuldrak.cpp:929-947): Gymer's
+-- Grab (55516) only; the caster (Gymer, a vehicle base) must have
+-- an available seat — kit:GetAvailableSeatCount() (lua_vehicle.go
+-- bridge of Vehicle::GetAvailableSeatCount, Vehicle.cpp:689-698),
+-- kit nil-checked as in C++ :938 — then CastSpell(caster,
+-- RIDE_VEHICLE 43671, true) + CastSpell(caster, HEALING_WINDS
+-- 55549, true). The spell_quest.lua gymers_grab script-effect arm
+-- casts 43671 (BP0=2) + 55424 on the same hit; both arms exist in
+-- C++ (SpellScript + SpellHit), so both fire.
 -- npc_drakuru_shackles — the Reset arm (SetFlag NOT_SELECTABLE,
 -- GetClosePoint + SummonCreature NPC_RAGECLAW 29686, SetFacing
 -- ToObject pair — the LockRageclaw facing pair (C++ :74-75) is
@@ -143,11 +146,13 @@
 -- (tick 197, RegisterAuraEvent hook); the 51971 periodic tick stays
 -- out (no calc-periodic hook) and the 52010 whisper stays out (no
 -- Whisper bridge). 51966/51971/52010/54089/28891 verifiable.
--- npc_storm_cloud — SpellHit(55516) vehicle arm (see Unmodeled
--- above) behind the SpellHit / vehicle bridges; entries
--- 55549/55516/43671 + 55708 + 29939 verifiable.
+-- npc_storm_cloud — SpellHit(55516) vehicle arm PORTED above;
+-- entries 55549/55516/43671 + 55708 + 29939 verifiable.
 
-local SPELL_STORM_VISUAL = 55708
+local SPELL_STORM_VISUAL = 55708 -- zone_zuldrak.cpp:905
+local SPELL_HEALING_WINDS = 55549 -- zone_zuldrak.cpp:904
+local SPELL_GYMERS_GRAB = 55516 -- zone_zuldrak.cpp:906
+local SPELL_RIDE_VEHICLE = 43671 -- zone_zuldrak.cpp:907
 
 local STORM_CLOUD_ENTRY = 29939
 
@@ -162,7 +167,29 @@ local function onSpawnOrReset(_, creature)
     end
 end
 
+-- C++ SpellHit (zone_zuldrak.cpp:929-947): Gymer's Grab only; the
+-- caster's vehicle kit must have an available seat, then the cloud
+-- rides the caster and gains Healing Winds, both triggered.
+local function onSpellHit(event, creature, caster, spellId)
+    if spellId ~= SPELL_GYMERS_GRAB then
+        return
+    end
+    if caster == nil then
+        return
+    end
+    local kit = caster:GetVehicleKit()
+    if kit == nil then
+        return
+    end
+    if kit:GetAvailableSeatCount() == 0 then
+        return
+    end
+    creature:CastSpell(caster, SPELL_RIDE_VEHICLE, true)
+    creature:CastSpell(caster, SPELL_HEALING_WINDS, true)
+end
+
 RegisterCreatureEvent(STORM_CLOUD_ENTRY, 5, onSpawnOrReset)
+RegisterCreatureEvent(STORM_CLOUD_ENTRY, 14, onSpellHit)
 RegisterCreatureEvent(STORM_CLOUD_ENTRY, 23, onSpawnOrReset)
 
 -- npc_alchemist_finklestein (28205) lives in zone_zuldrak.lua

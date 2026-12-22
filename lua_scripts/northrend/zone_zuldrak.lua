@@ -342,13 +342,11 @@ RegisterSpellEvent(SPELL_POT_CHECK, 5, potCheckHit)
 --   Unshackled (55085), talks, wanders off (MoveRandom 10) and
 --   despawns in 10s.
 --   npc_storm_cloud (29939, :901-961 — STORM_COULD): Reset
---   self-casts Storm Visual (55708). SpellHit (Gymer's Grab
---   55516 -> Ride Vehicle 43671 + Healing Winds 55549 on the
---   caster's vehicle) STAYS OUT: the seat-count gate
---   (GetAvailableSeatCount) has no bridge on the Lua vehicle
---   object (lua_vehicle.go:62-115 — GetObjectType / GetOwner /
---   GetEntry / GetPassenger / IsOnBoard / AddPassenger /
---   RemovePassenger only).
+--   self-casts Storm Visual (55708); SpellHit (Gymer's Grab
+--   55516 -> seat-count gate -> Ride Vehicle 43671 + Healing
+--   Winds 55549 on the caster) PORTED in npc_storm_cloud.lua
+--   (canonical) on the lua_vehicle.go GetAvailableSeatCount
+--   bridge.
 --   npc_released_offspring_harkoa (28526, :172-217): Reset walks
 --   to a close point (MoveTo id 0); MovementInform (ev28, POINT
 --   type 8) despawns on arrival.

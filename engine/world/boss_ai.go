@@ -11966,6 +11966,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			purge = append(purge, s.spellGroupNoStackPurge(spell, m.GUID, s.activeCreatureAuras[targetKey])...)
 			purge = append(purge, s.spellSpecificNoStackPurge(spell, m.GUID, s.activeCreatureAuras[targetKey])...)
 			purge = append(purge, s.singleTargetNoStackPurge(spell, m.GUID, s.activeCreatureAuras[targetKey])...)
+			purge = append(purge, s.controlVehicleNoStackPurge(spell, m.GUID, s.activeCreatureAuras[targetKey], s.getVehicleKit(targetKey.Map, targetKey.InstanceID, targetKey.GUID))...)
 		}
 		purge = append(purge, highest.purge...)
 		s.auraMu.Unlock()

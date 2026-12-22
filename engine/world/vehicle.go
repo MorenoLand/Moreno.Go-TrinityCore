@@ -4563,13 +4563,16 @@ func (s *session) stopPlayerCharmOnVehicleBoard(ctx context.Context, baseGUID ui
 // both C++ charm legs gate on a creature base (Vehicle.cpp:871-876,
 // :517-518), so there is no player-base charmer state to set — the
 // session carries no CharmerGUID field and none is needed for the
-// vehicle arm. An already-charmed base keeps its charmer
-// (SetCharmedBy refuses, Unit.cpp:11794-11799; the JoinEvent Abort
-// that refusal triggers in C++ is not modeled — the seat is already
-// taken by the time Go runs this leg).
-func (s *session) setVehicleCharmState(ctx context.Context, baseGUID uint64) {
+// vehicle arm. An already-charmed base keeps its charmer:
+// SetCharmedBy refuses (Unit.cpp:11794-11799, GetCharmerGUID already
+// set) and returns false, and the JoinEvent then Aborts
+// (Vehicle.cpp:877-881) — callers run that Abort twin on a false
+// return instead of sending the client-control/vehicle-bar packets.
+// A base motion that no longer resolves is the same failure (C++
+// asserts the base in world at Execute, Vehicle.cpp:792-793).
+func (s *session) setVehicleCharmState(ctx context.Context, baseGUID uint64) bool {
 	if s == nil || s.server == nil || s.player == nil || baseGUID == 0 {
-		return
+		return false
 	}
 	srv := s.server
 	motion := srv.findCreatureMotion(s.player.Map, s.player.InstanceID, baseGUID)
@@ -4582,12 +4585,12 @@ func (s *session) setVehicleCharmState(ctx context.Context, baseGUID uint64) {
 		}
 	}
 	if motion == nil {
-		return
+		return false
 	}
 	srv.motionMu.Lock()
 	if motion.Charmed && motion.CharmerGUID != s.playerGUID {
 		srv.motionMu.Unlock()
-		return
+		return false
 	}
 	already := motion.Charmed && motion.CharmerGUID == s.playerGUID
 	if !already {
@@ -4652,6 +4655,7 @@ func (s *session) setVehicleCharmState(ctx context.Context, baseGUID uint64) {
 	if !already {
 		srv.smartOnCharmed(ctx, motion, true)
 	}
+	return true
 }
 
 // clearVehicleCharmState is the CHARM_TYPE_VEHICLE arm of
@@ -4875,6 +4879,7 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 	}
 
 	actualSeat := seatID
+	charmFailed := false
 	playerVehicleID := uint32(0)
 	var boardHookBase *creatureMotion
 	var seatInfo *wotlk.VehicleSeatEntry
@@ -4952,11 +4957,18 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 					// VehicleJoinEvent::Execute (Vehicle.cpp:871-881):
 					// SetCharmedBy(CHARM_TYPE_VEHICLE) — the base
 					// charm state lands before the client-control
-					// and vehicle-bar packets it sends in C++.
-					s.setVehicleCharmState(ctx, vehicleGUID)
-					s.sendClientControl(vehicleGUID, true)
-					indexedSpells := s.server.loadCreatureSpellsIndexed(context.Background(), kit.CreatureEntry)
-					s.sendVehiclePetSpells(ctx, vehicleGUID, kit.CreatureEntry, indexedSpells[:])
+					// and vehicle-bar packets it sends in C++. A
+					// refusal (base already charmed) Aborts the
+					// JoinEvent: no control packets, and the tail
+					// below strips the ride aura instead of
+					// rooting/hooking the passenger.
+					if s.setVehicleCharmState(ctx, vehicleGUID) {
+						s.sendClientControl(vehicleGUID, true)
+						indexedSpells := s.server.loadCreatureSpellsIndexed(context.Background(), kit.CreatureEntry)
+						s.sendVehiclePetSpells(ctx, vehicleGUID, kit.CreatureEntry, indexedSpells[:])
+					} else {
+						charmFailed = true
+					}
 				}
 				if seatInfo.HasFlag(wotlk.VehicleSeatFlagPassengerNotSelectable) {
 					s.player.UnitFlags |= 0x02000000 // UNIT_FLAG_NOT_SELECTABLE
@@ -4970,15 +4982,17 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 			// Target->GetBase() regardless of its type.
 			// VehicleJoinEvent::Execute (Vehicle.cpp:883): the board
 			// breaks the passenger's target for everyone in range.
-			s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), 0)
-			s.server.transferPassengerThreatToVehicleBase(s.player.Map, s.player.InstanceID, s.playerGUID, vehicleGUID)
+			if !charmFailed {
+				s.server.sendPassengerClearTarget(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), 0)
+				s.server.transferPassengerThreatToVehicleBase(s.player.Map, s.player.InstanceID, s.playerGUID, vehicleGUID)
+			}
 			// VehicleJoinEvent::Execute (Vehicle.cpp:897-906): the
 			// PassengerBoarded / OnAddPassenger hooks run LAST,
 			// after the interrupt, pet, transport-stamp and root
 			// legs below — captured here, fired at the tail.
 			// Creature bases only; player bases (mount kits) stay
 			// silent per the C++ TYPEID_UNIT gate.
-			if !kit.IsPlayer {
+			if !kit.IsPlayer && !charmFailed {
 				boardHookBase = s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, vehicleGUID)
 			}
 			// VehicleJoinEvent::Execute (Vehicle.cpp:825-832): boarding
@@ -5035,6 +5049,27 @@ func (s *session) enterVehicle(ctx context.Context, vehicleGUID uint64, seatID i
 			s.player.TransportO = seatAddon.SeatOrientationOffset
 		}
 		s.player.TransportSeat = actualSeat
+	}
+	if charmFailed {
+		// VehicleJoinEvent::Abort (Vehicle.cpp:923-945) on the
+		// SetCharmedBy refusal above: the pre-charm Execute legs
+		// (interrupt/mount strip, charm/bind-sight stop, pet
+		// unsummon, transport stamp) already ran, as in C++; the
+		// Abort strips the passenger's CONTROL_VEHICLE auras from
+		// the base, whose remove leg exits the passenger, and the
+		// clear-target/root/spline/threat/hook legs after the
+		// charm point never run. The cancel-expected-ride packet
+		// is a pre-charm leg (Vehicle.cpp:851), so it still sends.
+		s.sendCancelExpectedRideVehicleAura()
+		if s.server != nil {
+			s.server.removeVehicleControlAuraFromBase(s.player.Map, s.player.InstanceID, vehicleGUID, s.playerGUID)
+		}
+		if s.player.VehicleGUID == vehicleGUID {
+			s.exitVehicle(ctx)
+		}
+		s.sendPlayerMountUpdate()
+		s.sendPlayerUpdate()
+		return
 	}
 	// VehicleJoinEvent::Execute (Vehicle.cpp:881): the board roots the
 	// passenger (SetControlled(true, UNIT_STATE_ROOT), SMSG_FORCE_ROOT).
@@ -5836,7 +5871,21 @@ func (s *session) applyControlVehicleSeatChange(ctx context.Context, baseGUID ui
 	// VehicleJoinEvent::Execute (Vehicle.cpp:871-876): the charm legs
 	// fire only on a creature base — a player kit never charms.
 	if seatInfo != nil && !kit.IsPlayer && seatInfo.CanControl() {
-		s.setVehicleCharmState(ctx, kit.VehicleGUID)
+		if !s.setVehicleCharmState(ctx, kit.VehicleGUID) {
+			// VehicleJoinEvent::Abort (Vehicle.cpp:877-881,
+			// :923-945): the re-board's SetCharmedBy refused
+			// (base already charmed), so the ride aura strips
+			// and its remove leg exits the passenger instead
+			// of the control packets/hooks below.
+			if s.server != nil {
+				s.server.removeVehicleControlAuraFromBase(s.player.Map, s.player.InstanceID, kit.VehicleGUID, s.playerGUID)
+			}
+			if s.player.VehicleGUID == kit.VehicleGUID {
+				s.exitVehicle(ctx)
+			}
+			s.sendPlayerUpdate()
+			return
+		}
 		s.sendClientControl(kit.VehicleGUID, true)
 		indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, kit.CreatureEntry)
 		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, indexedSpells[:])
@@ -6062,7 +6111,16 @@ func (s *session) sendVehicleSeatControlChange(ctx context.Context, kit *Vehicle
 		return
 	}
 	if newSeatInfo != nil && newSeatInfo.CanControl() {
-		s.setVehicleCharmState(ctx, kit.VehicleGUID)
+		if !s.setVehicleCharmState(ctx, kit.VehicleGUID) {
+			// SetCharmedBy refused (base already charmed,
+			// Unit.cpp:11794-11799): C++ Aborts the JoinEvent
+			// and strips the ride aura (Vehicle.cpp:877-881);
+			// the packet switch already moved the seat record
+			// and its callers fire the switch hooks after, so
+			// only the control packets/bar are suppressed here
+			// — the full Abort on this path stays residual.
+			return
+		}
 		s.sendClientControl(kit.VehicleGUID, true)
 		indexedSpells := s.server.loadCreatureSpellsIndexed(ctx, kit.CreatureEntry)
 		s.sendVehiclePetSpells(ctx, kit.VehicleGUID, kit.CreatureEntry, indexedSpells[:])

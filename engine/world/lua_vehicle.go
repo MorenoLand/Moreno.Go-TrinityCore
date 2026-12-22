@@ -98,6 +98,20 @@ func (s *Server) luaVehicleObject(mapID, instanceID uint32, baseGUID uint64) *sc
 		}
 		return []any{s.luaUnitObjectForGUID(effMap, effInstance, passengerGUID)}, nil
 	}
+	// GetAvailableSeatCount is Vehicle::GetAvailableSeatCount
+	// (Vehicle.cpp:689-698): vacant enterable/override seats. Eluna has
+	// no such Vehicle method; the bridge exists for the C++ script
+	// callers ported to Lua (zone_storm_peaks.cpp:237,
+	// zone_zuldrak.cpp:940), whose seat gate has no faithful
+	// GetPassenger-scan equivalent. A removed kit reads 0, like the
+	// other reads on this surface.
+	methods["GetAvailableSeatCount"] = func(_ context.Context, _ []any) ([]any, error) {
+		kit, _, _ := ref.resolve()
+		if kit == nil {
+			return []any{uint32(0)}, nil
+		}
+		return []any{uint32(kit.GetAvailableSeatCount())}, nil
+	}
 	methods["IsOnBoard"] = func(_ context.Context, args []any) ([]any, error) {
 		passengerGUID, err := luaVehicleUnitArg(args, 0)
 		if err != nil {

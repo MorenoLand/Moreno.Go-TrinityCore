@@ -16,12 +16,9 @@
 --   seat, then self-cast Free Prisoner (55048, triggered), cast
 --   Ride Drake (55074, triggered) on the drake, self-cast Shard
 --   Impact (55047, triggered), freed = true.
--- DELTA (seat gate): GetAvailableSeatCount has no bridge on the
--- Lua vehicle object (lua_vehicle.go exposes GetPassenger only),
--- so the gate is emulated by checking prisoner seats 1-3 vacant
--- via GetPassenger (npc_freed_protodrake iterates seats 1-3 for
--- prisoners, zone_storm_peaks.cpp:319-321; seat 0 is the player
--- driver, so an empty seat among 1-3 is exactly a free seat).
+-- Seat gate: kit:GetAvailableSeatCount() (lua_vehicle.go bridge of
+-- Vehicle::GetAvailableSeatCount, Vehicle.cpp:689-698) — vacant
+-- enterable/override seats, exactly the C++ :237 read.
 -- DELTA (caster): C++ reads the caster's own vehicle kit, so the
 -- caster is the drake; Go's player-cast path fires ev14 with the
 -- player as caster (spells.go:19914), so a player caster resolves
@@ -76,14 +73,7 @@ local function onSpellHit(event, creature, caster, spellId)
     if kit == nil then
         return
     end
-    local seatFree = false
-    for seat = 1, 3 do
-        if kit:GetPassenger(seat) == nil then
-            seatFree = true
-            break
-        end
-    end
-    if not seatFree then
+    if kit:GetAvailableSeatCount() == 0 then
         return
     end
     creature:CastSpell(creature, SPELL_FREE_PRISONER, true)

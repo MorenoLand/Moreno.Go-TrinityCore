@@ -10049,6 +10049,9 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		purgeIDs = append(purgeIDs, s.server.spellGroupNoStackPurge(spell, caster.GUID, targetSess.activeAuras)...)
 		purgeIDs = append(purgeIDs, s.server.spellSpecificNoStackPurge(spell, caster.GUID, targetSess.activeAuras)...)
 		purgeIDs = append(purgeIDs, s.server.singleTargetNoStackPurge(spell, caster.GUID, targetSess.activeAuras)...)
+		if targetSess.player != nil {
+			purgeIDs = append(purgeIDs, s.server.controlVehicleNoStackPurge(spell, caster.GUID, targetSess.activeAuras, s.server.getVehicleKit(targetSess.player.Map, targetSess.player.InstanceID, targetGUID))...)
+		}
 		purgeIDs = append(purgeIDs, highest.purge...)
 		targetSess.castMu.Unlock()
 		// No-stack purge on apply: AURA_REMOVE_BY_DEFAULT, not BY_EXPIRE.
@@ -10343,6 +10346,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 	purge = append(purge, s.server.spellGroupNoStackPurge(spell, caster.GUID, s.server.activeCreatureAuras[targetKey])...)
 	purge = append(purge, s.server.spellSpecificNoStackPurge(spell, caster.GUID, s.server.activeCreatureAuras[targetKey])...)
 	purge = append(purge, s.server.singleTargetNoStackPurge(spell, caster.GUID, s.server.activeCreatureAuras[targetKey])...)
+	purge = append(purge, s.server.controlVehicleNoStackPurge(spell, caster.GUID, s.server.activeCreatureAuras[targetKey], s.server.getVehicleKit(targetKey.Map, targetKey.InstanceID, targetKey.GUID))...)
 	purge = append(purge, highest.purge...)
 	s.server.auraMu.Unlock()
 	// No-stack purge on apply: AURA_REMOVE_BY_DEFAULT, not BY_EXPIRE.

@@ -41989,6 +41989,9 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 				purgeIDs = append(purgeIDs, s.server.spellGroupNoStackPurge(sp, casterGUID, s.activeAuras)...)
 				purgeIDs = append(purgeIDs, s.server.spellSpecificNoStackPurge(sp, casterGUID, s.activeAuras)...)
 				purgeIDs = append(purgeIDs, s.server.singleTargetNoStackPurge(sp, casterGUID, s.activeAuras)...)
+				if s.player != nil {
+					purgeIDs = append(purgeIDs, s.server.controlVehicleNoStackPurge(sp, casterGUID, s.activeAuras, s.server.getVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID))...)
+				}
 			}
 			purgeIDs = append(purgeIDs, exclusivePurge...)
 		}
@@ -45065,8 +45068,11 @@ func isPassiveStackableWithRanks(spell wotlk.Spell) bool {
 // purge (SpellInfo::IsPassiveStackableWithRanks, SpellInfo.cpp:1143-1146,
 // via Unit.cpp:3643); a passive aura spell still purges
 // (Aura::CanStackWith, SpellAuras.cpp:1897-1899). IsMultiSlotAura
-// (SpellAuras.cpp:1148) and
-// CONTROL_VEHICLE are vacuous in Go. Spell-group stack rules are handled by
+// (SpellAuras.cpp:1148) is vacuous in Go. A CONTROL_VEHICLE pair never
+// reaches the rank term: the seat gate (SpellAuras.cpp:1979-1992) returns
+// first in every kit state, so those pairs are skipped here and the
+// full-kit purge rides controlVehicleNoStackPurge. Spell-group stack
+// rules are handled by
 // the companion spellGroupNoStackPurge (rules EXCLUSIVE and
 // EXCLUSIVE_FROM_SAME_CASTER) and exclusiveHighestVerdict (rule
 // EXCLUSIVE_HIGHEST, both directions).
@@ -45097,6 +45103,14 @@ func (s *Server) rankChainNoStackPurge(newSpell wotlk.Spell, newCasterGUID, newI
 		if exSpell.SpellFamilyName != newSpell.SpellFamilyName {
 			continue
 		}
+		// Aura::CanStackWith (SpellAuras.cpp:1979-1992): a
+		// CONTROL_VEHICLE pair returns at the seat gate — stack when
+		// the owner has no kit or a seat is available, no-stack when
+		// full (controlVehicleNoStackPurge) — so the rank term below
+		// never judges it.
+		if spellHasAura(newSpell, spellAuraControlVehicle) && spellHasAura(exSpell, spellAuraControlVehicle) {
+			continue
+		}
 		if aura.CasterGUID != newCasterGUID {
 			if newSpell.AttributesEx3&spellAttr3StackForDiffCasters != 0 {
 				continue
@@ -45112,6 +45126,76 @@ func (s *Server) rankChainNoStackPurge(newSpell wotlk.Spell, newCasterGUID, newI
 			continue
 		}
 		purge = append(purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
+	}
+	return purge
+}
+
+// controlVehicleNoStackPurge mirrors the CONTROL_VEHICLE seat gate of
+// Aura::CanStackWith (SpellAuras.cpp:1979-1992) inside
+// Unit::_RemoveNoStackAurasDueToAura (Unit.cpp:3640-3671): when the aura
+// owner's vehicle kit has no available seat (Vehicle::GetAvailableSeatCount,
+// Vehicle.cpp:689-698), a fresh ride aura cannot stack with an existing one,
+// so the existing aura is removed — its caster exits, freeing a seat for the
+// new passenger. No kit or an available seat stacks and purges nothing. The
+// terms ahead of the gate in CanStackWith are honored: the trigger-spell
+// mutual exclusion (:1901-1906), the spell-family gate (:1934), and the
+// different-caster channeled / SPELL_ATTR3_STACK_FOR_DIFF_CASTERS / periodic
+// exemptions (:1943-1976); the spell-specific and spell-group terms ahead of
+// it ride their companion purges. Candidates walk in spell-id order, the
+// m_appliedAuras multimap order the C++ loop restarts from after each
+// removal, and the purge stops once a removed aura's caster held an
+// enterable/override seat — that exit makes GetAvailableSeatCount nonzero,
+// so every later pair stacks. A same-spell pair is not judged here: Go holds
+// one record per spell ID, so the merge/replace arm owns it (the C++
+// two-instance case stays a documented residual). Returns the auras to
+// remove; the caller removes them after unlocking, before the
+// CONTROL_VEHICLE apply leg boards the new caster.
+func (s *Server) controlVehicleNoStackPurge(newSpell wotlk.Spell, newCasterGUID uint64, existing map[uint32]*activeAura, kit *VehicleKit) []rankPurgeTarget {
+	if s == nil || s.Data == nil || kit == nil {
+		return nil
+	}
+	if isPassiveStackableWithRanks(newSpell) || !spellHasAura(newSpell, spellAuraControlVehicle) {
+		return nil
+	}
+	if kit.GetAvailableSeatCount() != 0 {
+		return nil
+	}
+	ids := make([]uint32, 0, len(existing))
+	for id := range existing {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	var purge []rankPurgeTarget
+	for _, id := range ids {
+		aura := existing[id]
+		if id == newSpell.ID || aura == nil || aura.Stopped {
+			continue
+		}
+		exSpell, found, err := s.Data.Spell(id)
+		if err != nil || !found || !spellHasAura(exSpell, spellAuraControlVehicle) {
+			continue
+		}
+		if auraTriggersSpell(newSpell, id) || auraTriggersSpell(exSpell, newSpell.ID) {
+			continue
+		}
+		if exSpell.SpellFamilyName != newSpell.SpellFamilyName {
+			continue
+		}
+		if aura.CasterGUID != newCasterGUID {
+			if newSpell.AttributesEx3&spellAttr3StackForDiffCasters != 0 {
+				continue
+			}
+			if isChanneledSpell(exSpell) {
+				continue
+			}
+			if rankChainPeriodicStacksForDiffCasters(newSpell, exSpell) {
+				continue
+			}
+		}
+		purge = append(purge, rankPurgeTarget{spellID: id, slot: aura.Slot})
+		if _, seatInfo, _ := kit.GetSeatForPassenger(aura.CasterGUID); seatInfo != nil && (seatInfo.CanEnterOrExit() || seatInfo.IsUsableByOverride()) {
+			break
+		}
 	}
 	return purge
 }
@@ -47321,6 +47405,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			purgeIDs = append(purgeIDs, s.server.spellGroupNoStackPurge(spell, casterGUID, targetSess.activeAuras)...)
 			purgeIDs = append(purgeIDs, s.server.spellSpecificNoStackPurge(spell, casterGUID, targetSess.activeAuras)...)
 			purgeIDs = append(purgeIDs, s.server.singleTargetNoStackPurge(spell, casterGUID, targetSess.activeAuras)...)
+			if targetSess.player != nil {
+				purgeIDs = append(purgeIDs, s.server.controlVehicleNoStackPurge(spell, casterGUID, targetSess.activeAuras, s.server.getVehicleKit(targetSess.player.Map, targetSess.player.InstanceID, targetGUID))...)
+			}
 		}
 		purgeIDs = append(purgeIDs, highest.purge...)
 		targetSess.castMu.Unlock()
@@ -48591,6 +48678,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		purge = append(purge, s.server.spellGroupNoStackPurge(spell, casterGUID, s.server.activeCreatureAuras[targetKey])...)
 		purge = append(purge, s.server.spellSpecificNoStackPurge(spell, casterGUID, s.server.activeCreatureAuras[targetKey])...)
 		purge = append(purge, s.server.singleTargetNoStackPurge(spell, casterGUID, s.server.activeCreatureAuras[targetKey])...)
+		purge = append(purge, s.server.controlVehicleNoStackPurge(spell, casterGUID, s.server.activeCreatureAuras[targetKey], s.server.getVehicleKit(targetKey.Map, targetKey.InstanceID, targetKey.GUID))...)
 	}
 	purge = append(purge, highest.purge...)
 	s.server.auraMu.Unlock()
