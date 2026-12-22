@@ -760,8 +760,11 @@ func (s *Server) groupMemberOutOfRange(owner, target *session) bool {
 	if ownerReach == 0 {
 		ownerReach = 1.5
 	}
+	// !IsWithinDist is >= at the bound: IsInDist2d is strict <
+	// on the squared distance (Position.h:143), so a member
+	// exactly at sightRange+reaches is out of range.
 	return distance2D(target.player.X, target.player.Y,
-		owner.player.X, owner.player.Y) > sightRange+float64(memberReach+ownerReach)
+		owner.player.X, owner.player.Y) >= sightRange+float64(memberReach+ownerReach)
 }
 
 // sendGroupStatsToOutOfRange mirrors Group::UpdatePlayerOutOfRange

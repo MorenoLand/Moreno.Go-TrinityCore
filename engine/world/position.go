@@ -98,19 +98,19 @@ func positionFuzzyEq(a, b float32) bool {
 // wide one — without this, the isInBack composition (2*pi - arc) with an
 // arc of 0 would read as "everything is in front".
 func hasInArc(observerOri, observerX, observerY, targetX, targetY float32, arc float64) bool {
-	arc = float64(normalizeOrientation(float32(arc)))
-	dx := float64(targetX - observerX)
-	dy := float64(targetY - observerY)
-	angleToTarget := math.Atan2(dy, dx)
-	diff := angleToTarget - float64(observerOri)
-	for diff > math.Pi {
-		diff -= 2 * math.Pi
+	// All-float pipeline (Position.cpp:120-137, Position.h:126-138):
+	// arc normalized as float, angle = GetRelativeAngle =
+	// NormalizeOrientation(NormalizeOrientation(atan2f(dy, dx)) -
+	// orientation), folded once past +pi, borders +-arc/2 inclusive.
+	arc32 := normalizeOrientation(float32(arc))
+	dx := targetX - observerX
+	dy := targetY - observerY
+	angle := normalizeOrientation(normalizeOrientation(float32(math.Atan2(float64(dy), float64(dx)))) - observerOri)
+	if angle > float32(math.Pi) {
+		angle -= 2 * float32(math.Pi)
 	}
-	for diff < -math.Pi {
-		diff += 2 * math.Pi
-	}
-	halfArc := arc / 2.0
-	return diff >= -halfArc && diff <= halfArc
+	halfArc := arc32 / 2
+	return angle >= -halfArc && angle <= halfArc
 }
 
 // isInFrontOf checks if candidate is within the observer's 180° frontal arc.

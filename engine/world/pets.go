@@ -3047,7 +3047,13 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 				hover = 1.0
 			}
 		}
-		return s.server.randomPointAround(mapID, cx, cy, cz, dist, terrainDefaultCollisionHeight, hover)
+		// GetMapHeight lifts the search origin by the unit's own
+		// collision height (Object.cpp:3661-3668), not the default.
+		collision := terrainDefaultCollisionHeight
+		if h, ok, err := playerCollisionHeightFor(s); err == nil && ok {
+			collision = h
+		}
+		return s.server.randomPointAround(mapID, cx, cy, cz, dist, collision, hover)
 	}
 	switch props.Control {
 	case summonCategoryVehicle:

@@ -42736,7 +42736,7 @@ func (s *session) updateViewpointActive(targetGUID uint64, apply bool) {
 	}
 	if m := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, targetGUID); m != nil {
 		s.server.motionMu.Lock()
-		m.Active = apply
+		setCreatureActiveLocked(m, apply)
 		s.server.motionMu.Unlock()
 	}
 }

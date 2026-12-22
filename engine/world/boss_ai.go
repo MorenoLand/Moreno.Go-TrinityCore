@@ -5962,7 +5962,7 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			if m.Hovering {
 				hover = m.HoverHeight
 			}
-			return s.randomPointAround(m.Map, cx, cy, cz, dist, terrainDefaultCollisionHeight, hover)
+			return s.randomPointAround(m.Map, cx, cy, cz, dist, creatureCollisionHeightOrDefault(s, m), hover)
 		}
 		// summonGuardian mirrors Spell::SummonGuardian (SpellEffects.cpp:5461):
 		// numSummons spawns at the dest (later ones randomized within 5.0),

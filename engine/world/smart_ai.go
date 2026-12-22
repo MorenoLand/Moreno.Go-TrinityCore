@@ -8343,11 +8343,7 @@ func (s *Server) smartActionSetActive(ctx context.Context, motion *creatureMotio
 			continue
 		}
 		s.motionMu.Lock()
-		if tm.Active == active {
-			s.motionMu.Unlock()
-			continue
-		}
-		tm.Active = active
+		setCreatureActiveLocked(tm, active)
 		s.motionMu.Unlock()
 	}
 }

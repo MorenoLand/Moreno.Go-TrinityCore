@@ -149,6 +149,15 @@ func (v pathVec) direction() pathVec {
 	return pathVec{}
 }
 
+// directionOrZero mirrors G3D::Vector3::directionOrZero
+// (Vector3.h:237-240): magnitude below 1e-7 reads as zero.
+func (v pathVec) directionOrZero() pathVec {
+	if l := v.length(); l >= 1e-7 {
+		return v.scale(1.0 / l)
+	}
+	return pathVec{}
+}
+
 // wowToDetour / detourToWow convert between WoW (x, y, z) and detour
 // (y, z, x) order (PathGenerator.cpp:179-180).
 func wowToDetour(p pathVec) detour.Vec3 { return detour.Vec3{p.Y, p.Z, p.X} }
@@ -567,7 +576,7 @@ func (g *PathGenerator) hitSpherePointFor(dest pathVec) pathVec {
 	sx, sy, sz := g.source.pathPosition()
 	vThis := pathVec{sx, sy, sz + g.source.pathCollisionHeight()}
 	delta := dest.sub(vThis)
-	dir := delta.direction()
+	dir := delta.directionOrZero()
 	reach := g.source.pathCombatReach()
 	d := dest.sub(pathVec{sx, sy, sz}).length()
 	t := d

@@ -2873,7 +2873,7 @@ func (s *Server) broadcastGameObjectDespawnAt(mapID, instanceID uint32, guid uin
 // and DynamicObject::Remove (DynamicObject.cpp:170-177) both end in
 // RemoveFromWorld, so their Go despawn twins send anim then destroy.
 func (s *Server) broadcastDestroyObjectAt(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32) {
-	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, phase, s.gameObjectVisibilityRange(mapID, instanceID, guid), false, 0)
+	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, phase, s.gameObjectVisibilityRange(mapID, instanceID, guid), 0, false, 0)
 }
 
 // destroyForNearbyPlayers is WorldObject::DestroyForNearbyPlayers
@@ -2885,9 +2885,12 @@ func (s *Server) broadcastDestroyObjectAt(mapID, instanceID uint32, guid uint64,
 // Skipped: the object itself and its charmer (puppet leg). The
 // HaveAtClient gate has no per-player created-set for
 // creatures/GOs in Go (players track visiblePlayers, erased here),
-// so range+phase stand in for it; IsWithinDistInMap's size terms
-// are likewise unmodeled (plain 3D distance).
-func (s *Server) destroyForNearbyPlayers(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32, radius float64, onDeath bool, charmerGUID uint64) {
+// so range+phase stand in for it. The range test is
+// IsWithinDistInMap(radius) (GridNotifiers.h AnyPlayerInObjectRangeCheck):
+// strict < on the center distance against radius + own combat
+// reach (ownReach; 0 for gameobjects/dynamic objects, Object.h:313)
+// + the player's combat reach.
+func (s *Server) destroyForNearbyPlayers(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32, radius float64, ownReach float32, onDeath bool, charmerGUID uint64) {
 	if s == nil || guid == 0 {
 		return
 	}
@@ -2909,7 +2912,7 @@ func (s *Server) destroyForNearbyPlayers(mapID, instanceID uint32, guid uint64, 
 			target.playerGUID == guid || target.playerGUID == charmerGUID {
 			continue
 		}
-		if distance3D(target.player.X, target.player.Y, target.player.Z, x, y, z) > radius {
+		if distance3D(target.player.X, target.player.Y, target.player.Z, x, y, z) >= radius+float64(ownReach)+inspectCombatReach(target.player) {
 			continue
 		}
 		targets = append(targets, recipient{sess: target, guid: target.playerGUID})

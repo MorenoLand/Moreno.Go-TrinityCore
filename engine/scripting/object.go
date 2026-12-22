@@ -196,6 +196,16 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 	case "GetX", "GetY", "GetZ", "GetO":
 		coordinate := map[string]string{"GetX": "X", "GetY": "Y", "GetZ": "Z", "GetO": "Orientation"}[name]
 		return func(context.Context, []any) ([]any, error) { return []any{objectFloat(object, coordinate)}, nil }, true
+	case "GetCombatReach":
+		// Unit::GetCombatReach (Unit.h:796) reads the
+		// UNIT_FIELD_COMBATREACH slot the player/creature
+		// builders carry as the CombatReach field; non-unit
+		// objects read the WorldObject default 0 (Object.h:313).
+		// The creature-event surface overrides with the live
+		// motion value.
+		return func(context.Context, []any) ([]any, error) {
+			return []any{objectFloat(object, "CombatReach")}, nil
+		}, true
 	case "GetLocation":
 		return func(context.Context, []any) ([]any, error) {
 			return []any{objectFloat(object, "X"), objectFloat(object, "Y"), objectFloat(object, "Z"), objectFloat(object, "Orientation")}, nil
@@ -391,9 +401,10 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				return []any{false}, nil
 			}
 			twoDimensional := len(args) > 2 && args[2] == false
-			limit := distance + float64(objectFloat(object, "CombatReach")) + float64(objectFloat(other, "CombatReach"))
-			dist := float64(objectDistance(object, other, twoDimensional))
-			return []any{dist*dist < limit*limit}, nil
+			// float32 throughout (Object.cpp:1147-1167): the
+			// Eluna distance arrives as CHECKVAL<float>.
+			limit := float32(distance) + objectFloat(object, "CombatReach") + objectFloat(other, "CombatReach")
+			return []any{objectDistSq(object, other, twoDimensional) < limit*limit}, nil
 		}, true
 	case "IsWithinDist3d", "IsWithinDist2d":
 		// Point forms (WorldObjectMethods.h:973-1001):
@@ -424,14 +435,14 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				}
 				point[i] = value
 			}
-			dx := float64(objectFloat(object, "X")) - point[0]
-			dy := float64(objectFloat(object, "Y")) - point[1]
+			dx := objectFloat(object, "X") - float32(point[0])
+			dy := objectFloat(object, "Y") - float32(point[1])
 			distSq := dx*dx + dy*dy
 			if !twoDimensional {
-				dz := float64(objectFloat(object, "Z")) - point[2]
+				dz := objectFloat(object, "Z") - float32(point[2])
 				distSq += dz * dz
 			}
-			limit := point[need-1] + float64(objectFloat(object, "CombatReach"))
+			limit := float32(point[need-1]) + objectFloat(object, "CombatReach")
 			return []any{distSq < limit*limit}, nil
 		}, true
 	case "IsInRange":
@@ -463,16 +474,18 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 					twoDimensional = !is3D
 				}
 			}
-			dist := float64(objectDistance(object, other, twoDimensional))
-			sizefactor := float64(objectFloat(object, "CombatReach")) + float64(objectFloat(other, "CombatReach"))
+			// float32 distsq band (Object.cpp:1329-1352); the
+			// Eluna min/max arrive as CHECKVAL<float>.
+			distSq := objectDistSq(object, other, twoDimensional)
+			sizefactor := objectFloat(object, "CombatReach") + objectFloat(other, "CombatReach")
 			if minRange > 0 {
-				mindist := minRange + sizefactor
-				if dist*dist < mindist*mindist {
+				mindist := float32(minRange) + sizefactor
+				if distSq < mindist*mindist {
 					return []any{false}, nil
 				}
 			}
-			maxdist := maxRange + sizefactor
-			return []any{dist*dist < maxdist*maxdist}, nil
+			maxdist := float32(maxRange) + sizefactor
+			return []any{distSq < maxdist*maxdist}, nil
 		}, true
 	case "IsInRange2d", "IsInRange3d":
 		// Point band forms (Object.cpp:1354-1392): IsInRange2d(x, y,
@@ -496,15 +509,15 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				}
 				point[i] = value
 			}
-			dx := float64(objectFloat(object, "X")) - point[0]
-			dy := float64(objectFloat(object, "Y")) - point[1]
+			dx := objectFloat(object, "X") - float32(point[0])
+			dy := objectFloat(object, "Y") - float32(point[1])
 			distSq := dx*dx + dy*dy
 			if !twoDimensional {
-				dz := float64(objectFloat(object, "Z")) - point[2]
+				dz := objectFloat(object, "Z") - float32(point[2])
 				distSq += dz * dz
 			}
-			minRange, maxRange := point[need-2], point[need-1]
-			sizefactor := float64(objectFloat(object, "CombatReach"))
+			minRange, maxRange := float32(point[need-2]), float32(point[need-1])
+			sizefactor := objectFloat(object, "CombatReach")
 			if minRange > 0 {
 				mindist := minRange + sizefactor
 				if distSq < mindist*mindist {
@@ -526,7 +539,7 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			if len(args) == 0 {
 				return nil, fmt.Errorf("target is required")
 			}
-			var tx, ty float64
+			var tx, ty float32
 			arcIdx := 1
 			if other, ok := args[0].(*Object); ok && other != nil {
 				selfGUID, _ := objectUint64(object, "GUID")
@@ -534,8 +547,8 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				if other == object || (selfGUID != 0 && selfGUID == otherGUID) {
 					return []any{name == "IsInFront"}, nil
 				}
-				tx = float64(objectFloat(other, "X"))
-				ty = float64(objectFloat(other, "Y"))
+				tx = objectFloat(other, "X")
+				ty = objectFloat(other, "Y")
 			} else if len(args) >= 2 {
 				x, ok := numericValue(args[0])
 				if !ok {
@@ -545,38 +558,36 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				if !ok {
 					return nil, fmt.Errorf("y coordinate must be numeric")
 				}
-				tx, ty = x, y
+				tx, ty = float32(x), float32(y)
 				arcIdx = 2
 			} else {
 				return nil, fmt.Errorf("target is required")
 			}
-			arc := math.Pi
+			// float32 pipeline: arc default float(M_PI), the
+			// isInBack composition 2*float(M_PI)-arc
+			// (Object.cpp:1412-1420), HasInArc borders
+			// +-arc/2 inclusive (Position.cpp:120-137).
+			arc := float32(math.Pi)
 			if len(args) > arcIdx {
 				a, ok := numericValue(args[arcIdx])
 				if !ok {
 					return nil, fmt.Errorf("arc must be numeric")
 				}
-				arc = a
+				arc = float32(a)
 			}
 			if name == "IsInBack" {
-				arc = 2*math.Pi - arc
+				arc = 2*float32(math.Pi) - arc
 			}
-			// Position::HasInArc (Position.cpp:120-137): arc normalized
-			// to [0, 2*pi), relative angle folded to (-pi, pi],
-			// inclusive half-arc bounds.
 			// NormalizeOrientation (Position.cpp:160-166): an exact
 			// negative multiple of 2*pi yields 2*pi, not 0.
-			if arc < 0 {
-				arc = -math.Mod(-arc, 2*math.Pi) + 2*math.Pi
-			} else {
-				arc = math.Mod(arc, 2*math.Pi)
-			}
-			angle := math.Atan2(ty-float64(objectFloat(object, "Y")), tx-float64(objectFloat(object, "X"))) - float64(objectFloat(object, "Orientation"))
-			for angle > math.Pi {
-				angle -= 2 * math.Pi
-			}
-			for angle <= -math.Pi {
-				angle += 2 * math.Pi
+			arc = normalizeAngleOrientation(arc)
+			// GetRelativeAngle (Position.h:126-138):
+			// NormalizeOrientation(NormalizeOrientation(
+			// atan2f(dy, dx)) - orientation), folded once
+			// past +pi.
+			angle := normalizeAngleOrientation(normalizeAngleOrientation(float32(math.Atan2(float64(ty-objectFloat(object, "Y")), float64(tx-objectFloat(object, "X"))))) - objectFloat(object, "Orientation"))
+			if angle > float32(math.Pi) {
+				angle -= 2 * float32(math.Pi)
 			}
 			inArc := angle >= -arc/2 && angle <= arc/2
 			if name == "IsInBack" {
@@ -740,6 +751,21 @@ func objectArgument(args []any) (*Object, error) {
 		return nil, fmt.Errorf("object argument expected")
 	}
 	return object, nil
+}
+
+// objectDistSq is Position::GetExactDistSq/GetExactDist2dSq
+// (Position.h:98-121): float32 squared center distance, the
+// quantity the IsWithinDist/IsInRange band tests compare
+// against the squared bound — no sqrt round-trip.
+func objectDistSq(first, second *Object, twoDimensional bool) float32 {
+	dx := objectFloat(first, "X") - objectFloat(second, "X")
+	dy := objectFloat(first, "Y") - objectFloat(second, "Y")
+	distSq := dx*dx + dy*dy
+	if !twoDimensional {
+		dz := objectFloat(first, "Z") - objectFloat(second, "Z")
+		distSq += dz * dz
+	}
+	return distSq
 }
 
 func objectDistance(first, second *Object, twoDimensional bool) float32 {

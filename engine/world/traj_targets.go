@@ -324,7 +324,7 @@ func (s *Server) resolveTrajDestinationForCaster(ctx context.Context, caster tra
 	// targets.sort(Trinity::ObjectDistanceOrderPred(m_caster)) (Spell.cpp:1644):
 	// Object::GetDistanceOrder takes is3D = true by default (Object.cpp:1306),
 	// so the sort key is the 3D squared distance from the caster — not 2D.
-	sort.Slice(candidates, func(i, j int) bool {
+	sort.SliceStable(candidates, func(i, j int) bool {
 		di := (candidates[i].x-caster.X)*(candidates[i].x-caster.X) + (candidates[i].y-caster.Y)*(candidates[i].y-caster.Y) + (candidates[i].z-caster.Z)*(candidates[i].z-caster.Z)
 		dj := (candidates[j].x-caster.X)*(candidates[j].x-caster.X) + (candidates[j].y-caster.Y)*(candidates[j].y-caster.Y) + (candidates[j].z-caster.Z)*(candidates[j].z-caster.Z)
 		return di < dj

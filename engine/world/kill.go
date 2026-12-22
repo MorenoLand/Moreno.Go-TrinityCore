@@ -360,9 +360,9 @@ func (s *Server) removeCreatureCorpseNow(ctx context.Context, motion *creatureMo
 	// runs at the creature's visibility range and effective phase,
 	// charmer skipped.
 	s.motionMu.Lock()
-	farVisible, distType, charmerGUID := motion.FarVisible, motion.VisibilityDistType, motion.CharmerGUID
+	farVisible, distType, charmerGUID, ownReach := motion.FarVisible, motion.VisibilityDistType, motion.CharmerGUID, motion.combatReachOrDefault()
 	s.motionMu.Unlock()
-	s.destroyForNearbyPlayers(broadcastMap, instanceID, rawGUID, record.X, record.Y, record.Z, s.creatureEffectivePhaseMask(motion), s.creatureVisibilityRange(broadcastMap, farVisible, distType), false, charmerGUID)
+	s.destroyForNearbyPlayers(broadcastMap, instanceID, rawGUID, record.X, record.Y, record.Z, s.creatureEffectivePhaseMask(motion), s.creatureVisibilityRange(broadcastMap, farVisible, distType), ownReach, false, charmerGUID)
 	s.clearLootState(broadcastMap, instanceID, rawGUID)
 	if broadcastMap != record.Map {
 		s.clearLootState(record.Map, instanceID, rawGUID)
@@ -492,14 +492,16 @@ func (s *Server) processCreatureCorpseRemovals(ctx context.Context, now time.Tim
 		var corpsePhase uint32
 		var corpseRadius float64
 		var charmerGUID uint64
+		var ownReach float32
 		if corpseMotion != nil {
 			corpsePhase = s.creatureEffectivePhaseMask(corpseMotion)
 			s.motionMu.Lock()
 			corpseRadius = s.creatureVisibilityRange(broadcastMap, corpseMotion.FarVisible, corpseMotion.VisibilityDistType)
 			charmerGUID = corpseMotion.CharmerGUID
+			ownReach = corpseMotion.combatReachOrDefault()
 			s.motionMu.Unlock()
 		}
-		s.destroyForNearbyPlayers(broadcastMap, instanceID, rawGUID, item.respawn.X, item.respawn.Y, item.respawn.Z, corpsePhase, corpseRadius, false, charmerGUID)
+		s.destroyForNearbyPlayers(broadcastMap, instanceID, rawGUID, item.respawn.X, item.respawn.Y, item.respawn.Z, corpsePhase, corpseRadius, ownReach, false, charmerGUID)
 		s.clearLootState(broadcastMap, instanceID, rawGUID)
 		if broadcastMap != item.respawn.Map {
 			s.clearLootState(item.respawn.Map, instanceID, rawGUID)

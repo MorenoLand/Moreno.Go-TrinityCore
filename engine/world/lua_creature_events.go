@@ -775,7 +775,7 @@ func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceI
 	// RemoveFromWorld -> DestroyForNearbyPlayers (Object.cpp:3512-3541):
 	// onDeath = IsDuringRemoveFromWorld && isDead, creature visibility
 	// range + effective phase, charmer skipped, arena leg included.
-	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, s.creatureEffectivePhaseMask(m), s.creatureVisibilityRange(mapID, m.FarVisible, m.VisibilityDistType), m.Health == 0, charm.charmerGUID)
+	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, s.creatureEffectivePhaseMask(m), s.creatureVisibilityRange(mapID, m.FarVisible, m.VisibilityDistType), m.combatReachOrDefault(), m.Health == 0, charm.charmerGUID)
 	// Eluna WORLD_EVENT_ON_DELETE_CREATURE (31): DespawnOrUnsummon
 	// (Creature.cpp:2271) runs ForcedDespawn (Creature.cpp:2219;
 	// delay 0 queues the delete at :2267 in both respawn modes)
@@ -8756,6 +8756,37 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return nil, nil
 	}
+	// SetActive/IsActive are WorldObject::setActive / IsActive
+	// (Object.cpp:1011-1047) on the creature surface: the latch
+	// the player-free / far-from-players stepping passes read,
+	// with the NPCBot never-deactivate guard
+	// (setCreatureActiveLocked). Eluna exposes neither; this is
+	// the C++-script porting aid the GO surface already carries
+	// (lua_objects.go SetActive), for boss/instance setActive
+	// legs. IsFarVisible reads the SetFarVisible latch above.
+	methods["SetActive"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("SetActive requires a bool, got no args")
+		}
+		active, ok := args[0].(bool)
+		if !ok {
+			return nil, fmt.Errorf("SetActive requires a bool")
+		}
+		s.motionMu.Lock()
+		setCreatureActiveLocked(motion, active)
+		s.motionMu.Unlock()
+		return nil, nil
+	}
+	methods["IsActive"] = luaNoArgs(func() any {
+		s.motionMu.Lock()
+		defer s.motionMu.Unlock()
+		return motion.Active
+	})
+	methods["IsFarVisible"] = luaNoArgs(func() any {
+		s.motionMu.Lock()
+		defer s.motionMu.Unlock()
+		return motion.FarVisible
+	})
 	// SetTarget is Creature::SetTarget (Creature.cpp:3221-3226): the visual
 	// UNIT_FIELD_TARGET (the GUID shown above the creature's head). It is
 	// NOT the combat victim (motion.TargetGUID, driven by the threat
@@ -8935,7 +8966,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{mounted}, nil
 	}
 	// IsWithinLOS is WorldObject::IsWithinLOSInMap
-	// (Object.cpp:1272-1296): IsInMap(target) (same map AND
+	// (Object.cpp:1272-1296) for an object/GUID target, and
+	// WorldObject::IsWithinLOS(x, y, z) (Object.cpp:1252-1270)
+	// for a numeric point (the Eluna IsWithinLoS overload,
+	// WorldObjectMethods.h:932-944): IsInMap(target) (same map AND
 	// instance — the C++ compares Map pointers) and the
 	// collision-height / hit-sphere segment
 	// (isWithinLOSInMapPoints) clears the default-checks LOS —
@@ -8950,10 +8984,6 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if len(args) < 1 {
 			return nil, fmt.Errorf("IsWithinLOS requires a target")
 		}
-		guid := luaObjectGUID(args[0])
-		if guid == 0 {
-			return []any{false}, nil
-		}
 		s.motionMu.Lock()
 		origin := losEndpoint{x: motion.X, y: motion.Y, z: motion.Z, collision: terrainDefaultCollisionHeight, reach: motion.combatReachOrDefault()}
 		if h, found := creatureCollisionHeightFor(s, motion); found {
@@ -8961,6 +8991,24 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		mmap, miid := motion.Map, motion.InstanceID
 		s.motionMu.Unlock()
+		// Point form: IsWithinLOS(x, y, z) — the dest z rises by
+		// the origin collision height inside isWithinLOSXYZ.
+		if len(args) >= 3 {
+			switch args[0].(type) {
+			case float64, float32, int, int64:
+				px, errX := luaFloat32Arg(args, 0)
+				py, errY := luaFloat32Arg(args, 1)
+				pz, errZ := luaFloat32Arg(args, 2)
+				if errX != nil || errY != nil || errZ != nil {
+					return nil, fmt.Errorf("IsWithinLOS coordinates must be numeric")
+				}
+				return []any{s.isWithinLOSXYZ(mmap, origin, px, py, pz)}, nil
+			}
+		}
+		guid := luaObjectGUID(args[0])
+		if guid == 0 {
+			return []any{false}, nil
+		}
 		var target losEndpoint
 		var tmap, tiid uint32
 		found := false

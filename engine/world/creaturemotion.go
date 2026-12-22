@@ -6170,6 +6170,23 @@ func (s *Server) aiSpellTargetClass(spell wotlk.Spell) int {
 
 // combatReachOrDefault mirrors the engine's default combat reach (1.5,
 // the C++ UNIT_FIELD_COMBATREACH default for units without model data).
+// setCreatureActiveLocked is WorldObject::setActive
+// (Object.cpp:1011-1047) for a creature motion, motionMu held:
+// same-state is a no-op, and an NPCBot is never deactivated
+// (Object.cpp:1019-1021). The latch is the whole state here —
+// AddToActive/RemoveFromActive have no registry twin; the
+// active-stepping passes read motion.Active directly. The
+// player early-return has no creature-surface analog.
+func setCreatureActiveLocked(m *creatureMotion, on bool) {
+	if m == nil || m.Active == on {
+		return
+	}
+	if !on && m.FlagsExtra&creatureFlagExtraNPCBot != 0 {
+		return
+	}
+	m.Active = on
+}
+
 func (m *creatureMotion) combatReachOrDefault() float32 {
 	if m == nil || m.CombatReach <= 0 {
 		return 1.5
