@@ -152,7 +152,11 @@ type Server struct {
 	// it instead of widening its box blindly on every pass.
 	visOverrideMu  sync.Mutex
 	visOverrideMax map[uint32]float64
-	queuedSessions []*session
+	// goVisOverrideMax is the gameobject twin: widest Large/Infinite
+	// visibility override among DB GO rows per map
+	// (maxGameObjectVisibilityOverrideForMap in gameobjects.go).
+	goVisOverrideMax map[uint32]float64
+	queuedSessions   []*session
 	// disconnectTimes mirrors World's m_disconnects (World.cpp:3114): account id
 	// -> unix time of last non-queued session removal, consulted by the
 	// DisconnectToleranceInterval queue-skip arm.

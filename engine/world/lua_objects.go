@@ -4890,14 +4890,49 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	// WorldObject::isActiveObject (Object.h:501) reads m_isActive,
 	// NOT the GO state — the old GoState==0 read mistook
 	// GO_STATE_ACTIVE (an open door) for active-object status. C++
-	// sets m_isActive true for GOs only in Battlefield::AddGameObject
-	// (Battlefield.cpp:827); Go has no battlefield GO activation, so
+	// sets m_isActive true for GOs in Battlefield::SpawnGameObject
+	// (Battlefield.cpp:827) and instance OnGameObjectCreate arms;
 	// the banked flag (default false) is the whole model.
 	methods["IsActive"] = luaNoArgs(func() any {
 		if dyn := srv.gameObjectState(state.Map, state.InstanceID, state.GUID); dyn != nil {
 			return dyn.Active
 		}
 		return false
+	})
+	// SetActive is WorldObject::setActive (Object.cpp:1011) for a GO:
+	// the m_isActive latch only (no map active list for GOs in C++).
+	// Backs the SSC console/bridge-part OnGameObjectCreate arms and
+	// Battlefield::SpawnGameObject. Eluna has no such bridge; the
+	// creature SetFarVisible precedent applies.
+	methods["SetActive"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("SetActive requires a bool, got no args")
+		}
+		active, ok := args[0].(bool)
+		if !ok {
+			return nil, fmt.Errorf("SetActive requires a bool")
+		}
+		srv.setGameObjectActive(state.Map, state.InstanceID, state.GUID, active)
+		return nil, nil
+	}
+	// SetFarVisible/IsFarVisible are WorldObject::SetFarVisible /
+	// IsFarVisible (Object.cpp:1049-1055, Object.h:503) for a GO: the
+	// m_isFarVisible latch the nearby-GO filter honors at
+	// MAX_VISIBILITY_DISTANCE. No packet; the next visibility pass
+	// picks it up, as in C++.
+	methods["SetFarVisible"] = func(_ context.Context, args []any) ([]any, error) {
+		if len(args) < 1 {
+			return nil, fmt.Errorf("SetFarVisible requires a bool, got no args")
+		}
+		farVisible, ok := args[0].(bool)
+		if !ok {
+			return nil, fmt.Errorf("SetFarVisible requires a bool")
+		}
+		srv.setGameObjectFarVisible(state.Map, state.InstanceID, state.GUID, farVisible)
+		return nil, nil
+	}
+	methods["IsFarVisible"] = luaNoArgs(func() any {
+		return srv.gameObjectFarVisible(state.Map, state.InstanceID, state.GUID)
 	})
 	// GetLootRecipient/GetLootRecipientGroup are LuaGameObject's pair
 	// (GameObjectMethods.h): GameObject::GetLootRecipient reads

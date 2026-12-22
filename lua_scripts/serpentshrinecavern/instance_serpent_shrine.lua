@@ -86,9 +86,8 @@
 -- go_gundrak_altar.lua split): OnGossipHello ->
 -- instanceData:SetData(DATA_CONTROL_CONSOLE, DONE).
 -- Static GO legs (OnGameObjectCreate :184-211): the console /
--- bridge-part setActive + SetFarVisible arms stay out — no GO
--- SetActive bridge exists, and SetFarVisible is creature-only
--- (lua_creature_events.go:5775); the bridge-part GO_STATE legs
+-- bridge-part setActive + SetFarVisible arms ride the GO SetActive /
+-- SetFarVisible bridges (lua_objects.go); the bridge-part GO_STATE legs
 -- ride the event-6 handler (dynamic spawns) plus the
 -- OnPlayerEnter apply (static spawns, Gundrak precedent) and
 -- the event-8 DONE leg itself (the gossiping player anchors
@@ -152,6 +151,7 @@ local NPC_COILFANG_FRENZY = 21508
 local MIN_KILLS = 30
 
 local GO_BRIDGE_PARTS = { 184203, 184204, 184205 }
+local GO_CONTROL_CONSOLE = 184568
 
 local GO_STATE_ACTIVE = 0
 
@@ -235,25 +235,39 @@ end
 -- HandleGameObject(BridgePart[i], true) -> GO_STATE_ACTIVE
 -- (InstanceScript.cpp:479-484).
 local function applyBridgeParts(instanceData, mapObj)
-    if not instanceData.controlConsoleDone then
-        return
+    -- Static-spawn twin of OnGameObjectCreate (:184-211): the console
+    -- and bridge parts latch setActive + SetFarVisible on entry, since
+    -- the create event fires for dynamic spawns only in Go.
+    local console = findGO(mapObj, GO_CONTROL_CONSOLE)
+    if console then
+        console:SetActive(true)
+        console:SetFarVisible(true)
     end
     for _, entry in ipairs(GO_BRIDGE_PARTS) do
         local go = findGO(mapObj, entry)
         if go then
-            go:SetGoState(GO_STATE_ACTIVE)
+            go:SetActive(true)
+            go:SetFarVisible(true)
+            if instanceData.controlConsoleDone then
+                go:SetGoState(GO_STATE_ACTIVE)
+            end
         end
     end
 end
 
--- C++ OnGameObjectCreate (:184-211): only the bridge parts carry
--- a state leg (the console / bridge-part setActive + SetFarVisible
--- arms have no GO bridge — header). Fires for dynamic spawns
--- only in Go; the static-spawn path is the OnPlayerEnter apply
--- below, plus the event-8 DONE leg.
+-- C++ OnGameObjectCreate (:184-211): console and bridge parts latch
+-- setActive + SetFarVisible; bridge parts also take GO_STATE_ACTIVE
+-- once the console is done. Fires for dynamic spawns only in Go; the
+-- static-spawn path is the OnPlayerEnter apply above, plus the
+-- event-8 DONE leg.
 local function applyGOCreateState(instanceData, mapObj, go)
     local entry = go:GetEntry()
-    if entry == GO_BRIDGE_PARTS[1] or entry == GO_BRIDGE_PARTS[2] or entry == GO_BRIDGE_PARTS[3] then
+    if entry == GO_CONTROL_CONSOLE then
+        go:SetActive(true)
+        go:SetFarVisible(true)
+    elseif entry == GO_BRIDGE_PARTS[1] or entry == GO_BRIDGE_PARTS[2] or entry == GO_BRIDGE_PARTS[3] then
+        go:SetActive(true)
+        go:SetFarVisible(true)
         if instanceData.controlConsoleDone then
             go:SetGoState(GO_STATE_ACTIVE)
         end

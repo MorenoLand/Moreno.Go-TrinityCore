@@ -124,7 +124,8 @@ type dynamicGameObjectState struct {
 	smart           *smartScriptState // the GO's SmartScript state (SmartGameObjectAI twin), attached on first use by smartStateForGO
 	RespawnDelaySec int32             // m_respawnDelayTime twin (GameObject.cpp:1330-1336); valid only when RespawnDelaySet
 	RespawnDelaySet bool
-	Active          bool                // m_isActive twin (Object.h:501); C++ sets it for GOs only in Battlefield::AddGameObject, which Go does not model, so it stays false except via SMART_ACTION_SET_ACTIVE (48, setGameObjectActive)
+	Active          bool                // m_isActive twin (Object.h:501); set by Battlefield::SpawnGameObject, instance OnGameObjectCreate arms and SMART_ACTION_SET_ACTIVE (48) via setGameObjectActive
+	FarVisible      bool                // m_isFarVisible twin (Object.h:503); WorldObject::SetFarVisible (Object.cpp:1049) via setGameObjectFarVisible; honored by the nearby-GO filter at MAX_VISIBILITY_DISTANCE unless a Large/Infinite override wins (GetVisibilityRange order)
 	UseCount        uint32              // m_usetimes twin (GameObject.h:320); AddUse increments, GetUseCount reads
 	RitualOwnerGUID uint64              // summoning-ritual owner for ownerless GOs (m_ritualOwnerGUID twin, GameObject.cpp:1803)
 	RitualUsers     map[uint64]struct{} // summoning-ritual unique participants (m_unique_users twin)
@@ -166,12 +167,104 @@ type gameObjectSpawn struct {
 	OwnerGUID         uint64 // OBJECT_FIELD_CREATED_BY wire leg of SetOwnerGUID (GameObject.h:130)
 }
 
+// goLargeDataIndex is the per-type `large` template field index behind
+// GameObjectTemplate::IsLargeGameObject (GameObjectData.h:592-605);
+// -1 for types that can never be large.
+func goLargeDataIndex(goType uint8) int {
+	switch goType {
+	case GameObjectTypeButton:
+		return 5
+	case GameObjectTypeQuestGiver:
+		return 9
+	case GameObjectTypeGeneric:
+		return 3
+	case GameObjectTypeTrap:
+		return 10
+	case GameObjectTypeSpellFocus:
+		return 5
+	case GameObjectTypeGoober:
+		return 13
+	case GameObjectTypeSpellCaster:
+		return 4
+	case GameObjectTypeCapturePoint:
+		return 18
+	}
+	return -1
+}
+
+// gameObjectVisibilityOverride is the SetVisibilityDistanceOverride leg
+// of GameObject::Create (GameObject.cpp:422-427): Large (200) for
+// large-flag types, then Infinite (MAX_VISIBILITY_DISTANCE) for
+// door/flagstand/flagdrop/trapdoor, overwriting Large. large is the
+// template `large` field value for the type (goLargeDataIndex).
+func gameObjectVisibilityOverride(goType uint8, large int64) (float64, bool) {
+	switch goType {
+	case GameObjectTypeDoor, GameObjectTypeFlagStand, GameObjectTypeFlagDrop, GameObjectTypeTrapDoor:
+		return maxVisibilityDistance, true
+	}
+	if goLargeDataIndex(goType) >= 0 && large != 0 {
+		return 200, true
+	}
+	return 0, false
+}
+
+// maxGameObjectVisibilityOverrideForMap returns the widest Large/Infinite
+// override among DB gameobject rows on the map, cached per map like the
+// creature-addon twin (maxVisibilityDistanceOverrideForMap): template
+// rows are static for the life of the process. A query failure caches 0.
+func (s *Server) maxGameObjectVisibilityOverrideForMap(ctx context.Context, mapID uint32) float64 {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0
+	}
+	s.visOverrideMu.Lock()
+	defer s.visOverrideMu.Unlock()
+	if s.goVisOverrideMax == nil {
+		s.goVisOverrideMax = make(map[uint32]float64)
+	}
+	if max, ok := s.goVisOverrideMax[mapID]; ok {
+		return max
+	}
+	var max float64
+	err := s.WorldStore.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(CASE
+			WHEN t.type IN (0, 24, 26, 35) THEN 533.3333
+			WHEN (t.type = 1 AND COALESCE(t.data5, 0) <> 0)
+				OR (t.type = 2 AND COALESCE(t.data9, 0) <> 0)
+				OR (t.type = 5 AND COALESCE(t.data3, 0) <> 0)
+				OR (t.type = 6 AND COALESCE(t.data10, 0) <> 0)
+				OR (t.type = 8 AND COALESCE(t.data5, 0) <> 0)
+				OR (t.type = 10 AND COALESCE(t.data13, 0) <> 0)
+				OR (t.type = 22 AND COALESCE(t.data4, 0) <> 0)
+				OR (t.type = 29 AND COALESCE(t.data18, 0) <> 0) THEN 200
+			ELSE 0 END), 0)
+		FROM gameobject AS g
+		JOIN gameobject_template AS t ON t.entry = g.id
+		WHERE g.map = ?`, mapID).Scan(&max)
+	if err != nil {
+		max = 0
+	}
+	s.goVisOverrideMax[mapID] = max
+	return max
+}
+
 func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerState, includeTransportRoots bool, observer *session) (*protocol.Packet, int, error) {
 	distance := float64(s.Config.VisibilityDistanceContinents)
 	if distance <= 0 {
 		return nil, 0, nil
 	}
-	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1)
+	// GetVisibilityRange twin (Object.cpp:1534-1542): a Large/Infinite
+	// override or a far-visible GO stays visible past the map range, so
+	// the bounding-box prefilter widens to the widest of the three and
+	// each row is range-checked against its own effective range below
+	// (the nearby-creature precedent).
+	boxDist := distance
+	if maxOverride := s.maxGameObjectVisibilityOverrideForMap(ctx, state.Map); maxOverride > boxDist {
+		boxDist = maxOverride
+	}
+	if s.anyFarVisibleGameObject(state.Map, state.InstanceID) {
+		boxDist = maxVisibilityDistance
+	}
+	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -196,10 +289,10 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	goArgs := make([]any, 0, 4)
 	goEventClause := gameEventSpawnClause("geg.eventEntry", s.activeEventList(ctx), &goArgs)
 	query = strings.Replace(query, "AND (geg.eventEntry IS NULL OR geg.eventEntry = 0)", "AND "+goEventClause, 1)
-	queryArgs := append([]any{state.Map, float64(state.X) - distance, float64(state.X) + distance, float64(state.Y) - distance, float64(state.Y) + distance, isGM, observerPhase}, goArgs...)
+	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist, isGM, observerPhase}, goArgs...)
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
-		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1)
+		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0)
 			FROM gameobject AS g
 			JOIN gameobject_template AS t ON t.entry = g.id
 			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -208,7 +301,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			AND (g.spawnMask = 0 OR (g.spawnMask & 1) <> 0)
 			AND (? OR g.phaseMask = 0 OR (g.phaseMask & ?) <> 0)
 			ORDER BY g.guid`
-		rows, err = s.WorldStore.DB.QueryContext(ctx, fallbackQuery, state.Map, float64(state.X)-distance, float64(state.X)+distance, float64(state.Y)-distance, float64(state.Y)+distance, isGM, observerPhase)
+		rows, err = s.WorldStore.DB.QueryContext(ctx, fallbackQuery, state.Map, float64(state.X)-boxDist, float64(state.X)+boxDist, float64(state.Y)-boxDist, float64(state.Y)+boxDist, isGM, observerPhase)
 		if err != nil {
 			if missingTable(err) {
 				return nil, 0, nil
@@ -226,14 +319,25 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		var spawn gameObjectSpawn
 		var guid, entry, mapID, stateValue, animProgress, objectType, displayID, flags, faction, artKit int64
 		var x, y, z, orientation, rotationX, rotationY, rotationZ, rotationW, size, parentRotation0, parentRotation1, parentRotation2, parentRotation3 float64
-		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3); err != nil {
+		var data3, data4, data5, data9, data10, data13, data18 int64
+		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18); err != nil {
 			return nil, count, err
 		}
 		if _, dup := seenGUIDs[uint32(guid)]; dup {
 			continue
 		}
 		seenGUIDs[uint32(guid)] = struct{}{}
-		if math.Hypot(x-float64(state.X), y-float64(state.Y)) > distance || !validMovementPosition(float32(x), float32(y), float32(z), float32(orientation)) {
+		// Effective range (GetVisibilityRange, Object.cpp:1534-1542):
+		// the Large/Infinite override wins, then far-visible, else the
+		// map range.
+		largeByIndex := map[int]int64{3: data3, 4: data4, 5: data5, 9: data9, 10: data10, 13: data13, 18: data18}
+		rowRange := distance
+		if override, ok := gameObjectVisibilityOverride(uint8(objectType), largeByIndex[goLargeDataIndex(uint8(objectType))]); ok {
+			rowRange = override
+		} else if s.gameObjectFarVisible(state.Map, state.InstanceID, gameObjectGUID(uint32(guid), uint32(entry))) {
+			rowRange = maxVisibilityDistance
+		}
+		if math.Hypot(x-float64(state.X), y-float64(state.Y)) > rowRange || !validMovementPosition(float32(x), float32(y), float32(z), float32(orientation)) {
 			continue
 		}
 		spawn.GUID = uint32(guid)
@@ -297,7 +401,13 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		if dyn.Hidden || !dyn.IsRuntimeSpawn {
 			continue
 		}
-		if math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > distance {
+		dynRange := distance
+		if override, ok := gameObjectVisibilityOverride(dyn.Type, s.gameObjectTemplateLarge(dyn.Entry, dyn.Type)); ok {
+			dynRange = override
+		} else if dyn.FarVisible {
+			dynRange = maxVisibilityDistance
+		}
+		if math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > dynRange {
 			continue
 		}
 		spawn := gameObjectSpawn{

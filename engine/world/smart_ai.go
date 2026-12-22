@@ -8250,8 +8250,8 @@ func (s *Server) smartActionSetVisibility(ctx context.Context, motion *creatureM
 // m_isActive, which the player-free update loop reads (motion.Active,
 // creaturemotion.go:352-361; stepPlayerFreeActiveCreatures keeps
 // active creatures updating with no players on the map). The GO leg
-// flips the live dynamic state's Active flag; static GOs stay out —
-// no live record exists to flip and nothing consumes the flag yet.
+// flips the Active flag via setGameObjectActive (a static GO
+// materializes on the true leg).
 // TDB 26091: 198 rows, all target SELF (141 src-0 + 57 src-9).
 func (s *Server) smartActionSetActive(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	active := ev.row.actionParam1 != 0

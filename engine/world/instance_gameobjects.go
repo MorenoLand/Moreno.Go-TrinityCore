@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"strconv"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
@@ -643,14 +644,19 @@ func (s *Server) setGameObjectFlagsValue(mapID, instanceID uint32, guid uint64, 
 }
 
 // setGameObjectActive mirrors WorldObject::setActive (Object.cpp:1011)
-// for game objects: flips the live dynamic state's m_isActive twin.
-// No packet — active is not a sent field — and the no-op-when-unchanged
-// early return rides the same guard. Static GOs stay out: unlike the
-// flags twin there is no live record to materialize into and nothing
-// consumes the flag yet, so a pure probe leaves no live state behind.
+// for game objects: flips the m_isActive twin. No packet — active is
+// not a sent field — and the no-op-when-unchanged early return rides
+// the same guard. A static DB GO materializes on the true leg (the
+// C++ object always exists to latch the flag: Battlefield::
+// SpawnGameObject, SSC OnGameObjectCreate); the false leg on an
+// untouched static GO is the C++ same-state no-op and materializes
+// nothing.
 func (s *Server) setGameObjectActive(mapID, instanceID uint32, guid uint64, active bool) {
 	if s == nil {
 		return
+	}
+	if active && s.gameObjectState(mapID, instanceID, guid) == nil {
+		s.materializeStaticGameObjectState(mapID, instanceID, guid)
 	}
 	s.objectsMu.Lock()
 	st := s.gameObjectStateLocked(mapID, instanceID, guid)
@@ -660,6 +666,78 @@ func (s *Server) setGameObjectActive(mapID, instanceID uint32, guid uint64, acti
 	}
 	st.Active = active
 	s.objectsMu.Unlock()
+}
+
+// setGameObjectFarVisible mirrors WorldObject::SetFarVisible
+// (Object.cpp:1049-1055) for game objects: flips the m_isFarVisible
+// twin the nearby-GO filter reads. Static materialization follows
+// setGameObjectActive: true materializes, false on an untouched
+// static GO is a no-op. No packet — C++ sets only the flag and the
+// next visibility pass picks it up.
+func (s *Server) setGameObjectFarVisible(mapID, instanceID uint32, guid uint64, farVisible bool) {
+	if s == nil {
+		return
+	}
+	if farVisible && s.gameObjectState(mapID, instanceID, guid) == nil {
+		s.materializeStaticGameObjectState(mapID, instanceID, guid)
+	}
+	s.objectsMu.Lock()
+	if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil {
+		st.FarVisible = farVisible
+	}
+	s.objectsMu.Unlock()
+}
+
+// gameObjectFarVisible reports the m_isFarVisible twin for one GO.
+func (s *Server) gameObjectFarVisible(mapID, instanceID uint32, guid uint64) bool {
+	if s == nil {
+		return false
+	}
+	s.objectsMu.RLock()
+	defer s.objectsMu.RUnlock()
+	st := s.gameObjectStateLocked(mapID, instanceID, guid)
+	return st != nil && st.FarVisible
+}
+
+// anyFarVisibleGameObject reports whether any GO state on the
+// map/instance carries the far-visible flag; widens the nearby-GO
+// bounding box (the anyFarVisibleCreature twin).
+func (s *Server) anyFarVisibleGameObject(mapID, instanceID uint32) bool {
+	if s == nil {
+		return false
+	}
+	s.objectsMu.RLock()
+	defer s.objectsMu.RUnlock()
+	for _, st := range s.dynamicGameObjects {
+		if st != nil && st.Map == mapID && st.InstanceID == instanceID && st.FarVisible {
+			return true
+		}
+	}
+	if instanceID != 0 {
+		for _, st := range s.instanceGameObjects[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}] {
+			if st != nil && st.FarVisible {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// gameObjectTemplateLarge reads the per-type `large` template field
+// (goLargeDataIndex) for a runtime-spawned GO, whose state carries no
+// template data columns; 0 for non-large types or a missing row.
+func (s *Server) gameObjectTemplateLarge(entry uint32, goType uint8) int64 {
+	idx := goLargeDataIndex(goType)
+	if idx < 0 || s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0
+	}
+	var d int64
+	col := "data" + strconv.Itoa(idx)
+	if err := s.WorldStore.DB.QueryRowContext(context.Background(),
+		"SELECT COALESCE("+col+", 0) FROM gameobject_template WHERE entry = ? LIMIT 1", entry).Scan(&d); err != nil {
+		return 0
+	}
+	return d
 }
 
 // gameObjectHasFlag mirrors GameObject::HasFlag(GAMEOBJECT_FLAGS, flag):
