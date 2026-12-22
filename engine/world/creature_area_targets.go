@@ -4569,6 +4569,16 @@ func (s *Server) creatureCorpseAreaTargets(ctx context.Context, m *creatureMotio
 	targets := make([]uint64, 0, len(corpses))
 	seen := make(map[uint64]struct{})
 	for _, corpse := range corpses {
+		// The grid searcher phase-gates candidates (InSamePhase,
+		// GridNotifiers.h:520); a 0 motion phase reads as
+		// PHASEMASK_NORMAL, the unstamped-record convention.
+		casterPhase := m.PhaseMask
+		if casterPhase == 0 {
+			casterPhase = 1
+		}
+		if corpse.PhaseMask&casterPhase == 0 {
+			continue
+		}
 		// WorldObjectSpellTargetCheck (Spell.cpp:8322-8328): a corpse
 		// whose owner is offline is not a valid target at all.
 		ownerSess := s.findSessionByGUID(corpse.OwnerGUID)

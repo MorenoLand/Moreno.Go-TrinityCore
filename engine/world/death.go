@@ -44,6 +44,10 @@ const (
 	corpseTypeBones uint32 = 0
 	corpseTypePvE   uint32 = 1 // CORPSE_RESURRECTABLE_PVE
 	corpseTypePvP   uint32 = 2 // CORPSE_RESURRECTABLE_PVP
+	// corpseTypeMax is MAX_CORPSE_TYPE (Corpse.h:32): Map::LoadCorpseData
+	// (Map.cpp:4567-4571) refuses rows at or past it, so every corpse-row
+	// load filters corpseType < corpseTypeMax alongside the bones cut.
+	corpseTypeMax uint32 = 3
 
 	spellRaiseAllyInitial = 61999 // spell_dk_raise_ally_initial (spell_dk.cpp:2803)
 	spellRaiseAlly        = 46619 // SPELL_DK_RAISE_ALLY (spell_dk.cpp:2784), the applied aura
@@ -577,6 +581,20 @@ func (s *Server) corpseOwnerLow(mapID, instanceID uint32, low uint32) (uint64, b
 	return owner, ok
 }
 
+// corpseLowGUIDPeek reads a corpse's assigned low GUID without minting
+// one: Corpse::RemoveFromWorld (Corpse.cpp:57-64) only removes from the
+// GUID store, so a despawn for a corpse no render pass ever assigned
+// must not create the mapping it is about to destroy.
+func (s *Server) corpseLowGUIDPeek(mapID, instanceID uint32, ownerLow uint64) (uint32, bool) {
+	if s == nil {
+		return 0, false
+	}
+	s.corpseMu.Lock()
+	defer s.corpseMu.Unlock()
+	low, ok := s.corpseGUIDByOwner[corpseKey{mapID: mapID, instanceID: instanceID, ownerLow: ownerLow}]
+	return low, ok
+}
+
 // dropCorpseGUIDMapping drops one corpse's GUID mapping (Map::RemoveCorpse
 // erases the _corpsesByPlayer entry, Map.cpp:4617-4620) without touching a
 // standing bones entry for the same owner: the bones keep their low GUID
@@ -665,7 +683,7 @@ func (s *Server) ensureCorpseGUIDsForMap(ctx context.Context, mapID, instanceID 
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return
 	}
-	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT guid FROM corpse WHERE mapId = ? AND instanceId = ? AND corpseType <> ?", mapID, instanceID, corpseTypeBones)
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT guid FROM corpse WHERE mapId = ? AND instanceId = ? AND corpseType <> ? AND corpseType < ?", mapID, instanceID, corpseTypeBones, corpseTypeMax)
 	if err != nil {
 		return
 	}
@@ -851,7 +869,7 @@ func (s *Server) expireCorpseBones(ctx context.Context) int {
 	var expired []corpseBonesEntry
 	var expiredKeys []corpseKey
 	for key, entry := range s.corpseBones {
-		if entry == nil || now.Sub(entry.createdAt) < corpseBonesExpiry {
+		if entry == nil || now.Sub(entry.createdAt) <= corpseBonesExpiry {
 			continue
 		}
 		expired = append(expired, *entry)
@@ -869,7 +887,7 @@ func (s *Server) expireCorpseBones(ctx context.Context) int {
 		updates := protocol.NewUpdateData()
 		updates.AddOutOfRangeGUID(uint64(0xF101)<<48 | uint64(entry.lowGUID))
 		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-			s.broadcastToVisibleSet(packet.Opcode, packet.Payload.Bytes(), key.mapID, key.instanceID, entry.x, entry.y, entry.z, nil)
+			s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), key.mapID, key.instanceID, entry.x, entry.y, entry.z, entry.phaseMask)
 		}
 	}
 	return len(expired)
@@ -887,7 +905,7 @@ func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState
 	// are in-world objects, not DB rows, so they render from the bones
 	// registry below, never from this query.
 	rows, err := s.CharactersStore.DB.QueryContext(ctx, `SELECT guid, mapId, posX, posY, posZ, orientation, displayId, itemCache, bytes1, bytes2, guildId, flags, dynFlags, corpseType, phaseMask
-		FROM corpse WHERE mapId = ? AND instanceId = ? AND corpseType <> ? AND posX BETWEEN ? AND ? AND posY BETWEEN ? AND ? ORDER BY guid`, state.Map, state.InstanceID, corpseTypeBones, float64(state.X)-distance, float64(state.X)+distance, float64(state.Y)-distance, float64(state.Y)+distance)
+		FROM corpse WHERE mapId = ? AND instanceId = ? AND corpseType <> ? AND corpseType < ? AND posX BETWEEN ? AND ? AND posY BETWEEN ? AND ? ORDER BY guid`, state.Map, state.InstanceID, corpseTypeBones, corpseTypeMax, float64(state.X)-distance, float64(state.X)+distance, float64(state.Y)-distance, float64(state.Y)+distance)
 	if err != nil {
 		if missingTable(err) || isMissingColumn(err) {
 			return nil, 0, nil
@@ -1971,8 +1989,13 @@ func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32)
 		s.player.corpseDisplayID, s.player.corpseOrientation = 0, 0
 	}
 	// The destroy carries the corpse's map-assigned GUID, matching the
-	// create block spawnCorpseObject sent.
-	corpseGUID := uint64(0xF101)<<48 | uint64(s.server.corpseLowGUID(mapID, instanceID, s.playerGUID))
+	// create block spawnCorpseObject sent. Peek, never mint: a corpse
+	// no render pass assigned was never created for any client.
+	lowGUID, ok := s.server.corpseLowGUIDPeek(mapID, instanceID, s.playerGUID)
+	if !ok {
+		return
+	}
+	corpseGUID := uint64(0xF101)<<48 | uint64(lowGUID)
 	updates := protocol.NewUpdateData()
 	updates.AddOutOfRangeGUID(corpseGUID)
 	packet, err := updates.BuildPacket(0)
@@ -2134,9 +2157,23 @@ func (s *session) buildPlayerRepop(ctx context.Context, loggingOut bool) {
 		if s.server.WorldStore != nil {
 			worldDB = s.server.WorldStore.DB
 		}
-		_, _ = s.server.CharactersStore.ExecStatement(ctx, "CHAR_INS_CORPSE",
-			s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, s.player.Map,
-			displayID, formatCorpseItemCache(resolveCorpseItemCache(ctx, worldDB, s.player.Equipment)), bytes1, bytes2, s.player.GuildID, corpseFlags(s.player, bgLootable), 0, time.Now().Unix(), corpseType, s.player.InstanceID, s.currentPlayerPhaseMask())
+		// Corpse::SaveToDB (Corpse.cpp:95-123) deletes any existing row
+		// for the owner and inserts the new one in one transaction, so
+		// a row convertCorpseToBones could not see (a bones-type row
+		// the resurrectable-only load filters out) never blocks the
+		// insert, and a failed insert cannot lose the old row.
+		if tx, err := s.server.CharactersStore.DB.BeginTx(ctx, nil); err == nil {
+			if _, err := s.server.CharactersStore.ExecStatementTx(ctx, tx, "CHAR_DEL_CORPSE", uint32(s.playerGUID)); err == nil {
+				_, err = s.server.CharactersStore.ExecStatementTx(ctx, tx, "CHAR_INS_CORPSE",
+					uint32(s.playerGUID), s.player.X, s.player.Y, s.player.Z, s.player.Orientation, uint16(s.player.Map),
+					displayID, formatCorpseItemCache(resolveCorpseItemCache(ctx, worldDB, s.player.Equipment)), bytes1, bytes2, s.player.GuildID, uint8(corpseFlags(s.player, bgLootable)), 0, uint32(time.Now().Unix()), uint8(corpseType), s.player.InstanceID, s.currentPlayerPhaseMask())
+			}
+			if err == nil {
+				_ = tx.Commit()
+			} else {
+				_ = tx.Rollback()
+			}
+		}
 	}
 
 	s.player.PlayerFlags |= playerFlagGhost
@@ -2697,6 +2734,7 @@ type corpseObjectState struct {
 	PhaseMask                                      uint32
 	GhostTime                                      int64
 	X, Y, Z, Orientation                           float32
+	ItemCache                                      string
 }
 
 func (s *session) loadCorpseObject(ctx context.Context) (corpseObjectState, bool) {
@@ -2705,7 +2743,7 @@ func (s *session) loadCorpseObject(ctx context.Context) (corpseObjectState, bool
 	}
 	var mapID, instanceID, displayID, bytes1, bytes2, flags, dynamicFlags, corpseType, ghostTime, phaseMask int64
 	var corpse corpseObjectState
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT mapId, instanceId, posX, posY, posZ, orientation, displayId, bytes1, bytes2, flags, dynFlags, corpseType, time, phaseMask FROM corpse WHERE guid = ? AND corpseType <> ?", s.playerGUID, corpseTypeBones).Scan(&mapID, &instanceID, &corpse.X, &corpse.Y, &corpse.Z, &corpse.Orientation, &displayID, &bytes1, &bytes2, &flags, &dynamicFlags, &corpseType, &ghostTime, &phaseMask); err != nil {
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT mapId, instanceId, posX, posY, posZ, orientation, displayId, bytes1, bytes2, flags, dynFlags, corpseType, time, phaseMask, itemCache FROM corpse WHERE guid = ? AND corpseType <> ? AND corpseType < ?", s.playerGUID, corpseTypeBones, corpseTypeMax).Scan(&mapID, &instanceID, &corpse.X, &corpse.Y, &corpse.Z, &corpse.Orientation, &displayID, &bytes1, &bytes2, &flags, &dynamicFlags, &corpseType, &ghostTime, &phaseMask, &corpse.ItemCache); err != nil {
 		return corpseObjectState{}, false
 	}
 	corpse.MapID = uint32(mapID)
@@ -2734,10 +2772,9 @@ func (s *session) loadCorpseObject(ctx context.Context) (corpseObjectState, bool
 // The generic object fallback supplies GetGUID/GetMapId/GetObjectType(7)
 // and position reads, while the five Corpse methods are explicit here.
 // Only the ghost time is mutable from Lua (ResetGhostTime,
-// Corpse.cpp:146-149), so SaveToDB persists just the time column: a full
-// delete+insert (Corpse::SaveToDB :95-123) would also rewrite itemCache,
-// which loadCorpseObject does not capture, while an UPDATE preserves it.
-// A reclaimed corpse (row gone) saves nothing.
+// Corpse.cpp:146-149); SaveToDB is the full Corpse::SaveToDB
+// (Corpse.cpp:95-123) delete+insert of every column the load captured,
+// itemCache included, in one transaction.
 func (s *session) luaCorpseObject(state corpseObjectState) *scripting.Object {
 	if s == nil {
 		return nil
@@ -2757,7 +2794,20 @@ func (s *session) luaCorpseObject(state corpseObjectState) *scripting.Object {
 		if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 			return nil, nil
 		}
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE corpse SET time = ? WHERE guid = ?", ghostTime, ownerGUID)
+		tx, err := s.server.CharactersStore.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return nil, nil
+		}
+		if _, err := s.server.CharactersStore.ExecStatementTx(ctx, tx, "CHAR_DEL_CORPSE", uint32(ownerGUID)); err == nil {
+			_, err = s.server.CharactersStore.ExecStatementTx(ctx, tx, "CHAR_INS_CORPSE",
+				uint32(ownerGUID), state.X, state.Y, state.Z, state.Orientation, uint16(state.MapID),
+				state.DisplayID, state.ItemCache, state.Bytes1, state.Bytes2, state.GuildID, uint8(state.Flags), uint8(state.DynamicFlags), uint32(ghostTime), uint8(state.CorpseType), state.InstanceID, state.PhaseMask)
+		}
+		if err == nil {
+			_ = tx.Commit()
+		} else {
+			_ = tx.Rollback()
+		}
 		return nil, nil
 	}
 	return &scripting.Object{Type: "Corpse", Fields: map[string]any{"GUID": corpseGUID, "OwnerGUID": ownerGUID, "Map": state.MapID, "MapId": state.MapID, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Orientation": state.Orientation, "DisplayID": state.DisplayID, "CorpseType": state.CorpseType, "InWorld": true}, Methods: methods}
@@ -2893,10 +2943,19 @@ func (s *session) convertCorpseToBones(ctx context.Context, destroyVisible, insi
 	if destroyVisible {
 		s.despawnCorpseObject(corpse.MapID, corpse.InstanceID, corpse.X, corpse.Y, corpse.Z)
 	}
-	if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM corpse WHERE guid = ? AND corpseType <> ?", s.playerGUID, corpseTypeBones); err != nil {
+	// Corpse::DeleteFromDB (Corpse.cpp:125-135) deletes by owner GUID
+	// unconditionally, whatever type the row carries.
+	if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM corpse WHERE guid = ?", s.playerGUID); err != nil {
 		return 0
 	}
 	if !insignia && !s.shouldCreateCorpseBones(corpse.MapID) {
+		// Map::RemoveCorpse destroys the corpse for nearby players
+		// unconditionally (Map.cpp:4610-4621); with bones creation
+		// config-disabled no create block overwrites the visual, so
+		// the destroy must go out explicitly.
+		if !destroyVisible {
+			s.despawnCorpseObject(corpse.MapID, corpse.InstanceID, corpse.X, corpse.Y, corpse.Z)
+		}
 		s.server.dropCorpseGUIDMapping(corpse.MapID, corpse.InstanceID, s.playerGUID)
 		return 0
 	}
@@ -2923,6 +2982,9 @@ func (s *session) convertSessionCorpseToBones(ctx context.Context, destroyVisibl
 		s.despawnCorpseObject(mapID, instanceID, x, y, z)
 	}
 	if !insignia && !s.shouldCreateCorpseBones(mapID) {
+		if !destroyVisible {
+			s.despawnCorpseObject(mapID, instanceID, x, y, z)
+		}
 		s.server.dropCorpseGUIDMapping(mapID, instanceID, s.playerGUID)
 		return 0
 	}
@@ -2962,10 +3024,15 @@ func (s *session) createCorpseBones(mapID, instanceID, displayID, bytes1, bytes2
 	updates.AddUpdateBlock(block)
 	packet, err := updates.BuildPacket(0)
 	if err == nil && packet != nil {
-		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
-		// Bones are AddToMap'd on the corpse's map (Map.cpp:4627-4670):
-		// center the fan-out on the corpse, not the player.
-		s.server.broadcastToVisibleSet(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, x, y, z, s)
+		// Bones carry the corpse's phase mask (Map.cpp:4658), and the
+		// AddToMap visibility fan-out gates on it (InSamePhase,
+		// Object.h:324-325) — including the owner, whose current phase
+		// may have moved on from the loaded corpse's. The fan-out
+		// centers on the corpse, not the player.
+		if s.currentPlayerPhaseMask()&phaseMask != 0 {
+			_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
+		}
+		s.server.broadcastToSetWithinFromPhaseExcluding(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, x, y, z, s.server.visibilityRangeForMap(mapID), phaseMask, s)
 	}
 	return corpseGUID
 }
@@ -3001,7 +3068,7 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 	// (Map.cpp:4678-4690) converts such corpses to bones at the next
 	// sweep — the deleted-character arm is disjunctive with the 72h
 	// cutoff (an AND would leave orphans visible up to 3 days).
-	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT guid, mapId, instanceId, posX, posY, posZ, orientation, displayId, bytes1, bytes2, guildId, flags, dynFlags, phaseMask FROM corpse WHERE corpseType <> ? AND (time < ? OR NOT EXISTS (SELECT 1 FROM characters WHERE guid = corpse.guid))", corpseTypeBones, cutoff)
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT guid, mapId, instanceId, posX, posY, posZ, orientation, displayId, bytes1, bytes2, guildId, flags, dynFlags, phaseMask FROM corpse WHERE corpseType <> ? AND corpseType < ? AND (time < ? OR NOT EXISTS (SELECT 1 FROM characters WHERE guid = corpse.guid))", corpseTypeBones, corpseTypeMax, cutoff)
 	if err != nil {
 		return 0
 	}
@@ -3047,12 +3114,22 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 				updates := protocol.NewUpdateData()
 				updates.AddUpdateBlock(block)
 				if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-					s.broadcastToVisibleSet(packet.Opcode, packet.Payload.Bytes(), c.mapID, c.instanceID, c.x, c.y, c.z, nil)
+					// The bones keep the corpse's phase mask
+					// (Map.cpp:4658); the create fan-out gates on it.
+					s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), c.mapID, c.instanceID, c.x, c.y, c.z, c.phaseMask)
 				}
 			} else {
+				// No bones visual overwrites the corpse create, so
+				// Map::RemoveCorpse's destroy goes out explicitly
+				// (Map.cpp:4610-4621), gated on the corpse's phase.
+				updates := protocol.NewUpdateData()
+				updates.AddOutOfRangeGUID(uint64(0xF101)<<48 | uint64(lowGUID))
+				if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+					s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), c.mapID, c.instanceID, c.x, c.y, c.z, c.phaseMask)
+				}
 				s.dropCorpseGUIDMapping(c.mapID, c.instanceID, c.guid)
 			}
-			if _, err := s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM corpse WHERE guid = ? AND corpseType <> ?", c.guid, corpseTypeBones); err != nil {
+			if _, err := s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM corpse WHERE guid = ?", c.guid); err != nil {
 				continue
 			}
 		}
@@ -3428,7 +3505,7 @@ func (s *session) loadCorpse(ctx context.Context) (corpseRecord, bool) {
 	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return corpseRecord{}, false
 	}
-	row := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT mapId, posX, posY, posZ, orientation, corpseType, time, instanceId FROM corpse WHERE guid = ? AND corpseType <> ?", s.playerGUID, corpseTypeBones)
+	row := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT mapId, posX, posY, posZ, orientation, corpseType, time, instanceId FROM corpse WHERE guid = ? AND corpseType <> ? AND corpseType < ?", s.playerGUID, corpseTypeBones, corpseTypeMax)
 	var corpse corpseRecord
 	if err := row.Scan(&corpse.MapID, &corpse.X, &corpse.Y, &corpse.Z, &corpse.Orientation, &corpse.CorpseType, &corpse.GhostTime, &corpse.InstanceID); err != nil {
 		return corpseRecord{}, false
@@ -3449,6 +3526,7 @@ type corpseTarget struct {
 	X, Y, Z     float32
 	Orientation float32
 	Type        uint32
+	PhaseMask   uint32
 }
 
 func isCorpseGUID(guid uint64) bool { return uint16(guid>>48) == 0xF101 }
@@ -3464,7 +3542,7 @@ func (s *Server) listCorpsesOnMap(ctx context.Context, mapID, instanceID uint32)
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return nil
 	}
-	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT guid, posX, posY, posZ, corpseType FROM corpse WHERE mapId = ? AND instanceId = ? AND corpseType <> ?", mapID, instanceID, corpseTypeBones)
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT guid, posX, posY, posZ, corpseType, phaseMask FROM corpse WHERE mapId = ? AND instanceId = ? AND corpseType <> ? AND corpseType < ?", mapID, instanceID, corpseTypeBones, corpseTypeMax)
 	if err != nil {
 		return nil
 	}
@@ -3473,7 +3551,7 @@ func (s *Server) listCorpsesOnMap(ctx context.Context, mapID, instanceID uint32)
 	for rows.Next() {
 		var ownerLow uint32
 		var corpse corpseTarget
-		if err := rows.Scan(&ownerLow, &corpse.X, &corpse.Y, &corpse.Z, &corpse.Type); err != nil {
+		if err := rows.Scan(&ownerLow, &corpse.X, &corpse.Y, &corpse.Z, &corpse.Type, &corpse.PhaseMask); err != nil {
 			continue
 		}
 		corpse.GUID = uint64(0xF101)<<48 | uint64(s.corpseLowGUID(mapID, instanceID, uint64(ownerLow)))
@@ -3506,9 +3584,9 @@ func (s *Server) lookupCorpse(ctx context.Context, corpseGUID uint64, mapID, ins
 		}
 	}
 	var corpse corpseTarget
-	row := s.CharactersStore.DB.QueryRowContext(ctx, "SELECT guid, mapId, instanceId, posX, posY, posZ, orientation, corpseType FROM corpse WHERE guid = ?", ownerLow)
+	row := s.CharactersStore.DB.QueryRowContext(ctx, "SELECT guid, mapId, instanceId, posX, posY, posZ, orientation, corpseType, phaseMask FROM corpse WHERE guid = ? AND corpseType <> ? AND corpseType < ?", ownerLow, corpseTypeBones, corpseTypeMax)
 	var guid uint32
-	if err := row.Scan(&guid, &corpse.MapID, &corpse.InstanceID, &corpse.X, &corpse.Y, &corpse.Z, &corpse.Orientation, &corpse.Type); err != nil {
+	if err := row.Scan(&guid, &corpse.MapID, &corpse.InstanceID, &corpse.X, &corpse.Y, &corpse.Z, &corpse.Orientation, &corpse.Type, &corpse.PhaseMask); err != nil {
 		return corpseTarget{}, false
 	}
 	if corpse.MapID != mapID || corpse.InstanceID != instanceID {

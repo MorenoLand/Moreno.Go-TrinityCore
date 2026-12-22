@@ -135,6 +135,12 @@ func (s *session) spellCorpseAreaTargets(ctx context.Context, spell wotlk.Spell,
 	targets := make([]uint64, 0, len(corpses))
 	seen := make(map[uint64]struct{})
 	for _, corpse := range corpses {
+		// The grid searcher phase-gates candidates (InSamePhase,
+		// GridNotifiers.h:520): a corpse in another phase is never
+		// visited, whatever the caster's other checks say.
+		if corpse.PhaseMask&s.currentPlayerPhaseMask() == 0 {
+			continue
+		}
 		// WorldObjectSpellTargetCheck (Spell.cpp:8322-8328): a corpse
 		// whose owner is offline is not a valid target at all.
 		ownerSess := s.server.findSessionByGUID(corpse.OwnerGUID)
