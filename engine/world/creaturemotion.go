@@ -17482,7 +17482,15 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 						// the fixed angle (:120), so a scripted chase on a
 						// mutual target takes the center path too — the
 						// scriptChase arm is gated on !mutualChase.
+						// GetNearPoint2D shrinks the summed reaches by
+						// the hover-offset delta (Object.cpp:3254-3263),
+						// so the ring radius drops by the shrink.
 						if (scriptChase && !mutualChase) || nearPoint {
+							targetHover := motionHoverOffset(victimMotion)
+							if target.Sess != nil {
+								targetHover = playerHoverOffset(target.Sess.player)
+							}
+							nearRadius -= (cReach + victimReach) - nearPointEffectiveReach(cReach+victimReach, targetHover-motionHoverOffset(motion))
 							destX, destY = s.sweepNearPointLOS(motion.Map, target.X, target.Y, target.Z, nearRadius, nearAngle)
 						}
 						// init.SetFacing(target) (ChaseMovementGenerator.cpp:217):
@@ -19638,8 +19646,8 @@ func creatureCombatDisabled(unitFlags, flagsExtra uint32) bool {
 //     SPELL_ATTR6_CAN_TARGET_UNTARGETABLE (0x01000000).
 //   - UNIT_FLAG_IMMUNE_TO_PC (0x100) is skipped for positive spells carrying
 //     SPELL_ATTR6_ASSIST_IGNORE_IMMUNE_FLAG (0x8); negative spells always
-//     reject. (The IsImmuneToNPC half has no Go rejection to bypass, and the
-//     PvC type_flags assist gate at Object.cpp:3179 has no Go infra), and
+//     reject. (The IsImmuneToNPC half keys on a non-player-controlled
+//     caster via spellTargetUnitBlockedCaster, Object.cpp:3142-3145), and
 //
 // the remaining terms (NON_ATTACKABLE, NOT_ATTACKABLE_1, NON_ATTACKABLE_2,
 // TRIGGER, NO_COMBAT) have no ATTR6 bypass in C++.
@@ -19651,6 +19659,19 @@ func creatureCombatDisabled(unitFlags, flagsExtra uint32) bool {
 // per-call-site TaxiPath gates (player-only in C++, MoveTaxiFlight is
 // TYPEID_PLAYER-only) and Go never sets it at runtime.
 func spellTargetUnitBlocked(spell wotlk.Spell, unitFlags, flagsExtra uint32, assist bool) bool {
+	return spellTargetUnitBlockedCaster(spell, unitFlags, flagsExtra, assist, true)
+}
+
+// spellTargetUnitBlockedCaster is spellTargetUnitBlocked with the
+// caster's UNIT_FLAG_PLAYER_CONTROLLED state: IsValidAssistTarget's
+// immune arm (Object.cpp:3134-3146) tests IsImmuneToPC for a
+// player-controlled caster and IsImmuneToNPC otherwise, so a wild
+// creature caster is refused by an IMMUNE_TO_NPC target and admitted
+// past an IMMUNE_TO_PC-only one. The assist shape also drops the
+// flagsExtra TRIGGER/NO_COMBAT terms: no such term exists anywhere in
+// IsValidAssistTarget, so a trigger/no-combat unit is assistable
+// unless a unit-flag arm refuses it (the attack shape keeps them).
+func spellTargetUnitBlockedCaster(spell wotlk.Spell, unitFlags, flagsExtra uint32, assist, casterPC bool) bool {
 	// The assist arms test C++ negativity, not harmfulness:
 	// IsValidAssistTarget's isNegativeSpell is bySpell && !IsPositive()
 	// (Object.cpp:3094, SpellInfo.cpp:1205: !SPELL_ATTR0_CU_NEGATIVE, the
@@ -19667,7 +19688,7 @@ func spellTargetUnitBlocked(spell wotlk.Spell, unitFlags, flagsExtra uint32, ass
 		// list all four bundle flags in both the attack and negative-assist
 		// flag arms; Go's creature aura model never writes 0x10000 at
 		// runtime, so this fires only for static template flags).
-		if unitFlags&(0x00000002|unitFlagTaxiFlight|unitFlagNotAttackable1|unitFlagNonAttackable2) != 0 || flagsExtra&(0x00000080|0x00002000) != 0 {
+		if unitFlags&(0x00000002|unitFlagTaxiFlight|unitFlagNotAttackable1|unitFlagNonAttackable2) != 0 || !assist && flagsExtra&(0x00000080|0x00002000) != 0 {
 			return true
 		}
 	}
@@ -19678,7 +19699,11 @@ func spellTargetUnitBlocked(spell wotlk.Spell, unitFlags, flagsExtra uint32, ass
 	// positive spell carrying ASSIST_IGNORE_IMMUNE_FLAG, in both the
 	// attack and assist shapes — positivity is the CU_NEGATIVE mask,
 	// not the isHarmfulSpell effect heuristic.
-	if unitFlags&0x00000100 != 0 && (negative || spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0) {
+	immuneFlag := uint32(unitFlagImmuneToNPC)
+	if casterPC {
+		immuneFlag = unitFlagImmuneToPC
+	}
+	if unitFlags&immuneFlag != 0 && (negative || spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0) {
 		return true
 	}
 	return false

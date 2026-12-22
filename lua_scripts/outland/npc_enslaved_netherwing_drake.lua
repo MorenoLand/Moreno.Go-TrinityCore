@@ -29,8 +29,8 @@
 -- clears the whole list, so the Lua arm clears FIRST and then adds the
 -- subjugator threat + AttackStart (C++ order is AddThreat, AttackStart,
 -- then ClearThreat(player); the end state is identical: the list holds
--- only the subjugator at 100000). GetRandomNearPosition has no bridge —
--- the fallback leg uses the drake's own position +25z (the escape
+-- only the subjugator at 100000). The fallback leg is
+-- GetRandomNearPosition(20) +25z via the bridge (the escape
 -- dummy is the common path; the C++ comment marks it the expected
 -- case). The player is resolved by GUID in C++ (ObjectAccessor::
 -- GetPlayer); Lua has no GUID->player bridge, so the ev14 caster
@@ -146,10 +146,8 @@ local function onAIUpdate(_, creature, diff)
             z = dummy:GetZ()
         else
             -- GetRandomNearPosition(20) + 25z (zone_shadowmoon_valley.cpp:439-440).
-            local r, a = 20 * math.random(), math.random() * 2 * math.pi
-            x = creature:GetX() + r * math.cos(a)
-            y = creature:GetY() + r * math.sin(a)
-            z = creature:GetZ() + 25
+            x, y, z = creature:GetRandomNearPosition(20)
+            z = z + 25
         end
         creature:SetCanFly(true)
         creature:SetDisableGravity(true)

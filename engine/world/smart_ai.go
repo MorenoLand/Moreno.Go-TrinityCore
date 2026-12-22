@@ -1410,11 +1410,11 @@ func (s *Server) smartUnitAuraCount(m *creatureMotion, targetGUID uint64, spell 
 // IsInRange, SmartScript.cpp:156-165/:3411-3415); param2 (entry)
 // takes a creature of that entry inside param3 yards
 // (GetCreatureListWithEntryInGrid, AllCreaturesOfEntryInRange,
-// GridNotifiers.h:1456-1480: entry + 2D range, no alive filter). Go
-// takes the nearest match where C++ takes the grid list's front(),
-// and uses the 3D range the other SmartAI scans use where C++ uses
-// 2D for the entry leg — no live row depends on either (0
-// self-entry rows, all targets ground-level). The guid leg scans
+// GridNotifiers.h:1456-1480: entry + 2D strict range with both
+// combat reaches, no alive filter, cell-visit area). Go takes the
+// nearest match where C++ takes the grid list's front(), and excludes
+// self where the C++ checker does not (0 self-entry live rows; a
+// nearest-self pick would fire unconditionally). The guid leg scans
 // the motion registry by low GUID like smartCreatureGUIDTarget
 // (FindCreatureNear tests guid and entry only, no alive check;
 // C++ prefers an alive one among same-spawn duplicates, Go takes
@@ -1446,10 +1446,31 @@ func (s *Server) smartDistanceCreature(motion *creatureMotion, ev *smartScriptEv
 	if ev.row.eventParam2 == 0 {
 		return 0, false
 	}
-	if targets := s.smartClosestCreatureTarget(motion, ev.row.eventParam2, ev.row.eventParam3, 1); len(targets) > 0 {
-		return targets[0].guid, true
+	dist := float32(ev.row.eventParam3)
+	srcReach := float32(smartOriginReach(motion))
+	s.motionMu.Lock()
+	var bestGUID uint64
+	bestDist := math.Inf(1)
+	for _, m := range s.motionMapLocked(motion.Map, motion.InstanceID) {
+		if m == nil || m.GUID == motion.GUID || m.Entry != ev.row.eventParam2 {
+			continue
+		}
+		if luaRangePhase(m.PhaseMask)&luaRangePhase(motion.PhaseMask) == 0 {
+			continue
+		}
+		if !cellVisitContains(motion.X, motion.Y, srcReach, dist, m.X, m.Y) {
+			continue
+		}
+		d := math.Hypot(float64(m.X-motion.X), float64(m.Y-motion.Y))
+		if dist != 0 && d >= float64(dist+srcReach+m.combatReachOrDefault()) {
+			continue
+		}
+		if d < bestDist {
+			bestDist, bestGUID = d, m.GUID
+		}
 	}
-	return 0, false
+	s.motionMu.Unlock()
+	return bestGUID, bestGUID != 0
 }
 
 // smartDistanceGameObject is the SMART_EVENT_DISTANCE_GAMEOBJECT range
@@ -1462,8 +1483,8 @@ func (s *Server) smartDistanceCreature(motion *creatureMotion, ev *smartScriptEv
 // never the invoker — C++ passes it as the gob argument to
 // ProcessTimedAction while the unit stays null — so this returns
 // only whether one is in range; the 1 live row's action (80, target
-// SELF) needs neither. Same nearest-match / 3D-range notes as
-// smartDistanceCreature.
+// SELF) needs neither. The entry leg is the 2D strict metric with
+// the source reach (GO reach 0) inside the cell-visit area.
 func (s *Server) smartDistanceGameObject(ctx context.Context, motion *creatureMotion, ev *smartScriptEvent) bool {
 	if motion == nil {
 		return false
@@ -1485,7 +1506,24 @@ func (s *Server) smartDistanceGameObject(ctx context.Context, motion *creatureMo
 	if ev.row.eventParam2 == 0 {
 		return false
 	}
-	return len(s.smartGameObjectNear(ctx, motion, ev.row.eventParam2, float32(ev.row.eventParam3))) > 0
+	dist := float32(ev.row.eventParam3)
+	srcReach := float32(smartOriginReach(motion))
+	found := false
+	s.scanNearbyGameObjectsAtServer(ctx, motion.Map, motion.InstanceID, motion.X, motion.Y, dist+srcReach+533.3333/8, func(g nearbyGameObject) {
+		if found || g.entry != ev.row.eventParam2 {
+			return
+		}
+		if luaRangePhase(g.phaseMask)&luaRangePhase(motion.PhaseMask) == 0 {
+			return
+		}
+		if !cellVisitContains(motion.X, motion.Y, srcReach, dist, g.x, g.y) {
+			return
+		}
+		if math.Hypot(float64(g.x-motion.X), float64(g.y-motion.Y)) < float64(dist+srcReach) {
+			found = true
+		}
+	})
+	return found
 }
 
 // smartFriendlyUnit is one candidate for the FRIENDLY_* scans: the

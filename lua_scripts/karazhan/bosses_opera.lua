@@ -830,10 +830,9 @@ end
 local function cycloneMove(creature, guid)
     -- C++ npc_cycloneAI::UpdateAI (bosses_opera.cpp:782-789): the move
     -- leg fires on MoveTimer expiry (re-arm urand(5000, 8000)).
-    -- GetRandomNearPosition(10) (Object.cpp:3327): polar, linear radius.
-    local r, a = 10 * math.random(), math.random() * 2 * math.pi
-    creature:MoveTo(0, creature:GetX() + r * math.cos(a),
-        creature:GetY() + r * math.sin(a), creature:GetZ())
+    -- GetRandomNearPosition(10) (Object.cpp:3327) via the bridge.
+    local x, y, z = creature:GetRandomNearPosition(10)
+    creature:MoveTo(0, x, y, z)
     schedule(guid, "cycloneMove", math.random(5000, 8000), function()
         cycloneMove(creature, guid)
     end)

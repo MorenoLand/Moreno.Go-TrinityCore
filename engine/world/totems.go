@@ -83,6 +83,11 @@ type activeTotem struct {
 	// (WorldObject::GetMagicHitRedirectTarget, Object.cpp:3188-3217):
 	// one redirect per totem, mirroring the C++ DropCharge.
 	MagnetUsed bool
+	// MagnetDropPending marks a scheduled delayed charge drop
+	// (Aura::DropChargeDelayed, SpellAuras.cpp:993-1005): while it is
+	// pending the magnet still redirects, and a second delayed drop
+	// is a no-op.
+	MagnetDropPending bool
 	// ExpansionMaxLevel is the GetMaxLevelForExpansion value for the
 	// totem's creature_template expansion row, resolved at summon (0 =
 	// unresolved, read as 80 by the sentry ping).
@@ -2320,6 +2325,41 @@ func (s *session) liveTotemSpellID(slotID uint8) uint32 {
 	return totem.SpellID
 }
 
+// consumeMagnetCharge is the charge-drop leg of
+// WorldObject::GetMagicHitRedirectTarget (Object.cpp:3202-3211): a
+// spell with Speed > 0 schedules DropChargeDelayed after the missile
+// travel time floor(max(victim->GetDistance(caster), 5) / Speed *
+// 1000) ms, so the magnet stays live (and keeps redirecting) during
+// flight; a second delayed drop while one is pending is a no-op
+// (SpellAuras.cpp:996-997). Speed <= 0 drops the charge at once.
+// Returns false when the totem is stopped or the charge already fell.
+func (t *activeTotem) consumeMagnetCharge(spell wotlk.Spell, victimCasterDist float32) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Stopped || t.MagnetUsed {
+		return false
+	}
+	if spell.Speed > 0 {
+		if !t.MagnetDropPending {
+			t.MagnetDropPending = true
+			dist := victimCasterDist
+			if dist < 5.0 {
+				dist = 5.0
+			}
+			delay := uint32(math.Floor(float64(dist / spell.Speed * 1000.0)))
+			time.AfterFunc(time.Duration(delay)*time.Millisecond, func() {
+				t.mu.Lock()
+				t.MagnetUsed = true
+				t.MagnetDropPending = false
+				t.mu.Unlock()
+			})
+		}
+		return true
+	}
+	t.MagnetUsed = true
+	return true
+}
+
 // groundingTotemMagnetGUID mirrors the SPELL_DAMAGE_CLASS_MAGIC arm of
 // Spell::SelectExplicitTargets (Spell.cpp:724-757) via
 // WorldObject::GetMagicHitRedirectTarget (Object.cpp:3188-3217): while the
@@ -2327,17 +2367,15 @@ func (s *session) liveTotemSpellID(slotID uint8) uint32 {
 // sourced from a live Grounding Totem, the next harmful magic spell with an
 // explicit enemy (or non-friendly plain-unit) target is redirected onto the
 // totem and the magnet is consumed. C++ drops one aura charge, delayed by the
-// missile travel time when the spell has Speed (Object.cpp:3204-3211); Go
-// consumes the totem's magnet at selection time.
+// missile travel time when the spell has Speed (Object.cpp:3204-3211);
+// consumeMagnetCharge twins that delay.
 //
 // Go models no aura-96 row on players (grounding totem 8177 is summoned with
 // TotemPulseNone), so the live totem in the victim's air slot is the magnet:
 // one redirect per totem, then MagnetUsed. The melee/ranged arm
 // (Unit::GetMeleeHitRedirectTarget, Unit.cpp:6349-6363 —
 // SPELL_AURA_ADD_CASTER_HIT_TRIGGER, aura 111) is bridged separately at
-// the auto-attack site (meleeHitRedirectGUID, combat.go); the Speed>0
-// charge-delay nuance stays unbridged (Go consumes the magnet at
-// selection time).
+// the auto-attack site (meleeHitRedirectGUID, combat.go).
 func (s *session) groundingTotemMagnetGUID(ctx context.Context, spell wotlk.Spell, victimGUID uint64) (uint64, bool) {
 	if s == nil || s.server == nil || s.player == nil || victimGUID == 0 {
 		return 0, false
@@ -2400,13 +2438,15 @@ func (s *session) groundingTotemMagnetGUID(ctx context.Context, spell wotlk.Spel
 	if s.explicitTargetFactionBlocked(spell, explicitMask, totemGUID, tgt) {
 		return 0, false
 	}
-	totem.mu.Lock()
-	if totem.Stopped || totem.MagnetUsed {
-		totem.mu.Unlock()
+	// GetDistance (Object.cpp:1169-1173): exact dist less both combat
+	// reaches, clamped at 0.
+	victimCasterDist := float32(distance3D(victimSess.player.X, victimSess.player.Y, victimSess.player.Z, s.player.X, s.player.Y, s.player.Z) - inspectCombatReach(victimSess.player) - inspectCombatReach(s.player))
+	if victimCasterDist < 0 {
+		victimCasterDist = 0
+	}
+	if !totem.consumeMagnetCharge(spell, victimCasterDist) {
 		return 0, false
 	}
-	totem.MagnetUsed = true
-	totem.mu.Unlock()
 	return totemGUID, true
 }
 
@@ -2426,9 +2466,7 @@ func (s *session) groundingTotemMagnetGUID(ctx context.Context, spell wotlk.Spel
 // vacuous for a creature target — they degrade to the faction verdict, the
 // same degradation the session path documents for nil target sessions. The
 // melee/ranged arm (Unit::GetMeleeHitRedirectTarget, aura 111) is bridged
-// at the auto-attack site (meleeHitRedirectGUID, combat.go); the Speed>0
-// charge-delay nuance stays unbridged (Go consumes the magnet at
-// selection time).
+// at the auto-attack site (meleeHitRedirectGUID, combat.go).
 func (s *Server) creatureGroundingTotemRedirect(ctx context.Context, m *creatureMotion, spell wotlk.Spell, victimGUID uint64) (uint64, bool) {
 	if s == nil || m == nil || victimGUID == 0 {
 		return 0, false
@@ -2491,7 +2529,7 @@ func (s *Server) creatureGroundingTotemRedirect(ctx context.Context, m *creature
 	// Object.cpp:3200: the magnet must pass CheckExplicitTarget and
 	// IsValidAttackTarget — the unit-flag arm plus the creature-caster
 	// faction terms (SpellInfo.cpp:1786-1805).
-	if spellTargetUnitBlocked(spell, tm.UnitFlags, tm.FlagsExtra, false) {
+	if spellTargetUnitBlockedCaster(spell, tm.UnitFlags, tm.FlagsExtra, false, m.UnitFlags&unitFlagPlayerControlled != 0) {
 		return 0, false
 	}
 	totemPos := playerPos{FactionTemplate: tm.Faction}
@@ -2504,13 +2542,13 @@ func (s *Server) creatureGroundingTotemRedirect(ctx context.Context, m *creature
 			return 0, false
 		}
 	}
-	totem.mu.Lock()
-	if totem.Stopped || totem.MagnetUsed {
-		totem.mu.Unlock()
+	victimCasterDist := float32(distance3D(victimSess.player.X, victimSess.player.Y, victimSess.player.Z, m.X, m.Y, m.Z) - inspectCombatReach(victimSess.player) - float64(m.combatReachOrDefault()))
+	if victimCasterDist < 0 {
+		victimCasterDist = 0
+	}
+	if !totem.consumeMagnetCharge(spell, victimCasterDist) {
 		return 0, false
 	}
-	totem.MagnetUsed = true
-	totem.mu.Unlock()
 	return totemGUID, true
 }
 

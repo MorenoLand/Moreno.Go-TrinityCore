@@ -34,8 +34,7 @@
 --   citizen; 5000ms later KillSelf fires via creature:Kill().
 -- - JustDied (event 4): if tagged, four urand(1, i) == 1 rolls
 --   summon NPC_RESTLESS at a random point within 20f
---   (GetRandomNearPosition approximated: uniform angle and radius
---   around the citizen's position, same Z; type 5
+--   (GetRandomNearPosition(20) via the bridge; type 5
 --   CORPSE_TIMED_DESPAWN, 600000ms). The summoned soul has no Lua
 --   bearer, so its MoveFollow/quest-credit legs stay out.
 -- - ReceiveEmote dance -> EnterEvadeMode ported (see onReceiveEmote):
@@ -205,17 +204,15 @@ end
 
 -- C++ JustDied (stratholme.cpp:250-259): if tagged, four
 -- urand(1, i) == 1 rolls summon NPC_RESTLESS at a random point
--- within 20f (uniform angle and radius around the citizen's
--- position, same Z); then the latch is consumed.
+-- within 20f (GetRandomNearPosition(20)); then the latch is consumed.
 local function onDied(_, creature)
     local guid = creature:GetGUIDLow()
     if tagged[guid] then
-        local cx, cy, cz, co = creature:GetX(), creature:GetY(), creature:GetZ(), creature:GetO()
+        local co = creature:GetO()
         for i = 1, 4 do
             if math.random(1, i) == 1 then
-                local angle = math.random() * 2 * math.pi
-                local dist = math.random() * 20
-                creature:SummonCreature(NPC_RESTLESS, cx + math.cos(angle) * dist, cy + math.sin(angle) * dist, cz, co, 5, 600000)
+                local x, y, z = creature:GetRandomNearPosition(20)
+                creature:SummonCreature(NPC_RESTLESS, x, y, z, co, 5, 600000)
             end
         end
     end

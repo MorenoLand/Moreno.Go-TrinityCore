@@ -363,16 +363,12 @@ local function onInfernal(creature, guid)
     -- TEMPSUMMON_TIMED_DESPAWN 180s, SetDisplayId(invisible),
     -- SetFaction, then the RELAY cast that arms the infernal AI
     -- (event 14 below, which restores the native display); off-map
-    -- fallback is the boss position (C++ GetRandomNearPosition(60),
-    -- no bridge).
+    -- fallback is GetRandomNearPosition(60) via the bridge.
     -- C++ order: summon, faction, relay, Talk. Repeats 14.5s in
     -- phase 3, 44.5s otherwise.
     local x, y, z, o = creature:GetX(), creature:GetY(), creature:GetZ(), creature:GetO()
     if creature:GetMapId() ~= 532 then
-        -- Off-map fallback: GetRandomNearPosition(60) polar offset
-        -- (z ground-snap has no bridge; boss z kept).
-        local r, a = 60 * math.random(), math.random() * 2 * math.pi
-        x, y = x + r * math.cos(a), y + r * math.sin(a)
+        x, y, z = creature:GetRandomNearPosition(60)
     end
     if creature:GetMapId() == 532 then
         local pt = INFERNAL_POINTS[math.random(#INFERNAL_POINTS)]

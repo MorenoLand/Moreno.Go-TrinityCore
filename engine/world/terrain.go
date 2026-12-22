@@ -68,6 +68,102 @@ func normalizeMapCoord(c float32) float32 {
 	return c
 }
 
+// nearPointEffectiveReach is the GetNearPoint2D hover shrink
+// (Object.cpp:3254-3263): the summed combat reaches shrink by the
+// hover-offset delta between anchor and searcher,
+// sqrt(max(reach^2-hoverDelta^2, 0)).
+func nearPointEffectiveReach(reachSum, hoverDelta float32) float32 {
+	if hoverDelta == 0 {
+		return reachSum
+	}
+	return float32(math.Sqrt(math.Max(float64(reachSum*reachSum-hoverDelta*hoverDelta), 0)))
+}
+
+// motionHoverOffset is Unit::GetHoverOffset (Unit.h:1648) for a
+// creature motion: the hover height while hovering, else 0. A player
+// reads the same field with its 1.0 default (player_state.go
+// unitFieldHoverHeight).
+func motionHoverOffset(m *creatureMotion) float32 {
+	if m != nil && m.Hovering {
+		return m.HoverHeight
+	}
+	return 0
+}
+
+func playerHoverOffset(p *playerState) float32 {
+	if p != nil && p.Hovering {
+		return 1
+	}
+	return 0
+}
+
+// computeCellCoord is Trinity::ComputeCellCoord (GridDefines.h:191-194):
+// cell size SIZE_OF_GRIDS/MAX_NUMBER_OF_CELLS = 533.3333/8, center cell
+// 256, double offsets truncated toward zero. Coordinates outside the
+// map wrap through the uint32 cast exactly as in C++; normalizeCellCoord
+// is CoordPair::normalize (min with 511).
+func computeCellCoord(x, y float32) (uint32, uint32) {
+	const cellSize = float64(533.3333) / 8
+	xVal := int((float64(x)-cellSize/2)/cellSize + 256 + 0.5)
+	yVal := int((float64(y)-cellSize/2)/cellSize + 256 + 0.5)
+	return uint32(xVal), uint32(yVal)
+}
+
+func normalizeCellCoord(c uint32) uint32 {
+	if c > 511 {
+		return 511
+	}
+	return c
+}
+
+// cellVisitContains is the Cell::Visit area test (CellImpl.h:73-127)
+// behind the grid-list helpers (Object.cpp:3219-3241): the visited
+// radius is searchRange + the searcher's combat reach; a non-positive
+// radius visits only the standing cell, the radius caps at
+// SIZE_OF_GRIDS (533.3333), and a cell area spanning more than 4 cells
+// on both axes visits the VisitCircle octagon instead of the square.
+// A standing cell outside the map visits nothing.
+func cellVisitContains(srcX, srcY, srcReach, searchRange, candX, candY float32) bool {
+	standX, standY := computeCellCoord(srcX, srcY)
+	if standX >= 512 || standY >= 512 {
+		return false
+	}
+	candCellX, candCellY := computeCellCoord(candX, candY)
+	radius := searchRange + srcReach
+	if radius <= 0 {
+		return candCellX == standX && candCellY == standY
+	}
+	if radius > 533.3333 {
+		radius = 533.3333
+	}
+	lowX, lowY := computeCellCoord(srcX-radius, srcY-radius)
+	highX, highY := computeCellCoord(srcX+radius, srcY+radius)
+	lowX, lowY = normalizeCellCoord(lowX), normalizeCellCoord(lowY)
+	highX, highY = normalizeCellCoord(highX), normalizeCellCoord(highY)
+	if lowX == highX && lowY == highY {
+		return candCellX == standX && candCellY == standY
+	}
+	if highX > lowX+4 && highY > lowY+4 {
+		// VisitCircle (CellImpl.h:129-168): central strip plus
+		// trapezoid borders shrinking by one cell per step.
+		xShift := uint32(math.Ceil(float64(float32(highX-lowX)*0.3 - 0.5)))
+		xStart, xEnd := lowX+xShift, highX-xShift
+		if candCellX >= xStart && candCellX <= xEnd && candCellY >= lowY && candCellY <= highY {
+			return true
+		}
+		for step := uint32(1); step <= xStart-lowX; step++ {
+			if candCellY < lowY+step || candCellY > highY-step {
+				continue
+			}
+			if candCellX == xStart-step || candCellX == xEnd+step {
+				return true
+			}
+		}
+		return false
+	}
+	return candCellX >= lowX && candCellX <= highX && candCellY >= lowY && candCellY <= highY
+}
+
 // updateGroundPositionZ is WorldObject::UpdateGroundPositionZ
 // (Object.cpp:1451-1456): z snaps to GetMapHeight(x, y, z) + hover
 // offset when the height resolves, else z is unchanged. The
@@ -343,10 +439,7 @@ func (s *Server) allowedPositionZ(src pathGeneratorSource, x, y, z float32) (flo
 // starts at the target z clamped by the SEARCHER's
 // UpdateAllowedPositionZ. A nil searcher source keeps z at tz.
 func (s *Server) contactPoint(mapID uint32, tx, ty, tz, targetReach, searcherReach, dist, angle, hoverDelta float32, searcher pathGeneratorSource) (float32, float32, float32) {
-	reach := targetReach + searcherReach
-	if hoverDelta != 0 {
-		reach = float32(math.Sqrt(math.Max(float64(reach*reach-hoverDelta*hoverDelta), 0)))
-	}
+	reach := nearPointEffectiveReach(targetReach+searcherReach, hoverDelta)
 	px, py := s.sweepNearPointLOS(mapID, tx, ty, tz, reach+dist, angle)
 	pz := tz
 	if searcher != nil {

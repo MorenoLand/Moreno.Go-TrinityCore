@@ -1320,7 +1320,7 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 		if sessionIsGameMasterOn(targetSession) {
 			continue
 		}
-		if spellTargetUnitBlocked(spell, p.UnitFlags, 0, true) {
+		if spellTargetUnitBlockedCaster(spell, p.UnitFlags, 0, true, m.UnitFlags&unitFlagPlayerControlled != 0) {
 			continue
 		}
 		candidate := playerPos{Map: p.Map, InstanceID: p.InstanceID, X: p.X, Y: p.Y, Z: p.Z, GUID: targetSession.playerGUID, Race: p.Race, Class: p.Class, Level: p.Level, FactionTemplate: targetSession.effectiveFactionTemplate(p.Race), Reputations: playerReputationMap(p.Reputations), Sess: targetSession}
@@ -1355,7 +1355,7 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 			if cand.Map != m.Map || cand.InstanceID != m.InstanceID || cand.Health == 0 {
 				continue
 			}
-			if s.isTotemGUID(cand.GUID) || spellTargetUnitBlocked(spell, cand.UnitFlags, cand.FlagsExtra, true) {
+			if s.isTotemGUID(cand.GUID) || spellTargetUnitBlockedCaster(spell, cand.UnitFlags, cand.FlagsExtra, true, m.UnitFlags&unitFlagPlayerControlled != 0) {
 				continue
 			}
 			if !implicitEntryConditionsMet(condRows, false, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
@@ -1386,7 +1386,7 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 					if uint32(rowMap) != m.Map || health <= 0 {
 						continue
 					}
-					if s.isTotemGUID(guid) || spellTargetUnitBlocked(spell, uint32(unitFlags), uint32(flagsExtra), true) {
+					if s.isTotemGUID(guid) || spellTargetUnitBlockedCaster(spell, uint32(unitFlags), uint32(flagsExtra), true, m.UnitFlags&unitFlagPlayerControlled != 0) {
 						continue
 					}
 					if !implicitEntryConditionsMet(condRows, false, uint32(entry), uint32(low)) {
@@ -1504,7 +1504,7 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 	seen := make(map[uint64]struct{})
 	legBits := make(map[uint64]uint8)
 	accept := func(guid uint64, x, y, z float32, unitFlags, flagsExtra uint32, health uint32, hostile, totem, isPlayer, isGM bool, entry, spawnLow uint32) {
-		if guid == 0 || health == 0 || spellTargetUnitBlocked(spell, unitFlags, flagsExtra, true) {
+		if guid == 0 || health == 0 || spellTargetUnitBlockedCaster(spell, unitFlags, flagsExtra, true, m.UnitFlags&unitFlagPlayerControlled != 0) {
 			return
 		}
 		dx, dy := float64(x-m.X), float64(y-m.Y)

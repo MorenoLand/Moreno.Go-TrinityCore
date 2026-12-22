@@ -221,6 +221,21 @@ func luaNearPosition(srv *Server, mapID uint32, x, y, z, orientation, collisionH
 	return []any{px, py, pz}, nil
 }
 
+// luaRandomNearPosition is the shared WorldObject::GetRandomNearPosition
+// (Object.cpp:3327-3332) bridge: args are (radius); the point is
+// MovePosition(pos, radius*rand_norm(), rand_norm()*2pi) — linear
+// radius, orientation-relative angle, with MovePosition's invalid-
+// coordinate rejection, ground/floor step-back, and normalize legs
+// (movePosition, terrain.go).
+func luaRandomNearPosition(srv *Server, mapID uint32, x, y, z, orientation, collisionHeight, hoverOffset float32, args []any) ([]any, error) {
+	radius, err := luaFloat32Arg(args, 0)
+	if err != nil {
+		return nil, err
+	}
+	px, py, pz := srv.movePosition(mapID, x, y, z, orientation, radius*rand.Float32(), rand.Float32()*2*float32(math.Pi), collisionHeight, hoverOffset)
+	return []any{px, py, pz}, nil
+}
+
 // luaContactPoint is the shared Eluna WorldObject::GetContactPoint
 // (Object.cpp:3334-3338) bridge for the gameobject/creature/player
 // surfaces: args[0] is the searcher object, args[1] the optional
@@ -3776,6 +3791,19 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.motionMu.Unlock()
 		return luaNearPosition(s.server, state.Map, x, y, z, o, src.pathCollisionHeight(), src.pathHoverOffset(), args)
 	}
+	// GetRandomNearPosition is WorldObject::GetRandomNearPosition
+	// (Object.cpp:3327-3332) via luaRandomNearPosition.
+	methods["GetRandomNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		motion := s.luaCreatureMotion(state.GUID, state.Entry)
+		if motion == nil {
+			return []any{state.X, state.Y, state.Z}, nil
+		}
+		s.server.motionMu.Lock()
+		src := newCreaturePathSource(s.server, motion)
+		x, y, z, o := motion.X, motion.Y, motion.Z, motion.Orientation
+		s.server.motionMu.Unlock()
+		return luaRandomNearPosition(s.server, state.Map, x, y, z, o, src.pathCollisionHeight(), src.pathHoverOffset(), args)
+	}
 	// GetMap is WorldObjectMethods::GetMap: the DBC-backed Map object for
 	// the creature's map/instance (NewMapObject + mapLive, the
 	// same builder behind the instance hooks' map argument).
@@ -5049,6 +5077,12 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	methods["GetNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
 		return luaNearPosition(srv, state.Map, state.X, state.Y, state.Z, state.Orientation, 0, 0, args)
 	}
+	// GetRandomNearPosition is WorldObject::GetRandomNearPosition
+	// (Object.cpp:3327-3332) via luaRandomNearPosition; a GO is not a
+	// unit (collision/hover 0).
+	methods["GetRandomNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		return luaRandomNearPosition(srv, state.Map, state.X, state.Y, state.Z, state.Orientation, 0, 0, args)
+	}
 	// AddUse/GetUseCount are GameObject::AddUse/GetUseCount
 	// (GameObject.h:202-204): the soulwell charge counter. Static DB
 	// spawns have no live state object, so AddUse is a no-op for them.
@@ -5258,11 +5292,14 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 			if luaRangePhase(m.PhaseMask)&luaRangePhase(state.PhaseMask) == 0 {
 				continue
 			}
+			if !cellVisitContains(state.X, state.Y, 0, dist32, m.X, m.Y) {
+				continue
+			}
 			dx := float64(m.X - state.X)
 			dy := float64(m.Y - state.Y)
 			d := math.Sqrt(dx*dx + dy*dy)
-			limit := math.Abs(dist) + float64(m.combatReachOrDefault())
-			if dist == 0 || dist > 0 && d < limit || dist < 0 && d >= limit {
+			limit := dist + float64(m.combatReachOrDefault())
+			if dist == 0 || dist > 0 && d < limit || dist < 0 && d >= math.Abs(limit) {
 				matches = append(matches, m)
 			}
 		}
@@ -5306,10 +5343,13 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 			if luaRangePhase(sess.currentPlayerPhaseMask())&luaRangePhase(state.PhaseMask) == 0 {
 				continue
 			}
+			if !cellVisitContains(state.X, state.Y, 0, dist32, sess.player.X, sess.player.Y) {
+				continue
+			}
 			dx := float64(sess.player.X - state.X)
 			dy := float64(sess.player.Y - state.Y)
 			dz := float64(sess.player.Z - state.Z)
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+inspectCombatReach(sess.player) {
+			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < math.Abs(dist+inspectCombatReach(sess.player)) {
 				matches = append(matches, sess)
 			}
 		}
@@ -6041,6 +6081,16 @@ func (srv *Server) gameObjectsInGridByEntry(ctx context.Context, mapID, instance
 	// strict, source combat reach added (GO reach is 0); the searcher
 	// pre-filters InSamePhase.
 	range2d := distance + srcReach
+	// The metric squares the bound (Position.h:143-144), so a negative
+	// range matches inside |range+srcReach|; the SQL box only needs to
+	// cover the visited cells (radius capped at SIZE_OF_GRIDS, plus
+	// one cell of slack), the exact cell test runs per candidate.
+	metricRadius := float32(math.Abs(float64(range2d)))
+	boxRadius := metricRadius
+	if boxRadius > 533.3333 {
+		boxRadius = 533.3333
+	}
+	boxRadius += 533.3333 / 8
 	entryClause := " AND g.id = ?"
 	args := []any{mapID}
 	if entry == 0 {
@@ -6048,7 +6098,7 @@ func (srv *Server) gameObjectsInGridByEntry(ctx context.Context, mapID, instance
 	} else {
 		args = append(args, entry)
 	}
-	args = append(args, float64(x-range2d), float64(x+range2d), float64(y-range2d), float64(y+range2d))
+	args = append(args, float64(x-boxRadius), float64(x+boxRadius), float64(y-boxRadius), float64(y+boxRadius))
 	rows, err := srv.WorldStore.DB.QueryContext(ctx, "SELECT g.guid, g.id, t.displayId, t.name, g.position_x, g.position_y, g.position_z, g.orientation, COALESCE(g.phaseMask, 0) FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id WHERE g.map = ?"+entryClause+" AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ? ORDER BY g.guid", args...)
 	if err != nil {
 		return nil
@@ -6070,7 +6120,10 @@ func (srv *Server) gameObjectsInGridByEntry(ctx context.Context, mapID, instance
 		if luaRangePhase(candidate.PhaseMask)&luaRangePhase(srcPhase) == 0 {
 			continue
 		}
-		if currentDistance := float32(math.Hypot(float64(candidate.X-x), float64(candidate.Y-y))); currentDistance < range2d {
+		if !cellVisitContains(x, y, srcReach, distance, candidate.X, candidate.Y) {
+			continue
+		}
+		if currentDistance := float32(math.Hypot(float64(candidate.X-x), float64(candidate.Y-y))); currentDistance < metricRadius {
 			matches = append(matches, candidate)
 		}
 	}

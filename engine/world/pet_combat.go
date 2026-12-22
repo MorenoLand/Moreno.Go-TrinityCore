@@ -2141,7 +2141,13 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 				}
 			}
 			absAngle := float64(ownerOrient) + chosenAngle
-			nearDist := float64(petFollowDist + ownerReach + petReach)
+			// GetNearPoint2D hover shrink (Object.cpp:3254-3263):
+			// the summed reaches shrink by the owner/pet hover delta.
+			ownerHover := float32(0)
+			if owner.Sess != nil {
+				ownerHover = playerHoverOffset(owner.Sess.player)
+			}
+			nearDist := float64(petFollowDist + nearPointEffectiveReach(ownerReach+petReach, ownerHover-motionHoverOffset(motion)))
 			destX := owner.X + float32(nearDist*math.Cos(absAngle))
 			destY := owner.Y + float32(nearDist*math.Sin(absAngle))
 			// FollowMovementGenerator.cpp:140: the follow destination is

@@ -251,6 +251,12 @@ func (s *session) luaPlayer() *scripting.Object {
 		src := newPlayerPathSource(s)
 		return luaNearPosition(s.server, state.Map, state.X, state.Y, state.Z, state.Orientation, src.pathCollisionHeight(), src.pathHoverOffset(), args)
 	}
+	// GetRandomNearPosition is WorldObject::GetRandomNearPosition
+	// (Object.cpp:3327-3332) via luaRandomNearPosition (lua_objects.go).
+	methods["GetRandomNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		src := newPlayerPathSource(s)
+		return luaRandomNearPosition(s.server, state.Map, state.X, state.Y, state.Z, state.Orientation, src.pathCollisionHeight(), src.pathHoverOffset(), args)
+	}
 	// GetMap is WorldObject::GetMap: the DBC-backed Map object for the
 	// player's map/instance (NewMapObject + mapLive, the same
 	// builder behind the creature surface and the instance hooks' map

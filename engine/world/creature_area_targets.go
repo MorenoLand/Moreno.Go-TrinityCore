@@ -1192,7 +1192,7 @@ func (s *Server) creatureAIAreaAllyPlayers(ctx context.Context, motion *creature
 		if !ally {
 			continue
 		}
-		if spellTargetUnitBlocked(spell, targetSession.player.UnitFlags, 0, true) {
+		if spellTargetUnitBlockedCaster(spell, targetSession.player.UnitFlags, 0, true, motion.UnitFlags&unitFlagPlayerControlled != 0) {
 			continue
 		}
 		// Per-leg-family acceptance: a candidate joins when any SRC/DEST
@@ -1283,7 +1283,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 		if _, dup := seen[cand.GUID]; dup {
 			continue
 		}
-		if s.isTotemGUID(cand.GUID) || spellTargetUnitBlocked(spell, cand.UnitFlags, cand.FlagsExtra, true) {
+		if s.isTotemGUID(cand.GUID) || spellTargetUnitBlockedCaster(spell, cand.UnitFlags, cand.FlagsExtra, true, motion.UnitFlags&unitFlagPlayerControlled != 0) {
 			continue
 		}
 		// With a player-owned caster, a player-owned candidate's ally
@@ -1376,7 +1376,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 				if uint32(mapID) != motion.Map || health <= 0 {
 					continue
 				}
-				if s.isTotemGUID(guid) || spellTargetUnitBlocked(spell, uint32(unitFlags), uint32(flagsExtra), true) {
+				if s.isTotemGUID(guid) || spellTargetUnitBlockedCaster(spell, uint32(unitFlags), uint32(flagsExtra), true, motion.UnitFlags&unitFlagPlayerControlled != 0) {
 					continue
 				}
 				if s.factionTemplatesHostile(motion.Faction, uint32(faction)) {
@@ -1739,7 +1739,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		if s.isHostileFaction(motion.Faction, candidate) {
 			continue
 		}
-		if spellTargetUnitBlocked(spell, targetSession.player.UnitFlags, 0, true) {
+		if spellTargetUnitBlockedCaster(spell, targetSession.player.UnitFlags, 0, true, motion.UnitFlags&unitFlagPlayerControlled != 0) {
 			continue
 		}
 		dx, dy := float64(candidate.X-refX), float64(candidate.Y-refY)
@@ -1777,7 +1777,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		if _, dup := seen[cand.GUID]; dup {
 			continue
 		}
-		if cand.GUID == motion.GUID || s.isTotemGUID(cand.GUID) || spellTargetUnitBlocked(spell, cand.UnitFlags, cand.FlagsExtra, true) {
+		if cand.GUID == motion.GUID || s.isTotemGUID(cand.GUID) || spellTargetUnitBlockedCaster(spell, cand.UnitFlags, cand.FlagsExtra, true, motion.UnitFlags&unitFlagPlayerControlled != 0) {
 			continue
 		}
 		if s.factionTemplatesHostile(motion.Faction, cand.Faction) {
@@ -1822,7 +1822,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 				if uint32(mapID) != motion.Map || health <= 0 {
 					continue
 				}
-				if guid == motion.GUID || s.isTotemGUID(guid) || spellTargetUnitBlocked(spell, uint32(unitFlags), uint32(flagsExtra), true) {
+				if guid == motion.GUID || s.isTotemGUID(guid) || spellTargetUnitBlockedCaster(spell, uint32(unitFlags), uint32(flagsExtra), true, motion.UnitFlags&unitFlagPlayerControlled != 0) {
 					continue
 				}
 				if s.factionTemplatesHostile(motion.Faction, uint32(faction)) {

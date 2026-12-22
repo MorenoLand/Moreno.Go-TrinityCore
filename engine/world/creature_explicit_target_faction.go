@@ -865,21 +865,41 @@ func (s *Server) creatureTargetHostileTo(m *creatureMotion, targetGUID uint64) b
 
 // creatureExplicitAssistPasses mirrors the TARGET_FLAG_UNIT_ALLY arm's
 // caster->IsValidAssistTarget(unitTarget, this) (Object.cpp:3087) for a
-// creature/pet caster. Bridged: the self arm, the both-direction
-// non-friendly refusal (with the TREAT_AS_RAID_UNIT caster exemption), the
-// PvP case when both sides are player-controlled (player targets via the
-// player-path twin, creature targets via
-// playerOwnedCreatureAssistPvPBlocked), and the PvC type-flags arm. No-bridge: the dead and GM terms (outcome-equivalent with the
-// bridged CheckTarget arms), CanSeeOrDetect, UNIT_STATE_UNATTACKABLE,
-// UNIT_FLAG_NOT_SELECTABLE, the immunity flags, the caster-on-vehicle
-// exemption, and the npcbot arms. The target-side IsPvP term of the PvC
-// arm reads the target motion's PvP byte (motion.PVPFlags, the
-// Unit::IsPvP twin lua IsPvPFlagged reads).
+// creature/pet caster. Bridged: the self arm, the vehicle arm (own base
+// and the base's base), the GM arm, the flag arms (NOT_SELECTABLE,
+// negative-spell bundle, immune keyed on the caster's
+// PLAYER_CONTROLLED flag — spellTargetUnitBlockedCaster), the
+// both-direction non-friendly refusal (with the TREAT_AS_RAID_UNIT
+// caster exemption), the PvP case when both sides carry
+// PLAYER_CONTROLLED (player targets via the player-path twin, creature
+// targets via playerOwnedCreatureAssistPvPBlocked; an unresolvable
+// owner leaves the PvP terms undecidable and admits, it does not fall
+// into the PvC arm), and the PvC type-flags arm when only the caster
+// is player-controlled (owner resolvability does not gate it).
+// No-bridge: the dead term (outcome-equivalent with the bridged
+// CheckTarget arms), CanSeeOrDetect, UNIT_STATE_UNATTACKABLE, and the
+// npcbot arms. The target-side IsPvP term of the PvC arm reads the
+// target motion's PvP byte (motion.PVPFlags, the Unit::IsPvP twin lua
+// IsPvPFlagged reads).
 func (s *Server) creatureExplicitAssistPasses(m *creatureMotion, attacker *session, spell wotlk.Spell, targetGUID uint64) bool {
 	// Can always assist self (Object.cpp:3092).
 	if targetGUID == m.GUID {
 		return true
 	}
+	// Can't assist own vehicle or the vehicle carrying it
+	// (Object.cpp:3108-3116).
+	if m.VehicleGUID != 0 {
+		if targetGUID == m.VehicleGUID {
+			return false
+		}
+		if ts := s.findSessionByGUID(m.VehicleGUID); ts != nil && ts.player != nil && ts.player.VehicleGUID == targetGUID {
+			return false
+		}
+		if tm := s.findCreatureMotion(m.Map, m.InstanceID, m.VehicleGUID); tm != nil && tm.VehicleGUID == targetGUID {
+			return false
+		}
+	}
+	casterPC := m.UnitFlags&unitFlagPlayerControlled != 0
 	// Can't assist non-friendly targets (Object.cpp:3145-3148): the refusal
 	// needs both directions below neutral; a TREAT_AS_RAID_UNIT caster is
 	// exempt.
@@ -888,31 +908,41 @@ func (s *Server) creatureExplicitAssistPasses(m *creatureMotion, attacker *sessi
 		return false
 	}
 	if ts := s.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
-		if attacker != nil {
+		// Can't assist GMs (Object.cpp:3104) or flag-blocked targets
+		// (Object.cpp:3127-3146).
+		if sessionIsGameMasterOn(ts) || spellTargetUnitBlockedCaster(spell, ts.player.UnitFlags, 0, true, casterPC) {
+			return false
+		}
+		if casterPC && attacker != nil {
 			// PvP tail (Object.cpp:3149-3171): both sides
 			// player-controlled, via the player-path twin.
 			return !attacker.explicitTargetAssistPvPBlocked(ts)
 		}
 		return true
 	}
-	if tm := s.findCreatureMotion(m.Map, m.InstanceID, targetGUID); tm != nil && attacker != nil {
-		// PvP case (Object.cpp:3153-3171): a player-controlled target
-		// under a player-controlled caster takes the portable PvP terms
-		// instead of the PvC type-flags arm — a target owner dueling
-		// someone else, or FFA-flagged while the caster owner is not,
-		// refuses; the sanctuary term has no creature-side Go model
-		// (see playerOwnedCreatureAssistPvPBlocked), and an unresolvable
-		// target owner keeps the PvC arm below.
-		if tm.UnitFlags&unitFlagPlayerControlled != 0 && tm.OwnerGUID != 0 {
-			if targetOwner := s.findSessionByGUID(tm.OwnerGUID); targetOwner != nil && targetOwner.player != nil {
-				return !playerOwnedCreatureAssistPvPBlocked(attacker, targetOwner)
+	if tm := s.findCreatureMotion(m.Map, m.InstanceID, targetGUID); tm != nil {
+		if spellTargetUnitBlockedCaster(spell, tm.UnitFlags, tm.FlagsExtra, true, casterPC) {
+			return false
+		}
+		if tm.UnitFlags&unitFlagPlayerControlled != 0 {
+			// PvP case (Object.cpp:3153-3171) owns a player-controlled
+			// target under a player-controlled caster; the portable
+			// terms need both owners, and an unresolvable owner admits
+			// rather than taking the PvC type-flags refusal. The
+			// sanctuary term has no creature-side Go model (see
+			// playerOwnedCreatureAssistPvPBlocked).
+			if casterPC && attacker != nil && tm.OwnerGUID != 0 {
+				if targetOwner := s.findSessionByGUID(tm.OwnerGUID); targetOwner != nil && targetOwner.player != nil {
+					return !playerOwnedCreatureAssistPvPBlocked(attacker, targetOwner)
+				}
 			}
+			return true
 		}
 		// PvC arm (Object.cpp:3172-3183): a player-controlled caster
 		// assists a creature only with the raid-unit/can-assist type
 		// flags, unless the spell ignores the immune flag or the
 		// target IsPvP (Object.cpp:3179).
-		if spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 && tm.PVPFlags&pvpFlagPvP == 0 {
+		if casterPC && spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 && tm.PVPFlags&pvpFlagPvP == 0 {
 			return tm.TypeFlags&(creatureTypeFlagTreatAsRaidUnit|creatureTypeFlagCanAssist) != 0
 		}
 	}

@@ -6228,6 +6228,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Unlock()
 		return luaNearPosition(s, mapID, x, y, z, o, src.pathCollisionHeight(), src.pathHoverOffset(), args)
 	}
+	// GetRandomNearPosition is WorldObject::GetRandomNearPosition
+	// (Object.cpp:3327-3332) via luaRandomNearPosition (lua_objects.go).
+	methods["GetRandomNearPosition"] = func(_ context.Context, args []any) ([]any, error) {
+		s.motionMu.Lock()
+		src := newCreaturePathSource(s, motion)
+		mapID, x, y, z, o := motion.Map, motion.X, motion.Y, motion.Z, motion.Orientation
+		s.motionMu.Unlock()
+		return luaRandomNearPosition(s, mapID, x, y, z, o, src.pathCollisionHeight(), src.pathHoverOffset(), args)
+	}
 	// GetContactPoint is WorldObject::GetContactPoint (Object.cpp:3334-3338)
 	// via luaContactPoint (lua_objects.go): this creature is the target,
 	// args[0] the searcher, args[1] the optional distance.
@@ -9533,6 +9542,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		dist := float64(dist32)
 		srcReach := float64(motion.combatReachOrDefault())
+		srcX, srcY := motion.X, motion.Y
 		s.motionMu.Lock()
 		var matches []*creatureMotion
 		for _, m := range s.motionMapLocked(motion.Map, motion.InstanceID) {
@@ -9542,14 +9552,19 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			if luaRangePhase(m.PhaseMask)&luaRangePhase(motion.PhaseMask) == 0 {
 				continue
 			}
+			if !cellVisitContains(srcX, srcY, float32(srcReach), dist32, m.X, m.Y) {
+				continue
+			}
 			// AllCreaturesOfEntryInRange (GridNotifiers.h:1456-1484):
-			// range 0 = no range check, negative = outside |range|,
-			// positive = strict 2D with both reaches.
+			// range 0 = no range check (standing cell only, via the
+			// cell visit), positive = strict 2D under range+reaches,
+			// negative = outside |range+reaches| (the squared compare
+			// in IsInDist2d, Position.h:143-144).
 			dx := float64(m.X - motion.X)
 			dy := float64(m.Y - motion.Y)
 			d := math.Sqrt(dx*dx + dy*dy)
-			limit := math.Abs(dist) + srcReach + float64(m.combatReachOrDefault())
-			if dist == 0 || dist > 0 && d < limit || dist < 0 && d >= limit {
+			limit := dist + srcReach + float64(m.combatReachOrDefault())
+			if dist == 0 || dist > 0 && d < limit || dist < 0 && d >= math.Abs(limit) {
 				matches = append(matches, m)
 			}
 		}
@@ -9593,10 +9608,15 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			if luaRangePhase(sess.currentPlayerPhaseMask())&luaRangePhase(motion.PhaseMask) == 0 {
 				continue
 			}
+			if !cellVisitContains(motion.X, motion.Y, float32(srcReach), dist32, sess.player.X, sess.player.Y) {
+				continue
+			}
 			dx := float64(sess.player.X - motion.X)
 			dy := float64(sess.player.Y - motion.Y)
 			dz := float64(sess.player.Z - motion.Z)
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+srcReach+inspectCombatReach(sess.player) {
+			// IsInDist squares the bound (Position.h:146-148), so a
+			// negative range matches inside |range+reaches|.
+			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < math.Abs(dist+srcReach+inspectCombatReach(sess.player)) {
 				matches = append(matches, sess)
 			}
 		}
