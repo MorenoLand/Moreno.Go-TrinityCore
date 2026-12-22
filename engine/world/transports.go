@@ -1278,7 +1278,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 		for _, guid := range playerGUIDs {
 			updates.AddOutOfRangeGUID(guid)
 		}
-		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 			_ = observer.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}
 		return
@@ -1510,7 +1510,7 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 		}
 		observer.markVisiblePlayers(playerRemovedGUIDs)
 	}
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err != nil || packet == nil {
 		rollbackVisibility()
 		if err != nil {
@@ -1554,7 +1554,7 @@ func (s *Server) buildAttachedTransportUpdate(ctx context.Context, state playerS
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildTransportGameObjectUpdate(transport.Spawn, protocol.UpdateCreateObject))
-	return updates.BuildPacket(0)
+	return updates.BuildPacket(s.compressionLevel())
 }
 
 func (s *Server) buildAttachedTransportPassengerUpdates(ctx context.Context, state playerState, observer *session) (*protocol.Packet, error) {
@@ -1603,7 +1603,7 @@ func (s *Server) buildAttachedTransportPassengerUpdates(ctx context.Context, sta
 	if !updates.HasData() {
 		return nil, nil
 	}
-	return updates.BuildPacket(0)
+	return updates.BuildPacket(s.compressionLevel())
 }
 
 func (s *Server) buildAttachedTransportPlayerUpdates(state playerState, exclude uint64, observer *session) (*protocol.Packet, []uint64, error) {
@@ -1655,7 +1655,7 @@ func (s *Server) buildAttachedTransportPlayerUpdates(state playerState, exclude 
 	if len(packets) == 0 {
 		return nil, nil, nil
 	}
-	packet, err := protocol.MergeUpdatePackets(packets...)
+	packet, err := protocol.MergeUpdatePackets(s.compressionLevel(), packets...)
 	return packet, guids, err
 }
 
@@ -1686,7 +1686,7 @@ func (s *Server) buildMapTransportUpdates(state playerState, exclude uint64) (*p
 	for _, spawn := range spawns {
 		updates.AddUpdateBlock(buildTransportGameObjectUpdate(spawn, protocol.UpdateCreateObject))
 	}
-	return updates.BuildPacket(0)
+	return updates.BuildPacket(s.compressionLevel())
 }
 
 func (t *continentTransport) passengerCreatures() []creatureSpawn {
@@ -1729,6 +1729,11 @@ func (t *continentTransport) passengerCreatures() []creatureSpawn {
 func (s *Server) summonTransportPassenger(ctx context.Context, transport *continentTransport, entry uint32, offsetX, offsetY, offsetZ, offsetO float32, summonType uint8, durationMs uint32) *creatureMotion {
 	if s == nil || transport == nil || entry == 0 || transport.Spawn.Map == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return nil
+	}
+	// Callers pass the C++ TempSummonType (1-8); the stored type and
+	// the timed-family legs below use the funnel's 0-based scheme.
+	if summonType >= 1 && summonType <= 8 {
+		summonType--
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -2143,7 +2148,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			for _, guid := range sess.pruneVisibleTransportPlayers(departedPlayerGUIDs) {
 				updates.AddOutOfRangeGUID(guid)
 			}
-			if packet, err := updates.BuildPacket(0); err == nil {
+			if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil {
 				_ = sess.write(packet.Opcode, packet.Payload.Bytes(), true)
 			}
 			continue
@@ -2157,7 +2162,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 		} else {
 			updates.AddUpdateBlock(buildTransportGameObjectUpdate(change.Spawn, protocol.UpdateCreateObject))
 		}
-		if packet, err := updates.BuildPacket(0); err == nil {
+		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil {
 			_ = sess.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}
 		if hasPassengers {
@@ -2226,7 +2231,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 		for _, guid := range sess.pruneVisibleTransportPlayers(departedPlayerGUIDs) {
 			updates.AddOutOfRangeGUID(guid)
 		}
-		if packet, err := updates.BuildPacket(0); err == nil {
+		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil {
 			_ = sess.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}
 	}
@@ -2290,7 +2295,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			for _, guid := range passenger.session.pruneVisibleTransportPlayers(departedPlayerGUIDs) {
 				updates.AddOutOfRangeGUID(guid)
 			}
-			if packet, err := updates.BuildPacket(0); err == nil {
+			if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil {
 				_ = passenger.session.write(packet.Opcode, packet.Payload.Bytes(), true)
 			}
 			continue

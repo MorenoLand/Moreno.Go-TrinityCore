@@ -1168,7 +1168,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	if attachedTransportPlayers != nil {
 		initialUpdatePackets = append(initialUpdatePackets, attachedTransportPlayers)
 	}
-	initialUpdate, err := protocol.MergeUpdatePackets(initialUpdatePackets...)
+	initialUpdate, err := protocol.MergeUpdatePackets(s.compressionLevel(), initialUpdatePackets...)
 	if err != nil || initialUpdate == nil {
 		return true
 	}
@@ -1256,7 +1256,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 			s.debug("nearby corpses load failed", "account", s.accountName, "error", corpseErr)
 			return true
 		}
-		packet, err := protocol.MergeUpdatePackets(nearbyPlayers, nearbyCreatures, nearbyGameObjects, nearbyCorpses)
+		packet, err := protocol.MergeUpdatePackets(s.compressionLevel(), nearbyPlayers, nearbyCreatures, nearbyGameObjects, nearbyCorpses)
 		if err != nil {
 			s.debug("nearby visibility merge failed", "account", s.accountName, "error", err)
 			return true
@@ -2053,7 +2053,7 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	if attachedPlayers != nil {
 		initialPackets = append(initialPackets, attachedPlayers)
 	}
-	initialUpdate, err := protocol.MergeUpdatePackets(initialPackets...)
+	initialUpdate, err := protocol.MergeUpdatePackets(s.compressionLevel(), initialPackets...)
 	if err != nil || initialUpdate == nil {
 		return fallbackHomebind()
 	}
@@ -2148,7 +2148,7 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	if corpseErr != nil {
 		return false
 	}
-	if nearby, err := protocol.MergeUpdatePackets(nearbyPlayers, nearbyCreatures, nearbyGameObjects, nearbyCorpses); err != nil {
+	if nearby, err := protocol.MergeUpdatePackets(s.compressionLevel(), nearbyPlayers, nearbyCreatures, nearbyGameObjects, nearbyCorpses); err != nil {
 		return false
 	} else if nearby != nil {
 		if err := s.write(nearby.Opcode, nearby.Payload.Bytes(), true); err != nil {

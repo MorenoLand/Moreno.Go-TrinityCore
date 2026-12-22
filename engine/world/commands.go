@@ -622,7 +622,7 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		if transportAttached {
 			movement.Flags |= movementOnTransport
 			if movement.Transport == nil {
-				movement.Transport = &transportMovement{}
+				movement.Transport = &transportMovement{Seat: -1}
 			}
 			movement.Transport.GUID = transportGUID
 			movement.Transport.Seat = s.player.TransportSeat

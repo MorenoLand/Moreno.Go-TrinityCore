@@ -240,7 +240,7 @@ local function spawnNextCrystal(creature, guid)
     local c = CRYSTAL_COORDS[idx + 1]
     local trigger = creature:SummonCreature(ENTRY_OSSIRIAN_TRIGGER, c[1], c[2], c[3], c[4], 7, 0)
     if trigger then
-        local crystal = trigger:SummonGameObject(GO_OSSIRIAN_CRYSTAL, c[1], c[2], c[3], c[4], 0)
+        local crystal = trigger:SummonGameObject(GO_OSSIRIAN_CRYSTAL, c[1], c[2], c[3], c[4], 0, 1) -- GO_SUMMON_TIMED_DESPAWN (boss_ossirian.cpp:210), unlisted
         if crystal then
             crystalIndex[guid] = idx + 1
         end

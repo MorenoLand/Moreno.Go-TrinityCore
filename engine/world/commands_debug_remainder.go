@@ -981,7 +981,7 @@ func (s *session) debugSetCreatureMoveflags(motion *creatureMotion, moveFlags ui
 		}
 	}
 	if moveFlagsExtra != nil {
-		motion.MoveFlagsExtra = *moveFlagsExtra
+		motion.MoveFlagsExtra = *moveFlagsExtra & 0xFFFF
 	}
 	mapID, instanceID, x, y, z, guid := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.GUID
 	phase := motion.PhaseMask

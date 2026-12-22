@@ -347,7 +347,7 @@ func (s *Server) luaSpawnSavedGameObject(ctx context.Context, args scripting.Spa
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		s.broadcastGameObjectCreateToVisibleSetAt(packet.Opcode, packet.Payload.Bytes(), args.MapID, args.InstanceID, args.X, args.Y, args.Z, args.Phase)
 	}
 	state, ok := s.loadLuaGameObject(ctx, uint32(spawnID), args.Entry)

@@ -886,7 +886,7 @@ func (s *Server) expireCorpseBones(ctx context.Context) int {
 		key := expiredKeys[i]
 		updates := protocol.NewUpdateData()
 		updates.AddOutOfRangeGUID(uint64(0xF101)<<48 | uint64(entry.lowGUID))
-		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 			s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), key.mapID, key.instanceID, entry.x, entry.y, entry.z, entry.phaseMask)
 		}
 	}
@@ -1053,7 +1053,7 @@ func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState
 	if count == 0 {
 		return nil, 0, nil
 	}
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	return packet, count, err
 }
 
@@ -1965,7 +1965,7 @@ func (s *session) spawnCorpseObject(ctx context.Context, displayID uint32, battl
 	block := buildCorpseCreateBlockWithFields(corpseGUID, fields, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block)
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err == nil && packet != nil {
 		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 		if s.server != nil {
@@ -1998,7 +1998,7 @@ func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32)
 	corpseGUID := uint64(0xF101)<<48 | uint64(lowGUID)
 	updates := protocol.NewUpdateData()
 	updates.AddOutOfRangeGUID(corpseGUID)
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err == nil && packet != nil {
 		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 		if s.server != nil {
@@ -3046,7 +3046,7 @@ func (s *session) createCorpseBones(mapID, instanceID, displayID, bytes1, bytes2
 	s.server.registerCorpseBones(mapID, instanceID, s.playerGUID, corpseBonesEntry{lowGUID: lowGUID, displayID: displayID, bytes1: bytes1, bytes2: bytes2, guildID: guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: dynamicFlags, phaseMask: phaseMask, x: x, y: y, z: z, orientation: orientation, createdAt: time.Now()})
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block)
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err == nil && packet != nil {
 		// Bones carry the corpse's phase mask (Map.cpp:4658), and the
 		// AddToMap visibility fan-out gates on it (InSamePhase,
@@ -3137,7 +3137,7 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 				s.registerCorpseBones(c.mapID, c.instanceID, c.guid, corpseBonesEntry{lowGUID: lowGUID, displayID: c.displayID, bytes1: c.bytes1, bytes2: c.bytes2, guildID: c.guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: c.dynFlags, phaseMask: c.phaseMask, x: c.x, y: c.y, z: c.z, orientation: c.orientation, createdAt: time.Now()})
 				updates := protocol.NewUpdateData()
 				updates.AddUpdateBlock(block)
-				if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+				if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 					// The bones keep the corpse's phase mask
 					// (Map.cpp:4658); the create fan-out gates on it.
 					s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), c.mapID, c.instanceID, c.x, c.y, c.z, c.phaseMask)
@@ -3148,7 +3148,7 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 				// (Map.cpp:4610-4621), gated on the corpse's phase.
 				updates := protocol.NewUpdateData()
 				updates.AddOutOfRangeGUID(uint64(0xF101)<<48 | uint64(lowGUID))
-				if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+				if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 					s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), c.mapID, c.instanceID, c.x, c.y, c.z, c.phaseMask)
 				}
 				s.dropCorpseGUIDMapping(c.mapID, c.instanceID, c.guid)

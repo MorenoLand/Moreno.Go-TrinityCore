@@ -418,7 +418,7 @@ func (s *session) gobjectRefreshSpawn(ctx context.Context, db *sql.DB, spawnID u
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		s.server.broadcastGameObjectCreateToVisibleSetAt(packet.Opcode, packet.Payload.Bytes(), row.mapID, s.player.InstanceID, row.x, row.y, row.z, row.phaseMask)
 	}
 }

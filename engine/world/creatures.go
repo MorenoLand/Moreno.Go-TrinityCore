@@ -14,7 +14,7 @@ const (
 	// (ObjectDefines.h:28 = SIZE_OF_GRIDS, GridDefines.h:38): the range at
 	// which a far-visible (WorldObject::SetFarVisible) object stays visible,
 	// per WorldObject::GetVisibilityRange (Object.cpp:1515-1522).
-	maxVisibilityDistance          = 533.3333
+	maxVisibilityDistance          = float64(float32(533.3333))
 	creatureTypeMask        uint32 = 0x00000009
 	creatureUpdateFlags     uint16 = 0x0060
 	creatureValuesCount            = 148
@@ -363,7 +363,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 			}
 			updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawns[index], observer))
 		}
-		packet, err := updates.BuildPacket(0)
+		packet, err := updates.BuildPacket(s.compressionLevel())
 		return packet, count, err
 	}
 	// A guid with two passing game_event_creature rows joins twice; the
@@ -431,7 +431,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 		}
 		updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawns[index], observer))
 	}
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	return packet, count, err
 }
 
@@ -589,7 +589,7 @@ func (s *Server) maxVisibilityDistanceOverrideForMap(ctx context.Context, mapID 
 	}
 	var maxType int64
 	err := s.WorldStore.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(COALESCE(ca.visibilityDistanceType, cta.visibilityDistanceType, 0)), 0)
+		`SELECT COALESCE(MAX(CASE WHEN COALESCE(ca.visibilityDistanceType, cta.visibilityDistanceType, 0) BETWEEN 1 AND 5 THEN COALESCE(ca.visibilityDistanceType, cta.visibilityDistanceType, 0) ELSE 0 END), 0)
 		FROM creature AS c
 		LEFT JOIN creature_addon AS ca ON ca.guid = c.guid
 		LEFT JOIN creature_template_addon AS cta ON cta.entry = c.id
@@ -1947,7 +1947,7 @@ func (s *Server) buildCreatureValuesUpdate(guid uint64, fields map[int]uint32) (
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block.Bytes())
-	return updates.BuildPacket(0)
+	return updates.BuildPacket(s.compressionLevel())
 }
 
 // isUnitStandState is Unit::IsStandState (Unit.cpp:10551-10555): not a sit

@@ -1526,7 +1526,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(updateBlock)
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 		if s.server != nil {
 			// The set fan-out is a creature create (Map::AddToMap ->
@@ -1543,7 +1543,7 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 					}
 					updates := protocol.NewUpdateData()
 					updates.AddUpdateBlock(updateBlockNonOwner)
-					pkt, err := updates.BuildPacket(0)
+					pkt, err := updates.BuildPacket(s.compressionLevel())
 					if err != nil || pkt == nil {
 						return 0, nil
 					}

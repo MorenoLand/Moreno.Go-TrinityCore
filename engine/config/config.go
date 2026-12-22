@@ -120,6 +120,7 @@ type Config struct {
 	AuctionCutRate                          float64
 	AuctionGetAllDelay                      int
 	AuctionSearchDelay                      int
+	Compression                             int // CONFIG_COMPRESSION (World.cpp:659-663, "Compression", default 1, out-of-range resets to 1)
 	RestInGameRate                          float64
 	RestOfflineInTavernOrCityRate           float64
 	RestOfflineInWildernessRate             float64
@@ -439,6 +440,7 @@ func Default() Config {
 	c.AuctionCutRate = 1
 	c.AuctionGetAllDelay = 900
 	c.AuctionSearchDelay = 300
+	c.Compression = 1
 	c.AccountInstancesPerHour = 5
 	// AutoBalance.cpp SetInitialWorldSettings defaults (the Get*Default
 	// fallbacks, not the worldserver.conf.dist shipped values).
@@ -510,6 +512,9 @@ func Load(path string) (Config, error) {
 	}
 	if c.AuctionSearchDelay < 100 || c.AuctionSearchDelay > 10000 {
 		c.AuctionSearchDelay = 300
+	}
+	if c.Compression < 1 || c.Compression > 9 {
+		c.Compression = 1
 	}
 	if c.MinDiscoveredScaledXpRatio > 100 {
 		c.MinDiscoveredScaledXpRatio = 0
@@ -669,6 +674,7 @@ func (c *Config) ApplyEnv() {
 	values["MORENOCORE_RATE_AUCTION_CUT"] = "Rate.Auction.Cut"
 	values["MORENOCORE_AUCTION_GETALL_SCAN_DELAY"] = "Auction.GetAllScanDelay"
 	values["MORENOCORE_AUCTION_SEARCH_DELAY"] = "Auction.SearchDelay"
+	values["MORENOCORE_COMPRESSION"] = "Compression"
 	values["MORENOCORE_ADDON_CHANNEL"] = "AddonChannel"
 	values["MORENOCORE_SERVER_LOGIN_INFO"] = "Server.LoginInfo"
 	values["MORENOCORE_MAX_PLAYER_LEVEL"] = "MaxPlayerLevel"
@@ -760,6 +766,9 @@ func (c *Config) ApplyEnv() {
 	}
 	if c.AuctionSearchDelay < 100 || c.AuctionSearchDelay > 10000 {
 		c.AuctionSearchDelay = 300
+	}
+	if c.Compression < 1 || c.Compression > 9 {
+		c.Compression = 1
 	}
 	if value, ok := os.LookupEnv("MORENOCORE_WEATHER_CHANGE_INTERVAL"); ok {
 		_ = c.set("Weather.ChangeInterval", value)
@@ -1259,6 +1268,8 @@ func (c *Config) set(key, value string) error {
 		return setInt(&c.AuctionGetAllDelay, key, value)
 	case "Auction.SearchDelay":
 		return setInt(&c.AuctionSearchDelay, key, value)
+	case "Compression":
+		return setInt(&c.Compression, key, value)
 	case "Visibility.GroupMode":
 		return setInt(&c.VisibilityGroupMode, key, value)
 	case "Visibility.Distance.Continents":

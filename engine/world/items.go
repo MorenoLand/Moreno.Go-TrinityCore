@@ -708,7 +708,7 @@ func (s *session) despawnItem(itemGUID uint64) {
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddOutOfRangeGUID(fullGUID)
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err == nil && packet != nil {
 		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 	}

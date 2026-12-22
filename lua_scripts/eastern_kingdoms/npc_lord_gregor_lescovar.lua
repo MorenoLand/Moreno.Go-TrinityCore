@@ -44,7 +44,7 @@
 -- GetCurrentWaypointId (legoso precedent): wp 14 -> pause, Talk(
 -- SAY_LESCOVAR_2 0), 3s, phase 1; wp 16 -> pause, SummonCreature(
 -- NPC_MARZON_BLADE 1755, -8411.360352, 480.069733, 123.760895,
--- 4.941504, TEMPSUMMON_CORPSE_TIMED_DESPAWN 6, 1000ms) then
+-- 4.941504, TEMPSUMMON_CORPSE_TIMED_DESPAWN 5, 1000ms) then
 -- Marzon MoveTo(0, -8408.000977, 468.61145, 123.759903)
 -- (MovePoint twin — arrival is never awaited, the machine
 -- advances on the Marzon DoAction latch), store the Marzon
@@ -82,7 +82,7 @@ local SAY_GUARD_2 = 0
 local SAY_MARZON_1 = 0
 local SAY_TYRION_2 = 1
 
-local TEMPSUMMON_CORPSE_TIMED_DESPAWN = 6
+local TEMPSUMMON_CORPSE_TIMED_DESPAWN = 5 -- Go 0-based; C++ value 6 (ObjectDefines.h:64)
 
 local ACTION_MARZON_ARRIVED = 1
 

@@ -30,7 +30,7 @@
 --   Spawned->AI()->AttackStart(random target). creature:SummonCreature
 --   IS bridged (engine/world/lua_creature_events.go:4161;
 --   DoSpawnCreature = SummonCreature at own pos + offsets,
---   ScriptedCreature.cpp:288; TEMPSUMMON_CORPSE_DESPAWN = Lua type 1,
+--   ScriptedCreature.cpp:288; TEMPSUMMON_CORPSE_DESPAWN = Lua type 4,
 --   500ms — noxxion precedent). A spawned tentacle self-aggros via the
 --   engine combat tick (aran.lua precedent) since Lua cannot order a
 --   spawned AI's AttackStart. The tentacle's own AI is already ported

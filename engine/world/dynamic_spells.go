@@ -509,7 +509,7 @@ func (s *Server) spawnDynamicSpellObject(object *dynamicSpellObjectState, durati
 	s.objectsMu.Unlock()
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object))
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 		if object.PhaseMask != 0 {
 			s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
 		} else {
@@ -1523,7 +1523,7 @@ func (s *session) streamDynamicSpellObjectsAt(x, y float32) {
 	}
 	s.server.objectsMu.RUnlock()
 	if updates.HasData() {
-		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 			_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}
 	}

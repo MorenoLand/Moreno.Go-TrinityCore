@@ -5610,7 +5610,7 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block.Bytes())
-	return updates.BuildPacket(0)
+	return updates.BuildPacket(s.compressionLevel())
 }
 
 func playerFieldPublic(index int) bool {
@@ -5809,7 +5809,7 @@ func (s *Server) buildNearbyPlayerUpdatesWithCreatedFromCenter(observer *session
 	if count == 0 || !updates.HasData() {
 		return nil, 0, created
 	}
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err != nil {
 		return nil, 0, created
 	}
@@ -5938,6 +5938,25 @@ func (s *Server) broadcastPlayerCreate(state playerState, source *session) {
 // Visibility.Distance.Instances, BattlegroundMaps (InstanceType 3/4)
 // Visibility.Distance.BGArenas. Defaults mirror the C++ defaults
 // (100/170/533); an unresolvable map entry falls back to continents.
+// compressionLevel is the CONFIG_COMPRESSION read in
+// UpdateData::Compress (UpdateData.cpp:56): the worldserver
+// "Compression" level (World.cpp:659-663, default 1) for compressed
+// update packets. Zero (no server/config) clamps to 1 in
+// protocol.buildUpdatePacket, matching the C++ out-of-range reset.
+func (s *Server) compressionLevel() int {
+	if s == nil {
+		return 0
+	}
+	return s.Config.Compression
+}
+
+func (s *session) compressionLevel() int {
+	if s == nil || s.server == nil {
+		return 0
+	}
+	return s.server.Config.Compression
+}
+
 func (s *Server) visibilityRangeForMap(mapID uint32) float64 {
 	if s == nil {
 		return 0
@@ -6139,7 +6158,7 @@ func (s *Server) buildPlayerValuesUpdate(guid uint64, fields map[int]uint32) (*p
 	block := buildPlayerValuesBlock(guid, fields)
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block)
-	return updates.BuildPacket(0)
+	return updates.BuildPacket(s.compressionLevel())
 }
 
 func (s *Server) buildPlayerValuesUpdateForTarget(guid uint64, fields map[int]uint32, targetSelf bool) (*protocol.Packet, error) {
@@ -6669,7 +6688,7 @@ func (s *session) sendItemValuesUpdate(itemGUID uint64, fields map[int]uint32) {
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildItemValuesBlock(fullGUID, fields))
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err == nil && packet != nil {
 		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 	}
@@ -6690,7 +6709,7 @@ func (s *session) sendItemCreate(itemGUID uint64, itemEntry, count uint32, bag, 
 			updates.AddUpdateBlock(valBlock)
 		}
 	}
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	if err != nil {
 		return err
 	}
@@ -7041,7 +7060,7 @@ func (s *session) sendInventoryItemsMode(ctx context.Context, mode uint8) error 
 		}
 	}
 	if mode != inventoryUpdateDurationsOnly && updates.HasData() {
-		packet, err := updates.BuildPacket(0)
+		packet, err := updates.BuildPacket(s.compressionLevel())
 		if err == nil && packet != nil {
 			_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}

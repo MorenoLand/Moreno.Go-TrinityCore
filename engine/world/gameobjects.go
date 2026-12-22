@@ -233,7 +233,7 @@ func (s *Server) maxGameObjectVisibilityOverrideForMap(ctx context.Context, mapI
 	var max float64
 	err := s.WorldStore.DB.QueryRowContext(ctx,
 		`SELECT COALESCE(MAX(CASE
-			WHEN t.type IN (0, 24, 26, 35) THEN 533.3333
+			WHEN t.type IN (0, 24, 26, 35) THEN 533.33331298828125
 			WHEN (t.type = 1 AND COALESCE(t.data5, 0) <> 0)
 				OR (t.type = 2 AND COALESCE(t.data9, 0) <> 0)
 				OR (t.type = 5 AND COALESCE(t.data3, 0) <> 0)
@@ -665,7 +665,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	if count == 0 {
 		return nil, 0, nil
 	}
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(s.compressionLevel())
 	return packet, count, err
 }
 

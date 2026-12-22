@@ -1091,6 +1091,8 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 				} else {
 					info.Flags &^= movementOnTransport
 					info.Transport = nil
+					broadcastInfo.Flags &^= movementOnTransport
+					broadcastInfo.Transport = nil
 				}
 			}
 			if info.Transport != nil {
@@ -1574,12 +1576,11 @@ func writeRawMovementInfo(b *protocol.Buffer, info movementInfo) {
 	// the transport block (and its interpolated time2) is written whenever
 	// the flag is set, because C++'s transport struct always exists. Go's
 	// Transport pointer can be nil (e.g. a flag-only copy such as the
-	// can-fly ack's, MiscHandler.cpp:1398), and a bare flag on the wire
-	// would make every flag-gated reader consume the following fields as
-	// the transport block. Drop the unserializable flag here instead; the
-	// struct-gated block below then matches the flag exactly.
+	// can-fly ack's, MiscHandler.cpp:1398); synthesize the ctor/Reset
+	// block (MovementInfo.h:35-44: empty GUID, pos 0, seat -1, times 0)
+	// so the flag and the struct-gated block below match C++ exactly.
 	if info.Flags&movementOnTransport != 0 && info.Transport == nil {
-		info.Flags &^= movementOnTransport
+		info.Transport = &transportMovement{Seat: -1}
 	}
 	b.WriteU32(info.Flags)
 	b.WriteU16(info.Flags2)
@@ -1684,7 +1685,7 @@ func (s *session) movementInfoForCreate(state playerState) movementInfo {
 	if state.TransportGUID != 0 {
 		info.Flags |= movementOnTransport
 		if info.Transport == nil {
-			info.Transport = &transportMovement{}
+			info.Transport = &transportMovement{Seat: -1}
 		}
 		info.Transport.GUID = state.TransportGUID
 		info.Transport.X, info.Transport.Y, info.Transport.Z, info.Transport.Orientation = state.TransportX, state.TransportY, state.TransportZ, state.TransportO
@@ -2366,7 +2367,7 @@ func (s *Server) broadcastCreatureCreateToVisibleSetFromSessionBuilt(sess *sessi
 func creatureCreatePacketForObserver(ctx context.Context, spawn creatureSpawn, observer *session) (uint16, []byte) {
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildCreatureUpdate(ctx, spawn, observer))
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(observer.compressionLevel())
 	if err != nil || packet == nil {
 		return 0, nil
 	}
@@ -2662,9 +2663,9 @@ func (s *session) handleMoveKnockBackAck(ctx context.Context, payload []byte) bo
 	// plus the acked jump params. Applying the acked position here would
 	// let a client teleport by knockback ack. The info passes through the
 	// ReadMovementInfo anti-cheat sanitize like C++ before it is stored and
-	// rebroadcast.
+	// rebroadcast. C++ never sets movementInfo.guid here
+	// (MovementHandler.cpp:566-568), so the stored GUID stays empty.
 	info.Flags = s.sanitizeMovementFlags(info.Flags)
-	info.GUID = guid
 	s.setLastMovementInfo(info)
 	// MovementHandler.cpp:553-576: the acked info becomes m_movementInfo
 	// wholesale, so Unit::IsFalling reads the acked FALLING/FALLING_FAR

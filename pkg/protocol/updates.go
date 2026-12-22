@@ -111,7 +111,7 @@ func (u *UpdateData) BuildPacket(compressionLevel int) (*Packet, error) {
 	return buildUpdatePacket(body.Bytes(), compressionLevel)
 }
 
-func MergeUpdatePackets(packets ...*Packet) (*Packet, error) {
+func MergeUpdatePackets(compressionLevel int, packets ...*Packet) (*Packet, error) {
 	valid := make([]*Packet, 0, len(packets))
 	for _, packet := range packets {
 		if packet != nil {
@@ -140,7 +140,7 @@ func MergeUpdatePackets(packets ...*Packet) (*Packet, error) {
 	merged := NewBuffer(body.Len() + 4)
 	merged.WriteU32(uint32(count))
 	merged.Write(body.Bytes())
-	return buildUpdatePacket(merged.Bytes(), 0)
+	return buildUpdatePacket(merged.Bytes(), compressionLevel)
 }
 
 func updatePacketBody(packet *Packet) ([]byte, error) {
@@ -163,7 +163,7 @@ func buildUpdatePacket(body []byte, compressionLevel int) (*Packet, error) {
 	}
 	var compressed bytes.Buffer
 	level := compressionLevel
-	if level == 0 {
+	if level < 1 || level > 9 {
 		level = zlib.BestSpeed
 	}
 	writer, err := zlib.NewWriterLevel(&compressed, level)

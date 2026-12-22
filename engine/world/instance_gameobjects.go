@@ -1587,7 +1587,7 @@ func (s *Server) broadcastGameObjectDespawnInInstance(mapID, instanceID uint32, 
 // buildGameObjectValuesPacket builds one SMSG_UPDATE_OBJECT values
 // block carrying only the given fields, the wire half of
 // GameObject::BuildValuesUpdate (GameObject.cpp:2538-2619).
-func buildGameObjectValuesPacket(guid uint64, fields map[int]uint32) *protocol.Packet {
+func buildGameObjectValuesPacket(guid uint64, fields map[int]uint32, compressionLevel int) *protocol.Packet {
 	values := make([]uint32, gameObjectValuesCount)
 	mask := protocol.NewUpdateMask(gameObjectValuesCount)
 	for index, value := range fields {
@@ -1609,7 +1609,7 @@ func buildGameObjectValuesPacket(guid uint64, fields map[int]uint32) *protocol.P
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block.Bytes())
-	packet, err := updates.BuildPacket(0)
+	packet, err := updates.BuildPacket(compressionLevel)
 	if err != nil {
 		return nil
 	}
@@ -1655,7 +1655,7 @@ func (s *Server) broadcastGameObjectValuesUpdateInInstance(mapID, instanceID uin
 			copied[gameObjectDynamic] = 0xFFFF0000
 			fields = copied
 		}
-		if packet := buildGameObjectValuesPacket(guid, fields); packet != nil {
+		if packet := buildGameObjectValuesPacket(guid, fields, s.compressionLevel()); packet != nil {
 			s.broadcastToVisibleSetForGameObject(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, guid)
 		}
 		return
@@ -1691,7 +1691,7 @@ func (s *Server) broadcastGameObjectValuesUpdateInInstance(mapID, instanceID uin
 			perViewer[gameObjectFlags] = gameObjectChestFlagsForObserver(base, st.Type, groupLootRules,
 				st.LootRecipientGUID, st.LootRecipientGroupID, viewer.playerGUID, viewer.groupID)
 		}
-		return buildGameObjectValuesPacket(guid, perViewer)
+		return buildGameObjectValuesPacket(guid, perViewer, s.compressionLevel())
 	})
 }
 
@@ -1801,7 +1801,7 @@ func (s *Server) broadcastGameObjectCreateForState(st *dynamicGameObjectState) {
 		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, viewer, st.Entry, st.Type, st.Map, st.InstanceID, st.GUID, isGM)
 		updates := protocol.NewUpdateData()
 		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
-		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 			_ = viewer.write(packet.Opcode, packet.Payload.Bytes(), true)
 		}
 	}

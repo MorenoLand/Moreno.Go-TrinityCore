@@ -43,7 +43,7 @@ const (
 	tradeSlotNonTraded   = 6
 	// TRADE_DISTANCE (ObjectDefines.h:27) — 11.11f. Compared in 2D
 	// (IsWithinDistInMap(..., false), Object.cpp:1166).
-	tradeDistance = 11.11
+	tradeDistance = float64(float32(11.11))
 )
 
 type tradeSlotItem struct {
