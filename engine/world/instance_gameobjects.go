@@ -1059,9 +1059,37 @@ func (s *Server) gameObjectPositionInInstance(mapID, instanceID uint32, guid uin
 	return st.X, st.Y, st.Z, st.PhaseMask, true
 }
 
+// gameObjectVisibilityRange is WorldObject::GetVisibilityRange
+// (Object.cpp:1534-1542) for a game object: the Large/Infinite
+// override wins, then far-visible reads MAX_VISIBILITY_DISTANCE,
+// else the map range — the radius SendMessageToSet fans out over.
+func (s *Server) gameObjectVisibilityRange(mapID, instanceID uint32, guid uint64) float64 {
+	if s == nil {
+		return 0
+	}
+	s.objectsMu.RLock()
+	st := s.gameObjectStateLocked(mapID, instanceID, guid)
+	var entry uint32
+	var goType uint8
+	farVisible := false
+	if st != nil {
+		entry, goType, farVisible = st.Entry, st.Type, st.FarVisible
+	}
+	s.objectsMu.RUnlock()
+	if st != nil {
+		if override, ok := gameObjectVisibilityOverride(goType, s.gameObjectTemplateLarge(entry, goType)); ok {
+			return override
+		}
+		if farVisible {
+			return maxVisibilityDistance
+		}
+	}
+	return s.visibilityRangeForMap(mapID)
+}
+
 func (s *Server) broadcastToVisibleSetForGameObject(opcode uint16, payload []byte, mapID, instanceID uint32, guid uint64) {
 	if x, y, z, phase, ok := s.gameObjectPositionInInstance(mapID, instanceID, guid); ok {
-		s.broadcastToVisibleSetFromPhase(opcode, payload, mapID, instanceID, x, y, z, phase)
+		s.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, x, y, z, s.gameObjectVisibilityRange(mapID, instanceID, guid), phase)
 		return
 	}
 	s.broadcastToInstance(mapID, instanceID, opcode, payload, nil)
@@ -1089,7 +1117,7 @@ func (s *Server) gameObjectPositionOnMap(mapID uint32, guid uint64) (instanceID 
 
 func (s *Server) broadcastToVisibleSetForGameObjectOnMap(opcode uint16, payload []byte, mapID uint32, guid uint64) {
 	if instanceID, x, y, z, phase, ok := s.gameObjectPositionOnMap(mapID, guid); ok {
-		s.broadcastToVisibleSetFromPhase(opcode, payload, mapID, instanceID, x, y, z, phase)
+		s.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, x, y, z, s.gameObjectVisibilityRange(mapID, instanceID, guid), phase)
 		return
 	}
 	s.broadcastToMap(mapID, opcode, payload)

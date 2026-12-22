@@ -59855,8 +59855,9 @@ func (s *session) handleEffectInebriate(ctx context.Context, spell wotlk.Spell, 
 // (MiscPackets.h:254: Guid + Threshold + ItemID) to the visibility set,
 // self included. The SetDrunkValue tail (Player.cpp:1018,
 // UpdateObjectVisibility) rides the non-forced visibility mark below; the
-// INVISIBILITY_DRUNK detect flag stays unmodeled (Go's stealth model tracks
-// no invisibility-detect flags), so there is no self re-stream. The drunk
+// INVISIBILITY_DRUNK detect flag rides invisibilityDrunkDetect
+// (stealth.go) in the CanDetectInvisibilityOf twins; the visibility
+// mark below re-streams newly detectable units. The drunk
 // sobering timer reset rides the live decay arm (drowning.go:
 // handleSoberingTick, Player::Update Player.cpp:1284-1287); the login
 // catch-up decay lives in player_state.go (load path).

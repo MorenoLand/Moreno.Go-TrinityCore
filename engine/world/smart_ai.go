@@ -379,6 +379,7 @@ const (
 	smartActionGoSetGoState                   uint32 = 118
 	smartActionSetCanFly                      uint32 = 119
 	smartActionRemoveAurasByType              uint32 = 120
+	smartActionSetSightDist                   uint32 = 121
 	smartActionPauseMovement                  uint32 = 127
 	smartActionSpawnSpawnGroup                uint32 = 131
 	smartActionDespawnSpawnGroup              uint32 = 132
@@ -3260,6 +3261,20 @@ func (s *Server) smartProcessAction(ctx context.Context, motion *creatureMotion,
 		// entry reads from the motion-level twin. TDB 26091: 20
 		// rows, param1 1 on 16, 0 on 4.
 		motion.EvadeDisabled = ev.row.actionParam1 != 0
+	case smartActionSetSightDist:
+		// SMART_ACTION_SET_SIGHT_DIST (SmartScript.cpp:2262-2269):
+		// every creature target's m_SightDistance becomes param1
+		// (sightDistance.dist, SmartScriptMgr.h:1123-1126), the
+		// GetSightRange creature leg (Object.cpp:1560).
+		for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
+			if tgt.isPlayer {
+				continue
+			}
+			if tm := s.findCreatureMotion(motion.Map, motion.InstanceID, tgt.guid); tm != nil {
+				tm.SightDistance = float32(ev.row.actionParam1)
+				tm.SightDistanceSet = true
+			}
+		}
 	case smartActionPauseMovement:
 		s.smartActionPauseMovement(ctx, motion, st, ev, invokerGUID)
 	case smartActionGoSetGoState:

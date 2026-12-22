@@ -1335,6 +1335,17 @@ func (s *Server) updateAuraStateTransitions(ctx context.Context) {
 		}
 		prev := sess.prevAuraStateMask
 		sess.prevAuraStateMask = mask
+		if mask != prev {
+			// ModifyAuraState sets UNIT_FIELD_AURASTATE, whose
+			// values update fans out per viewer (per-caster bits
+			// rebuilt in broadcastPlayerValuesUpdateFromSession);
+			// self reads its own view directly.
+			fields := map[int]uint32{unitFieldAuraState: sess.buildAuraStateUpdateForTarget(sess.playerGUID)}
+			if packet, err := s.buildPlayerValuesUpdateForTarget(sess.playerGUID, fields, true); err == nil && packet != nil {
+				_ = sess.write(packet.Opcode, packet.Payload.Bytes(), true)
+			}
+			s.broadcastPlayerValuesUpdateFromSession(sess, fields)
+		}
 		for flag := uint32(1); flag <= auraStateHealthAbove75Pct; flag++ {
 			bit := uint32(1) << (flag - 1)
 			if mask&bit != 0 && prev&bit == 0 {
@@ -1366,6 +1377,9 @@ func (s *Server) updateAuraStateTransitions(ctx context.Context) {
 		s.motionMu.Unlock()
 		if !known || motion.Health == 0 {
 			continue
+		}
+		if mask != prev {
+			s.broadcastCreatureValuesUpdateInInstance(motion.Map, motion.InstanceID, motion.GUID, map[int]uint32{unitFieldAuraState: 0})
 		}
 		for flag := uint32(1); flag <= auraStateHealthAbove75Pct; flag++ {
 			bit := uint32(1) << (flag - 1)

@@ -756,7 +756,7 @@ func (s *Server) groupMemberOutOfRange(owner, target *session) bool {
 		ownerReach = 1.5
 	}
 	return distance2D(target.player.X, target.player.Y,
-		owner.player.X, owner.player.Y) >= sightRange+float64(memberReach+ownerReach)
+		owner.player.X, owner.player.Y) > sightRange+float64(memberReach+ownerReach)
 }
 
 // sendGroupStatsToOutOfRange mirrors Group::UpdatePlayerOutOfRange
@@ -1178,6 +1178,26 @@ func (s *Server) broadcastGroupList(g *groupState) {
 		counter := atomic.AddUint32(&g.counter, 1) - 1
 		pkt := buildGroupList(s, g, sess.playerGUID, counter)
 		_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_LIST), pkt, true)
+	}
+	// Group::BroadcastGroupUpdate (Group.cpp:2393-2406) forces a
+	// UNIT_FIELD_BYTES_2 + UNIT_FIELD_FACTIONTEMPLATE values update
+	// for every member (ForceValuesUpdateAtIndex, Object.cpp:1795):
+	// both fields are rebuilt per viewer under
+	// AllowTwoSideInteractionGroup (Unit.cpp:13933-13955), so a
+	// membership change must re-send them even though the stored
+	// values did not change.
+	for _, sess := range targets {
+		if sess.player == nil {
+			continue
+		}
+		fields := map[int]uint32{
+			unitFieldBytes2:  uint32(sess.player.SheathState) | uint32(sess.player.PVPFlags)<<8 | uint32(sess.player.ShapeshiftForm)<<24,
+			unitFieldFaction: sess.effectiveFactionTemplate(sess.player.Race),
+		}
+		if packet, err := s.buildPlayerValuesUpdate(sess.playerGUID, fields); err == nil && packet != nil {
+			_ = sess.write(packet.Opcode, packet.Payload.Bytes(), true)
+		}
+		s.broadcastPlayerValuesUpdateFromSession(sess, fields)
 	}
 }
 

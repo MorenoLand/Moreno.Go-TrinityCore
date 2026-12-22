@@ -307,7 +307,7 @@ func (s *Server) broadcastCreatureTalkRepeat(ctx context.Context, mapID, instanc
 		// stays broadcast on the whisper arm, even when the chat message itself
 		// was dropped.
 		if motion != nil {
-			s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), mapID, instanceID, motion.X, motion.Y, motion.Z, 100.0, motion.PhaseMask)
+			s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), mapID, instanceID, motion.X, motion.Y, motion.Z, s.creatureVisibilityRange(mapID, motion.FarVisible, motion.VisibilityDistType), motion.PhaseMask)
 		} else {
 			s.broadcastToInstance(mapID, instanceID, uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), nil)
 		}
@@ -403,7 +403,7 @@ func (s *Server) broadcastCreatureTalkAsPlayer(ctx context.Context, motion *crea
 		emotePkt := protocol.NewBuffer(12)
 		emotePkt.WriteU32(chosen.Emote)
 		emotePkt.WriteU64(playerGUID)
-		s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, 100.0, sess.currentPlayerPhaseMask())
+		s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, s.visibilityRangeForMap(sess.player.Map), sess.currentPlayerPhaseMask())
 	}
 
 	// 3. Broadcast chat message (sender = the player)

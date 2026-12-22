@@ -197,6 +197,8 @@ type creatureMotion struct {
 	ScriptSpeedRateKnown  [9]bool
 	ScriptHidden          bool    // m_serverSideVisibility SERVERSIDE_VISIBILITY_GM arm script override: Lua CreatureMethods::SetVisible (Unit::SetVisible twin, Unit.cpp:8656); true = visible to GM seers only (SEC_GAMEMASTER), false = normal visibility (SEC_PLAYER); honored by the nearby-creature update filter, so script hide/unhide arms port with real effect
 	FarVisible            bool    // m_isFarVisible script override: Lua CreatureMethods::SetFarVisible (WorldObject::SetFarVisible twin, Object.cpp:1049-1055); true = visible out to MAX_VISIBILITY_DISTANCE (Object.cpp:1521, GetVisibilityRange arm) instead of the map default; honored by the nearby-creature update filter, so script far-visible arms port with real effect
+	SightDistance         float32 // Creature::m_SightDistance overwrite (GetSightRange creature leg, Object.cpp:1560): SmartAI SMART_ACTION_SET_SIGHT_DIST (121) sets it; ArcherAI/TurretAI ctors set it to spell[0] max range (CombatAI.cpp:196,242), read live in creatureSightRangeFor instead of stored; unset reads the MonsterSight config (Creature.cpp:271)
+	SightDistanceSet      bool
 	VisibilityDistType    uint8   // creature_addon / creature_template_addon visibilityDistanceType (Creature.cpp:2675-2676, Object.cpp:1063): the DB visibility override, 0 = Normal (no override); the GetVisibilityRange arm (Object.cpp:1534-1542) reads it ahead of FarVisible, so the spell-focus search and any motion-anchored range check use it; re-affirmed from the DB row on every motion sweep, like Faction (no Lua bridge mutates it)
 	ScriptScale           float32 // OBJECT_FIELD_SCALE_X script override: Lua CreatureMethods::SetScale (Creature::SetObjectScale twin, Creature.cpp:3199), replaces the template base in the scale twin while known
 	ScriptScaleKnown      bool
@@ -2753,17 +2755,21 @@ func (s *Server) sendMovementFlagUpdate(motion *creatureMotion, self bool) {
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	flags, extra := debugCreatureMovementFlags(motion)
 	x, y, z, orientation := motion.X, motion.Y, motion.Z, motion.Orientation
-	s.motionMu.Unlock()
-	info := movementInfo{
-		GUID:        guid,
-		Flags:       flags,
-		Flags2:      uint16(extra),
-		Time:        s.gameTimeMilliseconds(),
-		X:           x,
-		Y:           y,
-		Z:           z,
-		Orientation: orientation,
+	// BuildHeartBeatMsg writes the persistent m_movementInfo
+	// (Object.cpp:1801-1806, Unit.cpp:13274-13313): pitch,
+	// fallTime, jump, splineElevation and the transport block
+	// ride from the stored packet when one exists, with the
+	// live flags/position/time overlaid.
+	var info movementInfo
+	if motion.MovementInfoSet {
+		info = motion.MovementInfo
 	}
+	s.motionMu.Unlock()
+	info.GUID = guid
+	info.Flags = flags
+	info.Flags2 = uint16(extra)
+	info.Time = s.gameTimeMilliseconds()
+	info.X, info.Y, info.Z, info.Orientation = x, y, z, orientation
 	packet := protocol.NewBuffer(112)
 	writeMovementInfo(packet, info)
 	s.broadcastToVisibleSetForCreature(uint16(protocol.OpcodeMSG_MOVE_HEARTBEAT), packet.Bytes(), mapID, instanceID, guid)
@@ -11816,6 +11822,34 @@ func (s *Server) creatureIsPolymorphed(motion *creatureMotion) bool {
 // (maladaar, vorpil, ikiss) fire at 50yd here, matching C++.
 const creatureMoveInLOSSightRange = 50.0
 
+// creatureSightRange is Creature::m_SightDistance's config leg
+// (Creature.cpp:271, World.cpp:772): MonsterSight, default 50.
+func (s *Server) creatureSightRange() float64 {
+	if s != nil && s.Config.MonsterSight > 0 {
+		return s.Config.MonsterSight
+	}
+	return creatureMoveInLOSSightRange
+}
+
+// creatureSightRangeFor is the GetSightRange creature leg
+// (Object.cpp:1559-1560) for one motion: a SmartAI
+// SMART_ACTION_SET_SIGHT_DIST overwrite wins, then the
+// ArcherAI/TurretAI ctor value (spell[0] hostile max range,
+// CombatAI.cpp:196,242 — 0 when the spell row is missing, as in
+// C++), else the MonsterSight config default.
+func (s *Server) creatureSightRangeFor(ctx context.Context, motion *creatureMotion) float64 {
+	if motion != nil && motion.SightDistanceSet {
+		return float64(motion.SightDistance)
+	}
+	if motion != nil && (motion.AIName == "TurretAI" || motion.AIName == "ArcherAI") {
+		if len(motion.Spells) == 0 && s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
+			motion.Spells = s.loadCreatureSpells(ctx, motion.Entry)
+		}
+		return float64(spellMaxRangeHostile(s, motion))
+	}
+	return s.creatureSightRange()
+}
+
 // stepCreatureMoveInLOSProximity runs the CreatureUnitRelocationWorker
 // proximity arm of Eluna CREATURE_EVENT_ON_MOVE_IN_LOS (27)
 // (GridNotifiers.cpp:128-141): whenever a detectable unit is inside
@@ -11854,8 +11888,15 @@ func (s *Server) stepCreatureMoveInLOSProximity(ctx context.Context, motion *cre
 	if s.creatureSightlessScanner(motion, now) {
 		return
 	}
+	sightRange := s.creatureSightRangeFor(ctx, motion)
 	for _, p := range players {
-		if p.Map != motion.Map || p.InstanceID != motion.InstanceID || p.IsGM || p.IsDead || p.Sess == nil {
+		if p.Map != motion.Map || p.InstanceID != motion.InstanceID || p.IsDead || p.Sess == nil {
+			continue
+		}
+		// GM leg (Object.cpp:1622-1630) with a creature seer
+		// (detect 0): a visible GM fires MIOS like any player;
+		// only a GM-invisible target is blocked.
+		if decided, visible := gmLegVerdict(0, playerTargetGMValue(p.Sess)); decided && !visible {
 			continue
 		}
 		if p.Sess.player != nil && p.Sess.player.TaxiPath != "" {
@@ -11865,7 +11906,13 @@ func (s *Server) stepCreatureMoveInLOSProximity(ctx context.Context, motion *cre
 			continue
 		}
 		dist := float32(distance3D(p.X, p.Y, p.Z, motion.X, motion.Y, motion.Z))
-		if dist > creatureMoveInLOSSightRange {
+		// CanSeeOrDetect distance leg: IsWithinDist(..., false)
+		// is 2D plus both combat reaches (Object.cpp:1147-1167).
+		playerReach := float64(1.5)
+		if p.Sess.player != nil && p.Sess.player.CombatReach > 0 {
+			playerReach = float64(p.Sess.player.CombatReach)
+		}
+		if distance2D(p.X, p.Y, motion.X, motion.Y) > sightRange+playerReach+float64(motion.CombatReach) {
 			continue
 		}
 		if !s.creatureSightCanDetectStealthOfPlayer(motion, p.Sess, dist) {
@@ -11889,7 +11936,7 @@ func (s *Server) stepCreatureMoveInLOSProximity(ctx context.Context, motion *cre
 	}
 	s.motionMu.Unlock()
 	for _, victim := range victims {
-		if victim == nil || victim.GUID == motion.GUID || victim.Health == 0 || victim.Evading {
+		if victim == nil || victim.GUID == motion.GUID || victim.Health == 0 || victim.Evading || victim.ScriptHidden {
 			continue
 		}
 		if s.spellGateCreatureNeverSeesCreature(motion, victim) {
@@ -11905,8 +11952,7 @@ func (s *Server) stepCreatureMoveInLOSProximity(ctx context.Context, motion *cre
 				continue
 			}
 		}
-		dist := float32(distance3D(victim.X, victim.Y, victim.Z, motion.X, motion.Y, motion.Z))
-		if dist > creatureMoveInLOSSightRange {
+		if distance2D(victim.X, victim.Y, motion.X, motion.Y) > sightRange+float64(motion.CombatReach+victim.CombatReach) {
 			continue
 		}
 		if !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {

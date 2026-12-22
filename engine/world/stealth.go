@@ -14,22 +14,76 @@ func (s *session) isStealthed() bool {
 	return s.hasAuraType(16) // SPELL_AURA_MOD_STEALTH
 }
 
-// getStealthValue returns the total stealth rating of the player.
-// Mirrors TrinityCore m_stealth (SPELL_AURA_MOD_STEALTH + SPELL_AURA_MOD_STEALTH_LEVEL).
-func (s *session) getStealthValue() int32 {
-	if s.player == nil {
-		return 0
+// auraModifierByMiscWithPassives is totalAuraModifierByMiscValue plus
+// the learned-passive leg getTotalAuraModifier carries, filtered to
+// one MiscValue: the per-type m_stealth / m_stealthDetect value
+// CanDetectStealthOf reads (Object.cpp:1765, 1770), where
+// HandleModStealth/HandleModStealthLevel/HandleModStealthDetect add
+// each effect's amount under its own StealthType
+// (SpellAuraEffects.cpp:1414-1496).
+func (s *session) auraModifierByMiscWithPassives(auraType uint32, miscValue int32) int32 {
+	total := s.totalAuraModifierByMiscValue(auraType, miscValue)
+	if s.player == nil || s.server == nil || s.server.Data == nil {
+		return total
 	}
-	return s.getTotalAuraModifier(16) + s.getTotalAuraModifier(154)
+	for _, pSpell := range s.player.Spells {
+		if !pSpell.Active || pSpell.Disabled {
+			continue
+		}
+		if aura, applied := s.activeAuras[pSpell.ID]; applied && aura != nil {
+			continue
+		}
+		spell, found, err := s.server.Data.Spell(pSpell.ID)
+		if err != nil || !found || spell.Attributes&0x00000040 == 0 {
+			continue
+		}
+		for _, eff := range spell.Effects {
+			if eff.Aura == auraType && eff.MiscValue == miscValue {
+				total += eff.BasePoints
+			}
+		}
+	}
+	return total
 }
 
-// getStealthDetectValue returns the total stealth detection bonus rating of the player.
-// Mirrors TrinityCore m_stealthDetect (SPELL_AURA_MOD_STEALTH_DETECT).
-func (s *session) getStealthDetectValue() int32 {
-	if s.player == nil {
-		return 0
+// stealthValueForType is the target's m_stealth value for one stealth
+// type: MOD_STEALTH (16) plus MOD_STEALTH_LEVEL (154) amounts of that
+// type only (Object.cpp:1770).
+func (s *session) stealthValueForType(miscValue int32) int32 {
+	return s.auraModifierByMiscWithPassives(spellAuraStealth, miscValue) +
+		s.auraModifierByMiscWithPassives(spellAuraStealthLevel, miscValue)
+}
+
+// invisibilityTypeDrunk is INVISIBILITY_DRUNK (SharedDefines.h:1294).
+const invisibilityTypeDrunk = 6
+
+// invisibilityDrunkDetect is the INVISIBILITY_DRUNK detect value a
+// player carries while drunk or fake-inebriated: Player::SetDrunkValue
+// (Player.cpp:1008-1016) sets the flag to max(drunk value, total
+// SPELL_AURA_MOD_FAKE_INEBRIATE) and HandleAuraModFakeInebriation
+// (SpellAuraEffects.cpp:4936-4976) adds the fake amount; the flag is
+// present exactly while either source is nonzero. This is what lets a
+// drunk player see INVISIBILITY_DRUNK-type invisible units (the pink
+// elephants) through CanDetectInvisibilityOf.
+func (s *session) invisibilityDrunkDetect() (int32, bool) {
+	if s == nil || s.player == nil {
+		return 0, false
 	}
-	return s.getTotalAuraModifier(17)
+	value := int32(s.player.DrunkenState)
+	if fake := int32(s.player.FakeInebriation); fake > value {
+		value = fake
+	}
+	return value, value > 0
+}
+
+// addDrunkDetect folds the INVISIBILITY_DRUNK detect leg into a
+// player seer's MOD_INVISIBILITY_DETECT (19) per-type sums.
+func (s *session) addDrunkDetect(detect map[int32]int32) {
+	if value, ok := s.invisibilityDrunkDetect(); ok {
+		if value > detect[invisibilityTypeDrunk] {
+			detect[invisibilityTypeDrunk] = value
+		}
+	}
 }
 
 // stealthMiscValues returns the distinct stealth-type misc values of the
@@ -95,7 +149,7 @@ func (s *session) canDetectStealthOf(target *session) bool {
 		return false
 	}
 	// GM or God mode sees all stealthed units
-	if (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0 {
+	if (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.gmVisibilityDetect != 0 {
 		return true
 	}
 	// SPELL_AURA_MOD_STALKED (68) cast by the observer: Unit::IsAlwaysDetectableFor
@@ -140,37 +194,42 @@ func (s *session) canDetectStealthOf(target *session) bool {
 	// the client minimap PLAYER_FIELD_BYTE_TRACK_STEALTHED flag
 	// (SpellAuraEffects.cpp:2496) and the SPELL_SPECIFIC_TRACKER class
 	// (SpellInfo.cpp:2230); it grants no in-world detection.)
-	for _, mv := range target.stealthMiscValues() {
-		if s.hasAuraTypeWithMiscValue(spellAuraDetectStealth, mv) {
-			return true
-		}
-	}
-
 	obsLevel := s.player.Level
 	if obsLevel == 0 {
 		obsLevel = 1
 	}
 
-	detectionValue := int32(30) + int32(obsLevel-1)*5
-	detectionValue += s.getStealthDetectValue()
-	detectionValue -= target.getStealthValue()
+	// Per stealth type in ascending order (Object.cpp:1748-1788): the
+	// 228 arm and the range arm judge each type in turn, so a range
+	// failure on an earlier type returns false even when a later type
+	// carries a matching 228. The detect/stealth values are per type
+	// (m_stealthDetect/m_stealth), not global sums.
+	miscs := append([]int32(nil), target.stealthMiscValues()...)
+	sort.Slice(miscs, func(i, j int) bool { return miscs[i] < miscs[j] })
+	for _, mv := range miscs {
+		if s.hasAuraTypeWithMiscValue(spellAuraDetectStealth, mv) {
+			return true
+		}
+		detectionValue := int32(30) + int32(obsLevel-1)*5
+		detectionValue += s.auraModifierByMiscWithPassives(spellAuraStealthDetect, mv)
+		detectionValue -= target.stealthValueForType(mv)
 
-	visibilityRange := float32(detectionValue)*0.3 + combatReach
-	if visibilityRange > 30.0 { // MAX_PLAYER_STEALTH_DETECT_RANGE
-		visibilityRange = 30.0
+		visibilityRange := float32(detectionValue)*0.3 + combatReach
+		if visibilityRange > 30.0 { // MAX_PLAYER_STEALTH_DETECT_RANGE
+			visibilityRange = 30.0
+		}
+		if visibilityRange <= 0 || dist > visibilityRange {
+			return false
+		}
 	}
-	if visibilityRange <= 0 {
-		return false
-	}
-
-	return dist <= visibilityRange
+	return true
 }
 
 func (s *session) canDetectInvisibilityOfPlayer(target *session) bool {
 	if target == nil || target.player == nil {
 		return true
 	}
-	if (s.player != nil && (s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0)) || s.security > 0 {
+	if (s.player != nil && (s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0)) || s.gmVisibilityDetect != 0 {
 		return true
 	}
 	// MOD_STALKED arm of Unit::IsAlwaysDetectableFor, checked by CanDetect
@@ -205,8 +264,11 @@ func (s *session) canDetectInvisibilityOfPlayer(target *session) bool {
 			targetDetectHas[targetAura.MiscValue] = true
 		}
 	}
-	if len(invisSum) == 0 {
-		return true
+	// No early return on an empty invisSum: the reciprocal arm
+	// below runs even when the target carries no invisibility
+	// (Object.cpp:1690-1703 order).
+	if _, ok := target.invisibilityDrunkDetect(); ok {
+		targetDetectHas[invisibilityTypeDrunk] = true
 	}
 	detectSum := map[int32]int32{}
 	detectHas := map[int32]bool{}
@@ -216,6 +278,10 @@ func (s *session) canDetectInvisibilityOfPlayer(target *session) bool {
 		}
 		detectSum[detectAura.MiscValue] += int32(detectAura.Amount)
 		detectHas[detectAura.MiscValue] = true
+	}
+	s.addDrunkDetect(detectSum)
+	if _, ok := detectSum[invisibilityTypeDrunk]; ok {
+		detectHas[invisibilityTypeDrunk] = true
 	}
 	for misc, value := range invisSum {
 		if !detectHas[misc] || detectSum[misc] < value {
@@ -307,34 +373,33 @@ func canCreatureDetectStealthOfPlayer(motion *creatureMotion, targetSess *sessio
 		return false
 	}
 
-	// SPELL_AURA_DETECT_STEALTH (228; Object.cpp:1753): a creature carrying a
-	// 228 effect whose misc matches the target's stealth type auto-detects it.
-	// Presence, not a sum — C++ HasAuraTypeWithMiscvalue never reads the
-	// amount, so a zero-amount 228 effect still detects (the old sum > 0
-	// read missed it, and missed DBC-less auras outright).
-	if targetSess != nil && targetSess.server != nil && motion != nil {
-		for _, mv := range targetSess.stealthMiscValues() {
-			if targetSess.server.creatureHasAuraTypeWithMiscValue(creatureAuraKeyForMotion(motion), spellAuraDetectStealth, mv) {
-				return true
-			}
-		}
-	}
-
+	// GetLevelForTarget (Object.cpp:1762): a world-boss seer reads
+	// target level + diff, not its raw level.
 	cLevel := uint32(1)
 	if motion != nil && motion.Level > 0 {
 		cLevel = motion.Level
+		if targetSess.server != nil {
+			cLevel = targetSess.server.levelForTargetCreature(motion, uint32(targetSess.player.Level), motion.Level)
+		}
 	}
 
-	// Per stealth type (Object.cpp:1764): the seer's MOD_STEALTH_DETECT
-	// (17) sum for that type widens the range; every type the target
-	// carries must pass, as in the routed twin. The target value stays
-	// the global 16+154 sum by session-path convention.
-	for _, mv := range targetSess.stealthMiscValues() {
+	// Per stealth type in ascending order (Object.cpp:1748-1788): the
+	// SPELL_AURA_DETECT_STEALTH (228) misc-matched arm judges each type
+	// in turn (presence, not a sum — HasAuraTypeWithMiscvalue never
+	// reads the amount), then the range arm with the seer's
+	// MOD_STEALTH_DETECT (17) sum for that type.
+	miscs := append([]int32(nil), targetSess.stealthMiscValues()...)
+	sort.Slice(miscs, func(i, j int) bool { return miscs[i] < miscs[j] })
+	for _, mv := range miscs {
+		if targetSess.server != nil && motion != nil &&
+			targetSess.server.creatureHasAuraTypeWithMiscValue(creatureAuraKeyForMotion(motion), spellAuraDetectStealth, mv) {
+			return true
+		}
 		detectionValue := int32(30) + int32(cLevel-1)*5
 		if targetSess.server != nil && motion != nil {
 			detectionValue += targetSess.server.creatureAuraTypeSumByMisc(creatureAuraKeyForMotion(motion), spellAuraStealthDetect, mv)
 		}
-		detectionValue -= targetSess.getStealthValue()
+		detectionValue -= targetSess.stealthValueForType(mv)
 		visibilityRange := float32(detectionValue)*0.3 + combatReach
 		if visibilityRange <= 0 || dist > visibilityRange {
 			return false
@@ -377,6 +442,9 @@ func creatureStealthAlertBand(motion *creatureMotion, targetSess *session, dist 
 	cLevel := uint32(1)
 	if motion != nil && motion.Level > 0 {
 		cLevel = motion.Level
+		if targetSess.server != nil {
+			cLevel = targetSess.server.levelForTargetCreature(motion, uint32(targetSess.player.Level), motion.Level)
+		}
 	}
 
 	// Per stealth type (Object.cpp:1764-1784): the seer's MOD_STEALTH_DETECT
@@ -388,15 +456,20 @@ func creatureStealthAlertBand(motion *creatureMotion, targetSess *session, dist 
 	alerted := false
 	maxAlert := float32(0)
 	for _, mv := range targetSess.stealthMiscValues() {
+		// DETECT_STEALTH (228) detects outright (Object.cpp:1753),
+		// so the target never sits in the alert-only band.
+		if targetSess.server != nil && motion != nil &&
+			targetSess.server.creatureHasAuraTypeWithMiscValue(creatureAuraKeyForMotion(motion), spellAuraDetectStealth, mv) {
+			return false, 0
+		}
 		detectionValue := int32(30) + int32(cLevel-1)*5
 		if targetSess.server != nil && motion != nil {
 			detectionValue += targetSess.server.creatureAuraTypeSumByMisc(creatureAuraKeyForMotion(motion), spellAuraStealthDetect, mv)
 		}
-		detectionValue -= targetSess.getStealthValue()
+		detectionValue -= targetSess.stealthValueForType(mv)
 		visibilityRange := float32(detectionValue)*0.3 + combatReach
-		if visibilityRange <= 0 {
-			return false, 0
-		}
+		// No <= 0 guard: the alert addition (Object.cpp:1779-1781)
+		// can lift a slightly negative range back above zero.
 		alertRange := visibilityRange*1.08 + 1.5
 		if dist > alertRange {
 			return false, 0
@@ -498,6 +571,7 @@ func (s *Server) canDetectSeerInvisibility(seer canDetectSeer) (map[int32]int32,
 				invis[aura.MiscValue] = true
 			}
 		}
+		seer.sess.addDrunkDetect(detect)
 		return detect, invis
 	}
 	if seer.motion != nil {
@@ -541,6 +615,9 @@ func (s *Server) seerCanDetectInvisibilityOfPlayer(seer canDetectSeer, ts *sessi
 		if aura.AuraType == spellAuraInvisibilityDetect {
 			targetDetectHas[aura.MiscValue] = true
 		}
+	}
+	if _, ok := ts.invisibilityDrunkDetect(); ok {
+		targetDetectHas[invisibilityTypeDrunk] = true
 	}
 	seerDetect, seerInvis := s.canDetectSeerInvisibility(seer)
 	for misc, value := range targetInvis {
@@ -628,14 +705,13 @@ func (s *Server) seerCanDetectStealthOfPlayer(seer canDetectSeer, ts *session) b
 		if ctrl.player.Level > 0 {
 			seerLevel = uint32(ctrl.player.Level)
 		}
-		targetValue := ts.getStealthValue()
 		miscs := append([]int32(nil), ts.stealthMiscValues()...)
 		sort.Slice(miscs, func(i, j int) bool { return miscs[i] < miscs[j] })
 		for _, mv := range miscs {
 			if ctrl.hasAuraTypeWithMiscValue(spellAuraDetectStealth, mv) {
 				return true
 			}
-			detectionValue := int32(30) + int32(seerLevel-1)*5 + seerDetect[mv] - targetValue
+			detectionValue := int32(30) + int32(seerLevel-1)*5 + seerDetect[mv] - ts.stealthValueForType(mv)
 			visibilityRange := float32(detectionValue)*0.3 + combatReach
 			if visibilityRange > 30.0 {
 				visibilityRange = 30.0
@@ -665,16 +741,15 @@ func (s *Server) seerCanDetectStealthOfPlayer(seer canDetectSeer, ts *session) b
 	detectValue := s.totemCreatureAuraMiscSums(sm, spellAuraStealthDetect)
 	seerLevel := uint32(1)
 	if sm.Level > 0 {
-		seerLevel = sm.Level
+		seerLevel = s.levelForTargetCreature(sm, uint32(ts.player.Level), sm.Level)
 	}
-	targetValue := ts.getStealthValue()
 	miscs := append([]int32(nil), ts.stealthMiscValues()...)
 	sort.Slice(miscs, func(i, j int) bool { return miscs[i] < miscs[j] })
 	for _, mv := range miscs {
 		if _, ok := detectStealth[mv]; ok {
 			return true
 		}
-		detectionValue := int32(30) + int32(seerLevel-1)*5 + detectValue[mv] - targetValue
+		detectionValue := int32(30) + int32(seerLevel-1)*5 + detectValue[mv] - ts.stealthValueForType(mv)
 		visibilityRange := float32(detectionValue)*0.3 + combatReach
 		if visibilityRange <= 0 || dist > visibilityRange {
 			return false
@@ -717,10 +792,9 @@ func (s *Server) seerCanDetectStealthOfCreature(seer canDetectSeer, tm *creature
 	detectValue := s.totemCreatureAuraMiscSums(sm, spellAuraStealthDetect)
 	seerLevel := uint32(1)
 	if sm.Level > 0 {
-		seerLevel = sm.Level
+		seerLevel = s.levelForTargetCreature(sm, tm.Level, sm.Level)
 	}
-	targetKey := creatureAuraKeyForMotion(tm)
-	targetValue := s.creatureAuraTypeSum(targetKey, spellAuraModStealth) + s.creatureAuraTypeSum(targetKey, spellAuraStealthLevel)
+	targetStealthLevel := s.totemCreatureAuraMiscSums(tm, spellAuraStealthLevel)
 	miscs := make([]int32, 0, len(targetStealth))
 	for mv := range targetStealth {
 		miscs = append(miscs, mv)
@@ -730,7 +804,7 @@ func (s *Server) seerCanDetectStealthOfCreature(seer canDetectSeer, tm *creature
 		if _, ok := detectStealth[mv]; ok {
 			return true
 		}
-		detectionValue := int32(30) + int32(seerLevel-1)*5 + detectValue[mv] - targetValue
+		detectionValue := int32(30) + int32(seerLevel-1)*5 + detectValue[mv] - (targetStealth[mv] + targetStealthLevel[mv])
 		visibilityRange := float32(detectionValue)*0.3 + combatReach
 		if visibilityRange <= 0 || dist > visibilityRange {
 			return false
@@ -841,13 +915,13 @@ func (s *Server) creatureSightAlertBand(motion *creatureMotion, ts *session, dis
 		alerted := false
 		maxAlert := float32(0)
 		for _, mv := range ts.stealthMiscValues() {
-			detectionValue := int32(30) + int32(cLevel-1)*5 + seerDetect[mv] - ts.getStealthValue()
+			if ctrl.hasAuraTypeWithMiscValue(spellAuraDetectStealth, mv) {
+				return false, 0
+			}
+			detectionValue := int32(30) + int32(cLevel-1)*5 + seerDetect[mv] - ts.stealthValueForType(mv)
 			visibilityRange := float32(detectionValue)*0.3 + combatReach
 			if visibilityRange > 30.0 {
 				visibilityRange = 30.0
-			}
-			if visibilityRange <= 0 {
-				return false, 0
 			}
 			alertRange := visibilityRange*1.08 + 1.5
 			if cdist > alertRange {
@@ -991,7 +1065,7 @@ func (s *Server) playerSeerCanDetectCreature(seer *session, tm *creatureMotion) 
 	if s == nil || seer == nil || seer.player == nil || tm == nil {
 		return true
 	}
-	if (seer.player.ExtraFlags&playerExtraGMOn != 0) || (seer.player.PlayerFlags&playerFlagGM != 0) || seer.security > 0 {
+	if (seer.player.ExtraFlags&playerExtraGMOn != 0) || (seer.player.PlayerFlags&playerFlagGM != 0) || seer.gmVisibilityDetect != 0 {
 		return true
 	}
 	if s.creatureHasStalkedAuraFrom(tm, seer.playerGUID) {
@@ -1017,6 +1091,7 @@ func (s *Server) playerSeerCanDetectInvisibilityOfCreature(seer *session, tm *cr
 	targetInvis := s.totemCreatureAuraMiscSums(tm, spellAuraModInvisibility)
 	targetDetect := s.totemCreatureAuraMiscSums(tm, spellAuraInvisibilityDetect)
 	seerDetect := map[int32]int32{}
+	seer.addDrunkDetect(seerDetect)
 	seerInvis := map[int32]bool{}
 	for _, aura := range seer.loadedAuras() {
 		if aura == nil || aura.Stopped {
@@ -1082,8 +1157,7 @@ func (s *Server) playerSeerCanDetectStealthOfCreature(seer *session, tm *creatur
 	if seer.player.Level > 0 {
 		seerLevel = uint32(seer.player.Level)
 	}
-	targetKey := creatureAuraKeyForMotion(tm)
-	targetValue := s.creatureAuraTypeSum(targetKey, spellAuraModStealth) + s.creatureAuraTypeSum(targetKey, spellAuraStealthLevel)
+	targetStealthLevel := s.totemCreatureAuraMiscSums(tm, spellAuraStealthLevel)
 	miscs := make([]int32, 0, len(targetStealth))
 	for mv := range targetStealth {
 		miscs = append(miscs, mv)
@@ -1093,7 +1167,7 @@ func (s *Server) playerSeerCanDetectStealthOfCreature(seer *session, tm *creatur
 		if seer.hasAuraTypeWithMiscValue(spellAuraDetectStealth, mv) {
 			return true
 		}
-		detectionValue := int32(30) + int32(seerLevel-1)*5 + seerDetect[mv] - targetValue
+		detectionValue := int32(30) + int32(seerLevel-1)*5 + seerDetect[mv] - (targetStealth[mv] + targetStealthLevel[mv])
 		visibilityRange := float32(detectionValue)*0.3 + combatReach
 		if visibilityRange > 30.0 {
 			visibilityRange = 30.0

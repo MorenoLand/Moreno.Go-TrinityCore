@@ -443,7 +443,7 @@ func (s *session) totemCreatureInCombatWithOwner(m *creatureMotion) bool {
 // they ride totemCanDetectCreature, which the SingleTarget legs
 // and the sentry ping both apply alongside this GM arm.
 func (s *session) totemCreatureHiddenFromOwner(m *creatureMotion) bool {
-	return m != nil && m.ScriptHidden && (s == nil || s.gmVisibilityDetect < secGameMaster)
+	return m != nil && m.ScriptHidden
 }
 
 // totemCreaturePhaseOverlapsOwner is the CanNeverSee phase arm of
@@ -538,68 +538,14 @@ func (s *session) totemCanDetectCreature(m *creatureMotion) bool {
 	if s == nil || m == nil || s.server == nil {
 		return true
 	}
-	if s.player != nil && (s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0 {
-		return true
-	}
-	// IsAlwaysDetectableFor stalked arm (Unit.cpp:8645-8647): the totem's
-	// CanDetect seer routes to its owner (Object.cpp:1672-1674), so a
-	// creature stalked by the owner is always detectable, ahead of the
-	// stealth/invisibility arms. (No 151 TRACK_STEALTHED arm exists in
-	// C++ CanDetect.)
-	if s.server.creatureHasStalkedAuraFrom(m, s.playerGUID) {
-		return true
-	}
-	key := creatureAuraKeyForMotion(m)
-	stealthValue := s.server.creatureAuraTypeSum(key, 16) + s.server.creatureAuraTypeSum(key, 154)
-	if stealthValue > 0 {
-		if s.player == nil {
-			return false
-		}
-		for misc := range s.server.totemCreatureAuraMiscSums(m, 16) {
-			if s.hasAuraTypeWithMiscValue(spellAuraDetectStealth, misc) {
-				return true
-			}
-		}
-		dist := distance3D(s.player.X, s.player.Y, s.player.Z, m.X, m.Y, m.Z)
-		combatReach := float64(1.5)
-		if s.player.CombatReach > 0 {
-			combatReach = float64(s.player.CombatReach)
-		}
-		if dist < combatReach {
-			return true
-		}
-		if !hasInArc(s.player.Orientation, s.player.X, s.player.Y, m.X, m.Y, math.Pi) {
-			return false
-		}
-		obsLevel := s.player.Level
-		if obsLevel == 0 {
-			obsLevel = 1
-		}
-		detectionValue := int32(30) + int32(obsLevel-1)*5 + s.getTotalAuraModifier(17) - stealthValue
-		visibilityRange := float64(detectionValue)*0.3 + combatReach
-		if visibilityRange > 30.0 {
-			visibilityRange = 30.0
-		}
-		if visibilityRange <= 0 || dist > visibilityRange {
-			return false
-		}
-	}
-	creatureInvisibility := s.server.totemCreatureAuraMiscSums(m, 18)
-	if len(creatureInvisibility) > 0 {
-		ownerDetect := s.totemSessionAuraMiscSums(19)
-		for misc, value := range creatureInvisibility {
-			if ownerDetect[misc] < value {
-				return false
-			}
-		}
-		ownerInvisibility := s.totemSessionAuraMiscSums(18)
-		for misc, value := range ownerInvisibility {
-			if s.server.creatureAuraTypeSumByMisc(key, 19, misc) < value {
-				return false
-			}
-		}
-	}
-	return true
+	// The owner is the CanDetect seer (controller arm,
+	// Object.cpp:1665-1671), so the exact player-seer twin judges:
+	// stalked, then invisibility (presence-gated per-type values
+	// plus the flags-only reciprocal arm, judged even when the
+	// creature itself is not invisible), then stealth (contact and
+	// arc gates ahead of the per-type 228/range arms, flag presence
+	// rather than a positive value sum).
+	return s.server.playerSeerCanDetectCreature(s, m)
 }
 
 // totemSessionInvisibilityReciprocalOK is the reciprocal arm of
@@ -615,12 +561,15 @@ func (s *session) totemSessionInvisibilityReciprocalOK(other *session) bool {
 	if s == nil || other == nil {
 		return true
 	}
-	if s.player != nil && (s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0 {
+	if s.player != nil && (s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0) || s.gmVisibilityDetect != 0 {
 		return true
 	}
+	// Reciprocal arm is flags-only (Object.cpp:1700-1703): the
+	// victim needs a detect flag for each of the owner's
+	// invisibility types, with no value comparison.
 	victimDetect := other.totemSessionAuraMiscSums(19)
-	for misc, value := range s.totemSessionAuraMiscSums(18) {
-		if victimDetect[misc] < value {
+	for misc := range s.totemSessionAuraMiscSums(18) {
+		if _, ok := victimDetect[misc]; !ok {
 			return false
 		}
 	}

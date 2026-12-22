@@ -5868,6 +5868,10 @@ func canSeePlayer(observer, target *session) bool {
 	if observer == nil || target == nil || observer.player == nil || target.player == nil {
 		return false
 	}
+	// this == obj (Object.cpp:1575) precedes every other leg.
+	if observer == target {
+		return true
+	}
 	// IsNeverVisible (Player.cpp:22560-22568; Object.cpp:1578):
 	// a logging-out or still-loading target is never visible —
 	// CanSeeOrDetect rejects it before the phase/GM/ghost legs.
@@ -5886,8 +5890,15 @@ func canSeePlayer(observer, target *session) bool {
 	if observer.currentPlayerPhaseMask()&target.currentPlayerPhaseMask() == 0 {
 		return false
 	}
-	if target.player.ExtraFlags&playerExtraGMInvisible != 0 && observer.security < target.security {
-		return false
+	// GM leg (Object.cpp:1622-1630): a GM-mode seer (nonzero
+	// gmVisibilityDetect, Player::SetGameMaster) sees a
+	// normally-visible target outright, skipping the ghost and
+	// detect legs; a GM-invisible target (value = its account
+	// security, Player::SetGMVisible) is visible only to a seer
+	// whose detect level reaches it — a GM account not in GM mode
+	// has detect SEC_PLAYER and does not see it.
+	if decided, visible := gmLegVerdict(observer.gmVisibilityDetect, playerTargetGMValue(target)); decided {
+		return visible
 	}
 	detect := observer.canDetectInvisibilityOfPlayer(target) && observer.canDetectStealthOf(target)
 	observerGhost := observer.player.PlayerFlags&playerFlagGhost != 0

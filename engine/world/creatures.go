@@ -2992,11 +2992,20 @@ func (s *Server) fanOutCreatureValuesUpdateByViewer(packetFor func(viewerGUID, v
 	if gated && phase == 0 {
 		phase = 1
 	}
+	// BuildUpdate visits within the object's GetVisibilityRange
+	// (Object.cpp:3620-3627: DB override, then far-visible, else
+	// map range), not a flat 100yd; the distance leg is 2D.
+	visRange := s.visibilityRangeForMap(mapID)
+	if gated {
+		if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+			visRange = s.creatureVisibilityRange(mapID, motion.FarVisible, motion.VisibilityDistType)
+		}
+	}
 	for _, target := range targets {
 		sess := target.sess
 		if gated {
-			if distance3D(target.x, target.y, target.z, cx, cy, cz) > 100.0 {
-				if vx, vy, vz, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); !ok || distance3D(vx, vy, vz, cx, cy, cz) > 100.0 {
+			if math.Hypot(float64(target.x-cx), float64(target.y-cy)) > visRange {
+				if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); !ok || math.Hypot(float64(vx-cx), float64(vy-cy)) > visRange {
 					continue
 				}
 			}

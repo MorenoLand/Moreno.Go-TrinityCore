@@ -2580,7 +2580,8 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 			victimInvalid = true
 		} else if playerSightVictimBlocked(motion, targetSess.player.UnitFlags, targetSess.player.UnitFlags&unitFlagPlayerControlled != 0) {
 			victimInvalid = true
-		} else if s.creatureSightInvisibilityBlocked(motion, targetSess) {
+		} else if s.creatureSightInvisibilityBlocked(motion, targetSess) ||
+			!s.creatureSightCanDetectStealthOfPlayer(motion, targetSess, float32(distance3D(motion.X, motion.Y, motion.Z, targetSess.player.X, targetSess.player.Y, targetSess.player.Z))) {
 			victimInvalid = true
 		}
 	}

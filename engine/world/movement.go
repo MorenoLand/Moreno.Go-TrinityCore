@@ -2423,7 +2423,10 @@ func (s *Server) broadcastToVisibleSetForCreature(opcode uint16, payload []byte,
 		return
 	}
 	if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {
-		s.broadcastToVisibleSetFromPhase(opcode, payload, mapID, instanceID, m.X, m.Y, m.Z, m.PhaseMask)
+		// SendMessageToSet radius is the sender's GetVisibilityRange
+		// (Object.cpp:1808-1812, 1534-1542): DB override, then
+		// far-visible, else map range — not the flat map range.
+		s.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, m.X, m.Y, m.Z, s.creatureVisibilityRange(mapID, m.FarVisible, m.VisibilityDistType), m.PhaseMask)
 		return
 	}
 	s.broadcastToInstance(mapID, instanceID, opcode, payload, nil)
@@ -2443,7 +2446,7 @@ func (s *Server) broadcastToVisibleSetForCreatureSession(sess *session, opcode u
 		return
 	}
 	if m := s.findCreatureMotion(sess.player.Map, sess.player.InstanceID, guid); m != nil {
-		s.broadcastToVisibleSet(opcode, payload, sess.player.Map, sess.player.InstanceID, m.X, m.Y, m.Z, sess)
+		s.broadcastToSetWithinFromPhaseExcluding(opcode, payload, sess.player.Map, sess.player.InstanceID, m.X, m.Y, m.Z, s.creatureVisibilityRange(sess.player.Map, m.FarVisible, m.VisibilityDistType), m.PhaseMask, sess)
 		return
 	}
 	s.broadcastToVisibleSetFromSession(sess, opcode, payload)
@@ -2492,11 +2495,14 @@ func (s *Server) broadcastToSetWithinSeer(opcode uint16, payload []byte, mapID, 
 		if source != nil && sourcePhase&target.sess.currentPlayerPhaseMask() == 0 {
 			continue
 		}
-		rx, ry, rz := target.x, target.y, target.z
-		if vx, vy, vz, ok := seer(mapID, instanceID, target.guid, target.farsight); ok {
-			rx, ry, rz = vx, vy, vz
+		rx, ry := target.x, target.y
+		if vx, vy, _, ok := seer(mapID, instanceID, target.guid, target.farsight); ok {
+			rx, ry = vx, vy
 		}
-		if distance3D(rx, ry, rz, cx, cy, cz) > radius {
+		// MessageDistDeliverer distance is 2D (GetExactDist2dSq,
+		// GridNotifiers.cpp:261), not 3D: a recipient far above or
+		// below the source still receives the packet.
+		if math.Hypot(float64(rx-cx), float64(ry-cy)) > radius {
 			continue
 		}
 		_ = target.sess.write(opcode, payload, true)
@@ -2512,16 +2518,24 @@ func (s *Server) broadcastToSetWithinSeer(opcode uint16, payload []byte, mapID, 
 // phased-out mask never reaches a disjoint-phase listener; a 0 phase reads
 // as PHASEMASK_NORMAL (1), the motion convention for unstamped records.
 func (s *Server) broadcastToSetWithinFromPhase(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, radius float64, sourcePhase uint32) {
-	s.broadcastToSetWithinFromPhaseSeer(opcode, payload, mapID, instanceID, cx, cy, cz, radius, sourcePhase, s.seerDeliveryPosition)
+	s.broadcastToSetWithinFromPhaseSeer(opcode, payload, mapID, instanceID, cx, cy, cz, radius, sourcePhase, nil, s.seerDeliveryPosition)
+}
+
+// broadcastToSetWithinFromPhaseExcluding is broadcastToSetWithinFromPhase
+// with one session excluded: the SendMessageToSet self leg the caller
+// already wrote (MessageDistDeliverer never sends to the source,
+// GridNotifiers.h:141-143).
+func (s *Server) broadcastToSetWithinFromPhaseExcluding(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, radius float64, sourcePhase uint32, exclude *session) {
+	s.broadcastToSetWithinFromPhaseSeer(opcode, payload, mapID, instanceID, cx, cy, cz, radius, sourcePhase, exclude, s.seerDeliveryPosition)
 }
 
 // broadcastToSetWithinFromPhaseLocked is the motionMu-held twin of
 // broadcastToSetWithinFromPhase, using the locked seer resolver.
 func (s *Server) broadcastToSetWithinFromPhaseLocked(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, radius float64, sourcePhase uint32) {
-	s.broadcastToSetWithinFromPhaseSeer(opcode, payload, mapID, instanceID, cx, cy, cz, radius, sourcePhase, s.seerDeliveryPositionLocked)
+	s.broadcastToSetWithinFromPhaseSeer(opcode, payload, mapID, instanceID, cx, cy, cz, radius, sourcePhase, nil, s.seerDeliveryPositionLocked)
 }
 
-func (s *Server) broadcastToSetWithinFromPhaseSeer(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, radius float64, sourcePhase uint32, seer func(mapID, instanceID uint32, playerGUID, farsightGUID uint64) (float32, float32, float32, bool)) {
+func (s *Server) broadcastToSetWithinFromPhaseSeer(opcode uint16, payload []byte, mapID, instanceID uint32, cx, cy, cz float32, radius float64, sourcePhase uint32, exclude *session, seer func(mapID, instanceID uint32, playerGUID, farsightGUID uint64) (float32, float32, float32, bool)) {
 	if s == nil {
 		return
 	}
@@ -2531,7 +2545,7 @@ func (s *Server) broadcastToSetWithinFromPhaseSeer(opcode uint16, payload []byte
 	s.sessionsMu.RLock()
 	targets := make([]seerRecipient, 0, len(s.sessions))
 	for target := range s.sessions {
-		if !target.authed || !target.worldReady.Load() || target.player == nil {
+		if target == exclude || !target.authed || !target.worldReady.Load() || target.player == nil {
 			continue
 		}
 		if target.player.Map != mapID || target.player.InstanceID != instanceID {
@@ -2544,11 +2558,12 @@ func (s *Server) broadcastToSetWithinFromPhaseSeer(opcode uint16, payload []byte
 		if sourcePhase&target.sess.currentPlayerPhaseMask() == 0 {
 			continue
 		}
-		rx, ry, rz := target.x, target.y, target.z
-		if vx, vy, vz, ok := seer(mapID, instanceID, target.guid, target.farsight); ok {
-			rx, ry, rz = vx, vy, vz
+		rx, ry := target.x, target.y
+		if vx, vy, _, ok := seer(mapID, instanceID, target.guid, target.farsight); ok {
+			rx, ry = vx, vy
 		}
-		if distance3D(rx, ry, rz, cx, cy, cz) > radius {
+		// 2D deliverer distance, as in broadcastToSetWithinSeer.
+		if math.Hypot(float64(rx-cx), float64(ry-cy)) > radius {
 			continue
 		}
 		_ = target.sess.write(opcode, payload, true)

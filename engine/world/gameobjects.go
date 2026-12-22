@@ -247,6 +247,108 @@ func (s *Server) maxGameObjectVisibilityOverrideForMap(ctx context.Context, mapI
 	return max
 }
 
+// playerCanDetectGameObject is the CanDetect leg of
+// WorldObject::CanSeeOrDetect (Object.cpp:1652-1655) for a game-object
+// target, which the nearby-GO sweep never ran: a stealthed trap
+// (GAMEOBJECT_TYPE_TRAP data9, GameObject.cpp:376-380) carries
+// STEALTH_TRAP value 70, an invisible trap (data11) INVISIBILITY_TRAP
+// value 300, and a gameobject_addon invisibilityType/Value pair adds
+// that type/value (GameObject.cpp:393-397; ObjectMgr.cpp:1372-1382
+// validation: type >= TOTAL_INVISIBILITY_TYPES clears both, a typed
+// zero value reads as 1). Invisibility judges presence plus value per
+// type with no reciprocal arm (the target is not a Unit,
+// Object.cpp:1698-1703); stealth judges contact, front arc, the 228
+// misc-1 arm, then the level formula with the GO owner's level term
+// (Object.cpp:1766-1768) and the player 30-yard cap. A GM-mode seer
+// passes on the GM leg (Object.cpp:1622-1628); a nil observer fails
+// open like the phase gate.
+func (s *Server) playerCanDetectGameObject(observer *session, state playerState, x, y, z float32, goType uint8, trapStealthed, trapInvisible, addonInvisType, addonInvisValue int64, ownerGUID uint64) bool {
+	invis := map[int32]int32{}
+	if goType == GameObjectTypeTrap && trapInvisible != 0 {
+		invis[3] += 300 // INVISIBILITY_TRAP
+	}
+	if addonInvisType >= 0 && addonInvisType < 12 && addonInvisValue != 0 {
+		invis[int32(addonInvisType)] += int32(addonInvisValue)
+	} else if addonInvisType > 0 && addonInvisType < 12 {
+		invis[int32(addonInvisType)] += 1
+	}
+	stealthed := goType == GameObjectTypeTrap && trapStealthed != 0
+	if len(invis) == 0 && !stealthed {
+		return true
+	}
+	if observer == nil || observer.player == nil {
+		return true
+	}
+	if observer.gmVisibilityDetect != 0 {
+		return true
+	}
+	if len(invis) > 0 {
+		detect := map[int32]int32{}
+		for _, aura := range observer.loadedAuras() {
+			if aura != nil && !aura.Stopped && aura.AuraType == spellAuraInvisibilityDetect {
+				detect[aura.MiscValue] += int32(aura.Amount)
+			}
+		}
+		observer.addDrunkDetect(detect)
+		for misc, value := range invis {
+			if got, ok := detect[misc]; !ok || got < value {
+				return false
+			}
+		}
+	}
+	if !stealthed {
+		return true
+	}
+	combatReach := float32(1.5)
+	if state.CombatReach > 0 {
+		combatReach = state.CombatReach
+	}
+	dist := float32(distance3D(state.X, state.Y, state.Z, x, y, z))
+	if dist < combatReach {
+		return true
+	}
+	if !hasInArc(state.Orientation, state.X, state.Y, x, y, math.Pi) {
+		return false
+	}
+	if observer.hasAuraTypeWithMiscValue(spellAuraDetectStealth, 1) {
+		return true
+	}
+	level := uint32(1)
+	if state.Level > 0 {
+		level = uint32(state.Level)
+	}
+	detectionValue := int32(30) + int32(level-1)*5
+	detectionValue += observer.auraModifierByMiscWithPassives(spellAuraStealthDetect, 1)
+	if ownerGUID != 0 {
+		if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil && os.player.Level > 0 {
+			detectionValue -= int32(os.player.Level-1) * 5
+		} else if om := s.findCreatureMotion(state.Map, state.InstanceID, ownerGUID); om != nil && om.Level > 0 {
+			detectionValue -= int32(om.Level-1) * 5
+		}
+	}
+	detectionValue -= 70
+	visibilityRange := float32(detectionValue)*0.3 + combatReach
+	if visibilityRange > 30.0 {
+		visibilityRange = 30.0
+	}
+	return visibilityRange > 0 && dist <= visibilityRange
+}
+
+// gameObjectTemplateTrapStealthInvisible reads a trap template's
+// stealthed (data9) and invisible (data11) fields for the runtime-GO
+// detect leg; a missing row reads as neither.
+func (s *Server) gameObjectTemplateTrapStealthInvisible(ctx context.Context, entry uint32) (int64, int64) {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0, 0
+	}
+	var stealthed, invisible int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(data9, 0), COALESCE(data11, 0) FROM gameobject_template WHERE entry = ? LIMIT 1`, entry).Scan(&stealthed, &invisible); err != nil {
+		return 0, 0
+	}
+	return stealthed, invisible
+}
+
 func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerState, includeTransportRoots bool, observer *session) (*protocol.Packet, int, error) {
 	// Base range is the map range (GetVisibilityRange else-leg,
 	// Object.cpp:1541), not the continent distance: plain GOs in
@@ -267,7 +369,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	if s.anyFarVisibleGameObject(state.Map, state.InstanceID) {
 		boxDist = maxVisibilityDistance
 	}
-	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0)
+	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -295,7 +397,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist, isGM, observerPhase}, goArgs...)
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
-		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0)
+		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
 			FROM gameobject AS g
 			JOIN gameobject_template AS t ON t.entry = g.id
 			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -322,8 +424,8 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		var spawn gameObjectSpawn
 		var guid, entry, mapID, stateValue, animProgress, objectType, displayID, flags, faction, artKit int64
 		var x, y, z, orientation, rotationX, rotationY, rotationZ, rotationW, size, parentRotation0, parentRotation1, parentRotation2, parentRotation3 float64
-		var data3, data4, data5, data9, data10, data13, data18 int64
-		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18); err != nil {
+		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue int64
+		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue); err != nil {
 			return nil, count, err
 		}
 		if _, dup := seenGUIDs[uint32(guid)]; dup {
@@ -369,6 +471,9 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			continue
 		}
 		if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeGameObject, spawn.GUID) {
+			continue
+		}
+		if !s.playerCanDetectGameObject(observer, state, spawn.X, spawn.Y, spawn.Z, spawn.Type, data9, data11, addonInvisType, addonInvisValue, 0) {
 			continue
 		}
 		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
@@ -448,6 +553,12 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 				dynPhase = 1
 			}
 			if dynPhase&observer.currentPlayerPhaseMask() == 0 {
+				continue
+			}
+		}
+		if dyn.Type == GameObjectTypeTrap {
+			stealthed, invisible := s.gameObjectTemplateTrapStealthInvisible(ctx, dyn.Entry)
+			if !s.playerCanDetectGameObject(observer, state, dyn.X, dyn.Y, dyn.Z, dyn.Type, stealthed, invisible, 0, 0, dyn.OwnerGUID) {
 				continue
 			}
 		}

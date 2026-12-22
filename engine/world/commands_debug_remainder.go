@@ -851,17 +851,21 @@ func (s *session) debugBroadcastCreatureMovement(motion *creatureMotion, opcode 
 	s.server.motionMu.Lock()
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	x, y, z, orientation := motion.X, motion.Y, motion.Z, motion.Orientation
-	s.server.motionMu.Unlock()
-	info := movementInfo{
-		GUID:        guid,
-		Flags:       flags,
-		Flags2:      uint16(extra),
-		Time:        s.server.gameTimeMilliseconds(),
-		X:           x,
-		Y:           y,
-		Z:           z,
-		Orientation: orientation,
+	// BuildHeartBeatMsg writes the persistent m_movementInfo
+	// (Object.cpp:1801-1806): pitch/fallTime/jump/splineElevation
+	// and the transport block ride from the stored packet when one
+	// exists, with live flags/position/time overlaid — the
+	// sendMovementFlagUpdate twin.
+	var info movementInfo
+	if motion.MovementInfoSet {
+		info = motion.MovementInfo
 	}
+	s.server.motionMu.Unlock()
+	info.GUID = guid
+	info.Flags = flags
+	info.Flags2 = uint16(extra)
+	info.Time = s.server.gameTimeMilliseconds()
+	info.X, info.Y, info.Z, info.Orientation = x, y, z, orientation
 	packet := protocol.NewBuffer(112)
 	writeMovementInfo(packet, info)
 	s.server.broadcastToVisibleSetForCreature(uint16(opcode), packet.Bytes(), mapID, instanceID, guid)

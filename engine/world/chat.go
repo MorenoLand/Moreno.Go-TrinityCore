@@ -1434,6 +1434,11 @@ func (s *Server) broadcastChat(source, receiver *session, chatType uint8, langua
 			if value.player.Map != source.player.Map || value.player.InstanceID != source.player.InstanceID {
 				continue
 			}
+			// MessageDistDeliverer phase leg (GridNotifiers.cpp:258):
+			// a disjoint-phase listener never receives the packet.
+			if source.currentPlayerPhaseMask()&value.currentPlayerPhaseMask() == 0 {
+				continue
+			}
 			var listenRange float64
 			switch chatType {
 			case chatSay:
@@ -1443,7 +1448,9 @@ func (s *Server) broadcastChat(source, receiver *session, chatType uint8, langua
 			default:
 				listenRange = s.Config.ChatListenRangeTextEmote
 			}
-			if listenRange > 0 && distance3D(source.player.X, source.player.Y, source.player.Z, value.player.X, value.player.Y, value.player.Z) > listenRange {
+			// Deliverer distance is 2D (GetExactDist2dSq,
+			// GridNotifiers.cpp:261).
+			if listenRange > 0 && distance2D(source.player.X, source.player.Y, value.player.X, value.player.Y) > listenRange {
 				continue
 			}
 			// Reference: Player::TextEmote passes ownTeamOnly =
