@@ -149,6 +149,19 @@ func (s *session) sendPlayerUpdate() {
 		playerFieldLifetimeHonorableKills: s.player.TotalKills,
 		playerFieldHonorCurrency:          s.player.TotalHonorPoints,
 		playerFieldArenaCurrency:          s.player.ArenaPoints,
+		playerFieldNoReagentCost1:         s.player.NoReagentMask[0],
+		playerFieldNoReagentCost1 + 1:     s.player.NoReagentMask[1],
+		playerFieldNoReagentCost1 + 2:     s.player.NoReagentMask[2],
+	}
+	// PLAYER_PET_SPELL_POWER (StatSystem.cpp:1563): the guardian
+	// bonus-damage derivation rides the stat update, the cadence at
+	// which C++ recomputes pet scaling on owner stat changes. No
+	// live pet reads 0 (C++ keeps the stale SetBonusDamage value
+	// until the next guardian recompute).
+	if s.server != nil && s.player.PetGUID != 0 {
+		if motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, s.player.PetGUID); motion != nil {
+			fields[playerPetSpellPower] = uint32(s.guardianBonusSpellDamage(motion))
+		}
 	}
 	if s.server.Data != nil {
 		if race, found, err := s.server.Data.Race(uint32(s.player.Race)); err == nil && found {

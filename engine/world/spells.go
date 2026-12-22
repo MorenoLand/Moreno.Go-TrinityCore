@@ -47736,6 +47736,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			for i := 0; i < 3; i++ {
 				targetSess.player.NoReagentMask[i] |= eff.SpellClassMask[i]
 			}
+			targetSess.sendNoReagentCostUpdate()
 		}
 		if eff.Aura == spellAuraComprehendLanguage {
 			// AuraEffect::HandleComprehendLanguage apply leg
@@ -59287,8 +59288,9 @@ func (s *session) checkItemTargetCast(ctx context.Context, spell wotlk.Spell, ta
 // C++ arm (spellInfo->SpellFamilyFlags & the PLAYER_NO_REAGENT_COST_1..3
 // update values) reads the OR of the SpellClassMasks of the caster's live
 // SPELL_AURA_NO_REAGENT_USE (256) auras (HandleNoReagentUseAura,
-// SpellAuraEffects.cpp:4289-4307); Go keeps that OR in NoReagentMask instead
-// of the three update fields (Go never broadcasts them). Client-initiated
+// SpellAuraEffects.cpp:4289-4307); Go keeps that OR in NoReagentMask and
+// mirrors it to PLAYER_NO_REAGENT_COST_1..3 on the create block and the
+// aura apply/remove values updates. Client-initiated
 // casts only — triggered casts go through castSpellDirect, which runs no
 // reagent check at all.
 func (s *session) canNoReagentCast(spell wotlk.Spell) bool {
@@ -59339,6 +59341,26 @@ func (s *session) recomputeNoReagentMask() {
 	}
 	s.player.NoReagentMask = mask
 	s.castMu.Unlock()
+	s.sendNoReagentCostUpdate()
+}
+
+// sendNoReagentCostUpdate pushes PLAYER_NO_REAGENT_COST_1..3 to the
+// owning client, the wire half of HandleNoReagentUseAura's
+// SetUInt32Value trio (SpellAuraEffects.cpp:4304-4306). PRIVATE
+// fields: self only, no broadcast leg. Before world-ready the
+// create block carries the mask instead.
+func (s *session) sendNoReagentCostUpdate() {
+	if s == nil || s.server == nil || s.player == nil || !s.worldReady.Load() {
+		return
+	}
+	fields := map[int]uint32{
+		playerFieldNoReagentCost1:     s.player.NoReagentMask[0],
+		playerFieldNoReagentCost1 + 1: s.player.NoReagentMask[1],
+		playerFieldNoReagentCost1 + 2: s.player.NoReagentMask[2],
+	}
+	if packet, err := s.server.buildPlayerValuesUpdateForTarget(s.playerGUID, fields, true); err == nil && packet != nil {
+		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
+	}
 }
 
 // tradeItemTargetCast returns true when the wire target resolves to a trade
@@ -59879,7 +59901,7 @@ func (s *session) handleEffectSummonObject(ctx context.Context, spell wotlk.Spel
 		z = s.player.Z
 	}
 	lowGUID := s.server.nextDynamicGameObjectLowGUID()
-	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: true, SpellID: spell.ID, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: uint8(goType), DisplayID: uint32(displayID), Size: float32(size), ParentRotation: [4]float32{0, 0, 0, 1}, Faction: s.server.raceFaction(s.player.Race), IsRuntimeSpawn: true, PhaseMask: s.currentPlayerPhaseMask()} // OwnerGUID: Unit::AddGameObject (Unit.cpp:5208-5213); PhaseMask: GameObject::Create takes m_caster->GetPhaseMask() (SpellEffects.cpp:4246)
+	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: true, SpellID: spell.ID, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: uint8(goType), DisplayID: uint32(displayID), Size: float32(size), ParentRotation: [4]float32{0, 0, 0, 1}, Faction: s.server.raceFaction(s.player.Race), Level: uint32(s.player.Level), IsRuntimeSpawn: true, PhaseMask: s.currentPlayerPhaseMask()} // OwnerGUID: Unit::AddGameObject (Unit.cpp:5208-5213); Level: GAMEOBJECT_LEVEL = caster level (SpellEffects.cpp:4257); PhaseMask: GameObject::Create takes m_caster->GetPhaseMask() (SpellEffects.cpp:4246)
 	// GameObject::SetRespawnTime(duration/IN_MILLISECONDS)
 	// (SpellEffects.cpp:4257): the object's lifetime is the spell duration; a
 	// non-positive duration leaves it persistent like C++.

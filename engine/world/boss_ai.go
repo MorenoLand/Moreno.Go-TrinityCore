@@ -6361,7 +6361,7 @@ func (s *Server) creatureEffectSummonObject(ctx context.Context, m *creatureMoti
 	if size <= 0 {
 		size = 1.0
 	}
-	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: m.GUID, OwnerListed: true, SpellID: spell.ID, Map: m.Map, InstanceID: m.InstanceID, X: x, Y: y, Z: z, Orientation: m.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, Faction: m.Faction, PhaseMask: m.PhaseMask, IsRuntimeSpawn: true}
+	dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: m.GUID, OwnerListed: true, SpellID: spell.ID, Map: m.Map, InstanceID: m.InstanceID, X: x, Y: y, Z: z, Orientation: m.Orientation, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, Faction: m.Faction, Level: uint32(m.Level), PhaseMask: m.PhaseMask, IsRuntimeSpawn: true} // Level: GAMEOBJECT_LEVEL = caster level (SpellEffects.cpp:4257)
 	if spell.DurationIndex > 0 && s.Data != nil {
 		lvl := m.Level
 		if lvl == 0 {

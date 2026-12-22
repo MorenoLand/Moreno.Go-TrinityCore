@@ -1100,9 +1100,10 @@ func sessionCreatureIndexedValueBackend(s *session, state luaCreatureState) inde
 // precedent, and broadcast the written field. DYNAMIC is a computed
 // per-viewer field (GameObject.cpp:2564: questgiver-activate /
 // chest-lootable flags) with no stored slot, so it reads 0 and
-// ignores writes; LEVEL is set only for transports
-// (GameObject.cpp:365), which have no Go scripting object, so it
-// reads 0 too. CREATED_BY writes are ignored: the owner link is
+// ignores writes; LEVEL reads the live record's slot (transport
+// pause GameObject.cpp:365 / summon-object caster level
+// SpellEffects.cpp:4257), 0 without a record. CREATED_BY writes
+// are ignored: the owner link is
 // fixed at summon, not by the raw value. A raw BYTES_1 state write
 // does not fire event 10 — only SetGoState does (GameObject.cpp:
 // 2407). Coupling, same class as the SetGoState tick: the grid
@@ -1167,6 +1168,11 @@ func goIndexedValueBackend(srv *Server, state luaGameObjectState) indexedValueBa
 				return srv.gameObjectTemplateAddonFaction(state.Entry), true
 			}
 			return 0, true
+		case gameObjectLevel:
+			if record != nil {
+				return record.Level, true
+			}
+			return 0, true
 		case gameObjectBytes1:
 			if record != nil {
 				return uint32(record.State) | uint32(record.Type)<<8 | uint32(record.ArtKit)<<16 | uint32(record.AnimProgress)<<24, true
@@ -1213,6 +1219,8 @@ func goIndexedValueBackend(srv *Server, state luaGameObjectState) indexedValueBa
 			record.Flags = value
 		case gameObjectFieldFaction:
 			record.Faction = value
+		case gameObjectLevel:
+			record.Level = value
 		case gameObjectBytes1:
 			record.State = uint8(value)
 			record.Type = uint8(value >> 8)

@@ -144,6 +144,8 @@ const (
 	playerDailyQuestsStart                        = 1280
 	playerDailyQuestsCount                        = 25
 	playerRuneRegenStart                          = 1305
+	playerFieldNoReagentCost1                     = 1309 // PLAYER_NO_REAGENT_COST_1..3 (UpdateFields.h:388), PRIVATE
+	playerPetSpellPower                           = 1325 // PLAYER_PET_SPELL_POWER (UpdateFields.h:391), PRIVATE
 	unitFlagPlayerControlled               uint32 = 0x00000008
 	unitFlagMount                          uint32 = 0x08000000
 	unitFlagSkinnable                      uint32 = 0x04000000
@@ -5175,6 +5177,24 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	values[unitFieldChosenTitle] = state.ChosenTitle
 	for i := 0; i < 6; i++ {
 		values[playerFieldKnownTitles+i] = state.KnownTitles[i]
+	}
+	// PLAYER_FARSIGHT (Player.cpp:24625 SetGuidValue on viewpoint
+	// take): PRIVATE, so only the self create carries it.
+	values[playerFieldFarsight] = uint32(state.FarsightGUID)
+	values[playerFieldFarsight+1] = uint32(state.FarsightGUID >> 32)
+	// PLAYER_NO_REAGENT_COST_1..3: the HandleNoReagentUseAura mask
+	// OR (SpellAuraEffects.cpp:4304-4306), PRIVATE.
+	for i := 0; i < 3; i++ {
+		values[playerFieldNoReagentCost1+i] = state.NoReagentMask[i]
+	}
+	// PLAYER_PET_SPELL_POWER: Guardian::SetBonusDamage's owner write
+	// (StatSystem.cpp:1563), derived from the live pet like
+	// guardianBonusSpellDamage; PRIVATE, self create only (the
+	// derivation can read the pet spellbook for Wild Hunt).
+	if targetSelf && runtime != nil && runtime.server != nil && state.PetGUID != 0 {
+		if motion := runtime.server.findCreatureMotion(state.Map, state.InstanceID, state.PetGUID); motion != nil {
+			values[playerPetSpellPower] = uint32(runtime.guardianBonusSpellDamage(motion))
+		}
 	}
 	values[unitFieldAmmoID] = state.AmmoID
 	values[playerFieldHonorCurrency] = state.TotalHonorPoints

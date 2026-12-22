@@ -109,6 +109,7 @@ type dynamicGameObjectState struct {
 	IconName              string
 	Flags                 uint32
 	Faction               uint32
+	Level                 uint32 // GAMEOBJECT_LEVEL: transport pause data0 (GameObject.cpp:365) or summon-object caster level (SpellEffects.cpp:4257)
 	PhaseMask             uint32 // gameobject.phaseMask (InSamePhase gate, GameObject.cpp:2760)
 	Data1                 uint32
 	ParentRotation        [4]float32
@@ -171,6 +172,7 @@ type gameObjectSpawn struct {
 	TransportO        float32
 	OwnerGUID         uint64 // OBJECT_FIELD_CREATED_BY wire leg of SetOwnerGUID (GameObject.h:130)
 	DynFlags          uint16 // GAMEOBJECT_DYNAMIC low half (GO_DYNFLAG_LO_*), per-observer quest activation
+	Level             uint32 // GAMEOBJECT_LEVEL (transport pause / summon-object caster level; MO period rides TransportPeriod)
 }
 
 // goLargeDataIndex is the per-type `large` template field index behind
@@ -375,7 +377,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	if s.anyFarVisibleGameObject(state.Map, state.InstanceID) {
 		boxDist = maxVisibilityDistance
 	}
-	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0), COALESCE(t.data15, 0)
+	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0), COALESCE(t.data15, 0), COALESCE(t.data0, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -403,7 +405,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist}, goArgs...)
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
-		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0), COALESCE(t.data15, 0)
+		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0), COALESCE(t.data15, 0), COALESCE(t.data0, 0)
 			FROM gameobject AS g
 			JOIN gameobject_template AS t ON t.entry = g.id
 			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -429,8 +431,8 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		var spawn gameObjectSpawn
 		var guid, entry, mapID, stateValue, animProgress, objectType, displayID, flags, faction, artKit int64
 		var x, y, z, orientation, rotationX, rotationY, rotationZ, rotationW, size, parentRotation0, parentRotation1, parentRotation2, parentRotation3 float64
-		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue, spawnSecs, rowPhaseMask, data15 int64
-		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue, &spawnSecs, &rowPhaseMask, &data15); err != nil {
+		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue, spawnSecs, rowPhaseMask, data15, data0 int64
+		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue, &spawnSecs, &rowPhaseMask, &data15, &data0); err != nil {
 			return nil, count, err
 		}
 		if _, dup := seenGUIDs[uint32(guid)]; dup {
@@ -490,6 +492,11 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		spawn.RotationX, spawn.RotationY, spawn.RotationZ, spawn.RotationW = validatedGameObjectRotation(float32(rotationX), float32(rotationY), float32(rotationZ), float32(rotationW), spawn.Orientation)
 		spawn.State, spawn.AnimProgress, spawn.ArtKit, spawn.Type = uint8(stateValue), uint8(animProgress), uint8(artKit), uint8(objectType)
 		spawn.DisplayID, spawn.Size, spawn.Flags, spawn.Faction = uint32(displayID), float32(size), uint32(flags), uint32(faction)
+		if spawn.Type == GameObjectTypeTransport {
+			// GAMEOBJECT_LEVEL = transport.pause (data0) at Create
+			// (GameObject.cpp:365, GameObjectData.h:201).
+			spawn.Level = uint32(data0)
+		}
 		spawn.ParentRotation = validatedParentRotation([4]float32{float32(parentRotation0), float32(parentRotation1), float32(parentRotation2), float32(parentRotation3)})
 		liveDyn := s.gameObjectState(state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry))
 		if dyn := liveDyn; dyn != nil {
@@ -506,6 +513,9 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			spawn.AnimProgress = dyn.AnimProgress
 			spawn.Flags = dyn.Flags
 			spawn.DisplayID = dyn.DisplayID
+			if dyn.Level != 0 {
+				spawn.Level = dyn.Level
+			}
 		}
 		// InSamePhase (Object.h:324) on the effective phase: the live
 		// record's mask when one exists (SetPhaseMask,
@@ -622,6 +632,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			Faction:        dyn.Faction,
 			PhaseMask:      dyn.PhaseMask,
 			ParentRotation: dynParentRotation(&dyn),
+			Level:          dyn.Level,
 		}
 		// Grid-stream phase leg (Object.cpp:1659-1662): runtime GOs
 		// reach observers through the same visibility path as DB rows,
@@ -693,6 +704,8 @@ func buildGameObjectUpdate(spawn gameObjectSpawn) []byte {
 	values[gameObjectBytes1] = uint32(spawn.State) | uint32(spawn.Type)<<8 | uint32(spawn.ArtKit)<<16 | uint32(spawn.AnimProgress)<<24
 	if spawn.Type == GameObjectTypeMOTransport && spawn.TransportPeriod > 0 {
 		values[gameObjectLevel] = spawn.TransportPeriod
+	} else {
+		values[gameObjectLevel] = spawn.Level
 	}
 	mask := protocol.NewUpdateMask(len(values))
 	for index, value := range values {
@@ -767,6 +780,8 @@ func buildTransportGameObjectUpdate(spawn gameObjectSpawn, updateType uint8) []b
 	values[gameObjectBytes1] = uint32(spawn.State) | uint32(spawn.Type)<<8 | uint32(spawn.ArtKit)<<16 | uint32(spawn.AnimProgress)<<24
 	if spawn.Type == GameObjectTypeMOTransport && spawn.TransportPeriod > 0 {
 		values[gameObjectLevel] = spawn.TransportPeriod
+	} else {
+		values[gameObjectLevel] = spawn.Level
 	}
 	block := protocol.NewBuffer(256)
 	if updateType == protocol.UpdateValues {
@@ -2572,7 +2587,7 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 	// lose animprogress/flags/faction/parent rotation/respawn delay
 	// a later SaveToDB or create block would read back.
 	var goMap, goState, goType, displayID, data1, phaseMask, animProgress, flags, faction int64
-	var data2, data3, data4, data5, data11, spawnSecs int64
+	var data0, data2, data3, data4, data5, data11, spawnSecs int64
 	var goX, goY, goZ, goO, size, rot0, rot1, rot2, rot3, pr0, pr1, pr2, pr3 float64
 	var iconName, scriptName string
 	loadQuery := func(overrideJoin, flagsExpr, factionExpr string) string {
@@ -2580,7 +2595,7 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0), COALESCE(t.ScriptName, ''),
 		g.rotation0, g.rotation1, g.rotation2, g.rotation3, ` + flagsExpr + `, ` + factionExpr + `,
 		COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1),
-		COALESCE(t.data2, 0), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data11, 0), COALESCE(g.spawntimesecs, 0)
+		COALESCE(t.data2, 0), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data11, 0), COALESCE(g.spawntimesecs, 0), COALESCE(t.data0, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -2589,7 +2604,7 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 		WHERE g.guid = ? AND g.id = ? LIMIT 1`
 	}
 	scan := func(query string) error {
-		return s.WorldStore.DB.QueryRowContext(ctx, query, lowGUID, entry).Scan(&goMap, &goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask, &scriptName, &rot0, &rot1, &rot2, &rot3, &flags, &faction, &pr0, &pr1, &pr2, &pr3, &data2, &data3, &data4, &data5, &data11, &spawnSecs)
+		return s.WorldStore.DB.QueryRowContext(ctx, query, lowGUID, entry).Scan(&goMap, &goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask, &scriptName, &rot0, &rot1, &rot2, &rot3, &flags, &faction, &pr0, &pr1, &pr2, &pr3, &data2, &data3, &data4, &data5, &data11, &spawnSecs, &data0)
 	}
 	err := scan(loadQuery("LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = g.guid", "COALESCE(ov.flags, ta.flags, 0)", "COALESCE(ov.faction, ta.faction, 0)"))
 	if err != nil {
@@ -2643,6 +2658,9 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 	dyn.LocalRotation[0], dyn.LocalRotation[1], dyn.LocalRotation[2], dyn.LocalRotation[3] = validatedGameObjectRotation(float32(rot0), float32(rot1), float32(rot2), float32(rot3), dyn.Orientation)
 	dyn.RespawnDelaySec = gameObjectLoadRespawnDelay(dyn.Type, spawnSecs, data3, data4, data5, data11)
 	dyn.RespawnDelaySet = true
+	if dyn.Type == GameObjectTypeTransport {
+		dyn.Level = uint32(data0) // GAMEOBJECT_LEVEL = transport.pause (GameObject.cpp:365)
+	}
 	if dyn.Type == GameObjectTypeFishingHole {
 		minOpens, maxOpens := data2, data3
 		if maxOpens > 0 {

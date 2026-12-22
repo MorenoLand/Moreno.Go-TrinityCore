@@ -833,9 +833,9 @@ func (s *Server) clearBonesLoot(mapID, instanceID uint32, low uint32) {
 		return
 	}
 	s.corpseMu.Lock()
-	defer s.corpseMu.Unlock()
 	entry, _, ok := s.bonesEntryLocked(mapID, instanceID, low)
 	if !ok {
+		s.corpseMu.Unlock()
 		return
 	}
 	entry.lootFilled = false
@@ -843,6 +843,26 @@ func (s *Server) clearBonesLoot(mapID, instanceID uint32, low uint32) {
 	entry.lootItems = nil
 	entry.lootQuestItems = nil
 	entry.dynamicFlags &^= corpseDynFlagLootable
+	snapshot := *entry
+	s.corpseMu.Unlock()
+	// RemoveFlag(CORPSE_FIELD_DYNAMIC_FLAGS, CORPSE_DYNFLAG_LOOTABLE)
+	// (LootHandler.cpp:321) marks the field changed; the DYNAMIC row
+	// (UpdateFieldFlags.cpp:1566) rides the next values update to
+	// every viewer, clearing the lootable sparkle. Without this the
+	// strip only reached late arrivals through the create block.
+	block := protocol.NewBuffer(32)
+	block.WriteU8(protocol.UpdateValues)
+	block.WritePackedGUID(uint64(0xF101)<<48 | uint64(low))
+	mask := protocol.NewUpdateMask(36)
+	_ = mask.Set(34) // CORPSE_FIELD_DYNAMIC_FLAGS
+	block.WriteU8(uint8(mask.BlockCount()))
+	mask.AppendTo(block)
+	block.WriteU32(snapshot.dynamicFlags)
+	updates := protocol.NewUpdateData()
+	updates.AddUpdateBlock(block.Bytes())
+	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
+		s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, snapshot.x, snapshot.y, snapshot.z, snapshot.phaseMask)
+	}
 }
 
 func copyLootItems(in map[uint8]lootItem) map[uint8]lootItem {

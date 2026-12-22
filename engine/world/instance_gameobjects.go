@@ -395,7 +395,7 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	low := uint32(guid & 0xFFFFFF)
 	entry := uint32(guid>>24) & 0xFFFFFF
 	var goX, goY, goZ, goO, size, pr0, pr1, pr2, pr3, rot0, rot1, rot2, rot3 float64
-	var goState, animProgress, goType, displayID, flags, faction, artKit, data1, phaseMask, data2, data3, data4, data5, data11, spawnSecs int64
+	var goState, animProgress, goType, displayID, flags, faction, artKit, data0, data1, phaseMask, data2, data3, data4, data5, data11, spawnSecs int64
 	var iconName, scriptName string
 	// Flags/faction come from GetGameObjectOverride (GameObject.cpp:876-884):
 	// the per-spawn gameobject_overrides row wins over the template addon.
@@ -406,7 +406,7 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0),
 		` + flagsExpr + `, ` + factionExpr + `, 0,
 		COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1),
-		g.rotation0, g.rotation1, g.rotation2, g.rotation3, COALESCE(t.ScriptName, ''), COALESCE(t.data2, 0), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data11, 0), COALESCE(g.spawntimesecs, 0)
+		g.rotation0, g.rotation1, g.rotation2, g.rotation3, COALESCE(t.ScriptName, ''), COALESCE(t.data2, 0), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data11, 0), COALESCE(g.spawntimesecs, 0), COALESCE(t.data0, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -417,7 +417,7 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	scan := func(query string) error {
 		return s.WorldStore.DB.QueryRowContext(context.Background(), query, low, entry, mapID).Scan(
 			&goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask,
-			&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3, &rot0, &rot1, &rot2, &rot3, &scriptName, &data2, &data3, &data4, &data5, &data11, &spawnSecs)
+			&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3, &rot0, &rot1, &rot2, &rot3, &scriptName, &data2, &data3, &data4, &data5, &data11, &spawnSecs, &data0)
 	}
 	err := scan(materializeQuery("LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = g.guid", "COALESCE(ov.flags, ta.flags, 0)", "COALESCE(ov.faction, ta.faction, 0)"))
 	if err != nil {
@@ -474,6 +474,9 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	// re-deriving the sign per call site.
 	dyn.RespawnDelaySec = gameObjectLoadRespawnDelay(dyn.Type, spawnSecs, data3, data4, data5, data11)
 	dyn.RespawnDelaySet = true
+	if dyn.Type == GameObjectTypeTransport {
+		dyn.Level = uint32(data0) // GAMEOBJECT_LEVEL = transport.pause (GameObject.cpp:365)
+	}
 	if dyn.Type == GameObjectTypeFishingHole && data3 > 0 {
 		// Create rolls FishingHole.MaxOpens = urand(data2, data3)
 		// (GameObject.cpp:354-356), like getOrLoadGameObjectState;
@@ -1724,6 +1727,7 @@ func gameObjectSpawnFromState(st *dynamicGameObjectState) gameObjectSpawn {
 		Faction:        st.Faction,
 		PhaseMask:      st.PhaseMask,
 		ParentRotation: dynParentRotation(st),
+		Level:          st.Level,
 	}
 }
 
