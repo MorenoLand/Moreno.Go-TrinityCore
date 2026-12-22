@@ -1343,8 +1343,16 @@ func (s *session) removeDynobjAura(spellID uint32, casterGUID uint64) {
 // (Spell.cpp:7324-7326): the caster's persistent-area object for the
 // channeled spell has its remaining life shortened by the pushback delay —
 // the "partial interrupt of persistent area auras" (DynamicObject::Delay,
-// DynamicObject.cpp:194-197). A non-positive remainder despawns the object,
-// matching the removal a negative C++ duration produces on the next update.
+// DynamicObject.cpp:194-197). Delay is unclamped SetDuration(GetDuration() -
+// delay): an exact-zero aura remainder expires on the next update
+// (Aura::IsExpired, SpellAuras.h:151) and despawns here, but an overshoot
+// below zero never expires — Aura::Update only decrements a positive
+// m_duration (SpellAuras.cpp:831-835), so the patch turns permanent. That
+// overshoot is reachable when GetDynObject's first-registered match is an
+// older patch near expiry while a recast channel takes the pushback (the
+// delay is clamped only to the channel timer, Spell.cpp:7311-7317). The
+// non-aura (farsight) arm expires on any non-positive remainder instead
+// (DynamicObject::Update, DynamicObject.cpp:156-163).
 func (s *Server) delayChannelDynamicObject(casterGUID uint64, spellID uint32, delayMs int32) {
 	if s == nil || delayMs <= 0 {
 		return
@@ -1370,6 +1378,22 @@ func (s *Server) delayChannelDynamicObject(casterGUID uint64, spellID uint32, de
 		return
 	}
 	remaining := time.Until(target.ExpiresAt) - time.Duration(delayMs)*time.Millisecond
+	if remaining < 0 && !target.IsFarsightFocus {
+		// Aura-arm overshoot: m_duration went negative and never
+		// expires (see above) — cancel the despawn timer and mark
+		// the patch permanent, newcomers included (AuraDurationMs 0
+		// is the aura model's infinite arm). Existing holder records
+		// were clamped to 0 by the DelayOwnedAuras sweep and re-apply
+		// permanent on the next target-map pass.
+		if target.DespawnTimer != nil {
+			target.DespawnTimer.Stop()
+			target.DespawnTimer = nil
+		}
+		target.ExpiresAt = time.Time{}
+		target.AuraDurationMs = 0
+		s.objectsMu.Unlock()
+		return
+	}
 	if remaining <= 0 {
 		s.objectsMu.Unlock()
 		s.despawnDynamicSpellObject(target.GUID)

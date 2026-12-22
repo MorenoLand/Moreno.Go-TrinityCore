@@ -65955,8 +65955,14 @@ func (s *session) handleEffectAddFarsight(ctx context.Context, spell wotlk.Spell
 		return
 	}
 	radius, radiusFound, radiusErr := s.server.Data.SpellRadius(eff.RadiusIndex, 0)
-	if radiusErr != nil || !radiusFound {
+	if radiusErr != nil {
 		return
+	}
+	if !radiusFound {
+		// SpellEffectInfo::CalcRadius with no caster (SpellInfo.cpp:
+		// 551-556): no radius entry yields 0.0 and EffectAddFarsight
+		// still creates the object and viewpoint at radius 0.
+		radius = 0
 	}
 	// SpellInfo::GetDuration (SpellInfo.cpp:3077-3083): the raw
 	// DurationEntry value, -1 permanent, other negatives absolute, no
