@@ -5087,7 +5087,7 @@ func (s *Server) creatureHostileToPlayers(faction uint32) bool {
 // UNIT_STATE_UNATTACKABLE arm of IsValidAttackTarget (no such state
 // in Go); no CanSeeOrDetect leg (see the tail arm); the
 // isInAccessiblePlaceFor victim-in-water leg rides the grid-liquid
-// twin (mapIsInWater, the IsInWater binding's helper), not per-unit
+// twin (mapUnitIsInWater, the IsInWater binding's helper), not per-unit
 // liquid status; CanAIAttack is the TurretAI band plus the BossAI
 // boundary gate (below); every other AI passes, and creature
 // victims carry no spell-band model; the home gate's charmer/owner
@@ -13876,7 +13876,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// the SetSwim bridge's packet. Residual: a driven vehicle base has
 		// no per-motion driver marker in Go, so C++'s m_playerMovingMe skip
 		// does not cover it here; its splines never launch from this path.
-		wantSwim := motion.MoveSwim && s.mapIsInWater(motion.Map, motion.X, motion.Y, motion.Z)
+		wantSwim := motion.MoveSwim && s.mapUnitIsInWater(motion.Map, motion.X, motion.Y, motion.Z)
 		if wantSwim != motion.Swimming {
 			motion.Swimming = wantSwim
 			syncCreatureMovementInfoFlag(motion, movementSwimming, wantSwim)
@@ -19266,13 +19266,13 @@ func canCreatureStartAttack(motion *creatureMotion, target playerPos, distance, 
 
 // creatureSightAccessiblePlaceOK is Unit::isInAccessiblePlaceFor
 // (Unit.cpp:3268) for a sight-aggro scanner: a victim in water (the
-// grid-liquid twin, mapIsInWater) needs scanner CanSwim, else CanWalk
+// full-terrain twin, mapUnitIsInWater) needs scanner CanSwim, else CanWalk
 // or CanFly. Shared by both sight scans and the CanStartAttack query.
 func (s *Server) creatureSightAccessiblePlaceOK(caller *creatureMotion, victimX, victimY, victimZ float32) bool {
 	if caller == nil {
 		return false
 	}
-	if s.mapIsInWater(caller.Map, victimX, victimY, victimZ) {
+	if s.mapUnitIsInWater(caller.Map, victimX, victimY, victimZ) {
 		return creatureCanSwimMotion(caller)
 	}
 	return creatureCanWalkMotion(caller) || creatureCanFlyMotion(caller)

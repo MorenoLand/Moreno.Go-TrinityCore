@@ -3275,8 +3275,8 @@ func (s *session) handleCastSpell(ctx context.Context, payload []byte) bool {
 	// isLineOfSightCalcEnabled() gate is live by default in C++
 	// (IVMapManager constructor true, vmap.enableLOS=1) and has no Go
 	// config — Go's terrain LoS model is the standing analog, so the gate
-	// is always on here. IsOutdoors rides s.isOutdoors (the Map.cpp
-	// non-WMO fallback); the WMO arms have no Go model. C++ relative
+	// is always on here. IsOutdoors rides s.isOutdoors (the
+	// full-terrain m_outdoors twin). C++ relative
 	// order: right after the ended-battleground gate, ahead of the
 	// form/stealth block.
 	if spell.Attributes&spellAttr0OutdoorsOnly != 0 && !s.isOutdoors() {
@@ -8078,23 +8078,18 @@ func (wg *wgBattlegroundState) wgCanFlyIn() bool {
 	return !wg.IsActive
 }
 
-// isOutdoors mirrors the non-WMO fallback of the outdoors computation
-// feeding Object::IsOutdoors (Map.cpp:2805-2812): with no WMO area info the
-// position is outdoors unless the AreaTable entry carries AREA_FLAG_INSIDE
-// without AREA_FLAG_OUTSIDE; a missing area entry defaults to outdoors.
-// The WMO arms (mogpFlags & 0x8, WMOAreaTable Flags 4/2) have no Go model —
-// Go's terrain carries no WMO group-flag data — so WMO interiors read as
-// the area-flag fallback here. s.areaID is refreshed on movement
-// (updateZoneAndArea, terrain.go), matching the C++ relocate-time cache.
+// isOutdoors is Object::IsOutdoors (Object.h:332), the m_outdoors
+// cache ProcessPositionDataChanged stores from
+// Map::GetFullTerrainStatusForPosition (Map.cpp:2790-2812): a selected
+// WMO decides through its MOGP 0x8 bit and WMOAreaTable Flags 4/2,
+// otherwise the grid area's AREA_FLAG_INSIDE/OUTSIDE flags decide.
+// Computed at the player's current position in place of the
+// relocate-time cache.
 func (s *session) isOutdoors() bool {
-	if s == nil || s.server == nil || s.server.Data == nil {
+	if s == nil || s.server == nil || s.player == nil {
 		return true
 	}
-	area, found, areaErr := s.server.Data.Area(s.areaID)
-	if areaErr != nil || !found {
-		return true
-	}
-	return area.Flags&(areaFlagInside|areaFlagOutside) != areaFlagInside
+	return s.server.mapFullTerrainStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, terrainDefaultCollisionHeight).outdoors
 }
 
 // checkFlyCast mirrors the SPELL_AURA_FLY /

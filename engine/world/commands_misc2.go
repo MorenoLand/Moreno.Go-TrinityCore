@@ -358,8 +358,9 @@ func (s *session) gpsHyperlinkTarget(arg string) (mapID, instanceID, phase uint3
 // Deltas: zone coords fall back to world coords (no
 // WorldMapArea store — the C++ not-listed fallback), the transport
 // line is omitted (no moTransport
-// map/entry/name leg), and outdoors rides the zone area flags (the
-// non-WMO fallback twin). LANG texts are TDB enUS recalls (no in-tree
+// map/entry/name leg); outdoors is the target's full-terrain
+// m_outdoors twin at its position (cs_misc.cpp:272 IsOutdoors).
+// LANG texts are TDB enUS recalls (no in-tree
 // trinity_string seed), per tree convention.
 func (s *session) handleCmdGPS(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandGPS) {
@@ -418,13 +419,7 @@ func (s *session) handleCmdGPS(ctx context.Context, args []string) bool {
 		haveMMap = 1
 	}
 	if haveVMap == 1 {
-		outdoors := true
-		if s.server.Data != nil {
-			if area, found, err := s.server.Data.Area(zoneID); err == nil && found {
-				outdoors = area.Flags&(areaFlagInside|areaFlagOutside) != areaFlagInside
-			}
-		}
-		if outdoors {
+		if s.server.mapFullTerrainStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight).outdoors {
 			s.sendSysMessage("You are outdoors.") // LANG_GPS_POSITION_OUTDOORS 5042 recall
 		} else {
 			s.sendSysMessage("You are indoors.") // LANG_GPS_POSITION_INDOORS 5043 recall

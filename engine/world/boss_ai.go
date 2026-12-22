@@ -7235,7 +7235,7 @@ func (s *Server) knockbackFirstCollisionDest(tm *creatureMotion, tx, ty, tz, des
 		// Start the ray at the interpolated spline position, not the
 		// snapped destination the snapshot carries mid-flight.
 		snap.x, snap.y, snap.z = tx, ty, tz
-		snap.inWater = s.mapIsInWater(mapID, tx, ty, tz)
+		snap.inWater = s.mapUnitIsInWater(mapID, tx, ty, tz)
 		// Unit::IsUnderWater (Unit.cpp:3281-3284, MAP_ALL_LIQUIDS):
 		// the snapshot feeds PathGenerator::UpdateFilter
 		// (PathGenerator.cpp:680), which reads the Unit version.

@@ -145,8 +145,8 @@ func (s *session) updateLiquidSpell(ctx context.Context) {
 	// on swim transitions and liquid-cell changes; the swap itself is a
 	// no-op unless the liquid changed.
 	var curEntry uint32
-	if status, data := s.server.mapLiquidStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, s.playerLiquidCollisionHeight()); status&(liquidStatusInWater|liquidStatusUnderWater) != 0 {
-		curEntry = data.entry
+	if terrainStatus := s.server.mapFullTerrainStatus(s.player.Map, s.player.X, s.player.Y, s.player.Z, liquidTypeAll, s.playerLiquidCollisionHeight()); terrainStatus.liquidStatus&(liquidStatusInWater|liquidStatusUnderWater) != 0 {
+		curEntry = terrainStatus.liquidInfo.entry
 	}
 	if curEntry == s.lastLiquidEntry {
 		return

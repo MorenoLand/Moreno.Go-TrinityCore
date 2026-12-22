@@ -571,10 +571,11 @@ type terrainModel struct {
 	Groups []terrainGroup
 }
 type terrainWMOHit struct {
-	Root   uint32
-	ADT    uint16
-	Group  uint32
-	Ground float32
+	Root      uint32
+	ADT       uint16
+	Group     uint32
+	Ground    float32
+	MogpFlags uint32
 }
 
 type spellAreaRule struct {
@@ -1649,7 +1650,7 @@ func terrainModelHit(spawn terrainSpawn, model *terrainModel, point terrainVecto
 		}
 		world := terrainWorldPoint(spawn, terrainAdd(origin, terrainVector{0, 0, float32(-bestDistance)}))
 		if !found || world.Z > best.Ground {
-			best.Group, best.Ground, found = group.ID, world.Z, true
+			best.Group, best.Ground, best.MogpFlags, found = group.ID, world.Z, group.Flags, true
 		}
 	}
 	return best, found
@@ -2028,55 +2029,248 @@ func (s *Server) worldObjectFloorZ(mapID uint32, x, y, z, collisionHeight float3
 	return s.mapHeight(mapID, x, y, z+collisionHeight, true, terrainDefaultHeightSearch)
 }
 
-// mapStaticFloorZ is the m_staticFloorZ twin (WorldObject::GetFloorZ's first
-// leg, Object.cpp:3647-3652): the floorZ selection of
-// Map::GetFullTerrainStatusForPosition (Map.cpp:2761-2779) as stored by
-// WorldObject::ProcessPositionDataChanged (Object.cpp:1102) — refreshed on
-// every Unit::UpdatePosition (Unit.cpp:13420) and on CreatureRelocation
-// (Map.cpp:1138), so it is the current-position floor, not a spawn cache.
-// The .map grid height counts when z sits no more than the ground tolerance
-// below it; the static-VMAP floor (VMapManager2::getAreaAndLiquidData,
-// VMapManager2.cpp:282-313 — the enclosing WMO's ground, WMO-only per
-// ModelInstance::GetLocationInfo, ModelInstance.cpp:110-112, "M2 files
-// don't contain area info") replaces it when z sits below the grid surface
-// or the WMO floor is higher. It differs from mapHeight (Map::GetHeight,
-// Map.cpp:2489-2527) in the vmap leg — the enclosing-model ground here
-// (terrainModelHit, the WMO-interior area-query twin, +0.1 lift included)
-// versus the bounded ray over WMO and M2 alike there — and in selection:
-// nearer-to-z never wins here. The dynamic-tree leg (dynData.floorZ,
-// Map.cpp:2774-2779; GetGameObjectFloor, Map.h:576) is not modeled: Go has
-// no dynamic GO collision tree (mapVMapHeight comment above). A
-// VMAP_DISABLE_LIQUIDSTATUS row (VMapManager2.cpp:284-293) leaves the vmap
-// floor at z — the early return skips the tree lookup entirely. The second
-// INVALID_HEIGHT sentinel, which callers must not use as a Z.
-func (s *Server) mapStaticFloorZ(mapID uint32, x, y, z float32) (float32, bool) {
-	floorZ := terrainInvalidHeight
-	gridHeight := terrainInvalidHeight
-	if h, ok := s.mapGridHeight(mapID, x, y); ok {
-		gridHeight = h
-	}
-	if gridHeight > terrainInvalidHeight && z >= gridHeight-terrainGroundTolerance {
-		floorZ = gridHeight
+// fullTerrainStatus is PositionFullTerrainStatus (Map.h:173-189) as
+// Map::GetFullTerrainStatusForPosition fills it: the resolved area, the
+// selected floor, outdoors, and the liquid status with its data when
+// liquidInfo is set (the C++ Optional<LiquidData>).
+type fullTerrainStatus struct {
+	areaID       uint32
+	floorZ       float32
+	outdoors     bool
+	liquidStatus uint32
+	liquidInfo   liquidData
+	liquidOK     bool
+}
+
+// vmapAreaLiquidData is VMAP::AreaAndLiquidData (IVMapManager.h:53-72)
+// from the static tree: floorZ starts at VMAP_INVALID_HEIGHT, areaInfo
+// carries the hit group's root/ADT/group triple and MOGP flags, and
+// liquidInfo the group's liquid type and world-space level.
+type vmapAreaLiquidData struct {
+	floorZ      float32
+	areaInfo    bool
+	root        uint32
+	adt         uint16
+	group       uint32
+	mogpFlags   uint32
+	liquidInfo  bool
+	liquidType  uint32
+	liquidLevel float32
+}
+
+// mapVMapHit is the single tile's static-tree location query shared by
+// GetLiquidLevel and getAreaAndLiquidData: WMO spawns only, the highest
+// triangle hit below the point winning (terrainModelHit).
+func (s *Server) mapVMapHit(mapID uint32, x, y, z float32) (terrainSpawn, *terrainModel, terrainWMOHit, bool) {
+	if s == nil || s.terrainTiles == nil || s.terrainModels == nil {
+		return terrainSpawn{}, nil, terrainWMOHit{}, false
 	}
 	tileX := int(float64(x)/terrainGridSize + terrainCenterGrid)
 	tileY := int(float64(y)/terrainGridSize + terrainCenterGrid)
-	vmapFloor, vmapOK := float32(0), false
-	if tileX >= 0 && tileX < 64 && tileY >= 0 && tileY < 64 {
-		point := terrainVector{terrainMapHalfSize - x, terrainMapHalfSize - y, z}
-		for _, spawn := range s.terrainTile(mapID, 63-tileX, 63-tileY) {
-			if hit, ok := terrainModelHit(spawn, s.terrainModel(spawn.Name), point); ok && (!vmapOK || hit.Ground > vmapFloor) {
-				vmapFloor, vmapOK = hit.Ground, true
+	if tileX < 0 || tileX >= 64 || tileY < 0 || tileY >= 64 {
+		return terrainSpawn{}, nil, terrainWMOHit{}, false
+	}
+	point := terrainVector{terrainMapHalfSize - x, terrainMapHalfSize - y, z}
+	var bestSpawn terrainSpawn
+	var bestModel *terrainModel
+	var bestHit terrainWMOHit
+	found := false
+	for _, spawn := range s.terrainTile(mapID, 63-tileX, 63-tileY) {
+		model := s.terrainModel(spawn.Name)
+		if hit, ok := terrainModelHit(spawn, model, point); ok && (!found || hit.Ground > bestHit.Ground) {
+			bestSpawn, bestModel, bestHit, found = spawn, model, hit, true
+		}
+	}
+	return bestSpawn, bestModel, bestHit, found
+}
+
+// mapVMapGroupLiquid resolves the hit group's LIQU height at the point
+// to a world-space level with the C++ no-tilt formula (model height *
+// scale + spawn Z), reporting the LiquidType.dbc entry. A group with
+// no liquid or a point outside the liquid tiles reports false
+// (GroupModel::GetLiquidLevel, WorldModel.cpp:432).
+func mapVMapGroupLiquid(spawn terrainSpawn, model *terrainModel, hit terrainWMOHit, x, y, z float32) (uint32, float32, bool) {
+	if model == nil {
+		return 0, 0, false
+	}
+	var group *terrainGroup
+	for i := range model.Groups {
+		if model.Groups[i].ID == hit.Group {
+			group = &model.Groups[i]
+			break
+		}
+	}
+	if group == nil || group.Liquid == nil {
+		return 0, 0, false
+	}
+	point := terrainVector{terrainMapHalfSize - x, terrainMapHalfSize - y, z}
+	modelHeight, ok := group.Liquid.heightAt(terrainModelPoint(spawn, point))
+	if !ok {
+		return 0, 0, false
+	}
+	scale := spawn.Scale
+	if scale == 0 {
+		scale = 1
+	}
+	return group.Liquid.Type, modelHeight*scale + spawn.Position.Z, true
+}
+
+// mapVMapAreaAndLiquidData mirrors VMapManager2::getAreaAndLiquidData
+// (VMapManager2.cpp:282-313) over the single tile's static tree. A
+// VMAP_DISABLE_LIQUIDSTATUS row leaves floorZ at z unless the area-info
+// leg finds a WMO, whose ground then replaces it, and never reports
+// liquid; otherwise the hit group's ground is floorZ, its liquid is
+// reported only when the req-type gate passes, and areaInfo is
+// suppressed by a VMAP_DISABLE_AREAFLAG row.
+func (s *Server) mapVMapAreaAndLiquidData(mapID uint32, x, y, z float32, reqLiquidType uint8) vmapAreaLiquidData {
+	data := vmapAreaLiquidData{floorZ: terrainInvalidHeight}
+	if s.vmapDisabledFor(mapID, vmapDisableLiquidStatus) {
+		data.floorZ = z
+		if hit, found := s.mapWMOAreaInfo(mapID, x, y, z); found {
+			data.floorZ = hit.Ground
+			data.areaInfo, data.root, data.adt, data.group, data.mogpFlags = true, hit.Root, hit.ADT, hit.Group, hit.MogpFlags
+		}
+		return data
+	}
+	spawn, model, hit, found := s.mapVMapHit(mapID, x, y, z)
+	if !found {
+		return data
+	}
+	data.floorZ = hit.Ground
+	if entry, level, ok := mapVMapGroupLiquid(spawn, model, hit, x, y, z); ok {
+		var flags uint32
+		if s.Data != nil {
+			if bank, bankOK := s.Data.LiquidTypeSoundBank(entry); bankOK {
+				flags = uint32(1) << bank
+			}
+		}
+		if reqLiquidType == 0 || flags&uint32(reqLiquidType) != 0 {
+			data.liquidInfo, data.liquidType, data.liquidLevel = true, entry, level
+		}
+	}
+	if !s.vmapDisabledFor(mapID, vmapDisableAreaFlag) {
+		data.areaInfo, data.root, data.adt, data.group, data.mogpFlags = true, hit.Root, hit.ADT, hit.Group, hit.MogpFlags
+	}
+	return data
+}
+
+// mapFullTerrainStatus mirrors Map::GetFullTerrainStatusForPosition
+// (Map.cpp:2740-2877) over the static tree: the floor is the grid
+// height or the enclosing WMO's ground, whichever the fuzzy gates
+// select; a selected WMO supplies area and outdoors through its
+// WMOAreaTable row (mogpFlags 0x8, Flags 4/2) and blocks grid liquid
+// in interiors (MOGP 0x2000), while no WMO (or a WMO without area
+// info) leaves the grid area, the area-flag outdoors rule, and grid
+// liquid in place; WMO liquid above the floor wins unless grid liquid
+// sits higher. The dynamic-tree leg (dynData, Map.cpp:2750,2774-2779)
+// is not modeled: Go has no dynamic GO collision tree.
+func (s *Server) mapFullTerrainStatus(mapID uint32, x, y, z float32, reqLiquidType uint8, collisionHeight float32) fullTerrainStatus {
+	if s == nil {
+		return fullTerrainStatus{floorZ: terrainInvalidHeight, outdoors: true, liquidStatus: liquidStatusNoWater}
+	}
+	vmapData := s.mapVMapAreaAndLiquidData(mapID, x, y, z, reqLiquidType)
+	gridAreaID, _ := s.mapAreaID(mapID, x, y)
+	gridMapHeight := terrainInvalidHeight
+	if h, ok := s.mapGridHeight(mapID, x, y); ok {
+		gridMapHeight = h
+	}
+	useGridLiquid := true
+	data := fullTerrainStatus{floorZ: terrainInvalidHeight, outdoors: true, liquidStatus: liquidStatusNoWater}
+	if gridMapHeight > terrainInvalidHeight && g3dFuzzyGe(z, gridMapHeight-terrainGroundTolerance) {
+		data.floorZ = gridMapHeight
+	}
+	wmoData := false
+	if vmapData.floorZ > terrainInvalidHeight &&
+		g3dFuzzyGe(z, vmapData.floorZ-terrainGroundTolerance) &&
+		(g3dFuzzyLt(z, gridMapHeight-terrainGroundTolerance) || vmapData.floorZ > gridMapHeight) {
+		data.floorZ = vmapData.floorZ
+		wmoData = true
+	}
+	if wmoData {
+		if vmapData.areaInfo {
+			data.outdoors = vmapData.mogpFlags&0x8 != 0
+			if s.Data != nil {
+				if wmoAreaID, wmoFlags, found, err := s.Data.WMOAreaEntry(int32(vmapData.root), int32(vmapData.adt), int32(vmapData.group)); err == nil && found {
+					data.areaID = wmoAreaID
+					if wmoFlags&4 != 0 {
+						data.outdoors = true
+					} else if wmoFlags&2 != 0 {
+						data.outdoors = false
+					}
+				}
+			}
+			if data.areaID == 0 {
+				data.areaID = gridAreaID
+			}
+			useGridLiquid = vmapData.mogpFlags&0x2000 == 0
+		}
+	} else {
+		data.areaID = gridAreaID
+		if s.Data != nil {
+			if area, found, err := s.Data.Area(data.areaID); err == nil && found {
+				data.outdoors = area.Flags&(areaFlagInside|areaFlagOutside) != areaFlagInside
 			}
 		}
 	}
-	if s.vmapDisabledFor(mapID, vmapDisableLiquidStatus) {
-		vmapFloor, vmapOK = z, true
+	if data.areaID == 0 && s.Data != nil {
+		if mapEntry, ok, err := s.Data.Map(mapID); err == nil && ok {
+			data.areaID = mapEntry.AreaTableID
+		}
 	}
-	if vmapOK && vmapFloor > terrainInvalidHeight &&
-		z >= vmapFloor-terrainGroundTolerance &&
-		(z < gridHeight-terrainGroundTolerance || vmapFloor > gridHeight) {
-		floorZ = vmapFloor
+	if wmoData && vmapData.liquidInfo && vmapData.liquidLevel > vmapData.floorZ {
+		entry := vmapData.liquidType
+		if mapID == 530 && entry == 2 {
+			entry = 15
+		}
+		var bank uint32
+		if s.Data != nil {
+			bank, _ = s.Data.LiquidTypeSoundBank(entry)
+		}
+		if entry != 0 && entry < 21 {
+			if override := liquidTypeOverride(s, data.areaID, bank); override != 0 && s.Data != nil {
+				if overrideBank, ok := s.Data.LiquidTypeSoundBank(override); ok {
+					entry, bank = override, overrideBank
+				}
+			}
+		}
+		data.liquidInfo = liquidData{entry: entry, typeFlags: uint8(uint32(1) << bank), level: vmapData.liquidLevel, depthLevel: vmapData.floorZ}
+		data.liquidOK = true
+		delta := vmapData.liquidLevel - z
+		switch {
+		case delta > collisionHeight:
+			data.liquidStatus = liquidStatusUnderWater
+		case delta > 0:
+			data.liquidStatus = liquidStatusInWater
+		case delta > -0.1:
+			data.liquidStatus = liquidStatusWaterWalk
+		default:
+			data.liquidStatus = liquidStatusAboveWater
+		}
 	}
+	if useGridLiquid {
+		if gs, gd := s.mapGridLiquidStatus(mapID, x, y, z, reqLiquidType, collisionHeight); gs != liquidStatusNoWater && (!wmoData || gd.level > vmapData.floorZ) {
+			if mapID == 530 && gd.entry == 2 {
+				gd.entry = 15
+			}
+			data.liquidInfo, data.liquidOK, data.liquidStatus = gd, true, gs
+		}
+	}
+	return data
+}
+
+// mapStaticFloorZ is the m_staticFloorZ twin (WorldObject::GetFloorZ's
+// first leg, Object.cpp:3647-3652): the floorZ of
+// Map::GetFullTerrainStatusForPosition (Map.cpp:2761-2779) as stored by
+// WorldObject::ProcessPositionDataChanged (Object.cpp:1102) — refreshed
+// on every Unit::UpdatePosition and on CreatureRelocation, so it is the
+// current-position floor, not a spawn cache. It differs from mapHeight
+// (Map::GetHeight, Map.cpp:2489-2527) in the vmap leg — the
+// enclosing-WMO ground here versus the bounded ray over WMO and M2
+// alike there — and in selection: nearer-to-z never wins here. The
+// second return is false for the INVALID_HEIGHT sentinel, which
+// callers must not use as a Z.
+func (s *Server) mapStaticFloorZ(mapID uint32, x, y, z float32) (float32, bool) {
+	floorZ := s.mapFullTerrainStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight).floorZ
 	if floorZ <= terrainInvalidHeight {
 		return 0, false
 	}
@@ -2089,6 +2283,7 @@ func (s *Server) mapStaticFloorZ(mapID uint32, x, y, z float32) (float32, bool) 
 // hit group's MOGP flags, and the entry's SoundBank for the req-type gate
 // (GetLiquidFlags, DBCStores.cpp:871-877: 1 << SoundBank, 0 unresolved).
 type vmapLiquid struct {
+	hit       bool
 	level     float32
 	ground    float32
 	entry     uint32
@@ -2098,70 +2293,33 @@ type vmapLiquid struct {
 }
 
 // mapVMapLiquidStatus is the vmap leg of Map::GetLiquidStatus
-// (Map.cpp:2649-2671): the single tile's static tree, WMO spawns only, the
-// ground group picked the same way as the WMO-interior area query (the
-// highest triangle hit below the point), the group's LIQU height in model
-// space converted with the C++ no-tilt formula (model height * scale +
-// spawn Z), and the req-type gate applied to the hit type. A hit group
-// with no liquid, a point outside the liquid tiles, a disabled tile, or a
-// failed req gate all read as no vmap liquid, exactly as C++ returning
-// false from GetLiquidLevel leaves the Map-level ground at INVALID_HEIGHT
-// and grid liquid enabled.
+// (Map.cpp:2649-2671) via VMapManager2::GetLiquidLevel
+// (VMapManager2.cpp:254-280): the single tile's static tree, WMO
+// spawns only, the highest triangle hit below the point, and the
+// req-type gate applied to the hit type. GetLiquidLevel writes the
+// ground (and type/MOGP flags) before its req-type and liquid-level
+// false returns, so a hit group with no liquid, a point outside the
+// liquid tiles, or a failed req gate still reports hit with the
+// ground set — the Map-level grid leg must then beat that ground —
+// while a disabled tile or no hit leaves the ground at
+// INVALID_HEIGHT. Grid liquid stays enabled on every false return.
 func (s *Server) mapVMapLiquidStatus(mapID uint32, x, y, z float32, reqLiquidType uint8) (vmapLiquid, bool) {
-	if s == nil || s.terrainTiles == nil || s.terrainModels == nil {
-		return vmapLiquid{}, false
-	}
 	// VMapManager2::GetLiquidLevel (VMapManager2.cpp:256-257): a
-	// VMAP_DISABLE_LIQUIDSTATUS row makes the vmap leg report no liquid,
-	// leaving the Map-level ground at INVALID_HEIGHT and grid liquid enabled.
+	// VMAP_DISABLE_LIQUIDSTATUS row makes the vmap leg report nothing.
 	if s.vmapDisabledFor(mapID, vmapDisableLiquidStatus) {
 		return vmapLiquid{}, false
 	}
-	tileX := int(float64(x)/terrainGridSize + terrainCenterGrid)
-	tileY := int(float64(y)/terrainGridSize + terrainCenterGrid)
-	if tileX < 0 || tileX >= 64 || tileY < 0 || tileY >= 64 {
+	spawn, model, hit, found := s.mapVMapHit(mapID, x, y, z)
+	if !found {
 		return vmapLiquid{}, false
 	}
-	point := terrainVector{terrainMapHalfSize - x, terrainMapHalfSize - y, z}
-	var bestSpawn terrainSpawn
-	var bestModel *terrainModel
-	var bestHit terrainWMOHit
-	found := false
-	for _, spawn := range s.terrainTile(mapID, 63-tileX, 63-tileY) {
-		hit, ok := terrainModelHit(spawn, s.terrainModel(spawn.Name), point)
-		if ok && (!found || hit.Ground > bestHit.Ground) {
-			bestSpawn, bestModel, bestHit, found = spawn, s.terrainModel(spawn.Name), hit, true
+	out := vmapLiquid{hit: true, ground: hit.Ground, mogpFlags: hit.MogpFlags}
+	entry, level, ok := mapVMapGroupLiquid(spawn, model, hit, x, y, z)
+	if ok {
+		out.entry, out.level = entry, level
+		if s.Data != nil {
+			out.soundBank, out.soundOK = s.Data.LiquidTypeSoundBank(entry)
 		}
-	}
-	if !found || bestModel == nil {
-		return vmapLiquid{}, false
-	}
-	var group *terrainGroup
-	for i := range bestModel.Groups {
-		if bestModel.Groups[i].ID == bestHit.Group {
-			group = &bestModel.Groups[i]
-			break
-		}
-	}
-	if group == nil || group.Liquid == nil {
-		return vmapLiquid{}, false
-	}
-	modelHeight, ok := group.Liquid.heightAt(terrainModelPoint(bestSpawn, point))
-	if !ok {
-		return vmapLiquid{}, false
-	}
-	scale := bestSpawn.Scale
-	if scale == 0 {
-		scale = 1
-	}
-	out := vmapLiquid{
-		level:     modelHeight*scale + bestSpawn.Position.Z,
-		ground:    bestHit.Ground,
-		entry:     group.Liquid.Type,
-		mogpFlags: group.Flags,
-	}
-	if s.Data != nil {
-		out.soundBank, out.soundOK = s.Data.LiquidTypeSoundBank(group.Liquid.Type)
 	}
 	if reqLiquidType != 0 {
 		var flags uint32
@@ -2169,53 +2327,64 @@ func (s *Server) mapVMapLiquidStatus(mapID uint32, x, y, z float32, reqLiquidTyp
 			flags = uint32(1) << out.soundBank
 		}
 		if flags&uint32(reqLiquidType) == 0 {
-			return vmapLiquid{}, false
+			return out, false
 		}
+	}
+	if !ok {
+		return out, false
 	}
 	return out, true
 }
 
-// mapLiquidStatus mirrors Map::GetLiquidStatus (Map.cpp:2649-2740): the
-// vmap leg first, grid liquid skipped inside WMO interiors (MOGP flag
-// 0x2000, Map.cpp:2543-2546), the vmap data arm (530 entry-2-to-15 quirk,
-// the WMO-aware area LiquidTypeID override for entries under 21, the
-// type_flags 1 << SoundBank with 0 for an unresolved entry, and the
-// collision-height delta thresholds), and the grid leg overriding only
-// when its level exceeds the vmap ground. The fuzzy-epsilon on the
-// ground-tolerance gate is ignored, the mapHeight precedent.
+// mapLiquidStatus mirrors Map::GetLiquidStatus (Map.cpp:2649-2738):
+// the vmap leg first, grid liquid skipped inside WMO interiors (MOGP
+// flag 0x2000, Map.cpp:2543-2546) only when vmap liquid resolves, the
+// fuzzyGe ground-tolerance gate, the vmap data arm (the 530
+// entry-2-to-15 quirk applied before the SoundBank lookup and the
+// WMO-aware area LiquidTypeID override for entries under 21,
+// type_flags 1 << SoundBank with bank 0 for an unresolved entry, and
+// the collision-height delta thresholds), and the grid leg overriding
+// only when its level exceeds the vmap ground — including the ground
+// a failed vmap leg still reported.
 func (s *Server) mapLiquidStatus(mapID uint32, x, y, z float32, reqLiquidType uint8, collisionHeight float32) (uint32, liquidData) {
 	result := liquidStatusNoWater
 	out := liquidData{}
 	ground := terrainInvalidHeight
 	useGrid := true
-	if vmap, ok := s.mapVMapLiquidStatus(mapID, x, y, z, reqLiquidType); ok {
-		useGrid = vmap.mogpFlags&0x2000 == 0
+	if vmap, ok := s.mapVMapLiquidStatus(mapID, x, y, z, reqLiquidType); vmap.hit {
 		ground = vmap.ground
-		if vmap.level > vmap.ground && z >= vmap.ground-terrainGroundTolerance {
-			entry, bank := vmap.entry, vmap.soundBank
-			if entry != 0 && entry < 21 && s != nil && s.Data != nil {
-				if _, areaID := s.zoneAndAreaID(mapID, x, y, z, 0); areaID != 0 {
-					if override := liquidTypeOverride(s, areaID, bank); override != 0 {
-						if overrideBank, ok := s.Data.LiquidTypeSoundBank(override); ok {
-							entry, bank = override, overrideBank
+		if ok {
+			useGrid = vmap.mogpFlags&0x2000 == 0
+			if vmap.level > vmap.ground && g3dFuzzyGe(z, vmap.ground-terrainGroundTolerance) {
+				entry := vmap.entry
+				if mapID == 530 && entry == 2 {
+					entry = 15
+				}
+				var bank uint32
+				if s.Data != nil {
+					bank, _ = s.Data.LiquidTypeSoundBank(entry)
+				}
+				if entry != 0 && entry < 21 && s.Data != nil {
+					if _, areaID := s.zoneAndAreaID(mapID, x, y, z, 0); areaID != 0 {
+						if override := liquidTypeOverride(s, areaID, bank); override != 0 {
+							if overrideBank, overrideOK := s.Data.LiquidTypeSoundBank(override); overrideOK {
+								entry, bank = override, overrideBank
+							}
 						}
 					}
 				}
-			}
-			if mapID == 530 && entry == 2 {
-				entry = 15
-			}
-			out = liquidData{entry: entry, typeFlags: uint8(uint32(1) << bank), level: vmap.level, depthLevel: vmap.ground}
-			delta := vmap.level - z
-			switch {
-			case delta > collisionHeight:
-				return liquidStatusUnderWater, out
-			case delta > 0:
-				return liquidStatusInWater, out
-			case delta > -0.1:
-				return liquidStatusWaterWalk, out
-			default:
-				result = liquidStatusAboveWater
+				out = liquidData{entry: entry, typeFlags: uint8(uint32(1) << bank), level: vmap.level, depthLevel: vmap.ground}
+				delta := vmap.level - z
+				switch {
+				case delta > collisionHeight:
+					return liquidStatusUnderWater, out
+				case delta > 0:
+					return liquidStatusInWater, out
+				case delta > -0.1:
+					return liquidStatusWaterWalk, out
+				default:
+					result = liquidStatusAboveWater
+				}
 			}
 		}
 	}
@@ -2884,7 +3053,7 @@ func (s *Server) mapGridLiquidStatus(mapID uint32, x, y, z float32, reqLiquidTyp
 // the entry's SoundBank slot, falling back to the parent area when the
 // area override is zero. Zero means no override.
 func liquidTypeOverride(s *Server, areaID uint32, soundBank uint32) uint32 {
-	if s == nil || s.Data == nil {
+	if s == nil || s.Data == nil || soundBank >= 4 {
 		return 0
 	}
 	area, found, err := s.Data.Area(areaID)
@@ -2918,15 +3087,25 @@ func (s *Server) mapIsUnderWater(mapID uint32, x, y, z float32) bool {
 	return status&liquidStatusUnderWater != 0
 }
 
-// mapUnitIsUnderWater mirrors Unit::IsUnderWater (Unit.cpp:3281-3284): the
-// unit's cached liquid status, computed over MAP_ALL_LIQUIDS — under water
-// in lava or slime as well as water and ocean. It differs from
-// Map::IsUnderWater (Map.cpp:2919-2922), which queries water and ocean
-// only: the Lua IsUnderWater binding calls the Unit version
-// (UnitMethods.h:460-463), and PathGenerator::UpdateFilter
-// (PathGenerator.cpp:680) reads it too.
+// mapUnitIsInWater mirrors Unit::IsInWater (Unit.cpp:3276-3279): the
+// unit's cached liquid status (m_liquidStatus, stored by
+// ProcessPositionDataChanged from GetFullTerrainStatusForPosition)
+// over MAP_ALL_LIQUIDS, in or under water. Computed at the position
+// in place of the relocate-time cache, at the default collision
+// height the cache's unit-specific value approximates here.
+func (s *Server) mapUnitIsInWater(mapID uint32, x, y, z float32) bool {
+	status := s.mapFullTerrainStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight).liquidStatus
+	return status&(liquidStatusInWater|liquidStatusUnderWater) != 0
+}
+
+// mapUnitIsUnderWater mirrors Unit::IsUnderWater (Unit.cpp:3281-3284):
+// the same cached status — under water in lava or slime as well as
+// water and ocean. It differs from Map::IsUnderWater
+// (Map.cpp:2919-2922), which queries water and ocean only: the Lua
+// IsUnderWater binding calls the Unit version (UnitMethods.h:460-463),
+// and PathGenerator::UpdateFilter (PathGenerator.cpp:680) reads it too.
 func (s *Server) mapUnitIsUnderWater(mapID uint32, x, y, z float32) bool {
-	status, _ := s.mapLiquidStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight)
+	status := s.mapFullTerrainStatus(mapID, x, y, z, liquidTypeAll, terrainDefaultCollisionHeight).liquidStatus
 	return status&liquidStatusUnderWater != 0
 }
 

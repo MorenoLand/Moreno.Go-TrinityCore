@@ -1049,7 +1049,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 				return nil, err
 			}
 		}
-		if s.server.mapIsInWater(state.Map, state.X, state.Y, state.Z) {
+		if s.server.mapUnitIsInWater(state.Map, state.X, state.Y, state.Z) {
 			return []any{swim}, nil
 		}
 		return []any{walk || fly}, nil
@@ -1197,7 +1197,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		return nil, nil
 	}
 	// IsInWater/IsUnderWater are Unit::IsInWater/IsUnderWater
-	// (Unit.cpp:3276-3284) via the grid-leg liquid status, over the
+	// (Unit.cpp:3276-3284) via the full-terrain liquid status, over the
 	// builder's live-motion snapshot coords like its other reads.
 	// IsUnderWater reads the Unit version (MAP_ALL_LIQUIDS, lava and
 	// slime included), not the Map::IsUnderWater water-and-ocean-only
@@ -1206,7 +1206,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		if s == nil || s.server == nil {
 			return false
 		}
-		return s.server.mapIsInWater(state.Map, state.X, state.Y, state.Z)
+		return s.server.mapUnitIsInWater(state.Map, state.X, state.Y, state.Z)
 	})
 	methods["IsUnderWater"] = luaNoArgs(func() any {
 		if s == nil || s.server == nil {

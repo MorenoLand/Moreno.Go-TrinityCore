@@ -17,7 +17,7 @@ type Store struct {
 	mu          sync.RWMutex
 	files       map[string]*dbc.File
 	wmoAreaOnce sync.Once
-	wmoAreas    map[wmoAreaKey]uint32
+	wmoAreas    map[wmoAreaKey]wmoAreaEntry
 	wmoAreaErr  error
 
 	taxiOnce sync.Once
@@ -72,6 +72,14 @@ func CalculateCollisionHeight(mounted bool, objectScale, mountHeight, modelScale
 }
 
 type wmoAreaKey struct{ root, adt, group int32 }
+
+// wmoAreaEntry is WMOAreaTableEntry's AreaTableID and Flags
+// (DBCStructure.h:1874-1875); Flags drives the indoor/outdoor
+// determination in Map::GetFullTerrainStatusForPosition.
+type wmoAreaEntry struct {
+	areaID uint32
+	flags  uint32
+}
 
 const MountedFlightSpeedAura uint32 = 207
 const MapFlagDynamicDifficulty uint32 = 0x100
@@ -799,7 +807,7 @@ func (s *Store) IsDisplayMountDisallowed(displayID uint32) (bool, error) {
 
 func (s *Store) WMOArea(root, adt, group int32) (uint32, bool, error) {
 	s.wmoAreaOnce.Do(func() {
-		s.wmoAreas = make(map[wmoAreaKey]uint32)
+		s.wmoAreas = make(map[wmoAreaKey]wmoAreaEntry)
 		file, err := s.File("WMOAreaTable")
 		if err != nil {
 			s.wmoAreaErr = err
@@ -813,17 +821,29 @@ func (s *Store) WMOArea(root, adt, group int32) (uint32, bool, error) {
 			wmoID, wmoErr := record.Int32(1)
 			nameSetID, nameErr := record.Int32(2)
 			groupID, groupErr := record.Int32(3)
+			flags, flagsErr := record.Uint32(9)
 			areaID, areaErr := record.Uint32(10)
-			if wmoErr == nil && nameErr == nil && groupErr == nil && areaErr == nil && areaID != 0 {
-				s.wmoAreas[wmoAreaKey{root: wmoID, adt: nameSetID, group: groupID}] = areaID
+			if wmoErr == nil && nameErr == nil && groupErr == nil && flagsErr == nil && areaErr == nil {
+				s.wmoAreas[wmoAreaKey{root: wmoID, adt: nameSetID, group: groupID}] = wmoAreaEntry{areaID: areaID, flags: flags}
 			}
 		}
 	})
 	if s.wmoAreaErr != nil {
 		return 0, false, s.wmoAreaErr
 	}
-	areaID, found := s.wmoAreas[wmoAreaKey{root: root, adt: adt, group: group}]
-	return areaID, found, nil
+	entry, found := s.wmoAreas[wmoAreaKey{root: root, adt: adt, group: group}]
+	return entry.areaID, found, nil
+}
+
+// WMOAreaEntry is GetWMOAreaTableEntryByTripple (DBCStores.cpp:706-713):
+// the WMOAreaTable row for a root/ADT/group triple, including rows whose
+// AreaTableID is zero, whose Flags still govern outdoors.
+func (s *Store) WMOAreaEntry(root, adt, group int32) (uint32, uint32, bool, error) {
+	areaID, found, err := s.WMOArea(root, adt, group)
+	if err != nil || !found {
+		return areaID, 0, found, err
+	}
+	return areaID, s.wmoAreas[wmoAreaKey{root: root, adt: adt, group: group}].flags, true, nil
 }
 
 func (s *Store) Race(id uint32) (Race, bool, error) {

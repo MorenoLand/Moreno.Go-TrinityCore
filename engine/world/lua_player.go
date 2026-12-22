@@ -2371,16 +2371,15 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.clearPlayerCooldowns()
 		return []any{}, nil
 	}
-	// IsInWater is Unit::IsInWater (Unit.cpp:3276-3279): the liquid
-	// status IN_WATER|UNDER_WATER over all liquid types, not the client
-	// swim flag — a wading player is in water without swimming, and a
-	// swimming-flagged player over vmap-only water is not by the grid
-	// leg. Same grid-leg limitation as IsUnderWater below.
+	// IsInWater is Unit::IsInWater (Unit.cpp:3276-3279): the cached
+	// full-terrain liquid status IN_WATER|UNDER_WATER over all liquid
+	// types, not the client swim flag — a wading player is in water
+	// without swimming.
 	methods["IsInWater"] = luaNoArgs(func() any {
 		if s == nil || s.player == nil || s.server == nil {
 			return false
 		}
-		return s.server.mapIsInWater(s.player.Map, s.player.X, s.player.Y, s.player.Z)
+		return s.server.mapUnitIsInWater(s.player.Map, s.player.X, s.player.Y, s.player.Z)
 	})
 	// IsInAccessiblePlaceFor is Unit::IsInAccessiblePlaceFor
 	// (UnitMethods.h:104, Unit.cpp:3268), the player-receiver twin
@@ -2402,7 +2401,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		if s.server.mapIsInWater(s.player.Map, s.player.X, s.player.Y, s.player.Z) {
+		if s.server.mapUnitIsInWater(s.player.Map, s.player.X, s.player.Y, s.player.Z) {
 			return []any{swim}, nil
 		}
 		return []any{walk || fly}, nil

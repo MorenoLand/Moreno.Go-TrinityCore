@@ -2587,14 +2587,9 @@ func (s *session) exploreArea(ctx context.Context, areaID uint32) {
 	// Player::CheckAreaExploreAndOutdoor (Player.cpp:6541-6542): a player who
 	// is not outdoors sheds OUTDOORS_ONLY auras (mounts) every position
 	// update, even in already-explored areas — this arm runs ahead of the
-	// area-exploration below, against the freshly resolved areaID (s.areaID
-	// is not updated until after exploreArea returns). The vmap indoorCheck
-	// config has no Go model; area flags are the non-WMO fallback.
-	outdoors := true
-	if area, found, areaErr := s.server.Data.Area(areaID); areaErr == nil && found {
-		outdoors = area.Flags&(areaFlagInside|areaFlagOutside) != areaFlagInside
-	}
-	if !outdoors {
+	// area-exploration below. The vmap indoorCheck config has no Go
+	// model; outdoors is the full-terrain m_outdoors twin (isOutdoors).
+	if !s.isOutdoors() {
 		s.removeAurasWithAttribute(spellAttr0OutdoorsOnly)
 	}
 	areaBit, explorationLevel, found, err := s.server.Data.AreaTableInfo(areaID)

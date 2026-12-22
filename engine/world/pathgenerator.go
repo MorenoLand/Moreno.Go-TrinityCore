@@ -305,7 +305,7 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 		snap.collisionHeight = h
 	}
 	if srv != nil {
-		snap.inWater = srv.mapIsInWater(m.Map, m.X, m.Y, m.Z)
+		snap.inWater = srv.mapUnitIsInWater(m.Map, m.X, m.Y, m.Z)
 		// Unit::IsUnderWater (Unit.cpp:3281-3284, MAP_ALL_LIQUIDS):
 		// the snapshot feeds PathGenerator::UpdateFilter
 		// (PathGenerator.cpp:680), which reads the Unit version.
@@ -353,7 +353,7 @@ func newPlayerPathSource(sess *session) pathGeneratorSource {
 		snap.hoverOffset = 1.0
 	}
 	if sess.server != nil {
-		snap.inWater = sess.server.mapIsInWater(p.Map, p.X, p.Y, p.Z)
+		snap.inWater = sess.server.mapUnitIsInWater(p.Map, p.X, p.Y, p.Z)
 		// Unit::IsUnderWater (Unit.cpp:3281-3284, MAP_ALL_LIQUIDS):
 		// the snapshot feeds PathGenerator::UpdateFilter
 		// (PathGenerator.cpp:680), which reads the Unit version.

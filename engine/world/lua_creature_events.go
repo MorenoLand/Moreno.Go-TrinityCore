@@ -1552,7 +1552,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{inCombat}, nil
 	}
 	// IsInWater/IsUnderWater are Unit::IsInWater/IsUnderWater
-	// (Unit.cpp:3276-3284) via the grid-leg liquid status, the
+	// (Unit.cpp:3276-3284) via the full-terrain liquid status, the
 	// handler-creature twins of the player methods in lua_player.go:
 	// live motion coords under motionMu. IsUnderWater reads the Unit
 	// version (MAP_ALL_LIQUIDS, lava and slime included), not the
@@ -1561,7 +1561,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		mapID, x, y, z := motion.Map, motion.X, motion.Y, motion.Z
 		s.motionMu.Unlock()
-		return []any{s.mapIsInWater(mapID, x, y, z)}, nil
+		return []any{s.mapUnitIsInWater(mapID, x, y, z)}, nil
 	}
 	methods["IsUnderWater"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
@@ -10004,7 +10004,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		if s.mapIsInWater(mapID, x, y, z) {
+		if s.mapUnitIsInWater(mapID, x, y, z) {
 			return []any{swim}, nil
 		}
 		return []any{walk || fly}, nil
