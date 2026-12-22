@@ -112,6 +112,10 @@ const (
 	unitFieldRangedAttackPowerMultiplier          = 128
 	unitFieldMinRangedDamage                      = 129
 	unitFieldMaxRangedDamage                      = 130
+	unitFieldPowerRegenFlat                       = 40   // UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER = OBJECT_END + 0x22 (UpdateFields.h:112), mana slot
+	unitFieldPowerRegenInterrupted                = 47   // UNIT_FIELD_POWER_REGEN_INTERRUPTED_FLAT_MODIFIER = OBJECT_END + 0x29 (UpdateFields.h:113), mana slot
+	unitFieldPowerCostModifier                    = 131  // 131..137 UNIT_FIELD_POWER_COST_MODIFIER = OBJECT_END + 0x7D (UpdateFields.h:170), PRIVATE|OWNER
+	unitFieldPowerCostMultiplier                  = 138  // 138..144 UNIT_FIELD_POWER_COST_MULTIPLIER = OBJECT_END + 0x84 (UpdateFields.h:171), PRIVATE|OWNER
 	playerCharacterPoints1                        = 1020 // Free talent points
 	playerCharacterPoints2                        = 1021
 	playerBlockPercentage                         = 1024
@@ -4797,6 +4801,59 @@ func freeTalentPoints(state *playerState, rate float64) uint32 {
 	return 0
 }
 
+// powerCostDisplayFields mirrors the UNIT_FIELD_POWER_COST_MODIFIER /
+// UNIT_FIELD_POWER_COST_MULTIPLIER display accumulators: AuraEffect::
+// HandleModPowerCost (SpellAuraEffects.cpp:4259-4269) ApplyModInt32Values
+// every live SPELL_AURA_MOD_POWER_COST_SCHOOL (73) amount into each school
+// slot its misc mask carries, and HandleModPowerCostPCT (:4246-4257)
+// ApplyModSignedFloatValues CalculatePct(1.0f, amount) per
+// SPELL_AURA_MOD_POWER_COST_SCHOOL_PCT (72) effect — raw per-application
+// sums with no same-effect gating and no clamp on either leg
+// (Object.cpp:781-793). The CalcPowerCost readers fold gated instead
+// (spells.go), a pre-existing delta; the wire fields carry the raw sums.
+func powerCostDisplayFields(runtime *session) (modifier [7]int32, multiplier [7]float32) {
+	if runtime == nil {
+		return modifier, multiplier
+	}
+	for school := 0; school < 7; school++ {
+		for _, amount := range runtime.rawAuraAmountsByMiscMask(spellAuraModPowerCostSchool, 1<<uint(school)) {
+			modifier[school] += amount
+		}
+		for _, amount := range runtime.rawAuraAmountsByMiscMask(spellAuraModPowerCostSchoolPct, 1<<uint(school)) {
+			multiplier[school] += float32(amount) / 100.0
+		}
+	}
+	return modifier, multiplier
+}
+
+// manaRegenDisplayFields mirrors Player::UpdateManaRegen's two
+// SetStatFloatValue writes (StatSystem.cpp:932-934): the flat modifier is
+// the mp5-per-second term plus the spirit term (sqrt(Intellect) *
+// OCTRegenMPPerSpirit, scaled by the 110 misc-mana multiplier), the
+// interrupted modifier swaps the spirit term for its 134 interrupt
+// percentage. SetStatFloatValue (Object.cpp:756-762) clamps both at 0.
+// The low-level regen multiplier lives in Regenerate's rate, not in these
+// fields, so it stays out.
+func manaRegenDisplayFields(runtime *session, state *playerState) (flat, interrupted float32) {
+	if runtime == nil || state == nil || runtime.server == nil {
+		return 0, 0
+	}
+	spiritMult, mp5PerSec, interruptPct := runtime.auraManaRegenTerms()
+	mp5PerSec += float32(state.ItemManaRegenBonus) / 5.0
+	spiritTerm := float32(math.Sqrt(float64(state.Stats[3])) *
+		runtime.server.octRegenMPPerSpt(uint32(state.Class), uint32(state.Level), float64(state.Stats[4])) *
+		float64(spiritMult))
+	flat = mp5PerSec + spiritTerm
+	if flat < 0 {
+		flat = 0
+	}
+	interrupted = mp5PerSec + spiritTerm*float32(interruptPct)/100.0
+	if interrupted < 0 {
+		interrupted = 0
+	}
+	return flat, interrupted
+}
+
 func (s *Server) buildPlayerUpdateForTarget(state playerState, targetSelf bool) (*protocol.Packet, error) {
 	return s.buildPlayerUpdateForRecipient(state, targetSelf, false, s.playerSessionForGUID(state.GUID), nil)
 }
@@ -5188,10 +5245,19 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	values[unitFieldMinDamage] = math.Float32bits(minDmg)
 	values[unitFieldMaxDamage] = math.Float32bits(maxDmg)
-	values[unitFieldMinOffhandDamage] = math.Float32bits(applyDmgAuras(state.MinOffhandDamage-state.MinOffhandSecondDamage, dmgFlatOff, dmgPctOff) + state.MinOffhandSecondDamage)
-	values[unitFieldMaxOffhandDamage] = math.Float32bits(applyDmgAuras(state.MaxOffhandDamage-state.MaxOffhandSecondDamage, dmgFlatOff, dmgPctOff) + state.MaxOffhandSecondDamage)
-	values[unitFieldMinRangedDamage] = math.Float32bits(applyDmgAuras(state.MinRangedDamage, dmgFlatRanged, dmgPctRanged))
-	values[unitFieldMaxRangedDamage] = math.Float32bits(applyDmgAuras(state.MaxRangedDamage, dmgFlatRanged, dmgPctRanged))
+	// Unit::UpdateDamagePhysical (StatSystem.cpp:79-88) writes all six
+	// ranges through SetStatFloatValue (Object.cpp:756-762), clamping a
+	// negative total at 0; the main-hand pair above keeps its 1.0 floor.
+	statFloat := func(v float32) uint32 {
+		if v < 0 {
+			v = 0
+		}
+		return math.Float32bits(v)
+	}
+	values[unitFieldMinOffhandDamage] = statFloat(applyDmgAuras(state.MinOffhandDamage-state.MinOffhandSecondDamage, dmgFlatOff, dmgPctOff) + state.MinOffhandSecondDamage)
+	values[unitFieldMaxOffhandDamage] = statFloat(applyDmgAuras(state.MaxOffhandDamage-state.MaxOffhandSecondDamage, dmgFlatOff, dmgPctOff) + state.MaxOffhandSecondDamage)
+	values[unitFieldMinRangedDamage] = statFloat(applyDmgAuras(state.MinRangedDamage, dmgFlatRanged, dmgPctRanged))
+	values[unitFieldMaxRangedDamage] = statFloat(applyDmgAuras(state.MaxRangedDamage, dmgFlatRanged, dmgPctRanged))
 	values[unitFieldAttackPowerMultiplier] = math.Float32bits(attackPowerMultiplier)
 	values[unitFieldRangedAttackPowerMultiplier] = math.Float32bits(rangedAttackPowerMultiplier)
 	// Player::UpdateAttackPowerAndDamage (StatSystem.cpp:458-487) writes
@@ -5269,7 +5335,11 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	// not the bare equipment spellpower. Offline states keep the
 	// equipment-only fallback.
 	if runtime != nil {
-		values[playerFieldModHealingDonePos] = uint32(runtime.spellBaseHealingBonusDone(0x7F))
+		// SetStatInt32Value (Object.cpp:764-770) clamps a negative total
+		// (negative 135 healing-done auras) at 0 instead of wrapping.
+		if healing := runtime.spellBaseHealingBonusDone(0x7F); healing > 0 {
+			values[playerFieldModHealingDonePos] = uint32(healing)
+		}
 	} else {
 		values[playerFieldModHealingDonePos] = state.SpellPower
 	}
@@ -5296,6 +5366,21 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		}
 	} else if state.SpellPenetration > 0 {
 		values[playerFieldModTargetResistance] = uint32(-int32(state.SpellPenetration))
+	}
+	if runtime != nil {
+		// Player::UpdateManaRegen (StatSystem.cpp:932-934) and the
+		// HandleModPowerCost/PCT display accumulators
+		// (SpellAuraEffects.cpp:4246-4269); PRIVATE|OWNER fields, kept on
+		// self updates by the visibility mask like the resistance
+		// buff-mod pair above.
+		regenFlat, regenInterrupted := manaRegenDisplayFields(runtime, &state)
+		values[unitFieldPowerRegenFlat] = math.Float32bits(regenFlat)
+		values[unitFieldPowerRegenInterrupted] = math.Float32bits(regenInterrupted)
+		costModifier, costMultiplier := powerCostDisplayFields(runtime)
+		for school := 0; school < 7; school++ {
+			values[unitFieldPowerCostModifier+school] = uint32(costModifier[school])
+			values[unitFieldPowerCostMultiplier+school] = math.Float32bits(costMultiplier[school])
+		}
 	}
 	values[playerCritPercentage] = math.Float32bits(state.MeleeCrit)
 	values[playerRangedCritPercentage] = math.Float32bits(state.RangedCrit)

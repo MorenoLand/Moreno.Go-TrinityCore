@@ -196,6 +196,17 @@ func (s *session) sendPlayerUpdate() {
 		fields[unitFieldResistanceBuffModsPositive+i] = uint32(int32(resPos[i]))
 		fields[unitFieldResistanceBuffModsNegative+i] = uint32(int32(resNeg[i]))
 	}
+	// Player::UpdateManaRegen (StatSystem.cpp:932-934) and the
+	// HandleModPowerCost/PCT display accumulators (SpellAuraEffects.cpp:
+	// 4246-4269) rewrite on aura/stat changes; ride the same update.
+	regenFlat, regenInterrupted := manaRegenDisplayFields(s, s.player)
+	fields[unitFieldPowerRegenFlat] = math.Float32bits(regenFlat)
+	fields[unitFieldPowerRegenInterrupted] = math.Float32bits(regenInterrupted)
+	costModifier, costMultiplier := powerCostDisplayFields(s)
+	for i := 0; i < 7; i++ {
+		fields[unitFieldPowerCostModifier+i] = uint32(costModifier[i])
+		fields[unitFieldPowerCostMultiplier+i] = math.Float32bits(costMultiplier[i])
+	}
 	for i, sk := range s.player.Skills {
 		if i >= playerMaxSkills {
 			break

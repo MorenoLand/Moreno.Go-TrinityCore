@@ -2551,8 +2551,12 @@ func (s *session) rewardHonorKillGroup(ctx context.Context, victim *session, gro
 		victimGUID = 0
 	}
 	honorF := math.Ceil(1.55 * float64(killerLevel) * float64(victimLevel-killerGrey) / float64(killerLevel-killerGrey))
-	if s.player.TodayKills < ^uint16(0) {
-		s.player.TodayKills++
+	// ApplyModUInt32Value(PLAYER_FIELD_KILLS, 1, true) (Player.cpp:6939)
+	// increments the whole packed field, so today's half carries into
+	// yesterday's at 65536 rather than saturating.
+	s.player.TodayKills++
+	if s.player.TodayKills == 0 {
+		s.player.YesterdayKills++
 	}
 	s.player.TotalKills++
 	s.updateAchievementCriteriaWithTarget(criteriaTypeHonorableKill, 0, 1, victim)

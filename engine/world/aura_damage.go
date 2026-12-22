@@ -296,6 +296,14 @@ func (s *session) playerDamageDisplayRanges(ctx context.Context) (minMain, maxMa
 	maxOff = compose(s.player.MaxOffhandDamage-s.player.MaxOffhandSecondDamage, protocol.OffAttack) + s.player.MaxOffhandSecondDamage
 	minRanged = compose(s.player.MinRangedDamage, protocol.RangedAttack)
 	maxRanged = compose(s.player.MaxRangedDamage, protocol.RangedAttack)
+	// Unit::UpdateDamagePhysical (StatSystem.cpp:79-88) writes the six
+	// ranges through SetStatFloatValue (Object.cpp:756-762): a negative
+	// total clamps at 0 on the wire.
+	for _, v := range []*float32{&minMain, &maxMain, &minOff, &maxOff, &minRanged, &maxRanged} {
+		if *v < 0 {
+			*v = 0
+		}
+	}
 	return minMain, maxMain, minOff, maxOff, minRanged, maxRanged
 }
 

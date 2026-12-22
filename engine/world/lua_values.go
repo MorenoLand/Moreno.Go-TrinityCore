@@ -417,6 +417,24 @@ func playerLuaNativeDisplayID(s *session, state *playerState) uint32 {
 // go to the session slot exactly like SetScale (no broadcast either way).
 func playerIndexedValueBackend(s *session, state *playerState) indexedValueBackend {
 	read := func(index int) (uint32, bool) {
+		// Display accumulators with no named state field: the mana-regen
+		// flat modifiers (StatSystem.cpp:932-934) and the power-cost
+		// modifier/multiplier school slots (SpellAuraEffects.cpp:
+		// 4246-4269) read the same folds the values builder sends.
+		switch {
+		case index == unitFieldPowerRegenFlat || index == unitFieldPowerRegenInterrupted:
+			flat, interrupted := manaRegenDisplayFields(s, state)
+			if index == unitFieldPowerRegenFlat {
+				return math.Float32bits(flat), true
+			}
+			return math.Float32bits(interrupted), true
+		case index >= unitFieldPowerCostModifier && index < unitFieldPowerCostModifier+7:
+			modifier, _ := powerCostDisplayFields(s)
+			return uint32(modifier[index-unitFieldPowerCostModifier]), true
+		case index >= unitFieldPowerCostMultiplier && index < unitFieldPowerCostMultiplier+7:
+			_, multiplier := powerCostDisplayFields(s)
+			return math.Float32bits(multiplier[index-unitFieldPowerCostMultiplier]), true
+		}
 		switch index {
 		case 0:
 			return uint32(state.GUID), true

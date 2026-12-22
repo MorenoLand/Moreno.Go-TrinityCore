@@ -315,8 +315,12 @@ func (s *session) rewardHonorKill(ctx context.Context, victim *session) {
 		victimGUID = 0
 	}
 	honorF := math.Ceil(1.55 * float64(killerLevel) * float64(victimLevel-killerGrey) / float64(killerLevel-killerGrey))
-	if s.player.TodayKills < ^uint16(0) {
-		s.player.TodayKills++
+	// ApplyModUInt32Value(PLAYER_FIELD_KILLS, 1, true) (Player.cpp:6939)
+	// increments the whole packed field, so today's half carries into
+	// yesterday's at 65536 rather than saturating.
+	s.player.TodayKills++
+	if s.player.TodayKills == 0 {
+		s.player.YesterdayKills++
 	}
 	s.player.TotalKills++
 	// UpdateAchievementCriteria chain (Player.cpp:6940-6945). EARN_HONORABLE_KILL
@@ -358,11 +362,16 @@ func (t *session) grantHonor(ctx context.Context, honor int32, victimGUID uint64
 		newValue = maxPoints
 	}
 	t.player.TotalHonorPoints = uint32(newValue) // Player::ModifyHonorPoints (Player.cpp:7069) + SetHonorPoints cap (Player.cpp:7061)
-	if honor > 0 {
-		if t.player.TotalHonorPoints > 0 {
-			t.addKnownCurrency(t.player, itemHonorPointsID)
-		}
-		t.player.TodayHonorPoints += uint32(honor) // PLAYER_FIELD_TODAY_CONTRIBUTION
+	if honor > 0 && t.player.TotalHonorPoints > 0 {
+		t.addKnownCurrency(t.player, itemHonorPointsID)
+	}
+	// ApplyModUInt32Value(PLAYER_FIELD_TODAY_CONTRIBUTION, honor, true)
+	// (Player.cpp:7016, Object.cpp:772-779): a negative honor subtracts,
+	// clamping the field at 0.
+	if today := int64(t.player.TodayHonorPoints) + int64(honor); today > 0 {
+		t.player.TodayHonorPoints = uint32(today)
+	} else {
+		t.player.TodayHonorPoints = 0
 	}
 	// Player::RewardHonor (Player.cpp:7018-7022): honor granted while in a
 	// battleground also credits SCORE_BONUS_HONOR, with doAddHonor=false so
