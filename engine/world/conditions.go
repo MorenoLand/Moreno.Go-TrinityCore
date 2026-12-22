@@ -1471,15 +1471,16 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 			row.Value3 < 0 || row.Value3 >= 6 {
 			return false, nil
 		}
-		ox, oy, oz, ok := s.conditionTargetPos(row.ConditionTarget, creatureGUID)
+		ox, oy, oz, oReach, ok := s.conditionTargetPosReach(row.ConditionTarget, creatureGUID)
 		if !ok {
 			return false, nil
 		}
-		tx, ty, tz, ok := s.conditionTargetPos(row.Value1, creatureGUID)
+		tx, ty, tz, tReach, ok := s.conditionTargetPosReach(row.Value1, creatureGUID)
 		if !ok {
 			return false, nil
 		}
-		return compareValuesFloat(row.Value3, float32(distance3D(ox, oy, oz, tx, ty, tz)), float32(row.Value2)), nil
+		// object->GetDistance(toObject): both reaches, clamped.
+		return compareValuesFloat(row.Value3, float32(adjustedDistance3D(distance3D(ox, oy, oz, tx, ty, tz), oReach, tReach)), float32(row.Value2)), nil
 	case 17: // CONDITION_ACHIEVEMENT
 		// ConditionMgr.cpp:200-208: the condition target player must have
 		// earned ConditionValue1 (Player::HasAchieved reads
@@ -1711,6 +1712,31 @@ func (s *session) nearestGameObjectEntryInRange(ctx context.Context, entry uint3
 // by instance GUID. Any other target — or one whose position is unavailable
 // — fails closed, matching the C++ null-target arm of CONDITION_DISTANCE_TO
 // (ConditionMgr.cpp:432-437: toObject null leaves condMeets false).
+// conditionTargetPosReach is conditionTargetPos plus the endpoint's
+// combat reach, for CONDITION_DISTANCE_TO's GetDistance leg.
+func (s *session) conditionTargetPosReach(target int64, creatureGUID uint64) (x, y, z float32, reach float64, ok bool) {
+	if s == nil || s.player == nil {
+		return 0, 0, 0, 0, false
+	}
+	switch target {
+	case 0:
+		return s.player.X, s.player.Y, s.player.Z, float64(s.player.CombatReach), true
+	case 1:
+		if s.server == nil || creatureGUID == 0 {
+			return 0, 0, 0, 0, false
+		}
+		s.server.motionMu.Lock()
+		motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, creatureGUID)
+		s.server.motionMu.Unlock()
+		if motion == nil {
+			return 0, 0, 0, 0, false
+		}
+		return motion.X, motion.Y, motion.Z, float64(motion.CombatReach), true
+	default:
+		return 0, 0, 0, 0, false
+	}
+}
+
 func (s *session) conditionTargetPos(target int64, creatureGUID uint64) (x, y, z float32, ok bool) {
 	if s == nil || s.player == nil {
 		return 0, 0, 0, false

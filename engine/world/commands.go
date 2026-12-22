@@ -486,18 +486,19 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 	if !sameMap && s.player.PetGUID != 0 {
 		s.temporarilyUnsummonPet(context.Background())
 	} else if sameMap && !notUnsummonPet && s.server != nil && s.player.PetGUID != 0 {
-		visibilityDistance := s.server.Config.VisibilityDistanceContinents
-		if visibilityDistance <= 0 {
-			visibilityDistance = 150
-		}
+		// Player::TeleportTo (Player.cpp:1745): same-map teleport
+		// unsummons the pet only when it is not
+		// IsWithinDist3d(dest, map visibility range) — the pet's own
+		// combat reach added, strict (Object.cpp:1213).
+		visibilityDistance := s.server.visibilityRangeForMap(s.player.Map)
 		s.server.motionMu.Lock()
 		pet := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, s.player.PetGUID)
-		petX, petY, petZ := float32(0), float32(0), float32(0)
+		petX, petY, petZ, petReach := float32(0), float32(0), float32(0), float32(0)
 		if pet != nil {
-			petX, petY, petZ = pet.X, pet.Y, pet.Z
+			petX, petY, petZ, petReach = pet.X, pet.Y, pet.Z, pet.CombatReach
 		}
 		s.server.motionMu.Unlock()
-		if pet == nil || distance3D(petX, petY, petZ, x, y, z) > float64(visibilityDistance) {
+		if pet == nil || distance3D(petX, petY, petZ, x, y, z) >= visibilityDistance+float64(petReach) {
 			s.temporarilyUnsummonPet(context.Background())
 		}
 	}

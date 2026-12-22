@@ -348,7 +348,8 @@ local function hydrossTick(creature, guid)
         if st.posCheck <= 0 then
             local dx = creature:GetX() - HYDROSS_X
             local dy = creature:GetY() - HYDROSS_Y
-            if dx * dx + dy * dy <= SWITCH_RADIUS * SWITCH_RADIUS then
+            local limit = SWITCH_RADIUS + creature:GetCombatReach() -- IsWithinDist2d, Object.cpp:1223: own reach, strict
+            if dx * dx + dy * dy < limit * limit then
                 -- C++ :289: SetDisplayId(MODEL_CLEAN) — first arm.
                 creature:SetDisplayId(20162)
                 st.corrupted = false
@@ -403,7 +404,8 @@ local function hydrossTick(creature, guid)
         if st.posCheck <= 0 then
             local dx = creature:GetX() - HYDROSS_X
             local dy = creature:GetY() - HYDROSS_Y
-            if dx * dx + dy * dy > SWITCH_RADIUS * SWITCH_RADIUS then
+            local limit = SWITCH_RADIUS + creature:GetCombatReach() -- !IsWithinDist2d, Object.cpp:1223: own reach, strict
+            if dx * dx + dy * dy >= limit * limit then
                 -- C++ :373: SetDisplayId(MODEL_CORRUPT) — first arm.
                 creature:SetDisplayId(20609)
                 st.corrupted = true

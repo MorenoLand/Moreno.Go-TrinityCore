@@ -42,7 +42,7 @@ func (s *session) inTavernResting() bool {
 		return false
 	}
 	trigger, found, err := s.server.Data.AreaTrigger(s.innTriggerID)
-	if err == nil && found && trigger.IsInAreaTriggerRadius(s.player.Map, s.player.X, s.player.Y, s.player.Z) {
+	if err == nil && found && trigger.IsInAreaTriggerRadius(s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.CombatReach) {
 		return true
 	}
 	s.innTriggerID = 0

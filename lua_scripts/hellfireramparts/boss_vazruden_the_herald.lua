@@ -201,7 +201,8 @@ local function heraldTick(creature, guid)
         local dx = creature:GetX() - MIDDLE_X
         local dy = creature:GetY() - MIDDLE_Y
         local dz = creature:GetZ() - MIDDLE_Z
-        if dx * dx + dy * dy + dz * dz <= 25 then
+        local limit = 5 + creature:GetCombatReach() -- IsWithinDist3d(middle, 5), Object.cpp:1213: own reach, strict
+        if dx * dx + dy * dy + dz * dz < limit * limit then
             summonAdds(creature, guid)
             st.phase = 2
         end

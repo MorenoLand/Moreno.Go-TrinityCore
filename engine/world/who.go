@@ -567,8 +567,8 @@ func (s *session) handleInspect(ctx context.Context, payload []byte) bool {
 	}
 	target := targetSession.player
 
-	// Must be on the same map
-	if target.Map != s.player.Map {
+	// Must be on the same map instance (IsInMap, Object.cpp:1206)
+	if target.Map != s.player.Map || target.InstanceID != s.player.InstanceID {
 		return true
 	}
 

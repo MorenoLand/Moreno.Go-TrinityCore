@@ -373,10 +373,12 @@ func (s *session) spellEntryNearbyDestPosition(ctx context.Context, spell wotlk.
 	bestX, bestY, bestZ := float32(0), float32(0), float32(0)
 	bestDist := maxRange
 	found := false
-	consider := func(x, y, z float32) {
-		dist := distance3D(x, y, z, s.player.X, s.player.Y, s.player.Z)
-		// WorldObjectSpellNearbyTargetCheck (Spell.cpp:8388): strict
-		// less-than, shrinking to the nearest match.
+	consider := func(x, y, z, reach float32) {
+		// WorldObjectSpellNearbyTargetCheck (Spell.cpp:8396):
+		// target->GetDistance(caster pos) subtracts the CANDIDATE's
+		// reach, clamped (Object.cpp:1175); strict less-than,
+		// shrinking to the nearest match. GO candidates reach 0.
+		dist := pointDistance(distance3D(x, y, z, s.player.X, s.player.Y, s.player.Z), float64(reach))
 		if dist < bestDist {
 			bestDist, bestX, bestY, bestZ = dist, x, y, z
 			found = true
@@ -409,7 +411,7 @@ func (s *session) spellEntryNearbyDestPosition(ctx context.Context, spell wotlk.
 			if !implicitEntryConditionsMet(condRows, c.isPlayer, c.entry, spawnLow) {
 				return
 			}
-			consider(c.x, c.y, c.z)
+			consider(c.x, c.y, c.z, c.reach)
 		})
 	}
 	if allowGO {
@@ -417,7 +419,7 @@ func (s *session) spellEntryNearbyDestPosition(ctx context.Context, spell wotlk.
 			if !implicitEntryGOConditionsMet(condRows, g.entry, g.spawnLow) {
 				return
 			}
-			consider(g.x, g.y, g.z)
+			consider(g.x, g.y, g.z, 0)
 		})
 	}
 	if !found {

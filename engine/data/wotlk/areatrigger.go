@@ -57,18 +57,22 @@ func (s *Store) AreaTrigger(id uint32) (AreaTriggerEntry, bool, error) {
 
 // IsInAreaTriggerRadius tests whether position (px, py, pz) on mapID is inside the trigger volume.
 // Reference: Player::IsInAreaTriggerRadius (Player.cpp:2417-2437) and Position::IsWithinBox (Position.cpp:86-112).
-func (at *AreaTriggerEntry) IsInAreaTriggerRadius(mapID uint32, px, py, pz float32) bool {
+func (at *AreaTriggerEntry) IsInAreaTriggerRadius(mapID uint32, px, py, pz, combatReach float32) bool {
 	if at == nil || mapID != at.ContinentID {
 		return false
 	}
 
 	if at.Radius > 0.0 {
-		// Spherical trigger check
+		// Spherical trigger check: Player.cpp:2425 rejects
+		// GetDistance(trigger pos) > Radius, and GetDistance
+		// subtracts the player's own reach (Object.cpp:1181), so
+		// the exact distance may reach Radius+reach.
 		dx := px - at.X
 		dy := py - at.Y
 		dz := pz - at.Z
 		distSq := dx*dx + dy*dy + dz*dz
-		return distSq <= at.Radius*at.Radius
+		limit := at.Radius + combatReach
+		return distSq <= limit*limit
 	}
 
 	// Oriented bounding box check

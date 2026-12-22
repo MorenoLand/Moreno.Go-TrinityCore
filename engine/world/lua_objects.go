@@ -4736,7 +4736,11 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// when the motion resolves, else read the snapshot; see
 	// sessionCreatureIndexedValueBackend in lua_values.go.
 	registerIndexedValueMethods(methods, sessionCreatureIndexedValueBackend(s, state))
-	return &scripting.Object{Type: "Creature", Fields: map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "GossipMenuID": state.GossipMenuID, "NPCFlags": state.NPCFlags, "Map": state.Map, "MapId": state.Map, "X": state.X, "Y": state.Y, "Z": state.Z, "Health": state.Health, "MaxHealth": state.MaxHealth, "Level": state.Level, "InWorld": true}, Methods: methods}
+	fields := map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "GossipMenuID": state.GossipMenuID, "NPCFlags": state.NPCFlags, "Map": state.Map, "MapId": state.Map, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Health": state.Health, "MaxHealth": state.MaxHealth, "Level": state.Level, "InWorld": true}
+	if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
+		fields["CombatReach"] = motion.combatReachOrDefault()
+	}
+	return &scripting.Object{Type: "Creature", Fields: fields, Methods: methods}
 }
 
 func (s *session) luaCreatureMotion(guid uint64, entry uint32) *creatureMotion {
@@ -5185,7 +5189,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		if dist32 < 0 {
 			return []any{nil}, nil
 		}
-		return []any{srv.nearestGameObjectByEntry(ctx, state.Map, state.InstanceID, state.X, state.Y, state.Z, entry, dist32)}, nil
+		return []any{srv.nearestGameObjectByEntry(ctx, state.Map, state.InstanceID, state.X, state.Y, state.Z, entry, dist32, 0)}, nil
 	}
 	// Eluna nearest/in-range family (WorldObjectMethods.h, see
 	// lua_worldobject_range.go): registered from the gameobject
@@ -5570,7 +5574,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	// Indexed values (ObjectMethods.h); see goIndexedValueBackend in
 	// lua_values.go for the dyn/static read model and write rules.
 	registerIndexedValueMethods(methods, goIndexedValueBackend(srv, state))
-	goObj = &scripting.Object{Type: "GameObject", Fields: map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "Map": state.Map, "MapId": state.Map, "X": state.X, "Y": state.Y, "Z": state.Z, "Orientation": state.Orientation, "DisplayID": state.DisplayID, "GoState": state.GoState, "LootState": state.LootState, "InWorld": true}, Methods: methods}
+	goObj = &scripting.Object{Type: "GameObject", Fields: map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "Map": state.Map, "MapId": state.Map, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Orientation": state.Orientation, "DisplayID": state.DisplayID, "GoState": state.GoState, "LootState": state.LootState, "InWorld": true}, Methods: methods}
 	return goObj
 }
 
@@ -5595,14 +5599,18 @@ func (s *session) objectsMuUnlockGameObject(mapID, instanceID uint32, guid uint6
 // The search covers the static spawn table plus runtime GOs
 // (SummonGameObject/spell/BG summons), which C++'s grid search also finds.
 // Instance-hidden objects are skipped, matching the unfiltered twin.
-func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instanceID uint32, x, y, z float32, entry uint32, distance float32) *scripting.Object {
-	rows, err := srv.WorldStore.DB.QueryContext(ctx, "SELECT g.guid, g.id, t.displayId, t.name, g.position_x, g.position_y, g.position_z, g.orientation, COALESCE(g.phaseMask, 0) FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id WHERE g.map = ? AND g.id = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ? ORDER BY g.guid", mapID, entry, float64(x-distance), float64(x+distance), float64(y-distance), float64(y+distance))
+func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instanceID uint32, x, y, z float32, entry uint32, distance, originReach float32) *scripting.Object {
+	rows, err := srv.WorldStore.DB.QueryContext(ctx, "SELECT g.guid, g.id, t.displayId, t.name, g.position_x, g.position_y, g.position_z, g.orientation, COALESCE(g.phaseMask, 0) FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id WHERE g.map = ? AND g.id = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ? ORDER BY g.guid", mapID, entry, float64(x-distance-originReach), float64(x+distance+originReach), float64(y-distance-originReach), float64(y+distance+originReach))
 	if err != nil {
 		return nil
 	}
 	defer rows.Close()
 	var nearest luaGameObjectState
-	nearestDistance := float32(math.MaxFloat32)
+	// GridNotifiers.h:743-745: gate IsWithinDistInMap(range) (raw <
+	// range+originReach, GO reach 0), narrowing by GetDistance
+	// (raw-originReach clamped) — together: adjusted < best, best
+	// starting at the requested range.
+	nearestDistance := float64(distance)
 	for rows.Next() {
 		var candidate luaGameObjectState
 		if err := rows.Scan(&candidate.LowGUID, &candidate.Entry, &candidate.DisplayID, &candidate.Name, &candidate.X, &candidate.Y, &candidate.Z, &candidate.Orientation, &candidate.PhaseMask); err != nil {
@@ -5616,8 +5624,8 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 			continue
 		}
 		dx, dy, dz := float64(candidate.X-x), float64(candidate.Y-y), float64(candidate.Z-z)
-		currentDistance := float32(math.Sqrt(dx*dx + dy*dy + dz*dz))
-		if currentDistance <= distance && currentDistance < nearestDistance {
+		currentDistance := pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(originReach))
+		if currentDistance < nearestDistance {
 			nearest, nearestDistance = candidate, currentDistance
 		}
 	}
@@ -5636,8 +5644,8 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 			return
 		}
 		dx, dy, dz := float64(dyn.X-x), float64(dyn.Y-y), float64(dyn.Z-z)
-		currentDistance := float32(math.Sqrt(dx*dx + dy*dy + dz*dz))
-		if currentDistance > distance {
+		currentDistance := float32(pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(originReach)))
+		if float64(currentDistance) >= float64(distance) {
 			return
 		}
 		dynCandidates = append(dynCandidates, dynCandidate{state: luaGameObjectState{GUID: dyn.GUID, LowGUID: dyn.LowGUID, Entry: dyn.Entry, DisplayID: dyn.DisplayID, Map: dyn.Map, InstanceID: dyn.InstanceID, X: dyn.X, Y: dyn.Y, Z: dyn.Z, Orientation: dyn.Orientation, Type: uint32(dyn.Type), GoState: uint32(dyn.State), LootState: 1, PhaseMask: dyn.PhaseMask}, distance: currentDistance})
@@ -5654,7 +5662,7 @@ func (srv *Server) nearestGameObjectByEntry(ctx context.Context, mapID, instance
 		if srv.isGameObjectHiddenInInstance(cand.state.Map, cand.state.InstanceID, cand.state.GUID) {
 			continue
 		}
-		if cand.distance < nearestDistance {
+		if float64(cand.distance) < nearestDistance {
 			return srv.luaGameObjectObject(cand.state)
 		}
 		break

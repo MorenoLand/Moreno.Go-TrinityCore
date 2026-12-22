@@ -121,7 +121,7 @@ func (s *Server) recordBGKillPlayerScores(victim, killer *session) {
 		// position), and WorldObject::GetDistance subtracts both
 		// combat reaches (Object.cpp:1169-1173).
 		mx, my, mz := groupRewardAnchorPos(member)
-		if ResolveGroupXPDistance(distance3D(mx, my, mz, victim.player.X, victim.player.Y, victim.player.Z), float64(member.player.CombatReach), float64(victim.player.CombatReach)) > s.Config.MaxGroupXPDistance {
+		if ResolveGroupXPDistance(distance3D(mx, my, mz, victim.player.X, victim.player.Y, victim.player.Z), groupRewardAnchorReach(member), float64(victim.player.CombatReach)) > s.Config.MaxGroupXPDistance {
 			continue
 		}
 		memberScore := table[member.playerGUID]

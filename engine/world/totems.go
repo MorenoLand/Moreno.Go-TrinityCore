@@ -2743,13 +2743,13 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 	// group + map/instance only. Go has no subgroup model; groupID is the
 	// equivalent. Previously only the owner's buff was dropped, leaving
 	// party members' 30-minute buff auras dangling after the totem died.
-	if buffSpell > 0 && s.server != nil && s.groupID != 0 {
+	if buffSpell > 0 && s.server != nil && s.groupID != 0 && s.player != nil {
 		s.server.sessionsMu.RLock()
 		var doomed []*session
 		for other := range s.server.sessions {
 			if other != nil && other != s && other.worldReady.Load() && other.player != nil &&
 				other.groupID == s.groupID &&
-				other.player.Map == mapID && other.player.InstanceID == instanceID {
+				other.player.Map == s.player.Map && other.player.InstanceID == s.player.InstanceID { // Totem.cpp:163: target->IsInMap(owner), anchored on the owner, not the totem
 				doomed = append(doomed, other)
 			}
 		}

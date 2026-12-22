@@ -787,7 +787,7 @@ func (s *session) useGooberGameObject(ctx context.Context, guid uint64, entry ui
 				continue
 			}
 			mx, my, mz := groupRewardAnchorPos(m)
-			if inDungeon || distance3D(goState.X, goState.Y, goState.Z, mx, my, mz) <= s.server.Config.MaxGroupXPDistance {
+			if inDungeon || adjustedDistance3D(distance3D(goState.X, goState.Y, goState.Z, mx, my, mz), groupRewardAnchorReach(m), 0) <= s.server.Config.MaxGroupXPDistance {
 				m.creditQuestGOActivation(ctx, entry, guid)
 			}
 		}
@@ -1885,7 +1885,7 @@ func (s *session) useGameObjectChair(ctx context.Context, goState *dynamicGameOb
 		sx, sy := slotPos(i)
 		dx := float64(s.player.X - sx)
 		dy := float64(s.player.Y - sy)
-		if dist := math.Hypot(dx, dy); dist <= lowestDist {
+		if dist := pointDistance(math.Hypot(dx, dy), float64(s.player.CombatReach)); dist <= lowestDist { // GameObject.cpp:1607 player->GetDistance2d(x, y)
 			lowestDist = dist
 			nearestSlot = i
 			nearestX, nearestY = sx, sy

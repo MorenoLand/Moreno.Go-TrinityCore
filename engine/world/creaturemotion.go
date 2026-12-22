@@ -2493,17 +2493,20 @@ func (s *Server) minionFollowBorrowDepth(rate float32, motion *creatureMotion, s
 	if motion == nil || !motion.IsMinion || motion.InCombat || motion.OwnerGUID == 0 || (motion.ScriptFollowTargetGUID != motion.OwnerGUID && motion.PetCommand != PetCommandFollow) {
 		return rate
 	}
-	ownerRate, ownerDist, ownerInCombat, ok := s.minionFollowOwnerRateDepth(motion, swim, flight, depth)
+	ownerRate, ownerDist, ownerReach, ownerInCombat, ok := s.minionFollowOwnerRateDepth(motion, swim, flight, depth)
 	if !ok || ownerInCombat {
 		return rate
 	}
 	// Unit::UpdateSpeed (Unit.cpp:8784-8787): the raise-if only decides
 	// whether the owner's rate replaces the minion's; the distance
-	// factor multiplies after it either way.
-	if rate < ownerRate || ownerDist <= 10.0 {
+	// factor multiplies after it either way. The raise leg is
+	// IsWithinDist3d(followed, 10) (Object.cpp:1218: own reach only,
+	// strict) and the factor reads GetDistance(followed)
+	// (Object.cpp:1169: both reaches, clamped).
+	if rate < ownerRate || float64(ownerDist) < 10.0+float64(motion.CombatReach) {
 		rate = ownerRate
 	}
-	factor := float32(0.75 + (ownerDist-petFollowDistanceDBC)*0.05)
+	factor := float32(0.75 + (float32(adjustedDistance3D(float64(ownerDist), float64(motion.CombatReach), float64(ownerReach)))-petFollowDistanceDBC)*0.05)
 	if factor < 1 {
 		factor = 1
 	}
@@ -2522,26 +2525,28 @@ func (s *Server) minionFollowBorrowBack(rate float32, motion *creatureMotion, mo
 		(motion.ScriptFollowTargetGUID != motion.OwnerGUID && motion.PetCommand != PetCommandFollow) {
 		return rate
 	}
-	var ownerRate, ownerDist float32
+	var ownerRate, ownerDist, ownerReach float32
 	var ownerInCombat, ok bool
 	if sess := s.findSessionByGUID(motion.OwnerGUID); sess != nil && sess.player != nil {
 		ownerRate = sess.movementSpeeds()[moveType] / creatureBaseMoveSpeeds[moveType]
 		ownerDist = float32(distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z))
+		ownerReach = sess.player.CombatReach
 		ownerInCombat = sess.player.UnitFlags&unitFlagInCombat != 0
 		ok = true
 	} else if cm := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.OwnerGUID); cm != nil {
 		ownerRate = s.creatureBackSpeedDepth(creatureAuraKeyForMotion(cm), cm, moveType, depth+1) / creatureBaseMoveSpeeds[moveType]
 		ownerDist = float32(distance3D(motion.X, motion.Y, motion.Z, cm.X, cm.Y, cm.Z))
+		ownerReach = cm.CombatReach
 		ownerInCombat = cm.InCombat
 		ok = true
 	}
 	if !ok || ownerInCombat {
 		return rate
 	}
-	if rate < ownerRate || ownerDist <= 10.0 {
+	if rate < ownerRate || float64(ownerDist) < 10.0+float64(motion.CombatReach) {
 		rate = ownerRate
 	}
-	factor := float32(0.75 + (ownerDist-petFollowDistanceDBC)*0.05)
+	factor := float32(0.75 + (float32(adjustedDistance3D(float64(ownerDist), float64(motion.CombatReach), float64(ownerReach)))-petFollowDistanceDBC)*0.05)
 	if factor < 1 {
 		factor = 1
 	}
@@ -2563,13 +2568,13 @@ func (s *Server) minionFollowBorrowBack(rate float32, motion *creatureMotion, mo
 // function bounds the recursion to 2 borrow hops. A player owner reads
 // speeds[MOVE_FLIGHT] / creatureBaseFlightSpeed (movementSpeeds() already
 // folds mountedFlightSpeed).
-func (s *Server) minionFollowOwnerRate(motion *creatureMotion, swim, flight bool) (rate, dist float32, inCombat, ok bool) {
+func (s *Server) minionFollowOwnerRate(motion *creatureMotion, swim, flight bool) (rate, dist, reach float32, inCombat, ok bool) {
 	return s.minionFollowOwnerRateDepth(motion, swim, flight, 0)
 }
 
-func (s *Server) minionFollowOwnerRateDepth(motion *creatureMotion, swim, flight bool, depth int) (rate, dist float32, inCombat, ok bool) {
+func (s *Server) minionFollowOwnerRateDepth(motion *creatureMotion, swim, flight bool, depth int) (rate, dist, reach float32, inCombat, ok bool) {
 	if s == nil || motion == nil || motion.OwnerGUID == 0 {
-		return 0, 0, false, false
+		return 0, 0, 0, false, false
 	}
 	if sess := s.findSessionByGUID(motion.OwnerGUID); sess != nil && sess.player != nil {
 		speeds := sess.movementSpeeds()
@@ -2580,7 +2585,7 @@ func (s *Server) minionFollowOwnerRateDepth(motion *creatureMotion, swim, flight
 		} else {
 			rate = speeds[moveTypeRun] / creatureBaseRunSpeed
 		}
-		return rate, float32(distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z)), sess.player.UnitFlags&unitFlagInCombat != 0, true
+		return rate, float32(distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z)), sess.player.CombatReach, sess.player.UnitFlags&unitFlagInCombat != 0, true
 	}
 	if cm := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.OwnerGUID); cm != nil {
 		if flight {
@@ -2598,9 +2603,9 @@ func (s *Server) minionFollowOwnerRateDepth(motion *creatureMotion, swim, flight
 		} else {
 			rate = cm.RunSpeed / creatureBaseRunSpeed
 		}
-		return rate, float32(distance3D(motion.X, motion.Y, motion.Z, cm.X, cm.Y, cm.Z)), cm.InCombat, true
+		return rate, float32(distance3D(motion.X, motion.Y, motion.Z, cm.X, cm.Y, cm.Z)), cm.CombatReach, cm.InCombat, true
 	}
-	return 0, 0, false, false
+	return 0, 0, 0, false, false
 }
 
 // refreshCreatureRunSpeed is the aura-driven Unit::UpdateSpeed twin:
@@ -7597,13 +7602,15 @@ func (s *Server) triggerCritterFlee(ctx context.Context, target combatTarget, at
 // collision model, so the destination is straight-line (no first-
 // collision clamp); the 30.0 path-length leg runs in
 // launchCreatureFleeLeg.
-func fleePoint(ownerX, ownerY, ownerOrientation, targetX, targetY float32, targetKnown bool) (float32, float32) {
+func fleePoint(ownerX, ownerY, ownerZ, ownerOrientation, targetX, targetY, targetZ float32, ownerReach, targetReach float64, targetKnown bool) (float32, float32) {
 	const minQuietDistance = 28.0
 	const maxQuietDistance = 43.0
 	casterDistance := 0.0
 	casterAngle := rand.Float64() * 2 * math.Pi
 	if targetKnown {
-		casterDistance = math.Hypot(float64(targetX-ownerX), float64(targetY-ownerY))
+		// FleeingMovementGenerator.cpp:190: fleeTarget->GetDistance(owner)
+		// is 3D with both reaches subtracted, clamped (Object.cpp:1169).
+		casterDistance = adjustedDistance3D(distance3D(ownerX, ownerY, ownerZ, targetX, targetY, targetZ), ownerReach, targetReach)
 		if casterDistance > 0.2 {
 			casterAngle = math.Atan2(float64(ownerY-targetY), float64(ownerX-targetX))
 		}
@@ -7671,10 +7678,20 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 	// not the snapped destination — the timer arm lands first
 	// (Moving false), so the interpolated point is identical there.
 	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-	mapID := motion.Map
+	mapID, instanceID := motion.Map, motion.InstanceID
 	orientation := motion.Orientation
+	ownerReach := float64(motion.CombatReach)
+	fleeTargetGUID := motion.FleeTargetGUID
 	s.motionMu.Unlock()
-	destX, destY := fleePoint(fromX, fromY, orientation, targetX, targetY, targetKnown)
+	targetZ, targetReach := fromZ, 0.0
+	if targetKnown && fleeTargetGUID != 0 {
+		if sess := s.findSessionByGUID(fleeTargetGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
+			targetX, targetY, targetZ, targetReach = sess.player.X, sess.player.Y, sess.player.Z, float64(sess.player.CombatReach)
+		} else if tm := s.findCreatureMotion(mapID, instanceID, fleeTargetGUID); tm != nil {
+			targetX, targetY, targetZ, targetReach = tm.X, tm.Y, tm.Z, float64(tm.CombatReach)
+		}
+	}
+	destX, destY := fleePoint(fromX, fromY, fromZ, orientation, targetX, targetY, targetZ, ownerReach, targetReach, targetKnown)
 	// FleeingMovementGenerator.cpp:179 calls SetWalk(false), so the flee
 	// leg runs even when the persistent WALKING flag is set.
 	speed := creatureSplineVelocityExplicit(motion, false)

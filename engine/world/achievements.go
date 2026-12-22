@@ -791,7 +791,7 @@ func (s *session) handleQueryInspectAchievements(ctx context.Context, payload []
 		return true
 	}
 	target := targetSession.player
-	if target.Map != s.player.Map {
+	if target.Map != s.player.Map || target.InstanceID != s.player.InstanceID {
 		return true
 	}
 	if !inspectWithinDistance(s.player, target) {

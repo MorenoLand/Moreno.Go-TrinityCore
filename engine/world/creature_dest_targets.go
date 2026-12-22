@@ -712,10 +712,11 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 	bestX, bestY, bestZ := float32(0), float32(0), float32(0)
 	bestDist := maxRange
 	found := false
-	consider := func(x, y, z float32) {
-		dist := distance3D(x, y, z, m.X, m.Y, m.Z)
-		// WorldObjectSpellNearbyTargetCheck (Spell.cpp:8388): strict
-		// less-than, shrinking to the nearest match.
+	consider := func(x, y, z, reach float32) {
+		// WorldObjectSpellNearbyTargetCheck (Spell.cpp:8396):
+		// candidate-reach GetDistance, clamped (Object.cpp:1175);
+		// strict less-than, shrinking. GO candidates reach 0.
+		dist := pointDistance(distance3D(x, y, z, m.X, m.Y, m.Z), float64(reach))
 		if dist < bestDist {
 			bestDist, bestX, bestY, bestZ = dist, x, y, z
 			found = true
@@ -740,7 +741,7 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 			if !implicitEntryConditionsMet(condRows, true, 0, 0) {
 				continue
 			}
-			consider(p.X, p.Y, p.Z)
+			consider(p.X, p.Y, p.Z, p.CombatReach)
 		}
 		s.sessionsMu.RUnlock()
 	}
@@ -769,7 +770,7 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 			if !implicitEntryConditionsMet(condRows, false, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
 				continue
 			}
-			consider(cand.X, cand.Y, cand.Z)
+			consider(cand.X, cand.Y, cand.Z, cand.CombatReach)
 		}
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
 			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
@@ -797,7 +798,7 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 					if !implicitEntryConditionsMet(condRows, false, uint32(entry), uint32(low)) {
 						continue
 					}
-					consider(float32(x), float32(y), float32(z))
+					consider(float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach)
 				}
 			}
 		}
@@ -807,7 +808,7 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 			if !implicitEntryGOConditionsMet(condRows, g.entry, g.spawnLow) {
 				return
 			}
-			consider(g.x, g.y, g.z)
+			consider(g.x, g.y, g.z, 0)
 		})
 	}
 	if !found {
@@ -833,7 +834,7 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 // itself included — C++ visits the caster's own grid cell, as in the 46
 // twin) and static DB creature spawns without motions. Distance is
 // GetDistance (Object.cpp:1175): 3D distance minus the candidate's combat
-// reach, floored at 0 — static spawns carry no reach term. The pick then
+// reach, floored at 0 — static spawns carry their model reach. The pick then
 // takes the session twin's CheckEffectTarget LOS gate
 // (implicitUnitTargetLOSPassesForMotion, Spell.cpp:2098/7395): a
 // LOS-blocked pick fails instead of rescanning, the session precedent.
@@ -947,7 +948,7 @@ func (s *Server) creatureEntryNearbyTarget(ctx context.Context, m *creatureMotio
 					if !implicitEntryConditionsMet(condRows, false, uint32(entry), uint32(low)) {
 						continue
 					}
-					consider(guid, float32(x), float32(y), float32(z), 0)
+					consider(guid, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach)
 				}
 			}
 		}
@@ -1168,7 +1169,7 @@ func (s *Server) creatureHostileNearbyTarget(ctx context.Context, m *creatureMot
 					if !s.factionTemplatesHostile(m.Faction, uint32(faction)) {
 						continue
 					}
-					consider(guid, float32(x), float32(y), float32(z), 0)
+					consider(guid, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach)
 				}
 			}
 		}
@@ -1397,7 +1398,7 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 					if !staticScopeOK(uint32(faction), uint32(typeFlags)) {
 						continue
 					}
-					consider(guid, float32(x), float32(y), float32(z), 0)
+					consider(guid, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach)
 				}
 			}
 		}

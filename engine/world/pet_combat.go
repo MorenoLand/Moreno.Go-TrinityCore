@@ -4304,7 +4304,7 @@ func (s *Server) executePetAutocast(ctx context.Context, motion *creatureMotion,
 						continue
 					}
 					member := s.findSessionByGUID(guid)
-					if member == nil || member.player == nil || member.player.Map != motion.Map || member.player.InstanceID != motion.InstanceID {
+					if member == nil || member.player == nil || owner.player == nil || member.player.Map != owner.player.Map || member.player.InstanceID != owner.player.InstanceID { // PetAI.cpp:627: Target->IsInMap(owner), anchored on the owner, not the pet
 						continue
 					}
 					allies = append(allies, guid)
@@ -5947,7 +5947,7 @@ func (s *session) petSpellTargetTimeDelayMs(ctx context.Context, spell wotlk.Spe
 		dx := target.X - motion.X
 		dy := target.Y - motion.Y
 		dz := target.Z - motion.Z
-		computedDist := float32(math.Sqrt(float64(dx*dx + dy*dy + dz*dz)))
+		computedDist := float32(pointDistance(math.Sqrt(float64(dx*dx+dy*dy+dz*dz)), float64(motion.CombatReach))) // Spell.cpp:2160 caster-reach leg
 		if computedDist > 5.0 {
 			dist = computedDist
 		} else {

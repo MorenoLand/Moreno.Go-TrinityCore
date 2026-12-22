@@ -3635,7 +3635,7 @@ func (s *Server) armCastCreatureReflectProcDelayed(ctx context.Context, motion *
 			dx := float64(rs.player.X - motion.X)
 			dy := float64(rs.player.Y - motion.Y)
 			dz := float64(rs.player.Z - motion.Z)
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d > 5.0 {
+			if d := pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(motion.CombatReach)); d > 5.0 {
 				dist = d
 			} else {
 				dist = 5.0
@@ -3644,7 +3644,7 @@ func (s *Server) armCastCreatureReflectProcDelayed(ctx context.Context, motion *
 			dx := float64(tm.X - motion.X)
 			dy := float64(tm.Y - motion.Y)
 			dz := float64(tm.Z - motion.Z)
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d > 5.0 {
+			if d := pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(motion.CombatReach)); d > 5.0 {
 				dist = d
 			} else {
 				dist = 5.0
@@ -4276,7 +4276,7 @@ func inlineReflectReturnDelayMs(motion *creatureMotion, rx, ry, rz float32, spel
 	dx := float64(rx - motion.X)
 	dy := float64(ry - motion.Y)
 	dz := float64(rz - motion.Z)
-	dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+	dist := pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(motion.CombatReach)) // Spell.cpp:2160 caster-reach leg
 	if dist < 5.0 {
 		dist = 5.0
 	}
@@ -4420,7 +4420,7 @@ func (s *Server) armInlineReflectProcDelayed(motion *creatureMotion, reflector *
 		dx := float64(reflector.X - motion.X)
 		dy := float64(reflector.Y - motion.Y)
 		dz := float64(reflector.Z - motion.Z)
-		dist := math.Sqrt(dx*dx + dy*dy + dz*dz)
+		dist := pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(motion.CombatReach)) // Spell.cpp:2160 caster-reach leg
 		if dist < 5.0 {
 			dist = 5.0
 		}

@@ -283,14 +283,39 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			return []any{nil}, nil
 		}, true
 	case "IsInMap":
+		// WorldObject::IsInMap (Object.cpp:1206-1211): null target
+		// reads false (Eluna CHECKOBJ is nullable,
+		// WorldObjectMethods.h:955-959), both objects must be in
+		// world, and the map comparison is map-object identity —
+		// same map AND same instance. No phase leg. Objects without
+		// an InstanceId field read instance 0, and InWorld defaults
+		// true, matching the IsInWorld bridge above.
 		return func(_ context.Context, args []any) ([]any, error) {
+			if len(args) == 0 || args[0] == nil {
+				return []any{false}, nil
+			}
 			other, err := objectArgument(args)
 			if err != nil {
 				return nil, err
 			}
-			return []any{objectMapID(object) == objectMapID(other)}, nil
+			return []any{objectInWorld(object) && objectInWorld(other) && objectSameMap(object, other)}, nil
 		}, true
 	case "GetDistance", "GetExactDistance", "GetDistance2d", "GetExactDistance2d":
+		// RESIDUAL (strip 283): C++ GetDistance/GetDistance2d
+		// (Object.cpp:1169-1197) subtract combat reaches (both for
+		// the object form, own only for the point form) and clamp
+		// at 0, while the Exact twins (Position.h:107-121) are raw
+		// center distance. This bridge returns raw center distance
+		// for all four names, and the Lua corpus is calibrated to
+		// that: 181 of 249 GetDistance/GetDistance2d call sites
+		// subtract reaches manually (e.g. GetDistance(unit) -
+		// reach - 1.5 < range, the IsWithinDist twin). Making the
+		// bridge exact requires an atomic corpus sweep —
+		// compensated sites move to GetExactDistance/
+		// GetExactDistance2d (semantics-preserving), plain sites
+		// re-audited against their C++ owners — so it is recorded
+		// as a residual rather than landed piecemeal, which would
+		// double-subtract at every compensated site.
 		return func(_ context.Context, args []any) ([]any, error) {
 			twoDimensional := strings.HasSuffix(name, "2d")
 			if len(args) == 0 {
@@ -300,13 +325,10 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 				distance := objectDistance(object, other, twoDimensional)
 				return []any{distance}, nil
 			}
-			// Point form (WorldObjectMethods.h: GetDistance(x, y, z),
-			// GetDistance2d(x, y) and the Exact twins): previously the
-			// object-only path errored on a numeric first argument.
-			// Generic objects carry no combat reach in Fields, so the
-			// point form uses the same center-distance model as Go's
-			// existing object form (the C++ reach subtraction is
-			// unmodeled here, matching the object form already in tree).
+			// Point form (WorldObjectMethods.h:502-583):
+			// GetDistance(x, y, z), GetDistance2d(x, y) and the
+			// Exact twins, raw center distance per the residual
+			// above.
 			need := 3
 			if twoDimensional {
 				need = 2
@@ -343,7 +365,7 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			if !ok {
 				return nil, fmt.Errorf("distance must be numeric")
 			}
-			if name == "IsWithinDistInMap" && objectMapID(object) != objectMapID(other) {
+			if name == "IsWithinDistInMap" && !objectSameMap(object, other) {
 				return []any{false}, nil
 			}
 			// WorldObject::_IsWithinDist (Object.cpp:1147-1167) tests
@@ -357,13 +379,17 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			return []any{float64(objectDistance(object, other, twoDimensional)) < distance}, nil
 		}, true
 	case "IsWithinDist3d", "IsWithinDist2d":
-		// Point forms (WorldObjectMethods.h): IsWithinDist3d(x, y, z, dist)
-		// is IsInDist(x, y, z, dist + own reach) and IsWithinDist2d(x, y,
-		// dist) the 2D twin. Generic objects carry no reach in Fields,
-		// so the reach term is 0 and the check is exact distance < dist
-		// (Position::IsInDist, Position.h:146-148, strict).
-		// Previously these fell into the object+distance shape and errored
-		// on a numeric first argument.
+		// Point forms (WorldObjectMethods.h:973-1001):
+		// IsWithinDist3d(x, y, z, dist) is IsInDist(x, y, z,
+		// dist + own combat reach) (Object.cpp:1213-1226) and
+		// IsWithinDist2d(x, y, dist) the 2D twin; only the OWN reach
+		// is added, never a target reach. Position::IsInDist/
+		// IsInDist2d (Position.h:143-148) compare squared distance
+		// strict < (dist+reach)^2, so a negative effective distance
+		// behaves as its absolute value. Own reach rides the
+		// CombatReach field (player/creature builders populate it;
+		// gameobjects and corpses carry none, matching the
+		// WorldObject default reach 0, Object.h:313).
 		return func(_ context.Context, args []any) ([]any, error) {
 			twoDimensional := name == "IsWithinDist2d"
 			need := 4
@@ -383,15 +409,13 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			}
 			dx := float64(objectFloat(object, "X")) - point[0]
 			dy := float64(objectFloat(object, "Y")) - point[1]
-			var dist float64
-			if twoDimensional {
-				dist = math.Hypot(dx, dy)
-			} else {
+			distSq := dx*dx + dy*dy
+			if !twoDimensional {
 				dz := float64(objectFloat(object, "Z")) - point[2]
-				dist = math.Sqrt(dx*dx + dy*dy + dz*dz)
+				distSq += dz * dz
 			}
-			// Position::IsInDist (Position.h:146-148) is strict <.
-			return []any{dist < point[need-1]}, nil
+			limit := point[need-1] + float64(objectFloat(object, "CombatReach"))
+			return []any{distSq < limit*limit}, nil
 		}, true
 	case "IsInRange":
 		// Object band form (Object.cpp:1329): IsInRange(target, minRange,
@@ -539,6 +563,26 @@ func objectMapID(object *Object) uint32 {
 		return value
 	}
 	value, _ := objectUint32(object, "Map")
+	return value
+}
+
+// objectSameMap is the GetMap() == obj->GetMap() leg of
+// WorldObject::IsInMap (Object.cpp:1206-1211): map-object identity,
+// so the instance must match too. A missing InstanceId field reads 0.
+func objectSameMap(first, second *Object) bool {
+	if objectMapID(first) != objectMapID(second) {
+		return false
+	}
+	firstInstance, _ := objectUint32(first, "InstanceId")
+	secondInstance, _ := objectUint32(second, "InstanceId")
+	return firstInstance == secondInstance
+}
+
+func objectInWorld(object *Object) bool {
+	value, ok := object.Fields["InWorld"].(bool)
+	if !ok {
+		return true
+	}
 	return value
 }
 

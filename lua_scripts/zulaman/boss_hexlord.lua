@@ -523,10 +523,11 @@ end
 -- C++ ResetTimer room check (boss_hexlord.cpp:371-381): every 5s, if the
 -- boss is within 10 yd of (119.223, 1035.45, 29.4481) it evades with no
 -- re-arm (the evade cancels the timers). IsWithinDist3d's twin:
--- point-form GetDistance <= 10 + GetCombatReach()
--- (Object.cpp:1213-1216: IsWithinDist3d adds the combat reach).
+-- point-form GetDistance < 10 + GetCombatReach() (Object.cpp:1213:
+-- IsWithinDist3d adds the own combat reach; Position::IsInDist is
+-- strict, Position.h:146).
 onRoomCheck = function(creature, guid)
-    if creature:GetDistance(119.223, 1035.45, 29.4481) <= 10 + creature:GetCombatReach() then
+    if creature:GetDistance(119.223, 1035.45, 29.4481) < 10 + creature:GetCombatReach() then
         creature:EnterEvadeMode()
         return
     end

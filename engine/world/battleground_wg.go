@@ -512,11 +512,12 @@ func (wg *wgBattlegroundState) queuedDeadAtGraveyard(gy uint8) []uint64 {
 // closestWGGraveyard mirrors Battlefield::GetClosestGraveyard
 // (Battlefield.cpp:579-600): among the graveyards controlled by the
 // player's team, the nearest by 2D distance from the graveyard's
-// WorldSafeLocs position (BfGraveyard::GetDistance, :677-681). Squared
-// distances compare in the same order as C++'s GetDistance2d. No
+// WorldSafeLocs position (BfGraveyard::GetDistance, :677-681:
+// player->GetDistance2d(safeLoc), own reach subtracted and clamped,
+// Object.cpp:1193 — clamp ties keep the first-listed graveyard). No
 // team-controlled graveyard, or no resolvable SafeLocs row, reports
 // not-found (C++ returns nullptr).
-func (s *Server) closestWGGraveyard(team uint32, x, y float32) (wotlk.WorldSafeLoc, bool) {
+func (s *Server) closestWGGraveyard(team uint32, x, y, reach float32) (wotlk.WorldSafeLoc, bool) {
 	wg := s.getOrCreateWGState()
 	wg.mu.Lock()
 	graves := wg.Graveyards
@@ -525,7 +526,7 @@ func (s *Server) closestWGGraveyard(team uint32, x, y float32) (wotlk.WorldSafeL
 		return wotlk.WorldSafeLoc{}, false
 	}
 	var best wotlk.WorldSafeLoc
-	bestDist := float32(-1)
+	bestDist := float64(-1)
 	for i := range graves {
 		if graves[i].TeamControl != team {
 			continue
@@ -534,8 +535,8 @@ func (s *Server) closestWGGraveyard(team uint32, x, y float32) (wotlk.WorldSafeL
 		if err != nil || !found {
 			continue
 		}
-		dx, dy := loc.X-x, loc.Y-y
-		if dist := dx*dx + dy*dy; bestDist < 0 || dist < bestDist {
+		dx, dy := float64(loc.X-x), float64(loc.Y-y)
+		if dist := pointDistance(math.Hypot(dx, dy), float64(reach)); bestDist < 0 || dist < bestDist {
 			best, bestDist = loc, dist
 		}
 	}
@@ -563,7 +564,7 @@ func (s *Server) relocateWGDeadPlayers(playerGUIDs []uint64) {
 			continue
 		}
 		if !haveGrave {
-			loc, found := s.closestWGGraveyard(teamForRace(sess.player.Race), sess.player.X, sess.player.Y)
+			loc, found := s.closestWGGraveyard(teamForRace(sess.player.Race), sess.player.X, sess.player.Y, sess.player.CombatReach)
 			if !found {
 				continue
 			}
@@ -2120,7 +2121,7 @@ func (s *Server) handleWGPlayerLeave(sess *session) {
 // (2D) yards of (x, y) shares one promotion credit. Caller holds wg.mu;
 // the player-kill path (handleWGPlayerDeath) and the NPC-credit path
 // (handleWGPromotionCredit) both funnel through it.
-func (wg *wgBattlegroundState) promoteNearbyWGPlayers(s *Server, team uint32, x, y float32) {
+func (wg *wgBattlegroundState) promoteNearbyWGPlayers(s *Server, team uint32, x, y float32, victimReach float64) {
 	for guid, t := range wg.PlayersInWar {
 		if t != team {
 			continue
@@ -2131,7 +2132,10 @@ func (wg *wgBattlegroundState) promoteNearbyWGPlayers(s *Server, team uint32, x,
 		}
 		dx := float64(sess.player.X - x)
 		dy := float64(sess.player.Y - y)
-		if math.Sqrt(dx*dx+dy*dy) > 40.0 {
+		// BattlefieldWG.cpp:1013: player->GetDistance2d(unitKilled)
+		// < 40 — both reaches subtracted, clamped, strict
+		// (Object.cpp:1187).
+		if adjustedDistance3D(math.Hypot(dx, dy), float64(sess.player.CombatReach), victimReach) >= 40.0 {
 			continue
 		}
 		wg.HandlePromotion(s, guid, t)
@@ -2159,7 +2163,7 @@ func (s *Server) handleWGPromotionCredit(ctx context.Context, killerPlayerGUID u
 	if !wg.IsActive {
 		return
 	}
-	wg.promoteNearbyWGPlayers(s, teamForRace(killerSess.player.Race), dead.X, dead.Y)
+	wg.promoteNearbyWGPlayers(s, teamForRace(killerSess.player.Race), dead.X, dead.Y, float64(dead.CombatReach))
 }
 
 // wgPromotionCreditAI ports npc_wg_give_promotion_creditAI
@@ -2230,7 +2234,7 @@ func (s *Server) handleWGPlayerDeath(victimSess *session, killerSess *session) {
 	// war active; the skinnable arm below does not, so the loop — not the
 	// whole handler — carries the gate. Caller holds wg.mu.
 	if wg.IsActive {
-		wg.promoteNearbyWGPlayers(s, killerTeam, victimSess.player.X, victimSess.player.Y)
+		wg.promoteNearbyWGPlayers(s, killerTeam, victimSess.player.X, victimSess.player.Y, float64(victimSess.player.CombatReach))
 	}
 
 	// BattlefieldWG::HandleKill (BattlefieldWG.cpp:962-977): a slain

@@ -2238,7 +2238,7 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 		// through to it. closestWGGraveyard compares against TeamControl
 		// (WGTeamAlliance 0 / WGTeamHorde 1), so the team here is
 		// teamForRace, not the 469/67 graveyard-faction team above.
-		if loc, found := s.server.closestWGGraveyard(teamForRace(s.player.Race), s.player.X, s.player.Y); found {
+		if loc, found := s.server.closestWGGraveyard(teamForRace(s.player.Race), s.player.X, s.player.Y, s.player.CombatReach); found {
 			grave, ok = loc, true
 		}
 	} else if !hasBGClosestGraveyardOverride(repopMap) {

@@ -70,6 +70,6 @@ func (s *session) recruitAFriendInRange(ms *session, maxDist float64) bool {
 	// nonzero coords — the corpse snapshot survives reclaim, so a
 	// stale snapshot must not anchor a member with no corpse).
 	px, py, pz := groupRewardAnchorPos(ms)
-	distance := ResolveGroupXPDistance(distance3D(s.player.X, s.player.Y, s.player.Z, px, py, pz), float64(s.player.CombatReach), float64(ms.player.CombatReach))
+	distance := ResolveGroupXPDistance(distance3D(s.player.X, s.player.Y, s.player.Z, px, py, pz), float64(s.player.CombatReach), groupRewardAnchorReach(ms))
 	return distance <= maxDist
 }

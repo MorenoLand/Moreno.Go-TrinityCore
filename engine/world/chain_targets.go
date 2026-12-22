@@ -309,7 +309,7 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 					if uint32(rowMap) != m.Map {
 						continue
 					}
-					accept(guid, float32(x), float32(y), float32(z), 0, uint32(unitFlags), uint32(flagsExtra), uint32(health), false, false, uint32(entry), uint32(low), uint32(faction), uint32(typeFlags), 0, playerPos{})
+					accept(guid, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach, uint32(unitFlags), uint32(flagsExtra), uint32(health), false, false, uint32(entry), uint32(low), uint32(faction), uint32(typeFlags), 0, playerPos{})
 				}
 			}
 		}

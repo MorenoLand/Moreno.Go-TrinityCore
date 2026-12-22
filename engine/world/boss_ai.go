@@ -9730,7 +9730,7 @@ func (s *Server) creatureEffectScriptEffect(ctx context.Context, m *creatureMoti
 			if value, ok, err := s.Data.SpellRadius(eff.RadiusIndex, uint32(m.Level)); err == nil && ok {
 				radius = value
 			}
-			if distance3D(ts.player.X, ts.player.Y, ts.player.Z, m.X, m.Y, m.Z) < float64(radius) {
+			if adjustedDistance3D(distance3D(ts.player.X, ts.player.Y, ts.player.Z, m.X, m.Y, m.Z), float64(ts.player.CombatReach), float64(m.CombatReach)) < float64(radius) { // SpellEffects.cpp:3684 unitTarget->GetDistance(m_caster) >= radius
 				continue
 			}
 			if s.creatureSpellTargetHasAura(m, guid, 46394) {

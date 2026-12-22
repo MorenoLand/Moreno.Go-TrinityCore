@@ -5175,7 +5175,7 @@ func (s *Server) smartEscortRewardInRange(motion *creatureMotion, sess *session)
 	if sess.isDeadOrGhost() && sess.player.hasCorpse {
 		return false
 	}
-	return dungeonMapID(s, motion.Map) || raidMapID(s, motion.Map) || distance3D(sess.player.X, sess.player.Y, sess.player.Z, motion.X, motion.Y, motion.Z) <= s.Config.MaxGroupXPDistance
+	return dungeonMapID(s, motion.Map) || raidMapID(s, motion.Map) || adjustedDistance3D(distance3D(sess.player.X, sess.player.Y, sess.player.Z, motion.X, motion.Y, motion.Z), float64(sess.player.CombatReach), float64(motion.CombatReach)) <= s.Config.MaxGroupXPDistance
 }
 
 // smartEndPath is SmartAI::EndPath (SmartAI.cpp:186-247): the escort
@@ -5297,7 +5297,7 @@ func (s *Server) smartEscortInvokerInRange(motion *creatureMotion, st *smartScri
 		if sess == nil || sess.player == nil {
 			return false
 		}
-		return sess.player.Map == motion.Map && sess.player.InstanceID == motion.InstanceID && distance3D(sess.player.X, sess.player.Y, sess.player.Z, motion.X, motion.Y, motion.Z) <= float64(checkDist)
+		return sess.player.Map == motion.Map && sess.player.InstanceID == motion.InstanceID && adjustedDistance3D(distance3D(sess.player.X, sess.player.Y, sess.player.Z, motion.X, motion.Y, motion.Z), float64(motion.CombatReach), float64(sess.player.CombatReach)) <= float64(checkDist) // SmartAI.cpp:321/329/340 GetDistance <= checkDist
 	}
 	if len(targets) == 1 && s.smartIsPlayerGUID(targets[0]) {
 		if inRange(targets[0]) {
@@ -6464,7 +6464,7 @@ func (s *Server) smartRewardPlayerAndGroupAtEvent(ctx context.Context, sess *ses
 			continue
 		}
 		mx, my, mz := groupRewardAnchorPos(m)
-		if !dungeon && distance3D(mx, my, mz, cx, cy, cz) > sess.server.Config.MaxGroupXPDistance {
+		if !dungeon && adjustedDistance3D(distance3D(mx, my, mz, cx, cy, cz), groupRewardAnchorReach(m), float64(sess.player.CombatReach)) > sess.server.Config.MaxGroupXPDistance {
 			continue
 		}
 		if m.isDeadOrGhost() && m.player.hasCorpse {
@@ -7880,7 +7880,10 @@ func (s *Server) smartActionStartClosestWaypoint(ctx context.Context, motion *cr
 				dx := float64(tx - p.X)
 				dy := float64(ty - p.Y)
 				dz := float64(tz - p.Z)
-				if d := dx*dx + dy*dy + dz*dz; d < bestDist {
+				// SmartScript.cpp:2111: creature->GetDistance(wp)
+				// subtracts the creature's own reach, clamped
+				// (Object.cpp:1181); accumulator is shared.
+				if d := pointDistance(math.Sqrt(dx*dx+dy*dy+dz*dz), float64(tm.CombatReach)); d < bestDist {
 					bestDist = d
 					closestPath, closestNode = pathID, p.Point
 				}

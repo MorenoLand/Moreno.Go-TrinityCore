@@ -2280,7 +2280,7 @@ func (s *session) handleInspectArenaTeams(ctx context.Context, payload []byte) b
 	target := targetSession.player
 
 	// IsWithinDistInMap(player, INSPECT_DISTANCE = 28.0) (ArenaTeamHandler.cpp:48)
-	if target.Map != s.player.Map {
+	if target.Map != s.player.Map || target.InstanceID != s.player.InstanceID {
 		return true
 	}
 	if !inspectWithinDistance(s.player, target) {
@@ -2340,7 +2340,7 @@ func (s *session) handleInspectHonorStats(ctx context.Context, payload []byte) b
 		return true
 	}
 	target := targetSession.player
-	if target.Map != s.player.Map {
+	if target.Map != s.player.Map || target.InstanceID != s.player.InstanceID {
 		return true
 	}
 	if !inspectWithinDistance(s.player, target) {

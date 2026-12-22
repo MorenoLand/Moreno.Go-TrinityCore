@@ -227,7 +227,8 @@ local function bossTick(creature, guid)
     -- Evade check (boss_the_black_stalker.cpp:125-138): 5s init
     -- then 1s — home position via creature:GetHomePosition()
     -- (lua_creature_events.go:6482, x/y/z/o); beyond 60 yd 3D
-    -- (C++ IsWithinDist3d, pure Euclidean) -> EnterEvadeMode()
+    -- (C++ !IsWithinDist3d(home, 60), Object.cpp:1213: own combat
+    -- reach added, strict) -> EnterEvadeMode()
     -- (lua_creature_events.go:5200; fires ev23 then ev2, the
     -- C++ EnterEvadeMode twin, moroes precedent) + return,
     -- skipping the rest of the tick (C++-exact); re-arm 1000
@@ -237,7 +238,7 @@ local function bossTick(creature, guid)
         local dx = creature:GetX() - hx
         local dy = creature:GetY() - hy
         local dz = creature:GetZ() - hz
-        if math.sqrt(dx * dx + dy * dy + dz * dz) > 60 then
+        if math.sqrt(dx * dx + dy * dy + dz * dz) >= 60 + creature:GetCombatReach() then
             creature:EnterEvadeMode()
             return
         end

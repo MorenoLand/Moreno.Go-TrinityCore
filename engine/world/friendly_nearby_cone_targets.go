@@ -383,7 +383,7 @@ func (s *session) friendlyScanCandidates(ctx context.Context, cx, cy, radius flo
 						visit(friendlyCandidate{guid: guid, mapID: uint32(rowMap), instanceID: instanceID,
 							x: float32(x), y: float32(y), z: float32(z), unitFlags: uint32(unitFlags),
 							flagsExtra: uint32(flagsExtra), health: uint32(health), faction: uint32(faction), typeFlags: uint32(typeFlags), entry: uint32(entry),
-							reach: float32(reach)})
+							reach: s.server.loadCreatureStats(ctx, uint32(entry)).CombatReach}) // scaled model reach, like the motion leg (Creature.cpp:3206)
 					}
 				}
 			}

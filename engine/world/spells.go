@@ -4564,7 +4564,7 @@ func (s *session) handleCastSpell(ctx context.Context, payload []byte) bool {
 		}
 		if targetGUID != 0 && s.server.findSessionByGUID(targetGUID) != nil {
 			if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
-				if distance3D(s.player.X, s.player.Y, s.player.Z, tgt.X, tgt.Y, tgt.Z) < 8 {
+				if adjustedDistance3D(distance3D(s.player.X, s.player.Y, s.player.Z, tgt.X, tgt.Y, tgt.Z), float64(s.player.CombatReach), float64(tgt.CombatReach)) < 8 { // spell_dk.cpp:2759 caster->GetDistance(target) < 8
 					_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedTooClose), true)
 					s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "death grip initial too close to player target")
 					return true
@@ -23266,7 +23266,9 @@ func (s *session) spellTargetTimeDelayMs(ctx context.Context, spell wotlk.Spell,
 		dx := target.X - s.player.X
 		dy := target.Y - s.player.Y
 		dz := target.Z - s.player.Z
-		computedDist := float32(math.Sqrt(float64(dx*dx + dy*dy + dz*dz)))
+		// Spell.cpp:2160: m_caster->GetDistance(x, y, z) subtracts the
+		// caster's own reach, clamped (Object.cpp:1181).
+		computedDist := float32(pointDistance(math.Sqrt(float64(dx*dx+dy*dy+dz*dz)), float64(s.player.CombatReach)))
 		if computedDist > 5.0 {
 			dist = computedDist
 		} else {
@@ -23277,7 +23279,7 @@ func (s *session) spellTargetTimeDelayMs(ctx context.Context, spell wotlk.Spell,
 			dx := corpse.X - s.player.X
 			dy := corpse.Y - s.player.Y
 			dz := corpse.Z - s.player.Z
-			computedDist := float32(math.Sqrt(float64(dx*dx + dy*dy + dz*dz)))
+			computedDist := float32(pointDistance(math.Sqrt(float64(dx*dx+dy*dy+dz*dz)), float64(s.player.CombatReach))) // Spell.cpp:2312 corpse arm, same caster-reach leg
 			if computedDist > 5.0 {
 				dist = computedDist
 			} else {

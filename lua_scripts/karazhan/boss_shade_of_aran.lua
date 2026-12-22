@@ -280,7 +280,7 @@ onFlameWreathCheck = function(creature, guid)
         local slot = st.fwTargets[i]
         if slot then
             local unit = findPlayerByGuid(slot.guid)
-            if unit and dist2d(unit:GetX(), unit:GetY(), slot.x, slot.y) > 3 then
+            if unit and dist2d(unit:GetX(), unit:GetY(), slot.x, slot.y) >= 3 + 1.5 then -- !unit->IsWithinDist2d(pos, 3), Object.cpp:1223: player reach 1.5 added, strict
                 -- C++ unit->CastSpell(unit, 20476, me->GetGUID()) resolves to
                 -- CastSpellExtraArgs(ObjectGuid) -> TRIGGERED_FULL_MASK
                 -- (SpellDefines.h: the third-arg GUID ctor is a triggered

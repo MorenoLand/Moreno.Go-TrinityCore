@@ -96,8 +96,8 @@ func instanceableMapID(srv *Server, mapID uint32) bool {
 // (Group.cpp:1962-1994, ifneed arm at 1972-1978): keep the current looter
 // while still at reward distance, else advance to the next in-range
 // member. See rotateLooter for the shared mechanics and timing deltas.
-func (g *groupState) updateLooter(srv *Server, mapID, instanceID uint32, x, y, z float32) {
-	g.rotateLooter(srv, mapID, instanceID, x, y, z, true)
+func (g *groupState) updateLooter(srv *Server, mapID, instanceID uint32, x, y, z float32, srcReach float64) {
+	g.rotateLooter(srv, mapID, instanceID, x, y, z, srcReach, true)
 }
 
 // advanceLooter is the ifneed=false arm of Group::UpdateLooterGuid
@@ -126,9 +126,43 @@ func groupRewardAnchorPos(m *session) (float32, float32, float32) {
 	return 0, 0, 0
 }
 
+// groupRewardAnchorReach is the combat reach of the anchor object
+// groupRewardAnchorPos returns: the corpse (a WorldObject, reach 0,
+// Object.h:313) while dead, else the member's own reach. C++
+// IsAtGroupRewardDistance measures pRewardSource->GetDistance(player)
+// with player swapped for the corpse (Player.cpp:24165-24172), so the
+// dead arm subtracts no member reach.
+func groupRewardAnchorReach(m *session) float64 {
+	if m != nil && m.player != nil && !(m.isDeadOrGhost() && m.player.hasCorpse) {
+		return float64(m.player.CombatReach)
+	}
+	return 0
+}
+
+// adjustedDistance3D is WorldObject::GetDistance(obj)
+// (Object.cpp:1169-1173) over a raw exact 3D distance: subtract both
+// combat reaches, clamp at 0.
+func adjustedDistance3D(raw, reachA, reachB float64) float64 {
+	if d := raw - reachA - reachB; d > 0 {
+		return d
+	}
+	return 0
+}
+
+// pointDistance is WorldObject::GetDistance(Position) /
+// GetDistance(x, y, z) / GetDistance2d(x, y) (Object.cpp:1175-1197)
+// over a raw exact distance: subtract the OWN combat reach only,
+// clamp at 0.
+func pointDistance(raw, ownReach float64) float64 {
+	if d := raw - ownReach; d > 0 {
+		return d
+	}
+	return 0
+}
+
 // opened never advances the role.
-func (g *groupState) advanceLooter(srv *Server, mapID, instanceID uint32, x, y, z float32) {
-	g.rotateLooter(srv, mapID, instanceID, x, y, z, false)
+func (g *groupState) advanceLooter(srv *Server, mapID, instanceID uint32, x, y, z float32, srcReach float64) {
+	g.rotateLooter(srv, mapID, instanceID, x, y, z, srcReach, false)
 }
 
 // rotateLooter implements Group::UpdateLooterGuid (Group.cpp:1962-1994).
@@ -141,7 +175,7 @@ func (g *groupState) advanceLooter(srv *Server, mapID, instanceID uint32, x, y, 
 // With ifneed=false the advance is unconditional. FREE_FOR_ALL never
 // rotates (Group.cpp:1965-1966). Like the rest of the group state, the
 // role is kept in memory only (no groups.looterGuid write).
-func (g *groupState) rotateLooter(srv *Server, mapID, instanceID uint32, x, y, z float32, ifneed bool) {
+func (g *groupState) rotateLooter(srv *Server, mapID, instanceID uint32, x, y, z float32, srcReach float64, ifneed bool) {
 	if g.LootMethod == 0 || len(g.Members) == 0 {
 		return
 	}
@@ -149,7 +183,7 @@ func (g *groupState) rotateLooter(srv *Server, mapID, instanceID uint32, x, y, z
 		ax, ay, az := groupRewardAnchorPos(sess)
 		return sess != nil && sess.player != nil && sess.player.Map == mapID &&
 			sess.player.InstanceID == instanceID &&
-			(dungeonMapID(srv, mapID) || distance3D(ax, ay, az, x, y, z) <= srv.Config.MaxGroupXPDistance)
+			(dungeonMapID(srv, mapID) || adjustedDistance3D(distance3D(ax, ay, az, x, y, z), groupRewardAnchorReach(sess), srcReach) <= srv.Config.MaxGroupXPDistance)
 	}
 	// ifneed arm (Group.cpp:1972-1978): keep the current looter.
 	if ifneed && atRewardDistance(srv.findSessionByGUID(g.LooterGUID)) {

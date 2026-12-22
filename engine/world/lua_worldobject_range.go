@@ -714,7 +714,8 @@ func luaRangeMethods(srv *Server, origin func() luaRangeOrigin) map[string]scrip
 				if _, ok := objectUint32Field(target, "MapId"); !ok {
 					targetMap, _ = objectUint32Field(target, "Map")
 				}
-				if targetMap != o.mapID {
+				targetInstance, _ := objectUint32Field(target, "InstanceId")
+				if targetMap != o.mapID || targetInstance != o.instance {
 					return []any{false}, nil
 				}
 				tx, _ := objectFloat32Field(target, "X")

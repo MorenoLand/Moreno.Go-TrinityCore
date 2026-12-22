@@ -268,7 +268,7 @@ func (s *session) spellGOAreaTargetsWithMasksAndCenters(ctx context.Context, spe
 		// and each matching leg contributes its own effect's bit.
 		var matchMask uint32
 		for _, leg := range legs {
-			if distance3D(g.x, g.y, g.z, leg.cx, leg.cy, leg.cz) <= leg.radius && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if distance3D(g.x, g.y, g.z, leg.cx, leg.cy, leg.cz) < leg.radius && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				matchMask |= 1 << uint(leg.effIndex)
 			}
 		}
@@ -380,7 +380,7 @@ func (s *session) spellGOConeTargetsWithMasks(ctx context.Context, spell wotlk.S
 		}
 		var matchMask uint32
 		for _, leg := range legs {
-			if distance3D(g.x, g.y, g.z, s.player.X, s.player.Y, s.player.Z) <= leg.radius && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if distance3D(g.x, g.y, g.z, s.player.X, s.player.Y, s.player.Z) < leg.radius && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				matchMask |= 1 << uint(leg.effIndex)
 			}
 		}
@@ -534,7 +534,7 @@ func (s *Server) creatureGOAreaTargetsWithMasksAndCenters(ctx context.Context, m
 	seen := make(map[uint64]struct{})
 	for _, leg := range legs {
 		s.scanNearbyGameObjectsAtServer(ctx, m.Map, m.InstanceID, leg.cx, leg.cy, float32(leg.radius), func(g nearbyGameObject) {
-			if distance3D(g.x, g.y, g.z, leg.cx, leg.cy, leg.cz) > leg.radius || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if distance3D(g.x, g.y, g.z, leg.cx, leg.cy, leg.cz) >= leg.radius || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				return
 			}
 			masks[g.guid] |= 1 << uint(leg.effIndex)
@@ -609,7 +609,7 @@ func (s *Server) creatureGOConeTargetsWithMasks(ctx context.Context, m *creature
 			} else if !hasInArc(m.Orientation, m.X, m.Y, g.x, g.y, math.Pi/2) {
 				return
 			}
-			if distance3D(g.x, g.y, g.z, m.X, m.Y, m.Z) > leg.radius || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if distance3D(g.x, g.y, g.z, m.X, m.Y, m.Z) >= leg.radius || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				return
 			}
 			masks[g.guid] |= 1 << uint(leg.effIndex)

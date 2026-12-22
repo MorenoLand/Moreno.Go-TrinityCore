@@ -56,7 +56,7 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 		s.debug("areatrigger ignored: unknown trigger", "account", s.accountName, "trigger", triggerID)
 		return true
 	}
-	if !atEntry.IsInAreaTriggerRadius(s.player.Map, s.player.X, s.player.Y, s.player.Z) {
+	if !atEntry.IsInAreaTriggerRadius(s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.CombatReach) {
 		s.debug("areatrigger ignored: out of radius", "account", s.accountName, "trigger", triggerID)
 		return true
 	}

@@ -2193,8 +2193,10 @@ func (s *session) areaExploredOrEventHappens(ctx context.Context, questID uint32
 // twin's gate, Player.cpp:24152; a live member never carries a corpse,
 // so it coincides with GroupEventHappens' !GetCorpse() test). Unlike
 // the kill-credit fan-out there is no caller fallback: a grouped caller
-// out of range earns nothing. Snapshot objects without an InstanceId
-// field are treated as same-instance when the maps match.
+// out of range earns nothing. The distance is GetDistance(obj)
+// (Object.cpp:1169): both combat reaches subtracted, clamped at 0;
+// the event object's reach rides its CombatReach field (0 for
+// gameobjects).
 func (s *session) groupEventHappens(ctx context.Context, questID uint32, obj *scripting.Object) {
 	if s == nil || s.player == nil || s.server == nil {
 		return
@@ -2203,7 +2205,8 @@ func (s *session) groupEventHappens(ctx context.Context, questID uint32, obj *sc
 		s.areaExploredOrEventHappens(ctx, questID)
 		return
 	}
-	mapID, instanceID, hasInstance, x, y, z, ok := luaWorldObjectPosition(obj)
+	mapID, instanceID, _, x, y, z, ok := luaWorldObjectPosition(obj)
+	objReach, _ := objectFloat32Field(obj, "CombatReach")
 	if !ok {
 		return
 	}
@@ -2212,11 +2215,11 @@ func (s *session) groupEventHappens(ctx context.Context, questID uint32, obj *sc
 		if m == nil || m.player == nil {
 			continue
 		}
-		if m.player.Map != mapID || (hasInstance && m.player.InstanceID != instanceID) {
+		if m.player.Map != mapID || m.player.InstanceID != instanceID {
 			continue
 		}
 		mx, my, mz := groupRewardAnchorPos(m)
-		if !dungeon && distance3D(mx, my, mz, x, y, z) > s.server.Config.MaxGroupXPDistance {
+		if !dungeon && adjustedDistance3D(distance3D(mx, my, mz, x, y, z), groupRewardAnchorReach(m), float64(objReach)) > s.server.Config.MaxGroupXPDistance {
 			continue
 		}
 		if m.isDeadOrGhost() && m.player.hasCorpse {

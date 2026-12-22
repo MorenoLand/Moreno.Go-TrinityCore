@@ -9123,8 +9123,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		mapID, instanceID := motion.Map, motion.InstanceID
 		x, y, z := motion.X, motion.Y, motion.Z
+		reach := motion.CombatReach
 		s.motionMu.Unlock()
-		return []any{s.nearestGameObjectByEntry(ctx, mapID, instanceID, x, y, z, entry, dist32)}, nil
+		return []any{s.nearestGameObjectByEntry(ctx, mapID, instanceID, x, y, z, entry, dist32, reach)}, nil
 	}
 	// Eluna nearest/in-range family (WorldObjectMethods.h):
 	// GetNearestPlayer/GetNearestCreature/GetNearestGameObject/
@@ -9336,7 +9337,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		mapID, instanceID, sx, sy, sz, selfReach := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.combatReachOrDefault()
 		s.motionMu.Unlock()
 		resolved, ok := s.combatTargetByGUID(ctx, mapID, instanceID, guid)
-		if !ok || resolved.Map != mapID {
+		if !ok || resolved.Map != mapID || resolved.InstanceID != instanceID {
 			return []any{false}, nil
 		}
 		dx := float64(sx - resolved.X)
@@ -9706,9 +9707,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		"X": state.X, "Y": state.Y, "Z": state.Z, "Orientation": motion.Orientation,
 		"Health": state.Health, "MaxHealth": state.MaxHealth, "Level": state.Level,
 		"Power": motion.Powers[motionPowerType], "MaxPower": motion.MaxPowers[motionPowerType],
-		"PowerType":  motionPowerType,
-		"InstanceId": motion.InstanceID,
-		"InWorld":    true,
+		"PowerType":   motionPowerType,
+		"InstanceId":  motion.InstanceID,
+		"InWorld":     true,
+		"CombatReach": motion.combatReachOrDefault(),
 	}, Methods: methods}
 }
 

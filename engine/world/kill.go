@@ -827,18 +827,12 @@ func ResolveGroupXPMapEligibility(memberMap, rewardMap, memberInstance, rewardIn
 	return memberMap == rewardMap && memberInstance == rewardInstance
 }
 
+// ResolveGroupXPDistance is WorldObject::GetDistance(obj)
+// (Object.cpp:1169-1173): exact distance minus both combat reaches,
+// clamped at 0. A zero reach is real (corpse/gameobject anchor,
+// Object.h:313) and is not defaulted.
 func ResolveGroupXPDistance(distance, memberReach, rewardReach float64) float64 {
-	if memberReach <= 0 {
-		memberReach = 1.5
-	}
-	if rewardReach <= 0 {
-		rewardReach = 1.5
-	}
-	distance -= memberReach + rewardReach
-	if distance < 0 {
-		return 0
-	}
-	return distance
+	return adjustedDistance3D(distance, memberReach, rewardReach)
 }
 
 func ResolveNpcBotXPGain(xp uint32, botCount, reduction uint8) uint32 {
@@ -866,7 +860,7 @@ func (s *Server) atGroupKillRewardDistance(member *session, target combatTarget,
 	// Player::IsAtGroupRewardDistance (Player.cpp:24165-24166) anchors
 	// on the member's corpse while dead, not the ghost position.
 	ax, ay, az := groupRewardAnchorPos(member)
-	distance := ResolveGroupXPDistance(distance3D(ax, ay, az, target.X, target.Y, target.Z), float64(member.player.CombatReach), float64(target.CombatReach))
+	distance := ResolveGroupXPDistance(distance3D(ax, ay, az, target.X, target.Y, target.Z), groupRewardAnchorReach(member), float64(target.CombatReach))
 	return dungeon || distance <= s.Config.MaxGroupXPDistance
 }
 
@@ -4062,7 +4056,7 @@ func (s *session) grantCreatureKillQuestCredit(ctx context.Context, creatureEntr
 				continue
 			}
 			mx, my, mz := groupRewardAnchorPos(m)
-			if !inDungeon && distance3D(mx, my, mz, target.X, target.Y, target.Z) > s.server.Config.MaxGroupXPDistance {
+			if !inDungeon && adjustedDistance3D(distance3D(mx, my, mz, target.X, target.Y, target.Z), groupRewardAnchorReach(m), float64(target.CombatReach)) > s.server.Config.MaxGroupXPDistance {
 				continue
 			}
 		}
@@ -4384,7 +4378,7 @@ func (s *session) handleEffectKillCreditGroup(ctx context.Context, targetGUID ui
 			continue
 		}
 		mx, my, mz := groupRewardAnchorPos(m)
-		if !dungeon && distance3D(mx, my, mz, tx, ty, tz) > targetSess.server.Config.MaxGroupXPDistance {
+		if !dungeon && adjustedDistance3D(distance3D(mx, my, mz, tx, ty, tz), groupRewardAnchorReach(m), float64(targetSess.player.CombatReach)) > targetSess.server.Config.MaxGroupXPDistance {
 			continue
 		}
 		if m.isDeadOrGhost() && m.player.hasCorpse {

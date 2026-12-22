@@ -424,7 +424,7 @@ func (s *Server) recordLootAllowedLooters(ctx context.Context, loot *activeLootS
 		// (dungeons always qualify, Player.cpp:24168-24169); a dead member's
 		// distance is measured from their corpse (groupRewardAnchorPos).
 		mx, my, mz := groupRewardAnchorPos(m)
-		if !opener.isDungeonMap(loot.MapID) && distance3D(mx, my, mz, tx, ty, tz) > float64(s.Config.MaxGroupXPDistance) {
+		if !opener.isDungeonMap(loot.MapID) && adjustedDistance3D(distance3D(mx, my, mz, tx, ty, tz), groupRewardAnchorReach(m), s.lootSourceReach(loot)) > float64(s.Config.MaxGroupXPDistance) {
 			continue
 		}
 		members = append(members, m)
@@ -1886,7 +1886,7 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 			s.server.groupsMu.Lock()
 			grp := s.server.groups[s.groupID]
 			if grp != nil && loot.RoundRobinPlayer == 0 {
-				grp.updateLooter(s.server, goMap, s.player.InstanceID, goX, goY, goZ)
+				grp.updateLooter(s.server, goMap, s.player.InstanceID, goX, goY, goZ, 0)
 				// Player::SendLoot GO arm (Player.cpp:8597): the fill passes
 				// the opener as lootOwner, so Loot::FillLoot (Loot.cpp:214)
 				// sets roundRobinPlayer to the OPENER, not the rotating
@@ -1901,7 +1901,7 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 				// this loot's looter is captured; a loot that is never opened
 				// never advances the role.
 				if loot.Money != 0 || len(loot.Items) != 0 {
-					grp.advanceLooter(s.server, goMap, s.player.InstanceID, goX, goY, goZ)
+					grp.advanceLooter(s.server, goMap, s.player.InstanceID, goX, goY, goZ, 0)
 				}
 			}
 			s.server.groupsMu.Unlock()
@@ -2104,7 +2104,7 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 		s.server.groupsMu.Lock()
 		grp := s.server.groups[s.groupID]
 		if grp != nil && loot.RoundRobinPlayer == 0 {
-			grp.updateLooter(s.server, target.Map, target.InstanceID, target.X, target.Y, target.Z)
+			grp.updateLooter(s.server, target.Map, target.InstanceID, target.X, target.Y, target.Z, float64(target.CombatReach))
 			// Unit.cpp:11214-11257: the kill-time fill passes the (ifneed-
 			// updated) group looter as lootOwner, so Loot::FillLoot
 			// (Loot.cpp:214) sets roundRobinPlayer to the rotating group
@@ -2130,7 +2130,7 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 			// right after this loot's looter is captured; a loot that is
 			// never opened never advances the role.
 			if loot.Money != 0 || len(loot.Items) != 0 {
-				grp.advanceLooter(s.server, target.Map, target.InstanceID, target.X, target.Y, target.Z)
+				grp.advanceLooter(s.server, target.Map, target.InstanceID, target.X, target.Y, target.Z, float64(target.CombatReach))
 			}
 		}
 		s.server.groupsMu.Unlock()
@@ -2812,25 +2812,42 @@ func (s *session) sendLootResponse(ctx context.Context, loot *activeLootState) e
 // looted object (Player.cpp:24160), not the master looter — creature/
 // vehicle loot from the live motion, static gameobjects from the
 // gameobject row. Returns false when the source can't be resolved.
-func (s *Server) lootMasterListAnchor(ctx context.Context, loot *activeLootState) (float32, float32, float32, bool) {
+// lootMasterListAnchor resolves the looted object's position and
+// combat reach (creature motion reach; gameobjects reach 0,
+// Object.h:313) for the IsAtGroupRewardDistance GetDistance leg
+// (Object.cpp:1169-1173).
+func (s *Server) lootMasterListAnchor(ctx context.Context, loot *activeLootState) (float32, float32, float32, float64, bool) {
 	if s == nil || loot == nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
 	switch uint16(loot.TargetGUID >> 48) {
 	case 0xF130, 0xF150:
 		if motion := s.findCreatureMotion(loot.MapID, loot.InstanceID, loot.TargetGUID); motion != nil {
-			return motion.X, motion.Y, motion.Z, true
+			return motion.X, motion.Y, motion.Z, float64(motion.CombatReach), true
 		}
 	case 0xF110:
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
 			low := uint32(loot.TargetGUID & 0xFFFFFFFF)
 			var x, y, z float32
 			if err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT position_x, position_y, position_z FROM gameobject WHERE guid = ? LIMIT 1`, low).Scan(&x, &y, &z); err == nil {
-				return x, y, z, true
+				return x, y, z, 0, true
 			}
 		}
 	}
-	return 0, 0, 0, false
+	return 0, 0, 0, 0, false
+}
+
+// lootSourceReach is the looted object's combat reach for
+// IsAtGroupRewardDistance sites that already carry its position:
+// creature motion reach, 0 for gameobjects and unresolvable sources.
+func (s *Server) lootSourceReach(loot *activeLootState) float64 {
+	if s == nil || loot == nil {
+		return 0
+	}
+	if motion := s.findCreatureMotion(loot.MapID, loot.InstanceID, loot.TargetGUID); motion != nil {
+		return float64(motion.CombatReach)
+	}
+	return 0
 }
 
 func (s *session) sendLootMasterList(loot *activeLootState) {
@@ -2849,11 +2866,11 @@ func (s *session) sendLootMasterList(loot *activeLootState) {
 	// MaxGroupXPDistance (default 74, not 100). The caller is the member, so
 	// a dead member's distance is measured from their corpse
 	// (groupRewardAnchorPos), not the ghost.
-	ax, ay, az, ok := s.server.lootMasterListAnchor(context.Background(), loot)
+	ax, ay, az, srcReach, ok := s.server.lootMasterListAnchor(context.Background(), loot)
 	if !ok {
 		// Unresolvable source: keep the master-looter anchor rather than
 		// sending no list at all.
-		ax, ay, az = s.player.X, s.player.Y, s.player.Z
+		ax, ay, az, srcReach = s.player.X, s.player.Y, s.player.Z, float64(s.player.CombatReach)
 	}
 	members := s.server.getGroupSessions(s.groupID)
 	var nearMembers []*session
@@ -2862,7 +2879,7 @@ func (s *session) sendLootMasterList(loot *activeLootState) {
 			continue
 		}
 		mx, my, mz := groupRewardAnchorPos(m)
-		if distance3D(mx, my, mz, ax, ay, az) <= s.server.Config.MaxGroupXPDistance {
+		if s.isDungeonMap(loot.MapID) || adjustedDistance3D(distance3D(mx, my, mz, ax, ay, az), groupRewardAnchorReach(m), srcReach) <= s.server.Config.MaxGroupXPDistance {
 			nearMembers = append(nearMembers, m)
 		}
 	}
@@ -3355,7 +3372,7 @@ func (s *session) handleLootMoney(ctx context.Context) bool {
 		lx, ly, lz := groupRewardAnchorPos(s)
 		inDungeon := s.isDungeonMap(s.player.Map)
 		for _, m := range allGroupSess {
-			if m.player != nil && m.player.Map == s.player.Map && m.player.InstanceID == s.player.InstanceID && (inDungeon || distance3D(lx, ly, lz, m.player.X, m.player.Y, m.player.Z) <= s.server.Config.MaxGroupXPDistance) {
+			if m.player != nil && m.player.Map == s.player.Map && m.player.InstanceID == s.player.InstanceID && (inDungeon || adjustedDistance3D(distance3D(lx, ly, lz, m.player.X, m.player.Y, m.player.Z), groupRewardAnchorReach(s), float64(m.player.CombatReach)) <= s.server.Config.MaxGroupXPDistance) {
 				nearMembers = append(nearMembers, m)
 			}
 		}
@@ -3860,7 +3877,7 @@ func (s *Server) autoStoreLootCurrencyTokens(ctx context.Context, loot *activeLo
 			// player->IsAtGroupRewardDistance(lootOwner) with the member as
 			// the caller — a dead member's distance anchors on their corpse.
 			mx, my, mz := groupRewardAnchorPos(m)
-			if !inDungeon && distance3D(opener.player.X, opener.player.Y, opener.player.Z, mx, my, mz) > s.Config.MaxGroupXPDistance {
+			if !inDungeon && adjustedDistance3D(distance3D(opener.player.X, opener.player.Y, opener.player.Z, mx, my, mz), groupRewardAnchorReach(m), float64(opener.player.CombatReach)) > s.Config.MaxGroupXPDistance {
 				continue
 			}
 			present = append(present, m)
@@ -4606,7 +4623,7 @@ func (s *Server) startGroupLootRoll(ctx context.Context, sourceGUID uint64, slot
 			continue
 		}
 		mx, my, mz := groupRewardAnchorPos(m)
-		if !inDungeon && looter.player != nil && distance3D(mx, my, mz, looter.player.X, looter.player.Y, looter.player.Z) > s.Config.MaxGroupXPDistance {
+		if !inDungeon && looter.player != nil && adjustedDistance3D(distance3D(mx, my, mz, looter.player.X, looter.player.Y, looter.player.Z), groupRewardAnchorReach(m), float64(looter.player.CombatReach)) > s.Config.MaxGroupXPDistance {
 			continue
 		}
 		eligible = append(eligible, m)
@@ -4844,7 +4861,7 @@ func (s *Server) startGroupQuestLootRoll(ctx context.Context, sourceGUID uint64,
 			continue
 		}
 		mx, my, mz := groupRewardAnchorPos(m)
-		if !inDungeon && looter.player != nil && distance3D(mx, my, mz, looter.player.X, looter.player.Y, looter.player.Z) > s.Config.MaxGroupXPDistance {
+		if !inDungeon && looter.player != nil && adjustedDistance3D(distance3D(mx, my, mz, looter.player.X, looter.player.Y, looter.player.Z), groupRewardAnchorReach(m), float64(looter.player.CombatReach)) > s.Config.MaxGroupXPDistance {
 			continue
 		}
 		eligible = append(eligible, m)

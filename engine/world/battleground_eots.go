@@ -1042,7 +1042,7 @@ func (s *Server) sweepEOTSFelReaverFlagCapture(eots *eotsBattlegroundState) {
 	if !controlledByTeam {
 		return
 	}
-	if distance3D(carrier.player.X, carrier.player.Y, carrier.player.Z, 2044.0, 1729.729, 1190.03) >= 3.0 {
+	if pointDistance(distance3D(carrier.player.X, carrier.player.Y, carrier.player.Z, 2044.0, 1729.729, 1190.03), float64(carrier.player.CombatReach)) >= 3.0 { // BattlegroundEY.cpp:290 player->GetDistance(point) < 3
 		return
 	}
 	s.captureEOTSFlag(eots, carrier, team)
