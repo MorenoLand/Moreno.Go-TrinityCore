@@ -1028,15 +1028,14 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		// MovementHandler.cpp:408-426 (HandleMovementOpcodes undermap leg):
 		// below the map's minimum height the player is out of bounds — set
 		// PLAYER_FLAGS_IS_OUT_OF_BOUNDS, take void damage, and corpse if
-		// still alive (GM/etc). Go has no height-grid model, so the leg keys
-		// on C++'s no-grid fallback: Map::GetMinHeight returns -500.0f with
-		// no grid (Map.cpp:2535). Battleground::HandlePlayerUnderMap has no
-		// override anywhere in C++ (base returns false, Battleground.h:473),
-		// so the BG gate is a documented no-bridge and the leg always runs;
-		// grid-based per-cell min heights have no Go bridge. Kept on the
-		// non-vehicle path like C++ (the vehicle block returns before
-		// UpdatePosition).
-		if info.Z < -500 {
+		// still alive (GM/etc). The threshold is Map::GetMinHeight over
+		// the tile flight-bounds planes (mapMinHeight, -500 with no
+		// planes). Battleground::HandlePlayerUnderMap has no override
+		// anywhere in C++ (base returns false, Battleground.h:473), so
+		// the BG gate is a documented no-bridge and the leg always runs.
+		// Kept on the non-vehicle path like C++ (the vehicle block
+		// returns before UpdatePosition).
+		if info.Z < s.server.mapMinHeight(s.player.Map, info.X, info.Y) {
 			if s.player.Health > 0 {
 				if s.player.PlayerFlags&playerFlagOutOfBounds == 0 {
 					s.player.PlayerFlags |= playerFlagOutOfBounds

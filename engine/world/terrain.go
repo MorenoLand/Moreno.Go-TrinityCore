@@ -2202,6 +2202,9 @@ func (s *Server) mapAreaID(mapID uint32, x, y float32) (uint32, bool) {
 		return 0, false
 	}
 	areaOffset := binary.LittleEndian.Uint32(header[12:16])
+	if areaOffset == 0 {
+		return 0, false
+	}
 	if _, err := file.Seek(int64(areaOffset), io.SeekStart); err != nil {
 		return 0, false
 	}
@@ -2214,12 +2217,13 @@ func (s *Server) mapAreaID(mapID uint32, x, y float32) (uint32, bool) {
 	if flags&terrainAreaNoArea != 0 {
 		return gridArea, gridArea != 0
 	}
+	// A short area array still leaves _gridArea set and the partial
+	// _areaMap in place in C++ (loadAreaData assigns before reading);
+	// the unread tail is uninitialized there and zero here.
 	areas := make([]byte, 16*16*2)
-	if _, err := io.ReadFull(file, areas); err != nil {
-		return 0, false
-	}
-	localX := int(16*(terrainCenterGrid-float64(x)/terrainGridSize)) & 15
-	localY := int(16*(terrainCenterGrid-float64(y)/terrainGridSize)) & 15
+	_, _ = io.ReadFull(file, areas)
+	localX := int(16*(32-x/533.3333)) & 15
+	localY := int(16*(32-y/533.3333)) & 15
 	index := (localX*16 + localY) * 2
 	areaID := uint32(binary.LittleEndian.Uint16(areas[index : index+2]))
 	return areaID, areaID != 0
@@ -2231,9 +2235,10 @@ func (s *Server) mapAreaID(mapID uint32, x, y float32) (uint32, bool) {
 const terrainInvalidHeight = float32(-100000)
 
 const (
-	terrainHeightNoHeight = 0x0001
-	terrainHeightAsInt16  = 0x0002
-	terrainHeightAsInt8   = 0x0004
+	terrainHeightNoHeight        = 0x0001
+	terrainHeightAsInt16         = 0x0002
+	terrainHeightAsInt8          = 0x0004
+	terrainHeightHasFlightBounds = 0x0008
 )
 
 const (
@@ -2266,6 +2271,59 @@ const terrainDefaultCollisionHeight = float32(2.03128)
 var terrainHoleTabH = [4]uint16{0x1111, 0x2222, 0x4444, 0x8888}
 var terrainHoleTabV = [4]uint16{0x000F, 0x00F0, 0x0F00, 0xF000}
 
+// mapAreaChunkLoads reports whether GridMap::loadAreaData
+// (Map.cpp:1899-1915) would succeed on this .map image: a zero area
+// offset skips the chunk, otherwise the AREA fourcc must match and the
+// 16x16 area array must be present unless MAP_AREA_NO_AREA is set.
+// loadData loads chunks in area, height, liquid, holes order and stops
+// at the first failure, so a failed area chunk leaves every later
+// chunk unloaded even when its own bytes are intact.
+func mapAreaChunkLoads(data []byte) bool {
+	offset := binary.LittleEndian.Uint32(data[12:16])
+	if offset == 0 {
+		return true
+	}
+	if int(offset)+8 > len(data) || string(data[offset:offset+4]) != "AREA" {
+		return false
+	}
+	flags := binary.LittleEndian.Uint16(data[offset+4 : offset+6])
+	return flags&terrainAreaNoArea != 0 || int(offset)+8+16*16*2 <= len(data)
+}
+
+// mapHeightChunkLoads reports whether GridMap::loadHeightData
+// (Map.cpp:1917-2004) would succeed on this .map image: a zero height
+// offset skips the chunk, otherwise the MHGT fourcc must match, the
+// V9/V8 arrays must be present in the flagged encoding (unless
+// MAP_HEIGHT_NO_HEIGHT), and the flight-bounds int16[9] pair must be
+// present when MAP_HEIGHT_HAS_FLIGHT_BOUNDS is set. A failure here
+// leaves the liquid and holes chunks unloaded (loadData order), even
+// though the height itself may still read as the flat gridHeight.
+func mapHeightChunkLoads(data []byte) bool {
+	offset := binary.LittleEndian.Uint32(data[20:24])
+	if offset == 0 {
+		return true
+	}
+	if int(offset)+16 > len(data) || string(data[offset:offset+4]) != "MHGT" {
+		return false
+	}
+	flags := binary.LittleEndian.Uint32(data[offset+4 : offset+8])
+	pos := int(offset) + 16
+	if flags&terrainHeightNoHeight == 0 {
+		size := 129*129*4 + 128*128*4
+		switch {
+		case flags&terrainHeightAsInt16 != 0:
+			size = 129*129*2 + 128*128*2
+		case flags&terrainHeightAsInt8 != 0:
+			size = 129*129 + 128*128
+		}
+		if pos+size > len(data) {
+			return false
+		}
+		pos += size
+	}
+	return flags&terrainHeightHasFlightBounds == 0 || pos+9*2*2 <= len(data)
+}
+
 // mapGridHeight is GridMap::getHeight (Map.cpp:2070-2295) over the .map
 // v1.9 MHGT chunk: the 44-byte file header carries the height chunk at
 // [20:24] (map_fileheader, Map.h:90), the chunk header is fourcc MHGT +
@@ -2273,9 +2331,11 @@ var terrainHoleTabV = [4]uint16{0x000F, 0x00F0, 0x0F00, 0xF000}
 // the V9 (129x129) / V8 (128x128) arrays follow in float, uint16, or
 // uint8 form selected by the flags (checked in the C++ order: int16,
 // then int8, then float). A zero height offset means no height data
-// and reads invalid, the same as a missing tile file; any short or
-// mis-magic read also reads invalid, matching loadData failing the
-// whole grid back to the flat-INVALID default. The holes chunk (256
+// and reads invalid, the same as a missing tile file or a failed area
+// chunk ahead of it in loadData order; short V9/V8 arrays read the
+// flat header gridHeight, because loadHeightData stores it before the
+// array reads and the height function pointer only leaves
+// getHeightFromFlat after they succeed. The holes chunk (256
 // uint16 at the header holes offset, read only when holesSize is set,
 // exactly as loadData gates it) makes its cells read invalid.
 func (s *Server) mapGridHeight(mapID uint32, x, y float32) (float32, bool) {
@@ -2290,6 +2350,9 @@ func (s *Server) mapGridHeight(mapID uint32, x, y float32) (float32, bool) {
 	path := filepath.Join(s.Config.GameDataDir, "maps", fmt.Sprintf("%03d%02d%02d.map", mapID, 63-gridX, 63-gridY))
 	data, err := os.ReadFile(path)
 	if err != nil || len(data) < 44 || string(data[:4]) != "MAPS" || string(data[4:8]) != "v1.9" {
+		return 0, false
+	}
+	if !mapAreaChunkLoads(data) {
 		return 0, false
 	}
 	heightOffset := binary.LittleEndian.Uint32(data[20:24])
@@ -2308,7 +2371,7 @@ func (s *Server) mapGridHeight(mapID uint32, x, y float32) (float32, bool) {
 	switch {
 	case flags&terrainHeightAsInt16 != 0:
 		if pos+129*129*2+128*128*2 > len(data) {
-			return 0, false
+			return gridHeight, true
 		}
 		raw9 := make([]uint16, 129*129)
 		for i := range raw9 {
@@ -2324,7 +2387,7 @@ func (s *Server) mapGridHeight(mapID uint32, x, y float32) (float32, bool) {
 		scale, offset = (gridMaxHeight-gridHeight)/65535, gridHeight
 	case flags&terrainHeightAsInt8 != 0:
 		if pos+129*129+128*128 > len(data) {
-			return 0, false
+			return gridHeight, true
 		}
 		raw9 := make([]uint8, 129*129)
 		copy(raw9, data[pos:pos+129*129])
@@ -2336,7 +2399,7 @@ func (s *Server) mapGridHeight(mapID uint32, x, y float32) (float32, bool) {
 		scale, offset = (gridMaxHeight-gridHeight)/255, gridHeight
 	default:
 		if pos+129*129*4+128*128*4 > len(data) {
-			return 0, false
+			return gridHeight, true
 		}
 		raw9 := make([]float32, 129*129)
 		for i := range raw9 {
@@ -2352,16 +2415,119 @@ func (s *Server) mapGridHeight(mapID uint32, x, y float32) (float32, bool) {
 	}
 	var holes []uint16
 	if binary.LittleEndian.Uint32(data[40:44]) != 0 {
-		holesOffset := binary.LittleEndian.Uint32(data[36:40])
-		if int(holesOffset)+512 > len(data) {
-			return 0, false
-		}
+		// loadHolesData runs last: a short holes chunk leaves the
+		// partial _holes in place (unread tail uninitialized in C++,
+		// zero here) and the height data fully usable.
+		holesOffset := int(binary.LittleEndian.Uint32(data[36:40]))
 		holes = make([]uint16, 256)
 		for i := range holes {
-			holes[i] = binary.LittleEndian.Uint16(data[int(holesOffset)+i*2:])
+			if holesOffset+i*2+2 <= len(data) {
+				holes[i] = binary.LittleEndian.Uint16(data[holesOffset+i*2:])
+			}
 		}
 	}
-	return terrainInterpolateGridHeight(v9, v8, holes, x, y)*scale + offset, true
+	interp := terrainInterpolateGridHeight(v9, v8, holes, x, y)
+	if holes != nil && interp == terrainInvalidHeight {
+		return terrainInvalidHeight, true
+	}
+	return interp*scale + offset, true
+}
+
+// mapMinHeight is Map::GetMinHeight (Map.cpp:2535-2541) over the
+// flight-bounds planes loadHeightData builds (Map.cpp:1961-2001):
+// when MAP_HEIGHT_HAS_FLIGHT_BOUNDS is set, the max/min int16[9] pair
+// after the height arrays defines eight min-height planes over the
+// tile quarters, and GridMap::getMinHeight (Map.cpp:2310-2338) picks
+// the quarter from the double-grid parity and intersects the vertical
+// ray through the grid-local point with that plane. No tile, no
+// flight bounds, or a failed area/height load ahead of the planes
+// reads the -500 no-planes fallback. The max heights are stored in
+// C++ only as the fread pair; no plane is built from them.
+func (s *Server) mapMinHeight(mapID uint32, x, y float32) float32 {
+	if s == nil {
+		return -500
+	}
+	gridX := int(float64(x)/terrainGridSize + terrainCenterGrid)
+	gridY := int(float64(y)/terrainGridSize + terrainCenterGrid)
+	if gridX < 0 || gridX >= 64 || gridY < 0 || gridY >= 64 {
+		return -500
+	}
+	path := filepath.Join(s.Config.GameDataDir, "maps", fmt.Sprintf("%03d%02d%02d.map", mapID, 63-gridX, 63-gridY))
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) < 44 || string(data[:4]) != "MAPS" || string(data[4:8]) != "v1.9" || !mapAreaChunkLoads(data) {
+		return -500
+	}
+	heightOffset := binary.LittleEndian.Uint32(data[20:24])
+	if heightOffset == 0 || int(heightOffset)+16 > len(data) || string(data[heightOffset:heightOffset+4]) != "MHGT" {
+		return -500
+	}
+	flags := binary.LittleEndian.Uint32(data[heightOffset+4 : heightOffset+8])
+	if flags&terrainHeightHasFlightBounds == 0 {
+		return -500
+	}
+	pos := int(heightOffset) + 16
+	if flags&terrainHeightNoHeight == 0 {
+		size := 129*129*4 + 128*128*4
+		switch {
+		case flags&terrainHeightAsInt16 != 0:
+			size = 129*129*2 + 128*128*2
+		case flags&terrainHeightAsInt8 != 0:
+			size = 129*129 + 128*128
+		}
+		if pos+size > len(data) {
+			return -500
+		}
+		pos += size
+	}
+	if pos+9*2*2 > len(data) {
+		return -500
+	}
+	var minHeights [9]int16
+	for i := range minHeights {
+		minHeights[i] = int16(binary.LittleEndian.Uint16(data[pos+18+i*2:]))
+	}
+	const sizeOfGrids = float32(533.3333)
+	gridCoordX := int((float64(x)-float64(sizeOfGrids/2))/float64(sizeOfGrids) + 32.5)
+	gridCoordY := int((float64(y)-float64(sizeOfGrids/2))/float64(sizeOfGrids) + 32.5)
+	gx := x - float32(gridCoordX-32+1)*sizeOfGrids
+	gy := y - float32(gridCoordY-32+1)*sizeOfGrids
+	doubleGridX := int32(math.Floor(float64(-(x - sizeOfGrids*32) / (sizeOfGrids / 2))))
+	doubleGridY := int32(math.Floor(float64(-(y - sizeOfGrids*32) / (sizeOfGrids / 2))))
+	var quarterIndex int
+	if doubleGridY&1 != 0 {
+		if doubleGridX&1 != 0 {
+			quarterIndex = 4
+			if gx <= gy {
+				quarterIndex++
+			}
+		} else {
+			quarterIndex = 2
+			if -sizeOfGrids-gx > gy {
+				quarterIndex++
+			}
+		}
+	} else if doubleGridX&1 != 0 {
+		quarterIndex = 6
+		if -sizeOfGrids-gx <= gy {
+			quarterIndex++
+		}
+	} else if gx > gy {
+		quarterIndex = 1
+	}
+	indices := [8][3]int{{3, 0, 4}, {0, 1, 4}, {1, 2, 4}, {2, 5, 4}, {5, 8, 4}, {8, 7, 4}, {7, 6, 4}, {6, 3, 4}}
+	coords := [9][2]float32{
+		{0, 0}, {0, -266.66666}, {0, -533.33331},
+		{-266.66666, 0}, {-266.66666, -266.66666}, {-266.66666, -533.33331},
+		{-533.33331, 0}, {-533.33331, -266.66666}, {-533.33331, -533.33331},
+	}
+	var pts [3][3]float64
+	for i, idx := range indices[quarterIndex] {
+		pts[i] = [3]float64{float64(coords[idx][0]), float64(coords[idx][1]), float64(minHeights[idx])}
+	}
+	ux, uy, uz := pts[1][0]-pts[0][0], pts[1][1]-pts[0][1], pts[1][2]-pts[0][2]
+	vx, vy, vz := pts[2][0]-pts[0][0], pts[2][1]-pts[0][1], pts[2][2]-pts[0][2]
+	nx, ny, nz := uy*vz-uz*vy, uz*vx-ux*vz, ux*vy-uy*vx
+	return float32(pts[0][2] - (nx*(float64(gx)-pts[0][0])+ny*(float64(gy)-pts[0][1]))/nz)
 }
 
 // mapWaterLevel is Map::GetWaterLevel (Map.cpp:2879-2884) over the .map
@@ -2374,12 +2540,12 @@ func (s *Server) mapGridHeight(mapID uint32, x, y float32) (float32, bool) {
 // The second return is false only when the tile file itself is missing,
 // the C++ grid-not-loaded arm where GetWaterLevel returns 0; every other
 // failure reads the INVALID_HEIGHT sentinel, matching a loadData failure
-// leaving the default-constructed grid in place (Map.cpp:237-240) and a
+// before the liquid chunk leaving the default liquid scalars in place and a
 // missing liquid chunk leaving _liquidMap nil (getLiquidLevel,
 // Map.cpp:2340-2343 returns the global level, itself INVALID by default).
-// A present-but-corrupt height header also reads INVALID, since the
-// height load runs before the liquid load and its failure aborts the
-// whole grid; a short height array is the one unmodeled corner there.
+// A failed area or height chunk also reads INVALID, since those loads
+// run before the liquid load and their failure leaves the liquid
+// scalars at their defaults.
 // The cell math is getLiquidLevel verbatim: the grid-local coordinates
 // are MAP_RESOLUTION * (CENTER_GRID_ID - coord / SIZE_OF_GRIDS), masked
 // to the tile, then shifted by the liquid offsets, and an out-of-rect
@@ -2402,8 +2568,7 @@ func (s *Server) mapWaterLevel(mapID uint32, x, y float32) (float32, bool) {
 	if len(data) < 44 || string(data[:4]) != "MAPS" || string(data[4:8]) != "v1.9" {
 		return terrainInvalidHeight, true
 	}
-	heightOffset := binary.LittleEndian.Uint32(data[20:24])
-	if heightOffset != 0 && (int(heightOffset)+16 > len(data) || string(data[heightOffset:heightOffset+4]) != "MHGT") {
+	if !mapAreaChunkLoads(data) || !mapHeightChunkLoads(data) {
 		return terrainInvalidHeight, true
 	}
 	liquidOffset := binary.LittleEndian.Uint32(data[28:32])
@@ -2422,15 +2587,15 @@ func (s *Server) mapWaterLevel(mapID uint32, x, y float32) (float32, bool) {
 	pos := int(liquidOffset) + 16
 	if flags&terrainLiquidNoType == 0 {
 		if pos+256*2+256 > len(data) {
-			return terrainInvalidHeight, true
+			// Short type arrays abort loadLiquidData before the
+			// level map is allocated, so getLiquidLevel reads the
+			// header liquidLevel already stored.
+			return liquidLevel, true
 		}
 		pos += 256*2 + 256
 	}
 	if flags&terrainLiquidNoHeight != 0 {
 		return liquidLevel, true
-	}
-	if pos+int(width)*int(height)*4 > len(data) {
-		return terrainInvalidHeight, true
 	}
 	fx := float32(128) * (32 - x/533.3333)
 	fy := float32(128) * (32 - y/533.3333)
@@ -2443,6 +2608,11 @@ func (s *Server) mapWaterLevel(mapID uint32, x, y float32) (float32, bool) {
 		return terrainInvalidHeight, true
 	}
 	cell := pos + (int(cxInt)*int(width)+int(cyInt))*4
+	if cell+4 > len(data) {
+		// Short level map: the partial _liquidMap stays allocated;
+		// unread cells are uninitialized in C++ and zero here.
+		return 0, true
+	}
 	return math.Float32frombits(binary.LittleEndian.Uint32(data[cell : cell+4])), true
 }
 
@@ -2466,14 +2636,13 @@ type liquidData struct {
 // ground gate against the grid height, with the delta thresholds
 // (UNDER above collisionHeight, IN above 0, WATER_WALK above -0.1,
 // otherwise ABOVE_WATER). A missing tile file, a missing liquid chunk,
-// or a corrupt height chunk reads NO_WATER: in C++ any of those leaves
-// the grid default-constructed, so the no-liquid-flags arm fires first.
-// This is the grid leg only; the Map-level function is mapLiquidStatus
-// below, which runs the vmap leg first. A missing DBC store or an
-// unresolvable entry keeps the raw per-cell flags byte, the C++
-// unresolved-entry arm; the area override is skipped when the area map
-// cannot be read, where C++ would still apply the tile's grid-area
-// override.
+// or a failed area/height chunk ahead of it in loadData order reads
+// NO_WATER: in C++ any of those leaves the liquid scalars at their
+// defaults, so the no-liquid-flags arm fires first. This is the grid
+// leg only; the Map-level function is mapLiquidStatus below, which
+// runs the vmap leg first. A missing DBC store or an unresolvable
+// entry keeps the raw per-cell flags byte, the C++ unresolved-entry
+// arm.
 func (s *Server) mapGridLiquidStatus(mapID uint32, x, y, z float32, reqLiquidType uint8, collisionHeight float32) (uint32, liquidData) {
 	if s == nil {
 		return liquidStatusNoWater, liquidData{}
@@ -2489,7 +2658,7 @@ func (s *Server) mapGridLiquidStatus(mapID uint32, x, y, z float32, reqLiquidTyp
 		return liquidStatusNoWater, liquidData{}
 	}
 	heightOffset := binary.LittleEndian.Uint32(data[20:24])
-	if heightOffset != 0 && (int(heightOffset)+16 > len(data) || string(data[heightOffset:heightOffset+4]) != "MHGT") {
+	if !mapAreaChunkLoads(data) || !mapHeightChunkLoads(data) {
 		return liquidStatusNoWater, liquidData{}
 	}
 	liquidOffset := binary.LittleEndian.Uint32(data[28:32])
@@ -2507,16 +2676,23 @@ func (s *Server) mapGridLiquidStatus(mapID uint32, x, y, z float32, reqLiquidTyp
 	pos := int(liquidOffset) + 16
 	var entryArr []uint16
 	var flagsArr []uint8
+	typeShort := false
 	if flags&terrainLiquidNoType == 0 {
-		if pos+256*2+256 > len(data) {
-			return liquidStatusNoWater, liquidData{}
-		}
+		// Short type arrays abort loadLiquidData with the partial
+		// entry/flags arrays in place and no level map allocated,
+		// so the level reads the header liquidLevel; unread cells
+		// are uninitialized in C++ and zero here.
+		typeShort = pos+256*2+256 > len(data)
 		entryArr = make([]uint16, 256)
 		for i := range entryArr {
-			entryArr[i] = binary.LittleEndian.Uint16(data[pos+i*2:])
+			if pos+i*2+2 <= len(data) {
+				entryArr[i] = binary.LittleEndian.Uint16(data[pos+i*2:])
+			}
 		}
 		flagsArr = make([]uint8, 256)
-		copy(flagsArr, data[pos+512:pos+512+256])
+		if pos+512 < len(data) {
+			copy(flagsArr, data[pos+512:])
+		}
 		pos += 256*2 + 256
 	}
 	if globalFlags == 0 && flagsArr == nil {
@@ -2562,18 +2738,14 @@ func (s *Server) mapGridLiquidStatus(mapID uint32, x, y, z float32, reqLiquidTyp
 		return liquidStatusNoWater, liquidData{}
 	}
 	var liquidLevel float32
-	if flags&terrainLiquidNoHeight != 0 {
+	if flags&terrainLiquidNoHeight != 0 || typeShort {
 		liquidLevel = globalLevel
-	} else {
-		if pos+int(width)*int(height)*4 > len(data) {
-			return liquidStatusNoWater, liquidData{}
-		}
-		cell := pos + (int(lxInt)*int(width)+int(lyInt))*4
+	} else if cell := pos + (int(lxInt)*int(width)+int(lyInt))*4; cell+4 <= len(data) {
 		liquidLevel = math.Float32frombits(binary.LittleEndian.Uint32(data[cell : cell+4]))
 	}
 	var ground float32
 	if heightOffset == 0 {
-		ground = 0
+		ground = terrainInvalidHeight
 	} else {
 		var ok bool
 		ground, ok = s.mapGridHeight(mapID, x, y)

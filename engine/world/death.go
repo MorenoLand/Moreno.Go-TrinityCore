@@ -2270,12 +2270,13 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 	// transport leg is GetTransport (the MO transport, recovered
 	// through the vehicle base chain by playerTransportGUID — a
 	// cannon rider on a gunship deck auto-revives, a rider on a
-	// vehicle elsewhere does not) and the NEED_FLY
-	// leg via the AreaTable DBC entry of the player's area; the
-	// minimum-height leg has no bridge — Go models no terrain min-height, so
-	// the homebind fallback on a missing grave (Player.cpp:5151-5152) is
-	// unreachable too.
-	shouldResurrect := s.server.playerTransportGUID(s.player) != 0
+	// vehicle elsewhere does not), the NEED_FLY leg via the AreaTable
+	// DBC entry of the player's area, and the minimum-height leg via
+	// Map::GetMinHeight over the tile flight-bounds planes
+	// (mapMinHeight), which also drives the homebind fallback on a
+	// missing grave (Player.cpp:5151-5152).
+	belowMinHeight := s.player.Z < s.server.mapMinHeight(s.player.Map, s.player.X, s.player.Y)
+	shouldResurrect := s.server.playerTransportGUID(s.player) != 0 || belowMinHeight
 	if !shouldResurrect && s.isDeadOrGhost() && s.areaID != 0 && s.server != nil && s.server.Data != nil {
 		if area, found, err := s.server.Data.Area(s.areaID); err == nil && found && area.Flags&areaFlagNeedFly != 0 {
 			shouldResurrect = true
@@ -2369,6 +2370,8 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 				sendReleaseLoc()
 			}
 		}
+	} else if belowMinHeight {
+		s.teleportTo(s.player.HomebindMap, s.player.HomebindX, s.player.HomebindY, s.player.HomebindZ, s.player.Orientation)
 	} else {
 		s.debug("no graveyard found, staying at current location", "account", s.accountName, "guid", s.playerGUID)
 	}
