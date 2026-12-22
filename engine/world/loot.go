@@ -4536,30 +4536,9 @@ func (s *session) despawnFullyLootedChestOrGoober(goState *dynamicGameObjectStat
 		if srv.gameObjectState(goState.Map, goState.InstanceID, goState.GUID) == nil {
 			return
 		}
-		spawn := gameObjectSpawn{
-			GUID:           goState.LowGUID,
-			OwnerGUID:      goState.OwnerGUID,
-			Entry:          goState.Entry,
-			Map:            goState.Map,
-			X:              goState.X,
-			Y:              goState.Y,
-			Z:              goState.Z,
-			Orientation:    goState.Orientation,
-			RotationX:      dynLocalRotation(goState)[0],
-			RotationY:      dynLocalRotation(goState)[1],
-			RotationZ:      dynLocalRotation(goState)[2],
-			RotationW:      dynLocalRotation(goState)[3],
-			State:          goState.State,
-			Type:           goState.Type,
-			DisplayID:      goState.DisplayID,
-			Size:           goState.Size,
-			PhaseMask:      goState.PhaseMask,
-			ParentRotation: [4]float32{0, 0, 0, 1},
-		}
-		updates := protocol.NewUpdateData()
-		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
-		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-			srv.broadcastGameObjectCreateToVisibleSet(packet.Opcode, packet.Payload.Bytes(), goState)
+		if live := srv.gameObjectState(goState.Map, goState.InstanceID, goState.GUID); live != nil {
+			snapshot := *live
+			srv.broadcastGameObjectCreateForState(&snapshot)
 		}
 	})
 }

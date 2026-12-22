@@ -1410,35 +1410,24 @@ func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
 	if respawnDelay <= 0 {
 		return
 	}
-	spawn := gameObjectSpawn{
-		GUID: goState.LowGUID, Entry: goState.Entry, Map: goState.Map,
-		X: goState.X, Y: goState.Y, Z: goState.Z, Orientation: goState.Orientation,
-		RotationX: dynLocalRotation(goState)[0], RotationY: dynLocalRotation(goState)[1],
-		RotationZ: dynLocalRotation(goState)[2], RotationW: dynLocalRotation(goState)[3],
-		State: goState.SpawnState, AnimProgress: goState.AnimProgress, ArtKit: goState.ArtKit,
-		Type: goState.Type, DisplayID: goState.DisplayID, Size: goState.Size,
-		Flags: goState.Flags, Faction: goState.Faction, PhaseMask: goState.PhaseMask,
-		ParentRotation: goState.ParentRotation,
-	}
 	mapID, instanceID, guid := goState.Map, goState.InstanceID, goState.GUID
 	time.AfterFunc(time.Duration(respawnDelay)*time.Second, func() {
 		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, false)
-		if s.gameObjectState(mapID, instanceID, guid) == nil {
+		s.objectsMu.Lock()
+		st := s.gameObjectStateLocked(mapID, instanceID, guid)
+		if st == nil {
+			s.objectsMu.Unlock()
 			return
 		}
-		s.objectsMu.Lock()
-		if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil {
-			st.LootState = goLootStateReady
-			st.LootStateSet = true
-			st.LootStateUnitGUID = 0
-			st.State = st.SpawnState
-		}
+		st.LootState = goLootStateReady
+		st.LootStateSet = true
+		st.LootStateUnitGUID = 0
+		st.State = st.SpawnState
+		snapshot := *st
 		s.objectsMu.Unlock()
-		updates := protocol.NewUpdateData()
-		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
-		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-			s.broadcastToVisibleSetForGameObject(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, guid)
-		}
+		// Respawn create reads the live record per observer
+		// (UpdateObjectVisibility on the GO_JUST_DEACTIVATED arm).
+		s.broadcastGameObjectCreateForState(&snapshot)
 	})
 }
 
@@ -1704,6 +1693,118 @@ func (s *Server) broadcastGameObjectValuesUpdateInInstance(mapID, instanceID uin
 		}
 		return buildGameObjectValuesPacket(guid, perViewer)
 	})
+}
+
+// gameObjectSpawnFromState is the create-block field set of a live
+// GO record: BuildCreateUpdateBlockForPlayer reads the live values
+// (state, artkit, anim progress, flags, display, faction, owner,
+// rotations), so every create broadcast builds from the record at
+// send time, never a schedule-time capture.
+func gameObjectSpawnFromState(st *dynamicGameObjectState) gameObjectSpawn {
+	return gameObjectSpawn{
+		GUID:           st.LowGUID,
+		OwnerGUID:      st.OwnerGUID,
+		Entry:          st.Entry,
+		Map:            st.Map,
+		X:              st.X,
+		Y:              st.Y,
+		Z:              st.Z,
+		Orientation:    st.Orientation,
+		RotationX:      dynLocalRotation(st)[0],
+		RotationY:      dynLocalRotation(st)[1],
+		RotationZ:      dynLocalRotation(st)[2],
+		RotationW:      dynLocalRotation(st)[3],
+		State:          st.State,
+		AnimProgress:   st.AnimProgress,
+		ArtKit:         st.ArtKit,
+		Type:           st.Type,
+		DisplayID:      st.DisplayID,
+		Size:           st.Size,
+		Flags:          st.Flags,
+		Faction:        st.Faction,
+		PhaseMask:      st.PhaseMask,
+		ParentRotation: dynParentRotation(st),
+	}
+}
+
+// broadcastGameObjectCreateForState is the per-observer create
+// broadcast of GameObject::AddToWorld ->
+// UpdateObjectVisibilityOnCreate: each recipient's block is built
+// for that observer (BuildValuesUpdate, GameObject.cpp:2538-2618 —
+// quest dyn flags and the groupLootRules chest forced-flags), and
+// the recipient set runs the CanSeeOrDetect legs the grid sweep
+// runs: server-only spell focus never streams (IsNeverVisible,
+// GameObject.cpp:1256-1264), phase gate with GM seers passing,
+// visibility-range distance from the seer viewpoint with the
+// transport/destructible-building/owner always-visible bypass
+// (IsAlwaysVisibleFor, GameObject.cpp:1267-1290; the
+// friendly-to-owner leg has no twin, as on the sweep), and the trap
+// stealth/invisibility detect leg. The single-packet fan-out this
+// replaces sent DynFlags 0 and unmasked chest flags to a flat
+// map-range set.
+func (s *Server) broadcastGameObjectCreateForState(st *dynamicGameObjectState) {
+	if s == nil || st == nil {
+		return
+	}
+	ctx := context.Background()
+	if st.Type == GameObjectTypeSpellFocus && s.loadGameObjectTemplateData(ctx, st.Entry)[3] == 1 {
+		return
+	}
+	var groupLootRules uint32
+	if st.Type == GameObjectTypeChest && (st.LootRecipientGUID != 0 || st.LootRecipientGroupID != 0) {
+		groupLootRules = s.loadGameObjectTemplateData(ctx, st.Entry)[15]
+	}
+	var trapStealthed, trapInvisible int64
+	if st.Type == GameObjectTypeTrap {
+		trapStealthed, trapInvisible = s.gameObjectTemplateTrapStealthInvisible(ctx, st.Entry)
+	}
+	sourcePhase := st.PhaseMask
+	if sourcePhase == 0 {
+		sourcePhase = 1
+	}
+	radius := s.gameObjectVisibilityRangeForState(st.Map, st.Entry, st.Type, st.FarVisible)
+	base := gameObjectSpawnFromState(st)
+	s.sessionsMu.RLock()
+	targets := make([]seerRecipient, 0, len(s.sessions))
+	for target := range s.sessions {
+		if !target.authed || !target.worldReady.Load() || target.player == nil {
+			continue
+		}
+		if target.player.Map != st.Map || target.player.InstanceID != st.InstanceID {
+			continue
+		}
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
+	}
+	s.sessionsMu.RUnlock()
+	for _, target := range targets {
+		viewer := target.sess
+		isGM := viewer.player.ExtraFlags&playerExtraGMOn != 0 || viewer.player.PlayerFlags&playerFlagGM != 0
+		if !isGM && sourcePhase&viewer.currentPlayerPhaseMask() == 0 {
+			continue
+		}
+		ownerSeer := st.OwnerGUID != 0 && st.OwnerGUID == viewer.playerGUID
+		if st.Type != GameObjectTypeTransport && st.Type != GameObjectTypeDestructibleBuilding && !ownerSeer {
+			rx, ry := target.x, target.y
+			if vx, vy, _, ok := s.seerDeliveryPosition(st.Map, st.InstanceID, target.guid, target.farsight); ok {
+				rx, ry = vx, vy
+			}
+			if math.Hypot(float64(rx-st.X), float64(ry-st.Y)) > radius {
+				continue
+			}
+		}
+		if st.Type == GameObjectTypeTrap && !s.playerCanDetectGameObject(viewer, *viewer.player, st.X, st.Y, st.Z, st.Type, trapStealthed, trapInvisible, 0, 0, st.OwnerGUID) {
+			continue
+		}
+		spawn := base
+		spawn.Flags = gameObjectChestFlagsForObserver(spawn.Flags, st.Type, groupLootRules,
+			st.LootRecipientGUID, st.LootRecipientGroupID, viewer.playerGUID, viewer.groupID)
+		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, viewer, st.Entry, st.Type, st.Map, st.InstanceID, st.GUID, isGM)
+		updates := protocol.NewUpdateData()
+		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+			_ = viewer.write(packet.Opcode, packet.Payload.Bytes(), true)
+		}
+	}
 }
 
 // fanOutGameObjectValuesUpdateByViewer delivers a per-viewer values

@@ -58,6 +58,39 @@ type goAreaLeg struct {
 	effIndex int
 }
 
+// gameObjectIsInRange mirrors GameObject::IsInRange
+// (GameObject.cpp:2105-2130), the GO leg of
+// WorldObjectSpellAreaTargetCheck (Spell.cpp:8411-8417): with a
+// GameObjectDisplayInfo entry, the point rotated into GO space by
+// the orientation yaw must lie strictly inside the raw GeoBox
+// expanded by radius on every side — no object-scale term, unlike
+// IsAtInteractDistance; a coincident point (2D distance fuzzyEq 0,
+// G3D epsilon 1e-5) is always in range. Without display info the
+// fallback is IsWithinDist3d: exact 3D distance strictly under
+// radius (GO combat reach is 0, Object.h:313).
+func (s *Server) gameObjectIsInRange(ctx context.Context, g nearbyGameObject, x, y, z float32, radius float64) bool {
+	info, ok := s.gameObjectDisplayInfo(ctx, g.entry)
+	if !ok {
+		return distance3D(g.x, g.y, g.z, x, y, z) < radius
+	}
+	sinA := math.Sin(float64(g.orientation))
+	cosA := math.Cos(float64(g.orientation))
+	dx := float64(x - g.x)
+	dy := float64(y - g.y)
+	dz := float64(z - g.z)
+	dist := math.Sqrt(dx*dx + dy*dy)
+	if dist <= 0.00001*(dist+1) {
+		return true
+	}
+	sinB := dx / dist
+	cosB := dy / dist
+	lx := dist * (cosA*cosB + sinA*sinB)
+	ly := dist * (cosA*sinB - sinA*cosB)
+	return lx < float64(info.GeoBoxMax[0])+radius && lx > float64(info.GeoBoxMin[0])-radius &&
+		ly < float64(info.GeoBoxMax[1])+radius && ly > float64(info.GeoBoxMin[1])-radius &&
+		dz < float64(info.GeoBoxMax[2])+radius && dz > float64(info.GeoBoxMin[2])-radius
+}
+
 // branch (see the checkpoint audit for this run): both dispatch to
 // Spell::SelectImplicitTargetObjectTargets (Spell.cpp:1558), which selects
 // only the client's explicit object/item target — Go's cast packet already
@@ -145,10 +178,9 @@ func (s *session) spellGOAreaRadius(spell wotlk.Spell, effectMask uint32) float6
 // Selection: WorldObjectSpellAreaTargetCheck (Spell.cpp:8409) — for
 // gameobjects GameObject::IsInRange, "isInRange including the dimension of
 // the GO" (GameObject.cpp:2105: an oriented GeoBox overlap test against
-// GameObjectDisplayInfo). This twin does not consult the
-// GameObjectDisplayInfo reader yet, so the dimension term degrades to
-// the C++ no-display-info fallback — a plain 3D
-// distance test (IsWithinDist3d) against the GO position. Then
+// GameObjectDisplayInfo, gameObjectIsInRange). The static-row scan box
+// stays the leg radius, where C++ cell visitation also reaches GOs
+// centered somewhat beyond it. Then
 // WorldObjectSpellTargetCheck::operator() (Spell.cpp:8316):
 // TARGET_CHECK_DEFAULT has no faction case in the switch, and
 // SpellInfo::CheckTarget is always valid for gameobjects
@@ -263,13 +295,13 @@ func (s *session) spellGOAreaTargetsWithMasksAndCenters(ctx context.Context, spe
 	masks := make(map[uint64]uint32)
 	seen := make(map[uint64]struct{})
 	s.scanNearbyGameObjects(ctx, float32(maxRadius), func(g nearbyGameObject) {
-		// GameObject::IsInRange (GameObject.cpp:2105) without the
-		// display-info dimension term: 3D distance from the leg's center.
-		// A match on any leg joins the list (per-effect selections union),
-		// and each matching leg contributes its own effect's bit.
+		// GameObject::IsInRange (GameObject.cpp:2105) from the leg's
+		// center. A match on any leg joins the list (per-effect
+		// selections union), and each matching leg contributes its own
+		// effect's bit.
 		var matchMask uint32
 		for _, leg := range legs {
-			if distance3D(g.x, g.y, g.z, leg.cx, leg.cy, leg.cz) < leg.radius && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if s.server.gameObjectIsInRange(ctx, g, leg.cx, leg.cy, leg.cz, leg.radius) && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				matchMask |= 1 << uint(leg.effIndex)
 			}
 		}
@@ -381,7 +413,7 @@ func (s *session) spellGOConeTargetsWithMasks(ctx context.Context, spell wotlk.S
 		}
 		var matchMask uint32
 		for _, leg := range legs {
-			if distance3D(g.x, g.y, g.z, s.player.X, s.player.Y, s.player.Z) < leg.radius && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if s.server.gameObjectIsInRange(ctx, g, s.player.X, s.player.Y, s.player.Z, leg.radius) && implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				matchMask |= 1 << uint(leg.effIndex)
 			}
 		}
@@ -535,7 +567,7 @@ func (s *Server) creatureGOAreaTargetsWithMasksAndCenters(ctx context.Context, m
 	seen := make(map[uint64]struct{})
 	for _, leg := range legs {
 		s.scanNearbyGameObjectsAtServer(ctx, m.Map, m.InstanceID, leg.cx, leg.cy, float32(leg.radius), func(g nearbyGameObject) {
-			if distance3D(g.x, g.y, g.z, leg.cx, leg.cy, leg.cz) >= leg.radius || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if !s.gameObjectIsInRange(ctx, g, leg.cx, leg.cy, leg.cz, leg.radius) || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				return
 			}
 			masks[g.guid] |= 1 << uint(leg.effIndex)
@@ -610,7 +642,7 @@ func (s *Server) creatureGOConeTargetsWithMasks(ctx context.Context, m *creature
 			} else if !hasInArc(m.Orientation, m.X, m.Y, g.x, g.y, math.Pi/2) {
 				return
 			}
-			if distance3D(g.x, g.y, g.z, m.X, m.Y, m.Z) >= leg.radius || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
+			if !s.gameObjectIsInRange(ctx, g, m.X, m.Y, m.Z, leg.radius) || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {
 				return
 			}
 			masks[g.guid] |= 1 << uint(leg.effIndex)

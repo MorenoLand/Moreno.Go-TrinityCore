@@ -467,9 +467,19 @@ func (s *Server) spawnDynamicSpellObject(object *dynamicSpellObjectState, durati
 	// AddPassenger analog, and dynobjFollowTransport re-derives the
 	// world position from it on every 500ms pass.
 	s.dynobjCaptureTransport(object)
+	// DYNAMICOBJECT_CASTTIME is stamped at Create
+	// (DynamicObject.cpp:109), not by the spawn sites.
+	object.CastTime = uint32(time.Now().UnixMilli())
 	s.objectsMu.Lock()
 	if s.dynamicSpellObjects == nil {
 		s.dynamicSpellObjects = make(map[uint64]*dynamicSpellObjectState)
+	}
+	if _, exists := s.dynamicSpellObjects[object.GUID]; exists {
+		// AddToWorld's IsInWorld guard (DynamicObject.cpp:55): a
+		// second add of the same object registers and broadcasts
+		// nothing (and must not leak the first despawn timer).
+		s.objectsMu.Unlock()
+		return
 	}
 	s.dynamicSpellObjects[object.GUID] = object
 	if duration > 0 {
@@ -1219,22 +1229,19 @@ func (s *Server) despawnDynamicSpellObject(guid uint64) {
 	if !ok || object == nil {
 		return
 	}
-	// DynamicObject::Remove (DynamicObject.cpp:170-177) sends the
+	// DynamicObject::Remove (DynamicObject.cpp:168-176) sends the
 	// despawn anim FIRST (SendObjectDeSpawnAnim, Object.cpp:1826),
-	// then RemoveFromWorld (DynamicObject.cpp:63-83) ends in
-	// WorldObject::RemoveFromWorld (Object.cpp:1112-1120), whose
-	// DestroyForNearbyPlayers leg sends SMSG_DESTROY_OBJECT.
+	// then RemoveFromWorld (DynamicObject.cpp:63-83): viewpoint
+	// removal, aura removal (stripping every target), unbind, and
+	// only then WorldObject::RemoveFromWorld's DestroyForNearbyPlayers
+	// SMSG_DESTROY_OBJECT. The destroy packet therefore goes last,
+	// after the aura-remove packets clients apply to the patch.
 	packet := protocol.NewBuffer(8)
 	packet.WriteU64(object.GUID)
 	// A 0 phase reads as PHASEMASK_NORMAL in the phase form, matching
 	// the dynobj's stamped phase; the nil-source form skipped the
 	// MessageDistDeliverer phase leg entirely.
 	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), packet.Bytes(), object.Map, object.InstanceID, object.X, object.Y, object.Z, object.PhaseMask)
-	s.broadcastDestroyObjectAt(object.Map, object.InstanceID, object.GUID, object.X, object.Y, object.Z, object.PhaseMask)
-	// DynamicObject::RemoveFromWorld (DynamicObject.cpp:63-83): the dynobj's
-	// own aura is removed, which strips it from every target
-	// (Aura::_Remove) — target auras never linger past the dynobj.
-	s.removeDynamicAreaAuras(object)
 	// DynamicObject::RemoveCasterViewpoint (DynamicObject.cpp:223): when a
 	// farsight-focus object despawns, the caster's viewpoint is removed
 	// (Player::SetViewpoint false arm, Player.cpp:24618) — but only if the
@@ -1248,6 +1255,11 @@ func (s *Server) despawnDynamicSpellObject(guid uint64) {
 			caster.streamNearbyObjects(context.Background())
 		}
 	}
+	// DynamicObject::RemoveFromWorld (DynamicObject.cpp:63-83): the dynobj's
+	// own aura is removed, which strips it from every target
+	// (Aura::_Remove) — target auras never linger past the dynobj.
+	s.removeDynamicAreaAuras(object)
+	s.broadcastDestroyObjectAt(object.Map, object.InstanceID, object.GUID, object.X, object.Y, object.Z, object.PhaseMask)
 }
 
 // removeDynamicAreaAuras mirrors DynamicObject::RemoveFromWorld's RemoveAura
@@ -1434,14 +1446,23 @@ func (s *session) streamDynamicSpellObjectsAt(x, y float32) {
 	if s == nil || s.server == nil || s.player == nil {
 		return
 	}
-	distance := float64(s.server.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 150
-	}
+	// Create streaming runs CanSeeOrDetect like the spawn broadcast:
+	// the map visibility range (not the flat continent config) and
+	// the phase leg (Object.cpp:1659-1662; a zero stamped mask reads
+	// PHASEMASK_NORMAL, GM seers pass as on the GO sweep).
+	distance := s.server.visibilityRangeForMap(s.player.Map)
+	isGM := s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0
 	updates := protocol.NewUpdateData()
 	s.server.objectsMu.RLock()
 	for _, object := range s.server.dynamicSpellObjects {
 		if object == nil || object.Map != s.player.Map || object.InstanceID != s.player.InstanceID || math.Hypot(float64(object.X-x), float64(object.Y-y)) > distance {
+			continue
+		}
+		phase := object.PhaseMask
+		if phase == 0 {
+			phase = 1
+		}
+		if !isGM && phase&s.currentPlayerPhaseMask() == 0 {
 			continue
 		}
 		updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object))

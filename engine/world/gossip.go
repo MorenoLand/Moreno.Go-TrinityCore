@@ -798,21 +798,11 @@ func (s *session) handleGameObjectGossipSelect(ctx context.Context, guid uint64,
 	if err != nil || goState == nil || goState.IconName == "Point" {
 		return true
 	}
-	// GameObject::IsWithinDistInMap (GameObject.cpp:2760-2763): IsInMap &&
-	// InSamePhase && IsAtInteractDistance — the range gate below is the
-	// IsAtInteractDistance leg (GeoBox containment, else exact distance
-	// against GameObject::GetInteractionDistance, GameObject.cpp:2639-2675),
-	// shared with handleGameObjectUse.
-	if goState.Map != s.player.Map || goState.InstanceID != s.player.InstanceID ||
-		!s.server.gameObjectAtInteractDistance(ctx, goState, s.player.X, s.player.Y, s.player.Z, gameObjectInteractionDistance(goState.Type)) {
-		return true
-	}
-	// InSamePhase leg (Object.h:324): a zero stored mask is the C++ PHASEMASK_NORMAL default. A forged opcode could otherwise select a phased-out GO's gossip.
-	goPhase := goState.PhaseMask
-	if goPhase == 0 {
-		goPhase = 1
-	}
-	if goPhase&s.currentPlayerPhaseMask() == 0 {
+	// GameObject::IsWithinDistInMap (GameObject.cpp:2760-2763) via
+	// GetGameObjectIfCanInteractWith, lock-spell range leg included,
+	// shared with handleGameObjectUse. A forged opcode could otherwise
+	// select a phased-out or out-of-range GO's gossip.
+	if !s.gameObjectWithinDistInMap(ctx, goState) {
 		return true
 	}
 	// MiscHandler.cpp:162-164 (HandleGossipSelectOptionOpcode) — the

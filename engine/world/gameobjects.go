@@ -1403,6 +1403,60 @@ func (s *Server) gameObjectAtInteractDistance(ctx context.Context, state *dynami
 	return distance3D(x, y, z, state.X, state.Y, state.Z) <= radius
 }
 
+// gameObjectAtInteractDistanceForPlayer mirrors the Player form of
+// GameObject::IsAtInteractDistance (GameObject.cpp:2720-2734) with
+// no spell in hand: GetSpellForLock (GameObject.cpp:2765-2799)
+// supplies the spell, whose GetMaxRange(IsPositive) — the raw DBC
+// range pair, no SPELLMOD_RANGE (GetMaxRange's caster leg is null
+// here, SpellInfo.cpp:3061-3075), 0 when the range row is missing —
+// governs a spell-focus GO by exact distance and any other GO with
+// a GameObjectDisplayInfo entry by GeoBox containment. Without a
+// lock spell, or a lock spell on a GO with no display info, the
+// per-type interaction distance governs.
+func (s *session) gameObjectAtInteractDistanceForPlayer(ctx context.Context, state *dynamicGameObjectState) bool {
+	if s == nil || s.player == nil || s.server == nil || state == nil {
+		return false
+	}
+	if spellID := s.spellForLockID(ctx, state.Entry); spellID != 0 && s.server.Data != nil {
+		if spell, ok, err := s.server.Data.Spell(spellID); err == nil && ok {
+			maxRange := float64(0)
+			if rangeEntry, rangeOK, _ := s.server.Data.SpellRange(spell.RangeIndex); rangeOK {
+				maxRange = spellDBCMaxRange(spellIsPositive(spell), rangeEntry)
+			}
+			if state.Type == GameObjectTypeSpellFocus {
+				return distance3D(s.player.X, s.player.Y, s.player.Z, state.X, state.Y, state.Z) <= maxRange
+			}
+			if _, hasDisplayInfo := s.server.gameObjectDisplayInfo(ctx, state.Entry); hasDisplayInfo {
+				return s.server.gameObjectAtInteractDistance(ctx, state, s.player.X, s.player.Y, s.player.Z, maxRange)
+			}
+		}
+	}
+	return s.server.gameObjectAtInteractDistance(ctx, state, s.player.X, s.player.Y, s.player.Z, gameObjectInteractionDistance(state.Type))
+}
+
+// gameObjectWithinDistInMap mirrors GameObject::IsWithinDistInMap
+// (GameObject.cpp:2760-2763): IsInMap && InSamePhase &&
+// IsAtInteractDistance(player) — the Player::GetGameObjectIfCanInteractWith
+// range gate (Player.cpp:2383-2384) behind the use, report-use and
+// gossip-select opcodes. A zero stored phase mask is the C++
+// PHASEMASK_NORMAL default.
+func (s *session) gameObjectWithinDistInMap(ctx context.Context, state *dynamicGameObjectState) bool {
+	if s == nil || s.player == nil || state == nil {
+		return false
+	}
+	if state.Map != s.player.Map || state.InstanceID != s.player.InstanceID {
+		return false
+	}
+	goPhase := state.PhaseMask
+	if goPhase == 0 {
+		goPhase = 1
+	}
+	if goPhase&s.currentPlayerPhaseMask() == 0 {
+		return false
+	}
+	return s.gameObjectAtInteractDistanceForPlayer(ctx, state)
+}
+
 func (s *session) handleGameObjectUse(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil || len(payload) == 0 {
 		return true
@@ -1463,22 +1517,11 @@ func (s *session) handleGameObjectUse(ctx context.Context, payload []byte) bool 
 		return true
 	}
 
-	// GameObject::IsWithinDistInMap (GameObject.cpp:2760-2763): IsInMap &&
-	// InSamePhase && IsAtInteractDistance — the range gate below is the
-	// IsAtInteractDistance leg (GeoBox containment, else exact distance
-	// against the GetInteractionDistance table).
-	if goState.Map != s.player.Map || goState.InstanceID != s.player.InstanceID ||
-		!s.server.gameObjectAtInteractDistance(ctx, goState, s.player.X, s.player.Y, s.player.Z, gameObjectInteractionDistance(goState.Type)) {
-		return true
-	}
-	// InSamePhase leg (Object.h:324): a zero stored mask is the C++
-	// PHASEMASK_NORMAL default. A forged opcode could otherwise loot or
-	// quest-credit a phased-out GO.
-	goPhase := goState.PhaseMask
-	if goPhase == 0 {
-		goPhase = 1
-	}
-	if goPhase&s.currentPlayerPhaseMask() == 0 {
+	// GameObject::IsWithinDistInMap (GameObject.cpp:2760-2763) via
+	// Player::GetGameObjectIfCanInteractWith (Player.cpp:2383-2384),
+	// lock-spell range leg included. A forged opcode could otherwise
+	// loot or quest-credit a phased-out or out-of-range GO.
+	if !s.gameObjectWithinDistInMap(ctx, goState) {
 		return true
 	}
 
@@ -2219,18 +2262,12 @@ func (s *session) handleGameObjectReportUse(ctx context.Context, payload []byte)
 		return true
 	}
 	// The GetGameObjectIfCanInteractWith gates (Player.cpp:2363): the "Point"
-	// icon, InSamePhase and interaction range gates apply here as in C++.
+	// icon and GameObject::IsWithinDistInMap (GameObject.cpp:2760-2763,
+	// GeoBox/lock-spell legs included) apply here as in C++.
 	if goState.IconName == "Point" {
 		return true
 	}
-	goPhase := goState.PhaseMask
-	if goPhase == 0 {
-		goPhase = 1
-	}
-	if goPhase&s.currentPlayerPhaseMask() == 0 {
-		return true
-	}
-	if goState.Map != s.player.Map || goState.InstanceID != s.player.InstanceID || distance3D(s.player.X, s.player.Y, s.player.Z, goState.X, goState.Y, goState.Z) > gameObjectInteractionDistance(goState.Type) {
+	if !s.gameObjectWithinDistInMap(ctx, goState) {
 		return true
 	}
 	// Eluna GAMEOBJECT_EVENT_ON_USE (event 14), fired from
@@ -2881,35 +2918,6 @@ func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {
 	dyn.SpawnState = dyn.State
 	s.storeGameObjectState(dyn)
 
-	spawn := gameObjectSpawn{
-		GUID:           dyn.LowGUID,
-		OwnerGUID:      dyn.OwnerGUID,
-		Entry:          dyn.Entry,
-		Map:            dyn.Map,
-		X:              dyn.X,
-		Y:              dyn.Y,
-		Z:              dyn.Z,
-		Orientation:    dyn.Orientation,
-		RotationX:      dynLocalRotation(dyn)[0],
-		RotationY:      dynLocalRotation(dyn)[1],
-		RotationZ:      dynLocalRotation(dyn)[2],
-		RotationW:      dynLocalRotation(dyn)[3],
-		State:          dyn.State,
-		AnimProgress:   dyn.AnimProgress,
-		ArtKit:         dyn.ArtKit,
-		Type:           dyn.Type,
-		DisplayID:      dyn.DisplayID,
-		Size:           dyn.Size,
-		Flags:          dyn.Flags,
-		Faction:        dyn.Faction,
-		PhaseMask:      dyn.PhaseMask,
-		ParentRotation: dynParentRotation(dyn),
-	}
-	updates := protocol.NewUpdateData()
-	updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
-	if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
-		s.broadcastGameObjectCreateToVisibleSet(packet.Opcode, packet.Payload.Bytes(), dyn)
-	}
 	// Eluna GAMEOBJECT_EVENT_ON_SPAWN (event 2), fired from
 	// ScriptMgr::GetGameObjectAI (ScriptMgr.cpp:1692-1699) via
 	// GameObject::AIM_Initialize at Create (GameObject.cpp:400), before
@@ -2933,6 +2941,12 @@ func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {
 	// GOs are per-client update packets, so their map add has no Go
 	// counterpart.
 	s.triggerGameObjectEvent(context.Background(), dyn.GUID, scripting.GameObjectEventOnAdd)
+	// Per-observer create broadcast last: Map::AddToMap runs
+	// UpdateObjectVisibilityOnCreate after AddToWorld (Map.cpp:667-680),
+	// so hook-side state/flag writes land in the create block. Quest
+	// dyn flags, chest forced-flags and the CanSeeOrDetect recipient
+	// legs are per observer.
+	s.broadcastGameObjectCreateForState(dyn)
 }
 
 func isFishingSpell(spellID uint32) bool {

@@ -5456,11 +5456,10 @@ func goInteractDistance(goType uint8) float64 {
 // pass. Spell-focus GOs check the spell's DBC max range against the exact
 // distance; other types with a GameObjectDisplayInfo entry check GeoBox
 // containment expanded by that max range; the rest check containment /
-// exact distance against the per-type interaction distance. Documented
-// no-bridge: GetSpellForLock (GameObject.cpp:2765, no lock-spell model) —
-// with a spell always in hand here, that leg only matters for the
-// no-spell interact gates, which fall back to the interaction distance
-// exactly like C++ does when no lock spell is found.
+// exact distance against the per-type interaction distance. A spell
+// is always in hand here, so the GetSpellForLock leg
+// (GameObject.cpp:2722) never fires on this path; the no-spell
+// interact gates run it via gameObjectAtInteractDistanceForPlayer.
 func (s *session) validateSpellGORange(ctx context.Context, spell wotlk.Spell, target protocol.SpellTargetData) uint8 {
 	goGUID := spellGameObjectTargetGUID(target)
 	if goGUID == 0 || s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
@@ -5474,15 +5473,15 @@ func (s *session) validateSpellGORange(ctx context.Context, spell wotlk.Spell, t
 	// IsAtInteractDistance (GameObject.cpp:2723-2724): the spell max
 	// range — the GetMinMaxRange reach terms do not apply here, C++
 	// reads SpellInfo::GetMaxRange directly.
+	// GetMaxRange(IsPositive) (GameObject.cpp:2724): the friendly
+	// pair for a positive spell, hostile otherwise; a missing range
+	// row reads 0 (SpellInfo.cpp:3063-3064), never a pass.
 	rangeEntry, rangeOK, _ := s.server.Data.SpellRange(spell.RangeIndex)
-	maxRange := float64(rangeEntry.MaxFriendly)
-	if isHarmfulSpell(spell) {
-		maxRange = float64(rangeEntry.MaxHostile)
+	maxRange := float64(0)
+	if rangeOK {
+		maxRange = spellDBCMaxRange(spellIsPositive(spell), rangeEntry)
 	}
 	if state.Type == GameObjectTypeSpellFocus {
-		if !rangeOK {
-			return 0
-		}
 		// GameObject.cpp:2725-2726: maxRange squared vs exact distSq.
 		if distance3D(s.player.X, s.player.Y, s.player.Z, state.X, state.Y, state.Z) > maxRange {
 			return 97 // SPELL_FAILED_OUT_OF_RANGE
@@ -5492,16 +5491,14 @@ func (s *session) validateSpellGORange(ctx context.Context, spell wotlk.Spell, t
 	// GameObject.cpp:2729-2730: a display-info entry switches the
 	// radius to the spell max range (the Position form re-looks the
 	// entry up, GameObject.cpp:2738).
-	if rangeOK {
-		if _, hasDisplayInfo := s.server.gameObjectDisplayInfo(ctx, entry); hasDisplayInfo {
-			if !s.server.gameObjectAtInteractDistance(ctx, state, s.player.X, s.player.Y, s.player.Z, maxRange) {
-				return 97 // SPELL_FAILED_OUT_OF_RANGE
-			}
-			return 0
+	if _, hasDisplayInfo := s.server.gameObjectDisplayInfo(ctx, entry); hasDisplayInfo {
+		if !s.server.gameObjectAtInteractDistance(ctx, state, s.player.X, s.player.Y, s.player.Z, maxRange) {
+			return 97 // SPELL_FAILED_OUT_OF_RANGE
 		}
+		return 0
 	}
-	// GameObject.cpp:2733: no display info (or no range row) falls
-	// through to the interaction-distance form.
+	// GameObject.cpp:2733: no display info falls through to the
+	// interaction-distance form.
 	if !s.server.gameObjectAtInteractDistance(ctx, state, s.player.X, s.player.Y, s.player.Z, goInteractDistance(state.Type)) {
 		return 97 // SPELL_FAILED_OUT_OF_RANGE
 	}
@@ -37831,42 +37828,47 @@ func (s *session) vehicleKnowsSpell(ctx context.Context, spellID uint32) bool {
 	return false
 }
 
-// spellForLockMatchesCast mirrors GameObject::GetSpellForLock
-// (GameObject.cpp:2765-2799) for the HandleCastSpellOpcode unlearned-spell
-// allow arm (SpellHandler.cpp:397-400): the cast spell is the GO target's
-// spell-for-lock when a LOCK_KEY_SPELL case names it, or when a
-// LOCK_KEY_SKILL case's open-lock spell is it — the first qualifying player
-// spell in ascending ID order (C++'s ordered spell map), where qualifying
-// means an SPELL_EFFECT_OPEN_LOCK effect whose MiscValue matches the lock
-// skill and whose CalcValue meets the required value. LOCK_KEY_NONE cases
-// are skipped and LOCK_KEY_ITEM (or anything else) ends the scan, exactly
-// like C++; a lock case that names a different spell returns false at once
-// rather than falling through to later cases.
-func (s *session) spellForLockMatchesCast(ctx context.Context, spellID uint32, goGUID uint64) bool {
+// spellForLockID mirrors GameObject::GetSpellForLock
+// (GameObject.cpp:2765-2799): the spell whose max range governs the
+// interact-distance test for a locked GO, or 0 when no lock spell
+// applies. A LOCK_KEY_SPELL case returns its spell when the spell
+// exists and otherwise ends the scan (the Type != LOCK_KEY_SKILL
+// break at :2787-2788 fires for a missing spell too); a
+// LOCK_KEY_SKILL case returns the first qualifying player spell in
+// ascending ID order (C++'s ordered spell map), where qualifying
+// means an SPELL_EFFECT_OPEN_LOCK effect whose MiscValue matches
+// the lock skill and whose CalcValue(player) — level-scaled here,
+// combo-point and effect-modifier legs unmodeled — meets the
+// required value, and falls through to later cases when none
+// qualifies. LOCK_KEY_NONE cases are skipped; LOCK_KEY_ITEM (or
+// anything else) ends the scan.
+func (s *session) spellForLockID(ctx context.Context, entry uint32) uint32 {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil ||
-		s.server.WorldStore == nil || s.server.WorldStore.DB == nil || goGUID == 0 {
-		return false
+		s.server.WorldStore == nil || s.server.WorldStore.DB == nil || entry == 0 {
+		return 0
 	}
-	entry := uint32((goGUID >> 24) & 0xFFFFFF)
 	var goType uint32
 	var data [5]int64
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx,
 		"SELECT type, COALESCE(data0,0), COALESCE(data1,0), COALESCE(data2,0), COALESCE(data3,0), COALESCE(data4,0) FROM gameobject_template WHERE entry = ? LIMIT 1",
 		entry).Scan(&goType, &data[0], &data[1], &data[2], &data[3], &data[4]); err != nil {
-		return false
+		return 0
 	}
 	lockID := uint32(data[goLockDataIndex(goType)])
 	if lockID == 0 {
-		return false
+		return 0
 	}
 	lock, found, err := s.server.Data.Lock(lockID)
 	if err != nil || !found {
-		return false
+		return 0
 	}
 	for j := 0; j < 8; j++ {
 		switch lock.Type[j] {
 		case lockKeySpell:
-			return lock.Index[j] == spellID
+			if _, ok, serr := s.server.Data.Spell(lock.Index[j]); serr == nil && ok {
+				return lock.Index[j]
+			}
+			return 0
 		case lockKeySkill:
 			best := uint32(0)
 			for _, pSpell := range s.player.Spells {
@@ -37879,7 +37881,7 @@ func (s *session) spellForLockMatchesCast(ctx context.Context, spellID uint32, g
 					if e.Effect != spellEffectOpenLock || uint32(e.MiscValue) != lock.Index[j] {
 						continue
 					}
-					if e.CalcValue() < int32(lock.Skill[j]) {
+					if e.CalcValueForLevel(sp, uint32(s.player.Level)) < int32(lock.Skill[j]) {
 						continue
 					}
 					if best == 0 || pSpell.ID < best {
@@ -37889,15 +37891,25 @@ func (s *session) spellForLockMatchesCast(ctx context.Context, spellID uint32, g
 				}
 			}
 			if best != 0 {
-				return best == spellID
+				return best
 			}
 		case 0: // LOCK_KEY_NONE: skipped (GameObject.cpp:2780-2781)
 			continue
 		default: // LOCK_KEY_ITEM and anything else: end of scan (:2787-2788)
-			return false
+			return 0
 		}
 	}
-	return false
+	return 0
+}
+
+// spellForLockMatchesCast is the HandleCastSpellOpcode
+// unlearned-spell allow arm (SpellHandler.cpp:397-400): the cast
+// spell is the GO target's spell-for-lock.
+func (s *session) spellForLockMatchesCast(ctx context.Context, spellID uint32, goGUID uint64) bool {
+	if goGUID == 0 {
+		return false
+	}
+	return s.spellForLockID(ctx, uint32((goGUID>>24)&0xFFFFFF)) == spellID
 }
 
 // auraMapHasTriggerSpell is the map-backed core of
@@ -65946,9 +65958,17 @@ func (s *session) handleEffectAddFarsight(ctx context.Context, spell wotlk.Spell
 	if radiusErr != nil || !radiusFound {
 		return
 	}
-	duration, durationFound, durationErr := s.server.Data.SpellDuration(spell.DurationIndex, 1)
-	if durationErr != nil || !durationFound || duration <= 0 {
+	// SpellInfo::GetDuration (SpellInfo.cpp:3077-3083): the raw
+	// DurationEntry value, -1 permanent, other negatives absolute, no
+	// entry 0 for a non-passive spell. A 0 duration still creates
+	// the object and viewpoint; DynamicObject::Update expires it on
+	// the first tick (DynamicObject.cpp:156-163).
+	duration, durationFound, durationErr := s.server.Data.SpellDurationBase(spell.DurationIndex)
+	if durationErr != nil {
 		return
+	}
+	if !durationFound {
+		duration = 0
 	}
 	object := &dynamicSpellObjectState{
 		GUID:            dynamicSpellGUID(s.server.nextDynamicSpellLowGUID()),
@@ -65965,7 +65985,13 @@ func (s *session) handleEffectAddFarsight(ctx context.Context, spell wotlk.Spell
 		ObjectType:      dynamicObjectTypeFarsightFocus,
 		IsFarsightFocus: true,
 	}
-	s.server.spawnDynamicSpellObject(object, time.Duration(duration)*time.Millisecond)
+	spawnDuration := time.Duration(0) // -1: permanent, no despawn timer
+	if duration > 0 {
+		spawnDuration = time.Duration(duration) * time.Millisecond
+	} else if duration == 0 {
+		spawnDuration = time.Millisecond // expires on the first Update tick
+	}
+	s.server.spawnDynamicSpellObject(object, spawnDuration)
 	// Player::SetViewpoint apply arm (Player.cpp:24618-24631): PLAYER_FARSIGHT
 	// takes the dynobj GUID, pushed through the player's own update, then
 	// the dynobj neighbourhood is streamed — the C++ visibility tick

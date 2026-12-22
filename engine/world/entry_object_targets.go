@@ -191,10 +191,11 @@ func implicitEntryGOConditionsMet(rows []conditionRow, entry, spawnLow uint32) b
 // nearbyGameObject is a scan candidate for the gameobject container,
 // covering runtime dynamic spawns and static world rows.
 type nearbyGameObject struct {
-	guid     uint64
-	entry    uint32
-	spawnLow uint32
-	x, y, z  float32
+	guid        uint64
+	entry       uint32
+	spawnLow    uint32
+	x, y, z     float32
+	orientation float32 // GetOrientation, the GameObject::IsInRange GeoBox yaw (GameObject.cpp:2112-2113)
 }
 
 // scanNearbyGameObjectsAtServer is the Server-level form of
@@ -215,14 +216,14 @@ func (s *Server) scanNearbyGameObjectsAtServer(ctx context.Context, mapID, insta
 			continue
 		}
 		seen[dyn.GUID] = struct{}{}
-		visit(nearbyGameObject{guid: dyn.GUID, entry: dyn.Entry, spawnLow: dyn.LowGUID, x: dyn.X, y: dyn.Y, z: dyn.Z})
+		visit(nearbyGameObject{guid: dyn.GUID, entry: dyn.Entry, spawnLow: dyn.LowGUID, x: dyn.X, y: dyn.Y, z: dyn.Z, orientation: dyn.Orientation})
 	}
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
 	}
 	goArgs := make([]any, 0, 4)
 	eventClause := gameEventSpawnClause("geg.eventEntry", s.activeEventList(ctx), &goArgs)
-	query := `SELECT g.guid, g.id, g.position_x, g.position_y, g.position_z
+	query := `SELECT g.guid, g.id, g.position_x, g.position_y, g.position_z, g.orientation
 		FROM gameobject AS g
 		LEFT JOIN game_event_gameobject AS geg ON geg.guid = g.guid
 		WHERE g.map = ?
@@ -238,8 +239,8 @@ func (s *Server) scanNearbyGameObjectsAtServer(ctx context.Context, mapID, insta
 	defer rows.Close()
 	for rows.Next() {
 		var low, entry int64
-		var x, y, z float64
-		if err := rows.Scan(&low, &entry, &x, &y, &z); err != nil {
+		var x, y, z, orientation float64
+		if err := rows.Scan(&low, &entry, &x, &y, &z, &orientation); err != nil {
 			continue
 		}
 		guid := gameObjectGUID(uint32(low), uint32(entry))
@@ -249,7 +250,7 @@ func (s *Server) scanNearbyGameObjectsAtServer(ctx context.Context, mapID, insta
 		if s.isGameObjectHiddenInInstance(mapID, instanceID, guid) {
 			continue
 		}
-		visit(nearbyGameObject{guid: guid, entry: uint32(entry), spawnLow: uint32(low), x: float32(x), y: float32(y), z: float32(z)})
+		visit(nearbyGameObject{guid: guid, entry: uint32(entry), spawnLow: uint32(low), x: float32(x), y: float32(y), z: float32(z), orientation: float32(orientation)})
 	}
 }
 
