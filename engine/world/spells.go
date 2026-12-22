@@ -45694,6 +45694,7 @@ const (
 	spellAuraForceMoveForward   = 241 // SPELL_AURA_FORCE_MOVE_FORWARD (SpellAuraDefines.h:321)
 	spellAuraDetectAmore        = 170 // SPELL_AURA_DETECT_AMORE (SpellAuraDefines.h:250)
 	spellAuraUntrackable        = 120 // SPELL_AURA_UNTRACKABLE (SpellAuraDefines.h:200)
+	spellAuraEmpathy            = 121 // SPELL_AURA_EMPATHY (SpellAuraDefines.h:201)
 
 	spellEffectApplyAura           = 6
 	spellEffectPersistentAreaAura  = 27

@@ -1130,6 +1130,25 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		observer.server.creatureHasAuraTypeWithCaster(creatureAuraKey{Map: observer.player.Map, InstanceID: observer.player.InstanceID, GUID: rawGUID}, spellAuraModStalked, observer.player.GUID) {
 		values[unitFieldDynamicFlags] |= unitDynFlagTrackUnit
 	}
+	// AuraEffect::HandleAuraEmpathy (SpellAuraEffects.cpp:4792-4806)
+	// on the create path: UNIT_DYNFLAG_SPECIALINFO folds in for every
+	// observer of an empathy-carrying beast, and the SPECIAL_INFO
+	// rows (damage range, resistances) populate for the aura's
+	// caster, forced even at zero (Unit.cpp:13827-13840).
+	empathyObserver := false
+	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
+		values[unitFieldDynamicFlags] = observer.server.creatureDynamicFlagsSpecialInfo(spawn.Map, observer.player.InstanceID, rawGUID, values[unitFieldDynamicFlags])
+		if observer.server.creatureEmpathyViewer(spawn.Map, observer.player.InstanceID, rawGUID, observer.player.GUID) {
+			empathyObserver = true
+			if motion := observer.server.findCreatureMotion(spawn.Map, observer.player.InstanceID, rawGUID); motion != nil {
+				for index, value := range observer.server.creatureOwnerNotifyFields(motion) {
+					if creatureSpecialInfoIndex(index) {
+						values[index] = value
+					}
+				}
+			}
+		}
+	}
 	if spawn.Emote != 0 || spawn.emoteStateKnown {
 		values[unitNPCEmoteState] = spawn.Emote
 	}
@@ -1213,14 +1232,16 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		// leg (Unit.cpp:13818-13840): only the owner observer receives
 		// UF_FLAG_OWNER fields, private-only fields nobody.
 		if value == 0 && index != unitFieldDynamicFlags && index != unitFieldNPCFlags &&
-			!(index == unitFieldAuraState && auraStateStored) {
+			!(index == unitFieldAuraState && auraStateStored) &&
+			!(empathyObserver && creatureSpecialInfoIndex(index)) {
 			continue
 		}
 		switch creatureFieldVisibility(index) {
 		case 2:
 			continue
 		case 1:
-			if observer == nil || observer.player == nil || spawn.OwnerGUID == 0 || observer.player.GUID != spawn.OwnerGUID {
+			if !(empathyObserver && creatureSpecialInfoIndex(index)) &&
+				(observer == nil || observer.player == nil || spawn.OwnerGUID == 0 || observer.player.GUID != spawn.OwnerGUID) {
 				continue
 			}
 		}
@@ -2357,6 +2378,13 @@ func (s *Server) broadcastCreatureValuesUpdateInInstance(mapID, instanceID uint3
 		s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, 0)
 		return
 	}
+	if s.creatureHasSpecialInfo(mapID, instanceID, guid) {
+		// The SPECIAL_INFO rows are forced to the empathy caster on
+		// every values update (Unit.cpp:13838), so the shared fast
+		// packet cannot serve all viewers.
+		s.fanOutCreatureUnitFlagsUpdate(mapID, instanceID, guid, fields, fields[unitFieldFlags])
+		return
+	}
 	packet, err := s.buildCreatureValuesUpdate(guid, fields)
 	if err != nil || packet == nil {
 		return
@@ -2375,8 +2403,8 @@ func (s *Server) broadcastCreatureValuesUpdateInInstance(mapID, instanceID uint3
 // creatureFieldVisibility classifies a unit field by its
 // UnitUpdateFieldFlags row (UpdateFieldFlags.cpp:162-310): 0 = sent to
 // every viewer (PUBLIC/DYNAMIC), 1 = owner-only (PRIVATE|OWNER or
-// OWNER, incl. the SPECIAL_INFO rows — the empathy-caster leg has no
-// Go model, UNIT_DYNFLAG_SPECIALINFO is never set), 2 = never sent to
+// OWNER, incl. the SPECIAL_INFO rows, which additionally reach an
+// empathy aura's caster — creatureFieldsForViewer), 2 = never sent to
 // another viewer (PRIVATE-only / NONE; a creature's self view never
 // reaches a client).
 func creatureFieldVisibility(index int) int {
@@ -2391,21 +2419,88 @@ func creatureFieldVisibility(index int) int {
 	return 0
 }
 
+// creatureSpecialInfoIndex reports the UF_FLAG_SPECIAL_INFO rows of
+// UnitUpdateFieldFlags (UpdateFieldFlags.cpp:234-237,263-269):
+// UNIT_FIELD_MINDAMAGE..MAXOFFHANDDAMAGE and UNIT_FIELD_RESISTANCES+0..6.
+func creatureSpecialInfoIndex(index int) bool {
+	return index >= unitFieldMinDamage && index <= unitFieldMaxOffhandDamage ||
+		index >= unitFieldResistances && index < unitFieldResistances+7
+}
+
+// creatureHasSpecialInfo is the UNIT_DYNFLAG_SPECIALINFO stored bit
+// (AuraEffect::HandleAuraEmpathy, SpellAuraEffects.cpp:4792-4806) as
+// a live fold: a beast carrying any empathy aura. The remove leg's
+// HasAuraType gate is the same live-set check.
+func (s *Server) creatureHasSpecialInfo(mapID, instanceID uint32, guid uint64) bool {
+	motion := s.findCreatureMotion(mapID, instanceID, guid)
+	if motion == nil || int64(motion.CreatureType) != creatureTypeBeast {
+		return false
+	}
+	return s.creatureHasAuraType(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}, spellAuraEmpathy)
+}
+
+// creatureEmpathyViewer reports whether viewerGUID holds the
+// UF_FLAG_SPECIAL_INFO visibleFlag leg for this creature
+// (Unit.cpp:13827-13830): the special-info bit stands and the viewer
+// cast a live empathy aura on it.
+func (s *Server) creatureEmpathyViewer(mapID, instanceID uint32, guid, viewerGUID uint64) bool {
+	motion := s.findCreatureMotion(mapID, instanceID, guid)
+	if motion == nil || int64(motion.CreatureType) != creatureTypeBeast {
+		return false
+	}
+	return s.creatureHasAuraTypeWithCaster(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}, spellAuraEmpathy, viewerGUID)
+}
+
+// creatureDynamicFlagsSpecialInfo folds the derived
+// UNIT_DYNFLAG_SPECIALINFO bit into a dynamic-flags word being built
+// for the wire; the stored word never carries it.
+func (s *Server) creatureDynamicFlagsSpecialInfo(mapID, instanceID uint32, guid uint64, flags uint32) uint32 {
+	flags &^= unitDynFlagSpecialInfo
+	if s.creatureHasSpecialInfo(mapID, instanceID, guid) {
+		flags |= unitDynFlagSpecialInfo
+	}
+	return flags
+}
+
 // creatureFieldsForViewer applies the visibleFlag leg of
 // Unit::BuildValuesUpdate (Unit.cpp:13818-13840) to a caller field
 // map: owner fields (UF_FLAG_OWNER) reach only the owner viewer
 // (GetOwnerGUID == target, Unit.cpp:13824-13825; ownerGUID is the
-// UNIT_FIELD_SUMMONEDBY value), private-only fields reach nobody.
-// Returns the input map unchanged when nothing drops.
-func creatureFieldsForViewer(fields map[int]uint32, viewerGUID, ownerGUID uint64) map[int]uint32 {
+// UNIT_FIELD_SUMMONEDBY value), private-only fields reach nobody,
+// and the SPECIAL_INFO rows reach an empathy aura's caster, forced
+// in even when the delta map does not carry them (Unit.cpp:13838).
+// Returns the input map unchanged when nothing drops and no
+// special-info injection applies.
+func (s *Server) creatureFieldsForViewer(fields map[int]uint32, mapID, instanceID uint32, guid, viewerGUID, ownerGUID uint64) map[int]uint32 {
 	isOwner := ownerGUID != 0 && viewerGUID == ownerGUID
+	empathy := !isOwner && s.creatureEmpathyViewer(mapID, instanceID, guid, viewerGUID)
+	if empathy {
+		if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+			injected := make(map[int]uint32, len(fields)+11)
+			for index, value := range fields {
+				injected[index] = value
+			}
+			for index, value := range s.creatureOwnerNotifyFields(motion) {
+				if creatureSpecialInfoIndex(index) {
+					injected[index] = value
+				}
+			}
+			// Offhand damage is unmodeled on the motion; the forced
+			// row rides at its stored zero.
+			if _, ok := injected[unitFieldMinOffhandDamage]; !ok {
+				injected[unitFieldMinOffhandDamage] = 0
+				injected[unitFieldMaxOffhandDamage] = 0
+			}
+			fields = injected
+		}
+	}
 	needsFilter := false
 	for index := range fields {
 		switch creatureFieldVisibility(index) {
 		case 2:
 			needsFilter = true
 		case 1:
-			if !isOwner {
+			if !isOwner && !(empathy && creatureSpecialInfoIndex(index)) {
 				needsFilter = true
 			}
 		}
@@ -2419,7 +2514,7 @@ func creatureFieldsForViewer(fields map[int]uint32, viewerGUID, ownerGUID uint64
 		case 2:
 			continue
 		case 1:
-			if !isOwner {
+			if !isOwner && !(empathy && creatureSpecialInfoIndex(index)) {
 				continue
 			}
 		}
@@ -2700,6 +2795,7 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 			flags &^= unitDynFlagLootable
 		}
 		flags = s.creatureDynamicFlagsTrackForViewer(mapID, instanceID, guid, viewerGUID, flags)
+		flags = s.creatureDynamicFlagsSpecialInfo(mapID, instanceID, guid, flags)
 		unitFlags, hasUnitFlags := fields[unitFieldFlags]
 		if hasUnitFlags {
 			unitFlags = s.unitFlagsForViewer(viewerGUID, unitFlags)
@@ -2714,7 +2810,7 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 		}
 		faction, bytes2, hasFaction, hasBytes2, _ := s.creatureFactionFieldsForViewer(mapID, instanceID, guid, viewerGUID, viewerGroupID, fields)
 		ownerGUID := s.creatureOwnerGUIDForValues(mapID, instanceID, guid)
-		key := creatureFlagsVariant{dynamic: flags, unit: unitFlags, hasUnit: hasUnitFlags, npc: npcFlags, hasNPC: hasNPCFlags, display: displayID, hasDisplay: hasDisplayID, faction: faction, hasFaction: hasFaction, bytes2: bytes2, hasBytes2: hasBytes2, owner: ownerGUID != 0 && viewerGUID == ownerGUID}
+		key := creatureFlagsVariant{dynamic: flags, unit: unitFlags, hasUnit: hasUnitFlags, npc: npcFlags, hasNPC: hasNPCFlags, display: displayID, hasDisplay: hasDisplayID, faction: faction, hasFaction: hasFaction, bytes2: bytes2, hasBytes2: hasBytes2, owner: ownerGUID != 0 && viewerGUID == ownerGUID, empathy: s.creatureEmpathyViewer(mapID, instanceID, guid, viewerGUID)}
 		if variant, ok := variants[key]; ok {
 			return variant
 		}
@@ -2741,7 +2837,7 @@ func (s *Server) fanOutCreatureDynamicFlagsUpdate(mapID, instanceID uint32, guid
 				variantFields[unitFieldBytes2] = bytes2
 			}
 		}
-		variantFields = creatureFieldsForViewer(variantFields, viewerGUID, ownerGUID)
+		variantFields = s.creatureFieldsForViewer(variantFields, mapID, instanceID, guid, viewerGUID, ownerGUID)
 		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
 		if err != nil {
 			packet = nil
@@ -2768,6 +2864,7 @@ type creatureFlagsVariant struct {
 	bytes2     uint32
 	hasBytes2  bool
 	owner      bool
+	empathy    bool
 }
 
 // unitFlagsForViewer applies the UNIT_FIELD_FLAGS arm of
@@ -2797,7 +2894,7 @@ func (s *Server) fanOutCreatureUnitFlagsUpdate(mapID, instanceID uint32, guid ui
 	_, hasUnitFlags := fields[unitFieldFlags]
 	type variantKey struct {
 		unit, npc, display, faction, bytes2 uint32
-		owner                               bool
+		owner, empathy                      bool
 	}
 	variants := make(map[variantKey]*protocol.Packet, 4)
 	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, viewerGroupID uint64, _ bool) *protocol.Packet {
@@ -2815,7 +2912,7 @@ func (s *Server) fanOutCreatureUnitFlagsUpdate(mapID, instanceID uint32, guid ui
 		}
 		faction, bytes2, hasFaction, hasBytes2, _ := s.creatureFactionFieldsForViewer(mapID, instanceID, guid, viewerGUID, viewerGroupID, fields)
 		ownerGUID := s.creatureOwnerGUIDForValues(mapID, instanceID, guid)
-		key := variantKey{flags, npcFlags, displayID, faction, bytes2, ownerGUID != 0 && viewerGUID == ownerGUID}
+		key := variantKey{flags, npcFlags, displayID, faction, bytes2, ownerGUID != 0 && viewerGUID == ownerGUID, s.creatureEmpathyViewer(mapID, instanceID, guid, viewerGUID)}
 		if variant, ok := variants[key]; ok {
 			return variant
 		}
@@ -2841,7 +2938,7 @@ func (s *Server) fanOutCreatureUnitFlagsUpdate(mapID, instanceID uint32, guid ui
 				variantFields[unitFieldBytes2] = bytes2
 			}
 		}
-		variantFields = creatureFieldsForViewer(variantFields, viewerGUID, ownerGUID)
+		variantFields = s.creatureFieldsForViewer(variantFields, mapID, instanceID, guid, viewerGUID, ownerGUID)
 		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
 		if err != nil {
 			packet = nil
@@ -2869,7 +2966,7 @@ func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid ui
 	key := creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid}
 	type variantKey struct {
 		auraState, dynamic, unit, npc, display, faction, bytes2 uint32
-		owner                                                   bool
+		owner, empathy                                          bool
 	}
 	variants := make(map[variantKey]*protocol.Packet, 4)
 	s.fanOutCreatureValuesUpdateByViewer(func(viewerGUID, viewerGroupID uint64, pendingBind bool) *protocol.Packet {
@@ -2894,6 +2991,7 @@ func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid ui
 				flags &^= unitDynFlagLootable
 			}
 			flags = s.creatureDynamicFlagsTrackForViewer(mapID, instanceID, guid, viewerGUID, flags)
+			flags = s.creatureDynamicFlagsSpecialInfo(mapID, instanceID, guid, flags)
 			variantFields[unitFieldDynamicFlags] = flags
 		}
 		if stored, ok := fields[unitFieldFlags]; ok {
@@ -2914,11 +3012,11 @@ func (s *Server) fanOutCreatureAuraStateUpdate(mapID, instanceID uint32, guid ui
 			}
 		}
 		ownerGUID := s.creatureOwnerGUIDForValues(mapID, instanceID, guid)
-		cacheKey := variantKey{auraState, variantFields[unitFieldDynamicFlags], variantFields[unitFieldFlags], variantFields[unitFieldNPCFlags], variantFields[unitFieldDisplayID], variantFields[unitFieldFaction], variantFields[unitFieldBytes2], ownerGUID != 0 && viewerGUID == ownerGUID}
+		cacheKey := variantKey{auraState, variantFields[unitFieldDynamicFlags], variantFields[unitFieldFlags], variantFields[unitFieldNPCFlags], variantFields[unitFieldDisplayID], variantFields[unitFieldFaction], variantFields[unitFieldBytes2], ownerGUID != 0 && viewerGUID == ownerGUID, s.creatureEmpathyViewer(mapID, instanceID, guid, viewerGUID)}
 		if packet, ok := variants[cacheKey]; ok {
 			return packet
 		}
-		variantFields = creatureFieldsForViewer(variantFields, viewerGUID, ownerGUID)
+		variantFields = s.creatureFieldsForViewer(variantFields, mapID, instanceID, guid, viewerGUID, ownerGUID)
 		packet, err := s.buildCreatureValuesUpdate(guid, variantFields)
 		if err != nil {
 			packet = nil

@@ -7,6 +7,11 @@ import (
 
 const unitFieldCharmedBy = 12 // UNIT_FIELD_CHARMEDBY (UpdateFields.h)
 
+// unitFieldMaxHealthModifier is UNIT_FIELD_MAXHEALTHMODIFIER
+// (UpdateFields.h:172, PRIVATE|OWNER); no C++ writer exists, so the
+// stored value is always zero.
+const unitFieldMaxHealthModifier = 145
+
 // motionOwnerGUID is Unit::GetOwnerGUID (Unit.h:1147), the
 // UNIT_FIELD_SUMMONEDBY read. Charm overwrites motion.OwnerGUID with
 // the charmer (creaturemotion.go charm leg) while C++ charm writes
@@ -162,8 +167,7 @@ func (s *Server) creatureOwnerNotifyFields(motion *creatureMotion) map[int]uint3
 // cleared owner sends no owner packet, and a new owner player with
 // this player at client (the visiblePlayers set is the HaveAtClient
 // twin) additionally receives the UF_FLAG_OWNER notify block built
-// from the modeled state fields. DELTA: aura-folded AP multipliers and
-// resistance buff mods stay out; the raw state values ride instead.
+// from the modeled state fields, covering every UF_FLAG_OWNER row.
 func (s *session) setPlayerOwnerGUID(owner uint64) {
 	if s == nil || s.player == nil || s.player.SummonedByGUID == owner {
 		return
@@ -236,5 +240,30 @@ func (s *session) playerOwnerNotifyFields(owner uint64) map[int]uint32 {
 	for i := 1; i < 7; i++ {
 		fields[unitFieldResistances+i] = state.Resistances[i]
 	}
+	// The remaining UF_FLAG_OWNER rows (UpdateFieldFlags.cpp:204-217,
+	// :270-283, :291-309) the notify flag forces in even when
+	// unchanged (Unit.cpp:5985-5993): power-regen modifiers (mana
+	// slot carries the UpdateManaRegen value, the other power slots
+	// stay zero), resistance buff mods, attack-power multipliers,
+	// power-cost modifiers/multipliers, and the never-written
+	// UNIT_FIELD_MAXHEALTHMODIFIER at its stored zero.
+	regenFlat, regenInterrupted := manaRegenDisplayFields(s, state)
+	for i := 0; i < 7; i++ {
+		fields[unitFieldPowerRegenFlat+i] = 0
+		fields[unitFieldPowerRegenInterrupted+i] = 0
+	}
+	fields[unitFieldPowerRegenFlat] = math.Float32bits(regenFlat)
+	fields[unitFieldPowerRegenInterrupted] = math.Float32bits(regenInterrupted)
+	resPos, resNeg := s.resistanceBuffModDisplay()
+	costModifier, costMultiplier := powerCostDisplayFields(s)
+	for i := 0; i < 7; i++ {
+		fields[unitFieldResistanceBuffModsPositive+i] = uint32(int32(resPos[i]))
+		fields[unitFieldResistanceBuffModsNegative+i] = uint32(int32(resNeg[i]))
+		fields[unitFieldPowerCostModifier+i] = uint32(costModifier[i])
+		fields[unitFieldPowerCostMultiplier+i] = math.Float32bits(costMultiplier[i])
+	}
+	fields[unitFieldAttackPowerMultiplier] = math.Float32bits(s.attackPowerAuraMultiplier() - 1)
+	fields[unitFieldRangedAttackPowerMultiplier] = math.Float32bits(s.rangedAttackPowerAuraMultiplier() - 1)
+	fields[unitFieldMaxHealthModifier] = 0
 	return fields
 }

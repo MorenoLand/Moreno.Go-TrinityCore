@@ -53,6 +53,14 @@ const unitDynFlagTapped uint32 = 0x00000004
 // must receive both bits (Unit::BuildValuesUpdate, Unit.cpp:13653-13670).
 const unitDynFlagTappedByPlayer uint32 = 0x00000008
 
+// unitDynFlagSpecialInfo mirrors UNIT_DYNFLAG_SPECIALINFO
+// (SharedDefines.h:3132): set by AuraEffect::HandleAuraEmpathy
+// (SpellAuraEffects.cpp:4792-4806) on a beast carrying an empathy
+// aura; the UF_FLAG_SPECIAL_INFO rows then reach the aura's caster
+// (Unit.cpp:13827-13840). Derived from the live aura set, like
+// unitDynFlagTrackUnit, never stored.
+const unitDynFlagSpecialInfo uint32 = 0x00000010
+
 // unitDynFlagDead mirrors UNIT_DYNFLAG_DEAD (SharedDefines.h:3133):
 // the feign-death corpse flag (AuraEffect::HandleFeignDeath).
 const unitDynFlagDead uint32 = 0x00000020
