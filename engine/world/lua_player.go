@@ -9479,7 +9479,7 @@ func (s *session) luaQuestSourceItemDroppable(ctx context.Context, questID uint3
 		return false
 	}
 	var maxCount, stackable int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MaxCount, 0), COALESCE(Stackable, 1) FROM item_template WHERE entry = ?", entry).Scan(&maxCount, &stackable); err != nil {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MaxCount, 0), COALESCE(Stackable, 0) FROM item_template WHERE entry = ?", entry).Scan(&maxCount, &stackable); err != nil {
 		return false
 	}
 	owned, err := s.questInventoryItemCount(ctx, s.playerGUID, entry, true)
@@ -9489,9 +9489,7 @@ func (s *session) luaQuestSourceItemDroppable(ctx context.Context, questID uint3
 	if maxCount != 0 && int64(owned) < maxCount {
 		return true
 	}
-	if stackable < 1 {
-		stackable = 1
-	}
+	stackable = int64(itemMaxStackSize(stackable))
 	var quantities [questObjectivesCount]int64
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ItemDropQuantity1, 0), COALESCE(ItemDropQuantity2, 0), COALESCE(ItemDropQuantity3, 0), COALESCE(ItemDropQuantity4, 0) FROM quest_template WHERE ID = ?", questID).Scan(&quantities[0], &quantities[1], &quantities[2], &quantities[3]); err == nil && index >= 0 && index < len(quantities) {
 		if quantities[index] != 0 {

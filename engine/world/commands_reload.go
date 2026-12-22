@@ -205,7 +205,7 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 		}
 		if db != nil {
 			var one int
-			if err := db.QueryRowContext(ctx, "SELECT 1 FROM "+arm.table+" LIMIT 1").Scan(&one); err != nil && !errors.Is(err, sql.ErrNoRows) && !missingTable(err) {
+			if err := db.QueryRowContext(ctx, "SELECT 1 FROM "+arm.table+" LIMIT 1").Scan(&one); err != nil && !errors.Is(err, sql.ErrNoRows) && !missingTable(err) && arm.table != "item_enchantment_template" {
 				// C++ handlers return true even when the Load* call logs
 				// errors (no false leg for load failure), so the message
 				// leg returns true too — false would show the help listing.

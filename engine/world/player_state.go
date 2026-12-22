@@ -2967,16 +2967,23 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 		// bonus from weapon DPS. dpsMod comes from ScalingStatValues
 		// (ItemTemplate::getFeralBonus(dpsMod), ItemTemplate.cpp:68-78).
 		if state.Class == 11 && item.Class == itemClassWeapon && item.SubClass < 32 &&
-			(uint32(1)<<item.SubClass)&0x02A5F3 != 0 && item.Delay > 0 && !broken {
+			(uint32(1)<<item.SubClass)&0x02A5F3 != 0 && !broken {
 			// ItemTemplate::getDPS (ItemTemplate.cpp:57-66) sums only
 			// MAX_ITEM_PROTO_DAMAGES = 2 rows (Damage[0..1]); getFeralBonus
 			// (ItemTemplate.cpp:68-78); the mask 0x02A5F3 is the
 			// melee-weapon ItemSubClassMask.dbc mask. ExtraMin/MaxDamage[0]
 			// is Damage[1] (dmg_min2); rows 3..5 are dead in C++.
-			dps := item.MinDamage + item.MaxDamage + item.ExtraMinDamage[0] + item.ExtraMaxDamage[0]
-			dps = dps * 500.0 / float64(item.Delay)
+			// getDPS/getFeralBonus compute in float32
+			// (ItemTemplate.cpp:56-80); Delay == 0 zeroes getDPS
+			// but the extraDPS arm still counts.
+			var dps float32
+			if item.Delay != 0 {
+				temp := float32(item.MinDamage) + float32(item.MaxDamage) +
+					float32(item.ExtraMinDamage[0]) + float32(item.ExtraMaxDamage[0])
+				dps = temp * 500.0 / float32(item.Delay)
+			}
 			if scaled {
-				dps += float64(ssv.DPSMod(item.ScalingStatValue))
+				dps += float32(ssv.DPSMod(item.ScalingStatValue))
 			}
 			if bonus := int32(dps*14.0) - 767; bonus > 0 {
 				state.BaseFeralAP += uint32(bonus)
@@ -3151,14 +3158,32 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 						if item.Slot != 15 {
 							continue
 						}
-						// ItemTemplate::GetTotalAPBonus
-						// (ItemTemplate.cpp:141-154): ITEM_MOD_ATTACK_POWER
-						// stat values. The on-equip AP-aura spell arm has
-						// no Go model (marginal).
+						// ItemTemplate::_LoadTotalAP
+						// (ItemTemplate.cpp:141-156): ITEM_MOD_ATTACK_POWER
+						// stat values over StatsCount rows, plus every
+						// on-equip spell's SPELL_AURA_MOD_ATTACK_POWER
+						// effect CalcValue (IsAura gate, SpellInfo.cpp:375-378).
 						weaponAP := int64(state.BaseFeralAP)
-						for k := 0; k < 10; k++ {
+						for k := int64(0); k < item.StatsCount && k < 10; k++ {
 							if item.StatTypes[k] == 38 {
 								weaponAP += item.StatValues[k]
+							}
+						}
+						if s.server.Data != nil {
+							for i, spellID := range item.SpellIDs {
+								if spellID <= 0 || item.SpellTriggers[i] != 1 {
+									continue
+								}
+								spell, found, err := s.server.Data.Spell(uint32(spellID))
+								if err != nil || !found {
+									continue
+								}
+								for _, eff := range spell.Effects {
+									if eff.Aura == spellAuraModAttackPower &&
+										(spellEffectIsUnitOwnedAuraEffect(eff) || eff.Effect == 27) {
+										weaponAP += int64(eff.CalcValue())
+									}
+								}
 							}
 						}
 						baseAP += int32(float64(weaponAP) * weaponPct / 100.0)

@@ -40,6 +40,9 @@ type equippedItemStats struct {
 	Resists        [6]int64
 	StatTypes      [10]int64
 	StatValues     [10]int64
+	StatsCount     int64
+	SpellIDs       [5]int64
+	SpellTriggers  [5]int64
 	Enchantments   string
 	MaxDurability  uint32
 	Durability     uint32
@@ -246,7 +249,7 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 		holy_res, fire_res, nature_res, frost_res, shadow_res, arcane_res,
 		stat_type1, stat_value1, stat_type2, stat_value2, stat_type3, stat_value3, stat_type4, stat_value4,
 		stat_type5, stat_value5, stat_type6, stat_value6, stat_type7, stat_value7, stat_type8, stat_value8,
-		stat_type9, stat_value9, stat_type10, stat_value10, MaxDurability, ItemLevel, Quality, InventoryType, RandomSuffix, SocketColor_1, SocketColor_2, SocketColor_3, ScalingStatDistribution, ScalingStatValue, ArmorDamageModifier FROM item_template WHERE entry = ?`)
+		stat_type9, stat_value9, stat_type10, stat_value10, MaxDurability, ItemLevel, Quality, InventoryType, RandomSuffix, SocketColor_1, SocketColor_2, SocketColor_3, ScalingStatDistribution, ScalingStatValue, ArmorDamageModifier, StatsCount, spellid_1, spelltrigger_1, spellid_2, spelltrigger_2, spellid_3, spelltrigger_3, spellid_4, spelltrigger_4, spellid_5, spelltrigger_5 FROM item_template WHERE entry = ?`)
 	if err != nil {
 		return nil, err
 	}
@@ -265,12 +268,18 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 			&item.Resists[0], &item.Resists[1], &item.Resists[2], &item.Resists[3], &item.Resists[4], &item.Resists[5],
 			&item.StatTypes[0], &item.StatValues[0], &item.StatTypes[1], &item.StatValues[1], &item.StatTypes[2], &item.StatValues[2], &item.StatTypes[3], &item.StatValues[3],
 			&item.StatTypes[4], &item.StatValues[4], &item.StatTypes[5], &item.StatValues[5], &item.StatTypes[6], &item.StatValues[6], &item.StatTypes[7], &item.StatValues[7],
-			&item.StatTypes[8], &item.StatValues[8], &item.StatTypes[9], &item.StatValues[9], &item.MaxDurability, &item.ItemLevel, &item.Quality, &item.InventoryType, &item.RandomSuffix, &item.SocketColors[0], &item.SocketColors[1], &item.SocketColors[2], &item.ScalingStatDistribution, &item.ScalingStatValue, &item.ArmorDamageModifier)
+			&item.StatTypes[8], &item.StatValues[8], &item.StatTypes[9], &item.StatValues[9], &item.MaxDurability, &item.ItemLevel, &item.Quality, &item.InventoryType, &item.RandomSuffix, &item.SocketColors[0], &item.SocketColors[1], &item.SocketColors[2], &item.ScalingStatDistribution, &item.ScalingStatValue, &item.ArmorDamageModifier, &item.StatsCount, &item.SpellIDs[0], &item.SpellTriggers[0], &item.SpellIDs[1], &item.SpellTriggers[1], &item.SpellIDs[2], &item.SpellTriggers[2], &item.SpellIDs[3], &item.SpellTriggers[3], &item.SpellIDs[4], &item.SpellTriggers[4])
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}
 		if err != nil {
 			return nil, err
+		}
+		// StatsCount loads as uint8 then clamps to 10
+		// (ObjectMgr.cpp:2894-2900): -1 wraps to 255, then 10.
+		item.StatsCount = int64(uint8(item.StatsCount))
+		if item.StatsCount > 10 {
+			item.StatsCount = 10
 		}
 		items = append(items, item)
 	}

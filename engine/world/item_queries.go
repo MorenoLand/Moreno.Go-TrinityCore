@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
@@ -209,9 +210,9 @@ func (s *session) loadItemQueryData(ctx context.Context, entry uint32) (itemQuer
 	data.InventoryType, data.AllowableClass, data.AllowableRace, data.ItemLevel, data.RequiredLevel = uint32(inventoryType), uint32(allowableClass), uint32(allowableRace), uint32(itemLevel), uint32(requiredLevel)
 	data.RequiredSkill, data.RequiredSkillRank, data.RequiredSpell, data.RequiredHonorRank, data.RequiredCityRank = uint32(requiredSkill), uint32(requiredSkillRank), uint32(requiredSpell), uint32(requiredHonorRank), uint32(requiredCityRank)
 	data.RequiredReputationFaction, data.RequiredReputationRank, data.MaxCount, data.Stackable, data.ContainerSlots = uint32(requiredReputationFaction), uint32(requiredReputationRank), int32(maxCount), int32(stackable), uint32(containerSlots)
-	if statsCount < 0 {
-		statsCount = 0
-	}
+	// StatsCount loads as uint8 then clamps to 10
+	// (ObjectMgr.cpp:2894-2900): -1 wraps to 255, then 10.
+	statsCount = int64(uint8(statsCount))
 	if statsCount > itemStats {
 		statsCount = itemStats
 	}
@@ -238,6 +239,20 @@ func (s *session) loadItemQueryData(ctx context.Context, entry uint32) (itemQuer
 	}
 	data.SocketBonus, data.GemProperties, data.RequiredDisenchantSkill, data.ArmorDamageModifier, data.Duration, data.ItemLimitCategory, data.HolidayID = uint32(socketBonus), uint32(gemProperties), uint32(requiredDisenchantSkill), float32(armorDamageModifier), uint32(duration), uint32(itemLimitCategory), uint32(holidayID)
 	data.FlagsCustom = uint32(flagsCustom)
+	// BuildQueryData locale arm (ItemTemplate.cpp:168-176):
+	// item_template_locale Name/Description for the session locale,
+	// non-empty strings only (GetLocaleString convention).
+	if s.locale != 0 && int(s.locale) < len(localeNames) {
+		var locName, locDescription sql.NullString
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Name, Description FROM item_template_locale WHERE ID = ? AND locale = ?", entry, localeNames[s.locale]).Scan(&locName, &locDescription); err == nil {
+			if locName.Valid && locName.String != "" {
+				data.Name = locName.String
+			}
+			if locDescription.Valid && locDescription.String != "" {
+				data.Description = locDescription.String
+			}
+		}
+	}
 	return data, nil
 }
 

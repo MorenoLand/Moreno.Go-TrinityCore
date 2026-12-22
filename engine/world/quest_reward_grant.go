@@ -854,9 +854,7 @@ func (s *session) commitQuestRewardOptions(ctx context.Context, view questReward
 			if it.ID > 0 {
 				var st int64
 				_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT stackable FROM item_template WHERE entry = ?", it.ID).Scan(&st)
-				if st < 1 {
-					st = 1
-				}
+				st = int64(itemMaxStackSize(st))
 				stackables[it.ID] = st
 			}
 		}
@@ -1222,7 +1220,7 @@ func (s *session) storeQuestRewardItems(ctx context.Context, tx *sql.Tx, invento
 		}
 		stackable := stackables[item.ID]
 		if stackable < 1 {
-			stackable = 1
+			stackable = int64(itemMaxStackSize(stackable))
 		}
 		// Player::RewardQuest (Player.cpp:15363-15389) probes
 		// CanStoreNewItem for the WHOLE count before storing anything:

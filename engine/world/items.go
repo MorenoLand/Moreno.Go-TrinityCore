@@ -6168,13 +6168,24 @@ func (s *session) findFreeInventorySlot(ctx context.Context, playerGUID uint64) 
 	return 0, 0, 0, false
 }
 
+// itemMaxStackSize mirrors ItemTemplate::GetMaxStackSize
+// (ItemTemplate.h:686-689): Stackable <= 0 or INT32_MAX means
+// unlimited, read as 0x7FFFFFFE.
+func itemMaxStackSize(stackable int64) uint32 {
+	if stackable <= 0 || stackable == 2147483647 {
+		return 0x7FFFFFFE
+	}
+	return uint32(stackable)
+}
+
 func (s *session) findStackableInventorySlot(ctx context.Context, playerGUID uint64, itemEntry uint32) (bagKey int64, clientBag uint8, slot uint8, itemGUID uint64, curCount uint32, maxStack uint32, ok bool) {
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return 0, 0, 0, 0, 0, 0, false
 	}
 	var stackable int64
-	err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", itemEntry).Scan(&stackable)
-	if err != nil || stackable <= 1 {
+	err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&stackable)
+	maxStack = itemMaxStackSize(stackable)
+	if err != nil || maxStack <= 1 {
 		return 0, 0, 0, 0, 0, 0, false
 	}
 	cdb := s.server.CharactersStore.DB
@@ -6185,9 +6196,9 @@ func (s *session) findStackableInventorySlot(ctx context.Context, playerGUID uin
 		FROM character_inventory AS ci
 		JOIN item_instance AS ii ON ii.guid = ci.item
 		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot >= 23 AND ci.slot <= 38 AND ii.itemEntry = ? AND ii.count < ?
-		ORDER BY ci.slot ASC LIMIT 1`, playerGUID, itemEntry, stackable).Scan(&bpSlot, &bpGUID, &bpCount)
+		ORDER BY ci.slot ASC LIMIT 1`, playerGUID, itemEntry, maxStack).Scan(&bpSlot, &bpGUID, &bpCount)
 	if err == nil && bpGUID > 0 {
-		return 0, 255, bpSlot, uint64(bpGUID), uint32(bpCount), uint32(stackable), true
+		return 0, 255, bpSlot, uint64(bpGUID), uint32(bpCount), maxStack, true
 	}
 	// 2. Check equipped bags (slots 19..22)
 	bags := s.getEquippedBags(ctx, playerGUID)
@@ -6198,9 +6209,9 @@ func (s *session) findStackableInventorySlot(ctx context.Context, playerGUID uin
 			FROM character_inventory AS ci
 			JOIN item_instance AS ii ON ii.guid = ci.item
 			WHERE ci.guid = ? AND ci.bag = ? AND ii.itemEntry = ? AND ii.count < ?
-			ORDER BY ci.slot ASC LIMIT 1`, playerGUID, b.guid, itemEntry, stackable).Scan(&bSlot, &bItemGUID, &bCount)
+			ORDER BY ci.slot ASC LIMIT 1`, playerGUID, b.guid, itemEntry, maxStack).Scan(&bSlot, &bItemGUID, &bCount)
 		if bErr == nil && bItemGUID > 0 {
-			return b.guid, b.slot, bSlot, uint64(bItemGUID), uint32(bCount), uint32(stackable), true
+			return b.guid, b.slot, bSlot, uint64(bItemGUID), uint32(bCount), maxStack, true
 		}
 	}
 	return 0, 0, 0, 0, 0, 0, false
@@ -6290,10 +6301,7 @@ func (s *session) addItemFittingCount(ctx context.Context, playerGUID uint64, it
 	if !ok {
 		return 0
 	}
-	maxStack := info.Stackable
-	if maxStack < 1 {
-		maxStack = 1
-	}
+	maxStack := itemMaxStackSize(int64(info.Stackable))
 	if info.MaxCount > 0 && info.MaxCount != 2147483647 {
 		if owned := s.ownedItemCount(ctx, playerGUID, itemEntry); owned >= uint32(info.MaxCount) {
 			return 0
@@ -6302,7 +6310,7 @@ func (s *session) addItemFittingCount(ctx context.Context, playerGUID uint64, it
 		}
 	}
 	var fitting uint32
-	for _, fill := range s.findAllPartialStacks(ctx, playerGUID, itemEntry, uint32(maxStack)) {
+	for _, fill := range s.findAllPartialStacks(ctx, playerGUID, itemEntry, maxStack) {
 		fitting += fill.space
 		if fitting >= count {
 			return count
@@ -6310,8 +6318,8 @@ func (s *session) addItemFittingCount(ctx context.Context, playerGUID uint64, it
 	}
 	remaining := count - fitting
 	if free := s.freeInventorySpace(ctx, playerGUID); free > 0 {
-		if add := free * uint32(maxStack); add < remaining {
-			fitting += add
+		if add := uint64(free) * uint64(maxStack); add < uint64(remaining) {
+			fitting += uint32(add)
 		} else {
 			fitting += remaining
 		}
@@ -6349,8 +6357,8 @@ func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, i
 	var maxDurability int64 = 100
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		var stackable int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", itemEntry).Scan(&stackable); err == nil && stackable > 1 {
-			maxStack = uint32(stackable)
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&stackable); err == nil {
+			maxStack = itemMaxStackSize(stackable)
 		}
 		var md int64
 		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MaxDurability, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&md); err == nil && md > 0 {

@@ -59363,7 +59363,7 @@ func (s *session) tradeItemTargetCast(target protocol.SpellTargetData) bool {
 // millable test, Spell.cpp:7057/7082) and the required skill rank (the
 // jewelcrafting / inscription test, Spell.cpp:7062-7063/7087-7088).
 type itemStoreTemplateInfo struct {
-	Stackable               uint32
+	Stackable               int32
 	MaxCount                int32
 	LimitCategory           uint32
 	ItemLevel               uint32
@@ -59404,7 +59404,8 @@ func (s *Server) getItemStoreTemplateInfo(ctx context.Context, entry uint32) (it
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
 		return itemStoreTemplateInfo{}, false
 	}
-	var stackable, limitCategory, itemLevel, requiredLevel uint32
+	var stackable int32
+	var limitCategory, itemLevel, requiredLevel uint32
 	var maxCount int32
 	var class, subclass, quality, disenchantID, flags, requiredSkillRank, maxDurability uint32
 	var delay uint32
@@ -59416,7 +59417,7 @@ func (s *Server) getItemStoreTemplateInfo(ctx context.Context, entry uint32) (it
 	var socketColors [3]uint32
 	var spellIDs, spellTriggers, spellCharges [5]uint32
 	var rangedModRange float64
-	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(stackable, 1), COALESCE(MaxCount, 0), COALESCE(ItemLimitCategory, 0),
+	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(stackable, 0), COALESCE(MaxCount, 0), COALESCE(ItemLimitCategory, 0),
 		COALESCE(ItemLevel, 0), COALESCE(RequiredLevel, 0),
 		COALESCE(class, 0), COALESCE(subclass, 0), COALESCE(Quality, 0),
 		COALESCE(RequiredDisenchantSkill, -1), COALESCE(DisenchantID, 0),
@@ -59626,8 +59627,8 @@ func (s *session) checkSpellCreateItemCast(ctx context.Context, spell wotlk.Spel
 		if createCount < 1 {
 			createCount = 1
 		}
-		if maxStack := int32(info.Stackable); maxStack > 0 && createCount > maxStack {
-			createCount = maxStack
+		if maxStack := int64(itemMaxStackSize(int64(info.Stackable))); int64(createCount) > maxStack {
+			createCount = int32(maxStack)
 		}
 		if msg := ts.canStoreNewItem(ctx, ts.playerGUID, eff.ItemType, uint32(createCount)); msg != equipErrOk {
 			if info.LimitCategory == 0 {
@@ -61888,11 +61889,14 @@ func (s *session) spellCreatedItemHasSignature(ctx context.Context, itemEntry ui
 	}
 	var stackable, class, flags int64
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT COALESCE(stackable, 1), COALESCE(class, 0), COALESCE(Flags, 0) FROM item_template WHERE entry = ? LIMIT 1",
+		"SELECT COALESCE(stackable, 0), COALESCE(class, 0), COALESCE(Flags, 0) FROM item_template WHERE entry = ? LIMIT 1",
 		itemEntry).Scan(&stackable, &class, &flags); err != nil {
 		return false
 	}
-	return stackable <= 1 && class != itemClassConsumable && class != itemClassQuest && flags&0x20000 == 0
+	// ItemTemplate::HasSignature (ItemTemplate.cpp:26-33):
+	// GetMaxStackSize() == 1 means Stackable exactly 1 — 0/-1
+	// (unlimited) and INT32_MAX read as 0x7FFFFFFE, never signed.
+	return stackable == 1 && class != itemClassConsumable && class != itemClassQuest && flags&0x20000 == 0
 }
 
 // rollCreatedItemRandomProperty mirrors the random-property arm of
@@ -61920,8 +61924,8 @@ func (s *session) rollCreatedItemRandomProperty(ctx context.Context, itemEntry u
 	row := lootTemplateRow{
 		itemID:         itemEntry,
 		quality:        uint32(quality),
-		randomProperty: uint32(randomProperty),
-		randomSuffix:   uint32(randomSuffix),
+		randomProperty: int32(randomProperty),
+		randomSuffix:   int32(randomSuffix),
 		itemLevel:      uint32(itemLevel),
 		invType:        uint32(invType),
 	}

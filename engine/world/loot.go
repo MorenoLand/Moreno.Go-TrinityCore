@@ -276,8 +276,8 @@ type lootTemplateRow struct {
 	// GenerateItemRandomPropertyId needs the template's RandomProperty /
 	// RandomSuffix columns, GenerateEnchSuffixFactor the item level and
 	// inventory type (ItemEnchantmentMgr.cpp:122/168).
-	randomProperty uint32
-	randomSuffix   uint32
+	randomProperty int32
+	randomSuffix   int32
 	itemLevel      uint32
 	invType        uint32
 	// hasTemplate mirrors the LootStoreItem::IsValid (LootMgr.cpp:303-309)
@@ -826,8 +826,8 @@ func loadLootTemplateRows(ctx context.Context, wdb *sql.DB, table string, lootID
 		r.groupID = uint8(groupID)
 		r.maxStack = uint32(maxStack)
 		r.flags = uint32(flags)
-		r.randomProperty = uint32(tplRandomProp)
-		r.randomSuffix = uint32(tplRandomSuffix)
+		r.randomProperty = int32(tplRandomProp)
+		r.randomSuffix = int32(tplRandomSuffix)
 		r.itemLevel = uint32(tplItemLevel)
 		r.invType = uint32(tplInvType)
 		r.hasTemplate = tplHasTemplate != 0
@@ -846,7 +846,7 @@ func loadLootTemplateRows(ctx context.Context, wdb *sql.DB, table string, lootID
 // EnchStoreItem list in ItemEnchantmentMgr.cpp (LoadRandomEnchantmentsTable).
 type randomEnchantMod struct {
 	ench   uint32
-	chance float64
+	chance float32
 }
 
 // randomEnchantTable mirrors C++'s static RandomItemEnch
@@ -855,6 +855,7 @@ type randomEnchantMod struct {
 var randomEnchantTable = struct {
 	sync.RWMutex
 	mods map[uint32][]randomEnchantMod
+	gen  uint64
 }{mods: make(map[uint32][]randomEnchantMod)}
 
 // invalidateRandomEnchantTable drops the cached item_enchantment_template
@@ -863,6 +864,7 @@ var randomEnchantTable = struct {
 func invalidateRandomEnchantTable() {
 	randomEnchantTable.Lock()
 	randomEnchantTable.mods = make(map[uint32][]randomEnchantMod)
+	randomEnchantTable.gen++
 	randomEnchantTable.Unlock()
 }
 
@@ -872,33 +874,47 @@ func invalidateRandomEnchantTable() {
 func randomEnchantModsFor(ctx context.Context, wdb *sql.DB, entry uint32) []randomEnchantMod {
 	randomEnchantTable.RLock()
 	mods, ok := randomEnchantTable.mods[entry]
+	gen := randomEnchantTable.gen
 	randomEnchantTable.RUnlock()
 	if ok {
 		return mods
 	}
+	if wdb == nil {
+		return nil
+	}
+	rows, err := wdb.QueryContext(ctx, `SELECT ench, chance FROM item_enchantment_template WHERE entry = ?`, entry)
+	if err != nil {
+		// A failed load caches nothing: C++ clear()s and reloads the
+		// whole table (ItemEnchantmentMgr.cpp:51), so a transient
+		// failure never sticks for the server's lifetime.
+		return nil
+	}
 	var loaded []randomEnchantMod
-	if wdb != nil {
-		rows, err := wdb.QueryContext(ctx, `SELECT ench, chance FROM item_enchantment_template WHERE entry = ?`, entry)
-		if err == nil {
-			for rows.Next() {
-				var ench int64
-				var chance float64
-				if rows.Scan(&ench, &chance) != nil {
-					continue
-				}
-				if chance > 0.000001 && chance <= 100 {
-					loaded = append(loaded, randomEnchantMod{ench: uint32(ench), chance: chance})
-				}
-			}
-			rows.Close()
+	for rows.Next() {
+		var ench int64
+		var chance float64
+		if rows.Scan(&ench, &chance) != nil {
+			continue
 		}
+		// chance is float in C++ (ItemEnchantmentMgr.cpp:32,64); the
+		// filter compares in float32, so a DB value of exactly
+		// float32(1e-6) is dropped exactly as C++ drops it.
+		if c := float32(chance); c > 0.000001 && c <= 100 {
+			loaded = append(loaded, randomEnchantMod{ench: uint32(ench), chance: c})
+		}
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		return nil
 	}
 	randomEnchantTable.Lock()
 	if cached, ok := randomEnchantTable.mods[entry]; ok {
 		randomEnchantTable.Unlock()
 		return cached
 	}
-	randomEnchantTable.mods[entry] = loaded
+	if randomEnchantTable.gen == gen {
+		randomEnchantTable.mods[entry] = loaded
+	}
 	randomEnchantTable.Unlock()
 	return loaded
 }
@@ -918,6 +934,14 @@ func randomEnchantModsFor(ctx context.Context, wdb *sql.DB, entry uint32) []rand
 // and resolves the RandPropPoints.dbc slot for the item's level, quality
 // and inventory type (ResolveItemSuffixFactor ports that tail exactly).
 func (s *Server) rollLootRandomMods(ctx context.Context, wdb *sql.DB, row *lootTemplateRow) (uint32, int32) {
+	// GenerateEnchSuffixFactor (ItemEnchantmentMgr.cpp:168-245) is
+	// computed independently of the property roll (Loot.cpp:46-47):
+	// a both-set template, a missed roll, or a DBC miss still ships
+	// the factor in the loot packet.
+	var suffixFactor uint32
+	if s != nil && row.randomSuffix != 0 {
+		suffixFactor = ResolveItemSuffixFactor(s.Data, row.itemLevel, row.quality, row.invType, uint32(row.randomSuffix))
+	}
 	if row.randomProperty == 0 && row.randomSuffix == 0 {
 		return 0, 0
 	}
@@ -925,53 +949,71 @@ func (s *Server) rollLootRandomMods(ctx context.Context, wdb *sql.DB, row *lootT
 		if s != nil {
 			s.debug("loot random template error", "entry", row.itemID, "randomProperty", row.randomProperty, "randomSuffix", row.randomSuffix)
 		}
-		return 0, 0
+		return suffixFactor, 0
 	}
 	entry := row.randomProperty
 	if entry == 0 {
 		entry = row.randomSuffix
 	}
-	mods := randomEnchantModsFor(ctx, wdb, entry)
+	// GetItemEnchantMod (ItemEnchantmentMgr.cpp:81-120) takes int32:
+	// entry == -1 returns 0 silently, other negatives miss the store;
+	// neither draws RNG. A missing entry likewise returns before the
+	// roll (Go cannot tell missing from all-chances-filtered, so the
+	// filtered-empty case also skips the draws C++ would make).
+	var mods []randomEnchantMod
+	if entry > 0 {
+		mods = randomEnchantModsFor(ctx, wdb, uint32(entry))
+	}
+	if len(mods) == 0 {
+		return suffixFactor, 0
+	}
 	ench := uint32(0)
-	// GetItemEnchantMod's first leg: rand_chance() is rand_norm()*100.
+	hit := false
+	// GetItemEnchantMod's first leg: rand_chance() is rand_norm()*100;
+	// fCount accumulates in float32 (ItemEnchantmentMgr.cpp:93).
 	dRoll := rand.Float64() * 100
-	var fCount float64
+	var fCount float32
 	for _, m := range mods {
 		fCount += m.chance
-		if fCount > dRoll {
-			ench = m.ench
+		if float64(fCount) > dRoll {
+			ench, hit = m.ench, true
 			break
 		}
 	}
-	if ench == 0 && fCount > 0 {
-		// The second-chance leg (:105-114), reached only when the chances
-		// sum below 100: irand(0, floor(fCount*100)+1)/100.
-		dRoll = float64(rand.Intn(int(math.Floor(fCount*100))+1)) / 100
+	if !hit {
+		// The second-chance leg (:105-114), reached only when the
+		// chances sum below 100. C++ divides integers:
+		// (irand(0, floor(fCount*100)+1)) / 100 with irand inclusive
+		// both ends, so dRoll is a whole number 0..floor(fCount) —
+		// a sub-1% table always picks its first entry.
+		dRoll = float64(rand.Intn(int(math.Floor(float64(fCount*100)))+2) / 100)
 		fCount = 0
 		for _, m := range mods {
 			fCount += m.chance
-			if fCount > dRoll {
-				ench = m.ench
+			if float64(fCount) > dRoll {
+				ench, hit = m.ench, true
 				break
 			}
 		}
 	}
-	if ench == 0 {
-		return 0, 0
+	if !hit || ench == 0 {
+		// A rolled ench == 0 row returns 0 from C++ at once; the DBC
+		// lookup of 0 then fails in GenerateItemRandomPropertyId.
+		return suffixFactor, 0
 	}
 	if s == nil || s.Data == nil {
-		return 0, 0
+		return suffixFactor, 0
 	}
 	if row.randomProperty != 0 {
 		if _, found, err := s.Data.ItemRandomProperties(ench); err != nil || !found {
-			return 0, 0
+			return suffixFactor, 0
 		}
 		return 0, int32(ench)
 	}
 	if _, found, err := s.Data.ItemRandomSuffix(ench); err != nil || !found {
-		return 0, 0
+		return suffixFactor, 0
 	}
-	return ResolveItemSuffixFactor(s.Data, row.itemLevel, row.quality, row.invType, row.randomSuffix), -int32(ench)
+	return suffixFactor, -int32(ench)
 }
 
 type lootObjectKey struct {
@@ -2358,8 +2400,8 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 			row := &lootTemplateRow{
 				itemID:         uint32(itemID),
 				quality:        uint32(quality),
-				randomProperty: uint32(tplRandomProp),
-				randomSuffix:   uint32(tplRandomSuffix),
+				randomProperty: int32(tplRandomProp),
+				randomSuffix:   int32(tplRandomSuffix),
 				itemLevel:      uint32(tplItemLevel),
 				invType:        uint32(tplInvType),
 			}

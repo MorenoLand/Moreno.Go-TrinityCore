@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -527,14 +528,17 @@ func (s *session) handleNPCSetFactionID(ctx context.Context, args []string) bool
 
 // npcSetFlagNames is the EnumUtils<NPCFlags> name table
 // (enuminfo_UnitDefines.cpp): constant first, title second. The C++
-// ArgInfo enum parse (ChatCommandArgs.h:128-210) matches a token by
-// case-insensitive exact match, else unique prefix, over both spellings —
-// so "UNIT_NPC_FLAG_VENDOR" sets VENDOR, "can" sets REPAIR ("can repair"
-// is the only title with that prefix), but bare "vendor" matches nothing
-// and "unit_npc_flag_vendor" is ambiguous across the five vendor flags.
-// A numeric value is accepted only when EnumUtils::IsValid holds, which
-// for this flags enum means exactly one listed flag (ToIndex is a plain
-// switch: 0 and combinations such as 0x81 are parser errors).
+// ArgInfo enum parse (ChatCommandArgs.h:131-175) is bug-for-bug: the
+// search map inserts the TITLE twice (the constant insert at :141
+// mistakenly keys on title), so every entry whose title differs from
+// its constant lands as nullopt and never matches by name — only
+// UNIT_NPC_FLAG_UNK1 / UNIT_NPC_FLAG_UNK2 (title == constant) match,
+// and Match's byte-ordered lower_bound makes even those exact-case
+// only. Everything else must be numeric: StringTo<uint32>(token, 0)
+// (0x hex, 0b binary, else decimal — no octal, sign, or underscores)
+// accepted only when EnumUtils::IsValid holds, which for this flags
+// enum means exactly one listed flag (0 and combinations such as 0x81
+// are parser errors).
 var npcSetFlagNames = []struct {
 	constant string
 	title    string
@@ -570,27 +574,51 @@ var npcSetFlagNames = []struct {
 }
 
 func npcSetFlagParse(token string) (uint32, bool) {
+	// Match (ChatCommandArgs.h:157-175) over the title-keyed search
+	// map: byte-ordered lower_bound, case-insensitive prefix test,
+	// uniqueness against the next key, nullopt entries never match.
+	type searchEntry struct {
+		key   string
+		value uint32
+		valid bool
+	}
+	entries := make([]searchEntry, 0, len(npcSetFlagNames))
 	for _, f := range npcSetFlagNames {
-		if strings.EqualFold(token, f.constant) || strings.EqualFold(token, f.title) {
-			return f.value, true
+		entries = append(entries, searchEntry{f.title, f.value, f.title == f.constant})
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].key < entries[j].key })
+	hasPrefixFold := func(key string) bool {
+		return len(key) >= len(token) && strings.EqualFold(key[:len(token)], token)
+	}
+	idx := sort.Search(len(entries), func(i int) bool { return entries[i].key >= token })
+	if idx < len(entries) && hasPrefixFold(entries[idx].key) {
+		unique := strings.EqualFold(entries[idx].key, token) ||
+			idx+1 >= len(entries) || !hasPrefixFold(entries[idx+1].key)
+		if unique && entries[idx].valid {
+			return entries[idx].value, true
 		}
 	}
-	var matched uint32
-	found := false
-	for _, f := range npcSetFlagNames {
-		for _, key := range []string{f.constant, f.title} {
-			if strings.HasPrefix(strings.ToLower(key), strings.ToLower(token)) {
-				if found && matched != f.value {
-					return 0, false
-				}
-				matched, found = f.value, true
-			}
+	// Numeric leg: StringTo<uint32>(token, 0) (StringConvert.h:47-64).
+	digits, base := token, 10
+	if len(token) >= 2 && token[0] == '0' && (token[1] == 'x' || token[1] == 'X') {
+		digits, base = token[2:], 16
+	} else if len(token) >= 2 && token[0] == '0' && (token[1] == 'b' || token[1] == 'B') {
+		digits, base = token[2:], 2
+	}
+	if digits == "" {
+		return 0, false
+	}
+	for _, c := range digits {
+		ok := c >= '0' && c <= '9' ||
+			base == 16 && (c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F')
+		if base == 2 {
+			ok = c == '0' || c == '1'
+		}
+		if !ok {
+			return 0, false
 		}
 	}
-	if found {
-		return matched, true
-	}
-	if v, err := strconv.ParseUint(token, 0, 32); err == nil {
+	if v, err := strconv.ParseUint(digits, base, 32); err == nil {
 		for _, f := range npcSetFlagNames {
 			if uint32(v) == f.value {
 				return uint32(v), true
@@ -1578,28 +1606,30 @@ func npcSecsToTimeString(secs uint64) string {
 	return out
 }
 
-// npcInfoFlagBit pairs a mask bit with the C++ enumerator suffix printed
-// for it by the info dump's flag-expansion loops.
+// npcInfoFlagBit pairs a mask bit with the EnumUtils ToTitle string
+// printed for it by the info dump's flag-expansion loops
+// (cs_npc.cpp:524/540/544).
 type npcInfoFlagBit struct {
 	bit  uint32
 	name string
 }
 
-// npcUnitFlagNames mirrors UnitFlags (UnitDefines.h:122-155) in bit order.
+// npcUnitFlagNames mirrors UnitFlags (UnitDefines.h:122-155) in bit
+// order; titles equal the constants (enuminfo_UnitDefines.cpp:34-65).
 var npcUnitFlagNames = []npcInfoFlagBit{
-	{0x00000001, "SERVER_CONTROLLED"}, {0x00000002, "NON_ATTACKABLE"},
-	{0x00000004, "REMOVE_CLIENT_CONTROL"}, {0x00000008, "PLAYER_CONTROLLED"},
-	{0x00000010, "RENAME"}, {0x00000020, "PREPARATION"}, {0x00000040, "UNK_6"},
-	{0x00000080, "NOT_ATTACKABLE_1"}, {0x00000100, "IMMUNE_TO_PC"},
-	{0x00000200, "IMMUNE_TO_NPC"}, {0x00000400, "LOOTING"},
-	{0x00000800, "PET_IN_COMBAT"}, {0x00001000, "PVP"}, {0x00002000, "SILENCED"},
-	{0x00004000, "CANNOT_SWIM"}, {0x00008000, "SWIMMING"},
-	{0x00010000, "NON_ATTACKABLE_2"}, {0x00020000, "PACIFIED"},
-	{0x00040000, "STUNNED"}, {0x00080000, "IN_COMBAT"}, {0x00100000, "TAXI_FLIGHT"},
-	{0x00200000, "DISARMED"}, {0x00400000, "CONFUSED"}, {0x00800000, "FLEEING"},
-	{0x01000000, "POSSESSED"}, {0x02000000, "NOT_SELECTABLE"},
-	{0x04000000, "SKINNABLE"}, {0x08000000, "MOUNT"}, {0x10000000, "UNK_28"},
-	{0x20000000, "UNK_29"}, {0x40000000, "SHEATHE"}, {0x80000000, "IMMUNE"},
+	{0x00000001, "UNIT_FLAG_SERVER_CONTROLLED"}, {0x00000002, "UNIT_FLAG_NON_ATTACKABLE"},
+	{0x00000004, "UNIT_FLAG_REMOVE_CLIENT_CONTROL"}, {0x00000008, "UNIT_FLAG_PLAYER_CONTROLLED"},
+	{0x00000010, "UNIT_FLAG_RENAME"}, {0x00000020, "UNIT_FLAG_PREPARATION"}, {0x00000040, "UNIT_FLAG_UNK_6"},
+	{0x00000080, "UNIT_FLAG_NOT_ATTACKABLE_1"}, {0x00000100, "UNIT_FLAG_IMMUNE_TO_PC"},
+	{0x00000200, "UNIT_FLAG_IMMUNE_TO_NPC"}, {0x00000400, "UNIT_FLAG_LOOTING"},
+	{0x00000800, "UNIT_FLAG_PET_IN_COMBAT"}, {0x00001000, "UNIT_FLAG_PVP"}, {0x00002000, "UNIT_FLAG_SILENCED"},
+	{0x00004000, "UNIT_FLAG_CANNOT_SWIM"}, {0x00008000, "UNIT_FLAG_SWIMMING"},
+	{0x00010000, "UNIT_FLAG_NON_ATTACKABLE_2"}, {0x00020000, "UNIT_FLAG_PACIFIED"},
+	{0x00040000, "UNIT_FLAG_STUNNED"}, {0x00080000, "UNIT_FLAG_IN_COMBAT"}, {0x00100000, "UNIT_FLAG_TAXI_FLIGHT"},
+	{0x00200000, "UNIT_FLAG_DISARMED"}, {0x00400000, "UNIT_FLAG_CONFUSED"}, {0x00800000, "UNIT_FLAG_FLEEING"},
+	{0x01000000, "UNIT_FLAG_POSSESSED"}, {0x02000000, "UNIT_FLAG_NOT_SELECTABLE"},
+	{0x04000000, "UNIT_FLAG_SKINNABLE"}, {0x08000000, "UNIT_FLAG_MOUNT"}, {0x10000000, "UNIT_FLAG_UNK_28"},
+	{0x20000000, "UNIT_FLAG_UNK_29"}, {0x40000000, "UNIT_FLAG_SHEATHE"}, {0x80000000, "UNIT_FLAG_IMMUNE"},
 }
 
 // npcFlagsExtraNames mirrors CreatureFlagsExtra (CreatureData.h:37-68) in
@@ -1621,19 +1651,20 @@ var npcFlagsExtraNames = []npcInfoFlagBit{
 	{0x80000000, "CREATURE_FLAG_EXTRA_UNUSED_31"},
 }
 
-// npcFlagNames mirrors NPCFlags (UnitDefines.h:183-212).
+// npcFlagNames mirrors NPCFlags (UnitDefines.h:183-212); names are
+// the ToTitle strings (enuminfo_UnitDefines.cpp:163-189).
 var npcFlagNames = []npcInfoFlagBit{
-	{0x00000001, "GOSSIP"}, {0x00000002, "QUESTGIVER"}, {0x00000004, "UNK1"},
-	{0x00000008, "UNK2"}, {0x00000010, "TRAINER"}, {0x00000020, "TRAINER_CLASS"},
-	{0x00000040, "TRAINER_PROFESSION"}, {0x00000080, "VENDOR"},
-	{0x00000100, "VENDOR_AMMO"}, {0x00000200, "VENDOR_FOOD"},
-	{0x00000400, "VENDOR_POISON"}, {0x00000800, "VENDOR_REAGENT"},
-	{0x00001000, "REPAIR"}, {0x00002000, "FLIGHTMASTER"}, {0x00004000, "SPIRITHEALER"},
-	{0x00008000, "SPIRITGUIDE"}, {0x00010000, "INNKEEPER"}, {0x00020000, "BANKER"},
-	{0x00040000, "PETITIONER"}, {0x00080000, "TABARDDESIGNER"},
-	{0x00100000, "BATTLEMASTER"}, {0x00200000, "AUCTIONEER"},
-	{0x00400000, "STABLEMASTER"}, {0x00800000, "GUILD_BANKER"},
-	{0x01000000, "SPELLCLICK"}, {0x02000000, "PLAYER_VEHICLE"}, {0x04000000, "MAILBOX"},
+	{0x00000001, "has gossip menu"}, {0x00000002, "is quest giver"}, {0x00000004, "UNIT_NPC_FLAG_UNK1"},
+	{0x00000008, "UNIT_NPC_FLAG_UNK2"}, {0x00000010, "is trainer"}, {0x00000020, "is class trainer"},
+	{0x00000040, "is profession trainer"}, {0x00000080, "is vendor (generic)"},
+	{0x00000100, "is vendor (ammo)"}, {0x00000200, "is vendor (food)"},
+	{0x00000400, "is vendor (poison)"}, {0x00000800, "is vendor (reagents)"},
+	{0x00001000, "can repair"}, {0x00002000, "is flight master"}, {0x00004000, "is spirit healer"},
+	{0x00008000, "is spirit guide"}, {0x00010000, "is innkeeper"}, {0x00020000, "is banker"},
+	{0x00040000, "handles guild/arena petitions"}, {0x00080000, "is guild tabard designer"},
+	{0x00100000, "is battlemaster"}, {0x00200000, "is auctioneer"},
+	{0x00400000, "is stable master"}, {0x00800000, "is guild banker"},
+	{0x01000000, "has spell click enabled"}, {0x02000000, "is player vehicle"}, {0x04000000, "is mailbox"},
 }
 
 // npcMechanicNames mirrors Mechanics (SharedDefines.h:1355-1389) by id;
