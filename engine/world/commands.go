@@ -628,6 +628,7 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		s.visiblePlayers = nil
 		s.visiblePlayersMu.Unlock()
 		s.resetTransportPassengerVisibility()
+		s.resetDynObjectVisibility()
 	}
 	s.isFalling = false
 	s.isMoving = false

@@ -11365,8 +11365,14 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 	if len(players) == 0 {
 		// No players: ordinary creatures freeze (their grids go idle),
 		// but active creatures keep stepping — see
-		// stepPlayerFreeActiveCreatures.
-		s.stepPlayerFreeActiveCreatures(ctx, time.Now())
+		// stepPlayerFreeActiveCreatures. The TTL prune still runs:
+		// C++ grid unload removes frozen creatures on expiry whether
+		// or not anyone is online (CreatureCellRelocation's unloaded
+		// arm, Map.cpp:1468-1472, is the same lifecycle), and Active
+		// motions self-refresh in the step above so they survive it.
+		now := time.Now()
+		s.stepPlayerFreeActiveCreatures(ctx, now)
+		s.pruneCreatureMotion(ctx, now)
 		return
 	}
 	now := time.Now()
@@ -11533,10 +11539,69 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 	for _, motion := range s.summonedMotionsInRange(players) {
 		stepped[motion] = struct{}{}
 	}
+	s.stepRuntimeMotionsInRange(ctx, players, stepped, now)
 	// Active motions beyond every body/viewpoint center still tick
 	// (m_activeNonPlayers, Map.cpp:859-870) — the player-free twin
 	// above only covers the zero-player case.
 	s.stepActiveCreaturesFarFromPlayers(ctx, stepped, now)
+}
+
+// stepRuntimeMotionsInRange steps live DB-spawn motions whose current
+// position is inside a sweep center's cell area but whose spawn row
+// is outside every center's DB box — a creature teleported, knocked,
+// or script-moved next to a player far from its spawn. C++ steps by
+// current cell (CreatureCellRelocation, Map.cpp:1411-1474: the grid
+// container follows the creature), so such a creature keeps updating
+// beside the player; the spawn-keyed DB sweep alone froze it until
+// the TTL prune. The DB sweep's own gates ride along (normal-phase,
+// flags_extra/npcflag trigger arms, transport passengers, pets on
+// updatePetRuntime, temp summons on their passes), and stepped
+// motions join the stepped set so the active-far pass does not
+// double-step them.
+func (s *Server) stepRuntimeMotionsInRange(ctx context.Context, players []playerPos, stepped map[*creatureMotion]struct{}, now time.Time) {
+	if s == nil || len(players) == 0 {
+		return
+	}
+	centers := s.creatureSweepCenters(players)
+	s.motionMu.Lock()
+	var live []*creatureMotion
+	seen := make(map[*creatureMotion]struct{})
+	for _, p := range centers {
+		distance := s.gridActivationRange(p.Map)
+		if p.Radius > 0 {
+			distance = p.Radius
+		}
+		for _, motion := range s.motionMapLocked(p.Map, p.InstanceID) {
+			if motion == nil || motion.Health == 0 || motion.IsTempSummon || motion.PetID != 0 ||
+				(motion.TransportGUID != 0 && motion.VehicleGUID == 0) {
+				continue
+			}
+			if _, dup := seen[motion]; dup {
+				continue
+			}
+			if _, done := stepped[motion]; done {
+				continue
+			}
+			if motion.FlagsExtra&0x400 != 0 || motion.NPCFlags&0xC000 != 0 {
+				continue
+			}
+			if !cellAreaContains(float64(p.X), float64(p.Y), distance, float64(motion.X), float64(motion.Y)) {
+				continue
+			}
+			seen[motion] = struct{}{}
+			live = append(live, motion)
+		}
+	}
+	s.motionMu.Unlock()
+	for _, motion := range live {
+		if s.creatureEffectivePhaseMask(motion)&1 == 0 {
+			continue
+		}
+		motion.Refreshed = now
+		stepped[motion] = struct{}{}
+		s.stepCreatureMotion(ctx, motion, players, now, false)
+		s.syncCreatureVehiclePassengers(motion)
+	}
 }
 
 // summonedMotionsInRange collects the temp-summon motions the DB-row sweep

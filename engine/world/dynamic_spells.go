@@ -691,9 +691,13 @@ func (s *Server) updateDynamicSpellAuras(ctx context.Context, now time.Time) {
 		// the upkeep/tick legs track the moving transport. Runs ahead
 		// of the upkeep and caster gates so both the player and the
 		// creature target-map passes see the followed position.
+		oldX, oldY := object.X, object.Y
 		if !s.dynobjFollowTransport(object) {
 			s.despawnDynamicSpellObject(object.GUID)
 			continue
+		}
+		if object.TransportGUID != 0 && (object.X != oldX || object.Y != oldY) {
+			s.reconcileDynObjectVisibility(object)
 		}
 		// DynObjAura upkeep (SpellAuras.cpp:838-857 via
 		// DynamicObject::Update, DynamicObject.cpp:158-173): the m_timeCla
@@ -1300,6 +1304,11 @@ func (s *Server) despawnDynamicSpellObject(guid uint64) {
 	// (Aura::_Remove) — target auras never linger past the dynobj.
 	s.removeDynamicAreaAuras(object)
 	s.broadcastDestroyObjectAt(object.Map, object.InstanceID, object.GUID, object.X, object.Y, object.Z, object.PhaseMask)
+	s.sessionsMu.RLock()
+	for sess := range s.sessions {
+		sess.clearDynObjectVisible(object.GUID)
+	}
+	s.sessionsMu.RUnlock()
 }
 
 // removeDynamicAreaAuras mirrors DynamicObject::RemoveFromWorld's RemoveAura
@@ -1499,6 +1508,99 @@ func (s *Server) despawnAllCasterDynObjects(casterGUID uint64) {
 	}
 }
 
+// markDynObjectVisible records a dynobj create delivered to this
+// session (the HaveAtClient twin for DynamicObjectRelocation's
+// VisibleChangesNotifier, Map.cpp:1203 + Object.cpp:3543): returns
+// false when the object was already marked, so callers create only
+// on the transition.
+func (s *session) markDynObjectVisible(guid uint64) bool {
+	if s == nil || guid == 0 {
+		return false
+	}
+	s.visibleDynObjectsMu.Lock()
+	defer s.visibleDynObjectsMu.Unlock()
+	if s.visibleDynObjects == nil {
+		s.visibleDynObjects = make(map[uint64]struct{})
+	}
+	if _, found := s.visibleDynObjects[guid]; found {
+		return false
+	}
+	s.visibleDynObjects[guid] = struct{}{}
+	return true
+}
+
+func (s *session) clearDynObjectVisible(guid uint64) bool {
+	if s == nil || guid == 0 {
+		return false
+	}
+	s.visibleDynObjectsMu.Lock()
+	defer s.visibleDynObjectsMu.Unlock()
+	if _, found := s.visibleDynObjects[guid]; !found {
+		return false
+	}
+	delete(s.visibleDynObjects, guid)
+	return true
+}
+
+func (s *session) resetDynObjectVisibility() {
+	if s == nil {
+		return
+	}
+	s.visibleDynObjectsMu.Lock()
+	s.visibleDynObjects = nil
+	s.visibleDynObjectsMu.Unlock()
+}
+
+// reconcileDynObjectVisibility is DynamicObjectRelocation's
+// UpdateObjectVisibility(false) leg (Map.cpp:1203): the WorldObject
+// notifier (Object.cpp:3543) ignores forced and immediately creates
+// the dynobj for stationary observers it moved into range of and
+// destroys it for observers it left, over the map visibility range
+// with the phase leg. Called after a transport follow moved the
+// object; the seer viewpoint gates distance like the transport
+// passenger loop.
+func (s *Server) reconcileDynObjectVisibility(object *dynamicSpellObjectState) {
+	if s == nil || object == nil {
+		return
+	}
+	distance := s.visibilityRangeForMap(object.Map)
+	phase := object.PhaseMask
+	if phase == 0 {
+		phase = 1
+	}
+	s.sessionsMu.RLock()
+	var observers []*session
+	for sess := range s.sessions {
+		if sess != nil && sess.authed && sess.worldReady.Load() && sess.player != nil &&
+			sess.player.Map == object.Map && sess.player.InstanceID == object.InstanceID {
+			observers = append(observers, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, obs := range observers {
+		cx, cy := obs.player.X, obs.player.Y
+		if vx, vy, _, ok := s.seerDeliveryPosition(object.Map, object.InstanceID, obs.player.GUID, obs.player.FarsightGUID); ok {
+			cx, cy = vx, vy
+		}
+		isGM := obs.player.ExtraFlags&playerExtraGMOn != 0 || obs.player.PlayerFlags&playerFlagGM != 0
+		seen := distance > 0 && math.Hypot(float64(object.X-cx), float64(object.Y-cy)) <= distance &&
+			(isGM || phase&obs.currentPlayerPhaseMask() != 0)
+		updates := protocol.NewUpdateData()
+		if seen {
+			if obs.markDynObjectVisible(object.GUID) {
+				updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object, false))
+			}
+		} else if obs.clearDynObjectVisible(object.GUID) {
+			updates.AddOutOfRangeGUID(object.GUID)
+		}
+		if updates.HasData() {
+			if packet, err := updates.BuildPacket(obs.compressionLevel()); err == nil && packet != nil {
+				_ = obs.write(packet.Opcode, packet.Payload.Bytes(), true)
+			}
+		}
+	}
+}
+
 func (s *session) streamDynamicSpellObjects() {
 	if s == nil || s.server == nil || s.player == nil {
 		return
@@ -1517,6 +1619,7 @@ func (s *session) streamDynamicSpellObjectsAt(x, y float32) {
 	distance := s.server.visibilityRangeForMap(s.player.Map)
 	isGM := s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0
 	updates := protocol.NewUpdateData()
+	seen := make(map[uint64]struct{})
 	s.server.objectsMu.RLock()
 	for _, object := range s.server.dynamicSpellObjects {
 		if object == nil || object.Map != s.player.Map || object.InstanceID != s.player.InstanceID || math.Hypot(float64(object.X-x), float64(object.Y-y)) > distance {
@@ -1529,9 +1632,27 @@ func (s *session) streamDynamicSpellObjectsAt(x, y float32) {
 		if !isGM && phase&s.currentPlayerPhaseMask() == 0 {
 			continue
 		}
+		seen[object.GUID] = struct{}{}
 		updates.AddUpdateBlock(buildDynamicSpellObjectUpdate(object, false))
 	}
 	s.server.objectsMu.RUnlock()
+	// The destroy half of the relocation notifier: a marked dynobj
+	// the observer moved away from (or that despawned/warped out of
+	// the seen set) leaves the client instead of lingering.
+	s.visibleDynObjectsMu.Lock()
+	for guid := range s.visibleDynObjects {
+		if _, ok := seen[guid]; !ok {
+			delete(s.visibleDynObjects, guid)
+			updates.AddOutOfRangeGUID(guid)
+		}
+	}
+	if s.visibleDynObjects == nil {
+		s.visibleDynObjects = make(map[uint64]struct{})
+	}
+	for guid := range seen {
+		s.visibleDynObjects[guid] = struct{}{}
+	}
+	s.visibleDynObjectsMu.Unlock()
 	if updates.HasData() {
 		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
 			_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)

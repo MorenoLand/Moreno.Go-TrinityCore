@@ -1047,6 +1047,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	s.visiblePlayersMu.Lock()
 	s.visiblePlayers = nil
 	s.visiblePlayersMu.Unlock()
+	s.resetDynObjectVisibility()
 	s.contestedPVPEnd = time.Time{}
 	s.playerLoaded = true
 	if err := s.ensureStartingGuild(ctx, guid); err != nil {

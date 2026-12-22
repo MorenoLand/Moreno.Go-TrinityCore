@@ -1407,7 +1407,17 @@ func (s *Server) updateTransportPassengerVisibility(ctx context.Context, observe
 	}
 	for _, passenger := range transport.passengerObjects() {
 		guid := gameObjectGUID(passenger.GUID, passenger.Entry)
-		if !validMovementPosition(passenger.X, passenger.Y, passenger.Z, passenger.Orientation) || distance <= 0 || passenger.Map != observer.player.Map || math.Hypot(float64(passenger.X-cx), float64(passenger.Y-cy)) > distance {
+		// GameObjectRelocation's UpdateObjectVisibility(false)
+		// (Map.cpp:1170) runs VisibleChangesNotifier over the GO's
+		// own GetVisibilityRange (Object.cpp:1534-1542, :3546): the
+		// Large/Infinite override wins over the map range, and
+		// transport/destructible-building GOs are always visible
+		// (GameObject.cpp:1272), as on the DB sweep.
+		passengerRange := s.gameObjectVisibilityRangeForState(passenger.Map, passenger.Entry, passenger.Type, false)
+		if passengerRange <= 0 {
+			passengerRange = distance
+		}
+		if !validMovementPosition(passenger.X, passenger.Y, passenger.Z, passenger.Orientation) || passengerRange <= 0 || passenger.Map != observer.player.Map || (passenger.Type != GameObjectTypeTransport && passenger.Type != GameObjectTypeDestructibleBuilding && math.Hypot(float64(passenger.X-cx), float64(passenger.Y-cy)) > passengerRange) {
 			if observer.clearTransportPassengerVisible(guid, transportGUID) {
 				updates.AddOutOfRangeGUID(guid)
 				removedGUIDs = append(removedGUIDs, guid)

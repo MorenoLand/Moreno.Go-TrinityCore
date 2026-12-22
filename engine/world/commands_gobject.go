@@ -617,11 +617,49 @@ func (s *session) handleGObjectInfo(ctx context.Context, args []string) bool {
 	return true
 }
 
+// syncLiveGameObjectRelocation writes a .gobject move/turn relocation
+// through to the live records: C++ Relocates the live object before
+// SaveToDB + Delete/LoadFromDB (cs_gobject.cpp:349-361, :396-406), so
+// a materialized dynamic state (served by gameObjectPositionInInstance
+// and Lua snapshots) and a transport passenger's static local row must
+// not keep the pre-move coordinates after the DB row changes.
+func (s *Server) syncLiveGameObjectRelocation(spawnID, entry uint32, x, y, z, orientation float32, rot [4]float32) {
+	if s == nil {
+		return
+	}
+	packed := gameObjectGUID(spawnID, entry)
+	s.objectsMu.Lock()
+	apply := func(st *dynamicGameObjectState) {
+		if st != nil {
+			st.X, st.Y, st.Z, st.Orientation = x, y, z, orientation
+			st.LocalRotation = rot
+		}
+	}
+	apply(s.dynamicGameObjects[packed])
+	for _, states := range s.instanceGameObjects {
+		apply(states[packed])
+	}
+	s.objectsMu.Unlock()
+	s.transportMu.Lock()
+	for _, transport := range s.transports {
+		if transport == nil {
+			continue
+		}
+		for i := range transport.StaticObjects {
+			if transport.StaticObjects[i].GUID == spawnID {
+				transport.StaticObjects[i].X, transport.StaticObjects[i].Y, transport.StaticObjects[i].Z = x, y, z
+				transport.StaticObjects[i].Orientation = orientation
+				transport.StaticObjects[i].RotationX, transport.StaticObjects[i].RotationY = rot[0], rot[1]
+				transport.StaticObjects[i].RotationZ, transport.StaticObjects[i].RotationW = rot[2], rot[3]
+			}
+		}
+	}
+	s.transportMu.Unlock()
+}
+
 // handleGObjectMove mirrors HandleGameObjectMoveCommand (cs_gobject.cpp:372):
 // explicit xyz or the player's position, then SaveToDB plus the delete/reload
 // respawn trick (here: despawn + fresh create broadcast).
-// Fidelity gap: MapManager::IsValidMapCoord has no Go bridge, so coordinates
-// are stored as given without the C++ validity gate.
 func (s *session) handleGObjectMove(ctx context.Context, args []string) bool {
 	// C++ xyz is Optional<array<float,3>> (cs_gobject.cpp:372): exactly 0 or
 	// 3 coords; a partial xyz fails parsing instead of falling back to the
@@ -661,11 +699,20 @@ func (s *session) handleGObjectMove(ctx context.Context, args []string) bool {
 			coords[i] = float32(v)
 		}
 		x, y, z = coords[0], coords[1], coords[2]
+		// MapManager::IsValidMapCoord (cs_gobject.cpp:386-392) gates
+		// only the explicit-xyz arm; the player-position arm is
+		// ungated. LANG_INVALID_TARGET_COORD (263).
+		if !s.validTrinityMapLocation(row.mapID, x, y, z, row.orientation) {
+			s.sendSysMessage(fmt.Sprintf("You cannot teleport to given coordinates (%.2f, %.2f, map %d).", x, y, row.mapID))
+			return true
+		}
 	}
 	if _, err := db.ExecContext(ctx, "UPDATE gameobject SET position_x = ?, position_y = ?, position_z = ? WHERE guid = ?", x, y, z, row.guid); err != nil {
 		s.sendSysMessage(fmt.Sprintf("Gameobject move error: %v", err))
 		return true
 	}
+	s.server.syncLiveGameObjectRelocation(row.guid, row.entry, x, y, z, row.orientation,
+		[4]float32{row.rot0, row.rot1, row.rot2, row.rot3})
 	s.gobjectRefreshSpawn(ctx, db, row.guid)
 	tmpl, _ := gobjectTemplateByEntry(ctx, db, row.entry)
 	name := ""
@@ -869,6 +916,8 @@ func (s *session) handleGObjectTurn(ctx context.Context, args []string) bool {
 		s.sendSysMessage(fmt.Sprintf("Gameobject turn error: %v", err))
 		return true
 	}
+	s.server.syncLiveGameObjectRelocation(row.guid, row.entry, row.x, row.y, row.z, float32(oz),
+		[4]float32{rotX, rotY, rotZ, rotW})
 	s.gobjectRefreshSpawn(ctx, db, row.guid)
 	tmpl, _ := gobjectTemplateByEntry(ctx, db, row.entry)
 	name := ""

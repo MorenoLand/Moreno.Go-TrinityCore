@@ -717,6 +717,8 @@ type session struct {
 	visiblePlayers               map[uint64]struct{}
 	visibleTransportPassengersMu sync.Mutex
 	visibleTransportPassengers   map[uint64]uint64
+	visibleDynObjectsMu          sync.Mutex
+	visibleDynObjects            map[uint64]struct{}
 	logoutAt                     time.Time
 	logoutFlagsApplied           bool
 	gameTimeStartedAt            time.Time
