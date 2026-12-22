@@ -1350,7 +1350,23 @@ func (s *session) loadQuestMenuItem(ctx context.Context, questID, icon uint32, p
 		specialFlags&questSpecialRepeatable != 0 &&
 		uint32(flags)&(questFlagsDaily|questFlagsWeekly) == 0 &&
 		specialFlags&questSpecialMonthly == 0
-	return &gossipQuestItem{ID: questID, Icon: icon, Level: int32(level), Flags: uint32(flags), AutoComplete: autoCompleteByte, Title: title.String}, nil
+	// Quest::LoadQuestTemplateAddon (QuestDef.cpp:193-194) folds
+	// QUEST_SPECIAL_FLAGS_AUTO_ACCEPT into _flags; the SendGossipMenu /
+	// SendQuestGiverQuestList quest rows carry GetFlags().
+	if specialFlags&4 != 0 {
+		flags |= questFlagsAutoAccept
+	}
+	// PlayerMenu::SendGossipMenu (GossipDef.cpp:233-238) and
+	// SendQuestGiverQuestList (:355-360) localize the quest title from
+	// quest_template_locale for a non-enUS session (empty keeps base).
+	questTitle := title.String
+	if s.locale != 0 && int(s.locale) < len(localeNames) && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		var locTitle sql.NullString
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Title FROM quest_template_locale WHERE ID = ? AND locale = ?", questID, localeNames[s.locale]).Scan(&locTitle); err == nil && locTitle.Valid && locTitle.String != "" {
+			questTitle = locTitle.String
+		}
+	}
+	return &gossipQuestItem{ID: questID, Icon: icon, Level: int32(level), Flags: uint32(flags), AutoComplete: autoCompleteByte, Title: questTitle}, nil
 }
 
 func loadQuestRelationIDs(ctx context.Context, db *sql.DB, table string, entry uint32) ([]uint32, error) {
@@ -1826,7 +1842,7 @@ func (s *session) handlePushQuestToParty(ctx context.Context, payload []byte) bo
 		// carries the receiver's own guid as the quest-giver npc.
 		receiver.sharingQuestID = questID
 		receiver.sharingQuestSender = s.playerGUID
-		details := buildQuestGiverDetails(data, receiver.playerGUID, s.playerGUID)
+		details := buildQuestGiverDetails(data, receiver.playerGUID, s.playerGUID, true)
 		_ = receiver.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_QUEST_DETAILS), details, true)
 		// QuestHandler.cpp:618-622 + 637-638 — the auto-accept arm: the gate
 		// is QUEST_FLAGS_AUTO_ACCEPT (0x00080000, QuestDef.h:151), not the

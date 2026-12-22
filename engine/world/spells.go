@@ -65583,7 +65583,7 @@ func (s *session) handleEffectQuestStart(ctx context.Context, eff wotlk.SpellEff
 		}
 		// GossipDef.cpp:411 — InformUnit is the target's current sharing
 		// info (SpellEffects.cpp:5314 site), not zero.
-		details := buildQuestGiverDetails(data, targetGUID, targetSess.sharingQuestSender)
+		details := buildQuestGiverDetails(data, targetGUID, targetSess.sharingQuestSender, true)
 		_ = targetSess.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_QUEST_DETAILS), details, true)
 	}
 }

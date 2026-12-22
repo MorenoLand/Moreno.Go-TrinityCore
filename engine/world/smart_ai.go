@@ -4376,7 +4376,7 @@ func (s *Server) smartActionOfferQuest(ctx context.Context, motion *creatureMoti
 			if err != nil {
 				continue
 			}
-			sess.sendQuestGiverQuestDetails(ctx, motion.GUID, data)
+			sess.sendQuestGiverQuestDetails(ctx, motion.GUID, data, true)
 			continue
 		}
 		// AddQuestAndCheckCompletion's completion check already rides

@@ -254,6 +254,13 @@ type questDetailData struct {
 	RewardFactionValue    [questRewardFactions]int32
 	RewardFactionOverride [questRewardFactions]int32
 	DescEmotes            [questDetailEmotes]questDescEmote
+	// PacketReward* are the Quest::BuildQuestRewards wire values
+	// (QuestDef.cpp:266-270): GetRewOrReqMoney, GetXPReward and
+	// 10 * CalculateHonorGain — not the raw template columns above, which
+	// the grant path still needs (difficulty index, signed money).
+	PacketRewardMoney int32
+	PacketRewardXP    uint32
+	PacketRewardHonor uint32
 }
 
 // sendQuestGiverQuestInvalid mirrors Player::SendCanTakeQuestResponse
@@ -367,15 +374,15 @@ func (s *session) handleQuestgiverQueryQuest(ctx context.Context, payload []byte
 		return s.sendQuestRequestItems(view, guid, canComplete, true)
 	}
 
-	return s.sendQuestGiverQuestDetails(ctx, guid, data)
+	return s.sendQuestGiverQuestDetails(ctx, guid, data, true)
 }
 
 // sendQuestGiverQuestDetails mirrors Player::SendQuestGiverQuestDetails
 // (PlayerMenu): the raw quest-details packet with no CanTakeQuest gate.
 // The query opcode calls it after its own gates; the single-quest fast-open
 // arm of Player::SendPreparedQuest (Player.cpp:14840) calls it directly.
-func (s *session) sendQuestGiverQuestDetails(ctx context.Context, guid uint64, data questDetailData) bool {
-	packet := buildQuestGiverDetails(data, guid, s.sharingQuestSender)
+func (s *session) sendQuestGiverQuestDetails(ctx context.Context, guid uint64, data questDetailData, activateAccept bool) bool {
+	packet := buildQuestGiverDetails(data, guid, s.sharingQuestSender, activateAccept)
 	s.debug("quest details response", "account", s.accountName, "quest", data.ID)
 	return s.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_QUEST_DETAILS), packet, true) == nil
 }
@@ -1301,9 +1308,7 @@ func (s *session) grantQuestStartItem(ctx context.Context, itemEntry, count uint
 }
 
 func (s *session) handleQuestgiverCancel() bool {
-	s.gossip = nil
-	s.gossipClosed = true
-	return s.write(uint16(protocol.OpcodeSMSG_GOSSIP_COMPLETE), nil, true) == nil
+	return s.sendGossipComplete()
 }
 
 func (s *session) handleQuestLogRemoveQuest(ctx context.Context, payload []byte) bool {
@@ -1507,8 +1512,17 @@ func (s *session) questGiverObjectHasQuest(ctx context.Context, guid uint64, que
 	}
 }
 
+// sendGossipComplete mirrors PlayerMenu::SendCloseGossip
+// (GossipDef.cpp:241-248): the sender GUID clears and
+// SMSG_GOSSIP_COMPLETE goes out — the menu items themselves are NOT
+// cleared (ClearMenus is the separate arm), so a script that completes
+// and then re-sends or appends sees the retained items, while selects
+// still fail the sender-GUID gate. gossipClosed records the close for
+// the select handlers' restore tails.
 func (s *session) sendGossipComplete() bool {
-	s.gossip = nil
+	if s.gossip != nil {
+		s.gossip.SenderGUID = 0
+	}
 	s.gossipClosed = true
 	return s.write(uint16(protocol.OpcodeSMSG_GOSSIP_COMPLETE), nil, true) == nil
 }
@@ -1538,7 +1552,7 @@ func questRelationExists(ctx context.Context, db *sql.DB, table string, entry, q
 func (s *session) loadQuestDetailData(ctx context.Context, questID uint32) (questDetailData, error) {
 	var data questDetailData
 	var title, objectives, details sql.NullString
-	var flags, suggestedGroup, rewardMoney, rewardXP, rewardBonusMoney, rewardDisplaySpell, rewardHonor, rewardTitle, rewardTalents int64
+	var questLevel, flags, suggestedGroup, rewardMoney, rewardXP, rewardBonusMoney, rewardDisplaySpell, rewardHonor, rewardTitle, rewardTalents int64
 	var rewardSpell, rewardArenaPoints int64
 	var rewardKillHonor float64
 	var rewardIDs [questRewardItems]int64
@@ -1548,8 +1562,8 @@ func (s *session) loadQuestDetailData(ctx context.Context, questID uint32) (ques
 	var factionIDs [questRewardFactions]int64
 	var factionValues [questRewardFactions]int64
 	var factionOverrides [questRewardFactions]int64
-	columns := []string{"LogTitle", "LogDescription", "QuestDescription", "Flags", "SuggestedGroupNum", "RewardMoney", "RewardXPDifficulty", "RewardBonusMoney", "RewardDisplaySpell", "RewardSpell", "RewardHonor", "RewardKillHonor", "RewardTitle", "RewardTalents", "RewardArenaPoints"}
-	targets := []any{&title, &objectives, &details, &flags, &suggestedGroup, &rewardMoney, &rewardXP, &rewardBonusMoney, &rewardDisplaySpell, &rewardSpell, &rewardHonor, &rewardKillHonor, &rewardTitle, &rewardTalents, &rewardArenaPoints}
+	columns := []string{"QuestLevel", "LogTitle", "LogDescription", "QuestDescription", "Flags", "SuggestedGroupNum", "RewardMoney", "RewardXPDifficulty", "RewardBonusMoney", "RewardDisplaySpell", "RewardSpell", "RewardHonor", "RewardKillHonor", "RewardTitle", "RewardTalents", "RewardArenaPoints"}
+	targets := []any{&questLevel, &title, &objectives, &details, &flags, &suggestedGroup, &rewardMoney, &rewardXP, &rewardBonusMoney, &rewardDisplaySpell, &rewardSpell, &rewardHonor, &rewardKillHonor, &rewardTitle, &rewardTalents, &rewardArenaPoints}
 	for index := 1; index <= questRewardItems; index++ {
 		columns = append(columns, "RewardItem"+itoa(index), "RewardAmount"+itoa(index))
 		targets = append(targets, &rewardIDs[index-1], &rewardCounts[index-1])
@@ -1602,6 +1616,47 @@ func (s *session) loadQuestDetailData(ctx context.Context, questID uint32) (ques
 	for index := range data.RewardFactionID {
 		data.RewardFactionID[index], data.RewardFactionValue[index], data.RewardFactionOverride[index] = uint32(factionIDs[index]), int32(factionValues[index]), int32(factionOverrides[index])
 	}
+	// Quest::LoadQuestTemplateAddon (QuestDef.cpp:193-194) folds
+	// QUEST_SPECIAL_FLAGS_AUTO_ACCEPT into _flags at load, so every packet
+	// carrying GetFlags() (Details/OfferReward/RequestItems in
+	// GossipDef.cpp) shows the bit for SpecialFlags-only quests.
+	var specialFlags int64
+	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&specialFlags)
+	}
+	if specialFlags&4 != 0 {
+		data.Flags |= questFlagsAutoAccept
+	}
+	// PlayerMenu::SendQuestGiverQuestDetails (GossipDef.cpp:396-405)
+	// localizes Title/Details/Objectives from quest_template_locale for a
+	// non-enUS session; GetLocaleString keeps the base text when the
+	// locale string is empty. The OfferReward/RequestItems title rides
+	// the same Detail.Title.
+	if s.locale != 0 && int(s.locale) < len(localeNames) && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		var locTitle, locDetails, locObjectives sql.NullString
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Title, Details, Objectives FROM quest_template_locale WHERE ID = ? AND locale = ?", questID, localeNames[s.locale]).Scan(&locTitle, &locDetails, &locObjectives); err == nil {
+			if locTitle.Valid && locTitle.String != "" {
+				data.Title = locTitle.String
+			}
+			if locDetails.Valid && locDetails.String != "" {
+				data.Details = locDetails.String
+			}
+			if locObjectives.Valid && locObjectives.String != "" {
+				data.Objectives = locObjectives.String
+			}
+		}
+	}
+	// Quest::BuildQuestRewards (QuestDef.cpp:266-270) wire values.
+	data.PacketRewardMoney = s.questRewOrReqMoney(data)
+	data.PacketRewardXP = s.questXPRewardRaw(ctx, questID, data.RewardXPDifficulty)
+	honorLevel := questLevel
+	if honorLevel <= 0 && s.player != nil {
+		honorLevel = int64(s.player.Level)
+	}
+	if honorLevel < 0 {
+		honorLevel = 0
+	}
+	data.PacketRewardHonor = 10 * s.calculateQuestHonorGain(ctx, questID, uint32(honorLevel))
 	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT Emote1, Emote2, Emote3, Emote4, EmoteDelay1, EmoteDelay2, EmoteDelay3, EmoteDelay4 FROM quest_details WHERE ID = ?", questID)
 	if err == nil {
 		if rows.Next() {
@@ -1637,7 +1692,7 @@ func (s *session) itemDisplayID(ctx context.Context, entry uint32) uint32 {
 	return uint32(displayID)
 }
 
-func buildQuestGiverDetails(data questDetailData, giverGUID, informGUID uint64) []byte {
+func buildQuestGiverDetails(data questDetailData, giverGUID, informGUID uint64, activateAccept bool) []byte {
 	packet := protocol.NewBuffer(512)
 	packet.WriteU64(giverGUID)
 	packet.WriteU64(informGUID)
@@ -1645,7 +1700,14 @@ func buildQuestGiverDetails(data questDetailData, giverGUID, informGUID uint64) 
 	packet.WriteCString(data.Title)
 	packet.WriteCString(data.Details)
 	packet.WriteCString(data.Objectives)
-	packet.WriteU8(1)
+	// PlayerMenu::SendQuestGiverQuestDetails (GossipDef.cpp:410):
+	// AutoLaunched is the caller's activateAccept, not a constant — the
+	// Lua SendQuestTemplate(quest, false) arm sends 0.
+	if activateAccept {
+		packet.WriteU8(1)
+	} else {
+		packet.WriteU8(0)
+	}
 	packet.WriteU32(data.Flags)
 	packet.WriteU32(data.SuggestedGroupNum)
 	packet.WriteU8(0)
@@ -1654,10 +1716,10 @@ func buildQuestGiverDetails(data questDetailData, giverGUID, informGUID uint64) 
 	// path, GossipDef.cpp:414), choice/reward items, money and XP difficulty
 	// are zeroed; honor, spells, title, talents and factions still send.
 	choiceItems, rewardItems := data.ChoiceItems, data.RewardItems
-	rewardMoney, rewardXPDifficulty := data.RewardMoney, data.RewardXPDifficulty
+	rewardMoney, rewardXP := data.PacketRewardMoney, data.PacketRewardXP
 	if data.Flags&questHiddenRewardsFlag != 0 {
 		choiceItems, rewardItems = nil, nil
-		rewardMoney, rewardXPDifficulty = 0, 0
+		rewardMoney, rewardXP = 0, 0
 	}
 	packet.WriteU32(uint32(len(choiceItems)))
 	for _, item := range choiceItems {
@@ -1671,10 +1733,13 @@ func buildQuestGiverDetails(data questDetailData, giverGUID, informGUID uint64) 
 		packet.WriteU32(item.Quantity)
 		packet.WriteU32(item.DisplayID)
 	}
-	packet.WriteU32(rewardMoney)
-	packet.WriteU32(rewardXPDifficulty)
-	packet.WriteU32(data.RewardHonor)
-	packet.WriteF32(data.RewardKillHonor)
+	packet.WriteU32(uint32(rewardMoney))
+	packet.WriteU32(rewardXP)
+	packet.WriteU32(data.PacketRewardHonor)
+	// Quest::BuildQuestRewards never sets RewardKillHonor
+	// (QuestPackets.h default 0.0); the template multiplier only feeds
+	// CalculateHonorGain above.
+	packet.WriteF32(0)
 	packet.WriteU32(data.RewardDisplaySpell)
 	packet.WriteI32(data.RewardSpell)
 	packet.WriteU32(data.RewardTitleID)

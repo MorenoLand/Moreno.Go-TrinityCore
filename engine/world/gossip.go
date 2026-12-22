@@ -1137,10 +1137,19 @@ func (s *session) sendGossipPOI(ctx context.Context, poiID uint32) {
 	var name string
 	err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Flags, PositionX, PositionY, Icon, Importance, Name FROM points_of_interest WHERE ID = ?", poiID).Scan(&flags, &x, &y, &icon, &importance, &name)
 	if err != nil {
-		if !errorsIsNoRows(err) {
-			s.debug("gossip poi lookup failed", "account", s.accountName, "poi", poiID, "error", err)
-		}
+		// PlayerMenu::SendPointOfInterest (GossipDef.cpp:253-258) logs a
+		// sql error for a non-existing POI and sends nothing.
+		s.debug("gossip poi lookup failed", "account", s.accountName, "poi", poiID, "error", err)
 		return
+	}
+	// PlayerMenu::SendPointOfInterest (GossipDef.cpp:260-264) localizes
+	// the name from points_of_interest_locale for a non-enUS session
+	// (empty keeps base, GetLocaleString).
+	if s.locale != 0 && int(s.locale) < len(localeNames) {
+		var locName sql.NullString
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Name FROM points_of_interest_locale WHERE ID = ? AND locale = ?", poiID, localeNames[s.locale]).Scan(&locName); err == nil && locName.Valid && locName.String != "" {
+			name = locName.String
+		}
 	}
 	buf := protocol.NewBuffer(32)
 	buf.WriteU32(uint32(flags))
@@ -1606,7 +1615,7 @@ func (s *session) fastOpenQuestGiverQuest(ctx context.Context, guid uint64, q go
 	if (s.questIsAutoComplete(ctx, questID, flags) && s.questIsRepeatable(ctx, questID) && flags&(questFlagsDaily|questFlagsWeekly) == 0) || flags&questAutoCompleteFlags != 0 {
 		return s.sendQuestRequestItems(view, guid, s.canCompleteRepeatableQuest(ctx, questID, view, true), true)
 	}
-	return s.sendQuestGiverQuestDetails(ctx, guid, view.Detail)
+	return s.sendQuestGiverQuestDetails(ctx, guid, view.Detail, true)
 }
 
 // sendPreparedCreatureQuest mirrors Player::SendPreparedQuest
@@ -1641,9 +1650,8 @@ func (s *session) sendPreparedGameObjectQuest(ctx context.Context, guid uint64, 
 }
 
 func (s *session) luaGossipComplete(_ context.Context, _ []any) ([]any, error) {
-	s.gossip = nil
-	s.gossipClosed = true
-	return nil, s.write(uint16(protocol.OpcodeSMSG_GOSSIP_COMPLETE), nil, true)
+	s.sendGossipComplete()
+	return nil, nil
 }
 
 func (s *session) luaGossipClearMenu(_ context.Context, _ []any) ([]any, error) {
@@ -1730,17 +1738,25 @@ func (s *session) luaGossipSendMenu(_ context.Context, args []any) ([]any, error
 	if !ok {
 		return nil, fmt.Errorf("gossip source has no guid")
 	}
-	menuID := uint32(0)
-	if len(args) > 2 && args[2] != nil {
-		menuID, err = luaUint32Arg(args, 2)
-		if err != nil {
-			return nil, err
-		}
-	}
 	if s.gossip == nil {
 		s.gossip = &gossipMenuState{Items: make(map[uint32]gossipMenuItem)}
 	}
-	s.gossip.SenderGUID, s.gossip.MenuID, s.gossip.TitleID = guid, menuID, title
+	// Eluna GossipSendMenu (PlayerMethods.h:3806-3817) calls SetMenuId
+	// only for a player sender (menu_id mandatory there); a creature or
+	// gameobject sender leaves the menu's current id standing, so the
+	// packet carries whatever PrepareGossipMenu or an earlier player
+	// menu set.
+	if object.Type == "Player" {
+		if len(args) <= 2 || args[2] == nil {
+			return nil, fmt.Errorf("GossipSendMenu requires a menu id for a player sender")
+		}
+		menuID, err := luaUint32Arg(args, 2)
+		if err != nil {
+			return nil, err
+		}
+		s.gossip.MenuID = menuID
+	}
+	s.gossip.SenderGUID, s.gossip.TitleID = guid, title
 	s.gossipClosed = false
 	return nil, s.sendGossipMenu()
 }

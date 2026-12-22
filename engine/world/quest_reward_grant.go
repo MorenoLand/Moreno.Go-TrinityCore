@@ -697,7 +697,7 @@ func (s *session) applyQuestRewardGrants(ctx context.Context, view questRewardVi
 					}
 					// GossipDef.cpp:411 — the chain details packet's InformUnit is
 					// the turner-in's current sharing info, not zero.
-					_ = s.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_QUEST_DETAILS), buildQuestGiverDetails(nextData, giverGUID, s.sharingQuestSender), true)
+					_ = s.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_QUEST_DETAILS), buildQuestGiverDetails(nextData, giverGUID, s.sharingQuestSender, true), true)
 				}
 			}
 		}

@@ -315,6 +315,20 @@ func (s *session) loadQuestRewardView(ctx context.Context, questID uint32) (ques
 		return view, err
 	}
 	view.RewardText = rewardText.String
+	// PlayerMenu::SendQuestGiverOfferReward (GossipDef.cpp:445-453) and
+	// SendQuestGiverRequestItems (:479-487) localize RewardText from
+	// quest_offer_reward_locale and CompletionText from
+	// quest_request_items_locale for a non-enUS session (empty keeps
+	// base, GetLocaleString).
+	if s.locale != 0 && int(s.locale) < len(localeNames) && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		var locReward, locRequest sql.NullString
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT RewardText FROM quest_offer_reward_locale WHERE Id = ? AND locale = ?", questID, localeNames[s.locale]).Scan(&locReward); err == nil && locReward.Valid && locReward.String != "" {
+			view.RewardText = locReward.String
+		}
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT CompletionText FROM quest_request_items_locale WHERE Id = ? AND locale = ?", questID, localeNames[s.locale]).Scan(&locRequest); err == nil && locRequest.Valid && locRequest.String != "" {
+			view.RequestText = locRequest.String
+		}
+	}
 	for index, emoteType := range emoteTypes {
 		if emoteType == 0 {
 			break
@@ -391,6 +405,12 @@ func (s *session) hasQuestRequiredItemsCarried(ctx context.Context, items []ques
 }
 
 func (s *session) sendQuestRequestItems(view questRewardView, giverGUID uint64, canComplete, closeOnCancel bool) bool {
+	// PlayerMenu::SendQuestGiverRequestItems (GossipDef.cpp:489-493): no
+	// required items and completable skips straight to OfferReward
+	// (autoLaunched=true) inside the sender, so every caller gets it.
+	if len(view.RequiredItems) == 0 && canComplete {
+		return s.sendQuestOfferReward(view, giverGUID, true)
+	}
 	emote := view.IncompleteEmote
 	if canComplete {
 		emote = view.CompleteEmote
@@ -400,9 +420,6 @@ func (s *session) sendQuestRequestItems(view questRewardView, giverGUID uint64, 
 }
 
 func (s *session) sendQuestOfferReward(view questRewardView, giverGUID uint64, autoLaunched bool) bool {
-	// Quest::GetQuestRewards (QuestDef.cpp:266) shows GetRewOrReqMoney, not
-	// the raw template value (max-level bonus money included).
-	view.Detail.RewardMoney = uint32(s.questRewOrReqMoney(view.Detail))
 	return s.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_OFFER_REWARD_MESSAGE), buildQuestGiverOfferReward(view, giverGUID, autoLaunched), true) == nil
 }
 
@@ -469,10 +486,12 @@ func buildQuestGiverOfferReward(view questRewardView, giverGUID uint64, autoLaun
 		packet.WriteU32(item.Quantity)
 		packet.WriteU32(item.DisplayID)
 	}
-	packet.WriteU32(view.Detail.RewardMoney)
-	packet.WriteU32(view.Detail.RewardXPDifficulty)
-	packet.WriteU32(view.Detail.RewardHonor)
-	packet.WriteF32(view.Detail.RewardKillHonor)
+	// Quest::BuildQuestRewards (QuestDef.cpp:266-270) wire values, loaded
+	// as PacketReward* (money/XP/honor computed, killHonor never set).
+	packet.WriteU32(uint32(view.Detail.PacketRewardMoney))
+	packet.WriteU32(view.Detail.PacketRewardXP)
+	packet.WriteU32(view.Detail.PacketRewardHonor)
+	packet.WriteF32(0)
 	// QuestGiverOfferRewardMessage::Write (QuestPackets.cpp:229): a uint32(0)
 	// "unknown value" sits between RewardKillHonor and RewardDisplaySpell.
 	packet.WriteU32(0)

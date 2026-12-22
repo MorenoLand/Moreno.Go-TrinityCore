@@ -261,7 +261,13 @@ func buildQuestQueryResponse(data questQueryData) []byte {
 	} else {
 		packet.WriteU32(data.RewardMoney)
 	}
-	packet.WriteU32(data.RewardBonusMoney)
+	// Quest::BuildQueryData (QuestDef.cpp:427) sends GetRewMoneyMaxLevel(),
+	// which is 0 under QUEST_FLAGS_NO_MONEY_FROM_XP (QuestDef.cpp:300-308).
+	if data.Flags&questFlagsNoMoneyFromXP != 0 {
+		packet.WriteU32(0)
+	} else {
+		packet.WriteU32(data.RewardBonusMoney)
+	}
 	packet.WriteU32(data.RewardDisplaySpell)
 	packet.WriteI32(data.RewardSpell)
 	packet.WriteU32(data.RewardHonor)

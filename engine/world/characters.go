@@ -2436,7 +2436,7 @@ func (s *session) sendSharedQuestDetails(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return s.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_QUEST_DETAILS), buildQuestGiverDetails(quest, s.playerGUID, s.sharingQuestSender), true)
+	return s.write(uint16(protocol.OpcodeSMSG_QUEST_GIVER_QUEST_DETAILS), buildQuestGiverDetails(quest, s.playerGUID, s.sharingQuestSender, true), true)
 }
 
 func (s *session) sendInitialPacketsBeforeAddToMap(ctx context.Context, state playerState) error {

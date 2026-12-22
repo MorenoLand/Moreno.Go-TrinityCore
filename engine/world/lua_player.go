@@ -8965,25 +8965,28 @@ func (s *session) luaPlayer() *scripting.Object {
 		return []any{}, nil
 	}
 	// SendQuestTemplate is PlayerMethods.h:3908-3921: the quest-details
-	// window for a quest template, auto-launched by default. A missing
-	// template silently sends nothing, like the C++ early return.
-	// DELTA: the Go details builder bakes AutoLaunched=1, so
-	// activateAccept=false still sends the auto-launched shape.
+	// window for a quest template, auto-launched by default
+	// (activateAccept defaults true and rides the packet's AutoLaunched
+	// byte, GossipDef.cpp:410). A missing template silently sends
+	// nothing, like the C++ early return.
 	methods["SendQuestTemplate"] = func(ctx context.Context, args []any) ([]any, error) {
 		questID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if len(args) > 1 {
-			if _, ok := args[1].(bool); !ok {
+		activateAccept := true
+		if len(args) > 1 && args[1] != nil {
+			value, ok := args[1].(bool)
+			if !ok {
 				return nil, fmt.Errorf("argument 2 must be boolean")
 			}
+			activateAccept = value
 		}
 		data, err := s.loadQuestDetailData(ctx, questID)
 		if err != nil {
 			return []any{}, nil
 		}
-		s.sendQuestGiverQuestDetails(ctx, s.playerGUID, data)
+		s.sendQuestGiverQuestDetails(ctx, s.playerGUID, data, activateAccept)
 		return []any{}, nil
 	}
 	// GossipSendPOI is PlayerMethods.h:3856-3874: SMSG_GOSSIP_POI with

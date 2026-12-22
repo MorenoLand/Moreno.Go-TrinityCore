@@ -1139,7 +1139,7 @@ func replayCharacterLogin(ctx context.Context, server *Server, guid uint64, petC
 		if err != nil {
 			return recorder.Snapshot(), err
 		}
-		expectedDetails := buildQuestGiverDetails(questDetails, guid, options[0].sharedQuestSender)
+		expectedDetails := buildQuestGiverDetails(questDetails, guid, options[0].sharedQuestSender, true)
 		if err := validateSharedQuestPetPacketOrder(recorder.Snapshot(), guid, petGUID, options[0].sharedQuestID, options[0].sharedQuestSender, expectedDetails); err != nil {
 			session.logout()
 			return recorder.Snapshot(), err
