@@ -381,7 +381,10 @@ func buildGameObjectUpdate(spawn gameObjectSpawn) []byte {
 	}
 	mask := protocol.NewUpdateMask(len(values))
 	for index, value := range values {
-		if value != 0 {
+		// GAMEOBJECT_DYNAMIC is UF_FLAG_DYNAMIC: forced into every
+		// block even at zero (_fieldNotifyFlags default, Object.cpp:76;
+		// BuildValuesUpdate Object.cpp:496).
+		if value != 0 || index == gameObjectDynamic {
 			_ = mask.Set(index)
 		}
 	}
@@ -474,7 +477,9 @@ func buildTransportGameObjectUpdate(spawn gameObjectSpawn, updateType uint8) []b
 	block.WriteU64(packGameObjectRotation(spawn.RotationX, spawn.RotationY, spawn.RotationZ, spawn.RotationW))
 	mask := protocol.NewUpdateMask(len(values))
 	for index, value := range values {
-		if value != 0 {
+		// GAMEOBJECT_DYNAMIC forced even at zero (Object.cpp:76,496);
+		// a transport at progress 0 carries dynamic 0.
+		if value != 0 || index == gameObjectDynamic {
 			_ = mask.Set(index)
 		}
 	}

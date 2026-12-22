@@ -1788,7 +1788,8 @@ func buildCorpseCreateBlockWithFields(corpseGUID uint64, fields corpseObjectFiel
 			_ = mask.Set(idx)
 		}
 	}
-	_ = mask.Set(1) // GUID high
+	_ = mask.Set(1)  // GUID high
+	_ = mask.Set(34) // CORPSE_FIELD_DYNAMIC_FLAGS: UF_FLAG_DYNAMIC, forced even at zero (Object.cpp:76,496)
 
 	block := protocol.NewBuffer(128)
 	block.WriteU8(protocol.UpdateCreateObject2)
