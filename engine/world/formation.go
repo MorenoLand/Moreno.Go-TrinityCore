@@ -947,8 +947,11 @@ func (s *Server) stepFormationMember(ctx context.Context, motion *creatureMotion
 // member walks at the leader's walk speed with no mod, and the Launch cap
 // (MoveSplineInit.cpp:122) binds either way. The member faces the leader's
 // orientation at launch; C++ sets it at spline end (documented timing
-// delta — Go has no mid-leg update hook). Collision legs
-// (MovePositionToFirstCollision) have no Go model.
+// delta — Go has no mid-leg update hook). The slot
+// offset runs through MovePositionToFirstCollision (the
+// movePositionToFirstCollision twin) on the leader, as C++'s second
+// call (:170/:184); the first (travel prediction) call is subsumed
+// by the atomic leader position above.
 // pendingFormationMove carries a formation leg's monster-move broadcast,
 // deferred until the caller's motionMu span ends: the broadcast filters
 // recipients through currentPlayerPhaseMask, which takes each recipient's
@@ -1010,12 +1013,14 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 		// (Object.cpp:3386-3390), so the slot sits at angle+orientation.
 		frame = leader.Orientation
 	}
-	ang := float64(motion.FormationAngle + frame)
-	destX := leader.X + motion.FormationDist*float32(math.Cos(ang))
-	destY := leader.Y + motion.FormationDist*float32(math.Sin(ang))
+	// The twin adds the leader orientation (Object.cpp:3388), so the
+	// angle handed over is FormationAngle + relativeAngle, where
+	// relativeAngle = frame - orientation (0 stationary, the travel
+	// heading relative to facing while moving).
+	destX, destY, destZ := s.movePositionToFirstCollision(newCreaturePathSource(s, leader), leader.X, leader.Y, leader.Z, leader.Orientation, motion.FormationDist, motion.FormationAngle+frame-leader.Orientation)
 	// GetExactDist (FormationMovementGenerator.cpp:165) is 3D, like the
 	// waypoint launcher's distance3D leg length (Spline.cpp:152-156).
-	slotDist := distance3D(motion.X, motion.Y, motion.Z, destX, destY, leader.Z)
+	slotDist := distance3D(motion.X, motion.Y, motion.Z, destX, destY, destZ)
 	if slotDist < 0.5 {
 		motion.FormationLeaderX, motion.FormationLeaderY = leader.X, leader.Y
 		motion.FormationLeaderZ, motion.FormationLeaderO = leader.Z, leader.Orientation
@@ -1056,7 +1061,7 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 	// motionMu (lock-free source snapshot).
 	var polyPoints []pathVec
 	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
-	if ok := path.CalculatePath(destX, destY, leader.Z, false); ok && path.PathType()&pathfindNopath == 0 {
+	if ok := path.CalculatePath(destX, destY, destZ, false); ok && path.PathType()&pathfindNopath == 0 {
 		if points := path.PathPoints(); len(points) > 2 {
 			polyPoints = points
 		}
@@ -1070,9 +1075,9 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 		duration = splineDurationMs(float64(travelDist), memberVel)
 	}
 	heading := float32(math.Atan2(float64(destY-motion.Y), float64(destX-motion.X)))
-	pending := &pendingFormationMove{mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, fromX: motion.X, fromY: motion.Y, fromZ: motion.Z, destX: destX, destY: destY, destZ: leader.Z, duration: duration, facing: leader.Orientation, phase: motion.PhaseMask, transportGUID: creatureTransGUID(motion), points: polyPoints}
+	pending := &pendingFormationMove{mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, fromX: motion.X, fromY: motion.Y, fromZ: motion.Z, destX: destX, destY: destY, destZ: destZ, duration: duration, facing: leader.Orientation, phase: motion.PhaseMask, transportGUID: creatureTransGUID(motion), points: polyPoints}
 	motion.X, motion.Y = destX, destY
-	motion.Z = leader.Z
+	motion.Z = destZ
 	// FormationMovementGenerator::DoUpdate (FormationMovementGenerator.cpp:91):
 	// while the member spline is in flight the home position tracks the
 	// member's current position, so an evade after formation movement
@@ -1083,7 +1088,7 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 	// the member's CURRENT orientation (SetHomePosition(x,y,z,o)), not
 	// the leader's (the member takes the leader's orientation at spline
 	// end, per the documented delta in this function).
-	motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, leader.Z
+	motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
 	motion.HomeO = motion.Orientation
 	motion.Moving = true
 	motion.ScriptMoveFromKnown = false

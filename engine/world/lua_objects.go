@@ -92,7 +92,7 @@ func (srv *Server) luaSoundTargetSession(args []any) *session {
 // The sSoundEntriesStore existence gate has no Go bridge (no SoundEntries.dbc
 // model, same documented-blocked state as handleEffectPlaySound): an unknown
 // id plays nothing client-side.
-func (srv *Server) luaDeliverSound(self *session, sourceGUID uint64, opcode uint16, payload []byte, args []any) error {
+func (srv *Server) luaDeliverSound(self *session, sourceGUID uint64, opcode uint16, payload []byte, args []any, fallback *luaSoundFallback) error {
 	if srv == nil {
 		return nil
 	}
@@ -112,8 +112,23 @@ func (srv *Server) luaDeliverSound(self *session, sourceGUID uint64, opcode uint
 		srv.broadcastToSetWithinFromPhase(opcode, payload, mapID, instanceID, x, y, z, radius, phase)
 		return nil
 	}
-	srv.broadcastToNearby(opcode, payload, nil)
+	if fallback != nil {
+		// Static gameobject source: no runtime state resolves, but the
+		// registration snapshot carries its position/phase — the
+		// SendMessageToSet fan-out from there, not a map-wide send.
+		srv.broadcastToSetWithinFromPhase(opcode, payload, fallback.mapID, fallback.instanceID, fallback.x, fallback.y, fallback.z, srv.gameObjectVisibilityRange(fallback.mapID, fallback.instanceID, sourceGUID), fallback.phase)
+	}
+	// Unresolvable source (despawned): C++ SendMessageToSet is
+	// IsInWorld-gated (Object.cpp:1808-1812) — send nothing.
 	return nil
+}
+
+// luaSoundFallback is a sound source's registration-snapshot position,
+// for sources with no live runtime state (static gameobjects).
+type luaSoundFallback struct {
+	mapID, instanceID uint32
+	x, y, z           float32
+	phase             uint32
 }
 
 // luaSoundSourcePosition resolves a nil-session sound source (creature or
@@ -121,8 +136,8 @@ func (srv *Server) luaDeliverSound(self *session, sourceGUID uint64, opcode uint
 // for the visibility-set fan-out: creature
 // motions are scanned across instances (the handler surface carries no map),
 // gameobject states across both dynamic maps. Static gameobjects live in no
-// runtime map, so they report not-found and the caller keeps the map-wide
-// fan-out rather than dropping the sound.
+// runtime map, so they report not-found and the caller falls back to the
+// registration snapshot (luaSoundFallback).
 func (srv *Server) luaSoundSourcePosition(sourceGUID uint64) (mapID, instanceID uint32, x, y, z float32, phase uint32, radius float64, ok bool) {
 	if srv == nil || sourceGUID == 0 {
 		return 0, 0, 0, 0, 0, 0, 0, false
@@ -178,6 +193,10 @@ func (srv *Server) luaSoundSourcePosition(sourceGUID uint64) (mapID, instanceID 
 // WorldObject's GUID for the distance-sound packet; self is the source's
 // session when it has one (players), nil for creatures and gameobjects.
 func luaWorldObjectSoundMethods(srv *Server, self *session, sourceGUID uint64, methods map[string]scripting.ObjectMethod) {
+	luaWorldObjectSoundMethodsAt(srv, self, sourceGUID, nil, methods)
+}
+
+func luaWorldObjectSoundMethodsAt(srv *Server, self *session, sourceGUID uint64, fallback *luaSoundFallback, methods map[string]scripting.ObjectMethod) {
 	methods["PlayMusic"] = func(_ context.Context, args []any) ([]any, error) {
 		musicID, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -185,21 +204,21 @@ func luaWorldObjectSoundMethods(srv *Server, self *session, sourceGUID uint64, m
 		}
 		pkt := protocol.NewBuffer(4)
 		pkt.WriteU32(musicID)
-		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_MUSIC), pkt.Bytes(), args)
+		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_MUSIC), pkt.Bytes(), args, fallback)
 	}
 	methods["PlayDirectSound"] = func(_ context.Context, args []any) ([]any, error) {
 		soundID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_SOUND), buildPlaySound(soundID), args)
+		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_SOUND), buildPlaySound(soundID), args, fallback)
 	}
 	methods["PlayDistanceSound"] = func(_ context.Context, args []any) ([]any, error) {
 		soundID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_OBJECT_SOUND), buildPlayObjectSound(soundID, sourceGUID), args)
+		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_OBJECT_SOUND), buildPlayObjectSound(soundID, sourceGUID), args, fallback)
 	}
 }
 
@@ -5899,7 +5918,9 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		return nil, nil
 	}
 	// Eluna WorldObject sound methods (WorldObjectMethods.h:1161-1242).
-	luaWorldObjectSoundMethods(srv, nil, state.GUID, methods)
+	// The snapshot fallback covers static gameobjects, which have no
+	// runtime state for luaSoundSourcePosition to resolve.
+	luaWorldObjectSoundMethodsAt(srv, nil, state.GUID, &luaSoundFallback{mapID: state.Map, instanceID: state.InstanceID, x: state.X, y: state.Y, z: state.Z, phase: state.PhaseMask}, methods)
 	// WorldObject timed events (WorldObjectMethods.h:867-919); see
 	// luaWorldObjectEventMethods in lua_worldobject_events.go. The
 	// owner re-resolves from the DB row; a deleted row drops the

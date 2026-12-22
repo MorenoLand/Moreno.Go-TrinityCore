@@ -5428,6 +5428,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		alive := m.Health > 0
 		mapID, instanceID, guid := m.Map, m.InstanceID, m.GUID
 		x, y, z, phaseMask := m.X, m.Y, m.Z, m.PhaseMask
+		farVisible, distType, charmerGUID, reach := m.FarVisible, m.VisibilityDistType, m.CharmerGUID, m.combatReachOrDefault()
 		dbGUID := uint32(guid & 0x00FFFFFF)
 		s.motionMu.Unlock()
 		var dbEntry int64
@@ -5437,10 +5438,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		if alive {
 			if dbSpawned && s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, dbGUID, mapID, instanceID) {
-				destroyBuf := protocol.NewBuffer(9)
-				destroyBuf.WriteU64(guid)
-				destroyBuf.WriteU8(0)
-				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), mapID, instanceID, x, y, z, phaseMask)
+				// DestroyForNearbyPlayers (Object.cpp:3512-3541) via its
+				// twin: charmer skip, arena leg, visibility-range radius.
+				s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, phaseMask, s.creatureVisibilityRange(mapID, farVisible, distType), reach, false, charmerGUID)
 				s.updateUnitVisibility(ctx, mapID, instanceID, guid, x, y, false)
 			}
 			return nil, nil

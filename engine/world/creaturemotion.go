@@ -7721,14 +7721,14 @@ func (s *Server) triggerCritterFlee(ctx context.Context, target combatTarget, at
 // (28-43yd) the creature wanders a random bearing; closer than 28yd it
 // runs away from the target, farther than 43yd it angles back toward
 // the band. A gone target (targetKnown false, or within 0.2yd) takes a
-// random bearing at the close-band distance. The returned angle is
-// orientation-relative, like every MovePositionToFirstCollision caller:
-// WorldObject::MovePositionToFirstCollision adds the owner's orientation
-// (Object.cpp:3386-3391), so the pick is rotated by it here. Go has no
-// collision model, so the destination is straight-line (no first-
-// collision clamp); the 30.0 path-length leg runs in
+// random bearing at the close-band distance. Returns the raw
+// (distance, angle) pair GetPoint hands MovePositionToFirstCollision
+// (FleeingMovementGenerator.cpp:219); the caller routes it through
+// movePositionToFirstCollision, which adds the owner's orientation
+// (Object.cpp:3388) — the C++ double-rotation of the absolute
+// casterAngle is preserved. The 30.0 path-length leg runs in
 // launchCreatureFleeLeg.
-func fleePoint(ownerX, ownerY, ownerZ, ownerOrientation, targetX, targetY, targetZ float32, ownerReach, targetReach float64, targetKnown bool) (float32, float32) {
+func fleePoint(ownerX, ownerY, ownerZ, targetX, targetY, targetZ float32, ownerReach, targetReach float64, targetKnown bool) (float32, float32) {
 	const minQuietDistance = 28.0
 	const maxQuietDistance = 43.0
 	casterDistance := 0.0
@@ -7753,8 +7753,7 @@ func fleePoint(ownerX, ownerY, ownerZ, ownerOrientation, targetX, targetY, targe
 		distance = (0.6 + rand.Float64()*0.6) * (maxQuietDistance - minQuietDistance)
 		angle = rand.Float64() * 2 * math.Pi
 	}
-	angle += float64(ownerOrientation)
-	return ownerX + float32(distance*math.Cos(angle)), ownerY + float32(distance*math.Sin(angle))
+	return float32(distance), float32(angle)
 }
 
 // launchCreatureFleeLeg launches one FleeingMovementGenerator leg
@@ -7817,7 +7816,8 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 			targetX, targetY, targetZ, targetReach = tm.X, tm.Y, tm.Z, float64(tm.CombatReach)
 		}
 	}
-	destX, destY := fleePoint(fromX, fromY, fromZ, orientation, targetX, targetY, targetZ, ownerReach, targetReach, targetKnown)
+	fleeDist, fleeAngle := fleePoint(fromX, fromY, fromZ, targetX, targetY, targetZ, ownerReach, targetReach, targetKnown)
+	destX, destY, destZ := s.movePositionToFirstCollision(newCreaturePathSource(s, motion), fromX, fromY, fromZ, orientation, fleeDist, fleeAngle)
 	// FleeingMovementGenerator.cpp:179 calls SetWalk(false), so the flee
 	// leg runs even when the persistent WALKING flag is set.
 	speed := creatureSplineVelocityExplicit(motion, false)
@@ -7827,7 +7827,7 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 		s.motionMu.Unlock()
 		return false
 	}
-	if !s.hasLineOfSight(mapID, fromX, fromY, fromZ, destX, destY, fromZ) {
+	if !s.hasLineOfSight(mapID, fromX, fromY, fromZ, destX, destY, destZ) {
 		s.motionMu.Lock()
 		motion.FleeNextAt = now.Add(200 * time.Millisecond)
 		s.motionMu.Unlock()
@@ -7841,7 +7841,7 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 	// for the stamp itself.
 	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
 	path.SetPathLengthLimit(30.0)
-	ok := path.CalculatePath(destX, destY, fromZ, false)
+	ok := path.CalculatePath(destX, destY, destZ, false)
 	points := path.PathPoints()
 	if !ok || path.PathType()&pathfindNopath != 0 || path.PathType()&pathfindShortcut != 0 || path.PathType()&pathfindFarFromPoly != 0 || len(points) == 0 {
 		s.motionMu.Lock()
@@ -7933,10 +7933,9 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 	var wait time.Duration
 	// RandomMovementGenerator<Creature>::SetRandomLocation
 	// (RandomMovementGenerator.cpp:111-186): frand(0,
-	// _wanderDistance) around the DoInitialize reference point;
-	// MovePositionToFirstCollision has no Go bridge, so the
-	// destination is the plain polar offset, as the chase leg
-	// does. The LOS re-check retries in 200ms (:130-135) and
+	// _wanderDistance) around the DoInitialize reference point,
+	// shortened by MovePositionToFirstCollision (:127, the
+	// movePositionToFirstCollision twin). The LOS re-check retries in 200ms (:130-135) and
 	// the PathGenerator leg (30.0 path-length limit) retries in
 	// 100ms on NOPATH or SHORTCUT (:143-149) — FARFROMPOLY is
 	// deliberately not checked (:144,147: creatures in water
@@ -7951,9 +7950,7 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 	// Go fear/confuse model).
 	angle := rand.Float64() * 2 * math.Pi
 	dist := rand.Float64() * motion.Wander
-	destX = float32(float64(motion.WanderRefX) + dist*math.Cos(angle))
-	destY = float32(float64(motion.WanderRefY) + dist*math.Sin(angle))
-	destZ = motion.WanderRefZ
+	destX, destY, destZ = s.movePositionToFirstCollision(newCreaturePathSource(s, motion), motion.WanderRefX, motion.WanderRefY, motion.WanderRefZ, motion.Orientation, float32(dist), float32(angle))
 	// RandomMovementGenerator::SetRandomLocation
 	// (RandomMovementGenerator.cpp:156-167): the walk/run leg reads the
 	// template Random type — AlwaysRun runs, CanRun follows the owner's
@@ -9124,9 +9121,9 @@ func (s *Server) launchCreatureSmoothPath(motion *creatureMotion, pointID uint32
 // CalculatePath leg (30.0 path-length limit) retries in 100ms on
 // NOPATH, SHORTCUT, or FARFROMPOLY; a launched hop walks the poly
 // path and the timer resets to traveltime + urand(800, 1500) — the
-// same reset a failed launch takes (traveltime 0).
-// MovePositionToFirstCollision has no Go bridge, so the destination
-// is the plain polar offset, as the chase/random legs do.
+// same reset a failed launch takes (traveltime 0). The destination
+// is shortened by MovePositionToFirstCollision (:93, the
+// movePositionToFirstCollision twin).
 func (s *Server) launchCreatureConfusedSpline(motion *creatureMotion, now time.Time) bool {
 	if s == nil || motion == nil {
 		return false
@@ -9139,6 +9136,7 @@ func (s *Server) launchCreatureConfusedSpline(motion *creatureMotion, now time.T
 	// must not fire again on the new leg.
 	motion.ConfusedSpeedUpdatePending = false
 	lx, ly, lz := motion.X, motion.Y, motion.Z
+	orientation := motion.Orientation
 	ox, oy, oz := lx, ly, lz
 	if motion.ConfusedOriginKnown {
 		ox, oy, oz = motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ
@@ -9147,9 +9145,7 @@ func (s *Server) launchCreatureConfusedSpline(motion *creatureMotion, now time.T
 	s.motionMu.Unlock()
 	angle := rand.Float64() * 2 * math.Pi
 	dist := 4*rand.Float64() - 2
-	destX := ox + float32(dist*math.Cos(angle))
-	destY := oy + float32(dist*math.Sin(angle))
-	destZ := oz
+	destX, destY, destZ := s.movePositionToFirstCollision(newCreaturePathSource(s, motion), ox, oy, oz, orientation, float32(dist), float32(angle))
 	// ConfusedMovementGenerator.cpp:96-101: the destination must be
 	// in LOS or the hop retries in 200ms.
 	if !s.hasLineOfSight(mapID, lx, ly, lz, destX, destY, destZ) {
@@ -13559,7 +13555,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// clears the latch below, ahead of the swim leg. The hover-height
 		// Z fold (Unit.cpp:13789-13803) rides the hover flips below via
 		// creatureHoverHeightFold, the SetHover bridge's helper.
-		ground, groundOK := s.worldObjectFloorZ(motion.Map, motion.X, motion.Y, motion.Z, terrainDefaultCollisionHeight)
+		ground, groundOK := s.worldObjectFloorZ(motion.Map, motion.X, motion.Y, motion.Z, creatureCollisionHeightOrDefault(s, motion))
 		if groundOK {
 			canHover := motion.MoveGround == 2 || motion.Hovering // Creature::CanHover (Creature.h:107)
 			hoverH := float32(0)

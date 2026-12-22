@@ -65732,11 +65732,14 @@ func (s *session) handleEffectStuck(ctx context.Context) {
 		}
 		return
 	}
+	// SpellEffects.cpp:3912-3914: 5yd at a random angle through
+	// MovePositionToFirstCollision (the twin adds orientation).
 	angle := rand.Float64() * 2 * math.Pi
+	destX, destY, destZ := s.server.movePositionToFirstCollision(newPlayerPathSource(s), s.player.X, s.player.Y, s.player.Z, s.player.Orientation, 5.0, float32(angle))
 	s.nearTeleportMove(
-		s.player.X+5*float32(math.Cos(angle)),
-		s.player.Y+5*float32(math.Sin(angle)),
-		s.player.Z,
+		destX,
+		destY,
+		destZ,
 		s.player.Orientation,
 		true,
 		true,

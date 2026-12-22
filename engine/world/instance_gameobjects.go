@@ -1839,14 +1839,15 @@ func (s *Server) fanOutGameObjectValuesUpdateByViewer(mapID, instanceID uint32, 
 		if sourcePhase&target.sess.currentPlayerPhaseMask() == 0 {
 			continue
 		}
-		rx, ry := target.x, target.y
-		if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); ok {
-			rx, ry = vx, vy
-		}
-		// MessageDistDeliverer distance is 2D (GridNotifiers.cpp:261),
-		// as in broadcastToSetWithinFromPhaseSeer.
-		if math.Hypot(float64(rx-st.X), float64(ry-st.Y)) > radius {
-			continue
+		// BuildUpdate's accumulator reaches the body and its
+		// shared-vision viewers as a union (Object.cpp:3550-3618), so
+		// either position in range qualifies — seer does not replace
+		// body here. Distance is 2D (GridNotifiers.cpp:261).
+		if math.Hypot(float64(target.x-st.X), float64(target.y-st.Y)) > radius {
+			vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight)
+			if !ok || math.Hypot(float64(vx-st.X), float64(vy-st.Y)) > radius {
+				continue
+			}
 		}
 		if packet := packetFor(target.sess); packet != nil {
 			_ = target.sess.write(packet.Opcode, packet.Payload.Bytes(), true)

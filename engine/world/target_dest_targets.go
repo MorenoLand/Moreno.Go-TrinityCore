@@ -831,13 +831,26 @@ func (s *session) finalizeSrcTarget(spell wotlk.Spell, target protocol.SpellTarg
 // gameobject wire target: sessionInitExplicitSeed seeds a resolved
 // GO's position, but seedDestTransport falls back to the caster for a
 // GO, which would attach the GO point to the caster's vehicle/
-// transport and move it at delayed arrival. A GO seed keeps today's
-// fixed world point (C++ carries the GO's own GetTransGUID, which Go
-// does not model for gameobjects).
+// transport and move it at delayed arrival. C++ seeds the GO's own
+// GetTransGUID + transport offset (Spell.cpp:89-94,
+// Object.cpp:3640-3646): a transport-passenger GO tracks its
+// transport, any other GO keeps a fixed world point.
 func (s *session) stampSeedDestTransport(target *protocol.SpellTargetData, wireObjectGUID uint64) {
 	if wireObjectGUID != 0 && uint16(wireObjectGUID>>48) == 0xF110 {
 		target.DestTransportGUID = 0
 		target.DestTransportOffset = [3]float32{}
+		if s != nil && s.server != nil {
+			s.server.transportMu.Lock()
+			for _, transport := range s.server.transports {
+				for _, passenger := range transport.passengerObjects() {
+					if gameObjectGUID(passenger.GUID, passenger.Entry) == wireObjectGUID {
+						target.DestTransportGUID = passenger.TransportGUID
+						target.DestTransportOffset = [3]float32{passenger.TransportX, passenger.TransportY, passenger.TransportZ}
+					}
+				}
+			}
+			s.server.transportMu.Unlock()
+		}
 		return
 	}
 	s.seedDestTransport(target, wireObjectGUID)

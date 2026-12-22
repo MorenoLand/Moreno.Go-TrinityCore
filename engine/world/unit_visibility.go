@@ -53,17 +53,43 @@ func (s *Server) updateUnitVisibilityForced(ctx context.Context, mapID, instance
 	// per-player creature/GO created-set, so the destroy is sent
 	// without a HaveAtClient gate (client no-op when absent).
 	if phase, known := s.visibilityObjectPhase(mapID, instanceID, guid); known {
+		// The notifier visits within the object's GetVisibilityRange
+		// (Object.cpp:3546, :1534-1542): far-visible/override radius
+		// for creatures and gameobjects, map range otherwise.
 		visRange := s.visibilityRangeForMap(mapID)
+		if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {
+			visRange = s.creatureVisibilityRange(mapID, m.FarVisible, m.VisibilityDistType)
+		} else if uint16(guid>>48) == 0xF110 {
+			visRange = s.gameObjectVisibilityRange(mapID, instanceID, guid)
+		}
 		s.sessionsMu.RLock()
-		var observers []*session
+		type observer struct {
+			sess           *session
+			guid, farsight uint64
+			px, py         float32
+		}
+		var candidates []observer
 		for sess := range s.sessions {
 			if sess.authed && sess.worldReady.Load() && sess.player != nil &&
-				sess.player.Map == mapID && sess.player.InstanceID == instanceID &&
-				math.Hypot(float64(sess.player.X-x), float64(sess.player.Y-y)) <= visRange {
-				observers = append(observers, sess)
+				sess.player.Map == mapID && sess.player.InstanceID == instanceID {
+				candidates = append(candidates, observer{sess, sess.player.GUID, sess.player.SeerGUID, sess.player.X, sess.player.Y})
 			}
 		}
 		s.sessionsMu.RUnlock()
+		// Shared-vision/farsight viewers qualify on their viewpoint as
+		// well as their body (VisibleChangesNotifier shared-vision
+		// legs, GridNotifiers.cpp:88-126): body-or-seer union.
+		var observers []*session
+		for _, cand := range candidates {
+			if math.Hypot(float64(cand.px-x), float64(cand.py-y)) <= visRange {
+				observers = append(observers, cand.sess)
+				continue
+			}
+			if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, cand.guid, cand.farsight); ok &&
+				math.Hypot(float64(vx-x), float64(vy-y)) <= visRange {
+				observers = append(observers, cand.sess)
+			}
+		}
 		for _, obs := range observers {
 			if obs.playerGUID != guid && phase&obs.currentPlayerPhaseMask() == 0 {
 				obs.sendDestroyObject(guid, false)

@@ -429,7 +429,7 @@ Position: %f %f %f %f`, mapID, mapName, zoneID, zoneName, areaID, areaName, phas
 	if !groundOK {
 		groundZ = terrainInvalidHeight
 	}
-	floorZ, floorOK := s.server.mapHeight(mapID, x, y, z, true, terrainDefaultHeightSearch)
+	floorZ, floorOK := s.server.worldObjectMapHeight(mapID, x, y, z, s.playerLiquidCollisionHeight(), true, terrainDefaultHeightSearch) // cs_misc.cpp:259 GetMapHeight
 	if !floorOK {
 		floorZ = terrainInvalidHeight
 	}

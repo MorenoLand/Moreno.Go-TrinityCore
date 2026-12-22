@@ -865,7 +865,7 @@ func (s *session) startFallAfterFlightLoss() {
 	if s.rooted || s.hasAuraType(spellAuraModStun) {
 		return
 	}
-	if ground, ok := s.server.mapHeight(s.player.Map, s.player.X, s.player.Y, s.player.Z, true, terrainDefaultHeightSearch); ok && math.Abs(float64(s.player.Z-ground)) < 0.1 {
+	if ground, ok := s.server.worldObjectMapHeight(s.player.Map, s.player.X, s.player.Y, s.player.Z, s.playerLiquidCollisionHeight(), true, terrainMaxFallSearch); ok && math.Abs(float64(s.player.Z-ground)) < 0.1 { // MotionMaster.cpp:922 GetMapHeight(MAX_FALL_DISTANCE)
 		return
 	}
 	s.movementMu.Lock()
