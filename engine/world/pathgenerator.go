@@ -677,24 +677,28 @@ func (g *PathGenerator) updateAllowedPositionZ(x, y float32, z *float32) {
 }
 
 // mapWaterOrGroundLevel mirrors Map::GetWaterOrGroundLevel
-// (Map.cpp:2463-2487): the water level when the point is above water,
-// the ground when there is no water, the liquid level otherwise. The
-// gate is grid presence (GetGrid, :2465), not ground resolution: a
-// present grid with unresolved ground still queries liquid at
-// ground = INVALID_HEIGHT and can return the liquid level; only a
-// missing grid returns the invalid sentinel pair (C++
-// VMAP_INVALID_HEIGHT_VALUE with *ground untouched — callers key on
-// <= INVALID_HEIGHT and restore their preset ground).
+// (Map.cpp:2463-2487): max(liquid level, ground) above water, the
+// ground with no water, the liquid level otherwise. The GetGrid gate
+// (:2465) is not a file-presence test: EnsureGridCreated always
+// allocates the GridMap in bounds (LoadMap, Map.cpp:236), so a
+// missing or unreadable .map tile still queries liquid with the
+// ground unresolved at VMAP_INVALID_HEIGHT_VALUE and can return the
+// liquid level; only out-of-grid coordinates (undefined behavior in
+// C++) read the invalid sentinel pair, which callers key on
+// <= INVALID_HEIGHT and restore their preset ground. The phasemask
+// overload's dynamic-floor leg inside the ground query
+// (GetGameObjectFloor, Map.h:569) is not modeled, and the swim
+// parameter is unused in C++ as here.
 func (s *Server) mapWaterOrGroundLevel(mapID uint32, x, y, z, collisionHeight float32) (float32, float32) {
 	if s == nil {
-		return terrainInvalidHeight, terrainInvalidHeight
+		return terrainInvalidHeightValue, terrainInvalidHeightValue
 	}
-	if _, gridOK := s.mapGridHeight(mapID, x, y); !gridOK {
-		return terrainInvalidHeight, terrainInvalidHeight
+	if _, _, gridOK := gridMapFileCoords(x, y); !gridOK {
+		return terrainInvalidHeightValue, terrainInvalidHeightValue
 	}
 	ground, ok := s.mapHeight(mapID, x, y, z+collisionHeight, true, terrainDefaultHeightSearch)
 	if !ok {
-		ground = terrainInvalidHeight
+		ground = terrainInvalidHeightValue
 	}
 	status, data := s.mapLiquidStatus(mapID, x, y, ground, liquidTypeAll, collisionHeight)
 	switch status {

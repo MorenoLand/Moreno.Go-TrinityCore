@@ -55,6 +55,25 @@ func creatureIsInAir(z, ground, hoverHeight float32) bool {
 	return float64(z) > float64(ground+hoverHeight+terrainGroundTolerance)+eps || float64(z) < float64(ground-terrainGroundTolerance)-eps
 }
 
+// g3dFuzzyGe and g3dFuzzyLt are G3D::fuzzyGe / fuzzyLt (g3dmath.h:870-876)
+// for float arguments: they promote to the double overloads, so eps is
+// fuzzyEpsilon64 * (|a| + 1) and b is ignored (g3dmath.h:825-834).
+func g3dFuzzyEps(a float32) float64 {
+	aa := math.Abs(float64(a)) + 1
+	if math.IsInf(aa, 0) {
+		return g3dFuzzyEpsilon64
+	}
+	return g3dFuzzyEpsilon64 * aa
+}
+
+func g3dFuzzyGe(a, b float32) bool {
+	return float64(a) > float64(b)-g3dFuzzyEps(a)
+}
+
+func g3dFuzzyLt(a, b float32) bool {
+	return float64(a) < float64(b)-g3dFuzzyEps(a)
+}
+
 // normalizeMapCoord is Trinity::NormalizeMapCoord (GridDefines.h:
 // 208-214): clamp to +/-(MAP_HALFSIZE - 0.5).
 func normalizeMapCoord(c float32) float32 {
@@ -406,7 +425,7 @@ func (s *Server) allowedPositionZ(src pathGeneratorSource, x, y, z float32) (flo
 			maxZ, groundZ = s.mapWaterOrGroundLevel(mapID, x, y, z, src.pathCollisionHeight())
 			if maxZ <= terrainInvalidHeight {
 				// Map::GetWaterOrGroundLevel's no-grid leg returns
-				// INVALID_HEIGHT without touching *ground, which
+				// VMAP_INVALID_HEIGHT_VALUE without touching *ground, which
 				// UpdateAllowedPositionZ initialized to z
 				// (Object.cpp:1476-1480, Map.cpp:2463-2487).
 				groundZ = z
@@ -579,15 +598,38 @@ func ResolveTerrainZoneAndArea(dataDir string, mapID uint32, x, y, z float32, fa
 	return zoneID, areaID, nil
 }
 
+// zoneAndAreaID is Map::GetZoneAndAreaId (Map.cpp:2641-2647) over
+// Map::GetAreaId (Map.cpp:2595-2629): the grid area and grid height are
+// always read, the WMO area wins only when GetAreaInfo
+// (Map.cpp:2548-2593) reports a hit that no terrain surface separates
+// from the point (z+2 above the grid height while the grid height sits
+// above the WMO ground rejects) and the point is not resting on the
+// grid surface — GetAreaId's vmapZ is passed to GetAreaInfo by value,
+// so it still equals z at the comparison and the fuzzyGe leg is always
+// true, leaving fuzzyLt(z, gridHeight-tolerance) || z > gridHeight.
+// A missing WMOAreaTable row (or one with AreaTableID 0) falls back to
+// the grid area, a zero area to the map entry's AreaTableID, and the
+// zone is the area's parent when it has one (Map::GetZoneId,
+// Map.cpp:2631-2639, is the same ladder read for the zone only). The
+// dynamic-tree leg of GetAreaInfo has no Go model (no dynamic GO
+// collision tree), so only the static WMO leg can report a hit.
 func (s *Server) zoneAndAreaID(mapID uint32, x, y, z float32, _ uint32) (uint32, uint32) {
-	areaID, found := s.mapWMOAreaID(mapID, x, y, z)
-	if !found {
-		areaID, found = s.mapAreaID(mapID, x, y)
+	areaID, _ := s.mapAreaID(mapID, x, y)
+	gridHeight := terrainInvalidHeight
+	if h, ok := s.mapGridHeight(mapID, x, y); ok {
+		gridHeight = h
 	}
-	if !found && s.Data != nil {
+	if hit, found := s.mapWMOAreaInfo(mapID, x, y, z); found &&
+		!(z+2 > gridHeight && gridHeight > hit.Ground) &&
+		(g3dFuzzyLt(z, gridHeight-terrainGroundTolerance) || z > gridHeight) &&
+		s.Data != nil {
+		if wmoAreaID, ok, err := s.Data.WMOArea(int32(hit.Root), int32(hit.ADT), int32(hit.Group)); err == nil && ok && wmoAreaID != 0 {
+			areaID = wmoAreaID
+		}
+	}
+	if areaID == 0 && s.Data != nil {
 		if mapEntry, ok, err := s.Data.Map(mapID); err == nil && ok {
 			areaID = mapEntry.AreaTableID
-			found = areaID != 0
 		}
 	}
 	zoneID := areaID
@@ -1869,17 +1911,22 @@ func (s *Server) hasLineOfSightFlags(mapID uint32, x1, y1, z1, x2, y2, z2 float3
 	return true
 }
 
-func (s *Server) mapWMOAreaID(mapID uint32, x, y, z float32) (uint32, bool) {
+// mapWMOAreaInfo is the static leg of Map::GetAreaInfo
+// (Map.cpp:2548-2593): VMapManager2::getAreaInfo over the single
+// tile's WMO spawns, reporting the highest WMO ground below the point
+// with its root/ADT/group triple. The terrain-between rejection and
+// the grid-surface comparison live in zoneAndAreaID, as in C++.
+func (s *Server) mapWMOAreaInfo(mapID uint32, x, y, z float32) (terrainWMOHit, bool) {
 	// VMapManager2::getAreaInfo (VMapManager2.cpp:238-239): a
 	// VMAP_DISABLE_AREAFLAG row makes the area-info leg report nothing, so
 	// the caller falls back to the grid area.
 	if s.vmapDisabledFor(mapID, vmapDisableAreaFlag) {
-		return 0, false
+		return terrainWMOHit{}, false
 	}
 	tileX := int(float64(x)/terrainGridSize + terrainCenterGrid)
 	tileY := int(float64(y)/terrainGridSize + terrainCenterGrid)
 	if tileX < 0 || tileX >= 64 || tileY < 0 || tileY >= 64 {
-		return 0, false
+		return terrainWMOHit{}, false
 	}
 	point := terrainVector{terrainMapHalfSize - x, terrainMapHalfSize - y, z}
 	best := terrainWMOHit{Ground: -float32(math.Inf(1))}
@@ -1894,11 +1941,7 @@ func (s *Server) mapWMOAreaID(mapID uint32, x, y, z float32) (uint32, bool) {
 			best, found = hit, true
 		}
 	}
-	if !found || z < best.Ground-2 {
-		return 0, false
-	}
-	areaID, ok, err := s.Data.WMOArea(int32(best.Root), int32(best.ADT), int32(best.Group))
-	return areaID, ok && err == nil
+	return best, found
 }
 
 // mapVMapHeight mirrors VMapManager2::getHeight (VMapManager2.cpp:217-237) over
@@ -1927,21 +1970,23 @@ func (s *Server) mapVMapHeight(mapID uint32, x, y, z, maxSearchDist float32) (fl
 	return best, found
 }
 
-// mapHeight mirrors Map::GetHeight (Map.cpp:2489-2527), the engine-internal
-// form: the .map grid height counts only when z sits no more than the ground
-// tolerance below it, the vmap ray counts only within maxSearchDist below z,
-// and the selection prefers the vmap height when it is above the grid height
-// or nearer to z. The G3D fuzzy epsilon on the tolerance gate is ignored
-// (sub-millimeter against the 0.05 tolerance). The second return is false
-// for the INVALID_HEIGHT sentinel, which callers must not use as a Z.
+// mapHeight mirrors Map::GetHeight (Map.cpp:2489-2525), the engine-internal
+// form: the .map grid height counts only when fuzzyGe(z, gridHeight -
+// GROUND_HEIGHT_TOLERANCE), the vmap ray counts only within maxSearchDist
+// below z, and the selection prefers the vmap height when it is above the
+// grid height or nearer to z. Both legs are gated on > INVALID_HEIGHT in
+// C++ (a hole or flat-INVALID grid height and an unresolved vmap ray read
+// as no height), so the second return is false whenever the C++ result
+// would be at or below the sentinel. The phasemask overload's
+// dynamic-tree leg (GetGameObjectFloor, Map.h:569) is not modeled.
 func (s *Server) mapHeight(mapID uint32, x, y, z float32, checkVMap bool, maxSearchDist float32) (float32, bool) {
 	gridHeight, gridOK := s.mapGridHeight(mapID, x, y)
 	mapHeight, mapOK := float32(0), false
-	if gridOK && z >= gridHeight-terrainGroundTolerance {
+	if gridOK && gridHeight > terrainInvalidHeight && g3dFuzzyGe(z, gridHeight-terrainGroundTolerance) {
 		mapHeight, mapOK = gridHeight, true
 	}
 	if checkVMap {
-		if vmapHeight, ok := s.mapVMapHeight(mapID, x, y, z, maxSearchDist); ok {
+		if vmapHeight, ok := s.mapVMapHeight(mapID, x, y, z, maxSearchDist); ok && vmapHeight > terrainInvalidHeight {
 			if mapOK {
 				if vmapHeight > mapHeight || math.Abs(float64(mapHeight-z)) > math.Abs(float64(vmapHeight-z)) {
 					return vmapHeight, true
@@ -2232,6 +2277,12 @@ func (s *Server) mapAreaID(mapID uint32, x, y float32) (uint32, bool) {
 // GridMap::getHeight returns for a missing tile, a hole, or a flat tile
 // whose extractor wrote no height; Eluna Map:GetHeight pushes nil for it.
 const terrainInvalidHeight = float32(-100000)
+
+// terrainInvalidHeightValue is VMAP_INVALID_HEIGHT_VALUE
+// (IVMapManager.h:50), the value Map::GetHeight /
+// GetWaterOrGroundLevel actually return when no height resolves,
+// as opposed to the INVALID_HEIGHT check sentinel above.
+const terrainInvalidHeightValue = float32(-200000)
 
 const (
 	terrainHeightNoHeight        = 0x0001
