@@ -1971,7 +1971,7 @@ func (s *Server) canBeginCombatWith(motion *creatureMotion, victimGUID uint64, s
 		mPhase = 1
 	}
 	if sess != nil {
-		if sess.player == nil || sess.isDeadOrGhost() || sessionIsGameMaster(sess) {
+		if sess.player == nil || sess.isDeadOrGhost() || sessionIsGameMasterOn(sess) {
 			return false
 		}
 		if sess.player.Map != motion.Map || sess.currentPlayerPhaseMask()&mPhase == 0 {
@@ -2000,7 +2000,7 @@ func (s *Server) canBeginCombatWith(motion *creatureMotion, victimGUID uint64, s
 		ownerGUID = motion.OwnerGUID
 	}
 	if ownerGUID != 0 {
-		if os := s.findSessionByGUID(ownerGUID); os != nil && sessionIsGameMaster(os) {
+		if os := s.findSessionByGUID(ownerGUID); os != nil && sessionIsGameMasterOn(os) {
 			return false
 		}
 	}
@@ -3264,7 +3264,10 @@ func (s *Server) engageFriendly(motion *creatureMotion, sess *session, vm *creat
 		return s.isFriendlyFaction(motion.Faction, s.creatureExplicitTargetPlayerPos(sess))
 	}
 	if vm != nil {
-		return s.creatureTemplateFriendlyTo(motion.Faction, vm.Faction)
+		// CombatManager.cpp:57 checks both directions; the template
+		// reaction is asymmetric (hostile-first / HOSTILE_BY_DEFAULT
+		// read the reacting side), so the reverse leg can differ.
+		return s.creatureTemplateFriendlyTo(motion.Faction, vm.Faction) || s.creatureTemplateFriendlyTo(vm.Faction, motion.Faction)
 	}
 	return false
 }

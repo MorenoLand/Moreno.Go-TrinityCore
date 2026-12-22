@@ -1090,7 +1090,7 @@ func (s *Server) creatureHostileNearbyTarget(ctx context.Context, m *creatureMot
 		if p.Map != m.Map || p.InstanceID != m.InstanceID || p.Health == 0 {
 			continue
 		}
-		if sessionIsGameMaster(targetSession) {
+		if sessionIsGameMasterOn(targetSession) {
 			continue
 		}
 		if spellTargetUnitBlocked(spell, p.UnitFlags, 0, false) {
@@ -1317,7 +1317,7 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 		if p.Map != m.Map || p.InstanceID != m.InstanceID || p.Health == 0 {
 			continue
 		}
-		if sessionIsGameMaster(targetSession) {
+		if sessionIsGameMasterOn(targetSession) {
 			continue
 		}
 		if spellTargetUnitBlocked(spell, p.UnitFlags, 0, true) {
@@ -1564,7 +1564,7 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 			continue
 		}
 		candidate := playerPos{Map: p.Map, InstanceID: p.InstanceID, X: p.X, Y: p.Y, Z: p.Z, GUID: targetSession.playerGUID, Race: p.Race, Class: p.Class, Level: p.Level, FactionTemplate: targetSession.effectiveFactionTemplate(p.Race), Reputations: playerReputationMap(p.Reputations), Sess: targetSession}
-		accept(targetSession.playerGUID, p.X, p.Y, p.Z, p.UnitFlags, 0, p.Health, s.isAttackableFaction(m.Faction, candidate), s.isTotemGUID(targetSession.playerGUID), true, sessionIsGameMaster(targetSession), 0, 0)
+		accept(targetSession.playerGUID, p.X, p.Y, p.Z, p.UnitFlags, 0, p.Health, s.isAttackableFaction(m.Faction, candidate), s.isTotemGUID(targetSession.playerGUID), true, sessionIsGameMasterOn(targetSession), 0, 0)
 	}
 	s.sessionsMu.RUnlock()
 	if !playersOnly {

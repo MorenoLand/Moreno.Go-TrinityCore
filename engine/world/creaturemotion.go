@@ -4943,12 +4943,10 @@ func (s *Server) accessiblePlaceTarget(arg any, mapID, instanceID uint32) (swim,
 
 // creatureNeutralToAll is WorldObject::IsNeutralToAll (Object.cpp:2865)
 // plus FactionTemplateEntry::IsNeutralToAll (DBCStructure.h:724): the
-// template's faction is 0, or it has no enemy entries and neither an
-// enemy group nor a friend group. DELTA: the raw-Faction
-// ReputationIndex>=0 arm (a reputation faction is never neutral to
-// all) has no Go twin — the DBC store exposes no Faction row lookup,
-// only FactionTemplate — so reputation factions with otherwise-empty
-// templates read neutral here.
+// template's faction is 0 reads neutral; a reputation faction
+// (ReputationIndex >= 0) is never neutral to all; otherwise the
+// template must have no enemy entries and neither an enemy group nor
+// a friend group.
 func (s *Server) creatureNeutralToAll(faction uint32) bool {
 	if s == nil || s.Data == nil {
 		return false
@@ -4960,12 +4958,37 @@ func (s *Server) creatureNeutralToAll(faction uint32) bool {
 	if tpl.Faction == 0 {
 		return true
 	}
+	if s.factionCanHaveReputation(tpl.Faction) {
+		return false
+	}
 	for _, enemy := range tpl.Enemies {
 		if enemy != 0 {
 			return false
 		}
 	}
 	return tpl.EnemyGroup == 0 && tpl.FriendGroup == 0
+}
+
+// creatureHostileToPlayers is WorldObject::IsHostileToPlayers
+// (Object.cpp:2852-2863) plus FactionTemplateEntry::IsHostileToPlayers
+// (DBCStructure.h:723): template faction 0 reads false, a reputation
+// faction (ReputationIndex >= 0) reads false, otherwise the enemy
+// group must carry FACTION_MASK_PLAYER (1, DBCEnums.h:326). C++
+// dereferences the template unchecked; a missing template reads
+// false here. No C++ caller exists in the tree; ported for census
+// completeness beside its IsNeutralToAll twin.
+func (s *Server) creatureHostileToPlayers(faction uint32) bool {
+	if s == nil || s.Data == nil {
+		return false
+	}
+	tpl, found, err := s.Data.FactionTemplate(faction)
+	if err != nil || !found || tpl.Faction == 0 {
+		return false
+	}
+	if s.factionCanHaveReputation(tpl.Faction) {
+		return false
+	}
+	return tpl.EnemyGroup&1 != 0
 }
 
 // creatureCanStartAttack is Creature::CanStartAttack
@@ -19550,21 +19573,19 @@ func spellTargetUnitBlocked(spell wotlk.Spell, unitFlags, flagsExtra uint32, ass
 		// list all four bundle flags in both the attack and negative-assist
 		// flag arms; Go's creature aura model never writes 0x10000 at
 		// runtime, so this fires only for static template flags).
-		if unitFlags&(0x00000002|unitFlagNotAttackable1|unitFlagNonAttackable2) != 0 || flagsExtra&(0x00000080|0x00002000) != 0 {
+		if unitFlags&(0x00000002|unitFlagTaxiFlight|unitFlagNotAttackable1|unitFlagNonAttackable2) != 0 || flagsExtra&(0x00000080|0x00002000) != 0 {
 			return true
 		}
 	}
 	if unitFlags&0x02000000 != 0 && spell.AttributesEx6&spellAttr6CanTargetUntargetable == 0 {
 		return true
 	}
-	if unitFlags&0x00000100 != 0 {
-		if assist {
-			if negative || spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 {
-				return true
-			}
-		} else if isHarmfulSpell(spell) || spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0 {
-			return true
-		}
+	// Immunity exemption (Object.cpp:2986 / 3134): skipped only for a
+	// positive spell carrying ASSIST_IGNORE_IMMUNE_FLAG, in both the
+	// attack and assist shapes — positivity is the CU_NEGATIVE mask,
+	// not the isHarmfulSpell effect heuristic.
+	if unitFlags&0x00000100 != 0 && (negative || spell.AttributesEx6&spellAttr6AssistIgnoreImmuneFlag == 0) {
+		return true
 	}
 	return false
 }
@@ -19690,6 +19711,14 @@ func (s *Server) isHostileFaction(creatureFaction uint32, player playerPos) bool
 			if player.Sess != nil && player.Sess.contestedPvPActiveQuery(time.Now()) && creatureTemplate.Flags&0x00001000 != 0 {
 				return true
 			}
+			// Forced rank (Object.cpp:2811-2812): the target player's
+			// SPELL_AURA_FORCE_REACTION rank for the creature's
+			// faction decides outright, ahead of the reputation rank.
+			if player.Sess != nil {
+				if rank, forced := player.Sess.forcedReactionRank(creatureTemplate.Faction); forced {
+					return rank <= 1
+				}
+			}
 			if reputation, found, err := s.Data.Reputation(creatureTemplate.Faction, player.Race, player.Class); err == nil && found && reputation.ReputationList >= 0 {
 				standing := int64(reputation.BaseStanding)
 				if saved, ok := player.Reputations[creatureTemplate.Faction]; ok {
@@ -19697,25 +19726,16 @@ func (s *Server) isHostileFaction(creatureFaction uint32, player playerPos) bool
 				}
 				return reputationRank(standing) <= 1
 			}
-			for _, enemy := range creatureTemplate.Enemies {
-				if enemy != 0 && enemy == playerTemplate.Faction {
-					return true
-				}
-			}
-			if creatureTemplate.EnemyGroup&playerTemplate.FactionGroup != 0 {
+			// Common faction check (Object.cpp:2826-2839) in C++
+			// order: IsHostileTo (enemy list, friend-list veto,
+			// enemy group), friendly in either direction, then
+			// HOSTILE_BY_DEFAULT. The friend-list veto precedes the
+			// enemy-group term, and a friendly-listed pair is never
+			// hostile by default.
+			if factionTemplateHostileTo(creatureTemplate, playerTemplate) {
 				return true
 			}
-			for _, friend := range creatureTemplate.Friends {
-				if friend != 0 && friend == playerTemplate.Faction {
-					return false
-				}
-			}
-			for _, friend := range playerTemplate.Friends {
-				if friend != 0 && friend == creatureTemplate.Faction {
-					return false
-				}
-			}
-			if creatureTemplate.FriendGroup&playerTemplate.FactionGroup != 0 || creatureTemplate.FactionGroup&playerTemplate.FriendGroup != 0 || playerTemplate.FriendGroup&creatureTemplate.FactionGroup != 0 || playerTemplate.FactionGroup&creatureTemplate.FriendGroup != 0 {
+			if factionTemplateFriendlyTo(creatureTemplate, playerTemplate) || factionTemplateFriendlyTo(playerTemplate, creatureTemplate) {
 				return false
 			}
 			return creatureTemplate.Flags&0x00002000 != 0
@@ -19773,6 +19793,20 @@ func (s *Server) isFriendlyFaction(creatureFaction uint32, player playerPos) boo
 		creatureTemplate, creatureFound, creatureErr := s.Data.FactionTemplate(creatureFaction)
 		playerTemplate, playerFound, playerErr := s.Data.FactionTemplate(player.FactionTemplate)
 		if creatureErr == nil && playerErr == nil && creatureFound && playerFound {
+			// Contested guard (Object.cpp:2808-2810): hostile to a
+			// contested-PvP player, never friendly — the isHostileFaction
+			// twin's leg, previously missing here.
+			if player.Sess != nil && player.Sess.contestedPvPActiveQuery(time.Now()) && creatureTemplate.Flags&0x00001000 != 0 {
+				return false
+			}
+			// Forced rank (Object.cpp:2722-2733 / 2811-2812): the
+			// player's SPELL_AURA_FORCE_REACTION rank for the
+			// creature's faction decides outright.
+			if player.Sess != nil {
+				if rank, forced := player.Sess.forcedReactionRank(creatureTemplate.Faction); forced {
+					return rank >= 4
+				}
+			}
 			if reputation, found, err := s.Data.Reputation(creatureTemplate.Faction, player.Race, player.Class); err == nil && found && reputation.ReputationList >= 0 {
 				standing := int64(reputation.BaseStanding)
 				if saved, ok := player.Reputations[creatureTemplate.Faction]; ok {
@@ -19787,19 +19821,14 @@ func (s *Server) isFriendlyFaction(creatureFaction uint32, player playerPos) boo
 				}
 				return reputationRank(standing) >= 4
 			}
-			for _, friend := range creatureTemplate.Friends {
-				if friend != 0 && friend == playerTemplate.Faction {
-					return true
-				}
+			// Common faction check (Object.cpp:2826-2839): the
+			// hostile leg decides first (enemy list vetoes friend
+			// lists/groups), then friendly in either direction.
+			// HOSTILE_BY_DEFAULT never vetoes a friendly verdict.
+			if factionTemplateHostileTo(creatureTemplate, playerTemplate) {
+				return false
 			}
-			for _, friend := range playerTemplate.Friends {
-				if friend != 0 && friend == creatureTemplate.Faction {
-					return true
-				}
-			}
-			if creatureTemplate.FriendGroup&playerTemplate.FactionGroup != 0 || creatureTemplate.FactionGroup&playerTemplate.FriendGroup != 0 || playerTemplate.FriendGroup&creatureTemplate.FactionGroup != 0 || playerTemplate.FactionGroup&creatureTemplate.FriendGroup != 0 {
-				return true
-			}
+			return factionTemplateFriendlyTo(creatureTemplate, playerTemplate) || factionTemplateFriendlyTo(playerTemplate, creatureTemplate)
 		}
 		if creatureErr == nil && playerErr == nil {
 			return false

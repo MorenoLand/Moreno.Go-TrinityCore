@@ -325,7 +325,13 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 		// WorldObjectSpellTargetCheck::operator() (Spell.cpp:8316): TARGET_CHECK_ALLY,
 		// TARGET_CHECK_PARTY and TARGET_CHECK_RAID all reject totems
 		// (Spell.cpp:8333/8342/8354).
-		if guid == 0 || mapID != caster.Map || instanceID != caster.InstanceID || health == 0 || spellTargetUnitBlocked(spell, unitFlags, flagsExtra, true) || s.server.isTotemGUID(guid) {
+		if guid == 0 || mapID != caster.Map || instanceID != caster.InstanceID {
+			return
+		}
+		// IsValidAssistTarget self arm (Object.cpp:3092-3094) precedes
+		// the dead/flag/immune arms; the group/radius/LOS legs below
+		// still decide membership.
+		if guid != s.playerGUID && (health == 0 || spellTargetUnitBlocked(spell, unitFlags, flagsExtra, true) || s.server.isTotemGUID(guid)) {
 			return
 		}
 		if _, ok := seen[guid]; ok {
@@ -425,10 +431,10 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 		}
 		// WorldObject::IsValidAssistTarget (Object.cpp:3104): a GM
 		// player can never be assisted, so GM sessions never join
-		// the area-ally sweep (sessionIsGameMaster twin); the self
+		// the area-ally sweep (sessionIsGameMasterOn twin); the self
 		// arm (Object.cpp:3087) precedes it, so the caster itself
 		// is exempt.
-		if targetSession.playerGUID != s.playerGUID && sessionIsGameMaster(targetSession) {
+		if targetSession.playerGUID != s.playerGUID && sessionIsGameMasterOn(targetSession) {
 			continue
 		}
 		// TARGET_CHECK_ALLY/PARTY/RAID all run IsValidAssistTarget first

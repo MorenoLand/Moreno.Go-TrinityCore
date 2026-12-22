@@ -364,7 +364,7 @@ func (s *session) friendlyScanCandidates(ctx context.Context, cx, cy, radius flo
 			x: p.X, y: p.Y, z: p.Z, unitFlags: p.UnitFlags, health: p.Health,
 			reactionAlly: s.playerReactionAlly(targetSession), class: p.Class, isPlayer: true,
 			assistBlocked: s.explicitTargetAssistPvPBlocked(targetSession),
-			isGM:          sessionIsGameMaster(targetSession), reach: p.CombatReach})
+			isGM:          sessionIsGameMasterOn(targetSession), reach: p.CombatReach})
 	}
 	s.server.sessionsMu.RUnlock()
 	if playersOnly {
@@ -402,7 +402,15 @@ func (s *session) friendlyScanCandidates(ctx context.Context, cx, cy, radius flo
 // gates on Server.isTotemGUID (live player totems, registered as motions)
 // instead — nearby below, cone ally leg, ref-centered area leg, area accept.
 func (s *session) friendlyAssistOK(spell wotlk.Spell, c friendlyCandidate, caster playerPos, allyOf func(faction uint32) bool) bool {
-	if c.mapID != caster.Map || c.instanceID != caster.InstanceID || c.health == 0 || spellTargetUnitBlocked(spell, c.unitFlags, c.flagsExtra, true) {
+	if c.mapID != caster.Map || c.instanceID != caster.InstanceID {
+		return false
+	}
+	// IsValidAssistTarget self arm (Object.cpp:3092-3094) returns true
+	// before the dead/flag/immune/GM arms.
+	if caster.GUID != 0 && c.guid == caster.GUID {
+		return true
+	}
+	if c.health == 0 || spellTargetUnitBlocked(spell, c.unitFlags, c.flagsExtra, true) {
 		return false
 	}
 	if c.isPlayer && c.isGM && c.guid != caster.GUID {

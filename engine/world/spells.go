@@ -1760,7 +1760,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 		// NON_ATTACKABLE_2 (0x10000) in player.UnitFlags (spells.go apply leg);
 		// TAXI_FLIGHT rides the TaxiPath gate above, and Go never sets the
 		// other two on players.
-		if targetSession == s || !targetSession.authed || !targetSession.worldReady.Load() || targetSession.player == nil || targetSession.player.Health == 0 || targetSession.isDeadOrGhost() || targetSession.player.TaxiPath != "" || targetSession.player.UnitFlags&unitFlagNonAttackable2 != 0 || targetSession.player.Map != player.Map || targetSession.player.InstanceID != player.InstanceID || s.playerReactionAlly(targetSession) || sessionIsGameMaster(targetSession) {
+		if targetSession == s || !targetSession.authed || !targetSession.worldReady.Load() || targetSession.player == nil || targetSession.player.Health == 0 || targetSession.isDeadOrGhost() || targetSession.player.TaxiPath != "" || targetSession.player.UnitFlags&unitFlagNonAttackable2 != 0 || targetSession.player.Map != player.Map || targetSession.player.InstanceID != player.InstanceID || s.playerReactionAlly(targetSession) || sessionIsGameMasterOn(targetSession) {
 			continue
 		}
 		// Per-leg geometry: cylinder + arc + LOS of any leg family.
@@ -11179,7 +11179,7 @@ func (s *session) triggeredSpeedGatedArrivalDrop(ctx context.Context, spell wotl
 	if !s.isFriendlyToTarget(guid, targetSess) {
 		return false
 	}
-	if sessionIsGameMaster(targetSess) {
+	if sessionIsGameMasterOn(targetSess) {
 		return true
 	}
 	if targetSess.isDeadOrGhost() && !spellAllowsDeadTarget(spell) {
@@ -28710,6 +28710,13 @@ func (s *session) castPlayerSpellNormal(ctx context.Context, spellID uint32, tar
 	// SpellMgr::GetSpellForDifficultyFromSpell (SpellMgr.cpp:227-243) via
 	// the Spell constructor (Spell.cpp:524), the castSpellDirectWithOverrides twin.
 	spellID = s.spellDifficultyID(spellID)
+	// WorldObject::CastSpell npcbot gate (Object.cpp:2888-2895): a
+	// player caster is never an NPCBot/NPCBotPet, so a bot custom
+	// spell aborts here the same way the creature funnel and the
+	// client cast path already abort it.
+	if s.server.isBotCustomSpell(spellID) {
+		return
+	}
 	var spell wotlk.Spell
 	found := false
 	if s.server != nil && s.server.Data != nil {
@@ -29175,6 +29182,13 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	// twin). Idempotent, so nested trigger/proc legs re-entering this
 	// funnel keep the same id.
 	spellID = s.spellDifficultyID(spellID)
+	// WorldObject::CastSpell npcbot gate (Object.cpp:2888-2895): a
+	// player caster is never an NPCBot/NPCBotPet, so a bot custom
+	// spell aborts here the same way the creature funnel and the
+	// client cast path already abort it.
+	if s.server.isBotCustomSpell(spellID) {
+		return
+	}
 	// Spell::InitExplicitTargets (Spell.cpp:700-712) seeds from the
 	// caller-supplied explicit target; the redirect and implicit-caster
 	// arms below reassign targetGUID before the resolver runs.
@@ -29273,6 +29287,13 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 		}
 	}
 	if !found {
+		// WorldObject::CastSpell (Object.cpp:2880-2885): an unknown
+		// spell aborts with SPELL_FAILED_SPELL_UNAVAILABLE before any
+		// Spell is constructed. A nil Data store cannot prove the
+		// spell unknown, so only that case keeps the stub-spell path.
+		if s.server != nil && s.server.Data != nil {
+			return
+		}
 		spell = wotlk.Spell{ID: spellID}
 	}
 	// SpellEffectInfo::CalcValue (SpellInfo.cpp:402) levels the damage off

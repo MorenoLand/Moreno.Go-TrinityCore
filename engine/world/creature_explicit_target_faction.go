@@ -522,6 +522,13 @@ func (s *Server) creatureAffectingReactionFriendly(fromOwner, toOwner *session, 
 	if s == nil || s.Data == nil || fromOwner == nil || fromOwner.player == nil {
 		return false
 	}
+	// Forced rank (Object.cpp:2722-2733): the reacting side's affecting
+	// player forces the rank against the subject faction outright.
+	if tpl, found, err := s.Data.FactionTemplate(toFaction); err == nil && found {
+		if rank, forced := fromOwner.forcedReactionRank(tpl.Faction); forced {
+			return rank >= 4
+		}
+	}
 	if tpl, found, err := s.Data.FactionTemplate(toFaction); err == nil && found && s.factionCanHaveReputation(tpl.Faction) {
 		if s.creatureContestedHostile(toFaction, fromOwner) {
 			return false
@@ -549,6 +556,15 @@ func (s *Server) creatureFactionReactionFriendly(toOwner *session, fromFaction, 
 	if s.creatureContestedHostile(fromFaction, toOwner) {
 		return false
 	}
+	// Forced rank (Object.cpp:2811-2812): the other owner's forced
+	// rank against the reacting faction decides outright.
+	if toOwner != nil {
+		if tpl, found, err := s.Data.FactionTemplate(fromFaction); err == nil && found {
+			if rank, forced := toOwner.forcedReactionRank(tpl.Faction); forced {
+				return rank >= 4
+			}
+		}
+	}
 	if tpl, found, err := s.Data.FactionTemplate(fromFaction); err == nil && found && s.factionCanHaveReputation(tpl.Faction) {
 		if toOwner == nil || toOwner.player == nil || s.playerAtWarWith(toOwner, fromFaction) {
 			return false
@@ -556,6 +572,11 @@ func (s *Server) creatureFactionReactionFriendly(toOwner *session, fromFaction, 
 		if saved, ok := playerReputationMap(toOwner.player.Reputations)[tpl.Faction]; ok {
 			return reputationRank(int64(totalReputationStanding(saved))) >= 4
 		}
+	}
+	// Common check order (Object.cpp:2826-2839): hostile decides
+	// before friendly-either.
+	if s.factionTemplatesHostile(fromFaction, toFaction) {
+		return false
 	}
 	return s.factionTemplatesFriendly(fromFaction, toFaction) || s.factionTemplatesFriendly(toFaction, fromFaction)
 }
@@ -667,8 +688,9 @@ func (s *Server) wildCasterAttackOwnedPasses(m, tm *creatureMotion, targetOwner 
 // creatureHostileToTarget mirrors the caster→target direction of the
 // "can't assist non-friendly targets" refusal (Object.cpp:3145): the
 // reaction must be below REP_NEUTRAL in both directions to fail. Against a
-// player the CvP at-war clamp applies (Object.cpp:2817-2823): at war the
-// rank never exceeds neutral, so it is not hostile either.
+// player the CvP at-war clamp (Object.cpp:2817-2823) caps the rank at
+// neutral — it can only lower a friendly rank, never raise a hostile
+// one, so the hostile verdict stands at war.
 func (s *Server) creatureHostileToTarget(m *creatureMotion, targetGUID uint64) bool {
 	if ts := s.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
 		if creatureSameOwner(m, targetGUID, nil, ts) {
@@ -678,7 +700,7 @@ func (s *Server) creatureHostileToTarget(m *creatureMotion, targetGUID uint64) b
 		if s.creatureContestedHostile(m.Faction, ts) {
 			return true
 		}
-		return s.isHostileFaction(m.Faction, tpos) && !s.playerAtWarWith(ts, m.Faction)
+		return s.isHostileFaction(m.Faction, tpos)
 	}
 	if tm := s.findCreatureMotion(m.Map, m.InstanceID, targetGUID); tm != nil {
 		if creatureSameOwner(m, targetGUID, tm, nil) {
@@ -913,6 +935,11 @@ func (s *Server) creatureHostileToPlayer(m *creatureMotion, ts *session) bool {
 	if err != nil || !found {
 		return false
 	}
+	// Forced rank (Object.cpp:2811-2812) decides outright, ahead of
+	// the reputation rank.
+	if rank, forced := ts.forcedReactionRank(tpl.Faction); forced {
+		return rank <= 1
+	}
 	if rep, repFound, repErr := s.Data.Reputation(tpl.Faction, ts.player.Race, ts.player.Class); repErr == nil && repFound && rep.ReputationList >= 0 {
 		standing := int64(rep.BaseStanding)
 		if saved, ok := playerReputationMap(ts.player.Reputations)[tpl.Faction]; ok {
@@ -923,13 +950,17 @@ func (s *Server) creatureHostileToPlayer(m *creatureMotion, ts *session) bool {
 	if s.factionTemplatesHostile(m.Faction, ts.effectiveFactionTemplate(ts.player.Race)) {
 		return true
 	}
+	// Friendly-either precedes HOSTILE_BY_DEFAULT (Object.cpp:2830-2838).
+	if s.factionTemplatesFriendly(m.Faction, ts.effectiveFactionTemplate(ts.player.Race)) || s.factionTemplatesFriendly(ts.effectiveFactionTemplate(ts.player.Race), m.Faction) {
+		return false
+	}
 	return tpl.Flags&0x00002000 != 0
 }
 
 // creatureHostileToCreature mirrors WorldObject::IsHostileTo for a creature
 // vs a creature: the faction template term alone decides (hostile, or
-// HOSTILE_BY_DEFAULT on the subject's template). The friendly-either-way
-// verdict does not affect the hostile boolean.
+// HOSTILE_BY_DEFAULT on the subject's template, after the
+// friendly-either leg (common-check order, Object.cpp:2826-2839).
 func (s *Server) creatureHostileToCreature(m, tm *creatureMotion) bool {
 	if m == nil || tm == nil {
 		return false
@@ -941,6 +972,9 @@ func (s *Server) creatureHostileToCreature(m, tm *creatureMotion) bool {
 		return true
 	}
 	if s.Data == nil {
+		return false
+	}
+	if s.factionTemplatesFriendly(m.Faction, tm.Faction) || s.factionTemplatesFriendly(tm.Faction, m.Faction) {
 		return false
 	}
 	tpl, found, err := s.Data.FactionTemplate(m.Faction)
@@ -968,6 +1002,10 @@ func (s *Server) playerHostileToUnit(ts *session, targetFactionTemplate uint32) 
 	if err != nil || !found {
 		return false
 	}
+	// Forced rank (Object.cpp:2722-2733) decides outright.
+	if rank, forced := ts.forcedReactionRank(tpl.Faction); forced {
+		return rank <= 1
+	}
 	if s.factionCanHaveReputation(tpl.Faction) {
 		// No contested-guard term in this direction: the
 		// GetFactionReactionTo contested check (Object.cpp:2806-2809)
@@ -984,6 +1022,10 @@ func (s *Server) playerHostileToUnit(ts *session, targetFactionTemplate uint32) 
 	}
 	if s.factionTemplatesHostile(ts.effectiveFactionTemplate(ts.player.Race), targetFactionTemplate) {
 		return true
+	}
+	// Friendly-either precedes HOSTILE_BY_DEFAULT (Object.cpp:2830-2838).
+	if s.factionTemplatesFriendly(ts.effectiveFactionTemplate(ts.player.Race), targetFactionTemplate) || s.factionTemplatesFriendly(targetFactionTemplate, ts.effectiveFactionTemplate(ts.player.Race)) {
+		return false
 	}
 	return playerTpl.Flags&0x00002000 != 0
 }

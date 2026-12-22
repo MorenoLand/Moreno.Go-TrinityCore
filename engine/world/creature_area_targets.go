@@ -797,9 +797,9 @@ func (s *Server) creatureAIAreaEnemyPlayers(ctx context.Context, motion *creatur
 		}
 		// WorldObject::IsValidAttackTarget (Object.cpp:2946): a GM
 		// player can never be attacked, so GM sessions never join
-		// the area-enemy sweep (sessionIsGameMaster twin, same arm as
+		// the area-enemy sweep (sessionIsGameMasterOn twin, same arm as
 		// the area-ally sweep's assist exclusion).
-		if sessionIsGameMaster(targetSession) {
+		if sessionIsGameMasterOn(targetSession) {
 			continue
 		}
 		if targetSession.player.Map != motion.Map || targetSession.player.InstanceID != motion.InstanceID {
@@ -1154,8 +1154,8 @@ func (s *Server) creatureAIAreaAllyPlayers(ctx context.Context, motion *creature
 		}
 		// WorldObject::IsValidAssistTarget (Object.cpp:3104): a GM
 		// player can never be assisted, so GM sessions never join
-		// the area-ally sweep (sessionIsGameMaster twin).
-		if sessionIsGameMaster(targetSession) {
+		// the area-ally sweep (sessionIsGameMasterOn twin).
+		if sessionIsGameMasterOn(targetSession) {
 			continue
 		}
 		if targetSession.player.Map != motion.Map || targetSession.player.InstanceID != motion.InstanceID {
@@ -1711,7 +1711,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		if targetSession == nil || !targetSession.authed || !targetSession.worldReady.Load() || targetSession.player == nil || targetSession.player.Health == 0 {
 			continue
 		}
-		if sessionIsGameMaster(targetSession) {
+		if sessionIsGameMasterOn(targetSession) {
 			continue
 		}
 		if targetSession.player.Map != motion.Map || targetSession.player.InstanceID != motion.InstanceID {

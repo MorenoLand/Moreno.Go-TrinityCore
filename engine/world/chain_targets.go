@@ -269,7 +269,7 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 				continue
 			}
 			candidate := playerPos{Map: p.Map, InstanceID: p.InstanceID, X: p.X, Y: p.Y, Z: p.Z, GUID: targetSession.playerGUID, Race: p.Race, Class: p.Class, Level: p.Level, FactionTemplate: targetSession.effectiveFactionTemplate(p.Race), Reputations: playerReputationMap(p.Reputations), Sess: targetSession}
-			accept(targetSession.playerGUID, p.X, p.Y, p.Z, p.CombatReach, p.UnitFlags, 0, p.Health, true, sessionIsGameMaster(targetSession), 0, 0, candidate.FactionTemplate, 0, 0, candidate)
+			accept(targetSession.playerGUID, p.X, p.Y, p.Z, p.CombatReach, p.UnitFlags, 0, p.Health, true, sessionIsGameMasterOn(targetSession), 0, 0, candidate.FactionTemplate, 0, 0, candidate)
 		}
 		s.sessionsMu.RUnlock()
 	}
@@ -1419,7 +1419,7 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 		if checkType == targetCheckEnemy {
 			playerAlly = !chainPlayerAttackHostile(s, targetSession, !playerAlly)
 		}
-		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerAlly, s.explicitTargetAssistPvPBlocked(targetSession), true, sessionIsGameMaster(targetSession), 0, 0, 0, 0, 0, targetSession.player.CombatReach)
+		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerAlly, s.explicitTargetAssistPvPBlocked(targetSession), true, sessionIsGameMasterOn(targetSession), 0, 0, 0, 0, 0, targetSession.player.CombatReach)
 	}
 	s.server.sessionsMu.RUnlock()
 	// The CREATURE container is dropped by the GetSearcherTypeMask attribute arm above.
@@ -1808,7 +1808,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 			playerAlly = s.wildCasterAssistAlly(m.Faction, candidate.FactionTemplate, targetSession, candidate.Reputations, m.TypeFlags, playerAlly)
 		}
 		playerHostile := chainPlayerAttackHostile(casterOwner, targetSession, s.isAttackableFaction(m.Faction, candidate))
-		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerHostile, playerAlly, playerBlocked, true, sessionIsGameMaster(targetSession), 0, 0, 0, 0, 0, targetSession.player.CombatReach)
+		accept(targetSession.playerGUID, targetSession.player.Map, targetSession.player.InstanceID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, targetSession.player.UnitFlags, 0, targetSession.player.Health, targetSession.player.MaxHealth, playerHostile, playerAlly, playerBlocked, true, sessionIsGameMasterOn(targetSession), 0, 0, 0, 0, 0, targetSession.player.CombatReach)
 	}
 	s.sessionsMu.RUnlock()
 	// The CREATURE container is dropped by the GetSearcherTypeMask attribute arm above.

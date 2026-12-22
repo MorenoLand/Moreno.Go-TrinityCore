@@ -3885,6 +3885,39 @@ func (s *session) buildForcedReactions(auras []*activeAura) []byte {
 	return packet.Bytes()
 }
 
+// forcedReactionRank is ReputationMgr::GetForcedRankIfAny
+// (ReputationMgr.h:112-116): the live SPELL_AURA_FORCE_REACTION (139)
+// rank forced for a faction id, folded from active auras exactly as
+// buildForcedReactions folds them for the wire (last aura wins).
+// GetReactionTo consults it at Object.cpp:2722-2733, 2766-2767 and
+// 2811-2812; the reaction twins call this at those points.
+func (s *session) forcedReactionRank(factionID uint32) (uint32, bool) {
+	if s == nil {
+		return 0, false
+	}
+	var rank uint32
+	found := false
+	for _, aura := range s.loadedAuras() {
+		if aura == nil || aura.Stopped {
+			continue
+		}
+		if s.server != nil && s.server.Data != nil {
+			if spell, spellFound, err := s.server.Data.Spell(aura.SpellID); err == nil && spellFound {
+				for index, effect := range spell.Effects {
+					if aura.EffectMask&(1<<uint(index)) != 0 && effect.Aura == 139 && effect.MiscValue >= 0 && uint32(effect.MiscValue) == factionID {
+						rank, found = uint32(aura.Amounts[index]), true
+					}
+				}
+				continue
+			}
+		}
+		if aura.AuraType == 139 && aura.MiscValue >= 0 && uint32(aura.MiscValue) == factionID {
+			rank, found = aura.Amount, true
+		}
+	}
+	return rank, found
+}
+
 func (s *session) sendForcedReactions() error {
 	if s == nil {
 		return nil

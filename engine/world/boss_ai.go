@@ -2054,6 +2054,15 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 			spellInfo, spellKnown = si, true
 		}
 	}
+	// WorldObject::CastSpell (Object.cpp:2880-2885): an unknown spell
+	// aborts with SPELL_FAILED_SPELL_UNAVAILABLE before any Spell is
+	// constructed — no START/GO packet, no effects. Without this gate
+	// the funnel fell through with spellKnown=false and still
+	// broadcast SMSG_SPELL_GO for the unknown id. A nil Data store
+	// cannot prove the spell unknown, so it keeps the legacy path.
+	if s.Data != nil && !spellKnown {
+		return
+	}
 	if basePointOverrides != nil && spellKnown {
 		for i, bp := range basePointOverrides {
 			if i < len(spellInfo.Effects) {
