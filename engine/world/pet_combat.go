@@ -9796,13 +9796,16 @@ func petAuraRankRow(spell wotlk.Spell, effectIdx int, downranks map[uint64]wotlk
 // application from the (possibly downranked) spell row, mirroring the
 // Aura::CalcMaxDuration duration-entry leg (SpellAuras.cpp:871-886).
 func petAuraDuration(s *Server, spell wotlk.Spell, motion *creatureMotion) uint32 {
-	durationMs := uint32(0)
-	if s != nil && s.Data != nil && spell.DurationIndex > 0 {
-		if duration, found, err := s.Data.SpellDuration(spell.DurationIndex, casterLevel(motion)); err == nil && found && duration > 0 {
-			durationMs = uint32(duration)
+	var comboPoints int32
+	if motion != nil {
+		comboPoints = int32(motion.comboPoints)
+	}
+	if s != nil {
+		if duration, found := calcSpellDuration(s.Data, spell, comboPoints); found && duration > 0 {
+			return uint32(duration)
 		}
 	}
-	return durationMs
+	return 0
 }
 
 // petCastFreshKey keys the fresh-record marker by spell as well as target:
@@ -9920,6 +9923,28 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 				// (Spell.cpp:2832-2835); the incr already ran.
 				return false
 			}
+		}
+	}
+	if durationMs > 0 {
+		mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
+		dispel := int32(spell.DispelType)
+		if ts := s.server.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
+			durationMs = applyModSpellDuration(durationMs, spell, positive,
+				ts.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
+				ts.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
+				ts.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
+				ts.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel))
+			durationMs = ts.modSpellDurationPositiveLegs(durationMs, spell, positive, caster.GUID == targetGUID)
+		} else {
+			targetKey := creatureAuraKey{Map: caster.Map, InstanceID: caster.InstanceID, GUID: targetGUID}
+			var total232 int32
+			for _, amount := range creatureAuraModifiersByMechanicMask(s.server, targetKey, spellAuraMechanicDurationMod, mechMask) {
+				total232 += amount
+			}
+			durationMs = applyModSpellDuration(durationMs, spell, positive, total232,
+				creatureMaxNegativeAuraModifierByMechanicMask(s.server, targetKey, spellAuraMechanicDurationModNotStack, mechMask),
+				s.server.creatureAuraTypeSumByMisc(targetKey, spellAuraModDurationByDispel, dispel),
+				creatureMaxNegativeAuraModifierByMiscValue(s.server, targetKey, spellAuraModDurationByDispelNotStack, dispel))
 		}
 	}
 	if targetSess := s.server.findSessionByGUID(targetGUID); targetSess != nil && targetSess.player != nil {
@@ -10846,6 +10871,9 @@ func (s *session) petSpellReflectVerdict(ctx context.Context, motion *creatureMo
 	if s == nil || s.server == nil || motion == nil || targetGUID == 0 || targetGUID == motion.GUID {
 		return false, false, protocol.SpellMissNone
 	}
+	if s.server.findSessionByGUID(targetGUID) == nil && s.player != nil && s.server.isCreatureEvadingInInstance(s.player.Map, s.player.InstanceID, targetGUID) {
+		return false, true, protocol.SpellMissNone
+	}
 	if !spellCanBeReflected(spell) {
 		return false, false, protocol.SpellMissNone
 	}
@@ -11407,6 +11435,31 @@ func (s *session) petSpellMissVerdict(ctx context.Context, caster *creatureMotio
 	// motion, which carries the head early-outs (IGNORE_HIT_RESULT,
 	// self, positive-friendly). Delta: the twin's miss chance carries no
 	// SPELLMOD_RESIST_MISS_CHANCE fold (creature-caster convention).
+	if target.GUID == caster.GUID {
+		return protocol.SpellMissNone
+	}
+	if petSpellKnown {
+		for _, amount := range s.server.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(caster), spellAuraModIncreasesSpellPctToHit, uint32(petSpell.SchoolMask)) {
+			bonusHit += float64(amount)
+		}
+		if ts := s.server.findSessionByGUID(target.GUID); ts != nil && ts.player != nil {
+			bonusHit += float64(ts.playerAuraModifierByMiscMask(spellAuraModAttackerSpellHitChance, int32(petSpell.SchoolMask)))
+			bonusHit -= float64(int32(spellRatingHitPct(float64(ts.player.CombatRatings[CombatRatingHitTakenSpell]), ts.player.Level)))
+			if isAreaEnemySpell(petSpell) {
+				bonusHit -= float64(ts.totalAuraModifier(spellAuraModAoeAvoidance))
+			}
+		} else if tm := s.server.findCreatureMotion(caster.Map, caster.InstanceID, target.GUID); tm != nil {
+			if tm.Health == 0 && petSpell.DefenseType == spellDamageClassMagic {
+				return protocol.SpellMissNone
+			}
+			for _, amount := range s.server.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(tm), spellAuraModAttackerSpellHitChance, uint32(petSpell.SchoolMask)) {
+				bonusHit += float64(amount)
+			}
+			if isAreaEnemySpell(petSpell) {
+				bonusHit -= float64(s.server.creatureAuraTypeSum(creatureAuraKeyForMotion(tm), spellAuraModAoeAvoidance))
+			}
+		}
+	}
 	if petSpellKnown && (petSpell.DefenseType == spellDamageClassMelee || petSpell.DefenseType == spellDamageClassRanged) {
 		return s.server.serverCreatureMeleeMissVerdict(ctx, caster, petSpell, target.GUID)
 	}
@@ -11438,6 +11491,9 @@ func (s *session) petSpellMissVerdict(ctx context.Context, caster *creatureMotio
 		return miss
 	}
 	if petSpellKnown {
+		if s.spellMechanicResisted(ctx, petSpell, target.GUID, s.server.findSessionByGUID(target.GUID)) {
+			return protocol.SpellMissResist
+		}
 		if s.spellDebuffResisted(ctx, petSpell, target.GUID, s.server.findSessionByGUID(target.GUID)) {
 			return protocol.SpellMissResist
 		}

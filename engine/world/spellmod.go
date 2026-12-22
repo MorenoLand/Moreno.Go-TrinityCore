@@ -491,6 +491,10 @@ func (s *session) applySpellMod(spell wotlk.Spell, op uint8, basevalue int32) in
 // gates the taking-cast path, Player.cpp:21294). Assumes s.castMu is held —
 // the shared spellModTotals copy would re-lock.
 func (s *session) applySpellModNoTakingLocked(spell wotlk.Spell, op uint8, basevalue int32) int32 {
+	return int32(s.applySpellModNoTakingFloatLocked(spell, op, float64(basevalue)))
+}
+
+func (s *session) applySpellModNoTakingFloatLocked(spell wotlk.Spell, op uint8, basevalue float64) float64 {
 	if s == nil || s.server == nil || s.server.Data == nil || op >= spellModOpCount {
 		return basevalue
 	}
@@ -528,7 +532,7 @@ func (s *session) applySpellModNoTakingLocked(spell wotlk.Spell, op uint8, basev
 	if charged != nil {
 		fold(charged)
 	}
-	return int32(float64(basevalue+totalFlat) * totalMul)
+	return (basevalue + float64(totalFlat)) * totalMul
 }
 
 // applyCastRadiusMod folds the cast-scoped SPELLVALUE_RADIUS_MOD

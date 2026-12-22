@@ -3029,6 +3029,9 @@ func (s *Server) serverCastCreatureReflectVerdict(ctx context.Context, m *creatu
 	if s == nil || m == nil || targetGUID == 0 || targetGUID == m.GUID {
 		return false, false, protocol.SpellMissNone
 	}
+	if s.findSessionByGUID(targetGUID) == nil && s.isCreatureEvadingInInstance(m.Map, m.InstanceID, targetGUID) {
+		return false, true, protocol.SpellMissNone
+	}
 	if !spellCanBeReflected(spell) {
 		return false, false, protocol.SpellMissNone
 	}
@@ -3149,19 +3152,22 @@ func (s *Server) serverCreatureSpellMissVerdict(ctx context.Context, m *creature
 	if s == nil || m == nil || targetGUID == 0 {
 		return protocol.SpellMissNone
 	}
-	if spell.DefenseType == spellDamageClassMelee || spell.DefenseType == spellDamageClassRanged {
-		return s.serverCreatureMeleeMissVerdict(ctx, m, spell, targetGUID)
+	if targetGUID == m.GUID {
+		return protocol.SpellMissNone
 	}
-	if spell.DefenseType != spellDamageClassMagic {
+	if spellIsPositive(spell) && s.creatureFriendlyToTarget(m, targetGUID) {
 		return protocol.SpellMissNone
 	}
 	if spell.AttributesEx3&spellAttr3IgnoreHitResult != 0 {
 		return protocol.SpellMissNone
 	}
-	if targetGUID == m.GUID {
-		return protocol.SpellMissNone
+	if spell.DefenseType == spellDamageClassMelee || spell.DefenseType == spellDamageClassRanged {
+		if m.BaseIsGameObject {
+			return protocol.SpellMissNone
+		}
+		return s.serverCreatureMeleeMissVerdict(ctx, m, spell, targetGUID)
 	}
-	if spellIsPositive(spell) && s.creatureFriendlyToTarget(m, targetGUID) {
+	if spell.DefenseType != spellDamageClassMagic {
 		return protocol.SpellMissNone
 	}
 	var victimLevel uint8
@@ -3192,9 +3198,12 @@ func (s *Server) serverCreatureSpellMissVerdict(ctx context.Context, m *creature
 	// i.e. += hit percent; hero-ex hit 100 never misses. The caster
 	// SPELL_AURA_MOD_INCREASES_SPELL_PCT_TO_HIT (199) school-masked sum
 	// (Object.cpp:2540-2541) rides bonusHit beside the aura-55 sum.
-	bonusHit := float64(s.creatureAuraSpellHitSum(creatureAuraKeyForMotion(m))) + s.creatureBotHitChancePct(m)
-	for _, amount := range s.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(m), spellAuraModIncreasesSpellPctToHit, uint32(spell.SchoolMask)) {
-		bonusHit += float64(amount)
+	var bonusHit float64
+	if !m.BaseIsGameObject {
+		bonusHit = float64(s.creatureAuraSpellHitSum(creatureAuraKeyForMotion(m))) + s.creatureBotHitChancePct(m)
+		for _, amount := range s.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(m), spellAuraModIncreasesSpellPctToHit, uint32(spell.SchoolMask)) {
+			bonusHit += float64(amount)
+		}
 	}
 	if isPlayerVictim && victimSess != nil {
 		bonusHit += float64(victimSess.playerAuraModifierByMiscMask(spellAuraModAttackerSpellHitChance, int32(spell.SchoolMask)))
@@ -3213,8 +3222,19 @@ func (s *Server) serverCreatureSpellMissVerdict(ctx context.Context, m *creature
 			bonusHit -= float64(s.creatureAuraTypeSum(creatureAuraKeyForMotion(victimMotion), spellAuraModAoeAvoidance))
 		}
 	}
-	if miss := magicSpellHitResultFromBase(magicSpellHitBase(casterLevel, victimLevel, isPlayerVictim), bonusHit); miss != protocol.SpellMissNone {
+	baseHit := int32(magicSpellHitBase(casterLevel, victimLevel, isPlayerVictim))
+	baseHit = s.spellModOwnerSessionForMotion(m).applySpellMod(spell, spellModResistMissChance, baseHit)
+	if miss := magicSpellHitResultFromBase(float64(baseHit), bonusHit); miss != protocol.SpellMissNone {
 		return miss
+	}
+	{
+		var victimKey creatureAuraKey
+		if victimMotion != nil {
+			victimKey = creatureAuraKeyForMotion(victimMotion)
+		}
+		if chance := s.mechanicResistChanceForTarget(spell, isPlayerVictim, victimSess, victimKey); chance > 0 && rand.Float64()*100 < float64(chance) {
+			return protocol.SpellMissResist
+		}
 	}
 	if !spellIsPositive(spell) && spell.AttributesEx4&spellAttr4IgnoreResistances == 0 {
 		hasAura := false

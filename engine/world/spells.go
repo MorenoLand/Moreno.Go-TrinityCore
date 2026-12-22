@@ -5206,6 +5206,7 @@ func (s *session) spellRangeBounds(ctx context.Context, spell wotlk.Spell, range
 	if rangeEntry.Flags&spellRangeMelee != 0 {
 		// Spell.cpp:6594-6600: melee range entries ignore the DBC pair;
 		// the reach term IS the max range.
+		minRange, maxRange = 0, 0
 		rangeMod = meleeRange
 	} else {
 		if rangeEntry.Flags&spellRangeRanged != 0 {
@@ -9871,19 +9872,20 @@ func (s *session) prepareHitTriggerSpells(spell wotlk.Spell) []spellHitTrigger {
 			if base == 0 {
 				base = effect.BasePoints
 			}
-			chance := effect.CalcValueForBase(auraSpell, base, uint32(s.player.Level))
+			chanceValue := float64(effect.CalcValueForBase(auraSpell, base, uint32(s.player.Level)))
 			if combo := s.sessionComboPoints(0); combo > 0 && effect.PointsPerCombo != 0 {
-				chance = int32(float64(chance) + float64(effect.PointsPerCombo)*float64(combo))
+				chanceValue += float64(effect.PointsPerCombo) * float64(combo)
 			}
-			chance = s.applySpellModNoTakingLocked(auraSpell, spellModAllEffects, chance)
+			chanceValue = s.applySpellModNoTakingFloatLocked(auraSpell, spellModAllEffects, chanceValue)
 			switch index {
 			case 0:
-				chance = s.applySpellModNoTakingLocked(auraSpell, spellModEffect1, chance)
+				chanceValue = s.applySpellModNoTakingFloatLocked(auraSpell, spellModEffect1, chanceValue)
 			case 1:
-				chance = s.applySpellModNoTakingLocked(auraSpell, spellModEffect2, chance)
+				chanceValue = s.applySpellModNoTakingFloatLocked(auraSpell, spellModEffect2, chanceValue)
 			case 2:
-				chance = s.applySpellModNoTakingLocked(auraSpell, spellModEffect3, chance)
+				chanceValue = s.applySpellModNoTakingFloatLocked(auraSpell, spellModEffect3, chanceValue)
 			}
+			chance := int32(chanceValue)
 			chance *= int32(aura.StackAmount)
 			triggers = append(triggers, spellHitTrigger{
 				TriggerSpellID:       effect.TriggerSpell,
@@ -11447,16 +11449,7 @@ func (s *session) applySchoolDMGFamilyArms(effCtx context.Context, spell wotlk.S
 		} else if bv > softCap {
 			bv = softCap + (bv-softCap)/2
 		}
-		v := s.applySpellMod(spell, spellModAllEffects, int32(bv))
-		switch effectIndex {
-		case 0:
-			v = s.applySpellMod(spell, spellModEffect1, v)
-		case 1:
-			v = s.applySpellMod(spell, spellModEffect2, v)
-		case 2:
-			v = s.applySpellMod(spell, spellModEffect3, v)
-		}
-		targetDamage += uint32(v)
+		targetDamage += uint32(int32(s.applyEffectModifiers(spell, effectIndex, float64(bv))))
 	} else if eff.Effect == 2 && s.player != nil &&
 		spell.SpellFamilyName == spellFamilyWarrior && spell.SpellFamilyFlags[1]&0x100 != 0 {
 		// Victory Rush (367-369): ApplyPct REPLACES
@@ -11471,9 +11464,7 @@ func (s *session) applySchoolDMGFamilyArms(effCtx context.Context, spell wotlk.S
 		// the ALL_EFFECTS + EFFECT3 spell mods (SpellInfo.cpp:458-460).
 		pct := int32(0)
 		if len(spell.Effects) > 2 {
-			pct = spell.Effects[2].CalcValueForLevel(spell, casterLevel)
-			pct = s.applySpellMod(spell, spellModAllEffects, pct)
-			pct = s.applySpellMod(spell, spellModEffect3, pct)
+			pct = int32(s.applyEffectModifiers(spell, 2, float64(spell.Effects[2].CalcValueForLevel(spell, casterLevel))))
 		}
 		if pct > 0 {
 			targetDamage += uint32(float32(s.totalAttackPowerValue(false)) * float32(pct) / 100)
@@ -23671,8 +23662,8 @@ func (s *session) spawnPersistentAreaAura(ctx context.Context, spell wotlk.Spell
 	if !found || spell.DurationIndex == 0 || s.server.Data == nil {
 		return
 	}
-	durationMs, durationFound, err := s.server.Data.SpellDuration(spell.DurationIndex, uint32(s.player.Level))
-	if err != nil || !durationFound || durationMs == 0 || durationMs < -1 {
+	durationMs, durationFound := calcSpellDuration(s.server.Data, spell, int32(s.comboPoints))
+	if !durationFound || durationMs == 0 || durationMs < -1 {
 		return
 	}
 	// Aura::CalcMaxDuration (SpellAuras.cpp:871-886): the DynObjAura created
@@ -25876,6 +25867,25 @@ func spellWholeAuraEffectMask(spell wotlk.Spell) uint8 {
 		}
 	}
 	return mask
+}
+
+// calcSpellDuration mirrors WorldObject::CalcSpellDuration
+// (Object.cpp:2331-2352): raw GetDuration scaled toward GetMaxDuration
+// by combo points, no per-level term.
+func calcSpellDuration(data *wotlk.Store, spell wotlk.Spell, comboPoints int32) (int32, bool) {
+	if data == nil || spell.DurationIndex == 0 {
+		return 0, false
+	}
+	val, ok, err := data.SpellDurationBase(spell.DurationIndex)
+	if err != nil || !ok {
+		return 0, false
+	}
+	if comboPoints != 0 && val != -1 {
+		if maxVal, ok, err := data.SpellMaxDuration(spell.DurationIndex); err == nil && ok && val != maxVal {
+			val = val + (maxVal-val)*comboPoints/5
+		}
+	}
+	return val, true
 }
 
 // applyModSpellDuration folds WorldObject::ModSpellDuration
@@ -31837,12 +31847,8 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	s.handleSpellInitialThreat(ctx, spell, goHitTargets, triggeredMissGUIDs)
 
 	durationMs := uint32(0)
-	if s.server != nil && s.server.Data != nil && spell.DurationIndex > 0 {
-		lvl := uint32(80)
-		if s.player != nil && s.player.Level > 0 {
-			lvl = uint32(s.player.Level)
-		}
-		if dur, ok, err := s.server.Data.SpellDuration(spell.DurationIndex, lvl); err == nil && ok && dur > 0 {
+	if s.server != nil {
+		if dur, ok := calcSpellDuration(s.server.Data, spell, int32(s.comboPoints)); ok && dur > 0 {
 			durationMs = uint32(dur)
 		}
 	}
@@ -33513,7 +33519,11 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// (SpellInfo.cpp:402-440): the raw base for DieSides==0 (no
 				// +1), rolled per target otherwise, RealPointsPerLevel off
 				// the caster level. eff.CalcValueForLevel is the Go twin.
-				baseDmg := uint32(eff.CalcValueForLevel(spell, casterLevel))
+				calcDmg := float64(eff.CalcValueForLevel(spell, casterLevel))
+				if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
+					calcDmg += float64(combo) * float64(eff.PointsPerCombo)
+				}
+				baseDmg := uint32(int32(s.applyEffectModifiers(spell, effectIndex, calcDmg)))
 				// Spell::EffectSchoolDMG (SpellEffects.cpp:334-348): the
 				// SPELL_ATTR0_CU_SHARE_DAMAGE division splits the damage over the
 				// targets hit with this effect — the per-effect target count here
@@ -41852,6 +41862,11 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			)
 		}
 	}
+	if !persistentAreaAura && s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			durationMs = s.modSpellDurationPositiveLegs(durationMs, sp, positive, casterGUID == s.playerGUID)
+		}
+	}
 	// Unit::IsHighestExclusiveAura (Unit.cpp:13991): a fresh aura whose
 	// effect is strictly lower than an existing EXCLUSIVE_HIGHEST peer
 	// is never applied — the dynobj UpdateTargetMap leg (SpellAuras.cpp:696,
@@ -44788,16 +44803,8 @@ func (s *session) auraEffectParams(spell wotlk.Spell, eff wotlk.SpellEffect, eff
 		// (abs, -1 infinite, NO per-level scaling), scaled toward
 		// GetMaxDuration() by combo points:
 		// min + (max-min)*cp/5 in truncating integer arithmetic.
-		if val, ok, err := s.server.Data.SpellDurationBase(spell.DurationIndex); err == nil && ok && val > 0 {
-			duration := val
-			if cp := int32(s.comboPoints); cp != 0 {
-				if maxVal, ok, err := s.server.Data.SpellMaxDuration(spell.DurationIndex); err == nil && ok && val != maxVal {
-					duration = val + (maxVal-val)*cp/5
-				}
-			}
-			if duration > 0 {
-				durationMs = uint32(duration)
-			}
+		if duration, ok := calcSpellDuration(s.server.Data, spell, int32(s.comboPoints)); ok && duration > 0 {
+			durationMs = uint32(duration)
 		}
 	}
 	// Aura::CalcMaxDuration (SpellAuras.cpp:871-886): the DBC duration folds
@@ -44829,15 +44836,14 @@ func (s *session) auraEffectParams(spell wotlk.Spell, eff wotlk.SpellEffect, eff
 	if durationMs > 0 {
 		if isChanneledSpell(spell) {
 			if spell.AttributesEx5&spellAttr5HasteAffectDuration != 0 {
-				if modded := s.applySpellMod(spell, spellModCastingTime, int32(durationMs)); modded > 0 {
-					durationMs = uint32(modded)
-				}
+				duration := s.applySpellMod(spell, spellModCastingTime, int32(durationMs))
 				if spell.Attributes&spellAttr0Ability == 0 && spell.Attributes&spellAttr0Tradespell == 0 &&
 					spell.AttributesEx3&spellAttr3NoDoneBonus == 0 && spell.SpellFamilyName != 0 {
-					if f := s.unitModCastSpeedFactor(); f != 1.0 {
-						durationMs = uint32(float64(durationMs) * f)
-					}
+					duration = int32(float32(duration) * float32(s.unitModCastSpeedFactor()))
+				} else if spell.Attributes&spellAttr0ReqAmmo != 0 && spell.AttributesEx1&spellAttr2AutorepeatFlag == 0 {
+					duration = int32(float32(duration) * float32(s.rangedAttackSpeedPct()))
 				}
+				durationMs = uint32(max(duration, 0))
 			}
 		} else if spell.AttributesEx5&spellAttr5HasteAffectDuration != 0 || s.hasPeriodicHasteAura(spell) {
 			if f := s.unitModCastSpeedFactor(); f != 1.0 {
@@ -44858,7 +44864,11 @@ func (s *session) auraEffectParams(spell wotlk.Spell, eff wotlk.SpellEffect, eff
 	if s.player != nil {
 		paramsCasterLevel = uint32(s.player.Level)
 	}
-	amount = uint32(eff.CalcValueForLevel(spell, paramsCasterLevel))
+	calcValue := float64(eff.CalcValueForLevel(spell, paramsCasterLevel))
+	if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
+		calcValue += float64(combo) * float64(eff.PointsPerCombo)
+	}
+	amount = uint32(int32(s.applyEffectModifiers(spell, effectIndex, calcValue)))
 	if amount <= 1 && isAreaEnemySpell(spell) {
 		for _, areaEffect := range spell.Effects {
 			if areaEffect.Effect == 27 && areaEffect.BasePoints >= 0 {
@@ -44982,15 +44992,14 @@ func (s *session) foldPeriodicPeriod(spell wotlk.Spell, eff wotlk.SpellEffect) u
 				// ATTR3_NO_DONE_BONUS) with a SpellFamilyName for player
 				// casters (the REQ_AMMO ranged-attack-speed arm has no Go
 				// model).
-				if modded := s.applySpellMod(spell, spellModCastingTime, int32(periodMs)); modded > 0 {
-					periodMs = uint32(modded)
-				}
+				period := s.applySpellMod(spell, spellModCastingTime, int32(periodMs))
 				if spell.Attributes&spellAttr0Ability == 0 && spell.Attributes&spellAttr0Tradespell == 0 &&
 					spell.AttributesEx3&spellAttr3NoDoneBonus == 0 && spell.SpellFamilyName != 0 {
-					if f := s.unitModCastSpeedFactor(); f != 1.0 {
-						periodMs = uint32(float64(periodMs) * f)
-					}
+					period = int32(float32(period) * float32(s.unitModCastSpeedFactor()))
+				} else if spell.Attributes&spellAttr0ReqAmmo != 0 && spell.AttributesEx1&spellAttr2AutorepeatFlag == 0 {
+					period = int32(float32(period) * float32(s.rangedAttackSpeedPct()))
 				}
+				periodMs = uint32(max(period, 0))
 			}
 		} else if spell.AttributesEx5&spellAttr5HasteAffectDuration != 0 || s.hasPeriodicHasteAura(spell) {
 			if f := s.unitModCastSpeedFactor(); f != 1.0 {
@@ -58285,15 +58294,25 @@ func (s *session) startChannel(castID uint8, spellID uint32, spell wotlk.Spell, 
 	// the tick amplitude. Duration and period compress together here so
 	// the tick count is preserved, and the modded duration compresses by
 	// (1 + haste), matching the C++ order (mod first, then haste).
-	hastePct := s.getSpellHastePct()
-	if spell.AttributesEx5&spellAttr5HasteAffectDuration != 0 && hastePct > 0 {
-		// The infinite arm keeps its -1 duration; only the tick period
-		// compresses (C++ runs ModSpellDurationTime on duration > 0 only).
+	if spell.AttributesEx5&spellAttr5HasteAffectDuration != 0 {
+		modDurationTime := func(value int32) int32 {
+			if value < 0 {
+				return value
+			}
+			value = s.applySpellMod(spell, spellModCastingTime, value)
+			if spell.Attributes&spellAttr0Ability == 0 && spell.Attributes&spellAttr0Tradespell == 0 &&
+				spell.AttributesEx3&spellAttr3NoDoneBonus == 0 && spell.SpellFamilyName != 0 {
+				value = int32(float32(value) * float32(s.unitModCastSpeedFactor()))
+			} else if spell.Attributes&spellAttr0ReqAmmo != 0 && spell.AttributesEx1&spellAttr2AutorepeatFlag == 0 {
+				value = int32(float32(value) * float32(s.rangedAttackSpeedPct()))
+			}
+			return value
+		}
 		if !infinite {
-			durationMs = int32(math.Round(float64(durationMs) / (1.0 + hastePct/100.0)))
+			durationMs = modDurationTime(durationMs)
 		}
 		if period > 0 {
-			period = uint32(math.Round(float64(period) / (1.0 + hastePct/100.0)))
+			period = uint32(max(modDurationTime(int32(period)), 0))
 		}
 	}
 	// Spell::handle_immediate (Spell.cpp:3588-3591): channeled spells with

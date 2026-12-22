@@ -172,17 +172,23 @@ func (s *session) rollSpellHit(targetLevel uint8, isTargetPlayer bool) bool {
 // Object.cpp:2470) folds rangedAttackSpeedPct.
 func (s *session) calculateSpellCastTime(spell wotlk.Spell) uint32 {
 	baseCastTime := int32(0)
+	hasCastTimeEntry := false
 	if s.server != nil && s.server.Data != nil && spell.CastingTimeIndex > 0 {
-		if value, ok, err := s.server.Data.SpellCastTime(spell.CastingTimeIndex); err == nil && ok && value > 0 {
+		if value, ok, err := s.server.Data.SpellCastTime(spell.CastingTimeIndex); err == nil && ok {
 			baseCastTime = int32(value)
+			hasCastTimeEntry = true
 		}
 	}
-	if baseCastTime == 0 {
+	if !hasCastTimeEntry {
 		return 0
 	}
-	castTime := s.applySpellMod(spell, spellModCastingTime, baseCastTime)
+	castTime := baseCastTime
+	if castTime >= 0 {
+		castTime = s.applySpellMod(spell, spellModCastingTime, castTime)
+	}
 	reqAmmo := spell.Attributes&spellAttr0ReqAmmo != 0 && spell.AttributesEx1&spellAttr2AutorepeatFlag == 0
 	switch {
+	case baseCastTime < 0:
 	case s.player != nil && spell.Attributes&(spellAttr0Ability|spellAttr0Tradespell) == 0 && spell.AttributesEx3&spellAttr3NoDoneBonus == 0 && spell.SpellFamilyName != 0:
 		// Unit::CanInstantCast (Object.cpp:2468), set by
 		// AuraEffect::HandleModCastingSpeed (SpellAuraEffects.cpp:3904-3919,
@@ -206,19 +212,7 @@ func (s *session) calculateSpellCastTime(spell wotlk.Spell) uint32 {
 			// (SpellAuraEffects.cpp:3962/3967) via Unit::ApplyCastTimePercentMod
 			// (Unit.cpp:10867): live 193/252 effects multiply UNIT_MOD_CAST_SPEED
 			// (combatSlowCastFactor), composing with the rating-haste divisor.
-			if slowFactor := s.combatSlowCastFactor(); slowFactor != 1 {
-				castTime = int32(float64(castTime) * slowFactor)
-			}
-			// AuraEffect::HandleModCastingSpeed's sub-1000 arm
-			// (SpellAuraEffects.cpp:3929-3936): live 65/216 effects multiply
-			// UNIT_MOD_CAST_SPEED (castingSpeedCastFactor), composing with the
-			// combat-slow and rating-haste legs.
-			if castFactor := s.castingSpeedCastFactor(); castFactor != 1 {
-				castTime = int32(float64(castTime) * castFactor)
-			}
-			if hastePct := s.getSpellHastePct(); hastePct != 0 && hastePct > -100 {
-				castTime = int32(float64(castTime) / (1.0 + hastePct/100.0))
-			}
+			castTime = int32(float32(castTime) * float32(s.unitModCastSpeedFactor()))
 		}
 	case reqAmmo:
 		// Ranged-attack-speed branch (Object.cpp:2469-2470):

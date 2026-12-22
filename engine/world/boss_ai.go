@@ -10996,10 +10996,8 @@ func (s *Server) creatureEffectApplyAura(ctx context.Context, m *creatureMotion,
 	// prevent (the inline path, which fires no SpellScript hooks)
 	// prevents nothing.
 	var durationMs uint32
-	if s.Data != nil && spell.DurationIndex > 0 {
-		if dur, ok, derr := s.Data.SpellDuration(spell.DurationIndex, casterLevel(m)); derr == nil && ok && dur > 0 {
-			durationMs = uint32(dur)
-		}
+	if dur, ok := calcSpellDuration(s.Data, spell, int32(m.comboPoints)); ok && dur > 0 {
+		durationMs = uint32(dur)
 	}
 	// Aura::CalcMaxDuration (SpellAuras.cpp:871-886) folds
 	// SPELLMOD_DURATION through the caster's spell-mod owner before any
@@ -11156,8 +11154,8 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 	if !found || spell.DurationIndex == 0 {
 		return
 	}
-	durationMs, durationFound, err := s.Data.SpellDuration(spell.DurationIndex, casterLevel(m))
-	if err != nil || !durationFound || durationMs == 0 || durationMs < -1 {
+	durationMs, durationFound := calcSpellDuration(s.Data, spell, int32(m.comboPoints))
+	if !durationFound || durationMs == 0 || durationMs < -1 {
 		return
 	}
 	// Aura::CalcMaxDuration (SpellAuras.cpp:871-886) folds
@@ -13274,15 +13272,7 @@ func (s *Server) prepareCreatureHitTriggerSpells(m *creatureMotion, spell wotlk.
 	for _, cand := range candidates {
 		chance := cand.effect.CalcValueForBase(cand.auraSpell, cand.base, uint32(m.Level))
 		if modOwner != nil {
-			chance = modOwner.applySpellMod(cand.auraSpell, spellModAllEffects, chance)
-			switch cand.index {
-			case 0:
-				chance = modOwner.applySpellMod(cand.auraSpell, spellModEffect1, chance)
-			case 1:
-				chance = modOwner.applySpellMod(cand.auraSpell, spellModEffect2, chance)
-			case 2:
-				chance = modOwner.applySpellMod(cand.auraSpell, spellModEffect3, chance)
-			}
+			chance = int32(modOwner.applyEffectModifiers(cand.auraSpell, cand.index, float64(chance)))
 		}
 		chance *= cand.stack
 		triggers = append(triggers, spellHitTrigger{
@@ -15499,15 +15489,7 @@ func (s *Server) creatureAuraBouncedPreCast(m *creatureMotion, spell wotlk.Spell
 		}
 		value := eff.CalcValueForLevel(spell, uint32(m.Level))
 		if modOwner != nil {
-			value = modOwner.applySpellMod(spell, spellModAllEffects, value)
-			switch i {
-			case 0:
-				value = modOwner.applySpellMod(spell, spellModEffect1, value)
-			case 1:
-				value = modOwner.applySpellMod(spell, spellModEffect2, value)
-			case 2:
-				value = modOwner.applySpellMod(spell, spellModEffect3, value)
-			}
+			value = int32(modOwner.applyEffectModifiers(spell, i, float64(value)))
 		}
 		newAbs := absAuraAmount(value)
 		for _, cand := range candidates {

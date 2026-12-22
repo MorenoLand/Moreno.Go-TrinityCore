@@ -486,7 +486,7 @@ func (s *session) luaPlayer() *scripting.Object {
 				baseAmount = sp.Effects[index].BasePoints
 			}
 		}
-		return []any{calcSpellDamageForBase(s.server, targetSpell, index, baseAmount, uint32(state.Level))}, nil
+		return []any{calcSpellDamageForBase(s.server, targetSpell, index, baseAmount, uint32(state.Level), s.sessionComboPoints(0), s)}, nil
 	}
 	methods["IsArmorer"] = luaNoArgs(func() any { return false })
 	methods["IsBanker"] = luaNoArgs(func() any { return false })
@@ -4724,7 +4724,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			return nil, fmt.Errorf("GetSpellMaxRangeForTarget requires a target and a spell id")
 		}
 		targetGUID := luaObjectGUID(args[0])
-		if targetGUID == 0 || s.server == nil {
+		if s.server == nil || s.server.Data == nil {
 			return []any{nil}, nil
 		}
 		spellID, err := luaUint32Arg(args, 1)
@@ -4737,14 +4737,19 @@ func (s *session) luaPlayer() *scripting.Object {
 		}
 		rangeEntry, ok, _ := s.server.Data.SpellRange(spell.RangeIndex)
 		if !ok {
-			return []any{nil}, nil
+			return []any{float64(0)}, nil
+		}
+		if targetGUID == 0 {
+			return []any{float64(rangeEntry.MaxFriendly)}, nil
 		}
 		tgt, ok := s.getCombatTarget(ctx, targetGUID)
 		if !ok {
-			return []any{nil}, nil
+			return []any{float64(rangeEntry.MaxFriendly)}, nil
 		}
-		_, maxRange := s.spellRangeBounds(ctx, spell, rangeEntry, false, float64(tgt.CombatReach), true, false, s.spellRangeTargetMoving(targetGUID), uint16(targetGUID>>48) == 0, s.spellRangeTargetHostile(targetGUID, tgt))
-		return []any{maxRange}, nil
+		if s.spellRangeTargetHostile(targetGUID, tgt) {
+			return []any{float64(rangeEntry.MaxHostile)}, nil
+		}
+		return []any{float64(rangeEntry.MaxFriendly)}, nil
 	}
 	// IsCharmed is Unit::IsCharmed (UnitMethods.h:376): the
 	// UNIT_FIELD_CHARMEDBY read (playerState.CharmerGUID).

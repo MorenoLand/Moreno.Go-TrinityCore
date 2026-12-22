@@ -6011,12 +6011,16 @@ func (s *Server) creatureAISpellCastTimeMs(m *creatureMotion, spell wotlk.Spell)
 		return 0
 	}
 	value, ok, err := s.Data.SpellCastTime(spell.CastingTimeIndex)
-	if err != nil || !ok || value <= 0 {
+	if err != nil || !ok {
 		return 0
 	}
 	key := creatureAuraKeyForMotion(m)
-	castTime := s.spellModOwnerSessionForMotion(m).applySpellMod(spell, spellModCastingTime, value)
-	if spell.Attributes&(spellAttr0Ability|spellAttr0Tradespell) == 0 && spell.AttributesEx3&spellAttr3NoDoneBonus == 0 {
+	castTime := value
+	if castTime >= 0 {
+		castTime = s.spellModOwnerSessionForMotion(m).applySpellMod(spell, spellModCastingTime, castTime)
+	}
+	if value < 0 {
+	} else if spell.Attributes&(spellAttr0Ability|spellAttr0Tradespell) == 0 && spell.AttributesEx3&spellAttr3NoDoneBonus == 0 {
 		// WorldObject::ModSpellCastTime (Object.cpp:2468-2471): the
 		// instant-cast flag zeroes the cast time only inside this
 		// first branch; an ability/tradespell/no-done-bonus spell keeps
@@ -6027,7 +6031,7 @@ func (s *Server) creatureAISpellCastTimeMs(m *creatureMotion, spell wotlk.Spell)
 		if s.creatureCanInstantCast(key) {
 			castTime = 0
 		} else {
-			castTime = int32(float64(castTime) * s.creatureCastingSpeedCastFactor(key) * s.creatureCombatSlowCastFactor(key))
+			castTime = int32(float32(castTime) * float32(s.creatureCastingSpeedCastFactor(key)*s.creatureCombatSlowCastFactor(key)))
 		}
 	} else if spell.Attributes&spellAttr0ReqAmmo != 0 && spell.AttributesEx1&spellAttr2AutorepeatFlag == 0 {
 		// Object.cpp:2469-2470: castTime *= m_modAttackSpeedPct[RANGED_ATTACK].

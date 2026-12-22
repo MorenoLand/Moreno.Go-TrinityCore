@@ -311,7 +311,7 @@ func (r *luaAuraRef) modAuraCharges(num int32, mode auraRemoveMode) bool {
 // (no DBC row means no DieSides or level leg, so CalcValue is the base
 // points). The spell-mod/combo folds of the C++ tail are omitted, the
 // same approximation dispel.go uses.
-func calcSpellDamageForBase(server *Server, spellID uint32, index int, baseAmount int32, casterLevel uint32) int32 {
+func calcSpellDamageForBase(server *Server, spellID uint32, index int, baseAmount int32, casterLevel uint32, comboPoints uint8, modOwner *session) int32 {
 	if server == nil || server.Data == nil || index < 0 {
 		return baseAmount
 	}
@@ -319,7 +319,14 @@ func calcSpellDamageForBase(server *Server, spellID uint32, index int, baseAmoun
 	if err != nil || !found || index >= len(sp.Effects) {
 		return baseAmount
 	}
-	return sp.Effects[index].CalcValueForBase(sp, baseAmount, casterLevel)
+	value := float64(sp.Effects[index].CalcValueForBase(sp, baseAmount, casterLevel))
+	if comboPoints > 0 && sp.Effects[index].PointsPerCombo != 0 {
+		value += float64(comboPoints) * float64(sp.Effects[index].PointsPerCombo)
+	}
+	if modOwner != nil {
+		value = modOwner.applyEffectModifiers(sp, index, value)
+	}
+	return int32(value)
 }
 
 func (r *luaAuraRef) luaAuraObject() *scripting.Object {
@@ -598,7 +605,20 @@ func (r *luaAuraRef) luaAuraObject() *scripting.Object {
 		if r.server == nil || r.server.Data == nil {
 			return []any{baseAmount}, nil
 		}
-		return []any{calcSpellDamageForBase(r.server, spellID, index, baseAmount, r.casterLevel(aura))}, nil
+		var comboPoints uint8
+		var modOwner *session
+		if r.server != nil && aura.CasterGUID != 0 {
+			if caster := r.server.findSessionByGUID(aura.CasterGUID); caster != nil && caster.player != nil {
+				comboPoints = caster.sessionComboPoints(0)
+				modOwner = caster
+			} else if motion := r.server.findCreatureMotion(r.mapID, r.instanceID, aura.CasterGUID); motion != nil {
+				if motion.comboPoints > 0 {
+					comboPoints = uint8(motion.comboPoints)
+				}
+				modOwner = r.server.spellModOwnerSessionForMotion(motion)
+			}
+		}
+		return []any{calcSpellDamageForBase(r.server, spellID, index, baseAmount, r.casterLevel(aura), comboPoints, modOwner)}, nil
 	}
 	// GetSpellStackAmount(spellID) is SpellInfo::StackAmount
 	// (Spell.dbc field 49 = CumulativeAura, DBCStructure.h:1440):
