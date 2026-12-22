@@ -252,7 +252,7 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 		walk:            creatureCanWalkMotion(m),
 		swim:            creatureCanSwimMotion(m),
 		unitSwim:        creatureCanSwimMotion(m),
-		fly:             m.CanFly || m.Flying,
+		fly:             creatureCanFlyMotion(m),
 		inCombat:        m.InCombat,
 		evade:           m.Evading,
 		falling:         creatureIsFalling(m),
@@ -591,7 +591,9 @@ func (g *PathGenerator) updateAllowedPositionZ(x, y float32, z *float32) {
 	// (Object.cpp:1458-1511).
 	hoverOffset := g.source.pathHoverOffset()
 	if g.source.pathCanFly() {
-		ground, ok := g.srv.mapHeight(mapID, x, y, *z, true, terrainDefaultHeightSearch)
+		// GetMapHeight adds the collision height to the search origin
+		// (Object.cpp:3661-3668), as the swim leg below already does.
+		ground, ok := g.srv.mapHeight(mapID, x, y, *z+g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch)
 		if !ok {
 			ground = terrainInvalidHeight
 		} else {
@@ -606,7 +608,7 @@ func (g *PathGenerator) updateAllowedPositionZ(x, y float32, z *float32) {
 	if g.source.pathUnitCanSwim() {
 		maxZ, groundZ = g.srv.mapWaterOrGroundLevel(mapID, x, y, *z, g.source.pathCollisionHeight())
 	} else {
-		groundZ, ok := g.srv.mapHeight(mapID, x, y, *z, true, terrainDefaultHeightSearch)
+		groundZ, ok := g.srv.mapHeight(mapID, x, y, *z+g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch)
 		if !ok {
 			groundZ = terrainInvalidHeight
 		}

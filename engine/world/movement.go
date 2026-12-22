@@ -250,13 +250,13 @@ func (s *Server) broadcastCreatureTeleportMovement(mapID, instanceID uint32, gui
 // broadcastCreatureTeleportMovement, which reuses the same targeting loop
 // for a different movement packet.
 func (s *Server) broadcastCreatureSplineMove(mapID, instanceID uint32, x, y float32, guid uint64, opcode protocol.Opcode, phase uint32) {
-	if s == nil || s.Config.VisibilityDistanceContinents <= 0 {
+	if s == nil {
 		return
 	}
 	buf := protocol.NewBuffer(packedGUIDSize(guid))
 	buf.WritePackedGUID(guid)
 	payload := buf.Bytes()
-	distance := float64(s.Config.VisibilityDistanceContinents)
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	targets := make([]*session, 0, len(s.sessions))
 	for target := range s.sessions {
@@ -307,11 +307,11 @@ func (s *Server) broadcastCreatureSplineMove(mapID, instanceID uint32, x, y floa
 // distance leg); only cyclic splines send it, on the 5s spline-sync
 // timer, so the client stays in step with a spline that never lands.
 func (s *Server) broadcastFlightSplineSync(mapID, instanceID uint32, x, y float32, guid uint64, fraction float32, phase uint32) {
-	if s == nil || s.Config.VisibilityDistanceContinents <= 0 {
+	if s == nil {
 		return
 	}
 	payload := buildFlightSplineSync(guid, fraction)
-	distance := float64(s.Config.VisibilityDistanceContinents)
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	targets := make([]*session, 0, len(s.sessions))
 	for target := range s.sessions {

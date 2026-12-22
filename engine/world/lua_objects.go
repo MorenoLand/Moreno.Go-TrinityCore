@@ -3587,8 +3587,12 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			return []any{true}, nil // Position::HasInArc: always have self in arc (Position.cpp:120)
 		}
 		arc := float64(math.Pi)
-		if len(args) > 1 {
-			a, err := luaFloat32Arg(args, 1)
+		arcIdx := 1
+		if _, isObj := args[0].(*scripting.Object); !isObj {
+			arcIdx = 2 // raw x, y form: arc follows the coordinates
+		}
+		if len(args) > arcIdx {
+			a, err := luaFloat32Arg(args, arcIdx)
 			if err != nil {
 				return nil, err
 			}
@@ -3612,8 +3616,12 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			return []any{false}, nil // self is always in the frontal arc, never behind it
 		}
 		arc := float64(math.Pi)
-		if len(args) > 1 {
-			a, err := luaFloat32Arg(args, 1)
+		arcIdx := 1
+		if _, isObj := args[0].(*scripting.Object); !isObj {
+			arcIdx = 2 // raw x, y form: arc follows the coordinates
+		}
+		if len(args) > arcIdx {
+			a, err := luaFloat32Arg(args, arcIdx)
 			if err != nil {
 				return nil, err
 			}
@@ -4736,7 +4744,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// when the motion resolves, else read the snapshot; see
 	// sessionCreatureIndexedValueBackend in lua_values.go.
 	registerIndexedValueMethods(methods, sessionCreatureIndexedValueBackend(s, state))
-	fields := map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "GossipMenuID": state.GossipMenuID, "NPCFlags": state.NPCFlags, "Map": state.Map, "MapId": state.Map, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Health": state.Health, "MaxHealth": state.MaxHealth, "Level": state.Level, "InWorld": true}
+	fields := map[string]any{"Name": state.Name, "GUID": state.GUID, "Entry": state.Entry, "GossipMenuID": state.GossipMenuID, "NPCFlags": state.NPCFlags, "Map": state.Map, "MapId": state.Map, "InstanceId": state.InstanceID, "X": state.X, "Y": state.Y, "Z": state.Z, "Health": state.Health, "MaxHealth": state.MaxHealth, "Level": state.Level, "InWorld": true, "CombatReach": float32(1.5)}
 	if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
 		fields["CombatReach"] = motion.combatReachOrDefault()
 		fields["PhaseMask"] = motion.PhaseMask

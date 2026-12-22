@@ -1827,8 +1827,12 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{false}, nil // self is always in the frontal arc, never behind it
 		}
 		arc := math.Pi
-		if len(args) > 1 {
-			a, err := luaFloat32Arg(args, 1)
+		arcIdx := 1
+		if _, isObj := args[0].(*scripting.Object); !isObj {
+			arcIdx = 2 // raw x, y form: arc follows the coordinates
+		}
+		if len(args) > arcIdx {
+			a, err := luaFloat32Arg(args, arcIdx)
 			if err != nil {
 				return nil, err
 			}
@@ -1876,8 +1880,12 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{true}, nil // Position::HasInArc: always have self in arc (Position.cpp:120)
 		}
 		arc := math.Pi
-		if len(args) > 1 {
-			a, err := luaFloat32Arg(args, 1)
+		arcIdx := 1
+		if _, isObj := args[0].(*scripting.Object); !isObj {
+			arcIdx = 2 // raw x, y form: arc follows the coordinates
+		}
+		if len(args) > arcIdx {
+			a, err := luaFloat32Arg(args, arcIdx)
 			if err != nil {
 				return nil, err
 			}

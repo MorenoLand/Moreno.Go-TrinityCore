@@ -10913,10 +10913,6 @@ func (s *Server) loadWaypoints(ctx context.Context, pathID uint32) []waypointPoi
 // Stepped motions are Refreshed so the TTL prune does not reap them while
 // the map is player-free.
 func (s *Server) stepPlayerFreeActiveCreatures(ctx context.Context, now time.Time) {
-	distance := float64(s.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 100.0
-	}
 	s.motionMu.Lock()
 	var all []*creatureMotion
 	for _, motions := range s.instanceCreatureMotion {
@@ -10945,6 +10941,9 @@ func (s *Server) stepPlayerFreeActiveCreatures(ctx context.Context, now time.Tim
 		seen[a] = struct{}{}
 		a.Refreshed = now
 		live = append(live, a)
+		// Active-object grid activation range (Object.cpp:1518-1532):
+		// the active creature's map range, not the continent band.
+		distance := s.gridActivationRange(a.Map)
 		for _, m := range all {
 			if m == nil || m.Health == 0 || m.PetID != 0 || m.Map != a.Map || m.InstanceID != a.InstanceID {
 				continue
@@ -11012,9 +11011,12 @@ func (s *Server) creatureSweepCenters(players []playerPos) []playerPos {
 // double-steps; pets ride updatePetRuntime and are excluded as in
 // the player-free twin. Stepped motions stamp Refreshed against
 // the TTL prune.
-func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, centers []playerPos, distance float64, now time.Time) {
+func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, centers []playerPos, now time.Time) {
 	nearCenter := func(m *creatureMotion) bool {
 		for _, c := range centers {
+			// Per-center grid activation range (Object.cpp:1518-1532):
+			// centers span maps, so the band is the center's map range.
+			distance := s.gridActivationRange(c.Map)
 			if c.Map == m.Map && c.InstanceID == m.InstanceID &&
 				math.Abs(float64(m.X-c.X)) <= distance && math.Abs(float64(m.Y-c.Y)) <= distance {
 				return true
@@ -11050,6 +11052,7 @@ func (s *Server) stepActiveCreaturesFarFromPlayers(ctx context.Context, centers 
 		seen[a] = struct{}{}
 		a.Refreshed = now
 		live = append(live, a)
+		distance := s.gridActivationRange(a.Map)
 		for _, m := range all {
 			if m == nil || m.Health == 0 || m.PetID != 0 || m.Map != a.Map || m.InstanceID != a.InstanceID {
 				continue
@@ -11098,10 +11101,6 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 	}
 	now := time.Now()
 	s.pruneCreatureMotion(ctx, now)
-	distance := float64(s.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 100.0
-	}
 	queryHead := `SELECT c.guid, c.id, c.position_x, c.position_y, c.position_z, c.orientation, c.MovementType, c.wander_distance,
 		COALESCE(NULLIF(t.speed_walk, 0), 1.0), COALESCE(NULLIF(t.speed_run, 0), 1.14286),
 		COALESCE(t.faction, 0), COALESCE(t.maxlevel, 1), COALESCE(t.unit_flags, 0), COALESCE(t.dynamicflags, 0), COALESCE(t.flags_extra, 0), COALESCE(NULLIF(t.BaseAttackTime, 0), 2000), COALESCE(NULLIF(t.RangeAttackTime, 0), 2000),
@@ -11139,6 +11138,9 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 		// normal phase (bit 0 — the motion sweep's gate) are OR'd in.
 		motionPhaseClause, motionPhaseArgs := creaturePhasePredicate("? OR c.phaseMask = 0 OR (c.phaseMask & 1) <> 0", s.creaturePhaseOverrideGUIDs(p.Map, 1), s.creaturePhaseOverrideExcludedGUIDs(p.Map, 1))
 		query := queryHead + motionPhaseClause + queryTail
+		// Player grid activation range (Object.cpp:1518-1532): the
+		// center's map range, so instance/BG sweeps reach 170/533.
+		distance := s.gridActivationRange(p.Map)
 		queryArgs := []any{p.Map, float64(p.X) - distance, float64(p.X) + distance, float64(p.Y) - distance, float64(p.Y) + distance, p.IsGM}
 		queryArgs = append(queryArgs, motionPhaseArgs...)
 		queryArgs = append(queryArgs, p.SeesHidden, p.IsDead)
@@ -11245,12 +11247,12 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 		}
 		rows.Close()
 	}
-	s.stepSummonedVehicleMotions(ctx, players, distance, now)
-	s.stepSummonedNonVehicleMotions(ctx, players, distance, now)
+	s.stepSummonedVehicleMotions(ctx, players, now)
+	s.stepSummonedNonVehicleMotions(ctx, players, now)
 	// Active motions beyond every body/viewpoint center still tick
 	// (m_activeNonPlayers, Map.cpp:859-870) — the player-free twin
 	// above only covers the zero-player case.
-	s.stepActiveCreaturesFarFromPlayers(ctx, centers, distance, now)
+	s.stepActiveCreaturesFarFromPlayers(ctx, centers, now)
 }
 
 // summonedMotionsInRange collects the temp-summon motions the DB-row sweep
@@ -11262,7 +11264,7 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 // Totems and player pets never appear here: only the summon bridge stamps
 // IsTempSummon (lua_creature_events.go), pets carry UNIT_MASK_PET instead
 // and totems run their own pulse driver.
-func (s *Server) summonedMotionsInRange(players []playerPos, distance float64) []*creatureMotion {
+func (s *Server) summonedMotionsInRange(players []playerPos) []*creatureMotion {
 	if s == nil || len(players) == 0 {
 		return nil
 	}
@@ -11275,6 +11277,7 @@ func (s *Server) summonedMotionsInRange(players []playerPos, distance float64) [
 	centers := s.creatureSweepCenters(players)
 	s.motionMu.Lock()
 	for _, p := range centers {
+		distance := s.gridActivationRange(p.Map)
 		for _, motion := range s.motionMapLocked(p.Map, p.InstanceID) {
 			if motion == nil || !motion.IsTempSummon || (motion.TransportGUID != 0 && motion.VehicleGUID == 0) {
 				continue
@@ -11307,12 +11310,12 @@ func (s *Server) summonedMotionsInRange(players []playerPos, distance float64) [
 // Refreshed so the prune does not delete an in-range summoned vehicle
 // mid-use; an out-of-range summon still prunes after 10 minutes, as
 // before. Non-vehicle summons ride stepSummonedNonVehicleMotions below.
-func (s *Server) stepSummonedVehicleMotions(ctx context.Context, players []playerPos, distance float64, now time.Time) {
+func (s *Server) stepSummonedVehicleMotions(ctx context.Context, players []playerPos, now time.Time) {
 	if s == nil || len(players) == 0 {
 		return
 	}
 	var vehicles []*creatureMotion
-	for _, motion := range s.summonedMotionsInRange(players, distance) {
+	for _, motion := range s.summonedMotionsInRange(players) {
 		if !s.isVehicleAI(motion) {
 			continue
 		}
@@ -11368,12 +11371,12 @@ func (s *Server) stepSummonedVehicleMotions(ctx context.Context, players []playe
 // summon no longer vanishes at the 10-minute prune; vehicles are
 // excluded here (they already ran above, and re-stepping them through
 // the generic step would divert them into pet AI).
-func (s *Server) stepSummonedNonVehicleMotions(ctx context.Context, players []playerPos, distance float64, now time.Time) {
+func (s *Server) stepSummonedNonVehicleMotions(ctx context.Context, players []playerPos, now time.Time) {
 	if s == nil || len(players) == 0 {
 		return
 	}
 	var summons []*creatureMotion
-	for _, motion := range s.summonedMotionsInRange(players, distance) {
+	for _, motion := range s.summonedMotionsInRange(players) {
 		if s.isVehicleAI(motion) {
 			continue
 		}
@@ -20097,10 +20100,7 @@ func (s *Server) broadcastMonsterMoveStop(mapID uint32, guid uint64, x, y, z flo
 	packet.WriteF32(z)
 	packet.WriteU32(0) // Spline ID
 	packet.WriteU8(1)  // MonsterMoveStop = 1
-	distance := s.Config.VisibilityDistanceContinents
-	if distance <= 0 {
-		distance = 150.0
-	}
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	var targets []*session
 	for sess := range s.sessions {
@@ -20159,10 +20159,7 @@ func (s *Server) broadcastMonsterMoveStopInInstance(mapID, instanceID uint32, gu
 	packet.WriteF32(z)
 	packet.WriteU32(0)
 	packet.WriteU8(1)
-	distance := s.Config.VisibilityDistanceContinents
-	if distance <= 0 {
-		distance = 150.0
-	}
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	var targets []*session
 	for sess := range s.sessions {

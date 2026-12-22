@@ -498,23 +498,91 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			}
 			dx := float64(objectFloat(object, "X")) - point[0]
 			dy := float64(objectFloat(object, "Y")) - point[1]
-			var dist float64
-			if twoDimensional {
-				dist = math.Hypot(dx, dy)
-			} else {
+			distSq := dx*dx + dy*dy
+			if !twoDimensional {
 				dz := float64(objectFloat(object, "Z")) - point[2]
-				dist = math.Sqrt(dx*dx + dy*dy + dz*dz)
+				distSq += dz * dz
 			}
 			minRange, maxRange := point[need-2], point[need-1]
 			sizefactor := float64(objectFloat(object, "CombatReach"))
 			if minRange > 0 {
 				mindist := minRange + sizefactor
-				if dist*dist < mindist*mindist {
+				if distSq < mindist*mindist {
 					return []any{false}, nil
 				}
 			}
 			maxdist := maxRange + sizefactor
-			return []any{dist*dist < maxdist*maxdist}, nil
+			return []any{distSq < maxdist*maxdist}, nil
+		}, true
+	case "IsInFront", "IsInBack":
+		// Eluna WorldObject registration (LuaFunctions.cpp:236-237):
+		// isInFront = HasInArc(arc, target), isInBack = !HasInArc(
+		// 2*pi-arc, target) (Object.cpp:1412-1420), arc default pi.
+		// This generic leg serves objects without a surface override
+		// (GO/corpse/dynamic); unit surfaces keep their live-motion
+		// bridges. Self is always in its own front arc, never behind
+		// (Position.cpp:120-123).
+		return func(_ context.Context, args []any) ([]any, error) {
+			if len(args) == 0 {
+				return nil, fmt.Errorf("target is required")
+			}
+			var tx, ty float64
+			arcIdx := 1
+			if other, ok := args[0].(*Object); ok && other != nil {
+				selfGUID, _ := objectUint64(object, "GUID")
+				otherGUID, _ := objectUint64(other, "GUID")
+				if other == object || (selfGUID != 0 && selfGUID == otherGUID) {
+					return []any{name == "IsInFront"}, nil
+				}
+				tx = float64(objectFloat(other, "X"))
+				ty = float64(objectFloat(other, "Y"))
+			} else if len(args) >= 2 {
+				x, ok := numericValue(args[0])
+				if !ok {
+					return nil, fmt.Errorf("x coordinate must be numeric")
+				}
+				y, ok := numericValue(args[1])
+				if !ok {
+					return nil, fmt.Errorf("y coordinate must be numeric")
+				}
+				tx, ty = x, y
+				arcIdx = 2
+			} else {
+				return nil, fmt.Errorf("target is required")
+			}
+			arc := math.Pi
+			if len(args) > arcIdx {
+				a, ok := numericValue(args[arcIdx])
+				if !ok {
+					return nil, fmt.Errorf("arc must be numeric")
+				}
+				arc = a
+			}
+			if name == "IsInBack" {
+				arc = 2*math.Pi - arc
+			}
+			// Position::HasInArc (Position.cpp:120-137): arc normalized
+			// to [0, 2*pi), relative angle folded to (-pi, pi],
+			// inclusive half-arc bounds.
+			// NormalizeOrientation (Position.cpp:160-166): an exact
+			// negative multiple of 2*pi yields 2*pi, not 0.
+			if arc < 0 {
+				arc = -math.Mod(-arc, 2*math.Pi) + 2*math.Pi
+			} else {
+				arc = math.Mod(arc, 2*math.Pi)
+			}
+			angle := math.Atan2(ty-float64(objectFloat(object, "Y")), tx-float64(objectFloat(object, "X"))) - float64(objectFloat(object, "Orientation"))
+			for angle > math.Pi {
+				angle -= 2 * math.Pi
+			}
+			for angle <= -math.Pi {
+				angle += 2 * math.Pi
+			}
+			inArc := angle >= -arc/2 && angle <= arc/2
+			if name == "IsInBack" {
+				return []any{!inArc}, nil
+			}
+			return []any{inArc}, nil
 		}, true
 	case "GetAngle":
 		return func(_ context.Context, args []any) ([]any, error) {

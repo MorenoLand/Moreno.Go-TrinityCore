@@ -248,7 +248,10 @@ func (s *Server) maxGameObjectVisibilityOverrideForMap(ctx context.Context, mapI
 }
 
 func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerState, includeTransportRoots bool, observer *session) (*protocol.Packet, int, error) {
-	distance := float64(s.Config.VisibilityDistanceContinents)
+	// Base range is the map range (GetVisibilityRange else-leg,
+	// Object.cpp:1541), not the continent distance: plain GOs in
+	// instances/BGs stay visible to 170/533.
+	distance := s.visibilityRangeForMap(state.Map)
 	if distance <= 0 {
 		return nil, 0, nil
 	}

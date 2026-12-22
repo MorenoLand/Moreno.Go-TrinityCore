@@ -1426,9 +1426,10 @@ RegisterAuraEvent(SPELL_LEAVE_TWILIGHT_REALM, 3, leaveTwilightRealmOnRemove)
 -- blockers: the sole cast is npc_orb_carrier::TriggerCutter (:978,
 -- entry 40081 unregistered, driven only by the unregistered
 -- controller 40146's DoAction chain), so the cast never happens in
--- Go; and the filter needs SetChannelObjectGuid (setter only,
--- lua_creature_events.go:1149, no getter) + IsInBetween (zero hits
--- in engine/ and lua_scripts/).
+-- Go. (The filter's other legs are no longer blockers:
+-- GetChannelObject is bridged and IsInBetween is twinned in
+-- boss_forgemaster_garfrost.lua; the unregistered cast chain is the
+-- sole remaining blocker.)
 
 -- C++ npc_living_infernoAI::IsSummonedBy (boss_halion.cpp:1273-1290):
 -- DoZoneInCombat + self-cast Blazing Aura 75885 triggered; on 25-man

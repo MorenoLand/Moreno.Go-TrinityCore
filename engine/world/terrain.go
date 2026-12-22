@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +55,58 @@ func creatureIsInAir(z, ground, hoverHeight float32) bool {
 	return float64(z) > float64(ground+hoverHeight+terrainGroundTolerance)+eps || float64(z) < float64(ground-terrainGroundTolerance)-eps
 }
 
+// normalizeMapCoord is Trinity::NormalizeMapCoord (GridDefines.h:
+// 208-214): clamp to +/-(MAP_HALFSIZE - 0.5).
+func normalizeMapCoord(c float32) float32 {
+	limit := terrainMapHalfSize - 0.5
+	if c > limit {
+		return limit
+	}
+	if c < -limit {
+		return -limit
+	}
+	return c
+}
+
+// updateGroundPositionZ is WorldObject::UpdateGroundPositionZ
+// (Object.cpp:1451-1456): z snaps to GetMapHeight(x, y, z) + hover
+// offset when the height resolves, else z is unchanged. The
+// collision height lifts the search origin unless z is MAX_HEIGHT
+// (Object.cpp:3661-3668); non-unit callers pass collision/hover 0.
+func (s *Server) updateGroundPositionZ(mapID uint32, x, y, z, collisionHeight, hoverOffset float32) float32 {
+	searchZ := z
+	if z != terrainMaxHeight {
+		searchZ += collisionHeight
+	}
+	if ground, ok := s.mapHeight(mapID, x, y, searchZ, true, terrainDefaultHeightSearch); ok {
+		return ground + hoverOffset
+	}
+	return z
+}
+
+// randomPointAround is WorldObject::GetRandomPoint(pos, distance,
+// ...) (Object.cpp:1422-1442): zero distance returns the anchor
+// verbatim (no clamp, no ground snap); otherwise a uniform angle
+// and a signed folded radius (two uniforms summed, >1 folds by -2,
+// scaled by distance — uniform over the disk), NormalizeMapCoord on
+// x/y, then UpdateGroundPositionZ. The Position-returning overload
+// (:1444-1449) adds only the caller's orientation, which spawn
+// callers already stamp.
+func (s *Server) randomPointAround(mapID uint32, cx, cy, cz, dist, collisionHeight, hoverOffset float32) (float32, float32, float32) {
+	if dist == 0 {
+		return cx, cy, cz
+	}
+	angle := rand.Float32() * 2 * float32(math.Pi)
+	nd := rand.Float32() + rand.Float32()
+	if nd > 1 {
+		nd -= 2
+	}
+	d := dist * nd
+	x := normalizeMapCoord(cx + d*float32(math.Cos(float64(angle))))
+	y := normalizeMapCoord(cy + d*float32(math.Sin(float64(angle))))
+	return x, y, s.updateGroundPositionZ(mapID, x, y, cz, collisionHeight, hoverOffset)
+}
+
 // updateAllowedPositionZForMotion is WorldObject::UpdateAllowedPositionZ
 // (Object.cpp:1461-1520) for a creature motion, branch-for-branch: a
 // transport passenger returns z unchanged (groundZ = z); a flyer
@@ -74,7 +127,7 @@ func (s *Server) updateAllowedPositionZForMotion(motion *creatureMotion, x, y, z
 	s.motionMu.Lock()
 	mapID, instanceID := motion.Map, motion.InstanceID
 	vehicleGUID, stampedGUID := motion.VehicleGUID, motion.TransportGUID
-	canFly := motion.CanFly || motion.Flying
+	canFly := creatureCanFlyMotion(motion) // incl. DISABLE_GRAVITY (Unit.h:1644)
 	canSwim := creatureCanSwimMotion(motion)
 	hoverOffset := float32(0)
 	if motion.Hovering {

@@ -2998,19 +2998,19 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 		}
 		return summoned
 	}
-	// randomPoint mirrors WorldObject::GetRandomPoint (Object.cpp:1422),
-	// the creature path's twin.
+	// randomPoint mirrors WorldObject::GetRandomPoint (Object.cpp:1422)
+	// for the player caster: ground snap + hover (1.0 while hovering,
+	// pathgenerator.go player-source leg) ride randomPointAround.
 	randomPoint := func(cx, cy, cz float32, dist float32) (float32, float32, float32) {
-		if dist <= 0 {
-			return cx, cy, cz
+		hover := float32(0)
+		mapID := uint32(0)
+		if s.player != nil {
+			mapID = s.player.Map
+			if s.player.Hovering {
+				hover = 1.0
+			}
 		}
-		angle := rand.Float32() * 2 * float32(math.Pi)
-		nd := rand.Float32() + rand.Float32()
-		if nd > 1 {
-			nd -= 2
-		}
-		d := dist * nd
-		return cx + d*float32(math.Cos(float64(angle))), cy + d*float32(math.Sin(float64(angle))), cz
+		return s.server.randomPointAround(mapID, cx, cy, cz, dist, terrainDefaultCollisionHeight, hover)
 	}
 	switch props.Control {
 	case summonCategoryVehicle:

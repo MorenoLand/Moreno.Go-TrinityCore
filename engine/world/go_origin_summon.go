@@ -2,8 +2,6 @@ package world
 
 import (
 	"context"
-	"math"
-	"math/rand"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -57,17 +55,10 @@ func (s *Server) serverSummonFromGameObject(ctx context.Context, obj *dynamicGam
 		summonType = uint8(tempSummonTimedDespawn)
 	}
 	origin := tempSummonOrigin{Map: obj.Map, InstanceID: obj.InstanceID, GUID: obj.GUID, X: obj.X, Y: obj.Y, Z: obj.Z, O: obj.Orientation, Phase: obj.PhaseMask, HasPhase: true}
+	// GetRandomPoint (Object.cpp:1422) for the GO caster: non-unit, so
+	// collision height and hover offset are both 0.
 	randomPoint := func(cx, cy, cz float32, dist float32) (float32, float32, float32) {
-		if dist <= 0 {
-			return cx, cy, cz
-		}
-		angle := rand.Float32() * 2 * float32(math.Pi)
-		nd := rand.Float32() + rand.Float32()
-		if nd > 1 {
-			nd -= 2
-		}
-		d := dist * nd
-		return cx + d*float32(math.Cos(float64(angle))), cy + d*float32(math.Sin(float64(angle))), cz
+		return s.randomPointAround(obj.Map, cx, cy, cz, dist, 0, 0)
 	}
 	var first *creatureMotion
 	for i := range spell.Effects {

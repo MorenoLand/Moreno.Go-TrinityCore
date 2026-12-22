@@ -2497,11 +2497,13 @@ func (s *Server) smartUpdateGOTimers(ctx context.Context, motion *creatureMotion
 // AI_INIT, JUST_CREATED, then RESPAWN when spawned by default) so
 // UPDATE/UPDATE_OOC rows and the 14 RESPAWN rows run from spawn
 // instead of waiting for a fire. The tick is proximity gated on the
-// active-creature band (Config.VisibilityDistanceContinents, default
-// 100y, the updateActiveCreatures twin): C++ only updates a GO while
-// its grid is active, so a distant GO's UPDATE rows hold their timers
-// instead of summoning or talking into an empty map. Transports gate
-// on their live spawn position the same way.
+// player's grid activation range (Object.cpp:1518-1532, the map
+// range): C++ only updates a GO while its grid is active, so a
+// distant GO's UPDATE rows hold their timers instead of summoning or
+// talking into an empty map. An active GO (m_isActive) ticks
+// regardless of player proximity (m_activeNonPlayers, Map.cpp:
+// 859-870), including with no players online. Transports gate on
+// their live spawn position the same way.
 func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 	if s == nil {
 		return
@@ -2514,18 +2516,12 @@ func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 		}
 	}
 	s.sessionsMu.RUnlock()
-	if len(players) == 0 {
-		return
-	}
-	distance := float64(s.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 100.0
-	}
 	near := func(mapID, instanceID uint32, x, y float32) bool {
 		for _, p := range players {
 			if p.Map != mapID || p.InstanceID != instanceID {
 				continue
 			}
+			distance := s.gridActivationRange(p.Map)
 			if math.Abs(float64(x-p.X)) <= distance && math.Abs(float64(y-p.Y)) <= distance {
 				return true
 			}
@@ -2537,24 +2533,25 @@ func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 		mapID      uint32
 		instanceID uint32
 		x, y       float32
+		active     bool
 	}
 	var refs []goRef
 	s.objectsMu.RLock()
 	for _, st := range s.dynamicGameObjects {
 		if st != nil {
-			refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y})
+			refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y, st.Active})
 		}
 	}
 	for _, m := range s.instanceGameObjects {
 		for _, st := range m {
 			if st != nil {
-				refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y})
+				refs = append(refs, goRef{st.GUID, st.Map, st.InstanceID, st.X, st.Y, st.Active})
 			}
 		}
 	}
 	s.objectsMu.RUnlock()
 	for _, r := range refs {
-		if !near(r.mapID, r.instanceID, r.x, r.y) {
+		if !r.active && !near(r.mapID, r.instanceID, r.x, r.y) {
 			continue
 		}
 		motion, state := s.smartStateForGO(ctx, r.mapID, r.instanceID, r.guid)

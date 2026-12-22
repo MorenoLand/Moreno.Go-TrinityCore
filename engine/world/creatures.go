@@ -1696,10 +1696,7 @@ func (s *Server) broadcastMonsterMoveMode(mapID uint32, rawGUID uint64, startX, 
 	}
 	modePacket := protocol.NewBuffer(16)
 	modePacket.WritePackedGUID(rawGUID)
-	distance := float64(s.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 150.0
-	}
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	var targets []*session
 	for sess := range s.sessions {
@@ -1783,10 +1780,7 @@ func (s *Server) broadcastMonsterMovePacketInInstance(mapID, instanceID uint32, 
 	}
 	modePacket := protocol.NewBuffer(16)
 	modePacket.WritePackedGUID(rawGUID)
-	distance := float64(s.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 150.0
-	}
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	var targets []*session
 	for sess := range s.sessions {
@@ -1841,10 +1835,7 @@ func (s *Server) broadcastMonsterMoveJumpInInstance(mapID, instanceID uint32, ra
 	}
 	modePacket := protocol.NewBuffer(16)
 	modePacket.WritePackedGUID(rawGUID)
-	distance := float64(s.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 150.0
-	}
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	var targets []*session
 	for sess := range s.sessions {
@@ -1891,10 +1882,7 @@ func (s *Server) broadcastMonsterMoveFallInInstance(mapID, instanceID uint32, ra
 	}
 	modePacket := protocol.NewBuffer(16)
 	modePacket.WritePackedGUID(rawGUID)
-	distance := float64(s.Config.VisibilityDistanceContinents)
-	if distance <= 0 {
-		distance = 150.0
-	}
+	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	var targets []*session
 	for sess := range s.sessions {

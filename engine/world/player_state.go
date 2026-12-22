@@ -5822,11 +5822,24 @@ func (s *Server) visibilityRangeForMap(mapID uint32) float64 {
 	}
 	// Zero config (unloaded/test servers) falls back to the C++ defaults
 	// so a 0 radius never silently blocks the whole fan-out.
+	// World::LoadConfigSettings clamps each configured distance to
+	// [45*RateCreatureAggro, MAX_VISIBILITY_DISTANCE] (World.cpp:
+	// 1250-1288); the zero-config default leg above stays inside it.
 	rangeOr := func(v, def float64) float64 {
-		if v > 0 {
-			return v
+		if v <= 0 {
+			v = def
 		}
-		return def
+		aggroRate := s.Config.RateCreatureAggro
+		if aggroRate <= 0 {
+			aggroRate = 1
+		}
+		if min := 45 * aggroRate; v < min {
+			v = min
+		}
+		if v > maxVisibilityDistance {
+			v = maxVisibilityDistance
+		}
+		return v
 	}
 	if s.Data != nil {
 		if entry, found, err := s.Data.Map(mapID); err == nil && found {
@@ -5839,6 +5852,16 @@ func (s *Server) visibilityRangeForMap(mapID uint32) float64 {
 		}
 	}
 	return rangeOr(s.Config.VisibilityDistanceContinents, 100)
+}
+
+// gridActivationRange is the active-object leg of
+// WorldObject::GetGridActivationRange (Object.cpp:1518-1532): an
+// active object (every player, active creatures/GOs) activates cells
+// out to the map visibility range. The cinematic max(170, map) leg
+// has no Go CinematicMgr/viewpoint twin and the inactive-creature
+// m_SightDistance leg has no per-creature field; both stay out.
+func (s *Server) gridActivationRange(mapID uint32) float64 {
+	return s.visibilityRangeForMap(mapID)
 }
 
 func canSeePlayer(observer, target *session) bool {

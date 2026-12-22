@@ -5922,21 +5922,15 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			summoned.Faction = m.Faction
 			s.motionMu.Unlock()
 		}
-		// randomPoint mirrors WorldObject::GetRandomPoint (Object.cpp:1422):
-		// uniform angle, distance folded from two uniforms (a negative
-		// distance is direction-equivalent); the ground-height fold has no
-		// Go model, so z stays at the center's height.
+		// randomPoint mirrors WorldObject::GetRandomPoint (Object.cpp:1422)
+		// for the creature caster, ground snap + hover included
+		// (randomPointAround, terrain.go).
 		randomPoint := func(cx, cy, cz float32, dist float32) (float32, float32, float32) {
-			if dist <= 0 {
-				return cx, cy, cz
+			hover := float32(0)
+			if m.Hovering {
+				hover = m.HoverHeight
 			}
-			angle := rand.Float32() * 2 * float32(math.Pi)
-			nd := rand.Float32() + rand.Float32()
-			if nd > 1 {
-				nd -= 2
-			}
-			d := dist * nd
-			return cx + d*float32(math.Cos(float64(angle))), cy + d*float32(math.Sin(float64(angle))), cz
+			return s.randomPointAround(m.Map, cx, cy, cz, dist, terrainDefaultCollisionHeight, hover)
 		}
 		// summonGuardian mirrors Spell::SummonGuardian (SpellEffects.cpp:5461):
 		// numSummons spawns at the dest (later ones randomized within 5.0),
