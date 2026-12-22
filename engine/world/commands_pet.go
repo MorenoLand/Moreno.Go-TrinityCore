@@ -184,6 +184,9 @@ func (s *session) handlePetCreateCommand(ctx context.Context) bool {
 		return true
 	}
 	s.sendDestroyObject(targetGUID, false)
+	// RemoveFromWorld (Creature.cpp:319-320): the tamed original
+	// leaves its formation group.
+	s.server.removeFormationMember(ctx, motion)
 	s.server.motionMu.Lock()
 	delete(s.server.motionMapLocked(s.player.Map, s.player.InstanceID), targetGUID)
 	s.server.motionMu.Unlock()

@@ -20,6 +20,13 @@ const flagIdleInFormation = 0x200   // GroupAIFlags::FLAG_IDLE_IN_FORMATION (Cre
 const flagMembersAssistLeader = 0x1 // GroupAIFlags::FLAG_MEMBERS_ASSIST_LEADER (CreatureGroups.h): members engage when the leader engages
 const flagLeaderAssistsMember = 0x2 // GroupAIFlags::FLAG_LEADER_ASSISTS_MEMBER (CreatureGroups.h): the leader engages when a member engages
 
+// formationGroupKey scopes CreatureGroup::_formed to one map instance:
+// the C++ group lives in Map::CreatureGroupHolder (CreatureGroups.cpp:
+// 44-68), so the same leader spawn in two instances forms independently.
+type formationGroupKey struct {
+	mapID, instanceID, leaderLow uint32
+}
+
 type formationRow struct {
 	leaderGUID uint32
 	dist       float32
@@ -47,22 +54,43 @@ func (s *Server) ensureFormationsLoaded(ctx context.Context) {
 	if s.formationLoaded {
 		return
 	}
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		// Not loaded yet: C++ loads once at World startup
+		// (World.cpp:2011) with the DB up; a nil store here is a
+		// startup-order artifact, so retry on the next use instead
+		// of latching formations off for the process.
+		return
+	}
 	s.formationLoaded = true
 	s.formationRows = make(map[uint32]formationRow)
 	s.formationLeaders = make(map[uint32][]uint32)
-	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
-		return
-	}
 	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT leaderGUID, memberGUID, dist, angle, groupAI, point_1, point_2 FROM creature_formations ORDER BY leaderGUID")
 	wide := true
 	if err != nil {
 		wide = false
 		rows, err = s.WorldStore.DB.QueryContext(ctx, "SELECT leaderGUID, memberGUID, dist, angle, groupAI FROM creature_formations ORDER BY leaderGUID")
 		if err != nil {
+			if s.Logger != nil {
+				s.Logger.Info(">>  Loaded 0 creatures in formations. DB table `creature_formations` is empty!")
+			}
 			return
 		}
 	}
 	defer rows.Close()
+	// LoadCreatureFormations (CreatureGroups.cpp:131-142): rows naming
+	// a leader or member spawn id with no creature spawn data are
+	// rejected. The spawn-id set is the GetCreatureData twin.
+	spawnIDs := make(map[uint32]bool)
+	if spawnRows, spawnErr := s.WorldStore.DB.QueryContext(ctx, "SELECT guid FROM creature"); spawnErr == nil {
+		for spawnRows.Next() {
+			var guid uint64
+			if spawnRows.Scan(&guid) == nil {
+				spawnIDs[uint32(guid)] = true
+			}
+		}
+		spawnRows.Close()
+	}
+	count := 0
 	for rows.Next() {
 		var leaderGUID, memberGUID, groupAI, point1, point2 uint64
 		var dist, angle float64
@@ -76,17 +104,38 @@ func (s *Server) ensureFormationsLoaded(ctx context.Context) {
 			continue
 		}
 		low := uint32(memberGUID)
+		if len(spawnIDs) > 0 && !spawnIDs[uint32(leaderGUID)] {
+			if s.Logger != nil {
+				s.Logger.Error("creature_formations table leader guid incorrect (not exist)", "leaderGUID", leaderGUID)
+			}
+			continue
+		}
+		if len(spawnIDs) > 0 && !spawnIDs[low] {
+			if s.Logger != nil {
+				s.Logger.Error("creature_formations table member guid incorrect (not exist)", "memberGUID", memberGUID)
+			}
+			continue
+		}
 		// LoadCreatureFormations (CreatureGroups.cpp:122-125): a leader
 		// row carries no dist/angle of its own, and a member angle is
-		// stored in degrees and read in radians.
+		// stored in degrees and read in radians. point_1/point_2 are
+		// GetUInt16 (:128).
 		followDist, followAngle := float32(dist), float32(angle)
 		if uint32(leaderGUID) == low {
 			followDist, followAngle = 0, 0
 		} else {
 			followAngle = float32(angle * math.Pi / 180)
 		}
-		s.formationRows[low] = formationRow{leaderGUID: uint32(leaderGUID), dist: followDist, angle: followAngle, groupAI: uint32(groupAI), point1: uint32(point1), point2: uint32(point2)}
-		s.formationLeaders[uint32(leaderGUID)] = append(s.formationLeaders[uint32(leaderGUID)], low)
+		// _creatureGroupMap.emplace (CreatureGroups.cpp:146): a
+		// duplicate memberGUID keeps the FIRST row (ORDER BY
+		// leaderGUID); later rows neither overwrite nor join a
+		// second leader's roster. The count still includes them
+		// (:147), like C++.
+		if _, dup := s.formationRows[low]; !dup {
+			s.formationRows[low] = formationRow{leaderGUID: uint32(leaderGUID), dist: followDist, angle: followAngle, groupAI: uint32(groupAI), point1: uint32(uint16(point1)), point2: uint32(uint16(point2))}
+			s.formationLeaders[uint32(leaderGUID)] = append(s.formationLeaders[uint32(leaderGUID)], low)
+		}
+		count++
 	}
 	// LoadCreatureFormations (CreatureGroups.cpp:148-162): a leader with
 	// no row of its own carries no formation — every row naming it drops,
@@ -101,6 +150,9 @@ func (s *Server) ensureFormationsLoaded(ctx context.Context) {
 			delete(s.formationLeaders, leader)
 		}
 	}
+	if s.Logger != nil {
+		s.Logger.Info("Loaded creatures in formations", "count", count)
+	}
 }
 
 func (s *Server) formationRowFor(memberLow uint32) (formationRow, bool) {
@@ -110,6 +162,11 @@ func (s *Server) formationRowFor(memberLow uint32) (formationRow, bool) {
 	return row, ok
 }
 
+// addFormationRow mirrors FormationMgr::AddFormationMember
+// (CreatureGroups.cpp:179-190): _creatureGroupMap.emplace keeps any
+// existing row for the member (the command's new leader is ignored
+// live when the member already has a row), and the roster gains the
+// member at most once.
 func (s *Server) addFormationRow(memberLow uint32, row formationRow) {
 	s.formationMu.Lock()
 	defer s.formationMu.Unlock()
@@ -117,27 +174,50 @@ func (s *Server) addFormationRow(memberLow uint32, row formationRow) {
 		s.formationRows = make(map[uint32]formationRow)
 		s.formationLeaders = make(map[uint32][]uint32)
 	}
+	if _, ok := s.formationRows[memberLow]; ok {
+		return
+	}
 	s.formationRows[memberLow] = row
+	for _, low := range s.formationLeaders[row.leaderGUID] {
+		if low == memberLow {
+			return
+		}
+	}
 	s.formationLeaders[row.leaderGUID] = append(s.formationLeaders[row.leaderGUID], memberLow)
+}
+
+// formationRosterContains reports live group membership: the member low
+// is on the leader's roster (CreatureGroup::_members). The info row
+// alone does not prove membership — RemoveMember never touches the
+// info map (CreatureGroups.cpp:217-223).
+func (s *Server) formationRosterContains(leaderLow, memberLow uint32) bool {
+	s.formationMu.RLock()
+	defer s.formationMu.RUnlock()
+	for _, low := range s.formationLeaders[leaderLow] {
+		if low == memberLow {
+			return true
+		}
+	}
+	return false
 }
 
 // loadFormationRow restores one creature_formations row by member spawn id
 // (FormationMgr::LoadCreatureFormations, CreatureGroups.cpp:101-135, single-row
-// form): the DB row is the authority C++'s FormationMgr info map keeps for the
-// process lifetime — RemoveMember never touches it — so a boarded-out member
-// (strip 56) re-adds from the DB on respawn instead of staying formation-less
-// for the rest of the process. Loaded like ensureFormationsLoaded —
-// degrees to radians, leader rows zeroed, orphan leaders refused —
-// with the same narrow-table fallback when point_1/point_2 are absent.
+// form) for a member the bulk loader never saw — a command-added row
+// inserted after the load, or a row the loader's spawn validation
+// skipped while the spawn table was unreadable. Loaded like
+// ensureFormationsLoaded — degrees to radians, leader rows zeroed,
+// orphan leaders refused — with the same narrow-table fallback when
+// point_1/point_2 are absent.
 func (s *Server) loadFormationRow(ctx context.Context, memberLow uint32) (formationRow, bool) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return formationRow{}, false
 	}
 	var leaderGUID, groupAI, point1, point2 uint64
 	var dist, angle float64
-	err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT leaderGUID, dist, angle, groupAI, point_1, point_2 FROM creature_formations WHERE memberGUID = ?", memberLow).Scan(&leaderGUID, &dist, &angle, &groupAI, &point1, &point2)
+	err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT leaderGUID, dist, angle, groupAI, point_1, point_2 FROM creature_formations WHERE memberGUID = ? ORDER BY leaderGUID", memberLow).Scan(&leaderGUID, &dist, &angle, &groupAI, &point1, &point2)
 	if err != nil {
-		err = s.WorldStore.DB.QueryRowContext(ctx, "SELECT leaderGUID, dist, angle, groupAI FROM creature_formations WHERE memberGUID = ?", memberLow).Scan(&leaderGUID, &dist, &angle, &groupAI)
+		err = s.WorldStore.DB.QueryRowContext(ctx, "SELECT leaderGUID, dist, angle, groupAI FROM creature_formations WHERE memberGUID = ? ORDER BY leaderGUID", memberLow).Scan(&leaderGUID, &dist, &angle, &groupAI)
 		if err != nil {
 			return formationRow{}, false
 		}
@@ -145,10 +225,8 @@ func (s *Server) loadFormationRow(ctx context.Context, memberLow uint32) (format
 	// Same loader legs as ensureFormationsLoaded (CreatureGroups.cpp:
 	// 122-125, 148-162): degrees to radians, leader rows zeroed, and a
 	// member of a leader with no row of its own loads nothing. The
-	// orphan check reads the DB, not the in-memory map, because
-	// removeFormationMember deletes boarded-out rows the C++ info map
-	// keeps, so a respawned member still re-adds while its leader is
-	// boarded out.
+	// orphan check reads the DB, not the in-memory map, so a member
+	// still re-adds while its leader is boarded out of the group.
 	followDist, followAngle := float32(dist), float32(angle)
 	if uint32(leaderGUID) == memberLow {
 		followDist, followAngle = 0, 0
@@ -159,7 +237,19 @@ func (s *Server) loadFormationRow(ctx context.Context, memberLow uint32) (format
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM creature_formations WHERE leaderGUID = ? AND memberGUID = ?", leaderGUID, leaderGUID).Scan(&leaderSelf); err != nil || leaderSelf == 0 {
 		return formationRow{}, false
 	}
-	return formationRow{leaderGUID: uint32(leaderGUID), dist: followDist, angle: followAngle, groupAI: uint32(groupAI), point1: uint32(point1), point2: uint32(point2)}, true
+	// GetCreatureData validation (CreatureGroups.cpp:131-142): the
+	// single-row reload refuses spawns the bulk loader would reject.
+	var spawnCount int
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM creature WHERE guid IN (?, ?)", leaderGUID, memberLow).Scan(&spawnCount); err == nil {
+		want := 2
+		if uint32(leaderGUID) == memberLow {
+			want = 1
+		}
+		if spawnCount < want {
+			return formationRow{}, false
+		}
+	}
+	return formationRow{leaderGUID: uint32(leaderGUID), dist: followDist, angle: followAngle, groupAI: uint32(groupAI), point1: uint32(uint16(point1)), point2: uint32(uint16(point2))}, true
 }
 
 // searchFormation mirrors Creature::SearchFormation (Creature.cpp:340-351),
@@ -214,8 +304,11 @@ func (s *Server) searchFormation(ctx context.Context, motion *creatureMotion) {
 // roster leg even though its cached info row survives (and U4 restores it on
 // respawn, when membership legitimately returns).
 func (s *Server) isLiveFormationLeader(leaderLow uint32) bool {
-	row, ok := s.formationRowFor(leaderLow)
-	if !ok || row.leaderGUID != leaderLow {
+	// IsLeader is pointer equality (CreatureGroups.h): a leader whose
+	// own info row names a different leader (nested formation) still
+	// leads its group — the loader purge only checks row presence
+	// (CreatureGroups.cpp:150), never self-naming.
+	if _, ok := s.formationRowFor(leaderLow); !ok {
 		return false
 	}
 	s.formationMu.RLock()
@@ -232,10 +325,10 @@ func (s *Server) isLiveFormationLeader(leaderLow uint32) bool {
 // (CreatureGroups.cpp:262-278): set by FormationReset(false) on the
 // leader's Motion_Initialize, cleared by FormationReset(true) when the
 // leader dies.
-func (s *Server) formationIsFormed(leaderLow uint32) bool {
+func (s *Server) formationIsFormed(mapID, instanceID, leaderLow uint32) bool {
 	s.formationMu.RLock()
 	defer s.formationMu.RUnlock()
-	return s.formationFormed != nil && s.formationFormed[leaderLow]
+	return s.formationFormed != nil && s.formationFormed[formationGroupKey{mapID, instanceID, leaderLow}]
 }
 
 // formationReset mirrors CreatureGroup::FormationReset
@@ -263,12 +356,12 @@ func (s *Server) formationReset(ctx context.Context, mapID, instanceID uint32, l
 	s.formationMu.RUnlock()
 	s.formationMu.Lock()
 	if s.formationFormed == nil {
-		s.formationFormed = make(map[uint32]bool)
+		s.formationFormed = make(map[formationGroupKey]bool)
 	}
 	if dismiss {
-		delete(s.formationFormed, leaderLow)
+		delete(s.formationFormed, formationGroupKey{mapID, instanceID, leaderLow})
 	} else {
-		s.formationFormed[leaderLow] = true
+		s.formationFormed[formationGroupKey{mapID, instanceID, leaderLow}] = true
 	}
 	s.formationMu.Unlock()
 	s.motionMu.Lock()
@@ -323,7 +416,28 @@ func (s *Server) formationMotionInitialize(ctx context.Context, motion *creature
 		s.formationReset(ctx, motion.Map, motion.InstanceID, motion.GUID, false)
 		return
 	}
-	if !s.formationIsFormed(row.leaderGUID) {
+	// A member removed from its group (vehicle boarding) has no
+	// m_formation in C++: Motion_Initialize runs the default
+	// movement, never the idle hold. The info row survives removal,
+	// so membership is the roster leg.
+	if !s.formationRosterContains(row.leaderGUID, memberLow) {
+		s.motionMu.Lock()
+		motion.FormationActive = false
+		motion.FormationIdle = false
+		motion.FormationLeadGUID = 0
+		s.motionMu.Unlock()
+		return
+	}
+	if !s.formationIsFormed(motion.Map, motion.InstanceID, row.leaderGUID) {
+		// Not formed (leader dead or never spawned): C++ runs
+		// MotionMaster()->Initialize() — a stale idle hold from
+		// before the member's death (FormationReset skips dead
+		// members) must not survive the respawn.
+		s.motionMu.Lock()
+		motion.FormationActive = false
+		motion.FormationIdle = false
+		motion.FormationLeadGUID = 0
+		s.motionMu.Unlock()
 		return
 	}
 	var leaderGUID uint64
@@ -334,6 +448,9 @@ func (s *Server) formationMotionInitialize(ctx context.Context, motion *creature
 			break
 		}
 	}
+	// MoveIdle wait-for-order: a stale FormationActive from before
+	// the death would formation-follow immediately instead.
+	motion.FormationActive = false
 	motion.FormationIdle = true
 	motion.FormationLeadGUID = leaderGUID
 	s.motionMu.Unlock()
@@ -362,50 +479,70 @@ func (s *Server) removeFormationMember(ctx context.Context, motion *creatureMoti
 		s.formationMu.Unlock()
 		return
 	}
-	delete(s.formationRows, memberLow)
+	// RemoveMember (CreatureGroups.cpp:217-223) never touches the
+	// FormationMgr info map: the row stays, so a respawn re-joins the
+	// original group through SearchFormation and a command re-add
+	// emplaces nothing. Only live roster membership ends.
 	members := s.formationLeaders[row.leaderGUID]
-	for i, low := range members {
-		if low == memberLow {
-			members = append(members[:i], members[i+1:]...)
-			break
+	kept := members[:0]
+	for _, low := range members {
+		if low != memberLow {
+			kept = append(kept, low)
 		}
 	}
-	if len(members) == 0 {
+	if len(kept) == 0 {
 		delete(s.formationLeaders, row.leaderGUID)
 		// The group object dies with its last member
 		// (FormationMgr::RemoveCreatureFromGroup, CreatureGroups.cpp:
-		// 79-94): a later respawn forms a fresh unformed group.
-		delete(s.formationFormed, row.leaderGUID)
+		// 79-94): a later respawn forms a fresh unformed group. The
+		// roster is global by leader low, so every instance's
+		// formed latch for the leader goes with it.
+		for key := range s.formationFormed {
+			if key.leaderLow == row.leaderGUID {
+				delete(s.formationFormed, key)
+			}
+		}
 	} else {
-		s.formationLeaders[row.leaderGUID] = members
+		s.formationLeaders[row.leaderGUID] = kept
 	}
 	s.formationMu.Unlock()
 	// Creature::SetFormation(nullptr) twin: the live formation state
 	// clears so the step tick stops pulling the base into formation
-	// movement (stepFormationMember keys off FormationLeadGUID).
+	// movement (stepFormationMember keys off FormationLeadGUID) and
+	// the idle hold cannot suppress its movement forever — no leader
+	// pull or dismiss will ever reach a removed member.
 	s.motionMu.Lock()
 	motion.FormationActive = false
+	motion.FormationIdle = false
 	motion.FormationLeadGUID = 0
 	s.motionMu.Unlock()
 }
 
 // memberEngagingTarget bridges CreatureGroup::MemberEngagingTarget
-// (CreatureGroups.cpp:226-255), reached via Creature::AtEngage
-// (Creature.cpp:3431-3453) — the Go call sites are the two fresh-engage
-// paths (player-damage aggro, sight acquisition). When a formation member
-// engages a target, live formation members assist per the row's GroupAI:
-// FLAG_MEMBERS_ASSIST_LEADER (0x1) makes members engage when the leader
-// engages; FLAG_LEADER_ASSISTS_MEMBER (0x2) makes the leader engage when a
-// member engages (FLAG_MEMBERS_ASSIST_MEMBER, 0x3, is both). Each assist
-// mirrors Unit::EngageWithTarget (Unit.cpp:8429-8438): a zero-threat seed
-// plus combat state, and the assisted member's AtEngage legs below.
+// (CreatureGroups.cpp:226-260), reached via Creature::AtEngage
+// (Creature.cpp:3431-3453) on a fresh engagement. When a formation
+// member engages a target, live formation members assist per the
+// engager row's GroupAI: FLAG_MEMBERS_ASSIST_LEADER (0x1) makes
+// members engage when the leader engages; FLAG_LEADER_ASSISTS_MEMBER
+// (0x2) makes the leader engage when a member engages
+// (FLAG_MEMBERS_ASSIST_MEMBER, 0x3, is both). The target is any Unit
+// in C++ — player, creature, pet, or vehicle base. Each assist is
+// Unit::EngageWithTarget (Unit.cpp:8429-8438): a zero-threat seed
+// (list-less members take plain SetInCombatWith), and a freshly
+// engaged member runs its own AtEngage + JustEngagedWith legs.
 // Assisted engages never cascade: C++'s _engaging guard
 // (CreatureGroups.cpp:229-231) blocks the recursive
-// MemberEngagingTarget, and this loop never recurses. Members already
-// fighting the same target are skipped (C++'s AddThreat is idempotent;
-// Go's explicit attack-start broadcast is not).
+// MemberEngagingTarget, and this loop never recurses. An
+// already-engaged member only gains the threat entry — no retarget,
+// no attack-start broadcast (victim reselection keeps its victim).
 func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotion, targetGUID uint64) {
 	if s == nil || motion == nil || targetGUID == 0 {
+		return
+	}
+	// A trigger runs NullCreatureAI, whose JustStartedThreateningMe /
+	// JustEnteredCombat are empty (PassiveAI.h:57-58): it never
+	// AtEngages, so it never calls MemberEngagingTarget.
+	if motion.FlagsExtra&creatureFlagExtraTrigger != 0 {
 		return
 	}
 	s.ensureFormationsLoaded(ctx)
@@ -415,6 +552,11 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 		return
 	}
 	leaderLow := row.leaderGUID
+	// AtEngage gates on GetFormation(): an engager removed from its
+	// group (vehicle boarding) assists nobody, info row or not.
+	if !s.formationRosterContains(leaderLow, memberLow) {
+		return
+	}
 	if memberLow == leaderLow {
 		if row.groupAI&flagMembersAssistLeader == 0 {
 			return
@@ -422,18 +564,27 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 	} else if row.groupAI&flagLeaderAssistsMember == 0 {
 		return
 	}
-	// IsValidAttackTarget (Object.cpp:2930) from each member's perspective:
-	// the target is always a player in Go and the engage sites already
-	// validated it for the engager, so the live essence is that the target
-	// player is still online and alive (no GM/UNATTACKABLE models in Go).
+	// Resolve the target Unit: a player session or a creature motion
+	// on the engager's map instance, alive either way.
 	targetSess := s.findSessionByGUID(targetGUID)
-	if targetSess == nil || targetSess.player == nil || targetSess.player.Health == 0 {
-		return
+	var targetVM *creatureMotion
+	if targetSess != nil && targetSess.player != nil {
+		if targetSess.player.Health == 0 || targetSess.player.Map != motion.Map || targetSess.player.InstanceID != motion.InstanceID {
+			return
+		}
+	} else {
+		targetSess = nil
+		targetVM = s.findCreatureMotion(motion.Map, motion.InstanceID, targetGUID)
+		if targetVM == nil || targetVM.Health == 0 {
+			return
+		}
 	}
 	s.formationMu.RLock()
 	memberLows := append([]uint32(nil), s.formationLeaders[leaderLow]...)
 	s.formationMu.RUnlock()
-	var engaged []*creatureMotion
+	// Collect candidate motions first: the IsValidAttackTarget
+	// friendly leg (engageFriendly) must run outside motionMu.
+	var candidates []*creatureMotion
 	s.motionMu.Lock()
 	motions := s.motionMapLocked(motion.Map, motion.InstanceID)
 	for _, low := range memberLows {
@@ -451,60 +602,136 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 		if !((!isLeader && row.groupAI&flagMembersAssistLeader != 0) || (isLeader && row.groupAI&flagLeaderAssistsMember != 0)) {
 			continue
 		}
-		if member.InCombat && member.TargetGUID == targetGUID {
+		candidates = append(candidates, member)
+	}
+	s.motionMu.Unlock()
+	friendly := make(map[*creatureMotion]bool, len(candidates))
+	for _, member := range candidates {
+		friendly[member] = s.engageFriendly(member, targetSess, targetVM)
+	}
+	var engaged []*creatureMotion
+	s.motionMu.Lock()
+	for _, member := range candidates {
+		if member.Health == 0 {
+			continue
+		}
+		// IsValidAttackTarget (Object.cpp:2930-3085) legs with Go
+		// models: raid-unit members never attack (:3055-3057), a
+		// creature target's non-attackable flag set, and the
+		// friendly-either-way leg via engageFriendly below (outside
+		// the lock it cannot run, so it is precomputed per member
+		// in the friendly map). Stealth/phase/sanctuary legs stay
+		// residual; CanBeginCombat inside creatureAddThreat covers
+		// dead/GM/phase/evading/NO_COMBAT.
+		if member.TypeFlags&creatureTypeFlagTreatAsRaidUnit != 0 || friendly[member] {
+			continue
+		}
+		if targetVM != nil && targetVM.UnitFlags&(unitFlagNotSelectable|unitFlagNonAttackable|unitFlagTaxiFlight|unitFlagNotAttackable1|unitFlagNonAttackable2) != 0 {
 			continue
 		}
 		if member.ThreatMgr == nil {
 			member.ThreatMgr = NewThreatManager(member)
 		}
-		wasInCombat := member.InCombat
-		s.creatureAddThreat(member, targetGUID, 0.0, true, targetSess, nil)
-		// CanBeginCombat refusal (GM/friendly/dead pair) leaves
-		// combat unset in C++ — no stamp, no broadcast.
+		fresh := !member.Engaged
+		s.creatureAddThreat(member, targetGUID, 0.0, true, targetSess, targetVM)
 		if !member.ThreatMgr.HasThreatEntry(targetGUID) {
+			// EngageWithTarget's list-less arm (Unit.cpp:8437):
+			// plain SetInCombatWith, with JustEnteredCombat for
+			// pet/possessed AIs. A refused CanBeginCombat pair
+			// (friendly/GM/dead) also lands here with no entry —
+			// the friendly pre-filter already removed those, and
+			// a list-less member is the remaining shape.
+			if motionCanHaveThreatList(member) || member.Evading || (targetSess != nil && sessionIsGameMasterOn(targetSess)) {
+				continue
+			}
+			if fresh {
+				creatureAtEngage(member)
+			}
+			member.InCombat = true
+			if fresh {
+				engaged = append(engaged, member)
+			}
 			continue
 		}
-		// Creature::AtEngage (Creature.cpp:3435-3436, 3446-3447) via
-		// CreatureGroup::MemberEngagingTarget (CreatureGroups.cpp:226-255)
-		// -> EngageWithTarget: each freshly engaged member dismounts and
-		// re-homes; an already-engaged member never re-fires (CreatureAI
-		// ::EngagementStart is _isEngaged-guarded), so the legs ride the
-		// pre-add engagement state.
-		if !wasInCombat {
-			creatureAtEngage(member)
+		if !fresh {
+			// Already engaged: the 0-threat entry is the whole
+			// assist (Unit.cpp:8434-8435).
+			continue
 		}
-		member.TargetGUID = targetGUID
+		creatureAtEngage(member)
+		if member.BossAI == nil {
+			member.BossAI = getBossAIForCreature(member, member.ScriptName)
+		}
+		victim := member.ThreatMgr.GetCurrentVictim()
+		if victim == 0 {
+			victim = targetGUID
+		}
+		member.TargetGUID = victim
 		member.InCombat = true
 		member.Moving = false
+		if member.BossAI != nil {
+			if targetSess != nil {
+				s.beginInstanceEncounter(member, targetSess.player)
+			}
+			member.Active = true
+			member.BossAI.OnAggro(ctx, s, member, targetGUID)
+		}
+		if !s.isVehicleAI(member) {
+			if member.AIName == "CasterAI" {
+				s.scheduleCasterAISpellEvents(ctx, member, member.TargetGUID, time.Now(), nil, false)
+			} else {
+				s.scheduleAISpellEvents(member, time.Now())
+			}
+		}
 		engaged = append(engaged, member)
 	}
 	s.motionMu.Unlock()
 	for _, member := range engaged {
-		// CreatureAI::UpdateVictim (CreatureAI.cpp:251-257): only a
-		// non-passive member's AI calls AttackStart -> Unit::Attack, the
-		// sole sender of SMSG_ATTACK_START (Unit.cpp:5694/5748) and the
-		// AI_REACTION_HOSTILE reaction (Unit.cpp:5734-5737).
-		// CreatureGroup::MemberEngagingTarget (CreatureGroups.cpp:226-255)
-		// engages via Unit::EngageWithTarget (Unit.cpp:8429-8438), which
-		// sends neither — a passive member engages silently (combat state +
-		// threat, cleared by the step tick's passive arm) and must not
-		// broadcast attack packets.
-		if isCreaturePassive(member) {
-			continue
+		// JustEngagedWith legs (Creature.cpp:3450): Lua enter-combat,
+		// AICOND_AGGRO spells, SmartAI interrupt + aggro event — the
+		// same set triggerCreatureAggro fires for the engager. The
+		// assisted member's own formation leg is the _engaging
+		// recursion C++ blocks, so it does not fire here.
+		if targetSess != nil {
+			markPlayerInCombat(ctx, targetSess, member.GUID)
 		}
-		s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, member.GUID, 2)
-		startPkt := buildAttackStart(member.GUID, targetGUID)
-		_ = targetSess.write(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, true)
-		s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, motion.Map, motion.InstanceID, member.X, member.Y, member.Z, targetSess)
+		// CreatureAI::UpdateVictim (CreatureAI.cpp:251-257): only a
+		// non-passive member's AI calls AttackStart, the sole sender
+		// of SMSG_ATTACK_START and the AI_REACTION_HOSTILE reaction.
+		// EngageWithTarget sends neither — a passive member engages
+		// silently and must not broadcast attack packets.
+		if !isCreaturePassive(member) {
+			s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, member.GUID, 2)
+			startPkt := buildAttackStart(member.GUID, targetGUID)
+			if targetSess != nil {
+				_ = targetSess.write(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, true)
+				s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, motion.Map, motion.InstanceID, member.X, member.Y, member.Z, targetSess)
+			} else {
+				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, motion.Map, motion.InstanceID, member.X, member.Y, member.Z, member.PhaseMask)
+			}
+		}
+		var target any
+		if targetSess != nil {
+			target = targetSess.luaPlayer()
+		} else if found := s.findPlayer(targetGUID); found != nil {
+			target = found
+		}
+		s.fireCreatureLuaEvent(ctx, member, scripting.CreatureEventOnEnterCombat, target)
+		if !s.isVehicleAI(member) {
+			s.castAggroConditionSpells(ctx, member, targetGUID)
+			if member.AIName == "SmartAI" {
+				for _, arm := range s.interruptCreatureNonMeleeCasts(member) {
+					s.sendCreatureInterruptPackets(member, arm)
+				}
+				s.smartProcessEvents(ctx, member, smartEventAggro, targetGUID, 0, 0)
+			}
+		}
+	}
+	if targetSess != nil && len(engaged) > 0 {
+		targetSess.sendPlayerUpdate()
 	}
 }
 
-// formationLeaderStartedMoving mirrors CreatureGroup::LeaderStartedMoving
-// (CreatureGroups.cpp:280-295), reached via Creature::SignalFormationMovement
-// (Creature.cpp:362-369) from the point/wander/waypoint generators. After a
-// leader launches an idle-path leg, each live member row with
-// FLAG_IDLE_IN_FORMATION whose creature is alive and not engaged joins
-// formation movement (MoveFormation). The slot angle is inverted
 // canFormationLeaderStartMoving mirrors CreatureGroup::CanLeaderStartMoving
 // (CreatureGroups.cpp:298-308) via Creature::IsFormationLeaderMoveAllowed
 // (Creature.cpp:372-378): a formation leader may start its waypoint leg only
@@ -546,6 +773,14 @@ func (s *Server) canFormationLeaderStartMoving(ctx context.Context, motion *crea
 			returningHome := m.Evading
 			if m.Moving && time.Now().Before(m.MoveEnds) && m.ScriptMoveType != 0 {
 				returningHome = m.ScriptMoveType == movementGeneratorHome
+			}
+			// A deferred script move is already the current
+			// generator in C++ (MoveHome/MovePoint install at
+			// once; only the spline launch defers): a pending
+			// home leg blocks the leader, a pending point leg
+			// (escort return) does not.
+			if m.PendingScriptMove {
+				returningHome = m.PendingScriptMoveType == movementGeneratorHome
 			}
 			if m.Health > 0 && (creatureIsEngaged(m) || returningHome) {
 				return false
@@ -600,7 +835,15 @@ func (s *Server) formationLeaderStartedMoving(ctx context.Context, motion *creat
 				break
 			}
 		}
-		if member == nil || member.Health == 0 || member.InCombat || member.FormationActive {
+		// IsEngaged is the AI latch (Creature.cpp:3424-3429), not
+		// InCombat: an engaged-but-out-of-combat member is skipped.
+		// There is no already-in-formation skip in effect in C++:
+		// MoveFormation lands in the DEFAULT slot, which never sets
+		// UNIT_STATE_FOLLOW_FORMATION, so every signal replaces the
+		// member's formation generator — angle/dist/points re-stamp
+		// from the row (undoing the waypoint flip) and the move
+		// re-plans below.
+		if member == nil || member.Health == 0 || creatureIsEngaged(member) {
 			continue
 		}
 		member.FormationActive = true

@@ -178,25 +178,40 @@ func (s *session) handleNPCAddFormation(ctx context.Context, args []string) bool
 	server := s.server
 	// C++ checks the selected creature, then GetFormation() on the live
 	// creature (cs_npc triage L9): the live-motion check precedes the
-	// loaded-row check, so a creature with no live motion is not reported
-	// as already grouped from a stale row.
+	// membership check, so a creature with no live motion is not
+	// reported as already grouped from a stale row. GetSpawnId() must
+	// be nonzero (cs_npc.cpp:1236): a temp summon (dynamic low) has
+	// no spawn id and is refused.
 	member := s.findCreatureMotion(s.selection)
-	if member == nil {
+	if member == nil || member.IsTempSummon || memberLow >= 2000000 {
 		s.sendSysMessage("Select a creature first.")
 		return true
 	}
-	if row, ok := server.formationRowFor(memberLow); ok {
+	server.ensureFormationsLoaded(ctx)
+	if row, ok := server.formationRowFor(memberLow); ok && server.formationRosterContains(row.leaderGUID, memberLow) {
 		s.sendSysMessage(fmt.Sprintf("Selected creature is already member of group %d", row.leaderGUID))
 		return false
 	}
-	followAngle := (math.Atan2(float64(s.player.Y-member.Y), float64(s.player.X-member.X)) - float64(s.player.Orientation)) * 180.0 / math.Pi
-	followDist := math.Hypot(float64(s.player.X-member.X), float64(s.player.Y-member.Y))
-	if _, err := server.WorldStore.DB.ExecContext(ctx, "INSERT INTO creature_formations (leaderGUID, memberGUID, dist, angle, groupAI) VALUES (?, ?, ?, ?, ?)", uint32(leaderGUID), memberLow, float32(followAngle), float32(followDist), 0); err != nil {
-		s.sendSysMessage("Failed to store the formation row.")
-		return true
+	// GetAbsoluteAngle is NormalizeOrientation(atan2) in [0, 2pi)
+	// (Position.h:126-131) minus the player's orientation.
+	absoluteAngle := math.Atan2(float64(s.player.Y-member.Y), float64(s.player.X-member.X))
+	if absoluteAngle < 0 {
+		absoluteAngle += 2 * math.Pi
 	}
-	server.ensureFormationsLoaded(ctx)
+	followAngle := (absoluteAngle - float64(s.player.Orientation)) * 180.0 / math.Pi
+	followDist := math.Hypot(float64(s.player.X-member.X), float64(s.player.Y-member.Y))
+	// AddFormationMember + SearchFormation run before the async DB
+	// execute and the success message is unconditional
+	// (cs_npc.cpp:1258-1268): a failed insert still joins the live
+	// group. When the member already has an info row (removed from
+	// its group earlier), emplace keeps the original row and
+	// SearchFormation re-joins the original group — the new
+	// leaderGUID only lands in the DB row.
 	server.addFormationRow(memberLow, formationRow{leaderGUID: uint32(leaderGUID), dist: float32(followDist), angle: float32(followAngle)})
+	server.searchFormation(ctx, member)
+	if server.WorldStore != nil && server.WorldStore.DB != nil {
+		_, _ = server.WorldStore.DB.ExecContext(ctx, "INSERT INTO creature_formations (leaderGUID, memberGUID, dist, angle, groupAI) VALUES (?, ?, ?, ?, ?)", uint32(leaderGUID), memberLow, float32(followAngle), float32(followDist), 0)
+	}
 	s.sendSysMessage(fmt.Sprintf("Creature %d added to formation with leader %d", memberLow, uint32(leaderGUID)))
 	return true
 }

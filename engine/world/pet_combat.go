@@ -12314,6 +12314,7 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 	// NO_INITIAL_AGGRO gates here) and refined in the threat block
 	// below with the true pre-damage engagement state.
 	threatGated := s.spellDamageStep1Gate(spellID, false)
+	formationFreshEngage := false
 	// Reflect return trip: EffectHealthLeech runs in the effect dispatch
 	// (DoProcessTargetContainer, Spell.cpp:3555-3566) ahead of
 	// DoDamageAndTriggers, so the pet heals for the damage it is about
@@ -12448,6 +12449,7 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 			// fire them, since InCombat is already true by then.
 			if !wasInCombat && !step1Gate {
 				creatureAtEngage(targetMotion)
+				formationFreshEngage = true
 			}
 			consumeKillCommandStack(caster)
 			// Unit::DealDamage (Unit.cpp:915-924): rage from damage received;
@@ -12496,6 +12498,11 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		// The step-1 gate skips victim engagement
 		// (ThreatManager.cpp:311-317) — without this guard the tail
 		// aggro call would re-engage a victim C++ leaves unengaged.
+		if formationFreshEngage {
+			// AtEngage's formation leg (Creature.cpp:3451-3452);
+			// the engage target is the pet caster, not its owner.
+			s.server.memberEngagingTarget(ctx, targetMotion, caster.GUID)
+		}
 		if !threatGated {
 			s.server.triggerCreatureAggro(ctx, targetMotion.GUID, caster.OwnerGUID, true)
 			s.server.engageAttackedTargetOwner(ctx, targetMotion.GUID, caster.GUID)

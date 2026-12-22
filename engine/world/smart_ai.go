@@ -1277,6 +1277,24 @@ func (s *Server) smartReset(ctx context.Context, motion *creatureMotion) {
 // smartJustReachedHome is SmartAI::JustReachedHome (SmartAI.cpp:542-545):
 // OnReset, then the SMART_EVENT_REACHED_HOME events fire.
 func (s *Server) smartJustReachedHome(ctx context.Context, motion *creatureMotion) {
+	// SmartAI::JustReachedHome (SmartAI.cpp:547-559): a formed
+	// non-leader member waits idle for the leader's order
+	// (MoveIdle) instead of resuming its own legs; an unformed
+	// member's idle hold clears.
+	if motion != nil {
+		memberLow := uint32(motion.GUID & 0x00FFFFFF)
+		if row, ok := s.formationRowFor(memberLow); ok && row.leaderGUID != memberLow && s.formationRosterContains(row.leaderGUID, memberLow) {
+			formed := s.formationIsFormed(motion.Map, motion.InstanceID, row.leaderGUID)
+			s.motionMu.Lock()
+			if formed {
+				motion.FormationActive = false
+				motion.FormationIdle = true
+			} else {
+				motion.FormationIdle = false
+			}
+			s.motionMu.Unlock()
+		}
+	}
 	s.smartReset(ctx, motion)
 	s.smartProcessEvents(ctx, motion, smartEventReachedHome, 0, 0, 0)
 }

@@ -28538,6 +28538,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 		// NO_INITIAL_AGGRO gates here) and refined in the threat block
 		// below with the true pre-damage engagement state.
 		threatGated := s.spellDamageStep1Gate(spellID, false)
+		var formationEngageMotion *creatureMotion
 		if motion != nil {
 			// Unit::DealDamage (Unit.cpp:701-704): the AI hooks fired above
 			// on the mutable damage ahead of the tap/health/threat/rage
@@ -28635,6 +28636,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			// InCombat is already true by then.
 			if !wasInCombat && !step1Gate {
 				creatureAtEngage(motion)
+				formationEngageMotion = motion
 			}
 			motion.Moving = true
 		}
@@ -28654,6 +28656,12 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 		// The step-1 gate skips victim engagement
 		// (ThreatManager.cpp:311-317) — without this guard the tail
 		// aggro call would re-engage a victim C++ leaves unengaged.
+		// AtEngage's formation leg (Creature.cpp:3451-3452): the
+		// pre-stamped InCombat defeats the tail trigger's fresh
+		// check, so a fresh spell engage assists here.
+		if formationEngageMotion != nil {
+			s.server.memberEngagingTarget(ctx, formationEngageMotion, s.playerGUID)
+		}
 		if !threatGated {
 			s.server.triggerCreatureAggro(ctx, target.GUID, s.playerGUID, true)
 		}
@@ -54586,6 +54594,7 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 		// NO_INITIAL_AGGRO gates here) and refined in the threat block
 		// below with the true pre-damage engagement state.
 		dotThreatGated := s.spellDamageStep1Gate(aura.SpellID, false)
+		var formationEngageMotion *creatureMotion
 		if motion != nil {
 			// Unit::DealDamage tap block (Unit.cpp:872-876); the
 			// attribution resolves through tickTapAttribution (see the
@@ -54671,6 +54680,7 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 			// since InCombat is already true by then.
 			if !wasInCombat && !step1Gate {
 				creatureAtEngage(motion)
+				formationEngageMotion = motion
 			}
 			motion.Moving = true
 		}
@@ -54690,6 +54700,9 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 			threatGUID := s.playerGUID
 			if s.player == nil {
 				threatGUID = aura.CasterGUID
+			}
+			if formationEngageMotion != nil {
+				s.server.memberEngagingTarget(ctx, formationEngageMotion, threatGUID)
 			}
 			s.server.triggerCreatureAggro(ctx, target.GUID, threatGUID, true)
 		}

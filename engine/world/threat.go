@@ -3310,6 +3310,7 @@ func (s *Server) engageWithTargetBare(ctx context.Context, motion *creatureMotio
 		}
 		s.creatureAddThreat(motion, targetGUID, 0.0, true, sess, vm)
 	}
+	freshEngage := !motion.Engaged
 	if !motion.InCombat {
 		creatureAtEngage(motion)
 	}
@@ -3321,6 +3322,11 @@ func (s *Server) engageWithTargetBare(ctx context.Context, motion *creatureMotio
 		vm.InCombat = true
 	}
 	s.motionMu.Unlock()
+	// Creature::AtEngage's formation leg (Creature.cpp:3451-3452)
+	// fires on the fresh engagement.
+	if freshEngage {
+		s.memberEngagingTarget(ctx, motion, targetGUID)
+	}
 	if sess != nil {
 		markPlayerInCombat(ctx, sess, motion.GUID)
 		sess.sendPlayerUpdate()

@@ -8937,6 +8937,11 @@ func (s *Server) creatureEffectCharge(ctx context.Context, m *creatureMotion, sp
 		mapID, instanceID, phase, transportGUID := m.Map, m.InstanceID, m.PhaseMask, m.TransportGUID
 		s.motionMu.Unlock()
 		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, m.GUID, destX, destY, tz, phase, transportGUID)
+		// The PointMovementGenerator DoInitialize signals formation
+		// movement at launch (PointMovementGenerator.cpp:78); the
+		// snap is the launch here. The prepath arm above stays
+		// silent (EVENT_CHARGE_PREPATH early-return, :51-56).
+		s.formationLeaderStartedMoving(ctx, m, time.Now())
 		// MoveCharge (MotionMaster.cpp:698) runs a PointMovementGenerator
 		// spline whose arrival finalizes as AI()->MovementInform(
 		// POINT_MOTION_TYPE, EVENT_CHARGE) (PointMovementGenerator.cpp:153-163,
@@ -9025,12 +9030,14 @@ func (s *Server) creatureEffectChargeDest(ctx context.Context, m *creatureMotion
 	if s == nil || m == nil || !hasDest {
 		return
 	}
-	_ = ctx
 	s.motionMu.Lock()
 	m.X, m.Y, m.Z = dx, dy, dz
 	mapID, instanceID, phase, transportGUID := m.Map, m.InstanceID, m.PhaseMask, m.TransportGUID
 	s.motionMu.Unlock()
 	s.broadcastMonsterMoveStopInInstance(mapID, instanceID, m.GUID, dx, dy, dz, phase, transportGUID)
+	// MoveCharge's PointMovementGenerator signals formation
+	// movement at launch (PointMovementGenerator.cpp:78).
+	s.formationLeaderStartedMoving(ctx, m, time.Now())
 	// MoveCharge (MotionMaster.cpp:698) runs a PointMovementGenerator
 	// spline, whose ticks land in UpdateSplinePosition ->
 	// UpdatePosition -> CreatureRelocation (Map.cpp:1136), so a

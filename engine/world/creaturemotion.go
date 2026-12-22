@@ -4029,13 +4029,20 @@ func (s *Server) unloadTransportCreatureMotions(mapID uint32, transportGUID uint
 	if s == nil || len(passengers) == 0 || transportGUID == 0 {
 		return
 	}
+	var removed []*creatureMotion
 	s.motionMu.Lock()
-	defer s.motionMu.Unlock()
 	for _, passenger := range passengers {
 		key := creatureWorldGUID(passenger.GUID, passenger.Entry)
 		if motion := s.motionMapLocked(mapID, passenger.InstanceID)[key]; motion != nil && motion.Map == mapID && motion.InstanceID == passenger.InstanceID && motion.TransportGUID == transportGUID {
 			delete(s.motionMapLocked(mapID, passenger.InstanceID), key)
+			removed = append(removed, motion)
 		}
+	}
+	s.motionMu.Unlock()
+	// RemoveFromWorld (Creature.cpp:319-320): an unloaded passenger
+	// leaves its formation group.
+	for _, motion := range removed {
+		s.removeFormationMember(context.Background(), motion)
 	}
 }
 
@@ -7949,6 +7956,9 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 	}
 	if !s.launchCreaturePolySpline(motion, points, walk, movementGeneratorRandom, 0, false, speed, now, 0) {
 		motion.WaitUntil = now.Add(wait)
+		// SetRandomLocation signals after Launch even when spline
+		// validation fails (RandomMovementGenerator.cpp:175-186).
+		s.formationLeaderStartedMoving(ctx, motion, now)
 		return false
 	}
 	motion.MoveHeading = heading
@@ -8024,8 +8034,15 @@ func (s *Server) repathCreatureSpeedPendingIfDue(ctx context.Context, motion *cr
 	// mid-flight), so the node index never advances here. The spline half is the
 	// refresh rescale (see above); the formation signal re-issues.
 	if motion.WaypointSpeedUpdatePending && motion.MoveType == 2 && motion.ScriptMoveType == 0 {
-		motion.WaypointSpeedUpdatePending = false
-		s.formationLeaderStartedMoving(ctx, motion, now)
+		// The relaunch goes through StartMove(owner, true)
+		// (WaypointMovementGenerator.cpp:177-178), which re-checks
+		// the formation gate (:273): a member engaged or returning
+		// home blocks the relaunch and its signal; the pending
+		// flag stays for the next tick's retry.
+		if s.canFormationLeaderStartMoving(ctx, motion) {
+			motion.WaypointSpeedUpdatePending = false
+			s.formationLeaderStartedMoving(ctx, motion, now)
+		}
 	}
 	// PointMovementGenerator::DoUpdate (PointMovementGenerator.cpp:112-114): the
 	// pending flag re-launches the stored destination while the spline is still in
@@ -8578,6 +8595,13 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	}
 	if speed < 0.001 {
 		s.motionMu.Unlock()
+		// PointMovementGenerator::DoInitialize (:76-78) and
+		// RandomMovementGenerator::SetRandomLocation (:175-186)
+		// signal formation movement unconditionally after Launch,
+		// even when spline validation fails on speed.
+		if moveType == movementGeneratorPoint || moveType == movementGeneratorRandom {
+			s.formationLeaderStartedMoving(context.Background(), motion, time.Now())
+		}
 		return false
 	}
 	// MoveSplineInit::Launch caps the velocity (capSplineVelocity); the
@@ -8677,7 +8701,11 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 				// Generator::DoInitialize :78, DoUpdate relaunch :126).
 				// Home legs never signal. formationLeaderStartedMoving
 				// takes motionMu, so this runs after the unlock.
-				if moveType == movementGeneratorPoint {
+				// A script MoveRandom installs a
+				// RandomMovementGenerator (MotionMaster.cpp:
+				// 575-582) whose SetRandomLocation signals the
+				// same way (:186).
+				if moveType == movementGeneratorPoint || moveType == movementGeneratorRandom {
 					s.formationLeaderStartedMoving(context.Background(), motion, now)
 				}
 				return true
@@ -8735,9 +8763,10 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, phase, transportGUID, flying, animTier, false)
 	// Creature::SignalFormationMovement (Creature.cpp:362-369): the point
-	// arm signals here too (PointMovementGenerator::DoInitialize :78);
-	// Home legs never signal.
-	if moveType == movementGeneratorPoint {
+	// arm signals here too (PointMovementGenerator::DoInitialize :78),
+	// and a script MoveRandom's RandomMovementGenerator signals on
+	// launch (RandomMovementGenerator.cpp:186); Home legs never signal.
+	if moveType == movementGeneratorPoint || moveType == movementGeneratorRandom {
 		s.formationLeaderStartedMoving(context.Background(), motion, now)
 	}
 	return true
@@ -18462,6 +18491,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// the atomic-spline model cannot express (documented delta; the 1200ms
 	// interval re-check picks it up on the next tick).
 	if motion.FormationActive && !motion.InCombat {
+		// Engaged-but-out-of-combat (CombatStop window): the chase
+		// generator still owns the member in C++, so the formation
+		// leg neither steps nor falls through to wander.
+		if creatureIsEngaged(motion) {
+			return
+		}
 		if s.stepFormationMember(ctx, motion, now) {
 			return
 		}
