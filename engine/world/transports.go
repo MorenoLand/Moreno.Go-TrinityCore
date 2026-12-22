@@ -643,6 +643,13 @@ func (s *Server) loadTransportPassengers(ctx context.Context, transport *contine
 			rows.Close()
 		}
 	}
+	// LoadStaticPassengers (Transport.cpp:533-552) reads the grid
+	// store (GetMapObjectGuids(mapID, GetSpawnMode())), which
+	// AddCreatureToGrid/AddGameobjectToGrid populate only for rows
+	// whose spawnMask carries the spawn-mode bit and that are not
+	// game-event or pool managed (ObjectMgr.cpp:2089,2239-2240,
+	// 2385,2545-2546). Strict bit test: mask 0 is never gridded.
+	spawnModeBit := uint32(1) << s.spellDifficultyMode(transport.Spawn.Map, transport.InstanceID)
 	creatures, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.position_x, c.position_y, c.position_z, c.orientation,
 		COALESCE(NULLIF(c.modelid, 0), NULLIF(t.modelid1, 0), 1), t.faction, t.npcflag, t.unit_flags, t.dynamicflags,
 		t.maxlevel, c.curhealth, t.RegenHealth, c.curmana, t.scale, t.HoverHeight, t.speed_walk, t.speed_run, t.BaseAttackTime, t.RangeAttackTime,
@@ -653,7 +660,9 @@ func (s *Server) loadTransportPassengers(ctx context.Context, transport *contine
 		LEFT JOIN creature_addon AS ca ON ca.guid = c.guid
 		LEFT JOIN creature_template_addon AS cta ON cta.entry = c.id
 		LEFT JOIN creature_equip_template AS eq ON eq.CreatureID = c.id AND c.equipment_id != 0 AND eq.ID = c.equipment_id
-		WHERE c.map = ? ORDER BY c.guid`, transport.TransportMapID)
+		LEFT JOIN game_event_creature AS gec ON gec.guid = c.guid
+		LEFT JOIN pool_members AS pm ON pm.type = 0 AND pm.spawnId = c.guid
+		WHERE c.map = ? AND (c.spawnMask & ?) <> 0 AND gec.guid IS NULL AND pm.spawnId IS NULL ORDER BY c.guid`, transport.TransportMapID, spawnModeBit)
 	creaturesLoaded := err == nil
 	if err == nil {
 		for creatures.Next() {
@@ -680,7 +689,9 @@ func (s *Server) loadTransportPassengers(ctx context.Context, transport *contine
 		FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
 		LEFT JOIN gameobject_addon AS ga ON ga.guid = g.guid
-		WHERE g.map = ? ORDER BY g.guid`, transport.TransportMapID)
+		LEFT JOIN game_event_gameobject AS geg ON geg.guid = g.guid
+		LEFT JOIN pool_members AS pm ON pm.type = 1 AND pm.spawnId = g.guid
+		WHERE g.map = ? AND (g.spawnMask & ?) <> 0 AND geg.guid IS NULL AND pm.spawnId IS NULL ORDER BY g.guid`, transport.TransportMapID, spawnModeBit)
 	objectsLoaded := err == nil
 	if err == nil {
 		for objects.Next() {
@@ -800,6 +811,35 @@ type transportNodeFire struct {
 	eventID    uint32
 }
 
+// enableMovement is Transport::EnableMovement (Transport.cpp:
+// 563-569): a pure _pendingStop latch, gated on canBeStopped; the
+// freeze/resume itself happens in advance at the stop frame.
+func (t *continentTransport) enableMovement(enabled bool) {
+	if t == nil || !t.CanBeStopped {
+		return
+	}
+	t.PendingStop = !enabled
+}
+
+// enableTransportMovement resolves a transport by any of its GUID
+// forms and applies EnableMovement under transportMu.
+func (s *Server) enableTransportMovement(guid uint64, enabled bool) {
+	if s == nil || guid == 0 {
+		return
+	}
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	for _, candidate := range s.transports {
+		if candidate == nil {
+			continue
+		}
+		if guid == uint64(candidate.Spawn.GUID) || guid == transportGUID(candidate.Spawn.GUID) || guid == gameObjectGUID(candidate.Spawn.GUID, candidate.Spawn.Entry) {
+			candidate.enableMovement(enabled)
+			return
+		}
+	}
+}
+
 func (t *continentTransport) updatePosition() {
 	if t == nil || t.Path == nil {
 		return
@@ -861,6 +901,21 @@ func (t *continentTransport) advance(now time.Time) (bool, []transportNodeFire, 
 		// do not advance (IsMoving false, _pendingStop set).
 		if snap, ok := t.pendingStopSnap(oldProgress, candidate); ok {
 			if snap == oldProgress && t.Spawn.State == GameObjectStateReady {
+				// MoveToNextWaypoint re-arm (Transport.cpp:571-581):
+				// the frame-0 arrival is untriggered on the first
+				// Update even when a pending stop freezes the
+				// transport at progress 0 before any advance.
+				if oldProgress == 0 {
+					var zero []transportNodeFire
+					for i := range t.Path.frames {
+						if t.Path.frames[i].arrival == 0 && t.Path.frames[i].point.ArrivalEventID != 0 {
+							zero = append(zero, transportNodeFire{guid: transportGUID(t.Spawn.GUID), mapID: t.Spawn.Map, instanceID: t.InstanceID, eventID: t.Path.frames[i].point.ArrivalEventID})
+						}
+					}
+					if len(zero) > 0 {
+						return false, zero, false
+					}
+				}
 				return false, nil, false
 			}
 			t.PathProgress = snap
@@ -870,7 +925,11 @@ func (t *continentTransport) advance(now time.Time) (bool, []transportNodeFire, 
 			if snap > oldProgress {
 				events = t.crossedNodeEvents(oldProgress, snap)
 			}
-			return true, events, t.Path.crossedSameMapTeleport(oldProgress, snap)
+			// A snap-back (EnableMovement(false) mid-stop) moves
+			// progress backwards; crossedSameMapTeleport would
+			// read that as a period wrap and spuriously teleport
+			// passengers. Events already carry the snap>old guard.
+			return true, events, snap > oldProgress && t.Path.crossedSameMapTeleport(oldProgress, snap)
 		}
 	}
 	t.PathProgress = candidate
@@ -1015,6 +1074,7 @@ func (s *Server) updateContinentTransports(now time.Time) {
 	for _, fire := range nodeFires {
 		s.gameObjectEventInform(context.Background(), fire.mapID, fire.instanceID, fire.guid, fire.eventID, 0)
 	}
+	s.teleportStrandedTransportPassengers()
 	s.expireTransportSummons(now)
 }
 
@@ -1970,7 +2030,15 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			// the UpdatePassengerPositions skip; the update block
 			// below still runs.
 			vehicleRiders = append(vehicleRiders, sess)
-		} else if sess.player.TransportGUID == rawGUID && change.OldSpawn.Map == change.Spawn.Map && !sess.nearTeleportPending && !sess.farTeleportPending {
+		} else if sess.player.TransportGUID == rawGUID && change.OldSpawn.Map == change.Spawn.Map && sess.player.Map == change.Spawn.Map && ((!sess.nearTeleportPending && !sess.farTeleportPending) || (change.Teleported && sess.player.VehicleGUID == 0)) {
+			// UpdatePassengerPositions map gate (Transport.cpp:
+			// 698-699): a passenger still on another map (missed
+			// the cross-map tick) is never coordinate-rewritten
+			// here; teleportStrandedTransportPassengers re-drives
+			// it. TeleportTransport's same-map arm (:627-642) has
+			// no IsBeingTeleported gate, so a pending direct
+			// passenger still gets the teleport packet; the
+			// silent-relocate arm keeps the pending skip.
 			// Transport::UpdatePassengerPositions (Transport.cpp:724-727)
 			// skips vehicle riders: the vehicle is relocated as a
 			// transport passenger and RelocatePassengers moves its
@@ -2003,6 +2071,10 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 				// passenger's fall info to the relocated position so a later
 				// FALL_LAND measures from here, not from the boarding position.
 				sess.lastFallZ, sess.lastFallTime = z, 0
+				// PlayerRelocation (Transport.cpp:727) zone/area +
+				// duel-bounds legs, mirroring relocatePassengers.
+				sess.updateZoneAndArea(context.Background(), false)
+				sess.checkDuelBounds()
 				dx, dy := float64(x-sess.lastStreamX), float64(y-sess.lastStreamY)
 				if dx*dx+dy*dy > 30*30 {
 					stream = append(stream, sess)
@@ -2175,6 +2247,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			passenger.session.player.TransportGUID = 0
 			passenger.session.player.TransportX, passenger.session.player.TransportY, passenger.session.player.TransportZ, passenger.session.player.TransportO = 0, 0, 0, 0
 			passenger.session.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
+			passenger.session.lastFallZ, passenger.session.lastFallTime = passenger.session.player.Z, 0
 		}
 	}
 	// Same-map teleport-frame passengers (arm above): the near branch
@@ -2230,6 +2303,7 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			passenger.session.player.TransportGUID = 0
 			passenger.session.player.TransportX, passenger.session.player.TransportY, passenger.session.player.TransportZ, passenger.session.player.TransportO = 0, 0, 0, 0
 			passenger.session.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
+			passenger.session.lastFallZ, passenger.session.lastFallTime = passenger.session.player.Z, 0
 		}
 	}
 	// Deferred vehicle riders (same-map arm above): relocate through the
@@ -2275,5 +2349,58 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 	}
 	for _, sess := range stream {
 		sess.streamNearbyObjects(context.Background())
+	}
+}
+
+// teleportStrandedTransportPassengers is the DelayedTeleportTransport
+// latch (Transport.cpp:650-690, _delayedTeleport): the cross-map arm
+// in broadcastTransportMovement fires only on the map-change tick and
+// only for worldReady, non-pending sessions, so a passenger who was
+// logging in or mid-teleport that tick was never re-driven and (with
+// the UpdatePassengerPositions map gate) would strand on the origin
+// map with a live transport stamp. C++ processes the whole passenger
+// set when the latch runs regardless of per-passenger state; this
+// sweep re-drives any direct passenger whose transport now sails
+// another map, every tick, until it lands or detaches. Far-pending
+// sessions are left alone (their ack completes the crossing or the
+// next sweep catches them); a failed TeleportTo detaches with the
+// RemovePassenger fall reset (Transport.cpp:677-678,294).
+func (s *Server) teleportStrandedTransportPassengers() {
+	if s == nil {
+		return
+	}
+	type stranded struct {
+		sess  *session
+		spawn gameObjectSpawn
+	}
+	var list []stranded
+	s.sessionsMu.RLock()
+	for sess := range s.sessions {
+		if sess == nil || !sess.authed || !sess.worldReady.Load() || sess.player == nil || sess.farTeleportPending {
+			continue
+		}
+		if sess.player.TransportGUID == 0 || sess.player.TransportGUID == sess.player.VehicleGUID {
+			continue
+		}
+		spawn, ok := s.transportSpawnForGUID(sess.player.TransportGUID)
+		if !ok || spawn.Map == sess.player.Map {
+			continue
+		}
+		list = append(list, stranded{sess, spawn})
+	}
+	s.sessionsMu.RUnlock()
+	for _, item := range list {
+		sess, spawn := item.sess, item.spawn
+		if sess.player == nil || sess.player.Map == spawn.Map || sess.farTeleportPending {
+			continue
+		}
+		x, y, z, o := CalculatePassengerPosition(spawn.X, spawn.Y, spawn.Z, spawn.Orientation, sess.player.TransportX, sess.player.TransportY, sess.player.TransportZ, sess.player.TransportO)
+		sess.resetTransportPassengerVisibility()
+		if !sess.teleportToStayOnTransport(spawn.Map, x, y, z, o, true, false, false) {
+			sess.player.TransportGUID = 0
+			sess.player.TransportX, sess.player.TransportY, sess.player.TransportZ, sess.player.TransportO = 0, 0, 0, 0
+			sess.player.TransportSeat = -1
+			sess.lastFallZ, sess.lastFallTime = sess.player.Z, 0
+		}
 	}
 }

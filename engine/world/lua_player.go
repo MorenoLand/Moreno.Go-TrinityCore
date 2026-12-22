@@ -157,6 +157,30 @@ func (s *session) playerUpdateHeightPassengers() {
 	s.server.relocatePassengers(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
 }
 
+// luaTransportObject builds the minimal Transport Lua object for a
+// transport GUID (any GUID form), or nil when no spawn resolves.
+// EnableMovement is Transport::EnableMovement (Transport.cpp:
+// 563-569), the canBeStopped-gated _pendingStop latch the gunship /
+// HoR scripts drive (boss_icecrown_gunship_battle.cpp:778,
+// halls_of_reflection.cpp:1150).
+func (s *Server) luaTransportObject(guid uint64) any {
+	if s == nil || guid == 0 {
+		return nil
+	}
+	spawn, attached := s.transportSpawnForGUID(guid)
+	if !attached {
+		return nil
+	}
+	transportMethods := map[string]scripting.ObjectMethod{}
+	transportMethods["GetObjectType"] = luaNoArgs(func() any { return "Transport" })
+	transportMethods["GetEntry"] = luaNoArgs(func() any { return spawn.Entry })
+	transportMethods["EnableMovement"] = func(_ context.Context, args []any) ([]any, error) {
+		s.enableTransportMovement(guid, luaOptionalBoolArg(args, 0, true))
+		return nil, nil
+	}
+	return &scripting.Object{Type: "Transport", Fields: map[string]any{"GUID": guid, "Entry": spawn.Entry}, Methods: transportMethods}
+}
+
 func (s *session) luaPlayer() *scripting.Object {
 	if !s.playerLoaded || s.player == nil {
 		return nil
@@ -4265,14 +4289,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			return []any{nil}, nil
 		}
 		guid := s.player.TransportGUID
-		spawn, attached := s.server.transportSpawnForGUID(guid)
-		if !attached {
-			return []any{nil}, nil
-		}
-		transportMethods := map[string]scripting.ObjectMethod{}
-		transportMethods["GetObjectType"] = luaNoArgs(func() any { return "Transport" })
-		transportMethods["GetEntry"] = luaNoArgs(func() any { return spawn.Entry })
-		return []any{&scripting.Object{Type: "Transport", Fields: map[string]any{"GUID": guid, "Entry": spawn.Entry}, Methods: transportMethods}}, nil
+		return []any{s.server.luaTransportObject(guid)}, nil
 	}
 	// AddAura(spell) is Unit::AddAura(spell, this) (Unit.cpp:12262):
 	// DBC duration and the same-caster TryRefresh merge, not the

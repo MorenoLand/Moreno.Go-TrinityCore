@@ -772,11 +772,23 @@ func buildTransportGameObjectUpdate(spawn gameObjectSpawn, updateType uint8) []b
 	if updateType == protocol.UpdateValues {
 		block.WriteU8(protocol.UpdateValues)
 		block.WritePackedGUID(rawGUID)
+		// Transport::BuildUpdate (Transport.cpp:758-768) sends the
+		// changed-field mask map-wide: GAMEOBJECT_DYNAMIC (progress)
+		// plus GAMEOBJECT_BYTES_1, whose GoState byte flips on the
+		// pending-stop READY/ACTIVE transitions. DYNAMIC-only left
+		// clients with stale state until a create/stream block.
 		mask := protocol.NewUpdateMask(len(values))
 		_ = mask.Set(gameObjectDynamic)
+		_ = mask.Set(gameObjectBytes1)
 		block.WriteU8(uint8(mask.BlockCount()))
 		mask.AppendTo(block)
-		block.WriteU32(values[gameObjectDynamic])
+		if gameObjectDynamic < gameObjectBytes1 {
+			block.WriteU32(values[gameObjectDynamic])
+			block.WriteU32(values[gameObjectBytes1])
+		} else {
+			block.WriteU32(values[gameObjectBytes1])
+			block.WriteU32(values[gameObjectDynamic])
+		}
 		return block.Bytes()
 	}
 	block.WriteU8(updateType)

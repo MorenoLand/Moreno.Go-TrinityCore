@@ -544,15 +544,22 @@ func (s *Server) dynobjCaptureTransport(object *dynamicSpellObjectState) {
 // the Create-time CalculatePassengerOffset). A transport that no longer
 // resolves leaves the last position in place — the patch keeps ticking
 // where the transport dropped it rather than despawning.
-func (s *Server) dynobjFollowTransport(object *dynamicSpellObjectState) {
+func (s *Server) dynobjFollowTransport(object *dynamicSpellObjectState) bool {
 	if s == nil || object == nil || object.TransportGUID == 0 {
-		return
+		return true
 	}
 	spawn, ok := s.transportSpawnForGUID(object.TransportGUID)
 	if !ok {
-		return
+		return true
+	}
+	// DelayedTeleportTransport (Transport.cpp:679-681): a dynamic
+	// object passenger is removed when the transport crosses maps,
+	// not left following transport coords on the origin map.
+	if spawn.Map != object.Map {
+		return false
 	}
 	object.X, object.Y, object.Z, object.Orientation = CalculatePassengerPosition(spawn.X, spawn.Y, spawn.Z, spawn.Orientation, object.TransportOffsetX, object.TransportOffsetY, object.TransportOffsetZ, object.TransportOffsetO)
+	return true
 }
 
 // dynobjTargetMapInterval mirrors UPDATE_TARGET_MAP_INTERVAL
@@ -654,7 +661,10 @@ func (s *Server) updateDynamicSpellAuras(ctx context.Context, now time.Time) {
 		// the upkeep/tick legs track the moving transport. Runs ahead
 		// of the upkeep and caster gates so both the player and the
 		// creature target-map passes see the followed position.
-		s.dynobjFollowTransport(object)
+		if !s.dynobjFollowTransport(object) {
+			s.despawnDynamicSpellObject(object.GUID)
+			continue
+		}
 		// DynObjAura upkeep (SpellAuras.cpp:838-857 via
 		// DynamicObject::Update, DynamicObject.cpp:158-173): the m_timeCla
 		// drain runs once per second on the dynobj's own aura, and a

@@ -5579,6 +5579,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{s.luaUnitObjectForGUID(motion.Map, motion.InstanceID, motion.VehicleGUID)}, nil
 	}
+	// GetTransport is Unit::GetTransport for a creature: the MO
+	// transport under it (through a vehicle base when seated),
+	// resolved from the motion stamps. The gunship pattern is
+	// me:GetTransport():EnableMovement(true)
+	// (boss_icecrown_gunship_battle.cpp:778).
+	methods["GetTransport"] = func(_ context.Context, _ []any) ([]any, error) {
+		if motion == nil {
+			return []any{nil}, nil
+		}
+		guid := s.creatureTransportGUID(motion.Map, motion.InstanceID, motion.VehicleGUID, motion.TransportGUID)
+		return []any{s.luaTransportObject(guid)}, nil
+	}
 	methods["GetTransSeat"] = func(_ context.Context, _ []any) ([]any, error) {
 		if motion == nil || motion.VehicleGUID == 0 {
 			return []any{-1}, nil

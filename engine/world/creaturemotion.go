@@ -4001,9 +4001,17 @@ func (s *Server) relocateTransportCreatureMotions(ctx context.Context, passenger
 		motion.HomeX, motion.HomeY, motion.HomeZ = passenger.X, passenger.Y, passenger.Z
 		motion.HomeO = passenger.Orientation
 		motion.X, motion.Y, motion.Z, motion.Orientation = passenger.X, passenger.Y, passenger.Z, passenger.Orientation
-		motion.Moving, motion.MoveType, motion.Wander = false, 0, 0
-		motion.PathID, motion.Points, motion.NextIdx = 0, nil, 0
-		motion.MoveEnds, motion.Refreshed = time.Time{}, now
+		// CreatureRelocation (Transport.cpp:717) is position-only:
+		// clearing movement every moved tick snapped a deck
+		// creature in combat/escort back to its offset and
+		// cancelled its path. Movement state resets only on
+		// materialize (isNew), as at CreateNPCPassenger.
+		if isNew {
+			motion.Moving, motion.MoveType, motion.Wander = false, 0, 0
+			motion.PathID, motion.Points, motion.NextIdx = 0, nil, 0
+			motion.MoveEnds = time.Time{}
+		}
+		motion.Refreshed = now
 		if isNew {
 			motion.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, motion.MaxHealth, s.creatureRankHealthMod(motion.Rank))
 		}
