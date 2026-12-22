@@ -9489,15 +9489,29 @@ func spellInfoTargetsArea(spell wotlk.Spell) bool {
 // term has no Go model (documented); the LEVEL_DAMAGE_CALCULATION scaling
 // arm needs a non-player-controlled caster and is vacuous on the client path.
 func (s *session) spellEffectCheckCastValue(spell wotlk.Spell, eff wotlk.SpellEffect, index int) int32 {
-	value := eff.CalcValueForLevel(spell, uint32(s.player.Level))
-	value = s.applySpellMod(spell, spellModAllEffects, value)
+	// CalcValue keeps float through the combo-point term and both
+	// ApplyEffectModifiers ops, truncating once at return
+	// (SpellInfo.cpp:442-458).
+	value := float64(eff.CalcValueForLevel(spell, uint32(s.player.Level)))
+	if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
+		value += float64(combo) * float64(eff.PointsPerCombo)
+	}
+	return int32(s.applyEffectModifiers(spell, index, value))
+}
+
+// applyEffectModifiers mirrors WorldObject::ApplyEffectModifiers
+// (Object.cpp:2304-2326) for a player caster (GetSpellModOwner is the
+// player itself): SPELLMOD_ALL_EFFECTS first, then the per-effect-index
+// op, float domain throughout. The NPCBot leg has no Go model.
+func (s *session) applyEffectModifiers(spell wotlk.Spell, index int, value float64) float64 {
+	value = s.applySpellModFloat(spell, spellModAllEffects, value)
 	switch index {
 	case 0:
-		value = s.applySpellMod(spell, spellModEffect1, value)
+		value = s.applySpellModFloat(spell, spellModEffect1, value)
 	case 1:
-		value = s.applySpellMod(spell, spellModEffect2, value)
+		value = s.applySpellModFloat(spell, spellModEffect2, value)
 	case 2:
-		value = s.applySpellMod(spell, spellModEffect3, value)
+		value = s.applySpellModFloat(spell, spellModEffect3, value)
 	}
 	return value
 }
@@ -16411,8 +16425,8 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 		// per-(target, effect) damage value. CalcValueForLevel is the Go twin:
 		// DieSides==0 returns the flat base (no +1), DieSides rolls per target
 		// like C++, and the RealPointsPerLevel caster-level leg rides the
-		// session player's level. CalcValue's combo-point and
-		// ApplyEffectModifiers tail has no Go model (documented delta).
+		// session player's level. CalcValue's combo-point term and
+		// ApplyEffectModifiers tail fold at the damage-effect site.
 		var casterLevel uint32
 		if s.player != nil {
 			casterLevel = uint32(s.player.Level)
@@ -17081,7 +17095,15 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				if weaponDamageEffect {
 					wd = weaponDmgParamsForSpell(spell, casterLevel)
 				}
-				damage := uint32(eff.CalcValueForLevel(spell, casterLevel))
+				// Spell::CalculateDamage (Spell.cpp:6456) is
+				// CalculateSpellDamage: CalcValue's combo-point term and
+				// ApplyEffectModifiers tail ride the base before the
+				// damage-bonus pipeline (float, truncated once).
+				dmgValue := float64(eff.CalcValueForLevel(spell, casterLevel))
+				if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
+					dmgValue += float64(combo) * float64(eff.PointsPerCombo)
+				}
+				damage := uint32(int32(s.applyEffectModifiers(spell, effectIndex, dmgValue)))
 				// Effect 121 (SPELL_EFFECT_NORMALIZED_WEAPON_DMG) rides the
 				// weapon-damage path: Spell::EffectWeaponDmg
 				// (SpellEffects.cpp:3396-3405) folds its CalculateDamage into
@@ -54075,8 +54097,9 @@ func (s *session) applyPeriodicManaLeechGain(ctx context.Context, caster *sessio
 				// registers SPELLMOD_EFFECT2 (value 100) on Drain Mana, so the
 				// applied effect-1 amount that C++ GetAmount() reads carries the
 				// talent fold. The caster session folds its registered mods.
-				if amt := caster.applySpellMod(tickSpell, spellModEffect2, base); amt > 0 {
-					manaFeedVal = uint32(amt)
+				amt := caster.applyEffectModifiers(tickSpell, 1, float64(base))
+				if amt > 0 {
+					manaFeedVal = uint32(int32(amt))
 				}
 			}
 			if manaFeedVal > 0 {

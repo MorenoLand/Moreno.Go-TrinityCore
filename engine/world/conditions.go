@@ -1813,7 +1813,7 @@ func (s *session) conditionTargetUnit(target int64, creatureGUID uint64) (condit
 		}
 		return conditionUnit{
 			guid:        creatureGUID,
-			ownerGUID:   motion.OwnerGUID,
+			ownerGUID:   motionOwnerGUID(motion),
 			charmed:     motion.Charmed,
 			charmerGUID: motion.CharmerGUID,
 			faction:     motion.Faction,

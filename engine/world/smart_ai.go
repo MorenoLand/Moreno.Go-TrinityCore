@@ -988,7 +988,7 @@ func (s *Server) syntheticGOMotion(mapID, instanceID uint32, guid uint64) *creat
 	return &creatureMotion{
 		GUID: goState.GUID, Entry: goState.Entry, Map: mapID, InstanceID: instanceID,
 		X: goState.X, Y: goState.Y, Z: goState.Z, Orientation: goState.Orientation,
-		PhaseMask: goState.PhaseMask, AIName: "SmartAI", BaseIsGameObject: true,
+		PhaseMask: goState.PhaseMask, AIName: "SmartAI", BaseIsGameObject: true, OwnerGUID: goState.OwnerGUID,
 	}
 }
 
@@ -1028,7 +1028,7 @@ func (s *Server) smartStateForGO(ctx context.Context, mapID, instanceID uint32, 
 	motion := &creatureMotion{
 		GUID: goState.GUID, Entry: goState.Entry, Map: mapID, InstanceID: instanceID,
 		X: goState.X, Y: goState.Y, Z: goState.Z, Orientation: goState.Orientation,
-		PhaseMask: goState.PhaseMask, AIName: "SmartAI", BaseIsGameObject: true,
+		PhaseMask: goState.PhaseMask, AIName: "SmartAI", BaseIsGameObject: true, OwnerGUID: goState.OwnerGUID,
 	}
 	s.objectsMu.RLock()
 	existing := goState.smart

@@ -4939,7 +4939,7 @@ func (s *session) checkPetCastGauntlet(ctx context.Context, motion *creatureMoti
 	// client path's petMotionForCast gate guarantees a player GUID leg,
 	// so the gate fires for harmful and helpful casts alike here, like
 	// C++; self-targets are exempt (unitTarget != caster).
-	if target.UnitGUID != 0 && target.UnitGUID != motion.GUID && (motion.OwnerGUID != 0 || motion.CharmerGUID != 0 || !spellIsPositive(spell)) && s.server != nil && s.server.gmAttackTargetBlocked(target.UnitGUID) {
+	if target.UnitGUID != 0 && target.UnitGUID != motion.GUID && (s.server.creatureAffectingPlayerSession(motion) != nil || !spellIsPositive(spell)) && s.server != nil && s.server.gmAttackTargetBlocked(target.UnitGUID) {
 		_ = s.write(s.petActionBarCastFailedOpcode(motion, actionBar), buildCastFailed(castCount, spellID, spellFailedBmOrInvisGod), true)
 		return false
 	}

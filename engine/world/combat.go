@@ -1062,9 +1062,6 @@ func (s *Server) creatureMeleeHitRedirectCore(ctx context.Context, m *creatureMo
 	}
 	if attacker == nil {
 		attacker = s.creatureAffectingPlayerSession(m)
-		if attacker == nil && m.CharmOwnerGUID != 0 {
-			attacker = s.findSessionByGUID(m.CharmOwnerGUID)
-		}
 	}
 	for _, ht := range s.serverVictimHitTriggerAuras(m, victimGUID) {
 		if ht.magnet == 0 || ht.magnet == m.GUID {
@@ -4295,10 +4292,13 @@ func (s *Server) creatureActualOwner(m *creatureMotion) (ownerGUID uint64, owner
 		return 0, nil, nil
 	}
 	ownerGUID = motionOwnerGUID(m)
-	if ownerGUID == 0 || ownerGUID == m.GUID {
+	if ownerGUID == 0 {
 		return 0, nil, nil
 	}
-	if sess := s.findSessionByGUID(ownerGUID); sess != nil && sess.player != nil {
+	// ObjectAccessor::GetUnit is map/instance scoped: an owner player on
+	// another map/instance reads null, like the creature-owner leg below.
+	if sess := s.findSessionByGUID(ownerGUID); sess != nil && sess.player != nil &&
+		sess.player.Map == m.Map && sess.player.InstanceID == m.InstanceID {
 		return ownerGUID, sess, nil
 	}
 	return ownerGUID, nil, s.findCreatureMotion(m.Map, m.InstanceID, ownerGUID)

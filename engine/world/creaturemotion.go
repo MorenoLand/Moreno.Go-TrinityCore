@@ -14763,12 +14763,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					// (5372), so this sits before the CheckTarget gate below. The
 					// affecting player is the charm/owner session when one resolves, else
 					// nil (wild caster) — the same resolution as the twin.
-					var explicitAttacker *session
-					if os := s.findSessionByGUID(motion.CharmOwnerGUID); motion.CharmOwnerGUID != 0 && os != nil {
-						explicitAttacker = os
-					} else if os := s.findSessionByGUID(motion.OwnerGUID); motion.OwnerGUID != 0 && os != nil {
-						explicitAttacker = os
-					}
+					explicitAttacker := s.creatureAffectingPlayerSession(motion)
 					if target.GUID != 0 && !s.checkCreatureExplicitTargetFaction(motion, explicitAttacker, spellInfo, target.GUID) {
 						s.rearmAISpell(motion, dueSpell, spellID, now)
 						return

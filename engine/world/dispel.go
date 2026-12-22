@@ -277,6 +277,20 @@ func (s *Server) spellModOwnerSession(mapID, instanceID uint32, casterGUID uint6
 				return os
 			}
 		}
+		// A no-slot player totem (Anti-Magic Zone, Lightwell) holds no
+		// activeTotems slot; its motion OwnerGUID is the GetOwner read.
+		if m := s.findCreatureMotion(mapID, instanceID, casterGUID); m != nil && m.OwnerGUID != 0 {
+			if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
+				return os
+			}
+		}
+	}
+	// GameObject leg (Object.cpp:2260-2266): a player-owned GO caster's
+	// mod owner is its owner player; a creature owner reads nil.
+	if goState := s.gameObjectState(mapID, instanceID, casterGUID); goState != nil && goState.OwnerGUID != 0 {
+		if os := s.findSessionByGUID(goState.OwnerGUID); os != nil && os.player != nil {
+			return os
+		}
 	}
 	return nil
 }
@@ -327,6 +341,20 @@ func (s *Server) spellModOwnerSessionForMotion(m *creatureMotion) *session {
 			if os := s.findSessionByGUID(ownerGUID); os != nil && os.player != nil {
 				return os
 			}
+		}
+		// No-slot totem (Anti-Magic Zone, Lightwell): the motion's own
+		// OwnerGUID is the GetOwner read.
+		if m.OwnerGUID != 0 {
+			if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
+				return os
+			}
+		}
+	}
+	// GameObject leg (Object.cpp:2260-2266) for a synthetic GO motion:
+	// BaseIsGameObject with the owner stamped by syntheticGOMotion.
+	if m.BaseIsGameObject && m.OwnerGUID != 0 {
+		if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
+			return os
 		}
 	}
 	return nil

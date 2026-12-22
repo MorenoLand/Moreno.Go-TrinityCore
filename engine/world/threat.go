@@ -4312,6 +4312,15 @@ func (s *Server) ownerPlayerForGUID(guid uint64, mapID, instanceID uint32) *sess
 		return nil
 	}
 	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
+		// A player charmed by a player resolves to the charmer
+		// (charmer-or-owner GUID IsPlayer -> GetPlayer), not itself;
+		// charmed by a creature, the ToPlayer leg keeps self.
+		if charmer := sess.player.CharmerGUID; charmer != 0 && uint16(charmer>>48) == 0 {
+			if cs := s.findSessionByGUID(charmer); cs != nil && cs.player != nil && cs.player.Map == mapID && cs.player.InstanceID == instanceID {
+				return cs
+			}
+			return nil
+		}
 		return sess
 	}
 	if m := s.findCreatureMotion(mapID, instanceID, guid); m != nil {

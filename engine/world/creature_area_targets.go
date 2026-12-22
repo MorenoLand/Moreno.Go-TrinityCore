@@ -1064,25 +1064,43 @@ func petAreaAllyGroupScope(server *Server, motion *creatureMotion, owner *sessio
 	return ownerGUID, inParty, inRaid
 }
 
-// creatureAffectingPlayerSession mirrors Unit::GetAffectingPlayer for a
-// creature caster: the charming player first (charm overwrites OwnerGUID,
-// so a charmed pet still resolves to its charmer), else the owning
-// player. Wild creatures and creature-owned minions resolve nil, and the
-// caller falls back to the faction-template gate. Resolved before any
-// sessionsMu read: findSessionByGUID takes sessionsMu.RLock.
+// creatureAffectingPlayerSession mirrors WorldObject::GetAffectingPlayer
+// (Object.cpp:2235-2244) for a creature caster: no charmer-or-owner GUID
+// resolves nil (the ToPlayer leg cannot fire for a creature); otherwise
+// the live charmer-or-owner unit's GetCharmerOrOwnerPlayerOrPlayerItself
+// — a player charmer/owner directly, or one hop through a creature
+// charmer/owner to ITS charmer-or-owner player (minion of a pet, charmed
+// by a pet). The charmer leg reads the m_charmer pointer (not
+// map-scoped); the owner leg is ObjectAccessor::GetUnit (map/instance
+// scoped), so an owner player on another map resolves nil, as does a
+// charmer-or-owner GUID that resolves to no live unit. Callers must not
+// hold motionMu (the creature-owner hop takes it).
 func (s *Server) creatureAffectingPlayerSession(m *creatureMotion) *session {
 	if s == nil || m == nil {
 		return nil
 	}
-	if m.CharmerGUID != 0 {
-		if sess := s.findSessionByGUID(m.CharmerGUID); sess != nil {
-			return sess
-		}
+	coGUID := creatureCharmerOrOwnerGUID(m)
+	if coGUID == 0 {
+		return nil
 	}
-	if m.OwnerGUID != 0 {
-		if sess := s.findSessionByGUID(m.OwnerGUID); sess != nil {
-			return sess
-		}
+	charmed := m.CharmerGUID != 0
+	if sess := s.findSessionByGUID(coGUID); sess != nil && sess.player != nil &&
+		(charmed || sess.player.Map == m.Map && sess.player.InstanceID == m.InstanceID) {
+		return sess
+	}
+	owner := s.findCreatureMotion(m.Map, m.InstanceID, coGUID)
+	if owner == nil {
+		return nil
+	}
+	// owner->GetCharmerOrOwnerPlayerOrPlayerItself (Object.cpp:2226):
+	// its charmer-or-owner GUID when player-typed, resolved map-scoped.
+	next := creatureCharmerOrOwnerGUID(owner)
+	if next == 0 || uint16(next>>48) != 0 {
+		return nil
+	}
+	if sess := s.findSessionByGUID(next); sess != nil && sess.player != nil &&
+		sess.player.Map == owner.Map && sess.player.InstanceID == owner.InstanceID {
+		return sess
 	}
 	return nil
 }

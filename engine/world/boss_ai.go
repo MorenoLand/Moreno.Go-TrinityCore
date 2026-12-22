@@ -1650,7 +1650,7 @@ func (s *Server) checkCreatureSpellCheckTarget(ctx context.Context, m *creatureM
 	// leg joins the owner leg. Go's CharmOwnerGUID is the banked
 	// pre-charm owner, not the charmer, and does not count here.
 	// Self-targets are exempt (unitTarget != caster).
-	if targetGUID != m.GUID && (m.OwnerGUID != 0 || m.CharmerGUID != 0 || !spellIsPositive(spell)) && s.gmAttackTargetBlocked(targetGUID) {
+	if targetGUID != m.GUID && (s.creatureAffectingPlayerSession(m) != nil || !spellIsPositive(spell)) && s.gmAttackTargetBlocked(targetGUID) {
 		return false
 	}
 	// SpellInfo::CheckTarget (SpellInfo.cpp:1745-1747): in-flight targets
@@ -2193,12 +2193,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// unit target. C++ relative order: CheckExplicitTarget (5365) ahead
 		// of CheckTarget (5372). The affecting player is the charm/owner
 		// session when one resolves, else nil (wild caster).
-		var explicitAttacker *session
-		if os := s.findSessionByGUID(m.CharmOwnerGUID); m.CharmOwnerGUID != 0 && os != nil {
-			explicitAttacker = os
-		} else if os := s.findSessionByGUID(m.OwnerGUID); m.OwnerGUID != 0 && os != nil {
-			explicitAttacker = os
-		}
+		explicitAttacker := s.creatureAffectingPlayerSession(m)
 		if targetGUID != 0 && !s.checkCreatureExplicitTargetFaction(m, explicitAttacker, spellInfo, targetGUID) {
 			return
 		}
@@ -6441,25 +6436,13 @@ func (s *Server) creatureEffectTeleportUnits(ctx context.Context, m *creatureMot
 }
 
 // creatureCasterOwnerSession resolves the affecting-player session for a
-// creature caster: the charmer/owner player session when one is online,
-// else nil. It mirrors the explicitAttacker resolution in
-// castCreatureSpellInternal (charm owner first, then owner) and the
-// GetAffectingPlayer twin the C++ arms use for their player-only legs.
+// creature caster: WorldObject::GetAffectingPlayer (Object.cpp:2235) via
+// creatureAffectingPlayerSession — the charmer first while charmed (the
+// banked pre-charm owner in CharmOwnerGUID never counts), else the
+// owner, one hop through a creature charmer/owner. Callers must not
+// hold motionMu.
 func (s *Server) creatureCasterOwnerSession(m *creatureMotion) *session {
-	if s == nil || m == nil {
-		return nil
-	}
-	if m.CharmOwnerGUID != 0 {
-		if os := s.findSessionByGUID(m.CharmOwnerGUID); os != nil && os.player != nil {
-			return os
-		}
-	}
-	if m.OwnerGUID != 0 {
-		if os := s.findSessionByGUID(m.OwnerGUID); os != nil && os.player != nil {
-			return os
-		}
-	}
-	return nil
+	return s.creatureAffectingPlayerSession(m)
 }
 
 // creatureEffectDispel mirrors Spell::EffectDispel (SpellEffects.cpp:2429)

@@ -4553,7 +4553,7 @@ func (s *session) checkPetSpellCheckTarget(ctx context.Context, motion *creature
 	// owner/charmer session, so the GUID legs always hold today and
 	// the condition keeps the arm C++-exact for ownerless motions.
 	// Self-targets are exempt (unitTarget != caster).
-	if targetGUID != motion.GUID && (motion.OwnerGUID != 0 || motion.CharmerGUID != 0 || !spellIsPositive(spell)) && s.server.gmAttackTargetBlocked(targetGUID) {
+	if targetGUID != motion.GUID && (s.server.creatureAffectingPlayerSession(motion) != nil || !spellIsPositive(spell)) && s.server.gmAttackTargetBlocked(targetGUID) {
 		return false
 	}
 	// SpellInfo::CheckTarget (SpellInfo.cpp:1745-1747): in-flight targets.

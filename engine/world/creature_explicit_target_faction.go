@@ -862,7 +862,10 @@ func (s *Server) groupWithEndpoint(mapID, instanceID uint32, guid uint64) (uint6
 	if resolved == 0 || resolved == guid {
 		return guid, nil, tm
 	}
-	if ts := s.findSessionByGUID(resolved); ts != nil && ts.player != nil {
+	// The owner leg is ObjectAccessor::GetUnit (map/instance scoped);
+	// the charmer leg reads the m_charmer pointer and is not.
+	if ts := s.findSessionByGUID(resolved); ts != nil && ts.player != nil &&
+		(tm.CharmerGUID != 0 || ts.player.Map == mapID && ts.player.InstanceID == instanceID) {
 		return resolved, ts, nil
 	}
 	if om := s.findCreatureMotion(mapID, instanceID, resolved); om != nil {
