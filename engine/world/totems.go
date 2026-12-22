@@ -297,7 +297,7 @@ func (s *Server) totemCreatureTargets(totem *activeTotem, radius float64) []*cre
 // the radius — not a 3D sphere. The in-tree area twins
 // (creature_area_targets.go) use this same plain-cylinder form.
 func totemWithinAreaRange(x1, y1, z1, x2, y2, z2 float32, radius float64) bool {
-	return distance2D(x1, y1, x2, y2) <= radius && math.Abs(float64(z1-z2)) <= radius
+	return distance2D(x1, y1, x2, y2) < radius && math.Abs(float64(z1-z2)) <= radius
 }
 
 // totemAreaCreatureTargets is totemCreatureTargets with the area-aura

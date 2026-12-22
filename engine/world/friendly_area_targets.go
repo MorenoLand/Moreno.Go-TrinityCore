@@ -344,7 +344,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 		accepted := false
 		for _, g := range groups {
 			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy > float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
 				continue
 			}
 			if !s.implicitAreaTargetLOSPasses(spell, x, y, z, g.centerX, g.centerY, g.centerZ) {

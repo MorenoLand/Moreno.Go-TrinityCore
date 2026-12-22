@@ -5951,7 +5951,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				return nil, err
 			}
 		}
-		m.X, m.Y, m.Z, m.Orientation = x, y, z, o
+		m.X, m.Y, m.Z, m.Orientation = x, y, z, normalizeOrientation(o)
 		s.motionMu.Unlock()
 		return nil, nil
 	}
@@ -9580,7 +9580,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, err
 		}
 		s.motionMu.Lock()
-		motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO = x, y, z, o
+		motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO = x, y, z, normalizeOrientation(o)
 		s.motionMu.Unlock()
 		return nil, nil
 	}

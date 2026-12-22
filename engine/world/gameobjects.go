@@ -488,7 +488,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		spawn.GUID = uint32(guid)
 		spawn.Entry = uint32(entry)
 		spawn.Map = uint32(mapID)
-		spawn.X, spawn.Y, spawn.Z, spawn.Orientation = float32(x), float32(y), float32(z), float32(orientation)
+		spawn.X, spawn.Y, spawn.Z, spawn.Orientation = float32(x), float32(y), float32(z), normalizeOrientation(float32(orientation))
 		spawn.RotationX, spawn.RotationY, spawn.RotationZ, spawn.RotationW = validatedGameObjectRotation(float32(rotationX), float32(rotationY), float32(rotationZ), float32(rotationW), spawn.Orientation)
 		spawn.State, spawn.AnimProgress, spawn.ArtKit, spawn.Type = uint8(stateValue), uint8(animProgress), uint8(artKit), uint8(objectType)
 		spawn.DisplayID, spawn.Size, spawn.Flags, spawn.Faction = uint32(displayID), float32(size), uint32(flags), uint32(faction)
@@ -524,7 +524,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		if liveDyn != nil {
 			effectivePhase = liveDyn.PhaseMask
 		}
-		if !isGM && effectivePhase != 0 && effectivePhase&observerPhase == 0 {
+		if !isGM && luaRangePhase(effectivePhase)&luaRangePhase(observerPhase) == 0 {
 			continue
 		}
 		// Destructible-building runtime overrides (damage/repair/

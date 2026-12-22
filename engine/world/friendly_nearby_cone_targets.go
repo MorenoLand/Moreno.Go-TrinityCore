@@ -806,7 +806,7 @@ func (s *session) spellFriendlyConeTargets(ctx context.Context, spell wotlk.Spel
 			return
 		}
 		dx, dy := float64(c.x-s.player.X), float64(c.y-s.player.Y)
-		if dx*dx+dy*dy > float64(radius*radius) || math.Abs(float64(c.z-s.player.Z)) > float64(radius) {
+		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(c.z-s.player.Z)) > float64(radius) {
 			return
 		}
 		if c.guid != s.playerGUID {
@@ -979,7 +979,7 @@ func (s *session) spellFriendlyRefCenteredAreaTargets(ctx context.Context, spell
 				}
 			}
 			dx, dy := float64(c.x-referer.x), float64(c.y-referer.y)
-			if dx*dx+dy*dy > float64(radius*radius) || math.Abs(float64(c.z-referer.z)) > float64(radius) {
+			if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(c.z-referer.z)) > float64(radius) {
 				return
 			}
 			// Spell::CheckEffectTarget default arm (Spell.cpp:7479-7481):

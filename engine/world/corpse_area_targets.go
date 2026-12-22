@@ -153,7 +153,7 @@ func (s *session) spellCorpseAreaTargets(ctx context.Context, spell wotlk.Spell,
 			// cylinder test — 2D distance within radius and |dz|
 			// within radius — centered on the caster (SRC).
 			dx, dy := float64(corpse.X-s.player.X), float64(corpse.Y-s.player.Y)
-			if dx*dx+dy*dy > leg.radius*leg.radius || math.Abs(float64(corpse.Z-s.player.Z)) > leg.radius {
+			if dx*dx+dy*dy >= leg.radius*leg.radius || math.Abs(float64(corpse.Z-s.player.Z)) > leg.radius {
 				continue
 			}
 			// No line-of-sight gate on corpses (Spell.cpp:2281):

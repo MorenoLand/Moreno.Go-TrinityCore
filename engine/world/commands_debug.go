@@ -113,7 +113,7 @@ func (s *session) debugValueTarget(ctx context.Context) (indexedValueBackend, in
 	if target == nil {
 		return indexedValueBackend{}, 0, 0, false
 	}
-	return playerIndexedValueBackend(target, target.player), 1326, uint32(target.playerGUID & 0x00FFFFFF), true
+	return playerIndexedValueBackend(target, target.player), 1326, uint32(target.playerGUID), true
 }
 
 // debugTooBigIndex mirrors the LANG_TOO_BIG_INDEX leg shared by the value
@@ -289,7 +289,7 @@ func (s *session) handleDebugMod32Value(ctx context.Context, args []string) bool
 	}
 	backend := playerIndexedValueBackend(s, s.player)
 	const valuesCount = 1326 // PLAYER_END
-	counter := uint32(s.playerGUID & 0x00FFFFFF)
+	counter := uint32(s.playerGUID)
 	if int(index) >= valuesCount {
 		return s.debugTooBigIndex(index, valuesCount, counter)
 	}

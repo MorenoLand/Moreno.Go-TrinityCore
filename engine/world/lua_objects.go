@@ -3480,7 +3480,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		}
 		s.server.motionMu.Lock()
 		if motion := s.server.findCreatureMotionLocked(state.Map, state.InstanceID, state.GUID); motion != nil {
-			motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO = x, y, z, o
+			motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO = x, y, z, normalizeOrientation(o)
 		}
 		s.server.motionMu.Unlock()
 		return nil, nil
@@ -5009,7 +5009,15 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	// already carries as state.Size. SetScale stays out: the GO
 	// object is a DB snapshot with no live scale store to write
 	// (the GetPhaseMask precedent in this builder).
-	methods["GetScale"] = luaNoArgs(func() any { return float64(state.Size) })
+	methods["GetScale"] = luaNoArgs(func() any {
+		if record := srv.gameObjectState(state.Map, state.InstanceID, state.GUID); record != nil && record.Size > 0 {
+			return float64(record.Size)
+		}
+		if state.Size > 0 {
+			return float64(state.Size)
+		}
+		return float64(1)
+	})
 	// GetOwner is GameObject::GetOwner (Object.h:429, Unit::GetOwner
 	// via UNIT_FIELD_SUMMONEDBY): the owning player object, or nil
 	// when the GO has no owner or the owner session is gone. DB

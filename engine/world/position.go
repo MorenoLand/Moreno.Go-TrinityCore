@@ -75,6 +75,9 @@ func positionFuzzyEq(a, b float32) bool {
 	if a == b {
 		return true
 	}
+	if math.IsInf(float64(a), 0) || math.IsInf(float64(b), 0) {
+		return false
+	}
 	diff := a - b
 	if diff < 0 {
 		diff = -diff

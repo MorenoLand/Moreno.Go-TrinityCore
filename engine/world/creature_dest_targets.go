@@ -1508,7 +1508,7 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 			return
 		}
 		dx, dy := float64(x-m.X), float64(y-m.Y)
-		if dx*dx+dy*dy > float64(radius*radius) || math.Abs(float64(z-m.Z)) > float64(radius) {
+		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(z-m.Z)) > float64(radius) {
 			return
 		}
 		if guid != m.GUID {

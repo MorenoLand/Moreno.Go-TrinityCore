@@ -1221,6 +1221,10 @@ type battlegroundLoginData struct {
 	// flight keeps the original reputation discount.
 	TaxiFaction uint32
 	MountSpell  uint32
+	// JoinRecorded distinguishes a recorded entry point at map 0
+	// (0,0,0) from the unrecorded zero tuple: C++ uses
+	// MAPID_INVALID (Position.h:163) as the sentinel.
+	JoinRecorded bool
 }
 
 type buybackSlot struct {

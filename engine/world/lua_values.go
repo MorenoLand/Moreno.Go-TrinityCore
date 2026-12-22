@@ -507,7 +507,7 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		case 1:
 			return uint32(state.GUID >> 32), true
 		case objectFieldType:
-			return 4, true
+			return 0x19, true
 		case objectFieldEntry:
 			return 0, true
 		case objectFieldScale:
@@ -812,7 +812,7 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 		case 1:
 			return uint32(motion.GUID >> 32), true
 		case objectFieldType:
-			return 3, true
+			return 0x09, true
 		case objectFieldEntry:
 			return motion.Entry, true
 		case objectFieldScale:
@@ -1049,7 +1049,7 @@ func sessionCreatureIndexedValueBackend(s *session, state luaCreatureState) inde
 		case 1:
 			return uint32(state.GUID >> 32), true
 		case objectFieldType:
-			return 3, true
+			return 0x09, true
 		case objectFieldEntry:
 			return state.Entry, true
 		case unitFieldHealth:
@@ -1123,7 +1123,7 @@ func goIndexedValueBackend(srv *Server, state luaGameObjectState) indexedValueBa
 		case 1:
 			return uint32(state.GUID >> 32), true
 		case objectFieldType:
-			return 5, true
+			return 0x21, true
 		case objectFieldEntry:
 			return state.Entry, true
 		case objectFieldScale:

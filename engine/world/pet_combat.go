@@ -2231,7 +2231,7 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 				continue
 			}
 		}
-		if p.Sess != nil && pet.PhaseMask&p.Sess.currentPlayerPhaseMask() == 0 {
+		if p.Sess != nil && luaRangePhase(pet.PhaseMask)&luaRangePhase(p.Sess.currentPlayerPhaseMask()) == 0 {
 			continue
 		}
 		targetDetected := int32(0)
@@ -2247,7 +2247,7 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	for guid, m := range s.motionMapLocked(pet.Map, pet.InstanceID) {
-		if guid == pet.GUID || m == nil || m.Health == 0 || m.InstanceID != pet.InstanceID || m.PhaseMask&pet.PhaseMask == 0 {
+		if guid == pet.GUID || m == nil || m.Health == 0 || m.InstanceID != pet.InstanceID || luaRangePhase(m.PhaseMask)&luaRangePhase(pet.PhaseMask) == 0 {
 			continue
 		}
 		if m.FlagsExtra&0x2 != 0 {

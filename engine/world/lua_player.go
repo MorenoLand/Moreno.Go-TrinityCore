@@ -6352,7 +6352,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			position[index] = value
 		}
-		state.Map, state.X, state.Y, state.Z, state.Orientation = mapID, position[0], position[1], position[2], position[3]
+		state.Map, state.X, state.Y, state.Z, state.Orientation = mapID, position[0], position[1], position[2], normalizeOrientation(position[3])
 		packet := protocol.NewBuffer(20)
 		packet.WriteU32(state.Map)
 		packet.WriteF32(state.X)

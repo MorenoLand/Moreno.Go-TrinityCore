@@ -9357,13 +9357,7 @@ func setCreatureCannotReachTarget(motion *creatureMotion, cannotReach bool, now 
 // normalizeScriptAngle folds an angle to [0, 2pi),
 // Position::NormalizeOrientation.
 func normalizeScriptAngle(angle float32) float32 {
-	for angle < 0 {
-		angle += 2 * math.Pi
-	}
-	for angle >= 2*math.Pi {
-		angle -= 2 * math.Pi
-	}
-	return angle
+	return normalizeOrientation(angle)
 }
 
 // scriptFollowAngle is FollowMovementGenerator::DoUpdate's angle pick

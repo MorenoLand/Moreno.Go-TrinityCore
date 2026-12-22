@@ -13,6 +13,7 @@ func (s *session) setBattlegroundEntryPoint() {
 	state := s.player
 	setPosition := func(mapID uint32, x, y, z, orientation float32) {
 		s.bgData.JoinMap, s.bgData.JoinX, s.bgData.JoinY, s.bgData.JoinZ, s.bgData.JoinO = mapID, x, y, z, orientation
+		s.bgData.JoinRecorded = true
 	}
 	s.bgData.TaxiStart, s.bgData.TaxiEnd, s.bgData.TaxiFaction = 0, 0, 0
 	if state.TaxiPath != "" {
@@ -81,7 +82,7 @@ func (s *session) hasBattlegroundEntryPoint() bool {
 	if s.bgData.JoinMap == 65535 {
 		return false
 	}
-	return s.bgData.JoinMap != 0 || s.bgData.JoinX != 0 || s.bgData.JoinY != 0 || s.bgData.JoinZ != 0
+	return s.bgData.JoinRecorded || s.bgData.JoinMap != 0 || s.bgData.JoinX != 0 || s.bgData.JoinY != 0 || s.bgData.JoinZ != 0
 }
 
 // setBattlegroundHomebind records the player's homebind as the battleground
@@ -93,6 +94,7 @@ func (s *session) setBattlegroundHomebind() {
 		return
 	}
 	s.bgData.JoinMap, s.bgData.JoinX, s.bgData.JoinY, s.bgData.JoinZ, s.bgData.JoinO = s.player.HomebindMap, s.player.HomebindX, s.player.HomebindY, s.player.HomebindZ, 0
+	s.bgData.JoinRecorded = true
 }
 
 func (s *session) currentMountedAuraSpell() uint32 {

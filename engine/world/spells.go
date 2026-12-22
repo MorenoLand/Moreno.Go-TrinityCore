@@ -1659,7 +1659,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 			// the radius — not a 3D sphere. (The combat-reach term inside
 			// IsWithinDist2d has no Go model.)
 			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy > float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
 				continue
 			}
 			if g.cone {

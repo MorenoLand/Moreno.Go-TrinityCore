@@ -351,6 +351,8 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 	if s.player == nil {
 		return false
 	}
+	// WorldLocation ctor (Position.h:168-169) normalizes orientation.
+	orientation = normalizeOrientation(orientation)
 	// Player::TeleportTo (Player.cpp:1730-1740 same-map, :1789-1799 far):
 	// inside a delay window the teleport only saves its destination
 	// (m_teleport_dest / m_teleport_options) and returns true — the

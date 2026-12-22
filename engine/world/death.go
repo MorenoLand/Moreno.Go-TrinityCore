@@ -551,6 +551,16 @@ func (s *Server) corpseLowGUIDLocked(mapID, instanceID uint32, ownerLow uint64) 
 		s.corpseGUIDSeq = make(map[corpseMapKey]uint32)
 	}
 	mapKey := corpseMapKey{mapID: mapID, instanceID: instanceID}
+	// ObjectGuidGenerator<HighGuid::Corpse>::Generate (ObjectGuid.h:300-309):
+	// no entry bits, overflow at next >= 0xFFFFFFFE, last counter handed
+	// out 0xFFFFFFFD (stored value is last issued). C++ shuts down; Go
+	// logs and returns 0 instead of wrapping through counter 0.
+	if s.corpseGUIDSeq[mapKey] >= 0xFFFFFFFD {
+		if s.Logger != nil {
+			s.Logger.Error("object: corpse GUID counter overflow, cannot generate new corpse GUIDs")
+		}
+		return 0
+	}
 	low := s.corpseGUIDSeq[mapKey] + 1
 	s.corpseGUIDSeq[mapKey] = low
 	if s.corpseGUIDByOwner == nil {
@@ -944,7 +954,7 @@ func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState
 		if err := rows.Scan(&c.guid, &c.mapID, &c.x, &c.y, &c.z, &c.orientation, &c.displayID, &c.itemCache, &c.bytes1, &c.bytes2, &c.guildID, &c.flags, &c.dynamicFlags, &c.corpseType, &c.phaseMask); err != nil {
 			return nil, 0, err
 		}
-		if c.guid <= 0 || uint32(c.mapID) != state.Map || uint32(c.phaseMask)&phaseMask == 0 || math.Hypot(c.x-float64(state.X), c.y-float64(state.Y)) > distance || !validMovementPosition(float32(c.x), float32(c.y), float32(c.z), float32(c.orientation)) {
+		if c.guid <= 0 || uint32(c.mapID) != state.Map || luaRangePhase(uint32(c.phaseMask))&luaRangePhase(phaseMask) == 0 || math.Hypot(c.x-float64(state.X), c.y-float64(state.Y)) > distance || !validMovementPosition(float32(c.x), float32(c.y), float32(c.z), float32(c.orientation)) {
 			continue
 		}
 		corpses = append(corpses, c)
@@ -1061,7 +1071,7 @@ func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState
 		}
 		s.corpseMu.Unlock()
 		for _, b := range bones {
-			if b.phaseMask&phaseMask == 0 || math.Hypot(float64(b.x)-float64(state.X), float64(b.y)-float64(state.Y)) > distance || !validMovementPosition(b.x, b.y, b.z, b.orientation) {
+			if luaRangePhase(b.phaseMask)&luaRangePhase(phaseMask) == 0 || math.Hypot(float64(b.x)-float64(state.X), float64(b.y)-float64(state.Y)) > distance || !validMovementPosition(b.x, b.y, b.z, b.orientation) {
 				continue
 			}
 			corpseGUID := uint64(0xF101)<<48 | uint64(b.lowGUID)

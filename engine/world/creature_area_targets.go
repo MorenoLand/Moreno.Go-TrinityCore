@@ -200,7 +200,7 @@ func (s *Server) creatureAIAreaEnemyCreatures(ctx context.Context, motion *creat
 			// area is a cylinder — 2D distance within the radius AND |dz| within
 			// the radius — not a 3D sphere.
 			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy > float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
 				continue
 			}
 			if g.cone {
@@ -472,7 +472,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 				continue
 			}
 			dx, dy := float64(x-leg.cx), float64(y-leg.cy)
-			if dx*dx+dy*dy > float64(leg.radius*leg.radius) || math.Abs(float64(z-leg.cz)) > float64(leg.radius) {
+			if dx*dx+dy*dy >= float64(leg.radius*leg.radius) || math.Abs(float64(z-leg.cz)) > float64(leg.radius) {
 				continue
 			}
 			// Spell::CheckEffectTarget default arm (Spell.cpp:7479-7481):
@@ -756,7 +756,7 @@ func (s *Server) creatureAIAreaEnemyPlayers(ctx context.Context, motion *creatur
 			// area is a cylinder — 2D distance within the radius AND |dz| within
 			// the radius — not a 3D sphere.
 			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy > float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
 				continue
 			}
 			if g.cone {
@@ -1023,7 +1023,7 @@ func (s *Server) creatureAIAreaAllyLegGroups(motion *creatureMotion, spell wotlk
 func creatureAllyGroupPasses(groups []friendlyAreaLegGroup, x, y, z float32, ally, party, raid bool, losPasses func(centerX, centerY, centerZ float32) bool) bool {
 	for _, g := range groups {
 		dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-		if dx*dx+dy*dy > float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+		if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
 			continue
 		}
 		if !losPasses(g.centerX, g.centerY, g.centerZ) {
@@ -1728,7 +1728,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 			continue
 		}
 		dx, dy := float64(candidate.X-refX), float64(candidate.Y-refY)
-		if dx*dx+dy*dy > float64(radius*radius) || math.Abs(float64(candidate.Z-refZ)) > float64(radius) {
+		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(candidate.Z-refZ)) > float64(radius) {
 			continue
 		}
 		if !losOK(candidate.X, candidate.Y, candidate.Z) {
@@ -1769,7 +1769,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 			continue
 		}
 		dx, dy := float64(cand.X-refX), float64(cand.Y-refY)
-		if dx*dx+dy*dy > float64(radius*radius) || math.Abs(float64(cand.Z-refZ)) > float64(radius) {
+		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(cand.Z-refZ)) > float64(radius) {
 			continue
 		}
 		if !losOK(cand.X, cand.Y, cand.Z) {
@@ -1815,7 +1815,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 				}
 				fx, fy, fz := float32(x), float32(y), float32(z)
 				dx, dy := float64(fx-refX), float64(fy-refY)
-				if dx*dx+dy*dy > float64(radius*radius) || math.Abs(float64(fz-refZ)) > float64(radius) {
+				if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(fz-refZ)) > float64(radius) {
 					continue
 				}
 				if !losOK(fx, fy, fz) {
@@ -4592,7 +4592,7 @@ func (s *Server) creatureCorpseAreaTargets(ctx context.Context, m *creatureMotio
 			// cylinder test — 2D distance within radius and |dz|
 			// within radius — centered on the caster (SRC).
 			dx, dy := float64(corpse.X-m.X), float64(corpse.Y-m.Y)
-			if dx*dx+dy*dy > float64(radius*radius) || math.Abs(float64(corpse.Z-m.Z)) > float64(radius) {
+			if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(corpse.Z-m.Z)) > float64(radius) {
 				continue
 			}
 			// No line-of-sight gate on corpses (Spell.cpp:2281):

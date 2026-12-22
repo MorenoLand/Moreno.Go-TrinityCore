@@ -185,7 +185,7 @@ func (s *session) handleTextEmote(ctx context.Context, payload []byte) bool {
 			targetIsCreature = true
 		}
 		if targetGUID>>48 == 0 && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-			_ = s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT name FROM characters WHERE guid = ?", uint32(targetGUID&0x00FFFFFF)).Scan(&name)
+			_ = s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT name FROM characters WHERE guid = ?", uint32(targetGUID)).Scan(&name)
 			if name.Valid {
 				targetName = name.String
 				targetIsCreature = false

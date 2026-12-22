@@ -1606,8 +1606,10 @@ func (s *session) loadBattlegroundData(ctx context.Context, guid uint64) {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return
 	}
-	_ = s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT instanceId, team, joinX, joinY, joinZ, joinO, joinMapId, taxiStart, taxiEnd, mountSpell
-		FROM character_battleground_data WHERE guid = ?`, guid).Scan(&s.bgData.InstanceID, &s.bgData.Team, &s.bgData.JoinX, &s.bgData.JoinY, &s.bgData.JoinZ, &s.bgData.JoinO, &s.bgData.JoinMap, &s.bgData.TaxiStart, &s.bgData.TaxiEnd, &s.bgData.MountSpell)
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT instanceId, team, joinX, joinY, joinZ, joinO, joinMapId, taxiStart, taxiEnd, mountSpell
+		FROM character_battleground_data WHERE guid = ?`, guid).Scan(&s.bgData.InstanceID, &s.bgData.Team, &s.bgData.JoinX, &s.bgData.JoinY, &s.bgData.JoinZ, &s.bgData.JoinO, &s.bgData.JoinMap, &s.bgData.TaxiStart, &s.bgData.TaxiEnd, &s.bgData.MountSpell); err == nil && s.bgData.JoinMap != 65535 {
+		s.bgData.JoinRecorded = true
+	}
 }
 
 func (s *session) loadInstanceTimeRestrictions(ctx context.Context) {
@@ -4553,7 +4555,7 @@ func (s *session) handleCharFactionChange(ctx context.Context, payload []byte) b
 			s.player.X = float32(spawnX)
 			s.player.Y = float32(spawnY)
 			s.player.Z = float32(spawnZ)
-			s.player.Orientation = float32(spawnO)
+			s.player.Orientation = normalizeOrientation(float32(spawnO))
 			s.sendPlayerUpdate()
 		}
 	}

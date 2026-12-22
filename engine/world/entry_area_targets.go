@@ -211,7 +211,7 @@ func (s *session) spellEntryAreaTargetsWithCenters(ctx context.Context, spell wo
 					continue
 				}
 				dx, dy := float64(c.x-leg.cx), float64(c.y-leg.cy)
-				if dx*dx+dy*dy > leg.radius*leg.radius || math.Abs(float64(c.z-leg.cz)) > leg.radius {
+				if dx*dx+dy*dy >= leg.radius*leg.radius || math.Abs(float64(c.z-leg.cz)) > leg.radius {
 					continue
 				}
 				// Spell::CheckEffectTarget default arm (Spell.cpp:7479-7481):

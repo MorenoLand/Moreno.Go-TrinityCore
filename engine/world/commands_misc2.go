@@ -1077,7 +1077,7 @@ func misc2MovegenTargetLine(ctx context.Context, s *session, verb string, target
 	if targetGUID == 0 {
 		return verb + ": no target"
 	}
-	counter := uint32(targetGUID & 0x00FFFFFF)
+	counter := objectGUIDCounter(targetGUID)
 	if s != nil && s.server != nil {
 		if target := s.server.playerSessionForGUID(targetGUID); target != nil && target.player != nil {
 			return fmt.Sprintf("%s player %s (GUID: %d)", verb, target.player.Name, counter)
@@ -1108,7 +1108,7 @@ func (s *session) handleCmdMovegens(ctx context.Context) bool {
 	}
 	if s.server != nil {
 		if target := s.server.playerSessionForGUID(s.selection); target != nil && target.player != nil {
-			s.sendSysMessage(fmt.Sprintf("Movement generators for Player %d:", uint32(target.player.GUID&0x00FFFFFF)))
+			s.sendSysMessage(fmt.Sprintf("Movement generators for Player %d:", uint32(target.player.GUID)))
 			if target.player.TaxiPath != "" {
 				s.sendSysMessage("Flight")
 			} else {
