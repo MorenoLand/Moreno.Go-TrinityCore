@@ -1200,6 +1200,37 @@ func (s *session) resetTransportPassengerVisibility() {
 	s.visibleTransportPassengersMu.Unlock()
 }
 
+// sendRemoveTransports is Map::SendRemoveTransports (Map.cpp:2985-2996)
+// from RemovePlayerFromMap (:1017): an out-of-range update block for
+// every transport on the origin map except the player's own.
+func (s *session) sendRemoveTransports(mapID, instanceID uint32) {
+	if s == nil || s.server == nil || s.player == nil {
+		return
+	}
+	updates := protocol.NewUpdateData()
+	count := 0
+	s.server.transportMu.Lock()
+	for _, transport := range s.server.transports {
+		if transport == nil || transport.Spawn.Map != mapID ||
+			(transport.InstanceID != 0 && transport.InstanceID != instanceID) {
+			continue
+		}
+		rawGUID := transportGUID(transport.Spawn.GUID)
+		if rawGUID == s.player.TransportGUID {
+			continue
+		}
+		updates.AddOutOfRangeGUID(rawGUID)
+		count++
+	}
+	s.server.transportMu.Unlock()
+	if count == 0 {
+		return
+	}
+	if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
+		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
+	}
+}
+
 // pruneVisibleTransportPlayers drops the given GUIDs from the observer's
 // visiblePlayers set and returns only the ones actually marked, so the
 // caller sends out-of-range destroys exactly for players the client
@@ -1908,6 +1939,29 @@ func (s *Server) removeInstanceTransports(instanceID uint32) {
 	}
 	if len(removed) == 0 {
 		return
+	}
+	// RemoveFromMap<Transport> (Map.cpp:1055-1065): every player on
+	// the map except the transport's own passengers gets the
+	// out-of-range block; passengers are excluded (their detach
+	// below owns their client state).
+	for _, transport := range removed {
+		rawGUID := transportGUID(transport.Spawn.GUID)
+		updates := protocol.NewUpdateData()
+		updates.AddOutOfRangeGUID(rawGUID)
+		packet, err := updates.BuildPacket(s.compressionLevel())
+		if err != nil || packet == nil {
+			continue
+		}
+		s.sessionsMu.RLock()
+		for sess := range s.sessions {
+			if sess == nil || !sess.authed || !sess.worldReady.Load() || sess.player == nil ||
+				sess.player.Map != transport.Spawn.Map || sess.player.InstanceID != instanceID ||
+				sess.player.TransportGUID == rawGUID {
+				continue
+			}
+			_ = sess.write(packet.Opcode, packet.Payload.Bytes(), true)
+		}
+		s.sessionsMu.RUnlock()
 	}
 	s.sessionsMu.RLock()
 	defer s.sessionsMu.RUnlock()

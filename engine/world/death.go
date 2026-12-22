@@ -2012,8 +2012,9 @@ func (s *session) spawnCorpseObject(ctx context.Context, displayID uint32, battl
 }
 
 // despawnCorpseObject mirrors the corpse despawn on the corpse's own map
-// (Map::RemoveCorpse): the out-of-range update goes to players near the
-// corpse, not near the player.
+// (Map::RemoveCorpse -> RemoveFromMap -> DestroyForNearbyPlayers,
+// Map.cpp:1031-1049): SMSG_DESTROY_OBJECT to players near the corpse
+// (the owner included only when in range), not an out-of-range block.
 func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32) {
 	// Mirror of the m_corpse clear on reclaim/resurrect: corpse-anchored
 	// distance checks fall back to the player position.
@@ -2030,14 +2031,13 @@ func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32)
 		return
 	}
 	corpseGUID := uint64(0xF101)<<48 | uint64(lowGUID)
-	updates := protocol.NewUpdateData()
-	updates.AddOutOfRangeGUID(corpseGUID)
-	packet, err := updates.BuildPacket(s.compressionLevel())
-	if err == nil && packet != nil {
-		_ = s.write(packet.Opcode, packet.Payload.Bytes(), true)
-		if s.server != nil {
-			s.server.broadcastToVisibleSet(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, x, y, z, s)
+	if s.server != nil {
+		phase := uint32(1)
+		if s.player != nil {
+			phase = s.currentPlayerPhaseMask()
 		}
+		s.server.destroyForNearbyPlayers(mapID, instanceID, corpseGUID, x, y, z,
+			phase, s.server.visibilityRangeForMap(mapID), 0, false, 0)
 	}
 }
 

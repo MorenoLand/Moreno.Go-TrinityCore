@@ -2879,6 +2879,24 @@ func (s *Server) broadcastDestroyObjectAt(mapID, instanceID uint32, guid uint64,
 	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, phase, s.gameObjectVisibilityRange(mapID, instanceID, guid), 0, false, 0)
 }
 
+// broadcastDestroyObjectInstanceWide/MapWide send SMSG_DESTROY_OBJECT
+// without a position gate, for removals whose object never
+// materialized a state to range from; the client ignores a destroy
+// for an object it never created.
+func (s *Server) broadcastDestroyObjectInstanceWide(mapID, instanceID uint32, guid uint64) {
+	buf := protocol.NewBuffer(9)
+	buf.WriteU64(guid)
+	buf.WriteU8(0)
+	s.broadcastToInstance(mapID, instanceID, uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), buf.Bytes(), nil)
+}
+
+func (s *Server) broadcastDestroyObjectMapWide(mapID uint32, guid uint64) {
+	buf := protocol.NewBuffer(9)
+	buf.WriteU64(guid)
+	buf.WriteU8(0)
+	s.broadcastToMap(mapID, uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), buf.Bytes())
+}
+
 // destroyForNearbyPlayers is WorldObject::DestroyForNearbyPlayers
 // (Object.cpp:3512-3541) over DestroyForPlayer (:250-273): every
 // player within the object's GetVisibilityRange (radius; dead
@@ -3771,6 +3789,9 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		// instance twin's arm); runtime GUIDs match no DB row.
 		s.setGameObjectHidden(guid, true)
 		s.broadcastGameObjectDespawn(mapID, guid)
+		// RemoveFromMap destroys regardless of materialization
+		// (Map.cpp:1040-1041); map-wide fallback like the anim.
+		s.broadcastDestroyObjectMapWide(mapID, guid)
 	}
 	// Eluna WORLD_EVENT_ON_DELETE_GAMEOBJECT (32): GameObject::Delete
 	// (GameObject.cpp:924, pool else AddObjectToRemoveList at :940) and

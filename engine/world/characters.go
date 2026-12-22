@@ -2167,15 +2167,9 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	}
 	s.sendVisiblePlayerAuras(nearbyPlayerGUIDs)
 	s.sendVisibleCreatureAuras(state)
-	// Map::RemovePlayerFromMap (Maps/Map.cpp:1011) fires OnPlayerLeaveMap
-	// before the destination's AddPlayerToMap enter: a far teleport leaves
-	// the origin pair, which completeWorldPort still holds in the farTeleport
-	// origin fields (cleared only in the tails below). The pair guard skips
-	// same-map/same-instance acks, and initialLoginPending guards the unset
-	// origin on a login-ack path; near teleports never reach this site.
-	if !s.initialLoginPending && (s.farTeleportOriginMap != s.player.Map || s.farTeleportOriginInstanceID != s.player.InstanceID) {
-		s.triggerMapLeaveEvent(ctx, s.farTeleportOriginMap, s.farTeleportOriginInstanceID)
-	}
+	// OnPlayerLeaveMap fired at far-teleport initiation
+	// (removePlayerFromMapNotify, Map.cpp:1011), before the destination
+	// entry below.
 	// Map::AddPlayerToMap converts the player's corpse to bones on
 	// every alive entry, before the enter hook (Map.cpp:613-616);
 	// the login route arms it via loadedCorpseBones, but a player who
@@ -5359,10 +5353,31 @@ func (s *session) triggerLogout(ctx context.Context, disconnected bool) {
 		s.server.lfgOnPlayerLogout(s, disconnected)
 	}
 	s.triggerPlayerEvent(ctx, scripting.PlayerEventLogout, s.luaPlayer())
-	// Map::RemovePlayerFromMap on logout: the player leaves its current map
-	// with no destination entry following, so the leave fires here for the
-	// live pair (logoutHook above keeps this single-fire per session).
-	s.triggerMapLeaveEvent(ctx, s.player.Map, s.player.InstanceID)
+	// Map::RemovePlayerFromMap on logout: the player leaves its current
+	// map with no destination entry following (logoutHook above keeps
+	// this single-fire per session).
+	s.removePlayerFromMapNotify(ctx)
+}
+
+// removePlayerFromMapNotify is Map::RemovePlayerFromMap's observable
+// head (Map.cpp:1007-1029): UpdateZone(MAP_INVALID_ZONE, 0) legs
+// (battlefield leave, area-dependent aura strip), OnPlayerLeaveMap,
+// CombatStop, DestroyForNearbyPlayers via RemoveFromWorld, and
+// SendRemoveTransports, all on the origin map before any destination
+// overwrite. Grid removal / delete collapse into the session models.
+func (s *session) removePlayerFromMapNotify(ctx context.Context) {
+	if s == nil || s.player == nil || s.server == nil {
+		return
+	}
+	mapID, instanceID := s.player.Map, s.player.InstanceID
+	s.server.handleWGPlayerLeave(s)
+	s.updateAreaDependentAuras(ctx, 0, 0)
+	s.triggerMapLeaveEvent(ctx, mapID, instanceID)
+	s.stopPlayerCombat(ctx)
+	s.server.destroyForNearbyPlayers(mapID, instanceID, s.playerGUID,
+		s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(),
+		s.server.visibilityRangeForMap(mapID), s.player.CombatReach, false, 0)
+	s.sendRemoveTransports(mapID, instanceID)
 }
 
 // saveTimeInstanceID is the instance a full save writes for this session:

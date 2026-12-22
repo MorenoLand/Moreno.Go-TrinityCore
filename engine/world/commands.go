@@ -611,6 +611,13 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		// destination coords instead. The near branch never reaches
 		// here, so near teleports keep passengers seated.
 		s.ejectVehiclePassengersAtMapLeave(context.Background())
+		// Map::RemovePlayerFromMap (Map.cpp:1007-1029) runs at far
+		// teleport initiation on the origin map, before NEW_WORLD:
+		// invalid-zone legs, leave hook, CombatStop, destroy to
+		// origin observers, SendRemoveTransports.
+		if s.worldReady.Load() {
+			s.removePlayerFromMapNotify(context.Background())
+		}
 		s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation = mapID, x, y, z, orientation
 	}
 	if !sameMap {

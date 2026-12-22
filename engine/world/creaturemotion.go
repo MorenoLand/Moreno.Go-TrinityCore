@@ -35,6 +35,11 @@ type playerPos struct {
 	FactionTemplate uint32
 	Reputations     map[uint32]playerReputation
 	Sess            *session
+	// Radius overrides the sweep-center activation range when > 0:
+	// far-visit centers (Map.cpp:820-855) visit at the far unit's
+	// GetGridActivationRange (sight distance, or map range when
+	// active), not the player's map range.
+	Radius float64
 }
 
 type creatureMotionSpawnKey struct {
@@ -11185,6 +11190,85 @@ func (s *Server) creatureSweepCenters(players []playerPos) []playerPos {
 			IsGM: p.IsGM, SeesHidden: p.SeesHidden, IsDead: p.IsDead,
 		})
 	}
+	centers = append(centers, s.farVisitCenters(players)...)
+	return centers
+}
+
+// farVisitCenters is Map::Update's three far-visitation legs
+// (Map.cpp:820-855): creatures in PvE combat with a player, non-player
+// casters of auras applied to a player, and the player's summon slots
+// (pet + totems) visit their own cells when beyond visibility, so a
+// far combatant/caster/summon and its neighbours keep updating
+// instead of freezing. The far test is IsWithinDistInMap(player,
+// GetVisibilityRange(), false) negated: 2D distance against visibility
+// plus both combat reaches, with phase-disjoint counting as far
+// (Object.cpp:1147-1167). Each center visits at the unit's
+// GetGridActivationRange: map range when active, sight distance
+// otherwise (Object.cpp:1518-1532; Turret/Archer spell-range sight
+// reads through the stored SightDistance only here, no ctx for the
+// spell load). Centers carry GUID 0 / no session like viewpoint
+// centers. C++ quirk not replicated: cross-instance/cross-map units
+// pass its map checks and visit this map at their coords; Go resolves
+// motions on the player's own map/instance only.
+func (s *Server) farVisitCenters(players []playerPos) []playerPos {
+	var centers []playerPos
+	for _, p := range players {
+		if p.Sess == nil || p.Sess.player == nil {
+			continue
+		}
+		seen := make(map[uint64]struct{})
+		var guids []uint64
+		add := func(guid uint64) {
+			if guid == 0 {
+				return
+			}
+			if _, dup := seen[guid]; dup {
+				return
+			}
+			seen[guid] = struct{}{}
+			guids = append(guids, guid)
+		}
+		if p.Sess.player.UnitFlags&unitFlagInCombat != 0 {
+			for _, guid := range s.combatRefPartners(p.Map, p.InstanceID, p.GUID) {
+				add(guid)
+			}
+		}
+		for _, aura := range p.Sess.activeAuras {
+			if aura != nil && aura.CasterGUID != 0 && s.findSessionByGUID(aura.CasterGUID) == nil {
+				add(aura.CasterGUID)
+			}
+		}
+		add(p.Sess.player.PetGUID)
+		for _, guid := range p.Sess.player.TotemSlots {
+			add(guid)
+		}
+		visRange := s.visibilityRangeForMap(p.Map)
+		playerPhase := p.Sess.currentPlayerPhaseMask()
+		for _, guid := range guids {
+			m := s.findCreatureMotion(p.Map, p.InstanceID, guid)
+			if m == nil || m.Health == 0 {
+				continue
+			}
+			bound := visRange + float64(m.CombatReach) + float64(p.Sess.player.CombatReach)
+			far := math.Hypot(float64(m.X-p.X), float64(m.Y-p.Y)) > bound ||
+				s.creatureEffectivePhaseMask(m)&playerPhase == 0
+			if !far {
+				continue
+			}
+			radius := s.creatureSightRange()
+			if m.SightDistanceSet {
+				radius = float64(m.SightDistance)
+			}
+			if m.Active {
+				radius = visRange
+			}
+			centers = append(centers, playerPos{
+				Map: p.Map, InstanceID: p.InstanceID, X: m.X, Y: m.Y, Z: m.Z,
+				IsGM: p.IsGM, SeesHidden: p.SeesHidden, IsDead: p.IsDead,
+				Radius: radius,
+			})
+		}
+	}
 	return centers
 }
 
@@ -11328,6 +11412,9 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 		// Player grid activation range (Object.cpp:1518-1532): the
 		// center's map range, so instance/BG sweeps reach 170/533.
 		distance := s.gridActivationRange(p.Map)
+		if p.Radius > 0 {
+			distance = p.Radius
+		}
 		// VisitNearbyCellsOf visits whole cells (cellAreaBounds), so
 		// the DB box is the cell-quantized area, not the exact
 		// ±distance square; BETWEEN is inclusive, shave the
@@ -11475,6 +11562,9 @@ func (s *Server) summonedMotionsInRange(players []playerPos) []*creatureMotion {
 	s.motionMu.Lock()
 	for _, p := range centers {
 		distance := s.gridActivationRange(p.Map)
+		if p.Radius > 0 {
+			distance = p.Radius
+		}
 		for _, motion := range s.motionMapLocked(p.Map, p.InstanceID) {
 			if motion == nil || !motion.IsTempSummon || (motion.TransportGUID != 0 && motion.VehicleGUID == 0) {
 				continue
@@ -13498,6 +13588,18 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if motion == nil {
 		return
 	}
+	// Map::CreatureRelocation (Map.cpp:1137 same-cell, move-list
+	// completion :1297) ends in UpdateObjectVisibility(false): a step
+	// that moved the creature leaves the deferred notify mark
+	// ProcessRelocationNotifies consumes on the grid timer, so a
+	// creature walking into a stationary observer's range creates
+	// there instead of sending movement for an unknown GUID.
+	startX, startY := motion.X, motion.Y
+	defer func() {
+		if motion.Health > 0 && (motion.X != startX || motion.Y != startY) {
+			s.updateUnitVisibility(ctx, motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, false)
+		}
+	}()
 	// A vehicle passenger carries a stamped TransportGUID (the vehicle
 	// base, VehicleJoinEvent :865-869), but it still steps: this gate is
 	// for real transport riders only, whose movement the transport arm

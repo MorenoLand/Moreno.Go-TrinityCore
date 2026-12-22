@@ -232,7 +232,7 @@ func (s *Server) updateMapServerEvents(ctx context.Context, diff time.Duration) 
 	seen := map[mapKey]struct{}{}
 	s.sessionsMu.RLock()
 	for sess := range s.sessions {
-		if sess == nil || sess.player == nil {
+		if sess == nil || sess.player == nil || !sess.worldReady.Load() {
 			continue
 		}
 		seen[mapKey{sess.player.Map, sess.player.InstanceID}] = struct{}{}

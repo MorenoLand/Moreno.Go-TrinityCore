@@ -1995,6 +1995,11 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 		// row, so hiding one is harmless.
 		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, true)
 		s.broadcastGameObjectDespawnInInstance(mapID, instanceID, guid)
+		// RemoveFromMap destroys regardless of materialization
+		// (Map.cpp:1040-1041); with no state position the destroy
+		// rides the same instance-wide fallback as the anim above
+		// (client no-op where the object was never created).
+		s.broadcastDestroyObjectInstanceWide(mapID, instanceID, guid)
 		return
 	}
 	if !state.IsRuntimeSpawn {

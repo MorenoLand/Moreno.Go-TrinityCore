@@ -6025,9 +6025,7 @@ func (s *Server) visibilityRangeForMap(mapID uint32) float64 {
 // active object (every player, active creatures/GOs) activates cells
 // out to the map visibility range. The cinematic max(170, map) leg
 // has no Go CinematicMgr twin and stays out; the inactive-creature
-// m_SightDistance leg (creatureSightRangeFor) has no Go consumer —
-// no far-combat/aura-caster/summon cell visitation replicates
-// Map.cpp:820-855 — so it stays out too.
+// m_SightDistance leg rides farVisitCenters (Map.cpp:820-855).
 func (s *Server) gridActivationRange(mapID uint32) float64 {
 	return s.visibilityRangeForMap(mapID)
 }

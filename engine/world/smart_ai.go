@@ -2586,6 +2586,9 @@ func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 				continue
 			}
 			distance := s.gridActivationRange(p.Map)
+			if p.Radius > 0 {
+				distance = p.Radius
+			}
 			if cellAreaContains(float64(p.X), float64(p.Y), distance, float64(x), float64(y)) {
 				return true
 			}
@@ -2639,9 +2642,10 @@ func (s *Server) updateGameObjectSmartAI(ctx context.Context, now time.Time) {
 	}
 	s.transportMu.Unlock()
 	for _, r := range transportRefs {
-		if !near(r.mapID, r.instanceID, r.x, r.y) {
-			continue
-		}
+		// Map::Update updates every transport unconditionally
+		// (Map.cpp:870-879) and Transport::Update runs its AI with
+		// no grid-active gate (Transport.cpp:121-128), unlike static
+		// GOs above: a far transport's SmartAI timers keep running.
 		motion, state := s.smartStateForTransport(ctx, r.guid)
 		if motion == nil || state == nil {
 			continue

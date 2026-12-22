@@ -460,6 +460,11 @@ func (s *session) handleMoveTeleportAck(ctx context.Context, payload []byte) boo
 	oldOrientation := s.player.Orientation
 	destO := normalizeOrientation(dest.Orientation)
 	s.player.X, s.player.Y, s.player.Z, s.player.Orientation = dest.X, dest.Y, dest.Z, destO
+	if s.server != nil {
+		// PlayerRelocation's UpdateObjectVisibility(false) mark
+		// (Map.cpp:1110) on the ack relocation.
+		s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, dest.X, dest.Y, false)
+	}
 	// A near-teleporting base keeps its kit (only far teleports eject at
 	// initiation), so the kit's position follows the acked destination
 	// the same way the walking arm syncs it on packets; a ridden kit is
@@ -1004,6 +1009,12 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		// and Relocate/SetOrientation normalizes the stored orientation.
 		if relocated {
 			s.player.X, s.player.Y, s.player.Z = info.X, info.Y, info.Z
+			// Map::PlayerRelocation (Map.cpp:1110) ends in
+			// UpdateObjectVisibility(false): the deferred notify mark
+			// ProcessRelocationNotifies consumes on the grid timer.
+			if s.server != nil {
+				s.server.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
+			}
 		}
 		if relocated || turned {
 			s.player.Orientation = normalizeOrientation(info.Orientation)

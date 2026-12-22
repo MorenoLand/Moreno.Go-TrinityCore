@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"math"
+	"math/rand/v2"
 	"time"
 )
 
@@ -107,33 +108,137 @@ func (s *Server) updateUnitVisibilityForced(ctx context.Context, mapID, instance
 	s.relocateVisibilityMIOS(ctx, mapID, instanceID, x, y, players, time.Now())
 }
 
-// drainVisibilityDirty consumes the deferred UpdateObjectVisibility marks:
-// one VisibleChangesNotifier pass covers every dirty unit (the Go rebuild
-// is observer-global, not range-limited like C++'s), then the
-// AIRelocationNotifier leg runs per mark. Called from
-// updateActiveCreatures on the world tick.
+// visibilityNotifyBucket is one NGrid twin for the relocation-notify
+// timer: Map::ProcessRelocationNotifies (Map.cpp:930-1005) runs per
+// ACTIVE grid on its PeriodicTimer, and ResetNotifier clears the
+// NOTIFY_VISIBILITY_CHANGED flags of creatures/players in that grid's
+// marked cells only. Go has no grids; marks bucket by map/instance and
+// SIZE_OF_GRIDS (533.3333) coordinates, each bucket carrying the
+// PeriodicTimer expiry (initial irand(0,1000), NGrid.cpp:21-26).
+type visibilityNotifyBucket struct {
+	mapID, instanceID uint32
+	gx, gy            int32
+}
+
+func visibilityNotifyBucketFor(e visibilityDirtyEntry) visibilityNotifyBucket {
+	return visibilityNotifyBucket{e.mapID, e.instanceID,
+		int32(math.Floor(float64(e.x) / goSizeOfGrids)),
+		int32(math.Floor(float64(e.y) / goSizeOfGrids))}
+}
+
+// visibilityNotifyPeriodForMap is m_VisibilityNotifyPeriod by map type
+// (Map.cpp:308-313, InstanceMap :3820-3825, BattlegroundMap
+// :4323-4328; World.cpp:1288-1290, defaults 1000, unclamped). A
+// non-positive configured period fires every drain, as C++ TReset
+// (expire += max(period, diff), Timer.h:182) does.
+func (s *Server) visibilityNotifyPeriodForMap(mapID uint32) int64 {
+	period := s.Config.VisibilityNotifyPeriodContinents
+	if s.Data != nil {
+		if entry, found, err := s.Data.Map(mapID); err == nil && found {
+			switch entry.InstanceType {
+			case 1, 2:
+				period = s.Config.VisibilityNotifyPeriodInstances
+			case 3, 4:
+				period = s.Config.VisibilityNotifyPeriodBGArenas
+			}
+		}
+	}
+	if period <= 0 {
+		// Zero config (unloaded/test servers) reads as the C++ default;
+		// an explicitly configured 0 is indistinguishable here and
+		// also lands on 1000 instead of every-tick.
+		return 1000
+	}
+	return int64(period)
+}
+
+// drainVisibilityDirty is Map::ProcessRelocationNotifies +
+// ResetNotifier (Map.cpp:918-1005): each bucket's timer advances by
+// the elapsed diff (TUpdate); buckets whose timer passed consume
+// their marks (DelayedUnitRelocation twin: reciprocal player
+// create/destroy via refreshPlayerVisibility, creature/GO creates for
+// stationary observers via streamNearbyObjects, MIOS per mark) and
+// reset by max(period, diff) preserving overshoot (TReset). Marks in
+// unpassed buckets persist, as flags in unmarked cells do. Called
+// from updateActiveCreatures on the world tick; with no players
+// online the marks persist (Map.cpp:904-905 gate).
 func (s *Server) drainVisibilityDirty(ctx context.Context) {
 	if s == nil {
 		return
 	}
+	now := time.Now()
 	s.visibilityDirtyMu.Lock()
 	if len(s.visibilityDirty) == 0 {
+		s.visibilityNotifyLast = now
 		s.visibilityDirtyMu.Unlock()
 		return
 	}
-	entries := make([]visibilityDirtyEntry, 0, len(s.visibilityDirty))
-	for _, e := range s.visibilityDirty {
-		entries = append(entries, e)
-	}
-	s.visibilityDirty = make(map[uint64]visibilityDirtyEntry)
-	s.visibilityDirtyMu.Unlock()
-	s.refreshPlayerVisibility()
 	players := s.snapshotPlayerPositions()
 	if len(players) == 0 {
+		s.visibilityNotifyLast = now
+		s.visibilityDirtyMu.Unlock()
 		return
 	}
-	now := time.Now()
-	for _, e := range entries {
+	var diff int64
+	if !s.visibilityNotifyLast.IsZero() {
+		diff = now.Sub(s.visibilityNotifyLast).Milliseconds()
+	}
+	s.visibilityNotifyLast = now
+	if s.visibilityNotifyExpire == nil {
+		s.visibilityNotifyExpire = make(map[visibilityNotifyBucket]int64)
+	}
+	buckets := make(map[visibilityNotifyBucket][]uint64)
+	for guid, e := range s.visibilityDirty {
+		b := visibilityNotifyBucketFor(e)
+		buckets[b] = append(buckets[b], guid)
+	}
+	var due []visibilityDirtyEntry
+	for b, guids := range buckets {
+		expire, known := s.visibilityNotifyExpire[b]
+		if !known {
+			expire = int64(rand.IntN(1001))
+		}
+		expire -= diff
+		if expire > 0 {
+			s.visibilityNotifyExpire[b] = expire
+			continue
+		}
+		period := s.visibilityNotifyPeriodForMap(b.mapID)
+		if diff > period {
+			period = diff
+		}
+		s.visibilityNotifyExpire[b] = expire + period
+		for _, guid := range guids {
+			due = append(due, s.visibilityDirty[guid])
+			delete(s.visibilityDirty, guid)
+		}
+	}
+	s.visibilityDirtyMu.Unlock()
+	if len(due) == 0 {
+		return
+	}
+	s.refreshPlayerVisibility()
+	// DelayedUnitRelocation creature/player legs: stationary
+	// observers within visibility range of a consumed mark re-stream
+	// their neighbourhood (additive creates; creature/GO range-out
+	// destroys need a per-session created-set Go does not keep).
+	streamed := make(map[*session]struct{})
+	for _, e := range due {
+		visRange := s.visibilityRangeForMap(e.mapID)
+		for _, p := range players {
+			if p.Sess == nil || p.Map != e.mapID || p.InstanceID != e.instanceID {
+				continue
+			}
+			if _, done := streamed[p.Sess]; done {
+				continue
+			}
+			if math.Hypot(float64(p.X-e.x), float64(p.Y-e.y)) <= visRange {
+				streamed[p.Sess] = struct{}{}
+				p.Sess.streamNearbyObjects(ctx)
+			}
+		}
+	}
+	for _, e := range due {
 		s.relocateVisibilityMIOS(ctx, e.mapID, e.instanceID, e.x, e.y, players, now)
 	}
 }

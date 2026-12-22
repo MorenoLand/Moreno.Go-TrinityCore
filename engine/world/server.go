@@ -329,6 +329,8 @@ type Server struct {
 	// forced fan-out for each. Guarded by visibilityDirtyMu.
 	visibilityDirtyMu        sync.Mutex
 	visibilityDirty          map[uint64]visibilityDirtyEntry
+	visibilityNotifyExpire   map[visibilityNotifyBucket]int64
+	visibilityNotifyLast     time.Time
 	formationMu              sync.RWMutex
 	formationRows            map[uint32]formationRow    // creature_formations by member low GUID (FormationMgr::_creatureGroupMap)
 	formationLeaders         map[uint32][]uint32        // leader low GUID -> member low GUIDs
@@ -1966,6 +1968,15 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateWeather(ctx, now)
 			s.updateTimeSync(now)
 			s.updateMailDeliveries(ctx, now.Unix())
+			// Map::Update processes due respawns before visiting cells
+			// (Map.cpp:783-793), so a creature respawned this tick
+			// steps this tick.
+			if !s.respawnTimesLoaded {
+				s.cleanupExpiredInstanceSaves(ctx)
+				s.loadCreatureRespawnTimes(ctx)
+				s.respawnTimesLoaded = true
+			}
+			s.processCreatureRespawns(ctx, now)
 			s.updateActiveCreatures(ctx)
 			s.updatePetRuntime(ctx, now, diff)
 			s.updateDynamicSpellAuras(ctx, now)
@@ -1986,12 +1997,6 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateLFGFindGroups()
 			s.updateLFGQueueTimers(now, diff)
 			s.updateRestedBonuses(ctx, now)
-			if !s.respawnTimesLoaded {
-				s.cleanupExpiredInstanceSaves(ctx)
-				s.loadCreatureRespawnTimes(ctx)
-				s.respawnTimesLoaded = true
-			}
-			s.processCreatureRespawns(ctx, now)
 			s.processCreatureCorpseRemovals(ctx, now)
 			s.processEvadeDespawns(ctx, now)
 			s.updatePlayerDeathTimers(ctx, now)
