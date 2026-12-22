@@ -6937,15 +6937,22 @@ func (s *session) sendInventoryItemsMode(ctx context.Context, mode uint8) error 
 		}
 		return uint32(value)
 	}
+	// Item::LoadFromDB enchantments via _LoadIntoDataField
+	// (Item.cpp:468, Object.cpp:595-613): a token count other than
+	// the 36 slots loads nothing; a bad token stops the load with
+	// earlier slots already applied (StringTo<uint32> also rejects
+	// negatives instead of wrapping them).
 	parseItemFields := func(raw string, values []uint32) {
-		for index, token := range strings.Fields(raw) {
-			if index >= len(values) {
+		fields := strings.Fields(raw)
+		if len(fields) != len(values) {
+			return
+		}
+		for index, token := range fields {
+			value, parseErr := strconv.ParseUint(token, 10, 32)
+			if parseErr != nil {
 				break
 			}
-			value, parseErr := strconv.ParseInt(token, 10, 64)
-			if parseErr == nil {
-				values[index] = uint32(value)
-			}
+			values[index] = uint32(value)
 		}
 	}
 	updates := protocol.NewUpdateData()

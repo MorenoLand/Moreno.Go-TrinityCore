@@ -979,9 +979,13 @@ func (s *Server) buildNearbyCorpseUpdates(ctx context.Context, state playerState
 	for i, c := range corpses {
 		if fields := strings.Fields(c.itemCache); len(fields) == corpseItemSlots {
 			for slot := 0; slot < corpseItemSlots; slot++ {
-				if v, err := strconv.ParseUint(fields[slot], 10, 32); err == nil {
-					caches[i][slot] = uint32(v)
+				// _LoadIntoDataField (Object.cpp:595-613): a bad token
+				// stops the load with earlier slots already applied.
+				v, err := strconv.ParseUint(fields[slot], 10, 32)
+				if err != nil {
+					break
 				}
+				caches[i][slot] = uint32(v)
 			}
 		}
 	}
