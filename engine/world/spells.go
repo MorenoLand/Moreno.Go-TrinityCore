@@ -64584,7 +64584,7 @@ func (s *session) polymorphVisualDummyEffect(ctx context.Context) {
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
-	guid, ok := s.nearestCreatureEntryGUIDInRange(18744, 30, s.player.X, s.player.Y, s.player.Z, 0, true)
+	guid, ok := s.nearestCreatureEntryGUIDInRange(18744, 30, s.player.X, s.player.Y, s.player.Z, float64(s.player.CombatReach), s.currentPlayerPhaseMask(), 0, true)
 	if !ok || guid == 0 {
 		return
 	}

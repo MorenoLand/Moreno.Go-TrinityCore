@@ -2262,6 +2262,16 @@ func (s *Server) nextDynamicGameObjectLowGUID() uint32 {
 	return s.nextDynamicGOGUID
 }
 
+// summonGOAnimProgress is the SummonGameObject Create animprogress
+// (Object.cpp:2079 passes 255; GameObject.cpp:353-391 applies it for
+// every type except fishing nodes, which read 0).
+func summonGOAnimProgress(goType uint8) uint8 {
+	if goType == GameObjectTypeFishingNode {
+		return 0
+	}
+	return 255
+}
+
 func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {
 	if s == nil || dyn == nil {
 		return
@@ -2285,6 +2295,7 @@ func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {
 		RotationZ:      dynLocalRotation(dyn)[2],
 		RotationW:      dynLocalRotation(dyn)[3],
 		State:          dyn.State,
+		AnimProgress:   dyn.AnimProgress,
 		Type:           dyn.Type,
 		DisplayID:      dyn.DisplayID,
 		Size:           dyn.Size,

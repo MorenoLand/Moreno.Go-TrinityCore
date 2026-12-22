@@ -246,7 +246,9 @@ func (origin luaRangeOrigin) passes(srv *Server, cand luaRangeCandidate, rangeVa
 	dy := float64(cand.y - origin.y)
 	dz := float64(cand.z - origin.z)
 	raw := math.Sqrt(dx*dx + dy*dy + dz*dz)
-	if raw > rangeVal+float64(origin.reach)+float64(cand.reach) {
+	// IsWithinDistInMap is strict: raw < range + both reaches
+	// (Position.h:146 IsInDist).
+	if raw >= rangeVal+float64(origin.reach)+float64(cand.reach) {
 		return 0, false
 	}
 	adjusted := raw - float64(origin.reach) - float64(cand.reach)

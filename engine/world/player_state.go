@@ -7228,14 +7228,24 @@ func (s *session) handleAlterAppearance(ctx context.Context, payload []byte) boo
 	// SendBarberShopResult(BARBER_SHOP_RESULT_NOT_ON_CHAIR) (=2).
 	foundChair := false
 	var chairHeight uint8
-	var bestDist2 float32
+	var bestAdj float64
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		px, py, pz := s.player.X, s.player.Y, s.player.Z
-		s.scanNearbyGameObjectsAt(ctx, s.player.Map, s.player.InstanceID, px, py, 5.0, func(g nearbyGameObject) {
-			dx, dy, dz := g.x-px, g.y-py, g.z-pz
-			dist2 := dx*dx + dy*dy + dz*dz
-			if dist2 > 25.0 {
+		// FindNearestGameObjectOfType gate is IsWithinDistInMap(5.0):
+		// raw 3D strictly under 5 + player combat reach (GO reach 0),
+		// winner by GetDistance (raw minus reach, floored at 0). The
+		// type checker has no spawned filter (GridNotifiers.h:793-800);
+		// scanNearbyGameObjectsAt skips hidden GOs, so an unspawned
+		// chair is a residual miss.
+		reach := float64(s.player.CombatReach)
+		s.scanNearbyGameObjectsAt(ctx, s.player.Map, s.player.InstanceID, px, py, 5.0+float32(reach), func(g nearbyGameObject) {
+			raw := distance3D(px, py, pz, g.x, g.y, g.z)
+			if raw >= 5.0+reach {
 				return
+			}
+			adj := raw - reach
+			if adj < 0 {
+				adj = 0
 			}
 			var goType uint8
 			var data0 uint32
@@ -7247,11 +7257,11 @@ func (s *session) handleAlterAppearance(ctx context.Context, payload []byte) boo
 			// FindNearestGameObjectOfType (Object.cpp:2176) keeps the NEAREST
 			// chair, not the first visited: chairs of different heights within
 			// 5.0f must not shadow each other in scan order.
-			if foundChair && dist2 >= bestDist2 {
+			if foundChair && adj >= bestAdj {
 				return
 			}
 			foundChair = true
-			bestDist2 = dist2
+			bestAdj = adj
 			chairHeight = uint8(data0)
 		})
 	}

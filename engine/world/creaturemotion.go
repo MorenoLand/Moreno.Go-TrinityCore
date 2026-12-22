@@ -3037,6 +3037,18 @@ const (
 	creatureDeathJustRespawned
 )
 
+// matchesLiveState is the NearestCreatureEntryWithLiveState checker
+// predicate (GridNotifiers.h:1340): deathState != DEAD &&
+// IsAlive() == alive, IsAlive being deathState == ALIVE (Unit.h:1140).
+// Health > 0 rides along so a health-zero motion whose death state was
+// never stamped still reads non-alive.
+func (m *creatureMotion) matchesLiveState(alive bool) bool {
+	if m.DeathState == creatureDeathDead {
+		return false
+	}
+	return (m.DeathState == creatureDeathAlive && m.Health > 0) == alive
+}
+
 // scriptNameIDs is the Go twin of ObjectMgr::_scriptNamesStore
 // (ObjectMgr.cpp:9695-9776): C++ loads the DISTINCT ScriptName union
 // over 17 tables at startup, sorts it ("" first, index 0), and

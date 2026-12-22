@@ -1303,15 +1303,21 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM creature_template WHERE entry = ?", uint32(row.Value1)).Scan(&templateExists); err != nil {
 			return false, nil
 		}
-		ox, oy, oz, ok := s.conditionTargetPos(row.ConditionTarget, creatureGUID)
+		ox, oy, oz, oReach, ok := s.conditionTargetPosReach(row.ConditionTarget, creatureGUID)
 		if !ok {
 			return false, nil
 		}
 		excludeGUID := s.playerGUID
+		originPhase := s.currentPlayerPhaseMask()
 		if row.ConditionTarget == 1 {
 			excludeGUID = creatureGUID
+			s.server.motionMu.Lock()
+			if m := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, creatureGUID); m != nil {
+				originPhase = m.PhaseMask
+			}
+			s.server.motionMu.Unlock()
 		}
-		return s.nearestCreatureEntryInRange(uint32(row.Value1), float32(row.Value2), ox, oy, oz, excludeGUID, row.Value3 == 0), nil
+		return s.nearestCreatureEntryInRange(uint32(row.Value1), float32(row.Value2), ox, oy, oz, oReach, originPhase, excludeGUID, row.Value3 == 0), nil
 	case 30: // CONDITION_NEAR_GAMEOBJECT (ConditionMgr.cpp:353-356:
 		// condMeets = object->FindNearestGameObject(ConditionValue1,
 		// (float)ConditionValue2) != nullptr, spawnedOnly defaulting to
@@ -1326,11 +1332,11 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM gameobject_template WHERE entry = ?", uint32(row.Value1)).Scan(&goTemplateExists); err != nil {
 			return false, nil
 		}
-		ox, oy, oz, ok := s.conditionTargetPos(row.ConditionTarget, creatureGUID)
+		ox, oy, oz, oReach, ok := s.conditionTargetPosReach(row.ConditionTarget, creatureGUID)
 		if !ok {
 			return false, nil
 		}
-		return s.nearestGameObjectEntryInRange(ctx, uint32(row.Value1), float32(row.Value2), ox, oy, oz), nil
+		return s.nearestGameObjectEntryInRange(ctx, uint32(row.Value1), float32(row.Value2), ox, oy, oz, oReach), nil
 	case 31: // CONDITION_OBJECT_ENTRY_GUID (ConditionMgr.cpp:358-380: type id
 		// must match, then the entry matches unless Value2 is 0, then the
 		// spawn id matches when Value3 is set)
@@ -1613,7 +1619,7 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 // registry prune being C++ DEAD removal), the search origin excluded by
 // GUID, and 3D distance within radius (C++ IsWithinDistInMap). Reports
 // whether any creature qualifies.
-func (s *session) nearestCreatureEntryInRange(entry uint32, radius float32, x, y, z float32, excludeGUID uint64, alive bool) bool {
+func (s *session) nearestCreatureEntryInRange(entry uint32, radius float32, x, y, z float32, originReach float64, originPhase uint32, excludeGUID uint64, alive bool) bool {
 	if s == nil || s.server == nil || s.player == nil {
 		return false
 	}
@@ -1627,10 +1633,12 @@ func (s *session) nearestCreatureEntryInRange(entry uint32, radius float32, x, y
 		if motion.Entry != entry || motion.GUID == excludeGUID {
 			continue
 		}
-		if (motion.Health > 0) != alive {
+		if !motion.matchesLiveState(alive) || luaRangePhase(motion.PhaseMask)&luaRangePhase(originPhase) == 0 {
 			continue
 		}
-		if distance3D(x, y, z, motion.X, motion.Y, motion.Z) > float64(radius) {
+		// IsWithinDistInMap: raw 3D strictly under radius + both combat
+		// reaches (Object.cpp:1147-1164, Position.h:146).
+		if distance3D(x, y, z, motion.X, motion.Y, motion.Z) >= float64(radius)+originReach+float64(motion.combatReachOrDefault()) {
 			continue
 		}
 		return true
@@ -1646,7 +1654,7 @@ func (s *session) nearestCreatureEntryInRange(entry uint32, radius float32, x, y
 // C++ FindNearestCreature returns the nearest, not the first in grid
 // order — so the scan tracks the minimum distance instead of stopping
 // at the first match.
-func (s *session) nearestCreatureEntryGUIDInRange(entry uint32, radius float32, x, y, z float32, excludeGUID uint64, alive bool) (uint64, bool) {
+func (s *session) nearestCreatureEntryGUIDInRange(entry uint32, radius float32, x, y, z float32, originReach float64, originPhase uint32, excludeGUID uint64, alive bool) (uint64, bool) {
 	if s == nil || s.server == nil || s.player == nil {
 		return 0, false
 	}
@@ -1663,11 +1671,17 @@ func (s *session) nearestCreatureEntryGUIDInRange(entry uint32, radius float32, 
 		if motion.Entry != entry || motion.GUID == excludeGUID {
 			continue
 		}
-		if (motion.Health > 0) != alive {
+		if !motion.matchesLiveState(alive) || luaRangePhase(motion.PhaseMask)&luaRangePhase(originPhase) == 0 {
 			continue
 		}
-		if d := distance3D(x, y, z, motion.X, motion.Y, motion.Z); d <= bestDist {
-			bestDist = d
+		// Winner by GetDistance (raw minus both reaches, floored at 0,
+		// Object.cpp:1169-1173) under the shrinking i_range, strictly.
+		adj := distance3D(x, y, z, motion.X, motion.Y, motion.Z) - originReach - float64(motion.combatReachOrDefault())
+		if adj < 0 {
+			adj = 0
+		}
+		if adj < bestDist {
+			bestDist = adj
 			bestGUID = motion.GUID
 			found = true
 		}
@@ -1689,16 +1703,18 @@ func (s *session) nearestCreatureEntryGUIDInRange(entry uint32, radius float32, 
 // creature while gameobject GUIDs carry the 0xF110 high part, so they can
 // never collide. Phase masks have no Go model (same as condition 29).
 // Reports whether any gameobject qualifies.
-func (s *session) nearestGameObjectEntryInRange(ctx context.Context, entry uint32, radius float32, x, y, z float32) bool {
+func (s *session) nearestGameObjectEntryInRange(ctx context.Context, entry uint32, radius float32, x, y, z float32, originReach float64) bool {
 	if s == nil || s.player == nil || s.server == nil {
 		return false
 	}
 	found := false
-	s.scanNearbyGameObjectsAt(ctx, s.player.Map, s.player.InstanceID, x, y, radius, func(g nearbyGameObject) {
+	s.scanNearbyGameObjectsAt(ctx, s.player.Map, s.player.InstanceID, x, y, radius+float32(originReach), func(g nearbyGameObject) {
 		if found || g.entry != entry {
 			return
 		}
-		if distance3D(x, y, z, g.x, g.y, g.z) > float64(radius) {
+		// IsWithinDistInMap with GO combat reach 0: raw strictly under
+		// radius + origin reach (Object.cpp:1147-1164).
+		if distance3D(x, y, z, g.x, g.y, g.z) >= float64(radius)+originReach {
 			return
 		}
 		found = true

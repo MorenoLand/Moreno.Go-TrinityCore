@@ -110,6 +110,13 @@ func (s *Server) summonOriginFromMotion(m *creatureMotion) tempSummonOrigin {
 	if m.BaseIsAreaTrigger {
 		return tempSummonOrigin{Map: m.Map, InstanceID: m.InstanceID, GUID: m.GUID, X: m.X, Y: m.Y, Z: m.Z, O: m.Orientation, Reach: float64(m.CombatReach)}
 	}
+	if m.BaseIsGameObject {
+		// A GO summoner is not a unit: no SummonerMotion, so the
+		// trigger faction/level copy, JustSummoned and SUMMONED_UNIT
+		// legs stay out (TempSummon owner is null for a GO); the
+		// summon still takes the GO's phase mask.
+		return tempSummonOrigin{Map: m.Map, InstanceID: m.InstanceID, GUID: m.GUID, X: m.X, Y: m.Y, Z: m.Z, O: m.Orientation, Phase: m.PhaseMask, HasPhase: true}
+	}
 	return tempSummonOrigin{Map: m.Map, InstanceID: m.InstanceID, GUID: m.GUID, X: m.X, Y: m.Y, Z: m.Z, O: m.Orientation, Reach: float64(m.CombatReach), SummonerMotion: m}
 }
 
@@ -324,8 +331,9 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 }
 
 // summonCreatureGroup is WorldObject::SummonCreatureGroup
-// (Object.cpp:2132-2151): looks up (GetEntry(), SUMMONER_TYPE_CREATURE,
-// group) in creature_summon_groups (ObjectMgr::LoadTempSummonData,
+// (Object.cpp:2132-2151): looks up (GetEntry(), SUMMONER_TYPE_CREATURE
+// or SUMMONER_TYPE_GAMEOBJECT for a GO base, group) in
+// creature_summon_groups (ObjectMgr::LoadTempSummonData,
 // ObjectMgr.cpp:1996) and summons every row via SummonCreature with the
 // row's position, summonType and summonTime (milliseconds), collecting
 // the TempSummon*s into the out-param list. The row's summonType is the
@@ -352,12 +360,19 @@ func (s *Server) summonCreatureGroup(ctx context.Context, motion *creatureMotion
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || motion == nil {
 		return nil
 	}
+	groupID &= 0xFF // C++ group param is uint8 (Object.cpp:2132)
 	s.motionMu.Lock()
 	summonerEntry := motion.Entry
+	// SUMMONER_TYPE_GAMEOBJECT (1) for a GO base, CREATURE (0)
+	// otherwise (Object.cpp:2136: GetTypeId() == TYPEID_GAMEOBJECT).
+	summonerType := 0
+	if motion.BaseIsGameObject {
+		summonerType = 1
+	}
 	s.motionMu.Unlock()
 	rows, err := s.WorldStore.DB.QueryContext(ctx,
-		"SELECT entry, position_x, position_y, position_z, orientation, summonType, summonTime FROM creature_summon_groups WHERE summonerId = ? AND summonerType = 0 AND groupId = ?",
-		summonerEntry, groupID)
+		"SELECT entry, position_x, position_y, position_z, orientation, summonType, summonTime FROM creature_summon_groups WHERE summonerId = ? AND summonerType = ? AND groupId = ?",
+		summonerEntry, summonerType, groupID)
 	if err != nil {
 		return nil
 	}
@@ -371,10 +386,20 @@ func (s *Server) summonCreatureGroup(ctx context.Context, motion *creatureMotion
 		if err := rows.Scan(&entry, &x, &y, &z, &o, &summonType, &summonTime); err != nil {
 			continue
 		}
-		if summonType < 1 || summonType > 8 {
+		if summonType > 8 {
 			continue
 		}
-		if summoned := s.summonTempCreature(ctx, origin, uint32(entry), float32(x), float32(y), float32(z), float32(o), uint8(summonType-1), uint32(summonTime)); summoned != nil {
+		// Type 0 rows summon in C++ (loader rejects only > 8) and
+		// UnSummon on the first Update; Go timed-despawn with a zero
+		// timer expires at spawn, the same net.
+		goType := uint8(tempSummonTimedDespawn)
+		despawnMs := uint32(summonTime)
+		if summonType >= 1 {
+			goType = uint8(summonType - 1)
+		} else {
+			despawnMs = 0
+		}
+		if summoned := s.summonTempCreature(ctx, origin, uint32(entry), float32(x), float32(y), float32(z), float32(o), goType, despawnMs); summoned != nil {
 			out = append(out, summoned)
 		}
 	}
@@ -6362,9 +6387,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		var respawnSecs uint32
+		respawnSecs := uint32(30) // Eluna default (WorldObjectMethods.h:717)
 		if len(args) > 5 {
 			if respawnSecs, err = luaUint32Arg(args, 5); err != nil {
+				return nil, err
+			}
+		}
+		// Optional GOSummonType (Object.cpp:2086-2089): a unit base
+		// lists the GO only for GO_SUMMON_TIMED_OR_CORPSE_DESPAWN (0);
+		// GO_SUMMON_TIMED_DESPAWN (1) is ownerless/unlisted.
+		var summonType uint32
+		if len(args) > 6 {
+			if summonType, err = luaUint32Arg(args, 6); err != nil {
 				return nil, err
 			}
 		}
@@ -6373,6 +6407,11 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		tmpl, err := gobjectTemplateByEntry(ctx, s.WorldStore.DB, entry)
 		if err != nil || tmpl == nil {
+			return []any{nil}, nil
+		}
+		// GameObject::Create rejects MO_TRANSPORT and type >= MAX
+		// (GameObject.cpp:301-319).
+		if tmpl.goType == GameObjectTypeMOTransport || tmpl.goType > GameObjectTypeTrapDoor {
 			return []any{nil}, nil
 		}
 		s.motionMu.Lock()
@@ -6391,13 +6430,17 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			x, y = s.sweepNearPointLOS(mapID, sx, sy, sz, float32(2*reach), so)
 			z, o = sz, so
 		}
+		if summonType != 0 {
+			ownerGUID = 0
+		}
 		lowGUID := s.nextDynamicGameObjectLowGUID()
 		newGUID := gameObjectGUID(lowGUID, entry)
 		size := tmpl.size
 		if size <= 0 {
 			size = 1.0
 		}
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: true, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: summonType == 0, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
 		if respawnSecs > 0 {
 			dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
 				s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
@@ -9136,7 +9179,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// reach-adjusted distance, the C++ GetDistance i_range narrowing) in
 	// the same map+instance, excluding self; nil when none. The
 	// optional third arg is the C++ alive parameter (default true);
-	// false includes dead creatures, the player-surface twin of the
+	// false matches only dead creatures (IsAlive() == alive,
+	// GridNotifiers.h:1340), the player-surface twin of the
 	// demon-broiled-surprise CheckCast leg. Backs the creature-search
 	// arms (flame-tsunami lava-blaze buff) that headers documented as
 	// bridge-blocked.
@@ -9156,14 +9200,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		var best *creatureMotion
 		bestAdj := dist
 		for guid, m := range s.motionMapLocked(motion.Map, motion.InstanceID) {
-			if guid == motion.GUID || m.Entry != entry || (alive && m.Health == 0) {
+			if guid == motion.GUID || m.Entry != entry || !m.matchesLiveState(alive) || luaRangePhase(m.PhaseMask)&luaRangePhase(motion.PhaseMask) == 0 {
 				continue
 			}
 			dx := float64(m.X - motion.X)
 			dy := float64(m.Y - motion.Y)
 			dz := float64(m.Z - motion.Z)
 			candReach := float64(m.combatReachOrDefault())
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d <= dist+srcReach+candReach {
+			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+srcReach+candReach {
 				// C++ narrows i_range to GetDistance (3D minus both combat
 				// reaches, floored at 0, Object.cpp:1169) — the winner is
 				// the reach-adjusted nearest, not the raw-3D nearest.
@@ -9205,8 +9249,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		mapID, instanceID := motion.Map, motion.InstanceID
 		x, y, z := motion.X, motion.Y, motion.Z
 		reach := motion.CombatReach
+		phase, selfGUID := motion.PhaseMask, motion.GUID
 		s.motionMu.Unlock()
-		return []any{s.nearestGameObjectByEntry(ctx, mapID, instanceID, x, y, z, entry, dist32, reach)}, nil
+		return []any{s.nearestGameObjectByEntry(ctx, mapID, instanceID, x, y, z, entry, dist32, reach, phase, selfGUID)}, nil
 	}
 	// Eluna nearest/in-range family (WorldObjectMethods.h):
 	// GetNearestPlayer/GetNearestCreature/GetNearestGameObject/
@@ -9341,7 +9386,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			dx := float64(sess.player.X - motion.X)
 			dy := float64(sess.player.Y - motion.Y)
 			dz := float64(sess.player.Z - motion.Z)
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d <= dist+srcReach+1.5 {
+			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+srcReach+1.5 {
 				matches = append(matches, sess)
 			}
 		}

@@ -458,6 +458,7 @@ const (
 	smartTargetClosestEnemy      uint32 = 25
 	smartTargetLootRecipients    uint32 = 27
 	smartTargetVehiclePassenger  uint32 = 29
+	smartTargetClosestUnspawned  uint32 = 30
 )
 
 // SMART_EVENT_FLAG bits (SmartScriptMgr.h:1522-1531).
@@ -4686,7 +4687,7 @@ func (s *Server) smartActionSummonGO(ctx context.Context, motion *creatureMotion
 			size = 1.0
 		}
 		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: ev.row.actionParam1, OwnerGUID: ownerGUID, OwnerListed: listed, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: ev.row.actionParam1, OwnerGUID: ownerGUID, OwnerListed: listed, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
 		if ev.row.actionParam2 > 0 {
 			dyn.DespawnTimer = time.AfterFunc(time.Duration(ev.row.actionParam2)*time.Second, func() {
 				s.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
@@ -7582,11 +7583,10 @@ func (s *Server) smartActionSetHomePos(ctx context.Context, motion *creatureMoti
 		s.motionMu.Unlock()
 	case smartTargetPosition:
 		// Dead leg: no targets resolve for POSITION, so nothing homes.
-	case smartTargetActionInvoker, smartTargetCreatureRange, smartTargetCreatureGUID, smartTargetCreatureDist, smartTargetGameObjectRange, smartTargetGameObjectGUID, smartTargetGameObjectDist, smartTargetClosestCreature, smartTargetClosestGameObject, smartTargetOwnerOrSummoner, smartTargetClosestEnemy:
-		// C++ also lists CLOSEST_FRIENDLY (26) and
-		// CLOSEST_UNSPAWNED_GAMEOBJECT (30); Go has no consts for
-		// them and smartTargets resolves none, so no row can reach
-		// this leg through them.
+	case smartTargetActionInvoker, smartTargetCreatureRange, smartTargetCreatureGUID, smartTargetCreatureDist, smartTargetGameObjectRange, smartTargetGameObjectGUID, smartTargetGameObjectDist, smartTargetClosestCreature, smartTargetClosestGameObject, smartTargetOwnerOrSummoner, smartTargetClosestEnemy, smartTargetClosestUnspawned:
+		// C++ also lists CLOSEST_FRIENDLY (26); Go has no const for
+		// it and smartTargets resolves none, so no row can reach
+		// this leg through it.
 		for _, tgt := range s.smartTargets(ctx, motion, st, ev, invokerGUID) {
 			if tgt.isPlayer {
 				continue
@@ -7639,7 +7639,8 @@ func (s *Server) smartActionSetHealthRegen(ctx context.Context, motion *creature
 // leg rides triggerCreatureAggro, the SUMMON_CREATURE attackInvoker
 // twin. TDB 26091: 231 rows — 15 creature + 210 timed-list rows live
 // (all 15 creature rows have exact group coverage; groups 0-12 all
-// present), 6 GO-source rows stay out (Go loads no GO smart scripts),
+// present), 6 GO-source rows ride the GO-base funnel leg
+// (SUMMONER_TYPE_GAMEOBJECT),
 // attackInvoker set on 27 rows.
 func (s *Server) smartActionSummonCreatureGroup(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	summoned := s.summonCreatureGroup(ctx, motion, ev.row.actionParam1)
@@ -8505,6 +8506,8 @@ func (s *Server) smartTargets(ctx context.Context, motion *creatureMotion, st *s
 		return s.smartClosestGameObjectTarget(ctx, motion, ev.row.targetParam1, float32(ev.row.targetParam2))
 	case smartTargetClosestPlayer:
 		return s.smartClosestPlayerTarget(motion, float32(ev.row.targetParam1))
+	case smartTargetClosestUnspawned:
+		return s.smartClosestUnspawnedGameObjectTarget(ctx, motion, ev.row.targetParam1, float32(ev.row.targetParam2))
 	case smartTargetOwnerOrSummoner:
 		return s.smartOwnerOrSummonerTarget(motion, ev.row.targetParam1)
 	case smartTargetThreatList:
@@ -8629,12 +8632,23 @@ func (s *Server) smartInvokerPartyTargets(motion *creatureMotion, trigger uint64
 	return out
 }
 
+// smartOriginReach is the base object's combat reach for the
+// FindNearest*/SelectNearestPlayer metrics: a gameobject base has
+// reach 0 (Object.h:313), a creature base its motion reach.
+func smartOriginReach(motion *creatureMotion) float64 {
+	if motion.BaseIsGameObject {
+		return 0
+	}
+	return float64(motion.combatReachOrDefault())
+}
+
 // smartClosestCreatureTarget is SMART_TARGET_CLOSEST_CREATURE
-// (SmartScript.cpp:2684): the nearest creature of the entry (0 = any)
-// within dist (0 = 100), alive unless the dead flag is set. C++'s
-// FindNearestCreature arm carries no self-exclusion; Go excludes self,
-// matching the CREATURE_RANGE/DISTANCE arms and the sane reading — a
-// creature's "closest creature X" target is never itself.
+// (SmartScript.cpp:2753-2757): WorldObject::FindNearestCreature(entry,
+// dist ? dist : 100, !dead) (Object.cpp:2149) — entry exact (0 matches
+// nothing), self excluded by the checker (GridNotifiers.h:1340),
+// IsAlive() == !dead, gate raw 3D strictly under dist + both combat
+// reaches (IsWithinDistInMap), winner by GetDistance (raw minus both
+// reaches, floored at 0) under the shrinking range.
 func (s *Server) smartClosestCreatureTarget(motion *creatureMotion, entry, dist, dead uint32) []smartTarget {
 	maxDist := float64(dist)
 	if maxDist == 0 {
@@ -8642,20 +8656,32 @@ func (s *Server) smartClosestCreatureTarget(motion *creatureMotion, entry, dist,
 	}
 	s.motionMu.Lock()
 	var best *creatureMotion
-	bestDist := maxDist
+	bestAdj := maxDist
+	srcReach := smartOriginReach(motion)
+	originPhase := motion.PhaseMask
+	if originPhase == 0 {
+		originPhase = 1
+	}
 	for _, m := range s.motionMapLocked(motion.Map, motion.InstanceID) {
-		if m == nil || m.GUID == motion.GUID {
+		if m == nil || m.GUID == motion.GUID || m.Entry != entry {
 			continue
 		}
-		if entry != 0 && m.Entry != entry {
+		candPhase := m.PhaseMask
+		if candPhase == 0 {
+			candPhase = 1
+		}
+		if candPhase&originPhase == 0 {
 			continue
 		}
-		if dead == 0 && m.Health == 0 {
+		if !m.matchesLiveState(dead == 0) {
 			continue
 		}
-		d := distance3D(motion.X, motion.Y, motion.Z, m.X, m.Y, m.Z)
-		if d <= bestDist {
-			bestDist, best = d, m
+		adj := distance3D(motion.X, motion.Y, motion.Z, m.X, m.Y, m.Z) - srcReach - float64(m.combatReachOrDefault())
+		if adj < 0 {
+			adj = 0
+		}
+		if adj < bestAdj {
+			bestAdj, best = adj, m
 		}
 	}
 	s.motionMu.Unlock()
@@ -8681,10 +8707,28 @@ type smartGOCandidate struct {
 // nearestGameObjectByEntry — isGameObjectHiddenInInstance takes
 // objectsMu.
 func (s *Server) smartGameObjectNear(ctx context.Context, motion *creatureMotion, entry uint32, maxDist float32) []smartGOCandidate {
+	return s.smartGameObjectNearSpawnState(ctx, motion, entry, maxDist, false)
+}
+
+// smartGameObjectNearSpawnState is smartGameObjectNear with the spawn
+// state selectable: unspawnedOnly keeps only hidden (despawned) GOs,
+// the FindNearestUnspawnedGameObject !isSpawned() leg
+// (GridNotifiers.h:772; Go IsSpawned is !hidden, lua_objects.go).
+func (s *Server) smartGameObjectNearSpawnState(ctx context.Context, motion *creatureMotion, entry uint32, maxDist float32, unspawnedOnly bool) []smartGOCandidate {
 	seen := map[uint64]bool{}
 	var found []smartGOCandidate
-	add := func(guid uint64, x, y, z float32) {
-		if seen[guid] {
+	originPhase := motion.PhaseMask
+	if originPhase == 0 {
+		originPhase = 1
+	}
+	add := func(guid uint64, x, y, z float32, phaseMask uint32) {
+		if seen[guid] || guid == motion.GUID {
+			return
+		}
+		if phaseMask == 0 {
+			phaseMask = 1
+		}
+		if phaseMask&originPhase == 0 {
 			return
 		}
 		d := distance3D(motion.X, motion.Y, motion.Z, x, y, z)
@@ -8695,15 +8739,18 @@ func (s *Server) smartGameObjectNear(ctx context.Context, motion *creatureMotion
 		found = append(found, smartGOCandidate{guid: guid, dist: d})
 	}
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
-		rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT guid, id, position_x, position_y, position_z FROM gameobject WHERE map = ? AND (? = 0 OR id = ?) AND position_x BETWEEN ? AND ? AND position_y BETWEEN ? AND ?", motion.Map, entry, entry, float64(motion.X-maxDist), float64(motion.X+maxDist), float64(motion.Y-maxDist), float64(motion.Y+maxDist))
+		goArgs := make([]any, 0, 4)
+		eventClause := gameEventSpawnClause("geg.eventEntry", s.activeEventList(ctx), &goArgs)
+		queryArgs := append([]any{motion.Map, entry, entry, float64(motion.X - maxDist), float64(motion.X + maxDist), float64(motion.Y - maxDist), float64(motion.Y + maxDist)}, goArgs...)
+		rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT g.guid, g.id, g.position_x, g.position_y, g.position_z, COALESCE(g.phaseMask, 0) FROM gameobject AS g LEFT JOIN game_event_gameobject AS geg ON geg.guid = g.guid WHERE g.map = ? AND (? = 0 OR g.id = ?) AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ? AND (g.spawnMask = 0 OR (g.spawnMask & 1) <> 0) AND "+eventClause, queryArgs...)
 		if err == nil {
 			for rows.Next() {
-				var lowGUID, id uint32
+				var lowGUID, id, phaseMask uint32
 				var x, y, z float32
-				if err := rows.Scan(&lowGUID, &id, &x, &y, &z); err != nil {
+				if err := rows.Scan(&lowGUID, &id, &x, &y, &z, &phaseMask); err != nil {
 					continue
 				}
-				add(gameObjectGUID(lowGUID, id), x, y, z)
+				add(gameObjectGUID(lowGUID, id), x, y, z, phaseMask)
 			}
 			rows.Close()
 		}
@@ -8717,6 +8764,7 @@ func (s *Server) smartGameObjectNear(ctx context.Context, motion *creatureMotion
 		dyn = append(dyn, d)
 	}
 	s.objectsMu.RUnlock()
+	dynHidden := map[uint64]bool{}
 	for _, d := range dyn {
 		if d == nil || d.Map != motion.Map || d.InstanceID != motion.InstanceID {
 			continue
@@ -8724,11 +8772,15 @@ func (s *Server) smartGameObjectNear(ctx context.Context, motion *creatureMotion
 		if entry != 0 && d.Entry != entry {
 			continue
 		}
-		add(d.GUID, d.X, d.Y, d.Z)
+		if d.Hidden {
+			dynHidden[d.GUID] = true
+		}
+		add(d.GUID, d.X, d.Y, d.Z, d.PhaseMask)
 	}
 	out := found[:0]
 	for _, c := range found {
-		if s.isGameObjectHiddenInInstance(motion.Map, motion.InstanceID, c.guid) {
+		hidden := dynHidden[c.guid] || s.isGameObjectHiddenInInstance(motion.Map, motion.InstanceID, c.guid)
+		if hidden != unspawnedOnly {
 			continue
 		}
 		out = append(out, c)
@@ -8803,23 +8855,48 @@ func (s *Server) smartGameObjectGUIDTarget(ctx context.Context, motion *creature
 }
 
 // smartClosestGameObjectTarget is SMART_TARGET_CLOSEST_GAMEOBJECT
-// (SmartScript.cpp:2761-2767): the nearest GO of the entry (0 = any)
-// within dist of the motion (0 defaults to 100, like
-// FindNearestGameObject).
+// (SmartScript.cpp:2758-2762): WorldObject::FindNearestGameObject(entry,
+// dist ? dist : 100) (Object.cpp:2158, spawnedOnly default true) —
+// entry exact (0 matches nothing), hidden (unspawned) GOs excluded,
+// gate raw 3D strictly under dist + origin combat reach (GO reach 0,
+// IsWithinDistInMap), winner by GetDistance (raw minus origin reach,
+// floored at 0) under the shrinking range.
 func (s *Server) smartClosestGameObjectTarget(ctx context.Context, motion *creatureMotion, entry uint32, dist float32) []smartTarget {
+	return s.smartClosestGameObjectSpawnState(ctx, motion, entry, dist, false)
+}
+
+// smartClosestUnspawnedGameObjectTarget is
+// SMART_TARGET_CLOSEST_UNSPAWNED_GAMEOBJECT (SmartScript.cpp:2857-2861):
+// WorldObject::FindNearestUnspawnedGameObject(entry, dist ? dist : 100)
+// (Object.cpp:2167) — the closest-GO twin keeping only !isSpawned()
+// (hidden) GOs.
+func (s *Server) smartClosestUnspawnedGameObjectTarget(ctx context.Context, motion *creatureMotion, entry uint32, dist float32) []smartTarget {
+	return s.smartClosestGameObjectSpawnState(ctx, motion, entry, dist, true)
+}
+
+func (s *Server) smartClosestGameObjectSpawnState(ctx context.Context, motion *creatureMotion, entry uint32, dist float32, unspawnedOnly bool) []smartTarget {
+	if entry == 0 {
+		return nil
+	}
 	maxDist := dist
 	if maxDist == 0 {
 		maxDist = 100
 	}
-	near := s.smartGameObjectNear(ctx, motion, entry, maxDist)
-	if len(near) == 0 {
-		return nil
-	}
-	best := near[0]
-	for _, c := range near[1:] {
-		if c.dist < best.dist {
-			best = c
+	srcReach := smartOriginReach(motion)
+	near := s.smartGameObjectNearSpawnState(ctx, motion, entry, maxDist+float32(srcReach), unspawnedOnly)
+	var best *smartGOCandidate
+	bestAdj := float64(maxDist)
+	for i := range near {
+		adj := near[i].dist - srcReach
+		if adj < 0 {
+			adj = 0
 		}
+		if adj < bestAdj {
+			bestAdj, best = adj, &near[i]
+		}
+	}
+	if best == nil {
+		return nil
 	}
 	return []smartTarget{{guid: best.guid, isGameObject: true}}
 }
@@ -8855,8 +8932,10 @@ func (s *Server) smartPlayerRangeTargets(motion *creatureMotion, minDist, maxDis
 // smartClosestPlayerTarget is SMART_TARGET_CLOSEST_PLAYER
 // (SmartScript.cpp:2767-2772): WorldObject::SelectNearestPlayer(dist),
 // alive-only (NearestPlayerInObjectRangeCheck, GridNotifiers.h:1398-1412:
-// IsAlive + IsWithinDistInMap, shrinking to the nearest). Dist is
-// target_param1; 0 means only a player at the exact spot matches.
+// IsAlive + IsWithinDistInMap, shrinking to the nearest by GetDistance —
+// raw minus both combat reaches, floored at 0). Dist is target_param1;
+// 0 still matches a player whose adjusted distance is 0 (raw under both
+// reaches), not only the exact spot.
 // TDB 26091: 11 rows ride this strip (29 x7, 33 x4; dist 5/10/50/200).
 func (s *Server) smartClosestPlayerTarget(motion *creatureMotion, dist float32) []smartTarget {
 	s.sessionsMu.RLock()
@@ -8872,14 +8951,31 @@ func (s *Server) smartClosestPlayerTarget(motion *creatureMotion, dist float32) 
 	}
 	s.sessionsMu.RUnlock()
 	var best *session
-	bestDist := float64(dist)
+	bestAdj := float64(dist)
+	srcReach := smartOriginReach(motion)
+	originPhase := motion.PhaseMask
+	if originPhase == 0 {
+		originPhase = 1
+	}
 	for _, sess := range found {
-		if sess.isDeadOrGhost() {
+		if sess.isDeadOrGhost() || sess.currentPlayerPhaseMask()&originPhase == 0 {
 			continue
 		}
-		d := distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z)
-		if d <= bestDist {
-			bestDist, best = d, sess
+		playerReach := float64(sess.player.CombatReach)
+		if playerReach <= 0 {
+			playerReach = 1.5
+		}
+		raw := distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z)
+		adj := raw - srcReach - playerReach
+		if adj < 0 {
+			adj = 0
+		}
+		// Checker gate: IsWithinDistInMap(bestAdj) — raw strictly
+		// under bestAdj + both reaches (so dist 0 matches raw under
+		// the reach sum); ties at adj 0 keep the first, C++ grid
+		// order being unspecified there.
+		if raw < bestAdj+srcReach+playerReach && (best == nil || adj < bestAdj) {
+			bestAdj, best = adj, sess
 		}
 	}
 	if best == nil {

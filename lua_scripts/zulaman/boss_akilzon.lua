@@ -215,6 +215,11 @@ local function onElectricalStorm(creature, guid)
             cloud:SetDisableGravity(true)
             cloud:StopMoving()
             cloud:SetScale(1.0)
+            -- SummonTrigger (Object.cpp:2117-2121) stamps the
+            -- summoner's faction and level; the script then
+            -- overwrites faction with FACTION_FRIENDLY, so only
+            -- the level stamp needs reproducing here.
+            cloud:SetLevel(creature:GetLevel())
             cloud:SetFaction(FACTION_FRIENDLY)
             cloud:SetMaxHealth(9999999)
             cloud:SetHealth(9999999)

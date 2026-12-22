@@ -334,10 +334,15 @@ func (s *session) luaPlayer() *scripting.Object {
 	// GetControllerGUID/GetControllerGUIDS are Unit::GetCharmerOrOwnerGUID
 	// (Unit.h:1170) and WorldObject::GetCharmerOrOwnerOrOwnGUID
 	// (Object.cpp:2196): charmer else owner, else the unit's own GUID.
-	// Go stores no charmer or owner for players, so the first reads 0
-	// and the second reads the player's own GUID.
-	methods["GetControllerGUID"] = luaNoArgs(func() any { return uint64(0) })
-	methods["GetControllerGUIDS"] = luaNoArgs(func() any { return state.GUID })
+	// Players carry no owner leg, so both read the live charmer slot
+	// (UNIT_FIELD_CHARMEDBY); the S form falls back to the own GUID.
+	methods["GetControllerGUID"] = luaNoArgs(func() any { return state.CharmerGUID })
+	methods["GetControllerGUIDS"] = luaNoArgs(func() any {
+		if state.CharmerGUID != 0 {
+			return state.CharmerGUID
+		}
+		return state.GUID
+	})
 	// GetBaseSpellPower is Unit::GetBaseSpellPower (UnitMethods.h:743):
 	// the PLAYER_FIELD_MOD_DAMAGE_DONE_POS + school field. C++ writes
 	// that field only for schools HOLY..SHADOW
@@ -8475,7 +8480,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	// creature of entry within dist yards (3D gate with both combat
 	// reaches added, winner by reach-adjusted distance) on the player's
 	// map+instance; nil when none. The optional third arg is the C++
-	// alive parameter (default true): false includes dead creatures,
+	// alive parameter (default true): false matches only dead creatures
+	// (IsAlive() == alive, GridNotifiers.h:1340),
 	// which the demon-broiled-surprise CheckCast needs (a dead
 	// Abyssal Flamebringer within 10yd). Backs the area-trigger
 	// dedup arms (at_scent_larkorwi, at_sentry_point, at_brewfest).
@@ -8501,14 +8507,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		var best *creatureMotion
 		bestAdj := dist
 		for _, m := range s.server.motionMapLocked(state.Map, state.InstanceID) {
-			if m.Entry != entry || (alive && m.Health == 0) {
+			if m.Entry != entry || !m.matchesLiveState(alive) || luaRangePhase(m.PhaseMask)&luaRangePhase(s.currentPlayerPhaseMask()) == 0 {
 				continue
 			}
 			dx := float64(m.X - state.X)
 			dy := float64(m.Y - state.Y)
 			dz := float64(m.Z - state.Z)
 			candReach := float64(m.combatReachOrDefault())
-			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d <= dist+srcReach+candReach {
+			if d := math.Sqrt(dx*dx + dy*dy + dz*dz); d < dist+srcReach+candReach {
 				adj := d - srcReach - candReach
 				if adj < 0 {
 					adj = 0
@@ -8543,7 +8549,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if s.server == nil || dist32 < 0 {
 			return []any{nil}, nil
 		}
-		return []any{s.server.nearestGameObjectByEntry(ctx, state.Map, state.InstanceID, state.X, state.Y, state.Z, entry, dist32, state.CombatReach)}, nil
+		return []any{s.server.nearestGameObjectByEntry(ctx, state.Map, state.InstanceID, state.X, state.Y, state.Z, entry, dist32, state.CombatReach, s.currentPlayerPhaseMask(), state.GUID)}, nil
 	}
 	// GetChannelName/GetChannelFlags resolve the numeric channel id the
 	// PLAYER_EVENT_ON_CHANNEL_CHAT (22) hook carries back to the channel
@@ -8690,7 +8696,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		var respawnSecs uint32
+		respawnSecs := uint32(30) // Eluna default (WorldObjectMethods.h:717)
 		if len(args) > 5 {
 			if respawnSecs, err = luaUint32Arg(args, 5); err != nil {
 				return nil, err
@@ -8703,13 +8709,18 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil || tmpl == nil {
 			return []any{nil}, nil
 		}
+		// GameObject::Create rejects MO_TRANSPORT and type >= MAX
+		// (GameObject.cpp:301-319).
+		if tmpl.goType == GameObjectTypeMOTransport || tmpl.goType > GameObjectTypeTrapDoor {
+			return []any{nil}, nil
+		}
 		mapID, instanceID, ownerGUID := state.Map, state.InstanceID, state.GUID
 		phaseMask := s.currentPlayerPhaseMask()
 		sx, sy, sz, so := state.X, state.Y, state.Z, state.Orientation
 		reach := float64(state.CombatReach)
 		if x == 0 && y == 0 && z == 0 {
-			x = sx + float32(2*reach*math.Cos(float64(so)))
-			y = sy + float32(2*reach*math.Sin(float64(so)))
+			// GetClosePoint LoS sweep, the creature-surface twin.
+			x, y = s.server.sweepNearPointLOS(mapID, sx, sy, sz, float32(2*reach), so)
 			z, o = sz, so
 		}
 		lowGUID := s.server.nextDynamicGameObjectLowGUID()
@@ -8718,7 +8729,8 @@ func (s *session) luaPlayer() *scripting.Object {
 		if size <= 0 {
 			size = 1.0
 		}
-		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: true, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
+		rx, ry, rz, rw := gobjectQuatFromEulerZYX(float64(o), 0, 0)
+		dyn := &dynamicGameObjectState{GUID: newGUID, LowGUID: lowGUID, Entry: entry, OwnerGUID: ownerGUID, OwnerListed: true, Map: mapID, InstanceID: instanceID, X: x, Y: y, Z: z, Orientation: o, State: GameObjectStateReady, AnimProgress: summonGOAnimProgress(tmpl.goType), Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: [4]float32{rx, ry, rz, rw}, PhaseMask: phaseMask, IsRuntimeSpawn: true}
 		if respawnSecs > 0 {
 			dyn.DespawnTimer = time.AfterFunc(time.Duration(respawnSecs)*time.Second, func() {
 				s.server.despawnDynamicGameObjectInInstance(dyn.Map, dyn.InstanceID, dyn.GUID)
