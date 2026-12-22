@@ -5867,11 +5867,40 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			}
 			origin := s.summonOriginFromMotion(m)
 			origin.CreatedBySpell = spell.ID
+			origin.SuppressSummonHooks = props.Title == summonTitleTotem || props.Title == summonTitleLightwell
 			summoned := s.summonTempCreature(ctx, origin, entry, x, y, z, m.Orientation, summonType, despawnMs)
 			if summoned == nil {
 				return nil
 			}
-			if guardian || minion || summonPropertiesControllableGuardian(props) {
+			{
+				// Shape stamps (TemporarySummon.cpp:345,407-428,460):
+				// CharmInfo only on a Guardian shape, guardian
+				// aggressive + owner level, minion passive, plain
+				// shapes take the properties faction (:224-227; the
+				// ALLY stamp overwrites after, totem/lightwell arms
+				// stamp owner faction themselves for the npcbot skip).
+				s.motionMu.Lock()
+				summoned.IsGuardian = guardian
+				summoned.IsMinion = minion
+				summoned.CharmInfoExists = guardian && summonPropertiesControllableGuardian(props)
+				switch {
+				case guardian:
+					summoned.ReactState, summoned.ReactStateKnown = creatureReactAggressive, true
+					if m.Level != 0 {
+						summoned.Level, summoned.LevelKnown = m.Level, true
+					}
+				case minion:
+					summoned.ReactState, summoned.ReactStateKnown = creatureReactPassive, true
+					if props.Control == summonCategoryPuppet && m.Level != 0 {
+						summoned.Level, summoned.LevelKnown = m.Level, true
+					}
+				}
+				if !guardian && !minion && props.Faction != 0 && props.Title != summonTitleTotem && props.Title != summonTitleLightwell {
+					summoned.Faction, summoned.FactionKnown = props.Faction, true
+				}
+				s.motionMu.Unlock()
+			}
+			if guardian || minion {
 				// Guardian/Puppet/Minion are all Minion subclasses
 				// (Object.cpp:1895-1936 mask switch), so Minion::InitStats
 				// runs SetMinion and its whole-PvP-byte copy from the
@@ -5884,9 +5913,6 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				// take no copy; their byte stays the faction seed.
 				summonerByte := s.summonerPvPByte(m)
 				s.motionMu.Lock()
-				summoned.IsGuardian = guardian
-				summoned.IsMinion = minion
-				summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
 				summoned.PVPFlags = summonerByte
 				summoned.PVPFlagsKnown = true
 				s.motionMu.Unlock()
@@ -5955,7 +5981,13 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				if summoned == nil {
 					break
 				}
-				stampOwnerFaction(summoned)
+				// Minion::InitStats owner faction only on a Minion
+				// shape; a plain PET-titled summon keeps the
+				// properties faction unless ALLY (SpellEffects.cpp:
+				// 5504-5505).
+				if minion || props.Control == summonCategoryAlly {
+					stampOwnerFaction(summoned)
+				}
 			}
 		}
 		switch props.Control {
@@ -6236,20 +6268,32 @@ func (s *Server) creatureEffectSummonPet(ctx context.Context, m *creatureMotion,
 		if summoned == nil {
 			continue
 		}
-		if guardian, minion := summonPropertiesMasks(props); guardian || minion || summonPropertiesControllableGuardian(props) {
-			// Minion-subclass shape: SetMinion copies the summoner's
-			// whole PvP byte (Unit.cpp:6089-6090), as in spawnOne above;
-			// the funnel create already went out with the faction seed.
+		guardian, minion := summonPropertiesMasks(props)
+		{
 			summonerByte := s.summonerPvPByte(m)
 			s.motionMu.Lock()
 			summoned.IsGuardian = guardian
 			summoned.IsMinion = minion
-			summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
-			summoned.PVPFlags = summonerByte
-			summoned.PVPFlagsKnown = true
+			summoned.CharmInfoExists = guardian && summonPropertiesControllableGuardian(props)
+			if guardian {
+				summoned.ReactState, summoned.ReactStateKnown = creatureReactAggressive, true
+				if m.Level != 0 {
+					summoned.Level, summoned.LevelKnown = m.Level, true
+				}
+			} else if minion {
+				summoned.ReactState, summoned.ReactStateKnown = creatureReactPassive, true
+			}
+			if guardian || minion {
+				// Minion-subclass shape: SetMinion copies the
+				// summoner's whole PvP byte (Unit.cpp:6089-6090).
+				summoned.PVPFlags = summonerByte
+				summoned.PVPFlagsKnown = true
+			} else if props.Faction != 0 {
+				summoned.Faction, summoned.FactionKnown = props.Faction, true
+			}
 			s.motionMu.Unlock()
 		}
-		if props.Control == summonCategoryAlly {
+		if minion || props.Control == summonCategoryAlly {
 			s.motionMu.Lock()
 			summoned.Faction = m.Faction
 			s.motionMu.Unlock()

@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"log"
 	"math"
 	"math/rand"
 	"sort"
@@ -1551,7 +1552,18 @@ func (s *Server) triggerPetOwnerAttacked(ctx context.Context, mapID, instanceID 
 // Returns true when the timer fired and the guardian was unsummoned — the
 // caller must stop driving the motion.
 func (s *Server) checkTempSummonExpiry(ctx context.Context, motion *creatureMotion, now time.Time) bool {
-	if s == nil || motion == nil || (motion.TempSummonLifetime <= 0 && motion.TempSummonExpiresAt.IsZero()) {
+	if s == nil || motion == nil {
+		return false
+	}
+	// TempSummon::Update default arm (TemporarySummon.cpp:174-177): an
+	// unknown type unsummons and logs on the first tick. Pet motions
+	// are not temp summons here and never reach it.
+	if motion.IsTempSummon && motion.TempSummonType > 7 {
+		log.Printf("temporary summoned creature (entry: %d) has unknown type %d", motion.Entry, motion.TempSummonType+1)
+		s.expireTempSummonGuardian(ctx, motion)
+		return true
+	}
+	if motion.TempSummonLifetime <= 0 && motion.TempSummonExpiresAt.IsZero() {
 		return false
 	}
 	// The corpse/dead legs (4/5/6) and MANUAL (7) carry no live timer:
@@ -1623,7 +1635,42 @@ func (s *Server) checkDeadTempSummon(ctx context.Context, motion *creatureMotion
 	if !motion.IsTempSummon {
 		return false
 	}
+	// Puppet::Update (TemporarySummon.cpp:471-483): a dead puppet
+	// unsummons whatever its summon type; the despawn funnel runs the
+	// possess/charm release the guardian expiry lacks.
+	if motion.IsPuppet {
+		s.despawnCreatureMotion(ctx, motion.Map, motion.InstanceID, motion.GUID)
+		return true
+	}
 	switch motion.TempSummonType {
+	case 0:
+		// TIMED_OR_DEAD corpse arm (TemporarySummon.cpp:157-168): the
+		// timer resets to the full lifetime while not alive, so a
+		// revived summon does not expire on a stale deadline.
+		if motion.TempSummonLifetime > 0 {
+			motion.TempSummonExpiresAt = now.Add(motion.TempSummonLifetime)
+		}
+	case 2, 3:
+		// TIMED / TIMED_OUT_OF_COMBAT keep counting in CORPSE
+		// (TemporarySummon.cpp:83-106 has no alive gate; type 3 still
+		// resets while in combat), so a killed timed summon
+		// unsummons at its expiry instead of lingering to the prune.
+		if motion.TempSummonType == 3 && motion.InCombat {
+			motion.TempSummonExpiresAt = now.Add(motion.TempSummonLifetime)
+			motion.Refreshed = now
+			return false
+		}
+		if motion.TempSummonExpiresAt.IsZero() {
+			if motion.TempSummonLifetime <= 0 {
+				return false
+			}
+			motion.TempSummonExpiresAt = now.Add(motion.TempSummonLifetime)
+		}
+		if !now.Before(motion.TempSummonExpiresAt) {
+			s.expireTempSummonGuardian(ctx, motion)
+			return true
+		}
+		motion.Refreshed = now
 	case 1, 4:
 		s.expireTempSummonGuardian(ctx, motion)
 		return true
@@ -1640,6 +1687,14 @@ func (s *Server) checkDeadTempSummon(ctx context.Context, motion *creatureMotion
 			return true
 		}
 		motion.Refreshed = now
+	default:
+		// Unknown type: the Update default arm unsummons + logs
+		// (TemporarySummon.cpp:174-177), dead or alive.
+		if motion.TempSummonType > 7 {
+			log.Printf("temporary summoned creature (entry: %d) has unknown type %d", motion.Entry, motion.TempSummonType+1)
+			s.expireTempSummonGuardian(ctx, motion)
+			return true
+		}
 	}
 	return false
 }
@@ -1662,10 +1717,33 @@ func (s *Server) expireTempSummonGuardian(ctx context.Context, motion *creatureM
 		s.unsummonTotemMotion(ctx, motion)
 		return
 	}
+	// TempSummon::UnSummon pet leg (TemporarySummon.cpp:270-275):
+	// Pet::Remove(PET_SAVE_NOT_IN_SLOT) saves the row, never deletes
+	// it, and fires no SummonedCreatureDespawn.
+	if motionIsPet(motion) && motion.OwnerGUID != 0 {
+		if os := s.findSessionByGUID(motion.OwnerGUID); os != nil && os.player != nil && os.player.PetGUID == motion.GUID {
+			os.unsummonPet(ctx, petSaveNotInSlot)
+			return
+		}
+	}
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	vehicleGUID := motion.VehicleGUID
 	tx, ty, tz := motion.X, motion.Y, motion.Z
 	ownerGUID, petID := motion.OwnerGUID, motion.PetID
+	s.motionMu.Lock()
+	if s.findCreatureMotionLocked(mapID, instanceID, guid) != motion {
+		s.motionMu.Unlock()
+		return
+	}
+	s.motionMu.Unlock()
+	// TempSummon::UnSummon (TemporarySummon.cpp:274-298) fires
+	// SummonedCreatureDespawn on the summoner while the summon is
+	// still in world, before AddObjectToRemoveList; player owners
+	// have no creature hook, so the motion lookup skips them.
+	if ownerMotion := s.findCreatureMotion(mapID, instanceID, ownerGUID); ownerMotion != nil {
+		s.fireCreatureSummoned(ctx, ownerMotion, scripting.CreatureEventOnSummonedCreatureDespawn, motion)
+		s.smartSummonDespawned(ctx, ownerMotion, motion)
+	}
 	s.motionMu.Lock()
 	if s.findCreatureMotionLocked(mapID, instanceID, guid) != motion {
 		s.motionMu.Unlock()
@@ -1740,19 +1818,6 @@ func (s *Server) expireTempSummonGuardian(ctx context.Context, motion *creatureM
 			}
 		}
 	}
-	// TempSummon::UnSummon (TemporarySummon.cpp:274-284) fires
-	// Eluna::SummonedCreatureDespawn on the summoner creature when a timed
-	// summon expires. Player owners have no creature hook; a creature
-	// owner (the script-summon bridge path) gets event 20. motionMu is
-	// released above — fireCreatureSummoned requires that.
-	if ownerMotion := s.findCreatureMotion(mapID, instanceID, ownerGUID); ownerMotion != nil {
-		s.fireCreatureSummoned(ctx, ownerMotion, scripting.CreatureEventOnSummonedCreatureDespawn, motion)
-		s.smartSummonDespawned(ctx, ownerMotion, motion)
-	}
-	// Eluna WORLD_EVENT_ON_DELETE_CREATURE (31): this is the
-	// TempSummon::UnSummon twin (TemporarySummon.cpp:298 ends at
-	// AddObjectToRemoveList); the ev20 fire above is the summoner leg
-	// that precedes it in UnSummon.
 	s.fireServerDeleteCreature(ctx, motion)
 }
 

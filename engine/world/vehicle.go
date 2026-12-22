@@ -24,6 +24,20 @@ type VehicleSeatAddon struct {
 	ExitParameter         uint8 // 0=None, 1=Offset, 2=Dest
 }
 
+// vehicleAccessorySummon translates a vehicle accessory row's DB
+// summontype/summontimer pair into the summon funnel's 0-based scheme:
+// the DB value is the C++ TempSummonType enum verbatim (ObjectMgr.cpp:
+// 3556,3611; Vehicle.cpp:400 casts it straight through), so 1-8 shift
+// down by one and an out-of-range value (0 or >8) takes the C++
+// TempSummon::Update default arm (TemporarySummon.cpp:174-177) as a
+// zero-timer timed despawn at spawn, the summon-group row precedent.
+func vehicleAccessorySummon(acc VehicleAccessory) (uint8, uint32) {
+	if acc.SummonType >= 1 && acc.SummonType <= 8 {
+		return acc.SummonType - 1, acc.SummonTime
+	}
+	return uint8(tempSummonTimedDespawn), 0
+}
+
 // VehicleAccessory represents an NPC mounted to a vehicle seat.
 // Reference: TrinityCore VehicleDefines.h:105-114.
 type VehicleAccessory struct {
@@ -1189,7 +1203,8 @@ func (s *Server) reinstallVehicleMinionAccessories(ctx context.Context, motion *
 		if kit.isUninstalling() {
 			continue
 		}
-		summoned := s.summonTempCreature(ctx, origin, acc.AccessoryEntry, motion.X, motion.Y, motion.Z, motion.Orientation, acc.SummonType, acc.SummonTime)
+		accType, accTime := vehicleAccessorySummon(acc)
+		summoned := s.summonTempCreature(ctx, origin, acc.AccessoryEntry, motion.X, motion.Y, motion.Z, motion.Orientation, accType, accTime)
 		if summoned == nil {
 			continue
 		}
@@ -1921,7 +1936,8 @@ func (s *Server) installVehicleAccessoriesFromOrigin(ctx context.Context, origin
 		if kit.isUninstalling() {
 			continue
 		}
-		summoned := s.summonTempCreature(ctx, origin, acc.AccessoryEntry, x, y, z, o, acc.SummonType, acc.SummonTime)
+		accType, accTime := vehicleAccessorySummon(acc)
+		summoned := s.summonTempCreature(ctx, origin, acc.AccessoryEntry, x, y, z, o, accType, accTime)
 		if summoned == nil {
 			continue
 		}
@@ -2204,7 +2220,8 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		if kit.isUninstalling() {
 			continue
 		}
-		summoned := s.summonTempCreature(ctx, origin, acc.AccessoryEntry, motion.X, motion.Y, motion.Z, motion.Orientation, acc.SummonType, acc.SummonTime)
+		accType, accTime := vehicleAccessorySummon(acc)
+		summoned := s.summonTempCreature(ctx, origin, acc.AccessoryEntry, motion.X, motion.Y, motion.Z, motion.Orientation, accType, accTime)
 		if summoned == nil {
 			continue
 		}

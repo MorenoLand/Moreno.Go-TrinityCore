@@ -86,7 +86,13 @@ func (s *Server) serverSummonFromGameObject(ctx context.Context, obj *dynamicGam
 				continue
 			}
 		}
-		guardian, minion := summonPropertiesMasks(props)
+		guardian, _ := summonPropertiesMasks(props)
+		// SummonGuardian returns on a null unit caster
+		// (SpellEffects.cpp:5463-5465): a GO caster never mints a
+		// Guardian/Minion/Puppet shape.
+		if guardian {
+			continue
+		}
 		// C++ damage (SpellEffects.cpp:2225-2242): the effect's calculated
 		// value at the caster's level keys the multi-summon property-ID
 		// list; 64 is on it, but 24081's base points are 0, so one spawn.
@@ -111,20 +117,12 @@ func (s *Server) serverSummonFromGameObject(ctx context.Context, obj *dynamicGam
 			if summoned == nil {
 				continue
 			}
-			if guardian || minion || summonPropertiesControllableGuardian(props) {
-				// No SetMinion PvP-byte copy (Unit.cpp:6089-6090) here:
-				// the summoner is a gameobject, not a unit, so there is
-				// no summoner byte to copy — in C++ these Minion shapes
-				// never spawn from a GO caster at all (SummonGuardian
-				// returns on a null unitCaster, SpellEffects.cpp:5463-
-				// 5465; the puppet/vehicle/minipet arms gate the same
-				// way above). The Go spawn keeps the funnel's faction
-				// seed byte; stamping the GO owner's byte would
-				// fabricate a copy C++ never makes.
+			// TempSummon::InitStats properties faction
+			// (TemporarySummon.cpp:224-227) on the plain shape; the
+			// ALLY stamp below overwrites it.
+			if props.Faction != 0 {
 				s.motionMu.Lock()
-				summoned.IsGuardian = guardian
-				summoned.IsMinion = minion
-				summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
+				summoned.Faction, summoned.FactionKnown = props.Faction, true
 				s.motionMu.Unlock()
 			}
 			// Default leg (SpellEffects.cpp:2333-2337): an ALLY summon

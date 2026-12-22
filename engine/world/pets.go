@@ -2966,15 +2966,43 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 	// timed/dead-despawn choice, the creator stamp from the funnel, and
 	// the Map::SummonCreature mask bits (summonPropertiesMasks).
 	spawnOne := func(px, py, pz float32) *creatureMotion {
+		origin.SuppressSummonHooks = props.Title == summonTitleTotem || props.Title == summonTitleLightwell
 		summoned := s.server.summonTempCreature(ctx, origin, entry, px, py, pz, s.player.Orientation, summonType, despawnMs)
 		if summoned == nil {
 			return nil
 		}
-		if guardian, minion := summonPropertiesMasks(props); guardian || minion || summonPropertiesControllableGuardian(props) {
+		guardian, minion := summonPropertiesMasks(props)
+		totemShape := props.Title == summonTitleTotem || props.Title == summonTitleLightwell
+		{
 			s.server.motionMu.Lock()
 			summoned.IsGuardian = guardian
 			summoned.IsMinion = minion
-			summoned.CharmInfoExists = summonPropertiesControllableGuardian(props)
+			// Guardian ctor (TemporarySummon.cpp:407-418): CharmInfo
+			// only on an actual Guardian shape, not every PET-titled
+			// or PET-control summon.
+			summoned.CharmInfoExists = guardian && summonPropertiesControllableGuardian(props)
+			// Minion::InitStats REACT_PASSIVE (:345), Guardian::InitStats
+			// REACT_AGGRESSIVE + owner level (:422-428), Puppet owner
+			// level (:460); totem/lightwell mint Totem (Minion) shapes.
+			switch {
+			case guardian:
+				summoned.ReactState, summoned.ReactStateKnown = creatureReactAggressive, true
+				summoned.Level, summoned.LevelKnown = uint32(s.player.Level), true
+			case minion || totemShape:
+				summoned.ReactState, summoned.ReactStateKnown = creatureReactPassive, true
+				if props.Control == summonCategoryPuppet {
+					summoned.Level, summoned.LevelKnown = uint32(s.player.Level), true
+				}
+			}
+			if totemShape {
+				summoned.IsTotem = true
+				summoned.Faction, summoned.FactionKnown = s.effectiveFactionTemplate(s.player.Race), true
+			} else if !guardian && !minion && props.Faction != 0 {
+				// TempSummon::InitStats properties faction
+				// (TemporarySummon.cpp:224-227) on plain shapes; the
+				// ALLY stamp in the default leg overwrites after.
+				summoned.Faction, summoned.FactionKnown = props.Faction, true
+			}
 			// Guardian/Puppet/Minion are all Minion subclasses
 			// (Object.cpp:1895-1936 mask switch), so Minion::InitStats
 			// runs SetMinion and its PvP-byte copy (Unit.cpp:6089-6090)
@@ -2983,11 +3011,13 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 			// later updates/visibility re-entry, not the initial
 			// create. Plain TempSummons (wild/ally default leg) take
 			// no copy — their byte is the creature faction seed.
-			summoned.PVPFlags = s.player.PVPFlags
-			summoned.PVPFlagsKnown = true
+			if guardian || minion || totemShape {
+				summoned.PVPFlags = s.player.PVPFlags
+				summoned.PVPFlagsKnown = true
+			}
 			s.server.motionMu.Unlock()
 		}
-		if summonPropertiesControllableGuardian(props) {
+		if guardian && summonPropertiesControllableGuardian(props) {
 			// Guardian::InitStats (TemporarySummon.cpp:422-427): a
 			// controllable guardian with a player owner runs
 			// InitCharmCreateSpells at summon — charm-shaped bar,

@@ -13444,7 +13444,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// the summoned passes (dead motions never reach this head) and
 	// MANUAL (7) carries no timer. A fired timer ends the motion's
 	// tick. motionMu is not held on this path.
-	if motion.TempSummonLifetime > 0 && motion.TempSummonType <= 3 {
+	// No lifetime conjunct: a timed-family type with a zero duration
+	// arms ExpiresAt at spawn and unsummons on the first tick
+	// (m_timer 0 <= diff, TemporarySummon.cpp:80-168).
+	if motion.IsTempSummon && motion.TempSummonType <= 3 {
 		if s.checkTempSummonExpiry(ctx, motion, now) {
 			return
 		}

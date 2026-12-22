@@ -93,6 +93,11 @@ type tempSummonOrigin struct {
 	// point and zero-o orientation fallbacks. Map::SummonCreature and
 	// the Position overload summon at the exact position given.
 	ClosePointFallback bool
+	// SuppressSummonHooks marks a Totem/Lightwell summon:
+	// Totem::InitSummon overrides without chaining
+	// TempSummon::InitSummon, so no JustSummoned/IsSummonedBy
+	// (Lua ev19/ev22, SmartAI 17/54) fires for it.
+	SuppressSummonHooks bool
 }
 
 // summonOriginFromMotion snapshots a creature summoner under motionMu.
@@ -295,38 +300,29 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 		func(observer *session) (uint16, []byte) {
 			return creatureCreatePacketForObserver(ctx, spawn, observer)
 		})
-	if origin.SummonerMotion != nil {
-		s.fireCreatureSummoned(ctx, origin.SummonerMotion, scripting.CreatureEventOnJustSummonedCreature, summoned)
-		// Eluna::OnSummoned (CreatureHooks.cpp:86-94): the summoned
-		// creature's own IsSummonedBy hook (event 22) fires on the summon
-		// path with the summoner as the extra argument — C++ calls
-		// IsSummonedBy on the new AI for every summon, so creature summons
-		// (group summons included) reach ev22 here, not just player pets
-		// via the pet funnel. The fireCreaturePetSummoned comment's
-		// pet-only wording is stale as of this fire site.
-		s.fireCreaturePetSummoned(ctx, summoned, s.luaMotionCreature(origin.SummonerMotion))
-	} else if summoner := s.findSessionByGUID(origin.GUID); summoner != nil {
-		if player := luaPlayerOrNil(summoner); player != nil {
-			s.fireCreaturePetSummoned(ctx, summoned, player)
+	// TempSummon::InitSummon (TemporarySummon.cpp:229-247) order: the
+	// owner's JustSummoned (Lua ev19 + SmartAI SUMMONED_UNIT 17) first,
+	// then the summoned creature's own IsSummonedBy (Lua ev22 +
+	// SmartAI JUST_SUMMONED 54). A player owner has no JustSummoned
+	// leg; a GO owner fires ev22 with the GO object (its AI
+	// JustSummoned has no Go hook surface). Totem/lightwell summons
+	// suppress all four (Totem::InitSummon does not chain).
+	if !origin.SuppressSummonHooks {
+		if origin.SummonerMotion != nil {
+			s.fireCreatureSummoned(ctx, origin.SummonerMotion, scripting.CreatureEventOnJustSummonedCreature, summoned)
+			s.smartSummonedUnit(ctx, origin.SummonerMotion, summoned)
+			s.fireCreaturePetSummoned(ctx, summoned, s.luaMotionCreature(origin.SummonerMotion))
+		} else if summoner := s.findSessionByGUID(origin.GUID); summoner != nil {
+			if player := luaPlayerOrNil(summoner); player != nil {
+				s.fireCreaturePetSummoned(ctx, summoned, player)
+			}
+		} else if origin.GUID != 0 {
+			if goObj := s.serverLuaGameObject(ctx, origin.GUID); goObj != nil {
+				s.fireCreaturePetSummoned(ctx, summoned, goObj)
+			}
 		}
+		s.smartJustSummoned(ctx, summoned, origin.GUID)
 	}
-	// SmartAI::JustSummoned (SmartAI.cpp:583-586): the summoner's
-	// SUMMONED_UNIT (17) event — TempSummon::InitSummon
-	// (TemporarySummon.cpp:231-247) fires it on the owner's AI before
-	// the summoned creature's own IsSummonedBy below, so the order
-	// matches C++; only a creature summoner qualifies (a GO owner has
-	// no Go script state, a player owner has no SmartAI). TDB 26091:
-	// 13 rows.
-	if origin.SummonerMotion != nil {
-		s.smartSummonedUnit(ctx, origin.SummonerMotion, summoned)
-	}
-	// SmartAI::IsSummonedBy (SmartAI.cpp:647-650): the summoned
-	// creature's own JUST_SUMMONED (54) event — TempSummon::InitSummon
-	// (TemporarySummon.cpp:231-247) fires it for every temp summon, so
-	// the fire rides the same funnel for creature, player, and GO
-	// summoners (origin.GUID carries all three); a zero GUID is a
-	// summoner-less world spawn and stays silent. TDB 26091: 719 rows.
-	s.smartJustSummoned(ctx, summoned, origin.GUID)
 	return summoned
 }
 
@@ -720,7 +716,20 @@ func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceI
 	// RemoveFromWorld own-charm leg (Unit.cpp:9791/9806-9807) runs
 	// after the delete event, when the motion no longer resolves.
 	charm := departingCreatureCharm{charmed: m.Charmed, possessed: m.Possessed, charmerGUID: m.CharmerGUID}
+	summonOwnerGUID, summonIsTemp, summonIsTotem := m.OwnerGUID, m.IsTempSummon, m.IsTotem
 	s.motionMu.Unlock()
+	// DespawnOrUnsummon on a TempSummon runs UnSummon
+	// (TemporarySummon.cpp:274-298) FIRST: SummonedCreatureDespawn
+	// fires on the summoner creature's AI (Lua ev20 + SmartAI 35)
+	// while the summon is still in world, before the remove-list
+	// RemoveFromWorld legs below. Player owners have no creature
+	// hook; totems are excluded (Totem::UnSummon never fires it).
+	if summonIsTemp && !summonIsTotem {
+		if ownerMotion := s.findCreatureMotion(mapID, instanceID, summonOwnerGUID); ownerMotion != nil {
+			s.fireCreatureSummoned(ctx, ownerMotion, scripting.CreatureEventOnSummonedCreatureDespawn, m)
+			s.smartSummonDespawned(ctx, ownerMotion, m)
+		}
+	}
 	// Unit::RemoveFromWorld (Unit.cpp:9800): RemoveAllControlled
 	// releases everything the departing creature controls — charmed
 	// units uncharm, owned summons unsummon — while the departing
@@ -738,7 +747,7 @@ func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceI
 	}
 	delete(motions, guid)
 	maxHealth := m.MaxHealth
-	isTempSummon, ownerGUID := m.IsTempSummon, m.OwnerGUID
+	ownerGUID = m.OwnerGUID
 	isTotem = m.IsTotem
 	x, y, z := m.X, m.Y, m.Z
 	s.motionMu.Unlock()
@@ -767,24 +776,6 @@ func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceI
 	// onDeath = IsDuringRemoveFromWorld && isDead, creature visibility
 	// range + effective phase, charmer skipped, arena leg included.
 	s.destroyForNearbyPlayers(mapID, instanceID, guid, x, y, z, s.creatureEffectivePhaseMask(m), s.creatureVisibilityRange(mapID, m.FarVisible, m.VisibilityDistType), m.Health == 0, charm.charmerGUID)
-	// DespawnOrUnsummon on a TempSummon runs UnSummon
-	// (TemporarySummon.cpp:274-284) FIRST, firing
-	// SummonedCreatureDespawn on the summoner creature's AI;
-	// the Eluna twin is event 20 on the summoner (the
-	// expireTempSummonGuardian precedent). Player owners have
-	// no creature hook, so the motion lookup skips them, and
-	// non-temp creatures carry no summoner leg. Totems are
-	// excluded: Totem::UnSummon (Totem.cpp:122-182) never fires
-	// SummonedCreatureDespawn (only the npcbot OnBotDespawn leg),
-	// so a creature-owned totem despawning here must not report
-	// to its summoner. MotionMu is released above, as
-	// fireCreatureSummoned requires.
-	if isTempSummon && !isTotem {
-		if ownerMotion := s.findCreatureMotion(mapID, instanceID, ownerGUID); ownerMotion != nil {
-			s.fireCreatureSummoned(ctx, ownerMotion, scripting.CreatureEventOnSummonedCreatureDespawn, m)
-			s.smartSummonDespawned(ctx, ownerMotion, m)
-		}
-	}
 	// Eluna WORLD_EVENT_ON_DELETE_CREATURE (31): DespawnOrUnsummon
 	// (Creature.cpp:2271) runs ForcedDespawn (Creature.cpp:2219;
 	// delay 0 queues the delete at :2267 in both respawn modes)
@@ -1942,7 +1933,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// IsSummon arms such as skeram's image evade/died/split legs.
 	methods["IsSummon"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
-		isSummon := motion.IsTempSummon
+		// Pet and Totem inherit UNIT_MASK_SUMMON through
+		// Guardian/Minion <- TempSummon (Pet.cpp:43-49,
+		// Totem.cpp:32-34) alongside their own masks.
+		isSummon := motion.IsTempSummon || motion.PetID != 0 || motion.IsTotem
 		s.motionMu.Unlock()
 		return []any{isSummon}, nil
 	}
@@ -8520,14 +8514,24 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// the C++ nullptr. Callers nil-guard it, matching the C++ sites.
 	methods["GetSummonerUnit"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
-		summonerGUID := motion.CreatedByGUID
+		// m_summonerGUID is immutable from the ctor
+		// (TemporarySummon.cpp:33-41); Go carries it as OwnerGUID on
+		// every summon shape, while CreatedByGUID is the mutable
+		// UNIT_FIELD_CREATEDBY a SetCreatorGUID bridge rewrites.
+		// A non-summon creature has no summoner at all.
+		summonerGUID := motion.OwnerGUID
+		isSummon := motion.IsTempSummon || motion.PetID != 0 || motion.IsTotem
 		mapID, instanceID := motion.Map, motion.InstanceID
 		s.motionMu.Unlock()
-		if summonerGUID == 0 {
+		if !isSummon || summonerGUID == 0 {
 			return []any{nil}, nil
 		}
-		if player := s.findPlayer(summonerGUID); player != nil {
-			return []any{player}, nil
+		// ObjectAccessor::GetWorldObject resolves on the summon's own
+		// map/instance only (ObjectAccessor.cpp:110-125,198-200).
+		if sess := s.findSessionByGUID(summonerGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
+			if player := s.findPlayer(summonerGUID); player != nil {
+				return []any{player}, nil
+			}
 		}
 		if target := s.findCreatureMotion(mapID, instanceID, summonerGUID); target != nil {
 			return []any{s.luaMotionCreature(target)}, nil
@@ -8566,7 +8570,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, fmt.Errorf("SetTempSummonType type must be 0-7")
 		}
 		s.motionMu.Lock()
+		oldType := motion.TempSummonType
 		motion.TempSummonType = uint8(summonType)
+		// C++ SetTempSummonType changes only m_type; m_timer keeps
+		// its remaining InitStats value across MANUAL/CORPSE phases
+		// (TemporarySummon.cpp:254-257). The wall-clock ExpiresAt is
+		// never armed for a non-timed spawn, so entering the timed
+		// family from a non-timed type re-arms it a full lifetime
+		// out (the remaining-timer approximation); timed->timed
+		// keeps the running deadline.
+		if summonType <= 3 && oldType > 3 && motion.TempSummonLifetime > 0 {
+			motion.TempSummonExpiresAt = time.Now().Add(motion.TempSummonLifetime)
+		}
 		s.motionMu.Unlock()
 		return nil, nil
 	}
