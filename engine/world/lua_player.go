@@ -6028,28 +6028,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		if s == nil {
-			return []any{false}, nil
-		}
-		for _, questID := range s.luaQuestLogIDs(lctx) {
-			row := s.luaQuestStatusRow(lctx, questID)
-			if !row.found || row.status != questStatusIncomplete {
-				continue
-			}
-			data, ok := s.luaQuestObjectives(lctx, questID)
-			if !ok {
-				continue
-			}
-			for index := range data.RequiredNpcOrGo {
-				if data.RequiredNpcOrGo[index] >= 0 {
-					continue
-				}
-				if -entry == data.RequiredNpcOrGo[index] && int64(row.counters[index]) < int64(data.RequiredNpcOrGoCount[index]) {
-					return []any{true}, nil
-				}
-			}
-		}
-		return []any{false}, nil
+		return []any{s.hasQuestForGO(lctx, entry)}, nil
 	}
 	// HasQuestForItem is Player::HasQuestForItem (Player.cpp:16945-17000)
 	// with the Eluna defaults excludeQuestId 0 and turnIn false: an
@@ -9374,6 +9353,33 @@ type luaQuestStatusRowData struct {
 	playerCount uint16
 	explored    bool
 	timer       uint32
+}
+
+// hasQuestForGO is the session twin behind the HasQuestForGO bridge
+// above, shared with ActivateToQuest (gameobjects.go).
+func (s *session) hasQuestForGO(ctx context.Context, entry int32) bool {
+	if s == nil {
+		return false
+	}
+	for _, questID := range s.luaQuestLogIDs(ctx) {
+		row := s.luaQuestStatusRow(ctx, questID)
+		if !row.found || row.status != questStatusIncomplete {
+			continue
+		}
+		data, ok := s.luaQuestObjectives(ctx, questID)
+		if !ok {
+			continue
+		}
+		for index := range data.RequiredNpcOrGo {
+			if data.RequiredNpcOrGo[index] >= 0 {
+				continue
+			}
+			if -entry == data.RequiredNpcOrGo[index] && int64(row.counters[index]) < int64(data.RequiredNpcOrGoCount[index]) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (s *session) luaQuestStatusRow(ctx context.Context, questID uint32) luaQuestStatusRowData {

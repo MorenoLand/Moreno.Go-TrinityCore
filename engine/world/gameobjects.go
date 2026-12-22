@@ -165,6 +165,7 @@ type gameObjectSpawn struct {
 	TransportZ        float32
 	TransportO        float32
 	OwnerGUID         uint64 // OBJECT_FIELD_CREATED_BY wire leg of SetOwnerGUID (GameObject.h:130)
+	DynFlags          uint16 // GAMEOBJECT_DYNAMIC low half (GO_DYNFLAG_LO_*), per-observer quest activation
 }
 
 // goLargeDataIndex is the per-type `large` template field index behind
@@ -458,12 +459,19 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		} else if s.gameObjectFarVisible(state.Map, state.InstanceID, gameObjectGUID(uint32(guid), uint32(entry))) {
 			rowRange = maxVisibilityDistance
 		}
-		// IsTransport's always-visible leg (IsAlwaysVisibleFor,
-		// GameObject.cpp:1272, checked before distance in
-		// CanSeeOrDetect): a type-11 row inside the sweep bbox
-		// streams regardless of range (grid visitation bounds it
-		// in C++ the same way).
-		if objectType != int64(GameObjectTypeTransport) && math.Hypot(x-float64(state.X), y-float64(state.Y)) > rowRange {
+		// IsNeverVisible (GameObject.cpp:1256-1264): a server-only
+		// spell focus (spellFocus.serverOnly, data3) never streams,
+		// GM seers included — CanSeeOrDetect checks it before the
+		// always-visible/GM legs (Object.cpp:1578-1581).
+		if objectType == int64(GameObjectTypeSpellFocus) && data3 == 1 {
+			continue
+		}
+		// IsAlwaysVisibleFor's transport/destructible-building leg
+		// (GameObject.cpp:1272, checked before distance in
+		// CanSeeOrDetect): such a row inside the sweep bbox streams
+		// regardless of range (grid visitation bounds it in C++
+		// the same way).
+		if objectType != int64(GameObjectTypeTransport) && objectType != int64(GameObjectTypeDestructibleBuilding) && math.Hypot(x-float64(state.X), y-float64(state.Y)) > rowRange {
 			continue
 		}
 		if !validMovementPosition(float32(x), float32(y), float32(z), float32(orientation)) {
@@ -500,9 +508,10 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeGameObject, spawn.GUID) {
 			continue
 		}
-		if spawn.Type != GameObjectTypeTransport && !s.playerCanDetectGameObject(observer, state, spawn.X, spawn.Y, spawn.Z, spawn.Type, data9, data11, addonInvisType, addonInvisValue, 0) {
+		if spawn.Type != GameObjectTypeTransport && spawn.Type != GameObjectTypeDestructibleBuilding && !s.playerCanDetectGameObject(observer, state, spawn.X, spawn.Y, spawn.Z, spawn.Type, data9, data11, addonInvisType, addonInvisValue, 0) {
 			continue
 		}
+		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, observer, spawn.Entry, spawn.Type, state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry), isGM)
 		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
 		count++
 	}
@@ -542,7 +551,17 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		} else if dyn.FarVisible {
 			dynRange = maxVisibilityDistance
 		}
-		if dyn.Type != GameObjectTypeTransport && math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > dynRange {
+		// IsAlwaysVisibleFor (GameObject.cpp:1267-1290): transports
+		// and destructible buildings stream regardless of range,
+		// and so does a GO for its owner seer. The friendly-to-owner
+		// leg has no sweep twin yet (no reaction read on this path).
+		ownerSeer := observer != nil && dyn.OwnerGUID != 0 && dyn.OwnerGUID == observer.playerGUID
+		if dyn.Type != GameObjectTypeTransport && dyn.Type != GameObjectTypeDestructibleBuilding && !ownerSeer && math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > dynRange {
+			continue
+		}
+		// IsNeverVisible spell-focus leg, runtime twin of the DB-row
+		// gate above (template data3 read per focus spawn).
+		if dyn.Type == GameObjectTypeSpellFocus && s.loadGameObjectTemplateData(ctx, dyn.Entry)[3] == 1 {
 			continue
 		}
 		spawn := gameObjectSpawn{
@@ -589,6 +608,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 				continue
 			}
 		}
+		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, observer, spawn.Entry, spawn.Type, state.Map, state.InstanceID, dyn.GUID, isGM)
 		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
 		count++
 	}
@@ -755,9 +775,9 @@ func transportGUID(guid uint32) uint64 {
 func gameObjectDynamicValue(spawn gameObjectSpawn) uint32 {
 	if (spawn.Type == GameObjectTypeTransport || spawn.Type == GameObjectTypeMOTransport) && spawn.TransportPeriod > 0 {
 		progress := uint16(uint32(float32(spawn.TransportProgress%spawn.TransportPeriod) / float32(spawn.TransportPeriod) * 65535))
-		return uint32(progress) << 16
+		return uint32(progress)<<16 | uint32(spawn.DynFlags)
 	}
-	return 0xFFFF0000
+	return 0xFFFF0000 | uint32(spawn.DynFlags)
 }
 
 func packGameObjectRotation(x, y, z, w float32) uint64 {
@@ -779,6 +799,177 @@ func packGameObjectRotation(x, y, z, w float32) uint64 {
 	packedY := (int64(int32(float64(y)*float64(packYZ))) * wSign) & packYZMask
 	packedZ := (int64(int32(float64(z)*float64(packYZ))) * wSign) & packYZMask
 	return uint64(packedZ | packedY<<21 | packedX<<42)
+}
+
+// GO_DYNFLAG_LO_* (SharedDefines.h:1651-1654): the GAMEOBJECT_DYNAMIC
+// low-half bits BuildValuesUpdate derives per observer
+// (GameObject.cpp:2565-2585).
+const (
+	goDynFlagLOActivate uint16 = 0x01
+	goDynFlagLOSparkle  uint16 = 0x08
+)
+
+// gameObjectQuestDynFlags is the GAMEOBJECT_DYNAMIC switch of
+// GameObject::BuildValuesUpdate (GameObject.cpp:2565-2585) for create
+// blocks: questgiver activates, chest/goober activate+sparkle (GM
+// seers activate regardless), generic sparkles — each gated on
+// ActivateToQuest for the observer. A nil observer (no player
+// target) reads 0, the C++ !target early return.
+func (s *Server) gameObjectQuestDynFlags(ctx context.Context, observer *session, entry uint32, goType uint8, mapID, instanceID uint32, guid uint64, isGM bool) uint16 {
+	if observer == nil {
+		return 0
+	}
+	switch goType {
+	case GameObjectTypeQuestGiver:
+		if observer.activateToQuest(ctx, entry, goType, mapID, instanceID, guid) {
+			return goDynFlagLOActivate
+		}
+	case GameObjectTypeChest, GameObjectTypeGoober:
+		if observer.activateToQuest(ctx, entry, goType, mapID, instanceID, guid) {
+			return goDynFlagLOActivate | goDynFlagLOSparkle
+		}
+		if isGM {
+			return goDynFlagLOActivate
+		}
+	case GameObjectTypeGeneric:
+		if observer.activateToQuest(ctx, entry, goType, mapID, instanceID, guid) {
+			return goDynFlagLOSparkle
+		}
+	}
+	return 0
+}
+
+// activateToQuest is GameObject::ActivateToQuest
+// (GameObject.cpp:1347-1397): HasQuestForGO wins outright, then the
+// LoadGameObjectForQuests store gate (ObjectMgr.cpp:8673-8722), then
+// the per-type arm. Template fields: chest.questId data8 /
+// chest.lootId data1, _generic.questID data5, goober.questId data1
+// (GameObjectData.h). The chest loot-state read uses the live record
+// when one exists (unset reads GO_READY, the spawn snapshot).
+func (s *session) activateToQuest(ctx context.Context, entry uint32, goType uint8, mapID, instanceID uint32, guid uint64) bool {
+	if s == nil || s.server == nil {
+		return false
+	}
+	if s.hasQuestForGO(ctx, int32(entry)) {
+		return true
+	}
+	tpl := s.server.loadGameObjectTemplateData(ctx, entry)
+	if !s.server.gameObjectForQuests(ctx, goType, tpl) {
+		return false
+	}
+	switch goType {
+	case GameObjectTypeQuestGiver:
+		status, err := s.questDialogStatusFromRelations(ctx, entry, "gameobject_questender", "gameobject_queststarter")
+		return err == nil && status > questDialogUnavailable
+	case GameObjectTypeChest:
+		if dyn := s.server.gameObjectState(mapID, instanceID, guid); dyn != nil && dyn.LootStateSet && dyn.LootState == goLootStateNotReady {
+			return false
+		}
+		questID := tpl[8]
+		if (questID != 0 && s.questStatusIs(ctx, questID, questStatusIncomplete)) || s.haveQuestLootForPlayer(ctx, tpl[1]) {
+			if bgTypeID, _, _, bgOK := battlegroundTypeForMap(s.player.Map); bgOK && bgTypeID == 1 && s.bgData.InstanceID != 0 {
+				return s.server.avMineActivatable(s.player.Map, entry, uint8(teamForRace(s.player.Race)+1))
+			}
+			return true
+		}
+	case GameObjectTypeGeneric:
+		questID := int32(tpl[5])
+		return questID == -1 || (questID > 0 && s.questStatusIs(ctx, uint32(questID), questStatusIncomplete))
+	case GameObjectTypeGoober:
+		questID := int32(tpl[1])
+		return questID == -1 || (questID > 0 && s.questStatusIs(ctx, uint32(questID), questStatusIncomplete))
+	}
+	return false
+}
+
+// gameObjectForQuests is ObjectMgr::IsGameObjectForQuests against the
+// LoadGameObjectForQuests store rule (ObjectMgr.cpp:8689-8719):
+// questgivers always, chests with a questId or quest loot, generic /
+// goober only with questID > 0 (so the -1 arm in ActivateToQuest is
+// reachable only through HasQuestForGO, exactly as in C++).
+func (s *Server) gameObjectForQuests(ctx context.Context, goType uint8, tpl [24]uint32) bool {
+	switch goType {
+	case GameObjectTypeQuestGiver:
+		return true
+	case GameObjectTypeChest:
+		return tpl[8] != 0 || s.haveQuestLoot(ctx, tpl[1])
+	case GameObjectTypeGeneric:
+		return int32(tpl[5]) > 0
+	case GameObjectTypeGoober:
+		return int32(tpl[1]) > 0
+	}
+	return false
+}
+
+// haveQuestLoot is LootTemplates_Gameobject.HaveQuestLootFor
+// (LootMgr.cpp:198-206) over direct gameobject_loot_template rows;
+// reference-template recursion has no twin here.
+func (s *Server) haveQuestLoot(ctx context.Context, lootID uint32) bool {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || lootID == 0 {
+		return false
+	}
+	var n int64
+	err := s.WorldStore.DB.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM gameobject_loot_template WHERE Entry = ? AND COALESCE(QuestRequired, 0) <> 0`, lootID).Scan(&n)
+	return err == nil && n > 0
+}
+
+// haveQuestLootForPlayer is HaveQuestLootForPlayer
+// (LootMgr.cpp:208-216): a quest-required row whose item an
+// incomplete quest in the log still needs. Reference recursion and
+// condition rows stay out, as in haveQuestLoot.
+func (s *session) haveQuestLootForPlayer(ctx context.Context, lootID uint32) bool {
+	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || lootID == 0 {
+		return false
+	}
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx,
+		`SELECT Item FROM gameobject_loot_template WHERE Entry = ? AND COALESCE(QuestRequired, 0) <> 0`, lootID)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	var items []uint32
+	for rows.Next() {
+		var item int64
+		if rows.Scan(&item) == nil && item > 0 {
+			items = append(items, uint32(item))
+		}
+	}
+	if len(items) == 0 {
+		return false
+	}
+	for _, questID := range s.luaQuestLogIDs(ctx) {
+		row := s.luaQuestStatusRow(ctx, questID)
+		if !row.found || row.status != questStatusIncomplete {
+			continue
+		}
+		data, ok := s.luaQuestObjectives(ctx, questID)
+		if !ok {
+			continue
+		}
+		for index := range data.RequiredItemID {
+			if data.RequiredItemID[index] == 0 || int64(row.itemCounts[index]) >= int64(data.RequiredItemCount[index]) {
+				continue
+			}
+			for _, item := range items {
+				if item == data.RequiredItemID[index] {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// questStatusIs reads GetQuestStatus(questID) == status through the
+// characterQuestStatus twin; quest 0 never matches (C++
+// GetQuestStatus(0) reads QUEST_STATUS_NONE).
+func (s *session) questStatusIs(ctx context.Context, questID uint32, status int64) bool {
+	if questID == 0 {
+		return false
+	}
+	got, err := s.characterQuestStatus(ctx, questID)
+	return err == nil && got == status
 }
 
 // goCannotBeUsedUnderImmunity mirrors GameObjectTemplate::CannotBeUsedUnderImmunity
@@ -1863,8 +2054,8 @@ func (s *session) triggerLinkedTrapGameObject(ctx context.Context, goState *dyna
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return
 	}
-	var trapType, trapSpellID int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(type, 0), COALESCE(Data3, 0) FROM gameobject_template WHERE entry = ? LIMIT 1", linkedTrapID).Scan(&trapType, &trapSpellID); err != nil || trapType != int64(GameObjectTypeTrap) || trapSpellID == 0 {
+	var trapType, trapSpellID, trapLevel int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(type, 0), COALESCE(Data3, 0), COALESCE(Data1, 0) FROM gameobject_template WHERE entry = ? LIMIT 1", linkedTrapID).Scan(&trapType, &trapSpellID, &trapLevel); err != nil || trapType != int64(GameObjectTypeTrap) || trapSpellID == 0 {
 		return
 	}
 	spellID := uint32(trapSpellID)
@@ -1897,6 +2088,18 @@ func (s *session) triggerLinkedTrapGameObject(ctx context.Context, goState *dyna
 			X: goState.X, Y: goState.Y, Z: goState.Z, Orientation: goState.Orientation,
 			PhaseMask: goState.PhaseMask, AIName: "SmartAI", BaseIsGameObject: true,
 		}
+	}
+	// GameObject::GetLevelForTarget (GameObject.cpp:1305-1319): an
+	// ownerless trap reads trap.level (data1), else the target's
+	// level. The synthetic motion carried Level 0, so trap casts
+	// resolved hit/resist at level 0 instead of the trap's.
+	if motion.OwnerGUID == 0 {
+		if trapLevel > 0 {
+			motion.Level = uint32(trapLevel)
+		} else if s.player != nil {
+			motion.Level = uint32(s.player.Level)
+		}
+		motion.LevelKnown = motion.Level > 0
 	}
 	s.server.castCreatureSpell(ctx, motion, spellID, s.playerGUID)
 }
@@ -1933,12 +2136,19 @@ func (s *session) loadGooberTemplate(ctx context.Context, entry uint32) gooberTe
 // (GameObjectData.h:110-372); the wide tail covers goober (noDamageImmune at
 // data11, allowMounted at data17) and questgiver.allowMounted (data8).
 func (s *session) loadGameObjectTemplateData(ctx context.Context, entry uint32) [24]uint32 {
+	if s.server == nil {
+		return [24]uint32{}
+	}
+	return s.server.loadGameObjectTemplateData(ctx, entry)
+}
+
+func (s *Server) loadGameObjectTemplateData(ctx context.Context, entry uint32) [24]uint32 {
 	var data [24]uint32
-	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return data
 	}
 	var d [24]int64
-	err := s.server.WorldStore.DB.QueryRowContext(ctx,
+	err := s.WorldStore.DB.QueryRowContext(ctx,
 		`SELECT COALESCE(Data0, 0), COALESCE(Data1, 0), COALESCE(Data2, 0), COALESCE(Data3, 0),
 			COALESCE(Data4, 0), COALESCE(Data5, 0), COALESCE(Data6, 0), COALESCE(Data7, 0),
 			COALESCE(Data8, 0), COALESCE(Data9, 0), COALESCE(Data10, 0), COALESCE(Data11, 0),
