@@ -90,20 +90,20 @@ func (s *session) sendTrainerList(ctx context.Context, trainerGUID uint64) bool 
 	discount := s.vendorReputationPriceDiscount(ctx, creatureEntry)
 
 	var spells []trainerSpellRecord
-	greeting := "Hello! Ready for some training?"
+	greeting := ""
 	var trainerType uint32 = 0
 
 	// 1. Resolve trainer & validate for player
 	var trainerID, tType, tReq int64
 	var greet sql.NullString
 	foundTrainer := false
-	err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT t.Id, COALESCE(t.Type, 0), COALESCE(t.Requirement, 0), COALESCE(t.Greeting, 'Hello! Ready for some training?')
+	err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT t.Id, COALESCE(t.Type, 0), COALESCE(t.Requirement, 0), COALESCE(t.Greeting, '')
 		FROM trainer AS t
 		WHERE t.Id IN (SELECT TrainerId FROM creature_default_trainer WHERE CreatureId = ?)
 		LIMIT 1`, creatureEntry).Scan(&trainerID, &tType, &tReq, &greet)
 	if err == nil {
 		foundTrainer = true
-		if greet.Valid && greet.String != "" {
+		if greet.Valid {
 			greeting = greet.String
 		}
 		trainerType = uint32(tType)
@@ -112,6 +112,17 @@ func (s *session) sendTrainerList(ctx context.Context, trainerGUID uint64) bool 
 		if !s.isTrainerValidForPlayer(uint32(tType), uint32(tReq)) {
 			s.debug("trainer not valid for player", "account", s.accountName, "trainer", trainerGUID, "type", tType, "req", tReq)
 			return true
+		}
+		// Trainer::SendSpells sends GetGreeting(session locale)
+		// (Trainer.cpp:231-237): the trainer_locale greeting for the
+		// session locale, falling back to the default greeting when the
+		// locale entry is missing or empty. enUS locale rows never load
+		// (ObjectMgr.cpp:9316-9318), so locale 0 keeps the default.
+		if s.locale != 0 && int(s.locale) < len(localeNames) {
+			var locGreeting sql.NullString
+			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Greeting_lang FROM trainer_locale WHERE Id = ? AND locale = ? LIMIT 1", trainerID, localeNames[s.locale]).Scan(&locGreeting); err == nil && locGreeting.Valid && locGreeting.String != "" {
+				greeting = locGreeting.String
+			}
 		}
 		type rawSpell struct {
 			spellID       uint32
@@ -128,8 +139,7 @@ func (s *session) sendTrainerList(ctx context.Context, trainerGUID uint64) bool 
 		rows, qErr := s.server.WorldStore.DB.QueryContext(ctx, `SELECT ts.SpellId, COALESCE(ts.MoneyCost, 0), COALESCE(ts.ReqSkillLine, 0), COALESCE(ts.ReqSkillRank, 0), COALESCE(ts.ReqLevel, 0),
 			COALESCE(ts.ReqAbility1, 0), COALESCE(ts.ReqAbility2, 0), COALESCE(ts.ReqAbility3, 0)
 			FROM trainer_spell AS ts
-			WHERE ts.TrainerId = ?
-			LIMIT 512`, trainerID)
+			WHERE ts.TrainerId = ?`, trainerID)
 		if qErr == nil {
 			for rows.Next() {
 				var spellID, moneyCost, reqSkill, reqSkillValue, reqLevel, reqAb1, reqAb2, reqAb3 int64
@@ -167,7 +177,7 @@ func (s *session) sendTrainerList(ctx context.Context, trainerGUID uint64) bool 
 			spells = append(spells, trainerSpellRecord{
 				SpellID:       raw.spellID,
 				ServiceState:  serviceState,
-				Cost:          uint32(float32(raw.moneyCost) * discount),
+				Cost:          uint32(int32(float32(raw.moneyCost) * discount)),
 				TalentCost:    0,
 				PrimaryProf:   primaryProf,
 				ReqLevel:      raw.reqLevel,
@@ -303,7 +313,7 @@ func (s *session) handleTrainerBuySpell(ctx context.Context, payload []byte) boo
 
 	// C++ Trainer::TeachSpell: the charged cost is the reputation-discounted cost
 	discount := s.vendorReputationPriceDiscount(ctx, creatureEntry)
-	moneyCost = int64(float32(uint32(moneyCost)) * discount)
+	moneyCost = int64(int32(float32(uint32(moneyCost)) * discount))
 
 	// 3. Class & Race check
 	if !s.isSpellFitByClassAndRace(spellID) {
@@ -331,14 +341,15 @@ func (s *session) handleTrainerBuySpell(ctx context.Context, payload []byte) boo
 		return true
 	}
 
-	// 5. Money check
-	if s.player.Money < uint32(moneyCost) {
+	// 5. Money check (Player::HasEnoughMoney(int32): a negative cost
+	// always passes, Player.h:1367)
+	if moneyCost >= 0 && s.player.Money < uint32(moneyCost) {
 		_ = s.write(uint16(protocol.OpcodeSMSG_TRAINER_BUY_FAILED), buildTrainerBuyFailed(trainerGUID, spellID, 1), true) // NotEnoughMoney = 1
 		return true
 	}
 
 	// 6. Deduct money & update DB
-	s.modifyPlayerMoney(ctx, -int32(uint32(moneyCost)))
+	s.modifyPlayerMoney(ctx, -int32(moneyCost))
 	s.questMoneyChanged(ctx)
 	_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
 
@@ -353,67 +364,27 @@ func (s *session) handleTrainerBuySpell(ctx context.Context, payload []byte) boo
 	}
 
 	// 9. Check if trainerSpell is castable (C++ Trainer::Spell::IsCastable =
-	// HasEffect(SPELL_EFFECT_LEARN_SPELL), Trainer.cpp:27-30). A cast executes
-	// the spell server-side and each LEARN_SPELL effect teaches its trigger;
-	// a trigger of 0 teaches nothing (malformed data converges to no-op).
-	// Non-castable spells are learned directly (Trainer.cpp:111-116).
+	// HasEffect(SPELL_EFFECT_LEARN_SPELL), Trainer.cpp:27-30). A castable
+	// spell is cast triggered on the player (Trainer.cpp:111-112:
+	// player->CastSpell(player, trainerSpell->SpellId, true), the
+	// TRIGGERED_FULL_MASK arm castSpellDirect twins — every effect runs,
+	// each LEARN_SPELL effect teaches its trigger through
+	// EffectLearnSpell); a non-castable spell is learned directly
+	// (Trainer.cpp:113-114: player->LearnSpell(spellId, false)).
 	isCastable := false
-	var triggerSpells []uint32
 	if s.server != nil && s.server.Data != nil {
 		if sp, ok, err := s.server.Data.Spell(spellID); err == nil && ok {
 			for _, eff := range sp.Effects {
-				if eff.Effect == 36 { // SPELL_EFFECT_LEARN_SPELL
+				if eff.Effect == spellEffectLearnSpell {
 					isCastable = true
-					if eff.TriggerSpell > 0 {
-						triggerSpells = append(triggerSpells, eff.TriggerSpell)
-					}
+					break
 				}
 			}
 		}
 	}
 
 	if isCastable {
-		// Player casts the teach spell (TC: player->CastSpell(player, trainerSpell->SpellId, true))
-		// SendSpellGo (Spell.cpp:4292/4295/4297/4316/4325): triggered, so
-		// PENDING applies and CastID is 0 (Spell.cpp:4331/602); POWER_LEFT_SELF applies for the player caster
-		// when the resolved spell's power is not health (login-effect 836
-		// precedent); NO_GCD (:4325) has no caster gate, so it applies
-		// when the resolved spell has no start recovery time; AMMO
-		// (:4295) applies when the resolved spell carries REQ_AMMO or
-		// CU_NEEDS_AMMO_DATA, with the ammo block from spellGoAmmoData;
-		// ADJUST_MISSILE (:4316) stays off — the hand-built target
-		// carries no packet traj speed (HasTraj is m_speed != 0).
-		castTimeStamp := uint32(time.Now().UnixMilli())
-		target := protocol.SpellTargetData{Flags: protocol.SpellTargetFlagUnit, UnitGUID: s.playerGUID}
-		castFlags := spellCastFlagGo | spellCastFlagPending
-		var remainingPower *uint32
-		var goExtras protocol.SpellGoTrailerExtras
-		if s.server != nil && s.server.Data != nil {
-			if sp, ok, err := s.server.Data.Spell(spellID); err == nil && ok {
-				target = finalizeSessionSrcTarget(sp, target, false, s.player.X, s.player.Y, s.player.Z)
-				if sp.PowerType != 0xFFFFFFFE && int(sp.PowerType) < len(s.player.Powers) {
-					castFlags |= protocol.SpellCastFlagPowerLeftSelf
-					power := s.player.Powers[sp.PowerType]
-					remainingPower = &power
-				}
-				if sp.StartRecoveryTime == 0 {
-					castFlags |= protocol.SpellCastFlagNoGCD
-				}
-				if sp.Attributes&spellAttr0ReqAmmo != 0 || sp.AttributesCu&spellAttr0CUNeedsAmmoData != 0 {
-					castFlags |= protocol.SpellCastFlagAmmo
-					goExtras.Ammo = s.spellGoAmmoData(ctx)
-				}
-			}
-		}
-		goPkt := protocol.BuildSpellGoWithPower(s.playerGUID, s.playerGUID, 0, spellID, castFlags, castTimeStamp, []uint64{s.playerGUID}, nil, target, remainingPower, goExtras)
-		_ = s.write(uint16(protocol.OpcodeSMSG_SPELL_GO), goPkt, true)
-		if s.server != nil {
-			nearbyPkt := protocol.BuildSpellGoWithPower(s.playerGUID, s.playerGUID, 0, spellID, castFlags&^protocol.SpellCastFlagPowerLeftSelf, castTimeStamp, []uint64{s.playerGUID}, nil, target, nil, goExtras)
-			s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_SPELL_GO), nearbyPkt)
-		}
-		for _, triggerSpell := range triggerSpells {
-			s.learnSpell(ctx, triggerSpell)
-		}
+		s.castSpellDirect(ctx, spellID, s.playerGUID)
 	} else {
 		s.learnSpell(ctx, spellID)
 	}
