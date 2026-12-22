@@ -369,7 +369,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	if s.anyFarVisibleGameObject(state.Map, state.InstanceID) {
 		boxDist = maxVisibilityDistance
 	}
-	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
+	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -398,7 +398,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist, isGM, observerPhase}, goArgs...)
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
-		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
+		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0)
 			FROM gameobject AS g
 			JOIN gameobject_template AS t ON t.entry = g.id
 			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -425,8 +425,8 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		var spawn gameObjectSpawn
 		var guid, entry, mapID, stateValue, animProgress, objectType, displayID, flags, faction, artKit int64
 		var x, y, z, orientation, rotationX, rotationY, rotationZ, rotationW, size, parentRotation0, parentRotation1, parentRotation2, parentRotation3 float64
-		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue int64
-		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue); err != nil {
+		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue, spawnSecs int64
+		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue, &spawnSecs); err != nil {
 			return nil, count, err
 		}
 		if _, dup := seenGUIDs[uint32(guid)]; dup {
@@ -458,8 +458,19 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		} else if s.gameObjectFarVisible(state.Map, state.InstanceID, gameObjectGUID(uint32(guid), uint32(entry))) {
 			rowRange = maxVisibilityDistance
 		}
-		if math.Hypot(x-float64(state.X), y-float64(state.Y)) > rowRange || !validMovementPosition(float32(x), float32(y), float32(z), float32(orientation)) {
+		// IsTransport's always-visible leg (IsAlwaysVisibleFor,
+		// GameObject.cpp:1272, checked before distance in
+		// CanSeeOrDetect): a type-11 row inside the sweep bbox
+		// streams regardless of range (grid visitation bounds it
+		// in C++ the same way).
+		if objectType != int64(GameObjectTypeTransport) && math.Hypot(x-float64(state.X), y-float64(state.Y)) > rowRange {
 			continue
+		}
+		if !validMovementPosition(float32(x), float32(y), float32(z), float32(orientation)) {
+			continue
+		}
+		if gameObjectLoadNoDespawn(uint8(objectType), spawnSecs, data3, data4, data5, data11) {
+			flags |= int64(goFlagNoDespawn)
 		}
 		spawn.GUID = uint32(guid)
 		spawn.Entry = uint32(entry)
@@ -489,7 +500,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeGameObject, spawn.GUID) {
 			continue
 		}
-		if !s.playerCanDetectGameObject(observer, state, spawn.X, spawn.Y, spawn.Z, spawn.Type, data9, data11, addonInvisType, addonInvisValue, 0) {
+		if spawn.Type != GameObjectTypeTransport && !s.playerCanDetectGameObject(observer, state, spawn.X, spawn.Y, spawn.Z, spawn.Type, data9, data11, addonInvisType, addonInvisValue, 0) {
 			continue
 		}
 		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
@@ -531,7 +542,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		} else if dyn.FarVisible {
 			dynRange = maxVisibilityDistance
 		}
-		if math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > dynRange {
+		if dyn.Type != GameObjectTypeTransport && math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > dynRange {
 			continue
 		}
 		spawn := gameObjectSpawn{
@@ -2050,17 +2061,46 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 		return nil, nil
 	}
 
-	var goMap, goState, goType, displayID, data1, phaseMask int64
-	var goX, goY, goZ, goO, size, rot0, rot1, rot2, rot3 float64
+	// Same field set materializeStaticGameObjectState banks: a GO
+	// first touched here (activate/gossip/spell paths) must not
+	// lose animprogress/flags/faction/parent rotation/respawn delay
+	// a later SaveToDB or create block would read back.
+	var goMap, goState, goType, displayID, data1, phaseMask, animProgress, flags, faction int64
+	var data2, data3, data4, data5, data11, spawnSecs int64
+	var goX, goY, goZ, goO, size, rot0, rot1, rot2, rot3, pr0, pr1, pr2, pr3 float64
 	var iconName, scriptName string
-	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.state,
+	loadQuery := func(overrideJoin, flagsExpr, factionExpr string) string {
+		return `SELECT g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.state, g.animprogress,
 		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0), COALESCE(t.ScriptName, ''),
-		g.rotation0, g.rotation1, g.rotation2, g.rotation3
+		g.rotation0, g.rotation1, g.rotation2, g.rotation3, ` + flagsExpr + `, ` + factionExpr + `,
+		COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1),
+		COALESCE(t.data2, 0), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data11, 0), COALESCE(g.spawntimesecs, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
-		WHERE g.guid = ? AND g.id = ? LIMIT 1`, lowGUID, entry).Scan(&goMap, &goX, &goY, &goZ, &goO, &goState, &goType, &displayID, &size, &data1, &iconName, &phaseMask, &scriptName, &rot0, &rot1, &rot2, &rot3)
+		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
+		` + overrideJoin + `
+		LEFT JOIN gameobject_addon AS ga ON ga.guid = g.guid
+		WHERE g.guid = ? AND g.id = ? LIMIT 1`
+	}
+	scan := func(query string) error {
+		return s.WorldStore.DB.QueryRowContext(ctx, query, lowGUID, entry).Scan(&goMap, &goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask, &scriptName, &rot0, &rot1, &rot2, &rot3, &flags, &faction, &pr0, &pr1, &pr2, &pr3, &data2, &data3, &data4, &data5, &data11, &spawnSecs)
+	}
+	err := scan(loadQuery("LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = g.guid", "COALESCE(ov.flags, ta.flags, 0)", "COALESCE(ov.faction, ta.faction, 0)"))
+	if err != nil {
+		err = scan(loadQuery("", "COALESCE(ta.flags, 0)", "COALESCE(ta.faction, 0)"))
+	}
 	if err != nil {
 		return nil, err
+	}
+	// Create animprogress switch (GameObject.cpp:353-391).
+	switch uint8(goType) {
+	case GameObjectTypeTrap, GameObjectTypeFishingNode:
+		animProgress = 0
+	case GameObjectTypeDestructibleBuilding:
+		animProgress = 255
+	}
+	if gameObjectLoadNoDespawn(uint8(goType), spawnSecs, data3, data4, data5, data11) {
+		flags |= int64(goFlagNoDespawn)
 	}
 
 	dyn := &dynamicGameObjectState{
@@ -2087,13 +2127,19 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 		IconName:              iconName,
 		PhaseMask:             uint32(phaseMask),
 		Data1:                 uint32(data1),
+		AnimProgress:          uint8(animProgress),
+		Flags:                 uint32(flags),
+		Faction:               uint32(faction),
+		ParentRotation:        validatedParentRotation([4]float32{float32(pr0), float32(pr1), float32(pr2), float32(pr3)}),
 	}
 	// m_localRotation twin, ObjectMgr.cpp:2518-2522 non-unit rule
 	// applied (see materializeStaticGameObjectState).
 	dyn.LocalRotation[0], dyn.LocalRotation[1], dyn.LocalRotation[2], dyn.LocalRotation[3] = validatedGameObjectRotation(float32(rot0), float32(rot1), float32(rot2), float32(rot3), dyn.Orientation)
+	dyn.RespawnDelaySec = gameObjectLoadRespawnDelay(dyn.Type, spawnSecs, data3, data4, data5, data11)
+	dyn.RespawnDelaySet = true
 	if dyn.Type == GameObjectTypeFishingHole {
-		var minOpens, maxOpens int64
-		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(data2, 0), COALESCE(data3, 0) FROM gameobject_template WHERE entry = ?", entry).Scan(&minOpens, &maxOpens); err == nil && maxOpens > 0 {
+		minOpens, maxOpens := data2, data3
+		if maxOpens > 0 {
 			if minOpens < 0 {
 				minOpens = 0
 			}
@@ -2986,6 +3032,27 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 	// Resolved before deletion: the ev13 fire below runs after the map
 	// delete, when a fresh resolve would always miss.
 	goObj := s.serverLuaGameObject(context.Background(), guid)
+	// Delete's loot/state terminal events fire while the record
+	// still resolves (fireGameObjectDeleteStateEvents); locate it
+	// before the delete below.
+	s.objectsMu.RLock()
+	if dyn := s.dynamicGameObjects[guid]; dyn != nil {
+		s.objectsMu.RUnlock()
+		s.fireGameObjectDeleteStateEvents(dyn.Map, dyn.InstanceID, guid, goObj)
+	} else {
+		found := false
+		for key, states := range s.instanceGameObjects {
+			if states[guid] != nil {
+				s.objectsMu.RUnlock()
+				s.fireGameObjectDeleteStateEvents(key.MapID, key.InstanceID, guid, goObj)
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.objectsMu.RUnlock()
+		}
+	}
 	s.objectsMu.Lock()
 	var mapID uint32
 	var instanceID uint32
@@ -3065,6 +3132,10 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase, s.gameObjectVisibilityRangeForState(mapID, entry, goType, farVisible))
 		s.broadcastDestroyObjectAt(mapID, instanceID, guid, x, y, z, phase)
 	} else {
+		// Delete on a static DB spawn that was never materialized:
+		// hide it so the sweep stops re-streaming the row (the
+		// instance twin's arm); runtime GUIDs match no DB row.
+		s.setGameObjectHidden(guid, true)
 		s.broadcastGameObjectDespawn(mapID, guid)
 	}
 	// Eluna WORLD_EVENT_ON_DELETE_GAMEOBJECT (32): GameObject::Delete

@@ -161,6 +161,23 @@ func (s *Server) setGameObjectLootState(mapID, instanceID uint32, guid uint64, v
 	s.smartProcessGOEvents(context.Background(), mapID, instanceID, guid, smartEventGOLootStateChanged, invokerGUID, uint32(value), 0)
 }
 
+// fireGameObjectDeleteStateEvents is the SetLootState(GO_NOT_READY) +
+// SetGoState(GO_STATE_READY) head of GameObject::Delete
+// (GameObject.cpp:926,930): both setters fire unconditionally —
+// OnLootStateChanged (Eluna ev9 + SmartAI ev70, GameObject.cpp:2380-2382)
+// and OnGameObjectStateChanged (Eluna ev10, :2412). The despawn twins
+// call it while the live record still resolves (SmartAI state hangs off
+// the record); the values-update legs of the setters are superseded by
+// the despawn anim + destroy that follow, so only the events fire.
+func (s *Server) fireGameObjectDeleteStateEvents(mapID, instanceID uint32, guid uint64, goObj *scripting.Object) {
+	s.smartProcessGOEvents(context.Background(), mapID, instanceID, guid, smartEventGOLootStateChanged, 0, 0, 0)
+	if goObj != nil {
+		entry := uint32((guid >> 24) & 0x00FFFFFF)
+		s.triggerGameObjectEventWithObject(context.Background(), goObj, entry, scripting.GameObjectEventOnLootState, uint32(0))
+		s.triggerGameObjectEventWithObject(context.Background(), goObj, entry, scripting.GameObjectEventOnGOStateChange, uint32(GameObjectStateReady))
+	}
+}
+
 // setGameObjectRespawnDelay is the SetRespawnTime write half
 // (lua_objects.go): same materialization rule as setGameObjectLootState.
 // setGameObjectPhaseMask is the WorldObject::SetPhaseMask write half
@@ -264,7 +281,7 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	low := uint32(guid & 0xFFFFFF)
 	entry := uint32(guid>>24) & 0xFFFFFF
 	var goX, goY, goZ, goO, size, pr0, pr1, pr2, pr3, rot0, rot1, rot2, rot3 float64
-	var goState, animProgress, goType, displayID, flags, faction, artKit, data1, phaseMask, data2, data3 int64
+	var goState, animProgress, goType, displayID, flags, faction, artKit, data1, phaseMask, data2, data3, data4, data5, data11, spawnSecs int64
 	var iconName, scriptName string
 	// Flags/faction come from GetGameObjectOverride (GameObject.cpp:876-884):
 	// the per-spawn gameobject_overrides row wins over the template addon.
@@ -275,7 +292,7 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0),
 		` + flagsExpr + `, ` + factionExpr + `, 0,
 		COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1),
-		g.rotation0, g.rotation1, g.rotation2, g.rotation3, COALESCE(t.ScriptName, ''), COALESCE(t.data2, 0), COALESCE(t.data3, 0)
+		g.rotation0, g.rotation1, g.rotation2, g.rotation3, COALESCE(t.ScriptName, ''), COALESCE(t.data2, 0), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data11, 0), COALESCE(g.spawntimesecs, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -286,7 +303,7 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	scan := func(query string) error {
 		return s.WorldStore.DB.QueryRowContext(context.Background(), query, low, entry, mapID).Scan(
 			&goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask,
-			&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3, &rot0, &rot1, &rot2, &rot3, &scriptName, &data2, &data3)
+			&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3, &rot0, &rot1, &rot2, &rot3, &scriptName, &data2, &data3, &data4, &data5, &data11, &spawnSecs)
 	}
 	err := scan(materializeQuery("LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = g.guid", "COALESCE(ov.flags, ta.flags, 0)", "COALESCE(ov.faction, ta.faction, 0)"))
 	if err != nil {
@@ -302,6 +319,9 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 		animProgress = 0
 	case GameObjectTypeDestructibleBuilding:
 		animProgress = 255
+	}
+	if gameObjectLoadNoDespawn(uint8(goType), spawnSecs, data3, data4, data5, data11) {
+		flags |= int64(goFlagNoDespawn)
 	}
 	dyn := &dynamicGameObjectState{
 		GUID:                  guid,
@@ -335,6 +355,11 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	// replacement. Without this the record read as identity in every
 	// dyn-sourced create block.
 	dyn.LocalRotation[0], dyn.LocalRotation[1], dyn.LocalRotation[2], dyn.LocalRotation[3] = validatedGameObjectRotation(float32(rot0), float32(rot1), float32(rot2), float32(rot3), dyn.Orientation)
+	// LoadFromDB banks m_respawnDelayTime (GameObject.cpp:1086-1112);
+	// readers (loot release, .respawn, SaveToDB) read it instead of
+	// re-deriving the sign per call site.
+	dyn.RespawnDelaySec = gameObjectLoadRespawnDelay(dyn.Type, spawnSecs, data3, data4, data5, data11)
+	dyn.RespawnDelaySet = true
 	if dyn.Type == GameObjectTypeFishingHole && data3 > 0 {
 		// Create rolls FishingHole.MaxOpens = urand(data2, data3)
 		// (GameObject.cpp:354-356), like getOrLoadGameObjectState;
@@ -359,6 +384,48 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 // while animated. Doors/buttons set it in UseDoorOrButton (via
 // SwitchDoorOrButton) and ResetDoorOrButton clears it.
 const goFlagInUse uint32 = 0x00000001
+
+// goFlagNoDespawn is GO_FLAG_NODESPAWN (SharedDefines.h:1642).
+const goFlagNoDespawn uint32 = 0x00000020
+
+// gameObjectLoadNoDespawn is the LoadFromDB NODESPAWN derivation
+// (GameObject.cpp:1083-1088): a default-spawned GO
+// (spawntimesecs >= 0) whose template has no despawn possibility
+// (GetDespawnPossibility, GameObjectData.h:483-495 — door data3 /
+// button data4 / questgiver data5 / goober data11 / flagstand data5 /
+// flagdrop data3 noDamageImmune, every other type true) and does not
+// despawn at action (IsDespawnAtAction, :425-433 — chest/goober
+// consumable; chest never reaches it, goober consumable is data5)
+// gets GO_FLAG_NODESPAWN and a zero respawn delay.
+func gameObjectLoadNoDespawn(goType uint8, spawnSecs, data3, data4, data5, data11 int64) bool {
+	if spawnSecs < 0 {
+		return false
+	}
+	switch goType {
+	case GameObjectTypeDoor, GameObjectTypeFlagDrop:
+		return data3 == 0
+	case GameObjectTypeButton:
+		return data4 == 0
+	case GameObjectTypeQuestGiver, GameObjectTypeFlagStand:
+		return data5 == 0
+	case GameObjectTypeGoober:
+		return data11 == 0 && data5 == 0
+	}
+	return false
+}
+
+// gameObjectLoadRespawnDelay is the m_respawnDelayTime LoadFromDB
+// banks (GameObject.cpp:1086,1091,1112): 0 under the NODESPAWN
+// derivation, else abs(spawntimesecs).
+func gameObjectLoadRespawnDelay(goType uint8, spawnSecs, data3, data4, data5, data11 int64) int32 {
+	if gameObjectLoadNoDespawn(goType, spawnSecs, data3, data4, data5, data11) {
+		return 0
+	}
+	if spawnSecs < 0 {
+		spawnSecs = -spawnSecs
+	}
+	return int32(spawnSecs)
+}
 
 // Loot-state values (GameObject.h:68-74): GO_NOT_READY 0, GO_READY 1,
 // GO_ACTIVATED 2, GO_JUST_DEACTIVATED 3. dynamicGameObjectState.LootState
@@ -1333,6 +1400,9 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	// delete, when a fresh resolve would always miss.
 	goObj := s.serverLuaGameObject(context.Background(), guid)
 	despawnRadius := s.gameObjectVisibilityRange(mapID, instanceID, guid)
+	if s.gameObjectState(mapID, instanceID, guid) != nil {
+		s.fireGameObjectDeleteStateEvents(mapID, instanceID, guid, goObj)
+	}
 	s.objectsMu.Lock()
 	var x, y, z float32
 	var phase uint32
@@ -1360,6 +1430,13 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	}
 	s.objectsMu.Unlock()
 	if state == nil {
+		// Delete on a static DB spawn that was never materialized:
+		// C++ still removes it from the map; the hide-set is that
+		// removal (the Lua RemoveFromWorld arm's precedent), else
+		// the sweep re-streams the row. Runtime GUIDs match no DB
+		// row, so hiding one is harmless.
+		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, true)
+		s.broadcastGameObjectDespawnInInstance(mapID, instanceID, guid)
 		return
 	}
 	if !state.IsRuntimeSpawn {

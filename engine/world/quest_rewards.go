@@ -210,23 +210,39 @@ func (s *session) questGiverEnder(ctx context.Context, guid uint64, questID uint
 			return entry, true
 		}
 	}
-	// Fallback to packed GUID entry
-	creatureEntry := uint32((guid >> 24) & 0x00FFFFFF)
-	if creatureEntry != 0 && s.creatureEndsQuest(ctx, creatureEntry, questID) {
-		return creatureEntry, true
+	// Fallbacks stay within the GUID's object type: C++ resolves the
+	// actual object and calls its hasInvolvedQuest virtual, so a GO
+	// GUID never passes on a creature ender relation (or vice versa)
+	// just because the entries collide. High 0 is the login-replay
+	// synthetic creature giver (entry<<24) and keeps the creature arm.
+	high := uint16(guid >> 48)
+	isGO := high == 0xF110
+	isCreature := high == 0 || high == 0xF130 || high == 0xF150
+	packedEntry := uint32((guid >> 24) & 0x00FFFFFF)
+	if packedEntry != 0 {
+		if isCreature && s.creatureEndsQuest(ctx, packedEntry, questID) {
+			return packedEntry, true
+		}
+		if isGO && questRelationExists(ctx, s.server.WorldStore.DB, "gameobject_questender", packedEntry, questID) {
+			return packedEntry, true
+		}
 	}
 	// Fallback to DB spawn query
 	spawnGUID := uint32(guid & 0x00FFFFFF)
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		var dbEntry int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT id FROM creature WHERE guid = ?", spawnGUID).Scan(&dbEntry); err == nil && dbEntry > 0 {
-			if s.creatureEndsQuest(ctx, uint32(dbEntry), questID) {
-				return uint32(dbEntry), true
+		if isCreature {
+			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT id FROM creature WHERE guid = ?", spawnGUID).Scan(&dbEntry); err == nil && dbEntry > 0 {
+				if s.creatureEndsQuest(ctx, uint32(dbEntry), questID) {
+					return uint32(dbEntry), true
+				}
 			}
 		}
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT id FROM gameobject WHERE guid = ?", spawnGUID).Scan(&dbEntry); err == nil && dbEntry > 0 {
-			if questRelationExists(ctx, s.server.WorldStore.DB, "gameobject_questender", uint32(dbEntry), questID) {
-				return uint32(dbEntry), true
+		if isGO {
+			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT id FROM gameobject WHERE guid = ?", spawnGUID).Scan(&dbEntry); err == nil && dbEntry > 0 {
+				if questRelationExists(ctx, s.server.WorldStore.DB, "gameobject_questender", uint32(dbEntry), questID) {
+					return uint32(dbEntry), true
+				}
 			}
 		}
 	}

@@ -5633,18 +5633,17 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		return nil, nil
 	}
 	// SaveToDB is LuaGameObject::SaveToDB (GameObjectMethods.h):
-	// GameObject::SaveToDB (GameObject.cpp:983-1070) — DELETE + INSERT
-	// of the gameobject row for the spawn id (generated when 0), with
-	// position, state, anim progress, phase, spawn mask and
-	// spawntimesecs = spawnedByDefault ? respawnDelay : -respawnDelay.
-	// The Go twin: a row for this guid+entry is replaced in place
-	// (same guid, current dyn-or-snapshot position/state/phase,
-	// rotations from the live record else the row, spawntimesecs from
-	// the SetRespawnTime delay when set else the row); a runtime GO
-	// with no row takes the .gobject-add auto-increment path and the
-	// live record re-keys to the new spawn id (plus the closure and
-	// Fields GUIDs, so the same object keeps resolving). No world DB
-	// means no-op, the Item SaveToDB precedent.
+	// GameObject::SaveToDB() (GameObject.cpp:983-995) — the no-arg
+	// form requires existing GameObjectData for the spawn id; with
+	// none (a runtime summon) it logs and writes nothing. The
+	// spawn-id-generating form is the 3-arg overload, whose owners
+	// are .gobject add / PerformIngameSpawn, not this bridge. The
+	// row rewrite is DELETE + INSERT in one transaction
+	// (GameObject.cpp:1026-1053) with spawntimesecs =
+	// int32(m_respawnDelayTime) — always non-negative in the DB;
+	// the signed spawnedByDefault form is in-memory only (:1017).
+	// Rotation is m_localRotation (:1044-1047), not parent rotation.
+	// No world DB means no-op, the Item SaveToDB precedent.
 	methods["SaveToDB"] = func(ctx context.Context, _ []any) ([]any, error) {
 		if srv.WorldStore == nil || srv.WorldStore.DB == nil {
 			return nil, nil
@@ -5663,7 +5662,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 			x, y, z, o = dyn.X, dyn.Y, dyn.Z, dyn.Orientation
 			goState = uint32(dyn.State)
 			phase = dyn.PhaseMask
-			rot = dyn.ParentRotation
+			rot = dynLocalRotation(dyn)
 			anim = int(dyn.AnimProgress)
 		}
 		var rowMask, rowSecs, rowAnim int64
@@ -5676,38 +5675,32 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 				rot = [4]float32{float32(rowRot0), float32(rowRot1), float32(rowRot2), float32(rowRot3)}
 			}
 		}
-		if dyn != nil && dyn.RespawnDelaySet {
-			if dyn.IsRuntimeSpawn {
-				spawnSecs = -int64(dyn.RespawnDelaySec)
-			} else {
-				spawnSecs = int64(dyn.RespawnDelaySec)
-			}
-		}
-		if rowExists {
-			if _, err := db.ExecContext(ctx, `DELETE FROM gameobject WHERE guid = ?`, state.LowGUID); err != nil {
-				return nil, err
-			}
-			if _, err := db.ExecContext(ctx, `INSERT INTO gameobject (guid, id, map, spawnMask, phaseMask, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				state.LowGUID, state.Entry, state.Map, spawnMask, phase, x, y, z, o, rot[0], rot[1], rot[2], rot[3], spawnSecs, anim, goState); err != nil {
-				return nil, err
-			}
+		if !rowExists {
+			// No GameObjectData for this spawn id: logged no-op in
+			// C++ (GameObject.cpp:987-992); a runtime GO is not
+			// persisted by the no-arg form.
 			return nil, nil
 		}
-		res, err := db.ExecContext(ctx, `INSERT INTO gameobject (id, map, spawnMask, phaseMask, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			state.Entry, state.Map, spawnMask, phase, x, y, z, o, rot[0], rot[1], rot[2], rot[3], spawnSecs, anim, goState)
+		if dyn != nil && dyn.RespawnDelaySet {
+			spawnSecs = int64(dyn.RespawnDelaySec)
+		}
+		if spawnSecs < 0 {
+			spawnSecs = -spawnSecs
+		}
+		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return nil, err
 		}
-		if newLow, err := res.LastInsertId(); err == nil && newLow > 0 {
-			newGUID := gameObjectGUID(uint32(newLow), state.Entry)
-			if dyn != nil {
-				srv.rekeyDynamicGameObject(state.Map, state.InstanceID, state.GUID, newGUID)
-			}
-			state.GUID = newGUID
-			state.LowGUID = uint32(newLow)
-			if goObj != nil {
-				goObj.Fields["GUID"] = newGUID
-			}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `DELETE FROM gameobject WHERE guid = ?`, state.LowGUID); err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO gameobject (guid, id, map, spawnMask, phaseMask, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			state.LowGUID, state.Entry, state.Map, spawnMask, phase, x, y, z, o, rot[0], rot[1], rot[2], rot[3], spawnSecs, anim, goState); err != nil {
+			return nil, err
+		}
+		if err := tx.Commit(); err != nil {
+			return nil, err
 		}
 		return nil, nil
 	}
@@ -5764,7 +5757,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		if srv.WorldStore == nil || srv.WorldStore.DB == nil {
 			return []any{false}, nil
 		}
-		return []any{questRelationExists(ctx, srv.WorldStore.DB, "gameobject_queststarter", state.Entry, questID)}, nil
+		return []any{questRelationExists(ctx, srv.WorldStore.DB, "gameobject_queststarter", state.Entry, questID) && srv.questPoolActive(ctx, questID)}, nil
 	}
 	methods["Despawn"] = func(_ context.Context, _ []any) ([]any, error) {
 		srv.objectsMuLockGameObject(state.Map, state.InstanceID, state.GUID)

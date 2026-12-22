@@ -618,6 +618,20 @@ func (s *session) isQuestPoolActive(ctx context.Context, questID uint32) bool {
 	return saved[questID]
 }
 
+// questPoolActive is the session-less form of isQuestPoolActive for
+// Server-level readers (Lua HasQuest bridges): Quest::IsTakingQuestEnabled
+// (QuestDef.cpp:230-236) gates every starter-relation read, because
+// GetGOQuestRelations/GetCreatureQuestRelations pass onlyActive=true
+// (ObjectMgr.h:1152,1155) and QuestRelationResult::HasQuest ANDs the
+// pool check (ObjectMgr.cpp:8471-8474). Ender relations pass
+// onlyActive=false and stay unfiltered.
+func (srv *Server) questPoolActive(ctx context.Context, questID uint32) bool {
+	if srv == nil {
+		return true
+	}
+	return (&session{server: srv}).isQuestPoolActive(ctx, questID)
+}
+
 // isQuestRotationEligible reports whether a quest may belong to a quest pool:
 // daily, weekly (quest_template.Flags) or monthly (quest_template_addon
 // SpecialFlags), per Quest::IsDailyOrWeekly/IsMonthly (QuestDef.h:288-292)
@@ -1405,7 +1419,7 @@ func (s *session) questgiverStartsQuest(ctx context.Context, guid uint64, questI
 	high := uint16(guid >> 48)
 	if high == 0xF110 {
 		entry := uint32((guid >> 24) & 0x00FFFFFF)
-		return questRelationExists(ctx, s.server.WorldStore.DB, "gameobject_queststarter", entry, questID)
+		return questRelationExists(ctx, s.server.WorldStore.DB, "gameobject_queststarter", entry, questID) && s.isQuestPoolActive(ctx, questID)
 	}
 	// Item starting quest (HighGuid 0x4000 or item GUID)
 	if high == 0x4000 {
@@ -1459,7 +1473,7 @@ func (s *session) questGiverObjectHasQuest(ctx context.Context, guid uint64, que
 		return false
 	case 0xF110: // gameobject
 		entry := uint32((guid >> 24) & 0x00FFFFFF)
-		return questRelationExists(ctx, db, "gameobject_queststarter", entry, questID) ||
+		return (questRelationExists(ctx, db, "gameobject_queststarter", entry, questID) && s.isQuestPoolActive(ctx, questID)) ||
 			questRelationExists(ctx, db, "gameobject_questender", entry, questID)
 	case 0x4000: // item
 		var itemEntry uint32
@@ -1504,7 +1518,9 @@ func (s *session) creatureHasQuest(ctx context.Context, entry, questID uint32) b
 }
 
 func (s *session) creatureStartsQuest(ctx context.Context, entry, questID uint32) bool {
-	return questRelationExists(ctx, s.server.WorldStore.DB, "creature_queststarter", entry, questID)
+	// onlyActive starter relation (ObjectMgr.h:1155): pool-inactive
+	// quests do not read as started here.
+	return questRelationExists(ctx, s.server.WorldStore.DB, "creature_queststarter", entry, questID) && s.isQuestPoolActive(ctx, questID)
 }
 
 func (s *session) creatureEndsQuest(ctx context.Context, entry, questID uint32) bool {

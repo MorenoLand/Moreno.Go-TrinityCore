@@ -161,13 +161,16 @@ func (s *session) handleCmdGObject(ctx context.Context, args []string) bool {
 // gobjectSpawnRow is the DB-facing subset of the gameobject table columns the
 // gobject arms read or write.
 type gobjectSpawnRow struct {
-	guid       uint32
-	entry      uint32
-	mapID      uint32
-	x, y, z    float32
-	orientation float32
+	guid                   uint32
+	entry                  uint32
+	mapID                  uint32
+	x, y, z                float32
+	orientation            float32
 	rot0, rot1, rot2, rot3 float32
-	phaseMask  uint32
+	phaseMask              uint32
+	state                  uint8
+	animProgress           uint8
+	spawnSecs              int64
 }
 
 // gobjectSpawnByGUID mirrors ChatHandler::GetObjectFromPlayerMapByDbGuid for
@@ -175,8 +178,8 @@ type gobjectSpawnRow struct {
 // player's map (the C++ lookup returns null for cross-map spawns).
 func (s *session) gobjectSpawnByGUID(ctx context.Context, db *sql.DB, spawnID uint32) (*gobjectSpawnRow, bool) {
 	var row gobjectSpawnRow
-	err := db.QueryRowContext(ctx, `SELECT guid, id, map, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, phaseMask FROM gameobject WHERE guid = ?`, spawnID).
-		Scan(&row.guid, &row.entry, &row.mapID, &row.x, &row.y, &row.z, &row.orientation, &row.rot0, &row.rot1, &row.rot2, &row.rot3, &row.phaseMask)
+	err := db.QueryRowContext(ctx, `SELECT guid, id, map, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, phaseMask, state, animprogress, spawntimesecs FROM gameobject WHERE guid = ?`, spawnID).
+		Scan(&row.guid, &row.entry, &row.mapID, &row.x, &row.y, &row.z, &row.orientation, &row.rot0, &row.rot1, &row.rot2, &row.rot3, &row.phaseMask, &row.state, &row.animProgress, &row.spawnSecs)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.sendSysMessage(fmt.Sprintf("Gameobject (GUID: %d) could not be found.", spawnID)) // LANG_COMMAND_OBJNOTFOUND (273)
 		return nil, false
@@ -198,8 +201,8 @@ func (s *session) gobjectSpawnByGUID(ctx context.Context, db *sql.DB, spawnID ui
 // map. No-row still reports LANG_COMMAND_OBJNOTFOUND (273).
 func (s *session) gobjectSpawnRowByGUID(ctx context.Context, db *sql.DB, spawnID uint32) (*gobjectSpawnRow, bool) {
 	var row gobjectSpawnRow
-	err := db.QueryRowContext(ctx, `SELECT guid, id, map, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, phaseMask FROM gameobject WHERE guid = ?`, spawnID).
-		Scan(&row.guid, &row.entry, &row.mapID, &row.x, &row.y, &row.z, &row.orientation, &row.rot0, &row.rot1, &row.rot2, &row.rot3, &row.phaseMask)
+	err := db.QueryRowContext(ctx, `SELECT guid, id, map, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, phaseMask, state, animprogress, spawntimesecs FROM gameobject WHERE guid = ?`, spawnID).
+		Scan(&row.guid, &row.entry, &row.mapID, &row.x, &row.y, &row.z, &row.orientation, &row.rot0, &row.rot1, &row.rot2, &row.rot3, &row.phaseMask, &row.state, &row.animProgress, &row.spawnSecs)
 	if errors.Is(err, sql.ErrNoRows) {
 		s.sendSysMessage(fmt.Sprintf("Gameobject (GUID: %d) could not be found.", spawnID)) // LANG_COMMAND_OBJNOTFOUND (273)
 		return nil, false
@@ -355,23 +358,63 @@ func (s *session) gobjectRefreshSpawn(ctx context.Context, db *sql.DB, spawnID u
 	if err != nil {
 		return
 	}
+	// LoadFromDB's Create carries the full row: state/animprogress
+	// from the spawn row (animprogress through the Create switch),
+	// flags/faction from the override/addon join, parent rotation
+	// from gameobject_addon, NODESPAWN derivation on top. The old
+	// skeleton re-broadcast READY/anim 0/no flags after add/move/
+	// turn/set-phase until the next grid sweep.
+	var flags, faction, data3, data4, data5, data11 int64
+	var pr0, pr1, pr2, pr3 float64
+	refreshQuery := func(overrideJoin, flagsExpr, factionExpr string) string {
+		return `SELECT ` + flagsExpr + `, ` + factionExpr + `,
+			COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1),
+			COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data11, 0)
+			FROM gameobject AS g
+			JOIN gameobject_template AS t ON t.entry = g.id
+			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
+			` + overrideJoin + `
+			LEFT JOIN gameobject_addon AS ga ON ga.guid = g.guid
+			WHERE g.guid = ? LIMIT 1`
+	}
+	scan := func(query string) error {
+		return db.QueryRowContext(ctx, query, row.guid).Scan(&flags, &faction, &pr0, &pr1, &pr2, &pr3, &data3, &data4, &data5, &data11)
+	}
+	if err := scan(refreshQuery("LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = g.guid", "COALESCE(ov.flags, ta.flags, 0)", "COALESCE(ov.faction, ta.faction, 0)")); err != nil {
+		_ = scan(refreshQuery("", "COALESCE(ta.flags, 0)", "COALESCE(ta.faction, 0)"))
+	}
+	animProgress := row.animProgress
+	switch tmpl.goType {
+	case GameObjectTypeTrap, GameObjectTypeFishingNode:
+		animProgress = 0
+	case GameObjectTypeDestructibleBuilding:
+		animProgress = 255
+	}
+	if gameObjectLoadNoDespawn(tmpl.goType, row.spawnSecs, data3, data4, data5, data11) {
+		flags |= int64(goFlagNoDespawn)
+	}
+	rotX, rotY, rotZ, rotW := validatedGameObjectRotation(row.rot0, row.rot1, row.rot2, row.rot3, row.orientation)
 	spawn := gameObjectSpawn{
-		GUID:        row.guid,
-		Entry:       row.entry,
-		Map:         row.mapID,
-		X:           row.x,
-		Y:           row.y,
-		Z:           row.z,
-		Orientation: row.orientation,
-		RotationX:   row.rot0,
-		RotationY:   row.rot1,
-		RotationZ:   row.rot2,
-		RotationW:   row.rot3,
-		State:       GameObjectStateReady,
-		Type:        tmpl.goType,
-		DisplayID:   tmpl.displayID,
-		Size:        tmpl.size,
-		PhaseMask:   row.phaseMask,
+		GUID:           row.guid,
+		Entry:          row.entry,
+		Map:            row.mapID,
+		X:              row.x,
+		Y:              row.y,
+		Z:              row.z,
+		Orientation:    row.orientation,
+		RotationX:      rotX,
+		RotationY:      rotY,
+		RotationZ:      rotZ,
+		RotationW:      rotW,
+		State:          row.state,
+		AnimProgress:   animProgress,
+		Type:           tmpl.goType,
+		DisplayID:      tmpl.displayID,
+		Size:           tmpl.size,
+		Flags:          uint32(flags),
+		Faction:        uint32(faction),
+		PhaseMask:      row.phaseMask,
+		ParentRotation: validatedParentRotation([4]float32{float32(pr0), float32(pr1), float32(pr2), float32(pr3)}),
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
@@ -840,11 +883,13 @@ func (s *session) handleGObjectTurn(ctx context.Context, args []string) bool {
 
 // handleGObjectAdd mirrors HandleGameObjectAddCommand (cs_gobject.cpp:106):
 // template validation (LANG_GAMEOBJECT_NOT_EXIST = 522), spawn at the
-// player's position/orientation with phaseMask 1, SaveToDB, then the
-// delete/reload trick so the object is live.
-// Fidelity gaps: the GameObjectDisplayInfo.dbc validity check (no DBC bridge),
-// the player's real phase mask for spawn (no PhaseMask on the Go player
-// state), and AddGameobjectToGrid (no server-side grid model).
+// player's position/orientation, SaveToDB(mapId, 1<<GetSpawnMode(),
+// GetPhaseMaskForSpawn()) (cs_gobject.cpp:160), then the delete/reload
+// trick so the object is live. A negative spawntime routes through
+// SetRespawnTime (<= 0 zeroes the delay, GameObject.cpp:1330-1336), so
+// the stored spawntimesecs clamps at 0.
+// Fidelity gaps: the GameObjectDisplayInfo.dbc validity check (no DBC bridge)
+// and AddGameobjectToGrid (no server-side grid model).
 func (s *session) handleGObjectAdd(ctx context.Context, args []string) bool {
 	if len(args) > 2 {
 		s.sendSysMessage("Syntax: .gobject add <entry> [spawntime]")
@@ -884,10 +929,13 @@ func (s *session) handleGObjectAdd(ctx context.Context, args []string) bool {
 		}
 		spawnTimeSecs = v
 	}
+	if spawnTimeSecs < 0 {
+		spawnTimeSecs = 0
+	}
 	rotX, rotY, rotZ, rotW := gobjectQuatFromEulerZYX(float64(s.player.Orientation), 0, 0)
 	res, err := db.ExecContext(ctx, `INSERT INTO gameobject (id, map, spawnMask, phaseMask, position_x, position_y, position_z, orientation, rotation0, rotation1, rotation2, rotation3, spawntimesecs, animprogress, state)
-		VALUES (?, ?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 255, 1)`,
-		entry, s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation, rotX, rotY, rotZ, rotW, spawnTimeSecs)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 255, 1)`,
+		entry, s.player.Map, 1<<s.playerSpawnMode(), s.playerPhaseMaskForSpawn(), s.player.X, s.player.Y, s.player.Z, s.player.Orientation, rotX, rotY, rotZ, rotW, spawnTimeSecs)
 	if err != nil {
 		s.sendSysMessage(fmt.Sprintf("Gameobject add error: %v", err))
 		return true

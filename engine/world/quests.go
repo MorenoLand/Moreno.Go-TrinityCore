@@ -1092,6 +1092,9 @@ func (s *session) questDialogStatusFromRelations(ctx context.Context, entry uint
 		return questDialogNone, err
 	}
 	for _, questID := range starterIDs {
+		if !s.isQuestPoolActive(ctx, questID) {
+			continue
+		}
 		consider(s.questDialogStarterStatus(ctx, questID))
 	}
 	return result, nil
@@ -1277,6 +1280,9 @@ func (s *session) buildQuestMenu(ctx context.Context, starterIDs, enderIDs []uin
 	}
 	for _, questID := range starterIDs {
 		if _, exists := seen[questID]; exists {
+			continue
+		}
+		if !s.isQuestPoolActive(ctx, questID) {
 			continue
 		}
 		canTake, err := s.canTakeQuest(ctx, questID)

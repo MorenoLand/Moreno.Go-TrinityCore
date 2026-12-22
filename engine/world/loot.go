@@ -2217,9 +2217,13 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 	}
 	// GameObject.cpp:1737-1739: the fishing base skill level is looked up for
 	// the subzone first, falling back to the zone.
-	zoneSkill = fishingZoneSkill(s.areaID)
+	// GetZoneAndAreaId reads the bobber's position, not the player's
+	// (GameObject.cpp:1734,950): a bobber across an area border
+	// resolves skill and loot for its own zone/subzone.
+	bobberZone, bobberSubzone := s.server.zoneAndAreaID(goState.Map, goState.X, goState.Y, goState.Z, 0)
+	zoneSkill = fishingZoneSkill(bobberSubzone)
 	if zoneSkill == 0 {
-		zoneSkill = fishingZoneSkill(s.player.Zone)
+		zoneSkill = fishingZoneSkill(bobberZone)
 	}
 	fishingSkill := uint16(0)
 	fishingMax := uint16(0)
@@ -2263,7 +2267,7 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 			chance = 1
 		}
 	}
-	poolEntry, poolFound := s.fishingHoleEntryNearby(ctx, goState)
+	poolEntry, poolGUID, poolFound := s.fishingHoleEntryNearby(ctx, goState)
 	success := forceSuccess || poolFound || rand.Intn(100)+1 <= chance
 	if requireOwner && poolFound {
 		// GameObject.cpp:1772-1776: a pool catch calls fishingPool->Use(player);
@@ -2271,6 +2275,28 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 		// ACHIEVEMENT_CRITERIA_TYPE_FISH_IN_GAMEOBJECT with the pool's
 		// entry. The direct-hole use credits its own entry in useGameObject.
 		s.updateAchievementCriteria(criteriaTypeFishInGameObject, poolEntry, 1)
+		// The pool's loot is its gameobject_loot_template fill
+		// (fishinghole.lootId, Player.cpp SendLoot LOOT_FISHINGHOLE
+		// arm), never the zone fishing chain — getFishLoot runs
+		// only for LOOT_FISHING/JUNK. The bobber deactivates
+		// (GO_JUST_DEACTIVATED) either way. A runtime pool with no
+		// DB row has no GO-loot fill to open, so it keeps the zone
+		// chain below.
+		if s.gameObjectRowExists(ctx, poolGUID) {
+			if s.fishingBobberGUID == targetGUID {
+				s.fishingBobberGUID = 0
+			}
+			s.server.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, targetGUID)
+			return s.openGameObjectLoot(ctx, poolGUID, 3, 1000)
+		}
+	}
+	if !requireOwner && s.gameObjectRowExists(ctx, targetGUID) {
+		// Direct fishing-hole use (GameObject.cpp:1998): SendLoot
+		// LOOT_FISHINGHOLE fills gameobject_loot_template at
+		// fishinghole.lootId; no skill/chance/zone-chain legs run.
+		// Wire loot type is LOOT_FISHING (Loot.h:93). Runtime
+		// holes without a DB row keep the zone chain below.
+		return s.openGameObjectLoot(ctx, targetGUID, 3, 1000)
 	}
 	loadRows := func(entry uint32, lootMode uint32) error {
 		rows, queryErr := s.server.WorldStore.DB.QueryContext(ctx, `SELECT l.Item, l.Chance, l.MinCount, l.MaxCount, COALESCE(t.displayid, 0), COALESCE(t.Quality, 0), COALESCE(t.Flags, 0),
@@ -2334,66 +2360,68 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 	// zone 1 as the default. Loot::empty (Loot.h:235) is items.empty() &&
 	// gold == 0 — quest rows don't count — so the fallthrough keys off the
 	// normal fill alone, matching Go's len(Items) check.
-	resolvedEntry := uint32(0)
+	// FillLoot appends quest rows on every call, so each attempted
+	// entry contributes its quest fill below even when its normal
+	// fill came up empty and the chain fell through. C++ re-fills
+	// the identical entry when subzone == zone (or zone == 1): a
+	// second independent roll, so no same-entry guard here.
+	var attempted []uint32
 	tryEntry := func(entry uint32) error {
-		before := len(loot.Items)
-		if err := loadRows(entry, lootMode); err != nil {
-			return err
-		}
-		if len(loot.Items) > before && resolvedEntry == 0 {
-			resolvedEntry = entry
-		}
-		return nil
+		attempted = append(attempted, entry)
+		return loadRows(entry, lootMode)
 	}
-	if err := tryEntry(s.areaID); err != nil && !missingTable(err) {
+	if err := tryEntry(bobberSubzone); err != nil && !missingTable(err) {
 		return true
 	}
-	if len(loot.Items) == 0 && s.areaID != s.player.Zone {
-		if err := tryEntry(s.player.Zone); err != nil && !missingTable(err) {
+	if len(loot.Items) == 0 {
+		if err := tryEntry(bobberZone); err != nil && !missingTable(err) {
 			return true
 		}
 	}
-	if len(loot.Items) == 0 && s.player.Zone != 1 {
+	if len(loot.Items) == 0 {
 		_ = tryEntry(1)
 	}
 	// GameObject::getFishLoot / getFishLootJunk run their fills with
 	// personal=true (GameObject.cpp:950-960 -> Loot::FillLoot, Loot.cpp:230-232:
-	// FillNotNormalLootFor(lootOwner, true)), so the resolved entry's
-	// quest-required rows are generated for the fisher alone — the same
-	// QuestPersonalGUID pin the GO-chest, skinning, and pickpocket fills use.
-	if resolvedEntry != 0 {
+	// FillNotNormalLootFor(lootOwner, true)), so every attempted
+	// entry's quest-required rows are generated for the fisher alone
+	// — the same QuestPersonalGUID pin the GO-chest, skinning, and
+	// pickpocket fills use.
+	{
 		loot.QuestPersonalGUID = s.playerGUID
 		var qslot, qidx uint8
-		rows := loadLootTemplateRows(ctx, s.server.WorldStore.DB, "fishing_loot_template", int64(resolvedEntry), lootMode)
-		for i := range rows {
-			row := &rows[i]
-			if row.lootMode&lootMode == 0 || !row.questRequired {
-				continue
-			}
-			if row.reference > 0 {
-				if !lootRowTakesChance(row.chance, s.server.lootReferenceDropRate(true)) {
+		for _, attemptedEntry := range attempted {
+			rows := loadLootTemplateRows(ctx, s.server.WorldStore.DB, "fishing_loot_template", int64(attemptedEntry), lootMode)
+			for i := range rows {
+				row := &rows[i]
+				if row.lootMode&lootMode == 0 || !row.questRequired {
 					continue
 				}
-				// LootTemplate::Process (LootMgr.cpp:587-591): the reference
-				// row's maxcount loops the referenced template — scaled by
-				// RATE_DROP_ITEM_REFERENCED_AMOUNT — the row's groupid
-				// selecting the group inside it.
-				maxcount := uint32(float64(row.maxCount) * s.server.Config.RateDropItemReferencedAmount)
-				for n := uint32(0); n < maxcount; n++ {
-					s.server.fillLootTemplateDepth(ctx, s.server.WorldStore.DB, "reference_loot_template", int64(row.reference), lootMode, loot, &qslot, &qidx, row.groupID, 0, true)
+				if row.reference > 0 {
+					if !lootRowTakesChance(row.chance, s.server.lootReferenceDropRate(true)) {
+						continue
+					}
+					// LootTemplate::Process (LootMgr.cpp:587-591): the reference
+					// row's maxcount loops the referenced template — scaled by
+					// RATE_DROP_ITEM_REFERENCED_AMOUNT — the row's groupid
+					// selecting the group inside it.
+					maxcount := uint32(float64(row.maxCount) * s.server.Config.RateDropItemReferencedAmount)
+					for n := uint32(0); n < maxcount; n++ {
+						s.server.fillLootTemplateDepth(ctx, s.server.WorldStore.DB, "reference_loot_template", int64(row.reference), lootMode, loot, &qslot, &qidx, row.groupID, 0, true)
+					}
+					continue
 				}
-				continue
+				if row.groupID != 0 {
+					// Documented delta: the fishing normal fill has no group
+					// model (flat ORDER BY Item LIMIT 18 load), so grouped quest
+					// rows share it; no shipped fishing template uses groups.
+					continue
+				}
+				if !lootRowTakesChance(row.chance, s.server.lootQualityDropRate(row.quality)) {
+					continue
+				}
+				s.server.addLootTemplateRow(ctx, s.server.WorldStore.DB, loot, &qslot, &qidx, row)
 			}
-			if row.groupID != 0 {
-				// Documented delta: the fishing normal fill has no group
-				// model (flat ORDER BY Item LIMIT 18 load), so grouped quest
-				// rows share it; no shipped fishing template uses groups.
-				continue
-			}
-			if !lootRowTakesChance(row.chance, s.server.lootQualityDropRate(row.quality)) {
-				continue
-			}
-			s.server.addLootTemplateRow(ctx, s.server.WorldStore.DB, loot, &qslot, &qidx, row)
 		}
 	}
 
@@ -2433,28 +2461,42 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 	return true
 }
 
-func (s *session) fishingHoleEntryNearby(ctx context.Context, bobber *dynamicGameObjectState) (uint32, bool) {
+// gameObjectRowExists reports whether a GO GUID has a gameobject DB
+// row (the openGameObjectLoot fill source); runtime spawns do not.
+func (s *session) gameObjectRowExists(ctx context.Context, guid uint64) bool {
+	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return false
+	}
+	var count int64
+	err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COUNT(1) FROM gameobject WHERE guid = ?", uint32(guid&0x00FFFFFF)).Scan(&count)
+	return err == nil && count != 0
+}
+
+func (s *session) fishingHoleEntryNearby(ctx context.Context, bobber *dynamicGameObjectState) (uint32, uint64, bool) {
 	if s == nil || s.server == nil || bobber == nil {
-		return 0, false
+		return 0, 0, false
 	}
 	s.server.objectsMu.RLock()
 	for _, object := range s.server.dynamicGameObjects {
 		// GameObject.cpp:1763: LookupFishingHoleAround(20.0f + CONTACT_DISTANCE).
 		if object != nil && object.Type == GameObjectTypeFishingHole && object.Map == bobber.Map && distance3D(object.X, object.Y, object.Z, bobber.X, bobber.Y, bobber.Z) <= 20.5 {
 			s.server.objectsMu.RUnlock()
-			return object.Entry, true
+			return object.Entry, object.GUID, true
 		}
 	}
 	s.server.objectsMu.RUnlock()
 	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
-		return 0, false
+		return 0, 0, false
 	}
-	var entry int64
-	err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT g.id
+	var lowGUID, entry int64
+	err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT g.guid, g.id
 		FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id
 		WHERE g.map = ? AND t.type = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ?
-		LIMIT 1`, bobber.Map, GameObjectTypeFishingHole, bobber.X-20.5, bobber.X+20.5, bobber.Y-20.5, bobber.Y+20.5).Scan(&entry)
-	return uint32(entry), err == nil
+		LIMIT 1`, bobber.Map, GameObjectTypeFishingHole, bobber.X-20.5, bobber.X+20.5, bobber.Y-20.5, bobber.Y+20.5).Scan(&lowGUID, &entry)
+	if err != nil {
+		return 0, 0, false
+	}
+	return uint32(entry), gameObjectGUID(uint32(lowGUID), uint32(entry)), true
 }
 
 // finishLootOpen completes a successful loot open: after the response is on
