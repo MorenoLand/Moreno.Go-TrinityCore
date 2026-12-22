@@ -636,7 +636,7 @@ func (s *session) autoUnequipOffhandIfNeededForced(ctx context.Context, force bo
 	if !force && (canTitanGrip || (offInvType != invType2HWeapon && mainInvType != invType2HWeapon)) {
 		return false
 	}
-	if bagKey, _, freeSlot, ok := s.findFreeInventorySlot(ctx, s.playerGUID); ok {
+	if bagKey, _, freeSlot, ok := s.findFreeInventorySlotForItem(ctx, s.playerGUID, uint32(offEntry)); ok {
 		if _, err := cdb.ExecContext(ctx, "UPDATE character_inventory SET bag = ?, slot = ? WHERE guid = ? AND item = ?", bagKey, freeSlot, s.playerGUID, offItem); err != nil {
 			return false
 		}

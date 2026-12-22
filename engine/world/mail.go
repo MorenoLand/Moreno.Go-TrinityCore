@@ -1120,7 +1120,7 @@ func (s *session) handleMailTakeItem(ctx context.Context, payload []byte) bool {
 	// same order so a full inventory with a fitting partial stack stores.
 	_, _, _, mergeItemGUID, mergeCount, mergeMax, mergeOK := s.findStackableInventorySlot(ctx, s.playerGUID, uint32(itemEntry))
 	mergeFits := mergeOK && uint64(mergeCount)+uint64(itemCount) <= uint64(mergeMax)
-	freeBagKey, freeClientBag, freeSlot, ok := s.findFreeInventorySlot(ctx, s.playerGUID)
+	freeBagKey, freeClientBag, freeSlot, ok := s.findFreeInventorySlotForItem(ctx, s.playerGUID, uint32(itemEntry))
 	if equipErr := mailStoreEquipError(templateFound, maxCount, ownedCount, uint32(itemCount), mergeFits || ok); equipErr != equipErrOk {
 		_ = s.write(uint16(protocol.OpcodeSMSG_SEND_MAIL_RESULT), buildSendMailResult(mailID, mailItemTaken, mailErrEquipError, uint32(equipErr), 0, 0), true)
 		return true
@@ -1580,7 +1580,7 @@ func (s *session) handleMailCreateTextItem(ctx context.Context, payload []byte) 
 		// and answers the CanTakeMoreSimilarItems max-count term before the
 		// inventory-space term.
 		ownedCount := s.mailOwnedItemCount(ctx, mailBodyItemTemplate)
-		freeBagKey, freeClientBag, freeSlot, slotOK := s.findFreeInventorySlot(ctx, s.playerGUID)
+		freeBagKey, freeClientBag, freeSlot, slotOK := s.findFreeInventorySlotForItem(ctx, s.playerGUID, mailBodyItemTemplate)
 		if equipErr := mailStoreEquipError(true, maxCount, ownedCount, 1, slotOK); equipErr != equipErrOk {
 			_ = s.write(uint16(protocol.OpcodeSMSG_SEND_MAIL_RESULT), buildSendMailResult(mailID, mailMadePermanent, mailErrEquipError, uint32(equipErr), 0, 0), true)
 			return true

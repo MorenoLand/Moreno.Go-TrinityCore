@@ -551,13 +551,31 @@ func (s *session) findFreeBackpackSlot(ctx context.Context) (uint8, bool) {
 	return 0, false
 }
 
+// isBagEmpty mirrors Bag::IsEmpty (Bag.cpp:184-191) behind the
+// Item::IsNotEmptyBag gate (Item.h:102-104): only an INVTYPE_BAG item
+// can be a non-empty bag, and only contents at slot < GetBagSize()
+// (template ContainerSlots, capped at MAX_BAG_SIZE 36) count — a stray
+// row beyond the bag size is invisible to the C++ loop. Contents are
+// keyed by the bag item GUID alone: the bag may belong to another
+// player or sit in the guild bank, where a session-guid filter would
+// read a full bag as empty.
 func (s *session) isBagEmpty(ctx context.Context, bagItemGUID int64) bool {
 	db := s.server.CharactersStore.DB
 	if db == nil || bagItemGUID == 0 {
 		return true
 	}
+	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return true
+	}
+	var invType, slots int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(InventoryType, 0), COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, bagItemGUID).Scan(&invType, &slots); err != nil || invType != 18 {
+		return true
+	}
+	if slots > 36 {
+		slots = 36
+	}
 	var count int
-	_ = db.QueryRowContext(ctx, "SELECT COUNT(1) FROM character_inventory WHERE guid = ? AND bag = ?", s.playerGUID, bagItemGUID).Scan(&count)
+	_ = db.QueryRowContext(ctx, "SELECT COUNT(1) FROM character_inventory WHERE bag = ? AND slot < ?", bagItemGUID, slots).Scan(&count)
 	return count == 0
 }
 
@@ -5769,7 +5787,7 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 	// (ItemHandler.cpp:64-68) before Player::SplitItem runs.
 	if dstKey == 0 {
 		if dstSlot == 255 {
-			refs := s.collectFreeInventorySlots(ctx, s.playerGUID, 1)
+			refs := s.collectFreeInventorySlotsForItem(ctx, s.playerGUID, 1, uint32(srcEntry))
 			if len(refs) == 0 {
 				s.sendEquipError(equipErrInvFull, uint64(srcGUID))
 				return true
@@ -6098,9 +6116,11 @@ func pushResultSlot(res *inventoryStoreResult) uint32 {
 var errInventoryFull = errors.New("inventory is full")
 
 type equippedBagInfo struct {
-	slot  uint8
-	guid  int64
-	slots int64
+	slot     uint8
+	guid     int64
+	slots    int64
+	class    uint32
+	subClass uint32
 }
 
 func (s *session) getEquippedBags(ctx context.Context, playerGUID uint64) []equippedBagInfo {
@@ -6129,15 +6149,24 @@ func (s *session) getEquippedBags(ctx context.Context, playerGUID uint64) []equi
 
 	var bags []equippedBagInfo
 	for _, rb := range rawBags {
-		var slots int64
+		var slots, invType, class, subClass int64
 		if wdb != nil {
-			err := wdb.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, rb.guid).Scan(&slots)
+			err := wdb.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0), COALESCE(InventoryType, 0), COALESCE(class, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, rb.guid).Scan(&slots, &invType, &class, &subClass)
 			if err != nil && (isMissingColumn(err) || missingTable(err)) {
 				slots = 0
 			}
 		}
-		if slots > 0 {
-			bags = append(bags, equippedBagInfo{slot: rb.slot, guid: rb.guid, slots: slots})
+		// Player::GetBagByPos (Player.cpp:10052-10060) resolves through
+		// Item::ToBag/IsBag (Item.h:95-102): InventoryType == INVTYPE_BAG
+		// decides, not ContainerSlots — a non-bag template carrying
+		// ContainerSlots has no interior. GetBagSize is bounded by
+		// MAX_BAG_SIZE (Bag.h:22); Bag::Create rejects larger templates
+		// (Bag.cpp:75), so interior scans cap at 36.
+		if slots > 36 {
+			slots = 36
+		}
+		if slots > 0 && invType == 18 {
+			bags = append(bags, equippedBagInfo{slot: rb.slot, guid: rb.guid, slots: slots, class: uint32(class), subClass: uint32(subClass)})
 		}
 	}
 	return bags
@@ -6209,11 +6238,22 @@ type freeSlotRef struct {
 	slot      uint8
 }
 
-// collectFreeInventorySlots gathers up to need free inventory positions in
-// C++ CanStoreNewItem preference order: backpack slots first (lowest first),
-// then equipped bags. It returns fewer than need when the inventory cannot
-// hold that many new stacks.
+// collectFreeInventorySlots gathers up to need free inventory positions
+// for an item whose entry is unknown (plain-container semantics only).
 func (s *session) collectFreeInventorySlots(ctx context.Context, playerGUID uint64, need uint32) []freeSlotRef {
+	return s.collectFreeInventorySlotsForItem(ctx, playerGUID, need, 0)
+}
+
+// collectFreeInventorySlotsForItem gathers up to need free inventory
+// positions in Player::CanStoreItem free-place order (Player.cpp:
+// 11025-11100): specialized family-matching bags first (BagFamily
+// items only, CanStoreItem_InBag non_specialized=false leg), then
+// backpack slots, then plain containers. ItemCanGoIntoBag
+// (Item.cpp:181-244) gates every bag — a generic grant never lands in
+// a herb/soul/etc. bag, and a family item never lands in a mismatched
+// specialized bag. itemEntry 0 keeps the plain-only order. It returns
+// fewer than need when the inventory cannot hold that many new stacks.
+func (s *session) collectFreeInventorySlotsForItem(ctx context.Context, playerGUID uint64, need uint32, itemEntry uint32) []freeSlotRef {
 	out := make([]freeSlotRef, 0, need)
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return out
@@ -6234,19 +6274,9 @@ func (s *session) collectFreeInventorySlots(ctx context.Context, playerGUID uint
 		}
 		return used
 	}
-	used := usedIn(0)
-	for slot := int64(invSlotItemStart); slot < int64(invSlotItemEnd) && uint32(len(out)) < need; slot++ {
-		if _, ok := used[slot]; !ok {
-			out = append(out, freeSlotRef{bagKey: 0, clientBag: 255, slot: uint8(slot)})
-		}
-	}
-	for _, b := range s.getEquippedBags(ctx, playerGUID) {
-		if uint32(len(out)) >= need {
-			break
-		}
-		if b.slots <= 0 {
-			continue
-		}
+	bags := s.getEquippedBags(ctx, playerGUID)
+	family := s.itemBagFamilyOf(ctx, itemEntry)
+	collectBag := func(b equippedBagInfo) {
 		usedBag := usedIn(b.guid)
 		for slot := int64(0); slot < b.slots && uint32(len(out)) < need; slot++ {
 			if _, ok := usedBag[slot]; !ok {
@@ -6254,22 +6284,55 @@ func (s *session) collectFreeInventorySlots(ctx context.Context, playerGUID uint
 			}
 		}
 	}
+	isPlain := func(b equippedBagInfo) bool {
+		return b.class == itemClassContainer && b.subClass == itemSubClassContainer
+	}
+	// Specialized pass (Player.cpp:11062-11078): family items try
+	// matching specialized bags before the backpack.
+	if family != 0 {
+		for _, b := range bags {
+			if uint32(len(out)) >= need {
+				break
+			}
+			if isPlain(b) || !itemCanGoIntoBag(b.class, b.subClass, family) {
+				continue
+			}
+			collectBag(b)
+		}
+	}
+	used := usedIn(0)
+	for slot := int64(invSlotItemStart); slot < int64(invSlotItemEnd) && uint32(len(out)) < need; slot++ {
+		if _, ok := used[slot]; !ok {
+			out = append(out, freeSlotRef{bagKey: 0, clientBag: 255, slot: uint8(slot)})
+		}
+	}
+	// Plain pass (Player.cpp:11083-11100): plain containers only;
+	// specialized bags were settled by the pass above.
+	for _, b := range bags {
+		if uint32(len(out)) >= need {
+			break
+		}
+		if !isPlain(b) {
+			continue
+		}
+		collectBag(b)
+	}
 	return out
 }
 
 func (s *session) findFreeInventorySlot(ctx context.Context, playerGUID uint64) (bagKey int64, clientBag uint8, slot uint8, ok bool) {
-	// 1. Check backpack (bagKey = 0, clientBag = 255, slots 23..38)
-	if slot, ok := s.freeInventorySlotForPlayer(ctx, playerGUID, 0); ok {
-		return 0, 255, slot, true
+	return s.findFreeInventorySlotForItem(ctx, playerGUID, 0)
+}
+
+// findFreeInventorySlotForItem is the single-slot form of
+// collectFreeInventorySlotsForItem: specialized family bags, backpack,
+// then plain containers, ItemCanGoIntoBag gating every bag.
+func (s *session) findFreeInventorySlotForItem(ctx context.Context, playerGUID uint64, itemEntry uint32) (bagKey int64, clientBag uint8, slot uint8, ok bool) {
+	refs := s.collectFreeInventorySlotsForItem(ctx, playerGUID, 1, itemEntry)
+	if len(refs) == 0 {
+		return 0, 0, 0, false
 	}
-	// 2. Check equipped bags (slots 19..22)
-	bags := s.getEquippedBags(ctx, playerGUID)
-	for _, b := range bags {
-		if freeSlot, ok := s.freeInventorySlotForPlayer(ctx, playerGUID, b.guid); ok {
-			return b.guid, b.slot, freeSlot, true
-		}
-	}
-	return 0, 0, 0, false
+	return refs[0].bagKey, refs[0].clientBag, refs[0].slot, true
 }
 
 // itemMaxStackSize mirrors ItemTemplate::GetMaxStackSize
@@ -6592,7 +6655,7 @@ func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, i
 		newStacks = append(newStacks, take)
 		r -= take
 	}
-	slots := s.collectFreeInventorySlots(ctx, playerGUID, uint32(len(newStacks)))
+	slots := s.collectFreeInventorySlotsForItem(ctx, playerGUID, uint32(len(newStacks)), itemEntry)
 	if uint32(len(slots)) < uint32(len(newStacks)) {
 		return nil, errInventoryFull
 	}
@@ -8916,15 +8979,15 @@ func (s *session) equipmentSetUnequipSlot(ctx context.Context, slot uint32) {
 	// stopped at the backpack and reported full too early). C++ runs this
 	// search BEFORE CanUnequipItem: a full inventory answers the equip error
 	// even when the item could not be unequipped either.
-	freeBagKey, _, freeSlot, ok := s.findFreeInventorySlot(ctx, s.playerGUID)
+	var wornEntry int64
+	_ = db.QueryRowContext(ctx, "SELECT itemEntry FROM item_instance WHERE guid = ? LIMIT 1", itemGUID).Scan(&wornEntry)
+	freeBagKey, _, freeSlot, ok := s.findFreeInventorySlotForItem(ctx, s.playerGUID, uint32(wornEntry))
 	if !ok {
 		s.sendEquipError(equipErrInvFull, uint64(itemGUID))
 		return
 	}
 	// CanUnequipItem(dstpos, true) arm (CharacterHandler.cpp:1584-1586): a
 	// failing unequip gate silently skips the slot after the store search.
-	var wornEntry int64
-	_ = db.QueryRowContext(ctx, "SELECT itemEntry FROM item_instance WHERE guid = ? LIMIT 1", itemGUID).Scan(&wornEntry)
 	if msg := s.canUnequipLegs(ctx, itemGUID, wornEntry); msg != equipErrOk {
 		return
 	}

@@ -1388,7 +1388,7 @@ func (s *Server) delayChannelDynamicObject(casterGUID uint64, spellID uint32, de
 		return
 	}
 	remaining := time.Until(target.ExpiresAt) - time.Duration(delayMs)*time.Millisecond
-	if remaining < 0 && !target.IsFarsightFocus {
+	if remaining < 0 && !target.IsFarsightFocus && target.AuraEffectIndex >= 0 {
 		// Aura-arm overshoot: m_duration went negative and never
 		// expires (see above) — cancel the despawn timer and mark
 		// the patch permanent, newcomers included (AuraDurationMs 0

@@ -1044,7 +1044,7 @@ func (s *session) canStoreVendorItem(ctx context.Context, itemEntry, amount uint
 		newStacks++
 		r -= take
 	}
-	if uint32(len(s.collectFreeInventorySlots(ctx, s.playerGUID, newStacks))) < newStacks {
+	if uint32(len(s.collectFreeInventorySlotsForItem(ctx, s.playerGUID, newStacks, itemEntry))) < newStacks {
 		return equipErrInventoryFull
 	}
 	return equipErrOk
@@ -1849,7 +1849,7 @@ func (s *session) handleBuybackItem(ctx context.Context, payload []byte) bool {
 		var freeSlot uint8
 		if remainder > 0 {
 			var ok bool
-			freeBagKey, _, freeSlot, ok = s.findFreeInventorySlot(ctx, s.playerGUID)
+			freeBagKey, _, freeSlot, ok = s.findFreeInventorySlotForItem(ctx, s.playerGUID, entry.ItemEntry)
 			if !ok {
 				s.sendEquipError(equipErrInvFull, entry.ItemGUID)
 				return false, true

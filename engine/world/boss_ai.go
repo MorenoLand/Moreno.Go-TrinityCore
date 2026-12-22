@@ -11185,10 +11185,14 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 	}
 	now := time.Now()
 	effects := dynobjAuraEffectList(spell, int(m.Level), now)
-	if len(effects) == 0 {
-		// No effect carries an Aura: keep the old single-effect
-		// fallback (the last persistent-area row, synthetic index -1)
-		// so the dynobj still spawns carrying the DBC row it used to.
+	auraLess := len(effects) == 0
+	if auraLess {
+		// No effect carries an Aura (effMask==0): DynObjAura::TryCreate
+		// leaves the C++ object aura-less with _duration=0, expiring on
+		// its first Update with no applications (SpellAuras.cpp:
+		// 349-351, DynamicObject.cpp:156-163). Keep the single-effect
+		// fallback row (synthetic index -1, selects nothing) but spawn
+		// with a first-tick lifetime below instead of full duration.
 		effects = []dynobjAuraEffect{{Effect: persistent, Index: -1, PeriodMs: persistent.AuraPeriod, NextTick: now.Add(time.Duration(persistent.AuraPeriod) * time.Millisecond)}}
 		if spell.AttributesEx5&spellAttr5StartPeriodicAtApply != 0 {
 			effects[0].NextTick = now
@@ -11204,6 +11208,9 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 	if durationMs > 0 {
 		auraDurationMs = uint32(durationMs)
 		spawnDuration = time.Duration(durationMs) * time.Millisecond
+	}
+	if auraLess {
+		spawnDuration = time.Millisecond
 	}
 	object := &dynamicSpellObjectState{GUID: dynamicSpellGUID(s.nextDynamicSpellLowGUID()), CasterGUID: m.GUID, SpellID: uint64(spell.ID), Map: m.Map, InstanceID: m.InstanceID, X: cx, Y: cy, Z: cz, Orientation: m.Orientation, Radius: radius, CastTime: uint32(now.UnixMilli()), SpellData: spell, AuraEffect: primary.Effect, AuraEffectIndex: primary.Index, AuraDurationMs: auraDurationMs, AuraPeriodMs: primary.PeriodMs, AuraAmount: primary.Amount, AuraSchoolMask: schoolMask, AuraEffects: effects, NextAuraTick: primary.NextTick, NextTargetMapPass: now, NextUpkeepTick: now.Add(auraUpkeepIntervalMs * time.Millisecond)}
 	s.spawnDynamicSpellObject(object, spawnDuration)

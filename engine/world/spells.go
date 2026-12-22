@@ -23704,10 +23704,14 @@ func (s *session) spawnPersistentAreaAura(ctx context.Context, spell wotlk.Spell
 	lowGUID := s.server.nextDynamicSpellLowGUID()
 	now := time.Now()
 	effects := dynobjAuraEffectList(spell, int(s.player.Level), now)
-	if len(effects) == 0 {
-		// No effect carries an Aura: keep the old single-effect
-		// fallback (the last persistent-area row, synthetic index -1)
-		// so the dynobj still spawns carrying the DBC row it used to.
+	auraLess := len(effects) == 0
+	if auraLess {
+		// No effect carries an Aura (effMask==0): DynObjAura::TryCreate
+		// leaves the C++ object aura-less with _duration=0, expiring on
+		// its first Update with no applications (SpellAuras.cpp:
+		// 349-351, DynamicObject.cpp:156-163). Keep the single-effect
+		// fallback row (synthetic index -1, selects nothing) but spawn
+		// with a first-tick lifetime below instead of full duration.
 		effects = []dynobjAuraEffect{{Effect: persistent, Index: -1, PeriodMs: persistent.AuraPeriod, NextTick: now.Add(time.Duration(persistent.AuraPeriod) * time.Millisecond)}}
 		if spell.AttributesEx5&spellAttr5StartPeriodicAtApply != 0 {
 			effects[0].NextTick = now
@@ -23729,6 +23733,9 @@ func (s *session) spawnPersistentAreaAura(ctx context.Context, spell wotlk.Spell
 	if durationMs > 0 {
 		auraDurationMs = uint32(durationMs)
 		spawnDuration = time.Duration(durationMs) * time.Millisecond
+	}
+	if auraLess {
+		spawnDuration = time.Millisecond
 	}
 	object := &dynamicSpellObjectState{GUID: dynamicSpellGUID(lowGUID), CasterGUID: s.playerGUID, SpellID: uint64(spell.ID), Map: s.player.Map, InstanceID: s.player.InstanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, Radius: radius, CastTime: uint32(time.Now().UnixMilli()), SpellData: spell, AuraEffect: primary.Effect, AuraEffectIndex: primary.Index, AuraDurationMs: auraDurationMs, AuraPeriodMs: primary.PeriodMs, AuraAmount: primary.Amount, AuraSchoolMask: schoolMask, AuraEffects: effects, NextAuraTick: primary.NextTick, NextTargetMapPass: time.Now(), NextUpkeepTick: time.Now().Add(auraUpkeepIntervalMs * time.Millisecond)}
 	s.server.spawnDynamicSpellObject(object, spawnDuration)

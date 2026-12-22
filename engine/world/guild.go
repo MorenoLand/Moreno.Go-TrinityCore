@@ -5119,7 +5119,7 @@ func (s *session) handlePetitionBuy(ctx context.Context, payload []byte) bool {
 	// searches the backpack then every equipped bag; a full inventory
 	// answers the equip error via SendEquipError(msg, nullptr, nullptr,
 	// charterid) — EQUIP_ERR_INVENTORY_FULL — not a silent return.
-	bagKey, clientBag, freeSlot, slotOK := s.findFreeInventorySlot(ctx, s.playerGUID)
+	bagKey, clientBag, freeSlot, slotOK := s.findFreeInventorySlotForItem(ctx, s.playerGUID, guildCharterItemID)
 	if !slotOK {
 		s.sendEquipError(equipErrInventoryFull, 0)
 		return true
@@ -5263,7 +5263,7 @@ func (s *session) handlePetitionBuyArena(ctx context.Context, r *protocol.Buffer
 	}
 
 	// PetitionsHandler.cpp:178-183: CanStoreNewItem(NULL_BAG, NULL_SLOT).
-	bagKey, clientBag, freeSlot, slotOK := s.findFreeInventorySlot(ctx, s.playerGUID)
+	bagKey, clientBag, freeSlot, slotOK := s.findFreeInventorySlotForItem(ctx, s.playerGUID, charterEntry)
 	if !slotOK {
 		s.sendEquipError(equipErrInventoryFull, 0)
 		return true

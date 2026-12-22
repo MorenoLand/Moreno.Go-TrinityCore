@@ -2064,15 +2064,10 @@ func (s *session) buildPlayerRepop(ctx context.Context, loggingOut bool) {
 		}
 	}
 
-	displayID := uint32(0)
-	if s.server.Data != nil {
-		if race, found, err := s.server.Data.Race(uint32(s.player.Race)); err == nil && found {
-			displayID = race.MaleDisplayID
-			if s.player.Gender != 0 {
-				displayID = race.FemaleDisplayID
-			}
-		}
-	}
+	// Player::CreateCorpse stamps CORPSE_FIELD_DISPLAY_ID from
+	// GetNativeDisplayId() (Player.cpp:4843) — a Lua SetNativeDisplayId
+	// override counts, not just the race display.
+	displayID := playerLuaNativeDisplayID(s, s.player)
 
 	// Player::CreateCorpse (Player.cpp:4817-4818): the corpse type comes from
 	// the PvP-death flag, which the creation consumes.
@@ -2920,6 +2915,13 @@ func (s *session) spawnLoadedCorpseBones(ctx context.Context) {
 	s.convertCorpseToBones(ctx, true, false)
 }
 
+// spawnExpiredCorpseBones is the Map::RemoveOldCorpses arm: conversion
+// runs on the corpse's own map even when the online owner stands
+// elsewhere, so the same-map gate does not apply.
+func (s *session) spawnExpiredCorpseBones(ctx context.Context) {
+	s.convertCorpseToBonesScoped(ctx, true, false, false)
+}
+
 // convertCorpseToBonesInsignia mirrors the ConvertCorpseToBones call
 // inside Player::RemovedInsignia (Player.cpp:8505): the insignia leg
 // creates bones regardless of the DEATH_BONES configs
@@ -2931,7 +2933,24 @@ func (s *session) convertCorpseToBonesInsignia(ctx context.Context) uint64 {
 }
 
 func (s *session) convertCorpseToBones(ctx context.Context, destroyVisible, insignia bool) uint64 {
+	return s.convertCorpseToBonesScoped(ctx, destroyVisible, insignia, true)
+}
+
+// convertCorpseToBonesScoped is convertCorpseToBones with the
+// Map::ConvertCorpseToBones scoping explicit: C++ resolves the corpse
+// through GetMap()->GetCorpseByPlayer (Map.cpp:4629-4631), so a corpse
+// on another map/instance is a miss — the row survives (die in a
+// dungeon, spirit-healer resurrect on the continent: the dungeon
+// corpse stays resurrectable until expiry or the next death's
+// SaveToDB overwrite). The expiry sweep is the one unscoped caller:
+// Map::RemoveOldCorpses converts on the corpse's own map regardless
+// of where the owner stands.
+func (s *session) convertCorpseToBonesScoped(ctx context.Context, destroyVisible, insignia, sameMapOnly bool) uint64 {
 	corpse, ok := s.loadCorpseObject(ctx)
+	if ok && sameMapOnly && s.player != nil &&
+		(corpse.MapID != s.player.Map || corpse.InstanceID != s.player.InstanceID) {
+		ok = false
+	}
 	if !ok {
 		// Battleground/arena corpses have no DB row (the
 		// Player.cpp:4867-4868 save-skip), but C++ converts the
@@ -2968,6 +2987,11 @@ func (s *session) convertCorpseToBones(ctx context.Context, destroyVisible, insi
 // matching the GetCorpseByPlayer miss.
 func (s *session) convertSessionCorpseToBones(ctx context.Context, destroyVisible, insignia bool) uint64 {
 	if s == nil || s.server == nil || s.player == nil || !s.player.hasCorpse {
+		return 0
+	}
+	// GetCorpseByPlayer is per-map (Map.cpp:4629-4631): a snapshot
+	// from another map/instance is a miss, not a conversion.
+	if s.player.corpseMap != s.player.Map || s.player.corpseInstanceID != s.player.InstanceID {
 		return 0
 	}
 	// Snapshot before the despawn below clears it: despawnCorpseObject
@@ -3094,7 +3118,7 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 	handled := 0
 	for _, c := range corpses {
 		if sess := s.findSessionByGUID(c.guid); sess != nil {
-			sess.spawnLoadedCorpseBones(ctx)
+			sess.spawnExpiredCorpseBones(ctx)
 		} else {
 			// Map::RemoveOldCorpses converts the corpse even when the owner
 			// is offline (Map.cpp:4681-4703): broadcast the bones visual on
