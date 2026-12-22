@@ -119,23 +119,25 @@ type dynamicGameObjectState struct {
 	// (GameObject.h:314). C++ sets it once in Create (GameObject.cpp:131,349)
 	// and ResetDoorOrButton restores it (GameObject.cpp:1428) — it is NOT the
 	// pre-use state.
-	SpawnState        uint8
-	LootState         uint8 // m_lootState twin (GameObject.cpp:126); valid only when LootStateSet, else the spawn snapshot (GO_READY) stands
-	LootStateSet      bool
-	LootStateUnitGUID uint64            // m_lootStateUnitGUID twin (GameObject.cpp:2374-2377): unit passed with SetLootState, cleared when none
-	RestockTime       int64             // m_restockTime twin (GameObject.cpp:2385-2386): chest restock deadline, unix seconds, 0 = none
-	smart             *smartScriptState // the GO's SmartScript state (SmartGameObjectAI twin), attached on first use by smartStateForGO
-	RespawnDelaySec   int32             // m_respawnDelayTime twin (GameObject.cpp:1330-1336); valid only when RespawnDelaySet
-	RespawnDelaySet   bool
-	Active            bool                // m_isActive twin (Object.h:501); set by Battlefield::SpawnGameObject, instance OnGameObjectCreate arms and SMART_ACTION_SET_ACTIVE (48) via setGameObjectActive
-	FarVisible        bool                // m_isFarVisible twin (Object.h:503); WorldObject::SetFarVisible (Object.cpp:1049) via setGameObjectFarVisible; honored by the nearby-GO filter at MAX_VISIBILITY_DISTANCE unless a Large/Infinite override wins (GetVisibilityRange order)
-	UseCount          uint32              // m_usetimes twin (GameObject.h:320); AddUse increments, GetUseCount reads
-	RitualOwnerGUID   uint64              // summoning-ritual owner for ownerless GOs (m_ritualOwnerGUID twin, GameObject.cpp:1803)
-	RitualUsers       map[uint64]struct{} // summoning-ritual unique participants (m_unique_users twin)
-	CooldownUntilMS   int64               // template trap/goober Use-cooldown gate (m_cooldownTime twin, GameObject.cpp:1513)
-	Hidden            bool
-	IsRuntimeSpawn    bool
-	ChairSlots        map[uint32]uint64 // chair slot index -> occupant player GUID (GAMEOBJECT_TYPE_CHAIR)
+	SpawnState           uint8
+	LootState            uint8 // m_lootState twin (GameObject.cpp:126); valid only when LootStateSet, else the spawn snapshot (GO_READY) stands
+	LootStateSet         bool
+	LootStateUnitGUID    uint64            // m_lootStateUnitGUID twin (GameObject.cpp:2374-2377): unit passed with SetLootState, cleared when none
+	RestockTime          int64             // m_restockTime twin (GameObject.cpp:2385-2386): chest restock deadline, unix seconds, 0 = none
+	LootRecipientGUID    uint64            // m_lootRecipient twin (GameObject.h:335): player GUID set by SetLootRecipient (GameObject.cpp:2489), 0 = none
+	LootRecipientGroupID uint64            // m_lootRecipientGroup twin (GameObject.h:336): group id (Go group key for the C++ low GUID), 0 = none
+	smart                *smartScriptState // the GO's SmartScript state (SmartGameObjectAI twin), attached on first use by smartStateForGO
+	RespawnDelaySec      int32             // m_respawnDelayTime twin (GameObject.cpp:1330-1336); valid only when RespawnDelaySet
+	RespawnDelaySet      bool
+	Active               bool                // m_isActive twin (Object.h:501); set by Battlefield::SpawnGameObject, instance OnGameObjectCreate arms and SMART_ACTION_SET_ACTIVE (48) via setGameObjectActive
+	FarVisible           bool                // m_isFarVisible twin (Object.h:503); WorldObject::SetFarVisible (Object.cpp:1049) via setGameObjectFarVisible; honored by the nearby-GO filter at MAX_VISIBILITY_DISTANCE unless a Large/Infinite override wins (GetVisibilityRange order)
+	UseCount             uint32              // m_usetimes twin (GameObject.h:320); AddUse increments, GetUseCount reads
+	RitualOwnerGUID      uint64              // summoning-ritual owner for ownerless GOs (m_ritualOwnerGUID twin, GameObject.cpp:1803)
+	RitualUsers          map[uint64]struct{} // summoning-ritual unique participants (m_unique_users twin)
+	CooldownUntilMS      int64               // template trap/goober Use-cooldown gate (m_cooldownTime twin, GameObject.cpp:1513)
+	Hidden               bool
+	IsRuntimeSpawn       bool
+	ChairSlots           map[uint32]uint64 // chair slot index -> occupant player GUID (GAMEOBJECT_TYPE_CHAIR)
 }
 
 type gameObjectSpawn struct {
@@ -373,7 +375,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	if s.anyFarVisibleGameObject(state.Map, state.InstanceID) {
 		boxDist = maxVisibilityDistance
 	}
-	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0)
+	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -382,15 +384,14 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		LEFT JOIN game_event_gameobject AS geg ON geg.guid = g.guid
 		WHERE g.map = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ?
 		AND (g.spawnMask = 0 OR (g.spawnMask & 1) <> 0)
-		AND (? OR g.phaseMask = 0 OR (g.phaseMask & ?) <> 0)
 		AND (geg.eventEntry IS NULL OR geg.eventEntry = 0)
 		ORDER BY g.guid`
 	isGM := state.ExtraFlags&playerExtraGMOn != 0 || state.PlayerFlags&playerFlagGM != 0
-	// InSamePhase leg (Object.h:324): DB GO rows were SQL-gated to
-	// phase 1 only, while the creature twin already gates on the
-	// observer's phase; a phased observer missed phased GOs and a
-	// phase-1-only observer received phased-out ones. A nil observer
-	// keeps the old phase-1 gate.
+	// InSamePhase leg (Object.h:324): the phase gate runs in the row
+	// loop below, not SQL — a live record's SetPhaseMask
+	// (GameObject.cpp:2444) wins over the DB row, so a GO phased in
+	// by script streams to its new phase and a phased-out one stops
+	// streaming. A nil observer keeps the phase-1 gate.
 	observerPhase := uint32(1)
 	if observer != nil {
 		observerPhase = observer.currentPlayerPhaseMask()
@@ -399,19 +400,18 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	goArgs := make([]any, 0, 4)
 	goEventClause := gameEventSpawnClause("geg.eventEntry", s.activeEventList(ctx), &goArgs)
 	query = strings.Replace(query, "AND (geg.eventEntry IS NULL OR geg.eventEntry = 0)", "AND "+goEventClause, 1)
-	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist, isGM, observerPhase}, goArgs...)
+	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist}, goArgs...)
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
-		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0)
+		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0)
 			FROM gameobject AS g
 			JOIN gameobject_template AS t ON t.entry = g.id
 			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
 			LEFT JOIN gameobject_addon AS ga ON ga.guid = g.guid
 			WHERE g.map = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ?
 			AND (g.spawnMask = 0 OR (g.spawnMask & 1) <> 0)
-			AND (? OR g.phaseMask = 0 OR (g.phaseMask & ?) <> 0)
 			ORDER BY g.guid`
-		rows, err = s.WorldStore.DB.QueryContext(ctx, fallbackQuery, state.Map, float64(state.X)-boxDist, float64(state.X)+boxDist, float64(state.Y)-boxDist, float64(state.Y)+boxDist, isGM, observerPhase)
+		rows, err = s.WorldStore.DB.QueryContext(ctx, fallbackQuery, state.Map, float64(state.X)-boxDist, float64(state.X)+boxDist, float64(state.Y)-boxDist, float64(state.Y)+boxDist)
 		if err != nil {
 			if missingTable(err) {
 				return nil, 0, nil
@@ -429,8 +429,8 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		var spawn gameObjectSpawn
 		var guid, entry, mapID, stateValue, animProgress, objectType, displayID, flags, faction, artKit int64
 		var x, y, z, orientation, rotationX, rotationY, rotationZ, rotationW, size, parentRotation0, parentRotation1, parentRotation2, parentRotation3 float64
-		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue, spawnSecs int64
-		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue, &spawnSecs); err != nil {
+		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue, spawnSecs, rowPhaseMask int64
+		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue, &spawnSecs, &rowPhaseMask); err != nil {
 			return nil, count, err
 		}
 		if _, dup := seenGUIDs[uint32(guid)]; dup {
@@ -495,13 +495,26 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			// The live record's runtime field writes win over the spawn
 			// row for a re-streaming viewer: state (SetGoState), artkit
 			// (SetGoArtKit, GameObject.cpp:1448 — the DB row carries 0),
-			// anim progress and flags (IN_USE/LOCKED toggles). Copying
-			// State alone reverted an artkit/flag change for every
-			// player who streamed the GO in afterwards.
+			// anim progress, flags (IN_USE/LOCKED toggles) and display
+			// id (SetDisplayId, GameObject.cpp:2438 — the indexed-value
+			// write banks it on the record). Copying State alone
+			// reverted an artkit/flag/display change for every player
+			// who streamed the GO in afterwards.
 			spawn.State = dyn.State
 			spawn.ArtKit = dyn.ArtKit
 			spawn.AnimProgress = dyn.AnimProgress
 			spawn.Flags = dyn.Flags
+			spawn.DisplayID = dyn.DisplayID
+		}
+		// InSamePhase (Object.h:324) on the effective phase: the live
+		// record's mask when one exists (SetPhaseMask,
+		// GameObject.cpp:2444), else the DB row's. GM seers pass.
+		effectivePhase := uint32(rowPhaseMask)
+		if dyn := s.gameObjectState(state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry)); dyn != nil {
+			effectivePhase = dyn.PhaseMask
+		}
+		if !isGM && effectivePhase != 0 && effectivePhase&observerPhase == 0 {
+			continue
 		}
 		// Destructible-building runtime overrides (damage/repair/
 		// destruction-state spell effects): static GOs have no live state
@@ -2543,6 +2556,7 @@ func (s *Server) setGameObjectState(guid uint64, state uint8) {
 		return
 	}
 	found := false
+	var mapID, instanceID, bytes1 uint32
 	s.objectsMu.Lock()
 	if s.dynamicGameObjects == nil {
 		s.objectsMu.Unlock()
@@ -2550,9 +2564,18 @@ func (s *Server) setGameObjectState(guid uint64, state uint8) {
 	}
 	if dyn, ok := s.dynamicGameObjects[guid]; ok && dyn != nil {
 		dyn.State = state
+		mapID, instanceID = dyn.Map, dyn.InstanceID
+		bytes1 = uint32(dyn.State) | uint32(dyn.Type)<<8 | uint32(dyn.ArtKit)<<16 | uint32(dyn.AnimProgress)<<24
 		found = true
 	}
 	s.objectsMu.Unlock()
+	if found {
+		// SetGoState marks GAMEOBJECT_BYTES_1 dirty
+		// (GameObject.cpp:2407-2409); Go has no update tick, so the
+		// values update is the client-visible half, matching
+		// setGameObjectStateInInstance.
+		s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectBytes1: bytes1})
+	}
 	// Eluna GAMEOBJECT_EVENT_ON_GO_STATE_CHANGED (event 10), fired from
 	// GameObject::SetGoState (GameObject.cpp:2407): (event, go, state).
 	// The hook runs after objectsMu is released — Lua handlers must never

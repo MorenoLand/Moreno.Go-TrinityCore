@@ -4959,7 +4959,16 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	methods := map[string]scripting.ObjectMethod{}
 	methods["GetName"] = luaNoArgs(func() any { return state.Name })
 	methods["GetEntry"] = luaNoArgs(func() any { return state.Entry })
-	methods["GetDisplayId"] = luaNoArgs(func() any { return state.DisplayID })
+	// GetDisplayId is LuaGameObject::GetDisplayId
+	// (GameObjectMethods.h:77): the GAMEOBJECT_DISPLAYID field, so a
+	// live record's SetDisplayId/destructible swap wins over the
+	// construction snapshot.
+	methods["GetDisplayId"] = func(_ context.Context, _ []any) ([]any, error) {
+		if dyn := srv.gameObjectState(state.Map, state.InstanceID, state.GUID); dyn != nil {
+			return []any{dyn.DisplayID}, nil
+		}
+		return []any{state.DisplayID}, nil
+	}
 	methods["GetDBTableGUIDLow"] = luaNoArgs(func() any { return state.LowGUID })
 	// GetGoState is LuaGameObject::GetGoState (GameObjectMethods.h):
 	// GameObject::GetGoState. The snapshot state is only the spawn-time
@@ -5085,16 +5094,34 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		return srv.gameObjectFarVisible(state.Map, state.InstanceID, state.GUID)
 	})
 	// GetLootRecipient/GetLootRecipientGroup are LuaGameObject's pair
-	// (GameObjectMethods.h): GameObject::GetLootRecipient reads
-	// m_lootRecipient via FindConnectedPlayer, the group twin reads
-	// m_lootRecipientGroup. Both fields are written only by
-	// GameObject::SetLootRecipient (GameObject.cpp:2489), which has
-	// zero call sites in this fork (every SetLootRecipient caller
-	// targets a creature), so both read nil exactly — no Go store is
-	// missing, and the active-loot Viewers map is not a recipient
-	// (group-loot viewers are not the C++ recipient).
-	methods["GetLootRecipient"] = luaNoArgs(func() any { return nil })
-	methods["GetLootRecipientGroup"] = luaNoArgs(func() any { return nil })
+	// (GameObjectMethods.h:133-159): GameObject::GetLootRecipient
+	// (GameObject.cpp:2475) reads m_lootRecipient via
+	// FindConnectedPlayer (offline reads nil), the group twin
+	// (:2482) resolves m_lootRecipientGroup through the group
+	// manager (disbanded reads nil). The fields are banked on the
+	// live record by setGameObjectLootRecipient; the C++ writers
+	// are the boss-cache unlocks (instance_icecrown_citadel.cpp:
+	// 650/:911, instance_ulduar.cpp:675).
+	methods["GetLootRecipient"] = func(_ context.Context, _ []any) ([]any, error) {
+		playerGUID, _ := srv.gameObjectLootRecipient(state.Map, state.InstanceID, state.GUID)
+		if playerGUID == 0 {
+			return []any{nil}, nil
+		}
+		if player := srv.findPlayer(playerGUID); player != nil {
+			return []any{player}, nil
+		}
+		return []any{nil}, nil
+	}
+	methods["GetLootRecipientGroup"] = func(_ context.Context, _ []any) ([]any, error) {
+		_, groupID := srv.gameObjectLootRecipient(state.Map, state.InstanceID, state.GUID)
+		if groupID == 0 {
+			return []any{nil}, nil
+		}
+		if g := groupLuaObject(srv, srv.findGroupByID(groupID)); g != nil {
+			return []any{g}, nil
+		}
+		return []any{nil}, nil
+	}
 	methods["GetGUID"] = luaNoArgs(func() any { return state.GUID })
 	methods["GetGUIDLow"] = luaNoArgs(func() any { return state.LowGUID })
 	methods["GetObjectType"] = luaNoArgs(func() any { return "GameObject" })
@@ -5124,7 +5151,12 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 	// (default true). WorldObject::SetPhaseMask (Object.cpp:3480-3486)
 	// has no same-mask early return (that is the Unit/Player override),
 	// so an unchanged mask still refreshes visibility.
-	methods["GetPhaseMask"] = luaNoArgs(func() any { return state.PhaseMask })
+	methods["GetPhaseMask"] = func(_ context.Context, _ []any) ([]any, error) {
+		if dyn := srv.gameObjectState(state.Map, state.InstanceID, state.GUID); dyn != nil {
+			return []any{dyn.PhaseMask}, nil
+		}
+		return []any{state.PhaseMask}, nil
+	}
 	methods["SetPhaseMask"] = func(ctx context.Context, args []any) ([]any, error) {
 		if len(args) < 1 {
 			return nil, fmt.Errorf("SetPhaseMask requires a phase mask")
@@ -5546,16 +5578,21 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		}
 		return nil, nil
 	}
+	// SetGoState is LuaGameObject::SetGoState
+	// (GameObjectMethods.h:188-204): state defaults to 0
+	// (GO_STATE_ACTIVE) and values above GO_STATE_DESTROYED
+	// silently no-op.
 	methods["SetGoState"] = func(_ context.Context, args []any) ([]any, error) {
-		if len(args) == 0 {
-			return nil, fmt.Errorf("state is required")
-		}
-		value, err := luaUint32Arg(args, 0)
-		if err != nil || value > 2 {
-			if err == nil {
-				err = fmt.Errorf("invalid gameobject state")
+		var value uint32
+		if len(args) > 0 {
+			v, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
 			}
-			return nil, err
+			value = v
+		}
+		if value > 2 {
+			return nil, nil
 		}
 		srv.setGameObjectStateInInstance(state.Map, state.InstanceID, state.GUID, uint8(value))
 		return nil, nil

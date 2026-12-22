@@ -1720,8 +1720,7 @@ func rollLootObjectKey(roll *activeGroupRoll) lootObjectKey {
 // CMSG_LOOT path, LOOT_SKINNING (6) for the disarm-trap EffectOpenLock arm
 // (SpellEffects.cpp:2031) — and maxDist the C++ distance arm: 20.0 yards
 // for the disarm arm (Player.cpp:8549) vs INTERACTION_DISTANCE otherwise.
-// Documented deltas: the GO loot-regen arm (GO_ACTIVATED + respawn-delay
-// re-roll, Player.cpp:8574-8578), the battleground CanActivateGO gate,
+// Documented deltas: the battleground CanActivateGO gate,
 // the respawn-time release arm (Player.cpp:8560, needs live GO respawn
 // timers; static GOs are per-client), the per-viewer GO-flag masking for
 // groupLootRules chests (GameObject.cpp:2543/2606, no per-viewer GO-flag
@@ -1802,7 +1801,6 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 	if newLoot {
 		loot = &activeLootState{TargetGUID: targetGUID, MapID: goMap, InstanceID: s.player.InstanceID, LootType: lootType, Items: make(map[uint8]lootItem),
 			MaxDuplicates: s.server.lootMaxDuplicates(goMap, s.player.RaidDifficulty),
-			GeneratedAt:   time.Now().Unix(),
 			// Player.cpp:8590: the group distribution/round-robin arms run
 			// only for chests with chest.groupLootRules (data15).
 			GOLootRules: goType == GameObjectTypeChest && goData15 != 0}
@@ -1811,16 +1809,26 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 	s.server.lootMu.Unlock()
 
 	if !newLoot {
-		// Player::SendLoot GO arm (Player.cpp:8568-8570): a default-spawned
+		// Player::SendLoot GO arm (Player.cpp:8574-8578): a default-spawned
 		// chest left partially looted (GO_ACTIVATED) re-rolls its loot once
-		// its respawn delay has elapsed since generation — the stale
-		// remainder is not re-shown. Rows in the gameobject table are
-		// default spawns (isSpawnedByDefault); Instanceable maps (dungeons,
-		// raids, battlegrounds, arenas — Map::Instanceable,
-		// Player.cpp:8574-8578) are excluded, since C++ avoids duplicate
-		// boss-loot exploits there. The same open fills the fresh loot.
-		if goType == GameObjectTypeChest && !lootFullyLooted(loot) && respawnDelay > 0 &&
-			loot.GeneratedAt > 0 && loot.GeneratedAt+respawnDelay < time.Now().Unix() &&
+		// its respawn delay has elapsed since generation
+		// (GetLootGenerationTime, banked by SetLootGenerationTime at
+		// Player.cpp:8599 — loot.GeneratedAt here) — the stale remainder
+		// is not re-shown. isSpawnedByDefault is spawntimesecs >= 0
+		// (GameObject.cpp:1080); GetRespawnDelay reads
+		// m_respawnDelayTime, which SetRespawnTime overwrites
+		// (GameObject.cpp:1333), so a live record's banked delay wins
+		// over the spawn row — including a zero delay, which re-rolls
+		// on the next open. Instanceable maps (dungeons, raids,
+		// battlegrounds, arenas — Map::Instanceable) are excluded,
+		// since C++ avoids duplicate boss-loot exploits there. The
+		// same open fills the fresh loot.
+		effectiveRespawnDelay := respawnDelay
+		if dyn := s.server.gameObjectState(goMap, s.player.InstanceID, targetGUID); dyn != nil && dyn.RespawnDelaySet {
+			effectiveRespawnDelay = int64(dyn.RespawnDelaySec)
+		}
+		if goType == GameObjectTypeChest && !lootFullyLooted(loot) && respawnDelay >= 0 &&
+			loot.GeneratedAt+effectiveRespawnDelay < time.Now().Unix() &&
 			!instanceableMapID(s.server, goMap) {
 			loot.Items = make(map[uint8]lootItem)
 			loot.QuestItems = nil
@@ -1830,7 +1838,6 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 			loot.NormalSlotCount = 0
 			loot.RoundRobinPlayer = 0
 			loot.QuestPersonalGUID = 0
-			loot.GeneratedAt = time.Now().Unix()
 			// GameObject.cpp:573: the skillup list clears on respawn —
 			// the re-roll above is Go's respawn-equivalent for
 			// default-spawned chests, so a player may take their one
@@ -1872,6 +1879,9 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 	// lootid == 0.
 	if lootID != 0 {
 		s.server.fillLootTemplate(ctx, wdb, "gameobject_loot_template", lootID, lootModeDefault, loot)
+		// SetLootGenerationTime (Player.cpp:8599): stamped only on
+		// this fill arm, never for a lootid-0 chest.
+		loot.GeneratedAt = time.Now().Unix()
 		s.server.autoStoreLootCurrencyTokens(ctx, loot, s)
 		// Loot::FillLoot group arm (Loot.cpp:214-219): the GO fill passes
 		// personal=!groupRules (Player.cpp:8598), so the allowed-looter walk

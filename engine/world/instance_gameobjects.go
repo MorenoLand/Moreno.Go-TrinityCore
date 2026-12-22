@@ -265,6 +265,56 @@ func (s *Server) setGameObjectPhaseMask(mapID, instanceID uint32, guid uint64, m
 	s.objectsMu.Unlock()
 }
 
+// setGameObjectLootRecipient is GameObject::SetLootRecipient
+// (GameObject.cpp:2489-2516) with the unit already resolved to its
+// charmer/owner player (the C++ GetCharmerOrOwnerPlayerOrPlayerItself
+// leg; a non-player, non-vehicle unit returns stale in C++ and has
+// no Go caller shape). playerGUID == 0 is the null-unit arm: the
+// recipient clears and the group takes the passed group (or 0).
+// Otherwise the recipient is banked and the group is the passed
+// group, else the player's live group, else the previous group
+// stands (C++ never clears it on this arm). The live callers are
+// the boss-cache unlocks (instance_icecrown_citadel.cpp:650/:911,
+// instance_ulduar.cpp:675), whose instance SetBossState legs are
+// still unmodeled in the Lua instance ports.
+func (s *Server) setGameObjectLootRecipient(mapID, instanceID uint32, guid, playerGUID, groupID uint64) {
+	if s == nil {
+		return
+	}
+	if playerGUID != 0 && groupID == 0 {
+		if sess := s.findSessionByGUID(playerGUID); sess != nil {
+			groupID = sess.groupID
+		}
+	}
+	if s.gameObjectState(mapID, instanceID, guid) == nil && s.materializeStaticGameObjectState(mapID, instanceID, guid) == nil {
+		return
+	}
+	s.objectsMu.Lock()
+	if object := s.gameObjectStateLocked(mapID, instanceID, guid); object != nil {
+		object.LootRecipientGUID = playerGUID
+		if playerGUID == 0 || groupID != 0 {
+			object.LootRecipientGroupID = groupID
+		}
+	}
+	s.objectsMu.Unlock()
+}
+
+// gameObjectLootRecipient reads the m_lootRecipient /
+// m_lootRecipientGroup pair (GameObject.cpp:2475-2487): an
+// unmaterialized static GO has neither, matching the C++ field
+// defaults.
+func (s *Server) gameObjectLootRecipient(mapID, instanceID uint32, guid uint64) (uint64, uint64) {
+	if s == nil {
+		return 0, 0
+	}
+	s.objectsMu.Lock()
+	defer s.objectsMu.Unlock()
+	if object := s.gameObjectStateLocked(mapID, instanceID, guid); object != nil {
+		return object.LootRecipientGUID, object.LootRecipientGroupID
+	}
+	return 0, 0
+}
+
 func (s *Server) setGameObjectRespawnDelay(mapID, instanceID uint32, guid uint64, delay int32) {
 	if s == nil {
 		return
