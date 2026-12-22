@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"math"
 	"math/rand"
 	"strconv"
 	"time"
@@ -1594,37 +1595,10 @@ func (s *Server) broadcastGameObjectDespawnInInstance(mapID, instanceID uint32, 
 	s.broadcastToVisibleSetForGameObject(uint16(protocol.OpcodeSMSG_GAMEOBJECT_DESPAWN_ANIM), buf.Bytes(), mapID, instanceID, guid)
 }
 
-// broadcastGameObjectValuesUpdateInInstance mirrors the values-update half of
-// the runtime GameObject field writes (e.g. GameObject::ApplyModFlag,
-// GameObject::SetGoArtKit): an SMSG_UPDATE_OBJECT values block carrying only
-// the changed fields. Go previously never updated GO fields at runtime
-// (flags/artkit only rode the create block), so flag and artkit arms had no
-// client-visible path.
-func (s *Server) broadcastGameObjectValuesUpdateInInstance(mapID, instanceID uint32, guid uint64, fields map[int]uint32) {
-	if s == nil || len(fields) == 0 {
-		return
-	}
-	if _, ok := fields[gameObjectDynamic]; !ok {
-		// GAMEOBJECT_DYNAMIC is UF_FLAG_DYNAMIC: BuildValuesUpdate's
-		// _fieldNotifyFlags leg (Object.cpp:496) rides it in every
-		// values block, changed or not. The non-transport value is
-		// the create block's 0xFFFF0000 (pathProgress -1, dynFlags
-		// 0); a transport's progress word is not resolvable from
-		// the live state, so transport types keep the caller's map.
-		force := true
-		if st := s.gameObjectState(mapID, instanceID, guid); st != nil &&
-			(st.Type == GameObjectTypeTransport || st.Type == GameObjectTypeMOTransport) {
-			force = false
-		}
-		if force {
-			copied := make(map[int]uint32, len(fields)+1)
-			for index, value := range fields {
-				copied[index] = value
-			}
-			copied[gameObjectDynamic] = 0xFFFF0000
-			fields = copied
-		}
-	}
+// buildGameObjectValuesPacket builds one SMSG_UPDATE_OBJECT values
+// block carrying only the given fields, the wire half of
+// GameObject::BuildValuesUpdate (GameObject.cpp:2538-2619).
+func buildGameObjectValuesPacket(guid uint64, fields map[int]uint32) *protocol.Packet {
 	values := make([]uint32, gameObjectValuesCount)
 	mask := protocol.NewUpdateMask(gameObjectValuesCount)
 	for index, value := range fields {
@@ -1647,10 +1621,132 @@ func (s *Server) broadcastGameObjectValuesUpdateInInstance(mapID, instanceID uin
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block.Bytes())
 	packet, err := updates.BuildPacket(0)
-	if err != nil || packet == nil {
+	if err != nil {
+		return nil
+	}
+	return packet
+}
+
+// broadcastGameObjectValuesUpdateInInstance mirrors the values-update half of
+// the runtime GameObject field writes (e.g. GameObject::ApplyModFlag,
+// GameObject::SetGoArtKit): an SMSG_UPDATE_OBJECT values block carrying only
+// the changed fields. Go previously never updated GO fields at runtime
+// (flags/artkit only rode the create block), so flag and artkit arms had no
+// client-visible path.
+//
+// BuildValuesUpdate is per-target (GameObject.cpp:2538-2619), so with a
+// live state record each recipient gets its own block: GAMEOBJECT_DYNAMIC
+// recomputed for the observer (the quest dyn-flags switch,
+// GameObject.cpp:2564-2600; it is UF_FLAG_DYNAMIC and rides every values
+// block, Object.cpp:496), and a groupLootRules chest's GAMEOBJECT_FLAGS
+// forced in with the LOCKED|NOT_SELECTABLE arm for non-allowed observers
+// (forcedFlags, GameObject.cpp:2543; flags arm :2602-2610). A transport's
+// pathProgress word is not resolvable from the live state, so transport
+// types keep the caller's map with no forced dynamic, as before. Without
+// a live record the old single-payload broadcast stands (dynamic forced
+// to the create block's 0xFFFF0000, unknown-GUID instance-wide fan-out).
+func (s *Server) broadcastGameObjectValuesUpdateInInstance(mapID, instanceID uint32, guid uint64, fields map[int]uint32) {
+	if s == nil || len(fields) == 0 {
 		return
 	}
-	s.broadcastToVisibleSetForGameObject(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, guid)
+	var st dynamicGameObjectState
+	found := false
+	s.objectsMu.RLock()
+	if live := s.gameObjectStateLocked(mapID, instanceID, guid); live != nil {
+		st = *live
+		found = true
+	}
+	s.objectsMu.RUnlock()
+	if !found {
+		if _, ok := fields[gameObjectDynamic]; !ok {
+			copied := make(map[int]uint32, len(fields)+1)
+			for index, value := range fields {
+				copied[index] = value
+			}
+			copied[gameObjectDynamic] = 0xFFFF0000
+			fields = copied
+		}
+		if packet := buildGameObjectValuesPacket(guid, fields); packet != nil {
+			s.broadcastToVisibleSetForGameObject(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, guid)
+		}
+		return
+	}
+	transport := st.Type == GameObjectTypeTransport || st.Type == GameObjectTypeMOTransport
+	// forcedFlags (GameObject.cpp:2543): chest && groupLootRules
+	// (data15) && HasLootRecipient. The template read is skipped
+	// unless a recipient is set, the only case either flags leg
+	// can fire.
+	var groupLootRules uint32
+	if st.Type == GameObjectTypeChest && (st.LootRecipientGUID != 0 || st.LootRecipientGroupID != 0) {
+		groupLootRules = s.loadGameObjectTemplateData(context.Background(), st.Entry)[15]
+	}
+	forcedFlags := st.Type == GameObjectTypeChest && groupLootRules != 0 &&
+		(st.LootRecipientGUID != 0 || st.LootRecipientGroupID != 0)
+	_, callerDynamic := fields[gameObjectDynamic]
+	callerFlags, callerHasFlags := fields[gameObjectFlags]
+	s.fanOutGameObjectValuesUpdateByViewer(mapID, instanceID, &st, func(viewer *session) *protocol.Packet {
+		perViewer := make(map[int]uint32, len(fields)+2)
+		for index, value := range fields {
+			perViewer[index] = value
+		}
+		if !callerDynamic && !transport {
+			isGM := viewer.player != nil && (viewer.player.ExtraFlags&playerExtraGMOn != 0 || viewer.player.PlayerFlags&playerFlagGM != 0)
+			dynFlags := s.gameObjectQuestDynFlags(context.Background(), viewer, st.Entry, st.Type, mapID, instanceID, guid, isGM)
+			perViewer[gameObjectDynamic] = 0xFFFF0000 | uint32(dynFlags)
+		}
+		if callerHasFlags || forcedFlags {
+			base := callerFlags
+			if !callerHasFlags {
+				base = st.Flags
+			}
+			perViewer[gameObjectFlags] = gameObjectChestFlagsForObserver(base, st.Type, groupLootRules,
+				st.LootRecipientGUID, st.LootRecipientGroupID, viewer.playerGUID, viewer.groupID)
+		}
+		return buildGameObjectValuesPacket(guid, perViewer)
+	})
+}
+
+// fanOutGameObjectValuesUpdateByViewer delivers a per-viewer values
+// packet to exactly the recipient set broadcastToVisibleSetForGameObject
+// reaches for a located GO — broadcastToSetWithinFromPhase's selection
+// (authed, worldReady, same map/instance, phase gate, seer/farsight
+// position, 2D visibility-range distance) — with only the payload
+// varying per recipient, the fanOutCreatureValuesUpdateByViewer shape.
+func (s *Server) fanOutGameObjectValuesUpdateByViewer(mapID, instanceID uint32, st *dynamicGameObjectState, packetFor func(viewer *session) *protocol.Packet) {
+	sourcePhase := st.PhaseMask
+	if sourcePhase == 0 {
+		sourcePhase = 1
+	}
+	radius := s.gameObjectVisibilityRangeForState(mapID, st.Entry, st.Type, st.FarVisible)
+	s.sessionsMu.RLock()
+	targets := make([]seerRecipient, 0, len(s.sessions))
+	for target := range s.sessions {
+		if !target.authed || !target.worldReady.Load() || target.player == nil {
+			continue
+		}
+		if target.player.Map != mapID || target.player.InstanceID != instanceID {
+			continue
+		}
+		targets = append(targets, seerRecipient{sess: target, guid: target.player.GUID, farsight: target.player.SeerGUID, x: target.player.X, y: target.player.Y, z: target.player.Z})
+	}
+	s.sessionsMu.RUnlock()
+	for _, target := range targets {
+		if sourcePhase&target.sess.currentPlayerPhaseMask() == 0 {
+			continue
+		}
+		rx, ry := target.x, target.y
+		if vx, vy, _, ok := s.seerDeliveryPosition(mapID, instanceID, target.guid, target.farsight); ok {
+			rx, ry = vx, vy
+		}
+		// MessageDistDeliverer distance is 2D (GridNotifiers.cpp:261),
+		// as in broadcastToSetWithinFromPhaseSeer.
+		if math.Hypot(float64(rx-st.X), float64(ry-st.Y)) > radius {
+			continue
+		}
+		if packet := packetFor(target.sess); packet != nil {
+			_ = target.sess.write(packet.Opcode, packet.Payload.Bytes(), true)
+		}
+	}
 }
 
 // broadcastGameObjectBytes1InInstance pushes the recomputed GAMEOBJECT_BYTES_1

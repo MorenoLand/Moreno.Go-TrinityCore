@@ -5451,14 +5451,16 @@ func goInteractDistance(goType uint8) float64 {
 
 // validateSpellGORange mirrors the gameobject-target leg of
 // Spell::CheckRange (Spell.cpp:6565-6569) via
-// GameObject::IsAtInteractDistance (GameObject.cpp:2720-2735). A GO target
+// GameObject::IsAtInteractDistance (GameObject.cpp:2720-2734). A GO target
 // outside range fails SPELL_FAILED_OUT_OF_RANGE (97); no GO target is a
-// pass. Spell-focus GOs check against the spell's DBC max range; all other
-// types check the per-type interaction distance. Documented no-bridge:
-// the display-scale GeoBox containment arm (GameObject.cpp:2738-2758) — Go
-// has no GameObjectDisplayInfo DBC reader, so the distance fallback covers
-// it — and GetSpellForLock (no lock-spell model), which falls back to the
-// interaction distance exactly like C++ does when no spell is found.
+// pass. Spell-focus GOs check the spell's DBC max range against the exact
+// distance; other types with a GameObjectDisplayInfo entry check GeoBox
+// containment expanded by that max range; the rest check containment /
+// exact distance against the per-type interaction distance. Documented
+// no-bridge: GetSpellForLock (GameObject.cpp:2765, no lock-spell model) —
+// with a spell always in hand here, that leg only matters for the
+// no-spell interact gates, which fall back to the interaction distance
+// exactly like C++ does when no lock spell is found.
 func (s *session) validateSpellGORange(ctx context.Context, spell wotlk.Spell, target protocol.SpellTargetData) uint8 {
 	goGUID := spellGameObjectTargetGUID(target)
 	if goGUID == 0 || s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
@@ -5469,25 +5471,38 @@ func (s *session) validateSpellGORange(ctx context.Context, spell wotlk.Spell, t
 	if err != nil || state == nil {
 		return 0
 	}
-	dist := distance3D(s.player.X, s.player.Y, s.player.Z, state.X, state.Y, state.Z)
+	// IsAtInteractDistance (GameObject.cpp:2723-2724): the spell max
+	// range — the GetMinMaxRange reach terms do not apply here, C++
+	// reads SpellInfo::GetMaxRange directly.
+	rangeEntry, rangeOK, _ := s.server.Data.SpellRange(spell.RangeIndex)
+	maxRange := float64(rangeEntry.MaxFriendly)
+	if isHarmfulSpell(spell) {
+		maxRange = float64(rangeEntry.MaxHostile)
+	}
 	if state.Type == GameObjectTypeSpellFocus {
-		rangeEntry, ok, _ := s.server.Data.SpellRange(spell.RangeIndex)
-		if !ok {
+		if !rangeOK {
 			return 0
 		}
-		// IsAtInteractDistance (GameObject.cpp:2723-2726): spell max range
-		// vs squared distance — the GetMinMaxRange reach terms do not
-		// apply here, C++ reads SpellInfo::GetMaxRange directly.
-		maxRange := float64(rangeEntry.MaxFriendly)
-		if isHarmfulSpell(spell) {
-			maxRange = float64(rangeEntry.MaxHostile)
-		}
-		if dist > maxRange {
+		// GameObject.cpp:2725-2726: maxRange squared vs exact distSq.
+		if distance3D(s.player.X, s.player.Y, s.player.Z, state.X, state.Y, state.Z) > maxRange {
 			return 97 // SPELL_FAILED_OUT_OF_RANGE
 		}
 		return 0
 	}
-	if dist > goInteractDistance(state.Type) {
+	// GameObject.cpp:2729-2730: a display-info entry switches the
+	// radius to the spell max range (the Position form re-looks the
+	// entry up, GameObject.cpp:2738).
+	if rangeOK {
+		if _, hasDisplayInfo := s.server.gameObjectDisplayInfo(ctx, entry); hasDisplayInfo {
+			if !s.server.gameObjectAtInteractDistance(ctx, state, s.player.X, s.player.Y, s.player.Z, maxRange) {
+				return 97 // SPELL_FAILED_OUT_OF_RANGE
+			}
+			return 0
+		}
+	}
+	// GameObject.cpp:2733: no display info (or no range row) falls
+	// through to the interaction-distance form.
+	if !s.server.gameObjectAtInteractDistance(ctx, state, s.player.X, s.player.Y, s.player.Z, goInteractDistance(state.Type)) {
 		return 97 // SPELL_FAILED_OUT_OF_RANGE
 	}
 	return 0

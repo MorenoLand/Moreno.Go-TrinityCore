@@ -375,7 +375,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	if s.anyFarVisibleGameObject(state.Map, state.InstanceID) {
 		boxDist = maxVisibilityDistance
 	}
-	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0)
+	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0), COALESCE(t.data15, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -403,7 +403,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist}, goArgs...)
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
-		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0)
+		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0), COALESCE(g.spawntimesecs, 0), COALESCE(g.phaseMask, 0), COALESCE(t.data15, 0)
 			FROM gameobject AS g
 			JOIN gameobject_template AS t ON t.entry = g.id
 			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -429,8 +429,8 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		var spawn gameObjectSpawn
 		var guid, entry, mapID, stateValue, animProgress, objectType, displayID, flags, faction, artKit int64
 		var x, y, z, orientation, rotationX, rotationY, rotationZ, rotationW, size, parentRotation0, parentRotation1, parentRotation2, parentRotation3 float64
-		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue, spawnSecs, rowPhaseMask int64
-		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue, &spawnSecs, &rowPhaseMask); err != nil {
+		var data3, data4, data5, data9, data10, data13, data18, data11, addonInvisType, addonInvisValue, spawnSecs, rowPhaseMask, data15 int64
+		if err := rows.Scan(&guid, &entry, &mapID, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &stateValue, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &data3, &data4, &data5, &data9, &data10, &data13, &data18, &data11, &addonInvisType, &addonInvisValue, &spawnSecs, &rowPhaseMask, &data15); err != nil {
 			return nil, count, err
 		}
 		if _, dup := seenGUIDs[uint32(guid)]; dup {
@@ -491,7 +491,8 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		spawn.State, spawn.AnimProgress, spawn.ArtKit, spawn.Type = uint8(stateValue), uint8(animProgress), uint8(artKit), uint8(objectType)
 		spawn.DisplayID, spawn.Size, spawn.Flags, spawn.Faction = uint32(displayID), float32(size), uint32(flags), uint32(faction)
 		spawn.ParentRotation = validatedParentRotation([4]float32{float32(parentRotation0), float32(parentRotation1), float32(parentRotation2), float32(parentRotation3)})
-		if dyn := s.gameObjectState(state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry)); dyn != nil {
+		liveDyn := s.gameObjectState(state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry))
+		if dyn := liveDyn; dyn != nil {
 			// The live record's runtime field writes win over the spawn
 			// row for a re-streaming viewer: state (SetGoState), artkit
 			// (SetGoArtKit, GameObject.cpp:1448 — the DB row carries 0),
@@ -510,8 +511,8 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		// record's mask when one exists (SetPhaseMask,
 		// GameObject.cpp:2444), else the DB row's. GM seers pass.
 		effectivePhase := uint32(rowPhaseMask)
-		if dyn := s.gameObjectState(state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry)); dyn != nil {
-			effectivePhase = dyn.PhaseMask
+		if liveDyn != nil {
+			effectivePhase = liveDyn.PhaseMask
 		}
 		if !isGM && effectivePhase != 0 && effectivePhase&observerPhase == 0 {
 			continue
@@ -535,6 +536,15 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		}
 		if spawn.Type != GameObjectTypeTransport && spawn.Type != GameObjectTypeDestructibleBuilding && !s.playerCanDetectGameObject(observer, state, spawn.X, spawn.Y, spawn.Z, spawn.Type, data9, data11, addonInvisType, addonInvisValue, 0) {
 			continue
+		}
+		// BuildValuesUpdate chest arm (GameObject.cpp:2602-2610): a
+		// groupLootRules chest (data15) with a loot recipient on the
+		// live record reads LOCKED|NOT_SELECTABLE to a non-allowed
+		// observer; the stored flags stay untouched.
+		if spawn.Type == GameObjectTypeChest && observer != nil && liveDyn != nil &&
+			(liveDyn.LootRecipientGUID != 0 || liveDyn.LootRecipientGroupID != 0) {
+			spawn.Flags = gameObjectChestFlagsForObserver(spawn.Flags, spawn.Type, uint32(data15),
+				liveDyn.LootRecipientGUID, liveDyn.LootRecipientGroupID, observer.playerGUID, observer.groupID)
 		}
 		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, observer, spawn.Entry, spawn.Type, state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry), isGM)
 		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
@@ -632,6 +642,15 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			if !s.playerCanDetectGameObject(observer, state, dyn.X, dyn.Y, dyn.Z, dyn.Type, stealthed, invisible, 0, 0, dyn.OwnerGUID) {
 				continue
 			}
+		}
+		// BuildValuesUpdate chest arm (GameObject.cpp:2602-2610),
+		// runtime twin of the DB-row leg above: groupLootRules is
+		// chest data15.
+		if dyn.Type == GameObjectTypeChest && observer != nil &&
+			(dyn.LootRecipientGUID != 0 || dyn.LootRecipientGroupID != 0) {
+			spawn.Flags = gameObjectChestFlagsForObserver(spawn.Flags, dyn.Type,
+				s.loadGameObjectTemplateData(ctx, dyn.Entry)[15],
+				dyn.LootRecipientGUID, dyn.LootRecipientGroupID, observer.playerGUID, observer.groupID)
 		}
 		spawn.DynFlags = s.gameObjectQuestDynFlags(ctx, observer, spawn.Entry, spawn.Type, state.Map, state.InstanceID, dyn.GUID, isGM)
 		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
@@ -1281,6 +1300,109 @@ func gameObjectInteractionDistance(goType uint8) float64 {
 	}
 }
 
+// gameObjectLootAllowedFor mirrors GameObject::IsLootAllowedFor
+// (GameObject.cpp:2518-2531): no recipient and no recipient group
+// allows everyone, the recipient player always passes, and anyone
+// else passes only through the recipient group (a groupless player
+// or a solo recipient's GO allows nobody else).
+func gameObjectLootAllowedFor(recipientGUID, recipientGroupID, playerGUID, playerGroupID uint64) bool {
+	if recipientGUID == 0 && recipientGroupID == 0 {
+		return true
+	}
+	if playerGUID != 0 && playerGUID == recipientGUID {
+		return true
+	}
+	return playerGroupID != 0 && playerGroupID == recipientGroupID
+}
+
+// gameObjectChestFlagsForObserver is the GAMEOBJECT_FLAGS arm of
+// GameObject::BuildValuesUpdate (GameObject.cpp:2602-2610): a chest
+// with groupLootRules (chest data15, GameObjectData.h:104) reads
+// GO_FLAG_LOCKED|GO_FLAG_NOT_SELECTABLE to an observer the loot is
+// not allowed for. The stored flags are never mutated; only the
+// per-observer wire value gains the bits.
+func gameObjectChestFlagsForObserver(flags uint32, goType uint8, groupLootRules uint32, recipientGUID, recipientGroupID, observerGUID, observerGroupID uint64) uint32 {
+	if goType == GameObjectTypeChest && groupLootRules != 0 &&
+		!gameObjectLootAllowedFor(recipientGUID, recipientGroupID, observerGUID, observerGroupID) {
+		flags |= goFlagLocked | goFlagNotSelectable
+	}
+	return flags
+}
+
+// gameObjectTemplateDisplayID reads GetGOInfo()->displayId, the
+// template display id IsAtInteractDistance keys the
+// GameObjectDisplayInfo lookup on (GameObject.cpp:2729, 2738) — not
+// the live DisplayID a SetDisplayId may have swapped in. A missing
+// row reads 0.
+func (s *Server) gameObjectTemplateDisplayID(ctx context.Context, entry uint32) uint32 {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0
+	}
+	var displayID int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(displayId, 0) FROM gameobject_template WHERE entry = ? LIMIT 1`, entry).Scan(&displayID); err != nil || displayID < 0 {
+		return 0
+	}
+	return uint32(displayID)
+}
+
+// gameObjectDisplayInfo is the sGameObjectDisplayInfoStore.
+// LookupEntry(GetGOInfo()->displayId) read of
+// GameObject::IsAtInteractDistance (GameObject.cpp:2729, 2738): a
+// missing DBC file or row reads as no display info — the C++ null
+// entry — so callers take the exact-distance fallback instead of
+// failing the interaction.
+func (s *Server) gameObjectDisplayInfo(ctx context.Context, entry uint32) (wotlk.GameObjectDisplayInfoEntry, bool) {
+	if s == nil || s.Data == nil {
+		return wotlk.GameObjectDisplayInfoEntry{}, false
+	}
+	info, ok, err := s.Data.GameObjectDisplayInfo(s.gameObjectTemplateDisplayID(ctx, entry))
+	return info, ok && err == nil
+}
+
+// gameObjectAtInteractDistance mirrors the Position form of
+// GameObject::IsAtInteractDistance (GameObject.cpp:2736-2758): with
+// a GameObjectDisplayInfo entry, the GeoBox scaled by the object
+// scale (state.Size) and expanded by radius on every side, rotated
+// by the GO rotation, must contain the point; without one, the
+// exact 3D distance must not exceed radius. The rotation is the
+// local rotation (dynLocalRotation): C++ composes the transport
+// parent's world rotation for passengers (GetWorldRotation), which
+// Go does not model, so a transport passenger's box stays
+// unrotated by its transport.
+func (s *Server) gameObjectAtInteractDistance(ctx context.Context, state *dynamicGameObjectState, x, y, z float32, radius float64) bool {
+	if state == nil {
+		return false
+	}
+	if info, ok := s.gameObjectDisplayInfo(ctx, state.Entry); ok {
+		scale := float64(state.Size)
+		// Point into GO local space: translate, then rotate by the
+		// conjugate (inverse) of the normalized local rotation,
+		// the packGameObjectRotation normalization rule.
+		q := dynLocalRotation(state)
+		qx, qy, qz, qw := float64(q[0]), float64(q[1]), float64(q[2]), float64(q[3])
+		norm := math.Sqrt(qx*qx + qy*qy + qz*qz + qw*qw)
+		if norm == 0 || math.IsNaN(norm) || math.IsInf(norm, 0) {
+			qx, qy, qz, qw = 0, 0, 0, 1
+		} else {
+			qx, qy, qz, qw = qx/norm, qy/norm, qz/norm, qw/norm
+		}
+		ax, ay, az := -qx, -qy, -qz
+		vx, vy, vz := float64(x-state.X), float64(y-state.Y), float64(z-state.Z)
+		// v' = v + qw*t + cross(a, t), t = 2*cross(a, v).
+		tx := 2 * (ay*vz - az*vy)
+		ty := 2 * (az*vx - ax*vz)
+		tz := 2 * (ax*vy - ay*vx)
+		lx := vx + qw*tx + (ay*tz - az*ty)
+		ly := vy + qw*ty + (az*tx - ax*tz)
+		lz := vz + qw*tz + (ax*ty - ay*tx)
+		return lx >= float64(info.GeoBoxMin[0])*scale-radius && lx <= float64(info.GeoBoxMax[0])*scale+radius &&
+			ly >= float64(info.GeoBoxMin[1])*scale-radius && ly <= float64(info.GeoBoxMax[1])*scale+radius &&
+			lz >= float64(info.GeoBoxMin[2])*scale-radius && lz <= float64(info.GeoBoxMax[2])*scale+radius
+	}
+	return distance3D(x, y, z, state.X, state.Y, state.Z) <= radius
+}
+
 func (s *session) handleGameObjectUse(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil || len(payload) == 0 {
 		return true
@@ -1342,10 +1464,11 @@ func (s *session) handleGameObjectUse(ctx context.Context, payload []byte) bool 
 	}
 
 	// GameObject::IsWithinDistInMap (GameObject.cpp:2760-2763): IsInMap &&
-	// InSamePhase && AtInteractDistance — the range gate below is the
-	// AtInteractDistance leg (GetInteractionDistance table).
-	maxUseDist := gameObjectInteractionDistance(goState.Type)
-	if goState.Map != s.player.Map || goState.InstanceID != s.player.InstanceID || distance3D(s.player.X, s.player.Y, s.player.Z, goState.X, goState.Y, goState.Z) > maxUseDist {
+	// InSamePhase && IsAtInteractDistance — the range gate below is the
+	// IsAtInteractDistance leg (GeoBox containment, else exact distance
+	// against the GetInteractionDistance table).
+	if goState.Map != s.player.Map || goState.InstanceID != s.player.InstanceID ||
+		!s.server.gameObjectAtInteractDistance(ctx, goState, s.player.X, s.player.Y, s.player.Z, gameObjectInteractionDistance(goState.Type)) {
 		return true
 	}
 	// InSamePhase leg (Object.h:324): a zero stored mask is the C++

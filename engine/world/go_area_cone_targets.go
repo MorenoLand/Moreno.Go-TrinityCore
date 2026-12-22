@@ -145,8 +145,9 @@ func (s *session) spellGOAreaRadius(spell wotlk.Spell, effectMask uint32) float6
 // Selection: WorldObjectSpellAreaTargetCheck (Spell.cpp:8409) — for
 // gameobjects GameObject::IsInRange, "isInRange including the dimension of
 // the GO" (GameObject.cpp:2105: an oriented GeoBox overlap test against
-// GameObjectDisplayInfo). Go loads no GameObjectDisplayInfo, so the
-// dimension term degrades to the C++ no-display-info fallback — a plain 3D
+// GameObjectDisplayInfo). This twin does not consult the
+// GameObjectDisplayInfo reader yet, so the dimension term degrades to
+// the C++ no-display-info fallback — a plain 3D
 // distance test (IsWithinDist3d) against the GO position. Then
 // WorldObjectSpellTargetCheck::operator() (Spell.cpp:8316):
 // TARGET_CHECK_DEFAULT has no faction case in the switch, and

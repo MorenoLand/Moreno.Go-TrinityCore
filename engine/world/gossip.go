@@ -799,12 +799,12 @@ func (s *session) handleGameObjectGossipSelect(ctx context.Context, guid uint64,
 		return true
 	}
 	// GameObject::IsWithinDistInMap (GameObject.cpp:2760-2763): IsInMap &&
-	// InSamePhase && AtInteractDistance — the range gate below is the
-	// AtInteractDistance leg, GameObject::GetInteractionDistance
-	// (GameObject.cpp:2639-2675), shared with handleGameObjectUse.
-	maxUseDist := gameObjectInteractionDistance(goState.Type)
+	// InSamePhase && IsAtInteractDistance — the range gate below is the
+	// IsAtInteractDistance leg (GeoBox containment, else exact distance
+	// against GameObject::GetInteractionDistance, GameObject.cpp:2639-2675),
+	// shared with handleGameObjectUse.
 	if goState.Map != s.player.Map || goState.InstanceID != s.player.InstanceID ||
-		distance3D(s.player.X, s.player.Y, s.player.Z, goState.X, goState.Y, goState.Z) > maxUseDist {
+		!s.server.gameObjectAtInteractDistance(ctx, goState, s.player.X, s.player.Y, s.player.Z, gameObjectInteractionDistance(goState.Type)) {
 		return true
 	}
 	// InSamePhase leg (Object.h:324): a zero stored mask is the C++ PHASEMASK_NORMAL default. A forged opcode could otherwise select a phased-out GO's gossip.
