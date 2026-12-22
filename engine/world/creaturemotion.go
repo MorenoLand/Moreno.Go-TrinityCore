@@ -19912,6 +19912,22 @@ func (s *Server) sweepDepartingCreatureControlled(ctx context.Context, mapID, in
 	}
 	defer controlledSweepGuard.Delete(key)
 	s.removeAllControlled(ctx, mapID, instanceID, guid)
+	// Totem::Update npcbot arm (Totem.cpp:41-52): a bot's totems
+	// unsummon when the bot dies/departs, not when the master does —
+	// they sit outside both controlled lists, so sweep the registry.
+	s.totemMu.RLock()
+	var botTotemGUIDs []uint64
+	for totemGUID, info := range s.botTotems {
+		if info.botGUID == guid {
+			botTotemGUIDs = append(botTotemGUIDs, totemGUID)
+		}
+	}
+	s.totemMu.RUnlock()
+	for _, totemGUID := range botTotemGUIDs {
+		if m := s.findCreatureMotion(mapID, instanceID, totemGUID); m != nil {
+			s.unsummonTotemMotion(ctx, m)
+		}
+	}
 }
 
 // departingCreatureCharm is the own-charm snapshot a departing

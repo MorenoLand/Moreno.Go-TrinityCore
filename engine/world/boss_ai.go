@@ -5991,16 +5991,33 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			case summonTitleLightwell, summonTitleTotem:
 				// Lightwell/totem arm (SpellEffects.cpp:2280-2301): Map summon
 				// under the Totem mask, so Minion::InitStats stamps owner
-				// creator/faction; the totem title keeps the Go totem-GUID
-				// registration, the lightwell title does not (its charge
-				// mechanic has no model here). The health arm takes the
+				// creator/faction. Both titles mint a Totem object in C++,
+				// so both take the totem-GUID registration (immunity and
+				// unsummon legs key on it); the lightwell charge mechanic
+				// itself has no model here. The health arm takes the
 				// effect value, or 10% of caster max health for Mana Tide
 				// (16190); the IsTotem gate only guards that arm, never
 				// the spawn itself.
 				if summoned := spawnOne(baseX, baseY, baseZ); summoned != nil {
-					stampOwnerFaction(summoned)
+					// Minion::InitStats REACT_PASSIVE, sentry entry
+					// REACT_AGGRESSIVE (Totem.cpp:103-104).
+					s.motionMu.Lock()
+					summoned.ReactState = creatureReactPassive
+					if summoned.Entry == 3968 {
+						summoned.ReactState = creatureReactAggressive
+					}
+					summoned.ReactStateKnown = true
+					s.motionMu.Unlock()
+					_, hiredBot := s.npcBotMasterGUID(m)
+					if !hiredBot {
+						// The npcbot carve-out (TemporarySummon.cpp:341-360)
+						// returns before the owner-faction/SetMinion stamps:
+						// a bot totem keeps its template/properties faction,
+						// no player-controlled flag, no PvP-byte copy.
+						stampOwnerFaction(summoned)
+					}
+					s.registerCreatureTotemGUIDSpell(summoned.GUID, spell.ID)
 					if props.Title == summonTitleTotem {
-						s.registerCreatureTotemGUIDSpell(summoned.GUID, spell.ID)
 						// NPCBot totem emulation (Object.cpp:1965-1992):
 						// a hired bot's totem is owned by the bot's
 						// master player, not the bot — creator stays
@@ -6025,13 +6042,9 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 							s.motionMu.Lock()
 							summoned.OwnerGUID = masterGUID
 							summoned.CreatedByGUID = m.GUID
-							summoned.UnitFlags |= unitFlagPlayerControlled
-							summoned.UnitFlagsKnown = true
 							if master != nil && master.player != nil {
 								summoned.Level = uint32(master.player.Level)
 								summoned.LevelKnown = true
-								summoned.PVPFlags = master.player.PVPFlags
-								summoned.PVPFlagsKnown = true
 							}
 							s.motionMu.Unlock()
 							if master != nil && props.Slot >= 1 && props.Slot <= 4 {
@@ -6057,6 +6070,11 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 						summoned.Health = uint32(damage)
 						s.motionMu.Unlock()
 					}
+					// Totem::InitSummon (Totem.cpp:111-121) after
+					// AddToMap: passive spell1 + spell2 triggered
+					// self-casts (bot buffs, boss totem auras,
+					// elemental producer).
+					s.totemInitSummon(ctx, summoned)
 				}
 			case summonTitleMinipet:
 				// Minipet arm (SpellEffects.cpp:2303-2315): Map summon under

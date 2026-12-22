@@ -760,10 +760,7 @@ func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceI
 		}
 	}
 	if isTotem {
-		s.totemMu.RLock()
-		creatingSpellID := s.creatureTotemGUIDs[guid]
-		s.totemMu.RUnlock()
-		s.cascadeTotemMinions(ctx, mapID, instanceID, ownerGUID, creatingSpellID)
+		s.cascadeTotemMinions(ctx, mapID, instanceID, ownerGUID, guid, m.Entry)
 		s.unregisterCreatureTotemGUID(guid)
 	}
 	// RemoveFromWorld -> DestroyForNearbyPlayers (Object.cpp:3512-3541):

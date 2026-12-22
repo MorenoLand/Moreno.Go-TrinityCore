@@ -930,11 +930,12 @@ func (s *Server) controlledUnits(mapID, instanceID uint32, ownerGUID uint64) []*
 	if s == nil || ownerGUID == 0 {
 		return nil
 	}
+	botTotems := s.botTotemGUIDSet()
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	var found []*creatureMotion
 	for _, m := range s.motionMapLocked(mapID, instanceID) {
-		if !motionInControlledSet(m, ownerGUID) {
+		if !motionInControlledSet(m, ownerGUID) || botTotems[m.GUID] {
 			continue
 		}
 		found = append(found, m)
@@ -991,6 +992,12 @@ func (s *Server) removeAllControlled(ctx context.Context, mapID, instanceID uint
 	if ownerSess != nil && ownerSess.player != nil {
 		ownerSess.stopCastingCharm(ctx)
 	}
+	// Bot totems are not in the master player's controlled list or
+	// summon slots (TemporarySummon.cpp:205-211, :341-360): master
+	// death/logout/teleport must not unsummon them — Totem::Update
+	// keys on the bot creator's death instead (Totem.cpp:41-52),
+	// swept in sweepDepartingCreatureControlled.
+	botTotems := s.botTotemGUIDSet()
 	for iter := 0; iter < 64; iter++ {
 		type controlledUnit struct {
 			guid    uint64
@@ -1001,7 +1008,7 @@ func (s *Server) removeAllControlled(ctx context.Context, mapID, instanceID uint
 		var batch []controlledUnit
 		s.motionMu.Lock()
 		for _, m := range s.motionMapLocked(mapID, instanceID) {
-			if motionInControlledSet(m, ownerGUID) {
+			if motionInControlledSet(m, ownerGUID) && !botTotems[m.GUID] {
 				batch = append(batch, controlledUnit{guid: m.GUID, charmed: m.CharmerGUID == ownerGUID, puppet: m.IsPuppet, totem: m.IsTotem})
 			}
 		}
@@ -1595,13 +1602,25 @@ func (s *Server) checkTempSummonExpiry(ctx context.Context, motion *creatureMoti
 // Dead motions other than surviving type-5 observations never stamp
 // Refreshed here, so the prune still removes the types left behind. Returns true when the summon was unsummoned.
 func (s *Server) checkDeadTempSummon(ctx context.Context, motion *creatureMotion, now time.Time) bool {
-	if s == nil || motion == nil || !motion.IsTempSummon || motion.Health != 0 {
+	if s == nil || motion == nil || motion.Health != 0 {
 		return false
 	}
 	s.motionMu.Lock()
 	live := s.findCreatureMotionLocked(motion.Map, motion.InstanceID, motion.GUID) == motion
 	s.motionMu.Unlock()
 	if !live {
+		return false
+	}
+	// Totem::Update (Totem.cpp:55-58): a dead totem unsummons on the
+	// next update whatever its summon type — slotted/no-slot motions
+	// carry no IsTempSummon stamp, and the timed type-2 corpse legs
+	// below would otherwise leave every killed totem standing (and
+	// pulsing) until duration expiry or the corpse prune.
+	if motion.IsTotem {
+		s.unsummonTotemMotion(ctx, motion)
+		return true
+	}
+	if !motion.IsTempSummon {
 		return false
 	}
 	switch motion.TempSummonType {
@@ -1634,6 +1653,13 @@ func (s *Server) checkDeadTempSummon(ctx context.Context, motion *creatureMotion
 // skipped when the owner is offline.
 func (s *Server) expireTempSummonGuardian(ctx context.Context, motion *creatureMotion) {
 	if s == nil || motion == nil {
+		return
+	}
+	// A totem's expiry is Totem::UnSummon, not TempSummon::UnSummon:
+	// no SummonedCreatureDespawn event, and the owner/group/cooldown
+	// legs run (expireSessionNoSlotTotem).
+	if motion.IsTotem {
+		s.unsummonTotemMotion(ctx, motion)
 		return
 	}
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID

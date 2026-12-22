@@ -1232,7 +1232,8 @@ func (s *Server) recomputeCreatureMaxHealthPower(key creatureAuraKey, motion *cr
 // rage-gated aura moves slot 1, not slot 0. Callers must not hold auraMu
 // or motionMu.
 func (s *Server) recomputeCreatureHealthPowerOnAuraChange(key creatureAuraKey, motion *creatureMotion, halves auraHealthPowerHalves, apply bool) {
-	if s == nil || motion == nil || key.GUID == 0 {
+	if s == nil || motion == nil || key.GUID == 0 || motion.IsTotem {
+		// Totem::UpdateMaxHealth/UpdateMaxPower are no-ops (Totem.h:55-56).
 		return
 	}
 	// Folds read under auraMu only — never nested inside motionMu.
@@ -1477,6 +1478,10 @@ func (s *Server) petFoldedResistances(key creatureAuraKey, base [schoolCount]uin
 		return base
 	}
 	tm := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID)
+	if tm != nil && tm.IsTotem {
+		// Totem::UpdateResistances is a no-op (Totem.h:54).
+		return base
+	}
 	if tm == nil || motionIsPet(tm) {
 		if tm == nil {
 			return base
@@ -1755,6 +1760,13 @@ func (s *Server) creatureArmorFold(key creatureAuraKey, storedArmor float64) flo
 // time per the established convention. The stored armor is the no-aura
 // fallback base, so callers no longer need to gate on OwnerGUID themselves.
 func (s *Server) liveCreatureArmor(key creatureAuraKey, motion *creatureMotion, storedArmor float64) float64 {
+	if motion != nil && motion.IsTotem {
+		// Totem::UpdateArmor is a no-op (Totem.h:54): template armor stands.
+		if storedArmor < 0 {
+			return 0
+		}
+		return storedArmor
+	}
 	if motionIsPet(motion) {
 		return s.petFullArmor(key, motion)
 	}

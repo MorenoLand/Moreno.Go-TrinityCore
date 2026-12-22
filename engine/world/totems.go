@@ -721,23 +721,6 @@ func (s *session) totemDisplayForRace(ctx context.Context, slot uint8, entry uin
 	return uint32(model)
 }
 
-// totemTemplateFaction mirrors Creature::InitStats' template faction for
-// the totem entry; totems not in creature_template inherit the owner's
-// race faction (pets.go pattern).
-func (s *session) totemTemplateFaction(ctx context.Context, entry uint32) uint32 {
-	faction := uint32(0)
-	if s != nil && s.server != nil {
-		faction = s.server.raceFaction(s.player.Race)
-		if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-			var templateFaction int64
-			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(faction, 0) FROM creature_template WHERE entry = ?", entry).Scan(&templateFaction); err == nil && templateFaction > 0 {
-				faction = uint32(templateFaction)
-			}
-		}
-	}
-	return faction
-}
-
 // totemTemplateSpeeds mirrors the template walk/run rates carried into
 // buildCreatureUpdate (Object.cpp:337-345 order).
 func (s *session) totemTemplateSpeeds(ctx context.Context, entry uint32) (float32, float32) {
@@ -765,8 +748,20 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 		return
 	}
 
-	// Destroy existing totem in this slot
-	s.destroyTotem(slot)
+	// Spell::EffectSummonType folds SPELLMOD_DURATION into the summon
+	// duration before Map::SummonCreature (SpellEffects.cpp:2214-2216),
+	// so the modded value drives TotemCreated, m_duration and the
+	// lifecycle alike; the def table carries the unmodded DBC duration.
+	var creatingSpell wotlk.Spell
+	creatingSpellFound := false
+	if s.server != nil && s.server.Data != nil {
+		if spell, ok, err := s.server.Data.Spell(spellID); err == nil && ok {
+			creatingSpell, creatingSpellFound = spell, true
+			if modded := s.applySpellMod(spell, spellModDuration, int32(def.DurationMs)); modded > 0 {
+				def.DurationMs = uint32(modded)
+			}
+		}
+	}
 
 	var nextLow uint32
 	if s.server != nil {
@@ -776,16 +771,12 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 	}
 	totemGUID := creatureWorldGUID(nextLow, def.Entry)
 
-	s.player.TotemSlots[slot] = totemGUID
-
-	// Spell::EffectSummonType's TOTEM/LIGHTWELL arm (SpellEffects.cpp:2319-2342)
-	// falls through to the tail that logs the summon via
-	// ExecuteLogEffectSummonObject (SpellEffects.cpp:2400-2403).
-	s.sendSummonObjectLog(spellID, spellEffectSummon, totemGUID)
-
-	// Send SMSG_TOTEM_CREATED: Slot (u8), packed totem GUID, Duration
-	// (u32), creating SpellID (u32) — TotemPackets.cpp:27-30 writes the
-	// GUID packed (ObjectGuid), not as a fixed u64.
+	// Totem::InitStats sends SMSG_TOTEM_CREATED before the totem is
+	// added to the world and before the old same-slot totem is removed
+	// (Totem.cpp:74-85; the eviction rides TempSummon::InitStats via
+	// Minion::InitStats, after the packet). The summon log is the
+	// effect arm's tail, after InitSummon (SpellEffects.cpp:2400-2403),
+	// so it goes out below, after the create block and initial pulse.
 	resp := protocol.NewBuffer(17)
 	resp.WriteU8(slot)
 	resp.WritePackedGUID(totemGUID)
@@ -793,9 +784,16 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 	resp.WriteU32(def.SpellID)
 	_ = s.write(uint16(protocol.OpcodeSMSG_TOTEM_CREATED), resp.Bytes(), true)
 
+	// Destroy existing totem in this slot (TempSummon::InitStats slot
+	// eviction, after TotemCreated per above).
+	s.destroyTotem(slot)
+
+	s.player.TotemSlots[slot] = totemGUID
+
 	totemX, totemY, totemZ := s.player.X, s.player.Y, s.player.Z
-	if s.server != nil && s.server.Data != nil {
-		if spell, ok, err := s.server.Data.Spell(spellID); err == nil && ok {
+	if s.server != nil && s.server.Data != nil && creatingSpellFound {
+		spell := creatingSpell
+		{
 			if targetType, radiusIndex, found := totemSpellDestTarget(spell); found {
 				combatReach := s.player.CombatReach
 				if combatReach <= 0 {
@@ -855,18 +853,36 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 		s.server.activeTotems[s.playerGUID] = current
 		s.server.totemMu.Unlock()
 
-		// Spell::EffectSummonType's TOTEM arm (SpellEffects.cpp:2326-2341):
-		// Mana Tide Totem (16190) spawns with health at 10% of the caster's
-		// max health instead of the full effect damage.
-		totemHealth := uint32(100)
-		if spellID == 16190 && s.player.MaxHealth > 0 {
-			if pct := s.player.MaxHealth / 10; pct > 0 {
-				totemHealth = pct
-			}
-		}
 		// Register creature in creatureMotion
 		totemWalkRate, totemRunRate := s.totemTemplateSpeeds(ctx, def.Entry)
 		stats := s.server.loadCreatureStats(ctx, def.Entry)
+		// Health (SpellEffects.cpp:2293-2301): template health stands
+		// (Totem stat updates are no-ops, Totem.h:52-59), the summon
+		// effect's damage value overrides when nonzero, and Mana Tide
+		// (16190) replaces the damage with 10% of the caster's max
+		// health first — a zero result leaves the template value.
+		totemHealth := stats.MaxHealth
+		if totemHealth == 0 {
+			totemHealth = 100
+		}
+		damage := int32(0)
+		if creatingSpellFound {
+			for _, eff := range creatingSpell.Effects {
+				if eff.Effect == spellEffectSummon {
+					damage = eff.CalcValueForLevel(creatingSpell, uint32(s.player.Level))
+					break
+				}
+			}
+		}
+		if spellID == 16190 {
+			damage = int32(s.player.MaxHealth) * 10 / 100
+		}
+		if damage > 0 {
+			totemHealth = uint32(damage)
+		}
+		// Minion::InitStats stamps the owner's current faction
+		// (TemporarySummon.cpp:350-356), not the template faction.
+		ownerFaction := s.effectiveFactionTemplate(s.player.Race)
 		s.server.motionMu.Lock()
 		s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID] = &creatureMotion{
 			Speed: creatureWalkVelocity(float64(totemWalkRate)), RunSpeed: creatureRunVelocity(float64(totemRunRate)),
@@ -895,10 +911,14 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			// (TemporarySummon.cpp:341-360) returns before SetMinion,
 			// so a bot totem correctly keeps the template-faction
 			// seed the funnel now stamps.
-			OwnerGUID:     s.playerGUID,
-			UnitFlags:     unitFlagPlayerControlled,
-			PVPFlags:      s.player.PVPFlags,
-			PVPFlagsKnown: true,
+			OwnerGUID:       s.playerGUID,
+			CreatedByGUID:   s.playerGUID,
+			Faction:         ownerFaction,
+			ReactState:      creatureReactPassive,
+			ReactStateKnown: true,
+			UnitFlags:       unitFlagPlayerControlled,
+			PVPFlags:        s.player.PVPFlags,
+			PVPFlagsKnown:   true,
 		}
 		seedCreatureSpeedBanks(s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID])
 		s.server.motionMu.Unlock()
@@ -930,11 +950,12 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			Z:              totemZ,
 			Orientation:    s.player.Orientation,
 			Model:          s.totemDisplayForRace(ctx, slot, def.Entry),
-			Faction:        s.totemTemplateFaction(ctx, def.Entry),
+			Faction:        ownerFaction,
 			Level:          maxUint32(uint32(s.player.Level), 1),
 			Health:         totemHealth,
 			MaxHealth:      totemHealth,
 			CreatedBySpell: def.SpellID,
+			CreatedByGUID:  s.playerGUID,
 			OwnerGUID:      s.playerGUID,
 			PhaseMask:      s.currentPlayerPhaseMask(),
 			// SetMinion PvP-byte copy (Unit.cpp:6089-6090) on the
@@ -942,7 +963,7 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 			Bytes2:        uint32(s.player.PVPFlags) << 8,
 			pvpFlagsKnown: true,
 		}
-		spawn.UnitFlags = stats.UnitFlags
+		spawn.UnitFlags = stats.UnitFlags | unitFlagPlayerControlled
 		spawn.FlagsExtra, spawn.TypeFlags = stats.FlagsExtra, stats.TypeFlags
 		spawn.BoundingRadius = stats.BoundingRadius
 		spawn.CombatReach = stats.CombatReach
@@ -958,8 +979,18 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 		}
 	}
 
-	// Apply immediate initial pulse
+	// SetMinion add-arm (Unit.cpp:6098-6102): a creating spell that
+	// starts its cooldown on event parks the owner's infinity (onHold)
+	// entry while the totem lives; destroyTotemGUID releases it.
+	if creatingSpellFound && s.server != nil && s.server.spellIsCooldownStartedOnEvent(creatingSpell) {
+		s.startSpellCooldownOnHold(ctx, creatingSpell, 0)
+	}
+
+	// Apply immediate initial pulse (Totem::InitSummon twin)
 	s.executeTotemPulse(ctx, def, totem)
+
+	// ExecuteLogEffectSummonObject tail (SpellEffects.cpp:2400-2403).
+	s.sendSummonObjectLog(spellID, spellEffectSummon, totemGUID)
 
 	// Glyph of Totem of Wrath (spell_shaman.cpp
 	// spell_sha_glyph_of_totem_of_wrath): the glyph aura (63280) procs on
@@ -1100,34 +1131,40 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 	totemHealth := uint32(100)
 	if v := eff.CalcValueForLevel(spell, uint32(s.player.Level)); v > 0 {
 		totemHealth = uint32(v)
+	} else if stats := s.server.loadCreatureStats(ctx, entry); stats.MaxHealth > 0 {
+		// No effect damage: template health stands (SpellEffects.cpp:2297).
+		totemHealth = stats.MaxHealth
 	}
-	totemFaction := s.totemTemplateFaction(ctx, entry)
+	totemFaction := s.effectiveFactionTemplate(s.player.Race) // Minion::InitStats owner faction stamp
 	totemWalkRate, totemRunRate := s.totemTemplateSpeeds(ctx, entry)
 	stats := s.server.loadCreatureStats(ctx, entry)
 	s.server.motionMu.Lock()
 	s.server.motionMapLocked(s.player.Map, s.player.InstanceID)[totemGUID] = &creatureMotion{
 		Speed: creatureWalkVelocity(float64(totemWalkRate)), RunSpeed: creatureRunVelocity(float64(totemRunRate)),
 		BaseWalkRate: totemWalkRate, BaseRunRate: totemRunRate,
-		GUID:         totemGUID,
-		Entry:        entry,
-		CreatureType: stats.CreatureType,
-		IsTotem:      true,
-		Map:          s.player.Map,
-		InstanceID:   s.player.InstanceID,
-		HomeX:        totemX,
-		HomeY:        totemY,
-		HomeZ:        totemZ,
-		HomeO:        s.player.Orientation,
-		X:            totemX,
-		Y:            totemY,
-		Z:            totemZ,
-		Orientation:  s.player.Orientation,
-		Health:       totemHealth,
-		MaxHealth:    totemHealth,
-		Level:        maxUint32(uint32(s.player.Level), 1),
-		Faction:      totemFaction,
-		OwnerGUID:    s.playerGUID,
-		UnitFlags:    unitFlagPlayerControlled,
+		GUID:            totemGUID,
+		Entry:           entry,
+		CreatureType:    stats.CreatureType,
+		IsTotem:         true,
+		Map:             s.player.Map,
+		InstanceID:      s.player.InstanceID,
+		HomeX:           totemX,
+		HomeY:           totemY,
+		HomeZ:           totemZ,
+		HomeO:           s.player.Orientation,
+		X:               totemX,
+		Y:               totemY,
+		Z:               totemZ,
+		Orientation:     s.player.Orientation,
+		Health:          totemHealth,
+		MaxHealth:       totemHealth,
+		Level:           maxUint32(uint32(s.player.Level), 1),
+		Faction:         totemFaction,
+		OwnerGUID:       s.playerGUID,
+		CreatedByGUID:   s.playerGUID,
+		ReactState:      creatureReactPassive,
+		ReactStateKnown: true,
+		UnitFlags:       unitFlagPlayerControlled,
 		// SetMinion whole-PvP-byte copy from the player owner
 		// (Unit.cpp:6089-6090), as on the slotted summonTotem path.
 		PVPFlags:      s.player.PVPFlags,
@@ -1154,17 +1191,18 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		Z:              totemZ,
 		Orientation:    s.player.Orientation,
 		Model:          s.totemDisplayForRace(ctx, 255, entry),
-		Faction:        s.totemTemplateFaction(ctx, entry),
+		Faction:        totemFaction,
 		Level:          maxUint32(uint32(s.player.Level), 1),
 		Health:         totemHealth,
 		MaxHealth:      totemHealth,
 		CreatedBySpell: spell.ID,
+		CreatedByGUID:  s.playerGUID,
 		OwnerGUID:      s.playerGUID,
 		PhaseMask:      s.currentPlayerPhaseMask(),
 		Bytes2:         uint32(s.player.PVPFlags) << 8,
 		pvpFlagsKnown:  true,
 	}
-	spawn.UnitFlags = stats.UnitFlags
+	spawn.UnitFlags = stats.UnitFlags | unitFlagPlayerControlled
 	spawn.FlagsExtra, spawn.TypeFlags = stats.FlagsExtra, stats.TypeFlags
 	spawn.BoundingRadius = stats.BoundingRadius
 	spawn.CombatReach = stats.CombatReach
@@ -1178,11 +1216,74 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 				return creatureCreatePacketForObserver(ctx, spawn, observer)
 			})
 	}
+	if s.server.spellIsCooldownStartedOnEvent(spell) {
+		s.startSpellCooldownOnHold(ctx, spell, 0)
+	}
+	// Totem::InitSummon (Totem.cpp:111-121) after AddToMap.
+	if m := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, totemGUID); m != nil {
+		s.server.totemInitSummon(ctx, m)
+	}
 	srv, mapID, instanceID := s.server, s.player.Map, s.player.InstanceID
 	go func() {
 		time.Sleep(time.Duration(durationMs) * time.Millisecond)
 		srv.expireSessionNoSlotTotem(mapID, instanceID, totemGUID)
 	}()
+}
+
+// totemTemplateSpell reads Totem::GetSpell(slot) (Totem.h:47): the
+// creature_template_spell row at the given index, 0 when absent.
+func (s *Server) totemTemplateSpell(ctx context.Context, entry uint32, index int) uint32 {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || entry == 0 {
+		return 0
+	}
+	var spellID int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT Spell FROM creature_template_spell WHERE CreatureID = ? AND `Index` = ?", entry, index).Scan(&spellID); err != nil || spellID <= 0 {
+		return 0
+	}
+	return uint32(spellID)
+}
+
+// totemInitSummon is Totem::InitSummon (Totem.cpp:111-121) for the
+// creature/bot/no-slot paths (the slotted player path models it with
+// the initial pulse): a passive totem (template spell1 has no cast
+// time, Totem.cpp:97-100) triggered-casts spell1 on itself, and
+// spell2 is triggered-cast unconditionally. Totem::InitSummon does
+// not chain TempSummon::InitSummon, so no JustSummoned hooks fire here.
+func (s *Server) totemInitSummon(ctx context.Context, motion *creatureMotion) {
+	if s == nil || motion == nil {
+		return
+	}
+	if spellID := s.totemTemplateSpell(ctx, motion.Entry, 0); spellID != 0 {
+		active := false
+		if s.Data != nil {
+			if spell, found, err := s.Data.Spell(spellID); err == nil && found && s.aiSpellCastTimeMs(spell) > 0 {
+				active = true
+			}
+		}
+		if !active {
+			s.castCreatureSpellTriggered(ctx, motion, spellID, motion.GUID)
+		}
+	}
+	if spellID := s.totemTemplateSpell(ctx, motion.Entry, 1); spellID != 0 {
+		s.castCreatureSpellTriggered(ctx, motion, spellID, motion.GUID)
+	}
+}
+
+// unsummonTotemMotion routes a dead/expired totem motion through
+// Totem::UnSummon: a slotted player totem through destroyTotemGUID
+// (slot/buff/cooldown legs), every other shape (no-slot, creature,
+// bot, lightwell) through expireSessionNoSlotTotem's server-side legs.
+func (s *Server) unsummonTotemMotion(ctx context.Context, motion *creatureMotion) {
+	if s == nil || motion == nil {
+		return
+	}
+	if os := s.findSessionByGUID(motion.OwnerGUID); os != nil && os.player != nil {
+		if slot := os.totemSlotForGUID(motion.GUID); slot >= 0 {
+			os.destroyTotemGUID(uint8(slot), motion.GUID)
+			return
+		}
+	}
+	s.expireSessionNoSlotTotem(motion.Map, motion.InstanceID, motion.GUID)
 }
 
 // expireSessionNoSlotTotem is the Totem::UnSummon twin (Totem.cpp:122-162)
@@ -1193,19 +1294,30 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 // even after the owner's session is gone.
 // cascadeTotemMinions is the SetMinion remove-arm totem leg
 // (Unit.cpp:6121-6134): removing a totem RemoveAllMinionsByEntry for
-// every SPELL_EFFECT_SUMMON MiscValue in the totem's creating spell,
-// so an elemental totem's death unsummons the elemental.
-func (s *Server) cascadeTotemMinions(ctx context.Context, mapID, instanceID uint32, ownerGUID uint64, creatingSpellID uint32) {
-	if s == nil || ownerGUID == 0 || creatingSpellID == 0 || s.Data == nil {
+// every SPELL_EFFECT_SUMMON MiscValue in the totem's GetSpell()
+// (template spell1, e.g. the elemental-summon cast — not the creating
+// spell, whose summon MiscValue is the totem entry itself), so an
+// elemental totem's death unsummons the elemental. The totem GUID is
+// swept as an owner too: Go's creature-cast summon stamps the totem
+// as the elemental's owner where C++ chains it to the player.
+func (s *Server) cascadeTotemMinions(ctx context.Context, mapID, instanceID uint32, ownerGUID, totemGUID uint64, totemEntry uint32) {
+	if s == nil || ownerGUID == 0 || s.Data == nil {
 		return
 	}
-	spell, found, err := s.Data.Spell(creatingSpellID)
+	spellID := s.totemTemplateSpell(ctx, totemEntry, 0)
+	if spellID == 0 {
+		return
+	}
+	spell, found, err := s.Data.Spell(spellID)
 	if err != nil || !found {
 		return
 	}
 	for _, eff := range spell.Effects {
 		if eff.Effect == spellEffectSummon && eff.MiscValue > 0 {
 			s.removeAllMinionsByEntry(ctx, mapID, instanceID, ownerGUID, uint32(eff.MiscValue))
+			if totemGUID != 0 && totemGUID != ownerGUID {
+				s.removeAllMinionsByEntry(ctx, mapID, instanceID, totemGUID, uint32(eff.MiscValue))
+			}
 		}
 	}
 }
@@ -1230,28 +1342,76 @@ func (s *Server) expireSessionNoSlotTotem(mapID, instanceID uint32, guid uint64)
 	s.totemMu.RLock()
 	creatingSpellID := s.creatureTotemGUIDs[guid]
 	s.totemMu.RUnlock()
-	s.cascadeTotemMinions(context.Background(), mapID, instanceID, motion.OwnerGUID, creatingSpellID)
+	s.cascadeTotemMinions(context.Background(), mapID, instanceID, motion.OwnerGUID, guid, motion.Entry)
 	s.unregisterCreatureTotemGUID(guid)
 	s.clearCreatureAuras(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: guid})
-	// Totem::UnSummon (Totem.cpp:148-152): a player owner gets
-	// SMSG_COOLDOWN_EVENT for the creating spell (carried in the
-	// creature-totem registry, registerCreatureTotemGUIDSpell) —
-	// packet-only, startCooldown=false, the destroyTotemGUID leg
-	// for the no-slot path. A creature owner has no session and
-	// takes no packet, the C++ ToPlayer gate.
-	if creatingSpellID != 0 && motion.OwnerGUID != 0 {
+	// Player-owner legs (Totem.cpp:143-167): the totem's GetSpell()
+	// aura leaves the owner and same-subgroup party members, the
+	// sentry aura comes off, auto-repeat cancels, and the creating
+	// spell's cooldown event fires packet-only (startCooldown=false),
+	// with the SetMinion remove-arm on-event release after it
+	// (Unit.cpp:6137-6142). A creature owner has no session and
+	// takes none of these, the C++ ToPlayer gate; a bot totem's
+	// owner is the master player, so the legs run for it.
+	if motion.OwnerGUID != 0 {
 		if os := s.findSessionByGUID(motion.OwnerGUID); os != nil && os.player != nil {
-			_ = os.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(os.playerGUID, creatingSpellID), true)
+			if spellID := s.totemTemplateSpell(context.Background(), motion.Entry, 0); spellID != 0 {
+				os.removeAuraFromCaster(spellID, guid)
+				if os.groupID != 0 {
+					s.sessionsMu.RLock()
+					var doomed []*session
+					for other := range s.sessions {
+						if other != nil && other != os && other.worldReady.Load() && other.player != nil &&
+							other.groupID == os.groupID && os.sameSubGroupAs(other) &&
+							other.player.Map == os.player.Map && other.player.InstanceID == os.player.InstanceID {
+							doomed = append(doomed, other)
+						}
+					}
+					s.sessionsMu.RUnlock()
+					for _, other := range doomed {
+						other.removeAuraFromCaster(spellID, guid)
+					}
+				}
+				os.removeTotemCasterSpellAuras(guid, spellID)
+			}
+			if motion.Entry == 3968 {
+				os.removeAura(6495)
+			}
+			os.sendAutoRepeatCancel(guid)
+			if creatingSpellID != 0 {
+				_ = os.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(os.playerGUID, creatingSpellID), true)
+				if s.Data != nil {
+					if creating, found, err := s.Data.Spell(creatingSpellID); err == nil && found && s.spellIsCooldownStartedOnEvent(creating) {
+						os.sendSpellCooldownEvent(creating)
+					}
+				}
+			}
 		}
 	}
 	destroyBuf := protocol.NewBuffer(9)
 	destroyBuf.WriteU64(guid)
-	destroyBuf.WriteU8(0)
+	// Totem::UnSummon setDeathState(DEAD) precedes the remove list
+	// (Totem.cpp:169-170), so the destroy carries onDeath=1.
+	destroyBuf.WriteU8(1)
 	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes(), mapID, instanceID, tx, ty, tz, motion.PhaseMask)
 	// Eluna WORLD_EVENT_ON_DELETE_CREATURE (31): this is the
 	// Totem::UnSummon twin (Totem.cpp:122-162, AddObjectToRemoveList
 	// at :180), so the totem creature's delete queues on expiry.
 	s.fireServerDeleteCreature(context.Background(), motion)
+}
+
+// sessionHasTotemAura reports a live aura of spellID cast by this
+// totem on the session, so the buff/debuff ticker re-apply below
+// only fills missing applications (area-aura FillTargetMap) instead
+// of refreshing durations and re-firing apply arms every pulse.
+func sessionHasTotemAura(sess *session, spellID uint32, totemGUID uint64) bool {
+	if sess == nil {
+		return false
+	}
+	sess.castMu.Lock()
+	defer sess.castMu.Unlock()
+	aura := sess.activeAuras[spellID]
+	return aura != nil && !aura.Stopped && aura.CasterGUID == totemGUID
 }
 
 func (s *session) executeTotemPulse(ctx context.Context, def TotemDef, totem *activeTotem) {
@@ -1284,7 +1444,8 @@ func (s *session) executeTotemPulse(ctx context.Context, def TotemDef, totem *ac
 			// owner who walks out of range loses it to the sweep below
 			// instead of being re-applied unconditionally each pulse.
 			if s.player.Map == totem.Map && s.player.InstanceID == totem.InstanceID &&
-				totemWithinAreaRange(s.player.X, s.player.Y, s.player.Z, totem.X, totem.Y, totem.Z, float64(def.Radius)) {
+				totemWithinAreaRange(s.player.X, s.player.Y, s.player.Z, totem.X, totem.Y, totem.Z, float64(def.Radius)) &&
+				!sessionHasTotemAura(s, def.BuffSpell, totem.TotemGUID) {
 				s.applyAuraFromCaster(def.BuffSpell, 1800000, totem.TotemGUID, ownerLevel, 0, nil, false, false, 0)
 			}
 			// Apply to nearby party members
@@ -1300,7 +1461,9 @@ func (s *session) executeTotemPulse(ctx context.Context, def TotemDef, totem *ac
 				}
 				s.server.sessionsMu.RUnlock()
 				for _, other := range buffTargets {
-					other.applyAuraFromCaster(def.BuffSpell, 1800000, totem.TotemGUID, ownerLevel, 0, nil, false, false, 0)
+					if !sessionHasTotemAura(other, def.BuffSpell, totem.TotemGUID) {
+						other.applyAuraFromCaster(def.BuffSpell, 1800000, totem.TotemGUID, ownerLevel, 0, nil, false, false, 0)
+					}
 				}
 			}
 		}
@@ -1350,7 +1513,9 @@ func (s *session) executeTotemPulse(ctx context.Context, def TotemDef, totem *ac
 				}
 				s.server.sessionsMu.RUnlock()
 				for _, other := range debuffTargets {
-					other.applyAuraFromCaster(def.DebuffSpell, totem.DurationMs, totem.TotemGUID, ownerLevel, 0, nil, false, false, 0)
+					if !sessionHasTotemAura(other, def.DebuffSpell, totem.TotemGUID) {
+						other.applyAuraFromCaster(def.DebuffSpell, totem.DurationMs, totem.TotemGUID, ownerLevel, 0, nil, false, false, 0)
+					}
 				}
 			}
 		}
@@ -2093,16 +2258,26 @@ func (s *session) runTotemLifecycle(def TotemDef, totem *activeTotem) {
 				s.destroyTotemGUID(def.SlotID, totem.TotemGUID)
 				return
 			}
-			// Totem::InitSummon applies the passive buff once at summon
-			// (Totem.cpp:113-117); TotemAI::UpdateAI returns early for
-			// non-active totems, so C++ never re-applies it. The immediate
-			// pulse at spawn is the InitSummon twin — skipping the buff here
-			// avoids resetting the aura duration, re-firing the apply arms,
-			// and re-sending the aura update every PulseSecs (and keeps a
-			// dispelled buff dispelled, as in C++).
-			if def.PulseType == TotemPulseBuff {
-				continue
+			// Totem::Update (Totem.cpp:55-67): a dead owner or a dead
+			// totem unsummons on the next update, ahead of the duration
+			// arm. The kill funnel reaps a killed totem immediately
+			// (checkDeadTempSummon totem leg); this is the backstop for
+			// deaths outside that funnel.
+			if s.player.Health == 0 {
+				s.destroyTotemGUID(def.SlotID, totem.TotemGUID)
+				return
 			}
+			if s.server != nil {
+				if m := s.server.findCreatureMotion(totem.Map, totem.InstanceID, totem.TotemGUID); m == nil || m.Health == 0 {
+					s.destroyTotemGUID(def.SlotID, totem.TotemGUID)
+					return
+				}
+			}
+			// Buff totems pulse too: the C++ area aura's FillTargetMap
+			// re-selects targets periodically, so late entrants gain
+			// the buff and leavers drop it (the sweeps in the pulse).
+			// The apply arms fill only missing applications, so no
+			// duration refresh or apply-arm re-fire rides the ticker.
 			s.executeTotemPulse(context.Background(), def, totem)
 		}
 	}
@@ -2532,6 +2707,25 @@ func (srv *Server) registerBotTotem(totemGUID, ownerGUID, botGUID uint64, slot i
 	return prev
 }
 
+// botTotemGUIDSet snapshots the live bot-totem GUIDs for the
+// controlled-set exclusions (bot totems sit outside the master's
+// m_Controlled list, TemporarySummon.cpp:341-360).
+func (srv *Server) botTotemGUIDSet() map[uint64]bool {
+	if srv == nil {
+		return nil
+	}
+	srv.totemMu.RLock()
+	defer srv.totemMu.RUnlock()
+	if len(srv.botTotems) == 0 {
+		return nil
+	}
+	out := make(map[uint64]bool, len(srv.botTotems))
+	for guid := range srv.botTotems {
+		out[guid] = true
+	}
+	return out
+}
+
 // botTotemOwnerGUID returns the master player GUID owning a bot
 // totem, or 0 for any other GUID.
 func (srv *Server) botTotemOwnerGUID(totemGUID uint64) uint64 {
@@ -2623,6 +2817,7 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 	var creatingSpellID uint32
 	var totemEntry uint32
 	var mapID, instanceID uint32
+	var motion *creatureMotion
 	matched := false
 
 	if s.server != nil {
@@ -2652,6 +2847,7 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 
 		if totemGUID != 0 {
 			s.server.motionMu.Lock()
+			motion = s.server.motionMapLocked(mapID, instanceID)[totemGUID]
 			delete(s.server.motionMapLocked(mapID, instanceID), totemGUID)
 			s.server.motionMu.Unlock()
 		}
@@ -2663,8 +2859,21 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 	if s.player != nil {
 		s.player.TotemSlots[slotID] = 0
 	}
+	// Remove-list teardown (Totem.cpp:131 CombatStop, :132 self-aura
+	// removal, :180 AddObjectToRemoveList -> CleanupBeforeRemoveFromMap
+	// Unit.cpp:9826-9847): interrupt the totem's cast, clear its own
+	// auras (stoneclaw absorb, foreign debuffs), and drop attacker /
+	// threat / combo references to it. The delete-creature event
+	// fires at the tail, after the destroy broadcast.
+	if motion != nil && s.server != nil {
+		s.server.interruptCreatureCastsOnRemove(motion)
+		s.server.clearCreatureAuras(creatureAuraKey{Map: mapID, InstanceID: instanceID, GUID: totemGUID})
+		s.server.removeCreatureAttackers(mapID, instanceID, totemGUID)
+		s.server.removeThreatVictimFromAllLists(mapID, instanceID, totemGUID)
+		s.server.clearCreatureComboPoints(motion)
+	}
 	if totemGUID != 0 && s.server != nil {
-		s.server.cascadeTotemMinions(context.Background(), mapID, instanceID, s.playerGUID, creatingSpellID)
+		s.server.cascadeTotemMinions(context.Background(), mapID, instanceID, s.playerGUID, totemGUID, totemEntry)
 	}
 
 	if buffSpell > 0 && s.player != nil {
@@ -2690,18 +2899,15 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 		}
 	}
 
-	// Totem::UnSummon (Totem.cpp:150-162): the totem's aura leaves every
-	// party member in the same map and subgroup too — the C++ sweep has no
-	// radius gate (only the pulse application does), so the removal keys on
-	// group + map/instance only. Go has no subgroup model; groupID is the
-	// equivalent. Previously only the owner's buff was dropped, leaving
-	// party members' 30-minute buff auras dangling after the totem died.
+	// Totem::UnSummon (Totem.cpp:158-167): the totem's aura leaves every
+	// party member in the same subgroup and map too — the C++ sweep has
+	// no radius gate (only the pulse application does).
 	if buffSpell > 0 && s.server != nil && s.groupID != 0 && s.player != nil {
 		s.server.sessionsMu.RLock()
 		var doomed []*session
 		for other := range s.server.sessions {
 			if other != nil && other != s && other.worldReady.Load() && other.player != nil &&
-				other.groupID == s.groupID &&
+				other.groupID == s.groupID && s.sameSubGroupAs(other) &&
 				other.player.Map == s.player.Map && other.player.InstanceID == s.player.InstanceID { // Totem.cpp:163: target->IsInMap(owner), anchored on the owner, not the totem
 				doomed = append(doomed, other)
 			}
@@ -2710,6 +2916,13 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 		for _, other := range doomed {
 			other.removeAuraFromCaster(buffSpell, totemGUID)
 		}
+	}
+	// Area-aura leave-world backstop (Unit.cpp:4249-4268): applications
+	// on members who left the group/subgroup/map since the pulse are
+	// outside the explicit sweep above; the caster-keyed sweep drops
+	// every remaining application of this totem's buff.
+	if buffSpell > 0 && totemGUID != 0 && s.server != nil {
+		s.removeTotemCasterSpellAuras(totemGUID, buffSpell)
 	}
 
 	// The enemy-debuff leg leaves with the totem: area-aura applications
@@ -2772,6 +2985,11 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 		}
 	}
 
+	// Totem.cpp:153: SendAutoRepeatCancel precedes the cooldown event.
+	if totemGUID != 0 {
+		s.sendAutoRepeatCancel(totemGUID)
+	}
+
 	// Totem::UnSummon (Totem.cpp:150-152): every totem unsummon — expiry,
 	// kill, replacement, manual destroy — sends SMSG_COOLDOWN_EVENT for
 	// the creating spell (startCooldown=false, server-side cooldowns
@@ -2791,36 +3009,40 @@ func (s *session) destroyTotemGUID(slotID uint8, expectedGUID uint64) {
 			}
 		}
 		_ = s.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(s.playerGUID, creatingSpellID), true)
+		// SetMinion remove-arm (Unit.cpp:6137-6142): a creating spell
+		// that starts its cooldown on event releases the parked onHold
+		// entry with startCooldown=true — a second event packet and
+		// the real cooldown starts. The packet-only event above is
+		// Totem::UnSummon's own (Totem.cpp:155-156).
+		if s.server != nil && s.server.Data != nil {
+			if creating, found, err := s.server.Data.Spell(creatingSpellID); err == nil && found && s.server.spellIsCooldownStartedOnEvent(creating) {
+				s.sendSpellCooldownEvent(creating)
+			}
+		}
 	}
 
-	// Send SMSG_TOTEM_CREATED with 0 duration to clear totem bar icon
-	// (packed zero GUID = single 0x00 mask byte, same parse as C++).
-	// C++ is a silent no-op on an empty slot (SpellHandler.cpp:591-594),
-	// so the clear packet only goes out when a totem was actually matched.
-	if matched {
-		resp := protocol.NewBuffer(17)
-		resp.WriteU8(slotID)
-		resp.WritePackedGUID(0)
-		resp.WriteU32(0)
-		resp.WriteU32(0)
-		_ = s.write(uint16(protocol.OpcodeSMSG_TOTEM_CREATED), resp.Bytes(), true)
-	}
-
-	// Totem::UnSummon (Totem.cpp:150-162) removes the totem from the world;
-	// the client's creature object goes away via the normal destroy path.
-	// destroyTotemGUID funnels every unsummon (expiry via runTotemLifecycle,
-	// kill, replacement, manual destroy).
-	// Totem.cpp:153: the unsummon also cancels the owner's auto-repeat for
-	// the totem itself, naming the totem's guid.
+	// No totem-bar clear packet: C++ sends SMSG_TOTEM_CREATED only on
+	// create (Totem.cpp:80-85); the client clears the slot from the
+	// destroy/cooldown path and the replacement's create packet, which
+	// summonTotem now sends before this unsummon (Totem.cpp:74).
+	// destroyTotemGUID funnels every unsummon (expiry via
+	// runTotemLifecycle, kill, replacement, manual destroy).
 	if totemGUID != 0 {
-		s.sendAutoRepeatCancel(totemGUID)
 		destroy := protocol.NewBuffer(9)
 		destroy.WriteU64(totemGUID)
-		destroy.WriteU8(0)
+		// setDeathState(DEAD) precedes the remove list
+		// (Totem.cpp:169-170): onDeath=1, the totem kill animation.
+		destroy.WriteU8(1)
 		_ = s.write(uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroy.Bytes(), true)
 		if s.server != nil {
 			s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroy.Bytes())
 		}
+	}
+	if motion != nil && s.server != nil {
+		// Eluna WORLD_EVENT_ON_DELETE_CREATURE (31) via
+		// AddObjectToRemoveList (Totem.cpp:180), as on the no-slot
+		// expiry path.
+		s.server.fireServerDeleteCreature(context.Background(), motion)
 	}
 }
 

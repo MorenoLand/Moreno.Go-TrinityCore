@@ -2778,6 +2778,20 @@ func creatureLiveDispelImmune(srv *Server, key creatureAuraKey, dispelType uint3
 // caster with casterLive true (the player-side friendlyOverride twin);
 // a nil caster with casterLive false keeps the C++ null-caster reading,
 // where only non-positive effects immunize.
+// isEntryCheckTargetType is the TARGET_CHECK_ENTRY target set
+// (SpellInfo.cpp target table): 7 UNIT_SRC_AREA_ENTRY, 8
+// UNIT_DEST_AREA_ENTRY, 38 UNIT_NEARBY_ENTRY, 40
+// GAMEOBJECT_NEARBY_ENTRY, 46 DEST_NEARBY_ENTRY, 60 UNIT_CONE_ENTRY,
+// 110 UNIT_CONE_ENTRY_110. Wider than isEntryAreaTargetType ({7,8}),
+// which governs area-target selection, not the immunity check type.
+func isEntryCheckTargetType(targetType uint32) bool {
+	switch targetType {
+	case 7, 8, 38, 40, 46, 60, 110:
+		return true
+	}
+	return false
+}
+
 func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.Spell, effIndex int, stats creatureStats, isTotem bool, caster *session, casterLive bool, friendly bool) bool {
 	if effIndex < 0 || effIndex >= len(spell.Effects) {
 		return false
@@ -2801,7 +2815,7 @@ func creatureImmuneToSpellEffect(srv *Server, key creatureAuraKey, spell wotlk.S
 	if isTotem {
 		if eff.Effect != spellEffectDummy && eff.Effect != spellEffectScriptEffect &&
 			spellIsPositive(spell) && eff.ImplicitTargetA != targetUnitCaster &&
-			!isEntryAreaTargetType(eff.ImplicitTargetA) &&
+			!isEntryCheckTargetType(eff.ImplicitTargetA) &&
 			spell.ID != sentryStoneclawSpellID && spell.ID != sentryBindSightSpellID {
 			return true
 		}
