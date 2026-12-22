@@ -6522,14 +6522,11 @@ func (s *Server) smartActionActivateGObject(ctx context.Context, motion *creatur
 		if !tgt.isGameObject {
 			continue
 		}
-		s.setGameObjectLootState(motion.Map, motion.InstanceID, tgt.guid, 1, invokerGUID)
-		s.useDoorOrButton(motion.Map, motion.InstanceID, tgt.guid, false, 0)
-		// GameObject::UseDoorOrButton (GameObject.cpp:1443) leaves the
-		// GO GO_ACTIVATED (loot state 2); useDoorOrButton records that
-		// state itself, so this write only re-asserts it to fire the
-		// GO_LOOT_STATE_CHANGED SmartAI event (SetLootState,
-		// GameObject.cpp:2371-2382), which the use path does not dispatch.
-		s.setGameObjectLootState(motion.Map, motion.InstanceID, tgt.guid, 2, invokerGUID)
+		// SetLootState(GO_READY) carries no unit (SmartScript.cpp:700);
+		// UseDoorOrButton's user is the invoker unit (:701), whose
+		// SetLootState(GO_ACTIVATED, user) leg useDoorOrButton dispatches.
+		s.setGameObjectLootState(motion.Map, motion.InstanceID, tgt.guid, 1, 0)
+		s.useDoorOrButton(motion.Map, motion.InstanceID, tgt.guid, false, 0, invokerGUID)
 	}
 }
 
@@ -7458,8 +7455,9 @@ func (s *Server) smartActionGOSetLootState(ctx context.Context, motion *creature
 		if !tgt.isGameObject {
 			continue
 		}
-		s.setGameObjectLootState(motion.Map, motion.InstanceID, tgt.guid, uint8(state), invokerGUID)
-		s.triggerGameObjectEvent(ctx, tgt.guid, scripting.GameObjectEventOnLootState, state)
+		// SetLootState(state) carries no unit (SmartScript.cpp:1904);
+		// the setter dispatches Eluna 9 + SmartAI 70 itself.
+		s.setGameObjectLootState(motion.Map, motion.InstanceID, tgt.guid, uint8(state), 0)
 	}
 }
 

@@ -382,7 +382,7 @@ func (s *Server) setDestructibleBuildingState(ctx context.Context, mapID, instan
 		if s.gameObjectState(mapID, instanceID, goGUID) == nil && s.materializeStaticGameObjectState(mapID, instanceID, goGUID) == nil {
 			return
 		}
-		s.smartProcessGOEvents(ctx, mapID, instanceID, goGUID, smartEventGOEventInform, 0, informEvent, 0)
+		s.gameObjectEventInform(ctx, mapID, instanceID, goGUID, informEvent, attackerGUID)
 	}
 }
 

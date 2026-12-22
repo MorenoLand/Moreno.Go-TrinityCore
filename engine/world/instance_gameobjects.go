@@ -158,7 +158,35 @@ func (s *Server) setGameObjectLootState(mapID, instanceID uint32, guid uint64, v
 	if !wrote {
 		return
 	}
+	s.fireGameObjectLootStateChanged(mapID, instanceID, guid, value, invokerGUID)
+}
+
+// fireGameObjectLootStateChanged is the OnLootStateChanged dispatch of
+// GameObject::SetLootState (GameObject.cpp:2379-2382): Eluna
+// GAMEOBJECT_EVENT_ON_LOOT_STATE_CHANGE (9) first, then the GO AI leg —
+// SmartGameObjectAI::OnLootStateChanged (SmartAI.cpp:1098-1101) as
+// SMART_EVENT_GO_LOOT_STATE_CHANGED (70) with the unit as invoker. Callers
+// that write LootState directly (useDoorOrButton, resetDoorOrButton, the
+// goober Use arm) fire it after their state-change leg, in C++ order.
+func (s *Server) fireGameObjectLootStateChanged(mapID, instanceID uint32, guid uint64, value uint8, invokerGUID uint64) {
+	s.triggerGameObjectEvent(context.Background(), guid, scripting.GameObjectEventOnLootState, uint32(value))
 	s.smartProcessGOEvents(context.Background(), mapID, instanceID, guid, smartEventGOLootStateChanged, invokerGUID, uint32(value), 0)
+}
+
+// gameObjectEventInform mirrors GameObject::EventInform
+// (GameObject.cpp:2131-2146): a zero event id informs nothing, then the
+// GO AI leg — SmartGameObjectAI::EventInform (SmartAI.cpp:1094-1095) as
+// SMART_EVENT_GO_EVENT_INFORM (71), which takes no invoker. The
+// ZoneScript::ProcessEvent leg (GameObject.cpp:2139-2140, instance-script
+// overrides) and the Battleground::ProcessEvent leg (:2142-2145, invoker
+// threaded for that leg) have no Go bridge and stay residual; this helper
+// is the single plug point for both.
+func (s *Server) gameObjectEventInform(ctx context.Context, mapID, instanceID uint32, guid uint64, eventID uint32, invokerGUID uint64) {
+	if s == nil || eventID == 0 {
+		return
+	}
+	_ = invokerGUID // BG ProcessEvent leg only; unmodeled (see above)
+	s.smartProcessGOEvents(ctx, mapID, instanceID, guid, smartEventGOEventInform, 0, eventID, 0)
 }
 
 // fireGameObjectDeleteStateEvents is the SetLootState(GO_NOT_READY) +
@@ -454,7 +482,7 @@ const (
 // ResetDoorOrButton. Shared by handleGameObjectUse (door and button share the
 // identical C++ Use arm: UseDoorOrButton(0, false, user)) and the DoLootRelease
 // door arm (LootHandler.cpp:281-285).
-func (s *Server) useDoorOrButton(mapID, instanceID uint32, guid uint64, alternative bool, delayMs uint32) {
+func (s *Server) useDoorOrButton(mapID, instanceID uint32, guid uint64, alternative bool, delayMs uint32, userGUID uint64) {
 	if s == nil {
 		return
 	}
@@ -487,6 +515,7 @@ func (s *Server) useDoorOrButton(mapID, instanceID uint32, guid uint64, alternat
 		return
 	}
 	entry := st.Entry
+	goType := st.Type
 	st.Flags |= goFlagInUse
 	// GameObject.cpp:1444: SetLootState(GO_ACTIVATED, user) — the
 	// loot-state half of the use; the flag is the client-visible
@@ -509,6 +538,9 @@ func (s *Server) useDoorOrButton(mapID, instanceID uint32, guid uint64, alternat
 	// GameObject::SetGoState (GameObject.cpp:2407), like
 	// setGameObjectStateInInstance.
 	s.triggerGameObjectEvent(context.Background(), guid, scripting.GameObjectEventOnGOStateChange, uint32(newState))
+	// SetLootState(GO_ACTIVATED, user) (GameObject.cpp:1443) fires
+	// OnLootStateChanged after SwitchDoorOrButton's state change.
+	s.fireGameObjectLootStateChanged(mapID, instanceID, guid, goLootStateActivated, userGUID)
 	// GameObject.cpp:1447 arms m_cooldownTime on every UseDoorOrButton,
 	// including the close-toggle branch, so the GO_ACTIVATED Update arm
 	// always fires ResetDoorOrButton (clears GO_FLAG_IN_USE, restores
@@ -516,12 +548,22 @@ func (s *Server) useDoorOrButton(mapID, instanceID uint32, guid uint64, alternat
 	// IN_USE forever and permanently unusable.
 	restoreMs := delayMs
 	if restoreMs == 0 {
-		if d := s.gameObjectAutoCloseDelay(entry); d > 0 {
+		if d := s.gameObjectAutoCloseDelay(entry, goType); d > 0 {
 			restoreMs = uint32(d / time.Millisecond)
 		}
 	}
 	if restoreMs > 0 {
 		s.scheduleGameObjectResetInInstance(mapID, instanceID, guid, time.Duration(restoreMs)*time.Millisecond, true)
+	} else {
+		// m_cooldownTime = 0 (GameObject.cpp:1445): a zero restore cancels
+		// any auto-close a previous use armed (reachable after a manual
+		// ResetDoorOrButton re-readied the door inside its window).
+		s.objectsMu.Lock()
+		if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil && st.AutoCloseTimer != nil {
+			st.AutoCloseTimer.Stop()
+			st.AutoCloseTimer = nil
+		}
+		s.objectsMu.Unlock()
 	}
 }
 
@@ -532,10 +574,11 @@ func (s *Server) useDoorOrButton(mapID, instanceID uint32, guid uint64, alternat
 // unit caster, and the player-only head arms (immunity, mounted, ClearMenus,
 // gossip hello — GameObject.cpp:1491-1505) sit inside `if (Player*)`, so a
 // creature user skips them; only the template-cooldown gate
-// (GameObject.cpp:1513-1518) and the type dispatch run. Door/button,
-// questgiver, trap and chair arms stay out: door/button already run through
-// useDoorOrButton on the other effect arms, and the rest are player-only in
-// C++ (GameObject.cpp:1520-1560).
+// (GameObject.cpp:1513-1518) and the type dispatch run. The arms with
+// no player-only gate run for a creature user too: door/button
+// (UseDoorOrButton), trap (GO casts on the user), goober and spellcaster
+// (user casts on themselves); questgiver/chair/camera/fishing/ritual/
+// meetingstone/flag/barber return on the non-player user in C++.
 func (s *Server) serverActivateGameObjectUse(ctx context.Context, m *creatureMotion, guid uint64) {
 	if s == nil || m == nil || guid == 0 {
 		return
@@ -556,8 +599,76 @@ func (s *Server) serverActivateGameObjectUse(ctx context.Context, m *creatureMot
 		return
 	}
 	switch goState.Type {
+	case GameObjectTypeDoor, GameObjectTypeButton:
+		s.useDoorOrButton(goState.Map, goState.InstanceID, guid, false, 0, m.GUID)
 	case GameObjectTypeGoober:
-		s.serverUseGooberGameObject(ctx, guid, entry, goState)
+		s.serverUseGooberGameObject(ctx, m, guid, entry, goState)
+	case GameObjectTypeTrap:
+		tpl := s.loadGameObjectTemplateData(ctx, entry)
+		if tpl[3] != 0 && m.GUID != 0 { // trap.spellId (data3), GO caster
+			if motion := s.syntheticGOMotion(goState.Map, goState.InstanceID, guid); motion != nil {
+				if motion.OwnerGUID == 0 {
+					if tpl[1] != 0 {
+						motion.Level = tpl[1]
+					} else {
+						motion.Level = m.Level
+					}
+					motion.LevelKnown = motion.Level > 0
+				}
+				s.castCreatureSpell(ctx, motion, tpl[3], m.GUID)
+			}
+		}
+		trapCD := tpl[5]
+		if trapCD == 0 {
+			trapCD = 4
+		}
+		s.objectsMu.Lock()
+		goState.CooldownUntilMS = time.Now().UnixMilli() + int64(trapCD)*1000
+		s.objectsMu.Unlock()
+		if tpl[4] == 1 { // type == 1: SetLootState(GO_JUST_DEACTIVATED)
+			s.objectsMu.Lock()
+			goState.LootState = goLootStateJustDeactivated
+			goState.LootStateSet = true
+			s.objectsMu.Unlock()
+			s.fireGameObjectLootStateChanged(goState.Map, goState.InstanceID, guid, goLootStateJustDeactivated, 0)
+			if goState.IsRuntimeSpawn || goState.OwnerGUID != 0 || goState.SpellID != 0 {
+				s.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, guid)
+			} else {
+				s.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, guid, true)
+				s.broadcastGameObjectDespawnInInstance(goState.Map, goState.InstanceID, guid)
+				s.scheduleGameObjectRespawn(goState)
+			}
+		}
+	case GameObjectTypeSpellCaster:
+		tpl := s.loadGameObjectTemplateData(ctx, entry)
+		// partyOnly (data2): the user must be a player in the owner's raid
+		// (GameObject.cpp:1910-1916) — a creature user never passes.
+		if tpl[2] != 0 {
+			return
+		}
+		// AddUse + charges exhaustion, the session arm's twin
+		// (GameObject.cpp:1919, GO_READY Update :686-692). The mounted-aura
+		// strip (GameObject.cpp:1918) has no creature-aura-by-type removal
+		// twin and stays out.
+		s.objectsMu.Lock()
+		goState.UseCount++
+		exhausted := tpl[1] != 0 && goState.UseCount >= tpl[1]
+		if exhausted {
+			goState.UseCount = 0
+		}
+		s.objectsMu.Unlock()
+		if tpl[0] != 0 && m.GUID != 0 { // spellcaster.spellId (data0), user on user
+			s.castCreatureSpell(ctx, m, tpl[0], m.GUID)
+		}
+		if exhausted {
+			if goState.IsRuntimeSpawn {
+				s.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, guid)
+			} else {
+				s.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, guid, true)
+				s.broadcastGameObjectDespawnInInstance(goState.Map, goState.InstanceID, guid)
+				s.scheduleGameObjectRespawn(goState)
+			}
+		}
 	}
 }
 
@@ -589,9 +700,9 @@ func (s *Server) admitServerGameObjectUse(entry uint32, goState *dynamicGameObje
 // serverGooberTemplateData carries the gameobject_template fields the
 // server-side goober arm reads (GameObjectData.h goober struct): data0
 // lockId, data3 autoCloseTime, data4 customAnim, data5 consumable,
-// data10 spellId.
+// data10 spellId, data12 linkedTrapId.
 type serverGooberTemplateData struct {
-	lockID, autoCloseTime, customAnim, consumable, spellID uint32
+	lockID, autoCloseTime, customAnim, consumable, spellID, linkedTrapID uint32
 }
 
 // loadServerGooberTemplate is the Server-level twin of the session
@@ -602,11 +713,11 @@ func (s *Server) loadServerGooberTemplate(ctx context.Context, entry uint32) ser
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return tpl
 	}
-	var lockID, autoCloseTime, customAnim, consumable, spellID int64
+	var lockID, autoCloseTime, customAnim, consumable, spellID, linkedTrapID int64
 	err := s.WorldStore.DB.QueryRowContext(ctx,
-		`SELECT COALESCE(Data0, 0), COALESCE(Data3, 0), COALESCE(Data4, 0), COALESCE(Data5, 0), COALESCE(Data10, 0)
+		`SELECT COALESCE(Data0, 0), COALESCE(Data3, 0), COALESCE(Data4, 0), COALESCE(Data5, 0), COALESCE(Data10, 0), COALESCE(Data12, 0)
 		FROM gameobject_template WHERE entry = ? LIMIT 1`, entry).
-		Scan(&lockID, &autoCloseTime, &customAnim, &consumable, &spellID)
+		Scan(&lockID, &autoCloseTime, &customAnim, &consumable, &spellID, &linkedTrapID)
 	if err != nil {
 		return tpl
 	}
@@ -615,6 +726,7 @@ func (s *Server) loadServerGooberTemplate(ctx context.Context, entry uint32) ser
 	tpl.customAnim = uint32(customAnim)
 	tpl.consumable = uint32(consumable)
 	tpl.spellID = uint32(spellID)
+	tpl.linkedTrapID = uint32(linkedTrapID)
 	return tpl
 }
 
@@ -622,15 +734,29 @@ func (s *Server) loadServerGooberTemplate(ctx context.Context, entry uint32) ser
 // useGooberGameObject (gameobjects.go:583) for a creature user:
 // GameObject::Use GAMEOBJECT_TYPE_GOOBER arm (GameObject.cpp:1630-1696).
 // The page, gossip, eventId, quest-gate and KillCreditGO legs sit inside
-// `if (Player*)` in C++ and never run for a creature user; the linked-trap
-// leg has no Go trap model (same as the session twin). What runs is the
-// state flip, the autoCloseTime re-arm, the reset schedule, and the
-// template-spell cast with the GO as caster (GameObject.cpp:2075-2097).
-func (s *Server) serverUseGooberGameObject(ctx context.Context, guid uint64, entry uint32, goState *dynamicGameObjectState) {
+// `if (Player*)` in C++ and never run for a creature user. What runs is
+// the linked trap on the user, IN_USE + GO_ACTIVATED, the state flip, the
+// autoCloseTime re-arm, the reset schedule, and the template-spell cast
+// with the GO as caster on the user (GameObject.cpp:2075-2097).
+func (s *Server) serverUseGooberGameObject(ctx context.Context, m *creatureMotion, guid uint64, entry uint32, goState *dynamicGameObjectState) {
 	if s == nil || goState == nil {
 		return
 	}
 	tpl := s.loadServerGooberTemplate(ctx, entry)
+	var userGUID uint64
+	var userLevel uint32
+	if m != nil {
+		userGUID, userLevel = m.GUID, m.Level
+	}
+	if userGUID != 0 {
+		s.triggerLinkedTrapGameObject(ctx, goState, tpl.linkedTrapID, userGUID, userLevel)
+	}
+	s.setGameObjectFlag(goState.Map, goState.InstanceID, guid, goFlagInUse)
+	s.objectsMu.Lock()
+	goState.LootState = goLootStateActivated
+	goState.LootStateSet = true
+	s.objectsMu.Unlock()
+	s.fireGameObjectLootStateChanged(goState.Map, goState.InstanceID, guid, goLootStateActivated, userGUID)
 	if tpl.customAnim != 0 {
 		s.broadcastGameObjectCustomAnimInInstance(goState.Map, goState.InstanceID, guid, uint32(goState.AnimProgress))
 	} else {
@@ -655,12 +781,17 @@ func (s *Server) serverUseGooberGameObject(ctx context.Context, guid uint64, ent
 		s.scheduleGameObjectResetInInstance(goState.Map, goState.InstanceID, guid, 0, false)
 	}
 	// GameObject::Use tail (GameObject.cpp:2093-2094): the GO casts the
-	// template spell on the user. The zero duration lets the GO-origin
-	// summon helper fall back to the spell's DurationIndex (its doc
-	// asserts 5 minutes for 24081); the helper stays silent with no
-	// Spell.dbc.
+	// template spell on the user. The Lua GO Use bridge carries no user
+	// GUID (minimal motion), so that leg keeps the GO-origin summon
+	// helper; a creature user takes the cast on themselves.
 	if tpl.spellID != 0 {
-		s.serverSummonFromGameObject(ctx, goState, tpl.spellID, 0)
+		if userGUID != 0 {
+			if motion := s.syntheticGOMotion(goState.Map, goState.InstanceID, guid); motion != nil {
+				s.castCreatureSpell(ctx, motion, tpl.spellID, userGUID)
+			}
+		} else {
+			s.serverSummonFromGameObject(ctx, goState, tpl.spellID, 0)
+		}
 	}
 }
 
@@ -921,15 +1052,32 @@ func (s *Server) gameObjectTemplateAddonFaction(entry uint32) uint32 {
 }
 
 // gameObjectAutoCloseDelay mirrors GameObjectTemplate::GetAutoCloseTime
-// (GameObjectData.h:535) for the door/button arms: data2, consumed as
-// milliseconds. Zero (or an unavailable DB/template) means no auto-close.
-func (s *Server) gameObjectAutoCloseDelay(entry uint32) time.Duration {
+// (GameObjectData.h:535-549): the per-type autoCloseTime field — door,
+// button and transport data2, goober data3, areadamage data5, trap data6,
+// every other type 0 — consumed as milliseconds. UseDoorOrButton is
+// callable on any GO (Lua/SmartAI), so reading data2 unconditionally armed
+// goobers/traps off the wrong column. Zero (or an unavailable
+// DB/template) means no auto-close.
+func (s *Server) gameObjectAutoCloseDelay(entry uint32, goType uint8) time.Duration {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0
+	}
+	column := ""
+	switch goType {
+	case GameObjectTypeDoor, GameObjectTypeButton, GameObjectTypeTransport:
+		column = "data2"
+	case GameObjectTypeGoober:
+		column = "data3"
+	case GameObjectTypeAreaDamage:
+		column = "data5"
+	case GameObjectTypeTrap:
+		column = "data6"
+	default:
 		return 0
 	}
 	var d int64
 	if err := s.WorldStore.DB.QueryRowContext(context.Background(),
-		`SELECT COALESCE(data2, 0) FROM gameobject_template WHERE entry = ? LIMIT 1`, entry).Scan(&d); err != nil || d <= 0 {
+		"SELECT COALESCE("+column+", 0) FROM gameobject_template WHERE entry = ? LIMIT 1", entry).Scan(&d); err != nil || d <= 0 {
 		return 0
 	}
 	return time.Duration(d) * time.Millisecond
@@ -1005,6 +1153,13 @@ func (s *Server) resetDoorOrButtonLocked(st *dynamicGameObjectState) (flags, byt
 		return 0, 0, 0, false
 	}
 	st.Flags &^= goFlagInUse
+	// m_cooldownTime = 0 (GameObject.cpp:1430): the reset cancels the
+	// armed auto-close; without this a manual reset inside the window
+	// left the timer to re-reset a later activation early.
+	if st.AutoCloseTimer != nil {
+		st.AutoCloseTimer.Stop()
+		st.AutoCloseTimer = nil
+	}
 	st.State = st.SpawnState
 	st.LootState = goLootStateReady
 	st.LootStateSet = true
@@ -1029,6 +1184,8 @@ func (s *Server) resetDoorOrButton(mapID, instanceID uint32, guid uint64) {
 	}
 	s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectFlags: flags, gameObjectBytes1: bytes1})
 	s.triggerGameObjectEvent(context.Background(), guid, scripting.GameObjectEventOnGOStateChange, uint32(newState))
+	// SetLootState(GO_JUST_DEACTIVATED) (GameObject.cpp:1429), no unit.
+	s.fireGameObjectLootStateChanged(mapID, instanceID, guid, goLootStateJustDeactivated, 0)
 }
 
 func (s *Server) scheduleGameObjectResetInInstance(mapID, instanceID uint32, guid uint64, delay time.Duration, restorePrev bool) {
@@ -1101,6 +1258,12 @@ func (s *Server) scheduleGameObjectResetInInstance(mapID, instanceID uint32, gui
 			// GAMEOBJECT_BYTES_1 dirty (GameObject.cpp:2407-2409), so the
 			// READY flip is broadcast like the door/button reset above.
 			current.State = GameObjectStateReady
+			// GO_ACTIVATED arm (GameObject.cpp:710-714): IN_USE drops and
+			// loot state walks JUST_DEACTIVATED -> READY (the events fire
+			// below, collapsed into this tick).
+			current.Flags &^= goFlagInUse
+			current.LootState = goLootStateReady
+			current.LootStateSet = true
 			bytes1 = uint32(current.State) | uint32(current.Type)<<8 | uint32(current.ArtKit)<<16 | uint32(current.AnimProgress)<<24
 			hasBytes1 = true
 		}
@@ -1115,8 +1278,73 @@ func (s *Server) scheduleGameObjectResetInInstance(mapID, instanceID uint32, gui
 		// Eluna GAMEOBJECT_EVENT_ON_GO_STATE_CHANGED (event 10), fired from
 		// GameObject::SetGoState (GameObject.cpp:2407).
 		s.triggerGameObjectEvent(context.Background(), guid, scripting.GameObjectEventOnGOStateChange, uint32(newState))
+		if restorePrev {
+			// The cooldown-expiry ResetDoorOrButton's
+			// SetLootState(GO_JUST_DEACTIVATED) leg (GameObject.cpp:1429).
+			s.fireGameObjectLootStateChanged(mapID, instanceID, guid, goLootStateJustDeactivated, 0)
+		} else {
+			// Goober chain: SetLootState(GO_JUST_DEACTIVATED)
+			// (GameObject.cpp:713) then SetLootState(GO_READY) (:816).
+			s.fireGameObjectLootStateChanged(mapID, instanceID, guid, goLootStateJustDeactivated, 0)
+			s.fireGameObjectLootStateChanged(mapID, instanceID, guid, goLootStateReady, 0)
+		}
 	})
 	s.objectsMu.Unlock()
+}
+
+// scheduleGameObjectRespawn arms the static-GO respawn timer of the
+// GO_JUST_DEACTIVATED Update arm (GameObject.cpp:832-859): after
+// m_respawnDelayTime (script override, else abs(spawntimesecs)) the GO
+// unhides and re-creates for standing observers. A zero delay stays
+// hidden, like C++'s !m_respawnDelayTime return. Callers hide + despawn-
+// anim first; summoned GOs delete instead and never reach here.
+func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
+	if s == nil || goState == nil {
+		return
+	}
+	var respawnDelay int64
+	if goState.RespawnDelaySet {
+		respawnDelay = int64(goState.RespawnDelaySec)
+	} else if s.WorldStore != nil && s.WorldStore.DB != nil {
+		_ = s.WorldStore.DB.QueryRowContext(context.Background(),
+			"SELECT COALESCE(spawntimesecs, 0) FROM gameobject WHERE guid = ? AND id = ? LIMIT 1",
+			goState.LowGUID, goState.Entry).Scan(&respawnDelay)
+		if respawnDelay < 0 {
+			respawnDelay = -respawnDelay
+		}
+	}
+	if respawnDelay <= 0 {
+		return
+	}
+	spawn := gameObjectSpawn{
+		GUID: goState.LowGUID, Entry: goState.Entry, Map: goState.Map,
+		X: goState.X, Y: goState.Y, Z: goState.Z, Orientation: goState.Orientation,
+		RotationX: dynLocalRotation(goState)[0], RotationY: dynLocalRotation(goState)[1],
+		RotationZ: dynLocalRotation(goState)[2], RotationW: dynLocalRotation(goState)[3],
+		State: goState.SpawnState, AnimProgress: goState.AnimProgress, ArtKit: goState.ArtKit,
+		Type: goState.Type, DisplayID: goState.DisplayID, Size: goState.Size,
+		Flags: goState.Flags, Faction: goState.Faction, PhaseMask: goState.PhaseMask,
+		ParentRotation: goState.ParentRotation,
+	}
+	mapID, instanceID, guid := goState.Map, goState.InstanceID, goState.GUID
+	time.AfterFunc(time.Duration(respawnDelay)*time.Second, func() {
+		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, false)
+		if s.gameObjectState(mapID, instanceID, guid) == nil {
+			return
+		}
+		s.objectsMu.Lock()
+		if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil {
+			st.LootState = goLootStateReady
+			st.LootStateSet = true
+			st.State = st.SpawnState
+		}
+		s.objectsMu.Unlock()
+		updates := protocol.NewUpdateData()
+		updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
+		if packet, err := updates.BuildPacket(0); err == nil && packet != nil {
+			s.broadcastToVisibleSetForGameObject(packet.Opcode, packet.Payload.Bytes(), mapID, instanceID, guid)
+		}
+	})
 }
 
 func (s *Server) setGameObjectHiddenInInstance(mapID, instanceID uint32, guid uint64, hidden bool) {
@@ -1350,6 +1578,37 @@ func (s *Server) broadcastGameObjectBytes1InInstance(mapID, instanceID uint32, g
 	if found {
 		s.broadcastGameObjectValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{gameObjectBytes1: bytes1})
 	}
+}
+
+// setGameObjectArtKit mirrors GameObject::SetGoArtKit (GameObject.cpp:1448):
+// byte 2 of GAMEOBJECT_BYTES_1 on the live GO, pushed as a values update. A
+// static DB spawn gains its live state on the write (the applyGameObjectFlag
+// materialization): the UseArtKit spell arms target static GOs, and the
+// previous live-state-only write dropped on the floor for exactly them. The
+// C++ spawn-data write (data->artKit, GameObject.cpp:1451-1453) has no Go
+// spawn-data store; the materialized record carries the kit for the GO's
+// live lifetime.
+func (s *Server) setGameObjectArtKit(mapID, instanceID uint32, guid uint64, kit uint8) {
+	if s == nil || guid == 0 {
+		return
+	}
+	s.objectsMu.Lock()
+	st := s.gameObjectStateLocked(mapID, instanceID, guid)
+	if st == nil {
+		s.objectsMu.Unlock()
+		if s.materializeStaticGameObjectState(mapID, instanceID, guid) == nil {
+			return
+		}
+		s.objectsMu.Lock()
+		st = s.gameObjectStateLocked(mapID, instanceID, guid)
+		if st == nil {
+			s.objectsMu.Unlock()
+			return
+		}
+	}
+	st.ArtKit = kit
+	s.objectsMu.Unlock()
+	s.broadcastGameObjectBytes1InInstance(mapID, instanceID, guid)
 }
 
 // applyGameObjectFlag mirrors GameObject::ApplyModFlag(GAMEOBJECT_FLAGS, flag,

@@ -10014,13 +10014,12 @@ func (s *Server) creatureEffectActivateObjectMasked(ctx context.Context, m *crea
 		case action >= goActionAnimateCustom0 && action <= goActionAnimateCustom3:
 			s.broadcastGameObjectCustomAnimInInstance(m.Map, m.InstanceID, goGUID, action-goActionAnimateCustom0)
 		case action == goActionDisturb || action == goActionOpen:
-			if owner := s.creatureCasterOwnerSession(m); owner != nil {
-				owner.activateGameObjectUse(ctx, goGUID)
-			} else {
-				s.serverActivateGameObjectUse(ctx, m, goGUID)
-			}
+			// GameObject::Use(unitCaster): the creature is the user even
+			// when it has an owner session — player head arms and
+			// player-only arms never run (GameObject.cpp:1491-1506).
+			s.serverActivateGameObjectUse(ctx, m, goGUID)
 		case action == goActionOpenAndUnlock:
-			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, false, 0)
+			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, false, 0, m.GUID)
 			s.applyGameObjectFlag(m.Map, m.InstanceID, goGUID, goFlagLocked, false)
 		case action == goActionUnlock:
 			s.applyGameObjectFlag(m.Map, m.InstanceID, goGUID, goFlagLocked, false)
@@ -10038,7 +10037,7 @@ func (s *Server) creatureEffectActivateObjectMasked(ctx context.Context, m *crea
 			s.resetDoorOrButton(m.Map, m.InstanceID, goGUID)
 			s.applyGameObjectFlag(m.Map, m.InstanceID, goGUID, goFlagLocked, true)
 		case action == goActionDestroy:
-			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, true, 0)
+			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, true, 0, m.GUID)
 		case action >= goActionUseArtKit0 && action <= goActionUseArtKit3:
 			s.creatureActivateObjectArtKit(ctx, m, goGUID, action-goActionUseArtKit0)
 		}
@@ -10055,13 +10054,12 @@ func (s *Server) creatureEffectActivateObject(ctx context.Context, m *creatureMo
 		case action >= goActionAnimateCustom0 && action <= goActionAnimateCustom3:
 			s.broadcastGameObjectCustomAnimInInstance(m.Map, m.InstanceID, goGUID, action-goActionAnimateCustom0)
 		case action == goActionDisturb || action == goActionOpen:
-			if owner := s.creatureCasterOwnerSession(m); owner != nil {
-				owner.activateGameObjectUse(ctx, goGUID)
-			} else {
-				s.serverActivateGameObjectUse(ctx, m, goGUID)
-			}
+			// GameObject::Use(unitCaster): the creature is the user even
+			// when it has an owner session — player head arms and
+			// player-only arms never run (GameObject.cpp:1491-1506).
+			s.serverActivateGameObjectUse(ctx, m, goGUID)
 		case action == goActionOpenAndUnlock:
-			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, false, 0)
+			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, false, 0, m.GUID)
 			s.applyGameObjectFlag(m.Map, m.InstanceID, goGUID, goFlagLocked, false)
 		case action == goActionUnlock:
 			s.applyGameObjectFlag(m.Map, m.InstanceID, goGUID, goFlagLocked, false)
@@ -10079,7 +10077,7 @@ func (s *Server) creatureEffectActivateObject(ctx context.Context, m *creatureMo
 			s.resetDoorOrButton(m.Map, m.InstanceID, goGUID)
 			s.applyGameObjectFlag(m.Map, m.InstanceID, goGUID, goFlagLocked, true)
 		case action == goActionDestroy:
-			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, true, 0)
+			s.useDoorOrButton(m.Map, m.InstanceID, goGUID, true, 0, m.GUID)
 		case action >= goActionUseArtKit0 && action <= goActionUseArtKit3:
 			s.creatureActivateObjectArtKit(ctx, m, goGUID, action-goActionUseArtKit0)
 		}
@@ -10102,15 +10100,7 @@ func (s *Server) creatureActivateObjectArtKit(ctx context.Context, m *creatureMo
 	if artkits[artKitIndex] == 0 {
 		return
 	}
-	s.objectsMu.Lock()
-	st := s.gameObjectStateLocked(m.Map, m.InstanceID, goGUID)
-	if st != nil {
-		st.ArtKit = uint8(artkits[artKitIndex])
-	}
-	s.objectsMu.Unlock()
-	if st != nil {
-		s.broadcastGameObjectBytes1InInstance(m.Map, m.InstanceID, goGUID)
-	}
+	s.setGameObjectArtKit(m.Map, m.InstanceID, goGUID, uint8(artkits[artKitIndex]))
 }
 
 // creatureEffectGameObjectDamage mirrors Spell::EffectGameObjectDamage

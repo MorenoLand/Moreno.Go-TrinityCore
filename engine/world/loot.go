@@ -2233,6 +2233,22 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 			break
 		}
 	}
+	// GameObject.cpp:1744: the catch chance reads GetSkillValue, the total
+	// value with temp and permanent bonuses — not the pure value the
+	// skill-up gate above uses.
+	fishingTotal := s.playerSkillTotalValue(skillFishing)
+	chance := 100
+	if zoneSkill > 0 && int64(fishingTotal) < zoneSkill {
+		// GameObject.cpp:1748: chance = int32(pow((double)skill/zone_skill, 2) * 100).
+		ratio := float64(fishingTotal) / float64(zoneSkill)
+		chance = int(ratio * ratio * 100)
+		if chance < 1 {
+			chance = 1
+		}
+	}
+	roll := rand.Intn(100) + 1
+	// UpdateFishingSkill runs after chance/roll (GameObject.cpp:1756-1760),
+	// so a skill gain never inflates this catch's chance.
 	if !forceSuccess && fishingMax > fishingSkill && fishingSkill > 0 {
 		stepsNeeded := uint16(1)
 		if fishingSkill >= 75 && fishingSkill <= 300 {
@@ -2254,27 +2270,13 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 			s.updateSkillPro(ctx, skillFishing, 100*10, skillGainGathering)
 		}
 	}
-	// GameObject.cpp:1744: the catch chance reads GetSkillValue, the total
-	// value with temp and permanent bonuses — not the pure value the
-	// skill-up gate above uses.
-	fishingTotal := s.playerSkillTotalValue(skillFishing)
-	chance := 100
-	if zoneSkill > 0 && int64(fishingTotal) < zoneSkill {
-		// GameObject.cpp:1748: chance = int32(pow((double)skill/zone_skill, 2) * 100).
-		ratio := float64(fishingTotal) / float64(zoneSkill)
-		chance = int(ratio * ratio * 100)
-		if chance < 1 {
-			chance = 1
-		}
-	}
 	poolEntry, poolGUID, poolFound := s.fishingHoleEntryNearby(ctx, goState)
-	success := forceSuccess || poolFound || rand.Intn(100)+1 <= chance
+	success := forceSuccess || poolFound || roll <= chance
 	if requireOwner && poolFound {
 		// GameObject.cpp:1772-1776: a pool catch calls fishingPool->Use(player);
 		// the FISHINGHOLE arm (GameObject.cpp:1998-2002) credits
 		// ACHIEVEMENT_CRITERIA_TYPE_FISH_IN_GAMEOBJECT with the pool's
 		// entry. The direct-hole use credits its own entry in useGameObject.
-		s.updateAchievementCriteria(criteriaTypeFishInGameObject, poolEntry, 1)
 		// The pool's loot is its gameobject_loot_template fill
 		// (fishinghole.lootId, Player.cpp SendLoot LOOT_FISHINGHOLE
 		// arm), never the zone fishing chain — getFishLoot runs
@@ -2287,8 +2289,14 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 				s.fishingBobberGUID = 0
 			}
 			s.server.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, targetGUID)
-			return s.openGameObjectLoot(ctx, poolGUID, 3, 1000)
+			handled := s.openGameObjectLoot(ctx, poolGUID, 3, 1000)
+			// SendLoot, then criteria (GameObject.cpp:1998-2002).
+			s.updateAchievementCriteria(criteriaTypeFishInGameObject, poolEntry, 1)
+			return handled
 		}
+		// Runtime pool with no DB row: the pool Use still credits the
+		// criteria; the zone chain below is its loot stand-in.
+		s.updateAchievementCriteria(criteriaTypeFishInGameObject, poolEntry, 1)
 	}
 	if !requireOwner && s.gameObjectRowExists(ctx, targetGUID) {
 		// Direct fishing-hole use (GameObject.cpp:1998): SendLoot
@@ -2472,31 +2480,84 @@ func (s *session) gameObjectRowExists(ctx context.Context, guid uint64) bool {
 	return err == nil && count != 0
 }
 
+// fishingHoleEntryNearby mirrors GameObject::LookupFishingHoleAround
+// (GameObject.cpp:1413-1420) at its sole call site's range
+// (20.0f + CONTACT_DISTANCE, GameObject.cpp:1763) through the
+// NearestGameObjectFishingHole checker (GridNotifiers.h:689-706): a spawned
+// FISHINGHOLE GO in the bobber's map/instance and phase, strictly inside
+// both the lookup range and the hole's own fishinghole.radius (data0,
+// GameObjectData.h:302), nearest wins (the checker shrinks its range to
+// each accepted hole's distance). IsWithinDistInMap's combat-reach terms
+// are zero for gameobjects. The previous form returned the first
+// map-iteration hit inside 20.5 with no radius, spawned, phase or instance
+// gate, and the DB fallback took an arbitrary row from the x/y box with no
+// z or distance check at all.
 func (s *session) fishingHoleEntryNearby(ctx context.Context, bobber *dynamicGameObjectState) (uint32, uint64, bool) {
 	if s == nil || s.server == nil || bobber == nil {
 		return 0, 0, false
 	}
-	s.server.objectsMu.RLock()
-	for _, object := range s.server.dynamicGameObjects {
-		// GameObject.cpp:1763: LookupFishingHoleAround(20.0f + CONTACT_DISTANCE).
-		if object != nil && object.Type == GameObjectTypeFishingHole && object.Map == bobber.Map && distance3D(object.X, object.Y, object.Z, bobber.X, bobber.Y, bobber.Z) <= 20.5 {
-			s.server.objectsMu.RUnlock()
-			return object.Entry, object.GUID, true
+	const lookupRange = 20.5 // 20.0f + CONTACT_DISTANCE (0.5f)
+	bobberPhase := bobber.PhaseMask
+	if bobberPhase == 0 {
+		bobberPhase = 1
+	}
+	var bestEntry uint32
+	var bestGUID uint64
+	bestDist := lookupRange
+	consider := func(entry uint32, guid uint64, x, y, z float32, phase uint32, radius uint32) {
+		if phase == 0 {
+			phase = 1
+		}
+		if phase&bobberPhase == 0 {
+			return
+		}
+		dist := distance3D(x, y, z, bobber.X, bobber.Y, bobber.Z)
+		if dist < bestDist && dist < float64(radius) {
+			bestDist = dist
+			bestEntry, bestGUID = entry, guid
 		}
 	}
-	s.server.objectsMu.RUnlock()
+	liveGUIDs := make(map[uint64]struct{})
+	for _, object := range s.server.gameObjectStatesInInstance(bobber.Map, bobber.InstanceID) {
+		liveGUIDs[object.GUID] = struct{}{}
+		if object.Type != GameObjectTypeFishingHole || object.Hidden {
+			continue
+		}
+		if s.server.isGameObjectHiddenInInstance(bobber.Map, bobber.InstanceID, object.GUID) {
+			continue
+		}
+		radius := s.server.loadGameObjectTemplateData(ctx, object.Entry)[0]
+		consider(object.Entry, object.GUID, object.X, object.Y, object.Z, object.PhaseMask, radius)
+	}
 	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
-		return 0, 0, false
+		return bestEntry, bestGUID, bestGUID != 0
 	}
-	var lowGUID, entry int64
-	err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT g.guid, g.id
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT g.guid, g.id, g.position_x, g.position_y, g.position_z, COALESCE(g.phaseMask, 0), COALESCE(t.data0, 0)
 		FROM gameobject AS g JOIN gameobject_template AS t ON t.entry = g.id
-		WHERE g.map = ? AND t.type = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ?
-		LIMIT 1`, bobber.Map, GameObjectTypeFishingHole, bobber.X-20.5, bobber.X+20.5, bobber.Y-20.5, bobber.Y+20.5).Scan(&lowGUID, &entry)
+		WHERE g.map = ? AND t.type = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ?`,
+		bobber.Map, GameObjectTypeFishingHole, bobber.X-lookupRange, bobber.X+lookupRange, bobber.Y-lookupRange, bobber.Y+lookupRange)
 	if err != nil {
-		return 0, 0, false
+		return bestEntry, bestGUID, bestGUID != 0
 	}
-	return uint32(entry), gameObjectGUID(uint32(lowGUID), uint32(entry)), true
+	defer rows.Close()
+	for rows.Next() {
+		var lowGUID, entry, phaseMask, radius int64
+		var x, y, z float64
+		if rows.Scan(&lowGUID, &entry, &x, &y, &z, &phaseMask, &radius) != nil {
+			continue
+		}
+		guid := gameObjectGUID(uint32(lowGUID), uint32(entry))
+		// A live record for the spawn row already spoke above (including
+		// its hidden/despawned state); the DB row must not resurrect it.
+		if _, live := liveGUIDs[guid]; live {
+			continue
+		}
+		if s.server.isGameObjectHiddenInInstance(bobber.Map, bobber.InstanceID, guid) {
+			continue
+		}
+		consider(uint32(entry), guid, float32(x), float32(y), float32(z), uint32(phaseMask), uint32(radius))
+	}
+	return bestEntry, bestGUID, bestGUID != 0
 }
 
 // finishLootOpen completes a successful loot open: after the response is on
@@ -4348,7 +4409,7 @@ func (s *session) releaseGameObjectLoot(loot *activeLootState, targetGUID uint64
 		return false
 	}
 	if goState.Type == GameObjectTypeDoor {
-		s.server.useDoorOrButton(goState.Map, goState.InstanceID, goState.GUID, false, 0)
+		s.server.useDoorOrButton(goState.Map, goState.InstanceID, goState.GUID, false, 0, s.playerGUID)
 	}
 	// DoLootRelease (LootHandler.cpp:287): a fishing bobber despawns on
 	// release even with the catch still in the window — FISHINGNODE enters

@@ -5597,8 +5597,8 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 			return nil, err
 		}
 		state.LootState = value
+		// The setter dispatches Eluna 9 + SmartAI 70 (SetLootState order).
 		srv.setGameObjectLootState(state.Map, state.InstanceID, state.GUID, uint8(value), 0)
-		srv.triggerGameObjectEvent(context.Background(), state.GUID, scripting.GameObjectEventOnLootState, value)
 		return nil, nil
 	}
 	// SetRespawnTime is LuaGameObject::SetRespawnTime
@@ -5717,7 +5717,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 			}
 			delay = value
 		}
-		srv.useDoorOrButton(state.Map, state.InstanceID, state.GUID, false, delay)
+		srv.useDoorOrButton(state.Map, state.InstanceID, state.GUID, false, delay, 0)
 		return nil, nil
 	}
 	// SendCustomAnim mirrors GameObject::SendCustomAnim (GameObject.cpp):

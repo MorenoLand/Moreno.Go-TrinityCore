@@ -6337,8 +6337,8 @@ func (s *session) handleEffectPickpocket(ctx context.Context, targetGUID uint64,
 // GOs. The despawned-GO cheat gate (SpellEffects.cpp:1883-1889) is ported
 // below via the hidden registry, which is how static GOs despawn in Go
 // (fully-looted chest, deactivated trap/ritual, Lua Despawn). The GOOBER
-// Use arm, QUESTGIVER gossip arm, and
-// SPELL_FOCUS linked-trap arm have no Go trigger on this path.
+// Use arm, QUESTGIVER gossip arm, and the SPELL_FOCUS/CHEST linked-trap
+// arms (TriggeringLinkedGameObject) run below.
 func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.SpellTargetData, spell wotlk.Spell, eff wotlk.SpellEffect, castItem bool) {
 	if s == nil || s.player == nil || s.server == nil {
 		return
@@ -6417,9 +6417,8 @@ func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.Spel
 	// hook, template cooldown gate, goober arm — with no event-14 fire and no
 	// loot window. The QUESTGIVER arm answers PrepareGossipMenu +
 	// SendPreparedGossip (SpellEffects.cpp:1913-1916), no loot window. The
-	// SPELL_FOCUS linked-trap arm and the CHEST eventId/linked-trap arms have
-	// no Go trap or event-script model (documented); chests fall through to
-	// the loot window like C++.
+	// SPELL_FOCUS/CHEST linked-trap arms run below; the CHEST eventId
+	// ScriptsStart leg has no event-script model (documented).
 	if haveType && goType == GameObjectTypeGoober && goState != nil {
 		// The goober special case calls the full GameObject::Use
 		// (SpellEffects.cpp:1891-1895), so its head arms run here too —
@@ -6433,6 +6432,12 @@ func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.Spel
 		}
 		s.gossip = nil
 		if s.fireGameObjectGossipHelloHook(ctx, goGUID) {
+			return
+		}
+		// AI()->OnGossipHello (GameObject.cpp:1505): the SmartAI leg the
+		// packet and spell-effect paths run; a set _gossipReturn skips
+		// the cooldown gate and the goober arm.
+		if s.server.smartGossipHelloGO(ctx, s.player.Map, s.player.InstanceID, goGUID, s.player.GUID) {
 			return
 		}
 		if !s.admitGameObjectUse(entry, goState) {
@@ -6462,13 +6467,26 @@ func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.Spel
 			s.useQuestGiverGameObject(ctx, goGUID, entry)
 			return
 		}
+		// Spell::SendLoot SPELL_FOCUS arm (SpellEffects.cpp:1918-1924):
+		// the linked trap (spellFocus.linkedTrapId, data2) fires via
+		// TriggeringLinkedGameObject and the arm returns — no loot.
+		if goType == GameObjectTypeSpellFocus {
+			s.triggerLinkedTrapGameObject(ctx, goState, goTpl[2])
+			return
+		}
+		// Spell::SendLoot CHEST arm (SpellEffects.cpp:1926-1938): the
+		// linked trap (chest.linkedTrapId, data7) fires, then loot
+		// proceeds (the eventId ScriptsStart leg stays unmodeled).
+		if goType == GameObjectTypeChest {
+			s.triggerLinkedTrapGameObject(ctx, goState, goTpl[7])
+		}
 	}
 	// Spell::SendLoot DOOR/BUTTON arm (SpellEffects.cpp:1908-1911): a
 	// pick-locked door or button opens instead of showing a loot window. The
 	// arm returns before Player::SendLoot, so no previous-loot release runs
 	// here.
 	if haveType && (goType == GameObjectTypeDoor || goType == GameObjectTypeButton) {
-		s.server.useDoorOrButton(s.player.Map, s.player.InstanceID, goGUID, false, 0)
+		s.server.useDoorOrButton(s.player.Map, s.player.InstanceID, goGUID, false, 0, s.playerGUID)
 		return
 	}
 	// Player::SendLoot head (Player.cpp:8526-8527): opening new loot releases
@@ -66106,7 +66124,7 @@ func (s *session) handleEffectActivateObjectGO(ctx context.Context, goGUID uint6
 	case action == goActionOpenAndUnlock:
 		// GameObject::UseDoorOrButton(0, false) then the fallthrough Unlock
 		// arm clears GO_FLAG_LOCKED (SpellEffects.cpp:3961-3967).
-		s.server.useDoorOrButton(mapID, instanceID, goGUID, false, 0)
+		s.server.useDoorOrButton(mapID, instanceID, goGUID, false, 0, s.playerGUID)
 		s.server.applyGameObjectFlag(mapID, instanceID, goGUID, goFlagLocked, false)
 	case action == goActionUnlock:
 		s.server.applyGameObjectFlag(mapID, instanceID, goGUID, goFlagLocked, false)
@@ -66135,7 +66153,7 @@ func (s *session) handleEffectActivateObjectGO(ctx context.Context, goGUID uint6
 		// door to GO_STATE_DESTROYED and leaves it in-use (lootState
 		// GO_ACTIVATED), so it cannot be used again until a Close/Rebuild
 		// reset or the template autoCloseTime fires.
-		s.server.useDoorOrButton(mapID, instanceID, goGUID, true, 0)
+		s.server.useDoorOrButton(mapID, instanceID, goGUID, true, 0, s.playerGUID)
 	case action >= goActionUseArtKit0 && action <= goActionUseArtKit3:
 		s.applyGameObjectArtKit(ctx, goGUID, action-goActionUseArtKit0)
 	}
@@ -66174,16 +66192,7 @@ func (s *session) applyGameObjectArtKit(ctx context.Context, goGUID uint64, artK
 		s.debug("activate object artkit missing", "account", s.accountName, "entry", entry, "index", artKitIndex)
 		return
 	}
-	mapID, instanceID := s.player.Map, s.player.InstanceID
-	s.server.objectsMu.Lock()
-	st := s.server.gameObjectStateLocked(mapID, instanceID, goGUID)
-	if st != nil {
-		st.ArtKit = uint8(artkits[artKitIndex])
-	}
-	s.server.objectsMu.Unlock()
-	if st != nil {
-		s.server.broadcastGameObjectBytes1InInstance(mapID, instanceID, goGUID)
-	}
+	s.server.setGameObjectArtKit(s.player.Map, s.player.InstanceID, goGUID, uint8(artkits[artKitIndex]))
 }
 
 // sendSummonObjectLog mirrors Spell::ExecuteLogEffectSummonObject

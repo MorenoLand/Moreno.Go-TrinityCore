@@ -881,7 +881,7 @@ func (s *Server) updateContinentTransports(now time.Time) {
 	// TALK + timed-list rows. Fired after transportMu is released:
 	// SmartAI actions take motionMu.
 	for _, fire := range nodeFires {
-		s.smartProcessGOEvents(context.Background(), fire.mapID, fire.instanceID, fire.guid, smartEventGOEventInform, 0, fire.eventID, 0)
+		s.gameObjectEventInform(context.Background(), fire.mapID, fire.instanceID, fire.guid, fire.eventID, 0)
 	}
 }
 
