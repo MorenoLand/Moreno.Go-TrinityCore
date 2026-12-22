@@ -6857,43 +6857,55 @@ func (s *Server) smartChooseDisplayID(ctx context.Context, entry uint32) (uint32
 }
 
 // smartActionRespawnBySpawnID is SMART_ACTION_RESPAWN_BY_SPAWNID
-// (SmartScript.cpp:2313-2326): Map::Respawn(spawnType, spawnId) —
-// GetRespawnInfo, then respawnTime = now. The Go twin queues a due-now
-// creature respawn record for the spawn id, which the world tick's
-// processCreatureRespawns revives; a live motion for the spawn is a
-// no-op, matching C++ (no RespawnInfo exists for a live spawn). The
-// gameobject type stays out: Go has no GO-respawn model. TDB 26091:
-// 17 rows (15 creature-type, e.g. 18471->48191, 24023->74518/74519/
-// 74520; 2 gameobject-type, which stay out).
+// (SmartScript.cpp:2313-2326): Map::Respawn(spawnType, spawnId) looks up
+// the pending RespawnInfo and moves it to now, saving the row
+// (Map.h:782-786, Map.cpp:3123-3128). No pending info — a live,
+// never-killed, or despawned spawn — is a strict no-op; the record's
+// other fields are untouched. The lookup is scoped to the invoker's
+// (map, instance), like the per-Map C++ queue. The gameobject type has
+// no Go respawn registry; a hidden static GO in scope is the pending
+// equivalent and unhides, like the GM .respawn GO leg. TDB 26091: 17
+// rows (15 creature-type, e.g. 18471->48191, 24023->74518/74519/74520;
+// 2 gameobject-type).
 func (s *Server) smartActionRespawnBySpawnID(ctx context.Context, motion *creatureMotion, ev *smartScriptEvent) {
-	if ev.row.actionParam1 != 0 {
+	if s == nil || motion == nil {
 		return
 	}
 	spawnID := ev.row.actionParam2
-	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
-		return
-	}
-	var entry, mapID int64
-	var x, y, z float64
-	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT id, map, position_x, position_y, position_z FROM creature WHERE guid = ?", spawnID).Scan(&entry, &mapID, &x, &y, &z); err != nil {
+	if spawnID == 0 {
 		return
 	}
 	s.motionMu.Lock()
-	live := s.findCreatureMotionLocked(uint32(mapID), 0, creatureWorldGUID(spawnID, uint32(entry)))
-	alive := live != nil && live.Health > 0
+	mapID, instanceID := motion.Map, motion.InstanceID
 	s.motionMu.Unlock()
-	if alive {
+	if ev.row.actionParam1 != 0 {
+		for _, st := range s.gameObjectStatesInInstance(mapID, instanceID) {
+			if st.LowGUID == spawnID && !st.IsRuntimeSpawn && s.isGameObjectHiddenInInstance(mapID, instanceID, st.GUID) {
+				s.setGameObjectHiddenInInstance(mapID, instanceID, st.GUID, false)
+			}
+		}
 		return
 	}
-	stats := s.loadCreatureStats(ctx, uint32(entry))
 	now := time.Now()
+	found := false
 	s.motionMu.Lock()
-	if s.creatureRespawns == nil {
-		s.creatureRespawns = make(map[uint32]creatureRespawn)
+	if instanceID == 0 {
+		if rec, ok := s.creatureRespawns[spawnID]; ok && rec.Map == mapID {
+			rec.At = now
+			s.creatureRespawns[spawnID] = rec
+			found = true
+		}
+	} else if respawns, ok := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; ok {
+		if rec, ok := respawns[spawnID]; ok {
+			rec.At = now
+			respawns[spawnID] = rec
+			found = true
+		}
 	}
-	s.creatureRespawns[spawnID] = creatureRespawn{GUID: spawnID, At: now, Health: stats.MaxHealth, Entry: uint32(entry), Map: uint32(mapID), X: float32(x), Y: float32(y), Z: float32(z), CorpseRemoved: true}
 	s.motionMu.Unlock()
-	s.saveCreatureRespawnRow(ctx, spawnID, now, uint32(mapID), 0)
+	if found {
+		s.saveCreatureRespawnRow(ctx, spawnID, now, mapID, instanceID)
+	}
 }
 
 // smartActionRemoveUnitFieldBytes1 is SMART_ACTION_REMOVE_UNIT_FIELD_BYTES_1

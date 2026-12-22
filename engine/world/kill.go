@@ -2739,8 +2739,8 @@ func (s *Server) spawnGroupCompatModeFor(ctx context.Context, spawnType uint8, s
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return false
 	}
-	_, tmpl, ok := s.spawnGroupOfMember(ctx, s.WorldStore.DB, spawnType, spawnID, mapID, instanceID)
-	return ok && tmpl != nil && tmpl.Flags&spawnGroupFlagCompat != 0
+	_, tmpl, _ := s.spawnGroupOfMember(ctx, s.WorldStore.DB, spawnType, spawnID, mapID, instanceID)
+	return tmpl != nil && tmpl.Flags&spawnGroupFlagCompat != 0
 }
 
 // dynamicRespawnScalingDelay is the arithmetic core of Map::
@@ -2750,7 +2750,7 @@ func (s *Server) spawnGroupCompatModeFor(ctx context.Context, spawnType uint8, s
 // or above 1, or a delay already at/below the minimum all leave the delay
 // untouched, in C++ order.
 func dynamicRespawnScalingDelay(delay uint32, rate float64, minimum uint32, playerCount uint32) uint32 {
-	if playerCount == 0 || rate <= 0 {
+	if playerCount == 0 {
 		return delay
 	}
 	adjustFactor := rate / float64(playerCount)
@@ -2787,8 +2787,8 @@ func (s *Server) dynamicModeRespawnDelay(ctx context.Context, spawnType uint8, m
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
 		return delay
 	}
-	_, tmpl, ok := s.spawnGroupOfMember(ctx, s.WorldStore.DB, spawnType, spawnID, mapID, instanceID)
-	if !ok || tmpl == nil || tmpl.Flags&spawnGroupFlagDynamicSpawnRate == 0 {
+	_, tmpl, _ := s.spawnGroupOfMember(ctx, s.WorldStore.DB, spawnType, spawnID, mapID, instanceID)
+	if tmpl == nil || tmpl.Flags&spawnGroupFlagDynamicSpawnRate == 0 {
 		return delay
 	}
 	zoneID, _ := s.zoneAndAreaID(mapID, x, y, z, 0)
@@ -2810,7 +2810,7 @@ func (s *Server) dynamicModeRespawnDelay(ctx context.Context, spawnType uint8, m
 // scheduleCreatureRespawn stores spawn health to restore after
 // creature.spawntimesecs like Map::AddToActiveMap respawn handling.
 func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint32, now time.Time) {
-	if s.WorldStore == nil || s.WorldStore.DB == nil {
+	if guid == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
 	}
 	var rawSeconds int64
@@ -2917,7 +2917,7 @@ func (s *Server) scheduleCreatureRespawn(ctx context.Context, guid, health uint3
 	if s.creatureRespawns == nil {
 		s.creatureRespawns = make(map[uint32]creatureRespawn)
 	}
-	if existing, ok := s.creatureRespawns[guid]; ok && !respawnAt.Before(existing.At) {
+	if existing, ok := s.creatureRespawns[guid]; ok && respawnAt.After(existing.At) {
 		// Map::AddRespawnInfo (Map.cpp:3153-3175): a later respawn time
 		// never replaces a pending earlier one — the escort-start queue
 		// (queueEscortRespawnTime) pins the respawn to start+delay even
@@ -3024,6 +3024,9 @@ func (s *Server) scheduleInstanceCreatureRespawn(ctx context.Context, target com
 		return
 	}
 	guid := uint32(target.GUID & 0x00FFFFFF)
+	if guid == 0 {
+		return
+	}
 	entry := uint32(target.GUID>>24) & 0x00FFFFFF
 	var rawSeconds int64
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(spawntimesecs, 0) FROM creature WHERE guid = ?", guid).Scan(&rawSeconds); err != nil || rawSeconds < 0 {
@@ -3107,7 +3110,7 @@ func (s *Server) scheduleInstanceCreatureRespawn(ctx context.Context, target com
 	if s.instanceCreatureRespawns[key] == nil {
 		s.instanceCreatureRespawns[key] = make(map[uint32]creatureRespawn)
 	}
-	if existing, ok := s.instanceCreatureRespawns[key][guid]; ok && !respawnAt.Before(existing.At) {
+	if existing, ok := s.instanceCreatureRespawns[key][guid]; ok && respawnAt.After(existing.At) {
 		// Map::AddRespawnInfo (Map.cpp:3153-3175): a later respawn time
 		// never replaces a pending earlier one — the escort-start queue
 		// (queueEscortRespawnTime) pins the respawn to start+delay even
@@ -3337,8 +3340,8 @@ func (s *Server) queueEscortRespawnTime(ctx context.Context, motion *creatureMot
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM creature WHERE guid = ?", dbGUID).Scan(&one); err != nil {
 		return
 	}
-	_, tmpl, ok := s.spawnGroupOfMember(ctx, s.WorldStore.DB, spawnTypeCreature, dbGUID, mapID, instanceID)
-	if !ok || tmpl == nil || tmpl.Flags&spawnGroupFlagEscortQuestNPC == 0 {
+	_, tmpl, _ := s.spawnGroupOfMember(ctx, s.WorldStore.DB, spawnTypeCreature, dbGUID, mapID, instanceID)
+	if tmpl == nil || tmpl.Flags&spawnGroupFlagEscortQuestNPC == 0 {
 		return
 	}
 	if s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, dbGUID, mapID, instanceID) {
@@ -3521,39 +3524,52 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 // table is already empty from the death chain (cleared at the kill site,
 // and the dead unit was dropped from everyone else's table by
 // removeThreatVictimFromAllLists), so no threat reset is needed here.
-// Map::CheckRespawn (Map.cpp:3034-3123) gates run here before the revive:
-// an alive instance deletes the respawn, an inactive spawn group delays
-// it by urand(4,7)s (checkRespawnSpawnGroupDelay), and a linked-respawn
-// master defers it. The pool arm has no Go model (no pool manager) and
-// stays unmodeled; see the checkpoint.
+// The respawn gates run here before the revive, in C++ order (inactive
+// spawn group, alive instance, linked master). Non-compat spawns follow
+// Map::CheckRespawn (Map.cpp:3034-3121): an inactive group or an alive
+// instance deletes the respawn (respawnTime = 0), a linked master defers
+// by urand(5,15)s. Compat-mode spawns follow the Creature::Update DEAD
+// branch instead (Creature.cpp:724-770): an inactive group delays by
+// urand(4,7)s and a linked master defers by urand(5,60)s. The pool arm
+// (Map.cpp:3047,3106-3117) has no Go model (no pool manager) and stays
+// unmodeled; see the checkpoint.
 // checkRespawnLinkedDeferral ports the linked-respawn arm of Map::CheckRespawn
-// (Map.cpp:3088-3104) for creature dependents (linkType 0, the
-// LINKED_RESPAWN_CREATURE_TO_CREATURE row in ObjectMgr::LoadLinkedRespawn).
-// It returns (newAt, drop, ok): ok=false means no link row or an unresolvable
-// lookup, and the caller proceeds with the revive; drop=true means the master
-// never respawns, so the already-deleted record stays deleted; otherwise the
-// caller re-inserts the record at newAt. Callers must not hold motionMu:
-// the never-respawn arm reads the master motion under it.
-func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatureRespawn, now time.Time, pendingAt map[uint32]time.Time) (time.Time, bool, bool) {
+// (Map.cpp:3088-3104) and its compat twin in Creature::Update
+// (Creature.cpp:741-767) for creature dependents (linkType 0, the
+// LINKED_RESPAWN_CREATURE_TO_CREATURE row in ObjectMgr::LoadLinkedRespawn;
+// a creature dependent on a gameobject master, linkType 1, has no Go
+// GO-respawn-time registry to read and stays unmodeled). It returns
+// (newAt, ok): ok=false means no link row or an unresolvable lookup, and
+// the caller proceeds with the revive; otherwise the caller re-inserts
+// the record at newAt — a never-respawning master parks it far in the
+// future, matching C++ respawnTime = numeric_limits<time_t>::max()
+// (Map.cpp:3095-3096), it does not delete the respawn. Callers must not
+// hold motionMu: the never-respawn arm reads the master motion under it.
+func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatureRespawn, now time.Time, pendingAt map[respawnPendingKey]time.Time, compat bool) (time.Time, bool) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
-		return time.Time{}, false, false
+		return time.Time{}, false
 	}
 	var linkedGuid uint32
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT linkedGuid FROM linked_respawn WHERE guid = ? AND linkType = 0", respawn.GUID).Scan(&linkedGuid); err != nil || linkedGuid == 0 {
-		return time.Time{}, false, false
+		return time.Time{}, false
 	}
 	if linkedGuid == respawn.GUID {
 		// Self-linked: C++ stores now + WEEK ("never respawn, save something in DB").
-		return now.Add(7 * 24 * time.Hour), false, true
+		return now.Add(7 * 24 * time.Hour), true
 	}
-	if masterAt, ok := pendingAt[linkedGuid]; ok {
-		// set us to check again shortly after the linked unit
-		// (urand(5, MINUTE) = 5-60s, Creature.cpp:758-759).
+	if masterAt, ok := pendingAt[respawnPendingKey{MapID: respawn.Map, InstanceID: respawn.InstanceID, GUID: linkedGuid}]; ok {
+		// Set us to check again shortly after the linked unit:
+		// urand(5, 15) on the Map queue (Map.cpp:3100), urand(5, MINUTE)
+		// in compat mode (Creature.cpp:753).
 		base := now
 		if masterAt.After(now) {
 			base = masterAt
 		}
-		return base.Add(time.Duration(5+rand.Intn(56)) * time.Second), false, true
+		offset := 5 + rand.Intn(11)
+		if compat {
+			offset = 5 + rand.Intn(56)
+		}
+		return base.Add(time.Duration(offset) * time.Second), true
 	}
 	// No pending master record: C++ GetCreatureRespawnTime is 0 when the master
 	// is alive (proceed), and max when the master is a never-respawning dungeon
@@ -3562,7 +3578,7 @@ func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatur
 	var masterEntry uint32
 	var rawSeconds int64
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT id, COALESCE(spawntimesecs, 0) FROM creature WHERE guid = ?", linkedGuid).Scan(&masterEntry, &rawSeconds); err != nil || masterEntry == 0 {
-		return time.Time{}, false, false
+		return time.Time{}, false
 	}
 	if (rawSeconds == 0 || s.creatureCreateRespawnDelayZero(ctx, masterEntry, respawn.Map)) && s.autoBalanceIsDungeonBoss(ctx, masterEntry) {
 		s.motionMu.Lock()
@@ -3570,26 +3586,25 @@ func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatur
 		dead := master != nil && master.Health == 0
 		s.motionMu.Unlock()
 		if dead {
-			return time.Time{}, true, true
+			return now.AddDate(100, 0, 0), true
 		}
 	}
-	return time.Time{}, false, false
+	return time.Time{}, false
 }
 
-// checkRespawnSpawnGroupDelay ports the spawn-group arm of the
-// Creature::Update DEAD branch (Creature.cpp:734-737): a due respawn whose
-// spawn group is inactive is delayed by urand(4,7)s instead of reviving,
-// and rechecked on the next tick. It returns (newAt, true) when the group
-// is inactive. A spawn with no group row reads active (C++ always carries
-// a group id; the Go sweep has no row for ungrouped spawns), and a load
-// failure fails open to the revive. Callers must not hold motionMu:
-// ensureSpawnGroups takes spawnGroupMu, and the activity check reads it.
-func (s *Server) checkRespawnSpawnGroupDelay(ctx context.Context, respawn creatureRespawn, now time.Time) (time.Time, bool) {
+// checkRespawnSpawnGroupInactive is the spawn-group predicate both
+// respawn mechanisms open with (Map.cpp:3040, Creature.cpp:734): the
+// spawn's group is inactive on this (map, instance). A spawn with no
+// group row reads active (C++ always carries a group id; the Go sweep
+// has no row for ungrouped spawns), and a load failure fails open to
+// the revive. Callers must not hold motionMu: ensureSpawnGroups takes
+// spawnGroupMu, and the activity check reads it.
+func (s *Server) checkRespawnSpawnGroupInactive(ctx context.Context, respawn creatureRespawn) bool {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
-		return time.Time{}, false
+		return false
 	}
 	if err := s.ensureSpawnGroups(ctx, s.WorldStore.DB); err != nil {
-		return time.Time{}, false
+		return false
 	}
 	s.spawnGroupMu.RLock()
 	groupID, ok := s.spawnGroupMemberGroup[spawnGroupMemberKey{Type: spawnTypeCreature, SpawnID: respawn.GUID}]
@@ -3599,10 +3614,46 @@ func (s *Server) checkRespawnSpawnGroupDelay(ctx context.Context, respawn creatu
 		active = s.spawnGroupIsActiveLocked(respawn.Map, respawn.InstanceID, tmpl)
 	}
 	s.spawnGroupMu.RUnlock()
-	if active {
-		return time.Time{}, false
+	return !active
+}
+
+// checkRespawnGates runs the due-respawn gates in C++ order — inactive
+// spawn group, alive instance, linked master — and reports the outcome:
+// proceed=true revives now; proceed=false with a zero newAt deletes the
+// respawn; proceed=false with a nonzero newAt re-inserts it at newAt,
+// saving the DB row only when saveRow (Map::ProcessRespawns' reschedule
+// arm saves, Map.cpp:3302-3303; the compat group delay does not,
+// Creature.cpp:734-737). Compat-mode spawns delay on an inactive group
+// where the Map queue deletes (Map.cpp:3040-3044). An alive instance
+// deletes in both: C++ exempts an escorting instance and spawns a
+// second copy alongside it (Map.cpp:3065-3072), but Go's motion map is
+// keyed by world GUID and cannot hold the duplicate, so the respawn is
+// dropped rather than resetting the escorting motion in place. A
+// linked master defers (checkRespawnLinkedDeferral).
+func (s *Server) checkRespawnGates(ctx context.Context, respawn creatureRespawn, now time.Time, pendingAt map[respawnPendingKey]time.Time, alive bool) (newAt time.Time, saveRow, proceed bool) {
+	compat := s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, respawn.GUID, respawn.Map, respawn.InstanceID)
+	if s.checkRespawnSpawnGroupInactive(ctx, respawn) {
+		if compat {
+			return now.Add(time.Duration(4+rand.Intn(4)) * time.Second), false, false
+		}
+		return time.Time{}, false, false
 	}
-	return now.Add(time.Duration(4+rand.Intn(4)) * time.Second), true
+	if alive {
+		return time.Time{}, false, false
+	}
+	if newAt, ok := s.checkRespawnLinkedDeferral(ctx, respawn, now, pendingAt, compat); ok {
+		return newAt, true, false
+	}
+	return time.Time{}, false, true
+}
+
+// respawnPendingKey scopes a pending respawn time to its map instance:
+// C++ respawn queues are per-Map, so a master pending in another
+// instance never defers a dependent here.
+type respawnPendingKey struct {
+	MapID      uint32
+	InstanceID uint32
+	GUID       uint32
 }
 
 // FollowerAI STATE_FOLLOW_* bitmask (ScriptedFollowerAI.h:25-33).
@@ -3621,23 +3672,6 @@ const (
 // following creature counts as escorted too.
 func (m *creatureMotion) IsEscorted() bool {
 	return m != nil && (m.EscortPlayerGUID != 0 || m.FollowState&followStateInProgress != 0)
-}
-
-// escortRespawnExempt mirrors the escort arm of Map::CheckRespawn
-// (Map.cpp:3066-3072): with CONFIG_RESPAWN_DYNAMIC_ESCORTNPC set and
-// SPAWNGROUP_FLAG_ESCORTQUESTNPC on the spawn's group, a live instance
-// that IsEscorted() does not block the respawn — escort NPCs may
-// respawn while all other instances are already escorting. A live
-// instance that is not escorting still blocks.
-func (s *Server) escortRespawnExempt(ctx context.Context, spawnID, mapID, instanceID uint32, liveEscorted bool) bool {
-	if s == nil || !s.Config.RespawnDynamicEscortNPC || !liveEscorted {
-		return false
-	}
-	if s.WorldStore == nil || s.WorldStore.DB == nil {
-		return false
-	}
-	_, tmpl, ok := s.spawnGroupOfMember(ctx, s.WorldStore.DB, spawnTypeCreature, spawnID, mapID, instanceID)
-	return ok && tmpl != nil && tmpl.Flags&spawnGroupFlagEscortQuestNPC != 0
 }
 
 func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
@@ -3662,24 +3696,24 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 	// Snapshot pending times before due collection deletes them, so a master
 	// due on the same tick still defers its dependent (its linkedTime is at
 	// most now, so the deferral base is now + urand(5, 15)).
-	pendingAt := make(map[uint32]time.Time, len(s.creatureRespawns)+8)
+	pendingAt := make(map[respawnPendingKey]time.Time, len(s.creatureRespawns)+8)
 	for guid, respawn := range s.creatureRespawns {
-		pendingAt[guid] = respawn.At
+		pendingAt[respawnPendingKey{MapID: respawn.Map, InstanceID: respawn.InstanceID, GUID: guid}] = respawn.At
 	}
-	for _, respawns := range s.instanceCreatureRespawns {
+	for key, respawns := range s.instanceCreatureRespawns {
 		for guid, respawn := range respawns {
-			pendingAt[guid] = respawn.At
+			pendingAt[respawnPendingKey{MapID: key.MapID, InstanceID: key.InstanceID, GUID: guid}] = respawn.At
 		}
 	}
 	for guid, respawn := range s.creatureRespawns {
-		if now.After(respawn.At) {
+		if !now.Before(respawn.At) {
 			due = append(due, respawn)
 			delete(s.creatureRespawns, guid)
 		}
 	}
 	for key, respawns := range s.instanceCreatureRespawns {
 		for guid, respawn := range respawns {
-			if now.After(respawn.At) {
+			if !now.Before(respawn.At) {
 				instanceDue = append(instanceDue, instanceRespawn{key: key, respawn: respawn})
 				delete(respawns, guid)
 			}
@@ -3689,47 +3723,22 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 		}
 	}
 	s.motionMu.Unlock()
+	// Map::ProcessRespawns pops the respawn heap earliest-first
+	// (Map.cpp:3281-3284); map iteration order would let a dependent
+	// process ahead of its master on the same tick.
+	sort.Slice(due, func(i, j int) bool { return due[i].At.Before(due[j].At) })
+	sort.Slice(instanceDue, func(i, j int) bool { return instanceDue[i].respawn.At.Before(instanceDue[j].respawn.At) })
 	for _, respawn := range due {
 		if respawn.Entry != 0 {
 			rawGUID := creatureWorldGUID(respawn.GUID, respawn.Entry)
-			// CheckRespawn order: the alive-instance arm runs before the linked
-			// arm. An alive instance deletes the respawn (respawnTime = 0),
-			// so a live creature is never reset to spawn health/position
-			// here — unless the escort exemption applies (Map.cpp:3066),
-			// in which case the respawn proceeds alongside the escorting
-			// instance.
 			s.motionMu.Lock()
 			alive := false
-			escorted := false
 			if m := s.findCreatureMotionLocked(respawn.Map, 0, rawGUID); m != nil && m.Health > 0 {
 				alive = true
-				escorted = m.IsEscorted()
 			}
 			s.motionMu.Unlock()
-			if alive && s.escortRespawnExempt(ctx, respawn.GUID, respawn.Map, respawn.InstanceID, escorted) {
-				alive = false
-			}
-			if alive {
-				s.deleteCreatureRespawnRow(ctx, respawn.GUID, respawn.Map, respawn.InstanceID)
-				continue
-			}
-			// Creature::Update DEAD branch (Creature.cpp:734-737):
-			// a due respawn whose spawn group is inactive is delayed
-			// by urand(4,7)s instead of reviving — ahead of the linked
-			// arm, matching C++ order.
-			if newAt, inactive := s.checkRespawnSpawnGroupDelay(ctx, respawn, now); inactive {
-				s.motionMu.Lock()
-				if s.creatureRespawns == nil {
-					s.creatureRespawns = make(map[uint32]creatureRespawn)
-				}
-				respawn.At = newAt
-				s.creatureRespawns[respawn.GUID] = respawn
-				s.motionMu.Unlock()
-				s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
-				continue
-			}
-			if newAt, drop, ok := s.checkRespawnLinkedDeferral(ctx, respawn, now, pendingAt); ok {
-				if drop {
+			if newAt, saveRow, proceed := s.checkRespawnGates(ctx, respawn, now, pendingAt, alive); !proceed {
+				if newAt.IsZero() {
 					s.deleteCreatureRespawnRow(ctx, respawn.GUID, respawn.Map, respawn.InstanceID)
 					continue
 				}
@@ -3740,7 +3749,9 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 				respawn.At = newAt
 				s.creatureRespawns[respawn.GUID] = respawn
 				s.motionMu.Unlock()
-				s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
+				if saveRow {
+					s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
+				}
 				continue
 			}
 		}
@@ -3862,35 +3873,9 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 		s.motionMu.Lock()
 		motion := s.findCreatureMotionLocked(item.key.MapID, item.key.InstanceID, creatureWorldGUID(respawn.GUID, respawn.Entry))
 		alive := motion != nil && motion.Health > 0
-		escorted := motion != nil && motion.IsEscorted()
 		s.motionMu.Unlock()
-		if alive && s.escortRespawnExempt(ctx, respawn.GUID, respawn.Map, respawn.InstanceID, escorted) {
-			alive = false
-		}
-		if alive {
-			s.deleteCreatureRespawnRow(ctx, respawn.GUID, respawn.Map, respawn.InstanceID)
-			continue
-		}
-		// Creature::Update DEAD branch (Creature.cpp:734-737):
-		// a due respawn whose spawn group is inactive is delayed
-		// by urand(4,7)s instead of reviving — ahead of the linked
-		// arm, matching C++ order.
-		if newAt, inactive := s.checkRespawnSpawnGroupDelay(ctx, respawn, now); inactive {
-			s.motionMu.Lock()
-			if s.instanceCreatureRespawns == nil {
-				s.instanceCreatureRespawns = make(map[instanceAdmissionKey]map[uint32]creatureRespawn)
-			}
-			if s.instanceCreatureRespawns[item.key] == nil {
-				s.instanceCreatureRespawns[item.key] = make(map[uint32]creatureRespawn)
-			}
-			respawn.At = newAt
-			s.instanceCreatureRespawns[item.key][respawn.GUID] = respawn
-			s.motionMu.Unlock()
-			s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
-			continue
-		}
-		if newAt, drop, ok := s.checkRespawnLinkedDeferral(ctx, respawn, now, pendingAt); ok {
-			if drop {
+		if newAt, saveRow, proceed := s.checkRespawnGates(ctx, respawn, now, pendingAt, alive); !proceed {
+			if newAt.IsZero() {
 				s.deleteCreatureRespawnRow(ctx, respawn.GUID, respawn.Map, respawn.InstanceID)
 				continue
 			}
@@ -3904,7 +3889,9 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 			respawn.At = newAt
 			s.instanceCreatureRespawns[item.key][respawn.GUID] = respawn
 			s.motionMu.Unlock()
-			s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
+			if saveRow {
+				s.saveCreatureRespawnRow(ctx, respawn.GUID, newAt, respawn.Map, respawn.InstanceID)
+			}
 			continue
 		}
 		s.motionMu.Lock()

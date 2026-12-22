@@ -5451,7 +5451,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, nil
 		}
 		if dbSpawned {
-			s.respawnCreatureNow(ctx, m, dbGUID, uint32(dbEntry))
+			s.respawnCreatureNow(ctx, m, dbGUID, uint32(dbEntry), mapID, instanceID)
 		}
 		return nil, nil
 	}

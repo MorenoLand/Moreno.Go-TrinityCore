@@ -42,9 +42,8 @@ import (
 //     the invoker's own auras (getSelectedUnit falls back to self,
 //     Chat.cpp:312-321); creature selections have no aura model in the
 //     Go tree (auras live on sessions only) and report honestly;
-//   - `respawns` has no Go bridge at all (no live map respawn registry, no
-//     spawn-group model, no IsBattlegroundOrArena-per-map state) and is
-//     RBAC-gated with an honest message instead of a stub.
+//   - `respawns` lists the creature respawn registry; the gameobject half
+//     has no Go respawn registry, so only its header prints.
 
 // handleCmdList ports the list command table (cs_list.cpp:52-64): 7 arms,
 // Trinity per-level prefix matching, each arm gated on its own RBAC permission
@@ -907,23 +906,101 @@ func (s *session) handleListSpawnPointsCommand(ctx context.Context) bool {
 	return true
 }
 
-// handleListRespawnsCommand is the documented-blocked respawns arm
-// (cs_list.cpp:502-545, RBAC 860): it bottoms out in Map::GetRespawnInfo and
-// the spawn-group registry, which have no Go model. RBAC-gated with an
-// honest message, not a stub.
+// handleListRespawnsCommand ports HandleListRespawnsCommand
+// (cs_list.cpp:618-666, RBAC 860): per spawn type, the map's pending
+// respawn infos (Map::GetRespawnInfo mask leg, Map.cpp:3193-3199)
+// filtered by range from the player or by the player's zone, printed
+// as spawnId | entry | [gridX,gridY] | zone (zoneId) | time, with an
+// " (inactive)" suffix for inactive spawn groups. Go's creature
+// registry carries every field; the gameobject half has no respawn
+// registry (hidden-state carries no respawn time), so only its header
+// prints. LANG texts inlined per tree convention.
 func (s *session) handleListRespawnsCommand(ctx context.Context, args []string) bool {
 	// Optional<uint32> is consumed before the trailing-token check
 	// (ChatCommand.h:77-103): a bad range token is a framework parse
 	// error — message + true — even with a trailing token after it.
+	var rangeYards uint32
+	hasRange := false
 	if len(args) > 0 {
-		if _, ok := parseCommandUint32(args[0]); !ok {
+		v, ok := parseCommandUint32(args[0])
+		if !ok {
 			s.sendSysMessage("Syntax: .list respawns [range]")
 			return true
 		}
+		rangeYards, hasRange = v, true
 	}
 	if len(args) > 1 {
 		return false
 	}
-	s.sendSysMessage("Respawn listing is unavailable: the Go tree has no live map respawn registry or spawn-group model.")
+	if s.player == nil || s.server == nil {
+		return true
+	}
+	zoneName := func(zoneID uint32) string {
+		if s.server.Data != nil {
+			if areas, err := s.server.Data.AreaNames(); err == nil {
+				for _, a := range areas {
+					if a.ID == zoneID {
+						return a.Name
+					}
+				}
+			}
+		}
+		return "<ERROR>"
+	}
+	now := time.Now()
+	for _, typ := range []struct {
+		name string
+		id   uint8
+	}{{"Creature", spawnTypeCreature}, {"Gameobject", spawnTypeGameObject}} {
+		if hasRange {
+			s.sendSysMessage(fmt.Sprintf("Listing respawns of type %s in range %d:", typ.name, rangeYards))
+		} else {
+			s.sendSysMessage(fmt.Sprintf("Listing respawns of type %s in zone %s (%d):", typ.name, zoneName(s.player.Zone), s.player.Zone))
+		}
+		s.sendSysMessage("SpawnId | Entry | Grid | Zone | Respawn time")
+		if typ.id != spawnTypeCreature {
+			continue
+		}
+		s.server.motionMu.Lock()
+		var records []creatureRespawn
+		if s.player.InstanceID == 0 {
+			for _, rec := range s.server.creatureRespawns {
+				if rec.Map == s.player.Map && rec.InstanceID == 0 {
+					records = append(records, rec)
+				}
+			}
+		} else {
+			for _, rec := range s.server.instanceCreatureRespawns[instanceAdmissionKey{MapID: s.player.Map, InstanceID: s.player.InstanceID}] {
+				records = append(records, rec)
+			}
+		}
+		s.server.motionMu.Unlock()
+		sort.Slice(records, func(i, j int) bool { return records[i].GUID < records[j].GUID })
+		for _, rec := range records {
+			respawnZoneID, _ := s.server.zoneAndAreaID(rec.Map, rec.X, rec.Y, rec.Z, 0)
+			if hasRange {
+				dx := float64(rec.X - s.player.X)
+				dy := float64(rec.Y - s.player.Y)
+				dz := float64(rec.Z - s.player.Z)
+				if dx*dx+dy*dy+dz*dz > float64(rangeYards)*float64(rangeYards) {
+					continue
+				}
+			} else if respawnZoneID != s.player.Zone {
+				continue
+			}
+			gridX, gridY := gpsGridCoord(rec.X, rec.Y)
+			respawnTime := "Overdue"
+			if rec.At.After(now) {
+				respawnTime = secsToTimeStringShort(uint64(rec.At.Sub(now) / time.Second))
+			}
+			inactive := ""
+			if s.server.WorldStore != nil {
+				if _, tmpl, active := s.server.spawnGroupOfMember(ctx, s.server.WorldStore.DB, spawnTypeCreature, rec.GUID, rec.Map, rec.InstanceID); tmpl != nil && !active {
+					inactive = " (inactive)"
+				}
+			}
+			s.sendSysMessage(fmt.Sprintf("%d | %d | [%02d,%02d] | %s (%d) | %s%s", rec.GUID, rec.Entry, gridX, gridY, zoneName(respawnZoneID), respawnZoneID, respawnTime, inactive))
+		}
+	}
 	return true
 }

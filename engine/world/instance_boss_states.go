@@ -357,8 +357,12 @@ func (s *Server) updateInstanceSpawnGroups(ctx context.Context, mapID, instanceI
 		doSpawn := state == instanceSpawnGroupStateSpawn
 		s.spawnGroupMu.RLock()
 		tmpl := s.spawnGroupTemplates[groupID]
+		memberCount := len(s.spawnGroupMembers[groupID])
 		s.spawnGroupMu.RUnlock()
-		if tmpl == nil || tmpl.Flags&spawnGroupFlagSystem != 0 {
+		// Map::GetSpawnGroupData (Map.cpp:3370-3377) returns null for a
+		// wrong-map or memberless group, and SetSpawnGroupActive/
+		// IsSpawnGroupActive block on it; mirror that gate here.
+		if tmpl == nil || tmpl.Flags&spawnGroupFlagSystem != 0 || tmpl.MapID != mapID || memberCount == 0 {
 			continue
 		}
 		if s.spawnGroupIsActive(mapID, instanceID, tmpl) == doSpawn {

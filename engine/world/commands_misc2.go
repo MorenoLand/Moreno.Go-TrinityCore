@@ -1925,7 +1925,7 @@ func (s *session) handleCmdRespawn(ctx context.Context) bool {
 				return true
 			}
 			if motion.Health <= 0 {
-				s.server.respawnCreatureNow(ctx, motion, uint32(motion.GUID&0x00FFFFFF), uint32(motion.GUID>>24)&0x00FFFFFF)
+				s.server.respawnCreatureNow(ctx, motion, uint32(motion.GUID&0x00FFFFFF), uint32(motion.GUID>>24)&0x00FFFFFF, motion.Map, motion.InstanceID)
 			}
 			return true
 		}
@@ -2001,10 +2001,10 @@ func (s *session) handleCmdRespawn(ctx context.Context) bool {
 	}
 	for _, record := range records {
 		motion := s.server.findCreatureMotion(record.Map, record.InstanceID, creatureWorldGUID(record.GUID, record.Entry))
-		s.server.respawnCreatureNow(ctx, motion, record.GUID, record.Entry)
+		s.server.respawnCreatureNow(ctx, motion, record.GUID, record.Entry, record.Map, record.InstanceID)
 	}
 	for _, motion := range motions {
-		s.server.respawnCreatureNow(ctx, motion, uint32(motion.GUID&0x00FFFFFF), uint32(motion.GUID>>24)&0x00FFFFFF)
+		s.server.respawnCreatureNow(ctx, motion, uint32(motion.GUID&0x00FFFFFF), uint32(motion.GUID>>24)&0x00FFFFFF, motion.Map, motion.InstanceID)
 	}
 	for _, st := range goRespawns {
 		s.server.setGameObjectHiddenInInstance(st.Map, st.InstanceID, st.GUID, false)
@@ -2021,7 +2021,7 @@ func (s *session) handleCmdRespawn(ctx context.Context) bool {
 // broadcast with no live incarnation). A failed curhealth update keeps the
 // record pending instead of dropping it, unlike the due path's
 // collection-time delete.
-func (s *Server) respawnCreatureNow(ctx context.Context, motion *creatureMotion, spawnGUID, entry uint32) bool {
+func (s *Server) respawnCreatureNow(ctx context.Context, motion *creatureMotion, spawnGUID, entry, mapID, instanceID uint32) bool {
 	if s == nil || spawnGUID == 0 {
 		return false
 	}
@@ -2032,15 +2032,18 @@ func (s *Server) respawnCreatureNow(ctx context.Context, motion *creatureMotion,
 	found := false
 	var instanceKey instanceAdmissionKey
 	inInstance := false
+	// GetRespawnInfo is per-Map (Map.cpp:3201-3208): only the caller's
+	// (map, instance) record counts, never another instance's copy of
+	// the same spawnId.
 	s.motionMu.Lock()
-	if rec, ok := s.creatureRespawns[spawnGUID]; ok {
-		record, found = rec, true
+	if instanceID == 0 {
+		if rec, ok := s.creatureRespawns[spawnGUID]; ok && rec.Map == mapID {
+			record, found = rec, true
+		}
 	} else {
-		for key, respawns := range s.instanceCreatureRespawns {
-			if rec, ok := respawns[spawnGUID]; ok {
-				record, found, instanceKey, inInstance = rec, true, key, true
-				break
-			}
+		instanceKey = instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
+		if rec, ok := s.instanceCreatureRespawns[instanceKey][spawnGUID]; ok {
+			record, found, inInstance = rec, true, true
 		}
 	}
 	s.motionMu.Unlock()

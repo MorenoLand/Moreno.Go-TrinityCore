@@ -779,7 +779,7 @@ func (s *Server) respawnICBGCreature(ctx context.Context, ic *icBattlegroundStat
 	}
 	if motion.Health == 0 {
 		spawnGUID := uint32(rec.GUID & 0x00FFFFFF)
-		s.respawnCreatureNow(ctx, motion, spawnGUID, rec.Entry)
+		s.respawnCreatureNow(ctx, motion, spawnGUID, rec.Entry, ICMapID, rec.InstanceID)
 	}
 }
 

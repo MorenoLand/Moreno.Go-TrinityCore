@@ -280,24 +280,50 @@ func (s *Server) spawnGroupHiddenFromSweep(ctx context.Context, mapID, instanceI
 	return !s.spawnGroupIsActiveLocked(mapID, instanceID, tmpl)
 }
 
-// spawnGroupOfMember resolves the info-line group for one spawn: group 0
-// (unlisted) returns groupID 0 with a nil template, which the caller
-// suppresses exactly like C++'s groupId check.
+// spawnGroupOfMember resolves the spawn group for one spawn. A listed
+// member returns its group; an unlisted DB spawn returns the default
+// group 0, or the legacy group 1 when its row sits on a transport map
+// (ObjectMgr::LoadCreatures/LoadGameobjects assign GetDefaultSpawnGroup
+// to every row and force GetLegacySpawnGroup for transport spawns,
+// ObjectMgr.cpp:2142/2158, :2447/:2480) — so transport spawns carry
+// compat mode and a customized group 0's flags reach unlisted spawns,
+// as in C++. A spawn with no DB row (temp summon) has no metadata and
+// returns a nil template. The third return is the group's active
+// state on this (map, instance), not existence.
 func (s *Server) spawnGroupOfMember(ctx context.Context, db *sql.DB, spawnType uint8, spawnID, mapID, instanceID uint32) (uint32, *spawnGroupTemplate, bool) {
 	if err := s.ensureSpawnGroups(ctx, db); err != nil {
 		return 0, nil, false
 	}
 	s.spawnGroupMu.RLock()
-	defer s.spawnGroupMu.RUnlock()
 	groupID, ok := s.spawnGroupMemberGroup[spawnGroupMemberKey{Type: spawnType, SpawnID: spawnID}]
-	if !ok {
+	if ok {
+		tmpl := s.spawnGroupTemplates[groupID]
+		active := tmpl != nil && s.spawnGroupIsActiveLocked(mapID, instanceID, tmpl)
+		s.spawnGroupMu.RUnlock()
+		if tmpl == nil {
+			return 0, nil, false
+		}
+		return groupID, tmpl, active
+	}
+	defaultTmpl := s.spawnGroupTemplates[0]
+	legacyTmpl := s.spawnGroupTemplates[1]
+	s.spawnGroupMu.RUnlock()
+	table := "creature"
+	if spawnType == spawnTypeGameObject {
+		table = "gameobject"
+	}
+	var rowMap uint32
+	if err := db.QueryRowContext(ctx, "SELECT map FROM "+table+" WHERE guid = ?", spawnID).Scan(&rowMap); err != nil {
 		return 0, nil, false
 	}
-	tmpl := s.spawnGroupTemplates[groupID]
-	if tmpl == nil {
+	var transport int
+	if err := db.QueryRowContext(ctx, "SELECT 1 FROM gameobject_template WHERE type = 15 AND data0 = ? LIMIT 1", rowMap).Scan(&transport); err == nil && legacyTmpl != nil {
+		return 1, legacyTmpl, true
+	}
+	if defaultTmpl == nil {
 		return 0, nil, false
 	}
-	return groupID, tmpl, s.spawnGroupIsActiveLocked(mapID, instanceID, tmpl)
+	return 0, defaultTmpl, s.spawnGroupIsActive(mapID, instanceID, defaultTmpl)
 }
 
 // spawnGroupCreatureRespawnPending mirrors the Map respawn-timer check:
@@ -309,7 +335,7 @@ func (s *Server) spawnGroupCreatureRespawnPending(mapID, instanceID, guid uint32
 	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
-	if _, ok := s.creatureRespawns[guid]; ok {
+	if rec, ok := s.creatureRespawns[guid]; ok && instanceID == 0 && rec.Map == mapID {
 		return true
 	}
 	if respawns, ok := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; ok {
@@ -320,18 +346,31 @@ func (s *Server) spawnGroupCreatureRespawnPending(mapID, instanceID, guid uint32
 }
 
 // spawnGroupClearCreatureRespawn mirrors Map::RemoveRespawnTime for one
-// creature spawn: in-memory records plus the saved respawn row.
+// creature spawn (Map.h:788-795): the in-memory record for this
+// (map, instance) pair, and the saved respawn row only when a record
+// existed — RemoveRespawnTime's alwaysDeleteFromDB defaults false, so
+// a DB-only row survives a clear with no pending timer.
 func (s *Server) spawnGroupClearCreatureRespawn(ctx context.Context, mapID, instanceID, guid uint32) {
 	if s == nil {
 		return
 	}
+	found := false
 	s.motionMu.Lock()
-	delete(s.creatureRespawns, guid)
-	if respawns, ok := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; ok {
-		delete(respawns, guid)
+	if instanceID == 0 {
+		if rec, ok := s.creatureRespawns[guid]; ok && rec.Map == mapID {
+			delete(s.creatureRespawns, guid)
+			found = true
+		}
+	} else if respawns, ok := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; ok {
+		if _, ok := respawns[guid]; ok {
+			delete(respawns, guid)
+			found = true
+		}
 	}
 	s.motionMu.Unlock()
-	s.deleteCreatureRespawnRow(ctx, guid, mapID, instanceID)
+	if found {
+		s.deleteCreatureRespawnRow(ctx, guid, mapID, instanceID)
+	}
 }
 
 // clearCreatureRespawnTimes mirrors the respawn-time leg of
@@ -346,10 +385,8 @@ func (s *Server) clearCreatureRespawnTimes(ctx context.Context, guid, mapID uint
 	}
 	instances := make(map[uint32]bool)
 	s.motionMu.Lock()
-	if rec, ok := s.creatureRespawns[guid]; ok {
-		if rec.Map == mapID {
-			instances[rec.InstanceID] = true
-		}
+	if rec, ok := s.creatureRespawns[guid]; ok && rec.Map == mapID {
+		instances[rec.InstanceID] = true
 		delete(s.creatureRespawns, guid)
 	}
 	for key, respawns := range s.instanceCreatureRespawns {
@@ -468,12 +505,18 @@ func (s *Server) spawnGroupDespawn(ctx context.Context, db *sql.DB, mapID, insta
 	for _, m := range members {
 		pendingBefore := false
 		if m.Type == spawnTypeCreature {
+			corpseRemoved := s.creatureCorpseRemoved(m.SpawnID, mapID, instanceID)
 			pendingBefore = s.spawnGroupCreatureRespawnPending(mapID, instanceID, m.SpawnID)
 			if deleteRespawnTimes {
 				s.spawnGroupClearCreatureRespawn(ctx, mapID, instanceID, m.SpawnID)
 			}
-			if s.spawnGroupRemoveCreatureMotion(ctx, mapID, instanceID, creatureWorldGUID(m.SpawnID, m.Entry)) != nil {
-				count++
+			if motion := s.spawnGroupRemoveCreatureMotion(ctx, mapID, instanceID, creatureWorldGUID(m.SpawnID, m.Entry)); motion != nil {
+				// Map::DespawnAll counts live map objects (Map.cpp:3130-3151);
+				// a corpse-removed placeholder is already gone in C++ and
+				// counts 0, though the Go motion still needs removing.
+				if !(motion.Health == 0 && corpseRemoved) {
+					count++
+				}
 				continue
 			}
 			if wasActive && !pendingBefore {
