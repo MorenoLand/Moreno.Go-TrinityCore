@@ -303,6 +303,36 @@ func gobjectEulerFromQuat(x, y, z, w float32) (yaw, pitch, roll float32) {
 	return yaw, pitch, roll
 }
 
+// quaternionIsUnit mirrors QuaternionData::isUnit (GameObject.cpp:96-99):
+// |x^2+y^2+z^2+w^2-1| < 1e-5 in float arithmetic. The two C++ callers are
+// the load-time validations: a non-unit gameobject rotation defaults to
+// the orientation-only quaternion (ObjectMgr.cpp:2518-2522) and a non-unit
+// gameobject_addon parent rotation defaults to identity
+// (ObjectMgr.cpp:1385-1389).
+func quaternionIsUnit(x, y, z, w float32) bool {
+	return math.Abs(float64(x*x+y*y+z*z+w*w-1.0)) < 1e-5
+}
+
+// validatedGameObjectRotation applies the ObjectMgr.cpp:2518-2522 load
+// rule to a DB rotation: non-unit quaternions are replaced by
+// fromEulerAnglesZYX(orientation, 0, 0).
+func validatedGameObjectRotation(x, y, z, w, orientation float32) (float32, float32, float32, float32) {
+	if quaternionIsUnit(x, y, z, w) {
+		return x, y, z, w
+	}
+	return gobjectQuatFromEulerZYX(float64(orientation), 0, 0)
+}
+
+// validatedParentRotation applies the ObjectMgr.cpp:1385-1389 load rule
+// to a gameobject_addon parent rotation: non-unit quaternions reset to
+// the QuaternionData default (identity).
+func validatedParentRotation(rotation [4]float32) [4]float32 {
+	if quaternionIsUnit(rotation[0], rotation[1], rotation[2], rotation[3]) {
+		return rotation
+	}
+	return [4]float32{0, 0, 0, 1}
+}
+
 // gobjectRefreshSpawn mirrors the C++ Delete()+LoadFromDB() respawn trick
 // (cs_gobject.cpp:351-361, 396-406): the 3.3.5a client caches deleted objects,
 // so the object is despawned and re-broadcast as a fresh create block.

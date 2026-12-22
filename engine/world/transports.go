@@ -658,7 +658,8 @@ func (s *Server) loadTransportPassengers(ctx context.Context, transport *contine
 			if objects.Scan(&guid, &entry, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &state, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &phaseMask) != nil {
 				continue
 			}
-			spawn = gameObjectSpawn{GUID: uint32(guid), Entry: uint32(entry), Map: transport.TransportMapID, X: float32(x), Y: float32(y), Z: float32(z), Orientation: float32(orientation), RotationX: float32(rotationX), RotationY: float32(rotationY), RotationZ: float32(rotationZ), RotationW: float32(rotationW), State: uint8(state), AnimProgress: uint8(animProgress), Type: uint8(objectType), DisplayID: uint32(displayID), Size: float32(size), Flags: uint32(flags), Faction: uint32(faction), ArtKit: uint8(artKit), ParentRotation: [4]float32{float32(parentRotation0), float32(parentRotation1), float32(parentRotation2), float32(parentRotation3)}, PhaseMask: uint32(phaseMask)}
+			spawn = gameObjectSpawn{GUID: uint32(guid), Entry: uint32(entry), Map: transport.TransportMapID, X: float32(x), Y: float32(y), Z: float32(z), Orientation: float32(orientation), State: uint8(state), AnimProgress: uint8(animProgress), Type: uint8(objectType), DisplayID: uint32(displayID), Size: float32(size), Flags: uint32(flags), Faction: uint32(faction), ArtKit: uint8(artKit), ParentRotation: validatedParentRotation([4]float32{float32(parentRotation0), float32(parentRotation1), float32(parentRotation2), float32(parentRotation3)}), PhaseMask: uint32(phaseMask)}
+			spawn.RotationX, spawn.RotationY, spawn.RotationZ, spawn.RotationW = validatedGameObjectRotation(float32(rotationX), float32(rotationY), float32(rotationZ), float32(rotationW), spawn.Orientation)
 			transport.StaticObjects = append(transport.StaticObjects, spawn)
 		}
 		objects.Close()

@@ -262,20 +262,21 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	}
 	low := uint32(guid & 0xFFFFFF)
 	entry := uint32(guid>>24) & 0xFFFFFF
-	var goX, goY, goZ, goO, size, pr0, pr1, pr2, pr3 float64
+	var goX, goY, goZ, goO, size, pr0, pr1, pr2, pr3, rot0, rot1, rot2, rot3 float64
 	var goState, animProgress, goType, displayID, flags, faction, artKit, data1, phaseMask int64
 	var iconName string
 	err := s.WorldStore.DB.QueryRowContext(context.Background(), `SELECT g.position_x, g.position_y, g.position_z, g.orientation, g.state, g.animprogress,
 		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0),
 		COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0),
-		COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1)
+		COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1),
+		g.rotation0, g.rotation1, g.rotation2, g.rotation3
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
 		LEFT JOIN gameobject_addon AS ga ON ga.guid = g.guid
 		WHERE g.guid = ? AND g.id = ? AND g.map = ? LIMIT 1`, low, entry, mapID).Scan(
 		&goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask,
-		&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3)
+		&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3, &rot0, &rot1, &rot2, &rot3)
 	if err != nil {
 		return nil
 	}
@@ -301,8 +302,13 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 		Faction:        uint32(faction),
 		PhaseMask:      uint32(phaseMask),
 		Data1:          uint32(data1),
-		ParentRotation: [4]float32{float32(pr0), float32(pr1), float32(pr2), float32(pr3)},
+		ParentRotation: validatedParentRotation([4]float32{float32(pr0), float32(pr1), float32(pr2), float32(pr3)}),
 	}
+	// m_localRotation (GameObject.cpp:321 SetLocalRotation in Create):
+	// the DB rotation, with the ObjectMgr.cpp:2518-2522 non-unit
+	// replacement. Without this the record read as identity in every
+	// dyn-sourced create block.
+	dyn.LocalRotation[0], dyn.LocalRotation[1], dyn.LocalRotation[2], dyn.LocalRotation[3] = validatedGameObjectRotation(float32(rot0), float32(rot1), float32(rot2), float32(rot3), dyn.Orientation)
 	s.storeGameObjectState(dyn)
 	return dyn
 }

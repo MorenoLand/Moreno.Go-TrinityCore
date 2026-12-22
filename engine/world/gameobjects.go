@@ -449,10 +449,10 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		spawn.Entry = uint32(entry)
 		spawn.Map = uint32(mapID)
 		spawn.X, spawn.Y, spawn.Z, spawn.Orientation = float32(x), float32(y), float32(z), float32(orientation)
-		spawn.RotationX, spawn.RotationY, spawn.RotationZ, spawn.RotationW = float32(rotationX), float32(rotationY), float32(rotationZ), float32(rotationW)
+		spawn.RotationX, spawn.RotationY, spawn.RotationZ, spawn.RotationW = validatedGameObjectRotation(float32(rotationX), float32(rotationY), float32(rotationZ), float32(rotationW), spawn.Orientation)
 		spawn.State, spawn.AnimProgress, spawn.ArtKit, spawn.Type = uint8(stateValue), uint8(animProgress), uint8(artKit), uint8(objectType)
 		spawn.DisplayID, spawn.Size, spawn.Flags, spawn.Faction = uint32(displayID), float32(size), uint32(flags), uint32(faction)
-		spawn.ParentRotation = [4]float32{float32(parentRotation0), float32(parentRotation1), float32(parentRotation2), float32(parentRotation3)}
+		spawn.ParentRotation = validatedParentRotation([4]float32{float32(parentRotation0), float32(parentRotation1), float32(parentRotation2), float32(parentRotation3)})
 		if dyn := s.gameObjectState(state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry)); dyn != nil {
 			spawn.State = dyn.State
 		}
@@ -2033,13 +2033,14 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 	}
 
 	var goMap, goState, goType, displayID, data1, phaseMask int64
-	var goX, goY, goZ, goO, size float64
+	var goX, goY, goZ, goO, size, rot0, rot1, rot2, rot3 float64
 	var iconName, scriptName string
 	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.state,
-		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0), COALESCE(t.ScriptName, '')
+		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0), COALESCE(t.ScriptName, ''),
+		g.rotation0, g.rotation1, g.rotation2, g.rotation3
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
-		WHERE g.guid = ? AND g.id = ? LIMIT 1`, lowGUID, entry).Scan(&goMap, &goX, &goY, &goZ, &goO, &goState, &goType, &displayID, &size, &data1, &iconName, &phaseMask, &scriptName)
+		WHERE g.guid = ? AND g.id = ? LIMIT 1`, lowGUID, entry).Scan(&goMap, &goX, &goY, &goZ, &goO, &goState, &goType, &displayID, &size, &data1, &iconName, &phaseMask, &scriptName, &rot0, &rot1, &rot2, &rot3)
 	if err != nil {
 		return nil, err
 	}
@@ -2069,6 +2070,9 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 		PhaseMask:             uint32(phaseMask),
 		Data1:                 uint32(data1),
 	}
+	// m_localRotation twin, ObjectMgr.cpp:2518-2522 non-unit rule
+	// applied (see materializeStaticGameObjectState).
+	dyn.LocalRotation[0], dyn.LocalRotation[1], dyn.LocalRotation[2], dyn.LocalRotation[3] = validatedGameObjectRotation(float32(rot0), float32(rot1), float32(rot2), float32(rot3), dyn.Orientation)
 	if dyn.Type == GameObjectTypeFishingHole {
 		var minOpens, maxOpens int64
 		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(data2, 0), COALESCE(data3, 0) FROM gameobject_template WHERE entry = ?", entry).Scan(&minOpens, &maxOpens); err == nil && maxOpens > 0 {
