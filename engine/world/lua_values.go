@@ -15,9 +15,12 @@ import (
 // typed accessors are bit reinterpretations of the slot value: float
 // slots read/write float32 bits, byte/uint16 slots read/write sub-fields
 // of the slot, uint64 slots span two adjacent slots. Set* writes are
-// change-only with a values-update broadcast (Object.cpp Set* arms);
-// UpdateUInt32Value broadcasts even when unchanged (its C++ arm marks
-// dirty unconditionally). Out-of-range byte/uint16 offsets error: C++
+// change-only with a values-update broadcast (Object.cpp Set* arms).
+// UpdateUInt32Value's C++ arm marks the slot dirty unconditionally but
+// never queues the object (no AddToObjectUpdateIfNeeded), so an
+// unchanged write sends nothing and a changed one rides the next
+// queued update; Go has no dirty-mask queue, so it broadcasts on
+// change only, like the Set* arms. Out-of-range byte/uint16 offsets error: C++
 // asserts on them in debug, and the release read would be adjacent-slot
 // garbage, so failing fast beats returning it.
 // Gameobject indexed-value field indices (UpdateFields.h, OBJECT_END
@@ -137,12 +140,12 @@ func unitHealthPctMethods(read func() (health, maxHealth uint32)) map[string]scr
 }
 
 func registerIndexedValueMethods(methods map[string]scripting.ObjectMethod, backend indexedValueBackend) {
-	setSlot := func(index int, value uint32, always bool) error {
+	setSlot := func(index int, value uint32) error {
 		fields, changed, ok := backend.write(index, func(uint32) uint32 { return value })
 		if !ok {
 			return nil
 		}
-		if (always || changed) && len(fields) > 0 {
+		if changed && len(fields) > 0 {
 			backend.broadcast(fields)
 		}
 		return nil
@@ -234,7 +237,7 @@ func registerIndexedValueMethods(methods map[string]scripting.ObjectMethod, back
 		if err != nil {
 			return nil, err
 		}
-		return nil, setSlot(int(index), uint32(value), false)
+		return nil, setSlot(int(index), uint32(value))
 	}
 	methods["SetUInt32Value"] = func(_ context.Context, args []any) ([]any, error) {
 		index, err := luaUint32Arg(args, 0)
@@ -245,7 +248,7 @@ func registerIndexedValueMethods(methods map[string]scripting.ObjectMethod, back
 		if err != nil {
 			return nil, err
 		}
-		return nil, setSlot(int(index), value, false)
+		return nil, setSlot(int(index), value)
 	}
 	methods["UpdateUInt32Value"] = func(_ context.Context, args []any) ([]any, error) {
 		index, err := luaUint32Arg(args, 0)
@@ -256,7 +259,7 @@ func registerIndexedValueMethods(methods map[string]scripting.ObjectMethod, back
 		if err != nil {
 			return nil, err
 		}
-		return nil, setSlot(int(index), value, true)
+		return nil, setSlot(int(index), value)
 	}
 	methods["SetFloatValue"] = func(_ context.Context, args []any) ([]any, error) {
 		index, err := luaUint32Arg(args, 0)
@@ -267,7 +270,13 @@ func registerIndexedValueMethods(methods map[string]scripting.ObjectMethod, back
 		if err != nil {
 			return nil, err
 		}
-		return nil, setSlot(int(index), math.Float32bits(value), false)
+		// C++ SetFloatValue compares as float, so -0.0 over +0.0 (and
+		// vice versa) is unchanged and neither stores nor broadcasts;
+		// a bits compare in the backend would do both.
+		if old, ok := backend.read(int(index)); ok && math.Float32frombits(old) == value {
+			return nil, nil
+		}
+		return nil, setSlot(int(index), math.Float32bits(value))
 	}
 	methods["SetByteValue"] = func(_ context.Context, args []any) ([]any, error) {
 		index, err := luaUint32Arg(args, 0)
