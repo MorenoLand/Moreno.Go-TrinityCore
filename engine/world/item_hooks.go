@@ -624,6 +624,21 @@ func (s *session) tickItemDurations(ctx context.Context, elapsed int64) {
 		}
 		entry := uint32(itemEntry)
 		s.fireItemEvent(ctx, entry, scripting.ItemEventOnExpire, s.luaPlayer(), entry)
+		// DestroyItem's contained-item recursion (Player.cpp:12640-12642)
+		// destroys contents before the bag itself, each firing OnRemove.
+		var contained []int64
+		if rows, err := db.QueryContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = ?", s.playerGUID, itemGUID); err == nil {
+			for rows.Next() {
+				var cg int64
+				if rows.Scan(&cg) == nil {
+					contained = append(contained, cg)
+				}
+			}
+			rows.Close()
+		}
+		for _, cg := range contained {
+			s.fireItemRemoveHook(ctx, uint64(cg))
+		}
 		// Item::UpdateDuration (Item.cpp:314-316) fires OnExpire and then
 		// destroys the item via DestroyItem, so OnRemove follows OnExpire.
 		s.fireItemRemoveHook(ctx, uint64(itemGUID))
@@ -634,6 +649,21 @@ func (s *session) tickItemDurations(ctx context.Context, elapsed int64) {
 			s.removeItemDependentAuras(ctx, uint64(itemGUID))
 			s.applyEnchantEquipSpells(ctx, itemGUID, entry, false)
 		}
+		// The SaveToDB ITEM_REMOVED legs (Item.cpp:380-397): gift rows,
+		// refund/tradeable state and stored container loot go with the
+		// expired item and anything inside it.
+		for _, cg := range contained {
+			s.setItemNotRefundable(ctx, uint64(cg))
+			s.clearSoulboundTradeable(ctx, uint64(cg))
+			_, _ = db.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", cg)
+			s.server.removeStoredContainerLoot(ctx, uint64(cg))
+			_, _ = db.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", cg)
+		}
+		s.setItemNotRefundable(ctx, uint64(itemGUID))
+		s.clearSoulboundTradeable(ctx, uint64(itemGUID))
+		_, _ = db.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", itemGUID)
+		s.server.removeStoredContainerLoot(ctx, uint64(itemGUID))
+		_, _ = db.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND bag = ?", s.playerGUID, itemGUID)
 		_, _ = db.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", s.playerGUID, itemGUID)
 		_, _ = db.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", itemGUID)
 		s.applyItemObtainSpells(ctx, entry, 0, false)

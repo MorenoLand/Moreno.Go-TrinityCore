@@ -574,12 +574,15 @@ func (s *session) itemInsideBag(ctx context.Context, bagItemGUID, itemGUID uint6
 	return n > 0
 }
 
+// itemIsBag mirrors Item::IsBag (Item.h:102): InventoryType ==
+// INVTYPE_BAG (18) decides, not ContainerSlots — NewItemOrBag
+// (Container/Bag.h:67-70) constructs a Bag on the same test.
 func (s *session) itemIsBag(ctx context.Context, itemGUID uint64) bool {
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return false
 	}
-	var slots int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, itemGUID).Scan(&slots); err != nil || slots <= 0 {
+	var invType int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(InventoryType, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, itemGUID).Scan(&invType); err != nil || invType != 18 {
 		return false
 	}
 	return true
@@ -1960,9 +1963,21 @@ func (s *session) handleDestroyItem(ctx context.Context, payload []byte) bool {
 			s.fireItemRemoveHook(ctx, uint64(cg))
 		}
 		s.fireItemRemoveHook(ctx, uint64(itemGUID))
+		// Player::DestroyItem (Player.cpp:12645-12660) + Item::SaveToDB
+		// ITEM_REMOVED (Item.cpp:380-397): wrapped items drop their
+		// character_gifts row, refundable/soulbound-tradeable state
+		// clears, and unlooted stored container loot is removed.
 		for _, cg := range contained {
+			s.setItemNotRefundable(ctx, uint64(cg))
+			s.clearSoulboundTradeable(ctx, uint64(cg))
+			_, _ = db.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", cg)
+			s.server.removeStoredContainerLoot(ctx, uint64(cg))
 			_, _ = db.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", cg)
 		}
+		s.setItemNotRefundable(ctx, uint64(itemGUID))
+		s.clearSoulboundTradeable(ctx, uint64(itemGUID))
+		_, _ = db.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", itemGUID)
+		s.server.removeStoredContainerLoot(ctx, uint64(itemGUID))
 		_, _ = db.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND bag = ?", s.playerGUID, itemGUID)
 		_, _ = db.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", itemGUID)
 		// Player::RemoveItem arm (Player.cpp:12660): a destroyed item sheds
@@ -2461,7 +2476,7 @@ const (
 	equipErrOnlyAmmoCanGoHere                 = 7  // C++ EQUIP_ERR_ONLY_AMMO_CAN_GO_HERE (ItemDefines.h:33)
 	equipErrBagFull6                          = 62 // C++ EQUIP_ERR_BAG_FULL6 (ItemDefines.h:88)
 	equipErrNonemptyBagOverOtherBag           = 5
-	equipErrCantUnequip                       = 6 // C++ EQUIP_ERR_CANT_UNEQUIP (ItemDefines.h:32)
+	equipErrCantTradeEquipBags                = 6 // C++ EQUIP_ERR_CANT_TRADE_EQUIP_BAGS (ItemDefines.h:32)
 	equipErrCantEquipWithTwohanded            = 13
 	equipErrCantDualWield                     = 14
 	equipErrCantCarryMoreOfThis               = 17
@@ -6341,6 +6356,66 @@ func (s *Server) itemTemplateDuration(ctx context.Context, itemEntry uint32) int
 	return duration
 }
 
+// itemTemplateCreateSeed reads the Item::Create template seeds
+// (Item.cpp:288-293): ITEM_FIELD_DURATION from proto->Duration, the
+// per-spell charges from proto->Spells[i].SpellCharges (signed —
+// expendable items carry negative charges) in the SaveToDB string form
+// (Item.cpp:347-350), and durability at proto->MaxDurability (0 for
+// items without a durability pool, never a synthetic default). Query
+// failure reads as the zero seeds, like itemTemplateDuration.
+func (s *Server) itemTemplateCreateSeed(ctx context.Context, itemEntry uint32) (duration int64, charges string, maxDurability int64) {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0, "0 0 0 0 0 ", 0
+	}
+	var spellCharges [5]int64
+	if err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(Duration, 0), COALESCE(MaxDurability, 0),
+		COALESCE(spellcharges_1, 0), COALESCE(spellcharges_2, 0), COALESCE(spellcharges_3, 0),
+		COALESCE(spellcharges_4, 0), COALESCE(spellcharges_5, 0)
+		FROM item_template WHERE entry = ?`, itemEntry).Scan(&duration, &maxDurability,
+		&spellCharges[0], &spellCharges[1], &spellCharges[2], &spellCharges[3], &spellCharges[4]); err != nil {
+		return 0, "0 0 0 0 0 ", 0
+	}
+	charges = fmt.Sprintf("%d %d %d %d %d ", spellCharges[0], spellCharges[1], spellCharges[2], spellCharges[3], spellCharges[4])
+	return duration, charges, maxDurability
+}
+
+// randomPropertyEnchantments mirrors the enchantment writes of
+// Item::SetItemRandomProperties (Item.cpp:591-627): a positive id
+// writes the ItemRandomProperties enchants into PROP_ENCHANTMENT_SLOT_2..4
+// (slots 9-11), a negative id writes the ItemRandomSuffix enchants into
+// PROP_ENCHANTMENT_SLOT_0..2 (slots 7-9), each as an (id, 0, 0) triple
+// in the 36-field SaveToDB string. A zero id or a DBC miss writes
+// nothing (the C++ lookup-fail arm leaves the item untouched).
+func (s *Server) randomPropertyEnchantments(randomPropertyID int32) string {
+	if s == nil || s.Data == nil || randomPropertyID == 0 {
+		return ""
+	}
+	var enchants [3]uint32
+	firstSlot := 9
+	if randomPropertyID > 0 {
+		property, found, err := s.Data.ItemRandomProperties(uint32(randomPropertyID))
+		if err != nil || !found {
+			return ""
+		}
+		enchants = property.Enchantment
+	} else {
+		suffix, found, err := s.Data.ItemRandomSuffix(uint32(-int64(randomPropertyID)))
+		if err != nil || !found {
+			return ""
+		}
+		enchants = suffix.Enchantment
+		firstSlot = 7
+	}
+	fields := make([]string, 36)
+	for i := range fields {
+		fields[i] = "0"
+	}
+	for i, enchantID := range enchants {
+		fields[(firstSlot+i)*3] = strconv.FormatUint(uint64(enchantID), 10)
+	}
+	return strings.Join(fields, " ") + " "
+}
+
 func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, itemEntry, count uint32, randomPropertyID int32) (*inventoryStoreResult, error) {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return nil, errors.New("characters database not available")
@@ -6354,20 +6429,16 @@ func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, i
 	// pile first, then split across as many new maxStack-bounded stacks as
 	// needed — never a single over-full row.
 	maxStack := uint32(1)
-	var maxDurability int64 = 100
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		var stackable int64
 		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&stackable); err == nil {
 			maxStack = itemMaxStackSize(stackable)
 		}
-		var md int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MaxDurability, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&md); err == nil && md > 0 {
-			maxDurability = md
-		}
 	}
-	// Item::Create (Item.cpp:291) seeds ITEM_FIELD_DURATION from the
-	// template at once — every new stack carries it, never 0-forced.
-	newItemDuration := s.server.itemTemplateDuration(ctx, itemEntry)
+	// Item::Create (Item.cpp:288-293) seeds duration, spell charges and
+	// durability from the template at once — every new stack carries
+	// them, never 0-forced or defaulted.
+	newItemDuration, newItemCharges, maxDurability := s.server.itemTemplateCreateSeed(ctx, itemEntry)
 
 	// 1. Merge into existing partial stacks first. Player::CanStoreNewItem
 	// fills every partial pile before opening new stacks; a single merge
@@ -6463,8 +6534,8 @@ func (s *session) storeOrStackItemCore(ctx context.Context, playerGUID uint64, i
 		nextGUID := uint64(baseGUID) + uint64(i) + 1
 		if _, err = tx.ExecContext(ctx, `INSERT INTO item_instance
 			(guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
-			VALUES (?, ?, ?, 0, ?, ?, '', 0, '', ?, ?, 0, '')`,
-			nextGUID, itemEntry, playerGUID, stackCount, newItemDuration, randomPropertyID, maxDurability); err != nil {
+			VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?, ?, ?, 0, '')`,
+			nextGUID, itemEntry, playerGUID, stackCount, newItemDuration, newItemCharges, s.server.randomPropertyEnchantments(randomPropertyID), randomPropertyID, maxDurability); err != nil {
 			_ = tx.Rollback()
 			return nil, err
 		}

@@ -1292,8 +1292,8 @@ func (s *session) grantQuestStartItem(ctx context.Context, itemEntry, count uint
 	// Player::AddQuest (QuestDef.cpp): a quest's source item lands via the
 	// StoreNewItem path — Item::Create seeds proto->Duration (Item.cpp:291)
 	// and AddItemDurations pushes SMSG_ITEM_TIME_UPDATE at once.
-	startDuration := s.server.itemTemplateDuration(ctx, itemEntry)
-	_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, 0, ?, ?, 0, 0, '', 0, 100, 0, '')", nextGUID, itemEntry, s.playerGUID, count, startDuration)
+	startDuration, startCharges, startDurability := s.server.itemTemplateCreateSeed(ctx, itemEntry)
+	_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, 0, ?, ?, ?, 0, '', 0, ?, 0, '')", nextGUID, itemEntry, s.playerGUID, count, startDuration, startCharges, startDurability)
 	_, _ = cdb.ExecContext(ctx, "INSERT INTO character_inventory (guid, bag, slot, item) VALUES (?, 0, ?, ?)", s.playerGUID, freeSlot, nextGUID)
 	s.adjustQuestItemCount(ctx, itemEntry, count, true)
 	_ = s.sendItemCreate(nextGUID, itemEntry, count, 0, freeSlot)

@@ -2229,16 +2229,19 @@ func (s *session) normalizeInventoryItemFields(ctx context.Context, state *playe
 		return false
 	}
 	cdb, wdb := s.server.CharactersStore.DB, s.server.WorldStore.DB
-	rows, err := cdb.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, COALESCE(ii.duration, 0), COALESCE(ii.flags, 0), COALESCE(ii.durability, 0)
+	rows, err := cdb.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, COALESCE(ii.duration, 0), COALESCE(ii.flags, 0), COALESCE(ii.durability, 0), COALESCE(ii.randomPropertyId, 0), COALESCE(ii.enchantments, '')
 		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ?`, state.GUID)
 	if err != nil {
 		return false
 	}
-	type itemFields struct{ guid, entry, duration, flags, durability int64 }
+	type itemFields struct {
+		guid, entry, duration, flags, durability, randomPropertyID int64
+		enchantments                                               string
+	}
 	items := make([]itemFields, 0)
 	for rows.Next() {
 		var item itemFields
-		if rows.Scan(&item.guid, &item.entry, &item.duration, &item.flags, &item.durability) == nil {
+		if rows.Scan(&item.guid, &item.entry, &item.duration, &item.flags, &item.durability, &item.randomPropertyID, &item.enchantments) == nil {
 			items = append(items, item)
 		}
 	}
@@ -2266,12 +2269,42 @@ func (s *session) normalizeInventoryItemFields(ctx context.Context, state *playe
 		if uint32(flags)&itemInstanceFlagWrapped == 0 && durability > maxDurability {
 			durability = maxDurability
 		}
-		if duration == item.duration && flags == item.flags && durability == item.durability {
-			continue
+		if duration != item.duration || flags != item.flags || durability != item.durability {
+			_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET duration = ?, flags = ?, durability = ? WHERE guid = ?", duration, flags, durability, item.guid)
+			changed = true
+			s.debug("inventory item fields normalized", "guid", state.GUID, "item", item.guid)
 		}
-		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET duration = ?, flags = ?, durability = ? WHERE guid = ?", duration, flags, durability, item.guid)
-		changed = true
-		s.debug("inventory item fields normalized", "guid", state.GUID, "item", item.guid)
+		// Item::SetItemRandomProperties (Item.cpp:591-627) writes the
+		// random-property enchants into slots 7-11 at creation; rows
+		// minted before that seed existed carry the id alone, so the
+		// equip-spell/damage enchant readers never see them. Backfill
+		// only when every target slot still reads zero.
+		if item.randomPropertyID != 0 {
+			if seed := s.server.randomPropertyEnchantments(int32(item.randomPropertyID)); seed != "" {
+				fields := strings.Fields(item.enchantments)
+				for len(fields) < 36 {
+					fields = append(fields, "0")
+				}
+				seedFields := strings.Fields(seed)
+				firstSlot := 9
+				if item.randomPropertyID < 0 {
+					firstSlot = 7
+				}
+				empty := true
+				for slot := firstSlot; slot < firstSlot+3; slot++ {
+					if fields[slot*3] != "0" {
+						empty = false
+					}
+				}
+				if empty {
+					for slot := firstSlot; slot < firstSlot+3; slot++ {
+						fields[slot*3] = seedFields[slot*3]
+					}
+					_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET enchantments = ? WHERE guid = ?", strings.Join(fields, " ")+" ", item.guid)
+					changed = true
+				}
+			}
+		}
 	}
 	return changed
 }
@@ -2376,7 +2409,38 @@ func (s *session) updateOfflineRealtimeItemDurations(ctx context.Context, state 
 			// the online tick; the item row still exists, so the remove
 			// hook can resolve its object.
 			s.fireItemEvent(ctx, uint32(item.entry), scripting.ItemEventOnExpire, s.luaPlayer(), uint32(item.entry))
+			// DestroyItem's contained-item recursion
+			// (Player.cpp:12640-12642) destroys contents before the
+			// bag itself, as in the online tick.
+			var contained []int64
+			if rows, err := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT item FROM character_inventory WHERE guid = ? AND bag = ?", state.GUID, item.guid); err == nil {
+				for rows.Next() {
+					var cg int64
+					if rows.Scan(&cg) == nil {
+						contained = append(contained, cg)
+					}
+				}
+				rows.Close()
+			}
+			for _, cg := range contained {
+				s.fireItemRemoveHook(ctx, uint64(cg))
+			}
 			s.fireItemRemoveHook(ctx, uint64(item.guid))
+			// SaveToDB ITEM_REMOVED legs (Item.cpp:380-397).
+			for _, cg := range contained {
+				s.setItemNotRefundable(ctx, uint64(cg))
+				s.clearSoulboundTradeable(ctx, uint64(cg))
+				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", cg)
+				s.server.removeStoredContainerLoot(ctx, uint64(cg))
+				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", cg)
+			}
+			s.setItemNotRefundable(ctx, uint64(item.guid))
+			s.clearSoulboundTradeable(ctx, uint64(item.guid))
+			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_gifts WHERE item_guid = ?", item.guid)
+			s.server.removeStoredContainerLoot(ctx, uint64(item.guid))
+			if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND bag = ?", state.GUID, item.guid); err != nil {
+				return err
+			}
 			if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", state.GUID, item.guid); err != nil {
 				return err
 			}

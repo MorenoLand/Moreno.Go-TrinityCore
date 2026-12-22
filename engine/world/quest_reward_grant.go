@@ -1239,7 +1239,7 @@ func (s *session) storeQuestRewardItems(ctx context.Context, tx *sql.Tx, invento
 		remaining := uint64(item.Quantity)
 		// Item::Create (Item.cpp:291) seeds ITEM_FIELD_DURATION from the
 		// template at once on every freshly created quest-reward stack.
-		rewardDuration := s.server.itemTemplateDuration(ctx, item.ID)
+		rewardDuration, rewardCharges, rewardDurability := s.server.itemTemplateCreateSeed(ctx, item.ID)
 		for index := range inventory {
 			record := &inventory[index]
 			if record.Entry != item.ID || record.Count >= uint32(stackable) || remaining == 0 {
@@ -1285,7 +1285,7 @@ func (s *session) storeQuestRewardItems(ctx context.Context, tx *sql.Tx, invento
 			if nextGUID == 0 {
 				return nil, nil, errors.New("item guid space exhausted")
 			}
-			if _, err := tx.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, 0, 0, ?, ?, '', 0, '', 0, 0, 0, NULL)", nextGUID, item.ID, s.playerGUID, add, rewardDuration); err != nil {
+			if _, err := tx.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, 0, 0, ?, ?, ?, 0, '', 0, ?, 0, NULL)", nextGUID, item.ID, s.playerGUID, add, rewardDuration, rewardCharges, rewardDurability); err != nil {
 				return nil, nil, err
 			}
 			if _, err := tx.ExecContext(ctx, "INSERT INTO character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", s.playerGUID, loc.BagKey, loc.Slot, nextGUID); err != nil {

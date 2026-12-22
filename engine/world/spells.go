@@ -59379,7 +59379,7 @@ type itemStoreTemplateInfo struct {
 	SocketColors            [3]uint32
 	SpellIDs                [5]uint32
 	SpellTriggers           [5]uint32
-	SpellCharges            [5]uint32
+	SpellCharges            [5]int32 // ItemTemplate::Spells[i].SpellCharges is int32 (ItemTemplate.h:580); expendable items carry negative charges
 	RangedModRange          float32
 	Delay                   uint32
 }
@@ -59415,7 +59415,8 @@ func (s *Server) getItemStoreTemplateInfo(ctx context.Context, entry uint32) (it
 	// uint32(-1) comparison in the DISENCHANT arm (Spell.cpp:7033) matches.
 	var requiredDisenchantSkill int32
 	var socketColors [3]uint32
-	var spellIDs, spellTriggers, spellCharges [5]uint32
+	var spellIDs, spellTriggers [5]uint32
+	var spellCharges [5]int32
 	var rangedModRange float64
 	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(stackable, 0), COALESCE(MaxCount, 0), COALESCE(ItemLimitCategory, 0),
 		COALESCE(ItemLevel, 0), COALESCE(RequiredLevel, 0),
@@ -61491,13 +61492,13 @@ func (s *session) checkSpellCreateManaGemCast(ctx context.Context, spell wotlk.S
 		}
 		var defaults [5]int32
 		for x := 0; x < maxItemProtoSpells; x++ {
-			defaults[x] = int32(proto.SpellCharges[x])
+			defaults[x] = proto.SpellCharges[x]
 		}
 		// Item::GetSpellCharges(x) (Item.h:159): the per-spell instance
 		// charge compared against the template max, Spell.cpp:7192-7195.
 		instanceCharges := parseItemSpellCharges(chargesRaw.String, defaults)
 		for x := 0; x < maxItemProtoSpells; x++ {
-			if proto.SpellCharges[x] != 0 && instanceCharges[x] == proto.SpellCharges[x] {
+			if proto.SpellCharges[x] != 0 && instanceCharges[x] == uint32(proto.SpellCharges[x]) {
 				return spellFailedItemAtMaxCharges
 			}
 		}
@@ -61764,13 +61765,13 @@ func (s *session) handleEffectCreateItem(ctx context.Context, targetGUID uint64,
 			}
 			if propertyID := s.rollCreatedItemRandomProperty(ctx, itemType); propertyID != 0 {
 				craftedRandomProperty = uint32(propertyID)
-				args := make([]interface{}, 0, len(created)+1)
-				args = append(args, propertyID)
+				args := make([]interface{}, 0, len(created)+2)
+				args = append(args, propertyID, s.server.randomPropertyEnchantments(propertyID))
 				for _, g := range created {
 					args = append(args, g)
 				}
 				_, _ = s.server.CharactersStore.DB.ExecContext(ctx,
-					"UPDATE item_instance SET randomPropertyId = ? WHERE guid IN ("+placeholders+")", args...)
+					"UPDATE item_instance SET randomPropertyId = ?, enchantments = ? WHERE guid IN ("+placeholders+")", args...)
 			}
 		}
 	}
@@ -65700,8 +65701,8 @@ func (s *session) handleEffectRechargeManaGem(ctx context.Context, spell wotlk.S
 		return
 	}
 	charges := fmt.Sprintf("%d %d %d %d %d",
-		int32(proto.SpellCharges[0]), int32(proto.SpellCharges[1]), int32(proto.SpellCharges[2]),
-		int32(proto.SpellCharges[3]), int32(proto.SpellCharges[4]))
+		proto.SpellCharges[0], proto.SpellCharges[1], proto.SpellCharges[2],
+		proto.SpellCharges[3], proto.SpellCharges[4])
 	_, _ = db.ExecContext(ctx, "UPDATE item_instance SET charges = ? WHERE guid = ?", charges, itemGUID)
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()

@@ -1142,14 +1142,9 @@ func (s *session) equipVendorItem(ctx context.Context, itemEntry uint32, equipSl
 		return 0, false
 	}
 	cdb := s.server.CharactersStore.DB
-	wdb := s.server.WorldStore.DB
-	var maxDurability int64 = 100
-	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(MaxDurability, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&maxDurability); err != nil || maxDurability <= 0 {
-		maxDurability = 100
-	}
-	// Item::Create (Item.cpp:291) seeds ITEM_FIELD_DURATION from the
-	// template at once, like the store path.
-	newItemDuration := s.server.itemTemplateDuration(ctx, itemEntry)
+	// Item::Create (Item.cpp:288-293) seeds duration, spell charges and
+	// durability from the template at once, like the store path.
+	newItemDuration, newItemCharges, maxDurability := s.server.itemTemplateCreateSeed(ctx, itemEntry)
 	var baseGUID int64
 	if reserved, ok := s.server.generateItemGUIDRange(1); ok {
 		baseGUID = int64(reserved)
@@ -1162,8 +1157,8 @@ func (s *session) equipVendorItem(ctx context.Context, itemEntry uint32, equipSl
 	newGUID := uint64(baseGUID) + 1
 	if _, err := cdb.ExecContext(ctx, `INSERT INTO item_instance
 		(guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
-		VALUES (?, ?, ?, 0, 1, ?, '', 0, '', 0, ?, 0, '')`,
-		newGUID, itemEntry, s.playerGUID, newItemDuration, maxDurability); err != nil {
+		VALUES (?, ?, ?, 0, 1, ?, ?, 0, '', 0, ?, 0, '')`,
+		newGUID, itemEntry, s.playerGUID, newItemDuration, newItemCharges, maxDurability); err != nil {
 		return 0, false
 	}
 	if _, err := cdb.ExecContext(ctx, "INSERT INTO character_inventory (guid, bag, slot, item) VALUES (?, 0, ?, ?)", s.playerGUID, equipSlot, newGUID); err != nil {

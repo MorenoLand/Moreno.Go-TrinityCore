@@ -161,8 +161,7 @@ func (s *session) createItemInstance(ctx context.Context, playerGUID uint64, ent
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return 0, errInventoryFull
 	}
-	info, ok := s.server.getItemStoreTemplateInfo(ctx, entry)
-	if !ok {
+	if _, ok := s.server.getItemStoreTemplateInfo(ctx, entry); !ok {
 		return 0, errors.New("createItemInstance: unknown item entry")
 	}
 	cdb := s.server.CharactersStore.DB
@@ -174,15 +173,11 @@ func (s *session) createItemInstance(ctx context.Context, playerGUID uint64, ent
 		_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(MAX(guid), 0) FROM item_instance").Scan(&base)
 		newGUID = uint64(base) + 1
 	}
-	maxDurability := int64(100)
-	if info.MaxDurability > 0 {
-		maxDurability = int64(info.MaxDurability)
-	}
-	duration := s.server.itemTemplateDuration(ctx, entry)
+	duration, charges, maxDurability := s.server.itemTemplateCreateSeed(ctx, entry)
 	_, err := cdb.ExecContext(ctx, `INSERT INTO item_instance
 		(guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
-		VALUES (?, ?, ?, 0, ?, ?, '', 0, '', ?, ?, 0, '')`,
-		newGUID, entry, playerGUID, count, duration, randomPropertyID, maxDurability)
+		VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?, ?, ?, 0, '')`,
+		newGUID, entry, playerGUID, count, duration, charges, s.server.randomPropertyEnchantments(randomPropertyID), randomPropertyID, maxDurability)
 	if err != nil {
 		return 0, err
 	}
@@ -627,6 +622,7 @@ func (s *session) moveItemToInventory(ctx context.Context, playerGUID uint64, de
 		var ownerGUID int64
 		if qerr := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(owner_guid, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&ownerGUID); qerr == nil && uint64(ownerGUID) != playerGUID {
 			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", playerGUID, itemGUID)
+			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", playerGUID, itemGUID)
 		}
 	}
 	self := s.player != nil && playerGUID == s.playerGUID

@@ -3889,6 +3889,9 @@ func (s *session) guildApplyMovePlan(ctx context.Context, tx *sql.Tx, guildID, p
 			} else if _, err := tx.ExecContext(ctx, "UPDATE item_instance SET count = ?, owner_guid = ? WHERE guid = ?", placement.Count, guildMoveOwner(placement.Location, playerGUID), guid); err != nil {
 				return err
 			}
+			if _, err := tx.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", guildMoveOwner(placement.Location, playerGUID), guid); err != nil {
+				return err
+			}
 		} else {
 			var err error
 			guid, err = s.guildCloneMoveItem(ctx, tx, source.GUID, placement.Count, guildMoveOwner(placement.Location, playerGUID))
@@ -4337,6 +4340,12 @@ func guildSwapMoveItems(ctx context.Context, tx *sql.Tx, guildID, playerGUID uin
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", ownerDest, dest.GUID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", ownerSource, source.GUID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", ownerDest, dest.GUID); err != nil {
 		return err
 	}
 	// Guild::_DoItemsMove (Guild.cpp:2731-2754) removes both items via
@@ -5115,8 +5124,8 @@ func (s *session) handlePetitionBuy(ctx context.Context, payload []byte) bool {
 	enchantments := fmt.Sprintf("%d 0 0", nextItemGUID)
 	// PetitionsHandler.cpp:181-192 mints the charter via Item::CreateItem —
 	// Item::Create (Item.cpp:291) seeds proto->Duration at once.
-	charterDuration := s.server.itemTemplateDuration(ctx, 5863)
-	_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, 5863, ?, ?, 1, ?, '', 0, ?, 0, 0, 0, '')", nextItemGUID, s.playerGUID, s.playerGUID, charterDuration, enchantments)
+	charterDuration, charterCharges, charterDurability := s.server.itemTemplateCreateSeed(ctx, 5863)
+	_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, 5863, ?, ?, 1, ?, ?, 0, ?, 0, ?, 0, '')", nextItemGUID, s.playerGUID, s.playerGUID, charterDuration, charterCharges, enchantments, charterDurability)
 	_, _ = cdb.ExecContext(ctx, "INSERT INTO character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", s.playerGUID, bagKey, freeSlot, nextItemGUID)
 	// PetitionsHandler.cpp:197-204: buying a new charter invalidates the
 	// owner's previous petition of the same type (RemovePetition). The
@@ -5253,8 +5262,8 @@ func (s *session) handlePetitionBuyArena(ctx context.Context, r *protocol.Buffer
 	// PetitionsHandler.cpp:192: the petition id (the item GUID counter)
 	// is stored in enchantment slot 0, as in the guild path.
 	enchantments := fmt.Sprintf("%d 0 0", nextItemGUID)
-	charterDuration := s.server.itemTemplateDuration(ctx, charterEntry)
-	_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, ?, 1, ?, '', 0, ?, 0, 0, 0, '')", nextItemGUID, charterEntry, s.playerGUID, s.playerGUID, charterDuration, enchantments)
+	charterDuration, charterCharges, charterDurability := s.server.itemTemplateCreateSeed(ctx, charterEntry)
+	_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, ?, 1, ?, ?, 0, ?, 0, ?, 0, '')", nextItemGUID, charterEntry, s.playerGUID, s.playerGUID, charterDuration, charterCharges, enchantments, charterDurability)
 	_, _ = cdb.ExecContext(ctx, "INSERT INTO character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", s.playerGUID, bagKey, freeSlot, nextItemGUID)
 	// PetitionsHandler.cpp:197-204: buying a new charter invalidates the
 	// owner's previous petition of the same type.

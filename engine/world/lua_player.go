@@ -3398,11 +3398,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			if !ok {
 				return []any{nil}, nil
 			}
-			var maxDurability int64 = 100
-			if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MaxDurability, 0) FROM item_template WHERE entry = ?", entry).Scan(&maxDurability); err != nil || maxDurability <= 0 {
-				maxDurability = 100
-			}
-			newDuration := s.server.itemTemplateDuration(ctx, entry)
+			newDuration, newCharges, maxDurability := s.server.itemTemplateCreateSeed(ctx, entry)
 			var baseGUID int64
 			if reserved, ok := s.server.generateItemGUIDRange(1); ok {
 				baseGUID = int64(reserved)
@@ -3415,8 +3411,8 @@ func (s *session) luaPlayer() *scripting.Object {
 			itemGUID = uint64(baseGUID) + 1
 			if _, err := db.ExecContext(ctx, `INSERT INTO item_instance
 				(guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
-				VALUES (?, ?, ?, 0, ?, ?, '', 0, '', 0, ?, 0, '')`,
-				itemGUID, entry, s.playerGUID, 1, newDuration, maxDurability); err != nil {
+				VALUES (?, ?, ?, 0, ?, ?, ?, 0, '', 0, ?, 0, '')`,
+				itemGUID, entry, s.playerGUID, 1, newDuration, newCharges, maxDurability); err != nil {
 				return []any{nil}, nil
 			}
 			if _, err := db.ExecContext(ctx, "INSERT INTO character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", s.playerGUID, 0, stageSlot, itemGUID); err != nil {

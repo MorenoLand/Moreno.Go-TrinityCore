@@ -437,9 +437,10 @@ func (s *Server) luaSendMail(args scripting.SendMailArgs) error {
 		if nextItemGUID <= 0 {
 			continue
 		}
+		mailDuration, mailCharges, mailDurability := s.itemTemplateCreateSeed(ctx, item.entry)
 		if _, err := s.CharactersStore.DB.ExecContext(ctx,
-			"INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration) VALUES (?, ?, ?, ?, ?)",
-			nextItemGUID, item.entry, args.ReceiverLow, item.amount, s.itemTemplateDuration(ctx, item.entry)); err != nil {
+			"INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration, charges, durability) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			nextItemGUID, item.entry, args.ReceiverLow, item.amount, mailDuration, mailCharges, mailDurability); err != nil {
 			continue
 		}
 		_, _ = s.CharactersStore.DB.ExecContext(ctx,

@@ -756,7 +756,8 @@ func (s *session) handleAuctionSellItem(ctx context.Context, payload []byte) boo
 		var auctionDuration int64
 		_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(duration, 0) FROM item_instance WHERE guid = ?", auctionItemGUID).Scan(&auctionDuration)
 		cloneFlags := cloneSrcFlags &^ int64(itemInstanceFlagRefundable|itemInstanceFlagBOPTradeable)
-		if _, err = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, flags, randomPropertyId) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", newGUID, itemEntry, s.playerGUID, cloneCreatorGUID, cloneGiftCreatorGUID, finalCount, auctionDuration, cloneFlags, cloneRandPropID); err != nil {
+		_, cloneCharges, cloneDurability := s.server.itemTemplateCreateSeed(ctx, uint32(itemEntry))
+		if _, err = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, randomPropertyId, durability) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", newGUID, itemEntry, s.playerGUID, cloneCreatorGUID, cloneGiftCreatorGUID, finalCount, auctionDuration, cloneCharges, cloneFlags, cloneRandPropID, cloneDurability); err != nil {
 			return sellFail(errAuctionDatabaseError)
 		}
 		for j, itemGUID := range itemGUIDs {
@@ -1021,6 +1022,7 @@ func (s *session) handleAuctionPlaceBid(ctx context.Context, payload []byte) boo
 				nextMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), s.playerGUID, wonSubj, wonBody, now+30*86400, now)
 			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", nextMailID, itemGUID, s.playerGUID)
 			_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", s.playerGUID, itemGUID)
+			_, _ = cdb.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", s.playerGUID, itemGUID)
 			s.sendMailNotify(uint64(s.playerGUID))
 			// C++ SendAuctionWonMail (AuctionHouseMgr.cpp:170-174): the
 			// connected winning bidder gets the bidder notification (zeroed
@@ -1492,6 +1494,7 @@ func (s *session) expireAuctions(ctx context.Context) {
 						wonMailID, mailAuctionType, mailStationeryAuction, a.houseID, a.bidder, wonSubj, wonBody, now+30*86400, now)
 					_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", wonMailID, a.itemGUID, a.bidder)
 					_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", a.bidder, a.itemGUID)
+					_, _ = cdb.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", a.bidder, a.itemGUID)
 					s.sendMailNotify(uint64(a.bidder))
 					// C++ :170-174: the connected winning bidder gets the
 					// bidder notification (zeroed sums) and the won-auctions

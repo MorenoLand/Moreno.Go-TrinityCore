@@ -3893,7 +3893,7 @@ func (s *session) storeTakenLootRow(ctx context.Context, loot *activeLootState, 
 	// lands on the fresh instance (ItemGUID); a merged fill keeps the
 	// pile's existing instance untouched.
 	if it.RandomPropertyID != 0 && res != nil && !res.IsStack && res.ItemGUID != 0 {
-		_, _ = cdb.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ? WHERE guid = ?`, it.RandomPropertyID, res.ItemGUID)
+		_, _ = cdb.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ?, enchantments = ? WHERE guid = ?`, it.RandomPropertyID, s.server.randomPropertyEnchantments(it.RandomPropertyID), res.ItemGUID)
 	}
 	// Player::StoreLootItem (Player.cpp:25095) -> Player::StoreNewItem
 	// (Player.cpp:12147): the fresh item carries the row's allowed looters;
@@ -4716,7 +4716,7 @@ func (s *session) handleLootMasterGive(ctx context.Context, payload []byte) bool
 	// master-give dropped it.
 	if it.RandomPropertyID != 0 && res != nil && !res.IsStack && res.ItemGUID != 0 &&
 		targetSess.server != nil && targetSess.server.CharactersStore != nil && targetSess.server.CharactersStore.DB != nil {
-		_, _ = targetSess.server.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ? WHERE guid = ?`, it.RandomPropertyID, res.ItemGUID)
+		_, _ = targetSess.server.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ?, enchantments = ? WHERE guid = ?`, it.RandomPropertyID, targetSess.server.randomPropertyEnchantments(it.RandomPropertyID), res.ItemGUID)
 	}
 	// HandleLootMasterGiveOpcode (LootHandler.cpp:484-486): the given item is
 	// marked looted (count zeroed in C++; the Go analog deletes the row) and
@@ -5528,7 +5528,7 @@ func (s *Server) deliverGroupLootItem(roll *activeGroupRoll, winnerGUID uint64, 
 	// like the normal-take path (storeTakenLootRow). Quest-slot wins carry
 	// it too (Group.cpp:1632); disenchant wins never reach here.
 	if roll.RandomPropID != 0 && res != nil && !res.IsStack && res.ItemGUID != 0 {
-		_, _ = s.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ? WHERE guid = ?`, int32(roll.RandomPropID), res.ItemGUID)
+		_, _ = s.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ?, enchantments = ? WHERE guid = ?`, int32(roll.RandomPropID), s.randomPropertyEnchantments(int32(roll.RandomPropID)), res.ItemGUID)
 	}
 	// Group.cpp:1567/1634: the winner's item carries the row's allowed looters
 	// into StoreNewItem, whose Player.cpp:12147 arm binds the BoP-tradeable
@@ -5734,7 +5734,7 @@ func (s *session) autoStoreSpellLoot(ctx context.Context, playerGUID uint64, spe
 		// as the take path does (storeTakenLootRow).
 		if li.RandomPropertyID != 0 && res != nil && !res.IsStack && res.ItemGUID != 0 &&
 			ps.server != nil && ps.server.CharactersStore != nil && ps.server.CharactersStore.DB != nil {
-			_, _ = ps.server.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ? WHERE guid = ?`, li.RandomPropertyID, res.ItemGUID)
+			_, _ = ps.server.CharactersStore.DB.ExecContext(ctx, `UPDATE item_instance SET randomPropertyId = ?, enchantments = ? WHERE guid = ?`, li.RandomPropertyID, ps.server.randomPropertyEnchantments(li.RandomPropertyID), res.ItemGUID)
 		}
 		_ = ps.sendInventoryItems(ctx)
 		ps.sendPlayerUpdate()

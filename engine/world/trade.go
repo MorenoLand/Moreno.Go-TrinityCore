@@ -1794,6 +1794,12 @@ func (s *session) completeTrade(ctx context.Context, partner *session) {
 				if err := execTx("UPDATE item_instance SET owner_guid = ?, giftCreatorGuid = ? WHERE guid = ?", partner.playerGUID, s.playerGUID, it.ItemGUID); err != nil {
 					return err
 				}
+				// Item::SaveToDB (Item.cpp:369-375): a wrapped item's
+				// character_gifts row follows the new owner
+				// (CHAR_UPD_GIFT_OWNER).
+				if err := execTx("UPDATE character_gifts SET guid = ? WHERE item_guid = ?", partner.playerGUID, it.ItemGUID); err != nil {
+					return err
+				}
 				// Reference: TradeHandler.cpp:225-230 (moveItems) — a
 				// BOP-tradeable item rebases CREATE_PLAYED_TIME onto the new
 				// owner's played-time clock so the 2h soulbound-trade window
@@ -1830,6 +1836,9 @@ func (s *session) completeTrade(ctx context.Context, partner *session) {
 				// Execute trade: C++ stamps the giver's GUID as ITEM_FIELD_GIFTCREATOR
 				// on each traded item (TradeHandler.cpp:488).
 				if err := execTx("UPDATE item_instance SET owner_guid = ?, giftCreatorGuid = ? WHERE guid = ?", s.playerGUID, partner.playerGUID, it.ItemGUID); err != nil {
+					return err
+				}
+				if err := execTx("UPDATE character_gifts SET guid = ? WHERE item_guid = ?", s.playerGUID, it.ItemGUID); err != nil {
 					return err
 				}
 				// BOP-tradeable played-time rebase onto the new owner's clock

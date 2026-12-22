@@ -586,13 +586,133 @@ func debugEmoteValid(v uint32) bool {
 	return i < len(debugEmoteValues) && debugEmoteValues[i] == v
 }
 
+// The debug send item-error name tables are the EnumUtils search maps
+// for InventoryResult/BuyResult/SellResult (enuminfo_ItemDefines.cpp):
+// title equals constant for every entry, so the MakeSearchMap title-key
+// bug (ChatCommandArgs.h:141) never nulls an entry here and every name
+// matches by case-insensitive exact-or-unique-prefix (Match,
+// ChatCommandArgs.h:157-175). SellResult descriptions are not search
+// keys and have no other consumer. Values are ItemDefines.h.
+var debugEquipErrorNames = []struct {
+	name  string
+	value uint32
+}{
+	{"EQUIP_ERR_OK", 0}, {"EQUIP_ERR_CANT_EQUIP_LEVEL_I", 1}, {"EQUIP_ERR_CANT_EQUIP_SKILL", 2},
+	{"EQUIP_ERR_ITEM_DOESNT_GO_TO_SLOT", 3}, {"EQUIP_ERR_BAG_FULL", 4},
+	{"EQUIP_ERR_NONEMPTY_BAG_OVER_OTHER_BAG", 5}, {"EQUIP_ERR_CANT_TRADE_EQUIP_BAGS", 6},
+	{"EQUIP_ERR_ONLY_AMMO_CAN_GO_HERE", 7}, {"EQUIP_ERR_NO_REQUIRED_PROFICIENCY", 8},
+	{"EQUIP_ERR_NO_EQUIPMENT_SLOT_AVAILABLE", 9}, {"EQUIP_ERR_YOU_CAN_NEVER_USE_THAT_ITEM", 10},
+	{"EQUIP_ERR_YOU_CAN_NEVER_USE_THAT_ITEM2", 11}, {"EQUIP_ERR_NO_EQUIPMENT_SLOT_AVAILABLE2", 12},
+	{"EQUIP_ERR_CANT_EQUIP_WITH_TWOHANDED", 13}, {"EQUIP_ERR_CANT_DUAL_WIELD", 14},
+	{"EQUIP_ERR_ITEM_DOESNT_GO_INTO_BAG", 15}, {"EQUIP_ERR_ITEM_DOESNT_GO_INTO_BAG2", 16},
+	{"EQUIP_ERR_CANT_CARRY_MORE_OF_THIS", 17}, {"EQUIP_ERR_NO_EQUIPMENT_SLOT_AVAILABLE3", 18},
+	{"EQUIP_ERR_ITEM_CANT_STACK", 19}, {"EQUIP_ERR_ITEM_CANT_BE_EQUIPPED", 20},
+	{"EQUIP_ERR_ITEMS_CANT_BE_SWAPPED", 21}, {"EQUIP_ERR_SLOT_IS_EMPTY", 22},
+	{"EQUIP_ERR_ITEM_NOT_FOUND", 23}, {"EQUIP_ERR_CANT_DROP_SOULBOUND", 24},
+	{"EQUIP_ERR_OUT_OF_RANGE", 25}, {"EQUIP_ERR_TRIED_TO_SPLIT_MORE_THAN_COUNT", 26},
+	{"EQUIP_ERR_COULDNT_SPLIT_ITEMS", 27}, {"EQUIP_ERR_MISSING_REAGENT", 28},
+	{"EQUIP_ERR_NOT_ENOUGH_MONEY", 29}, {"EQUIP_ERR_NOT_A_BAG", 30},
+	{"EQUIP_ERR_CAN_ONLY_DO_WITH_EMPTY_BAGS", 31}, {"EQUIP_ERR_DONT_OWN_THAT_ITEM", 32},
+	{"EQUIP_ERR_CAN_EQUIP_ONLY1_QUIVER", 33}, {"EQUIP_ERR_MUST_PURCHASE_THAT_BAG_SLOT", 34},
+	{"EQUIP_ERR_TOO_FAR_AWAY_FROM_BANK", 35}, {"EQUIP_ERR_ITEM_LOCKED", 36},
+	{"EQUIP_ERR_YOU_ARE_STUNNED", 37}, {"EQUIP_ERR_YOU_ARE_DEAD", 38},
+	{"EQUIP_ERR_CANT_DO_RIGHT_NOW", 39}, {"EQUIP_ERR_INT_BAG_ERROR", 40},
+	{"EQUIP_ERR_CAN_EQUIP_ONLY1_BOLT", 41}, {"EQUIP_ERR_CAN_EQUIP_ONLY1_AMMOPOUCH", 42},
+	{"EQUIP_ERR_STACKABLE_CANT_BE_WRAPPED", 43}, {"EQUIP_ERR_EQUIPPED_CANT_BE_WRAPPED", 44},
+	{"EQUIP_ERR_WRAPPED_CANT_BE_WRAPPED", 45}, {"EQUIP_ERR_BOUND_CANT_BE_WRAPPED", 46},
+	{"EQUIP_ERR_UNIQUE_CANT_BE_WRAPPED", 47}, {"EQUIP_ERR_BAGS_CANT_BE_WRAPPED", 48},
+	{"EQUIP_ERR_ALREADY_LOOTED", 49}, {"EQUIP_ERR_INVENTORY_FULL", 50}, {"EQUIP_ERR_BANK_FULL", 51},
+	{"EQUIP_ERR_ITEM_IS_CURRENTLY_SOLD_OUT", 52}, {"EQUIP_ERR_BAG_FULL3", 53},
+	{"EQUIP_ERR_ITEM_NOT_FOUND2", 54}, {"EQUIP_ERR_ITEM_CANT_STACK2", 55},
+	{"EQUIP_ERR_BAG_FULL4", 56}, {"EQUIP_ERR_ITEM_SOLD_OUT", 57}, {"EQUIP_ERR_OBJECT_IS_BUSY", 58},
+	{"EQUIP_ERR_NONE", 59}, {"EQUIP_ERR_NOT_IN_COMBAT", 60}, {"EQUIP_ERR_NOT_WHILE_DISARMED", 61},
+	{"EQUIP_ERR_BAG_FULL6", 62}, {"EQUIP_ERR_CANT_EQUIP_RANK", 63},
+	{"EQUIP_ERR_CANT_EQUIP_REPUTATION", 64}, {"EQUIP_ERR_TOO_MANY_SPECIAL_BAGS", 65},
+	{"EQUIP_ERR_LOOT_CANT_LOOT_THAT_NOW", 66}, {"EQUIP_ERR_ITEM_UNIQUE_EQUIPABLE", 67},
+	{"EQUIP_ERR_VENDOR_MISSING_TURNINS", 68}, {"EQUIP_ERR_NOT_ENOUGH_HONOR_POINTS", 69},
+	{"EQUIP_ERR_NOT_ENOUGH_ARENA_POINTS", 70}, {"EQUIP_ERR_ITEM_MAX_COUNT_SOCKETED", 71},
+	{"EQUIP_ERR_MAIL_BOUND_ITEM", 72}, {"EQUIP_ERR_NO_SPLIT_WHILE_PROSPECTING", 73},
+	{"EQUIP_ERR_ITEM_MAX_COUNT_EQUIPPED_SOCKETED", 75},
+	{"EQUIP_ERR_ITEM_UNIQUE_EQUIPPABLE_SOCKETED", 76}, {"EQUIP_ERR_TOO_MUCH_GOLD", 77},
+	{"EQUIP_ERR_NOT_DURING_ARENA_MATCH", 78}, {"EQUIP_ERR_CANNOT_TRADE_THAT", 79},
+	{"EQUIP_ERR_PERSONAL_ARENA_RATING_TOO_LOW", 80}, {"EQUIP_ERR_EVENT_AUTOEQUIP_BIND_CONFIRM", 81},
+	{"EQUIP_ERR_ARTEFACTS_ONLY_FOR_OWN_CHARACTERS", 82},
+	{"EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_COUNT_EXCEEDED", 84},
+	{"EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_SOCKETED_EXCEEDED", 85},
+	{"EQUIP_ERR_SCALING_STAT_ITEM_LEVEL_EXCEEDED", 86}, {"EQUIP_ERR_PURCHASE_LEVEL_TOO_LOW", 87},
+	{"EQUIP_ERR_CANT_EQUIP_NEED_TALENT", 88},
+	{"EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_EQUIPPED_EXCEEDED", 89},
+}
+
+var debugBuyErrorNames = []struct {
+	name  string
+	value uint32
+}{
+	{"BUY_ERR_CANT_FIND_ITEM", 0}, {"BUY_ERR_ITEM_ALREADY_SOLD", 1}, {"BUY_ERR_NOT_ENOUGHT_MONEY", 2},
+	{"BUY_ERR_SELLER_DONT_LIKE_YOU", 4}, {"BUY_ERR_DISTANCE_TOO_FAR", 5},
+	{"BUY_ERR_ITEM_SOLD_OUT", 7}, {"BUY_ERR_CANT_CARRY_MORE", 8}, {"BUY_ERR_RANK_REQUIRE", 11},
+	{"BUY_ERR_REPUTATION_REQUIRE", 12},
+}
+
+var debugSellErrorNames = []struct {
+	name  string
+	value uint32
+}{
+	{"SELL_ERR_CANT_FIND_ITEM", 1}, {"SELL_ERR_CANT_SELL_ITEM", 2}, {"SELL_ERR_CANT_FIND_VENDOR", 3},
+	{"SELL_ERR_YOU_DONT_OWN_THAT_ITEM", 4}, {"SELL_ERR_UNK", 5}, {"SELL_ERR_ONLY_EMPTY_BAG", 6},
+	{"SELL_ERR_CANT_SELL_TO_THIS_MERCHANT", 7},
+}
+
+// debugSendItemEnumParse mirrors the enum ArgInfo (ChatCommandArgs.h:
+// 131-200) for the three ItemDefines enums: Match over the name table
+// first (an exact match wins even when it prefixes a longer name,
+// e.g. EQUIP_ERR_BAG_FULL vs EQUIP_ERR_BAG_FULL3), then the numeric
+// leg gated on EnumUtils::IsValid membership.
+func debugSendItemEnumParse(arm, token string) (uint32, bool) {
+	var table []struct {
+		name  string
+		value uint32
+	}
+	switch arm {
+	case "buyerror":
+		table = debugBuyErrorNames
+	case "sellerror":
+		table = debugSellErrorNames
+	case "equiperror":
+		table = debugEquipErrorNames
+	default:
+		return 0, false
+	}
+	var match uint32
+	matched := false
+	for _, entry := range table {
+		if strings.EqualFold(token, entry.name) {
+			return entry.value, true
+		}
+		if len(token) < len(entry.name) && strings.EqualFold(token, entry.name[:len(token)]) {
+			if matched {
+				return 0, false // ambiguous prefix; numeric leg cannot match a name token
+			}
+			match, matched = entry.value, true
+		}
+	}
+	if matched {
+		return match, true
+	}
+	value, ok := parseCommandUint32(token)
+	if !ok || !debugSendEnumValid(arm, value) {
+		return 0, false
+	}
+	return value, true
+}
+
 // debugSendEnumValid is the EnumUtils::IsValid membership check for the
 // debug send arms (ChatCommandArgs.h:184-200): buyerror/sellerror/
 // equiperror (ItemDefines.h), channelnotify (Channel.h:31), chatmessage
 // (SharedDefines.h MAX_CHAT_MSG_TYPE 0x34), qpartymsg (QuestShareMessages)
-// and qinvalidmsg (QuestFailedReason, QuestDef.h:55-79). Numeric-only is
-// the documented delta; an
-// out-of-range numeric fails where C++ rejects it.
+// and qinvalidmsg (QuestFailedReason, QuestDef.h:55-79); the three
+// ItemDefines arms also accept enum names via debugSendItemEnumParse.
+// An out-of-range numeric fails where C++ rejects it.
 func debugSendEnumValid(arm string, value uint32) bool {
 	switch arm {
 	case "buyerror":
@@ -852,8 +972,9 @@ func (s *session) handleDebugSendSpellFail(ctx context.Context, args []string) b
 // qpartymsg, qinvalidmsg, setphaseshift, largepacket and opcode — the
 // whole subtable. The debug arms
 // pass nil creatures/items, so the error packets carry empty GUIDs and
-// zero item/param fields exactly as C++ does; numeric args stand in for
-// C++'s enum-name forms, matching the spellfail precedent. Unknown
+// zero item/param fields exactly as C++ does; the buy/sell/equip arms
+// take C++'s enum-name or numeric forms, the remaining enum arms are
+// numeric-only, matching the spellfail precedent. Unknown
 // sub-arms report the syntax rather than silently succeeding.
 func (s *session) handleDebugSend(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandDebug) {
@@ -872,7 +993,19 @@ func (s *session) handleDebugSend(ctx context.Context, args []string) bool {
 			return false
 		}
 		return s.handleDebugSendOpcode(ctx)
-	case "buyerror", "sellerror", "equiperror", "channelnotify", "chatmessage", "qpartymsg", "qinvalidmsg":
+	case "buyerror", "sellerror", "equiperror":
+		if len(args) != 2 {
+			return false
+		}
+		value, ok := debugSendItemEnumParse(strings.ToLower(args[0]), args[1])
+		if !ok {
+			// Unparseable/out-of-set enum token: LANG_CMDPARSER_* + SetSentErrorMessage.
+			s.sendSysMessage(syntax)
+			return true
+		}
+		s.debugSendNumeric(strings.ToLower(args[0]), value)
+		return true
+	case "channelnotify", "chatmessage", "qpartymsg", "qinvalidmsg":
 		if len(args) != 2 {
 			return false
 		}

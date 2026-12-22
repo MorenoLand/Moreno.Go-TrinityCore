@@ -69,9 +69,9 @@ func (srv *Server) rollMailTemplateItems(ctx context.Context, templateID uint32,
 		}
 		// Item::CreateItem (Item.cpp:996) seeds proto->Duration at once; the
 		// mail-template roll mints fresh instances, so it seeds the same way.
-		templateDuration := srv.itemTemplateDuration(ctx, item)
-		if _, err := cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration) VALUES (?, ?, ?, ?, ?)",
-			nextItemGUID, item, receiverGUID, count, templateDuration); err != nil {
+		templateDuration, templateCharges, templateDurability := srv.itemTemplateCreateSeed(ctx, item)
+		if _, err := cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration, charges, durability) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			nextItemGUID, item, receiverGUID, count, templateDuration, templateCharges, templateDurability); err != nil {
 			continue
 		}
 		guids = append(guids, uint64(nextItemGUID))
@@ -972,6 +972,7 @@ func (s *session) handleSendMail(ctx context.Context, payload []byte) bool {
 		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET flags = flags & ? WHERE guid = ?", ^int64(itemInstanceFlagRefundable), att.ItemGUID)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", att.ItemGUID)
 		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", receiverGUID, att.ItemGUID)
+		_, _ = cdb.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", receiverGUID, att.ItemGUID)
 		_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", nextMailID, att.ItemGUID, receiverGUID)
 	}
 	// Reference: MailHandler.cpp:243 — the MAIL_OK answer carries mail id 0.
@@ -1181,6 +1182,9 @@ func (s *session) handleMailTakeItem(ctx context.Context, payload []byte) bool {
 				return err
 			}
 			if _, err := tx.ExecContext(txCtx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", s.playerGUID, attachID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(txCtx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", s.playerGUID, attachID); err != nil {
 				return err
 			}
 		}
@@ -1459,16 +1463,13 @@ func (s *session) mailAttachmentBagBlocked(ctx context.Context, itemGUID uint64)
 	return !s.isBagEmpty(ctx, int64(itemGUID))
 }
 
-// itemIsNonemptyBag mirrors Item::IsNotEmptyBag (Item.cpp:298):
-// true when the item is a bag (template ContainerSlots > 0) and holds any
-// items. MailHandler.cpp:218 refuses such items as mail attachments;
-// Player.cpp:10518 refuses moving them into non-bag positions.
+// itemIsNonemptyBag mirrors Item::IsNotEmptyBag (Item.cpp:298-303):
+// true when the item is a bag (Item::IsBag, InventoryType ==
+// INVTYPE_BAG) and holds any items. MailHandler.cpp:218 refuses such
+// items as mail attachments; Player.cpp:10518 refuses moving them
+// into non-bag positions.
 func (s *session) itemIsNonemptyBag(ctx context.Context, itemGUID uint64) bool {
-	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
-		return false
-	}
-	var slots int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, itemGUID).Scan(&slots); err != nil || slots <= 0 {
+	if !s.itemIsBag(ctx, itemGUID) {
 		return false
 	}
 	return !s.isBagEmpty(ctx, int64(itemGUID))
@@ -1622,8 +1623,8 @@ func (s *session) handleMailCreateTextItem(ctx context.Context, payload []byte) 
 		const mailTextItemFlags = 0xC0200
 		// Item::Create (Item.cpp:291) seeds proto->Duration at once on the
 		// letter item too (MailHandler.cpp:599 mints it as a fresh item).
-		mailTextDuration := s.server.itemTemplateDuration(ctx, mailBodyItemTemplate)
-		_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, ?, 1, ?, '', ?, '', 0, 0, 0, ?)", nextGUID, mailBodyItemTemplate, s.playerGUID, creator, mailTextDuration, mailTextItemFlags, letterText)
+		mailTextDuration, mailTextCharges, mailTextDurability := s.server.itemTemplateCreateSeed(ctx, mailBodyItemTemplate)
+		_, _ = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, ?, 1, ?, ?, ?, '', 0, ?, 0, ?)", nextGUID, mailBodyItemTemplate, s.playerGUID, creator, mailTextDuration, mailTextCharges, mailTextItemFlags, mailTextDurability, letterText)
 		_, _ = cdb.ExecContext(ctx, "INSERT INTO character_inventory (guid, bag, slot, item) VALUES (?, ?, ?, ?)", s.playerGUID, freeBagKey, freeSlot, nextGUID)
 		_, _ = cdb.ExecContext(ctx, "UPDATE mail SET checked = checked | 4 WHERE id = ?", mailID) // MAIL_CHECK_MASK_COPIED = 4
 		_ = s.sendItemCreate(nextGUID, mailBodyItemTemplate, 1, freeClientBag, freeSlot)
@@ -1705,6 +1706,7 @@ func (s *session) handleMailReturnToSender(ctx context.Context, payload []byte) 
 
 			// Update attached items ownership back to the original sender
 			_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid IN (SELECT item_guid FROM mail_items WHERE mail_id = ?)", senderGUID, mailID)
+			_, _ = cdb.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid IN (SELECT item_guid FROM mail_items WHERE mail_id = ?)", senderGUID, mailID)
 			_, _ = cdb.ExecContext(ctx, "UPDATE mail_items SET receiver = ? WHERE mail_id = ?", senderGUID, mailID)
 
 			now := time.Now().Unix()
@@ -1926,6 +1928,9 @@ func (s *session) rehomeCharacterDoomedMails(ctx context.Context, tx *sql.Tx, gu
 			if _, err := tx.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", m.sender, itemGUID); err != nil {
 				return nil, err
 			}
+			if _, err := tx.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", m.sender, itemGUID); err != nil {
+				return nil, err
+			}
 			if _, err := tx.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", nextMailID, itemGUID, m.sender); err != nil {
 				return nil, err
 			}
@@ -1999,6 +2004,7 @@ func (srv *Server) sweepExpiredMails(ctx context.Context) {
 				// the row is returned unconditionally and, once checked carries
 				// MAIL_CHECK_MASK_RETURNED, the next sweep deletes it.
 				_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid IN (SELECT item_guid FROM mail_items WHERE mail_id = ?)", em.sender, em.id)
+				_, _ = cdb.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid IN (SELECT item_guid FROM mail_items WHERE mail_id = ?)", em.sender, em.id)
 				_, _ = cdb.ExecContext(ctx, "UPDATE mail_items SET receiver = ? WHERE mail_id = ?", em.sender, em.id)
 				expireTime := now + 30*86400
 				_, _ = cdb.ExecContext(ctx, `UPDATE mail SET
@@ -2035,7 +2041,8 @@ func (s *Server) sendItemRetrievalMail(ctx context.Context, receiverGUID uint64,
 	}
 	attachItem := itemEntry != 0 && count != 0
 	var itemGUID int64
-	var itemDuration int64
+	var itemDuration, itemDurability int64
+	var itemCharges string
 	if attachItem {
 		var exists int
 		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM item_template WHERE entry = ?", itemEntry).Scan(&exists); err != nil {
@@ -2059,7 +2066,7 @@ func (s *Server) sendItemRetrievalMail(ctx context.Context, receiverGUID uint64,
 		} else {
 			// Item::CreateItem (Item.cpp:996) seeds proto->Duration at once on the
 			// minted item.
-			itemDuration = s.itemTemplateDuration(ctx, itemEntry)
+			itemDuration, itemCharges, itemDurability = s.itemTemplateCreateSeed(ctx, itemEntry)
 		}
 	}
 	cdb := s.CharactersStore.DB
@@ -2069,8 +2076,8 @@ func (s *Server) sendItemRetrievalMail(ctx context.Context, receiverGUID uint64,
 	}
 	hasItems := 0
 	if attachItem {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration) VALUES (?, ?, ?, ?, ?)",
-			itemGUID, itemEntry, receiverGUID, count, itemDuration); err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration, charges, durability) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			itemGUID, itemEntry, receiverGUID, count, itemDuration, itemCharges, itemDurability); err != nil {
 			_ = tx.Rollback()
 			return
 		}
