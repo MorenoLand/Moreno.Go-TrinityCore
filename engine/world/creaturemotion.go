@@ -3990,10 +3990,14 @@ func (s *Server) relocateTransportCreatureMotions(ctx context.Context, passenger
 			continue
 		}
 		key := creatureWorldGUID(passenger.GUID, passenger.Entry)
-		isNew := s.motionMapLocked(passenger.Map, 0)[key] == nil
-		motion, _ := s.motionForLocked(ctx, passenger.GUID, passenger.Entry, passenger.Map, 0, passenger.X, passenger.Y, passenger.Z, passenger.Orientation, 0, 0, passenger.WalkSpeed, passenger.RunSpeed, passenger.Health)
+		isNew := s.motionMapLocked(passenger.Map, passenger.InstanceID)[key] == nil
+		motion, _ := s.motionForLocked(ctx, passenger.GUID, passenger.Entry, passenger.Map, passenger.InstanceID, passenger.X, passenger.Y, passenger.Z, passenger.Orientation, 0, 0, passenger.WalkSpeed, passenger.RunSpeed, passenger.Health)
 		motion.TransportGUID = passenger.TransportGUID
-		motion.Map, motion.InstanceID = passenger.Map, 0
+		motion.Map, motion.InstanceID = passenger.Map, passenger.InstanceID
+		// CreateNPCPassenger/SummonPassenger IGNORE_PATHFINDING hack
+		// (Transport.cpp:326-328,482-484): transport models are not
+		// in the map's dynamic LoS, so deck passengers never pathfind.
+		motion.ScriptUnitState |= unitStateIgnorePathfinding
 		motion.HomeX, motion.HomeY, motion.HomeZ = passenger.X, passenger.Y, passenger.Z
 		motion.HomeO = passenger.Orientation
 		motion.X, motion.Y, motion.Z, motion.Orientation = passenger.X, passenger.Y, passenger.Z, passenger.Orientation
@@ -4014,8 +4018,8 @@ func (s *Server) unloadTransportCreatureMotions(mapID uint32, transportGUID uint
 	defer s.motionMu.Unlock()
 	for _, passenger := range passengers {
 		key := creatureWorldGUID(passenger.GUID, passenger.Entry)
-		if motion := s.motionMapLocked(mapID, 0)[key]; motion != nil && motion.Map == mapID && motion.TransportGUID == transportGUID {
-			delete(s.motionMapLocked(mapID, 0), key)
+		if motion := s.motionMapLocked(mapID, passenger.InstanceID)[key]; motion != nil && motion.Map == mapID && motion.InstanceID == passenger.InstanceID && motion.TransportGUID == transportGUID {
+			delete(s.motionMapLocked(mapID, passenger.InstanceID), key)
 		}
 	}
 }

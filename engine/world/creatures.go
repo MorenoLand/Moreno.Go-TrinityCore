@@ -133,6 +133,7 @@ type creatureSpawn struct {
 	Powers                 [7]uint32
 	MaxPowers              [7]uint32
 	powerKnown             bool   // motion overlay present: bytes0/power fields are live values
+	InstanceID             uint32 // instance binding for transport passengers (0 = continent); other spawns resolve instance from the observer
 	PhaseMask              uint32 // live phase for the create fan-out gate (Object.cpp:1659-1662): DB c.phaseMask for respawns, summoner phase for summons/totems/pets; 0 = unset, read as PHASEMASK_NORMAL (1) by the helper
 }
 

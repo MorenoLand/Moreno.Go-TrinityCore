@@ -1693,9 +1693,9 @@ func (s *session) handleDebugWPGPS(ctx context.Context) bool {
 // (cs_debug.cpp:1317): ".debug transport <stop|start|other>" on the
 // invoker's continent transport; the operation arg is required, so a bare
 // ".debug transport" fails instead of printing info. The stop/start legs
-// ride the MovementPaused latch (EnableMovement twin); any other argument
-// prints the transport's name, state and position. Delta: C++ defers the
-// stop to the next stop frame (Transport _pendingStop), Go pauses at once.
+// ride the PendingStop latch (EnableMovement twin, canBeStopped-gated,
+// stop deferred to the next stop frame); any other argument prints the
+// transport's name, state (GoState READY = stopped) and position.
 // No transport returns false silently, the C++ false return (no message).
 func (s *session) handleDebugTransport(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandDebug) {
@@ -1719,11 +1719,12 @@ func (s *session) handleDebugTransport(ctx context.Context, args []string) bool 
 		}
 	}
 	if transport != nil {
-		transportName, paused, x, y, z, o := transport.Name, transport.MovementPaused, transport.Spawn.X, transport.Spawn.Y, transport.Spawn.Z, transport.Spawn.Orientation
+		transportName, stopped, x, y, z, o := transport.Name, transport.Spawn.State == GameObjectStateReady, transport.Spawn.X, transport.Spawn.Y, transport.Spawn.Z, transport.Spawn.Orientation
 		op := strings.ToLower(args[0])
 		if op == "stop" || op == "start" {
-			transport.MovementPaused = op == "stop"
-			paused = transport.MovementPaused
+			if transport.CanBeStopped {
+				transport.PendingStop = op == "stop"
+			}
 			s.server.transportMu.Unlock()
 			if op == "stop" {
 				s.sendSysMessage(fmt.Sprintf("Transport %s stopped", transportName))
@@ -1734,7 +1735,7 @@ func (s *session) handleDebugTransport(ctx context.Context, args []string) bool 
 		}
 		s.server.transportMu.Unlock()
 		state := "moving"
-		if paused {
+		if stopped {
 			state = "stopped"
 		}
 		s.sendSysMessage(fmt.Sprintf("Transport %s is %s", transportName, state))

@@ -25,11 +25,18 @@ type continentTransport struct {
 	StaticCreatures []creatureSpawn
 	StaticObjects   []gameObjectSpawn
 	LastUpdate      time.Time
-	// MovementPaused is the Transport::EnableMovement(false) latch of
-	// HandleDebugTransportCommand (cs_debug.cpp:1317): while set, advance
-	// holds the path position instead of stepping it, and resumes from the
-	// held position when cleared (LastUpdate refreshes so no jump accrues).
-	MovementPaused bool
+	// CanBeStopped is the template moTransport.canBeStopped
+	// (gameobject_template.data8, GameObjectData.h:242): it seeds the
+	// Create GoState (Transport.cpp:95) and gates EnableMovement
+	// (:563-569) and the Update ACTIVE arm (:178-179).
+	CanBeStopped bool
+	// PendingStop is the Transport::_pendingStop latch
+	// (EnableMovement(false), Transport.cpp:563-569): advance keeps
+	// stepping until the next stop frame, then freezes with
+	// PathProgress snapped to the frame's ArriveTime and GoState
+	// READY (:153-164); clearing it resumes through the stop window
+	// so the departure event fires at DepartureTime.
+	PendingStop bool
 	// smart is the transport's SmartGameObjectAI script state
 	// (smartStateForTransport): the MO_TRANSPORT rows (GO_EVENT_INFORM
 	// 71 on the node arrival/departure events) hang off the transport
@@ -58,34 +65,22 @@ func (s *Server) loadContinentTransports(ctx context.Context) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || s.Data == nil {
 		return
 	}
-	// Transport::Create applies the per-spawn override first
-	// (GameObject::GetGameObjectOverride, GameObject.cpp:876-884:
-	// override row wins over the template addon; ObjectMgr.cpp:7755
-	// loads gameobject_overrides, empty on schemas that lack it).
-	// The override join degrades to the addon-only read when the
-	// table is absent, so an older world schema still loads.
-	transportLoadQuery := func(withOverride, withData6 bool) string {
+	// Transport::Create reads the template addon only
+	// (Transport.cpp:70,86-89): GetGameObjectOverride checks
+	// m_spawnId first (GameObject.cpp:876-885), but Transport never
+	// sets it, so a gameobject_overrides row keyed to a transport
+	// GUID is ignored by C++ and must not win here either. Scale is
+	// verbatim goinfo->size (:91), no sanitization.
+	transportLoadQuery := func(withData6 bool) string {
 		data6 := "COALESCE(gt.data6, 0)"
 		if !withData6 {
 			data6 = "0"
 		}
-		flags, faction := "COALESCE(ta.flags, 0)", "COALESCE(ta.faction, 0)"
-		overrideJoin := ""
-		if withOverride {
-			flags, faction = "COALESCE(ov.flags, ta.flags, 0)", "COALESCE(ov.faction, ta.faction, 0)"
-			overrideJoin = " LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = tr.guid"
-		}
-		return "SELECT tr.guid, tr.entry, COALESCE(gt.name, ''), COALESCE(gt.data0, 0), COALESCE(gt.data1, 0), COALESCE(gt.data2, 0), " + data6 + ", COALESCE(gt.displayId, 0), COALESCE(gt.size, 1), COALESCE(gt.data8, 0), " + flags + ", " + faction + " FROM transports AS tr JOIN gameobject_template AS gt ON gt.entry = tr.entry LEFT JOIN gameobject_template_addon AS ta ON ta.entry = gt.entry" + overrideJoin + " WHERE gt.type = 15 ORDER BY tr.guid"
+		return "SELECT tr.guid, tr.entry, COALESCE(gt.name, ''), COALESCE(gt.data0, 0), COALESCE(gt.data1, 0), COALESCE(gt.data2, 0), " + data6 + ", COALESCE(gt.displayId, 0), COALESCE(gt.size, 0), COALESCE(gt.data8, 0), COALESCE(ta.flags, 0), COALESCE(ta.faction, 0) FROM transports AS tr JOIN gameobject_template AS gt ON gt.entry = tr.entry LEFT JOIN gameobject_template_addon AS ta ON ta.entry = gt.entry WHERE gt.type = 15 ORDER BY tr.guid"
 	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, transportLoadQuery(true, true))
+	rows, err := s.WorldStore.DB.QueryContext(ctx, transportLoadQuery(true))
 	if err != nil && isMissingColumn(err) {
-		rows, err = s.WorldStore.DB.QueryContext(ctx, transportLoadQuery(true, false))
-	}
-	if err != nil && missingTable(err) {
-		rows, err = s.WorldStore.DB.QueryContext(ctx, transportLoadQuery(false, true))
-		if err != nil && isMissingColumn(err) {
-			rows, err = s.WorldStore.DB.QueryContext(ctx, transportLoadQuery(false, false))
-		}
+		rows, err = s.WorldStore.DB.QueryContext(ctx, transportLoadQuery(false))
 	}
 	if err != nil {
 		if !missingTable(err) && s.Logger != nil {
@@ -114,9 +109,6 @@ func (s *Server) loadContinentTransports(ctx context.Context) {
 			}
 			continue
 		}
-		if size <= 0 {
-			size = 1
-		}
 		// C++ SpawnContinentTransports skips templates whose path stays on a
 		// single instanceable map (GeneratePath mapsUsed/inInstance,
 		// TransportMgr.cpp); those are created per instance instead. A map
@@ -136,11 +128,18 @@ func (s *Server) loadContinentTransports(ctx context.Context) {
 			continue
 		}
 		mapID, x, y, z, orientation := path.Position(0)
+		if !validMovementPosition(x, y, z, orientation) {
+			// Transport::Create IsPositionValid gate (:53-58).
+			if s.Logger != nil {
+				s.Logger.Warn("continent transport not created: invalid start position", "guid", guid, "entry", entry, "x", x, "y", y)
+			}
+			continue
+		}
 		state := uint8(1)
 		if canBeStopped != 0 {
 			state = 0
 		}
-		transport := &continentTransport{Spawn: gameObjectSpawn{GUID: uint32(guid), Entry: uint32(entry), Map: mapID, X: x, Y: y, Z: z, Orientation: orientation, State: state, AnimProgress: 255, Type: GameObjectTypeMOTransport, DisplayID: uint32(displayID), Size: float32(size), Flags: uint32(flags), Faction: uint32(faction), RotationW: 1, ParentRotation: [4]float32{0, 0, 0, 1}}, Name: name, TransportMapID: uint32(transportMapID), PathID: uint32(pathID), Path: path, LastUpdate: now}
+		transport := &continentTransport{CanBeStopped: canBeStopped != 0, Spawn: gameObjectSpawn{GUID: uint32(guid), Entry: uint32(entry), Map: mapID, X: x, Y: y, Z: z, Orientation: orientation, State: state, AnimProgress: 255, Type: GameObjectTypeMOTransport, DisplayID: uint32(displayID), Size: float32(size), Flags: uint32(flags), Faction: uint32(faction), RotationW: 1, ParentRotation: [4]float32{0, 0, 0, 1}}, Name: name, TransportMapID: uint32(transportMapID), PathID: uint32(pathID), Path: path, LastUpdate: now}
 		s.loadTransportPassengers(ctx, transport)
 		transport.updatePosition()
 		if s.Logger != nil {
@@ -191,9 +190,9 @@ func (s *Server) createInstanceTransport(ctx context.Context, entry, mapID, inst
 	var name string
 	var pathID, transportMapID, displayID, canBeStopped, flags, faction int64
 	var speed, acceleration, size float64
-	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(gt.name, ''), COALESCE(gt.data0, 0), COALESCE(gt.data1, 0), COALESCE(gt.data2, 0), COALESCE(gt.data6, 0), COALESCE(gt.displayId, 0), COALESCE(gt.size, 1), COALESCE(gt.data8, 0), COALESCE(ta.flags, 0), COALESCE(ta.faction, 0) FROM gameobject_template AS gt LEFT JOIN gameobject_template_addon AS ta ON ta.entry = gt.entry WHERE gt.entry = ? AND gt.type = 15`, entry).Scan(&name, &pathID, &speed, &acceleration, &transportMapID, &displayID, &size, &canBeStopped, &flags, &faction)
+	err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(gt.name, ''), COALESCE(gt.data0, 0), COALESCE(gt.data1, 0), COALESCE(gt.data2, 0), COALESCE(gt.data6, 0), COALESCE(gt.displayId, 0), COALESCE(gt.size, 0), COALESCE(gt.data8, 0), COALESCE(ta.flags, 0), COALESCE(ta.faction, 0) FROM gameobject_template AS gt LEFT JOIN gameobject_template_addon AS ta ON ta.entry = gt.entry WHERE gt.entry = ? AND gt.type = 15`, entry).Scan(&name, &pathID, &speed, &acceleration, &transportMapID, &displayID, &size, &canBeStopped, &flags, &faction)
 	if err != nil && isMissingColumn(err) {
-		err = s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(gt.name, ''), COALESCE(gt.data0, 0), COALESCE(gt.data1, 0), COALESCE(gt.data2, 0), 0, COALESCE(gt.displayId, 0), COALESCE(gt.size, 1), COALESCE(gt.data8, 0), COALESCE(ta.flags, 0), COALESCE(ta.faction, 0) FROM gameobject_template AS gt LEFT JOIN gameobject_template_addon AS ta ON ta.entry = gt.entry WHERE gt.entry = ? AND gt.type = 15`, entry).Scan(&name, &pathID, &speed, &acceleration, &transportMapID, &displayID, &size, &canBeStopped, &flags, &faction)
+		err = s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(gt.name, ''), COALESCE(gt.data0, 0), COALESCE(gt.data1, 0), COALESCE(gt.data2, 0), 0, COALESCE(gt.displayId, 0), COALESCE(gt.size, 0), COALESCE(gt.data8, 0), COALESCE(ta.flags, 0), COALESCE(ta.faction, 0) FROM gameobject_template AS gt LEFT JOIN gameobject_template_addon AS ta ON ta.entry = gt.entry WHERE gt.entry = ? AND gt.type = 15`, entry).Scan(&name, &pathID, &speed, &acceleration, &transportMapID, &displayID, &size, &canBeStopped, &flags, &faction)
 	}
 	if err != nil || pathID <= 0 {
 		if s.Logger != nil {
@@ -212,9 +211,6 @@ func (s *Server) createInstanceTransport(ctx context.Context, entry, mapID, inst
 		}
 		return nil
 	}
-	if size <= 0 {
-		size = 1
-	}
 	if mapsUsed := transportPathMapsUsed(points); len(mapsUsed) != 1 {
 		return nil
 	} else {
@@ -228,7 +224,8 @@ func (s *Server) createInstanceTransport(ctx context.Context, entry, mapID, inst
 		}
 	}
 	startMap, x, y, z, orientation := path.Position(0)
-	if startMap != mapID {
+	if startMap != mapID || !validMovementPosition(x, y, z, orientation) {
+		// Transport::Create IsPositionValid gate (:53-58).
 		return nil
 	}
 	guid := s.generateInstanceTransportGUID(ctx)
@@ -239,7 +236,7 @@ func (s *Server) createInstanceTransport(ctx context.Context, entry, mapID, inst
 	if canBeStopped != 0 {
 		state = 0
 	}
-	transport := &continentTransport{Spawn: gameObjectSpawn{GUID: guid, Entry: entry, Map: startMap, X: x, Y: y, Z: z, Orientation: orientation, State: state, AnimProgress: 255, Type: GameObjectTypeMOTransport, DisplayID: uint32(displayID), Size: float32(size), Flags: uint32(flags), Faction: uint32(faction), RotationW: 1, ParentRotation: [4]float32{0, 0, 0, 1}}, Name: name, TransportMapID: uint32(transportMapID), InstanceID: instanceID, PathID: uint32(pathID), Path: path, LastUpdate: time.Now()}
+	transport := &continentTransport{CanBeStopped: canBeStopped != 0, Spawn: gameObjectSpawn{GUID: guid, Entry: entry, Map: startMap, X: x, Y: y, Z: z, Orientation: orientation, State: state, AnimProgress: 255, Type: GameObjectTypeMOTransport, DisplayID: uint32(displayID), Size: float32(size), Flags: uint32(flags), Faction: uint32(faction), RotationW: 1, ParentRotation: [4]float32{0, 0, 0, 1}}, Name: name, TransportMapID: uint32(transportMapID), InstanceID: instanceID, PathID: uint32(pathID), Path: path, LastUpdate: time.Now()}
 	s.loadTransportPassengers(ctx, transport)
 	transport.updatePosition()
 	s.transportMu.Lock()
@@ -331,6 +328,26 @@ func (s *Server) generateInstanceTransportGUID(ctx context.Context) uint32 {
 	guid := s.instanceTransportGUIDNext
 	s.instanceTransportGUIDNext++
 	return guid
+}
+
+// transportInstanceMatches reports whether the transport behind
+// guid may carry a passenger from instanceID: continent transports
+// (InstanceID 0) match any, instance transports only their own.
+func (s *Server) transportInstanceMatches(guid uint64, instanceID uint32) bool {
+	if s == nil {
+		return false
+	}
+	s.transportMu.Lock()
+	defer s.transportMu.Unlock()
+	for _, transport := range s.transports {
+		if transport == nil {
+			continue
+		}
+		if guid == uint64(transport.Spawn.GUID) || guid == transportGUID(transport.Spawn.GUID) || guid == gameObjectGUID(transport.Spawn.GUID, transport.Spawn.Entry) {
+			return transport.InstanceID == 0 || transport.InstanceID == instanceID
+		}
+	}
+	return false
 }
 
 func (s *Server) transportSpawnForGUID(guid uint64) (gameObjectSpawn, bool) {
@@ -586,26 +603,41 @@ func (s *Server) loadTransportPassengers(ctx context.Context, transport *contine
 	if s == nil || transport == nil || transport.TransportMapID == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return false
 	}
+	// CreateNPCPassenger/CreateGOPassenger respawn gates
+	// (Transport.cpp:302-303,350-351): a passenger whose respawn
+	// time is still pending is not recreated. Creature records
+	// carry the DB map (the template transport-map id); DB rows
+	// may carry either that or the continent map the transport
+	// sailed on when the passenger died, so both match.
 	respawning := make(map[uint32]struct{})
+	respawningGO := make(map[uint32]struct{})
 	now := time.Now()
 	s.motionMu.Lock()
 	for guid, respawn := range s.creatureRespawns {
-		// scheduleCreatureRespawn stores the DB map, which for a transport
-		// passenger is the template transport-map id (TransportMapID),
-		// not the continent map the transport currently sails on
-		// (Spawn.Map); gating on Spawn.Map could never fire.
-		if respawn.Map == transport.TransportMapID && respawn.InstanceID == 0 && respawn.At.After(now) {
+		if respawn.Map == transport.TransportMapID && respawn.InstanceID == transport.InstanceID && respawn.At.After(now) {
 			respawning[guid] = struct{}{}
+		}
+	}
+	for _, respawns := range s.instanceCreatureRespawns {
+		for guid, respawn := range respawns {
+			if respawn.Map == transport.TransportMapID && respawn.InstanceID == transport.InstanceID && respawn.At.After(now) {
+				respawning[guid] = struct{}{}
+			}
 		}
 	}
 	s.motionMu.Unlock()
 	if s.CharactersStore != nil && s.CharactersStore.DB != nil {
-		rows, err := s.CharactersStore.DB.QueryContext(ctx, `SELECT spawnId FROM respawn WHERE type = 0 AND mapId = ? AND instanceId = 0 AND respawnTime > ?`, transport.Spawn.Map, now.Unix())
+		rows, err := s.CharactersStore.DB.QueryContext(ctx, `SELECT type, spawnId FROM respawn WHERE type IN (0, 1) AND mapId IN (?, ?) AND instanceId = ? AND respawnTime > ?`, transport.TransportMapID, transport.Spawn.Map, transport.InstanceID, now.Unix())
 		if err == nil {
 			for rows.Next() {
+				var respawnType int64
 				var guid uint32
-				if rows.Scan(&guid) == nil {
-					respawning[guid] = struct{}{}
+				if rows.Scan(&respawnType, &guid) == nil {
+					if respawnType == 1 {
+						respawningGO[guid] = struct{}{}
+					} else {
+						respawning[guid] = struct{}{}
+					}
 				}
 			}
 			rows.Close()
@@ -656,6 +688,9 @@ func (s *Server) loadTransportPassengers(ctx context.Context, transport *contine
 			var guid, entry, state, animProgress, objectType, displayID, flags, faction, artKit, phaseMask int64
 			var x, y, z, orientation, rotationX, rotationY, rotationZ, rotationW, size, parentRotation0, parentRotation1, parentRotation2, parentRotation3 float64
 			if objects.Scan(&guid, &entry, &x, &y, &z, &orientation, &rotationX, &rotationY, &rotationZ, &rotationW, &state, &animProgress, &objectType, &displayID, &size, &flags, &faction, &artKit, &parentRotation0, &parentRotation1, &parentRotation2, &parentRotation3, &phaseMask) != nil {
+				continue
+			}
+			if _, waitingRespawn := respawningGO[uint32(guid)]; waitingRespawn {
 				continue
 			}
 			spawn = gameObjectSpawn{GUID: uint32(guid), Entry: uint32(entry), Map: transport.TransportMapID, X: float32(x), Y: float32(y), Z: float32(z), Orientation: float32(orientation), State: uint8(state), AnimProgress: uint8(animProgress), Type: uint8(objectType), DisplayID: uint32(displayID), Size: float32(size), Flags: uint32(flags), Faction: uint32(faction), ArtKit: uint8(artKit), ParentRotation: validatedParentRotation([4]float32{float32(parentRotation0), float32(parentRotation1), float32(parentRotation2), float32(parentRotation3)}), PhaseMask: uint32(phaseMask)}
@@ -729,7 +764,7 @@ func (s *Server) reviveTransportPassengerRespawn(ctx context.Context, respawn cr
 		return nil, 0
 	}
 	s.motionMu.Lock()
-	if m := s.findCreatureMotionLocked(transport.Spawn.Map, 0, rawGUID); m != nil {
+	if m := s.findCreatureMotionLocked(transport.Spawn.Map, transport.InstanceID, rawGUID); m != nil {
 		m.Health = respawn.Health
 		m.MaxHealth = respawn.Health
 		m.BaseMaxHealth = respawn.Health
@@ -744,7 +779,7 @@ func (s *Server) reviveTransportPassengerRespawn(ctx context.Context, respawn cr
 	if passengers, ok := s.reloadTransportPassengers(ctx, transport.Spawn.GUID); ok {
 		s.relocateTransportCreatureMotions(ctx, passengers)
 		s.motionMu.Lock()
-		m := s.findCreatureMotionLocked(transport.Spawn.Map, 0, rawGUID)
+		m := s.findCreatureMotionLocked(transport.Spawn.Map, transport.InstanceID, rawGUID)
 		s.motionMu.Unlock()
 		if m != nil {
 			return m, transport.Spawn.Map
@@ -774,6 +809,35 @@ func (t *continentTransport) updatePosition() {
 	t.Spawn.TransportPeriod = t.Path.Period()
 }
 
+// pendingStopSnap finds the stop-frame arrival a pending stop
+// freezes at (Transport::Update :153-164): the first stop window
+// [arrival, departure) the progress window (old, candidate] enters,
+// or the window old already sits in (C++ snaps back to ArriveTime
+// even mid-stop). ok=false when no stop window is reached.
+func (t *continentTransport) pendingStopSnap(old, candidate uint32) (uint32, bool) {
+	period := t.Path.Period()
+	best := uint32(0)
+	found := false
+	for i := range t.Path.frames {
+		frame := &t.Path.frames[i]
+		if frame.point.Flags != 2 || frame.departure <= frame.arrival {
+			continue
+		}
+		// Occurrences of this window at or after old's period.
+		base := old - old%period
+		for _, start := range []uint32{base, base + period} {
+			arrive, depart := start+frame.arrival, start+frame.departure
+			if old >= arrive && old < depart {
+				return arrive, true
+			}
+			if arrive > old && arrive <= candidate && (!found || arrive < best) {
+				best, found = arrive, true
+			}
+		}
+	}
+	return best, found
+}
+
 func (t *continentTransport) advance(now time.Time) (bool, []transportNodeFire, bool) {
 	if t == nil || t.Path == nil || t.Path.Period() == 0 {
 		return false, nil, false
@@ -783,17 +847,54 @@ func (t *continentTransport) advance(now time.Time) (bool, []transportNodeFire, 
 		t.updatePosition()
 		return false, nil, false
 	}
-	if t.MovementPaused {
-		t.LastUpdate = now
-		return false, nil, false
-	}
 	delta := now.Sub(t.LastUpdate).Milliseconds()
 	t.LastUpdate = now
 	if delta <= 0 {
 		return false, nil, false
 	}
 	oldProgress := t.PathProgress
-	t.PathProgress += uint32(delta)
+	candidate := oldProgress + uint32(delta)
+	if t.PendingStop && t.CanBeStopped {
+		// Transport::Update pending-stop arm (:133,153-164):
+		// progress advances until the stop frame, then freezes
+		// snapped to ArriveTime with GoState READY. Frozen ticks
+		// do not advance (IsMoving false, _pendingStop set).
+		if snap, ok := t.pendingStopSnap(oldProgress, candidate); ok {
+			if snap == oldProgress && t.Spawn.State == GameObjectStateReady {
+				return false, nil, false
+			}
+			t.PathProgress = snap
+			t.Spawn.State = GameObjectStateReady
+			t.updatePosition()
+			var events []transportNodeFire
+			if snap > oldProgress {
+				events = t.crossedNodeEvents(oldProgress, snap)
+			}
+			return true, events, t.Path.crossedSameMapTeleport(oldProgress, snap)
+		}
+	}
+	t.PathProgress = candidate
+	if t.CanBeStopped {
+		// Departure arm (:178-179): ACTIVE while not waiting at a
+		// pending stop. A resumed transport keeps READY through
+		// the rest of its stop window; a normal stop never left
+		// ACTIVE, so the READY+in-window test only matches the
+		// resumed case.
+		timer := candidate % t.Path.Period()
+		waiting := false
+		if t.Spawn.State == GameObjectStateReady {
+			for i := range t.Path.frames {
+				frame := &t.Path.frames[i]
+				if frame.point.Flags == 2 && timer >= frame.arrival && timer < frame.departure {
+					waiting = true
+					break
+				}
+			}
+		}
+		if !waiting {
+			t.Spawn.State = GameObjectStateActive
+		}
+	}
 	t.updatePosition()
 	return true, t.crossedNodeEvents(oldProgress, t.PathProgress), t.Path.crossedSameMapTeleport(oldProgress, t.PathProgress)
 }
@@ -807,13 +908,23 @@ func (t *continentTransport) advance(now time.Time) (bool, []transportNodeFire, 
 // period of minutes, so at most one period boundary can fall in the
 // window.
 func (t *continentTransport) crossedNodeEvents(oldProgress, newProgress uint32) []transportNodeFire {
-	if t == nil || t.Path == nil || t.Path.Period() == 0 {
+	if t == nil || t.Path == nil || t.Path.Period() == 0 || newProgress <= oldProgress {
 		return nil
 	}
 	period := t.Path.Period()
+	// A window of a full period or more crosses every frame time
+	// once (the C++ frame walk fires each current frame's events
+	// once on its way to the timer frame); shorter windows use the
+	// modulo crossing test. Fires sort by their offset into the
+	// window so a period wrap emits in C++ frame-walk (chronological)
+	// order, arrival before departure at equal times.
+	fullPeriod := newProgress-oldProgress >= period
 	oldMod := oldProgress % period
 	newMod := newProgress % period
 	crossed := func(at uint32) bool {
+		if fullPeriod {
+			return true
+		}
 		// Transport::Update (Transport.cpp:149-175) fires the frame-0
 		// arrival on the first tick: GeneratePath sets
 		// keyFrames[0].ArriveTime = 0 (TransportMgr.cpp:325) and the
@@ -829,18 +940,39 @@ func (t *continentTransport) crossedNodeEvents(oldProgress, newProgress uint32) 
 		}
 		return at > oldMod || at <= newMod
 	}
+	offset := func(at uint32) uint32 {
+		if at > oldMod {
+			return at - oldMod
+		}
+		return at + period - oldMod
+	}
+	type timedFire struct {
+		off  uint32
+		dep  bool
+		fire transportNodeFire
+	}
 	guid := transportGUID(t.Spawn.GUID)
-	var out []transportNodeFire
+	var timed []timedFire
 	for i := range t.Path.frames {
 		frame := &t.Path.frames[i]
 		if frame.point.ArrivalEventID != 0 && crossed(frame.arrival) {
 			mapID, _, _, _, _ := t.Path.Position(frame.arrival)
-			out = append(out, transportNodeFire{guid: guid, mapID: mapID, instanceID: t.InstanceID, eventID: frame.point.ArrivalEventID})
+			timed = append(timed, timedFire{offset(frame.arrival), false, transportNodeFire{guid: guid, mapID: mapID, instanceID: t.InstanceID, eventID: frame.point.ArrivalEventID}})
 		}
 		if frame.point.DepartureEventID != 0 && crossed(frame.departure) {
 			mapID, _, _, _, _ := t.Path.Position(frame.departure)
-			out = append(out, transportNodeFire{guid: guid, mapID: mapID, instanceID: t.InstanceID, eventID: frame.point.DepartureEventID})
+			timed = append(timed, timedFire{offset(frame.departure), true, transportNodeFire{guid: guid, mapID: mapID, instanceID: t.InstanceID, eventID: frame.point.DepartureEventID}})
 		}
+	}
+	sort.SliceStable(timed, func(i, j int) bool {
+		if timed[i].off != timed[j].off {
+			return timed[i].off < timed[j].off
+		}
+		return !timed[i].dep && timed[j].dep
+	})
+	out := make([]transportNodeFire, 0, len(timed))
+	for _, tf := range timed {
+		out = append(out, tf.fire)
 	}
 	return out
 }
@@ -883,6 +1015,7 @@ func (s *Server) updateContinentTransports(now time.Time) {
 	for _, fire := range nodeFires {
 		s.gameObjectEventInform(context.Background(), fire.mapID, fire.instanceID, fire.guid, fire.eventID, 0)
 	}
+	s.expireTransportSummons(now)
 }
 
 func (s *Server) nearbyTransportSpawns(state playerState, distance float64) []gameObjectSpawn {
@@ -1505,6 +1638,7 @@ func (t *continentTransport) passengerCreatures() []creatureSpawn {
 		spawn := local
 		spawn.TransportGUID = transportGUID(t.Spawn.GUID)
 		spawn.Map = t.Spawn.Map
+		spawn.InstanceID = t.InstanceID
 		spawn.X, spawn.Y, spawn.Z, spawn.Orientation = CalculatePassengerPosition(t.Spawn.X, t.Spawn.Y, t.Spawn.Z, t.Spawn.Orientation, local.TransportX, local.TransportY, local.TransportZ, local.TransportO)
 		result = append(result, spawn)
 	}
@@ -1512,49 +1646,64 @@ func (t *continentTransport) passengerCreatures() []creatureSpawn {
 }
 
 // summonTransportPassenger is the Transport::SummonPassenger twin
-// (Transport.cpp:440+, Transport.h:68): a temporary creature summoned
-// onto the transport at the given offsets. The offsets convert to world
+// (Transport.cpp:390-506): a temporary creature summoned onto the
+// transport at the given offsets. The offsets convert to world
 // coordinates via CalculatePassengerPosition (TransportBase), the
 // creature carries the transport GUID with the offsets stored
-// (SetTransport / m_movementInfo.transport.pos), its home is the world
-// position (SetHomePosition) with the transport home the offsets
-// (SetTransportHomePosition), and it ignores pathfinding
-// (UNIT_STATE_IGNORE_PATHFINDING — the transport models are not in the
-// map's dynamic LoS). The spawn joins StaticCreatures, so the existing
-// passenger sweep (passengerCreatures / relocateTransportCreatureMotions)
-// keeps it riding the transport; the despawn family is MANUAL_DESPAWN
-// (bridge scheme 7), the sole caller's type (Battleground::AddCreature,
-// Battleground.cpp:1455, TEMPSUMMON_MANUAL_DESPAWN). No summoner object
-// exists on that path, so there is no JustSummoned fire and the phase
-// stays PHASEMASK_NORMAL (the template stats leg in motionForLocked
-// covers InitStats). Unknown entries return nil, as C++ returns null
-// for a missing template. No live caller yet: Go has no Battleground
-// AddCreature twin (the BG creature spawn path is a separate gap).
-func (s *Server) summonTransportPassenger(ctx context.Context, transport *continentTransport, entry uint32, offsetX, offsetY, offsetZ, offsetO float32) *creatureMotion {
-	if s == nil || transport == nil || entry == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
+// (SetTransport / m_movementInfo.transport.pos), its home is the
+// world position (SetHomePosition) with the transport home the
+// offsets (SetTransportHomePosition), and it ignores pathfinding
+// (UNIT_STATE_IGNORE_PATHFINDING, stamped by
+// relocateTransportCreatureMotions). The spawn joins
+// StaticCreatures, so the passenger sweep keeps it riding;
+// expireTransportSummons drives the timed-family expiry the
+// DB-row sweep cannot reach (summonedMotionsInRange excludes
+// transport passengers). summonType/duration are the C++
+// TempSummonType/duration pair (InitStats lifetime stamping
+// mirrors summonTempCreature); in-tree C++ callers pass
+// properties/summoner/spellId/vehId null/0 (Battleground.cpp:1455
+// MANUAL_DESPAWN, gunship battle CORPSE_TIMED/TIMED), so the mask
+// classes, summoner phase/faction and vehId legs stay out until a
+// caller needs them. Unknown entries and a transport with no map
+// (FindMap null) return nil. No live caller yet.
+func (s *Server) summonTransportPassenger(ctx context.Context, transport *continentTransport, entry uint32, offsetX, offsetY, offsetZ, offsetO float32, summonType uint8, durationMs uint32) *creatureMotion {
+	if s == nil || transport == nil || entry == 0 || transport.Spawn.Map == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return nil
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	var exists int64
+	var faction int64
 	if err := s.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM creature_template WHERE entry = ?", entry).Scan(&exists); err != nil || exists == 0 {
+		"SELECT COALESCE(faction, 0) FROM creature_template WHERE entry = ?", entry).Scan(&faction); err != nil {
 		return nil
 	}
 	var walkSpeed, runSpeed float64 = 1.0, 1.14286
 	_ = s.WorldStore.DB.QueryRowContext(ctx,
 		"SELECT COALESCE(speed_walk, 1), COALESCE(speed_run, 1) FROM creature_template WHERE entry = ?",
 		entry).Scan(&walkSpeed, &runSpeed)
+	stats := s.loadCreatureStats(ctx, entry)
 	worldX, worldY, worldZ, worldO := CalculatePassengerPosition(transport.Spawn.X, transport.Spawn.Y, transport.Spawn.Z, transport.Spawn.Orientation, offsetX, offsetY, offsetZ, offsetO)
 	spawn := creatureSpawn{
 		GUID:          s.nextDynamicCreatureLowGUID(),
 		Entry:         entry,
 		Map:           transport.Spawn.Map,
+		InstanceID:    transport.InstanceID,
 		X:             worldX,
 		Y:             worldY,
 		Z:             worldZ,
 		Orientation:   worldO,
+		Model:         stats.Model,
+		Faction:       uint32(faction),
+		NPCFlags:      stats.NPCFlags,
+		UnitFlags:     stats.UnitFlags,
+		Level:         stats.Level,
+		Health:        stats.Health,
+		MaxHealth:     stats.MaxHealth,
+		Scale:         stats.Scale,
+		Mana:          stats.Mana,
+		FlagsExtra:    stats.FlagsExtra,
+		TypeFlags:     stats.TypeFlags,
 		TransportGUID: transportGUID(transport.Spawn.GUID),
 		TransportX:    offsetX,
 		TransportY:    offsetY,
@@ -1562,22 +1711,129 @@ func (s *Server) summonTransportPassenger(ctx context.Context, transport *contin
 		TransportO:    offsetO,
 		WalkSpeed:     float32(walkSpeed),
 		RunSpeed:      float32(runSpeed),
+		PhaseMask:     1,
 	}
 	s.transportMu.Lock()
 	transport.StaticCreatures = append(transport.StaticCreatures, spawn)
 	s.transportMu.Unlock()
 	s.relocateTransportCreatureMotions(ctx, []creatureSpawn{spawn})
 	s.motionMu.Lock()
-	motion := s.motionMapLocked(spawn.Map, 0)[creatureWorldGUID(spawn.GUID, spawn.Entry)]
+	motion := s.motionMapLocked(spawn.Map, spawn.InstanceID)[creatureWorldGUID(spawn.GUID, spawn.Entry)]
 	if motion != nil {
 		motion.IsTempSummon = true
-		motion.TempSummonType = 7
+		motion.TempSummonType = summonType
+		// InitStats lifetime (TemporarySummon.cpp:168-183), as in
+		// summonTempCreature: timed family arms at spawn (zero
+		// duration expires on the first tick), CORPSE_TIMED
+		// carries the duration for the death leg.
+		if durationMs > 0 || summonType <= 3 {
+			motion.TempSummonLifetime = time.Duration(durationMs) * time.Millisecond
+			if summonType <= 3 {
+				motion.TempSummonExpiresAt = time.Now().Add(motion.TempSummonLifetime)
+			}
+		}
 	}
 	s.motionMu.Unlock()
-	if motion != nil {
-		s.creatureUnitStateAdd(motion, unitStateIgnorePathfinding)
+	if motion == nil {
+		// Create/AddToMap failure arm (:455-459,496-500): C++
+		// deletes the summon and inserts nothing — roll the row
+		// back out of StaticCreatures.
+		s.transportMu.Lock()
+		for i := range transport.StaticCreatures {
+			if transport.StaticCreatures[i].GUID == spawn.GUID {
+				transport.StaticCreatures = append(transport.StaticCreatures[:i], transport.StaticCreatures[i+1:]...)
+				break
+			}
+		}
+		s.transportMu.Unlock()
+		return nil
 	}
 	return motion
+}
+
+// expireTransportSummons unsummons timed-family transport
+// passengers whose lifetime elapsed (TempSummon::Update expiry):
+// the row leaves StaticCreatures and the motion despawns. Runs
+// from updateContinentTransports after transportMu is released.
+func (s *Server) expireTransportSummons(now time.Time) {
+	type expired struct {
+		transport *continentTransport
+		spawn     creatureSpawn
+	}
+	var due []expired
+	s.transportMu.Lock()
+	for _, transport := range s.transports {
+		if transport == nil {
+			continue
+		}
+		for _, spawn := range transport.StaticCreatures {
+			if spawn.GUID >= 2000000 {
+				due = append(due, expired{transport, spawn})
+			}
+		}
+	}
+	s.transportMu.Unlock()
+	for _, e := range due {
+		s.motionMu.Lock()
+		motion := s.motionMapLocked(e.spawn.Map, e.transport.InstanceID)[creatureWorldGUID(e.spawn.GUID, e.spawn.Entry)]
+		elapsed := motion != nil && motion.IsTempSummon && motion.TempSummonType <= 3 && !motion.TempSummonExpiresAt.IsZero() && !now.Before(motion.TempSummonExpiresAt)
+		s.motionMu.Unlock()
+		if !elapsed {
+			continue
+		}
+		s.transportMu.Lock()
+		for i := range e.transport.StaticCreatures {
+			if e.transport.StaticCreatures[i].GUID == e.spawn.GUID {
+				e.transport.StaticCreatures = append(e.transport.StaticCreatures[:i], e.transport.StaticCreatures[i+1:]...)
+				break
+			}
+		}
+		s.transportMu.Unlock()
+		s.despawnCreatureMotion(context.Background(), e.spawn.Map, e.transport.InstanceID, creatureWorldGUID(e.spawn.GUID, e.spawn.Entry))
+	}
+}
+
+// removeInstanceTransports is the Transport::CleanupsBeforeDelete
+// twin (:109-119) for instance transports whose instance is gone:
+// static passenger motions unload, player transport stamps drain
+// (RemovePassenger, with the fall reset), and the transport leaves
+// s.transports so a recycled instance id creates fresh instead of
+// resurrecting stale progress. Continent transports live to
+// shutdown in C++ too and are untouched.
+func (s *Server) removeInstanceTransports(instanceID uint32) {
+	if s == nil || instanceID == 0 {
+		return
+	}
+	var removed []*continentTransport
+	s.transportMu.Lock()
+	for guid, transport := range s.transports {
+		if transport != nil && transport.InstanceID == instanceID {
+			removed = append(removed, transport)
+			delete(s.transports, guid)
+		}
+	}
+	s.transportMu.Unlock()
+	for _, transport := range removed {
+		s.unloadTransportCreatureMotions(transport.Spawn.Map, transportGUID(transport.Spawn.GUID), transport.passengerCreatures())
+	}
+	if len(removed) == 0 {
+		return
+	}
+	s.sessionsMu.RLock()
+	defer s.sessionsMu.RUnlock()
+	for sess := range s.sessions {
+		if sess == nil || sess.player == nil || sess.player.TransportGUID == 0 {
+			continue
+		}
+		for _, transport := range removed {
+			if sess.player.TransportGUID == transportGUID(transport.Spawn.GUID) {
+				sess.player.TransportGUID = 0
+				sess.player.TransportX, sess.player.TransportY, sess.player.TransportZ, sess.player.TransportO = 0, 0, 0, 0
+				sess.player.TransportSeat = -1
+				sess.lastFallZ, sess.lastFallTime = sess.player.Z, 0
+			}
+		}
+	}
 }
 
 func (t *continentTransport) passengerObjects() []gameObjectSpawn {
@@ -1605,7 +1861,7 @@ func (s *Server) nearbyTransportCreaturePassengers(state playerState, distance f
 			continue
 		}
 		for _, passenger := range transport.passengerCreatures() {
-			if distance <= 0 || passenger.Map != state.Map || math.Hypot(float64(passenger.X-state.X), float64(passenger.Y-state.Y)) > distance {
+			if distance <= 0 || passenger.Map != state.Map || (transport.InstanceID != 0 && transport.InstanceID != state.InstanceID) || math.Hypot(float64(passenger.X-state.X), float64(passenger.Y-state.Y)) > distance {
 				continue
 			}
 			if s.creatureCorpseRemoved(passenger.GUID, state.Map, 0) {
@@ -1626,7 +1882,7 @@ func (s *Server) nearbyTransportObjectPassengers(state playerState, distance flo
 			continue
 		}
 		for _, passenger := range transport.passengerObjects() {
-			if distance <= 0 || passenger.Map != state.Map || math.Hypot(float64(passenger.X-state.X), float64(passenger.Y-state.Y)) > distance {
+			if distance <= 0 || passenger.Map != state.Map || (transport.InstanceID != 0 && transport.InstanceID != state.InstanceID) || math.Hypot(float64(passenger.X-state.X), float64(passenger.Y-state.Y)) > distance {
 				continue
 			}
 			result = append(result, passenger)

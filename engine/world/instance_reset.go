@@ -405,6 +405,7 @@ func (s *Server) resetInstanceGlobal(ctx context.Context, key instanceResetKey) 
 	_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_UPD_EXPIRE_CHAR_INSTANCE_BY_MAP_DIFF", key.MapID, key.Difficulty)
 	for id := range doomed {
 		s.deleteRespawnRowsForInstance(ctx, key.MapID, id)
+		s.removeInstanceTransports(id)
 	}
 	if len(doomed) == 0 {
 		return

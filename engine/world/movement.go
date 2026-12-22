@@ -1080,7 +1080,13 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 		if info.Flags&movementOnTransport != 0 && info.Transport != nil {
 			canonicalTransportGUID := info.Transport.GUID
 			if s.player.VehicleGUID == 0 && s.server != nil {
-				if spawn, found := s.server.transportSpawnForGUID(canonicalTransportGUID); found {
+				// AddPassenger returns when the transport is not in
+				// world (Transport.cpp:251-252) and the caller
+				// resolves it on the player's own map
+				// (MovementHandler.cpp GetMap()->GetTransport): a
+				// reported GUID for a transport on another map or
+				// in another instance never boards.
+				if spawn, found := s.server.transportSpawnForGUID(canonicalTransportGUID); found && spawn.Map == s.player.Map && s.server.transportInstanceMatches(canonicalTransportGUID, s.player.InstanceID) {
 					canonicalTransportGUID = transportGUID(spawn.GUID)
 				} else {
 					info.Flags &^= movementOnTransport
@@ -1098,6 +1104,13 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 			s.player.TransportGUID = 0
 			s.player.TransportX, s.player.TransportY, s.player.TransportZ, s.player.TransportO = 0, 0, 0, 0
 			s.player.TransportSeat = -1 // TransportInfo::Reset (MovementInfo.h:40)
+		}
+		if previousTransportGUID != 0 && s.player.TransportGUID == 0 {
+			// RemovePassenger SetFallInformation(0, posZ)
+			// (Transport.cpp:293): disembarking resets the fall
+			// baseline so the drop off the deck is not measured
+			// from the boarding height.
+			s.lastFallZ, s.lastFallTime = s.player.Z, 0
 		}
 		if previousTransportGUID != s.player.TransportGUID {
 			s.debug("transport attachment changed", "player_guid", s.playerGUID, "previous_transport_guid", previousTransportGUID, "transport_guid", s.player.TransportGUID, "reported_transport_guid", reportedTransportGUID, "reported_on_transport", reportedOnTransport)
