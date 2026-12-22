@@ -83,6 +83,15 @@ func (u *UpdateData) BuildPacket(compressionLevel int) (*Packet, error) {
 	}
 	guids := append([]uint64(nil), u.outOfRange...)
 	sort.Slice(guids, func(i, j int) bool { return guids[i] < guids[j] })
+	// C++ stores out-of-range GUIDs in a GuidSet (UpdateData.h), so a
+	// GUID added twice rides the block once.
+	deduped := guids[:0]
+	for _, guid := range guids {
+		if len(deduped) == 0 || deduped[len(deduped)-1] != guid {
+			deduped = append(deduped, guid)
+		}
+	}
+	guids = deduped
 	body := NewBuffer(4)
 	blockCount := len(u.blocks)
 	if len(guids) != 0 {

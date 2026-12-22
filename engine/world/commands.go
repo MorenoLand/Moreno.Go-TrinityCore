@@ -2125,6 +2125,21 @@ func (s *session) streamFarsightNeighborhood(ctx context.Context, targetGUID uin
 }
 
 func (s *session) sendDestroyObject(guid uint64, onDeath bool) {
+	// Object::DestroyForPlayer arena leg (Object.cpp:255-266): a unit
+	// or player destroyed for a target inside an arena first sends
+	// SMSG_ARENA_UNIT_DESTROYED with the full GUID. The GUID high
+	// word carries the type: player 0, creature 0xF130, pet 0xF140,
+	// vehicle 0xF150; gameobjects/items/corpses skip the leg.
+	if s != nil && s.player != nil && s.bgData.InstanceID != 0 {
+		if _, _, isArena, ok := battlegroundTypeForMap(s.player.Map); ok && isArena {
+			switch uint16(guid >> 48) {
+			case 0, 0xF130, 0xF140, 0xF150:
+				arenaBuf := protocol.NewBuffer(8)
+				arenaBuf.WriteU64(guid)
+				_ = s.write(uint16(protocol.OpcodeSMSG_ARENA_UNIT_DESTROYED), arenaBuf.Bytes(), true)
+			}
+		}
+	}
 	buf := protocol.NewBuffer(9)
 	buf.WriteU64(guid)
 	if onDeath {

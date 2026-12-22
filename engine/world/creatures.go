@@ -1242,6 +1242,25 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	if vehicleKit != nil {
 		updateFlags |= 0x0080
 	}
+	// UPDATEFLAG_HAS_TARGET (0x0004, Object.cpp:203-207): a unit with a
+	// victim carries the bit plus the victim's packed GUID after the
+	// LIVING speeds (Object.cpp:437-444). GetVictim is m_attacking
+	// (Unit.h:814); the motion TargetGUID/InCombat pair is its twin.
+	// A late observer of an in-combat creature otherwise never learns
+	// its attack target from the create block.
+	var victimGUID uint64
+	if observer != nil && observer.server != nil && observer.player != nil && rawGUID != 0 {
+		if motion := observer.server.findCreatureMotion(spawn.Map, observer.player.InstanceID, rawGUID); motion != nil {
+			observer.server.motionMu.Lock()
+			if motion.InCombat {
+				victimGUID = motion.TargetGUID
+			}
+			observer.server.motionMu.Unlock()
+		}
+	}
+	if victimGUID != 0 {
+		updateFlags |= 0x0004
+	}
 	block.WriteU16(updateFlags)
 	// Vehicle::InitMovementInfoForBase (Vehicle.cpp:617-631): a vehicle
 	// base's m_movementInfo.flags2 carries the DBC-mapped bits from kit
@@ -1318,8 +1337,12 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	// Vehicle.dbc id, then the transport-offset orientation when
 	// MOVEMENTFLAG_ONTRANSPORT is set (spawn.TransportO, the same leg
 	// that wrote movementOnTransport above), else the world orientation.
-	// No HAS_TARGET/TRANSPORT updateflags ride this block (0x0060 base),
-	// so the trailer follows the speeds directly.
+	// HAS_TARGET precedes VEHICLE in the trailer order
+	// (Object.cpp:437-473); no TRANSPORT/UNKNOWN/LOWGUID bits ride
+	// this block (0x0060 base).
+	if victimGUID != 0 {
+		block.WritePackedGUID(victimGUID)
+	}
 	if vehicleKit != nil {
 		block.WriteU32(vehicleKit.VehicleID)
 		if spawn.TransportGUID != 0 {
