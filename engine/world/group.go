@@ -3501,6 +3501,7 @@ func (s *session) handleResetInstances(ctx context.Context, payload []byte) bool
 				if s.isDungeonMap(r.mapID) && !s.server.instanceHasLivePlayers(r.mapID, r.instanceID) {
 					s.deleteCorpseDataForMap(ctx, r.mapID, r.instanceID)
 					s.server.deleteRespawnRowsForInstance(ctx, r.mapID, r.instanceID)
+					s.server.unloadInstanceRuntimeState(ctx, r.mapID, r.instanceID)
 					s.repositionOfflineGroupMembersToEntrance(ctx, grp, r.mapID)
 				}
 				resetBuf := protocol.NewBuffer(4)
@@ -3633,6 +3634,7 @@ func (s *session) resetCharacterBinds(ctx context.Context, charGUID uint64, curD
 		if s.isDungeonMap(r.mapID) {
 			s.deleteCorpseDataForMap(ctx, r.mapID, r.instanceID)
 			s.server.deleteRespawnRowsForInstance(ctx, r.mapID, r.instanceID)
+			s.server.unloadInstanceRuntimeState(ctx, r.mapID, r.instanceID)
 		}
 		// InstanceSave::DeleteFromDB (InstanceSaveMgr.cpp:242-245): the
 		// instance row goes with every character_instance and group_instance

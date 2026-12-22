@@ -9279,8 +9279,8 @@ func (s *session) triggerMapEntryEvent(ctx context.Context) {
 	// MAP_EVENT_ON_CREATE (17) fires from the Map ctor
 	// (Map.cpp:306, ServerHooks.cpp:324-329); Go has no ctor moment,
 	// so it fires once per (map, instance) at first player entry,
-	// ahead of the enter event. MAP_EVENT_ON_DESTROY (18) has no
-	// unload moment and stays unfired.
+	// ahead of the enter event. MAP_EVENT_ON_DESTROY (18) fires
+	// from unloadInstanceRuntimeState when a reset unloads the copy.
 	s.server.instanceAdmissionMu.Lock()
 	if s.server.mapCreated == nil {
 		s.server.mapCreated = make(map[instanceAdmissionKey]struct{})

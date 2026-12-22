@@ -680,7 +680,21 @@ func (s *Server) forgetCorpseGUIDsForMap(mapID, instanceID uint32) {
 		}
 		delete(s.corpseGUIDByOwner, key)
 		delete(s.corpseOwnerByGUID, corpseGUIDKey{mapID: key.mapID, instanceID: key.instanceID, low: low})
-		delete(s.corpseBones, key)
+	}
+	// Map::UnloadAll clears _corpseBones/_corpsesByPlayer outright
+	// (Map.cpp:1781-1783), not only the entries still holding a GUID
+	// mapping: bones whose mapping was released for a newer corpse
+	// (releaseCorpseGUIDForNewCorpse) or dropped on resurrect must
+	// not stream into a later instance reusing this key.
+	for key := range s.corpseBones {
+		if key.mapID == mapID && key.instanceID == instanceID {
+			delete(s.corpseBones, key)
+		}
+	}
+	for key := range s.corpseOwnerByGUID {
+		if key.mapID == mapID && key.instanceID == instanceID {
+			delete(s.corpseOwnerByGUID, key)
+		}
 	}
 }
 

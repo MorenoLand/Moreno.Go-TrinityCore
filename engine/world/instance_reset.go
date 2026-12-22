@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -496,6 +497,99 @@ func (s *Server) sessionsInInstance(mapID, instanceID uint32) []*session {
 	return out
 }
 
+// unloadInstanceRuntimeState is the Map::UnloadAll twin
+// (Map.cpp:1750-1784) for an instance copy a reset just emptied:
+// C++ unloads every grid (ObjectGridCleaner/Unloader delete the
+// creatures, game objects and dynamic objects), removes the
+// transports (RemoveFromMap<Transport>, :1763-1769) and clears the
+// corpse registries (:1781-1783), then the Map dtor fires
+// MAP_EVENT_ON_DESTROY (Map.cpp:87). Go keeps no loaded maps, so
+// the per-(map, instance) runtime registries are the objects:
+// without this drop they outlive the deleted instance row, and
+// reserveWorldportInstanceID reissues the freed id (lowest unused)
+// to a fresh instance that inherits the old copy's opened-door GO
+// state, boss states, spawn-group toggles and once-gates
+// (instanceLoaded/mapCreated, so ON_LOAD/ON_CREATE never refire).
+// Callers gate on the instance being empty (the InstanceMap::
+// UnloadAll ASSERT(!HavePlayers) precondition, Map.cpp:4177); the
+// global-reset arm, whose occupants stay under the homebind
+// countdown, must not call it. Pet motions are left to their
+// owners (pets are world objects, never grid-unloaded; the
+// evacuator asserts non-pet, ObjectGridLoader.cpp:42). Respawn
+// rows and corpse DB rows are the callers' DeleteRespawnTimes/
+// DeleteCorpseData legs, already run beside this.
+func (s *Server) unloadInstanceRuntimeState(ctx context.Context, mapID, instanceID uint32) {
+	if s == nil || instanceID == 0 {
+		return
+	}
+	key := instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
+	// Grid objects first (UnloadGrid(grid, true) per grid,
+	// Map.cpp:1756-1761): creature motions through the despawn
+	// funnel with the DB-respawn tail suppressed (the respawn
+	// rows are already deleted), then dynamic objects.
+	s.motionMu.Lock()
+	var motionGUIDs []uint64
+	for guid, motion := range s.instanceCreatureMotion[key] {
+		if motion != nil && motion.PetID == 0 {
+			motionGUIDs = append(motionGUIDs, guid)
+		}
+	}
+	s.motionMu.Unlock()
+	for _, guid := range motionGUIDs {
+		s.despawnCreatureMotionOpts(ctx, mapID, instanceID, guid, true)
+	}
+	s.objectsMu.Lock()
+	var dynObjGUIDs []uint64
+	for guid, object := range s.dynamicSpellObjects {
+		if object != nil && object.Map == mapID && object.InstanceID == instanceID {
+			dynObjGUIDs = append(dynObjGUIDs, guid)
+		}
+	}
+	delete(s.instanceGameObjects, key)
+	delete(s.instanceHiddenGameObjects, key)
+	s.objectsMu.Unlock()
+	for _, guid := range dynObjGUIDs {
+		s.despawnDynamicSpellObject(guid)
+	}
+	// Transports (Map.cpp:1763-1769), then the corpse registries
+	// (:1781-1783; forgetCorpseGUIDsForMap is the clear).
+	s.removeInstanceTransports(instanceID)
+	s.forgetCorpseGUIDsForMap(mapID, instanceID)
+	// Instance-script and admission state dies with the map
+	// object: boss states, GUID store, script data object,
+	// spawn-group toggles, encounter set and the ON_LOAD/
+	// ON_CREATE once-gates.
+	s.instanceBossStateMu.Lock()
+	delete(s.instanceBossStates, key)
+	s.instanceBossStateMu.Unlock()
+	s.instanceGuidMu.Lock()
+	delete(s.instanceGuids, key)
+	s.instanceGuidMu.Unlock()
+	s.instanceDataMu.Lock()
+	delete(s.instanceDataObjects, key)
+	s.instanceDataMu.Unlock()
+	s.spawnGroupMu.Lock()
+	for toggled := range s.spawnGroupToggled {
+		if toggled.MapID == mapID && toggled.InstanceID == instanceID {
+			delete(s.spawnGroupToggled, toggled)
+		}
+	}
+	s.spawnGroupMu.Unlock()
+	s.instanceAdmissionMu.Lock()
+	delete(s.instanceEncounters, key)
+	delete(s.instanceLoaded, key)
+	_, created := s.mapCreated[key]
+	delete(s.mapCreated, key)
+	s.instanceAdmissionMu.Unlock()
+	// Map::~Map (Map.cpp:87): MAP_EVENT_ON_DESTROY fires only for
+	// a map that was created — the mapCreated once-gate is the
+	// ctor record, so an instance nobody entered stays silent.
+	if created && s.Features != nil && s.Features.Scripts != nil {
+		mapObject := scripting.NewMapObject(mapID, instanceID, s.mapLive(mapID, instanceID))
+		_, _ = s.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventMapDestroy, mapObject)
+	}
+}
+
 // sweepExpiredInstanceSaves mirrors the type-0 queue event of
 // InstanceSaveManager::Update (InstanceSaveMgr.cpp:526-530) feeding
 // _ResetInstance: normal dungeon saves whose own resettime passed are
@@ -534,5 +628,6 @@ func (s *Server) sweepExpiredInstanceSaves(ctx context.Context, nowUnix int64) {
 		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_CHAR_INSTANCE_BY_INSTANCE", save.id)
 		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_GROUP_INSTANCE_BY_INSTANCE", save.id)
 		s.deleteRespawnRowsForInstance(ctx, save.mapID, save.id)
+		s.unloadInstanceRuntimeState(ctx, save.mapID, save.id)
 	}
 }
