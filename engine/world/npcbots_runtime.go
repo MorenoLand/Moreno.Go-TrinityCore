@@ -58,6 +58,48 @@ func (s *Server) runtimeNpcBotCountForSession(owner *session) uint8 {
 	return ResolveNpcBotRuntimeCount(owner.playerGUID, entries, runtime)
 }
 
+// npcBotLimitBots mirrors BotMgr::LimitBots (botmgr.cpp:379-387): bots
+// count as players only on limit-configured non-raid dungeons and raids.
+func (s *Server) npcBotLimitBots(mapID uint32) bool {
+	if s == nil || s.Data == nil {
+		return false
+	}
+	entry, found, err := s.Data.Map(mapID)
+	if err != nil || !found {
+		return false
+	}
+	return s.Config.NPCBots.LimitDungeon && entry.IsDungeon() && !entry.IsRaid() ||
+		s.Config.NPCBots.LimitRaid && entry.IsRaid()
+}
+
+// playersCountExceptGMs mirrors Map::GetPlayersCountExceptGMs
+// (Map.cpp:3649-3671): non-GM (PLAYER_EXTRA_GM_ON) worldReady players on
+// the (map, instance) pair, plus each such player's in-world non-temp
+// bots when BotMgr::LimitBots(map) holds. The bot leg rides
+// runtimeNpcBotCountForSession (owner-scoped motions on the same pair,
+// mirror-image temp bot excluded).
+func (s *Server) playersCountExceptGMs(mapID, instanceID uint32) uint32 {
+	if s == nil {
+		return 0
+	}
+	var owners []*session
+	s.sessionsMu.RLock()
+	for sess := range s.sessions {
+		if sess.worldReady.Load() && sess.player != nil && sess.player.Map == mapID &&
+			sess.player.InstanceID == instanceID && sess.player.ExtraFlags&playerExtraGMOn == 0 {
+			owners = append(owners, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	count := uint32(len(owners))
+	if s.npcBotLimitBots(mapID) {
+		for _, owner := range owners {
+			count += uint32(s.runtimeNpcBotCountForSession(owner))
+		}
+	}
+	return count
+}
+
 func (s *Server) instanceOccupantCount(owner *session, countNpcBots bool) uint32 {
 	if owner == nil {
 		return 0

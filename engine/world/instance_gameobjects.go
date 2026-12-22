@@ -1417,7 +1417,22 @@ func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
 		return
 	}
 	mapID, instanceID, guid := goState.Map, goState.InstanceID, goState.GUID
-	time.AfterFunc(time.Duration(respawnDelay)*time.Second, func() {
+	s.objectsMu.Lock()
+	if goState.RespawnTimer != nil {
+		goState.RespawnTimer.Stop()
+	}
+	goState.RespawnTimer = time.AfterFunc(time.Duration(respawnDelay)*time.Second, func() {
+		s.objectsMu.Lock()
+		if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil {
+			st.RespawnTimer = nil
+		}
+		s.objectsMu.Unlock()
+		// Map::CheckRespawn (Map.cpp:3040-3044): a respawn coming due
+		// while its spawn group is inactive is dropped without
+		// rescheduling — the GO stays hidden until a group spawn.
+		if s.spawnGroupHiddenFromSweep(context.Background(), mapID, instanceID, spawnTypeGameObject, uint32(guid&0x00FFFFFF)) {
+			return
+		}
 		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, false)
 		s.objectsMu.Lock()
 		st := s.gameObjectStateLocked(mapID, instanceID, guid)
@@ -1435,6 +1450,33 @@ func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
 		// (UpdateObjectVisibility on the GO_JUST_DEACTIVATED arm).
 		s.broadcastGameObjectCreateForState(&snapshot)
 	})
+	s.objectsMu.Unlock()
+}
+
+// gameObjectRespawnPending is the gameobject half of the Map respawn-map
+// count (Map.cpp:3398): a scheduleGameObjectRespawn timer still armed.
+func (s *Server) gameObjectRespawnPending(mapID, instanceID uint32, guid uint64) bool {
+	if s == nil {
+		return false
+	}
+	s.objectsMu.RLock()
+	defer s.objectsMu.RUnlock()
+	st := s.gameObjectStateLocked(mapID, instanceID, guid)
+	return st != nil && st.RespawnTimer != nil
+}
+
+// cancelGameObjectRespawn is RemoveRespawnTime for one gameobject spawn:
+// the pending respawn timer drops (no DB row exists for gameobjects).
+func (s *Server) cancelGameObjectRespawn(mapID, instanceID uint32, guid uint64) {
+	if s == nil {
+		return
+	}
+	s.objectsMu.Lock()
+	defer s.objectsMu.Unlock()
+	if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil && st.RespawnTimer != nil {
+		st.RespawnTimer.Stop()
+		st.RespawnTimer = nil
+	}
 }
 
 func (s *Server) setGameObjectHiddenInInstance(mapID, instanceID uint32, guid uint64, hidden bool) {
@@ -1971,6 +2013,10 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 		}
 		if state.DespawnTimer != nil {
 			state.DespawnTimer.Stop()
+		}
+		if state.RespawnTimer != nil {
+			state.RespawnTimer.Stop()
+			state.RespawnTimer = nil
 		}
 		if instanceID == 0 {
 			delete(s.dynamicGameObjects, guid)

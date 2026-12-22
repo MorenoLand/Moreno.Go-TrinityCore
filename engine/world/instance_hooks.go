@@ -218,9 +218,8 @@ func (s *Server) mapLive(mapID, instanceID uint32) scripting.MapLive {
 		return difficulty, true
 	}
 	live.Players = func() []scripting.MapPlayerLive {
+		var sessions []*session
 		s.sessionsMu.RLock()
-		defer s.sessionsMu.RUnlock()
-		var out []scripting.MapPlayerLive
 		for sess := range s.sessions {
 			if sess == nil || !sess.worldReady.Load() || sess.player == nil {
 				continue
@@ -228,15 +227,25 @@ func (s *Server) mapLive(mapID, instanceID uint32) scripting.MapLive {
 			if sess.player.Map != mapID || sess.player.InstanceID != instanceID {
 				continue
 			}
+			sessions = append(sessions, sess)
+		}
+		s.sessionsMu.RUnlock()
+		limitBots := s.npcBotLimitBots(mapID)
+		var out []scripting.MapPlayerLive
+		for _, sess := range sessions {
 			player := sess.luaPlayer()
 			if player == nil {
 				continue
 			}
-			out = append(out, scripting.MapPlayerLive{
+			entry := scripting.MapPlayerLive{
 				Player: player,
 				IsGM:   sess.player.ExtraFlags&playerExtraGMOn != 0,
 				Team:   teamForRace(sess.player.Race),
-			})
+			}
+			if limitBots && !entry.IsGM {
+				entry.BotCount = uint32(s.runtimeNpcBotCountForSession(sess))
+			}
+			out = append(out, entry)
 		}
 		return out
 	}

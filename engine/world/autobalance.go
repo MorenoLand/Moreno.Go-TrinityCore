@@ -140,23 +140,10 @@ func (s *session) autoBalanceOnLevelChanged() {
 	s.server.autoBalanceMu.Unlock()
 }
 
-// autoBalanceInstancePlayerCount is the Go analog of
-// Map::GetPlayersCountExceptGMs for one instance: worldReady, non-GM sessions
-// on (mapID, instanceID).
+// autoBalanceInstancePlayerCount is Map::GetPlayersCountExceptGMs for one
+// instance (AutoBalance.cpp:216), npcbot leg included.
 func (s *Server) autoBalanceInstancePlayerCount(mapID, instanceID uint32) uint32 {
-	if s == nil {
-		return 0
-	}
-	var count uint32
-	s.sessionsMu.RLock()
-	for sess := range s.sessions {
-		if sess.worldReady.Load() && sess.player != nil && sess.player.Map == mapID &&
-			sess.player.InstanceID == instanceID && sess.player.ExtraFlags&playerExtraGMOn == 0 {
-			count++
-		}
-	}
-	s.sessionsMu.RUnlock()
-	return count
+	return s.playersCountExceptGMs(mapID, instanceID)
 }
 
 func (s *Server) autoBalanceNotifyInstance(mapID, instanceID uint32, msg string) {

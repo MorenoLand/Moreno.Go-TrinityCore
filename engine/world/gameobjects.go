@@ -117,6 +117,7 @@ type dynamicGameObjectState struct {
 	LocalRotation         [4]float32 // m_localRotation twin (GameObject.cpp:321, SetLocalRotation in Create); zero value = unset, readers fall back to identity
 	AutoCloseTimer        *time.Timer
 	DespawnTimer          *time.Timer
+	RespawnTimer          *time.Timer // pending scheduleGameObjectRespawn timer; nil = no respawn pending (Map respawn-map twin for gameobjects)
 	// SpawnState is the state the GO was created with: the m_prevGoState twin
 	// (GameObject.h:314). C++ sets it once in Create (GameObject.cpp:131,349)
 	// and ResetDoorOrButton restores it (GameObject.cpp:1428) — it is NOT the
@@ -3745,6 +3746,10 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		}
 		if dyn.DespawnTimer != nil {
 			dyn.DespawnTimer.Stop()
+		}
+		if dyn.RespawnTimer != nil {
+			dyn.RespawnTimer.Stop()
+			dyn.RespawnTimer = nil
 		}
 		delete(s.dynamicGameObjects, guid)
 		if bucket := s.instanceGameObjects[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; bucket != nil {

@@ -29,8 +29,9 @@
 // with the despawnAtEvade destroy broadcast, and count exactly the members
 // that change visibility, in C++ order (spawn sets active first, despawn
 // sets inactive last). DELTAS: no grid-loaded gate (C++ skips unloaded
-// grids; Go has no grids, so counts are map-wide); no gameobject respawn
-// model (GO members have no respawn timers to clear or skip on); no
+// grids; Go has no grids, so counts are map-wide); GO respawn timers ride
+// the hidden-set + scheduleGameObjectRespawn timer handle (no DB respawn
+// row for gameobjects); no
 // ApplyNewEvent/instance-spawn-group legs (instance_spawn_groups is a
 // separate boss-state system, untouched here); spawn re-appearance rides the
 // next sweep update rather than an explicit create broadcast.
@@ -56,9 +57,14 @@ const (
 	spawnTypeGameObject = 1
 )
 
+// spawnGroupMapUnset is SPAWNGROUP_MAP_UNSET (ObjectMgr.h:910): a
+// memberless template's mapId, matching no map (GetSpawnGroupData,
+// Map.cpp:3370-3377, then blocks it everywhere except SYSTEM groups).
+const spawnGroupMapUnset = 0xFFFFFFFF
+
 // spawnGroupTemplate mirrors SpawnGroupTemplateData (Maps/SpawnData.h): the
-// mapId is derived from the first member's row at load time, 0 when the
-// group has no members.
+// mapId is derived from the first member's row at load time,
+// spawnGroupMapUnset when the group has no members.
 type spawnGroupTemplate struct {
 	ID    uint32
 	Name  string
@@ -123,7 +129,7 @@ func (s *Server) ensureSpawnGroups(ctx context.Context, db *sql.DB) error {
 			if flags&spawnGroupFlagSystem != 0 {
 				flags &^= spawnGroupFlagManualSpawn
 			}
-			templates[id] = &spawnGroupTemplate{ID: id, Name: name, Flags: flags}
+			templates[id] = &spawnGroupTemplate{ID: id, Name: name, Flags: flags, MapID: spawnGroupMapUnset}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
@@ -199,12 +205,21 @@ func (s *Server) ensureSpawnGroups(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// spawnGroupIsActiveLocked mirrors Map::IsSpawnGroupActive: SYSTEM groups
-// are always active; otherwise the toggled set flips the MANUAL_SPAWN
-// default (manual groups start inactive, the rest start active).
+// spawnGroupIsActiveLocked mirrors Map::IsSpawnGroupActive over
+// GetSpawnGroupData (Map.cpp:3370-3377, :3487-3499): a missing template
+// reads inactive, SYSTEM groups are always active on any map, a
+// non-system group on another map (memberless included) reads inactive;
+// otherwise the toggled set flips the MANUAL_SPAWN default (manual
+// groups start inactive, the rest start active).
 func (s *Server) spawnGroupIsActiveLocked(mapID, instanceID uint32, tmpl *spawnGroupTemplate) bool {
-	if tmpl == nil || tmpl.Flags&spawnGroupFlagSystem != 0 {
+	if tmpl == nil {
+		return false
+	}
+	if tmpl.Flags&spawnGroupFlagSystem != 0 {
 		return true
+	}
+	if tmpl.MapID != mapID {
+		return false
 	}
 	toggled := s.spawnGroupToggled[spawnGroupInstanceKey{MapID: mapID, InstanceID: instanceID, GroupID: tmpl.ID}]
 	return toggled != (tmpl.Flags&spawnGroupFlagManualSpawn == 0)
@@ -219,7 +234,7 @@ func (s *Server) spawnGroupIsActive(mapID, instanceID uint32, tmpl *spawnGroupTe
 // spawnGroupSetActive mirrors Map::SetSpawnGroupActive: the toggled set
 // holds exactly the groups whose state differs from their flag default.
 func (s *Server) spawnGroupSetActive(mapID, instanceID uint32, tmpl *spawnGroupTemplate, state bool) {
-	if s == nil || tmpl == nil || tmpl.Flags&spawnGroupFlagSystem != 0 {
+	if s == nil || tmpl == nil || tmpl.Flags&spawnGroupFlagSystem != 0 || tmpl.MapID != mapID {
 		return
 	}
 	s.spawnGroupMu.Lock()
@@ -479,12 +494,28 @@ func (s *Server) spawnGroupSpawn(ctx context.Context, db *sql.DB, mapID, instanc
 			count++
 			continue
 		}
-		if wasActive {
-			if !force {
-				continue
-			}
-			guid := gameObjectGUID(m.SpawnID, m.Entry)
+		guid := gameObjectGUID(m.SpawnID, m.Entry)
+		if force || ignoreRespawn {
+			s.cancelGameObjectRespawn(mapID, instanceID, guid)
+		}
+		// A remaining respawn timer skips the member (Map.cpp:3402-3403),
+		// as does a live object unless forced (:3406-3409): in the Go
+		// model a sweep-visible member of an already-active group is
+		// live, a hidden one with no timer is a deleted spawn with no
+		// respawn pending and spawns.
+		if s.gameObjectRespawnPending(mapID, instanceID, guid) {
+			continue
+		}
+		hidden := s.isGameObjectHiddenInInstance(mapID, instanceID, guid)
+		if wasActive && !force && !hidden {
+			continue
+		}
+		if wasActive && force && !hidden {
 			s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, m.X, m.Y, m.Z, m.PhaseMask, s.gameObjectVisibilityRange(mapID, instanceID, guid))
+			s.broadcastDestroyObjectAt(mapID, instanceID, guid, m.X, m.Y, m.Z, m.PhaseMask)
+		}
+		if hidden {
+			s.setGameObjectHiddenInInstance(mapID, instanceID, guid, false)
 		}
 		count++
 	}
@@ -525,10 +556,22 @@ func (s *Server) spawnGroupDespawn(ctx context.Context, db *sql.DB, mapID, insta
 			}
 			continue
 		}
-		if wasActive {
+		guid := gameObjectGUID(m.SpawnID, m.Entry)
+		if deleteRespawnTimes {
+			s.cancelGameObjectRespawn(mapID, instanceID, guid)
+		}
+		// DespawnAll counts live map objects only (Map.cpp:3130-3151):
+		// a hidden member is already removed and counts 0. The
+		// wasActive gate is the Go live-object proxy (an inactive
+		// group's members are not sweep-visible); a member left
+		// present by a bare SetSpawnGroupActive(false) is the residual
+		// this proxy cannot see. Hiding on despawn keeps a second
+		// despawn at 0 and lets the next group spawn unhide.
+		if wasActive && !s.isGameObjectHiddenInInstance(mapID, instanceID, guid) {
 			count++
-			guid := gameObjectGUID(m.SpawnID, m.Entry)
 			s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, m.X, m.Y, m.Z, m.PhaseMask, s.gameObjectVisibilityRange(mapID, instanceID, guid))
+			s.broadcastDestroyObjectAt(mapID, instanceID, guid, m.X, m.Y, m.Z, m.PhaseMask)
+			s.setGameObjectHiddenInInstance(mapID, instanceID, guid, true)
 		}
 	}
 	s.spawnGroupSetActive(mapID, instanceID, tmpl, false)

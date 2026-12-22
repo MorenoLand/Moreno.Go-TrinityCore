@@ -7222,7 +7222,9 @@ func (s *session) checkSummonPetCast(spell wotlk.Spell) uint8 {
 // queue; the map update interval is 100ms by default (World.cpp:721,
 // MapUpdateInterval), so a 100ms timer is the twin. The target session
 // is re-resolved at fire time (an offline target is skipped, like
-// ObjectAccessor::GetPlayer returning null); the caster session is
+// ObjectAccessor::GetPlayer returning null, as is a target that left
+// the map the callback was queued on — GetPlayer(map, guid) is
+// map-scoped, Spell.cpp:1733); the caster session is
 // re-resolved too, since the RAF leg casts its trigger spell through it.
 // Only the captured GUIDs, zone, spell and effect travel into the timer —
 // no session pointer is dereferenced after scheduling.
@@ -7237,9 +7239,16 @@ func (s *session) scheduleDeferredSummon(targetGUID uint64, spell wotlk.Spell, e
 	casterGUID := s.playerGUID
 	zoneID := s.player.Zone
 	eff := spell.Effects[effectIndex]
+	targetMapID, targetInstanceID, targetKnown := uint32(0), uint32(0), false
+	if targetSess := server.findSessionByGUID(targetGUID); targetSess != nil && targetSess.player != nil {
+		targetMapID, targetInstanceID, targetKnown = targetSess.player.Map, targetSess.player.InstanceID, true
+	}
 	time.AfterFunc(100*time.Millisecond, func() {
 		targetSess := server.findSessionByGUID(targetGUID)
-		if targetSess == nil {
+		if targetSess == nil || targetSess.player == nil {
+			return
+		}
+		if targetKnown && (targetSess.player.Map != targetMapID || targetSess.player.InstanceID != targetInstanceID) {
 			return
 		}
 		// check immunity again in case it changed during update

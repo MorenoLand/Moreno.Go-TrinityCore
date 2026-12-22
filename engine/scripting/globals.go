@@ -1203,6 +1203,9 @@ type MapPlayerLive struct {
 	Player *Object
 	IsGM   bool
 	Team   uint32
+	// BotCount is the player's in-world non-temp npcbot count when
+	// BotMgr::LimitBots(map) holds, else 0 (Map.cpp:3655-3666).
+	BotCount uint32
 }
 
 // MapLive carries the live-data callbacks behind a Lua Map object. Load
@@ -1330,12 +1333,13 @@ func NewMapObject(mapID, instanceID uint32, live MapLive) *Object {
 			return []any{difficulty(ctx)}, nil
 		},
 		// GetPlayerCount is Map::GetPlayersCountExceptGMs
-		// (Map.cpp:3649): GMs skipped, npcbots have no Go twin.
+		// (Map.cpp:3649): GMs skipped; a non-GM player's bots count
+		// on LimitBots maps (BotCount, zero elsewhere).
 		"GetPlayerCount": func(context.Context, []any) ([]any, error) {
 			count := uint32(0)
 			for _, p := range players() {
 				if !p.IsGM {
-					count++
+					count += 1 + p.BotCount
 				}
 			}
 			return []any{count}, nil

@@ -1879,6 +1879,10 @@ func (s *Server) Stop() {
 				dyn.DespawnTimer.Stop()
 				dyn.DespawnTimer = nil
 			}
+			if dyn.RespawnTimer != nil {
+				dyn.RespawnTimer.Stop()
+				dyn.RespawnTimer = nil
+			}
 		}
 		s.objectsMu.Unlock()
 		s.auraMu.Lock()
