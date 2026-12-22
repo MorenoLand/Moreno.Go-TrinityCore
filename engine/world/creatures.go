@@ -1666,6 +1666,9 @@ func buildMonsterMoveParabolic(rawGUID uint64, startX, startY, startZ, destX, de
 }
 
 func creatureWorldGUID(guid, entry uint32) uint64 {
+	if guid == 0 {
+		return 0 // ObjectGuid ctor (ObjectGuid.h:130): zero counter is the empty GUID
+	}
 	return uint64(guid) | uint64(entry)<<24 | uint64(0xF130)<<48
 }
 

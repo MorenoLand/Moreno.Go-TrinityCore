@@ -260,6 +260,16 @@ func getTotemDef(spellID uint32) (TotemDef, bool) {
 func (s *Server) nextDynamicCreatureLowGUID() uint32 {
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
+	// ObjectGuidGenerator<HighGuid::Unit>::Generate (ObjectGuid.h:300-309)
+	// overflow bound: last counter handed out is GetMaxCounter(Unit)-2
+	// = 0xFFFFFD; beyond it the counter would bleed into the entry bits.
+	// C++ shuts down; Go logs and returns 0 (the item-generator pattern).
+	if s.nextDynamicCreatureGUID >= 0x00FFFFFD {
+		if s.Logger != nil {
+			s.Logger.Error("object: creature GUID counter overflow, cannot generate new creature GUIDs")
+		}
+		return 0
+	}
 	s.nextDynamicCreatureGUID++
 	if s.nextDynamicCreatureGUID < 2000000 {
 		s.nextDynamicCreatureGUID = 2000000

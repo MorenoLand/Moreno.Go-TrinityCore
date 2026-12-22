@@ -697,7 +697,12 @@ func buildGroupList(srv *Server, g *groupState, forGUID uint64, counter uint32) 
 	return b.Bytes()
 }
 
-func groupGUID(low uint64) uint64 { return low | (uint64(0x1F50) << 48) }
+func groupGUID(low uint64) uint64 {
+	if low == 0 {
+		return 0 // ObjectGuid ctor (ObjectGuid.h:131): zero counter is the empty GUID
+	}
+	return low | (uint64(0x1F50) << 48)
+}
 
 // buildGroupInvite builds SMSG_GROUP_INVITE sent to the invited player.
 // flag: 1 = valid invite, 0 = already in group notification.

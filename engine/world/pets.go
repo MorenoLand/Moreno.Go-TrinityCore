@@ -229,7 +229,11 @@ func (s *Server) nextPetLowGUID(mapID, instanceID uint32) uint32 {
 		s.nextPetGUID = make(map[instanceAdmissionKey]uint32)
 	}
 	key := instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
-	if s.nextPetGUID[key] >= 0x00FFFFFF {
+	// ObjectGuidGenerator<HighGuid::Pet>::Generate (ObjectGuid.h:300-309):
+	// overflow at next >= GetMaxCounter(Pet)-1 = 0xFFFFFE, so the last
+	// counter handed out is 0xFFFFFD. The counter here is the last
+	// issued value (pre-incremented below), hence the -1 shift.
+	if s.nextPetGUID[key] >= 0x00FFFFFD {
 		return 0
 	}
 	s.nextPetGUID[key]++
@@ -264,6 +268,9 @@ func (s *session) petGUIDForNumber(number uint32) uint64 {
 }
 
 func makePetGUID(number, counter uint32) uint64 {
+	if counter == 0 {
+		return 0 // ObjectGuid ctor (ObjectGuid.h:130): zero counter is the empty GUID
+	}
 	return uint64(0xF140)<<48 | uint64(number)<<24 | uint64(counter)
 }
 

@@ -463,30 +463,34 @@ func (s *session) handleCmdGUID(ctx context.Context) bool {
 func miscGUIDToString(guid uint64) string {
 	high := uint16(guid >> 48)
 	var typeName string
-	switch high {
-	case 0x4000:
+	switch {
+	case guid == 0:
+		// GetTypeName() instance form (ObjectGuid.h:205): the empty
+		// GUID reads "None", not the Player high's name.
+		typeName = "None"
+	case high == 0x4000:
 		typeName = "Item"
-	case 0x0000:
+	case high == 0x0000:
 		typeName = "Player"
-	case 0xF110:
+	case high == 0xF110:
 		typeName = "Gameobject"
-	case 0xF120:
+	case high == 0xF120:
 		typeName = "Transport"
-	case 0xF130:
+	case high == 0xF130:
 		typeName = "Creature"
-	case 0xF140:
+	case high == 0xF140:
 		typeName = "Pet"
-	case 0xF150:
+	case high == 0xF150:
 		typeName = "Vehicle"
-	case 0xF100:
+	case high == 0xF100:
 		typeName = "DynObject"
-	case 0xF101:
+	case high == 0xF101:
 		typeName = "Corpse"
-	case 0x1FC0:
+	case high == 0x1FC0:
 		typeName = "MoTransport"
-	case 0x1F40:
+	case high == 0x1F40:
 		typeName = "InstanceID"
-	case 0x1F50:
+	case high == 0x1F50:
 		typeName = "Group"
 	default:
 		typeName = "<unknown>"

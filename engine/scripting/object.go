@@ -585,6 +585,9 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			return []any{inArc}, nil
 		}, true
 	case "GetAngle":
+		// WorldObjectMethods::GetAngle is Position::GetAbsoluteAngle
+		// (Position.h:126-131): atan2 normalized to [0, 2*pi), matching
+		// the world-surface twin (lua_objects.go GetAngle).
 		return func(_ context.Context, args []any) ([]any, error) {
 			x1, y1 := objectFloat(object, "X"), objectFloat(object, "Y")
 			if len(args) == 0 {
@@ -592,7 +595,7 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			}
 			if other, ok := args[0].(*Object); ok && other != nil {
 				x2, y2 := objectFloat(other, "X"), objectFloat(other, "Y")
-				return []any{float32(math.Atan2(float64(y2-y1), float64(x2-x1)))}, nil
+				return []any{normalizeAngleOrientation(float32(math.Atan2(float64(y2-y1), float64(x2-x1))))}, nil
 			}
 			// Point form (WorldObjectMethods.h: GetAngle(x, y)): previously
 			// the object-only path errored on a numeric first argument.
@@ -607,10 +610,26 @@ func genericObjectMethod(object *Object, name string) (ObjectMethod, bool) {
 			if !ok {
 				return nil, fmt.Errorf("y coordinate must be numeric")
 			}
-			return []any{float32(math.Atan2(y2-float64(y1), x2-float64(x1)))}, nil
+			return []any{normalizeAngleOrientation(float32(math.Atan2(y2-float64(y1), x2-float64(x1))))}, nil
 		}, true
 	}
 	return nil, false
+}
+
+// normalizeAngleOrientation is Position::NormalizeOrientation
+// (Position.cpp:160-166) in float32: negative inputs fold through
+// -fmod(|o|, 2*pi) + 2*pi, so an exact negative multiple of 2*pi
+// yields 2*pi, not 0.
+func normalizeAngleOrientation(o float32) float32 {
+	const twoPi = float32(2 * math.Pi)
+	if o < 0 {
+		rem := float32(math.Mod(float64(-o), float64(twoPi)))
+		return -rem + twoPi
+	}
+	if o >= twoPi {
+		return float32(math.Mod(float64(o), float64(twoPi)))
+	}
+	return o
 }
 
 func objectTypeID(objectType string) uint8 {

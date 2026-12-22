@@ -2434,18 +2434,25 @@ func makeGlobalGUID(high uint16, low, _ uint32) uint64 {
 }
 
 func makeMapGUID(high uint16, low, entry uint32) uint64 {
+	// ObjectGuid(HighGuid, entry, counter) (ObjectGuid.h:130), the
+	// MAKE_NEW_GUID twin (ElunaUtility.h:68): a zero counter yields
+	// the empty GUID, and neither counter nor entry is masked to
+	// 24 bits — oversized values bleed into the next field.
 	if low == 0 {
 		return 0
 	}
-	return uint64(low&0x00FFFFFF) | uint64(entry&0x00FFFFFF)<<24 | uint64(high)<<48
+	return uint64(low) | uint64(entry)<<24 | uint64(high)<<48
 }
 
 func guidHasEntry(high uint16) bool {
+	// ObjectGuid::HasEntry (ObjectGuid.h:216-234): only the listed
+	// global highs lack an entry field; every other high — the
+	// map-specific five and any unknown value — carries one.
 	switch high {
-	case guidHighGameObject, guidHighTransport, guidHighUnit, guidHighPet, guidHighVehicle:
-		return true
-	default:
+	case guidHighItem, guidHighPlayer, guidHighDynamic, guidHighCorpse, guidHighMOTransport, guidHighInstance, guidHighGroup:
 		return false
+	default:
+		return true
 	}
 }
 

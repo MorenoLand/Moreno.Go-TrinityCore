@@ -821,10 +821,16 @@ func buildTransportGameObjectUpdate(spawn gameObjectSpawn, updateType uint8) []b
 }
 
 func gameObjectGUID(guid, entry uint32) uint64 {
+	if guid == 0 {
+		return 0 // ObjectGuid ctor (ObjectGuid.h:130): zero counter is the empty GUID
+	}
 	return uint64(guid) | uint64(entry)<<24 | uint64(0xF110)<<48
 }
 
 func transportGUID(guid uint32) uint64 {
+	if guid == 0 {
+		return 0 // ObjectGuid ctor (ObjectGuid.h:131): zero counter is the empty GUID
+	}
 	return uint64(guid) | uint64(0x1FC0)<<48
 }
 
@@ -2903,6 +2909,15 @@ func (s *Server) destroyForNearbyPlayers(mapID, instanceID uint32, guid uint64, 
 func (s *Server) nextDynamicGameObjectLowGUID() uint32 {
 	s.objectsMu.Lock()
 	defer s.objectsMu.Unlock()
+	// ObjectGuidGenerator<HighGuid::GameObject>::Generate
+	// (ObjectGuid.h:300-309) overflow bound, as in
+	// nextDynamicCreatureLowGUID: last counter handed out is 0xFFFFFD.
+	if s.nextDynamicGOGUID >= 0x00FFFFFD {
+		if s.Logger != nil {
+			s.Logger.Error("object: gameobject GUID counter overflow, cannot generate new gameobject GUIDs")
+		}
+		return 0
+	}
 	s.nextDynamicGOGUID++
 	if s.nextDynamicGOGUID < 1000000 {
 		s.nextDynamicGOGUID = 1000000

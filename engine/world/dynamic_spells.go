@@ -291,19 +291,22 @@ func dynobjTargetMasks(effects []dynobjAuraEffect, enemy, friendly, def map[uint
 // TARGET_CHECK_DEFAULT effect (DynObjAura::FillTargetMap,
 // SpellAuras.cpp:2763-2785 via WorldObjectSpellAreaTargetCheck,
 // Spell.cpp:8409-8430): the DEFAULT arm runs no faction check, so
-// enemies and allies alike are selected — the cylinder (2D dist + |dz|
-// <= radius) around the dynobj, alive, not flying, on the object's
-// map/instance. Totems are included: only the ENEMY/ALLY/PARTY/RAID
-// arms reject them (Spell.cpp:8333/8342/8354).
+// enemies and allies alike are selected — the cylinder around the
+// dynobj (Spell.cpp:8424: IsWithinDist2d = Position::IsInDist2d
+// strict < radius + the target's own combat reach, Object.cpp:1228-1231
+// + Position.h:143-144, and |dz| <= radius), alive, not flying, on the
+// object's map/instance. Totems are included: only the
+// ENEMY/ALLY/PARTY/RAID arms reject them (Spell.cpp:8333/8342/8354).
 func (s *Server) dynobjDefaultTargets(object *dynamicSpellObjectState) map[uint64]struct{} {
 	targets := make(map[uint64]struct{})
 	if s == nil || object == nil {
 		return targets
 	}
 	radius := float64(object.Radius)
-	inCylinder := func(x, y, z float32) bool {
+	inCylinder := func(x, y, z, reach float32) bool {
+		bound := radius + float64(reach)
 		dx, dy := float64(x-object.X), float64(y-object.Y)
-		if dx*dx+dy*dy > radius*radius {
+		if dx*dx+dy*dy >= bound*bound {
 			return false
 		}
 		dz := float64(z - object.Z)
@@ -321,7 +324,7 @@ func (s *Server) dynobjDefaultTargets(object *dynamicSpellObjectState) map[uint6
 		if vs.player == nil || vs.inFlight {
 			continue
 		}
-		if !inCylinder(vs.player.X, vs.player.Y, vs.player.Z) {
+		if !inCylinder(vs.player.X, vs.player.Y, vs.player.Z, playerCombatReachOrDefault(vs.player.CombatReach)) {
 			continue
 		}
 		if vs.player.Health == 0 && object.SpellData.Attributes&spellAttr0Passive == 0 && object.SpellData.AttributesEx1&spellAttr2CanTargetDead == 0 {
@@ -338,18 +341,35 @@ func (s *Server) dynobjDefaultTargets(object *dynamicSpellObjectState) map[uint6
 	}
 	s.motionMu.Unlock()
 	for _, tm := range motions {
-		if inCylinder(tm.X, tm.Y, tm.Z) {
+		if inCylinder(tm.X, tm.Y, tm.Z, tm.combatReachOrDefault()) {
 			targets[tm.GUID] = struct{}{}
 		}
 	}
 	return targets
 }
 
-func dynamicSpellGUID(low uint32) uint64 { return (dynamicObjectHighGUID << 48) | uint64(low) }
+func dynamicSpellGUID(low uint32) uint64 {
+	if low == 0 {
+		return 0 // ObjectGuid ctor (ObjectGuid.h:131): zero counter is the empty GUID
+	}
+	return (dynamicObjectHighGUID << 48) | uint64(low)
+}
 
 func (s *Server) nextDynamicSpellLowGUID() uint32 {
 	s.objectsMu.Lock()
 	defer s.objectsMu.Unlock()
+	// ObjectGuidGenerator<HighGuid::DynamicObject>::Generate
+	// (ObjectGuid.h:300-309): no entry bits, so the overflow bound is
+	// next >= 0xFFFFFFFE and the last counter handed out is 0xFFFFFFFD
+	// (stored value is the last issued, hence the -1 shift). C++ shuts
+	// down; Go logs and returns 0 instead of wrapping to 1 and
+	// reissuing live counters.
+	if s.nextDynamicSpellGUID >= 0xFFFFFFFD {
+		if s.Logger != nil {
+			s.Logger.Error("object: dynamic object GUID counter overflow, cannot generate new dynamic object GUIDs")
+		}
+		return 0
+	}
 	s.nextDynamicSpellGUID++
 	if s.nextDynamicSpellGUID == 0 {
 		s.nextDynamicSpellGUID = 1
