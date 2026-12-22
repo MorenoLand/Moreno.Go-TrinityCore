@@ -2164,7 +2164,7 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 	if err != nil || targetGUID != goState.GUID {
 		return true
 	}
-	if !forceSuccess && goState.State != GameObjectStateReady {
+	if !forceSuccess && goState.State != GameObjectStateActive { // bite flips bobber to GO_STATE_ACTIVE (GameObject.cpp:521); pre-bite READY is not hooked
 		_ = s.write(uint16(protocol.OpcodeSMSG_FISH_NOT_HOOKED), nil, true)
 		// GameObject.cpp:1798-1803: a too-early use deactivates the bobber
 		// (GO_JUST_DEACTIVATED — deleted at the next update with the owner

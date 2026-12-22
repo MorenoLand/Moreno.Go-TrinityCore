@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"math/rand"
 	"strconv"
 	"time"
 
@@ -263,52 +264,93 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 	low := uint32(guid & 0xFFFFFF)
 	entry := uint32(guid>>24) & 0xFFFFFF
 	var goX, goY, goZ, goO, size, pr0, pr1, pr2, pr3, rot0, rot1, rot2, rot3 float64
-	var goState, animProgress, goType, displayID, flags, faction, artKit, data1, phaseMask int64
-	var iconName string
-	err := s.WorldStore.DB.QueryRowContext(context.Background(), `SELECT g.position_x, g.position_y, g.position_z, g.orientation, g.state, g.animprogress,
+	var goState, animProgress, goType, displayID, flags, faction, artKit, data1, phaseMask, data2, data3 int64
+	var iconName, scriptName string
+	// Flags/faction come from GetGameObjectOverride (GameObject.cpp:876-884):
+	// the per-spawn gameobject_overrides row wins over the template addon.
+	// ArtKit is 0 at Create (DB load passes artKit=0, ObjectMgr.cpp:2462;
+	// template_addon artkits serve only the UseArtKit spell arms).
+	materializeQuery := func(overrideJoin, flagsExpr, factionExpr string) string {
+		return `SELECT g.position_x, g.position_y, g.position_z, g.orientation, g.state, g.animprogress,
 		t.type, t.displayId, t.size, COALESCE(t.data1, 0), COALESCE(t.IconName, ''), COALESCE(g.phaseMask, 0),
-		COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0),
+		` + flagsExpr + `, ` + factionExpr + `, 0,
 		COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1),
-		g.rotation0, g.rotation1, g.rotation2, g.rotation3
+		g.rotation0, g.rotation1, g.rotation2, g.rotation3, COALESCE(t.ScriptName, ''), COALESCE(t.data2, 0), COALESCE(t.data3, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
+		` + overrideJoin + `
 		LEFT JOIN gameobject_addon AS ga ON ga.guid = g.guid
-		WHERE g.guid = ? AND g.id = ? AND g.map = ? LIMIT 1`, low, entry, mapID).Scan(
-		&goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask,
-		&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3, &rot0, &rot1, &rot2, &rot3)
+		WHERE g.guid = ? AND g.id = ? AND g.map = ? LIMIT 1`
+	}
+	scan := func(query string) error {
+		return s.WorldStore.DB.QueryRowContext(context.Background(), query, low, entry, mapID).Scan(
+			&goX, &goY, &goZ, &goO, &goState, &animProgress, &goType, &displayID, &size, &data1, &iconName, &phaseMask,
+			&flags, &faction, &artKit, &pr0, &pr1, &pr2, &pr3, &rot0, &rot1, &rot2, &rot3, &scriptName, &data2, &data3)
+	}
+	err := scan(materializeQuery("LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = g.guid", "COALESCE(ov.flags, ta.flags, 0)", "COALESCE(ov.faction, ta.faction, 0)"))
+	if err != nil {
+		// Schemas without gameobject_overrides fall back to the addon read.
+		err = scan(materializeQuery("", "COALESCE(ta.flags, 0)", "COALESCE(ta.faction, 0)"))
+	}
 	if err != nil {
 		return nil
 	}
+	// Create animprogress switch (GameObject.cpp:353-391).
+	switch uint8(goType) {
+	case GameObjectTypeTrap, GameObjectTypeFishingNode:
+		animProgress = 0
+	case GameObjectTypeDestructibleBuilding:
+		animProgress = 255
+	}
 	dyn := &dynamicGameObjectState{
-		GUID:           guid,
-		LowGUID:        low,
-		Entry:          entry,
-		Map:            mapID,
-		InstanceID:     instanceID,
-		X:              float32(goX),
-		Y:              float32(goY),
-		Z:              float32(goZ),
-		Orientation:    float32(goO),
-		State:          uint8(goState),
-		SpawnState:     uint8(goState),
-		AnimProgress:   uint8(animProgress),
-		ArtKit:         uint8(artKit),
-		Type:           uint8(goType),
-		DisplayID:      uint32(displayID),
-		Size:           float32(size),
-		IconName:       iconName,
-		Flags:          uint32(flags),
-		Faction:        uint32(faction),
-		PhaseMask:      uint32(phaseMask),
-		Data1:          uint32(data1),
-		ParentRotation: validatedParentRotation([4]float32{float32(pr0), float32(pr1), float32(pr2), float32(pr3)}),
+		GUID:                  guid,
+		LowGUID:               low,
+		Entry:                 entry,
+		ScriptName:            scriptName,
+		LastUsedScriptID:      scriptIDForName(scriptName), // Create banks template script id (GameObject.cpp:399)
+		LastUsedScriptIDKnown: true,
+		Map:                   mapID,
+		InstanceID:            instanceID,
+		X:                     float32(goX),
+		Y:                     float32(goY),
+		Z:                     float32(goZ),
+		Orientation:           float32(goO),
+		State:                 uint8(goState),
+		SpawnState:            uint8(goState),
+		AnimProgress:          uint8(animProgress),
+		ArtKit:                uint8(artKit),
+		Type:                  uint8(goType),
+		DisplayID:             uint32(displayID),
+		Size:                  float32(size),
+		IconName:              iconName,
+		Flags:                 uint32(flags),
+		Faction:               uint32(faction),
+		PhaseMask:             uint32(phaseMask),
+		Data1:                 uint32(data1),
+		ParentRotation:        validatedParentRotation([4]float32{float32(pr0), float32(pr1), float32(pr2), float32(pr3)}),
 	}
 	// m_localRotation (GameObject.cpp:321 SetLocalRotation in Create):
 	// the DB rotation, with the ObjectMgr.cpp:2518-2522 non-unit
 	// replacement. Without this the record read as identity in every
 	// dyn-sourced create block.
 	dyn.LocalRotation[0], dyn.LocalRotation[1], dyn.LocalRotation[2], dyn.LocalRotation[3] = validatedGameObjectRotation(float32(rot0), float32(rot1), float32(rot2), float32(rot3), dyn.Orientation)
+	if dyn.Type == GameObjectTypeFishingHole && data3 > 0 {
+		// Create rolls FishingHole.MaxOpens = urand(data2, data3)
+		// (GameObject.cpp:354-356), like getOrLoadGameObjectState;
+		// a hole materialized first otherwise never closed.
+		minOpens, maxOpens := data2, data3
+		if minOpens < 0 {
+			minOpens = 0
+		}
+		if maxOpens < minOpens {
+			maxOpens = minOpens
+		}
+		dyn.FishingMaxOpens = uint32(minOpens)
+		if maxOpens > minOpens {
+			dyn.FishingMaxOpens += uint32(rand.Int63n(maxOpens - minOpens + 1))
+		}
+	}
 	s.storeGameObjectState(dyn)
 	return dyn
 }
@@ -1319,6 +1361,11 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	s.objectsMu.Unlock()
 	if state == nil {
 		return
+	}
+	if !state.IsRuntimeSpawn {
+		// Static DB spawn: record delete alone lets the sweep
+		// re-stream the row; hide-set is the RemoveFromWorld twin.
+		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, true)
 	}
 	// Unit::RemoveGameObject (Unit.cpp:5233-5240): the m_ObjectSlot
 	// holding this GO's GUID is cleared on the owner. The sweep paths

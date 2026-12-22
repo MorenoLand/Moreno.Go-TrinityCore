@@ -5134,7 +5134,7 @@ func (s *session) canUseBattlegroundObject(goGUID uint64) bool {
 		// extends GameObjectOverride, GameObjectData.h:632). The addon
 		// alone is wrong when an override row sets a different faction.
 		err := s.server.WorldStore.DB.QueryRowContext(context.Background(),
-			"SELECT COALESCE(ov.faction, ta.faction, 0) FROM gameobject_template_addon AS ta LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = ? WHERE ta.entry = ? LIMIT 1", spawnID, entry).Scan(&faction)
+			"SELECT COALESCE(ov.faction, ta.faction, 0) FROM gameobject_template AS t LEFT JOIN gameobject_template_addon AS ta ON ta.entry = t.entry LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = ? WHERE t.entry = ? LIMIT 1", spawnID, entry).Scan(&faction)
 		if err != nil {
 			// Schemas without gameobject_overrides (ObjectMgr.cpp:7755)
 			// fall back to the addon-only read.

@@ -369,10 +369,11 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	if s.anyFarVisibleGameObject(state.Map, state.InstanceID) {
 		boxDist = maxVisibilityDistance
 	}
-	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
+	query := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ov.flags, ta.flags, 0), COALESCE(ov.faction, ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
 		FROM gameobject AS g
 		JOIN gameobject_template AS t ON t.entry = g.id
 		LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
+		LEFT JOIN gameobject_overrides AS ov ON ov.spawnId = g.guid
 		LEFT JOIN gameobject_addon AS ga ON ga.guid = g.guid
 		LEFT JOIN game_event_gameobject AS geg ON geg.guid = g.guid
 		WHERE g.map = ? AND g.position_x BETWEEN ? AND ? AND g.position_y BETWEEN ? AND ?
@@ -397,7 +398,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 	queryArgs := append([]any{state.Map, float64(state.X) - boxDist, float64(state.X) + boxDist, float64(state.Y) - boxDist, float64(state.Y) + boxDist, isGM, observerPhase}, goArgs...)
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
-		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), COALESCE(ta.artkit0, 0), COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
+		fallbackQuery := `SELECT g.guid, g.id, g.map, g.position_x, g.position_y, g.position_z, g.orientation, g.rotation0, g.rotation1, g.rotation2, g.rotation3, g.state, g.animprogress, t.type, t.displayId, t.size, COALESCE(ta.flags, 0), COALESCE(ta.faction, 0), 0, COALESCE(ga.parent_rotation0, 0), COALESCE(ga.parent_rotation1, 0), COALESCE(ga.parent_rotation2, 0), COALESCE(ga.parent_rotation3, 1), COALESCE(t.data3, 0), COALESCE(t.data4, 0), COALESCE(t.data5, 0), COALESCE(t.data9, 0), COALESCE(t.data10, 0), COALESCE(t.data13, 0), COALESCE(t.data18, 0), COALESCE(t.data11, 0), COALESCE(ga.invisibilityType, 0), COALESCE(ga.invisibilityValue, 0)
 			FROM gameobject AS g
 			JOIN gameobject_template AS t ON t.entry = g.id
 			LEFT JOIN gameobject_template_addon AS ta ON ta.entry = g.id
@@ -432,6 +433,21 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			continue
 		}
 		seenGUIDs[uint32(guid)] = struct{}{}
+		// Create rejection (GameObject.cpp:301-319): MO_TRANSPORT cannot
+		// be manually created and type >= MAX_GAMEOBJECT_TYPE (36)
+		// crashes the client; neither streams as a plain GO row.
+		if objectType == int64(GameObjectTypeMOTransport) || objectType >= 36 {
+			continue
+		}
+		// Create animprogress switch (GameObject.cpp:353-391): trap and
+		// fishing node never take the DB value (0), destructible
+		// building is forced 255.
+		switch uint8(objectType) {
+		case GameObjectTypeTrap, GameObjectTypeFishingNode:
+			animProgress = 0
+		case GameObjectTypeDestructibleBuilding:
+			animProgress = 255
+		}
 		// Effective range (GetVisibilityRange, Object.cpp:1534-1542):
 		// the Large/Infinite override wins, then far-visible, else the
 		// map range.
@@ -506,7 +522,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		count++
 	}
 	for _, dyn := range s.gameObjectStatesInInstance(state.Map, state.InstanceID) {
-		if dyn.Hidden || !dyn.IsRuntimeSpawn {
+		if dyn.Hidden || !dyn.IsRuntimeSpawn || (!isGM && s.isGameObjectHiddenInInstance(state.Map, state.InstanceID, dyn.GUID)) {
 			continue
 		}
 		dynRange := distance
@@ -540,7 +556,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 			Flags:          dyn.Flags,
 			Faction:        dyn.Faction,
 			PhaseMask:      dyn.PhaseMask,
-			ParentRotation: [4]float32{0, 0, 0, 1},
+			ParentRotation: dynParentRotation(&dyn),
 		}
 		// Grid-stream phase leg (Object.cpp:1659-1662): runtime GOs
 		// reach observers through the same visibility path as DB rows,
@@ -1629,6 +1645,7 @@ func (s *session) useSummoningRitual(ctx context.Context, goState *dynamicGameOb
 		goState.RitualUsers = make(map[uint64]struct{})
 	}
 	goState.RitualUsers[s.playerGUID] = struct{}{}
+	goState.UseCount++ // AddUniqueUse's AddUse leg (GameObject.cpp:899)
 	uniqueCount := uint32(len(goState.RitualUsers))
 	var targetUsers []uint64
 	if casterTargetSpell != 0 && casterTargetSpell != 1 {
@@ -1677,6 +1694,7 @@ func (s *session) useSummoningRitual(ctx context.Context, goState *dynamicGameOb
 		srv.objectsMu.Lock()
 		goState.RitualOwnerGUID = 0
 		goState.RitualUsers = nil
+		goState.UseCount = 0 // persistent reset zeroes m_usetimes (GameObject.cpp:1896)
 		srv.objectsMu.Unlock()
 	}
 	if spellID != 0 && s.admitUseTailSpell(spellID, entry, goState.Type) {
@@ -2097,6 +2115,16 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 // dynLocalRotation returns the runtime GO's local rotation for a create
 // block, falling back to identity when no summon recorded one (all pre-existing
 // runtime spawns carry the zero value, so their blocks are unchanged).
+// dynParentRotation is the m_parentRotation twin for dyn-sourced create
+// blocks; the zero value (never stamped) reads as identity, matching
+// Create's no-addon default (GameObject.cpp:322-331).
+func dynParentRotation(dyn *dynamicGameObjectState) [4]float32 {
+	if dyn == nil || dyn.ParentRotation == [4]float32{} {
+		return [4]float32{0, 0, 0, 1}
+	}
+	return dyn.ParentRotation
+}
+
 func dynLocalRotation(dyn *dynamicGameObjectState) [4]float32 {
 	if dyn == nil || dyn.LocalRotation == [4]float32{} {
 		return [4]float32{0, 0, 0, 1}
@@ -2309,10 +2337,11 @@ func (s *Server) nextDynamicGameObjectLowGUID() uint32 {
 }
 
 // summonGOAnimProgress is the SummonGameObject Create animprogress
-// (Object.cpp:2079 passes 255; GameObject.cpp:353-391 applies it for
-// every type except fishing nodes, which read 0).
+// (Object.cpp:2079 passes 255; GameObject.cpp:353-391 applies it
+// except fishing nodes and traps, which never take the parameter and
+// read 0; destructible buildings are forced 255, same value).
 func summonGOAnimProgress(goType uint8) uint8 {
-	if goType == GameObjectTypeFishingNode {
+	if goType == GameObjectTypeFishingNode || goType == GameObjectTypeTrap {
 		return 0
 	}
 	return 255
@@ -2342,10 +2371,14 @@ func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {
 		RotationW:      dynLocalRotation(dyn)[3],
 		State:          dyn.State,
 		AnimProgress:   dyn.AnimProgress,
+		ArtKit:         dyn.ArtKit,
 		Type:           dyn.Type,
 		DisplayID:      dyn.DisplayID,
 		Size:           dyn.Size,
-		ParentRotation: [4]float32{0, 0, 0, 1},
+		Flags:          dyn.Flags,
+		Faction:        dyn.Faction,
+		PhaseMask:      dyn.PhaseMask,
+		ParentRotation: dynParentRotation(dyn),
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(buildGameObjectUpdate(spawn))
@@ -2403,7 +2436,7 @@ func (s *session) spawnFishingBobber(ctx context.Context, target protocol.SpellT
 		}
 	}
 	lowGUID := s.server.nextDynamicGameObjectLowGUID()
-	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: true, SpellID: spellID, Map: s.player.Map, InstanceID: s.player.InstanceID, X: target.Destination.X, Y: target.Destination.Y, Z: target.Destination.Z, Orientation: s.player.Orientation, State: GameObjectStateActive, Type: GameObjectTypeFishingNode, DisplayID: displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: s.currentPlayerPhaseMask(), IsRuntimeSpawn: true}
+	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: true, SpellID: spellID, Map: s.player.Map, InstanceID: s.player.InstanceID, X: target.Destination.X, Y: target.Destination.Y, Z: target.Destination.Z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: GameObjectTypeFishingNode, DisplayID: displayID, Size: size, ParentRotation: [4]float32{0, 0, 0, 1}, PhaseMask: s.currentPlayerPhaseMask(), IsRuntimeSpawn: true}
 	// SpellEffects.cpp:4982-4999: the bobber's lifetime is the spell
 	// duration shortened by a lastSec roll (urand(0,2) -> {3,7,13}s), and
 	// the bite lands FISHING_BOBBER_READY_TIME (5s, GameObject.h:77) before
@@ -2419,7 +2452,15 @@ func (s *session) spawnFishingBobber(ctx context.Context, target protocol.SpellT
 	}
 	biteAt := lifetime - 5000
 	dyn.AutoCloseTimer = time.AfterFunc(time.Duration(biteAt)*time.Millisecond, func() {
-		s.server.setGameObjectStateInInstance(dyn.Map, dyn.InstanceID, dyn.GUID, GameObjectStateReady)
+		// Bite arm (GameObject.cpp:510-535): GO_STATE_ACTIVE plus
+		// GO_FLAG_NODESPAWN; the values update goes to the visible
+		// set here where C++ sends it to the caster only.
+		s.server.objectsMu.Lock()
+		if st := s.server.gameObjectStateLocked(dyn.Map, dyn.InstanceID, dyn.GUID); st != nil {
+			st.Flags |= 0x20 // GO_FLAG_NODESPAWN
+		}
+		s.server.objectsMu.Unlock()
+		s.server.setGameObjectStateInInstance(dyn.Map, dyn.InstanceID, dyn.GUID, GameObjectStateActive)
 		s.server.broadcastGameObjectCustomAnimInInstance(dyn.Map, dyn.InstanceID, dyn.GUID, 0)
 	})
 	dyn.DespawnTimer = time.AfterFunc(time.Duration(lifetime)*time.Millisecond, func() {
@@ -2505,8 +2546,7 @@ func (s *Server) transmittedNoDestDistance(spell wotlk.Spell, eff wotlk.SpellEff
 // non-duel-arbiter) arm spawns the effect's MiscValue gameobject entry as a
 // runtime object owned by the caster, despawning after the spell's DBC
 // duration. The fishing-node arm is already bridged (spawnFishingBobber,
-// called before the effect dispatch); the summoning-ritual AddUniqueUse /
-// AddGameObject cancel linkage and the linked-trap spawn have no Go model
+// called before the effect dispatch); the summoning-ritual AddGameObject cancel linkage and the linked-trap spawn have no Go model
 // and stay documented. Position: C++ prefers the spell dest target, then the
 // radius GetClosePoint arm, then the friendly-range roll; Go mirrors all
 // three, with the ritual caster-position override preserved.
@@ -2550,6 +2590,7 @@ func (s *session) handleEffectTransmitted(ctx context.Context, target protocol.S
 		// assumption that this seed is present (GameObject.cpp:1825-1828);
 		// without it a ritual needed one extra non-owner participant.
 		dyn.RitualUsers = map[uint64]struct{}{s.playerGUID: {}}
+		dyn.UseCount = 1 // AddUniqueUse seed counts the caster (GameObject.cpp:897-901)
 	}
 	// SpellEffects.cpp:5019: the object's respawn time is the spell duration;
 	// a runtime spawn with a positive duration despawns when it elapses.
@@ -2728,6 +2769,12 @@ func (s *Server) clearGameObjectOwnerSlot(ownerGUID, guid uint64, mapID, instanc
 		return
 	}
 	if owner := s.findSessionByGUID(ownerGUID); owner != nil && owner.player != nil {
+		// RemoveFromOwner resolves the owner map-scoped
+		// (GameObject.cpp:188-205): an owner who changed map (mage
+		// portal case) gets no RemoveGameObject legs at all.
+		if owner.player.Map != mapID || owner.player.InstanceID != instanceID {
+			return
+		}
 		for i := range owner.player.ObjectSlots {
 			if owner.player.ObjectSlots[i] == guid {
 				owner.player.ObjectSlots[i] = 0
@@ -2950,6 +2997,7 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 	var goType uint8
 	var entry uint32
 	var farVisible bool
+	var isRuntime bool
 	removed := false
 	dyn, ok := s.dynamicGameObjects[guid]
 	if !ok || dyn == nil {
@@ -2971,6 +3019,7 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		goType = dyn.Type
 		entry = dyn.Entry
 		farVisible = dyn.FarVisible
+		isRuntime = dyn.IsRuntimeSpawn
 		removed = true
 		if dyn.AutoCloseTimer != nil {
 			dyn.AutoCloseTimer.Stop()
@@ -3004,6 +3053,13 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		if owner := s.findSessionByGUID(ownerGUID); owner != nil {
 			_ = owner.write(uint16(protocol.OpcodeSMSG_FISH_ESCAPED), nil, true)
 		}
+	}
+	if removed && !isRuntime {
+		// Static DB spawn: deleting the materialized record alone
+		// lets the sweep re-stream the row (resurrection); C++
+		// RemoveFromWorld/Delete removes it from the map until
+		// respawn, whose Go twin is the hide-set.
+		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, true)
 	}
 	if removed {
 		s.broadcastGameObjectDespawnAt(mapID, instanceID, guid, x, y, z, phase, s.gameObjectVisibilityRangeForState(mapID, entry, goType, farVisible))
