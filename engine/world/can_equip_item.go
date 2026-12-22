@@ -110,7 +110,7 @@ func (s *session) itemSocketGemEntries(ctx context.Context, itemGUID uint64) [3]
 func (s *session) gemCountWithLimitCategory(ctx context.Context, itemGUID uint64, limitCategory uint32) uint32 {
 	var n uint32
 	for _, src := range s.itemSocketGemEntries(ctx, itemGUID) {
-		if src != 0 && s.socketSrcItemCategory(ctx, src) == limitCategory {
+		if cat, found := s.socketSrcItemCategory(ctx, src); src != 0 && found && cat == limitCategory {
 			n++
 		}
 	}
@@ -730,7 +730,7 @@ func (s *session) canBankItem(ctx context.Context, playerGUID uint64, bag, slot 
 	if srcItem.guid != 0 {
 		srcNotEmptyBag = !s.isBagEmpty(ctx, int64(srcItem.guid))
 	}
-	q := &canStoreSearch{inv: s.loadStoreBankInventory(ctx, playerGUID), proto: proto, protoEntry: srcItem.entry, src: srcItem, srcNotEmptyBag: srcNotEmptyBag, count: srcItem.count}
+	q := &canStoreSearch{server: s.server, inv: s.loadStoreBankInventory(ctx, playerGUID), proto: proto, protoEntry: srcItem.entry, src: srcItem, srcNotEmptyBag: srcNotEmptyBag, count: srcItem.count}
 	// in specific slot
 	if bag != canStoreNullBag && slot != canStoreNullSlot {
 		if slot >= 67 && slot < bankBagSlotEnd {

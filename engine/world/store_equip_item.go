@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
@@ -154,15 +155,30 @@ func (s *session) sendStoredItemTimeUpdate(ctx context.Context, itemGUID uint64,
 }
 
 // createItemInstance mirrors Item::CreateItem(item, count, player)
-// (Item.cpp:269-296): a fresh item_instance row seeded with the template
-// duration and max durability, carrying the random property id when given.
-// A missing template fails, as in C++.
+// (Item.cpp:996-1021) plus the StoreNewItem random-property leg
+// (Player.cpp:12138-12139): a fresh item_instance row seeded with the
+// template duration, spell charges and max durability. Count 0 fails
+// and count clamps to GetMaxStackSize; a missing template fails, as in
+// C++. A random property id whose DBC lookup misses leaves the id field
+// 0 (Item::SetItemRandomProperties, Item.cpp:598-608).
 func (s *session) createItemInstance(ctx context.Context, playerGUID uint64, entry, count uint32, randomPropertyID int32) (uint64, error) {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return 0, errInventoryFull
 	}
-	if _, ok := s.server.getItemStoreTemplateInfo(ctx, entry); !ok {
+	if count < 1 {
+		return 0, errors.New("createItemInstance: zero count")
+	}
+	info, ok := s.server.getItemStoreTemplateInfo(ctx, entry)
+	if !ok {
 		return 0, errors.New("createItemInstance: unknown item entry")
+	}
+	if maxStack := itemMaxStackSize(int64(info.Stackable)); count > maxStack {
+		count = maxStack
+	}
+	enchantments := s.server.randomPropertyEnchantments(randomPropertyID)
+	if enchantments == "" {
+		randomPropertyID = 0
+		enchantments = strings.Repeat("0 ", 36)
 	}
 	cdb := s.server.CharactersStore.DB
 	var newGUID uint64
@@ -177,23 +193,45 @@ func (s *session) createItemInstance(ctx context.Context, playerGUID uint64, ent
 	_, err := cdb.ExecContext(ctx, `INSERT INTO item_instance
 		(guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
 		VALUES (?, ?, ?, 0, ?, ?, ?, 0, ?, ?, ?, 0, '')`,
-		newGUID, entry, playerGUID, count, duration, charges, s.server.randomPropertyEnchantments(randomPropertyID), randomPropertyID, maxDurability)
+		newGUID, entry, playerGUID, count, duration, charges, enchantments, randomPropertyID, maxDurability)
 	if err != nil {
 		return 0, err
 	}
 	return newGUID, nil
 }
 
-// cloneItemInstance mirrors Item::CloneItem(count, player): a new row
-// copying the source instance's fields with the requested count.
+// cloneItemInstance mirrors Item::CloneItem(count, player)
+// (Item.cpp:1023-1037): CreateItem seeds the row from the template
+// (spell charges, max durability, playedTime/text zero), then creator,
+// gift creator, flags without REFUNDABLE/BOP_TRADEABLE, the source's
+// remaining duration and — player non-null at this call site
+// (Player::_StoreItem, Player.cpp:12210) — the random property carry
+// over. Enchantments otherwise reset; only the random-property slots
+// are re-applied.
 func (s *session) cloneItemInstance(ctx context.Context, playerGUID uint64, itemGUID uint64, count uint32) (uint64, error) {
+	if count < 1 {
+		return 0, errors.New("cloneItemInstance: zero count")
+	}
 	cdb := s.server.CharactersStore.DB
-	var entry, creatorGUID, duration, charges, flags, randomPropertyID, durability, playedTime int64
-	var enchantments, text string
-	if err := cdb.QueryRowContext(ctx, `SELECT itemEntry, creatorGuid, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text
-		FROM item_instance WHERE guid = ?`, itemGUID).Scan(&entry, &creatorGUID, &duration, &charges, &flags, &enchantments, &randomPropertyID, &durability, &playedTime, &text); err != nil {
+	var entry, creatorGUID, giftCreatorGUID, duration, flags, randomPropertyID int64
+	if err := cdb.QueryRowContext(ctx, `SELECT itemEntry, creatorGuid, giftCreatorGuid, duration, flags, randomPropertyId
+		FROM item_instance WHERE guid = ?`, itemGUID).Scan(&entry, &creatorGUID, &giftCreatorGUID, &duration, &flags, &randomPropertyID); err != nil {
 		return 0, err
 	}
+	info, ok := s.server.getItemStoreTemplateInfo(ctx, uint32(entry))
+	if !ok {
+		return 0, errors.New("cloneItemInstance: unknown item entry")
+	}
+	if maxStack := itemMaxStackSize(int64(info.Stackable)); count > maxStack {
+		count = maxStack
+	}
+	_, charges, maxDurability := s.server.itemTemplateCreateSeed(ctx, uint32(entry))
+	enchantments := s.server.randomPropertyEnchantments(int32(randomPropertyID))
+	if enchantments == "" {
+		randomPropertyID = 0
+		enchantments = strings.Repeat("0 ", 36)
+	}
+	flags &^= int64(itemInstanceFlagRefundable | itemInstanceFlagBOPTradeable)
 	var newGUID uint64
 	if reserved, ok := s.server.generateItemGUIDRange(1); ok {
 		newGUID = uint64(reserved) + 1
@@ -203,9 +241,9 @@ func (s *session) cloneItemInstance(ctx context.Context, playerGUID uint64, item
 		newGUID = uint64(base) + 1
 	}
 	_, err := cdb.ExecContext(ctx, `INSERT INTO item_instance
-		(guid, itemEntry, owner_guid, creatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		newGUID, entry, playerGUID, creatorGUID, count, duration, charges, flags, enchantments, randomPropertyID, durability, playedTime, text)
+		(guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')`,
+		newGUID, entry, playerGUID, creatorGUID, giftCreatorGUID, count, duration, charges, flags, enchantments, randomPropertyID, maxDurability)
 	if err != nil {
 		return 0, err
 	}
@@ -493,16 +531,24 @@ func (s *session) bankItem(ctx context.Context, playerGUID uint64, dest []itemPo
 }
 
 // setItemNotRefundable mirrors Item::SetNotRefundable (Item.cpp:1113-1129):
-// clears the refundable flag and deletes the refund data keyed by item
-// guid. The refund-recipient / paid-money resets and the owner's
-// DeleteRefundReference have no Go row model.
+// a non-refundable item is an early return; otherwise the refundable
+// flag clears (queued to the owner as a VALUES update) and the refund
+// data keyed by item guid deletes. The refund-recipient / paid-money
+// resets and the owner's DeleteRefundReference have no Go row model.
 func (s *session) setItemNotRefundable(ctx context.Context, itemGUID uint64) {
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || itemGUID == 0 {
 		return
 	}
 	cdb := s.server.CharactersStore.DB
+	var flags int64
+	if err := cdb.QueryRowContext(ctx, "SELECT COALESCE(flags, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&flags); err != nil || flags&int64(itemInstanceFlagRefundable) == 0 {
+		return
+	}
 	_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET flags = flags & ? WHERE guid = ?", ^int64(itemInstanceFlagRefundable), itemGUID)
 	_, _ = cdb.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", itemGUID)
+	if s.player != nil && s.playerGUID != 0 {
+		s.sendItemFlagsUpdate(ctx, itemGUID)
+	}
 }
 
 // removeItem mirrors Player::RemoveItem (Player.cpp:12501-12584): the item

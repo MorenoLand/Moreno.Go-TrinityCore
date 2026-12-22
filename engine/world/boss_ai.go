@@ -9495,7 +9495,7 @@ func (s *Server) creatureEffectEnchantHeldItem(ctx context.Context, m *creatureM
 			guid = m.GUID
 		}
 		if targetSess := s.findSessionByGUID(guid); targetSess != nil && targetSess.player != nil {
-			targetSess.handleEffectEnchantHeldItem(ctx, spell, eff, []uint64{guid}, uint32(m.Level))
+			targetSess.handleEffectEnchantHeldItem(ctx, spell, eff, []uint64{guid}, uint32(m.Level), m.GUID)
 		}
 	}
 }

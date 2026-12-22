@@ -6644,6 +6644,21 @@ func buildItemValuesBlock(fullGUID uint64, fields map[int]uint32) []byte {
 // sendItemValuesUpdate sends one UPDATETYPE_VALUES block for the item to
 // this session, the Go twin of Object::SendUpdateToPlayer's VALUES arm
 // (the CREATE arm is sendItemCreate). An empty field map sends nothing.
+// sendItemFlagsUpdate pushes ITEM_FIELD_FLAGS (21) after a flag clear:
+// C++ RemoveFlag queues a VALUES update to the owner (Object.cpp
+// BuildFieldsUpdate), so the client drops e.g. "Refundable" at once
+// instead of at the next inventory resend.
+func (s *session) sendItemFlagsUpdate(ctx context.Context, itemGUID uint64) {
+	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || itemGUID == 0 {
+		return
+	}
+	var flags int64
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(flags, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&flags); err != nil {
+		return
+	}
+	s.sendItemValuesUpdate(itemGUID, map[int]uint32{itemFieldFlags: uint32(flags)})
+}
+
 func (s *session) sendItemValuesUpdate(itemGUID uint64, fields map[int]uint32) {
 	if s == nil || len(fields) == 0 {
 		return
@@ -6931,6 +6946,19 @@ func (s *session) sendInventoryItemsMode(ctx context.Context, mode uint8) error 
 			}
 			itemState.RandomPropertyID = uint32(int32(item.randomPropertyID))
 			itemState.CreatePlayedTime = toUint32(item.playedTime)
+			// ITEM_FIELD_CREATE_PLAYED_TIME (62): C++ carries accumulated
+			// seconds for refundable items (Item::UpdatePlayedTime,
+			// Item.cpp:1131) but the purchase total (T0) for
+			// BOP-tradeable ones (Player.cpp:12150). Go stores T0 for
+			// both, so translate the refundable arm to elapsed.
+			if item.flags&int64(itemInstanceFlagRefundable) != 0 && item.flags&int64(itemInstanceFlagBOPTradeable) == 0 && s.player != nil {
+				s.updatePlayedTime(time.Now())
+				if elapsed := int64(s.player.TotalPlayedTime) - item.playedTime; elapsed > 0 {
+					itemState.CreatePlayedTime = toUint32(elapsed)
+				} else {
+					itemState.CreatePlayedTime = 0
+				}
+			}
 			itemState.Durability = toUint32(item.durability)
 			parseItemFields(item.enchantments, itemState.Enchantments[:])
 			for enchantSlot := 0; enchantSlot < 12; enchantSlot++ {

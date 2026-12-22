@@ -588,6 +588,74 @@ func (s *session) itemIsBag(ctx context.Context, itemGUID uint64) bool {
 	return true
 }
 
+// itemBoundByEnchant mirrors Item::IsBoundByEnchant (Item.cpp:771-780):
+// any of the 12 enchantment slots whose SpellItemEnchantment entry
+// carries ENCHANTMENT_CAN_SOULBOUND.
+func (s *session) itemBoundByEnchant(ctx context.Context, itemGUID uint64) bool {
+	if s.server == nil || s.server.Data == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return false
+	}
+	var raw string
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(enchantments, '') FROM item_instance WHERE guid = ? LIMIT 1`, itemGUID).Scan(&raw); err != nil {
+		return false
+	}
+	fields := strings.Fields(raw)
+	for slot := 0; slot < 12; slot++ {
+		idx := slot * 3
+		if idx >= len(fields) {
+			break
+		}
+		id, err := strconv.ParseUint(fields[idx], 10, 32)
+		if err != nil || id == 0 {
+			continue
+		}
+		if entry, found, derr := s.server.Data.SpellItemEnchantment(uint32(id)); derr == nil && found && entry.Flags&enchantFlagCanSoulbound != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// itemCanBeTradedCommonLegs mirrors the mail/trade-independent legs of
+// Item::CanBeTraded (Item.cpp:720-743): loot-generated, the bag arm
+// (IsBag in a bag position or non-empty), CanUnequipItem, the item
+// currently being looted, and IsBoundByEnchant. Callers model the
+// soulbound term themselves (it differs per mail/trade/auction/guild).
+func (s *session) itemCanBeTradedCommonLegs(ctx context.Context, itemGUID uint64) bool {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return true
+	}
+	if s.server.containerLootGenerated(itemGUID) {
+		return false
+	}
+	var bag, slot int64
+	havePos := s.server.CharactersStore.DB.QueryRowContext(ctx,
+		`SELECT COALESCE(bag, 0), COALESCE(slot, 0) FROM character_inventory WHERE guid = ? AND item = ? LIMIT 1`,
+		s.playerGUID, itemGUID).Scan(&bag, &slot) == nil
+	if s.itemIsBag(ctx, itemGUID) {
+		if havePos && bag == 0 && ((slot >= 19 && slot < 23) || (slot >= 67 && slot < 74)) {
+			return false
+		}
+		if !s.isBagEmpty(ctx, int64(itemGUID)) {
+			return false
+		}
+	}
+	if havePos && bag == 0 && slot >= 0 && slot <= 255 {
+		pos := uint16(invSlotBag0)<<8 | uint16(slot)
+		if s.canUnequipItem(ctx, s.playerGUID, pos, false) != equipErrOk {
+			return false
+		}
+	}
+	if s.activeLoot != nil && (s.activeLoot.LootItemGUID == itemGUID || s.activeLoot.TargetGUID == itemGUID) {
+		return false
+	}
+	if s.itemBoundByEnchant(ctx, itemGUID) {
+		return false
+	}
+	return true
+}
+
 func (s *session) swapInventoryCoordinates(ctx context.Context, itemA, bagA, slotA, itemB, bagB, slotB int64) {
 	db := s.server.CharactersStore.DB
 	if db == nil {
@@ -2242,10 +2310,11 @@ func (s *session) handleItemRefundInfo(ctx context.Context, payload []byte) bool
 	}
 	clearRefundState := func() {
 		// Item::SetNotRefundable (Item.cpp:1113-1129): clears the refundable
-		// flag and deletes the refund data keyed by item guid
-		// (DeleteRefundDataFromDB).
+		// flag (queued to the owner as a VALUES update) and deletes the
+		// refund data keyed by item guid (DeleteRefundDataFromDB).
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE item_instance SET flags = flags & ? WHERE guid = ?", ^int64(itemInstanceFlagRefundable), itemGUID)
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", itemGUID)
+		s.sendItemFlagsUpdate(ctx, uint64(itemGUID))
 	}
 	// Player::SendRefundInfo (Player.cpp:26503-26512): Item::UpdatePlayedTime
 	// runs first and clears the refundable state when the 2h window is over
@@ -2256,6 +2325,9 @@ func (s *session) handleItemRefundInfo(ctx context.Context, payload []byte) bool
 	// as soulboundTradeExpired.
 	if uint32(itemFlags)&itemInstanceFlagRefundable == 0 {
 		return true
+	}
+	if s.player != nil {
+		s.updatePlayedTime(time.Now())
 	}
 	if s.player != nil && purchasePlayed+2*3600 < int64(s.player.TotalPlayedTime) {
 		clearRefundState()
@@ -2337,10 +2409,11 @@ func (s *session) handleItemRefund(ctx context.Context, payload []byte) bool {
 	}
 	clearRefundState := func() {
 		// Item::SetNotRefundable (Item.cpp:1113-1129): clears the refundable
-		// flag and deletes the refund data keyed by item guid
-		// (DeleteRefundDataFromDB).
+		// flag (queued to the owner as a VALUES update) and deletes the
+		// refund data keyed by item guid (DeleteRefundDataFromDB).
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE item_instance SET flags = flags & ? WHERE guid = ?", ^int64(itemInstanceFlagRefundable), itemGUID)
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", itemGUID)
+		s.sendItemFlagsUpdate(ctx, uint64(itemGUID))
 	}
 	if uint32(itemFlags)&itemInstanceFlagRefundable == 0 {
 		return true
@@ -2350,6 +2423,7 @@ func (s *session) handleItemRefund(ctx context.Context, payload []byte) bool {
 	// SetNotRefundable runs and the client gets SMSG_ITEM_REFUND_RESULT
 	// error 10 (same code as the extended-cost space failure below). T0+2h
 	// shape, like handleItemRefundInfo.
+	s.updatePlayedTime(time.Now())
 	if purchasePlayed+2*3600 < int64(s.player.TotalPlayedTime) {
 		clearRefundState()
 		buf := protocol.NewBuffer(64)
@@ -5750,10 +5824,21 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 		WHERE ci.guid = ? AND ci.bag = ? AND ci.slot = ? LIMIT 1`, s.playerGUID, dstKey, dstSlot).Scan(&dstGUID, &dstEntry, &dstCount); err != nil && err != sql.ErrNoRows {
 		return true
 	}
-	// Item::CloneItem (Item.cpp:1033) copies the source's remaining
-	// ITEM_FIELD_DURATION onto the split-off stack — not the template's.
-	var srcDuration int64
-	_ = db.QueryRowContext(ctx, "SELECT COALESCE(duration, 0) FROM item_instance WHERE guid = ?", srcGUID).Scan(&srcDuration)
+	// Player::SplitItem clones via Item::CloneItem(count, this)
+	// (Player.cpp:13078, Item.cpp:1023-1037): the split-off stack carries
+	// the source's creator, gift creator, flags without
+	// REFUNDABLE/BOP_TRADEABLE, remaining duration and random property;
+	// spell charges and durability re-seed from the template and
+	// enchantments otherwise reset.
+	var srcCreator, srcGiftCreator, srcDuration, srcFlags, srcRandomPropertyID int64
+	_ = db.QueryRowContext(ctx, "SELECT COALESCE(creatorGuid, 0), COALESCE(giftCreatorGuid, 0), COALESCE(duration, 0), COALESCE(flags, 0), COALESCE(randomPropertyId, 0) FROM item_instance WHERE guid = ?", srcGUID).Scan(&srcCreator, &srcGiftCreator, &srcDuration, &srcFlags, &srcRandomPropertyID)
+	srcFlags &^= int64(itemInstanceFlagRefundable | itemInstanceFlagBOPTradeable)
+	_, srcSeedCharges, srcMaxDurability := s.server.itemTemplateCreateSeed(ctx, uint32(srcEntry))
+	srcEnchantments := s.server.randomPropertyEnchantments(int32(srcRandomPropertyID))
+	if srcEnchantments == "" {
+		srcRandomPropertyID = 0
+		srcEnchantments = strings.Repeat("0 ", 36)
+	}
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return true
@@ -5777,13 +5862,13 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 			s.sendEquipError(equipErrItemCantStack, uint64(srcGUID))
 			return true
 		}
-		var maxStack int64 = 1
+		// GetMaxStackSize (ItemTemplate.h:686-689): Stackable <= 0 or
+		// INT32_MAX is unlimited (0x7FFFFFFE), never clamped to 1.
+		var stackable int64 = 1
 		if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", srcEntry).Scan(&maxStack)
+			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", srcEntry).Scan(&stackable)
 		}
-		if maxStack < 1 {
-			maxStack = 1
-		}
+		maxStack := int64(itemMaxStackSize(stackable))
 		// Item::CanBeMergedPartlyWith (Item.cpp:792-794): a full destination
 		// stack answers EQUIP_ERR_ITEM_CANT_STACK — no spill.
 		if dstCount >= maxStack {
@@ -5812,7 +5897,9 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 				_ = tx.Rollback()
 				return true
 			}
-			if _, err = tx.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration) VALUES (?, ?, ?, ?, ?)", spillGUID, srcEntry, s.playerGUID, remainder, srcDuration); err != nil {
+			if _, err = tx.ExecContext(ctx, `INSERT INTO item_instance
+				(guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')`, spillGUID, srcEntry, s.playerGUID, srcCreator, srcGiftCreator, remainder, srcDuration, srcSeedCharges, srcFlags, srcEnchantments, srcRandomPropertyID, srcMaxDurability); err != nil {
 				_ = tx.Rollback()
 				return true
 			}
@@ -5832,7 +5919,9 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 			_ = tx.Rollback()
 			return true
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, count, duration) VALUES (?, ?, ?, ?, ?)", newGUID, srcEntry, s.playerGUID, count, srcDuration); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO item_instance
+			(guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')`, newGUID, srcEntry, s.playerGUID, srcCreator, srcGiftCreator, count, srcDuration, srcSeedCharges, srcFlags, srcEnchantments, srcRandomPropertyID, srcMaxDurability); err != nil {
 			_ = tx.Rollback()
 			return true
 		}
@@ -7894,37 +7983,69 @@ func (s *session) handleSocketGems(ctx context.Context, payload []byte) bool {
 		return true
 	}
 
-	// Slot 2: Sock 1 (index 6)
-	// Slot 3: Sock 2 (index 9)
-	// Slot 4: Sock 3 (index 12)
-	// C++ clears ALL socket enchants first, then sets only nonzero GemEnchants[i].
-	// The pre-write ids feed the SMSG_ENCHANTMENTLOG pair below.
+	// Slot 2: Sock 1 (index 6), slot 3: Sock 2 (9), slot 4: Sock 3 (12),
+	// slot 5: bonus (15). C++ writes only slots with a new gem
+	// (ItemHandler.cpp:1117-1119) — unsupplied sockets keep their old
+	// gems — and each write is a full SetEnchantment triple zeroing
+	// duration/charges. The bonus slot is touched only when the
+	// GemsFitSockets state flips (ItemHandler.cpp:1128-1135); with no
+	// colored sockets GemsFitSockets is true on both sides, so a stale
+	// bonus survives. The pre-write triples feed the
+	// SMSG_ENCHANTMENTLOG pair below.
 	oldSocketEnchants := [4]uint32{enchants[6], enchants[9], enchants[12], enchants[15]}
-	enchants[6] = gemEnchants[0]
-	enchants[9] = gemEnchants[1]
-	enchants[12] = gemEnchants[2]
-
-	// Check socket bonus match
-	bonusMatches := true
-	hasAnySocket := false
+	oldSocketTriples := [4][3]uint32{
+		{enchants[6], enchants[7], enchants[8]},
+		{enchants[9], enchants[10], enchants[11]},
+		{enchants[12], enchants[13], enchants[14]},
+		{enchants[15], enchants[16], enchants[17]},
+	}
+	// Old gem colors via SrcItemID -> GemProperties.Type
+	// (Item.cpp:899-918); any lookup miss leaves color 0.
+	var oldGemColors [3]uint32
 	for i := 0; i < 3; i++ {
-		sockColor := targetSockets[i]
-		if sockColor == 0 {
+		if oldGemSrc[i] == 0 || s.server.Data == nil {
 			continue
 		}
-		hasAnySocket = true
-		gColor := gemColors[i]
-		if gColor == 0 || (gColor&sockColor) == 0 {
-			bonusMatches = false
-			break
+		if gd, gerr := s.loadItemQueryData(ctx, oldGemSrc[i]); gerr == nil {
+			if gp, ok, _ := s.server.Data.GemProperties(gd.GemProperties); ok {
+				oldGemColors[i] = gp.Type
+			}
 		}
 	}
-
-	var activeBonus uint32
-	if hasAnySocket && bonusMatches && targetSocketBonus != 0 {
-		activeBonus = targetSocketBonus
+	gemsFit := func(ids, colors [3]uint32) bool {
+		for i := 0; i < 3; i++ {
+			if targetSockets[i] == 0 {
+				continue
+			}
+			if ids[i] == 0 || (colors[i]&targetSockets[i]) == 0 {
+				return false
+			}
+		}
+		return true
 	}
-	enchants[15] = activeBonus
+	oldFit := gemsFit([3]uint32{enchants[6], enchants[9], enchants[12]}, oldGemColors)
+	var finalIDs, finalColors [3]uint32
+	for i := 0; i < 3; i++ {
+		if gemEnchants[i] != 0 {
+			finalIDs[i] = gemEnchants[i]
+			finalColors[i] = gemColors[i]
+			enchants[6+3*i] = gemEnchants[i]
+			enchants[7+3*i] = 0
+			enchants[8+3*i] = 0
+		} else {
+			finalIDs[i] = enchants[6+3*i]
+			finalColors[i] = oldGemColors[i]
+		}
+	}
+	if newFit := gemsFit(finalIDs, finalColors); newFit != oldFit {
+		if newFit {
+			enchants[15] = targetSocketBonus
+		} else {
+			enchants[15] = 0
+		}
+		enchants[16] = 0
+		enchants[17] = 0
+	}
 
 	// Serialize updated enchantments
 	encParts := make([]string, 36)
@@ -7941,7 +8062,7 @@ func (s *session) handleSocketGems(ctx context.Context, payload []byte) bool {
 	// SetEnchantment identical-write early return (Item.cpp:835).
 	newSocketEnchants := [4]uint32{enchants[6], enchants[9], enchants[12], enchants[15]}
 	for i := 0; i < 4; i++ {
-		if oldSocketEnchants[i] == newSocketEnchants[i] {
+		if oldSocketTriples[i] == [3]uint32{enchants[6+3*i], enchants[7+3*i], enchants[8+3*i]} {
 			continue
 		}
 		if oldSocketEnchants[i] != 0 {
@@ -8054,7 +8175,7 @@ func (s *session) socketUniquenessChecks(ctx context.Context, targetBag, targetS
 						if info[j].category == info[i].category {
 							n++
 						}
-					} else if oldGemSrc[j] != 0 && s.socketSrcItemCategory(ctx, oldGemSrc[j]) == info[i].category {
+					} else if cat, found := s.socketSrcItemCategory(ctx, oldGemSrc[j]); oldGemSrc[j] != 0 && found && cat == info[i].category {
 						n++
 					}
 				}
@@ -8107,17 +8228,25 @@ func (s *session) socketUniquenessChecks(ctx context.Context, targetBag, targetS
 }
 
 // socketSrcItemCategory resolves a SpellItemEnchantment SrcItemID to its
-// template's ItemLimitCategory (ItemHandler.cpp:1082-1086).
-func (s *session) socketSrcItemCategory(ctx context.Context, srcItemID uint32) uint32 {
+// template's ItemLimitCategory (ItemHandler.cpp:1082-1086). A missing
+// gem template reports found=false: GetGemCountWithLimitCategory skips
+// such gems entirely (Item.cpp:955-957), never counting them as
+// category 0.
+func (s *session) socketSrcItemCategory(ctx context.Context, srcItemID uint32) (uint32, bool) {
 	if srcItemID == 0 {
-		return 0
+		return 0, false
 	}
 	if gd, gerr := s.loadItemQueryData(ctx, srcItemID); gerr == nil {
-		return gd.ItemLimitCategory
+		return gd.ItemLimitCategory, true
+	}
+	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return 0, false
 	}
 	var cat uint32
-	_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ItemLimitCategory,0) FROM item_template WHERE entry = ?", srcItemID).Scan(&cat)
-	return cat
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ItemLimitCategory,0) FROM item_template WHERE entry = ?", srcItemID).Scan(&cat); err != nil {
+		return 0, false
+	}
+	return cat, true
 }
 
 // socketEquippedRow is one equipped (bag 0, slot < 19) item with the data the
@@ -8181,7 +8310,11 @@ func (s *session) socketEquippedRows(ctx context.Context, exceptSlot uint8) []so
 			if eid := vals[6+3*k]; eid != 0 {
 				if en, found, _ := s.server.Data.SpellItemEnchantment(eid); found && en.SrcItemID != 0 {
 					r.gemSrc[k] = en.SrcItemID
-					r.gemCat[k] = s.socketSrcItemCategory(ctx, en.SrcItemID)
+					if cat, found := s.socketSrcItemCategory(ctx, en.SrcItemID); found {
+						r.gemCat[k] = cat
+					} else {
+						r.gemCat[k] = ^uint32(0)
+					}
 				}
 			}
 		}

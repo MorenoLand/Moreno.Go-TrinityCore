@@ -1186,7 +1186,13 @@ func (s *session) recordVendorRefund(ctx context.Context, cdb *sql.DB, itemGUID 
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Flags, 0), COALESCE(stackable, 1) FROM item_template WHERE entry = ?", itemEntry).Scan(&flags, &stackable); err != nil || uint32(flags)&0x00001000 == 0 || stackable != 1 {
 		return
 	}
-	_, _ = cdb.ExecContext(ctx, "REPLACE INTO item_refund_instance (item_guid, player_guid, paidMoney, paidExtendedCost) VALUES (?, ?, ?, ?)", itemGUID, s.playerGUID, paidMoney, extendedCost)
+	// Item::SaveRefundDataToDB (Item.cpp:1084-1100): DELETE then INSERT
+	// in one transaction, extended cost cast to uint16.
+	if tx, terr := cdb.BeginTx(ctx, nil); terr == nil {
+		_, _ = tx.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", itemGUID)
+		_, _ = tx.ExecContext(ctx, "INSERT INTO item_refund_instance (item_guid, player_guid, paidMoney, paidExtendedCost) VALUES (?, ?, ?, ?)", itemGUID, s.playerGUID, paidMoney, uint16(extendedCost))
+		_ = tx.Commit()
+	}
 	// Player.cpp:21892 — it->SetFlag(ITEM_FIELD_FLAGS, ITEM_FIELD_FLAG_REFUNDABLE):
 	// the bit is client-visible ("Refundable") and is what the sell silent-return,
 	// mail, guild-bank and load-time arms key off; the refund row alone never set it.
@@ -1197,6 +1203,7 @@ func (s *session) recordVendorRefund(ctx context.Context, cdb *sql.DB, itemGUID 
 	// (T0). Go has no per-tick accumulation, so seed T0 directly — the same
 	// seeding bindLootSoulboundTradeable uses for the BOP-tradeable window.
 	if s.player != nil {
+		s.updatePlayedTime(time.Now())
 		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET playedTime = ? WHERE guid = ?", s.player.TotalPlayedTime, itemGUID)
 	}
 }
@@ -1638,12 +1645,18 @@ func (s *session) handleSellItem(ctx context.Context, payload []byte) bool {
 			s.sendSellError(vendorGUID, rawItemGUID, sellErrCantSellItem)
 			return true
 		}
-		var maxDurability int64
-		_ = wdb.QueryRowContext(ctx, "SELECT MaxDurability FROM item_template WHERE entry = ? LIMIT 1", itemEntry).Scan(&maxDurability)
+		_, seedCharges, maxDurability := s.server.itemTemplateCreateSeed(ctx, uint32(itemEntry))
+		var randPropID int64
+		_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(randomPropertyId, 0) FROM item_instance WHERE guid = ?", itemGUID).Scan(&randPropID)
+		cloneEnchantments := s.server.randomPropertyEnchantments(int32(randPropID))
+		if cloneEnchantments == "" {
+			randPropID = 0
+			cloneEnchantments = strings.Repeat("0 ", 36)
+		}
 		res, err := cdb.ExecContext(ctx, `INSERT INTO item_instance
 			(guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text)
-			SELECT ?, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, ?, duration, 0, flags & ~0x1100, '', randomPropertyId, ?, 0, ''
-			FROM item_instance WHERE guid = ?`, newGUID, count, maxDurability, itemGUID)
+			SELECT ?, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, ?, duration, ?, flags & ~0x1100, ?, ?, ?, 0, ''
+			FROM item_instance WHERE guid = ?`, newGUID, count, seedCharges, cloneEnchantments, randPropID, maxDurability, itemGUID)
 		if err != nil {
 			s.sendSellError(vendorGUID, rawItemGUID, sellErrCantSellItem)
 			return true

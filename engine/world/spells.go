@@ -21780,18 +21780,18 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						enchantList = append(joinedKept, explicitAreaJoin)
 					}
 				}
-				s.handleEffectEnchantHeldItem(effCtx, spell, eff, enchantList, casterLevel)
+				s.handleEffectEnchantHeldItem(effCtx, spell, eff, enchantList, casterLevel, s.playerGUID)
 				// Reflected AoE trips (Spell.cpp:2350-2357, 3554-3563): the
 				// HIT_TARGET arm runs on the caster once per reflected target.
 				// The helper's identical-enchant early return makes repeated trips
 				// idempotent (Item.cpp:835 same id + duration writes nothing).
 				for range areaEnemyTrips(eff, reflectedAoETrips) {
-					s.handleEffectEnchantHeldItem(effCtx, spell, eff, []uint64{s.playerGUID}, casterLevel)
+					s.handleEffectEnchantHeldItem(effCtx, spell, eff, []uint64{s.playerGUID}, casterLevel, s.playerGUID)
 				}
 				// Reflected ally trips (Spell.cpp:2350): the trip's unitTarget
 				// is the caster, so the arm runs on the caster once per trip.
 				for range effectAllyTrips(eff, reflectedAllyTrips, refCenteredAllyTrips) {
-					s.handleEffectEnchantHeldItem(effCtx, spell, eff, []uint64{s.playerGUID}, casterLevel)
+					s.handleEffectEnchantHeldItem(effCtx, spell, eff, []uint64{s.playerGUID}, casterLevel, s.playerGUID)
 				}
 			case spellEffectForceDeselect: // 93: SPELL_EFFECT_FORCE_DESELECT (EffectForceDeselect, SpellEffects.cpp:4396)
 				if !immediateHandled {
@@ -34256,7 +34256,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// Spell::EffectEnchantHeldItem (SpellEffects.cpp:4078)
 				// runs at HIT_TARGET per player target: the client arm's
 				// helper over the single miss-filtered target.
-				s.handleEffectEnchantHeldItem(ctx, spell, eff, []uint64{effectTarget}, casterLevel)
+				s.handleEffectEnchantHeldItem(ctx, spell, eff, []uint64{effectTarget}, casterLevel, s.playerGUID)
 			} else if eff.Effect == spellEffectSkillStep {
 				// Spell::EffectSkillStep (SpellEffects.cpp:2644) runs at
 				// HIT_TARGET per unit target: the client arm's helper over
@@ -59204,8 +59204,8 @@ func isItemFitToSpell(spell wotlk.Spell, class uint32, subclass uint32, invType 
 			}
 		}
 	}
-	if spell.EquippedItemInvTypes != 0 {
-		if isEnchant && invType == invTypeWeapon &&
+	if isEnchant && spell.EquippedItemInvTypes != 0 {
+		if invType == invTypeWeapon &&
 			(spell.EquippedItemInvTypes&(1<<invTypeWeaponMainhand) != 0 || spell.EquippedItemInvTypes&(1<<invTypeWeaponOffhand) != 0) {
 			return true
 		}
@@ -59739,7 +59739,7 @@ func (s *session) itemEnchantmentIDAtSlot(ctx context.Context, instanceGUID uint
 // blocks the apply. The ApplyEnchantment stat arm rides Go's existing
 // equipment stat calc (applyPlayerItemStatEnchants reads slot 1) once the
 // enchant is persisted and the equipment cache resyncs.
-func (s *session) handleEffectEnchantHeldItem(ctx context.Context, spell wotlk.Spell, eff wotlk.SpellEffect, hitTargets []uint64, casterLevel uint32) {
+func (s *session) handleEffectEnchantHeldItem(ctx context.Context, spell wotlk.Spell, eff wotlk.SpellEffect, hitTargets []uint64, casterLevel uint32, casterGUID uint64) {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return
 	}
@@ -59783,7 +59783,7 @@ func (s *session) handleEffectEnchantHeldItem(ctx context.Context, spell wotlk.S
 		if instanceGUID == 0 {
 			continue
 		}
-		oldID, oldDuration := targetSess.itemEnchantmentIDAndDurationAtSlot(ctx, instanceGUID, 1)
+		oldID, oldDuration, oldCharges := targetSess.itemEnchantmentTripleAtSlot(ctx, instanceGUID, 1)
 		// Enchantment will not be applied if a different one already exists
 		// (SpellEffects.cpp:4117).
 		if oldID != 0 && oldID != enchantID {
@@ -59791,7 +59791,7 @@ func (s *session) handleEffectEnchantHeldItem(ctx context.Context, spell wotlk.S
 		}
 		// Item::SetEnchantment identical-arm early return (Item.cpp:835):
 		// same id, duration and charges writes nothing and logs nothing.
-		if oldID == enchantID && oldDuration == durationMs {
+		if oldID == enchantID && oldDuration == durationMs && oldCharges == 0 {
 			continue
 		}
 		targetSess.writeItemEnchantmentSlot(ctx, instanceGUID, 1, enchantID, durationMs)
@@ -59803,7 +59803,7 @@ func (s *session) handleEffectEnchantHeldItem(ctx context.Context, spell wotlk.S
 		if oldID != 0 {
 			targetSess.sendEnchantmentLog(effectTarget, 0, itemEntry, oldID)
 		}
-		targetSess.sendEnchantmentLog(effectTarget, s.playerGUID, itemEntry, enchantID)
+		targetSess.sendEnchantmentLog(effectTarget, casterGUID, itemEntry, enchantID)
 		// EffectEnchantHeldItem (SpellEffects.cpp:4121-4122): the temp
 		// enchant's ApplyEnchantment apply_dur leg registers the duration
 		// and pushes SMSG_ITEM_ENCHANT_TIME_UPDATE through the item
@@ -60477,9 +60477,10 @@ const itemFlagNoReagentCost = 0x10000000
 // Item::SetEnchantment for the ENCHANT_ITEM arms (SpellEffects.cpp): the
 // item_instance enchantments column holds 36 space-separated ints, 3 per
 // slot (id, duration, charges) — the trade.go applyDeferredTradeEnchant
-// layout. The caster-GUID C++ passes (SetEnchantment(slot, id, duration,
-// charges, casterGUID)) has no item_instance column in Go, so only the
-// id/duration/charges triplet is persisted (documented).
+// layout. The caster GUID C++ passes (SetEnchantment(slot, id, duration,
+// charges, casterGUID)) is never stored in C++ either — it only feeds
+// the enchantment log (Item.cpp:845-848) — so only the
+// id/duration/charges triplet is persisted.
 func (s *session) writeItemEnchantmentSlot(ctx context.Context, instanceGUID uint64, slot uint32, enchantID uint32, durationMs uint32) {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || instanceGUID == 0 {
 		return
@@ -60513,34 +60514,30 @@ func (s *session) writeItemEnchantmentSlot(ctx context.Context, instanceGUID uin
 		`UPDATE item_instance SET enchantments = ? WHERE guid = ?`, strings.Join(parts, " "), int64(instanceGUID))
 }
 
-// itemEnchantmentIDAndDurationAtSlot extends itemEnchantmentIDAtSlot with the
-// stored duration (fields 0/1 of the slot triple) — the Item::SetEnchantment
-// identical-arm check (Item.cpp:835) compares id, duration and charges
-// before deciding to skip the write.
-func (s *session) itemEnchantmentIDAndDurationAtSlot(ctx context.Context, instanceGUID uint64, slot uint32) (uint32, uint32) {
+// itemEnchantmentTripleAtSlot reads the stored (id, duration, charges)
+// triple of one enchantment slot — the Item::SetEnchantment
+// identical-write check (Item.cpp:838-839) compares all three before
+// deciding to skip the write and its log pair.
+func (s *session) itemEnchantmentTripleAtSlot(ctx context.Context, instanceGUID uint64, slot uint32) (uint32, uint32, uint32) {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil ||
 		s.server.CharactersStore.DB == nil || instanceGUID == 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	var raw string
 	if err := s.server.CharactersStore.DB.QueryRowContext(ctx,
 		`SELECT COALESCE(enchantments, '') FROM item_instance WHERE guid = ? LIMIT 1`,
 		int64(instanceGUID)).Scan(&raw); err != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	fields := strings.Fields(raw)
 	base := int(slot * 3)
-	if base+1 >= len(fields) {
-		return 0, 0
+	var triple [3]uint32
+	for i := 0; i < 3 && base+i < len(fields); i++ {
+		if v, err := strconv.ParseUint(fields[base+i], 10, 32); err == nil {
+			triple[i] = uint32(v)
+		}
 	}
-	var id, duration uint32
-	if v, err := strconv.ParseUint(fields[base], 10, 32); err == nil {
-		id = uint32(v)
-	}
-	if v, err := strconv.ParseUint(fields[base+1], 10, 32); err == nil {
-		duration = uint32(v)
-	}
-	return id, duration
+	return triple[0], triple[1], triple[2]
 }
 
 // equippedMainhandInstance returns the item instance GUID and entry in the
@@ -60713,11 +60710,10 @@ func (s *session) handleEffectEnchantItemPerm(ctx context.Context, target protoc
 	if _, found, err := s.server.Data.SpellItemEnchantment(enchantID); err != nil || !found {
 		return
 	}
-	oldID, oldDuration := s.itemEnchantmentIDAndDurationAtSlot(ctx, t.instanceGUID, 0)
-	// Item::SetEnchantment (Item.cpp:835): an identical id, duration and
-	// charges write stores nothing and logs nothing (charges are always 0
-	// in these arms, so id and duration decide).
-	if oldID != enchantID || oldDuration != 0 {
+	oldID, oldDuration, oldCharges := s.itemEnchantmentTripleAtSlot(ctx, t.instanceGUID, 0)
+	// Item::SetEnchantment (Item.cpp:838-839): an identical id, duration
+	// and charges write stores nothing and logs nothing.
+	if oldID != enchantID || oldDuration != 0 || oldCharges != 0 {
 		s.writeItemEnchantmentSlot(ctx, t.instanceGUID, 0, enchantID, 0)
 		// Item::SetEnchantment logging (Item.cpp:842-848): the removed
 		// enchant's log first, then the new enchant's log, through the
@@ -60770,10 +60766,10 @@ func (s *session) handleEffectEnchantItemTmp(ctx context.Context, target protoco
 		return
 	}
 	durationMs := tempTradeEnchantDurationMs(spell)
-	oldID, oldDuration := s.itemEnchantmentIDAndDurationAtSlot(ctx, t.instanceGUID, 1)
-	// Item::SetEnchantment (Item.cpp:835): identical id, duration and
+	oldID, oldDuration, oldCharges := s.itemEnchantmentTripleAtSlot(ctx, t.instanceGUID, 1)
+	// Item::SetEnchantment (Item.cpp:838-839): identical id, duration and
 	// charges writes nothing and logs nothing.
-	if oldID != enchantID || oldDuration != durationMs {
+	if oldID != enchantID || oldDuration != durationMs || oldCharges != 0 {
 		s.writeItemEnchantmentSlot(ctx, t.instanceGUID, 1, enchantID, durationMs)
 		// Item::SetEnchantment logging (Item.cpp:842-848): removed
 		// enchant's log first, then the new enchant's log, through the
@@ -60861,7 +60857,18 @@ func (s *session) applyRockbiterEnchant(ctx context.Context, spell wotlk.Spell) 
 		}
 		if classInfo, ok := s.getItemTemplateClassInfo(ctx, entry); ok &&
 			isItemFitToSpell(spell, classInfo.Class, classInfo.SubClass, classInfo.InvType) {
+			oldID, oldDuration, oldCharges := s.itemEnchantmentTripleAtSlot(ctx, instanceGUID, 1)
+			// Item::SetEnchantment (Item.cpp:838-848): the triggered
+			// rank-spell casts log like any SetEnchantment, and an
+			// identical triple writes and logs nothing.
+			if oldID == enchantID && oldDuration == durationMs && oldCharges == 0 {
+				continue
+			}
 			s.writeItemEnchantmentSlot(ctx, instanceGUID, 1, enchantID, durationMs)
+			if oldID != 0 {
+				s.sendEnchantmentLog(s.playerGUID, 0, entry, oldID)
+			}
+			s.sendEnchantmentLog(s.playerGUID, s.playerGUID, entry, enchantID)
 			// The triggered rank-spell casts are EffectEnchantItemTmp casts
 			// (SpellEffects.cpp:2864-2875), so each weapon's temp enchant
 			// registers its duration with SMSG_ITEM_ENCHANT_TIME_UPDATE
@@ -60908,10 +60915,10 @@ func (s *session) handleEffectEnchantItemPrismatic(ctx context.Context, target p
 	if !addSocket {
 		return
 	}
-	oldID, oldDuration := s.itemEnchantmentIDAndDurationAtSlot(ctx, t.instanceGUID, 6)
-	// Item::SetEnchantment (Item.cpp:835): identical id, duration and
-	// charges writes nothing and logs nothing (charges always 0 here).
-	if oldID != enchantID || oldDuration != 0 {
+	oldID, oldDuration, oldCharges := s.itemEnchantmentTripleAtSlot(ctx, t.instanceGUID, 6)
+	// Item::SetEnchantment (Item.cpp:838-839): identical id, duration and
+	// charges writes nothing and logs nothing.
+	if oldID != enchantID || oldDuration != 0 || oldCharges != 0 {
 		s.writeItemEnchantmentSlot(ctx, t.instanceGUID, 6, enchantID, 0)
 		// Item::SetEnchantment logging (Item.cpp:842-848): removed
 		// enchant's log first, then the new enchant's log, through the
@@ -61986,7 +61993,35 @@ func (s *session) handleEffectSummonChangeItem(ctx context.Context, castItemGUID
 		if oldDurability < oldMaxDurability && oldMaxDurability > 0 && newMaxDurability > 0 {
 			newDurability = newMaxDurability * oldDurability / oldMaxDurability
 		}
-		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET enchantments = ?, durability = ? WHERE guid = ?", oldEnchantments, newDurability, int64(res.ItemGUID))
+		// SpellEffects.cpp:2089-2091: only PERM..TEMP slots carry over,
+		// each as its full (id, duration, charges) triple and only when
+		// the id is nonzero; gems/bonus/prismatic/prop slots reset.
+		oldFields := strings.Fields(oldEnchantments)
+		var carried [36]uint32
+		for slot := 0; slot <= 1; slot++ {
+			base := slot * 3
+			if base >= len(oldFields) {
+				continue
+			}
+			id, err := strconv.ParseUint(oldFields[base], 10, 32)
+			if err != nil || id == 0 {
+				continue
+			}
+			carried[base] = uint32(id)
+			for i := 1; i < 3 && base+i < len(oldFields); i++ {
+				if v, verr := strconv.ParseUint(oldFields[base+i], 10, 32); verr == nil {
+					carried[base+i] = uint32(v)
+				}
+			}
+			// SetEnchantment on the fresh item logs the new enchant
+			// with an empty caster (Item.cpp:842-848).
+			s.sendEnchantmentLog(s.playerGUID, 0, eff.ItemType, uint32(id))
+		}
+		carriedParts := make([]string, 36)
+		for i := 0; i < 36; i++ {
+			carriedParts[i] = strconv.FormatUint(uint64(carried[i]), 10)
+		}
+		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET enchantments = ?, durability = ? WHERE guid = ?", strings.Join(carriedParts, " "), newDurability, int64(res.ItemGUID))
 	}
 	// Spell::EffectSummonChangeItem (SpellEffects.cpp:2116/2162):
 	// SendNewItem(pNewItem, 1, received=true, created=false) — chat

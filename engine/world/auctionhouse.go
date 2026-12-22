@@ -678,12 +678,12 @@ func (s *session) handleAuctionSellItem(ctx context.Context, payload []byte) boo
 		// already on auction cannot be listed again.
 		alreadyListed := cdb.QueryRowContext(ctx, "SELECT 1 FROM auctionhouse WHERE itemguid = ? LIMIT 1", itemGUID).Scan(&listed) == nil
 		// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:207-212): an
-		// already-listed item, a soulbound item (the representable slice of
-		// Item::CanBeTraded — Go has no loot/bag/enchant state), a
-		// non-empty bag (Item::IsNotEmptyBag, via itemIsNonemptyBag), a
-		// conjured item, a temporary item, a short stack, or a mixed entry
-		// all answer ERR_AUCTION_DATABASE_ERROR with auction id 0.
-		if alreadyListed || flags&1 != 0 || s.itemIsNonemptyBag(ctx, uint64(itemGUID)) || (tmplFlagsOK && tmplFlags&2 != 0) || duration != 0 || have < int64(stackCounts[j]) || entry != itemEntry {
+		// already-listed item, an item failing Item::CanBeTraded
+		// (soulbound term plus the common legs), a non-empty bag
+		// (Item::IsNotEmptyBag, via itemIsNonemptyBag), a conjured item,
+		// a temporary item, a short stack, or a mixed entry all answer
+		// ERR_AUCTION_DATABASE_ERROR with auction id 0.
+		if alreadyListed || flags&1 != 0 || !s.itemCanBeTradedCommonLegs(ctx, uint64(itemGUID)) || s.itemIsNonemptyBag(ctx, uint64(itemGUID)) || (tmplFlagsOK && tmplFlags&2 != 0) || duration != 0 || have < int64(stackCounts[j]) || entry != itemEntry {
 			return sellFail(errAuctionDatabaseError)
 		}
 		itemCounts[j] = have
@@ -747,17 +747,21 @@ func (s *session) handleAuctionSellItem(ctx context.Context, payload []byte) boo
 		// ITEM_FIELD_DURATION onto the merged stack — not the template's —
 		// along with its creator/gift-creator GUIDs, its flags with the
 		// refundable and BoP-tradeable bits cleared, and its random property
-		// id (SetItemRandomProperties — Go resolves the suffix at display
-		// time from randomPropertyId, so carrying the id preserves it).
-		// Enchantments are not copied: CloneItem only re-applies the
-		// random-property ones, which Go derives from the id the same way.
+		// id. Enchantments are not copied: CloneItem only re-applies the
+		// random-property ones, materialized into the column here (the
+		// enchantments column is NOT NULL with no default).
 		// Duration is 0 here — the duration gate above rejects any item with
 		// a remaining duration.
 		var auctionDuration int64
 		_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(duration, 0) FROM item_instance WHERE guid = ?", auctionItemGUID).Scan(&auctionDuration)
 		cloneFlags := cloneSrcFlags &^ int64(itemInstanceFlagRefundable|itemInstanceFlagBOPTradeable)
 		_, cloneCharges, cloneDurability := s.server.itemTemplateCreateSeed(ctx, uint32(itemEntry))
-		if _, err = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, randomPropertyId, durability) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", newGUID, itemEntry, s.playerGUID, cloneCreatorGUID, cloneGiftCreatorGUID, finalCount, auctionDuration, cloneCharges, cloneFlags, cloneRandPropID, cloneDurability); err != nil {
+		cloneEnchantments := s.server.randomPropertyEnchantments(cloneRandPropID)
+		if cloneEnchantments == "" {
+			cloneRandPropID = 0
+			cloneEnchantments = strings.Repeat("0 ", 36)
+		}
+		if _, err = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')", newGUID, itemEntry, s.playerGUID, cloneCreatorGUID, cloneGiftCreatorGUID, finalCount, auctionDuration, cloneCharges, cloneFlags, cloneEnchantments, cloneRandPropID, cloneDurability); err != nil {
 			return sellFail(errAuctionDatabaseError)
 		}
 		for j, itemGUID := range itemGUIDs {

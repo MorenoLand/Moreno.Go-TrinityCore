@@ -3496,15 +3496,24 @@ func guildMoveOwner(loc guildMoveLocation, playerGUID uint64) uint64 {
 	return playerGUID
 }
 
+// itemIsBoundAccountWide mirrors Item::IsBoundAccountWide
+// (Item.h:99): the template carries ITEM_FLAG_IS_BOUND_TO_ACCOUNT.
+func (s *session) itemIsBoundAccountWide(ctx context.Context, entry uint32) bool {
+	d, err := s.loadItemQueryData(ctx, entry)
+	return err == nil && d.Flags&itemFlagIsBoundToAccount != 0
+}
+
 func (s *session) guildMoveMaxStack(ctx context.Context, entry uint32) uint32 {
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return 1
 	}
-	var maxStack int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", entry).Scan(&maxStack); err != nil || maxStack < 1 {
+	var stackable int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", entry).Scan(&stackable); err != nil {
 		return 1
 	}
-	return uint32(maxStack)
+	// GetMaxStackSize (ItemTemplate.h:686-689): Stackable <= 0 or
+	// INT32_MAX is unlimited, never 1.
+	return itemMaxStackSize(stackable)
 }
 
 func (s *session) guildCloneMoveItem(ctx context.Context, tx *sql.Tx, sourceGUID uint64, count uint32, ownerGUID uint64) (uint64, error) {
@@ -4097,6 +4106,12 @@ func (s *session) guildMoveItem(ctx context.Context, guildID uint32, sourceLoc g
 		}
 		return fail(code, source.GUID)
 	}
+	// The remaining CanBeTraded legs (loot-generated, bag position,
+	// CanUnequipItem, loot GUID, bound-by-enchant) reject a deposit the
+	// same way (Guild.cpp:802).
+	if destination != nil && destination.Bank && !sourceLoc.Bank && !s.itemCanBeTradedCommonLegs(ctx, source.GUID) {
+		return fail(equipErrItemsCantBeSwapped, source.GUID)
+	}
 	maxStack := s.guildMoveMaxStack(ctx, source.Entry)
 	// Guild::_MoveItems step 3 (Guild.cpp:2683-2690) runs before step 4's
 	// withdraw-slot check and before any store planning: the deposit arm
@@ -4141,13 +4156,16 @@ func (s *session) guildMoveItem(ctx context.Context, guildID uint32, sourceLoc g
 		// planning, so a soulbound bank item is rejected on the withdraw
 		// path. Bank items load with ObjectGuid::Empty owner (Guild.cpp:399;
 		// Go deposits set owner_guid = 0), so a soulbound bank item is never
-		// owned by the withdrawing player — the BOP-tradeable allowed-looter
-		// exemption has no Go model. Guild::_DoItemsMove gates the equip
+		// owned by the withdrawing player. The BOP-tradeable
+		// allowed-looter and BOA exemptions (Item.cpp:1049-1055) still
+		// apply. Guild::_DoItemsMove gates the equip
 		// error on sendError (Guild.cpp:2736): the split path (Guild.cpp:2709)
 		// and the swap fallback (Guild.cpp:2729) pass true and emit, while
 		// the non-split merge attempt (Guild.cpp:2714) passes false and is
 		// silent.
-		if sourceLoc.Bank && source.Flags&itemInstanceFlagSoulbound != 0 {
+		if sourceLoc.Bank && source.Flags&itemInstanceFlagSoulbound != 0 &&
+			!(source.Flags&itemInstanceFlagBOPTradeable != 0 && s.tradeTaplistAllows(ctx, source.GUID, s.playerGUID)) &&
+			!s.itemIsBoundAccountWide(ctx, source.Entry) {
 			emit := requestedCount != 0 && requestedCount != source.Count
 			if destination != nil && !autoStore && destExists && full {
 				emit = true

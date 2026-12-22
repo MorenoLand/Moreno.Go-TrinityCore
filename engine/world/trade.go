@@ -361,20 +361,20 @@ type deferredTradeEnchantWrite struct {
 // deferred spell carries no enchant effects or the read fails, in which
 // case the caller skips both the UPDATE and the log packets — the same
 // silent return the old tx-scoped function had.
-func (caster *session) deferredTradeEnchantPlan(ctx context.Context, target *session) (itemGUID uint64, itemEntry uint32, encString string, writes []deferredTradeEnchantWrite, oldEnchantIDs, oldEnchantDurations map[uint32]uint32) {
+func (caster *session) deferredTradeEnchantPlan(ctx context.Context, target *session) (itemGUID uint64, itemEntry uint32, encString string, writes []deferredTradeEnchantWrite, oldEnchantIDs, oldEnchantDurations, oldEnchantCharges map[uint32]uint32) {
 	if caster.trade == nil || target.trade == nil || caster.trade.SpellID == 0 {
-		return 0, 0, "", nil, nil, nil
+		return 0, 0, "", nil, nil, nil, nil
 	}
 	if caster.server == nil || caster.server.Data == nil {
-		return 0, 0, "", nil, nil, nil
+		return 0, 0, "", nil, nil, nil, nil
 	}
 	item, ok := target.trade.Items[tradeSlotNonTraded]
 	if !ok {
-		return 0, 0, "", nil, nil, nil
+		return 0, 0, "", nil, nil, nil, nil
 	}
 	spell, found, err := caster.server.Data.Spell(caster.trade.SpellID)
 	if err != nil || !found {
-		return 0, 0, "", nil, nil, nil
+		return 0, 0, "", nil, nil, nil, nil
 	}
 	for _, eff := range spell.Effects {
 		if eff.MiscValue <= 0 {
@@ -407,15 +407,15 @@ func (caster *session) deferredTradeEnchantPlan(ctx context.Context, target *ses
 		}
 	}
 	if len(writes) == 0 {
-		return 0, 0, "", nil, nil, nil
+		return 0, 0, "", nil, nil, nil, nil
 	}
 	cdb := caster.server.CharactersStore
 	if cdb == nil || cdb.DB == nil {
-		return 0, 0, "", nil, nil, nil
+		return 0, 0, "", nil, nil, nil, nil
 	}
 	var encStr sql.NullString
 	if err := cdb.DB.QueryRowContext(ctx, "SELECT enchantments FROM item_instance WHERE guid = ? LIMIT 1", item.ItemGUID).Scan(&encStr); err != nil {
-		return 0, 0, "", nil, nil, nil
+		return 0, 0, "", nil, nil, nil, nil
 	}
 	fields := strings.Fields(encStr.String)
 	var enchants [36]uint32
@@ -424,15 +424,16 @@ func (caster *session) deferredTradeEnchantPlan(ctx context.Context, target *ses
 			enchants[i] = uint32(val)
 		}
 	}
-	// Pre-write ids for the SMSG_ENCHANTMENTLOG pair below — the
-	// Item::SetEnchantment identical-write early return (Item.cpp:835)
-	// logs nothing when id, duration and charges are unchanged (charges
-	// are always 0 on this path).
+	// Pre-write triples for the SMSG_ENCHANTMENTLOG pair below — the
+	// Item::SetEnchantment identical-write early return (Item.cpp:838-839)
+	// logs nothing when id, duration and charges are unchanged.
 	oldEnchantIDs = make(map[uint32]uint32, len(writes))
 	oldEnchantDurations = make(map[uint32]uint32, len(writes))
+	oldEnchantCharges = make(map[uint32]uint32, len(writes))
 	for _, w := range writes {
 		oldEnchantIDs[w.slot] = enchants[w.slot*3]
 		oldEnchantDurations[w.slot] = enchants[w.slot*3+1]
+		oldEnchantCharges[w.slot] = enchants[w.slot*3+2]
 	}
 	for _, w := range writes {
 		base := w.slot * 3
@@ -444,7 +445,7 @@ func (caster *session) deferredTradeEnchantPlan(ctx context.Context, target *ses
 	for i := 0; i < 36; i++ {
 		encParts[i] = strconv.FormatUint(uint64(enchants[i]), 10)
 	}
-	return item.ItemGUID, item.ItemEntry, strings.Join(encParts, " "), writes, oldEnchantIDs, oldEnchantDurations
+	return item.ItemGUID, item.ItemEntry, strings.Join(encParts, " "), writes, oldEnchantIDs, oldEnchantDurations, oldEnchantCharges
 }
 
 // sendDeferredTradeEnchantLogs fires the SetEnchantment log pair
@@ -453,11 +454,11 @@ func (caster *session) deferredTradeEnchantPlan(ctx context.Context, target *ses
 // trade enchant, through the item owner's session exactly like the
 // direct-cast arms. It runs in completeTrade's in-memory phase, not inside
 // the persistence transaction, so a deadlock retry cannot double-send it.
-func (caster *session) sendDeferredTradeEnchantLogs(target *session, itemGUID uint64, itemEntry uint32, writes []deferredTradeEnchantWrite, oldEnchantIDs, oldEnchantDurations map[uint32]uint32) {
+func (caster *session) sendDeferredTradeEnchantLogs(target *session, itemGUID uint64, itemEntry uint32, writes []deferredTradeEnchantWrite, oldEnchantIDs, oldEnchantDurations, oldEnchantCharges map[uint32]uint32) {
 	for _, w := range writes {
 		// Item::SetEnchantment identical-write early return (Item.cpp:835):
 		// same id, duration and charges writes nothing and logs nothing.
-		if oldEnchantIDs[w.slot] != w.enchant || oldEnchantDurations[w.slot] != w.duration {
+		if oldEnchantIDs[w.slot] != w.enchant || oldEnchantDurations[w.slot] != w.duration || oldEnchantCharges[w.slot] != 0 {
 			if oldID := oldEnchantIDs[w.slot]; oldID != 0 {
 				target.sendEnchantmentLog(target.playerGUID, 0, itemEntry, oldID)
 			}
@@ -793,7 +794,7 @@ func (s *session) tradeItemCanBeTraded(ctx context.Context, itemGUID uint64, bag
 	// (Player.cpp:10174-10183): bag 255 with a bag slot (19..22) or a
 	// bank-bag slot (67..73) — not a bag byte in 19..22, which addresses
 	// contents under Go's client-bag convention (inventoryBagKey).
-	if containerSlots > 0 {
+	if inventoryType == invTypeBag {
 		if isTradeBagPos(bag, slot) {
 			return false
 		}
@@ -801,15 +802,20 @@ func (s *session) tradeItemCanBeTraded(ctx context.Context, itemGUID uint64, bag
 			return false
 		}
 	}
+	// Loot-generated and loot-window arms (Item.cpp:722, :736-737).
+	if s.server != nil && s.server.containerLootGenerated(itemGUID) {
+		return false
+	}
+	if s.activeLoot != nil && (s.activeLoot.LootItemGUID == itemGUID || s.activeLoot.TargetGUID == itemGUID) {
+		return false
+	}
 	// CanUnequipItem arm (Item.cpp:734-735; Player::CanUnequipItem,
 	// Player.cpp:11626-11666): applies only to equipped items and bag
 	// positions (IsEquipmentPos/IsBagPos). Besides combat it blocks
 	// gear that cannot change equip state in combat while the player is
 	// in an in-progress arena (bg->isArena() && STATUS_IN_PROGRESS),
 	// which Go models as an Active IsArena InProgress bgQueues slot.
-	// The loot-generation (m_lootGenerated), loot-window (GetLootGUID),
-	// and charm arms are transient server state with no database bridge
-	// and are not modeled.
+	// The charm arm has no Go model.
 	if (bag == invSlotBag0 && slot < equipSlotEnd) || isTradeBagPos(bag, slot) {
 		if !templateFound {
 			return false
@@ -838,11 +844,16 @@ func (s *session) soulboundTradeExpired(ctx context.Context, itemGUID uint64) bo
 	if err := cdb.QueryRowContext(ctx, `SELECT COALESCE(playedTime, 0) FROM item_instance WHERE guid = ?`, itemGUID).Scan(&playedTime); err != nil {
 		return false
 	}
+	// C++ GetTotalPlayedTime is live (Player::Update advances it every
+	// second); refresh Go's total before comparing or the window
+	// expires up to an autosave interval early.
+	s.updatePlayedTime(time.Now())
 	if playedTime+2*3600 >= int64(s.player.TotalPlayedTime) {
 		return false
 	}
 	_, _ = cdb.ExecContext(ctx, `UPDATE item_instance SET flags = flags & ? WHERE guid = ?`, ^int64(itemInstanceFlagBOPTradeable), itemGUID)
 	_, _ = cdb.ExecContext(ctx, `DELETE FROM item_soulbound_trade_data WHERE itemGuid = ?`, itemGUID)
+	s.sendItemFlagsUpdate(ctx, itemGUID)
 	return true
 }
 
@@ -859,8 +870,13 @@ func (s *session) clearSoulboundTradeable(ctx context.Context, itemGUID uint64) 
 		return
 	}
 	cdb := s.server.CharactersStore.DB
+	var flags int64
+	_ = cdb.QueryRowContext(ctx, `SELECT COALESCE(flags, 0) FROM item_instance WHERE guid = ?`, itemGUID).Scan(&flags)
 	_, _ = cdb.ExecContext(ctx, `UPDATE item_instance SET flags = flags & ? WHERE guid = ?`, ^int64(itemInstanceFlagBOPTradeable), itemGUID)
 	_, _ = cdb.ExecContext(ctx, `DELETE FROM item_soulbound_trade_data WHERE itemGuid = ?`, itemGUID)
+	if flags&int64(itemInstanceFlagBOPTradeable) != 0 && s.player != nil {
+		s.sendItemFlagsUpdate(ctx, itemGUID)
+	}
 }
 
 // updateSoulboundTradeItems mirrors Player::UpdateSoulboundTradeItems as
@@ -873,8 +889,9 @@ func (s *session) clearSoulboundTradeable(ctx context.Context, itemGUID uint64) 
 // no port: the row is deleted wherever the item leaves the game
 // (clearSoulboundTradeable on destroy/store), and rows for items in mail or
 // auction transit are kept in C++ too (RemoveItem erases only the set
-// entry). The sweep reads the owner's last-saved total played time, the
-// same basis as the trade-offer check.
+// entry). The sweep refreshes the owner's total played time first
+// (C++ advances it every second in Player::Update), the same basis as
+// the trade-offer check.
 func (s *Server) updateSoulboundTradeItems(ctx context.Context) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return
@@ -1229,13 +1246,71 @@ func (s *session) tradeItemBindedNotWith(ctx context.Context, itemGUID, traderGU
 	if cdb == nil {
 		return false
 	}
-	var flags int64
-	if err := cdb.QueryRowContext(ctx, "SELECT flags FROM item_instance WHERE guid = ? LIMIT 1", itemGUID).Scan(&flags); err != nil || flags&1 == 0 {
+	var flags, entry int64
+	var ownerGUID uint64
+	if err := cdb.QueryRowContext(ctx, "SELECT flags, owner_guid, itemEntry FROM item_instance WHERE guid = ? LIMIT 1", itemGUID).Scan(&flags, &ownerGUID, &entry); err != nil || flags&1 == 0 {
+		return false
+	}
+	// own item (Item.cpp:1046-1047)
+	if ownerGUID == traderGUID {
 		return false
 	}
 	if flags&int64(itemInstanceFlagBOPTradeable) != 0 && s.tradeTaplistAllows(ctx, itemGUID, traderGUID) {
 		return false
 	}
+	// BOA item case (Item.cpp:1053-1055)
+	if d, err := s.loadItemQueryData(ctx, uint32(entry)); err == nil && d.Flags&itemFlagIsBoundToAccount != 0 {
+		return false
+	}
+	return true
+}
+
+// refreshTradeItemCounts mirrors the Item::SetCount trade leg
+// (Item.cpp:1202-1216): a count change on an item occupying a trade
+// slot re-sets the slot (TradeData::SetItem, TradeData.cpp:56-78),
+// which un-accepts both sides, pushes the trade update and clears the
+// trade spell. Go count mutations are scattered UPDATEs with no
+// central SetCount, so the leg is enforced at accept time: any traded
+// item whose stored count drifted from the offered snapshot refreshes
+// the snapshot and aborts the accept. Returns true when a drift was
+// found (and handled).
+func (s *session) refreshTradeItemCounts(ctx context.Context, partner *session) bool {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return false
+	}
+	cdb := s.server.CharactersStore.DB
+	changed := false
+	for _, owner := range []*session{s, partner} {
+		if owner == nil || owner.trade == nil {
+			continue
+		}
+		for slot, it := range owner.trade.Items {
+			var count int64
+			if err := cdb.QueryRowContext(ctx, "SELECT COALESCE(count, 0) FROM item_instance WHERE guid = ?", it.ItemGUID).Scan(&count); err != nil {
+				continue
+			}
+			if count >= 0 && uint32(count) != it.StackCount {
+				it.StackCount = uint32(count)
+				owner.trade.Items[slot] = it
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return false
+	}
+	s.trade.Accepted = false
+	_ = s.sendTradeStatus(tradeStatusBackToTrade, 0, 0, 0, 0, 0)
+	if partner != nil && partner.trade != nil {
+		partner.trade.Accepted = false
+		_ = partner.sendTradeStatus(tradeStatusBackToTrade, 0, 0, 0, 0, 0)
+	}
+	s.setTradeSpell(0, 0)
+	if partner != nil {
+		partner.setTradeSpell(0, 0)
+		partner.sendTradeStatusExtended(true)
+	}
+	s.sendTradeStatusExtended(false)
 	return true
 }
 
@@ -1294,6 +1369,13 @@ func (s *session) handleAcceptTrade(ctx context.Context) bool {
 		_ = partner.sendTradeStatus(tradeStatusCloseWindow, 0, equipErrTooMuchGold, 0, 0, 0)
 		partner.trade.Accepted = false
 		_ = s.sendTradeStatus(tradeStatusBackToTrade, 0, 0, 0, 0, 0)
+		return true
+	}
+
+	// Item::SetCount trade leg (Item.cpp:1202-1216), enforced at accept:
+	// a traded stack whose count changed since the offer un-accepts
+	// both sides and refreshes the window instead of completing stale.
+	if s.refreshTradeItemCounts(ctx, partner) {
 		return true
 	}
 
@@ -1754,10 +1836,10 @@ func (s *session) completeTrade(ctx context.Context, partner *session) {
 	// item now that the inventory move is done, before the trade completes.
 	// The enchantment-column read and log packets run here; the UPDATE
 	// rides in the persistence phase.
-	sEnchantItem, sEnchantEntry, sEnchantStr, sEnchantWrites, sOldIDs, sOldDurations := s.deferredTradeEnchantPlan(ctx, partner)
-	pEnchantItem, pEnchantEntry, pEnchantStr, pEnchantWrites, pOldIDs, pOldDurations := partner.deferredTradeEnchantPlan(ctx, s)
-	s.sendDeferredTradeEnchantLogs(partner, sEnchantItem, sEnchantEntry, sEnchantWrites, sOldIDs, sOldDurations)
-	partner.sendDeferredTradeEnchantLogs(s, pEnchantItem, pEnchantEntry, pEnchantWrites, pOldIDs, pOldDurations)
+	sEnchantItem, sEnchantEntry, sEnchantStr, sEnchantWrites, sOldIDs, sOldDurations, sOldCharges := s.deferredTradeEnchantPlan(ctx, partner)
+	pEnchantItem, pEnchantEntry, pEnchantStr, pEnchantWrites, pOldIDs, pOldDurations, pOldCharges := partner.deferredTradeEnchantPlan(ctx, s)
+	s.sendDeferredTradeEnchantLogs(partner, sEnchantItem, sEnchantEntry, sEnchantWrites, sOldIDs, sOldDurations, sOldCharges)
+	partner.sendDeferredTradeEnchantLogs(s, pEnchantItem, pEnchantEntry, pEnchantWrites, pOldIDs, pOldDurations, pOldCharges)
 
 	// Phase 2: pure-database persistence, retried on deadlock.
 	if err := s.server.CharactersStore.RunTransaction(ctx, func(txCtx context.Context, tx *sql.Tx) error {

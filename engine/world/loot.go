@@ -377,8 +377,10 @@ func (s *session) bindLootSoulboundTradeable(ctx context.Context, ownerGUID, ite
 	}
 	var playedTime uint32
 	if s.player != nil && ownerGUID == s.playerGUID {
+		s.updatePlayedTime(time.Now())
 		playedTime = s.player.TotalPlayedTime
 	} else if ts := s.server.findSessionByGUID(ownerGUID); ts != nil && ts.player != nil {
+		ts.updatePlayedTime(time.Now())
 		playedTime = ts.player.TotalPlayedTime
 	}
 	cdb := s.server.CharactersStore.DB

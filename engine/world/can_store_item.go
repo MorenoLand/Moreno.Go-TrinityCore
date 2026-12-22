@@ -259,6 +259,7 @@ func isBagPos(bag, slot uint8) bool {
 // snapshot, the item being stored, the source item, and the dest/count
 // pair the helpers fill (C++ ItemPosCountVec& dest, uint32& count).
 type canStoreSearch struct {
+	server         *Server
 	inv            *storeInventory
 	proto          storeItemTemplate
 	protoEntry     uint32
@@ -269,9 +270,13 @@ type canStoreSearch struct {
 }
 
 // canBeMergedPartlyWith mirrors Item::CanBeMergedPartlyWith
-// (Item.cpp:782): same entry with free stack space merges. m_lootGenerated
-// has no Go model for stored rows — inventory rows are never loot-flagged.
+// (Item.cpp:782-797): a loot-generated target answers
+// EQUIP_ERR_ALREADY_LOOTED first; same entry with free stack space
+// merges.
 func (q *canStoreSearch) canBeMergedPartlyWith(target *storeInvItem) uint8 {
+	if q.server != nil && q.server.containerLootGenerated(target.guid) {
+		return equipErrAlreadyLooted
+	}
 	if target.entry != q.protoEntry {
 		return equipErrItemCantStack
 	}
@@ -670,7 +675,7 @@ func (s *session) canStoreItem(ctx context.Context, playerGUID uint64, bag, slot
 	if srcItem != nil && srcItem.guid != 0 {
 		srcNotEmptyBag = !s.isBagEmpty(ctx, int64(srcItem.guid))
 	}
-	q := &canStoreSearch{inv: s.loadStoreInventory(ctx, playerGUID), proto: proto, protoEntry: entry, src: srcItem, srcNotEmptyBag: srcNotEmptyBag, count: count}
+	q := &canStoreSearch{server: s.server, inv: s.loadStoreInventory(ctx, playerGUID), proto: proto, protoEntry: entry, src: srcItem, srcNotEmptyBag: srcNotEmptyBag, count: count}
 	// done reports the count==0 tail C++ repeats after every search leg:
 	// all placed, or placed except the similarity cap.
 	done := func() (uint8, []itemPosCount, uint32, bool) {

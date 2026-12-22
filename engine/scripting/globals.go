@@ -512,6 +512,23 @@ func itemEnchantmentID(raw string, slot uint32) uint32 {
 	return uint32(value)
 }
 
+// itemEnchantmentTriple reads one enchantment (id, duration, charges)
+// triple from an item_instance enchantments string.
+func itemEnchantmentTriple(raw string, slot uint32) [3]uint32 {
+	fields := strings.Fields(raw)
+	var triple [3]uint32
+	for i := 0; i < 3; i++ {
+		index := int(slot)*3 + i
+		if index >= len(fields) {
+			break
+		}
+		if value, err := strconv.ParseUint(fields[index], 10, 32); err == nil {
+			triple[i] = uint32(value)
+		}
+	}
+	return triple
+}
+
 // itemSetEnchantmentString rewrites one enchantment triple (id, duration,
 // charges) in an item_instance enchantments string, padding short strings
 // with zero triples first. Setting id 0 is the ClearEnchantment shape:
@@ -1122,6 +1139,12 @@ func NewItemObject(guid uint64, entry, count uint32, live ItemLive) *Object {
 			}
 			if slot >= itemMaxInspectedEnchantmentSlot {
 				return nil, fmt.Errorf("valid EnchantmentSlot expected")
+			}
+			// Item::SetEnchantment identical-write early return
+			// (Item.cpp:838-839): same id with duration/charges already
+			// 0 writes nothing and logs nothing.
+			if itemEnchantmentTriple(inst.Enchantments, slot) == [3]uint32{enchant, 0, 0} {
+				return []any{true}, nil
 			}
 			enchants := itemSetEnchantmentString(inst.Enchantments, slot, enchant)
 			live.UpdateInstance(ItemInstanceUpdate{Enchantments: &enchants, EnchantSlot: &slot})
