@@ -148,17 +148,52 @@ func (s *Server) setGameObjectLootState(mapID, instanceID uint32, guid uint64, v
 		return
 	}
 	wrote := false
+	var chestEntry uint32
 	s.objectsMu.Lock()
 	if object := s.gameObjectStateLocked(mapID, instanceID, guid); object != nil {
 		object.LootState = value
 		object.LootStateSet = true
+		// m_lootStateUnitGUID (GameObject.cpp:2374-2377): the unit
+		// passed with the state, cleared when none — the trap
+		// Update arm's cast target (GameObject.cpp:745).
+		object.LootStateUnitGUID = invokerGUID
+		if object.Type == GameObjectTypeChest && value == goLootStateActivated && object.RestockTime == 0 {
+			chestEntry = object.Entry
+		}
 		wrote = true
 	}
 	s.objectsMu.Unlock()
+	if chestEntry != 0 {
+		s.stampChestRestockTime(mapID, instanceID, guid, chestEntry)
+	}
 	if !wrote {
 		return
 	}
 	s.fireGameObjectLootStateChanged(mapID, instanceID, guid, value, invokerGUID)
+}
+
+// stampChestRestockTime is the chest arm of GameObject::SetLootState
+// (GameObject.cpp:2384-2386): a chest entering GO_ACTIVATED with a
+// template chestRestockTime (data2) and no running restock timer
+// starts one. The Update consumers (partial-loot restock
+// GameObject.cpp:729-733, fully-looted GO_NOT_READY re-ready
+// :537-543) read RestockTime; Go has no GO update tick, so the
+// fully-looted arm schedules its re-ready in
+// despawnFullyLootedChestOrGoober (loot.go).
+func (s *Server) stampChestRestockTime(mapID, instanceID uint32, guid uint64, entry uint32) {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return
+	}
+	var restock int64
+	if err := s.WorldStore.DB.QueryRowContext(context.Background(),
+		"SELECT COALESCE(data2, 0) FROM gameobject_template WHERE entry = ? LIMIT 1", entry).Scan(&restock); err != nil || restock <= 0 {
+		return
+	}
+	s.objectsMu.Lock()
+	if object := s.gameObjectStateLocked(mapID, instanceID, guid); object != nil && object.RestockTime == 0 {
+		object.RestockTime = time.Now().Unix() + restock
+	}
+	s.objectsMu.Unlock()
 }
 
 // fireGameObjectLootStateChanged is the OnLootStateChanged dispatch of
@@ -404,6 +439,9 @@ func (s *Server) materializeStaticGameObjectState(mapID, instanceID uint32, guid
 			dyn.FishingMaxOpens += uint32(rand.Int63n(maxOpens - minOpens + 1))
 		}
 	}
+	// Spawn-row ScriptName override (ObjectMgr.cpp:2486); best-effort
+	// like the creature twin so schemas without the column still load.
+	_ = s.WorldStore.DB.QueryRowContext(context.Background(), "SELECT COALESCE(ScriptName, '') FROM gameobject WHERE guid = ?", low).Scan(&dyn.SpawnScriptName)
 	s.storeGameObjectState(dyn)
 	return dyn
 }
@@ -522,6 +560,7 @@ func (s *Server) useDoorOrButton(mapID, instanceID uint32, guid uint64, alternat
 	// SwitchDoorOrButton half. The reset arm restores GO_READY.
 	st.LootState = goLootStateActivated
 	st.LootStateSet = true
+	st.LootStateUnitGUID = userGUID // SetLootState(GO_ACTIVATED, user)
 	newState := GameObjectStateReady
 	if st.State == GameObjectStateReady {
 		newState = GameObjectStateActive
@@ -629,6 +668,7 @@ func (s *Server) serverActivateGameObjectUse(ctx context.Context, m *creatureMot
 			s.objectsMu.Lock()
 			goState.LootState = goLootStateJustDeactivated
 			goState.LootStateSet = true
+			goState.LootStateUnitGUID = 0
 			s.objectsMu.Unlock()
 			s.fireGameObjectLootStateChanged(goState.Map, goState.InstanceID, guid, goLootStateJustDeactivated, 0)
 			if goState.IsRuntimeSpawn || goState.OwnerGUID != 0 || goState.SpellID != 0 {
@@ -755,6 +795,7 @@ func (s *Server) serverUseGooberGameObject(ctx context.Context, m *creatureMotio
 	s.objectsMu.Lock()
 	goState.LootState = goLootStateActivated
 	goState.LootStateSet = true
+	goState.LootStateUnitGUID = userGUID // SetLootState(GO_ACTIVATED, user)
 	s.objectsMu.Unlock()
 	s.fireGameObjectLootStateChanged(goState.Map, goState.InstanceID, guid, goLootStateActivated, userGUID)
 	if tpl.customAnim != 0 {
@@ -1163,6 +1204,7 @@ func (s *Server) resetDoorOrButtonLocked(st *dynamicGameObjectState) (flags, byt
 	st.State = st.SpawnState
 	st.LootState = goLootStateReady
 	st.LootStateSet = true
+	st.LootStateUnitGUID = 0
 	flags = st.Flags
 	newState = st.State
 	bytes1 = uint32(newState) | uint32(st.Type)<<8 | uint32(st.ArtKit)<<16 | uint32(st.AnimProgress)<<24
@@ -1264,6 +1306,7 @@ func (s *Server) scheduleGameObjectResetInInstance(mapID, instanceID uint32, gui
 			current.Flags &^= goFlagInUse
 			current.LootState = goLootStateReady
 			current.LootStateSet = true
+			current.LootStateUnitGUID = 0
 			bytes1 = uint32(current.State) | uint32(current.Type)<<8 | uint32(current.ArtKit)<<16 | uint32(current.AnimProgress)<<24
 			hasBytes1 = true
 		}
@@ -1336,6 +1379,7 @@ func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
 		if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil {
 			st.LootState = goLootStateReady
 			st.LootStateSet = true
+			st.LootStateUnitGUID = 0
 			st.State = st.SpawnState
 		}
 		s.objectsMu.Unlock()

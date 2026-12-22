@@ -4447,9 +4447,10 @@ func (s *session) releaseGameObjectLoot(loot *activeLootState, targetGUID uint64
 // (LootHandler.cpp:287-297): a fully-looted consumable chest/goober despawns.
 // Summoned (owner/spell) objects are deleted outright (GameObject.cpp:826-830);
 // static ones play the despawn anim, hide, and respawn after their
-// spawntimesecs (GameObject.cpp:832-859). Non-consumable chests/goobers return
-// to ready in C++; Go's state already stays ready, so there is nothing to do
-// for them here.
+// spawntimesecs (GameObject.cpp:832-859). A non-consumable chest with
+// chestRestockTime goes GO_NOT_READY on its restock timer
+// (GameObject.cpp:812-817); other non-consumables return to ready in
+// C++ and Go's state already stays ready.
 func (s *session) despawnFullyLootedChestOrGoober(goState *dynamicGameObjectState, targetGUID uint64) {
 	srv := s.server
 	if srv == nil || goState == nil {
@@ -4466,6 +4467,27 @@ func (s *session) despawnFullyLootedChestOrGoober(goState *dynamicGameObjectStat
 		return
 	}
 	if !consumable {
+		// Fully-looted non-consumable chest with a restock time
+		// (GameObject.cpp:812-817): restock timer starts and the
+		// chest goes GO_NOT_READY until it passes (Update arm
+		// :537-543 re-readies and clears the timer; Go schedules
+		// the re-ready, having no GO update tick). ActivateToQuest
+		// already refuses a GO_NOT_READY chest (gameobjects.go).
+		if goState.Type == GameObjectTypeChest && tpl[2] > 0 {
+			restock := int64(tpl[2]) // chest.chestRestockTime (data2)
+			srv.setGameObjectLootState(goState.Map, goState.InstanceID, targetGUID, goLootStateNotReady, 0)
+			srv.objectsMu.Lock()
+			goState.RestockTime = time.Now().Unix() + restock
+			srv.objectsMu.Unlock()
+			time.AfterFunc(time.Duration(restock)*time.Second, func() {
+				srv.objectsMu.Lock()
+				if goState.LootStateSet && goState.LootState == goLootStateNotReady {
+					goState.LootState = goLootStateReady
+					goState.RestockTime = 0
+				}
+				srv.objectsMu.Unlock()
+			})
+		}
 		return
 	}
 	srv.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, goState.GUID, true)

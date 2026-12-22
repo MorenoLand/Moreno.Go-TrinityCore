@@ -50,14 +50,15 @@ type goDestructibleHealth struct {
 // goDestructibleTemplate carries the gameobject_template columns the
 // destructible-building spell effects read (GameObjectData.h:376-400).
 type goDestructibleTemplate struct {
-	Entry           uint32
-	DisplayID       uint32
-	IntactHits      uint32 // building.intactNumHits (Data0)
-	DamagedHits     uint32 // building.damagedNumHits (Data5)
-	DamagedEvent    uint32 // building.damagedEvent (Data9)
-	DestroyedEvent  uint32 // building.destroyedEvent (Data14)
-	RebuildingEvent uint32 // building.rebuildingEvent (Data19)
-	Faction         uint32 // template_addon faction
+	Entry            uint32
+	DisplayID        uint32
+	IntactHits       uint32 // building.intactNumHits (Data0)
+	DamagedHits      uint32 // building.damagedNumHits (Data5)
+	DamagedEvent     uint32 // building.damagedEvent (Data9)
+	DestroyedEvent   uint32 // building.destroyedEvent (Data14)
+	RebuildingEvent  uint32 // building.rebuildingEvent (Data19)
+	DestructibleData uint32 // building.destructibleData (Data18): DestructibleModelData.dbc row
+	Faction          uint32 // template_addon faction
 }
 
 // destructibleBuildingTemplate fetches the template row for a gameobject
@@ -67,12 +68,12 @@ func (s *Server) destructibleBuildingTemplate(ctx context.Context, entry uint32)
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || entry == 0 {
 		return tpl, false
 	}
-	var typ, displayID, intact, damaged, damagedEvent, destroyedEvent, rebuildingEvent int64
+	var typ, displayID, intact, damaged, damagedEvent, destroyedEvent, rebuildingEvent, destructibleData int64
 	err := s.WorldStore.DB.QueryRowContext(ctx,
 		`SELECT t.type, t.displayId, COALESCE(t.Data0, 0), COALESCE(t.Data5, 0),
-			COALESCE(t.Data9, 0), COALESCE(t.Data14, 0), COALESCE(t.Data19, 0)
+			COALESCE(t.Data9, 0), COALESCE(t.Data14, 0), COALESCE(t.Data19, 0), COALESCE(t.Data18, 0)
 		FROM gameobject_template AS t WHERE t.entry = ? LIMIT 1`, entry).
-		Scan(&typ, &displayID, &intact, &damaged, &damagedEvent, &destroyedEvent, &rebuildingEvent)
+		Scan(&typ, &displayID, &intact, &damaged, &damagedEvent, &destroyedEvent, &rebuildingEvent, &destructibleData)
 	if err != nil || typ != int64(GameObjectTypeDestructibleBuilding) {
 		return tpl, false
 	}
@@ -81,14 +82,15 @@ func (s *Server) destructibleBuildingTemplate(ctx context.Context, entry uint32)
 		`SELECT COALESCE(faction, 0) FROM gameobject_template_addon WHERE entry = ? LIMIT 1`, entry).
 		Scan(&faction)
 	tpl = goDestructibleTemplate{
-		Entry:           entry,
-		DisplayID:       uint32(displayID),
-		IntactHits:      uint32(intact),
-		DamagedHits:     uint32(damaged),
-		DamagedEvent:    uint32(damagedEvent),
-		DestroyedEvent:  uint32(destroyedEvent),
-		RebuildingEvent: uint32(rebuildingEvent),
-		Faction:         uint32(faction),
+		Entry:            entry,
+		DisplayID:        uint32(displayID),
+		IntactHits:       uint32(intact),
+		DamagedHits:      uint32(damaged),
+		DamagedEvent:     uint32(damagedEvent),
+		DestroyedEvent:   uint32(destroyedEvent),
+		RebuildingEvent:  uint32(rebuildingEvent),
+		DestructibleData: uint32(destructibleData),
+		Faction:          uint32(faction),
 	}
 	return tpl, true
 }
@@ -254,13 +256,43 @@ func (s *Server) modifyDestructibleHealth(ctx context.Context, mapID, instanceID
 	s.setDestructibleBuildingState(ctx, mapID, instanceID, goGUID, newState, false, attackerGUID)
 }
 
+// destructibleStateDisplayID is the modelId resolution of
+// GameObject::SetDestructibleState (GameObject.cpp:2301-2306 damaged,
+// :2333-2338 destroyed, :2352-2357 rebuilding): the
+// DestructibleModelData State1/2/3Wmo when the DBC row exists and the
+// Wmo is nonzero, else the template displayId.
+func (s *Server) destructibleStateDisplayID(tpl goDestructibleTemplate, state uint8) uint32 {
+	if s == nil || s.Data == nil || tpl.DestructibleData == 0 {
+		return tpl.DisplayID
+	}
+	model, ok, err := s.Data.DestructibleModelData(tpl.DestructibleData)
+	if err != nil || !ok {
+		return tpl.DisplayID
+	}
+	var wmo uint32
+	switch state {
+	case goDestructibleDamaged:
+		wmo = model.State1Wmo
+	case goDestructibleDestroyed:
+		wmo = model.State2Wmo
+	case goDestructibleRebuilding:
+		wmo = model.State3Wmo
+	}
+	if wmo != 0 {
+		return wmo
+	}
+	return tpl.DisplayID
+}
+
 // setDestructibleBuildingState mirrors GameObject::SetDestructibleState
 // (GameObject.cpp:2274-2362): the flag flips, the display-id swap, and the
 // optional health reset for the target state. Documented no-bridge:
-// EnableCollision (no Go collision model), AI()->Damaged/AI()->Destroyed
-// (no Go GO-AI model — the Eluna ON_DAMAGED/ON_DESTROYED legs fire
-// below), and the DestructibleModelData State1/2/3Wmo display ids (no Go DBC model —
-// the template displayId stands in). Battleground::DestroyGate is bridged
+// EnableCollision (no Go collision model) and AI()->Damaged/
+// AI()->Destroyed (no Go GO-AI model — the Eluna ON_DAMAGED/
+// ON_DESTROYED legs fire below). The DestructibleModelData
+// State1/2/3Wmo display ids resolve through the DBC store below; a
+// missing DBC/row or a zero Wmo keeps the template displayId, the
+// C++ fallback (GameObject.cpp:2301-2306). Battleground::DestroyGate is bridged
 // for IoC in the destroyed arm below (GameObject.cpp:2329-2332): a destroyed
 // gate GO marks the BG gate destroyed via DamageICGate. EventInform fires below, after
 // objectsMu is released like the Eluna legs (C++ fires it first in
@@ -282,7 +314,7 @@ func (s *Server) setDestructibleBuildingState(ctx context.Context, mapID, instan
 	case goDestructibleDamaged:
 		rec.Flags &^= goFlagDestroyed
 		rec.Flags |= goFlagDamaged
-		rec.DisplayID = tpl.DisplayID
+		rec.DisplayID = s.destructibleStateDisplayID(tpl, goDestructibleDamaged)
 		if setHealth {
 			rec.Health = rec.DamagedHits
 			maxHealth := rec.MaxHealth
@@ -294,14 +326,14 @@ func (s *Server) setDestructibleBuildingState(ctx context.Context, mapID, instan
 	case goDestructibleDestroyed:
 		rec.Flags &^= goFlagDamaged
 		rec.Flags |= goFlagDestroyed
-		rec.DisplayID = tpl.DisplayID
+		rec.DisplayID = s.destructibleStateDisplayID(tpl, goDestructibleDestroyed)
 		if setHealth {
 			rec.Health = 0
 			rec.AnimProgress = 0
 		}
 	case goDestructibleRebuilding:
 		rec.Flags &^= goFlagDamaged | goFlagDestroyed
-		rec.DisplayID = tpl.DisplayID
+		rec.DisplayID = s.destructibleStateDisplayID(tpl, goDestructibleRebuilding)
 		if setHealth {
 			rec.Health = rec.MaxHealth
 			rec.AnimProgress = 255

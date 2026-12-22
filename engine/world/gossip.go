@@ -826,7 +826,7 @@ func (s *session) handleGameObjectGossipSelect(ctx context.Context, guid uint64,
 	// initializes on first sight instead of tripping.
 	if goState != nil && s.server != nil {
 		s.server.objectsMu.Lock()
-		currentScriptID := scriptIDForName(goState.ScriptName)
+		currentScriptID := scriptIDForName(goEffectiveScriptName(goState)) // GetScriptId: spawn ScriptName wins (GameObject.cpp:2149-2151)
 		reloaded := goState.LastUsedScriptIDKnown && currentScriptID != goState.LastUsedScriptID
 		goState.LastUsedScriptID, goState.LastUsedScriptIDKnown = currentScriptID, true
 		s.server.objectsMu.Unlock()

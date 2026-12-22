@@ -85,6 +85,7 @@ type dynamicGameObjectState struct {
 	// marks the banked value as initialized so runtime spawns without a
 	// template row initialize on first sight instead of tripping.
 	ScriptName            string
+	SpawnScriptName       string // gameobject.ScriptName (ObjectMgr.cpp:2486): GetScriptId's spawn-row override (GameObject.cpp:2149-2151)
 	LastUsedScriptID      uint32
 	LastUsedScriptIDKnown bool
 	OwnerGUID             uint64
@@ -118,21 +119,23 @@ type dynamicGameObjectState struct {
 	// (GameObject.h:314). C++ sets it once in Create (GameObject.cpp:131,349)
 	// and ResetDoorOrButton restores it (GameObject.cpp:1428) — it is NOT the
 	// pre-use state.
-	SpawnState      uint8
-	LootState       uint8 // m_lootState twin (GameObject.cpp:126); valid only when LootStateSet, else the spawn snapshot (GO_READY) stands
-	LootStateSet    bool
-	smart           *smartScriptState // the GO's SmartScript state (SmartGameObjectAI twin), attached on first use by smartStateForGO
-	RespawnDelaySec int32             // m_respawnDelayTime twin (GameObject.cpp:1330-1336); valid only when RespawnDelaySet
-	RespawnDelaySet bool
-	Active          bool                // m_isActive twin (Object.h:501); set by Battlefield::SpawnGameObject, instance OnGameObjectCreate arms and SMART_ACTION_SET_ACTIVE (48) via setGameObjectActive
-	FarVisible      bool                // m_isFarVisible twin (Object.h:503); WorldObject::SetFarVisible (Object.cpp:1049) via setGameObjectFarVisible; honored by the nearby-GO filter at MAX_VISIBILITY_DISTANCE unless a Large/Infinite override wins (GetVisibilityRange order)
-	UseCount        uint32              // m_usetimes twin (GameObject.h:320); AddUse increments, GetUseCount reads
-	RitualOwnerGUID uint64              // summoning-ritual owner for ownerless GOs (m_ritualOwnerGUID twin, GameObject.cpp:1803)
-	RitualUsers     map[uint64]struct{} // summoning-ritual unique participants (m_unique_users twin)
-	CooldownUntilMS int64               // template trap/goober Use-cooldown gate (m_cooldownTime twin, GameObject.cpp:1513)
-	Hidden          bool
-	IsRuntimeSpawn  bool
-	ChairSlots      map[uint32]uint64 // chair slot index -> occupant player GUID (GAMEOBJECT_TYPE_CHAIR)
+	SpawnState        uint8
+	LootState         uint8 // m_lootState twin (GameObject.cpp:126); valid only when LootStateSet, else the spawn snapshot (GO_READY) stands
+	LootStateSet      bool
+	LootStateUnitGUID uint64            // m_lootStateUnitGUID twin (GameObject.cpp:2374-2377): unit passed with SetLootState, cleared when none
+	RestockTime       int64             // m_restockTime twin (GameObject.cpp:2385-2386): chest restock deadline, unix seconds, 0 = none
+	smart             *smartScriptState // the GO's SmartScript state (SmartGameObjectAI twin), attached on first use by smartStateForGO
+	RespawnDelaySec   int32             // m_respawnDelayTime twin (GameObject.cpp:1330-1336); valid only when RespawnDelaySet
+	RespawnDelaySet   bool
+	Active            bool                // m_isActive twin (Object.h:501); set by Battlefield::SpawnGameObject, instance OnGameObjectCreate arms and SMART_ACTION_SET_ACTIVE (48) via setGameObjectActive
+	FarVisible        bool                // m_isFarVisible twin (Object.h:503); WorldObject::SetFarVisible (Object.cpp:1049) via setGameObjectFarVisible; honored by the nearby-GO filter at MAX_VISIBILITY_DISTANCE unless a Large/Infinite override wins (GetVisibilityRange order)
+	UseCount          uint32              // m_usetimes twin (GameObject.h:320); AddUse increments, GetUseCount reads
+	RitualOwnerGUID   uint64              // summoning-ritual owner for ownerless GOs (m_ritualOwnerGUID twin, GameObject.cpp:1803)
+	RitualUsers       map[uint64]struct{} // summoning-ritual unique participants (m_unique_users twin)
+	CooldownUntilMS   int64               // template trap/goober Use-cooldown gate (m_cooldownTime twin, GameObject.cpp:1513)
+	Hidden            bool
+	IsRuntimeSpawn    bool
+	ChairSlots        map[uint32]uint64 // chair slot index -> occupant player GUID (GAMEOBJECT_TYPE_CHAIR)
 }
 
 type gameObjectSpawn struct {
@@ -804,9 +807,10 @@ func packGameObjectRotation(x, y, z, w float32) uint64 {
 	if w < 0 {
 		wSign = -1
 	}
-	packedX := (int64(int32(float64(x)*float64(packX))) * wSign) & packXMask
-	packedY := (int64(int32(float64(y)*float64(packYZ))) * wSign) & packYZMask
-	packedZ := (int64(int32(float64(z)*float64(packYZ))) * wSign) & packYZMask
+	// C++ multiplies in float (m_localRotation.x * PACK_X, GameObject.cpp:2180-2182).
+	packedX := (int64(int32(x*float32(packX))) * wSign) & packXMask
+	packedY := (int64(int32(y*float32(packYZ))) * wSign) & packYZMask
+	packedZ := (int64(int32(z*float32(packYZ))) * wSign) & packYZMask
 	return uint64(packedZ | packedY<<21 | packedX<<42)
 }
 
@@ -1143,6 +1147,7 @@ func (s *session) useGooberGameObject(ctx context.Context, guid uint64, entry ui
 	s.server.objectsMu.Lock()
 	goState.LootState = goLootStateActivated
 	goState.LootStateSet = true
+	goState.LootStateUnitGUID = s.playerGUID // SetLootState(GO_ACTIVATED, user)
 	s.server.objectsMu.Unlock()
 	s.server.fireGameObjectLootStateChanged(goState.Map, goState.InstanceID, guid, goLootStateActivated, s.playerGUID)
 	if tpl.customAnim != 0 {
@@ -1546,6 +1551,7 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 			s.server.objectsMu.Lock()
 			goState.LootState = goLootStateJustDeactivated
 			goState.LootStateSet = true
+			goState.LootStateUnitGUID = 0
 			s.server.objectsMu.Unlock()
 			s.server.fireGameObjectLootStateChanged(goState.Map, goState.InstanceID, guid, goLootStateJustDeactivated, 0)
 			if goState.IsRuntimeSpawn || goState.OwnerGUID != 0 || goState.SpellID != 0 {
@@ -2462,6 +2468,9 @@ func (s *Server) getOrLoadGameObjectState(ctx context.Context, guid uint64, lowG
 		}
 	}
 
+	// Spawn-row ScriptName override (ObjectMgr.cpp:2486); best-effort
+	// like the creature twin so schemas without the column still load.
+	_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ScriptName, '') FROM gameobject WHERE guid = ?", lowGUID).Scan(&dyn.SpawnScriptName)
 	s.storeGameObjectState(dyn)
 
 	return dyn, nil
@@ -2485,6 +2494,21 @@ func dynLocalRotation(dyn *dynamicGameObjectState) [4]float32 {
 		return [4]float32{0, 0, 0, 1}
 	}
 	return dyn.LocalRotation
+}
+
+// goEffectiveScriptName is GameObject::GetScriptId's name resolution
+// (GameObject.cpp:2147-2154): the spawn row's ScriptName wins when set,
+// else the template's. LastUsedScriptID still banks the template id at
+// load (GameObject.cpp:399), so a spawn-scripted GO trips the gossip
+// script-reload guard on first select, exactly as in C++.
+func goEffectiveScriptName(dyn *dynamicGameObjectState) string {
+	if dyn == nil {
+		return ""
+	}
+	if dyn.SpawnScriptName != "" {
+		return dyn.SpawnScriptName
+	}
+	return dyn.ScriptName
 }
 
 // setGameObjectByte1 mirrors GameObject::SetByteValue(GAMEOBJECT_BYTES_1,
