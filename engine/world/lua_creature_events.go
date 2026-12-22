@@ -10775,6 +10775,15 @@ func (s *Server) fireCreatureSpawned(ctx context.Context, motion *creatureMotion
 	if s == nil || motion == nil {
 		return
 	}
+	// Creature::Update JustAppeared tick (Creature.cpp:699-704): the
+	// compat-mode vehicleKit Reset() re-applies ApplyAllImmunities
+	// before AI()->JustAppeared() — ahead of both the SmartAI legs and
+	// the Lua On_Reset/OnSpawn pair, and unconditional: C++ Reset has
+	// no script-engine gate, so the re-apply must not sit behind the
+	// Scripts feature check below (a scripts-disabled server left a
+	// respawned cannon unrooted). applyVehicleImmunities documents
+	// why the re-apply is ungated; a kit-less motion no-ops inside.
+	s.applyVehicleImmunities(motion)
 	// SmartAI::JustAppeared (SmartAI.cpp:536-540): SMART_EVENT_RESPAWN,
 	// then OnReset — ahead of the Lua hooks below, which are gated on
 	// the Scripts feature; the SmartAI engine is not.
@@ -10787,11 +10796,6 @@ func (s *Server) fireCreatureSpawned(ctx context.Context, motion *creatureMotion
 	if creature == nil {
 		return
 	}
-	// Creature::Update JustAppeared tick (Creature.cpp:699-704): the
-	// compat-mode vehicleKit Reset() re-applies ApplyAllImmunities
-	// before AI()->JustAppeared() — the On_Reset/OnSpawn pair below.
-	// applyVehicleImmunities documents why the re-apply is ungated.
-	s.applyVehicleImmunities(motion)
 	resetArgs := []any{scripting.CreatureEventOnReset, creature}
 	_, _ = s.Features.Scripts.TriggerCreatureEvent(ctx, motion.Entry, scripting.CreatureEventOnReset, resetArgs...)
 	_, _ = s.Features.Scripts.TriggerUniqueCreatureEvent(ctx, motion.GUID, motion.InstanceID, scripting.CreatureEventOnReset, resetArgs...)

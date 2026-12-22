@@ -885,16 +885,20 @@ func (s *Server) captureICNodeVehicles(ctx context.Context, ic *icBattlegroundSt
 			enemyGlaive1, enemyCatapult1 = icNPCSlotGlaiveThrower1A, icNPCSlotCatapult1A
 			ownGlaive1, ownCatapult1 = icNPCSlotGlaiveThrower1H, icNPCSlotCatapult1H
 		}
+		// Vehicle::GetPassenger (Vehicle.cpp:296-303) resolves through
+		// ObjectAccessor::GetUnit on the base's map: a stale seat-0 GUID
+		// whose unit left reads as no passenger, so the unused vehicle
+		// still deletes (BattlegroundIC.cpp:675,687).
 		for slot := enemyGlaive1; slot < enemyGlaive1+1; slot++ {
 			if m := s.getICBGCreature(ic, slot); m != nil {
-				if kit := s.getVehicleKit(ICMapID, m.InstanceID, m.GUID); kit != nil && kit.GetPassenger(0) == 0 {
+				if kit := s.getVehicleKit(ICMapID, m.InstanceID, m.GUID); kit != nil && !s.vehiclePassengerLive(ICMapID, m.InstanceID, kit.GetPassenger(0)) {
 					s.delICBGCreature(ctx, ic, slot)
 				}
 			}
 		}
 		for slot := enemyCatapult1; slot < enemyCatapult1+3; slot++ {
 			if m := s.getICBGCreature(ic, slot); m != nil {
-				if kit := s.getVehicleKit(ICMapID, m.InstanceID, m.GUID); kit != nil && kit.GetPassenger(0) == 0 {
+				if kit := s.getVehicleKit(ICMapID, m.InstanceID, m.GUID); kit != nil && !s.vehiclePassengerLive(ICMapID, m.InstanceID, kit.GetPassenger(0)) {
 					s.delICBGCreature(ctx, ic, slot)
 				}
 			}

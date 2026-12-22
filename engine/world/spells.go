@@ -44219,6 +44219,15 @@ func (s *session) applyMountedDisplay(ctx context.Context, aura *activeAura) {
 				if kit := s.server.createVehicleKit(s.player.Map, s.player.InstanceID, s.playerGUID, vehicleID, entry, true); kit != nil {
 					s.sendPlayerVehicleData(vehicleID)
 					s.sendCancelExpectedRideVehicleAura()
+					// Vehicle ctor flag arm (Vehicle.cpp:52-55): set
+					// UNIT_NPC_FLAG_PLAYER_VEHICLE from the usable
+					// seat count at kit creation, as the other
+					// player-kit sites do. The accessory install's
+					// tail sync only runs when accessory rows exist
+					// (installVehicleAccessoriesFromOrigin returns
+					// early on an empty list), so a mount vehicle
+					// without accessories never raised the flag.
+					s.setPlayerVehicleNPCFlag(kit)
 					s.server.installPlayerVehicleAccessories(ctx, s, kit)
 				}
 			}

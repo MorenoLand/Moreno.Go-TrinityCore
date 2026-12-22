@@ -208,11 +208,19 @@ func (v *VehicleKit) GetPassenger(seatID int8) uint64 {
 
 // GetSeatForPassenger locates the seat and metadata for the given passenger GUID.
 // Reference: Vehicle::GetSeatForPassenger (Vehicle.cpp:646-653).
+// The scan runs in seat-id order, the C++ SeatMap (std::map) order:
+// a GUID duplicated across seats by a stale entry resolves to the
+// lowest seat, where a Go map range would pick at random.
 func (v *VehicleKit) GetSeatForPassenger(passengerGUID uint64) (int8, *wotlk.VehicleSeatEntry, *VehicleSeatAddon) {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	for id, s := range v.Seats {
-		if !s.IsEmpty() && s.Passenger.GUID == passengerGUID {
+	ids := make([]int8, 0, len(v.Seats))
+	for id := range v.Seats {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if s := v.Seats[id]; s != nil && !s.IsEmpty() && s.Passenger.GUID == passengerGUID {
 			return id, s.SeatInfo, s.SeatAddon
 		}
 	}
@@ -221,15 +229,37 @@ func (v *VehicleKit) GetSeatForPassenger(passengerGUID uint64) (int8, *wotlk.Veh
 
 // GetSeatAddonForSeatOfPassenger returns seat addon data for a passenger.
 // Reference: Vehicle::GetSeatAddonForSeatOfPassenger (Vehicle.cpp:360-367).
+// Seat-id order, as GetSeatForPassenger above.
 func (v *VehicleKit) GetSeatAddonForSeatOfPassenger(passengerGUID uint64) *VehicleSeatAddon {
 	v.mu.RLock()
 	defer v.mu.RUnlock()
-	for _, s := range v.Seats {
-		if !s.IsEmpty() && s.Passenger.GUID == passengerGUID {
+	ids := make([]int8, 0, len(v.Seats))
+	for id := range v.Seats {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	for _, id := range ids {
+		if s := v.Seats[id]; s != nil && !s.IsEmpty() && s.Passenger.GUID == passengerGUID {
 			return s.SeatAddon
 		}
 	}
 	return nil
+}
+
+// vehiclePassengerLive is the ObjectAccessor::GetUnit half of
+// Vehicle::GetPassenger (Vehicle.cpp:296-303): the seat GUID counts
+// as a passenger only while the unit is in the base's map/instance.
+// A stale seat (passenger left without an exit leg) reads empty to
+// C++ callers gating on GetPassenger, where the raw GUID would keep
+// the seat occupied forever.
+func (s *Server) vehiclePassengerLive(mapID, instanceID uint32, passengerGUID uint64) bool {
+	if s == nil || passengerGUID == 0 {
+		return false
+	}
+	if sess := s.findSessionByGUID(passengerGUID); sess != nil && sess.player != nil {
+		return sess.player.Map == mapID && sess.player.InstanceID == instanceID
+	}
+	return s.findCreatureMotion(mapID, instanceID, passengerGUID) != nil
 }
 
 // vehicleSeatAddonForPassenger returns the seat addon for a passenger seated on
@@ -627,6 +657,31 @@ func (s *Server) createVehicleKit(mapID, instanceID uint32, vehicleGUID uint64, 
 
 	key := vehicleKitKey{MapID: mapID, InstanceID: instanceID, GUID: vehicleGUID}
 
+	// A base that already carries a kit keeps it. C++ CreateVehicleKit
+	// (Unit.cpp:12053) overwrites m_vehicleKit and leaks the old
+	// Vehicle with its passengers still seated in it; Go passengers
+	// resolve their base GUID to whatever kit the maps hold, so
+	// clobbering here would strand their VehicleGUID stamps on a
+	// fresh empty kit (seats vacant, exit legs finding nothing). The
+	// guarded call sites (Mount, login restore, debug summon) already
+	// skip creation when a kit exists, and the Lua CreateVehicleKit
+	// twin removes the old kit first; returning the existing kit
+	// extends that twin to the unguarded sites (SetVehicle aura
+	// re-apply, fresh-motion materialization over a surviving kit).
+	// The scan mirrors getVehicleKit's resolution: same instance on
+	// any map, plus the player GUID map.
+	if existing := s.instanceVehicleKits[key]; existing != nil {
+		return existing
+	}
+	if existing := s.vehicleKits[vehicleGUID]; existing != nil {
+		return existing
+	}
+	for k, existing := range s.instanceVehicleKits {
+		if k.GUID == vehicleGUID && k.InstanceID == instanceID && existing != nil {
+			return existing
+		}
+	}
+
 	kit := &VehicleKit{
 		VehicleGUID:   vehicleGUID,
 		VehicleID:     vehicleID,
@@ -946,11 +1001,9 @@ func applyVehicleDisplayPower(motion *creatureMotion, kit *VehicleKit) {
 // modes — the rows dedupe and the root is re-armed after the
 // JustRespawned clear. The InstallAllAccessories half of Reset is not
 // repeated here: at first spawn no passengers exist yet and the install
-// rides the step sync (syncCreatureVehiclePassengers), and on evade it
-// rides resetVehicleKitOnReachHome; on respawn the kit and its seated
-// accessories persist in Go (no removeVehicleKit on death), so there is
-// nothing to reinstall — the remove+reinstall fate of a despawned
-// accessory is an open follow-up, not a blind port. The OnReset script
+// rides the step sync (syncCreatureVehiclePassengers), on evade it
+// rides resetVehicleKitOnReachHome, and on respawn
+// resetVehicleKitOnRespawn ejects and reinstalls fresh. The OnReset script
 // hook has no Eluna event (VehicleEvents 3 is UNUSED) and no C++
 // VehicleScript implementor, so it is vacuous.
 func (s *Server) applyVehicleImmunities(motion *creatureMotion) {
@@ -1164,6 +1217,33 @@ func (s *Server) removeVehicleKit(mapID, instanceID uint32, vehicleGUID uint64) 
 	s.removeVehicleKitWithBase(mapID, instanceID, vehicleGUID, nil)
 }
 
+// findVehicleBaseMotion resolves a vehicle base's creature motion for
+// the Uninstall hook fires: the kit key first, then the same instance
+// on any map. C++ always holds the live base object (Vehicle::_me),
+// but a base that teleported after kit creation leaves the kit keyed
+// on the origin map while its motion lives elsewhere, and the exact-
+// key lookup then silently drops OnUninstall/OnRemovePassenger. The
+// instance must still match, as in getVehicleKit's fallback.
+func (s *Server) findVehicleBaseMotion(mapID, instanceID uint32, vehicleGUID uint64) *creatureMotion {
+	if s == nil || vehicleGUID == 0 {
+		return nil
+	}
+	if motion := s.findCreatureMotion(mapID, instanceID, vehicleGUID); motion != nil {
+		return motion
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	for key, motions := range s.instanceCreatureMotion {
+		if key.InstanceID != instanceID {
+			continue
+		}
+		if motion := motions[vehicleGUID]; motion != nil && motion.InstanceID == instanceID {
+			return motion
+		}
+	}
+	return nil
+}
+
 // removeVehicleKitWithBase is removeVehicleKit for a base whose motion
 // is already deleted (despawnCreatureMotion, pruneCreatureMotion,
 // despawnVehicleMotion). C++ still fires OnRemovePassenger there:
@@ -1203,6 +1283,15 @@ func (s *Server) removeVehicleKitWithBase(mapID, instanceID uint32, vehicleGUID 
 	if already {
 		return
 	}
+	if kit.IsPlayer {
+		// A player base has no creature motion: a departing motion
+		// passed for a player kit can only be a caller mixup, and
+		// the departing-base arm would fire OnRemovePassenger on
+		// that creature and skip the session aura strip. C++
+		// Uninstall's TYPEID_UNIT gates keep player bases on the
+		// live-base path; normalize to it.
+		base = nil
+	}
 	// Vehicle::Uninstall (Vehicle.cpp:120) -> RemoveAllPassengers
 	// (Vehicle.cpp:231-257): the CONTROL_VEHICLE auras on the base go
 	// first and their remove legs exit the aura-boarded passengers;
@@ -1222,13 +1311,40 @@ func (s *Server) removeVehicleKitWithBase(mapID, instanceID uint32, vehicleGUID 
 		s.exitCreatureVehiclePassengers(mapID, instanceID, kit, false, base)
 		s.stripVehicleControlAuras(mapID, instanceID, vehicleGUID)
 	}
+	// Vehicle::~Vehicle (Vehicle.cpp:60-65) asserts every seat is
+	// empty once Uninstall has run. The sweep above is a snapshot
+	// and its live-base player arm delegates to exitVehicle, which
+	// early-returns on an unstamped passenger (VehicleGUID already
+	// 0) without freeing the seat — enforce the invariant here:
+	// any seat still occupied is force-cleared, with the
+	// OnRemovePassenger fire the exit leg skipped, so the kit
+	// never deregisters occupied.
+	for _, guid := range kit.seatedPassengerGUIDs() {
+		seatID, _, _, ok := kit.RemovePassenger(guid)
+		if !ok || kit.IsPlayer {
+			continue
+		}
+		baseMotion := s.findVehicleBaseMotion(mapID, instanceID, vehicleGUID)
+		if baseMotion == nil {
+			baseMotion = base
+		}
+		if baseMotion == nil {
+			continue
+		}
+		s.smartPassengerBoarded(context.Background(), baseMotion, guid, seatID, false)
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil {
+			s.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.luaMotionCreature(baseMotion), sess.luaPlayer())
+		} else if motion := s.findCreatureMotion(mapID, instanceID, guid); motion != nil {
+			s.triggerVehicleEvent(scripting.VehicleEventOnRemovePassenger, s.luaMotionCreature(baseMotion), s.luaMotionCreature(motion))
+		}
+	}
 	// Vehicle::Uninstall (Vehicle.cpp:122-124) fires OnUninstall for
 	// creature bases after RemoveAllPassengers; a player base stays
 	// silent per the TYPEID_UNIT gate. The departing motion stands in
 	// for the base object on despawn/prune, as C++ fires the hook
 	// while the base is still in the world.
 	if !kit.IsPlayer {
-		baseMotion := s.findCreatureMotion(mapID, instanceID, vehicleGUID)
+		baseMotion := s.findVehicleBaseMotion(mapID, instanceID, vehicleGUID)
 		if baseMotion == nil {
 			baseMotion = base
 		}
@@ -1702,6 +1818,15 @@ func (s *Server) installVehicleAccessories(ctx context.Context, motion *creature
 	if s == nil || motion == nil || kit == nil {
 		return
 	}
+	// Vehicle::Reset (Vehicle.cpp:145-146) installs only while the
+	// base IsAlive. The step caller is health-gated, but the
+	// Lua-board and teleport syncs are not: a base killed before
+	// its first sync (or dead-spawned) must not take accessories
+	// on the corpse, and the latch stays unset so a later alive
+	// sync installs.
+	if motion.Health <= 0 {
+		return
+	}
 	s.installVehicleAccessoriesFromOrigin(ctx, s.summonOriginFromMotion(motion), motion.GUID, vehicleSpawnID(motion), motion.X, motion.Y, motion.Z, motion.Orientation, kit)
 }
 
@@ -1852,8 +1977,9 @@ func (s *Server) unsummonEjectedVehicleAccessory(motion *creatureMotion, wasAcce
 	})
 }
 
-// resetVehicleKitOnRespawn bridges the InstallAllAccessories(false) half of
-// the respawn Vehicle::Reset (Creature::Respawn re-inits the AI;
+// resetVehicleKitOnRespawn bridges the respawn Vehicle::Reset
+// (ApplyAllImmunities, then the InstallAllAccessories(false) half;
+// Creature::Respawn re-inits the AI;
 // AIM_Initialize (Creature.cpp:1085) / JustAppeared tick (Creature.cpp:699-704)
 // run Reset, which first removes all passengers then installs every template
 // accessory). InstallAllAccessories(false) (Vehicle.cpp:84-100) ejects EVERY
@@ -1884,7 +2010,16 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		return
 	}
 	kit := s.getVehicleKit(motion.Map, motion.InstanceID, motion.GUID)
-	if kit == nil || motion.Health <= 0 {
+	if kit == nil {
+		return
+	}
+	// Vehicle::Reset (Vehicle.cpp:137-148) applies immunities first,
+	// unconditionally, and only then InstallAllAccessories while
+	// alive — the fireCreatureSpawned re-apply runs after this eject/
+	// reinstall, so arm them here in C++ order (rows dedupe, the root
+	// re-arms; the later re-apply is a no-op).
+	s.applyVehicleImmunities(motion)
+	if motion.Health <= 0 {
 		return
 	}
 	// No early return on an empty accessory list: InstallAllAccessories
@@ -2840,7 +2975,7 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 	// the base is still in the world.
 	var vehicleObj *scripting.Object
 	var baseMotion *creatureMotion
-	if base := s.findCreatureMotion(mapID, instanceID, kit.VehicleGUID); base != nil {
+	if base := s.findVehicleBaseMotion(mapID, instanceID, kit.VehicleGUID); base != nil {
 		baseMotion = base
 		vehicleObj = s.luaMotionCreature(base)
 	} else if departingBase != nil {
@@ -3074,6 +3209,11 @@ func (s *Server) syncCreatureVehiclePassengers(motion *creatureMotion) {
 	// base enters the world; Go kits materialize without an AddToWorld
 	// twin, so the first passenger sync — which every vehicle base's step
 	// path funnels through, after motionMu is released — fires it once.
+	// C++ order is AIM_Initialize -> Reset -> InstallAllAccessories
+	// (Creature.cpp:1084-1085) before Install (Creature.cpp:297-298), so
+	// the accessories install first and OnInstall observes them seated;
+	// the latch is claimed before the install so a concurrent sync
+	// cannot double-fire.
 	fireInstall := false
 	kit.mu.Lock()
 	if !kit.InstallEventFired {
@@ -3081,10 +3221,10 @@ func (s *Server) syncCreatureVehiclePassengers(motion *creatureMotion) {
 		fireInstall = true
 	}
 	kit.mu.Unlock()
+	s.installVehicleAccessories(context.Background(), motion, kit)
 	if fireInstall {
 		s.triggerVehicleEvent(scripting.VehicleEventOnInstall, s.luaMotionCreature(motion))
 	}
-	s.installVehicleAccessories(context.Background(), motion, kit)
 	kit.setPosition(motion.X, motion.Y, motion.Z, motion.Orientation)
 	s.relocatePassengers(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.Orientation)
 }

@@ -4169,6 +4169,11 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 		}
 	}
 	enteredCombat := false
+	// Set when the DB fallback below materializes a fresh vehicle
+	// kit: AIM_Initialize Reset (Creature.cpp:1085) arms
+	// ApplyAllImmunities at spawn, but that helper takes motionMu
+	// itself, so it runs after this function's unlocks.
+	var freshVehicleMotion *creatureMotion
 	guid := uint32(creatureGUID & 0x00FFFFFF)
 	entry := uint32((creatureGUID >> 24) & 0x00FFFFFF)
 	stdKey := creatureWorldGUID(guid, entry)
@@ -4294,6 +4299,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 					if kit := s.createVehicleKit(motion.Map, instanceID, creatureGUID, st.VehicleID, entry, false); kit != nil {
 						s.applyVehicleCtorNPCFlag(motion, kit)
 						applyVehicleDisplayPower(motion, kit)
+						freshVehicleMotion = motion
 					}
 				}
 			}
@@ -4311,10 +4317,16 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 		// their backstop.
 		if isCreaturePassive(motion) && !fromAttack {
 			s.motionMu.Unlock()
+			if freshVehicleMotion != nil {
+				s.applyVehicleImmunities(freshVehicleMotion)
+			}
 			return
 		}
 		if motion.Evading {
 			s.motionMu.Unlock()
+			if freshVehicleMotion != nil {
+				s.applyVehicleImmunities(freshVehicleMotion)
+			}
 			return
 		}
 		// CombatManager::CanBeginCombat (CombatManager.cpp:31-65): the
@@ -4330,6 +4342,9 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 		}
 		if !s.canBeginCombatWith(motion, playerGUID, playerSess, attackerVM) {
 			s.motionMu.Unlock()
+			if freshVehicleMotion != nil {
+				s.applyVehicleImmunities(freshVehicleMotion)
+			}
 			return
 		}
 		if motion.ThreatMgr == nil {
@@ -4397,6 +4412,9 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 	fireMotion := motion
 	firePlayerGUID := playerGUID
 	s.motionMu.Unlock()
+	if freshVehicleMotion != nil {
+		s.applyVehicleImmunities(freshVehicleMotion)
+	}
 	// CreatureGroup::MemberEngagingTarget (CreatureGroups.cpp:226-255) via
 	// Creature::AtEngage (Creature.cpp:3431-3453): formation assists fire on
 	// fresh engages only (enteredCombat) — in C++ they ride AtEngage, not

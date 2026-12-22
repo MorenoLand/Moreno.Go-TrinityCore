@@ -88,6 +88,14 @@ func (s *Server) luaVehicleObject(mapID, instanceID uint32, baseGUID uint64) *sc
 		if passengerGUID == 0 {
 			return []any{nil}, nil
 		}
+		// Vehicle::GetPassenger (Vehicle.cpp:296-303) resolves through
+		// ObjectAccessor::GetUnit on the base's map: a passenger no
+		// longer in that map/instance (stale seat) reads nil, where
+		// luaUnitObjectForGUID's player arm resolves a session on any
+		// map.
+		if !s.vehiclePassengerLive(effMap, effInstance, passengerGUID) {
+			return []any{nil}, nil
+		}
 		return []any{s.luaUnitObjectForGUID(effMap, effInstance, passengerGUID)}, nil
 	}
 	methods["IsOnBoard"] = func(_ context.Context, args []any) ([]any, error) {

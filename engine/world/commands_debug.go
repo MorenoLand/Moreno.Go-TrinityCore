@@ -2064,6 +2064,12 @@ func (s *session) handleDebugSpawnVehicle(ctx context.Context, args []string) bo
 		// value — the spawn sites ride applyVehicleCtorNPCFlag under
 		// motionMu; this command holds no lock, so the sync helper.
 		s.server.syncVehicleBaseNPCFlag(summoned.Map, summoned.InstanceID, summoned.GUID)
+		// AIM_Initialize Reset (Creature.cpp:1085) arms
+		// ApplyAllImmunities on the fresh kit, as at spawn
+		// materialization; without it a debug-summoned vehicle
+		// carried no knockback/mechanical immunities and no root
+		// until evade/respawn.
+		s.server.applyVehicleImmunities(summoned)
 	}
 	return true
 }

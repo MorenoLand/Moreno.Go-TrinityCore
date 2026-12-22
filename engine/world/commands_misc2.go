@@ -2115,6 +2115,12 @@ func (s *Server) respawnCreatureNow(ctx context.Context, motion *creatureMotion,
 	// re-triggers proximity sighting until something else moves.
 	s.updateUnitVisibility(ctx, broadcastMap, broadcastInstance, rawGUID, hx, hy, false)
 	if motion != nil {
+		// Creature::Respawn re-inits the AI, whose Reset runs the
+		// vehicle kit Reset(false): eject all passengers and
+		// reinstall every accessory fresh, as the kill.go respawn
+		// paths do — a GM .respawn left seated passengers and
+		// stale accessories untouched.
+		s.resetVehicleKitOnRespawn(ctx, motion)
 		// Creature::setDeathState JUST_RESPAWNED (Creature.cpp:2152)
 		// re-runs LoadCreaturesAddon inside setDeathState, ahead of
 		// ai->Reset() and the JustAppeared trigger.
