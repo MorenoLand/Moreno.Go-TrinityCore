@@ -2736,13 +2736,14 @@ func (s *session) loadExploredZones(ctx context.Context) {
 		"SELECT COALESCE(exploredZones, '') FROM characters WHERE guid = ?", s.playerGUID).Scan(&serialized); err != nil {
 		return
 	}
-	if serialized == "" {
+	// Object::_LoadIntoDataField (Object.cpp:595-613): a token count
+	// other than PLAYER_EXPLORED_ZONES_SIZE loads nothing at all; a
+	// bad token stops the load with earlier words already applied.
+	fields := strings.Fields(serialized)
+	if len(fields) != playerExploredZonesCount {
 		return
 	}
-	for i, field := range strings.Fields(serialized) {
-		if i >= playerExploredZonesCount {
-			return
-		}
+	for i, field := range fields {
 		value, err := strconv.ParseUint(field, 10, 32)
 		if err != nil {
 			return

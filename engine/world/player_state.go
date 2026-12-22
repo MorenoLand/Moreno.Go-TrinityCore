@@ -4052,9 +4052,16 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 		state.ChosenTitle = uint32(chosenTitle)
 	}
 	if knownTitlesStr.Valid && knownTitlesStr.String != "" {
+		// Object::_LoadIntoDataField (Object.cpp:595-613) with
+		// KNOWN_TITLES_SIZE*2 words: a wrong token count loads
+		// nothing; a bad token stops with earlier words applied.
 		parts := strings.Fields(knownTitlesStr.String)
-		for i := 0; i < len(parts) && i < 6; i++ {
-			if val, err := strconv.ParseUint(parts[i], 10, 32); err == nil {
+		if len(parts) == len(state.KnownTitles) {
+			for i, part := range parts {
+				val, err := strconv.ParseUint(part, 10, 32)
+				if err != nil {
+					break
+				}
 				state.KnownTitles[i] = uint32(val)
 			}
 		}

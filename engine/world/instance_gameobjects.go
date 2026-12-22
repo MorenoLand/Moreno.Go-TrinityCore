@@ -1037,6 +1037,27 @@ func (s *Server) broadcastGameObjectValuesUpdateInInstance(mapID, instanceID uin
 	if s == nil || len(fields) == 0 {
 		return
 	}
+	if _, ok := fields[gameObjectDynamic]; !ok {
+		// GAMEOBJECT_DYNAMIC is UF_FLAG_DYNAMIC: BuildValuesUpdate's
+		// _fieldNotifyFlags leg (Object.cpp:496) rides it in every
+		// values block, changed or not. The non-transport value is
+		// the create block's 0xFFFF0000 (pathProgress -1, dynFlags
+		// 0); a transport's progress word is not resolvable from
+		// the live state, so transport types keep the caller's map.
+		force := true
+		if st := s.gameObjectState(mapID, instanceID, guid); st != nil &&
+			(st.Type == GameObjectTypeTransport || st.Type == GameObjectTypeMOTransport) {
+			force = false
+		}
+		if force {
+			copied := make(map[int]uint32, len(fields)+1)
+			for index, value := range fields {
+				copied[index] = value
+			}
+			copied[gameObjectDynamic] = 0xFFFF0000
+			fields = copied
+		}
+	}
 	values := make([]uint32, gameObjectValuesCount)
 	mask := protocol.NewUpdateMask(gameObjectValuesCount)
 	for index, value := range fields {
