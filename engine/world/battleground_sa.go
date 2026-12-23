@@ -3,7 +3,6 @@ package world
 import (
 	"context"
 	"fmt"
-	"math"
 	"math/rand"
 	"sync"
 	"time"
@@ -604,7 +603,7 @@ func (s *Server) DamageGate(mapID uint32, gateID uint8, damage uint32, attacker 
 				rewardHonor = sa.Gates[SAGateRed].State != SAGateDestroyed
 			}
 			if rewardHonor {
-				honor := uint32(math.Ceil(float64(min(bgMaxLevelForMap(s, mapID), 80)) * 1.55))
+				honor := honorAtLevel(uint32(min(bgMaxLevelForMap(s, mapID), 80)), 1)
 				if honor > 0 {
 					attacker.rewardHonorPoints(context.Background(), honor)
 				}

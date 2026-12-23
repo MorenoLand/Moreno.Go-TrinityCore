@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"math"
 	"strings"
 	"time"
 
@@ -264,7 +263,7 @@ func (t *session) rewardHonorPoints(ctx context.Context, amount uint32) {
 	if amount == 0 {
 		return
 	}
-	honor := int32(float64(amount) * t.honorRate())
+	honor := int32(float32(amount) * float32(t.honorRate()))
 	t.grantHonor(ctx, honor, 0, 0)
 }
 
@@ -314,7 +313,7 @@ func (s *session) rewardHonorKill(ctx context.Context, victim *session) {
 	default:
 		victimGUID = 0
 	}
-	honorF := math.Ceil(1.55 * float64(killerLevel) * float64(victimLevel-killerGrey) / float64(killerLevel-killerGrey))
+	honorF := honorableKillHonor(killerLevel, killerGrey, victimLevel)
 	// ApplyModUInt32Value(PLAYER_FIELD_KILLS, 1, true) (Player.cpp:6939)
 	// increments the whole packed field, so today's half carries into
 	// yesterday's at 65536 rather than saturating.
@@ -337,9 +336,7 @@ func (s *session) rewardHonorKill(ctx context.Context, victim *session) {
 	s.updateAchievementCriteriaWithTarget(criteriaTypeSpecialPvPKill, 0, 1, victim)
 	// Non-stacking honor-gain aura modifier (Player.cpp:6983) then the world
 	// honor rate (Player.cpp:6986).
-	honorF *= 1 + float64(s.maxPositiveAuraModifier(spellAuraModHonorGainPct))/100
-	honorF *= s.honorRate()
-	s.grantHonor(ctx, int32(honorF), victimGUID, victimRank)
+	s.grantHonor(ctx, s.foldKillHonor(honorF, 1), victimGUID, victimRank)
 }
 
 // grantHonor is the shared tail of Player::RewardHonor (Player.cpp:6988-7022):
@@ -388,10 +385,9 @@ func (t *session) grantHonor(ctx context.Context, honor int32, victimGUID uint64
 
 // racialLeaderHonorEligible mirrors the head of the creature-victim arm of
 // Player::RewardHonor (Player.cpp:6980-6985): the victim must be a racial
-// leader without SPELL_AURA_NO_PVP_CREDIT, and the kill must be off
-// battlegrounds (KillRewarder skips the honor arm on BG maps).
-func (s *session) racialLeaderHonorEligible(ctx context.Context, target combatTarget, creatureEntry uint32, onBattleground bool) bool {
-	if s == nil || s.server == nil || onBattleground || creatureEntry == 0 {
+// leader without SPELL_AURA_NO_PVP_CREDIT.
+func (s *session) racialLeaderHonorEligible(ctx context.Context, target combatTarget, creatureEntry uint32) bool {
+	if s == nil || s.server == nil || creatureEntry == 0 {
 		return false
 	}
 	return s.server.creatureIsRacialLeader(ctx, creatureEntry) &&
@@ -413,22 +409,15 @@ func (t *session) grantRacialLeaderHonor(ctx context.Context, victimGUID uint64,
 		return
 	}
 	t.updateHonorFields()
-	honorF := 100.0
-	if groupCount > 1 {
-		honorF /= float64(groupCount)
-	}
-	honorF *= 1 + float64(t.maxPositiveAuraModifier(spellAuraModHonorGainPct))/100
-	honorF *= t.honorRate()
-	t.grantHonor(ctx, int32(honorF), victimGUID, 19)
+	t.grantHonor(ctx, t.foldKillHonor(100, groupCount), victimGUID, 19)
 }
 
 // botHonorVictim resolves the npcbot honor arm's victim motion
 // (Player.cpp:6950): an IsNPCBot creature that is not a temp bot
 // (IsTempBot, Creature.cpp:3735 — blademaster mirror images grant
-// no honor), without SPELL_AURA_NO_PVP_CREDIT, off battlegrounds
-// (KillRewarder skips the honor arm on BG maps). Nil otherwise.
-func (s *session) botHonorVictim(target combatTarget, onBattleground bool) *creatureMotion {
-	if s == nil || s.server == nil || onBattleground {
+// no honor), without SPELL_AURA_NO_PVP_CREDIT. Nil otherwise.
+func (s *session) botHonorVictim(target combatTarget) *creatureMotion {
+	if s == nil || s.server == nil {
 		return nil
 	}
 	motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)
@@ -477,13 +466,8 @@ func (t *session) grantBotHonor(ctx context.Context, target combatTarget, motion
 		return
 	}
 	t.updateHonorFields()
-	honorF := math.Ceil(1.55 * float64(killerLevel) * float64(victimLevel-killerGrey) / float64(killerLevel-killerGrey))
-	if groupCount > 1 {
-		honorF /= float64(groupCount)
-	}
-	honorF *= 1 + float64(t.maxPositiveAuraModifier(spellAuraModHonorGainPct))/100
-	honorF *= t.honorRate()
-	t.grantHonor(ctx, int32(honorF), 0, 0)
+	honorF := honorableKillHonor(killerLevel, killerGrey, victimLevel)
+	t.grantHonor(ctx, t.foldKillHonor(honorF, groupCount), 0, 0)
 }
 
 // sendPVPCredit writes SMSG_PVP_CREDIT (Player.cpp:6993): uint32 honor,

@@ -1496,6 +1496,7 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 				// UNIT_FLAG_SKINNABLE so the insignia can be removed;
 				// buildPlayerRepop already clears it at repop.
 				s.player.UnitFlags |= unitFlagSkinnable
+				killer.rewardBattlegroundKillXP(ctx, s)
 			}
 			wsgMap := s.server.carriedWSGMap(s.playerGUID)
 			if wsgMap == 0 {

@@ -2715,14 +2715,14 @@ func (s *session) readSeedSrcPosition() protocol.SpellTargetLocation {
 // (DBCStores.cpp:727-735): only Outland (530) and Northrend (571) consult
 // WorldMapArea, keyed by zone; the row's DisplayMapID wins when non-negative,
 // else its MapID. Every other map is its own virtual map.
-func (s *session) virtualMapForMapAndZone(mapID, zoneID uint32) uint32 {
+func (s *Server) virtualMapForMapAndZone(mapID, zoneID uint32) uint32 {
 	if mapID != 530 && mapID != 571 {
 		return mapID
 	}
-	if s == nil || s.server == nil || s.server.Data == nil {
+	if s == nil || s.Data == nil {
 		return mapID
 	}
-	if wma, found, err := s.server.Data.WorldMapArea(zoneID); err == nil && found {
+	if wma, found, err := s.Data.WorldMapArea(zoneID); err == nil && found {
 		if wma.DisplayMapID >= 0 {
 			return uint32(wma.DisplayMapID)
 		}
@@ -2735,7 +2735,7 @@ func (s *session) virtualMapForMapAndZone(mapID, zoneID uint32) uint32 {
 // Northrend (virtual map 571) gates flight, on the Cold Weather Flying
 // spell (54197) — unless the spell ignores the restriction.
 func (s *session) canFlyInZone(mapID, zoneID uint32, spell wotlk.Spell) bool {
-	if s.virtualMapForMapAndZone(mapID, zoneID) == 571 && spell.AttributesEx7&spellAttr7IgnoreColdWeatherFlying == 0 {
+	if s.server.virtualMapForMapAndZone(mapID, zoneID) == 571 && spell.AttributesEx7&spellAttr7IgnoreColdWeatherFlying == 0 {
 		return playerHasSpell(s.player, 54197)
 	}
 	return true
@@ -2778,7 +2778,7 @@ func (s *session) checkLocationOutlandContinent(mapID, zoneID uint32) bool {
 	if s == nil || s.server == nil || s.server.Data == nil {
 		return true
 	}
-	entry, found, err := s.server.Data.Map(s.virtualMapForMapAndZone(mapID, zoneID))
+	entry, found, err := s.server.Data.Map(s.server.virtualMapForMapAndZone(mapID, zoneID))
 	if err != nil || !found {
 		return false
 	}
@@ -65968,10 +65968,7 @@ func (s *session) handleEffectAddHonor(ctx context.Context, spell wotlk.Spell, e
 			}
 		case damage <= 50:
 			if damage > 0 {
-				// Formulas.h:34-44: float32(level) * float32(1.55) * float32(damage)
-				// then ceil. float64 arithmetic yields +1 ceil off-by-ones
-				// at some level*damage pairs, so the float32 round-trip is kept.
-				honor = uint32(math.Ceil(float64(float32(targetSess.player.Level) * 1.55 * float32(damage))))
+				honor = honorAtLevel(uint32(targetSess.player.Level), float32(damage))
 			}
 		default:
 			if damage > 0 {

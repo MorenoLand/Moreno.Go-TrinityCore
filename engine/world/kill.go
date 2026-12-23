@@ -646,8 +646,8 @@ func (s *Server) xpForLevel(ctx context.Context, level uint32) uint32 {
 	return xpCurve[level]
 }
 
-// baseXPForLevel loads exploration_basexp (TC's _baseXPTable) for the kill
-// XP formula; falls back to the curve above when the table has no row.
+// baseXPForLevel loads exploration_basexp (TC's _baseXPTable) for the
+// exploration XP formula; falls back to the curve above when the table has no row.
 func (s *Server) baseXPForLevel(ctx context.Context, level uint32) uint32 {
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
 		return xpCurve[level]
@@ -723,12 +723,8 @@ func zeroDifference(playerLevel uint32) uint32 {
 	}
 }
 
-// killXPGain ports Formulas::XP::BaseGain for solo kills.
-func (s *Server) killXPGain(ctx context.Context, playerLevel, mobLevel uint32) uint32 {
-	baseExp := s.baseXPForLevel(ctx, mobLevel)
-	if baseExp == 0 {
-		return 0
-	}
+// killXPGain ports Formulas::XP::BaseGain; baseExp is the content-level constant (killContentBaseXP).
+func (s *Server) killXPGain(playerLevel, mobLevel, baseExp uint32) uint32 {
 	var gain uint32
 	if mobLevel >= playerLevel {
 		levelDiff := mobLevel - playerLevel
@@ -812,15 +808,19 @@ func (s *Server) adjustCreatureKillXP(ctx context.Context, target combatTarget, 
 	s.motionMu.Lock()
 	motion := s.findCreatureMotionLocked(target.Map, target.InstanceID, target.GUID)
 	isPetOrTotem := motion != nil && (motionIsPet(motion) || motion.IsTotem)
+	var damageReq, maxHealth uint32
+	if motion != nil {
+		damageReq, maxHealth = motion.PlayerDamageReq, motion.MaxHealth
+	}
 	s.motionMu.Unlock()
 	if isPetOrTotem {
 		return 0
 	}
 	multiplier := float32(1)
-	var isDungeon, isBattleground bool
+	isDungeon := false
 	if s.Data != nil {
 		if mapInfo, found, err := s.Data.Map(target.Map); err == nil && found {
-			isDungeon, isBattleground = mapInfo.IsDungeon(), mapInfo.IsBattleground()
+			isDungeon = mapInfo.IsDungeon()
 		}
 	}
 	if rank != 0 && rank != 4 { // CREATURE_ELITE_NORMAL=0, CREATURE_ELITE_RARE=4: isElite() (Creature.cpp:2344) excludes RARE
@@ -831,10 +831,11 @@ func (s *Server) adjustCreatureKillXP(ctx context.Context, target combatTarget, 
 		}
 	}
 	multiplier *= float32(experienceModifier)
-	if isBattleground {
-		multiplier *= float32(s.Config.XPRateBattlegroundKill)
-	} else {
-		multiplier *= float32(s.Config.XPRateKill)
+	multiplier *= float32(s.Config.XPRateKill)
+	// Formulas::XP::Gain (Formulas.h:192-193): a kill credited while
+	// players dealt under half the damage scales down linearly.
+	if damageReq != 0 && maxHealth != 0 {
+		multiplier *= 1 - float32(float32(2*float32(damageReq))/float32(maxHealth))
 	}
 	return uint32(float32(baseXP) * multiplier)
 }
@@ -942,20 +943,20 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 	if s == nil || s.server == nil || s.player == nil || mobLevel == 0 {
 		return
 	}
-	// Target map flags: shared by the group-rate gate and the racial-leader
-	// honor arm below.
-	targetMapIsDungeon, targetMapIsRaid, targetMapIsBattleground := false, false, false
+	// Target map flags: shared by the group-rate gate and the distance
+	// checks below. The isBattleGround argument is false for every
+	// Unit::Kill reward (Unit.cpp:11275), battleground maps included.
+	targetMapIsDungeon, targetMapIsRaid := false, false
 	if s.server.Data != nil {
 		if mapInfo, found, err := s.server.Data.Map(target.Map); err == nil && found {
-			targetMapIsDungeon, targetMapIsRaid, targetMapIsBattleground = mapInfo.IsDungeon(), mapInfo.IsRaid(), mapInfo.IsBattleground()
+			targetMapIsDungeon, targetMapIsRaid = mapInfo.IsDungeon(), mapInfo.IsRaid()
 		}
 	}
 	// KillRewarder (KillRewarder.cpp:78-86): the kill counts as PvP
 	// when the victim's charmer or owner is a player and it is not a
-	// vehicle. Off battlegrounds a PvP victim grants no XP,
-	// reputation or kill credit at all (_InitXP :121-129, _RewardPlayer
-	// :210-222, _RewardGroup :238) — the group rate, the dungeon rep
-	// rate and the rep loop below all sit behind that gate. Pets are
+	// vehicle. A PvP victim grants no XP, reputation or kill credit
+	// (_InitXP :121-129, _RewardPlayer :210-222), only the honor arm
+	// (_RewardHonor, :210-212), which a hired bot still pays. Pets are
 	// already excluded by both entry paths; the live case is
 	// player-owned non-pet creatures (charmed creatures, totems,
 	// guardians) killed by a raid group in a raid map.
@@ -969,20 +970,15 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 			victimIsPvP = true
 		}
 	}
-	if victimIsPvP && !targetMapIsBattleground {
-		return
-	}
-	// KillRewarder::_InitXP (KillRewarder.cpp:121-129): on battlegrounds
-	// the XP init is computed regardless of vehicle (the vehicle arm
-	// zeroes it only off battlegrounds); off battlegrounds a
-	// vehicle-mounted killer zeroes the XP init while honor, reputation
-	// and kill credit still fire.
-	vehicleNoXP := s.player.VehicleGUID != 0 && !targetMapIsBattleground
-	// KillRewarder::_RewardReputation (KillRewarder.cpp:179-184): skipped on
-	// battlegrounds and when the victim disables reputation gain
+	// KillRewarder::_InitXP (KillRewarder.cpp:121-129): a PvP victim or a
+	// vehicle-mounted killer zeroes the XP init; for the vehicle case
+	// honor, reputation and kill credit still fire.
+	noKillXP := victimIsPvP || s.player.VehicleGUID != 0
+	// KillRewarder::_RewardReputation (KillRewarder.cpp:179-184): skipped
+	// when the victim disables reputation gain
 	// (Creature::IsReputationGainDisabled, Creature.h:321).
 	var killRep *onkillReputation
-	if !targetMapIsBattleground && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+	if !victimIsPvP && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		repDisabled := false
 		if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {
 			s.server.motionMu.Lock()
@@ -993,10 +989,11 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 			killRep, _ = loadOnkillReputation(ctx, s.server.WorldStore.DB, creatureEntry)
 		}
 	}
+	contentBaseXP := s.server.killContentBaseXP(target.Map, target.X, target.Y, target.Z)
 	group := s.server.getGroup(s.groupID)
 	if group == nil {
-		if !vehicleNoXP {
-			baseXP := s.server.killXPGain(ctx, uint32(s.player.Level), mobLevel)
+		if !noKillXP {
+			baseXP := s.server.killXPGain(uint32(s.player.Level), mobLevel, contentBaseXP)
 			xp := s.server.adjustCreatureKillXP(ctx, target, creatureEntry, baseXP)
 			if xp > 0 {
 				xp = uint32(float32(xp) * s.experienceAuraMultiplier())
@@ -1010,9 +1007,9 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 		// npcbot honor arm (Player.cpp:6950) and the racial-leader
 		// arm also fire for solo kills; the arms are exclusive in
 		// C++ order.
-		if motion := s.botHonorVictim(target, targetMapIsBattleground); motion != nil {
+		if motion := s.botHonorVictim(target); motion != nil {
 			s.grantBotHonor(ctx, target, motion, 1)
-		} else if s.racialLeaderHonorEligible(ctx, target, creatureEntry, targetMapIsBattleground) {
+		} else if s.racialLeaderHonorEligible(ctx, target, creatureEntry) {
 			s.grantRacialLeaderHonor(ctx, target.GUID, 1)
 		}
 		// KillRewarder::_RewardReputation (KillRewarder.cpp:179-184,
@@ -1103,20 +1100,17 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 	// KillRewarder::_RewardGroup (KillRewarder.cpp:236-256): the honor arm
 	// runs even when the victim is gray for every member — a null
 	// _maxNotGrayMember still enters the reward loop off battlegrounds.
-	if motion := s.botHonorVictim(target, targetMapIsBattleground); motion != nil {
+	if motion := s.botHonorVictim(target); motion != nil {
 		for _, member := range recipients {
 			member.session.grantBotHonor(ctx, target, motion, count)
 		}
-	} else if s.racialLeaderHonorEligible(ctx, target, creatureEntry, targetMapIsBattleground) {
+	} else if s.racialLeaderHonorEligible(ctx, target, creatureEntry) {
 		for _, member := range recipients {
 			member.session.grantRacialLeaderHonor(ctx, target.GUID, count)
 		}
 	}
-	groupRate := float32(1)
-	if !targetMapIsBattleground {
-		groupRate = ResolveGroupXPRate(count, targetMapIsRaid && isRaidGroup)
-	}
-	if !vehicleNoXP {
+	groupRate := ResolveGroupXPRate(count, targetMapIsRaid && isRaidGroup)
+	if !noKillXP {
 		// KillRewarder::_RewardGroup (KillRewarder.cpp:227-237): the
 		// group reward proceeds off battlegrounds whenever _maxLevel
 		// is nonzero, even when the XP init is zero (gray victim or
@@ -1129,7 +1123,7 @@ func (s *session) rewardCreatureKillXP(ctx context.Context, target combatTarget,
 			return
 		}
 		if maxNonGrayLevel != 0 {
-			baseXP := s.server.killXPGain(ctx, maxNonGrayLevel, mobLevel)
+			baseXP := s.server.killXPGain(maxNonGrayLevel, mobLevel, contentBaseXP)
 			baseXP = s.server.adjustCreatureKillXP(ctx, target, creatureEntry, baseXP)
 			if baseXP != 0 {
 				for _, member := range recipients {
@@ -4015,7 +4009,7 @@ func (s *Server) processCreatureRespawns(ctx context.Context, now time.Time) {
 // log, sending SMSG_QUESTUPDATE_ADD_KILL per TC
 // Player::KilledMonster / SendQuestUpdateAddCreatureOrGo.
 func (s *session) creditPlayerKillQuest(ctx context.Context) {
-	if s == nil || s.player == nil || s.bgData.InstanceID != 0 || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return
 	}
 	for slot, entry := range s.player.QuestLog {
@@ -4062,8 +4056,8 @@ func (s *session) questAllowedInRaid(questType, flags uint32) bool {
 }
 
 // grantCreatureKillQuestCredit runs the KillRewarder kill-credit leg
-// (KillRewarder.cpp:183-191, 236-256): kill credit is skipped on
-// battleground maps (the _isBattleGround arm); solo, the killer is
+// (KillRewarder.cpp:183-191, 236-256): battleground maps credit too
+// (Unit::Kill passes isBattleGround false); solo, the killer is
 // credited directly; in a group every member at group reward distance
 // shares the credit (the killer is always in range), gated on
 // alive-or-no-corpse (Player::RewardPlayerAndGroupAtEvent,
@@ -4079,17 +4073,11 @@ func (s *session) grantCreatureKillQuestCredit(ctx context.Context, creatureEntr
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
-	if s.server.Data != nil {
-		if mapInfo, found, err := s.server.Data.Map(target.Map); err == nil && found && mapInfo.IsBattleground() {
-			return
-		}
-	}
 	// KillRewarder::_isPvP (KillRewarder.cpp:80-85): a victim whose
 	// charmer or owner is a player (charmed creature, guardian,
 	// totem — player-owned pets never reach the reward block) and
-	// which is not a vehicle grants no kill credit off battlegrounds
-	// (_RewardPlayer, KillRewarder.cpp:210-222; the battleground arm
-	// is already excluded above). The XP/reputation twin of this gate
+	// which is not a vehicle grants no kill credit (_RewardPlayer,
+	// KillRewarder.cpp:210-222). The XP/reputation twin of this gate
 	// lives in rewardCreatureKillXP; the owner test is the GUID type
 	// (ObjectGuid::IsPlayer), not session resolvability.
 	if motion := s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID); motion != nil {

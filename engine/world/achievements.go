@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -2459,8 +2458,7 @@ func (s *Server) rewardPlayerKillAtDeath(ctx context.Context, killer, victim *se
 	for _, member := range recipients {
 		// KillRewarder::_RewardPlayer (KillRewarder.cpp:210-212): the
 		// isBattleGround flag is false from Unit::Kill, so honor and
-		// player-kill quest credit run in battlegrounds too (the
-		// quest helper's own BG gate is a pre-existing Go delta).
+		// player-kill quest credit run in battlegrounds too.
 		if !member.isDeadOrGhost() {
 			member.rewardHonorKillGroup(ctx, victim, count)
 		}
@@ -2550,7 +2548,7 @@ func (s *session) rewardHonorKillGroup(ctx context.Context, victim *session, gro
 	default:
 		victimGUID = 0
 	}
-	honorF := math.Ceil(1.55 * float64(killerLevel) * float64(victimLevel-killerGrey) / float64(killerLevel-killerGrey))
+	honorF := honorableKillHonor(killerLevel, killerGrey, victimLevel)
 	// ApplyModUInt32Value(PLAYER_FIELD_KILLS, 1, true) (Player.cpp:6939)
 	// increments the whole packed field, so today's half carries into
 	// yesterday's at 65536 rather than saturating.
@@ -2567,12 +2565,7 @@ func (s *session) rewardHonorKillGroup(ctx context.Context, victim *session, gro
 	s.updateAchievementCriteria(criteriaTypeHKClass, uint32(victim.player.Class), 1)
 	s.updateAchievementCriteria(criteriaTypeHKRace, uint32(victim.player.Race), 1)
 	s.updateAchievementCriteriaWithTarget(criteriaTypeSpecialPvPKill, 0, 1, victim)
-	if groupCount > 1 {
-		honorF /= float64(groupCount)
-	}
-	honorF *= 1 + float64(s.maxPositiveAuraModifier(spellAuraModHonorGainPct))/100
-	honorF *= s.honorRate()
-	s.grantHonor(ctx, int32(honorF), victimGUID, victimRank)
+	s.grantHonor(ctx, s.foldKillHonor(honorF, groupCount), victimGUID, victimRank)
 }
 
 // exploreArea mirrors Player::CheckAreaExploreAndOutdoor (Player.cpp:6537): set

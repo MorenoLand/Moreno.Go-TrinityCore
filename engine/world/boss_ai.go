@@ -10375,7 +10375,7 @@ func (s *Server) creatureEffectAddHonor(ctx context.Context, m *creatureMotion, 
 		switch {
 		case damage <= 50:
 			if damage > 0 {
-				honor = uint32(math.Ceil(float64(float32(targetSess.player.Level) * 1.55 * float32(damage))))
+				honor = honorAtLevel(uint32(targetSess.player.Level), float32(damage))
 			}
 		default:
 			if damage > 0 {

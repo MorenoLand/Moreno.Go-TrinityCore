@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand"
 	"time"
 
@@ -285,9 +284,9 @@ func (s *session) sendBattlefieldList(bmGUID uint64, fromWhere uint8, bgTypeID u
 			winnerArena = cfg.BGRewardWinnerArenaLast
 			loserKills = cfg.BGRewardLoserHonorLast
 		}
-		winHonor = uint32(math.Ceil(float64(s.player.Level) * 1.55 * float64(winnerKills)))
+		winHonor = honorAtLevel(uint32(s.player.Level), float32(winnerKills))
 		winArena = winnerArena
-		lossHonor = uint32(math.Ceil(float64(s.player.Level) * 1.55 * float64(loserKills)))
+		lossHonor = honorAtLevel(uint32(s.player.Level), float32(loserKills))
 	}
 	buf := protocol.NewBuffer(64)
 	buf.WriteU64(bmGUID)
@@ -2836,7 +2835,7 @@ func (s *Server) rewardBGEndHonor(mapID, team uint32, kills uint32) {
 	if s == nil || kills == 0 {
 		return
 	}
-	honor := uint32(math.Ceil(float64(min(bgMaxLevelForMap(s, mapID), 80)) * 1.55 * float64(kills)))
+	honor := honorAtLevel(uint32(min(bgMaxLevelForMap(s, mapID), 80)), float32(kills))
 	if honor == 0 {
 		return
 	}
@@ -3050,7 +3049,7 @@ func (s *Server) endBattlegroundRoster(mapID, bgTypeID uint32, bgStatsID uint64,
 			if sess.randomBGWinner {
 				kills = cfg.BGRewardWinnerHonorLast
 			}
-			if honor := uint32(math.Ceil(float64(maxLevel) * 1.55 * float64(kills))); honor != 0 {
+			if honor := honorAtLevel(maxLevel, float32(kills)); honor != 0 {
 				sess.rewardHonorPoints(context.Background(), honor)
 			}
 			// Battleground::EndBattleground (Battleground.cpp:778-779):
@@ -3071,7 +3070,7 @@ func (s *Server) endBattlegroundRoster(mapID, bgTypeID uint32, bgStatsID uint64,
 			if sess.randomBGWinner {
 				kills = cfg.BGRewardLoserHonorLast
 			}
-			if honor := uint32(math.Ceil(float64(maxLevel) * 1.55 * float64(kills))); honor != 0 {
+			if honor := honorAtLevel(maxLevel, float32(kills)); honor != 0 {
 				sess.rewardHonorPoints(context.Background(), honor)
 			}
 		}
