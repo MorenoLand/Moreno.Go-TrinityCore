@@ -1355,6 +1355,29 @@ func (r *Runtime) TriggerInstanceEvent(ctx context.Context, mapID, instanceID ui
 	return append(mapValues, instanceValues...), err
 }
 
+// FreeInstanceID is Eluna::FreeInstanceId (LuaEngine.cpp:1303-1326),
+// reached from MapManager::FreeInstanceId (MapManager.cpp:373-381) when
+// an instance id is released for reuse: the per-instance bindings for
+// events 1..INSTANCE_EVENT_COUNT-1 are cleared so a recycled id does
+// not inherit the dead instance's hooks. The C++ loop also clears
+// MapEventBindings at key (event, instanceId), so map-level bindings
+// whose mapId equals the freed instanceId go too — preserved here.
+// The Go extension events (8, 9) sit outside the C++ loop and survive.
+func (r *Runtime) FreeInstanceID(instanceID uint32) {
+	if r == nil || instanceID == 0 {
+		return
+	}
+	mapKind := "map:" + strconv.FormatUint(uint64(instanceID), 10)
+	instanceKind := "instance:" + strconv.FormatUint(uint64(instanceID), 10)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.clearHooks(func(hook registeredHook) bool {
+		return (hook.Kind == mapKind || hook.Kind == instanceKind) &&
+			hook.Event >= InstanceEventOnInitialize &&
+			hook.Event <= InstanceEventOnCheckEncounterProgress
+	})
+}
+
 func (r *Runtime) TriggerMapEvent(ctx context.Context, mapID uint32, event int, args ...any) ([]any, error) {
 	return r.Trigger(ctx, "map:"+strconv.FormatUint(uint64(mapID), 10), event, append([]any{event}, args...)...)
 }

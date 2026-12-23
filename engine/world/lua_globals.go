@@ -59,16 +59,23 @@ func (s *Server) luaGameEventControl(eventID uint32, start, force bool) {
 	}
 }
 
-// luaMapByID is the MapProvider behind the Eluna GetMapById global: the
-// Map object for a known map row, nil when the row is missing (the C++
-// MapMgr::FindMap nullptr arm) or without a data store. The instance id is
-// carried on the object; Go has no per-instance map registry to check it
-// against, so an unknown instance still yields the map object.
+// luaMapByID is the MapProvider behind the Eluna GetMapById global:
+// MapMgr::FindMap (MapManager.cpp:133-143). Nil when the map row is
+// missing or without a data store; a non-instanceable map resolves only
+// at instanceId 0, an instanceable map only at a generated instance id
+// (never 0). Go has no per-instance map registry to check a nonzero
+// instance id against, so an unknown instance still yields the map
+// object (an empty-but-loaded C++ instance is indistinguishable from a
+// never-created one here).
 func (s *Server) luaMapByID(mapID, instanceID uint32) *scripting.Object {
 	if s == nil || s.Data == nil {
 		return nil
 	}
-	if _, found, err := s.Data.Map(mapID); err != nil || !found {
+	entry, found, err := s.Data.Map(mapID)
+	if err != nil || !found {
+		return nil
+	}
+	if entry.Instanceable() != (instanceID != 0) {
 		return nil
 	}
 	return scripting.NewMapObject(mapID, instanceID, s.mapLive(mapID, instanceID))

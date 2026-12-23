@@ -96,12 +96,13 @@ func (s *session) playerCannotEnterMap(ctx context.Context, mapID uint32) mapEnt
 	if s.isMapAdmissionGM() {
 		return check
 	}
-	// Player::Satisfy is looked up under the REQUESTED difficulty
-	// (MapManager.cpp:170: GetAccessRequirement(mapid, targetDifficulty)),
-	// not the downscaled one computed above — a downscaled map enforces its
-	// own difficulty's access row, and a row keyed to the normal difficulty
-	// must not gate heroic entry (or vice versa).
-	if !s.satisfiesMapAccessRequirement(ctx, mapID, uint32(requestedDifficulty)) {
+	// Player::Satisfy is looked up under the DOWNSCALED difficulty:
+	// GetDownscaledMapDifficultyData takes targetDifficulty by reference
+	// and rewrites it (DBCStores.cpp:808,828), so the
+	// GetAccessRequirement(mapid, targetDifficulty) at MapManager.cpp:170
+	// keys on the difficulty the map actually offers — a heroic setting
+	// on a normal-only dungeon enforces the normal access row.
+	if !s.satisfiesMapAccessRequirement(ctx, mapID, difficulty) {
 		check.Reason = mapEntryUnspecified
 		return check
 	}
@@ -286,9 +287,10 @@ func (s *session) satisfiesMapAccessRequirement(ctx context.Context, mapID, diff
 	// first and reports exactly one failure, by priority, when report=true:
 	// the quest text, the difficulty abort, the item message, the level
 	// message. A levelMax-only failure reports nothing. The caller passes
-	// the REQUESTED difficulty (MapManager.cpp:170 looks the requirement up
-	// under targetDifficulty, not the downscaled one), so a downscaled map
-	// enforces its own difficulty's row, not the normal row's.
+	// the DOWNSCALED difficulty (MapManager.cpp:170's targetDifficulty is
+	// rewritten by reference in GetDownscaledMapDifficultyData,
+	// DBCStores.cpp:828), so a downscaled map enforces the offered
+	// difficulty's row, not the requested one's.
 	var missingLevelMin uint8
 	levelMaxFailed := false
 	if !s.server.Config.InstanceIgnoreLevel {
@@ -416,11 +418,27 @@ func (s *session) withinInstanceEntryLimit(ctx context.Context, mapID, difficult
 	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return false
 	}
-	var boundInstance int64
-	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM character_instance AS ci
-		JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`, s.playerGUID, mapID, difficulty).Scan(&boundInstance)
+	// Player::GetInstanceSave (Player.cpp:19081-19092): the solo bind
+	// (extendState-filtered, GetBoundInstance :19067-19079) at the
+	// downscaled difficulty; absent or non-permanent, the group bind
+	// overrides it as the save whose id CheckInstanceCount exempts.
+	var boundInstance, boundPermanent int64
+	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id, ci.permanent FROM character_instance AS ci
+		JOIN instance AS i ON i.id = ci.instance WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? AND ci.extendState <> 0 LIMIT 1`, s.playerGUID, mapID, difficulty).Scan(&boundInstance, &boundPermanent)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) && !missingTable(err) {
 		return false
+	}
+	if err != nil || boundPermanent == 0 {
+		if group := s.server.findGroupByID(s.groupID); group != nil && group.DBID != 0 {
+			var groupInstance int64
+			groupErr := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT i.id FROM group_instance AS gi
+				JOIN instance AS i ON i.id = gi.instance WHERE gi.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`, group.DBID, mapID, difficulty).Scan(&groupInstance)
+			if groupErr == nil {
+				boundInstance = groupInstance
+			} else if !errors.Is(groupErr, sql.ErrNoRows) && !missingTable(groupErr) {
+				return false
+			}
+		}
 	}
 	// Player::Update (Player.cpp:1318-1326) erases expired instance reset
 	// times every tick, so CheckInstanceCount never counts them; nothing

@@ -623,6 +623,13 @@ func (s *Server) unloadInstanceRuntimeState(ctx context.Context, mapID, instance
 		mapObject := scripting.NewMapObject(mapID, instanceID, s.mapLive(mapID, instanceID))
 		_, _ = s.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventMapDestroy, mapObject)
 	}
+	// MapManager::FreeInstanceId's Eluna leg (MapManager.cpp:378-380):
+	// the id returns to the pool beside this unload (save deletion,
+	// InstanceSaveMgr.cpp:624), so its per-instance Lua bindings die
+	// here instead of leaking into the recycled id's next instance.
+	if s.Features != nil && s.Features.Scripts != nil {
+		s.Features.Scripts.FreeInstanceID(instanceID)
+	}
 }
 
 // sweepExpiredInstanceSaves mirrors the type-0 queue event of
