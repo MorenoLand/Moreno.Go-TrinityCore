@@ -1449,6 +1449,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadPools(ctx)
 	s.loadQuestPools(ctx)
 	s.initOutdoorPvP(ctx)
+	s.setupWGObjects(ctx)
 	s.loadSmartScripts(ctx)
 	s.loadSkillDiscovery(ctx)
 	s.initializeMailState(ctx)

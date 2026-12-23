@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"math/rand"
 	"slices"
@@ -213,38 +212,17 @@ const (
 	WGBuildingStateAllianceDestroyed uint8 = 9
 )
 
-// Building state calculation formula matching TrinityCore BfWGGameObjectBuilding:
-// Intact:    ALLIANCE_INTACT - (teamControl * 3) -> Alliance: 7, Horde: 4
-// Damaged:   ALLIANCE_DAMAGE - (teamControl * 3) -> Alliance: 8, Horde: 5
-// Destroyed: ALLIANCE_DESTROY - (teamControl * 3) -> Alliance: 9, Horde: 6
-func wgBuildingState(state uint8, teamControl uint32) uint8 {
-	if teamControl == WGTeamNeutral {
-		switch state {
-		case 1:
-			return WGBuildingStateNeutralDamaged
-		case 2:
-			return WGBuildingStateNeutralDestroyed
-		default:
-			return WGBuildingStateNeutralIntact
-		}
-	}
-	base := WGBuildingStateAllianceIntact
-	switch state {
-	case 1:
-		base = WGBuildingStateAllianceDamaged
-	case 2:
-		base = WGBuildingStateAllianceDestroyed
-	}
-	return base - uint8(teamControl*3)
-}
-
 // Workshop definition
 type wgWorkshopState struct {
-	ID          uint8
-	WorldState  uint32
-	BannerEntry uint32
-	TeamControl uint32 // WGTeamAlliance, WGTeamHorde, WGTeamNeutral
-	Name        string
+	ID                  uint8
+	WorldState          uint32
+	BannerEntry         uint32
+	TeamControl         uint32 // WGTeamAlliance, WGTeamHorde, WGTeamNeutral
+	State               uint8  // WintergraspWorkshop::_state
+	AllianceAttackText  uint8
+	AllianceCaptureText uint8
+	HordeAttackText     uint8
+	HordeCaptureText    uint8
 }
 
 // Graveyard definition: one entry per WGGraveyard row
@@ -262,44 +240,8 @@ type wgGraveyardState struct {
 	Name         string
 }
 
-// Tower definition
-type wgTowerState struct {
-	ID           uint8
-	Entry        uint32
-	WorldState   uint32
-	TeamControl  uint32
-	State        uint8 // 0: Intact, 1: Damaged, 2: Destroyed
-	IsSouthTower bool
-	Name         string
-}
-
-// Gate definition
-type wgGateState struct {
-	Entry      uint32
-	WorldState uint32
-	State      uint8 // 0: Intact, 1: Damaged, 2: Destroyed
-	Name       string
-}
-
-// wgWallState mirrors the BATTLEFIELD_WG_OBJECTTYPE_WALL entries of
-// WGGameObjectBuilding (BattlefieldWG.cpp:88-108): the 20 keep walls plus the
-// 3 walls with passage, in spawn-array order. Walls are defender-team buildings
-// with no tower warning texts; C++ emits their worldstates in the
-// BuildingsInZone block of FillInitialWorldStates ahead of the towers.
-type wgWallState struct {
-	Entry      uint32
-	WorldState uint32
-	State      uint8 // 0: Intact, 1: Damaged, 2: Destroyed
-}
-
-var wgWallBuildings = [][2]uint32{
-	{190219, 3749}, {190220, 3750}, {191795, 3764}, {191796, 3772},
-	{191799, 3762}, {191800, 3766}, {191801, 3770}, {191802, 3751},
-	{191803, 3752}, {191804, 3767}, {191806, 3769}, {191807, 3759},
-	{191808, 3760}, {191809, 3761}, {190369, 3753}, {190370, 3758},
-	{190371, 3754}, {190372, 3757}, {190374, 3755}, {190376, 3756},
-	{191797, 3765}, {191798, 3771}, {191805, 3768},
-}
+// wgWorkshopOrder is the order of WorkshopData (BattlefieldWG.cpp:141-149).
+var wgWorkshopOrder = [WGMaxWorkshops]uint8{WGWorkshopNE, WGWorkshopNW, WGWorkshopSE, WGWorkshopSW, WGWorkshopKeepWest, WGWorkshopKeepEast}
 
 // Wintergrasp battlefield state
 type wgBattlegroundState struct {
@@ -323,9 +265,13 @@ type wgBattlegroundState struct {
 	// (Battlefield.cpp:668): [graveyard][team] guide GUIDs, set by
 	// assignWGSpiritGuide; 0 means no guide assigned yet.
 	SpiritGuides      [WGMaxGraveyards][2]uint64
-	Towers            [WGMaxTowers]wgTowerState
-	Gates             [2]wgGateState // 0: Fortress Gate, 1: Vault Gate
-	Walls             []wgWallState
+	Buildings         [len(wgBuildingSpawns)]wgBuilding // BattlefieldWG::BuildingsInZone
+	npcs, wallCannons []*wgNPC
+	portals           [2][]uint64 // BattlefieldWG::DefenderPortalList
+	points            []*wgCapturePoint
+	captures          *outdoorPvPManager
+	collisionWall     uint64
+	relicGUID         uint64
 	RelicInteractible bool
 	BrokenSouthTowers uint32
 
@@ -378,18 +324,25 @@ func (wg *wgBattlegroundState) AttackerTeam() uint32 {
 	return WGTeamAlliance
 }
 
-// initWorkshops sets up the 6 Wintergrasp workshops.
+// initWorkshops is the workshop leg of BattlefieldWG::SetupBattlefield (BattlefieldWG.cpp:486-500): until the first battle the attacker holds the first two rows of the table, not the two southern workshops.
 func (wg *wgBattlegroundState) initWorkshops() {
-	attacker := wg.AttackerTeam()
-	defender := wg.DefenderTeam
-
 	wg.Workshops = [WGMaxWorkshops]wgWorkshopState{
-		{ID: WGWorkshopSE, WorldState: WGWorldStateWorkshopSE, BannerEntry: WGGameObjectBannerSE, TeamControl: attacker, Name: "Eastspark Workshop"},
-		{ID: WGWorkshopSW, WorldState: WGWorldStateWorkshopSW, BannerEntry: WGGameObjectBannerSW, TeamControl: attacker, Name: "Westspark Workshop"},
-		{ID: WGWorkshopNE, WorldState: WGWorldStateWorkshopNE, BannerEntry: WGGameObjectBannerNE, TeamControl: defender, Name: "Sunken Ring Workshop"},
-		{ID: WGWorkshopNW, WorldState: WGWorldStateWorkshopNW, BannerEntry: WGGameObjectBannerNW, TeamControl: defender, Name: "Broken Temple Workshop"},
-		{ID: WGWorkshopKeepWest, WorldState: WGWorldStateWorkshopKeepWest, BannerEntry: 0, TeamControl: defender, Name: "Keep West Workshop"},
-		{ID: WGWorkshopKeepEast, WorldState: WGWorldStateWorkshopKeepEast, BannerEntry: 0, TeamControl: defender, Name: "Keep East Workshop"},
+		WGWorkshopSE:       {ID: WGWorkshopSE, WorldState: WGWorldStateWorkshopSE, BannerEntry: WGGameObjectBannerSE, AllianceAttackText: 15, AllianceCaptureText: 16, HordeAttackText: 17, HordeCaptureText: 18},
+		WGWorkshopSW:       {ID: WGWorkshopSW, WorldState: WGWorldStateWorkshopSW, BannerEntry: WGGameObjectBannerSW, AllianceAttackText: 23, AllianceCaptureText: 24, HordeAttackText: 25, HordeCaptureText: 26},
+		WGWorkshopNE:       {ID: WGWorkshopNE, WorldState: WGWorldStateWorkshopNE, BannerEntry: WGGameObjectBannerNE, AllianceAttackText: 19, AllianceCaptureText: 20, HordeAttackText: 21, HordeCaptureText: 22},
+		WGWorkshopNW:       {ID: WGWorkshopNW, WorldState: WGWorldStateWorkshopNW, BannerEntry: WGGameObjectBannerNW, AllianceAttackText: 11, AllianceCaptureText: 12, HordeAttackText: 13, HordeCaptureText: 14},
+		WGWorkshopKeepWest: {ID: WGWorkshopKeepWest, WorldState: WGWorldStateWorkshopKeepWest},
+		WGWorkshopKeepEast: {ID: WGWorkshopKeepEast, WorldState: WGWorldStateWorkshopKeepEast},
+	}
+	for i, id := range wgWorkshopOrder {
+		team := wg.DefenderTeam
+		if i < 2 {
+			team = wg.AttackerTeam()
+		}
+		wg.Workshops[id].TeamControl, wg.Workshops[id].State = team, WGBuildingStateAllianceIntact-uint8(team*3)
+		if id < WGWorkshopKeepWest {
+			wg.Graveyards[id].TeamControl = team
+		}
 	}
 }
 
@@ -397,10 +350,7 @@ func (wg *wgBattlegroundState) initWorkshops() {
 // Reference: BattlefieldWG::SetupBattlefield (BattlefieldWG.cpp:471-483):
 // graveyards whose WGGraveyard row starts neutral take the defending
 // team between battles, the Horde and Alliance graveyards keep their
-// fixed team. This is the steady between-battles state (the same values
-// OnBattleEnd restores); C++'s first-boot workshop-init scramble of
-// graveyard control is not reproduced, since Go's initWorkshops already
-// carries the corrected OnBattleStart workshop assignment.
+// fixed team.
 func (wg *wgBattlegroundState) initGraveyards() {
 	defender := wg.DefenderTeam
 	wg.Graveyards = [WGMaxGraveyards]wgGraveyardState{
@@ -411,24 +361,6 @@ func (wg *wgBattlegroundState) initGraveyards() {
 		{ID: WGGraveyardKeep, SafeLocID: 1285, GossipTextID: 20070, TeamControl: defender, Name: "Keep Graveyard"},
 		{ID: WGGraveyardHorde, SafeLocID: 1331, GossipTextID: 20075, TeamControl: WGTeamHorde, Name: "Horde Graveyard"},
 		{ID: WGGraveyardAlliance, SafeLocID: 1332, GossipTextID: 20076, TeamControl: WGTeamAlliance, Name: "Alliance Graveyard"},
-	}
-}
-
-// updateGraveyardsFromWorkshops mirrors the graveyard leg of
-// WintergraspWorkshop::UpdateGraveyardAndWorkshop
-// (BattlefieldWG.cpp:1830-1836), called from OnBattleStart: each
-// capturable workshop's control flips its linked graveyard. The link
-// is the workshop enum ID passed straight to GetGraveyardById
-// (BattlefieldWG.cpp:1800-1801, 1818-1819), NOT the workshop's
-// position in the workshop list — and the graveyard enum orders
-// NE, NW, SE, SW while the workshop enum orders SE, SW, NE, NW, so
-// the linkage is crossed exactly as in C++: an Eastspark (SE, id 0)
-// control flips Graveyards[0], the NE graveyard. Keep workshops
-// have no graveyard leg (WorkshopId >= KEEP_WEST gate). Caller
-// holds wg.mu; workshop controls are already set by initWorkshops.
-func (wg *wgBattlegroundState) updateGraveyardsFromWorkshops() {
-	for w := uint8(0); w < WGWorkshopKeepWest; w++ {
-		wg.Graveyards[w].TeamControl = wg.Workshops[w].TeamControl
 	}
 }
 
@@ -582,36 +514,6 @@ func (s *Server) relocateWGDeadPlayers(playerGUIDs []uint64) {
 	}
 }
 
-// initTowers sets up Keep and South towers.
-func (wg *wgBattlegroundState) initTowers() {
-	attacker := wg.AttackerTeam()
-	defender := wg.DefenderTeam
-
-	wg.Towers = [WGMaxTowers]wgTowerState{
-		{ID: WGTowerKeepNW, Entry: WGGameObjectKeepTower1, WorldState: WGWorldStateKeepTowerNW, TeamControl: defender, State: 0, IsSouthTower: false, Name: "Northwest Keep Tower"},
-		{ID: WGTowerKeepSW, Entry: WGGameObjectKeepTower2, WorldState: WGWorldStateKeepTowerSW, TeamControl: defender, State: 0, IsSouthTower: false, Name: "Southwest Keep Tower"},
-		{ID: WGTowerKeepSE, Entry: WGGameObjectKeepTower3, WorldState: WGWorldStateKeepTowerSE, TeamControl: defender, State: 0, IsSouthTower: false, Name: "Southeast Keep Tower"},
-		{ID: WGTowerKeepNE, Entry: WGGameObjectKeepTower4, WorldState: WGWorldStateKeepTowerNE, TeamControl: defender, State: 0, IsSouthTower: false, Name: "Northeast Keep Tower"},
-		{ID: WGTowerShadowsight, Entry: WGGameObjectTowerShadowsight, WorldState: WGWorldStateTowerShadowsight, TeamControl: attacker, State: 0, IsSouthTower: true, Name: "Shadowsight Tower"},
-		{ID: WGTowerWintersEdge, Entry: WGGameObjectTowerWintersEdge, WorldState: WGWorldStateTowerWintersEdge, TeamControl: attacker, State: 0, IsSouthTower: true, Name: "Winter's Edge Tower"},
-		{ID: WGTowerFlamewatch, Entry: WGGameObjectTowerFlamewatch, WorldState: WGWorldStateTowerFlamewatch, TeamControl: attacker, State: 0, IsSouthTower: true, Name: "Flamewatch Tower"},
-	}
-}
-
-// initGates sets up Fortress and Vault gates.
-func (wg *wgBattlegroundState) initGates() {
-	wg.Gates = [2]wgGateState{
-		{Entry: WGGameObjectFortressGate, WorldState: WGWorldStateFortressGate, State: 0, Name: "Wintergrasp Fortress Gate"},
-		{Entry: WGGameObjectVaultGate, WorldState: WGWorldStateVaultGate, State: 0, Name: "Vault of Archavon Gate"},
-	}
-	wg.Walls = make([]wgWallState, len(wgWallBuildings))
-	for i, b := range wgWallBuildings {
-		wg.Walls[i] = wgWallState{Entry: b[0], WorldState: b[1], State: 0}
-	}
-	wg.RelicInteractible = false
-	wg.BrokenSouthTowers = 0
-}
-
 // updateVehicleLimits recalculates MaxVehiclesAlliance and MaxVehiclesHorde based on workshop control.
 // Reference: BattlefieldWG::UpdateCounterVehicle (BattlefieldWG.cpp:630-650).
 func (wg *wgBattlegroundState) updateVehicleLimits() {
@@ -649,25 +551,27 @@ func (s *Server) StartWGBattle(defenderTeam uint32) {
 	wg.Winner = -1
 	s.inviteWGZoneAndQueueToWar(wg)
 
-	wg.initWorkshops()
-	// OnBattleStart (BattlefieldWG.cpp:605-606) runs
-	// UpdateGraveyardAndWorkshop per workshop; the workshop-control
-	// half is initWorkshops above, this is the graveyard half.
-	wg.updateGraveyardsFromWorkshops()
-	wg.initTowers()
-	wg.initGates()
-	wg.updateVehicleLimits()
-
-	wg.VehiclesAlliance = 0
-	wg.VehiclesHorde = 0
+	ctx, attacker := context.Background(), wg.AttackerTeam()
+	wg.RelicInteractible, wg.BrokenSouthTowers = false, 0
+	for i := range wg.Buildings {
+		b := &wg.Buildings[i]
+		b.team = wg.buildingTeam(i)
+		b.state = WGBuildingStateAllianceIntact - uint8(b.team*3)
+		s.updateWGWorldState(wgBuildingSpawns[i].worldState, uint32(b.state))
+	}
+	wg.mu.later(func() { s.raiseWGObjects(ctx, wg, attacker, defenderTeam) })
+	// WintergraspWorkshop::UpdateGraveyardAndWorkshop (BattlefieldWG.cpp:1830-1836).
+	for _, id := range wgWorkshopOrder {
+		team := defenderTeam
+		if id < WGWorkshopNE {
+			team = attacker
+		}
+		s.giveWGWorkshop(ctx, wg, id, team, true)
+	}
 	wg.Vehicles = make(map[uint64]uint32)
 	wg.PlayerRanks = make(map[uint64]uint32)
 	wg.PlayerKillsInRank = make(map[uint64]uint32)
 	zone := s.wgSessions(wg.PlayersInZone)
-	for gy := uint8(0); gy < WGWorkshopKeepWest; gy++ {
-		relocate := wg.queuedDeadAtGraveyard(gy)
-		wg.mu.later(func() { s.relocateWGDeadPlayers(relocate) })
-	}
 	wg.mu.later(func() {
 		for _, sess := range zone {
 			// Players in the orb room are moved out (BattlefieldWG.cpp:610-621).
@@ -676,8 +580,9 @@ func (s *Server) StartWGBattle(defenderTeam uint32) {
 			}
 			s.sendWGInitWorldStatesTo(sess)
 		}
-		s.sendWGWarning(context.Background(), WGTextStartBattle)
+		s.sendWGWarning(ctx, WGTextStartBattle)
 	})
+	s.updateWGCounterVehicle(wg, true)
 	wg.mu.Unlock()
 }
 
@@ -708,7 +613,7 @@ func (s *Server) wgStalker(ctx context.Context) *creatureMotion {
 			return stalker
 		}
 	}
-	stalker := s.summonTempCreature(ctx, tempSummonOrigin{Map: WGMapID, Phase: 1, HasPhase: true}, WGCreatureStalker, 4948.985, 2937.789, 550.5172, 1.815142, tempSummonManualDespawn, 0)
+	stalker := s.summonTempCreature(ctx, tempSummonOrigin{Map: WGMapID, Phase: 1, HasPhase: true}, WGCreatureStalker, wgStalkerPosition[0], wgStalkerPosition[1], wgStalkerPosition[2], wgStalkerPosition[3], tempSummonManualDespawn, 0)
 	if stalker == nil {
 		if s.Logger != nil {
 			s.Logger.Error("could not spawn the battlefield stalker, zone messages will be unavailable", "entry", WGCreatureStalker)
@@ -1056,28 +961,6 @@ func (s *Server) inviteWGZoneToQueue(wg *wgBattlegroundState) {
 	}
 }
 
-// broadcastWGZoneMessage sends a system chat line to every live player in
-// the Wintergrasp zone, the Go stand-in for Battlefield::SendWarning
-// (Battlefield.cpp:448-452: stalker creature text, zone-range chat) used
-// where Go models no stalker creature. It carries every WG SendWarning
-// line (grouping, battle start, fortress defend/capture, tower damage/
-// destroy, workshop capture); the old broadcastBattlegroundMessage
-// routing reached nobody, since its BG-queue audience requires a
-// battleground queue slot on map 571 and WG players never hold one.
-func (s *Server) broadcastWGZoneMessage(message string) {
-	if s == nil {
-		return
-	}
-	payload := protocol.BuildChatMessageWithOptions(chatSystem, 0, 0, 0, message, "", false, "", 0)
-	s.sessionsMu.RLock()
-	defer s.sessionsMu.RUnlock()
-	for sess := range s.sessions {
-		if sess.worldReady.Load() && sess.player != nil && sess.player.Map == WGMapID && sess.player.Zone == WGZoneID {
-			_ = sess.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), payload, true)
-		}
-	}
-}
-
 // kickWGPlayerFromBattlefield mirrors Battlefield::KickPlayerFromBattlefield
 // (Battlefield.cpp:309-314): a player still in the zone is teleported to
 // KickPosition (BattlefieldWG.cpp:435). Call after releasing wg.mu: the
@@ -1166,7 +1049,14 @@ func (s *Server) EndWGBattle(endByTimer bool) {
 	}
 	wg.PlayersInWar = make(map[uint64]uint32)
 	wg.Vehicles = make(map[uint64]uint32)
+	relic := wg.relicGUID
+	wg.relicGUID = 0
+	wg.mu.later(func() { s.lowerWGObjects(ctx, wg, relic, winningTeam) })
+	states := wg.objectWorldStates()
 	wg.mu.later(func() {
+		for _, state := range states {
+			s.setWorldState(ctx, uint32(state[0]), uint64(state[1]))
+		}
 		for _, sess := range war {
 			if teams[sess.playerGUID] != winningTeam {
 				continue
@@ -1416,220 +1306,6 @@ func (wg *wgBattlegroundState) HandlePromotion(s *Server, killerGUID uint64, kil
 	}
 }
 
-// DamageBuilding transitions a building or tower to damaged state.
-// Reference: BfWGGameObjectBuilding::Damaged (BattlefieldWG.cpp:1453-1475).
-func (s *Server) DamageWGBuilding(entry uint32) bool {
-	wg := s.getOrCreateWGState()
-	wg.mu.Lock()
-	defer wg.mu.Unlock()
-
-	// Reference: BfWGGameObjectBuilding::Damaged (BattlefieldWG.cpp:1453-1475):
-	// walls are defender-team buildings with no tower warning texts.
-	for i := range wg.Walls {
-		if wg.Walls[i].Entry == entry {
-			if wg.Walls[i].State == 0 {
-				wg.Walls[i].State = 1 // Damaged
-				s.updateWGWorldState(wg.Walls[i].WorldState, uint32(wgBuildingState(1, wg.DefenderTeam)))
-				return true
-			}
-			return false
-		}
-	}
-
-	for i := range wg.Towers {
-		if wg.Towers[i].Entry == entry {
-			if wg.Towers[i].State == 0 {
-				wg.Towers[i].State = 1 // Damaged
-				s.updateWGWorldState(wg.Towers[i].WorldState, uint32(wgBuildingState(1, wg.Towers[i].TeamControl)))
-				s.broadcastWGZoneMessage(fmt.Sprintf("%s is under attack!", wg.Towers[i].Name))
-				return true
-			}
-			return false
-		}
-	}
-
-	for i := range wg.Gates {
-		if wg.Gates[i].Entry == entry {
-			if wg.Gates[i].State == 0 {
-				wg.Gates[i].State = 1
-				s.updateWGWorldState(wg.Gates[i].WorldState, uint32(wgBuildingState(1, wg.DefenderTeam)))
-				return true
-			}
-			return false
-		}
-	}
-	return false
-}
-
-// DestroyBuilding transitions a building or tower to destroyed state.
-// If all 3 south towers are destroyed, 10 minutes are removed from the battle timer.
-// If the Vault Gate is destroyed, the Titan Relic becomes interactible!
-// Reference: BfWGGameObjectBuilding::Destroyed / UpdatedDestroyedTowerCount (BattlefieldWG.cpp:1204-1245, 1477-1509).
-func (s *Server) DestroyWGBuilding(entry uint32) bool {
-	wg := s.getOrCreateWGState()
-	wg.mu.Lock()
-	defer wg.mu.Unlock()
-
-	// Reference: BfWGGameObjectBuilding::Destroyed (BattlefieldWG.cpp:1477-1509):
-	// walls are defender-team buildings with no tower warning texts and no
-	// tower counters.
-	for i := range wg.Walls {
-		if wg.Walls[i].Entry == entry {
-			if wg.Walls[i].State != 2 {
-				wg.Walls[i].State = 2 // Destroyed
-				s.updateWGWorldState(wg.Walls[i].WorldState, uint32(wgBuildingState(2, wg.DefenderTeam)))
-				return true
-			}
-			return false
-		}
-	}
-
-	for i := range wg.Towers {
-		if wg.Towers[i].Entry == entry {
-			if wg.Towers[i].State != 2 {
-				wg.Towers[i].State = 2 // Destroyed
-				s.updateWGWorldState(wg.Towers[i].WorldState, uint32(wgBuildingState(2, wg.Towers[i].TeamControl)))
-				s.broadcastWGZoneMessage(fmt.Sprintf("%s has been destroyed!", wg.Towers[i].Name))
-
-				if wg.Towers[i].IsSouthTower {
-					wg.BrokenSouthTowers++
-
-					// Update tower control stacks (UpdatedDestroyedTowerCount,
-					// BattlefieldWG.cpp:1204-1245): each south tower destroyed
-					// adds one stack to defenders in war and removes one from
-					// attackers, reaching m_PlayersInWar only. Same audience as
-					// the credit loop below.
-					for guid, pTeam := range wg.PlayersInWar {
-						if sess := s.findSessionByGUID(guid); sess != nil {
-							if pTeam == wg.DefenderTeam {
-								s.setWGTowerControlStacks(sess, wgTowerControlStacks(sess)+1)
-							} else {
-								s.setWGTowerControlStacks(sess, wgTowerControlStacks(sess)-1)
-							}
-						}
-					}
-
-					// Tower-destroy achievement and quest credit to defenders in war.
-					// Reference: BattlefieldWG::UpdatedDestroyedTowerCount
-					// (BattlefieldWG.cpp:1204-1245): defenders gain a Tower Control
-					// stack, KilledMonsterCredit(QUEST_CREDIT_TOWERS_DESTROYED)
-					// and the tower-destroy achievement.
-					for guid, team := range wg.PlayersInWar {
-						if team != wg.DefenderTeam {
-							continue
-						}
-						if sess := s.findSessionByGUID(guid); sess != nil {
-							wg.mu.later(func() {
-								sess.completeAchievement(WGAchievementTowerDestroy)
-								sess.creditQuestMonsterCredit(context.Background(), WGQuestCreditTowersDestroyed, 0)
-							})
-						}
-					}
-
-					// Penalty: If all 3 south towers are destroyed, subtract 10 minutes from battle timer!
-					if wg.BrokenSouthTowers == 3 {
-						if wg.Timer > WGSouthTowerTimePenalty {
-							wg.Timer -= WGSouthTowerTimePenalty
-						} else {
-							wg.Timer = 0
-						}
-						wg.EndTime = time.Now().Add(wg.Timer)
-						s.broadcastWGInitWorldStates()
-					}
-				}
-				return true
-			}
-			return false
-		}
-	}
-
-	for i := range wg.Gates {
-		if wg.Gates[i].Entry == entry {
-			if wg.Gates[i].State != 2 {
-				wg.Gates[i].State = 2
-				s.updateWGWorldState(wg.Gates[i].WorldState, uint32(wgBuildingState(2, wg.DefenderTeam)))
-
-				// If Vault Gate breached, unlock Titan's Relic!
-				if entry == WGGameObjectVaultGate {
-					wg.RelicInteractible = true
-				}
-				return true
-			}
-			return false
-		}
-	}
-	return false
-}
-
-// CaptureWorkshop transfers control of a workshop to a new faction.
-// Reference: WintergraspWorkshop::GiveControlTo (BattlefieldWG.cpp:1778-1828).
-func (s *Server) CaptureWGWorkshop(workshopID uint8, team uint32, capturerName string) bool {
-	wg := s.getOrCreateWGState()
-	wg.mu.Lock()
-
-	if int(workshopID) >= len(wg.Workshops) {
-		wg.mu.Unlock()
-		return false
-	}
-	// Keep workshops cannot be captured
-	if workshopID == WGWorkshopKeepWest || workshopID == WGWorkshopKeepEast {
-		wg.mu.Unlock()
-		return false
-	}
-
-	ws := &wg.Workshops[workshopID]
-	if ws.TeamControl == team {
-		wg.mu.Unlock()
-		return true // already controlled
-	}
-	// WintergraspWorkshop::GiveControlTo(TEAM_NEUTRAL)
-	// (BattlefieldWG.cpp:1786): when a capture bar crosses the midpoint,
-	// the workshop warns of the attack before any capture leg fires, and
-	// the warning names the attacker as the opposite of the current
-	// controller (controller Alliance -> HordeAttack text, otherwise
-	// AllianceAttack). Go captures instantly on banner use, so the
-	// midpoint warning collapses into the capture call, ahead of the
-	// capture message below. Init captures never reach this function
-	// (initWorkshops sets control directly), matching the C++ init=true
-	// warning suppression.
-	prevControl := ws.TeamControl
-	attackerName := "Alliance"
-	if prevControl == WGTeamAlliance {
-		attackerName = "Horde"
-	}
-	s.broadcastWGZoneMessage(fmt.Sprintf("The %s is attacking %s!", attackerName, ws.Name))
-	ws.TeamControl = team
-	// WintergraspWorkshop::GiveControlTo (BattlefieldWG.cpp:1800-1802,
-	// 1818-1820): a capture flips the linked graveyard, gated on
-	// WorkshopId < KEEP_WEST, so keep workshops never reach this leg
-	// (they also return false above). The index is the workshop enum
-	// ID, crossed against the graveyard enum exactly as in C++ — see
-	// updateGraveyardsFromWorkshops. The BfGraveyard::GiveControlTo
-	// RelocateDeadPlayers leg runs below: ghosts queued at the flipped
-	// graveyard (attributed through the SpiritGuides table) teleport
-	// to the closest graveyard their team still controls.
-	var relocate []uint64
-	if workshopID < WGWorkshopKeepWest {
-		wg.Graveyards[workshopID].TeamControl = team
-		relocate = wg.queuedDeadAtGraveyard(workshopID)
-	}
-	s.updateWGWorldState(ws.WorldState, uint32(wgBuildingState(0, team)))
-	wg.updateVehicleLimits()
-	s.updateWGWorldState(WGWorldStateMaxVehicleA, wg.MaxVehiclesAlliance)
-	s.updateWGWorldState(WGWorldStateMaxVehicleH, wg.MaxVehiclesHorde)
-
-	teamName := "Alliance"
-	if team == WGTeamHorde {
-		teamName = "Horde"
-	}
-	s.broadcastWGZoneMessage(fmt.Sprintf("%s has captured %s for the %s!", capturerName, ws.Name, teamName))
-	// Teleports run after unlock: the teleport's zone-change path takes
-	// wg.mu (same ordering as the TickWG kick sweep).
-	wg.mu.Unlock()
-	s.relocateWGDeadPlayers(relocate)
-	return true
-}
-
 // UpdateTenacity computes and applies tenacity buff stacks based on team balance.
 // Reference: BattlefieldWG::UpdateTenacity (BattlefieldWG.cpp:1301-1371).
 func (s *Server) UpdateWGTenacity() {
@@ -1743,6 +1419,7 @@ func (s *Server) TickWG(ctx context.Context, delta time.Duration) {
 		return
 	}
 	delta, wg.UpdateTimer = wg.UpdateTimer, 0
+	wg.mu.later(func() { s.respawnWGNPCs(ctx, wg) })
 	if !wg.Enabled {
 		wg.mu.Unlock()
 		return
@@ -1822,6 +1499,7 @@ func (s *Server) TickWG(ctx context.Context, delta time.Duration) {
 			wg.ReviveQueue = make(map[uint64]uint64)
 		}
 	}
+	active := wg.IsActive
 	wg.mu.Unlock()
 	if grouping {
 		s.sendWGWarning(ctx, WGTextStartGrouping)
@@ -1830,6 +1508,9 @@ func (s *Server) TickWG(ctx context.Context, delta time.Duration) {
 		if sess := s.findSessionByGUID(guid); sess != nil {
 			s.kickWGPlayerFromBattlefield(sess)
 		}
+	}
+	if active {
+		s.updateWGCapturePoints(ctx, wg, delta)
 	}
 	if len(queued) != 0 {
 		s.resurrectWGQueuedPlayers(ctx, queued)
@@ -1995,60 +1676,6 @@ func (s *Server) resurrectWGQueuedPlayers(ctx context.Context, queued map[uint64
 	}
 }
 
-// handleWGGameObjectUse dispatches interaction with Wintergrasp objects.
-// Reference: BattlefieldWG::ProcessEvent (BattlefieldWG.cpp:1247-1281).
-func (s *Server) handleWGGameObjectUse(ctx context.Context, sess *session, guid uint64, entry uint32) bool {
-	if s == nil || sess == nil || sess.player == nil {
-		return true
-	}
-	wg := s.getOrCreateWGState()
-	wg.mu.Lock()
-	defer wg.mu.Unlock()
-
-	playerTeam := teamForRace(sess.player.Race)
-
-	switch entry {
-	case WGGameObjectTitanRelic:
-		// Attackers clicking Titan Relic wins the battle!
-		if !wg.RelicInteractible || !wg.IsActive {
-			return true
-		}
-		if playerTeam != wg.AttackerTeam() {
-			return true
-		}
-		wg.mu.Unlock()
-		s.EndWGBattle(false)
-		wg.mu.Lock()
-		return true
-
-	case WGGameObjectBannerNE:
-		wg.mu.Unlock()
-		s.CaptureWGWorkshop(WGWorkshopNE, playerTeam, sess.player.Name)
-		wg.mu.Lock()
-		return true
-
-	case WGGameObjectBannerNW:
-		wg.mu.Unlock()
-		s.CaptureWGWorkshop(WGWorkshopNW, playerTeam, sess.player.Name)
-		wg.mu.Lock()
-		return true
-
-	case WGGameObjectBannerSE:
-		wg.mu.Unlock()
-		s.CaptureWGWorkshop(WGWorkshopSE, playerTeam, sess.player.Name)
-		wg.mu.Lock()
-		return true
-
-	case WGGameObjectBannerSW:
-		wg.mu.Unlock()
-		s.CaptureWGWorkshop(WGWorkshopSW, playerTeam, sess.player.Name)
-		wg.mu.Lock()
-		return true
-	}
-
-	return true
-}
-
 // handleWGPlayerEnter processes a player entering Wintergrasp.
 // Reference: BattlefieldWG::OnPlayerEnterZone / OnPlayerJoinWar (BattlefieldWG.cpp:1061-1094, 1124-1133).
 func (s *Server) handleWGPlayerEnter(sess *session) {
@@ -2166,6 +1793,7 @@ func (s *Server) handleWGPlayerLeave(sess *session) {
 		removeWGPhaseShifts(sess)
 		s.UpdateWGTenacity()
 	}
+	s.leaveWGCapturePoints(wg, sess)
 
 	// The 2584 strip runs after the unlock for the same reason:
 	// removeAura's 2584 remove arm dequeues from the WG revive queue
@@ -2307,30 +1935,6 @@ func (s *Server) handleWGPlayerDeath(victimSess *session, killerSess *session) {
 	victimSess.player.UnitFlags |= unitFlagSkinnable
 }
 
-// isWGGameObject identifies Wintergrasp interactible objects.
-func isWGGameObject(entry uint32) bool {
-	switch entry {
-	case WGGameObjectTitanRelic,
-		WGGameObjectVaultGate,
-		WGGameObjectFortressGate,
-		WGGameObjectKeepCollisionWall,
-		WGGameObjectBannerNE,
-		WGGameObjectBannerNW,
-		WGGameObjectBannerSE,
-		WGGameObjectBannerSW,
-		WGGameObjectKeepTower1,
-		WGGameObjectKeepTower2,
-		WGGameObjectKeepTower3,
-		WGGameObjectKeepTower4,
-		WGGameObjectTowerShadowsight,
-		WGGameObjectTowerWintersEdge,
-		WGGameObjectTowerFlamewatch:
-		return true
-	default:
-		return false
-	}
-}
-
 // wgBattleDuration mirrors BattlefieldWG::SetupBattlefield
 // (BattlefieldWG.cpp:424): m_BattleTime = CONFIG_WINTERGRASP_BATTLETIME
 // minutes (World.cpp:1480, default 30).
@@ -2374,13 +1978,9 @@ func (s *Server) getOrCreateWGState() *wgBattlegroundState {
 			SaveTimer:          wgSaveInterval,
 		}
 		s.loadWGWorldStates(wg)
-		wg.initWorkshops()
 		wg.initGraveyards()
-		wg.initTowers()
-		wg.initGates()
-		if !wg.Enabled {
-			wg.Gates[1].State = 2
-		}
+		wg.initWorkshops()
+		s.initWGBuildings(wg)
 		wg.updateVehicleLimits()
 		s.wgState = wg
 	}
@@ -2445,14 +2045,18 @@ func (s *Server) updateWGWorldState(variableID, value uint32) {
 }
 
 // broadcastWGInitWorldStates sends SMSG_INIT_WORLD_STATES to all players in Wintergrasp.
-// Same zone-roster audience as updateWGWorldState (Battlefield.cpp:465-471).
+// Same zone-roster audience as updateWGWorldState (Battlefield.cpp:465-471). Call without wg.mu.
 func (s *Server) broadcastWGInitWorldStates() {
+	var zone []*session
 	s.sessionsMu.RLock()
-	defer s.sessionsMu.RUnlock()
 	for sess := range s.sessions {
 		if sess.worldReady.Load() && sess.player != nil && sess.player.Map == WGMapID && sess.player.Zone == WGZoneID {
-			s.sendWGInitWorldStatesTo(sess)
+			zone = append(zone, sess)
 		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range zone {
+		s.sendWGInitWorldStatesTo(sess)
 	}
 }
 
@@ -2463,6 +2067,7 @@ func (s *Server) sendWGInitWorldStatesTo(sess *session) {
 		return
 	}
 	wg := s.getOrCreateWGState()
+	wg.mu.Lock()
 
 	// Reference: BattlefieldWG::FillInitialWorldStates (BattlefieldWG.cpp:1155-1181).
 	// Wire order matches C++ exactly: stats, attacker/defender, active/show,
@@ -2491,26 +2096,8 @@ func (s *Server) sendWGInitWorldStatesTo(sess *session) {
 		[2]int32{int32(WGWorldStateMaxVehicleA), int32(wg.MaxVehiclesAlliance)},
 	)
 
-	// Wall states (defender-team buildings, no tower warnings)
-	for _, w := range wg.Walls {
-		worldStates = append(worldStates, [2]int32{int32(w.WorldState), int32(wgBuildingState(w.State, wg.DefenderTeam))})
-	}
-
-	// Tower states
-	for _, tw := range wg.Towers {
-		worldStates = append(worldStates, [2]int32{int32(tw.WorldState), int32(wgBuildingState(tw.State, tw.TeamControl))})
-	}
-
-	// Gate states
-	for _, gt := range wg.Gates {
-		worldStates = append(worldStates, [2]int32{int32(gt.WorldState), int32(wgBuildingState(gt.State, wg.DefenderTeam))})
-	}
-
-	// Workshop states
-	for _, id := range [WGMaxWorkshops]uint8{WGWorkshopNE, WGWorkshopNW, WGWorkshopSE, WGWorkshopSW, WGWorkshopKeepWest, WGWorkshopKeepEast} {
-		ws := &wg.Workshops[id]
-		worldStates = append(worldStates, [2]int32{int32(ws.WorldState), int32(wgBuildingState(0, ws.TeamControl))})
-	}
+	worldStates = append(worldStates, wg.objectWorldStates()...)
+	wg.mu.Unlock()
 
 	packet := protocol.NewBuffer(16 + len(worldStates)*8)
 	packet.WriteI32(int32(WGMapID))

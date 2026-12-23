@@ -557,7 +557,7 @@ func (s *Server) anyFarVisibleCreature(mapID, instanceID uint32) bool {
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	for _, motion := range s.motionMapLocked(mapID, instanceID) {
-		if motion != nil && motion.FarVisible {
+		if motion != nil && motion.FarVisible && !motion.IsTempSummon {
 			return true
 		}
 	}

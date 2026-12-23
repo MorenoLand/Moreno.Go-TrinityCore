@@ -335,17 +335,22 @@ func (m *outdoorPvPManager) newObject(ctx context.Context, object outdoorObject)
 
 // newCapturePoint is OPvPCapturePoint::SetCapturePointData (OutdoorPvP.cpp:152-181).
 func (m *outdoorPvPManager) newCapturePoint(ctx context.Context, object outdoorObject) *capturePoint {
-	p := &capturePoint{mgr: m, active: [2]map[uint64]struct{}{{}, {}}}
 	if tmpl, err := gobjectTemplateByEntry(ctx, m.server.WorldStore.DB, object.entry); err != nil || tmpl == nil || tmpl.goType != GameObjectTypeCapturePoint {
 		if m.server.Logger != nil {
 			m.server.Logger.Error("outdoor PvP gameobject is not a capture point", "entry", object.entry)
 		}
+		return m.bindCapturePoint(ctx, nil)
+	}
+	return m.bindCapturePoint(ctx, m.spawnObject(ctx, object))
+}
+
+// bindCapturePoint reads the template of a spawned banner; BfCapturePoint::SetCapturePointData (Battlefield.cpp:893-918) reads the same fields.
+func (m *outdoorPvPManager) bindCapturePoint(ctx context.Context, object *dynamicGameObjectState) *capturePoint {
+	p := &capturePoint{mgr: m, object: object, active: [2]map[uint64]struct{}{{}, {}}}
+	if object == nil {
 		return p
 	}
-	if p.object = m.spawnObject(ctx, object); p.object == nil {
-		return p
-	}
-	data := m.server.loadGameObjectTemplateData(ctx, object.entry)
+	data := m.server.loadGameObjectTemplateData(ctx, object.Entry)
 	minTime := data[16]
 	if minTime == 0 {
 		minTime = 60

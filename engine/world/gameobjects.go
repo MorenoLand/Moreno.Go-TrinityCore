@@ -601,15 +601,16 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		dynRange := distance
 		if override, ok := gameObjectVisibilityOverride(dyn.Type, s.gameObjectTemplateLarge(dyn.Entry, dyn.Type)); ok {
 			dynRange = override
-		} else if dyn.FarVisible {
+		} else if dyn.FarVisible || dyn.Type == GameObjectTypeDestructibleBuilding {
 			dynRange = maxVisibilityDistance
 		}
 		// IsAlwaysVisibleFor (GameObject.cpp:1267-1290): transports
-		// and destructible buildings stream regardless of range,
+		// stream regardless of range, destructible buildings as far as
+		// objects are looked up at all,
 		// and so does a GO for its owner seer. The friendly-to-owner
 		// leg has no sweep twin yet (no reaction read on this path).
 		ownerSeer := observer != nil && dyn.OwnerGUID != 0 && dyn.OwnerGUID == observer.playerGUID
-		if dyn.Type != GameObjectTypeTransport && dyn.Type != GameObjectTypeDestructibleBuilding && !ownerSeer && math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > dynRange {
+		if dyn.Type != GameObjectTypeTransport && !ownerSeer && math.Hypot(float64(dyn.X-state.X), float64(dyn.Y-state.Y)) > dynRange {
 			continue
 		}
 		// IsNeverVisible spell-focus leg, runtime twin of the DB-row
@@ -1669,11 +1670,6 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 	// Delegate Arena objects to Arena state machine
 	if s.server != nil && isArenaGameObject(entry) {
 		return s.server.handleArenaGameObjectUse(ctx, s, guid, entry)
-	}
-
-	// Delegate Wintergrasp objects to WG state machine
-	if s.server != nil && isWGGameObject(entry) {
-		return s.server.handleWGGameObjectUse(ctx, s, guid, entry)
 	}
 
 	switch goState.Type {

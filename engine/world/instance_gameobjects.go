@@ -213,8 +213,9 @@ func (s *Server) fireGameObjectLootStateChanged(mapID, instanceID uint32, guid u
 // (GameObject.cpp:2131-2146): a zero event id informs nothing, then the
 // GO AI leg — SmartGameObjectAI::EventInform (SmartAI.cpp:1094-1095) as
 // SMART_EVENT_GO_EVENT_INFORM (71), which takes no invoker. The
-// ZoneScript::ProcessEvent leg (GameObject.cpp:2139-2140, instance-script
-// overrides) and the Battleground::ProcessEvent leg (:2142-2145, invoker
+// ZoneScript::ProcessEvent leg (GameObject.cpp:2139-2140) answers for
+// Wintergrasp only; the instance-script overrides and the
+// Battleground::ProcessEvent leg (:2142-2145, invoker
 // threaded for that leg) have no Go bridge and stay residual; this helper
 // is the single plug point for both.
 func (s *Server) gameObjectEventInform(ctx context.Context, mapID, instanceID uint32, guid uint64, eventID uint32, invokerGUID uint64) {
@@ -223,6 +224,9 @@ func (s *Server) gameObjectEventInform(ctx context.Context, mapID, instanceID ui
 	}
 	_ = invokerGUID // BG ProcessEvent leg only; unmodeled (see above)
 	s.smartProcessGOEvents(ctx, mapID, instanceID, guid, smartEventGOEventInform, 0, eventID, 0)
+	if mapID == WGMapID {
+		s.wgProcessEvent(ctx, guid, eventID)
+	}
 }
 
 // fireGameObjectDeleteStateEvents is the SetLootState(GO_NOT_READY) +
@@ -1060,7 +1064,7 @@ func (s *Server) anyFarVisibleGameObject(mapID, instanceID uint32) bool {
 	s.objectsMu.RLock()
 	defer s.objectsMu.RUnlock()
 	for _, st := range s.dynamicGameObjects {
-		if st != nil && st.Map == mapID && st.InstanceID == instanceID && st.FarVisible {
+		if st != nil && st.Map == mapID && st.InstanceID == instanceID && st.FarVisible && !st.IsRuntimeSpawn {
 			return true
 		}
 	}
