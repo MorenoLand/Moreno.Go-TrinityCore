@@ -756,6 +756,8 @@ func (s *session) sendRuntimeMovementSpeed(opcode protocol.Opcode, nearbyOpcode 
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
+	// MotionMaster::PropagateSpeedChange (MotionMaster.cpp:522-532).
+	s.playerControlSpeedPending = s.playerConfused || s.playerFleeing
 	// Unit::SendSpeedChange (Unit.cpp:8852) registers every real sent forced
 	// speed packet so WorldSession::HandleForceSpeedChangeAck can skip all
 	// but the last ACK per type.

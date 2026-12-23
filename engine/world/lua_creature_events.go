@@ -8155,21 +8155,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// Re-launching while already confused re-arms the hop, the
 	// MotionMaster::Add replace arm.
 	methods["MoveConfused"] = func(_ context.Context, args []any) ([]any, error) {
-		s.motionMu.Lock()
-		if motion.Health == 0 {
-			// ConfusedMovementGenerator::DoInitialize returns on a
-			// dead owner before the flag/origin legs (:48-56).
-			s.motionMu.Unlock()
-			return nil, nil
+		if s.initCreatureConfused(motion) {
+			s.launchCreatureConfusedSpline(motion, time.Now())
 		}
-		motion.Confused = true
-		motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ = motion.X, motion.Y, motion.Z
-		motion.ConfusedOriginKnown = true
-		s.motionMu.Unlock()
-		// DoInitialize SetFlag(UNIT_FLAG_CONFUSED)
-		// (ConfusedMovementGenerator.cpp:52), ahead of the hop.
-		s.updateCreatureUnitFlag(motion, unitFlagConfused, true)
-		s.launchCreatureConfusedSpline(motion, time.Now())
 		return nil, nil
 	}
 	// SetConfused is UnitMethods::SetConfused (UnitMethods.h:1946-1958)

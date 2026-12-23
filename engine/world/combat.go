@@ -1296,8 +1296,8 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	// consumeExtraAttacks restores lastSwing around the call.
 	// CONTROLLED (Unit.h:251: CONFUSED | STUNNED | FLEEING) bridges via
 	// the 5/7/12 aura twin (victimIsControlled) plus the script
-	// confused flag; CHARGING has no Go model, so that leg stays open.
-	if s.player.UnitFlags&unitFlagPacified != 0 || s.nonMeleeCastInProgress() || s.playerConfused || victimIsControlled(s.server, true, s, combatTarget{}) {
+	// confused and fleeing slots; CHARGING has no Go model, so that leg stays open.
+	if s.player.UnitFlags&unitFlagPacified != 0 || s.nonMeleeCastInProgress() || s.playerConfused || s.playerFleeing || victimIsControlled(s.server, true, s, combatTarget{}) {
 		return
 	}
 	if s.server != nil && !s.server.hasLineOfSight(s.player.Map, s.player.X, s.player.Y, s.player.Z, target.X, target.Y, target.Z) {

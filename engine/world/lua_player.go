@@ -6527,15 +6527,15 @@ func (s *session) luaPlayer() *scripting.Object {
 	// MoveStop is UnitMethods::MoveStop (UnitMethods.h:2131-2136) =
 	// Unit::StopMoving (Unit.cpp:10499-10511): ClearUnitState(
 	// UNIT_STATE_MOVING) plus a spline Stop when a spline is active.
-	// The spline leg is vacuous here: Go has no player spline outside
-	// the generator-driven taxi flight, and StopMoving never removes
-	// generators, so the flight is untouched. The state leg rides the
+	// The spline leg halts a script spline (stopPlayerScriptSpline);
+	// StopMoving never removes generators. The state leg rides the
 	// HasUnitState trio's script mask (playerUnitStateClear, the
 	// ClearUnitState twin): live aura-derived _MOVE bits persist, per
 	// that trio's contract, and C++'s raw m_state clear dropping them
 	// until the generator re-arms is the documented edge delta.
 	methods["MoveStop"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.playerUnitStateClear(playerMoveHaltMask)
+		s.stopPlayerScriptSpline()
 		return nil, nil
 	}
 	// MoveClear and MoveExpire are UnitMethods::MoveClear/MoveExpire
@@ -6567,6 +6567,9 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.clearPlayerScriptMoveSlots()
 		if s.player == nil {
 			return nil, nil
+		}
+		if s.clearPlayerControlSlot() {
+			s.sendPlayerUpdate()
 		}
 		dest, ok := s.endTaxiFlight()
 		if !ok || s.server == nil || s.server.Data == nil {
@@ -6679,6 +6682,9 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 		}
 		s.clearPlayerScriptMoveSlots()
+		if s.clearPlayerControlSlot() {
+			s.sendPlayerUpdate()
+		}
 		s.launchPlayerJumpSpline(x, y, z, zSpeed, maxHeight)
 		return nil, nil
 	}
@@ -6712,10 +6718,8 @@ func (s *session) luaPlayer() *scripting.Object {
 	}
 	// MoveFleeing is UnitMethods::MoveFleeing (UnitMethods.h:2254-2260) =
 	// MotionMaster::MoveFleeing(target, time) (MotionMaster.cpp:618-633),
-	// via the player script-spline launch (lua_player_spline.go). A
-	// positive time stamps TIMED_FLEEING, zero stamps FLEEING, matching
-	// the MotionMaster arms (:626-629); the single 24yd spline is the
-	// creature-flee delta (C++ repaths continuously, Go launches once).
+	// via the player fear slot (startPlayerFlee). The time argument has
+	// no effect on players (:631-632).
 	methods["MoveFleeing"] = func(_ context.Context, args []any) ([]any, error) {
 		if len(args) == 0 {
 			return nil, fmt.Errorf("MoveFleeing requires a WorldObject target")
@@ -6724,32 +6728,12 @@ func (s *session) luaPlayer() *scripting.Object {
 		if !ok || target == nil {
 			return nil, fmt.Errorf("MoveFleeing requires a WorldObject target")
 		}
-		tx, ok := objectFloat32Field(target, "X")
-		if !ok {
-			return nil, fmt.Errorf("MoveFleeing requires a WorldObject target with a position")
-		}
-		ty, ok := objectFloat32Field(target, "Y")
-		if !ok {
-			return nil, fmt.Errorf("MoveFleeing requires a WorldObject target with a position")
-		}
-		var durationMs uint32
 		if len(args) >= 2 && args[1] != nil {
-			d, err := luaUint32Arg(args, 1)
-			if err != nil {
+			if _, err := luaUint32Arg(args, 1); err != nil {
 				return nil, err
 			}
-			durationMs = d
 		}
-		if s == nil || s.player == nil {
-			return nil, nil
-		}
-		moveType := uint32(movementGeneratorFleeing)
-		if durationMs != 0 {
-			moveType = movementGeneratorTimedFleeing
-		}
-		destX, destY, destZ := playerFleeDestination(s.player.X, s.player.Y, s.player.Z, tx, ty)
-		s.clearPlayerScriptMoveSlots()
-		s.launchPlayerScriptSpline(destX, destY, destZ, false, moveType)
+		s.startPlayerFlee(luaObjectGUID(target))
 		return nil, nil
 	}
 	// MoveChase is UnitMethods::MoveChase (UnitMethods.h:2230-2238) =
@@ -6761,7 +6745,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// target with no position is a silent no-op, matching
 	// MotionMaster's target == owner / null ignore. Dist and
 	// angle default 0 (CHECKVAL), the creature binding's arg
-	// shape. Arming chase clears follow and confused (one ACTIVE
+	// shape. Arming chase clears follow (one NORMAL-priority
 	// slot); the tick's HasLostTarget pause and stop-ring math
 	// live in stepPlayerChase.
 	methods["MoveChase"] = func(_ context.Context, args []any) ([]any, error) {
@@ -6788,8 +6772,6 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.playerFollowTargetGUID = 0
 		s.playerFollowDist = 0
 		s.playerFollowAngle = 0
-		s.playerConfused = false
-		s.playerConfusedWaitUntil = time.Time{}
 		s.playerChaseTargetGUID = targetGUID
 		s.playerChaseDist = dist
 		s.playerChaseAngle = angle
@@ -6824,8 +6806,6 @@ func (s *session) luaPlayer() *scripting.Object {
 		s.playerChaseTargetGUID = 0
 		s.playerChaseDist = 0
 		s.playerChaseAngle = 0
-		s.playerConfused = false
-		s.playerConfusedWaitUntil = time.Time{}
 		s.playerFollowTargetGUID = targetGUID
 		s.playerFollowDist = dist
 		s.playerFollowAngle = angle
@@ -6835,7 +6815,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// = MotionMaster::MoveConfused (MotionMaster.cpp:604-616, the
 	// Player arm): arms the player confused slot
 	// (lua_player_spline.go), stepped by the world tick's hop
-	// chain, clearing chase and follow (one ACTIVE slot), without
+	// chain above an armed chase or follow, without
 	// the SetControlled side effects (no CastStop, no attack stop,
 	// no target clear). The generator's DoInitialize still sets
 	// UNIT_FLAG_CONFUSED (ConfusedMovementGenerator.cpp:52) and
@@ -6844,16 +6824,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if s.player == nil || s.player.Health == 0 {
 			return nil, nil
 		}
-		s.playerChaseTargetGUID = 0
-		s.playerChaseDist = 0
-		s.playerChaseAngle = 0
-		s.playerFollowTargetGUID = 0
-		s.playerFollowDist = 0
-		s.playerFollowAngle = 0
-		s.player.UnitFlags |= unitFlagConfused
-		s.playerConfused = true
-		s.playerConfusedWaitUntil = time.Time{}
-		s.sendPlayerUpdate()
+		s.startPlayerConfused()
 		return nil, nil
 	}
 	// SetSpeed is UnitMethods::SetSpeed (UnitMethods.h:1532-1546) for

@@ -48,7 +48,13 @@ func (s *session) launchPlayerExitVehicleSpline(destX, destY, destZ, facing floa
 // Unit::_ExitVehicle launch (Unit.cpp:13246-13249) sets both, while the
 // script Move* legs send a facing-less, non-exit spline.
 func (s *session) launchPlayerScriptSplineFacing(destX, destY, destZ float32, walk bool, moveType uint32, facing float32, hasFacing bool, transportExit bool) bool {
-	if s == nil || s.player == nil || s.server == nil {
+	return s.launchPlayerSplinePath([]pathVec{{}, {destX, destY, destZ}}, walk, moveType, facing, hasFacing, transportExit)
+}
+
+// launchPlayerSplinePath is MoveSplineInit::MovebyPath plus Launch for a
+// player; points[0] is replaced by the live position (MoveSplineInit.cpp:92).
+func (s *session) launchPlayerSplinePath(points []pathVec, walk bool, moveType uint32, facing float32, hasFacing bool, transportExit bool) bool {
+	if s == nil || s.player == nil || s.server == nil || len(points) < 2 {
 		return false
 	}
 	if s.player.Health == 0 {
@@ -72,19 +78,28 @@ func (s *session) launchPlayerScriptSplineFacing(destX, destY, destZ float32, wa
 	if speed < 0.001 {
 		return false
 	}
-	dist := distance3D(s.player.X, s.player.Y, s.player.Z, destX, destY, destZ)
-	duration := splineDurationMs(dist, speed)
+	now := time.Now()
+	fromX, fromY, fromZ := s.playerSplinePosition(now)
+	points = append([]pathVec{{fromX, fromY, fromZ}}, points[1:]...)
+	destX, destY, destZ := points[len(points)-1].X, points[len(points)-1].Y, points[len(points)-1].Z
+	duration := splineDurationMs(float64(splinePathLength(points)), speed)
 	mapID, instanceID, guid := s.player.Map, s.player.InstanceID, s.playerGUID
 	phase := s.currentPlayerPhaseMask()
-	fromX, fromY, fromZ := s.player.X, s.player.Y, s.player.Z
-	s.player.X, s.player.Y, s.player.Z = destX, destY, destZ
+	if moveType == movementGeneratorFleeing || moveType == movementGeneratorConfused {
+		s.player.X, s.player.Y, s.player.Z = fromX, fromY, fromZ
+	} else {
+		s.player.X, s.player.Y, s.player.Z = destX, destY, destZ
+	}
 	if hasFacing {
 		s.player.Orientation = normalizeOrientation(facing)
 	}
 	s.playerScriptMoveType = moveType
-	s.playerScriptMoveEnds = time.Now().Add(time.Duration(duration) * time.Millisecond)
+	s.playerScriptMoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
+	s.playerSpline = playerSplineRun{path: points, start: now, ends: s.playerScriptMoveEnds}
 	if transportExit {
 		s.server.broadcastMonsterMoveTransportExitInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, facing, phase, playerTransGUID(s.player))
+	} else if len(points) > 2 {
+		s.server.broadcastMonsterMoveMultiInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, points, duration, walkFlag, facing, hasFacing, phase, 0, false, animTierNone)
 	} else {
 		s.server.broadcastMonsterMoveInInstance(mapID, instanceID, guid, fromX, fromY, fromZ, destX, destY, destZ, duration, walkFlag, facing, hasFacing, phase, 0)
 	}
@@ -146,40 +161,64 @@ func (s *session) playerScriptMoveTypeNow() (uint32, bool) {
 	return s.playerScriptMoveType, true
 }
 
-// playerFleeDestination mirrors the first FleeingMovementGenerator leg
-// away from the enemy (a single 24yd straight-line flight; the C++
-// generator repaths continuously, which the creature leg now ports —
-// the player leg stays a single destination because player movement
-// is client-driven). A coincident enemy flees due east.
-func playerFleeDestination(fromX, fromY, fromZ, enemyX, enemyY float32) (float32, float32, float32) {
-	dx := float64(fromX - enemyX)
-	dy := float64(fromY - enemyY)
-	dist := math.Hypot(dx, dy)
-	if dist < 0.2 {
-		dx, dy, dist = 1, 0, 1
+// playerSplineRun is the path of the last launched player script spline; it is
+// current only while ends matches playerScriptMoveEnds.
+type playerSplineRun struct {
+	path        []pathVec
+	start, ends time.Time
+}
+
+// playerSplinePosition is MoveSpline::ComputePosition for the in-flight player
+// script spline, or the stored position when none is running.
+func (s *session) playerSplinePosition(now time.Time) (float32, float32, float32) {
+	run := s.playerSpline
+	total := run.ends.Sub(run.start)
+	if len(run.path) == 0 || total <= 0 || !run.ends.Equal(s.playerScriptMoveEnds) || !now.Before(run.ends) {
+		return s.player.X, s.player.Y, s.player.Z
 	}
-	const fleeDist = 24.0
-	return fromX + float32(dx/dist*fleeDist), fromY + float32(dy/dist*fleeDist), fromZ
+	p := splinePathPoint(run.path, splinePathLength(run.path)*float32(max(0, now.Sub(run.start).Seconds())/total.Seconds()))
+	return p.X, p.Y, p.Z
+}
+
+// updatePlayerSplinePosition is Unit::UpdateSplinePosition (Unit.cpp:538-560)
+// for fear and confuse legs, with the relocation arm of
+// InterruptMovementBasedAuras (:562-570).
+func (s *session) updatePlayerSplinePosition(now time.Time) {
+	run := s.playerSpline
+	if len(run.path) == 0 || !run.ends.Equal(s.playerScriptMoveEnds) || (s.playerScriptMoveType != movementGeneratorFleeing && s.playerScriptMoveType != movementGeneratorConfused) {
+		return
+	}
+	oldX, oldY, oldZ := s.player.X, s.player.Y, s.player.Z
+	if now.Before(run.ends) {
+		s.player.X, s.player.Y, s.player.Z = s.playerSplinePosition(now)
+	} else {
+		end := run.path[len(run.path)-1]
+		s.player.X, s.player.Y, s.player.Z = end.X, end.Y, end.Z
+		s.playerSpline = playerSplineRun{}
+	}
+	if unitRelocated(oldX, oldY, oldZ, s.player.X, s.player.Y, s.player.Z) && s.player.VehicleGUID == 0 {
+		s.removeAurasWithInterruptFlags(auraInterruptFlagMove)
+	}
 }
 
 // stopPlayerScriptSpline is the StopMoving spline leg
-// (Unit.cpp:10501-10511) for players, run by SetStunned/SetRooted:
-// an in-flight script spline (a confused hop included) halts with the
-// MonsterMoveStop broadcast and the stamp clears, so the movement
-// gate and GetMovementType stop reporting it. The atomic-spline model
-// already snapped the session position to the destination at launch,
-// so the stop names that position — there is no interpolated point
-// to halt at. Armed generator slots (playerConfused, chase, follow)
-// stay armed: StopMoving stops the spline, not the generator; the
-// tick's playerScriptMoveNotMove gate pauses them while rooted or
-// stunned. A taxi flight is not a script spline and is untouched.
+// (Unit.cpp:10501-10511) for players: an in-flight script spline
+// halts at its live point with the MonsterMoveStop broadcast and the
+// stamp clears, so the movement gate and GetMovementType stop
+// reporting it. Armed generator slots (playerConfused, playerFleeing,
+// chase, follow) stay armed: StopMoving stops the spline, not the
+// generator; the tick's playerScriptMoveNotMove gate pauses them while
+// rooted or stunned. A taxi flight is not a script spline and is
+// untouched.
 func (s *session) stopPlayerScriptSpline() {
 	if s == nil || s.player == nil {
 		return
 	}
+	s.updatePlayerSplinePosition(time.Now())
 	if _, flying := s.playerScriptMoveTypeNow(); !flying {
 		return
 	}
+	s.player.X, s.player.Y, s.player.Z = s.playerSplinePosition(time.Now())
 	s.clearPlayerScriptSplineStamp()
 	if s.server != nil {
 		s.server.broadcastMonsterMoveStopInInstance(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, s.currentPlayerPhaseMask(), playerTransGUID(s.player))
@@ -199,14 +238,15 @@ func (s *session) clearPlayerScriptSplineStamp() {
 	}
 	s.playerScriptMoveType = 0
 	s.playerScriptMoveEnds = time.Time{}
+	s.playerSpline = playerSplineRun{}
 }
 
-// clearPlayerScriptMoveSlots drops the MoveChase / MoveFollow /
-// MoveConfused ACTIVE slots (MotionMaster::Clear, the MoveClear /
-// MoveExpire twin, and the ACTIVE-replacement legs of MoveTo,
-// MoveJump and MoveFleeing). It never touches the in-flight spline
-// stamp: Clear removes generators, not the spline in motion, the
-// creature clearScriptChaseFollow precedent.
+// clearPlayerScriptMoveSlots drops the MoveChase / MoveFollow
+// NORMAL-priority slots (MotionMaster::Clear, the MoveClear /
+// MoveExpire twin, and the replacement legs of MoveTo and MoveJump).
+// It never touches the in-flight spline stamp, the creature
+// clearScriptChaseFollow precedent. The HIGHEST-priority fear and
+// confuse slot is clearPlayerControlSlot.
 func (s *session) clearPlayerScriptMoveSlots() {
 	if s == nil {
 		return
@@ -217,8 +257,52 @@ func (s *session) clearPlayerScriptMoveSlots() {
 	s.playerFollowTargetGUID = 0
 	s.playerFollowDist = 0
 	s.playerFollowAngle = 0
+}
+
+// clearPlayerControlSlot finalizes a running confused or fleeing generator
+// (ConfusedMovementGenerator.cpp:141-150, FleeingMovementGenerator.cpp:110-120)
+// and reports whether one ran; the caller sends the flag update.
+func (s *session) clearPlayerControlSlot() bool {
+	if s == nil || s.player == nil || (!s.playerConfused && !s.playerFleeing) {
+		return false
+	}
+	s.player.UnitFlags &^= unitFlagConfused | unitFlagFleeing
 	s.playerConfused = false
-	s.playerConfusedWaitUntil = time.Time{}
+	s.playerFleeing = false
+	s.playerFleeTargetGUID = 0
+	s.playerControlNextAt = time.Time{}
+	s.playerControlSpeedPending = false
+	s.stopPlayerScriptSpline()
+	return true
+}
+
+// startPlayerConfused is MotionMaster::MoveConfused for a player with
+// ConfusedMovementGenerator::DoInitialize (ConfusedMovementGenerator.cpp:43-58).
+func (s *session) startPlayerConfused() {
+	if s == nil || s.player == nil || s.player.Health == 0 {
+		return
+	}
+	s.clearPlayerControlSlot()
+	s.player.UnitFlags |= unitFlagConfused
+	s.stopPlayerScriptSpline()
+	s.playerConfusedOrigin = pathVec{s.player.X, s.player.Y, s.player.Z}
+	s.playerConfused = true
+	s.sendPlayerUpdate()
+}
+
+// startPlayerFlee is MotionMaster::MoveFleeing for a player, which ignores the
+// duration (MotionMaster.cpp:618-633), with FleeingMovementGenerator::DoInitialize.
+func (s *session) startPlayerFlee(targetGUID uint64) {
+	if s == nil || s.player == nil || s.player.Health == 0 || targetGUID == 0 {
+		return
+	}
+	s.clearPlayerControlSlot()
+	s.player.UnitFlags |= unitFlagFleeing
+	s.stopPlayerScriptSpline()
+	s.playerFleeTargetGUID = targetGUID
+	s.playerFleeing = true
+	s.stepPlayerControl(time.Now())
+	s.sendPlayerUpdate()
 }
 
 // playerScriptTarget resolves a MoveChase / MoveFollow target GUID to
@@ -295,24 +379,27 @@ func (s *Server) updatePlayerScriptMovement(now time.Time) {
 // stepPlayerScriptMovement is one world-tick step for a single
 // player. Death finalizes the generators (Chase / Confused Update
 // return false on a dead owner); a taxi flight owns movement, so
-// the slots wait it out instead of fighting it. Slots are
-// mutually exclusive (arming one clears the others), so the
-// chain order only mirrors the creature GetMovementType
-// precedence (confused, chase, follow).
+// the slots wait it out instead of fighting it. Fear and confuse
+// run at HIGHEST priority over an armed chase or follow, which
+// resumes once they finalize.
 func (s *session) stepPlayerScriptMovement(now time.Time) {
 	if s == nil || s.player == nil {
 		return
 	}
+	s.updatePlayerSplinePosition(now)
 	if s.player.Health == 0 {
 		s.clearPlayerScriptMoveSlots()
+		if s.clearPlayerControlSlot() {
+			s.sendPlayerUpdate()
+		}
 		return
 	}
 	if s.player.TaxiPath != "" {
 		return
 	}
 	switch {
-	case s.playerConfused:
-		s.stepPlayerConfused(now)
+	case s.playerConfused, s.playerFleeing:
+		s.stepPlayerControl(now)
 	case s.playerChaseTargetGUID != 0:
 		s.stepPlayerChase()
 	case s.playerFollowTargetGUID != 0:
@@ -398,40 +485,89 @@ func (s *session) stepPlayerFollow() {
 	s.launchPlayerScriptSpline(destX, destY, tz, false, movementGeneratorFollow)
 }
 
-// stepPlayerConfused is ConfusedMovementGenerator::DoUpdate for a
-// script MoveConfused slot (ConfusedMovementGenerator.cpp): one
-// hop per timer expiry — 4*frand-2 yards along a random angle,
-// walk, then a 800-1500ms pause stamped on
-// playerConfusedWaitUntil (the creature launchCreatureConfusedSpline
-// arm). LOS and pathfinding re-checks have no bridge (no
-// PathGenerator). A failed launch retries after 500ms instead
-// of hot-looping the tick.
-func (s *session) stepPlayerConfused(now time.Time) {
-	if now.Before(s.playerConfusedWaitUntil) {
-		return
-	}
+// stepPlayerControl is the DoUpdate shared by the player confused and fleeing
+// generators (ConfusedMovementGenerator.cpp:69-87, FleeingMovementGenerator.cpp:72-95).
+func (s *session) stepPlayerControl(now time.Time) {
 	if s.playerScriptMoveNotMove() {
+		s.stopPlayerScriptSpline()
+		if s.playerControlNextAt.After(now) {
+			s.playerControlNextAt = s.playerControlNextAt.Add(100 * time.Millisecond)
+		}
 		return
 	}
-	angle := rand.Float64() * 2 * math.Pi
-	dist := 4*rand.Float64() - 2
-	destX := s.player.X + float32(dist*math.Cos(angle))
-	destY := s.player.Y + float32(dist*math.Sin(angle))
-	if !s.launchPlayerScriptSpline(destX, destY, s.player.Z, true, movementGeneratorConfused) {
-		s.playerConfusedWaitUntil = now.Add(500 * time.Millisecond)
+	if _, flying := s.playerScriptMoveTypeNow(); (flying && !s.playerControlSpeedPending) || (!flying && now.Before(s.playerControlNextAt)) {
 		return
 	}
-	s.playerConfusedWaitUntil = s.playerScriptMoveEnds.Add(time.Duration(800+rand.Intn(701)) * time.Millisecond)
+	s.playerControlSpeedPending = false
+	s.launchPlayerControlLeg(now)
+}
+
+// launchPlayerControlLeg picks and launches one confused hop
+// (ConfusedMovementGenerator.cpp:89-124) or flee leg
+// (FleeingMovementGenerator.cpp:137-222), retrying in 200ms without line of
+// sight and in 100ms without a usable path.
+func (s *session) launchPlayerControlLeg(now time.Time) {
+	if s.server == nil {
+		return
+	}
+	x, y, z := s.player.X, s.player.Y, s.player.Z
+	src, reach := newPlayerPathSource(s), miscPlayerCombatReach(s.player)
+	origin, moveType := s.playerConfusedOrigin, uint32(movementGeneratorConfused)
+	dist, angle := float32(4*rand.Float64()-2), float32(rand.Float64()*2*math.Pi)
+	if s.playerFleeing {
+		tx, ty, tz, targetReach, known := s.playerFleeTarget(now)
+		dist, angle = fleePoint(x, y, z, tx, ty, tz, float64(reach), float64(targetReach), known)
+		origin, moveType = pathVec{x, y, z}, movementGeneratorFleeing
+	}
+	destX, destY, destZ := s.server.movePositionToFirstCollision(src, origin.X, origin.Y, origin.Z, s.player.Orientation, dist, angle)
+	if !s.server.isWithinLOSXYZ(s.player.Map, losEndpoint{x: x, y: y, z: z, collision: src.pathCollisionHeight(), reach: reach, isPlayer: true}, destX, destY, destZ) {
+		s.playerControlNextAt = now.Add(200 * time.Millisecond)
+		return
+	}
+	path := NewPathGenerator(s.server, src)
+	path.SetPathLengthLimit(30.0)
+	ok := path.CalculatePath(destX, destY, destZ, false)
+	points := path.PathPoints()
+	if !ok || path.PathType()&(pathfindNopath|pathfindShortcut|pathfindFarFromPoly) != 0 || len(points) == 0 {
+		s.playerControlNextAt = now.Add(100 * time.Millisecond)
+		return
+	}
+	pause := time.Duration(800+rand.Intn(701)) * time.Millisecond
+	s.playerControlNextAt = now.Add(pause)
+	if s.launchPlayerSplinePath(points, moveType == movementGeneratorConfused, moveType, 0, false, false) {
+		s.playerControlNextAt = s.playerScriptMoveEnds.Add(pause)
+	}
+}
+
+// playerFleeTarget resolves the flee target on the player's map to its live
+// position and combat reach (FleeingMovementGenerator.cpp:187-201).
+func (s *session) playerFleeTarget(now time.Time) (x, y, z, reach float32, ok bool) {
+	if sess := s.server.findSessionByGUID(s.playerFleeTargetGUID); sess != nil && sess.player != nil {
+		if sess.player.Map != s.player.Map || sess.player.InstanceID != s.player.InstanceID {
+			return 0, 0, 0, 0, false
+		}
+		return sess.player.X, sess.player.Y, sess.player.Z, miscPlayerCombatReach(sess.player), true
+	}
+	motion := s.server.findCreatureMotion(s.player.Map, s.player.InstanceID, s.playerFleeTargetGUID)
+	if motion == nil {
+		return 0, 0, 0, 0, false
+	}
+	s.server.motionMu.Lock()
+	defer s.server.motionMu.Unlock()
+	x, y, z = creatureSplinePosition(motion, now)
+	return x, y, z, motion.combatReachOrDefault(), true
 }
 
 // playerScriptMovementType derives the armed-slot type for
 // GetMovementType, in the creature creatureMovementType
-// precedence (confused, chase, follow); 0 when no slot is armed.
+// precedence (fleeing, confused, chase, follow); 0 when no slot is armed.
 func (s *session) playerScriptMovementType() uint32 {
 	if s == nil {
 		return 0
 	}
 	switch {
+	case s.playerFleeing:
+		return movementGeneratorFleeing
 	case s.playerConfused:
 		return movementGeneratorConfused
 	case s.playerChaseTargetGUID != 0:

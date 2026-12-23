@@ -679,17 +679,9 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// UNIT_FLAG_CONFUSED (:52) ahead of the first hop.
 	methods["MoveConfused"] = func(_ context.Context, args []any) ([]any, error) {
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
-			s.server.motionMu.Lock()
-			if motion.Health == 0 {
-				s.server.motionMu.Unlock()
-				return nil, nil
+			if s.server.initCreatureConfused(motion) {
+				s.server.launchCreatureConfusedSpline(motion, time.Now())
 			}
-			motion.Confused = true
-			motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ = motion.X, motion.Y, motion.Z
-			motion.ConfusedOriginKnown = true
-			s.server.motionMu.Unlock()
-			s.server.updateCreatureUnitFlag(motion, unitFlagConfused, true)
-			s.server.launchCreatureConfusedSpline(motion, time.Now())
 		}
 		return nil, nil
 	}

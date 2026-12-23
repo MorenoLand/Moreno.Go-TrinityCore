@@ -523,26 +523,18 @@ func (s *session) playerFearAuraCaster() (uint64, bool) {
 // :11700-11732) the SetControlled dispatch and
 // ApplyControlStatesIfNeeded run: the shared target/control leg
 // plus the generator and UNIT_FLAG legs. Confused arms the
-// playerConfused hop slot (lua_player_spline.go stepPlayerConfused,
+// playerConfused hop slot (lua_player_spline.go stepPlayerControl,
 // the ConfusedMovementGenerator twin) with UNIT_FLAG_CONFUSED
-// (ConfusedMovementGenerator.cpp:52); the slot replaces chase/
-// follow (one ACTIVE generator). Feared resolves the fear aura's
-// caster, else getAttackerForHelper (Unit.cpp:11710-11711), and
-// launches the single flee spline (playerFleeDestination, the Lua
-// MoveFleeing delta: C++ repaths continuously, Go launches once)
-// with UNIT_FLAG_FLEEING (FleeingMovementGenerator.cpp:57); no
-// resolvable enemy means MoveFleeing returns early
-// (MotionMaster.cpp:620-621) and neither spline nor flag installs.
-// The flee duration leg (untimed with a fear aura, the 7000ms
-// CONFIG_CREATURE_FAMILY_FLEE_DELAY timed leg without) rides the
-// spline stamp type only -- no player flee slot repaths or
-// finalizes on expiry, so a timed leg's flag clears only on the
-// dispatch remove. A dead player installs no generator or flag
+// (ConfusedMovementGenerator.cpp:52). Feared resolves the fear aura's
+// caster, else getAttackerForHelper (Unit.cpp:11710-11711), and arms
+// the untimed playerFleeing slot with UNIT_FLAG_FLEEING
+// (FleeingMovementGenerator.cpp:57): MoveFleeing drops the duration
+// for players (MotionMaster.cpp:631-632). No resolvable enemy means
+// MoveFleeing returns early (:620-621) and neither slot nor flag
+// installs. A dead player installs no generator or flag
 // (DoInitialize returns first) but the target/control leg already
-// ran. Clear drops the flag and, for confused, the hop slot
-// (Remove(CONFUSED_MOTION_TYPE)); an in-flight hop/flee spline
-// finishes, the creature clear legs' shape. The flee clear's
-// MoveTargetedHome arm is creature-only in C++
+// ran. Clear finalizes the slot: flag off and StopMoving at the live
+// point. The flee clear's MoveTargetedHome arm is creature-only in C++
 // (Unit.cpp:11721-11722), so no player home leg exists here.
 func (s *session) setPlayerConfusedFearedLeg(apply bool, state uint32) {
 	if s == nil || s.player == nil {
@@ -555,47 +547,21 @@ func (s *session) setPlayerConfusedFearedLeg(apply bool, state uint32) {
 		}
 		switch state {
 		case unitStateConfused:
-			s.player.UnitFlags |= unitFlagConfused
-			s.playerChaseTargetGUID = 0
-			s.playerChaseDist = 0
-			s.playerChaseAngle = 0
-			s.playerFollowTargetGUID = 0
-			s.playerFollowDist = 0
-			s.playerFollowAngle = 0
-			s.playerConfused = true
-			s.playerConfusedWaitUntil = time.Time{}
-			s.sendPlayerUpdate()
+			s.startPlayerConfused()
 		case unitStateFleeing:
-			moveType := uint32(movementGeneratorFleeing)
-			enemyGUID, hasFear := s.playerFearAuraCaster()
-			if !hasFear {
-				moveType = movementGeneratorTimedFleeing
+			if s.server == nil {
+				return
 			}
-			if enemyGUID == 0 && s.server != nil {
+			enemyGUID, _ := s.playerFearAuraCaster()
+			if _, _, _, ok := s.server.unitPositionByGUID(s.player.Map, s.player.InstanceID, enemyGUID); !ok {
 				enemyGUID = s.server.attackerForHelper(s.player.Map, s.player.InstanceID, s.playerGUID)
 			}
-			if enemyGUID == 0 || s.server == nil {
-				return
-			}
-			enemyX, enemyY, _, ok := s.server.unitPositionByGUID(s.player.Map, s.player.InstanceID, enemyGUID)
-			if !ok {
-				return
-			}
-			s.player.UnitFlags |= unitFlagFleeing
-			s.clearPlayerScriptMoveSlots()
-			destX, destY, destZ := playerFleeDestination(s.player.X, s.player.Y, s.player.Z, enemyX, enemyY)
-			s.launchPlayerScriptSpline(destX, destY, destZ, false, moveType)
-			s.sendPlayerUpdate()
+			s.startPlayerFlee(enemyGUID)
 		}
 		return
 	}
-	switch state {
-	case unitStateConfused:
-		s.player.UnitFlags &^= unitFlagConfused
-		s.playerConfused = false
-		s.playerConfusedWaitUntil = time.Time{}
-	case unitStateFleeing:
-		s.player.UnitFlags &^= unitFlagFleeing
+	if (state == unitStateConfused && s.playerConfused) || (state == unitStateFleeing && s.playerFleeing) {
+		s.clearPlayerControlSlot()
 	}
 	s.setPlayerControlLeg(false)
 	s.sendPlayerUpdate()

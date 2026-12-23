@@ -1801,7 +1801,19 @@ func (s *Server) chaseRangeCheck(ctx context.Context, motion *creatureMotion, ta
 // creatureChasePaused is the pause gate at the head of
 // ChaseMovementGenerator::Update (ChaseMovementGenerator.cpp:105).
 func (s *Server) creatureChasePaused(motion *creatureMotion, now time.Time) bool {
-	return motion.ScriptRooted || motion.ScriptStunned || motion.NoCombatMovement || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) || creatureMovementPreventedByCasting(motion, now) || (motion.ScriptChaseTargetGUID != 0 && motion.ScriptChaseTargetGUID != motion.TargetGUID)
+	return s.creatureNotMove(motion, now) || motion.NoCombatMovement || (motion.ScriptChaseTargetGUID != 0 && motion.ScriptChaseTargetGUID != motion.TargetGUID)
+}
+
+// creatureNotMove is the UNIT_STATE_NOT_MOVE || IsMovementPreventedByCasting
+// gate every generator update opens with.
+func (s *Server) creatureNotMove(motion *creatureMotion, now time.Time) bool {
+	return motion.ScriptRooted || motion.ScriptStunned || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) || creatureMovementPreventedByCasting(motion, now)
+}
+
+// creatureLOSToPoint is WorldObject::IsWithinLOS (Object.cpp:1252-1270) for a
+// creature standing at ox/oy/oz.
+func (s *Server) creatureLOSToPoint(motion *creatureMotion, ox, oy, oz, x, y, z float32) bool {
+	return s.isWithinLOSXYZ(motion.Map, losEndpoint{x: ox, y: oy, z: oz, collision: s.unitCollisionHeight(motion.Map, motion.InstanceID, motion.GUID), reach: motion.combatReachOrDefault()}, x, y, z)
 }
 
 // chasePath routes a chase leg (ChaseMovementGenerator.cpp:177-211) to the
@@ -1836,7 +1848,12 @@ func creatureChaseOwnsSpline(motion *creatureMotion, now time.Time) bool {
 	if motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || now.Before(motion.FleeingUntil) {
 		return false
 	}
-	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorRandom || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
+	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorRandom || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
+}
+
+// creatureControlLeg reports a spline a fear or confuse generator launched.
+func creatureControlLeg(motion *creatureMotion) bool {
+	return motion.ScriptMoveType == movementGeneratorFleeing || motion.ScriptMoveType == movementGeneratorConfused
 }
 
 // creatureLOSToVictim is IsWithinLOSInMap(victim) (Object.cpp:1272-1296)
@@ -7893,20 +7910,19 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 	s.motionMu.Lock()
 	motion.SplineChain = nil
 	s.motionMu.Unlock()
-	// NOT_MOVE aura leg (Unit.h:256 root|stun) — auraMu, never taken
-	// under motionMu.
-	if s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) {
+	// SetTargetLocation (FleeingMovementGenerator.cpp:142-148) stops a
+	// NOT_MOVE owner instead of launching. The aura leg takes auraMu, so
+	// the gate runs outside motionMu.
+	if motion.Health == 0 || s.creatureNotMove(motion, now) {
+		if motion.Health != 0 {
+			s.stopCreatureSpline(motion)
+		}
 		s.motionMu.Lock()
 		motion.FleeNextAt = now
 		s.motionMu.Unlock()
 		return false
 	}
 	s.motionMu.Lock()
-	if motion.Health == 0 || motion.ScriptRooted || motion.ScriptStunned || creatureMovementPreventedByCasting(motion, now) {
-		motion.FleeNextAt = now
-		s.motionMu.Unlock()
-		return false
-	}
 	// MoveSplineInit::Launch (MoveSplineInit.cpp:60-68): a re-path
 	// mid-flight starts from the running spline's ComputePosition,
 	// not the snapped destination — the timer arm lands first
@@ -7922,7 +7938,8 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 		if sess := s.findSessionByGUID(fleeTargetGUID); sess != nil && sess.player != nil && sess.player.Map == mapID && sess.player.InstanceID == instanceID {
 			targetX, targetY, targetZ, targetReach = sess.player.X, sess.player.Y, sess.player.Z, float64(sess.player.CombatReach)
 		} else if tm := s.findCreatureMotion(mapID, instanceID, fleeTargetGUID); tm != nil {
-			targetX, targetY, targetZ, targetReach = tm.X, tm.Y, tm.Z, float64(tm.CombatReach)
+			targetX, targetY, targetZ = creatureSplinePosition(tm, now)
+			targetReach = float64(tm.CombatReach)
 		}
 	}
 	fleeDist, fleeAngle := fleePoint(fromX, fromY, fromZ, targetX, targetY, targetZ, ownerReach, targetReach, targetKnown)
@@ -7936,7 +7953,7 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 		s.motionMu.Unlock()
 		return false
 	}
-	if !s.hasLineOfSight(mapID, fromX, fromY, fromZ, destX, destY, destZ) {
+	if !s.creatureLOSToPoint(motion, fromX, fromY, fromZ, destX, destY, destZ) {
 		s.motionMu.Lock()
 		motion.FleeNextAt = now.Add(200 * time.Millisecond)
 		s.motionMu.Unlock()
@@ -9244,14 +9261,13 @@ func (s *Server) launchCreatureConfusedSpline(motion *creatureMotion, now time.T
 	if motion.ConfusedOriginKnown {
 		ox, oy, oz = motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ
 	}
-	mapID := motion.Map
 	s.motionMu.Unlock()
 	angle := rand.Float64() * 2 * math.Pi
 	dist := 4*rand.Float64() - 2
 	destX, destY, destZ := s.movePositionToFirstCollision(newCreaturePathSource(s, motion), ox, oy, oz, orientation, float32(dist), float32(angle))
 	// ConfusedMovementGenerator.cpp:96-101: the destination must be
 	// in LOS or the hop retries in 200ms.
-	if !s.hasLineOfSight(mapID, lx, ly, lz, destX, destY, destZ) {
+	if !s.creatureLOSToPoint(motion, lx, ly, lz, destX, destY, destZ) {
 		s.motionMu.Lock()
 		motion.WaitUntil = now.Add(200 * time.Millisecond)
 		s.motionMu.Unlock()
@@ -9321,6 +9337,23 @@ func (s *Server) setCreatureConfusedForce(motion *creatureMotion) {
 	s.setCreatureConfusedMode(motion, true, true)
 }
 
+// initCreatureConfused is ConfusedMovementGenerator::DoInitialize
+// (ConfusedMovementGenerator.cpp:43-58); false on a dead owner.
+func (s *Server) initCreatureConfused(motion *creatureMotion) bool {
+	if motion.Health == 0 {
+		return false
+	}
+	s.updateCreatureUnitFlag(motion, unitFlagConfused, true)
+	s.stopCreatureSpline(motion)
+	s.motionMu.Lock()
+	motion.Confused = true
+	motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ = motion.X, motion.Y, motion.Z
+	motion.ConfusedOriginKnown = true
+	motion.WaitUntil = time.Time{}
+	s.motionMu.Unlock()
+	return true
+}
+
 func (s *Server) setCreatureConfusedMode(motion *creatureMotion, apply, force bool) {
 	if s == nil || motion == nil {
 		return
@@ -9346,22 +9379,10 @@ func (s *Server) setCreatureConfusedMode(motion *creatureMotion, apply, force bo
 			// runs none either. The only callers are those two
 			// unit_control.go arms, so no direct caller loses it.
 		}
-		s.motionMu.Lock()
-		if motion.Health == 0 {
-			s.motionMu.Unlock()
+		stunned = stunned || motion.ScriptStunned
+		if !s.initCreatureConfused(motion) {
 			return
 		}
-		stunned = stunned || motion.ScriptStunned
-		motion.Confused = true
-		// ConfusedMovementGenerator::DoInitialize
-		// (ConfusedMovementGenerator.cpp:53-56): StopMoving plus the
-		// hop origin snapshot. The stop has no Go twin on install
-		// (atomic splines finish; the hop launch supersedes), the
-		// same delta as the launch gates.
-		motion.ConfusedX, motion.ConfusedY, motion.ConfusedZ = motion.X, motion.Y, motion.Z
-		motion.ConfusedOriginKnown = true
-		s.motionMu.Unlock()
-		s.updateCreatureUnitFlag(motion, unitFlagConfused, true)
 		// The SMSG_ATTACK_STOP rides the SetControlled dispatch
 		// (unit_control.go); C++ SetConfused sends none.
 		if !stunned {
@@ -14224,6 +14245,22 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		motion.ChaseTargetKnown = false
 		setCreatureCannotReachTarget(motion, false, now)
 	}
+	// Fear and confuse updates also run mid-leg: a NOT_MOVE owner stops
+	// (FleeingMovementGenerator.cpp:77-83, ConfusedMovementGenerator.cpp:74-80)
+	// and an expired timed flee finalizes with StopMoving (:241-262).
+	fleeTimedOut := !motion.Fleeing && !motion.FleeingUntil.IsZero() && !now.Before(motion.FleeingUntil)
+	controlled := motion.Fleeing || motion.Confused || now.Before(motion.FleeingUntil)
+	controlBlocked := controlled && s.creatureNotMove(motion, now)
+	if creatureControlLeg(motion) && (controlBlocked || (fleeTimedOut && motion.ScriptMoveType == movementGeneratorFleeing)) {
+		s.stopCreatureSpline(motion)
+	}
+	// The re-path timers hold still while the owner is interrupted.
+	if controlBlocked && motion.FleeNextAt.After(now) {
+		motion.FleeNextAt = motion.FleeNextAt.Add(100 * time.Millisecond)
+	}
+	if controlBlocked && motion.Confused && motion.WaitUntil.After(now) {
+		motion.WaitUntil = motion.WaitUntil.Add(100 * time.Millisecond)
+	}
 	if motion.Moving && !chaseSpline {
 		if now.Before(motion.MoveEnds) {
 			// Unit::SetRooted / Unit::SetStunned -> StopMoving
@@ -14438,10 +14475,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// the tick skips combat/wander until SetFeared(false) clears it.
 	// A landed leg re-paths on FleeNextAt (FleeingMovementGenerator
 	// ::DoUpdate, FleeingMovementGenerator.cpp:72-102) instead of
-	// standing still; the NOT_MOVE / casting-prevented stop is the
-	// launch gate inside launchCreatureFleeLeg (the mid-leg StopMoving
-	// has no Go twin — atomic splines finish first, the same delta as
-	// the waypoint/confused launch gates).
+	// standing still; the NOT_MOVE / casting-prevented stop ran above.
 	if motion.Fleeing {
 		s.repathCreatureFleeIfDue(motion, now)
 		return
@@ -14479,8 +14513,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// expiry flicker C++ clients see. The critter evade-home arm
 		// below still runs after the handshake, as in C++ (Finalize runs
 		// before CritterAI::OnMovementGeneratorFinalized evades).
-		motion.Moving = false
-		motion.MoveEnds = time.Time{}
+		s.stopCreatureSpline(motion)
 		if motion.Health > 0 && motion.InCombat && motion.TargetGUID != 0 {
 			victimAlive := false
 			if vs := s.findSessionByGUID(motion.TargetGUID); vs != nil && vs.player != nil {
@@ -14562,6 +14595,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// temp summons are not pets, so the summoned step runs it.
 	if len(motion.AssistQueue) > 0 && (motion.OwnerGUID == 0 || summoned) && !now.Before(motion.AssistQueue[0].at) {
 		s.fireCreatureAssistance(ctx, motion, players, now)
+	}
+
+	// ConfusedMovementGenerator::DoUpdate (ConfusedMovementGenerator.cpp:84-124)
+	// hops at any range from the victim, in and out of combat.
+	if motion.Confused && !motion.Evading && !controlBlocked && !motion.Moving && !now.Before(motion.WaitUntil) {
+		s.launchCreatureConfusedSpline(motion, now)
 	}
 
 	// 1. If currently in combat with a target:
@@ -17572,9 +17611,6 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					// in-range swing already ran above, matching
 					// C++'s AI update under the generator.
 					if motion.Confused {
-						if !now.Before(motion.WaitUntil) {
-							s.launchCreatureConfusedSpline(motion, now)
-						}
 						return
 					}
 					// ChaseMovementGenerator re-paths whenever the target moves
@@ -18651,14 +18687,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	}
 	// ConfusedMovementGenerator::DoUpdate
 	// (ConfusedMovementGenerator.cpp): while the confused leg runs, the
-	// creature hops to short random points (the launchCreatureConfusedSpline
-	// arm: 4*frand-2 yards, walk, 800-1500ms pause) instead of wandering.
-	// The launch gate above already enforces the generator's NOT_MOVE /
-	// casting-prevented stop. In-combat creatures take the same hop from
-	// the combat section's chase gate instead of chasing; this arm covers
-	// the out-of-combat wander.
+	// creature hops to short random points instead of wandering; the hop
+	// itself launches ahead of the combat step.
 	if motion.Confused && !motion.InCombat {
-		s.launchCreatureConfusedSpline(motion, now)
 		return
 	}
 	// Script MoveFollow leg (FollowMovementGenerator::DoUpdate,

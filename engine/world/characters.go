@@ -1009,6 +1009,10 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	s.rooted = false
 	s.rootTimes = 0
 	s.rootedByScript = false
+	s.clearPlayerScriptMoveSlots()
+	s.clearPlayerScriptSplineStamp()
+	s.playerConfused, s.playerFleeing, s.playerControlSpeedPending = false, false, false
+	s.playerFleeTargetGUID, s.playerControlNextAt = 0, time.Time{}
 	s.playerLocked = false
 	s.inFlight = false
 	s.taxiFlight = nil

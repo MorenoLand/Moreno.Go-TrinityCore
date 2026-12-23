@@ -796,18 +796,23 @@ type session struct {
 	// MoveClear/MoveExpire (MotionMaster::Clear) and by MoveTo /
 	// MoveJump / MoveFleeing (ACTIVE replacement), never by
 	// MoveStop (Unit::StopMoving removes no generator).
-	// playerConfused is the MotionMaster::MoveConfused generator arm,
-	// with playerConfusedWaitUntil the hop-pause stamp
-	// (ConfusedMovementGenerator traveltime + 800-1500ms).
+	// playerConfused and playerFleeing are the mutually exclusive
+	// HIGHEST-priority MoveConfused / MoveFleeing generators, with
+	// playerControlNextAt their shared timer (traveltime + 800-1500ms).
 	// Session lifetime only, never persisted.
-	playerChaseTargetGUID   uint64
-	playerChaseDist         float32
-	playerChaseAngle        float32
-	playerFollowTargetGUID  uint64
-	playerFollowDist        float32
-	playerFollowAngle       float32
-	playerConfused          bool
-	playerConfusedWaitUntil time.Time
+	playerChaseTargetGUID     uint64
+	playerChaseDist           float32
+	playerChaseAngle          float32
+	playerFollowTargetGUID    uint64
+	playerFollowDist          float32
+	playerFollowAngle         float32
+	playerConfused            bool
+	playerConfusedOrigin      pathVec
+	playerFleeing             bool
+	playerFleeTargetGUID      uint64
+	playerControlNextAt       time.Time
+	playerControlSpeedPending bool
+	playerSpline              playerSplineRun
 	// factionNativeAfterRemove mirrors Unit::RestoreFaction in the
 	// AuraEffect::HandleAuraModFaction remove leg (SpellAuraEffects.cpp:4808):
 	// removing a 243 aura restores the native faction unconditionally, even
