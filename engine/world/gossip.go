@@ -228,11 +228,8 @@ func (s *session) setGossipHelloFactionVisible(ctx context.Context, entry uint32
 // Creature::SetHomePosition(GetPosition()) in HandleGossipHelloOpcode
 // (NPCHandler.cpp:168-169) and HandleQuestgiverHelloOpcode
 // (QuestHandler.cpp:96-97). The default stop time is 3 minutes
-// (Creature.MovingStopTimeForPlayer, World.cpp:1230). C++ stops the spline
-// in place and pauses the current generator; Go cancels the current wander
-// leg and holds WaitUntil so no new leg starts until the pause expires, and
-// re-bases the home position at the current spot. Mid-chase NPCs keep their
-// pursuit state (chase runs outside the wander WaitUntil gate).
+// (Creature.MovingStopTimeForPlayer, World.cpp:1230). Only the default
+// generator pauses, so a mid-chase NPC keeps its pursuit.
 func (s *session) pauseCreatureMotionForHello(guid uint64) {
 	if s == nil || s.server == nil || s.player == nil {
 		return
@@ -243,21 +240,9 @@ func (s *session) pauseCreatureMotionForHello(guid uint64) {
 		s.server.motionMu.Unlock()
 		return
 	}
-	// PauseMovement's forced leg is StopMoving (Unit.cpp:10522-10523):
-	// halt at the interpolated spline point and broadcast the stop;
-	// SetHomePosition(GetPosition()) then re-bases home there, not at
-	// the launch destination.
-	wasMoving := motion.Moving
-	x, y, z := creatureSplinePosition(motion, time.Now())
-	motion.X, motion.Y, motion.Z = x, y, z
-	motion.Moving = false
-	motion.WaitUntil = time.Now().Add(3 * time.Minute)
-	motion.HomeX, motion.HomeY, motion.HomeZ = x, y, z
-	mapID, instanceID, phase, transportGUID := motion.Map, motion.InstanceID, motion.PhaseMask, motion.TransportGUID
 	s.server.motionMu.Unlock()
-	if wasMoving {
-		s.server.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
-	}
+	s.server.pauseCreatureMovement(motion, 3*60*1000, 0, true)
+	s.server.setCreatureHomeHere(motion)
 }
 
 func (s *session) handleGossipSelectOption(ctx context.Context, payload []byte) bool {

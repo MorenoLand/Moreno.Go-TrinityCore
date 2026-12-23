@@ -4309,11 +4309,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// the halt an ended escort would loop back to node 0 — the Thrall
 	// Old Hillsbrad waypoint-108 end rides this.
 	methods["StopEscort"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.creatureMoveIdle(motion)
 		s.motionMu.Lock()
 		motion.EscortPlayerGUID = 0
-		motion.EscortPaused = false
-		motion.MoveType = 0
-		motion.Moving = false
 		s.motionMu.Unlock()
 		return nil, nil
 	}
@@ -10127,7 +10125,7 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	motion.Spells = spells
 	motion.PathID = pathID
 	motion.Points = points
-	motion.NextIdx = 0
+	motion.Waypoint = nil
 	// InitEntry default movement type (Creature.cpp:542-544): template
 	// MovementType (data is nil on this path), RANDOM demoted to IDLE
 	// when the wander distance is zero.

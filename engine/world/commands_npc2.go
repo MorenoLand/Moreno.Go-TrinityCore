@@ -302,9 +302,8 @@ func (s *session) npcMovementReset(ctx context.Context, motion *creatureMotion, 
 		motion.PathID = 0
 		motion.Points = points
 		motion.PathOneShot = false
-		motion.PathStarted = false
 	}
-	motion.NextIdx = 0
+	motion.Waypoint = nil
 	motion.WanderRadius, motion.WanderActive = 0, false
 	motion.Moving = false
 	motion.MoveEnds = time.Time{}

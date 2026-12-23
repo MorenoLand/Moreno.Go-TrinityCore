@@ -2067,7 +2067,7 @@ func (s *Server) stepPetFollow(motion *creatureMotion, ownerGUID uint64, now tim
 		return
 	}
 	if motion.Moving && now.Before(motion.MoveEnds) && motion.ScriptMoveType != movementGeneratorFollow {
-		if motion.ScriptMoveType != movementGeneratorChase && motion.ScriptMoveType != 0 {
+		if motion.ScriptMoveType != movementGeneratorChase && motion.ScriptMoveType != 0 && !creatureDefaultLeg(motion) {
 			motion.FollowLastTargetKnown = false
 			return
 		}
@@ -2853,7 +2853,7 @@ func (s *Server) stepPetChase(motion *creatureMotion, victim *playerPos, victimM
 	inFlight := motion.Moving && now.Before(motion.MoveEnds)
 	// A charge, leap or point leg holds the slot; the chase re-initializes
 	// after it (Reset, ChaseMovementGenerator.cpp:87-92).
-	if motion.Moving && motion.ScriptMoveType != 0 && motion.ScriptMoveType != movementGeneratorChase && motion.ScriptMoveType != movementGeneratorFollow {
+	if motion.Moving && motion.ScriptMoveType != 0 && motion.ScriptMoveType != movementGeneratorChase && motion.ScriptMoveType != movementGeneratorFollow && !creatureDefaultLeg(motion) {
 		motion.ChaseTargetKnown = false
 		if inFlight {
 			return

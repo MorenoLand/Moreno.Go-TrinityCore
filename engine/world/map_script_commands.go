@@ -577,8 +577,11 @@ func (s *Server) creatureMoveIdle(motion *creatureMotion) {
 	s.motionMu.Lock()
 	active, replaced := defaultReplaceActive(motion), motion.MoveType != 0
 	motion.MoveType = 0
-	motion.WaypointInterrupted = false
-	motion.PathStarted = false
+	motion.Waypoint = nil
+	motion.EscortPaused = false
+	if motion.MovementPausedSlot == 0 {
+		motion.MovementPaused, motion.MovementPausedUntil = false, time.Time{}
+	}
 	stop, clearWalk := active && motion.Moving, active && replaced && motion.Walking
 	if clearWalk {
 		motion.Walking = false

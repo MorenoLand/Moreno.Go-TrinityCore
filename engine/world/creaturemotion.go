@@ -353,9 +353,7 @@ type creatureMotion struct {
 	// UnitSpeedChanged sets it (WaypointMovementGenerator.h:42) and
 	// DoUpdate relaunches the current node while the leg is still in
 	// flight (:177-178). Set on a run/swim speed change while a
-	// patrol leg is in flight; consumed by
-	// repathCreatureSpeedPendingIfDue (the spline half is the
-	// refresh rescale, the formation signal re-issues).
+	// patrol leg is in flight; consumed by stepCreatureWaypoint.
 	WaypointSpeedUpdatePending bool
 	// PointSpeedUpdatePending is MOVEMENTGENERATOR_FLAG_SPEED_UPDATE_PENDING
 	// (MovementGenerator.h:35, 0x004) for the point generator:
@@ -1073,26 +1071,17 @@ type creatureMotion struct {
 	// Unit.h:1609).
 	ProcDeep int
 
-	PathID  uint32
-	Points  []waypointPoint
-	NextIdx int
+	PathID uint32
+	Points []waypointPoint
+	// Waypoint is the live waypoint generator over Points; nil until it initializes.
+	Waypoint *waypointRun
 	// PathOneShot is the MovePath(pathId, false) twin
 	// (MotionMaster.cpp:1016-1023, WaypointMovementGenerator.cpp:374-378):
 	// a non-repeating path ends after its last node instead of looping.
 	// False is the repeating default every existing patrol carries.
-	PathOneShot bool
-	// PathStarted marks a path run in progress: at least one node has
-	// launched. It distinguishes the pre-first-node NextIdx==0 from the
-	// post-last-node wrap the one-shot finalize keys on.
-	PathStarted bool
-	// WaypointInterrupted is the WaypointMovementGenerator INTERRUPTED
-	// latch (MovementGenerator.h:36, 0x008): set when a NOT_MOVE /
-	// casting-prevented block spans a waypoint leg's landing, so the
-	// arrival event is deferred until the block clears instead of
-	// firing mid-block (WaypointMovementGenerator.cpp:141-167).
-	WaypointInterrupted bool
-	LastWaypointID      uint32 // node id of the last waypoint arrival (Creature::_currentWaypointNodeInfo.first, WaypointMovementGenerator.cpp:264); 0 before the first arrival, the C++ (0,0) default
-	Walking             bool   // persistent MOVEMENTFLAG_WALKING (Creature::SetWalk, Creature.cpp:3012); folded into creatureSplineVelocity, distinct from per-spline walk velocity
+	PathOneShot    bool
+	LastWaypointID uint32 // node id of the last waypoint arrival (Creature::_currentWaypointNodeInfo.first, WaypointMovementGenerator.cpp:264); 0 before the first arrival, the C++ (0,0) default
+	Walking        bool   // persistent MOVEMENTFLAG_WALKING (Creature::SetWalk, Creature.cpp:3012); folded into creatureSplineVelocity, distinct from per-spline walk velocity
 
 	Moving   bool
 	Evading  bool
@@ -1261,6 +1250,8 @@ type waypointPoint struct {
 	Orientation float32
 	MoveType    uint32
 	Delay       uint32
+	EventID     uint32
+	EventChance uint32
 }
 
 // waypointMotionType mirrors WAYPOINT_MOTION_TYPE (MovementDefines.h:30),
@@ -1846,7 +1837,12 @@ func creatureChaseOwnsSpline(motion *creatureMotion, now time.Time) bool {
 	if motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || now.Before(motion.FleeingUntil) {
 		return false
 	}
-	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorFollow || motion.ScriptMoveType == movementGeneratorFormation || motion.ScriptMoveType == movementGeneratorRandom || motion.ScriptMoveType == movementGeneratorSplineChain || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
+	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorFollow || motion.ScriptMoveType == movementGeneratorSplineChain || creatureDefaultLeg(motion) || creatureControlLeg(motion)
+}
+
+// creatureDefaultLeg reports a spline one of the DEFAULT-slot generators launched.
+func creatureDefaultLeg(motion *creatureMotion) bool {
+	return motion.ScriptMoveType == movementGeneratorRandom || motion.ScriptMoveType == movementGeneratorWaypoint || motion.ScriptMoveType == movementGeneratorFormation
 }
 
 // creatureControlLeg reports a spline a fear or confuse generator launched.
@@ -2814,20 +2810,21 @@ func speedAuraMoveMask(spell wotlk.Spell) uint16 {
 // slot's generator pauses — timer > 0 until now+timer (TIMED_PAUSED),
 // timer 0 indefinitely (PAUSED) — and a forced pause stops the current
 // spline only when the paused slot is the current slot
-// (MotionMaster::GetCurrentSlot: ACTIVE while chase/follow/evade/flee/
-// confused or an in-flight script spline runs, else DEFAULT). Random
-// generators overwrite a running pause with the new timer
-// (RandomMovementGenerator::Pause); Waypoint generators no-op a timed
-// re-pause while PAUSED (WaypointMovementGenerator::Pause) — Go keeps no
-// per-generator model, so the Random overwrite is the shared behaviour.
+// (MotionMaster::GetCurrentSlot). Random generators overwrite a running
+// pause with the new timer (RandomMovementGenerator::Pause); a waypoint
+// generator ignores a timed re-pause while PAUSED and otherwise takes the
+// time as its own timer (WaypointMovementGenerator::Pause).
 func (s *Server) pauseCreatureMovement(motion *creatureMotion, timer uint32, slot uint8, forced bool) {
 	if s == nil || motion == nil || slot >= 2 {
 		return
 	}
 	now := time.Now()
 	s.motionMu.Lock()
-	motion.MovementPausedSlot = slot
-	if timer == 0 {
+	if timer != 0 && slot == 0 && motion.MoveType == 2 {
+		if motion.Waypoint != nil && !creatureWaypointPaused(motion) {
+			motion.Waypoint.Timer = time.Duration(timer) * time.Millisecond
+		}
+	} else if motion.MovementPausedSlot = slot; timer == 0 {
 		motion.MovementPaused = true
 		motion.MovementPausedUntil = time.Time{}
 	} else {
@@ -2840,10 +2837,9 @@ func (s *Server) pauseCreatureMovement(motion *creatureMotion, timer uint32, slo
 	var stopX, stopY, stopZ float32
 	var stopPhase uint32
 	if forced {
-		active := motion.ScriptChaseTargetGUID != 0 || motion.ScriptFollowTargetGUID != 0 || motion.Evading || motion.Fleeing || motion.Confused || (motion.Moving && now.Before(motion.MoveEnds) && motion.ScriptMoveType != 0)
-		currentSlot := uint32(0)
-		if active {
-			currentSlot = 1
+		currentSlot := uint32(1)
+		if defaultReplaceActive(motion) {
+			currentSlot = 0
 		}
 		if uint32(slot) == currentSlot && motion.Moving {
 			// The forced leg is a full StopMoving (Unit.cpp:10522-10523):
@@ -2875,6 +2871,12 @@ func (s *Server) resumeCreatureMovement(motion *creatureMotion, timer uint32, sl
 		return
 	}
 	s.motionMu.Lock()
+	if run := motion.Waypoint; slot == 0 && motion.MoveType == 2 && run != nil {
+		if timer > 0 {
+			run.Timer = time.Duration(timer) * time.Millisecond
+		}
+		run.Timer, timer = max(run.Timer, time.Millisecond), 0
+	}
 	// Resume touches only that slot's generator (Unit.cpp:10530-10532):
 	// resuming the other slot must not clear this slot's pause.
 	if slot != motion.MovementPausedSlot {
@@ -4154,13 +4156,6 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 		if moveType == 2 {
 			motion.PathID = s.loadCreaturePathID(ctx, guid, entry)
 			motion.Points = s.loadWaypoints(ctx, motion.PathID)
-			// WaypointMovementGenerator::DoInitialize
-			// (WaypointMovementGenerator.cpp:118-120): StopMoving +
-			// _nextMoveTime.Reset(1000) — the patroller holds 1s before
-			// launching its first leg.
-			if len(motion.Points) > 0 {
-				motion.WaitUntil = time.Now().Add(time.Second)
-			}
 		}
 		motions[key] = motion
 		created = true
@@ -4222,7 +4217,7 @@ func (s *Server) relocateTransportCreatureMotions(ctx context.Context, passenger
 		// materialize (isNew), as at CreateNPCPassenger.
 		if isNew {
 			motion.Moving, motion.MoveType, motion.Wander = false, 0, 0
-			motion.PathID, motion.Points, motion.NextIdx = 0, nil, 0
+			motion.PathID, motion.Points, motion.Waypoint = 0, nil, nil
 			motion.MoveEnds = time.Time{}
 		}
 		motion.Refreshed = now
@@ -4282,9 +4277,7 @@ func atEngageDismount(motion *creatureMotion) {
 // the creatureMovementType derivation without taking motionMu (the
 // callers own the motion here): a script spline in flight stamps its
 // type, otherwise a waypoint patrol (MoveType 2 with a loaded path)
-// counts. The waypoint leg is nearly vacuous in Go — the waypoint
-// DoUpdate arm already refreshes home to each leg destination — but
-// the escort leg is live: an escorted creature engages away from its
+// counts. An escorted creature engages away from its
 // spawn and must evade back to the engage point, not the spawn. The
 // pet-speed leg of AtEngage is a verified no-op in Go (tick 376:
 // the minion-follow catchup arm is dead at engage — combat state is
@@ -4305,8 +4298,9 @@ func atEngageSetHomePosition(motion *creatureMotion) {
 	if !homeMotion && !motion.IsEscorted() {
 		return
 	}
-	motion.HomeX, motion.HomeY, motion.HomeZ = motion.X, motion.Y, motion.Z
-	motion.HomeO = motion.Orientation
+	now := time.Now()
+	motion.HomeX, motion.HomeY, motion.HomeZ = creatureSplinePosition(motion, now)
+	motion.HomeO = creatureSplineHeading(motion, now)
 }
 
 // creatureAtEngage is the lock-free leg set of Creature::AtEngage
@@ -5877,10 +5871,8 @@ func (s *Server) installCreaturePath(motion *creatureMotion, pathID uint32, poin
 	defer s.motionMu.Unlock()
 	motion.PathID = pathID
 	motion.Points = points
-	motion.NextIdx = 0
 	motion.PathOneShot = !repeatable
 	motion.MoveType = 2
-	motion.WaitUntil = time.Now().Add(time.Second)
 }
 
 // startCreaturePath mirrors the parameterized arm of
@@ -8166,7 +8158,7 @@ func (s *Server) repathCreatureSpeedPendingIfDue(ctx context.Context, motion *cr
 	if s == nil || motion == nil {
 		return
 	}
-	if !motion.ConfusedSpeedUpdatePending && !motion.RandomSpeedUpdatePending && !motion.WaypointSpeedUpdatePending && !motion.PointSpeedUpdatePending {
+	if !motion.ConfusedSpeedUpdatePending && !motion.RandomSpeedUpdatePending && !motion.PointSpeedUpdatePending {
 		return
 	}
 	if motion.Fleeing || (!motion.FleeingUntil.IsZero() && now.Before(motion.FleeingUntil)) || motion.Evading {
@@ -8191,22 +8183,6 @@ func (s *Server) repathCreatureSpeedPendingIfDue(ctx context.Context, motion *cr
 	if motion.RandomSpeedUpdatePending && motion.MoveType == 1 && motion.ScriptMoveType == movementGeneratorRandom {
 		if s.launchCreatureRandomLeg(ctx, motion, now) {
 			motion.RandomSpeedUpdatePending = false
-		}
-	}
-	// WaypointMovementGenerator::DoUpdate (WaypointMovementGenerator.cpp:177-178):
-	// the pending flag relaunches the current node while the leg is still in flight —
-	// StartMove(owner, true) skips ComputeNextNode (INFORM_ENABLED is clear
-	// mid-flight), so the node index never advances here. The spline half is the
-	// refresh rescale (see above); the formation signal re-issues.
-	if motion.WaypointSpeedUpdatePending && motion.MoveType == 2 && motion.ScriptMoveType == 0 {
-		// The relaunch goes through StartMove(owner, true)
-		// (WaypointMovementGenerator.cpp:177-178), which re-checks
-		// the formation gate (:273): a member engaged or returning
-		// home blocks the relaunch and its signal; the pending
-		// flag stays for the next tick's retry.
-		if s.canFormationLeaderStartMoving(ctx, motion) {
-			motion.WaypointSpeedUpdatePending = false
-			s.formationLeaderStartedMoving(ctx, motion, now)
 		}
 	}
 	// PointMovementGenerator::DoUpdate (PointMovementGenerator.cpp:112-114): the
@@ -9052,6 +9028,11 @@ func (s *Server) interruptCreatureMovementBasedAuras(m *creatureMotion, turned, 
 // takes it for the stamp, then broadcasts after the unlock, like
 // launchCreatureScriptSplineSpeed.
 func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathVec, walk bool, moveType uint32, facing float32, hasFacing bool, speed float32, now time.Time, explicitSpeed float32) bool {
+	return s.launchCreaturePolySplineAnim(motion, points, walk, moveType, facing, hasFacing, speed, now, explicitSpeed, animTierNone)
+}
+
+// launchCreaturePolySplineAnim is launchCreaturePolySpline with a MoveSplineInit::SetAnimation tier, applied on landing.
+func (s *Server) launchCreaturePolySplineAnim(motion *creatureMotion, points []pathVec, walk bool, moveType uint32, facing float32, hasFacing bool, speed float32, now time.Time, explicitSpeed float32, animTier int) bool {
 	if s == nil || motion == nil || len(points) < 2 || speed < 0.001 {
 		return false
 	}
@@ -9095,11 +9076,9 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	motion.ScriptMoveFalling = false
 	motion.ScriptMoveType = moveType
 	motion.ScriptMovePointID = 0
-	// A poly spline carries no animation leg (both broadcasts pass
-	// animTierNone), so a direct poly launch clears any tier stamped by
-	// an earlier spline; the script launcher re-stamps its own tier
-	// after this call returns.
-	motion.ScriptMoveAnimTier = animTierNone
+	// Every launch replaces the tier stamped by an earlier spline; the
+	// script launcher re-stamps its own after this call returns.
+	motion.ScriptMoveAnimTier = animTier
 	motion.ScriptMoveDestX = end.X
 	motion.ScriptMoveDestY = end.Y
 	motion.ScriptMoveDestZ = end.Z
@@ -9127,9 +9106,9 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	s.motionMu.Unlock()
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	if len(points) > 2 {
-		s.broadcastMonsterMoveMultiInInstance(mapID, instanceID, rawGUID, from.X, from.Y, from.Z, points, duration, walk, facing, hasFacing, phase, transportGUID, false, animTierNone)
+		s.broadcastMonsterMoveMultiInInstance(mapID, instanceID, rawGUID, from.X, from.Y, from.Z, points, duration, walk, facing, hasFacing, phase, transportGUID, false, animTier)
 	} else {
-		s.broadcastMonsterMoveInInstance(mapID, instanceID, rawGUID, from.X, from.Y, from.Z, end.X, end.Y, end.Z, duration, walk, facing, hasFacing, phase, transportGUID)
+		s.broadcastMonsterMoveFlagsInInstance(mapID, instanceID, rawGUID, from.X, from.Y, from.Z, end.X, end.Y, end.Z, duration, walk, facing, hasFacing, phase, transportGUID, false, animTier, false)
 	}
 	return true
 }
@@ -10311,11 +10290,8 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	// CreatureAI::_EnterEvadeMode (CreatureAI.cpp:300-312): the reset
 	// clears the cannot-reach flag (SetCannotReachTarget(false), :312).
 	// The clear sits after the veto above: a vetoed evade never ran the
-	// C++ reset, so the flag survives it, as in C++. Evade finalizes the
-	// waypoint generator, so a deferred-arrival latch from the abandoned
-	// leg clears with it (a vetoed evade never reaches here).
+	// C++ reset, so the flag survives it, as in C++.
 	motion.CannotReachTarget = false
-	motion.WaypointInterrupted = false
 	motion.CannotReachSince = time.Time{}
 	// CreatureAI::_EnterEvadeMode (CreatureAI.cpp:313): the evade cancels
 	// the delayed spell-focus re-target outright
@@ -10408,12 +10384,12 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	// after the evade (the escort-return arm below may record a fresh
 	// one of its own).
 	clearPendingScriptMove(motion)
-	// MotionMaster::Clear drops the default-slot generators too: a
-	// PAUSE_MOVEMENT (127) timer-0 latch dies with them — a waypoint or
-	// random generator re-added after the evade starts unpaused. The
-	// timed leg needs no clear (its Until expires on its own).
-	motion.MovementPaused = false
-	motion.MovementPausedUntil = time.Time{}
+	// MotionMaster::Clear drops the ACTIVE generators only
+	// (MotionMaster.cpp:1097-1109): a paused default generator stays paused.
+	if motion.MovementPausedSlot == 1 {
+		motion.MovementPaused = false
+		motion.MovementPausedUntil = time.Time{}
+	}
 	// MotionMaster::Clear drops the default-slot generators too: a
 	// rotating creature evades home without rotating (no MovementInform —
 	// the evade Reset arm re-arms the fight from scratch). Its distract
@@ -10833,7 +10809,7 @@ func (s *Server) loadCreaturePathID(ctx context.Context, guid, entry uint32) uin
 }
 
 func (s *Server) loadWaypoints(ctx context.Context, pathID uint32) []waypointPoint {
-	query := "SELECT point, position_x, position_y, position_z, orientation, move_type, delay FROM waypoint_data WHERE id = ? ORDER BY point"
+	query := "SELECT point, position_x, position_y, position_z, orientation, move_type, delay, action, action_chance FROM waypoint_data WHERE id = ? ORDER BY point"
 	rows, err := s.WorldStore.DB.QueryContext(ctx, query, pathID)
 	if err != nil {
 		return nil
@@ -10843,11 +10819,11 @@ func (s *Server) loadWaypoints(ctx context.Context, pathID uint32) []waypointPoi
 	for rows.Next() {
 		var p waypointPoint
 		var x, y, z, orientation float64
-		var point, moveType, delay int64
-		if err := rows.Scan(&point, &x, &y, &z, &orientation, &moveType, &delay); err != nil {
+		var point, moveType, delay, event, chance int64
+		if err := rows.Scan(&point, &x, &y, &z, &orientation, &moveType, &delay, &event, &chance); err != nil {
 			continue
 		}
-		p.Point, p.X, p.Y, p.Z, p.Orientation, p.MoveType, p.Delay = uint32(point), float32(x), float32(y), float32(z), float32(orientation), uint32(moveType), uint32(delay)
+		p.Point, p.X, p.Y, p.Z, p.Orientation, p.MoveType, p.Delay, p.EventID, p.EventChance = uint32(point), float32(x), float32(y), float32(z), float32(orientation), uint32(moveType), uint32(delay), uint32(event), uint32(chance)
 		// WaypointMgr::ReloadPath (WaypointManager.cpp:85-130) skips rows
 		// with move_type >= WAYPOINT_MOVE_TYPE_MAX (4, WaypointDefines.h:31);
 		// the shared store never holds them, so neither does this read.
@@ -11647,50 +11623,6 @@ func (s *Server) stepCreatureRotate(ctx context.Context, motion *creatureMotion,
 		s.smartMovementInform(ctx, motion, movementGeneratorRotate, id)
 	}
 	return true
-}
-
-// waypointNodeArrival ports WaypointMovementGenerator::OnArrived
-// (WaypointMovementGenerator.cpp:238-262). The C++ arrival hook calls
-// AI->MovementInform(WAYPOINT_MOTION_TYPE, _currentNode); Eluna::MovementInform
-// (CreatureHooks.cpp:182-190) turns it into CREATURE_EVENT_ON_REACH_WP (6)
-// with (type=2, id=node index). The veto return gates ScriptedAI::MovementInform
-// — a provable no-op here (only PetAI overrides MovementInform, for
-// POINT_MOTION_TYPE pet returns, and pets never run waypoint generators), so it
-// is discarded like the ON_REACH_HOME arm in the evade section. NextIdx was
-// advanced at launch, so the arrived node is (NextIdx-1) mod len.
-// WaypointMovementGenerator::StartMove: "if (waypoint.orientation &&
-// waypoint.delay) init.SetFacing(waypoint.orientation)" — the node's facing
-// applies at arrival, only when both are set (0 orientation is the DB default
-// meaning "no facing"). The client-side turn rode the Final_Angle arm of the
-// SMSG_MONSTER_MOVE packet at launch; this sets the logical orientation to
-// match, the way X/Y/Z already jump. _nextMoveTime.Reset(waypoint.delay)
-// observes the node delay AFTER arrival; WaypointNode::delay is a uint32
-// millisecond count (WaypointDefines.h:52), consumed by TimeTracker::Reset as
-// Milliseconds (WaypointMovementGenerator.cpp:247).
-func (s *Server) waypointNodeArrival(ctx context.Context, motion *creatureMotion, at time.Time) {
-	if motion.MoveType != 2 || len(motion.Points) == 0 {
-		return
-	}
-	arrived := (motion.NextIdx - 1 + len(motion.Points)) % len(motion.Points)
-	point := motion.Points[arrived]
-	// LastWaypointID lands BEFORE the event fires so an event-6 handler
-	// reading GetCurrentWaypointId() sees the just-reached DB point — the
-	// C++ WaypointReached(waypoint.id) twin (WaypointMovementGenerator.cpp:261).
-	// The event's own id arg stays the node index (the C++ MovementInform twin).
-	motion.LastWaypointID = point.Point
-	s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachWP, uint32(waypointMotionType), uint32(arrived))
-	if point.Orientation != 0 && point.Delay > 0 {
-		motion.Orientation = point.Orientation
-	}
-	if point.Delay > 0 {
-		motion.WaitUntil = at.Add(time.Duration(point.Delay) * time.Millisecond)
-	}
-	// SmartAI::WaypointReached (SmartAI.cpp:359-394) + MovementInform
-	// (SmartAI.cpp:396-410): the escort machine's arrival hook —
-	// MOVEMENTINFORM (node index) then WAYPOINT_REACHED (DB point id)
-	// fire for every SmartAI creature here, patrol or escort (see
-	// smartWaypointReached); the Lua event above already fired.
-	s.smartWaypointReached(ctx, motion, point.Point, motion.PathID, uint32(arrived))
 }
 
 // stepCreatureRegen runs the Creature::Update regen arm (Creature.cpp:887-921):
@@ -13490,12 +13422,17 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// Point/Home launch dies with the creature instead of retrying
 		// on respawn.
 		clearPendingScriptMove(motion)
-		motion.SplineChain, motion.WanderRadius, motion.WanderActive = nil, 0, false
+		motion.SplineChain, motion.WanderRadius, motion.WanderActive, motion.Waypoint = nil, 0, false, nil
+		motion.MovementPaused, motion.MovementPausedUntil = false, time.Time{}
 		return
 	}
 	// RandomMovementGenerator::DoDeactivate: another generator took over.
 	if motion.WanderActive && (motion.MoveType != 1 || motion.FormationActive || motion.FormationIdle || !defaultReplaceActive(motion)) {
 		motion.WanderActive = false
+	}
+	// WaypointMovementGenerator::DoDeactivate, the same for a patrol.
+	if motion.Waypoint != nil && (!creatureWaypointCurrent(motion) || (motion.Moving && motion.ScriptMoveType != movementGeneratorWaypoint)) {
+		motion.Waypoint.Active = false
 	}
 	// SmartAI::UpdateAI (SmartAI.cpp:284-303) runs GetScript()->OnUpdate
 	// (SmartScript.cpp:3676) every tick; the SmartAI engine (smart_ai.go)
@@ -14031,6 +13968,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if motion.SplineChain != nil {
 				s.stepSplineChain(ctx, motion, now)
 			}
+			if motion.ScriptMoveType == movementGeneratorWaypoint && creatureWaypointCurrent(motion) {
+				s.stepCreatureWaypoint(ctx, motion, now)
+			}
 			// Unit::UpdateSplineMovement (Unit.cpp:505-535): the
 			// cyclic-spline 5s SMSG_FLIGHT_SPLINE_SYNC arm rides
 			// this same mid-flight branch (no-op for non-cyclic
@@ -14084,15 +14024,13 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// destination-gated: Go snaps to the launch destination, so
 		// a spline superseded mid-flight (evade, fear, a fresh Lua
 		// Move*) sits on a different position and never informs for
-		// a point it never reached. A patrol leg landing (MoveType 2, no script
-		// stamp) finalizes like WaypointMovementGenerator::OnArrived
-		// — CREATURE_EVENT_ON_REACH_WP (6) via waypointNodeArrival.
+		// a point it never reached. A patrol leg informs from its own
+		// update (stepCreatureWaypoint), not here.
 		// The stamp is consumed on every landing so a later spline
 		// cannot re-fire it. Chase (CHASE_MOTION_TYPE) and follow
 		// (FOLLOW_MOTION_TYPE) finalize arms ride here too: the
 		// chase spline-finalize inform and the follow
 		// out-of-range finalize inform (see the cases above).
-		scriptSpline := motion.ScriptMoveType != 0
 		chainSpline := motion.ScriptMoveType == movementGeneratorSplineChain && motion.SplineChain != nil && motion.SplineChain.Cyclic
 		// Unit::UpdateSplineMovement (Unit.cpp:526-533): a landed spline
 		// with an animation leg applies its stored tier via
@@ -14106,7 +14044,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// The stamp is consumed ahead of the hooks below, so a move they
 		// launch keeps its own.
 		landedType, landedID, arrived := motion.ScriptMoveType, motion.ScriptMovePointID, motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ
-		finalOrient, finalOrientKnown, landedAt := motion.ScriptMoveFinalOrient, motion.ScriptMoveFinalOrientKnown, motion.MoveEnds
+		finalOrient, finalOrientKnown := motion.ScriptMoveFinalOrient, motion.ScriptMoveFinalOrientKnown
 		if !chainSpline {
 			motion.ScriptMoveType = 0
 			motion.ScriptMoveExplicitSpeed = 0
@@ -14174,11 +14112,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				return
 			}
 		}
-		if scriptSpline && !chainSpline && motion.Moving {
+		if landedType != 0 && !chainSpline && motion.Moving {
 			return
-		}
-		if !scriptSpline && motion.MoveType == 2 {
-			s.waypointNodeArrival(ctx, motion, landedAt)
 		}
 	} else if !motion.Moving && s.finishStoppedCreatureSpline(ctx, motion) {
 		return
@@ -18200,33 +18135,17 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if now.Before(motion.MoveEnds) {
 			return
 		}
-		// WaypointMovementGenerator::DoUpdate INTERRUPTED arm
-		// (WaypointMovementGenerator.cpp:141-146): a NOT_MOVE /
-		// casting-prevented block mid-leg cancels the spline and latches
-		// INTERRUPTED, so the arrival does not fire while blocked. Go's
-		// atomic spline already sits at the node and its mid-leg
-		// StopMoving is unbridgeable, so the portable half is the
-		// deferral: latch here and fire the arrival on the first
-		// unblocked tick (the relaunch arm below), instead of firing it
-		// mid-block at the landing. Waypoint-only: other generators
-		// carry no deferred-arrival twin. The predicate uses
-		// creatureMovementPreventedByCasting, not the raw CastingUntil
-		// the launch gate below reads, so a move-allowed channel
-		// (IsMovementPreventedByCasting false in C++) never latches.
-		if motion.MoveType == 2 && (motion.ScriptRooted || motion.ScriptStunned || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) || creatureMovementPreventedByCasting(motion, now)) {
-			motion.WaypointInterrupted = true
-			motion.Moving = false
-			motion.MoveEnds = time.Time{}
-			return
-		}
 		motion.Moving = false
 		motion.WaitUntil = motion.MoveEnds
 		if motion.SeekAssistPending {
 			s.finishCreatureSeekAssistance(ctx, motion, now)
 		}
-		// WaypointMovementGenerator::OnArrived (WaypointMovementGenerator.cpp:238-262):
-		// the arrival event, node facing, and the post-arrival node delay.
-		s.waypointNodeArrival(ctx, motion, motion.MoveEnds)
+	}
+	if motion.MoveType == 2 {
+		if creatureWaypointCurrent(motion) {
+			s.stepCreatureWaypoint(ctx, motion, now)
+		}
+		return
 	}
 	// RandomMovementGenerator<Creature>::DoInitialize (RandomMovementGenerator.cpp:72-93), also run by every Reset.
 	if motion.MoveType == 1 && !motion.WanderActive && !motion.FormationIdle && defaultReplaceActive(motion) {
@@ -18239,67 +18158,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if now.Before(motion.WaitUntil) {
 		return
 	}
-	// EscortAI::SetEscortPaused (ScriptedEscortAI.cpp:353-372): a paused
-	// escort does not continue with the next waypoint (STATE_ESCORT_PAUSED).
-	// The launch gate is the observable arm — a spline already in flight
-	// still arrives (Go's atomic-spline model has no mid-leg pause; the
-	// arrival event fires and the next leg waits for the resume). The gate
-	// sits before the waypoint index advances, so a paused escort retries
-	// the same node on the next tick after resume. Random/idle legs carry
-	// no such gate: C++ pauses only the escort's waypoint generator.
-	if motion.MoveType == 2 && motion.EscortPaused {
-		return
-	}
-	if motion.MoveType == 2 && len(motion.Points) == 0 {
-		return
-	}
-	// WaypointMovementGenerator::DoUpdate (WaypointMovementGenerator.cpp:273):
-	// a formation leader starts its waypoint leg only when
-	// IsFormationLeaderMoveAllowed — no other alive member engaged or
-	// returning home (see canFormationLeaderStartMoving). The gate sits
-	// before the waypoint index advances, so a blocked leader retries the
-	// same node on the next tick. Random/idle legs carry no such gate.
-	if motion.MoveType == 2 && !s.canFormationLeaderStartMoving(ctx, motion) {
-		// WaypointMovementGenerator::StartMove (:273-276) twin: the
-		// formation-leader leg of the same blocked-launch condition also
-		// re-arms _nextMoveTime by 1s.
-		motion.WaitUntil = now.Add(time.Second)
-		return
-	}
-	// WaypointMovementGenerator::DoUpdate (WaypointMovementGenerator.cpp:141)
-	// and RandomMovementGenerator::DoUpdate (RandomMovementGenerator.cpp:204-210):
-	// UNIT_STATE_NOT_MOVE (or LOST_CONTROL) / a preventing cast interrupts the
-	// generator and no new leg is launched until the state clears. Go's atomic
-	// splines make the mid-leg StopMoving unbridgeable; the launch gate is the
-	// observable arm — a rooted or casting patrol no longer teleports along its
-	// path while stunned. UNIT_STATE_LOST_CONTROL's fear leg stays unmodeled
-	// (no Go fleeing generator); confuse has the hop model plus the in-combat
-	// chase suppression in the combat section above.
-	if motion.ScriptRooted || motion.ScriptStunned || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) || creatureMovementPreventedByCasting(motion, now) {
-		// WaypointMovementGenerator::StartMove (WaypointMovementGenerator.cpp:273-276):
-		// a blocked launch re-arms _nextMoveTime by 1s, so the retry waits a
-		// second instead of firing on the next tick; the WaitUntil gate above
-		// delays both the next launch attempt and the INTERRUPTED relaunch.
-		// Scoped to MoveType == 2 — Random/Confused/Follow share this gate
-		// and C++ gives them no 1s timer.
-		if motion.MoveType == 2 {
-			motion.WaitUntil = now.Add(time.Second)
-		}
-		return
-	}
-	// WaypointMovementGenerator::DoUpdate INTERRUPTED relaunch
-	// (WaypointMovementGenerator.cpp:148-167): on the first tick the
-	// block clears, an INITIALIZED generator whose timer passed (or
-	// whose arrival never fired) re-targets its current node. Go's
-	// atomic spline already sits at the node, so the relaunch
-	// collapses to the deferred arrival: fire it now and return, so
-	// the stamped node delay is honored by the WaitUntil gate on the
-	// next tick instead of launching the following node immediately.
-	// PathStarted is the INITIALIZED twin; combat/evade abandon the
-	// leg, so a stale latch never fires a post-combat arrival.
-	if motion.WaypointInterrupted && motion.MoveType == 2 && motion.PathStarted && !motion.InCombat && !motion.Evading {
-		motion.WaypointInterrupted = false
-		s.waypointNodeArrival(ctx, motion, now)
+	// RandomMovementGenerator::DoUpdate (RandomMovementGenerator.cpp:204-210):
+	// a NOT_MOVE owner or a preventing cast launches no new leg until the
+	// state clears.
+	if s.creatureNotMove(motion, now) {
 		return
 	}
 	// ConfusedMovementGenerator::DoUpdate
@@ -18309,248 +18171,28 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if motion.Confused && !motion.InCombat {
 		return
 	}
-	// Unit::PauseMovement (Unit.cpp:10514) on the ACTIVE slot pauses
-	// the follow generator too, so the leg below never launches while
-	// the hold runs; a DEFAULT-slot pause leaves it alone. The return
-	// also skips the formation leg (ACTIVE slot, correct) and the
-	// wander/waypoint launch below (DEFAULT slot — a documented
-	// over-block: Go's section 3 shares one return path, and no live
-	// row uses slot 1).
-	if motion.MovementPausedSlot == 1 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil)) {
-		return
-	}
 	// Creature::Motion_Initialize (Creature.cpp:1095-1098) via
 	// CreatureGroup::FormationReset(false) (CreatureGroups.cpp:262-278):
 	// a formation member waits idle for its leader's order — its own
-	// wander/waypoint legs stay suppressed until the leader pulls it
+	// wander legs stay suppressed until the leader pulls it
 	// (formationLeaderStartedMoving clears the hold) or dismisses the
-	// group (formationReset). Combat takes precedence (the C++ chase
-	// generator is pushed over the idle generator), and while the
-	// member's own leg is in flight the tick returns at the Moving gate
-	// above, as for the formation-follow arm.
+	// group (formationReset).
 	if motion.FormationIdle && !motion.InCombat {
 		return
 	}
-	var destX, destY, destZ float32
-	var speed float32
-	var wait time.Duration
-	var facing float32
-	var hasFacing bool
-	// waypointNodeID/waypointPathID carry the launching node's DB point
-	// id and path id out of the MoveType==2 branch (where `point` is
-	// scoped) to the shared launch legs below, so the WaypointStarted
-	// fire lands on every launch site with the same pair C++ passes
-	// (WaypointMovementGenerator.cpp:289,327: node id, path id).
-	var waypointNodeID, waypointPathID uint32
-	// Unit::PauseMovement (Unit.cpp:10514) on the DEFAULT slot pauses
-	// the idle wander/waypoint generator: no new leg launches while the
-	// hold runs. The gate sits after the Moving/arrival block above, so
-	// an in-flight leg still finalizes during the pause (the force=0
-	// arm); the forced-stop arm halts it in the action itself. The
-	// follow/formation/confused legs above already ran — they live in
-	// the ACTIVE slot, which a DEFAULT pause never touches.
-	if motion.MovementPausedSlot == 0 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil)) {
+	// Unit::PauseMovement (Unit.cpp:10514): no new leg launches while the
+	// hold runs.
+	if motion.MovementPaused || now.Before(motion.MovementPausedUntil) {
 		return
 	}
-	walk := true
-	animTier := animTierNone
-	if motion.MoveType == 2 {
-		// WaypointMovementGenerator::ComputeNextNode + StartMove
-		// (WaypointMovementGenerator.cpp:290-315, 374-378): a
-		// non-repeating path ends after its last node — ComputeNextNode
-		// returns false, so StartMove finalizes instead of launching:
-		// home becomes the last node (owner orientation),
-		// UpdateCurrentWaypointInfo(0, 0) clears the last-arrival id,
-		// and the generator stops (MoveType drops to idle; the
-		// DoFinalize SetWalk(false) leg clears the walk flag). The
-		// WaypointPathEnded AI hook has no Eluna event; the SmartAI
-		// WAYPOINT_ENDED arm fires at the end of this leg. NextIdx
-		// wrapped to 0 when the last node launched and
-		// PathStarted marks a run in progress, so a fresh path
-		// (NextIdx 0, not started) launches its first node normally.
-		if motion.PathOneShot && motion.PathStarted && motion.NextIdx == 0 {
-			last := motion.Points[len(motion.Points)-1]
-			motion.HomeX, motion.HomeY, motion.HomeZ = last.X, last.Y, last.Z
-			motion.HomeO = motion.Orientation
-			motion.LastWaypointID = 0
-			motion.MoveType = 0
-			if motion.Walking {
-				// DoFinalize owner->SetWalk(false)
-				// (WaypointMovementGenerator.cpp:227) broadcasts
-				// SET_RUN_MODE on the flip.
-				motion.Walking = false
-				syncCreatureMovementInfoFlag(motion, movementWalking, false)
-				s.broadcastCreatureSplineMove(motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE, motion.PhaseMask)
-			}
-			motion.PathOneShot = false
-			motion.PathStarted = false
-			motion.WaypointInterrupted = false
-			// SmartAI::WaypointPathEnded (SmartAI.cpp:387-394): a
-			// non-repeating path end fires WAYPOINT_ENDED for a
-			// non-escorting creature; the escort end rides UpdatePath's
-			// path-ended leg instead (see smartWaypointPathEnded).
-			s.smartWaypointPathEnded(ctx, motion, last.Point, motion.PathID)
-			return
-		}
-		point := motion.Points[motion.NextIdx]
-		destX, destY, destZ = point.X, point.Y, point.Z
-		waypointNodeID, waypointPathID = point.Point, motion.PathID
-		// WaypointMovementGenerator.cpp:355-366: RUN/WALK call
-		// init.SetWalk(false/true) — MoveSplineInit velocity selection
-		// only (MoveSplineInit.h:147, MoveSplineInit.cpp:108), NOT the
-		// persistent Unit::SetWalk flag; LAND/TAKEOFF set no walk leg
-		// and inherit the persistent flag via the MoveSplineInit ctor.
-		walk = point.MoveType == 0 || ((point.MoveType == 2 || point.MoveType == 3) && motion.Walking) // WAYPOINT_MOVE_TYPE_WALK (WaypointDefines.h:26); default RUN
-		speed = creatureSplineVelocityExplicit(motion, walk)
-		// WaypointMovementGenerator.cpp:353-359: LAND sets
-		// SetAnimation(Ground) and TAKEOFF SetAnimation(Hover); the
-		// tier rides the wire as the Animation spline flag + tier
-		// byte (buildMonsterMove). WALK/RUN set no tier.
-		if point.MoveType == 2 {
-			animTier = animTierGround
-		} else if point.MoveType == 3 {
-			animTier = animTierHover
-		}
-
-		// WaypointMovementGenerator::StartMove (WaypointMovementGenerator.cpp):
-		// "if (waypoint.orientation && waypoint.delay) init.SetFacing(waypoint.orientation)"
-		// — the destination facing rides the spline's Final_Angle arm only when
-		// BOTH are set; 0 orientation is the DB default meaning "no facing".
-		// The logical orientation itself is set at arrival (see the arrival
-		// block above), matching the C++ spline-end timing.
-		if point.Orientation != 0 && point.Delay > 0 {
-			facing, hasFacing = point.Orientation, true
-		}
-		motion.NextIdx = (motion.NextIdx + 1) % len(motion.Points)
-		motion.PathStarted = true
-		if speed < 0.001 {
-			// MoveSplineInit::Launch -> MoveSplineInitArgs::Validate (MoveSpline.cpp:210):
-			// velocity below 0.001 fails validation — no spline is launched and no
-			// SMSG_MONSTER_MOVE is sent. The node index was already advanced above
-			// (ComputeNextNode runs before Launch in WaypointMovementGenerator::StartMove);
-			// the home-position refresh runs only while a spline is actually in motion
-			// (WaypointMovementGenerator::DoUpdate), so it is skipped and the next tick
-			// retries the following node.
-			// WaypointStarted still fired: StartMove calls AI->WaypointStarted
-			// (WaypointMovementGenerator.cpp:289,327) for the node it starts,
-			// even when the launch itself validates out.
-			s.smartWaypointStarted(ctx, motion, point.Point, motion.PathID)
-			// StartMove signals unconditionally after Launch
-			// (WaypointMovementGenerator.cpp:372), failed validation included.
-			s.formationLeaderStartedMoving(ctx, motion, now)
-			return
-		}
-		// WaypointMovementGenerator::DoUpdate (WaypointMovementGenerator.cpp:169-175):
-		// while the spline is in motion, every update sets the home position
-		// to the creature's current position ("set home position at place").
-		// The transport guard (MOVEMENTFLAG_ONTRANSPORT with a trans GUID)
-		// has no Go model — Go creatures never move on transports — so the
-		// arm is unconditional. Go's model jumps to the leg destination at
-		// launch, so the "current position" for the rest of the leg is the
-		// destination: a creature that aggros mid-patrol and then evades
-		// returns to where it was patrolling, not to its original spawn.
-		// (RandomMovementGenerator carries no such arm. The orientation in
-		// C++ SetHomePosition(x,y,z,o) carries the owner's CURRENT orientation
-		// (WaypointMovementGenerator.cpp:297-300: o = owner->GetOrientation()),
-		// so HomeO tracks it; the non-repeating-path end-of-path arm
-		// (WaypointMovementGenerator.cpp:297-309) runs at the top of
-		// this branch, keyed on PathOneShot + PathStarted + NextIdx==0.
-		motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
-		motion.HomeO = motion.Orientation
-	} else if motion.MoveType == 1 {
-		// RandomMovementGenerator::DoUpdate (RandomMovementGenerator.cpp:215-216):
-		// a pending speed update re-paths immediately while the wander leg is still
-		// in flight (repathCreatureSpeedPendingIfDue); the launch below is the timer
-		// arm, which only fires once the spline has landed.
-		if s.launchCreatureRandomLeg(ctx, motion, now) {
-			motion.RandomSpeedUpdatePending = false
-		}
-		return
-	} else {
-		// MoveType 0 is IDLE_MOTION_TYPE (MovementDefines.h:28): Creature::Initialize
-		// (Creature.cpp:543-545) demotes RANDOM to IDLE when wander_distance is 0,
-		// and IDLE never wanders.
-		return
+	// RandomMovementGenerator::DoUpdate (RandomMovementGenerator.cpp:215-216):
+	// a pending speed update re-paths immediately while the wander leg is still
+	// in flight (repathCreatureSpeedPendingIfDue); the launch below is the timer
+	// arm, which only fires once the spline has landed. IDLE_MOTION_TYPE
+	// (MovementDefines.h:28) never wanders.
+	if motion.MoveType == 1 && s.launchCreatureRandomLeg(ctx, motion, now) {
+		motion.RandomSpeedUpdatePending = false
 	}
-	// Spline.cpp:152-156: SegLengthLinear is 3D Euclidean — the leg
-	// duration covers the vertical component too (flying patrols, cliff
-	// ramps), not just the 2D projection.
-	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-	moveDist := distance3D(fromX, fromY, fromZ, destX, destY, destZ)
-	if moveDist < 0.5 {
-		// MoveSpline.cpp:145-149 launches even a degenerate spline (1ms)
-		// and WaypointMovementGenerator::OnArrived fires normally
-		// (WaypointMovementGenerator.cpp:238-262): the arrival event, node
-		// facing, and node delay all still apply. NextIdx was already
-		// advanced above, so the atomic-spline model synthesizes the
-		// arrival directly instead of silently dropping the node.
-		if motion.MoveType == 2 {
-			// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570):
-			// even this sub-0.5-unit snap relocates past the 0.001
-			// threshold, so the strip runs here like the direct leg.
-			motion.X, motion.Y, motion.Z = destX, destY, destZ
-			motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
-			motion.Moving = false
-			s.interruptCreatureMovementBasedAuras(motion, false, unitRelocated(fromX, fromY, fromZ, destX, destY, destZ), motion.VehicleGUID != 0)
-			// The degenerate leg still starts the node (StartMove
-			// fires WaypointStarted ahead of the immediate arrival),
-			// so the start event precedes the arrival here as in C++.
-			s.smartWaypointStarted(ctx, motion, waypointNodeID, waypointPathID)
-			s.formationLeaderStartedMoving(ctx, motion, now)
-			s.waypointNodeArrival(ctx, motion, now)
-		}
-		return
-	}
-	// WaypointMovementGenerator::StartMove (WaypointMovementGenerator.cpp:345):
-	// init.MoveTo runs CalculatePath with the MoveTo default generatePath=true
-	// (MoveSplineInit.cpp:245-256), falling back to the straight-line leg
-	// below on failure or PATHFIND_NOPATH — MoveTo rejects only NOPATH, so
-	// SHORTCUT and FARFROMPOLY paths still launch, and no path-length limit
-	// applies (the random leg's 30.0 is Random-specific). LAND/TAKEOFF nodes
-	// keep the direct leg: their animation tier has no poly-launch carrier.
-	// The poly launch stamps no script type, so the prologue landing gate
-	// still finalizes the leg like WaypointMovementGenerator::OnArrived.
-	if animTier == animTierNone {
-		path := NewPathGenerator(s, newCreaturePathSource(s, motion))
-		if ok := path.CalculatePath(destX, destY, destZ, false); ok && path.PathType()&pathfindNopath == 0 {
-			if points := path.PathPoints(); len(points) >= 2 {
-				if s.launchCreaturePolySpline(motion, points, walk, 0, facing, hasFacing, speed, now, 0) {
-					motion.WaitUntil = motion.MoveEnds.Add(wait)
-					// WaypointMovementGenerator::StartMove
-					// (WaypointMovementGenerator.cpp:289,327): the node
-					// launch fires AI->WaypointStarted(node id, path id)
-					// ahead of the leg.
-					s.smartWaypointStarted(ctx, motion, waypointNodeID, waypointPathID)
-					s.formationLeaderStartedMoving(ctx, motion, now)
-					return
-				}
-			}
-		}
-	}
-	motion.ScriptMoveExplicitSpeed = 0
-	oldOrientation := motion.Orientation
-	onVehicle := motion.VehicleGUID != 0
-	_, _, _, duration := stampCreatureDirectSpline(motion, destX, destY, destZ, speed, now)
-	s.broadcastMonsterMoveFlagsInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, motion.PhaseMask, motion.TransportGUID, false, animTier, false)
-	motion.WaitUntil = motion.MoveEnds.Add(wait)
-	if !hasFacing && (destX != fromX || destY != fromY) {
-		motion.Orientation = normalizeOrientation(float32(math.Atan2(float64(destY-fromY), float64(destX-fromX))))
-	}
-	// The direct leg has no poly launch to ride, so the strip runs
-	// here — same thresholds as launchCreaturePolySpline.
-	turned := (hasFacing && unitTurned(oldOrientation, facing)) || (!hasFacing && unitTurned(oldOrientation, motion.Orientation))
-	relocated := unitRelocated(fromX, fromY, fromZ, destX, destY, destZ)
-	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
-	// WaypointMovementGenerator::StartMove
-	// (WaypointMovementGenerator.cpp:289,327): the direct-leg launch
-	// fires AI->WaypointStarted(node id, path id) like the poly leg.
-	s.smartWaypointStarted(ctx, motion, waypointNodeID, waypointPathID)
-	// Creature::SignalFormationMovement (Creature.cpp:362-369) via
-	// CreatureGroup::LeaderStartedMoving (CreatureGroups.cpp:280-295): a
-	// leader launching an idle-path leg pulls FLAG_IDLE_IN_FORMATION members
-	// into formation movement. PointMovementGenerator's two signal sites
-	// ride launchCreatureScriptSplineSpeed's point arm.
-	s.formationLeaderStartedMoving(ctx, motion, now)
 }
 
 // noGrayAggroBlocked ports Creature::CheckNoGrayAggroConfig

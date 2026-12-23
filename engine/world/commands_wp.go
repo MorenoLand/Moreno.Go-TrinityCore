@@ -180,9 +180,8 @@ func (s *session) wpRefreshMotion(ctx context.Context, motion *creatureMotion, p
 	motion.MoveType = moveType
 	motion.WanderRadius, motion.WanderActive = 0, false
 	motion.PathID = pathID
-	motion.NextIdx = 0
+	motion.Waypoint = nil
 	motion.PathOneShot = false
-	motion.PathStarted = false
 	if moveType == 2 && pathID != 0 {
 		motion.Points = s.server.loadWaypoints(ctx, pathID)
 	} else {
@@ -570,8 +569,8 @@ func (s *session) wpReloadLiveMotions(ctx context.Context, pathID uint32) {
 				continue
 			}
 			motion.Points = points
-			if motion.NextIdx >= len(points) {
-				motion.NextIdx = 0
+			if motion.Waypoint != nil && motion.Waypoint.Node >= len(points) {
+				motion.Waypoint.Node = 0
 			}
 			motion.Refreshed = time.Now()
 		}

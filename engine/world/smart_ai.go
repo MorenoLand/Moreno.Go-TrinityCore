@@ -619,7 +619,7 @@ type smartScriptState struct {
 	// (SmartAI::UpdatePath / UpdateDespawn). escortPath is the loaded
 	// `waypoints`-table path (SmartWaypointMgr twin); escortPathID is
 	// the script's path id (GetScript()->GetPathId()).
-	// savedPathID / savedPoints / savedNextIdx / savedOneShot bank the
+	// savedPathID / savedPoints / savedOneShot bank the
 	// creature's pre-escort patrol slot: C++ keeps the escort path in
 	// SmartAI::_path apart from the creature's default waypoint path,
 	// while Go has one motion path slot, so the patrol id is parked
@@ -644,7 +644,6 @@ type smartScriptState struct {
 	escortInvokerCheckTimer uint32
 	savedPathID             uint32
 	savedPoints             []waypointPoint
-	savedNextIdx            int
 	savedOneShot            bool
 }
 
@@ -5138,16 +5137,10 @@ func (s *Server) smartStartPath(ctx context.Context, motion *creatureMotion, st 
 	copy(points, st.escortPath)
 	s.motionMu.Lock()
 	if motion.MoveType != 2 || motion.PathID != st.escortPathID {
-		st.savedPathID, st.savedPoints, st.savedNextIdx, st.savedOneShot = motion.PathID, motion.Points, motion.NextIdx, motion.PathOneShot
+		st.savedPathID, st.savedPoints, st.savedOneShot = motion.PathID, motion.Points, motion.PathOneShot
 	}
-	motion.PathID = st.escortPathID
-	motion.Points = points
-	motion.NextIdx = 0
-	motion.PathOneShot = !repeat
-	motion.PathStarted = false
-	motion.MoveType = 2
-	motion.WaitUntil = time.Now().Add(time.Second)
 	s.motionMu.Unlock()
+	s.installCreaturePath(motion, st.escortPathID, points, repeat)
 }
 
 // smartPausePath is SmartAI::PausePath (SmartAI.cpp:103-136). Off an
@@ -5155,8 +5148,7 @@ func (s *Server) smartStartPath(ctx context.Context, motion *creatureMotion, st 
 // the motion waits out the delay, and a live waypoint generator fires
 // WAYPOINT_PAUSED with the current waypoint info. On an escort an
 // already-paused path ignores the call (C++ logs it); otherwise the
-// pause timer is set and a forced pause holds the motion (the
-// motion.EscortPaused launch gate is the PauseMovement() twin),
+// pause timer is set and a forced pause holds the motion,
 // refreshes the run flag and re-homes the creature, while an
 // unforced pause waits for the next node arrival to latch
 // (_waypointReached). Either way the PAUSED state sets and
@@ -5166,9 +5158,9 @@ func (s *Server) smartPausePath(ctx context.Context, motion *creatureMotion, st 
 		return
 	}
 	if st.escortState&smartEscortEscorting == 0 {
+		s.pauseCreatureMovement(motion, delay, 0, forced)
+		waypoint := s.creatureMovementType(motion) == movementGeneratorWaypoint
 		s.motionMu.Lock()
-		motion.WaitUntil = time.Now().Add(time.Duration(delay) * time.Millisecond)
-		waypoint := motion.MoveType == 2 && len(motion.Points) > 0
 		node, pathID := motion.LastWaypointID, motion.PathID
 		s.motionMu.Unlock()
 		if waypoint {
@@ -5183,11 +5175,8 @@ func (s *Server) smartPausePath(ctx context.Context, motion *creatureMotion, st 
 	if forced {
 		st.escortPauseForced = true
 		s.smartSetRun(motion, st, st.escortRun)
-		s.motionMu.Lock()
-		motion.EscortPaused = true
-		motion.HomeX, motion.HomeY, motion.HomeZ = motion.X, motion.Y, motion.Z
-		motion.HomeO = motion.Orientation
-		s.motionMu.Unlock()
+		s.pauseCreatureMovement(motion, 0, 0, true)
+		s.setCreatureHomeHere(motion)
 	} else {
 		st.escortWaypointReached = false
 	}
@@ -5208,13 +5197,11 @@ func (s *Server) smartStopPath(ctx context.Context, motion *creatureMotion, st *
 		return
 	}
 	if st.escortState&smartEscortEscorting == 0 {
+		waypoint := s.creatureMovementType(motion) == movementGeneratorWaypoint
+		s.creatureMoveIdle(motion)
 		s.motionMu.Lock()
-		waypoint := motion.MoveType == 2 && len(motion.Points) > 0
 		node, pathID := motion.LastWaypointID, motion.PathID
-		motion.MoveType = 0
 		motion.Points = nil
-		motion.NextIdx = 0
-		motion.PathStarted = false
 		s.motionMu.Unlock()
 		if st.escortDespawnState != 2 {
 			s.smartSetDespawnTime(st, despawnTime)
@@ -5238,11 +5225,9 @@ func (s *Server) smartStopPath(ctx context.Context, motion *creatureMotion, st *
 	if st.escortDespawnState != 2 {
 		s.smartSetDespawnTime(st, despawnTime)
 	}
+	s.creatureMoveIdle(motion)
 	s.motionMu.Lock()
-	motion.MoveType = 0
 	motion.Points = nil
-	motion.NextIdx = 0
-	motion.PathStarted = false
 	s.motionMu.Unlock()
 	s.smartProcessEvents(ctx, motion, smartEventWaypointStopped, 0, st.escortNode, st.escortPathID)
 	s.smartEndPath(ctx, motion, st, fail)
@@ -5263,9 +5248,7 @@ func (s *Server) smartResumePath(ctx context.Context, motion *creatureMotion, st
 	st.escortWaypointReached = false
 	st.escortPauseTimer = 0
 	s.smartSetRun(motion, st, st.escortRun)
-	s.motionMu.Lock()
-	motion.EscortPaused = false
-	s.motionMu.Unlock()
+	s.resumeCreatureMovement(motion, 0, 0)
 }
 
 // smartEscortRewardInRange is the Player::IsAtGroupRewardDistance
@@ -5315,8 +5298,7 @@ func (s *Server) smartEndPath(ctx context.Context, motion *creatureMotion, st *s
 	}
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	motion.PathID = st.savedPathID
-	motion.EscortPaused = false
-	st.savedPathID, st.savedPoints, st.savedNextIdx, st.savedOneShot = 0, nil, 0, false
+	st.savedPathID, st.savedPoints, st.savedOneShot = 0, nil, false
 	s.motionMu.Unlock()
 	if restored {
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldNPCFlags: restoredFlags})
@@ -5443,8 +5425,7 @@ func (s *Server) smartEscortInvokerInRange(motion *creatureMotion, st *smartScri
 // SetHomePosition), else a reached last node ends the path — C++
 // compares the node id against the node COUNT (SmartAI.cpp:377-380),
 // so only contiguous 1-based point ids ever end the path this way,
-// mirrored literally. A forced pause holds the motion across the
-// arrival: the arrival's node-delay write would otherwise release it.
+// mirrored literally.
 func (s *Server) smartWaypointReached(ctx context.Context, motion *creatureMotion, nodeID, pathID, nodeIndex uint32) {
 	if motion == nil {
 		return
@@ -5468,18 +5449,14 @@ func (s *Server) smartWaypointReached(ctx context.Context, motion *creatureMotio
 	}
 	if st.escortPauseTimer != 0 && !st.escortPauseForced {
 		st.escortWaypointReached = true
-		s.motionMu.Lock()
-		motion.EscortPaused = true
-		motion.HomeX, motion.HomeY, motion.HomeZ = motion.X, motion.Y, motion.Z
-		motion.HomeO = motion.Orientation
-		s.motionMu.Unlock()
-	} else if nodeID == uint32(len(st.escortPath)) {
-		st.escortPathEnded = true
-	}
-	if st.escortState&smartEscortPaused != 0 && st.escortPauseForced {
-		s.motionMu.Lock()
-		motion.EscortPaused = true
-		s.motionMu.Unlock()
+		s.pauseCreatureMovement(motion, 0, 0, true)
+		s.setCreatureHomeHere(motion)
+	} else if st.escortState&smartEscortEscorting != 0 && s.creatureMovementType(motion) == movementGeneratorWaypoint {
+		if nodeID == uint32(len(st.escortPath)) {
+			st.escortPathEnded = true
+		} else {
+			s.smartSetRun(motion, st, st.escortRun)
+		}
 	}
 }
 

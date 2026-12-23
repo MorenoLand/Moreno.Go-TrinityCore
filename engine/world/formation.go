@@ -375,7 +375,7 @@ func (s *Server) formationReset(ctx context.Context, mapID, instanceID uint32, l
 			if m == nil || m.Health == 0 {
 				break
 			}
-			if m.Moving && (m.ScriptMoveType == 0 || m.ScriptMoveType == movementGeneratorRandom || m.ScriptMoveType == movementGeneratorFormation) && !m.Evading && !creatureIsEngaged(m) && !m.InCombat {
+			if m.Moving && (m.ScriptMoveType == 0 || creatureDefaultLeg(m)) && !m.Evading && !creatureIsEngaged(m) && !m.InCombat {
 				stopped = append(stopped, m)
 			}
 			m.FormationActive = false
@@ -850,7 +850,7 @@ func (s *Server) formationLeaderStartedMoving(ctx context.Context, motion *creat
 		if member == nil || member.Health == 0 || creatureIsEngaged(member) {
 			continue
 		}
-		if !member.FormationActive && member.Moving && (member.ScriptMoveType == 0 || member.ScriptMoveType == movementGeneratorRandom) {
+		if !member.FormationActive && member.Moving && (member.ScriptMoveType == 0 || creatureDefaultLeg(member)) {
 			stopped = append(stopped, member)
 		}
 		member.FormationActive = true
