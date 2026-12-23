@@ -427,9 +427,7 @@ local function skeletonDamageTaken(event, creature, attacker, damage)
             creature:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NOT_SELECTABLE)
             creature:SetStandState(7) -- UNIT_STAND_STATE_DEAD
             creature:SetMeleeAttack(false) -- C++ UpdateAI :326: no DoMeleeAttackIfReady while NOT_SELECTABLE; Go swings are engine-driven, so suppress them for the fake-death window
-            -- C++ :279-280 MotionMaster Clear + MoveIdle: Go has no
-            -- movement-generator stack, so both collapse to the
-            -- StopMoving halt twin (MoveIdle alias, lua_creature_events.go:3010).
+            creature:MoveClear()
             creature:MoveIdle()
             local guid = creature:GetGUIDLow()
             cancelTimers(guid)

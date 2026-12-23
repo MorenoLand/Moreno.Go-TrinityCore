@@ -5677,28 +5677,21 @@ func (s *Server) callCreatureForHelp(ctx context.Context, caller *creatureMotion
 }
 
 // defaultReplaceActive reports whether installing a new DEFAULT-slot
-// generator finalizes the old one with active=true: no ACTIVE-slot
-// generator is stacked (MotionMaster::DirectAdd, MotionMaster.cpp:1172,
-// Finalize(_owner, _generators.empty(), false)). The CONTROLLED slot
-// (flee/confuse, _slot[MOTION_SLOT_CONTROLLED]) is a separate array and
-// never counts toward _generators. In Go the ACTIVE slot is a chase or
-// follow assignment (in combat or out), an evade-home or
-// seek-assistance leg, a spline-chain run, or an in-flight script
-// spline of an ACTIVE generator type (point/home/effect; a random leg
-// counts only off a wanderer — on a wanderer the leg belongs to the
-// default being replaced, not to the ACTIVE slot).
+// generator finalizes the old one with active=true: _generators is empty
+// (MotionMaster::DirectAdd, MotionMaster.cpp:1172). Every other generator
+// counts, flee, confuse, rotate, distract and deferred launches included;
+// an in-flight random leg belongs to the default slot itself.
 func defaultReplaceActive(motion *creatureMotion) bool {
 	if motion == nil || motion.InCombat || motion.ScriptFollowTargetGUID != 0 || motion.ScriptChaseTargetGUID != 0 || motion.Evading || motion.SeekAssistPending || motion.SplineChain != nil {
+		return false
+	}
+	if motion.Fleeing || motion.Confused || motion.PendingScriptMove || !motion.FleeingUntil.IsZero() || !motion.RotateUntil.IsZero() || !motion.DistractedUntil.IsZero() {
 		return false
 	}
 	if motion.Moving {
 		switch motion.ScriptMoveType {
 		case movementGeneratorPoint, movementGeneratorHome, movementGeneratorEffect:
 			return false
-		case movementGeneratorRandom:
-			if motion.MoveType != 1 {
-				return false
-			}
 		}
 	}
 	return true
@@ -5710,8 +5703,7 @@ func defaultReplaceActive(motion *creatureMotion) bool {
 // the creature's assigned path. Go re-arms the motion's waypoint leg from
 // its stored path id (loaded on demand when the spawn never patrolled),
 // restarting at the first node with the DoInitialize 1s hold; a pathless
-// or empty path is a no-op, matching C++'s failed path load. A spline
-// already in flight finishes first (C++ StopMoving has no Go twin here).
+// or empty path is a no-op, matching C++'s failed path load.
 func (s *Server) startCreatureWaypoint(ctx context.Context, motion *creatureMotion) bool {
 	if s == nil || motion == nil {
 		return false
@@ -5727,37 +5719,28 @@ func (s *Server) startCreatureWaypoint(ctx context.Context, motion *creatureMoti
 			points = s.loadWaypoints(ctx, pathID)
 		}
 	}
+	s.motionMu.Unlock()
 	if len(points) == 0 {
-		s.motionMu.Unlock()
 		return false
 	}
+	s.installCreaturePath(motion, pathID, points, true)
+	return true
+}
+
+// installCreaturePath swaps the default generator for a waypoint one:
+// the old default finalizes (creatureMoveIdle's StopMoving and
+// SetWalk(false) legs) and the path starts at its first node after the
+// DoInitialize 1s hold (WaypointMovementGenerator.cpp:100-122).
+func (s *Server) installCreaturePath(motion *creatureMotion, pathID uint32, points []waypointPoint, repeatable bool) {
+	s.creatureMoveIdle(motion)
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
 	motion.PathID = pathID
 	motion.Points = points
 	motion.NextIdx = 0
-	motion.PathOneShot = false
-	motion.PathStarted = false
-	motion.WaypointInterrupted = false
+	motion.PathOneShot = !repeatable
 	motion.MoveType = 2
 	motion.WaitUntil = time.Now().Add(time.Second)
-	// RandomMovementGenerator::DoFinalize /
-	// WaypointMovementGenerator::DoFinalize
-	// (RandomMovementGenerator.cpp:233-245,
-	// WaypointMovementGenerator.cpp:227-237): installing a new default
-	// finalizes the old one, and the active arm calls SetWalk(false) —
-	// the install-time half of the path-end clear in the waypoint step
-	// tick. The broadcast runs after the unlock, like the SetWalk
-	// bridge (lua_creature_events.go:4730-4756).
-	clearWalk := motion.Walking && defaultReplaceActive(motion)
-	if clearWalk {
-		motion.Walking = false
-		syncCreatureMovementInfoFlag(motion, movementWalking, false)
-	}
-	mapID, instanceID, x, y, guid, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, motion.PhaseMask
-	s.motionMu.Unlock()
-	if clearWalk {
-		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE, phase)
-	}
-	return true
 }
 
 // startCreaturePath mirrors the parameterized arm of
@@ -5766,45 +5749,16 @@ func (s *Server) startCreatureWaypoint(ctx context.Context, motion *creatureMoti
 // when `repeatable` is true, one-shot otherwise. A pathId of 0 is a
 // no-op (C++ early return); a missing or empty path is a no-op,
 // matching C++'s failed path load. The run restarts at the first node
-// with the DoInitialize 1s hold, and a spline already in flight
-// finishes first (C++ StopMoving has no Go twin here) — the same
-// deltas as startCreatureWaypoint.
+// with the DoInitialize 1s hold (installCreaturePath).
 func (s *Server) startCreaturePath(ctx context.Context, motion *creatureMotion, pathID uint32, repeatable bool) bool {
 	if s == nil || motion == nil || pathID == 0 {
 		return false
 	}
-	s.motionMu.Lock()
 	points := s.loadWaypoints(ctx, pathID)
 	if len(points) == 0 {
-		s.motionMu.Unlock()
 		return false
 	}
-	motion.PathID = pathID
-	motion.Points = points
-	motion.NextIdx = 0
-	motion.PathOneShot = !repeatable
-	motion.PathStarted = false
-	motion.WaypointInterrupted = false
-	motion.MoveType = 2
-	motion.WaitUntil = time.Now().Add(time.Second)
-	// RandomMovementGenerator::DoFinalize /
-	// WaypointMovementGenerator::DoFinalize
-	// (RandomMovementGenerator.cpp:233-245,
-	// WaypointMovementGenerator.cpp:227-237): installing a new default
-	// finalizes the old one, and the active arm calls SetWalk(false) —
-	// the install-time half of the path-end clear in the waypoint step
-	// tick. The broadcast runs after the unlock, like the SetWalk
-	// bridge (lua_creature_events.go:4730-4756).
-	clearWalk := motion.Walking && defaultReplaceActive(motion)
-	if clearWalk {
-		motion.Walking = false
-		syncCreatureMovementInfoFlag(motion, movementWalking, false)
-	}
-	mapID, instanceID, x, y, guid, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.GUID, motion.PhaseMask
-	s.motionMu.Unlock()
-	if clearWalk {
-		s.broadcastCreatureSplineMove(mapID, instanceID, x, y, guid, protocol.OpcodeSMSG_SPLINE_MOVE_SET_RUN_MODE, phase)
-	}
+	s.installCreaturePath(motion, pathID, points, repeatable)
 	return true
 }
 
@@ -8496,6 +8450,7 @@ const (
 	movementGeneratorPoint        = 8
 	movementGeneratorFleeing      = 9
 	movementGeneratorDistract     = 10
+	movementGeneratorAssistance   = 11
 	movementGeneratorTimedFleeing = 13
 	movementGeneratorFollow       = 14
 	movementGeneratorRotate       = 15
@@ -8911,6 +8866,10 @@ func (s *Server) retryPendingScriptMove(ctx context.Context, motion *creatureMot
 		motion.Active = false
 		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachHome)
 		s.smartJustReachedHome(ctx, motion)
+		return
+	}
+	if moveType == movementGeneratorAssistance {
+		s.launchCreatureSeekAssistance(ctx, motion, destX, destY, destZ)
 		return
 	}
 	if moveType != movementGeneratorPoint {
@@ -9636,7 +9595,7 @@ func computeFallElevation(tPassed float32, safeFall bool) float32 {
 	return tPassed * (tPassed * jumpToGravity * 0.5)
 }
 
-// vehicleBaseCollisionHeight is the Unit::GetCollisionHeight twin
+// unitCollisionHeight is the Unit::GetCollisionHeight twin
 // (Unit.cpp:14122-14146) for a vehicle base (Unit::_ExitVehicle,
 // Unit.cpp:13238): the base is a creature motion (the MoveFall
 // display/scale fold — script scale while known, else the template
@@ -9646,7 +9605,7 @@ func computeFallElevation(tPassed float32, safeFall bool) float32 {
 // zero-height arm. The display/scale snapshot runs under motionMu;
 // the aura and store reads run after the unlock (the MoveFall
 // launchCreatureFallSpline auraMu-ordering precedent).
-func (s *Server) vehicleBaseCollisionHeight(mapID, instanceID uint32, baseGUID uint64) float32 {
+func (s *Server) unitCollisionHeight(mapID, instanceID uint32, baseGUID uint64) float32 {
 	if s == nil || baseGUID == 0 {
 		return terrainDefaultCollisionHeight
 	}
@@ -9683,57 +9642,19 @@ func (s *Server) vehicleBaseCollisionHeight(mapID, instanceID uint32, baseGUID u
 	return terrainDefaultCollisionHeight
 }
 
-// launchCreatureFallSpline is MotionMaster::MoveFall
-// (MotionMaster.cpp:919-955) via a GenericMovementGenerator
-// (EFFECT_MOTION_TYPE 16): a falling-flag spline straight down to destZ
-// from the launch position, duration computeFallTime(drop) * 1000
-// (FallInitializer, MoveSpline.cpp:94-101) with the 1ms minimal
-// duration (MoveSpline.cpp:145-149). The fall takes the ACTIVE slot, so
-// it clears any chase/follow slot; its id is recorded on the motion
-// (ScriptMovePointID/dest) so the prologue landing gate can fire the
-// MovementInform EFFECT arrival (event 28). A drop under 0.1 launches
-// nothing (MotionMaster.cpp:931-933), and a dead creature launches
-// nothing by default, like the parabolic core — the setDeathState
-// ExitVehicle leg lifts that Go-side gate via
-// launchCreatureFallSplineAllowDead (MotionMaster::MoveFall itself has
-// no dead check, MotionMaster.cpp:919-955).
+// launchCreatureFallSpline launches the SetFall spline MotionMaster::MoveFall
+// and Unit::_ExitVehicle share (MotionMaster.cpp:948-954, Unit.cpp:13238-13247):
+// computeFallTime(drop) long with the 1ms minimum (MoveSpline.cpp:94-101,
+// 145-149), informing (EFFECT, id) on landing. It carries no root, death or
+// drop gate; MoveFall's own gates live in creatureMoveFall.
 func (s *Server) launchCreatureFallSpline(motion *creatureMotion, destX, destY, destZ float32, id uint32) bool {
-	return s.launchCreatureFallSplineAllowDead(motion, destX, destY, destZ, id, false)
-}
-
-// launchCreatureFallSplineAllowDead is the launchCreatureFallSpline twin
-// for the Unit::setDeathState ExitVehicle leg (Unit.cpp:8915-8916):
-// MotionMaster::MoveFall (MotionMaster.cpp:919-955) gates only on the
-// ground-near (<0.1) and ROOT/STUNNED legs, so a JUST_DIED passenger's
-// _ExitVehicle fall launches (Unit.cpp:13238-13249) and the JUST_DIED
-// arm then leaves it alone (Unit.cpp:8927-8940, skipped when
-// isOnVehicle). allowDead=true lifts only the Go-side Health==0
-// refusal; every other gate (root/stun/not-move aura, drop <0.1) still
-// applies. The eject/kit-drop callers pass allowDead=true too: the
-// JUST_DIED _ExitVehicle fall itself launches on a dead passenger, and
-// C++ _ExitVehicle falls a seated corpse (Unit.cpp:13238-13249).
-func (s *Server) launchCreatureFallSplineAllowDead(motion *creatureMotion, destX, destY, destZ float32, id uint32, allowDead bool) bool {
 	if s == nil || motion == nil {
 		return false
 	}
-	// MotionMaster::MoveFall (MotionMaster.cpp:934-936): rooted or stunned
-	// units don't launch a fall (also setting falling+root flag causes
-	// client freezes). The aura leg covers aura-applied root/stun, which
-	// the Lua MoveFall gate (script flags only) misses; computed before
-	// motionMu (auraMu ordering, cf. launchCreatureScriptSplineSpeed).
-	notMoveAura := s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion))
 	s.motionMu.Lock()
-	if (motion.Health == 0 && !allowDead) || motion.ScriptRooted || motion.ScriptStunned || notMoveAura {
-		s.motionMu.Unlock()
-		return false
-	}
 	now := time.Now()
 	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
 	drop := fromZ - destZ
-	if drop < 0.1 {
-		s.motionMu.Unlock()
-		return false
-	}
 	duration := uint32(computeFallTime(drop, false) * 1000)
 	if duration == 0 {
 		duration = 1
@@ -9749,12 +9670,6 @@ func (s *Server) launchCreatureFallSplineAllowDead(motion *creatureMotion, destX
 	motion.ScriptMoveFromKnown = true
 	motion.ScriptMoveParabolicAmp = 0
 	motion.ScriptMoveFalling = true
-	// MotionMaster::MoveFall (MotionMaster.cpp:938) sets MOVEMENTFLAG_FALLING
-	// ahead of the spline launch; the latch survives a mid-air supersede/stop
-	// that clears the marker above, so it is set here and cleared only by
-	// the UpdateMovementFlags fold (grounded / fly / gravity-disable legs).
-	motion.Falling = true
-	syncCreatureMovementInfoFlag(motion, movementFalling, true)
 	motion.ScriptMoveType = movementGeneratorEffect
 	motion.ScriptMoveExplicitSpeed = 0
 	motion.ScriptMovePointID = id
@@ -10170,54 +10085,58 @@ func (s *Server) creatureFleeToGetAssistance(ctx context.Context, caller *creatu
 // startCreatureSeekAssistance is MotionMaster::MoveSeekAssistance
 // (MotionMaster.cpp:957-970): AttackStop, CastStop, and the
 // AssistanceMovementGenerator spline to the ally's position. The
-// CastStop twin is cancelPendingCreatureCast; the AttackStop twin is
-// the step tick's Moving-block early return (no pursuit or melee
-// while the spline is in flight). C++'s SetReactState(REACT_PASSIVE)
-// is deliberately NOT mirrored: Go's passive tick arm zeroes
-// TargetGUID and Moving, which would kill the spline and break the
-// arrival CallAssistance (Go's funnel resolves the victim from live
-// TargetGUID at fire time, so TargetGUID is kept, unlike the passive
-// arm's AttackStop twin). The arrival arm runs from the step tick's
-// Moving blocks via finishCreatureSeekAssistance. A sub-0.001 speed
-// fails spline validation (MoveSpline.cpp:210), so C++ finalizes
-// immediately — Go runs the arrival arm at once instead.
+// AttackStop twin is the step tick's Moving-block early return (no
+// pursuit or melee while the spline is in flight). C++'s
+// SetReactState(REACT_PASSIVE) is deliberately NOT mirrored: Go's
+// passive tick arm zeroes TargetGUID, which would break the arrival
+// CallAssistance (Go's funnel resolves the victim from live TargetGUID
+// at fire time). The arrival arm runs from the step tick's Moving
+// blocks via finishCreatureSeekAssistance.
 func (s *Server) startCreatureSeekAssistance(ctx context.Context, motion *creatureMotion, x, y, z float32) {
 	if s == nil || motion == nil {
 		return
 	}
-	s.cancelPendingCreatureCast(motion)
-	now := time.Now()
+	s.castStopCreature(motion)
 	s.motionMu.Lock()
-	if motion.Health == 0 {
+	s.creatureDoNotReacquireSpellFocusTarget(motion)
+	alive := motion.Health > 0
+	s.motionMu.Unlock()
+	if alive {
+		s.launchCreatureSeekAssistance(ctx, motion, x, y, z)
+	}
+}
+
+// launchCreatureSeekAssistance is PointMovementGenerator::DoInitialize for the
+// assistance generator (PointMovementGenerator.cpp:47-79, generatePath true):
+// a NOT_MOVE or casting owner stops and retries from retryPendingScriptMove.
+func (s *Server) launchCreatureSeekAssistance(ctx context.Context, motion *creatureMotion, x, y, z float32) {
+	now := time.Now()
+	notMoveAura := s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion))
+	s.motionMu.Lock()
+	clearPendingScriptMove(motion)
+	if scriptMoveBlockedFields(motion, now, notMoveAura) {
+		motion.PendingScriptMove, motion.PendingScriptMoveType = true, movementGeneratorAssistance
+		motion.PendingScriptMoveDestX, motion.PendingScriptMoveDestY, motion.PendingScriptMoveDestZ = x, y, z
 		s.motionMu.Unlock()
+		s.stopCreatureSpline(motion)
 		return
 	}
+	motion.SeekAssistPending = true
 	speed := creatureSplineVelocity(motion, false)
+	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
+	s.motionMu.Unlock()
 	if speed < 0.001 {
-		s.motionMu.Unlock()
 		s.finishCreatureSeekAssistance(ctx, motion, now)
 		return
 	}
-	dist := float32(distance3D(motion.X, motion.Y, motion.Z, x, y, z))
-	duration := splineDurationMs(float64(dist), speed)
-	mapID, instanceID, rawGUID := motion.Map, motion.InstanceID, motion.GUID
-	phase := motion.PhaseMask
-	transportGUID := motion.TransportGUID
-	onVehicle := motion.VehicleGUID != 0
-	fromX, fromY, fromZ := motion.X, motion.Y, motion.Z
-	motion.X, motion.Y, motion.Z = x, y, z
-	motion.Moving = true
-	motion.ScriptMoveFromKnown = false
-	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
-	motion.MoveVelocity = speed
-	motion.ScriptMoveExplicitSpeed = 0
-	motion.SeekAssistPending = true
-	s.motionMu.Unlock()
-	// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570): the seek
-	// leg is a direct snap with no poly launch to ride, so the strip
-	// runs here — a relocated creature loses MOVE-interrupt auras.
-	s.interruptCreatureMovementBasedAuras(motion, false, unitRelocated(fromX, fromY, fromZ, x, y, z), onVehicle)
-	s.broadcastMonsterMoveInInstance(mapID, instanceID, rawGUID, fromX, fromY, fromZ, x, y, z, duration, false, 0, false, phase, transportGUID)
+	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
+	ok := path.CalculatePath(x, y, z, false)
+	points := path.PathPoints()
+	if !ok || path.PathType()&pathfindNopath != 0 || len(points) < 2 {
+		points = []pathVec{{fromX, fromY, fromZ}, {x, y, z}}
+	}
+	s.launchCreaturePolySpline(motion, points, false, movementGeneratorAssistance, 0, false, speed, now, 0)
+	s.formationLeaderStartedMoving(ctx, motion, now)
 }
 
 // finishCreatureSeekAssistance is AssistanceMovementGenerator::Finalize
@@ -13949,9 +13868,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// on an actual stop (C++ !m_attacking early-return).
 			motion.AlreadyCallAssistance = false
 			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), buildAttackStop(motion.GUID, motion.TargetGUID, false), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
+			motion.TargetGUID = 0
+			// Only the chase stops with its victim (HasLostTarget,
+			// ChaseMovementGenerator.cpp:105-113); a scripted point, jump or
+			// wander leg flies on and still informs on landing.
+			if motion.ScriptMoveType == 0 || motion.ScriptMoveType == movementGeneratorChase {
+				s.stopCreatureSpline(motion)
+			}
 		}
-		motion.TargetGUID = 0
-		motion.Moving = false
 	}
 
 	// Proximity MIOS dispatch (relocation worker): runs ahead of the

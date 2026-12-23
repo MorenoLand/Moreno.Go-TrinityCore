@@ -7044,43 +7044,20 @@ func (s *Server) jumpToCreatureTarget(tm *creatureMotion, forward bool, speedXY,
 	if s == nil || tm == nil {
 		return
 	}
-	angle := float32(0)
-	if !forward {
-		angle = math.Pi
-	}
 	s.motionMu.Lock()
-	ox, oy, oz, orientation := tm.X, tm.Y, tm.Z, tm.Orientation
-	reach := tm.combatReachOrDefault()
+	angle := float64(tm.Orientation)
 	s.motionMu.Unlock()
-	dist := 2*(float64(speedZ)/jumpToGravity)*float64(speedXY) + float64(reach)
-	destX := ox + float32(dist*math.Cos(float64(orientation+angle)))
-	destY := oy + float32(dist*math.Sin(float64(orientation+angle)))
-	destZ, _ := s.updateAllowedPositionZForMotion(tm, destX, destY, oz)
-	s.launchCreatureJumpSpline(tm, destX, destY, destZ, speedXY, speedZ, 1004)
+	if !forward {
+		angle += math.Pi
+	}
+	s.creatureMoveJumpTo(tm, angle, speedXY, speedZ)
 }
 
-// jumpToCreatureTargetDest mirrors the creature arm of Unit::JumpTo via
-// MotionMaster::MoveJumpTo (MotionMaster.cpp:763-777) with a
-// destination: the flight is dist = 2 * (speedZ / gravity) * speedXY
-// along the absolute angle from the target to the destination (the
-// target's orientation plus GetRelativeAngle(dest)); the dest Z runs
-// through UpdateAllowedPositionZ (MotionMaster.cpp:770) before the
-// launch — launched as a parabolic spline (EVENT_JUMP 1004).
+// jumpToCreatureTargetDest mirrors the creature arm of Unit::JumpTo with a
+// destination: the angle is the target's orientation plus
+// GetRelativeAngle(dest), the absolute bearing to it.
 func (s *Server) jumpToCreatureTargetDest(tm *creatureMotion, absoluteAngle float64, speedXY, speedZ float32) {
-	if s == nil || tm == nil {
-		return
-	}
-	s.motionMu.Lock()
-	ox, oy, oz := tm.X, tm.Y, tm.Z
-	reach := tm.combatReachOrDefault()
-	s.motionMu.Unlock()
-	// GetNearPoint2D(nullptr, ...) adds the owner's combat reach
-	// (Object.cpp:3245-3265), as in jumpToCreatureTarget.
-	dist := 2*(float64(speedZ)/jumpToGravity)*float64(speedXY) + float64(reach)
-	destX := ox + float32(dist*math.Cos(absoluteAngle))
-	destY := oy + float32(dist*math.Sin(absoluteAngle))
-	destZ, _ := s.updateAllowedPositionZForMotion(tm, destX, destY, oz)
-	s.launchCreatureJumpSpline(tm, destX, destY, destZ, speedXY, speedZ, 1004)
+	s.creatureMoveJumpTo(tm, absoluteAngle, speedXY, speedZ)
 }
 
 // unitJumpTo is Unit::JumpTo(float, float, bool, Optional<Position>)
@@ -7095,7 +7072,7 @@ func (s *Server) unitJumpTo(sess *session, tm *creatureMotion, speedXY, speedZ f
 	if tm != nil {
 		if hasDest {
 			s.motionMu.Lock()
-			ox, oy := tm.X, tm.Y
+			ox, oy, _ := creatureSplinePosition(tm, time.Now())
 			s.motionMu.Unlock()
 			abs := math.Atan2(float64(destY-oy), float64(destX-ox))
 			if !forward {

@@ -951,10 +951,8 @@ RegisterAuraEvent(SPELL_EXPLOSIVE_BARRAGE_KRICK, 1, krickExplosiveBarrageTick)
 
 -- C++ spell_ick_explosive_barrage (boss_krickandick.cpp:540-568):
 -- HandleEffectApply (EFFECT_0 SPELL_AURA_DUMMY, HANDLE_REAL):
--- caster->GetMotionMaster()->MoveIdle() + Clear(MOTION_PRIORITY_NORMAL)
--- — the MoveIdle leg ports (lua_creature_events.go:3010, the StopMoving
--- twin; the Clear leg has no separate twin, StopMoving clears the
--- motion). HandleEffectRemove: if the caster still has a victim,
+-- caster->GetMotionMaster()->MoveIdle() + Clear(MOTION_PRIORITY_NORMAL).
+-- HandleEffectRemove: if the caster still has a victim,
 -- MoveChase(victim). Both fire via RegisterAuraEvent on the 69263 aura
 -- ick casts on itself (kinds 2/3, lua_aura.go:723/:753; the remove
 -- handler returns nothing — C++ AfterEffectRemove does not prevent).
@@ -963,6 +961,7 @@ local function ickExplosiveBarrageApply(event, aura, target)
     local caster = aura:GetCaster()
     if caster and caster:GetTypeId() == 3 then
         caster:MoveIdle()
+        caster:MoveClear()
     end
 end
 

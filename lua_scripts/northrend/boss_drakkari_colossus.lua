@@ -272,6 +272,7 @@ local function colossusDoAction(event, creature, action)
     if action == ACTION_SUMMON_ELEMENTAL then
         creature:CastSpell(creature, SPELL_EMERGE)
     elseif action == ACTION_FREEZE_COLOSSUS then
+        creature:MoveClear()
         creature:MoveIdle()
         creature:SetReactState(REACT_PASSIVE)
         creature:SetFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_IMMUNE_TO_PC)

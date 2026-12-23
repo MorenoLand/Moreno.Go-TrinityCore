@@ -603,6 +603,7 @@ func (s *Server) creatureMoveIdle(motion *creatureMotion) {
 
 // creatureMoveRandom is MotionMaster::MoveRandom: wandering restarts around the current position (RandomMovementGenerator.cpp:72-93), distance 0 keeping the creature's own radius.
 func (s *Server) creatureMoveRandom(motion *creatureMotion, distance float64) {
+	s.creatureMoveIdle(motion)
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	now := time.Now()

@@ -81,6 +81,7 @@ local function kodoSpellHit(_, creature, caster, spellId)
     if spellId == SPELL_KODO_KOMBO_GOSSIP then
         creature:SetFlag(UNIT_NPC_FLAGS_FIELD, UNIT_NPC_FLAG_GOSSIP)
         creature:SetHomePosition(creature:GetX(), creature:GetY(), creature:GetZ(), creature:GetO())
+        creature:MoveClear()
         creature:MoveIdle()
         creature:DespawnOrUnsummon(60000)
         return

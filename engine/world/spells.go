@@ -8506,18 +8506,10 @@ func (s *Server) removeCreatureMovementAuraEffects(key creatureAuraKey, wasWater
 		// is disabled.
 		if s.creatureSetCanFly(m, false) {
 			s.motionMu.Lock()
-			gravityDisabled, hovering, hoverHeight := m.GravityDisabled, m.Hovering, m.HoverHeight
-			x, y, z := creatureSplinePosition(m, time.Now())
+			gravityDisabled := m.GravityDisabled
 			s.motionMu.Unlock()
 			if !gravityDisabled {
-				if ground, ok := s.mapHeight(key.Map, x, y, z, true, terrainMaxFallSearch); ok {
-					// MoveFall dest is tz + GetHoverOffset()
-					// (MotionMaster.cpp:949, Unit.h:1648-1651).
-					if hovering {
-						ground += hoverHeight
-					}
-					s.launchCreatureFallSpline(m, x, y, ground, 0)
-				}
+				s.creatureMoveFall(m, 0)
 			}
 		}
 	}
@@ -49133,6 +49125,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
 					s.server.castCreatureSpellInternal(ctx, m, 51581, targetGUID, true)
 				}
+			}
+		case 46361:
+			// Reinforced Net (SpellAuraEffects.cpp:4432-4435): the netted flyer falls.
+			if casterGUID != 0 {
+				s.server.creatureMoveFall(s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID), 0)
 			}
 		case 34026:
 			// Kill Command (SpellAuraEffects.cpp:4367-4386): the dummy

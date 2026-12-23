@@ -54,8 +54,7 @@
 -- No combat arms: the AI's UpdateAI is empty.
 -- Unmodeled (documented-only, no bridges on the Lua surface):
 -- - OnGossipHello's me->isMoving() -> BotStopMovement() leg is ported
---   as creature:MoveIdle() (no-op when not moving, like the isMoving
---   gate; the hello path's PauseMovement twin already halted motion).
+--   as MoveClear + MoveIdle + StopMoving (Creature.cpp:3645-3654).
 -- - HIRE_CLASS free-bot liveness filters (alive, CCed, teleporting,
 --   casting, BERSERK aura): the Go hire flow acts on persisted mirror
 --   rows, never a live BotAI — the alive/aura legs have no bridge
@@ -145,7 +144,11 @@ local function onBotGiverHello(event, player, creature)
         return
     end
     -- C++: if (me->isMoving()) me->BotStopMovement();
-    creature:MoveIdle()
+    if creature:IsMoving() then
+        creature:MoveClear()
+        creature:MoveIdle()
+        creature:StopMoving()
+    end
     player:GossipMenuAddItem(GOSSIP_ICON_TALK, TEXT_SERVICE,
         SENDER_HIRE, GOSSIP_ACTION_INFO_DEF + 1)
     player:GossipMenuAddItem(GOSSIP_ICON_CHAT, TEXT_NEVERMIND,

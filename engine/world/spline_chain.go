@@ -567,7 +567,8 @@ func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, cen
 	// motion that moved or was relaunched mid-computation is not
 	// clobbered with a stale circle.
 	s.motionMu.Lock()
-	ox, oy, oz := motion.X, motion.Y, motion.Z
+	storedX, storedY, storedZ := motion.X, motion.Y, motion.Z
+	ox, oy, oz := creatureSplinePosition(motion, time.Now())
 	mapID := motion.Map
 	prevChain := motion.SplineChain
 	// MotionMaster.cpp:851-856: the IsFlying branch sets SetFly +
@@ -628,7 +629,7 @@ func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, cen
 		animTier = animTierHover
 	}
 	s.motionMu.Lock()
-	if motion.X != ox || motion.Y != oy || motion.Z != oz || motion.SplineChain != prevChain {
+	if motion.X != storedX || motion.Y != storedY || motion.Z != storedZ || motion.SplineChain != prevChain {
 		s.motionMu.Unlock()
 		return false
 	}

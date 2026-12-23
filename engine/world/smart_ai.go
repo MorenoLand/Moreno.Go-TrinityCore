@@ -6938,18 +6938,10 @@ func (s *Server) smartActionRemoveUnitFieldBytes1(ctx context.Context, motion *c
 // smartActionRandomMove is SMART_ACTION_RANDOM_MOVE (SmartScript.cpp:1818-1843):
 // param1 is the wander distance. Every creature target takes MoveRandom
 // (distance) or MoveIdle (distance 0); when no creature target resolves,
-// me takes it instead (the foundTarget fallback, :1836-1842). The random
-// leg is the Lua MoveRandom twin (lua_objects.go): one random point within
-// the distance of the creature's current position (RandomMovementGenerator
-// ::DoInitialize pins _reference to the owner's position, and SetRandomLocation
-// picks frand(0, distance) — the same uniform-radius pick), a single
-// movementGeneratorRandom spline, walk true (the template CanRun / AlwaysRun
-// walk arms have no Go model); the C++ persistent 2-10-step wander machine
-// with LOS retries and PathGenerator stays out. The idle leg is the Lua
-// MoveIdle twin (stopSessionCreatureMotion): halt at the current position
-// with the MonsterMoveStop broadcast, no combat / target / evade clearing
-// (C++ MoveIdle only swaps the default-slot generator). TDB 26091: 131
-// rows (76 src-0 + 55 src-9); 35 distance-0 rows take the idle leg.
+// me takes it instead (the foundTarget fallback, :1836-1842). Both legs swap
+// the default-slot generator only (creatureMoveRandom, creatureMoveIdle).
+// TDB 26091: 131 rows (76 src-0 + 55 src-9); 35 distance-0 rows take the
+// idle leg.
 func (s *Server) smartActionRandomMove(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, invokerGUID uint64) {
 	distance := ev.row.actionParam1
 	foundCreature := false
@@ -6969,33 +6961,17 @@ func (s *Server) smartActionRandomMove(ctx context.Context, motion *creatureMoti
 	}
 }
 
-// smartRandomMoveLeg is one target's RANDOM_MOVE arm: distance 0 halts,
-// anything else launches the one-shot random point.
+// smartRandomMoveLeg is one target's RANDOM_MOVE arm: distance 0 installs
+// the idle default generator, anything else the wander generator.
 func (s *Server) smartRandomMoveLeg(tm *creatureMotion, distance uint32) {
 	if tm == nil {
 		return
 	}
 	if distance == 0 {
-		s.motionMu.Lock()
-		if !tm.Moving {
-			s.motionMu.Unlock()
-			return
-		}
-		mapID, instanceID, guid := tm.Map, tm.InstanceID, tm.GUID
-		phase := tm.PhaseMask
-		transportGUID := creatureTransGUID(tm)
-		x, y, z := tm.X, tm.Y, tm.Z
-		tm.Moving = false
-		s.motionMu.Unlock()
-		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
+		s.creatureMoveIdle(tm)
 		return
 	}
-	angle := rand.Float64() * 2 * math.Pi
-	dist := rand.Float64() * float64(distance)
-	s.motionMu.Lock()
-	fromX, fromY, fromZ := tm.X, tm.Y, tm.Z
-	s.motionMu.Unlock()
-	s.launchCreatureScriptSpline(tm, fromX+float32(dist*math.Cos(angle)), fromY+float32(dist*math.Sin(angle)), fromZ, true, movementGeneratorRandom, 0, false)
+	s.creatureMoveRandom(tm, float64(distance))
 }
 
 // smartActionSetUnitFieldBytes1 is SMART_ACTION_SET_UNIT_FIELD_BYTES_1

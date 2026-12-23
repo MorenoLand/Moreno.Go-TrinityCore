@@ -2333,11 +2333,8 @@ func (s *Server) handleNoFunnelBattlegroundKill(victim, killer *creatureMotion) 
 // moving-fly bit, not CAN_FLY — read from the acked/raw words plus
 // the gravity latch, and IsUnderWater is the all-liquids Unit version
 // (Unit.cpp:3281-3284). The helper owns the hover/gravity clears: callers
-// must not clear them first, or the broadcasts below never fire. A
-// grounded flyer needs no fall — the launch gates on a drop of 0.1yd or
-// more (MotionMaster.cpp:934-936) — and an underwater death sinks in
-// place. The fall launches with allowDead: kill funnels run at Health 0.
-// Callers must not hold motionMu.
+// must not clear them first, or the broadcasts below never fire. An
+// underwater death sinks in place. Callers must not hold motionMu.
 func (s *Server) creatureDeathFallLeg(dead *creatureMotion) {
 	if s == nil || dead == nil {
 		return
@@ -2348,7 +2345,8 @@ func (s *Server) creatureDeathFallLeg(dead *creatureMotion) {
 	wasHovering := dead.Hovering
 	wasGravityDisabled := dead.GravityDisabled
 	mapID, instanceID, guid := dead.Map, dead.InstanceID, dead.GUID
-	x, y, z, phase := dead.X, dead.Y, dead.Z, dead.PhaseMask
+	x, y, z := creatureSplinePosition(dead, time.Now())
+	phase := dead.PhaseMask
 	dead.Hovering = false
 	dead.GravityDisabled = false
 	syncCreatureMovementInfoFlag(dead, movementHover, false)
@@ -2372,11 +2370,7 @@ func (s *Server) creatureDeathFallLeg(dead *creatureMotion) {
 	if s.mapUnitIsUnderWater(mapID, x, y, z) {
 		return
 	}
-	ground, groundOK := s.mapHeight(mapID, x, y, z, true, terrainMaxFallSearch)
-	if !groundOK {
-		return
-	}
-	s.launchCreatureFallSplineAllowDead(dead, x, y, ground, 0, true)
+	s.creatureMoveFall(dead, 0)
 }
 
 // applyHunterPetCorpseArm is Pet::setDeathState's CORPSE arm

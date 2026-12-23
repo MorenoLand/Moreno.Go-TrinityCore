@@ -1667,8 +1667,7 @@ local function lichKingJustSummoned(_, creature, summoned)
         end
     -- C++ :774-781: vile spirit REACT_PASSIVE + flight speed 0.5 +
     -- MoveRandom(10.0) + VileSpiritActivateEvent at 15s (unless in the
-    -- Frostmourne phase). The Go MoveRandom is a single walk spline,
-    -- not the repeating C++ wander generator. The Frostmourne-phase gate
+    -- Frostmourne phase). The Frostmourne-phase gate
     -- is PORTED 2026-11-08 (lkPhase read below — a spirit summoned
     -- during Frostmourne gets no 15s activate, per C++ :780).
     elseif summoned:GetEntry() == ENTRY_VILE_SPIRIT then
@@ -2819,7 +2818,6 @@ end
 -- (nil target), exits the vehicle, and casts HARVEST_SOUL_TELEPORT
 -- (non-heroic) or HARVEST_SOULS_TELEPORT + RemoveAurasDueToSpell
 -- (HARVEST_SOUL) (heroic); EVENT_DESPAWN_SELF in 65s. Deltas:
--- MoveIdle is the StopMoving twin (no separate Clear bridge);
 -- RemoveAurasDueToSpell has no bridge — player:RemoveAura(spell) is
 -- the per-spell twin, with the heroic HARVEST_SOUL id picked by
 -- Is25ManRaid (74296 10H / 74297 25H, RAID_MODE :193); the player
@@ -2827,6 +2825,7 @@ end
 -- C++ ExitVehicle(summoner) passes the summoner as the exit position,
 -- the Go bridge takes no args.
 local function onVehicleTeleport(creature, guid)
+    creature:MoveClear()
     creature:MoveIdle()
     local summoner = creature:GetSummonerUnit()
     if summoner then

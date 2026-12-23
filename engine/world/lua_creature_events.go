@@ -5291,48 +5291,24 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// stopCreatureMotion, which is the evade-path teardown, not this
 	// twin. No-op when the creature is not moving (the movespline
 	// Finalized early-out).
-	methods["StopMoving"] = func(ctx context.Context, args []any) ([]any, error) {
-		s.motionMu.Lock()
-		if !motion.Moving {
-			s.motionMu.Unlock()
-			return nil, nil
-		}
-		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-		phase := motion.PhaseMask
-		transportGUID := motion.TransportGUID
-		// Unit::StopMoving (Unit.cpp:10508-10510): UpdateSplinePosition
-		// snaps the server position to the current interpolated point
-		// before MoveSplineInit::Stop sends MonsterMoveStop there —
-		// motion.X/Y/Z is the launch destination while a spline is in
-		// flight (creaturemotion.go:6708), so stopping there would jump
-		// the creature to the destination.
-		x, y, z := creatureSplinePosition(motion, time.Now())
-		motion.X, motion.Y, motion.Z = x, y, z
-		motion.Moving = false
-		motion.ScriptUnitState &^= unitStateRoamingMove | unitStateConfusedMove | unitStateFleeingMove | unitStateChaseMove | unitStateFollowMove | unitStateFollowFormationMove
-		s.motionMu.Unlock()
-		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
+	methods["StopMoving"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.stopCreatureSpline(motion)
 		return nil, nil
 	}
-	// MoveStop is UnitMethods::MoveStop (UnitMethods.h:2131-2136) =
-	// Unit::StopMoving, the twin directly above. MoveClear and
-	// MoveExpire are the TRINITY legs of UnitMethods.h:2142-2172 =
-	// MotionMaster::Clear(), and MoveIdle is UnitMethods.h:2174-2178
-	// = MotionMaster::MoveIdle(). Go has no movement-generator stack
-	// and nothing resumes motion after a halt, so all four collapse
-	// to the StopMoving twin: halt at the current position, no-op
-	// when not moving. Threat, TargetGUID and InCombat are untouched
-	// by every leg (the StopMoving comment above). MoveChase,
-	// MoveFollow and MoveJump ride the chase/follow slots and the
-	// parabolic launch below; the four halt legs never clear those
-	// slots — C++ MoveStop (Unit::StopMoving) likewise leaves generators
-	// armed, while MoveClear/MoveIdle would remove them, the standing
-	// collapse delta. MoveTo, MoveRandom, MoveConfused and MoveHome
-	// ride the script-spline launch below.
+	// MoveStop is Unit::StopMoving (UnitMethods.h:2131-2136), MoveClear and
+	// MoveExpire are MotionMaster::Clear() (:2142-2172) and MoveIdle is
+	// MotionMaster::MoveIdle() (:2174-2178). Threat, TargetGUID and InCombat
+	// are untouched by every leg, so an engaged creature resumes its pursuit.
 	methods["MoveStop"] = methods["StopMoving"]
-	methods["MoveClear"] = methods["StopMoving"]
-	methods["MoveExpire"] = methods["StopMoving"]
-	methods["MoveIdle"] = methods["StopMoving"]
+	methods["MoveClear"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.creatureMotionClear(motion)
+		return nil, nil
+	}
+	methods["MoveExpire"] = methods["MoveClear"]
+	methods["MoveIdle"] = func(_ context.Context, _ []any) ([]any, error) {
+		s.creatureMoveIdle(motion)
+		return nil, nil
+	}
 	// PauseMovement is Unit::PauseMovement (Unit.cpp:10514-10524) with
 	// the Unit.h:1559 defaults (timer 0, slot 0, forced true), via the
 	// pauseCreatureMovement twin (creaturemotion.go). The player
@@ -5877,7 +5853,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		// base-to-exit leg rides the position write above, not a spline).
 		falling := false
 		if m2ok && !canFly {
-			height := z + s.vehicleBaseCollisionHeight(mapID, instanceID, baseGUID)
+			height := z + s.unitCollisionHeight(mapID, instanceID, baseGUID)
 			level, ground := s.mapWaterOrGroundLevel(mapID, x, y, height, terrainDefaultCollisionHeight)
 			if level > terrainInvalidHeight && height > level {
 				falling = s.launchCreatureFallSpline(m2, x, y, ground, movementInformVehicleExit)
@@ -6019,23 +5995,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{terrainInvalidHeight}, nil
 	}
-	// MoveFall is MotionMaster::MoveFall (MotionMaster.cpp:919-955)
-	// for creatures: AddUnitMovementFlag(MOVEMENTFLAG_FALLING) plus a
-	// fall spline to the ground height (SetFall, MoveSplineInit.h:150),
-	// duration computeFallTime(drop) (FallInitializer,
-	// MoveSpline.cpp:94-101). The ground resolves via Server.mapHeight
-	// (the WorldObject::GetMapHeight twin, Object.cpp:3661-3668: the
-	// search z carries the unit's collision height) with the
-	// MAX_FALL_DISTANCE search (MotionMaster.cpp:922, Map.h:286); a
-	// failed lookup launches nothing,
-	// like C++ (MotionMaster.cpp:923-929). The FALLING latch (motion.Falling)
-	// is set at launch and cleared by the UpdateMovementFlags fold on
-	// landing (Creature.cpp:2813-2814).
-	// Rooted units do not fall in C++ (MotionMaster.cpp:937-939); the
-	// ScriptRooted gate is the Go twin, and the stunned half rides the
-	// ScriptStunned slot (same HasUnitState(ROOT|STUNNED) gate). The
-	// optional id is the GenericMovementGenerator id, the MovementInform
-	// id arg on landing (MoveJump precedent). No
+	// MoveFall is MotionMaster::MoveFall (MotionMaster.cpp:919-955,
+	// creatureMoveFall). The FALLING latch (motion.Falling) is cleared by the
+	// UpdateMovementFlags fold on landing (Creature.cpp:2813-2814). The
+	// optional id is the MovementInform id arg on landing. No
 	// SMSG_SPLINE_MOVE_NORMAL_FALL here: that opcode is the feather-fall
 	// mode packet (Creature::SetFeatherFall, Creature.cpp:3099), not
 	// part of MoveFall.
@@ -6050,56 +6013,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				return nil, err
 			}
 		}
-		// WorldObject::GetMapHeight (Object.cpp:3661-3668) adds the
-		// unit's collision height to z before the Map::GetHeight search,
-		// and MotionMaster::MoveFall (MotionMaster.cpp:922) resolves its
-		// ground through it — the search starts at head height, not the
-		// unit's center (the C++ z == MAX_HEIGHT guard at Object.cpp:3662 is
-		// not replicated: MoveFall z is a live position, never the sentinel).
-		// The height is the Unit::GetCollisionHeight twin
-		// (Unit.cpp:14122-14146) via Store.CollisionHeight (the
-		// sendPlayerCollisionHeight precedent), on the creature's live
-		// object scale (the SetScale twin: script override while known,
-		// else the template base, plus the aura scale fold, floored at
-		// 0.01) and the creatureIsMounted gate (Unit.h:932). A missing
-		// DBC model or store falls back to the default collision height
-		// (terrainDefaultCollisionHeight, Object.h:69) — the C++ zero
-		// height arm. The aura reads run before motionMu (the
-		// launchCreatureFallSpline auraMu-ordering precedent); the
-		// height query runs after the unlock.
-		auraKey := creatureAuraKeyForMotion(motion)
-		mounted := s.creatureIsMounted(auraKey, motion)
-		scaleSum := s.creatureAuraScaleSum(auraKey)
-		s.motionMu.Lock()
-		m, ok := s.motionMapLocked(motion.Map, motion.InstanceID)[motion.GUID]
-		if !ok || m.ScriptRooted || m.ScriptStunned {
-			s.motionMu.Unlock()
-			return nil, nil
-		}
-		mapID, x, y, z := m.Map, m.X, m.Y, m.Z
-		nativeDisplayID, mountDisplayID := m.NativeDisplayID, m.Mount
-		scale := m.BaseScale
-		if m.ScriptScaleKnown {
-			scale = m.ScriptScale
-		}
-		if scale <= 0 {
-			scale = 1
-		}
-		s.motionMu.Unlock()
-		collisionHeight := terrainDefaultCollisionHeight
-		if s.Data != nil {
-			effective := float64(scale) + float64(scaleSum)/100
-			if effective < 0.01 {
-				effective = 0.01
-			}
-			if h, found, err := s.Data.CollisionHeight(mountDisplayID, nativeDisplayID, mounted, float32(effective)); err == nil && found {
-				collisionHeight = h
-			}
-		}
-		ground, groundOK := s.mapHeight(mapID, x, y, z+collisionHeight, true, terrainMaxFallSearch)
-		if groundOK {
-			s.launchCreatureFallSpline(m, x, y, ground, id)
-		}
+		s.creatureMoveFall(motion, id)
 		return nil, nil
 	}
 	// GetBaseSpellPower is Unit::GetBaseSpellPower (UnitMethods.h:743):
@@ -8177,31 +8091,14 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		return []any{s.resumeSplineChain(ctx, motion, time.Now())}, nil
 	}
 	// MoveRandom is UnitMethods::MoveRandom (UnitMethods.h:2178-2198) =
-	// MotionMaster::MoveRandom(radius): a RandomMovementGenerator whose
-	// reference is the creature's current position
-	// (RandomMovementGenerator.cpp:83) and whose wander distance is the
-	// radius (or the template wander distance when 0). Go launches a
-	// single walk spline at frand(0, radius) around the current
-	// position — the generator's stepping/pause cycle is not repeated,
-	// so the tick resumes wander, waypoint, or pursuit once it lands.
-	// A radius of 0 falls back to the template wander distance, the
-	// DoInitialize arm above.
+	// MotionMaster::MoveRandom(radius): the default slot wanders around the
+	// creature's current position until replaced (creatureMoveRandom).
 	methods["MoveRandom"] = func(_ context.Context, args []any) ([]any, error) {
 		radius, err := luaFloat32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if radius == 0 {
-			s.motionMu.Lock()
-			radius = float32(motion.Wander)
-			s.motionMu.Unlock()
-		}
-		angle := rand.Float64() * 2 * math.Pi
-		dist := rand.Float64() * float64(radius)
-		s.motionMu.Lock()
-		fromX, fromY, fromZ := motion.X, motion.Y, motion.Z
-		s.motionMu.Unlock()
-		s.launchCreatureScriptSpline(motion, fromX+float32(dist*math.Cos(angle)), fromY+float32(dist*math.Sin(angle)), fromZ, true, movementGeneratorRandom, 0, false)
+		s.creatureMoveRandom(motion, float64(radius))
 		return nil, nil
 	}
 	// MoveHome is UnitMethods::MoveHome (UnitMethods.h:2199-2206) =
@@ -8445,14 +8342,9 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, err
 		}
 		s.motionMu.Lock()
-		ox, oy, oz, orientation := motion.X, motion.Y, motion.Z, motion.Orientation
-		reach := motion.combatReachOrDefault()
+		orientation := motion.Orientation
 		s.motionMu.Unlock()
-		dist := 2*(float64(speedZ)/jumpToGravity)*float64(speedXY) + float64(reach)
-		destX := ox + float32(dist*math.Cos(float64(orientation+angle)))
-		destY := oy + float32(dist*math.Sin(float64(orientation+angle)))
-		destZ, _ := s.updateAllowedPositionZForMotion(motion, destX, destY, oz)
-		s.launchCreatureJumpSpline(motion, destX, destY, destZ, speedXY, speedZ, 1004)
+		s.creatureMoveJumpTo(motion, float64(orientation+angle), speedXY, speedZ)
 		return nil, nil
 	}
 	// GetMovementType is UnitMethods::GetMovementType

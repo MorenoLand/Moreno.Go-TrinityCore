@@ -2203,7 +2203,7 @@ func (s *Server) resetVehicleKitOnRespawn(ctx context.Context, motion *creatureM
 		// shared helper runs the JUST_DIED leg on a dead passenger.
 		// Without a fall the move to the exit position rides the
 		// teleport broadcast, as in the Lua ExitVehicle arm.
-		if !s.fallAfterVehicleExitAllowDead(motion.Map, motion.InstanceID, motion.GUID, occupantMotion, true) {
+		if !s.fallAfterVehicleExit(motion.Map, motion.InstanceID, motion.GUID, occupantMotion) {
 			_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
 			s.broadcastCreatureTeleportMovement(motion.Map, motion.InstanceID, guid, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 		}
@@ -2889,7 +2889,7 @@ func (s *Server) removeCreatureVehicleSeat(ctx context.Context, mapID, instanceI
 			exitMotion.Moving = false
 			exitMotion.X, exitMotion.Y, exitMotion.Z, exitMotion.Orientation = exitX, exitY, exitZ, exitO
 			s.motionMu.Unlock()
-			if !s.fallAfterVehicleExitAllowDead(exitMapID, exitInstanceID, baseGUID, exitMotion, true) {
+			if !s.fallAfterVehicleExit(exitMapID, exitInstanceID, baseGUID, exitMotion) {
 				_, nearby := buildTeleportMovementPackets(passengerGUID, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
 				s.broadcastCreatureTeleportMovement(exitMapID, exitInstanceID, passengerGUID, exitX, exitY, exitZ, exitX, exitY, nearby, exitPhase)
 			}
@@ -2968,7 +2968,7 @@ func (s *Server) exitDeadPlayerBasePassengers(ctx context.Context, mapID, instan
 	s.exitCreatureVehiclePassengers(mapID, instanceID, kit, true, nil)
 }
 
-// fallAfterVehicleExitAllowDead mirrors the Unit::_ExitVehicle fall leg
+// fallAfterVehicleExit mirrors the Unit::_ExitVehicle fall leg
 // (Unit.cpp:13238-13249) for a creature passenger leaving a base through
 // the server-side eject paths: a creature that cannot fly falls from the
 // exit position to the ground on a SetFall spline (EVENT_VEHICLE_EXIT,
@@ -2976,16 +2976,9 @@ func (s *Server) exitDeadPlayerBasePassengers(ctx context.Context, mapID, instan
 // water-or-ground level, reusing the Lua ExitVehicle leg's helpers. It
 // reports whether a fall spline launched, so the caller can broadcast the
 // exit-position teleport when no fall runs, as the Lua ExitVehicle arm
-// does. allowDead lifts the Go-side Health==0 refusal in the launch:
-// the dying-passenger leg (Unit::setDeathState, Unit.cpp:8915-8916)
-// passes true because the JUST_DIED _ExitVehicle fall launches
-// (MotionMaster::MoveFall has no dead gate, MotionMaster.cpp:919-955),
-// and the eject/kit-drop callers pass true too — C++ _ExitVehicle falls
-// a seated corpse, and the lift is harmless when none is seated: the
-// kill funnels unseat a dying passenger at death time (session via
-// kill.go onCreatureKilled, the rest via clearCreatureDeathState).
-// Root/stun/not-move-aura and drop <0.1 still refuse, as in C++.
-func (s *Server) fallAfterVehicleExitAllowDead(mapID, instanceID uint32, baseGUID uint64, motion *creatureMotion, allowDead bool) bool {
+// does. Like the LaunchMoveSpline it mirrors, the launch has no death,
+// root, stun or drop gate.
+func (s *Server) fallAfterVehicleExit(mapID, instanceID uint32, baseGUID uint64, motion *creatureMotion) bool {
 	if s == nil || motion == nil {
 		return false
 	}
@@ -2996,10 +2989,10 @@ func (s *Server) fallAfterVehicleExitAllowDead(mapID, instanceID uint32, baseGUI
 	if canFly {
 		return false
 	}
-	height := z + s.vehicleBaseCollisionHeight(mapID, instanceID, baseGUID)
+	height := z + s.unitCollisionHeight(mapID, instanceID, baseGUID)
 	level, ground := s.mapWaterOrGroundLevel(mapID, x, y, height, terrainDefaultCollisionHeight)
 	if level > terrainInvalidHeight && height > level {
-		return s.launchCreatureFallSplineAllowDead(motion, x, y, ground, movementInformVehicleExit, allowDead)
+		return s.launchCreatureFallSpline(motion, x, y, ground, movementInformVehicleExit)
 	}
 	return false
 }
@@ -3236,11 +3229,11 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 				// spline launches before the 2s unsummon, as in C++,
 				// so the accessory falls for its remaining lifetime.
 				// The launch lifts the dead refusal (see the
-				// fallAfterVehicleExitAllowDead twin): C++ _ExitVehicle
+				// fallAfterVehicleExit twin): C++ _ExitVehicle
 				// falls a seated corpse. Without a fall the move to the
 				// exit position rides the teleport broadcast, as in the
 				// Lua ExitVehicle arm.
-				if !s.fallAfterVehicleExitAllowDead(mapID, instanceID, kit.VehicleGUID, motion, true) {
+				if !s.fallAfterVehicleExit(mapID, instanceID, kit.VehicleGUID, motion) {
 					_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
 					s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 				}
@@ -3261,11 +3254,11 @@ func (s *Server) exitCreatureVehiclePassengers(mapID, instanceID uint32, kit *Ve
 		// ejected mid-air falls to the ground on a SetFall spline
 		// instead of hanging at the exit position in the air. The
 		// launch lifts the dead refusal (see the
-		// fallAfterVehicleExitAllowDead twin): C++ _ExitVehicle falls
+		// fallAfterVehicleExit twin): C++ _ExitVehicle falls
 		// a seated corpse. Without a fall the move to the exit
 		// position rides the teleport broadcast, as in the Lua
 		// ExitVehicle arm.
-		if !s.fallAfterVehicleExitAllowDead(mapID, instanceID, kit.VehicleGUID, motion, true) {
+		if !s.fallAfterVehicleExit(mapID, instanceID, kit.VehicleGUID, motion) {
 			_, nearby := buildTeleportMovementPackets(guid, movementInfo{Time: s.gameTimeMilliseconds(), X: exitX, Y: exitY, Z: exitZ, Orientation: exitO})
 			s.broadcastCreatureTeleportMovement(mapID, instanceID, guid, exitX, exitY, exitZ, exitX, exitY, nearby, phase)
 		}
@@ -5277,7 +5270,7 @@ func (s *Server) ejectVehicleSeatOccupant(ctx context.Context, mapID, instanceID
 	// twin from the Lua ExitVehicle arm (lua_creature_events.go).
 	falling := false
 	if m2ok && !canFly {
-		height := exitZ + s.vehicleBaseCollisionHeight(mapID, instanceID, baseGUID)
+		height := exitZ + s.unitCollisionHeight(mapID, instanceID, baseGUID)
 		level, ground := s.mapWaterOrGroundLevel(mapID, exitX, exitY, height, terrainDefaultCollisionHeight)
 		if level > terrainInvalidHeight && height > level {
 			falling = s.launchCreatureFallSpline(m2, exitX, exitY, ground, movementInformVehicleExit)
@@ -5499,7 +5492,7 @@ func (s *session) exitVehicle(ctx context.Context) {
 		exitX, exitY, exitZ, exitO := s.vehicleExitPosition(oldVehGUID, seatAddon)
 		exitHeight := exitZ
 		if s.server != nil {
-			exitHeight += s.server.vehicleBaseCollisionHeight(s.player.Map, s.player.InstanceID, oldVehGUID)
+			exitHeight += s.server.unitCollisionHeight(s.player.Map, s.player.InstanceID, oldVehGUID)
 		}
 		if !s.launchPlayerExitVehicleSpline(exitX, exitY, exitHeight, exitO) {
 			s.applyVehicleExitPosition(oldVehGUID, seatAddon)

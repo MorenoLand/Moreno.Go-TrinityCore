@@ -651,17 +651,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			return nil, err
 		}
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
-			if radius == 0 {
-				s.server.motionMu.Lock()
-				radius = float32(motion.Wander)
-				s.server.motionMu.Unlock()
-			}
-			angle := rand.Float64() * 2 * math.Pi
-			dist := rand.Float64() * float64(radius)
-			s.server.motionMu.Lock()
-			fromX, fromY, fromZ := motion.X, motion.Y, motion.Z
-			s.server.motionMu.Unlock()
-			s.server.launchCreatureScriptSpline(motion, fromX+float32(dist*math.Cos(angle)), fromY+float32(dist*math.Sin(angle)), fromZ, true, movementGeneratorRandom, 0, false)
+			s.server.creatureMoveRandom(motion, float64(radius))
 		}
 		return nil, nil
 	}
@@ -1508,39 +1498,35 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		s.server.creatureNearTeleportTo(ctx, motion, x, y, z, o)
 		return nil, nil
 	}
-	// stopSessionCreatureMotion is the session-creature twin of the
-	// handler StopMoving (Unit::StopMoving, Unit.cpp:10499-10511):
-	// halt at the current position with the MonsterMoveStop
-	// broadcast, no-op when not moving or when the motion no longer
-	// resolves. MoveStop (UnitMethods.h:2131-2136), MoveClear and
-	// MoveExpire (TRINITY MotionMaster::Clear(), UnitMethods.h:2142-2172)
-	// and MoveIdle (UnitMethods.h:2174-2178) all collapse to it: Go
-	// has no movement-generator stack and nothing resumes motion
-	// after a halt, so the four are observationally identical here.
-	// Threat, TargetGUID and InCombat are untouched by every leg.
-	stopSessionCreatureMotion := func(_ context.Context, _ []any) ([]any, error) {
-		if s.server == nil {
+	// MoveStop (UnitMethods.h:2131-2136, Unit::StopMoving), MoveClear and
+	// MoveExpire (:2142-2172, MotionMaster::Clear()) and MoveIdle
+	// (:2174-2178) are the session-creature twins of the handler bindings,
+	// no-ops when the motion no longer resolves.
+	sessionCreatureHalt := func(halt func(*Server, *creatureMotion)) func(context.Context, []any) ([]any, error) {
+		return func(context.Context, []any) ([]any, error) {
+			if s.server == nil {
+				return nil, nil
+			}
+			if motion := s.server.findCreatureMotion(state.Map, state.InstanceID, state.GUID); motion != nil && motion.Entry == state.Entry {
+				halt(s.server, motion)
+			}
 			return nil, nil
+		}
+	}
+	methods["StopMoving"] = sessionCreatureHalt((*Server).stopCreatureSpline)
+	methods["IsMoving"] = func(context.Context, []any) ([]any, error) {
+		if s.server == nil {
+			return []any{false}, nil
 		}
 		s.server.motionMu.Lock()
+		defer s.server.motionMu.Unlock()
 		motion := s.server.findCreatureMotionLocked(state.Map, state.InstanceID, state.GUID)
-		if motion == nil || motion.Entry != state.Entry || !motion.Moving {
-			s.server.motionMu.Unlock()
-			return nil, nil
-		}
-		mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-		phase := motion.PhaseMask
-		transportGUID := motion.TransportGUID
-		x, y, z := motion.X, motion.Y, motion.Z
-		motion.Moving = false
-		s.server.motionMu.Unlock()
-		s.server.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
-		return nil, nil
+		return []any{motion != nil && motion.Entry == state.Entry && motion.Moving && time.Now().Before(motion.MoveEnds)}, nil
 	}
-	methods["MoveStop"] = stopSessionCreatureMotion
-	methods["MoveClear"] = stopSessionCreatureMotion
-	methods["MoveExpire"] = stopSessionCreatureMotion
-	methods["MoveIdle"] = stopSessionCreatureMotion
+	methods["MoveStop"] = methods["StopMoving"]
+	methods["MoveClear"] = sessionCreatureHalt((*Server).creatureMotionClear)
+	methods["MoveExpire"] = methods["MoveClear"]
+	methods["MoveIdle"] = sessionCreatureHalt((*Server).creatureMoveIdle)
 	// ClearInCombat is Unit::ClearInCombat (UnitMethods.h:2521-2524,
 	// Unit.h:1052) -> CombatManager::EndAllCombat: the session-creature
 	// twin of the handler binding — flag clear, own threat wipe and
