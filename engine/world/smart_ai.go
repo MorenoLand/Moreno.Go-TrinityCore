@@ -6470,6 +6470,7 @@ func (s *Server) smartActionSetRangedMovement(ctx context.Context, motion *creat
 		s.motionMu.Lock()
 		victimGUID := tm.TargetGUID
 		if victimGUID != 0 && !tm.NoCombatMovement {
+			supersedeCreatureNormalLocked(tm)
 			tm.ScriptFollowTargetGUID = 0
 			tm.ScriptFollowDist = 0
 			tm.ScriptFollowAngle = 0

@@ -66020,15 +66020,9 @@ func buildSetProficiency(itemClass uint8, mask uint32) []byte {
 // which runs at SPELL_EFFECT_HANDLE_HIT_TARGET per unit target. The target
 // must exist, not be engaged (IsEngaged = IsInCombat, Unit.h:1031), and not
 // be confused, stunned, or fleeing; it then turns to face the spell
-// destination for damage ms via MotionMaster::MoveDistract, whose
-// DistractMovementGenerator (IdleMovementGenerator.cpp:162) stands the
-// creature, turns it in place toward the angle, and holds it for the timer.
-// Go has no spline model, so the hold lands as a DistractedUntil timestamp on
-// the creature motion (honored in stepCreatureMotion before the wander leg;
-// aggro still works, matching C++ where the generator does not suppress
-// acquisition), and the turn-in-place rides the Final_Angle arm of
-// SMSG_MONSTER_MOVE. Player hit targets have no Go motion model (documented
-// no-bridge); the creature stand-up arm rides standCreatureMotionUp.
+// destination for damage seconds (creatureMoveDistract); aggro still works,
+// matching C++ where the generator does not suppress acquisition. Player hit
+// targets have no Go motion model (documented no-bridge).
 func (s *session) handleEffectDistract(ctx context.Context, spell wotlk.Spell, eff wotlk.SpellEffect, hitTargets []uint64, target protocol.SpellTargetData) {
 	if s == nil || s.server == nil || s.player == nil {
 		return
@@ -66041,7 +66035,6 @@ func (s *session) handleEffectDistract(ctx context.Context, spell wotlk.Spell, e
 	if target.Flags&protocol.SpellTargetFlagDestLocation == 0 {
 		return
 	}
-	destX, destY := float64(target.Destination.X), float64(target.Destination.Y)
 	for _, targetGUID := range hitTargets {
 		if targetGUID == 0 {
 			continue
@@ -66066,25 +66059,9 @@ func (s *session) handleEffectDistract(ctx context.Context, spell wotlk.Spell, e
 			s.server.motionMu.Unlock()
 			continue
 		}
-		// Unit::GetAbsoluteAngle(destTarget): atan2 normalized to [0, 2pi).
-		angle := float32(math.Atan2(destY-float64(motion.Y), destX-float64(motion.X)))
-		if angle < 0 {
-			angle += 2 * math.Pi
-		}
-		motion.Orientation = angle
-		motion.DistractedUntil = time.Now().Add(time.Duration(duration) * time.Millisecond)
-		motion.DistractedFromAssist = false
-		motion.Moving = false
 		s.server.motionMu.Unlock()
-		// DistractMovementGenerator::Initialize (IdleMovementGenerator
-		// .cpp:168-169): distracted creatures stand up if not standing —
-		// the stand runs ahead of the spline launch in C++, so it runs
-		// ahead of the turn packet here.
-		s.server.standCreatureMotionUp(motion)
-		// DistractMovementGenerator::Initialize launches an in-place
-		// MoveTo+SetFacing spline; Go reuses the facing arm of the monster
-		// move packet for the client-side turn.
-		s.server.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.X, motion.Y, motion.Z, 1000, false, angle, true, motion.PhaseMask, motion.TransportGUID)
+		// The rolled damage is in seconds (SpellEffects.cpp:2560).
+		s.server.creatureMoveDistract(motion, time.Duration(duration)*time.Second, target.Destination.X, target.Destination.Y)
 	}
 	_ = ctx
 }

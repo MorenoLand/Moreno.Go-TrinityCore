@@ -10,14 +10,21 @@ const movementInformJump uint32 = 1004
 
 // creatureMotionClear is MotionMaster::Clear (MotionMaster.cpp:431-445): every generator above the default slot finalizes without informing, and the default generator's Reset stops the spline they left in flight. A creature running only its default generator keeps moving. Callers must not hold motionMu.
 func (s *Server) creatureMotionClear(motion *creatureMotion) {
-	if s == nil || motion == nil {
-		return
+	if s != nil && motion != nil && s.dropCreatureGenerators(motion) {
+		s.stopCreatureSpline(motion)
 	}
+}
+
+// dropCreatureGenerators is MotionMaster::DirectClear (MotionMaster.cpp:1118-1130) without the stop: the next generator launches from the spline left in flight. It reports whether any generator ran above the default slot. Callers must not hold motionMu.
+func (s *Server) dropCreatureGenerators(motion *creatureMotion) bool {
 	s.motionMu.Lock()
 	empty := defaultReplaceActive(motion)
+	if !empty {
+		supersedeCreatureNormalLocked(motion)
+	}
 	s.motionMu.Unlock()
 	if empty {
-		return
+		return false
 	}
 	s.clearScriptChaseFollow(motion)
 	s.clearCreatureFleeState(motion)
@@ -29,7 +36,7 @@ func (s *Server) creatureMotionClear(motion *creatureMotion) {
 	motion.JumpUntil, motion.ChargeUntil = time.Time{}, time.Time{}
 	motion.ScriptMoveType, motion.ScriptMovePointID, motion.ScriptMoveExplicitSpeed, motion.ScriptMoveAnimTier = 0, 0, 0, animTierNone
 	s.motionMu.Unlock()
-	s.stopCreatureSpline(motion)
+	return true
 }
 
 // creatureMoveFall is MotionMaster::MoveFall (MotionMaster.cpp:919-955) for a creature: it falls from its live position to the ground plus the hover offset, unless no ground resolves, the ground is within 0.1, or it is rooted or stunned. Callers must not hold motionMu.

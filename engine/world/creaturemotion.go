@@ -8504,57 +8504,8 @@ func (s *Server) setCreatureFearedMode(motion *creatureMotion, apply, force bool
 		}
 	}
 	if !inCombat && !timedRunning {
-		s.launchCreatureTargetedHome(motion, now)
+		s.creatureMoveTargetedHome(motion)
 	}
-}
-
-// launchCreatureTargetedHome is the MoveTargetedHome leg of
-// Unit::SetFeared(false) (Unit.cpp:11721-11722, MotionMaster.cpp:551-
-// 573) for a live out-of-combat creature: the home spline launches
-// through tryLaunchCreatureHomePath with the straight-line fallback,
-// Evading set so the tick's home finalize (spawn-health restore,
-// JustReachedHome) runs on arrival — the critter-expiry/evade tail
-// shape. Skipped, as documented deltas: a charmer/owner creature (C++
-// follows the owner instead, MotionMaster.cpp:561-572; that leg is not
-// ported here), a confused creature (MoveTargetedHome's Clear would
-// finalize the confused generator; Go's latch has no such finalize on
-// this path), an already-evading creature (its home leg is running),
-// and the already-home / blocked / sub-0.001-speed cases (C++ finalizes
-// the home generator immediately, firing JustReachedHome and restoring
-// spawn health; that immediate finalize is not run here).
-func (s *Server) launchCreatureTargetedHome(motion *creatureMotion, now time.Time) {
-	if s == nil || motion == nil {
-		return
-	}
-	s.motionMu.Lock()
-	skip := motion.Health == 0 || motion.InCombat || motion.Evading || motion.Confused ||
-		motion.OwnerGUID != 0 || motion.CharmerGUID != 0
-	homeDist := float32(math.Hypot(float64(motion.HomeX-motion.X), float64(motion.HomeY-motion.Y)))
-	s.motionMu.Unlock()
-	if skip || homeDist <= 0.5 {
-		return
-	}
-	speed := creatureSplineVelocityExplicit(motion, false)
-	if speed < 0.001 || s.scriptMoveBlockedByState(motion, now) {
-		return
-	}
-	if s.tryLaunchCreatureHomePath(motion, speed, now) {
-		s.motionMu.Lock()
-		motion.Evading = true
-		motion.WaitUntil = motion.MoveEnds
-		s.motionMu.Unlock()
-		return
-	}
-	s.motionMu.Lock()
-	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-	homeX, homeY, homeZ, homeO := motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO
-	x, y, z, duration := stampCreatureDirectSpline(motion, homeX, homeY, homeZ, speed, now)
-	phase, transportGUID := motion.PhaseMask, motion.TransportGUID
-	motion.Evading = true
-	motion.ScriptMoveExplicitSpeed = speed
-	motion.WaitUntil = motion.MoveEnds
-	s.motionMu.Unlock()
-	s.broadcastMonsterMoveInInstance(mapID, instanceID, guid, x, y, z, homeX, homeY, homeZ, duration, false, homeO, true, phase, transportGUID)
 }
 
 // MovementGeneratorType values (MovementDefines.h) for the script
@@ -8572,6 +8523,7 @@ const (
 	movementGeneratorFleeing      = 9
 	movementGeneratorDistract     = 10
 	movementGeneratorAssistance   = 11
+	movementGeneratorAssistHold   = 12
 	movementGeneratorTimedFleeing = 13
 	movementGeneratorFollow       = 14
 	movementGeneratorRotate       = 15
@@ -8722,8 +8674,16 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 		s.motionMu.Unlock()
 		return false
 	}
+	if moveType != movementGeneratorHome && moveType != movementGeneratorRandom {
+		supersedeCreatureNormalLocked(motion)
+	}
 	if moveType == movementGeneratorPoint || moveType == movementGeneratorHome {
-		if scriptMoveBlockedFields(motion, time.Now(), notMoveAura) {
+		// The home gate has no casting leg (HomeMovementGenerator.cpp:54).
+		blocked := notMoveAura || motion.ScriptRooted || motion.ScriptStunned || time.Now().Before(motion.DistractedUntil)
+		if moveType == movementGeneratorPoint {
+			blocked = scriptMoveBlockedFields(motion, time.Now(), notMoveAura)
+		}
+		if blocked {
 			// PointMovementGenerator::DoInitialize
 			// (PointMovementGenerator.cpp:57-61) and
 			// HomeMovementGenerator::SetTargetLocation
@@ -8976,18 +8936,7 @@ func (s *Server) retryPendingScriptMove(ctx context.Context, motion *creatureMot
 	clearPendingScriptMove(motion)
 	s.motionMu.Unlock()
 	if moveType == movementGeneratorHome {
-		// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:139-151):
-		// SetSpawnHealth ahead of JustReachedHome, Vehicle::Reset(true)
-		// ahead of it, BossAI::_JustReachedHome (me->setActive(false)).
-		s.restoreCreatureSpawnHealth(motion)
-		// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:148):
-		// LoadCreaturesAddon re-applies the addon auras ahead of
-		// JustReachedHome.
-		s.reapplyCreatureAddonAuras(ctx, motion)
-		s.resetVehicleKitOnReachHome(ctx, motion)
-		motion.Active = false
-		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachHome)
-		s.smartJustReachedHome(ctx, motion)
+		s.finishCreatureHome(ctx, motion)
 		return
 	}
 	if moveType == movementGeneratorAssistance {
@@ -9060,35 +9009,6 @@ func (s *Server) launchCreatureMoveCloserAndStop(ctx context.Context, motion *cr
 	s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorEffect), pointID)
 	s.smartMovementInform(ctx, motion, movementGeneratorEffect, pointID)
 	return true
-}
-
-// tryLaunchCreatureHomePath runs the HomeMovementGenerator::SetTargetLocation
-// CalculatePath leg (HomeMovementGenerator.cpp:76-80, via
-// MoveSplineInit::MoveTo, MoveSplineInit.cpp:245-256): the home spline
-// paths through the navmesh when one exists. On failure or
-// PATHFIND_NOPATH it returns false and the caller falls back to the
-// straight-line launch — MoveTo rejects only NOPATH, so SHORTCUT and
-// FARFROMPOLY paths still launch here, unlike the flee/confused legs
-// whose generators reject them. No path-length limit: Home never sets
-// one. Facing rides HomeO (SetFacing, :78) and the leg runs
-// (SetWalk(false), :79). The launch stamps no script type: the engine
-// home leg never did, and the home arrival rides the evade-completion
-// arm, not the script landing gate (the gate's own comment at the
-// prologue landing site).
-func (s *Server) tryLaunchCreatureHomePath(motion *creatureMotion, speed float32, now time.Time) bool {
-	if s == nil || motion == nil {
-		return false
-	}
-	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
-	ok := path.CalculatePath(motion.HomeX, motion.HomeY, motion.HomeZ, false)
-	points := path.PathPoints()
-	if !ok || path.PathType()&pathfindNopath != 0 || len(points) < 2 {
-		return false
-	}
-	// The launch speed rides as the banked explicit speed (the script
-	// Home leg twin above): Home never re-launches, so the spline keeps
-	// this velocity and must not take the refresh rescale.
-	return s.launchCreaturePolySpline(motion, points, false, 0, motion.HomeO, true, speed, now, speed)
 }
 
 // interruptCreatureMovementBasedAuras is the creature twin of
@@ -9887,6 +9807,7 @@ func (s *Server) armCreatureFollow(motion *creatureMotion, targetGUID uint64, di
 	motion.ScriptFollowAngle = angle
 	motion.FollowLastTargetKnown = false
 	motion.ScriptFollowInformed = false
+	supersedeCreatureNormalLocked(motion)
 	clearPendingScriptMove(motion)
 	controlled := motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || motion.ScriptMoveType == movementGeneratorEffect || time.Now().Before(motion.FleeingUntil)
 	s.motionMu.Unlock()
@@ -9981,7 +9902,7 @@ func (s *Server) creatureMovementType(motion *creatureMotion) uint32 {
 		return motion.ScriptMoveType
 	}
 	switch {
-	case motion.Evading:
+	case motion.Evading && !motion.PendingScriptMove:
 		return movementGeneratorHome
 	case motion.Fleeing:
 		return movementGeneratorFleeing
@@ -9989,6 +9910,14 @@ func (s *Server) creatureMovementType(motion *creatureMotion) uint32 {
 		return movementGeneratorTimedFleeing
 	case motion.Confused:
 		return movementGeneratorConfused
+	case now.Before(motion.DistractedUntil) && !motion.DistractedFromAssist:
+		return movementGeneratorDistract
+	case now.Before(motion.DistractedUntil):
+		return movementGeneratorAssistHold
+	case now.Before(motion.RotateUntil):
+		return movementGeneratorRotate
+	case motion.PendingScriptMove:
+		return motion.PendingScriptMoveType
 	case motion.ScriptChaseTargetGUID != 0:
 		return movementGeneratorChase
 	case motion.InCombat && motion.TargetGUID != 0:
@@ -9999,10 +9928,6 @@ func (s *Server) creatureMovementType(motion *creatureMotion) uint32 {
 		return movementGeneratorFormation
 	case motion.FormationIdle:
 		return movementGeneratorIdle
-	case !motion.DistractedUntil.IsZero() && now.Before(motion.DistractedUntil):
-		return movementGeneratorDistract
-	case !motion.RotateUntil.IsZero() && now.Before(motion.RotateUntil):
-		return movementGeneratorRotate
 	case motion.MoveType == 2 && len(motion.Points) > 0:
 		return movementGeneratorWaypoint
 	case motion.MoveType == 1:
@@ -10494,8 +10419,11 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	motion.MovementPausedUntil = time.Time{}
 	// MotionMaster::Clear drops the default-slot generators too: a
 	// rotating creature evades home without rotating (no MovementInform —
-	// the evade Reset arm re-arms the fight from scratch).
+	// the evade Reset arm re-arms the fight from scratch). Its distract
+	// and script-spline generators go the same way.
 	motion.RotateUntil = time.Time{}
+	motion.DistractedUntil, motion.DistractedFromAssist = time.Time{}, false
+	motion.ScriptMoveType, motion.ScriptMovePointID, motion.SplineChain = 0, 0, nil
 	// Unit::AttackStop (Unit.cpp:5783): combat stop resets the assistance
 	// flag, and the pending AssistDelayEvent dies with the engagement.
 	// A Lua Reset arm that set the no-call latch survives: C++ AI Reset
@@ -10594,7 +10522,6 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 	// _evadeDisabled early arm runs at the top of this function, and
 	// the !IsAIControlled arm is vacuous here.
 	s.smartProcessEvents(ctx, motion, smartEventEvade, 0, 0, 0)
-	homeDist := float32(math.Hypot(float64(motion.HomeX-motion.X), float64(motion.HomeY-motion.Y)))
 	// CreatureAI::EnterEvadeMode (CreatureAI.cpp:222-228): a creature
 	// seated on a vehicle never launches the home move ("otherwise me will
 	// be in evade mode forever") — the Reset/threat-clear arms above still
@@ -10699,103 +10626,10 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 			}
 		}
 		if !followOwner {
-			// HomeMovementGenerator<Creature>::DoInitialize
-			// (HomeMovementGenerator.cpp:89-90): the home generator
-			// re-arms the assistance search — SetNoSearchAssistance
-			// (false) — so a creature that fled for assistance and
-			// then evaded searches again on its next engage, instead
-			// of waiting until it dies (the only other clear site).
-			motion.AlreadySearchedAssistance = false
-			if homeDist > 0.5 {
-				speed := creatureSplineVelocityExplicit(motion, false)
-				if speed < 0.001 || s.scriptMoveBlockedByState(motion, now) {
-					// MoveSplineInit::Launch -> MoveSplineInitArgs::Validate (MoveSpline.cpp:210):
-					// velocity below 0.001 fails validation — no spline is launched and no
-					// SMSG_MONSTER_MOVE is sent. HomeMovementGenerator::DoUpdate then sees the
-					// finalized spline and finalizes immediately, so AI()->JustReachedHome()
-					// still fires (HomeMovementGenerator.cpp:139-151); the creature simply
-					// stays where it is instead of returning home at base run speed.
-					// The same immediate finalize covers the SetTargetLocation gate
-					// (HomeMovementGenerator.cpp:54-57: ROOT/STUNNED/DISTRACTED ->
-					// INTERRUPTED, no spline): DoUpdate finalizes an INTERRUPTED
-					// home generator on its next update rather than re-launching
-					// it, so the evade-home case finalizes here instead of
-					// recording a pending launch (contrast the scripted Point
-					// launch, which defers and retries). The cast leg is
-					// vacuous here — the interrupt above already cleared
-					// CastingUntil — but root/stun latches and a live
-					// DistractedUntil hold still take this arm.
-					// DoFinalize clears UNIT_STATE_EVADE on the immediate finalize,
-					// so the flag set at evade start clears here, as in the
-					// already-home arm below.
-					motion.Evading = false
-					// DoFinalize restores spawn health/mana on the immediate
-					// finalize too, ahead of JustReachedHome.
-					s.restoreCreatureSpawnHealth(motion)
-					// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:148):
-					// LoadCreaturesAddon re-applies the addon auras ahead of
-					// JustReachedHome.
-					s.reapplyCreatureAddonAuras(ctx, motion)
-					// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:150) runs Vehicle::Reset(true) ahead of JustReachedHome.
-					s.resetVehicleKitOnReachHome(ctx, motion)
-					// BossAI::_JustReachedHome (ScriptedCreature.cpp:524): me->setActive(false).
-					motion.Active = false
-					s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachHome)
-					s.smartJustReachedHome(ctx, motion)
-					return
-				}
-				if s.tryLaunchCreatureHomePath(motion, speed, now) {
-					motion.Evading = true
-					motion.WaitUntil = motion.MoveEnds
-				} else {
-					// Spline.cpp:152-156: SegLengthLinear is 3D Euclidean — the
-					// home duration runs on the 3D distance, not the 2D threshold
-					// distance above (a flying evade or cliff home would otherwise
-					// arrive early and fire JustReachedHome early).
-					fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, motion.HomeX, motion.HomeY, motion.HomeZ, speed, now)
-					// HomeMovementGenerator.cpp:78: the home spline carries
-					// SetFacing(home orientation); MoveSpline.cpp:46-50 applies
-					// the final angle when the spline completes, so the packet
-					// rides HomeO as the facing leg.
-					motion.Evading = true
-					motion.ScriptMoveExplicitSpeed = speed
-					s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
-					motion.WaitUntil = motion.MoveEnds
-				}
-			} else {
-				motion.X, motion.Y, motion.Z = motion.HomeX, motion.HomeY, motion.HomeZ
-				// HomeMovementGenerator.cpp:78 SetFacing(home orientation),
-				// applied at finalize (MoveSpline.cpp:46-50 final angle):
-				// the already-home spline finalizes immediately, so the
-				// orientation latches here with the position snap.
-				motion.Orientation = motion.HomeO
-				motion.Moving = false
-				motion.Evading = false
-				// HomeMovementGenerator<Creature>::DoFinalize (HomeMovementGenerator.cpp:151)
-				// fires AI()->JustReachedHome() when the home move completes, including
-				// the instant case where the creature is already at home (the spline
-				// finalizes immediately, so movementInform fires). Eluna::
-				// JustReachedHome (CreatureHooks.cpp:220) is START_HOOK_WITH_RETVAL
-				// (CREATURE_EVENT_ON_REACH_HOME, 24; args (event, creature)); the veto
-				// gates only ScriptedAI::JustReachedHome, which no ScriptedAI subclass
-				// overrides — BossAI::_JustReachedHome is me->setActive(false),
-				// modeled as the Active clear just below — so the return is
-				// discarded as a provable no-op, matching the JustDied/SpellHit
-				// rulings. The spawn-health restore runs here, ahead of the
-				// hook, exactly as DoFinalize orders SetSpawnHealth before
-				// JustReachedHome (HomeMovementGenerator.cpp:139-151).
-				s.restoreCreatureSpawnHealth(motion)
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:148):
-				// LoadCreaturesAddon re-applies the addon auras ahead of
-				// JustReachedHome.
-				s.reapplyCreatureAddonAuras(ctx, motion)
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:150) runs Vehicle::Reset(true) ahead of JustReachedHome.
-				s.resetVehicleKitOnReachHome(ctx, motion)
-				// BossAI::_JustReachedHome (ScriptedCreature.cpp:524): me->setActive(false).
-				motion.Active = false
-				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachHome)
-				s.smartJustReachedHome(ctx, motion)
-			}
+			// The home generator finalizes from the step tick, on landing or
+			// in place (finishCreatureHome).
+			motion.Evading = true
+			s.launchCreatureHome(motion)
 		}
 	}
 }
@@ -11768,27 +11602,8 @@ func (s *Server) triggerCreatureAlert(ctx context.Context, motion *creatureMotio
 	if s.creatureHasControlLossAura(creatureAuraKeyForMotion(motion)) {
 		return
 	}
-	s.stopCreatureSpline(motion)
-	// Unit::GetAbsoluteAngle(who): atan2 normalized to [0, 2pi).
-	angle := float32(math.Atan2(float64(p.Y-motion.Y), float64(p.X-motion.X)))
-	if angle < 0 {
-		angle += 2 * math.Pi
-	}
-	motion.Orientation = angle
-	motion.DistractedUntil = now.Add(5 * time.Second)
-	motion.DistractedFromAssist = false
 	s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, motion.GUID, 0)
-	// DistractMovementGenerator::Initialize (IdleMovementGenerator
-	// .cpp:168-169): distracted creatures stand up if not standing —
-	// the stand runs ahead of the spline launch in C++, so it runs
-	// ahead of the turn packet here (standCreatureMotionUp is the
-	// Unit::SetStandState twin: template-bytes1 fallback, NOT_SEATED
-	// aura strip, bytes1 values-update broadcast).
-	s.standCreatureMotionUp(motion)
-	// DistractMovementGenerator::Initialize launches an in-place MoveTo+SetFacing
-	// spline; Go reuses the facing arm of the monster move packet for the
-	// client-side turn, matching the Distract effect bridge.
-	s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.X, motion.Y, motion.Z, 1000, false, angle, true, motion.PhaseMask, motion.TransportGUID)
+	s.creatureMoveDistract(motion, 5*time.Second, p.X, p.Y)
 	_ = ctx
 }
 
@@ -11805,15 +11620,6 @@ func (s *Server) triggerCreatureAlert(ctx context.Context, motion *creatureMotio
 func (s *Server) stepCreatureRotate(ctx context.Context, motion *creatureMotion, now time.Time) bool {
 	if motion.RotateUntil.IsZero() {
 		return false
-	}
-	if !now.Before(motion.RotateUntil) {
-		id := motion.RotateID
-		motion.RotateUntil = time.Time{}
-		motion.RotateID = 0
-		motion.RotateMaxMs = 0
-		motion.RotateLast = time.Time{}
-		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorRotate), id)
-		return true
 	}
 	diffMs := now.Sub(motion.RotateLast).Milliseconds()
 	if diffMs < 0 {
@@ -11833,10 +11639,15 @@ func (s *Server) stepCreatureRotate(ctx context.Context, motion *creatureMotion,
 		}
 		motion.Orientation = normalizeScriptAngle(angle)
 		// RotateMovementGenerator::Update launches an in-place MoveTo +
-		// SetFacing spline every tick; Go reuses the facing arm of the
-		// monster move packet for the client-side turn, matching the
-		// Distract leg (triggerCreatureAlert).
-		s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.X, motion.Y, motion.Z, 100, false, motion.Orientation, true, motion.PhaseMask, motion.TransportGUID)
+		// SetFacing spline every tick, 1ms long (MoveSpline.cpp:145-149).
+		s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.X, motion.Y, motion.Z, 1, false, motion.Orientation, true, motion.PhaseMask, motion.TransportGUID)
+	}
+	// The expiring update turns once more, then informs.
+	if !now.Before(motion.RotateUntil) {
+		id := motion.RotateID
+		motion.RotateUntil, motion.RotateLast, motion.RotateID, motion.RotateMaxMs = time.Time{}, time.Time{}, 0, 0
+		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorRotate), id)
+		s.smartMovementInform(ctx, motion, movementGeneratorRotate, id)
 	}
 	return true
 }
@@ -13665,6 +13476,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// A dead creature never finalizes its rotation: the
 		// movementInform=false Finalize on death (MotionMaster::Clear).
 		motion.RotateUntil = time.Time{}
+		motion.DistractedUntil, motion.DistractedFromAssist, motion.ScriptMoveType = time.Time{}, false, 0
 		motion.ScriptChaseTargetGUID = 0
 		motion.ScriptChaseDist = 0
 		motion.ScriptChaseAngle = 0
@@ -14266,9 +14078,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// destination-gated: Go snaps to the launch destination, so
 		// a spline superseded mid-flight (evade, fear, a fresh Lua
 		// Move*) sits on a different position and never informs for
-		// a point it never reached. Evade-home splines never stamp
-		// ScriptMoveType, so they cannot double-fire with the evade
-		// block below. A patrol leg landing (MoveType 2, no script
+		// a point it never reached. A patrol leg landing (MoveType 2, no script
 		// stamp) finalizes like WaypointMovementGenerator::OnArrived
 		// — CREATURE_EVENT_ON_REACH_WP (6) via waypointNodeArrival.
 		// The stamp is consumed on every landing so a later spline
@@ -14287,7 +14097,22 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if !chainSpline && motion.ScriptMoveAnimTier != animTierNone {
 			s.creatureSetAnimationTier(motion, motion.ScriptMoveAnimTier)
 		}
-		switch motion.ScriptMoveType {
+		// The stamp is consumed ahead of the hooks below, so a move they
+		// launch keeps its own.
+		landedType, landedID, arrived := motion.ScriptMoveType, motion.ScriptMovePointID, motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ
+		finalOrient, finalOrientKnown, landedAt := motion.ScriptMoveFinalOrient, motion.ScriptMoveFinalOrientKnown, motion.MoveEnds
+		if !chainSpline {
+			motion.ScriptMoveType = 0
+			motion.ScriptMoveExplicitSpeed = 0
+			motion.ScriptMovePointID = 0
+			motion.ScriptMoveAnimTier = animTierNone
+			motion.ScriptMoveFinalOrient = 0
+			motion.ScriptMoveFinalOrientKnown = false
+			motion.ScriptMoveDestX = 0
+			motion.ScriptMoveDestY = 0
+			motion.ScriptMoveDestZ = 0
+		}
+		switch landedType {
 		case movementGeneratorSplineChain:
 			s.landSplineChainLink(ctx, motion, now)
 		case movementGeneratorChase:
@@ -14304,7 +14129,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// target means the victim left the world — C++ pops the
 			// generator with no inform on a lost target
 			// (HasLostTarget, :28-31), so nothing fires.
-			if motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ && motion.TargetGUID != 0 && !motion.ChaseInformed {
+			if arrived && motion.TargetGUID != 0 && !motion.ChaseInformed {
 				motion.ChaseInformed = true
 				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorChase), uint32(motion.TargetGUID))
 				s.smartMovementInform(ctx, motion, movementGeneratorChase, uint32(motion.TargetGUID))
@@ -14317,58 +14142,40 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// target GUID counter), Eluna CREATURE_EVENT_ON_MOVEMENT_INFORM
 			// (28). The ScriptFollowInformed latch is the shared
 			// INFORM_ENABLED twin, re-armed by every follow launch.
-			if motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ && motion.ScriptFollowTargetGUID != 0 && !motion.ScriptFollowInformed {
+			if arrived && motion.ScriptFollowTargetGUID != 0 && !motion.ScriptFollowInformed {
 				motion.ScriptFollowInformed = true
 				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorFollow), uint32(motion.ScriptFollowTargetGUID))
 				s.smartMovementInform(ctx, motion, movementGeneratorFollow, uint32(motion.ScriptFollowTargetGUID))
 			}
 		case movementGeneratorPoint, movementGeneratorEffect:
-			if motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ {
+			if arrived {
 				// PointMovementGenerator::_finalOrient
 				// (PointMovementGenerator.cpp:71-72): the landing-facing,
 				// applied at spline end. POINT-only — the Generic
 				// (Effect) generator carries no facing.
-				if motion.ScriptMoveType == movementGeneratorPoint && motion.ScriptMoveFinalOrientKnown {
-					motion.Orientation = motion.ScriptMoveFinalOrient
+				if landedType == movementGeneratorPoint && finalOrientKnown {
+					motion.Orientation = finalOrient
 				}
-				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, motion.ScriptMoveType, motion.ScriptMovePointID)
-				s.smartMovementInform(ctx, motion, motion.ScriptMoveType, motion.ScriptMovePointID)
+				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, landedType, landedID)
+				s.smartMovementInform(ctx, motion, landedType, landedID)
 			}
 		case movementGeneratorHome:
-			if motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ {
+			if arrived {
 				// HomeMovementGenerator.cpp:78 SetFacing(home orientation),
 				// applied at finalize (MoveSpline.cpp:46-50 final angle).
 				motion.Orientation = motion.HomeO
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:147):
-				// SetSpawnHealth runs ahead of JustReachedHome on every informed
-				// finalize, including a scripted MoveHome.
-				s.restoreCreatureSpawnHealth(motion)
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:148):
-				// LoadCreaturesAddon re-applies the addon auras ahead of
-				// JustReachedHome.
-				s.reapplyCreatureAddonAuras(ctx, motion)
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:150) runs Vehicle::Reset(true) ahead of JustReachedHome.
-				s.resetVehicleKitOnReachHome(ctx, motion)
-				// BossAI::_JustReachedHome (ScriptedCreature.cpp:524): me->setActive(false).
-				motion.Active = false
-				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachHome)
-				s.smartJustReachedHome(ctx, motion)
+				s.finishCreatureHome(ctx, motion)
+				return
 			}
 		}
-		if !chainSpline {
-			motion.ScriptMoveType = 0
-			motion.ScriptMoveExplicitSpeed = 0
-			motion.ScriptMovePointID = 0
-			motion.ScriptMoveAnimTier = animTierNone
-			motion.ScriptMoveFinalOrient = 0
-			motion.ScriptMoveFinalOrientKnown = false
-			motion.ScriptMoveDestX = 0
-			motion.ScriptMoveDestY = 0
-			motion.ScriptMoveDestZ = 0
-			if !scriptSpline && motion.MoveType == 2 {
-				s.waypointNodeArrival(ctx, motion, motion.MoveEnds)
-			}
+		if scriptSpline && !chainSpline && motion.Moving {
+			return
 		}
+		if !scriptSpline && motion.MoveType == 2 {
+			s.waypointNodeArrival(ctx, motion, landedAt)
+		}
+	} else if !motion.Moving && s.finishStoppedCreatureSpline(ctx, motion) {
+		return
 	}
 	// SplineChainMovementGenerator::Update
 	// (SplineChainMovementGenerator.cpp:147-175): a chain run waiting
@@ -14453,45 +14260,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		}
 		// A timed flee on a non-critter expires into the normal tick below
 		// (combat/wander resume); only critters take the evade-home arm.
-		homeDist := float32(math.Hypot(float64(motion.HomeX-motion.X), float64(motion.HomeY-motion.Y)))
-		if motion.CreatureType == 8 && homeDist > 0.5 {
-			speed := creatureSplineVelocityExplicit(motion, false)
-			if speed < 0.001 {
-				// MoveSplineInit::Launch -> MoveSplineInitArgs::Validate (MoveSpline.cpp:210):
-				// velocity below 0.001 fails validation — no spline is launched and no
-				// SMSG_MONSTER_MOVE is sent. The flee expiry funnels into evade
-				// (CritterAI::OnMovementGeneratorFinalized, PassiveAI.cpp:81-86) whose
-				// home generator finalizes immediately on the failed launch, so
-				// AI()->JustReachedHome() still fires (HomeMovementGenerator.cpp:139-151).
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:147):
-				// SetSpawnHealth runs ahead of JustReachedHome on every informed
-				// finalize.
-				s.restoreCreatureSpawnHealth(motion)
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:148):
-				// LoadCreaturesAddon re-applies the addon auras ahead of
-				// JustReachedHome.
-				s.reapplyCreatureAddonAuras(ctx, motion)
-				// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:150) runs Vehicle::Reset(true) ahead of JustReachedHome.
-				s.resetVehicleKitOnReachHome(ctx, motion)
-				// BossAI::_JustReachedHome (ScriptedCreature.cpp:524): me->setActive(false).
-				motion.Active = false
-				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachHome)
-				s.smartJustReachedHome(ctx, motion)
-				return
-			}
-			if s.tryLaunchCreatureHomePath(motion, speed, now) {
-				motion.Evading = true
-				motion.WaitUntil = motion.MoveEnds
-				return
-			}
-			// Spline.cpp:152-156: SegLengthLinear is 3D Euclidean — the
-			// home duration runs on the 3D distance, not the 2D threshold
-			// distance above.
-			fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, motion.HomeX, motion.HomeY, motion.HomeZ, speed, now)
-			motion.Evading = true
-			motion.ScriptMoveExplicitSpeed = speed
-			s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
-			motion.WaitUntil = motion.MoveEnds
+		if motion.CreatureType == 8 {
+			s.creatureMoveTargetedHome(motion)
+			motion.Evading = motion.ScriptFollowTargetGUID == 0
 			return
 		}
 	}
@@ -14500,7 +14271,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// a rotating creature turns in place and runs no other movement
 	// until the rotation finalizes (stepCreatureRotate fires the
 	// MovementInform arm on expiry).
-	if s.stepCreatureRotate(ctx, motion, now) {
+	if s.stepCreatureRotate(ctx, motion, now) || s.stepCreatureDistract(motion, now) {
 		return
 	}
 
@@ -17886,78 +17657,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	}
 
 	// 2. If creature is currently in Evade mode returning home:
-	// maintain attack/spell immunity, ignore aggro, and finish return when reached
+	// maintain attack/spell immunity and ignore aggro; the landing gate
+	// finishes the return. With no leg in flight or pending, the home
+	// generator was deactivated by a higher one that ended, and its Reset
+	// relaunches (HomeMovementGenerator.cpp:99-104).
 	if motion.Evading {
-		// A deferred escort return (PointMovementGenerator::DoUpdate
-		// re-launch) owns the evade until it lands: the home finalize
-		// below must not snap the creature home on a stale MoveEnds
-		// while the return is still pending.
-		if motion.PendingScriptMove {
-			return
+		if !motion.PendingScriptMove && !motion.Moving {
+			s.launchCreatureHome(motion)
 		}
-		if now.Before(motion.MoveEnds) {
-			return
-		}
-		// Fear-end-during-evade resume (Unit::SetFeared(false) ->
-		// MoveTargetedHome, Unit.cpp:11725-11733; MotionMaster::Pop
-		// resumes the deactivated home generator,
-		// MotionMaster.cpp:1082-1086): a flee leg — or a knockback —
-		// that ended while evading leaves the creature away from home;
-		// the home spline never launched (Go snaps to the destination
-		// at launch, so an evading creature far from home can only be
-		// a fear that ended mid-evade). Re-walk home from the feared
-		// position instead of snapping: the snap below would teleport
-		// home and fire JustReachedHome early. Mirrors the critter
-		// expiry arm above and triggerCreatureEvade's tail; Evading
-		// stays set until the re-launched home spline lands.
-		if homeDist := float32(math.Hypot(float64(motion.HomeX-motion.X), float64(motion.HomeY-motion.Y))); homeDist > 0.5 {
-			speed := creatureSplineVelocityExplicit(motion, false)
-			if speed >= 0.001 && !s.scriptMoveBlockedByState(motion, now) {
-				if s.tryLaunchCreatureHomePath(motion, speed, now) {
-					motion.Evading = true
-					motion.WaitUntil = motion.MoveEnds
-					return
-				}
-				fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, motion.HomeX, motion.HomeY, motion.HomeZ, speed, now)
-				motion.Evading = true
-				motion.ScriptMoveExplicitSpeed = speed
-				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
-				motion.WaitUntil = motion.MoveEnds
-				return
-			}
-			// Blocked or too slow: fall through to the immediate
-			// finalize below (HomeMovementGenerator finalizes an
-			// INTERRUPTED home generator on its next update,
-			// HomeMovementGenerator.cpp:139-151).
-		}
-		motion.Evading = false
-		motion.Moving = false
-		motion.X, motion.Y, motion.Z = motion.HomeX, motion.HomeY, motion.HomeZ
-		// HomeMovementGenerator.cpp:78 SetFacing(home orientation),
-		// applied at finalize (MoveSpline.cpp:46-50 final angle).
-		motion.Orientation = motion.HomeO
-		motion.WaitUntil = motion.MoveEnds
-		// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:139-151)
-		// restores spawn health/mana ahead of JustReachedHome.
-		s.restoreCreatureSpawnHealth(motion)
-		// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:148):
-		// LoadCreaturesAddon re-applies the addon auras ahead of
-		// JustReachedHome.
-		s.reapplyCreatureAddonAuras(ctx, motion)
-		// Home-move completion: HomeMovementGenerator<Creature>::DoFinalize
-		// (HomeMovementGenerator.cpp:151) calls AI()->JustReachedHome() when
-		// the spline finalizes after evade — Eluna::JustReachedHome
-		// (CreatureHooks.cpp:220), CREATURE_EVENT_ON_REACH_HOME (24), args
-		// (event, creature). Same provable no-op veto ruling as the instant
-		// arm above: the veto gates ScriptedAI::JustReachedHome, which only
-		// BossAI overrides (me->setActive(false), modeled as the Active
-		// clear just below), so the return is discarded.
-		// HomeMovementGenerator::DoFinalize (HomeMovementGenerator.cpp:150) runs Vehicle::Reset(true) ahead of JustReachedHome.
-		s.resetVehicleKitOnReachHome(ctx, motion)
-		// BossAI::_JustReachedHome (ScriptedCreature.cpp:524): me->setActive(false).
-		motion.Active = false
-		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnReachHome)
-		s.smartJustReachedHome(ctx, motion)
 		return
 	}
 
@@ -18467,31 +18174,6 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// above still runs — the C++ generator does not suppress it.
 	if now.Before(motion.DistractedUntil) {
 		return
-	}
-	// IdleMovementGenerator.cpp:213-222 (DistractMovementGenerator::DoFinalize)
-	// + :227-237 (AssistanceDistract::DoFinalize): on expiry the distract
-	// generator re-faces the creature to its home orientation, while the
-	// assistance-distract generator flips the react state to aggressive
-	// instead (Creature::CanAssistTo, Creature.cpp:2454-2457, assists only
-	// when REACT_AGGRESSIVE) and never re-faces. The expiry edge fires
-	// once: the timer clears here, so later ticks see a zero hold. A
-	// creature that engaged mid-hold reaches this arm only after combat
-	// ends, so the finalize runs late there — the same standing delta as
-	// the hold gate itself.
-	if !motion.DistractedUntil.IsZero() {
-		fromAssist := motion.DistractedFromAssist
-		motion.DistractedUntil = time.Time{}
-		motion.DistractedFromAssist = false
-		if fromAssist {
-			motion.ReactState = creatureReactAggressive
-			motion.ReactStateKnown = true
-		} else {
-			motion.Orientation = motion.HomeO
-			// The in-place turn rides the same monster-move packet
-			// shape as the alert turn above (DistractMovementGenerator
-			// ::Initialize launches a MoveTo+SetFacing spline).
-			s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.X, motion.Y, motion.Z, 1000, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
-		}
 	}
 	// An armed follow owns the ACTIVE slot over formation, wander and
 	// waypoint timers; a slot-1 pause holds it.

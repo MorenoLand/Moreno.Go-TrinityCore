@@ -6985,8 +6985,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// — the creature turns in place for `time` ms at 2*pi/time rad per ms,
 	// direction 0 left / 1 right (MovementDefines.h:72-73), then finalizes
 	// as MovementInform(ROTATE_MOTION_TYPE=15, id). The engine leg is
-	// stepCreatureRotate (creaturemotion.go): Initialize's StopMoving twin
-	// is the Moving=false stamp here, and the passive react flip the
+	// stepCreatureRotate (creaturemotion.go), and the passive react flip the
 	// caller sets (lurker spout) suppresses melee via the step's passive
 	// gate. Only live call site is the Lurker Below spout
 	// (boss_lurker_below.cpp:252).
@@ -7007,14 +7006,18 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			return nil, nil
 		}
 		now := time.Now()
+		s.clearScriptChaseFollow(motion)
 		s.motionMu.Lock()
+		supersedeCreatureNormalLocked(motion)
+		clearPendingScriptMove(motion)
+		motion.SplineChain, motion.ScriptMoveType = nil, 0
 		motion.RotateID = id
 		motion.RotateMaxMs = timeMs
 		motion.RotateLeft = direction == 0
 		motion.RotateUntil = now.Add(time.Duration(timeMs) * time.Millisecond)
 		motion.RotateLast = now
-		motion.Moving = false
 		s.motionMu.Unlock()
+		s.stopCreatureSpline(motion)
 		return nil, nil
 	}
 	// SetReactState is CreatureMethods::SetReactState: Creature::SetReactState
@@ -8106,25 +8109,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// then a HomeMovementGenerator, whose finalize fires
 	// CREATURE_EVENT_ON_REACH_HOME (24) — the early-gate arm in
 	// stepCreatureMotion fires it when the script home spline lands.
-	// A charmed or owned creature takes C++'s follow arm instead, so
-	// those creatures no-op here (their pet-follow leg already keeps
-	// them near the owner).
+	// A charmed or owned creature follows its charmer or owner instead.
 	// The player surface stays out.
 	methods["MoveHome"] = func(_ context.Context, args []any) ([]any, error) {
-		s.motionMu.Lock()
-		owned := motion.CharmerGUID != 0 || motion.OwnerGUID != 0
-		homeX, homeY, homeZ := motion.HomeX, motion.HomeY, motion.HomeZ
-		s.motionMu.Unlock()
-		if owned {
-			return nil, nil
-		}
-		// MotionMaster::MoveTargetedHome (MotionMaster.cpp:551-573) opens
-		// with Clear(): the ACTIVE chase/follow slots drop with the
-		// engagement.
-		s.clearScriptChaseFollow(motion)
-		s.clearCreatureFleeState(motion)
-		s.clearCreatureConfusedState(motion)
-		s.launchCreatureScriptSpline(motion, homeX, homeY, homeZ, false, movementGeneratorHome, 0, true)
+		s.creatureMoveTargetedHome(motion)
 		return nil, nil
 	}
 	// EnterEvadeMode is CreatureAI::EnterEvadeMode (CreatureAI.cpp:294-316,
@@ -8211,6 +8199,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			}
 		}
 		s.motionMu.Lock()
+		supersedeCreatureNormalLocked(motion)
 		motion.ScriptFollowTargetGUID = 0
 		motion.ScriptFollowDist = 0
 		motion.ScriptFollowAngle = 0

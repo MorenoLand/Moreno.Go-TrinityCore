@@ -506,17 +506,14 @@ func (s *session) handleWpUnload(ctx context.Context) bool {
 	_, _ = wdb.ExecContext(ctx, "DELETE FROM creature_addon WHERE guid = ?", guid)
 	_, _ = wdb.ExecContext(ctx, "UPDATE creature SET MovementType = 0 WHERE guid = ?", guid)
 	// LoadPath(0) + SetDefaultMovementType(IDLE) + MoveTargetedHome +
-	// Initialize + Say (cs_wp.cpp:268-279): the creature walks home on a
-	// HomeMovementGenerator spline (launchCreatureScriptSpline with the
-	// home move type, which fires OnReachHome on arrival) instead of
-	// standing where it was unloaded, then speaks in-world.
+	// Initialize + Say (cs_wp.cpp:268-279): Initialize clears the home
+	// generator before its first update (MotionMaster.cpp:95-111), so the
+	// creature stops where it stands, then speaks in-world.
 	if motion := s.castCommandSelectedCreature(); motion != nil {
 		s.wpRefreshMotion(ctx, motion, 0, 0)
 		if s.server != nil {
-			s.server.motionMu.Lock()
-			homeX, homeY, homeZ := motion.HomeX, motion.HomeY, motion.HomeZ
-			s.server.motionMu.Unlock()
-			s.server.launchCreatureScriptSpline(motion, homeX, homeY, homeZ, false, movementGeneratorHome, 0, false)
+			s.server.dropCreatureGenerators(motion)
+			s.server.stopCreatureSpline(motion)
 		}
 		s.npcCreatureChat(motion, 0x0C, languageUniversal, "Path unloaded.", float64(s.server.Config.ChatListenRangeSay))
 		return true

@@ -659,15 +659,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	// session-creature twin of the handler binding.
 	methods["MoveHome"] = func(_ context.Context, args []any) ([]any, error) {
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
-			s.server.motionMu.Lock()
-			owned := motion.CharmerGUID != 0 || motion.OwnerGUID != 0
-			homeX, homeY, homeZ := motion.HomeX, motion.HomeY, motion.HomeZ
-			s.server.motionMu.Unlock()
-			if !owned {
-				s.server.clearScriptChaseFollow(motion)
-				s.server.clearCreatureFleeState(motion)
-				s.server.launchCreatureScriptSpline(motion, homeX, homeY, homeZ, false, movementGeneratorHome, 0, true)
-			}
+			s.server.creatureMoveTargetedHome(motion)
 		}
 		return nil, nil
 	}
@@ -731,6 +723,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 				}
 			}
 			s.server.motionMu.Lock()
+			supersedeCreatureNormalLocked(motion)
 			motion.ScriptFollowTargetGUID = 0
 			motion.ScriptFollowDist = 0
 			motion.ScriptFollowAngle = 0

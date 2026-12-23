@@ -9297,10 +9297,9 @@ func (s *Server) creatureEffectPullTowardsDest(ctx context.Context, m *creatureM
 // creatureEffectDistract mirrors Spell::EffectDistract (SpellEffects.cpp:2547)
 // for a creature caster: the HIT_TARGET arm turning each unengaged,
 // non-confused/stunned/fleeing creature hit target to face the cast's
-// resolved destination for the rolled damage in milliseconds. Player hit
+// resolved destination for the rolled damage in seconds. Player hit
 // targets have no distract model on this path (the player helper serves
-// creature motions only), so the motion lookup skips them. The
-// in-place turn rides the monster-move packet like the player helper.
+// creature motions only), so the motion lookup skips them.
 func (s *Server) creatureEffectDistract(ctx context.Context, m *creatureMotion, spell wotlk.Spell, eff wotlk.SpellEffect, hasDest bool, dx, dy float32, hitTargets []uint64, reflected map[uint64]uint8, evaded map[uint64]bool, immune map[uint64]bool, missed map[uint64]uint8) {
 	if s == nil || m == nil || !hasDest {
 		return
@@ -9337,24 +9336,9 @@ func (s *Server) creatureEffectDistract(ctx context.Context, m *creatureMotion, 
 			s.motionMu.Unlock()
 			continue
 		}
-		angle := float32(math.Atan2(float64(dy)-float64(motion.Y), float64(dx)-float64(motion.X)))
-		if angle < 0 {
-			angle += 2 * math.Pi
-		}
-		motion.Orientation = angle
-		motion.DistractedUntil = time.Now().Add(time.Duration(duration) * time.Millisecond)
-		motion.DistractedFromAssist = false
-		motion.Moving = false
-		mapID, instanceID, mguid, mx, my, mz := motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z
-		phase := motion.PhaseMask
-		transportGUID := motion.TransportGUID
 		s.motionMu.Unlock()
-		// DistractMovementGenerator::Initialize (IdleMovementGenerator
-		// .cpp:168-169): distracted creatures stand up if not standing —
-		// the stand runs ahead of the spline launch in C++, so it runs
-		// ahead of the turn packet here (the triggerCreatureAlert twin).
-		s.standCreatureMotionUp(motion)
-		s.broadcastMonsterMoveInInstance(mapID, instanceID, mguid, mx, my, mz, mx, my, mz, 1000, false, angle, true, phase, transportGUID)
+		// The rolled damage is in seconds (SpellEffects.cpp:2560).
+		s.creatureMoveDistract(motion, time.Duration(duration)*time.Second, dx, dy)
 	}
 }
 
