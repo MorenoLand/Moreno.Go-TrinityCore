@@ -4,10 +4,12 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/database"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -38,97 +40,7 @@ const maxAuctionItems uint32 = 160
 
 // TrinityCore MAX_GETALL_RETURN (AuctionHouseMgr.h:35): cap on auctions
 // returned by a CMSG_AUCTION_LIST_ITEMS getAll scan.
-const maxGetAllReturn uint32 = 55000
-
-// auctionOutBid mirrors AuctionEntry::GetAuctionOutBid
-// (AuctionHouseMgr.cpp:879-884): the minimum outbid increment is 5% of the
-// current bid, at least 1 copper. C++ runs CalculatePct in float
-// (T(base * pct / 100.0f)), so the product never wraps: integer math
-// overflowed uint32 for bids at or above 858,993,460 copper, shrinking the
-// increment ~7x on high-value auctions.
-func auctionOutBid(bid uint32) uint32 {
-	outbid := uint32(float32(bid) * 5 / 100)
-	if outbid == 0 {
-		outbid = 1
-	}
-	return outbid
-}
-
-// auctionCutFor mirrors AuctionEntry::GetAuctionCut
-// (AuctionHouseMgr.cpp:872-876): int32(CalculatePct(bid,
-// auctionHouseEntry->ConsignmentRate) * sWorld->getRate(RATE_AUCTION_CUT)).
-// The neutral house carries ConsignmentRate 15; cutRate is the
-// "Rate.Auction.Cut" world rate (World.cpp:587, default 1). The float
-// evaluation matches C++ — integer math overflowed uint32 for bids at or
-// above 286,331,154 copper and under-cut high-value auctions.
-func auctionCutFor(bid uint32, cutRate float64) uint32 {
-	return uint32(float32(bid) * float32(auctionConsignmentPct) / 100 * float32(cutRate))
-}
-
-// auctionDeposit ports AuctionHouseMgr::GetAuctionDeposit
-// (AuctionHouseMgr.cpp:89-118). The C++ multiplier is
-// CalculatePct(float(entry->DepositRate), 3) = DepositRate*0.03 from
-// AuctionHouse.dbc; DBCStructure.h notes DepositRate is stored "1/3 from
-// real", and the neutral house (id 7) stores 25 — a real 75% rate, so the
-// multiplier is 0.75. That matches the retail formula: neutral 12/24/48h
-// deposits are 75%/150%/300% of the vendor sell price (the timeHr term is
-// 1/2/4 on those durations). The multiplier stays the neutral-house rate:
-// the faction houses' own DepositRate has no Go AuctionHouse.dbc model,
-// the same scope limit as the 15% neutral consignment cut.
-func auctionDeposit(sellPrice int64, timeHr, count uint32, depositRate float64) uint32 {
-	const depositMultiplier = 0.75
-	rate := float32(depositRate)
-	// C++ GetAuctionDeposit (AuctionHouseMgr.cpp:94): no vendor sell price
-	// answers the minimum deposit. AH_MINIMUM_DEPOSIT = 100
-	// (AuctionHouseMgr.cpp:42).
-	if sellPrice <= 0 {
-		return uint32(100 * rate)
-	}
-	deposit := uint32(float32(sellPrice) * depositMultiplier * rate)
-	remainderBase := float32(sellPrice)*depositMultiplier*rate - float32(deposit)
-	deposit *= timeHr * count
-	i := count
-	for i > 0 && remainderBase*float32(i) != float32(uint32(remainderBase*float32(i))) {
-		i--
-	}
-	if i > 0 {
-		deposit += uint32(remainderBase * float32(i) * float32(timeHr))
-	}
-	// C++ GetAuctionDeposit (AuctionHouseMgr.cpp:116-119): the deposit is
-	// floored to AH_MINIMUM_DEPOSIT * RATE_AUCTION_DEPOSIT — a near-worthless
-	// item (or a 1-copper sell price) still costs the 100-copper minimum.
-	if minDeposit := uint32(100 * rate); deposit < minDeposit {
-		return minDeposit
-	}
-	return deposit
-}
-
-// auctionMailSubject mirrors AuctionEntry::BuildAuctionMailSubject
-// (AuctionHouseMgr.cpp:948-952): "%u:%d:%u:%u:%u" — itemEntry, the item's
-// random property id (Item::GetItemRandomPropertyId, signed), the
-// MailAuctionAnswers response, the auction id, the item count. All
-// auction-mail subjects are built through it; a hardcoded 0 for the
-// property id mislabels suffixed auctioned items ("of the X") on the client.
-func auctionMailSubject(itemEntry, itemCount, itemRandomProp, response, auctionID int64) string {
-	return fmt.Sprintf("%d:%d:%d:%d:%d", itemEntry, int32(itemRandomProp), response, auctionID, itemCount)
-}
-
-// auctionCharExists mirrors the C++ (player || accId) receiver-exists gates
-// (SendAuctionSuccessfulMail AuctionHouseMgr.cpp:230, SendAuctionWonMail :164,
-// SendAuctionSalePendingMail :199, SendAuctionExpiredMail :242): a connected
-// session, or a characters row with a nonzero account —
-// sCharacterCache->GetCharacterAccountIdByGuid (CharacterCache.cpp:233) returns
-// 0 for unknown guids. (The auction-bot IsBotChar term has no Go model.)
-func (s *session) auctionCharExists(ctx context.Context, guid uint64) bool {
-	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return false
-	}
-	if s.server.findSessionByGUID(guid) != nil {
-		return true
-	}
-	var accID uint32
-	return s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT account FROM characters WHERE guid = ?", guid).Scan(&accID) == nil && accID != 0
-}
+const maxGetAllReturn = 55000
 
 // TrinityCore MailAuctionAnswers enum (AuctionHouseMgr.h:57)
 const (
@@ -153,93 +65,21 @@ const (
 	factionMaskAlliance   uint32 = 2
 	factionMaskHorde      uint32 = 4
 	unitNPCFlagAuctioneer uint32 = 0x00200000
-	// TrinityCore AuctionEntry::GetAuctionCut (AuctionHouseMgr.cpp:872-877):
-	// CalculatePct(bid, auctionHouseEntry->ConsignmentRate) *
-	// sWorld->getRate(RATE_AUCTION_CUT). The neutral house (id 7) carries
-	// ConsignmentRate 15 — the 15% neutral cut (faction houses take 5%).
-	// There is no Go cut-rate config; the default-1 rate is folded in.
-	auctionConsignmentPct uint32 = 15
+	// AUCTION_ENTRY_FLAG_GM_LOG_BUYER (AuctionHouseMgr.h:78): the buyer's trades go to the GM log.
+	auctionFlagGMLogBuyer uint32 = 0x1
+	// RBAC_PERM_LOG_GM_TRADE (RBAC.h:64).
+	permissionLogGMTrade      uint32 = 11
+	langUnknown               uint32 = 45
+	langAuctionReq            uint32 = 6607
+	auctionMinimumDeposit            = 100
+	auctionPendingInterval           = 250 * time.Millisecond
+	auctionUpdateInterval            = time.Minute
+	auctionListedEnchantments        = 7
 )
-
-// auctionHouseForAuctioneer ports AuctionHouseMgr::GetAuctionHouseEntry
-// (AuctionHouseMgr.cpp:565-585) and GetAuctionsMap (:59-74): with
-// CONFIG_ALLOW_TWO_SIDE_INTERACTION_AUCTION
-// ("AllowTwoSide.Interaction.Auction", World.cpp:798, default false) every
-// house resolves to the neutral one (7); otherwise the auctioneer's faction
-// template FactionGroup routes Alliance (mask 2) to house 2, Horde (mask 4)
-// to house 6, and anything else — including an unresolvable template — to
-// neutral 7. The template id is the creature's live UNIT_FIELD_FACTIONTEMPLATE
-// (Unit.h:906): the motion record first, the creature_template.faction row
-// when the creature is outside the motion system.
-func (s *session) auctionHouseForAuctioneer(ctx context.Context, auctioneerGUID uint64) uint32 {
-	if s != nil && s.server != nil && s.server.Config.AllowTwoSideInteractionAuction {
-		return auctionHouseNeutral
-	}
-	var factionTemplate uint32
-	if motion := s.findCreatureMotion(auctioneerGUID); motion != nil {
-		factionTemplate = motion.Faction
-	} else if s != nil && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		low := uint32(auctioneerGUID & 0x00FFFFFF)
-		entry := uint32((auctioneerGUID >> 24) & 0x00FFFFFF)
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(t.faction, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.guid = ? AND c.id = ?`, low, entry).Scan(&factionTemplate)
-	}
-	if s == nil || s.server == nil || s.server.Data == nil {
-		return auctionHouseNeutral
-	}
-	tpl, found, err := s.server.Data.FactionTemplate(factionTemplate)
-	if err != nil || !found {
-		return auctionHouseNeutral
-	}
-	if tpl.FactionGroup&factionMaskAlliance != 0 {
-		return auctionHouseAlliance
-	}
-	if tpl.FactionGroup&factionMaskHorde != 0 {
-		return auctionHouseHorde
-	}
-	return auctionHouseNeutral
-}
-
-// auctionEventRecord carries the Eluna AUCTION_EVENT_ON_* argument set
-// (ServerHooks.cpp: auctionId, owner, item, expireTime, buyout,
-// startBid, currentBid, bidderGUIDLow) with the owner and item as
-// database guids; fireAuctionEvent resolves them to Lua objects.
-type auctionEventRecord struct {
-	id            uint32
-	ownerGUID     uint64
-	itemGUID      uint64
-	expireTime    uint32
-	buyout        uint32
-	startBid      uint32
-	currentBid    uint32
-	bidderGUIDLow uint32
-}
-
-// fireAuctionEvent dispatches one Eluna auction server event (26-29)
-// with the C++ prologue gates from ServerHooks.cpp: the owner must be
-// online (FindPlayer) and the item must resolve (GetAItem, here the
-// item_instance row via sessionLuaItem); either miss fires nothing.
-// Handlers receive the Lua player and item objects, not raw guids.
-func (s *session) fireAuctionEvent(ctx context.Context, event int, rec auctionEventRecord) {
-	if s == nil || s.server == nil || s.server.Features == nil || s.server.Features.Scripts == nil {
-		return
-	}
-	ownerSess := s.server.findSessionByGUID(rec.ownerGUID)
-	if ownerSess == nil {
-		return
-	}
-	owner := ownerSess.luaPlayer()
-	if owner == nil {
-		return
-	}
-	item := s.sessionLuaItem(ctx, rec.itemGUID)
-	if item == nil {
-		return
-	}
-	_, _ = s.server.Features.Scripts.TriggerServerEvent(ctx, event, rec.id, owner, item, rec.expireTime, rec.buyout, rec.startBid, rec.currentBid, rec.bidderGUIDLow)
-}
 
 type auctionRecord struct {
 	ID           uint32
+	HouseID      uint32
 	ItemGUID     uint64
 	ItemEntry    uint32
 	ItemCount    uint32
@@ -250,62 +90,655 @@ type auctionRecord struct {
 	Bid          uint32
 	ExpireTime   int64
 	Deposit      uint32
+	Flags        uint32
 	RandomPropID int32
 	ItemFlags    uint32
+	Enchantments string
+	Charges      string
+	HasItem      bool
+}
+
+// auctionScanKey is one player's getAll throttle entry in one house map.
+type auctionScanKey struct {
+	house uint32
+	guid  uint64
+}
+
+// pendingAuctions is a PlayerAuctions list whose deposits are not charged yet, with the size seen by the last pass.
+type pendingAuctions struct {
+	auctions []pendingAuction
+	seen     int
+}
+
+type pendingAuction struct{ id, deposit uint32 }
+
+// auctionChanges is one auction transaction: the database statements and the packets that follow the commit.
+type auctionChanges struct {
+	statements []auctionStatement
+	charges    []auctionCharge
+	saved      func() // runs under auctionMu once the statements are stored
+	after      []func()
+}
+
+type auctionCharge struct {
+	player *session
+	amount uint32
+}
+
+type auctionStatement struct {
+	id    database.StatementID
+	query string
+	args  []any
+}
+
+func (c *auctionChanges) add(id database.StatementID, args ...any) {
+	c.statements = append(c.statements, auctionStatement{id: id, args: args})
+}
+
+func (c *auctionChanges) exec(query string, args ...any) {
+	c.statements = append(c.statements, auctionStatement{query: query, args: args})
+}
+
+func (c *auctionChanges) then(f func()) { c.after = append(c.after, f) }
+
+// commit stores the change; a failed one gives the charged money back. The caller holds auctionMu.
+func (c *auctionChanges) commit(ctx context.Context, store *database.Store) error {
+	if err := c.store(ctx, store); err != nil {
+		for _, charge := range c.charges {
+			charge.player.shiftMoney(int32(charge.amount))
+		}
+		return err
+	}
+	if c.saved != nil {
+		c.saved()
+	}
+	return nil
+}
+
+func (c *auctionChanges) store(ctx context.Context, store *database.Store) error {
+	if len(c.statements) == 0 {
+		return nil
+	}
+	return store.RunTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		for _, statement := range c.statements {
+			var err error
+			if statement.query != "" {
+				_, err = tx.ExecContext(ctx, statement.query, statement.args...)
+			} else {
+				_, err = store.ExecStatementTx(ctx, tx, statement.id, statement.args...)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// changeAuctions runs one auction change of the player under the auction lock and commits it; body returns false to change nothing.
+func (s *session) changeAuctions(ctx context.Context, action uint32, body func(changes *auctionChanges) bool) {
+	changes := &auctionChanges{}
+	changed, err := func() (bool, error) {
+		s.server.auctionMu.Lock()
+		defer s.server.auctionMu.Unlock()
+		if !body(changes) {
+			return false, nil
+		}
+		return true, changes.commit(ctx, s.server.CharactersStore)
+	}()
+	if !changed {
+		return
+	}
+	if err != nil {
+		if s.server.Logger != nil {
+			s.server.Logger.Error("auction change failed", "guid", s.playerGUID, "action", action, "error", err)
+		}
+		s.sendAuctionCommandResult(0, action, errAuctionDatabaseError)
+		return
+	}
+	for _, f := range changes.after {
+		f()
+	}
+}
+
+// chargeAuctionMoney takes money from the player and stores the new amount with the auction change.
+func (s *session) chargeAuctionMoney(ctx context.Context, changes *auctionChanges, amount uint32) {
+	before := s.player.Money
+	s.modifyPlayerMoney(ctx, -int32(amount))
+	if before > s.player.Money {
+		changes.charges = append(changes.charges, auctionCharge{s, before - s.player.Money})
+	}
+	changes.add("CHAR_UPD_CHAR_MONEY", s.player.Money, s.playerGUID)
+	changes.then(func() {
+		s.questMoneyChanged(ctx)
+		s.sendPlayerMoneyUpdate()
+		s.sendPlayerUpdate()
+	})
+}
+
+func (s *session) sendAuctionCommandResult(auctionID, action, result uint32) {
+	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(auctionID, action, result), true)
+}
+
+// auctionOutBid mirrors AuctionEntry::GetAuctionOutBid
+// (AuctionHouseMgr.cpp:879-884): 5% of the current bid, at least 1 copper.
+func auctionOutBid(bid uint32) uint32 {
+	return max(uint32(float32(bid)*5/100), 1)
+}
+
+// auctionHouseRates is the AuctionHouse.dbc row of an auction's house, the neutral one with two-side auctions
+// (GetAuctionHouseEntryFromHouse, AuctionHouseMgr.cpp:587-590).
+func (s *Server) auctionHouseRates(houseID uint32) (wotlk.AuctionHouseEntry, bool) {
+	if s.Data == nil {
+		return wotlk.AuctionHouseEntry{}, false
+	}
+	if s.Config.AllowTwoSideInteractionAuction {
+		houseID = auctionHouseNeutral
+	}
+	entry, found, err := s.Data.AuctionHouse(houseID)
+	return entry, found && err == nil
+}
+
+// auctionCut mirrors AuctionEntry::GetAuctionCut (AuctionHouseMgr.cpp:872-876).
+func (s *Server) auctionCut(a *auctionRecord) uint32 {
+	house, _ := s.auctionHouseRates(a.HouseID)
+	share := uint32(float32(a.Bid) * float32(house.ConsignmentRate) / 100)
+	return uint32(max(int32(float32(share)*float32(s.Config.AuctionCutRate)), 0))
+}
+
+// auctionDeposit ports AuctionHouseMgr::GetAuctionDeposit
+// (AuctionHouseMgr.cpp:89-118); timeHr is the duration in 12-hour steps.
+func auctionDeposit(sellPrice int64, houseRate, timeHr, count uint32, depositRate float64) uint32 {
+	rate, multiplier := float32(depositRate), float32(houseRate)*3/100
+	minimum := auctionMinimumDeposit * rate
+	if sellPrice <= 0 {
+		return uint32(minimum)
+	}
+	each := float32(sellPrice) * multiplier * rate
+	deposit := uint32(each)
+	remainder := each - float32(deposit)
+	deposit *= timeHr * count
+	i := count
+	for i > 0 && remainder*float32(i) != float32(uint32(remainder*float32(i))) {
+		i--
+	}
+	if i > 0 {
+		deposit = uint32(float32(deposit) + remainder*float32(i)*float32(timeHr))
+	}
+	if float32(deposit) < minimum {
+		return uint32(minimum)
+	}
+	return deposit
+}
+
+// auctionMailSubject mirrors AuctionEntry::BuildAuctionMailSubject
+// (AuctionHouseMgr.cpp:948-952).
+func auctionMailSubject(a *auctionRecord, response uint32) string {
+	return fmt.Sprintf("%d:%d:%d:%d:%d", a.ItemEntry, a.RandomPropID, response, a.ID, a.ItemCount)
+}
+
+// auctionCharacter reads a character's name and account; a nonzero account is the C++ receiver-exists gate.
+func (s *Server) auctionCharacter(ctx context.Context, guid uint64) (name string, account uint32) {
+	if guid == 0 || s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return "", 0
+	}
+	_ = s.CharactersStore.DB.QueryRowContext(ctx, "SELECT name, account FROM characters WHERE guid = ?", guid).Scan(&name, &account)
+	return name, account
+}
+
+// auctionHouseForFaction ports AuctionHouseMgr::GetAuctionHouseEntry (AuctionHouseMgr.cpp:565-585).
+func (s *Server) auctionHouseForFaction(factionTemplate uint32) uint32 {
+	if s.Config.AllowTwoSideInteractionAuction || s.Data == nil {
+		return auctionHouseNeutral
+	}
+	template, found, err := s.Data.FactionTemplate(factionTemplate)
+	switch {
+	case err != nil || !found:
+		return auctionHouseNeutral
+	case template.FactionGroup&factionMaskAlliance != 0:
+		return auctionHouseAlliance
+	case template.FactionGroup&factionMaskHorde != 0:
+		return auctionHouseHorde
+	}
+	return auctionHouseNeutral
+}
+
+// auctioneerSpawnFaction is the template faction of a spawned auctioneer; a creature without spawn data is not found.
+func (s *Server) auctioneerSpawnFaction(ctx context.Context, auctioneerGUID uint64) (faction uint32, found bool) {
+	if s.WorldStore == nil || s.WorldStore.DB == nil {
+		return 0, false
+	}
+	err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(t.faction, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.guid = ?", uint32(auctioneerGUID&0x00FFFFFF)).Scan(&faction)
+	return faction, err == nil
+}
+
+// auctionHouseForAuctioneer is the house of the auctioneer's live faction (GetAuctionsMap, AuctionHouseMgr.cpp:59-74).
+func (s *session) auctionHouseForAuctioneer(ctx context.Context, auctioneerGUID uint64) uint32 {
+	if s == nil || s.server == nil || s.server.Config.AllowTwoSideInteractionAuction {
+		return auctionHouseNeutral
+	}
+	if motion := s.findCreatureMotion(auctioneerGUID); motion != nil {
+		return s.server.auctionHouseForFaction(motion.Faction)
+	}
+	faction, _ := s.server.auctioneerSpawnFaction(ctx, auctioneerGUID)
+	return s.server.auctionHouseForFaction(faction)
+}
+
+// auctionHouseFilter selects the auctions of one house map: every auction with two-side auctions,
+// otherwise the houses other than 2 and 6 share the neutral map (GetAuctionsMapByHouseId, AuctionHouseMgr.cpp:76-87).
+func (s *Server) auctionHouseFilter(houseID uint32) string {
+	switch {
+	case s.Config.AllowTwoSideInteractionAuction:
+		return "1 = 1"
+	case houseID == auctionHouseAlliance, houseID == auctionHouseHorde:
+		return fmt.Sprintf("ah.houseid = %d", houseID)
+	}
+	return fmt.Sprintf("ah.houseid NOT IN (%d, %d)", auctionHouseAlliance, auctionHouseHorde)
+}
+
+// fireAuctionEvent dispatches one auction server event (26-29) with the
+// prologue gates of ServerHooks.cpp: the owner must be online and the item
+// must resolve. Handlers receive the Lua player and item objects.
+func (s *Server) fireAuctionEvent(ctx context.Context, event int, a auctionRecord) {
+	if s.Features == nil || s.Features.Scripts == nil {
+		return
+	}
+	ownerSession := s.findSessionByGUID(a.Owner)
+	if ownerSession == nil {
+		return
+	}
+	owner := ownerSession.luaPlayer()
+	if owner == nil {
+		return
+	}
+	item := ownerSession.sessionLuaItem(ctx, a.ItemGUID)
+	if item == nil {
+		return
+	}
+	_, _ = s.Features.Scripts.TriggerServerEvent(ctx, event, a.ID, owner, item, uint32(a.ExpireTime), a.Buyout, a.StartBid, a.Bid, uint32(a.Bidder))
+}
+
+// loadAuctions mirrors AuctionHouseMgr::LoadAuctionItems/LoadAuctions
+// (AuctionHouseMgr.cpp:302-405): auctions with an unknown house or without a
+// known item are deleted, and new auction ids continue after the highest one.
+func (s *Server) loadAuctions(ctx context.Context) {
+	if s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return
+	}
+	s.auctionMu.Lock()
+	defer s.auctionMu.Unlock()
+	changes, houses, templates := &auctionChanges{}, make(map[uint32]bool), make(map[uint32]bool)
+	auctions := s.scanAuctions(ctx, "1 = 1")
+	for _, a := range auctions {
+		s.auctionNextID = max(s.auctionNextID, a.ID+1)
+		valid, known := houses[a.HouseID]
+		if !known {
+			_, valid = s.auctionHouseRates(a.HouseID)
+			valid = valid || s.Data == nil
+			houses[a.HouseID] = valid
+		}
+		if !valid {
+			if s.Logger != nil {
+				s.Logger.Error("auction has invalid house id", "auction", a.ID, "house", a.HouseID)
+			}
+			changes.deleteAuction(a.ID)
+			continue
+		}
+		if a.HasItem {
+			if valid, known = templates[a.ItemEntry]; !known {
+				var entry uint32
+				valid = s.WorldStore == nil || s.WorldStore.DB == nil || s.WorldStore.DB.QueryRowContext(ctx, "SELECT entry FROM item_template WHERE entry = ?", a.ItemEntry).Scan(&entry) != sql.ErrNoRows
+				templates[a.ItemEntry] = valid
+			}
+		}
+		if !a.HasItem || !valid {
+			if s.Logger != nil {
+				s.Logger.Error("auction has not an existing item", "auction", a.ID, "item", a.ItemGUID)
+			}
+			changes.deleteAuction(a.ID)
+		}
+	}
+	if err := changes.commit(ctx, s.CharactersStore); err != nil && s.Logger != nil {
+		s.Logger.Error("invalid auctions not deleted", "error", err)
+	}
+	s.auctionNextID = max(s.auctionNextID, 1)
+	if s.Logger != nil {
+		s.Logger.Info("loaded auctions", "count", len(auctions)-len(changes.statements)/2)
+	}
+}
+
+// generateAuctionID mirrors ObjectMgr::GenerateAuctionID (ObjectMgr.cpp:7346-7354); the caller holds auctionMu.
+func (s *Server) generateAuctionID(ctx context.Context) uint32 {
+	if s.auctionNextID == 0 {
+		_ = s.CharactersStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) + 1 FROM auctionhouse").Scan(&s.auctionNextID)
+	}
+	if s.auctionNextID >= 0xFFFFFFFE {
+		if s.Logger != nil {
+			s.Logger.Error("auction ids overflow, cannot create new auctions")
+		}
+		return 0
+	}
+	id := s.auctionNextID
+	s.auctionNextID++
+	return id
+}
+
+// runAuctionLoop runs the pending deposits every 250 ms and the expired
+// auctions every minute (World.cpp:2102-2103).
+func (s *Server) runAuctionLoop(ctx context.Context) {
+	ticker := time.NewTicker(auctionPendingInterval)
+	defer ticker.Stop()
+	last, elapsed := time.Now(), time.Duration(0)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case now := <-ticker.C:
+			if jobTimerPassed(&elapsed, now.Sub(last), auctionUpdateInterval) {
+				s.updateAuctions(ctx)
+			}
+			last = now
+			s.updatePendingAuctions(ctx)
+		}
+	}
+}
+
+// updateAuctions mirrors AuctionHouseObject::Update
+// (AuctionHouseMgr.cpp:612-672): auctions that end before the next update are
+// returned to the owner or sold to the highest bidder, in one transaction.
+func (s *Server) updateAuctions(ctx context.Context) {
+	if s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return
+	}
+	now := time.Now().Unix()
+	s.auctionGetAllMu.Lock()
+	for key, throttleTime := range s.auctionGetAllThrottle {
+		if throttleTime <= now {
+			delete(s.auctionGetAllThrottle, key)
+		}
+	}
+	s.auctionGetAllMu.Unlock()
+	s.auctionMu.Lock()
+	changes := &auctionChanges{}
+	for _, a := range s.scanAuctions(ctx, "ah.time <= ?", now+int64(auctionUpdateInterval/time.Second)) {
+		if a.Bidder == 0 && a.Bid == 0 {
+			s.sendAuctionExpiredMail(ctx, changes, &a)
+			changes.then(func() { s.fireAuctionEvent(ctx, scripting.ServerEventAuctionExpire, a) })
+		} else {
+			s.sendAuctionSuccessfulMail(ctx, changes, &a)
+			s.sendAuctionWonMail(ctx, changes, &a)
+			changes.then(func() { s.fireAuctionEvent(ctx, scripting.ServerEventAuctionSuccessful, a) })
+		}
+		changes.deleteAuction(a.ID)
+		changes.then(func() { s.fireAuctionEvent(ctx, scripting.ServerEventAuctionRemove, a) })
+	}
+	err := changes.commit(ctx, s.CharactersStore)
+	s.auctionMu.Unlock()
+	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Error("expired auctions not settled", "error", err)
+		}
+		return
+	}
+	for _, f := range changes.after {
+		f()
+	}
+}
+
+// pendingAuctionAffordable mirrors the money check of AuctionHouseMgr::PendingAuctionAdd
+// (AuctionHouseMgr.cpp:426-453): the player must afford all queued deposits.
+func (s *Server) pendingAuctionAffordable(guid uint64, money, deposit uint32) bool {
+	pending := s.pendingAuctions[guid]
+	if pending == nil {
+		return true
+	}
+	total := uint64(deposit)
+	for _, auction := range pending.auctions {
+		total += uint64(auction.deposit)
+	}
+	return uint64(money) >= total
+}
+
+// updatePendingAuctions mirrors AuctionHouseMgr::UpdatePendingAuctions
+// (AuctionHouseMgr.cpp:505-553): once a pass adds no auction the deposits are
+// charged together; unpaid auctions expire at once.
+func (s *Server) updatePendingAuctions(ctx context.Context) {
+	s.auctionMu.Lock()
+	if len(s.pendingAuctions) == 0 {
+		s.auctionMu.Unlock()
+		return
+	}
+	changes, now := &auctionChanges{}, time.Now().Unix()
+	var settled []uint64
+	for guid, pending := range s.pendingAuctions {
+		owner, unpaid := s.findSessionByGUID(guid), pending.auctions
+		if owner != nil && owner.player != nil {
+			if len(pending.auctions) != pending.seen {
+				pending.seen = len(pending.auctions)
+				continue
+			}
+			total, paid := uint32(0), 0
+			for paid < len(unpaid) && uint64(owner.player.Money) >= uint64(total)+uint64(unpaid[paid].deposit) {
+				total += unpaid[paid].deposit
+				paid++
+			}
+			unpaid = unpaid[paid:]
+			if total != 0 {
+				owner.chargeAuctionMoney(ctx, changes, total)
+			}
+		} else if s.Logger != nil {
+			s.Logger.Warn("auction owner was offline, unable to retrieve deposit", "guid", guid)
+		}
+		for _, auction := range unpaid {
+			changes.exec("UPDATE auctionhouse SET time = ? WHERE id = ?", now, auction.id)
+		}
+		settled = append(settled, guid)
+	}
+	changes.saved = func() {
+		for _, guid := range settled {
+			delete(s.pendingAuctions, guid)
+		}
+	}
+	err := changes.commit(ctx, s.CharactersStore)
+	s.auctionMu.Unlock()
+	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Error("auction deposits not saved", "error", err)
+		}
+		return
+	}
+	for _, f := range changes.after {
+		f()
+	}
+}
+
+// deleteAuction mirrors AuctionEntry::DeleteFromDB (AuctionHouseMgr.cpp:886-896).
+func (c *auctionChanges) deleteAuction(auctionID uint32) {
+	c.add("CHAR_DEL_AUCTION", auctionID)
+	c.add("CHAR_DEL_AUCTION_BIDDERS", auctionID)
+}
+
+// deleteItem mirrors Item::SaveToDB of a removed item (Item.cpp:404-425).
+func (c *auctionChanges) deleteItem(a *auctionRecord) {
+	c.add("CHAR_DEL_ITEM_INSTANCE", a.ItemGUID)
+	if a.ItemFlags&itemInstanceFlagWrapped != 0 {
+		c.add("CHAR_DEL_GIFT", a.ItemGUID)
+	}
+}
+
+// addAuctionMail mirrors MailDraft::SendMailTo for an auction sender
+// (Mail.cpp:181-289): the sender is the auction's house, and a mail without
+// item and money expires after the mail delivery delay.
+func (s *Server) addAuctionMail(ctx context.Context, changes *auctionChanges, a *auctionRecord, receiver uint64, response uint32, body string, money uint32, withItem bool, deliverDelay int64) {
+	mailID, now := s.generateMailID(), time.Now().Unix()
+	deliverTime := now + deliverDelay
+	expireTime := deliverTime + 30*86400
+	if !withItem && money == 0 {
+		expireTime = deliverTime + int64(s.Config.MailDeliveryDelay)
+	}
+	changes.add("CHAR_INS_MAIL", mailID, mailAuctionType, mailStationeryAuction, 0, a.HouseID, receiver, auctionMailSubject(a, response), body, withItem, expireTime, deliverTime, money, 0, 4)
+	if withItem {
+		changes.add("CHAR_INS_MAIL_ITEM", mailID, a.ItemGUID, receiver)
+	}
+	changes.then(func() {
+		target := s.findSessionByGUID(receiver)
+		if target == nil {
+			return
+		}
+		target.loadMailState(ctx)
+		if deliverDelay <= 0 {
+			target.sendNewMailNotification(ctx)
+		}
+	})
+}
+
+// sendAuctionWonMail mirrors AuctionHouseMgr::SendAuctionWonMail (AuctionHouseMgr.cpp:121-188).
+func (s *Server) sendAuctionWonMail(ctx context.Context, changes *auctionChanges, a *auctionRecord) {
+	if !a.HasItem {
+		return
+	}
+	bidderName, bidderAccount := s.auctionCharacter(ctx, a.Bidder)
+	if a.Flags&auctionFlagGMLogBuyer != 0 {
+		ownerName, ownerAccount := s.auctionCharacter(ctx, a.Owner)
+		if bidderName == "" {
+			bidderName = s.trinityString(ctx, langUnknown)
+		}
+		if ownerName == "" {
+			ownerName = s.trinityString(ctx, langUnknown)
+		}
+		s.logGMTrade(fmt.Sprintf("GM %s (Account: %d) won item in auction: %s (Entry: %d Count: %d) and pay money: %d. Original owner %s (Account: %d)",
+			bidderName, bidderAccount, s.auctionItemName(ctx, a.ItemEntry), a.ItemEntry, a.ItemCount, a.Bid, ownerName, ownerAccount))
+	}
+	if bidderAccount == 0 {
+		changes.deleteItem(a)
+		return
+	}
+	changes.add("CHAR_UPD_ITEM_OWNER", a.Bidder, a.ItemGUID)
+	changes.add("CHAR_UPD_GIFT_OWNER", a.Bidder, a.ItemGUID)
+	houseID, auctionID, bidder, itemEntry := a.HouseID, a.ID, a.Bidder, a.ItemEntry
+	changes.then(func() {
+		if target := s.findSessionByGUID(bidder); target != nil {
+			target.sendAuctionBidderNotification(houseID, auctionID, bidder, 0, 0, itemEntry)
+			target.updateAchievementCriteria(criteriaTypeWonAuctions, 0, 1)
+		}
+	})
+	s.addAuctionMail(ctx, changes, a, a.Bidder, auctionWon, fmt.Sprintf("%X:%d:%d", a.Owner, a.Bid, a.Buyout), 0, true, 0)
+}
+
+// sendAuctionSalePendingMail mirrors AuctionHouseMgr::SendAuctionSalePendingMail (AuctionHouseMgr.cpp:190-209).
+func (s *Server) sendAuctionSalePendingMail(ctx context.Context, changes *auctionChanges, a *auctionRecord) {
+	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 {
+		return
+	}
+	delay := int64(s.Config.MailDeliveryDelay)
+	body := fmt.Sprintf("%X:%d:%d:%d:%d:%d:%d", a.Bidder, a.Bid, a.Buyout, a.Deposit, s.auctionCut(a), delay, protocol.PackTime(time.Now().Add(time.Duration(delay)*time.Second)))
+	s.addAuctionMail(ctx, changes, a, a.Owner, auctionSalePending, body, 0, false, 0)
+}
+
+// sendAuctionSuccessfulMail mirrors AuctionHouseMgr::SendAuctionSuccessfulMail (AuctionHouseMgr.cpp:212-236).
+func (s *Server) sendAuctionSuccessfulMail(ctx context.Context, changes *auctionChanges, a *auctionRecord) {
+	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 {
+		return
+	}
+	cut := s.auctionCut(a)
+	profit := a.Bid + a.Deposit - cut
+	owner, auctionID, bid, itemEntry := a.Owner, a.ID, a.Bid, a.ItemEntry
+	changes.then(func() {
+		if target := s.findSessionByGUID(owner); target != nil {
+			target.updateAchievementCriteria(criteriaTypeGoldEarnedAuctions, 0, profit)
+			target.setAchievementCriteria(criteriaTypeHighestAuctionSold, 0, bid)
+			target.sendAuctionOwnerNotification(auctionID, bid, itemEntry)
+		}
+	})
+	s.addAuctionMail(ctx, changes, a, a.Owner, auctionSuccessful, fmt.Sprintf("%X:%d:%d:%d:%d", a.Bidder, a.Bid, a.Buyout, a.Deposit, cut), profit, false, int64(s.Config.MailDeliveryDelay))
+}
+
+// sendAuctionExpiredMail mirrors AuctionHouseMgr::SendAuctionExpiredMail (AuctionHouseMgr.cpp:239-265).
+func (s *Server) sendAuctionExpiredMail(ctx context.Context, changes *auctionChanges, a *auctionRecord) {
+	if !a.HasItem {
+		return
+	}
+	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 {
+		changes.deleteItem(a)
+		return
+	}
+	owner, auctionID, bid, itemEntry := a.Owner, a.ID, a.Bid, a.ItemEntry
+	changes.then(func() {
+		if target := s.findSessionByGUID(owner); target != nil {
+			target.sendAuctionOwnerNotification(auctionID, bid, itemEntry)
+		}
+	})
+	s.addAuctionMail(ctx, changes, a, a.Owner, auctionExpired, "", 0, true, 0)
+}
+
+// sendAuctionOutbiddedMail mirrors AuctionHouseMgr::SendAuctionOutbiddedMail (AuctionHouseMgr.cpp:268-287); the record still holds the old bid.
+func (s *Server) sendAuctionOutbiddedMail(ctx context.Context, changes *auctionChanges, a *auctionRecord, newPrice uint32, newBidder uint64) {
+	if _, account := s.auctionCharacter(ctx, a.Bidder); account == 0 {
+		return
+	}
+	houseID, auctionID, oldBidder, outBid, itemEntry := a.HouseID, a.ID, a.Bidder, auctionOutBid(a.Bid), a.ItemEntry
+	changes.then(func() {
+		if target := s.findSessionByGUID(oldBidder); target != nil {
+			target.sendAuctionBidderNotification(houseID, auctionID, newBidder, newPrice, outBid, itemEntry)
+		}
+	})
+	s.addAuctionMail(ctx, changes, a, a.Bidder, auctionOutbidded, "", a.Bid, false, 0)
+}
+
+func (s *Server) logGMTrade(message string) {
+	if s.Logger != nil {
+		s.Logger.Info(message, "log", "commands.gm")
+	}
+}
+
+func (s *Server) auctionItemName(ctx context.Context, entry uint32) (name string) {
+	if s.WorldStore != nil && s.WorldStore.DB != nil {
+		_ = s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(name, '') FROM item_template WHERE entry = ?", entry).Scan(&name)
+	}
+	return name
 }
 
 // sendAuctionHelloPacket ports WorldSession::SendAuctionHello
-// (AuctionHouseHandler.cpp:59-75): below CONFIG_AUCTION_LEVEL_REQ
-// ("LevelReq.Auction", default 1, World.cpp:683) the LANG_AUCTION_REQ (6607)
-// notification fires and the window never opens. The wire layout is the
-// auctioneer GUID, the auction-house id u32, then the enabled byte; the
-// house id is the auctioneer's house-entry lookup
-// (GetAuctionHouseEntry(unit->GetFaction()), :67). (The feign-death strip
-// has no Go model.)
+// (AuctionHouseHandler.cpp:59-75): below "LevelReq.Auction" only the
+// LANG_AUCTION_REQ notification is sent.
 func (s *session) sendAuctionHelloPacket(ctx context.Context, guid uint64) {
-	auctionLevelReq := uint32(1)
-	if s.server != nil {
-		auctionLevelReq = s.server.Config.AuctionLevelReq
+	if s.player == nil || s.server == nil {
+		return
 	}
-	if s.player == nil || uint32(s.player.Level) < auctionLevelReq {
-		s.sendNotification(fmt.Sprintf("You must reach level %d to use the auction house.", auctionLevelReq))
+	if uint32(s.player.Level) < s.server.Config.AuctionLevelReq {
+		s.sendNotification(s.server.trinityString(ctx, langAuctionReq, s.server.Config.AuctionLevelReq))
+		return
+	}
+	houseID := s.auctionHouseForAuctioneer(ctx, guid)
+	if _, found := s.server.auctionHouseRates(houseID); !found {
 		return
 	}
 	packet := protocol.NewBuffer(13)
 	packet.WriteU64(guid)
-	packet.WriteU32(s.auctionHouseForAuctioneer(ctx, guid))
+	packet.WriteU32(houseID)
 	packet.WriteU8(1) // Enabled
 	_ = s.write(uint16(protocol.OpcodeMSG_AUCTION_HELLO), packet.Bytes(), true)
 }
 
 func (s *session) handleAuctionHello(ctx context.Context, payload []byte) bool {
-	if !s.playerLoaded || s.player == nil || len(payload) < 1 {
+	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	s.expireAuctions(ctx)
-	reader := protocol.NewReader(payload)
-	// CMSG_AUCTION_HELLO carries the auctioneer as a raw 8-byte GUID
-	// (AuctionHouseHandler.cpp:42: recvData >> guid — ByteBuffer's
-	// operator>>(ObjectGuid&) reads a raw uint64, not a packed GUID).
-	guid, err := reader.ReadU64()
+	guid, err := protocol.NewReader(payload).ReadU64()
 	if err != nil {
 		return true // truncation: drop, never close (WorldSession.cpp:427-432)
 	}
 	if !s.canInteractWithNPC(ctx, guid, uint64(unitNPCFlagAuctioneer)) {
 		return true
 	}
-	// AuctionHouseHandler.cpp:52-53 — interacting with the auctioneer strips a faked death.
 	s.removeFakeDeath()
-	// C++ WorldSession::SendAuctionHello (AuctionHouseHandler.cpp:57-66): the
-	// level gate and packet layout live in sendAuctionHelloPacket; the
-	// gossip select arm and the gossip-hello auctioneer fallthrough route
-	// through the same helper.
 	s.sendAuctionHelloPacket(ctx, guid)
 	s.debug("auction hello handled", "account", s.accountName, "auctioneer", guid)
 	return true
 }
 
-// auctionSearchName is the listed name BuildListAuctionItems searches: the template name plus the random suffix (AuctionHouseMgr.cpp:776-815).
+// auctionSearchName is the listed name BuildListAuctionItems searches: the
+// template name plus the random suffix (AuctionHouseMgr.cpp:776-815).
 func (s *Server) auctionSearchName(name string, randomProperty int32) string {
 	if name == "" || randomProperty == 0 || s.Data == nil {
 		return name
@@ -324,18 +757,26 @@ func (s *Server) auctionSearchName(name string, randomProperty int32) string {
 	return name + " " + suffix
 }
 
+// auctionLocalItemName is the item name of the session locale, or the given one (ObjectMgr::GetLocaleString).
+func (s *session) auctionLocalItemName(ctx context.Context, entry uint32, name string) string {
+	if name == "" || s.locale == 0 || int(s.locale) >= len(localeNames) {
+		return name
+	}
+	var local sql.NullString
+	if s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Name FROM item_template_locale WHERE ID = ? AND locale = ?", entry, localeNames[s.locale]).Scan(&local) == nil && local.String != "" {
+		return local.String
+	}
+	return name
+}
+
 func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	s.expireAuctions(ctx)
+	// AuctionHouseHandler.cpp:747-761 — the whole packet is read before the
+	// NPC check; any short read drops the packet without a result.
 	reader := protocol.NewReader(payload)
-	// AuctionHouseHandler.cpp:747-761 — C++ reads the whole packet (GUID,
-	// listfrom, name, filters, getAll, unkCnt trailer) before the NPC
-	// interact check; any short read throws and the handler drops silently
-	// with no result packet. Error-checked reads reproduce that exactly —
-	// there are no defaults for missing fields.
-	auctioneer, err := reader.ReadU64() // Raw 8-byte NPC GUID
+	auctioneer, err := reader.ReadU64()
 	if err != nil {
 		return true
 	}
@@ -347,40 +788,24 @@ func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bo
 	if err != nil {
 		return true
 	}
-	var levelMin, levelMax, usable, getAll uint8
-	var auctionSlotID, auctionMainCategory, auctionSubCategory, quality uint32 = 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF
-	if levelMin, err = reader.ReadU8(); err != nil {
-		return true
-	}
-	if levelMax, err = reader.ReadU8(); err != nil {
-		return true
-	}
-	if auctionSlotID, err = reader.ReadU32(); err != nil {
-		return true
-	}
-	if auctionMainCategory, err = reader.ReadU32(); err != nil {
-		return true
-	}
-	if auctionSubCategory, err = reader.ReadU32(); err != nil {
-		return true
-	}
-	if quality, err = reader.ReadU32(); err != nil {
-		return true
-	}
-	if usable, err = reader.ReadU8(); err != nil {
-		return true
-	}
-	if getAll, err = reader.ReadU8(); err != nil {
-		return true
-	}
-	unkCnt, err := reader.ReadU8()
-	if err != nil {
-		return true
-	}
-	for i := uint8(0); i < unkCnt; i++ {
-		if _, err = reader.ReadU8(); err != nil {
+	var levelMin, levelMax, usable, getAll, unkCnt uint8
+	var auctionSlotID, auctionMainCategory, auctionSubCategory, quality uint32
+	for _, field := range []*uint8{&levelMin, &levelMax} {
+		if *field, err = reader.ReadU8(); err != nil {
 			return true
 		}
+	}
+	for _, field := range []*uint32{&auctionSlotID, &auctionMainCategory, &auctionSubCategory, &quality} {
+		if *field, err = reader.ReadU32(); err != nil {
+			return true
+		}
+	}
+	for _, field := range []*uint8{&usable, &getAll, &unkCnt} {
+		if *field, err = reader.ReadU8(); err != nil {
+			return true
+		}
+	}
+	for i := 0; i < int(unkCnt)*2; i++ {
 		if _, err = reader.ReadU8(); err != nil {
 			return true
 		}
@@ -388,58 +813,29 @@ func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bo
 	if !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
 		return true
 	}
-	// AuctionHouseHandler.cpp:781-782 — remove fake death after the interact check.
 	s.removeFakeDeath()
-	// C++ HandleAuctionListItems (AuctionHouseHandler.cpp:784) lists from
-	// the auctioneer's house map (GetAuctionsMap(creature->GetFaction())),
-	// so every scan below is scoped to that house.
-	houseID := s.auctionHouseForAuctioneer(ctx, auctioneer)
-
-	cdb := s.server.CharactersStore.DB
-	wdb := s.server.WorldStore.DB
-	if cdb == nil || wdb == nil {
+	if s.server.CharactersStore.DB == nil || s.server.WorldStore.DB == nil || !utf8.ValidString(searchedName) {
 		return true
 	}
+	houseID, now, cfg := s.auctionHouseForAuctioneer(ctx, auctioneer), time.Now().Unix(), s.server.Config
+	live := s.server.auctionHouseFilter(houseID) + " AND ah.time >= ? AND ii.guid IS NOT NULL"
 
-	now := time.Now().Unix()
-	cfg := s.server.Config
-
-	// C++ HandleAuctionListItems (AuctionHouseHandler.cpp:794-797): the
-	// searched name is converted with Utf8toWStr before any list work; an
-	// invalid UTF-8 name aborts the handler silently (no result packet).
-	if !utf8.ValidString(searchedName) {
-		return true
-	}
-
-	// C++ HandleAuctionListItems -> AuctionHouseObject::BuildListAuctionItems
-	// (AuctionHouseMgr.cpp:701-740): a getAll request scans the whole house,
-	// capped at MAX_GETALL_RETURN, skipping expired auctions and auctions
-	// whose item is gone; the scan is throttled per player by
-	// Auction.GetAllScanDelay (0 disables the branch, like C++ ignoring getAll
-	// when CONFIG_AUCTION_GETALL_DELAY == 0).
+	// BuildListAuctionItems (AuctionHouseMgr.cpp:711-735): a getAll request
+	// lists the whole house once per Auction.GetAllScanDelay; 0 disables it.
 	if getAll != 0 && cfg.AuctionGetAllDelay != 0 {
+		key := auctionScanKey{houseID, s.playerGUID}
 		s.server.auctionGetAllMu.Lock()
-		throttleTime, found := s.server.auctionGetAllThrottle[s.playerGUID]
-		if !found || throttleTime <= now {
-			s.server.auctionGetAllThrottle[s.playerGUID] = now + int64(cfg.AuctionGetAllDelay)
-			s.server.auctionGetAllMu.Unlock()
-			auctions := scanAuctionRows(ctx, cdb, `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
-				FROM auctionhouse AS ah
-				INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid
-				WHERE ah.houseid = ? AND ah.time >= ?
-				ORDER BY ah.id LIMIT ?`, houseID, now, maxGetAllReturn)
-			packet := protocol.NewBuffer(12 + len(auctions)*120)
-			packet.WriteU32(uint32(len(auctions)))
-			for _, a := range auctions {
-				writeAuctionInfo(packet, a)
-			}
-			packet.WriteU32(uint32(len(auctions)))
-			packet.WriteU32(uint32(cfg.AuctionSearchDelay))
-			_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_LIST_RESULT), packet.Bytes(), true)
-			s.debug("auction list items getall sent", "account", s.accountName, "count", len(auctions))
-			return true
+		allowed := s.server.auctionGetAllThrottle[key] <= now
+		if allowed {
+			s.server.auctionGetAllThrottle[key] = now + int64(cfg.AuctionGetAllDelay)
 		}
 		s.server.auctionGetAllMu.Unlock()
+		if allowed {
+			auctions := s.server.scanAuctions(ctx, live, now)
+			auctions = auctions[:min(len(auctions), maxGetAllReturn)]
+			s.sendAuctionList(ctx, uint16(protocol.OpcodeSMSG_AUCTION_LIST_RESULT), auctions, uint32(len(auctions)), uint32(cfg.AuctionSearchDelay))
+			return true
+		}
 	}
 
 	// AuctionHouseObject::BuildListAuctionItems (AuctionHouseMgr.cpp:737-835):
@@ -472,7 +868,7 @@ func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bo
 		filter("RequiredLevel <= ?", s.player.Level)
 	}
 	names := make(map[uint32]string)
-	rows, err := wdb.QueryContext(ctx, "SELECT entry, COALESCE(name, '') FROM item_template WHERE "+strings.Join(whereClauses, " AND "), args...)
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT entry, COALESCE(name, '') FROM item_template WHERE "+strings.Join(whereClauses, " AND "), args...)
 	if err != nil {
 		return true
 	}
@@ -484,15 +880,11 @@ func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bo
 		}
 	}
 	rows.Close()
-	usableEntries := make(map[uint32]bool)
+	usableEntries, localNames := make(map[uint32]bool), make(map[uint32]string)
 	search := strings.ToLower(searchedName)
 	var auctions []auctionRecord
 	var totalCount uint32
-	for _, auction := range scanAuctionRows(ctx, cdb, `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
-		FROM auctionhouse AS ah
-		INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid
-		WHERE ah.houseid = ? AND ah.time >= ?
-		ORDER BY ah.id`, houseID, now) {
+	for _, auction := range s.server.scanAuctions(ctx, live, now) {
 		name, matches := names[auction.ItemEntry]
 		if !matches {
 			continue
@@ -507,121 +899,93 @@ func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bo
 				continue
 			}
 		}
-		if search != "" && (name == "" || !strings.Contains(strings.ToLower(s.server.auctionSearchName(name, auction.RandomPropID)), search)) {
-			continue
+		if search != "" {
+			localName, known := localNames[auction.ItemEntry]
+			if !known {
+				localName = s.auctionLocalItemName(ctx, auction.ItemEntry, name)
+				localNames[auction.ItemEntry] = localName
+			}
+			if localName == "" || !strings.Contains(strings.ToLower(s.server.auctionSearchName(localName, auction.RandomPropID)), search) {
+				continue
+			}
 		}
 		if len(auctions) < 50 && totalCount >= listFrom {
 			auctions = append(auctions, auction)
 		}
 		totalCount++
 	}
-	packet := protocol.NewBuffer(12 + len(auctions)*120)
-	packet.WriteU32(uint32(len(auctions))) // Count
-	for _, a := range auctions {
-		writeAuctionInfo(packet, a)
-	}
-	packet.WriteU32(totalCount)                     // Total count
-	packet.WriteU32(uint32(cfg.AuctionSearchDelay)) // Auction.SearchDelay
-	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_LIST_RESULT), packet.Bytes(), true)
-	s.debug("auction list items sent", "account", s.accountName, "count", len(auctions), "total", totalCount)
+	s.sendAuctionList(ctx, uint16(protocol.OpcodeSMSG_AUCTION_LIST_RESULT), auctions, totalCount, uint32(cfg.AuctionSearchDelay))
 	return true
 }
 
 func (s *session) handleAuctionSellItem(ctx context.Context, payload []byte) bool {
-	if !s.playerLoaded || s.player == nil || len(payload) < 1 {
+	if !s.playerLoaded || s.player == nil {
 		return true
 	}
 	reader := protocol.NewReader(payload)
-	// Raw 8-byte auctioneer GUID (AuctionHouseHandler.cpp:122: recvData >> auctioneer).
-	// The NPC interact check sits AFTER the max-money gate in C++
-	// (AuctionHouseHandler.cpp:164-169), not up front — see below.
-	// AuctionHouseHandler.cpp:122: the auctioneer read throws on a short
-	// packet, so a 4-7 byte payload is silently dropped — the itemsCount
-	// read below must not run (and answer) on those bytes.
 	auctioneer, err := reader.ReadU64()
 	if err != nil {
 		return true // truncation: drop, never close
 	}
 	itemCount, err := reader.ReadU32()
 	if err != nil {
-		return true // truncation: drop, never close
-	}
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:132-138): more than
-	// MAX_AUCTION_ITEMS answers ERR_AUCTION_DATABASE_ERROR with auction id 0.
-	if itemCount > maxAuctionItems {
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionSellItem, errAuctionDatabaseError), true)
 		return true
+	}
+	sellFail := func(result uint32) bool {
+		s.sendAuctionCommandResult(0, auctionSellItem, result)
+		return true
+	}
+	if itemCount > maxAuctionItems {
+		return sellFail(errAuctionDatabaseError)
 	}
 	itemGUIDs := make([]int64, 0, itemCount)
 	stackCounts := make([]uint32, 0, itemCount)
 	for i := uint32(0); i < itemCount; i++ {
-		// Raw 8-byte item GUIDs (AuctionHouseHandler.cpp:139: recvData >> itemGUIDs[i]).
 		rawItemGUID, rerr := reader.ReadU64()
 		if rerr != nil {
-			return true // truncation: drop, never close
+			return true
 		}
 		itemGUID := int64(rawItemGUID & 0xFFFFFFFF)
 		if itemGUID == 0 {
 			itemGUID = int64(rawItemGUID)
 		}
 		stackCount, rerr := reader.ReadU32()
-		if rerr != nil {
-			return true // truncation: drop, never close
-		}
-		// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:144-150): a zero
-		// guid, a zero count, or a count above 1000 is silently dropped.
-		if itemGUID == 0 || stackCount == 0 || stackCount > 1000 {
+		// AuctionHouseHandler.cpp:144-150: a zero guid, a zero count, or a
+		// count above 1000 is silently dropped.
+		if rerr != nil || itemGUID == 0 || stackCount == 0 || stackCount > 1000 {
 			return true
 		}
 		itemGUIDs = append(itemGUIDs, itemGUID)
 		stackCounts = append(stackCounts, stackCount)
 	}
-	bid, _ := reader.ReadU32()
-	buyout, _ := reader.ReadU32()
-	etime, _ := reader.ReadU32() // minutes
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:154-155): a zero
-	// bid or zero duration is silently dropped.
+	var bid, buyout, etime uint32 // etime in minutes
+	for _, field := range []*uint32{&bid, &buyout, &etime} {
+		if *field, err = reader.ReadU32(); err != nil {
+			return true
+		}
+	}
 	if bid == 0 || etime == 0 {
 		return true
 	}
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:157-162): a bid or
-	// buyout above MAX_MONEY_AMOUNT answers ERR_AUCTION_DATABASE_ERROR.
 	if bid > maxMoneyAmount || buyout > maxMoneyAmount {
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionSellItem, errAuctionDatabaseError), true)
-		return true
+		return sellFail(errAuctionDatabaseError)
 	}
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:164-169): the NPC
-	// interact check fires here, AFTER the max-money gate — an over-limit
-	// bid answers ERR_AUCTION_DATABASE_ERROR even when the player is
-	// nowhere near an auctioneer. The house id on the new auction row is
-	// the auctioneer's house-entry lookup
-	// (GetAuctionHouseEntry(creature->GetFaction()), :171-177).
+	// The NPC check follows the money gate (AuctionHouseHandler.cpp:164-177).
 	if !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
 		return true
 	}
-	houseID := s.auctionHouseForAuctioneer(ctx, auctioneer)
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:175-184): the client
-	// duration is in minutes; only 12/24/48 hours are accepted, anything else
-	// is silently dropped.
-	switch etime {
-	case 720, 1440, 2880:
-	default:
+	house, found := s.server.auctionHouseRates(s.auctionHouseForAuctioneer(ctx, auctioneer))
+	if !found || etime != 720 && etime != 1440 && etime != 2880 {
 		return true
 	}
-	// AuctionHouseHandler.cpp:189-190 — the strip runs after the duration gate.
 	s.removeFakeDeath()
 	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
-		return true
-	}
-	sellFail := func(result uint32) bool {
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionSellItem, result), true)
+	if cdb == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return true
 	}
 	var itemEntry int64
 	var finalCount uint32
 	var tmplFlags int64
-	tmplFlagsOK := false
 	// Item::CloneItem (Item.cpp:1027-1042) clones items[0]: creator and
 	// gift-creator GUIDs, flags, and the random property id travel with it.
 	var cloneCreatorGUID, cloneGiftCreatorGUID int64
@@ -630,10 +994,7 @@ func (s *session) handleAuctionSellItem(ctx context.Context, payload []byte) boo
 	itemCounts := make([]int64, len(itemGUIDs))
 	for j, itemGUID := range itemGUIDs {
 		var entry, have, flags, duration, creatorGUID, giftCreatorGUID, randPropID int64
-		qerr := cdb.QueryRowContext(ctx, "SELECT itemEntry, count, flags, duration, COALESCE(creatorGuid, 0), COALESCE(giftCreatorGuid, 0), COALESCE(randomPropertyId, 0) FROM item_instance WHERE guid = ? AND owner_guid = ? LIMIT 1", itemGUID, s.playerGUID).Scan(&entry, &have, &flags, &duration, &creatorGUID, &giftCreatorGUID, &randPropID)
-		// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:199-204): a
-		// missing item answers ERR_AUCTION_ITEM_NOT_FOUND with auction id 0.
-		if qerr != nil {
+		if cdb.QueryRowContext(ctx, "SELECT itemEntry, count, flags, duration, COALESCE(creatorGuid, 0), COALESCE(giftCreatorGuid, 0), COALESCE(randomPropertyId, 0) FROM item_instance WHERE guid = ? AND owner_guid = ? LIMIT 1", itemGUID, s.playerGUID).Scan(&entry, &have, &flags, &duration, &creatorGUID, &giftCreatorGUID, &randPropID) != nil {
 			return sellFail(errAuctionItemNotFound)
 		}
 		if j == 0 {
@@ -642,43 +1003,22 @@ func (s *session) handleAuctionSellItem(ctx context.Context, payload []byte) boo
 			cloneGiftCreatorGUID = giftCreatorGUID
 			cloneRandPropID = int32(randPropID)
 			cloneSrcFlags = flags
-			// item->GetTemplate()->HasFlag(ITEM_FLAG_CONJURED)
-			// (AuctionHouseHandler.cpp:208, ITEM_FLAG_CONJURED = 0x2,
-			// ItemTemplate.h:153): all listed items share one entry, so one
-			// template lookup covers the loop — but the conjured gate
-			// evaluates per item, inside the loop, so a conjured item
-			// answers ERR_AUCTION_DATABASE_ERROR before a later missing
-			// item can answer ERR_AUCTION_ITEM_NOT_FOUND, exactly like
-			// C++.
-			if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-				_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Flags, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&tmplFlags)
-				tmplFlagsOK = true
-			}
+			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Flags, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&tmplFlags)
 		}
 		var listed int
-		// sAuctionMgr->GetAItem (AuctionHouseHandler.cpp:207): an item that is
-		// already on auction cannot be listed again.
 		alreadyListed := cdb.QueryRowContext(ctx, "SELECT 1 FROM auctionhouse WHERE itemguid = ? LIMIT 1", itemGUID).Scan(&listed) == nil
-		// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:207-212): an
-		// already-listed item, an item failing Item::CanBeTraded
-		// (soulbound term plus the common legs), a non-empty bag
-		// (Item::IsNotEmptyBag, via itemIsNonemptyBag), a conjured item,
-		// a temporary item, a short stack, or a mixed entry all answer
-		// ERR_AUCTION_DATABASE_ERROR with auction id 0.
-		if alreadyListed || flags&1 != 0 || !s.itemCanBeTradedCommonLegs(ctx, uint64(itemGUID)) || s.itemIsNonemptyBag(ctx, uint64(itemGUID)) || (tmplFlagsOK && tmplFlags&2 != 0) || duration != 0 || have < int64(stackCounts[j]) || entry != itemEntry {
+		// AuctionHouseHandler.cpp:207-212: an already-listed, untradable,
+		// non-empty-bag, conjured (0x2) or temporary item, a short stack or a
+		// mixed entry answers ERR_AUCTION_DATABASE_ERROR.
+		if alreadyListed || flags&1 != 0 || !s.itemCanBeTradedCommonLegs(ctx, uint64(itemGUID)) || s.itemIsNonemptyBag(ctx, uint64(itemGUID)) || tmplFlags&2 != 0 || duration != 0 || have < int64(stackCounts[j]) || entry != itemEntry {
 			return sellFail(errAuctionDatabaseError)
 		}
 		itemCounts[j] = have
 		finalCount += stackCounts[j]
 	}
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:218-222): a zero
-	// total count answers ERR_AUCTION_DATABASE_ERROR.
 	if finalCount == 0 {
 		return sellFail(errAuctionDatabaseError)
 	}
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:225-234): listing the
-	// same item guid twice is a cheat attempt and answers
-	// ERR_AUCTION_DATABASE_ERROR.
 	seenGUID := make(map[int64]struct{}, len(itemGUIDs))
 	for _, itemGUID := range itemGUIDs {
 		if _, dup := seenGUID[itemGUID]; dup {
@@ -686,852 +1026,295 @@ func (s *session) handleAuctionSellItem(ctx context.Context, payload []byte) boo
 		}
 		seenGUID[itemGUID] = struct{}{}
 	}
-	// Item::GetMaxStackCount (Item.h:119) via
 	// ItemTemplate::GetMaxStackSize (ItemTemplate.h:686-689): a stackable of
 	// 2147483647 or <= 0 means effectively uncapped.
-	var stackable int64 = 1
-	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1) FROM item_template WHERE entry = ?", itemEntry).Scan(&stackable)
-	}
-	maxStack := stackable
-	if stackable == 2147483647 || stackable <= 0 {
+	var maxStack, sellPrice int64 = 1, 0
+	_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(stackable, 1), COALESCE(SellPrice, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&maxStack, &sellPrice)
+	if maxStack == 2147483647 || maxStack <= 0 {
 		maxStack = 0x7FFFFFFF - 1
 	}
 	if maxStack < int64(finalCount) {
 		return sellFail(errAuctionDatabaseError)
 	}
-
-	var sellPrice int64
-	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SellPrice, 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&sellPrice)
-	}
-	// C++ HandleAuctionSellItem passes etime in seconds to GetAuctionDeposit
-	// (AuctionHouseHandler.cpp:257); C++ timeHr is (((time/60)/60)/12), and
-	// Go's etime is in minutes, so (etime/60)/12 evaluates identically on the
-	// 720/1440/2880 minutes the switch above accepts.
-	timeHr := (etime / 60) / 12
-	deposit := auctionDeposit(sellPrice, timeHr, finalCount, s.server.Config.AuctionDepositRate)
-
+	deposit := auctionDeposit(sellPrice, house.DepositRate, etime/720, finalCount, s.server.Config.AuctionDepositRate)
 	if s.player.Money < deposit {
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionSellItem, errAuctionNotEnoughMoney), true)
-		return true
+		return sellFail(errAuctionNotEnoughMoney)
 	}
-	auctionItemGUID := itemGUIDs[0]
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:296-341): a single
-	// item sold whole is moved onto the auction; otherwise the stacks are
-	// cloned into one merged item (AuctionHouseHandler.cpp:343-425).
-	if itemCount != 1 || itemCounts[0] != int64(stackCounts[0]) {
-		newGUID := int64(s.server.generateItemGUID())
-		if newGUID <= 0 {
-			return sellFail(errAuctionDatabaseError)
-		}
-		// Item::CloneItem (Item.cpp:1027-1042) copies the source's remaining
-		// ITEM_FIELD_DURATION onto the merged stack — not the template's —
-		// along with its creator/gift-creator GUIDs, its flags with the
-		// refundable and BoP-tradeable bits cleared, and its random property
-		// id. Enchantments are not copied: CloneItem only re-applies the
-		// random-property ones, materialized into the column here (the
-		// enchantments column is NOT NULL with no default).
-		// Duration is 0 here — the duration gate above rejects any item with
-		// a remaining duration.
-		var auctionDuration int64
-		_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(duration, 0) FROM item_instance WHERE guid = ?", auctionItemGUID).Scan(&auctionDuration)
-		cloneFlags := cloneSrcFlags &^ int64(itemInstanceFlagRefundable|itemInstanceFlagBOPTradeable)
-		_, cloneCharges, cloneDurability := s.server.itemTemplateCreateSeed(ctx, uint32(itemEntry))
-		cloneEnchantments := s.server.randomPropertyEnchantments(cloneRandPropID)
-		if cloneEnchantments == "" {
-			cloneRandPropID = 0
-			cloneEnchantments = strings.Repeat("0 ", 36)
-		}
-		if _, err = cdb.ExecContext(ctx, "INSERT INTO item_instance (guid, itemEntry, owner_guid, creatorGuid, giftCreatorGuid, count, duration, charges, flags, enchantments, randomPropertyId, durability, playedTime, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '')", newGUID, itemEntry, s.playerGUID, cloneCreatorGUID, cloneGiftCreatorGUID, finalCount, auctionDuration, cloneCharges, cloneFlags, cloneEnchantments, cloneRandPropID, cloneDurability); err != nil {
-			return sellFail(errAuctionDatabaseError)
-		}
-		for j, itemGUID := range itemGUIDs {
-			if itemCounts[j] == int64(stackCounts[j]) {
-				_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", itemGUID)
-				_, _ = cdb.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", itemGUID)
-				_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", s.playerGUID, itemGUID)
-				s.despawnItem(uint64(itemGUID))
-			} else {
-				_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET count = count - ? WHERE guid = ?", stackCounts[j], itemGUID)
+	// AuctionHouseHandler.cpp:264-294: the stored house is the one of the
+	// auctioneer's spawn template, and an auctioneer without spawn data fails.
+	houseID := auctionHouseNeutral
+	if !s.server.Config.AllowTwoSideInteractionAuction {
+		faction, spawned := s.server.auctioneerSpawnFaction(ctx, auctioneer)
+		if !spawned {
+			if s.server.Logger != nil {
+				s.server.Logger.Error("data for auctioneer not found", "auctioneer", auctioneer)
 			}
-			// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:405) fires
-			// Player::ItemRemovedQuestCheck explicitly for each
-			// partially-consumed stack, and Player::MoveItemFromInventory
-			// (Player.cpp:12586-12597) fires it for every moved stack — so
-			// every listed stack fires with its listed count.
-			s.adjustQuestItemCount(ctx, uint32(itemEntry), stackCounts[j], false)
+			return sellFail(errAuctionDatabaseError)
 		}
-		auctionItemGUID = newGUID
-	} else {
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", s.playerGUID, auctionItemGUID)
-		s.despawnItem(uint64(auctionItemGUID))
-		// Player::MoveItemFromInventory (Player.cpp:12586-12597) fires
-		// Player::ItemRemovedQuestCheck(entry, count) on the moved item —
-		// the whole-item path (AuctionHouseHandler.cpp:320) is not exempt.
-		s.adjustQuestItemCount(ctx, uint32(itemEntry), stackCounts[0], false)
-		// Player::MoveItemFromInventory (Player.cpp:12588-12595): posting to
-		// the auction runs Item::SetNotRefundable — flag cleared, refund row
-		// deleted.
-		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET flags = flags & ? WHERE guid = ?", ^int64(itemInstanceFlagRefundable), auctionItemGUID)
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM item_refund_instance WHERE item_guid = ?", auctionItemGUID)
+		houseID = s.server.auctionHouseForFaction(faction)
 	}
-	now := time.Now().Unix()
-	// C++ HandleAuctionSellItem (AuctionHouseHandler.cpp:254): auctionTime =
-	// uint32(etime_seconds * Rate.Auction.Time); the auction's expire time is
-	// the current time plus that scaled duration. Go's etime is in minutes.
-	auctionTime := uint32(float32(etime*60) * float32(s.server.Config.AuctionTimeRate))
-	expire := now + int64(auctionTime)
-	var nextID int64
-	_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) + 1 FROM auctionhouse").Scan(&nextID)
-	// C++ AuctionEntry::SaveToDB (AuctionHouseMgr.cpp:899-912): the auction
-	// row carries no item columns — entry and count resolve from the
-	// item_instance join (CHAR_SEL_AUCTIONS); Flags starts at
-	// AUCTION_ENTRY_FLAG_NONE. Column order matches the C++ bind order:
-	// Id, houseId, itemGUIDLow, owner, buyout, expire_time, bidder, bid,
-	// startbid, deposit, Flags.
-	if _, err = cdb.ExecContext(ctx, `INSERT INTO auctionhouse (id, houseid, itemguid, itemowner, buyoutprice, time, buyguid, lastbid, startbid, deposit, Flags)
-		VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?, ?, 0)`, nextID, houseID, auctionItemGUID, s.playerGUID, buyout, expire, bid, deposit); err != nil {
-		return sellFail(errAuctionDatabaseError)
+	// A single item sold whole moves onto the auction; otherwise the stacks
+	// become one cloned item (AuctionHouseHandler.cpp:296-425).
+	whole := itemCount == 1 && itemCounts[0] == int64(stackCounts[0])
+	auctionItemGUID := itemGUIDs[0]
+	if !whole {
+		if auctionItemGUID = int64(s.server.generateItemGUID()); auctionItemGUID <= 0 {
+			return sellFail(errAuctionDatabaseError)
+		}
 	}
-	// C++ AuctionHouseObject::AddAuction (AuctionHouseMgr.cpp:598) fires
-	// OnAuctionAdd once the row persists; no bidder and no current bid
-	// exist yet at this point.
-	s.fireAuctionEvent(ctx, scripting.ServerEventAuctionAdd, auctionEventRecord{id: uint32(nextID), ownerGUID: s.playerGUID, itemGUID: uint64(auctionItemGUID), expireTime: uint32(expire), buyout: buyout, startBid: bid})
-	// The deposit is charged only once the auction row persists: charging
-	// it up front lost the deposit whenever the clone or auction insert
-	// failed afterward, while C++ holds every sell step in one transaction.
-	s.modifyPlayerMoney(ctx, -int32(deposit))
-	s.questMoneyChanged(ctx)
-	_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
-	s.updateAchievementCriteria(criteriaTypeCreateAuction, 0, 1)
-	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(uint32(nextID), auctionSellItem, errAuctionOK), true)
-	_ = s.sendInventoryItems(ctx)
-	s.sendPlayerMoneyUpdate()
-	s.sendPlayerUpdate()
-	s.debug("auction created", "account", s.accountName, "auction_id", nextID, "item", itemEntry, "deposit", deposit)
+	if s.commandAllowed(ctx, permissionLogGMTrade) {
+		s.server.logGMTrade(fmt.Sprintf("GM %s (Account: %d) create auction: %s (Entry: %d Count: %d)", s.player.Name, s.accountID, s.server.auctionItemName(ctx, uint32(itemEntry)), itemEntry, finalCount))
+	}
+	expire := time.Now().Unix() + int64(uint32(float32(etime*60)*float32(s.server.Config.AuctionTimeRate)))
+	s.changeAuctions(ctx, auctionSellItem, func(changes *auctionChanges) bool {
+		auctionID := s.server.generateAuctionID(ctx)
+		if auctionID == 0 {
+			return !sellFail(errAuctionDatabaseError)
+		}
+		if !s.server.pendingAuctionAffordable(s.playerGUID, s.player.Money, deposit) {
+			s.sendAuctionCommandResult(auctionID, auctionSellItem, errAuctionNotEnoughMoney)
+			return false
+		}
+		if whole {
+			// Player::MoveItemFromInventory (Player.cpp:12586-12597) clears the refund state.
+			changes.add("CHAR_DEL_CHAR_INVENTORY_BY_ITEM", auctionItemGUID)
+			changes.exec("UPDATE item_instance SET flags = flags & ? WHERE guid = ?", ^int64(itemInstanceFlagRefundable), auctionItemGUID)
+			changes.add("CHAR_DEL_ITEM_REFUND_INSTANCE", auctionItemGUID)
+		} else {
+			// Item::CloneItem (Item.cpp:1027-1042) starts from the template's
+			// charges and durability and re-applies the random property.
+			_, cloneCharges, cloneDurability := s.server.itemTemplateCreateSeed(ctx, uint32(itemEntry))
+			cloneEnchantments := s.server.randomPropertyEnchantments(cloneRandPropID)
+			if cloneEnchantments == "" {
+				cloneRandPropID = 0
+				cloneEnchantments = strings.Repeat("0 ", 36)
+			}
+			cloneFlags := cloneSrcFlags &^ int64(itemInstanceFlagRefundable|itemInstanceFlagBOPTradeable)
+			changes.add("CHAR_REP_ITEM_INSTANCE", itemEntry, s.playerGUID, cloneCreatorGUID, cloneGiftCreatorGUID, finalCount, 0, cloneCharges, cloneFlags, cloneEnchantments, cloneRandPropID, cloneDurability, 0, "", auctionItemGUID)
+			for j, itemGUID := range itemGUIDs {
+				if itemCounts[j] == int64(stackCounts[j]) {
+					changes.add("CHAR_DEL_CHAR_INVENTORY_BY_ITEM", itemGUID)
+					changes.add("CHAR_DEL_ITEM_INSTANCE", itemGUID)
+					changes.add("CHAR_DEL_ITEM_REFUND_INSTANCE", itemGUID)
+				} else {
+					changes.exec("UPDATE item_instance SET count = count - ? WHERE guid = ?", stackCounts[j], itemGUID)
+				}
+			}
+		}
+		changes.add("CHAR_INS_AUCTION", auctionID, houseID, auctionItemGUID, s.playerGUID, buyout, expire, 0, 0, bid, deposit, 0)
+		changes.saved = func() {
+			if s.server.pendingAuctions == nil {
+				s.server.pendingAuctions = make(map[uint64]*pendingAuctions)
+			}
+			pending := s.server.pendingAuctions[s.playerGUID]
+			if pending == nil {
+				pending = &pendingAuctions{}
+				s.server.pendingAuctions[s.playerGUID] = pending
+			}
+			pending.auctions = append(pending.auctions, pendingAuction{auctionID, deposit})
+		}
+		changes.then(func() {
+			s.server.fireAuctionEvent(ctx, scripting.ServerEventAuctionAdd, auctionRecord{ID: auctionID, Owner: s.playerGUID, ItemGUID: uint64(auctionItemGUID), ExpireTime: expire, Buyout: buyout, StartBid: bid})
+			for j, itemGUID := range itemGUIDs {
+				if itemCounts[j] == int64(stackCounts[j]) {
+					s.despawnItem(uint64(itemGUID))
+				}
+				s.adjustQuestItemCount(ctx, uint32(itemEntry), stackCounts[j], false)
+			}
+			_ = s.sendInventoryItems(ctx)
+			s.sendPlayerUpdate()
+			s.sendAuctionCommandResult(auctionID, auctionSellItem, errAuctionOK)
+			s.updateAchievementCriteria(criteriaTypeCreateAuction, 0, 1)
+			s.debug("auction created", "account", s.accountName, "auction_id", auctionID, "item", itemEntry, "deposit", deposit)
+		})
+		return true
+	})
 	return true
 }
 
 func (s *session) handleAuctionPlaceBid(ctx context.Context, payload []byte) bool {
-	if !s.playerLoaded || s.player == nil || len(payload) < 1 {
+	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	// C++ AuctionHouseObject::Update runs on the world tick and prunes
-	// expired auctions from the in-memory map, so the bid lookup can never
-	// hit one; the Go model sweeps on handler entry instead, so the sweep
-	// runs here too before the auction row is read.
-	s.expireAuctions(ctx)
 	reader := protocol.NewReader(payload)
-	// Raw 8-byte auctioneer GUID (AuctionHouseHandler.cpp:432: recvData >> auctioneer).
-	auctioneer, _ := reader.ReadU64()
+	auctioneer, err := reader.ReadU64()
+	if err != nil {
+		return true // truncation: drop, never close
+	}
 	auctionID, err := reader.ReadU32()
 	if err != nil {
-		return true // truncation: drop, never close
+		return true
 	}
 	price, err := reader.ReadU32()
-	if err != nil {
-		return true // truncation: drop, never close
-	}
-	// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:436): cheater guard,
-	// silently dropped.
-	if auctionID == 0 || price == 0 {
+	if err != nil || auctionID == 0 || price == 0 {
 		return true
 	}
 	if !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
 		return true
 	}
-	// AuctionHouseHandler.cpp:448-449 — remove fake death.
 	s.removeFakeDeath()
-	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
+	if s.server.CharactersStore.DB == nil {
 		return true
 	}
-	var itemGUID, itemEntry, ownerGUID, buyout, bidderGUID, lastBid, deposit, startBid, itemCount, houseID, itemRandomProp, expireTime int64
-	// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:451-453): the
-	// auction is looked up in the auctioneer's house map
-	// (GetAuctionsMap(creature->GetFaction())), so an auction from another
-	// house is not found here.
-	err = cdb.QueryRowContext(ctx, `SELECT ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.buyguid, ah.lastbid, ah.deposit, ah.startbid, ii.count, ah.houseid, COALESCE(ii.randomPropertyId, 0), ah.time
-		FROM auctionhouse AS ah
-		INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid
-		WHERE ah.id = ? AND ah.houseid = ? LIMIT 1`, auctionID, s.auctionHouseForAuctioneer(ctx, auctioneer)).Scan(&itemGUID, &itemEntry, &ownerGUID, &buyout, &bidderGUID, &lastBid, &deposit, &startBid, &itemCount, &houseID, &itemRandomProp, &expireTime)
-	if err != nil {
-		// C++ answers ERR_AUCTION_BID_OWN with a zero auction id when the
-		// auction is missing (AuctionHouseHandler.cpp:459).
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionPlaceBid, errAuctionCantBidOwn), true)
-		return true
-	}
-
-	// Player cannot bid on their own auction
-	if ownerGUID == int64(s.playerGUID) {
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionPlaceBid, errAuctionCantBidOwn), true)
-		return true
-	}
-
-	// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:462-470): the
-	// owner's offline characters on the same account cannot bid either.
-	if s.server.findSessionByGUID(uint64(ownerGUID)) == nil {
-		var ownerAccount uint32
-		if qerr := cdb.QueryRowContext(ctx, "SELECT account FROM characters WHERE guid = ?", ownerGUID).Scan(&ownerAccount); qerr == nil && ownerAccount == s.accountID {
-			_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionPlaceBid, errAuctionCantBidOwn), true)
-			return true
+	houseID := s.auctionHouseForAuctioneer(ctx, auctioneer)
+	logGMTrade := s.commandAllowed(ctx, permissionLogGMTrade)
+	s.changeAuctions(ctx, auctionPlaceBid, func(changes *auctionChanges) bool {
+		found := s.server.scanAuctions(ctx, "ah.id = ? AND "+s.server.auctionHouseFilter(houseID), auctionID)
+		if len(found) == 0 || found[0].Owner == s.playerGUID {
+			s.sendAuctionCommandResult(0, auctionPlaceBid, errAuctionCantBidOwn)
+			return false
 		}
-	}
-
-	// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:473): cheating,
-	// silently dropped.
-	if price <= uint32(lastBid) || price < uint32(startBid) {
-		return true
-	}
-
-	// Min increment check if not buyout (C++ AuctionHouseHandler.cpp:476-482),
-	// silently dropped — the client tests it.
-	isBuyout := buyout > 0 && price >= uint32(buyout)
-	if !isBuyout && price < uint32(lastBid)+auctionOutBid(uint32(lastBid)) {
-		return true
-	}
-
-	// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:484-489): the money
-	// check is on the full price and is silently dropped — the client tests it.
-	if s.player.Money < price {
-		return true
-	}
-
-	now := time.Now().Unix()
-	// C++ AuctionHouseMgr::SendAuctionSuccessfulMail (AuctionHouseMgr.cpp:230) passes
-	// CONFIG_MAIL_DELIVERY_DELAY as the successful-mail deliver_delay, and
-	// SendAuctionSalePendingMail (AuctionHouseMgr.cpp:199,203) reads the same config
-	// for the invoice body/timePacker fields (worldserver.conf "MailDeliveryDelay", default 3600).
-	mailDelay := int64(s.server.Config.MailDeliveryDelay)
-
-	// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:521,573): the
-	// highest-bid criterion records the price on a normal bid and the
-	// buyout on a buyout — never an over-bid above the buyout.
-	if isBuyout {
-		s.setAchievementCriteria(criteriaTypeHighestAuctionBid, 0, uint32(buyout))
-	} else {
-		s.setAchievementCriteria(criteriaTypeHighestAuctionBid, 0, price)
-	}
-	if isBuyout {
-		// Buyout success!
-		// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:522-526): the
-		// buyer pays the buyout, or only the buyout-minus-bid difference when
-		// topping up their own bid.
-		if bidderGUID == int64(s.playerGUID) {
-			s.modifyPlayerMoney(ctx, -int32(uint32(buyout)-uint32(lastBid)))
-		} else {
-			s.modifyPlayerMoney(ctx, -int32(uint32(buyout)))
-		}
-		s.questMoneyChanged(ctx)
-		_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
-
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM auctionhouse WHERE id = ?", auctionID)
-		// C++ AuctionEntry::DeleteFromDB (AuctionHouseMgr.cpp:890-896):
-		// the auction's bidder rows die with it.
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM auctionbidders WHERE id = ?", auctionID)
-
-		// Consignment cut (neutral 15%) and profit (bid + deposit - cut)
-		consignment := auctionCutFor(uint32(buyout), s.server.Config.AuctionCutRate)
-		profit := uint32(buyout) + uint32(deposit) - consignment
-		if s.server != nil {
-			if sellerSess := s.server.findSessionByGUID(uint64(ownerGUID)); sellerSess != nil {
-				sellerSess.setAchievementCriteria(criteriaTypeHighestAuctionSold, 0, uint32(buyout))
-				sellerSess.updateAchievementCriteria(criteriaTypeGoldEarnedAuctions, 0, profit)
+		a := found[0]
+		// AuctionHouseHandler.cpp:462-470: the player's other characters cannot bid either.
+		if s.server.findSessionByGUID(a.Owner) == nil {
+			if _, account := s.server.auctionCharacter(ctx, a.Owner); account == s.accountID {
+				s.sendAuctionCommandResult(0, auctionPlaceBid, errAuctionCantBidOwn)
+				return false
 			}
 		}
-
-		// 1. If previous bidder existed and was not current buyer, refund them
-		// C++ SendAuctionOutbiddedMail (AuctionHouseMgr.cpp:263-280): the
-		// refund mail fires only when the old bidder still exists
-		// ((oldBidder || oldBidder_accId)). The mail sender is the
-		// auction's stored house id (MailSender(AuctionEntry*) ->
-		// GetHouseId(), Mail.cpp:66-67), not the interacting auctioneer's
-		// house — the same sender all auction mails below carry.
-		if bidderGUID > 0 && bidderGUID != int64(s.playerGUID) && lastBid > 0 && s.auctionCharExists(ctx, uint64(bidderGUID)) {
-			refundMailID := s.server.generateMailID()
-			outbidSubj := auctionMailSubject(itemEntry, itemCount, itemRandomProp, int64(auctionOutbidded), int64(auctionID))
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, '', 0, ?, ?, ?, 0, 4)",
-				refundMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), bidderGUID, outbidSubj, now+30*86400, now, lastBid)
-			s.sendMailNotify(uint64(bidderGUID))
-			// C++ SendAuctionOutbiddedMail (AuctionHouseMgr.cpp:263-280): the
-			// notification carries the auction house id, the NEW bidder's
-			// guid, the new price, and the outbid increment of the OLD bid
-			// (evaluated before auction->bid is updated).
-			s.notifyAuctionBidder(uint64(bidderGUID), uint64(s.playerGUID), uint32(houseID), auctionID, uint32(buyout), auctionOutBid(uint32(lastBid)), uint32(itemEntry))
+		// The client tests the price limits and the money, so a miss is dropped
+		// silently (AuctionHouseHandler.cpp:473-489).
+		buyout := a.Buyout != 0 && price >= a.Buyout
+		if price <= a.Bid || price < a.StartBid || !buyout && price < a.Bid+auctionOutBid(a.Bid) || s.player.Money < price {
+			return false
 		}
-
-		// C++ HandleAuctionPlaceBid buyout (AuctionHouseHandler.cpp:539-569): the
-		// mails go out invoice -> profit -> won, each existence-gated —
-		// SendAuctionSalePendingMail and SendAuctionSuccessfulMail only when
-		// the owner exists (AuctionHouseMgr.cpp:199,230), SendAuctionWonMail
-		// only when the item exists (:120-122). The buyer is the connected
-		// session here, so the bidder gate (:164) always holds.
-
-		// 1. Send auction invoice / sale pending notice mail to seller (immediate delivery, expires in MailDeliveryDelay)
-		if s.auctionCharExists(ctx, uint64(ownerGUID)) {
-			invoiceMailID := s.server.generateMailID()
-			pendingSubj := auctionMailSubject(itemEntry, itemCount, itemRandomProp, int64(auctionSalePending), int64(auctionID))
-			// C++ AuctionHouseMgr::SendAuctionSalePendingMail (AuctionHouseMgr.cpp:199,203):
-			// the trailing eta field is timePacker.read<uint32>() after
-			// AppendPackedTime(now + CONFIG_MAIL_DELIVERY_DELAY).
-			pendingEta := protocol.PackTime(time.Unix(now+mailDelay, 0))
-			pendingBody := fmt.Sprintf("%X:%d:%d:%d:%d:%d:%d", s.playerGUID, buyout, buyout, deposit, consignment, mailDelay, pendingEta)
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, 0, 0, 4)",
-				// C++ Mail.cpp:203-204: auction mail without items and money expires after CONFIG_MAIL_DELIVERY_DELAY;
-				// the moneyDelay/eta body fields come from AuctionHouseMgr::SendAuctionSalePendingMail
-				// (AuctionHouseMgr.cpp:199,203), same config.
-				invoiceMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), ownerGUID, pendingSubj, pendingBody, now+mailDelay, now)
-			s.sendMailNotify(uint64(ownerGUID))
+		newBid, cost := price, price
+		if buyout {
+			newBid, cost = a.Buyout, a.Buyout
 		}
-
-		// 2. Send profit mail to seller (delayed by MailDeliveryDelay, default 1 hour)
-		if s.auctionCharExists(ctx, uint64(ownerGUID)) {
-			sellerMailID := s.server.generateMailID()
-			succSubj := auctionMailSubject(itemEntry, itemCount, itemRandomProp, int64(auctionSuccessful), int64(auctionID))
-			succBody := fmt.Sprintf("%X:%d:%d:%d:%d", s.playerGUID, buyout, buyout, deposit, consignment)
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, 0, 4)",
-				// C++ Mail.cpp:197,215: expire_time = deliver_time + expire_delay (30d: money but no items/COD -> else branch);
-				// deliver_delay comes from AuctionHouseMgr::SendAuctionSuccessfulMail (AuctionHouseMgr.cpp:230),
-				// which passes CONFIG_MAIL_DELIVERY_DELAY ("MailDeliveryDelay", default 3600).
-				sellerMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), ownerGUID, succSubj, succBody, now+mailDelay+30*86400, now+mailDelay, profit)
-			s.sendMailNotify(uint64(ownerGUID))
-			s.notifyAuctionOwner(uint64(ownerGUID), auctionID, uint32(buyout), uint32(itemEntry))
+		if a.Bidder == s.playerGUID {
+			cost -= a.Bid
+		} else if a.Bidder != 0 {
+			s.server.sendAuctionOutbiddedMail(ctx, changes, &a, newBid, s.playerGUID)
 		}
-
-		// 3. Send won mail with item to buyer (immediate delivery)
-		if err := cdb.QueryRowContext(ctx, "SELECT COALESCE(randomPropertyId, 0) FROM item_instance WHERE guid = ? LIMIT 1", itemGUID).Scan(&itemRandomProp); err == nil {
-			nextMailID := s.server.generateMailID()
-			wonSubj := auctionMailSubject(itemEntry, itemCount, itemRandomProp, int64(auctionWon), int64(auctionID))
-			wonBody := fmt.Sprintf("%X:%d:%d", ownerGUID, buyout, buyout)
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?, 0, 0, 4)",
-				nextMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), s.playerGUID, wonSubj, wonBody, now+30*86400, now)
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", nextMailID, itemGUID, s.playerGUID)
-			_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", s.playerGUID, itemGUID)
-			_, _ = cdb.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", s.playerGUID, itemGUID)
-			s.sendMailNotify(uint64(s.playerGUID))
-			// C++ SendAuctionWonMail (AuctionHouseMgr.cpp:170-174): the
-			// connected winning bidder gets the bidder notification (zeroed
-			// sums) and the won-auctions achievement; the notification restores
-			// the shape the 18:41 run removed with misaligned args.
-			s.sendAuctionBidderNotification(uint32(houseID), auctionID, uint64(s.playerGUID), 0, 0, uint32(itemEntry))
-			s.updateAchievementCriteria(criteriaTypeWonAuctions, 0, 1)
+		s.chargeAuctionMoney(ctx, changes, cost)
+		a.Bidder, a.Bid = s.playerGUID, newBid
+		if a.Flags &^= auctionFlagGMLogBuyer; logGMTrade {
+			a.Flags |= auctionFlagGMLogBuyer
 		}
-
-		// C++ HandleAuctionPlaceBid buyout ends in RemoveAuction
-		// (AuctionHouseHandler.cpp:569), which fires OnAuctionRemove
-		// only — the Successful mail above is not a script event, and
-		// OnAuctionSuccessful fires only from the Update sweep. The bid
-		// is the buyout at removal (AuctionHouseHandler.cpp:550).
-		s.fireAuctionEvent(ctx, scripting.ServerEventAuctionRemove, auctionEventRecord{id: auctionID, ownerGUID: uint64(ownerGUID), itemGUID: uint64(itemGUID), expireTime: uint32(expireTime), buyout: uint32(buyout), startBid: uint32(startBid), currentBid: uint32(buyout), bidderGUIDLow: uint32(s.playerGUID)})
-
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(auctionID, auctionPlaceBid, errAuctionOK), true)
-	} else {
-		// Normal Bid / Outbid previous bidder
-		// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:505-511): a
-		// bidder raising their own bid pays only the difference.
-		if bidderGUID == int64(s.playerGUID) {
-			s.modifyPlayerMoney(ctx, -int32(price-uint32(lastBid)))
+		changes.then(func() { s.setAchievementCriteria(criteriaTypeHighestAuctionBid, 0, newBid) })
+		if !buyout {
+			changes.add("CHAR_UPD_AUCTION_BID", a.Bidder, a.Bid, a.Flags, a.ID)
+			changes.add("CHAR_INS_AUCTION_BIDDERS", a.ID, a.Bidder)
 		} else {
-			s.modifyPlayerMoney(ctx, -int32(price))
+			s.server.sendAuctionSalePendingMail(ctx, changes, &a)
+			s.server.sendAuctionSuccessfulMail(ctx, changes, &a)
+			s.server.sendAuctionWonMail(ctx, changes, &a)
+			changes.deleteAuction(a.ID)
 		}
-		s.questMoneyChanged(ctx)
-		_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
-
-		// C++ SendAuctionOutbiddedMail (AuctionHouseMgr.cpp:263-280): the
-		// refund mail fires only when the old bidder still exists.
-		if bidderGUID != 0 && lastBid > 0 && bidderGUID != int64(s.playerGUID) && s.auctionCharExists(ctx, uint64(bidderGUID)) {
-			// Refund previous bidder via mail
-			refundMailID := s.server.generateMailID()
-			outbidSubj := auctionMailSubject(itemEntry, itemCount, itemRandomProp, int64(auctionOutbidded), int64(auctionID))
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, '', 0, ?, ?, ?, 0, 4)",
-				refundMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), bidderGUID, outbidSubj, now+30*86400, now, lastBid)
-			s.sendMailNotify(uint64(bidderGUID))
-			// C++ SendAuctionOutbiddedMail (AuctionHouseMgr.cpp:263-280): the
-			// notification carries the auction house id, the NEW bidder's
-			// guid, the new price, and the outbid increment of the OLD bid
-			// (evaluated before auction->bid is updated).
-			s.notifyAuctionBidder(uint64(bidderGUID), uint64(s.playerGUID), uint32(houseID), auctionID, price, auctionOutBid(uint32(lastBid)), uint32(itemEntry))
-		}
-		_, _ = cdb.ExecContext(ctx, "UPDATE auctionhouse SET buyguid = ?, lastbid = ? WHERE id = ?", s.playerGUID, price, auctionID)
-		// C++ HandleAuctionPlaceBid (AuctionHouseHandler.cpp:526-535): the
-		// bidder joins the auction's bidder set once, persisted in
-		// auctionbidders; the IGNORE insert is the no-op-if-present guard
-		// for the in-memory set check.
-		insertIgnore := "INSERT OR IGNORE"
-		if s.server.CharactersStore.Backend != database.BackendSQLite {
-			insertIgnore = "INSERT IGNORE"
-		}
-		_, _ = cdb.ExecContext(ctx, insertIgnore+" INTO auctionbidders (id, bidderguid) VALUES (?, ?)", auctionID, s.playerGUID)
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(auctionID, auctionPlaceBid, errAuctionOK), true)
-	}
-	s.sendPlayerMoneyUpdate()
-	s.sendPlayerUpdate()
-	s.debug("auction bid placed", "account", s.accountName, "auction_id", auctionID, "price", price)
+		changes.then(func() {
+			s.sendAuctionCommandResult(a.ID, auctionPlaceBid, errAuctionOK)
+			if buyout {
+				s.server.fireAuctionEvent(ctx, scripting.ServerEventAuctionRemove, a)
+			}
+			s.debug("auction bid placed", "account", s.accountName, "auction_id", a.ID, "price", newBid)
+		})
+		return true
+	})
 	return true
 }
 
 func (s *session) handleAuctionListOwnerItems(ctx context.Context, payload []byte) bool {
-	if !s.playerLoaded || s.player == nil {
+	if !s.playerLoaded || s.player == nil || len(payload) < 12 {
 		return true
 	}
-	s.expireAuctions(ctx)
-	// C++ HandleAuctionListOwnerItems (AuctionHouseHandler.cpp:708-727):
-	// the reads (8-byte GUID + listfrom) come first; a payload under 12
-	// bytes throws in C++ and drops silently with no result packet.
-	if len(payload) < 12 {
-		return true
-	}
-	// Raw 8-byte auctioneer GUID (AuctionHouseHandler.cpp:712: recvData >> guid).
 	auctioneer, err := protocol.NewReader(payload).ReadU64()
-	if err != nil {
+	if err != nil || !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
 		return true
 	}
-	if !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
-		return true
-	}
-	// AuctionHouseHandler.cpp:726-727 — remove fake death.
 	s.removeFakeDeath()
-	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
+	if s.server.CharactersStore.DB == nil {
 		return true
 	}
-	// C++ HandleAuctionListOwnerItems (AuctionHouseHandler.cpp:729) lists
-	// from the auctioneer's house map (GetAuctionsMap(creature->GetFaction())).
-	houseID := s.auctionHouseForAuctioneer(ctx, auctioneer)
-	rows, err := cdb.QueryContext(ctx, `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
-		FROM auctionhouse AS ah
-		LEFT JOIN item_instance AS ii ON ii.guid = ah.itemguid
-		WHERE ah.itemowner = ? AND ah.time > ? AND ah.houseid = ?
-		ORDER BY ah.id ASC`, s.playerGUID, time.Now().Unix(), houseID)
-	if err != nil {
-		return true
-	}
-	defer rows.Close()
-	var auctions []auctionRecord
-	var totalcount uint32
-	for rows.Next() {
-		var id, iGuid, owner, buyout, expTime, bidder, lastBid, startBid, deposit, randProp, itemFlags int64
-		var iTmpl, count sql.NullInt64
-		if err := rows.Scan(&id, &iGuid, &iTmpl, &owner, &buyout, &expTime, &bidder, &lastBid, &startBid, &deposit, &count, &randProp, &itemFlags); err == nil {
-			// C++ BuildListOwnerItems (AuctionHouseMgr.cpp:686-698): an
-			// owner auction whose item row is gone still counts toward
-			// totalcount — only the info block is skipped when
-			// BuildAuctionInfo fails. The bidder list already honored
-			// this via its LEFT JOIN; the owner list's INNER JOIN
-			// dropped such rows from the total entirely.
-			totalcount++
-			if iTmpl.Valid && count.Valid {
-				auctions = append(auctions, auctionRecord{
-					ID:           uint32(id),
-					ItemGUID:     uint64(iGuid),
-					ItemEntry:    uint32(iTmpl.Int64),
-					ItemCount:    uint32(count.Int64),
-					Owner:        uint64(owner),
-					Buyout:       uint32(buyout),
-					ExpireTime:   expTime,
-					Bidder:       uint64(bidder),
-					Bid:          uint32(lastBid),
-					StartBid:     uint32(startBid),
-					Deposit:      uint32(deposit),
-					RandomPropID: int32(randProp),
-					ItemFlags:    uint32(itemFlags),
-				})
-			}
-		}
-	}
-	packet := protocol.NewBuffer(12 + len(auctions)*120)
-	packet.WriteU32(uint32(len(auctions)))
-	for _, a := range auctions {
-		writeAuctionInfo(packet, a)
-	}
-	packet.WriteU32(totalcount)
-	packet.WriteU32(0)
-	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_OWNER_LIST_RESULT), packet.Bytes(), true)
+	auctions := s.server.scanAuctions(ctx, "ah.itemowner = ? AND "+s.server.auctionHouseFilter(s.auctionHouseForAuctioneer(ctx, auctioneer)), s.playerGUID)
+	s.sendAuctionList(ctx, uint16(protocol.OpcodeSMSG_AUCTION_OWNER_LIST_RESULT), auctions, uint32(len(auctions)), 0)
 	return true
 }
 
 func (s *session) handleAuctionListBidderItems(ctx context.Context, payload []byte) bool {
-	if !s.playerLoaded || s.player == nil {
+	if !s.playerLoaded || s.player == nil || len(payload) < 16 {
 		return true
 	}
-	s.expireAuctions(ctx)
-	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
+	reader := protocol.NewReader(payload)
+	auctioneer, _ := reader.ReadU64()
+	_, _ = reader.ReadU32() // listFrom, unused
+	outbiddedCount, _ := reader.ReadU32()
+	// AuctionHouseHandler.cpp:659-663: a bad packet size zeroes the count.
+	if int64(outbiddedCount)*4 != int64(len(payload))-16 {
+		outbiddedCount = 0
+	}
+	if !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
 		return true
 	}
-
-	// C++ HandleAuctionListBidderItems (AuctionHouseHandler.cpp:653-657):
-	// the three header reads (8-byte GUID, listfrom, outbiddedCount) throw
-	// on a payload under 16 bytes and drop silently with no result packet.
-	if len(payload) < 16 {
+	s.removeFakeDeath()
+	if s.server.CharactersStore.DB == nil {
 		return true
 	}
-	var outbidIDs []uint32
-	var houseID uint32
-	{
-		r := protocol.NewReader(payload)
-		// Raw 8-byte auctioneer GUID (AuctionHouseHandler.cpp:657: recvData >> guid).
-		auctioneer, err := r.ReadU64()
-		if err != nil {
-			return true
-		}
-		if _, err = r.ReadU32(); err != nil { // listFrom, unused
-			return true
-		}
-		outbiddedCount, err := r.ReadU32()
-		if err != nil {
-			return true
-		}
-		// C++ HandleAuctionListBidderItems (AuctionHouseHandler.cpp:659-663):
-		// a bad packet size zeroes the outbidded count instead of trusting it.
-		// The constant 16 is C++'s own: 8-byte raw GUID + u32 listFrom + u32
-		// outbiddedCount; int64 arithmetic keeps short packets on the
-		// zero-the-count path instead of underflowing.
-		if int64(outbiddedCount)*4 != int64(len(payload))-16 {
-			outbiddedCount = 0
-		}
-		if !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
-			return true
-		}
-		// AuctionHouseHandler.cpp:677-678 — remove fake death.
-		s.removeFakeDeath()
-		// C++ HandleAuctionListBidderItems (AuctionHouseHandler.cpp:680)
-		// lists from the auctioneer's house map
-		// (GetAuctionsMap(creature->GetFaction())).
-		houseID = s.auctionHouseForAuctioneer(ctx, auctioneer)
-		for i := uint32(0); i < outbiddedCount; i++ {
-			id, err := r.ReadU32()
-			if err == nil && id > 0 {
-				outbidIDs = append(outbidIDs, id)
-			}
-		}
-	}
-
-	now := time.Now().Unix()
+	house := s.server.auctionHouseFilter(s.auctionHouseForAuctioneer(ctx, auctioneer))
 	var auctions []auctionRecord
-	var count, totalcount uint32
-	auctionSelect := `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
-		FROM auctionhouse AS ah
-		INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid`
-	for _, oid := range outbidIDs {
-		for _, a := range scanAuctionRows(ctx, cdb, auctionSelect+` WHERE ah.id = ? AND ah.houseid = ? AND ah.time > ? LIMIT 1`, oid, houseID, now) {
-			auctions = append(auctions, a)
-			count++
-			totalcount++
-		}
-	}
-	bidderRows, err := cdb.QueryContext(ctx, `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
-		FROM auctionhouse AS ah
-		LEFT JOIN item_instance AS ii ON ii.guid = ah.itemguid
-		WHERE ah.id IN (SELECT id FROM auctionbidders WHERE bidderguid = ?) AND ah.time > ? AND ah.houseid = ?
-		ORDER BY ah.id ASC`, s.playerGUID, now, houseID)
-	if err == nil {
-		defer bidderRows.Close()
-		for bidderRows.Next() {
-			var id, iGuid, owner, buyout, expTime, bidder, lastBid, startBid, deposit, randProp, itemFlags int64
-			var iTmpl, itemCount sql.NullInt64
-			if err := bidderRows.Scan(&id, &iGuid, &iTmpl, &owner, &buyout, &expTime, &bidder, &lastBid, &startBid, &deposit, &itemCount, &randProp, &itemFlags); err != nil {
-				continue
-			}
-			totalcount++
-			if iTmpl.Valid && itemCount.Valid {
-				auctions = append(auctions, auctionRecord{
-					ID:           uint32(id),
-					ItemGUID:     uint64(iGuid),
-					ItemEntry:    uint32(iTmpl.Int64),
-					ItemCount:    uint32(itemCount.Int64),
-					Owner:        uint64(owner),
-					Buyout:       uint32(buyout),
-					ExpireTime:   expTime,
-					Bidder:       uint64(bidder),
-					Bid:          uint32(lastBid),
-					StartBid:     uint32(startBid),
-					RandomPropID: int32(randProp),
-					ItemFlags:    uint32(itemFlags),
-					Deposit:      uint32(deposit),
-				})
-				count++
+	for i := uint32(0); i < outbiddedCount; i++ {
+		auctionID, _ := reader.ReadU32()
+		for _, a := range s.server.scanAuctions(ctx, "ah.id = ? AND "+house, auctionID) {
+			if a.HasItem {
+				auctions = append(auctions, a)
 			}
 		}
 	}
-
-	packet := protocol.NewBuffer(12 + len(auctions)*120)
-	packet.WriteU32(count)
-	for _, a := range auctions {
-		writeAuctionInfo(packet, a)
-	}
-	packet.WriteU32(totalcount)
-	packet.WriteU32(300)
-	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_BIDDER_LIST_RESULT), packet.Bytes(), true)
+	auctions = append(auctions, s.server.scanAuctions(ctx, "ah.id IN (SELECT id FROM auctionbidders WHERE bidderguid = ?) AND "+house, s.playerGUID)...)
+	s.sendAuctionList(ctx, uint16(protocol.OpcodeSMSG_AUCTION_BIDDER_LIST_RESULT), auctions, uint32(len(auctions)), 300)
 	return true
 }
 
 func (s *session) handleAuctionRemoveItem(ctx context.Context, payload []byte) bool {
-	if !s.playerLoaded || s.player == nil || len(payload) < 1 {
+	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	// Same world-tick pruning note as handleAuctionPlaceBid: an expired
-	// auction is already settled before the cancel lookup runs.
-	s.expireAuctions(ctx)
 	reader := protocol.NewReader(payload)
-	// Raw 8-byte auctioneer GUID (AuctionHouseHandler.cpp:580: recvData >> auctioneer).
-	auctioneer, _ := reader.ReadU64()
-	if !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
-		return true
-	}
-	// AuctionHouseHandler.cpp:593-594 — remove fake death.
-	s.removeFakeDeath()
-	auctionID, err := reader.ReadU32()
+	auctioneer, err := reader.ReadU64()
 	if err != nil {
 		return true // truncation: drop, never close
 	}
-	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
+	auctionID, err := reader.ReadU32()
+	if err != nil || !s.canInteractWithNPC(ctx, auctioneer, uint64(unitNPCFlagAuctioneer)) {
 		return true
 	}
-	var itemGUID, itemEntry, ownerGUID, bidderGUID, lastBid, itemCount, itemRandomProp, buyout, startBid, expireTime, houseID int64
-	// C++ HandleAuctionRemoveItem (AuctionHouseHandler.cpp:596-598): the
-	// auction is looked up in the auctioneer's house map
-	// (GetAuctionsMap(creature->GetFaction())).
-	err = cdb.QueryRowContext(ctx, `SELECT ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyguid, ah.lastbid, ii.count, COALESCE(ii.randomPropertyId, 0), ah.buyoutprice, ah.startbid, ah.time, ah.houseid
-		FROM auctionhouse AS ah
-		INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid
-		WHERE ah.id = ? AND ah.itemowner = ? AND ah.houseid = ? LIMIT 1`, auctionID, s.playerGUID, s.auctionHouseForAuctioneer(ctx, auctioneer)).Scan(&itemGUID, &itemEntry, &ownerGUID, &bidderGUID, &lastBid, &itemCount, &itemRandomProp, &buyout, &startBid, &expireTime, &houseID)
-	if err != nil {
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionCancel, errAuctionDatabaseError), true)
+	s.removeFakeDeath()
+	if s.server.CharactersStore.DB == nil {
 		return true
 	}
-
-	// C++ HandleAuctionRemoveItem (AuctionHouseHandler.cpp:575-633): the
-	// auctioned item must be in the item map — a missing item answers
-	// ERR_AUCTION_DATABASE_ERROR with auction id 0 and the auction is kept.
-	var itemProbe int
-	if err := cdb.QueryRowContext(ctx, "SELECT 1 FROM item_instance WHERE guid = ? LIMIT 1", itemGUID).Scan(&itemProbe); err != nil {
-		_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(0, auctionCancel, errAuctionDatabaseError), true)
-		return true
-	}
-
-	now := time.Now().Unix()
-
-	// C++ HandleAuctionRemoveItem (AuctionHouseHandler.cpp:599-610): with an
-	// active bidder the seller pays the auction cut (neutral 15% via
-	// AuctionEntry::GetAuctionCut); insufficient money silently aborts the
-	// cancel — no command result is sent. The cut is taken whenever
-	// auction->bidder > 0, even when the bidder no longer exists — only the
-	// refund mail is existence-gated (SendAuctionCancelledToBidderMail,
-	// AuctionHouseMgr.cpp:285-299: (bidder || bidder_accId)).
-	if bidderGUID > 0 {
-		auctionCut := auctionCutFor(uint32(lastBid), s.server.Config.AuctionCutRate)
-		if s.player.Money < auctionCut {
-			return true
+	houseID := s.auctionHouseForAuctioneer(ctx, auctioneer)
+	s.changeAuctions(ctx, auctionCancel, func(changes *auctionChanges) bool {
+		found := s.server.scanAuctions(ctx, "ah.id = ? AND "+s.server.auctionHouseFilter(houseID), auctionID)
+		if len(found) == 0 || found[0].Owner != s.playerGUID || !found[0].HasItem {
+			s.sendAuctionCommandResult(0, auctionCancel, errAuctionDatabaseError)
+			return false
 		}
-		if s.auctionCharExists(ctx, uint64(bidderGUID)) {
-			bidderMailID := s.server.generateMailID()
-			bidderSubj := auctionMailSubject(itemEntry, itemCount, itemRandomProp, int64(auctionCancelledToBidder), int64(auctionID))
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, '', 0, ?, ?, ?, 0, 4)",
-				bidderMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), bidderGUID, bidderSubj, now+30*86400, now, lastBid)
-			s.sendMailNotify(uint64(bidderGUID))
+		a := found[0]
+		// AuctionHouseHandler.cpp:599-610: with a bidder the seller pays the
+		// auction cut; without the money the request is dropped silently.
+		if a.Bidder != 0 {
+			cut := s.server.auctionCut(&a)
+			if s.player.Money < cut {
+				return false
+			}
+			if _, account := s.server.auctionCharacter(ctx, a.Bidder); account != 0 {
+				s.server.addAuctionMail(ctx, changes, &a, a.Bidder, auctionCancelledToBidder, "", a.Bid, false, 0)
+			}
+			s.chargeAuctionMoney(ctx, changes, cut)
 		}
-		s.modifyPlayerMoney(ctx, -int32(auctionCut))
-		s.questMoneyChanged(ctx)
-		_, _ = cdb.ExecContext(ctx, "UPDATE characters SET money = ? WHERE guid = ?", s.player.Money, s.playerGUID)
-		s.sendPlayerMoneyUpdate()
-		s.sendPlayerUpdate()
-	}
-
-	// Mail item back to owner
-	// C++ HandleAuctionRemoveItem (AuctionHouseHandler.cpp:626-630) mails
-	// the item back via MailDraft(..., auction) — the sender is the
-	// auction's stored house id (MailSender(AuctionEntry*) ->
-	// GetHouseId(), Mail.cpp:66-67), as on the bidder mail above.
-	nextMailID := s.server.generateMailID()
-	cancelSubj := auctionMailSubject(itemEntry, itemCount, itemRandomProp, int64(auctionCanceled), int64(auctionID))
-	_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, '', 1, ?, ?, 0, 0, 4)",
-		nextMailID, mailAuctionType, mailStationeryAuction, uint32(houseID), ownerGUID, cancelSubj, now+30*86400, now)
-	_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", nextMailID, itemGUID, ownerGUID)
-	s.sendMailNotify(uint64(ownerGUID))
-
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM auctionhouse WHERE id = ?", auctionID)
-	// C++ AuctionEntry::DeleteFromDB (AuctionHouseMgr.cpp:890-896):
-	// the auction's bidder rows die with it.
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM auctionbidders WHERE id = ?", auctionID)
-
-	// C++ HandleAuctionRemoveItem ends in AuctionHouseObject::RemoveAuction
-	// (AuctionHouseMgr.cpp:605), which fires OnAuctionRemove.
-	s.fireAuctionEvent(ctx, scripting.ServerEventAuctionRemove, auctionEventRecord{id: auctionID, ownerGUID: uint64(ownerGUID), itemGUID: uint64(itemGUID), expireTime: uint32(expireTime), buyout: uint32(buyout), startBid: uint32(startBid), currentBid: uint32(lastBid), bidderGUIDLow: uint32(bidderGUID)})
-
-	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_COMMAND_RESULT), buildAuctionCommandResult(auctionID, auctionCancel, errAuctionOK), true)
+		s.server.addAuctionMail(ctx, changes, &a, a.Owner, auctionCanceled, "", 0, true, 0)
+		changes.deleteAuction(a.ID)
+		changes.then(func() {
+			s.sendAuctionCommandResult(a.ID, auctionCancel, errAuctionOK)
+			s.server.fireAuctionEvent(ctx, scripting.ServerEventAuctionRemove, a)
+		})
+		return true
+	})
 	return true
 }
 
-func (s *session) expireAuctions(ctx context.Context) {
-	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return
-	}
-	cdb := s.server.CharactersStore.DB
-	now := time.Now().Unix()
-	mailDelay := int64(s.server.Config.MailDeliveryDelay)
-	// C++ AuctionHouseObject::Update (AuctionHouseMgr.cpp:622-629) drops
-	// expired entries from the per-player getAll throttle map each sweep.
-	if s.server != nil {
-		s.server.auctionGetAllMu.Lock()
-		for guid, throttleTime := range s.server.auctionGetAllThrottle {
-			if throttleTime <= now {
-				delete(s.server.auctionGetAllThrottle, guid)
-			}
-		}
-		s.server.auctionGetAllMu.Unlock()
-	}
-	// C++ AuctionHouseObject::Update (AuctionHouseMgr.cpp:630-636): an
-	// auction whose expire_time is within 60 seconds of now is settled on
-	// this sweep — expire_time > curTime + 60 is the skip filter, so the
-	// sweep horizon is now + 60. Like C++ CHAR_SEL_AUCTIONS, the item
-	// entry/count resolve from the item_instance join.
-	rows, err := cdb.QueryContext(ctx, `SELECT ah.id, ah.houseid, ah.itemguid, ii.itemEntry, ii.count, ah.itemowner, ah.buyoutprice, ah.buyguid, ah.lastbid, ah.deposit, COALESCE(ii.randomPropertyId, 0), ah.startbid, ah.time
-		FROM auctionhouse AS ah
-		LEFT JOIN item_instance AS ii ON ii.guid = ah.itemguid
-		WHERE ah.time <= ?`, now+60)
-	if err != nil {
-		return
-	}
-	type expiredRecord struct {
-		id, houseID, itemGUID, itemTmpl, count, owner, buyout, bidder, lastBid, deposit, randomProp, startBid, expireTime int64
-	}
-	var expired []expiredRecord
-	for rows.Next() {
-		var r expiredRecord
-		var itemTmpl, count sql.NullInt64
-		if err := rows.Scan(&r.id, &r.houseID, &r.itemGUID, &itemTmpl, &count, &r.owner, &r.buyout, &r.bidder, &r.lastBid, &r.deposit, &r.randomProp, &r.startBid, &r.expireTime); err == nil {
-			// An itemless auction still reaches the loop: C++
-			// AuctionHouseObject::Update (AuctionHouseMgr.cpp:630-664)
-			// iterates every auction, and its sold branch sends
-			// SendAuctionSuccessfulMail even when GetAItem fails —
-			// only SendAuctionWonMail silently no-ops, which the
-			// won-mail arm below already does on its failed item
-			// query. The old INNER JOIN dropped these rows, so a
-			// sold auction with a vanished item lost the seller's
-			// profit mail to the trailing silent delete.
-			r.itemTmpl, r.count = itemTmpl.Int64, count.Int64
-			expired = append(expired, r)
-		}
-	}
-	rows.Close()
-
-	for _, a := range expired {
-		// C++ AuctionHouseObject::Update (AuctionHouseMgr.cpp:640-664)
-		// fires OnAuctionExpire (no bidder and no bid) or
-		// OnAuctionSuccessful, then RemoveAuction fires OnAuctionRemove;
-		// both script events precede the row deletion, while the item
-		// row still resolves for the GetAItem gate.
-		if a.bidder > 0 || a.lastBid > 0 {
-			s.fireAuctionEvent(ctx, scripting.ServerEventAuctionSuccessful, auctionEventRecord{id: uint32(a.id), ownerGUID: uint64(a.owner), itemGUID: uint64(a.itemGUID), expireTime: uint32(a.expireTime), buyout: uint32(a.buyout), startBid: uint32(a.startBid), currentBid: uint32(a.lastBid), bidderGUIDLow: uint32(a.bidder)})
-		} else {
-			s.fireAuctionEvent(ctx, scripting.ServerEventAuctionExpire, auctionEventRecord{id: uint32(a.id), ownerGUID: uint64(a.owner), itemGUID: uint64(a.itemGUID), expireTime: uint32(a.expireTime), buyout: uint32(a.buyout), startBid: uint32(a.startBid)})
-		}
-		s.fireAuctionEvent(ctx, scripting.ServerEventAuctionRemove, auctionEventRecord{id: uint32(a.id), ownerGUID: uint64(a.owner), itemGUID: uint64(a.itemGUID), expireTime: uint32(a.expireTime), buyout: uint32(a.buyout), startBid: uint32(a.startBid), currentBid: uint32(a.lastBid), bidderGUIDLow: uint32(a.bidder)})
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM auctionhouse WHERE id = ?", a.id)
-		// C++ AuctionEntry::DeleteFromDB (AuctionHouseMgr.cpp:890-896):
-		// the auction's bidder rows die with it.
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM auctionbidders WHERE id = ?", a.id)
-		if a.bidder > 0 || a.lastBid > 0 {
-			// Won by bidder: C++ Update (AuctionHouseMgr.cpp:640-647)
-			// takes the sold branch unless bidder == 0 AND bid == 0,
-			// so a bid without a recorded bidder is sold, not expired. C++ AuctionHouseObject::Update (AuctionHouseMgr.cpp:649-657)
-			// sends SendAuctionSuccessfulMail first, then SendAuctionWonMail — the
-			// sale-pending/invoice mail (SendAuctionSalePendingMail) fires only on
-			// player buyout (AuctionHouseHandler.cpp:559) and the bot-buyer path.
-			consignment := auctionCutFor(uint32(a.lastBid), s.server.Config.AuctionCutRate)
-			profit := uint32(a.lastBid) + uint32(a.deposit) - consignment
-
-			// 1. Profit mail to seller (delayed by MailDeliveryDelay, default 1 hour),
-			// gated on the owner existing (SendAuctionSuccessfulMail, AuctionHouseMgr.cpp:230).
-			if s.auctionCharExists(ctx, uint64(a.owner)) {
-				sellerMailID := s.server.generateMailID()
-				succSubj := auctionMailSubject(a.itemTmpl, a.count, a.randomProp, int64(auctionSuccessful), a.id)
-				succBody := fmt.Sprintf("%X:%d:%d:%d:%d", a.bidder, a.lastBid, a.buyout, a.deposit, consignment)
-				_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, 0, 4)",
-					// C++ Mail.cpp:197,215: expire_time = deliver_time + expire_delay (30d: money but no items/COD -> else branch);
-					// deliver_delay comes from AuctionHouseMgr::SendAuctionSuccessfulMail (AuctionHouseMgr.cpp:230),
-					// which passes CONFIG_MAIL_DELIVERY_DELAY ("MailDeliveryDelay", default 3600).
-					sellerMailID, mailAuctionType, mailStationeryAuction, a.houseID, a.owner, succSubj, succBody, now+mailDelay+30*86400, now+mailDelay, profit)
-				s.sendMailNotify(uint64(a.owner))
-				// C++ :224-230: the owner notification and the gold-earned /
-				// highest-sold criteria fire only when the owner is connected.
-				if sellerSess := s.server.findSessionByGUID(uint64(a.owner)); sellerSess != nil {
-					s.notifyAuctionOwner(uint64(a.owner), uint32(a.id), uint32(a.lastBid), uint32(a.itemTmpl))
-					sellerSess.setAchievementCriteria(criteriaTypeHighestAuctionSold, 0, uint32(a.lastBid))
-					sellerSess.updateAchievementCriteria(criteriaTypeGoldEarnedAuctions, 0, profit)
-				}
-			}
-
-			// 2. Won mail with the item to the bidder (immediate delivery),
-			// gated on the item existing (SendAuctionWonMail, AuctionHouseMgr.cpp:120-122)
-			// and the bidder existing (:164: (bidder || bidderAccId)); when the
-			// bidder is gone the item row is deleted instead (:186:
-			// RemoveAItem(itemGUIDLow, true, &trans) -> ITEM_REMOVED SaveToDB).
-			var itemRandomProp int64
-			if err := cdb.QueryRowContext(ctx, "SELECT COALESCE(randomPropertyId, 0) FROM item_instance WHERE guid = ? LIMIT 1", a.itemGUID).Scan(&itemRandomProp); err == nil {
-				if s.auctionCharExists(ctx, uint64(a.bidder)) {
-					wonMailID := s.server.generateMailID()
-					wonSubj := auctionMailSubject(a.itemTmpl, a.count, itemRandomProp, int64(auctionWon), a.id)
-					wonBody := fmt.Sprintf("%X:%d:%d", a.owner, a.lastBid, a.buyout)
-					_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?, 0, 0, 4)",
-						wonMailID, mailAuctionType, mailStationeryAuction, a.houseID, a.bidder, wonSubj, wonBody, now+30*86400, now)
-					_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", wonMailID, a.itemGUID, a.bidder)
-					_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET owner_guid = ? WHERE guid = ?", a.bidder, a.itemGUID)
-					_, _ = cdb.ExecContext(ctx, "UPDATE character_gifts SET guid = ? WHERE item_guid = ?", a.bidder, a.itemGUID)
-					s.sendMailNotify(uint64(a.bidder))
-					// C++ :170-174: the connected winning bidder gets the
-					// bidder notification (zeroed sums) and the won-auctions
-					// achievement; this restores the notification the 18:41 run
-					// removed with misaligned args.
-					if bidderSess := s.server.findSessionByGUID(uint64(a.bidder)); bidderSess != nil {
-						bidderSess.sendAuctionBidderNotification(uint32(a.houseID), uint32(a.id), uint64(a.bidder), 0, 0, uint32(a.itemTmpl))
-						bidderSess.updateAchievementCriteria(criteriaTypeWonAuctions, 0, 1)
-					}
-				} else {
-					_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", a.itemGUID)
-				}
-			}
-		} else {
-			// Expired with no bids: return item to owner (deposit forfeited).
-			// C++ SendAuctionExpiredMail (AuctionHouseMgr.cpp:235-260): a missing
-			// auctioned item returns silently — no mail is sent (the auction row,
-			// already deleted above, is still cleared in C++ via DeleteFromDB).
-			var itemProbe int
-			if err := cdb.QueryRowContext(ctx, "SELECT 1 FROM item_instance WHERE guid = ? LIMIT 1", a.itemGUID).Scan(&itemProbe); err != nil {
-				continue
-			}
-			// C++ :242-257: the item goes back by mail only when the owner is
-			// connected or has a nonzero account ((owner || owner_accId));
-			// otherwise the item row is deleted. (The auction-bot IsBotChar
-			// term has no Go model.)
-			if !s.auctionCharExists(ctx, uint64(a.owner)) {
-				_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", a.itemGUID)
-				continue
-			}
-			expMailID := s.server.generateMailID()
-			expSubj := auctionMailSubject(a.itemTmpl, a.count, a.randomProp, int64(auctionExpired), a.id)
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail (id, messageType, stationery, mailTemplateId, sender, receiver, subject, body, has_items, expire_time, deliver_time, money, cod, checked) VALUES (?, ?, ?, 0, ?, ?, ?, '', 1, ?, ?, 0, 0, 4)",
-				expMailID, mailAuctionType, mailStationeryAuction, a.houseID, a.owner, expSubj, now+30*86400, now)
-			_, _ = cdb.ExecContext(ctx, "INSERT INTO mail_items (mail_id, item_guid, receiver) VALUES (?, ?, ?)", expMailID, a.itemGUID, a.owner)
-			s.sendMailNotify(uint64(a.owner))
-			s.notifyAuctionOwner(uint64(a.owner), uint32(a.id), 0, uint32(a.itemTmpl))
-		}
-	}
-	// C++ AuctionHouseObject::Update (AuctionHouseMgr.cpp:660-664): the
-	// auction row is cleared "in any case" — even when a mail arm bailed on
-	// a missing item. The sweep query above only sees auctions whose item
-	// row still exists, so itemless auctions past the sweep horizon are
-	// cleared here explicitly, their bidder rows with them (C++
-	// AuctionEntry::DeleteFromDB removes both).
-	_, _ = cdb.ExecContext(ctx, `DELETE FROM auctionhouse WHERE time <= ? AND itemguid NOT IN (SELECT guid FROM item_instance)`, now+60)
-	_, _ = cdb.ExecContext(ctx, `DELETE FROM auctionbidders WHERE id NOT IN (SELECT id FROM auctionhouse)`)
-}
-
 func (s *session) sendAuctionBidderNotification(location, auctionID uint32, bidderGUID uint64, bidSum, diff, itemEntry uint32) {
-	buf := protocol.NewBuffer(28)
+	buf := protocol.NewBuffer(32)
 	buf.WriteU32(location)
 	buf.WriteU32(auctionID)
 	buf.WriteU64(bidderGUID)
@@ -1557,26 +1340,6 @@ func (s *session) sendAuctionOwnerNotification(auctionID, bid uint32, itemEntry 
 	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_OWNER_NOTIFICATION), buf.Bytes(), true)
 }
 
-func (s *session) notifyAuctionBidder(recipientGUID, newBidderGUID uint64, location, auctionID, bidSum, diff, itemEntry uint32) {
-	if s.server == nil {
-		return
-	}
-	targetSess := s.server.findSessionByGUID(recipientGUID)
-	if targetSess != nil {
-		targetSess.sendAuctionBidderNotification(location, auctionID, newBidderGUID, bidSum, diff, itemEntry)
-	}
-}
-
-func (s *session) notifyAuctionOwner(ownerGUID uint64, auctionID, bid uint32, itemEntry uint32) {
-	if s.server == nil {
-		return
-	}
-	targetSess := s.server.findSessionByGUID(ownerGUID)
-	if targetSess != nil {
-		targetSess.sendAuctionOwnerNotification(auctionID, bid, itemEntry)
-	}
-}
-
 // notifyMailAvailable is the Server half of the mail-arrival notify used by
 // the mail sweep and send paths: the online receiver's unread count is
 // refreshed and SMSG_RECEIVED_MAIL fires when something is actually waiting.
@@ -1600,81 +1363,89 @@ func (s *session) sendMailNotify(receiverGUID uint64) {
 	s.server.notifyMailAvailable(receiverGUID)
 }
 
-// scanAuctionRows runs an auctionhouse row query and converts the rows to
-// auctionRecord values, skipping rows that fail to scan.
-func scanAuctionRows(ctx context.Context, db *sql.DB, query string, args ...interface{}) []auctionRecord {
-	rows, err := db.QueryContext(ctx, query, args...)
+// scanAuctions reads the auctions of a condition in id order, with the item
+// each one sells (CHAR_SEL_AUCTIONS and CHAR_SEL_AUCTION_ITEMS).
+func (s *Server) scanAuctions(ctx context.Context, where string, args ...any) []auctionRecord {
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, `SELECT ah.id, ah.houseid, ah.itemguid, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ah.Flags,
+		ii.guid IS NOT NULL, COALESCE(ii.itemEntry, 0), COALESCE(ii.count, 0), COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0), COALESCE(ii.enchantments, ''), COALESCE(ii.charges, '')
+		FROM auctionhouse AS ah LEFT JOIN item_instance AS ii ON ii.guid = ah.itemguid WHERE `+where+` ORDER BY ah.id`, args...)
 	if err != nil {
+		if s.Logger != nil {
+			s.Logger.Error("auctions not read", "error", err)
+		}
 		return nil
 	}
 	defer rows.Close()
 	var auctions []auctionRecord
 	for rows.Next() {
-		var id, iGuid, iTmpl, owner, buyout, expTime, bidder, lastBid, startBid, deposit, count, randProp, itemFlags int64
-		if err := rows.Scan(&id, &iGuid, &iTmpl, &owner, &buyout, &expTime, &bidder, &lastBid, &startBid, &deposit, &count, &randProp, &itemFlags); err == nil {
-			auctions = append(auctions, auctionRecord{
-				ID:           uint32(id),
-				ItemGUID:     uint64(iGuid),
-				ItemEntry:    uint32(iTmpl),
-				ItemCount:    uint32(count),
-				Owner:        uint64(owner),
-				Buyout:       uint32(buyout),
-				ExpireTime:   expTime,
-				Bidder:       uint64(bidder),
-				Bid:          uint32(lastBid),
-				StartBid:     uint32(startBid),
-				Deposit:      uint32(deposit),
-				RandomPropID: int32(randProp),
-				ItemFlags:    uint32(itemFlags),
-			})
+		var a auctionRecord
+		if rows.Scan(&a.ID, &a.HouseID, &a.ItemGUID, &a.Owner, &a.Buyout, &a.ExpireTime, &a.Bidder, &a.Bid, &a.StartBid, &a.Deposit, &a.Flags,
+			&a.HasItem, &a.ItemEntry, &a.ItemCount, &a.RandomPropID, &a.ItemFlags, &a.Enchantments, &a.Charges) == nil {
+			auctions = append(auctions, a)
 		}
 	}
 	return auctions
 }
 
-func writeAuctionInfo(buf *protocol.Buffer, a auctionRecord) {
-	now := time.Now().Unix()
-	timeLeftMs := uint32(0)
-	if a.ExpireTime > now {
-		timeLeftMs = uint32((a.ExpireTime - now) * 1000)
+// sendAuctionList sends one of the three auction list results; auctions whose item is gone only count toward the total.
+func (s *session) sendAuctionList(ctx context.Context, opcode uint16, auctions []auctionRecord, total, delay uint32) {
+	count, suffixFactors := uint32(0), make(map[uint32]uint32)
+	list := protocol.NewBuffer(len(auctions) * 148)
+	for _, a := range auctions {
+		if !a.HasItem {
+			continue
+		}
+		var suffixFactor uint32
+		if a.RandomPropID < 0 {
+			factor, known := suffixFactors[a.ItemEntry]
+			if !known {
+				factor = s.inspectSuffixFactor(ctx, a.ItemEntry, int16(a.RandomPropID))
+				suffixFactors[a.ItemEntry] = factor
+			}
+			suffixFactor = factor
+		}
+		writeAuctionInfo(list, a, suffixFactor)
+		count++
+	}
+	packet := protocol.NewBuffer(12 + len(list.Bytes()))
+	packet.WriteU32(count)
+	packet.Write(list.Bytes())
+	packet.WriteU32(total)
+	packet.WriteU32(delay)
+	_ = s.write(opcode, packet.Bytes(), true)
+	s.debug("auction list sent", "account", s.accountName, "opcode", opcode, "count", count, "total", total)
+}
+
+// writeAuctionInfo mirrors AuctionEntry::BuildAuctionInfo (AuctionHouseMgr.cpp:838-870).
+func writeAuctionInfo(buf *protocol.Buffer, a auctionRecord, suffixFactor uint32) {
+	number := func(fields []string, index int) uint32 {
+		if index >= len(fields) {
+			return 0
+		}
+		value, _ := strconv.ParseInt(fields[index], 10, 64)
+		return uint32(value)
 	}
 	buf.WriteU32(a.ID)
 	buf.WriteU32(a.ItemEntry)
-	// C++ AuctionEntry::BuildAuctionInfo (AuctionHouseMgr.cpp:849): the
-	// enchantment block is MAX_INSPECTED_ENCHANTMENT_SLOT = 7 triples
-	// (ItemDefines.h:153), not 6 — one slot short shifts every later field
-	// by 12 bytes on the wire. The Go item model keeps no enchantment
-	// data, so the seven triples stay zeroed.
-	for i := 0; i < 7; i++ {
-		buf.WriteU32(0)
-		buf.WriteU32(0)
-		buf.WriteU32(0)
+	// Seven slots of enchantment id, duration and charges.
+	enchantments := strings.Fields(a.Enchantments)
+	for i := 0; i < auctionListedEnchantments*3; i++ {
+		buf.WriteU32(number(enchantments, i))
 	}
-	// C++ AuctionEntry::BuildAuctionInfo (AuctionHouseMgr.cpp:855-859): the
-	// list packet carries the item's real random property id and item flags.
-	// SuffixFactor stays 0 (no inventory suffix-factor bridge — the factor is
-	// not stored on item_instance); spell charges stay 0 (the charges column
-	// is a serialized 5-slot string, no single-slot bridge); enchantments
-	// stay zeroed (no per-item enchantment model on auction rows).
-	buf.WriteI32(a.RandomPropID) // RandomPropertyId
-	buf.WriteU32(0)              // SuffixFactor
+	buf.WriteI32(a.RandomPropID)
+	buf.WriteU32(suffixFactor)
 	buf.WriteU32(a.ItemCount)
-	buf.WriteU32(0)           // SpellCharges
-	buf.WriteU32(a.ItemFlags) // ItemFlags
+	buf.WriteU32(number(strings.Fields(a.Charges), 0))
+	buf.WriteU32(a.ItemFlags)
 	buf.WriteU64(a.Owner)
 	buf.WriteU32(a.StartBid)
-	// C++ AuctionEntry::BuildAuctionInfo (AuctionHouseMgr.cpp:863): the
-	// minimal-outbid field is `bid ? GetAuctionOutBid() : 0` — the float
-	// 5% of the current bid, floored at 1 copper. Integer math
-	// overflowed uint32 for bids at or above 858,993,460 copper, so the
-	// shared auctionOutBid helper (float, same as CalculatePct) is used.
 	minOutBid := uint32(0)
 	if a.Bid > 0 {
 		minOutBid = auctionOutBid(a.Bid)
 	}
 	buf.WriteU32(minOutBid)
 	buf.WriteU32(a.Buyout)
-	buf.WriteU32(timeLeftMs)
+	buf.WriteU32(uint32((a.ExpireTime - time.Now().Unix()) * 1000))
 	buf.WriteU64(a.Bidder)
 	buf.WriteU32(a.Bid)
 }
@@ -1688,22 +1459,10 @@ func buildAuctionCommandResult(auctionID, action, result uint32) []byte {
 }
 
 // handleAuctionListPendingSales processes CMSG_AUCTION_LIST_PENDING_SALES (0x48F).
-// Reference: WorldSession::HandleAuctionListPendingSales (AuctionHouseHandler.cpp:812).
+// Reference: WorldSession::HandleAuctionListPendingSales (AuctionHouseHandler.cpp:812-830):
+// the auctioneer GUID is skipped without an NPC check and the answer is always a zero count.
 func (s *session) handleAuctionListPendingSales(ctx context.Context, payload []byte) bool {
-	if !s.playerLoaded || s.player == nil {
-		return true
-	}
-	// WorldSession::HandleAuctionListPendingSales (AuctionHouseHandler.cpp:812-830):
-	// the handler only skips the 8-byte auctioneer GUID (read_skip<uint64>,
-	// which throws on a payload under 8 bytes — silent drop, no packet)
-	// and always answers a zero count — the per-sale loop in C++ is
-	// commented out, so no sale data is ever sent, and there is NO NPC
-	// interact check on this path (a prior Go implementation gated on
-	// canInteractWithNPC, an invented restriction that dropped the answer
-	// whenever the player was away from an auctioneer).
-	// (A prior Go implementation parsed pending-sale mails here; that was
-	// invented behavior with no C++ arm, removed for fidelity.)
-	if len(payload) < 8 {
+	if !s.playerLoaded || s.player == nil || len(payload) < 8 {
 		return true
 	}
 	buf := protocol.NewBuffer(4)

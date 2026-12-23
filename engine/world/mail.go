@@ -1050,7 +1050,7 @@ func (s *session) handleMailTakeMoney(ctx context.Context, payload []byte) bool 
 			s.debug("mail money collect tx failed", "account", s.accountName, "mail_id", mailID, "err", err)
 			return true
 		}
-		s.player.Money = newMoney
+		s.shiftMoney(paid)
 		s.questMoneyChanged(ctx)
 		// Reference: Player::SetMoney (Player.cpp:22847-22856) fires
 		// ACHIEVEMENT_CRITERIA_TYPE_HIGHEST_GOLD_VALUE_OWNED on every
@@ -1132,10 +1132,11 @@ func (s *session) handleMailTakeItem(ctx context.Context, payload []byte) bool {
 	// writes into one RunTransaction; the body is pure absolute-value writes
 	// (the COD-payment mail ID is a counter, burning one on a deadlock
 	// replay without duplicating), so it is replay-safe.
-	newMoney := s.player.Money
+	newMoney, codChange := s.player.Money, int32(0)
 	codPayment := cod > 0
 	if codPayment {
-		newMoney, _ = applyMoneyDelta(s.player.Money, s.fireMoneyChangeHook(ctx, -int32(cod)))
+		codChange = s.fireMoneyChangeHook(ctx, -int32(cod))
+		newMoney, _ = applyMoneyDelta(s.player.Money, codChange)
 	}
 	// C++ drafts the COD payment mail only when the original sender still exists
 	// (online session, or a characters-table row — the "check player existence"
@@ -1205,7 +1206,7 @@ func (s *session) handleMailTakeItem(ctx context.Context, payload []byte) bool {
 		return true
 	}
 	if codPayment {
-		s.player.Money = newMoney
+		s.shiftMoney(codChange)
 		// Reference: Player::ModifyMoney(-COD) -> SetMoney -> MoneyChanged
 		// (Player.cpp:16859-16887) rescans required-money quests on every
 		// money change; the COD charge dropped the balance without the

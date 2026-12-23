@@ -1700,16 +1700,23 @@ func (s *session) modifyPlayerMoney(ctx context.Context, amount int32) bool {
 		return false
 	}
 	amount = s.fireMoneyChangeHook(ctx, amount)
-	value, ok := applyMoneyDelta(s.player.Money, amount)
-	if !ok {
+	if !s.shiftMoney(amount) {
 		// Player::ModifyMoney (Player.cpp:22836-22840): the money-limit
 		// hook fires before the equip error, on the rejected amount.
 		s.triggerPlayerEvent(ctx, scripting.PlayerEventMoneyLimit, s.luaPlayer(), amount)
 		s.sendEquipError(equipErrTooMuchGold, 0)
 		return false
 	}
-	s.player.Money = value
 	return true
+}
+
+// shiftMoney applies one money change without hooks; it returns false above the money limit.
+func (s *session) shiftMoney(amount int32) bool {
+	s.moneyMu.Lock()
+	defer s.moneyMu.Unlock()
+	value, ok := applyMoneyDelta(s.player.Money, amount)
+	s.player.Money = value
+	return ok
 }
 
 // setPlayerMoney persists an absolute money value, mirroring the

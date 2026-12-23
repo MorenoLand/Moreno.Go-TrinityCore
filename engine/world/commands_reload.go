@@ -250,6 +250,8 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 		s.server.reloadAchievementTable(arm.table)
 	case "quest_template":
 		s.server.forgetCriteriaQuests()
+	case "auctionhouse":
+		s.server.loadAuctions(ctx)
 	}
 	if arm.table == "disables" {
 		s.server.invalidateVMapDisableFlags()
