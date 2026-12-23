@@ -546,7 +546,7 @@ func (s *Server) buildNearbyGameObjectUpdates(ctx context.Context, state playerS
 		if !isGM && s.isGameObjectHiddenInInstance(state.Map, state.InstanceID, gameObjectGUID(spawn.GUID, spawn.Entry)) {
 			continue
 		}
-		if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeGameObject, spawn.GUID) {
+		if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeGameObject, spawn.GUID) || s.spawnPooledOut(spawnTypeGameObject, gameObjectGUID(spawn.GUID, spawn.Entry)) {
 			continue
 		}
 		if spawn.Type != GameObjectTypeTransport && spawn.Type != GameObjectTypeDestructibleBuilding && !s.playerCanDetectGameObject(observer, state, spawn.X, spawn.Y, spawn.Z, spawn.Type, data9, data11, addonInvisType, addonInvisValue, 0) {

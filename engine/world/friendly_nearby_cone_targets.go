@@ -379,7 +379,7 @@ func (s *session) friendlyScanCandidates(ctx context.Context, cx, cy, radius flo
 				var x, y, z, reach float64
 				if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health, &reach, &typeFlags) == nil {
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; !hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; !hasMotion && !s.server.spawnPooledOut(spawnTypeCreature, guid) {
 						visit(friendlyCandidate{guid: guid, mapID: uint32(rowMap), instanceID: instanceID,
 							x: float32(x), y: float32(y), z: float32(z), unitFlags: uint32(unitFlags),
 							flagsExtra: uint32(flagsExtra), health: uint32(health), faction: uint32(faction), typeFlags: uint32(typeFlags), entry: uint32(entry),

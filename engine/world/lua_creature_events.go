@@ -5393,7 +5393,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// visibility mark, spawn hooks + BossAI OnReset). A dead
 	// no-DB-row creature (temp summon/pet, spawnId 0) is a no-op in
 	// non-compat C++ and stays one here. Residuals: random-gender
-	// display re-roll and PoolMgr UpdatePool have no Go twin on any
+	// display re-roll has no Go twin on any
 	// respawn path; the alive compat leg approximates
 	// DestroyForNearbyPlayers + UpdateObjectVisibility with a destroy
 	// broadcast plus the visibility-dirty mark.

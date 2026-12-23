@@ -785,7 +785,7 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 						continue
 					}
 					if uint32(rowMap) != m.Map {
@@ -935,7 +935,7 @@ func (s *Server) creatureEntryNearbyTarget(ctx context.Context, m *creatureMotio
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 						continue
 					}
 					if uint32(rowMap) != m.Map {
@@ -1156,7 +1156,7 @@ func (s *Server) creatureHostileNearbyTarget(ctx context.Context, m *creatureMot
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 						continue
 					}
 					if guid == m.GUID || uint32(rowMap) != m.Map || health <= 0 {
@@ -1382,7 +1382,7 @@ func (s *Server) creatureFriendlyNearbyTarget(ctx context.Context, m *creatureMo
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 						continue
 					}
 					if uint32(rowMap) != m.Map || health <= 0 {
@@ -1598,7 +1598,7 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 						continue
 					}
 					if uint32(rowMap) != m.Map {

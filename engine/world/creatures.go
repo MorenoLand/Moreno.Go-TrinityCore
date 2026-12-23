@@ -353,7 +353,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 				count--
 				continue
 			}
-			if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeCreature, spawns[index].GUID) {
+			if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeCreature, spawns[index].GUID) || s.spawnPooledOut(spawnTypeCreature, creatureWorldGUID(spawns[index].GUID, spawns[index].Entry)) {
 				count--
 				continue
 			}
@@ -421,7 +421,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 			count--
 			continue
 		}
-		if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeCreature, spawns[index].GUID) {
+		if s.spawnGroupHiddenFromSweep(ctx, state.Map, state.InstanceID, spawnTypeCreature, spawns[index].GUID) || s.spawnPooledOut(spawnTypeCreature, creatureWorldGUID(spawns[index].GUID, spawns[index].Entry)) {
 			count--
 			continue
 		}

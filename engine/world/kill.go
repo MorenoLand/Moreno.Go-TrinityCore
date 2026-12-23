@@ -3655,7 +3655,8 @@ func (s *Server) checkRespawnSpawnGroupInactive(ctx context.Context, respawn cre
 // second copy alongside it (Map.cpp:3065-3072), but Go's motion map is
 // keyed by world GUID and cannot hold the duplicate, so the respawn is
 // dropped rather than resetting the escorting motion in place. A
-// linked master defers (checkRespawnLinkedDeferral).
+// linked master defers (checkRespawnLinkedDeferral). A pooled spawn skips
+// the alive check and hands the respawn to its pool.
 func (s *Server) checkRespawnGates(ctx context.Context, respawn creatureRespawn, now time.Time, pendingAt map[respawnPendingKey]time.Time, alive bool) (newAt time.Time, saveRow, proceed bool) {
 	compat := s.spawnGroupCompatModeFor(ctx, spawnTypeCreature, respawn.GUID, respawn.Map, respawn.InstanceID)
 	if s.checkRespawnSpawnGroupInactive(ctx, respawn) {
@@ -3664,13 +3665,13 @@ func (s *Server) checkRespawnGates(ctx context.Context, respawn creatureRespawn,
 		}
 		return time.Time{}, false, false
 	}
-	if alive {
+	if alive && s.poolOf(spawnTypeCreature, respawn.GUID) == 0 {
 		return time.Time{}, false, false
 	}
 	if newAt, ok := s.checkRespawnLinkedDeferral(ctx, respawn, now, pendingAt, compat); ok {
 		return newAt, true, false
 	}
-	return time.Time{}, false, true
+	return time.Time{}, false, !s.respawnPooledCreature(ctx, respawn.Map, respawn.InstanceID, respawn.GUID, respawn.Health)
 }
 
 // respawnPendingKey scopes a pending respawn time to its map instance:

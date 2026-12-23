@@ -138,6 +138,7 @@ func (s *Server) despawnOrUnsummonGameObject(st *dynamicGameObjectState, delay t
 		return
 	}
 	ctx := context.Background()
+	defer s.updatePool(ctx, spawnTypeGameObject, spawnID)
 	var respawnSecs int64
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(spawntimesecs, 0) FROM gameobject WHERE guid = ?", spawnID).Scan(&respawnSecs); err != nil || respawnSecs <= 0 || s.spawnGroupCompatModeFor(ctx, spawnTypeGameObject, spawnID, mapID, instanceID) {
 		return

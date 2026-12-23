@@ -303,7 +303,7 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 						continue
 					}
 					if uint32(rowMap) != m.Map {
@@ -1432,7 +1432,7 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 				var x, y, z float64
 				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health, &typeFlags) == nil {
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; !hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; !hasMotion && !s.server.spawnPooledOut(spawnTypeCreature, guid) {
 						st := s.server.loadCreatureStats(ctx, uint32(entry))
 						candAlly, candBlocked := allyOf(uint32(faction)), false
 						if checkType == targetCheckAlly || checkType == targetCheckParty || checkType == targetCheckRaid {
@@ -1821,7 +1821,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 				var x, y, z float64
 				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health, &typeFlags) == nil {
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; !hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; !hasMotion && !s.spawnPooledOut(spawnTypeCreature, guid) {
 						st := s.loadCreatureStats(ctx, uint32(entry))
 						hostile := s.creatureFactionHostileTo(m.Faction, uint32(faction))
 						staticAlly := !hostile

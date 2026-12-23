@@ -1481,6 +1481,9 @@ func (s *Server) armGameObjectRespawnTimer(goState *dynamicGameObjectState, at t
 		if staticSpawn {
 			s.deleteRespawnRow(context.Background(), spawnTypeGameObject, spawnID, mapID, instanceID)
 		}
+		if staticSpawn && s.respawnPooledGameObject(context.Background(), mapID, instanceID, spawnID, guid) {
+			return
+		}
 		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, false)
 		s.objectsMu.Lock()
 		st = s.gameObjectStateLocked(mapID, instanceID, guid)
@@ -1691,7 +1694,7 @@ func (s *Server) isGameObjectHiddenInInstance(mapID, instanceID uint32, guid uin
 	}
 	hidden = hidden || s.gameObjectAwaitingTemporarySpawnLocked(mapID, instanceID, guid)
 	s.objectsMu.RUnlock()
-	return hidden
+	return hidden || s.spawnPooledOut(spawnTypeGameObject, guid)
 }
 
 // gameObjectPositionInInstance returns the live dynamic GO position for the

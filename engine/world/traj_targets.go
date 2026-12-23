@@ -264,7 +264,7 @@ func (s *Server) trajCandidatesForCaster(ctx context.Context, caster trajCaster,
 					continue
 				}
 				guid := creatureWorldGUID(uint32(low), uint32(entry))
-				if _, hasMotion := motionGUIDs[guid]; hasMotion {
+				if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 					continue
 				}
 				stats := s.loadCreatureStats(ctx, uint32(entry))

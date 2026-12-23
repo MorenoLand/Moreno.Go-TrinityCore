@@ -2060,6 +2060,9 @@ func (s *Server) respawnCreatureNow(ctx context.Context, motion *creatureMotion,
 	if health == 0 {
 		health = 1
 	}
+	if s.respawnPooledCreature(ctx, broadcastMap, broadcastInstance, spawnGUID, health) {
+		return true
+	}
 	if found && s.WorldStore != nil && s.WorldStore.DB != nil {
 		if _, err := s.WorldStore.DB.ExecContext(ctx, "UPDATE creature SET curhealth = ? WHERE guid = ?", health, spawnGUID); err != nil {
 			return false

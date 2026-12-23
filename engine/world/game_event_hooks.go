@@ -83,6 +83,7 @@ func (s *Server) updateGameEventHooks(ctx context.Context) {
 	starts, stops := gameEventSetDiff(s.gameEventActive, next)
 	s.gameEventActive = next
 	s.gameEventHookMu.Unlock()
+	s.initEventPools(ctx, next)
 	for _, id := range starts {
 		s.applyGameEventTransition(ctx, id, true)
 	}
@@ -164,6 +165,8 @@ func (s *Server) applyGameEventTransition(ctx context.Context, id int64, start b
 		// UnApplyEvent (GameEventMgr.cpp:1155-1163) runs the SAI
 		// scripts first, before the worldstate cleanup below.
 		s.smartGameEvent(ctx, uint32(id), false)
+		s.spawnPoolsForEvent(ctx, id, false)
+		s.spawnPoolsForEvent(ctx, -id, true)
 		s.setWorldState(ctx, uint32(id), 0)
 		return
 	}
@@ -185,6 +188,8 @@ func (s *Server) applyGameEventTransition(ctx context.Context, id int64, start b
 	if ev.Announce == 1 || (ev.Announce == 2 && s.Config.EventAnnounce) {
 		s.broadcastGameEventAnnounce(ctx, ev.Description)
 	}
+	s.spawnPoolsForEvent(ctx, id, true)
+	s.spawnPoolsForEvent(ctx, -id, false)
 	// ApplyNewEvent (GameEventMgr.cpp:1196-1208) runs the SAI scripts
 	// last, after the spawn/quest/worldstate legs.
 	s.smartGameEvent(ctx, uint32(id), true)

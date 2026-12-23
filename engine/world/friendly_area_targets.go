@@ -471,7 +471,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 				var x, y, z float64
 				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health, &typeFlags) == nil {
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; !hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; !hasMotion && !s.server.spawnPooledOut(spawnTypeCreature, guid) {
 						// Static spawns have no owner tracking, so they
 						// are wild for the PvC arm (Object.cpp:3178-3183)
 						// and pass only with TREAT_AS_RAID_UNIT/CAN_ASSIST,

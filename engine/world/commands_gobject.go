@@ -781,9 +781,9 @@ func (s *session) handleGObjectNear(ctx context.Context, args []string) bool {
 
 // handleGObjectTarget mirrors HandleGameObjectTargetCommand (cs_gobject.cpp:187):
 // nearest spawn by entry id, by template-name substring, or (bare form) the
-// nearest spawns filtered to active game events. Pool filtering is skipped —
-// the Go tree has no PoolMgr bridge (documented gap) — and the live-respawn
-// lines are emitted only when a dynamic state exists for the spawn.
+// nearest spawns filtered to active game events. The first spawn its pool
+// has picked, or that has no pool, is taken. The live-respawn lines are
+// emitted only when a dynamic state exists for the spawn.
 // The detail line is LANG_GAMEOBJECT_DETAIL (524); empty results give
 // LANG_COMMAND_TARGETOBJNOTFOUND (266); the event clause mirrors the C++
 // eventFilter ("eventEntry IS NULL OR eventEntry IN (<active>)").
@@ -853,7 +853,15 @@ func (s *session) handleGObjectTarget(ctx context.Context, args []string) bool {
 		s.sendSysMessage("Cannot find any gameobject.") // LANG_COMMAND_TARGETOBJNOTFOUND (266)
 		return true
 	}
-	r := found[0]
+	picked := 0
+	for picked < len(found)-1 && s.server.spawnPooledOut(spawnTypeGameObject, gameObjectGUID(found[picked].guid, found[picked].entry)) {
+		picked++
+	}
+	r := found[picked]
+	if s.server.spawnPooledOut(spawnTypeGameObject, gameObjectGUID(r.guid, r.entry)) {
+		s.sendSysMessage(fmt.Sprintf("Gameobject (Entry: %d) does not exist.", r.entry))
+		return true
+	}
 	tmpl, err := gobjectTemplateByEntry(ctx, db, r.entry)
 	if err != nil {
 		s.sendSysMessage(fmt.Sprintf("Gameobject (Entry: %d) does not exist.", r.entry)) // LANG_GAMEOBJECT_NOT_EXIST (522)
@@ -865,8 +873,7 @@ func (s *session) handleGObjectTarget(ctx context.Context, args []string) bool {
 		s.sendSysMessage(fmt.Sprintf("Default respawn: %s Current respawn: %s",
 			secsToTimeStringShort(0), secsToTimeStringShort(0))) // LANG_COMMAND_RAWPAWNTIMES (582)
 	}
-	// Fidelity gaps: pool membership (no PoolMgr bridge), and live respawn
-	// timers (the dynamic state carries no respawn-delay model), so the
+	// Fidelity gap: live respawn timers (the dynamic state carries no respawn-delay model), so the
 	// respawn line reports zeros when a live state exists at all.
 	return true
 }

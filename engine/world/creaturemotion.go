@@ -11239,7 +11239,8 @@ func (s *Server) updateActiveCreatures(ctx context.Context) {
 			s.motionMu.Lock()
 			_, evadePending := s.evadeDespawns[creatureWorldGUID(uint32(guid), uint32(entry))]
 			s.motionMu.Unlock()
-			if evadePending {
+			if worldGUID := creatureWorldGUID(uint32(guid), uint32(entry)); evadePending || s.spawnPooledOut(spawnTypeCreature, worldGUID) ||
+				s.findCreatureMotion(p.Map, p.InstanceID, worldGUID) == nil && s.spawnGroupHiddenFromSweep(ctx, p.Map, p.InstanceID, spawnTypeCreature, uint32(guid)) {
 				continue
 			}
 			if curHealth <= 0 {

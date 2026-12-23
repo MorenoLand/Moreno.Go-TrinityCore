@@ -1787,7 +1787,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 				var x, y, z float64
 				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health) == nil {
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
-					if _, hasMotion := motionGUIDs[guid]; !hasMotion {
+					if _, hasMotion := motionGUIDs[guid]; !hasMotion && !s.server.spawnPooledOut(spawnTypeCreature, guid) {
 						accept(guid, uint32(mapID), player.InstanceID, float32(x), float32(y), float32(z), uint32(faction), uint32(unitFlags), uint32(flagsExtra), uint32(health))
 					}
 				}

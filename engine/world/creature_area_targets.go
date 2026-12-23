@@ -311,7 +311,7 @@ func (s *Server) creatureAIAreaEnemyCreatures(ctx context.Context, motion *creat
 					continue
 				}
 				guid := creatureWorldGUID(uint32(low), uint32(entry))
-				if _, hasMotion := motionGUIDs[guid]; hasMotion {
+				if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 					continue
 				}
 				if _, dup := seen[guid]; dup {
@@ -572,7 +572,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 					continue
 				}
 				guid := creatureWorldGUID(uint32(low), uint32(entry))
-				if _, hasMotion := motionGUIDs[guid]; hasMotion {
+				if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 					continue
 				}
 				if _, dup := seen[guid]; dup {
@@ -1367,7 +1367,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 					continue
 				}
 				guid := creatureWorldGUID(uint32(low), uint32(entry))
-				if _, hasMotion := motionGUIDs[guid]; hasMotion {
+				if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 					continue
 				}
 				if _, dup := seen[guid]; dup {
@@ -1813,7 +1813,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 					continue
 				}
 				guid := creatureWorldGUID(uint32(low), uint32(entry))
-				if _, hasMotion := motionGUIDs[guid]; hasMotion {
+				if _, hasMotion := motionGUIDs[guid]; hasMotion || s.spawnPooledOut(spawnTypeCreature, guid) {
 					continue
 				}
 				if _, dup := seen[guid]; dup {
