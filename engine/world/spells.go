@@ -60,6 +60,9 @@ const (
 	spellAttr0CUNeedsAmmoData              uint32 = 0x00080000 // SPELL_ATTR0_CU_NEEDS_AMMO_DATA (SpellInfo.h:197)
 	spellAttr0CUIgnoreArmor                uint32 = 0x00008000 // SPELL_ATTR0_CU_IGNORE_ARMOR (SpellInfo.h:193)
 	spellAttr0CUEnchantProc                uint32 = 0x00000001 // SPELL_ATTR0_CU_ENCHANT_PROC (SpellInfo.h:178)
+	spellAttr0CUNoInitialThreat            uint32 = 0x00000010 // SPELL_ATTR0_CU_NO_INITIAL_THREAT (SpellInfo.h:182)
+	spellAttr0CUAuraCC                     uint32 = 0x00000020 // SPELL_ATTR0_CU_AURA_CC (SpellInfo.h:183)
+	spellAttr0CUSchoolNormalMagic          uint32 = 0x00200000 // SPELL_ATTR0_CU_SCHOOLMASK_NORMAL_WITH_MAGIC (SpellInfo.h:199)
 	spellAttr0OnNextSwing                  uint32 = 0x00000004 // SPELL_ATTR0_ON_NEXT_SWING (SharedDefines.h:414)
 	spellAttr0Tradespell                   uint32 = 0x00000020 // SPELL_ATTR0_TRADESPELL (SharedDefines.h:417)
 	spellAttr3NoDoneBonus                  uint32 = 0x20000000 // SPELL_ATTR3_NO_DONE_BONUS (SharedDefines.h:552) — ATTR3 is Go's AttributesEx3 (Spell.dbc field 7 = AttributesExC)
@@ -1075,7 +1078,7 @@ func (s *session) applySkillStepEffect(ctx context.Context, spell wotlk.Spell, e
 	}
 	// SpellEffects.cpp:2644 — the damage<0 gate and the tier rank both read
 	// the per-target CalculateDamage (rolled), not the flat base.
-	damage := eff.CalcValueForLevel(spell, casterLevel)
+	damage := s.effectValue(spell, eff, casterLevel)
 	if damage < 0 {
 		return // SpellEffects.cpp:2644
 	}
@@ -1530,8 +1533,8 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 	// direction is C++-custom-attr driven — CU_CONE_BACK (set in
 	// SpellMgr.cpp:2840 when SpellVisual[0] == 3879) keeps targets in the back
 	// cone (WorldObject::isInBack, Object.cpp:1417: !HasInArc(2*pi - arc));
-	// CU_CONE_LINE has no write site in C++ (only the read at Spell.cpp:8439)
-	// and is a no-op. Otherwise the front cone at the hardcoded M_PI/2
+	// CU_CONE_LINE (set by spell_custom_attr rows, read at Spell.cpp:8439)
+	// keeps targets in a line. Otherwise the front cone at the hardcoded M_PI/2
 	// cone targets (24/54/104) below.
 	//
 	// SelectImplicitConeTargets (Spell.cpp:1176) and SelectImplicitAreaTargets
@@ -1547,7 +1550,6 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 	// (dest center, center LOS) — and a candidate passes when any group
 	// accepts it. The merged MaxAffectedTargets cap below is unchanged
 	// (C++ caps each effect's list separately, Spell.cpp:1207/1293).
-	backCone := len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3879
 	// Spell.cpp:1192 (cone) / 1282 (area): when an effect has no radius entry
 	// (CalcRadius == 0), its radius falls back to the spell's max range —
 	// per effect, via GetMaxRange(IsPositiveEffect(effIndex)) (hostile/
@@ -1614,7 +1616,8 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 			}
 		}
 	}
-	destX, destY, destZ := s.player.X, s.player.Y, s.player.Z
+	srcX, srcY, srcZ, _ := s.castPosition(ctx)
+	destX, destY, destZ := srcX, srcY, srcZ
 	if hasDestLeg && target.Flags&protocol.SpellTargetFlagDestLocation != 0 {
 		destX, destY, destZ = target.Destination.X, target.Destination.Y, target.Destination.Z
 	} else if hasDestLeg && target.Flags&protocol.SpellTargetFlagUnitWireMask != 0 && target.UnitGUID != 0 {
@@ -1627,7 +1630,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 		groups = append(groups, areaEnemyLegGroup{radius: coneRadius, cone: true, centerX: s.player.X, centerY: s.player.Y, centerZ: s.player.Z})
 	}
 	if hasSrc {
-		groups = append(groups, areaEnemyLegGroup{radius: srcRadius, centerX: s.player.X, centerY: s.player.Y, centerZ: s.player.Z})
+		groups = append(groups, areaEnemyLegGroup{radius: srcRadius, centerX: srcX, centerY: srcY, centerZ: srcZ})
 	}
 	if hasDestLeg {
 		groups = append(groups, areaEnemyLegGroup{radius: destRadius, centerX: destX, centerY: destY, centerZ: destZ})
@@ -1646,23 +1649,16 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 	// the family's LOS anchor (Spell.cpp:7479-7492: cone selection passes
 	// losPosition == nullptr so candidates need caster LOS, area selection
 	// passes losPosition == center so candidates need center LOS).
-	geometryPasses := func(guid uint64, x, y, z float32) bool {
+	geometryPasses := func(guid uint64, x, y, z, reach float32) bool {
 		for _, g := range groups {
 			// WorldObjectSpellAreaTargetCheck::operator() (Spell.cpp:8409): the
 			// area is a cylinder — 2D distance within the radius AND |dz| within
-			// the radius — not a 3D sphere. (The combat-reach term inside
-			// IsWithinDist2d has no Go model.)
-			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			// the radius — not a 3D sphere.
+			if !inSpellCylinder(x, y, z, reach, g.centerX, g.centerY, g.centerZ, g.radius) {
 				continue
 			}
 			if g.cone {
-				if backCone {
-					// WorldObject::isInBack (Object.cpp:1417): !HasInArc(2*pi - arc, target).
-					if hasInArc(s.player.Orientation, s.player.X, s.player.Y, x, y, 2*math.Pi-math.Pi/2) {
-						continue
-					}
-				} else if !hasInArc(s.player.Orientation, s.player.X, s.player.Y, x, y, math.Pi/2) {
+				if !coneSelects(spell, s.player.Orientation, s.player.X, s.player.Y, playerCombatReachOrDefault(s.player.CombatReach), x, y, reach) {
 					continue
 				}
 				// Spell::CheckEffectTarget default arm (Spell.cpp:7483-7492):
@@ -1702,7 +1698,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 	player := playerPos{Map: s.player.Map, InstanceID: s.player.InstanceID, X: s.player.X, Y: s.player.Y, Z: s.player.Z, GUID: s.playerGUID, Race: s.player.Race, Class: s.player.Class, Level: s.player.Level, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
 	targets := make([]uint64, 0)
 	seen := make(map[uint64]struct{})
-	accept := func(guid uint64, mapID, instanceID uint32, x, y, z float32, faction, unitFlags, flagsExtra, health uint32) {
+	accept := func(guid uint64, mapID, instanceID uint32, x, y, z, reach float32, faction, unitFlags, flagsExtra, health uint32) {
 		// WorldObjectSpellTargetCheck::operator() (Spell.cpp:8316): TARGET_CHECK_ENEMY
 		// rejects totems (Spell.cpp:8324) — live player totems are visible to the
 		// sweep via motionMap (totems.go registers them there).
@@ -1710,7 +1706,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 			return
 		}
 		// Per-leg geometry: cylinder + arc + LOS of any leg family.
-		if !geometryPasses(guid, x, y, z) {
+		if !geometryPasses(guid, x, y, z, reach) {
 			return
 		}
 		if _, ok := seen[guid]; ok {
@@ -1738,7 +1734,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 			continue
 		}
 		motionGUIDs[motion.GUID] = struct{}{}
-		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.Faction, motion.UnitFlags, motion.FlagsExtra, motion.Health)
+		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.CombatReach, motion.Faction, motion.UnitFlags, motion.FlagsExtra, motion.Health)
 	}
 	s.server.sessionsMu.RLock()
 	for targetSession := range s.server.sessions {
@@ -1758,7 +1754,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 			continue
 		}
 		// Per-leg geometry: cylinder + arc + LOS of any leg family.
-		if !geometryPasses(targetSession.playerGUID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z) {
+		if !geometryPasses(targetSession.playerGUID, targetSession.player.X, targetSession.player.Y, targetSession.player.Z, playerCombatReachOrDefault(targetSession.player.CombatReach)) {
 			continue
 		}
 		if _, ok := seen[targetSession.playerGUID]; ok {
@@ -1770,7 +1766,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 	s.server.sessionsMu.RUnlock()
 	// The CREATURE container is dropped by the GetSearcherTypeMask attribute arm above.
 	if !playersOnly && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, player.Map, float64(boxMinX), float64(boxMaxX), float64(boxMinY), float64(boxMaxY))
+		rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, player.Map, float64(boxMinX-unitSearchMargin), float64(boxMaxX+unitSearchMargin), float64(boxMinY-unitSearchMargin), float64(boxMaxY+unitSearchMargin))
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -1779,7 +1775,7 @@ func (s *session) spellAreaEnemyTargets(ctx context.Context, spell wotlk.Spell, 
 				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health) == nil {
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
 					if _, hasMotion := motionGUIDs[guid]; !hasMotion && !s.server.spawnPooledOut(spawnTypeCreature, guid) {
-						accept(guid, uint32(mapID), player.InstanceID, float32(x), float32(y), float32(z), uint32(faction), uint32(unitFlags), uint32(flagsExtra), uint32(health))
+						accept(guid, uint32(mapID), player.InstanceID, float32(x), float32(y), float32(z), s.server.loadCreatureStats(ctx, uint32(entry)).CombatReach, uint32(faction), uint32(unitFlags), uint32(flagsExtra), uint32(health))
 					}
 				}
 			}
@@ -2171,8 +2167,7 @@ func (s *session) calculateSpellPowerCost(spell wotlk.Spell) uint32 {
 	if spell.ManaCostPct > 0 {
 		switch pType {
 		case 0xFFFFFFFE: // health as power used: pct of created health (SpellInfo.cpp:3181-3183)
-			// Go tracks no GetCreateHealth; MaxHealth is the bridge.
-			cost += int32(s.player.MaxHealth) * int32(spell.ManaCostPct) / 100
+			cost += int32(uint64(s.player.createHealth()) * uint64(spell.ManaCostPct) / 100)
 		case 0: // Mana: calculate percentage from BaseMana per TrinityCore Player::GetCreateMana()
 			basePower := s.player.BaseMana
 			if basePower == 0 {
@@ -5661,20 +5656,23 @@ func (s *session) checkTriggeredChargeCast(ctx context.Context, spell wotlk.Spel
 // and the cast fails SPELL_FAILED_NOPATH when the path is too long
 // (PATHFIND_SHORT), unbuildable or partial (PATHFIND_NOPATH /
 // PATHFIND_INCOMPLETE), or ends more than 5 yards above the target
-// (IsInvalidDestinationZ). The built path itself is not stored: Go has
-// no per-cast carrier between CheckCast and the LAUNCH_TARGET effect,
-// so the movement legs rebuild the geometry at effect time — the
-// player snap in handleEffectCharge, the poly walk in
-// creatureEffectChargePrepath. A nil path source (no live player)
+// (IsInvalidDestinationZ). The movement legs rebuild the path at effect
+// time (chargePath, creatureEffectChargePrepath). A nil path source (no live player)
 // skips validation, like the unresolvable-target skip above. Returns
 // the SPELL_FAILED_* result code, 0 on success.
 func (s *session) chargePreGeneratedPath(spell wotlk.Spell, tgt combatTarget) uint8 {
+	_, fail := s.chargePath(spell, tgt)
+	return fail
+}
+
+// chargePath is the CheckCast path build with its result, shortened to the target's combat reach.
+func (s *session) chargePath(spell wotlk.Spell, tgt combatTarget) ([]pathVec, uint8) {
 	if s == nil || s.player == nil || s.server == nil {
-		return 0
+		return nil, 0
 	}
 	src := newPlayerPathSource(s)
 	if src == nil {
-		return 0
+		return nil, 0
 	}
 	// SpellInfo::GetMaxRange(true) (SpellInfo.cpp:3061-3072) is the
 	// friendly DBC max with SPELLMOD_RANGE folded through the mod
@@ -5690,19 +5688,20 @@ func (s *session) chargePreGeneratedPath(spell wotlk.Spell, tgt combatTarget) ui
 	gen := NewPathGenerator(s.server, src)
 	gen.SetPathLengthLimit(maxRange*1.5 + reach)
 	if !gen.CalculatePath(tgt.X, tgt.Y, tgt.Z, false) {
-		return spellFailedNoPath
+		return nil, spellFailedNoPath
 	}
 	pt := gen.PathType()
 	if pt&pathfindShort != 0 {
-		return spellFailedNoPath
+		return nil, spellFailedNoPath
 	}
 	if pt&(pathfindNopath|pathfindIncomplete) != 0 {
-		return spellFailedNoPath
+		return nil, spellFailedNoPath
 	}
 	if gen.IsInvalidDestinationZ(tgt.Z) {
-		return spellFailedNoPath
+		return nil, spellFailedNoPath
 	}
-	return 0
+	gen.ShortenPathUntilDist(pathVec{tgt.X, tgt.Y, tgt.Z}, reach)
+	return gen.PathPoints(), 0
 }
 
 func (s *session) checkLearnSpellCast(ctx context.Context, spell wotlk.Spell, target protocol.SpellTargetData) uint8 {
@@ -5765,7 +5764,7 @@ func (s *session) learnSpellEffectTarget(ctx context.Context, castSpellID uint32
 	spellToLearn := eff.TriggerSpell
 	if castSpellID == 483 || castSpellID == 55884 {
 		// SpellEffects.cpp:2422 — the taught spell rides the rolled damage.
-		spellToLearn = uint32(eff.CalcValueForLevel(spell, casterLevel))
+		spellToLearn = uint32(s.effectValue(spell, eff, casterLevel))
 	}
 	if spellToLearn != 0 {
 		s.learnSpell(ctx, spellToLearn)
@@ -6339,9 +6338,7 @@ func (s *session) handleEffectPickpocket(ctx context.Context, targetGUID uint64,
 // itemTarget arm (ITEM_FIELD_FLAG_UNLOCKED, SpellEffects.cpp:2032-2035)
 // lives in handleEffectOpenLockItem: the flag lands in item_instance.flags
 // and handleOpenItem consults it, so an unlocked item opens despite its LockID.
-// The spell-1842 owned-trap deactivation arm
-// (SpellEffects.cpp:1994-1998) is unreachable: Go spawns no player-owned trap
-// GOs. The despawned-GO cheat gate (SpellEffects.cpp:1883-1889) is ported
+// The spell-1842 arm (SpellEffects.cpp:1994-1998) removes an owned trap. The despawned-GO cheat gate (SpellEffects.cpp:1883-1889) is ported
 // below via the hidden registry, which is how static GOs despawn in Go
 // (fully-looted chest, deactivated trap/ritual, Lua Despawn). The GOOBER
 // Use arm, QUESTGIVER gossip arm, and the SPELL_FOCUS/CHEST linked-trap
@@ -6378,6 +6375,10 @@ func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.Spel
 	// arms, the lock check, SendLoot and the skill-up leg. Immunity reads
 	// the maintained flag bit (playerGOImmunityBlocked), like the CMSG path (gameobjects.go).
 	if haveType && goCannotBeUsedUnderImmunity(goType, goTpl) && s.playerGOImmunityBlocked() {
+		return
+	}
+	if spell.ID == spellDisarmTrap && goState != nil && goState.Type == GameObjectTypeTrap && goState.OwnerGUID != 0 {
+		s.server.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, goGUID)
 		return
 	}
 	// The outdoor PvP arm (SpellEffects.cpp:2001-2004) follows the losOK
@@ -6487,9 +6488,12 @@ func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.Spel
 			return
 		}
 		// Spell::SendLoot CHEST arm (SpellEffects.cpp:1926-1938): the
-		// linked trap (chest.linkedTrapId, data7) fires, then loot
-		// proceeds (the eventId ScriptsStart leg stays unmodeled).
+		// event script (data6) starts and the linked trap
+		// (chest.linkedTrapId, data7) fires, then loot proceeds.
 		if goType == GameObjectTypeChest {
+			if goTpl[6] != 0 {
+				s.server.scriptsStart(ctx, goState.Map, goState.InstanceID, scriptsEvent, uint32(goTpl[6]), scriptPlayerObject(s), scriptGameObjectObject(goState))
+			}
 			s.triggerLinkedTrapGameObject(ctx, goState, goTpl[7])
 		}
 	}
@@ -7053,7 +7057,7 @@ func (s *session) checkSummonCast(spell wotlk.Spell) uint8 {
 		if props.Control != summonCategoryPet && props.Control != summonCategoryPuppet {
 			continue
 		}
-		if props.Control == summonCategoryPet && spell.AttributesEx&spellAttr1DismissPet == 0 && s.player.PetGUID != 0 {
+		if props.Control == summonCategoryPet && spell.AttributesEx&spellAttr1DismissPet == 0 && s.petSlotGUID() != 0 {
 			return spellFailedAlreadyHaveSummon
 		}
 		// Spell.cpp:5818-5825: SUMMON_CATEGORY_PET falls through to the
@@ -7097,7 +7101,7 @@ func (s *session) checkCreateTamedPetCast(spell wotlk.Spell, target protocol.Spe
 		return 0
 	}
 	if ts := s.server.findSessionByGUID(target.UnitGUID); ts != nil && ts.player != nil {
-		if spell.AttributesEx&spellAttr1DismissPet == 0 && ts.player.PetGUID != 0 {
+		if spell.AttributesEx&spellAttr1DismissPet == 0 && ts.petSlotGUID() != 0 {
 			return spellFailedAlreadyHaveSummon
 		}
 		return 0
@@ -7674,7 +7678,7 @@ func (s *session) checkEffectTargetCharm(spell wotlk.Spell, eff wotlk.SpellEffec
 			return false
 		}
 		if level, ok := s.casterLevelByGUID(casterGUID); ok {
-			if value := eff.CalcValueForLevel(spell, level); value != 0 && int32(ts.player.Level) > value {
+			if value := s.server.unitEffectValues(s.player.Map, s.player.InstanceID, casterGUID, spell, level)[eff.Index]; value != 0 && int32(ts.player.Level) > value {
 				return false
 			}
 		}
@@ -7699,7 +7703,7 @@ func (s *session) checkEffectTargetCharm(spell wotlk.Spell, eff wotlk.SpellEffec
 		return false
 	}
 	if level, ok := s.casterLevelByGUID(casterGUID); ok {
-		if value := eff.CalcValueForLevel(spell, level); value != 0 && int32(tm.Level) > value {
+		if value := s.server.unitEffectValues(s.player.Map, s.player.InstanceID, casterGUID, spell, level)[eff.Index]; value != 0 && int32(tm.Level) > value {
 			return false
 		}
 	}
@@ -7741,7 +7745,7 @@ func (s *session) checkCharmCast(spell wotlk.Spell, target protocol.SpellTargetD
 	if !matched {
 		return 0
 	}
-	if nonAoe && spell.AttributesEx&spellAttr1DismissPet == 0 && s.player.PetGUID != 0 {
+	if nonAoe && spell.AttributesEx&spellAttr1DismissPet == 0 && s.petSlotGUID() != 0 {
 		return spellFailedAlreadyHaveSummon
 	}
 	if nonAoe && s.casterHasCharmedCreature() {
@@ -7761,12 +7765,13 @@ func (s *session) checkCharmCast(spell wotlk.Spell, target protocol.SpellTargetD
 			if !charmAuraForHighLevel(eff.Aura) {
 				continue
 			}
-			if value := eff.CalcValueForLevel(spell, uint32(s.player.Level)); value != 0 && int32(ts.player.Level) > value {
+			if value := s.effectValue(spell, eff, uint32(s.player.Level)); value != 0 && int32(ts.player.Level) > value {
 				return spellFailedHighLevel
 			}
 		}
 		return 0
 	}
+	values := s.server.unitEffectValues(s.player.Map, s.player.InstanceID, s.playerGUID, spell, uint32(s.player.Level))
 	s.server.motionMu.Lock()
 	defer s.server.motionMu.Unlock()
 	motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, guid)
@@ -7787,7 +7792,7 @@ func (s *session) checkCharmCast(spell wotlk.Spell, target protocol.SpellTargetD
 		if !charmAuraForHighLevel(eff.Aura) {
 			continue
 		}
-		if value := eff.CalcValueForLevel(spell, uint32(s.player.Level)); value != 0 && int32(motion.Level) > value {
+		if value := values[eff.Index]; value != 0 && int32(motion.Level) > value {
 			return spellFailedHighLevel
 		}
 	}
@@ -8424,6 +8429,9 @@ func (s *Server) applyCreatureControlAuraEffect(m *creatureMotion, auraType uint
 		dynFlags, mapID, instanceID, guid := m.DynamicFlags, m.Map, m.InstanceID, m.GUID
 		s.motionMu.Unlock()
 		s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, map[int]uint32{unitFieldDynamicFlags: dynFlags})
+		return
+	}
+	if s.applyCreatureUnitFlagAura(m, auraType) {
 		return
 	}
 	state := controlStateForAuraType(auraType)
@@ -9515,11 +9523,7 @@ func (s *session) spellEffectCheckCastValue(spell wotlk.Spell, eff wotlk.SpellEf
 	// CalcValue keeps float through the combo-point term and both
 	// ApplyEffectModifiers ops, truncating once at return
 	// (SpellInfo.cpp:442-458).
-	value := float64(eff.CalcValueForLevel(spell, uint32(s.player.Level)))
-	if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
-		value += float64(combo) * float64(eff.PointsPerCombo)
-	}
-	return int32(s.applyEffectModifiers(spell, index, value))
+	return s.effectValue(spell, eff, uint32(s.player.Level))
 }
 
 // applyEffectModifiers mirrors WorldObject::ApplyEffectModifiers
@@ -11460,7 +11464,7 @@ func (s *session) applySchoolDMGFamilyArms(effCtx context.Context, spell wotlk.S
 		// the ALL_EFFECTS + EFFECT3 spell mods (SpellInfo.cpp:458-460).
 		pct := int32(0)
 		if len(spell.Effects) > 2 {
-			pct = int32(s.applyEffectModifiers(spell, 2, float64(spell.Effects[2].CalcValueForLevel(spell, casterLevel))))
+			pct = s.effectValue(spell, spell.Effects[2], casterLevel)
 		}
 		if pct > 0 {
 			targetDamage += uint32(float32(s.totalAttackPowerValue(false)) * float32(pct) / 100)
@@ -11495,54 +11499,6 @@ func (s *session) applySchoolDMGFamilyArms(effCtx context.Context, spell wotlk.S
 		s.targetHasFamilyAuraEffect(effCtx, effectTarget, spellAuraPeriodicDamage, spellFamilyWarlock, 0x4) {
 		targetDamage += targetDamage / 4
 	}
-	// Spell::EffectSchoolDMG (SpellEffects.cpp:397-438):
-	// the Conflagrate arm (Warlock family, TargetAuraState
-	// == AURA_STATE_CONFLAGRATE) is a documented
-	// no-bridge. C++ picks the target's Immolate
-	// (preferred) or Shadowflame (SpellFamilyFlags[2] &
-	// 0x00000002) periodic-damage aura cast by the caster,
-	// runs its tick amount through SpellDamageBonusTaken
-	// (..., DOT), multiplies by the aura spell's DBC
-	// GetMaxTicks() for the damage potential, adds
-	// CalculatePct(potential, CalculateSpellDamage
-	// (EFFECT_1)) to the direct damage, rewrites the
-	// Conflagrate DoT component's base points to
-	// CalculatePct(potential, CalculateSpellDamage
-	// (EFFECT_2)) / GetMaxTicks() with apply_direct_bonus
-	// = false, and consumes the aura unless the caster
-	// carries Glyph of Conflagrate (56235). Go lacks every
-	// structural piece: no DBC tick-count lookup
-	// (GetMaxTicks — Go only hard-codes tick counts for
-	// Swiftmend), no CalculateSpellDamage bridge
-	// (standing delta), no per-cast m_spellValue
-	// EffectBasePoints override (Go's aura amounts come
-	// from the pristine DBC row), and executeSpellDamage
-	// always runs its spell-power Done leg with no
-	// apply_direct_bonus skip. Revisit only when the
-	// DoT-potential machinery lands.
-	// Spell::EffectSchoolDMG (SpellEffects.cpp:444-460):
-	// the Shadow Bite arm (Warlock family,
-	// SpellFamilyFlags[1] & 0x400000) is a documented
-	// no-bridge. C++ fires only when the caster is the
-	// pet itself (TYPEID_UNIT && IsPet), the pet's owner
-	// is a player, and the owner carries the Improved
-	// Shadow Bite talent aura (SPELL_AURA_ADD_FLAT_
-	// MODIFIER, Warlock family, SpellIconID 214, effect
-	// index 0 — Unit.cpp:4510 matches effIndex +
-	// SpellIconID + family name, with the quirk that the
-	// talent rows carry no family flags); bp0 is 4 for
-	// aura 54037 (rank 1) else 8, and the pet makes a
-	// triggered cast of 54425 with a per-cast
-	// SPELLVALUE_BASE_POINT0 override of bp0 and a null
-	// explicit target. Go lacks both structural pieces:
-	// pet casts route through executePetSpellWithOptions
-	// (pet_combat.go) and never reach the session player's
-	// per-target damage-effect loop, and no per-cast
-	// spell-value base-point override machinery exists
-	// anywhere in the tree (triggered casts read amounts
-	// from the pristine DBC row). Revisit only if pet
-	// casts gain a real effect pipeline and per-cast
-	// spell-value overrides land.
 	// Spell::EffectSchoolDMG (SpellEffects.cpp:460-479): the
 	// Improved Mind Blast arm (Priest family,
 	// SpellFamilyFlags[0] & 0x00002000) fires only while the
@@ -15814,7 +15770,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 	// the caster's active pet at cast time, before the cooldown packet and
 	// SendSpellGo below — without this attribute, summoning spells fail when
 	// the caster already has a pet (SharedDefines.h:449).
-	if spell.AttributesEx&spellAttr1DismissPet != 0 {
+	if spell.AttributesEx&spellAttr1DismissPet != 0 && s.petSlotGUID() != 0 {
 		s.unsummonPet(ctx, petSaveNotInSlot)
 	}
 
@@ -16863,10 +16819,6 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 		// runs the effects loop for all targets before the AfterHit
 		// loop, so the map is the per-target twin.
 		scourgeStrikeMultipliers := map[uint64]float64{}
-		// Lazily computed once per cast invocation: whether the caster's
-		// usable main-hand weapon is a dagger, for the rogue arm of
-		// Spell::EffectWeaponDmg (SpellEffects.cpp:3237-3245).
-		var mainhandDagger *bool
 		// SpellScript OnEffectHit (Spell.cpp:3722-3730, the HIT-mode
 		// HandleEffects loop in Spell::_handle_immediate_phase, which
 		// runs before the per-target DoProcessTargetContainer loop)
@@ -16963,7 +16915,8 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				s.server.fireSpellEffectHitTarget(effCtx, spellID, spellObj, s.server.luaUnitObjectForGUID(s.player.Map, s.player.InstanceID, guid), effectIndex)
 			}
 		}
-		for effectIndex, eff := range spell.Effects {
+		for effectIndex := range spell.Effects {
+			eff := spell.Effects[effectIndex]
 			if eff.Effect == 0 {
 				continue
 			}
@@ -17116,17 +17069,13 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				}
 				var wd weaponDmgParams
 				if weaponDamageEffect {
-					wd = weaponDmgParamsForSpell(spell, casterLevel)
+					wd = s.weaponDmgParamsForSpell(spell, casterLevel)
 				}
 				// Spell::CalculateDamage (Spell.cpp:6456) is
 				// CalculateSpellDamage: CalcValue's combo-point term and
 				// ApplyEffectModifiers tail ride the base before the
 				// damage-bonus pipeline (float, truncated once).
-				dmgValue := float64(eff.CalcValueForLevel(spell, casterLevel))
-				if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
-					dmgValue += float64(combo) * float64(eff.PointsPerCombo)
-				}
-				damage := uint32(int32(s.applyEffectModifiers(spell, effectIndex, dmgValue)))
+				damage := uint32(s.effectValue(spell, eff, casterLevel))
 				// Effect 121 (SPELL_EFFECT_NORMALIZED_WEAPON_DMG) rides the
 				// weapon-damage path: Spell::EffectWeaponDmg
 				// (SpellEffects.cpp:3396-3405) folds its CalculateDamage into
@@ -17464,7 +17413,8 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						continue
 					}
 					if effectTarget != 0 && (effectTarget != s.playerGUID || isReflected || dmgCasterIsTarget) {
-						targetDamage := chainScaledAmount(damage, chainMult, chainJumpIndex[effectTarget])
+						targetDamage := damage
+						scale := s.launchScaleFor(effCtx, effectTarget, isAreaDamageEffect, aoeSchoolMask, aoeCapDivisor, chainMult, chainJumpIndex[effectTarget])
 						// SpellScript OnEffectLaunchTarget SetEffectValue
 						// rewrite for this (effect, target): the launch
 						// fire at the _cast tail wrote the override into
@@ -17484,7 +17434,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 								if ov < 0 {
 									ov = 0
 								}
-								targetDamage = chainScaledAmount(uint32(ov), chainMult, chainJumpIndex[effectTarget])
+								targetDamage = uint32(ov)
 							}
 						}
 						// Spell::EffectWeaponDmg (SpellEffects.cpp:3181-3192):
@@ -17514,7 +17464,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 							if stacks := s.devastateSunderStacks(effCtx, effectTarget); stacks > 1 {
 								var eff2 uint32
 								if len(spell.Effects) > 2 {
-									eff2 = uint32(spell.Effects[2].CalcValueForLevel(spell, casterLevel))
+									eff2 = uint32(s.effectValue(spell, spell.Effects[2], casterLevel))
 								}
 								wdTarget.fixedBonus += int32((stacks - 1) * eff2)
 							}
@@ -17534,7 +17484,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 							// order (spell_bonus :3453, pct :3456); ApplySpellMod
 							// and MeleeDamageBonusDone/Taken ride the damage
 							// pipeline (executeSpellDamageWithFlags).
-							targetDamage = chainScaledAmount(s.weaponDmgEffectBase(effCtx, spell, wdTarget), chainMult, chainJumpIndex[effectTarget])
+							targetDamage = s.weaponDmgEffectBase(effCtx, spell, wdTarget)
 						}
 						// SpellScript OnHit dispatch (Spell::PreprocessTarget,
 						// Spell.cpp:2350/3557): the OnHit handlers rewrite the
@@ -17562,17 +17512,6 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 								}
 							}
 						}
-						// Unit::CalculateAOEAvoidance (Unit.cpp:12397-12404):
-						// the victim's AOE-avoidance aura product scales the
-						// area-effect damage per target, before the chain
-						// falloff above (multiplication commutes with the
-						// falloff, matching the C++ arm's placement ahead of
-						// the m_applyMultiplierMask accumulation).
-						if isAreaDamageEffect && targetDamage > 0 {
-							if avoid := s.aoeDamageAvoidanceMultiplier(effCtx, effectTarget, aoeSchoolMask); avoid != 1 {
-								targetDamage = uint32(float64(targetDamage) * avoid)
-							}
-						}
 						if weaponDamageEffect && spell.SpellFamilyName == spellFamilyWarrior && spell.SpellFamilyFlags[0]&0x8000000 != 0 {
 							// Spell::EffectWeaponDmg (SpellEffects.cpp:3193-3200):
 							// the Mocking Blow arm zeroes the damage (m_damage
@@ -17595,122 +17534,16 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 								continue
 							}
 						}
-						if weaponDamageEffect && spell.SpellFamilyName == spellFamilyRogue {
-							// Spell::EffectWeaponDmg (SpellEffects.cpp:3229-3280):
-							// the rogue family arms. Fan of Knives, Hemorrhage
-							// and Ghostly Strike (SpellFamilyFlags[1] & 0x40000
-							// || SpellFamilyFlags[0] & 0x6000000):
-							if spell.SpellFamilyFlags[1]&0x40000 != 0 || spell.SpellFamilyFlags[0]&0x6000000 != 0 {
-								// Hemorrhage (SpellFamilyFlags[0] & 0x2000000)
-								// banks one combo point on the target — the C++
-								// AddComboPointGain(unitTarget, 1) (Spell.h:513-522):
-								// a new target restarts the per-cast bank, the
-								// same target accumulates, exactly matching the
-								// SPELL_EFFECT_ADD_COMBO_POINTS bank above, and
-								// the finish-phase spend covers both sources.
-								if spell.SpellFamilyFlags[0]&0x2000000 != 0 {
-									if effectTarget != comboGainTarget {
-										comboGainTarget = effectTarget
-										comboGain = 1
-									} else {
-										comboGain += 1
-									}
-								}
-								// 50% more damage with daggers
-								// (SpellEffects.cpp:3237-3245): the caster is
-								// always the session player on these cast paths
-								// (the TYPEID_PLAYER gate is vacuous), and the
-								// npcbot arm is structural (no npcbot model).
-								// The usable-weapon lookup runs once per cast
-								// invocation; the 1.5x lands as
-								// targetDamage*3/2, the integer equivalent of
-								// the C++ int32(damage*totalDamagePercentMod)
-								// at SpellEffects.cpp:3456 for positive damage.
-								if mainhandDagger == nil {
-									dagger := s.mainHandWeaponIsDagger(effCtx)
-									mainhandDagger = &dagger
-								}
-								if *mainhandDagger {
-									targetDamage = targetDamage * 3 / 2
-								}
-							} else if spell.SpellFamilyFlags[1]&0x6 != 0 {
-								// Mutilate (SpellFamilyFlags[1] & 0x6, for each
-								// hand — SpellEffects.cpp:3255-3280): 120% damage
-								// when the target is poisoned. The fast
-								// HasAuraState(AURA_STATE_DEADLY_POISON,
-								// m_spellInfo, unitCaster) path plus the full
-								// applied-aura scan for Dispel == DISPEL_POISON
-								// live in targetHasPoisonAura. The *6/5 is the
-								// integer equivalent of the C++
-								// int32(damage*totalDamagePercentMod) for
-								// positive damage.
-								if s.targetHasPoisonAura(effCtx, effectTarget, spell) {
-									targetDamage = targetDamage * 6 / 5
-								}
-							}
-						}
-						if weaponDamageEffect && spell.SpellFamilyName == spellFamilyDruid {
-							// Spell::EffectWeaponDmg (SpellEffects.cpp:3297-3311):
-							// the druid family arms. Mangle (Cat)
-							// (SpellFamilyFlags[1] & 0x400) banks one combo
-							// point on the target — the C++
-							// AddComboPointGain(unitTarget, 1), folded into the
-							// same comboGainTarget/comboGain per-cast bank as
-							// the Hemorrhage arm above (a new target restarts
-							// the bank, the same target accumulates, exactly
-							// matching the SPELL_EFFECT_ADD_COMBO_POINTS bank;
-							// the finish-phase spend covers both sources):
-							if spell.SpellFamilyFlags[1]&0x400 != 0 {
+						if weaponDamageEffect {
+							// Hemorrhage and Mangle (Cat) bank one combo point
+							// (AddComboPointGain, SpellEffects.cpp:3233-3235, 3300-3302).
+							if spell.SpellFamilyName == spellFamilyRogue && spell.SpellFamilyFlags[0]&0x2000000 != 0 || spell.SpellFamilyName == spellFamilyDruid && spell.SpellFamilyFlags[1]&0x400 != 0 {
 								if effectTarget != comboGainTarget {
-									comboGainTarget = effectTarget
-									comboGain = 1
-								} else {
-									comboGain += 1
+									comboGainTarget, comboGain = effectTarget, 0
 								}
-							} else if spell.SpellFamilyFlags[0]&0x8800 != 0 && s.targetHasAuraState(effCtx, effectTarget, auraStateBleeding, spell) {
-								// Shred and Maul (SpellFamilyFlags[0] &
-								// 0x8800) with the Rend and Tear talent: when
-								// the target is bleeding, the first live
-								// caster dummy aura of Druid family icon 2859
-								// at effect index 0 (rendAndTearPct) adds its
-								// amount to totalDamagePercentMod. The C++
-								// unitTarget->HasAuraState(AURA_STATE_BLEEDING)
-								// fast path carries no spell/caster, so it is
-								// the unit-wide bit — the non-per-caster leg
-								// of targetHasAuraState matches it, while the
-								// caster IGNORE_AURASTATE bypass that helper
-								// consults has no C++ counterpart on this arm
-								// (documented delta). The AddPct lands here as
-								// targetDamage*(100+pct)/100, the integer
-								// equivalent of the C++
-								// int32(damage*totalDamagePercentMod) at
-								// SpellEffects.cpp:3456 for positive damage,
-								// behind the standing weapon-damage gap.
-								if pct := s.rendAndTearPct(); pct != 0 {
-									targetDamage = targetDamage * (100 + uint32(pct)) / 100
-								}
+								comboGain++
 							}
-						}
-						// Spell::EffectWeaponDmg (SpellEffects.cpp:3279-3287): the
-						// Paladin arm. Seal of Command Unleashed (3282-3286,
-						// Id == 20467) adds int32(0.08 *
-						// GetTotalAttackPowerValue(BASE_ATTACK)) plus int32(
-						// 0.13 * SpellBaseDamageBonusDone(school)) to
-						// spell_bonus — the two C++ truncations are separate.
-						// totalDamagePercentMod is 1.0 for this spell (no
-						// paladin pct arm), so the bonus lands on targetDamage
-						// ahead of the SPELLMOD_DAMAGE application inside
-						// executeSpellDamage, matching the C++ order
-						// (spell_bonus at :3453, ApplySpellMod at :3458-3459).
-						// SpellBaseDamageBonusDone is the full Unit.cpp:7134-7166 fold
-						// (school-gated aura-13 + m_baseSpellPower + aura-174 + aura-237),
-						// extracted as spellBaseDamageBonusDone.
-						// The max(0, ...) guard mirrors the C++ clamp at
-						// :3462: a negative damage-done aura could otherwise
-						// wrap the uint32.
-						if weaponDamageEffect && spell.SpellFamilyName == spellFamilyPaladin && spell.ID == 20467 {
-							bonus := int32(0.08*s.totalAttackPowerValue(false)) + int32(0.13*float32(s.spellBaseDamageBonusDone(normalizeSchoolMask(spell.SchoolMask))))
-							targetDamage = uint32(max(int64(targetDamage)+int64(bonus), 0))
+							targetDamage = s.weaponFamilyMods(effCtx, spell, wdTarget, effectTarget, targetDamage)
 						}
 						// Spell::EffectWeaponDmg (SpellEffects.cpp:3289-3295): the
 						// Shaman arm. Stormstrike (3292-3294) fires the
@@ -17737,109 +17570,15 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 								}
 							}
 						}
-						// Spell::EffectWeaponDmg (SpellEffects.cpp:3311-3317): the
-						// Hunter arm. Kill Shot (3313-3316,
-						// SpellFamilyFlags[1] & 0x800000) adds int32(0.4 *
-						// GetTotalAttackPowerValue(RANGED_ATTACK)) to
-						// spell_bonus. totalDamagePercentMod is 1.0 for this
-						// spell (no hunter pct arm on the weapon path), so the
-						// bonus lands on targetDamage ahead of the
-						// SPELLMOD_DAMAGE application inside
-						// executeSpellDamage, matching the C++ order
-						// (spell_bonus at :3453, ApplySpellMod at :3458-3459).
-						// The helper floors at zero, so the bonus is never
-						// negative and no clamp is needed.
-						if weaponDamageEffect && spell.SpellFamilyName == spellFamilyHunter && spell.SpellFamilyFlags[1]&0x800000 != 0 {
-							if bonus := int32(0.4 * s.totalAttackPowerValue(true)); bonus > 0 {
-								targetDamage += uint32(bonus)
-							}
-						}
-						if weaponDamageEffect && spell.SpellFamilyName == spellFamilyDeathKnight {
-							// Spell::EffectWeaponDmg (SpellEffects.cpp:3318-3385):
-							// the DeathKnight arms. The C++ family case runs
-							// independent if blocks with a break at each
-							// match, in order Plague Strike (3320-3327),
-							// Blood Strike (3328-3341), Death Strike
-							// (3343-3350), Obliterate (3352-3366),
-							// Blood-Caked Strike (3367-3373), Heart Strike
-							// (3375-3383); the else-if chain below preserves
-							// that first-match order. The !unitCaster gates
-							// are vacuous (the caster is always the session
-							// player on these cast paths).
-							if spell.SpellFamilyFlags[0]&0x1 != 0 {
-								// Plague Strike (3321-3327): the Glyph of
-								// Plague Strike arm (3323-3326) adds the
-								// live effect-0 amount of the caster's 58657
-								// aura (the C++ GetAuraEffect(58657,
-								// EFFECT_0) lookup, glyphEffectZeroPct) to
-								// totalDamagePercentMod. The AddPct lands
-								// as targetDamage*(100+pct)/100, the integer
-								// equivalent of the C++
-								// int32(damage*totalDamagePercentMod) at
-								// SpellEffects.cpp:3456 for positive damage,
-								// behind the standing weapon-damage gap.
-								if pct := s.glyphEffectZeroPct(plagueStrikeGlyphSpell); pct != 0 {
-									targetDamage = targetDamage * (100 + uint32(pct)) / 100
-								}
-							} else if spell.SpellFamilyFlags[0]&0x10 != 0 {
-								// Death Strike (3344-3350): the Glyph of
-								// Death Strike arm (3346-3348) adds min(
-								// current runic power, the glyph aura's DBC
-								// effect-1 value) to totalDamagePercentMod
-								// when the caster carries the 59336 aura. The
-								// C++ Effects[EFFECT_1].CalcValue() (null
-								// caster, SpellInfo.cpp:402) lands as
-								// Effects[1].CalcValue(); the
-								// runic power read is s.player.Powers[
-								// powerRunicPower] (runes.go). The zero
-								// result skips the AddPct, matching the C++
-								// if (runic) gate.
-								if s.glyphEffectZeroPct(deathStrikeGlyphSpell) != 0 {
-									cap := int32(0)
-									if s.server != nil && s.server.Data != nil {
-										if glyphSpell, found, err := s.server.Data.Spell(deathStrikeGlyphSpell); err == nil && found && len(glyphSpell.Effects) > 1 {
-											cap = int32(glyphSpell.Effects[1].CalcValue())
-										}
-									}
-									runic := int32(s.player.Powers[powerRunicPower])
-									if runic > cap {
-										runic = cap
-									}
-									if runic > 0 {
-										targetDamage = targetDamage * (100 + uint32(runic)) / 100
-									}
-								}
-							}
-							// The remaining DeathKnight arms are unported:
-							// the per-caster disease-counting model they
-							// need now exists (targetDiseasesByCaster,
-							// spells.go — the Scourge Strike 55090 port
-							// reads it), but these arms still need their
-							// own legs.
-							// Blood Strike (3328-3341, SpellFamilyFlags[0] &
-							// 0x400000) needs disease count/2 *
-							// Effects[2].CalcValue() plus the T8 4P bonus
-							// aura 64736 and the Glyph of Blood Strike 59332
-							// (+20% on slowed targets). Obliterate
-							// (3352-3366, SpellFamilyFlags[1] & 0x20000)
-							// needs the Annihilation dummy-aura 2710
-							// no-consume roll plus the disease count with
-							// optional consumption, plus T8 4P 64736.
-							// Blood-Caked Strike (3367-3373, SpellIconID ==
-							// 1736) needs 50% per disease. Heart Strike
-							// (3375-3383, SpellFamilyFlags[0] & 0x1000000)
-							// needs disease count * Effects[2].CalcValue()
-							// plus T8 4P 64736. Port each arm's own leg; the
-							// disease count is no longer the blocker.
-						}
 						targetDamage = s.applySchoolDMGFamilyArms(effCtx, spell, spellID, eff, effectIndex, casterLevel, effectTarget, targetDamage)
-						// Spell::DoEffectOnLaunchTarget (Spell.cpp:7761-7766): the
-						// player AOE cap lands on the post-bonus per-target damage
-						// (m_damage > 0 gate).
-						if aoeCapDivisor > 0 && targetDamage > 0 {
-							targetDamage = targetDamage * 10 / uint32(aoeCapDivisor)
+						fixed := false
+						if eff.Effect == spellEffectSchoolDamage {
+							var bonus int32
+							if bonus, fixed = s.conflagrate(effCtx, &spell, effectTarget, casterLevel); fixed {
+								targetDamage = uint32(max(int64(targetDamage)+int64(bonus), 0))
+							}
 						}
-						// Hit-damage record: executeSpellDamageWithFlags returns the
+						// Hit-damage record: launchSpellDamage returns the
 						// final post-mitigation damage (Spell.cpp:2547 m_damage,
 						// post-split via the CalcAbsorbResist tail); it accumulates
 						// across damage effects for this target, matching C++'s
@@ -17848,7 +17587,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						// C++ still reports the pre-negate damage) and an ev9
 						// DamageTaken rewrite lands in the return (C++ sets m_damage
 						// before DealDamage's hooks).
-						if dealt := s.executeSpellDamageWithFlags(effCtx, effectTarget, spellID, targetDamage, effectIndex, false, isReflected, false); dealt > 0 {
+						if dealt := s.launchSpellDamage(effCtx, spell, effectTarget, targetDamage, effectIndex, scale, fixed, isReflected, 0); dealt > 0 {
 							hitDamage.damageByTarget[effectTarget] += int32(dealt)
 						}
 					}
@@ -17869,7 +17608,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					chainReflectedJumpIndexes = nil
 				}
 				for _, rj := range chainReflectedJumpIndexes {
-					reflectedDamage := chainScaledAmount(damage, chainMult, rj)
+					reflectedDamage := damage
 					if weaponDamageEffect {
 						// Reflected jumps run the same launch pipeline in C++
 						// (Spell::DoEffectOnLaunchTarget per target), so the
@@ -17877,16 +17616,11 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						// hit too. The family-specific arms above do not run
 						// for reflected jumps (pre-existing delta: they live
 						// in the hitTargets loop only).
-						reflectedDamage = chainScaledAmount(s.weaponDmgEffectBase(effCtx, spell, wd), chainMult, rj)
+						reflectedDamage = s.weaponDmgEffectBase(effCtx, spell, wd)
 					}
 					// The C++ avoidance arm (Spell.cpp:7758) runs for
 					// reflected jumps too — the reflected unit is the caster.
-					if isAreaDamageEffect && reflectedDamage > 0 {
-						if avoid := s.aoeDamageAvoidanceMultiplier(effCtx, s.playerGUID, aoeSchoolMask); avoid != 1 {
-							reflectedDamage = uint32(float64(reflectedDamage) * avoid)
-						}
-					}
-					if dealt := s.executeSpellDamageWithFlags(effCtx, s.playerGUID, spellID, reflectedDamage, effectIndex, false, true, false); dealt > 0 {
+					if dealt := s.launchSpellDamage(effCtx, spell, s.playerGUID, reflectedDamage, effectIndex, s.launchScaleFor(effCtx, s.playerGUID, isAreaDamageEffect, aoeSchoolMask, aoeCapDivisor, chainMult, rj), false, true, 0); dealt > 0 {
 						hitDamage.damageByTarget[s.playerGUID] += int32(dealt)
 					}
 				}
@@ -17910,20 +17644,12 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				for range enemyTrips {
 					aoeReflectedDamage := damage
 					if weaponDamageEffect {
-						aoeReflectedDamage = chainScaledAmount(s.weaponDmgEffectBase(effCtx, spell, wd), chainMult, 0)
-					}
-					if isAreaDamageEffect && aoeReflectedDamage > 0 {
-						if avoid := s.aoeDamageAvoidanceMultiplier(effCtx, s.playerGUID, aoeSchoolMask); avoid != 1 {
-							aoeReflectedDamage = uint32(float64(aoeReflectedDamage) * avoid)
-						}
+						aoeReflectedDamage = s.weaponDmgEffectBase(effCtx, spell, wd)
 					}
 					// Same AoE cap as the main loop (Spell.cpp:7761): the
 					// reflected TargetInfo's launch damage is capped by
 					// the whole-list targetAmount, trips included.
-					if aoeCapDivisor > 0 && aoeReflectedDamage > 0 {
-						aoeReflectedDamage = aoeReflectedDamage * 10 / uint32(aoeCapDivisor)
-					}
-					if dealt := s.executeSpellDamageWithFlags(effCtx, s.playerGUID, spellID, aoeReflectedDamage, effectIndex, false, true, false); dealt > 0 {
+					if dealt := s.launchSpellDamage(effCtx, spell, s.playerGUID, aoeReflectedDamage, effectIndex, s.launchScaleFor(effCtx, s.playerGUID, isAreaDamageEffect, aoeSchoolMask, aoeCapDivisor, chainMult, 0), false, true, 0); dealt > 0 {
 						hitDamage.damageByTarget[s.playerGUID] += int32(dealt)
 					}
 				}
@@ -17941,18 +17667,10 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					for range dmgAllyTrips {
 						allyReflectedDamage := damage
 						if weaponDamageEffect {
-							allyReflectedDamage = chainScaledAmount(s.weaponDmgEffectBase(effCtx, spell, wd), chainMult, 0)
-						}
-						if isAreaDamageEffect && allyReflectedDamage > 0 {
-							if avoid := s.aoeDamageAvoidanceMultiplier(effCtx, s.playerGUID, aoeSchoolMask); avoid != 1 {
-								allyReflectedDamage = uint32(float64(allyReflectedDamage) * avoid)
-							}
+							allyReflectedDamage = s.weaponDmgEffectBase(effCtx, spell, wd)
 						}
 						// Same AoE cap as the main loop (Spell.cpp:7761).
-						if aoeCapDivisor > 0 && allyReflectedDamage > 0 {
-							allyReflectedDamage = allyReflectedDamage * 10 / uint32(aoeCapDivisor)
-						}
-						if dealt := s.executeSpellDamageWithFlags(effCtx, s.playerGUID, spellID, allyReflectedDamage, effectIndex, false, true, false); dealt > 0 {
+						if dealt := s.launchSpellDamage(effCtx, spell, s.playerGUID, allyReflectedDamage, effectIndex, s.launchScaleFor(effCtx, s.playerGUID, isAreaDamageEffect, aoeSchoolMask, aoeCapDivisor, chainMult, 0), false, true, 0); dealt > 0 {
 							hitDamage.damageByTarget[s.playerGUID] += int32(dealt)
 						}
 					}
@@ -17965,7 +17683,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// SpellEffects.cpp:1403 — the damage<0 gate reads the rolled
 				// CalculateDamage, shared with the heal below (Go rolls once per
 				// effect; C++ rolls per target — documented delta).
-				healValue := eff.CalcValueForLevel(spell, casterLevel)
+				healValue := s.effectValue(spell, eff, casterLevel)
 				if eff.Effect == spellEffectHeal && healValue < 0 {
 					break
 				}
@@ -17982,10 +17700,8 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				}
 				// Vessel of the Naaru (spell 45064, Vial of the Sunwell
 				// trinket): the stacked Holy Energy (aura 45062 effect-0
-				// amount) joins the heal and the aura is consumed. Added
-				// before executeSpellHeal so the bonus leg covers it, matching
-				// the C++ addhealth += damageAmount ahead of
-				// SpellHealingBonusDone.
+				// amount) joins the heal and the aura is consumed; the arm
+				// heads the else-if chain, so no done bonus applies.
 				if eff.Effect == 10 && spellID == 45064 {
 					if aura, ok := s.activeAuras[45062]; ok && aura != nil {
 						heal += aura.Amount
@@ -18129,7 +17845,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						// HP). The damage<0 and !IsAlive gates are
 						// per-effect in C++; effectTargetMaxHealth returns
 						// 0 for dead or unresolvable targets, landing both.
-						if pct := eff.CalcValueForLevel(spell, casterLevel); pct > 0 {
+						if pct := s.effectValue(spell, eff, casterLevel); pct > 0 {
 							if maxHealth := s.effectTargetMaxHealth(effCtx, effectTarget); maxHealth > 0 {
 								targetHeal = uint32(uint64(maxHealth) * uint64(pct) / 100)
 							} else {
@@ -18139,7 +17855,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 							continue
 						}
 					}
-					doneBonus := true
+					doneBonus := eff.Effect != spellEffectHeal || spellID != 45064
 					if swiftmend {
 						resolved := effectTarget
 						if resolved == 0 {
@@ -18170,7 +17886,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// mechanical heals did nothing at all. The damage<0 and
 				// !IsAlive gates ride effectTargetMaxHealth like the pct arm.
 				// SpellEffects.cpp:1500 — the damage<0 gate reads the rolled value.
-				mechValue := eff.CalcValueForLevel(spell, casterLevel)
+				mechValue := s.effectValue(spell, eff, casterLevel)
 				if mechValue < 0 {
 					break
 				}
@@ -18429,7 +18145,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					s.energizePctEffectTarget(effCtx, spell, spellID, eff, s.playerGUID)
 				}
 			case spellEffectPowerBurn:
-				amount := eff.CalcValueForLevel(spell, casterLevel)
+				amount := s.effectValue(spell, eff, casterLevel)
 				var burnLog []takeTargetPowerEntry
 				// Reflected AoE trips (Spell.cpp:2350-2357, 3554-3563): one caster
 				// burn per reflected target, joining the same take-power log (the
@@ -18505,7 +18221,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					}
 					burned := s.applySpellPowerBurn(effCtx, effectTarget, eff.MiscValue, amount, spellID, true)
 					if burned > 0 {
-						if dealt := s.executeSpellDamage(effCtx, effectTarget, spellID, effectValueMultiplied(burned, calcValueMultiplier(spell, effectIndex, s)), effectIndex); dealt > 0 {
+						if dealt := s.launchSpellDamage(effCtx, spell, effectTarget, effectValueMultiplied(burned, calcValueMultiplier(spell, effectIndex, s)), effectIndex, launchScale{avoid: 1}, true, false, 0); dealt > 0 {
 							hitDamage.damageByTarget[effectTarget] += int32(dealt)
 						}
 					}
@@ -18612,7 +18328,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// (TARGET_UNIT_CASTER); the creature-caster twin is
 				// creatureEffectAddExtraAttacks (boss_ai.go), which banks
 				// on the unit target instead of the caster session only.
-				amount := uint32(eff.CalcValueForLevel(spell, casterLevel))
+				amount := uint32(s.effectValue(spell, eff, casterLevel))
 				// Per-effect target list (Spell.cpp:758-779), same switch as
 				// the heal arms. C++ sets m_extraAttacks on any unitTarget
 				// (SpellEffects.cpp:4300-4314), so a friendly-area effect banks
@@ -18817,7 +18533,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// hit unit target is a separate gain: a new target restarts
 				// the bank, the same target accumulates; the spend happens
 				// in _handle_finish_phase after all targets are processed.
-				gain := int8(eff.CalcValueForLevel(spell, casterLevel))
+				gain := int8(s.effectValue(spell, eff, casterLevel))
 				if gain > 0 {
 					// Per-effect target list (Spell.cpp:758-779), same switch
 					// as the heal arms: AddComboPointGain (Spell.h:513-522)
@@ -18965,7 +18681,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					// was actually hit. DORMANT until Spell.dbc ships
 					// the 12975 record.
 					if spellID == 12975 && effectIndex == 0 && len(hitTargets) > 0 {
-						if pct := eff.CalcValueForLevel(spell, casterLevel); pct > 0 {
+						if pct := s.effectValue(spell, eff, casterLevel); pct > 0 {
 							bp0 := int32(uint64(s.player.MaxHealth) * uint64(pct) / 100)
 							s.castSpellDirectWithOverrides(effCtx, 12976, s.playerGUID, false, map[int]int32{0: bp0}, 0, nil, 0)
 						}
@@ -19045,7 +18761,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					// DBC row no-ops in the cast path). DORMANT until
 					// Spell.dbc ships the 20425 record.
 					if spellID == 20425 && effectIndex == 0 && len(hitTargets) > 0 {
-						value := eff.CalcValueForLevel(spell, casterLevel)
+						value := s.effectValue(spell, eff, casterLevel)
 						if value > 0 {
 							judgementList := playerSpellTargetSelectFiltered(targetSelectFiltered, effectIndex, hitTargets)
 							for _, guid := range judgementList {
@@ -19067,7 +18783,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					// A zero value casts nothing. DORMANT until
 					// Spell.dbc ships the 18541 record.
 					if spellID == 18541 && effectIndex == 0 && len(hitTargets) > 0 {
-						value := eff.CalcValueForLevel(spell, casterLevel)
+						value := s.effectValue(spell, eff, casterLevel)
 						if value > 0 {
 							s.castSpellDirect(effCtx, uint32(value), s.playerGUID)
 						}
@@ -19221,7 +18937,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					s.fireSpellDummyEffectForTargets(effCtx, spellID, uint8(effectIndex), dummyList)
 				}
 			case spellEffectThreat:
-				amount := eff.CalcValueForLevel(spell, casterLevel)
+				amount := s.effectValue(spell, eff, casterLevel)
 				// Per-effect target list (Spell.cpp:758-779), same switch as
 				// the heal arms: EffectThreat (SpellEffects.cpp:3470-3485)
 				// runs on any unitTarget with a threat list, so a
@@ -19324,12 +19040,12 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					if uint16(effectTarget>>48) == 0xF110 || uint16(effectTarget>>48) == 0xF101 {
 						continue
 					}
-					s.executeSpellMaxHealthHeal(effCtx, effectTarget, spellID, eff.CalcValueForLevel(spell, casterLevel))
+					s.executeSpellMaxHealthHeal(effCtx, effectTarget, spellID, s.effectValue(spell, eff, casterLevel))
 				}
 				// Reflected AoE trips (Spell.cpp:2350-2357, 3554-3563): the max-health
 				// heal fires on the caster once per reflected target.
 				for range areaEnemyTrips(eff, reflectedAoETrips) {
-					s.executeSpellMaxHealthHeal(effCtx, s.playerGUID, spellID, eff.CalcValueForLevel(spell, casterLevel))
+					s.executeSpellMaxHealthHeal(effCtx, s.playerGUID, spellID, s.effectValue(spell, eff, casterLevel))
 				}
 			case 6: // Apply Aura
 				// SPELL_EFFECT_APPLY_AREA_AURA_PARTY (35) is EffectUnused
@@ -19666,7 +19382,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 			case 162: // SPELL_EFFECT_TALENT_SPEC_SELECT
 				// Spell::EffectActivateSpec — ActivateSpec(damage-1) on the
 				// rolled CalculateDamage.
-				s.activateSpec(effCtx, uint8(eff.CalcValueForLevel(spell, casterLevel)-1))
+				s.activateSpec(effCtx, uint8(s.effectValue(spell, eff, casterLevel)-1))
 			case 74: // SPELL_EFFECT_APPLY_GLYPH
 				if !immediateHandled {
 					glyphPropID := uint16(eff.MiscValue)
@@ -19716,8 +19432,8 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 								if guid := s.handleSummonTypeTemp(effCtx, spell, eff, sessionDestSnapshotAt(sessionDestSnapshots, effectIndex), summonProps); guid != 0 {
 									s.sendSummonObjectLog(spellID, eff.Effect, guid)
 								}
-							} else if guid := s.handleSummonPet(effCtx, spellID, uint32(eff.MiscValue), sessionDestSnapshotAt(sessionDestSnapshots, effectIndex)); guid != 0 {
-								s.sendSummonObjectLog(spellID, eff.Effect, guid)
+							} else {
+								s.summonGuardians(effCtx, spell, eff, sessionDestSnapshotAt(sessionDestSnapshots, effectIndex), summonProps, castItemEntry)
 							}
 						}
 					}
@@ -20074,10 +19790,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				// no-op so the effect stops hitting the unhandled-effect
 				// debug arm.
 			case spellEffectSendEvent: // 61: SPELL_EFFECT_SEND_EVENT (EffectSendEvent, SpellEffects.cpp:1309)
-				// sEventScripts->ProcessEvent on the unit/gameobject/corpse
-				// target (or the focus object at HIT). Go has no event-script
-				// executor model — explicit no-op so the effect stops hitting
-				// the unhandled-effect debug arm.
+				s.sendSpellEvent(effCtx, spell, eff, playerSpellTargetSelectFiltered(targetSelectFiltered, effectIndex, hitTargets))
 			case spellEffectLeap: // 29: SPELL_EFFECT_LEAP (EffectLeap, SpellEffects.cpp:4334)
 				leapList := playerSpellTargetSelectFiltered(targetSelectFiltered, effectIndex, hitTargets)
 				for _, effectTarget := range leapList {
@@ -20400,7 +20113,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 						soundList = append(joinedKept, explicitAreaJoin)
 					}
 				}
-				s.handleEffectPlaySound(eff, soundList)
+				s.handleEffectPlaySound(spell.ID, eff, soundList)
 			case spellEffectPlayMusic: // 132: SPELL_EFFECT_PLAY_MUSIC (EffectPlayMusic, SpellEffects.cpp:5537)
 				// Per-effect target list (Spell.cpp:758-779), same switch as
 				// the heal arms: a friendly-area music effect plays for its
@@ -20773,7 +20486,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 							continue
 						}
 						if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil {
-							ts.giveSpellReputation(effCtx, uint32(eff.MiscValue), eff.CalcValueForLevel(spell, casterLevel))
+							ts.giveSpellReputation(effCtx, uint32(eff.MiscValue), s.effectValue(spell, eff, casterLevel))
 						}
 					}
 					// Reflected AoE trips (Spell.cpp:2350-2357, 3554-3563): the
@@ -20782,14 +20495,14 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					// loop above.
 					for range areaEnemyTrips(eff, reflectedAoETrips) {
 						if ts := s.server.findSessionByGUID(s.playerGUID); ts != nil && ts.player != nil {
-							ts.giveSpellReputation(effCtx, uint32(eff.MiscValue), eff.CalcValueForLevel(spell, casterLevel))
+							ts.giveSpellReputation(effCtx, uint32(eff.MiscValue), s.effectValue(spell, eff, casterLevel))
 						}
 					}
 					// Reflected ally trips (Spell.cpp:2350): the trip's unitTarget
 					// is the caster, so the arm runs on the caster once per trip.
 					for range effectAllyTrips(eff, reflectedAllyTrips, refCenteredAllyTrips) {
 						if ts := s.server.findSessionByGUID(s.playerGUID); ts != nil && ts.player != nil {
-							ts.giveSpellReputation(effCtx, uint32(eff.MiscValue), eff.CalcValueForLevel(spell, casterLevel))
+							ts.giveSpellReputation(effCtx, uint32(eff.MiscValue), s.effectValue(spell, eff, casterLevel))
 						}
 					}
 				}
@@ -20943,7 +20656,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 				if drainKnown {
 					drainSchool = normalizeSchoolMask(drainSpell.SchoolMask)
 				}
-				baseAmount := eff.CalcValueForLevel(spell, casterLevel)
+				baseAmount := s.effectValue(spell, eff, casterLevel)
 				var drainLog []takeTargetPowerEntry
 				// Reflected AoE trips (Spell.cpp:2350-2357, 3554-3563): one caster
 				// drain per reflected target, joining the same take-power log; the
@@ -22486,10 +22199,7 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 		// bit and left the channel stamp behind while clearing only the
 		// cast gate. The TYPEID_PLAYER gate rides the findSessionByGUID
 		// filter — player targets are covered by the parent spell's own
-		// interrupt effect via the isInterruptSpell arm above. The
-		// SpellHistory school lockout (SpellHistory.cpp:517) has no
-		// creature model — documented delta — and no interrupt log packet
-		// rides this triggered path, as before.
+		// interrupt effect via the isInterruptSpell arm above.
 		if primaryLive && spell.AttributesEx7&spellAttr7InterruptOnlyNonplayer != 0 {
 			for _, effectTarget := range hitTargets {
 				if effectTarget == 0 {
@@ -22499,7 +22209,10 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 					continue
 				}
 				if vm := s.findCreatureMotion(effectTarget); vm != nil {
+					deadlyInterrupt, _, _ := s.server.Data.Spell(32747)
 					for _, interrupted := range s.server.interruptCreatureCast(vm) {
+						s.server.lockCreatureSchool(effCtx, vm, deadlyInterrupt, interrupted.spellID)
+						s.sendInterruptCastLog(deadlyInterrupt.ID, effectTarget, interrupted.spellID)
 						s.server.sendCreatureInterruptPackets(vm, interrupted)
 					}
 				}
@@ -22510,32 +22223,14 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 		} else if spellID == 883 { // Call Pet
 			s.handleSummonPet(effCtx, spellID, 0, sessionDestSnapshot{})
 		} else if spellID == 31687 { // Summon Water Elemental
-			// Effect 28 (SPELL_EFFECT_SUMMON) logs the summon; the effect
-			// loop already handled it when present — the already-active
-			// gate keeps this exactly-once.
 			// spell_mage_summon_water_elemental::HandleDummy
-			// (spell_mage.cpp:1453-1466): with the Glyph of Eternal
-			// Water aura (70937) the caster casts the permanent
-			// summon (70908); otherwise the temporary summon (70907,
-			// 45s duration, Wowhead WotLK). The glyph aura rides
-			// loadGlyphAuras, so playerHasAuraSpell(70937) is the
-			// C++ HasAura test. The summon above is the permanent
-			// leg; without the glyph a 45s timer unsummons the
-			// elemental still active under the summoned GUID (a
-			// re-summon mints a fresh GUID, so the timer never
-			// catches a replacement). The npcbot guard is vacuous —
-			// Go has no npcbot model and this is the player path.
-			if guid := s.handleSummonPet(effCtx, spellID, 510, sessionDestSnapshot{}); guid != 0 {
-				s.sendSummonObjectLog(spellID, 28, guid)
-				if !s.playerHasAuraSpell(70937) {
-					summonedGUID := guid
-					time.AfterFunc(45*time.Second, func() {
-						if s.player != nil && s.player.PetGUID == summonedGUID {
-							s.unsummonPet(context.Background(), petSaveNotInSlot)
-						}
-					})
-				}
+			// (spell_mage.cpp:1452-1466): the Glyph of Eternal Water aura
+			// (70937) picks the permanent summon, else the timed one.
+			summonSpell := uint32(70907)
+			if s.playerHasAuraSpell(70937) {
+				summonSpell = 70908
 			}
+			s.castSpellDirect(effCtx, summonSpell, s.playerGUID)
 		} else if spellID == 46584 { // Raise Dead
 			// spell_dk_raise_dead::ConsumeReagents (spell_dk.cpp:2068-2079):
 			// with no corpse targeted, the cast triggers 48289 (Raise Dead
@@ -22547,9 +22242,15 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 			if reagentSpell, found, err := s.server.Data.Spell(48289); err == nil && found {
 				s.takeSpellReagents(effCtx, reagentSpell, castItemGUID, castItemEntry)
 			}
-			if guid := s.handleSummonPet(effCtx, spellID, 26125, sessionDestSnapshot{}); guid != 0 {
-				s.sendSummonObjectLog(spellID, 28, guid)
+			// HandleRaiseDead (spell_dk.cpp:2080-2094): Master of Ghouls
+			// (52143) summons a pet, else a guardian; OverrideCooldown
+			// (:2096-2103) then parks this spell on the shared category.
+			ghoul := spell.Effects[1]
+			if s.playerHasAuraSpell(52143) {
+				ghoul = spell.Effects[2]
 			}
+			s.castSpellDirectWithOverrides(effCtx, uint32(ghoul.CalcValue()), s.playerGUID, false, nil, 0, &protocol.SpellTargetLocation{X: s.player.X, Y: s.player.Y, Z: s.player.Z}, 0)
+			s.startSpellCooldownOnHold(effCtx, spell, 0)
 		} else if spellID == 63645 {
 			s.activateSpec(effCtx, 0)
 		} else if spellID == 63644 {
@@ -23591,14 +23292,19 @@ func (s *session) handleDuelEffect(ctx context.Context, castID uint8, spell wotl
 	// Spell::EffectDuel (SpellEffects.cpp:3805-3823): an already-dueling
 	// caster or target, or a target ignoring the caster, drops the
 	// request silently; zones without AREA_FLAG_ALLOW_DUELS reject
-	// with SPELL_FAILED_NO_DUELING. The duel-flag GameObject spawn
-	// (SpellEffects.cpp:3826-3855) has no Go temp-GO model, so the
-	// arbiter GUID below stays synthetic (documented).
+	// with SPELL_FAILED_NO_DUELING.
 	if s.duelPartner != 0 || partner.duelPartner != 0 || s.duelTargetIgnored(ctx, targetGUID) {
 		return true
 	}
 	if !s.duelAreaAllowsDuels(s.areaID) || !s.duelAreaAllowsDuels(partner.areaID) {
 		s.sendCastFailed(ctx, castID, spell, spellFailedNoDueling)
+		return true
+	}
+	midX := s.player.X + (partner.player.X-s.player.X)/2
+	midY := s.player.Y + (partner.player.Y-s.player.Y)/2
+	midZ := s.player.Z
+	arbiterGUID := s.spawnDuelFlag(ctx, spell, midX, midY, midZ)
+	if arbiterGUID == 0 {
 		return true
 	}
 	s.duelPartner = targetGUID
@@ -23612,7 +23318,6 @@ func (s *session) handleDuelEffect(ctx context.Context, castID uint8, spell wotl
 	partner.duelInitiator = false
 	s.duelCountdown = false
 	partner.duelCountdown = false
-	arbiterGUID := uint64(s.playerGUID) | (uint64(0xF110) << 48)
 	s.player.DuelArbiter = arbiterGUID
 	partner.player.DuelArbiter = arbiterGUID
 	s.player.DuelTeam = 0
@@ -23620,9 +23325,6 @@ func (s *session) handleDuelEffect(ctx context.Context, castID uint8, spell wotl
 	s.sendPlayerUpdate()
 	partner.sendPlayerUpdate()
 
-	midX := s.player.X + (partner.player.X-s.player.X)/2
-	midY := s.player.Y + (partner.player.Y-s.player.Y)/2
-	midZ := s.player.Z
 	s.duelArbiterX, s.duelArbiterY, s.duelArbiterZ = midX, midY, midZ
 	partner.duelArbiterX, partner.duelArbiterY, partner.duelArbiterZ = midX, midY, midZ
 	s.duelOutOfBounds = time.Time{}
@@ -23638,6 +23340,35 @@ func (s *session) handleDuelEffect(ctx context.Context, castID uint8, spell wotl
 	// packets are sent. Eluna arg order is (event, target, challenger).
 	partner.triggerPlayerEvent(ctx, scripting.PlayerEventDuelRequest, partner.luaPlayer(), s.luaPlayer())
 	return true
+}
+
+// spawnDuelFlag creates the duel flag object of Spell::EffectDuel (SpellEffects.cpp:3825-3857), 0 when its template is missing.
+func (s *session) spawnDuelFlag(ctx context.Context, spell wotlk.Spell, x, y, z float32) uint64 {
+	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.Data == nil {
+		return 0
+	}
+	for _, eff := range spell.Effects {
+		if eff.Effect != spellEffectDuel {
+			continue
+		}
+		entry := uint32(eff.MiscValue)
+		var goType, displayID int64
+		var size float64
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT type, displayId, size FROM gameobject_template WHERE entry = ? LIMIT 1", entry).Scan(&goType, &displayID, &size); err != nil {
+			return 0
+		}
+		lowGUID := s.server.nextDynamicGameObjectLowGUID()
+		flag := &dynamicGameObjectState{GUID: gameObjectGUID(lowGUID, entry), LowGUID: lowGUID, Entry: entry, OwnerGUID: s.playerGUID, OwnerListed: true, SpellID: spell.ID, Map: s.player.Map, InstanceID: s.player.InstanceID, X: x, Y: y, Z: z, Orientation: s.player.Orientation, State: GameObjectStateReady, Type: uint8(goType), DisplayID: uint32(displayID), Size: float32(size), ParentRotation: [4]float32{0, 0, 0, 1}, Faction: s.server.raceFaction(s.player.Race), Level: uint32(s.player.Level) + 1, IsRuntimeSpawn: true, PhaseMask: s.currentPlayerPhaseMask()}
+		if duration, found, err := s.server.Data.SpellDurationBase(spell.DurationIndex); err == nil && found && duration > 0 {
+			flag.DespawnTimer = time.AfterFunc(time.Duration(duration)*time.Millisecond, func() {
+				s.server.despawnDynamicGameObjectInInstance(flag.Map, flag.InstanceID, flag.GUID)
+			})
+		}
+		s.sendSummonObjectLog(spell.ID, eff.Effect, flag.GUID)
+		s.server.spawnDynamicGameObject(flag)
+		return flag.GUID
+	}
+	return 0
 }
 
 func (s *session) spawnPersistentAreaAura(ctx context.Context, spell wotlk.Spell, target protocol.SpellTargetData) {
@@ -23680,6 +23411,7 @@ func (s *session) spawnPersistentAreaAura(ctx context.Context, spell wotlk.Spell
 	if err != nil || !radiusFound || radius <= 0 {
 		return
 	}
+	radius = float32(s.applySpellModFloat(spell, spellModRadius, float64(radius)))
 	x, y, z := s.player.X, s.player.Y, s.player.Z
 	if target.Flags&protocol.SpellTargetFlagDestLocation != 0 {
 		x, y, z = target.Destination.X, target.Destination.Y, target.Destination.Z
@@ -27781,6 +27513,8 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 	// later reduced to zero by absorb/resist stays on the damage arm; only
 	// a zero incoming damage takes the no-damage arm (Spell.cpp:2563-2579).
 	hadIncomingDamage := damage > 0
+	skipTaken := s.skipTakenBonus
+	s.skipTakenBonus = false
 	target, ok := s.getCombatTarget(ctx, targetGUID)
 	// The ghost leg mirrors WorldObject::IsValidAttackTarget's "can't attack
 	// dead" (Object.cpp:2935-2937): ghosts carry Health=1 in Go (buildPlayerRepop,
@@ -27852,9 +27586,9 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 	// CalcSpellResistedDamage (Unit.cpp:1764-1770), which C++ evaluates
 	// on the post-crit damage inside DealDamage — the hybrid figure is
 	// computed at the resist call below, not here.
-	isHybridSpell := spellKnown && dmgSpell.SchoolMask&1 != 0 && dmgSpell.SchoolMask&0x7E != 0
+	isHybridSpell := spellKnown && dmgSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 	if !instantKill && damage > 0 && schoolMask&1 != 0 && spellKnown &&
-		dmgSpell.AttributesEx4&spellAttr4FixedDamage == 0 && dmgSpell.Attributes&spellAttr0CUIgnoreArmor == 0 &&
+		dmgSpell.AttributesEx4&spellAttr4FixedDamage == 0 && dmgSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0 &&
 		s.player != nil && !isHybridSpell {
 		armor := float64(target.Armor)
 		if tm := s.server.findCreatureMotion(target.Map, target.InstanceID, targetGUID); tm != nil {
@@ -27927,7 +27661,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			// Unit::SpellDamageBonusTaken, Unit.cpp:7052), applied
 			// before resilience/absorption like the C++
 			// EffectSchoolDMG ordering (SpellEffects.cpp:785).
-			if !instantKill && damage > 0 && s.server != nil && s.server.Data != nil {
+			if !instantKill && !skipTaken && damage > 0 && s.server != nil && s.server.Data != nil {
 				if spell, found, err := s.server.Data.Spell(spellID); err == nil && found {
 					// Unit::MeleeDamageBonusTaken (Unit.cpp:8154): weapon-damage
 					// spells run the melee taken legs (flat 14/125/113 with the
@@ -28076,7 +27810,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 		// EffectSchoolDMG (SpellEffects.cpp:365-366) runs the taken leg
 		// on every target, not just players. Applied before absorption
 		// like the player path above.
-		if spell, found, err := s.server.Data.Spell(spellID); err == nil && found {
+		if spell, found, err := s.server.Data.Spell(spellID); err == nil && found && !skipTaken {
 			// Unit::MeleeDamageBonusTaken (Unit.cpp:8154) on creature victims:
 			// the melee taken legs run ahead of the shared
 			// creatureSpellDamageBonusTaken pct arms, matching the C++ order.
@@ -28503,7 +28237,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4165-4170):
 	// direct spell damage breaks a live channel whose ChannelInterruptFlags
 	// carry TAKE_DAMAGE or DIRECT_DAMAGE, excepting the spell's own channel.
-	s.server.breakCreatureChannelOnDamage(motion, spellID, true)
+	brokenChannel := s.server.breakCreatureChannelOnDamage(motion, spellID, true)
 	if damage >= victimHealth {
 		// Target dies
 		corpseFlags := unitDynFlagLootable
@@ -28536,6 +28270,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			threatPhase = motion.PhaseMask
 		}
 		s.server.broadcastThreatClearInInstance(target.Map, target.InstanceID, target.X, target.Y, target.Z, target.GUID, threatPhase)
+		s.server.sendCreatureInterrupts(motion, brokenChannel)
 		_ = s.sendAttackStop(target.GUID, true)
 		s.attackTarget = 0
 		s.onCreatureKilled(ctx, target, nil)
@@ -28549,9 +28284,6 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 		s.debug("target slain by spell", "account", s.accountName, "spell", spellID, "guid", target.GUID)
 	} else {
 		newHealth := victimHealth - damage
-		// Unit::DealDamage (Unit.cpp:925-931): random durability loss on
-		// HIT DONE — the attacker is the player.
-		s.rollDurabilityLossOnHit(ctx, damage)
 		rageChanged := false
 		var rageNext, rageMapID, rageInstanceID uint32
 		var rageGUID uint64
@@ -28678,6 +28410,10 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			// New tap: the client grays the name via UNIT_DYNFLAG_TAPPED.
 			s.server.broadcastCreatureValuesUpdateInInstance(target.Map, target.InstanceID, target.GUID, map[int]uint32{unitFieldDynamicFlags: tappedFlags})
 		}
+		// Unit::DealDamage (Unit.cpp:925-931): random durability loss on
+		// HIT DONE — the attacker is the player. It takes motionMu.
+		s.rollDurabilityLossOnHit(ctx, damage)
+		s.server.sendCreatureInterrupts(motion, brokenChannel)
 		s.server.procCreatureDirectDamageAuras(creatureAuraKeyForTarget(target), spellID, damage, target.MaxHealth)
 		// The step-1 gate skips victim engagement
 		// (ThreatManager.cpp:311-317) — without this guard the tail
@@ -29269,6 +29005,8 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	// merges the C++ m_castItemGuid into the caster slot on item casts, and
 	// the raw instance GUID rides the castItemGUID param into
 	// applyAuraToTarget (Aura::m_castItemGuid, SpellAuras.cpp:430).
+	casterX, casterY, casterZ, casterO := s.castPosition(ctx)
+	castByObject := castOriginFrom(ctx) != nil
 	auraCasterGUID := s.playerGUID
 	if castItemGUID != 0 {
 		auraCasterGUID = castItemGUID | (uint64(0x4000) << 48)
@@ -29444,6 +29182,9 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 		if !firstLogin {
 			_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedDontReport), true)
 		}
+		if s.castTriggerAuraSpell != 0 {
+			s.rejectedTrigger = rejectedTrigger{s.castTriggerAuraSpell, spellID}
+		}
 		s.debug("triggered cast failed CheckCast", "account", s.accountName, "spell", spellID, "reason", reason)
 	}
 	// CheckCast death arm (Spell.cpp:5177): an aura-triggered cast fails on
@@ -29506,7 +29247,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	// otherwise; the funnel rewrites every failure to DONT_REPORT
 	// (Spell.cpp:4171-4172), so rejectTriggeredCast covers both. The
 	// !IsPassive wrapper is live: passive triggered casts skip the block.
-	if spell.Attributes&spellAttr0Passive == 0 {
+	if spell.Attributes&spellAttr0Passive == 0 && !castByObject {
 		if s.isSchoolLocked(spell) {
 			rejectTriggeredCast("triggered spell school locked out")
 			return
@@ -29593,7 +29334,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 		// pass via the GM arms inside both detect helpers. Creature
 		// targets judge through playerSeerCanDetectCreature (live
 		// motion aura sums, player-seer 30-yard stealth cap).
-		if spell.AttributesEx6&spellAttr6CanTargetInvisible == 0 && targetGUID != s.playerGUID && s.player != nil && s.server != nil {
+		if spell.AttributesEx6&spellAttr6CanTargetInvisible == 0 && targetGUID != s.playerGUID && s.player != nil && s.server != nil && !castByObject {
 			if ts := s.server.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
 				if !s.playerSeerSpellGateVisibleToPlayer(ts) {
 					rejectTriggeredCast("explicit target not visible to caster")
@@ -29768,13 +29509,13 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			customAttr := s.server.getSpellCustomAttr(spellID)
 			// Behind arm (Spell.cpp:5381-5382): caster in the target's
 			// frontal 180-degree arc means the caster is NOT behind.
-			if customAttr&SpellCustomAttrReqCasterBehindTarget != 0 && hasInArc(tgt.Orientation, tgt.X, tgt.Y, s.player.X, s.player.Y, math.Pi) {
+			if customAttr&SpellCustomAttrReqCasterBehindTarget != 0 && hasInArc(tgt.Orientation, tgt.X, tgt.Y, casterX, casterY, math.Pi) {
 				rejectTriggeredCast("caster not behind explicit target")
 				return
 			}
 			// Facing arm (Spell.cpp:5385-5386): the target must have the
 			// caster in its frontal 180-degree arc.
-			if customAttr&SpellCustomAttrReqTargetFacingCaster != 0 && !hasInArc(tgt.Orientation, tgt.X, tgt.Y, s.player.X, s.player.Y, math.Pi) {
+			if customAttr&SpellCustomAttrReqTargetFacingCaster != 0 && !hasInArc(tgt.Orientation, tgt.X, tgt.Y, casterX, casterY, math.Pi) {
 				rejectTriggeredCast("explicit target not facing caster")
 				return
 			}
@@ -29784,7 +29525,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			// when the caster has one (Spell.cpp:5394-5396), else the
 			// caster — the same dynobj scan shape as
 			// delayChannelDynamicObject.
-			losX, losY, losZ := s.player.X, s.player.Y, s.player.Z
+			losX, losY, losZ := casterX, casterY, casterZ
 			if s.castTriggerAuraSpell != 0 {
 				// GetDynObject first-registered match (Unit.cpp:5163);
 				// registration order is GUID order.
@@ -30056,7 +29797,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 		} else if targetGUID != s.playerGUID {
 			if tgt, ok := s.getCombatTarget(ctx, targetGUID); ok {
 				if rangeEntry, ok, _ := s.server.Data.SpellRange(spell.RangeIndex); ok {
-					dist := distance3D(s.player.X, s.player.Y, s.player.Z, tgt.X, tgt.Y, tgt.Z)
+					dist := distance3D(casterX, casterY, casterZ, tgt.X, tgt.Y, tgt.Z)
 					minRange, maxRange := s.spellRangeBounds(ctx, spell, rangeEntry, true, float64(tgt.CombatReach), true, false, s.spellRangeTargetMoving(targetGUID), uint16(targetGUID>>48) == 0, s.spellRangeTargetHostile(targetGUID, tgt))
 					if maxRange > 0 && dist > maxRange {
 						rejectTriggeredCast("triggered spell target out of range")
@@ -30066,7 +29807,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 						rejectTriggeredCast("triggered spell target too close")
 						return
 					}
-					if spell.FacingCasterFlags&SpellFacingFlagInfront != 0 && !hasInArc(s.player.Orientation, s.player.X, s.player.Y, tgt.X, tgt.Y, math.Pi) {
+					if spell.FacingCasterFlags&SpellFacingFlagInfront != 0 && !castByObject && !hasInArc(casterO, casterX, casterY, tgt.X, tgt.Y, math.Pi) {
 						rejectTriggeredCast("triggered spell target not in front")
 						return
 					}
@@ -31491,13 +31232,13 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	// the dynobj's first target-map pass (NextTargetMapPass: now) applies
 	// the aura to units in the radius, replacing the per-target fan-out
 	// application the persistent-aura arm above now skips.
-	s.spawnPersistentAreaAura(ctx, spell, sessionPersistentAreaAuraTarget(spellTarget, s.player.X, s.player.Y, s.player.Z, spell, triggeredDestSnapshots))
+	s.spawnPersistentAreaAura(ctx, spell, sessionPersistentAreaAuraTarget(spellTarget, casterX, casterY, casterZ, spell, triggeredDestSnapshots))
 	// Spell::_cast (Spell.cpp:3416-3420): SPELL_ATTR1_DISMISS_PET dismisses
 	// the caster's active pet at cast time -- no triggered-flags guard, so
 	// triggered casts dismiss too. Placed after target selection like C++,
 	// ahead of the cooldown-packet and SendSpellGo legs below. unsummonPet
 	// no-ops when no pet is active, matching the GetPetGUID arm.
-	if spell.AttributesEx&spellAttr1DismissPet != 0 {
+	if spell.AttributesEx&spellAttr1DismissPet != 0 && s.petSlotGUID() != 0 {
 		s.unsummonPet(ctx, petSaveNotInSlot)
 	}
 	// Cast flags mirror Spell::SendSpellGo for a triggered player cast
@@ -31835,7 +31576,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 		if castFlags&protocol.SpellCastFlagAmmo != 0 {
 			goExtras.Ammo = s.spellGoAmmoData(ctx)
 		}
-		goPkt := protocol.BuildSpellGoWithPower(s.playerGUID, s.playerGUID, castID, spellID, castFlags, castTimeStamp, goHitTargets, goMissStatus, goTarget, remainingPower, goExtras)
+		goPkt := protocol.BuildSpellGoWithPower(s.castUnitGUID(ctx), s.castUnitGUID(ctx), castID, spellID, castFlags, castTimeStamp, goHitTargets, goMissStatus, goTarget, remainingPower, goExtras)
 		_ = s.write(uint16(protocol.OpcodeSMSG_SPELL_GO), goPkt, true)
 		if s.server != nil {
 			// C++ sends the caster a self-only packet carrying POWER_LEFT_SELF
@@ -31843,9 +31584,9 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			// (Spell.cpp:4353-4366).
 			nearbyPacket := goPkt
 			if castFlags&protocol.SpellCastFlagPowerLeftSelf != 0 {
-				nearbyPacket = protocol.BuildSpellGoWithPower(s.playerGUID, s.playerGUID, castID, spellID, castFlags&^protocol.SpellCastFlagPowerLeftSelf, castTimeStamp, goHitTargets, goMissStatus, goTarget, nil, goExtras)
+				nearbyPacket = protocol.BuildSpellGoWithPower(s.castUnitGUID(ctx), s.castUnitGUID(ctx), castID, spellID, castFlags&^protocol.SpellCastFlagPowerLeftSelf, castTimeStamp, goHitTargets, goMissStatus, goTarget, nil, goExtras)
 			}
-			s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELL_GO), nearbyPacket, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
+			s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELL_GO), nearbyPacket, s.player.Map, s.player.InstanceID, casterX, casterY, casterZ, s)
 		}
 	}
 
@@ -32265,7 +32006,8 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	// them (boss_ai.go creatureEffectApplyAura, eff6Only); the APPLY_AURA
 	// arm below is this path's twin, and the registerPlayerAreaAura
 	// hook after the effect loop owns their delivery.
-	for effectIndex, eff := range spell.Effects {
+	for effectIndex := range spell.Effects {
+		eff := spell.Effects[effectIndex]
 		if eff.Effect == 0 && eff.Aura == 0 {
 			continue
 		}
@@ -32946,6 +32688,13 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				s.server.fireSpellEffectHitTarget(ctx, spellID, funnelSpellObj, s.server.luaUnitObjectForGUID(s.player.Map, s.player.InstanceID, et.guid), effectIndex)
 			}
 		}
+		if eff.Effect == spellEffectSendEvent {
+			eventTargets := make([]uint64, 0, len(effectTargets))
+			for _, et := range effectTargets {
+				eventTargets = append(eventTargets, et.guid)
+			}
+			s.sendSpellEvent(ctx, spell, eff, eventTargets)
+		}
 		if len(effectTargets) > 0 && (eff.Effect == spellEffectDummy || eff.Effect == spellEffectHealthLeech) {
 			effectGUIDs := make([]uint64, 0, len(effectTargets))
 			for _, et := range effectTargets {
@@ -32967,7 +32716,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// spell riding castSpellDirectWithOverrides) registered
 				// no pet aura source. Once per effect over the
 				// miss-filtered effect targets, mirroring the client
-				// arm; the DB-script leg has no Go model on either path.
+				// arm.
 				if spellID == spellRaiseAllyInitial {
 					s.handleRaiseAllyInitial(ctx, spell, eff, effectGUIDs)
 					// Spell::EffectDummy's Eluna arm runs per hit target
@@ -32997,7 +32746,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 					// in finishSpellCast's dummy arm. DORMANT until
 					// Spell.dbc ships the 12975 record.
 					if spellID == 12975 && effectIndex == 0 && len(effectGUIDs) > 0 {
-						if pct := eff.CalcValueForLevel(spell, casterLevel); pct > 0 {
+						if pct := s.effectValue(spell, eff, casterLevel); pct > 0 {
 							bp0 := int32(uint64(s.player.MaxHealth) * uint64(pct) / 100)
 							s.castSpellDirectWithOverrides(ctx, 12976, s.playerGUID, false, map[int]int32{0: bp0}, 0, nil, 0)
 						}
@@ -33045,7 +32794,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 					// the effect-0 value on each hit unit, triggered.
 					// DORMANT until Spell.dbc ships the 20425 record.
 					if spellID == 20425 && effectIndex == 0 && len(effectGUIDs) > 0 {
-						value := eff.CalcValueForLevel(spell, casterLevel)
+						value := s.effectValue(spell, eff, casterLevel)
 						if value > 0 {
 							for _, guid := range effectGUIDs {
 								if guid == 0 {
@@ -33076,7 +32825,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 					// nothing. DORMANT until Spell.dbc ships the 18541
 					// record.
 					if spellID == 18541 && effectIndex == 0 && len(effectGUIDs) > 0 {
-						value := eff.CalcValueForLevel(spell, casterLevel)
+						value := s.effectValue(spell, eff, casterLevel)
 						if value > 0 {
 							s.castSpellDirect(ctx, uint32(value), s.playerGUID)
 						}
@@ -33213,8 +32962,8 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 						if guid := s.handleSummonTypeTemp(ctx, spell, eff, sessionDestSnapshotAt(triggeredDestSnapshots, effectIndex), summonProps); guid != 0 {
 							s.sendSummonObjectLog(spellID, eff.Effect, guid)
 						}
-					} else if guid := s.handleSummonPet(ctx, spellID, uint32(eff.MiscValue), sessionDestSnapshotAt(triggeredDestSnapshots, effectIndex)); guid != 0 {
-						s.sendSummonObjectLog(spellID, eff.Effect, guid)
+					} else {
+						s.summonGuardians(ctx, spell, eff, sessionDestSnapshotAt(triggeredDestSnapshots, effectIndex), summonProps, 0)
 					}
 				}
 			}
@@ -33246,13 +32995,13 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			// SPELL_EFFECT_HANDLE_HIT on the caster, never per target — the
 			// client arm's helper, with this effect's own dest slot
 			// (Spell.cpp:5159, or the close-point fallback inside the helper).
-			s.handleEffectSummonObject(ctx, spell, eff, sessionEffectDestTarget(spellTarget, s.player.X, s.player.Y, s.player.Z, effectIndex, triggeredDestSnapshots))
+			s.handleEffectSummonObject(ctx, spell, eff, sessionEffectDestTarget(spellTarget, casterX, casterY, casterZ, effectIndex, triggeredDestSnapshots))
 		}
 		if eff.Effect == spellEffectSummonObjectWild {
 			// Spell::EffectSummonObjectWild (SpellEffects.cpp:3552) runs once
 			// at SPELL_EFFECT_HANDLE_HIT on the caster; same shape as the
 			// slot arm above (own dest slot, Spell.cpp:5159).
-			s.handleEffectSummonObjectWild(ctx, spell, eff, sessionEffectDestTarget(spellTarget, s.player.X, s.player.Y, s.player.Z, effectIndex, triggeredDestSnapshots))
+			s.handleEffectSummonObjectWild(ctx, spell, eff, sessionEffectDestTarget(spellTarget, casterX, casterY, casterZ, effectIndex, triggeredDestSnapshots))
 		}
 		if eff.Effect == spellEffectDestroyAllTotems {
 			// Spell::EffectDestroyAllTotems (SpellEffects.cpp:4820) runs once
@@ -33332,14 +33081,14 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			// Spell::EffectAddFarsight (SpellEffects.cpp:2580) runs once at
 			// SPELL_EFFECT_HANDLE_HIT on the caster — the client arm's helper,
 			// with this effect's own dest slot (or no-op without one).
-			s.handleEffectAddFarsight(ctx, spell, eff, sessionEffectDestTarget(spellTarget, s.player.X, s.player.Y, s.player.Z, effectIndex, triggeredDestSnapshots))
+			s.handleEffectAddFarsight(ctx, spell, eff, sessionEffectDestTarget(spellTarget, casterX, casterY, casterZ, effectIndex, triggeredDestSnapshots))
 		}
 		if eff.Effect == spellEffectTransmitted {
 			// Spell::EffectTransmitted (SpellEffects.cpp:4927) runs once at
 			// SPELL_EFFECT_HANDLE_HIT on the caster — the client arm's helper
 			// (gameobjects.go), with this effect's own dest slot for the dest leg;
 			// its radius/random-range residual rides along unchanged.
-			s.handleEffectTransmitted(ctx, sessionEffectDestTarget(spellTarget, s.player.X, s.player.Y, s.player.Z, effectIndex, triggeredDestSnapshots), spell, eff)
+			s.handleEffectTransmitted(ctx, sessionEffectDestTarget(spellTarget, casterX, casterY, casterZ, effectIndex, triggeredDestSnapshots), spell, eff)
 		}
 		if eff.Effect == spellEffectSummonChangeItem {
 			// Spell::EffectSummonChangeItem (SpellEffects.cpp:2061) runs
@@ -33528,11 +33277,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// (SpellInfo.cpp:402-440): the raw base for DieSides==0 (no
 				// +1), rolled per target otherwise, RealPointsPerLevel off
 				// the caster level. eff.CalcValueForLevel is the Go twin.
-				calcDmg := float64(eff.CalcValueForLevel(spell, casterLevel))
-				if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
-					calcDmg += float64(combo) * float64(eff.PointsPerCombo)
-				}
-				baseDmg := uint32(int32(s.applyEffectModifiers(spell, effectIndex, calcDmg)))
+				baseDmg := uint32(s.effectValue(spell, eff, casterLevel))
 				// Spell::EffectSchoolDMG (SpellEffects.cpp:334-348): the
 				// SPELL_ATTR0_CU_SHARE_DAMAGE division splits the damage over the
 				// targets hit with this effect — the per-effect target count here
@@ -33599,27 +33344,18 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 						baseDmg /= uint32(shareCount)
 					}
 				}
-				targetDamage := chainScaledAmount(baseDmg, chainMult, jumpIndex)
-				// Unit::CalculateAOEAvoidance (Unit.cpp:12397-12404): the
-				// victim's AOE-avoidance aura product scales the
-				// area-effect damage per target.
-				if areaDmgEffect && targetDamage > 0 {
-					if avoid := s.aoeDamageAvoidanceMultiplier(ctx, effectTarget, aoeSchoolMask); avoid != 1 {
-						targetDamage = uint32(float64(targetDamage) * avoid)
-					}
-				}
+				targetDamage := baseDmg
+				scale := s.launchScaleFor(ctx, effectTarget, areaDmgEffect, aoeSchoolMask, aoeCapDivisor, chainMult, jumpIndex)
 				// Spell::EffectSchoolDMG family arms (SpellEffects.cpp:322-790):
 				// the triggered path runs the same direct-bonus arms as the
 				// client path — C++ ApplyEffectModifiers fires per target
 				// inside EffectSchoolDMG regardless of the TRIGGERED flags.
 				targetDamage = s.applySchoolDMGFamilyArms(ctx, spell, spellID, eff, effectIndex, casterLevel, effectTarget, targetDamage)
-				// Spell::DoEffectOnLaunchTarget (Spell.cpp:7761-7766): the
-				// player AOE cap lands on the post-bonus per-target damage
-				// (m_damage > 0 gate), after the family arms above.
-				if areaDmgEffect && aoeCapDivisor > 0 && targetDamage > 0 {
-					targetDamage = targetDamage * 10 / uint32(aoeCapDivisor)
+				bonus, fixed := s.conflagrate(ctx, &spell, effectTarget, casterLevel)
+				if fixed {
+					targetDamage = uint32(max(int64(targetDamage)+int64(bonus), 0))
 				}
-				if dealt := s.executeDirectSpellDamageWithFlags(ctx, effectTarget, spellID, targetDamage, uint8(spell.SchoolMask), false, false, et.reflected, inheritCritBase, false); dealt > 0 {
+				if dealt := s.launchSpellDamage(ctx, spell, effectTarget, targetDamage, effectIndex, scale, fixed, et.reflected, inheritCritBase); dealt > 0 {
 					hitDamage.damageByTarget[effectTarget] += int32(dealt)
 				}
 			} else if eff.Effect == spellEffectWeaponDamage || eff.Effect == spellEffectWeaponDamageNoschool || eff.Effect == spellEffectWeaponPercentDamage || eff.Effect == spellEffectNormalizedWeaponDmg {
@@ -33650,7 +33386,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 					mockingBlow := spell.SpellFamilyName == spellFamilyWarrior && spell.SpellFamilyFlags[0]&0x8000000 != 0 &&
 						(s.server != nil && s.server.findSessionByGUID(effectTarget) != nil || s.creatureTargetImmuneToSpellEffect(ctx, effectTarget, spell, 1, s))
 					if !mockingBlow {
-						wd := weaponDmgParamsForSpell(spell, casterLevel)
+						wd := s.weaponDmgParamsForSpell(spell, casterLevel)
 						// Spell::EffectWeaponDmg (SpellEffects.cpp:3181-3192):
 						// the Devastate arm applies Sunder Armor through a
 						// triggered cast of 58567, a second time with the
@@ -33666,7 +33402,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 							if stacks := s.devastateSunderStacks(ctx, effectTarget); stacks > 1 {
 								var eff2 uint32
 								if len(spell.Effects) > 2 {
-									eff2 = uint32(spell.Effects[2].CalcValueForLevel(spell, casterLevel))
+									eff2 = uint32(s.effectValue(spell, spell.Effects[2], casterLevel))
 								}
 								wd.fixedBonus += int32((stacks - 1) * eff2)
 							}
@@ -33686,7 +33422,13 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 								}
 							}
 						}
-						targetDamage := chainScaledAmount(s.weaponDmgEffectBase(ctx, spell, wd), chainMult, jumpIndex)
+						if spell.SpellFamilyName == spellFamilyRogue && spell.SpellFamilyFlags[0]&0x2000000 != 0 || spell.SpellFamilyName == spellFamilyDruid && spell.SpellFamilyFlags[1]&0x400 != 0 {
+							if effectTarget != comboGainTarget {
+								comboGainTarget, comboGain = effectTarget, 0
+							}
+							comboGain++
+						}
+						targetDamage := s.weaponFamilyMods(ctx, spell, wd, effectTarget, s.weaponDmgEffectBase(ctx, spell, wd))
 						// Unit::CalculateAOEAvoidance (Unit.cpp:12397-12404) and
 						// the player AoE 10-target cap (Spell.cpp:7761-7766)
 						// land on the post-bonus per-target damage, like the
@@ -33694,11 +33436,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 						// hit list the same way the top-of-loop computation
 						// does for area effects.
 						weaponArea := spellEffectTargetsArea(eff) || spellEffectIsAreaAura(eff.Effect)
-						if weaponArea && targetDamage > 0 {
-							if avoid := s.aoeDamageAvoidanceMultiplier(ctx, effectTarget, aoeSchoolMask); avoid != 1 {
-								targetDamage = uint32(float64(targetDamage) * avoid)
-							}
-						}
+						scale := s.launchScaleFor(ctx, effectTarget, weaponArea, aoeSchoolMask, 0, chainMult, jumpIndex)
 						targetDamage = s.applySchoolDMGFamilyArms(ctx, spell, spellID, eff, effectIndex, casterLevel, effectTarget, targetDamage)
 						if weaponArea && targetDamage > 0 {
 							// Same whole-list targetAmount as the effect-2
@@ -33734,11 +33472,9 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 									weaponCapDivisor++
 								}
 							}
-							if weaponCapDivisor > 10 {
-								targetDamage = targetDamage * 10 / uint32(weaponCapDivisor)
-							}
+							scale.capDivisor = weaponCapDivisor
 						}
-						if dealt := s.executeDirectSpellDamageWithFlags(ctx, effectTarget, spellID, targetDamage, uint8(spell.SchoolMask), false, false, et.reflected, inheritCritBase, false); dealt > 0 {
+						if dealt := s.launchSpellDamage(ctx, spell, effectTarget, targetDamage, effectIndex, scale, false, et.reflected, inheritCritBase); dealt > 0 {
 							hitDamage.damageByTarget[effectTarget] += int32(dealt)
 						}
 					}
@@ -33820,7 +33556,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// damage (the HandleEffects CalculateDamage value, same twin
 				// as the SCHOOL_DAMAGE arm above); damage < 0 heals nothing
 				// (the C++ early return) and must not wrap to a huge uint32.
-				healValue := eff.CalcValueForLevel(spell, casterLevel)
+				healValue := s.effectValue(spell, eff, casterLevel)
 				if healValue < 0 {
 					continue
 				}
@@ -33869,7 +33605,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// the effect-10 arm above. Without this arm a triggered
 				// 136 spell healed nothing at all — 136 appeared in this
 				// dispatch only in the friendly fan-out condition.
-				pct := eff.CalcValueForLevel(spell, casterLevel)
+				pct := s.effectValue(spell, eff, casterLevel)
 				if pct <= 0 {
 					continue
 				}
@@ -33886,7 +33622,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// arm); damage<0 heals nothing and the !IsAlive gate
 				// rides effectTargetMaxHealth, same as the client
 				// path's 75 arm. Same missing-arm class as 136 above.
-				mechValue := eff.CalcValueForLevel(spell, casterLevel)
+				mechValue := s.effectValue(spell, eff, casterLevel)
 				if mechValue < 0 {
 					continue
 				}
@@ -33909,11 +33645,11 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// taken is `damage` (the HandleEffects CalculateDamage value).
 				// SpellEffects.cpp:1359/1370-1373: damage < 0 returns before
 				// the log; past the gates the log fires even for a zero burn.
-				burnAmount := eff.CalcValueForLevel(spell, casterLevel)
+				burnAmount := s.effectValue(spell, eff, casterLevel)
 				if burnAmount >= 0 && s.spellPowerBurnGatesPass(effectTarget, eff.MiscValue) {
 					burned := s.applySpellPowerBurn(ctx, effectTarget, eff.MiscValue, burnAmount, spellID, true)
 					if burned > 0 {
-						if dealt := s.executeSpellDamage(ctx, effectTarget, spellID, effectValueMultiplied(burned, calcValueMultiplier(spell, effectIndex, s)), effectIndex); dealt > 0 {
+						if dealt := s.launchSpellDamage(ctx, spell, effectTarget, effectValueMultiplied(burned, calcValueMultiplier(spell, effectIndex, s)), effectIndex, launchScale{avoid: 1}, true, false, 0); dealt > 0 {
 							hitDamage.damageByTarget[effectTarget] += int32(dealt)
 						}
 					}
@@ -33936,7 +33672,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// multiplier, never from a self drain (:1301). The effect loop
 				// only runs on the spell loaded at the cast head, so the
 				// Done leg's spellKnown is structural here.
-				baseAmount := eff.CalcValueForLevel(spell, casterLevel)
+				baseAmount := s.effectValue(spell, eff, casterLevel)
 				if baseAmount >= 0 && s.spellPowerBurnGatesPass(effectTarget, eff.MiscValue) {
 					drainSchool := normalizeSchoolMask(spell.SchoolMask)
 					amount := s.spellDamageBonusDone(ctx, spell, true, uint32(baseAmount), effectTarget, effectIndex, false, 1)
@@ -33998,11 +33734,11 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 			} else if eff.Effect == spellEffectThreat {
 				// Spell::EffectThreat (SpellEffects.cpp:3470): the threat is
 				// `damage` (the HandleEffects CalculateDamage value).
-				s.applySpellThreat(ctx, spell, effectTarget, eff.CalcValueForLevel(spell, casterLevel))
+				s.applySpellThreat(ctx, spell, effectTarget, s.effectValue(spell, eff, casterLevel))
 			} else if eff.Effect == spellEffectHealMaxHealth {
 				// Spell::EffectHealMaxHealth (SpellEffects.cpp:3488): the heal
 				// is `damage` (the HandleEffects CalculateDamage value).
-				s.executeSpellMaxHealthHeal(ctx, effectTarget, spellID, eff.CalcValueForLevel(spell, casterLevel))
+				s.executeSpellMaxHealthHeal(ctx, effectTarget, spellID, s.effectValue(spell, eff, casterLevel))
 			} else if eff.Effect == spellEffectAddComboPoints {
 				// Spell::EffectAddComboPoints (SpellEffects.cpp:3781-3789):
 				// the effectHandleMode gate is structural (this dispatch is the
@@ -34010,7 +33746,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// the bank, the same target accumulates (Spell::AddComboPointGain,
 				// Spell.h:515-522); the spend lands in _handle_finish_phase.
 				// The gain is `damage` (the HandleEffects CalculateDamage value).
-				gain := int8(eff.CalcValueForLevel(spell, casterLevel))
+				gain := int8(s.effectValue(spell, eff, casterLevel))
 				if gain > 0 && effectTarget != 0 {
 					if effectTarget != comboGainTarget {
 						comboGainTarget = effectTarget
@@ -34072,7 +33808,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// gate still fires exactly where C++'s does; a 144 spell
 				// with no dest-family implicit target still returns
 				// via that gate, matching C++'s !HasDst arm.
-				s.handleEffectKnockBack(ctx, spell, eff, []uint64{effectTarget}, sessionEffectDestTarget(spellTarget, s.player.X, s.player.Y, s.player.Z, effectIndex, triggeredDestSnapshots))
+				s.handleEffectKnockBack(ctx, spell, eff, []uint64{effectTarget}, sessionEffectDestTarget(spellTarget, casterX, casterY, casterZ, effectIndex, triggeredDestSnapshots))
 			} else if eff.Effect == spellEffectModifyThreatPercent {
 				// Spell::EffectModifyThreatPercent (SpellEffects.cpp:4915)
 				// runs at HIT_TARGET per unit target on the target's
@@ -34154,7 +33890,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// Spell::EffectPlaySound (SpellEffects.cpp:5578) runs at
 				// HIT_TARGET per player unit target: the client arm's helper
 				// over the single miss-filtered target.
-				s.handleEffectPlaySound(eff, []uint64{effectTarget})
+				s.handleEffectPlaySound(spell.ID, eff, []uint64{effectTarget})
 			} else if eff.Effect == spellEffectPlayMusic {
 				// Spell::EffectPlayMusic (SpellEffects.cpp:5537) runs at
 				// HIT_TARGET per player unit target: the client arm's helper
@@ -34167,7 +33903,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// gate, rolled value via CalcValueForLevel).
 				if eff.MiscValue != 0 && s.server != nil && s.spellFactionEntryExists(uint32(eff.MiscValue)) {
 					if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil {
-						ts.giveSpellReputation(ctx, uint32(eff.MiscValue), eff.CalcValueForLevel(spell, casterLevel))
+						ts.giveSpellReputation(ctx, uint32(eff.MiscValue), s.effectValue(spell, eff, casterLevel))
 					}
 				}
 			} else if eff.Effect == spellEffectQuestComplete {
@@ -34356,7 +34092,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// finish-phase consume leg below then spends the bank;
 				// without this arm it spent nothing.
 				if effectTarget == s.playerGUID {
-					if amount := eff.CalcValueForLevel(spell, casterLevel); amount > 0 && s.grantExtraAttacks(uint32(amount)) {
+					if amount := s.effectValue(spell, eff, casterLevel); amount > 0 && s.grantExtraAttacks(uint32(amount)) {
 						s.sendExtraAttacksLog(spellID, effectIndex, uint32(amount))
 					}
 				}
@@ -34433,7 +34169,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				// helper (the usual target is the caster).
 				if s.server != nil {
 					if ts := s.server.findSessionByGUID(effectTarget); ts != nil && ts.player != nil {
-						ts.activateSpec(ctx, uint8(eff.CalcValueForLevel(spell, casterLevel)-1))
+						ts.activateSpec(ctx, uint8(s.effectValue(spell, eff, casterLevel)-1))
 					}
 				}
 			}
@@ -34762,7 +34498,7 @@ func (s *session) energizeEffectTarget(ctx context.Context, spell wotlk.Spell, s
 	if s != nil && s.player != nil {
 		casterLevel = uint32(s.player.Level)
 	}
-	amount := eff.CalcValueForLevel(spell, casterLevel)
+	amount := s.effectValue(spell, eff, casterLevel)
 	power := eff.MiscValue
 	// SpellEffects.cpp:1784-1796: !IsAlive, the MiscValue power-range
 	// gate, and GetMaxPower(power) == 0 all return before EnergizeBySpell
@@ -34967,7 +34703,7 @@ func (s *session) energizePctEffectTarget(ctx context.Context, spell wotlk.Spell
 	if !alive || maxPower == 0 {
 		return
 	}
-	gain := int32(int64(maxPower) * int64(eff.CalcValueForLevel(spell, casterLevel)) / 100)
+	gain := int32(int64(maxPower) * int64(s.effectValue(spell, eff, casterLevel)) / 100)
 	// Spell::EffectEnergizePct (SpellEffects.cpp:1869-1872) calls
 	// Unit::EnergizeBySpell unconditionally past the maxPower gate, and the
 	// log fires even for a zero gain (Unit.cpp:6590-6596) — so the call runs
@@ -35042,7 +34778,7 @@ func (s *session) triggerSpellEffectTarget(ctx context.Context, spellID uint32, 
 		// (the HandleEffects CalculateDamage value, per target). The zero
 		// clamp keeps the Go damage-model convention: C++ passes damage
 		// unclamped, but the nested uint32 consumers would wrap a negative.
-		bp := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+		bp := s.effectValue(spell, eff, uint32(s.player.Level))
 		if bp < 0 {
 			bp = 0
 		}
@@ -35153,7 +34889,7 @@ func (s *session) triggerLaunchSpellEffectIndex(ctx context.Context, spell wotlk
 		// zero clamp keeps the Go damage-model convention: C++ passes
 		// damage unclamped, but the nested uint32 consumers would wrap a
 		// negative.
-		bp := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+		bp := s.effectValue(spell, eff, uint32(s.player.Level))
 		if bp < 0 {
 			bp = 0
 		}
@@ -35318,7 +35054,7 @@ func (s *session) castTriggerMissile(ctx context.Context, parent wotlk.Spell, ef
 		if s != nil && s.player != nil {
 			casterLevel = uint32(s.player.Level)
 		}
-		bp := eff.CalcValueForLevel(parent, casterLevel)
+		bp := s.effectValue(parent, eff, casterLevel)
 		if bp < 0 {
 			bp = 0
 		}
@@ -38778,7 +38514,7 @@ func (s *session) handleCancelChanneling(payload []byte) bool {
 	// leg mirrors interruptCreatureCast's without its effect-68 gate.
 	if pg := s.possessedCreatureGUID(); pg != 0 {
 		if m := s.findCreatureMotion(pg); m != nil && s.server.creatureChannelLive(m) && m.ChannelSpellID == channelSpell {
-			s.server.stripCreatureChannelAuras(m, channelSpell)
+			auraTargets := s.server.creatureChannelAuraTargets(m, channelSpell)
 			m.CastingUntil = time.Time{}
 			m.ChannelSpellID = 0
 			m.ChannelTargetGUID = 0
@@ -38786,7 +38522,7 @@ func (s *session) handleCancelChanneling(payload []byte) bool {
 			m.ChannelDestX, m.ChannelDestY, m.ChannelDestZ = 0, 0, 0
 			m.ChannelUntil = time.Time{}
 			m.ChannelHitTargets = nil
-			s.server.sendCreatureInterruptPackets(m, interruptedCreatureCast{spellID: channelSpell, channeled: true})
+			s.server.sendCreatureInterruptPackets(m, interruptedCreatureCast{spellID: channelSpell, channeled: true, auraTargets: auraTargets})
 		}
 		return true
 	}
@@ -38807,15 +38543,9 @@ func (s *session) handleCancelChanneling(payload []byte) bool {
 	return true
 }
 
-// spellIsPositive mirrors SpellInfo::IsPositive (SpellInfo.h): the spell is
-// positive when every non-zero effect is positive.
+// spellIsPositive mirrors SpellInfo::IsPositive (SpellInfo.cpp:1208-1211): no effect is marked negative.
 func spellIsPositive(spell wotlk.Spell) bool {
-	for i := range spell.Effects {
-		if spell.Effects[i].Effect != 0 && !spell.IsPositiveEffect(i) {
-			return false
-		}
-	}
-	return true
+	return spell.AttributesCu&spellAttr0CuNegativeMask == 0
 }
 
 // cancelAuraRemovable mirrors the RemoveAurasByType predicate shared by
@@ -38947,6 +38677,7 @@ type activeAura struct {
 	PeriodMs          uint32
 	RemainingMs       uint32
 	DurationUpdatedAt time.Time
+	AppliedAt         time.Time // Aura::m_applyTime
 	Slot              uint8
 	ApplySeq          uint64 // C++ Aura application order (Unit::RestoreDisplayId, Unit.cpp:10609): creation stamp, assigned at every creature-aura creation site and carried across re-applications of the same spell, so the restore twin can order auras the map cannot; 0 on player auras.
 	Positive          bool
@@ -41446,8 +41177,19 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		}
 	}
 	var immuneMask uint8
+	var rolledValues [3]int32
 	if s != nil && s.server != nil && s.server.Data != nil {
 		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			for i, eff := range sp.Effects {
+				switch {
+				case casterSess != nil:
+					rolledValues[i] = casterSess.effectValue(sp, eff, uint32(casterLevel))
+				case casterMotion != nil:
+					rolledValues[i] = s.server.motionEffectValue(casterMotion, sp, eff)
+				default:
+					rolledValues[i] = eff.CalcValueForLevel(sp, uint32(casterLevel))
+				}
+			}
 			switch {
 			case casterSess != nil:
 				if s.isImmuneToSpell(sp, casterSess) {
@@ -41475,7 +41217,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 						if s.isPlayerMounted() {
 							immuneMask |= 1 << uint(i)
 						} else if casterLevel > 0 && s.player != nil {
-							if value := eff.CalcValueForLevel(sp, uint32(casterLevel)); value != 0 && int32(s.player.Level) > value {
+							if value := rolledValues[i]; value != 0 && int32(s.player.Level) > value {
 								immuneMask |= 1 << uint(i)
 							}
 						}
@@ -41501,7 +41243,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 						if s.isPlayerMounted() {
 							immuneMask |= 1 << uint(i)
 						} else if casterLevel > 0 && s.player != nil {
-							if value := eff.CalcValueForLevel(sp, uint32(casterLevel)); value != 0 && int32(s.player.Level) > value {
+							if value := rolledValues[i]; value != 0 && int32(s.player.Level) > value {
 								immuneMask |= 1 << uint(i)
 							}
 						}
@@ -41590,17 +41332,6 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	// charge fold above.
 	applyResilience := s.casterCanApplyResilience(casterGUID)
 
-	// The CalcValue level-scaling term (SpellInfo.cpp:459-511) for auras
-	// this caster applies: player casters and unresolvable caster GUIDs
-	// keep the unscaled value, while a resolved creature caster scales
-	// unless player-controlled. The caster resolved in the gate block
-	// above carries this (resolved before castMu is taken, so the
-	// motion-map lookup never nests inside the cast lock).
-	casterControlled := true
-	if casterSess == nil && casterMotion != nil {
-		casterControlled = creatureIsPlayerControlled(casterMotion)
-	}
-
 	// Scripted shield CalculateAmount legs (shieldCalcComponents): the
 	// DoEffectCalcAmount bonus + AddPct folds on EFFECT_0. Computed before
 	// castMu is taken — the bonus fold locks the caster's castMu itself
@@ -41623,6 +41354,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	if s.server != nil && s.player != nil && casterGUID != 0 && casterGUID != s.playerGUID {
 		drSource = s.server.diminishingSource(s.player.Map, s.player.InstanceID, casterGUID)
 	}
+	friendlyCaster := s.player != nil && s.server.friendlyAuraCaster(casterGUID, s.playerGUID, s.player.Map, s.player.InstanceID)
 	// Aura::SaveCasterInfo (SpellAuras.cpp:504-510): the periodic crit
 	// chance is stored at apply, so ticks roll the apply-time chance
 	// (AuraEffect::GetCritChanceFor, SpellAuraEffects.cpp:843-846) even
@@ -41691,7 +41423,6 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	var effectMask, recalculateMask uint8
 	var amounts, baseAmounts [3]int32
 	var effectAmount uint32
-	auraCasterLevel := uint32(casterLevel)
 	stackCount := uint8(1)
 	var stackAmount, procCharges uint32
 	hideDuration := false
@@ -41748,8 +41479,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 					// The applied amount is CalcValue(caster, &m_baseAmount)
 					// — rolled and level-scaled — while the base amount stays
 					// the raw DBC base (SpellAuraEffects.cpp:386).
-					rolled := effect.CalcValueForLevel(sp, auraCasterLevel)
-					rolled = s.server.scaledEffectValue(sp, effect, auraCasterLevel, casterControlled, rolled)
+					rolled := rolledValues[index]
 					amounts[index] = rolled
 					// spell_pal_hand_of_salvation::CalculateAmount
 					// (spell_paladin.cpp:1004-1013): the self-cast command /
@@ -41822,7 +41552,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 							recalculateMask |= 1 << uint(index)
 						}
 						if effect.Aura == spellAuraMounted {
-							effectAmount = uint32(effect.CalcValueForLevel(sp, auraCasterLevel))
+							effectAmount = uint32(rolledValues[index])
 						}
 					}
 				}
@@ -41834,10 +41564,6 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		durationMs = 0
 		stackCount = 1
 		procCharges = 0
-	}
-	positive := !isHarmfulAura(auraType)
-	if spellID == 15007 {
-		positive = false
 	}
 	if effectMask == 0 {
 		if immuneMask != 0 {
@@ -41858,6 +41584,12 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		}
 		effectMask = 0x01
 	}
+	positive, positiveHit := !isHarmfulAura(auraType), !isHarmfulAura(auraType)
+	if s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			positive, positiveHit = auraPositivity(sp, effectMask, friendlyCaster)
+		}
+	}
 	// WorldObject::ModSpellDuration (Object.cpp:2354-2400), the
 	// Spell::DoSpellEffectHit leg (Spell.cpp:2884) for creature-cast and
 	// area/dynobj applies landing on this player: the spell's duration is
@@ -41876,7 +41608,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	// no leg. Triggered-by-aura is not threaded through this funnel, so
 	// the non-triggered group variant applies.
 	var drGroup DiminishingGroup
-	if !positive && !persistentAreaAura && casterGUID != 0 && casterGUID != s.playerGUID && s.server != nil && s.server.Data != nil {
+	if !positiveHit && !persistentAreaAura && casterGUID != 0 && casterGUID != s.playerGUID && s.server != nil && s.server.Data != nil {
 		if sp, found, _ := s.server.Data.Spell(spellID); found {
 			var ok bool
 			drGroup, durationMs, ok = s.diminishingPreprocessPlayer(sp, durationMs, drSource, false)
@@ -41893,14 +41625,14 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			}
 		}
 	}
-	if !positive && durationMs > 0 && s != nil && s.server != nil && s.server.Data != nil {
+	if !positiveHit && durationMs > 0 && s != nil && s.server != nil && s.server.Data != nil {
 		if sp, found, _ := s.server.Data.Spell(spellID); found {
-			durationMs = applyModSpellDuration(durationMs, sp, positive, mechanicMod, mechanicModNotStack, dispelMod, dispelModNotStack)
+			durationMs = applyModSpellDuration(durationMs, sp, positiveHit, mechanicMod, mechanicModNotStack, dispelMod, dispelModNotStack)
 		}
 	}
 	if !persistentAreaAura && s.server != nil && s.server.Data != nil {
 		if sp, found, _ := s.server.Data.Spell(spellID); found {
-			durationMs = foldSpellDurationLegs(durationMs, sp, positive, mixologyDuration, glyphDurationMs)
+			durationMs = foldSpellDurationLegs(durationMs, sp, positiveHit, mixologyDuration, glyphDurationMs)
 		}
 	}
 	// Unit::IsHighestExclusiveAura (Unit.cpp:13991): a fresh aura whose
@@ -41963,6 +41695,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 		}
 	}
 	aura := &activeAura{
+		AppliedAt:          time.Now(),
 		SpellID:            spellID,
 		DispelType:         dispelType,
 		Mechanic:           mechanic,
@@ -42270,7 +42003,9 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	s.sendPlayerUpdate()
 	if auraType == 4 {
 		s.addOwnerPetAuraEffects(context.Background(), spellID, effectMask)
+		s.applyDummyAura(context.Background(), spellID, casterGUID)
 	}
+	s.server.applyAuraSpecificModsByID(context.Background(), spellID, s.playerGUID, casterGUID)
 	if mounted {
 		s.sendRuntimeMovementUpdates(spellAuraMounted)
 	}
@@ -43495,6 +43230,10 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	}
 	if wasCloneCaster {
 		s.removeCloneCaster(context.Background())
+	}
+	if auraWasPresent {
+		s.removeDummyAura(context.Background(), spellID, mode)
+		s.server.removeAuraSpecificModsByID(context.Background(), spellID, creatureAuraKey{}, s.playerGUID, removedCasterGUID)
 	}
 	if wasComprehendLanguage && s.player != nil && !s.hasAuraType(spellAuraComprehendLanguage) {
 		s.player.UnitFlags2 &^= unitFlag2ComprehendLang
@@ -44902,11 +44641,7 @@ func (s *session) auraEffectParams(spell wotlk.Spell, eff wotlk.SpellEffect, eff
 	if s.player != nil {
 		paramsCasterLevel = uint32(s.player.Level)
 	}
-	calcValue := float64(eff.CalcValueForLevel(spell, paramsCasterLevel))
-	if combo := s.sessionComboPoints(0); combo > 0 && eff.PointsPerCombo != 0 {
-		calcValue += float64(combo) * float64(eff.PointsPerCombo)
-	}
-	amount = uint32(int32(s.applyEffectModifiers(spell, effectIndex, calcValue)))
+	amount = uint32(s.effectValue(spell, eff, paramsCasterLevel))
 	if amount <= 1 && isAreaEnemySpell(spell) {
 		for _, areaEffect := range spell.Effects {
 			if areaEffect.Effect == 27 && areaEffect.BasePoints >= 0 {
@@ -46558,6 +46293,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	if !persistentAreaAura && !s.checkEffectTargetCharm(spell, eff, casterGUID, targetGUID) {
 		return
 	}
+	durationMs = s.glyphAuraDuration(spell, casterGUID, durationMs)
 	channelTargetGUID := uint64(0)
 	if eff.Aura == 23 && eff.TriggerSpell != 0 {
 		channelTargetGUID = s.channelTargetForSpell(spell.ID)
@@ -46576,6 +46312,13 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			bakeTarget = s.playerGUID
 		}
 		amount = s.bakePeriodicAuraAmount(ctx, bakeTarget, spell, eff, effIndex, amount)
+	}
+	if !skipSingleCastReg {
+		ccTarget := targetGUID
+		if ccTarget == 0 {
+			ccTarget = s.playerGUID
+		}
+		amount = uint32(s.server.crowdControlAmount(spell, eff, casterGUID, ccTarget, s.player.Map, s.player.InstanceID, int32(amount)))
 	}
 	// spell_pri_guardian_spirit::CalculateAmount
 	// (spell_priest.cpp:552-558): DoEffectCalcAmount on EFFECT_1
@@ -46633,7 +46376,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				ownerGUID = s.playerGUID
 			}
 			if s.targetHasAuraState(ctx, ownerGUID, auraStateHealthAbove75Pct, spell) {
-				pct := spell.Effects[2].CalcValueForLevel(spell, uint32(s.player.Level))
+				pct := s.effectValue(spell, spell.Effects[2], uint32(s.player.Level))
 				amount = uint32(int32(amount) + int32(amount)*pct/100)
 			}
 		}
@@ -46753,10 +46496,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		}
 	}
 
-	positive := !isHarmfulAura(eff.Aura) && eff.ImplicitTargetA != 6
-	if isAreaEnemySpell(spell) {
-		positive = false
-	}
+	positive, positiveHit := auraPositivity(spell, spellWholeAuraEffectMask(spell), s.player != nil && targetGUID != 0 && s.server.friendlyAuraCaster(casterGUID, targetGUID, s.player.Map, s.player.InstanceID))
 
 	// Target is a player (self or other online player)
 	var targetSess *session
@@ -46826,7 +46566,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				}
 			}
 		}
-		if !positive && !persistentAreaAura && !skipSingleCastReg && !drLaterEffect {
+		if !positiveHit && !persistentAreaAura && !skipSingleCastReg && !drLaterEffect {
 			drPreprocessed = true
 			var ok bool
 			drGroup, durationMs, ok = targetSess.diminishingPreprocessPlayer(spell, durationMs, s.server.diminishingSource(targetSess.player.Map, targetSess.player.InstanceID, casterGUID), triggeredByAura)
@@ -46843,7 +46583,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// merge refresh creates no application and must not leak
 			// a stack count that keeps the 15s reset from ever firing.
 		}
-		if !positive && durationMs > 0 && !drLaterEffect {
+		if !positiveHit && durationMs > 0 && !drLaterEffect {
 			// WorldObject::ModSpellDuration (Object.cpp:2354-2400): the
 			// SPELL_AURA_MECHANIC_DURATION_MOD (232) always-sum and the
 			// SPELL_AURA_MECHANIC_DURATION_MOD_NOT_STACK (234)
@@ -46856,7 +46596,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// ATTR7_IGNORE_DURATION_MODS skip both.
 			mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
 			dispel := int32(spell.DispelType)
-			durationMs = applyModSpellDuration(durationMs, spell, positive,
+			durationMs = applyModSpellDuration(durationMs, spell, positiveHit,
 				targetSess.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
 				targetSess.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
 				targetSess.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
@@ -46864,7 +46604,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			)
 		}
 		if !drLaterEffect && !persistentAreaAura {
-			durationMs = targetSess.modSpellDurationPositiveLegs(durationMs, spell, positive, casterGUID == targetGUID)
+			durationMs = targetSess.modSpellDurationPositiveLegs(durationMs, spell, positiveHit, casterGUID == targetGUID)
 		}
 
 		// Aura::_casterInfo.ApplyResilience (SpellAuras.cpp:450): captured at
@@ -47216,6 +46956,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// linked auras (SpellAuras.cpp:1375-1381).
 			targetSess.applyAuraSpellAreaRows(ctx, spell.ID)
 			targetSess.propagateLinkedAuraStacks(ctx, spell, existing.CasterGUID, stackCount)
+			s.server.applyAuraSpecificMods(ctx, spell, effIndex, creatureAuraKey{}, targetSess.playerGUID, existing.CasterGUID, true)
 			// AuraEffect::ChangeAmount (SpellAuraEffects.cpp:662-683) via
 			// Aura::ModStackAmount (SpellAuras.cpp:1030): a merge re-cast
 			// that raised the stack count fires the OnChangeAmount hook
@@ -47332,6 +47073,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// that is this same session takes the locked fold.
 		playerMaxCharges := calcAuraMaxChargesFor(spell, chargeModOwner, chargeModOwner == targetSess)
 		aura := &activeAura{
+			AppliedAt:          time.Now(),
 			SpellID:            spell.ID,
 			DispelType:         spell.DispelType,
 			Mechanic:           spell.Mechanic,
@@ -47531,6 +47273,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// the effect arms (C++ Unit::_AddAura, Unit.cpp:3514).
 		targetSess.applyAuraSpellAreaRows(ctx, spell.ID)
 		targetSess.applyAuraLinkedAurasAtApply(ctx, spell.ID, casterGUID)
+		s.server.applyAuraSpecificMods(ctx, spell, effIndex, creatureAuraKey{}, targetSess.playerGUID, casterGUID, false)
 		// RegisterAuraEvent OnApply (AuraEffect::HandleEffect's
 		// CallScriptEffectApplyHandlers arm): fires once per fresh
 		// application, after registration and the linked/area arms and
@@ -48147,6 +47890,8 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				if casterGUID == s.playerGUID {
 					s.castSpellDirect(ctx, 13138, s.playerGUID)
 				}
+			default:
+				targetSess.applyDummyAura(ctx, spell.ID, casterGUID)
 			}
 		}
 		if movementSpeedAura(eff.Aura) {
@@ -48303,7 +48048,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			s.server.auraMu.Unlock()
 		}
 	}
-	if !positive && !persistentAreaAura && !skipSingleCastReg && !drLaterEffect && drTargetMotion != nil {
+	if !positiveHit && !persistentAreaAura && !skipSingleCastReg && !drLaterEffect && drTargetMotion != nil {
 		drPreprocessed = true
 		var ok bool
 		drGroup, durationMs, ok = s.server.creatureDiminishingPreprocess(drTargetMotion, spell, durationMs, casterGUID, triggeredByAura)
@@ -48321,14 +48066,14 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	// is folded by the target's 232/234 mechanic and 245/246 dispel legs
 	// before any effect applies it, so merges and fresh records share the
 	// folded base. The creature branch ran no fold at all.
-	if !positive && durationMs > 0 && !drLaterEffect {
+	if !positiveHit && durationMs > 0 && !drLaterEffect {
 		mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
 		var total232 int32
 		for _, amount := range creatureAuraModifiersByMechanicMask(s.server, targetKey, spellAuraMechanicDurationMod, mechMask) {
 			total232 += amount
 		}
 		dispel := int32(spell.DispelType)
-		durationMs = applyModSpellDuration(durationMs, spell, positive,
+		durationMs = applyModSpellDuration(durationMs, spell, positiveHit,
 			total232,
 			creatureMaxNegativeAuraModifierByMechanicMask(s.server, targetKey, spellAuraMechanicDurationModNotStack, mechMask),
 			s.server.creatureAuraTypeSumByMisc(targetKey, spellAuraModDurationByDispel, dispel),
@@ -48550,6 +48295,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// count.
 		s.server.applyCreatureSpellAreaRows(targetKey, spell.ID)
 		s.server.propagateCreatureLinkedAuraStacks(ctx, spell, targetKey, existing.CasterGUID, stackCount)
+		s.server.applyAuraSpecificMods(ctx, spell, effIndex, targetKey, targetGUID, existing.CasterGUID, true)
 		if resetPeriodic && existing.PeriodMs > 0 {
 			s.scheduleCreaturePeriodicTickInitial(existing, existing.PeriodMs, periodicTickInitialDelay(spell, existing.PeriodMs))
 		}
@@ -48795,6 +48541,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 	if s.server != nil {
 		s.server.applyCreatureSpellAreaRows(targetKey, spell.ID)
 		s.applyCreatureLinkedApplyArms(ctx, targetKey, targetGUID, spell.ID, casterGUID)
+		s.server.applyAuraSpecificMods(ctx, spell, effIndex, targetKey, targetGUID, casterGUID, false)
 	}
 	// SpellInfo::ApplyAllSpellImmunitiesTo dispel arms
 	// (SpellInfo.cpp:2860-2920): the creature-target twin of the player
@@ -49451,7 +49198,7 @@ func (s *session) applyAuraSpellAreaRows(ctx context.Context, auraSpellID uint32
 		// keyed by the row's spell — the same extra-condition gate the
 		// zone-update path folds in via spellAreaRulesFit.
 		fits := s.spellAreaRuleFits(ctx, rule, zoneID, areaID)
-		if fits && spellAreaExtraConditionSpell(spellID) && !s.spellAreaExtraConditionFits(spellID, zoneID, areaID) {
+		if fits && !s.spellAreaConditionsFit(spellID, zoneID, areaID) {
 			fits = false
 		}
 		if !fits {
@@ -49520,7 +49267,7 @@ func (s *session) applyAuraLinkedAurasAtApply(ctx context.Context, spellID uint3
 			}
 			// No non-negative clamp: a negative rolled value is a real
 			// amount (a slow), carried two's-complement into Amounts[i].
-			amount := uint32(eff.CalcValueForLevel(linked, casterLevel))
+			amount := uint32(casterSess.effectValue(linked, eff, casterLevel))
 			casterSess.applyAuraToTarget(ctx, s.playerGUID, linked, eff, effIndex, durationMs, eff.AuraPeriod, amount, linked.SchoolMask, castMerged, false, caster, false, 0, false, nil)
 		}
 	}
@@ -50119,8 +49866,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 	}
 	ts.faceChannelTargetOnPeriodicTick(aura, tickSpell, tickKnown, pMap, pInst)
 	// UNIT_STATE_ISOLATED (SpellAuraEffects.cpp:3142-3182: banish-mechanic
-	// school immunity) — resolved once here, ahead of the playerStateMu
-	// lock the switch takes, so the arms never nest castMu inside it.
+	// school immunity) — resolved once here for every arm of the switch.
 	isolated := ts.playerIsIsolated()
 	if (aura.AuraType == spellAuraPeriodicTriggerSpell || aura.AuraType == spellAuraPeriodicTriggerSpellWithValue) && aura.TriggerSpell != 0 {
 		// SpellAuraEffects.cpp:5049-5079
@@ -50201,12 +49947,11 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			// seed and no m_triggeredByAuraSpell attribution on the creature
 			// path. The dead-target gate above already ran, like the session
 			// cast below.
-			if aura.AuraType == spellAuraPeriodicTriggerSpellWithValue {
-				withValue := int32(aura.Amount)
-				ts.server.castCreatureSpellInternalWithBasePoints(context.Background(), triggerCreatureMotion, aura.TriggerSpell, ts.periodicTriggerTarget(aura), true, map[int]int32{0: withValue, 1: withValue, 2: withValue}, nil, false, 0, 0)
-			} else {
-				ts.server.castCreatureSpellInternalWithBasePoints(context.Background(), triggerCreatureMotion, aura.TriggerSpell, ts.periodicTriggerTarget(aura), true, nil, nil, false, 0, 0)
+			var basePoints map[int]int32
+			if withValue := int32(aura.Amount); aura.AuraType == spellAuraPeriodicTriggerSpellWithValue {
+				basePoints = map[int]int32{0: withValue, 1: withValue, 2: withValue}
 			}
+			ts.server.castPeriodicTriggerByCreature(context.Background(), triggerCreatureMotion, ts, creatureAuraKey{}, aura, ts.periodicTriggerTarget(aura), basePoints)
 			return
 		}
 		if tickKnown && tickSpell.AttributesEx4&spellAttr4InheritCritFromAura != 0 {
@@ -50222,20 +49967,13 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// already sets it, procs.go:2849-2859); the periodic tick never did,
 		// so a periodic-triggered spell's damage could proc the aura whose
 		// tick fired it.
-		triggerCaster.triggeredByAuraCast = true
-		triggerCaster.triggeredByAuraSpell = aura.SpellID
-		if aura.AuraType == spellAuraPeriodicTriggerSpellWithValue {
-			withValue := int32(aura.Amount)
-			triggerCaster.castSpellDirectWithBasePoints(context.Background(), aura.TriggerSpell, ts.periodicTriggerTarget(aura), []int32{withValue, withValue, withValue})
-		} else {
-			triggerCaster.castSpellDirect(context.Background(), aura.TriggerSpell, ts.periodicTriggerTarget(aura))
+		var basePoints []int32
+		if withValue := int32(aura.Amount); aura.AuraType == spellAuraPeriodicTriggerSpellWithValue {
+			basePoints = []int32{withValue, withValue, withValue}
 		}
-		triggerCaster.triggeredByAuraCast = false
-		triggerCaster.triggeredByAuraSpell = 0
+		triggerCaster.castPeriodicTrigger(context.Background(), ts, creatureAuraKey{}, aura, ts.periodicTriggerTarget(aura), basePoints)
 		return
 	}
-	ts.playerStateMu.Lock()
-	defer ts.playerStateMu.Unlock()
 	if ts.player == nil || ts.player.Health == 0 {
 		return
 	}
@@ -50412,8 +50150,8 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// this arm: C++ strips the NORMAL bit at load (SpellMgr.cpp:2830),
 		// so IsDamageReducedByArmor is false for them, and the armor
 		// comparison moves into CalcSpellResistedDamage (Unit.cpp:1764-1770).
-		isHybridTick := tickKnown && tickSpell.SchoolMask&1 != 0 && tickSpell.SchoolMask&0x7E != 0
-		if aura.SchoolMask&1 != 0 && ts.player.Armor > 0 && !isHybridTick && (!tickKnown || tickSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+		isHybridTick := tickKnown && tickSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
+		if aura.SchoolMask&1 != 0 && ts.player.Armor > 0 && !isHybridTick && (!tickKnown || tickSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) {
 			armor, arp := tickCasterArmorLegs(ts.server, ts.player.Map, ts.player.InstanceID, aura, tickSpell, tickKnown, float64(ts.player.Armor), context.Background())
 			dmg = calcArmorReducedDamage(armor, attLevel, ts.player.Level, dmg, arp)
 		}
@@ -51040,8 +50778,8 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// NORMAL bit at load (SpellMgr.cpp:2830), so IsDamageReducedByArmor
 		// is false for them, and the armor comparison moves into
 		// CalcSpellResistedDamage (Unit.cpp:1764-1770).
-		isHybridTick := tickKnown && tickSpell.SchoolMask&1 != 0 && tickSpell.SchoolMask&0x7E != 0
-		if aura.SchoolMask&1 != 0 && ts.player.Armor > 0 && !isHybridTick && (!tickKnown || tickSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+		isHybridTick := tickKnown && tickSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
+		if aura.SchoolMask&1 != 0 && ts.player.Armor > 0 && !isHybridTick && (!tickKnown || tickSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) {
 			armor, arp := tickCasterArmorLegs(ts.server, ts.player.Map, ts.player.InstanceID, aura, tickSpell, tickKnown, float64(ts.player.Armor), context.Background())
 			dmg = calcArmorReducedDamage(armor, attLevel, ts.player.Level, dmg, arp)
 		}
@@ -51266,11 +51004,10 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			}
 		}
 		// C++ gates: caster and target alive, and the target's power type
-		// matches. Go has no player PowerType model; the drain below
-		// naturally no-ops when the target's MaxPowers[powerType] is 0.
+		// matches.
 		// The persistent-area-aura SpellHitResult gate is bridged by
 		// persistentAreaTickMissed at the top of this case.
-		if leechCaster == nil && leechCasterMotion == nil {
+		if (leechCaster == nil && leechCasterMotion == nil) || playerPowerType(ts.player) != uint8(powerType) {
 			break
 		}
 		if leechCaster != nil {
@@ -51463,9 +51200,8 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 			}
 		}
 		// C++ gates: caster and target alive, and the target's power type
-		// matches the effect. Go has no player PowerType model; the drain
-		// below no-ops when MaxPowers[burnPowerType] is 0.
-		if burnCaster == nil && burnCasterMotion == nil {
+		// matches the effect.
+		if (burnCaster == nil && burnCasterMotion == nil) || playerPowerType(ts.player) != uint8(burnPowerType) {
 			break
 		}
 		if burnCaster != nil {
@@ -51538,12 +51274,12 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 				burnSpell, burnSpellKnown = sp, true
 			}
 		}
-		isHybridBurn := burnSpellKnown && burnSpell.SchoolMask&1 != 0 && burnSpell.SchoolMask&0x7E != 0
+		isHybridBurn := burnSpellKnown && burnSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 		// Unit.cpp:1693 — the armor/resist curves key on the tick's live
 		// caster level, like C++'s attacker->GetLevel(); tickAttackerLevel
 		// resolves a creature caster's motion level the same way.
 		burnCasterLevel, _ := tickAttackerLevel(ts.server, ts.player.Map, ts.player.InstanceID, aura)
-		if !burnFixedDamage && aura.SchoolMask&1 != 0 && ts.player.Armor > 0 && !isHybridBurn && (!burnSpellKnown || burnSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+		if !burnFixedDamage && aura.SchoolMask&1 != 0 && ts.player.Armor > 0 && !isHybridBurn && (!burnSpellKnown || burnSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) {
 			armor, arp := tickCasterArmorLegs(ts.server, ts.player.Map, ts.player.InstanceID, aura, burnSpell, burnSpellKnown, float64(ts.player.Armor), context.Background())
 			dmg = calcArmorReducedDamage(armor, burnCasterLevel, ts.player.Level, dmg, arp)
 		}
@@ -52397,15 +52133,11 @@ func (s *session) castPeriodicTriggerFromCreature(ctx context.Context, key creat
 		// Spell.cpp:3068 — the m_triggeredByAuraSpell attribution rides the
 		// pending pair into the cast; the IsTriggeredByAura recursion
 		// terminator (SpellAuras.cpp:2054-2056) reads it.
-		casterSess.triggeredByAuraCast = true
-		casterSess.triggeredByAuraSpell = aura.SpellID
+		var basePoints []int32
 		if basePointOverrides != nil {
-			casterSess.castSpellDirectWithBasePoints(ctx, aura.TriggerSpell, aura.TargetGUID, []int32{basePointOverrides[0], basePointOverrides[1], basePointOverrides[2]})
-		} else {
-			casterSess.castSpellDirect(ctx, aura.TriggerSpell, aura.TargetGUID)
+			basePoints = []int32{basePointOverrides[0], basePointOverrides[1], basePointOverrides[2]}
 		}
-		casterSess.triggeredByAuraCast = false
-		casterSess.triggeredByAuraSpell = 0
+		casterSess.castPeriodicTrigger(ctx, nil, key, aura, aura.TargetGUID, basePoints)
 	}
 	if spellNeedsToBeTriggeredByCaster(triggered, triggering) {
 		if casterSess := s.server.findSessionByGUID(aura.CasterGUID); casterSess != nil {
@@ -52413,13 +52145,13 @@ func (s *session) castPeriodicTriggerFromCreature(ctx context.Context, key creat
 			return
 		}
 		if casterMotion := s.server.findCreatureMotion(key.Map, key.InstanceID, aura.CasterGUID); casterMotion != nil {
-			s.server.castCreatureSpellInternalWithBasePoints(ctx, casterMotion, aura.TriggerSpell, aura.TargetGUID, true, basePointOverrides, nil, false, 0, 0)
+			s.server.castPeriodicTriggerByCreature(ctx, casterMotion, nil, key, aura, aura.TargetGUID, basePointOverrides)
 			return
 		}
 		return
 	}
 	if targetMotion := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); targetMotion != nil {
-		s.server.castCreatureSpellInternalWithBasePoints(ctx, targetMotion, aura.TriggerSpell, aura.TargetGUID, true, basePointOverrides, nil, false, 0, 0)
+		s.server.castPeriodicTriggerByCreature(ctx, targetMotion, nil, key, aura, aura.TargetGUID, basePointOverrides)
 	}
 }
 
@@ -52718,8 +52450,8 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// (SpellMgr.cpp:2830), so IsDamageReducedByArmor is false for them,
 		// and the armor comparison moves into CalcSpellResistedDamage
 		// (Unit.cpp:1764-1770).
-		isHybridTick := tickKnown && tickSpell.SchoolMask&1 != 0 && tickSpell.SchoolMask&0x7E != 0
-		if aura.SchoolMask&1 != 0 && !isHybridTick && (!tickKnown || tickSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+		isHybridTick := tickKnown && tickSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
+		if aura.SchoolMask&1 != 0 && !isHybridTick && (!tickKnown || tickSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) {
 			armor := float64(target.Armor)
 			if tm := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); tm != nil {
 				armor = s.server.liveCreatureArmor(key, tm, float64(target.Armor))
@@ -53444,8 +53176,8 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// NORMAL bit at load (SpellMgr.cpp:2830), so IsDamageReducedByArmor
 		// is false for them, and the armor comparison moves into
 		// CalcSpellResistedDamage (Unit.cpp:1764-1770).
-		isHybridTick := tickKnown && tickSpell.SchoolMask&1 != 0 && tickSpell.SchoolMask&0x7E != 0
-		if aura.SchoolMask&1 != 0 && !isHybridTick && (!tickKnown || tickSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+		isHybridTick := tickKnown && tickSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
+		if aura.SchoolMask&1 != 0 && !isHybridTick && (!tickKnown || tickSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) {
 			armor := float64(target.Armor)
 			if tm := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); tm != nil {
 				armor = s.server.liveCreatureArmor(key, tm, float64(target.Armor))
@@ -53714,13 +53446,12 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			}
 		}
 		// C++ gates: caster and target alive, target power type matches.
-		// Target liveness is checked at the top of this function; the power
-		// type gate has no Go creature model (the drain below no-ops when
-		// MaxPowers[powerType] is 0). The persistent-area-aura per-tick
+		// Target liveness is checked at the top of this function. The
+		// persistent-area-aura per-tick
 		// SpellHitResult gate (SpellAuraEffects.cpp:5454-5456) rides
 		// persistentAreaTickMissed at the top of this case.
 		// UNIT_STATE_ISOLATED has no Go model.
-		if leechCaster == nil && leechCasterMotion == nil {
+		if (leechCaster == nil && leechCasterMotion == nil) || s.server.creaturePowerType(key) != uint32(powerType) {
 			return true
 		}
 		if leechCaster != nil {
@@ -53822,10 +53553,8 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// target regenerates a percentage of its max power per tick.
 		obsPowerType := aura.MiscValue
 		if obsPowerType == 127 {
-			// POWER_ALL (SharedDefines.h): C++ regenerates the target's
-			// current power type — Go creatures have no power-type model,
-			// unbridged.
-			return true
+			// POWER_ALL (SharedDefines.h:303): the target's current power type.
+			obsPowerType = int32(s.server.creaturePowerType(key))
 		}
 		if obsPowerType < 0 || obsPowerType > 6 {
 			return true
@@ -53881,7 +53610,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 				s.server.motionMu.Unlock()
 			}
 		}
-		logPkt21 := protocol.BuildPeriodicAuraLogEnergize(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, uint32(obsPowerType), obsAmount)
+		logPkt21 := protocol.BuildPeriodicAuraLogEnergize(aura.TargetGUID, aura.CasterGUID, aura.SpellID, aura.AuraType, uint32(aura.MiscValue), obsAmount)
 		// Unit::SendPeriodicAuraLog (Unit.cpp:5368): the log rides
 		// SendMessageToSet on the aura owner — the target creature's
 		// visibility set; the creature has no session leg.
@@ -53927,13 +53656,11 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 			}
 		}
 		// C++ gates: caster and target alive, target power type matches.
-		// Target liveness is checked at the top of this function; the
-		// power-type gate has no Go creature model (the drain below no-ops
-		// when MaxPowers[burnPowerType] is 0). A pet victim takes its
+		// Target liveness is checked at the top of this function. A pet victim takes its
 		// owner player's resilience term (SpellAuraEffects.cpp:5601 via
 		// the GetCombatRatingReduction pet arm); the persistent-area-aura
 		// gate stays unbridged.
-		if burnCaster == nil && burnCasterMotion == nil {
+		if (burnCaster == nil && burnCasterMotion == nil) || s.server.creaturePowerType(key) != uint32(burnPowerType) {
 			return true
 		}
 		if burnCaster != nil {
@@ -54013,8 +53740,8 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 		// NORMAL bit at load (SpellMgr.cpp:2830), so IsDamageReducedByArmor
 		// is false for them, and the armor comparison moves into
 		// CalcSpellResistedDamage (Unit.cpp:1764-1770).
-		isHybridBurn := burnSpellKnown && burnSpell.SchoolMask&1 != 0 && burnSpell.SchoolMask&0x7E != 0
-		if !burnFixedDamage && aura.SchoolMask&1 != 0 && !isHybridBurn && (!burnSpellKnown || burnSpell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+		isHybridBurn := burnSpellKnown && burnSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
+		if !burnFixedDamage && aura.SchoolMask&1 != 0 && !isHybridBurn && (!burnSpellKnown || burnSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) {
 			// Pet victims fold their live armor legs (Guardian::UpdateArmor,
 			// StatSystem.cpp:1316-1330) like the other damage paths.
 			armorValue := float64(target.Armor)
@@ -54537,7 +54264,9 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 			// whose ChannelInterruptFlags carry TAKE_DAMAGE, excepting the
 			// ticking spell's own channel; the DIRECT_DAMAGE leg never
 			// runs on periodic damage.
-			s.server.breakCreatureChannelOnDamage(victimMotion, aura.SpellID, false)
+			for _, arm := range s.server.breakCreatureChannelOnDamage(victimMotion, aura.SpellID, false) {
+				s.server.sendCreatureInterruptPackets(victimMotion, arm)
+			}
 		}
 	}
 	// Unit::DealDamage's periodic tick procs the victim's auras with
@@ -54547,7 +54276,7 @@ func (s *session) applyPeriodicTickDamageToCreature(ctx context.Context, dmg, ta
 	// (SpellAuraEffects.cpp:1017-1025, 5644-5653). A zero-damage tick is a
 	// no-op drain in C++ (damageLeft == amount), matching
 	// procCreatureDamageAuras' damage==0 early return.
-	s.server.procCreatureDamageAuras(key, false, dmg, targetHealth)
+	s.server.procCreatureDamageAuras(key, procFlagTakenPeriodic|procFlagTakenDamage, dmg, targetHealth)
 	// Unit::DealDamage (Unit.cpp:699-704): the AI hooks fire at the top of
 	// DealDamage — periodic ticks route through it
 	// (SpellAuraEffects.cpp:5224) — ahead of the lethal leg, on every tick
@@ -54830,6 +54559,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	wasStalked := false
 	wasFly := false
 	wasTransform, wasCloneCaster := false, false
+	removedFlags, removedFlags2 := uint32(0), uint32(0)
 	wasShapeshift := false
 	removedShapeshiftForm := uint8(0)
 	var removedLinkedTriggers []linkedTriggerRef
@@ -54881,6 +54611,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				// from the REMAINING auras once this one is erased below.
 				wasTransform = s.server.auraHasEffectType(aura, spellAuraTransform)
 				wasCloneCaster = s.server.auraHasEffectType(aura, spellAuraCloneCaster)
+				removedFlags, removedFlags2 = s.server.auraUnitFlags(aura)
 				wasShapeshift = s.server.auraHasEffectType(aura, spellAuraModShapeshift)
 				if miscValue, ok := auraEffectMiscValue(s.server.Data, aura, spellAuraModShapeshift); ok && miscValue >= 0 && miscValue <= 255 {
 					removedShapeshiftForm = uint8(miscValue)
@@ -54972,6 +54703,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	// above, so the dispatch guards read the post-remove aura set and
 	// ApplyControlStatesIfNeeded re-applies any state still held.
 	s.server.removeCreatureMovementAuraEffects(key, wasWaterWalk, wasFeatherFall, wasHover, wasStalked, wasFly)
+	s.server.removeCreatureUnitFlagAuras(key, removedFlags, removedFlags2)
 	if wasStun || wasRoot || wasConfused || wasFleeing {
 		if m := s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
 			if wasStun {
@@ -55000,6 +54732,10 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	}
 	if wasCloneCaster {
 		s.server.setCreatureCloneCaster(context.Background(), key, 0, false)
+	}
+	if removedHealthPowerAura != nil {
+		s.server.removeCreatureDummyAura(context.Background(), key, spellID, mode)
+		s.server.removeAuraSpecificModsByID(context.Background(), spellID, key, key.GUID, removedHealthPowerAura.CasterGUID)
 	}
 	if finalTick != nil {
 		advanceAuraDuration(finalTick, time.Now())
@@ -55295,8 +55031,7 @@ func (s *Server) removeCreatureAurasByTypeExcept(key creatureAuraKey, auraType u
 // (SpellAuras.cpp:127-163, _InitFlags): self-cast / unknown caster /
 // enemy caster reads negative when any applied effect is negative;
 // a friendly caster reads positive when any applied effect is
-// positive. Computed from the spell + caster because the stored
-// aura.Positive heuristic (isHarmfulAura) marks polymorph positive.
+// positive.
 func (s *Server) auraApplicationPositive(aura *activeAura, targetGUID uint64, mapID, instanceID uint32) bool {
 	if s == nil || aura == nil || s.Data == nil {
 		return aura != nil && aura.Positive
@@ -55305,28 +55040,8 @@ func (s *Server) auraApplicationPositive(aura *activeAura, targetGUID uint64, ma
 	if err != nil || !found {
 		return aura.Positive
 	}
-	friendly := false
-	if aura.CasterGUID != 0 && aura.CasterGUID != targetGUID {
-		if casterSess := s.findSessionByGUID(aura.CasterGUID); casterSess != nil {
-			friendly = s.playerFriendlyToTarget(casterSess, targetGUID)
-		} else if casterMotion := s.findCreatureMotion(mapID, instanceID, aura.CasterGUID); casterMotion != nil {
-			friendly = s.creatureFriendlyToTarget(casterMotion, targetGUID)
-		}
-	}
-	if !friendly {
-		for i := range spell.Effects {
-			if aura.EffectMask&(1<<uint(i)) != 0 && !spell.IsPositiveEffect(i) {
-				return false
-			}
-		}
-		return true
-	}
-	for i := range spell.Effects {
-		if aura.EffectMask&(1<<uint(i)) != 0 && spell.IsPositiveEffect(i) {
-			return true
-		}
-	}
-	return false
+	positive, _ := auraPositivity(spell, aura.EffectMask, s.friendlyAuraCaster(aura.CasterGUID, targetGUID, mapID, instanceID))
+	return positive
 }
 
 // restoreCreatureDisplayID is Unit::RestoreDisplayId (Unit.cpp:10609-10653)
@@ -55540,6 +55255,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	wasStalked := false
 	wasFly := false
 	wasTransform, wasCloneCaster := false, false
+	removedFlags, removedFlags2 := uint32(0), uint32(0)
 	wasShapeshift := false
 	removedShapeshiftForm := uint8(0)
 	wasBindSight := false
@@ -55610,6 +55326,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				// from the REMAINING auras once this one is erased below.
 				wasTransform = s.auraHasEffectType(aura, spellAuraTransform)
 				wasCloneCaster = s.auraHasEffectType(aura, spellAuraCloneCaster)
+				removedFlags, removedFlags2 = s.auraUnitFlags(aura)
 				wasShapeshift = s.auraHasEffectType(aura, spellAuraModShapeshift)
 				if miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraModShapeshift); ok && miscValue >= 0 && miscValue <= 255 {
 					removedShapeshiftForm = uint8(miscValue)
@@ -55685,6 +55402,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	// any state another aura still holds, inside the dispatch.
 	if auraWasPresent {
 		s.removeCreatureMovementAuraEffects(key, wasWaterWalk, wasFeatherFall, wasHover, wasStalked, wasFly)
+		s.removeCreatureUnitFlagAuras(key, removedFlags, removedFlags2)
 	}
 	if auraWasPresent && (wasStun || wasRoot || wasConfused || wasFleeing) {
 		if m := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); m != nil {
@@ -55714,6 +55432,10 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	}
 	if wasCloneCaster {
 		s.setCreatureCloneCaster(context.Background(), key, 0, false)
+	}
+	if auraWasPresent {
+		s.removeCreatureDummyAura(context.Background(), key, spellID, mode)
+		s.removeAuraSpecificModsByID(context.Background(), spellID, key, key.GUID, removedAura.CasterGUID)
 	}
 	if wasMounted && auraWasPresent {
 		s.removeCreatureMountedAura(key)
@@ -56432,9 +56154,9 @@ func (s *session) startSpellCooldownOnHold(ctx context.Context, spell wotlk.Spel
 	// for its spell id, DBC values only when both item cooldowns are
 	// negative — the same resolver the main cast path uses.
 	entry := spellCooldown{Spell: spell.ID, Category: spell.Category, OnHold: true}
-	if castItemGUID != 0 && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+	if castItemGUID != 0 && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		var itemEntry uint32
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT itemEntry FROM item_instance WHERE guid = ?", castItemGUID).Scan(&itemEntry); err == nil {
+		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT itemEntry FROM item_instance WHERE guid = ?", int64(castItemGUID)).Scan(&itemEntry); err == nil {
 			entry.Item = itemEntry
 		}
 	}
@@ -58707,7 +58429,7 @@ func (s *session) channelTargetAuraStale(ctx context.Context, spell wotlk.Spell,
 		return false
 	}
 	maxRange := rangeEntry.MaxFriendly
-	if isHarmfulSpell(spell) {
+	if !spellIsPositive(spell) {
 		maxRange = rangeEntry.MaxHostile
 	}
 	if maxRange <= 0 {
@@ -59878,7 +59600,7 @@ func (s *session) handleEffectEnchantHeldItem(ctx context.Context, spell wotlk.S
 	if durationMs == 0 {
 		// Spell::EffectEnchantHeldItem — the duration fallback is the
 		// rolled damage at the caster's level.
-		if dmg := eff.CalcValueForLevel(spell, casterLevel); dmg != 0 {
+		if dmg := s.effectValue(spell, eff, casterLevel); dmg != 0 {
 			durationMs = uint32(dmg)
 		}
 	}
@@ -60224,7 +59946,7 @@ func (s *session) handleEffectInebriate(ctx context.Context, spell wotlk.Spell, 
 	// at the caster's level (the caller passes it: the caster session's
 	// level on the player paths, the creature's level on the
 	// creature path).
-	drunkMod := uint16(eff.CalcValueForLevel(spell, casterLevel))
+	drunkMod := uint16(s.effectValue(spell, eff, casterLevel))
 	for _, targetGUID := range hitTargets {
 		if targetGUID == 0 {
 			continue
@@ -60810,9 +60532,7 @@ func (s *session) handleEffectEnchantItemPerm(ctx context.Context, target protoc
 		classInfo.Class == itemClassTradeGoods &&
 		(classInfo.SubClass == itemSubclassWeaponEnchantment || classInfo.SubClass == itemSubclassArmorEnchantment) {
 		s.destroyItemInstanceCount(ctx, t.instanceGUID, 1)
-		if eff.ItemType != 0 {
-			_, _ = s.storeOrStackItem(ctx, s.playerGUID, eff.ItemType, 1)
-		}
+		s.handleEffectCreateItem(ctx, s.playerGUID, spell, eff, uint32(s.player.Level))
 		return
 	}
 	noReagent := false
@@ -61246,18 +60966,18 @@ type weaponDmgParams struct {
 // the UNIT_MOD_DAMAGE_* TOTAL_PCT fold rides inside the swing roll
 // (Unit::CalculateDamage, Unit.cpp:2334) — when it is off, C++ defers the
 // pct legs to Unit::MeleeDamageBonusDone's non-NORMAL 79 max-leg.
-func weaponDmgParamsForSpell(spell wotlk.Spell, casterLevel uint32) weaponDmgParams {
+func (s *session) weaponDmgParamsForSpell(spell wotlk.Spell, casterLevel uint32) weaponDmgParams {
 	p := weaponDmgParams{attType: spellWeaponAttackType(spell), pctMod: 1.0}
 	p.addTotalPct = spell.AttributesEx6&spellAttr6LimitPctDamageMods == 0 && spell.SchoolMask&spellSchoolMaskNormal != 0
 	for i := range spell.Effects {
 		switch spell.Effects[i].Effect {
 		case spellEffectWeaponDamage, spellEffectWeaponDamageNoschool:
-			p.fixedBonus += spell.Effects[i].CalcValueForLevel(spell, casterLevel)
+			p.fixedBonus += s.effectValue(spell, spell.Effects[i], casterLevel)
 		case spellEffectNormalizedWeaponDmg:
-			p.fixedBonus += spell.Effects[i].CalcValueForLevel(spell, casterLevel)
+			p.fixedBonus += s.effectValue(spell, spell.Effects[i], casterLevel)
 			p.normalized = true
 		case spellEffectWeaponPercentDamage:
-			p.pctMod *= 1 + float64(spell.Effects[i].CalcValueForLevel(spell, casterLevel))/100
+			p.pctMod *= float64(s.effectValue(spell, spell.Effects[i], casterLevel)) / 100
 		}
 	}
 	return p
@@ -61472,11 +61192,7 @@ func (s *session) weaponDmgEffectBase(ctx context.Context, spell wotlk.Spell, wd
 		// NORMAL-school SPELL_AURA_MOD_DAMAGE_PERCENT_DONE product with the
 		// CheckAttackFitToAuraRequirement gate, i.e. meleeDamageDonePctMod,
 		// plus the 0.5 off-hand TOTAL_PCT factor (Unit.cpp:353).
-		mult := s.meleeDamageDonePctMod(ctx, wd.attType)
-		if wd.attType == protocol.OffAttack {
-			mult *= 0.5
-		}
-		if mult != 1 {
+		if mult := s.weaponTotalPct(ctx, wd.attType); mult != 1 {
 			fixedBonus = int32(float64(fixedBonus) * mult)
 		}
 	}
@@ -61785,6 +61501,9 @@ func (s *session) checkSpellEquippedItemRequirements(ctx context.Context, spell 
 }
 
 func (s *session) handleEffectCreateItem(ctx context.Context, targetGUID uint64, spell wotlk.Spell, eff wotlk.SpellEffect, casterLevel uint32) {
+	if uint16(targetGUID>>48) != highGuidPlayer {
+		return
+	}
 	// Spell::EffectCreateItem2 (SpellEffects.cpp:1697-1711): loot-crafting
 	// spells (SpellInfo::IsLootCrafting, SpellInfo.cpp:939) roll their
 	// result from spell_loot_template via Player::AutoStoreLoot instead of
@@ -61829,7 +61548,7 @@ func (s *session) handleEffectCreateItem(ctx context.Context, targetGUID uint64,
 		return
 	}
 	// SpellEffects.cpp:1587 — num_to_add is the rolled CalculateDamage.
-	count := eff.CalcValueForLevel(spell, casterLevel)
+	count := s.effectValue(spell, eff, casterLevel)
 	if count < 1 {
 		count = 1
 	}
@@ -61863,6 +61582,17 @@ func (s *session) handleEffectCreateItem(ctx context.Context, targetGUID uint64,
 	}
 	res, err := s.storeOrStackItem(ctx, playerGUID, itemType, uint32(count))
 	if err != nil {
+		// Spell::DoCreateItem (SpellEffects.cpp:1627-1640): when the bags or
+		// the carry limit cannot take everything, the part that fits is stored.
+		if fitting := s.addItemFittingCount(ctx, playerGUID, itemType, uint32(count)); fitting > 0 && fitting < uint32(count) {
+			count = int32(fitting)
+			res, err = s.storeOrStackItem(ctx, playerGUID, itemType, fitting)
+		}
+	}
+	if err != nil {
+		if eff.Effect == spellEffectCreateItem {
+			s.sendCreateItemLog(spell.ID, eff.ItemType)
+		}
 		return
 	}
 	// Spell::DoCreateItem (SpellEffects.cpp:1666): a crafted item carries the
@@ -61918,10 +61648,9 @@ func (s *session) handleEffectCreateItem(ctx context.Context, targetGUID uint64,
 	// Spell::EffectCreateItem (SpellEffects.cpp:1679-1684): the log fires
 	// after DoCreateItem for effect 24 only — effect 157 carries the C++
 	// @todo and never logs (SpellEffects.cpp:1712), and the loot-crafting
-	// arm returned above. Go skips the log when the store itself fails; C++
-	// logs unconditionally after DoCreateItem.
+	// arm returned above.
 	if eff.Effect == spellEffectCreateItem {
-		s.sendCreateItemLog(spell.ID, itemType)
+		s.sendCreateItemLog(spell.ID, eff.ItemType)
 	}
 }
 
@@ -62080,32 +61809,43 @@ func (s *session) handleEffectSummonChangeItem(ctx context.Context, castItemGUID
 		return
 	}
 	cdb := s.server.CharactersStore.DB
-	var oldEntry, oldCount, oldDurability int64
+	var oldEntry, oldDurability, bagKey, oldSlot int64
 	var oldEnchantments string
-	if err := cdb.QueryRowContext(ctx, `SELECT ii.itemEntry, ii.count, COALESCE(ii.durability, 0), COALESCE(ii.enchantments, '')
+	if err := cdb.QueryRowContext(ctx, `SELECT ii.itemEntry, ci.bag, ci.slot, COALESCE(ii.durability, 0), COALESCE(ii.enchantments, '')
 		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
 		WHERE ci.guid = ? AND ci.item = ? LIMIT 1`, s.playerGUID, int64(castItemGUID)).Scan(
-		&oldEntry, &oldCount, &oldDurability, &oldEnchantments); err != nil || oldEntry <= 0 || oldCount <= 0 {
+		&oldEntry, &bagKey, &oldSlot, &oldDurability, &oldEnchantments); err != nil || oldEntry <= 0 {
 		return
+	}
+	bag, slot := uint8(invSlotBag0), uint8(oldSlot)
+	if bagKey != 0 {
+		if err := cdb.QueryRowContext(ctx, "SELECT slot FROM character_inventory WHERE guid = ? AND bag = 0 AND item = ? LIMIT 1", s.playerGUID, bagKey).Scan(&bag); err != nil {
+			return
+		}
 	}
 	var oldMaxDurability int64
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MaxDurability, 0) FROM item_template WHERE entry = ?", oldEntry).Scan(&oldMaxDurability)
 	}
-	// SpellEffects.cpp:2104-2112: DestroyItem on the old item. The later
-	// spendCastItemCharges (TakeCastItem) re-resolves the item and no-ops
-	// on the missing row, matching C++ nulling m_CastItem.
-	if !s.consumeInventoryItemByGUID(ctx, castItemGUID, uint32(oldCount), true) {
+	// SpellEffects.cpp:2099-2170: the new item takes the old item's position.
+	// A bag or bank swap that does not fit keeps the old item; an equipped
+	// one is destroyed before the equip check.
+	isEquipped := bag == invSlotBag0 && slot < equipSlotEnd
+	var dest []itemPosCount
+	if !isEquipped {
+		var code uint8
+		if code, dest, _ = s.canStoreItem(ctx, s.playerGUID, bag, slot, eff.ItemType, 1, nil, true); code != equipErrOk {
+			return
+		}
+	}
+	newGUID, err := s.createItemInstance(ctx, s.playerGUID, eff.ItemType, 1, 0)
+	if err != nil {
 		return
 	}
-	res, err := s.storeOrStackItem(ctx, s.playerGUID, eff.ItemType, 1)
-	if err != nil || res == nil {
-		return
-	}
+	s.destroyItem(ctx, s.playerGUID, bag, slot, true)
 	// SpellEffects.cpp:2088-2097: enchantment carry-over and proportional
-	// durability loss. A stack merge (IsStack) has no fresh row to stamp,
-	// so the carry-over applies to the new item only.
-	if !res.IsStack && res.ItemGUID != 0 {
+	// durability loss.
+	{
 		var newMaxDurability int64
 		if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(MaxDurability, 0) FROM item_template WHERE entry = ?", eff.ItemType).Scan(&newMaxDurability)
@@ -62142,13 +61882,33 @@ func (s *session) handleEffectSummonChangeItem(ctx context.Context, castItemGUID
 		for i := 0; i < 36; i++ {
 			carriedParts[i] = strconv.FormatUint(uint64(carried[i]), 10)
 		}
-		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET enchantments = ?, durability = ? WHERE guid = ?", strings.Join(carriedParts, " "), newDurability, int64(res.ItemGUID))
+		_, _ = cdb.ExecContext(ctx, "UPDATE item_instance SET enchantments = ?, durability = ? WHERE guid = ?", strings.Join(carriedParts, " "), newDurability, int64(newGUID))
 	}
+	if isEquipped {
+		code, pos := s.canEquipNewItem(ctx, s.playerGUID, slot, eff.ItemType, true)
+		if code == equipErrCantDoRightNow {
+			pos = uint16(invSlotBag0)<<8 | uint16(equipSlotMainhand)
+		} else if code != equipErrOk {
+			s.deleteInventoryItemRow(ctx, newGUID)
+			return
+		}
+		newGUID, err = s.equipItem(ctx, s.playerGUID, pos, newGUID, eff.ItemType, true)
+		slot = uint8(pos)
+		s.autoUnequipOffhandIfNeeded(ctx)
+	} else {
+		newGUID, err = s.storeItem(ctx, s.playerGUID, dest, newGUID, eff.ItemType, true)
+	}
+	if err != nil {
+		return
+	}
+	s.adjustQuestItemCount(ctx, eff.ItemType, 1, true)
 	// Spell::EffectSummonChangeItem (SpellEffects.cpp:2116/2162):
 	// SendNewItem(pNewItem, 1, received=true, created=false) — chat
-	// defaults true (Player.h:1155).
-	slotForPush := pushResultSlot(res)
-	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, slotForPush, eff.ItemType, 1, res.InventoryCount, res.IsStack, true, false, true), true)
+	// defaults true (Player.h:1155); a bank swap sends none.
+	if (bag == invSlotBag0 && slot >= bankSlotStart && slot < bankBagSlotEnd) || (bag >= bankBagSlotStart && bag < bankBagSlotEnd) {
+		return
+	}
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, bag, uint32(slot), eff.ItemType, 1, s.ownedItemCount(ctx, s.playerGUID, eff.ItemType), false, true, false, true), true)
 }
 
 // handleEffectCreateRandomItem mirrors Spell::EffectCreateRandomItem
@@ -62179,22 +61939,9 @@ func spellIsLootCrafting(spell wotlk.Spell) bool {
 		(spell.RequiredTotemCategory[0] != 0 || (spell.Totem[0] != 0 && spell.SpellIconID == 1) || e0.ItemType == 0)
 }
 
-// handleEffectCharge mirrors Spell::EffectCharge (SpellEffects.cpp:4493-4526).
-// The caster is always the player session on this cast path, so the
-// !unitCaster gate is vacuous. LAUNCH_TARGET arm: a player caster resets
-// fall info (Player::SetFallInformation(0, z)) and charges to the target's
-// first-collision position at its combat reach along the caster-relative
-// angle (Unit::GetFirstCollisionPosition / GetRelativeAngle). Go has no
-// MotionMaster/MoveCharge spline model (documented no-bridge, boss_ai.go),
-// so the move lands as a server-initiated near teleport to that contact
-// point, facing the target; the spell-Speed-vs-SPEED_CHARGE selection has
-// no consumer without splines. HIT_TARGET arm: a non-positive charge spell
-// makes a player caster attack the target (Unit::Attack(target, true)).
-// The m_preGeneratedPath arm is built and validated at CheckCast
-// (chargePreGeneratedPath) but the path itself is not stored — the player
-// has no MovebyPath spline model, so the walk lands as the same contact
-// point; the creature twin rebuilds and walks the path at effect time
-// (creatureEffectChargePrepath).
+// handleEffectCharge mirrors Spell::EffectCharge (SpellEffects.cpp:4493-4526): the
+// launch leg flies the caster along the validated path, or straight to the target's
+// contact point, and the hit leg attacks for non-positive spells.
 func (s *session) handleEffectCharge(ctx context.Context, targetGUID uint64, spell wotlk.Spell) {
 	if targetGUID == 0 || s == nil || s.player == nil {
 		return
@@ -62215,25 +61962,15 @@ func (s *session) handleEffectCharge(ctx context.Context, targetGUID uint64, spe
 	if reach <= 0 {
 		reach = 1.5
 	}
-	angle := math.Atan2(float64(s.player.Y-target.Y), float64(s.player.X-target.X))
-	destX := target.X + reach*float32(math.Cos(angle))
-	destY := target.Y + reach*float32(math.Sin(angle))
-	facing := float32(math.Atan2(float64(target.Y-destY), float64(target.X-destX)))
-	// MotionMaster::MoveCharge (MotionMaster.cpp:698-720) launches a
-	// spline for a player caster (PointMovementGenerator, EVENT_CHARGE)
-	// at SPEED_CHARGE 42 (MovementDefines.h:23) — C++ takes the
-	// spell's Speed when set (SpellEffects.cpp:4505-4506), but the Go
-	// spell record carries no Speed field, so 42 stands. The mover's
-	// spline is unfinalized for dist/42, so MovementHandler.cpp:294-298
-	// drops the player's movement packets until it lands; Go charges by
-	// near-teleport, so the flight window is stamped here on the same
-	// playerScriptMoveEnds the generic movement gate reads (type POINT,
-	// the C++ generator). The stamp is armed before the teleport so a
-	// delay-window deferral (nearTeleportMove) cannot skip it.
-	chargeDist := distance3D(s.player.X, s.player.Y, s.player.Z, destX, destY, target.Z)
-	s.playerScriptMoveType = movementGeneratorPoint
-	s.playerScriptMoveEnds = time.Now().Add(time.Duration(splineDurationMs(chargeDist, 42)) * time.Millisecond)
-	s.nearTeleportMove(destX, destY, target.Z, facing, true, false) // MoveCharge spline arm: seat kept
+	var points []pathVec
+	if spellNeedsExplicitUnitTarget(spell) {
+		points, _ = s.chargePath(spell, target)
+	}
+	if len(points) < 2 {
+		x, y, z := s.server.chargeContactPoint(s.player.Map, s.player.InstanceID, targetGUID, target.X, target.Y, target.Z, reach, s.player.X, s.player.Y)
+		points = []pathVec{{}, {x, y, z}}
+	}
+	s.launchPlayerCharge(points, chargeSpeed(spell))
 	if !spellIsPositive(spell) && target.Health != 0 {
 		s.startAttackOn(ctx, targetGUID)
 	}
@@ -62466,14 +62203,19 @@ func (s *session) teleportSpellEffectCaster(mapID uint32, x, y, z, ori float32) 
 // searcher=nullptr so no addition). z is the caster's z; the vmap
 // UpdateAllowedPositionZ ground clamp (Object.cpp:3272-3277) has no Go
 // model on this path (the LoS sweep runs through sweepNearPointLOS).
-// Creature unit targets have no Go teleport arm here
-// (no per-target session); only player targets teleport.
+// Creature unit targets relocate through creatureNearTeleportTo.
 func (s *session) handleEffectTeleUnitsFaceCaster(ctx context.Context, targetGUID uint64, eff wotlk.SpellEffect) {
 	if s == nil || s.player == nil || s.server == nil || targetGUID == 0 {
 		return
 	}
 	targetSess := s.server.findSessionByGUID(targetGUID)
-	if targetSess == nil || targetSess.player == nil || targetSess.inFlight {
+	motion := s.findCreatureMotion(targetGUID)
+	reach := float32(0)
+	if targetSess != nil && targetSess.player != nil && !targetSess.inFlight {
+		reach = targetSess.player.CombatReach
+	} else if targetSess == nil && motion != nil {
+		reach = float32(motion.CombatReach)
+	} else {
 		return
 	}
 	dis := float32(0)
@@ -62485,8 +62227,12 @@ func (s *session) handleEffectTeleUnitsFaceCaster(ctx context.Context, targetGUI
 	// Object.cpp:3307-3310: distance2d = dis + size(targetCombatReach),
 	// effectiveReach = caster's GetCombatReach, angle = caster orientation.
 	// The point takes the GetNearPoint LoS sweep (sweepNearPointLOS).
-	dist := s.player.CombatReach + dis + targetSess.player.CombatReach
+	dist := s.player.CombatReach + dis + reach
 	sx, sy := s.server.sweepNearPointLOS(s.player.Map, s.player.X, s.player.Y, s.player.Z, dist, s.player.Orientation)
+	if targetSess == nil {
+		s.server.creatureNearTeleportTo(ctx, motion, sx, sy, s.player.Z, -s.player.Orientation)
+		return
+	}
 	targetSess.nearTeleportMove(
 		sx,
 		sy,
@@ -62513,7 +62259,7 @@ func (s *session) handleEffectEnvironmentalDamage(ctx context.Context, spell wot
 		return
 	}
 	// SpellEffects.cpp:308 — the rolled CalculateDamage.
-	damage := uint32(eff.CalcValueForLevel(spell, uint32(s.player.Level)))
+	damage := uint32(s.effectValue(spell, eff, uint32(s.player.Level)))
 	for _, effectTarget := range hitTargets {
 		if effectTarget == 0 {
 			continue
@@ -62549,7 +62295,7 @@ func (s *session) handleEffectEnvironmentalDamage(ctx context.Context, spell wot
 			// armor reduction (Unit.cpp:1764-1770); the attacker is the
 			// player caster, so the player-side 123/270/269/SPELLMOD armor
 			// legs and ArP apply (Unit.cpp:1632-1675).
-			isHybrid := spell.SchoolMask&1 != 0 && spell.SchoolMask&0x7E != 0
+			isHybrid := spell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 			hybridArmorReduced := uint32(0)
 			if isHybrid {
 				armor := s.ignoreTargetResistArmor(float64(victimArmor), spell)
@@ -62680,9 +62426,9 @@ func (s *session) handleEffectBlock() {
 		}
 	}
 	maxSkill := uint32(s.player.Level) * 5
-	s.player.BlockPercentage = ResolvePlayerBlockPercentage(true, defenseSkill, maxSkill,
+	s.player.BlockPercentage = s.server.limitStat(ResolvePlayerBlockPercentage(true, defenseSkill, maxSkill,
 		s.playerCombatRatingBonus(s.player, s.player.Level, int(CombatRatingBlock)),
-		s.playerAuraModifier(spellAuraModBlockPercent))
+		s.playerAuraModifier(spellAuraModBlockPercent)), s.server.Config.StatsLimitBlock)
 	s.sendPlayerUpdate()
 }
 
@@ -62719,14 +62465,16 @@ func (s *session) duelAreaAllowsDuels(areaID uint32) bool {
 // the SPELL_EFFECT_PLAY_SOUND (131) HIT_TARGET arm: each player hit target
 // hears the MiscValue sound directly (WorldObject::PlayDirectSound with a
 // player target = SMSG_PLAY_SOUND, u32 sound id, sent to the session). The
-// SoundEntries.dbc existence gate has no Go bridge (documented-blocked,
-// commands_misc2.go); a bad id plays nothing client-side. The Restricted
-// Flight Area (58730/58600) notification arm has no lang-string model
-// (documented).
-func (s *session) handleEffectPlaySound(eff wotlk.SpellEffect, hitTargets []uint64) {
-	if s == nil || s.server == nil || eff.MiscValue <= 0 {
+// Restricted Flight Area spells (58730/58600) warn the player first.
+func (s *session) handleEffectPlaySound(spellID uint32, eff wotlk.SpellEffect, hitTargets []uint64) {
+	if s == nil || s.server == nil {
 		return
 	}
+	warning := ""
+	if (spellID == 58730 || spellID == 58600) && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		_ = s.server.WorldStore.DB.QueryRowContext(context.Background(), "SELECT content_default FROM trinity_string WHERE entry = ?", langZoneNoFlyZone).Scan(&warning)
+	}
+	soundExists := eff.MiscValue > 0 && s.server.Data.SoundExists(uint32(eff.MiscValue))
 	for _, effectTarget := range hitTargets {
 		if effectTarget == 0 {
 			continue
@@ -62735,16 +62483,20 @@ func (s *session) handleEffectPlaySound(eff wotlk.SpellEffect, hitTargets []uint
 		if targetSess == nil || targetSess.player == nil {
 			continue
 		}
-		_ = targetSess.write(uint16(protocol.OpcodeSMSG_PLAY_SOUND), buildPlaySound(uint32(eff.MiscValue)), true)
+		if warning != "" {
+			targetSess.sendNotification(warning)
+		}
+		if soundExists {
+			_ = targetSess.write(uint16(protocol.OpcodeSMSG_PLAY_SOUND), buildPlaySound(uint32(eff.MiscValue)), true)
+		}
 	}
 }
 
 // handleEffectPlayMusic mirrors Spell::EffectPlayMusic (SpellEffects.cpp:5537-5555),
 // the SPELL_EFFECT_PLAY_MUSIC (132) HIT_TARGET arm: each player hit target gets
-// SMSG_PLAY_MUSIC (u32 sound kit id = MiscValue) sent directly. Same
-// SoundEntries.dbc gate note as handleEffectPlaySound.
+// SMSG_PLAY_MUSIC (u32 sound kit id = MiscValue) sent directly.
 func (s *session) handleEffectPlayMusic(eff wotlk.SpellEffect, hitTargets []uint64) {
-	if s == nil || s.server == nil || eff.MiscValue <= 0 {
+	if s == nil || s.server == nil || eff.MiscValue <= 0 || !s.server.Data.SoundExists(uint32(eff.MiscValue)) {
 		return
 	}
 	pkt := protocol.NewBuffer(4)
@@ -62802,12 +62554,10 @@ func (s *session) handleEffectPullTowards(eff wotlk.SpellEffect, hitTargets []ui
 		} else {
 			continue
 		}
-		angle := math.Atan2(float64(ty-s.player.Y), float64(tx-s.player.X))
-		landX := s.player.X + reach*float32(math.Cos(angle))
-		landY := s.player.Y + reach*float32(math.Sin(angle))
+		landX, landY, landZ := s.server.chargeContactPoint(s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, s.player.Z, reach, tx, ty)
 		lx := tx - landX
 		ly := ty - landY
-		lz := tz - s.player.Z
+		lz := tz - landZ
 		distXY := float32(math.Sqrt(float64(lx*lx + ly*ly + lz*lz)))
 		if distXY < 0.001 {
 			continue
@@ -63021,7 +62771,7 @@ func (s *session) corpseExplosionDetonate(ctx context.Context, spell wotlk.Spell
 	bp0 := int32(0)
 	if len(spell.Effects) > 1 {
 		damageSpell = spell.Effects[1].CalcValueForLevel(spell, casterLevel)
-		bp0 = spell.Effects[0].CalcValueForLevel(spell, casterLevel)
+		bp0 = s.effectValue(spell, spell.Effects[0], casterLevel)
 	}
 	if damageSpell > 0 {
 		if bp0 < 0 {
@@ -63055,7 +62805,7 @@ func (s *session) deathGripDummyEffect(ctx context.Context, spell wotlk.Spell, e
 	if s == nil || s.player == nil || s.server == nil || effectIndex != 0 || len(spell.Effects) == 0 {
 		return
 	}
-	trigger := spell.Effects[0].CalcValueForLevel(spell, casterLevel)
+	trigger := s.effectValue(spell, spell.Effects[0], casterLevel)
 	if trigger <= 0 {
 		return
 	}
@@ -63165,7 +62915,7 @@ func (s *session) scourgeStrikeDummyEffect(ctx context.Context, spell wotlk.Spel
 	if s == nil || s.player == nil || s.server == nil || effectIndex != 2 || len(spell.Effects) <= 2 || multipliers == nil {
 		return
 	}
-	value := float64(spell.Effects[2].CalcValueForLevel(spell, casterLevel))
+	value := float64(s.effectValue(spell, spell.Effects[2], casterLevel))
 	for _, guid := range hitTargets {
 		if guid == 0 {
 			continue
@@ -63292,7 +63042,7 @@ func (s *session) ancestralAwakeningProcDummyEffect(ctx context.Context, spell w
 	if s == nil || s.player == nil || s.server == nil || effectIndex != 0 || len(spell.Effects) == 0 || len(hitTargets) == 0 {
 		return
 	}
-	value := spell.Effects[0].CalcValueForLevel(spell, casterLevel)
+	value := s.effectValue(spell, spell.Effects[0], casterLevel)
 	for _, guid := range hitTargets {
 		if guid == 0 {
 			continue
@@ -63318,7 +63068,7 @@ func (s *session) divineStormDummyEffect(ctx context.Context, spell wotlk.Spell,
 	if s == nil || s.player == nil || s.server == nil || effectIndex != 0 || len(spell.Effects) == 0 || len(hitTargets) == 0 {
 		return
 	}
-	value := spell.Effects[0].CalcValueForLevel(spell, casterLevel)
+	value := s.effectValue(spell, spell.Effects[0], casterLevel)
 	bp := value / int32(len(hitTargets))
 	for _, guid := range hitTargets {
 		if guid == 0 {
@@ -63392,7 +63142,7 @@ func (s *session) deathCoilDummyEffect(ctx context.Context, spell wotlk.Spell, c
 	if s == nil || s.player == nil || s.server == nil || len(spell.Effects) == 0 {
 		return
 	}
-	value := spell.Effects[0].CalcValueForLevel(spell, casterLevel)
+	value := s.effectValue(spell, spell.Effects[0], casterLevel)
 	sigil := int32(0)
 	for _, aura := range s.loadedAuras() {
 		if aura == nil || aura.Stopped || aura.SpellID != 64962 || aura.EffectMask&(1<<1) == 0 {
@@ -63494,7 +63244,7 @@ func (s *session) improvedDeathStrikePct(casterLevel uint32) int32 {
 // (41126), council judgement (41467), krystallus shatter (50810). The remaining arms (Scarlet ghoul
 // summons, Grab Crate vehicle, Coyote Spirit/Blood Parrot despawns) need
 // temp-summon / position-cast / vehicle models Go lacks, and the sSpellScripts
-// tail has no Go SpellScript bridge (documented).
+// tail runs after the arms (spell_scripts.go).
 // judgementSealDamageSpell is the seal scan of
 // spell_pal_judgement::HandleScriptEffect (spell_paladin.cpp:1526-1545):
 // the first SPELL_AURA_DUMMY EFFECT_2 on a live seal aura whose amount
@@ -63568,6 +63318,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 	if s == nil || s.player == nil || s.server == nil || targetGUID == 0 {
 		return
 	}
+	defer s.server.startSpellScripts(ctx, scriptPlayerObject(s), spellID, effIndex, targetGUID)
 	// spell_warl_create_healthstone::HandleScriptEffect
 	// (spell_warlock.cpp:212-237): the EFFECT_0 SCRIPT_EFFECT
 	// OnEffectHitTarget arm — the hit unit (the caster, self-cast)
@@ -63591,7 +63342,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 				}
 			}
 		}
-		count := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+		count := s.effectValue(spell, eff, uint32(s.player.Level))
 		if count < 1 {
 			count = 1
 		}
@@ -63724,7 +63475,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		// resolution in modWyrmGripStacks (the 63975 precedent). The
 		// caster filter is the GetAura(SPELL_GRIP, casterGUID) twin.
 		// DORMANT until Spell.dbc ships the 60533 record.
-		s.modWyrmGripStacks(eff.CalcValueForLevel(spell, uint32(s.player.Level)), auraRemoveByDefault, true)
+		s.modWyrmGripStacks(s.effectValue(spell, eff, uint32(s.player.Level)), auraRemoveByDefault, true)
 	case 56690, 60586:
 		// spell_loosen_grip (zone_storm_peaks.cpp:1199-1229): OnEffectHitTarget
 		// EFFECT_1 SCRIPT_EFFECT — the caster's grip aura loses stacks
@@ -63758,7 +63509,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		// triggered funnel (castSpellDirect) like the 69222/71806 arms.
 		// Dead hit units cast nothing (40904 precedent). DORMANT until
 		// Spell.dbc ships the 52751 record.
-		if value := eff.CalcValueForLevel(spell, uint32(s.player.Level)); value != 0 {
+		if value := s.effectValue(spell, eff, uint32(s.player.Level)); value != 0 {
 			if targetSess := s.server.findSessionByGUID(targetGUID); targetSess != nil {
 				if targetSess.isDeadOrGhost() {
 					return
@@ -63781,7 +63532,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		// per effect and ev5 once per hit target before this leg, so a
 		// Lua handler would cast the value spell twice. DORMANT until
 		// Spell.dbc ships the 51770 record.
-		if value := eff.CalcValueForLevel(spell, uint32(s.player.Level)); value != 0 {
+		if value := s.effectValue(spell, eff, uint32(s.player.Level)); value != 0 {
 			s.castSpellDirect(ctx, uint32(value), s.playerGUID)
 		}
 	case 66744:
@@ -63882,7 +63633,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		// the caster must be a player (vacuous as above); destroy count 5
 		// of the item whose entry is the rolled effect value
 		// (DestroyItemCount(damage, 5, true)).
-		if entry := eff.CalcValueForLevel(spell, uint32(s.player.Level)); entry > 0 {
+		if entry := s.effectValue(spell, eff, uint32(s.player.Level)); entry > 0 {
 			s.destroyPlayerItemCount(ctx, s.playerGUID, uint32(entry), 5)
 			// Player::DestroyItemCount's update=true arm (Player.cpp:13027):
 			// push the inventory update so the client sees the destroyed items.
@@ -63900,7 +63651,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		// Stoneclaw totem is not yet in the slots — C++ orders the script
 		// effect (EFFECT_0) ahead of the summon the same way. A zero
 		// script-effect value casts nothing (no degenerate 0-absorb aura).
-		absorb := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+		absorb := s.effectValue(spell, eff, uint32(s.player.Level))
 		if absorb <= 0 {
 			return
 		}
@@ -65188,8 +64939,7 @@ func (s *session) chimeraShotScriptEffect(ctx context.Context, targetGUID uint64
 // the SPELL_EFFECT_FORCE_CAST (140) / FORCE_CAST_WITH_VALUE (141) / FORCE_CAST_2
 // (160) HIT_TARGET arm: each hit target is forced to cast the effect's
 // TriggerSpell at the original caster, triggered (castSpellDirect is
-// Unit::CastSpell triggered). Only player hit targets have a Go cast model;
-// creature targets are documented no-bridge (no creature cast path).
+// Unit::CastSpell triggered). Creature targets ride forceCreatureCast.
 // 52588/48598: RemoveAura(damage), then the inner switch breaks — the
 // trigger cast still fires (no early continue). 52463/52349 and 72298 ride
 // the triggered twin though C++ casts them non-triggered (no
@@ -65205,13 +64955,16 @@ func (s *session) handleEffectForceCast(ctx context.Context, spell wotlk.Spell, 
 	}
 	// SpellEffects.cpp:1070 — RemoveAura(damage) / SPELLVALUE_BASE_POINT0
 	// both read the rolled CalculateDamage.
-	damage := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+	damage := s.effectValue(spell, eff, uint32(s.player.Level))
 	for _, targetGUID := range hitTargets {
 		if targetGUID == 0 || uint16(targetGUID>>48) == 0xF110 {
 			continue
 		}
 		targetSess := s.server.findSessionByGUID(targetGUID)
 		if targetSess == nil || targetSess.player == nil {
+			if motion := s.findCreatureMotion(targetGUID); motion != nil {
+				s.forceCreatureCast(ctx, motion, spellID, eff, damage)
+			}
 			continue
 		}
 		if eff.Effect == spellEffectForceCast && damage != 0 {
@@ -65249,31 +65002,21 @@ func (s *session) handleEffectForceCast(ctx context.Context, spell wotlk.Spell, 
 	}
 }
 
-// handleEffectChargeDest mirrors Spell::EffectChargeDest (SpellEffects.cpp:4528-4546),
-// the SPELL_EFFECT_CHARGE_DEST (149) LAUNCH arm: the caster charges to the spell
-// destination. Go has no MotionMaster/MoveCharge spline model (documented
-// no-bridge, boss_ai.go), so the move lands as a server-initiated near
-// teleport to the destination, the same treatment as the EffectCharge
-// bridge. The C++ IsWithinLOS arm clamps the charge point to the first
-// collision position when the destination is not in line of sight
-// (SpellEffects.cpp:4537-4542); Go has a LOS query (hasLineOfSight) but no
-// vmap raycast to compute that collision point, so the arm stays unbridged.
-// The MoveCharge spline itself is stamped like EffectCharge: the mover's
-// spline is unfinalized for dist/42 (MotionMaster.cpp:698-720), so
-// MovementHandler.cpp:294-298 drops the player's movement packets until
-// it lands; the stamp is armed before the teleport so a delay-window
-// deferral (nearTeleportMove) cannot skip it.
+// handleEffectChargeDest mirrors Spell::EffectChargeDest (SpellEffects.cpp:4528-4550), the
+// SPELL_EFFECT_CHARGE_DEST (149) LAUNCH arm: the caster charges to the spell destination.
 func (s *session) handleEffectChargeDest(ctx context.Context, target protocol.SpellTargetData) {
-	if s == nil || s.player == nil {
+	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
 	if target.Flags&protocol.SpellTargetFlagDestLocation == 0 {
 		return
 	}
-	chargeDist := distance3D(s.player.X, s.player.Y, s.player.Z, target.Destination.X, target.Destination.Y, target.Destination.Z)
-	s.playerScriptMoveType = movementGeneratorPoint
-	s.playerScriptMoveEnds = time.Now().Add(time.Duration(splineDurationMs(chargeDist, 42)) * time.Millisecond)
-	s.nearTeleportMove(target.Destination.X, target.Destination.Y, target.Destination.Z, s.player.Orientation, true, false) // MoveCharge spline arm: seat kept
+	reach := s.player.CombatReach
+	if reach <= 0 {
+		reach = 1.5
+	}
+	x, y, z := s.server.chargeDestPoint(newPlayerPathSource(s), s.player.Map, s.player.X, s.player.Y, s.player.Z, reach, target.Destination.X, target.Destination.Y, target.Destination.Z)
+	s.launchPlayerCharge([]pathVec{{}, {x, y, z}}, speedCharge)
 }
 
 // jumpToSpellTarget runs the Unit::JumpTo leg of Spell::EffectLeapBack
@@ -65292,7 +65035,7 @@ func (s *session) jumpToSpellTarget(ctx context.Context, spell wotlk.Spell, eff 
 		return
 	}
 	speedXY := float32(eff.MiscValue) / 10
-	speedZ := float32(eff.CalcValueForLevel(spell, casterLevel)) / 10
+	speedZ := float32(s.effectValue(spell, eff, casterLevel)) / 10
 	forward := spell.SpellIconID != 1891
 	if targetSess := s.server.findSessionByGUID(targetGUID); targetSess != nil && targetSess.player != nil {
 		s.server.sendJumpToKnockBack(targetSess, targetGUID, targetSess.player.Orientation, forward, speedXY, speedZ)
@@ -65328,7 +65071,7 @@ func (s *session) handleEffectKnockBack(ctx context.Context, spell wotlk.Spell, 
 	}
 	speedXY := float32(eff.MiscValue) * 0.1
 	// Spell::EffectKnockBack — speedz is the rolled damage * 0.1.
-	speedZ := float32(eff.CalcValueForLevel(spell, uint32(s.player.Level))) * 0.1
+	speedZ := float32(s.effectValue(spell, eff, uint32(s.player.Level))) * 0.1
 	if speedXY < 0.01 && speedZ < 0.01 {
 		return
 	}
@@ -65425,7 +65168,7 @@ func (s *session) handleEffectDurabilityDamage(ctx context.Context, spell wotlk.
 	// the value rolling at the caster's level (the caller passes it:
 	// the caster session's level on the player paths, the creature's
 	// level on the creature path).
-	damage := eff.CalcValueForLevel(spell, casterLevel)
+	damage := s.effectValue(spell, eff, casterLevel)
 	slot := eff.MiscValue
 	for _, targetGUID := range hitTargets {
 		if targetGUID == 0 {
@@ -65759,7 +65502,7 @@ func (s *session) handleEffectQuestStart(ctx context.Context, eff wotlk.SpellEff
 // lands as a plain offset — the first-collision adjustment has no Go
 // collision model (documented).
 func (s *session) handleEffectStuck(ctx context.Context) {
-	if s == nil || s.player == nil || s.server == nil || s.inFlight {
+	if s == nil || s.player == nil || s.server == nil || s.inFlight || !s.server.Config.CastUnstuck {
 		return
 	}
 	if s.player.Health == 0 {
@@ -65852,16 +65595,14 @@ func (s *session) handleEffectRechargeManaGem(ctx context.Context, spell wotlk.S
 		return
 	}
 	db := s.server.CharactersStore.DB
-	var itemGUID int64
-	if err := db.QueryRowContext(ctx, `SELECT ci.item FROM character_inventory ci
-		JOIN item_instance ii ON ii.guid = ci.item
-		WHERE ci.guid = ? AND ii.itemEntry = ? LIMIT 1`, s.playerGUID, itemID).Scan(&itemGUID); err != nil || itemGUID == 0 {
+	itemGUID, _, _, _, carried := s.getItemByEntry(ctx, s.playerGUID, itemID)
+	if !carried {
 		return
 	}
 	charges := fmt.Sprintf("%d %d %d %d %d",
 		proto.SpellCharges[0], proto.SpellCharges[1], proto.SpellCharges[2],
 		proto.SpellCharges[3], proto.SpellCharges[4])
-	_, _ = db.ExecContext(ctx, "UPDATE item_instance SET charges = ? WHERE guid = ?", charges, itemGUID)
+	_, _ = db.ExecContext(ctx, "UPDATE item_instance SET charges = ? WHERE guid = ?", charges, int64(itemGUID))
 	_ = s.sendInventoryItems(ctx)
 	s.sendPlayerUpdate()
 }
@@ -65892,7 +65633,7 @@ func (s *session) handleEffectResurrect(ctx context.Context, targetGUID uint64, 
 		return
 	}
 	// Spell::EffectResurrect — the health/mana pcts read the rolled damage.
-	healthPct := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+	healthPct := s.effectValue(spell, eff, uint32(s.player.Level))
 	if healthPct < 1 {
 		healthPct = 1
 	}
@@ -65958,7 +65699,7 @@ func (s *session) handleEffectHealthLeech(ctx context.Context, spell wotlk.Spell
 	if s.player != nil {
 		leechCasterLevel = uint32(s.player.Level)
 	}
-	amount := eff.CalcValueForLevel(spell, leechCasterLevel)
+	amount := s.effectValue(spell, eff, leechCasterLevel)
 	if amount < 0 {
 		return
 	}
@@ -66018,7 +65759,7 @@ func (s *session) handleEffectAddHonor(ctx context.Context, spell wotlk.Spell, e
 		return
 	}
 	// Spell::EffectAddHonor — the honor math reads the rolled damage.
-	damage := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+	damage := s.effectValue(spell, eff, uint32(s.player.Level))
 	for _, effectTarget := range hitTargets {
 		if effectTarget == 0 {
 			continue
@@ -66058,7 +65799,7 @@ func (s *session) handleEffectAddHonor(ctx context.Context, spell wotlk.Spell, e
 // which runs once at SPELL_EFFECT_HANDLE_HIT on the caster. The spell's
 // EquippedItemSubClass mask is OR'd into the caster's weapon or armor
 // proficiency, and Player::SendProficiency (Player.cpp:21448) sends
-// SMSG_SET_PROFICIENCY (u8 item class, u32 mask) when the mask gains a bit.
+// SMSG_SET_PROFICIENCY (u8 item class, u32 mask) when none of its bits are held.
 // The proficiency fields are runtime-only in C++ too (zeroed at login,
 // Player.cpp:288-289); no server-side equip leg reads them, so nothing is
 // persisted.
@@ -66067,11 +65808,11 @@ func (s *session) handleEffectProficiency(spell wotlk.Spell, eff wotlk.SpellEffe
 		return
 	}
 	mask := spell.EquippedItemSubClass
-	if spell.EquippedItemClass == itemClassWeapon && s.player.WeaponProficiency&mask != mask {
+	if spell.EquippedItemClass == itemClassWeapon && s.player.WeaponProficiency&mask == 0 {
 		s.player.WeaponProficiency |= mask
 		_ = s.write(uint16(protocol.OpcodeSMSG_SET_PROFICIENCY), buildSetProficiency(itemClassWeapon, s.player.WeaponProficiency), true)
 	}
-	if spell.EquippedItemClass == itemClassArmor && s.player.ArmorProficiency&mask != mask {
+	if spell.EquippedItemClass == itemClassArmor && s.player.ArmorProficiency&mask == 0 {
 		s.player.ArmorProficiency |= mask
 		_ = s.write(uint16(protocol.OpcodeSMSG_SET_PROFICIENCY), buildSetProficiency(itemClassArmor, s.player.ArmorProficiency), true)
 	}
@@ -66098,7 +65839,7 @@ func (s *session) handleEffectDistract(ctx context.Context, spell wotlk.Spell, e
 		return
 	}
 	// Spell::EffectDistract — the distract timer is the rolled damage.
-	duration := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+	duration := s.effectValue(spell, eff, uint32(s.player.Level))
 	if duration <= 0 {
 		return
 	}
@@ -66364,6 +66105,9 @@ func (s *session) handleEffectSummonObjectWild(ctx context.Context, spell wotlk.
 	// of map->AddToMap (SpellEffects.cpp:3585-3588).
 	s.sendSummonObjectLog(spell.ID, eff.Effect, dyn.GUID)
 	s.server.spawnDynamicGameObject(dyn)
+	if trapGUID := s.server.stampLinkedTrap(dyn, 0); trapGUID != 0 {
+		s.sendSummonObjectLog(spell.ID, eff.Effect, trapGUID)
+	}
 	_ = ctx
 }
 

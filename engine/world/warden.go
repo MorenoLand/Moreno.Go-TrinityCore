@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -588,19 +589,13 @@ func (w *wardenSession) requestChecks() error {
 
 	for cat := WardenCheckCategory(0); cat < NumCheckCategories; cat++ {
 		pool := &w.checks[cat]
-		n := counts[cat]
-		for i := uint32(0); i < n; i++ {
-			if pool.idx >= len(pool.ids) {
-				if len(pool.ids) > 0 {
-					shuffleUint16(pool.ids)
-					pool.idx = 0
-				} else {
-					break
-				}
-			}
-			w.currentChecks = append(w.currentChecks, pool.ids[pool.idx])
-			pool.idx++
+		if pool.idx >= len(pool.ids) {
+			shuffleUint16(pool.ids)
+			pool.idx = 0
 		}
+		n := min(int(counts[cat]), len(pool.ids)-pool.idx)
+		w.currentChecks = append(w.currentChecks, pool.ids[pool.idx:pool.idx+n]...)
+		pool.idx += n
 	}
 
 	shuffleUint16(w.currentChecks)
@@ -952,34 +947,37 @@ func (w *wardenSession) applyPenalty(check *wardenCheck, reason string) {
 			_ = s.conn.Close()
 		}
 	case WardenActionBan:
-		duration := s.server.Config.WardenBanDuration
-		now := time.Now().Unix()
-		unbandate := int64(0)
-		if duration > 0 {
-			unbandate = now + int64(duration)
-		}
 		banReason := "Warden Anticheat Violation"
-		if check != nil && check.Comment != "" {
+		if check != nil {
 			banReason += ": " + check.Comment + fmt.Sprintf(" (CheckId: %d)", check.CheckId)
 		}
-		if s.server.AuthStore != nil && s.server.AuthStore.DB != nil {
-			_, _ = s.server.AuthStore.DB.ExecContext(context.Background(),
-				"INSERT OR REPLACE INTO account_banned (id, bandate, unbandate, bannedby, banreason, active) VALUES (?, ?, ?, ?, ?, 1)",
-				s.accountID, now, unbandate, "Server", banReason)
-		}
-		if s.conn != nil {
-			_ = s.conn.Close()
-		}
+		s.server.banAccount(context.Background(), banModeAccount, s.accountName, s.server.Config.WardenBanDuration, banReason, "Server")
 	case WardenActionLog:
 	}
 }
 
-// forceChecks overrides the upcoming check cycle with specific check IDs for testing/debugging.
-func (w *wardenSession) forceChecks(ids []uint16) {
+// forceChecks moves the given checks to the front of their lists and restarts the lists (WardenWin.cpp:532-563).
+func (w *wardenSession) forceChecks(ids []uint16) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	w.currentChecks = make([]uint16, len(ids))
-	copy(w.currentChecks, ids)
+	var front [NumCheckCategories]int
+	queued := 0
+	for _, id := range ids {
+		for cat := range w.checks {
+			pool := w.checks[cat].ids
+			if at := slices.Index(pool[front[cat]:], id); at >= 0 {
+				at += front[cat]
+				pool[front[cat]], pool[at] = pool[at], pool[front[cat]]
+				front[cat]++
+				queued++
+				break
+			}
+		}
+	}
+	for cat := range w.checks {
+		w.checks[cat].idx = 0
+	}
+	return queued
 }
 
 func (w *wardenSession) hasDataSent() bool {

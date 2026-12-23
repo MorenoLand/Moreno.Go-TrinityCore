@@ -2082,7 +2082,7 @@ func (s *session) sendQuestUpdate(ctx context.Context, questID uint32) {
 		}
 		rule.Autocast = autocast != 0
 		fits := s.spellAreaRuleFits(ctx, rule, zoneID, areaID)
-		if fits && spellAreaExtraConditionSpell(spellID) && !s.spellAreaExtraConditionFits(spellID, zoneID, areaID) {
+		if fits && !s.spellAreaConditionsFit(spellID, zoneID, areaID) {
 			fits = false
 		}
 		if !fits {

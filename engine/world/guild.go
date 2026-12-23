@@ -2805,7 +2805,7 @@ func (s *session) logGuildBankEvent(ctx context.Context, guildID uint32, tabID u
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		guildID, nextLogGuid, dbTabID, eventType, uint32(playerGUID), itemOrMoney, stackCount, destTabID, now)
 
-	// Keep up to 25 logs per tab
+	keep := int(s.server.Config.GuildBankEventLogCount)
 	rows, err := cdb.QueryContext(ctx, "SELECT LogGuid FROM guild_bank_eventlog WHERE guildid = ? AND TabId = ? ORDER BY TimeStamp DESC, LogGuid DESC", guildID, dbTabID)
 	if err == nil {
 		var logGuids []uint32
@@ -2816,8 +2816,8 @@ func (s *session) logGuildBankEvent(ctx context.Context, guildID uint32, tabID u
 			}
 		}
 		rows.Close()
-		if len(logGuids) > 25 {
-			for _, lg := range logGuids[25:] {
+		if len(logGuids) > keep {
+			for _, lg := range logGuids[keep:] {
 				_, _ = cdb.ExecContext(ctx, "DELETE FROM guild_bank_eventlog WHERE guildid = ? AND TabId = ? AND LogGuid = ?", guildID, dbTabID, lg)
 			}
 		}
@@ -2851,7 +2851,7 @@ func (s *session) logGuildEvent(ctx context.Context, guildID uint32, eventType u
 		VALUES (?, ?, ?, ?, ?, ?, ?)`,
 		guildID, nextLogGuid, eventType, uint32(playerGUID1), uint32(playerGUID2), newRank, now)
 
-	// Keep up to 100 logs per guild
+	keep := int(s.server.Config.GuildEventLogCount)
 	rows, err := cdb.QueryContext(ctx, "SELECT LogGuid FROM guild_eventlog WHERE guildid = ? ORDER BY TimeStamp DESC, LogGuid DESC", guildID)
 	if err == nil {
 		var logGuids []uint32
@@ -2862,8 +2862,8 @@ func (s *session) logGuildEvent(ctx context.Context, guildID uint32, eventType u
 			}
 		}
 		rows.Close()
-		if len(logGuids) > 100 {
-			for _, lg := range logGuids[100:] {
+		if len(logGuids) > keep {
+			for _, lg := range logGuids[keep:] {
 				_, _ = cdb.ExecContext(ctx, "DELETE FROM guild_eventlog WHERE guildid = ? AND LogGuid = ?", guildID, lg)
 			}
 		}
@@ -4073,6 +4073,14 @@ func guildMoveBankPlacements(placements []guildMovePlacement, destTab uint8) []u
 // concurrent guildMoveItem calls across all three phases.
 func (s *session) guildMoveItem(ctx context.Context, guildID uint32, sourceLoc guildMoveLocation, destination *guildMoveLocation, autoStore bool, requestedCount uint32) (guildMoveOutcome, bool) {
 	cdb := s.server.CharactersStore.DB
+	// Phase 3 runs once inventoryMu drops: the Lua hooks and a completed
+	// tracking quest take it again.
+	var finish func()
+	defer func() {
+		if finish != nil {
+			finish()
+		}
+	}()
 	s.server.inventoryMu.Lock()
 	defer s.server.inventoryMu.Unlock()
 	// fail emits the phase-1 equip-error packet; there is no transaction to
@@ -4325,17 +4333,19 @@ func (s *session) guildMoveItem(ctx context.Context, guildID uint32, sourceLoc g
 		// Guild::_MoveItems (Guild.cpp:2751-2754): pDest->LogAction(pSrc)
 		// then pSrc->LogAction(pDest) fire the OnItemMove hook around the
 		// store; Go fires them after commit (see the phase note above).
-		s.fireGuildItemMove(ctx, guildID, sourceLoc, *destination, source, moveCount)
-		s.fireGuildItemMove(ctx, guildID, *destination, sourceLoc, destItem, destItem.Count)
-		if !sourceLoc.Bank {
-			s.adjustQuestItemCount(ctx, source.Entry, source.Count, false)
-		}
-		if !destination.Bank {
-			s.adjustQuestItemCount(ctx, destItem.Entry, destItem.Count, false)
-			s.adjustQuestItemCount(ctx, source.Entry, moveCount, true)
-		}
-		if !sourceLoc.Bank {
-			s.adjustQuestItemCount(ctx, destItem.Entry, destItem.Count, true)
+		finish = func() {
+			s.fireGuildItemMove(ctx, guildID, sourceLoc, *destination, source, moveCount)
+			s.fireGuildItemMove(ctx, guildID, *destination, sourceLoc, destItem, destItem.Count)
+			if !sourceLoc.Bank {
+				s.adjustQuestItemCount(ctx, source.Entry, source.Count, false)
+			}
+			if !destination.Bank {
+				s.adjustQuestItemCount(ctx, destItem.Entry, destItem.Count, false)
+				s.adjustQuestItemCount(ctx, source.Entry, moveCount, true)
+			}
+			if !sourceLoc.Bank {
+				s.adjustQuestItemCount(ctx, destItem.Entry, destItem.Count, true)
+			}
 		}
 		bankSlots := guildMoveBankPlacements(placements, destination.Tab)
 		return guildMoveOutcome{Source: source, Destination: destItem, SourceLoc: sourceLoc, DestLoc: *destination, Count: moveCount, Swapped: true, BankPlacements: bankSlots}, true
@@ -4347,12 +4357,14 @@ func (s *session) guildMoveItem(ctx context.Context, guildID uint32, sourceLoc g
 	if destination != nil {
 		destLoc = *destination
 	}
-	s.fireGuildItemMove(ctx, guildID, sourceLoc, destLoc, source, moveCount)
-	if !sourceLoc.Bank && full {
-		s.adjustQuestItemCount(ctx, source.Entry, source.Count, false)
-	}
-	if destination != nil && !destination.Bank {
-		s.adjustQuestItemCount(ctx, source.Entry, moveCount, true)
+	finish = func() {
+		s.fireGuildItemMove(ctx, guildID, sourceLoc, destLoc, source, moveCount)
+		if !sourceLoc.Bank && full {
+			s.adjustQuestItemCount(ctx, source.Entry, source.Count, false)
+		}
+		if destination != nil && !destination.Bank {
+			s.adjustQuestItemCount(ctx, source.Entry, moveCount, true)
+		}
 	}
 	var bankSlots []uint8
 	if destination != nil && destination.Bank {
@@ -5043,9 +5055,6 @@ const (
 	arenaCharter2v2ItemID = 23560
 	arenaCharter3v3ItemID = 23561
 	arenaCharter5v5ItemID = 23562
-	arenaCharter2v2Cost   = 800000
-	arenaCharter3v3Cost   = 1200000
-	arenaCharter5v5Cost   = 2000000
 )
 
 // handlePetitionBuy processes CMSG_PETITION_BUY (0x1BD).
@@ -5231,11 +5240,11 @@ func (s *session) handlePetitionBuyArena(ctx context.Context, r *protocol.Buffer
 	var pType uint32
 	switch clientIndex {
 	case 1:
-		charterEntry, cost, pType = arenaCharter2v2ItemID, arenaCharter2v2Cost, 2
+		charterEntry, cost, pType = arenaCharter2v2ItemID, s.server.Config.CharterCostArena2v2, 2
 	case 2:
-		charterEntry, cost, pType = arenaCharter3v3ItemID, arenaCharter3v3Cost, 3
+		charterEntry, cost, pType = arenaCharter3v3ItemID, s.server.Config.CharterCostArena3v3, 3
 	case 3:
-		charterEntry, cost, pType = arenaCharter5v5ItemID, arenaCharter5v5Cost, 5
+		charterEntry, cost, pType = arenaCharter5v5ItemID, s.server.Config.CharterCostArena5v5, 5
 	default:
 		return true
 	}
@@ -6006,19 +6015,19 @@ func (s *session) sendPetitionShowList(ctx context.Context, npcGUID uint64) {
 		buf.WriteU32(1)
 		buf.WriteU32(arenaCharter2v2ItemID)
 		buf.WriteU32(CHARTER_DISPLAY_ID)
-		buf.WriteU32(arenaCharter2v2Cost)
+		buf.WriteU32(s.server.Config.CharterCostArena2v2)
 		buf.WriteU32(2)
 		buf.WriteU32(2)
 		buf.WriteU32(2)
 		buf.WriteU32(arenaCharter3v3ItemID)
 		buf.WriteU32(CHARTER_DISPLAY_ID)
-		buf.WriteU32(arenaCharter3v3Cost)
+		buf.WriteU32(s.server.Config.CharterCostArena3v3)
 		buf.WriteU32(3)
 		buf.WriteU32(3)
 		buf.WriteU32(3)
 		buf.WriteU32(arenaCharter5v5ItemID)
 		buf.WriteU32(CHARTER_DISPLAY_ID)
-		buf.WriteU32(arenaCharter5v5Cost)
+		buf.WriteU32(s.server.Config.CharterCostArena5v5)
 		buf.WriteU32(5)
 		buf.WriteU32(5)
 		_ = s.write(uint16(protocol.OpcodeSMSG_PETITION_SHOWLIST), buf.Bytes(), true)
@@ -6292,7 +6301,7 @@ func (s *Server) updateGuildDailyResets(ctx context.Context, now time.Time) {
 		gtime := int64(s.getWorldState(worldStateGuildDailyResetTime))
 		curTime := now.Unix()
 		resetHour := uint32(6) // CONFIG_GUILD_RESET_HOUR default (Guild.ResetHour)
-		if s.Config.GuildResetHour > 0 && s.Config.GuildResetHour <= 23 {
+		if s.Config.GuildResetHour <= 23 {
 			resetHour = s.Config.GuildResetHour
 		}
 		local := now.Local() // C++ InitGuildResetTime uses localtime_r

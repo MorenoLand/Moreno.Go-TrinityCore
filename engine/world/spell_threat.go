@@ -409,15 +409,7 @@ func spellHasInitialThreat(spell wotlk.Spell) bool {
 // assignment in SpellMgr::LoadSpellInfoCorrections (SpellMgr.cpp:2700-2710):
 // heal/energize-class effects carry no initial threat.
 func spellSuppressesInitialThreat(spell wotlk.Spell) bool {
-	for _, eff := range spell.Effects {
-		switch eff.Effect {
-		case spellEffectPowerDrain, spellEffectPowerBurn, spellEffectHealMaxHealth,
-			spellEffectHealthLeech, spellEffectHealPct, spellEffectEnergizePct,
-			spellEffectEnergize, spellEffectHealMechanical:
-			return true
-		}
-	}
-	return false
+	return spell.AttributesCu&spellAttr0CUNoInitialThreat != 0
 }
 
 // spellHasNoThreatAttr mirrors the ThreatManager::ForwardThreatForAssistingMe
@@ -494,7 +486,7 @@ func (s *session) handleSpellInitialThreat(ctx context.Context, spell wotlk.Spel
 	} else if !spellSuppressesInitialThreat(spell) {
 		threat += float32(spell.SpellLevel)
 	}
-	positive := !isHarmfulSpell(spell)
+	positive := spellIsPositive(spell)
 	// The forward/negative legs below can newly engage the caster (the
 	// CombatManager::SetInCombatWith symmetry); the client update must go out
 	// after motionMu is released, mirroring the heal-threat path.
@@ -741,7 +733,7 @@ func (s *Server) handleCreatureSpellInitialThreat(ctx context.Context, caster *c
 		return
 	}
 	threat /= float32(len(targets))
-	positive := !isHarmfulSpell(spell)
+	positive := spellIsPositive(spell)
 	assistThreat := float32(0)
 	if positive {
 		t := float64(threat * pctMod)

@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"math"
 	"math/rand"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -133,7 +132,7 @@ func (s *session) spellEntryAreaTargetsWithCenters(ctx context.Context, spell wo
 		if r <= 0 {
 			if rangeEntry, ok, err := s.server.Data.SpellRange(spell.RangeIndex); err == nil && ok {
 				r = float64(rangeEntry.MaxHostile)
-				if !isHarmfulSpell(spell) {
+				if spellIsPositive(spell) {
 					r = float64(rangeEntry.MaxFriendly)
 				}
 			}
@@ -210,8 +209,7 @@ func (s *session) spellEntryAreaTargetsWithCenters(ctx context.Context, spell wo
 				if !c.isPlayer && !leg.allowCreatures {
 					continue
 				}
-				dx, dy := float64(c.x-leg.cx), float64(c.y-leg.cy)
-				if dx*dx+dy*dy >= leg.radius*leg.radius || math.Abs(float64(c.z-leg.cz)) > leg.radius {
+				if !inSpellCylinder(c.x, c.y, c.z, c.reach, leg.cx, leg.cy, leg.cz, float32(leg.radius)) {
 					continue
 				}
 				// Spell::CheckEffectTarget default arm (Spell.cpp:7479-7481):

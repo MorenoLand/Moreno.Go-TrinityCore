@@ -31,13 +31,12 @@ type areaEnemyLegGroup struct {
 // player-path spellAreaEnemyTargets rather than refactoring either: both
 // twins are live and behavior-verified. A later tick may fold the twins
 // onto it.
-func (s *Server) creatureAIAreaLegGroups(motion *creatureMotion, spell wotlk.Spell, destX, destY, destZ float32, hasDest bool) ([]areaEnemyLegGroup, bool) {
+func (s *Server) creatureAIAreaLegGroups(motion *creatureMotion, spell wotlk.Spell, destX, destY, destZ float32, hasDest bool) []areaEnemyLegGroup {
 	// WorldObjectSpellConeTargetCheck::operator() (Spell.cpp:8432): the cone
 	// direction is C++-custom-attr driven — CU_CONE_BACK (set in
 	// SpellMgr.cpp:2840 when SpellVisual[0] == 3879) keeps targets in the back
 	// cone; otherwise the front cone at the hardcoded M_PI/2 (same read as
 	// the player-path area sweep).
-	backCone := len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3879
 	// Spell.cpp:1282: when an effect has no radius entry (CalcRadius == 0),
 	// the area radius falls back to the spell's max range — per effect via
 	// GetMaxRange(IsPositiveEffect(effIndex)); the caster overload folds
@@ -144,9 +143,9 @@ func (s *Server) creatureAIAreaLegGroups(motion *creatureMotion, spell wotlk.Spe
 		}
 	}
 	if len(groups) == 0 || maxRadius <= 0 {
-		return nil, backCone
+		return nil
 	}
-	return groups, backCone
+	return groups
 }
 
 // creatureAIAreaEnemyCreatures is the creature-motion twin of
@@ -182,7 +181,7 @@ func (s *Server) creatureAIAreaEnemyCreatures(ctx context.Context, motion *creat
 	if spellSearchPlayersOnly(spell) {
 		return nil
 	}
-	groups, backCone := s.creatureAIAreaLegGroups(motion, spell, destX, destY, destZ, hasDest)
+	groups := s.creatureAIAreaLegGroups(motion, spell, destX, destY, destZ, hasDest)
 	maxRadius := float32(0)
 	for _, g := range groups {
 		if g.radius > maxRadius {
@@ -194,22 +193,16 @@ func (s *Server) creatureAIAreaEnemyCreatures(ctx context.Context, motion *creat
 	}
 	// A candidate passes when any leg family accepts it (Spell.cpp:7479-7492:
 	// cone selection needs caster LOS, area selection needs center LOS).
-	geometryPasses := func(x, y, z float32) bool {
+	geometryPasses := func(x, y, z, reach float32) bool {
 		for _, g := range groups {
 			// WorldObjectSpellAreaTargetCheck::operator() (Spell.cpp:8409): the
 			// area is a cylinder — 2D distance within the radius AND |dz| within
 			// the radius — not a 3D sphere.
-			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			if !inSpellCylinder(x, y, z, reach, g.centerX, g.centerY, g.centerZ, g.radius) {
 				continue
 			}
 			if g.cone {
-				if backCone {
-					// WorldObject::isInBack (Object.cpp:1417): !HasInArc(2*pi - arc, target).
-					if hasInArc(motion.Orientation, motion.X, motion.Y, x, y, 2*math.Pi-math.Pi/2) {
-						continue
-					}
-				} else if !hasInArc(motion.Orientation, motion.X, motion.Y, x, y, math.Pi/2) {
+				if !coneSelects(spell, motion.Orientation, motion.X, motion.Y, motion.CombatReach, x, y, reach) {
 					continue
 				}
 				// Spell::CheckEffectTarget default arm (Spell.cpp:7483-7492):
@@ -287,7 +280,7 @@ func (s *Server) creatureAIAreaEnemyCreatures(ctx context.Context, motion *creat
 			continue
 		}
 		// Per-leg geometry: cylinder + arc + LOS of any leg family.
-		if !geometryPasses(cand.X, cand.Y, cand.Z) {
+		if !geometryPasses(cand.X, cand.Y, cand.Z, cand.CombatReach) {
 			continue
 		}
 		seen[cand.GUID] = struct{}{}
@@ -301,7 +294,7 @@ func (s *Server) creatureAIAreaEnemyCreatures(ctx context.Context, motion *creat
 	// GUIDs that already have a motion. Static rows carry no instance
 	// data, so like the ally leg they join every instance of the map.
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
-		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(boxMinX), float64(boxMaxX), float64(boxMinY), float64(boxMaxY))
+		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(boxMinX-unitSearchMargin), float64(boxMaxX+unitSearchMargin), float64(boxMinY-unitSearchMargin), float64(boxMaxY+unitSearchMargin))
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -328,7 +321,7 @@ func (s *Server) creatureAIAreaEnemyCreatures(ctx context.Context, motion *creat
 				}
 				fx, fy, fz := float32(x), float32(y), float32(z)
 				// Per-leg geometry: cylinder + arc + LOS of any leg family.
-				if !geometryPasses(fx, fy, fz) {
+				if !geometryPasses(fx, fy, fz, s.loadCreatureStats(ctx, uint32(entry)).CombatReach) {
 					continue
 				}
 				seen[guid] = struct{}{}
@@ -457,7 +450,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 	}
 	allowDead := spellAllowsDeadTarget(spell)
 	seen := map[uint64]struct{}{wireGUID: {}, motion.GUID: {}}
-	matched := func(isPlayer bool, x, y, z float32, unitFlags, flagsExtra uint32, health uint32, entry uint32, spawnLow uint32) bool {
+	matched := func(isPlayer bool, x, y, z, reach float32, unitFlags, flagsExtra uint32, health uint32, entry uint32, spawnLow uint32) bool {
 		if spellTargetUnitBlocked(spell, unitFlags, flagsExtra, false) {
 			return false
 		}
@@ -471,8 +464,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 			if !isPlayer && !leg.allowCreatures {
 				continue
 			}
-			dx, dy := float64(x-leg.cx), float64(y-leg.cy)
-			if dx*dx+dy*dy >= float64(leg.radius*leg.radius) || math.Abs(float64(z-leg.cz)) > float64(leg.radius) {
+			if !inSpellCylinder(x, y, z, reach, leg.cx, leg.cy, leg.cz, leg.radius) {
 				continue
 			}
 			// Spell::CheckEffectTarget default arm (Spell.cpp:7479-7481):
@@ -502,7 +494,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 		if _, dup := seen[targetSession.playerGUID]; dup {
 			continue
 		}
-		if !matched(true, p.X, p.Y, p.Z, p.UnitFlags, 0, p.Health, 0, 0) {
+		if !matched(true, p.X, p.Y, p.Z, playerCombatReachOrDefault(p.CombatReach), p.UnitFlags, 0, p.Health, 0, 0) {
 			continue
 		}
 		seen[targetSession.playerGUID] = struct{}{}
@@ -529,7 +521,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 		if _, dup := seen[cand.GUID]; dup {
 			continue
 		}
-		if !matched(false, cand.X, cand.Y, cand.Z, cand.UnitFlags, cand.FlagsExtra, cand.Health, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
+		if !matched(false, cand.X, cand.Y, cand.Z, cand.CombatReach, cand.UnitFlags, cand.FlagsExtra, cand.Health, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
 			continue
 		}
 		seen[cand.GUID] = struct{}{}
@@ -561,7 +553,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 			}
 		}
 		for _, center := range scanCenters {
-			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(center[0]-maxRadius), float64(center[0]+maxRadius), float64(center[1]-maxRadius), float64(center[1]+maxRadius))
+			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(center[0]-maxRadius-unitSearchMargin), float64(center[0]+maxRadius+unitSearchMargin), float64(center[1]-maxRadius-unitSearchMargin), float64(center[1]+maxRadius+unitSearchMargin))
 			if err != nil {
 				continue
 			}
@@ -581,7 +573,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 				if uint32(mapID) != motion.Map {
 					continue
 				}
-				if !matched(false, float32(x), float32(y), float32(z), uint32(unitFlags), uint32(flagsExtra), uint32(health), uint32(entry), uint32(low)) {
+				if !matched(false, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach, uint32(unitFlags), uint32(flagsExtra), uint32(health), uint32(entry), uint32(low)) {
 					continue
 				}
 				seen[guid] = struct{}{}
@@ -641,7 +633,6 @@ func (s *Server) creatureAIAreaEnemyPlayers(ctx context.Context, motion *creatur
 	// SpellMgr.cpp:2840 when SpellVisual[0] == 3879) keeps targets in the back
 	// cone; otherwise the front cone at the hardcoded M_PI/2 (same read as
 	// the player-path area sweep).
-	backCone := len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3879
 	// Spell.cpp:1282: when an effect has no radius entry (CalcRadius == 0),
 	// the area radius falls back to the spell's max range — per effect via
 	// GetMaxRange(IsPositiveEffect(effIndex)); the caster overload folds
@@ -750,22 +741,16 @@ func (s *Server) creatureAIAreaEnemyPlayers(ctx context.Context, motion *creatur
 	}
 	// A candidate passes when any leg family accepts it (Spell.cpp:7479-7492:
 	// cone selection needs caster LOS, area selection needs center LOS).
-	geometryPasses := func(x, y, z float32) bool {
+	geometryPasses := func(x, y, z, reach float32) bool {
 		for _, g := range groups {
 			// WorldObjectSpellAreaTargetCheck::operator() (Spell.cpp:8409): the
 			// area is a cylinder — 2D distance within the radius AND |dz| within
 			// the radius — not a 3D sphere.
-			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			if !inSpellCylinder(x, y, z, reach, g.centerX, g.centerY, g.centerZ, g.radius) {
 				continue
 			}
 			if g.cone {
-				if backCone {
-					// WorldObject::isInBack (Object.cpp:1417): !HasInArc(2*pi - arc, target).
-					if hasInArc(motion.Orientation, motion.X, motion.Y, x, y, 2*math.Pi-math.Pi/2) {
-						continue
-					}
-				} else if !hasInArc(motion.Orientation, motion.X, motion.Y, x, y, math.Pi/2) {
+				if !coneSelects(spell, motion.Orientation, motion.X, motion.Y, motion.CombatReach, x, y, reach) {
 					continue
 				}
 				// Spell::CheckEffectTarget default arm (Spell.cpp:7483-7492):
@@ -824,7 +809,7 @@ func (s *Server) creatureAIAreaEnemyPlayers(ctx context.Context, motion *creatur
 			continue
 		}
 		// Per-leg geometry: cylinder + arc + LOS of any leg family.
-		if !geometryPasses(candidate.X, candidate.Y, candidate.Z) {
+		if !geometryPasses(candidate.X, candidate.Y, candidate.Z, playerCombatReachOrDefault(targetSession.player.CombatReach)) {
 			continue
 		}
 		seen[targetSession.playerGUID] = struct{}{}
@@ -1020,10 +1005,9 @@ func (s *Server) creatureAIAreaAllyLegGroups(motion *creatureMotion, spell wotlk
 // candidate position), and membership in one of that group's checks. LOS
 // stays per group — a candidate passing group A's geometry but failing
 // LOS from A's center must not borrow group B's LOS.
-func creatureAllyGroupPasses(groups []friendlyAreaLegGroup, x, y, z float32, ally, party, raid bool, losPasses func(centerX, centerY, centerZ float32) bool) bool {
+func creatureAllyGroupPasses(groups []friendlyAreaLegGroup, x, y, z, reach float32, ally, party, raid bool, losPasses func(centerX, centerY, centerZ float32) bool) bool {
 	for _, g := range groups {
-		dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-		if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+		if !inSpellCylinder(x, y, z, reach, g.centerX, g.centerY, g.centerZ, g.radius) {
 			continue
 		}
 		if !losPasses(g.centerX, g.centerY, g.centerZ) {
@@ -1200,7 +1184,7 @@ func (s *Server) creatureAIAreaAllyPlayers(ctx context.Context, motion *creature
 		// so a party-only spell no longer reaches non-party allies.
 		// The bits below stay membership-based (the pre-existing pet-leg
 		// approximation), not geometry-based.
-		if !creatureAllyGroupPasses(groups, candidate.X, candidate.Y, candidate.Z, ally, inParty(targetSession.playerGUID), inRaid(targetSession.playerGUID), func(cx, cy, cz float32) bool {
+		if !creatureAllyGroupPasses(groups, candidate.X, candidate.Y, candidate.Z, playerCombatReachOrDefault(targetSession.player.CombatReach), ally, inParty(targetSession.playerGUID), inRaid(targetSession.playerGUID), func(cx, cy, cz float32) bool {
 			return spell.AttributesEx1&spellAttr2CanTargetNotInLOS != 0 || s.hasLineOfSightSpellCheck(motion.Map, cx, cy, cz, candidate.X, candidate.Y, candidate.Z)
 		}) {
 			continue
@@ -1322,7 +1306,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 		if !ally {
 			continue
 		}
-		if !creatureAllyGroupPasses(groups, cand.X, cand.Y, cand.Z, ally, inParty(cand.GUID), inRaid(cand.GUID), func(cx, cy, cz float32) bool {
+		if !creatureAllyGroupPasses(groups, cand.X, cand.Y, cand.Z, cand.CombatReach, ally, inParty(cand.GUID), inRaid(cand.GUID), func(cx, cy, cz float32) bool {
 			return spell.AttributesEx1&spellAttr2CanTargetNotInLOS != 0 || s.hasLineOfSightSpellCheck(motion.Map, cx, cy, cz, cand.X, cand.Y, cand.Z)
 		}) {
 			continue
@@ -1357,7 +1341,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 			minY = math.Min(minY, float64(g.centerY-g.radius))
 			maxY = math.Max(maxY, float64(g.centerY+g.radius))
 		}
-		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, minX, maxX, minY, maxY)
+		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, minX-unitSearchMargin, maxX+unitSearchMargin, minY-unitSearchMargin, maxY+unitSearchMargin)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -1399,7 +1383,7 @@ func (s *Server) creatureAIAreaAllyCreatures(ctx context.Context, motion *creatu
 				// (Unit.cpp:12126/12155).
 				staticParty := uint32(faction) == motion.Faction && casterOwner == nil ||
 					casterOwner != nil && uint32(typeFlags)&creatureTypeFlagTreatAsRaidUnit != 0
-				if !creatureAllyGroupPasses(groups, fx, fy, fz, true, staticParty, staticParty, func(cx, cy, cz float32) bool {
+				if !creatureAllyGroupPasses(groups, fx, fy, fz, s.loadCreatureStats(ctx, uint32(entry)).CombatReach, true, staticParty, staticParty, func(cx, cy, cz float32) bool {
 					return spell.AttributesEx1&spellAttr2CanTargetNotInLOS != 0 || s.hasLineOfSightSpellCheck(motion.Map, cx, cy, cz, fx, fy, fz)
 				}) {
 					continue
@@ -1742,8 +1726,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		if spellTargetUnitBlockedCaster(spell, targetSession.player.UnitFlags, 0, true, motion.UnitFlags&unitFlagPlayerControlled != 0) {
 			continue
 		}
-		dx, dy := float64(candidate.X-refX), float64(candidate.Y-refY)
-		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(candidate.Z-refZ)) > float64(radius) {
+		if !inSpellCylinder(candidate.X, candidate.Y, candidate.Z, playerCombatReachOrDefault(targetSession.player.CombatReach), refX, refY, refZ, radius) {
 			continue
 		}
 		if !losOK(candidate.X, candidate.Y, candidate.Z) {
@@ -1783,8 +1766,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		if s.factionTemplatesHostile(motion.Faction, cand.Faction) {
 			continue
 		}
-		dx, dy := float64(cand.X-refX), float64(cand.Y-refY)
-		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(cand.Z-refZ)) > float64(radius) {
+		if !inSpellCylinder(cand.X, cand.Y, cand.Z, cand.CombatReach, refX, refY, refZ, radius) {
 			continue
 		}
 		if !losOK(cand.X, cand.Y, cand.Z) {
@@ -1803,7 +1785,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 		creatures = append(creatures, cand.GUID)
 	}
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
-		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(refX-radius), float64(refX+radius), float64(refY-radius), float64(refY+radius))
+		rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(refX-radius-unitSearchMargin), float64(refX+radius+unitSearchMargin), float64(refY-radius-unitSearchMargin), float64(refY+radius+unitSearchMargin))
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -1829,8 +1811,7 @@ func (s *Server) creatureRefCenteredAreaTargets(ctx context.Context, motion *cre
 					continue
 				}
 				fx, fy, fz := float32(x), float32(y), float32(z)
-				dx, dy := float64(fx-refX), float64(fy-refY)
-				if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(fz-refZ)) > float64(radius) {
+				if !inSpellCylinder(fx, fy, fz, s.loadCreatureStats(ctx, uint32(entry)).CombatReach, refX, refY, refZ, radius) {
 					continue
 				}
 				if !losOK(fx, fy, fz) {
@@ -1985,9 +1966,9 @@ func (s *Server) applyInlineCreatureSpellHit(ctx context.Context, motion *creatu
 		// false for them, and the armor comparison moves into
 		// CalcSpellResistedDamage (Unit.cpp:1764-1770) — which runs even
 		// under CU_IGNORE_ARMOR.
-		isHybridSpell := inlineSpellKnown && inlineSpell.SchoolMask&spellSchoolMaskNormal != 0 && inlineSpell.SchoolMask&0x7E != 0
+		isHybridSpell := inlineSpellKnown && inlineSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&
-			!isHybridSpell && (!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) &&
+			!isHybridSpell && (!inlineSpellKnown || inlineSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) &&
 			(!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(motion), float64(p.Sess.player.Armor), inlineSpell, inlineSpellKnown)
 			damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), uint8(maxUint32(motion.Level, 1)), p.Sess.player.Level, damage)
@@ -2507,9 +2488,9 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 		if damage > 0 && inlineSpellKnown {
 			damage = creatureSpellDamageBonusTakenEx(s, damage, inlineSpell, uint32(schoolMask), victimKey, motion.GUID, casterIgnoreResistAmounts(s, motion.Map, motion.InstanceID, motion.GUID, uint32(schoolMask)), 1.0, 0)
 		}
-		isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
+		isHybrid := inlineSpellKnown && inlineSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid &&
-			(!inlineSpellKnown || inlineSpell.Attributes&spellAttr0CUIgnoreArmor == 0) &&
+			(!inlineSpellKnown || inlineSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) &&
 			(!inlineSpellKnown || inlineSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), inlineSpell, inlineSpellKnown)
 			damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), attackerLevel, victimLevel, damage)
@@ -3896,9 +3877,9 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 		if spell.ID != 0 {
 			damage = creatureSpellDamageBonusTakenEx(s, damage, spell, uint32(schoolMask), motionKey, motion.GUID, casterIgnoreResistAmounts(s, motion.Map, motion.InstanceID, motion.GUID, uint32(schoolMask)), 1.0, 0)
 		}
-		isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
+		isHybrid := spell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 		if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid &&
-			(spell.ID == 0 || spell.Attributes&spellAttr0CUIgnoreArmor == 0) {
+			(spell.ID == 0 || spell.AttributesCu&spellAttr0CUIgnoreArmor == 0) {
 			armor := s.creatureIgnoreTargetResistArmorForSpell(motionKey, s.liveCreatureArmor(motionKey, motion, float64(stats.Armor)), spell, spell.ID != 0)
 			damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(motion, armor), uint8(maxUint32(motion.Level, 1)), uint8(motion.Level), damage)
 		}

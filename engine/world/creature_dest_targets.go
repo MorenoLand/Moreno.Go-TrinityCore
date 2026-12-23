@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"math"
 	"math/rand"
 	"time"
 
@@ -1499,26 +1498,20 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 	}
 	condMask, firstConeTarget := firstFriendlyConeEffect(spell)
 	condRows := s.loadImplicitTargetConditionRows(ctx, spell.ID, condMask)
-	backCone := len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3879
 	_, wantAlly := checks[friendlyCheckAlly]
 	_, wantEntry := checks[friendlyCheckEntry]
 	targets := make([]uint64, 0)
 	seen := make(map[uint64]struct{})
 	legBits := make(map[uint64]uint8)
-	accept := func(guid uint64, x, y, z float32, unitFlags, flagsExtra uint32, health uint32, hostile, totem, isPlayer, isGM bool, entry, spawnLow uint32) {
+	accept := func(guid uint64, x, y, z, reach float32, unitFlags, flagsExtra uint32, health uint32, hostile, totem, isPlayer, isGM bool, entry, spawnLow uint32) {
 		if guid == 0 || health == 0 || spellTargetUnitBlockedCaster(spell, unitFlags, flagsExtra, true, m.UnitFlags&unitFlagPlayerControlled != 0) {
 			return
 		}
-		dx, dy := float64(x-m.X), float64(y-m.Y)
-		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(z-m.Z)) > float64(radius) {
+		if !inSpellCylinder(x, y, z, reach, m.X, m.Y, m.Z, radius) {
 			return
 		}
 		if guid != m.GUID {
-			if backCone {
-				if hasInArc(m.Orientation, m.X, m.Y, x, y, 2*math.Pi-math.Pi/2) {
-					return
-				}
-			} else if !hasInArc(m.Orientation, m.X, m.Y, x, y, math.Pi/2) {
+			if !coneSelects(spell, m.Orientation, m.X, m.Y, m.CombatReach, x, y, reach) {
 				return
 			}
 		}
@@ -1566,7 +1559,7 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 			continue
 		}
 		candidate := playerPos{Map: p.Map, InstanceID: p.InstanceID, X: p.X, Y: p.Y, Z: p.Z, GUID: targetSession.playerGUID, Race: p.Race, Class: p.Class, Level: p.Level, FactionTemplate: targetSession.effectiveFactionTemplate(p.Race), Reputations: playerReputationMap(p.Reputations), Sess: targetSession}
-		accept(targetSession.playerGUID, p.X, p.Y, p.Z, p.UnitFlags, 0, p.Health, s.isAttackableFaction(m.Faction, candidate), s.isTotemGUID(targetSession.playerGUID), true, sessionIsGameMasterOn(targetSession), 0, 0)
+		accept(targetSession.playerGUID, p.X, p.Y, p.Z, playerCombatReachOrDefault(p.CombatReach), p.UnitFlags, 0, p.Health, s.isAttackableFaction(m.Faction, candidate), s.isTotemGUID(targetSession.playerGUID), true, sessionIsGameMasterOn(targetSession), 0, 0)
 	}
 	s.sessionsMu.RUnlock()
 	if !playersOnly {
@@ -1585,10 +1578,10 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 			if cand.Map != m.Map || cand.InstanceID != m.InstanceID {
 				continue
 			}
-			accept(cand.GUID, cand.X, cand.Y, cand.Z, cand.UnitFlags, cand.FlagsExtra, cand.Health, s.factionTemplatesHostile(m.Faction, cand.Faction), s.isTotemGUID(cand.GUID), false, false, cand.Entry, uint32(cand.GUID&0xFFFFFF))
+			accept(cand.GUID, cand.X, cand.Y, cand.Z, cand.CombatReach, cand.UnitFlags, cand.FlagsExtra, cand.Health, s.factionTemplatesHostile(m.Faction, cand.Faction), s.isTotemGUID(cand.GUID), false, false, cand.Entry, uint32(cand.GUID&0xFFFFFF))
 		}
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
-			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-float64(radius), float64(m.X)+float64(radius), float64(m.Y)-float64(radius), float64(m.Y)+float64(radius))
+			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X-radius-unitSearchMargin), float64(m.X+radius+unitSearchMargin), float64(m.Y-radius-unitSearchMargin), float64(m.Y+radius+unitSearchMargin))
 			if err == nil {
 				defer rows.Close()
 				for rows.Next() {
@@ -1604,7 +1597,7 @@ func (s *Server) creatureFriendlyConeTargets(ctx context.Context, m *creatureMot
 					if uint32(rowMap) != m.Map {
 						continue
 					}
-					accept(guid, float32(x), float32(y), float32(z), uint32(unitFlags), uint32(flagsExtra), uint32(health), s.factionTemplatesHostile(m.Faction, uint32(faction)), s.isTotemGUID(guid), false, false, uint32(entry), uint32(low))
+					accept(guid, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach, uint32(unitFlags), uint32(flagsExtra), uint32(health), s.factionTemplatesHostile(m.Faction, uint32(faction)), s.isTotemGUID(guid), false, false, uint32(entry), uint32(low))
 				}
 			}
 		}

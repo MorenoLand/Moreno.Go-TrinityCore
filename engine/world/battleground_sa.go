@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -156,7 +155,7 @@ type saRoundScore struct {
 }
 
 type saBattlegroundState struct {
-	mu                   sync.Mutex
+	mu                   bgMutex
 	MapID                uint32
 	Status               uint8
 	Attackers            uint32 // 0: Alliance, 1: Horde
@@ -253,6 +252,7 @@ func (s *Server) getOrCreateSAState(mapID uint32) *saBattlegroundState {
 		state.DemolishersAlive[1] = true
 		state.resetObjects()
 		s.saState[mapID] = state
+		s.setSAPhase(state, state.Status, state.Attackers)
 	}
 	return state
 }
@@ -274,8 +274,7 @@ func (s *Server) resetSAStateForNewMatch(sa *saBattlegroundState) {
 	if rand.Intn(2) == 1 {
 		attackers = SATeamHorde
 	}
-	sa.Attackers = attackers
-	sa.Status = SAStatusWarmup
+	s.setSAPhase(sa, SAStatusWarmup, attackers)
 	sa.TotalTime = 0
 	sa.EndRoundTimer = SARoundLength
 	sa.TimerEnabled = false
@@ -493,8 +492,7 @@ func (sa *saBattlegroundState) activateTitanRelic(s *Server, sess *session) {
 		s.updateSAStormTheBeachCriteria(sa, sa.Attackers)
 
 		// Swap attacker/defender roles
-		sa.Attackers = sa.defenders()
-		sa.Status = SAStatusSecondWarmup
+		s.setSAPhase(sa, SAStatusSecondWarmup, sa.defenders())
 		sa.TotalTime = 0
 		sa.TimerEnabled = false
 		// Reference: BattlegroundSA::TitanRelicActivated round-one arm
@@ -646,7 +644,7 @@ func (s *Server) TickSA(sa *saBattlegroundState, delta time.Duration) {
 	case SAStatusWarmup:
 		sa.EndRoundTimer = sa.RoundLength
 		if sa.TotalTime >= sa.WarmupLength {
-			sa.Status = SAStatusRoundOne
+			s.setSAPhase(sa, SAStatusRoundOne, sa.Attackers)
 			sa.TotalTime = 0
 			sa.TimerEnabled = true
 			s.startSARoundTimedAchievement(sa)
@@ -671,7 +669,7 @@ func (s *Server) TickSA(sa *saBattlegroundState, delta time.Duration) {
 		}
 
 		if sa.TotalTime >= sa.SecondWarmupLength {
-			sa.Status = SAStatusRoundTwo
+			s.setSAPhase(sa, SAStatusRoundTwo, sa.Attackers)
 			sa.TotalTime = 0
 			sa.TimerEnabled = true
 			s.startSARoundTimedAchievement(sa)
@@ -698,8 +696,7 @@ func (s *Server) TickSA(sa *saBattlegroundState, delta time.Duration) {
 			sa.RoundScores[0].Winner = sa.Attackers
 			sa.RoundScores[0].Time = sa.RoundLength
 
-			sa.Attackers = sa.defenders()
-			sa.Status = SAStatusSecondWarmup
+			s.setSAPhase(sa, SAStatusSecondWarmup, sa.defenders())
 			sa.TotalTime = 0
 			sa.TimerEnabled = false
 			sa.RoundTwoWarnTimer = 5 * time.Second
@@ -765,7 +762,7 @@ func (s *Server) startSARoundTimedAchievement(sa *saBattlegroundState) {
 func (s *Server) updateSAStormTheBeachCriteria(sa *saBattlegroundState, attackers uint32) {
 	for _, sess := range s.bgRewardTargets(sa.MapID) {
 		if teamForRace(sess.player.Race) == attackers {
-			sess.updateAchievementCriteria(criteriaTypeBeSpellTarget, 65246, 1)
+			sa.mu.later(func() { sess.updateAchievementCriteria(criteriaTypeBeSpellTarget, 65246, 1) })
 		}
 	}
 }
@@ -809,7 +806,7 @@ func (s *Server) endSA(sa *saBattlegroundState, winner int8) {
 	sa.Winner = winner
 	sa.EndedAt = time.Now()
 	s.markBGSlotsWaitLeave(sa.MapID)
-	sa.Status = SAStatusFinished
+	s.setSAPhase(sa, SAStatusFinished, sa.Attackers)
 	sa.TimerEnabled = false
 	s.updateSAWorldState(sa.MapID, SAWorldStateEnableTimer, 0)
 
@@ -834,14 +831,12 @@ func (s *Server) endSA(sa *saBattlegroundState, winner int8) {
 	// keeps the draw a true draw instead of replicating it. The COMPLETE
 	// credit is unconditional in C++ (:802), so it runs on draws too, via
 	// creditBattlegroundWin with team 2 (which matches no race team).
-	bgStatsID := s.creditBattlegroundWin(sa.MapID, uint32(winner))
 	if winner == 0 || winner == 1 {
 		s.rewardBGEndHonor(sa.MapID, uint32(winner), 1)
 	}
 	s.rewardBGEndHonor(sa.MapID, 0, 2)
 	s.rewardBGEndHonor(sa.MapID, 1, 2)
-	s.endBattlegroundRoster(sa.MapID, 9, bgStatsID, uint32(winner))
-	s.triggerBGEvent(sa.MapID, scripting.BGEventOnEnd, winner)
+	s.endBattlegroundLater(&sa.mu, sa.MapID, 9, uint32(winner))
 }
 
 // handleSACreatureKilled tracks Demolisher kills and marks AllVehiclesAlive false.

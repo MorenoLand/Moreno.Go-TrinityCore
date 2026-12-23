@@ -142,6 +142,9 @@ type dynamicGameObjectState struct {
 	CooldownUntilMS      int64               // template trap/goober Use-cooldown gate (m_cooldownTime twin, GameObject.cpp:1513)
 	Hidden               bool
 	IsRuntimeSpawn       bool
+	LinkedTrapGUID       uint64            // m_linkedTrap
+	TrapArmed            bool              // past GO_NOT_READY
+	TrapReadyAt          time.Time         // m_cooldownTime of a trap
 	ChairSlots           map[uint32]uint64 // chair slot index -> occupant player GUID (GAMEOBJECT_TYPE_CHAIR)
 }
 
@@ -3093,6 +3096,7 @@ func (s *Server) spawnDynamicGameObject(dyn *dynamicGameObjectState) {
 	// dyn flags, chest forced-flags and the CanSeeOrDetect recipient
 	// legs are per observer.
 	s.broadcastGameObjectCreateForState(dyn)
+	s.spawnLinkedTrap(dyn)
 }
 
 func isFishingSpell(spellID uint32) bool {
@@ -3292,6 +3296,9 @@ func (s *session) handleEffectTransmitted(ctx context.Context, target protocol.S
 	}
 	s.sendSummonObjectLog(spell.ID, spellEffectTransmitted, newGUID)
 	s.server.spawnDynamicGameObject(dyn)
+	if trapGUID := s.server.stampLinkedTrap(dyn, s.playerGUID); trapGUID != 0 {
+		s.sendSummonObjectLog(spell.ID, spellEffectTransmitted, trapGUID)
+	}
 }
 
 // creatureEffectTransmitted mirrors Spell::EffectTransmitted

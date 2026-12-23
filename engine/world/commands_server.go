@@ -92,9 +92,9 @@ func (s *session) serverShutdownTimed(ctx context.Context, args []string, mask u
 	if !ok {
 		return false
 	}
-	if delay < forceShutdownThresholdSecs && mask&shutdownMaskForce == 0 && !s.serverIsOnlyUser() {
-		delay = forceShutdownThresholdSecs
-		s.sendSysMessage(fmt.Sprintf("Shutdown delayed to %d seconds.", delay))
+	if threshold := int(s.server.Config.ForceShutdownThreshold); delay < threshold && mask&shutdownMaskForce == 0 && !s.serverIsOnlyUser() {
+		delay = threshold
+		s.sendSysMessage(fmt.Sprintf("Server shutdown delayed to %d seconds as other users are still connected. Specify 'force' to override.", delay))
 	}
 	s.server.initiateShutdown(ctx, delay, mask, exitCode, reason)
 	return true

@@ -179,6 +179,12 @@ func (s *Server) petAuraStackGroups() *petAuraStackCache {
 		s.petAuraStackCache = cache
 		return cache
 	}
+	for _, chain := range s.talentRankChains() {
+		for i, id := range chain {
+			cache.firstRank[id] = chain[0]
+			cache.rankSpell[uint64(chain[0])<<32|uint64(i+1)] = id
+		}
+	}
 	ranks, err := s.WorldStore.DB.QueryContext(context.Background(), "SELECT spell_id, first_spell_id, rank FROM spell_ranks")
 	if err == nil {
 		for ranks.Next() {

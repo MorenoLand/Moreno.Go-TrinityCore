@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 // Shutdown-timer port: World::ShutdownServ / ShutdownCancel / ShutdownMsg
@@ -13,13 +14,11 @@ import (
 // and cs_server.cpp ShutdownServer arg parsing (cs_server.cpp:457-521).
 // World.h:54-65: SHUTDOWN_MASK_RESTART = 1, SHUTDOWN_MASK_IDLE = 2,
 // SHUTDOWN_MASK_FORCE = 4, SHUTDOWN_EXIT_CODE = 0, RESTART_EXIT_CODE = 2.
-// World.cpp:1027: GM.ForceShutdownThreshold defaults to 30 seconds.
 // DELTAS: Go Stop() cannot restart the process, so a restart timer ends
 // in Stop() like a shutdown (the exit code is recorded, not honored —
 // a process supervisor must relaunch); the C++ IsOnlyUser address check
 // has no Go twin (sessions carry no remote address), so the force
-// threshold override applies whenever any other session is connected;
-// queued sessions do not hold an idle timer (only live sessions count).
+// threshold override applies whenever any other session is connected.
 
 const (
 	shutdownMaskRestart = 1
@@ -28,8 +27,6 @@ const (
 
 	shutdownExitCode = 0
 	restartExitCode  = 2
-
-	forceShutdownThresholdSecs = 30
 )
 
 // serverShutdown mirrors World's m_ShutdownTimer / m_ShutdownMask /
@@ -44,24 +41,13 @@ type serverShutdown struct {
 	lastBroadcastRemaining int64
 }
 
-// broadcastShutdownMessage mirrors World::SendServerMessage: every
-// connected session sees the countdown / cancel line.
-func (s *Server) broadcastShutdownMessage(msg string) {
-	if s == nil {
-		return
-	}
-	s.sessionsMu.RLock()
-	sessions := make([]*session, 0, len(s.sessions))
-	for sess := range s.sessions {
-		sessions = append(sessions, sess)
-	}
-	s.sessionsMu.RUnlock()
-	for _, sess := range sessions {
-		if sess != nil && sess.conn != nil {
-			sess.sendSysMessage(msg)
-		}
-	}
-}
+// ServerMessages.dbc ids (World.h:47-51).
+const (
+	serverMsgShutdownTime      int32 = 1
+	serverMsgRestartTime       int32 = 2
+	serverMsgShutdownCancelled int32 = 4
+	serverMsgRestartCancelled  int32 = 5
+)
 
 // formatShutdownDuration mirrors secsToTimeString (Numeric): h:mm:ss
 // above an hour, m:ss below it.
@@ -79,17 +65,16 @@ func formatShutdownDuration(secs int64) string {
 }
 
 // shutdownCountdownMessage builds the SERVER_MSG_SHUTDOWN_TIME /
-// SERVER_MSG_RESTART_TIME line for the remaining seconds.
-func shutdownCountdownMessage(mask uint32, secs int64, reason string) string {
-	verb := "shutdown"
+// SERVER_MSG_RESTART_TIME id and text for the remaining seconds.
+func shutdownCountdownMessage(mask uint32, secs int64, reason string) (int32, string) {
+	id, text := serverMsgShutdownTime, formatShutdownDuration(secs)
 	if mask&shutdownMaskRestart != 0 {
-		verb = "restart"
+		id = serverMsgRestartTime
 	}
-	msg := fmt.Sprintf("Server %s in %s.", verb, formatShutdownDuration(secs))
 	if reason != "" {
-		msg += " - " + reason
+		text += " - " + reason
 	}
-	return msg
+	return id, text
 }
 
 // shouldBroadcastShutdown mirrors World::ShutdownMsg's cadence gate
@@ -144,7 +129,7 @@ func (s *Server) initiateShutdown(ctx context.Context, delaySecs int, mask uint3
 	}
 	s.shutdownMu.Unlock()
 	if delaySecs > 0 && mask&shutdownMaskIdle == 0 {
-		s.broadcastShutdownMessage(shutdownCountdownMessage(mask, int64(delaySecs), reason))
+		s.broadcastServerMessageAll(shutdownCountdownMessage(mask, int64(delaySecs), reason))
 	}
 	if s.Features != nil && s.Features.Scripts != nil {
 		_, _ = s.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventShutdownInit, uint32(exitCode), mask)
@@ -170,11 +155,11 @@ func (s *Server) cancelShutdown(ctx context.Context) (remaining uint32, wasResta
 	wasRestart = s.shutdown.mask&shutdownMaskRestart != 0
 	s.shutdown = serverShutdown{lastBroadcastRemaining: -1}
 	s.shutdownMu.Unlock()
-	verb := "shutdown"
+	id := serverMsgShutdownCancelled
 	if wasRestart {
-		verb = "restart"
+		id = serverMsgRestartCancelled
 	}
-	s.broadcastShutdownMessage(fmt.Sprintf("Server %s cancelled.", verb))
+	s.broadcastServerMessageAll(id, "")
 	if s.Features != nil && s.Features.Scripts != nil {
 		_, _ = s.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventShutdownCancel)
 	}
@@ -197,7 +182,7 @@ func (s *Server) loginShutdownNotice(sess *session) {
 	if !active || mask&shutdownMaskIdle != 0 {
 		return
 	}
-	sess.sendSysMessage(shutdownCountdownMessage(mask, shutdownRemainingSecs(deadline, time.Now()), ""))
+	_ = sess.write(uint16(protocol.OpcodeSMSG_CHAT_SERVER_MESSAGE), protocol.BuildChatServerMessage(shutdownCountdownMessage(mask, shutdownRemainingSecs(deadline, time.Now()), "")), true)
 }
 
 // updateShutdownTimer mirrors the World::Update shutdown leg, driven by
@@ -221,7 +206,12 @@ func (s *Server) updateShutdownTimer(ctx context.Context, now time.Time) {
 		s.shutdownMu.Unlock()
 		if idle {
 			s.sessionsMu.RLock()
-			live := len(s.sessions)
+			live := 0
+			for sess := range s.sessions {
+				if sess.authed {
+					live++
+				}
+			}
 			s.sessionsMu.RUnlock()
 			if live > 0 {
 				s.shutdownMu.Lock()
@@ -246,7 +236,7 @@ func (s *Server) updateShutdownTimer(ctx context.Context, now time.Time) {
 		// The reason rides only the initiate broadcast (ShutdownServ,
 		// World.cpp:3020): the World::Update leg calls ShutdownMsg()
 		// with the default empty reason (World.cpp:2998-3000).
-		s.broadcastShutdownMessage(shutdownCountdownMessage(mask, remaining, ""))
+		s.broadcastServerMessageAll(shutdownCountdownMessage(mask, remaining, ""))
 		return
 	}
 	s.shutdownMu.Unlock()

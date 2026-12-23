@@ -12,10 +12,7 @@ import (
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
-const (
-	maxWhoDefault   uint32  = 49
-	inspectDistance float64 = 28.0
-)
+const inspectDistance float64 = 28.0
 
 // handleWho processes CMSG_WHO (0x062).
 // Reference: WorldSession::HandleWhoOpcode (MiscHandler.cpp:233).
@@ -98,7 +95,7 @@ func (s *session) handleWho(ctx context.Context, payload []byte) bool {
 
 	var matches []whoMatch
 	var matchCount uint32
-	maxWho := maxWhoDefault
+	maxWho := s.server.Config.MaxWho
 
 	s.server.sessionsMu.RLock()
 	allSessions := make([]*session, 0, len(s.server.sessions))
@@ -114,7 +111,7 @@ func (s *session) handleWho(ctx context.Context, payload []byte) bool {
 		target := targetSession.player
 
 		// GM invisibility check: if target is GM invisible, only GMs can see them
-		if target.ExtraFlags&playerExtraGMInvisible != 0 {
+		if targetSession != s && target.ExtraFlags&playerExtraGMInvisible != 0 {
 			if s.security == 0 || targetSession.security > s.security {
 				continue
 			}
@@ -128,7 +125,7 @@ func (s *session) handleWho(ctx context.Context, payload []byte) bool {
 		// The old security == 0 shortcut hid nothing from any GM account even
 		// when it lacked both permissions, and hid cross-team players from a
 		// player account that held the two-side permission.
-		if teamForRace(target.Race) != teamForRace(s.player.Race) && !s.twoSideWhoList {
+		if effectiveTeamFor(target) != effectiveTeamFor(s.player) && !s.twoSideWhoList {
 			continue
 		}
 		if !s.whoSeeAllSecurityLevels && int(targetSession.security) > s.server.Config.GMInWhoListLevel {
@@ -585,10 +582,10 @@ func (s *session) handleInspect(ctx context.Context, payload []byte) bool {
 	buf.WritePackedGUID(targetGUID)
 
 	// Talent visibility (MiscHandler.cpp:1024): CanBeGameMaster() is
-	// HasPermission(RBAC_PERM_COMMAND_GM) (Player.cpp:2499-2502); with
-	// CONFIG_TALENTS_INSPECTING at its default of 1, a same-team requester sees
-	// talents (1+1>1) while a cross-team requester needs the GM permission.
-	if s.commandAllowed(ctx, permissionCommandGM) || playerTeam(s.player.Race) == playerTeam(target.Race) {
+	// HasPermission(RBAC_PERM_COMMAND_GM) (Player.cpp:2499-2502);
+	// TalentsInspecting 0 hides talents, 1 shows them to the same team, 2 to everyone.
+	inspecting := s.server.Config.TalentsInspecting
+	if s.commandAllowed(ctx, permissionCommandGM) || inspecting > 1 || inspecting == 1 && playerTeam(s.player.Race) == playerTeam(target.Race) {
 		s.writeInspectTalentData(ctx, buf, targetSession, target)
 	} else {
 		buf.WriteU32(0) // unspentTalentPoints

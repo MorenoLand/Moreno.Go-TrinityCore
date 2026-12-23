@@ -1862,6 +1862,12 @@ func (s *session) conditionTargetUnit(target int64, creatureGUID uint64) (condit
 		if s.server == nil || creatureGUID == 0 {
 			return conditionUnit{}, false
 		}
+		if creatureGUID == s.playerGUID {
+			return s.conditionTargetUnit(0, creatureGUID)
+		}
+		if other := s.server.findSessionByGUID(creatureGUID); other != nil {
+			return other.conditionTargetUnit(0, creatureGUID)
+		}
 		s.server.motionMu.Lock()
 		motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, creatureGUID)
 		s.server.motionMu.Unlock()

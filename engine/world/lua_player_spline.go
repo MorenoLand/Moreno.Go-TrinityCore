@@ -55,6 +55,11 @@ func (s *session) launchPlayerScriptSplineFacing(destX, destY, destZ float32, wa
 // launchPlayerSplinePath is MoveSplineInit::MovebyPath plus Launch for a
 // player; points[0] is replaced by the live position (MoveSplineInit.cpp:92).
 func (s *session) launchPlayerSplinePath(points []pathVec, walk bool, moveType uint32, facing float32, hasFacing bool, transportExit bool) bool {
+	return s.launchPlayerSplinePathSpeed(points, walk, moveType, facing, hasFacing, transportExit, 0)
+}
+
+// launchPlayerSplinePathSpeed is launchPlayerSplinePath with MoveSplineInit::SetVelocity; 0 takes the unit speed.
+func (s *session) launchPlayerSplinePathSpeed(points []pathVec, walk bool, moveType uint32, facing float32, hasFacing bool, transportExit bool, velocity float32) bool {
 	if s == nil || s.player == nil || s.server == nil || len(points) < 2 {
 		return false
 	}
@@ -75,7 +80,10 @@ func (s *session) launchPlayerSplinePath(points []pathVec, walk bool, moveType u
 	} else if walk {
 		mt = moveTypeWalk
 	}
-	speed := capSplineVelocity(speeds[mt], speeds[moveTypeRun], s.splineStateFlags())
+	if velocity <= 0 {
+		velocity = speeds[mt]
+	}
+	speed := capSplineVelocity(velocity, speeds[moveTypeRun], s.splineStateFlags())
 	if speed < 0.001 {
 		return false
 	}

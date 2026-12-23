@@ -834,6 +834,14 @@ func (s *session) commitQuestRewardOptions(ctx context.Context, view questReward
 			s.fireItemRemoveHookWithObject(ctx, item)
 		}
 	}()
+	// Quest item counts and criteria can complete a tracking quest or pay
+	// an achievement reward, both of which take inventoryMu again.
+	var credit func()
+	defer func() {
+		if credit != nil {
+			credit()
+		}
+	}()
 	s.server.inventoryMu.Lock()
 	defer s.server.inventoryMu.Unlock()
 	questState, err := s.loadQuestRewardPersistenceState(ctx, view.Detail.ID)
@@ -936,35 +944,37 @@ func (s *session) commitQuestRewardOptions(ctx context.Context, view questReward
 		return nil, nil, nil, err
 	}
 	removedTurnInItems = removedTurnInCandidates
-	for _, item := range view.RequiredItems {
-		if item.ID != 0 && item.Quantity != 0 {
-			s.adjustQuestItemCount(ctx, item.ID, item.Quantity, false)
+	credit = func() {
+		for _, item := range view.RequiredItems {
+			if item.ID != 0 && item.Quantity != 0 {
+				s.adjustQuestItemCount(ctx, item.ID, item.Quantity, false)
+			}
 		}
-	}
-	// Only stored counts register as held quest items: mailed overflow and
-	// a dropped choice item are not in the inventory. On the normal path
-	// grants sum to the full fixed quantities, so this is unchanged there.
-	storedByEntry := make(map[uint32]uint32)
-	for _, grant := range grants {
-		storedByEntry[grant.Entry] += grant.Count
-	}
-	for entry, count := range storedByEntry {
-		if entry != 0 && count != 0 {
-			s.adjustQuestItemCount(ctx, entry, count, true)
+		// Only stored counts register as held quest items: mailed overflow and
+		// a dropped choice item are not in the inventory. On the normal path
+		// grants sum to the full fixed quantities, so this is unchanged there.
+		storedByEntry := make(map[uint32]uint32)
+		for _, grant := range grants {
+			storedByEntry[grant.Entry] += grant.Count
 		}
-	}
-	s.applyQuestRewardPersistenceState(questID, questState)
-	s.updateAchievementCriteria(criteriaTypeCompleteQuest, questID, 1)
-	s.updateAchievementCriteria(criteriaTypeQuestCount, 0, 1)
-	if moneyRew > 0 {
-		s.updateAchievementCriteria(criteriaTypeMoneyFromQuest, 0, uint32(moneyRew))
-	}
-	if questState.SortID > 0 {
-		s.updateAchievementCriteria(criteriaTypeCompleteQuestsInZone, uint32(questState.SortID), 1)
-	}
-	if questState.DailyFlag {
-		s.updateAchievementCriteria(criteriaTypeCompleteDailyQuest, 0, 1)
-		s.updateAchievementCriteria(criteriaTypeCompleteDailyQuestDaily, 0, 1)
+		for entry, count := range storedByEntry {
+			if entry != 0 && count != 0 {
+				s.adjustQuestItemCount(ctx, entry, count, true)
+			}
+		}
+		s.applyQuestRewardPersistenceState(questID, questState)
+		s.updateAchievementCriteria(criteriaTypeCompleteQuest, questID, 1)
+		s.updateAchievementCriteria(criteriaTypeQuestCount, 0, 1)
+		if moneyRew > 0 {
+			s.updateAchievementCriteria(criteriaTypeMoneyFromQuest, 0, uint32(moneyRew))
+		}
+		if questState.SortID > 0 {
+			s.updateAchievementCriteria(criteriaTypeCompleteQuestsInZone, uint32(questState.SortID), 1)
+		}
+		if questState.DailyFlag {
+			s.updateAchievementCriteria(criteriaTypeCompleteDailyQuest, 0, 1)
+			s.updateAchievementCriteria(criteriaTypeCompleteDailyQuestDaily, 0, 1)
+		}
 	}
 	return grants, destroyedGUIDs, overflow, nil
 }

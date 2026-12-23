@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"math"
 	"math/rand"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -364,14 +363,14 @@ func (s *session) friendlyScanCandidates(ctx context.Context, cx, cy, radius flo
 			x: p.X, y: p.Y, z: p.Z, unitFlags: p.UnitFlags, health: p.Health,
 			reactionAlly: s.playerReactionAlly(targetSession), class: p.Class, isPlayer: true,
 			assistBlocked: s.explicitTargetAssistPvPBlocked(targetSession),
-			isGM:          sessionIsGameMasterOn(targetSession), reach: p.CombatReach})
+			isGM:          sessionIsGameMasterOn(targetSession), reach: playerCombatReachOrDefault(p.CombatReach)})
 	}
 	s.server.sessionsMu.RUnlock()
 	if playersOnly {
 		return
 	}
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(cmi.CombatReach, 0), COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id LEFT JOIN creature_model_info cmi ON t.modelid1 = cmi.DisplayID WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, mapID, float64(cx-radius), float64(cx+radius), float64(cy-radius), float64(cy+radius))
+		rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(cmi.CombatReach, 0), COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id LEFT JOIN creature_model_info cmi ON t.modelid1 = cmi.DisplayID WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, mapID, float64(cx-radius-unitSearchMargin), float64(cx+radius+unitSearchMargin), float64(cy-radius-unitSearchMargin), float64(cy+radius+unitSearchMargin))
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -796,7 +795,6 @@ func (s *session) spellFriendlyConeTargets(ctx context.Context, spell wotlk.Spel
 	// the back cone (WorldObject::isInBack, Object.cpp:1417:
 	// !HasInArc(2*pi - arc)); the cone angle itself is the hardcoded M_PI/2
 	// (SelectImplicitConeTargets, Spell.cpp:1188).
-	backCone := len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3879
 	caster := playerPos{Map: s.player.Map, InstanceID: s.player.InstanceID, X: s.player.X, Y: s.player.Y, Z: s.player.Z, GUID: s.playerGUID, Race: s.player.Race, Class: s.player.Class, Level: s.player.Level, FactionTemplate: s.effectiveFactionTemplate(s.player.Race), Reputations: playerReputationMap(s.player.Reputations), Sess: s}
 	allyOf := func(faction uint32) bool { return !s.server.isHostileFaction(faction, caster) }
 	targets := make([]uint64, 0)
@@ -805,17 +803,11 @@ func (s *session) spellFriendlyConeTargets(ctx context.Context, spell wotlk.Spel
 		if c.guid == 0 || c.mapID != caster.Map || c.instanceID != caster.InstanceID || c.health == 0 || spellTargetUnitBlocked(spell, c.unitFlags, c.flagsExtra, true) {
 			return
 		}
-		dx, dy := float64(c.x-s.player.X), float64(c.y-s.player.Y)
-		if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(c.z-s.player.Z)) > float64(radius) {
+		if !inSpellCylinder(c.x, c.y, c.z, c.reach, s.player.X, s.player.Y, s.player.Z, radius) {
 			return
 		}
 		if c.guid != s.playerGUID {
-			if backCone {
-				// WorldObject::isInBack (Object.cpp:1417): !HasInArc(2*pi - arc, target).
-				if hasInArc(s.player.Orientation, s.player.X, s.player.Y, c.x, c.y, 2*math.Pi-math.Pi/2) {
-					return
-				}
-			} else if !hasInArc(s.player.Orientation, s.player.X, s.player.Y, c.x, c.y, math.Pi/2) {
+			if !coneSelects(spell, s.player.Orientation, s.player.X, s.player.Y, playerCombatReachOrDefault(s.player.CombatReach), c.x, c.y, c.reach) {
 				return
 			}
 		}
@@ -978,8 +970,7 @@ func (s *session) spellFriendlyRefCenteredAreaTargets(ctx context.Context, spell
 					return
 				}
 			}
-			dx, dy := float64(c.x-referer.x), float64(c.y-referer.y)
-			if dx*dx+dy*dy >= float64(radius*radius) || math.Abs(float64(c.z-referer.z)) > float64(radius) {
+			if !inSpellCylinder(c.x, c.y, c.z, c.reach, referer.x, referer.y, referer.z, radius) {
 				return
 			}
 			// Spell::CheckEffectTarget default arm (Spell.cpp:7479-7481):

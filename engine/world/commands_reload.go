@@ -100,7 +100,7 @@ var reloadArms = []reloadArm{
 	{"areatrigger_involvedrelation", permissionCommandReloadAreatriggerInvolvedrelation, "DB table `areatrigger_involvedrelation` (quest area triggers) reloaded.", reloadStoreWorld, "areatrigger_involvedrelation", false},
 	{"areatrigger_tavern", permissionCommandReloadAreatriggerTavern, "DB table `areatrigger_tavern` reloaded.", reloadStoreWorld, "areatrigger_tavern", false},
 	{"areatrigger_teleport", permissionCommandReloadAreatriggerTeleport, "DB table `areatrigger_teleport` reloaded.", reloadStoreWorld, "areatrigger_teleport", false},
-	{"autobroadcast", permissionCommandReloadAutobroadcast, "DB table `autobroadcast` reloaded.", reloadStoreWorld, "autobroadcast", false},
+	{"autobroadcast", permissionCommandReloadAutobroadcast, "DB table `autobroadcast` reloaded.", reloadStoreAuth, "autobroadcast", false},
 	{"battleground_template", permissionCommandReloadBattlegroundTemplate, "DB table `battleground_template` reloaded.", reloadStoreWorld, "battleground_template", false},
 	{"broadcast_text", permissionCommandReloadBroadcastText, "DB table `broadcast_text` reloaded.", reloadStoreWorld, "broadcast_text", false},
 	{"conditions", permissionCommandReloadConditions, "Conditions reloaded.", reloadStoreWorld, "conditions", false},
@@ -198,6 +198,9 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 	// probe is skipped. Go reads script rows on demand, so the probe
 	// is the whole load leg.
 	scriptTable := arm.table == "event_scripts" || arm.table == "spell_scripts" || arm.table == "waypoint_scripts"
+	if scriptTable && !s.server.isScriptScheduled() {
+		s.server.scriptRows.Clear()
+	}
 	if arm.table != "" && !(scriptTable && s.server.isScriptScheduled()) {
 		switch arm.store {
 		case reloadStoreCharacters:
@@ -245,6 +248,7 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 	if arm.table == "disables" {
 		s.server.invalidateVMapDisableFlags()
 		s.server.invalidateMmapDisableFlags()
+		s.server.loadSightExemptSpells(ctx)
 	}
 	// The smart_scripts store is load-once (loadSmartScripts), so the
 	// reload arm must drop it or the next lookup would keep serving

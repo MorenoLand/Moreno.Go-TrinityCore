@@ -593,7 +593,7 @@ func (s *session) isImmuneToSpellFiltered(spell wotlk.Spell, caster *session, re
 		return false
 	}
 
-	harmful := isHarmfulSpell(spell)
+	harmful := !spellIsPositive(spell)
 	// GetSchoolMask normalization (SpellMgr.cpp:2831-2833) for every
 	// school-mask read below, and the caster-friendliness verdict the
 	// school fold and the hardcoded arms share (Unit.cpp:7909).

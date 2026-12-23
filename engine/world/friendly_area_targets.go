@@ -321,7 +321,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 
 	targets := make([]uint64, 0)
 	seen := make(map[uint64]struct{})
-	accept := func(guid uint64, mapID, instanceID uint32, x, y, z float32, unitFlags, flagsExtra, health uint32, ally, party, raid bool) {
+	accept := func(guid uint64, mapID, instanceID uint32, x, y, z, reach float32, unitFlags, flagsExtra, health uint32, ally, party, raid bool) {
 		// WorldObjectSpellTargetCheck::operator() (Spell.cpp:8316): TARGET_CHECK_ALLY,
 		// TARGET_CHECK_PARTY and TARGET_CHECK_RAID all reject totems
 		// (Spell.cpp:8333/8342/8354).
@@ -343,8 +343,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 		// and membership in one of that group's TARGET_CHECK_* selections.
 		accepted := false
 		for _, g := range groups {
-			dx, dy := float64(x-g.centerX), float64(y-g.centerY)
-			if dx*dx+dy*dy >= float64(g.radius*g.radius) || math.Abs(float64(z-g.centerZ)) > float64(g.radius) {
+			if !inSpellCylinder(x, y, z, reach, g.centerX, g.centerY, g.centerZ, g.radius) {
 				continue
 			}
 			if !s.implicitAreaTargetLOSPasses(spell, x, y, z, g.centerX, g.centerY, g.centerZ) {
@@ -419,16 +418,20 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 				}
 			}
 		}
-		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z,
+		accept(motion.GUID, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.CombatReach,
 			motion.UnitFlags, motion.FlagsExtra, motion.Health,
 			ally, inParty(motion.GUID), inRaid(motion.GUID))
 	}
 
+	var targetSessions []*session
 	s.server.sessionsMu.RLock()
 	for targetSession := range s.server.sessions {
-		if targetSession == nil || !targetSession.authed || !targetSession.worldReady.Load() || targetSession.player == nil || targetSession.player.Health == 0 {
-			continue
+		if targetSession != nil && targetSession.authed && targetSession.worldReady.Load() && targetSession.player != nil && targetSession.player.Health != 0 {
+			targetSessions = append(targetSessions, targetSession)
 		}
+	}
+	s.server.sessionsMu.RUnlock()
+	for _, targetSession := range targetSessions {
 		// WorldObject::IsValidAssistTarget (Object.cpp:3104): a GM
 		// player can never be assisted, so GM sessions never join
 		// the area-ally sweep (sessionIsGameMasterOn twin); the self
@@ -445,11 +448,10 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 			continue
 		}
 		p := targetSession.player
-		accept(targetSession.playerGUID, p.Map, p.InstanceID, p.X, p.Y, p.Z,
+		accept(targetSession.playerGUID, p.Map, p.InstanceID, p.X, p.Y, p.Z, playerCombatReachOrDefault(p.CombatReach),
 			p.UnitFlags, 0, p.Health,
 			s.playerReactionAlly(targetSession), inParty(targetSession.playerGUID), inRaid(targetSession.playerGUID))
 	}
-	s.server.sessionsMu.RUnlock()
 
 	// The CREATURE container is dropped by the GetSearcherTypeMask attribute arm above.
 	// The static-scan box is the union box over the leg groups, so DB
@@ -463,7 +465,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 			minY = math.Min(minY, float64(g.centerY-g.radius))
 			maxY = math.Max(maxY, float64(g.centerY+g.radius))
 		}
-		rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, caster.Map, minX, maxX, minY, maxY)
+		rows, err := s.server.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth, COALESCE(t.type_flags, 0) FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, caster.Map, minX-unitSearchMargin, maxX+unitSearchMargin, minY-unitSearchMargin, maxY+unitSearchMargin)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -486,7 +488,7 @@ func (s *session) spellFriendlyAreaTargetsUnchecked(ctx context.Context, spell w
 						// (Unit.cpp:12126/12155).
 						ally := allyOf(uint32(faction))
 						treat := uint32(typeFlags)&creatureTypeFlagTreatAsRaidUnit != 0
-						accept(guid, uint32(mapID), caster.InstanceID, float32(x), float32(y), float32(z),
+						accept(guid, uint32(mapID), caster.InstanceID, float32(x), float32(y), float32(z), s.server.loadCreatureStats(ctx, uint32(entry)).CombatReach,
 							uint32(unitFlags), uint32(flagsExtra), uint32(health), ally, treat, treat)
 					}
 				}

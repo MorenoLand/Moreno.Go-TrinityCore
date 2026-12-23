@@ -178,6 +178,11 @@ func fireDealHealAIHooks(ctx context.Context, s *Server, victim, healer *creatur
 	}
 }
 
+// unlockedDamageTakenAI is the DamageTaken half of a boss AI that casts or talks; smartDamagedPreLock runs it with motionMu free.
+type unlockedDamageTakenAI interface {
+	OnDamageTakenUnlocked(ctx context.Context, s *Server, m *creatureMotion, attacker uint64, damage uint32)
+}
+
 // fireDealDamageAIHooks mirrors the AI-hook arm of Unit::DealDamage
 // (Unit.cpp:701-704): the victim AI's DamageTaken fires first, then the
 // attacker's DamageDealt — in that C++ order, on the same mutable damage,
@@ -527,6 +532,10 @@ func (ai *kreshAI) OnAggro(ctx context.Context, s *Server, m *creatureMotion, vi
 }
 
 func (ai *kreshAI) OnDamageTaken(ctx context.Context, s *Server, m *creatureMotion, attacker uint64, damage *uint32) {
+}
+
+// OnDamageTakenUnlocked casts Shell Shield at or below 20% health, read before the hit lands.
+func (ai *kreshAI) OnDamageTakenUnlocked(ctx context.Context, s *Server, m *creatureMotion, attacker uint64, damage uint32) {
 	if m.MaxHealth == 0 {
 		return
 	}
@@ -796,9 +805,11 @@ func (s *Server) creatureSpellPowerCost(spell wotlk.Spell, m *creatureMotion) in
 		var base uint32
 		switch powerType {
 		case creaturePowerHealth:
-			base = m.MaxHealth
+			if base = m.BaseMaxHealth; base == 0 {
+				base = m.MaxHealth
+			}
 		case creaturePowerMana:
-			if len(m.MaxPowers) > 0 {
+			if base = m.BaseMaxPowers[0]; base == 0 {
 				base = m.MaxPowers[0]
 			}
 		case creaturePowerRage, creaturePowerFocus, creaturePowerEnergy, 4: // POWER_HAPPINESS
@@ -2486,6 +2497,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				}
 			}
 		}
+		markCastChecked(ctx)
 		// Creature-cast deferral queue (Spell::prepare, Spell.cpp:3174-3206):
 		// a non-triggered cast-time cast sends START at t0 and fires GO +
 		// effects at t0+casttime, when the deferred-fire call re-runs this
@@ -3653,6 +3665,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 		// channel ends (Spell::finish, Spell.cpp:3916).
 		if !isChanneledSpell(spellInfo) {
 			s.creatureReleaseSpellFocus(m, spellID, true, now)
+			defer s.unsummonStatue(ctx, m)
 		}
 		// Spell::handle_immediate (Spell.cpp:3493, :3569-3596) runs after
 		// SendSpellGo (:3468): a channeled cast sends MSG_CHANNEL_START
@@ -4125,7 +4138,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				// leg. The Eluna arm below still fires (no continue),
 				// like the session paths. DORMANT until Spell.dbc
 				// ships the 20425 record.
-				value := spellInfo.Effects[i].CalcValueForLevel(spellInfo, uint32(m.Level))
+				value := s.motionEffectValue(m, spellInfo, spellInfo.Effects[i])
 				if value > 0 {
 					for _, guid := range bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart) {
 						if guid == 0 || evadedTargets[guid] || immuneTargets[guid] || missTargets[guid] != protocol.SpellMissNone {
@@ -4153,7 +4166,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				// arm below still fires (no continue), like the
 				// judgement arm above. DORMANT until Spell.dbc ships
 				// the 47541/52375/59134/62900 + 47632/47633 records.
-				value := spellInfo.Effects[i].CalcValueForLevel(spellInfo, uint32(m.Level))
+				value := s.motionEffectValue(m, spellInfo, spellInfo.Effects[i])
 				for _, guid := range bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart) {
 					if guid == 0 || evadedTargets[guid] || immuneTargets[guid] || missTargets[guid] != protocol.SpellMissNone {
 						continue
@@ -4533,7 +4546,7 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 			case spellEffectLearnSpell:
 				s.creatureEffectLearnSpell(ctx, m, spellID, spellInfo, spellInfo.Effects[i], bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart), reflectedTargets, evadedTargets, immuneTargets, missTargets)
 			case spellEffectPlaySound, spellEffectPlayMusic:
-				s.creatureEffectPlaySoundMusic(m, spellInfo.Effects[i], bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart), reflectedTargets, evadedTargets, immuneTargets, missTargets)
+				s.creatureEffectPlaySoundMusic(m, spellInfo.ID, spellInfo.Effects[i], bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart), reflectedTargets, evadedTargets, immuneTargets, missTargets)
 			case spellEffectSendTaxi, spellEffectDiscoverTaxi:
 				s.creatureEffectTaxi(ctx, m, spellInfo.Effects[i], bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart), reflectedTargets, evadedTargets, immuneTargets, missTargets)
 			case spellEffectTriggerMissile, spellEffectTriggerMissileWithValue:
@@ -4602,8 +4615,12 @@ func (s *Server) castCreatureSpellInternalWithBasePoints(ctx context.Context, m 
 				s.creatureEffectForceDeselect(ctx, m)
 			case spellEffectScriptEffect:
 				if !prevent.defaultPrevented(i) {
-					s.creatureEffectScriptEffect(ctx, m, spellID, spellInfo.Effects[i], bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart), reflectedTargets, evadedTargets, immuneTargets, missTargets)
+					scriptTargets := bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart)
+					s.creatureEffectScriptEffect(ctx, m, spellID, spellInfo.Effects[i], scriptTargets, reflectedTargets, evadedTargets, immuneTargets, missTargets, castDestination(hasDest, destX, destY, destZ))
+					s.startCreatureSpellScripts(ctx, m, spellID, i, landedCreatureTargets(m, scriptTargets, reflectedTargets, evadedTargets, immuneTargets, missTargets))
 				}
+			case spellEffectSendEvent:
+				s.sendSpellEvent(ctx, scriptCreatureObject(m), spellInfo.Effects[i], landedCreatureTargets(m, bossConeEffectTargetsFiltered(i, spellInfo.Effects[i], hitTargets, bossConePart), reflectedTargets, evadedTargets, immuneTargets, missTargets), 0)
 			}
 		}
 	}
@@ -5189,6 +5206,7 @@ func (s *Server) creatureEffectInterruptCast(ctx context.Context, m *creatureMot
 		}
 		if vm := s.findCreatureMotion(m.Map, m.InstanceID, guid); vm != nil {
 			for _, interrupted := range s.interruptCreatureCast(vm) {
+				s.lockCreatureSchool(ctx, vm, spell, interrupted.spellID)
 				s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELLLOGEXECUTE), buildInterruptCastLog(m.GUID, spell.ID, guid, interrupted.spellID), m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
 				s.sendCreatureInterruptPackets(vm, interrupted)
 			}
@@ -5214,7 +5232,7 @@ func (s *Server) creatureEffectThreat(ctx context.Context, m *creatureMotion, sp
 	if spell.AttributesEx&spellAttr1NoThreat != 0 {
 		return
 	}
-	amount := eff.CalcValueForLevel(spell, uint32(m.Level))
+	amount := s.motionEffectValue(m, spell, eff)
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
 			continue
@@ -5304,7 +5322,7 @@ func (s *Server) creatureEffectRedirectThreat(ctx context.Context, m *creatureMo
 		return
 	}
 	_ = ctx
-	damage := eff.CalcValueForLevel(spell, uint32(m.Level))
+	damage := s.motionEffectValue(m, spell, eff)
 	if damage <= 0 {
 		return
 	}
@@ -5435,7 +5453,7 @@ func (s *Server) creatureEffectAddExtraAttacks(ctx context.Context, m *creatureM
 		return
 	}
 	_ = ctx
-	damage := eff.CalcValueForLevel(spell, uint32(m.Level))
+	damage := s.motionEffectValue(m, spell, eff)
 	if damage <= 0 {
 		return
 	}
@@ -5482,7 +5500,7 @@ func (s *Server) creatureEffectAddComboPoints(ctx context.Context, m *creatureMo
 		return
 	}
 	_ = ctx
-	gain := int8(eff.CalcValueForLevel(spell, uint32(m.Level)))
+	gain := int8(s.motionEffectValue(m, spell, eff))
 	if gain <= 0 {
 		return
 	}
@@ -5847,7 +5865,7 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 		// C++ damage (SpellEffects.cpp:2225-2242): the effect's calculated
 		// value at the caster's level; the numSummons property-ID list keys
 		// on it, so the multi-summon count is modelable on this path.
-		value := eff.CalcValueForLevel(spell, uint32(lvl))
+		value := s.motionEffectValue(m, spell, eff)
 		numSummons := uint32(1)
 		switch props.ID {
 		case 64, 61, 1101, 66, 648, 2301, 1061, 1261, 629, 181, 715, 1562, 833, 1161, 713:
@@ -5875,6 +5893,13 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 			origin := s.summonOriginFromMotion(m)
 			origin.CreatedBySpell = spell.ID
 			origin.SuppressSummonHooks = props.Title == summonTitleTotem || props.Title == summonTitleLightwell
+			if guardian {
+				origin.InitStats = func(summoned *creatureMotion) {
+					s.replaceSummonSlot(ctx, summoned, props.Slot)
+					s.initGuardianStatsForLevel(ctx, summoned, uint32(lvl), nil)
+					s.autoBalanceModifyCreatureAttributes(ctx, summoned, true)
+				}
+			}
 			summoned := s.summonTempCreature(ctx, origin, entry, x, y, z, m.Orientation, summonType, despawnMs)
 			if summoned == nil {
 				return nil
@@ -5974,10 +5999,8 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 		// summonGuardian mirrors Spell::SummonGuardian (SpellEffects.cpp:5461):
 		// numSummons spawns at the dest (later ones randomized within 5.0),
 		// each with the owner faction; a failed spawn ends the loop like
-		// C++'s early return. InitStatsForLevel (caster-level stats), the
-		// MINION-mask follow angle, the 27893 mirror-image display arm
-		// (player visible-item model), and summon-slot replacement
-		// (TempSummon::InitStats slot leg) stay out.
+		// C++'s early return. The 27893 display arm (player visible-item
+		// model) stays out.
 		summonGuardian := func() {
 			for count := uint32(0); count < numSummons; count++ {
 				x, y, z := baseX, baseY, baseZ
@@ -5995,6 +6018,12 @@ func (s *Server) creatureEffectSummonType(ctx context.Context, m *creatureMotion
 				if minion || props.Control == summonCategoryAlly {
 					stampOwnerFaction(summoned)
 				}
+				if minion && i < len(snapshots) && snapshots[i].Has {
+					s.motionMu.Lock()
+					summoned.FollowAngle, summoned.FollowAngleKnown = normalizeScriptAngle(float32(math.Atan2(float64(summoned.Y-m.Y), float64(summoned.X-m.X)))), true
+					s.motionMu.Unlock()
+				}
+				s.followOwnerOnSpawn(summoned)
 			}
 		}
 		switch props.Control {
@@ -6646,7 +6675,7 @@ func (s *Server) creatureDispelPlayerTarget(m *creatureMotion, spell wotlk.Spell
 	if len(candidates) == 0 {
 		return
 	}
-	maxDispelled := int(eff.CalcValueForLevel(spell, uint32(m.Level)))
+	maxDispelled := int(s.motionEffectValue(m, spell, eff))
 	var successList []uint32
 	var failList []uint32
 	for count := 0; count < maxDispelled && len(candidates) > 0; count++ {
@@ -6834,7 +6863,7 @@ func (s *Server) creatureEffectKnockBack(ctx context.Context, m *creatureMotion,
 	}
 	_ = dz
 	speedXY := float32(eff.MiscValue) * 0.1
-	speedZ := float32(eff.CalcValueForLevel(spell, uint32(m.Level))) * 0.1
+	speedZ := float32(s.motionEffectValue(m, spell, eff)) * 0.1
 	if speedXY < 0.01 && speedZ < 0.01 {
 		return
 	}
@@ -7444,7 +7473,7 @@ func (s *Server) creatureEffectResurrect(ctx context.Context, m *creatureMotion,
 		if !targetSess.isDeadOrGhost() || targetSess.resurrection != nil {
 			continue
 		}
-		healthPct := eff.CalcValueForLevel(spell, uint32(m.Level))
+		healthPct := s.motionEffectValue(m, spell, eff)
 		if healthPct < 1 {
 			healthPct = 1
 		}
@@ -7477,7 +7506,7 @@ func (s *Server) creatureEffectResurrectNew(ctx context.Context, m *creatureMoti
 	_ = ctx
 	health := uint32(1)
 	if eff.BasePoints >= 0 {
-		health = uint32(eff.CalcValueForLevel(spell, uint32(m.Level)))
+		health = uint32(s.motionEffectValue(m, spell, eff))
 	}
 	mana := uint32(0)
 	if eff.MiscValue > 0 {
@@ -7564,8 +7593,7 @@ func (s *Server) creatureEffectHealCommon(ctx context.Context, m *creatureMotion
 	if s == nil || m == nil {
 		return
 	}
-	base := eff.CalcValueForLevel(spell, casterLevel(m))
-	base = s.scaledEffectValue(spell, eff, casterLevel(m), creatureIsPlayerControlled(m), base)
+	base := s.motionEffectValue(m, spell, eff)
 	if base < 0 && !rawMode {
 		return
 	}
@@ -7909,7 +7937,7 @@ func (s *Server) creatureEffectEnergizeCommon(ctx context.Context, m *creatureMo
 	if power < 0 || power >= 7 {
 		return
 	}
-	base := eff.CalcValueForLevel(spell, casterLevel(m))
+	base := s.motionEffectValue(m, spell, eff)
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
 			continue
@@ -8127,8 +8155,7 @@ func (s *Server) creatureEffectPowerTake(ctx context.Context, m *creatureMotion,
 		} else {
 			continue
 		}
-		base := eff.CalcValueForLevel(spell, casterLevel(m))
-		base = s.scaledEffectValue(spell, eff, casterLevel(m), creatureIsPlayerControlled(m), base)
+		base := s.motionEffectValue(m, spell, eff)
 		if base < 0 {
 			continue
 		}
@@ -8363,7 +8390,7 @@ func (s *Server) creatureEffectModifyThreatPercent(ctx context.Context, m *creat
 		return
 	}
 	_ = ctx
-	damage := eff.CalcValueForLevel(spell, uint32(m.Level))
+	damage := s.motionEffectValue(m, spell, eff)
 	if damage == 0 {
 		return
 	}
@@ -8494,8 +8521,7 @@ func (s *Server) creatureEffectTriggerSpell(ctx context.Context, m *creatureMoti
 		launchTarget = m.GUID
 	}
 	if eff.Effect == spellEffectTriggerSpellWithValue {
-		damage := eff.CalcValueForLevel(spell, uint32(m.Level))
-		damage = s.scaledEffectValue(spell, eff, uint32(m.Level), creatureIsPlayerControlled(m), damage)
+		damage := s.motionEffectValue(m, spell, eff)
 		s.castCreatureSpellInternalWithBasePoints(ctx, m, eff.TriggerSpell, launchTarget, true, map[int]int32{0: damage, 1: damage, 2: damage}, nil, false, 0, 0)
 		return
 	}
@@ -8596,8 +8622,7 @@ func (s *Server) creatureTriggerSpellLaunchTarget(ctx context.Context, m *creatu
 		}
 	}
 	if eff.Effect == spellEffectTriggerSpellWithValue {
-		damage := eff.CalcValueForLevel(spell, uint32(m.Level))
-		damage = s.scaledEffectValue(spell, eff, uint32(m.Level), creatureIsPlayerControlled(m), damage)
+		damage := s.motionEffectValue(m, spell, eff)
 		s.castCreatureSpellInternalWithBasePoints(ctx, m, eff.TriggerSpell, targetGUID, true, map[int]int32{0: damage, 1: damage, 2: damage}, nil, false, 0, 0)
 		return
 	}
@@ -8686,7 +8711,7 @@ func (s *Server) creatureEffectForceCast(ctx context.Context, m *creatureMotion,
 	if _, found, err := s.Data.Spell(eff.TriggerSpell); err != nil || !found {
 		return
 	}
-	damage := eff.CalcValueForLevel(spell, uint32(m.Level))
+	damage := s.motionEffectValue(m, spell, eff)
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
 			continue
@@ -8723,11 +8748,10 @@ func (s *Server) creatureEffectForceCast(ctx context.Context, m *creatureMotion,
 			continue
 		}
 		if eff.Effect == spellEffectForceCastWithValue {
-			scaled := s.scaledEffectValue(spell, eff, uint32(m.Level), creatureIsPlayerControlled(m), damage)
 			if ts := s.findSessionByGUID(guid); ts != nil && ts.player != nil {
-				ts.castSpellDirectWithBasePoints(ctx, eff.TriggerSpell, m.GUID, []int32{scaled, scaled, scaled})
+				ts.castSpellDirectWithBasePoints(ctx, eff.TriggerSpell, m.GUID, []int32{damage, damage, damage})
 			} else if tm := s.findCreatureMotion(m.Map, m.InstanceID, guid); tm != nil {
-				s.castCreatureSpellInternalWithBasePoints(ctx, tm, eff.TriggerSpell, m.GUID, true, map[int]int32{0: scaled, 1: scaled, 2: scaled}, nil, false, 0, 0)
+				s.castCreatureSpellInternalWithBasePoints(ctx, tm, eff.TriggerSpell, m.GUID, true, map[int]int32{0: damage, 1: damage, 2: damage}, nil, false, 0, 0)
 			}
 			continue
 		}
@@ -8885,8 +8909,8 @@ func (s *Server) creatureEffectTeleUnitsFaceCaster(ctx context.Context, m *creat
 // when the pre-generated path builds (creatureEffectChargePrepath —
 // MotionMaster::MoveCharge(PathGenerator), MotionMaster.cpp:722-733) the
 // caster walks the poly path and the arrival inform carries
-// EVENT_CHARGE_PREPATH (1005); when it does not build, the position snaps
-// like the teleport arm and the inform carries EVENT_CHARGE (1003). A
+// EVENT_CHARGE_PREPATH (1005); when it does not build, the caster flies
+// straight there and the inform carries EVENT_CHARGE (1003). A
 // reflected target retargets to the caster, whose own first-collision
 // position is the mechanical C++ outcome.
 func (s *Server) creatureEffectCharge(ctx context.Context, m *creatureMotion, spell wotlk.Spell, hitTargets []uint64, reflected map[uint64]uint8, evaded map[uint64]bool, immune map[uint64]bool, missed map[uint64]uint8) {
@@ -8908,47 +8932,18 @@ func (s *Server) creatureEffectCharge(ctx context.Context, m *creatureMotion, sp
 		if !ok {
 			continue
 		}
-		if s.creatureEffectChargePrepath(ctx, m, spell, tx, ty, tz, reach) {
+		if spellNeedsExplicitUnitTarget(spell) && s.creatureEffectChargePrepath(ctx, m, spell, tx, ty, tz, reach) {
 			continue
 		}
-		angle := math.Atan2(float64(m.Y-ty), float64(m.X-tx))
-		destX := tx + reach*float32(math.Cos(angle))
-		destY := ty + reach*float32(math.Sin(angle))
-		facing := float32(math.Atan2(float64(ty-destY), float64(tx-destX)))
-		s.motionMu.Lock()
-		m.X, m.Y, m.Z = destX, destY, tz
-		m.Orientation = facing
-		mapID, instanceID, phase, transportGUID := m.Map, m.InstanceID, m.PhaseMask, m.TransportGUID
-		s.motionMu.Unlock()
-		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, m.GUID, destX, destY, tz, phase, transportGUID)
-		// The PointMovementGenerator DoInitialize signals formation
-		// movement at launch (PointMovementGenerator.cpp:78); the
-		// snap is the launch here. The prepath arm above stays
-		// silent (EVENT_CHARGE_PREPATH early-return, :51-56).
-		s.formationLeaderStartedMoving(ctx, m, time.Now())
-		// MoveCharge (MotionMaster.cpp:698) runs a PointMovementGenerator
-		// spline whose arrival finalizes as AI()->MovementInform(
-		// POINT_MOTION_TYPE, EVENT_CHARGE) (PointMovementGenerator.cpp:153-163,
-		// SharedDefines.h:3342: EVENT_CHARGE = 1003). Go snaps instead of
-		// splining, so the inform fires here at the snap — the val'kyr drop
-		// machine (boss_the_lich_king.cpp:1500) rides it, and the other
-		// ev28 handlers in-tree switch on id, so the charge id passes
-		// them through.
-		s.fireCreatureLuaEvent(ctx, m, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorPoint), uint32(1003))
-		// MoveCharge (MotionMaster.cpp:698) runs a PointMovementGenerator
-		// spline, whose ticks land in UpdateSplinePosition ->
-		// UpdatePosition -> CreatureRelocation (Map.cpp:1136), so a
-		// charging vehicle base fans its passengers out like the
-		// teleport arms above.
-		s.syncCreatureVehiclePassengers(m)
+		x, y, z := s.chargeContactPoint(m.Map, m.InstanceID, guid, tx, ty, tz, reach, m.X, m.Y)
+		s.launchCreatureCharge(m, x, y, z, chargeSpeed(spell))
 	}
 }
 
 // creatureEffectChargePrepath mirrors MotionMaster::MoveCharge(PathGenerator)
 // (MotionMaster.cpp:722-733) for a creature caster: the pre-generated path
 // from Spell::CheckCast (Spell.cpp:5688-5703) is walked with MovebyPath at
-// the spell speed — SPEED_CHARGE 42 (MovementDefines.h:23), the Go spell
-// record carries no Speed field (spells.go:56533) — and the
+// the spell speed and the
 // PointMovementGenerator created with EVENT_CHARGE_PREPATH never launches
 // its own spline (PointMovementGenerator.cpp:51-56, 95-101), so the arrival
 // inform is MovementInform(POINT_MOTION_TYPE, EVENT_CHARGE_PREPATH 1005,
@@ -8958,7 +8953,7 @@ func (s *Server) creatureEffectCharge(ctx context.Context, m *creatureMotion, sp
 // CheckCast-time path to reuse; the range limit (GetMaxRange(true) * 1.5 +
 // reach, Spell.cpp:5690) and the SHORT/NOPATH/INCOMPLETE/
 // IsInvalidDestinationZ gates ride along, and a gated path falls back to
-// the caller's straight-line snap (the cast already hit in Go's model, so
+// the caller's straight charge (the cast already hit in Go's model, so
 // failing the movement here would strand the hit). GetSpellModOwner is
 // player-only (SpellInfo.cpp:3061-3072 folds SPELLMOD_RANGE through the mod
 // owner), so a creature caster's DBC MaxFriendly stands unmodified. Returns
@@ -8987,17 +8982,14 @@ func (s *Server) creatureEffectChargePrepath(ctx context.Context, m *creatureMot
 	if len(points) < 2 {
 		return false
 	}
-	end := points[len(points)-1]
-	facing := float32(math.Atan2(float64(ty-end.Y), float64(tx-end.X)))
-	// SPEED_CHARGE (MovementDefines.h:23); the launcher caps it like the
-	// Lua MoveCharge bridge (capSplineVelocity).
-	if !s.launchCreaturePolySpline(m, points, false, movementGeneratorPoint, facing, true, 42, time.Now(), 42) {
+	speed := chargeSpeed(spell)
+	if !s.launchCreaturePolySpline(m, points, false, movementGeneratorPoint, 0, false, speed, time.Now(), speed) {
 		return false
 	}
 	// launchCreaturePolySpline stamps ScriptMovePointID 0; the prepath
 	// inform id is re-stamped after, the smooth-path shape.
 	s.motionMu.Lock()
-	m.ScriptMovePointID = 1005 // EVENT_CHARGE_PREPATH (SharedDefines.h:3348)
+	m.ScriptMovePointID = eventChargePrepath
 	m.ChargeUntil = m.MoveEnds
 	s.motionMu.Unlock()
 	s.syncCreatureVehiclePassengers(m)
@@ -9006,28 +8998,13 @@ func (s *Server) creatureEffectChargePrepath(ctx context.Context, m *creatureMot
 
 // creatureEffectChargeDest mirrors Spell::EffectChargeDest
 // (SpellEffects.cpp:4528) for a creature caster: the LAUNCH once-per-effect
-// caster arm moving the caster to the cast's resolved destination. The
-// IsWithinLOS first-collision clamp has no Go model on this path, so the
-// raw dest lands; the MoveCharge spline is unbridged, so the position
-// snaps like the teleport arm.
+// caster arm charging to the cast's resolved destination.
 func (s *Server) creatureEffectChargeDest(ctx context.Context, m *creatureMotion, hasDest bool, dx, dy, dz float32) {
 	if s == nil || m == nil || !hasDest {
 		return
 	}
-	s.motionMu.Lock()
-	m.X, m.Y, m.Z = dx, dy, dz
-	mapID, instanceID, phase, transportGUID := m.Map, m.InstanceID, m.PhaseMask, m.TransportGUID
-	s.motionMu.Unlock()
-	s.broadcastMonsterMoveStopInInstance(mapID, instanceID, m.GUID, dx, dy, dz, phase, transportGUID)
-	// MoveCharge's PointMovementGenerator signals formation
-	// movement at launch (PointMovementGenerator.cpp:78).
-	s.formationLeaderStartedMoving(ctx, m, time.Now())
-	// MoveCharge (MotionMaster.cpp:698) runs a PointMovementGenerator
-	// spline, whose ticks land in UpdateSplinePosition ->
-	// UpdatePosition -> CreatureRelocation (Map.cpp:1136), so a
-	// charging vehicle base fans its passengers out like the
-	// teleport arms above.
-	s.syncCreatureVehiclePassengers(m)
+	x, y, z := s.chargeDestPoint(newCreaturePathSource(s, m), m.Map, m.X, m.Y, m.Z, m.combatReachOrDefault(), dx, dy, dz)
+	s.launchCreatureCharge(m, x, y, z, speedCharge)
 }
 
 // calculateCreatureJumpSpeeds mirrors Spell::CalculateJumpSpeeds
@@ -9144,7 +9121,7 @@ func (s *Server) creatureEffectLeapBack(ctx context.Context, m *creatureMotion, 
 	}
 	_ = ctx
 	speedXY := float32(eff.MiscValue) / 10
-	speedZ := float32(eff.CalcValueForLevel(spell, uint32(m.Level))) / 10
+	speedZ := float32(s.motionEffectValue(m, spell, eff)) / 10
 	forward := spell.SpellIconID != 1891
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
@@ -9218,12 +9195,10 @@ func (s *Server) creatureEffectPullTowards(ctx context.Context, m *creatureMotio
 		if !ok {
 			continue
 		}
-		angle := math.Atan2(float64(ty-m.Y), float64(tx-m.X))
-		landX := m.X + reach*float32(math.Cos(angle))
-		landY := m.Y + reach*float32(math.Sin(angle))
+		landX, landY, landZ := s.chargeContactPoint(m.Map, m.InstanceID, m.GUID, m.X, m.Y, m.Z, reach, tx, ty)
 		lx := tx - landX
 		ly := ty - landY
-		lz := tz - m.Z
+		lz := tz - landZ
 		distXY := float32(math.Sqrt(float64(lx*lx + ly*ly + lz*lz)))
 		if distXY < 0.001 {
 			continue
@@ -9305,7 +9280,7 @@ func (s *Server) creatureEffectDistract(ctx context.Context, m *creatureMotion, 
 		return
 	}
 	_ = ctx
-	duration := eff.CalcValueForLevel(spell, uint32(m.Level))
+	duration := s.motionEffectValue(m, spell, eff)
 	if duration <= 0 {
 		return
 	}
@@ -9373,6 +9348,7 @@ func (s *Server) creatureEffectSanctuary(ctx context.Context, m *creatureMotion,
 			}
 			if !isDungeon {
 				ts.stopPlayerCombat(ctx)
+				ts.sendAttackSwingCancelAttack()
 				s.evadeCreaturesTargeting(ctx, ts.player.Map, ts.player.InstanceID, guid)
 				continue
 			}
@@ -9703,13 +9679,11 @@ func (s *Server) creatureAlgalonBigBangAscend(ctx context.Context, m *creatureMo
 // (46394) self-cast triggered 46394; Coyote Spirit / Blood Parrot
 // despawns (52173/60243) unsummon a temp-summon creature target. The
 // remaining generic arms stay out: Mug Transformation (41931) and the
-// Wintergrasp RP-GG arms (57347/57349) gate on a player caster, Scarlet
-// ghoul summons (51904) need a position cast, Grab Crate (62482) needs a
-// vehicle model, and the sSpellScripts tail has no Go SpellScript bridge
-// (same stay-outs as the session twin). Krystallus Shatter (50810) removes
+// Wintergrasp RP-GG arms (57347/57349) gate on a player caster; the callers start
+// the sSpellScripts tail. Krystallus Shatter (50810) removes
 // Stoned (50812) from the hit unit and makes it self-cast Shatter Effect
 // (50811) triggered (boss_krystallus.cpp).
-func (s *Server) creatureEffectScriptEffect(ctx context.Context, m *creatureMotion, spellID uint32, eff wotlk.SpellEffect, hitTargets []uint64, reflected map[uint64]uint8, evaded map[uint64]bool, immune map[uint64]bool, missed map[uint64]uint8) {
+func (s *Server) creatureEffectScriptEffect(ctx context.Context, m *creatureMotion, spellID uint32, eff wotlk.SpellEffect, hitTargets []uint64, reflected map[uint64]uint8, evaded map[uint64]bool, immune map[uint64]bool, missed map[uint64]uint8, dest *[3]float32) {
 	if s == nil || m == nil || s.Data == nil {
 		return
 	}
@@ -9769,6 +9743,18 @@ func (s *Server) creatureEffectScriptEffect(ctx context.Context, m *creatureMoti
 				continue
 			}
 			ts.castSpellDirect(ctx, 46394, guid)
+		case 51904:
+			// Summon Ghouls On Scarlet Crusade (SpellEffects.cpp:3687-3702)
+			if dest == nil {
+				return
+			}
+			radius, _, _ := s.Data.SpellRadius(eff.RadiusIndex, uint32(m.Level))
+			for range 15 {
+				x, y, z := s.randomPointAround(m.Map, dest[0], dest[1], dest[2], radius, creatureCollisionHeightOrDefault(s, m), motionHoverOffset(m))
+				s.castCreatureSpellInternalWithBasePoints(ctx, m, 54522, 0, true, nil, &[3]float32{x, y, z}, false, 0, 0)
+			}
+		case 62482:
+			s.grabCrate(ctx, m, guid, eff)
 		case 69051:
 			// spell_devourer_of_souls_mirrored_soul::HandleScript
 			// (boss_devourer_of_souls.cpp:371-375): the hit unit casts
@@ -10160,7 +10146,7 @@ func (s *Server) creatureEffectGameObjectDamage(ctx context.Context, m *creature
 				continue
 			}
 		}
-		damage := eff.CalcValueForLevel(spell, m.Level)
+		damage := s.motionEffectValue(m, spell, eff)
 		s.modifyDestructibleHealth(ctx, m.Map, m.InstanceID, goGUID, -damage, m.GUID, spellID, nil)
 	}
 }
@@ -10177,7 +10163,7 @@ func (s *Server) creatureEffectGameObjectDamageMasked(ctx context.Context, m *cr
 				continue
 			}
 		}
-		damage := eff.CalcValueForLevel(spell, m.Level)
+		damage := s.motionEffectValue(m, spell, eff)
 		s.modifyDestructibleHealth(ctx, m.Map, m.InstanceID, goGUID, -damage, m.GUID, spellID, nil)
 	}
 }
@@ -10191,7 +10177,7 @@ func (s *Server) creatureEffectGameObjectRepair(ctx context.Context, m *creature
 		return
 	}
 	for _, goGUID := range spellEffectGOTargetsForEffect(spellTarget, hitTargets, eff) {
-		damage := eff.CalcValueForLevel(spell, m.Level)
+		damage := s.motionEffectValue(m, spell, eff)
 		s.modifyDestructibleHealth(ctx, m.Map, m.InstanceID, goGUID, damage, m.GUID, spellID, nil)
 	}
 }
@@ -10201,7 +10187,7 @@ func (s *Server) creatureEffectGameObjectRepairMasked(ctx context.Context, m *cr
 		return
 	}
 	for _, goGUID := range goMaskedTargetsForEffect(masks, spellTarget, hitTargets, effIndex, eff) {
-		damage := eff.CalcValueForLevel(spell, m.Level)
+		damage := s.motionEffectValue(m, spell, eff)
 		s.modifyDestructibleHealth(ctx, m.Map, m.InstanceID, goGUID, damage, m.GUID, spellID, nil)
 	}
 }
@@ -10300,7 +10286,7 @@ func (s *Server) creatureEffectReputation(ctx context.Context, m *creatureMotion
 		if targetSess == nil || targetSess.player == nil {
 			continue
 		}
-		targetSess.giveSpellReputation(ctx, uint32(eff.MiscValue), eff.CalcValueForLevel(spell, uint32(m.Level)))
+		targetSess.giveSpellReputation(ctx, uint32(eff.MiscValue), s.motionEffectValue(m, spell, eff))
 	}
 }
 
@@ -10317,7 +10303,7 @@ func (s *Server) creatureEffectAddHonor(ctx context.Context, m *creatureMotion, 
 	if s == nil || m == nil {
 		return
 	}
-	damage := eff.CalcValueForLevel(spell, uint32(m.Level))
+	damage := s.motionEffectValue(m, spell, eff)
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
 			continue
@@ -10424,7 +10410,7 @@ func (s *Server) creatureEffectEnvironmentalDamage(ctx context.Context, m *creat
 	if s == nil || m == nil {
 		return
 	}
-	damage := uint32(eff.CalcValueForLevel(spell, uint32(m.Level)))
+	damage := uint32(s.motionEffectValue(m, spell, eff))
 	schoolMask := uint8(spell.SchoolMask)
 	for _, guid := range hitTargets {
 		if guid == 0 || evaded[guid] || immune[guid] || missed[guid] != protocol.SpellMissNone {
@@ -10470,7 +10456,7 @@ func (s *Server) creatureEffectEnvironmentalDamage(ctx context.Context, m *creat
 			for _, amount := range s.creatureAuraTypeAmountsByMiscMask(creatureAuraKeyForMotion(m), spellAuraModTargetResistance, mask123) {
 				targetResistMod += amount
 			}
-			isHybrid := spell.SchoolMask&1 != 0 && spell.SchoolMask&0x7E != 0
+			isHybrid := spell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 			hybridArmorReduced := uint32(0)
 			if isHybrid {
 				armor := s.liveCreatureArmor(key, motion, float64(victimArmor))
@@ -10576,10 +10562,9 @@ func (s *Server) creatureEffectLearnSpell(ctx context.Context, m *creatureMotion
 // creatureEffectPlaySoundMusic mirrors Spell::EffectPlaySound
 // (SpellEffects.cpp:5578) and EffectPlayMusic (:5537) for a creature
 // caster: the HIT_TARGET arms, each player hit target via its own
-// session's helper. The SoundEntries gate rides the helper; the
-// 58730/58600 notification leg has no lang-string model tree-wide,
-// same as the player path.
-func (s *Server) creatureEffectPlaySoundMusic(m *creatureMotion, eff wotlk.SpellEffect, hitTargets []uint64, reflected map[uint64]uint8, evaded map[uint64]bool, immune map[uint64]bool, missed map[uint64]uint8) {
+// session's helper, which carries the SoundEntries gate and the
+// 58730/58600 no-fly-zone warning.
+func (s *Server) creatureEffectPlaySoundMusic(m *creatureMotion, spellID uint32, eff wotlk.SpellEffect, hitTargets []uint64, reflected map[uint64]uint8, evaded map[uint64]bool, immune map[uint64]bool, missed map[uint64]uint8) {
 	if s == nil || m == nil {
 		return
 	}
@@ -10599,7 +10584,7 @@ func (s *Server) creatureEffectPlaySoundMusic(m *creatureMotion, eff wotlk.Spell
 		}
 		switch eff.Effect {
 		case spellEffectPlaySound:
-			targetSess.handleEffectPlaySound(eff, []uint64{guid})
+			targetSess.handleEffectPlaySound(spellID, eff, []uint64{guid})
 		case spellEffectPlayMusic:
 			targetSess.handleEffectPlayMusic(eff, []uint64{guid})
 		}
@@ -10676,8 +10661,7 @@ func (s *Server) creatureEffectTriggerMissile(ctx context.Context, m *creatureMo
 				guid = m.GUID
 			}
 			if eff.Effect == spellEffectTriggerMissileWithValue {
-				damage := eff.CalcValueForLevel(spell, uint32(m.Level))
-				damage = s.scaledEffectValue(spell, eff, uint32(m.Level), creatureIsPlayerControlled(m), damage)
+				damage := s.motionEffectValue(m, spell, eff)
 				s.castCreatureSpellInternalWithBasePoints(ctx, m, eff.TriggerSpell, guid, true, map[int]int32{0: damage, 1: damage, 2: damage}, nil, false, 0, 0)
 			} else {
 				s.castCreatureSpellInternal(ctx, m, eff.TriggerSpell, guid, true)
@@ -10692,8 +10676,7 @@ func (s *Server) creatureEffectTriggerMissile(ctx context.Context, m *creatureMo
 		launchTarget = m.GUID
 	}
 	if eff.Effect == spellEffectTriggerMissileWithValue {
-		damage := eff.CalcValueForLevel(spell, uint32(m.Level))
-		damage = s.scaledEffectValue(spell, eff, uint32(m.Level), creatureIsPlayerControlled(m), damage)
+		damage := s.motionEffectValue(m, spell, eff)
 		s.castCreatureSpellInternalWithBasePoints(ctx, m, eff.TriggerSpell, launchTarget, true, map[int]int32{0: damage, 1: damage, 2: damage}, nil, false, 0, 0)
 		return
 	}
@@ -10832,7 +10815,7 @@ func (s *Server) creatureEffectTalentSpecSelect(ctx context.Context, m *creature
 		if targetSess == nil || targetSess.player == nil {
 			continue
 		}
-		targetSess.activateSpec(ctx, uint8(eff.CalcValueForLevel(spell, uint32(m.Level))-1))
+		targetSess.activateSpec(ctx, uint8(s.motionEffectValue(m, spell, eff)-1))
 	}
 }
 
@@ -10907,7 +10890,7 @@ func (s *Server) creatureEffectTalentSpecCount(ctx context.Context, m *creatureM
 			guid = m.GUID
 		}
 		if targetSess := s.findSessionByGUID(guid); targetSess != nil && targetSess.player != nil {
-			targetSess.updateSpecCount(ctx, uint8(eff.CalcValueForLevel(spell, uint32(m.Level))))
+			targetSess.updateSpecCount(ctx, uint8(s.motionEffectValue(m, spell, eff)))
 		}
 	}
 }
@@ -11064,7 +11047,7 @@ func (s *Server) creatureEffectApplyAura(ctx context.Context, m *creatureMotion,
 				if prevent.defaultPrevented(i) {
 					continue
 				}
-				bp := s.scaledEffectValue(spell, eff, casterLevel(m), creatureIsPlayerControlled(m), eff.CalcValueForLevel(spell, casterLevel(m)))
+				bp := s.motionEffectValue(m, spell, eff)
 				// No non-negative clamp: a negative rolled value is a real
 				// amount (a slow), carried two's-complement into Amounts[i].
 				amount := uint32(bp)
@@ -11144,6 +11127,9 @@ func (s *Server) creatureEffectPersistentAreaAura(ctx context.Context, m *creatu
 	radius, radiusFound, err := s.Data.SpellRadius(persistent.RadiusIndex, casterLevel(m))
 	if err != nil || !radiusFound || radius <= 0 {
 		return
+	}
+	if modOwner := s.spellModOwnerSession(m.Map, m.InstanceID, m.GUID); modOwner != nil {
+		radius = float32(modOwner.applySpellModFloat(spell, spellModRadius, float64(radius)))
 	}
 	cx, cy, cz := m.X, m.Y, m.Z
 	if hasDest {
@@ -11507,7 +11493,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		if creatureImmuneToSpellEffect(s, targetKey, spell, i, stats, s.isTotemGUID(targetGUID), nil, true, s.creatureFriendlyToTarget(m, targetGUID)) {
 			continue
 		}
-		bp := s.scaledEffectValue(spell, eff, casterLevel(m), creatureIsPlayerControlled(m), eff.CalcValueForLevel(spell, casterLevel(m)))
+		bp := s.motionEffectValue(m, spell, eff)
 		amount := uint32(bp)
 		// AuraEffect::CalculateAmount (SpellAuraEffects.cpp:505-518):
 		// unit-aura periodic amounts bake the done leg at apply,
@@ -11525,16 +11511,16 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 	// creatures, DRTYPE_PLAYER on player-owned/ALL_DIMINISH targets,
 	// the taunt ladder on TAUNT_DIMINISH creatures
 	// (Unit::ApplyDiminishingToDuration, Unit.cpp:9036-9099).
-	// Persistent-area applications never preprocess. Positive follows
-	// the first surviving effect, the record's own positivity.
+	// Persistent-area applications never preprocess.
 	var drGroup DiminishingGroup
 	drPreprocessed := false
+	survivorMask := uint8(0)
+	for _, sv := range survivors {
+		survivorMask |= 1 << uint(sv.index)
+	}
+	positive, positiveHit := auraPositivity(spell, survivorMask, m.GUID != targetGUID && s.creatureFriendlyToTarget(m, targetGUID))
 	if len(survivors) > 0 && !persistentAreaAura {
-		positive := !isHarmfulAura(survivors[0].eff.Aura) && survivors[0].eff.ImplicitTargetA != 6
-		if isAreaEnemySpell(spell) {
-			positive = false
-		}
-		if !positive {
+		if !positiveHit {
 			drPreprocessed = true
 			var ok bool
 			drGroup, durationMs, ok = s.creatureDiminishingPreprocess(target, spell, durationMs, m.GUID, triggered)
@@ -11553,17 +11539,13 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 	// surviving effect, the record's own positivity. The creature cast
 	// path ran no fold at all.
 	if len(survivors) > 0 {
-		positive := !isHarmfulAura(survivors[0].eff.Aura) && survivors[0].eff.ImplicitTargetA != 6
-		if isAreaEnemySpell(spell) {
-			positive = false
-		}
 		mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
 		var total232 int32
 		for _, amount := range creatureAuraModifiersByMechanicMask(s, targetKey, spellAuraMechanicDurationMod, mechMask) {
 			total232 += amount
 		}
 		dispel := int32(spell.DispelType)
-		durationMs = applyModSpellDuration(durationMs, spell, positive,
+		durationMs = applyModSpellDuration(durationMs, spell, positiveHit,
 			total232,
 			creatureMaxNegativeAuraModifierByMechanicMask(s, targetKey, spellAuraMechanicDurationModNotStack, mechMask),
 			s.creatureAuraTypeSumByMisc(targetKey, spellAuraModDurationByDispel, dispel),
@@ -11628,7 +11610,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		if creatureImmuneToSpellEffect(s, targetKey, spell, i, stats, s.isTotemGUID(targetGUID), nil, true, s.creatureFriendlyToTarget(m, targetGUID)) {
 			continue
 		}
-		bp := s.scaledEffectValue(spell, eff, casterLevel(m), creatureIsPlayerControlled(m), eff.CalcValueForLevel(spell, casterLevel(m)))
+		bp := s.motionEffectValue(m, spell, eff)
 		// No non-negative clamp: a negative rolled value is a real amount
 		// (a slow), carried two's-complement into Amounts[i].
 		amount := uint32(bp)
@@ -11639,10 +11621,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 		if !persistentAreaAura {
 			amount = s.creaturePeriodicApplyDoneLegsSigned(ctx, m, spell, i, targetGUID, bp, amount)
 		}
-		positive := !isHarmfulAura(eff.Aura) && eff.ImplicitTargetA != 6
-		if isAreaEnemySpell(spell) {
-			positive = false
-		}
+		amount = uint32(s.crowdControlAmount(spell, eff, m.GUID, targetGUID, m.Map, m.InstanceID, int32(amount)))
 		s.auraMu.Lock()
 		if s.creatureAuras == nil {
 			s.creatureAuras = make(map[creatureAuraKey]map[uint32]struct{})
@@ -11790,6 +11769,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			s.syncCreatureLinkedAuraStacks(spell, targetKey, m.GUID, stackCount)
 			s.applyCreatureSpellAreaRows(targetKey, spell.ID)
 			s.propagateCreatureLinkedAuraStacks(ctx, spell, targetKey, m.GUID, stackCount)
+			s.applyAuraSpecificMods(ctx, spell, i, targetKey, targetKey.GUID, m.GUID, true)
 			// The merge re-arms the periodic tick the refresh stopped,
 			// the applyAuraToTarget creature-branch twin (spells.go:42598).
 			if resetPeriodic && existing.PeriodMs > 0 {
@@ -12025,6 +12005,7 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			}
 		}
 		s.applyCreatureSpellAreaRows(targetKey, spell.ID)
+		s.applyAuraSpecificMods(ctx, spell, i, targetKey, targetKey.GUID, m.GUID, false)
 		// SpellInfo::ApplyAllSpellImmunitiesTo dispel arms
 		// (SpellInfo.cpp:2860-2920): the creature-target twin of the player
 		// path's dispelAurasOnImmunityApply call — an immunity-granting aura
@@ -12303,9 +12284,9 @@ func (s *Server) creatureEffectSpellDamage(ctx context.Context, m *creatureMotio
 		if damage > 0 && !damageImmune {
 			takenBlockRan = true
 			damage = spellDamageBonusTakenEx(damage, spell, uint32(schoolMask), vs, m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, uint32(schoolMask)), 1.0, 0)
-			isHybridSpell := spell.SchoolMask&spellSchoolMaskNormal != 0 && spell.SchoolMask&0x7E != 0
+			isHybridSpell := spell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&
-				!isHybridSpell && spell.Attributes&spellAttr0CUIgnoreArmor == 0 {
+				!isHybridSpell && spell.AttributesCu&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), spell, true)
 				damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 			}
@@ -12616,8 +12597,8 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 			if damage > 0 {
 				damage = creatureSpellDamageBonusTakenEx(s, damage, spell, uint32(schoolMask), victimKey, m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, uint32(schoolMask)), 1.0, 0)
 			}
-			isHybrid := schoolMask&spellSchoolMaskNormal != 0 && schoolMask&0x7E != 0
-			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid && spell.Attributes&spellAttr0CUIgnoreArmor == 0 {
+			isHybrid := spell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
+			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 && !isHybrid && spell.AttributesCu&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(casterKey, s.liveCreatureArmor(victimKey, victim, float64(stats.Armor)), spell, true)
 				damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), attackerLevel, victimLevel, damage)
 			}
@@ -13640,7 +13621,7 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 		if len(eligible) == 0 {
 			continue
 		}
-		if !s.rollCreatureProcChanceEv(m.Map, m.InstanceID, aura.CasterGUID, entry, auraSpell, ev) {
+		if s.stealthProcPrevented(auraSpell, ev) || !s.rollCreatureProcChanceEv(m.Map, m.InstanceID, aura.CasterGUID, entry, auraSpell, ev) {
 			continue
 		}
 		// C++ PrepareProcToTrigger (SpellAuras.cpp:2032): a charge is taken
@@ -14331,7 +14312,7 @@ func (s *Server) fireCreatureAuraProcLoop(ctx context.Context, m *creatureMotion
 				s.creatureProcTriggerDamageAuraProc(ctx, m, aura, auraSpell, i, triggerTargetGUID)
 				continue
 			}
-			if eff.TriggerSpell == 0 {
+			if eff.TriggerSpell == 0 || !procAuraCastsTrigger(eff.Aura) {
 				// C++ HandleProcTriggerSpellAuraProc warns and returns when
 				// the effect carries no triggered spell
 				// (SpellAuraEffects.cpp:5654-5661).
@@ -14765,10 +14746,10 @@ func (s *Server) creatureProcTriggerDamageAuraProc(ctx context.Context, m *creat
 		// effIndex) before Taken.
 		damage = s.creatureSpellDamageBonusDone(ctx, m, auraSpell, damage, victimGUID, effIndex, false)
 		damage = spellDamageBonusTakenEx(damage, auraSpell, schoolMask, vs, m.GUID, casterIgnoreResistAmounts(s, m.Map, m.InstanceID, m.GUID, schoolMask), 1.0, 0)
-		isHybridSpell := auraSpell.SchoolMask&spellSchoolMaskNormal != 0 && auraSpell.SchoolMask&0x7E != 0
+		isHybridSpell := auraSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 		if !fixedDamage {
 			if damage > 0 && schoolMask&spellSchoolMaskNormal != 0 &&
-				!isHybridSpell && auraSpell.Attributes&spellAttr0CUIgnoreArmor == 0 {
+				!isHybridSpell && auraSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0 {
 				armor := s.creatureIgnoreTargetResistArmorForSpell(creatureAuraKeyForMotion(m), float64(vs.player.Armor), auraSpell, true)
 				damage = calcArmorReducedDamage(s.creatureBotArmorAfterPen(m, armor), uint8(maxUint32(m.Level, 1)), vs.player.Level, damage)
 			}
@@ -15322,7 +15303,7 @@ func (s *Server) creatureCharmPreCast(m *creatureMotion, spell wotlk.Spell, targ
 			if !charmAuraForHighLevel(eff.Aura) {
 				continue
 			}
-			if value := eff.CalcValueForLevel(spell, uint32(m.Level)); value != 0 && int32(ts.player.Level) > value {
+			if value := s.motionEffectValue(m, spell, eff); value != 0 && int32(ts.player.Level) > value {
 				return false
 			}
 		}
@@ -15345,7 +15326,7 @@ func (s *Server) creatureCharmPreCast(m *creatureMotion, spell wotlk.Spell, targ
 		if !charmAuraForHighLevel(eff.Aura) {
 			continue
 		}
-		if value := eff.CalcValueForLevel(spell, uint32(m.Level)); value != 0 && int32(tm.Level) > value {
+		if value := s.motionEffectValue(m, spell, eff); value != 0 && int32(tm.Level) > value {
 			return false
 		}
 	}
@@ -15377,7 +15358,7 @@ func (s *Server) checkEffectTargetCharmForMotion(spell wotlk.Spell, eff wotlk.Sp
 		return false
 	}
 	if m != nil {
-		if value := eff.CalcValueForLevel(spell, casterLevel(m)); value != 0 && int32(target.Level) > value {
+		if value := s.motionEffectValue(m, spell, eff); value != 0 && int32(target.Level) > value {
 			return false
 		}
 	}
@@ -15463,7 +15444,7 @@ func (s *Server) creatureAuraBouncedPreCast(m *creatureMotion, spell wotlk.Spell
 		if approximateMask&(1<<uint(i)) == 0 {
 			continue
 		}
-		value := eff.CalcValueForLevel(spell, uint32(m.Level))
+		value := s.motionEffectValue(m, spell, eff)
 		if modOwner != nil {
 			value = int32(modOwner.applyEffectModifiers(spell, i, float64(value)))
 		}
@@ -15668,11 +15649,13 @@ func (s *Server) pruneCreatureSpellCooldowns(m *creatureMotion, now time.Time) {
 // cast fizzles while the motion's spell-history map still holds the spell's
 // own cooldown end, or — unless ignoreCategoryCooldown (triggered casts via
 // IsIgnoringCooldowns, Spell.cpp:7506-7509) — its DBC category's end. The
-// PreventionType SILENCE school-lockout arm of IsReady has no creature model
-// (no interrupt school-lockout state) — documented no-bridge.
+// PreventionType SILENCE school-lockout arm of IsReady is creatureSchoolLocked.
 func (s *Server) creatureSpellHistoryReady(m *creatureMotion, spell wotlk.Spell, ignoreCategoryCooldown bool) bool {
 	if m == nil {
 		return true
+	}
+	if creatureSchoolLocked(m, spell) {
+		return false
 	}
 	now := time.Now()
 	s.pruneCreatureSpellCooldowns(m, now)
@@ -15812,30 +15795,29 @@ func (s *Server) startCreatureCooldownOnHold(m *creatureMotion, spell wotlk.Spel
 // sendCreatureCooldownEvent mirrors SpellHistory::SendCooldownEvent
 // (SpellHistory.cpp:364-392) for a creature owner: a different spell
 // holding this category's cooldown releases first, then the spell's
-// real finite cooldown starts. No packet for a wild creature; a
-// pet/guardian owner's player receives SMSG_COOLDOWN_EVENT
-// (SpellHistory sends to GetPlayerOwner). Spell mods have no
+// real finite cooldown starts. A creature with a player owner or charmer
+// releases that holder and sends both SMSG_COOLDOWN_EVENT packets; a wild
+// one only starts its own cooldown. Spell mods have no
 // creature model (recordCreatureSpellCooldown precedent).
 func (s *Server) sendCreatureCooldownEvent(m *creatureMotion, spell wotlk.Spell) {
 	if s == nil || m == nil {
 		return
 	}
-	if spell.Category != 0 {
-		for holderID, categoryID := range m.SpellCooldownCategories {
-			if categoryID == spell.Category && holderID != spell.ID {
-				if s.Data != nil {
-					if holder, found, err := s.Data.Spell(holderID); err == nil && found {
-						s.startCreatureRealCooldown(m, holder)
-					}
+	if owner := s.charmerOrOwnerSession(m); owner != nil {
+		s.pruneCreatureSpellCooldowns(m, time.Now())
+		if categoryEnd, held := m.SpellCategoryCooldowns[spell.Category]; held && spell.Category != 0 {
+			for holderID, categoryID := range m.SpellCooldownCategories {
+				if categoryID != spell.Category || holderID == spell.ID || !m.SpellCooldownCategoryEnds[holderID].Equal(categoryEnd) {
+					continue
+				}
+				_ = owner.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(m.GUID, holderID), true)
+				if holder, found, err := s.Data.Spell(holderID); err == nil && found {
+					s.startCreatureRealCooldown(m, holder)
 				}
 				break
 			}
 		}
-	}
-	if m.OwnerGUID != 0 {
-		if owner := s.findSessionByGUID(m.OwnerGUID); owner != nil {
-			_ = owner.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(m.GUID, spell.ID), true)
-		}
+		_ = owner.write(uint16(protocol.OpcodeSMSG_COOLDOWN_EVENT), buildCooldownEvent(m.GUID, spell.ID), true)
 	}
 	s.startCreatureRealCooldown(m, spell)
 }

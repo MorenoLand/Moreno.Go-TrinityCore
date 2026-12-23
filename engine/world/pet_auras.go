@@ -127,7 +127,7 @@ func (s *session) castOwnerPetAuraSource(ctx context.Context, key ownerPetAuraKe
 		return false
 	}
 	effect := auraSpell.Effects[effectIndex]
-	amount := ResolveOwnerPetAuraAmount(auraSpellID, uint8(effectIndex), effect.CalcValueForLevel(auraSpell, uint32(motion.Level)), source.Damage, motion.Stats)
+	amount := ResolveOwnerPetAuraAmount(auraSpellID, uint8(effectIndex), s.server.motionEffectValue(motion, auraSpell, effect), source.Damage, motion.Stats)
 	var durationMs uint32
 	if auraSpell.DurationIndex > 0 {
 		if duration, ok, err := s.server.Data.SpellDuration(auraSpell.DurationIndex, motion.Level); err == nil && ok && duration > 0 && uint64(duration) <= uint64(^uint32(0)) {

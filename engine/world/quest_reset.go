@@ -92,7 +92,7 @@ func (s *Server) resetWeeklyQuests(ctx context.Context, now time.Time) time.Time
 		sess.player.WeeklyQuests = make(map[uint32]struct{})
 	}
 	s.changeQuestPools(ctx, questPoolWeekly)
-	next := nextWeeklyQuestResetTime(now, s.questResetTimeHour())
+	next := nextWeeklyQuestResetTime(now, s.questResetTimeHour(), int(s.Config.WeeklyQuestResetWDay))
 	if s != nil {
 		s.setWorldState(ctx, worldStateWeeklyQuestResetTime, uint64(next.Unix()))
 	}

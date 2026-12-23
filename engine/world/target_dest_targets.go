@@ -437,7 +437,8 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 		}
 		return s.finalizeSrcTarget(spell, target, target.Flags&protocol.SpellTargetFlagSourceLocation != 0), snapshots, 0
 	}
-	x, y, z := s.player.X, s.player.Y, s.player.Z
+	casterX, casterY, casterZ, casterO := s.castPosition(ctx)
+	x, y, z := casterX, casterY, casterZ
 	packetHasDst := target.Flags&protocol.SpellTargetFlagDestLocation != 0
 	packetHasSrc := target.Flags&protocol.SpellTargetFlagSourceLocation != 0
 	// Spell::InitExplicitTargets (Spell.cpp:716): when the mask needs no
@@ -557,7 +558,7 @@ func (s *session) resolveImplicitSpellDestinationWithSnapshots(ctx context.Conte
 				modRadius := func(r float32) float32 {
 					return float32(s.applySpellModFloat(spell, spellModRadius, float64(r)))
 				}
-				x, y, z = resolveCasterDestPosition(s.server, newPlayerPathSource(s), s.server.Data, targetType, eff.RadiusIndex, uint32(s.player.Level), s.player.X, s.player.Y, s.player.Z, s.player.Orientation, combatReach, modRadius)
+				x, y, z = resolveCasterDestPosition(s.server, newPlayerPathSource(s), s.server.Data, targetType, eff.RadiusIndex, uint32(s.player.Level), casterX, casterY, casterZ, casterO, combatReach, modRadius)
 				hasDst = true
 				destOp = destOpReset
 				// SpellScript OnDestinationTargetSelect RelocateOffset

@@ -98,6 +98,8 @@ type tempSummonOrigin struct {
 	// TempSummon::InitSummon, so no JustSummoned/IsSummonedBy
 	// (Lua ev19/ev22, SmartAI 17/54) fires for it.
 	SuppressSummonHooks bool
+	// InitStats runs TempSummon::InitStats and later stat setup on the new summon before observers see it. motionMu is not held.
+	InitStats func(summoned *creatureMotion)
 }
 
 // summonOriginFromMotion snapshots a creature summoner under motionMu.
@@ -269,6 +271,12 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 		summoned.PhaseMask = origin.Phase
 	}
 	spawn.PhaseMask = summoned.PhaseMask
+	if origin.InitStats != nil {
+		origin.InitStats(summoned)
+		s.motionMu.Lock()
+		spawn.Level, spawn.Health, spawn.MaxHealth, spawn.Mana, spawn.AttackTime, spawn.Model = summoned.Level, summoned.Health, summoned.MaxHealth, summoned.Mana, summoned.AttackTime, summoned.DisplayID
+		s.motionMu.Unlock()
+	}
 	// Re-create the object client-side: the create block goes to the
 	// creature's visibility set (WorldObject::BuildUpdate fans out "for
 	// all visible players", Object.cpp:3620; C++ AddToWorld itself sends
@@ -815,6 +823,7 @@ func (s *Server) despawnCreatureMotionFull(ctx context.Context, mapID, instanceI
 			os.sendPlayerUpdate()
 		}
 	}
+	s.releaseGuardian(ctx, m)
 	if isTotem {
 		s.cascadeTotemMinions(ctx, mapID, instanceID, ownerGUID, guid, m.Entry)
 		s.unregisterCreatureTotemGUID(guid)
@@ -1713,7 +1722,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			targetGUID := chatTargetArg(args, 1)
 			s.motionMu.Lock()
 			mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
-			name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), motion.DisplayGender
+			name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), s.motionGender(motion)
 			s.motionMu.Unlock()
 			s.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
 				receiverName, writeReceiverName := s.monsterChatReceiver(ctx, mapID, instanceID, targetGUID, locale)
@@ -1752,7 +1761,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 			}
 		}
 		s.motionMu.Lock()
-		name, entry, gender := motion.Name, motion.Entry, motion.DisplayGender
+		name, entry, gender := motion.Name, motion.Entry, s.motionGender(motion)
 		s.motionMu.Unlock()
 		packet := protocol.BuildMonsterChatMessageTo(chatType, languageUniversal, state.GUID, s.creatureNameForLocale(ctx, entry, name, receiver.locale), receiverGUID, "", false, s.broadcastTextGetText(ctx, textID, row, receiver.locale, gender))
 		return nil, receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
@@ -4869,8 +4878,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		updates := map[int]uint32{}
 		// UNIT_FIELD_BYTES_0 power-type byte (Unit.cpp:5528): broadcast
 		// it, or nearby clients keep the old power-bar type until
-		// recreate. Race/gender read 0 for creatures (pet precedent).
-		updates[unitFieldBytes0] = motion.UnitClass<<8 | powerType<<24
+		// recreate. Race reads 0 for creatures.
+		updates[unitFieldBytes0] = motion.UnitClass<<8 | uint32(s.motionGender(motion))<<16 | powerType<<24
 		switch powerType {
 		case 3: // POWER_ENERGY
 			motion.MaxPowers[powerType] = 100
@@ -7389,10 +7398,10 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// change; a SetNativeDisplayId override replaces it without
 	// touching the live display, as C++ SetUInt32Value does.
 	// GetGender is Unit::GetGender (Unit.h:853): the display-model
-	// gender byte SetDisplayId folds in; 0 until a morph sets it.
+	// gender byte SetDisplayId folds in.
 	methods["GetGender"] = func(_ context.Context, _ []any) ([]any, error) {
 		s.motionMu.Lock()
-		gender := motion.DisplayGender
+		gender := s.motionGender(motion)
 		s.motionMu.Unlock()
 		return []any{gender}, nil
 	}
@@ -10182,13 +10191,6 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	motion.CreatureType = stats.CreatureType
 	motion.MoveFlight = stats.MoveFlight
 	motion.MoveRooted = stats.MoveRooted
-	// Creature::LoadTemplateRoot (Creature.cpp:1845-1848, via UpdateEntry
-	// :642): a rooted movement template roots the creature — apply-only,
-	// a non-rooted template never clears a live root. setControlledCreature
-	// stops the spline and sends the root packet for the live transform.
-	if stats.MoveRooted {
-		s.setControlledCreature(motion, true, unitStateRoot)
-	}
 	motion.CanFly = stats.CanFly
 	motion.MechanicImmuneMask = stats.MechanicImmuneMask
 	motion.MoveGround = stats.MoveGround
@@ -10231,6 +10233,7 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 		motion.Resistances = stats.Resistances
 		motion.MinDamage = stats.MinDamage
 		motion.MaxDamage = stats.MaxDamage
+		motion.WeaponMinDamage, motion.WeaponMaxDamage, motion.AttackPower, motion.AttackPowerDamage = stats.WeaponMinDamage, stats.WeaponMaxDamage, stats.AttackPower, stats.AttackPowerDamage
 		motion.MeleeDamageSchoolOverride = 0
 		// CreateMana for every class; paladin/mage also take the
 		// max-mana field at full power (Creature.cpp:1519-1530).
@@ -10285,7 +10288,7 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 	newMaxHealth := motion.MaxHealth
 	newArmor := motion.Armor
 	newResistances := motion.Resistances
-	newBytes0 := motion.UnitClass<<8 | uint32(motion.DisplayGender)<<16 | motion.PowerType<<24
+	newBytes0 := motion.UnitClass<<8 | uint32(s.motionGender(motion))<<16 | motion.PowerType<<24
 	newBytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
 	isGuardian := motion.IsGuardian
 	newCombatReach := motion.CombatReach
@@ -10389,6 +10392,14 @@ func (s *Server) seatCreatureEntry(ctx context.Context, motion *creatureMotion, 
 		}
 		motion.VirtualItems = virtualItems
 		motion.VirtualItemsKnown = true
+	}
+	// Creature::LoadTemplateRoot (Creature.cpp:1845-1848, via UpdateEntry
+	// :642): a rooted movement template roots the creature — apply-only,
+	// a non-rooted template never clears a live root. setControlledCreature
+	// stops the spline and sends the root packet for the live transform,
+	// and takes motionMu itself.
+	if stats.MoveRooted {
+		s.setControlledCreature(motion, true, unitStateRoot)
 	}
 	s.broadcastCreatureValuesUpdateInInstance(mapID, instanceID, guid, fields)
 	return true

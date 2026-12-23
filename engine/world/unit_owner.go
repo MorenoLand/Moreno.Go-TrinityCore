@@ -3,6 +3,8 @@ package world
 import (
 	"context"
 	"math"
+
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 const unitFieldCharmedBy = 12 // UNIT_FIELD_CHARMEDBY (UpdateFields.h)
@@ -109,6 +111,7 @@ func (s *Server) creatureOwnerNotifyFields(motion *creatureMotion) map[int]uint3
 		minDmg, maxDmg = s.petPhysicalDamageRange(s.playerSessionForGUID(motion.OwnerGUID), motion)
 	} else {
 		key := creatureAuraKeyForMotion(motion)
+		minDmg, maxDmg = s.creatureDamageRange(context.Background(), motion, protocol.BaseAttack)
 		flat := float64(s.creatureAuraDamageDoneFlat(key))
 		pct := s.creatureAuraDamageDonePct(key)
 		if mp := motion.DamageMainhandPct; mp != 0 && mp != 1.0 {
@@ -223,7 +226,7 @@ func (s *session) playerOwnerNotifyFields(owner uint64) map[int]uint32 {
 		unitFieldPetNextLevelExp:       0,
 		unitFieldDynamicFlags:          dynFlags,
 		unitFieldNPCFlags:              0,
-		unitFieldBaseHealth:            maxUint32(state.MaxHealth, 1),
+		unitFieldBaseHealth:            state.createHealth(),
 		unitFieldAttackPower:           uint32(apBase),
 		unitFieldAttackPowerMods:       uint32(apMods),
 		unitFieldRangedAttackPower:     uint32(rapBase),

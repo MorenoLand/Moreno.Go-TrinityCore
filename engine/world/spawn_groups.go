@@ -145,37 +145,26 @@ func (s *Server) ensureSpawnGroups(ctx context.Context, db *sql.DB) error {
 	groupMembers := make(map[uint32][]spawnGroupMember)
 	memberGroup := make(map[spawnGroupMemberKey]uint32)
 	groupMapKnown := make(map[uint32]bool)
-	mrows, err := db.QueryContext(ctx, "SELECT groupId, spawnType, spawnId FROM spawn_group ORDER BY groupId, spawnType, spawnId")
-	if err != nil {
-		if !missingTable(err) {
-			return err
-		}
-	} else {
-		for mrows.Next() {
-			var groupID uint32
-			var spawnType uint8
-			var spawnID uint32
-			if err := mrows.Scan(&groupID, &spawnType, &spawnID); err != nil {
+	for _, source := range []struct {
+		spawnType uint8
+		table     string
+	}{{spawnTypeCreature, "creature"}, {spawnTypeGameObject, "gameobject"}} {
+		spawnType := source.spawnType
+		mrows, err := db.QueryContext(ctx, "SELECT sg.groupId, sg.spawnId, d.map, d.id, d.position_x, d.position_y, d.position_z, d.phaseMask FROM spawn_group AS sg JOIN "+source.table+" AS d ON d.guid = sg.spawnId WHERE sg.spawnType = ? ORDER BY sg.groupId, sg.spawnId", spawnType)
+		if err != nil {
+			if missingTable(err) {
 				continue
 			}
-			if spawnType != spawnTypeCreature && spawnType != spawnTypeGameObject {
+			return err
+		}
+		for mrows.Next() {
+			var groupID, spawnID, rowMap uint32
+			var member spawnGroupMember
+			if err := mrows.Scan(&groupID, &spawnID, &rowMap, &member.Entry, &member.X, &member.Y, &member.Z, &member.PhaseMask); err != nil {
 				continue
 			}
 			tmpl, ok := templates[groupID]
 			if !ok {
-				continue
-			}
-			var member spawnGroupMember
-			var rowMap uint32
-			var scanErr error
-			if spawnType == spawnTypeCreature {
-				scanErr = db.QueryRowContext(ctx, "SELECT map, id, position_x, position_y, position_z, phaseMask FROM creature WHERE guid = ?", spawnID).
-					Scan(&rowMap, &member.Entry, &member.X, &member.Y, &member.Z, &member.PhaseMask)
-			} else {
-				scanErr = db.QueryRowContext(ctx, "SELECT map, id, position_x, position_y, position_z, phaseMask FROM gameobject WHERE guid = ?", spawnID).
-					Scan(&rowMap, &member.Entry, &member.X, &member.Y, &member.Z, &member.PhaseMask)
-			}
-			if scanErr != nil {
 				continue
 			}
 			memberKey := spawnGroupMemberKey{Type: spawnType, SpawnID: spawnID}

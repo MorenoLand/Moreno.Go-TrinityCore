@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -116,6 +117,8 @@ type areaAuraState struct {
 	nextTargetMapPass time.Time
 	effects           []areaAuraEffect
 	holders           map[uint64]struct{}
+	holdersMu         sync.Mutex
+	ownerKeeps        bool // the owner carries non-area effects of the aura, which stay when it is no area target
 }
 
 // areaAuraOwnerGUID mirrors Unit::GetCharmerOrOwner (Unit.h): the
@@ -165,7 +168,7 @@ func (s *Server) areaAuraInRaidWith(caster *creatureMotion, targetGUID uint64) b
 // (SpellAuras.cpp:700-701) excludes flying targets, not UnitAura.
 func (s *Server) areaAuraFillTargets(ctx context.Context, state *areaAuraState, caster *creatureMotion) map[uint64]uint8 {
 	targets := make(map[uint64]uint8)
-	if s == nil || state == nil || caster == nil {
+	if s == nil || state == nil || caster == nil || s.creatureIsIsolated(creatureAuraKeyForMotion(caster)) {
 		return targets
 	}
 	spell := state.spell
@@ -312,7 +315,7 @@ func (s *Server) playerAreaAuraInRaidWith(caster *session, targetGUID uint64) bo
 // which excludes them for ENEMY only.
 func (s *Server) areaAuraFillTargetsForPlayer(ctx context.Context, state *areaAuraState, caster *session) map[uint64]uint8 {
 	targets := make(map[uint64]uint8)
-	if s == nil || state == nil || caster == nil || caster.player == nil {
+	if s == nil || state == nil || caster == nil || caster.player == nil || caster.playerIsIsolated() {
 		return targets
 	}
 	spell := state.spell
@@ -504,6 +507,9 @@ func (s *Server) applyAreaAuraToHolder(ctx context.Context, state *areaAuraState
 	if !s.fireAuraCheckAreaTarget(ctx, state.key.spellID, state.key.casterGUID, state.mapID, state.instanceID, holderGUID) {
 		return false
 	}
+	if s.areaAuraBlocked(state, casterLevel(caster), holderGUID) {
+		return false
+	}
 	if vs := s.findSessionByGUID(holderGUID); vs != nil && vs.player != nil {
 		// The fan-out mask is the area bits only; the union with the
 		// holder's existing same-caster bits keeps a mixed spell's
@@ -537,6 +543,9 @@ func (s *Server) applyPlayerAreaAuraToHolder(ctx context.Context, state *areaAur
 		return false
 	}
 	if !s.fireAuraCheckAreaTarget(ctx, state.key.spellID, state.key.casterGUID, state.mapID, state.instanceID, holderGUID) {
+		return false
+	}
+	if s.areaAuraBlocked(state, uint32(caster.player.Level), holderGUID) {
 		return false
 	}
 	if vs := s.findSessionByGUID(holderGUID); vs != nil && vs.player != nil {
@@ -580,44 +589,18 @@ func (s *session) registerPlayerAreaAura(ctx context.Context, spell wotlk.Spell,
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil || !spellHasAreaAuraEffect(spell) {
 		return
 	}
-	now := time.Now()
-	state := &areaAuraState{
-		key:               areaAuraKey{casterGUID: s.playerGUID, spellID: spell.ID},
-		spell:             spell,
-		mapID:             s.player.Map,
-		instanceID:        s.player.InstanceID,
-		durationMs:        durationMs,
-		nextTargetMapPass: now.Add(dynobjTargetMapInterval),
-		holders:           make(map[uint64]struct{}),
-	}
-	if durationMs > 0 {
-		state.expiresAt = now.Add(time.Duration(durationMs) * time.Millisecond)
-	}
 	level := uint32(s.player.Level)
-	for i, eff := range spell.Effects {
-		if eff.Aura == 0 {
-			continue
-		}
-		selection, ok := areaAuraSelectionForEffect(eff.Effect)
-		if !ok {
-			continue
-		}
-		// SpellAuras.cpp:2684: radius = Effects[effIndex].CalcRadius(ref) —
-		// same zero-radius rule as the creature twin (no max-range
-		// fallback in FillTargetMap).
-		radius, _, _ := s.server.Data.SpellRadius(eff.RadiusIndex, level)
-		if radius < 0 {
-			radius = 0
-		}
-		state.effects = append(state.effects, areaAuraEffect{index: i, effect: eff, selection: selection, radius: radius})
-	}
-	if len(state.effects) == 0 {
+	// SpellAuras.cpp:2684: radius = Effects[effIndex].CalcRadius(ref) —
+	// same zero-radius rule as the creature twin (no max-range
+	// fallback in FillTargetMap).
+	state := s.server.newAreaAuraState(spell, s.playerGUID, s.player.Map, s.player.InstanceID, durationMs, level)
+	if state == nil || !s.server.claimAreaAuraOwner(state, level) {
 		return
 	}
 	s.server.objectsMu.Lock()
 	if old := s.server.areaAuras[state.key]; old != nil {
-		for holderGUID := range old.holders {
-			state.holders[holderGUID] = struct{}{}
+		for _, holderGUID := range old.holderGUIDs() {
+			state.hold(holderGUID)
 		}
 	}
 	if s.server.areaAuras == nil {
@@ -627,9 +610,10 @@ func (s *session) registerPlayerAreaAura(ctx context.Context, spell wotlk.Spell,
 	s.server.objectsMu.Unlock()
 	for guid, mask := range s.server.areaAuraFillTargetsForPlayer(ctx, state, s) {
 		if s.server.applyPlayerAreaAuraToHolder(ctx, state, s, guid, mask) {
-			state.holders[guid] = struct{}{}
+			state.hold(guid)
 		}
 	}
+	state.ownerKeeps = s.server.areaAuraOwnerKeeps(state)
 }
 
 // registerCreatureAreaAura creates the caster-owned area aura at cast
@@ -647,48 +631,22 @@ func (s *Server) registerCreatureAreaAura(ctx context.Context, m *creatureMotion
 	if s == nil || m == nil || s.Data == nil || !spellHasAreaAuraEffect(spell) {
 		return
 	}
-	now := time.Now()
-	state := &areaAuraState{
-		key:               areaAuraKey{casterGUID: m.GUID, spellID: spell.ID},
-		spell:             spell,
-		mapID:             m.Map,
-		instanceID:        m.InstanceID,
-		durationMs:        durationMs,
-		nextTargetMapPass: now.Add(dynobjTargetMapInterval),
-		holders:           make(map[uint64]struct{}),
-	}
-	if durationMs > 0 {
-		state.expiresAt = now.Add(time.Duration(durationMs) * time.Millisecond)
-	}
+	// SpellAuras.cpp:2684: radius = Effects[effIndex].CalcRadius(ref).
+	// CalcRadius returns 0 with no RadiusEntry (SpellInfo.cpp:551),
+	// and FillTargetMap has NO max-range fallback (that workaround
+	// lives in the spell-targeting selectors, Spell.cpp:1194/1284,
+	// not here) — so a missing/zero radius is kept as 0, and the
+	// pass below selects only distance-0 units (the caster itself),
+	// exactly as the C++ radius-0 search does.
 	level := casterLevel(m)
-	for i, eff := range spell.Effects {
-		if eff.Aura == 0 {
-			continue
-		}
-		selection, ok := areaAuraSelectionForEffect(eff.Effect)
-		if !ok {
-			continue
-		}
-		// SpellAuras.cpp:2684: radius = Effects[effIndex].CalcRadius(ref).
-		// CalcRadius returns 0 with no RadiusEntry (SpellInfo.cpp:551),
-		// and FillTargetMap has NO max-range fallback (that workaround
-		// lives in the spell-targeting selectors, Spell.cpp:1194/1284,
-		// not here) — so a missing/zero radius is kept as 0, and the
-		// pass below selects only distance-0 units (the caster itself),
-		// exactly as the C++ radius-0 search does.
-		radius, _, _ := s.Data.SpellRadius(eff.RadiusIndex, level)
-		if radius < 0 {
-			radius = 0
-		}
-		state.effects = append(state.effects, areaAuraEffect{index: i, effect: eff, selection: selection, radius: radius})
-	}
-	if len(state.effects) == 0 {
+	state := s.newAreaAuraState(spell, m.GUID, m.Map, m.InstanceID, durationMs, level)
+	if state == nil || !s.claimAreaAuraOwner(state, level) {
 		return
 	}
 	s.objectsMu.Lock()
 	if old := s.areaAuras[state.key]; old != nil {
-		for holderGUID := range old.holders {
-			state.holders[holderGUID] = struct{}{}
+		for _, holderGUID := range old.holderGUIDs() {
+			state.hold(holderGUID)
 		}
 	}
 	if s.areaAuras == nil {
@@ -702,9 +660,10 @@ func (s *Server) registerCreatureAreaAura(ctx context.Context, m *creatureMotion
 	// pass, which must not refresh durations every pass.
 	for guid, mask := range s.areaAuraFillTargets(ctx, state, m) {
 		if s.applyAreaAuraToHolder(ctx, state, m, guid, mask) {
-			state.holders[guid] = struct{}{}
+			state.hold(guid)
 		}
 	}
+	state.ownerKeeps = s.areaAuraOwnerKeeps(state)
 }
 
 // updateAreaAuras runs the 500ms target-map pass for every live caster-owned
@@ -714,12 +673,13 @@ func (s *Server) registerCreatureAreaAura(ctx context.Context, m *creatureMotion
 // despawned or logged-out caster does the same (the C++ aura dies with its
 // owner). Leavers are stripped, joiners applied, and holders failing
 // CanBeAppliedOn are removed now and re-applied on a later pass when they pass
-// again. Player casters resolve through their session (a map/instance change
-// reads as the caster leaving, like a despawned creature).
+// again. Player casters resolve through their session and keep the aura across
+// a map/instance change.
 func (s *Server) updateAreaAuras(ctx context.Context, now time.Time) {
 	if s == nil {
 		return
 	}
+	s.adoptAreaAuras(ctx, now)
 	s.objectsMu.Lock()
 	var due []*areaAuraState
 	for _, state := range s.areaAuras {
@@ -737,22 +697,17 @@ func (s *Server) updateAreaAuras(ctx context.Context, now time.Time) {
 		caster := s.findCreatureMotion(state.mapID, state.instanceID, state.key.casterGUID)
 		var casterSess *session
 		if caster == nil {
-			if cs := s.findSessionByGUID(state.key.casterGUID); cs != nil && cs.player != nil && cs.player.Map == state.mapID && cs.player.InstanceID == state.instanceID {
+			if cs := s.findSessionByGUID(state.key.casterGUID); cs != nil && cs.player != nil {
 				casterSess = cs
+				s.moveAreaAura(state, cs.player.Map, cs.player.InstanceID)
 			}
 		}
 		expired := !state.expiresAt.IsZero() && !now.Before(state.expiresAt)
 		casterGone := caster == nil && casterSess == nil
-		casterDead := (caster != nil && caster.Health == 0) || (casterSess != nil && casterSess.player.Health == 0)
-		if casterGone || casterDead || expired {
-			for holderGUID := range state.holders {
-				s.expireAreaAuraHolder(state, holderGUID)
-			}
-			s.objectsMu.Lock()
-			if cur := s.areaAuras[state.key]; cur == state {
-				delete(s.areaAuras, state.key)
-			}
-			s.objectsMu.Unlock()
+		casterDead := (caster != nil && caster.Health == 0) || (casterSess != nil && casterSess.player.Health == 0 && state.spell.Attributes&spellAttr0Passive == 0 && state.spell.AttributesEx3&spellAttr3DeathPersistent == 0)
+		ownerLost := (state.ownerKeeps || state.holds(state.key.casterGUID)) && !s.areaAuraOwned(state)
+		if casterGone || casterDead || expired || ownerLost {
+			s.endAreaAura(state)
 			continue
 		}
 		var inRadius map[uint64]uint8
@@ -761,28 +716,25 @@ func (s *Server) updateAreaAuras(ctx context.Context, now time.Time) {
 		} else {
 			inRadius = s.areaAuraFillTargetsForPlayer(ctx, state, casterSess)
 		}
-		for holderGUID := range state.holders {
-			if _, ok := inRadius[holderGUID]; !ok {
-				s.expireAreaAuraHolder(state, holderGUID)
-				delete(state.holders, holderGUID)
+		for _, holderGUID := range state.holderGUIDs() {
+			_, selected := inRadius[holderGUID]
+			if selected && s.fireAuraCheckAreaTarget(ctx, state.key.spellID, state.key.casterGUID, state.mapID, state.instanceID, holderGUID) {
 				continue
 			}
-			if !s.fireAuraCheckAreaTarget(ctx, state.key.spellID, state.key.casterGUID, state.mapID, state.instanceID, holderGUID) {
+			if !state.ownerKeeps || holderGUID != state.key.casterGUID {
 				s.expireAreaAuraHolder(state, holderGUID)
-				delete(state.holders, holderGUID)
 			}
+			state.drop(holderGUID)
 		}
 		for guid, mask := range inRadius {
-			if _, ok := state.holders[guid]; ok {
-				continue
-			}
 			if s.areaAuraPresent(state, guid) {
 				// Cast-time holder adopted without re-applying: a
 				// re-apply would refresh its duration every pass
 				// (the updateCreatureDynobjTargetMap twin).
-				state.holders[guid] = struct{}{}
+				state.hold(guid)
 				continue
 			}
+			state.drop(guid)
 			applied := false
 			if caster != nil {
 				applied = s.applyAreaAuraToHolder(ctx, state, caster, guid, mask)
@@ -790,7 +742,7 @@ func (s *Server) updateAreaAuras(ctx context.Context, now time.Time) {
 				applied = s.applyPlayerAreaAuraToHolder(ctx, state, casterSess, guid, mask)
 			}
 			if applied {
-				state.holders[guid] = struct{}{}
+				state.hold(guid)
 			}
 		}
 	}

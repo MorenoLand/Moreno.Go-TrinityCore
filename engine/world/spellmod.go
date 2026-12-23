@@ -245,6 +245,7 @@ func (s *session) addSpellMods(aura *activeAura) {
 	if err != nil || !found {
 		return
 	}
+	defer s.trackPassiveAmounts(aura.SpellID)()
 	s.castMu.Lock()
 	var frames []spellModFrame
 	for index, effect := range sp.Effects {
@@ -379,6 +380,7 @@ func (s *session) dropSpellModsMatching(pred func(*spellModifier) bool) {
 // modifier's own removal, matching C++'s send-before-erase order per effect
 // (Player.cpp:21408-21412).
 func (s *session) dropSpellMods(spellID uint32) {
+	defer s.trackPassiveAmounts(spellID)()
 	s.dropSpellModsMatching(func(m *spellModifier) bool {
 		return m != nil && m.owner != nil && m.owner.SpellID == spellID
 	})
@@ -395,6 +397,7 @@ func (s *session) dropSpellModsForAura(aura *activeAura) {
 	if s == nil || aura == nil {
 		return
 	}
+	defer s.trackPassiveAmounts(aura.SpellID)()
 	s.dropSpellModsMatching(func(m *spellModifier) bool {
 		return m != nil && m.owner == aura
 	})
@@ -461,8 +464,7 @@ func (s *session) spellModAffectsSpell(modSpellID uint32, mask [3]uint32, op uin
 // (Player.cpp:21309-21370): it folds the registered flat and pct modifiers
 // affecting spell into basevalue as (basevalue + totalFlat) * totalMul,
 // truncated back to int32. Mods from charge-using auras take the
-// charged-mod slot (highest Priority wins in C++; wotlk.Spell has no
-// Priority field, so the first one wins — noted). The taking-spell redirect
+// charged-mod slot (highest Priority wins). The taking-spell redirect
 // (Player.cpp:21349-21350) is modeled by spellModTakingCurrent: when a cast
 // holds the taking window, applied mods register on its context
 // (ApplyModToSpell, Player.cpp:21415-21426). The nil-spell semantics are
@@ -520,9 +522,7 @@ func (s *session) applySpellModNoTakingFloatLocked(spell wotlk.Spell, op uint8, 
 			continue
 		}
 		if m.usesCharges {
-			// Highest Priority wins in C++; wotlk.Spell has no Priority
-			// field, so the first one wins — same as spellModTotals.
-			if charged == nil {
+			if charged == nil || s.spellPriority(charged.spellID) < s.spellPriority(m.spellID) {
 				charged = m
 			}
 			continue
@@ -572,6 +572,15 @@ func (s *session) applySpellModFloat(spell wotlk.Spell, op uint8, basevalue floa
 	}
 	totalFlat, totalMul := s.spellModTotals(spell, op, basevalue >= 10000)
 	return (basevalue + float64(totalFlat)) * totalMul
+}
+
+// spellPriority ranks the charged modifiers competing for one slot (Player.cpp:21350-21357).
+func (s *session) spellPriority(spellID uint32) uint32 {
+	spell, found, err := s.server.Data.Spell(spellID)
+	if err != nil || !found {
+		return 0
+	}
+	return spell.Priority
 }
 
 // spellModTotals runs the modifier fold of Player::ApplySpellMod
@@ -654,7 +663,7 @@ func (s *session) spellModTotals(spell wotlk.Spell, op uint8, instantBaseOK bool
 			continue
 		}
 		if c.usesCharges {
-			if charged == nil {
+			if charged == nil || s.spellPriority(charged.spellID) < s.spellPriority(c.spellID) {
 				charged = c
 			}
 			continue

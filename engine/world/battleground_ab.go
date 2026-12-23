@@ -3,7 +3,6 @@ package world
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -146,7 +145,7 @@ type abNodeState struct {
 }
 
 type abBattlegroundState struct {
-	mu                   sync.Mutex
+	mu                   bgMutex
 	MapID                uint32
 	AllianceResources    uint32
 	HordeResources       uint32
@@ -483,7 +482,7 @@ func (s *Server) clickABNode(ab *abBattlegroundState, nodeID uint32, sess *sessi
 		s.announceABAssault(ab.MapID, sess.player.Name, nodeID, team)
 		// BattlegroundAB::UpdatePlayerScore(SCORE_BASES_ASSAULTED)
 		// (BattlegroundAB.cpp:226) -> AB_OBJECTIVE_ASSAULT_BASE.
-		s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase)
+		ab.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase) })
 		s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesAssaulted++ })
 
 	case ABNodeStateControlledAlliance:
@@ -501,7 +500,7 @@ func (s *Server) clickABNode(ab *abBattlegroundState, nodeID uint32, sess *sessi
 			s.announceABAssault(ab.MapID, sess.player.Name, nodeID, team)
 			// BattlegroundAB::UpdatePlayerScore(SCORE_BASES_ASSAULTED)
 			// (BattlegroundAB.cpp:297) -> AB_OBJECTIVE_ASSAULT_BASE.
-			s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase)
+			ab.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase) })
 			s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesAssaulted++ })
 		}
 
@@ -520,7 +519,7 @@ func (s *Server) clickABNode(ab *abBattlegroundState, nodeID uint32, sess *sessi
 			s.announceABAssault(ab.MapID, sess.player.Name, nodeID, team)
 			// BattlegroundAB::UpdatePlayerScore(SCORE_BASES_ASSAULTED)
 			// (BattlegroundAB.cpp:297) -> AB_OBJECTIVE_ASSAULT_BASE.
-			s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase)
+			ab.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase) })
 			s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesAssaulted++ })
 		}
 
@@ -541,7 +540,7 @@ func (s *Server) clickABNode(ab *abBattlegroundState, nodeID uint32, sess *sessi
 				s.announceABDefended(ab.MapID, sess.player.Name, nodeID, team)
 				// BattlegroundAB::UpdatePlayerScore(SCORE_BASES_DEFENDED)
 				// (BattlegroundAB.cpp:262) -> AB_OBJECTIVE_DEFEND_BASE.
-				s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveDefendBase)
+				ab.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveDefendBase) })
 				s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesDefended++ })
 			} else {
 				// Re-contested for Alliance
@@ -552,7 +551,7 @@ func (s *Server) clickABNode(ab *abBattlegroundState, nodeID uint32, sess *sessi
 				s.announceABAssault(ab.MapID, sess.player.Name, nodeID, team)
 				// BattlegroundAB::UpdatePlayerScore(SCORE_BASES_ASSAULTED)
 				// (BattlegroundAB.cpp:244) -> AB_OBJECTIVE_ASSAULT_BASE.
-				s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase)
+				ab.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase) })
 				s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesAssaulted++ })
 			}
 		}
@@ -574,7 +573,7 @@ func (s *Server) clickABNode(ab *abBattlegroundState, nodeID uint32, sess *sessi
 				s.announceABDefended(ab.MapID, sess.player.Name, nodeID, team)
 				// BattlegroundAB::UpdatePlayerScore(SCORE_BASES_DEFENDED)
 				// (BattlegroundAB.cpp:262) -> AB_OBJECTIVE_DEFEND_BASE.
-				s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveDefendBase)
+				ab.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveDefendBase) })
 				s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesDefended++ })
 			} else {
 				// Re-contested for Horde
@@ -585,7 +584,7 @@ func (s *Server) clickABNode(ab *abBattlegroundState, nodeID uint32, sess *sessi
 				s.announceABAssault(ab.MapID, sess.player.Name, nodeID, team)
 				// BattlegroundAB::UpdatePlayerScore(SCORE_BASES_ASSAULTED)
 				// (BattlegroundAB.cpp:244) -> AB_OBJECTIVE_ASSAULT_BASE.
-				s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase)
+				ab.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ABObjectiveAssaultBase) })
 				s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesAssaulted++ })
 			}
 		}
@@ -857,8 +856,7 @@ func (s *Server) TickResources(ab *abBattlegroundState, elapsedMs int64) {
 					ab.EndedAt = time.Now()
 					s.markBGSlotsWaitLeave(ab.MapID)
 					s.stopABNodeCaptureTimers(ab)
-					s.announceABVictory(ab.MapID, 0)
-					s.triggerBGEvent(ab.MapID, scripting.BGEventOnEnd, 0)
+					s.announceABVictory(ab, 0)
 				}
 				s.broadcastWorldState(ab.MapID, ABWorldStateAllianceResources, ab.AllianceResources)
 				// update achievement flags (BattlegroundAB.cpp:174-177): the
@@ -887,8 +885,7 @@ func (s *Server) TickResources(ab *abBattlegroundState, elapsedMs int64) {
 					ab.EndedAt = time.Now()
 					s.markBGSlotsWaitLeave(ab.MapID)
 					s.stopABNodeCaptureTimers(ab)
-					s.announceABVictory(ab.MapID, 1)
-					s.triggerBGEvent(ab.MapID, scripting.BGEventOnEnd, 1)
+					s.announceABVictory(ab, 1)
 				}
 				s.broadcastWorldState(ab.MapID, ABWorldStateHordeResources, ab.HordeResources)
 				// update achievement flags (BattlegroundAB.cpp:174-177): the
@@ -963,7 +960,8 @@ func (s *Server) stopABNodeCaptureTimers(ab *abBattlegroundState) {
 	}
 }
 
-func (s *Server) announceABVictory(mapID uint32, winningTeam uint32) {
+func (s *Server) announceABVictory(ab *abBattlegroundState, winningTeam uint32) {
+	mapID := ab.MapID
 	teamName := "Alliance"
 	if winningTeam == 1 {
 		teamName = "Horde"
@@ -976,8 +974,7 @@ func (s *Server) announceABVictory(mapID uint32, winningTeam uint32) {
 	s.rewardBGEndHonor(mapID, winningTeam, 1)
 	s.rewardBGEndHonor(mapID, 0, 1)
 	s.rewardBGEndHonor(mapID, 1, 1)
-	bgStatsID := s.creditBattlegroundWin(mapID, winningTeam)
-	s.endBattlegroundRoster(mapID, 3, bgStatsID, winningTeam)
+	s.endBattlegroundLater(&ab.mu, mapID, 3, winningTeam)
 }
 
 // abPrematureWinner is the node-count leg of BattlegroundAB::GetPrematureWinner

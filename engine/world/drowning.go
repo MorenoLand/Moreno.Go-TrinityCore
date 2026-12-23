@@ -72,6 +72,11 @@ func (s *session) breathTimerMax() int32 {
 	return int32(float32(maxBreathTimerMs) * s.auraMultiplier(spellAuraModWaterBreathing))
 }
 
+// breathDisabled is the DISABLED_MIRROR_TIMER leg of Player::getMaxTimer(BREATH_TIMER) (Player.cpp:823).
+func (s *session) breathDisabled() bool {
+	return s.hasAuraType(spellAuraWaterBreathing) || s.server != nil && uint32(s.security) >= s.server.Config.DisableWaterBreath
+}
+
 // handleEnterSwimming initializes breath countdown if water breathing is not active.
 func (s *session) handleEnterSwimming() {
 	if s.player == nil || s.player.Health == 0 {
@@ -79,11 +84,7 @@ func (s *session) handleEnterSwimming() {
 	}
 	// Water breathing check (Player.cpp:827): only SPELL_AURA_WATER_BREATHING
 	// (82) disables the timer; SPELL_AURA_MOD_WATER_BREATHING (155) scales it.
-	if s.hasAuraType(spellAuraWaterBreathing) {
-		s.breathTimer = -1
-		return
-	}
-	if (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0 {
+	if s.breathDisabled() {
 		s.breathTimer = -1
 		return
 	}
@@ -181,7 +182,7 @@ func (s *session) refreshBreathMirrorTimer() {
 	if s == nil || s.player == nil || !s.isSwimming {
 		return
 	}
-	if s.hasAuraType(spellAuraWaterBreathing) {
+	if s.breathDisabled() {
 		if s.breathTimer != -1 {
 			s.breathTimer = -1
 			s.stopMirrorTimer(mirrorTimerBreath)
@@ -209,7 +210,7 @@ func (s *session) handleDrowningTick(ctx context.Context, now time.Time) {
 
 	if s.isSwimming {
 		// Water breathing check (Player.cpp:827)
-		if s.hasAuraType(spellAuraWaterBreathing) || (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0 {
+		if s.breathDisabled() {
 			if s.breathTimer != -1 {
 				s.breathTimer = -1
 				s.stopMirrorTimer(mirrorTimerBreath)

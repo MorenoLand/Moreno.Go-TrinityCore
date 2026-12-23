@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -221,7 +220,7 @@ type avMineState struct {
 }
 
 type avBattlegroundState struct {
-	mu                     sync.Mutex
+	mu                     bgMutex
 	MapID                  uint32
 	AllianceReinforcements uint32
 	HordeReinforcements    uint32
@@ -1414,9 +1413,7 @@ func (s *Server) endAV(av *avBattlegroundState, winner int8) {
 	// AV ends with the shared WIN_BG / COMPLETE criteria credit plus the
 	// statistics row (Battleground::EndBattleground :694-710, :784, :802);
 	// the per-player arms follow in endBattlegroundRoster.
-	bgStatsID := s.creditBattlegroundWin(av.MapID, uint32(winner))
-	s.endBattlegroundRoster(av.MapID, 1, bgStatsID, uint32(winner))
-	s.triggerBGEvent(av.MapID, scripting.BGEventOnEnd, winner)
+	s.endBattlegroundLater(&av.mu, av.MapID, 1, uint32(winner))
 }
 
 func (s *Server) sendAVInitialWorldStates(sess *session) {

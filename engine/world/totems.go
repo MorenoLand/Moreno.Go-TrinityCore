@@ -884,7 +884,7 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 		if creatingSpellFound {
 			for _, eff := range creatingSpell.Effects {
 				if eff.Effect == spellEffectSummon {
-					damage = eff.CalcValueForLevel(creatingSpell, uint32(s.player.Level))
+					damage = s.effectValue(creatingSpell, eff, uint32(s.player.Level))
 					break
 				}
 			}
@@ -1144,7 +1144,7 @@ func (s *session) summonSessionNoSlotTotem(ctx context.Context, spell wotlk.Spel
 		})
 	}
 	totemHealth := uint32(100)
-	if v := eff.CalcValueForLevel(spell, uint32(s.player.Level)); v > 0 {
+	if v := s.effectValue(spell, eff, uint32(s.player.Level)); v > 0 {
 		totemHealth = uint32(v)
 	} else if stats := s.server.loadCreatureStats(ctx, entry); stats.MaxHealth > 0 {
 		// No effect damage: template health stands (SpellEffects.cpp:2297).
@@ -1849,7 +1849,7 @@ func (s *session) totemHealPulseTick(ctx context.Context, def TotemDef, totem *a
 		for i, eff := range healSpell.Effects {
 			if eff.Aura == spellAuraPeriodicHeal {
 				pulseEffIndex = i
-				if v := eff.CalcValueForLevel(healSpell, ownerLevel); v > 0 {
+				if v := s.effectValue(healSpell, eff, ownerLevel); v > 0 {
 					heal = uint32(v)
 				}
 				break
@@ -2022,7 +2022,7 @@ func (s *session) totemSlowPulse(ctx context.Context, def TotemDef, totem *activ
 		if eff.Effect != spellEffectApplyAura {
 			continue
 		}
-		amount := eff.CalcValueForLevel(slowSpell, uint32(totemMotion.Level))
+		amount := s.server.motionEffectValue(totemMotion, slowSpell, eff)
 		for _, m := range s.server.totemAreaCreatureTargets(totem, float64(def.Radius)) {
 			if !s.server.totemEnemyCreatureValid(m, owner) || !s.server.totemCreaturePhaseOverlapsOwner(m, ownerPhase) {
 				continue
@@ -2580,7 +2580,7 @@ func (s *session) handleEffectDestroyAllTotems(ctx context.Context, spell wotlk.
 	}
 	// ApplyPct(mana, damage) (Util.h:74-78): mana = mana * damage / 100
 	// (e.g. Totemic Recall's damage=25 refunds 25%, not 125%).
-	mana = mana * int64(eff.CalcValueForLevel(spell, uint32(s.player.Level))) / 100
+	mana = mana * int64(s.effectValue(spell, eff, uint32(s.player.Level))) / 100
 	if mana > 0 {
 		// TRIGGERED_FULL_MASK in C++: castSpellDirect is Go's triggered-cast
 		// path, with the mana amount carried as SPELLVALUE_BASE_POINT0.

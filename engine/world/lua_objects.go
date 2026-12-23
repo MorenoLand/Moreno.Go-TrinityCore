@@ -89,9 +89,6 @@ func (srv *Server) luaSoundTargetSession(args []any) *session {
 // visibility set (the sendSpellStart/sendSpellMiss convention: self write plus
 // visibility-set fan-out skipping self; creatures and gameobjects have no session,
 // so they broadcast with a nil source like the creature-text sound arm).
-// The sSoundEntriesStore existence gate has no Go bridge (no SoundEntries.dbc
-// model, same documented-blocked state as handleEffectPlaySound): an unknown
-// id plays nothing client-side.
 func (srv *Server) luaDeliverSound(self *session, sourceGUID uint64, opcode uint16, payload []byte, args []any, fallback *luaSoundFallback) error {
 	if srv == nil {
 		return nil
@@ -211,12 +208,18 @@ func luaWorldObjectSoundMethodsAt(srv *Server, self *session, sourceGUID uint64,
 		if err != nil {
 			return nil, err
 		}
+		if srv == nil || !srv.Data.SoundExists(soundID) {
+			return nil, nil
+		}
 		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_SOUND), buildPlaySound(soundID), args, fallback)
 	}
 	methods["PlayDistanceSound"] = func(_ context.Context, args []any) ([]any, error) {
 		soundID, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
+		}
+		if srv == nil || !srv.Data.SoundExists(soundID) {
+			return nil, nil
 		}
 		return nil, srv.luaDeliverSound(self, sourceGUID, uint16(protocol.OpcodeSMSG_PLAY_OBJECT_SOUND), buildPlayObjectSound(soundID, sourceGUID), args, fallback)
 	}
@@ -440,7 +443,9 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 	methods["GetDisplayId"] = luaNoArgs(func() any { return state.DisplayID })
 	methods["GetGender"] = luaNoArgs(func() any {
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
-			return motion.DisplayGender
+			s.server.motionMu.Lock()
+			defer s.server.motionMu.Unlock()
+			return s.server.motionGender(motion)
 		}
 		return uint8(0)
 	})
@@ -2370,8 +2375,8 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		updates := map[int]uint32{}
 		// UNIT_FIELD_BYTES_0 power-type byte (Unit.cpp:5528): broadcast
 		// it, or nearby clients keep the old power-bar type until
-		// recreate. Race/gender read 0 for creatures (pet precedent).
-		updates[unitFieldBytes0] = motion.UnitClass<<8 | powerType<<24
+		// recreate. Race reads 0 for creatures.
+		updates[unitFieldBytes0] = motion.UnitClass<<8 | uint32(s.server.motionGender(motion))<<16 | powerType<<24
 		switch powerType {
 		case 3: // POWER_ENERGY
 			motion.MaxPowers[powerType] = 100
@@ -3008,7 +3013,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 			}
 			s.server.motionMu.Lock()
 			mapID, instanceID, x, y, z, phase := motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask
-			name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), motion.DisplayGender
+			name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), s.server.motionGender(motion)
 			s.server.motionMu.Unlock()
 			s.server.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
 				receiverName, writeReceiverName := s.server.monsterChatReceiver(ctx, mapID, instanceID, targetGUID, locale)
@@ -3052,7 +3057,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 		gender := uint8(0)
 		if motion := s.luaCreatureMotion(state.GUID, state.Entry); motion != nil {
 			s.server.motionMu.Lock()
-			gender = motion.DisplayGender
+			gender = s.server.motionGender(motion)
 			s.server.motionMu.Unlock()
 		}
 		packet := protocol.BuildMonsterChatMessageTo(chatType, languageUniversal, state.GUID, s.server.creatureNameForLocale(ctx, state.Entry, state.Name, receiver.locale), receiverGUID, "", false, s.server.broadcastTextGetText(ctx, textID, row, receiver.locale, gender))

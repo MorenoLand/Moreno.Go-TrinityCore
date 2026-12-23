@@ -412,7 +412,7 @@ func (s *session) handlePetLearnCommand(ctx context.Context, args []string) bool
 	learnBuf.WriteU32(spellID)
 	_ = ts.write(uint16(protocol.OpcodeSMSG_PET_LEARNED_SPELL), learnBuf.Bytes(), true)
 	if motion != nil {
-		ts.sendPetSpells(ctx, petID, motion.Entry, motion.ReactState)
+		ts.sendPetSpells(ctx, petID, motion.Entry, motion.PetReact)
 	}
 	s.sendSysMessage(fmt.Sprintf("Pet has learned spell %d", spellID))
 	return true
@@ -471,7 +471,7 @@ func (s *session) handlePetUnlearnCommand(ctx context.Context, args []string) bo
 	unlearnBuf.WriteU32(spellID)
 	_ = ts.write(uint16(protocol.OpcodeSMSG_PET_UNLEARNED_SPELL), unlearnBuf.Bytes(), true)
 	if motion != nil {
-		ts.sendPetSpells(ctx, petID, motion.Entry, motion.ReactState)
+		ts.sendPetSpells(ctx, petID, motion.Entry, motion.PetReact)
 	}
 	return true
 }

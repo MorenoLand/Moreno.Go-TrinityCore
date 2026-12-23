@@ -3108,8 +3108,7 @@ func (s *session) updateFallInformationIfNeed(info movementInfo, opcode uint16) 
 }
 
 // HandleFall mirrors TrinityCore Player::HandleFall (Player.cpp:25369-25418).
-// Documented deltas: no sWorld->getRate(RATE_DAMAGE_FALL) multiplier (defaults to 1.0;
-// Go has no world-rate config); no UpdateGroundPositionZ leg (it feeds only the
+// Documented deltas: no UpdateGroundPositionZ leg (it feeds only the
 // C++ debug log, Player.cpp:25413-25415); isImmuneToDamage does not consume aura
 // charges (Go models no charge counters).
 func (s *session) handleFall(ctx context.Context, info movementInfo) {
@@ -3121,8 +3120,7 @@ func (s *session) handleFall(ctx context.Context, info movementInfo) {
 	if s.player == nil || s.player.Health == 0 || s.isDeadOrGhost() || s.inFlight {
 		return
 	}
-	isGM := (s.player.ExtraFlags&playerExtraGMOn != 0) || (s.player.PlayerFlags&playerFlagGM != 0) || s.security > 0
-	if isGM {
+	if s.player.ExtraFlags&playerExtraGMOn != 0 {
 		return
 	}
 
@@ -3151,7 +3149,7 @@ func (s *session) handleFall(ctx context.Context, info movementInfo) {
 		return
 	}
 
-	damage := uint32(damagePerc * float32(s.player.MaxHealth))
+	damage := uint32(damagePerc * float32(s.player.MaxHealth) * float32(s.server.Config.RateDamageFall))
 
 	// CHEAT_GOD zeroes the damage before the damage>0 gate (Player.cpp:25390-25401),
 	// so god-cheat falls never reach EnvironmentalDamage and never credit the

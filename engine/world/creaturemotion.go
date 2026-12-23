@@ -487,6 +487,9 @@ type creatureMotion struct {
 	ScriptFollowTargetGUID uint64
 	ScriptFollowDist       float32
 	ScriptFollowAngle      float32
+	FollowAngle            float32 // Minion::m_followAngle, set for a summon with a destination
+	FollowAngleKnown       bool
+	SummonSlot             uint32 // SummonProperties slot this summon holds on its owner
 	// FollowLastTX/TY/TZ + FollowLastTargetKnown are the
 	// FollowMovementGenerator::_lastTargetPosition
 	// (FollowMovementGenerator.h:58, .cpp:115): the re-path block runs
@@ -540,6 +543,11 @@ type creatureMotion struct {
 	Resistances [7]uint32
 	MinDamage   float32
 	MaxDamage   float32
+	// The parts of the damage range that disarm and attack power auras change (creatureDamageRange).
+	WeaponMinDamage   float32
+	WeaponMaxDamage   float32
+	AttackPower       float32
+	AttackPowerDamage float32
 	// MeleeDamageSchoolOverride is Creature::SetMeleeDamageSchool
 	// (Creature.cpp:602 template seed, script overrides after): a
 	// nonzero school mask replaces the template dmgschool mask in
@@ -808,6 +816,7 @@ type creatureMotion struct {
 	SpellCategoryCooldowns    map[uint32]time.Time
 	SpellCooldownCategories   map[uint32]uint32
 	SpellCooldownCategoryEnds map[uint32]time.Time
+	SchoolLockouts            [7]int64 // lockout end per spell school in Unix ms, atomic access
 	// VirtualItems mirrors the UNIT_VIRTUAL_ITEM_SLOT_ID live values
 	// (Object.cpp) feeding Spell::UpdateSpellCastDataAmmo's TYPEID_UNIT
 	// branch (Spell.cpp:4437-4484): the three equipment slots from the
@@ -3953,6 +3962,9 @@ func (s *Server) motionFor(ctx context.Context, guid, entry, mapID, instanceID u
 	// vehicle kit's Reset() arms ApplyAllImmunities before the create
 	// events fire — same order here (Reset before instance-create/OnAdd).
 	if created {
+		// Creature_SelectLevel analog: a freshly materialized creature gets
+		// its AutoBalance attributes computed before it acts.
+		s.autoBalanceModifyCreatureAttributes(ctx, motion, true)
 		// Creature::SearchFormation (Creature.cpp:340-351), called from
 		// Creature::AddToWorld (:295) before AIM_Initialize and the
 		// vehicle kit install: a (re)spawned creature with a DB spawn id
@@ -4092,6 +4104,10 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			Resistances:        st.Resistances,
 			MinDamage:          st.MinDamage,
 			MaxDamage:          st.MaxDamage,
+			WeaponMinDamage:    st.WeaponMinDamage,
+			WeaponMaxDamage:    st.WeaponMaxDamage,
+			AttackPower:        st.AttackPower,
+			AttackPowerDamage:  st.AttackPowerDamage,
 			Level:              st.Level,
 			LevelKnown:         levelKnown,
 			AttackTime:         st.AttackTime,
@@ -4186,11 +4202,6 @@ func (s *Server) motionForLocked(ctx context.Context, guid, entry, mapID, instan
 			}
 		}
 	}
-	if created {
-		// Creature_SelectLevel analog: a freshly materialized creature gets
-		// its AutoBalance attributes computed before it acts.
-		s.autoBalanceModifyCreatureAttributes(ctx, motion, true)
-	}
 	motion.Refreshed = time.Now()
 	return motion, created
 }
@@ -4199,6 +4210,12 @@ func (s *Server) relocateTransportCreatureMotions(ctx context.Context, passenger
 	if s == nil || len(passengers) == 0 {
 		return
 	}
+	var created []*creatureMotion
+	defer func() {
+		for _, motion := range created {
+			s.autoBalanceModifyCreatureAttributes(ctx, motion, true)
+		}
+	}()
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	now := time.Now()
@@ -4231,6 +4248,7 @@ func (s *Server) relocateTransportCreatureMotions(ctx context.Context, passenger
 		motion.Refreshed = now
 		if isNew {
 			motion.Health = creatureSpawnHealth(passenger.RegenerateHealth, passenger.Health, motion.MaxHealth, s.creatureRankHealthMod(motion.Rank))
+			created = append(created, motion)
 		}
 	}
 }
@@ -4461,6 +4479,10 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				Armor:              st.Armor,
 				MinDamage:          st.MinDamage,
 				MaxDamage:          st.MaxDamage,
+				WeaponMinDamage:    st.WeaponMinDamage,
+				WeaponMaxDamage:    st.WeaponMaxDamage,
+				AttackPower:        st.AttackPower,
+				AttackPowerDamage:  st.AttackPowerDamage,
 				AttackTime:         st.AttackTime,
 				RangedAttackTime:   st.RangedAttackTime,
 				CombatReach:        st.CombatReach,
@@ -4604,7 +4626,6 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 				// keeps updating (and sight-aggroing creatures) with no
 				// players on the map. Ordinary creatures never set this.
 				motion.Active = true
-				motion.BossAI.OnAggro(ctx, s, motion, playerGUID)
 			}
 		}
 		motion.TargetGUID = motion.ThreatMgr.GetCurrentVictim()
@@ -4615,17 +4636,12 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 		motion.Moving = false
 		// CombatAI::JustEngagedWith / CasterAI::JustEngagedWith pre-arm
 		// (CombatAI.cpp:76-88, 139-162): AICOND_COMBAT template spells get
-		// their first event scheduled here, inside the motion lock.
+		// their first event scheduled here, inside the motion lock; the
+		// CasterAI arm casts, so it waits for the unlock below.
 		// VehicleAI is not a CombatAI subclass and has no JustEngagedWith
 		// spell arm, so a damage-engaged vehicle gets no pre-arm.
-		if enteredCombat && !s.isVehicleAI(motion) {
-			if motion.AIName == "CasterAI" {
-				// motionMu is held here: no creature-motion lookup for
-				// target positions (see resolveAISpellTargetGUID).
-				s.scheduleCasterAISpellEvents(ctx, motion, motion.TargetGUID, time.Now(), nil, false)
-			} else {
-				s.scheduleAISpellEvents(motion, time.Now())
-			}
+		if enteredCombat && !s.isVehicleAI(motion) && motion.AIName != "CasterAI" {
+			s.scheduleAISpellEvents(motion, time.Now())
 		}
 	}
 	// The Lua enter-combat hook must run outside the motion lock: hook
@@ -4637,6 +4653,14 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 	s.motionMu.Unlock()
 	if freshVehicleMotion != nil {
 		s.applyVehicleImmunities(freshVehicleMotion)
+	}
+	if enteredCombat && fireMotion != nil {
+		if fireMotion.BossAI != nil {
+			fireMotion.BossAI.OnAggro(ctx, s, fireMotion, firePlayerGUID)
+		}
+		if fireMotion.AIName == "CasterAI" && !s.isVehicleAI(fireMotion) {
+			s.scheduleCasterAISpellEvents(ctx, fireMotion, fireMotion.TargetGUID, time.Now(), nil, true)
+		}
 	}
 	// CreatureGroup::MemberEngagingTarget (CreatureGroups.cpp:226-255) via
 	// Creature::AtEngage (Creature.cpp:3431-3453): formation assists fire on
@@ -7106,7 +7130,7 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	}
 	mapID, rawGUID := motion.Map, motion.GUID
 	flags, faction := motion.UnitFlags, motion.Faction
-	powerType := motion.PowerType
+	powerType, charmGender := motion.PowerType, s.motionGender(motion)
 	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
 	s.motionMu.Unlock()
 	// Spell::cancel packets for the CastStop arms go out after the
@@ -7195,7 +7219,7 @@ func (s *Server) charmCreatureFaction(ctx context.Context, key creatureAuraKey, 
 	if demonPetNumber != 0 {
 		charmValues[unitFieldPetNumber] = demonPetNumber
 		charmValues[unitFieldPetNameTimestamp] = uint32(time.Now().Unix())
-		charmValues[unitFieldBytes0] = 8<<8 | powerType<<24 // CLASS_MAGE
+		charmValues[unitFieldBytes0] = 8<<8 | uint32(charmGender)<<16 | powerType<<24 // CLASS_MAGE
 	}
 	s.broadcastCreatureValuesUpdateInInstance(mapID, motion.InstanceID, rawGUID, charmValues)
 	if charmerSession != nil && charmerSession.player != nil && charmerSession.player.CharmedGUID != rawGUID {
@@ -7494,7 +7518,7 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	motion.PVPFlagsKnown = true
 	flags = motion.UnitFlags
 	bytes2 := uint32(motion.SheathState) | uint32(motion.PVPFlags)<<8 | uint32(motion.ShapeshiftForm)<<24
-	uncharmPowerType := motion.PowerType
+	uncharmPowerType, uncharmGender := motion.PowerType, s.motionGender(motion)
 	s.motionMu.Unlock()
 	for _, arm := range interrupted {
 		s.sendCreatureInterruptPackets(motion, arm)
@@ -7502,7 +7526,7 @@ func (s *Server) uncharmCreature(key creatureAuraKey, charmerGUID uint64) {
 	uncharmValues := map[int]uint32{unitFieldFlags: flags, unitFieldFaction: faction, unitFieldCharmedBy: 0, unitFieldCharmedBy + 1: 0, unitFieldBytes2: bytes2}
 	if demonRestore {
 		uncharmValues[unitFieldPetNumber] = 0
-		uncharmValues[unitFieldBytes0] = restoredUnitClass<<8 | uncharmPowerType<<24
+		uncharmValues[unitFieldBytes0] = restoredUnitClass<<8 | uint32(uncharmGender)<<16 | uncharmPowerType<<24
 	}
 	if bankedFaction == 0 {
 		// RestoreFaction twin below broadcasts the real value; the
@@ -8408,7 +8432,7 @@ func (s *Server) setCreatureFearedMode(motion *creatureMotion, apply, force bool
 		if dead || (fleeing && !force) {
 			return
 		}
-		var durationMs uint32 = 7000
+		durationMs := s.Config.CreatureFamilyFleeDelay
 		if casterGUID, hasFear := s.creatureFearAuraCaster(motion); hasFear {
 			durationMs = 0
 			if casterX, casterY, _, ok := s.unitPositionByGUID(motion.Map, motion.InstanceID, casterGUID); ok {
@@ -10537,7 +10561,7 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 		if ownerGUID := creatureCharmerOrOwnerGUID(motion); ownerGUID != 0 {
 			if _, _, _, ok := s.unitPositionByGUID(motion.Map, motion.InstanceID, ownerGUID); ok {
 				motion.Evading = false
-				s.armCreatureFollow(motion, ownerGUID, petFollowDist, float32(math.Pi/2))
+				s.armCreatureFollow(motion, ownerGUID, petFollowDist, minionFollowAngle(motion))
 				followOwner = true
 				// SmartAI::EnterEvadeMode (SmartAI.cpp:444-453): the
 				// owner-follow leg clears UNIT_STATE_EVADE, so OnReset runs
@@ -11668,10 +11692,10 @@ func (s *Server) stepCreatureRegen(motion *creatureMotion) {
 	} else if !motion.Evading && motion.CannotReachTarget {
 		// Creature::Update (Creature.cpp:902-910): an engaged creature
 		// that cannot reach its target regenerates health on the 2s
-		// tick — the raid-map opt-out (CONFIG_REGEN_HP_CANNOT_REACH_
-		// TARGET_IN_RAID, default true, World.cpp:774) has no Go twin,
-		// so the leg runs unconditionally.
-		s.regenerateCreatureHealth(motion)
+		// tick, on raid maps only when the config allows it.
+		if entry, found, err := s.Data.Map(motion.Map); s.Config.RegenHPCannotReachInRaid || err != nil || !found || !entry.IsRaid() {
+			s.regenerateCreatureHealth(motion)
+		}
 	}
 	// Creature::Update (Creature.cpp:914-917): the power regen runs on
 	// the same 2s tick, evading or not — ENERGY for energy creatures,
@@ -12148,7 +12172,12 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		// [uint32(min), uint32(max)] — discrete uniform, both ends
 		// inclusive, so the integer max is reachable (a continuous
 		// float roll can never land on it).
-		loI, hiI := uint32(motion.MinDamage), uint32(motion.MaxDamage)
+		attType := protocol.BaseAttack
+		if offhand {
+			attType = protocol.OffAttack
+		}
+		minDmg, maxDmg := s.creatureDamageRange(ctx, motion, attType)
+		loI, hiI := uint32(minDmg), uint32(maxDmg)
 		damage = loI
 		if hiI > loI {
 			damage += uint32(rand.Intn(int(hiI-loI) + 1))
@@ -13473,8 +13502,11 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// identity guard keeps a newer cast's focus untouched, and an
 	// unstamped (infinite) channel releases only via interrupt or
 	// cancel, as in C++.
-	if motion.Health > 0 && motion.ChannelSpellID != 0 && !motion.ChannelUntil.IsZero() && !now.Before(motion.ChannelUntil) && s.creatureHasSpellFocus(motion, motion.ChannelSpellID) {
-		s.creatureReleaseSpellFocus(motion, motion.ChannelSpellID, true, now)
+	if creatureChannelExpired(motion, now) {
+		if s.creatureHasSpellFocus(motion, motion.ChannelSpellID) {
+			s.creatureReleaseSpellFocus(motion, motion.ChannelSpellID, true, now)
+		}
+		s.unsummonStatue(ctx, motion)
 	}
 	// Creature::Update (Creature.cpp:824-829): a released focus
 	// re-acquires its saved target when the delay tail expires.
@@ -13745,7 +13777,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		motion.Moving = false
 		return
 	}
-	if motion.OwnerGUID != 0 && (!summoned || motion.Charmed) && !(motion.Charmed && s.isVehicleAI(motion)) {
+	if motion.OwnerGUID != 0 && (!summoned || motion.Charmed || guardianRunsPetAI(motion)) && !(motion.Charmed && s.isVehicleAI(motion)) {
 		s.updatePetMotion(ctx, motion, players, now)
 		return
 	}
@@ -16857,7 +16889,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					case spellEffectLearnSpell:
 						s.creatureEffectLearnSpell(ctx, motion, spellID, inlineSpell, inlineSpell.Effects[i], bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart), reflected, evadedSet, immuneSet, missSet)
 					case spellEffectPlaySound, spellEffectPlayMusic:
-						s.creatureEffectPlaySoundMusic(motion, inlineSpell.Effects[i], bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart), reflected, evadedSet, immuneSet, missSet)
+						s.creatureEffectPlaySoundMusic(motion, spellID, inlineSpell.Effects[i], bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart), reflected, evadedSet, immuneSet, missSet)
 					case spellEffectSendTaxi, spellEffectDiscoverTaxi:
 						s.creatureEffectTaxi(ctx, motion, inlineSpell.Effects[i], bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart), reflected, evadedSet, immuneSet, missSet)
 					case spellEffectLearnPetSpell:
@@ -16887,7 +16919,13 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					case spellEffectForceDeselect:
 						s.creatureEffectForceDeselect(ctx, motion)
 					case spellEffectScriptEffect:
-						s.creatureEffectScriptEffect(ctx, motion, spellID, inlineSpell.Effects[i], bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart), reflected, evadedSet, immuneSet, missSet)
+						scriptTargets := bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart)
+						s.creatureEffectScriptEffect(ctx, motion, spellID, inlineSpell.Effects[i], scriptTargets, reflected, evadedSet, immuneSet, missSet, castDestination(spellTarget.Flags&protocol.SpellTargetFlagDestLocation != 0, spellTarget.Destination.X, spellTarget.Destination.Y, spellTarget.Destination.Z))
+						s.startCreatureSpellScripts(ctx, motion, spellID, i, landedCreatureTargets(motion, scriptTargets, reflected, evadedSet, immuneSet, missSet))
+					case spellEffectDummy:
+						s.startCreatureSpellScripts(ctx, motion, spellID, i, landedCreatureTargets(motion, bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart), reflected, evadedSet, immuneSet, missSet))
+					case spellEffectSendEvent:
+						s.sendSpellEvent(ctx, scriptCreatureObject(motion), inlineSpell.Effects[i], landedCreatureTargets(motion, bossConeEffectTargetsFiltered(i, inlineSpell.Effects[i], hitTargets, inlineConePart), reflected, evadedSet, immuneSet, missSet), 0)
 					}
 				}
 				// Spell::EffectActivateObject (SpellEffects.cpp:3938) + EffectGameObjectDamage (:5424) + EffectGameObjectRepair (:5439) + EffectGameObjectSetDestructionState (:5450) on the inline path, same dispatch-ahead-of-damage position: the GO arms over the GO GUIDs in hitTargets (the nearby-entry GO pick joins hitTargets ahead of dispatch; a wire GO GUID rides the same filter), mirroring the twin's GO block. Unit GUIDs in hitTargets take no leg in the twins.
@@ -17849,7 +17887,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// Unit::EngageWithTarget seeds 0.0f threat (Unit.cpp:8429-8438) — the
 			// add still registers the entry and runs the victim leg
 			// (ThreatManager::AddThreat new-target arm, ThreatManager.cpp:308-410).
+			s.motionMu.Lock()
 			s.creatureAddThreat(motion, p.GUID, 0.0, true, p.Sess, nil)
+			s.motionMu.Unlock()
 			motion.TargetGUID = p.GUID
 			s.stopCreatureSpline(motion)
 			s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, motion.GUID, 2)
@@ -18083,7 +18123,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if motion.BossAI == nil {
 				motion.BossAI = getBossAIForCreature(motion, motion.ScriptName)
 			}
+			s.motionMu.Lock()
 			s.creatureAddThreat(motion, victim.GUID, 0.0, true, nil, victim)
+			s.motionMu.Unlock()
 			motion.TargetGUID = victim.GUID
 			s.stopCreatureSpline(motion)
 			s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, motion.GUID, 2)
@@ -18302,6 +18344,11 @@ func (s *Server) turretSpellBand(motion *creatureMotion) (minRange, maxRange flo
 // (ArcherAI has no override; the UnitAI default is true) and whenever
 // the DBC band does not resolve, keeping the generic behavior.
 func (s *Server) turretCanAIAttack(motion *creatureMotion, target playerPos, dist3D float32) bool {
+	return s.turretCanReachTarget(motion, target, dist3D, s.findCreatureMotion)
+}
+
+// turretCanReachTarget is turretCanAIAttack with the victim lookup passed in, so motionMu holders can hand it the locked variant.
+func (s *Server) turretCanReachTarget(motion *creatureMotion, target playerPos, dist3D float32, findMotion func(mapID, instanceID uint32, guid uint64) *creatureMotion) bool {
 	if motion == nil || motion.AIName != "TurretAI" {
 		return true
 	}
@@ -18316,7 +18363,7 @@ func (s *Server) turretCanAIAttack(motion *creatureMotion, target playerPos, dis
 	victimReach := float32(1.5)
 	if target.Sess != nil && target.Sess.player != nil && target.Sess.player.CombatReach > 0 {
 		victimReach = target.Sess.player.CombatReach
-	} else if vm := s.findCreatureMotion(target.Map, target.InstanceID, target.GUID); vm != nil && vm.CombatReach > 0 {
+	} else if vm := findMotion(target.Map, target.InstanceID, target.GUID); vm != nil && vm.CombatReach > 0 {
 		victimReach = vm.CombatReach
 	}
 	if dist3D >= maxRange+cReach+victimReach {
@@ -18484,6 +18531,11 @@ func (s *Server) creatureSightAccessiblePlaceOK(caller *creatureMotion, victimX,
 // check outright. Shared by both sight scans, the CanStartAttack
 // query, and the threat-offline attack arms.
 func (s *Server) creatureSightHomeDistanceOK(caller *creatureMotion, victimX, victimY, victimZ, victimReach float32) bool {
+	return s.creatureWithinHomeDistance(caller, victimX, victimY, victimZ, victimReach, s.findCreatureMotion)
+}
+
+// creatureWithinHomeDistance is creatureSightHomeDistanceOK with the owner lookup passed in, so motionMu holders can hand it the locked variant.
+func (s *Server) creatureWithinHomeDistance(caller *creatureMotion, victimX, victimY, victimZ, victimReach float32, findMotion func(mapID, instanceID uint32, guid uint64) *creatureMotion) bool {
 	if caller == nil {
 		return false
 	}
@@ -18541,10 +18593,8 @@ func (s *Server) creatureSightHomeDistanceOK(caller *creatureMotion, victimX, vi
 			}
 			return float32(distance3D(victimX, victimY, victimZ, sess.player.X, sess.player.Y, sess.player.Z)) <= limit+victimReach+ownerReach
 		}
-		if owner := s.findCreatureMotion(caller.Map, caller.InstanceID, ownerGUID); owner != nil {
-			s.motionMu.Lock()
+		if owner := findMotion(caller.Map, caller.InstanceID, ownerGUID); owner != nil {
 			ox, oy, oz, ownerReach := owner.X, owner.Y, owner.Z, owner.CombatReach
-			s.motionMu.Unlock()
 			if ownerReach <= 0 {
 				ownerReach = 1.5
 			}
@@ -18778,6 +18828,16 @@ func creatureSpellDamageComponents(ctx context.Context, s *Server, spell wotlk.S
 	var fixedBonus int32
 	pctMod := 1.0
 	hasWeapon := false
+	// A launch-target rewrite replaces the whole effect value for this target.
+	valueOf := func(i int, effect wotlk.SpellEffect) int32 {
+		if rewritten, ok := overrides[i]; ok {
+			return rewritten
+		}
+		if m != nil && s != nil {
+			return s.motionEffectValue(m, spell, effect)
+		}
+		return s.scaledEffectValue(spell, effect, casterLevel, controlledByPlayer, effect.CalcValueForLevel(spell, casterLevel))
+	}
 	for i, effect := range spell.Effects {
 		switch effect.Effect {
 		case spellEffectSchoolDamage, spellEffectHealthLeech:
@@ -18800,25 +18860,10 @@ func creatureSpellDamageComponents(ctx context.Context, s *Server, spell wotlk.S
 			// leechHealBasis scales each site's post-mitigation damage
 			// by this share, exact (share 1) for leech-only spells.
 			found = true
-			value := effect.CalcValueForLevel(spell, casterLevel)
-			// A launch-target rewrite replaces the effect's CalcValue
-			// for this target (SetEffectValue wrote the full effect
-			// value, DBC base included), then takes the same NPC
-			// scaling the DBC value would have taken.
-			if overrides != nil {
-				if rewritten, ok := overrides[i]; ok {
-					value = rewritten
-				}
-			}
-			if value > 0 {
-				scale := float64(1)
-				if s != nil {
-					scale = s.npcEffectValueScale(spell, effect, casterLevel, controlledByPlayer)
-				}
-				scaled := uint32(float64(value) * scale)
-				damage += scaled
+			if value := valueOf(i, effect); value > 0 {
+				damage += uint32(value)
 				if effect.Effect == spellEffectHealthLeech {
-					leechDamage += scaled
+					leechDamage += uint32(value)
 				}
 			}
 		case spellEffectWeaponDamage, spellEffectWeaponDamageNoschool, spellEffectNormalizedWeaponDmg:
@@ -18829,19 +18874,7 @@ func creatureSpellDamageComponents(ctx context.Context, s *Server, spell wotlk.S
 			// arm above, so the flat part is unchanged from before.
 			found = true
 			hasWeapon = true
-			value := effect.CalcValueForLevel(spell, casterLevel)
-			if overrides != nil {
-				if rewritten, ok := overrides[i]; ok {
-					value = rewritten
-				}
-			}
-			if value > 0 {
-				scale := float64(1)
-				if s != nil {
-					scale = s.npcEffectValueScale(spell, effect, casterLevel, controlledByPlayer)
-				}
-				fixedBonus += int32(float64(value) * scale)
-			}
+			fixedBonus += valueOf(i, effect)
 		case spellEffectWeaponPercentDamage:
 			// Spell::EffectWeaponDmg weaponDamagePercentMod arm
 			// (SpellEffects.cpp:3406-3414): the 31 CalcValue compounds
@@ -18849,15 +18882,7 @@ func creatureSpellDamageComponents(ctx context.Context, s *Server, spell wotlk.S
 			// it multiplies the weapon damage, it is not a flat value.
 			found = true
 			hasWeapon = true
-			value := effect.CalcValueForLevel(spell, casterLevel)
-			if overrides != nil {
-				if rewritten, ok := overrides[i]; ok {
-					value = rewritten
-				}
-			}
-			if value > 0 {
-				pctMod *= 1 + float64(value)/100
-			}
+			pctMod *= float64(valueOf(i, effect)) / 100
 		}
 	}
 	if hasWeapon {
@@ -18941,7 +18966,7 @@ func creatureWeaponDamageRoll(ctx context.Context, s *Server, m *creatureMotion,
 	}
 	var lo, hi float64
 	if m.MinDamage > 0 && m.MaxDamage >= m.MinDamage {
-		lo, hi = float64(m.MinDamage), float64(m.MaxDamage)
+		lo, hi = s.creatureDamageRange(ctx, m, attType)
 	} else {
 		lvl := float64(casterLevel)
 		if lvl < 1 {

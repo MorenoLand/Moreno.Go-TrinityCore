@@ -614,6 +614,7 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 		friendly[member] = s.engageFriendly(member, targetSess, targetVM)
 	}
 	var engaged []*creatureMotion
+	listed := make(map[*creatureMotion]bool, len(candidates))
 	s.motionMu.Lock()
 	for _, member := range candidates {
 		if member.Health == 0 {
@@ -678,19 +679,23 @@ func (s *Server) memberEngagingTarget(ctx context.Context, motion *creatureMotio
 				s.beginInstanceEncounter(member, targetSess.player)
 			}
 			member.Active = true
-			member.BossAI.OnAggro(ctx, s, member, targetGUID)
 		}
-		if !s.isVehicleAI(member) {
-			if member.AIName == "CasterAI" {
-				s.scheduleCasterAISpellEvents(ctx, member, member.TargetGUID, time.Now(), nil, false)
-			} else {
-				s.scheduleAISpellEvents(member, time.Now())
-			}
+		if !s.isVehicleAI(member) && member.AIName != "CasterAI" {
+			s.scheduleAISpellEvents(member, time.Now())
 		}
 		engaged = append(engaged, member)
+		listed[member] = true
 	}
 	s.motionMu.Unlock()
 	for _, member := range engaged {
+		if listed[member] {
+			if member.BossAI != nil {
+				member.BossAI.OnAggro(ctx, s, member, targetGUID)
+			}
+			if member.AIName == "CasterAI" && !s.isVehicleAI(member) {
+				s.scheduleCasterAISpellEvents(ctx, member, member.TargetGUID, time.Now(), nil, true)
+			}
+		}
 		// JustEngagedWith legs (Creature.cpp:3450): Lua enter-combat,
 		// AICOND_AGGRO spells, SmartAI interrupt + aggro event — the
 		// same set triggerCreatureAggro fires for the engager. The

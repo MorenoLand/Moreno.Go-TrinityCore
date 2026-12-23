@@ -7382,6 +7382,12 @@ func (s *Server) smartDamagedPreLock(ctx context.Context, victim, attacker *crea
 		return
 	}
 	if victim != nil {
+		if victim.BossAI == nil {
+			victim.BossAI = getBossAIForCreature(victim, victim.ScriptName)
+		}
+		if ai, ok := victim.BossAI.(unlockedDamageTakenAI); ok && (!victim.Charmed || s.isVehicleAI(victim)) {
+			ai.OnDamageTakenUnlocked(ctx, s, victim, attackerGUID, damage)
+		}
 		s.smartProcessEvents(ctx, victim, smartEventDamaged, attackerGUID, damage, 0)
 	}
 	clamped := damage

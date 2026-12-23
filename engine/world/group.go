@@ -3513,12 +3513,7 @@ func (s *session) handleResetInstances(ctx context.Context, payload []byte) bool
 					s.server.unloadInstanceRuntimeState(ctx, r.mapID, r.instanceID)
 					s.repositionOfflineGroupMembersToEntrance(ctx, grp, r.mapID)
 				}
-				resetBuf := protocol.NewBuffer(4)
-				resetBuf.WriteU32(r.mapID)
-				// SMSG_INSTANCE_RESET goes to the requester only: C++ fans it
-				// out to the whole group only when InstancesResetAnnounce is
-				// true (Group.cpp:2221-2231; default false, World.cpp:1456).
-				_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET), resetBuf.Bytes(), true)
+				s.sendGroupInstanceReset(grp, r.mapID)
 			}
 			return true
 		}
@@ -3764,6 +3759,23 @@ func (s *session) sendResetInstanceFailed(reason, mapID uint32) {
 	_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET_FAILED), buf.Bytes(), true)
 }
 
+// sendGroupInstanceReset sends SMSG_INSTANCE_RESET to the requester, or to
+// the whole group when InstancesResetAnnounce is on (Group.cpp:2221-2231).
+func (s *session) sendGroupInstanceReset(grp *groupState, mapID uint32) {
+	targets := []*session{s}
+	if s.server.Config.InstancesResetAnnounce {
+		targets = s.server.getGroupSessions(grp.ID)
+	}
+	for _, target := range targets {
+		if target == nil || !target.playerLoaded {
+			continue
+		}
+		buf := protocol.NewBuffer(4)
+		buf.WriteU32(mapID)
+		_ = target.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET), buf.Bytes(), true)
+	}
+}
+
 // notifyInstanceResetFailed mirrors the notify arm of InstanceMap::Reset
 // (Map.cpp:4076-4082): every player inside the instance is told to leave
 // so it can be reset.
@@ -3822,14 +3834,10 @@ func (s *session) handleSetDungeonDifficulty(ctx context.Context, payload []byte
 		// (MiscHandler.cpp:1315-1316).
 		if grp.GroupType&0x01 == 0 {
 			// group->ResetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, false, _player):
-			// SMSG_INSTANCE_RESET goes to the requester only (Group.cpp:2221-2231;
-			// InstancesResetAnnounce defaults false, World.cpp:1456). An
-			// occupied instance answers Failed(0) instead (Group.cpp:2221).
+			// an occupied instance answers Failed(0) instead (Group.cpp:2221).
 			reset, failed := s.resetGroupBinds(ctx, grp, false)
 			for _, mapID := range reset {
-				resetBuf := protocol.NewBuffer(4)
-				resetBuf.WriteU32(mapID)
-				_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET), resetBuf.Bytes(), true)
+				s.sendGroupInstanceReset(grp, mapID)
 			}
 			for _, r := range failed {
 				s.sendResetInstanceFailed(0, r.mapID)
@@ -3916,14 +3924,10 @@ func (s *session) handleSetRaidDifficulty(ctx context.Context, payload []byte) b
 		// (MiscHandler.cpp:1380-1381).
 		if grp.GroupType&0x01 == 0 {
 			// group->ResetInstances(INSTANCE_RESET_CHANGE_DIFFICULTY, true, _player):
-			// SMSG_INSTANCE_RESET goes to the requester only (Group.cpp:2221-2231;
-			// InstancesResetAnnounce defaults false, World.cpp:1456). An
-			// occupied instance answers Failed(0) instead (Group.cpp:2221).
+			// an occupied instance answers Failed(0) instead (Group.cpp:2221).
 			reset, failed := s.resetGroupBinds(ctx, grp, true)
 			for _, mapID := range reset {
-				resetBuf := protocol.NewBuffer(4)
-				resetBuf.WriteU32(mapID)
-				_ = s.write(uint16(protocol.OpcodeSMSG_INSTANCE_RESET), resetBuf.Bytes(), true)
+				s.sendGroupInstanceReset(grp, mapID)
 			}
 			for _, r := range failed {
 				s.sendResetInstanceFailed(0, r.mapID)

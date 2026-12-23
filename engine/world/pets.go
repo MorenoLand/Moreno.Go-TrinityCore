@@ -247,6 +247,9 @@ func (s *session) activePetNumber() uint32 {
 	if s.player.PetNumber != 0 {
 		return s.player.PetNumber
 	}
+	if s.player.PetGUID>>48 != 0xF140 {
+		return 0
+	}
 	return uint32(s.player.PetGUID >> 24 & 0x00FFFFFF)
 }
 
@@ -272,253 +275,6 @@ func makePetGUID(number, counter uint32) uint64 {
 		return 0 // ObjectGuid ctor (ObjectGuid.h:130): zero counter is the empty GUID
 	}
 	return uint64(0xF140)<<48 | uint64(number)<<24 | uint64(counter)
-}
-
-type petSpellRank struct {
-	spellID  uint32
-	minLevel uint32
-	autocast bool
-}
-
-type petSpellChain []petSpellRank
-
-var defaultPetSpells = map[uint32][]petSpellChain{
-	// Imp (entry 416)
-	416: {
-		// Firebolt
-		{
-			{3110, 1, true},
-			{7799, 8, true},
-			{7800, 18, true},
-			{7801, 28, true},
-			{7802, 38, true},
-			{11762, 48, true},
-			{11763, 58, true},
-			{27267, 68, true},
-			{47964, 77, true},
-		},
-		// Blood Pact
-		{
-			{6307, 4, true},
-			{7804, 14, true},
-			{7805, 26, true},
-			{11766, 38, true},
-			{11767, 50, true},
-			{27268, 62, true},
-			{47982, 74, true},
-		},
-		// Phase Shift
-		{
-			{4511, 12, true},
-		},
-		// Fire Shield
-		{
-			{2947, 14, true},
-			{8316, 24, true},
-			{8317, 34, true},
-			{11770, 44, true},
-			{11771, 54, true},
-			{27269, 64, true},
-			{47983, 76, true},
-		},
-	},
-	// Voidwalker (entry 1860)
-	1860: {
-		// Torment
-		{
-			{3716, 10, true},
-			{7809, 20, true},
-			{7810, 30, true},
-			{7811, 40, true},
-			{11774, 50, true},
-			{11775, 60, true},
-			{27270, 70, true},
-			{47984, 77, true},
-		},
-		// Sacrifice
-		{
-			{7812, 16, false},
-			{19438, 24, false},
-			{19440, 32, false},
-			{19441, 40, false},
-			{19442, 48, false},
-			{19443, 56, false},
-			{27273, 64, false},
-			{47985, 72, false},
-			{47986, 80, false},
-		},
-		// Consume Shadows
-		{
-			{17767, 20, false},
-			{17850, 28, false},
-			{17851, 36, false},
-			{17852, 44, false},
-			{17853, 52, false},
-			{17854, 60, false},
-			{27272, 68, false},
-			{47987, 76, false},
-			{47988, 80, false},
-		},
-		// Suffering
-		{
-			{17735, 24, true},
-			{17750, 34, true},
-			{17751, 44, true},
-			{17752, 54, true},
-			{27271, 64, true},
-			{33701, 72, true},
-			{47989, 80, true},
-		},
-	},
-	// Succubus (entry 1863)
-	1863: {
-		// Lash of Pain
-		{
-			{7814, 20, true},
-			{7815, 28, true},
-			{7816, 36, true},
-			{11778, 44, true},
-			{11779, 52, true},
-			{11780, 60, true},
-			{27274, 68, true},
-			{47991, 76, true},
-			{47992, 80, true},
-		},
-		// Soothing Kiss
-		{
-			{6360, 22, true},
-			{7813, 32, true},
-			{11784, 42, true},
-			{11785, 52, true},
-			{27275, 62, true},
-		},
-		// Seduction
-		{
-			{6358, 26, false},
-		},
-		// Lesser Invisibility
-		{
-			{7870, 32, false},
-		},
-	},
-	// Felhunter (entry 417)
-	417: {
-		// Devour Magic
-		{
-			{19505, 30, true},
-			{19731, 38, true},
-			{19732, 46, true},
-			{19733, 54, true},
-			{19734, 62, true},
-			{19735, 70, true},
-			{27276, 74, true},
-			{48011, 80, true},
-		},
-		// Spell Lock
-		{
-			{19647, 40, false},
-			{19244, 50, false},
-		},
-		// Shadow Bite
-		{
-			{54049, 30, true},
-			{54050, 42, true},
-			{54051, 54, true},
-			{54052, 66, true},
-			{54053, 78, true},
-		},
-		// Fel Intelligence
-		{
-			{57564, 30, true},
-			{57565, 42, true},
-			{57566, 54, true},
-			{57567, 66, true},
-			{54424, 78, true},
-		},
-	},
-	// Felguard (entry 17252)
-	17252: {
-		// Cleave
-		{
-			{30213, 50, true},
-			{30219, 60, true},
-			{30223, 70, true},
-			{47994, 78, true},
-		},
-		// Intercept
-		{
-			{30151, 50, true},
-			{30194, 60, true},
-			{30198, 70, true},
-			{47996, 78, true},
-		},
-		// Anguish
-		{
-			{30211, 50, true},
-			{30148, 60, true},
-			{30149, 70, true},
-			{47993, 78, true},
-		},
-		// Demonic Frenzy
-		{
-			{32851, 50, true},
-		},
-	},
-	// Water Elemental (entry 510)
-	510: {
-		{
-			{31707, 50, true},
-		},
-		{
-			{33395, 50, false},
-		},
-	},
-	// Risen Ghoul (entry 26125)
-	26125: {
-		{
-			{47468, 55, true},
-		},
-		{
-			{47484, 55, false},
-		},
-		{
-			{47481, 55, false},
-		},
-		{
-			{47482, 55, false},
-		},
-	},
-}
-
-var defaultHunterPetSpells = []petSpellChain{
-	// Growl
-	{
-		{2649, 1, true},
-		{14916, 10, true},
-		{14917, 20, true},
-		{14918, 30, true},
-		{14919, 40, true},
-		{14920, 50, true},
-		{14921, 60, true},
-		{27047, 70, true},
-		{48045, 80, true},
-	},
-	// Cower
-	{
-		{1742, 5, true},
-		{1743, 15, true},
-		{1744, 25, true},
-		{1745, 35, true},
-		{1746, 45, true},
-		{1747, 55, true},
-		{27048, 65, true},
-		{48046, 75, true},
-	},
-}
-
-type pSpell struct {
-	id     uint32
-	active uint8
 }
 
 // petLearnActiveState bridges the ACT_DECIDE arm of Pet::addSpell
@@ -569,38 +325,6 @@ func (s *session) learnPetFamilyPassives(ctx context.Context, petID uint32, entr
 	}
 }
 
-func getPetSpellsForLevel(entry uint32, level uint32) []pSpell {
-	var result []pSpell
-	chains, ok := defaultPetSpells[entry]
-	if !ok {
-		chains = defaultHunterPetSpells
-	}
-	for _, chain := range chains {
-		var bestRank *petSpellRank
-		for i := range chain {
-			if chain[i].minLevel <= level {
-				bestRank = &chain[i]
-			}
-		}
-		if bestRank != nil {
-			active := uint8(petActionDisabled)
-			if bestRank.autocast {
-				active = uint8(petActionEnabled)
-			}
-			result = append(result, pSpell{id: bestRank.spellID, active: active})
-		}
-	}
-	return result
-}
-
-func getPetSpellChains(entry uint32) []petSpellChain {
-	chains, ok := defaultPetSpells[entry]
-	if !ok {
-		chains = defaultHunterPetSpells
-	}
-	return chains
-}
-
 func (s *session) generatePetName(ctx context.Context, entry uint32) string {
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil && entry != 0 {
 		wdb := s.server.WorldStore.DB
@@ -640,8 +364,8 @@ func (s *session) generatePetName(ctx context.Context, entry uint32) string {
 
 // petTemplateName mirrors the fresh-summon name in Pet::Create
 // (Pet.cpp:1853-1872): a newly created pet takes its creature template
-// name. GeneratePetName never runs on the fresh path
-// (Player.cpp:27004-27041 has no rename arm).
+// name, which Spell::EffectSummonPet (SpellEffects.cpp:3096-3099) replaces
+// with a generated one when the entry has name parts.
 func (s *session) petTemplateName(ctx context.Context, entry uint32) string {
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil && entry != 0 {
 		var cName string
@@ -923,13 +647,13 @@ func (s *session) getPetAttributes(ctx context.Context, entry, level uint32, pet
 	return attributes
 }
 
-func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64, pvpFlags uint8, movementFlags, movementFlagsExtra uint32) []byte {
-	return buildPetUpdateForViewer(petGUID, petNumber, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, attributes, curHappiness, ownerGUID, faction, petType, createdBySpell, petExperience, petNextLevelXP, boundingRadius, combatReach, scale, x, y, z, o, apBase, apMods, apMult, minDmg, maxDmg, permanent, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, pvpFlags, movementFlags, movementFlagsExtra, true)
+func buildPetUpdate(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, gender uint8, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64, pvpFlags uint8, movementFlags, movementFlagsExtra uint32) []byte {
+	return buildPetUpdateForViewer(petGUID, petNumber, entry, level, modelID, gender, curHealth, maxHealth, curMana, maxMana, attributes, curHappiness, ownerGUID, faction, petType, createdBySpell, petExperience, petNextLevelXP, boundingRadius, combatReach, scale, x, y, z, o, apBase, apMods, apMult, minDmg, maxDmg, permanent, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, pvpFlags, movementFlags, movementFlagsExtra, true)
 }
 
 // buildPetUpdateForViewer: UF_FLAG_OWNER fields (stats, AP, damage,
 // pet XP) reach only the owner viewer (Unit.cpp:13824-13825).
-func buildPetUpdateForViewer(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64, pvpFlags uint8, movementFlags, movementFlagsExtra uint32, ownerViewer bool) []byte {
+func buildPetUpdateForViewer(petGUID uint64, petNumber, entry uint32, level uint32, modelID uint32, gender uint8, curHealth uint32, maxHealth uint32, curMana uint32, maxMana uint32, attributes [5]uint32, curHappiness uint32, ownerGUID uint64, faction uint32, petType uint8, createdBySpell, petExperience, petNextLevelXP uint32, boundingRadius, combatReach, scale, x, y, z, o float32, apBase, apMods uint32, apMult, minDmg, maxDmg float32, permanent bool, attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor float64, pvpFlags uint8, movementFlags, movementFlagsExtra uint32, ownerViewer bool) []byte {
 	values := make([]uint32, creatureValuesCount)
 	values[0] = uint32(petGUID)
 	values[1] = uint32(petGUID >> 32)
@@ -1002,7 +726,7 @@ func buildPetUpdateForViewer(petGUID uint64, petNumber, entry uint32, level uint
 		values[unitFieldPower1+petPowerTypeEnergy] = petEnergyMax
 		values[unitFieldMaxPower1+petPowerTypeEnergy] = petEnergyMax
 	}
-	values[unitFieldBytes0] = petClass<<8 | powerType<<24
+	values[unitFieldBytes0] = petClass<<8 | uint32(gender)<<16 | powerType<<24
 	// CharmInfo::SetPetNumber (Unit.cpp:10114-10121): a temporary pet
 	// keeps its number in memory but sends UNIT_FIELD_PETNUMBER 0
 	// (Pet::IsPermanentPetFor, Pet.cpp:1832-1851).
@@ -1523,8 +1247,9 @@ func (s *session) spawnPet(ctx context.Context, petID uint32, entry uint32, name
 				petMoveFlags &^= debugMoveFlagSplineEnabled
 			}
 		}
-		updateBlockNonOwner = buildPetUpdateForViewer(petGUID, petID, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, s.player.PVPFlags, petMoveFlags, petMoveFlagsExtra, false)
-		updateBlock = buildPetUpdate(petGUID, petID, entry, level, modelID, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, s.player.PVPFlags, petMoveFlags, petMoveFlagsExtra)
+		petModel, _ := s.server.modelInfo(modelID)
+		updateBlockNonOwner = buildPetUpdateForViewer(petGUID, petID, entry, level, modelID, petModel.Gender, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, s.player.PVPFlags, petMoveFlags, petMoveFlagsExtra, false)
+		updateBlock = buildPetUpdate(petGUID, petID, entry, level, modelID, petModel.Gender, curHealth, maxHealth, curMana, maxMana, fieldStats, uint32(petHappiness), s.playerGUID, faction, uint8(petType), uint32(createdBySpell), uint32(petExperience), petNextLevelXP, petBoundingRadius, petCombatReach, petScale, petX, petY, petZ, petO, apBase, apMods, apMult, minDmg, maxDmg, isPermanentPet(petType, s.player.Class, uint32(creatureType)), attackFactor, offhandAttackFactor, rangedAttackFactor, castFactor, s.player.PVPFlags, petMoveFlags, petMoveFlagsExtra)
 	}
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(updateBlock)
@@ -1684,7 +1409,7 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 			if aura.Amount == 0 && effect.BasePoints >= 0 {
 				aura.Amount = uint32(effect.BasePoints)
 			}
-			aura.Positive = !isHarmfulAura(effect.Aura)
+			aura.Positive, _ = auraPositivity(spell, aura.EffectMask, false)
 			aura.StackAmount = spell.StackAmount
 			break
 		}
@@ -1839,7 +1564,7 @@ func (s *session) loadPetAuras(ctx context.Context, petID uint32, petGUID uint64
 // (Pet.cpp:1466-1467): a passive spell in the pet's spellbook is cast on
 // the pet itself, triggered, when learned — and again on load, since
 // Pet::LoadPetFromDB re-adds every pet_spell row. Go learns the rows in
-// learnPetFamilyPassives / getPetSpellsForLevel without casting them, so
+// loadPetSpells without casting them, so
 // no pet passive ever became an aura: the scaling auras (spell_pet.cpp
 // 34947/34902/35695/19591 family), Ferocious Inspiration, avoidance and
 // every other pet passive were spellbook entries only. The cast runs at
@@ -2071,6 +1796,10 @@ func (s *session) unsummonPet(ctx context.Context, mode uint8) {
 		return
 	}
 	petGUID := s.player.PetGUID
+	if guardian := s.findCreatureMotion(petGUID); isPlainGuardian(guardian) {
+		s.server.expireTempSummonGuardian(ctx, guardian)
+		return
+	}
 	petID := s.petNumberForGUID(petGUID)
 
 	if petID != 0 && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
@@ -2395,6 +2124,7 @@ func (s *session) resummonTemporaryPet(ctx context.Context) {
 	}
 	petNumber := uint32(petID)
 	s.temporaryUnsummonedPetNumber = 0
+	s.loadPetSpells(ctx, petNumber, uint32(entry), petLevel)
 	s.spawnPet(ctx, petNumber, uint32(entry), name, petLevel, uint32(modelID), uint32(curHealth), maxHealth, uint32(curMana), maxMana, uint8(reactState), sessionDestSnapshot{}, false)
 }
 
@@ -2803,6 +2533,7 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 				petName = newName
 			}
 		}
+		s.loadPetSpells(ctx, uint32(petID), uint32(pEntry), uint32(level))
 		s.removeDemonicSacrificeAuras()
 		s.spawnPet(ctx, uint32(petID), uint32(pEntry), petName, uint32(level), uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMana, uint8(reactState), dest, false)
 		return 0
@@ -2839,11 +2570,7 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 			"UPDATE character_pet SET slot = 0, level = ?, curhealth = ?, curmana = ?, savetime = ? WHERE id = ? AND owner = ?",
 			level, curHealth, curMana, time.Now().Unix(), petID, s.playerGUID)
 
-		spells := getPetSpellsForLevel(entry, uint32(level))
-		for _, sp := range spells {
-			_, _ = cdb.ExecContext(ctx, "INSERT OR IGNORE INTO pet_spell (guid, spell, active) VALUES (?, ?, ?)", petID, sp.id, sp.active)
-		}
-		s.learnPetFamilyPassives(ctx, uint32(petID), entry)
+		s.loadPetSpells(ctx, uint32(petID), entry, uint32(level))
 
 		// A re-summoned ghoul gets a new generated name
 		// (Player.cpp:26986-26991); SummonPet returns nullptr on a DB-load
@@ -2871,6 +2598,9 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 	}
 
 	petName = s.petTemplateName(ctx, entry)
+	if newName := s.generatePetName(ctx, entry); newName != "" {
+		petName = newName
+	}
 	playerLevel := uint32(s.player.Level)
 	if playerLevel == 0 {
 		playerLevel = 1
@@ -2899,14 +2629,10 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 		"INSERT INTO character_pet (id, entry, owner, modelid, CreatedBySpell, PetType, level, exp, Reactstate, name, renamed, slot, curhealth, curmana, curhappiness, savetime, abdata) VALUES (?, ?, ?, ?, ?, 0, ?, 0, 1, ?, 0, 0, ?, ?, 0, ?, '')",
 		newPetID, entry, s.playerGUID, model, spellID, playerLevel, petName, maxHP, maxMP, now)
 
-	spells := getPetSpellsForLevel(entry, playerLevel)
-	for _, sp := range spells {
-		_, _ = cdb.ExecContext(ctx, "INSERT INTO pet_spell (guid, spell, active) VALUES (?, ?, ?)", newPetID, sp.id, sp.active)
-	}
-	s.learnPetFamilyPassives(ctx, newPetID, entry)
-
+	book := s.loadPetSpells(ctx, newPetID, entry, playerLevel)
 	s.removeDemonicSacrificeAuras()
 	s.spawnPet(ctx, newPetID, entry, petName, playerLevel, model, maxHP, maxHP, maxMP, maxMP, 1, dest, true)
+	book.sendEvents()
 	return s.player.PetGUID
 }
 
@@ -2915,8 +2641,8 @@ func (s *session) handleSummonPet(ctx context.Context, spellID uint32, entry uin
 // the VEHICLE-control arm (2361-2400), the VEHICLE/VEHICLE2-title arm
 // (2273-2278), the PUPPET arm (2353-2359), the MINIPET arm (2303-2315)
 // and the default leg (2319-2341). The guardian arms (Flags&512,
-// PET/GUARDIAN/GUARDIAN2/MINION titles, PET control) stay on
-// handleSummonPet, and TOTEM/LIGHTWELL titles stay out (summonTotem);
+// PET/GUARDIAN/GUARDIAN2/MINION titles, PET control) go through
+// summonGuardians, and TOTEM/LIGHTWELL titles stay out (summonTotem);
 // callers gate via summonPropsNeedsTemp. Every arm rides the shared
 // summonTempCreature funnel, so the create block, owner/creator stamps,
 // lifetime and phase match the creature path. Returns the summoned GUID,
@@ -2952,7 +2678,7 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 	// C++ damage (SpellEffects.cpp:2225-2242): the effect's calculated
 	// value at the caster's level keys the multi-summon property-ID list
 	// and the VEHICLE arm's ride-spell/seat value.
-	value := eff.CalcValueForLevel(spell, casterLevel)
+	value := s.effectValue(spell, eff, casterLevel)
 	numSummons := uint32(1)
 	switch props.ID {
 	case 64, 61, 1101, 66, 648, 2301, 1061, 1261, 629, 181, 715, 1562, 833, 1161, 713:
@@ -2961,7 +2687,7 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 		}
 	}
 	radius := float32(0)
-	if v, ok, rerr := s.server.Data.SpellRadius(eff.RadiusIndex, casterLevel); rerr == nil && ok {
+	if v, ok, rerr := s.server.Data.SpellRadius(eff.RadiusIndex, 0); rerr == nil && ok {
 		radius = v
 	}
 	summonType := uint8(tempSummonDeadDespawn)
@@ -3187,8 +2913,8 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 			// Default leg (SpellEffects.cpp:2319-2341): numSummons
 			// spawns, later ones randomized within the effect
 			// radius; the ALLY owner/faction stamp (2333-2337)
-			// only — the funnel already stamps OwnerGUID.
-			var first *creatureMotion
+			// only — the funnel already stamps OwnerGUID. Each spawn logs
+			// here (2339), so the caller gets no GUID to log.
 			for count := uint32(0); count < numSummons; count++ {
 				px, py, pz := x, y, z
 				if count > 0 {
@@ -3203,14 +2929,9 @@ func (s *session) handleSummonTypeTemp(ctx context.Context, spell wotlk.Spell, e
 					summoned.Faction = s.effectiveFactionTemplate(s.player.Race)
 					s.server.motionMu.Unlock()
 				}
-				if first == nil {
-					first = summoned
-				}
+				s.sendSummonObjectLog(spell.ID, eff.Effect, summoned.GUID)
 			}
-			if first == nil {
-				return 0
-			}
-			return first.GUID
+			return 0
 		}
 	default:
 		// Unknown control: Map::SummonCreature returns null (Object.cpp
@@ -3243,7 +2964,7 @@ func (s *session) handleResurrectPet(ctx context.Context, spellID uint32, eff wo
 			dmgSpell = sp
 		}
 	}
-	damage := eff.CalcValueForLevel(dmgSpell, uint32(s.player.Level))
+	damage := s.effectValue(dmgSpell, eff, uint32(s.player.Level))
 	if damage < 0 {
 		return // SpellEffects.cpp:4761
 	}
@@ -3252,70 +2973,59 @@ func (s *session) handleResurrectPet(ctx context.Context, spellID uint32, eff wo
 		return
 	}
 
-	var petID, entry, modelID, level, petType, reactState, curMana int64
-	var petName string
-	err := cdb.QueryRowContext(ctx,
-		"SELECT id, entry, modelid, level, COALESCE(PetType, 0), name, COALESCE(Reactstate, 1), COALESCE(curmana, 0) FROM character_pet WHERE owner = ? ORDER BY slot ASC LIMIT 1",
-		s.playerGUID).Scan(&petID, &entry, &modelID, &level, &petType, &petName, &reactState, &curMana)
-	if err != nil || petID == 0 {
-		return
-	}
-
-	maxHP, _, maxMP, _ := s.getPetStats(ctx, uint32(entry), uint32(level), uint8(petType), uint32(petID))
-	// SpellEffects.cpp:4799: SetHealth(CountPctFromMaxHealth(damage)) — the
-	// revive is a percent of max, not a full heal; mana is untouched (C++
-	// sets health only).
-	reviveHP := maxHP * uint32(damage) / 100
-	if maxMP > 0 && uint32(curMana) > maxMP {
-		curMana = int64(maxMP)
-	}
-
-	petNumber := uint32(petID)
-	if s.player.PetGUID != 0 && s.activePetNumber() == petNumber {
+	if s.player.PetGUID != 0 {
 		s.server.motionMu.Lock()
 		motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, s.player.PetGUID)
-		if motion != nil && motion.Health > 0 {
-			// Pet already alive in the world: nothing to revive
-			// (SpellEffects.cpp:4783).
-			s.server.motionMu.Unlock()
-			return
-		}
 		if motion != nil {
-			// Dead pet still in the world: revive in place
-			// (SpellEffects.cpp:4785-4799) — repositioned at the owner
-			// (GetClosePoint has no Go bridge; the follow AI re-separates
-			// to PET_FOLLOW_DIST on its next step), dynamic flags cleared
-			// (UNIT_DYNFLAG_NONE), health set to the revive percent.
+			if motion.Health > 0 {
+				s.server.motionMu.Unlock()
+				return
+			}
+			petReach := motion.combatReachOrDefault()
+			s.server.motionMu.Unlock()
+			// The corpse moves to the owner before the revive so it takes no aggro on the way (SpellEffects.cpp:4785-4794).
+			x, y := s.server.miscClosePoint(s.player.Map, s.player.X, s.player.Y, s.player.Z, s.player.Orientation+math.Pi/2, miscPlayerCombatReach(s.player), petReach, petFollowDistanceDBC)
+			s.server.creatureNearTeleportTo(ctx, motion, x, y, s.player.Z, s.player.Orientation)
+			s.server.motionMu.Lock()
+			reviveHP := uint32(uint64(motion.MaxHealth) * uint64(damage) / 100)
 			motion.Health = reviveHP
 			motion.DeathState = creatureDeathAlive
 			motion.DynamicFlags = 0
+			motion.UnitFlags &^= unitFlagSkinnable
 			motion.InCombat = false
 			motion.TargetGUID = 0
+			motion.PetStayX, motion.PetStayY, motion.PetStayZ = motion.X, motion.Y, motion.Z
+			motion.PetAtStay = motion.PetCommand == PetCommandStay
+			motion.PetReturning = false
+			unitFlags := motion.UnitFlags
 			s.server.motionMu.Unlock()
-			// EffectRevivePet NearTeleportTo's the corpse to the owner
-			// (SpellEffects.cpp:4793) via the shared twin; the revive
-			// fields above are already written, as the helper has no
-			// alive gate.
-			s.server.creatureNearTeleportTo(ctx, motion, s.player.X, s.player.Y, s.player.Z, s.player.Orientation)
-			_, _ = cdb.ExecContext(ctx,
-				"UPDATE character_pet SET slot = 0, curhealth = ?, savetime = ? WHERE id = ? AND owner = ?",
-				reviveHP, time.Now().Unix(), petID, s.playerGUID)
-			s.server.broadcastCreatureValuesUpdateInInstance(s.player.Map, s.player.InstanceID, s.player.PetGUID, map[int]uint32{
-				unitFieldHealth:       reviveHP,
-				unitFieldDynamicFlags: 0,
-			})
+			_, _ = cdb.ExecContext(ctx, "UPDATE character_pet SET slot = 0, curhealth = ?, savetime = ? WHERE id = ? AND owner = ?", reviveHP, time.Now().Unix(), s.activePetNumber(), s.playerGUID)
+			s.server.broadcastCreatureValuesUpdateInInstance(s.player.Map, s.player.InstanceID, s.player.PetGUID, map[int]uint32{unitFieldHealth: reviveHP, unitFieldDynamicFlags: 0, unitFieldFlags: unitFlags})
 			return
 		}
 		s.server.motionMu.Unlock()
-		// PetGUID set but no world motion (despawned): fall through to the
-		// DB summon leg below, matching SummonPet.
 	}
-
-	_, _ = cdb.ExecContext(ctx,
-		"UPDATE character_pet SET slot = 0, curhealth = ?, savetime = ? WHERE id = ? AND owner = ?",
-		reviveHP, time.Now().Unix(), petID, s.playerGUID)
-
-	s.spawnPet(ctx, petNumber, uint32(entry), petName, uint32(level), uint32(modelID), reviveHP, maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{}, false)
+	// No pet in the world: the current or first unslotted pet is summoned, and only a dead one is revived (SpellEffects.cpp:4774-4783).
+	var petID, entry, modelID, level, petType, reactState, curHealth, curMana int64
+	var petName string
+	err := cdb.QueryRowContext(ctx,
+		"SELECT id, entry, modelid, level, COALESCE(PetType, 0), name, COALESCE(Reactstate, 1), COALESCE(curhealth, 0), COALESCE(curmana, 0) FROM character_pet WHERE owner = ? AND slot IN (0, 100) ORDER BY slot ASC LIMIT 1",
+		s.playerGUID).Scan(&petID, &entry, &modelID, &level, &petType, &petName, &reactState, &curHealth, &curMana)
+	if err != nil || petID == 0 {
+		return
+	}
+	if curHealth > 0 || uint8(petType) == petTypeSummon {
+		s.handleSummonPet(ctx, spellID, 0, sessionDestSnapshot{})
+		return
+	}
+	maxHP, _, maxMP, _ := s.getPetStats(ctx, uint32(entry), uint32(level), uint8(petType), uint32(petID))
+	reviveHP := uint32(uint64(maxHP) * uint64(damage) / 100)
+	if maxMP > 0 && uint32(curMana) > maxMP {
+		curMana = int64(maxMP)
+	}
+	_, _ = cdb.ExecContext(ctx, "UPDATE character_pet SET slot = 0, curhealth = ?, savetime = ? WHERE id = ? AND owner = ?", reviveHP, time.Now().Unix(), petID, s.playerGUID)
+	s.loadPetSpells(ctx, uint32(petID), uint32(entry), uint32(level))
+	s.spawnPet(ctx, uint32(petID), uint32(entry), petName, uint32(level), uint32(modelID), reviveHP, maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{}, false)
 }
 
 func (s *session) handleTameCreature(ctx context.Context, spellID uint32, targetGUID uint64) {
@@ -3371,14 +3081,7 @@ func (s *session) handleTameCreature(ctx context.Context, spellID uint32, target
 	if !s.createTamedPetFromEntry(ctx, cdb, spellID, targetEntry, petLevel, displayID) {
 		return
 	}
-	s.sendDestroyObject(targetGUID, false)
-	s.server.motionMu.Lock()
-	delete(s.server.motionMapLocked(s.player.Map, s.player.InstanceID), targetGUID)
-	s.server.motionMu.Unlock()
-	destroyBuf := protocol.NewBuffer(9)
-	destroyBuf.WriteU64(targetGUID)
-	destroyBuf.WriteU8(0)
-	s.server.broadcastToVisibleSetFromSession(s, uint16(protocol.OpcodeSMSG_DESTROY_OBJECT), destroyBuf.Bytes())
+	s.server.despawnCreatureMotionForced(ctx, s.player.Map, s.player.InstanceID, targetGUID)
 }
 
 // createTamedPetFromEntry builds a hunter pet from a creature entry and
@@ -3471,12 +3174,7 @@ func (s *session) createTamedPetFromEntry(ctx context.Context, cdb *sql.DB, spel
 		return false
 	}
 
-	spells := getPetSpellsForLevel(creatureEntry, petLevel)
-	for _, sp := range spells {
-		_, _ = cdb.ExecContext(ctx, "INSERT INTO pet_spell (guid, spell, active) VALUES (?, ?, ?)", newPetID, sp.id, sp.active)
-	}
-	s.learnPetFamilyPassives(ctx, newPetID, creatureEntry)
-
+	s.loadPetSpells(ctx, newPetID, creatureEntry, petLevel).sendEvents()
 	s.spawnPet(ctx, newPetID, creatureEntry, cName, petLevel, modelID, maxHP, maxHP, maxMP, maxMP, 1, sessionDestSnapshot{}, false)
 	return true
 }
@@ -3656,32 +3354,26 @@ func (s *session) teachPetSpell(ctx context.Context, spellID uint32) {
 	if motion == nil {
 		return
 	}
-	s.server.motionMu.Lock()
-	for _, sp := range motion.Spells {
-		if sp == spellID {
-			s.server.motionMu.Unlock()
-			return
-		}
+	petNumber := s.player.PetNumber
+	if petNumber == 0 {
+		petNumber = s.petNumberForGUID(s.player.PetGUID)
 	}
-	motion.Spells = append(motion.Spells, spellID)
+	book := s.loadPetSpellBook(ctx, petNumber)
+	if book == nil || !book.learn(spellID) {
+		return
+	}
+	book.save(ctx)
+	book.syncLive(ctx)
+	s.server.motionMu.Lock()
 	// Pet::addSpell recomputes the free-points byte only when the learned
 	// spell carries a talent cost (Pet.cpp:1475-1483), so a GM-set override
 	// drops only for talent spells taught this way.
 	if cost, costErr := s.server.Data.TalentSpellCost(spellID); costErr == nil && cost > 0 {
 		motion.PetFreeTalentPointsOverrideSet = false
 	}
-	entry, reactState := motion.Entry, motion.ReactState
+	entry, reactState := motion.Entry, motion.PetReact
 	s.server.motionMu.Unlock()
-	petNumber := s.player.PetNumber
-	if petNumber == 0 {
-		petNumber = s.petNumberForGUID(s.player.PetGUID)
-	}
-	if petNumber != 0 && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "INSERT OR REPLACE INTO pet_spell (guid, spell, active) VALUES (?, ?, ?)", petNumber, spellID, s.petLearnActiveState(spellID))
-	}
-	learnedBuf := protocol.NewBuffer(4)
-	learnedBuf.WriteU32(spellID)
-	_ = s.write(uint16(protocol.OpcodeSMSG_PET_LEARNED_SPELL), learnedBuf.Bytes(), true)
+	book.sendEvents()
 	s.sendPetSpells(ctx, petNumber, entry, reactState)
 }
 
@@ -4078,7 +3770,7 @@ func (s *session) summonStabledPet(ctx context.Context, cdb *sql.DB, petNumber u
 	if curMana > int64(maxMP) {
 		curMana = int64(maxMP)
 	}
-	s.learnPetFamilyPassives(ctx, uint32(petID), uint32(entry))
+	s.loadPetSpells(ctx, uint32(petID), uint32(entry), petLevel)
 	s.spawnPet(ctx, uint32(petID), uint32(entry), petName, petLevel, uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{}, false)
 	if s.player.PetGUID != 0 {
 		_ = s.sendTalentsInfo(true)
@@ -4668,7 +4360,7 @@ func (s *session) handlePetAction(ctx context.Context, payload []byte) bool {
 			// but only for the player's own pet: C++ SetReactState is
 			// per-creature in-memory, so reacting a charmed creature must not
 			// overwrite the slot-0 pet's saved Reactstate.
-			if petGUID == s.player.PetGUID && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+			if s.petNumberForGUID(petGUID) != 0 && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 				_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_pet SET Reactstate = ? WHERE owner = ? AND slot = 0", spellOrAction, s.playerGUID)
 			}
 			s.debug("pet reaction state changed", "account", s.accountName, "pet", petGUID, "react", spellOrAction)
@@ -5241,6 +4933,14 @@ func (s *session) petKnowsSpell(ctx context.Context, motion *creatureMotion, spe
 		if known == spellID {
 			return true
 		}
+	}
+	if s.server != nil && isPlainGuardian(motion) {
+		for _, known := range s.server.loadCreatureSpellsIndexed(ctx, motion.Entry) {
+			if known == spellID {
+				return true
+			}
+		}
+		return false
 	}
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.player == nil || s.player.PetNumber == 0 {
 		return false

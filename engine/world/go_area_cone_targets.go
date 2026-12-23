@@ -157,7 +157,7 @@ func (s *session) spellGOAreaRadius(spell wotlk.Spell, effectMask uint32) float6
 	if radius <= 0 {
 		if rangeEntry, ok, err := s.server.Data.SpellRange(spell.RangeIndex); err == nil && ok {
 			radius = float64(rangeEntry.MaxHostile)
-			if !isHarmfulSpell(spell) {
+			if spellIsPositive(spell) {
 				radius = float64(rangeEntry.MaxFriendly)
 			}
 		}
@@ -335,8 +335,8 @@ func (s *session) spellGOAreaTargetsWithMasksAndCenters(ctx context.Context, spe
 // coneAngle = M_PI/2 (WorldObjectSpellConeTargetCheck, Spell.cpp:8432); the
 // direction gate is C++-custom-attr driven: CU_CONE_BACK (set in
 // SpellMgr.cpp:2840 when SpellVisual[0] == 3879) keeps targets in the back
-// cone, CU_CONE_LINE has no write site in C++ (verified: only the read at
-// Spell.cpp:8439) and is a no-op, otherwise the front cone
+// cone, CU_CONE_LINE (set by spell_custom_attr rows, read at
+// Spell.cpp:8439) keeps targets in a line, otherwise the front cone
 // (Position::HasInArc, Position.cpp:120: "always have self in arc" is
 // vacuous here — a GO never is the caster). The range and condition terms
 // are the GO halves of WorldObjectSpellConeTargetCheck/
@@ -367,8 +367,6 @@ func (s *session) spellGOConeTargetsWithMasks(ctx context.Context, spell wotlk.S
 	// selection adds its matches. The selecting slot is A when A is 108,
 	// else B when B is 108 and A did not consume the effect's processed
 	// slot (Spell.cpp:866-900).
-	// SpellMgr.cpp:2840 — CU_CONE_BACK comes from SpellVisual[0] == 3879.
-	backCone := len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3879
 	legs := make([]goAreaLeg, 0)
 	maxRadius := float64(0)
 	for i, eff := range spell.Effects {
@@ -401,14 +399,7 @@ func (s *session) spellGOConeTargetsWithMasks(ctx context.Context, spell wotlk.S
 	masks := make(map[uint64]uint32)
 	seen := make(map[uint64]struct{})
 	s.scanNearbyGameObjects(ctx, float32(maxRadius), func(g nearbyGameObject) {
-		if backCone {
-			// WorldObject::isInBack (Object.cpp:1417): !HasInArc(2*pi -
-			// arc, target).
-			if hasInArc(s.player.Orientation, s.player.X, s.player.Y, g.x, g.y, 2*math.Pi-math.Pi/2) {
-				return
-			}
-		} else if !hasInArc(s.player.Orientation, s.player.X, s.player.Y, g.x, g.y, math.Pi/2) {
-			// WorldObject::isInFront (Object.cpp:1412): HasInArc(pi/2).
+		if !coneSelects(spell, s.player.Orientation, s.player.X, s.player.Y, playerCombatReachOrDefault(s.player.CombatReach), g.x, g.y, 0) {
 			return
 		}
 		var matchMask uint32
@@ -458,7 +449,7 @@ func (s *Server) creatureGOAreaRadius(m *creatureMotion, spell wotlk.Spell, effe
 	if radius <= 0 {
 		if rangeEntry, ok, err := s.Data.SpellRange(spell.RangeIndex); err == nil && ok {
 			radius = float64(rangeEntry.MaxHostile)
-			if !isHarmfulSpell(spell) {
+			if spellIsPositive(spell) {
 				radius = float64(rangeEntry.MaxFriendly)
 			}
 		}
@@ -605,7 +596,6 @@ func (s *Server) creatureGOConeTargetsWithMasks(ctx context.Context, m *creature
 	if spellSearchPlayersOnly(spell) {
 		return nil, nil
 	}
-	backCone := len(spell.SpellVisual) > 0 && spell.SpellVisual[0] == 3879
 	legs := make([]goAreaLeg, 0)
 	for i, eff := range spell.Effects {
 		if eff.Effect == 0 {
@@ -635,11 +625,7 @@ func (s *Server) creatureGOConeTargetsWithMasks(ctx context.Context, m *creature
 	seen := make(map[uint64]struct{})
 	for _, leg := range legs {
 		s.scanNearbyGameObjectsAtServer(ctx, m.Map, m.InstanceID, m.X, m.Y, float32(leg.radius), func(g nearbyGameObject) {
-			if backCone {
-				if hasInArc(m.Orientation, m.X, m.Y, g.x, g.y, 2*math.Pi-math.Pi/2) {
-					return
-				}
-			} else if !hasInArc(m.Orientation, m.X, m.Y, g.x, g.y, math.Pi/2) {
+			if !coneSelects(spell, m.Orientation, m.X, m.Y, m.CombatReach, g.x, g.y, 0) {
 				return
 			}
 			if !s.gameObjectIsInRange(ctx, g, m.X, m.Y, m.Z, leg.radius) || !implicitEntryGOConditionsMet(leg.condRows, g.entry, g.spawnLow) {

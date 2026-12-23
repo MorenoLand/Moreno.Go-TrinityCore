@@ -10,22 +10,13 @@ package wotlk
 // effect mask. Go computes the bits once per spell in Store.Spell and
 // memoizes them in the Store, so every consumer sees the load-time value.
 //
-// Modeled: empty slots, passive spells, SPELL_ATTR0_NEGATIVE_1, the
-// whole-spell pre-scan (heal/learn/skill-step/heal-pct positive;
-// same-target instakill negative; stealth/unattackable positive;
-// school-heal-absorb/empathy/mod-damage-from-caster/prevents-fleeing
-// negative), the unconditional per-effect negative/positive lists, the
-// dispel misc-value negative arm, the unconditional aura negative arms,
-// the triggered-spell recursion (cycle-guarded like the C++ visited set),
-// and the same-target sibling-debuff cross rule. Not modeled (left
-// positive, the C++ tail default): the spell-family flag/ID exception
-// tables, the mechanic IMMUNE_SHIELD arm, the SPELL_ATTR1_UNK11 target
-// sweep, every _isPositiveTarget/bp-dependent arm, and spell_custom_attr
-// DB bits (Go has no spell_custom_attr model).
+// A triggered spell with a lower id is read after its own load pass and one
+// with a higher id before it, as the ascending load loop does.
 
 const (
 	spellAttr0Passive   uint32 = 0x00000040 // SPELL_ATTR0_PASSIVE (SharedDefines.h:418)
 	spellAttr0Negative1 uint32 = 0x04000000 // SPELL_ATTR0_NEGATIVE_1 (SharedDefines.h:438)
+	spellAttr1Unk11     uint32 = 0x00000800 // SPELL_ATTR1_UNK11 (SharedDefines.h)
 
 	spellAttr0CuNegativeEff0 uint32 = 0x00001000 // SPELL_ATTR0_CU_NEGATIVE_EFF0 (SpellInfo.h:190)
 )
@@ -99,6 +90,121 @@ const (
 	dispelEnrage       = 9 // DISPEL_ENRAGE (SharedDefines.h:1413)
 )
 
+// The remaining effect, aura, spell modifier, mechanic and family numbers of the positivity rules (SpellAuraDefines.h, SpellDefines.h, SharedDefines.h).
+const (
+	spellEffectThreat                            = 63
+	spellEffectKnockBack                         = 98
+	spellEffectDispelMechanic                    = 108
+	spellEffectAttackMe                          = 114
+	spellAuraDamageShield                        = 15
+	spellAuraModThreat                           = 10
+	spellAuraModDamageDone                       = 13
+	spellAuraModDamageTaken                      = 14
+	spellAuraObsModHealth                        = 20
+	spellAuraObsModPower                         = 21
+	spellAuraModResistance                       = 22
+	spellAuraPeriodicEnergize                    = 24
+	spellAuraModPacify                           = 25
+	spellAuraModStat                             = 29
+	spellAuraModSkill                            = 30
+	spellAuraModIncreaseSpeed                    = 31
+	spellAuraModIncreaseHealth                   = 34
+	spellAuraModShapeshift                       = 36
+	spellAuraEffectImmunity                      = 37
+	spellAuraModParryPercent                     = 47
+	spellAuraModDodgePercent                     = 49
+	spellAuraModWeaponCritPercent                = 52
+	spellAuraModHitChance                        = 54
+	spellAuraModSpellHitChance                   = 55
+	spellAuraModSpellCritChance                  = 57
+	spellAuraModIncreaseSwimSpeed                = 58
+	spellAuraModDamageDoneCreature               = 59
+	spellAuraModPacifySilence                    = 60
+	spellAuraModCastingSpeedNotStack             = 65
+	spellAuraModDisarm                           = 67
+	spellAuraModPowerCostSchoolPct               = 72
+	spellAuraModPowerCostSchool                  = 73
+	spellAuraModLanguage                         = 75
+	spellAuraMechanicImmunity                    = 77
+	spellAuraModDamagePercentDone                = 79
+	spellAuraModPercentStat                      = 80
+	spellAuraModHealthRegenPercent               = 88
+	spellAuraModDetectRange                      = 91
+	spellAuraModAttackPower                      = 99
+	spellAuraModResistancePct                    = 101
+	spellAuraAddTargetTrigger                    = 109
+	spellAuraOverrideClassScripts                = 112
+	spellAuraModHealing                          = 115
+	spellAuraModHealingPct                       = 118
+	spellAuraModRangedAttackPower                = 124
+	spellAuraModMeleeDamageTaken                 = 125
+	spellAuraModMeleeDamageTakenPct              = 126
+	spellAuraModSpeedAlways                      = 129
+	spellAuraModIncreaseHealthPercent            = 133
+	spellAuraModHealingDone                      = 135
+	spellAuraModHealingDonePercent               = 136
+	spellAuraModTotalStatPercentage              = 137
+	spellAuraModMeleeHaste                       = 138
+	spellAuraModRangedHaste                      = 140
+	spellAuraModResistanceExclusive              = 143
+	spellAuraPowerBurn                           = 162
+	spellAuraModAttackPowerPct                   = 166
+	spellAuraModAttackerSpellCritChance          = 179
+	spellAuraModAttackerMeleeHitChance           = 184
+	spellAuraModAttackerRangedHitChance          = 185
+	spellAuraModAttackerSpellHitChance           = 186
+	spellAuraModAttackerMeleeCritChance          = 187
+	spellAuraModAttackerRangedCritChance         = 188
+	spellAuraModRating                           = 189
+	spellAuraModMeleeRangedHaste                 = 192
+	spellAuraMeleeSlow                           = 193
+	spellAuraModCooldown                         = 196
+	spellAuraModAttackerSpellAndWeaponCritChance = 197
+	spellAuraModAttackerMeleeCritDamage          = 203
+	spellAuraModAttackerRangedCritDamage         = 204
+	spellAuraModSchoolCritDmgTaken               = 205
+	spellAuraHasteSpells                         = 216
+	spellAuraHasteRanged                         = 218
+	spellAuraProcTriggerSpellWithValue           = 231
+	spellAuraModSpeedSlowAll                     = 252
+	spellAuraModDisarmOffhand                    = 254
+	spellAuraModMechanicDamageTakenPercent       = 255
+	spellAuraModDisarmRanged                     = 278
+	spellAuraModCritPct                          = 290
+	spellAuraSetVehicleID                        = 296
+
+	spellModDamage                = 0
+	spellModDuration              = 1
+	spellModThreat                = 2
+	spellModEffect1               = 3
+	spellModCriticalChance        = 7
+	spellModAllEffects            = 8
+	spellModCastingTime           = 10
+	spellModCooldown              = 11
+	spellModEffect2               = 12
+	spellModCost                  = 14
+	spellModJumpTargets           = 17
+	spellModActivationTime        = 19
+	spellModDamageMultiplier      = 20
+	spellModGlobalCooldown        = 21
+	spellModEffect3               = 23
+	spellModValueMultiplier       = 27
+	spellModSpellCostRefundOnFail = 30
+
+	mechanicBandage         = 16
+	mechanicShield          = 19
+	mechanicMount           = 21
+	mechanicInvulnerability = 25
+	mechanicImmuneShield    = 29
+
+	spellFamilyGeneric     = 0
+	spellFamilyWarrior     = 4
+	spellFamilyDruid       = 7
+	spellFamilyRogue       = 8
+	spellFamilyHunter      = 9
+	spellFamilyDeathKnight = 15
+)
+
 // IsPositiveEffect mirrors SpellInfo::IsPositiveEffect
 // (src/server/game/Spells/SpellInfo.cpp:1213-1222): the effect is positive
 // unless its CU_NEGATIVE_EFF bit was set at load.
@@ -107,6 +213,56 @@ func (spell Spell) IsPositiveEffect(effIndex int) bool {
 		return false
 	}
 	return spell.AttributesCu&(spellAttr0CuNegativeEff0<<uint(effIndex)) == 0
+}
+
+func (spell *Spell) isPositive() bool { return spell.AttributesCu&(7*spellAttr0CuNegativeEff0) == 0 }
+
+// isEnemyTarget lists the implicit targets whose check type is TARGET_CHECK_ENEMY (SpellInfo.cpp:218-330).
+func isEnemyTarget(target uint32) bool {
+	switch target {
+	case 2, 6, 15, 16, 24, 28, 53, 54, 93, 104:
+		return true
+	}
+	return false
+}
+
+// isPositiveTarget mirrors _isPositiveTarget (SpellInfo.cpp:3376-3383).
+func isPositiveTarget(effect SpellEffect) bool {
+	return effect.Effect == 0 || (!isEnemyTarget(effect.ImplicitTargetA) && !isEnemyTarget(effect.ImplicitTargetB))
+}
+
+// familyPositivity is the per-spell exception table of _isPositiveEffectImpl (SpellInfo.cpp:3411-3475).
+func familyPositivity(spell *Spell) (decided, positive bool) {
+	flags := spell.SpellFamilyFlags
+	switch spell.SpellFamilyName {
+	case spellFamilyGeneric:
+		switch spell.ID {
+		case 40268, 61987, 61988, 64412, 72410, 71204: // Spiritual Vengeance, Avenging Wrath Marker, Divine Shield exclude aura, Phase Punch, Rune of Blood, Touch of Insignificance
+			return true, false
+		case 24732, 30877, 61716, 61734, 62344, 50344, 61819, 61834: // Bat Costume, Tag Murloc, Rabbit Costume, Noblegarden Bunny, Fists of Stone, Dream Funnel, Manabonked!
+			return true, true
+		}
+	case spellFamilyRogue: // Shadow of Death
+		return spell.ID == 40251, false
+	case spellFamilyMage:
+		switch { // Amplify Magic and Dampen Magic, Permafrost, Arcane Missiles
+		case flags[0] == 0x00002000:
+			return true, true
+		case flags[2] == 0x00000010, flags[0] == 0x00000800:
+			return true, false
+		}
+	case spellFamilyWarrior: // Slam, Execute
+		return flags[0]&0x20200000 != 0, false
+	case spellFamilyPaladin: // judgement related spells
+		return flags[0]&0x208C0000 != 0 || flags[1]&0x00000208 != 0 || flags[2]&0x00000008 != 0, false
+	case spellFamilyHunter: // Aspect of the Viper, Explosive Shot
+		return spell.ID == 34074 || flags[1] == 0x80000000, spell.ID == 34074
+	case spellFamilyDruid: // Starfall
+		return flags[2] == 0x00000100, false
+	case spellFamilyDeathKnight: // Ebon Plague
+		return flags[2] == 0x00000010, false
+	}
+	return false, false
 }
 
 // initializeSpellPositivity mirrors SpellInfo::_InitializeSpellPositivity
@@ -138,12 +294,14 @@ func initializeSpellPositivity(spell *Spell, lookup func(uint32) (Spell, bool), 
 	}
 }
 
-// isPositiveEffectImpl mirrors the DBC-visible unconditional arms of
-// _isPositiveEffectImpl (SpellInfo.cpp:3385-3847) in C++ evaluation order.
+// isPositiveEffectImpl mirrors _isPositiveEffectImpl (SpellInfo.cpp:3385-3847).
 func isPositiveEffectImpl(spell *Spell, effIndex int, lookup func(uint32) (Spell, bool), visiting map[[2]uint32]bool) bool {
 	effect := spell.Effects[effIndex]
 	if effect.Effect == 0 {
 		return true
+	}
+	if !spell.IsPositiveEffect(effIndex) {
+		return false
 	}
 	if spell.Attributes&spellAttr0Passive != 0 {
 		return true
@@ -152,6 +310,20 @@ func isPositiveEffectImpl(spell *Spell, effIndex int, lookup func(uint32) (Spell
 		return false
 	}
 	visiting[[2]uint32{spell.ID, uint32(effIndex)}] = true
+	bp, positiveTarget := effect.CalcValue(), isPositiveTarget(effect)
+	if decided, positive := familyPositivity(spell); decided {
+		return positive
+	}
+	if spell.Mechanic == mechanicImmuneShield {
+		return true
+	}
+	if spell.AttributesEx&spellAttr1Unk11 != 0 {
+		for i := range spell.Effects {
+			if !isPositiveTarget(spell.Effects[i]) {
+				return false
+			}
+		}
+	}
 
 	if decided, positive := prescanEffectPositivity(spell, effIndex); decided {
 		return positive
@@ -168,15 +340,112 @@ func isPositiveEffectImpl(spell *Spell, effIndex int, lookup func(uint32) (Spell
 	case spellEffectEnergize, spellEffectEnergizePct, spellEffectHealPct,
 		spellEffectHealMaxHealth, spellEffectHealMechanical:
 		return true
+	case spellEffectKnockBack, spellEffectCharge, spellEffectPersistentAreaAura, spellEffectAttackMe, spellEffectPowerBurn:
+		if !positiveTarget {
+			return false
+		}
 	case spellEffectDispel:
 		switch effect.MiscValue {
 		case dispelStealth, dispelInvisibility, dispelEnrage:
+			return false
+		}
+		if !positiveTarget {
+			return false
+		}
+	case spellEffectDispelMechanic:
+		if !positiveTarget && isProtectiveMechanic(effect.MiscValue) {
+			return false
+		}
+	case spellEffectThreat, spellEffectModifyThreatPercent:
+		if !positiveTarget && bp > 0 {
 			return false
 		}
 	}
 
 	if isAuraEffect(effect) {
 		switch effect.Aura {
+		case spellAuraModStat, spellAuraModSkill, spellAuraModDodgePercent, spellAuraModHealingDone, spellAuraModDamageDoneCreature,
+			spellAuraObsModHealth, spellAuraObsModPower, spellAuraModCritPct, spellAuraModHitChance, spellAuraModSpellHitChance,
+			spellAuraModSpellCritChance, spellAuraModRangedHaste, spellAuraModMeleeRangedHaste, spellAuraModCastingSpeedNotStack,
+			spellAuraHasteSpells, spellAuraModResistanceExclusive, spellAuraModDetectRange, spellAuraModIncreaseHealthPercent,
+			spellAuraModTotalStatPercentage, spellAuraModIncreaseSwimSpeed, spellAuraModPercentStat, spellAuraModIncreaseHealth,
+			spellAuraModSpeedAlways:
+			if bp < 0 || effect.RealPointsPerLevel < 0 {
+				return false
+			}
+		case spellAuraModAttackspeed, spellAuraModMeleeHaste, spellAuraHasteRanged, spellAuraModDamageDone, spellAuraModResistance,
+			spellAuraModResistancePct, spellAuraModRating, spellAuraModAttackPower, spellAuraModRangedAttackPower,
+			spellAuraModDamagePercentDone, spellAuraModSpeedSlowAll, spellAuraMeleeSlow, spellAuraModAttackPowerPct,
+			spellAuraModHealingDonePercent, spellAuraModHealingPct:
+			if !positiveTarget || bp < 0 {
+				return false
+			}
+		case spellAuraModDamageTaken, spellAuraModMeleeDamageTaken, spellAuraModMeleeDamageTakenPct, spellAuraModSchoolCritDmgTaken,
+			spellAuraModAttackerSpellCritChance, spellAuraModPowerCostSchool, spellAuraModPowerCostSchoolPct,
+			spellAuraModMechanicDamageTakenPercent:
+			if bp > 0 {
+				return false
+			}
+		case spellAuraModDamagePercentTaken:
+			if !positiveTarget && bp > 0 {
+				return false
+			}
+		case spellAuraModHealthRegenPercent:
+			if !positiveTarget && bp < 0 {
+				return false
+			}
+		case spellAuraAddTargetTrigger:
+			return true
+		case spellAuraPeriodicTriggerSpellWithValue, spellAuraPeriodicTriggerSpellFromClient:
+			// A negative effect that lands on a positive target makes this spell's aura a debuff.
+			if triggered, ok := lookup(effect.TriggerSpell); ok {
+				for i := range triggered.Effects {
+					if triggered.Effects[i].Effect == 0 || visiting[[2]uint32{triggered.ID, uint32(i)}] {
+						continue
+					}
+					if isPositiveTarget(triggered.Effects[i]) && !isPositiveEffectImpl(&triggered, i, lookup, visiting) {
+						return false
+					}
+				}
+			}
+		case spellAuraPeriodicTriggerSpell, spellAuraModStun, spellAuraTransform, spellAuraModDecreaseSpeed, spellAuraModFear,
+			spellAuraModTaunt, spellAuraModPacify, spellAuraModPacifySilence, spellAuraModDisarm, spellAuraModDisarmOffhand,
+			spellAuraModDisarmRanged, spellAuraModCharm, spellAuraAoeCharm, spellAuraModPossess, spellAuraModLanguage,
+			spellAuraDamageShield, spellAuraProcTriggerSpell, spellAuraModAttackerMeleeHitChance, spellAuraModAttackerRangedHitChance,
+			spellAuraModAttackerSpellHitChance, spellAuraModAttackerMeleeCritChance, spellAuraModAttackerRangedCritChance,
+			spellAuraModAttackerMeleeCritDamage, spellAuraModAttackerRangedCritDamage, spellAuraModAttackerSpellAndWeaponCritChance,
+			spellAuraDummy, spellAuraPeriodicDummy, spellAuraModHealing, spellAuraModWeaponCritPercent, spellAuraPowerBurn,
+			spellAuraModCooldown, spellAuraModIncreaseSpeed, spellAuraModParryPercent, spellAuraSetVehicleID, spellAuraPeriodicEnergize,
+			spellAuraEffectImmunity, spellAuraOverrideClassScripts, spellAuraModShapeshift, spellAuraModThreat,
+			spellAuraProcTriggerSpellWithValue:
+			if !positiveTarget {
+				return false
+			}
+		case spellAuraMechanicImmunity:
+			if isProtectiveMechanic(effect.MiscValue) {
+				return false
+			}
+		case spellAuraAddFlatModifier, spellAuraAddPctModifier:
+			switch effect.MiscValue {
+			case spellModCastingTime, spellModActivationTime, spellModSpellCostRefundOnFail, spellModGlobalCooldown:
+				if bp > 0 {
+					return false
+				}
+			case spellModCooldown, spellModCost: // depends on the effects before it too (Arcane Power)
+				if !spell.isPositive() && bp > 0 {
+					return false
+				}
+			case spellModEffect1, spellModEffect2, spellModEffect3, spellModAllEffects, spellModThreat, spellModDamageMultiplier, spellModValueMultiplier:
+				return true
+			case spellModDuration, spellModCriticalChance, spellModDamage, spellModJumpTargets:
+				if !spell.isPositive() && bp < 0 {
+					return false
+				}
+			default:
+				if bp < 0 {
+					return false
+				}
+			}
 		case spellAuraModConfuse, spellAuraChannelDeathItem, spellAuraModRoot,
 			spellAuraModSilence, spellAuraModDetaunt, spellAuraGhost,
 			spellAuraPeriodicLeech, spellAuraPeriodicManaLeech, spellAuraModStalked,
@@ -232,6 +501,15 @@ func prescanEffectPositivity(spell *Spell, effIndex int) (bool, bool) {
 		}
 	}
 	return false, false
+}
+
+// isProtectiveMechanic lists the mechanics whose removal or immunity harms the target.
+func isProtectiveMechanic(mechanic int32) bool {
+	switch mechanic {
+	case mechanicBandage, mechanicShield, mechanicMount, mechanicInvulnerability:
+		return true
+	}
+	return false
 }
 
 // isAuraEffect mirrors SpellEffectInfo::IsAura (SpellInfo.cpp:368-371):

@@ -888,6 +888,12 @@ func (s *session) handleDebugLoS(ctx context.Context) bool {
 	return true
 }
 
+const (
+	langSoundNotExist     = "You tried to play the sound %d, but it does not exist."
+	langCinematicNotExist = "You try to view cinematic %d but it doesn't exist."
+	langMovieNotExist     = "You try to view movie %d but it doesn't exist."
+)
+
 // handleDebugPlay mirrors the debugPlayCommandTable (cs_debug.cpp:73-79):
 // ".debug play cinematic|movie|sound|music <id>". Cinematic and movie ride
 // the SendCinematicStart/SendMovieStart packet twins (lua_player.go); the
@@ -898,11 +904,8 @@ func (s *session) handleDebugLoS(ctx context.Context) bool {
 // leg (SMSG_PLAY_SOUND); both write to the invoker only, as C++ passes the
 // handler's player as the recipient. Music follows
 // HandleDebugPlayMusicCommand (cs_debug.cpp:209): SMSG_PLAY_MUSIC to the
-// invoker. DELTA (shared with .misc playall and the Lua sound methods):
-// the CinematicSequences/Movie/SoundEntries DBC existence gates have no Go
-// model, so unknown ids are sent and play nothing client-side instead of
-// reporting not-exist; the "You hear sound" wording is a prose recall of
-// the unseeded LANG text.
+// invoker. Ids without a CinematicSequences/Movie/SoundEntries row are
+// rejected. DELTA: the fly-by camera waypoint dump is not printed.
 func (s *session) handleDebugPlay(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandDebug) {
 		return false
@@ -917,7 +920,24 @@ func (s *session) handleDebugPlay(ctx context.Context, args []string) bool {
 		s.sendSysMessage(syntax)
 		return true
 	}
-	switch strings.ToLower(args[0]) {
+	if s.server == nil {
+		return false
+	}
+	kind := strings.ToLower(args[0])
+	reject := ""
+	switch data := s.server.Data; {
+	case kind == "cinematic" && !data.CinematicExists(id):
+		reject = langCinematicNotExist
+	case kind == "movie" && !data.MovieExists(id):
+		reject = langMovieNotExist
+	case (kind == "sound" || kind == "music") && !data.SoundExists(id):
+		reject = langSoundNotExist
+	}
+	if reject != "" {
+		s.sendSysMessage(fmt.Sprintf(reject, id))
+		return true
+	}
+	switch kind {
 	case "cinematic":
 		pkt := protocol.NewBuffer(4)
 		pkt.WriteU32(uint32(id))
@@ -976,8 +996,7 @@ func (s *session) handleDebugASANOutOfBounds(ctx context.Context, args []string)
 
 // handleDebugWardenForce mirrors HandleDebugWardenForce
 // (cs_debug.cpp:1666): an empty check list returns false, which the
-// C++ framework answers with the node's help; Go has no Warden, so
-// a non-empty list always reports the system disabled. Check ids
+// C++ framework answers with the node's help. Check ids
 // parse as uint16 (ChatCommandArgs.h:62); a bad token is a framework
 // parse failure (LANG_CMDPARSER_* + SetSentErrorMessage), so it
 // messages and returns true.
@@ -988,6 +1007,7 @@ func (s *session) handleDebugWardenForce(ctx context.Context, args []string) boo
 	if len(args) == 0 {
 		return false
 	}
+	var ids []uint16
 	for _, arg := range args {
 		v, ok := parseCommandUint32(arg)
 		if !ok || v > 0xFFFF {
@@ -995,8 +1015,13 @@ func (s *session) handleDebugWardenForce(ctx context.Context, args []string) boo
 			s.sendSysMessage("Invalid check ID.")
 			return true
 		}
+		ids = append(ids, uint16(v))
 	}
-	s.sendSysMessage("Warden system is not enabled")
+	if s.warden == nil {
+		s.sendSysMessage("Warden system is not enabled")
+		return true
+	}
+	s.sendSysMessage(fmt.Sprintf("%d/%d checks queued for your Warden, they should be sent over the next few minutes (depending on settings)", s.warden.forceChecks(ids), len(ids)))
 	return true
 }
 
@@ -2006,13 +2031,10 @@ const (
 
 // nextWeeklyQuestResetTime mirrors World::GetNextWeeklyResetTime
 // (World.cpp:3263-3273): the next daily reset, advanced to the weekly
-// reset weekday. CONFIG_WEEKLY_QUEST_RESET_TIME_WDAY defaults to 3
-// (Wednesday, World.cpp:989); Go keeps no such config field, so 3 is
-// fixed. C++ tm_wday and Go Weekday both count Sunday as 0.
-func nextWeeklyQuestResetTime(now time.Time, hour uint32) time.Time {
+// reset weekday. C++ tm_wday and Go Weekday both count Sunday as 0.
+func nextWeeklyQuestResetTime(now time.Time, hour uint32, target int) time.Time {
 	next := nextDailyQuestResetTime(now, hour)
 	wday := int(next.Weekday())
-	target := 3
 	if target < wday {
 		wday -= 7
 	}

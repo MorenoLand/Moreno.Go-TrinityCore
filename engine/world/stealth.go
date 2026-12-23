@@ -570,6 +570,15 @@ type canDetectSeer struct {
 
 // canDetectSeerFor resolves the CanDetect seer for a scanner motion.
 func (s *Server) canDetectSeerFor(m *creatureMotion) canDetectSeer {
+	return s.resolveDetectSeer(m, s.findCreatureMotion)
+}
+
+// canDetectSeerForLocked is canDetectSeerFor for callers holding motionMu.
+func (s *Server) canDetectSeerForLocked(m *creatureMotion) canDetectSeer {
+	return s.resolveDetectSeer(m, s.findCreatureMotionLocked)
+}
+
+func (s *Server) resolveDetectSeer(m *creatureMotion, findMotion func(mapID, instanceID uint32, guid uint64) *creatureMotion) canDetectSeer {
 	if m == nil {
 		return canDetectSeer{}
 	}
@@ -581,7 +590,7 @@ func (s *Server) canDetectSeerFor(m *creatureMotion) canDetectSeer {
 		if cs := s.findSessionByGUID(guid); cs != nil && cs.player != nil {
 			return canDetectSeer{guid: guid, sess: cs}
 		}
-		if cm := s.findCreatureMotion(m.Map, m.InstanceID, guid); cm != nil {
+		if cm := findMotion(m.Map, m.InstanceID, guid); cm != nil {
 			return canDetectSeer{guid: guid, motion: cm}
 		}
 	}
@@ -884,10 +893,18 @@ func (s *Server) creatureSightCanDetectStealthOfPlayer(motion *creatureMotion, t
 // band: the worker's TriggerAlert arm is player-only
 // (GridNotifiers.cpp:139).
 func (s *Server) creatureSightCanDetectCreature(motion, victim *creatureMotion) bool {
+	return s.detectSeerSeesCreature(s.canDetectSeerFor(motion), motion, victim)
+}
+
+// creatureSightCanDetectCreatureLocked is creatureSightCanDetectCreature for callers holding motionMu.
+func (s *Server) creatureSightCanDetectCreatureLocked(motion, victim *creatureMotion) bool {
+	return s.detectSeerSeesCreature(s.canDetectSeerForLocked(motion), motion, victim)
+}
+
+func (s *Server) detectSeerSeesCreature(seer canDetectSeer, motion, victim *creatureMotion) bool {
 	if motion == nil || victim == nil {
 		return true
 	}
-	seer := s.canDetectSeerFor(motion)
 	if seer.guid != 0 && s.creatureHasStalkedAuraFrom(victim, seer.guid) {
 		return true
 	}

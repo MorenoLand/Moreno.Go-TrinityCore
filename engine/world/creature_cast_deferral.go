@@ -28,8 +28,11 @@ func (s *Server) cancelPendingCreatureCast(m *creatureMotion) {
 	m.PendingInlineFireAt = time.Time{}
 	// Spell::finish (Spell.cpp:3886-3916) releases the spell focus when
 	// a cast ends early — interrupt, evade, combat stop, or replacement
-	// by a new cast. The delay tail runs in the motion tick.
-	s.creatureReleaseSpellFocus(m, 0, true, time.Now())
+	// by a new cast. The delay tail runs in the motion tick; callers may
+	// hold motionMu, so a pet's immediate re-acquire goes there as well.
+	if now := time.Now(); s.releaseSpellFocusState(m, 0, true, now) {
+		m.SpellFocusDelayUntil = now
+	}
 }
 
 // scheduleDeferredTwinCast arms the fire timer for a twin cast-time cast
@@ -230,30 +233,37 @@ func creatureMotionHasSpellFocus(m *creatureMotion) bool {
 // delay tail.
 // A non-matching spell id releases nothing.
 func (s *Server) creatureReleaseSpellFocus(m *creatureMotion, spellID uint32, withDelay bool, now time.Time) {
+	if s.releaseSpellFocusState(m, spellID, withDelay, now) {
+		m.SpellFocusDelayUntil = now
+		s.creatureReacquireSpellFocusTarget(m)
+	}
+}
+
+// releaseSpellFocusState is the field half of creatureReleaseSpellFocus and reports whether the target must be re-acquired at once.
+func (s *Server) releaseSpellFocusState(m *creatureMotion, spellID uint32, withDelay bool, now time.Time) (reacquire bool) {
 	if s == nil || m == nil || m.SpellFocusSpellID == 0 {
-		return
+		return false
 	}
 	if spellID != 0 && spellID != m.SpellFocusSpellID {
-		return
+		return false
 	}
 	if s.Data != nil {
 		if spell, found, err := s.Data.Spell(m.SpellFocusSpellID); err == nil && found && spell.AttributesEx5&spellAttr5DontTurnDuringCast != 0 {
-			s.creatureUnitStateClear(m, unitStateFocusing)
+			m.ScriptUnitState &^= unitStateFocusing
 		}
 	}
 	// IsPet, and the npcbot arm (IsNPCBot/IsNPCBotPet, Creature.cpp:3315-3322):
 	// neither uses the delay system. npcbotCreatureFlagMask is the
 	// flags_extra NPCBOT|NPCBOT_PET mask (Creature.cpp:3545-3558).
 	if m.PetID != 0 || m.FlagsExtra&npcbotCreatureFlagMask != 0 {
-		if m.UnitFlags2&unitFlag2DisableTurn == 0 {
-			s.creatureReacquireSpellFocusTarget(m)
-		}
+		reacquire = m.UnitFlags2&unitFlag2DisableTurn == 0
 	} else if withDelay {
 		m.SpellFocusDelayUntil = now.Add(time.Second)
 	} else {
 		m.SpellFocusDelayUntil = now.Add(time.Millisecond)
 	}
 	m.SpellFocusSpellID = 0
+	return reacquire
 }
 
 // creatureReacquireSpellFocusTarget is Creature::ReacquireSpellFocusTarget

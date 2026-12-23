@@ -2,9 +2,8 @@ package world
 
 import (
 	"context"
-	"fmt"
+	"database/sql"
 	"math/rand"
-	"strings"
 	"sync"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -27,6 +26,8 @@ type CreatureText struct {
 	// CreatureTextMgr.h:55; TEXT_RANGE_NORMAL=0, AREA=1, ZONE=2, MAP=3,
 	// WORLD=4 at :33-40). DB default 0.
 	TextRange uint8
+	// BroadcastTextID names the broadcast_text row whose gendered and localized wording replaces Text.
+	BroadcastTextID uint32
 }
 
 type creatureTextMgr struct {
@@ -62,16 +63,9 @@ func (s *Server) loadCreatureTexts(ctx context.Context, creatureID uint32) map[u
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil || creatureID == 0 {
 		return nil
 	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT CreatureID, GroupID, ID, Text, Type, Language, Probability, Emote, Duration, Sound, TextRange FROM creature_text WHERE CreatureID = ? ORDER BY GroupID, ID", creatureID)
-	withRange := true
-	if err != nil && isMissingColumn(err) {
-		// DBs missing the TextRange column (CreatureTextEntry.TextRange,
-		// CreatureTextMgr.h:55): fall back to the range-less load; rows keep
-		// TextRange 0 (TEXT_RANGE_NORMAL, the DB default).
-		rows, err = s.WorldStore.DB.QueryContext(ctx, "SELECT CreatureID, GroupID, ID, Text, Type, Language, Probability, Emote, Duration, Sound FROM creature_text WHERE CreatureID = ? ORDER BY GroupID, ID", creatureID)
-		withRange = false
-	}
+	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT CreatureID, GroupID, ID, COALESCE(Text, ''), Type, Language, Probability, Emote, Duration, Sound, BroadcastTextId, TextRange FROM creature_text WHERE CreatureID = ? ORDER BY GroupID, ID", creatureID)
 	if err != nil {
+		s.warnCreatureText("load failed", creatureID, err)
 		return nil
 	}
 	defer rows.Close()
@@ -79,22 +73,19 @@ func (s *Server) loadCreatureTexts(ctx context.Context, creatureID uint32) map[u
 	groups := make(map[uint8][]CreatureText)
 	for rows.Next() {
 		var t CreatureText
-		var p float64
-		var scanErr error
-		if withRange {
-			scanErr = rows.Scan(&t.CreatureID, &t.GroupID, &t.ID, &t.Text, &t.Type, &t.Language, &p, &t.Emote, &t.Duration, &t.Sound, &t.TextRange)
-		} else {
-			scanErr = rows.Scan(&t.CreatureID, &t.GroupID, &t.ID, &t.Text, &t.Type, &t.Language, &p, &t.Emote, &t.Duration, &t.Sound)
+		if err := rows.Scan(&t.CreatureID, &t.GroupID, &t.ID, &t.Text, &t.Type, &t.Language, &t.Probability, &t.Emote, &t.Duration, &t.Sound, &t.BroadcastTextID, &t.TextRange); err != nil {
+			s.warnCreatureText("bad row", creatureID, err)
+			continue
 		}
-		if scanErr == nil {
-			t.Probability = float32(p)
-			// CreatureTextMgr.cpp:160-163 clamps rows with an out-of-range
-			// TextRange back to TEXT_RANGE_NORMAL at DB load (TEXT_RANGE_WORLD=4).
-			if t.TextRange > 4 {
-				t.TextRange = 0
-			}
-			groups[t.GroupID] = append(groups[t.GroupID], t)
+		// CreatureTextMgr.cpp:160-163 clamps rows with an out-of-range
+		// TextRange back to TEXT_RANGE_NORMAL at DB load (TEXT_RANGE_WORLD=4).
+		if t.TextRange > textRangeWorld {
+			t.TextRange = textRangeNormal
 		}
+		if t.Sound != 0 && s.Data != nil && !s.Data.SoundExists(t.Sound) {
+			t.Sound = 0
+		}
+		groups[t.GroupID] = append(groups[t.GroupID], t)
 	}
 	return groups
 }
@@ -202,225 +193,225 @@ func (mgr *creatureTextMgr) pickCreatureTextRow(key creatureTextRepeatKey, list 
 	return chosen
 }
 
-// broadcastCreatureTalk emits sound, emote, and chat message matching TrinityCore CreatureTextMgr::SendChat.
-func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID uint32, creatureGUID uint64, entry uint32, creatureName string, groupID uint8, whisperTarget uint64) {
-	s.broadcastCreatureTalkRepeat(ctx, mapID, instanceID, creatureGUID, creatureGUID, entry, creatureName, groupID, whisperTarget)
+// CreatureTextRange (CreatureTextMgr.h:33-40).
+const (
+	textRangeNormal uint8 = iota
+	textRangeArea
+	textRangeZone
+	textRangeMap
+	textRangeWorld
+)
+
+// Monster chat types (SharedDefines.h ChatMsg).
+const (
+	chatMonsterSay     uint8 = 0x0C
+	chatMonsterParty   uint8 = 0x0D
+	chatMonsterYell    uint8 = 0x0E
+	chatMonsterWhisper uint8 = 0x0F
+	chatMonsterEmote   uint8 = 0x10
+	chatRaidBossEmote  uint8 = 0x29
+)
+
+func (s *Server) warnCreatureText(message string, entry uint32, err error) {
+	if s.Logger != nil {
+		s.Logger.Warn("creature_text: "+message, "entry", entry, "err", err)
+	}
 }
 
-// broadcastCreatureTalkRepeat is broadcastCreatureTalk with the
-// m_textRepeat cycle keyed on repeatGUID instead of the sender:
-// SendChat's repeat state lives on the source creature
-// (Creature.cpp:3389-3416) even when srcPlr makes the packet carry
-// a player (CreatureTextMgr.cpp:229-275), so a shared source with
-// per-player senders (the WG stalker) cycles once for everyone.
-func (s *Server) broadcastCreatureTalkRepeat(ctx context.Context, mapID, instanceID uint32, creatureGUID, repeatGUID uint64, entry uint32, creatureName string, groupID uint8, whisperTarget uint64) {
-	if s == nil || entry == 0 {
+// speechOrigin is the unit a creature text packet spreads from.
+type speechOrigin struct {
+	mapID, instanceID, phase uint32
+	x, y, z                  float32
+	reach                    float64
+}
+
+// creatureSpeech is one CreatureTextMgr::SendChat call; player is srcPlr, who then speaks the creature's line.
+type creatureSpeech struct {
+	source            *creatureMotion
+	mapID, instanceID uint32
+	guid              uint64
+	entry             uint32
+	name              string
+	group             uint8
+	whisperTarget     uint64
+	player            *session
+}
+
+// broadcastCreatureTalk emits sound, emote, and chat message matching TrinityCore CreatureTextMgr::SendChat.
+func (s *Server) broadcastCreatureTalk(ctx context.Context, mapID, instanceID uint32, creatureGUID uint64, entry uint32, creatureName string, groupID uint8, whisperTarget uint64) {
+	if s == nil {
 		return
 	}
-	groups := s.creatureTextGroups(ctx, entry)
-	if groups == nil {
-		return
-	}
-	list := groups[groupID]
-	if len(list) == 0 {
-		return
-	}
-
-	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: mapID, InstanceID: instanceID, GUID: repeatGUID, Entry: entry, Group: groupID}, list)
-
-	msg := chosen.Text
-	if strings.Contains(msg, "%s") {
-		msg = fmt.Sprintf(msg, creatureName)
-	}
-
-	chatType := chosen.Type
-	if chatType == 0 {
-		chatType = 12 // CHAT_MSG_MONSTER_SAY
-	}
-	// CreatureAI::Talk(id, target) -> CreatureTextMgr::SendChat(source, id,
-	// whisperTarget): for CHAT_MSG_MONSTER_WHISPER (0x0F) / RAID_BOSS_WHISPER
-	// (0x2A) with TEXT_RANGE_NORMAL the chat packet and the sound go to the
-	// whisper target only (CreatureTextMgrImpl.h:87, CreatureTextMgr.cpp:306).
-	// Non-player whisper targets drop the message, like C++.
-	// The whisper drop applies only when the row's effective range is
-	// TEXT_RANGE_NORMAL: SendChat replaces the passed range with the row's
-	// TextRange (CreatureTextMgr.cpp:251-252; CreatureAI::Talk always passes
-	// TEXT_RANGE_NORMAL, CreatureAI.cpp:48-51), and both the sound leg
-	// (CreatureTextMgr.cpp:322-331) and the chat leg
-	// (CreatureTextMgrImpl.h:106-115) drop a null/non-player whisper target
-	// only under TEXT_RANGE_NORMAL. A whisper row with AREA/ZONE/MAP/WORLD
-	// range falls through to the range broadcast like any other row.
-	whispered := (chatType == 0x0F || chatType == 0x2A) && chosen.TextRange == 0
-	var whisperSess *session
-	if whispered {
-		if whisperTarget != 0 {
-			whisperSess = s.findSessionByGUID(whisperTarget)
-		}
-		if whisperSess == nil || whisperSess.player == nil {
-			whisperSess = nil
-		}
-	}
-
-	// TEXT_RANGE_NORMAL legs fan out by listen distance, not by map:
-	// SendChatPacket / SendNonChatPacket fall through to PlayerDistWorker /
-	// SendMessageToSetInRange with GetRangeForChatType (CreatureTextMgr.cpp
-	// :285-290, :382; CreatureTextMgrImpl.h:170-173): MONSTER_YELL the yell
-	// range, emote types the text-emote range, everything else the
-	// say range (CreatureTextMgr::GetRangeForChatType). AREA/ZONE/MAP rows now fan out
-	// instance-wide (MAP is exact; AREA/ZONE over-deliver, bounded to the
-	// instance — Go models no per-player area/zone for those legs). WORLD
-	// rows keep the world-wide fan-out (exact). MONSTER_PARTY rows keep it
-	// too: C++ sends those to the whisper target's group, which this path
-	// cannot address and which may span maps. A creature with no motion
-	// entry keeps the instance-wide fan-out rather than dropping the row.
-	motion := s.findCreatureMotion(mapID, instanceID, creatureGUID)
-	listenDist := s.Config.ChatListenRangeSay
-	switch chatType {
-	case 0x0E: // CHAT_MSG_MONSTER_YELL
-		listenDist = s.Config.ChatListenRangeYell
-	case 0x10, 0x29: // CHAT_MSG_MONSTER_EMOTE / CHAT_MSG_RAID_BOSS_EMOTE
-		listenDist = s.Config.ChatListenRangeTextEmote
-	}
-
-	// 1. Play Sound
-	if chosen.Sound > 0 && (!whispered || whisperSess != nil) {
-		soundPkt := protocol.NewBuffer(4)
-		soundPkt.WriteU32(chosen.Sound)
-		if whispered {
-			_ = whisperSess.write(uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), true)
-		} else if chosen.TextRange == 0 && motion != nil {
-			s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), mapID, instanceID, motion.X, motion.Y, motion.Z, listenDist, motion.PhaseMask)
-		} else if chosen.TextRange == 4 {
-			s.broadcastToNearby(uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), nil)
-		} else {
-			s.broadcastToInstance(mapID, instanceID, uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), nil)
-		}
-	}
-
-	// 2. Play Emote
-	if chosen.Emote > 0 {
-		emotePkt := protocol.NewBuffer(12)
-		emotePkt.WriteU32(chosen.Emote)
-		emotePkt.WriteU64(creatureGUID)
-		// CreatureTextMgr::SendEmote takes no whisper target (HandleEmoteCommand
-		// fans out via SendMessageToSet, i.e. the visibility set), so the emote
-		// stays broadcast on the whisper arm, even when the chat message itself
-		// was dropped.
-		if motion != nil {
-			s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), mapID, instanceID, motion.X, motion.Y, motion.Z, s.creatureVisibilityRange(mapID, motion.FarVisible, motion.VisibilityDistType), motion.PhaseMask)
-		} else {
-			s.broadcastToInstance(mapID, instanceID, uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), nil)
-		}
-	}
-
-	// 3. Broadcast chat message
-	if whispered && whisperSess == nil {
-		return
-	}
-	receiverName, writeReceiverName := s.monsterChatReceiver(ctx, mapID, instanceID, whisperTarget, 0)
-	chatPkt := protocol.BuildMonsterChatMessageTo(chatType, uint32(chosen.Language), creatureGUID, creatureName, whisperTarget, receiverName, writeReceiverName, msg)
-	if whispered {
-		_ = whisperSess.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, true)
-		return
-	}
-	if chosen.TextRange == 0 && chatType != 0x0D && motion != nil { // not MONSTER_PARTY
-		s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, mapID, instanceID, motion.X, motion.Y, motion.Z, listenDist, motion.PhaseMask)
-	} else if chosen.TextRange == 4 || chatType == 0x0D {
-		s.broadcastToNearby(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, nil)
-	} else {
-		s.broadcastToInstance(mapID, instanceID, uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, nil)
-	}
+	s.sendCreatureText(ctx, creatureSpeech{source: s.findCreatureMotion(mapID, instanceID, creatureGUID), mapID: mapID, instanceID: instanceID, guid: creatureGUID, entry: entry, name: creatureName, group: groupID, whisperTarget: whisperTarget})
 }
 
 // broadcastCreatureTalkAsPlayer is the SIMPLE_TALK (84) player leg
 // (SmartScript.cpp:316-319): the target player says me's creature_text
-// group — SendChat with srcPlr = the player, so the packet carries the
-// player's GUID/name and fans out around the player (SendChatPacket's
-// default arm, CreatureTextMgrImpl.h:87-118), while the sound still plays
-// from me and the emote from the player. The whisper target is the last
-// invoker when it is a player; a whisper-type row with a non-player
-// whisper target sends no chat (like C++), though the emote still plays.
+// group — SendChat with srcPlr = the player.
 func (s *Server) broadcastCreatureTalkAsPlayer(ctx context.Context, motion *creatureMotion, playerGUID uint64, groupID uint8, whisperTarget uint64) {
 	if s == nil || motion == nil {
 		return
 	}
-	sess := s.findSessionByGUID(playerGUID)
-	if sess == nil || sess.player == nil {
+	if sess := s.findSessionByGUID(playerGUID); sess != nil && sess.player != nil {
+		s.sendCreatureText(ctx, creatureSpeech{source: motion, mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, entry: motion.Entry, name: motion.Name, group: groupID, whisperTarget: whisperTarget, player: sess})
+	}
+}
+
+// sendCreatureText is CreatureTextMgr::SendChat (CreatureTextMgr.cpp:209-277): the sound plays from the creature, the emote and the line come from the speaker.
+func (s *Server) sendCreatureText(ctx context.Context, speech creatureSpeech) {
+	if s == nil || speech.entry == 0 {
 		return
 	}
-	groups := s.creatureTextGroups(ctx, motion.Entry)
-	if groups == nil {
-		return
-	}
-	list := groups[groupID]
+	list := s.creatureTextGroups(ctx, speech.entry)[speech.group]
 	if len(list) == 0 {
+		s.debug("creature text not found", "entry", speech.entry, "group", speech.group)
 		return
 	}
-	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: motion.Map, InstanceID: motion.InstanceID, GUID: motion.GUID, Entry: motion.Entry, Group: groupID}, list)
-	msg := chosen.Text
-	if strings.Contains(msg, "%s") {
-		msg = fmt.Sprintf(msg, sess.player.Name)
+	chosen := s.creatureTextMgr.pickCreatureTextRow(creatureTextRepeatKey{MapID: speech.mapID, InstanceID: speech.instanceID, GUID: speech.guid, Entry: speech.entry, Group: speech.group}, list)
+	var source, speaker *speechOrigin
+	var gender uint8
+	if motion := speech.source; motion != nil {
+		s.motionMu.Lock()
+		source = &speechOrigin{mapID: motion.Map, instanceID: motion.InstanceID, phase: motion.PhaseMask, x: motion.X, y: motion.Y, z: motion.Z, reach: float64(motion.CombatReach)}
+		gender = s.motionGender(motion)
+		s.motionMu.Unlock()
 	}
-	chatType := chosen.Type
-	if chatType == 0 {
-		chatType = 12 // CHAT_MSG_MONSTER_SAY
-	}
-	listenDist := s.Config.ChatListenRangeSay
-	switch chatType {
-	case 0x0E: // CHAT_MSG_MONSTER_YELL
-		listenDist = s.Config.ChatListenRangeYell
-	case 0x10, 0x29: // CHAT_MSG_MONSTER_EMOTE / CHAT_MSG_RAID_BOSS_EMOTE
-		listenDist = s.Config.ChatListenRangeTextEmote
-	}
-	whispered := (chatType == 0x0F || chatType == 0x2A) && chosen.TextRange == 0
-	var whisperSess *session
-	if whispered {
-		if whisperTarget != 0 {
-			whisperSess = s.findSessionByGUID(whisperTarget)
+	senderGUID, speaker := speech.guid, source
+	if speech.player != nil {
+		player := speech.player.player
+		speaker = &speechOrigin{mapID: player.Map, instanceID: player.InstanceID, phase: speech.player.currentPlayerPhaseMask(), x: player.X, y: player.Y, z: player.Z, reach: float64(player.CombatReach)}
+		senderGUID, gender = speech.player.playerGUID, player.Gender
+		if player.DisplayGenderKnown {
+			gender = player.DisplayGender
 		}
-		if whisperSess == nil || whisperSess.player == nil {
-			whisperSess = nil
+		if source == nil {
+			source = speaker
 		}
 	}
-
-	// 1. Play Sound (from me, like C++ SendSound(source = the creature))
-	if chosen.Sound > 0 && (!whispered || whisperSess != nil) {
-		soundPkt := protocol.NewBuffer(4)
-		soundPkt.WriteU32(chosen.Sound)
-		if whispered {
-			_ = whisperSess.write(uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), true)
-		} else if chosen.TextRange == 0 {
-			s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, listenDist, motion.PhaseMask)
-		} else if chosen.TextRange == 4 {
-			s.broadcastToNearby(uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), nil)
+	if chosen.Sound > 0 {
+		sound := protocol.NewBuffer(4)
+		sound.WriteU32(chosen.Sound)
+		if receivers, near := s.creatureTextReceivers(source, speech, chosen); near && source != nil {
+			s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_PLAY_SOUND), sound.Bytes(), source.mapID, source.instanceID, source.x, source.y, source.z, s.creatureTextDistance(chosen.Type), source.phase)
 		} else {
-			s.broadcastToInstance(motion.Map, motion.InstanceID, uint16(protocol.OpcodeSMSG_PLAY_SOUND), soundPkt.Bytes(), nil)
+			for _, receiver := range receivers {
+				_ = receiver.write(uint16(protocol.OpcodeSMSG_PLAY_SOUND), sound.Bytes(), true)
+			}
 		}
 	}
-
-	// 2. Play Emote (from the player, like C++ SendEmote(finalSource))
-	if chosen.Emote > 0 {
-		emotePkt := protocol.NewBuffer(12)
-		emotePkt.WriteU32(chosen.Emote)
-		emotePkt.WriteU64(playerGUID)
-		s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), emotePkt.Bytes(), sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, s.visibilityRangeForMap(sess.player.Map), sess.currentPlayerPhaseMask())
+	if chosen.Emote > 0 && speaker != nil {
+		emote := protocol.NewBuffer(12)
+		emote.WriteU32(chosen.Emote)
+		emote.WriteU64(senderGUID)
+		visibility := s.visibilityRangeForMap(speaker.mapID)
+		if speech.player == nil {
+			visibility = s.creatureVisibilityRange(speaker.mapID, speech.source.FarVisible, speech.source.VisibilityDistType)
+		}
+		s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), emote.Bytes(), speaker.mapID, speaker.instanceID, speaker.x, speaker.y, speaker.z, visibility, speaker.phase)
 	}
-
-	// 3. Broadcast chat message (sender = the player)
-	if whispered && whisperSess == nil {
+	var row broadcastTextRow
+	broadcast := false
+	if chosen.BroadcastTextID != 0 {
+		row, broadcast = s.lookupBroadcastText(ctx, chosen.BroadcastTextID)
+	}
+	build := func(locale uint8, target uint64) []byte {
+		text, name := chosen.Text, speech.name
+		if broadcast {
+			text = s.broadcastTextGetText(ctx, chosen.BroadcastTextID, row, locale, gender)
+		} else if locale != 0 && int(locale) < len(localeNames) {
+			var localized sql.NullString
+			if s.WorldStore.DB.QueryRowContext(ctx, "SELECT Text FROM creature_text_locale WHERE CreatureID = ? AND GroupID = ? AND ID = ? AND Locale = ?", chosen.CreatureID, chosen.GroupID, chosen.ID, localeNames[locale]).Scan(&localized) == nil && localized.String != "" {
+				text = localized.String
+			}
+		}
+		tag := uint8(0)
+		if speech.player != nil {
+			name, tag = speech.player.player.Name, speech.player.chatTag()
+		} else {
+			name = s.creatureNameForLocale(ctx, speech.entry, name, locale)
+		}
+		if !monsterChatType(chosen.Type) {
+			return protocol.BuildChatMessageWithOptions(chosen.Type, uint32(chosen.Language), senderGUID, target, text, "", false, "", tag)
+		}
+		receiverName, writeReceiverName := s.monsterChatReceiver(ctx, speech.mapID, speech.instanceID, target, locale)
+		packet := protocol.BuildMonsterChatMessageTo(chosen.Type, uint32(chosen.Language), senderGUID, name, target, receiverName, writeReceiverName, text)
+		packet[len(packet)-1] = tag
+		return packet
+	}
+	receivers, near := s.creatureTextReceivers(speaker, speech, chosen)
+	if near {
+		if speaker != nil {
+			s.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), speaker.mapID, speaker.instanceID, speaker.x, speaker.y, speaker.z, speaker.phase, s.creatureTextDistance(chosen.Type), speaker.reach, func(locale uint8) []byte { return build(locale, speech.whisperTarget) })
+		}
 		return
 	}
-	receiverName, writeReceiverName := s.monsterChatReceiver(ctx, motion.Map, motion.InstanceID, whisperTarget, 0)
-	chatPkt := protocol.BuildMonsterChatMessageTo(chatType, uint32(chosen.Language), playerGUID, sess.player.Name, whisperTarget, receiverName, writeReceiverName, msg)
-	if whispered {
-		_ = whisperSess.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, true)
-		return
+	for _, receiver := range receivers {
+		target := speech.whisperTarget
+		if chosen.Type == chatMonsterWhisper || chosen.Type == chatRaidBossWhisper {
+			target = receiver.playerGUID
+		}
+		_ = receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), build(receiver.locale, target), true)
 	}
-	if chosen.TextRange == 0 && chatType != 0x0D { // not MONSTER_PARTY
-		s.broadcastToSetWithinFromPhase(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, listenDist, sess.currentPlayerPhaseMask())
-	} else if chosen.TextRange == 4 || chatType == 0x0D {
-		s.broadcastToNearby(uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, nil)
-	} else {
-		s.broadcastToInstance(sess.player.Map, sess.player.InstanceID, uint16(protocol.OpcodeSMSG_MESSAGECHAT), chatPkt, nil)
+}
+
+func monsterChatType(chatType uint8) bool {
+	switch chatType {
+	case chatMonsterSay, chatMonsterParty, chatMonsterYell, chatMonsterWhisper, chatMonsterEmote, chatRaidBossEmote, chatRaidBossWhisper:
+		return true
 	}
+	return false
+}
+
+// creatureTextDistance is CreatureTextMgr::GetRangeForChatType (CreatureTextMgr.cpp:279-297).
+func (s *Server) creatureTextDistance(chatType uint8) float64 {
+	switch chatType {
+	case chatMonsterYell:
+		return s.Config.ChatListenRangeYell
+	case chatMonsterEmote, chatRaidBossEmote:
+		return s.Config.ChatListenRangeTextEmote
+	}
+	return s.Config.ChatListenRangeSay
+}
+
+// creatureTextReceivers picks the audience of a text by chat type and range (CreatureTextMgr.cpp:307-390); near means everyone within the chat type's distance.
+func (s *Server) creatureTextReceivers(origin *speechOrigin, speech creatureSpeech, chosen CreatureText) (receivers []*session, near bool) {
+	var target *session
+	if speech.whisperTarget != 0 {
+		target = s.findSessionByGUID(speech.whisperTarget)
+	}
+	switch {
+	case chosen.Type == chatMonsterParty:
+		if target != nil {
+			receivers = s.getGroupSessions(target.groupID)
+		}
+		return receivers, false
+	case (chosen.Type == chatMonsterWhisper || chosen.Type == chatRaidBossWhisper) && chosen.TextRange == textRangeNormal:
+		if target != nil && target.player != nil {
+			receivers = append(receivers, target)
+		}
+		return receivers, false
+	case chosen.TextRange == textRangeNormal:
+		return nil, true
+	case origin == nil && chosen.TextRange != textRangeWorld:
+		return nil, false
+	}
+	var zoneID, areaID uint32
+	if chosen.TextRange == textRangeArea || chosen.TextRange == textRangeZone {
+		zoneID, areaID = s.zoneAndAreaID(origin.mapID, origin.x, origin.y, origin.z, 0)
+	}
+	s.sessionsMu.RLock()
+	defer s.sessionsMu.RUnlock()
+	for sess := range s.sessions {
+		if !sess.authed || !sess.worldReady.Load() || sess.player == nil {
+			continue
+		}
+		if chosen.TextRange != textRangeWorld && (sess.player.Map != origin.mapID || sess.player.InstanceID != origin.instanceID) {
+			continue
+		}
+		if chosen.TextRange == textRangeArea && sess.areaID != areaID || chosen.TextRange == textRangeZone && sess.player.Zone != zoneID {
+			continue
+		}
+		receivers = append(receivers, sess)
+	}
+	return receivers, false
 }

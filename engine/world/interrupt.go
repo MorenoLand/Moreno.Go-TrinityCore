@@ -270,10 +270,8 @@ func (s *session) handleEffectInterruptCast(ctx context.Context, targetGUID uint
 	}
 	// The lockout duration's victim-side mechanic/dispel duration mods
 	// (unitTarget->ModSpellDuration, Object.cpp:2354-2400) fold above via
-	// applyModSpellDuration. Not bridged: the ProcSkillsAndAuras interrupt
-	// procs (SpellEffects.cpp:3540-3545) —
-	// Go has no unit-aura proc trigger model (procs.go is item/enchant
-	// only; procHitInterrupt is defined but unwired).
+	// applyModSpellDuration. Not bridged: the PROC_HIT_INTERRUPT procs
+	// (SpellEffects.cpp:3538-3543); no spell_proc row asks for that hit.
 }
 
 // interruptCreatureSpellGate evaluates EffectInterruptCast's victim-spell
@@ -304,8 +302,9 @@ func (s *Server) interruptCreatureSpellGate(spellID uint32, channeled bool) bool
 // stopped, so callers can send the log first and the cancel packets
 // after, in SpellEffects.cpp:3536-3548 order.
 type interruptedCreatureCast struct {
-	spellID   uint32
-	channeled bool
+	spellID     uint32
+	channeled   bool
+	auraTargets []uint64
 }
 
 // interruptCreatureCancelTail mirrors the m_originalCaster tail of
@@ -343,8 +342,8 @@ func (s *Server) interruptCreatureCancelTail(m *creatureMotion, spellID uint32, 
 // covers a live channel stamp (CURRENT_CHANNELED_SPELL,
 // SPELL_STATE_CASTING). Dead victims skip (SpellEffects.cpp:3519-3520).
 // Takes no locks itself; callers follow the ATTR7 lookup-then-operate
-// pattern. Deltas, matching the standing creature model: no SpellHistory
-// school lockout (no creature lockout registry), no AI
+// pattern. The school lockout is lockCreatureSchool, called by the
+// effect-68 callers. Deltas, matching the standing creature model: no AI
 // OnSpellCastFinished hook (Unit.cpp:3171-3172), and no IsInterruptable
 // executing gate — Go creature casts execute synchronously, so no
 // executing window exists to protect. A CastingUntil window with no
@@ -364,7 +363,6 @@ func (s *Server) interruptCreatureCast(m *creatureMotion) []interruptedCreatureC
 	}
 	if genericSpellID != 0 && s.interruptCreatureSpellGate(genericSpellID, false) {
 		s.cancelPendingCreatureCast(m)
-		s.interruptCreatureCancelTail(m, genericSpellID, false)
 		if !s.creatureChannelLive(m) {
 			m.CastingUntil = time.Time{}
 		}
@@ -372,7 +370,7 @@ func (s *Server) interruptCreatureCast(m *creatureMotion) []interruptedCreatureC
 	}
 	if s.creatureChannelLive(m) && s.interruptCreatureSpellGate(m.ChannelSpellID, true) {
 		channelSpellID := m.ChannelSpellID
-		s.stripCreatureChannelAuras(m, channelSpellID)
+		auraTargets := s.creatureChannelAuraTargets(m, channelSpellID)
 		m.CastingUntil = time.Time{}
 		m.ChannelSpellID = 0
 		m.ChannelTargetGUID = 0
@@ -381,8 +379,7 @@ func (s *Server) interruptCreatureCast(m *creatureMotion) []interruptedCreatureC
 		m.ChannelUntil = time.Time{}
 		m.ChannelHitTargets = nil
 		s.cancelPendingCreatureCast(m)
-		s.interruptCreatureCancelTail(m, channelSpellID, true)
-		interrupted = append(interrupted, interruptedCreatureCast{spellID: channelSpellID, channeled: true})
+		interrupted = append(interrupted, interruptedCreatureCast{spellID: channelSpellID, channeled: true, auraTargets: auraTargets})
 	}
 	return interrupted
 }
@@ -430,7 +427,6 @@ func (s *Server) interruptCreatureNonMeleeCastsForSpell(m *creatureMotion, spell
 	}
 	if genericSpellID != 0 && (spellID == 0 || genericSpellID == spellID) {
 		s.cancelPendingCreatureCast(m)
-		s.interruptCreatureCancelTail(m, genericSpellID, false)
 		if !s.creatureChannelLive(m) {
 			m.CastingUntil = time.Time{}
 		}
@@ -438,7 +434,7 @@ func (s *Server) interruptCreatureNonMeleeCastsForSpell(m *creatureMotion, spell
 	}
 	if s.creatureChannelLive(m) && (spellID == 0 || m.ChannelSpellID == spellID) {
 		channelSpellID := m.ChannelSpellID
-		s.stripCreatureChannelAuras(m, channelSpellID)
+		auraTargets := s.creatureChannelAuraTargets(m, channelSpellID)
 		m.CastingUntil = time.Time{}
 		m.ChannelSpellID = 0
 		m.ChannelTargetGUID = 0
@@ -447,8 +443,7 @@ func (s *Server) interruptCreatureNonMeleeCastsForSpell(m *creatureMotion, spell
 		m.ChannelUntil = time.Time{}
 		m.ChannelHitTargets = nil
 		s.cancelPendingCreatureCast(m)
-		s.interruptCreatureCancelTail(m, channelSpellID, true)
-		interrupted = append(interrupted, interruptedCreatureCast{spellID: channelSpellID, channeled: true})
+		interrupted = append(interrupted, interruptedCreatureCast{spellID: channelSpellID, channeled: true, auraTargets: auraTargets})
 	}
 	return interrupted
 }
@@ -479,7 +474,6 @@ func (s *Server) interruptCreatureGenericCast(m *creatureMotion) []interruptedCr
 		return nil
 	}
 	s.cancelPendingCreatureCast(m)
-	s.interruptCreatureCancelTail(m, genericSpellID, false)
 	if !s.creatureChannelLive(m) {
 		m.CastingUntil = time.Time{}
 	}
@@ -498,7 +492,7 @@ func (s *Server) interruptCreatureChannelCast(m *creatureMotion) []interruptedCr
 		return nil
 	}
 	channelSpellID := m.ChannelSpellID
-	s.stripCreatureChannelAuras(m, channelSpellID)
+	auraTargets := s.creatureChannelAuraTargets(m, channelSpellID)
 	m.ChannelSpellID = 0
 	m.ChannelTargetGUID = 0
 	m.ChannelHasDest = false
@@ -512,8 +506,7 @@ func (s *Server) interruptCreatureChannelCast(m *creatureMotion) []interruptedCr
 	if m.PendingInlineSpellID == 0 && m.PendingCastSpellID == 0 {
 		m.CastingUntil = time.Time{}
 	}
-	s.interruptCreatureCancelTail(m, channelSpellID, true)
-	return []interruptedCreatureCast{{spellID: channelSpellID, channeled: true}}
+	return []interruptedCreatureCast{{spellID: channelSpellID, channeled: true, auraTargets: auraTargets}}
 }
 
 // interruptCreatureCastsOnRemove runs the InterruptNonMeleeSpells leg
@@ -555,6 +548,7 @@ func (s *session) interruptCreatureTargetCast(targetGUID uint64, interruptSpell 
 		return
 	}
 	for _, interrupted := range s.server.interruptCreatureCast(vm) {
+		s.server.lockCreatureSchool(context.Background(), vm, interruptSpell, interrupted.spellID)
 		s.sendInterruptCastLog(interruptSpell.ID, targetGUID, interrupted.spellID)
 		s.server.sendCreatureInterruptPackets(vm, interrupted)
 	}
@@ -598,20 +592,9 @@ func (s *Server) recordCreatureChannelHitTarget(m *creatureMotion, spell wotlk.S
 // channel's aura ticking to its full duration. Takes no locks itself;
 // the remove arms lock their own stores, and no interrupt caller holds
 // castMu or auraMu across the helpers.
-func (s *Server) stripCreatureChannelAuras(m *creatureMotion, spellID uint32) {
+func (s *Server) stripCreatureChannelAuras(m *creatureMotion, spellID uint32, targets []uint64) {
 	if s == nil || m == nil || spellID == 0 {
 		return
-	}
-	targets := append([]uint64(nil), m.ChannelHitTargets...)
-	if len(targets) == 0 && !m.ChannelHasDest && m.ChannelTargetGUID != 0 && s.Data != nil {
-		if sp, found, err := s.Data.Spell(spellID); err == nil && found {
-			for _, eff := range sp.Effects {
-				if eff.Effect == spellEffectApplyAura || eff.Effect == spellEffectApplyAreaAuraParty || eff.Effect == spellEffectApplyAreaAuraEnemy {
-					targets = append(targets, m.ChannelTargetGUID)
-					break
-				}
-			}
-		}
 	}
 	seen := make(map[uint64]struct{}, len(targets))
 	for _, guid := range targets {
@@ -630,6 +613,25 @@ func (s *Server) stripCreatureChannelAuras(m *creatureMotion, spellID uint32) {
 	}
 }
 
+// creatureChannelAuraTargets lists the units whose auras a cancelled channel removes; read it before the channel stamp clears.
+func (s *Server) creatureChannelAuraTargets(m *creatureMotion, spellID uint32) []uint64 {
+	if s == nil || m == nil || spellID == 0 {
+		return nil
+	}
+	targets := append([]uint64(nil), m.ChannelHitTargets...)
+	if len(targets) == 0 && !m.ChannelHasDest && m.ChannelTargetGUID != 0 && s.Data != nil {
+		if sp, found, err := s.Data.Spell(spellID); err == nil && found {
+			for _, eff := range sp.Effects {
+				if eff.Effect == spellEffectApplyAura || eff.Effect == spellEffectApplyAreaAuraParty || eff.Effect == spellEffectApplyAreaAuraEnemy {
+					targets = append(targets, m.ChannelTargetGUID)
+					break
+				}
+			}
+		}
+	}
+	return targets
+}
+
 // sendCreatureInterruptPackets mirrors the packet tail of Spell::cancel
 // (Spell.cpp:3210-3238) for a creature victim, sent by callers after the
 // interrupt log in SpellEffects.cpp:3536-3548 order. PREPARING sends
@@ -642,11 +644,15 @@ func (s *Server) stripCreatureChannelAuras(m *creatureMotion, spellID uint32) {
 // (Spell.cpp:4160-4166), so no SMSG_CAST_FAILED rides a creature
 // interrupt. Delivery is the visible set around the victim, the
 // SendMessageToSet shape; a creature victim has no session of its own.
+// The channel aura strip (Spell.cpp:3230-3236) runs ahead of the packets
+// and the original caster tail after them; both lock, so call it without motionMu.
 func (s *Server) sendCreatureInterruptPackets(m *creatureMotion, interrupted interruptedCreatureCast) {
 	if s == nil || m == nil || interrupted.spellID == 0 {
 		return
 	}
+	defer s.interruptCreatureCancelTail(m, interrupted.spellID, interrupted.channeled)
 	if interrupted.channeled {
+		s.stripCreatureChannelAuras(m, interrupted.spellID, interrupted.auraTargets)
 		channelPkt := protocol.NewBuffer(12)
 		channelPkt.WritePackedGUID(m.GUID)
 		channelPkt.WriteU32(0)
@@ -655,6 +661,13 @@ func (s *Server) sendCreatureInterruptPackets(m *creatureMotion, interrupted int
 	failure := protocol.BuildSpellFailure(m.GUID, 0, interrupted.spellID, 0)
 	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELL_FAILURE), failure, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
 	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_SPELL_FAILED_OTHER), failure, m.Map, m.InstanceID, m.X, m.Y, m.Z, m.PhaseMask)
+}
+
+// sendCreatureInterrupts runs sendCreatureInterruptPackets for every cancelled cast, with motionMu free.
+func (s *Server) sendCreatureInterrupts(m *creatureMotion, interrupted []interruptedCreatureCast) {
+	for _, arm := range interrupted {
+		s.sendCreatureInterruptPackets(m, arm)
+	}
 }
 
 // buildInterruptCastLog packs one SMSG_SPELLLOGEXECUTE interrupt row:

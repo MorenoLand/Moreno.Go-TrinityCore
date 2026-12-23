@@ -288,7 +288,7 @@ func (s *session) canSavePlayerAura(ownerGUID uint64, aura *activeAura, spell wo
 	if aura == nil || aura.EffectMask == 0 || spell.Attributes&spellAttributePassive != 0 || isChanneledSpell(spell) {
 		return false, nil
 	}
-	if s.server.getSpellCustomAttr(spell.ID)&0x00400000 != 0 {
+	if spell.AttributesCu&0x00400000 != 0 {
 		return false, nil
 	}
 	liquid, err := s.server.Data.IsLiquidAuraSpell(spell.ID)

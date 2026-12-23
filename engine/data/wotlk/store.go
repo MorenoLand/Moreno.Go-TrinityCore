@@ -8,17 +8,22 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/dbc"
 )
 
 type Store struct {
-	Dir         string
-	mu          sync.RWMutex
-	files       map[string]*dbc.File
-	wmoAreaOnce sync.Once
-	wmoAreas    map[wmoAreaKey]wmoAreaEntry
-	wmoAreaErr  error
+	Dir             string
+	mu              sync.RWMutex
+	files           map[string]*dbc.File
+	petLevelup      sync.Map
+	summonedOnce    sync.Once
+	summonedErr     error
+	summonedEntries map[uint32]struct{}
+	wmoAreaOnce     sync.Once
+	wmoAreas        map[wmoAreaKey]wmoAreaEntry
+	wmoAreaErr      error
 
 	taxiOnce sync.Once
 	taxi     *taxiNetwork
@@ -41,6 +46,12 @@ type Store struct {
 	liquidAuraSpells map[uint32]struct{}
 	liquidAuraErr    error
 
+	talentSpellOnce      sync.Once
+	talentSpells         map[uint32]struct{}
+	trajRanges           atomic.Pointer[map[uint32]uint32]
+	sightExempt          atomic.Pointer[map[uint32]struct{}]
+	customAttributes     atomic.Pointer[map[uint32]uint32]
+	zoneAuras            atomic.Pointer[map[uint32]struct{}]
 	arenaEnchantOnce     sync.Once
 	arenaAllowedEnchants map[uint32]struct{}
 	arenaEnchantErr      error
@@ -52,8 +63,10 @@ type Store struct {
 	spellDifficultyOnce sync.Once
 	spellDifficultyIDs  map[uint32]uint32
 
-	positivityMu sync.RWMutex
-	positivity   map[uint32]uint32
+	positivityMu    sync.RWMutex
+	enchantProcOnce sync.Once
+	enchantProcs    map[uint32]struct{}
+	positivity      map[uint32]uint32
 }
 
 // CalculateCollisionHeight is Unit::GetCollisionHeight's arithmetic
@@ -126,6 +139,7 @@ type FactionTemplate struct {
 }
 
 type SpellEffect struct {
+	Index              uint8
 	Effect             uint32
 	BasePoints         int32
 	DieSides           int32
@@ -218,6 +232,7 @@ type Spell struct {
 	SpellFamilyName        uint32
 	SpellFamilyFlags       [3]uint32
 	SpellIconID            uint32    // Spell.dbc field 133 = SpellIconID (DBCStructure.h:1465)
+	Priority               uint32    // Spell.dbc field 135 = SpellPriority (DBCStructure.h:1467)
 	AttributesEx           uint32    // Spell.dbc field 5 = AttributesEx (DBCStructure.h:1397)
 	AttributesEx1          uint32    // Spell.dbc field 6 = AttributesExB (DBCStructure.h:1398)
 	AttributesEx3          uint32    // Spell.dbc field 7 = AttributesExC (DBCStructure.h:1399)
@@ -463,7 +478,7 @@ func (s *Store) IsLiquidAuraSpell(spellID uint32) (bool, error) {
 // IsArenaAllowedEnchantment mirrors SpellMgr::IsArenaAllowedEnchancment
 // (SpellMgr::LoadEnchantCustomAttr, SpellMgr.cpp:2041-2077): an enchantment is
 // arena-allowed when some spell carries SPELL_ATTR2_PRESERVE_ENCHANT_IN_ARENA
-// (0x2000, Spell.dbc field 5 = AttributesEx) and SPELL_ATTR0_NOT_SHAPESHIFT
+// (0x2000, Spell.dbc field 6 = AttributesExB) and SPELL_ATTR0_NOT_SHAPESHIFT
 // (0x10000, Spell.dbc field 4 = Attributes) and has a
 // SPELL_EFFECT_ENCHANT_ITEM_TEMPORARY (54) effect whose MiscValue
 // (Spell.dbc field 110+index) is the enchantment id — the poisons and DK
@@ -492,7 +507,7 @@ func (s *Store) IsArenaAllowedEnchantment(enchID uint32) (bool, error) {
 				s.arenaEnchantErr = err
 				return
 			}
-			attrsEx, err := record.Uint32(5)
+			attrsEx, err := record.Uint32(6)
 			if err != nil {
 				s.arenaEnchantErr = err
 				return
@@ -1259,8 +1274,19 @@ func (s *Store) Spell(id uint32) (Spell, bool, error) {
 			}
 			return triggered, true
 		}
-		initializeSpellPositivity(&spell, lookup, visiting)
 		initializeSpellBinaryFlag(&spell)
+		s.initializeCustomAttributes(&spell)
+		initializeSpellPositivity(&spell, func(triggerID uint32) (Spell, bool) {
+			switch {
+			case triggerID == id:
+				return spell, true
+			case triggerID < id:
+				triggered, ok, err := s.Spell(triggerID)
+				return triggered, ok && err == nil
+			}
+			return lookup(triggerID)
+		}, visiting)
+		s.finishCustomAttributes(&spell)
 		initializeSpellCanCrit(&spell, lookup)
 		cu = spell.AttributesCu
 		s.positivityMu.Lock()
@@ -1271,6 +1297,9 @@ func (s *Store) Spell(id uint32) (Spell, bool, error) {
 		s.positivityMu.Unlock()
 	} else {
 		spell.AttributesCu = cu
+		if cu&spellAttr0CuSchoolNormalMagic != 0 {
+			spell.SchoolMask &^= spellSchoolMaskNormal
+		}
 	}
 	return spell, true, nil
 }
@@ -1278,7 +1307,7 @@ func (s *Store) Spell(id uint32) (Spell, bool, error) {
 // spell parses one Spell.dbc record without positivity initialization; the
 // trigger arm evaluates triggered spells per-effect with the shared
 // visiting set, exactly like _isPositiveEffectImpl's recursion.
-func (s *Store) spell(id uint32) (Spell, bool, error) {
+func (s *Store) decodeSpell(id uint32) (Spell, bool, error) {
 	file, err := s.File("Spell")
 	if err != nil {
 		return Spell{}, false, err
@@ -1359,6 +1388,7 @@ func (s *Store) spell(id uint32) (Spell, bool, error) {
 		{206, &spell.StartRecoveryTime},        // Spell.dbc field 206 = StartRecoveryTime
 		{131, &spell.SpellVisual[0]},           // Spell.dbc field 131 = SpellVisualID[0] (DBCStructure.h:1464)
 		{132, &spell.SpellVisual[1]},           // Spell.dbc field 132 = SpellVisualID[1] (DBCStructure.h:1464)
+		{135, &spell.Priority},
 	}
 	for _, value := range values {
 		if *value.dest, err = record.Uint32(value.field); err != nil {
@@ -1464,7 +1494,7 @@ func (s *Store) spell(id uint32) (Spell, bool, error) {
 				return Spell{}, false, err
 			}
 		}
-		spell.Effects[i] = SpellEffect{Effect: effect, BasePoints: basePoints, DieSides: dieSides, RealPointsPerLevel: realPointsPerLevel, Mechanic: effectMechanic, Aura: aura, AuraPeriod: auraPeriod, Amplitude: amplitude, ImplicitTargetA: implicitTargetA, ImplicitTargetB: implicitTargetB, RadiusIndex: radiusIndex, MiscValue: miscValue, MiscValueB: miscValueB, TriggerSpell: triggerSpell, ChainTargets: chainTargets, ItemType: itemType, PointsPerCombo: pointsPerCombo, SpellClassMask: spellClassMask, ChainAmplitude: chainAmplitude, BonusCoefficient: bonusCoefficient}
+		spell.Effects[i] = SpellEffect{Index: uint8(i), Effect: effect, BasePoints: basePoints, DieSides: dieSides, RealPointsPerLevel: realPointsPerLevel, Mechanic: effectMechanic, Aura: aura, AuraPeriod: auraPeriod, Amplitude: amplitude, ImplicitTargetA: implicitTargetA, ImplicitTargetB: implicitTargetB, RadiusIndex: radiusIndex, MiscValue: miscValue, MiscValueB: miscValueB, TriggerSpell: triggerSpell, ChainTargets: chainTargets, ItemType: itemType, PointsPerCombo: pointsPerCombo, SpellClassMask: spellClassMask, ChainAmplitude: chainAmplitude, BonusCoefficient: bonusCoefficient}
 		// SpellMgr.cpp:4962 — the 30-second special-aura cadence: a
 		// SPELL_AURA_MOD_ATTACK_POWER_OF_ARMOR (285) aura effect ticks every
 		// 30s regardless of the DBC amplitude so that
@@ -1487,6 +1517,11 @@ func (s *Store) spell(id uint32) (Spell, bool, error) {
 		}
 		spell.ReagentCount[i] = count
 	}
+	activeIconID, err := record.Uint32(134)
+	if err != nil {
+		return Spell{}, false, err
+	}
+	s.correctSpell(&spell, activeIconID)
 	return spell, true, nil
 }
 
@@ -1687,9 +1722,8 @@ func (s *Store) SpellDifficulty(id uint32, difficulty uint32) (uint32, bool, err
 // (DBCStores.cpp:503-523, SpellMgr::SetSpellDifficultyId): every spell id
 // appearing as a DifficultySpellID in a SpellDifficulty row maps to that
 // row's entry id. Built once by scanning the DBC (MapDifficulty precedent);
-// last row wins on duplicates, matching C++'s override. The SQL
-// spelldifficulty_dbc overrides have no Go twin (no such table in the world
-// DB), so the map is DBC-only. A missing DBC file leaves the map empty and
+// last row wins on duplicates, matching C++'s override. The
+// spelldifficulty_dbc rows arrive through AddCustomRecords. A missing DBC file leaves the map empty and
 // every lookup misses, degrading callers to the source spell.
 func (s *Store) SpellDifficultyIDForSpell(spellID uint32) (uint32, bool, error) {
 	if spellID == 0 {
@@ -1790,6 +1824,9 @@ func (s *Store) Lock(id uint32) (LockEntry, bool, error) {
 		if entry.Skill[i], err = record.Uint32(17 + i); err != nil {
 			return LockEntry{}, false, err
 		}
+	}
+	if id == 36 {
+		entry.Type[2] = 0
 	}
 	return entry, true, nil
 }

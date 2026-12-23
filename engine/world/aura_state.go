@@ -143,7 +143,7 @@ func (s *session) sweepReactiveTimers() {
 	}
 	// Zero every expired timer before any purge: purgeReactiveAuraState
 	// refreshes prevAuraStateMask through unitAuraStateMask, which
-	// re-enters this sweep — no expired timer may still be armed then.
+	// reads the timers — no expired timer may still be armed then.
 	for _, i := range expired {
 		s.reactiveUntil[i] = time.Time{}
 	}
@@ -647,10 +647,8 @@ func spellAuraState(spell wotlk.Spell) uint32 {
 		return auraStateEnrage
 	}
 	// Bleeding aura state
-	for _, effect := range spell.Effects {
-		if effect.Mechanic == 15 { // MECHANIC_BLEED
-			return auraStateBleeding
-		}
+	if spellMechanicMask(spell)&(1<<15) != 0 { // MECHANIC_BLEED
+		return auraStateBleeding
 	}
 	// Frozen: frost school aura that stuns or roots
 	if spell.SchoolMask&16 != 0 { // SPELL_SCHOOL_MASK_FROST
@@ -714,16 +712,14 @@ func (s *session) lookupAuraState(spellID uint32) uint32 {
 // plus one bit per active aura's state), mirroring UNIT_FIELD_AURASTATE as
 // maintained by Unit::ModifyAuraState (Unit.cpp:5880). The reactive
 // defense/hunter-parry bits ride the ProcSkillsAndReactives timers
-// (Unit.cpp:10283-10324); expired timers are swept first, mirroring
+// (Unit.cpp:10283-10324); the world tick sweeps expired timers, mirroring
 // Unit::UpdateReactives (Unit.cpp:10769).
 func (s *session) unitAuraStateMask() uint32 {
-	s.sweepReactiveTimers()
 	mask := auraStateHealthMask(s.player.Health, s.player.MaxHealth)
-	now := time.Now()
-	if !s.reactiveUntil[reactiveDefense].IsZero() && now.Before(s.reactiveUntil[reactiveDefense]) {
+	if !s.reactiveUntil[reactiveDefense].IsZero() {
 		mask |= uint32(1) << (auraStateDefense - 1)
 	}
-	if !s.reactiveUntil[reactiveHunterParry].IsZero() && now.Before(s.reactiveUntil[reactiveHunterParry]) {
+	if !s.reactiveUntil[reactiveHunterParry].IsZero() {
 		mask |= uint32(1) << (auraStateHunterParry - 1)
 	}
 	for spellID := range s.auras {
@@ -1331,13 +1327,14 @@ func (s *Server) updateAuraStateTransitions(ctx context.Context) {
 	s.sessionsMu.RUnlock()
 	for _, sess := range sessions {
 		sess.debugAuraStateMask &^= auraStateHealthBits
+		prev := sess.prevAuraStateMask
+		sess.sweepReactiveTimers()
 		mask := sess.unitAuraStateMask()
 		if !sess.auraStatePrevKnown || sess.player.Health == 0 {
 			sess.prevAuraStateMask = mask
 			sess.auraStatePrevKnown = true
 			continue
 		}
-		prev := sess.prevAuraStateMask
 		sess.prevAuraStateMask = mask
 		if mask != prev {
 			// ModifyAuraState sets UNIT_FIELD_AURASTATE, whose

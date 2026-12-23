@@ -18,7 +18,7 @@ import (
 // 137-140,168) is a Server field guarded by the same mutex.
 //
 // The script tables (event_scripts / spell_scripts / waypoint_scripts)
-// are read on demand at ScriptsStart, the Go equivalent of the C++
+// are read at the first ScriptsStart of an id and kept, like the C++
 // ObjectMgr::LoadScripts in-memory ScriptMapMap (ObjectMgr.cpp:5352):
 // the column layout is identical (id, delay, command, datalong,
 // datalong2, dataint, x, y, z, o, plus spell_scripts.effIndex packed
@@ -38,9 +38,9 @@ import (
 // ScriptsStart callers so far: goober and camera
 // gameobject use (GameObject.cpp:1653-1656,1711-1715). Remaining C++
 // callers (transport node events Transport.cpp:753, flight-path
-// FlightPathMovementGenerator.cpp:263, waypoint
-// WaypointMovementGenerator.cpp:254, spell send-event/chest/spell
-// scripts SpellEffects.cpp:812,1349,1930,3754) are still unwired.
+// FlightPathMovementGenerator.cpp:263,
+// chest use SpellEffects.cpp:1930) are still unwired; waypoint nodes
+// (creature_waypoint.go) and spell effects (spell_scripts.go) are wired.
 
 // ScriptsType (ObjectMgr.h:196-204).
 type scriptsType uint32
@@ -310,6 +310,10 @@ func (s *Server) loadScriptRows(ctx context.Context, typ scriptsType, id uint32)
 	if table == "" {
 		return nil
 	}
+	key := scriptRowKey{typ, id}
+	if cached, ok := s.scriptRows.Load(key); ok {
+		return cached.([]scriptInfo)
+	}
 	query := "SELECT delay, command, datalong, datalong2, dataint, x, y, z, o FROM " + table + " WHERE id = ?"
 	args := []any{id}
 	if typ == scriptsSpell {
@@ -344,6 +348,7 @@ func (s *Server) loadScriptRows(ctx context.Context, typ scriptsType, id uint32)
 	if err := rows.Err(); err != nil {
 		return nil
 	}
+	s.scriptRows.Store(key, out)
 	return out
 }
 
@@ -811,7 +816,7 @@ func (s *Server) scriptCreatureTalk(ctx context.Context, motion *creatureMotion,
 	s.motionMu.Lock()
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
 	x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
-	name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), motion.DisplayGender
+	name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), s.motionGender(motion)
 	s.motionMu.Unlock()
 	switch chatType {
 	case scriptChatSay, scriptChatYell, scriptChatTextEmote, scriptChatBossEmote:

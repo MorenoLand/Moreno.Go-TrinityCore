@@ -82,6 +82,13 @@ func (f *File) Record(index int) (Record, error) {
 	return Record{data: f.data[start : start+int(f.RecordSize)], strings: f.strings, fields: f.FieldCount}, nil
 }
 
+// Extend returns a copy of the file with extra records appended; their string offsets continue after the file's own string block.
+func (f *File) Extend(records, strings []byte) *File {
+	joined := append(append(make([]byte, 0, len(f.data)+len(records)), f.data...), records...)
+	table := append(append(make([]byte, 0, len(f.strings)+len(strings)), f.strings...), strings...)
+	return &File{RecordCount: uint32(len(joined)) / f.RecordSize, FieldCount: f.FieldCount, RecordSize: f.RecordSize, StringBlockSize: uint32(len(table)), data: joined, strings: table}
+}
+
 func (f *File) Find(id uint32) (Record, bool) {
 	f.indexOnce.Do(func() {
 		f.index = make(map[uint32]Record, f.RecordCount)

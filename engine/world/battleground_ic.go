@@ -3,7 +3,6 @@ package world
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -446,7 +445,7 @@ func (s *Server) closestICGraveyard(x, y float32, team uint32) (wotlk.WorldSafeL
 }
 
 type icBattlegroundState struct {
-	mu                     sync.Mutex
+	mu                     bgMutex
 	MapID                  uint32
 	AllianceReinforcements uint32
 	HordeReinforcements    uint32
@@ -1126,7 +1125,7 @@ func (s *Server) interactWithICBanner(ic *icBattlegroundState, nodeID uint8, tea
 		s.broadcastBattlegroundMessage(ic.MapID, fmt.Sprintf("%s has defended %s for the %s!", playerName, nodeName, teamName))
 		// BattlegroundIC::EventPlayerClickedOnFlag (BattlegroundIC.cpp:475-479):
 		// UpdatePlayerScore(player, SCORE_BASES_DEFENDED, 1).
-		s.creditBGObjectiveCapture(sess.playerGUID, ICObjectiveDefendBase)
+		ic.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ICObjectiveDefendBase) })
 		s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesDefended++ })
 		return
 	}
@@ -1167,7 +1166,7 @@ func (s *Server) interactWithICBanner(ic *icBattlegroundState, nodeID uint8, tea
 	s.broadcastBattlegroundMessage(ic.MapID, fmt.Sprintf("%s has assaulted %s for the %s!", playerName, nodeName, teamName))
 	// BattlegroundIC::EventPlayerClickedOnFlag (BattlegroundIC.cpp:457-464):
 	// UpdatePlayerScore(player, SCORE_BASES_ASSAULTED, 1).
-	s.creditBGObjectiveCapture(sess.playerGUID, ICObjectiveAssaultBase)
+	ic.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, ICObjectiveAssaultBase) })
 	s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.BasesAssaulted++ })
 
 	// Start 60s capture timer. The callback resolves to the ContestTeam live
@@ -1366,7 +1365,7 @@ func (s *Server) handleICCreatureKilled(sess *session, creatureEntry uint32) {
 		// a vehicle casts SPELL_DESTROYED_VEHICLE_ACHIEVEMENT (68357) triggered on
 		// the killer — the "Mowed Down" credit. Triggered casts credit via the
 		// CAST_SPELL criterion (spells.go:16087), so credit it directly.
-		sess.updateAchievementCriteria(criteriaTypeCastSpell, ICSpellDestroyedVehicleAchievement, 1)
+		ic.mu.later(func() { sess.updateAchievementCriteria(criteriaTypeCastSpell, ICSpellDestroyedVehicleAchievement, 1) })
 		s.broadcastBattlegroundMessage(ic.MapID, fmt.Sprintf("%s has destroyed a siege vehicle!", sess.player.Name))
 	}
 }
@@ -1621,9 +1620,7 @@ func (s *Server) endIC(ic *icBattlegroundState, winner int8) {
 	// endBattlegroundRoster on the random and BG-weekend halves, as do
 	// the per-player physical arms. AB and EotS victories already credit
 	// through this helper.
-	bgStatsID := s.creditBattlegroundWin(ic.MapID, uint32(winner))
-	s.endBattlegroundRoster(ic.MapID, 30, bgStatsID, uint32(winner))
-	s.triggerBGEvent(ic.MapID, scripting.BGEventOnEnd, winner)
+	s.endBattlegroundLater(&ic.mu, ic.MapID, 30, uint32(winner))
 }
 
 func (s *Server) handleICPlayerLeave(sess *session) {

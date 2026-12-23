@@ -359,6 +359,7 @@ type playerState struct {
 	corpseBytes1, corpseBytes2  uint32
 	corpseGuildID               uint32
 	BaseMana                    uint32
+	BaseHealth                  uint32
 	ItemHealthBonus             uint32
 	ItemManaBonus               uint32
 	EnchantStatBonus            [5]uint32 // enchant TOTAL_VALUE stat bucket (Player.cpp:14053-14073); rebuilt in calculatePlayerStats
@@ -1526,6 +1527,7 @@ func (s *session) removeZoneLimitedItemsFromState(ctx context.Context, state *pl
 // with the C++ 30-day expiry.
 const (
 	langNotEquippedItem = 706
+	langZoneNoFlyZone   = 816
 	gmStationery        = 61
 	mailCheckCopied     = 0x04
 	mailItemsPerMessage = 12
@@ -2699,6 +2701,14 @@ func (s *session) validateBoundInstances(ctx context.Context, guid uint64) {
 	}
 }
 
+// createHealth mirrors Unit::GetCreateHealth (Unit.h:1351): the class base health, before stamina and gear.
+func (state *playerState) createHealth() uint32 {
+	if state.BaseHealth != 0 {
+		return state.BaseHealth
+	}
+	return maxUint32(state.MaxHealth, 1)
+}
+
 func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) error {
 	if state == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return nil
@@ -2752,7 +2762,7 @@ func (s *session) calculatePlayerStats(ctx context.Context, state *playerState) 
 	if baseMana <= 0 {
 		baseMana = int64(80 + int(lvl)*20)
 	}
-	state.BaseMana = uint32(baseMana)
+	state.BaseMana, state.BaseHealth = uint32(baseMana), uint32(baseHealth)
 	// Reference ACHIEVEMENT_CRITERIA_TYPE_HIGHEST_POWER (asset 0 = mana).
 	if state.MaxPowers[0] < uint32(baseMana) {
 		s.setAchievementCriteria(criteriaTypeHighestPower, 0, uint32(baseMana))
@@ -3515,15 +3525,8 @@ func (s *session) calculatePlayerCritFields(ctx context.Context, state *playerSt
 		state.MeleeCrit += (float32(s.weaponSkillValue(ctx, protocol.BaseAttack, false)) - maxSkill) * 0.04
 		state.RangedCrit += (float32(s.weaponSkillValue(ctx, protocol.RangedAttack, false)) - maxSkill) * 0.04
 		state.OffhandCrit += (float32(s.weaponSkillValue(ctx, protocol.OffAttack, false)) - maxSkill) * 0.04
-		if state.MeleeCrit < 0 {
-			state.MeleeCrit = 0
-		}
-		if state.RangedCrit < 0 {
-			state.RangedCrit = 0
-		}
-		if state.OffhandCrit < 0 {
-			state.OffhandCrit = 0
-		}
+		critLimit := s.server.Config.StatsLimitCrit
+		state.MeleeCrit, state.RangedCrit, state.OffhandCrit = s.server.limitStat(state.MeleeCrit, critLimit), s.server.limitStat(state.RangedCrit, critLimit), s.server.limitStat(state.OffhandCrit, critLimit)
 	}
 	// Mirrors TrinityCore Player::UpdateSpellCritChance (StatSystem.cpp:819):
 	// school 0 (SPELL_SCHOOL_NORMAL) is zeroed; other schools sum the
@@ -3566,11 +3569,9 @@ func (s *session) calculatePlayerCritFields(ctx context.Context, state *playerSt
 		}
 		k := float64([...]float32{0.956, 0.956, 0.988, 0.988, 0.983, 0.956, 0.988, 0.983, 0.983, 0, 0.972}[classIndex])
 		state.DodgePercentage = float32(float64(dodgeCap[classIndex])*diminishing/(diminishing+float64(dodgeCap[classIndex])*k) + nondiminishing)
-		if state.DodgePercentage < 0 {
-			state.DodgePercentage = 0
-		}
+		state.DodgePercentage = s.server.limitStat(state.DodgePercentage, s.server.Config.StatsLimitDodge)
 	}
-	state.BlockPercentage = ResolvePlayerBlockPercentage(state.CanBlock, defenseSkill, maxSkill, ratingBonus(int(CombatRatingBlock)), s.playerAuraModifier(spellAuraModBlockPercent))
+	state.BlockPercentage = s.server.limitStat(ResolvePlayerBlockPercentage(state.CanBlock, defenseSkill, maxSkill, ratingBonus(int(CombatRatingBlock)), s.playerAuraModifier(spellAuraModBlockPercent)), s.server.Config.StatsLimitBlock)
 	expertise := ratingBonus(23)
 	// Player::UpdateExpertise (StatSystem.cpp:872-897): the
 	// SPELL_AURA_MOD_EXPERTISE (120) fold is in raw expertise skill points
@@ -3810,7 +3811,15 @@ func (s *session) updatePlayerParryPercentage(state *playerState, level uint8) {
 			break
 		}
 	}
-	state.ParryPercentage = ResolvePlayerParryPercentage(state.Class, state.CanParry, defenseSkill, uint32(level)*5, s.playerCombatRatingBonus(state, level, int(CombatRatingParry)), s.playerCombatRatingBonus(state, level, int(CombatRatingDefenseSkill)), s.playerAuraModifier(spellAuraModParryPercent))
+	state.ParryPercentage = s.server.limitStat(ResolvePlayerParryPercentage(state.Class, state.CanParry, defenseSkill, uint32(level)*5, s.playerCombatRatingBonus(state, level, int(CombatRatingParry)), s.playerCombatRatingBonus(state, level, int(CombatRatingDefenseSkill)), s.playerAuraModifier(spellAuraModParryPercent)), s.server.Config.StatsLimitParry)
+}
+
+// limitStat applies the Stats.Limits cap and the zero floor of the Player::Update*Percentage family (StatSystem.cpp:616-812).
+func (s *Server) limitStat(value float32, limit float64) float32 {
+	if s.Config.StatsLimits {
+		value = min(value, float32(limit))
+	}
+	return max(value, 0)
 }
 
 func restorePlayerHealth(savedHealth, maxHealth uint32, loaded bool, xp uint32, level uint8) uint32 {
@@ -4174,7 +4183,7 @@ func (s *session) loadOptionalPlayerState(ctx context.Context, state *playerStat
 	// Player::InitTalentForLevel (Player.cpp:2800-2833, called from
 	// LoadFromDB :17973-17982): below CONFIG_MIN_DUALSPEC_LEVEL (40) a
 	// character has one spec and the active spec is 0.
-	if state.Level < 40 {
+	if uint32(state.Level) < s.server.Config.MinDualSpecLevel {
 		specsCount = 1
 		activeSpec = 0
 	}
@@ -5458,7 +5467,7 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		}
 	}
 
-	values[unitFieldBaseHealth] = maxUint32(state.MaxHealth, 1)
+	values[unitFieldBaseHealth] = state.createHealth()
 	if state.BaseMana > 0 {
 		values[unitFieldBaseMana] = state.BaseMana
 	} else if len(state.MaxPowers) > 0 {

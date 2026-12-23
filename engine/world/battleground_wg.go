@@ -6,7 +6,6 @@ import (
 	"math"
 	"math/rand"
 	"sort"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -297,7 +296,7 @@ var wgWallBuildings = [][2]uint32{
 
 // Wintergrasp battlefield state
 type wgBattlegroundState struct {
-	mu sync.Mutex
+	mu bgMutex
 
 	MapID         uint32
 	ZoneID        uint32
@@ -1108,18 +1107,20 @@ func (s *Server) EndWGBattle(endByTimer bool) {
 		if pTeam == winningTeam {
 			sess.applyAura(WGSpellEssenceOfWintergrasp)
 			sess.applyAura(WGSpellVictoryReward)
-			sess.completeAchievement(WGAchievementWinWG)
-			if !endByTimer && remainingBattleTime <= 10*time.Second {
-				sess.completeAchievement(WGAchievementWinWGTimer10)
-			}
-			// Complete victory quests (Player::AreaExploredOrEventHappens,
-			// BattlefieldWG.cpp:719-720)
-			for _, questID := range [2]uint32{WGQuestVictoryAlliance, WGQuestVictoryHorde} {
-				if status, _ := sess.characterQuestStatus(context.Background(), questID); status == questStatusIncomplete {
-					sess.sendQuestComplete(questID)
-					sess.completeQuest(context.Background(), questID)
+			wg.mu.later(func() {
+				sess.completeAchievement(WGAchievementWinWG)
+				if !endByTimer && remainingBattleTime <= 10*time.Second {
+					sess.completeAchievement(WGAchievementWinWGTimer10)
 				}
-			}
+				// Complete victory quests (Player::AreaExploredOrEventHappens,
+				// BattlefieldWG.cpp:719-720)
+				for _, questID := range [2]uint32{WGQuestVictoryAlliance, WGQuestVictoryHorde} {
+					if status, _ := sess.characterQuestStatus(context.Background(), questID); status == questStatusIncomplete {
+						sess.sendQuestComplete(questID)
+						sess.completeQuest(context.Background(), questID)
+					}
+				}
+			})
 		} else if pTeam == losingTeam {
 			sess.removeAura(WGSpellEssenceOfWintergrasp)
 			sess.applyAura(WGSpellDefeatReward)
@@ -1306,13 +1307,15 @@ func (s *Server) onWGUnitDeath(dead *creatureMotion) {
 	if s == nil || dead == nil || dead.Map != WGMapID || !s.isVehicleAI(dead) {
 		return
 	}
-	wg := s.getOrCreateWGState()
-	wg.mu.Lock()
-	defer wg.mu.Unlock()
-	if !wg.IsActive {
-		return
-	}
-	s.destroyWGVehicleLocked(wg, dead.GUID)
+	// A vehicle can die inside a battle step that already holds wg.mu.
+	wg, guid := s.getOrCreateWGState(), dead.GUID
+	go func() {
+		wg.mu.Lock()
+		defer wg.mu.Unlock()
+		if wg.IsActive {
+			s.destroyWGVehicleLocked(wg, guid)
+		}
+	}()
 }
 
 // HandlePromotion updates player rank progression on honorable kills.
@@ -1343,7 +1346,7 @@ func (wg *wgBattlegroundState) HandlePromotion(s *Server, killerGUID uint64, kil
 				// sender is the promoted player (srcPlr = killer), hence
 				// killerGUID as both source GUID and whisper target.
 				// Instance 0 is the open-world Northrend instance.
-				s.broadcastCreatureTalkRepeat(context.Background(), WGMapID, 0, killerGUID, 0, WGCreatureStalker, sess.player.Name, WGTextRankCorporal, killerGUID)
+				s.sendCreatureText(context.Background(), creatureSpeech{mapID: WGMapID, entry: WGCreatureStalker, name: sess.player.Name, group: WGTextRankCorporal, whisperTarget: killerGUID, player: sess})
 			}
 		} else if sess := s.findSessionByGUID(killerGUID); sess != nil {
 			// PromotePlayer's per-kill CastSpell (BattlefieldWG.cpp:1036):
@@ -1363,7 +1366,7 @@ func (wg *wgBattlegroundState) HandlePromotion(s *Server, killerGUID uint64, kil
 				sess.applyAura(WGSpellLieutenant)
 				// PromotePlayer's stalker SendChat (BattlefieldWG.cpp:1042),
 				// same row-driven path as the Corporal arm above.
-				s.broadcastCreatureTalkRepeat(context.Background(), WGMapID, 0, killerGUID, 0, WGCreatureStalker, sess.player.Name, WGTextRankFirstLieutenant, killerGUID)
+				s.sendCreatureText(context.Background(), creatureSpeech{mapID: WGMapID, entry: WGCreatureStalker, name: sess.player.Name, group: WGTextRankFirstLieutenant, whisperTarget: killerGUID, player: sess})
 			}
 		} else if sess := s.findSessionByGUID(killerGUID); sess != nil {
 			// Same per-kill stack arm as the Recruit leg above
@@ -1478,8 +1481,10 @@ func (s *Server) DestroyWGBuilding(entry uint32) bool {
 							continue
 						}
 						if sess := s.findSessionByGUID(guid); sess != nil {
-							sess.completeAchievement(WGAchievementTowerDestroy)
-							sess.creditQuestMonsterCredit(context.Background(), WGQuestCreditTowersDestroyed, 0)
+							wg.mu.later(func() {
+								sess.completeAchievement(WGAchievementTowerDestroy)
+								sess.creditQuestMonsterCredit(context.Background(), WGQuestCreditTowersDestroyed, 0)
+							})
 						}
 					}
 

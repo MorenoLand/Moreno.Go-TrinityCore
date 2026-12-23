@@ -4041,7 +4041,7 @@ func (s *session) applySelfResurrectEffect(spell wotlk.Spell) {
 		}
 		health := uint32(1)
 		if effect.BasePoints >= 0 {
-			health = uint32(effect.CalcValueForLevel(spell, uint32(s.player.Level))) // damage as computed by CalcValue
+			health = uint32(s.effectValue(spell, effect, uint32(s.player.Level))) // damage as computed by CalcValue
 		}
 		mana := uint32(0)
 		if effect.MiscValue > 0 {
@@ -4069,7 +4069,7 @@ func (s *session) applyResurrectNewToTargets(ctx context.Context, spell wotlk.Sp
 	}
 	health := uint32(1)
 	if eff.BasePoints >= 0 {
-		health = uint32(eff.CalcValueForLevel(spell, uint32(s.player.Level))) // damage as computed by CalcValue
+		health = uint32(s.effectValue(spell, eff, uint32(s.player.Level))) // damage as computed by CalcValue
 	}
 	mana := uint32(0)
 	if eff.MiscValue > 0 {
@@ -4192,7 +4192,7 @@ func (s *session) handleEffectSelfResurrect(ctx context.Context, spell wotlk.Spe
 	if s == nil || s.player == nil || !s.isDeadOrGhost() {
 		return
 	}
-	damage := eff.CalcValueForLevel(spell, uint32(s.player.Level))
+	damage := s.effectValue(spell, eff, uint32(s.player.Level))
 	var health, mana uint32
 	if damage < 0 {
 		health = uint32(-damage)

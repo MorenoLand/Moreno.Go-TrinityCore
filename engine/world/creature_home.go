@@ -58,7 +58,7 @@ func (s *Server) creatureMoveTargetedHome(motion *creatureMotion) {
 	s.motionMu.Unlock()
 	if ownerGUID != 0 {
 		if _, _, _, ok := s.unitPositionByGUID(mapID, instanceID, ownerGUID); ok {
-			s.armCreatureFollow(motion, ownerGUID, petFollowDist, float32(math.Pi/2))
+			s.armCreatureFollow(motion, ownerGUID, petFollowDist, minionFollowAngle(motion))
 			return
 		}
 	}

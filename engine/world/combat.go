@@ -2372,7 +2372,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4165-4170):
 	// melee damage breaks a live channel whose ChannelInterruptFlags carry
 	// TAKE_DAMAGE or DIRECT_DAMAGE; no damaging spell, so except is 0.
-	s.server.breakCreatureChannelOnDamage(motion, 0, true)
+	brokenChannel := s.server.breakCreatureChannelOnDamage(motion, 0, true)
 	if damage >= victimHealth {
 		// Target dies
 		corpseFlags := unitDynFlagLootable
@@ -2406,6 +2406,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			threatPhase = motion.PhaseMask
 		}
 		s.server.broadcastThreatClearInInstance(target.Map, target.InstanceID, target.X, target.Y, target.Z, target.GUID, threatPhase)
+		s.server.sendCreatureInterrupts(motion, brokenChannel)
 		_ = s.sendAttackStop(target.GUID, true)
 		s.attackTarget = 0
 		s.onCreatureKilled(ctx, target, nil)
@@ -2419,9 +2420,6 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 		s.debug("target slain by auto-attack", "account", s.accountName, "guid", target.GUID)
 	} else {
 		newHealth := victimHealth - damage
-		// Unit::DealDamage (Unit.cpp:925-931): random durability loss on
-		// HIT DONE — the attacker is the player.
-		s.rollDurabilityLossOnHit(ctx, damage)
 		rageChanged := false
 		var rageNext, rageMapID, rageInstanceID uint32
 		var rageGUID uint64
@@ -2511,6 +2509,10 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 				unitFieldDynamicFlags: tappedFlags,
 			})
 		}
+		// Unit::DealDamage (Unit.cpp:925-931): random durability loss on
+		// HIT DONE — the attacker is the player. It takes motionMu.
+		s.rollDurabilityLossOnHit(ctx, damage)
+		s.server.sendCreatureInterrupts(motion, brokenChannel)
 		s.server.procCreatureDirectDamageAuras(creatureAuraKeyForTarget(target), 0, damage, target.MaxHealth)
 		s.server.triggerCreatureAggro(ctx, target.GUID, s.playerGUID, true)
 		s.server.engageAttackedTargetOwner(ctx, target.GUID, s.playerGUID)
@@ -3349,7 +3351,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 	// Unit::RemoveAurasWithInterruptFlags channel leg (Unit.cpp:4165-4170):
 	// the auto-shot strike breaks a live channel whose ChannelInterruptFlags
 	// carry TAKE_DAMAGE or DIRECT_DAMAGE, excepting the shot's own channel.
-	s.server.breakCreatureChannelOnDamage(motion, spellID, true)
+	brokenChannel := s.server.breakCreatureChannelOnDamage(motion, spellID, true)
 	if damage >= victimHealth {
 		// Target dies
 		corpseFlags := unitDynFlagLootable
@@ -3383,6 +3385,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 			threatPhase = motion.PhaseMask
 		}
 		s.server.broadcastThreatClearInInstance(target.Map, target.InstanceID, target.X, target.Y, target.Z, target.GUID, threatPhase)
+		s.server.sendCreatureInterrupts(motion, brokenChannel)
 		s.autoRepeatSpell = 0
 		s.autoRepeatTarget = 0
 		s.sendAutoRepeatCancel(s.playerGUID)
@@ -3396,13 +3399,12 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		}
 		s.debug("target slain", "account", s.accountName, "guid", target.GUID)
 	} else {
-		if !isPlayerVictim && s.server != nil && s.server.isCreatureEvadingInInstance(s.player.Map, s.player.InstanceID, target.GUID) {
+		if motion != nil && motion.Evading {
+			s.server.motionMu.Unlock()
+			s.server.sendCreatureInterrupts(motion, brokenChannel)
 			return
 		}
 		newHealth := target.Health - damage
-		// Unit::DealDamage (Unit.cpp:925-931): random durability loss on
-		// HIT DONE — the attacker is the player.
-		s.rollDurabilityLossOnHit(ctx, damage)
 		rageChanged := false
 		var rageNext, rageMapID, rageInstanceID uint32
 		var rageGUID uint64
@@ -3471,6 +3473,10 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 		s.server.motionMu.Unlock()
 		s.server.broadcastPendingHighestThreatUpdates(switchHighest)
 		s.server.broadcastPendingAttackStarts(switchStart)
+		// Unit::DealDamage (Unit.cpp:925-931): random durability loss on
+		// HIT DONE — the attacker is the player. It takes motionMu.
+		s.rollDurabilityLossOnHit(ctx, damage)
+		s.server.sendCreatureInterrupts(motion, brokenChannel)
 
 		s.server.broadcastCreatureValuesUpdateInInstance(target.Map, target.InstanceID, target.GUID, map[int]uint32{
 			unitFieldHealth: newHealth,
@@ -3938,36 +3944,40 @@ func calcArmorReducedDamage(armor float64, attackerLevel uint8, victimLevel uint
 }
 
 type creatureStats struct {
-	Level            uint32
-	MinLevel         uint32
-	Health           uint32
-	MaxHealth        uint32
-	Mana             uint32
-	UnitClass        uint32
-	Armor            uint32
-	Resistances      [7]uint32
-	MinDamage        float32
-	MaxDamage        float32
-	DmgSchool        uint32 // creature_template.dmgschool (Creature.cpp:602 SetMeleeDamageSchool; Pet.cpp:879)
-	AttackTime       uint32
-	RangedAttackTime uint32 // creature_template.RangeAttackTime (Creature.cpp:589, SetAttackTime(RANGED_ATTACK)); the shoot-fallback value for creature/pet StartCooldown (SpellHistory.cpp:308-311)
-	BoundingRadius   float32
-	CombatReach      float32
-	UnitFlags        uint32
-	FlagsExtra       uint32
-	TypeFlags        uint32
-	Rank             uint32 // creature_template.rank (SharedDefines.h CreatureEliteType); feeds Creature::isElite (Creature.cpp:2344-2350)
-	NPCFlags         uint32 // creature_template.npcflag; live value behind Lua CreatureMethods::GetNPCFlags/SetNPCFlags (UNIT_NPC_FLAGS)
-	CanFly           bool
-	MoveGround       uint32  // creature_template_movement.Ground (ObjectMgr.cpp field 44); missing row keeps the C++ default Run=1, so the query COALESCEs to 1
-	MoveSwim         bool    // creature_template_movement.Swim (field 45); missing row keeps the C++ default true, so the query COALESCEs to 1
-	MoveChase        uint32  // creature_template_movement.Chase (CreatureData.h:96-100); 0=Run, 1=CanWalk, 2=AlwaysWalk; missing row keeps the C++ default Run=0
-	MoveRandom       uint32  // creature_template_movement.Random (CreatureData.h:103-108); 0=Walk, 1=CanRun, 2=AlwaysRun; missing row keeps the C++ default Walk=0
-	MoveFlight       uint32  // creature_template_movement.Flight (CreatureData.h:87-94); 0=None, 1=DisableGravity, 2=CanFly; feeds the per-tick UpdateMovementFlags fly leg
-	MoveRooted       bool    // creature_template_movement.Rooted (CreatureData.h:129 IsRooted, ObjectMgr.cpp:465 field 47); C++ default false; the animation-tier fold guard
-	HoverHeight      float32 // creature_template.HoverHeight (Creature.cpp:537 UNIT_FIELD_HOVERHEIGHT); C++ DB default 1.0; feeds the UpdateMovementFlags isInAir hover tolerance
-	ReactState       uint8
-	ReactStateKnown  bool
+	Level             uint32
+	MinLevel          uint32
+	Health            uint32
+	MaxHealth         uint32
+	Mana              uint32
+	UnitClass         uint32
+	Armor             uint32
+	Resistances       [7]uint32
+	MinDamage         float32
+	MaxDamage         float32
+	WeaponMinDamage   float32 // the part of MinDamage and MaxDamage a disarm drops
+	WeaponMaxDamage   float32
+	AttackPower       float32
+	AttackPowerDamage float32 // melee damage per attack power point
+	DmgSchool         uint32  // creature_template.dmgschool (Creature.cpp:602 SetMeleeDamageSchool; Pet.cpp:879)
+	AttackTime        uint32
+	RangedAttackTime  uint32 // creature_template.RangeAttackTime (Creature.cpp:589, SetAttackTime(RANGED_ATTACK)); the shoot-fallback value for creature/pet StartCooldown (SpellHistory.cpp:308-311)
+	BoundingRadius    float32
+	CombatReach       float32
+	UnitFlags         uint32
+	FlagsExtra        uint32
+	TypeFlags         uint32
+	Rank              uint32 // creature_template.rank (SharedDefines.h CreatureEliteType); feeds Creature::isElite (Creature.cpp:2344-2350)
+	NPCFlags          uint32 // creature_template.npcflag; live value behind Lua CreatureMethods::GetNPCFlags/SetNPCFlags (UNIT_NPC_FLAGS)
+	CanFly            bool
+	MoveGround        uint32  // creature_template_movement.Ground (ObjectMgr.cpp field 44); missing row keeps the C++ default Run=1, so the query COALESCEs to 1
+	MoveSwim          bool    // creature_template_movement.Swim (field 45); missing row keeps the C++ default true, so the query COALESCEs to 1
+	MoveChase         uint32  // creature_template_movement.Chase (CreatureData.h:96-100); 0=Run, 1=CanWalk, 2=AlwaysWalk; missing row keeps the C++ default Run=0
+	MoveRandom        uint32  // creature_template_movement.Random (CreatureData.h:103-108); 0=Walk, 1=CanRun, 2=AlwaysRun; missing row keeps the C++ default Walk=0
+	MoveFlight        uint32  // creature_template_movement.Flight (CreatureData.h:87-94); 0=None, 1=DisableGravity, 2=CanFly; feeds the per-tick UpdateMovementFlags fly leg
+	MoveRooted        bool    // creature_template_movement.Rooted (CreatureData.h:129 IsRooted, ObjectMgr.cpp:465 field 47); C++ default false; the animation-tier fold guard
+	HoverHeight       float32 // creature_template.HoverHeight (Creature.cpp:537 UNIT_FIELD_HOVERHEIGHT); C++ DB default 1.0; feeds the UpdateMovementFlags isInAir hover tolerance
+	ReactState        uint8
+	ReactStateKnown   bool
 	// CreatureType mirrors creature_template.type (SharedDefines.h creature
 	// types; 8 = critter, CritterAI::Permissible, PassiveAI.cpp:95-100).
 	CreatureType uint32
@@ -5877,6 +5887,8 @@ func (s *Server) loadCreatureStatsAtLevel(ctx context.Context, entry uint32, lev
 			if minDmg > 0 {
 				stats.MinDamage = float32(minDmg)
 				stats.MaxDamage = float32(maxDmg)
+				stats.WeaponMinDamage, stats.WeaponMaxDamage = float32(selectedDmg*damageMod), float32(selectedDmg*1.5*damageMod)
+				stats.AttackPower, stats.AttackPowerDamage = float32(ap), float32(baseVariance*float64(baseAttackTime)/14000*damageMod)
 			}
 		}
 	}
@@ -7225,10 +7237,12 @@ func (s *session) handleDuelAccepted(ctx context.Context, payload []byte) bool {
 			s.triggerPlayerEvent(context.Background(), scripting.PlayerEventDuelStart, s.luaPlayer(), partner.luaPlayer())
 		}
 		s.duelCountdown = false
+		s.duelStartedAt = time.Now()
 		s.player.DuelTeam = 1
 		s.sendPlayerUpdate()
 		if partner != nil && partner.player != nil && partner.duelPartner == s.playerGUID {
 			partner.duelCountdown = false
+			partner.duelStartedAt = s.duelStartedAt
 			partner.player.DuelTeam = 2
 			partner.sendPlayerUpdate()
 		}
@@ -7409,10 +7423,10 @@ func (s *session) castVisualSpell(spellID uint32) {
 // > 10s out of bounds ends duel as fled.
 // Reference: Player::CheckDuelOutOfBounds (Player.cpp:7290-7321).
 func (s *session) checkDuelBounds() {
-	if s == nil || s.player == nil || s.player.DuelTeam == 0 || s.duelPartner == 0 || s.player.DuelArbiter == 0 {
+	if s == nil || s.player == nil || s.duelPartner == 0 || s.player.DuelArbiter == 0 || s.server.gameObjectState(s.player.Map, s.player.InstanceID, s.player.DuelArbiter) == nil {
 		return
 	}
-	dist := distance3D(s.player.X, s.player.Y, s.player.Z, s.duelArbiterX, s.duelArbiterY, s.duelArbiterZ)
+	dist := distance3D(s.player.X, s.player.Y, s.player.Z, s.duelArbiterX, s.duelArbiterY, s.duelArbiterZ) - float64(inspectCombatReach(s.player))
 	now := time.Now()
 	if s.duelOutOfBounds.IsZero() {
 		if dist > 50.0 {
@@ -7420,7 +7434,7 @@ func (s *session) checkDuelBounds() {
 			_ = s.write(uint16(protocol.OpcodeSMSG_DUEL_OUTOFBOUNDS), []byte{}, true)
 			partner := s.duelPartner
 			time.AfterFunc(10*time.Second, func() {
-				if s.player != nil && s.player.DuelTeam != 0 && s.duelPartner == partner && !s.duelOutOfBounds.IsZero() && time.Now().After(s.duelOutOfBounds) {
+				if s.player != nil && s.duelPartner == partner && !s.duelOutOfBounds.IsZero() && time.Now().After(s.duelOutOfBounds) {
 					s.checkDuelBounds()
 				}
 			})
@@ -7452,10 +7466,7 @@ func (s *session) clearDuelComboPointsAgainst(opponent *session) {
 
 // endDuel cleans up duel flags, clears arbiter/team, and emits SMSG_DUEL_COMPLETE and SMSG_DUEL_WINNER.
 // Reference: Player::DuelComplete (Player.cpp:7328-7442).
-// Documented no-bridge arms of DuelComplete: the negative-aura strip (auras
-// cast during the duel, apply time >= StartTime — no aura apply-time tracking
-// model); the duel-flag gameobject removal (Go's arbiter is a synthetic GUID, no
-// gameobject). The OnPlayerDuelEnd hook fires as Eluna event 11 below, and the
+// The OnPlayerDuelEnd hook fires as Eluna event 11 below, and the
 // CONFIG_HONOR_AFTER_DUEL and DK quest 12733 arms are ported in the won leg.
 // The duel call sites run the full CombatStopWithPets(true) before
 // DuelComplete, so no combat-stop leg lives here.
@@ -7803,6 +7814,18 @@ func (s *Server) completeVehicleDuelDefeat(d vehicleDuelDefeat) {
 	opp.endDuel(true, d.partnerGUID, false)
 }
 
+// removeDuelAuras strips the harmful auras the opponent applied since the duel began (Player.cpp:7406-7425).
+func (s *session) removeDuelAuras(opponent *session) {
+	if s == nil || s.player == nil || opponent == nil {
+		return
+	}
+	for _, aura := range s.loadedAuras() {
+		if aura != nil && !aura.Stopped && !aura.Positive && aura.CasterGUID == opponent.playerGUID && !aura.AppliedAt.Before(s.duelStartedAt) {
+			s.removeAura(aura.SpellID)
+		}
+	}
+}
+
 // clearDuelState performs the shared end-of-duel cleanup: attack stops and
 // field resets on both duelists.
 func (s *session) clearDuelState(partner *session) {
@@ -7814,6 +7837,8 @@ func (s *session) clearDuelState(partner *session) {
 // SMSG_ATTACK_STOP only when an attack is actually in progress, so a side
 // with no target sends nothing instead of a victim-0 stop.
 func (s *session) clearDuelStateWithStops(partner *session, stopSelf, stopPartner bool) {
+	s.removeDuelAuras(partner)
+	partner.removeDuelAuras(s)
 	if stopSelf {
 		if s.attackTarget != 0 {
 			_ = s.sendAttackStop(s.attackTarget, false)
@@ -7829,6 +7854,7 @@ func (s *session) clearDuelStateWithStops(partner *session, stopSelf, stopPartne
 
 	// Clean up fields on s
 	if s.player != nil {
+		s.server.despawnDynamicGameObjectInInstance(s.player.Map, s.player.InstanceID, s.player.DuelArbiter)
 		s.player.DuelArbiter = 0
 		s.player.DuelTeam = 0
 		s.sendPlayerUpdate()
@@ -7836,6 +7862,7 @@ func (s *session) clearDuelStateWithStops(partner *session, stopSelf, stopPartne
 	s.duelPartner = 0
 	s.duelInitiator = false
 	s.duelCountdown = false
+	s.duelStartedAt = time.Time{}
 	s.duelMounted = false
 	s.duelOutOfBounds = time.Time{}
 
@@ -7849,6 +7876,7 @@ func (s *session) clearDuelStateWithStops(partner *session, stopSelf, stopPartne
 		partner.duelPartner = 0
 		partner.duelInitiator = false
 		partner.duelCountdown = false
+		partner.duelStartedAt = time.Time{}
 		partner.duelMounted = false
 		partner.duelOutOfBounds = time.Time{}
 	}

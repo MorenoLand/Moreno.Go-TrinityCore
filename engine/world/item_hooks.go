@@ -137,12 +137,15 @@ func (srv *Server) sendEnchantmentLogToOwner(ownerGUID uint64, itemEntry, oldEnc
 	if srv == nil || ownerGUID == 0 || (oldEnchant == 0 && newEnchant == 0) {
 		return
 	}
+	var owners []*session
 	srv.sessionsMu.RLock()
-	defer srv.sessionsMu.RUnlock()
 	for sess := range srv.sessions {
-		if sess == nil || !sess.worldReady.Load() || sess.player == nil || sess.playerGUID != ownerGUID {
-			continue
+		if sess != nil && sess.worldReady.Load() && sess.player != nil && sess.playerGUID == ownerGUID {
+			owners = append(owners, sess)
 		}
+	}
+	srv.sessionsMu.RUnlock()
+	for _, sess := range owners {
 		if oldEnchant != 0 {
 			sess.sendEnchantmentLog(ownerGUID, 0, itemEntry, oldEnchant)
 		}

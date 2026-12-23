@@ -191,15 +191,19 @@ func (s *Server) creatureCorpseDelaySeconds(ctx context.Context, entry uint32) u
 	}
 	var rank int64
 	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(rank, 0) FROM creature_template WHERE entry = ?", entry).Scan(&rank); err != nil {
-		return 60
+		return s.Config.CorpseDecayNormal
 	}
 	switch rank {
-	case 1, 2, 4:
-		return 300
+	case 1:
+		return s.Config.CorpseDecayElite
+	case 2:
+		return s.Config.CorpseDecayRareElite
 	case 3:
-		return 3600
+		return s.Config.CorpseDecayWorldBoss
+	case 4:
+		return s.Config.CorpseDecayRare
 	default:
-		return 60
+		return s.Config.CorpseDecayNormal
 	}
 }
 
@@ -1381,6 +1385,7 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 			// zone-script fire (BattlefieldWG.cpp:999-1005).
 			s.server.onWGUnitDeath(motion)
 			s.server.stampCreatureCorpseFields(motion)
+			s.server.promoteGuardian(ctx, motion)
 		}
 		// Unit::Kill's party-kill broadcast (Unit.cpp:11206-11240): inside
 		// the reward block (damage requirement met, no player-owned-pet
@@ -2457,6 +2462,7 @@ func (s *Server) clearCreatureDeathState(dead *creatureMotion) {
 	// kill sweeps twice; a boss JustDied DespawnAll over
 	// already-released summons is a no-op overlap).
 	s.sweepDepartingCreatureControlled(context.Background(), dead.Map, dead.InstanceID, dead.GUID)
+	s.promoteGuardian(context.Background(), dead)
 	s.clearCreatureVisualTarget(dead)
 	s.clearComboPointHoldersInScope(dead.GUID, dead.Map, dead.InstanceID)
 	// Creature::setDeathState(JUST_DIED) (Creature.cpp:2100):

@@ -1390,7 +1390,7 @@ func (s *Server) petFullArmor(key creatureAuraKey, motion *creatureMotion) float
 	if motion.OwnerGUID == 0 {
 		return float64(motion.Armor)
 	}
-	basePct, totalPct := s.petArmorPctBonus(key, true)
+	basePct, totalPct := s.petArmorPctBonus(key, motionIsPet(motion))
 	// C++: flat(BASE_VALUE)*pct(BASE_PCT) + agility*2 + flat(TOTAL_VALUE) +
 	// owner bonus, x pct(TOTAL_PCT) (StatSystem.cpp:1316-1330). The flat base
 	// is the DB base (SetStatFlatModifier(BASE_VALUE), Pet.cpp:906) plus the
@@ -1404,7 +1404,7 @@ func (s *Server) petFullArmor(key creatureAuraKey, motion *creatureMotion) float
 		agi = 0
 	}
 	armor += float64(int32(agi)) * 2
-	armor += s.petBaseArmorBonus(key, true) + s.petOwnerArmorBonus(motion)
+	armor += s.petBaseArmorBonus(key, motionIsPet(motion)) + s.petOwnerArmorBonus(motion)
 	armor *= totalPct
 	if armor < 0 {
 		armor = 0
@@ -1767,7 +1767,7 @@ func (s *Server) liveCreatureArmor(key creatureAuraKey, motion *creatureMotion, 
 		}
 		return storedArmor
 	}
-	if motionIsPet(motion) {
+	if motionIsPet(motion) || motion.IsGuardian {
 		return s.petFullArmor(key, motion)
 	}
 	return s.creatureArmorFold(key, storedArmor)

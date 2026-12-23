@@ -446,7 +446,7 @@ func (s *Server) onPetSetReaction(ctx context.Context, mapID, instanceID uint32,
 	s.motionMu.Lock()
 	if motion := s.motionMapLocked(mapID, instanceID)[petGUID]; motion != nil {
 		motion.PetReact = reactState
-		if motion.Charmed {
+		if motion.Charmed || isPlainGuardian(motion) {
 			// C++ has ONE react field (PetHandler.cpp:269 writes
 			// SetReactState): a charmed creature's bar change must
 			// move ReactState too, or the passive arm / bar byte
@@ -1819,7 +1819,9 @@ func (s *Server) expireTempSummonGuardian(ctx context.Context, motion *creatureM
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM pet_aura WHERE guid = ?", petID)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM pet_spell_cooldown WHERE guid = ?", petID)
 	}
-	if owner := s.findSessionByGUID(ownerGUID); owner != nil {
+	if isPlainGuardian(motion) {
+		s.releaseGuardian(ctx, motion)
+	} else if owner := s.findSessionByGUID(ownerGUID); owner != nil {
 		owner.removeOwnerPetAuraSourcesOnPetChange(ctx, guid)
 		if owner.player != nil && owner.player.PetGUID == guid {
 			owner.player.PetGUID = 0
@@ -2080,7 +2082,7 @@ func (s *Server) stepPetFollow(motion *creatureMotion, ownerGUID uint64, now tim
 			motion.PetReturning = false
 		}
 	}
-	if s.stepCreatureFollow(motion, target, petFollowDist, float32(math.Pi/2), now) {
+	if s.stepCreatureFollow(motion, target, petFollowDist, minionFollowAngle(motion), now) {
 		motion.PetReturning = false
 	}
 }
@@ -2172,7 +2174,7 @@ func (s *Server) findNearbyPetHostile(pet *creatureMotion, players []playerPos) 
 			continue
 		}
 		if creatureCharmerOrOwnerGUID(m) != pet.GUID &&
-			(creatureSightGhostBlocked(pet, m) || !s.creatureSightCanDetectCreature(pet, m)) {
+			(creatureSightGhostBlocked(pet, m) || !s.creatureSightCanDetectCreatureLocked(pet, m)) {
 			continue
 		}
 		consider(guid, s.levelForTargetCreature(m, pet.Level, m.Level), s.creatureAuraTypeSum(creatureAuraKeyForMotion(m), spellAuraModDetectedRange), m.combatReachOrDefault(), m.X, m.Y, m.Z)
@@ -4189,7 +4191,7 @@ func petSpellCanTargetEnemy(spell wotlk.Spell) bool {
 // when the spell can target an enemy (petSpellCanTargetEnemy, the
 // CanAutoCast containment twin), so friendly buffs never land on the
 // victim. Per the C++ positivity classifier applied to the known
-// pet-spell universe (defaultPetSpells/defaultHunterPetSpells, pets.go),
+// pet-spell universe (pet_spellbook.go),
 // Ghoul Leap (47482, JUMP_DEST) is the only positive enemy-targetable
 // pet spell — every other enemy-targeted pet spell classifies negative
 // (damage/taunt/CC/root/dispel) and every other positive one is
@@ -7921,7 +7923,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 			needsCaster := spellNeedsToBeTriggeredByCaster(triggered, spell)
 			castTriggered := func(triggerTarget protocol.SpellTargetData) {
 				if effect.Effect == spellEffectTriggerMissileWithValue {
-					damage := effect.CalcValueForLevel(spell, uint32(motion.Level))
+					damage := s.server.motionEffectValue(motion, spell, effect)
 					for j, bp := range []int32{damage, damage, damage} {
 						if j < len(triggered.Effects) {
 							if triggered.Effects[j].DieSides == 0 {
@@ -8106,7 +8108,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 			case spellEffectLearnSpell:
 				s.server.creatureEffectLearnSpell(effCtx, motion, spell.ID, spell, spell.Effects[i], bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart), launchReflected, evadedSet, immuneSet, petMissVerdicts)
 			case spellEffectPlaySound, spellEffectPlayMusic:
-				s.server.creatureEffectPlaySoundMusic(motion, spell.Effects[i], bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart), launchReflected, evadedSet, immuneSet, petMissVerdicts)
+				s.server.creatureEffectPlaySoundMusic(motion, spell.ID, spell.Effects[i], bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart), launchReflected, evadedSet, immuneSet, petMissVerdicts)
 			case spellEffectSendTaxi, spellEffectDiscoverTaxi:
 				s.server.creatureEffectTaxi(effCtx, motion, spell.Effects[i], bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart), launchReflected, evadedSet, immuneSet, petMissVerdicts)
 			}
@@ -8163,17 +8165,18 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 		// Spell::EffectScriptEffect (SpellEffects.cpp:3604) on the pet
 		// path, same dispatch-ahead-of-damage position as the twin and
 		// inline blocks: the HIT_TARGET arm riding its twin, with the
-		// launch reflected map. Expected inert for real pet casts: the
-		// twin's three arms are spell-ID-gated to boss/NPC spells
-		// (Onyxia 22539-series, Brutallus 45141/45151, Coyote/Blood
-		// Parrot 52173/60243) no pet spellbook carries, and the
-		// ScriptsStart tail has no Go SpellScript bridge — the call is
-		// the harmless mirror of the twin, covering only the
-		// pathological case of a pet somehow carrying one of these IDs.
+		// launch reflected map. The Eye of Acherus ghouls (51904) come
+		// through here from the possessed eye's action bar.
 		for i := range spell.Effects {
 			switch spell.Effects[i].Effect {
 			case spellEffectScriptEffect:
-				s.server.creatureEffectScriptEffect(effCtx, motion, spell.ID, spell.Effects[i], bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart), launchReflected, evadedSet, immuneSet, petMissVerdicts)
+				scriptTargets := bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart)
+				s.server.creatureEffectScriptEffect(effCtx, motion, spell.ID, spell.Effects[i], scriptTargets, launchReflected, evadedSet, immuneSet, petMissVerdicts, castDestination(hasDest, dx, dy, dz))
+				s.server.startCreatureSpellScripts(effCtx, motion, spell.ID, i, landedCreatureTargets(motion, scriptTargets, launchReflected, evadedSet, immuneSet, petMissVerdicts))
+			case spellEffectDummy:
+				s.server.startCreatureSpellScripts(effCtx, motion, spell.ID, i, landedCreatureTargets(motion, bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart), launchReflected, evadedSet, immuneSet, petMissVerdicts))
+			case spellEffectSendEvent:
+				s.server.sendSpellEvent(effCtx, scriptCreatureObject(motion), spell.Effects[i], landedCreatureTargets(motion, bossConeEffectTargetsFiltered(i, spell.Effects[i], hitTargets, petConePart), launchReflected, evadedSet, immuneSet, petMissVerdicts), 0)
 			}
 		}
 		// Spell::EffectDummy (SpellEffects.cpp:792) on the pet path, same
@@ -8418,6 +8421,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 					reflectorGUID = targetGUID
 				}
 				missVerdict, hasMissVerdict := petMissVerdicts[targetGUID]
+				s.shadowBiteEnergize(effCtx, motion, spell)
 				s.executePetSpellDamage(effCtx, motion, rt, spell.ID, petDamageFor(rt), schoolMask, triggered, reflectorGUID, missVerdict, hasMissVerdict, petTaking)
 			}
 			// The 77 channel target takes its own damage hit on the same
@@ -8693,7 +8697,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 					// SPELL_EFFECT_SUMMON_OBJECT_SLOT2 (SharedDefines.h:916), not
 					// SPELL_EFFECT_HEAL_MECHANICAL (75) — summon-object spells were
 					// being healed.
-					healValue := effect.CalcValueForLevel(spell, uint32(motion.Level))
+					healValue := s.server.motionEffectValue(motion, spell, effect)
 					if healValue > 0 {
 						heal := uint32(healValue)
 						if effect.Effect == spellEffectHealPct {
@@ -8789,7 +8793,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 					// each 64 leg below consults petTriggerSpellSpecialCase
 					// before the plain cast.
 					if effect.Effect == spellEffectTriggerSpellWithValue {
-						damage := effect.CalcValueForLevel(spell, uint32(motion.Level))
+						damage := s.server.motionEffectValue(motion, spell, effect)
 						for j, bp := range []int32{damage, damage, damage} {
 							if j < len(triggered.Effects) {
 								if triggered.Effects[j].DieSides == 0 {
@@ -9130,7 +9134,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 					if ct, ok := s.getCombatTarget(effCtx, victimGUID); ok {
 						victim = ct
 					}
-					amount := uint32(auraEffect.CalcValueForLevel(auraSpell, uint32(motion.Level)))
+					amount := uint32(s.server.motionEffectValue(motion, auraSpell, auraEffect))
 					// AuraEffect::CalculateAmount (SpellAuraEffects.cpp:505-518):
 					// the periodic done leg bakes at apply for unit auras.
 					amount = s.petPeriodicApplyDoneLegs(effCtx, motion, auraSpell, i, victimGUID, victim, amount)
@@ -9146,7 +9150,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 						if ct, ok := s.getCombatTarget(effCtx, wVictimGUID); ok {
 							wVictim = ct
 						}
-						wAmount := uint32(wEffect.CalcValueForLevel(wSpell, uint32(motion.Level)))
+						wAmount := uint32(s.server.motionEffectValue(motion, wSpell, wEffect))
 						wAmount = s.petPeriodicApplyDoneLegs(effCtx, motion, wSpell, i, wVictimGUID, wVictim, wAmount)
 						if s.applyPetAura(effCtx, motion, wSpell, wEffect, wVictimGUID, wDurationMs, wAmount, petCastMerged, petCastFresh) {
 							s.server.recordCreatureChannelHitTarget(motion, spell, wVictimGUID)
@@ -9164,7 +9168,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 						if ct, ok := s.getCombatTarget(effCtx, cVictimGUID); ok {
 							cVictim = ct
 						}
-						cAmount := uint32(cEffect.CalcValueForLevel(cSpell, uint32(motion.Level)))
+						cAmount := uint32(s.server.motionEffectValue(motion, cSpell, cEffect))
 						cAmount = s.petPeriodicApplyDoneLegs(effCtx, motion, cSpell, i, cVictimGUID, cVictim, cAmount)
 						if s.applyPetAura(effCtx, motion, cSpell, cEffect, cVictimGUID, cDurationMs, cAmount, petCastMerged, petCastFresh) {
 							s.server.recordCreatureChannelHitTarget(motion, spell, cVictimGUID)
@@ -9193,7 +9197,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 						if ct, ok := s.getCombatTarget(effCtx, aVictimGUID); ok {
 							aVictim = ct
 						}
-						aAmount := uint32(aEffect.CalcValueForLevel(aSpell, uint32(motion.Level)))
+						aAmount := uint32(s.server.motionEffectValue(motion, aSpell, aEffect))
 						aAmount = s.petPeriodicApplyDoneLegs(effCtx, motion, aSpell, i, aVictimGUID, aVictim, aAmount)
 						if s.applyPetAura(effCtx, motion, aSpell, aEffect, aVictimGUID, aDurationMs, aAmount, petCastMerged, petCastFresh) {
 							s.server.recordCreatureChannelHitTarget(motion, spell, aVictimGUID)
@@ -9219,7 +9223,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 						if ct, ok := s.getCombatTarget(effCtx, aVictimGUID); ok {
 							aVictim = ct
 						}
-						aAmount := uint32(aEffect.CalcValueForLevel(aSpell, uint32(motion.Level)))
+						aAmount := uint32(s.server.motionEffectValue(motion, aSpell, aEffect))
 						aAmount = s.petPeriodicApplyDoneLegs(effCtx, motion, aSpell, i, aVictimGUID, aVictim, aAmount)
 						if s.applyPetAura(effCtx, motion, aSpell, aEffect, aVictimGUID, aDurationMs, aAmount, petCastMerged, petCastFresh) {
 							s.server.recordCreatureChannelHitTarget(motion, spell, aVictimGUID)
@@ -9240,7 +9244,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 					if ct, ok := s.getCombatTarget(effCtx, aVictimGUID); ok {
 						aVictim = ct
 					}
-					aAmount := uint32(aEffect.CalcValueForLevel(aSpell, uint32(motion.Level)))
+					aAmount := uint32(s.server.motionEffectValue(motion, aSpell, aEffect))
 					aAmount = s.petPeriodicApplyDoneLegs(effCtx, motion, aSpell, i, aVictimGUID, aVictim, aAmount)
 					if s.applyPetAura(effCtx, motion, aSpell, aEffect, aVictimGUID, aDurationMs, aAmount, petCastMerged, petCastFresh) {
 						s.server.recordCreatureChannelHitTarget(motion, spell, aVictimGUID)
@@ -9310,7 +9314,7 @@ func (s *session) executePetSpellWithOptionsDeferred(ctx context.Context, motion
 						if ct, ok := s.getCombatTarget(effCtx, cVictimGUID); ok {
 							cVictim = ct
 						}
-						cAmount := uint32(cEffect.CalcValueForLevel(cSpell, uint32(motion.Level)))
+						cAmount := uint32(s.server.motionEffectValue(motion, cSpell, cEffect))
 						cAmount = s.petPeriodicApplyDoneLegs(effCtx, motion, cSpell, i, cVictimGUID, cVictim, cAmount)
 						if s.applyPetAura(effCtx, motion, cSpell, cEffect, cVictimGUID, cDurationMs, cAmount, petCastMerged, petCastFresh) {
 							s.server.recordCreatureChannelHitTarget(motion, spell, cVictimGUID)
@@ -9744,10 +9748,11 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			continue
 		}
 		bit := uint8(1 << uint(index))
-		amounts[index], baseAmounts[index] = candidate.CalcValueForLevel(spell, uint32(caster.Level)), candidate.BasePoints
+		amounts[index], baseAmounts[index] = s.server.motionEffectValue(caster, spell, candidate), candidate.BasePoints
 		if candidate == effect {
 			amounts[index] = amount
 		}
+		amounts[index] = s.server.crowdControlAmount(spell, candidate, caster.GUID, targetGUID, caster.Map, caster.InstanceID, amounts[index])
 		if auraEffectCanBeRecalculated(candidate.Aura) {
 			recalculateMask |= bit
 		}
@@ -9755,7 +9760,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 	if effectMask == 0 {
 		return false
 	}
-	positive := !isHarmfulAura(effect.Aura)
+	positive, positiveHit := auraPositivity(spell, effectMask, caster.GUID != targetGUID && s.server.creatureFriendlyToTarget(caster, targetGUID))
 	// Aura::SaveCasterInfo / CalcPeriodicCritChance
 	// (SpellAuras.cpp:494-510): the stored crit chance is the
 	// spell-mod owner's SpellCritChanceDone (periodic), gated by
@@ -9792,7 +9797,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 	var drGroup DiminishingGroup
 	drPreprocessed := false
 	var drTargetMotion *creatureMotion
-	if !positive && source.SpellID == 0 {
+	if !positiveHit && source.SpellID == 0 {
 		drLaterEffect := false
 		if castMerged != nil {
 			if _, merged := castMerged[targetGUID]; merged {
@@ -9833,19 +9838,19 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		mechMask := spellMechanicMaskByEffectMask(spell, spellWholeAuraEffectMask(spell))
 		dispel := int32(spell.DispelType)
 		if ts := s.server.findSessionByGUID(targetGUID); ts != nil && ts.player != nil {
-			durationMs = applyModSpellDuration(durationMs, spell, positive,
+			durationMs = applyModSpellDuration(durationMs, spell, positiveHit,
 				ts.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
 				ts.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
 				ts.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
 				ts.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel))
-			durationMs = ts.modSpellDurationPositiveLegs(durationMs, spell, positive, caster.GUID == targetGUID)
+			durationMs = ts.modSpellDurationPositiveLegs(durationMs, spell, positiveHit, caster.GUID == targetGUID)
 		} else {
 			targetKey := creatureAuraKey{Map: caster.Map, InstanceID: caster.InstanceID, GUID: targetGUID}
 			var total232 int32
 			for _, amount := range creatureAuraModifiersByMechanicMask(s.server, targetKey, spellAuraMechanicDurationMod, mechMask) {
 				total232 += amount
 			}
-			durationMs = applyModSpellDuration(durationMs, spell, positive, total232,
+			durationMs = applyModSpellDuration(durationMs, spell, positiveHit, total232,
 				creatureMaxNegativeAuraModifierByMechanicMask(s.server, targetKey, spellAuraMechanicDurationModNotStack, mechMask),
 				s.server.creatureAuraTypeSumByMisc(targetKey, spellAuraModDurationByDispel, dispel),
 				creatureMaxNegativeAuraModifierByMiscValue(s.server, targetKey, spellAuraModDurationByDispelNotStack, dispel))
@@ -9856,6 +9861,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 		// aura creation from the live caster's Unit::CanApplyResilience, read
 		// at every periodic tick (SpellAuras.h:167). Computed before castMu.
 		applyResilience := s.casterCanApplyResilience(caster.GUID)
+		chargeOwner := s.server.spellModOwnerSession(targetSess.player.Map, targetSess.player.InstanceID, caster.GUID)
 		targetSess.castMu.Lock()
 		if targetSess.activeAuras == nil {
 			targetSess.activeAuras = make(map[uint32]*activeAura)
@@ -9945,7 +9951,7 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			}
 			stackCount := uint8(cur)
 			previous.StackCount = stackCount
-			previous.RemainingCharges = s.server.calcAuraMaxCharges(spell, targetSess.player.Map, targetSess.player.InstanceID, caster.GUID)
+			previous.RemainingCharges = calcAuraMaxChargesFor(spell, chargeOwner, chargeOwner == targetSess)
 			refreshAuraEffectBasepoints(previous, spell, effect, uint32(amount))
 			previous.DurationMs = durationMs
 			// SetDiminishGroup on refresh (Spell.cpp:2882); no stack move.
@@ -11578,7 +11584,7 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 	if petSpellKnown {
 		petResistInput.ignoreResistances = petSpell.AttributesEx4&spellAttr4IgnoreResistances != 0
 		petResistInput.binary = petSpell.AttributesCu&spellAttr0CuBinarySpell != 0
-		petResistInput.hybrid = petSpell.SchoolMask&spellSchoolMaskNormal != 0 && petSpell.SchoolMask&0x7E != 0
+		petResistInput.hybrid = petSpell.AttributesCu&spellAttr0CUSchoolNormalMagic != 0
 		// Unit.cpp:1786-1789: pets inherit the spell-mod owner's (the
 		// calling session is the owner's) 123-term and spell penetration.
 		petResistInput.targetResistMod = s.casterTargetResistMod(uint32(schoolMask))
@@ -11610,7 +11616,7 @@ func (s *session) executePetSpellDamage(ctx context.Context, caster *creatureMot
 		// the resist call); the hybrid leg runs even under CU_IGNORE_ARMOR.
 		// SPELL_ATTR4_FIXED_DAMAGE skips the whole taken-mitigation block
 		// (Unit.cpp:999-1000), like the player twin.
-		if !petResistInput.hybrid && (!armorSpellKnown || armorSpell.Attributes&spellAttr0CUIgnoreArmor == 0) && (!armorSpellKnown || armorSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
+		if !petResistInput.hybrid && (!armorSpellKnown || armorSpell.AttributesCu&spellAttr0CUIgnoreArmor == 0) && (!armorSpellKnown || armorSpell.AttributesEx4&spellAttr4FixedDamage == 0) {
 			damage = calcArmorReducedDamage(armor, uint8(maxUint32(caster.Level, 1)), target.Level, damage)
 		}
 	}

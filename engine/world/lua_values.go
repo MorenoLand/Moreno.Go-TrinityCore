@@ -597,6 +597,8 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 			return state.FakeInebriation, true
 		case unitFieldBaseMana:
 			return state.BaseMana, true
+		case unitFieldBaseHealth:
+			return state.createHealth(), true
 		case unitFieldPlayerFieldBytes:
 			return playerFieldBytesValue(*state), true
 		case unitFieldPlayerSelfResSpell:
@@ -730,6 +732,8 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 			state.FakeInebriation = value
 		case unitFieldBaseMana:
 			state.BaseMana = value
+		case unitFieldBaseHealth:
+			state.BaseHealth = value
 		case unitFieldPlayerSelfResSpell:
 			state.SelfResSpell = value
 		case unitFieldAmmoID:
@@ -828,7 +832,7 @@ func motionIndexedValueBackend(s *Server, motion *creatureMotion) indexedValueBa
 		case unitFieldTarget + 1:
 			return uint32(motion.ScriptTargetGUID >> 32), true
 		case unitFieldBytes0:
-			return uint32(motion.PowerType) << 24, true
+			return motion.UnitClass<<8 | uint32(s.motionGender(motion))<<16 | motion.PowerType<<24, true
 		case unitFieldHealth:
 			return motion.Health, true
 		case unitFieldMaxHealth:

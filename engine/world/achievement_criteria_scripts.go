@@ -232,10 +232,49 @@ func checkAchievementCriteriaScript(name string, source, target *session, victim
 		return av.Mines[AVNorthMine].Owner == ownTeam && av.Mines[AVSouthMine].Owner == ownTeam
 
 	case "achievement_bg_control_all_nodes": // achievement_scripts.cpp:39-51
-		// BattlegroundAB::IsAllNodesControlledByTeam: all 5 dynamic nodes
-		// occupied by the player's team (BattlegroundAB.cpp:696-705).
+		// Battleground::IsAllNodesControlledByTeam: AB's 5 dynamic nodes, EY's
+		// 4 points or IC's 4 nodes ahead of the workshop
+		// (BattlegroundAB.cpp:696-705, BattlegroundEY.cpp:925-933,
+		// BattlegroundIC.cpp:903-914).
 		if source == nil || source.player == nil {
 			return false
+		}
+		horde := teamForRace(source.player.Race) != 0
+		if sessionInBattlegroundType(source, 7) { // BATTLEGROUND_EY
+			eots := source.server.getOrCreateEOTSState(battlegroundMapForType(7))
+			if eots == nil {
+				return false
+			}
+			eots.mu.Lock()
+			defer eots.mu.Unlock()
+			want := EOTSTowerStateControlledAlliance
+			if horde {
+				want = EOTSTowerStateControlledHorde
+			}
+			for i := range eots.Towers {
+				if eots.Towers[i].State != want {
+					return false
+				}
+			}
+			return true
+		}
+		if sessionInBattlegroundType(source, 30) { // BATTLEGROUND_IC
+			ic := source.server.getOrCreateICState(battlegroundMapForType(30))
+			if ic == nil {
+				return false
+			}
+			ic.mu.Lock()
+			defer ic.mu.Unlock()
+			want := ICNodeStateControlledA
+			if horde {
+				want = ICNodeStateControlledH
+			}
+			for i := range ic.Nodes[:ICNodeWorkshop] {
+				if ic.Nodes[i].State != want {
+					return false
+				}
+			}
+			return true
 		}
 		if !sessionInBattlegroundType(source, 3) { // BATTLEGROUND_AB
 			return false
@@ -247,7 +286,7 @@ func checkAchievementCriteriaScript(name string, source, target *session, victim
 		ab.mu.Lock()
 		defer ab.mu.Unlock()
 		want := ABNodeStateControlledAlliance
-		if teamForRace(source.player.Race) != 0 {
+		if horde {
 			want = ABNodeStateControlledHorde
 		}
 		for i := range ab.Nodes {
@@ -1807,7 +1846,7 @@ func sessionInBattlegroundType(sess *session, bgTypeID uint32) bool {
 	}
 	for i := range sess.bgQueues {
 		e := &sess.bgQueues[i]
-		if e.Active && !e.IsArena && e.BgTypeID == bgTypeID && e.Status == BGStatusInProgress {
+		if e.Active && !e.IsArena && e.BgTypeID == bgTypeID && (e.Status == BGStatusInProgress || e.Status == BGStatusWaitLeave) {
 			return true
 		}
 	}

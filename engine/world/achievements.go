@@ -990,6 +990,11 @@ func (s *session) meetsCriteriaRequirementsWithTarget(criterion achievementCrite
 			if rule.Value2 != 0 && uint32(s.player.Race) != rule.Value2 {
 				return false
 			}
+		case criteriaDataTypeNthBirthday: // 22
+			birthday, now := time.Unix(int64(s.server.Config.BirthdayTime), 0).AddDate(int(rule.Value1), 0, 0).Unix(), time.Now().Unix()
+			if now < birthday || now > birthday+86400 {
+				return false
+			}
 		case criteriaDataTypeSKnownTitle: // 23
 			if !s.playerHasTitle(rule.Value1) {
 				return false
@@ -2566,6 +2571,7 @@ func (s *session) rewardHonorKillGroup(ctx context.Context, victim *session, gro
 	s.updateAchievementCriteria(criteriaTypeHKRace, uint32(victim.player.Race), 1)
 	s.updateAchievementCriteriaWithTarget(criteriaTypeSpecialPvPKill, 0, 1, victim)
 	s.grantHonor(ctx, s.foldKillHonor(honorF, groupCount), victimGUID, victimRank)
+	s.grantPvPToken(ctx)
 }
 
 // exploreArea mirrors Player::CheckAreaExploreAndOutdoor (Player.cpp:6537): set
@@ -2580,9 +2586,8 @@ func (s *session) exploreArea(ctx context.Context, areaID uint32) {
 	// Player::CheckAreaExploreAndOutdoor (Player.cpp:6541-6542): a player who
 	// is not outdoors sheds OUTDOORS_ONLY auras (mounts) every position
 	// update, even in already-explored areas — this arm runs ahead of the
-	// area-exploration below. The vmap indoorCheck config has no Go
-	// model; outdoors is the full-terrain m_outdoors twin (isOutdoors).
-	if !s.isOutdoors() {
+	// area-exploration below. Outdoors is the full-terrain m_outdoors twin (isOutdoors).
+	if s.server.Config.VMapIndoorCheck && !s.isOutdoors() {
 		s.removeAurasWithAttribute(spellAttr0OutdoorsOnly)
 	}
 	areaBit, explorationLevel, found, err := s.server.Data.AreaTableInfo(areaID)

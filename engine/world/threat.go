@@ -1077,6 +1077,15 @@ func (s *Server) threatDetectOfflineSet(motion *creatureMotion, players []player
 // vehicle never accepts its own vehicle, nor a vehicle its own vehicle
 // is seated on (nested vehicles), as a threat victim.
 func (s *Server) threatVehicleBlocked(motion *creatureMotion, victimGUID uint64) bool {
+	return s.vehicleBlocksVictim(motion, victimGUID, s.findCreatureMotion)
+}
+
+// threatVehicleBlockedLocked is threatVehicleBlocked for callers holding motionMu.
+func (s *Server) threatVehicleBlockedLocked(motion *creatureMotion, victimGUID uint64) bool {
+	return s.vehicleBlocksVictim(motion, victimGUID, s.findCreatureMotionLocked)
+}
+
+func (s *Server) vehicleBlocksVictim(motion *creatureMotion, victimGUID uint64, findMotion func(mapID, instanceID uint32, guid uint64) *creatureMotion) bool {
 	if motion == nil || motion.VehicleGUID == 0 {
 		return false
 	}
@@ -1086,7 +1095,7 @@ func (s *Server) threatVehicleBlocked(motion *creatureMotion, victimGUID uint64)
 	// Nested leg: m_vehicle->GetBase()->IsOnVehicle(target) — the
 	// base's own vehicle stamp, whether the base is a creature
 	// motion or a player session.
-	if base := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.VehicleGUID); base != nil {
+	if base := findMotion(motion.Map, motion.InstanceID, motion.VehicleGUID); base != nil {
 		return base.VehicleGUID == victimGUID
 	}
 	if baseSess := s.findSessionByGUID(motion.VehicleGUID); baseSess != nil && baseSess.player != nil {
@@ -1618,7 +1627,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 		if sess.player.UnitFlags&(unitFlagNonAttackable|unitFlagNotSelectable) != 0 || isGM {
 			return true
 		}
-		if s.threatVehicleBlocked(motion, victimGUID) {
+		if s.threatVehicleBlockedLocked(motion, victimGUID) {
 			return true
 		}
 		isDead := sess.player.Health == 0 && sess.player.MaxHealth > 0 || sess.player.PlayerFlags&playerFlagGhost != 0
@@ -1639,13 +1648,13 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 			victimReach = 1.5
 		}
 		row := playerPos{Map: motion.Map, InstanceID: motion.InstanceID, GUID: victimGUID, X: sess.player.X, Y: sess.player.Y, Z: sess.player.Z, Sess: sess}
-		if !s.turretCanAIAttack(motion, row, float32(distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z))) {
+		if !s.turretCanReachTarget(motion, row, float32(distance3D(motion.X, motion.Y, motion.Z, sess.player.X, sess.player.Y, sess.player.Z)), s.findCreatureMotionLocked) {
 			return true
 		}
 		if motion.Evading {
 			return true
 		}
-		if !s.creatureSightHomeDistanceOK(motion, sess.player.X, sess.player.Y, sess.player.Z, victimReach) {
+		if !s.creatureWithinHomeDistance(motion, sess.player.X, sess.player.Y, sess.player.Z, victimReach, s.findCreatureMotionLocked) {
 			return true
 		}
 		// BossAI boundary (CanCreatureAttack, Creature.cpp:2571-2574
@@ -1686,7 +1695,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 		// (CanCreatureAttack, Creature.cpp:2589-2591) and the
 		// owner-trigger leg (FlagsAllowFighting,
 		// ThreatManager.cpp:84-86).
-		if s.threatVehicleBlocked(motion, victimGUID) {
+		if s.threatVehicleBlockedLocked(motion, victimGUID) {
 			return true
 		}
 		if motion.Evading {
@@ -1711,7 +1720,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 			}
 		}
 	}
-	if !detectExempt && !s.creatureSightCanDetectCreature(motion, vm) {
+	if !detectExempt && !s.creatureSightCanDetectCreatureLocked(motion, vm) {
 		return true
 	}
 	// Head arms: the owner's own charmed/owned victims are always
@@ -1730,7 +1739,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 	if vm.UnitFlags&(unitFlagNonAttackable|unitFlagNotSelectable) != 0 {
 		return true
 	}
-	if s.threatVehicleBlocked(motion, victimGUID) {
+	if s.threatVehicleBlockedLocked(motion, victimGUID) {
 		return true
 	}
 	if vm.Health == 0 || (s.creatureHasAuraType(creatureAuraKeyForMotion(vm), spellAuraFeignDeath) && !guard) {
@@ -1749,7 +1758,7 @@ func (s *Server) threatVictimOffline(motion *creatureMotion, victimGUID uint64, 
 	if motion.Evading || vm.Evading {
 		return true
 	}
-	if !s.creatureSightHomeDistanceOK(motion, vm.X, vm.Y, vm.Z, vm.CombatReach) {
+	if !s.creatureWithinHomeDistance(motion, vm.X, vm.Y, vm.Z, vm.CombatReach, s.findCreatureMotionLocked) {
 		return true
 	}
 	// BossAI boundary (CanCreatureAttack, Creature.cpp:2571-2574
@@ -2148,7 +2157,9 @@ func (s *Server) transferPassengerThreatToVehicleBase(mapID, instanceID uint32, 
 		} else if baseMotion != nil {
 			inMelee = inMeleeThreatRange(owner.CombatReach, baseMotion.CombatReach, distance3D(owner.X, owner.Y, owner.Z, baseMotion.X, baseMotion.Y, baseMotion.Z))
 		}
+		s.motionMu.Lock()
 		s.creatureAddThreatWithRedirect(owner, baseGUID, o.threat, inMelee, baseSess, baseMotion, true)
+		s.motionMu.Unlock()
 	}
 }
 

@@ -832,6 +832,12 @@ func (s *session) applyAbsorptionShields(damage uint32, schoolMask uint8) (absor
 			modOwners[guid] = s.server.spellModOwnerSession(mapID, instanceID, guid)
 		}
 	}
+	manaMultipliers := make(map[*activeAura]float32, len(modOwnerGUIDs))
+	for _, aura := range shieldList {
+		if aura.AuraType == SpellAuraManaShield {
+			manaMultipliers[aura] = s.calcValueMultiplierForAura(aura.SpellID, SpellAuraManaShield, modOwners[aura.CasterGUID])
+		}
+	}
 
 	s.castMu.Lock()
 	if len(shieldList) > 0 {
@@ -935,8 +941,7 @@ func (s *session) applyAbsorptionShields(damage uint32, schoolMask uint8) (absor
 				if aura.MiscValue&int32(schoolMask) == 0 {
 					continue
 				}
-				mult := s.calcValueMultiplierForAura(aura.SpellID, SpellAuraManaShield,
-					modOwners[aura.CasterGUID])
+				mult := manaMultipliers[aura]
 				if mult == 0 {
 					mult = 1
 				}

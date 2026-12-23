@@ -2138,11 +2138,15 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			}
 		}
 	}
+	var listeners []*session
 	s.sessionsMu.RLock()
 	for sess := range s.sessions {
-		if !sess.authed || !sess.worldReady.Load() || sess.player == nil {
-			continue
+		if sess.authed && sess.worldReady.Load() && sess.player != nil {
+			listeners = append(listeners, sess)
 		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range listeners {
 		// An instance transport's movement streams only to its own
 		// instance; passengers match by TransportGUID above and are
 		// unaffected — their InstanceID is the transport's by
@@ -2288,7 +2292,6 @@ func (s *Server) broadcastTransportMovement(change continentTransportMovement) {
 			refresh = append(refresh, sess)
 		}
 	}
-	s.sessionsMu.RUnlock()
 	// Pending player-vehicle riders (arm above): resolve each against its
 	// driver's direct-arm dest, which is collected by now while the
 	// driver's old position is still intact (the teleports below have not

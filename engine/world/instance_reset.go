@@ -73,9 +73,6 @@ import (
 // reset-900, stage 3 at reset-300, stage 4 (the reset) at reset-60.
 var instanceResetDelays = [4]int64{3600, 900, 300, 60}
 
-// instanceResetHour is the C++ Instance.ResetTimeHour default (World.cpp:979).
-const instanceResetHour = 4
-
 // instanceResetPerSaveSweepSeconds throttles the type-0 per-save sweep.
 const instanceResetPerSaveSweepSeconds = 60
 
@@ -93,17 +90,17 @@ type instanceResetSchedule struct {
 
 // instanceResetLocalHour mirrors GetLocalHourTimestamp (Util.cpp:82-95)
 // with onlyAfterTime = false: the local midnight of ts's local date plus
-// instanceResetHour hours.
-func instanceResetLocalHour(ts int64) int64 {
+// Instance.ResetTimeHour hours.
+func (s *Server) instanceResetLocalHour(ts int64) int64 {
 	local := time.Unix(ts, 0).Local()
-	return time.Date(local.Year(), local.Month(), local.Day(), instanceResetHour, 0, 0, 0, time.Local).Unix()
+	return time.Date(local.Year(), local.Month(), local.Day(), int(s.Config.InstanceResetTimeHour), 0, 0, 0, time.Local).Unix()
 }
 
 // instanceResetPeriod mirrors the LoadResetTimes period computation
-// (InstanceSaveMgr.cpp:393-396) with rate 1: the DBC reset window
-// rounded down to whole days, at least one day.
-func instanceResetPeriod(raidDuration uint32) int64 {
-	period := int64(raidDuration/86400) * 86400
+// (InstanceSaveMgr.cpp:393-396): the DBC reset window times its rate in
+// float math, at least one day.
+func (s *Server) instanceResetPeriod(raidDuration uint32) int64 {
+	period := int64(float32(raidDuration) * float32(s.Config.RateInstanceResetTime) / 86400 * 86400)
 	if period < 86400 {
 		period = 86400
 	}
@@ -113,27 +110,27 @@ func instanceResetPeriod(raidDuration uint32) int64 {
 // instanceResetSubsequent mirrors GetSubsequentResetTime
 // (InstanceSaveMgr.cpp:450-459): the local-hour timestamp of the day
 // after resetTime plus one period.
-func instanceResetSubsequent(resetTime, period int64) int64 {
+func (s *Server) instanceResetSubsequent(resetTime, period int64) int64 {
 	base := ((resetTime+60)/86400)*86400 + period
-	return instanceResetLocalHour(base)
+	return s.instanceResetLocalHour(base)
 }
 
 // instanceResetAdvanceExpired mirrors the LoadResetTimes expired arm
 // (InstanceSaveMgr.cpp:414-425): advance t past now by whole periods,
 // then take the local-hour timestamp.
-func instanceResetAdvanceExpired(t, now, period int64) int64 {
+func (s *Server) instanceResetAdvanceExpired(t, now, period int64) int64 {
 	day := (t / 86400) * 86400
 	today := (now / 86400) * 86400
 	steps := (today-day)/period + 1
-	return instanceResetLocalHour(day + steps*period)
+	return s.instanceResetLocalHour(day + steps*period)
 }
 
 // instanceResetInitial mirrors the LoadResetTimes missing-row arm
 // (InstanceSaveMgr.cpp:400-410): the local-hour timestamp of tomorrow
 // plus one period.
-func instanceResetInitial(now, period int64) int64 {
+func (s *Server) instanceResetInitial(now, period int64) int64 {
 	today := (now / 86400) * 86400
-	return instanceResetLocalHour(today + period)
+	return s.instanceResetLocalHour(today + period)
 }
 
 // instanceResetNextStage mirrors the LoadResetTimes schedule block
@@ -189,15 +186,15 @@ func (s *Server) initInstanceResets(ctx context.Context) {
 			_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_GLOBAL_INSTANCE_RESETTIME", row.key.MapID, row.key.Difficulty)
 			continue
 		}
-		period := instanceResetPeriod(diff.RaidDuration)
+		period := s.instanceResetPeriod(diff.RaidDuration)
 		resetTime := row.resetTime
-		if normalized := instanceResetLocalHour(resetTime); normalized != resetTime {
+		if normalized := s.instanceResetLocalHour(resetTime); normalized != resetTime {
 			// C++ rewrites the row when the configured hour shifts it.
 			_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_UPD_GLOBAL_INSTANCE_RESETTIME", normalized, row.key.MapID, row.key.Difficulty)
 			resetTime = normalized
 		}
 		if resetTime < now {
-			resetTime = instanceResetAdvanceExpired(resetTime, now, period)
+			resetTime = s.instanceResetAdvanceExpired(resetTime, now, period)
 			_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_UPD_GLOBAL_INSTANCE_RESETTIME", resetTime, row.key.MapID, row.key.Difficulty)
 		}
 		stage, at := instanceResetNextStage(resetTime, now)
@@ -212,8 +209,8 @@ func (s *Server) initInstanceResets(ctx context.Context) {
 			if present[key] {
 				continue
 			}
-			period := instanceResetPeriod(pair.RaidDuration)
-			resetTime := instanceResetInitial(now, period)
+			period := s.instanceResetPeriod(pair.RaidDuration)
+			resetTime := s.instanceResetInitial(now, period)
 			if _, err := s.CharactersStore.ExecStatement(ctx, "CHAR_INS_GLOBAL_INSTANCE_RESETTIME", key.MapID, key.Difficulty, resetTime); err != nil {
 				continue
 			}
@@ -281,7 +278,7 @@ func (s *Server) updateInstanceResets(ctx context.Context, now time.Time) {
 			item.sched.nextAt = item.sched.resetTime - instanceResetDelays[item.sched.nextStage-1]
 		} else {
 			s.resetInstanceGlobal(ctx, item.key)
-			next := instanceResetSubsequent(item.sched.resetTime, item.sched.period)
+			next := s.instanceResetSubsequent(item.sched.resetTime, item.sched.period)
 			_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_UPD_GLOBAL_INSTANCE_RESETTIME", next, item.key.MapID, item.key.Difficulty)
 			item.sched.resetTime = next
 			item.sched.nextStage, item.sched.nextAt = instanceResetNextStage(next, nowUnix)

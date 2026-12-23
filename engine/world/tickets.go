@@ -4,10 +4,8 @@ import (
 	"bytes"
 	"compress/zlib"
 	"context"
-	"fmt"
 	"io"
 	"math/rand"
-	"strconv"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -251,10 +249,29 @@ func (s *session) handleGMTicketCreate(ctx context.Context, payload []byte) bool
 	}
 
 	// TicketHandler.cpp:41: LevelReq.Ticket gate with the LANG_TICKET_REQ
-	// notification (no trinity_string bridge; plain text used).
+	// notification.
 	if s.server != nil && s.player != nil && uint32(s.player.Level) < s.server.Config.TicketLevelReq {
-		s.sendNotification("You need to be level " + strconv.FormatUint(uint64(s.server.Config.TicketLevelReq), 10) + " to use the ticket system.")
+		s.sendNotification(s.server.trinityString(ctx, 6608, s.server.Config.TicketLevelReq))
 		return true
+	}
+	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+		cdb := s.server.CharactersStore.DB
+		var existingID uint32
+		var existingCompleted int64
+		_ = cdb.QueryRowContext(ctx, "SELECT id, completed FROM gm_ticket WHERE playerGuid = ? AND type = 0 ORDER BY id LIMIT 1",
+			s.playerGUID).Scan(&existingID, &existingCompleted)
+		if existingID > 0 {
+			if existingCompleted == 0 {
+				// TicketHandler.cpp:52: an open ticket blocks creation
+				// before the packet is parsed; the response stays CREATE_ERROR.
+				buf := protocol.NewBuffer(4)
+				buf.WriteU32(gmTicketResponseCreateError)
+				return s.write(uint16(protocol.OpcodeSMSG_GMTICKET_CREATE), buf.Bytes(), true) == nil
+			}
+			// TicketHandler.cpp:49: a completed ticket is closed first
+			// (TicketMgr::CloseTicket also flips the type to closed).
+			_, _ = cdb.ExecContext(ctx, "UPDATE gm_ticket SET closedBy = ?, type = 1 WHERE id = ?", s.playerGUID, existingID)
+		}
 	}
 
 	r := protocol.NewReader(payload)
@@ -316,22 +333,6 @@ func (s *session) handleGMTicketCreate(ctx context.Context, payload []byte) bool
 
 	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil && s.player != nil {
 		cdb := s.server.CharactersStore.DB
-		var existingID uint32
-		var existingCompleted int64
-		_ = cdb.QueryRowContext(ctx, "SELECT id, completed FROM gm_ticket WHERE playerGuid = ? AND type = 0 LIMIT 1",
-			s.playerGUID).Scan(&existingID, &existingCompleted)
-		if existingID > 0 {
-			if existingCompleted == 0 {
-				// TicketHandler.cpp:52: an open ticket blocks creation;
-				// the response stays CREATE_ERROR.
-				buf := protocol.NewBuffer(4)
-				buf.WriteU32(gmTicketResponseCreateError)
-				return s.write(uint16(protocol.OpcodeSMSG_GMTICKET_CREATE), buf.Bytes(), true) == nil
-			}
-			// TicketHandler.cpp:49: a completed ticket is closed first
-			// (TicketMgr::CloseTicket also flips the type to closed).
-			_, _ = cdb.ExecContext(ctx, "UPDATE gm_ticket SET closedBy = ?, type = 1 WHERE id = ?", s.playerGUID, existingID)
-		}
 		var nextID uint32 = 1
 		_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) + 1 FROM gm_ticket").Scan(&nextID)
 		now := time.Now().Unix()
@@ -355,9 +356,9 @@ func (s *session) handleGMTicketCreate(ctx context.Context, payload []byte) bool
 		// last-change clock (TicketMgr::UpdateLastChange).
 		s.noteTicketsChanged()
 		// TicketHandler.cpp:120: GMs hear about the new ticket
-		// (LANG_COMMAND_TICKETNEW 2000, inlined from TDB enUS recall).
+		// (LANG_COMMAND_TICKETNEW 2000).
 		if s.server != nil {
-			s.server.broadcastMessageChatGM(ctx, fmt.Sprintf("New ticket from %s: Ticket %d created.", playerName, nextID))
+			s.server.broadcastMessageChatGM(ctx, s.server.trinityString(ctx, 2000, playerName, nextID))
 		}
 	}
 
@@ -398,12 +399,12 @@ func (s *session) handleGMTicketUpdate(ctx context.Context, payload []byte) bool
 				message, now, ticketID)
 			response = gmTicketResponseUpdateSuccess
 			// TicketHandler.cpp:141: GMs hear about the update
-			// (LANG_COMMAND_TICKETUPDATED 2001, inlined from TDB enUS recall).
+			// (LANG_COMMAND_TICKETUPDATED 2001).
 			playerName := s.accountName
 			if s.player != nil && s.player.Name != "" {
 				playerName = s.player.Name
 			}
-			s.server.broadcastMessageChatGM(ctx, fmt.Sprintf("Ticket %d updated by %s.", ticketID, playerName))
+			s.server.broadcastMessageChatGM(ctx, s.server.trinityString(ctx, 2001, playerName, ticketID))
 		}
 	}
 
@@ -436,12 +437,12 @@ func (s *session) handleGMTicketDelete(ctx context.Context, payload []byte) bool
 			buf.WriteU32(gmTicketResponseDeleted)
 			_ = s.write(uint16(protocol.OpcodeSMSG_GMTICKET_DELETETICKET), buf.Bytes(), true)
 			// TicketHandler.cpp:160: GMs hear about the abandon
-			// (LANG_COMMAND_TICKETPLAYERABANDON 2002, inlined from TDB enUS recall).
+			// (LANG_COMMAND_TICKETPLAYERABANDON 2002).
 			playerName := s.accountName
 			if s.player != nil && s.player.Name != "" {
 				playerName = s.player.Name
 			}
-			s.server.broadcastMessageChatGM(ctx, fmt.Sprintf("Ticket %d abandoned by %s.", ticketID, playerName))
+			s.server.broadcastMessageChatGM(ctx, s.server.trinityString(ctx, 2002, playerName, ticketID))
 			s.sendGMTicketDefault()
 		}
 	}

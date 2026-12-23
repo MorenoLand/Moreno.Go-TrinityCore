@@ -93,9 +93,8 @@ import (
 //   - `mailbox` is wired: SendShowMailBox with the player's own GUID,
 //     the exact lua_player.go SMSG_SHOW_MAILBOX packet, no gate (as in C++).
 //   - `playall` is wired: buildPlaySound (trainers.go) broadcast to every
-//     in-world session (the broadcastMessageChatAll filter); the
-//     SoundEntries.dbc existence gate stays unmodeled (same documented gap
-//     as the spell play-sound effect), so unknown ids are sent, not rejected.
+//     in-world session (the broadcastMessageChatAll filter), with unknown
+//     sound ids rejected.
 //
 // Console-vs-chat LANG branches are moot (Go commands are always sessioned);
 // GetNameLink/playerLink have no Go bridge, so plain names are used. LANG
@@ -1693,9 +1692,8 @@ func (s *session) handleCmdPInfo(ctx context.Context, args []string) bool {
 // handleCmdPlayAll mirrors HandlePlayAllCommand (cs_misc.cpp:2509-2523, RBAC
 // 518): buildPlaySound (trainers.go) broadcast to every in-world session
 // (the broadcastMessageChatAll filter, matching World::SendGlobalMessage's
-// player-in-world filter). Documented fidelity gap (not a stub): the
-// sSoundEntriesStore existence gate has no Go bridge, so unknown sound ids
-// are sent rather than rejected with LANG_SOUND_NOT_EXIST.
+// player-in-world filter). A sound without a SoundEntries.dbc row is
+// rejected with LANG_SOUND_NOT_EXIST.
 func (s *session) handleCmdPlayAll(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandPlayAll) {
 		return false
@@ -1718,6 +1716,10 @@ func (s *session) handleCmdPlayAll(ctx context.Context, args []string) bool {
 	// ChatCommand.h:112 - the entire string must be consumed; a trailing token fails the parse.
 	if len(args) != 1 {
 		return false
+	}
+	if s.server == nil || !s.server.Data.SoundExists(soundID) {
+		s.sendSysMessage(fmt.Sprintf(langSoundNotExist, soundID))
+		return true
 	}
 	payload := buildPlaySound(uint32(soundID))
 	if s.server != nil {
@@ -2207,9 +2209,7 @@ func (s *session) handleCmdSaveAll(ctx context.Context) bool {
 // the without-delay branch saves the selected player (or self); the
 // throttled branch saves the invoker only (cs_misc.cpp:867-869). The old
 // position-only handleCmdSave stub in commands.go is replaced by this full
-// C++ port. Documented fidelity gap (not a stub): CONFIG_INTERVAL_SAVE has
-// no Go config field, so the 20-second save throttle is skipped and the
-// save is unconditional outside the without-delay permission path.
+// C++ port.
 func (s *session) handleCmdSave2(ctx context.Context) bool {
 	if !s.commandAllowed(ctx, permissionCommandSave) {
 		return false
@@ -2226,8 +2226,10 @@ func (s *session) handleCmdSave2(ctx context.Context) bool {
 		s.sendSysMessage(misc2PlayerSaved)
 		return true
 	}
-	if err := s.savePlayerState(ctx, 1, false); err != nil {
-		s.sendSysMessage("Failed to save character: " + err.Error())
+	if interval := s.server.playerSaveInterval(); interval == 0 || interval > 20*time.Second && s.nextSave <= interval-20*time.Second {
+		if err := s.savePlayerState(ctx, 1, false); err != nil {
+			s.sendSysMessage("Failed to save character: " + err.Error())
+		}
 	}
 	return true
 }

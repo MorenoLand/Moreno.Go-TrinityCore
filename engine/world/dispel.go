@@ -1705,7 +1705,7 @@ func (s *session) raptureDispelProc(ctx context.Context, targetGUID uint64, remo
 	} else {
 		for _, eff := range trigger.Effects {
 			if eff.Effect == spellEffectEnergize {
-				amount = eff.CalcValueForLevel(trigger, uint32(casterSess.player.Level))
+				amount = casterSess.effectValue(trigger, eff, uint32(casterSess.player.Level))
 				break
 			}
 		}
@@ -1749,11 +1749,12 @@ func (s *session) dispelEffectAsCaster(ctx context.Context, casterGUID uint64, t
 		return
 	}
 
-	casterLevel := uint32(s.player.Level)
+	var maxDispelled int
 	if petCaster != nil {
-		casterLevel = uint32(petCaster.Level)
+		maxDispelled = int(s.server.motionEffectValue(petCaster, spell, eff))
+	} else {
+		maxDispelled = int(s.effectValue(spell, eff, uint32(s.player.Level)))
 	}
-	maxDispelled := int(eff.CalcValueForLevel(spell, casterLevel))
 	// C++ EffectDispel (SpellEffects.cpp:2455-2461) uses the raw damage
 	// member (Spell.cpp:5165, CalculateDamage with no clamp): a value <= 0
 	// zero-iterates the roll loop and the empty successList arm returns
@@ -1954,9 +1955,6 @@ func (s *session) dispelEffectAsCaster(ctx context.Context, casterGUID uint64, t
 	if len(successList) > 0 {
 		logPkt := buildSpellDispelLog(targetGUID, casterGUID, spell.ID, successList)
 		_ = s.write(uint16(protocol.OpcodeSMSG_SPELLDISPELLOG), logPkt, true)
-		if targetSess != nil && targetSess != s {
-			_ = targetSess.write(uint16(protocol.OpcodeSMSG_SPELLDISPELLOG), logPkt, true)
-		}
 		if s.server != nil {
 			s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLDISPELLOG), logPkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
 		}
@@ -2374,14 +2372,14 @@ func (s *session) recalculateStolenAuraPeriod(spellID uint32, stSpell wotlk.Spel
 // the null-caster CalcValue (no level scaling, no bonuses), like
 // tickCalcValueCasterLevel. Residuals:
 // the combo-points term (no combo-point infra on the caster session),
-// ApplyEffectModifiers (Go's normal apply path has no twin either), the
-// item-enchant arm (a stolen aura carries no cast item), and script
+// the item-enchant arm (a stolen aura carries no cast item), and script
 // amount handlers (no infra).
 func (s *session) recalculateStolenAuraAmounts(spellID uint32, stSpell wotlk.Spell, spellKnown bool, victimFx *victimEffectState, victimCasterGUID uint64) {
 	if victimFx == nil || !spellKnown || victimFx.recalculateMask == 0 {
 		return
 	}
 	var casterSess *session
+	var casterMotion *creatureMotion
 	var casterLevel uint32
 	var spellPower uint32
 	if s.server != nil {
@@ -2398,9 +2396,10 @@ func (s *session) recalculateStolenAuraAmounts(spellID uint32, stSpell wotlk.Spe
 		// pet model, matching the pet apply path's level-only
 		// CalcValueForLevel (pet_combat.go:2103-2113).
 		if m := s.findCreatureMotion(victimCasterGUID); m != nil && m.PetID != 0 && m.OwnerGUID != 0 && m.Level > 0 {
-			casterLevel = uint32(m.Level)
+			casterLevel, casterMotion = uint32(m.Level), m
 		}
 	}
+	values := s.recalculatedEffectValues(casterSess, casterMotion, stSpell, victimFx.baseAmounts, casterLevel)
 	s.castMu.Lock()
 	aura := s.activeAuras[spellID]
 	if aura == nil || aura.Stopped {
@@ -2425,7 +2424,7 @@ func (s *session) recalculateStolenAuraAmounts(spellID uint32, stSpell wotlk.Spe
 			if victimFx.effectMask&(1<<uint(i)) == 0 || victimFx.recalculateMask&(1<<uint(i)) == 0 {
 				continue
 			}
-			recomputed := eff.CalcValueForBase(stSpell, victimFx.baseAmounts[i], casterLevel)
+			recomputed := values[i]
 			// AuraEffect::CalculateAmount (SpellAuraEffects.cpp:498-507): the
 			// done-bonus leg runs for periodic damage/leech/heal only, using
 			// Go's established spellpower simplification (auraEffectParams)
@@ -2475,6 +2474,7 @@ func (s *session) recalculateLiveAuraAmounts(spellID uint32) {
 		return
 	}
 	var casterSess *session
+	var casterMotion *creatureMotion
 	var casterLevel uint32
 	var spellPower uint32
 	if s.server != nil {
@@ -2484,8 +2484,9 @@ func (s *session) recalculateLiveAuraAmounts(spellID uint32) {
 		casterLevel = uint32(casterSess.player.Level)
 		spellPower = casterSess.player.SpellPower
 	} else if m := s.findCreatureMotion(aura.CasterGUID); m != nil && m.PetID != 0 && m.OwnerGUID != 0 && m.Level > 0 {
-		casterLevel = uint32(m.Level)
+		casterLevel, casterMotion = uint32(m.Level), m
 	}
+	values := s.recalculatedEffectValues(casterSess, casterMotion, sp, aura.BaseAmounts, casterLevel)
 	periodMs := aura.PeriodMs
 	primaryIdx := -1
 	for i, eff := range sp.Effects {
@@ -2501,7 +2502,7 @@ func (s *session) recalculateLiveAuraAmounts(spellID uint32) {
 			if aura.EffectMask&(1<<uint(i)) == 0 || aura.RecalculateMask&(1<<uint(i)) == 0 {
 				continue
 			}
-			recomputed := eff.CalcValueForBase(sp, aura.BaseAmounts[i], casterLevel)
+			recomputed := values[i]
 			if spellPower > 0 && periodMs > 0 &&
 				(eff.Aura == spellAuraPeriodicDamage || eff.Aura == spellAuraPeriodicLeech || eff.Aura == spellAuraPeriodicHeal) {
 				recomputed += int32(math.Round(float64(spellPower) * (float64(periodMs) / 15000.0)))
@@ -2846,7 +2847,7 @@ func (s *session) handleEffectSpellsteal(ctx context.Context, targetGUID uint64,
 		return
 	}
 
-	maxDispelled := int(eff.CalcValueForLevel(spell, uint32(s.player.Level)))
+	maxDispelled := int(s.effectValue(spell, eff, uint32(s.player.Level)))
 	// C++ EffectStealBeneficialBuff (SpellEffects.cpp:5201-5202) uses the
 	// raw damage member (Spell.cpp:5165, CalculateDamage with no clamp): a
 	// value <= 0 zero-iterates the roll loop and the empty successList arm
@@ -3009,9 +3010,6 @@ func (s *session) handleEffectSpellsteal(ctx context.Context, targetGUID uint64,
 	if len(successList) > 0 {
 		logPkt := buildSpellstealLog(targetGUID, s.playerGUID, spell.ID, successList)
 		_ = s.write(uint16(protocol.OpcodeSMSG_SPELLSTEALLOG), logPkt, true)
-		if targetSess != nil && targetSess != s {
-			_ = targetSess.write(uint16(protocol.OpcodeSMSG_SPELLSTEALLOG), logPkt, true)
-		}
 		if s.server != nil {
 			s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_SPELLSTEALLOG), logPkt, s.player.Map, s.player.InstanceID, s.player.X, s.player.Y, s.player.Z, s)
 		}

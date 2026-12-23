@@ -506,8 +506,13 @@ func (s *Server) dealDirectDamageToPlayerWithDurability(ctx context.Context, att
 		ts.delayCurrentChannel()
 	}
 	// Unit::DealDamage (Unit.cpp:897-898): the DIRECT_DAMAGE strip runs after
-	// the health leg; the breakable-CC drain rides the taken proc pass.
-	ts.stripRecursiveDirectDamageAuras(spellID, damage)
+	// the health leg; the breakable-CC drain runs for split damage only, a
+	// damage shield raises no proc (Unit.cpp:1563-1606, 2061).
+	drained := damage
+	if durabilityLoss {
+		drained = 0
+	}
+	ts.stripRecursiveDirectDamageAuras(spellID, drained)
 	// ProcDamageAndSpellFor (Unit.cpp:10179+): the taken pass on the victim
 	// and the done pass on the original attacker, carrying the aura's spell.
 	ts.procSpellHitTakenAuraTriggers(ctx, attackerGUID, spellID, true, false, false, false, false, 0, damage, false, false, 0, false, false)
@@ -567,7 +572,9 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 	// these strikes are direct damage (the DIRECT_DAMAGE aura strip below
 	// cites Unit.cpp:897-898), so both legs run, excepting the strike
 	// spell's own channel.
-	s.breakCreatureChannelOnDamage(motion, spellID, true)
+	for _, arm := range s.breakCreatureChannelOnDamage(motion, spellID, true) {
+		s.sendCreatureInterruptPackets(motion, arm)
+	}
 	// Unit::CalcAbsorbResist (Unit.cpp:1977-2060): split-damage auras on the
 	// recursive victim redirect part of the damage to their caster, ahead of
 	// the 300 share leg below (Unit::DealDamage, Unit.cpp:766-788).
@@ -592,6 +599,11 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 	}
 	if pm := s.findCreatureMotion(key.Map, key.InstanceID, key.GUID); pm != nil && pm.Health > 0 {
 		s.smartDamagedPreLock(ctx, pm, preAttacker, attackerGUID, key.GUID, damage)
+		// Unit::DealDamage (Unit.cpp:728-733): the victim's controlled
+		// creatures are signaled OwnerAttackedBy on any non-DoT damage — the
+		// pet-twin precedent (pet_combat.go); the hook no-ops when the attacker
+		// is the victim itself (triggerPetDefensive's guard) and takes motionMu.
+		s.triggerPetDefensive(ctx, key.Map, key.InstanceID, key.GUID, attackerGUID, scripting.CreatureEventOnOwnerAttackedAt)
 	}
 	s.motionMu.Lock()
 	m := s.findCreatureMotionLocked(key.Map, key.InstanceID, key.GUID)
@@ -620,11 +632,6 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 		attackerMotion = am
 	}
 	fireDealDamageAIHooks(ctx, s, m, attackerMotion, attackerGUID, m.GUID, &damage)
-	// Unit::DealDamage (Unit.cpp:728-733): the victim's controlled
-	// creatures are signaled OwnerAttackedBy on any non-DoT damage — the
-	// pet-twin precedent (pet_combat.go); the hook no-ops when the attacker
-	// is the victim itself (triggerPetDefensive's guard).
-	s.triggerPetDefensive(ctx, key.Map, key.InstanceID, key.GUID, attackerGUID, scripting.CreatureEventOnOwnerAttackedAt)
 	// Unit::DealDamage tap block (Unit.cpp:872-876): not damagetype-gated.
 	// The tap attribution resolves the C++ SetLootRecipient /
 	// LowerPlayerDamageReq gates (Creature.cpp:1342-1347, Unit.cpp:873-876):
@@ -851,8 +858,13 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 	s.broadcastPendingHighestThreatUpdates(switchHighest)
 	s.broadcastPendingAttackStarts(switchStart)
 	// Unit::DealDamage (Unit.cpp:897-898): the DIRECT_DAMAGE strip runs after
-	// the health leg; the breakable-CC drain rides the taken proc pass.
-	s.stripCreatureRecursiveDirectDamageAuras(key, spellID, damage, m.MaxHealth)
+	// the health leg; the breakable-CC drain runs for split damage only, a
+	// damage shield raises no proc (Unit.cpp:1563-1606, 2061).
+	drained := damage
+	if !stampLastDamaged {
+		drained = 0
+	}
+	s.stripCreatureRecursiveDirectDamageAuras(key, spellID, drained, m.MaxHealth)
 	// Unit::DealDamage (Unit.cpp:925-931): random durability loss on HIT
 	// DONE — the original attacker is the damage source.
 	if attackerSess != nil {

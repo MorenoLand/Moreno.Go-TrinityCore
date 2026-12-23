@@ -59,11 +59,8 @@ type diminishingReturn struct {
 
 // getDiminishingReturnsGroup resolves the diminishing returns group for a spell.
 // Mirrors TrinityCore SpellInfo::diminishingGroupCompute (SpellInfo.cpp:2242-2433),
-// in implemented order: IsPositive, any SPELL_AURA_MOD_TAUNT effect, the
-// spell-ID table, the family switch, then the all-effects mechanic mask.
-// (C++ orders family before mechanic and has no ID table; the table runs
-// first here so listed ranks keep their current group where a family arm
-// would resolve differently.) The triggered flag selects the aura-proc
+// in order: IsPositive, any SPELL_AURA_MOD_TAUNT effect, the family switch,
+// then the all-effects mechanic mask. The triggered flag selects the aura-proc
 // variant (SpellInfo.cpp:2424/2428): mechanic-STUN resolves to
 // DIMINISHING_STUN (random proc stuns) and mechanic-ROOT to DIMINISHING_ROOT
 // (random proc roots) when the cast was triggered by an aura
@@ -76,122 +73,14 @@ func getDiminishingReturnsGroup(spell wotlk.Spell, triggered bool) DiminishingGr
 		return DiminishingNone
 	}
 	// Any SPELL_AURA_MOD_TAUNT effect puts the spell in the taunt group
-	// (SpellInfo.cpp:2248-2252), ahead of the family switch: Mocking Blow,
-	// Challenging Shout and Challenging Roar carry the effect but no
-	// taunt spell ID, so the ID table below cannot reach them.
+	// (SpellInfo.cpp:2248-2252), ahead of the family switch.
 	for _, eff := range spell.Effects {
-		if eff.Effect != 0 && eff.Aura == spellAuraModTaunt {
+		if eff.Aura == spellAuraModTaunt {
 			return DiminishingTaunt
 		}
 	}
-	// Specific spell overrides matching TrinityCore
-	switch spell.ID {
-	// Cyclone
-	case 33786:
-		return DiminishingCyclone
-
-	// Cheap Shot & Pounce (Opening stuns)
-	case 1833, 9005, 9823, 9827, 27006, 49803:
-		return DiminishingOpeningStun
-
-	// Kidney Shot, Hammer of Justice, Bash, Deep Freeze, Intercept, Shadowfury, Concussion Blow, Shockwave, Gnaw, Intimidation, War Stomp
-	case 408, 8643,
-		853, 5588, 5589, 10308,
-		5211, 6798, 8983,
-		44572,
-		20252, 20616, 20617, 25272, 25275,
-		30283, 30413, 30414,
-		12809,
-		46968,
-		47481,
-		19577, 24394,
-		20549,
-		2812, 10318, 27139, 48816, 48817:
-		return DiminishingControlledStun
-
-	// Charge Stun
-	case 100, 6178, 11578, 7922:
-		return DiminishingCharge
-
-	// Scatter Shot
-	case 19503:
-		return DiminishingScatterShot
-
-	// Entrapment
-	case 19184, 19387, 19388, 64803:
-		return DiminishingEntrapment
-
-	// Dragon's Breath
-	case 31661, 33041, 33042, 33043, 42949, 42950:
-		return DiminishingDragonsBreath
-
-	// Death Coil & Psychic Horror
-	case 6789, 17925, 17926, 27223, 47859, 47860, 64044:
-		return DiminishingHorror
-
-	// Fear, Howl of Terror, Seduction, Blind, Psychic Scream, Turn Evil, Intimidating Shout
-	case 5782, 6213, 6215,
-		5484, 17928,
-		6358,
-		2094,
-		8122, 8124, 10888, 10890,
-		10326,
-		5246:
-		return DiminishingFear
-
-	// Disorient: Polymorph, Sap, Gouge, Freezing Trap, Wyvern Sting, Repentance, Hungering Cold
-	case 118, 12824, 12825, 12826, 28271, 28272, 61305, 61721, 61780,
-		6770, 2070, 11297,
-		1776,
-		1499, 14310, 14311, 43415,
-		19386, 24132, 24133, 27068, 49011, 49012,
-		20066,
-		49203:
-		return DiminishingDisorient
-
-	// Controlled Root: Frost Nova, Freeze (Water Elemental), Entangling Roots, Nature's Grasp
-	case 122, 865, 6131, 10230, 27088, 42917,
-		33395,
-		339, 1062, 5195, 5196, 9852, 9853, 26989, 53308,
-		16689:
-		return DiminishingControlledRoot
-
-	// Random Roots
-	case 11071, 12494, 55080:
-		return DiminishingRoot
-
-	// Silence: Silence, Strangulate, Spell Lock, Garrote - Silence, Arcane Torrent
-	case 15487, 47476, 19244, 19647, 1330,
-		28730, 25046, 50613:
-		return DiminishingSilence
-
-	// Disarm: Disarm, Dismantle, Chimera Shot - Scorpid, Psychic Horror - Disarm
-	case 676, 51722, 53359, 64058:
-		return DiminishingDisarm
-
-	// Mind Control
-	case 605, 10911, 10912:
-		return DiminishingMindControl
-
-	// Banish
-	case 710, 18647:
-		return DiminishingBanish
-
-	// Taunt
-	case 355, 6795, 62124, 56222:
-		return DiminishingTaunt
-
-	// Limit Only (PvP 10s cap without DR decay)
-	case 1715, 3408, 2974, 12323, 1130, 20164:
-		return DiminishingLimitOnly
-	}
-
 	// Family switch (SpellInfo.cpp:2255-2404), in C++ arm order within
-	// each family. These arms run after the ID table so listed ranks
-	// keep their current group; they matter for unlisted ranks and for
-	// the LIMITONLY debuffs (Faerie Fire, Hunter's Mark, Curse of
-	// Elements, Mark of Blood), which carry no CC mechanic and previously
-	// resolved to NONE, losing their PvP duration cap entirely.
+	// each family.
 	switch spell.SpellFamilyName {
 	case spellFamilyGeneric:
 		// Pet charge effects (Infernal Awakening, Demon Charge)
@@ -206,6 +95,10 @@ func getDiminishingReturnsGroup(spell wotlk.Spell, triggered bool) DiminishingGr
 		}
 		if spell.SpellVisual[0] == 14153 {
 			return DiminishingNone
+		}
+		// Gnaw
+		if spell.ID == 47481 {
+			return DiminishingControlledStun
 		}
 	case 1: // SPELLFAMILY_UNK1: event spells never diminish.
 		return DiminishingNone
@@ -375,19 +268,6 @@ func getDiminishingReturnsGroup(spell wotlk.Spell, triggered bool) DiminishingGr
 		return DiminishingControlledRoot
 	case mechanicMask&(1<<24) != 0: // MECHANIC_HORROR
 		return DiminishingHorror
-	// No C++ mask arm exists for these mechanics; the nets below preserve
-	// the previous single-mechanic behavior for unlisted ranks (a named
-	// DBC case would be needed before dropping them: C++ returns NONE
-	// here, so a long SNARE would lose its 10s PvP cap).
-	case mechanicMask&(1<<2) != 0: // MECHANIC_DISORIENTED
-		return DiminishingDisorient
-	case mechanicMask&(1<<13) != 0: // MECHANIC_FREEZE
-		if triggered {
-			return DiminishingRoot
-		}
-		return DiminishingControlledRoot
-	case mechanicMask&(1<<11) != 0: // MECHANIC_SNARE
-		return DiminishingLimitOnly
 	default:
 		return DiminishingNone
 	}

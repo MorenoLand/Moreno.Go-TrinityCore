@@ -244,7 +244,7 @@ func (s *session) luaSpellObject(p spellObjectParams) *scripting.Object {
 		if value, ok := effectValues[int(index)]; ok {
 			return []any{value}, nil
 		}
-		value := p.spell.Effects[index].CalcValueForLevel(p.spell, casterLevel)
+		value := s.effectValue(p.spell, p.spell.Effects[index], casterLevel)
 		effectValues[int(index)] = value
 		return []any{value}, nil
 	}
@@ -686,7 +686,7 @@ func (s *Server) luaCreatureSpellObject(m *creatureMotion, spellID uint32, targe
 		if value, ok := effectValues[int(index)]; ok {
 			return []any{value}, nil
 		}
-		value := spell.Effects[index].CalcValueForLevel(spell, m.Level)
+		value := s.motionEffectValue(m, spell, spell.Effects[index])
 		effectValues[int(index)] = value
 		return []any{value}, nil
 	}

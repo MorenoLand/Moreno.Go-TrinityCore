@@ -294,6 +294,35 @@ func (s *Store) TaxiNodeExists(node uint32) bool {
 	return ok
 }
 
+// SoundExists reports whether a sound id has a SoundEntries.dbc row.
+func (s *Store) SoundExists(id uint32) bool { return s.recordExists("SoundEntries", id) }
+
+// CinematicExists reports whether a cinematic id has a CinematicSequences.dbc row.
+func (s *Store) CinematicExists(id uint32) bool { return s.recordExists("CinematicSequences", id) }
+
+// MovieExists reports whether a movie id has a Movie.dbc row.
+func (s *Store) MovieExists(id uint32) bool { return s.recordExists("Movie", id) }
+
+// AchievementCriteriaExists reports whether a criteria id has an Achievement_Criteria.dbc row.
+func (s *Store) AchievementCriteriaExists(id uint32) bool {
+	return s.recordExists("Achievement_Criteria", id)
+}
+
+// SkillLineExists reports whether a skill id has a SkillLine.dbc row.
+func (s *Store) SkillLineExists(id uint32) bool { return s.recordExists("SkillLine", id) }
+
+func (s *Store) recordExists(table string, id uint32) bool {
+	if s == nil {
+		return false
+	}
+	file, err := s.File(table)
+	if err != nil {
+		return false
+	}
+	_, ok := file.Find(id)
+	return ok
+}
+
 // TaxiPathLinks returns the TaxiPath.dbc row id and price for a direct
 // hop between two nodes (0 when no such path exists). A script-registered
 // link wins, matching sTaxiPathSetBySource overwritten by AddTaxiPath.

@@ -136,6 +136,14 @@ func drainBreakableCCAura(aura *activeAura, spell wotlk.Spell, wantProcFlag uint
 			aura.Amounts[idx] = left
 		}
 	}
+	if first >= 0 && hitTriggerAuraUsingCharges(aura) {
+		if aura.RemainingCharges > 0 {
+			aura.RemainingCharges--
+		}
+		if aura.RemainingCharges == 0 {
+			return false, true
+		}
+	}
 	if first < 0 {
 		return false, false
 	}
@@ -163,15 +171,15 @@ func (s *session) procDamageAuras(isDirectDamage bool, damage ...uint32) {
 		return
 	}
 
-	// The taken proc flag kind follows the damage kind (C++ proc-flag
-	// matching: direct damage -> PROC_FLAG_TAKEN_DAMAGE, otherwise
-	// PROC_FLAG_TAKEN_PERIODIC). C++ has no max-HP threshold model for
+	// The taken proc flags follow the damage kind: a melee swing raises
+	// TAKEN_MELEE_AUTO_ATTACK (Unit.cpp:1195), otherwise
+	// PROC_FLAG_TAKEN_PERIODIC, both with TAKEN_DAMAGE. C++ has no max-HP threshold model for
 	// CC breaks — the 15%/10% accumulation this replaces was a Go
 	// invention (the cited Unit::ProcDamageAndSpellFor does not exist in
 	// this TrinityCore fork).
-	wantProcFlag := procFlagTakenPeriodic
+	wantProcFlag := procFlagTakenPeriodic | procFlagTakenDamage
 	if isDirectDamage {
-		wantProcFlag = procFlagTakenDamage
+		wantProcFlag = procFlagTakenMeleeAutoAttack | procFlagTakenDamage
 	}
 	s.drainBreakableCCAurasOnTakenDamage(wantProcFlag, dmg)
 }
@@ -201,7 +209,7 @@ func (s *session) procSpellDirectDamageAuras(spellID uint32, damage ...uint32) {
 	if dmg == 0 {
 		return
 	}
-	s.drainBreakableCCAurasOnTakenDamage(procFlagTakenDamage, dmg)
+	s.drainBreakableCCAurasOnTakenDamage(s.server.takenDamageProcFlags(spellID), dmg)
 }
 
 // procCreatureDirectDamageAuras mirrors the Unit::DealDamage strip arms for
@@ -232,7 +240,7 @@ func (s *Server) procCreatureDirectDamageAuras(key creatureAuraKey, spellID uint
 			}
 		}
 	}
-	s.procCreatureDamageAuras(key, true, damage, maxHealth)
+	s.procCreatureDamageAuras(key, s.takenDamageProcFlags(spellID), damage, maxHealth)
 }
 
 // procCreatureLethalDamageAuras mirrors the Unit::DealDamage strip arms that
@@ -257,7 +265,7 @@ func (s *Server) procCreatureLethalDamageAuras(key creatureAuraKey, spellID uint
 			}
 		}
 	}
-	s.procCreatureDamageAuras(key, true, damage, maxHealth)
+	s.procCreatureDamageAuras(key, s.takenDamageProcFlags(spellID), damage, maxHealth)
 }
 
 // stripRecursiveTakeDamageAuras mirrors the first Unit::DealDamage strip arm
@@ -281,7 +289,7 @@ func (s *session) stripRecursiveTakeDamageAuras(spellID uint32) {
 func (s *session) stripRecursiveDirectDamageAuras(spellID uint32, damage uint32) {
 	s.removeAurasWithInterruptFlags(auraInterruptFlagDirectDamage, spellID)
 	if damage > 0 {
-		s.drainBreakableCCAurasOnTakenDamage(procFlagTakenDamage, damage)
+		s.drainBreakableCCAurasOnTakenDamage(procFlagTakenSpellMagicDmgClassNeg, damage)
 	}
 }
 
@@ -307,7 +315,17 @@ func (s *Server) stripCreatureRecursiveDirectDamageAuras(key creatureAuraKey, sp
 			s.removeCreatureAurasWithInterruptFlags(m, auraInterruptFlagDirectDamage, spellID)
 		}
 	}
-	s.procCreatureDamageAuras(key, true, damage, maxHealth)
+	s.procCreatureDamageAuras(key, procFlagTakenSpellMagicDmgClassNeg, damage, maxHealth)
+}
+
+// takenDamageProcFlags is the victim's proc mask for a direct hit: the spell's defense class, or a melee swing for spell 0, plus TAKEN_DAMAGE (Spell.cpp:1999-2057, 2545).
+func (s *Server) takenDamageProcFlags(spellID uint32) uint32 {
+	if s != nil && s.Data != nil && spellID != 0 {
+		if spell, found, err := s.Data.Spell(spellID); err == nil && found {
+			return spellDamageTakenProcTypeMask(spell) | procFlagTakenDamage
+		}
+	}
+	return procFlagTakenMeleeAutoAttack | procFlagTakenDamage
 }
 
 // drainBreakableCCAurasOnTakenDamage runs the breakable-CC amount drain on
@@ -353,20 +371,15 @@ func (s *session) procPeriodicTickDamageAuras(spellID uint32, damage uint32) {
 	if damage == 0 {
 		return
 	}
-	s.drainBreakableCCAurasOnTakenDamage(procFlagTakenPeriodic, damage)
+	s.drainBreakableCCAurasOnTakenDamage(procFlagTakenPeriodic|procFlagTakenDamage, damage)
 }
 
 // procCreatureDamageAuras drains breakable-CC aura amounts on creatures per
 // AuraEffect::HandleBreakableCCAuraProc (SpellAuraEffects.cpp:5644-5653),
 // mirroring the player path above.
-func (s *Server) procCreatureDamageAuras(key creatureAuraKey, isDirectDamage bool, damage uint32, maxHealth uint32) {
+func (s *Server) procCreatureDamageAuras(key creatureAuraKey, wantProcFlag uint32, damage uint32, maxHealth uint32) {
 	if s == nil || key.GUID == 0 || damage == 0 {
 		return
-	}
-
-	wantProcFlag := procFlagTakenPeriodic
-	if isDirectDamage {
-		wantProcFlag = procFlagTakenDamage
 	}
 
 	var toRemove []uint32
@@ -439,7 +452,9 @@ func (s *Server) removeCreatureAurasWithInterruptFlags(m *creatureMotion, flags 
 	// just damage — a live channel whose ChannelInterruptFlags carry
 	// the flag breaks via InterruptNonMeleeSpells(false), unless it
 	// is the excepted spell.
-	s.breakCreatureChannelOnInterruptFlags(m, flags, exceptSpellID...)
+	for _, arm := range s.breakCreatureChannelOnInterruptFlags(m, flags, exceptSpellID...) {
+		s.sendCreatureInterruptPackets(m, arm)
+	}
 }
 
 // stripHitBySpellAurasForCreatureCaster mirrors the AURA_INTERRUPT_FLAG_HITBYSPELL
@@ -481,34 +496,33 @@ func (s *Server) stripHitBySpellAurasForCreatureCaster(caster *creatureMotion, t
 // gate unevaluable and the channel stands, like the interrupt.go arm.
 // Takes no locks itself; callers hold motionMu or follow the DOT
 // funnel's lookup-then-operate pattern.
-func (s *Server) breakCreatureChannelOnInterruptFlags(m *creatureMotion, flags uint32, exceptSpellID ...uint32) {
+func (s *Server) breakCreatureChannelOnInterruptFlags(m *creatureMotion, flags uint32, exceptSpellID ...uint32) []interruptedCreatureCast {
 	if s == nil || m == nil || flags == 0 || !s.creatureChannelLive(m) {
-		return
+		return nil
 	}
 	if isExceptedSpellID(m.ChannelSpellID, exceptSpellID) {
-		return
+		return nil
 	}
 	if s.Data == nil {
-		return
+		return nil
 	}
 	sp, found, err := s.Data.Spell(m.ChannelSpellID)
 	if err != nil || !found {
-		return
+		return nil
 	}
 	if sp.ChannelInterrupt&flags == 0 {
-		return
+		return nil
 	}
 	// RemoveAurasWithInterruptFlags ends in InterruptNonMeleeSpells ->
 	// Spell::cancel, so the broken channel (and any co-live deferral
-	// arm) broadcasts its cancel packets, not a silent clear.
+	// arm) broadcasts its cancel packets, not a silent clear: the
+	// caller sends them once motionMu is free.
 	interrupted := s.interruptCreatureNonMeleeCasts(m)
 	if len(interrupted) == 0 {
 		m.CastingUntil = time.Time{}
 		s.cancelPendingCreatureCast(m)
 	}
-	for _, arm := range interrupted {
-		s.sendCreatureInterruptPackets(m, arm)
-	}
+	return interrupted
 }
 
 // breakCreatureChannelOnDamage mirrors the channeled-spell leg of
@@ -529,9 +543,9 @@ func (s *Server) breakCreatureChannelOnInterruptFlags(m *creatureMotion, flags u
 // DBC row leaves the gate unevaluable and the channel stands, like the
 // interrupt.go arm. Takes no locks itself; callers hold motionMu or follow
 // the DOT funnel's lookup-then-operate pattern.
-func (s *Server) breakCreatureChannelOnDamage(m *creatureMotion, damagingSpellID uint32, isDirect bool) {
+func (s *Server) breakCreatureChannelOnDamage(m *creatureMotion, damagingSpellID uint32, isDirect bool) []interruptedCreatureCast {
 	if s == nil || m == nil || !s.creatureChannelLive(m) {
-		return
+		return nil
 	}
 	flags := auraInterruptFlagTakeDamage
 	if isDirect {
@@ -541,7 +555,7 @@ func (s *Server) breakCreatureChannelOnDamage(m *creatureMotion, damagingSpellID
 		flags &^= auraInterruptFlagTakeDamage
 	}
 	if flags == 0 {
-		return
+		return nil
 	}
-	s.breakCreatureChannelOnInterruptFlags(m, flags, damagingSpellID)
+	return s.breakCreatureChannelOnInterruptFlags(m, flags, damagingSpellID)
 }

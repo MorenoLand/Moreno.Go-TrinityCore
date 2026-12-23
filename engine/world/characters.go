@@ -990,7 +990,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	// Player::LoadFromDB (Player.cpp:17840-17842): the first autosave is
 	// randomized in [interval/2, interval*3/2] so a mass login after
 	// startup does not save every player at once.
-	s.nextSave = randomizedPlayerSaveInterval()
+	s.nextSave = s.server.randomizedPlayerSaveInterval()
 	s.prepareLoginResurrection(ctx, &state)
 	mounts, err := s.loadMountState(ctx, guid)
 	if err != nil {
@@ -1468,7 +1468,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 				if curMana > int64(maxMP) {
 					curMana = int64(maxMP)
 				}
-				s.learnPetFamilyPassives(ctx, uint32(petID), uint32(entry))
+				s.loadPetSpells(ctx, uint32(petID), uint32(entry), petLevel)
 				s.spawnPet(ctx, uint32(petID), uint32(entry), petName, petLevel, uint32(modelID), uint32(curHealth), maxHP, uint32(curMana), maxMP, uint8(reactState), sessionDestSnapshot{}, false)
 				if s.player.PetGUID != 0 {
 					_ = s.sendTalentsInfo(true)
@@ -5520,16 +5520,16 @@ func (s *session) savePlayerPosition(ctx context.Context) error {
 	return err
 }
 
-// playerSaveInterval mirrors CONFIG_INTERVAL_SAVE (World.cpp:701):
-// PlayerSaveInterval, 15 minutes by default. The Go config carries no
-// PlayerSaveInterval twin yet, so the C++ default is used.
-const playerSaveInterval = 15 * time.Minute
+// playerSaveInterval is CONFIG_INTERVAL_SAVE (World.cpp:701); 0 turns the autosave off.
+func (s *Server) playerSaveInterval() time.Duration {
+	return time.Duration(s.Config.PlayerSaveInterval) * time.Millisecond
+}
 
 // randomizedPlayerSaveInterval mirrors LoadFromDB (Player.cpp:17840-17842):
 // the first autosave lands in [interval/2, interval*3/2].
-func randomizedPlayerSaveInterval() time.Duration {
-	half := playerSaveInterval / 2
-	return half + time.Duration(rand.IntN(int(playerSaveInterval)+1))
+func (s *Server) randomizedPlayerSaveInterval() time.Duration {
+	interval := s.playerSaveInterval()
+	return interval/2 + time.Duration(rand.Int64N(int64(interval)+1))
 }
 
 // updatePlayerAutosaves runs the Player::Update autosave arm
@@ -5553,17 +5553,11 @@ func (s *Server) updatePlayerAutosaves(ctx context.Context, diff time.Duration) 
 }
 
 func (s *session) updateAutosaveTimer(ctx context.Context, diff time.Duration) {
-	if s == nil || s.player == nil {
+	if s == nil || s.player == nil || s.nextSave <= 0 {
 		return
 	}
-	if s.nextSave <= 0 {
-		s.nextSave = playerSaveInterval
-	}
 	if diff >= s.nextSave {
-		// m_nextSave reset in SaveToDB call (Player.cpp:1262, :19512):
-		// the countdown resets even when the save itself defers (far
-		// teleport pending) or fails.
-		s.nextSave = playerSaveInterval
+		// m_nextSave reset in SaveToDB call (Player.cpp:1262, :19512).
 		_ = s.savePlayerState(ctx, 1, false)
 		return
 	}
@@ -5574,6 +5568,7 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 	if !s.playerLoaded || s.player == nil || s.server == nil || s.server.CharactersStore == nil {
 		return nil
 	}
+	s.nextSave = s.server.playerSaveInterval()
 	// Player::SaveToDB (Player.cpp:19515-19518): a save while a far
 	// teleport is pending writes nothing — it schedules DELAYED_SAVE_PLAYER,
 	// replayed by ProcessDelayedOperations (Player.cpp:1915-1916) once the

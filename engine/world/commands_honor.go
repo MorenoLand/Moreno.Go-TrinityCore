@@ -341,8 +341,7 @@ func (s *session) rewardHonorKill(ctx context.Context, victim *session) {
 
 // grantHonor is the shared tail of Player::RewardHonor (Player.cpp:6988-7022):
 // the SMSG_PVP_CREDIT packet, ModifyHonorPoints, today's contribution, and
-// the battleground score update. CONFIG_PVP_TOKEN_ENABLE is false in the Go
-// tree's config, so the token branch is moot; the battleground score bridge
+// the battleground score update. The token branch is grantPvPToken; the battleground score bridge
 // (Battleground::UpdatePlayerScore SCORE_BONUS_HONOR) is wired below via
 // addBGScore for non-arena BG instances.
 func (t *session) grantHonor(ctx context.Context, honor int32, victimGUID uint64, victimRank uint32) {
@@ -381,6 +380,40 @@ func (t *session) grantHonor(ctx context.Context, honor int32, victimGUID uint64
 	}
 	t.persistHonorFields(ctx)
 	t.sendPlayerUpdate()
+}
+
+// grantPvPToken is the token branch of Player::RewardHonor for a player victim (Player.cpp:7024-7045).
+func (t *session) grantPvPToken(ctx context.Context) {
+	c := &t.server.Config
+	if !c.PvPTokenEnable {
+		return
+	}
+	inBattleground, freeForAll := isBattlegroundMap(t.player.Map) || t.inArenaNow(), t.player.PVPFlags&pvpFlagFFA != 0
+	if c.PvPTokenMapType == 1 && !inBattleground && !freeForAll || c.PvPTokenMapType == 2 && !freeForAll || c.PvPTokenMapType == 3 && !inBattleground {
+		return
+	}
+	if t.addPlayerItem(ctx, c.PvPTokenID, uint32(c.PvPTokenCount)) {
+		t.sendSysMessage("You have been awarded a token for slaying another player.")
+	}
+}
+
+// addPlayerItem is Player::AddItem (Player.cpp:26543-26564).
+func (s *session) addPlayerItem(ctx context.Context, entry, count uint32) bool {
+	randomPropertyID := s.rollCreatedItemRandomProperty(ctx, entry)
+	res, err := s.storeOrStackItemWithRandomProperty(ctx, s.playerGUID, entry, count, randomPropertyID)
+	if err != nil || res == nil {
+		if count = s.addItemFittingCount(ctx, s.playerGUID, entry, count); count == 0 {
+			s.sendSysMessage("You don't have any space in your bags.")
+			return false
+		}
+		if res, err = s.storeOrStackItemWithRandomProperty(ctx, s.playerGUID, entry, count, randomPropertyID); err != nil || res == nil {
+			return false
+		}
+	}
+	_ = s.write(uint16(protocol.OpcodeSMSG_ITEM_PUSH_RESULT), buildItemPushResult(s.playerGUID, res.ClientBag, pushResultSlot(res), entry, count, res.InventoryCount, res.IsStack, true, false, true), true)
+	_ = s.sendInventoryItems(ctx)
+	s.sendPlayerUpdate()
+	return true
 }
 
 // racialLeaderHonorEligible mirrors the head of the creature-victim arm of

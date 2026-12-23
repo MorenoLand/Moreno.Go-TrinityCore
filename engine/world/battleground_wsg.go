@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -76,7 +75,7 @@ const (
 )
 
 type wsgBattlegroundState struct {
-	mu                  sync.Mutex
+	mu                  bgMutex
 	MapID               uint32
 	AllianceScore       uint32
 	HordeScore          uint32
@@ -293,7 +292,7 @@ func (s *Server) captureWSGFlag(sess *session, wsg *wsgBattlegroundState, team u
 	// WS_OBJECTIVE_CAPTURE_FLAG (C++ calls UpdateTeamScore first, then
 	// UpdatePlayerScore — this credit follows the captures worldstate
 	// broadcast, mirroring that order).
-	s.creditBGObjectiveCapture(sess.playerGUID, WSGObjectiveCaptureFlag)
+	wsg.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, WSGObjectiveCaptureFlag) })
 	s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.FlagCaptures++ })
 	// BattlegroundWS::EventPlayerCapturedFlag (BattlegroundWS.cpp:346):
 	// UpdateFlagState(player->GetTeam(), 1) — capturer's team index.
@@ -443,7 +442,7 @@ func (s *Server) handleWSGFlagUse(ctx context.Context, sess *session, guid uint6
 			// (BattlegroundWS.cpp:788-791): the return credits
 			// ACHIEVEMENT_CRITERIA_TYPE_BG_OBJECTIVE_CAPTURE with
 			// WS_OBJECTIVE_RETURN_FLAG.
-			s.creditBGObjectiveCapture(sess.playerGUID, WSGObjectiveReturnFlag)
+			wsg.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, WSGObjectiveReturnFlag) })
 			s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.FlagReturns++ })
 			s.broadcastBattlegroundMessage(sess.player.Map, "The Alliance flag was returned to its base by "+sess.player.Name+"!")
 		} else {
@@ -490,7 +489,7 @@ func (s *Server) handleWSGFlagUse(ctx context.Context, sess *session, guid uint6
 			// BattlegroundWS::UpdatePlayerScore SCORE_FLAG_RETURNS arm
 			// (BattlegroundWS.cpp:788-791): WS_OBJECTIVE_RETURN_FLAG objective
 			// credit for the returning player.
-			s.creditBGObjectiveCapture(sess.playerGUID, WSGObjectiveReturnFlag)
+			wsg.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, WSGObjectiveReturnFlag) })
 			s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.FlagReturns++ })
 			s.broadcastBattlegroundMessage(sess.player.Map, "The Warsong flag was returned to its base by "+sess.player.Name+"!")
 		} else {
@@ -1047,12 +1046,10 @@ func (s *Server) endWSGVictory(wsg *wsgBattlegroundState, mapID uint32, winningT
 	// (BattlegroundWS.cpp:766, Battleground.cpp:724-802), which credits
 	// WIN_BG/COMPLETE to every m_Players member — the roster, via
 	// creditBattlegroundWin, like the AB/EOTS/IC/SA end arms.
-	bgStatsID := s.creditBattlegroundWin(mapID, winningTeam)
 	s.rewardBGEndHonor(WSGMapID, winningTeam, 1)
 	s.rewardBGEndHonor(WSGMapID, 0, 2)
 	s.rewardBGEndHonor(WSGMapID, 1, 2)
-	s.endBattlegroundRoster(mapID, 2, bgStatsID, winningTeam)
-	s.triggerBGEvent(mapID, scripting.BGEventOnEnd, winningTeam)
+	s.endBattlegroundLater(&wsg.mu, mapID, 2, winningTeam)
 }
 
 // stopWSGMatchTimers stops every armed WSG timer under the caller's wsg.mu.
@@ -1120,11 +1117,9 @@ func (s *Server) endWSGTie(wsg *wsgBattlegroundState, mapID uint32) {
 	s.markBGSlotsWaitLeave(WSGMapID)
 	// Tie arm of the same EndBattleground path: COMPLETE credit to the
 	// roster, no WIN_BG — winningTeam 2 matches no race team.
-	bgStatsID := s.creditBattlegroundWin(mapID, 2)
 	s.rewardBGEndHonor(WSGMapID, 0, 2)
 	s.rewardBGEndHonor(WSGMapID, 1, 2)
-	s.endBattlegroundRoster(mapID, 2, bgStatsID, 2)
-	s.triggerBGEvent(mapID, scripting.BGEventOnEnd, 2)
+	s.endBattlegroundLater(&wsg.mu, mapID, 2, 2)
 }
 
 // armWSGMatchTimer starts the 25-minute match clock on the first flag

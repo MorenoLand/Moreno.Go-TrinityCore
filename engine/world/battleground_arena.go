@@ -528,6 +528,8 @@ func (s *Server) addPlayerToArena(sess *session, arenaTeam uint8, arena *arenaBa
 			arena.GreenTotal++
 		}
 	}
+	status, startTime := arena.Status, arena.StartTime
+	arena.mu.Unlock()
 
 	// Battleground::AddPlayer (Battleground.cpp:1003): entering the arena
 	// strips SPELL_AURA_MOUNTED auras. The aura remove leg runs the
@@ -563,7 +565,7 @@ func (s *Server) addPlayerToArena(sess *session, arenaTeam uint8, arena *arenaBa
 	// In preparation phase, apply Arena Preparation aura and reset powers.
 	// The power reset runs on the fresh transition only: a duplicate
 	// accept mid-preparation must not refill spent health and mana.
-	if arena.Status == ArenaStatusWaitJoin {
+	if status == ArenaStatusWaitJoin {
 		sess.applyAura(SpellArenaPreparation)
 		if freshPort {
 			s.resetPlayerPowers(sess)
@@ -574,15 +576,14 @@ func (s *Server) addPlayerToArena(sess *session, arenaTeam uint8, arena *arenaBa
 	// the first-active slot may belong to another arena type the player
 	// also holds, and overwriting it would destroy that invite.
 	if i := arenaMatchQueueSlot(sess, arena); i >= 0 {
-		sess.bgQueues[i].Status = bgStatusForArena(arena.Status)
+		sess.bgQueues[i].Status = bgStatusForArena(status)
 		sess.bgQueues[i].MapID = arena.MapID
 		sess.bgQueues[i].InstanceID = arena.InstanceID
 		sess.bgQueues[i].ArenaType = arena.ArenaType
 		sess.bgQueues[i].ArenaFaction = arenaTeam
-		sess.bgQueues[i].StartTime = arena.StartTime
+		sess.bgQueues[i].StartTime = startTime
 		sess.sendBattlefieldStatus(uint8(i))
 	}
-	arena.mu.Unlock()
 
 	s.sendArenaInitialWorldStates(sess, arena)
 }

@@ -91,6 +91,7 @@ func (s *session) fireSpellDummyEffect(ctx context.Context, spellID uint32, effe
 // can carry a target twice (a wire primary rejoined after an area list),
 // and C++ fires once per TargetInfo, so the loop dedupes.
 func (s *session) fireSpellDummyEffectForTargets(ctx context.Context, spellID uint32, effectIndex uint8, targetGUIDs []uint64) {
+	petAura := s.hasOwnerPetAuraSource(spellID, effectIndex)
 	seen := make(map[uint64]struct{}, len(targetGUIDs))
 	for _, guid := range targetGUIDs {
 		if guid == 0 {
@@ -100,6 +101,9 @@ func (s *session) fireSpellDummyEffectForTargets(ctx context.Context, spellID ui
 			continue
 		}
 		seen[guid] = struct{}{}
+		if !petAura {
+			s.server.startSpellScripts(ctx, scriptPlayerObject(s), spellID, int(effectIndex), guid)
+		}
 		s.fireSpellDummyEffect(ctx, spellID, effectIndex, guid)
 	}
 }
@@ -173,6 +177,7 @@ func (s *Server) fireCreatureSpellDummyEffectForTargets(ctx context.Context, m *
 			continue
 		}
 		seen[guid] = struct{}{}
+		s.startSpellScripts(ctx, scriptCreatureObject(m), spellID, int(effectIndex), guid)
 		s.fireCreatureSpellDummyEffect(ctx, m, spellID, effectIndex, guid)
 	}
 }

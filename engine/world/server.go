@@ -59,6 +59,9 @@ var applicationStartTime = time.Now()
 func gameTimeMS() uint32 { return uint32(time.Since(applicationStartTime) / time.Millisecond) }
 
 type Server struct {
+	modelInfoOnce           sync.Once
+	saPhase                 atomic.Uint32
+	modelInfos              map[uint32]creatureModelInfo
 	AuthStore               *database.Store
 	CharactersStore         *database.Store
 	WorldStore              *database.Store
@@ -77,6 +80,8 @@ type Server struct {
 	worldstatesMu           sync.RWMutex
 	worldstates             map[uint32]uint64
 	splineChainsOnce        sync.Once
+	spellProcConditionsOnce sync.Once
+	spellProcConditions     map[uint32][]conditionRow
 	splineChains            map[splineChainKey][]splineChainLink
 	guildResetMu            sync.Mutex
 	nextGuildReset          int64
@@ -195,6 +200,7 @@ type Server struct {
 	// map_scripts.go.
 	mapScriptsMu          sync.Mutex
 	mapScriptSchedules    map[instanceAdmissionKey]*mapScriptSchedule
+	scriptRows            sync.Map
 	scheduledScriptsCount int
 	scheduledScriptsSeq   uint64
 	characterGUIDMu       sync.Mutex
@@ -282,12 +288,15 @@ type Server struct {
 	notSpawnedGameObjects     map[uint64]struct{}
 	shownGameObjects          map[temporaryGameObjectKey]*time.Timer
 	dynamicGameObjects        map[uint64]*dynamicGameObjectState
+	traps                     trapField
 	instanceGameObjects       map[instanceAdmissionKey]map[uint64]*dynamicGameObjectState
 	destructibleHealth        map[destructibleKey]goDestructibleHealth
 	nextDynamicGOGUID         uint32
 	dynamicSpellObjects       map[uint64]*dynamicSpellObjectState
 	nextDynamicSpellGUID      uint32
 	areaAuras                 map[areaAuraKey]*areaAuraState // caster-owned area auras (area_auras.go), guarded by objectsMu
+	areaAuraSpells            sync.Map
+	nextAreaAuraAdoption      time.Time
 	wsgMu                     sync.RWMutex
 	wsgState                  map[uint32]*wsgBattlegroundState
 	abMu                      sync.RWMutex
@@ -400,6 +409,7 @@ type Server struct {
 	instanceSpawnGroupMu     sync.RWMutex
 	instanceSpawnGroups      map[uint32][]instanceSpawnGroupInfo
 	instanceSpawnGroupLoaded bool
+	jobs                     worldJobs
 	respawnTimesLoaded       bool // set once runWorldTick loads the saved respawn rows (loadCreatureRespawnTimes)
 	instanceResetMu          sync.Mutex
 	instanceResets           map[instanceResetKey]*instanceResetSchedule
@@ -902,6 +912,7 @@ type session struct {
 	// duelCountdown is the DUEL_STATE_COUNTDOWN analog: the accept was
 	// processed and the 3s StartTime is ticking (DuelHandler.cpp:44-49).
 	duelCountdown    bool
+	duelStartedAt    time.Time // DuelInfo::StartTime, zero until the duel starts
 	duelArbiterX     float32
 	duelArbiterY     float32
 	duelArbiterZ     float32
@@ -993,6 +1004,9 @@ type session struct {
 	activeLoot                *activeLootState
 	trade                     *playerTradeState
 	suppressEquipErrors       bool // set while a C++-silent path (equipment-set use SwapItem) reuses a packet-sending helper: sendEquipError drops instead of answering
+	skipTakenBonus            bool
+	rejectedTrigger           rejectedTrigger
+	barGuardianGUID           uint64
 	diminishing               [DiminishingMax]diminishingReturn
 	procICD                   map[uint32]time.Time
 	triggeredNoProcEvents     int
@@ -1326,7 +1340,10 @@ func NewServer(stores *database.Set, logger *slog.Logger, realmID uint32, settin
 		c = settings[0]
 	}
 	server := &Server{AuthStore: stores.Auth, CharactersStore: stores.Characters, WorldStore: stores.World, Logger: logger, RealmID: realmID, Config: c, Features: NewFeatures(c, stores, logger), Data: wotlk.NewStore(filepath.Join(c.GameDataDir, "dbc")), sessions: make(map[*session]struct{}), playerLimit: c.PlayerLimit, disconnectTimes: make(map[uint32]int64), hiddenGameObjects: make(map[uint64]struct{}), auctionGetAllThrottle: make(map[uint64]int64), dynamicGameObjects: make(map[uint64]*dynamicGameObjectState), dynamicSpellObjects: make(map[uint64]*dynamicSpellObjectState), areaAuras: make(map[areaAuraKey]*areaAuraState), wsgState: make(map[uint32]*wsgBattlegroundState), abState: make(map[uint32]*abBattlegroundState), eotsState: make(map[uint32]*eotsBattlegroundState), avState: make(map[uint32]*avBattlegroundState), saState: make(map[uint32]*saBattlegroundState), icState: make(map[uint32]*icBattlegroundState), activeTotems: make(map[uint64][4]*activeTotem), creatureTotemGUIDs: make(map[uint64]uint32), creatureAuras: make(map[creatureAuraKey]map[uint32]struct{}), activeCreatureAuras: make(map[creatureAuraKey]map[uint32]*activeAura), singleCastAuras: make(map[uint64][]singleCastEntry), channels: make(map[string]*worldChannel), groups: make(map[uint64]*groupState), bgRaids: make(map[uint32][2]uint64), instanceCreatureMotion: make(map[instanceAdmissionKey]map[uint64]*creatureMotion), creatureRespawns: make(map[uint32]creatureRespawn), transports: make(map[uint32]*continentTransport), creatureLoot: make(map[lootObjectKey]*activeLootState), creatureLootOwners: make(map[lootObjectKey]lootOwnerState), pickpocketLootRestore: make(map[lootObjectKey]int64), creatureStatsCache: make(map[uint32]creatureStats), groupRolls: make(map[lootRollKey]*activeGroupRoll), lfgBoots: make(map[uint64]*lfgPlayerBoot), wardenCheckMgr: newWardenCheckMgr(), vehicleKits: make(map[uint64]*VehicleKit), vehicleSeatAddons: make(map[uint32]*VehicleSeatAddon), vehicleAccessories: make(map[uint32][]VehicleAccessory), terrainTiles: make(map[uint64][]terrainSpawn), terrainTileKnown: make(map[uint64]bool), terrainModels: make(map[string]*terrainModel), worldstates: make(map[uint32]uint64)}
-	server.ticketsEnabled.Store(true)
+	server.loadCustomDBC(context.Background())
+	server.loadSightExemptSpells(context.Background())
+	server.loadCustomSpellAttributes()
+	server.ticketsEnabled.Store(c.AllowTickets)
 	server.ticketsLastChange.Store(time.Now().Unix())
 	if c.IPLocationFile != "" {
 		locations, err := iplocation.Load(c.IPLocationFile)
@@ -1398,6 +1415,9 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadWorldStates(ctx)
 	s.getOrCreateWGState()
 	s.loadBattlegroundTemplates(ctx)
+	if s.WorldStore != nil {
+		_ = s.ensureSpawnGroups(ctx, s.WorldStore.DB)
+	}
 	s.loadPools(ctx)
 	s.loadQuestPools(ctx)
 	s.initOutdoorPvP(ctx)
@@ -1405,8 +1425,10 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadSkillDiscovery(ctx)
 	s.initializeMailState(ctx)
 	s.seedItemGUID(ctx)
+	s.cleanCharacterDatabase(ctx)
 	s.seedPetNumber(ctx)
 	s.loadStoredContainerLoot(ctx)
+	s.startWorldJobs(ctx)
 	go s.runWorldTick(ctx)
 	go s.runMailSweepLoop(ctx)
 	go s.runChannelSaveLoop(ctx)
@@ -2031,9 +2053,11 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateShutdownTimer(ctx, now)
 			s.updateContinentTransports(now)
 			s.updateGameObjectSmartAI(ctx, now)
+			s.updateGameObjectTraps(ctx, now)
 			s.updateWeather(ctx, now)
 			s.updateTimeSync(now)
 			s.updateMailDeliveries(ctx, now.Unix())
+			s.updateWorldJobs(ctx, now, diff)
 			// Map::Update processes due respawns before visiting cells
 			// (Map.cpp:783-793), so a creature respawned this tick
 			// steps this tick.
@@ -11874,21 +11898,14 @@ func localHourTimestamp(t int64, hour uint8) int64 {
 // subsequentInstanceResetTime mirrors InstanceSaveManager::GetSubsequentResetTime
 // (InstanceSaveMgr.cpp): for an extended raid lockout the client is told the
 // reset AFTER the current one, not the current reset time. MapDifficulty.resetTime
-// is the DBC RaidDuration; RATE_INSTANCE_RESET_TIME (1.0) and
-// CONFIG_INSTANCE_RESET_TIME_HOUR (4) keep their defaults.
+// is the DBC RaidDuration.
 func subsequentInstanceResetTime(srv *Server, mapID, difficulty uint32, resetTime int64) int64 {
-	const day = int64(86400)
-	const minute = int64(60)
 	diff, found, err := srv.Data.MapDifficulty(mapID, difficulty)
 	if err != nil || !found || diff.RaidDuration == 0 {
 		return 0
 	}
-	period := int64(float64(diff.RaidDuration)*1.0) / day * day
-	if period < day {
-		period = day
-	}
-	base := ((resetTime + minute) / day * day) + period
-	return localHourTimestamp(base, 4)
+	base := (resetTime+60)/86400*86400 + srv.instanceResetPeriod(diff.RaidDuration)
+	return localHourTimestamp(base, uint8(srv.Config.InstanceResetTimeHour))
 }
 
 func (s *session) handleRequestRaidInfo(ctx context.Context) bool {

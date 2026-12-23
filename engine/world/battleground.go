@@ -3098,8 +3098,7 @@ func (s *Server) setRandomBGWinner(sess *session) {
 // resetRandomBG ports World::ResetRandomBG (World.cpp:3432-3445): the
 // character_battleground_random table is emptied, online players lose
 // their in-memory random-winner flag (Player::SetRandomWinner(false)),
-// and the next reset is stored as WS_BG_DAILY_RESET_TIME — the same
-// daily reset hour as the quest resets (World.cpp:3348-3371).
+// and the next reset is stored as WS_BG_DAILY_RESET_TIME (World.cpp:3348-3371).
 func (s *Server) resetRandomBG(ctx context.Context, now time.Time) {
 	if s != nil && s.CharactersStore != nil && s.CharactersStore.DB != nil {
 		_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_battleground_random")
@@ -3108,7 +3107,7 @@ func (s *Server) resetRandomBG(ctx context.Context, now time.Time) {
 		sess.randomBGWinner = false
 	}
 	if s != nil {
-		next := nextDailyQuestResetTime(now, s.questResetTimeHour())
+		next := nextDailyQuestResetTime(now, s.Config.RandomBGResetHour)
 		s.setWorldState(ctx, worldStateBgDailyResetTime, uint64(next.Unix()))
 	}
 }
@@ -4442,13 +4441,10 @@ func (s *Server) finishABPremature(ab *abBattlegroundState, winner int8) {
 		// so it runs on draws too, via creditBattlegroundWin with team 2
 		// (which matches no race team for WIN_BG) — same as the WSG tie —
 		// and the per-player arms follow.
-		bgStatsID := s.creditBattlegroundWin(ab.MapID, 2)
-		s.endBattlegroundRoster(ab.MapID, 3, bgStatsID, 2)
-		s.triggerBGEvent(ab.MapID, scripting.BGEventOnEnd, 2)
+		s.endBattlegroundLater(&ab.mu, ab.MapID, 3, 2)
 		return
 	}
-	s.announceABVictory(ab.MapID, uint32(winner))
-	s.triggerBGEvent(ab.MapID, scripting.BGEventOnEnd, uint32(winner))
+	s.announceABVictory(ab, uint32(winner))
 }
 
 // finishAVPremature ends an AV match on premature expiry via endAV, whose
@@ -4487,13 +4483,10 @@ func (s *Server) finishEOTSPremature(eots *eotsBattlegroundState, winner int8) {
 		// so it runs on draws too, via creditBattlegroundWin with team 2
 		// (which matches no race team for WIN_BG) — same as the WSG tie —
 		// and the per-player arms follow.
-		bgStatsID := s.creditBattlegroundWin(eots.MapID, 2)
-		s.endBattlegroundRoster(eots.MapID, 7, bgStatsID, 2)
-		s.triggerBGEvent(eots.MapID, scripting.BGEventOnEnd, 2)
+		s.endBattlegroundLater(&eots.mu, eots.MapID, 7, 2)
 		return
 	}
-	s.announceEOTSVictory(eots.MapID, uint32(winner))
-	s.triggerBGEvent(eots.MapID, scripting.BGEventOnEnd, uint32(winner))
+	s.announceEOTSVictory(eots, uint32(winner))
 }
 
 // finishSAPremature ends an SA match on premature expiry via endSA, which

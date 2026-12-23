@@ -241,7 +241,7 @@ func (s *session) pauseCreatureMotionForHello(guid uint64) {
 		return
 	}
 	s.server.motionMu.Unlock()
-	s.server.pauseCreatureMovement(motion, 3*60*1000, 0, true)
+	s.server.pauseCreatureMovement(motion, s.server.Config.CreatureStopForPlayer, 0, true)
 	s.server.setCreatureHomeHere(motion)
 }
 
@@ -710,7 +710,7 @@ func (s *session) handleGossipSelectOption(ctx context.Context, payload []byte) 
 			// 63624/63680 arm flips talentGroupsCount to 2 and refreshes the
 			// talent frame) and the menu re-prepares to the option's action
 			// menu.
-			if s.player != nil && s.player.TalentGroupsCount == 1 && s.player.Level >= 40 {
+			if s.player != nil && s.player.TalentGroupsCount == 1 && uint32(s.player.Level) >= s.server.Config.MinDualSpecLevel {
 				s.castSpellDirect(ctx, 63680, s.playerGUID)
 				s.castSpellDirect(ctx, 63624, s.playerGUID)
 				defaultMenu, loadErr := s.prepareCreatureGossip(ctx, guid, entry, npcFlags, item.ActionMenuID, false, false)
@@ -1330,7 +1330,7 @@ func (s *session) loadCreatureGossipOptions(ctx context.Context, menuID, npcFlag
 			continue
 		}
 		if (optionType == 18 || optionType == 20) && // GOSSIP_OPTION_LEARNDUALSPEC / DUALSPEC_INFO (Player.cpp:14456)
-			(s.player == nil || s.player.TalentGroupsCount != 1 || s.player.Level < 40 || !s.canResetTalents(ctx, creatureGUID)) {
+			(s.player == nil || s.player.TalentGroupsCount != 1 || uint32(s.player.Level) < s.server.Config.MinDualSpecLevel || !s.canResetTalents(ctx, creatureGUID)) {
 			continue
 		}
 		// ConditionMgr gate (SourceType 14): seasonal/event/class/race/

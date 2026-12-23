@@ -106,7 +106,7 @@ func (s *session) spellCorpseAreaTargets(ctx context.Context, spell wotlk.Spell,
 		if r <= 0 {
 			if rangeEntry, ok, err := s.server.Data.SpellRange(spell.RangeIndex); err == nil && ok {
 				r = float64(rangeEntry.MaxHostile)
-				if !isHarmfulSpell(spell) {
+				if spellIsPositive(spell) {
 					r = float64(rangeEntry.MaxFriendly)
 				}
 			}

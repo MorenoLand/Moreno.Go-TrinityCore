@@ -4501,14 +4501,12 @@ func (s *session) handleCharacterRename(ctx context.Context, args []string) bool
 // (Chat.cpp:54-102): the command fails when the target's account outranks
 // the handler's security level. Three C++ legs: the RBAC bypass (a handler
 // holding RBAC_PERM_CHECK_FOR_LOWER_SECURITY skips a non-strong check when
-// CONFIG_GM_LOWER_SECURITY is off — Go has no such config, and C++
-// defaults it off at World.cpp:1025, so the bypass applies whenever the
-// permission is held); the realm-specific account lookup (already inside
+// CONFIG_GM_LOWER_SECURITY is off); the realm-specific account lookup (already inside
 // accountSecurityLevel: RealmID or -1); and the unresolvable-target fail
 // (no session and no account row fails the command, it does not
 // silently allow it as a security-0 target).
 func (s *session) characterTargetLowerSecurity(ctx context.Context, t characterTarget) bool {
-	if s.server != nil && s.server.AuthStore != nil && s.server.AuthStore.DB != nil && s.authed {
+	if s.server != nil && !s.server.Config.GMLowerSecurity && s.server.AuthStore != nil && s.server.AuthStore.DB != nil && s.authed {
 		if granted, err := accountHasPermission(ctx, s.server.AuthStore.DB, s.accountID, s.server.RealmID, s.security, permissionCheckForLowerSecurity); err == nil && granted {
 			return false
 		}
@@ -4941,11 +4939,16 @@ func (s *session) handleCharacterDeletedDelete(ctx context.Context, args []strin
 
 // handleCharacterDeletedOld mirrors HandleCharacterDeletedOldCommand
 // (cs_character.cpp:706): permanently wipes characters deleted more than
-// $days ago. The C++ CONFIG_CHARDELETE_KEEP_DAYS config has no Go bridge,
-// so the days argument is required.
+// $days ago, CharDelete.KeepDays without the argument.
 func (s *session) handleCharacterDeletedOld(ctx context.Context, args []string) bool {
-	if len(args) != 1 {
+	if len(args) > 1 {
 		return false
+	}
+	if len(args) == 0 {
+		if keepDays := s.server.Config.CharDeleteKeepDays; keepDays != 0 {
+			s.server.deleteOldCharacters(ctx, keepDays)
+		}
+		return true
 	}
 	// C++ days is Optional<uint16> parsed base-0 (StringTo<uint16>, base 0);
 	// an explicit 0 is valid (DeleteOldCharacters(0) wipes every deleted
@@ -4955,30 +4958,7 @@ func (s *session) handleCharacterDeletedOld(ctx context.Context, args []string) 
 		s.sendSysMessage("Syntax: .character deleted old $days")
 		return true
 	}
-	days := int(daysVal)
-	cutoff := time.Now().Unix() - int64(days)*86400
-	// CHAR_SEL_CHAR_OLD_CHARS selects the guid AND the owning account, like
-	// Player::DeleteOldCharacters (Player.cpp:4585-4600) — the account feeds
-	// the doomed-mail rehoming in DeleteFromDB instead of 0.
-	rows, err := s.server.CharactersStore.QueryStatement(ctx, database.StatementID("CHAR_SEL_CHAR_OLD_CHARS"), cutoff)
-	if err != nil {
-		return false
-	}
-	type oldCharacter struct {
-		guid    uint64
-		account sql.NullInt64
-	}
-	var old []oldCharacter
-	for rows.Next() {
-		var row oldCharacter
-		if rows.Scan(&row.guid, &row.account) == nil {
-			old = append(old, row)
-		}
-	}
-	_ = rows.Close()
-	for _, row := range old {
-		s.deleteCharacterFromDB(ctx, row.guid, uint32(row.account.Int64))
-	}
+	s.server.deleteOldCharacters(ctx, uint32(daysVal))
 	// C++ prints nothing and returns true (:717); the Go success line is
 	// dropped (D4).
 	return true
@@ -5073,30 +5053,20 @@ func (s *session) handleCmdLevelup(ctx context.Context, args []string) bool {
 }
 
 // handleCmdPDump dispatches ".pdump copy|load|write" (cs_character.cpp
-// pdumpCommandTable). The PlayerDump writer/reader has no Go bridge, so each
-// arm is RBAC-gated and reports the missing bridge honestly.
+// pdumpCommandTable); the writer and reader are in player_dump.go.
 func (s *session) handleCmdPDump(ctx context.Context, args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	sub := strings.ToLower(args[0])
-	var perm uint32
-	switch sub {
+	switch strings.ToLower(args[0]) {
 	case "copy":
-		perm = permissionCommandPDumpCopy
+		return s.commandAllowed(ctx, permissionCommandPDumpCopy) && s.handlePDumpCopy(ctx, args[1:])
 	case "load":
-		perm = permissionCommandPDumpLoad
+		return s.commandAllowed(ctx, permissionCommandPDumpLoad) && s.handlePDumpLoad(ctx, args[1:])
 	case "write":
-		perm = permissionCommandPDumpWrite
-	default:
-		return false
+		return s.commandAllowed(ctx, permissionCommandPDumpWrite) && s.handlePDumpWrite(ctx, args[1:])
 	}
-	if !s.commandAllowed(ctx, perm) {
-		return false
-	}
-	s.characterArmBlocked(perm,
-		"pdump "+sub+" needs the PlayerDump writer/reader: no dump serialization exists in Go")
-	return true
+	return false
 }
 
 // upperOnlyLatin mirrors TrinityCore Utf8ToUpperOnlyLatin: only ASCII
@@ -9436,8 +9406,7 @@ func (s *session) buildCommandTree() *commandNode {
 	// multi-word sub-tables (debug asan memoryleak, debug warden
 	// force), so they are 3-token paths with prefix matching at
 	// every level. The asan arms are #ifdef ASAN only in C++ and
-	// silent no-ops on a non-ASAN build; warden force has no Go
-	// Warden and always reports the system disabled.
+	// silent no-ops on a non-ASAN build.
 	debugASAN := debugNode.group("asan")
 	debugASAN.leaf("memoryleak", func(ctx context.Context, args []string) bool {
 		return s.handleDebugASANMemoryLeak(ctx, args)

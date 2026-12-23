@@ -810,7 +810,7 @@ func (s *session) handleEffectGameObjectDamageGO(ctx context.Context, spellID ui
 			dmgSpell = sp
 		}
 	}
-	damage := eff.CalcValueForLevel(dmgSpell, uint32(s.player.Level))
+	damage := s.effectValue(dmgSpell, eff, uint32(s.player.Level))
 	s.server.modifyDestructibleHealth(ctx, mapID, instanceID, goGUID, -damage, s.playerGUID, spellID, s)
 }
 
@@ -841,7 +841,7 @@ func (s *session) handleEffectGameObjectRepairGO(ctx context.Context, spellID ui
 			dmgSpell = sp
 		}
 	}
-	damage := eff.CalcValueForLevel(dmgSpell, uint32(s.player.Level))
+	damage := s.effectValue(dmgSpell, eff, uint32(s.player.Level))
 	s.server.modifyDestructibleHealth(ctx, s.player.Map, s.player.InstanceID, goGUID, damage, s.playerGUID, spellID, s)
 }
 

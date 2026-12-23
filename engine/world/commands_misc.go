@@ -34,12 +34,9 @@ import (
 //     no Unit::DealDamage/CalcArmorReducedDamage/CalcAbsorbResist bridge
 //     (documented fidelity gap, not a stub).
 //   - `die` is wired for creature targets through the rage.go kill block
-//     (Health 0 + lootable flag + onCreatureKilled + event-7 hook); the
-//     CONFIG_DIE_COMMAND_MODE Kill-vs-DealDamage branch choice is unmodeled
-//     (documented gap).
-//   - `flusharenapoints` is bridged via Server.FlushWeeklyArenaPoints
-//     (arena_rating.go); the C++ SendWorldText announcements are not sent,
-//     the invoker gets a summary instead.
+//     (Health 0 + lootable flag + onCreatureKilled + event-7 hook).
+//   - `flusharenapoints` is bridged via Server.distributeArenaPoints
+//     (world_jobs.go).
 //
 // Console-vs-chat LANG branches are moot (Go commands are always sessioned,
 // so the C++ "Console" name fallback is unreachable); GetNameLink/playerLink
@@ -1736,9 +1733,7 @@ func (s *session) handleCmdDev(ctx context.Context, args []string) bool {
 
 // handleCmdDie mirrors HandleDieCommand (cs_misc.cpp:608-632, RBAC 500):
 // kill the selected player through the combat.go death sequence, or the
-// selected creature through the rage.go kill block below. The
-// CONFIG_DIE_COMMAND_MODE kill branch and the DealDamage branch are
-// unmodeled (documented gap).
+// selected creature through the rage.go kill block below.
 func (s *session) handleCmdDie(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandDie) {
 		return false
@@ -1778,8 +1773,8 @@ func (s *session) handleCmdDie(ctx context.Context, args []string) bool {
 	// gate (Unit.cpp:11350-11357) collapses to the
 	// CONFIG_DURABILITY_LOSS_IN_PVP arm once the attacker resolves to a
 	// player, and killPlayer applies that single gate once — no
-	// double loss.
-	target.killPlayer(ctx, s, true, true)
+	// double loss. The DealDamage mode passes durabilityLoss=false.
+	target.killPlayer(ctx, s, true, s.server.Config.DieCommandMode)
 	s.server.firePVPKillHook(ctx, s, target)
 	return true
 }
@@ -1947,9 +1942,8 @@ func (s *session) handleCmdDistance(ctx context.Context, args []string) bool {
 
 // handleCmdFlushArenaPoints mirrors HandleFlushArenaPointsCommand
 // (cs_misc.cpp:2292-2296, RBAC 503): sArenaTeamMgr::DistributeArenaPoints
-// runs via Server.FlushWeeklyArenaPoints (arena_rating.go). C++ takes no
-// player and sends world-text announcements; Go keeps the sessioned-command
-// player gate and reports the total to the invoker instead.
+// runs via Server.distributeArenaPoints with its world-text announcements;
+// Go keeps the sessioned-command player gate and also reports the total.
 func (s *session) handleCmdFlushArenaPoints(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandFlushArenaPoints) {
 		return false
@@ -1965,7 +1959,7 @@ func (s *session) handleCmdFlushArenaPoints(ctx context.Context, args []string) 
 	if s.server == nil {
 		return false
 	}
-	total, err := s.server.FlushWeeklyArenaPoints(ctx)
+	total, err := s.server.distributeArenaPoints(ctx)
 	if err != nil {
 		s.sendSysMessage("Arena point distribution failed.")
 		return true

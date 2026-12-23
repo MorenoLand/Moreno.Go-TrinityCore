@@ -3,7 +3,6 @@ package world
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -130,7 +129,7 @@ type eotsTowerState struct {
 }
 
 type eotsBattlegroundState struct {
-	mu                  sync.Mutex
+	mu                  bgMutex
 	MapID               uint32
 	AllianceResources   uint32
 	HordeResources      uint32
@@ -553,7 +552,7 @@ func (s *Server) handleEOTSGameObjectUse(ctx context.Context, sess *session, gui
 func (s *Server) captureEOTSFlag(eots *eotsBattlegroundState, sess *session, team uint32) {
 	// BattlegroundEY::UpdatePlayerScore(SCORE_FLAG_CAPTURES)
 	// (BattlegroundEY.cpp:825-827) -> EY_OBJECTIVE_CAPTURE_FLAG (183).
-	s.creditBGObjectiveCapture(sess.playerGUID, EOTSObjectiveCaptureFlag)
+	eots.mu.later(func() { s.creditBGObjectiveCapture(sess.playerGUID, EOTSObjectiveCaptureFlag) })
 	s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.FlagCaptures++ })
 	sess.removeAura(EOTSSpellNetherstormFlag)
 	// Reference: BattlegroundEY::EventPlayerCapturedFlag
@@ -999,8 +998,7 @@ func (s *Server) addEOTSResources(eots *eotsBattlegroundState, team uint32, poin
 				eots.FlagReturnTimer.Stop()
 				eots.FlagReturnTimer = nil
 			}
-			s.announceEOTSVictory(eots.MapID, team)
-			s.triggerBGEvent(eots.MapID, scripting.BGEventOnEnd, team)
+			s.announceEOTSVictory(eots, team)
 		}
 	}
 	s.broadcastWorldState(eots.MapID, wsID, *resources)
@@ -1077,7 +1075,8 @@ func (s *Server) updateEOTSBattles(now time.Time) {
 	}
 }
 
-func (s *Server) announceEOTSVictory(mapID uint32, winningTeam uint32) {
+func (s *Server) announceEOTSVictory(eots *eotsBattlegroundState, winningTeam uint32) {
+	mapID := eots.MapID
 	teamName := "Alliance"
 	if winningTeam == 1 {
 		teamName = "Horde"
@@ -1090,8 +1089,7 @@ func (s *Server) announceEOTSVictory(mapID uint32, winningTeam uint32) {
 	s.rewardBGEndHonor(mapID, winningTeam, 1)
 	s.rewardBGEndHonor(mapID, 0, 1)
 	s.rewardBGEndHonor(mapID, 1, 1)
-	bgStatsID := s.creditBattlegroundWin(mapID, winningTeam)
-	s.endBattlegroundRoster(mapID, 7, bgStatsID, winningTeam)
+	s.endBattlegroundLater(&eots.mu, mapID, 7, winningTeam)
 }
 
 func (s *Server) getEOTSFlagCarriers(mapID uint32) []*session {

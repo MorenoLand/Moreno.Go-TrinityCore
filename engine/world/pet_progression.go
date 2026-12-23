@@ -3,8 +3,6 @@ package world
 import (
 	"context"
 	"math"
-
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 func PetLevelForOwner(petType uint8, petLevel, ownerLevel uint32) uint32 {
@@ -766,159 +764,26 @@ func (s *session) updatePetLevelSpells(ctx context.Context, petID, entry, oldLev
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || petID == 0 || oldLevel == newLevel {
 		return
 	}
-	cdb := s.server.CharactersStore.DB
-	type rankSwap struct {
-		oldSpell, newSpell uint32
-		inheritedActive    uint8
-	}
-	var swaps []rankSwap
-	var unlearned []uint32
-	oldActive := make(map[uint32]uint8)
-	for _, chain := range getPetSpellChains(entry) {
-		var oldRank, newRank *petSpellRank
-		for i := range chain {
-			if chain[i].minLevel <= oldLevel {
-				oldRank = &chain[i]
-			}
-			if chain[i].minLevel <= newLevel {
-				newRank = &chain[i]
-			}
-		}
-		if oldRank != nil && (newRank == nil || oldRank.spellID != newRank.spellID) {
-			// Capture the old rank's live active state before the row is
-			// deleted: the replacing rank inherits it (Pet.cpp:1432).
-			var rowActive int64 = -1
-			if err := cdb.QueryRowContext(ctx, "SELECT active FROM pet_spell WHERE guid = ? AND spell = ?", petID, oldRank.spellID).Scan(&rowActive); err == nil {
-				// pet_spell.active is the ActiveStates byte
-				// (Pet.cpp:1194-1196); inherit it verbatim, not as
-				// a 0/1 boolean (ACT_DISABLED 0x81 is nonzero).
-				oldActive[oldRank.spellID] = petSpellActiveByte(uint8(rowActive))
-			}
-			if _, err := cdb.ExecContext(ctx, "DELETE FROM pet_spell WHERE guid = ? AND spell = ?", petID, oldRank.spellID); err != nil {
-				s.debug("pet rank removal failed", "account", s.accountName, "petID", petID, "spell", oldRank.spellID, "error", err)
-			}
-			if notify {
-				unlearn := protocol.NewBuffer(4)
-				unlearn.WriteU32(oldRank.spellID)
-				_ = s.write(uint16(protocol.OpcodeSMSG_PET_UNLEARNED_SPELL), unlearn.Bytes(), true)
-			}
-			unlearned = append(unlearned, oldRank.spellID)
-		}
-		if newRank != nil && (oldRank == nil || oldRank.spellID != newRank.spellID) {
-			active := uint8(petActionDisabled)
-			if newRank.autocast {
-				active = petActionEnabled
-			}
-			swapped := oldRank != nil && oldRank.spellID != newRank.spellID
-			if swapped {
-				// Pet::addSpell ranked-replacement arm (Pet.cpp:1429-1447):
-				// the new rank inherits the old rank's live active state
-				// instead of resetting to the static autocastable default.
-				if inherited, ok := oldActive[oldRank.spellID]; ok {
-					active = inherited
-				}
-			}
-			if _, err := cdb.ExecContext(ctx, "INSERT OR REPLACE INTO pet_spell (guid, spell, active) VALUES (?, ?, ?)", petID, newRank.spellID, active); err != nil {
-				s.debug("pet rank learn persistence failed", "account", s.accountName, "petID", petID, "spell", newRank.spellID, "error", err)
-			}
-			if notify {
-				learn := protocol.NewBuffer(4)
-				learn.WriteU32(newRank.spellID)
-				_ = s.write(uint16(protocol.OpcodeSMSG_PET_LEARNED_SPELL), learn.Bytes(), true)
-			}
-			oldSpell := uint32(0)
-			if swapped {
-				oldSpell = oldRank.spellID
-			}
-			swaps = append(swaps, rankSwap{oldSpell: oldSpell, newSpell: newRank.spellID, inheritedActive: active})
-		}
-	}
-	// Sync the live motion with the rank changes: C++ unlearnSpell removes
-	// the old rank from the pet's spell book (Pet.cpp:1541-1555) and
-	// removeSpell strips its auras (Pet.cpp:1571), so the engine's known
-	// spell and autocast lists must follow the DB, not keep casting the
-	// replaced rank until the next resummon.
-	if s.player != nil && s.player.PetGUID != 0 && (len(swaps) > 0 || len(unlearned) > 0) {
-		s.server.motionMu.Lock()
-		motion := s.server.findCreatureMotionLocked(s.player.Map, s.player.InstanceID, s.player.PetGUID)
-		var petKey creatureAuraKey
-		if motion != nil && motion.PetID == petID {
-			for _, oldSpell := range unlearned {
-				for j, sp := range motion.Spells {
-					if sp == oldSpell {
-						motion.Spells = append(motion.Spells[:j], motion.Spells[j+1:]...)
-						break
-					}
-				}
-				for j, sp := range motion.AutocastSpells {
-					if sp == oldSpell {
-						motion.AutocastSpells = append(motion.AutocastSpells[:j], motion.AutocastSpells[j+1:]...)
-						break
-					}
-				}
-			}
-			for _, swap := range swaps {
-				known := false
-				for _, sp := range motion.Spells {
-					if sp == swap.newSpell {
-						known = true
-						break
-					}
-				}
-				if !known {
-					motion.Spells = append(motion.Spells, swap.newSpell)
-				}
-				if swap.inheritedActive == petActionEnabled {
-					auto := false
-					for _, sp := range motion.AutocastSpells {
-						if sp == swap.newSpell {
-							auto = true
-							break
-						}
-					}
-					if !auto {
-						motion.AutocastSpells = append(motion.AutocastSpells, swap.newSpell)
-					}
-				}
-			}
-			petKey = creatureAuraKeyForMotion(motion)
-		}
-		s.server.motionMu.Unlock()
-		if petKey.GUID != 0 {
-			for _, oldSpell := range unlearned {
-				s.server.removeCreatureAura(petKey, oldSpell)
-			}
-		}
-	}
-	// CharmInfo::AddSpellToActionBar (Unit.cpp:10053): a ranked
-	// replacement swaps the slot's action to the new rank in place,
-	// keeping the autocast type, and a fresh learn (no old rank, or
-	// no chain slot on the bar) takes the first empty spell-type
-	// slot at ACT_DECIDE. Go's rank swap left the old rank's action
-	// in abdata and never persisted a fresh learn's slot at all.
-	if len(swaps) > 0 && s.server != nil {
-		if slots, ok := s.loadPetActionBar(ctx, cdb, petID, s.playerGUID); ok {
-			changed := false
-			for _, swap := range swaps {
-				if swap.newSpell == 0 {
-					continue
-				}
-				if next, placed := s.addSpellToPetActionBar(slots, swap.newSpell); placed {
-					slots = next
-					changed = true
-				}
-			}
-			if changed {
-				savePetActionBar(ctx, cdb, petID, s.playerGUID, slots)
-			}
-		}
-	}
+	book := s.initPetLevelSpells(ctx, petID, entry, newLevel)
 	if notify {
-		if petType == 1 {
-			s.sendTalentsInfo(true)
-		}
-		s.sendPetSpells(ctx, petID, entry, 1)
+		book.sendEvents()
 	}
+	book.syncLive(ctx)
+	if !notify {
+		return
+	}
+	if petType == 1 {
+		s.sendTalentsInfo(true)
+	}
+	react := uint8(1)
+	if s.player != nil {
+		if motion := s.controlledPetMotion(s.player.PetGUID); motion != nil {
+			s.server.motionMu.Lock()
+			react = motion.PetReact
+			s.server.motionMu.Unlock()
+		}
+	}
+	s.sendPetSpells(ctx, petID, entry, react)
 }
 
 func (s *session) giveHunterPetXP(ctx context.Context, earnedXP uint32) {

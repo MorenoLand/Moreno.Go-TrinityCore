@@ -966,6 +966,14 @@ func (s *Server) getPrevSpellInChain(spellID uint32) uint32 {
 	s.nextSpellInChain = make(map[uint32]uint32)
 	s.firstSpellInChain = make(map[uint32]uint32)
 	s.spellChainLoaded = true
+	for _, chain := range s.talentRankChains() {
+		for i, id := range chain {
+			s.firstSpellInChain[id] = chain[0]
+			if i > 0 {
+				s.prevSpellInChain[id], s.nextSpellInChain[chain[i-1]] = chain[i-1], id
+			}
+		}
+	}
 	if s.WorldStore != nil && s.WorldStore.DB != nil {
 		rows, err := s.WorldStore.DB.Query(`SELECT r2.spell_id, r1.spell_id
 			FROM spell_ranks AS r1
@@ -992,6 +1000,18 @@ func (s *Server) getPrevSpellInChain(spellID uint32) uint32 {
 		}
 	}
 	return s.prevSpellInChain[spellID]
+}
+
+// talentRankChains is the Talent.dbc half of the spell rank chains; spell_ranks rows load over it (SpellMgr::LoadSpellRanks, SpellMgr.cpp:860-975).
+func (s *Server) talentRankChains() [][]uint32 {
+	if s.Data == nil {
+		return nil
+	}
+	chains, err := s.Data.TalentRanks()
+	if err != nil && s.Logger != nil {
+		s.Logger.Error("talent rank chains", "error", err)
+	}
+	return chains
 }
 
 // getNextSpellInChain mirrors SpellMgr::GetNextSpellInChain (SpellMgr.h):

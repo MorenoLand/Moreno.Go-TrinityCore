@@ -166,6 +166,9 @@ func (s *Server) petSpellCooldownReady(motion *creatureMotion, spell wotlk.Spell
 	if s == nil || motion == nil {
 		return true
 	}
+	if creatureSchoolLocked(motion, spell) {
+		return false
+	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	// Prune before reading: C++'s per-tick Update (SpellHistory.cpp:141-158

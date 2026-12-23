@@ -449,7 +449,7 @@ func (s *Server) creatureFormDisplayID(m *creatureMotion, form uint8, spellID ui
 	}
 	if master, race := s.npcBotMasterForMotion(m); master != nil {
 		s.motionMu.Lock()
-		male := m.DisplayGender == 0
+		male := s.motionGender(m) == 0
 		s.motionMu.Unlock()
 		if modelID, ok := formModelTable(race, master.player.HairColor, master.player.Skin, male, form); ok {
 			return modelID
@@ -603,21 +603,7 @@ const powerEnergy = 3 // POWER_ENERGY (SharedDefines.h power enum)
 // druid roars (family flags[0] & 0x8), and the Stoneclaw Totem effect (5729).
 // Unit::RemoveAurasByShapeShift consults it through HasAttribute.
 func spellHasCuAuraCC(spell wotlk.Spell) bool {
-	for _, effect := range spell.Effects {
-		switch effect.Aura {
-		case spellAuraModPossess, spellAuraModConfuse, spellAuraCharm, spellAuraAoeCharm, spellAuraModFear, spellAuraModStun:
-			return true
-		}
-	}
-	switch spell.SpellFamilyName {
-	case spellFamilyWarrior:
-		return spell.SpellFamilyFlags[0]&0x20000 != 0 // Shout / Piercing Howl
-	case spellFamilyDruid:
-		return spell.SpellFamilyFlags[0]&0x8 != 0 // Roar
-	case spellFamilyGeneric:
-		return spell.ID == 5729 // Stoneclaw Totem effect
-	}
-	return false
+	return spell.AttributesCu&spellAttr0CUAuraCC != 0
 }
 
 // removeAurasByShapeShift mirrors Unit::RemoveAurasByShapeShift

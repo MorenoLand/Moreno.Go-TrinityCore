@@ -2,9 +2,8 @@ package world
 
 import (
 	"context"
-	"fmt"
-	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -33,12 +32,9 @@ import (
 // the closer; unassign requires the invoker's security to cover the
 // assignee's; escalate only works on unassigned, non-escalated tickets.
 // `togglesystem` is native via a new Server.ticketsEnabled flag that gates
-// ticket creation (tickets.go). LANG texts are inlined from the TDB enUS
-// recall (no in-tree trinity_string seed).
+// ticket creation (tickets.go). Texts come from trinity_string.
 //
-// Documented no-bridge/deltas: GmTicket::FormatMessageString is rendered as
-// a compact one-line summary rather than the multi-line C++ layout;
-// comment/response text joins the tokenized args with single spaces (C++
+// Documented no-bridge/deltas: comment/response text joins the tokenized args with single spaces (C++
 // takes the raw rest-of-line via strtok, so leading/multiple spaces are not
 // preserved — the framework tokenizes before the handler runs). The
 // submitter packets ARE bridged: close/delete send SMSG_GMTICKET_DELETETICKET,
@@ -119,19 +115,40 @@ func (s *session) ticketAssignedName(ctx context.Context, guid uint64) string {
 	return name
 }
 
-// ticketFormat mirrors GmTicket::FormatMessageString for the list views.
-func (s *session) ticketFormat(ctx context.Context, t *gmTicketRow) string {
-	assigned := s.ticketAssignedName(ctx, t.assignedTo)
-	status := "open"
-	// IsClosed() is type-based (TicketMgr.h:97), not closedBy-based: a
-	// character-deleted ticket (type 2, CharacterDatabase.cpp:328) has closedBy 0
-	// and still counts as closed.
-	if t.ticketType != 0 {
-		status = "closed"
-	} else if t.completed {
-		status = "completed"
+// ticketFormat is GmTicket::FormatMessageString(handler, detailed) (TicketMgr.cpp:176-201).
+func (s *session) ticketFormat(ctx context.Context, t *gmTicketRow, detailed bool) string {
+	now := time.Now().Unix()
+	text := s.server.trinityString(ctx, 2017, t.id) + s.server.trinityString(ctx, 2018, t.name)
+	text += s.server.trinityString(ctx, 2025, secsToTimeStringShort(uint64(max(now-t.createTime, 0))))
+	text += s.server.trinityString(ctx, 2019, secsToTimeStringShort(uint64(max(now-t.lastModifiedTime, 0))))
+	if name := s.ticketAssignedName(ctx, t.assignedTo); name != "" {
+		text += s.server.trinityString(ctx, 2020, name)
 	}
-	return fmt.Sprintf("Ticket %d (%s) by %s: %s [assigned: %s]", t.id, status, t.name, t.description, assigned)
+	if detailed {
+		text += s.server.trinityString(ctx, 2022, t.description)
+		if t.comment != "" {
+			text += s.server.trinityString(ctx, 2023, t.comment)
+		}
+		if t.response != "" {
+			text += s.server.trinityString(ctx, 2029, t.response)
+		}
+	}
+	return text
+}
+
+// ticketAction is one name line of the GM broadcast form of FormatMessageString.
+type ticketAction struct {
+	entry uint32
+	name  string
+}
+
+// announceTicket sends GmTicket::FormatMessageString(TicketMgr.cpp:203-219) to every online GM.
+func (s *session) announceTicket(ctx context.Context, t *gmTicketRow, suffix string, actions ...ticketAction) {
+	text := s.server.trinityString(ctx, 2017, t.id) + s.server.trinityString(ctx, 2018, t.name)
+	for _, action := range actions {
+		text += s.server.trinityString(ctx, action.entry, action.name)
+	}
+	s.server.sendGlobalGMMessage(ctx, text+suffix)
 }
 
 // handleCmdTicket dispatches the "ticket" root (cs_ticket.cpp:52-72).
@@ -223,7 +240,7 @@ func (s *session) ticketOpenByID(ctx context.Context, args []string, syntax stri
 	// submitter's character was deleted carries type 2 with closedBy 0
 	// (CharacterDatabase.cpp:328), and is closed in C++.
 	if !ok || t.ticketType != 0 {
-		s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+		s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		return nil, false
 	}
 	return t, true
@@ -286,15 +303,15 @@ func (s *session) handleTicketAssign(ctx context.Context, args []string) bool {
 		}
 	}
 	if !canAssign {
-		s.sendSysMessage("Target must exist and have administrative rights.") // LANG_COMMAND_TICKETASSIGNERROR_A 2012
+		s.sendSysMessage(s.server.trinityString(ctx, 2012))
 		return true
 	}
 	if t.assignedTo == targetGuid {
-		s.sendSysMessage(fmt.Sprintf("Ticket %d is already assigned to that player.", t.id)) // LANG_COMMAND_TICKETASSIGNERROR_B 2013
+		s.sendSysMessage(s.server.trinityString(ctx, 2013, t.id))
 		return true
 	}
 	if s.ticketAssignedNotTo(t) {
-		s.sendSysMessage(fmt.Sprintf("Ticket %d is already assigned.", t.id)) // LANG_COMMAND_TICKETALREADYASSIGNED 2007
+		s.sendSysMessage(s.server.trinityString(ctx, 2007, t.id))
 		return true
 	}
 	t.assignedTo = targetGuid
@@ -312,7 +329,7 @@ func (s *session) handleTicketAssign(ctx context.Context, args []string) bool {
 	}
 	s.saveGMTicket(ctx, t)
 	s.noteTicketsChanged()
-	s.server.sendGlobalGMMessage(ctx, fmt.Sprintf("Ticket %d assigned to %s.", t.id, targetName))
+	s.announceTicket(ctx, t, "", ticketAction{2020, targetName})
 	return true
 }
 
@@ -327,12 +344,12 @@ func (s *session) handleTicketClose(ctx context.Context, args []string) bool {
 	t, ok := s.ticketOpenByID(ctx, args, "Syntax: .ticket close <id>")
 	if !ok || t.completed {
 		if ok {
-			s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+			s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		}
 		return true
 	}
 	if s.ticketAssignedNotTo(t) {
-		s.sendSysMessage(fmt.Sprintf("You cannot close ticket %d.", t.id)) // LANG_COMMAND_TICKETCANNOTCLOSE 2016
+		s.sendSysMessage(s.server.trinityString(ctx, 2016, t.id))
 		return true
 	}
 	// ResolveAndCloseTicket (TicketMgr.cpp:393-404): SetClosedBy also
@@ -347,7 +364,7 @@ func (s *session) handleTicketClose(ctx context.Context, args []string) bool {
 	// cs_ticket.cpp:163-168: the online submitter is told the ticket is
 	// gone (SMSG_GMTICKET_DELETETICKET, GMTICKET_RESPONSE_TICKET_DELETED).
 	s.sendTicketDeletedToSubmitter(t)
-	s.server.sendGlobalGMMessage(ctx, fmt.Sprintf("Ticket %d closed.", t.id))
+	s.announceTicket(ctx, t, "", ticketAction{2003, s.player.Name})
 	return true
 }
 
@@ -356,7 +373,7 @@ func (s *session) handleTicketClosedList(ctx context.Context) bool {
 	if !s.commandAllowed(ctx, permissionCommandTicketClosedlist) {
 		return false
 	}
-	s.ticketListQuery(ctx, "type <> 0", "Closed tickets:")
+	s.ticketListQuery(ctx, "type <> 0", 2011, false)
 	return true
 }
 
@@ -373,13 +390,17 @@ func (s *session) handleTicketComment(ctx context.Context, args []string) bool {
 		return true
 	}
 	if s.ticketAssignedNotTo(t) {
-		s.sendSysMessage(fmt.Sprintf("Ticket %d is already assigned.", t.id)) // LANG_COMMAND_TICKETALREADYASSIGNED 2007
+		s.sendSysMessage(s.server.trinityString(ctx, 2007, t.id))
 		return true
 	}
 	t.comment = strings.Join(args[1:], " ")
 	s.saveGMTicket(ctx, t)
 	s.noteTicketsChanged()
-	s.server.sendGlobalGMMessage(ctx, fmt.Sprintf("%s added comment to ticket %d: %s", s.player.Name, t.id, t.comment)) // LANG_COMMAND_TICKETLISTADDCOMMENT 2024
+	var assigned []ticketAction
+	if name := s.ticketAssignedName(ctx, t.assignedTo); name != "" {
+		assigned = append(assigned, ticketAction{2020, name})
+	}
+	s.announceTicket(ctx, t, s.server.trinityString(ctx, 2024, s.player.Name, t.comment), assigned...)
 	return true
 }
 
@@ -394,13 +415,13 @@ func (s *session) handleTicketComplete(ctx context.Context, args []string) bool 
 	t, ok := s.ticketOpenByID(ctx, args, "Syntax: .ticket complete <id> [response]")
 	if !ok || t.completed {
 		if ok {
-			s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+			s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		}
 		return true
 	}
 	if len(args) > 1 {
 		if s.ticketAssignedNotTo(t) {
-			s.sendSysMessage(fmt.Sprintf("Ticket %d is already assigned.", t.id)) // LANG_COMMAND_TICKETALREADYASSIGNED 2007
+			s.sendSysMessage(s.server.trinityString(ctx, 2007, t.id))
 			return true
 		}
 		t.response += strings.Join(args[1:], " ")
@@ -417,7 +438,7 @@ func (s *session) handleTicketComplete(ctx context.Context, args []string) bool 
 	}
 	s.saveGMTicket(ctx, t)
 	s.noteTicketsChanged()
-	s.server.sendGlobalGMMessage(ctx, fmt.Sprintf("Ticket %d completed.", t.id))
+	s.announceTicket(ctx, t, "", ticketAction{2030, s.player.Name})
 	return true
 }
 
@@ -431,15 +452,16 @@ func (s *session) handleTicketDelete(ctx context.Context, args []string) bool {
 	}
 	t, ok := s.loadGMTicket(ctx, uint32(cAtoi(args[0])))
 	if !ok {
-		s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+		s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		return true
 	}
 	// IsClosed() is type-based (TicketMgr.h:97): a character-deleted
 	// ticket (type 2) is closed even though closedBy is 0.
 	if t.ticketType == 0 {
-		s.sendSysMessage("Close the ticket first.") // LANG_COMMAND_TICKETCLOSEFIRST 2006
+		s.sendSysMessage(s.server.trinityString(ctx, 2006))
 		return true
 	}
+	s.announceTicket(ctx, t, "", ticketAction{2004, s.player.Name})
 	// cs_ticket.cpp:296-301: the online submitter is told the ticket is
 	// gone (SMSG_GMTICKET_DELETETICKET, GMTICKET_RESPONSE_TICKET_DELETED).
 	s.sendTicketDeletedToSubmitter(t)
@@ -447,7 +469,6 @@ func (s *session) handleTicketDelete(ctx context.Context, args []string) bool {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM gm_ticket WHERE id = ?", t.id)
 	}
 	s.noteTicketsChanged()
-	s.server.sendGlobalGMMessage(ctx, fmt.Sprintf("Ticket %d deleted.", t.id))
 	return true
 }
 
@@ -462,7 +483,7 @@ func (s *session) handleTicketEscalate(ctx context.Context, args []string) bool 
 	t, ok := s.ticketOpenByID(ctx, args, "Syntax: .ticket escalate <id>")
 	if !ok || t.completed || t.escalated != 0 { // != TICKET_UNASSIGNED (TicketMgr.h:60)
 		if ok {
-			s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+			s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		}
 		return true
 	}
@@ -487,12 +508,12 @@ func (s *session) handleTicketEscalatedList(ctx context.Context) bool {
 	if !s.commandAllowed(ctx, permissionCommandTicketEscalatedlist) {
 		return false
 	}
-	s.ticketListQuery(ctx, "escalated = 2 AND type = 0", "Escalated tickets:") // TICKET_IN_ESCALATION_QUEUE (TicketMgr.h:62)
+	s.ticketListQuery(ctx, "escalated = 2 AND type = 0", 2026, false) // TICKET_IN_ESCALATION_QUEUE (TicketMgr.h:62)
 	return true
 }
 
-// ticketListQuery prints open/closed/escalated ticket lists.
-func (s *session) ticketListQuery(ctx context.Context, where, header string) {
+// ticketListQuery prints one ticket list under its header text (TicketMgr.cpp:421-444).
+func (s *session) ticketListQuery(ctx context.Context, where string, header uint32, onlineOnly bool) {
 	cdb := s.server.CharactersStore.DB
 	if cdb == nil {
 		return
@@ -501,21 +522,19 @@ func (s *session) ticketListQuery(ctx context.Context, where, header string) {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
-	s.sendSysMessage(header)
-	empty := true
+	var ids []uint32
 	for rows.Next() {
 		var id uint32
-		if err := rows.Scan(&id); err != nil {
-			continue
-		}
-		if t, ok := s.loadGMTicket(ctx, id); ok {
-			s.sendSysMessage(s.ticketFormat(ctx, t))
-			empty = false
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
 		}
 	}
-	if empty {
-		s.sendSysMessage("Empty") // LANG_TICKET_LIST_EMPTY 2030-ish
+	_ = rows.Close()
+	s.sendSysMessage(s.server.trinityString(ctx, header))
+	for _, id := range ids {
+		if t, ok := s.loadGMTicket(ctx, id); ok && (!onlineOnly || s.server.playerSessionForGUID(t.playerGuid) != nil) {
+			s.sendSysMessage(s.ticketFormat(ctx, t, false))
+		}
 	}
 }
 
@@ -529,53 +548,13 @@ func (s *session) handleTicketList(ctx context.Context, onlineOnly bool) bool {
 	if !s.commandAllowed(ctx, perm) {
 		return false
 	}
-	if !onlineOnly {
-		// TicketMgr::ShowList (TicketMgr.cpp:421): !IsClosed() && !IsCompleted().
-		s.ticketListQuery(ctx, "type = 0 AND completed = 0", "Open tickets:")
-		return true
+	header := uint32(2009)
+	if onlineOnly {
+		header = 2010
 	}
-	// Restrict to tickets whose submitter is online.
-	s.server.sessionsMu.RLock()
-	var guids []uint64
-	for sess := range s.server.sessions {
-		if sess.player != nil && sess.worldReady.Load() {
-			guids = append(guids, sess.playerGUID)
-		}
-	}
-	s.server.sessionsMu.RUnlock()
-	s.ticketListQueryOnline(ctx, guids, "Tickets from online players:")
+	// TicketMgr::ShowList (TicketMgr.cpp:421): !IsClosed() && !IsCompleted().
+	s.ticketListQuery(ctx, "type = 0 AND completed = 0", header, onlineOnly)
 	return true
-}
-
-// ticketListQueryOnline lists open tickets for the given player guids.
-func (s *session) ticketListQueryOnline(ctx context.Context, guids []uint64, header string) {
-	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
-		return
-	}
-	s.sendSysMessage(header)
-	// ShowList (TicketMgr.cpp:421-428) walks the id-ordered ticket map;
-	// the online sessions iterate in map order, so collect the ids and
-	// print them id-ascending like C++.
-	var ids []uint32
-	for _, g := range guids {
-		var id uint32
-		if err := cdb.QueryRowContext(ctx, "SELECT id FROM gm_ticket WHERE playerGuid = ? AND type = 0 AND completed = 0 LIMIT 1", g).Scan(&id); err != nil {
-			continue
-		}
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	empty := true
-	for _, id := range ids {
-		if t, ok := s.loadGMTicket(ctx, id); ok {
-			s.sendSysMessage(s.ticketFormat(ctx, t))
-			empty = false
-		}
-	}
-	if empty {
-		s.sendSysMessage("Empty")
-	}
 }
 
 // handleTicketReset mirrors HandleGMTicketResetCommand (cs_ticket.cpp:343).
@@ -592,11 +571,11 @@ func (s *session) handleTicketReset(ctx context.Context) bool {
 	// so character-deleted tickets (type 2) do not block the reset.
 	_ = cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM gm_ticket WHERE type = 0").Scan(&openCount)
 	if openCount > 0 {
-		s.sendSysMessage("There are pending tickets.") // LANG_COMMAND_TICKETPENDING 2027
+		s.sendSysMessage(s.server.trinityString(ctx, 2027))
 		return true
 	}
 	_, _ = cdb.ExecContext(ctx, "DELETE FROM gm_ticket")
-	s.sendSysMessage("Tickets reset.") // LANG_COMMAND_TICKETRESET 2028
+	s.sendSysMessage(s.server.trinityString(ctx, 2028))
 	return true
 }
 
@@ -608,9 +587,9 @@ func (s *session) handleTicketToggleSystem(ctx context.Context) bool {
 	enabled := !s.server.ticketsEnabled.Load()
 	s.server.ticketsEnabled.Store(enabled)
 	if enabled {
-		s.sendSysMessage("Ticket system enabled.") // LANG_ALLOW_TICKETS 1134
+		s.sendSysMessage(s.server.trinityString(ctx, 1134))
 	} else {
-		s.sendSysMessage("Ticket system disabled.") // LANG_DISALLOW_TICKETS 1135
+		s.sendSysMessage(s.server.trinityString(ctx, 1135))
 	}
 	return true
 }
@@ -628,7 +607,7 @@ func (s *session) handleTicketUnassign(ctx context.Context, args []string) bool 
 		return true
 	}
 	if t.assignedTo == 0 {
-		s.sendSysMessage(fmt.Sprintf("Ticket %d is not assigned.", t.id)) // LANG_COMMAND_TICKETNOTASSIGNED 2014
+		s.sendSysMessage(s.server.trinityString(ctx, 2014, t.id))
 		return true
 	}
 	// The invoker's security must cover the assignee's (cs_ticket.cpp:390).
@@ -643,7 +622,7 @@ func (s *session) handleTicketUnassign(ctx context.Context, args []string) bool 
 		assigneeSec = s.accountSecurityLevel(ctx, accountID)
 	}
 	if assigneeSec > s.security {
-		s.sendSysMessage("You cannot unassign a ticket assigned to a higher security level.") // LANG_COMMAND_TICKETUNASSIGNSECURITY 2015
+		s.sendSysMessage(s.server.trinityString(ctx, 2015))
 		return true
 	}
 	assignedName := s.ticketAssignedName(ctx, t.assignedTo)
@@ -660,7 +639,7 @@ func (s *session) handleTicketUnassign(ctx context.Context, args []string) bool 
 	}
 	s.saveGMTicket(ctx, t)
 	s.noteTicketsChanged()
-	s.server.sendGlobalGMMessage(ctx, fmt.Sprintf("Ticket %d unassigned from %s.", t.id, assignedName))
+	s.announceTicket(ctx, t, "", ticketAction{2020, assignedName}, ticketAction{2021, s.player.Name})
 	return true
 }
 
@@ -675,25 +654,13 @@ func (s *session) handleTicketViewID(ctx context.Context, args []string) bool {
 	t, ok := s.loadGMTicket(ctx, uint32(cAtoi(args[0])))
 	// IsClosed() is type-based (TicketMgr.h:97).
 	if !ok || t.ticketType != 0 || t.completed {
-		s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+		s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		return true
 	}
 	t.viewed = true
 	s.saveGMTicket(ctx, t)
-	s.sendSysMessage(s.ticketFormat(ctx, t))
-	s.ticketShowDetail(t)
+	s.sendSysMessage(s.ticketFormat(ctx, t, true))
 	return true
-}
-
-// ticketShowDetail prints the comment/response legs of the C++ detailed
-// view (FormatMessageString), which the one-line summary omits.
-func (s *session) ticketShowDetail(t *gmTicketRow) {
-	if t.comment != "" {
-		s.sendSysMessage(fmt.Sprintf("Comment: %s", t.comment))
-	}
-	if t.response != "" {
-		s.sendSysMessage(fmt.Sprintf("Response: %s", t.response))
-	}
 }
 
 // handleTicketViewName mirrors HandleGMTicketGetByNameCommand (cs_ticket.cpp:447).
@@ -725,18 +692,17 @@ func (s *session) handleTicketViewName(ctx context.Context, args []string) bool 
 	// !IsClosed() ticket: type-based, not closedBy-based.
 	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil ||
 		s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT id FROM gm_ticket WHERE playerGuid = ? AND type = 0 ORDER BY id ASC LIMIT 1", guid).Scan(&id) != nil {
-		s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+		s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		return true
 	}
 	t, ok := s.loadGMTicket(ctx, id)
 	if !ok {
-		s.sendSysMessage("Ticket does not exist.") // LANG_COMMAND_TICKETNOTEXIST 2005
+		s.sendSysMessage(s.server.trinityString(ctx, 2005))
 		return true
 	}
 	t.viewed = true
 	s.saveGMTicket(ctx, t)
-	s.sendSysMessage(s.ticketFormat(ctx, t))
-	s.ticketShowDetail(t)
+	s.sendSysMessage(s.ticketFormat(ctx, t, true))
 	return true
 }
 
@@ -787,7 +753,7 @@ func (s *session) handleTicketResponse(ctx context.Context, args []string) bool 
 		return true
 	}
 	if s.ticketAssignedNotTo(t) {
-		s.sendSysMessage(fmt.Sprintf("Ticket %d is already assigned.", t.id)) // LANG_COMMAND_TICKETALREADYASSIGNED 2007
+		s.sendSysMessage(s.server.trinityString(ctx, 2007, t.id))
 		return true
 	}
 	t.response += strings.Join(rest[1:], " ")

@@ -1558,10 +1558,27 @@ func isProcTriggerAuraType(auraType uint32) bool {
 	switch auraType {
 	case spellAuraDummy, spellAuraProcTriggerSpell, spellAuraProcTriggerDamage, spellAuraProcTriggerSpellWithValue,
 		spellAuraRaidProcFromCharge, spellAuraRaidProcFromChargeWithValue, spellAuraAddFlatModifier, spellAuraAddPctModifier, spellAuraOverrideClassScripts,
-		spellAuraModSpellCritChance, spellAuraModMeleeHaste:
+		spellAuraModSpellCritChance, spellAuraModMeleeHaste,
+		10, 11, 13, 14, 16, 18, 22, 40, 51, 52, 54, 65, 72, 73, 79, 87, 99, 111, 139, 166, 184, 221, 262: // charge-dropping auras without a HandleProc arm (SpellMgr.cpp:1689-1723)
 		return true
 	}
 	return false
+}
+
+// procAuraSpellTypeMask mirrors the spellTypeMask table (SpellMgr.cpp:1737-1743).
+func procAuraSpellTypeMask(auraType uint32) uint32 {
+	switch auraType {
+	case spellAuraModStealth:
+		return procSpellTypeDamage | procSpellTypeNoDmgHeal
+	case spellAuraModInvisibility:
+		return procSpellTypeDamage
+	}
+	return procSpellTypeMaskAll
+}
+
+// procAuraCastsTrigger reports the aura types whose HandleProc arm casts the effect's trigger spell (SpellAuraEffects.cpp:1030-1036).
+func procAuraCastsTrigger(auraType uint32) bool {
+	return auraType == spellAuraDummy || auraType == spellAuraProcTriggerSpell || auraType == spellAuraProcTriggerSpellWithValue
 }
 
 // scriptProcCast describes one AuraScript proc arm the generic trigger-spell
@@ -2205,6 +2222,7 @@ func (s *Server) serverSpellProcEntryFor(auraSpellID uint32) (entry spellProcEnt
 			continue
 		}
 		hasTrigger = true
+		entry.SpellTypeMask |= procAuraSpellTypeMask(eff.Aura)
 		if eff.Aura == spellAuraProcTriggerSpell || eff.Aura == spellAuraProcTriggerDamage {
 			hasTriggerSpellOrDamage = true
 		}
@@ -2219,7 +2237,6 @@ func (s *Server) serverSpellProcEntryFor(auraSpellID uint32) (entry spellProcEnt
 	if entry.SpellFamilyMask != [3]uint32{} {
 		entry.SpellFamilyName = spell.SpellFamilyName
 	}
-	entry.SpellTypeMask = procSpellTypeMaskAll
 	entry.SpellPhaseMask = procSpellPhaseHit
 	entry.Chance = float32(spell.ProcChance)
 	entry.Charges = spell.ProcCharges
@@ -4396,7 +4413,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 		if len(eligible) == 0 {
 			continue
 		}
-		if !s.rollAuraProcChance(entry, auraSpell, ev) {
+		if !s.auraProcAllowed(ctx, auraSpell, ev, procActionTargetGUID(ev.actorGUID, s.playerGUID, triggerTargetGUID)) || !s.rollAuraProcChance(entry, auraSpell, ev) {
 			continue
 		}
 		// C++ PrepareProcToTrigger (SpellAuras.cpp:2032): a charge is taken
@@ -6038,7 +6055,7 @@ func (s *session) procAuraTriggerLoopFiltered(ctx context.Context, triggerTarget
 				s.procRaidProcFromCharge(ctx, aura, auraSpell, eff, i)
 				continue
 			}
-			if eff.TriggerSpell == 0 {
+			if eff.TriggerSpell == 0 || !procAuraCastsTrigger(eff.Aura) {
 				// C++ HandleProcTriggerSpellAuraProc warns and returns when
 				// the effect carries no triggered spell (SpellAuraEffects.cpp:5654-5661).
 				continue

@@ -47,7 +47,7 @@ func (s *session) resetDuelSpellCooldowns(onStart bool) {
 	s.playerStateMu.RLock()
 	cooldowns := append([]spellCooldown(nil), s.player.Cooldowns...)
 	s.playerStateMu.RUnlock()
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 	const tenMinutesMs = int64(10 * 60 * 1000)
 	for _, cd := range cooldowns {
 		spell, found, err := data.Spell(cd.Spell)
@@ -57,16 +57,15 @@ func (s *session) resetDuelSpellCooldowns(onStart bool) {
 		if cd.OnHold {
 			continue
 		}
-		remainingMs := (cd.End - now) * 1000
+		remainingMs := cd.End - now
 		if remainingMs <= 0 {
 			continue
 		}
 		// duel_reset.cpp:86-93: ApplySpellMod(SPELLMOD_COOLDOWN) folds over
 		// the total (and, unless ATTR6_IGNORE_CATEGORY_COOLDOWN_MODS, the
-		// category), and SPELL_AURA_MOD_COOLDOWN adds to the caster's own
-		// spells — the same fold as the cast path (spells.go:8987-9005).
+		// category), and SPELL_AURA_MOD_COOLDOWN adds to the total.
 		totalMs := int64(s.applySpellMod(spell, spellModCooldown, int32(spell.RecoveryTime)))
-		if auraMod := s.totalAuraModifier(spellAuraModCooldown); auraMod != 0 && playerHasSpell(s.player, cd.Spell) {
+		if auraMod := s.totalAuraModifier(spellAuraModCooldown); auraMod != 0 {
 			totalMs += int64(auraMod) * 1000
 		}
 		categoryMs := int64(spell.CategoryRecoveryTime)
@@ -76,22 +75,14 @@ func (s *session) resetDuelSpellCooldowns(onStart bool) {
 		if totalMs >= tenMinutesMs || categoryMs >= tenMinutesMs || remainingMs >= tenMinutesMs {
 			continue
 		}
-		if onStart {
-			if totalMs-remainingMs <= 30*1000 {
-				continue
-			}
-			if categoryMs-remainingMs <= 30*1000 {
-				continue
-			}
+		// The elapsed time is unsigned in C++, so a cooldown kind the spell lacks (0 - remaining) wraps and passes.
+		if onStart && (uint32(totalMs)-uint32(remainingMs) <= 30*1000 || uint32(categoryMs)-uint32(remainingMs) <= 30*1000) {
+			continue
 		}
 		s.clearPlayerCooldown(cd.Spell)
 	}
 	if motion := s.controlledPetMotion(s.player.PetGUID); motion != nil {
-		s.server.motionMu.Lock()
-		motion.SpellCooldowns = make(map[uint32]time.Time)
-		motion.SpellCooldownCategories = make(map[uint32]uint32)
-		motion.SpellCooldownCategoryEnds = make(map[uint32]time.Time)
-		s.server.motionMu.Unlock()
+		clearCreatureCooldowns(s, motion)
 	}
 }
 
@@ -105,10 +96,10 @@ func (s *session) resetDuelSpellCooldowns(onStart bool) {
 // neither it nor the live entry is onHold — a live onHold entry stays,
 // and a saved onHold entry restores nothing. Live entries with no saved
 // counterpart stay (the merge only overwrites); ResetSpellCooldowns(false)
-// already cleared the short live ones before this runs. The final list
-// is spell-id ordered (C++ _spellCooldowns is a std::map) so the
-// last-row category holder reads deterministically. Category cooldowns
-// are not preserved (SpellHistory.cpp:690). The client gets the restored
+// already cleared the short live ones before this runs. Category cooldowns
+// are not preserved (SpellHistory.cpp:690): entries with no live
+// counterpart return without a category block, ahead of the live ones so
+// the last row stays the category holder. The client gets the restored
 // durations in one SMSG_SPELL_COOLDOWN (BuildCooldownPacket,
 // SPELL_COOLDOWN_FLAG_INCLUDE_EVENT_COOLDOWNS = 0x2).
 func (s *session) restoreDuelCooldownState() {
@@ -116,7 +107,7 @@ func (s *session) restoreDuelCooldownState() {
 		return
 	}
 	data := s.server.Data
-	now := time.Now().Unix()
+	now := time.Now().UnixMilli()
 	const tenMinutesMs = int64(10 * 60 * 1000)
 	s.playerStateMu.Lock()
 	saved := make(map[uint32]spellCooldown, len(s.duelCooldownsBefore))
@@ -141,25 +132,24 @@ func (s *session) restoreDuelCooldownState() {
 	// Merge: live entries stay unless a saved entry overwrites them; the
 	// onHold gate (SpellHistory.cpp:705-708) keeps a live onHold entry
 	// and restores nothing for a saved onHold entry.
-	restored := live
+	cooldowns := make([]spellCooldown, 0, len(live)+len(saved))
 	for spell, cd := range saved {
-		if cd.OnHold {
-			continue
+		if _, ok := live[spell]; !ok && !cd.OnHold {
+			cd.CategoryEnd = 0
+			cooldowns = append(cooldowns, cd)
 		}
-		if liveCd, ok := live[spell]; ok && liveCd.OnHold {
-			continue
-		}
-		restored[spell] = cd
-	}
-	cooldowns := make([]spellCooldown, 0, len(restored))
-	for _, cd := range restored {
-		cooldowns = append(cooldowns, cd)
 	}
 	sort.Slice(cooldowns, func(i, j int) bool { return cooldowns[i].Spell < cooldowns[j].Spell })
+	for _, cd := range s.player.Cooldowns {
+		if savedCd, ok := saved[cd.Spell]; ok && !cd.OnHold && !savedCd.OnHold {
+			cd = savedCd
+		}
+		cooldowns = append(cooldowns, cd)
+	}
 	s.player.Cooldowns = cooldowns
 	packetCooldowns := make([]spellCooldown, 0, len(cooldowns))
 	for _, cd := range cooldowns {
-		remainingMs := (cd.End - now) * 1000
+		remainingMs := cd.End - now
 		// SpellHistory.cpp:716-720: the client restore skips expired,
 		// over-10-minute and onHold cooldowns.
 		if cd.OnHold || remainingMs <= 0 || remainingMs > tenMinutesMs {
@@ -174,7 +164,7 @@ func (s *session) restoreDuelCooldownState() {
 		buf.WriteU8(0x2) // SPELL_COOLDOWN_FLAG_INCLUDE_EVENT_COOLDOWNS (SpellHistory.h:41)
 		for _, cd := range packetCooldowns {
 			buf.WriteU32(cd.Spell)
-			buf.WriteU32(uint32((cd.End - now) * 1000))
+			buf.WriteU32(uint32(cd.End - now))
 		}
 		_ = s.write(uint16(protocol.OpcodeSMSG_SPELL_COOLDOWN), buf.Bytes(), true)
 	}

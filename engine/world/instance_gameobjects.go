@@ -2252,6 +2252,7 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 	// spell id before despawning, so a same-spell recast never strips or
 	// releases here.
 	s.stripGameObjectOwnerSpell(mapID, instanceID, state.OwnerGUID, state.SpellID)
+	s.despawnDynamicGameObjectInInstance(mapID, instanceID, state.LinkedTrapGUID)
 	// SMSG_FISH_ESCAPED fires only for fishing bobbers, on the uncaught
 	// bite-timeout arm (GameObject.cpp:577-592: FISHINGNODE with the owner
 	// link still live and the catch never handled) — never for other owned

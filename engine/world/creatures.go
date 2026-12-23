@@ -806,9 +806,7 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 			spawn.mountKnown = true
 		}
 		spawn.NativeModel = motion.NativeDisplayID
-		if motion.DisplayGenderKnown {
-			spawn.Gender, spawn.genderKnown = motion.DisplayGender, true
-		}
+		spawn.Gender, spawn.genderKnown = s.motionGender(motion), true
 		if motion.DisplayIDKnown {
 			// A Lua arm overrode the live display model (SetDisplayId): the
 			// spawn must carry the live value, not the DB-template row, or
@@ -841,6 +839,7 @@ func (s *Server) nearbySummonedCreatures(ctx context.Context, state playerState,
 	type sight struct {
 		spawn      creatureSpawn
 		farVisible bool
+		guardian   bool
 	}
 	var summons []sight
 	s.motionMu.Lock()
@@ -848,7 +847,7 @@ func (s *Server) nearbySummonedCreatures(ctx context.Context, state playerState,
 		if motion == nil || !motion.IsTempSummon || (motion.TransportGUID != 0 && motion.VehicleGUID == 0) || (!isGM && max(motion.PhaseMask, 1)&phaseMask == 0) {
 			continue
 		}
-		summons = append(summons, sight{creatureSpawn{GUID: uint32(guid & 0xFFFFFF), RawGUID: guid, Entry: uint32(guid >> 24 & 0xFFFFFF), Map: state.Map, X: motion.X, Y: motion.Y, Z: motion.Z, Orientation: motion.Orientation, HoverHeight: 1, WalkSpeed: motion.BaseWalkRate, RunSpeed: motion.BaseRunRate, AttackTime: motion.AttackTime, PhaseMask: motion.PhaseMask, VisibilityDistanceType: motion.VisibilityDistType}, motion.FarVisible})
+		summons = append(summons, sight{creatureSpawn{GUID: uint32(guid & 0xFFFFFF), RawGUID: guid, Entry: uint32(guid >> 24 & 0xFFFFFF), Map: state.Map, X: motion.X, Y: motion.Y, Z: motion.Z, Orientation: motion.Orientation, HoverHeight: 1, WalkSpeed: motion.BaseWalkRate, RunSpeed: motion.BaseRunRate, AttackTime: motion.AttackTime, PhaseMask: motion.PhaseMask, VisibilityDistanceType: motion.VisibilityDistType, Level: motion.Level, MaxHealth: motion.MaxHealth, Mana: motion.Mana, Model: motion.DisplayID}, motion.FarVisible, isPlainGuardian(motion)})
 	}
 	s.motionMu.Unlock()
 	var spawns []creatureSpawn
@@ -858,7 +857,10 @@ func (s *Server) nearbySummonedCreatures(ctx context.Context, state playerState,
 			continue
 		}
 		stats := s.loadCreatureStats(ctx, spawn.Entry)
-		spawn.Model, spawn.NPCFlags, spawn.Level, spawn.Scale, spawn.Mana, spawn.FlagsExtra, spawn.TypeFlags = stats.Model, stats.NPCFlags, stats.Level, stats.Scale, stats.Mana, stats.FlagsExtra, stats.TypeFlags
+		spawn.NPCFlags, spawn.Scale, spawn.FlagsExtra, spawn.TypeFlags = stats.NPCFlags, stats.Scale, stats.FlagsExtra, stats.TypeFlags
+		if !summon.guardian {
+			spawn.Model, spawn.Level, spawn.Mana, spawn.MaxHealth = stats.Model, stats.Level, stats.Mana, 0
+		}
 		spawns = append(spawns, spawn)
 	}
 	return spawns
@@ -1227,7 +1229,12 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 		// UNIT_FIELD_BYTES_0 class/power bytes (strip-217 SetPowerType
 		// broadcast shape) plus every live power pool, so a non-mana
 		// creature recreates with its real bar instead of mana.
-		values[unitFieldBytes0] = spawn.UnitClass<<8 | uint32(spawn.Gender)<<16 | spawn.PowerType<<24
+		gender := spawn.Gender
+		if !spawn.genderKnown && observer != nil {
+			info, _ := observer.server.modelInfo(spawn.Model)
+			gender = info.Gender
+		}
+		values[unitFieldBytes0] = spawn.UnitClass<<8 | uint32(gender)<<16 | spawn.PowerType<<24
 		for i := 0; i < len(spawn.Powers); i++ {
 			values[unitFieldPower1+i] = spawn.Powers[i]
 			values[unitFieldMaxPower1+i] = spawn.MaxPowers[i]

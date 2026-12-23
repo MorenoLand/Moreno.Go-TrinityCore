@@ -956,7 +956,7 @@ func (s *session) spellAreaRulesFit(ctx context.Context, spellID uint32, rules [
 	// SpellMgr.cpp:718-781): it fails for the whole spell, not per row —
 	// C++ runs it inside every row's IsFitToRequirements, so a failing
 	// switch fails every row. Evaluating it once per spell is equivalent.
-	if spellAreaExtraConditionSpell(spellID) && !s.spellAreaExtraConditionFits(spellID, zoneID, areaID) {
+	if !s.spellAreaConditionsFit(spellID, zoneID, areaID) {
 		return false
 	}
 	for _, rule := range rules {
@@ -993,11 +993,8 @@ func (s *session) wgForZone(zoneID uint32) *wgBattlegroundState {
 // gender/race/area/quest/aura terms, these spells carry extra player-gated
 // conditions. Every case opens with a null-player guard (vacuous here — the
 // player-side fits path always has a player; the creature twin handles the
-// null case in creature_spell_area.go). The Battleground leg just ahead of
-// the switch (player->GetBattleground() -> bg->IsSpellAllowed,
-// SpellMgr.cpp:714-717) has no Go model — there is no live Battleground
-// instance (battleground.go documents the arena/BG port as no-bridge) —
-// so it is not bridged.
+// null case in creature_spell_area.go). The battleground leg just ahead of
+// the switch is spellAreaConditionsFit.
 func (s *session) spellAreaExtraConditionFits(spellID, zoneID, areaID uint32) bool {
 	switch spellID {
 	case 58600: // No fly Zone - Dalaran
@@ -1868,9 +1865,7 @@ func (s *Server) isWithinLOSInMapPoints(mapID uint32, origin, target losEndpoint
 // segment clears LOS it stands. Otherwise the angle sweeps
 // absAngle + k*pi/8 for k=1..15 (the C++ loop runs angle=pi/8 while
 // angle < 2*pi), returning the first point in LoS, else the
-// remembered first point. The C++ CONFIG_DETECT_POS_COLLISION gate
-// (default true, World.cpp:1157) has no Go config model, so the
-// sweep always runs — matching the C++ default. The
+// remembered first point. DetectPosCollision off keeps the first point. The
 // UpdateAllowedPositionZ ground clamp inside GetNearPoint has no Go
 // model on this path, so z stays the anchor's z throughout. With no
 // terrain/VMAP data hasLineOfSight fails open, so the first point
@@ -1878,7 +1873,7 @@ func (s *Server) isWithinLOSInMapPoints(mapID uint32, origin, target losEndpoint
 func (s *Server) sweepNearPointLOS(mapID uint32, anchorX, anchorY, anchorZ, radius, absAngle float32) (float32, float32) {
 	x := normalizeMapCoord(anchorX + radius*float32(math.Cos(float64(absAngle))))
 	y := normalizeMapCoord(anchorY + radius*float32(math.Sin(float64(absAngle))))
-	if s.hasLineOfSight(mapID, anchorX, anchorY, anchorZ, x, y, anchorZ) {
+	if !s.Config.DetectPosCollision || s.hasLineOfSight(mapID, anchorX, anchorY, anchorZ, x, y, anchorZ) {
 		return x, y
 	}
 	firstX, firstY := x, y
