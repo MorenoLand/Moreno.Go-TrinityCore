@@ -2047,11 +2047,11 @@ func (s *session) applyDevourMagicSelfHeal(ctx context.Context, healAmount uint3
 	if s.player.Health == 0 || s.isDeadOrGhost() {
 		return
 	}
-	s.startTimedAchievement(timedTypeSpellCast, 19658)
-	s.updateAchievementCriteria(criteriaTypeCastSpell2, 19658, 1)
 	s.startTimedAchievement(timedTypeSpellTarget, 19658)
-	s.updateAchievementCriteria(criteriaTypeBeSpellTarget, 19658, 1)
-	s.updateAchievementCriteria(criteriaTypeBeSpellTarget2, 19658, 1)
+	s.updateCriteria(criteriaTypeBeSpellTarget, 19658, 0, criteriaRef{player: s})
+	s.updateCriteria(criteriaTypeBeSpellTarget2, 19658, 0, criteriaRef{})
+	s.startTimedAchievement(timedTypeSpellCast, 19658)
+	s.updateCriteria(criteriaTypeCastSpell2, 19658, 0, criteriaRef{player: s})
 	// The Done leg's coefficient keys on 19658's heal effect index, like
 	// the pet leg's lookup in healDevourMagicPet.
 	effIndex := 0

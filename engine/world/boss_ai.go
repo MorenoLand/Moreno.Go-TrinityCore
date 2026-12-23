@@ -12859,7 +12859,7 @@ func (s *Server) creatureEffectSpellDamageCreature(ctx context.Context, m *creat
 			s.recordCreatureKillLoot(live, m)
 			s.grantCreatureKillReward(ctx, live, m)
 			s.bindInstanceOnNoFunnelKill(ctx, live, m)
-			s.creditNoFunnelKillingBlow(m)
+			s.creditNoFunnelKillingBlow(m, live)
 			s.handleNoFunnelBattlegroundKill(live, m)
 		} else {
 			healthUpdate := map[int]uint32{unitFieldHealth: newHealth}
@@ -13148,7 +13148,7 @@ func (s *Server) creatureInstaKillVictim(ctx context.Context, m *creatureMotion,
 	s.bindInstanceOnNoFunnelKill(ctx, tm, m)
 	// Unit::Kill killing-blow achievement leg (Unit.cpp:11293-11297) — the funnel leg,
 	// fired here because the no-owner arm skips onCreatureKilled.
-	s.creditNoFunnelKillingBlow(m)
+	s.creditNoFunnelKillingBlow(m, tm)
 	// Unit::Kill battleground tail (Unit.cpp:11451+) - the funnel leg,
 	// fired here because the no-owner arm skips onCreatureKilled.
 	s.handleNoFunnelBattlegroundKill(tm, m)

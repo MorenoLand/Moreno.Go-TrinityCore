@@ -3911,7 +3911,7 @@ func (s *session) storeTakenLootRow(ctx context.Context, loot *activeLootState, 
 		s.server.removeStoredContainerLootItem(ctx, loot.StoredContainerGUID, it.ItemEntry, it.Count)
 	}
 	s.updateAchievementCriteria(criteriaTypeLootItem, it.ItemEntry, it.Count)
-	s.updateAchievementCriteria(criteriaTypeLootType, uint32(loot.LootType), it.Count)
+	s.updateCriteria(criteriaTypeLootType, uint32(loot.LootType), it.Count, criteriaRef{})
 	if it.Quality >= 4 {
 		s.updateAchievementCriteria(criteriaTypeLootEpicItem, it.ItemEntry, it.Count)
 		s.updateAchievementCriteria(criteriaTypeReceiveEpicItem, it.ItemEntry, it.Count)
@@ -4705,7 +4705,7 @@ func (s *session) handleLootMasterGive(ctx context.Context, payload []byte) bool
 	// (Player.cpp:12144). Mirrors the autostore arm above, including the
 	// quality>=4 gate Go uses for the epic pair.
 	targetSess.updateAchievementCriteria(criteriaTypeLootItem, it.ItemEntry, it.Count)
-	targetSess.updateAchievementCriteria(criteriaTypeLootType, uint32(s.activeLoot.LootType), it.Count)
+	targetSess.updateCriteria(criteriaTypeLootType, uint32(s.activeLoot.LootType), it.Count, criteriaRef{})
 	if it.Quality >= 4 {
 		targetSess.updateAchievementCriteria(criteriaTypeLootEpicItem, it.ItemEntry, it.Count)
 		targetSess.updateAchievementCriteria(criteriaTypeReceiveEpicItem, it.ItemEntry, it.Count)
@@ -5431,15 +5431,13 @@ func (s *Server) resolveGroupLootRoll(rollKey lootRollKey, enforceMap bool) {
 
 		// Reference Group.cpp:1557/1621: the roll winner is credited once
 		// (ROLL_NEED_ON_LOOT / ROLL_GREED_ON_LOOT, item entry as the key).
-		// The C++ arm accumulates a fixed 1 after an item-level data
-		// check (AchievementMgr.cpp:977-990) — the roll value is only the
-		// data-check input, never the counter, so setting the counter to
-		// maxRoll would complete any such criterion on one high roll.
+		// The roll value is only an input of the requirement check; the
+		// counter advances by 1 (AchievementMgr.cpp:977-990).
 		if winnerSess := s.findSessionByGUID(winnerGUID); winnerSess != nil {
 			if winningType == rollNeed {
-				winnerSess.updateAchievementCriteria(criteriaTypeRollNeed, roll.ItemEntry, 1)
+				winnerSess.updateCriteria(criteriaTypeRollNeed, roll.ItemEntry, uint32(maxRoll), criteriaRef{})
 			} else {
-				winnerSess.updateAchievementCriteria(criteriaTypeRollGreed, roll.ItemEntry, 1)
+				winnerSess.updateCriteria(criteriaTypeRollGreed, roll.ItemEntry, uint32(maxRoll), criteriaRef{})
 			}
 		}
 		s.deliverGroupLootItem(roll, winnerGUID, winningType)

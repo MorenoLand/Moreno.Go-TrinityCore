@@ -16328,13 +16328,13 @@ func (s *session) finishSpellCast(ctx context.Context, castID uint8, spellID uin
 		s.fireSpellScriptEffectHitNoTarget(ctx, spell, spellID, castTimeMs, target, castItemGUID, nil)
 		s.fireSpellScriptPreprocessTwins(ctx, spell, spellID, castTimeMs, target, castItemGUID, hitTargets, missStatus, &spellHitDamageState{damageByTarget: map[uint64]int32{}, seedByTarget: map[uint64]int32{}}, nil)
 		fireLaunchMissNodmgProcs(ctx)
+		s.updateAchievementCriteria(criteriaTypeCastSpell, spellID, 1)
 		return
 	}
 
 	startChannelIfChanneled()
 	s.updateAchievementCriteria(criteriaTypeCastSpell, spellID, 1)
-	s.updateAchievementCriteria(criteriaTypeCastSpell2, spellID, 1)
-	s.startTimedAchievement(timedTypeSpellCast, spellID)
+	s.creditSpellHits(spellID, threatHits)
 
 	// Apply spell effects
 	// Spell::AddComboPointGain (Spell.h:515-522) per-cast bank: the
@@ -27634,9 +27634,9 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 			// Reference BE_SPELL_TARGET (28) and TIMED 6: being the
 			// target of a hostile spell credits the victim and starts
 			// target-timed criteria.
-			playerSess.updateAchievementCriteria(criteriaTypeBeSpellTarget, spellID, 1)
-			playerSess.updateAchievementCriteria(criteriaTypeBeSpellTarget2, spellID, 1)
 			playerSess.startTimedAchievement(timedTypeSpellTarget, spellID)
+			playerSess.updateCriteria(criteriaTypeBeSpellTarget, spellID, 0, criteriaRef{player: s})
+			playerSess.updateCriteria(criteriaTypeBeSpellTarget2, spellID, 0, criteriaRef{})
 			// Unit::IsImmunedToDamage(SpellInfo const*) (Unit.cpp:7818-7860):
 			// the attribute gates (e.g. 40175) and the per-entry pierce
 			// filter need the spell; an unresolvable spell falls back to
@@ -27970,7 +27970,7 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 	if target.Health > 0 && damageDone > target.Health {
 		damageDone = target.Health
 	}
-	s.updateAchievementCriteria(criteriaTypeDamageDone, 0, damageDone)
+	s.updateCriteria(criteriaTypeDamageDone, damageDone, 0, s.criteriaRefFor(target.GUID))
 	s.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, damage)
 	// Unit::DealDamage (Unit.cpp:855-877): the BG/arena damage score
 	// arm fires only for a true player attacker on a player victim —
@@ -34449,13 +34449,10 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	s.updateAchievementCriteria(criteriaTypeCastSpell, spellID, 1)
 	// Spell::PreprocessSpellHit (Spell.cpp:2730-2735): the caster-side timed
 	// spell-cast achievement and the CAST_SPELL2 criterion fire per unit
-	// target with no triggered gate. The client path folds the per-target
-	// legs to once per cast (spells.go:8087-8088); this path does the same.
-	// The target-side BE_SPELL_TARGET legs ride the shared damage/heal
-	// funnels (spells.go:12374/14754), which the triggered effect loop
+	// target with no triggered gate. The target-side BE_SPELL_TARGET legs
+	// ride the shared damage/heal funnels, which the triggered effect loop
 	// above calls.
-	s.startTimedAchievement(timedTypeSpellCast, spellID)
-	s.updateAchievementCriteria(criteriaTypeCastSpell2, spellID, 1)
+	s.creditSpellHits(spellID, hitTargets, triggeredFriendlyEffectTargets, triggeredRefCenteredFriendlyTargets, chainJumpGUIDs)
 
 	// The gossip dualspec casts (gossip.go LEARNDUALSPEC arm) ride this
 	// triggered path, which never enters finishSpellCast and carries no
@@ -36033,9 +36030,9 @@ func (s *session) executeSpellHealInternal(ctx context.Context, targetGUID uint6
 		if targetSess != s {
 			// Reference BE_SPELL_TARGET (28) and TIMED 6: being the target of a
 			// spell credits the victim/target and starts target-timed criteria.
-			targetSess.updateAchievementCriteria(criteriaTypeBeSpellTarget, spellID, 1)
-			targetSess.updateAchievementCriteria(criteriaTypeBeSpellTarget2, spellID, 1)
 			targetSess.startTimedAchievement(timedTypeSpellTarget, spellID)
+			targetSess.updateCriteria(criteriaTypeBeSpellTarget, spellID, 0, criteriaRef{player: s})
+			targetSess.updateCriteria(criteriaTypeBeSpellTarget2, spellID, 0, criteriaRef{})
 		}
 	} else {
 		targetAlive = targetHealth > 0
@@ -36269,7 +36266,7 @@ func (s *session) executeSpellHealInternal(ctx context.Context, targetGUID uint6
 	// TOTAL_HEALING_RECEIVED / HIGHEST_HEALING_RECEIVED legs are
 	// player-victim only (victim->ToPlayer()).
 	if effectiveHeal > 0 {
-		s.updateAchievementCriteria(criteriaTypeHealingDone, 0, effectiveHeal)
+		s.updateCriteria(criteriaTypeHealingDone, effectiveHeal, 0, criteriaRef{player: targetSess})
 	}
 	s.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 	if targetSess != nil {
@@ -50506,7 +50503,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 				ts.server.addBGScore(healCredit, func(score *bgPlayerScore) { score.HealingDone += effectiveTickHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
 			}
 			if effectiveTickHeal > 0 {
-				healCredit.updateAchievementCriteria(criteriaTypeHealingDone, 0, effectiveTickHeal)
+				healCredit.updateCriteria(criteriaTypeHealingDone, effectiveTickHeal, 0, criteriaRef{player: ts})
 			}
 			healCredit.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 		}
@@ -51666,7 +51663,7 @@ func (s *session) applyPeriodicLeechHeal(casterSess *session, aura *activeAura, 
 			s.server.addBGScore(casterSess, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
 		}
 		if effectiveHeal > 0 {
-			casterSess.updateAchievementCriteria(criteriaTypeHealingDone, 0, effectiveHeal)
+			casterSess.updateCriteria(criteriaTypeHealingDone, effectiveHeal, 0, criteriaRef{player: casterSess})
 		}
 		casterSess.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 		casterSess.updateAchievementCriteria(criteriaTypeTotalHealingReceived, 0, effectiveHeal)
@@ -52853,7 +52850,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 				s.server.updateArenaHealingScore(tickCredit, tickHeal)
 				s.server.addBGScore(tickCredit, func(score *bgPlayerScore) { score.HealingDone += tickHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
 				if tickHeal > 0 {
-					tickCredit.updateAchievementCriteria(criteriaTypeHealingDone, 0, tickHeal)
+					tickCredit.updateCriteria(criteriaTypeHealingDone, tickHeal, 0, criteriaRef{creature: motion})
 				}
 				tickCredit.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 			}
@@ -57231,7 +57228,7 @@ func (s *session) handleSpellClick(ctx context.Context, payload []byte) bool {
 	// the clicked creature as the C++ m_caster twin.
 	if motion != nil {
 		for _, spellID := range playerTargetSpells {
-			s.updateAchievementCriteriaWithCreatureTarget(criteriaTypeBeSpellTarget, spellID, 1, motion)
+			s.updateCriteria(criteriaTypeBeSpellTarget, spellID, 0, criteriaRef{creature: motion})
 		}
 	}
 	return true

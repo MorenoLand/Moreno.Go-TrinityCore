@@ -5481,6 +5481,7 @@ func (s *session) handleCmdAccountSetSecLevel(ctx context.Context, args []string
 		}); err != nil {
 			s.debug("account security level not saved", "account", targetID, "error", err)
 		}
+		rbacChanges.Add(1)
 	}
 	s.sendSysString(ctx, 401, targetAcct, sec) // LANG_YOU_CHANGE_SECURITY
 	return true

@@ -2794,7 +2794,7 @@ func (s *Server) applyInlineCreatureSpellHitCreature(ctx context.Context, motion
 		s.bindInstanceOnNoFunnelKill(ctx, live, motion)
 		// Unit::Kill killing-blow achievement leg (Unit.cpp:11293-11297) — the funnel leg,
 		// fired here because this path skips onCreatureKilled.
-		s.creditNoFunnelKillingBlow(motion)
+		s.creditNoFunnelKillingBlow(motion, live)
 		// Unit::Kill battleground tail (Unit.cpp:11451+) - the funnel leg,
 		// fired here because this path skips onCreatureKilled.
 		s.handleNoFunnelBattlegroundKill(live, motion)
@@ -4200,7 +4200,7 @@ func (s *Server) applyInlineReflectReturnTripCore(ctx context.Context, motion *c
 			s.bindInstanceOnNoFunnelKill(ctx, live, motion)
 			// Unit::Kill killing-blow achievement leg (Unit.cpp:11293-11297) — the funnel leg,
 			// fired here because the uncredited trip skips onCreatureKilled.
-			s.creditNoFunnelKillingBlow(motion)
+			s.creditNoFunnelKillingBlow(motion, live)
 			// Unit::Kill battleground tail (Unit.cpp:11451+) - the funnel leg,
 			// fired here because the uncredited trip skips onCreatureKilled.
 			s.handleNoFunnelBattlegroundKill(live, motion)

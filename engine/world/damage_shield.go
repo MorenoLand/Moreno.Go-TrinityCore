@@ -434,7 +434,7 @@ func (s *Server) dealDirectDamageToPlayerWithDurability(ctx context.Context, att
 		// full amount — the player-twin precedent (combat.go:1735-1738).
 		s.updateArenaDamageScore(attackerSess, damage)
 		s.addBGScore(attackerSess, func(score *bgPlayerScore) { score.DamageDone += damage })
-		attackerSess.updateAchievementCriteria(criteriaTypeDamageDone, 0, min(damage, ts.player.Health))
+		attackerSess.updateCriteria(criteriaTypeDamageDone, min(damage, ts.player.Health), 0, criteriaRef{player: ts})
 		attackerSess.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, damage)
 	}
 	health := ts.player.Health
@@ -785,7 +785,7 @@ func (s *Server) dealDirectDamageToCreature(ctx context.Context, attackerGUID ui
 			s.bindInstanceOnNoFunnelKill(ctx, m, attackerMotion)
 			// Unit::Kill killing-blow achievement leg (Unit.cpp:11293-11297) — the funnel leg,
 			// fired here because the attackerSess == nil arm skips onCreatureKilled.
-			s.creditNoFunnelKillingBlow(attackerMotion)
+			s.creditNoFunnelKillingBlow(attackerMotion, m)
 			// Unit::Kill battleground tail (Unit.cpp:11451+) - the funnel leg,
 			// fired here because the attackerSess == nil arm skips onCreatureKilled.
 			s.handleNoFunnelBattlegroundKill(m, attackerMotion)

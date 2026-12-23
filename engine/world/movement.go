@@ -3336,7 +3336,7 @@ func (s *session) environmentalDamage(ctx context.Context, damageType uint8, dam
 	s.sendPlayerUpdate()
 
 	if s.player.Health == 0 {
-		s.updateAchievementCriteria(criteriaTypeDeathsFrom, uint32(damageType), 1)
+		s.updateCriteria(criteriaTypeDeathsFrom, 1, uint32(damageType), criteriaRef{})
 		// Unit::DealDamage (Player.cpp:784): the attacker is the player
 		// itself (SELF_DAMAGE), so Unit::Kill runs the self-kill legs with
 		// a non-nil attacker: the KILL proc fires on the victim

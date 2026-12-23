@@ -1121,17 +1121,7 @@ func (s *session) handleAutoEquipItem(ctx context.Context, payload []byte) bool 
 	s.sendPlayerUpdate()
 	// Reference Player::_ApplyItemMods equip criteria (Player.cpp:12419).
 	s.updateAchievementCriteria(criteriaTypeEquipItem, uint32(itemEntry), 1)
-	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		if rows, qErr := s.server.WorldStore.DB.QueryContext(ctx, "SELECT Quality FROM item_template WHERE entry = ? LIMIT 1", itemEntry); qErr == nil {
-			if rows.Next() {
-				var quality int64
-				if rows.Scan(&quality) == nil && quality >= 5 { // epic or better
-					s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(destSlot), 1, uint32(itemEntry))
-				}
-			}
-			rows.Close()
-		}
-	}
+	s.updateCriteria(criteriaTypeEquipEpicItem, uint32(destSlot), uint32(itemEntry), criteriaRef{})
 	// Player::EquipItem (Player.cpp:12423): the Eluna hook fires at the end
 	// of the equip, after the achievement criteria, as (event, player, item,
 	// bag, slot) with the DESTINATION coordinates — bag is
@@ -5994,9 +5984,7 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 			}
 			s.sendEquippedItemTimeUpdate(ctx, placedGUID)
 			s.updateAchievementCriteria(criteriaTypeEquipItem, uint32(srcEntry), 1)
-			if s.storeItemQuality(ctx, uint32(srcEntry)) >= 5 {
-				s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(dstSlot), 1, uint32(srcEntry))
-			}
+			s.updateCriteria(criteriaTypeEquipEpicItem, uint32(dstSlot), uint32(srcEntry), criteriaRef{})
 			s.fireEquipHook(ctx, placedGUID, 0, dstSlot)
 			s.applyItemDependentAuras(ctx)
 		}

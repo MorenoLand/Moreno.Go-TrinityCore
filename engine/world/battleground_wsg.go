@@ -1259,6 +1259,9 @@ func (s *Server) armWSGStartDelayOnFirstAccept(accepting *session, mapID uint32)
 		wsg.StartTimer = nil
 		if wsg.Winner < 0 {
 			wsg.Started = true
+			for _, sess := range s.bgRewardTargets(mapID) {
+				wsg.mu.later(func() { sess.startTimedAchievement(timedTypeEvent, battlegroundStartEvents[mapID]) })
+			}
 		}
 	})
 }

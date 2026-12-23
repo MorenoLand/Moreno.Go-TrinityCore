@@ -77,6 +77,8 @@ type Server struct {
 	Features                *Features
 	Data                    *wotlk.Store
 	ipLocations             *iplocation.Store
+	realmFirstMu            sync.Mutex
+	realmFirsts             map[uint32]time.Time // realm first achievements by completion time, zero when earned before this start
 	worldstatesMu           sync.RWMutex
 	worldstates             map[uint32]uint64
 	splineChainsOnce        sync.Once
@@ -1106,10 +1108,14 @@ type session struct {
 	resurrection       *resurrectionData
 	earnedAchievements map[uint32]uint32
 	criteriaProgress   map[uint32]*criteriaProgressState
-	timedCriteria      map[uint32]*time.Timer
-	inFlight           bool
-	taxiFlight         *taxiFlight
-	taxiMu             sync.Mutex // guards taxiFlight, inFlight, taxiMounted and flight progress
+	timedCriteria      map[uint32]*timedCriterion
+	achievementMu      sync.Mutex // guards the achievement maps, timers and cached permissions
+	// changedAchievements holds the achievements earned since the last save (CompletedAchievementData::changed).
+	changedAchievements map[uint32]uint32
+	achievementRights   achievementPermissions
+	inFlight            bool
+	taxiFlight          *taxiFlight
+	taxiMu              sync.Mutex // guards taxiFlight, inFlight, taxiMounted and flight progress
 	// taxiMounted marks a taxi flight that ran Unit::Mount
 	// (SendDoFlight, TaxiHandler.cpp:115-125): the UNIT_FLAG_MOUNT
 	// leg, so sendPlayerMountUpdate keeps the flag while the flight
@@ -1408,6 +1414,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 	}
 	s.loadClientCacheVersion(ctx)
 	s.loadAddons(ctx)
+	s.loadCompletedAchievements(ctx)
 	s.repairGuildRankOverrides(ctx)
 	s.ensureCalendarEventGuildIDs(ctx)
 	s.loadCustomChannels(ctx)

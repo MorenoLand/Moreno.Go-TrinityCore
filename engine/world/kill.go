@@ -1730,10 +1730,11 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 		// on a tapped corpse) s earns nothing, and a pet/charmed killer
 		// credits its owner/charmer even when s is someone else. A nil
 		// killer motion is the player-attacker convention (s itself).
+		ref := criteriaRef{creature: s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)}
 		if killer == nil {
-			s.creditKillingBlowCriteria(nil)
+			s.updateCriteria(criteriaTypeGetKillingBlows, 1, 0, ref)
 		} else if criteriaPlayer := s.server.charmerOrOwnerSession(killer); criteriaPlayer != nil {
-			criteriaPlayer.creditKillingBlowCriteria(nil)
+			criteriaPlayer.updateCriteria(criteriaTypeGetKillingBlows, 1, 0, ref)
 		}
 
 		// Boss_Announcer::OnCreatureKill (Custom/cs_worldboss_kill_announce.cpp:20-32):
@@ -2245,13 +2246,8 @@ func (s *Server) bindInstanceOnNoFunnelKill(ctx context.Context, victim, killer 
 // attacker == victim suicide arm: a wild killer credits nobody, and an
 // owner-gone killer credits nobody (C++ ObjectAccessor::GetPlayer returns
 // nil offline). Resolution is C++-exact (Unit.h:1170: IsCharmed ?
-// GetCharmerGUID() : GetOwnerGUID()); the victim is a creature motion,
-// so the session method takes nil, the funnel's convention (kill.go:975).
-// C++ runs the leg before setDeathState so criteria_data aura rules can
-// still read the victim's auras; Go's credit reads no victim state, and
-// the funnel itself credits after its death-state clears, so the tail
-// placement after bindInstanceOnNoFunnelKill is behavior-identical.
-func (s *Server) creditNoFunnelKillingBlow(killer *creatureMotion) {
+// GetCharmerGUID() : GetOwnerGUID()).
+func (s *Server) creditNoFunnelKillingBlow(killer, victim *creatureMotion) {
 	if s == nil || killer == nil {
 		return
 	}
@@ -2263,7 +2259,7 @@ func (s *Server) creditNoFunnelKillingBlow(killer *creatureMotion) {
 	if player == nil || player.player == nil {
 		return
 	}
-	player.creditKillingBlowCriteria(nil)
+	player.updateCriteria(criteriaTypeGetKillingBlows, 1, 0, criteriaRef{creature: victim})
 }
 
 // handleNoFunnelBattlegroundKill is the Unit::Kill battleground tail
@@ -4095,9 +4091,10 @@ func (s *session) grantCreatureKillQuestCredit(ctx context.Context, creatureEntr
 			return
 		}
 	}
+	ref := criteriaRef{creature: s.server.findCreatureMotion(target.Map, target.InstanceID, target.GUID)}
 	if s.groupID == 0 {
 		s.creditQuestKills(ctx, creatureEntry, target.GUID)
-		s.updateAchievementCriteria(criteriaTypeKillCreatureType, creatureType, 1)
+		s.updateCriteria(criteriaTypeKillCreatureType, creatureType, 1, ref)
 		return
 	}
 	inDungeon := s.isDungeonMap(target.Map)
@@ -4123,11 +4120,11 @@ func (s *session) grantCreatureKillQuestCredit(ctx context.Context, creatureEntr
 			continue
 		}
 		m.creditQuestKills(ctx, creatureEntry, target.GUID)
-		m.updateAchievementCriteria(criteriaTypeKillCreatureType, creatureType, 1)
+		m.updateCriteria(criteriaTypeKillCreatureType, creatureType, 1, ref)
 	}
 	if !credited {
 		s.creditQuestKills(ctx, creatureEntry, target.GUID)
-		s.updateAchievementCriteria(criteriaTypeKillCreatureType, creatureType, 1)
+		s.updateCriteria(criteriaTypeKillCreatureType, creatureType, 1, ref)
 	}
 }
 
@@ -4169,7 +4166,7 @@ func (s *session) creditQuestMonsterCredit(ctx context.Context, entry uint32, vi
 	// not a live creature motion (DB-side credit callers pass 0).
 	victim := s.findCreatureMotion(victimGUID)
 	s.startTimedAchievement(timedTypeCreature, entry)
-	s.updateAchievementCriteriaWithCreatureTarget(criteriaTypeKillCreature, entry, 1, victim)
+	s.updateCriteria(criteriaTypeKillCreature, entry, 1, criteriaRef{creature: victim})
 	s.creditQuestObjectiveEntries(ctx, []uint32{entry}, victimGUID, false)
 }
 
@@ -4473,7 +4470,7 @@ func (s *session) applyLevelUp(ctx context.Context, oldHP, oldMana uint32) {
 	// stay on the old level instead of leaking into the new one.
 	s.updatePlayedTime(time.Now())
 	s.player.LevelPlayedTime = 0
-	s.setAchievementCriteria(criteriaTypeReachLevel, uint32(s.player.Level), uint32(s.player.Level))
+	s.setAchievementCriteria(criteriaTypeReachLevel, 0, uint32(s.player.Level))
 	// AutoBalance_PlayerScript::OnLevelChanged (AutoBalance.cpp).
 	s.autoBalanceOnLevelChanged()
 	_ = s.calculatePlayerStats(ctx, s.player)

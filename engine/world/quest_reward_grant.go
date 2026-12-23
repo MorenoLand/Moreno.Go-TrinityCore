@@ -963,18 +963,18 @@ func (s *session) commitQuestRewardOptions(ctx context.Context, view questReward
 			}
 		}
 		s.applyQuestRewardPersistenceState(questID, questState)
-		s.updateAchievementCriteria(criteriaTypeCompleteQuest, questID, 1)
-		s.updateAchievementCriteria(criteriaTypeQuestCount, 0, 1)
 		if moneyRew > 0 {
-			s.updateAchievementCriteria(criteriaTypeMoneyFromQuest, 0, uint32(moneyRew))
-		}
-		if questState.SortID > 0 {
-			s.updateAchievementCriteria(criteriaTypeCompleteQuestsInZone, uint32(questState.SortID), 1)
+			s.updateCriteria(criteriaTypeMoneyFromQuest, uint32(moneyRew), 0, criteriaRef{})
 		}
 		if questState.DailyFlag {
-			s.updateAchievementCriteria(criteriaTypeCompleteDailyQuest, 0, 1)
-			s.updateAchievementCriteria(criteriaTypeCompleteDailyQuestDaily, 0, 1)
+			s.updateCriteria(criteriaTypeCompleteDailyQuest, questID, 0, criteriaRef{})
+			s.updateCriteria(criteriaTypeCompleteDailyQuestDaily, questID, 0, criteriaRef{})
 		}
+		if questState.SortID > 0 {
+			s.updateCriteria(criteriaTypeCompleteQuestsInZone, uint32(questState.SortID), 0, criteriaRef{})
+		}
+		s.updateCriteria(criteriaTypeQuestCount, 0, 0, criteriaRef{})
+		s.updateCriteria(criteriaTypeCompleteQuest, questID, 0, criteriaRef{})
 	}
 	return grants, destroyedGUIDs, overflow, nil
 }

@@ -1238,10 +1238,11 @@ func (s *Server) endArena(arena *arenaBattlegroundState, winner int8) {
 	greenAlive := arena.GreenAlive
 	arena.mu.Unlock()
 
-	// Reference arena end criteria: PLAY_ARENA, WIN_ARENA.
+	// Arena::EndBattleground: only a rated match between two teams credits
+	// the arena criteria.
 	// Killing blows stay on the scoreboard only (arena.Scores.KillingBlows);
-	// the GET_KILLING_BLOWS achievement leg is per-kill via Unit::Kill
-	// (creditKillingBlowCriteria), not arena-end.
+	// the GET_KILLING_BLOWS achievement leg is per-kill via Unit::Kill,
+	// not arena-end.
 	arena.mu.RLock()
 	winningMembers := make(map[uint64]struct{})
 	if winner == int8(ArenaTeamGold) || winner == int8(ArenaTeamGreen) {
@@ -1253,7 +1254,9 @@ func (s *Server) endArena(arena *arenaBattlegroundState, winner int8) {
 	}
 	mapID := arena.MapID
 	arena.mu.RUnlock()
-	s.creditArenaParticipants(arena, winningMembers)
+	if isRated && goldTeamID > 0 && greenTeamID > 0 {
+		s.creditArenaParticipants(arena, winningMembers)
+	}
 
 	// Victory announcement
 	if winner == int8(ArenaTeamGold) {

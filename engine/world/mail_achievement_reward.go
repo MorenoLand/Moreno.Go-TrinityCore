@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"database/sql"
 	"time"
 )
 
@@ -26,13 +25,12 @@ func (s *session) sendAchievementRewardMail(achievementID uint32) {
 		s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.player == nil {
 		return
 	}
-	wdb := s.server.WorldStore.DB
 	cdb := s.server.CharactersStore.DB
-	var sender, templateID uint32
-	var subject, body string
-	var itemID uint32
-	if err := wdb.QueryRowContext(ctx, "SELECT Sender, MailTemplateID, Subject, Body, ItemID FROM achievement_reward WHERE ID = ?",
-		achievementID).Scan(&sender, &templateID, &subject, &body, &itemID); err != nil || sender == 0 {
+	achievementIndex.mu.RLock()
+	reward, locales := achievementIndex.rewards[achievementID], achievementIndex.rewardLocales[achievementID]
+	achievementIndex.mu.RUnlock()
+	sender, templateID, subject, body, itemID := reward.sender, reward.mailTemplate, reward.subject, reward.body, reward.item
+	if sender == 0 {
 		return
 	}
 	if templateID != 0 {
@@ -44,15 +42,12 @@ func (s *session) sendAchievementRewardMail(achievementID uint32) {
 		// achievement_reward_locale Subject/Text override the base row;
 		// ObjectMgr::GetLocaleString (ObjectMgr.h:1568) only assigns
 		// non-empty localized strings.
-		var locSubject, locBody sql.NullString
-		if err := wdb.QueryRowContext(ctx, "SELECT Subject, Body FROM achievement_reward_locale WHERE ID = ? AND Locale = ?",
-			achievementID, localeNames[s.locale]).Scan(&locSubject, &locBody); err == nil {
-			if locSubject.Valid && locSubject.String != "" {
-				subject = locSubject.String
-			}
-			if locBody.Valid && locBody.String != "" {
-				body = locBody.String
-			}
+		text := locales[localeNames[s.locale]]
+		if text.subject != "" {
+			subject = text.subject
+		}
+		if text.body != "" {
+			body = text.body
 		}
 	}
 	now := time.Now().Unix()
@@ -60,8 +55,7 @@ func (s *session) sendAchievementRewardMail(achievementID uint32) {
 	var itemGUIDs []uint64
 	// LoadRewards (AchievementMgr.cpp:2596) zeroes the item when its template
 	// is unknown; the mail still goes out without it.
-	var itemExists int
-	if itemID != 0 && wdb.QueryRowContext(ctx, "SELECT 1 FROM item_template WHERE entry = ?", itemID).Scan(&itemExists) == nil {
+	if itemID != 0 {
 		var nextItemGUID = int64(s.server.generateItemGUID())
 		if nextItemGUID == 0 {
 			return

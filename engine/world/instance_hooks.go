@@ -192,16 +192,6 @@ func (s *Server) instanceDataObject(mapID, instanceID uint32) *scripting.Object 
 			if s == nil {
 				return nil, nil
 			}
-			s.loadAchievementIndex()
-			achievementIndex.mu.RLock()
-			list, ok := achievementIndex.byTimedEvent[typeAssetKey(timedType, entry)]
-			if !ok {
-				achievementIndex.mu.RUnlock()
-				return nil, nil
-			}
-			matched := make([]achievementCriteriaEntry, len(list))
-			copy(matched, list)
-			achievementIndex.mu.RUnlock()
 			s.sessionsMu.RLock()
 			var targets []*session
 			for sess := range s.sessions {
@@ -211,9 +201,7 @@ func (s *Server) instanceDataObject(mapID, instanceID uint32) *scripting.Object 
 			}
 			s.sessionsMu.RUnlock()
 			for _, target := range targets {
-				for _, criterion := range matched {
-					target.removeCriteriaProgress(criterion.ID)
-				}
+				target.removeTimedAchievements(timedType, entry)
 			}
 			return nil, nil
 		},

@@ -457,9 +457,7 @@ func (s *session) equipItem(ctx context.Context, playerGUID uint64, pos uint16, 
 		if self {
 			s.sendEquippedItemTimeUpdate(ctx, int64(itemGUID))
 			s.updateAchievementCriteria(criteriaTypeEquipItem, entry, 1)
-			if s.storeItemQuality(ctx, entry) >= 5 {
-				s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(slot), 1, entry)
-			}
+			s.updateCriteria(criteriaTypeEquipEpicItem, uint32(slot), entry, criteriaRef{})
 			s.fireEquipHook(ctx, int64(itemGUID), bag, slot)
 		}
 		return itemGUID, nil
@@ -518,9 +516,7 @@ func (s *session) quickEquipItem(ctx context.Context, playerGUID uint64, pos uin
 		s.checkTitanGripPenalty(ctx)
 	}
 	s.updateAchievementCriteria(criteriaTypeEquipItem, entry, 1)
-	if s.storeItemQuality(ctx, entry) >= 5 {
-		s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(slot), 1, entry)
-	}
+	s.updateCriteria(criteriaTypeEquipEpicItem, uint32(slot), entry, criteriaRef{})
 	s.fireEquipHook(ctx, int64(itemGUID), uint8(pos>>8), slot)
 }
 

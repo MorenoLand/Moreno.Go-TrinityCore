@@ -326,7 +326,7 @@ func (s *session) satisfiesMapAccessRequirement(ctx context.Context, mapID, diff
 		leader := s.server.findSessionByGUID(leaderGUID)
 		if leader == nil {
 			missingAchievement = uint32(achievement)
-		} else if _, found := leader.earnedAchievements[uint32(achievement)]; !found {
+		} else if !leader.hasAchieved(uint32(achievement)) {
 			missingAchievement = uint32(achievement)
 		}
 	}

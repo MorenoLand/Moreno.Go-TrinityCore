@@ -2226,7 +2226,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 				s.server.updateArenaDamageScore(s, damage)
 				s.server.addBGScore(s, func(score *bgPlayerScore) { score.DamageDone += damage }) // BattlegroundScore twin of the arena line above (Unit.cpp:855-877)
 				victimHealth := playerSess.player.Health
-				s.updateAchievementCriteria(criteriaTypeDamageDone, 0, min(damage, victimHealth))
+				s.updateCriteria(criteriaTypeDamageDone, min(damage, victimHealth), 0, criteriaRef{player: playerSess})
 				s.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, damage)
 				playerSess.setAchievementCriteria(criteriaTypeHighestHitReceived, 0, damage)
 				// Duel defeat (Unit.cpp:825-853, 957-973): any damage >=
@@ -3230,7 +3230,7 @@ func (s *session) executeRangedAttack(ctx context.Context, target combatTarget, 
 				s.server.updateArenaDamageScore(s, damage)
 				s.server.addBGScore(s, func(score *bgPlayerScore) { score.DamageDone += damage }) // BattlegroundScore twin of the arena line above (Unit.cpp:855-877)
 				victimHealth := vicSess.player.Health
-				s.updateAchievementCriteria(criteriaTypeDamageDone, 0, min(damage, victimHealth))
+				s.updateCriteria(criteriaTypeDamageDone, min(damage, victimHealth), 0, criteriaRef{player: vicSess})
 				s.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, damage)
 				vicSess.setAchievementCriteria(criteriaTypeHighestHitReceived, 0, damage)
 				// Duel defeat (Unit.cpp:825-853, 957-973): any damage >=

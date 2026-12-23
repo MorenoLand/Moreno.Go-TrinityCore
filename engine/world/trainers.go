@@ -749,6 +749,7 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 			_ = rows.Close()
 		}
 	}
+	s.creditSpellLearned(spellID)
 
 	// Player::LearnSpell's disabled cascade (Player.cpp:3685-3700): a
 	// re-enabled spell re-learns its disabled higher rank and every

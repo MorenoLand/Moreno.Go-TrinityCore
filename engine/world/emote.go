@@ -248,7 +248,7 @@ func (s *session) handleTextEmote(ctx context.Context, payload []byte) bool {
 		}
 	}
 	s.server.sessionsMu.RUnlock()
-	s.updateAchievementCriteria(criteriaTypeDoEmote, textEmote, 1)
+	s.updateCriteria(criteriaTypeDoEmote, textEmote, 0, s.criteriaRefFor(targetGUID))
 	// Eluna CREATURE_EVENT_ON_RECEIVE_EMOTE (8): ChatHandler.cpp:740-742
 	// fires Creature::ReceiveEmote -> AI()->ReceiveEmote(player, text_emote)
 	// after the achievement criteria update. C++ resolves the target with

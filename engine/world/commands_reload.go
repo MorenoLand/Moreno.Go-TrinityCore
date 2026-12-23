@@ -245,6 +245,12 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 	// (terrain.go) and DISABLE_TYPE_MMAP flags (mmap.go): the two
 	// disables caches in Go. The C++ handler (cs_reload.cpp:1000-1008)
 	// also runs CheckQuestDisables, which has no Go leg (see the file header).
+	switch arm.table {
+	case "achievement_criteria_data", "achievement_reward", "achievement_reward_locale", "disables":
+		s.server.reloadAchievementTable(arm.table)
+	case "quest_template":
+		s.server.forgetCriteriaQuests()
+	}
 	if arm.table == "disables" {
 		s.server.invalidateVMapDisableFlags()
 		s.server.invalidateMmapDisableFlags()
@@ -602,6 +608,7 @@ func (s *session) handleReloadRBACData(ctx context.Context) bool {
 	if s.server.AuthStore != nil && s.server.AuthStore.DB != nil {
 		rbacDefinitionCache.Delete(s.server.AuthStore.DB)
 	}
+	rbacChanges.Add(1)
 	s.server.sendGlobalGMMessage(ctx, "RBAC data reloaded.")
 	return true
 }

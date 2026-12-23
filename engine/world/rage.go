@@ -371,7 +371,7 @@ func (s *session) applySharedDamageToPlayer(ctx context.Context, victimGUID, att
 	ts.updateAchievementCriteria(criteriaTypeTotalDamageReceived, 0, share)
 	ts.setAchievementCriteria(criteriaTypeHighestHitReceived, 0, share)
 	if as := s.server.findSessionByGUID(attackerGUID); as != nil {
-		as.updateAchievementCriteria(criteriaTypeDamageDone, 0, min(share, health))
+		as.updateCriteria(criteriaTypeDamageDone, min(share, health), 0, criteriaRef{player: ts})
 		as.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, share)
 	}
 	// Rage from damage received runs on NODAMAGE hits (Unit.cpp:915-924 is not

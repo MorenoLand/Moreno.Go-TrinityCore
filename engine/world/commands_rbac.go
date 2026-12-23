@@ -220,6 +220,7 @@ func (s *session) saveRBACPermission(ctx context.Context, p *rbacCommandParams, 
 	if granted {
 		g = 1
 	}
+	defer rbacChanges.Add(1)
 	if s.server.AuthStore.Backend == database.BackendSQLite {
 		_, _ = db.ExecContext(ctx, "INSERT OR REPLACE INTO rbac_account_permissions (accountId, permissionId, granted, realmId) VALUES (?, ?, ?, ?)",
 			p.accountID, p.id, g, p.realmID)
@@ -238,6 +239,7 @@ func (s *session) deleteRBACPermission(ctx context.Context, p *rbacCommandParams
 	}
 	_, _ = db.ExecContext(ctx, "DELETE FROM rbac_account_permissions WHERE accountId = ? AND permissionId = ? AND (realmId = ? OR realmId = -1)",
 		p.accountID, p.id, p.realmID)
+	rbacChanges.Add(1)
 }
 
 // handleCmdRBAC dispatches the "rbac" root (cs_rbac.cpp:59-85) with Trinity

@@ -13077,7 +13077,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 				s.recordCreatureKillLoot(live, motion)
 				s.grantCreatureKillReward(ctx, live, motion)
 				s.bindInstanceOnNoFunnelKill(ctx, live, motion)
-				s.creditNoFunnelKillingBlow(motion)
+				s.creditNoFunnelKillingBlow(motion, live)
 				s.handleNoFunnelBattlegroundKill(live, motion)
 				// Creature::RemoveCorpse schedules the respawn for every
 				// death (boss_ai.go precedent: the owner path gets it from

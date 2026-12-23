@@ -3922,7 +3922,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 				// Unit::Kill killing-blow achievement leg (Unit.cpp:11293-11297) — the funnel leg,
 				// fired here because this branch skips onCreatureKilled; an owner-gone
 				// pet resolves to no session, so this no-ops, C++-correct.
-				s.creditNoFunnelKillingBlow(motion)
+				s.creditNoFunnelKillingBlow(motion, victim)
 				// Unit::Kill battleground tail (Unit.cpp:11451+) - the funnel leg,
 				// fired here because this branch skips onCreatureKilled.
 				s.handleNoFunnelBattlegroundKill(victim, motion)

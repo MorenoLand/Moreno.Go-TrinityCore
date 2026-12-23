@@ -2559,7 +2559,19 @@ func (s *Server) rearmNonArenaBGMatchStartTimeOnFirstAccept(accepting *session, 
 		state.mu.Unlock()
 	}
 	s.triggerBGEvent(mapID, scripting.BGEventOnStart)
+	if event := battlegroundStartEvents[mapID]; event != 0 {
+		time.AfterFunc(wsgStartDelay, func() {
+			if exists, ended := s.peekNonArenaBGState(mapID); exists && !ended {
+				for _, sess := range s.bgRewardTargets(mapID) {
+					sess.startTimedAchievement(timedTypeEvent, event)
+				}
+			}
+		})
+	}
 }
+
+// battlegroundStartEvents holds the *_EVENT_START_BATTLE timed achievement event started when the doors open.
+var battlegroundStartEvents = map[uint32]uint32{WSGMapID: 8563, ABMapID: 9158, AVMapID: 9166, EOTSMapID: 13180}
 
 // peekNonArenaBGState peeks the per-map battleground state for the six
 // non-arena maps without creating one, following bgAutoRemoveRemaining's

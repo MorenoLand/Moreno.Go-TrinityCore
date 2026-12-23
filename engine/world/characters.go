@@ -1542,15 +1542,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	}
 	s.playerLoading = false
 	s.updateAchievementCriteria(criteriaTypeOnLogin, 0, 1)
-	// KNOWN_FACTIONS counts visible factions (AchievementMgr.cpp:1017,
-	// GetVisibleFactionCount), not every seeded row.
-	visibleFactions := uint32(0)
-	for _, rep := range state.Reputations {
-		if rep.Flags&factionFlagVisible != 0 {
-			visibleFactions++
-		}
-	}
-	s.setAchievementCriteria(criteriaTypeKnownFactions, 0, visibleFactions)
+	s.setAchievementCriteria(criteriaTypeKnownFactions, 0, 0)
 	if s.player.repopOnLogin {
 		s.buildPlayerRepop(ctx, false)
 		s.repopAtGraveyard(ctx)
@@ -2524,7 +2516,7 @@ func (s *session) sendInitialPacketsBeforeAddToMap(ctx context.Context, state pl
 	// Player::LoadFromDB (Player.cpp:18097) re-derives state-based criteria
 	// at login (CheckAllAchievementCriteria) before the initial
 	// achievement dump below, so the client sees the re-filled state.
-	s.checkAllAchievementCriteria(ctx)
+	s.checkAllAchievementCriteria()
 	s.sendAllAchievementData()
 	s.debug("world login stage", "stage", "equipment-set-list-start", "guid", s.playerGUID)
 	s.sendEquipmentSetList(ctx)
@@ -5670,8 +5662,12 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 	// DirectCommitTransaction deadlock-1213 retry. The PLAYER_EVENT_ON_SAVE
 	// Lua hook and the played-time mutation above stay outside: they fire
 	// exactly once per save, before the transaction begins.
-	return store.RunTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	achievements := s.takeAchievementChanges()
+	err := store.RunTransaction(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if _, err := store.ExecStatementTx(ctx, tx, "CHAR_UPD_CHARACTER", args...); err != nil {
+			return err
+		}
+		if err := s.saveAchievements(ctx, tx, achievements); err != nil {
 			return err
 		}
 		if err := s.saveFishingSteps(ctx, tx, state); err != nil {
@@ -5706,6 +5702,10 @@ func (s *session) savePlayerState(ctx context.Context, online uint32, logout boo
 		}
 		return nil
 	})
+	if err != nil {
+		s.restoreAchievementChanges(achievements)
+	}
+	return err
 }
 
 func IsPlayerRestingForLogout(playerFlags uint32) bool {

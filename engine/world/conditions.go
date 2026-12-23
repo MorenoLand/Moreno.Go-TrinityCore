@@ -1341,8 +1341,7 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		if row.Value1 <= 0 {
 			return false, nil
 		}
-		_, has := s.earnedAchievements[uint32(row.Value1)]
-		return has, nil
+		return s.hasAchieved(uint32(row.Value1)), nil
 	case 18: // CONDITION_TITLE
 		return true, nil
 	case 36: // CONDITION_ALIVE
@@ -1358,7 +1357,7 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 		}
 		return compareValues(int(row.Value2), int64(s.player.Health*100/s.player.MaxHealth), row.Value1), nil
 	case 39: // CONDITION_REALM_ACHIEVEMENT
-		return s.realmAchievementCompleted(ctx, uint32(row.Value1)), nil
+		return s.realmAchievementCompleted(uint32(row.Value1)), nil
 	case 40: // CONDITION_IN_WATER
 		return s.isSwimming, nil
 	case 42: // CONDITION_STAND_STATE (ConditionMgr.cpp:503-513): Value1

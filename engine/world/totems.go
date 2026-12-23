@@ -1895,7 +1895,7 @@ func (s *session) totemHealPulseTick(ctx context.Context, def TotemDef, totem *a
 	// rule (Unit.cpp:6306-6307, owner credited) holds structurally: s is
 	// the owner's session.
 	if effectiveHeal > 0 {
-		s.updateAchievementCriteria(criteriaTypeHealingDone, 0, effectiveHeal)
+		s.updateCriteria(criteriaTypeHealingDone, effectiveHeal, 0, criteriaRef{player: target})
 	}
 	s.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 	target.updateAchievementCriteria(criteriaTypeTotalHealingReceived, 0, effectiveHeal)

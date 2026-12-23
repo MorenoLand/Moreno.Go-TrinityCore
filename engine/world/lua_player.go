@@ -3467,9 +3467,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		_ = s.sendInventoryItems(ctx)
 		s.sendPlayerUpdate()
 		s.updateAchievementCriteria(criteriaTypeEquipItem, entry, 1)
-		if data.Quality >= 5 {
-			s.updateAchievementCriteriaWithItemEntry(criteriaTypeEquipEpicItem, uint32(slot), 1, entry)
-		}
+		s.updateCriteria(criteriaTypeEquipEpicItem, uint32(slot), entry, criteriaRef{})
 		s.fireEquipHook(ctx, int64(itemGUID), 255, slot)
 		s.sendEquippedItemTimeUpdate(ctx, int64(itemGUID))
 		if obj := s.sessionLuaItem(ctx, itemGUID); obj != nil {
@@ -7555,17 +7553,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		_, has := s.earnedAchievements[id]
-		return []any{has}, nil
+		return []any{s.hasAchieved(id)}, nil
 	}
 	methods["SetAchievement"] = func(_ context.Context, args []any) ([]any, error) {
 		id, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		if s.knownAchievement(id) {
-			s.completeAchievement(id)
-		}
+		s.completeAchievement(id)
 		return nil, nil
 	}
 	methods["ResetAchievements"] = func(ctx context.Context, _ []any) ([]any, error) {

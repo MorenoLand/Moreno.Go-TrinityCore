@@ -4077,6 +4077,9 @@ func (s *session) getLockedDungeons(guid uint64) map[uint32]uint32 {
 
 	charStore := s.server.CharactersStore
 	hasAchievement := func(achievementID uint32) bool {
+		if live := s.server.findSessionByGUID(guid); live != nil {
+			return live.hasAchieved(achievementID)
+		}
 		if charStore == nil || charStore.DB == nil {
 			return false
 		}

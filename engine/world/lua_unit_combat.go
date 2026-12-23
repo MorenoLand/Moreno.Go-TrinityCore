@@ -592,7 +592,7 @@ func luaUnitDealHeal(ctx context.Context, healer luaUnitRef, targetGUID uint64, 
 	}
 	if healer.isPlayer && healer.sess != nil {
 		if effectiveHeal > 0 {
-			healer.sess.updateAchievementCriteria(criteriaTypeHealingDone, 0, effectiveHeal)
+			healer.sess.updateCriteria(criteriaTypeHealingDone, effectiveHeal, 0, criteriaRef{player: target.sess, creature: target.motion})
 		}
 		healer.sess.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 		if srv != nil {
