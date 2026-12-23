@@ -1463,6 +1463,8 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		s.resetAchievementCriteriaByCondition(criteriaConditionNoDeath, 0, false)
 	}
 	if s.server != nil {
+		// Unit::Kill (Unit.cpp:11430-11436): the killer's outdoor PvP zone.
+		s.server.handleOutdoorPvPKill(ctx, killer, s)
 		// Unit::Kill battleground tail (Unit.cpp:11446-11455): bg
 		// HandleKillPlayer runs only for a killer-side player who is
 		// InBattleground (Player.h:1906: bgInstanceID != 0) with a live

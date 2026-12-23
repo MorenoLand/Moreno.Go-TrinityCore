@@ -323,6 +323,7 @@ type Server struct {
 	bgPrematureTickLast       time.Time
 	wgMu                      sync.RWMutex
 	wgState                   *wgBattlegroundState
+	outdoorPvP                *outdoorPvPManager
 	totemMu                   sync.RWMutex
 	activeTotems              map[uint64][4]*activeTotem
 	creatureTotemGUIDs        map[uint64]uint32       // creature-cast TOTEM-arm summons -> creating spell, guarded by totemMu
@@ -1384,6 +1385,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadContinentTransports(ctx)
 	s.loadWorldStates(ctx)
 	s.loadBattlegroundTemplates(ctx)
+	s.initOutdoorPvP(ctx)
 	s.loadSmartScripts(ctx)
 	s.initializeMailState(ctx)
 	s.seedItemGUID(ctx)
@@ -2074,6 +2076,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.sweepIdleConnections(now)
 			s.updateArenaBattles(now)
 			s.updateAVBattles(now)
+			s.updateOutdoorPvP(ctx, diff)
 			s.TickWG(ctx, diff)
 			s.updateEOTSBattles(now)
 			s.updateSABattles(now)
@@ -3095,8 +3098,8 @@ func isNullClientOpcode(opcode uint32) bool {
 		// OutdoorPvP::SendDefenseMessage (OutdoorPvP.cpp:658-663), called by the
 		// OutdoorPvP zone scripts on tower/capture flips (OutdoorPvPEP.cpp:109,
 		// OutdoorPvPHP.cpp:214, OutdoorPvPNA.cpp:259, OutdoorPvPTF.cpp:322,
-		// OutdoorPvPZM.cpp:136). Go has no OutdoorPvP manager or capture-point
-		// code, so the arm stays null.
+		// OutdoorPvPZM.cpp:136); outdoor_pvp.go sends it, so an inbound copy
+		// stays null.
 		uint32(protocol.OpcodeSMSG_DEFENSE_MESSAGE),
 		uint32(protocol.OpcodeSMSG_DESTROY_OBJECT),
 		uint32(protocol.OpcodeSMSG_DESTRUCTIBLE_BUILDING_DAMAGE),

@@ -1124,6 +1124,9 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 	oldZone, oldArea, oldMap := s.player.Zone, s.areaID, s.player.Map
 	s.player.Zone, s.areaID, s.lastZoneUpdate = zoneID, areaID, now
 	stateChanged := false
+	if oldZone != s.player.Zone {
+		s.handleOutdoorPvPLeaveZone(ctx, oldZone)
+	}
 	if oldZone != s.player.Zone || oldArea != areaID {
 		stateChanged = s.updateAreaDependentAuras(ctx, s.player.Zone, areaID)
 		if oldZone != s.player.Zone {
@@ -1135,6 +1138,7 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 		stateChanged = s.applyZoneState(ctx, s.player, s.player.Zone, areaID, oldZone == s.player.Zone) || stateChanged
 	}
 	if oldZone != s.player.Zone {
+		s.handleOutdoorPvPEnterZone(ctx, s.player.Zone)
 		if oldMap == WGMapID && oldZone == WGZoneID {
 			s.server.handleWGPlayerLeave(s)
 		}
@@ -1147,7 +1151,7 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 		s.server.ensureZoneWeather(ctx, s.player.Zone, s)
 		s.updateLocalChannels(s.player.Zone)
 		s.sendLoadedGroup()
-		_ = s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(*s.player, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress), true)
+		_ = s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(*s.player, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress, s.server.outdoorPvPWorldStates(s.player.Zone)), true)
 		if s.player.Map == WSGMapID {
 			// BattlegroundWS::FillInitialWorldStates (BattlegroundWS.cpp:820-858):
 			// the live WSG world states follow the generic init block.

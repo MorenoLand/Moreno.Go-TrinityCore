@@ -1320,6 +1320,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	if s.applyZoneState(ctx, &state, zoneID, areaID, false) || auraChanged || itemChanged {
 		s.sendPlayerUpdate()
 	}
+	s.handleOutdoorPvPEnterZone(ctx, zoneID)
 	if state.Map == WGMapID && zoneID == WGZoneID {
 		s.server.handleWGPlayerEnter(s)
 	}
@@ -1327,7 +1328,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	s.lastZoneUpdate = time.Now()
 	s.updateLocalChannels(state.Zone)
 	s.exploreArea(ctx, areaID)
-	if err := s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(state, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress), true); err != nil {
+	if err := s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(state, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress, s.server.outdoorPvPWorldStates(zoneID)), true); err != nil {
 		return false
 	}
 	if state.Map == WSGMapID {
@@ -5399,6 +5400,7 @@ func (s *session) removePlayerFromMapNotify(ctx context.Context) {
 		}
 	}
 	s.fireInstancePlayerLeave(ctx, mapID, instanceID)
+	s.handleOutdoorPvPLeaveZone(ctx, s.player.Zone)
 	s.server.handleWGPlayerLeave(s)
 	s.updateAreaDependentAuras(ctx, 0, 0)
 	s.triggerMapLeaveEvent(ctx, mapID, instanceID)
@@ -5853,7 +5855,7 @@ func buildLearnedDanceMoves() []byte {
 	return packet.Bytes()
 }
 
-func buildInitWorldStates(state playerState, areaID, arenaSeasonID uint32, arenaSeasonInProgress bool) []byte {
+func buildInitWorldStates(state playerState, areaID, arenaSeasonID uint32, arenaSeasonInProgress bool, zoneStates [][2]int32) []byte {
 	season := int32(0)
 	previousSeason := int32(0)
 	if arenaSeasonInProgress {
@@ -5911,7 +5913,10 @@ func buildInitWorldStates(state playerState, areaID, arenaSeasonID uint32, arena
 			[2]int32{3681, 8}, // WS_BATTLEFIELD_WG_MAX_VEHICLE_H
 		)
 	}
-	worldStates = append(worldStates, initialZoneWorldStates(state.Zone)...)
+	if zoneStates == nil {
+		zoneStates = initialZoneWorldStates(state.Zone)
+	}
+	worldStates = append(worldStates, zoneStates...)
 	packet := protocol.NewBuffer(16 + len(worldStates)*8)
 	packet.WriteI32(int32(state.Map))
 	packet.WriteI32(int32(state.Zone))
@@ -5925,7 +5930,7 @@ func buildInitWorldStates(state playerState, areaID, arenaSeasonID uint32, arena
 }
 
 func BuildInitialWorldStates(mapID, zoneID, areaID, arenaSeasonID uint32, arenaSeasonInProgress bool) []byte {
-	return buildInitWorldStates(playerState{Map: mapID, Zone: zoneID}, areaID, arenaSeasonID, arenaSeasonInProgress)
+	return buildInitWorldStates(playerState{Map: mapID, Zone: zoneID}, areaID, arenaSeasonID, arenaSeasonInProgress, nil)
 }
 
 func buildInstanceDifficulty(difficulty uint32) []byte {

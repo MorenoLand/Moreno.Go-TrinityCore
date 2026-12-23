@@ -7520,8 +7520,7 @@ type disableCommandType struct {
 // rows for all eight DisableTypes, but only some have Go consumers.
 // DISABLE_TYPE_OUTDOORPVP (5) has exactly one C++ consumer —
 // OutdoorPvPMgr::LoadFromDB (OutdoorPvPMgr.cpp:70) skips OutdoorPvP types
-// with a disables row — and Go has no OutdoorPvP manager (server.go:2613),
-// so outdoorpvp rows are stored but unenforced until a manager lands.
+// with a disables row — and initOutdoorPvP applies it at startup.
 // DISABLE_TYPE_MMAP (7) is consumed in C++ by PathGenerator::CalculatePath
 // (PathGenerator.cpp:41) and Map::LoadMMapTile (Map.cpp:169) via
 // IsPathfindingEnabled; Go runs no navmesh pathfinder (creaturemotion.go:3920)
