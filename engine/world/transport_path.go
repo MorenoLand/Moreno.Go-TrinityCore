@@ -227,8 +227,10 @@ func transportInitialOrientations(points []wotlk.TaxiSplinePoint) []float32 {
 		positions = append(positions, transportPointVector(point))
 	}
 	last, previous := transportPointVector(points[len(points)-1]), transportPointVector(points[len(points)-2])
-	positions = append(positions, transportVectorAdd(last, transportVectorScale(transportVectorSub(last, previous), 0.2)))
-	positions = append(positions, transportVectorAdd(last, transportVectorSub(last, previous)))
+	extra := transportVectorAdd(last, transportVectorScale(transportVectorSub(last, previous), 0.2))
+	positions = append(positions, extra)
+	// Sequential in C++: extra.lerp(last, -1.0), not last + (last-prev).
+	positions = append(positions, transportVectorAdd(extra, transportVectorSub(extra, last)))
 	orientations := make([]float32, len(points))
 	for index := range points {
 		derivative := transportCatmullRomDerivative(positions[index], positions[index+1], positions[index+2], positions[index+3], 0)

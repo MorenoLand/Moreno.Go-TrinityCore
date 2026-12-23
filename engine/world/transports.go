@@ -95,8 +95,17 @@ func (s *Server) loadContinentTransports(ctx context.Context) {
 		var guid, entry, pathID, transportMapID, displayID, canBeStopped, flags, faction int64
 		var name string
 		var speed, acceleration, size float64
-		if err := rows.Scan(&guid, &entry, &name, &pathID, &speed, &acceleration, &transportMapID, &displayID, &size, &canBeStopped, &flags, &faction); err != nil || guid <= 0 || entry <= 0 || pathID <= 0 {
+		if err := rows.Scan(&guid, &entry, &name, &pathID, &speed, &acceleration, &transportMapID, &displayID, &size, &canBeStopped, &flags, &faction); err != nil || guid < 0 || entry <= 0 || pathID <= 0 {
 			continue
+		}
+		if guid == 0 {
+			// CreateTransport generates a Mo_Transport GUID when the
+			// transports row carries 0 (TransportMgr.cpp:398).
+			generated := s.generateInstanceTransportGUID(ctx)
+			if generated == 0 {
+				continue
+			}
+			guid = int64(generated)
 		}
 		points, err := s.Data.TaxiPathPoints(uint32(pathID))
 		path, pathErr := NewTransportTrajectory(points, float32(speed), float32(acceleration))
@@ -116,7 +125,7 @@ func (s *Server) loadContinentTransports(ctx context.Context) {
 		instanceOnly := false
 		if mapsUsed := transportPathMapsUsed(points); len(mapsUsed) == 1 {
 			for mapID := range mapsUsed {
-				if mapEntry, found, err := s.Data.Map(mapID); err == nil && found && mapEntry.InstanceType != 0 {
+				if mapEntry, found, err := s.Data.Map(mapID); err == nil && found && mapEntry.Instanceable() {
 					instanceOnly = true
 				}
 			}
@@ -153,6 +162,9 @@ func (s *Server) loadContinentTransports(ctx context.Context) {
 		s.transportMu.Unlock()
 		s.relocateTransportCreatureMotions(ctx, transport.passengerCreatures())
 		loaded++
+	}
+	if err := rows.Err(); err != nil && s.Logger != nil {
+		s.Logger.Warn("continent transport load truncated", "error", err)
 	}
 	if s.Logger != nil {
 		s.Logger.Info("continent transports loaded", "count", loaded)
@@ -218,7 +230,7 @@ func (s *Server) createInstanceTransport(ctx context.Context, entry, mapID, inst
 			if usedMapID != mapID {
 				return nil
 			}
-			if mapEntry, found, mapErr := s.Data.Map(usedMapID); mapErr != nil || !found || mapEntry.InstanceType == 0 {
+			if mapEntry, found, mapErr := s.Data.Map(usedMapID); mapErr != nil || !found || !mapEntry.Instanceable() {
 				return nil
 			}
 		}
@@ -296,7 +308,7 @@ func (s *Server) createInstanceTransports(ctx context.Context, mapID, instanceID
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT entry FROM gameobject_template WHERE type = 15`)
+	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT entry FROM gameobject_template WHERE type = 15 ORDER BY entry ASC`)
 	if err != nil {
 		if !missingTable(err) && s.Logger != nil {
 			s.Logger.Warn("instance transport lookup failed", "map", mapID, "instance", instanceID, "error", err)
@@ -310,6 +322,9 @@ func (s *Server) createInstanceTransports(ctx context.Context, mapID, instanceID
 			continue
 		}
 		s.createInstanceTransport(ctx, uint32(entry), mapID, instanceID)
+	}
+	if err := rows.Err(); err != nil && s.Logger != nil {
+		s.Logger.Warn("instance transport lookup truncated", "map", mapID, "instance", instanceID, "error", err)
 	}
 }
 

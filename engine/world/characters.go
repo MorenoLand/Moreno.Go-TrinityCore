@@ -1136,7 +1136,7 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	// the worldport route already does this, but a first login into
 	// the instance after a restart never created the gunship, so
 	// buildMapTransportUpdates below streamed nothing.
-	if mapEntry.IsDungeon() && state.InstanceID != 0 {
+	if mapEntry.Instanceable() && state.InstanceID != 0 {
 		s.server.createInstanceTransports(ctx, state.Map, state.InstanceID)
 	}
 	updates, err := s.server.buildPlayerUpdate(state)
@@ -2087,7 +2087,7 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	// halls_of_reflection.h:109-110) have no `transports`-table row, so
 	// instance entry is their only creation moment — before the
 	// entering player streams the map below.
-	if mapEntry.IsDungeon() && selection.InstanceID != 0 {
+	if mapEntry.Instanceable() && selection.InstanceID != 0 {
 		s.server.createInstanceTransports(ctx, state.Map, selection.InstanceID)
 	}
 	if err := s.write(initialUpdate.Opcode, initialUpdate.Payload.Bytes(), true); err != nil {
