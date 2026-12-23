@@ -590,7 +590,7 @@ func (s *Server) scriptAbsorbHit(aura *activeAura, remainingDamage uint32, parry
 // handled is true whenever the DBC reads, so the generic pool leg never
 // consumes this aura's amount — an unreadable DBC falls through to it,
 // the scriptAbsorbHit convention.
-func (s *session) ardentDefenderAbsorbHit(aura *activeAura, remainingDamage uint32) (uint32, bool, bool) {
+func (s *session) ardentDefenderAbsorbHit(aura *activeAura, remainingDamage uint32, heal **uint32) (uint32, bool, bool) {
 	if s == nil || s.player == nil || aura == nil || aura.SpellID != 31850 || remainingDamage == 0 {
 		return 0, false, false
 	}
@@ -628,7 +628,7 @@ func (s *session) ardentDefenderAbsorbHit(aura *activeAura, remainingDamage uint
 			defenseFactor = 1
 		}
 		healBP := uint32(uint64(maxHealth) * uint64(int64(math.Round(float64(healPct)*defenseFactor))) / 100)
-		s.castSpellDirectWithBasePoint(context.Background(), 66235, s.playerGUID, healBP)
+		*heal = &healBP
 		s.replaceSpellCooldownEntry(spellCooldown{Spell: 66235, End: time.Now().UnixMilli() + 120*1000})
 		return damage, false, true
 	}
@@ -794,6 +794,7 @@ func (s *session) applyAbsorptionShields(damage uint32, schoolMask uint8) (absor
 	remainingDamage = damage
 	var exhaustedSpells []uint32
 	var guardianHeal uint32
+	var ardentHeal *uint32 // cast once castMu is released
 	var absorbPending []absorbHookPending
 	var absorbAfter []absorbAfterPending
 
@@ -869,7 +870,7 @@ func (s *session) applyAbsorptionShields(damage uint32, schoolMask uint8) (absor
 				// only their own spell school. A zero MiscValue absorbs
 				// nothing, like C++ — there is no all-schools fallback.
 				if aura.MiscValue&int32(schoolMask) != 0 {
-					if absorbThis, depleted, ok := s.ardentDefenderAbsorbHit(aura, remainingDamage); ok {
+					if absorbThis, depleted, ok := s.ardentDefenderAbsorbHit(aura, remainingDamage, &ardentHeal); ok {
 						remainingDamage -= absorbThis
 						absorbed += absorbThis
 						if depleted {
@@ -1056,6 +1057,9 @@ func (s *session) applyAbsorptionShields(damage uint32, schoolMask uint8) (absor
 	// folds SPELL_AURA_MOD_HEALING_RECEIVED while the aura stands, so
 	// casting inside the loop would inflate a self-cast heal with the
 	// aura's own +40%.
+	if ardentHeal != nil {
+		s.castSpellDirectWithBasePoint(context.Background(), 66235, s.playerGUID, *ardentHeal)
+	}
 	if guardianHeal > 0 {
 		s.castSpellDirectWithBasePoint(context.Background(), 48153, s.playerGUID, guardianHeal)
 	}

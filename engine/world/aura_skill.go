@@ -88,18 +88,23 @@ func (s *session) applySkillBonusArms(aura *activeAura, sign int32) {
 // widening (steal carry) or a rescale (stack change) both converge. The
 // legs are no-ops for non-skill effects and for skills not yet learned
 // (applySkillBonusArms' own gates), so no pre-check is needed here.
-func (s *session) refreshSkillBonusForAuraAmountChange(aura *activeAura, mutate func()) {
+// It reports whether the caller must run updateDefenseStats once castMu is
+// released.
+func (s *session) refreshSkillBonusForAuraAmountChange(aura *activeAura, mutate func()) bool {
 	if s == nil || aura == nil {
 		mutate()
-		return
+		return false
 	}
 	s.applySkillBonusArms(aura, -1)
 	mutate()
 	s.applySkillBonusArms(aura, 1)
-	if s.player != nil && s.auraTouchesDefenseBonus(aura) {
-		_ = s.calculatePlayerStats(context.Background(), s.player)
-		s.sendPlayerUpdate()
-	}
+	return s.player != nil && s.auraTouchesDefenseBonus(aura)
+}
+
+// updateDefenseStats recomputes the stats a defense skill bonus feeds. It locks castMu.
+func (s *session) updateDefenseStats() {
+	_ = s.calculatePlayerStats(context.Background(), s.player)
+	s.sendPlayerUpdate()
 }
 
 // reapplySkillBonusAuras mirrors the SetSkill add arm (Player.cpp:6195-6210):

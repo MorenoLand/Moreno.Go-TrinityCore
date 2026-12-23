@@ -10157,10 +10157,12 @@ func (targetSess *session) syncLinkedAuraStacks(spell wotlk.Spell, parentCasterG
 			// (CalculateAmount final term *= stack); a count-only sync
 			// left a linked periodic tick at the old stack's amount.
 			oldCount := uint32(trig.StackCount)
-			targetSess.refreshSkillBonusForAuraAmountChange(trig, func() {
+			if targetSess.refreshSkillBonusForAuraAmountChange(trig, func() {
 				trig.StackCount = uint8(want)
 				rescaleAuraAmountsByStack(trig, oldCount, uint32(want))
-			})
+			}) {
+				defer targetSess.updateDefenseStats()
+			}
 		}
 		var slot uint8
 		var positive bool
@@ -10228,10 +10230,12 @@ func (targetSess *session) propagateLinkedAuraStacks(ctx context.Context, spell 
 		if synced {
 			// Same SetStackAmount recalc as the 284 sync above.
 			oldCount := uint32(trig.StackCount)
-			targetSess.refreshSkillBonusForAuraAmountChange(trig, func() {
+			if targetSess.refreshSkillBonusForAuraAmountChange(trig, func() {
 				trig.StackCount = uint8(want)
 				rescaleAuraAmountsByStack(trig, oldCount, uint32(want))
-			})
+			}) {
+				defer targetSess.updateDefenseStats()
+			}
 		}
 		var slot uint8
 		var positive bool
@@ -25924,42 +25928,55 @@ func applyModSpellDuration(durationMs uint32, spell wotlk.Spell, positive bool, 
 // Blessing of Might 57958, Glyph of Blessing of Wisdom 57979). The
 // ATTR7_IGNORE_DURATION_MODS early-out (Object.cpp:2360) precedes both.
 func (targetSess *session) modSpellDurationPositiveLegs(durationMs uint32, spell wotlk.Spell, positive, selfCast bool) uint32 {
-	if durationMs == 0 || spell.AttributesEx7&spellAttr7IgnoreDurationMods != 0 {
-		return durationMs
-	}
-	if positive && spell.SpellFamilyName == spellFamilyPotion && targetSess.hasAura(spellMixology) &&
+	mixology, glyphMs := targetSess.spellDurationLegs(spell, selfCast)
+	return foldSpellDurationLegs(durationMs, spell, positive, mixology, glyphMs)
+}
+
+// spellDurationLegs reads the target's mixology and glyph duration legs. It
+// locks castMu, so a caller holding it resolves the legs first.
+func (targetSess *session) spellDurationLegs(spell wotlk.Spell, selfCast bool) (mixology bool, glyphMs int64) {
+	if spell.SpellFamilyName == spellFamilyPotion && targetSess.hasAura(spellMixology) &&
 		len(spell.Effects) > 0 && targetSess.player != nil && playerHasSpell(targetSess.player, spell.Effects[0].TriggerSpell) {
 		if targetSess.server != nil {
 			cache := targetSess.server.petAuraStackGroups()
 			groups := cache.spellGroups[targetSess.server.spellFirstRank(spell.ID)]
-			if _, battle := groups[1]; battle {
-				durationMs *= 2
-			} else if _, guardian := groups[2]; guardian {
-				durationMs *= 2
-			}
+			_, battle := groups[1]
+			_, guardian := groups[2]
+			mixology = battle || guardian
 		}
 	}
-	if selfCast {
+	if selfCast && len(spell.SpellFamilyFlags) > 0 {
+		glyph := uint32(0)
 		switch spell.SpellFamilyName {
 		case spellFamilyDruid:
-			if len(spell.SpellFamilyFlags) > 0 && spell.SpellFamilyFlags[0]&0x100 != 0 {
-				if amt, ok := targetSess.auraEffectAmount(57862, 0); ok {
-					durationMs = uint32(max(int64(durationMs)+int64(amt)*60*1000, 0))
-				}
+			if spell.SpellFamilyFlags[0]&0x100 != 0 {
+				glyph = 57862
 			}
 		case spellFamilyPaladin:
-			if len(spell.SpellFamilyFlags) > 0 && spell.SpellFamilyFlags[0]&0x00000002 != 0 && spell.SpellIconID == 298 {
-				if amt, ok := targetSess.auraEffectAmount(57958, 0); ok {
-					durationMs = uint32(max(int64(durationMs)+int64(amt)*60*1000, 0))
-				}
-			} else if len(spell.SpellFamilyFlags) > 0 && spell.SpellFamilyFlags[0]&0x00010000 != 0 && spell.SpellIconID == 306 {
-				if amt, ok := targetSess.auraEffectAmount(57979, 0); ok {
-					durationMs = uint32(max(int64(durationMs)+int64(amt)*60*1000, 0))
-				}
+			if spell.SpellFamilyFlags[0]&0x00000002 != 0 && spell.SpellIconID == 298 {
+				glyph = 57958
+			} else if spell.SpellFamilyFlags[0]&0x00010000 != 0 && spell.SpellIconID == 306 {
+				glyph = 57979
+			}
+		}
+		if glyph != 0 {
+			if amt, ok := targetSess.auraEffectAmount(glyph, 0); ok {
+				glyphMs = int64(amt) * 60 * 1000
 			}
 		}
 	}
-	return durationMs
+	return mixology, glyphMs
+}
+
+// foldSpellDurationLegs applies the legs spellDurationLegs resolved.
+func foldSpellDurationLegs(durationMs uint32, spell wotlk.Spell, positive, mixology bool, glyphMs int64) uint32 {
+	if durationMs == 0 || spell.AttributesEx7&spellAttr7IgnoreDurationMods != 0 {
+		return durationMs
+	}
+	if positive && mixology {
+		durationMs *= 2
+	}
+	return uint32(max(int64(durationMs)+glyphMs, 0))
 }
 
 // damageFromCasterMultiplier mirrors the SPELL_AURA_MOD_DAMAGE_FROM_CASTER
@@ -37612,10 +37629,12 @@ func (s *session) consumePoisonDoses(ctx context.Context, targetGUID uint64, poi
 			return
 		}
 		oldCount := uint32(aura.StackCount)
-		s.refreshSkillBonusForAuraAmountChange(aura, func() {
+		if s.refreshSkillBonusForAuraAmountChange(aura, func() {
 			aura.StackCount -= uint8(doses)
 			rescaleAuraAmountsByStack(aura, oldCount, uint32(aura.StackCount))
-		})
+		}) {
+			defer s.updateDefenseStats()
+		}
 		stack, slot, effectMask, positive, casterGUID, casterLevel := aura.StackCount, aura.Slot, aura.EffectMask, aura.Positive, aura.CasterGUID, aura.StoredCasterLevel
 		maxDur, dur := auraWireDurationsForAura(s, aura)
 		s.castMu.Unlock()
@@ -37634,10 +37653,12 @@ func (s *session) consumePoisonDoses(ctx context.Context, targetGUID uint64, poi
 			return
 		}
 		oldCount := uint32(aura.StackCount)
-		other.refreshSkillBonusForAuraAmountChange(aura, func() {
+		if other.refreshSkillBonusForAuraAmountChange(aura, func() {
 			aura.StackCount -= uint8(doses)
 			rescaleAuraAmountsByStack(aura, oldCount, uint32(aura.StackCount))
-		})
+		}) {
+			defer other.updateDefenseStats()
+		}
 		stack, slot, effectMask, positive, casterGUID, casterLevel := aura.StackCount, aura.Slot, aura.EffectMask, aura.Positive, aura.CasterGUID, aura.StoredCasterLevel
 		maxDur, dur := auraWireDurationsForAura(other, aura)
 		other.castMu.Unlock()
@@ -38149,9 +38170,10 @@ func (s *session) queueNextSwingSpell(ctx context.Context, castID uint8, spellID
 			target.ReadSrc = s.readSeedSrcPosition()
 		}
 	}
+	powerCost := s.calculateSpellPowerCost(spell)
 	s.castMu.Lock()
 	old := s.nextSwing
-	s.nextSwing = &queuedNextSwing{CastID: castID, SpellID: spellID, Spell: spell, Target: target, WireObjectGUID: wireObjectGUID, CastItemGUID: castItemGUID, CastItemEntry: castItemEntry, PowerCost: s.calculateSpellPowerCost(spell)}
+	s.nextSwing = &queuedNextSwing{CastID: castID, SpellID: spellID, Spell: spell, Target: target, WireObjectGUID: wireObjectGUID, CastItemGUID: castItemGUID, CastItemEntry: castItemEntry, PowerCost: powerCost}
 	s.castMu.Unlock()
 	if old != nil {
 		// Spell::cancel PREPARING arm (Spell.cpp:3218-3224) without the
@@ -41264,9 +41286,11 @@ func (s *session) refreshCommandAura(spellID, durationMs uint32) bool {
 	existing.UsingCharges = maxCharges != 0
 	// SetStackAmount recalc (SpellAuras.cpp:1008) on the increase only.
 	if raised {
-		s.refreshSkillBonusForAuraAmountChange(existing, func() {
+		if s.refreshSkillBonusForAuraAmountChange(existing, func() {
 			rescaleAuraAmountsByStack(existing, oldCount, uint32(cur))
-		})
+		}) {
+			defer s.updateDefenseStats()
+		}
 	}
 	existing.DurationMs = durationMs
 	existing.RemainingMs = durationMs
@@ -41609,6 +41633,34 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	if s.server != nil && s.player != nil && casterGUID != 0 && casterGUID != s.playerGUID {
 		drSource = s.server.diminishingSource(s.player.Map, s.player.InstanceID, casterGUID)
 	}
+	// Aura::SaveCasterInfo (SpellAuras.cpp:504-510): the periodic crit
+	// chance is stored at apply, so ticks roll the apply-time chance
+	// (AuraEffect::GetCritChanceFor, SpellAuraEffects.cpp:843-846) even
+	// when the caster's auras change mid-duration. A creature caster
+	// has no session, so its records keep 0 and the tick falls back to
+	// the null-caster arm, as today.
+	critChance := float32(0)
+	if casterSess != nil && s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			critChance = casterSess.periodicCritChanceForAura(sp, s.playerGUID, uint8(sp.SchoolMask))
+		}
+	}
+	// The ModSpellDuration folds read the target's auras under castMu, so
+	// they resolve before it is taken.
+	var mechanicMod, mechanicModNotStack, dispelMod, dispelModNotStack int32
+	var mixologyDuration bool
+	var glyphDurationMs int64
+	if durationMs > 0 && s.server != nil && s.server.Data != nil {
+		if sp, found, _ := s.server.Data.Spell(spellID); found {
+			mechMask := spellMechanicMaskByEffectMask(sp, spellWholeAuraEffectMask(sp))
+			dispel := int32(sp.DispelType)
+			mechanicMod = s.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask)
+			mechanicModNotStack = s.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask)
+			dispelMod = s.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel)
+			dispelModNotStack = s.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel)
+			mixologyDuration, glyphDurationMs = s.spellDurationLegs(sp, casterGUID == s.playerGUID)
+		}
+	}
 	s.castMu.Lock()
 	if s.activeAuras == nil {
 		s.activeAuras = make(map[uint32]*activeAura)
@@ -41621,11 +41673,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			s.applySkillBonusArms(existing, -1)
 		}
 		if !existing.Stopped && s.auraTouchesDefenseBonus(existing) {
-			// Deferred past every castMu unlock below: both calls lock it.
-			defer func() {
-				_ = s.calculatePlayerStats(context.Background(), s.player)
-				s.sendPlayerUpdate()
-			}()
+			defer s.updateDefenseStats()
 		}
 		existing.Stopped = true
 		if existing.Timer != nil {
@@ -41857,19 +41905,12 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	}
 	if !positive && durationMs > 0 && s != nil && s.server != nil && s.server.Data != nil {
 		if sp, found, _ := s.server.Data.Spell(spellID); found {
-			mechMask := spellMechanicMaskByEffectMask(sp, spellWholeAuraEffectMask(sp))
-			dispel := int32(sp.DispelType)
-			durationMs = applyModSpellDuration(durationMs, sp, positive,
-				s.totalAuraModifierByMechanicMask(spellAuraMechanicDurationMod, mechMask),
-				s.maxNegativeAuraModifierByMechanicMask(spellAuraMechanicDurationModNotStack, mechMask),
-				s.totalAuraModifierByMiscValue(spellAuraModDurationByDispel, dispel),
-				s.maxNegativeAuraModifierByMiscValue(spellAuraModDurationByDispelNotStack, dispel),
-			)
+			durationMs = applyModSpellDuration(durationMs, sp, positive, mechanicMod, mechanicModNotStack, dispelMod, dispelModNotStack)
 		}
 	}
 	if !persistentAreaAura && s.server != nil && s.server.Data != nil {
 		if sp, found, _ := s.server.Data.Spell(spellID); found {
-			durationMs = s.modSpellDurationPositiveLegs(durationMs, sp, positive, casterGUID == s.playerGUID)
+			durationMs = foldSpellDurationLegs(durationMs, sp, positive, mixologyDuration, glyphDurationMs)
 		}
 	}
 	// Unit::IsHighestExclusiveAura (Unit.cpp:13991): a fresh aura whose
@@ -41929,18 +41970,6 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 					return
 				}
 			}
-		}
-	}
-	// Aura::SaveCasterInfo (SpellAuras.cpp:504-510): the periodic crit
-	// chance is stored at apply, so ticks roll the apply-time chance
-	// (AuraEffect::GetCritChanceFor, SpellAuraEffects.cpp:843-846) even
-	// when the caster's auras change mid-duration. A creature caster
-	// has no session, so its records keep 0 and the tick falls back to
-	// the null-caster arm, as today.
-	critChance := float32(0)
-	if casterSess != nil && s.server != nil && s.server.Data != nil {
-		if sp, found, _ := s.server.Data.Spell(spellID); found {
-			critChance = casterSess.periodicCritChanceForAura(sp, s.playerGUID, uint8(sp.SchoolMask))
 		}
 	}
 	aura := &activeAura{
@@ -46863,6 +46892,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		// 132 ChangeAmount capture: pre-merge effective maxima for
 		// the merge arms below (castMu must not be held).
 		mergePowerMaxima := targetSess.capturePowerPctMaxima(spell.ID)
+		chargeModOwner := s.server.spellModOwnerSession(targetSess.player.Map, targetSess.player.InstanceID, casterGUID)
 		targetSess.castMu.Lock()
 		if targetSess.auras == nil {
 			targetSess.auras = make(map[uint32]struct{})
@@ -46909,9 +46939,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			if !firstMerge {
 				// ChangeAmount re-credit: the merge recalculates the
 				// amounts, so the old skill bonus leaves first.
-				targetSess.refreshSkillBonusForAuraAmountChange(existing, func() {
+				if targetSess.refreshSkillBonusForAuraAmountChange(existing, func() {
 					refreshLaterAuraEffectBasepoints(existing, spell, eff, amount)
-				})
+				}) {
+					defer targetSess.updateDefenseStats()
+				}
 				// Later effects of the same cast only refresh amounts, so
 				// without this the record's EffectMask would miss this
 				// effect and per-effect folds (immunity misc, HasAuraType)
@@ -47015,9 +47047,11 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			if carry := s.rollingPeriodicCarryOver(existing, spell, eff, casterGUID); carry != 0 {
 				mergeAmount = uint32(int32(amount) + carry)
 			}
-			targetSess.refreshSkillBonusForAuraAmountChange(existing, func() {
+			if targetSess.refreshSkillBonusForAuraAmountChange(existing, func() {
 				refreshAuraEffectBasepoints(existing, spell, eff, mergeAmount)
-			})
+			}) {
+				defer targetSess.updateDefenseStats()
+			}
 			// Spell::TargetInfo::DoDamageAndTriggers (Spell.cpp:2654-2668):
 			// a re-cast re-applies the not-yet-applied effects of the
 			// existing HitAura — only the first effect runs the merge, so
@@ -47257,8 +47291,7 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				targetSess.applySkillBonusArms(existing, -1)
 			}
 			if !existing.Stopped && targetSess.auraTouchesDefenseBonus(existing) {
-				_ = targetSess.calculatePlayerStats(ctx, targetSess.player)
-				targetSess.sendPlayerUpdate()
+				defer targetSess.updateDefenseStats()
 			}
 			existing.Stopped = true
 			if existing.Timer != nil {
@@ -47296,9 +47329,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 
 		// Aura::CalcMaxCharges (SpellAuras.cpp:951-962): the DBC proc
 		// charges folded through the caster's spell-mod owner's
-		// SPELLMOD_CHARGES mods. No castMu is held here, so the locking
-		// fold runs.
-		playerMaxCharges := s.server.calcAuraMaxCharges(spell, targetSess.player.Map, targetSess.player.InstanceID, casterGUID)
+		// SPELLMOD_CHARGES mods. targetSess.castMu is held, so a mod owner
+		// that is this same session takes the locked fold.
+		playerMaxCharges := calcAuraMaxChargesFor(spell, chargeModOwner, chargeModOwner == targetSess)
 		aura := &activeAura{
 			SpellID:            spell.ID,
 			DispelType:         spell.DispelType,
@@ -47331,7 +47364,6 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			RemainingCharges:   playerMaxCharges,
 			// Aura::m_isUsingCharges (SpellAuras.cpp:442).
 			UsingCharges: playerMaxCharges != 0,
-			CritChance:   s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask)),
 		}
 		setAuraEffectPersistence(aura, spell, eff, amount)
 		if eff.Aura == 4 && previous != nil && previous.AuraType == 4 {
@@ -47445,6 +47477,10 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			}
 		}
 		purgeIDs = append(purgeIDs, highest.purge...)
+		targetSess.castMu.Unlock()
+		critChance := s.periodicCritChanceForAura(spell, targetGUID, uint8(schoolMask))
+		targetSess.castMu.Lock()
+		aura.CritChance = critChance
 		targetSess.castMu.Unlock()
 		// Unit::_ApplyAura (Unit.cpp:3505-3506): a NOT_SEATED aura sits its
 		// target down on apply — the target-session twin of the self-cast

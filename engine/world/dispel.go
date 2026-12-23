@@ -1128,6 +1128,7 @@ func (ts *session) dispelPlayerAuraCharge(spellID uint32) bool {
 	maxima := ts.capturePowerPctMaxima(spellID)
 	ts.castMu.Lock()
 	aura := ts.activeAuras[spellID]
+	lastStack := aura != nil && aura.StackCount <= 1
 	dispelCharges := false
 	if aura != nil && !aura.Stopped {
 		if ts.server != nil && ts.server.Data != nil {
@@ -1156,9 +1157,11 @@ func (ts *session) dispelPlayerAuraCharge(spellID uint32) bool {
 			aura.StackCount--
 			// SetStackAmount re-credit: the surviving stack loss
 			// rescales the amounts, so the skill bonus follows.
-			ts.refreshSkillBonusForAuraAmountChange(aura, func() {
+			if ts.refreshSkillBonusForAuraAmountChange(aura, func() {
 				rescaleAuraAmountsByStack(aura, oldCount, uint32(aura.StackCount))
-			})
+			}) {
+				defer ts.updateDefenseStats()
+			}
 			advanceAuraDuration(aura, time.Now())
 		}
 	}
@@ -1176,7 +1179,7 @@ func (ts *session) dispelPlayerAuraCharge(spellID uint32) bool {
 			// A zero StackCount reads as a single stack (the
 			// auraUpdateRecords wire default), so ModStackAmount(-1) on
 			// it removes the aura.
-			removed = aura.StackCount <= 1
+			removed = lastStack
 		}
 		if !removed {
 			count = auraWireStackCount(aura)
@@ -1212,6 +1215,7 @@ func (s *session) dispelCreatureAuraCharge(key creatureAuraKey, spellID uint32, 
 	if s.server.activeCreatureAuras != nil {
 		aura = s.server.activeCreatureAuras[key][spellID]
 	}
+	lastStack := aura != nil && aura.StackCount <= 1
 	dispelCharges := false
 	if aura != nil && !aura.Stopped {
 		if s.server.Data != nil {
@@ -1249,7 +1253,7 @@ func (s *session) dispelCreatureAuraCharge(key creatureAuraKey, spellID uint32, 
 			// A zero StackCount reads as a single stack (the
 			// auraUpdateRecords wire default), so ModStackAmount(-1) on
 			// it removes the aura.
-			removed = aura.StackCount <= 1
+			removed = lastStack
 		}
 		if !removed {
 			count = auraWireStackCount(aura)
@@ -1302,6 +1306,7 @@ func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32
 		s.auraMu.Unlock()
 		return false
 	}
+	lastStack := aura != nil && aura.StackCount <= 1
 	if aura != nil && !aura.Stopped && aura.StackCount > 1 {
 		oldCount := uint32(aura.StackCount)
 		aura.StackCount--
@@ -1316,7 +1321,7 @@ func (s *Server) removeCreatureAuraFromStack(key creatureAuraKey, spellID uint32
 		// A zero StackCount reads as a single stack (the
 		// auraUpdateRecords wire default), so ModStackAmount(-1) on
 		// it removes the aura.
-		removed = aura.StackCount <= 1
+		removed = lastStack
 		if !removed {
 			count = auraWireStackCount(aura)
 		}
@@ -1433,6 +1438,7 @@ func (s *session) removePlayerAuraFromStack(spellID uint32, casterGUID uint64) b
 		s.castMu.Unlock()
 		return false
 	}
+	lastStack := aura != nil && aura.StackCount <= 1
 	if aura != nil && !aura.Stopped && aura.StackCount > 1 {
 		// Aura::ModStackAmount(-1): the aura loses one stack and
 		// survives while stacks remain; no timer refresh on decrement.
@@ -1440,9 +1446,11 @@ func (s *session) removePlayerAuraFromStack(spellID uint32, casterGUID uint64) b
 		aura.StackCount--
 		// SetStackAmount re-credit: the surviving stack loss
 		// rescales the amounts, so the skill bonus follows.
-		s.refreshSkillBonusForAuraAmountChange(aura, func() {
+		if s.refreshSkillBonusForAuraAmountChange(aura, func() {
 			rescaleAuraAmountsByStack(aura, oldCount, uint32(aura.StackCount))
-		})
+		}) {
+			defer s.updateDefenseStats()
+		}
 		advanceAuraDuration(aura, time.Now())
 	}
 	var slot uint8
@@ -1456,7 +1464,7 @@ func (s *session) removePlayerAuraFromStack(spellID uint32, casterGUID uint64) b
 		// A zero StackCount reads as a single stack (the
 		// auraUpdateRecords wire default), so ModStackAmount(-1) on
 		// it removes the aura.
-		removed = aura.StackCount <= 1
+		removed = lastStack
 		if !removed {
 			count = auraWireStackCount(aura)
 		}
@@ -2153,6 +2161,12 @@ func (s *session) carryStealVictimEffects(spellID uint32, victimFx *victimEffect
 	if victimFx == nil {
 		return
 	}
+	defenseChanged := false
+	defer func() {
+		if defenseChanged {
+			s.updateDefenseStats()
+		}
+	}()
 	s.castMu.Lock()
 	defer s.castMu.Unlock()
 	aura := s.activeAuras[spellID]
@@ -2162,7 +2176,7 @@ func (s *session) carryStealVictimEffects(spellID uint32, victimFx *victimEffect
 	// The fresh-steal apply credited the synthetic single-effect
 	// amounts; the victim-live carry replaces them, so the skill
 	// bonus follows the ChangeAmount -old/+new dance.
-	s.refreshSkillBonusForAuraAmountChange(aura, func() {
+	defenseChanged = s.refreshSkillBonusForAuraAmountChange(aura, func() {
 		aura.EffectMask = victimFx.effectMask
 		aura.Amounts = victimFx.amounts
 		aura.BaseAmounts = victimFx.baseAmounts
@@ -2406,7 +2420,7 @@ func (s *session) recalculateStolenAuraAmounts(spellID uint32, stSpell wotlk.Spe
 			primaryIdx = i
 		}
 	}
-	s.refreshSkillBonusForAuraAmountChange(aura, func() {
+	if s.refreshSkillBonusForAuraAmountChange(aura, func() {
 		for i, eff := range stSpell.Effects {
 			if victimFx.effectMask&(1<<uint(i)) == 0 || victimFx.recalculateMask&(1<<uint(i)) == 0 {
 				continue
@@ -2425,7 +2439,9 @@ func (s *session) recalculateStolenAuraAmounts(spellID uint32, stSpell wotlk.Spe
 				aura.Amount = uint32(recomputed)
 			}
 		}
-	})
+	}) {
+		defer s.updateDefenseStats()
+	}
 	s.castMu.Unlock()
 }
 
@@ -2480,7 +2496,7 @@ func (s *session) recalculateLiveAuraAmounts(spellID uint32) {
 			primaryIdx = i
 		}
 	}
-	s.refreshSkillBonusForAuraAmountChange(aura, func() {
+	if s.refreshSkillBonusForAuraAmountChange(aura, func() {
 		for i, eff := range sp.Effects {
 			if aura.EffectMask&(1<<uint(i)) == 0 || aura.RecalculateMask&(1<<uint(i)) == 0 {
 				continue
@@ -2495,7 +2511,9 @@ func (s *session) recalculateLiveAuraAmounts(spellID uint32) {
 				aura.Amount = uint32(recomputed)
 			}
 		}
-	})
+	}) {
+		defer s.updateDefenseStats()
+	}
 }
 
 // stolenAuraMergesInto reports whether the stealer-side merge of
@@ -2606,9 +2624,11 @@ func (s *session) mergeStolenAura(spellID uint32, stSpell wotlk.Spell, spellKnow
 		// SetStackAmount recalc (SpellAuras.cpp:1008) on the increase: the
 		// stolen stack must scale the amounts up, or a later decrement
 		// would divide amounts that were never multiplied.
-		s.refreshSkillBonusForAuraAmountChange(existing, func() {
+		if s.refreshSkillBonusForAuraAmountChange(existing, func() {
 			rescaleAuraAmountsByStack(existing, oldCount, uint32(cur))
-		})
+		}) {
+			defer s.updateDefenseStats()
+		}
 		// The ModStackAmount refresh flag is unconditional on increase
 		// (SpellAuras.cpp:1042): RefreshTimers and the charge reset run
 		// even when the stack clamps at the max — SetCharges(
