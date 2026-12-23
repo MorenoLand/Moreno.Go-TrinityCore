@@ -813,6 +813,7 @@ type session struct {
 	playerControlNextAt       time.Time
 	playerControlSpeedPending bool
 	playerSpline              playerSplineRun
+	legSpline                 atomic.Pointer[moveSpline]
 	// factionNativeAfterRemove mirrors Unit::RestoreFaction in the
 	// AuraEffect::HandleAuraModFaction remove leg (SpellAuraEffects.cpp:4808):
 	// removing a 243 aura restores the native faction unconditionally, even

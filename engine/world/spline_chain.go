@@ -29,7 +29,7 @@ type splineChainKey struct {
 	ChainID uint16
 }
 
-// splineChainRun is a live SplineChainMovementGenerator, or the point walker of a MoveCirclePath when Cyclic is set.
+// splineChainRun is a live SplineChainMovementGenerator, or the generic generator of a MoveCirclePath spline when Cyclic is set.
 type splineChainRun struct {
 	Links       []splineChainLink
 	PointID     uint32
@@ -42,11 +42,7 @@ type splineChainRun struct {
 	Suspended   bool   // MOVEMENTGENERATOR_FLAG_DEACTIVATED under a fear, confuse, distract, jump, fall or charge
 	VictimGUID  uint64 // the victim being chased when the run was installed; a different one replaces the run with its chase
 
-	Cyclic       bool
-	EnteredCycle bool
-	PointIndex   int // next circle point to send
-	Flying       bool
-	AnimTier     int
+	Cyclic bool
 	// SplineSyncDue is Unit::UpdateSplineMovement's m_splineSyncTimer
 	// (Unit.cpp:515-524) for a cyclic run: SMSG_FLIGHT_SPLINE_SYNC
 	// goes out every 5s while the cyclic spline runs. The C++
@@ -146,7 +142,7 @@ func (s *Server) moveAlongSplineChain(ctx context.Context, motion *creatureMotio
 	if len(chain) == 0 {
 		return false
 	}
-	s.installSplineChain(motion, &splineChainRun{Links: chain, PointID: pointID, Walk: walk, AnimTier: animTierNone}, time.Now())
+	s.installSplineChain(motion, &splineChainRun{Links: chain, PointID: pointID, Walk: walk}, time.Now())
 	return true
 }
 
@@ -215,7 +211,7 @@ func (s *Server) resumeSplineChain(motion *creatureMotion, now time.Time) bool {
 	if info == nil || info.empty() {
 		return false
 	}
-	s.installSplineChain(motion, &splineChainRun{Links: info.Chain, PointID: info.PointID, Walk: info.IsWalkMode, NextIndex: int(info.SplineIndex), NextFirstWP: int(info.PointIndex), ResumeMs: info.TimeToNext, AnimTier: animTierNone}, now)
+	s.installSplineChain(motion, &splineChainRun{Links: info.Chain, PointID: info.PointID, Walk: info.IsWalkMode, NextIndex: int(info.SplineIndex), NextFirstWP: int(info.PointIndex), ResumeMs: info.TimeToNext}, now)
 	return int(info.SplineIndex) < len(info.Chain)
 }
 
@@ -318,6 +314,9 @@ func (s *Server) stepSplineChain(ctx context.Context, motion *creatureMotion, no
 		}
 		run.Suspended = run.Initialized
 		s.motionMu.Unlock()
+		if run.Cyclic {
+			s.stopAbandonedCircle(motion)
+		}
 		return false
 	}
 	// UnitAI::AttackStart (UnitAI.cpp:29-40): a new victim's MoveChase replaces the chain.
@@ -326,6 +325,9 @@ func (s *Server) stepSplineChain(ctx context.Context, motion *creatureMotion, no
 	} else if motion.TargetGUID != run.VictimGUID && !motion.NoCombatMovement {
 		motion.SplineChain = nil
 		s.motionMu.Unlock()
+		if run.Cyclic {
+			s.stopAbandonedCircle(motion)
+		}
 		return false
 	}
 	flying, reset := motion.Moving && now.Before(motion.MoveEnds), run.Suspended
@@ -358,74 +360,11 @@ func (s *Server) stepSplineChain(ctx context.Context, motion *creatureMotion, no
 	return true
 }
 
-// sendCirclePoint sends the next point of a cyclic run. A failed launch ends the run.
-func (s *Server) sendCirclePoint(motion *creatureMotion) bool {
-	s.motionMu.Lock()
-	run := motion.SplineChain
-	if run == nil || !run.Cyclic || run.PointIndex >= len(run.Links[0].Points) {
-		s.motionMu.Unlock()
-		return false
-	}
-	pt, speed := run.Links[0].Points[run.PointIndex], run.Links[0].Velocity
-	s.motionMu.Unlock()
-	if s.launchCreatureScriptSplineSpeed(motion, pt.X, pt.Y, pt.Z, run.Walk, movementGeneratorSplineChain, 0, true, speed, run.Flying, run.AnimTier, false, speed, 0, false) {
-		return true
-	}
-	s.motionMu.Lock()
-	if motion.SplineChain == run {
-		motion.SplineChain = nil
-	}
-	s.motionMu.Unlock()
-	return false
-}
-
-// splineChainClosedLength is the closed-loop length of a chain link's
-// points: consecutive segments plus the closing segment from the last
-// point back to the first, the length a cyclic spline traverses per
-// revolution.
-func splineChainClosedLength(points []splineChainPoint) float64 {
-	if len(points) < 2 {
-		return 0
-	}
-	total := float64(0)
-	for i := 1; i < len(points); i++ {
-		total += distance3D(points[i-1].X, points[i-1].Y, points[i-1].Z, points[i].X, points[i].Y, points[i].Z)
-	}
-	total += distance3D(points[len(points)-1].X, points[len(points)-1].Y, points[len(points)-1].Z, points[0].X, points[0].Y, points[0].Z)
-	return total
-}
-
-// moveCirclePath is MotionMaster::MoveCirclePath
-// (MotionMaster.cpp:827-865): a GenericMovementGenerator
-// (EFFECT_MOTION_TYPE 16) whose spline is the owner's current
-// position followed by stepCount points around the circle
-// (center + radius at angle, step 2*PI/stepCount, clockwise
-// negated), SetCyclic so it loops until superseded. Go walks it
-// as a single-link cyclic spline-chain run: landCirclePoint
-// sends one point at a time and wraps to point 0 at the end with
-// no wait and no inform, matching the C++ cyclic spline. The
-// flying branch takes the passed z; the ground branch takes
-// GetMapHeight(x, y, z) + GetHoverOffset() per point (the search
-// origin lifts by the creature's collision height, and the hover
-// offset is HoverHeight while the HOVER flag is set, Unit.h:1648).
-// After the first
-// revolution the owner's starting point is removed and the
-// velocity re-derived to preserve the first cycle's duration
-// (MoveSpline.cpp:290-330, the enter-cycle arm in
-// landCirclePoint). All in-tree callers fly (quel_delar sword,
-// malygos phase 3, yogg-saron). Speed is the Launch-selected
-// velocity (creatureSplineVelocity): the flying branch's SetFly
-// only sets the spline flying flag (MoveSplineInit.h:146) — the
-// velocity still comes from SelectSpeedType, which for creatures
-// never takes the FLYING leg (player-only flag), so the circle
-// runs at MOVE_RUN, not the flight speed. A non-chain launch
-// supersedes the run (the LAND
-// leg's MoveLand); StopMoving alone does not clear a chain run
-// (the standing MoveClear collapse delta), so callers halt a
-// circle with a fresh launch. stepCount 0 or radius <= 0 fails
-// validation with no spline, like the sub-0.001 speed leg.
+// moveCirclePath is MotionMaster::MoveCirclePath (MotionMaster.cpp:827-865): one
+// cyclic spline over the live position and stepCount points around the circle,
+// run by a generic generator until something replaces it.
 func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, centerX, centerY, centerZ, radius float32, clockwise bool, stepCount uint8) bool {
-	if s == nil || motion == nil || stepCount == 0 || radius <= 0 {
+	if s == nil || motion == nil || stepCount == 0 {
 		return false
 	}
 	// Snapshot the launch state under the lock; the ground heights
@@ -457,16 +396,8 @@ func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, cen
 	collisionHeight := creatureCollisionHeightOrDefault(s, motion)
 	walk := !flying || motion.Walking
 	speed := creatureSplineVelocity(motion, walk)
-	// MoveSplineInit::Launch (MoveSplineInit.cpp:123) caps the velocity at
-	// 50 for a flying-flag spline — min(velocity, catmullrom||flying ? 50 :
-	// max(28, run*4)) — and MoveCirclePath sets that flag only on the
-	// flying branch (MotionMaster.cpp:851-855, SetFly). The non-flying
-	// leg caps at max(28, run*4), which the walk speed never exceeds, so
-	// only a flying circle can bind: a script-set MOVE_RUN rate can push
-	// a flying circle's run speed past 50, where C++ clamps the spline
-	// and Go previously did not.
-	if flying && speed > 50 {
-		speed = 50
+	if flying {
+		speed = min(speed, 50) // MoveSplineInit.cpp:123
 	}
 	s.motionMu.Unlock()
 	angle := math.Atan2(float64(oy-centerY), float64(ox-centerX))
@@ -474,11 +405,8 @@ func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, cen
 	if clockwise {
 		step = -step
 	}
-	// C++ pushes the owner's current position first — it is removed
-	// after the first cycle by the enter-cycle arm, so the run's
-	// point 0 is the pre-cycle position, not a circle point.
-	points := make([]splineChainPoint, 0, int(stepCount)+1)
-	points = append(points, splineChainPoint{X: ox, Y: oy, Z: oz})
+	points := make([]transportVector, 0, int(stepCount)+1)
+	points = append(points, transportVector{x: ox, y: oy, z: oz})
 	for i := uint8(0); i < stepCount; i++ {
 		px := centerX + radius*float32(math.Cos(angle))
 		py := centerY + radius*float32(math.Sin(angle))
@@ -488,109 +416,103 @@ func (s *Server) moveCirclePath(ctx context.Context, motion *creatureMotion, cen
 				pz = ground + hoverOffset
 			}
 		}
-		points = append(points, splineChainPoint{X: px, Y: py, Z: pz})
+		points = append(points, transportVector{x: px, y: py, z: pz})
 		angle += step
 	}
-	animTier := animTierNone
+	if speed < 0.001 {
+		return false
+	}
+	flags := splineFlagCyclic | splineFlagEnterCycle
 	if flying {
-		animTier = animTierHover
+		flags |= legSplineFlags(false, true, animTierHover, false)
 	}
 	s.motionMu.Lock()
 	if motion.X != storedX || motion.Y != storedY || motion.Z != storedZ || motion.SplineChain != prevChain {
 		s.motionMu.Unlock()
 		return false
 	}
-	run := &splineChainRun{
-		Links:    []splineChainLink{{Velocity: speed, Points: points}},
-		Cyclic:   true,
-		Walk:     walk,
-		Flying:   flying,
-		AnimTier: animTier,
-	}
-	replaceWithSplineRunLocked(motion, run)
+	replaceWithSplineRunLocked(motion, &splineChainRun{Cyclic: true})
+	now := time.Now()
+	sp := newMoveSpline(points, flags|creatureSplineStateFlags(motion), speed, creatureSplineHeading(motion, now), 0, now)
+	motion.Spline = sp
+	motion.Moving, motion.MoveEnds, motion.MoveVelocity, motion.ScriptMoveExplicitSpeed = true, now.Add(time.Duration(sp.length)*time.Millisecond), speed, speed
+	motion.ScriptMoveFromKnown, motion.ScriptMovePath, motion.ScriptMoveParabolicAmp, motion.ScriptMoveFalling = false, nil, 0, false
+	motion.ScriptMoveType, motion.ScriptMovePointID, motion.ScriptMoveAnimTier = movementGeneratorEffect, 0, animTierNone
+	motion.ScriptMoveFinalOrient, motion.ScriptMoveFinalOrientKnown = 0, false
+	motion.X, motion.Y, motion.Z = ox, oy, oz
+	motion.ScriptMoveDestX, motion.ScriptMoveDestY, motion.ScriptMoveDestZ = ox, oy, oz
+	instanceID, guid, phase, transportGUID := motion.InstanceID, motion.GUID, motion.PhaseMask, motion.TransportGUID
 	s.motionMu.Unlock()
-	return s.sendCirclePoint(motion)
+	packet := sp.monsterMove(guid, transportGUID, s.monsterMoveTransportSeat(mapID, instanceID, guid, transportGUID))
+	s.broadcastMonsterMovePacketInInstance(mapID, instanceID, guid, ox, oy, ox, oy, oz, walk, phase, transportGUID, packet)
+	return true
 }
 
-// landCirclePoint sends the next point of a cyclic run and wraps at the last one. A landing off the stamped destination means the circle was superseded, so the run clears without informing.
-func (s *Server) landCirclePoint(motion *creatureMotion) {
+// creatureCircling reports that the spline in flight is the cyclic one. The caller holds motionMu.
+func creatureCircling(motion *creatureMotion) bool {
+	return motion.Moving && motion.Spline != nil && motion.Spline.cyclic() && motion.ScriptMoveType == movementGeneratorEffect && motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ
+}
+
+// stopAbandonedCircle halts a cyclic spline whose generator is gone, on the server or only still on the clients; it would never end by itself. Callers must not hold motionMu.
+func (s *Server) stopAbandonedCircle(motion *creatureMotion) {
+	s.motionMu.Lock()
+	circling, unsent := creatureCircling(motion), !motion.Moving && motion.Spline != nil && motion.Spline.cyclic()
+	if circling {
+		motion.ScriptMoveType, motion.ScriptMoveExplicitSpeed = 0, 0
+	}
+	mapID, instanceID, guid, phase, transportGUID := motion.Map, motion.InstanceID, motion.GUID, motion.PhaseMask, motion.TransportGUID
+	x, y, z := motion.X, motion.Y, motion.Z
+	s.motionMu.Unlock()
+	if circling {
+		s.stopCreatureSpline(motion)
+	} else if unsent {
+		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
+	}
+}
+
+// stepCirclePath is Unit::UpdateSplineMovement (Unit.cpp:505-560) for a cyclic spline, with its SMSG_FLIGHT_SPLINE_SYNC every 5 seconds. A run whose spline was replaced or stopped ends here. Callers must not hold motionMu.
+func (s *Server) stepCirclePath(motion *creatureMotion, now time.Time) {
 	s.motionMu.Lock()
 	run := motion.SplineChain
-	if run == nil || !run.Cyclic {
+	cyclic := run != nil && run.Cyclic
+	if !cyclic && (motion.Spline == nil || !motion.Spline.cyclic()) {
 		s.motionMu.Unlock()
 		return
 	}
-	if motion.X != motion.ScriptMoveDestX || motion.Y != motion.ScriptMoveDestY || motion.Z != motion.ScriptMoveDestZ {
-		motion.SplineChain = nil
-		motion.ScriptMoveType, motion.ScriptMovePointID, motion.ScriptMoveExplicitSpeed, motion.ScriptMoveAnimTier = 0, 0, 0, animTierNone
-		motion.ScriptMoveDestX, motion.ScriptMoveDestY, motion.ScriptMoveDestZ = 0, 0, 0
-		s.motionMu.Unlock()
-		return
-	}
-	run.PointIndex++
-	if link := &run.Links[0]; run.PointIndex >= len(link.Points) {
-		run.PointIndex = 0
-		// MoveSpline::_updateState enter-cycle arm
-		// (MoveSpline.cpp:290-330): after the first full cycle
-		// the spline's first point — the owner's pre-cycle
-		// position — is removed, and the velocity is
-		// re-derived so the new cycle keeps the first cycle's
-		// duration (new length / old duration, i.e. the old
-		// velocity scaled by new/old loop length). Later
-		// revolutions keep that velocity: the point is already
-		// gone, so there is nothing left to remove.
-		if !run.EnteredCycle {
-			run.EnteredCycle = true
-			if oldLen := splineChainClosedLength(link.Points); len(link.Points) > 1 && oldLen > 0 {
-				link.Points = link.Points[1:]
-				if newLen := splineChainClosedLength(link.Points); newLen > 0 {
-					link.Velocity *= float32(newLen / oldLen)
-				}
+	if !cyclic || !creatureCircling(motion) {
+		if cyclic {
+			motion.SplineChain = nil
+			// A facing turn replaced the spline, which ends the generator.
+			if motion.Moving && motion.Spline != nil && !motion.Spline.cyclic() && motion.ScriptMoveType == movementGeneratorEffect && motion.ScriptMovePath == nil && !motion.ScriptMoveFromKnown {
+				motion.MoveEnds = now
 			}
 		}
-	}
-	s.motionMu.Unlock()
-	s.sendCirclePoint(motion)
-}
-
-// sendCyclicSplineSync is the cyclic arm of Unit::UpdateSplineMovement
-// (Unit.cpp:505-535): while a cyclic spline runs, m_splineSyncTimer fires
-// every 5s and SMSG_FLIGHT_SPLINE_SYNC (WriteSplineSync: timePassed /
-// Duration, MovementPacketBuilder.cpp:187-190) goes to the set. Go has no
-// per-tick spline update — the client interpolates and the server snaps at
-// landing — so the sync rides the step tick's mid-flight branch, next to
-// stepSplineChain. Only cyclic runs send (MoveCirclePath is the only
-// cyclic spline in Go); the fraction is the in-flight link's progress,
-// derived from the stamped endpoints and velocity exactly like
-// creatureSplinePosition's u. The timer starts due (TimeTracker default
-// expiry 0, Timer.h:118), so the first sync fires on the first tick after
-// the run starts, then every 5s.
-func (s *Server) sendCyclicSplineSync(motion *creatureMotion, now time.Time) {
-	if s == nil || motion == nil {
-		return
-	}
-	s.motionMu.Lock()
-	run := motion.SplineChain
-	if run == nil || !run.Cyclic || !motion.Moving || now.Before(run.SplineSyncDue) {
 		s.motionMu.Unlock()
+		s.stopAbandonedCircle(motion)
 		return
 	}
-	fraction := float32(0)
-	totalDist := distance3D(motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ, motion.ScriptMoveDestX, motion.ScriptMoveDestY, motion.ScriptMoveDestZ)
-	if totalDist > 0 && motion.MoveVelocity > 0 {
-		totalDur := totalDist / float64(motion.MoveVelocity)
-		remaining := float64(motion.MoveEnds.Sub(now)) / float64(time.Second)
-		fraction = float32(1 - remaining/totalDur)
-		if fraction < 0 {
-			fraction = 0
-		}
-		if fraction > 1 {
-			fraction = 1
-		}
+	sp := motion.Spline
+	pos, orientation := sp.advance(now)
+	relocated := unitRelocated(motion.X, motion.Y, motion.Z, pos.x, pos.y, pos.z)
+	turned := motion.ScriptUnitState&unitStateCannotTurn == 0 && unitTurned(motion.Orientation, orientation)
+	motion.X, motion.Y, motion.Z = pos.x, pos.y, pos.z
+	motion.ScriptMoveDestX, motion.ScriptMoveDestY, motion.ScriptMoveDestZ = pos.x, pos.y, pos.z
+	if turned {
+		motion.Orientation = orientation
 	}
-	run.SplineSyncDue = now.Add(5 * time.Second)
-	mapID, instanceID, guid, phase := motion.Map, motion.InstanceID, motion.GUID, motion.PhaseMask
-	x, y := motion.X, motion.Y
+	motion.MoveEnds = sp.start.Add(time.Duration(sp.length) * time.Millisecond)
+	sync, fraction := !now.Before(run.SplineSyncDue), float32(sp.timePassed(now))/float32(sp.length)
+	if sync {
+		run.SplineSyncDue = now.Add(5 * time.Second)
+	}
+	mapID, instanceID, guid, phase, onVehicle := motion.Map, motion.InstanceID, motion.GUID, motion.PhaseMask, motion.VehicleGUID != 0
+	orientation = motion.Orientation
 	s.motionMu.Unlock()
-	s.broadcastFlightSplineSync(mapID, instanceID, x, y, guid, fraction, phase)
+	if sync {
+		s.broadcastFlightSplineSync(mapID, instanceID, pos.x, pos.y, guid, fraction, phase)
+	}
+	if relocated || turned {
+		s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
+		s.relocatePassengers(mapID, instanceID, guid, pos.x, pos.y, pos.z, orientation)
+	}
 }

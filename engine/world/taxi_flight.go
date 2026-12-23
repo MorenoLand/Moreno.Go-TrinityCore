@@ -2,10 +2,8 @@ package world
 
 import (
 	"context"
-	"math"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
@@ -15,11 +13,7 @@ import (
 const (
 	taxiFlightSpeed         = 32.0    // PLAYER_FLIGHT_SPEED (FlightPathMovementGenerator.cpp:31)
 	taxiSkipPointDistanceSq = 40 * 40 // SKIP_SPLINE_POINT_DISTANCE_SQ (:30)
-	taxiSplineFlagFlying    = 0x00002000
 )
-
-// taxiSplineIDSource hands out SMSG_MONSTER_MOVE spline ids.
-var taxiSplineIDSource uint32
 
 // taxiSwitch is a _pointsForPathSwitch entry: the merged-path index a hop ends
 // at and that hop's discounted price.
@@ -35,68 +29,7 @@ type taxiFlight struct {
 	current   int
 	pending   bool // MOVEMENTGENERATOR_FLAG_INITIALIZATION_PENDING
 	switching bool // map change under way until the worldport ack
-	spline    *taxiSpline
-}
-
-// taxiSpline is the MoveSpline of a flight: Catmull-Rom vertices including both
-// virtual end points, with the cumulative segment timestamps in milliseconds.
-type taxiSpline struct {
-	id     uint32
-	points []transportVector
-	times  []int32
-	offset int
-	seg    int
-	done   bool
-	start  time.Time
-}
-
-// newTaxiSpline is MoveSpline::init_spline (MoveSpline.cpp:122-157) in
-// Catmull-Rom mode with CommonInitializer timestamps.
-func newTaxiSpline(controls []transportVector, orientation float32, offset int, now time.Time) *taxiSpline {
-	n := len(controls)
-	sp := &taxiSpline{id: atomic.AddUint32(&taxiSplineIDSource, 1), offset: offset, start: now, times: make([]int32, n)}
-	first := controls[0]
-	first.x -= float32(math.Cos(float64(orientation)))
-	first.y -= float32(math.Sin(float64(orientation)))
-	sp.points = append(append([]transportVector{first}, controls...), controls[n-1])
-	elapsed := int32(1)
-	for i := 0; i < n-1; i++ {
-		p := sp.points[i : i+4]
-		elapsed = int32(float32(elapsed) + transportCatmullRomLength(p[0], p[1], p[2], p[3])*(1000/taxiFlightSpeed))
-		sp.times[i+1] = elapsed
-	}
-	return sp
-}
-
-func (sp *taxiSpline) duration() int32 { return sp.times[len(sp.times)-1] }
-
-// pathIndex is MoveSpline::currentPathIdx (MoveSpline.cpp:359-365).
-func (sp *taxiSpline) pathIndex() int {
-	if sp.done {
-		return sp.offset + sp.seg + 1
-	}
-	return sp.offset + sp.seg
-}
-
-// advance is MoveSpline::updateState and ComputePosition: it moves the segment
-// index up to now and returns the position with the travel direction.
-func (sp *taxiSpline) advance(now time.Time) (transportVector, float32) {
-	elapsed := int32(min(max(now.Sub(sp.start).Milliseconds(), 0), int64(sp.duration())))
-	last := len(sp.times) - 2
-	for !sp.done && elapsed >= sp.times[sp.seg+1] {
-		if sp.seg == last {
-			sp.done = true
-		} else {
-			sp.seg++
-		}
-	}
-	u := float32(1)
-	if length := sp.times[sp.seg+1] - sp.times[sp.seg]; length > 0 {
-		u = float32(elapsed-sp.times[sp.seg]) / float32(length)
-	}
-	p := sp.points[sp.seg : sp.seg+4]
-	d := transportCatmullRomDerivative(p[0], p[1], p[2], p[3], u)
-	return transportCatmullRom(p[0], p[1], p[2], p[3], u), normalizeOrientation(float32(math.Atan2(float64(d.y), float64(d.x))))
+	spline    *moveSpline
 }
 
 // taxiNodeIncluded is IsNodeIncludedInShortenedPath
@@ -228,27 +161,12 @@ func (s *session) launchTaxiFlight(ctx context.Context, f *taxiFlight, now time.
 	for _, point := range f.points[f.current:end] {
 		controls = append(controls, transportVector{x: point.X, y: point.Y, z: point.Z})
 	}
-	sp := newTaxiSpline(controls, s.player.Orientation, f.current, now)
+	sp := newMoveSpline(controls, s.splineStateFlags()|splineFlagFlying, taxiFlightSpeed, s.player.Orientation, f.current, now)
 	f.spline = sp
+	packet := sp.monsterMove(s.playerGUID, 0, -1)
 	s.taxiMu.Unlock()
-	packet := protocol.NewBuffer(40 + len(controls)*12)
-	packet.WritePackedGUID(s.playerGUID)
-	packet.WriteU8(0) // MOVEMENTFLAG2_UNK7
-	packet.WriteF32(x)
-	packet.WriteF32(y)
-	packet.WriteF32(z)
-	packet.WriteU32(sp.id)
-	packet.WriteU8(0) // MonsterMoveNormal
-	packet.WriteU32(taxiSplineFlagFlying)
-	packet.WriteU32(uint32(sp.duration()))
-	packet.WriteU32(uint32(len(controls) - 1))
-	for _, point := range controls[1:] {
-		packet.WriteF32(point.x)
-		packet.WriteF32(point.y)
-		packet.WriteF32(point.z)
-	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_MONSTER_MOVE), packet.Bytes(), true)
-	s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_MONSTER_MOVE), packet.Bytes(), s.player.Map, s.player.InstanceID, x, y, z, s)
+	_ = s.write(uint16(protocol.OpcodeSMSG_MONSTER_MOVE), packet, true)
+	s.server.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_MONSTER_MOVE), packet, s.player.Map, s.player.InstanceID, x, y, z, s)
 }
 
 // stepTaxiFlight is one world tick of a flight: Unit::UpdateSplineMovement,

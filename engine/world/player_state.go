@@ -5595,7 +5595,13 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		flags |= 0x0080
 	}
 	block.WriteU16(flags)
-	writeRawMovementInfo(block, runtime.movementInfoForCreate(state))
+	createInfo, createNow := runtime.movementInfoForCreate(state), time.Now()
+	createSpline := runtime.createSpline(createNow)
+	if createSpline != nil {
+		createInfo.Flags = splineMovementFlags(createInfo.Flags)
+		createInfo.X, createInfo.Y, createInfo.Z = runtime.playerSplinePosition(createNow)
+	}
+	writeRawMovementInfo(block, createInfo)
 	// speeds is UnitMoveType order (Unit.h:262); the create-block wire
 	// order (Object.cpp:337-345) is walk, run, runBack, swim, swimBack,
 	// flight, flightBack, turnRate, pitchRate.
@@ -5611,6 +5617,10 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 	}
 	for _, index := range [...]int{0, 1, 2, 3, 4, 6, 7, 5, 8} {
 		block.WriteF32(speeds[index])
+	}
+	// Movement::PacketBuilder::WriteCreate (Object.cpp:347-349).
+	if createSpline != nil {
+		createSpline.writeCreate(block, createNow)
 	}
 	if flags&0x0004 != 0 {
 		block.WritePackedGUID(runtime.attackTarget)

@@ -759,8 +759,7 @@ func (s *session) handleDebugSetAuraState(ctx context.Context, args []string) bo
 // (:11595, :11659) -- ROOT+MOVING freezes receiving clients, so the
 // fold never advertises the pair. This fold is also the
 // SendMovementFlagUpdate heartbeat word (creaturemotion.go) and the
-// creature/pet create-block movement word (creatures.go, pets.go;
-// spline bit masked there, no create spline leg).
+// creature/pet create-block movement word (creatures.go, pets.go).
 func debugCreatureMovementFlags(motion *creatureMotion) (uint32, uint32) {
 	var flags uint32
 	if motion.Walking {

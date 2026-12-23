@@ -75,7 +75,7 @@ func (s *session) launchPlayerSplinePath(points []pathVec, walk bool, moveType u
 	} else if walk {
 		mt = moveTypeWalk
 	}
-	speed := capSplineVelocity(speeds[mt], speeds[moveTypeRun])
+	speed := capSplineVelocity(speeds[mt], speeds[moveTypeRun], s.splineStateFlags())
 	if speed < 0.001 {
 		return false
 	}
@@ -127,7 +127,7 @@ func (s *session) launchPlayerJumpSpline(destX, destY, destZ, speedXY, speedZ fl
 	// MoveSplineInit::Launch caps the velocity (capSplineVelocity, the
 	// creature leg's twin); the duration below must derive from the
 	// capped speed, like C++.
-	speedXY = capSplineVelocity(speedXY, s.movementSpeeds()[moveTypeRun])
+	speedXY = capSplineVelocity(speedXY, s.movementSpeeds()[moveTypeRun], s.splineStateFlags())
 	dist := distance3D(s.player.X, s.player.Y, s.player.Z, destX, destY, destZ)
 	duration := splineDurationMs(dist, speedXY)
 	_, verticalAccel := jumpParabolicParams(speedZ, duration)

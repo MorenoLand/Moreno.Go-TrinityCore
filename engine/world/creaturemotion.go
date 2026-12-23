@@ -388,8 +388,7 @@ type creatureMotion struct {
 	// animTierNone when the spline carries no animation leg. Unit::
 	// UpdateSplineMovement (Unit.cpp:526-533) applies it at arrival via
 	// SetAnimationTier when the spline HasAnimation; a cyclic spline
-	// never finalizes, so a chain link landing never applies it (the
-	// landing gate skips chain splines). Stamped at launch, consumed
+	// never finalizes and stamps none. Stamped at launch, consumed
 	// (cleared) at landing.
 	ScriptMoveAnimTier int
 	// ScriptMoveFinalOrient is PointMovementGenerator::_finalOrient
@@ -457,6 +456,8 @@ type creatureMotion struct {
 	// when the MotionMaster takes a new one), so a superseded chain
 	// never informs; nil when no chain is running.
 	SplineChain *splineChainRun
+	// Spline is the last launched MoveSpline.
+	Spline *moveSpline
 	// SplineChainResume is the stored SplineChainResumeInfo
 	// (spline_chain.go): the AI-side capture GetSplineChainResumeInfo
 	// writes (npc_arthas.cpp, culling_of_stratholme.cpp) and
@@ -1887,17 +1888,12 @@ func randomWalk(motion *creatureMotion) bool {
 // (MoveSplineInit.cpp:122-123): min(velocity, catmullrom||flying ? 50 :
 // max(28, run*4)), applied unconditionally — including explicit SetVelocity
 // splines, where the 0.66 searched-assistance multiplier does NOT apply
-// (it sits inside the !HasVelocity branch, :106-121). Every launch through
-// the choke points below runs the non-flying leg: chain links never set
-// flying/cattmullrom (SplineChainMovementGenerator::SendPathSpline sets
-// neither), jumps set only Parabolic (MotionMaster::MoveJump), and the one
-// SetFly launch — MoveCirclePath's flying branch — takes the
-// template-selected velocity, which never exceeds max(28, run*4) (it IS
-// the run speed, and 4*run >= run). The cap therefore binds only on
-// explicit velocities: a DB chain velocity or a Lua jump speed above
-// max(28, run*4). Taxi flights ride their own launch (taxi.go) at
-// PLAYER_FLIGHT_SPEED 32, under the flying 50 cap.
-func capSplineVelocity(velocity, runSpeed float32) float32 {
+// (it sits inside the !HasVelocity branch, :106-121). splineFlags are the
+// state flags of the mover: a unit that can fly takes the 50 cap.
+func capSplineVelocity(velocity, runSpeed float32, splineFlags uint32) float32 {
+	if splineFlags&splineFlagsSmooth != 0 {
+		return min(velocity, 50)
+	}
 	cap := float32(28.0)
 	if runSpeed*4 > cap {
 		cap = runSpeed * 4
@@ -8606,7 +8602,7 @@ func (s *Server) launchCreatureScriptSpline(motion *creatureMotion, destX, destY
 // launchCreatureScriptSpline: MoveLand (Ground 0) and MoveTakeoff
 // (Hover 2) set the tier via MoveSplineInit::SetAnimation
 // (MotionMaster.cpp:674-696, UnitDefines.h:81-88); the tier rides the
-// wire as the Animation spline flag + tier byte (buildMonsterMove).
+// wire as the Animation spline flag + tier byte (moveSpline.monsterMove).
 func (s *Server) launchCreatureScriptSplineAnim(motion *creatureMotion, destX, destY, destZ float32, walk bool, moveType uint32, pointID uint32, allowDead bool, animTier int) bool {
 	return s.launchCreatureScriptSplineSpeed(motion, destX, destY, destZ, walk, moveType, pointID, allowDead, creatureSplineVelocity(motion, walk), false, animTier, false, 0, 0, false)
 }
@@ -8702,7 +8698,7 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	}
 	// MoveSplineInit::Launch caps the velocity (capSplineVelocity); the
 	// duration below must derive from the capped speed, like C++.
-	speed = capSplineVelocity(speed, motion.RunSpeed)
+	speed = capSplineVelocity(speed, motion.RunSpeed, creatureSplineStateFlags(motion))
 	// The banked _speed rides the capped launch speed: when the caller
 	// passed an explicit velocity it is the launch speed, so the capped
 	// explicit value is the effective velocity C++ re-applies on
@@ -8714,7 +8710,7 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	// rescale.
 	explicit := float32(0)
 	if explicitSpeed > 0 {
-		explicit = capSplineVelocity(explicitSpeed, motion.RunSpeed)
+		explicit = capSplineVelocity(explicitSpeed, motion.RunSpeed, creatureSplineStateFlags(motion))
 	}
 	if moveType == movementGeneratorHome {
 		explicit = speed
@@ -9038,7 +9034,7 @@ func (s *Server) launchCreaturePolySplineAnim(motion *creatureMotion, points []p
 	}
 	// MoveSplineInit::Launch caps the velocity (capSplineVelocity); the
 	// duration below must derive from the capped speed, like C++.
-	speed = capSplineVelocity(speed, motion.RunSpeed)
+	speed = capSplineVelocity(speed, motion.RunSpeed, creatureSplineStateFlags(motion))
 	points = append([]pathVec(nil), points...)
 	end := points[len(points)-1]
 	s.motionMu.Lock()
@@ -9065,7 +9061,7 @@ func (s *Server) launchCreaturePolySplineAnim(motion *creatureMotion, points []p
 	// and clears the bank, so a stale charge velocity can never exempt
 	// a later plain leg from the refresh rescale.
 	if explicitSpeed > 0 {
-		motion.ScriptMoveExplicitSpeed = capSplineVelocity(explicitSpeed, motion.RunSpeed)
+		motion.ScriptMoveExplicitSpeed = capSplineVelocity(explicitSpeed, motion.RunSpeed, creatureSplineStateFlags(motion))
 	} else {
 		motion.ScriptMoveExplicitSpeed = 0
 	}
@@ -9532,7 +9528,7 @@ func (s *Server) launchCreatureParabolicSpline(motion *creatureMotion, destX, de
 	// parabolic amplitude stays a function of speedZ alone
 	// (MotionMaster::MoveJump computes max_height from speedZ before
 	// SetVelocity, so the cap never touches it).
-	speedXY = capSplineVelocity(speedXY, motion.RunSpeed)
+	speedXY = capSplineVelocity(speedXY, motion.RunSpeed, creatureSplineStateFlags(motion))
 	now := time.Now()
 	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
 	dist := distance3D(fromX, fromY, fromZ, destX, destY, destZ)
@@ -13423,6 +13419,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// on respawn.
 		clearPendingScriptMove(motion)
 		motion.SplineChain, motion.WanderRadius, motion.WanderActive, motion.Waypoint = nil, 0, false, nil
+		s.stopAbandonedCircle(motion)
 		motion.MovementPaused, motion.MovementPausedUntil = false, time.Time{}
 		return
 	}
@@ -13934,6 +13931,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if motion.FormationActive && (motion.InCombat || motion.Evading || motion.ScriptFollowTargetGUID != 0 || (motion.Moving && motion.ScriptMoveType != movementGeneratorFormation)) {
 		motion.FormationNextCheck = time.Time{}
 	}
+	s.stepCirclePath(motion, now)
 	if motion.Moving && !chaseSpline && !creatureFollowOwnsSpline(motion, now) && !creatureFormationOwnsSpline(motion, now) {
 		if now.Before(motion.MoveEnds) {
 			// Unit::SetRooted / Unit::SetStunned -> StopMoving
@@ -13971,11 +13969,6 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if motion.ScriptMoveType == movementGeneratorWaypoint && creatureWaypointCurrent(motion) {
 				s.stepCreatureWaypoint(ctx, motion, now)
 			}
-			// Unit::UpdateSplineMovement (Unit.cpp:505-535): the
-			// cyclic-spline 5s SMSG_FLIGHT_SPLINE_SYNC arm rides
-			// this same mid-flight branch (no-op for non-cyclic
-			// runs and while nothing is in flight).
-			s.sendCyclicSplineSync(motion, now)
 			// SPEED_UPDATE_PENDING mid-flight re-path (see
 			// repathCreatureSpeedPendingIfDue): a speed change arms
 			// the flag on the live generator in
@@ -14031,34 +14024,27 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// (FOLLOW_MOTION_TYPE) finalize arms ride here too: the
 		// chase spline-finalize inform and the follow
 		// out-of-range finalize inform (see the cases above).
-		chainSpline := motion.ScriptMoveType == movementGeneratorSplineChain && motion.SplineChain != nil && motion.SplineChain.Cyclic
 		// Unit::UpdateSplineMovement (Unit.cpp:526-533): a landed spline
 		// with an animation leg applies its stored tier via
 		// SetAnimationTier, ahead of the MovementInform/ReachHome
-		// finalize arms below. Chain links never apply it: a cyclic
-		// spline never finalizes in C++, and a DB chain link carries
-		// no animation leg (animTierNone).
-		if !chainSpline && motion.ScriptMoveAnimTier != animTierNone {
+		// finalize arms below.
+		if motion.ScriptMoveAnimTier != animTierNone {
 			s.creatureSetAnimationTier(motion, motion.ScriptMoveAnimTier)
 		}
 		// The stamp is consumed ahead of the hooks below, so a move they
 		// launch keeps its own.
 		landedType, landedID, arrived := motion.ScriptMoveType, motion.ScriptMovePointID, motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ
 		finalOrient, finalOrientKnown := motion.ScriptMoveFinalOrient, motion.ScriptMoveFinalOrientKnown
-		if !chainSpline {
-			motion.ScriptMoveType = 0
-			motion.ScriptMoveExplicitSpeed = 0
-			motion.ScriptMovePointID = 0
-			motion.ScriptMoveAnimTier = animTierNone
-			motion.ScriptMoveFinalOrient = 0
-			motion.ScriptMoveFinalOrientKnown = false
-			motion.ScriptMoveDestX = 0
-			motion.ScriptMoveDestY = 0
-			motion.ScriptMoveDestZ = 0
-		}
+		motion.ScriptMoveType = 0
+		motion.ScriptMoveExplicitSpeed = 0
+		motion.ScriptMovePointID = 0
+		motion.ScriptMoveAnimTier = animTierNone
+		motion.ScriptMoveFinalOrient = 0
+		motion.ScriptMoveFinalOrientKnown = false
+		motion.ScriptMoveDestX = 0
+		motion.ScriptMoveDestY = 0
+		motion.ScriptMoveDestZ = 0
 		switch landedType {
-		case movementGeneratorSplineChain:
-			s.landCirclePoint(motion)
 		case movementGeneratorChase:
 			// ChaseMovementGenerator::Update (ChaseMovementGenerator.cpp:142-151):
 			// the spline-finalized arm informs on every chase-spline
@@ -14112,7 +14098,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				return
 			}
 		}
-		if landedType != 0 && !chainSpline && motion.Moving {
+		if landedType != 0 && motion.Moving {
 			return
 		}
 	} else if !motion.Moving && s.finishStoppedCreatureSpline(ctx, motion) {
@@ -19727,6 +19713,7 @@ func (s *Server) stopCreatureMotionInInstance(mapID, instanceID uint32, guid uin
 }
 
 func (s *Server) broadcastMonsterMoveStop(mapID uint32, guid uint64, x, y, z float32, phase uint32, transportGUID uint64) {
+	s.clearCreatureSpline(mapID, 0, guid)
 	packet := protocol.NewBuffer(32)
 	moveOpcode := protocol.OpcodeSMSG_MONSTER_MOVE
 	if transportGUID != 0 {
@@ -19745,8 +19732,8 @@ func (s *Server) broadcastMonsterMoveStop(mapID uint32, guid uint64, x, y, z flo
 	packet.WriteF32(x)
 	packet.WriteF32(y)
 	packet.WriteF32(z)
-	packet.WriteU32(0) // Spline ID
-	packet.WriteU8(1)  // MonsterMoveStop = 1
+	packet.WriteU32(nextSplineID())
+	packet.WriteU8(1) // MonsterMoveStop = 1
 	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
 	var targets []*session
@@ -19788,6 +19775,7 @@ func (s *Server) broadcastMonsterMoveStop(mapID uint32, guid uint64, x, y, z flo
 }
 
 func (s *Server) broadcastMonsterMoveStopInInstance(mapID, instanceID uint32, guid uint64, x, y, z float32, phase uint32, transportGUID uint64) {
+	s.clearCreatureSpline(mapID, instanceID, guid)
 	packet := protocol.NewBuffer(32)
 	moveOpcode := protocol.OpcodeSMSG_MONSTER_MOVE
 	if transportGUID != 0 {
@@ -19804,7 +19792,7 @@ func (s *Server) broadcastMonsterMoveStopInInstance(mapID, instanceID uint32, gu
 	packet.WriteF32(x)
 	packet.WriteF32(y)
 	packet.WriteF32(z)
-	packet.WriteU32(0)
+	packet.WriteU32(nextSplineID())
 	packet.WriteU8(1)
 	distance := s.visibilityRangeForMap(mapID)
 	s.sessionsMu.RLock()
