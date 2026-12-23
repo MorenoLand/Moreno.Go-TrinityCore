@@ -325,6 +325,7 @@ type Server struct {
 	wgState                   *wgBattlegroundState
 	outdoorPvP                *outdoorPvPManager
 	pools                     *poolManager
+	questPools                *questPoolManager
 	graveyardMu               sync.RWMutex
 	graveyardOverrides        map[[2]uint32]graveyardOverride // by {safe loc, zone}, guarded by graveyardMu
 	totemMu                   sync.RWMutex
@@ -1389,6 +1390,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadWorldStates(ctx)
 	s.loadBattlegroundTemplates(ctx)
 	s.loadPools(ctx)
+	s.loadQuestPools(ctx)
 	s.initOutdoorPvP(ctx)
 	s.loadSmartScripts(ctx)
 	s.initializeMailState(ctx)

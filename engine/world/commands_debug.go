@@ -2043,10 +2043,8 @@ func debugQuestResetTimeText(t time.Time) string {
 // monthly or all three; anything else fails. Each leg runs its
 // World::Reset*Quests twin: the character_queststatus_* table is emptied,
 // online sessions clear their in-memory quest sets, and the next reset
-// time is stored as a world state and reported. The quest-pool reselect
-// (sQuestPoolMgr->ChangeDailyQuests and kin) has no Go model, and the
-// dungeon-finder quest clear inside ResetDailyQuestStatus has none
-// either; both stay unmodeled, not fabricated.
+// time is stored as a world state and reported. The same twins redraw the
+// quest pools and clear the dungeon-finder daily set.
 func (s *session) handleDebugQuestReset(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandDebug) {
 		return false

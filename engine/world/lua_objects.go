@@ -5857,7 +5857,7 @@ func (srv *Server) luaGameObjectObject(state luaGameObjectState) *scripting.Obje
 		if srv.WorldStore == nil || srv.WorldStore.DB == nil {
 			return []any{false}, nil
 		}
-		return []any{questRelationExists(ctx, srv.WorldStore.DB, "gameobject_queststarter", state.Entry, questID) && srv.questPoolActive(ctx, questID)}, nil
+		return []any{questRelationExists(ctx, srv.WorldStore.DB, "gameobject_queststarter", state.Entry, questID) && srv.questPoolActive(questID)}, nil
 	}
 	methods["Despawn"] = func(_ context.Context, _ []any) ([]any, error) {
 		srv.objectsMuLockGameObject(state.Map, state.InstanceID, state.GUID)

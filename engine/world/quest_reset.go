@@ -60,8 +60,7 @@ func (s *Server) resetQuestSessions() []*session {
 // resetDailyQuests ports World::ResetDailyQuests (World.cpp:3239-3261):
 // the character_queststatus_daily table is emptied, online sessions
 // clear their in-memory daily state, and the next reset time is stored
-// as a world state. The quest-pool reselect
-// (sQuestPoolMgr->ChangeDailyQuests) has no Go model.
+// as a world state after the daily quest pools are redrawn.
 // ResetDailyQuestStatus (Player.cpp:23504-23514) also clears the
 // dungeon-finder daily set.
 func (s *Server) resetDailyQuests(ctx context.Context, now time.Time) time.Time {
@@ -73,6 +72,7 @@ func (s *Server) resetDailyQuests(ctx context.Context, now time.Time) time.Time 
 		sess.player.DungeonFinderQuests = make(map[uint32]struct{})
 		sess.player.LastDailyQuestTime = 0
 	}
+	s.changeQuestPools(ctx, questPoolDaily)
 	next := nextDailyQuestResetTime(now, s.questResetTimeHour())
 	if s != nil {
 		s.setWorldState(ctx, worldStateDailyQuestResetTime, uint64(next.Unix()))
@@ -83,8 +83,7 @@ func (s *Server) resetDailyQuests(ctx context.Context, now time.Time) time.Time 
 // resetWeeklyQuests ports World::ResetWeeklyQuests (World.cpp:3275-3297):
 // the character_queststatus_weekly table is emptied, online sessions
 // clear their in-memory weekly set, and the next reset time is stored
-// as a world state. The quest-pool reselect
-// (sQuestPoolMgr->ChangeWeeklyQuests) has no Go model.
+// as a world state after the weekly quest pools are redrawn.
 func (s *Server) resetWeeklyQuests(ctx context.Context, now time.Time) time.Time {
 	if s != nil && s.CharactersStore != nil && s.CharactersStore.DB != nil {
 		_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_queststatus_weekly")
@@ -92,6 +91,7 @@ func (s *Server) resetWeeklyQuests(ctx context.Context, now time.Time) time.Time
 	for _, sess := range s.resetQuestSessions() {
 		sess.player.WeeklyQuests = make(map[uint32]struct{})
 	}
+	s.changeQuestPools(ctx, questPoolWeekly)
 	next := nextWeeklyQuestResetTime(now, s.questResetTimeHour())
 	if s != nil {
 		s.setWorldState(ctx, worldStateWeeklyQuestResetTime, uint64(next.Unix()))
@@ -102,8 +102,7 @@ func (s *Server) resetWeeklyQuests(ctx context.Context, now time.Time) time.Time
 // resetMonthlyQuests ports World::ResetMonthlyQuests (World.cpp:3311-3333):
 // the character_queststatus_monthly table is emptied, online sessions
 // clear their in-memory monthly set, and the next reset time is stored
-// as a world state. The quest-pool reselect
-// (sQuestPoolMgr->ChangeMonthlyQuests) has no Go model.
+// as a world state after the monthly quest pools are redrawn.
 func (s *Server) resetMonthlyQuests(ctx context.Context, now time.Time) time.Time {
 	if s != nil && s.CharactersStore != nil && s.CharactersStore.DB != nil {
 		_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_queststatus_monthly")
@@ -111,6 +110,7 @@ func (s *Server) resetMonthlyQuests(ctx context.Context, now time.Time) time.Tim
 	for _, sess := range s.resetQuestSessions() {
 		sess.player.MonthlyQuests = make(map[uint32]struct{})
 	}
+	s.changeQuestPools(ctx, questPoolMonthly)
 	next := nextMonthlyQuestResetTime(now, s.questResetTimeHour())
 	if s != nil {
 		s.setWorldState(ctx, worldStateMonthlyQuestResetTime, uint64(next.Unix()))
