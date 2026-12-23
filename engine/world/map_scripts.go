@@ -31,10 +31,8 @@ import (
 // Command execution is Map::ScriptsProcess (MapScripts.cpp:313-941):
 // the due-scan, source/target GUID resolution, and commands TALK
 // through TELEPORT_TO (:313-528) are implemented below; the remaining
-// commands (:529-941) are the next strip — a due entry for one of
-// those stops the scan and stays queued in order with the scheduled
-// count standing, never dropped, so the next strip only extends the
-// switch. Unknown commands take the C++ default arm (log + erase).
+// commands (:529-941) live in map_script_commands.go. Unknown commands
+// take the C++ default arm (log + erase).
 // The IsScriptScheduled reload guard (ObjectMgr.cpp:5365-5366) is
 // wired in commands_reload.go against the same count. Wired
 // ScriptsStart callers so far: goober and camera
@@ -200,6 +198,10 @@ type scriptObject struct {
 	motion        *creatureMotion
 	goState       *dynamicGameObjectState
 	itemOwnerGUID uint64 // Item::GetOwnerGUID, item sources only
+	corpseX       float32
+	corpseY       float32
+	corpseZ       float32
+	corpsePhase   uint32
 }
 
 func scriptPlayerObject(sess *session) *scriptObject {
@@ -506,30 +508,8 @@ const (
 	sfTeleportUseCreature = 0x1
 )
 
-// scriptCommandDeferred reports whether the command's case sits in
-// the unimplemented half of the switch (MapScripts.cpp:529-941, the
-// next strip). Deferred entries are never executed or dropped here:
-// the due-scan stops at the first one, preserving queue order.
-func scriptCommandDeferred(command uint32) bool {
-	switch command {
-	case scriptCommandQuestExplored, scriptCommandKillCredit,
-		scriptCommandRespawnGameobject, scriptCommandTempSummonCreature,
-		scriptCommandOpenDoor, scriptCommandCloseDoor,
-		scriptCommandActivateObject, scriptCommandRemoveAura,
-		scriptCommandCastSpell, scriptCommandPlaySound,
-		scriptCommandCreateItem, scriptCommandDespawnSelf,
-		scriptCommandLoadPath, scriptCommandCallscriptToUnit,
-		scriptCommandKill, scriptCommandOrientation,
-		scriptCommandEquip, scriptCommandModel,
-		scriptCommandCloseGossip, scriptCommandPlayMovie,
-		scriptCommandMovement:
-		return true
-	}
-	return false
-}
-
 // scriptsProcess mirrors Map::ScriptsProcess (MapScripts.cpp:
-// 313-941) for the implemented half: while the head entry is due
+// 313-941): while the head entry is due
 // (multimap order — due time, insertion order among equals), execute
 // it, then erase it and DecreaseScheduledScriptCount (:937-939),
 // re-reading the head each pass so entries queued during execution
@@ -538,9 +518,9 @@ func scriptCommandDeferred(command uint32) bool {
 // The caller holds the map's script lock, as both C++ callers do
 // (ScriptsStart :65-70, Map::Update Map.cpp:884-888); the queue
 // mutex is never held across command execution, so a command that
-// starts scripts re-enters queueScriptActions safely. A due entry
-// for a deferred command stops the scan with the entry (and
-// everything behind it) left queued and counted.
+// starts scripts re-enters queueScriptActions safely. A MOVEMENT entry
+// on a dead creature ends the pass with the entry (and everything
+// behind it) left queued and counted, the C++ early return (:918).
 func (s *Server) scriptsProcess(ctx context.Context, mapID, instanceID uint32) {
 	if s == nil {
 		return
@@ -555,10 +535,9 @@ func (s *Server) scriptsProcess(ctx context.Context, mapID, instanceID uint32) {
 		}
 		entry := sched.queue[0]
 		s.mapScriptsMu.Unlock()
-		if scriptCommandDeferred(entry.action.script.command) {
+		if !s.executeScriptCommand(ctx, mapID, instanceID, entry.action) {
 			return
 		}
-		s.executeScriptCommand(ctx, mapID, instanceID, entry.action)
 		s.mapScriptsMu.Lock()
 		if sched := s.mapScriptSchedules[key]; sched != nil {
 			for i, queued := range sched.queue {
@@ -619,11 +598,7 @@ func (s *Server) resolveScriptGameObject(mapID, instanceID uint32, guid uint64) 
 	if st := s.gameObjectState(mapID, instanceID, guid); st != nil {
 		return st
 	}
-	stripped := guid & 0xFFFFFFFFFFFF
-	if st := s.gameObjectState(mapID, instanceID, stripped); st != nil {
-		return st
-	}
-	return s.materializeStaticGameObjectState(mapID, instanceID, stripped)
+	return s.materializeStaticGameObjectState(mapID, instanceID, guid)
 }
 
 // resolveScriptSource is the source GUID switch (MapScripts.cpp:
@@ -695,7 +670,7 @@ func (s *Server) resolveScriptWorldObject(ctx context.Context, mapID, instanceID
 		if !ok || corpse.MapID != mapID || corpse.InstanceID != instanceID {
 			return nil
 		}
-		return &scriptObject{typeID: scriptTypeIDCorpse, guid: guid, mapID: mapID, instanceID: instanceID}
+		return &scriptObject{typeID: scriptTypeIDCorpse, guid: guid, mapID: mapID, instanceID: instanceID, corpseX: corpse.X, corpseY: corpse.Y, corpseZ: corpse.Z, corpsePhase: corpse.PhaseMask}
 	case highGuidMoTransport:
 		if st := s.resolveScriptGameObject(mapID, instanceID, guid); st != nil {
 			return scriptGameObjectObject(st)
@@ -712,10 +687,10 @@ func (s *Server) resolveScriptWorldObject(ctx context.Context, mapID, instanceID
 
 // executeScriptCommand resolves source/target (MapScripts.cpp:
 // 324-393, for every command including unknown ones) and runs the
-// command switch arm. Deferred commands never reach here — the
-// due-scan stops first; anything else unlisted is the C++ default
-// arm (:932-934), which PLAY_ANIMKIT (36, no case) also takes.
-func (s *Server) executeScriptCommand(ctx context.Context, mapID, instanceID uint32, action scriptAction) {
+// command switch arm. Anything unlisted is the C++ default arm
+// (:932-934), which PLAY_ANIMKIT (36, no case) also takes. False ends
+// the pass without erasing the entry (the MOVEMENT early return).
+func (s *Server) executeScriptCommand(ctx context.Context, mapID, instanceID uint32, action scriptAction) bool {
 	info := &action.script
 	source := s.resolveScriptSource(ctx, mapID, instanceID, action, info)
 	target := s.resolveScriptTarget(ctx, mapID, instanceID, action, info)
@@ -734,9 +709,58 @@ func (s *Server) executeScriptCommand(ctx context.Context, mapID, instanceID uin
 		s.scriptCommandFlagToggle(source, target, info, false)
 	case scriptCommandTeleportTo:
 		s.scriptCommandTeleportTo(ctx, source, target, info)
+	case scriptCommandQuestExplored:
+		s.scriptCommandQuestExplored(ctx, source, target, info)
+	case scriptCommandKillCredit:
+		s.scriptCommandKillCredit(ctx, source, target, info)
+	case scriptCommandRespawnGameobject:
+		s.scriptCommandRespawnGameObject(source, info)
+	case scriptCommandTempSummonCreature:
+		s.scriptCommandTempSummon(ctx, source, info)
+	case scriptCommandOpenDoor, scriptCommandCloseDoor:
+		s.scriptProcessDoor(source, target, info)
+	case scriptCommandActivateObject:
+		s.scriptCommandActivateObject(ctx, source, target, info)
+	case scriptCommandRemoveAura:
+		s.scriptCommandRemoveAura(source, target, info)
+	case scriptCommandCastSpell:
+		s.scriptCommandCastSpell(ctx, source, target, info)
+	case scriptCommandPlaySound:
+		s.scriptCommandPlaySound(source, target, info)
+	case scriptCommandCreateItem:
+		s.scriptCommandCreateItem(ctx, source, target, info)
+	case scriptCommandDespawnSelf:
+		s.scriptCommandDespawnSelf(ctx, source, target, info)
+	case scriptCommandLoadPath:
+		s.scriptCommandLoadPath(ctx, source, info)
+	case scriptCommandCallscriptToUnit:
+		s.scriptCommandCallScript(ctx, mapID, instanceID, info)
+	case scriptCommandKill:
+		s.scriptCommandKill(ctx, source, target, info)
+	case scriptCommandOrientation:
+		s.scriptCommandOrientation(source, target, info)
+	case scriptCommandEquip:
+		if motion := getScriptCreature(source, true, info); motion != nil {
+			s.loadCreatureEquipment(ctx, motion, int8(info.nData[0]))
+		}
+	case scriptCommandModel:
+		if motion := getScriptCreature(source, true, info); motion != nil {
+			s.setMotionDisplayID(ctx, motion, info.nData[0])
+		}
+	case scriptCommandCloseGossip:
+		if sess := getScriptPlayer(source, true, info); sess != nil {
+			sess.sendGossipComplete()
+		}
+	case scriptCommandPlayMovie:
+		if sess := getScriptPlayer(source, true, info); sess != nil {
+			sess.sendMovieStart(info.nData[0])
+		}
+	case scriptCommandMovement:
+		return s.scriptCommandMovement(ctx, source, info)
 	default:
 		log.Printf("scripts: Unknown script command %s.", info.debugInfo())
 	}
+	return true
 }
 
 // scriptCommandTalk is SCRIPT_COMMAND_TALK (MapScripts.cpp:
@@ -1159,13 +1183,15 @@ func getScriptWorldObject(obj *scriptObject, isSource bool, scriptInfo *scriptIn
 // a static spawn with no live state is materialized from its DB row
 // (the useDoorOrButton/setGameObjectStateInInstance pattern); a spawn
 // row on another map does not resolve, like the C++ per-map store.
+// Runtime summons carry no spawn id, and a despawned spawn outside a
+// compatibility-mode group has already left the C++ store.
 func (s *Server) findScriptGameObject(mapID, instanceID, spawnID uint32) *dynamicGameObjectState {
 	if s == nil || spawnID == 0 {
 		return nil
 	}
 	for _, state := range s.gameObjectStatesInInstance(mapID, instanceID) {
-		if state.LowGUID == spawnID {
-			return s.gameObjectState(mapID, instanceID, state.GUID)
+		if state.LowGUID == spawnID && !state.IsRuntimeSpawn {
+			return s.presentScriptGameObject(mapID, instanceID, state.GUID, spawnID)
 		}
 	}
 	if s.WorldStore == nil || s.WorldStore.DB == nil {
@@ -1176,7 +1202,17 @@ func (s *Server) findScriptGameObject(mapID, instanceID, spawnID uint32) *dynami
 		"SELECT id FROM gameobject WHERE guid = ? AND map = ? LIMIT 1", spawnID, mapID).Scan(&entry); err != nil {
 		return nil
 	}
-	guid := uint64(uint32(entry))<<24 | uint64(spawnID)
+	return s.presentScriptGameObject(mapID, instanceID, gameObjectGUID(spawnID, uint32(entry)), spawnID)
+}
+
+// presentScriptGameObject drops a hidden spawn the C++ map would have deleted (spawned by default, no compatibility-mode group).
+func (s *Server) presentScriptGameObject(mapID, instanceID uint32, guid uint64, spawnID uint32) *dynamicGameObjectState {
+	if s.isGameObjectHiddenInInstance(mapID, instanceID, guid) && !s.gameObjectAwaitingTemporarySpawn(mapID, instanceID, guid) && !s.spawnGroupCompatModeFor(context.Background(), spawnTypeGameObject, spawnID, mapID, instanceID) {
+		return nil
+	}
+	if st := s.gameObjectState(mapID, instanceID, guid); st != nil {
+		return st
+	}
 	return s.materializeStaticGameObjectState(mapID, instanceID, guid)
 }
 
@@ -1190,7 +1226,7 @@ func (s *Server) scriptProcessDoor(source, target *scriptObject, scriptInfo *scr
 	open := false
 	guid := scriptInfo.nData[0]       // ToggleDoor.GOGuid (datalong)
 	resetDelay := scriptInfo.nData[1] // ToggleDoor.ResetDelay (datalong2)
-	timeToToggle := int64(resetDelay)
+	timeToToggle := int64(int32(resetDelay))
 	if timeToToggle < 15 {
 		timeToToggle = 15
 	}

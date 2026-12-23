@@ -277,6 +277,8 @@ type Server struct {
 	auctionGetAllMu           sync.Mutex
 	auctionGetAllThrottle     map[uint64]int64
 	instanceHiddenGameObjects map[instanceAdmissionKey]map[uint64]struct{}
+	notSpawnedGameObjects     map[uint64]struct{}
+	shownGameObjects          map[temporaryGameObjectKey]*time.Timer
 	dynamicGameObjects        map[uint64]*dynamicGameObjectState
 	instanceGameObjects       map[instanceAdmissionKey]map[uint64]*dynamicGameObjectState
 	destructibleHealth        map[destructibleKey]goDestructibleHealth
@@ -2014,6 +2016,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			if !s.respawnTimesLoaded {
 				s.cleanupExpiredInstanceSaves(ctx)
 				s.loadCreatureRespawnTimes(ctx)
+				s.loadNotSpawnedGameObjects(ctx)
 				s.loadGameObjectRespawnTimes(ctx)
 				s.respawnTimesLoaded = true
 			}

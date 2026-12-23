@@ -1399,7 +1399,7 @@ func (s *Server) scheduleGameObjectResetInInstance(mapID, instanceID uint32, gui
 // hidden, like C++'s !m_respawnDelayTime return. Callers hide + despawn-
 // anim first; summoned GOs delete instead and never reach here.
 func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
-	if s == nil || goState == nil {
+	if s == nil || goState == nil || s.dismissTemporaryGameObject(goState) {
 		return
 	}
 	var respawnDelay int64
@@ -1689,6 +1689,7 @@ func (s *Server) isGameObjectHiddenInInstance(mapID, instanceID uint32, guid uin
 		_, hiddenInInstance := scoped[guid]
 		hidden = hidden || hiddenInInstance
 	}
+	hidden = hidden || s.gameObjectAwaitingTemporarySpawnLocked(mapID, instanceID, guid)
 	s.objectsMu.RUnlock()
 	return hidden
 }

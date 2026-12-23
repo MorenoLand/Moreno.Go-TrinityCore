@@ -6893,25 +6893,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// exposes; Eluna binds only SetSpeed, but scripts calling the C++
 	// name directly get the identical arm.
 	methods["SetSpeedRate"] = methods["SetSpeed"]
-	// applyPlayerFacing is the shared SetFacing/SetFacingToObject tail:
-	// C++ Unit::SetFacingTo (Unit.cpp:13669) launches an in-place
-	// MoveTo+SetFacing spline, but Go has no player spline, so the twin
-	// writes state.Orientation and replays the current position with the
-	// new facing as a MSG_MOVE_HEARTBEAT to self and the visible set —
-	// the heartbeat replay for server-driven player movement. Ungated
-	// like C++ (force defaults true, Unit.h:1135-1136); ori wraps to
-	// [0, 2pi) like MoveSplineInit::SetFacing. DELTA: the packet is a
-	// heartbeat replay, not SMSG_MONSTER_MOVE, and no spline installs.
-	applyPlayerFacing := func(ori float32) {
-		s.player.Orientation = normalizeOrientation(ori)
-		info := s.movementInfoForCreate(*s.player)
-		packet := protocol.NewBuffer(96)
-		writeMovementInfo(packet, info)
-		_ = s.write(uint16(protocol.OpcodeMSG_MOVE_HEARTBEAT), packet.Bytes(), true)
-		if s.server != nil {
-			s.server.broadcastMovement(uint16(protocol.OpcodeMSG_MOVE_HEARTBEAT), packet.Bytes(), info, s)
-		}
-	}
+	applyPlayerFacing := s.setPlayerFacing
 	// SetFacing is UnitMethods::SetFacing (UnitMethods.h:1766-1771) for
 	// players: SetFacingTo(o) verbatim, via applyPlayerFacing above.
 	methods["SetFacing"] = func(_ context.Context, args []any) ([]any, error) {

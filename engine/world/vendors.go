@@ -1957,3 +1957,28 @@ func (s *session) sendEquipErrorWithRequiredLevel(ctx context.Context, itemEntry
 	buf.WriteU32(uint32(reqLevel))
 	_ = s.write(uint16(protocol.OpcodeSMSG_INVENTORY_CHANGE_FAILURE), buf.Bytes(), true)
 }
+
+// sendEquipErrorForItem is Player::SendEquipError(msg, nullptr, nullptr, itemid) (Player.cpp:13592-13633): level and limit-category failures append the template value.
+func (s *session) sendEquipErrorForItem(ctx context.Context, errCode uint8, itemEntry uint32) {
+	column := ""
+	switch errCode {
+	case 1, 87: // EQUIP_ERR_CANT_EQUIP_LEVEL_I, EQUIP_ERR_PURCHASE_LEVEL_TOO_LOW
+		column = "RequiredLevel"
+	case 84, 85, 89: // EQUIP_ERR_ITEM_MAX_LIMIT_CATEGORY_{COUNT,SOCKETED,EQUIPPED}_EXCEEDED
+		column = "ItemLimitCategory"
+	default:
+		s.sendEquipError(errCode, 0)
+		return
+	}
+	var value int64
+	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE("+column+", 0) FROM item_template WHERE entry = ?", itemEntry).Scan(&value)
+	}
+	buf := protocol.NewBuffer(22)
+	buf.WriteU8(errCode)
+	buf.WriteU64(0)
+	buf.WriteU64(0)
+	buf.WriteU8(0)
+	buf.WriteU32(uint32(value))
+	_ = s.write(uint16(protocol.OpcodeSMSG_INVENTORY_CHANGE_FAILURE), buf.Bytes(), true)
+}

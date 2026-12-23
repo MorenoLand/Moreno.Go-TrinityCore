@@ -4548,6 +4548,9 @@ func (s *session) despawnFullyLootedChestOrGoober(goState *dynamicGameObjectStat
 	}
 	srv.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, goState.GUID, true)
 	srv.broadcastGameObjectDespawnInInstance(goState.Map, goState.InstanceID, goState.GUID)
+	if srv.dismissTemporaryGameObject(goState) {
+		return
+	}
 	lowGUID := uint32(targetGUID & 0x00FFFFFF)
 	var respawnDelay int64
 	if wdb := srv.WorldStore.DB; wdb != nil {
