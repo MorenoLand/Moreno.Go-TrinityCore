@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -907,9 +908,8 @@ func (s *session) handleCmdLinkGrave(ctx context.Context, args []string) bool {
 		return true
 	}
 	db := s.server.WorldStore.DB
-	var existing int
-	_ = db.QueryRowContext(ctx, "SELECT COUNT(1) FROM graveyard_zone WHERE ID = ? AND GhostZone = ?", graveyardID, zoneID).Scan(&existing)
-	if existing > 0 {
+	links, _ := s.server.graveyardLinks(ctx, zoneID)
+	if slices.ContainsFunc(links, func(link graveyardLink) bool { return link.id == uint32(graveyardID) }) {
 		s.sendSysMessage(fmt.Sprintf(misc2GraveAlreadyLinked, graveyardID, zoneID))
 		return true
 	}
@@ -1355,23 +1355,10 @@ func (s *session) handleCmdNearGrave(ctx context.Context, args []string) bool {
 		return true
 	}
 	rootZone := s.server.rootAreaID(zoneID)
-	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT ID, Faction FROM graveyard_zone WHERE GhostZone = ? ORDER BY ID", rootZone)
-	if err != nil {
+	links, err := s.server.graveyardLinks(ctx, rootZone)
+	if err != nil && len(links) == 0 {
 		s.sendSysMessage(misc2GraveNoData)
 		return true
-	}
-	defer rows.Close()
-	type graveLink struct {
-		id      uint32
-		faction uint32
-	}
-	var links []graveLink
-	for rows.Next() {
-		var link graveLink
-		if err := rows.Scan(&link.id, &link.faction); err != nil {
-			continue
-		}
-		links = append(links, link)
 	}
 	mapEntry, hasMapEntry, _ := s.server.Data.Map(s.player.Map)
 	if len(links) == 0 {

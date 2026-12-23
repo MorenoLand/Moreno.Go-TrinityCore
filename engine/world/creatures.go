@@ -337,7 +337,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 		if err := rows.Err(); err != nil {
 			return nil, count, err
 		}
-		transportSpawns := filterNewTransportCreaturePassengers(observer, s.nearbyTransportCreaturePassengers(state, distance))
+		transportSpawns := append(filterNewTransportCreaturePassengers(observer, s.nearbyTransportCreaturePassengers(state, distance)), s.nearbySummonedCreatures(ctx, state, phaseMask, isGM)...)
 		spawns = append(spawns, transportSpawns...)
 		count += len(transportSpawns)
 		if count == 0 {
@@ -402,7 +402,7 @@ func (s *Server) buildNearbyCreatureUpdates(ctx context.Context, state playerSta
 	if err := rows.Err(); err != nil {
 		return nil, count, err
 	}
-	transportSpawns := filterNewTransportCreaturePassengers(observer, s.nearbyTransportCreaturePassengers(state, distance))
+	transportSpawns := append(filterNewTransportCreaturePassengers(observer, s.nearbyTransportCreaturePassengers(state, distance)), s.nearbySummonedCreatures(ctx, state, phaseMask, isGM)...)
 	spawns = append(spawns, transportSpawns...)
 	count += len(transportSpawns)
 	if count == 0 {
@@ -834,6 +834,34 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 	} else {
 		s.seedCreaturePvPByte(spawn, nil)
 	}
+}
+
+// nearbySummonedCreatures lists the runtime summons in sight; they have no creature row, so the grid query cannot return them to a player who arrives after the spawn.
+func (s *Server) nearbySummonedCreatures(ctx context.Context, state playerState, phaseMask uint32, isGM bool) []creatureSpawn {
+	type sight struct {
+		spawn      creatureSpawn
+		farVisible bool
+	}
+	var summons []sight
+	s.motionMu.Lock()
+	for guid, motion := range s.motionMapLocked(state.Map, state.InstanceID) {
+		if motion == nil || !motion.IsTempSummon || (motion.TransportGUID != 0 && motion.VehicleGUID == 0) || (!isGM && max(motion.PhaseMask, 1)&phaseMask == 0) {
+			continue
+		}
+		summons = append(summons, sight{creatureSpawn{GUID: uint32(guid & 0xFFFFFF), RawGUID: guid, Entry: uint32(guid >> 24 & 0xFFFFFF), Map: state.Map, X: motion.X, Y: motion.Y, Z: motion.Z, Orientation: motion.Orientation, HoverHeight: 1, WalkSpeed: motion.BaseWalkRate, RunSpeed: motion.BaseRunRate, AttackTime: motion.AttackTime, PhaseMask: motion.PhaseMask, VisibilityDistanceType: motion.VisibilityDistType}, motion.FarVisible})
+	}
+	s.motionMu.Unlock()
+	var spawns []creatureSpawn
+	for _, summon := range summons {
+		spawn := summon.spawn
+		if math.Hypot(float64(spawn.X-state.X), float64(spawn.Y-state.Y)) > s.creatureVisibilityRange(state.Map, summon.farVisible, spawn.VisibilityDistanceType) {
+			continue
+		}
+		stats := s.loadCreatureStats(ctx, spawn.Entry)
+		spawn.Model, spawn.NPCFlags, spawn.Level, spawn.Scale, spawn.Mana, spawn.FlagsExtra, spawn.TypeFlags = stats.Model, stats.NPCFlags, stats.Level, stats.Scale, stats.Mana, stats.FlagsExtra, stats.TypeFlags
+		spawns = append(spawns, spawn)
+	}
+	return spawns
 }
 
 func filterNewTransportCreaturePassengers(observer *session, spawns []creatureSpawn) []creatureSpawn {

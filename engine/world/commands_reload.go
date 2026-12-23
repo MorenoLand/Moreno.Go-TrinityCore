@@ -235,6 +235,9 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 	if arm.table == "battleground_template" {
 		s.server.invalidateBattlegroundTemplates()
 	}
+	if arm.table == "game_graveyard_zone" {
+		s.server.clearGraveyardLinks()
+	}
 	// The disables arm drops the cached DISABLE_TYPE_VMAP flags
 	// (terrain.go) and DISABLE_TYPE_MMAP flags (mmap.go): the two
 	// disables caches in Go. The C++ handler (cs_reload.cpp:1000-1008)

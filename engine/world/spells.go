@@ -6387,6 +6387,11 @@ func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.Spel
 	if haveType && goCannotBeUsedUnderImmunity(goType, goTpl) && s.playerGOImmunityBlocked() {
 		return
 	}
+	// The outdoor PvP arm (SpellEffects.cpp:2001-2004) follows the losOK
+	// banner arm in the same else-if chain, so a losOK goober skips it.
+	if haveType && goType == GameObjectTypeGoober && goTpl[16] == 0 && s.outdoorPvPOpenObject(ctx, goGUID) {
+		return
+	}
 	// Spell::SendLoot despawned-GO cheat gate (SpellEffects.cpp:1883-1889):
 	// a non-GM player may not loot a GO that is currently despawned —
 	// the Go analog of !isSpawned() (GameObject.cpp:1293) is the hidden
@@ -41616,8 +41621,11 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			s.applySkillBonusArms(existing, -1)
 		}
 		if !existing.Stopped && s.auraTouchesDefenseBonus(existing) {
-			_ = s.calculatePlayerStats(context.Background(), s.player)
-			s.sendPlayerUpdate()
+			// Deferred past every castMu unlock below: both calls lock it.
+			defer func() {
+				_ = s.calculatePlayerStats(context.Background(), s.player)
+				s.sendPlayerUpdate()
+			}()
 		}
 		existing.Stopped = true
 		if existing.Timer != nil {

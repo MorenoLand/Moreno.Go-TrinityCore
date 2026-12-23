@@ -2723,9 +2723,8 @@ func (s *Server) removeNotOwnSingleTargetAuras(unitGUID uint64, mapID, instanceI
 				drop = append(drop, spellID)
 			}
 		}
-		phase := sess.currentPlayerPhaseMask()
 		sess.castMu.Unlock()
-		if phase&newPhase != 0 {
+		if sess.currentPlayerPhaseMask()&newPhase != 0 {
 			continue
 		}
 		for _, spellID := range drop {

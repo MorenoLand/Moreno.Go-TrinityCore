@@ -728,9 +728,10 @@ func (s *session) handleGossipSelectOption(ctx context.Context, payload []byte) 
 			}
 		} else if item.Action == 19 { // GOSSIP_OPTION_OUTDOORPVP
 			// Player::OnGossipSelect (Player.cpp:14618-14620): routed to the
-			// OutdoorPvP manager, which has no Go model — the gossip menu
-			// stays open (C++ sends no close on this arm).
+			// OutdoorPvP manager — the gossip menu stays open unless the
+			// zone closes it (C++ sends no close on this arm).
 			s.gossip = prevGossip
+			s.outdoorPvPGossipOption(ctx, guid)
 		}
 		// Player::OnGossipSelect (Player.cpp:14699): the BoxMoney charge lands
 		// after the option arms — early-return arms (invalid battlemaster
@@ -1301,7 +1302,7 @@ func (s *session) loadCreatureGossipOptions(ctx context.Context, menuID, npcFlag
 				continue
 			}
 		}
-		if optionType == 19 { // GOSSIP_OPTION_OUTDOORPVP: no OutdoorPvP manager in Go
+		if optionType == 19 && !s.outdoorPvPCanTalkTo(creatureGUID) { // GOSSIP_OPTION_OUTDOORPVP (Player.cpp:14466)
 			continue
 		}
 		if optionType == 12 { // GOSSIP_OPTION_BATTLEFIELD

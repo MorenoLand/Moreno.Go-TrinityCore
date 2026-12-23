@@ -48,7 +48,7 @@ func newHellfirePvP(mgr *outdoorPvPManager) outdoorPvPZone {
 func (z *hellfirePvP) setup(ctx context.Context) bool {
 	for i := range hellfireTowers {
 		data := &hellfireTowers[i]
-		z.points = append(z.points, &hellfireTower{capturePoint: z.mgr.newCapturePoint(ctx, data.banner), zone: z, data: data, flag: z.mgr.spawnObject(ctx, data.flag)})
+		z.points = append(z.points, &hellfireTower{capturePoint: z.mgr.newCapturePoint(ctx, data.banner), zone: z, data: data, flag: z.addObject(ctx, data.flag)})
 	}
 	return true
 }

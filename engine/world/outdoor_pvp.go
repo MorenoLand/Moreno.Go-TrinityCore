@@ -32,6 +32,14 @@ type outdoorObject struct {
 	rotation     [4]float32
 }
 
+// outdoorCreature is a creature_type with the GUID of its live spawn (OutdoorPvP.h:62-67).
+type outdoorCreature struct {
+	entry, mapID uint32
+	x, y, z, o   float32
+	guid         uint64
+	missing      bool
+}
+
 // outdoorPvPZone is the virtual surface of OutdoorPvP. The manager calls every method but setup with its lock held; packets, casts and object changes go through queue.
 type outdoorPvPZone interface {
 	base() *outdoorPvP
@@ -44,6 +52,9 @@ type outdoorPvPZone interface {
 	areaTrigger(ctx context.Context, sess *session, triggerID uint32) bool
 	dropFlag(ctx context.Context, sess *session, spellID uint32) bool
 	customSpell(ctx context.Context, sess *session, spellID uint32, object *dynamicGameObjectState, active bool) bool
+	openObject(ctx context.Context, sess *session, guid uint64) bool
+	canTalkTo(sess *session, creatureGUID uint64) bool
+	gossipOption(ctx context.Context, sess *session, creatureGUID uint64) bool
 }
 
 // outdoorPvPPoint is the virtual surface of OPvPCapturePoint.
@@ -76,6 +87,7 @@ type outdoorPvP struct {
 	zoneIDs []uint32
 	players [2]map[uint64]struct{}
 	points  []outdoorPvPPoint
+	objects map[uint64]struct{}
 }
 
 type capturePoint struct {
@@ -91,7 +103,7 @@ type capturePoint struct {
 }
 
 func newOutdoorPvP(mgr *outdoorPvPManager, zoneIDs ...uint32) *outdoorPvP {
-	return &outdoorPvP{mgr: mgr, zoneIDs: zoneIDs, players: [2]map[uint64]struct{}{{}, {}}}
+	return &outdoorPvP{mgr: mgr, zoneIDs: zoneIDs, players: [2]map[uint64]struct{}{{}, {}}, objects: map[uint64]struct{}{}}
 }
 
 func (z *outdoorPvP) base() *outdoorPvP { return z }
@@ -105,6 +117,7 @@ var outdoorPvPScripts = map[string]func(*outdoorPvPManager) outdoorPvPZone{
 	"outdoorpvp_hp": newHellfirePvP,
 	"outdoorpvp_tf": newTerokkarPvP,
 	"outdoorpvp_si": newSilithusPvP,
+	"outdoorpvp_zm": newZangarmarshPvP,
 }
 
 // initOutdoorPvP is OutdoorPvPMgr::InitOutdoorPvP (OutdoorPvPMgr.cpp:52-117). It runs before the first tick and the first login.
@@ -221,6 +234,49 @@ func (m *outdoorPvPManager) spawnObject(ctx context.Context, object outdoorObjec
 		m.server.spawnDynamicGameObject(dyn)
 	}
 	return dyn
+}
+
+// addObject is OPvPCapturePoint::AddObject (OutdoorPvP.cpp:120-129).
+func (z *outdoorPvP) addObject(ctx context.Context, object outdoorObject) *dynamicGameObjectState {
+	dyn := z.mgr.spawnObject(ctx, object)
+	if dyn != nil {
+		z.objects[dyn.GUID] = struct{}{}
+	}
+	return dyn
+}
+
+// replaceObject is DelObject followed by AddObject.
+func (z *outdoorPvP) replaceObject(ctx context.Context, old *dynamicGameObjectState, object outdoorObject) *dynamicGameObjectState {
+	m := z.mgr
+	if old != nil {
+		delete(z.objects, old.GUID)
+		m.queue(func() { m.server.despawnDynamicGameObjectInInstance(old.Map, old.InstanceID, old.GUID) })
+	}
+	dyn := m.newObject(ctx, object)
+	if dyn != nil {
+		z.objects[dyn.GUID] = struct{}{}
+		m.queue(func() { m.server.spawnDynamicGameObject(dyn) })
+	}
+	return dyn
+}
+
+// keepCreature is OPvPCapturePoint::AddCreature (OutdoorPvP.cpp:131-140) with the grid load and zero respawn delay its spawn data gives: it spawns the creature whenever the map has none.
+func (m *outdoorPvPManager) keepCreature(ctx context.Context, creature *outdoorCreature) {
+	if creature.missing {
+		return
+	}
+	guid := creature.guid
+	m.queue(func() {
+		if guid != 0 && m.server.findCreatureMotion(creature.mapID, 0, guid) != nil {
+			return
+		}
+		motion := m.server.summonTempCreature(ctx, tempSummonOrigin{Map: creature.mapID, Phase: 1, HasPhase: true}, creature.entry, creature.x, creature.y, creature.z, creature.o, uint8(tempSummonDeadDespawn), 0)
+		m.apply(func() {
+			if creature.missing = motion == nil; motion != nil {
+				creature.guid = motion.GUID
+			}
+		})
+	})
 }
 
 func (m *outdoorPvPManager) newObject(ctx context.Context, object outdoorObject) *dynamicGameObjectState {
@@ -370,6 +426,16 @@ func (z *outdoorPvP) dropFlag(context.Context, *session, uint32) bool { return f
 func (z *outdoorPvP) customSpell(_ context.Context, _ *session, _ uint32, _ *dynamicGameObjectState, active bool) bool {
 	return active && len(z.points) != 0
 }
+
+// openObject is OutdoorPvP::HandleOpenGo (OutdoorPvP.cpp:518-576): every object the zone added counts as handled.
+func (z *outdoorPvP) openObject(_ context.Context, _ *session, guid uint64) bool {
+	_, ok := z.objects[guid]
+	return ok
+}
+
+func (z *outdoorPvP) canTalkTo(*session, uint64) bool { return false }
+
+func (z *outdoorPvP) gossipOption(context.Context, *session, uint64) bool { return false }
 
 // updatePoints is OutdoorPvP::Update (OutdoorPvP.cpp:285-294).
 func (z *outdoorPvP) updatePoints(ctx context.Context, diff uint32, present [][]outdoorPvPVisitor) bool {
@@ -614,6 +680,29 @@ func (s *session) outdoorPvPCustomSpell(ctx context.Context, spellID uint32, obj
 		handled = slices.ContainsFunc(m.zones, func(zone outdoorPvPZone) bool { return zone.customSpell(ctx, s, spellID, object, active) })
 	})
 	return handled
+}
+
+// outdoorPvPAny runs hook over the zones until one takes it.
+func (s *session) outdoorPvPAny(hook func(outdoorPvPZone) bool) (handled bool) {
+	m := s.server.outdoorPvP
+	if m == nil || s.player == nil {
+		return false
+	}
+	m.apply(func() { handled = slices.ContainsFunc(m.zones, hook) })
+	return handled
+}
+
+// outdoorPvPOpenObject, outdoorPvPCanTalkTo and outdoorPvPGossipOption are OutdoorPvPMgr::HandleOpenGo, CanTalkTo and HandleGossipOption (OutdoorPvPMgr.cpp:180-215).
+func (s *session) outdoorPvPOpenObject(ctx context.Context, guid uint64) bool {
+	return s.outdoorPvPAny(func(zone outdoorPvPZone) bool { return zone.openObject(ctx, s, guid) })
+}
+
+func (s *session) outdoorPvPCanTalkTo(creatureGUID uint64) bool {
+	return s.outdoorPvPAny(func(zone outdoorPvPZone) bool { return zone.canTalkTo(s, creatureGUID) })
+}
+
+func (s *session) outdoorPvPGossipOption(ctx context.Context, creatureGUID uint64) {
+	s.outdoorPvPAny(func(zone outdoorPvPZone) bool { return zone.gossipOption(ctx, s, creatureGUID) })
 }
 
 // outdoorPvPWorldStates is the FillInitialWorldStates leg of Player::SendInitWorldStates; nil keeps the zone's default block.

@@ -1,10 +1,12 @@
 package world
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2469,6 +2471,52 @@ func hasBGClosestGraveyardOverride(mapID uint32) bool {
 	}
 }
 
+type graveyardLink struct{ id, faction uint32 }
+
+// setGraveyardLink is RemoveGraveyardLink for the other faction followed by AddGraveyardLink without persist (ObjectMgr.cpp:7017-7091); the link lasts until graveyard_zone is reloaded.
+func (s *Server) setGraveyardLink(id, zoneID, faction uint32) {
+	s.graveyardMu.Lock()
+	defer s.graveyardMu.Unlock()
+	if s.graveyardOverrides == nil {
+		s.graveyardOverrides = make(map[[2]uint32]uint32)
+	}
+	s.graveyardOverrides[[2]uint32{id, zoneID}] = faction
+}
+
+func (s *Server) clearGraveyardLinks() {
+	s.graveyardMu.Lock()
+	defer s.graveyardMu.Unlock()
+	s.graveyardOverrides = nil
+}
+
+// graveyardLinks is GraveyardStore.equal_range(zoneID): the table's links with the runtime ones in place.
+func (s *Server) graveyardLinks(ctx context.Context, zoneID uint32) ([]graveyardLink, error) {
+	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT ID, Faction FROM graveyard_zone WHERE GhostZone = ? ORDER BY ID", zoneID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var links, moved []graveyardLink
+	s.graveyardMu.RLock()
+	defer s.graveyardMu.RUnlock()
+	for rows.Next() {
+		var link graveyardLink
+		if err := rows.Scan(&link.id, &link.faction); err != nil {
+			continue
+		}
+		if _, ok := s.graveyardOverrides[[2]uint32{link.id, zoneID}]; !ok {
+			links = append(links, link)
+		}
+	}
+	for key, faction := range s.graveyardOverrides {
+		if key[1] == zoneID {
+			moved = append(moved, graveyardLink{key[0], faction})
+		}
+	}
+	slices.SortFunc(moved, func(a, b graveyardLink) int { return cmp.Compare(a.id, b.id) })
+	return append(links, moved...), rows.Err()
+}
+
 // closestGraveyard mirrors ObjectMgr::GetClosestGraveyard.
 func (s *Server) closestGraveyard(ctx context.Context, x, y, z float32, mapID, zoneID, team uint32) (wotlk.WorldSafeLoc, bool) {
 	if s.WorldStore == nil || s.WorldStore.DB == nil || s.Data == nil {
@@ -2501,29 +2549,23 @@ func (s *Server) closestGraveyard(ctx context.Context, x, y, z float32, mapID, z
 		}
 		return loc, found
 	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, "SELECT ID, Faction FROM graveyard_zone WHERE GhostZone = ?", zoneID)
+	links, err := s.graveyardLinks(ctx, zoneID)
 	if err != nil {
 		s.debug("graveyard zone query failed", "error", err)
-		return defaultFor()
+		if len(links) == 0 {
+			return defaultFor()
+		}
 	}
-	defer rows.Close()
 	locations := make([]wotlk.WorldSafeLoc, 0, 4)
-	for rows.Next() {
-		var safeLocID, faction uint32
-		if err := rows.Scan(&safeLocID, &faction); err != nil {
+	for _, link := range links {
+		if link.faction != 0 && team != 0 && link.faction != team {
 			continue
 		}
-		if faction != 0 && team != 0 && faction != team {
-			continue
-		}
-		loc, found, err := s.Data.WorldSafeLoc(safeLocID)
+		loc, found, err := s.Data.WorldSafeLoc(link.id)
 		if err != nil || !found {
 			continue
 		}
 		locations = append(locations, loc)
-	}
-	if err := rows.Err(); err != nil {
-		s.debug("graveyard zone rows failed", "error", err)
 	}
 	if loc, found := closestGraveyardCandidate(locations, mapID, mapEntry, hasMapEntry, x, y, z); found {
 		return loc, true
