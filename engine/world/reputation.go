@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"math"
+	"sort"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -13,13 +14,147 @@ func totalReputationStanding(reputation playerReputation) int32 {
 	return reputation.Base + reputation.Standing
 }
 
-// reputationAutoWar mirrors the SetOneFactionReputation hostile arm
-// (ReputationMgr.cpp:403) plus the SetAtWar peace-forced gate (:478-484):
-// a new total rank at or below HOSTILE declares war unless the faction is
-// peace-forced, non-rival, and its RAW standing ranks above HATED. The
-// pointer overload carries no invisible/hidden check, unlike the load fold.
-func reputationAutoWar(flags uint8, totalStanding, rawStanding int32) bool {
-	return reputationRank(int64(totalStanding)) <= 1 && !(flags&factionFlagPeaceForced != 0 && flags&factionFlagRival == 0 && reputationRank(int64(rawStanding)) > 0)
+// reputationState is the _factions lookup (ReputationMgr.cpp:300): every
+// Faction.dbc row with a reputation list has a state, nil otherwise.
+func (s *session) reputationState(factionID uint32) *playerReputation {
+	if s == nil || s.player == nil || factionID == 0 {
+		return nil
+	}
+	for i := range s.player.Reputations {
+		if s.player.Reputations[i].FactionID == factionID {
+			return &s.player.Reputations[i]
+		}
+	}
+	if s.server == nil || s.server.Data == nil {
+		return nil
+	}
+	reputation, found, err := s.server.Data.Reputation(factionID, s.player.Race, s.player.Class)
+	if err != nil || !found || reputation.ReputationList < 0 {
+		return nil
+	}
+	s.player.Reputations = append(s.player.Reputations, playerReputation{FactionID: factionID, ListID: uint32(reputation.ReputationList), Base: reputation.BaseStanding, Flags: reputation.DefaultFlags})
+	return &s.player.Reputations[len(s.player.Reputations)-1]
+}
+
+// saveReputation is one needSave leg of ReputationMgr::SaveToDB
+// (ReputationMgr.cpp:577-603), written at the change instead of at logout.
+func (s *session) saveReputation(ctx context.Context, state playerReputation) {
+	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+		return
+	}
+	if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_reputation (guid, faction, standing, flags) VALUES (?, ?, ?, ?)", s.playerGUID, state.FactionID, state.Standing, state.Flags); err != nil {
+		s.debug("reputation save failed", "account", s.accountName, "faction", state.FactionID, "error", err)
+	}
+}
+
+// sendReputationState mirrors ReputationMgr::SendState
+// (ReputationMgr.cpp:177-209): the given faction first, then every other
+// faction still marked for sending, in reputation list order.
+func (s *session) sendReputationState(faction *playerReputation) {
+	if s == nil || s.player == nil {
+		return
+	}
+	states := make([]playerReputation, 0, 1)
+	for i := range s.player.Reputations {
+		state := &s.player.Reputations[i]
+		if state.NeedSend && (faction == nil || state.ListID != faction.ListID) {
+			states = append(states, *state)
+		}
+		state.NeedSend = false
+	}
+	sort.Slice(states, func(i, j int) bool { return states[i].ListID < states[j].ListID })
+	if faction != nil {
+		states = append([]playerReputation{*faction}, states...)
+	}
+	increased := s.reputationIncreased
+	s.reputationIncreased = false
+	_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState(states, increased), true)
+}
+
+// markFactionVisible mirrors ReputationMgr::SetVisible(FactionState*)
+// (ReputationMgr.cpp:445-463) and reports whether the flag changed.
+func (s *session) markFactionVisible(state *playerReputation) bool {
+	if factionVisibleGated(state.Flags) || state.Flags&factionFlagVisible != 0 {
+		return false
+	}
+	state.Flags |= factionFlagVisible
+	state.NeedSend = true
+	s.sendFactionVisiblePacket(state.ListID)
+	return true
+}
+
+// markFactionAtWar mirrors ReputationMgr::SetAtWar(FactionState*, bool)
+// (ReputationMgr.cpp:478-495); the peace-forced gate ranks the raw standing.
+func markFactionAtWar(state *playerReputation, atWar bool) bool {
+	if atWar && state.Flags&factionFlagPeaceForced != 0 && state.Flags&factionFlagRival == 0 && reputationRank(int64(state.Standing)) > 0 {
+		return false
+	}
+	if (state.Flags&factionFlagAtWar != 0) == atWar {
+		return false
+	}
+	state.Flags ^= factionFlagAtWar
+	state.NeedSend = true
+	return true
+}
+
+// markFactionInactive mirrors ReputationMgr::SetInactive(FactionState*, bool)
+// (ReputationMgr.cpp:506-523).
+func markFactionInactive(state *playerReputation, inactive bool) bool {
+	if inactive && (state.Flags&(factionFlagInvisibleForced|factionFlagHidden) != 0 || state.Flags&factionFlagVisible == 0) {
+		return false
+	}
+	if (state.Flags&factionFlagInactive != 0) == inactive {
+		return false
+	}
+	state.Flags ^= factionFlagInactive
+	state.NeedSend = true
+	return true
+}
+
+// setOneFactionReputation mirrors ReputationMgr::SetOneFactionReputation
+// (ReputationMgr.cpp:374-422): no hook, no spillover, no standing packet.
+func (s *session) setOneFactionReputation(ctx context.Context, factionID uint32, standing int32, incremental bool) bool {
+	state := s.reputationState(factionID)
+	if state == nil {
+		return false
+	}
+	total := totalReputationStanding(*state)
+	if incremental {
+		standing = s.reputationGainFold(standing) + total
+	}
+	standing = min(max(standing, -42000), 42999)
+	oldRank, newRank := reputationRank(int64(total)), reputationRank(int64(standing))
+	state.Standing = standing - state.Base
+	state.NeedSend = true
+	s.markFactionVisible(state)
+	if newRank <= 1 {
+		markFactionAtWar(state, true)
+	}
+	if newRank > oldRank {
+		s.reputationIncreased = true
+	}
+	s.saveReputation(ctx, *state)
+	s.questReputationChanged(ctx, factionID)
+	s.fireReputationCriteria(factionID, standing)
+	return true
+}
+
+// setReputation mirrors ReputationMgr::SetReputation
+// (ReputationMgr.cpp:300-372): hook, spillover, the faction itself unless
+// spillOverOnly, then one standing packet led by that faction.
+func (s *session) setReputation(ctx context.Context, factionID uint32, standing int32, incremental, spillOverOnly bool) {
+	if s == nil || s.player == nil || factionID == 0 {
+		return
+	}
+	standing = s.fireReputationChangeHook(ctx, factionID, standing, incremental)
+	s.applyReputationSpillover(ctx, factionID, standing, incremental)
+	if s.reputationState(factionID) == nil {
+		return
+	}
+	if !spillOverOnly {
+		s.setOneFactionReputation(ctx, factionID, standing, incremental)
+	}
+	s.sendReputationState(s.reputationState(factionID))
 }
 
 // reputationStanding mirrors ReputationMgr::GetReputation
@@ -94,14 +229,13 @@ func MergeReputationFlags(defaultFlags, databaseFlags uint8, totalStanding, rawS
 		flags |= factionFlagInactive
 	}
 	rawRank := reputationRank(int64(rawStanding))
-	canChangeWar := flags&(factionFlagInvisibleForced|factionFlagHidden) == 0
 	canDeclareWar := flags&factionFlagPeaceForced == 0 || flags&factionFlagRival != 0 || rawRank == 0
-	if databaseFlags&factionFlagAtWar != 0 && canChangeWar && canDeclareWar {
+	if databaseFlags&factionFlagAtWar != 0 && canDeclareWar {
 		flags |= factionFlagAtWar
-	} else if databaseFlags&factionFlagAtWar == 0 && flags&factionFlagVisible != 0 && canChangeWar {
+	} else if databaseFlags&factionFlagAtWar == 0 && flags&factionFlagVisible != 0 {
 		flags &^= factionFlagAtWar
 	}
-	if reputationRank(int64(totalStanding)) <= 1 && canChangeWar && canDeclareWar {
+	if reputationRank(int64(totalStanding)) <= 1 && canDeclareWar {
 		flags |= factionFlagAtWar
 	}
 	return flags
@@ -117,38 +251,12 @@ func (s *session) applyStartAllReputation(ctx context.Context) {
 	} else {
 		factions = append(factions, 76, 68, 81, 911, 729, 941, 530, 947, 1052, 1067, 1124, 1064, 1085)
 	}
-	changed := make([]playerReputation, 0, len(factions))
-	increased := false
+	s.reputationLoading = true
 	for _, factionID := range factions {
-		reputation, found, err := s.server.Data.Reputation(factionID, s.player.Race, s.player.Class)
-		if err != nil || !found || reputation.ReputationList < 0 {
-			continue
-		}
-		index := -1
-		for i := range s.player.Reputations {
-			if s.player.Reputations[i].FactionID == factionID {
-				index = i
-				break
-			}
-		}
-		if index < 0 {
-			s.player.Reputations = append(s.player.Reputations, playerReputation{FactionID: factionID, ListID: uint32(reputation.ReputationList), Base: reputation.BaseStanding, Flags: reputation.DefaultFlags})
-			index = len(s.player.Reputations) - 1
-		}
-		oldRank := reputationRank(int64(totalReputationStanding(s.player.Reputations[index])))
-		s.player.Reputations[index].ListID = uint32(reputation.ReputationList)
-		s.player.Reputations[index].Standing = 42999 - reputation.BaseStanding
-		s.player.Reputations[index].Flags |= factionFlagVisible
-		if s.player.Reputations[index].Flags == factionFlagVisible {
-			s.player.Reputations[index].Flags |= reputation.DefaultFlags
-		}
-		if reputationRank(int64(totalReputationStanding(s.player.Reputations[index]))) > oldRank {
-			increased = true
-		}
-		changed = append(changed, s.player.Reputations[index])
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_reputation (guid, faction, standing, flags) VALUES (?, ?, ?, ?)", s.playerGUID, factionID, s.player.Reputations[index].Standing, s.player.Reputations[index].Flags)
+		s.setOneFactionReputation(ctx, factionID, 42999, false)
 	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState(changed, increased), true)
+	s.reputationLoading = false
+	s.sendReputationState(nil)
 }
 
 func buildFactionStandingState(reputations []playerReputation, increased bool) []byte {
@@ -215,28 +323,10 @@ func (s *session) handleSetFactionInactive(ctx context.Context, payload []byte) 
 		if reputation.ListID != listID {
 			continue
 		}
-		if inactive != 0 {
-			if reputation.Flags&(factionFlagInvisibleForced|factionFlagHidden) != 0 || reputation.Flags&factionFlagVisible == 0 {
-				return true
-			}
-			if reputation.Flags&factionFlagInactive != 0 {
-				return true
-			}
-			reputation.Flags |= factionFlagInactive
-		} else {
-			if reputation.Flags&factionFlagInactive == 0 {
-				return true
-			}
-			reputation.Flags &^= factionFlagInactive
+		if markFactionInactive(reputation, inactive != 0) {
+			s.saveReputation(ctx, *reputation)
+			s.debug("faction inactive state changed", "account", s.accountName, "faction", reputation.FactionID, "inactive", inactive != 0)
 		}
-		if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_reputation SET flags = ? WHERE guid = ? AND faction = ?", reputation.Flags, s.playerGUID, reputation.FactionID)
-		}
-		// ReputationMgr::SetInactive (ReputationMgr.cpp:521): the flag change
-		// sets needSend, flushed immediately as SMSG_SET_FACTION_STANDING
-		// (SendState, ReputationMgr.cpp:184-209).
-		_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{*reputation}, false), true)
-		s.debug("faction inactive state changed", "account", s.accountName, "faction", reputation.FactionID, "inactive", inactive != 0)
 		return true
 	}
 	return true
@@ -260,35 +350,13 @@ func (s *session) handleSetFactionAtWar(ctx context.Context, payload []byte) boo
 		if reputation.ListID != listID {
 			continue
 		}
-		// ReputationMgr::SetAtWar (ReputationMgr.cpp:465-495): always-invisible
-		// or hidden factions cannot change war state; war cannot be declared on
-		// our own faction (peace-forced, non-rival, standing above HATED); an
-		// already-set state is a no-op.
-		if reputation.Flags&(factionFlagInvisibleForced|factionFlagHidden) != 0 {
-			return true
+		// ReputationMgr::SetAtWar(RepListID, bool) (ReputationMgr.cpp:465-476):
+		// always-invisible or hidden factions cannot change war state. The
+		// change stays pending until the next SendState.
+		if reputation.Flags&(factionFlagInvisibleForced|factionFlagHidden) == 0 && markFactionAtWar(reputation, flag != 0) {
+			s.saveReputation(ctx, *reputation)
+			s.debug("faction war state changed", "account", s.accountName, "faction", reputation.FactionID, "at_war", flag != 0)
 		}
-		if flag != 0 {
-			if reputation.Flags&factionFlagPeaceForced != 0 && reputation.Flags&factionFlagRival == 0 &&
-				reputationRank(int64(reputation.Standing)) > 0 {
-				return true
-			}
-			if reputation.Flags&factionFlagAtWar != 0 {
-				return true
-			}
-			reputation.Flags |= factionFlagAtWar
-		} else {
-			if reputation.Flags&factionFlagAtWar == 0 {
-				return true
-			}
-			reputation.Flags &^= factionFlagAtWar
-		}
-		if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-			_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_reputation SET flags = ? WHERE guid = ? AND faction = ?", reputation.Flags, s.playerGUID, reputation.FactionID)
-		}
-		// ReputationMgr::SetAtWar (ReputationMgr.cpp:493): the flag change sets
-		// needSend, flushed immediately as SMSG_SET_FACTION_STANDING.
-		_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{*reputation}, false), true)
-		s.debug("faction war state changed", "account", s.accountName, "faction", reputation.FactionID, "at_war", flag != 0)
 		return true
 	}
 	return true
@@ -299,6 +367,9 @@ func (s *session) handleSetFactionAtWar(ctx context.Context, payload []byte) boo
 // faction's ReputationList id. Called on the SetVisible transition inside
 // SetOneFactionReputation, before the standing packet SendState sends.
 func (s *session) sendFactionVisiblePacket(listID uint32) {
+	if s.reputationLoading {
+		return
+	}
 	packet := protocol.NewBuffer(4)
 	packet.WriteU32(listID)
 	_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_VISIBLE), packet.Bytes(), true)
@@ -348,30 +419,15 @@ func (s *session) fireReputationCriteria(factionID uint32, totalStanding int32) 
 	s.setAchievementCriteria(criteriaTypeKnownFactions, 0, visible)
 }
 
-func (s *session) giveReputation(ctx context.Context, factionID uint32, amount int32, includeFactionSpecific bool) {
-	if s.player == nil || factionID == 0 || amount == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+// giveReputation is one player's leg of Battleground::RewardReputationToTeam
+// (Battleground.cpp:640-658): the generic then the faction-specific gain
+// modifier, each applied to the running amount, then ModifyReputation.
+func (s *session) giveReputation(ctx context.Context, factionID uint32, amount int32) {
+	if s.player == nil || factionID == 0 || !s.spellFactionEntryExists(factionID) {
 		return
 	}
-	// Player::CalculateReputationGain (Player.cpp:6657): percent += rep > 0 ?
-	// repMod : -repMod, then CalculatePct(rep, percent); a zero or negative
-	// percent grants nothing. This is the battleground arm's shape
-	// (Battleground::RewardReputationToTeam adds both aura modifiers, then
-	// ModifyReputation directly): no low-level rate, no reward-rate row,
-	// no recruit-a-friend fold. Spell-effect gains use
-	// giveSpellReputation, which adds the spell-rate leg.
-	if mod := s.reputationGainPctMod(factionID, includeFactionSpecific); mod != 0 {
-		percent := int64(100 + mod)
-		if amount < 0 {
-			percent = int64(100 - mod)
-		}
-		if percent <= 0 {
-			return
-		}
-		amount = int32(int64(amount) * percent / 100)
-		if amount == 0 {
-			return
-		}
-	}
+	amount += int32(float32(amount) * float32(s.totalAuraModifier(spellAuraModReputationGain)) / 100)
+	amount += int32(float32(amount) * float32(s.totalAuraModifierByMiscValue(spellAuraModFactionReputationGain, int32(factionID))) / 100)
 	s.addReputationAmount(ctx, factionID, amount)
 }
 
@@ -404,14 +460,10 @@ func (s *session) calculateSpellReputationGain(ctx context.Context, factionID ui
 // (SpellEffects.cpp:4349-4368): CalculateReputationGain with the spell
 // source, then ModifyReputation through the shared incremental sink.
 func (s *session) giveSpellReputation(ctx context.Context, factionID uint32, amount int32) {
-	if s.player == nil || factionID == 0 || amount == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+	if s.player == nil || factionID == 0 {
 		return
 	}
-	amount = s.calculateSpellReputationGain(ctx, factionID, amount)
-	if amount == 0 {
-		return
-	}
-	s.addReputationAmount(ctx, factionID, amount)
+	s.addReputationAmount(ctx, factionID, s.calculateSpellReputationGain(ctx, factionID, amount))
 }
 
 // reputationGainFold mirrors the incremental arm of
@@ -427,222 +479,16 @@ func (s *session) reputationGainFold(amount int32) int32 {
 	return int32(math.Floor(float64(float32(amount)*rate + 0.5)))
 }
 
-// addReputationAmount is the hook+persist sink shared by giveReputation and
-// the quest-reward pipeline (which scales the amount itself, mirroring
-// Player::RewardReputation + CalculateReputationGain).
-// ReputationMgr::SetReputation (ReputationMgr.cpp:302): the Eluna hook
-// fires first with the target standing; a rewritten standing becomes the
-// new target, folded back to a delta for the additive store. Go's sink
-// is always incremental. The GM .modify rep path mirrors C++
-// SetOneFactionReputation, which never fires the hook (only SetReputation
-// does), so it stays unfired there.
+// addReputationAmount is ReputationMgr::ModifyReputation
+// (ReputationMgr.h:123): the incremental SetReputation.
 func (s *session) addReputationAmount(ctx context.Context, factionID uint32, amount int32) {
-	if s.player == nil || factionID == 0 || amount == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return
-	}
-	currentTotal := s.reputationStanding(factionID)
-	target := currentTotal + amount
-	target = s.fireReputationChangeHook(ctx, factionID, target, true)
-	amount = target - currentTotal
-	// ReputationMgr::SetReputation (ReputationMgr.cpp:302-358): spillover
-	// runs before the main-faction write, on the hook-rewritten delta, even
-	// when that delta is zero (the DB-template arm still writes its slots).
-	s.applyReputationSpillover(ctx, factionID, amount, true)
-	if amount == 0 {
-		return
-	}
-	// ReputationMgr::SetOneFactionReputation (ReputationMgr.cpp:384):
-	// the incremental arm scales the delta by Rate.Reputation.Gain
-	// before it joins the old total; spillover above already ran on
-	// the unfolded delta, matching SetReputation's order.
-	amount = s.reputationGainFold(amount)
-	cdb := s.server.CharactersStore.DB
-	for i := range s.player.Reputations {
-		if s.player.Reputations[i].FactionID == factionID {
-			oldRank := reputationRank(int64(totalReputationStanding(s.player.Reputations[i])))
-			// SetOneFactionReputation (ReputationMgr.cpp:374): the total
-			// clamps to [-42000, 42999] and stores net of the base.
-			newTotal := currentTotal + amount
-			if newTotal > 42999 {
-				newTotal = 42999
-			} else if newTotal < -42000 {
-				newTotal = -42000
-			}
-			s.player.Reputations[i].Standing = newTotal - s.player.Reputations[i].Base
-			// SetOneFactionReputation (ReputationMgr.cpp:401) calls
-			// SetVisible: a gain makes a non-visible faction visible
-			// (gated factions excepted), announced before the standing
-			// packet. The load seeds every DBC faction row, so this
-			// existing-row arm is the common first-gain path, not the
-			// first-seen arm below.
-			becameVisible := false
-			if !factionVisibleGated(s.player.Reputations[i].Flags) && s.player.Reputations[i].Flags&factionFlagVisible == 0 {
-				s.player.Reputations[i].Flags |= factionFlagVisible
-				becameVisible = true
-			}
-			if reputationAutoWar(s.player.Reputations[i].Flags, newTotal, s.player.Reputations[i].Standing) {
-				s.player.Reputations[i].Flags |= factionFlagAtWar
-			}
-			_, _ = cdb.ExecContext(ctx, "UPDATE character_reputation SET standing = ?, flags = ? WHERE guid = ? AND faction = ?", s.player.Reputations[i].Standing, s.player.Reputations[i].Flags, s.playerGUID, factionID)
-			totalStanding := totalReputationStanding(s.player.Reputations[i])
-			if becameVisible {
-				s.sendFactionVisiblePacket(s.player.Reputations[i].ListID)
-			}
-			// ReputationMgr::SetReputation (ReputationMgr.cpp:369): the changed
-			// faction is reported to the client immediately via SendState as
-			// SMSG_SET_FACTION_STANDING; _sendFactionIncreased is the rank
-			// step-up (ReputationMgr.cpp:405-406).
-			_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{s.player.Reputations[i]}, reputationRank(int64(totalStanding)) > oldRank), true)
-			s.fireReputationCriteria(factionID, totalStanding)
-			// Player::SetReputation (ReputationMgr.cpp:302) runs the quest
-			// ReputationChanged scan after the standing lands.
-			s.questReputationChanged(ctx, factionID)
-			return
-		}
-	}
-	// A first-seen faction starts from its DBC row (ListID, base, default
-	// flags) like the GM path, not a ListID-0 phantom: the total clamps,
-	// SetVisible applies (ReputationMgr.cpp:445-458), and the hostile arm
-	// can declare war. A DBC miss keeps the legacy phantom row rather than
-	// dropping the gain outright.
-	rep := playerReputation{
-		FactionID: factionID,
-		Standing:  amount,
-		Flags:     factionFlagVisible,
-	}
-	dbcBacked := false
-	becameVisible := false
-	oldRank := reputationRank(0)
-	if s.server != nil && s.server.Data != nil {
-		if dbcRep, found, dbcErr := s.server.Data.Reputation(factionID, s.player.Race, s.player.Class); dbcErr == nil && found && dbcRep.ReputationList >= 0 {
-			dbcBacked = true
-			becameVisible = dbcRep.DefaultFlags&factionFlagVisible == 0 && !factionVisibleGated(dbcRep.DefaultFlags)
-			total := dbcRep.BaseStanding + amount
-			if total > 42999 {
-				total = 42999
-			} else if total < -42000 {
-				total = -42000
-			}
-			rep = playerReputation{
-				FactionID: factionID,
-				ListID:    uint32(dbcRep.ReputationList),
-				Base:      dbcRep.BaseStanding,
-				Standing:  total - dbcRep.BaseStanding,
-				Flags:     dbcRep.DefaultFlags,
-			}
-			if rep.Flags&(factionFlagInvisibleForced|factionFlagHidden) == 0 || rep.Flags&factionFlagSpecial != 0 {
-				rep.Flags |= factionFlagVisible
-			}
-			if reputationAutoWar(rep.Flags, total, rep.Standing) {
-				rep.Flags |= factionFlagAtWar
-			}
-			oldRank = reputationRank(int64(dbcRep.BaseStanding))
-		}
-	}
-	if !dbcBacked {
-		if rep.Standing > 42999 {
-			rep.Standing = 42999
-		} else if rep.Standing < -42000 {
-			rep.Standing = -42000
-		}
-	}
-	s.player.Reputations = append(s.player.Reputations, rep)
-	_, _ = cdb.ExecContext(ctx, "REPLACE INTO character_reputation (guid, faction, standing, flags) VALUES (?, ?, ?, ?)", s.playerGUID, factionID, rep.Standing, rep.Flags)
-	if becameVisible {
-		s.sendFactionVisiblePacket(rep.ListID)
-	}
-	// ReputationMgr::SetReputation (ReputationMgr.cpp:369): new factions are
-	// reported immediately as well ("only this faction gets reported to
-	// client, even if it has no own visible standing").
-	_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{rep}, reputationRank(int64(totalReputationStanding(rep))) > oldRank), true)
-	s.fireReputationCriteria(factionID, totalReputationStanding(rep))
-	s.questReputationChanged(ctx, factionID)
+	s.setReputation(ctx, factionID, amount, true, false)
 }
 
-// setReputationStanding mirrors the non-incremental leg of
-// ReputationMgr::SetReputation (ReputationMgr.cpp:300-372) as reached from
-// Player:SetReputation (PlayerMethods.h:1778-1785): the Eluna hook fires
-// first with incremental=false and a rewritten standing becomes the new
-// absolute target (no RATE_REPUTATION_GAIN scaling — that fold lives only
-// in the incremental SetOneFactionReputation arm). Spillover runs first
-// via applyReputationSpillover, then the main-faction write mirrors
-// SetOneFactionReputation's non-incremental arm: clamp the total to
-// [-42000, 42999], store net of the base, SetVisible fold, hostile auto-war
-// arm, immediate SendState, criteria, and the ReputationChanged quest
-// scan. A faction with no recorded row and no DBC row is a no-op, the
-// SetOneFactionReputation false arm (C++ would deref a nil FactionEntry).
+// setReputationStanding is ReputationMgr::SetReputation(FactionEntry const*,
+// int32) (ReputationMgr.h:119): the absolute SetReputation.
 func (s *session) setReputationStanding(ctx context.Context, factionID uint32, target int32) {
-	if s == nil || s.player == nil || factionID == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return
-	}
-	target = s.fireReputationChangeHook(ctx, factionID, target, false)
-	// ReputationMgr::SetReputation (ReputationMgr.cpp:302-358): spillover
-	// runs before the main-faction write, on the hook-rewritten target.
-	s.applyReputationSpillover(ctx, factionID, target, false)
-	cdb := s.server.CharactersStore.DB
-	for i := range s.player.Reputations {
-		if s.player.Reputations[i].FactionID == factionID {
-			oldRank := reputationRank(int64(totalReputationStanding(s.player.Reputations[i])))
-			newTotal := target
-			if newTotal > 42999 {
-				newTotal = 42999
-			} else if newTotal < -42000 {
-				newTotal = -42000
-			}
-			s.player.Reputations[i].Standing = newTotal - s.player.Reputations[i].Base
-			becameVisible := false
-			if !factionVisibleGated(s.player.Reputations[i].Flags) && s.player.Reputations[i].Flags&factionFlagVisible == 0 {
-				s.player.Reputations[i].Flags |= factionFlagVisible
-				becameVisible = true
-			}
-			if reputationAutoWar(s.player.Reputations[i].Flags, newTotal, s.player.Reputations[i].Standing) {
-				s.player.Reputations[i].Flags |= factionFlagAtWar
-			}
-			_, _ = cdb.ExecContext(ctx, "UPDATE character_reputation SET standing = ?, flags = ? WHERE guid = ? AND faction = ?", s.player.Reputations[i].Standing, s.player.Reputations[i].Flags, s.playerGUID, factionID)
-			if becameVisible {
-				s.sendFactionVisiblePacket(s.player.Reputations[i].ListID)
-			}
-			_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{s.player.Reputations[i]}, reputationRank(int64(newTotal)) > oldRank), true)
-			s.fireReputationCriteria(factionID, newTotal)
-			s.questReputationChanged(ctx, factionID)
-			return
-		}
-	}
-	if s.server.Data == nil {
-		return
-	}
-	dbcRep, found, dbcErr := s.server.Data.Reputation(factionID, s.player.Race, s.player.Class)
-	if dbcErr != nil || !found || dbcRep.ReputationList < 0 {
-		return
-	}
-	newTotal := target
-	if newTotal > 42999 {
-		newTotal = 42999
-	} else if newTotal < -42000 {
-		newTotal = -42000
-	}
-	rep := playerReputation{
-		FactionID: factionID,
-		ListID:    uint32(dbcRep.ReputationList),
-		Base:      dbcRep.BaseStanding,
-		Standing:  newTotal - dbcRep.BaseStanding,
-		Flags:     dbcRep.DefaultFlags,
-	}
-	if rep.Flags&(factionFlagInvisibleForced|factionFlagHidden) == 0 || rep.Flags&factionFlagSpecial != 0 {
-		rep.Flags |= factionFlagVisible
-	}
-	if reputationAutoWar(rep.Flags, newTotal, rep.Standing) {
-		rep.Flags |= factionFlagAtWar
-	}
-	becameVisible := dbcRep.DefaultFlags&factionFlagVisible == 0 && !factionVisibleGated(dbcRep.DefaultFlags)
-	s.player.Reputations = append(s.player.Reputations, rep)
-	_, _ = cdb.ExecContext(ctx, "REPLACE INTO character_reputation (guid, faction, standing, flags) VALUES (?, ?, ?, ?)", s.playerGUID, factionID, rep.Standing, rep.Flags)
-	if becameVisible {
-		s.sendFactionVisiblePacket(rep.ListID)
-	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{rep}, reputationRank(int64(newTotal)) > reputationRank(int64(dbcRep.BaseStanding))), true)
-	s.fireReputationCriteria(factionID, newTotal)
-	s.questReputationChanged(ctx, factionID)
+	s.setReputation(ctx, factionID, target, false, false)
 }
 
 // repSpilloverTemplate is one row of the world `reputation_spillover_template`
@@ -784,93 +630,6 @@ func (s *session) applyRepRewardRate(ctx context.Context, factionID uint32, sour
 	return percent * picked, true
 }
 
-// applySpilloverReputation mirrors ReputationMgr::SetOneFactionReputation
-// (ReputationMgr.cpp:374) as called from SetReputation's spillover arms:
-// no Eluna hook (the hook fires once for the main faction at SetReputation
-// entry), no aura-percent fold, and no chained spillover. The
-// incremental arm folds the delta by Rate.Reputation.Gain
-// (ReputationMgr.cpp:384), identity at the 1.0 default. The existing-row arm mirrors the
-// main sinks (clamp to [-42000, 42999], store net of the base, SetVisible
-// fold, hostile auto-war, immediate SendState, criteria, quest scan); the
-// no-row arm creates only a DBC-backed row, and a DBC miss is the SetOne
-// false arm (no-op), not the incremental sink's phantom row.
-func (s *session) applySpilloverReputation(ctx context.Context, factionID uint32, amount int32, incremental bool) {
-	if s == nil || s.player == nil || factionID == 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return
-	}
-	cdb := s.server.CharactersStore.DB
-	for i := range s.player.Reputations {
-		if s.player.Reputations[i].FactionID != factionID {
-			continue
-		}
-		oldRank := reputationRank(int64(totalReputationStanding(s.player.Reputations[i])))
-		newTotal := amount
-		if incremental {
-			newTotal = totalReputationStanding(s.player.Reputations[i]) + s.reputationGainFold(amount)
-		}
-		if newTotal > 42999 {
-			newTotal = 42999
-		} else if newTotal < -42000 {
-			newTotal = -42000
-		}
-		s.player.Reputations[i].Standing = newTotal - s.player.Reputations[i].Base
-		becameVisible := false
-		if !factionVisibleGated(s.player.Reputations[i].Flags) && s.player.Reputations[i].Flags&factionFlagVisible == 0 {
-			s.player.Reputations[i].Flags |= factionFlagVisible
-			becameVisible = true
-		}
-		if reputationAutoWar(s.player.Reputations[i].Flags, newTotal, s.player.Reputations[i].Standing) {
-			s.player.Reputations[i].Flags |= factionFlagAtWar
-		}
-		_, _ = cdb.ExecContext(ctx, "UPDATE character_reputation SET standing = ?, flags = ? WHERE guid = ? AND faction = ?", s.player.Reputations[i].Standing, s.player.Reputations[i].Flags, s.playerGUID, factionID)
-		if becameVisible {
-			s.sendFactionVisiblePacket(s.player.Reputations[i].ListID)
-		}
-		_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{s.player.Reputations[i]}, reputationRank(int64(newTotal)) > oldRank), true)
-		s.fireReputationCriteria(factionID, newTotal)
-		s.questReputationChanged(ctx, factionID)
-		return
-	}
-	if s.server.Data == nil {
-		return
-	}
-	dbcRep, found, dbcErr := s.server.Data.Reputation(factionID, s.player.Race, s.player.Class)
-	if dbcErr != nil || !found || dbcRep.ReputationList < 0 {
-		return
-	}
-	newTotal := amount
-	if incremental {
-		newTotal = dbcRep.BaseStanding + s.reputationGainFold(amount)
-	}
-	if newTotal > 42999 {
-		newTotal = 42999
-	} else if newTotal < -42000 {
-		newTotal = -42000
-	}
-	rep := playerReputation{
-		FactionID: factionID,
-		ListID:    uint32(dbcRep.ReputationList),
-		Base:      dbcRep.BaseStanding,
-		Standing:  newTotal - dbcRep.BaseStanding,
-		Flags:     dbcRep.DefaultFlags,
-	}
-	if rep.Flags&(factionFlagInvisibleForced|factionFlagHidden) == 0 || rep.Flags&factionFlagSpecial != 0 {
-		rep.Flags |= factionFlagVisible
-	}
-	if reputationAutoWar(rep.Flags, newTotal, rep.Standing) {
-		rep.Flags |= factionFlagAtWar
-	}
-	becameVisible := dbcRep.DefaultFlags&factionFlagVisible == 0 && !factionVisibleGated(dbcRep.DefaultFlags)
-	s.player.Reputations = append(s.player.Reputations, rep)
-	_, _ = cdb.ExecContext(ctx, "REPLACE INTO character_reputation (guid, faction, standing, flags) VALUES (?, ?, ?, ?)", s.playerGUID, factionID, rep.Standing, rep.Flags)
-	if becameVisible {
-		s.sendFactionVisiblePacket(rep.ListID)
-	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{rep}, reputationRank(int64(newTotal)) > reputationRank(int64(dbcRep.BaseStanding))), true)
-	s.fireReputationCriteria(factionID, newTotal)
-	s.questReputationChanged(ctx, factionID)
-}
-
 // applyReputationSpillover mirrors ReputationMgr::SetReputation's spillover
 // legs (ReputationMgr.cpp:302-358), run before the main-faction write.
 // standing is the hook-rewritten value: a delta when incremental, an
@@ -895,7 +654,7 @@ func (s *session) applyReputationSpillover(ctx context.Context, factionID uint32
 				continue
 			}
 			if reputationRank(int64(s.reputationStanding(template.faction[i]))) <= template.rank[i] {
-				s.applySpilloverReputation(ctx, template.faction[i], int32(float32(standing)*template.rate[i]), incremental)
+				s.setOneFactionReputation(ctx, template.faction[i], int32(float32(standing)*template.rate[i]), incremental)
 			}
 		}
 		return
@@ -919,7 +678,7 @@ func (s *session) applyReputationSpillover(ctx context.Context, factionID uint32
 			}
 		}
 		if specialParent {
-			s.applySpilloverReputation(ctx, parent.ParentID, int32(spillOut), incremental)
+			s.setOneFactionReputation(ctx, parent.ParentID, int32(spillOut), incremental)
 			return
 		}
 		members, err = s.server.Data.FactionTeamMembers(parent.ParentID)
@@ -940,21 +699,9 @@ func (s *session) applyReputationSpillover(ctx context.Context, factionID uint32
 		}
 		spill := int32(spillOut * memberParent.ModIn)
 		if spill != 0 || !incremental {
-			s.applySpilloverReputation(ctx, member, spill, incremental)
+			s.setOneFactionReputation(ctx, member, spill, incremental)
 		}
 	}
-}
-
-// spilloverOnlyReputation mirrors ModifyReputation's spillOverOnly arm
-// (ReputationMgr.h:123, Player.cpp:6765): the hook fires once with the
-// delta, then only the spillover legs run and the faction itself is never
-// updated.
-func (s *session) spilloverOnlyReputation(ctx context.Context, factionID uint32, gain int32) {
-	if s == nil || s.player == nil {
-		return
-	}
-	gain = s.fireReputationChangeHook(ctx, factionID, gain, true)
-	s.applyReputationSpillover(ctx, factionID, gain, true)
 }
 
 // questReputationChanged mirrors Player::ReputationChanged
@@ -978,7 +725,7 @@ func (s *session) questReputationChanged(ctx context.Context, factionID uint32) 
 			continue
 		}
 		var fac1, val1 int64
-		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(RepObjectiveFaction, 0), COALESCE(RepObjectiveValue, 0) FROM quest_template WHERE ID = ?", questID).Scan(&fac1, &val1); err != nil {
+		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(RequiredFactionId1, 0), COALESCE(RequiredFactionValue1, 0) FROM quest_template WHERE ID = ?", questID).Scan(&fac1, &val1); err != nil {
 			continue
 		}
 		if fac1 != int64(factionID) {
@@ -1002,57 +749,14 @@ func (s *session) questReputationChanged(ctx context.Context, factionID uint32) 
 	}
 }
 
-// setFactionVisible mirrors ReputationMgr::SetVisible(FactionState*)
-// (ReputationMgr.cpp:445-460): factions flagged INVISIBLE_FORCED or
-// HIDDEN without SPECIAL can never be made visible; an already-visible
-// faction is a no-op; otherwise the VISIBLE flag is set, the row is
-// saved, and SMSG_SET_FACTION_VISIBLE carries the faction's
-// ReputationList id. C++ always has the faction row (ReputationMgr::
-// Initialize), so a faction with no Go row is created with the
-// C++-equivalent defaults (standing 0, race-masked default flags).
-// Callers: the RepObjectiveFaction/2 arms of Player::AddQuest
-// (Player.cpp:15241-15247) and the gossip-hello NPC faction arm
-// (NPCHandler.cpp:163).
+// setFactionVisible mirrors ReputationMgr::SetVisible(FactionEntry const*)
+// (ReputationMgr.cpp:432-443). Callers: the reputation objective arms of
+// Player::AddQuest (Player.cpp:15241-15247) and the gossip-hello NPC faction
+// arm (NPCHandler.cpp:163).
 func (s *session) setFactionVisible(ctx context.Context, factionID uint32) {
-	if s == nil || s.player == nil || factionID == 0 || s.server == nil || s.server.Data == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return
+	if state := s.reputationState(factionID); state != nil && s.markFactionVisible(state) {
+		s.saveReputation(ctx, *state)
 	}
-	// sFactionStore.LookupEntry gate: a faction with no Faction.dbc
-	// entry, or a ReputationIndex < 0, has no visible state in C++.
-	rep, found, err := s.server.Data.Reputation(factionID, s.player.Race, s.player.Class)
-	if err != nil || !found || rep.ReputationList < 0 {
-		return
-	}
-	visibleGated := func(flags uint8) bool {
-		return flags&(factionFlagInvisibleForced|factionFlagHidden) != 0 && flags&factionFlagSpecial == 0
-	}
-	for i := range s.player.Reputations {
-		if s.player.Reputations[i].FactionID != factionID {
-			continue
-		}
-		if visibleGated(s.player.Reputations[i].Flags) {
-			return
-		}
-		if s.player.Reputations[i].Flags&factionFlagVisible != 0 {
-			return
-		}
-		s.player.Reputations[i].Flags |= factionFlagVisible
-		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE character_reputation SET flags = ? WHERE guid = ? AND faction = ?", s.player.Reputations[i].Flags, s.playerGUID, factionID)
-		packet := protocol.NewBuffer(4)
-		packet.WriteU32(s.player.Reputations[i].ListID)
-		_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_VISIBLE), packet.Bytes(), true)
-		return
-	}
-	newRep := playerReputation{FactionID: factionID, ListID: uint32(rep.ReputationList), Standing: 0, Base: rep.BaseStanding, Flags: rep.DefaultFlags}
-	if visibleGated(newRep.Flags) {
-		return
-	}
-	newRep.Flags |= factionFlagVisible
-	s.player.Reputations = append(s.player.Reputations, newRep)
-	_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "REPLACE INTO character_reputation (guid, faction, standing, flags) VALUES (?, ?, ?, ?)", s.playerGUID, factionID, newRep.Standing, newRep.Flags)
-	packet := protocol.NewBuffer(4)
-	packet.WriteU32(newRep.ListID)
-	_ = s.write(uint16(protocol.OpcodeSMSG_SET_FACTION_VISIBLE), packet.Bytes(), true)
 }
 
 // spellFactionEntryExists mirrors the sFactionStore.LookupEntry gate in
@@ -1076,8 +780,7 @@ func (s *session) spellFactionEntryExists(factionID uint32) bool {
 // (Player.cpp:23674-23689): the vendor/repair price multiplier from the
 // player's reputation rank with the NPC's faction template's faction — 1.0 at
 // neutral and below, minus 5% per rank above neutral. The faction template id
-// comes from creature_template (faction_A for Alliance, faction_H for Horde)
-// resolved to its FactionTemplate.dbc faction; anything unresolvable keeps
+// comes from creature_template resolved to its FactionTemplate.dbc faction; anything unresolvable keeps
 // the 1.0 no-discount default.
 func (s *session) reputationPriceDiscount(ctx context.Context, npcGUID uint64) float64 {
 	if s == nil || s.player == nil || s.server == nil || s.server.WorldStore == nil ||
@@ -1088,16 +791,8 @@ func (s *session) reputationPriceDiscount(ctx context.Context, npcGUID uint64) f
 	if entry == 0 {
 		return 1.0
 	}
-	var factionA, factionH int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT faction_A, faction_H FROM creature_template WHERE entry = ? LIMIT 1", entry).Scan(&factionA, &factionH); err != nil {
-		return 1.0
-	}
-	templateID := factionA
-	if !s.playerAlliance() {
-		templateID = factionH
-	}
-	if templateID <= 0 {
+	var templateID int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT faction FROM creature_template WHERE entry = ? LIMIT 1", entry).Scan(&templateID); err != nil || templateID <= 0 {
 		return 1.0
 	}
 	return s.reputationDiscountForFactionTemplate(uint32(templateID))
@@ -1297,9 +992,7 @@ func (s *session) calculateKillReputationGain(ctx context.Context, factionID uin
 // (int32 truncation like C++'s int32(donerep * rate)), and skipped when the
 // faction DBC row is missing. A rank past ReputationMaxCap flips
 // ModifyReputation's spillOverOnly arm (Player.cpp:6765), which updates
-// only spillover and never the faction itself. The uncapped sink is
-// addReputationAmount, whose Eluna hook and persistence mirror
-// ReputationMgr::SetReputation's main-faction arm.
+// only spillover and never the faction itself.
 func (s *session) rewardKillReputation(ctx context.Context, rep *onkillReputation, mobLevel uint32, rate float32, targetMapID uint32) {
 	if s == nil || s.player == nil || s.server == nil || rep == nil {
 		return
@@ -1319,14 +1012,10 @@ func (s *session) rewardKillReputation(ctx context.Context, rep *onkillReputatio
 		}
 		gain := s.calculateKillReputationGain(ctx, faction, repValue, mobLevel)
 		gain = int32(float32(gain) * rate)
-		if gain == 0 || !s.spellFactionEntryExists(faction) {
+		if !s.spellFactionEntryExists(faction) {
 			return
 		}
-		if reputationRank(int64(s.reputationStanding(faction))) > uint32(maxCap) {
-			s.spilloverOnlyReputation(ctx, faction, gain)
-			return
-		}
-		s.addReputationAmount(ctx, faction, gain)
+		s.setReputation(ctx, faction, gain, true, reputationRank(int64(s.reputationStanding(faction))) > uint32(maxCap))
 	}
 	grant(rep.repFaction1, rep.repValue1, rep.maxCap1, !rep.teamDependent || team == 0)
 	grant(rep.repFaction2, rep.repValue2, rep.maxCap2, !rep.teamDependent || team == 1)

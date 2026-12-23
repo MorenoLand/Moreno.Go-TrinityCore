@@ -4,8 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 // modify command port, chunk 2c: the modify arm reputation
@@ -151,65 +149,12 @@ func (s *session) handleModifyReputation(ctx context.Context, args []string) boo
 		s.sendSysMessage(fmt.Sprintf("Faction '%s' with id %d can't have reputation.", factionName, factionID))
 		return true
 	}
-	// SetOneFactionReputation mirror (ReputationMgr.cpp:374): clamp the
-	// standing and store it net of the race/class base reputation.
-	const reputationCap = 42999
-	const reputationBottom = -42000
-	standing := amount
-	if standing > reputationCap {
-		standing = reputationCap
-	} else if standing < reputationBottom {
-		standing = reputationBottom
-	}
-	index := -1
-	for i := range target.player.Reputations {
-		if target.player.Reputations[i].FactionID == factionID {
-			index = i
-			break
-		}
-	}
-	if index < 0 {
-		target.player.Reputations = append(target.player.Reputations, playerReputation{
-			FactionID: factionID,
-			ListID:    uint32(rep.ReputationList),
-			Base:      rep.BaseStanding,
-			Flags:     rep.DefaultFlags,
-		})
-		index = len(target.player.Reputations) - 1
-	}
-	entry := &target.player.Reputations[index]
-	oldTotal := totalReputationStanding(*entry)
-	entry.Standing = standing - rep.BaseStanding
-	// SetOneFactionReputation (ReputationMgr.cpp:401) calls SetVisible,
-	// gated: always-invisible or hidden factions without SPECIAL never
-	// become visible, even on the GM absolute-set path.
-	becameVisible := false
-	if !factionVisibleGated(entry.Flags) && entry.Flags&factionFlagVisible == 0 {
-		entry.Flags |= factionFlagVisible
-		becameVisible = true
-	}
-	newTotal := totalReputationStanding(*entry)
-	// SetOneFactionReputation (ReputationMgr.cpp:403): the hostile arm also
-	// runs on the absolute-set path, gated on the raw standing.
-	if reputationAutoWar(entry.Flags, newTotal, entry.Standing) {
-		entry.Flags |= factionFlagAtWar
-	}
-	guid := s.playerGUIDOf(target)
-	if chars := s.server.CharactersStore; chars != nil && chars.DB != nil {
-		_, _ = chars.DB.ExecContext(ctx, "REPLACE INTO character_reputation (guid, faction, standing, flags) VALUES (?, ?, ?, ?)", guid, factionID, entry.Standing, entry.Flags)
-	}
-	increased := reputationRank(int64(newTotal)) > reputationRank(int64(oldTotal))
-	if becameVisible {
-		target.sendFactionVisiblePacket(entry.ListID)
-	}
-	_ = target.write(uint16(protocol.OpcodeSMSG_SET_FACTION_STANDING), buildFactionStandingState([]playerReputation{*entry}, increased), true)
-	target.fireReputationCriteria(factionID, int32(newTotal))
-	// SetOneFactionReputation (ReputationMgr.cpp:405) runs
-	// ReputationChanged: the quest-log rep-objective scan, like the
-	// additive sink.
-	target.questReputationChanged(ctx, factionID)
+	// cs_modify.cpp:804-805: SetOneFactionReputation then SendState, so the
+	// reputation hook and the spillover never run here.
+	target.setOneFactionReputation(ctx, factionID, amount, false)
+	target.sendReputationState(target.reputationState(factionID))
 	// LANG_COMMAND_MODIFY_REP: the handler's message, like the C++.
-	s.sendSysMessage(fmt.Sprintf("You change %s faction's reputation (id %d) for %s to %d.", factionName, factionID, target.player.Name, newTotal))
+	s.sendSysMessage(fmt.Sprintf("You change %s faction's reputation (id %d) for %s to %d.", factionName, factionID, target.player.Name, target.reputationStanding(factionID)))
 	return true
 }
 

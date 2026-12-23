@@ -564,6 +564,7 @@ type playerReputation struct {
 	Standing  int32
 	Base      int32
 	Flags     uint8
+	NeedSend  bool
 }
 
 func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState, error) {

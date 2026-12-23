@@ -1107,14 +1107,10 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 	case 4: // CONDITION_ZONEID
 		return s.player != nil && uint32(row.Value1) == s.player.Zone, nil
 	case 5: // CONDITION_REPUTATION_RANK (rank mask, HATED=0 .. EXALTED=7)
-		var standing int64
-		db := cdb()
-		if db == nil {
+		if s.player == nil || !s.spellFactionEntryExists(uint32(row.Value1)) {
 			return false, nil
 		}
-		_ = db.QueryRowContext(ctx, "SELECT standing FROM character_reputation WHERE guid = ? AND faction = ?", s.playerGUID, row.Value1).Scan(&standing)
-		rank := reputationRank(standing)
-		return uint32(row.Value2)&(1<<rank) != 0, nil
+		return uint32(row.Value2)&(1<<reputationRank(int64(s.reputationStanding(uint32(row.Value1))))) != 0, nil
 	case 6: // CONDITION_TEAM (469 Alliance, 67 Horde)
 		if s.player == nil {
 			return false, nil

@@ -1143,6 +1143,8 @@ type session struct {
 	timedQuests   map[uint32]struct{}
 	warden        *wardenSession
 	playerStateMu sync.RWMutex
+	// _sendFactionIncreased and the PlayerLoading gate of SendVisible.
+	reputationIncreased, reputationLoading bool
 }
 
 // delayedCastEntry is one in-flight missile (SPELL_STATE_DELAYED):
@@ -5157,14 +5159,10 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) {
 			// only because the drain ran the handler first; Go's
 			// logout save writes no character_reputation rows at all
 			// (savePlayerState persists the characters row only), so a
-			// dropped toggle is lost outright, and Go's handler also
-			// sends the SMSG_SET_FACTION_STANDING the drain would have
-			// flushed, ahead of SMSG_LOGOUT_COMPLETE. The cheat handler
-			// is SendState(nullptr) alone (CharacterHandler.cpp:1043):
-			// it flushes whatever needSend standings are pending (empty
-			// in Go's eager-flush model, but the drain runs it, so the
-			// leg runs it too) and resets _sendFactionIncreased, which
-			// has no Go counterpart. Watched-faction sets
+			// dropped toggle is lost outright. The cheat handler is
+			// SendState(nullptr) alone (CharacterHandler.cpp:1043): it
+			// flushes whatever needSend standings are pending and
+			// resets _sendFactionIncreased. Watched-faction sets
 			// PLAYER_FIELD_WATCHED_FACTION_INDEX (CharacterHandler
 			// .cpp:1077-1083); Go's handler sends the values update and
 			// the logout save then persists the new watched faction

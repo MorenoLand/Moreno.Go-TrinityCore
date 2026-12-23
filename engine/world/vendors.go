@@ -808,7 +808,7 @@ func (s *session) processBuyItem(ctx context.Context, vendorGUID uint64, itemEnt
 	}
 	// Player.cpp:22012-22016: the reputation gate runs after the stock check —
 	// BUY_ERR_ITEM_ALREADY_SOLD fires before BUY_ERR_REPUTATION_REQUIRE.
-	if requiredReputationFaction != 0 && s.vendorReputationRank(ctx, uint32(requiredReputationFaction)) < uint32(requiredReputationRank) {
+	if requiredReputationFaction != 0 && s.vendorReputationRank(uint32(requiredReputationFaction)) < uint32(requiredReputationRank) {
 		_ = s.write(uint16(protocol.OpcodeSMSG_BUY_FAILED), buildBuyFailed(vendorGUID, itemEntry, buyErrReputationRequire), true)
 		return true
 	}
@@ -1258,27 +1258,8 @@ func (s *session) vendorItemAccess(allowableClass, bonding, flagsExtra uint32) (
 	return buyErrCantFindItem, true
 }
 
-func (s *session) vendorReputationRank(ctx context.Context, factionID uint32) uint32 {
-	if s.player != nil {
-		for _, reputation := range s.player.Reputations {
-			if reputation.FactionID == factionID {
-				return reputationRank(int64(totalReputationStanding(reputation)))
-			}
-		}
-	}
-	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return 0
-	}
-	var standing int64
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT standing FROM character_reputation WHERE guid = ? AND faction = ?", s.playerGUID, factionID).Scan(&standing); err != nil {
-		return 0
-	}
-	if s.server.Data != nil {
-		if reputation, found, err := s.server.Data.Reputation(factionID, s.player.Race, s.player.Class); err == nil && found {
-			standing += int64(reputation.BaseStanding)
-		}
-	}
-	return reputationRank(standing)
+func (s *session) vendorReputationRank(factionID uint32) uint32 {
+	return reputationRank(int64(s.reputationStanding(factionID)))
 }
 
 // vendorReputationPriceDiscount mirrors Player::GetReputationPriceDiscount (Player.cpp:23679-23689):
@@ -1295,7 +1276,7 @@ func (s *session) vendorReputationPriceDiscount(ctx context.Context, vendorEntry
 	if err != nil || !found || template.Faction == 0 {
 		return 1
 	}
-	rank := s.vendorReputationRank(ctx, template.Faction)
+	rank := s.vendorReputationRank(template.Faction)
 	if rank <= 3 {
 		return 1
 	}
