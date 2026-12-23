@@ -114,6 +114,7 @@ func (p *capturePoint) canUpdate() bool { return true }
 
 // outdoorPvPScripts maps outdoorpvp_template.ScriptName to its zone (OutdoorPvPScriptLoader.cpp).
 var outdoorPvPScripts = map[string]func(*outdoorPvPManager) outdoorPvPZone{
+	"outdoorpvp_ep": newPlaguelandsPvP,
 	"outdoorpvp_hp": newHellfirePvP,
 	"outdoorpvp_na": newNagrandPvP,
 	"outdoorpvp_tf": newTerokkarPvP,
