@@ -3671,8 +3671,7 @@ func (s *session) guildPlayerMoveSlots(ctx context.Context, q guildMoveQueryer, 
 	}
 	for _, bag := range s.getEquippedBags(ctx, playerGUID) {
 		var family int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(t.BagFamily, 0) FROM item_instance ii
-			JOIN item_template t ON t.entry = ii.itemEntry WHERE ii.guid = ?`, bag.guid).Scan(&family); err != nil {
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(BagFamily, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, bag.guid)).Scan(&family); err != nil {
 			continue
 		}
 		containers = append(containers, container{key: bag.guid, slots: bag.slots, family: uint32(family)})
@@ -3978,8 +3977,7 @@ func (s *session) guildItemFitsPlayerBag(ctx context.Context, bagKey int64, entr
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(BagFamily, 0) FROM item_template WHERE entry = ?", entry).Scan(&itemFamily); err != nil {
 		return false
 	}
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(t.BagFamily, 0) FROM item_instance ii
-		JOIN item_template t ON t.entry = ii.itemEntry WHERE ii.guid = ?`, bagKey).Scan(&bagFamily); err != nil {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(BagFamily, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, bagKey)).Scan(&bagFamily); err != nil {
 		return false
 	}
 	return guildBagAccepts(uint32(itemFamily), uint32(bagFamily))
@@ -4006,10 +4004,11 @@ func (s *session) guildPlayerLocationValid(ctx context.Context, playerGUID uint6
 		// Guild::PlayerMoveItemData works through GetItemByPos on them.
 		return loc.Slot >= invSlotKeyringStart && loc.Slot < currencyTokenSlotEnd
 	}
-	var slots int64
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COALESCE(t.ContainerSlots, 0) FROM character_inventory ci
-		JOIN item_instance ii ON ii.guid = ci.item JOIN item_template t ON t.entry = ii.itemEntry
-		WHERE ci.guid = ? AND ci.bag = 0 AND ci.item = ? AND ci.slot >= 19 AND ci.slot <= 22 LIMIT 1`, playerGUID, loc.Bag).Scan(&slots); err != nil {
+	var entry, slots int64
+	if s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT ii.itemEntry FROM character_inventory ci
+		JOIN item_instance ii ON ii.guid = ci.item
+		WHERE ci.guid = ? AND ci.bag = 0 AND ci.item = ? AND ci.slot >= 19 AND ci.slot <= 22 LIMIT 1`, playerGUID, loc.Bag).Scan(&entry) != nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil ||
+		s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = ?", entry).Scan(&slots) != nil {
 		return false
 	}
 	return loc.Slot < uint8(slots)

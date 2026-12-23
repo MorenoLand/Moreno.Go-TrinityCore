@@ -557,7 +557,7 @@ func (s *session) spellsRequiringSpell(ctx context.Context, spellID uint32) []ui
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return out
 	}
-	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT spell_id FROM spell_required_spell WHERE req_spell = ?", spellID)
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT spell_id FROM spell_required WHERE req_spell = ?", spellID)
 	if err != nil {
 		return out
 	}

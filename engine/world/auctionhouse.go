@@ -305,12 +305,23 @@ func (s *session) handleAuctionHello(ctx context.Context, payload []byte) bool {
 	return true
 }
 
-// escapeAuctionLike escapes the LIKE wildcards in a player-typed search
-// term: C++ BuildListAuctionItems matches with Utf8FitTo (Util.cpp:547),
-// a literal case-insensitive substring find, so a '%' or '_' in the term
-// must not widen the match the way an unescaped LIKE pattern would.
-func escapeAuctionLike(term string) string {
-	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(term)
+// auctionSearchName is the listed name BuildListAuctionItems searches: the template name plus the random suffix (AuctionHouseMgr.cpp:776-815).
+func (s *Server) auctionSearchName(name string, randomProperty int32) string {
+	if name == "" || randomProperty == 0 || s.Data == nil {
+		return name
+	}
+	suffix, found := "", false
+	if randomProperty < 0 {
+		entry, ok, err := s.Data.ItemRandomSuffix(uint32(-randomProperty))
+		suffix, found = entry.Name, ok && err == nil
+	} else {
+		entry, ok, err := s.Data.ItemRandomProperties(uint32(randomProperty))
+		suffix, found = entry.Name, ok && err == nil
+	}
+	if !found {
+		return name
+	}
+	return name + " " + suffix
 }
 
 func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bool {
@@ -415,7 +426,7 @@ func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bo
 			auctions := scanAuctionRows(ctx, cdb, `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
 				FROM auctionhouse AS ah
 				INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid
-				WHERE ah.houseid = ? AND ah.time > ?
+				WHERE ah.houseid = ? AND ah.time >= ?
 				ORDER BY ah.id LIMIT ?`, houseID, now, maxGetAllReturn)
 			packet := protocol.NewBuffer(12 + len(auctions)*120)
 			packet.WriteU32(uint32(len(auctions)))
@@ -431,114 +442,85 @@ func (s *session) handleAuctionListItems(ctx context.Context, payload []byte) bo
 		s.server.auctionGetAllMu.Unlock()
 	}
 
-	whereClauses := []string{"ah.houseid = ?", "ah.time > ?"}
-	args := []interface{}{houseID, now}
-
-	if searchedName != "" {
-		whereClauses = append(whereClauses, "UPPER(it.name) LIKE UPPER(?) ESCAPE '\\'")
-		args = append(args, "%"+escapeAuctionLike(searchedName)+"%")
-	}
-	// C++ AuctionHouseObject::BuildListAuctionItems (AuctionHouseMgr.cpp:765):
-	// the level filter applies only when levelmin != 0 — with a zero min
-	// level the max level is ignored too, not applied on its own.
-	if levelMin > 0 {
-		whereClauses = append(whereClauses, "it.RequiredLevel >= ?")
-		args = append(args, levelMin)
-		if levelMax > 0 {
-			whereClauses = append(whereClauses, "it.RequiredLevel <= ?")
-			args = append(args, levelMax)
-		}
-	}
-	if auctionSlotID != 0xFFFFFFFF {
-		whereClauses = append(whereClauses, "(it.InventoryType = ? OR (? = 5 AND it.InventoryType = 20))")
-		args = append(args, auctionSlotID, auctionSlotID)
+	// AuctionHouseObject::BuildListAuctionItems (AuctionHouseMgr.cpp:737-835):
+	// the template filters pick the entries, then the live auctions are walked
+	// in id order. A zero min level turns the whole level filter off.
+	whereClauses := []string{"1 = 1"}
+	var args []interface{}
+	filter := func(clause string, values ...interface{}) {
+		whereClauses, args = append(whereClauses, clause), append(args, values...)
 	}
 	if auctionMainCategory != 0xFFFFFFFF {
-		whereClauses = append(whereClauses, "it.class = ?")
-		args = append(args, auctionMainCategory)
+		filter("class = ?", auctionMainCategory)
 	}
 	if auctionSubCategory != 0xFFFFFFFF {
-		whereClauses = append(whereClauses, "it.subclass = ?")
-		args = append(args, auctionSubCategory)
+		filter("subclass = ?", auctionSubCategory)
+	}
+	if auctionSlotID != 0xFFFFFFFF {
+		filter("(InventoryType = ? OR (? = 5 AND InventoryType = 20))", auctionSlotID, auctionSlotID)
 	}
 	if quality != 0xFFFFFFFF {
-		whereClauses = append(whereClauses, "it.Quality = ?")
-		args = append(args, quality)
+		filter("Quality = ?", quality)
+	}
+	if levelMin > 0 {
+		filter("RequiredLevel >= ?", levelMin)
+		if levelMax > 0 {
+			filter("RequiredLevel <= ?", levelMax)
+		}
 	}
 	if usable != 0 {
-		// C++ Player::CanUseItem (Player.cpp:11943-11951): after the level
-		// check the faction Flags2 term and the class/race mask terms gate
-		// usability. FlagsExtra is the item_template Flags2 column.
-		whereClauses = append(whereClauses, "it.RequiredLevel <= ?")
-		args = append(args, s.player.Level)
-		whereClauses = append(whereClauses, "(it.AllowableClass & ?) != 0")
-		args = append(args, playerCreateMask(s.player.Class))
-		whereClauses = append(whereClauses, "(it.AllowableRace & ?) != 0")
-		args = append(args, playerCreateMask(s.player.Race))
-		switch playerTeam(s.player.Race) {
-		case teamHorde:
-			whereClauses = append(whereClauses, "(it.FlagsExtra & 2) = 0")
-		case teamAlliance:
-			whereClauses = append(whereClauses, "(it.FlagsExtra & 1) = 0")
-		}
+		filter("RequiredLevel <= ?", s.player.Level)
 	}
-
-	whereSQL := strings.Join(whereClauses, " AND ")
-
-	// C++ BuildListAuctionItems (AuctionHouseMgr.cpp:710-713): auctions
-	// whose item row is gone are skipped — the item entry/count come from
-	// the item_instance join, exactly like C++ CHAR_SEL_AUCTIONS
-	// (WorldDatabase.cpp) which selects itemEntry/count from the join.
-	countQuery := "SELECT COUNT(*) FROM auctionhouse AS ah INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid LEFT JOIN item_template AS it ON it.entry = ii.itemEntry WHERE " + whereSQL
-	var totalCount int64
-	if err := cdb.QueryRowContext(ctx, countQuery, args...).Scan(&totalCount); err != nil {
-		_ = cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM auctionhouse WHERE houseid = ? AND time > ?", houseID, time.Now().Unix()).Scan(&totalCount)
-		whereSQL = "ah.houseid = ? AND ah.time > ?"
-		args = []interface{}{houseID, time.Now().Unix()}
-		if searchedName != "" {
-			whereSQL += " AND UPPER(it.name) LIKE UPPER(?) ESCAPE '\\'"
-			args = append(args, "%"+escapeAuctionLike(searchedName)+"%")
-		}
-	}
-
-	query := `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
-		FROM auctionhouse AS ah
-		INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid
-		LEFT JOIN item_template AS it ON it.entry = ii.itemEntry
-		WHERE ` + whereSQL + ` ORDER BY ah.id LIMIT 50 OFFSET ?`
-	argsWithOffset := append(args, listFrom)
-	rows, err := cdb.QueryContext(ctx, query, argsWithOffset...)
+	names := make(map[uint32]string)
+	rows, err := wdb.QueryContext(ctx, "SELECT entry, COALESCE(name, '') FROM item_template WHERE "+strings.Join(whereClauses, " AND "), args...)
 	if err != nil {
 		return true
 	}
-	defer rows.Close()
-	var auctions []auctionRecord
 	for rows.Next() {
-		var id, iGuid, iTmpl, owner, buyout, expTime, bidder, lastBid, startBid, deposit, count, randProp, itemFlags int64
-		if err := rows.Scan(&id, &iGuid, &iTmpl, &owner, &buyout, &expTime, &bidder, &lastBid, &startBid, &deposit, &count, &randProp, &itemFlags); err == nil {
-			auctions = append(auctions, auctionRecord{
-				ID:           uint32(id),
-				ItemGUID:     uint64(iGuid),
-				ItemEntry:    uint32(iTmpl),
-				ItemCount:    uint32(count),
-				Owner:        uint64(owner),
-				Buyout:       uint32(buyout),
-				ExpireTime:   expTime,
-				Bidder:       uint64(bidder),
-				Bid:          uint32(lastBid),
-				StartBid:     uint32(startBid),
-				Deposit:      uint32(deposit),
-				RandomPropID: int32(randProp),
-				ItemFlags:    uint32(itemFlags),
-			})
+		var entry uint32
+		var name string
+		if rows.Scan(&entry, &name) == nil {
+			names[entry] = name
 		}
+	}
+	rows.Close()
+	usableEntries := make(map[uint32]bool)
+	search := strings.ToLower(searchedName)
+	var auctions []auctionRecord
+	var totalCount uint32
+	for _, auction := range scanAuctionRows(ctx, cdb, `SELECT ah.id, ah.itemguid, ii.itemEntry, ah.itemowner, ah.buyoutprice, ah.time, ah.buyguid, ah.lastbid, ah.startbid, ah.deposit, ii.count, COALESCE(ii.randomPropertyId, 0), COALESCE(ii.flags, 0)
+		FROM auctionhouse AS ah
+		INNER JOIN item_instance AS ii ON ii.guid = ah.itemguid
+		WHERE ah.houseid = ? AND ah.time >= ?
+		ORDER BY ah.id`, houseID, now) {
+		name, matches := names[auction.ItemEntry]
+		if !matches {
+			continue
+		}
+		if usable != 0 {
+			canUse, known := usableEntries[auction.ItemEntry]
+			if !known {
+				canUse = s.player.Health != 0 && s.canUseItemTemplate(ctx, auction.ItemEntry)
+				usableEntries[auction.ItemEntry] = canUse
+			}
+			if !canUse {
+				continue
+			}
+		}
+		if search != "" && (name == "" || !strings.Contains(strings.ToLower(s.server.auctionSearchName(name, auction.RandomPropID)), search)) {
+			continue
+		}
+		if len(auctions) < 50 && totalCount >= listFrom {
+			auctions = append(auctions, auction)
+		}
+		totalCount++
 	}
 	packet := protocol.NewBuffer(12 + len(auctions)*120)
 	packet.WriteU32(uint32(len(auctions))) // Count
 	for _, a := range auctions {
 		writeAuctionInfo(packet, a)
 	}
-	packet.WriteU32(uint32(totalCount))             // Total count
+	packet.WriteU32(totalCount)                     // Total count
 	packet.WriteU32(uint32(cfg.AuctionSearchDelay)) // Auction.SearchDelay
 	_ = s.write(uint16(protocol.OpcodeSMSG_AUCTION_LIST_RESULT), packet.Bytes(), true)
 	s.debug("auction list items sent", "account", s.accountName, "count", len(auctions), "total", totalCount)

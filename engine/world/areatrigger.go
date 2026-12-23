@@ -279,7 +279,7 @@ func (s *session) handleAncientLeafAreaTrigger(ctx context.Context, triggerID ui
 	}
 	var bound int64
 	if err := s.server.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT COUNT(*) FROM areatrigger_scripts WHERE id = ? AND ScriptName = 'at_ancient_leaf'", triggerID).Scan(&bound); err != nil || bound == 0 {
+		"SELECT COUNT(*) FROM areatrigger_scripts WHERE entry = ? AND ScriptName = 'at_ancient_leaf'", triggerID).Scan(&bound); err != nil || bound == 0 {
 		return false
 	}
 	if sessionIsGameMasterOn(s) || s.isDeadOrGhost() {

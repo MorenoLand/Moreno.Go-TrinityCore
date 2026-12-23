@@ -739,11 +739,11 @@ func (s *session) canTakeQuest(ctx context.Context, questID uint32) (bool, error
 	var timedSpecial int64
 	if wdb.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&timedSpecial) == nil &&
 		timedSpecial&0x400 != 0 && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		var timedCount int64
-		if s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM character_queststatus cq
-			JOIN quest_template_addon qta ON qta.ID = cq.quest
-			WHERE cq.guid = ? AND cq.status IN (?, ?) AND (COALESCE(qta.SpecialFlags, 0) & 1024) != 0`, s.playerGUID, questStatusIncomplete, questStatusComplete).Scan(&timedCount) == nil && timedCount > 0 {
-			return false, nil
+		for _, activeID := range s.activeQuestIDs(ctx) {
+			var timed int64
+			if wdb.QueryRowContext(ctx, "SELECT 1 FROM quest_template_addon WHERE ID = ? AND (COALESCE(SpecialFlags, 0) & 1024) != 0", activeID).Scan(&timed) == nil {
+				return false, nil
+			}
 		}
 	}
 

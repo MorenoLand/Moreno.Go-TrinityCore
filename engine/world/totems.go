@@ -846,7 +846,7 @@ func (s *session) summonTotem(ctx context.Context, spellID uint32) {
 	// 1 -> 70, 2/unknown -> 80); unresolved stays 0, read as 80.
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		var expansion int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT expansion FROM creature_template WHERE entry = ?", def.Entry).Scan(&expansion); err == nil {
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT exp FROM creature_template WHERE entry = ?", def.Entry).Scan(&expansion); err == nil {
 			switch expansion {
 			case 0:
 				totem.ExpansionMaxLevel = 60

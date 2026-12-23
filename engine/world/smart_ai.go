@@ -886,7 +886,7 @@ func (s *Server) loadSmartAreaTriggerBindings(ctx context.Context) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
 	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT id FROM areatrigger_scripts WHERE ScriptName = 'SmartTrigger'`)
+	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT entry FROM areatrigger_scripts WHERE ScriptName = 'SmartTrigger'`)
 	if err != nil {
 		return
 	}

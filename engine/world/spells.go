@@ -59603,7 +59603,7 @@ func (s *session) freeInventorySpace(ctx context.Context, playerGUID uint64) uin
 			continue
 		}
 		var slots int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, b.guid).Scan(&slots); err != nil || slots <= 0 {
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, b.guid)).Scan(&slots); err != nil || slots <= 0 {
 			continue
 		}
 		last := int64(35)

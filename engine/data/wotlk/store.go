@@ -2829,12 +2829,14 @@ type SpellItemEnchantmentEntry struct {
 type ItemRandomPropertiesEntry struct {
 	ID          uint32
 	Enchantment [3]uint32
+	Name        string
 }
 
 type ItemRandomSuffixEntry struct {
 	ID            uint32
 	Enchantment   [3]uint32
 	AllocationPct [3]uint32
+	Name          string
 }
 
 type ItemLimitCategoryEntry struct {
@@ -2899,6 +2901,9 @@ func (s *Store) ItemRandomProperties(id uint32) (ItemRandomPropertiesEntry, bool
 		return ItemRandomPropertiesEntry{}, false, nil
 	}
 	entry := ItemRandomPropertiesEntry{ID: id}
+	if entry.Name, err = record.String(7); err != nil {
+		return ItemRandomPropertiesEntry{}, false, err
+	}
 	for index := range entry.Enchantment {
 		if entry.Enchantment[index], err = record.Uint32(2 + index); err != nil {
 			return ItemRandomPropertiesEntry{}, false, err
@@ -2917,6 +2922,9 @@ func (s *Store) ItemRandomSuffix(id uint32) (ItemRandomSuffixEntry, bool, error)
 		return ItemRandomSuffixEntry{}, false, nil
 	}
 	entry := ItemRandomSuffixEntry{ID: id}
+	if entry.Name, err = record.String(1); err != nil {
+		return ItemRandomSuffixEntry{}, false, err
+	}
 	for index := range entry.Enchantment {
 		if entry.Enchantment[index], err = record.Uint32(19 + index); err != nil {
 			return ItemRandomSuffixEntry{}, false, err

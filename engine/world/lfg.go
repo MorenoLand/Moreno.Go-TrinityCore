@@ -3968,7 +3968,7 @@ func (s *session) getLockedDungeons(guid uint64) map[uint32]uint32 {
 	accessReqs := make(map[boundKey]accessRequirement)
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		rows, err := s.server.WorldStore.DB.Query(
-			"SELECT mapId, difficulty, item_level, achievement, quest_A, quest_H, item, item2 FROM access_requirement",
+			"SELECT mapId, difficulty, item_level, completed_achievement, quest_done_A, quest_done_H, item, item2 FROM access_requirement",
 		)
 		if err == nil {
 			defer rows.Close()

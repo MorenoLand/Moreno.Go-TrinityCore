@@ -911,11 +911,9 @@ func (s *session) updateSkillEnchantments(ctx context.Context, skillID uint16, c
 		return false
 	}
 	db := s.server.CharactersStore.DB
-	rows, err := db.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, COALESCE(ii.enchantments, ''),
-		COALESCE(it.SocketColor_1, 0), COALESCE(it.SocketColor_2, 0), COALESCE(it.SocketColor_3, 0)
+	rows, err := db.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, COALESCE(ii.enchantments, '')
 		FROM character_inventory AS ci
 		JOIN item_instance AS ii ON ii.guid = ci.item
-		LEFT JOIN item_template AS it ON it.entry = ii.itemEntry
 		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot < ? AND COALESCE(ii.enchantments, '') <> ''`,
 		s.playerGUID, equipSlotEnd)
 	if err != nil {
@@ -929,11 +927,17 @@ func (s *session) updateSkillEnchantments(ctx context.Context, skillID uint16, c
 	items := make([]equippedItem, 0)
 	for rows.Next() {
 		var item equippedItem
-		if rows.Scan(&item.guid, &item.entry, &item.raw, &item.sockColors[0], &item.sockColors[1], &item.sockColors[2]) == nil && item.guid != 0 {
+		if rows.Scan(&item.guid, &item.entry, &item.raw) == nil && item.guid != 0 {
 			items = append(items, item)
 		}
 	}
 	rows.Close()
+	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		for index := range items {
+			colors := &items[index].sockColors
+			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(socketColor_1, 0), COALESCE(socketColor_2, 0), COALESCE(socketColor_3, 0) FROM item_template WHERE entry = ?", items[index].entry).Scan(&colors[0], &colors[1], &colors[2])
+		}
+	}
 	crossed := func(rank uint16) (bool, bool) {
 		if currValue < rank && newValue >= rank {
 			return true, true

@@ -244,8 +244,8 @@ func (s *session) loadEquippedItemStats(ctx context.Context, state *playerState)
 	}
 	defer rows.Close()
 	template, err := s.server.WorldStore.DB.PrepareContext(ctx, `SELECT armor, block, delay, dmg_min1, dmg_max1, dmg_type1, class, subclass,
-		dmg_min2, dmg_max2, dmg_min3, dmg_max3, dmg_min4, dmg_max4, dmg_min5, dmg_max5,
-		dmg_type2, dmg_type3, dmg_type4, dmg_type5,
+		dmg_min2, dmg_max2, 0, 0, 0, 0, 0, 0,
+		dmg_type2, 0, 0, 0,
 		holy_res, fire_res, nature_res, frost_res, shadow_res, arcane_res,
 		stat_type1, stat_value1, stat_type2, stat_value2, stat_type3, stat_value3, stat_type4, stat_value4,
 		stat_type5, stat_value5, stat_type6, stat_value6, stat_type7, stat_value7, stat_type8, stat_value8,

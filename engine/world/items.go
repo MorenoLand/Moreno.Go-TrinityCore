@@ -568,7 +568,7 @@ func (s *session) isBagEmpty(ctx context.Context, bagItemGUID int64) bool {
 		return true
 	}
 	var invType, slots int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(InventoryType, 0), COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, bagItemGUID).Scan(&invType, &slots); err != nil || invType != 18 {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(InventoryType, 0), COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, bagItemGUID)).Scan(&invType, &slots); err != nil || invType != 18 {
 		return true
 	}
 	if slots > 36 {
@@ -577,6 +577,26 @@ func (s *session) isBagEmpty(ctx context.Context, bagItemGUID int64) bool {
 	var count int
 	_ = db.QueryRowContext(ctx, "SELECT COUNT(1) FROM character_inventory WHERE bag = ? AND slot < ?", bagItemGUID, slots).Scan(&count)
 	return count == 0
+}
+
+// itemInstanceEntry is the template entry of an item GUID; items and templates live in separate databases.
+func (s *Server) itemInstanceEntry(ctx context.Context, itemGUID int64) (entry int64) {
+	if s.CharactersStore != nil && s.CharactersStore.DB != nil {
+		_ = s.CharactersStore.DB.QueryRowContext(ctx, "SELECT itemEntry FROM item_instance WHERE guid = ?", itemGUID).Scan(&entry)
+	}
+	return entry
+}
+
+// equippedItemInfo reads the item in a bag-0 slot and its template's inventory type and subclass; all zero when the slot or template is missing.
+func (s *session) equippedItemInfo(ctx context.Context, slot uint8) (item, entry, invType, subClass int64) {
+	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return 0, 0, 0, 0
+	}
+	if s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT ci.item, ii.itemEntry FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, slot).Scan(&item, &entry) != nil ||
+		s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(InventoryType, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = ?`, entry).Scan(&invType, &subClass) != nil {
+		return 0, 0, 0, 0
+	}
+	return item, entry, invType, subClass
 }
 
 // itemInsideBag mirrors the contents scan in Player::SwapItem's
@@ -600,7 +620,7 @@ func (s *session) itemIsBag(ctx context.Context, itemGUID uint64) bool {
 		return false
 	}
 	var invType int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(InventoryType, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, itemGUID).Scan(&invType); err != nil || invType != 18 {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(InventoryType, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, int64(itemGUID))).Scan(&invType); err != nil || invType != 18 {
 		return false
 	}
 	return true
@@ -885,8 +905,7 @@ func (s *session) mainHandTwoHandUsed(ctx context.Context) bool {
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return false
 	}
-	var invType int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(it.InventoryType, 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotMainhand).Scan(&invType); err != nil || invType != int64(invType2HWeapon) {
+	if _, _, invType, _ := s.equippedItemInfo(ctx, equipSlotMainhand); invType != int64(invType2HWeapon) {
 		return false
 	}
 	return !playerHasSpell(s.player, 46917)
@@ -900,10 +919,7 @@ func (s *session) mainHandWeaponSubClass(ctx context.Context) int64 {
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return 0
 	}
-	var subClass int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(it.subclass, 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotMainhand).Scan(&subClass); err != nil {
-		return 0
-	}
+	_, _, _, subClass := s.equippedItemInfo(ctx, equipSlotMainhand)
 	return subClass
 }
 
@@ -1547,7 +1563,7 @@ func (s *session) swapSlotValid(ctx context.Context, bagKey int64, slot uint8) b
 		return true
 	}
 	var bagSlots int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, bagKey).Scan(&bagSlots); err != nil || bagSlots <= 0 {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, bagKey)).Scan(&bagSlots); err != nil || bagSlots <= 0 {
 		return true
 	}
 	return int64(slot) < bagSlots
@@ -3124,22 +3140,14 @@ func (s *session) isUsingTwoHandedWeaponInOneHand(ctx context.Context) bool {
 	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return false
 	}
-	cdb := s.server.CharactersStore.DB
-	var offhand, offInvType int64
-	if err := cdb.QueryRowContext(ctx, `SELECT ci.item, COALESCE(it.InventoryType, 0)
-		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
-		JOIN item_template AS it ON it.entry = ii.itemEntry
-		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotOffhand).Scan(&offhand, &offInvType); err != nil || offhand == 0 {
+	offhand, _, offInvType, _ := s.equippedItemInfo(ctx, equipSlotOffhand)
+	if offhand == 0 {
 		return false
 	}
 	if offInvType == 17 {
 		return true
 	}
-	var mainInvType int64
-	_ = cdb.QueryRowContext(ctx, `SELECT COALESCE(it.InventoryType, 0)
-		FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item
-		JOIN item_template AS it ON it.entry = ii.itemEntry
-		WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotMainhand).Scan(&mainInvType)
+	_, _, mainInvType, _ := s.equippedItemInfo(ctx, equipSlotMainhand)
 	return mainInvType == 17
 }
 
@@ -4237,7 +4245,7 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 	var itemSpellIDs [5]int64
 	tplOK := false
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		tplOK = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT Class, SubClass, InventoryType, Flags, Flags2, Bonding, RequiredLevel, AllowableClass, AllowableRace, RequiredSkill, RequiredSkillRank, RequiredSpell, HolidayId, Quality, RequiredReputationFaction, RequiredReputationRank, spellid_1, spellid_2, spellid_3, spellid_4, spellid_5 FROM item_template WHERE entry = ? LIMIT 1`, itemEntry).Scan(&itemClass, &itemSubClass, &itemInvType, &itemTplFlags, &itemTplFlags2, &bonding, &reqLevel, &allowableClass, &allowableRace, &reqSkill, &reqSkillRank, &reqSpell, &holidayID, &quality, &reqRepFaction, &reqRepRank, &itemSpellIDs[0], &itemSpellIDs[1], &itemSpellIDs[2], &itemSpellIDs[3], &itemSpellIDs[4]) == nil
+		tplOK = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT Class, SubClass, InventoryType, Flags, FlagsExtra, Bonding, RequiredLevel, AllowableClass, AllowableRace, RequiredSkill, RequiredSkillRank, RequiredSpell, HolidayId, Quality, RequiredReputationFaction, RequiredReputationRank, spellid_1, spellid_2, spellid_3, spellid_4, spellid_5 FROM item_template WHERE entry = ? LIMIT 1`, itemEntry).Scan(&itemClass, &itemSubClass, &itemInvType, &itemTplFlags, &itemTplFlags2, &bonding, &reqLevel, &allowableClass, &allowableRace, &reqSkill, &reqSkillRank, &reqSpell, &holidayID, &quality, &reqRepFaction, &reqRepRank, &itemSpellIDs[0], &itemSpellIDs[1], &itemSpellIDs[2], &itemSpellIDs[3], &itemSpellIDs[4]) == nil
 	}
 	if tplOK {
 		// SpellHandler.cpp:127-132 — item classes with an equip slot can only
@@ -5835,7 +5843,7 @@ func (s *session) handleSplitItem(ctx context.Context, payload []byte) bool {
 		// reject only on positive evidence the slot is past the bag's size.
 		var bagSlots int64
 		if s.server.WorldStore != nil && s.server.WorldStore.DB != nil &&
-			s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, dstKey).Scan(&bagSlots) == nil &&
+			s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, dstKey)).Scan(&bagSlots) == nil &&
 			bagSlots > 0 && int64(dstSlot) >= bagSlots {
 			s.sendEquipError(equipErrItemDoesntGoToSlot, uint64(srcGUID))
 			return true
@@ -6157,7 +6165,7 @@ func (s *session) getEquippedBags(ctx context.Context, playerGUID uint64) []equi
 	for _, rb := range rawBags {
 		var slots, invType, class, subClass int64
 		if wdb != nil {
-			err := wdb.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0), COALESCE(InventoryType, 0), COALESCE(class, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, rb.guid).Scan(&slots, &invType, &class, &subClass)
+			err := wdb.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0), COALESCE(InventoryType, 0), COALESCE(class, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, rb.guid)).Scan(&slots, &invType, &class, &subClass)
 			if err != nil && (isMissingColumn(err) || missingTable(err)) {
 				slots = 0
 			}
@@ -6194,7 +6202,7 @@ func (s *session) freeInventorySlotForPlayerExcept(ctx context.Context, playerGU
 			return 0, false
 		}
 		var slots int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, bagKey).Scan(&slots); err != nil || slots <= 0 {
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(ContainerSlots, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, bagKey)).Scan(&slots); err != nil || slots <= 0 {
 			return 0, false
 		}
 		if slots-1 < last {

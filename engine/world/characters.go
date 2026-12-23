@@ -1884,13 +1884,33 @@ func (s *session) clearPvPState() {
 	s.sendPlayerUpdate()
 }
 
+// activeQuestIDs lists the quest log rows that are incomplete or complete but not yet turned in.
+func (s *session) activeQuestIDs(ctx context.Context) (questIDs []uint32) {
+	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, "SELECT quest FROM character_queststatus WHERE guid = ? AND status IN (?, ?)", s.playerGUID, questStatusComplete, questStatusIncomplete)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var questID uint32
+		if rows.Scan(&questID) == nil && questID != 0 {
+			questIDs = append(questIDs, questID)
+		}
+	}
+	return questIDs
+}
+
 func (s *session) hasPvPForcingQuest(ctx context.Context) bool {
 	if s == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return false
 	}
-	var found int64
-	err := s.server.CharactersStore.DB.QueryRowContext(ctx, `SELECT 1 FROM character_queststatus AS cqs JOIN quest_template AS qt ON qt.ID = cqs.quest WHERE cqs.guid = ? AND cqs.status IN (1, 3) AND (qt.Flags & 0x00002000) <> 0 LIMIT 1`, s.playerGUID).Scan(&found)
-	return err == nil && found != 0
+	for _, questID := range s.activeQuestIDs(ctx) {
+		var found int64
+		if s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT 1 FROM quest_template WHERE ID = ? AND (Flags & 0x00002000) <> 0", questID).Scan(&found) == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // persistAckPosition writes the ack-completed position triple over the row:

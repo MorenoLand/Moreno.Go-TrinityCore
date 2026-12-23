@@ -1501,19 +1501,7 @@ func (s *session) removeZoneLimitedItemsFromState(ctx context.Context, state *pl
 	if s == nil || state == nil || state.Health == 0 || state.PlayerFlags&playerFlagGhost != 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return false
 	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ((COALESCE(it.Map, 0) <> 0 AND it.Map <> ?) OR (COALESCE(it.area, 0) <> 0 AND it.area <> ?))`, state.GUID, state.Map, state.Zone)
-	if err != nil {
-		return false
-	}
-	type zoneLimitedItem struct{ guid, entry, count uint64 }
-	items := make([]zoneLimitedItem, 0)
-	for rows.Next() {
-		var item zoneLimitedItem
-		if rows.Scan(&item.guid, &item.entry, &item.count) == nil && item.guid != 0 && item.entry != 0 && item.count != 0 {
-			items = append(items, item)
-		}
-	}
-	rows.Close()
+	items := s.server.zoneLimitedItems(ctx, state.GUID, state.Map, state.Zone, true)
 	if len(items) == 0 {
 		return false
 	}

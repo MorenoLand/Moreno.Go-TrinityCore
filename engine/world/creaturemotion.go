@@ -4405,7 +4405,7 @@ func (s *Server) triggerCreatureAggro(ctx context.Context, creatureGUID, playerG
 		var x, y, z, o float64
 		var mapID, faction, curHealth int64
 		var name, scriptName, spawnScriptName string
-		if err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT c.map, c.position_x, c.position_y, c.position_z, c.position_o,
+		if err := s.WorldStore.DB.QueryRowContext(ctx, `SELECT c.map, c.position_x, c.position_y, c.position_z, c.orientation,
 			COALESCE(t.faction, 0), COALESCE(t.name, ''), COALESCE(t.ScriptName, ''), COALESCE(c.ScriptName, ''), COALESCE(c.curhealth, 0)
 			FROM creature AS c
 			JOIN creature_template AS t ON t.entry = c.id
@@ -5507,7 +5507,7 @@ func (s *Server) creatureExpansionMaxLevel(ctx context.Context, motion *creature
 	maxLevel := int32(80)
 	if s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 		var expansion int64
-		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT expansion FROM creature_template WHERE entry = ?", motion.Entry).Scan(&expansion); err == nil {
+		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT exp FROM creature_template WHERE entry = ?", motion.Entry).Scan(&expansion); err == nil {
 			switch expansion {
 			case 0:
 				maxLevel = 60
@@ -17698,7 +17698,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			motion.ExpansionMaxLevelEntry = motion.Entry
 			if s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 				var expansion int64
-				if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT expansion FROM creature_template WHERE entry = ?", motion.Entry).Scan(&expansion); err == nil {
+				if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT exp FROM creature_template WHERE entry = ?", motion.Entry).Scan(&expansion); err == nil {
 					switch expansion {
 					case 0:
 						motion.ExpansionMaxLevel = 60
@@ -18001,7 +18001,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				motion.ExpansionMaxLevelEntry = motion.Entry
 				if s != nil && s.WorldStore != nil && s.WorldStore.DB != nil {
 					var expansion int64
-					if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT expansion FROM creature_template WHERE entry = ?", motion.Entry).Scan(&expansion); err == nil {
+					if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT exp FROM creature_template WHERE entry = ?", motion.Entry).Scan(&expansion); err == nil {
 						switch expansion {
 						case 0:
 							motion.ExpansionMaxLevel = 60

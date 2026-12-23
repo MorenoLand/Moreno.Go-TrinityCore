@@ -1723,7 +1723,7 @@ func (s *session) handleNPCInfo(ctx context.Context) bool {
 	guidCounter := uint32(snap.GUID & 0x00FFFFFF)
 	var lootID, pickpocketLootID, skinLootID, mechanicImmuneMask, spawnTimeSecs uint32
 	if db := s.npcWorldDB(); db != nil {
-		_ = db.QueryRowContext(ctx, "SELECT COALESCE(lootid, 0), COALESCE(pickpocketloot, 0), COALESCE(skinloot, 0), COALESCE(MechanicImmuneMask, 0) FROM creature_template WHERE entry = ?", snap.Entry).Scan(&lootID, &pickpocketLootID, &skinLootID, &mechanicImmuneMask)
+		_ = db.QueryRowContext(ctx, "SELECT COALESCE(lootid, 0), COALESCE(pickpocketloot, 0), COALESCE(skinloot, 0), COALESCE(mechanic_immune_mask, 0) FROM creature_template WHERE entry = ?", snap.Entry).Scan(&lootID, &pickpocketLootID, &skinLootID, &mechanicImmuneMask)
 		_ = db.QueryRowContext(ctx, "SELECT COALESCE(spawntimesecs, 0) FROM creature WHERE guid = ?", guidCounter).Scan(&spawnTimeSecs)
 	}
 	defRespawn := spawnTimeSecs

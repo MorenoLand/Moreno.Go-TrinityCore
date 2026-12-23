@@ -447,7 +447,7 @@ func (s *Server) recordLootAllowedLooters(ctx context.Context, loot *activeLootS
 		}
 		var t visibleTmpl
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
-			_ = s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(Flags2,0), COALESCE(Flags,0), COALESCE(Class,0), COALESCE(Bonding,0), COALESCE(RequiredSkill,0), COALESCE(spellid_2,0) FROM item_template WHERE entry = ?`, it.ItemEntry).Scan(&t.flags2, &t.flags, &t.class, &t.bonding, &t.requiredSkill, &t.spell2)
+			_ = s.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(FlagsExtra,0), COALESCE(Flags,0), COALESCE(Class,0), COALESCE(Bonding,0), COALESCE(RequiredSkill,0), COALESCE(spellid_2,0) FROM item_template WHERE entry = ?`, it.ItemEntry).Scan(&t.flags2, &t.flags, &t.class, &t.bonding, &t.requiredSkill, &t.spell2)
 		}
 		tmpls[it.ItemEntry] = t
 	}
@@ -3117,7 +3117,7 @@ func (s *session) maybeSetMotionSkinnable(motion *creatureMotion, mapID, instanc
 	wdb := s.server.WorldStore.DB
 	ctx := context.Background()
 	var skinLootID int64
-	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(SkinLootId, 0) FROM creature_template WHERE entry = ? LIMIT 1", motion.Entry).Scan(&skinLootID); err != nil || skinLootID == 0 {
+	if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(skinloot, 0) FROM creature_template WHERE entry = ? LIMIT 1", motion.Entry).Scan(&skinLootID); err != nil || skinLootID == 0 {
 		return
 	}
 	var rows int64
@@ -3228,7 +3228,7 @@ func (s *session) openSkinningLoot(ctx context.Context, targetGUID uint64, entry
 	s.server.creatureLootOwners[standardKey] = owner
 	s.server.lootMu.Unlock()
 	var skinLootID int64
-	_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(SkinLootId, 0) FROM creature_template WHERE entry = ? LIMIT 1", entry).Scan(&skinLootID)
+	_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(skinloot, 0) FROM creature_template WHERE entry = ? LIMIT 1", entry).Scan(&skinLootID)
 	if skinLootID != 0 {
 		s.server.fillLootTemplate(ctx, wdb, "skinning_loot_template", skinLootID, lootModeDefault, loot)
 		s.server.autoStoreLootCurrencyTokens(ctx, loot, s)
@@ -3337,7 +3337,7 @@ func (s *session) openPickpocketLoot(ctx context.Context, targetGUID uint64, ent
 	s.server.pickpocketLootRestore[standardKey] = restoreAt
 	s.server.lootMu.Unlock()
 	var pickpocketLootID int64
-	_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(pickpocketLootId, 0) FROM creature_template WHERE entry = ? LIMIT 1", entry).Scan(&pickpocketLootID)
+	_ = wdb.QueryRowContext(ctx, "SELECT COALESCE(pickpocketloot, 0) FROM creature_template WHERE entry = ? LIMIT 1", entry).Scan(&pickpocketLootID)
 	if pickpocketLootID != 0 {
 		s.server.fillLootTemplate(ctx, wdb, "pickpocketing_loot_template", pickpocketLootID, lootModeDefault, loot)
 		s.server.autoStoreLootCurrencyTokens(ctx, loot, s)

@@ -723,23 +723,36 @@ func (s *session) updateAreaDependentAuras(ctx context.Context, zoneID, areaID u
 	return changed
 }
 
+type zoneLimitedItem struct{ guid, entry, count uint64 }
+
+// zoneLimitedItems lists the items Item::IsLimitedToAnotherMapOrZone rejects for the map and zone, leaving out the bank unless withBank is set.
+func (s *Server) zoneLimitedItems(ctx context.Context, playerGUID uint64, mapID, zoneID uint32, withBank bool) []zoneLimitedItem {
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item WHERE ci.guid = ? AND (? OR (ci.bag = 0 AND (ci.slot < 39 OR ci.slot >= ?)) OR ci.bag IN (SELECT item FROM character_inventory WHERE guid = ? AND bag = 0 AND slot >= 19 AND slot <= 22))`, playerGUID, withBank, invSlotKeyringStart, playerGUID)
+	if err != nil {
+		return nil
+	}
+	var carried, limited []zoneLimitedItem
+	for rows.Next() {
+		var item zoneLimitedItem
+		if rows.Scan(&item.guid, &item.entry, &item.count) == nil && item.guid != 0 && item.entry != 0 && item.count != 0 {
+			carried = append(carried, item)
+		}
+	}
+	rows.Close()
+	for _, item := range carried {
+		var itemMap, itemArea int64
+		if s.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Map, 0), COALESCE(area, 0) FROM item_template WHERE entry = ?", item.entry).Scan(&itemMap, &itemArea) == nil && (itemMap != 0 && itemMap != int64(mapID) || itemArea != 0 && itemArea != int64(zoneID)) {
+			limited = append(limited, item)
+		}
+	}
+	return limited
+}
+
 func (s *session) destroyZoneLimitedItems(ctx context.Context, zoneID uint32) bool {
 	if s == nil || s.player == nil || s.player.Health == 0 || s.player.PlayerFlags&playerFlagGhost != 0 || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return false
 	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT ci.item, ii.itemEntry, ii.count FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ((COALESCE(it.Map, 0) <> 0 AND it.Map <> ?) OR (COALESCE(it.area, 0) <> 0 AND it.area <> ?))`, s.playerGUID, s.player.Map, zoneID)
-	if err != nil {
-		return false
-	}
-	type zoneLimitedItem struct{ guid, entry, count uint64 }
-	items := make([]zoneLimitedItem, 0)
-	for rows.Next() {
-		var item zoneLimitedItem
-		if rows.Scan(&item.guid, &item.entry, &item.count) == nil && item.guid != 0 && item.entry != 0 && item.count != 0 {
-			items = append(items, item)
-		}
-	}
-	rows.Close()
+	items := s.server.zoneLimitedItems(ctx, s.playerGUID, s.player.Map, zoneID, false)
 	if len(items) == 0 {
 		return false
 	}
@@ -774,11 +787,11 @@ func (s *session) autoUnequipOffhandIfNeededForced(ctx context.Context, force bo
 		return false
 	}
 	cdb := s.server.CharactersStore.DB
-	var offItem, offEntry, offInvType, mainInvType int64
-	if err := cdb.QueryRowContext(ctx, `SELECT ci.item, ii.itemEntry, COALESCE(it.InventoryType, 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotOffhand).Scan(&offItem, &offEntry, &offInvType); err != nil || offItem == 0 {
+	offItem, offEntry, offInvType, _ := s.equippedItemInfo(ctx, equipSlotOffhand)
+	if offItem == 0 {
 		return false
 	}
-	_ = cdb.QueryRowContext(ctx, `SELECT COALESCE(it.InventoryType, 0) FROM character_inventory AS ci JOIN item_instance AS ii ON ii.guid = ci.item JOIN item_template AS it ON it.entry = ii.itemEntry WHERE ci.guid = ? AND ci.bag = 0 AND ci.slot = ? LIMIT 1`, s.playerGUID, equipSlotMainhand).Scan(&mainInvType)
+	_, _, mainInvType, _ := s.equippedItemInfo(ctx, equipSlotMainhand)
 	canDualWield := false
 	canTitanGrip := false
 	for _, learned := range s.player.Spells {

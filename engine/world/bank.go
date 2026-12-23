@@ -272,7 +272,7 @@ func (s *session) findFreeBankBagSlot(ctx context.Context, itemEntry uint32, spe
 			continue
 		}
 		var class, subclass uint32
-		if err := wdb.QueryRowContext(ctx, `SELECT COALESCE(class, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, bagGUID).Scan(&class, &subclass); err != nil {
+		if err := wdb.QueryRowContext(ctx, `SELECT COALESCE(class, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, bagGUID)).Scan(&class, &subclass); err != nil {
 			continue
 		}
 		bags = append(bags, bankBag{guid: bagGUID, class: class, subclass: subclass})
@@ -526,7 +526,7 @@ func (s *session) findFreeInventoryAutoSlot(ctx context.Context, itemEntry uint3
 	bags := make([]invBag, 0, 4)
 	for _, eb := range s.getEquippedBags(ctx, s.playerGUID) {
 		var class, subclass uint32
-		if err := wdb.QueryRowContext(ctx, `SELECT COALESCE(class, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = (SELECT itemEntry FROM item_instance WHERE guid = ?)`, eb.guid).Scan(&class, &subclass); err != nil {
+		if err := wdb.QueryRowContext(ctx, `SELECT COALESCE(class, 0), COALESCE(subclass, 0) FROM item_template WHERE entry = ?`, s.server.itemInstanceEntry(ctx, eb.guid)).Scan(&class, &subclass); err != nil {
 			continue
 		}
 		bags = append(bags, invBag{guid: eb.guid, class: class, subclass: subclass})

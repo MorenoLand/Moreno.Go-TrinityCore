@@ -3963,7 +3963,7 @@ func (s *session) creatureHasNpcFlag(ctx context.Context, guid uint64, flag uint
 	}
 	var npcFlag uint32
 	err := s.server.WorldStore.DB.QueryRowContext(ctx,
-		"SELECT COALESCE(t.npcflag, 0) FROM creature c JOIN creature_template t ON t.entry = c.id1 WHERE c.guid = ?", guid).Scan(&npcFlag)
+		"SELECT COALESCE(t.npcflag, 0) FROM creature c JOIN creature_template t ON t.entry = c.id WHERE c.guid = ?", guid).Scan(&npcFlag)
 	return err == nil && npcFlag&flag != 0
 }
 

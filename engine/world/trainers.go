@@ -753,7 +753,7 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 	// Player::LearnSpell's disabled cascade (Player.cpp:3685-3700): a
 	// re-enabled spell re-learns its disabled higher rank and every
 	// disabled spell requiring it (spell_required reverse map; Go table
-	// spell_required_spell per commands_learn.go). Each target keeps its
+	// spell_required per commands_learn.go). Each target keeps its
 	// stored active flag, and fromSkill threads through both arms
 	// (Player.cpp:3686, :3694), as it does through the prev-rank learn
 	// above (:3429). Recursion terminates: every call clears
@@ -769,7 +769,7 @@ func (s *session) learnSpellActiveFromSkill(ctx context.Context, spellID uint32,
 			}
 		}
 		if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-			rows, rerr := s.server.WorldStore.DB.QueryContext(ctx, "SELECT spell_id FROM spell_required_spell WHERE req_spell = ?", spellID)
+			rows, rerr := s.server.WorldStore.DB.QueryContext(ctx, "SELECT spell_id FROM spell_required WHERE req_spell = ?", spellID)
 			if rerr == nil {
 				var reqSpells []uint32
 				for rows.Next() {
@@ -1362,7 +1362,7 @@ func (s *session) getTrainerSpellState(ctx context.Context, spellID uint32, reqL
 
 	// Check additional spell requirement (C++ SpellMgr::GetSpellsRequiredForSpellBounds)
 	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT req_spell FROM spell_required_spell WHERE spell_id = ?", spellID)
+		rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT req_spell FROM spell_required WHERE spell_id = ?", spellID)
 		if err == nil {
 			unavailable := false
 			for rows.Next() {

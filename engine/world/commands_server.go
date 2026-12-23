@@ -206,7 +206,7 @@ func (s *session) handleServerDebug(ctx context.Context) bool {
 	s.sendSysMessage(fmt.Sprintf("Using Go version: %s", runtime.Version()))
 	var dbVersion string
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT version FROM version LIMIT 1").Scan(&dbVersion)
+		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT db_version FROM version LIMIT 1").Scan(&dbVersion)
 		if dbVersion == "" {
 			_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT sql FROM sqlite_master WHERE name = 'version'").Scan(&dbVersion)
 		}
