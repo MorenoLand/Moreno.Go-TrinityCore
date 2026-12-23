@@ -5,7 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"math/rand/v2"
-	"strings"
+	"regexp"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/database"
@@ -24,6 +24,9 @@ const (
 	langAutoBroadcast                      = 11000
 	worldServerRevision                    = "MorenoCore"
 )
+
+// printfIntegerVerb finds the %u and %i verbs of a trinity_string text, with their flags and width.
+var printfIntegerVerb = regexp.MustCompile(`%%|%[-+ #0]*\d*[ui]`)
 
 // worldJobs holds the World::Update interval timers (World.cpp:2100-2120).
 type worldJobs struct {
@@ -158,7 +161,12 @@ func (s *Server) loadTrinityString(ctx context.Context, entry uint32, args ...an
 		return "", false
 	}
 	if len(args) != 0 {
-		text = fmt.Sprintf(strings.NewReplacer("%%", "%%", "%u", "%d", "%i", "%d").Replace(text), args...)
+		text = fmt.Sprintf(printfIntegerVerb.ReplaceAllStringFunc(text, func(verb string) string {
+			if verb == "%%" {
+				return verb
+			}
+			return verb[:len(verb)-1] + "d"
+		}), args...)
 	}
 	return text, true
 }

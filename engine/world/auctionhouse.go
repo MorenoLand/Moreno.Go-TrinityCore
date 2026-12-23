@@ -423,12 +423,12 @@ func (s *Server) generateAuctionID(ctx context.Context) uint32 {
 	return id
 }
 
-// runAuctionLoop runs the pending deposits every 250 ms and the expired
-// auctions every minute (World.cpp:2102-2103).
+// runAuctionLoop runs the pending deposits every 250 ms, the expired
+// auctions every minute and the auction house bot at its interval (World.cpp:2102-2114).
 func (s *Server) runAuctionLoop(ctx context.Context) {
 	ticker := time.NewTicker(auctionPendingInterval)
 	defer ticker.Stop()
-	last, elapsed := time.Now(), time.Duration(0)
+	last, elapsed, botElapsed := time.Now(), time.Duration(0), time.Duration(0)
 	for {
 		select {
 		case <-ctx.Done():
@@ -436,6 +436,9 @@ func (s *Server) runAuctionLoop(ctx context.Context) {
 		case now := <-ticker.C:
 			if jobTimerPassed(&elapsed, now.Sub(last), auctionUpdateInterval) {
 				s.updateAuctions(ctx)
+			}
+			if jobTimerPassed(&botElapsed, now.Sub(last), time.Duration(s.Config.AuctionBot.UpdateInterval)*time.Second) {
+				s.updateAuctionBot(ctx)
 			}
 			last = now
 			s.updatePendingAuctions(ctx)
@@ -609,7 +612,7 @@ func (s *Server) sendAuctionWonMail(ctx context.Context, changes *auctionChanges
 		s.logGMTrade(fmt.Sprintf("GM %s (Account: %d) won item in auction: %s (Entry: %d Count: %d) and pay money: %d. Original owner %s (Account: %d)",
 			bidderName, bidderAccount, s.auctionItemName(ctx, a.ItemEntry), a.ItemEntry, a.ItemCount, a.Bid, ownerName, ownerAccount))
 	}
-	if bidderAccount == 0 {
+	if bidderAccount == 0 || s.auctionBot.owns(a.Bidder) {
 		changes.deleteItem(a)
 		return
 	}
@@ -627,7 +630,7 @@ func (s *Server) sendAuctionWonMail(ctx context.Context, changes *auctionChanges
 
 // sendAuctionSalePendingMail mirrors AuctionHouseMgr::SendAuctionSalePendingMail (AuctionHouseMgr.cpp:190-209).
 func (s *Server) sendAuctionSalePendingMail(ctx context.Context, changes *auctionChanges, a *auctionRecord) {
-	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 {
+	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 || s.auctionBot.owns(a.Owner) {
 		return
 	}
 	delay := int64(s.Config.MailDeliveryDelay)
@@ -637,7 +640,7 @@ func (s *Server) sendAuctionSalePendingMail(ctx context.Context, changes *auctio
 
 // sendAuctionSuccessfulMail mirrors AuctionHouseMgr::SendAuctionSuccessfulMail (AuctionHouseMgr.cpp:212-236).
 func (s *Server) sendAuctionSuccessfulMail(ctx context.Context, changes *auctionChanges, a *auctionRecord) {
-	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 {
+	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 || s.auctionBot.owns(a.Owner) {
 		return
 	}
 	cut := s.auctionCut(a)
@@ -658,7 +661,7 @@ func (s *Server) sendAuctionExpiredMail(ctx context.Context, changes *auctionCha
 	if !a.HasItem {
 		return
 	}
-	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 {
+	if _, account := s.auctionCharacter(ctx, a.Owner); account == 0 || s.auctionBot.owns(a.Owner) {
 		changes.deleteItem(a)
 		return
 	}
@@ -673,7 +676,7 @@ func (s *Server) sendAuctionExpiredMail(ctx context.Context, changes *auctionCha
 
 // sendAuctionOutbiddedMail mirrors AuctionHouseMgr::SendAuctionOutbiddedMail (AuctionHouseMgr.cpp:268-287); the record still holds the old bid.
 func (s *Server) sendAuctionOutbiddedMail(ctx context.Context, changes *auctionChanges, a *auctionRecord, newPrice uint32, newBidder uint64) {
-	if _, account := s.auctionCharacter(ctx, a.Bidder); account == 0 {
+	if _, account := s.auctionCharacter(ctx, a.Bidder); account == 0 || s.auctionBot.owns(a.Bidder) {
 		return
 	}
 	houseID, auctionID, oldBidder, outBid, itemEntry := a.HouseID, a.ID, a.Bidder, auctionOutBid(a.Bid), a.ItemEntry
@@ -1297,7 +1300,7 @@ func (s *session) handleAuctionRemoveItem(ctx context.Context, payload []byte) b
 			if s.player.Money < cut {
 				return false
 			}
-			if _, account := s.server.auctionCharacter(ctx, a.Bidder); account != 0 {
+			if _, account := s.server.auctionCharacter(ctx, a.Bidder); account != 0 && !s.server.auctionBot.owns(a.Bidder) {
 				s.server.addAuctionMail(ctx, changes, &a, a.Bidder, auctionCancelledToBidder, "", a.Bid, false, 0)
 			}
 			s.chargeAuctionMoney(ctx, changes, cut)

@@ -13,6 +13,7 @@ import (
 
 type Config struct {
 	WorldSettings
+	AuctionBot                              AuctionBotSettings
 	Backend                                 string
 	DataDir                                 string
 	GameDataDir                             string
@@ -450,6 +451,7 @@ func defaultConfig() (c Config) {
 func Default() Config {
 	c := defaultConfig()
 	c.WorldSettings = defaultWorldSettings()
+	c.AuctionBot = defaultAuctionBotSettings()
 	c.GMInWhoListLevel = 3
 	c.ArenaStartPersonalRating = 1000
 	c.ArenaStartMatchmakerRating = 1500
@@ -1967,6 +1969,11 @@ func (c *Config) set(key, value string) error {
 	default:
 		if known, err := c.setWorld(key, value); known {
 			return err
+		}
+		if name, found := strings.CutPrefix(key, "AuctionHouseBot."); found {
+			if known, err := c.AuctionBot.set(name, value); known {
+				return err
+			}
 		}
 		c.UnrecognizedKeys = append(c.UnrecognizedKeys, key)
 	}

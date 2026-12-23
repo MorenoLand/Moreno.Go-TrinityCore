@@ -297,9 +297,10 @@ type Server struct {
 	hiddenGameObjects         map[uint64]struct{}
 	auctionGetAllMu           sync.Mutex
 	auctionGetAllThrottle     map[auctionScanKey]int64
-	auctionMu                 sync.Mutex // held for each auction change; guards auctionNextID and pendingAuctions
+	auctionMu                 sync.Mutex // held for each auction change; guards auctionNextID, pendingAuctions and auctionBot
 	auctionNextID             uint32
 	pendingAuctions           map[uint64]*pendingAuctions
+	auctionBot                auctionBot
 	instanceHiddenGameObjects map[instanceAdmissionKey]map[uint64]struct{}
 	notSpawnedGameObjects     map[uint64]struct{}
 	shownGameObjects          map[temporaryGameObjectKey]*time.Timer
@@ -1455,6 +1456,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadStoredContainerLoot(ctx)
 	s.loadAuctions(ctx)
 	s.startWorldJobs(ctx)
+	s.startAuctionBot(ctx)
 	go s.runWorldTick(ctx)
 	go s.runMailSweepLoop(ctx)
 	go s.runAuctionLoop(ctx)

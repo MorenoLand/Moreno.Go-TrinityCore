@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -3571,15 +3572,10 @@ func (s *session) blockedCommandArm(ctx context.Context, permissionID uint32, re
 }
 
 // handleCmdAhbot dispatches ".ahbot items|ratio|rebuild|reload|status"
-// (cs_ahbot.cpp ahbotCommandTable). Every arm drives the AuctionHouseBot
-// engine (sAuctionBot / sAuctionBotConfig: SetItemsAmount[ForQuality],
-// SetItemsRatio[ForHouse], Rebuild, ReloadAllConfig, PrepareStatusInfos),
-// which has no Go model, so each arm is RBAC-gated on its own C++
-// permission and reports the missing bridge honestly instead of stubbing
-// the arm (blockedCommandArm pattern). The RBAC permission is checked
+// (cs_ahbot.cpp ahbotCommandTable). The RBAC permission is checked
 // BEFORE the shape (ChatCommandNode checks IsInvokerVisible before the
-// invoker parses its args); the shape is still validated against the C++
-// typed dispatcher before the blocked message, because a
+// invoker parses its args); the shape is validated against the C++
+// typed dispatcher, because a
 // malformed invocation never reaches the engine in C++: the bare items
 // handler takes a 7-element array and the bare ratio handler three uint32s,
 // so a bare arm with no numbers fails the parse (the array/uint32
@@ -3592,7 +3588,6 @@ func (s *session) handleCmdAhbot(ctx context.Context, args []string) bool {
 	if len(args) == 0 {
 		return false
 	}
-	const blocked = "ahbot is not supported: the auction house bot engine has no Go model."
 	switch strings.ToLower(args[0]) {
 	case "items":
 		// The quality token resolves against visible subcommands only
@@ -3629,7 +3624,8 @@ func (s *session) handleCmdAhbot(ctx context.Context, args []string) bool {
 			}
 			return false
 		}
-		return s.blockedCommandArm(ctx, perm, blocked)
+		s.setAuctionBotAmount(ctx, slices.Index(auctionBotQualityNames[:], quality), auctionBotNumbers(args, quality != ""))
+		return true
 	case "ratio":
 		// Same visibility-aware resolution as items: the house token
 		// resolves against visible house subcommands only (houses
@@ -3656,7 +3652,8 @@ func (s *session) handleCmdAhbot(ctx context.Context, args []string) bool {
 			}
 			return false
 		}
-		return s.blockedCommandArm(ctx, perm, blocked)
+		s.setAuctionBotRatio(ctx, slices.Index([]string{"neutral", "alliance", "horde"}, house), auctionBotNumbers(args, house != ""))
+		return true
 	case "rebuild":
 		if !s.commandAllowed(ctx, permissionCommandAhbotRebuild) {
 			return false
@@ -3664,7 +3661,8 @@ func (s *session) handleCmdAhbot(ctx context.Context, args []string) bool {
 		if len(args) > 2 || (len(args) == 2 && !strings.EqualFold(args[1], "all")) {
 			return false
 		}
-		return s.blockedCommandArm(ctx, permissionCommandAhbotRebuild, blocked)
+		s.server.rebuildAuctionBot(ctx, len(args) == 2)
+		return true
 	case "reload":
 		if !s.commandAllowed(ctx, permissionCommandAhbotReload) {
 			return false
@@ -3672,7 +3670,9 @@ func (s *session) handleCmdAhbot(ctx context.Context, args []string) bool {
 		if len(args) > 1 {
 			return false
 		}
-		return s.blockedCommandArm(ctx, permissionCommandAhbotReload, blocked)
+		s.server.reloadAuctionBot(ctx)
+		s.sendSysString(ctx, langAHBotReloadOK)
+		return true
 	case "status":
 		if !s.commandAllowed(ctx, permissionCommandAhbotStatus) {
 			return false
@@ -3680,7 +3680,8 @@ func (s *session) handleCmdAhbot(ctx context.Context, args []string) bool {
 		if len(args) > 2 || (len(args) == 2 && !strings.EqualFold(args[1], "all")) {
 			return false
 		}
-		return s.blockedCommandArm(ctx, permissionCommandAhbotStatus, blocked)
+		s.sendAuctionBotStatus(ctx, len(args) == 2)
+		return true
 	}
 	return false
 }
