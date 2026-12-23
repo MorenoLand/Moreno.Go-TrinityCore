@@ -56,8 +56,12 @@ import (
 //   - `config` is documented-blocked: the server does not retain the config
 //     file path, so live worldserver.conf re-read has no bridge (the C++ arm
 //     only applies a subset of settings live anyway).
-//   - `reload all scripts` skips the IsScriptScheduled guard (no bridge: the
-//     Go tree has no DB-script scheduler concept).
+//   - The script-table arms (event/spell/waypoint_scripts, including
+//     via `reload all scripts`) carry the IsScriptScheduled guard
+//     (ObjectMgr.cpp:5365-5366): while DB scripts are scheduled,
+//     LoadScripts silently returns and the handler still sends its
+//     "reloaded" message, so the probe is skipped but the message
+//     leg runs (runReloadArm).
 
 // reloadStore selects which database a reload arm probes.
 type reloadStore int
@@ -188,7 +192,13 @@ var reloadArmByName = func() map[string]reloadArm {
 // the C++ Load* re-read), then broadcast the C++ message unless quiet.
 func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) bool {
 	var db *sql.DB
-	if arm.table != "" {
+	// LoadScripts' IsScriptScheduled guard (ObjectMgr.cpp:5365-5366):
+	// with scripts scheduled the load silently does not run; the
+	// cs_reload handlers send their message regardless, so only the
+	// probe is skipped. Go reads script rows on demand, so the probe
+	// is the whole load leg.
+	scriptTable := arm.table == "event_scripts" || arm.table == "spell_scripts" || arm.table == "waypoint_scripts"
+	if arm.table != "" && !(scriptTable && s.server.isScriptScheduled()) {
 		switch arm.store {
 		case reloadStoreCharacters:
 			if s.server.CharactersStore != nil {

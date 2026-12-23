@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"log"
 	"time"
+
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 // DB script scheduling: Map::ScriptsStart / ScriptCommandStart and the
@@ -26,19 +28,21 @@ import (
 // C++ would drop at load is queued here and fails in ScriptsProcess the
 // same way an unvalidated row would there.
 //
-// Command execution itself is Map::ScriptsProcess (MapScripts.cpp:
-// 313-941), the next strip: scriptsProcess below currently leaves due
-// entries queued (and the scheduled count standing) rather than
-// dropping them, so delay-0 scripts queued by the immediate arm run
-// once that strip lands. Until then the IsScriptScheduled reload guard
-// (ObjectMgr.cpp:5365-5366) stays unwired in commands_reload.go —
-// wiring it against a queue that cannot drain would block reloads
-// forever. Wired ScriptsStart callers so far: goober and camera
+// Command execution is Map::ScriptsProcess (MapScripts.cpp:313-941):
+// the due-scan, source/target GUID resolution, and commands TALK
+// through TELEPORT_TO (:313-528) are implemented below; the remaining
+// commands (:529-941) are the next strip — a due entry for one of
+// those stops the scan and stays queued in order with the scheduled
+// count standing, never dropped, so the next strip only extends the
+// switch. Unknown commands take the C++ default arm (log + erase).
+// The IsScriptScheduled reload guard (ObjectMgr.cpp:5365-5366) is
+// wired in commands_reload.go against the same count. Wired
+// ScriptsStart callers so far: goober and camera
 // gameobject use (GameObject.cpp:1653-1656,1711-1715). Remaining C++
 // callers (transport node events Transport.cpp:753, flight-path
 // FlightPathMovementGenerator.cpp:263, waypoint
 // WaypointMovementGenerator.cpp:254, spell send-event/chest/spell
-// scripts SpellEffects.cpp:812,1349,1930,3754) land with ScriptsProcess.
+// scripts SpellEffects.cpp:812,1349,1930,3754) are still unwired.
 
 // ScriptsType (ObjectMgr.h:196-204).
 type scriptsType uint32
@@ -158,6 +162,7 @@ type scriptAction struct {
 
 type scheduledScript struct {
 	due    int64 // unix seconds, GameTime::GetGameTime() + delay
+	seq    uint64
 	action scriptAction
 }
 
@@ -228,9 +233,22 @@ func scriptGameObjectObject(st *dynamicGameObjectState) *scriptObject {
 	if st == nil {
 		return nil
 	}
+	guid := st.GUID
+	if guid>>48 == 0 && st.LowGUID != 0 {
+		// A materialized static spawn carries the entry<<24|low
+		// form with no high word (materializeStaticGameObjectState);
+		// the C++ object GUID always carries HighGuid::GameObject
+		// (or Mo_Transport for type 15), and ScriptsProcess
+		// resolution switches on it.
+		if st.Type == GameObjectTypeMOTransport {
+			guid = transportGUID(st.LowGUID)
+		} else {
+			guid = gameObjectGUID(st.LowGUID, st.Entry)
+		}
+	}
 	return &scriptObject{
 		typeID:     scriptTypeIDGameObject,
-		guid:       st.GUID,
+		guid:       guid,
 		entry:      st.Entry,
 		mapID:      st.Map,
 		instanceID: st.InstanceID,
@@ -344,6 +362,8 @@ func (s *Server) queueScriptActions(mapID, instanceID uint32, actions []schedule
 		s.mapScriptSchedules[key] = sched
 	}
 	for _, entry := range actions {
+		s.scheduledScriptsSeq++
+		entry.seq = s.scheduledScriptsSeq
 		// Insert after every entry due no later than this one:
 		// multimap order, stable among equal dues.
 		pos := len(sched.queue)
@@ -455,11 +475,550 @@ func (s *Server) scriptCommandStart(ctx context.Context, mapID, instanceID uint3
 	}
 }
 
-// scriptsProcess is Map::ScriptsProcess (MapScripts.cpp:313-941), the
-// next strip. Until it lands, due entries stay queued in order —
-// nothing is dropped and the scheduled count stands — so the queue
-// this strip builds is exactly the queue that strip drains.
+// HighGuid values (ObjectGuid.h:59-75) for source/target
+// resolution. HighGuid::DynamicObject (0xF100) is deliberately
+// absent: ScriptsProcess has no case for it, so it takes the
+// unsupported-high-guid default arm like Item targets do.
+const (
+	highGuidPlayer      = 0x0000
+	highGuidItem        = 0x4000 // also HighGuid::Container
+	highGuidGameObject  = 0xF110
+	highGuidTransport   = 0xF120
+	highGuidUnit        = 0xF130
+	highGuidPet         = 0xF140
+	highGuidVehicle     = 0xF150
+	highGuidCorpse      = 0xF101
+	highGuidMoTransport = 0x1FC0
+)
+
+// ChatType values (ObjectMgr.h:139-148) and eScriptFlags bits
+// (ObjectMgr.h:202-210) for the commands implemented here.
+const (
+	scriptChatSay         = 0
+	scriptChatYell        = 1
+	scriptChatTextEmote   = 2
+	scriptChatBossEmote   = 3
+	scriptChatWhisper     = 4
+	scriptChatBossWhisper = 5
+
+	sfTalkUsePlayer       = 0x1
+	sfEmoteUseState       = 0x1
+	sfTeleportUseCreature = 0x1
+)
+
+// scriptCommandDeferred reports whether the command's case sits in
+// the unimplemented half of the switch (MapScripts.cpp:529-941, the
+// next strip). Deferred entries are never executed or dropped here:
+// the due-scan stops at the first one, preserving queue order.
+func scriptCommandDeferred(command uint32) bool {
+	switch command {
+	case scriptCommandQuestExplored, scriptCommandKillCredit,
+		scriptCommandRespawnGameobject, scriptCommandTempSummonCreature,
+		scriptCommandOpenDoor, scriptCommandCloseDoor,
+		scriptCommandActivateObject, scriptCommandRemoveAura,
+		scriptCommandCastSpell, scriptCommandPlaySound,
+		scriptCommandCreateItem, scriptCommandDespawnSelf,
+		scriptCommandLoadPath, scriptCommandCallscriptToUnit,
+		scriptCommandKill, scriptCommandOrientation,
+		scriptCommandEquip, scriptCommandModel,
+		scriptCommandCloseGossip, scriptCommandPlayMovie,
+		scriptCommandMovement:
+		return true
+	}
+	return false
+}
+
+// scriptsProcess mirrors Map::ScriptsProcess (MapScripts.cpp:
+// 313-941) for the implemented half: while the head entry is due
+// (multimap order — due time, insertion order among equals), execute
+// it, then erase it and DecreaseScheduledScriptCount (:937-939),
+// re-reading the head each pass so entries queued during execution
+// (ScriptsStart under the held script lock queues delay-0 rows
+// without running them inline) process in the same pass when due.
+// The caller holds the map's script lock, as both C++ callers do
+// (ScriptsStart :65-70, Map::Update Map.cpp:884-888); the queue
+// mutex is never held across command execution, so a command that
+// starts scripts re-enters queueScriptActions safely. A due entry
+// for a deferred command stops the scan with the entry (and
+// everything behind it) left queued and counted.
 func (s *Server) scriptsProcess(ctx context.Context, mapID, instanceID uint32) {
+	if s == nil {
+		return
+	}
+	key := instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
+	for {
+		s.mapScriptsMu.Lock()
+		sched := s.mapScriptSchedules[key]
+		if sched == nil || len(sched.queue) == 0 || sched.queue[0].due > time.Now().Unix() {
+			s.mapScriptsMu.Unlock()
+			return
+		}
+		entry := sched.queue[0]
+		s.mapScriptsMu.Unlock()
+		if scriptCommandDeferred(entry.action.script.command) {
+			return
+		}
+		s.executeScriptCommand(ctx, mapID, instanceID, entry.action)
+		s.mapScriptsMu.Lock()
+		if sched := s.mapScriptSchedules[key]; sched != nil {
+			for i, queued := range sched.queue {
+				if queued.seq == entry.seq {
+					sched.queue = append(sched.queue[:i], sched.queue[i+1:]...)
+					s.scheduledScriptsCount--
+					break
+				}
+			}
+		}
+		s.mapScriptsMu.Unlock()
+	}
+}
+
+// updateMapScripts is the Map::Update scripts tick (Map.cpp:
+// 884-888) for every map schedule: a non-empty queue takes the
+// script lock, processes due entries, and releases it. C++ runs
+// this per map inside Map::Update; Go maps share one world tick, so
+// cross-map order is unspecified (schedules are independent). A
+// schedule whose lock is already held (an immediate ScriptsStart
+// pass in flight on another goroutine) is skipped this tick — the
+// holder's pass already drains everything due.
+func (s *Server) updateMapScripts(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.mapScriptsMu.Lock()
+	var keys []instanceAdmissionKey
+	for key, sched := range s.mapScriptSchedules {
+		if sched != nil && len(sched.queue) > 0 && !sched.lock {
+			sched.lock = true
+			keys = append(keys, key)
+		}
+	}
+	s.mapScriptsMu.Unlock()
+	for _, key := range keys {
+		s.scriptsProcess(ctx, key.MapID, key.InstanceID)
+		s.releaseScriptLock(key.MapID, key.InstanceID)
+	}
+}
+
+// resolveScriptPlayer is Map::GetPlayer (Map.cpp:4380-4383):
+// ObjectAccessor::GetPlayer(map, guid), map-scoped — a player who
+// left the map/instance does not resolve.
+func (s *Server) resolveScriptPlayer(mapID, instanceID uint32, guid uint64) *session {
+	sess := s.findSessionByGUID(guid)
+	if sess == nil || sess.player == nil || sess.player.Map != mapID || sess.player.InstanceID != instanceID {
+		return nil
+	}
+	return sess
+}
+
+// resolveScriptGameObject is Map::GetGameObject (Map.cpp:4423-4426)
+// over the Go GO registry, with the strip-353 static-spawn
+// materialization fallback (findScriptGameObject): an unloaded
+// static GO resolves here where C++ only sees grid-loaded objects.
+func (s *Server) resolveScriptGameObject(mapID, instanceID uint32, guid uint64) *dynamicGameObjectState {
+	if st := s.gameObjectState(mapID, instanceID, guid); st != nil {
+		return st
+	}
+	stripped := guid & 0xFFFFFFFFFFFF
+	if st := s.gameObjectState(mapID, instanceID, stripped); st != nil {
+		return st
+	}
+	return s.materializeStaticGameObjectState(mapID, instanceID, stripped)
+}
+
+// resolveScriptSource is the source GUID switch (MapScripts.cpp:
+// 325-358). The Item/Container arm resolves through the owner
+// player captured at queue time (GetPlayer(ownerGUID) then
+// Player::GetItemByGuid, Player.cpp:9994-10024 — the debugItemRow
+// inventory join); every other high guid shares the target switch.
+func (s *Server) resolveScriptSource(ctx context.Context, mapID, instanceID uint32, action scriptAction, info *scriptInfo) *scriptObject {
+	if action.sourceGUID == 0 {
+		return nil
+	}
+	if uint16(action.sourceGUID>>48) == highGuidItem {
+		player := s.resolveScriptPlayer(mapID, instanceID, action.ownerGUID)
+		if player == nil {
+			return nil
+		}
+		row, ok := player.debugItemRow(ctx, uint32(action.sourceGUID))
+		if !ok {
+			return nil
+		}
+		obj := scriptItemObject(action.sourceGUID, action.ownerGUID, row.entry)
+		if data, err := player.loadItemQueryData(ctx, row.entry); err == nil && data.ContainerSlots > 0 {
+			obj.typeID = scriptTypeIDContainer
+		}
+		return obj
+	}
+	return s.resolveScriptWorldObject(ctx, mapID, instanceID, action.sourceGUID, true, info)
+}
+
+// resolveScriptTarget is the target GUID switch (MapScripts.cpp:
+// 362-393): no Item arm, so an item (or dynamic-object) target
+// takes the unsupported-high-guid error.
+func (s *Server) resolveScriptTarget(ctx context.Context, mapID, instanceID uint32, action scriptAction, info *scriptInfo) *scriptObject {
+	if action.targetGUID == 0 {
+		return nil
+	}
+	return s.resolveScriptWorldObject(ctx, mapID, instanceID, action.targetGUID, false, info)
+}
+
+// resolveScriptWorldObject is the shared high-guid dispatch:
+// Unit/Vehicle GetCreature (findCreatureMotionStrict, the exact-key
+// non-pet store), Pet GetPet (findPetMotion), Player GetPlayer,
+// Transport/GameObject GetGameObject, Corpse GetCorpse (the
+// corpseOwnerLow + loadCorpseObject model of mapWorldObject;
+// offline owners do not resolve), Mo_Transport GetTransport
+// (Map.cpp:4433-4440 — a transport spawn with no live GO state
+// resolves as a gameobject-typed object without state, so the
+// _GetScriptGameObject* helpers still reject it).
+func (s *Server) resolveScriptWorldObject(ctx context.Context, mapID, instanceID uint32, guid uint64, isSource bool, info *scriptInfo) *scriptObject {
+	switch uint16(guid >> 48) {
+	case highGuidUnit, highGuidVehicle:
+		return scriptCreatureObject(s.findCreatureMotionStrict(mapID, instanceID, guid))
+	case highGuidPet:
+		return scriptCreatureObject(s.findPetMotion(mapID, instanceID, guid))
+	case highGuidPlayer:
+		return scriptPlayerObject(s.resolveScriptPlayer(mapID, instanceID, guid))
+	case highGuidTransport, highGuidGameObject:
+		return scriptGameObjectObject(s.resolveScriptGameObject(mapID, instanceID, guid))
+	case highGuidCorpse:
+		ownerGUID, ok := s.corpseOwnerLow(mapID, instanceID, uint32(guid&0xFFFFFFFF))
+		if !ok {
+			return nil
+		}
+		sess := s.findSessionByGUID(ownerGUID)
+		if sess == nil {
+			return nil
+		}
+		corpse, ok := sess.loadCorpseObject(ctx)
+		if !ok || corpse.MapID != mapID || corpse.InstanceID != instanceID {
+			return nil
+		}
+		return &scriptObject{typeID: scriptTypeIDCorpse, guid: guid, mapID: mapID, instanceID: instanceID}
+	case highGuidMoTransport:
+		if st := s.resolveScriptGameObject(mapID, instanceID, guid); st != nil {
+			return scriptGameObjectObject(st)
+		}
+		if spawn, ok := s.transportSpawnForGUID(guid); ok && spawn.Map == mapID {
+			return &scriptObject{typeID: scriptTypeIDGameObject, guid: guid, entry: spawn.Entry, mapID: mapID, instanceID: instanceID}
+		}
+		return nil
+	default:
+		log.Printf("scripts: %s %s with unsupported high guid %d.", info.debugInfo(), scriptObjectSide(isSource), guid)
+		return nil
+	}
+}
+
+// executeScriptCommand resolves source/target (MapScripts.cpp:
+// 324-393, for every command including unknown ones) and runs the
+// command switch arm. Deferred commands never reach here — the
+// due-scan stops first; anything else unlisted is the C++ default
+// arm (:932-934), which PLAY_ANIMKIT (36, no case) also takes.
+func (s *Server) executeScriptCommand(ctx context.Context, mapID, instanceID uint32, action scriptAction) {
+	info := &action.script
+	source := s.resolveScriptSource(ctx, mapID, instanceID, action, info)
+	target := s.resolveScriptTarget(ctx, mapID, instanceID, action, info)
+	switch info.command {
+	case scriptCommandTalk:
+		s.scriptCommandTalk(ctx, source, target, info)
+	case scriptCommandEmote:
+		s.scriptCommandEmote(source, target, info)
+	case scriptCommandFieldSet:
+		s.scriptCommandFieldSet(source, target, info)
+	case scriptCommandMoveTo:
+		s.scriptCommandMoveTo(ctx, source, target, info)
+	case scriptCommandFlagSet:
+		s.scriptCommandFlagToggle(source, target, info, true)
+	case scriptCommandFlagRemove:
+		s.scriptCommandFlagToggle(source, target, info, false)
+	case scriptCommandTeleportTo:
+		s.scriptCommandTeleportTo(ctx, source, target, info)
+	default:
+		log.Printf("scripts: Unknown script command %s.", info.debugInfo())
+	}
+}
+
+// scriptCommandTalk is SCRIPT_COMMAND_TALK (MapScripts.cpp:
+// 395-444): ChatType (datalong) above CHAT_TYPE_BOSS_WHISPER is an
+// error; Flags (datalong2) SF_TALK_USE_PLAYER selects the player
+// helper, otherwise the creature helper; TextID is dataint. The
+// helper result is always a unit, so the C++ ToUnit re-check
+// (:412-417) cannot fire.
+func (s *Server) scriptCommandTalk(ctx context.Context, source, target *scriptObject, info *scriptInfo) {
+	chatType := info.nData[0]
+	if chatType > scriptChatBossWhisper {
+		log.Printf("scripts: %s invalid chat type (%d) specified, skipping.", info.debugInfo(), chatType)
+		return
+	}
+	textID := uint32(info.dataInt())
+	var targetGUID uint64
+	if target != nil {
+		targetGUID = target.guid
+	}
+	if info.nData[1]&sfTalkUsePlayer != 0 {
+		if sess := getScriptPlayerSourceOrTarget(source, target, info); sess != nil {
+			s.scriptPlayerTalk(ctx, sess, chatType, textID, target, targetGUID, info)
+		}
+		return
+	}
+	if motion := getScriptCreatureSourceOrTarget(source, target, info, false); motion != nil {
+		s.scriptCreatureTalk(ctx, motion, chatType, textID, target, targetGUID, info)
+	}
+}
+
+// scriptCreatureTalk is Unit::Say/Yell/TextEmote/Whisper(uint32
+// textId) (Unit.cpp:14088-14119) for a creature source: monster
+// chat types, broadcast_text row language, per-recipient localized
+// text, listen-range fan-out (unitTalkFanout); whisper is
+// LANG_UNIVERSAL direct to the player target. The whisper
+// non-player check runs before the text lookup, as in C++.
+func (s *Server) scriptCreatureTalk(ctx context.Context, motion *creatureMotion, chatType, textID uint32, target *scriptObject, targetGUID uint64, info *scriptInfo) {
+	if chatType == scriptChatWhisper || chatType == scriptChatBossWhisper {
+		if target == nil || target.sess == nil {
+			log.Printf("scripts: %s attempt to whisper to non-player unit, skipping.", info.debugInfo())
+			return
+		}
+	}
+	row, ok := s.lookupBroadcastText(ctx, textID)
+	if !ok {
+		return
+	}
+	s.motionMu.Lock()
+	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+	x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
+	name, entry, reach, gender := motion.Name, motion.Entry, float64(motion.CombatReach), motion.DisplayGender
+	s.motionMu.Unlock()
+	switch chatType {
+	case scriptChatSay, scriptChatYell, scriptChatTextEmote, scriptChatBossEmote:
+		wireType := uint8(0x0C) // CHAT_MSG_MONSTER_SAY
+		listenRange := s.Config.ChatListenRangeSay
+		switch chatType {
+		case scriptChatYell:
+			wireType, listenRange = 0x0E, s.Config.ChatListenRangeYell // CHAT_MSG_MONSTER_YELL
+		case scriptChatTextEmote:
+			wireType, listenRange = 0x10, s.Config.ChatListenRangeTextEmote // CHAT_MSG_MONSTER_EMOTE
+		case scriptChatBossEmote:
+			wireType, listenRange = 0x29, s.Config.ChatListenRangeTextEmote // CHAT_MSG_RAID_BOSS_EMOTE
+		}
+		s.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), mapID, instanceID, x, y, z, phase, listenRange, reach, func(locale uint8) []byte {
+			receiverName, writeReceiverName := s.monsterChatReceiver(ctx, mapID, instanceID, targetGUID, locale)
+			return protocol.BuildMonsterChatMessageTo(wireType, row.language, guid, s.creatureNameForLocale(ctx, entry, name, locale), targetGUID, receiverName, writeReceiverName, s.broadcastTextGetText(ctx, textID, row, locale, gender))
+		})
+	case scriptChatWhisper, scriptChatBossWhisper:
+		receiver := target.sess
+		wireType := uint8(0x0F) // CHAT_MSG_MONSTER_WHISPER
+		if chatType == scriptChatBossWhisper {
+			wireType = 0x2A // CHAT_MSG_RAID_BOSS_WHISPER
+		}
+		packet := protocol.BuildMonsterChatMessageTo(wireType, languageUniversal, guid, s.creatureNameForLocale(ctx, entry, name, receiver.locale), targetGUID, "", false, s.broadcastTextGetText(ctx, textID, row, receiver.locale, gender))
+		_ = receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
+	}
+}
+
+// scriptPlayerTalk is the Player::Say/Yell/TextEmote/Whisper(uint32
+// textId) overrides (Player.cpp:20985-21019, 21056-21069) for a
+// player source: plain chat types (the boss flags are ignored by
+// the overrides), chat tag 0 and no GM-message opcode (the
+// BroadcastTextBuilder leg, ChatTextBuilder.cpp:25-29), whisper
+// direct to the target with no inform copy.
+func (s *Server) scriptPlayerTalk(ctx context.Context, sess *session, chatType, textID uint32, target *scriptObject, targetGUID uint64, info *scriptInfo) {
+	if sess.player == nil {
+		return
+	}
+	if chatType == scriptChatWhisper || chatType == scriptChatBossWhisper {
+		if target == nil || target.sess == nil {
+			log.Printf("scripts: %s attempt to whisper to non-player unit, skipping.", info.debugInfo())
+			return
+		}
+	}
+	row, ok := s.lookupBroadcastText(ctx, textID)
+	if !ok {
+		return
+	}
+	gender := sess.player.Gender
+	if sess.player.DisplayGenderKnown {
+		gender = sess.player.DisplayGender
+	}
+	switch chatType {
+	case scriptChatSay, scriptChatYell, scriptChatTextEmote, scriptChatBossEmote:
+		wireType := uint8(chatSay)
+		listenRange := s.Config.ChatListenRangeSay
+		switch chatType {
+		case scriptChatYell:
+			wireType, listenRange = chatYell, s.Config.ChatListenRangeYell
+		case scriptChatTextEmote, scriptChatBossEmote:
+			wireType, listenRange = chatEmote, s.Config.ChatListenRangeTextEmote
+		}
+		s.unitTalkFanout(uint16(protocol.OpcodeSMSG_MESSAGECHAT), sess.player.Map, sess.player.InstanceID, sess.player.X, sess.player.Y, sess.player.Z, sess.currentPlayerPhaseMask(), listenRange, float64(sess.player.CombatReach), func(locale uint8) []byte {
+			return protocol.BuildChatMessageWithOptions(wireType, row.language, sess.player.GUID, targetGUID, s.broadcastTextGetText(ctx, textID, row, locale, gender), "", false, "", 0)
+		})
+	case scriptChatWhisper, scriptChatBossWhisper:
+		receiver := target.sess
+		packet := protocol.BuildChatMessageWithOptions(chatWhisper, languageUniversal, sess.player.GUID, targetGUID, s.broadcastTextGetText(ctx, textID, row, receiver.locale, gender), "", false, "", 0)
+		_ = receiver.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), packet, true)
+	}
+}
+
+// scriptCreatureSetField is Creature::SetUInt32Value over the
+// motion indexed-value backend (lua_values.go): a slot Go models
+// writes through with the values-update broadcast on change; a slot
+// with no backing field is dropped where C++ stores it in the
+// values block (the Lua SetUInt32Value precedent).
+func (s *Server) scriptCreatureSetField(motion *creatureMotion, field, value uint32) {
+	backend := motionIndexedValueBackend(s, motion)
+	fields, changed, ok := backend.write(int(field), func(uint32) uint32 { return value })
+	if ok && changed && len(fields) > 0 {
+		backend.broadcast(fields)
+	}
+}
+
+// scriptCreatureFlagToggle is Creature::SetFlag/RemoveFlag
+// (Object.cpp:804-841) over the same backend, with the no-change
+// pre-read gate the Lua flag bridges use.
+func (s *Server) scriptCreatureFlagToggle(motion *creatureMotion, field, value uint32, set bool) {
+	backend := motionIndexedValueBackend(s, motion)
+	old, ok := backend.read(int(field))
+	if !ok {
+		return
+	}
+	if set && old|value == old {
+		return
+	}
+	if !set && old&^value == old {
+		return
+	}
+	fields, changed, ok := backend.write(int(field), func(current uint32) uint32 {
+		if set {
+			return current | value
+		}
+		return current &^ value
+	})
+	if ok && changed && len(fields) > 0 {
+		backend.broadcast(fields)
+	}
+}
+
+// scriptCommandEmote is SCRIPT_COMMAND_EMOTE (MapScripts.cpp:
+// 446-455): SF_EMOTE_USE_STATE sets UNIT_NPC_EMOTESTATE, otherwise
+// Unit::HandleEmoteCommand fans SMSG_EMOTE to the visibility set
+// (the npcCreatureEmote path, server-side).
+func (s *Server) scriptCommandEmote(source, target *scriptObject, info *scriptInfo) {
+	motion := getScriptCreatureSourceOrTarget(source, target, info, false)
+	if motion == nil {
+		return
+	}
+	emoteID := info.nData[0]
+	if info.nData[1]&sfEmoteUseState != 0 {
+		s.scriptCreatureSetField(motion, unitFieldNPCEmoteState, emoteID)
+		return
+	}
+	s.motionMu.Lock()
+	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
+	x, y, z, phase := motion.X, motion.Y, motion.Z, motion.PhaseMask
+	s.motionMu.Unlock()
+	packet := protocol.NewBuffer(12)
+	packet.WriteU32(emoteID)
+	packet.WriteU64(guid)
+	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_EMOTE), packet.Bytes(), mapID, instanceID, x, y, z, phase)
+}
+
+// scriptFieldValid is the FIELD_SET/FLAG_* field validation
+// (MapScripts.cpp:465,493,507): FieldID must exceed
+// OBJECT_FIELD_ENTRY and stay below GetValuesCount (UNIT_END =
+// creatureValuesCount, Creature.cpp:264).
+func scriptFieldValid(field uint32) bool {
+	return field > objectFieldEntry && field < creatureValuesCount
+}
+
+// scriptCommandFieldSet is SCRIPT_COMMAND_FIELD_SET
+// (MapScripts.cpp:457-469).
+func (s *Server) scriptCommandFieldSet(source, target *scriptObject, info *scriptInfo) {
+	motion := getScriptCreatureSourceOrTarget(source, target, info, false)
+	if motion == nil {
+		return
+	}
+	field, value := info.nData[0], info.nData[1]
+	if !scriptFieldValid(field) {
+		s.motionMu.Lock()
+		guid := motion.GUID
+		s.motionMu.Unlock()
+		log.Printf("scripts: %s wrong field %d (max count: %d) in object (TypeId: %d, %d) specified, skipping.",
+			info.debugInfo(), field, creatureValuesCount, scriptTypeIDUnit, guid)
+		return
+	}
+	s.scriptCreatureSetField(motion, field, value)
+}
+
+// scriptCommandFlagToggle is SCRIPT_COMMAND_FLAG_SET /
+// FLAG_REMOVE (MapScripts.cpp:486-512).
+func (s *Server) scriptCommandFlagToggle(source, target *scriptObject, info *scriptInfo, set bool) {
+	motion := getScriptCreatureSourceOrTarget(source, target, info, false)
+	if motion == nil {
+		return
+	}
+	field, value := info.nData[0], info.nData[1]
+	if !scriptFieldValid(field) {
+		s.motionMu.Lock()
+		guid := motion.GUID
+		s.motionMu.Unlock()
+		log.Printf("scripts: %s wrong field %d (max count: %d) in object %d specified, skipping.",
+			info.debugInfo(), field, creatureValuesCount, guid)
+		return
+	}
+	s.scriptCreatureFlagToggle(motion, field, value, set)
+}
+
+// scriptCommandMoveTo is SCRIPT_COMMAND_MOVE_TO (MapScripts.cpp:
+// 471-484): a nonzero TravelTime (datalong2, milliseconds) derives
+// the spline velocity from GetDistance (exact 3D distance minus
+// combat reach, floored at 0, Object.cpp:1181-1185) and runs
+// Unit::MonsterMoveWithSpeed (Unit.cpp:497-503 — straight-line
+// spline, POINT_MOTION_TYPE id 0); zero travel time NearTeleportTo
+// at the creature's own orientation. The Go point launch carries
+// the PointMovementGenerator blocked-field deferral C++'s Generic
+// generator bypasses, so a rooted/casting creature's move defers
+// instead of launching immediately.
+func (s *Server) scriptCommandMoveTo(ctx context.Context, source, target *scriptObject, info *scriptInfo) {
+	motion := getScriptCreatureSourceOrTarget(source, target, info, false)
+	if motion == nil {
+		return
+	}
+	destX, destY, destZ := info.fData[0], info.fData[1], info.fData[2]
+	if travelTime := info.nData[1]; travelTime != 0 {
+		s.motionMu.Lock()
+		x, y, z, reach := motion.X, motion.Y, motion.Z, motion.CombatReach
+		s.motionMu.Unlock()
+		dist := float32(distance3D(x, y, z, destX, destY, destZ)) - reach
+		if dist < 0 {
+			dist = 0
+		}
+		speed := dist / (float32(travelTime) * 0.001)
+		s.launchCreatureScriptSplineSpeed(motion, destX, destY, destZ, false, movementGeneratorPoint, 0, true, speed, false, animTierNone, false, speed, 0, false)
+		return
+	}
+	s.motionMu.Lock()
+	orientation := motion.Orientation
+	s.motionMu.Unlock()
+	s.creatureNearTeleportTo(ctx, motion, destX, destY, destZ, orientation)
+}
+
+// scriptCommandTeleportTo is SCRIPT_COMMAND_TELEPORT_TO
+// (MapScripts.cpp:514-527): SF_TELEPORT_USE_CREATURE picks the
+// creature helper REVERSED (target first) and NearTeleportTo;
+// otherwise the player helper and Player::TeleportTo(MapID
+// datalong, x, y, z, o).
+func (s *Server) scriptCommandTeleportTo(ctx context.Context, source, target *scriptObject, info *scriptInfo) {
+	destX, destY, destZ, orientation := info.fData[0], info.fData[1], info.fData[2], info.fData[3]
+	if info.nData[1]&sfTeleportUseCreature != 0 {
+		if motion := getScriptCreatureSourceOrTarget(source, target, info, true); motion != nil {
+			s.creatureNearTeleportTo(ctx, motion, destX, destY, destZ, orientation)
+		}
+		return
+	}
+	if sess := getScriptPlayerSourceOrTarget(source, target, info); sess != nil {
+		sess.teleportTo(info.nData[0], destX, destY, destZ, orientation)
+	}
 }
 
 // getScriptPlayerSourceOrTarget mirrors

@@ -194,6 +194,7 @@ type Server struct {
 	mapScriptsMu          sync.Mutex
 	mapScriptSchedules    map[instanceAdmissionKey]*mapScriptSchedule
 	scheduledScriptsCount int
+	scheduledScriptsSeq   uint64
 	characterGUIDMu       sync.Mutex
 	characterGUIDNext     uint64
 	characterGUIDReady    bool
@@ -2072,6 +2073,9 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.pruneBGOfflineHolders(now)
 			s.updateBattlegroundPrematureFinish(now)
 			s.updateInstanceScriptTicks(ctx, diff)
+			// Map::Update's scripts leg (Map.cpp:884-888) runs after
+			// SendObjectUpdates, at the map-update tail.
+			s.updateMapScripts(ctx)
 			s.updateGameEventHooks(ctx)
 			s.updateMapServerEvents(ctx, diff)
 			s.updateWardenSessions(ctx, 100*time.Millisecond)
