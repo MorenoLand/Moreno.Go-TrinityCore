@@ -223,6 +223,12 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 	// Like the arena arm above (MiscHandler.cpp:697-700), the BG arm does not
 	// return: execution continues to the teleport arm below.
 
+	// 4g. Outdoor PvP arm (MiscHandler.cpp:701-703): a zone that takes the
+	// trigger ends the handling.
+	if s.outdoorPvPAreaTrigger(ctx, triggerID) {
+		return true
+	}
+
 	// 5. Teleport trigger
 	// Reference: MiscHandler.cpp:705-779 (areatrigger_teleport)
 	var targetMap int64

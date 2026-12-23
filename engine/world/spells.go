@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -43778,6 +43779,11 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	// Battlefield resurrect queues — not just the leave paths that
 	// already delete the entry (a queued ghost accepting a priest
 	// resurrect, or a GM .unaura, otherwise leaves a stale entry).
+	if auraWasPresent && s.server != nil && s.server.Data != nil {
+		if spell, found, err := s.server.Data.Spell(spellID); err == nil && found && spell.AuraInterruptFlags&auraInterruptFlagImmuneOrLostSelection != 0 && slices.ContainsFunc(spell.Effects[:], func(effect wotlk.SpellEffect) bool { return effect.Aura == spellAuraEffectImmunity }) {
+			s.outdoorPvPDropFlag(context.Background(), spellID)
+		}
+	}
 	if auraWasPresent && spellID == 2584 && s.server != nil {
 		s.server.spiritWaveMu.Lock()
 		delete(s.server.spiritReviveQueue, s.playerGUID)

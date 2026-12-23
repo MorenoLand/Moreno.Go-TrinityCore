@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -40,11 +41,15 @@ type outdoorPvPZone interface {
 	update(ctx context.Context, diff uint32, present [][]outdoorPvPVisitor) bool
 	worldStates() [][2]int32
 	playerKill(ctx context.Context, killer, victim *session)
+	areaTrigger(ctx context.Context, sess *session, triggerID uint32) bool
+	dropFlag(ctx context.Context, sess *session, spellID uint32) bool
+	customSpell(ctx context.Context, sess *session, spellID uint32, object *dynamicGameObjectState, active bool) bool
 }
 
 // outdoorPvPPoint is the virtual surface of OPvPCapturePoint.
 type outdoorPvPPoint interface {
 	base() *capturePoint
+	canUpdate() bool
 	changeState(ctx context.Context)
 	worldStates() [][2]int32
 }
@@ -93,9 +98,13 @@ func (z *outdoorPvP) base() *outdoorPvP { return z }
 
 func (p *capturePoint) base() *capturePoint { return p }
 
+func (p *capturePoint) canUpdate() bool { return true }
+
 // outdoorPvPScripts maps outdoorpvp_template.ScriptName to its zone (OutdoorPvPScriptLoader.cpp).
 var outdoorPvPScripts = map[string]func(*outdoorPvPManager) outdoorPvPZone{
 	"outdoorpvp_hp": newHellfirePvP,
+	"outdoorpvp_tf": newTerokkarPvP,
+	"outdoorpvp_si": newSilithusPvP,
 }
 
 // initOutdoorPvP is OutdoorPvPMgr::InitOutdoorPvP (OutdoorPvPMgr.cpp:52-117). It runs before the first tick and the first login.
@@ -207,6 +216,14 @@ func (m *outdoorPvPManager) setArtKit(object *dynamicGameObjectState, kit uint8)
 
 // spawnObject is ObjectMgr::AddGameObjectData (ObjectMgr.cpp:2275-2320).
 func (m *outdoorPvPManager) spawnObject(ctx context.Context, object outdoorObject) *dynamicGameObjectState {
+	dyn := m.newObject(ctx, object)
+	if dyn != nil {
+		m.server.spawnDynamicGameObject(dyn)
+	}
+	return dyn
+}
+
+func (m *outdoorPvPManager) newObject(ctx context.Context, object outdoorObject) *dynamicGameObjectState {
 	s := m.server
 	tmpl, err := gobjectTemplateByEntry(ctx, s.WorldStore.DB, object.entry)
 	if err != nil || tmpl == nil {
@@ -220,9 +237,7 @@ func (m *outdoorPvPManager) spawnObject(ctx context.Context, object outdoorObjec
 		artKit = 21
 	}
 	low := s.nextDynamicGameObjectLowGUID()
-	dyn := &dynamicGameObjectState{GUID: gameObjectGUID(low, object.entry), LowGUID: low, Entry: object.entry, ScriptName: tmpl.script, Map: object.mapID, X: object.x, Y: object.y, Z: object.z, Orientation: object.o, State: GameObjectStateReady, AnimProgress: 100, ArtKit: artKit, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, Flags: s.gameObjectTemplateAddonFlags(object.entry), Faction: s.gameObjectTemplateAddonFaction(object.entry), Data1: tmpl.data1, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: object.rotation, PhaseMask: 1, IsRuntimeSpawn: true}
-	s.spawnDynamicGameObject(dyn)
-	return dyn
+	return &dynamicGameObjectState{GUID: gameObjectGUID(low, object.entry), LowGUID: low, Entry: object.entry, ScriptName: tmpl.script, Map: object.mapID, X: object.x, Y: object.y, Z: object.z, Orientation: object.o, State: GameObjectStateReady, AnimProgress: 100, ArtKit: artKit, Type: tmpl.goType, DisplayID: tmpl.displayID, Size: size, Flags: s.gameObjectTemplateAddonFlags(object.entry), Faction: s.gameObjectTemplateAddonFaction(object.entry), Data1: tmpl.data1, ParentRotation: [4]float32{0, 0, 0, 1}, LocalRotation: object.rotation, PhaseMask: 1, IsRuntimeSpawn: true}
 }
 
 // newCapturePoint is OPvPCapturePoint::SetCapturePointData (OutdoorPvP.cpp:152-181).
@@ -345,11 +360,22 @@ func (z *outdoorPvP) sendDefenseMessage(ctx context.Context, zoneID, textID uint
 	}
 }
 
+// playerKill, areaTrigger, dropFlag and customSpell are the OutdoorPvP defaults (OutdoorPvP.cpp:510-594).
+func (z *outdoorPvP) playerKill(context.Context, *session, *session) {}
+
+func (z *outdoorPvP) areaTrigger(context.Context, *session, uint32) bool { return false }
+
+func (z *outdoorPvP) dropFlag(context.Context, *session, uint32) bool { return false }
+
+func (z *outdoorPvP) customSpell(_ context.Context, _ *session, _ uint32, _ *dynamicGameObjectState, active bool) bool {
+	return active && len(z.points) != 0
+}
+
 // updatePoints is OutdoorPvP::Update (OutdoorPvP.cpp:285-294).
 func (z *outdoorPvP) updatePoints(ctx context.Context, diff uint32, present [][]outdoorPvPVisitor) bool {
 	changed := false
 	for i, point := range z.points {
-		if point.base().update(present[i], diff) {
+		if point.canUpdate() && point.base().update(present[i], diff) {
 			point.changeState(ctx)
 			changed = true
 		}
@@ -552,6 +578,42 @@ func (s *Server) handleOutdoorPvPKill(ctx context.Context, killer, victim *sessi
 			}
 		}
 	})
+}
+
+// outdoorPvPAreaTrigger is the GetOutdoorPvP()->HandleAreaTrigger arm of MiscHandler.cpp:701-703.
+func (s *session) outdoorPvPAreaTrigger(ctx context.Context, triggerID uint32) (handled bool) {
+	if zone := s.server.outdoorPvP.zoneFor(s.player.Zone); zone != nil {
+		s.server.outdoorPvP.apply(func() { handled = zone.areaTrigger(ctx, s, triggerID) })
+	}
+	return handled
+}
+
+// outdoorPvPDropFlag is OutdoorPvPMgr::HandleDropFlag, reached from the flag-aura removal arm of HandleAuraModEffectImmunity (SpellAuraEffects.cpp:3130-3139).
+func (s *session) outdoorPvPDropFlag(ctx context.Context, spellID uint32) {
+	m := s.server.outdoorPvP
+	if m == nil || s.player == nil || s.bgData.InstanceID != 0 {
+		return
+	}
+	m.apply(func() {
+		for _, zone := range m.zones {
+			if zone.dropFlag(ctx, s, spellID) {
+				return
+			}
+		}
+	})
+}
+
+// outdoorPvPCustomSpell is OutdoorPvPMgr::HandleCustomSpell (OutdoorPvPMgr.cpp:169-178).
+func (s *session) outdoorPvPCustomSpell(ctx context.Context, spellID uint32, object *dynamicGameObjectState) (handled bool) {
+	m := s.server.outdoorPvP
+	if m == nil {
+		return false
+	}
+	active := s.isOutdoorPvPActive()
+	m.apply(func() {
+		handled = slices.ContainsFunc(m.zones, func(zone outdoorPvPZone) bool { return zone.customSpell(ctx, s, spellID, object, active) })
+	})
+	return handled
 }
 
 // outdoorPvPWorldStates is the FillInitialWorldStates leg of Player::SendInitWorldStates; nil keeps the zone's default block.

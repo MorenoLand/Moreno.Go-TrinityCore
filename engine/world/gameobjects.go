@@ -4,7 +4,6 @@ import (
 	"context"
 	"math"
 	"math/rand"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1262,7 +1261,7 @@ func (s *session) useGooberGameObject(ctx context.Context, guid uint64, entry ui
 	// (smartActionCastGO), which exempts the unit-only CheckCast arms for a
 	// non-unit caster; the deferred-fire rebuild leg covers cast-time
 	// goober spells via syntheticGOMotion.
-	if tpl.spellID != 0 && s.admitUseTailSpell(tpl.spellID, entry, goState.Type) {
+	if tpl.spellID != 0 && s.admitUseTailSpell(ctx, tpl.spellID, goState) {
 		if motion := s.server.syntheticGOMotion(goState.Map, goState.InstanceID, guid); motion != nil {
 			s.server.castCreatureSpell(ctx, motion, tpl.spellID, s.playerGUID)
 		}
@@ -1271,48 +1270,30 @@ func (s *session) useGooberGameObject(ctx context.Context, guid uint64, entry ui
 }
 
 // admitUseTailSpell mirrors the GameObject::Use tail (GameObject.cpp:2078-2097):
-// a use-tail spellId with no DBC entry is offered to the OutdoorPvP manager
-// first; a handled spell returns without casting, an unhandled one logs the
-// unknown-spell error and returns. Known spells proceed to the cast. The
-// known-spell HandleCustomSpell call (GameObject.cpp:2089) is not wired: its
-// result is discarded, and the registered zones do nothing with the spell
-// (see handleOutdoorPvPCustomSpell). A store error
-// is permissive (the cast path no-ops on unknown spells by itself), matching
-// the terrain.go convention.
-func (s *session) admitUseTailSpell(spellID uint32, entry uint32, goType uint8) bool {
-	if s == nil || s.server == nil || s.server.Data == nil {
+// the spell is offered to the outdoor PvP zones first. A spell with no DBC entry
+// is never cast, and an unclaimed one logs the unknown-spell error; a known spell
+// is cast whether or not a zone claims it. A store error is permissive (the cast
+// path no-ops on unknown spells by itself), matching the terrain.go convention.
+func (s *session) admitUseTailSpell(ctx context.Context, spellID uint32, goState *dynamicGameObjectState) bool {
+	if s == nil || s.server == nil {
+		return true
+	}
+	handled := s.outdoorPvPCustomSpell(ctx, spellID, goState)
+	if s.server.Data == nil {
 		return true
 	}
 	_, known, err := s.server.Data.Spell(spellID)
 	if err != nil || known {
 		return true
 	}
-	if s.server.handleOutdoorPvPCustomSpell(s, spellID, entry) {
-		if s.server.Logger != nil {
-			s.server.Logger.Debug("non-dbc spell was handled by OutdoorPvP", "spellID", spellID)
-		}
-		return false
-	}
 	if s.server.Logger != nil {
-		s.server.Logger.Error("unknown spell id at use action for gameobject", "spellID", spellID, "entry", entry, "goType", goType)
+		if handled {
+			s.server.Logger.Debug("non-dbc spell was handled by OutdoorPvP", "spellID", spellID)
+		} else {
+			s.server.Logger.Error("unknown spell id at use action for gameobject", "spellID", spellID, "entry", goState.Entry, "goType", goState.Type)
+		}
 	}
 	return false
-}
-
-// handleOutdoorPvPCustomSpell mirrors OutdoorPvPMgr::HandleCustomSpell
-// (OutdoorPvPMgr.cpp:169-178) through OutdoorPvP::HandleCustomSpell
-// (OutdoorPvP.cpp:502-508) to OPvPCapturePoint::HandleCustomSpell
-// (OutdoorPvP.cpp:511-516): the manager iterates its zones, each zone its
-// capture points, and the base capture-point leg claims the spell iff the
-// player is outdoor-PvP-active (Player.cpp:7323: alive, visible, PvP-flagged,
-// not flying). Two zone overrides exist — OPvPCapturePointNA Halaa taxi
-// spells (OutdoorPvPNA.cpp:396, 32075/32059) and OutdoorPvPSI silithyst
-// (OutdoorPvPSI.cpp:228, 29518) — and neither zone is registered in Go yet.
-func (s *Server) handleOutdoorPvPCustomSpell(sess *session, spellID uint32, goEntry uint32) bool {
-	if s.outdoorPvP == nil || !sess.isOutdoorPvPActive() {
-		return false
-	}
-	return slices.ContainsFunc(s.outdoorPvP.zones, func(zone outdoorPvPZone) bool { return len(zone.base().points) != 0 })
 }
 
 // gameObjectInteractionDistance mirrors GameObject::GetInteractionDistance
@@ -1843,7 +1824,7 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 			goState.UseCount = 0
 		}
 		s.server.objectsMu.Unlock()
-		if tpl[0] != 0 && s.admitUseTailSpell(tpl[0], entry, goState.Type) { // spellcaster.spellId (data0)
+		if tpl[0] != 0 && s.admitUseTailSpell(ctx, tpl[0], goState) { // spellcaster.spellId (data0)
 			// Use() tail: spellCaster defaults to the user and triggered
 			// stays false (GameObject.cpp:1487,2092), so the user casts
 			// on themselves non-triggered — CheckCast/GCD/cost apply.
@@ -1883,7 +1864,7 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 			spellID = 61994 // Ritual of Summoning
 		}
 		// Use() tail, triggered=false: non-triggered self-cast.
-		if s.admitUseTailSpell(spellID, entry, goState.Type) {
+		if s.admitUseTailSpell(ctx, spellID, goState) {
 			s.castPlayerSpellNormal(ctx, spellID, s.playerGUID, nil)
 		}
 
@@ -2182,7 +2163,7 @@ func (s *session) useSummoningRitual(ctx context.Context, goState *dynamicGameOb
 		goState.UseCount = 0 // persistent reset zeroes m_usetimes (GameObject.cpp:1896)
 		srv.objectsMu.Unlock()
 	}
-	if spellID != 0 && s.admitUseTailSpell(spellID, entry, goState.Type) {
+	if spellID != 0 && s.admitUseTailSpell(ctx, spellID, goState) {
 		// spellCaster->CastSpell(user, spellId, triggered): triggered is
 		// set only by an animSpell or the 62330->61993 replacement
 		// (GameObject.cpp:1843-1862); otherwise the final cast is
