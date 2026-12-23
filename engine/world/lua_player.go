@@ -2704,19 +2704,14 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		for _, known := range state.Spells {
-			if known.ID == spell && known.Active && !known.Disabled {
-				return []any{true}, nil
-			}
-		}
-		return []any{false}, nil
+		return []any{playerHasSpell(state, spell)}, nil
 	}
 	methods["HasDiscoveredAllSpells"] = func(_ context.Context, args []any) ([]any, error) {
 		spell, err := luaUint32Arg(args, 0)
 		if err != nil {
 			return nil, err
 		}
-		return []any{hasDiscoveredAllSpells(state, spell)}, nil
+		return []any{s.hasDiscoveredAllSpells(spell)}, nil
 	}
 	// HasDiscoveredAnySpell is HasDiscoveredAnySpell
 	// (SkillDiscovery.cpp:210-222), the first-time gate of the
@@ -2726,7 +2721,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if err != nil {
 			return nil, err
 		}
-		return []any{hasDiscoveredAnySpell(state, spell)}, nil
+		return []any{s.hasDiscoveredAnySpell(spell)}, nil
 	}
 	// GetExplicitDiscoverySpell is GetExplicitDiscoverySpell
 	// (SkillDiscovery.cpp:158-193), the weighted roll over the

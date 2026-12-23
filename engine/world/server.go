@@ -312,6 +312,7 @@ type Server struct {
 	smartTimedActionLists     map[int32][]*smartScriptRow          // smart_scripts source_type-9 rows by list id, guarded by smartScriptsMu (smart_ai.go)
 	smartConditions           map[smartConditionKey][]conditionRow // smart event conditions, guarded by smartScriptsMu
 	smartScriptsLoaded        bool
+	skillDiscovery            atomic.Pointer[map[int32][]skillDiscoveryEntry]
 	arenaMu                   sync.RWMutex
 	arenaState                map[uint64]*arenaBattlegroundState
 	arenaTickLast             time.Time
@@ -1395,6 +1396,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadQuestPools(ctx)
 	s.initOutdoorPvP(ctx)
 	s.loadSmartScripts(ctx)
+	s.loadSkillDiscovery(ctx)
 	s.initializeMailState(ctx)
 	s.seedItemGUID(ctx)
 	s.seedPetNumber(ctx)

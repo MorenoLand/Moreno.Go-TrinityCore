@@ -2323,7 +2323,7 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 			// gathering_skill_gain) — the always-hit per-mill roll, the
 			// step+cap arms, the skill update broadcast, and the
 			// reach-skill-level criterion set.
-			s.updateSkillPro(ctx, skillFishing, 100*10, skillGainGathering)
+			s.updateSkillPro(ctx, skillFishing, 100*10, s.server.Config.SkillGainGathering)
 		}
 	}
 	poolEntry, poolGUID, poolFound := s.fishingHoleEntryNearby(ctx, goState)

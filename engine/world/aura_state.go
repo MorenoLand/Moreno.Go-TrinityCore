@@ -454,9 +454,13 @@ func (s *session) updateCombatSkills(ctx context.Context, victimLevel uint32, at
 	if rand.IntN(1000)+1 > int(chance*10) {
 		return
 	}
+	step := s.server.Config.SkillGainWeapon
+	if defense {
+		step = s.server.Config.SkillGainDefense
+	}
 	gained := false
 	for _, skillID := range skillIDs {
-		if s.updateSkillPro(ctx, skillID, 1000, 1) {
+		if s.updateSkillPro(ctx, skillID, 1000, step) {
 			gained = true
 		}
 	}

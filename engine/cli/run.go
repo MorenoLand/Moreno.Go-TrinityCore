@@ -72,6 +72,9 @@ func Run(kind *service.Kind) int {
 	} else {
 		logger.Warn("no configuration file found, using built-in defaults")
 	}
+	for _, bad := range c.BadValues {
+		logger.Error("bad configuration value, using the default instead", "error", bad)
+	}
 	if len(c.UnrecognizedKeys) > 0 {
 		logger.Warn("configuration contains unrecognized or unmapped keys", "unmapped_count", len(c.UnrecognizedKeys))
 	}
@@ -152,6 +155,9 @@ func RunCombined() int {
 		logger.Info("using configuration file", "path", selectedConfig)
 	} else {
 		logger.Warn("no configuration file found, using built-in defaults")
+	}
+	for _, bad := range c.BadValues {
+		logger.Error("bad configuration value, using the default instead", "error", bad)
 	}
 	if len(c.UnrecognizedKeys) > 0 {
 		logger.Warn("configuration contains unrecognized or unmapped keys", "unmapped_count", len(c.UnrecognizedKeys))

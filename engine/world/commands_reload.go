@@ -256,6 +256,9 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 	if arm.table == "smart_scripts" {
 		s.server.reloadSmartScripts(ctx)
 	}
+	if arm.table == "skill_discovery_template" {
+		s.server.loadSkillDiscovery(ctx)
+	}
 	if arm.table == "conditions" {
 		s.server.reloadSmartConditions(ctx)
 	}

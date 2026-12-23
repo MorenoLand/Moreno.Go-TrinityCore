@@ -966,37 +966,18 @@ func (s *session) spellStartAmmoData(ctx context.Context, flags uint32) *protoco
 	return s.spellGoAmmoData(ctx)
 }
 
-// Gather-skill config defaults from worldserver.conf (World.cpp:1067-1082):
-// SkillChance.{Orange,Yellow,Green,Grey}, SkillChance.{SkinningSteps,
-// MiningSteps}, and SkillGain.Gathering. SkillChance.Prospecting and
-// SkillChance.Milling default to false (World.cpp:1075-1076), so the
-// prospecting/milling skill-up legs are config-gated off by default,
-// C++-exact.
-const (
-	skillChanceOrange     = 100
-	skillChanceYellow     = 75
-	skillChanceGreen      = 25
-	skillChanceGrey       = 0
-	skillChanceGatherStep = 75
-	skillGainGathering    = 1
-	skillGainCrafting     = 1     // SkillGain.Crafting (World.cpp:1078)
-	skillGainProspecting  = false // SkillChance.Prospecting (World.cpp:1075)
-	skillGainMilling      = false // SkillChance.Milling (World.cpp:1076)
-)
-
 // skillGainChance mirrors the SkillGainChance inline (Player.cpp:5778-5787):
-// the skill-up chance in tenths of a percent from the grey/green/yellow
-// difficulty bands of the gathered node.
-func skillGainChance(skillValue, grayLevel, greenLevel, yellowLevel uint32) int32 {
+// the skill-up chance in tenths of a percent from the configured difficulty bands.
+func (s *Server) skillGainChance(skillValue, grayLevel, greenLevel, yellowLevel uint32) int32 {
 	switch {
 	case skillValue >= grayLevel:
-		return skillChanceGrey * 10
+		return int32(s.Config.SkillChanceGrey * 10)
 	case skillValue >= greenLevel:
-		return skillChanceGreen * 10
+		return int32(s.Config.SkillChanceGreen * 10)
 	case skillValue >= yellowLevel:
-		return skillChanceYellow * 10
+		return int32(s.Config.SkillChanceYellow * 10)
 	default:
-		return skillChanceOrange * 10
+		return int32(s.Config.SkillChanceOrange * 10)
 	}
 }
 
@@ -1061,15 +1042,24 @@ func (s *session) updateGatherSkill(ctx context.Context, skillID, skillValue, re
 	if multiplicator == 0 {
 		multiplicator = 1
 	}
-	chance := skillGainChance(skillValue, redLevel+100, redLevel+50, redLevel+25) * int32(multiplicator)
+	if s == nil || s.server == nil {
+		return false
+	}
+	chance := s.server.skillGainChance(skillValue, redLevel+100, redLevel+50, redLevel+25) * int32(multiplicator)
 	switch skillID {
-	case skillSkinning, skillMining:
-		chance >>= skillValue / skillChanceGatherStep
+	case skillSkinning:
+		if steps := s.server.Config.SkillChanceSkinningSteps; steps != 0 {
+			chance >>= skillValue / steps
+		}
+	case skillMining:
+		if steps := s.server.Config.SkillChanceMiningSteps; steps != 0 {
+			chance >>= skillValue / steps
+		}
 	case skillHerbalism, skillLockpicking, skillJewelcrafting, skillInscription:
 	default:
 		return false
 	}
-	return s.updateSkillPro(ctx, skillID, chance, skillGainGathering)
+	return s.updateSkillPro(ctx, skillID, chance, s.server.Config.SkillGainGathering)
 }
 
 // applySkillStepEffect mirrors Spell::EffectLearnSkill
@@ -1264,8 +1254,8 @@ func (s *session) updateCraftSkill(ctx context.Context, spellID uint32) bool {
 			}
 		}
 		green := (ability.TrivialRankHigh + ability.TrivialRankLow) / 2
-		chance := skillGainChance(skillValue, ability.TrivialRankHigh, green, ability.TrivialRankLow)
-		if !s.updateSkillPro(ctx, ability.SkillLine, chance, skillGainCrafting) {
+		chance := s.server.skillGainChance(skillValue, ability.TrivialRankHigh, green, ability.TrivialRankLow)
+		if !s.updateSkillPro(ctx, ability.SkillLine, chance, s.server.Config.SkillGainCrafting) {
 			return false
 		}
 		return true
@@ -6594,10 +6584,10 @@ func (s *session) handleEffectProspectMilling(ctx context.Context, target protoc
 	// gated by SkillChance.Prospecting / SkillChance.Milling (both false by
 	// default, World.cpp:1075-1076); reqSkillValue is the item template's
 	// RequiredSkillRank.
-	allowSkillGain := skillGainProspecting
+	allowSkillGain := s.server.Config.SkillChanceProspecting
 	gatherSkillID := skillJewelcrafting
 	if effect == spellEffectMilling {
-		allowSkillGain = skillGainMilling
+		allowSkillGain = s.server.Config.SkillChanceMilling
 		gatherSkillID = skillInscription
 	}
 	if allowSkillGain {
@@ -64177,7 +64167,7 @@ func (s *session) handleEffectScriptEffect(ctx context.Context, spellID uint32, 
 		if effIndex != 1 {
 			return
 		}
-		if spellID == 61177 && !hasDiscoveredAnySpell(s.player, spellID) {
+		if spellID == 61177 && !s.hasDiscoveredAnySpell(spellID) {
 			for i := 0; i < 2; i++ {
 				if discovered := s.getExplicitDiscoverySpell(spellID); discovered != 0 {
 					s.learnSpell(ctx, discovered)

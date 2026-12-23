@@ -103,6 +103,19 @@ type Config struct {
 	RateDropItemReferenced                  float64 // CONFIG_RATE_DROP_ITEM_REFERENCED (World.cpp:544, "Rate.Drop.Item.Referenced", default 1)
 	RateDropItemReferencedAmount            float64 // CONFIG_RATE_DROP_ITEM_REFERENCED_AMOUNT (World.cpp:545, "Rate.Drop.Item.ReferencedAmount", default 1)
 	RateDropMoney                           float64 // CONFIG_RATE_DROP_MONEY (World.cpp:546, "Rate.Drop.Money", default 1)
+	RateSkillDiscovery                      float64 // RATE_SKILL_DISCOVERY ("Rate.Skill.Discovery", default 1)
+	SkillChanceOrange                       uint32  // CONFIG_SKILL_CHANCE_ORANGE ("SkillChance.Orange", default 100)
+	SkillChanceYellow                       uint32  // CONFIG_SKILL_CHANCE_YELLOW ("SkillChance.Yellow", default 75)
+	SkillChanceGreen                        uint32  // CONFIG_SKILL_CHANCE_GREEN ("SkillChance.Green", default 25)
+	SkillChanceGrey                         uint32  // CONFIG_SKILL_CHANCE_GREY ("SkillChance.Grey", default 0)
+	SkillChanceMiningSteps                  uint32  // CONFIG_SKILL_CHANCE_MINING_STEPS ("SkillChance.MiningSteps", default 75)
+	SkillChanceSkinningSteps                uint32  // CONFIG_SKILL_CHANCE_SKINNING_STEPS ("SkillChance.SkinningSteps", default 75)
+	SkillChanceProspecting                  bool    // CONFIG_SKILL_PROSPECTING ("SkillChance.Prospecting", default false)
+	SkillChanceMilling                      bool    // CONFIG_SKILL_MILLING ("SkillChance.Milling", default false)
+	SkillGainCrafting                       uint32  // CONFIG_SKILL_GAIN_CRAFTING ("SkillGain.Crafting", default 1)
+	SkillGainDefense                        uint32  // CONFIG_SKILL_GAIN_DEFENSE ("SkillGain.Defense", default 1)
+	SkillGainGathering                      uint32  // CONFIG_SKILL_GAIN_GATHERING ("SkillGain.Gathering", default 1)
+	SkillGainWeapon                         uint32  // CONFIG_SKILL_GAIN_WEAPON ("SkillGain.Weapon", default 1)
 	RateMoveSpeed                           float64 // RATE_MOVESPEED (World.cpp:597, "Rate.MoveSpeed", default 1; scales playerBaseMoveSpeed, World.cpp:603)
 	RateMoveSpeedSet                        bool    // Rate.MoveSpeed was set explicitly (an explicit 0 is kept, World.cpp:598)
 	GMFreezeAuraDuration                    uint32
@@ -297,6 +310,7 @@ type Config struct {
 	// (ms): idle timeout for connections logged into the world.
 	SocketTimeOutTimeActive int
 	UnrecognizedKeys        []string
+	BadValues               []string
 	seenKeys                map[string]struct{}
 
 	CreatureFamilyAssistanceRadius     float64 // CONFIG_CREATURE_FAMILY_ASSISTANCE_RADIUS (World.cpp:1117, default 10.0)
@@ -438,6 +452,16 @@ func Default() Config {
 	c.RateDropItemReferenced = 1
 	c.RateDropItemReferencedAmount = 1
 	c.RateDropMoney = 1
+	c.RateSkillDiscovery = 1
+	c.SkillChanceOrange = 100
+	c.SkillChanceYellow = 75
+	c.SkillChanceGreen = 25
+	c.SkillChanceMiningSteps = 75
+	c.SkillChanceSkinningSteps = 75
+	c.SkillGainCrafting = 1
+	c.SkillGainDefense = 1
+	c.SkillGainGathering = 1
+	c.SkillGainWeapon = 1
 	c.RateMoveSpeed = 1
 	c.GMFreezeAuraDuration = 0
 	c.EnableMmaps = true
@@ -523,7 +547,8 @@ func Load(path string) (Config, error) {
 			continue
 		}
 		if err := c.set(key, value); err != nil {
-			return c, fmt.Errorf("%s:%d: %w", path, line, err)
+			// ConfigMgr::GetValueDefault (Config.cpp:129-135) reports a bad value and keeps the default.
+			c.BadValues = append(c.BadValues, fmt.Sprintf("line %d: %v", line, err))
 		}
 	}
 	if err := s.Err(); err != nil {
@@ -710,6 +735,19 @@ func (c *Config) ApplyEnv() {
 	values["MORENOCORE_RATE_DROP_ITEM_REFERENCED"] = "Rate.Drop.Item.Referenced"
 	values["MORENOCORE_RATE_DROP_ITEM_REFERENCED_AMOUNT"] = "Rate.Drop.Item.ReferencedAmount"
 	values["MORENOCORE_RATE_DROP_MONEY"] = "Rate.Drop.Money"
+	values["MORENOCORE_RATE_SKILL_DISCOVERY"] = "Rate.Skill.Discovery"
+	values["MORENOCORE_SKILL_CHANCE_ORANGE"] = "SkillChance.Orange"
+	values["MORENOCORE_SKILL_CHANCE_YELLOW"] = "SkillChance.Yellow"
+	values["MORENOCORE_SKILL_CHANCE_GREEN"] = "SkillChance.Green"
+	values["MORENOCORE_SKILL_CHANCE_GREY"] = "SkillChance.Grey"
+	values["MORENOCORE_SKILL_CHANCE_MINING_STEPS"] = "SkillChance.MiningSteps"
+	values["MORENOCORE_SKILL_CHANCE_SKINNING_STEPS"] = "SkillChance.SkinningSteps"
+	values["MORENOCORE_SKILL_CHANCE_PROSPECTING"] = "SkillChance.Prospecting"
+	values["MORENOCORE_SKILL_CHANCE_MILLING"] = "SkillChance.Milling"
+	values["MORENOCORE_SKILL_GAIN_CRAFTING"] = "SkillGain.Crafting"
+	values["MORENOCORE_SKILL_GAIN_DEFENSE"] = "SkillGain.Defense"
+	values["MORENOCORE_SKILL_GAIN_GATHERING"] = "SkillGain.Gathering"
+	values["MORENOCORE_SKILL_GAIN_WEAPON"] = "SkillGain.Weapon"
 	values["MORENOCORE_RATE_REPAIRCOST"] = "Rate.RepairCost"
 	values["MORENOCORE_GM_FREEZE_AURA_DURATION"] = "GM.FreezeAuraDuration"
 	values["MORENOCORE_ENABLE_MMAPS"] = "EnableMmaps"
@@ -1281,6 +1319,32 @@ func (c *Config) set(key, value string) error {
 		return setFloat64(&c.RateDropItemReferencedAmount, key, value)
 	case "Rate.Drop.Money":
 		return setFloat64(&c.RateDropMoney, key, value)
+	case "Rate.Skill.Discovery":
+		return setFloat64(&c.RateSkillDiscovery, key, value)
+	case "SkillChance.Orange":
+		return setUint32(&c.SkillChanceOrange, key, value)
+	case "SkillChance.Yellow":
+		return setUint32(&c.SkillChanceYellow, key, value)
+	case "SkillChance.Green":
+		return setUint32(&c.SkillChanceGreen, key, value)
+	case "SkillChance.Grey":
+		return setUint32(&c.SkillChanceGrey, key, value)
+	case "SkillChance.MiningSteps":
+		return setUint32(&c.SkillChanceMiningSteps, key, value)
+	case "SkillChance.SkinningSteps":
+		return setUint32(&c.SkillChanceSkinningSteps, key, value)
+	case "SkillChance.Prospecting":
+		return setBool(&c.SkillChanceProspecting, key, value)
+	case "SkillChance.Milling":
+		return setBool(&c.SkillChanceMilling, key, value)
+	case "SkillGain.Crafting":
+		return setUint32(&c.SkillGainCrafting, key, value)
+	case "SkillGain.Defense":
+		return setUint32(&c.SkillGainDefense, key, value)
+	case "SkillGain.Gathering":
+		return setUint32(&c.SkillGainGathering, key, value)
+	case "SkillGain.Weapon":
+		return setUint32(&c.SkillGainWeapon, key, value)
 	case "Rate.MoveSpeed":
 		// World.cpp:597-602: Rate.MoveSpeed < 0 becomes 1.
 		if err := setFloat64(&c.RateMoveSpeed, key, value); err != nil {
@@ -1754,8 +1818,19 @@ func setInt(dst *int, key, value string) error {
 	return nil
 }
 
+// parseBool accepts the words of StringTo<bool> (StringConvert.h:148-166).
+func parseBool(value string) (bool, error) {
+	switch strings.ToLower(value) {
+	case "1", "y", "on", "yes", "true":
+		return true, nil
+	case "0", "n", "off", "no", "false":
+		return false, nil
+	}
+	return false, strconv.ErrSyntax
+}
+
 func setBool(dst *bool, key, value string) error {
-	b, err := strconv.ParseBool(value)
+	b, err := parseBool(value)
 	if err != nil {
 		return fmt.Errorf("%s must be boolean: %w", key, err)
 	}
@@ -1767,7 +1842,7 @@ func setBool(dst *bool, key, value string) error {
 // default is enabled (vmap.enableLOS/enableHeight): the zero value
 // then means enabled, matching a config that never sets the key.
 func setBoolInverted(dst *bool, key, value string) error {
-	b, err := strconv.ParseBool(value)
+	b, err := parseBool(value)
 	if err != nil {
 		return fmt.Errorf("%s must be boolean: %w", key, err)
 	}
