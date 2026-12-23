@@ -433,7 +433,9 @@ func (s *Server) resolveCreatureSpellDestinationWithTrajSnapshots(ctx context.Co
 			switch {
 			case isCasterDestTarget(targetType):
 				otherDest = true
-				x, y, z = resolveCasterDestPosition(s, newCreaturePathSource(s, m), s.Data, targetType, eff.RadiusIndex, m.Level, m.X, m.Y, m.Z, m.Orientation, combatReach, modRadius)
+				src := newCreaturePathSource(s, m)
+				casterX, casterY, casterZ := src.pathPosition()
+				x, y, z = resolveCasterDestPosition(s, src, s.Data, targetType, eff.RadiusIndex, m.Level, casterX, casterY, casterZ, m.Orientation, combatReach, modRadius)
 				// SpellScript OnDestinationTargetSelect RelocateOffset leg
 				// (spell_prince_taldaram_flame_sphere_summon,
 				// boss_prince_taldaram.cpp:496-501): the EFFECT_0

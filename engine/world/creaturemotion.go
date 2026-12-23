@@ -1105,11 +1105,11 @@ type creatureMotion struct {
 	// MoveSplineInit.cpp:60-68) legs from the interpolated position
 	// instead of the snapped destination. The parabolic amplitude is the
 	// jump/knockback arc height (SetParabolic, MotionMaster.cpp:747,812),
-	// 0 for linear splines. Inline launchers (chase, follow, flee, evade,
-	// wander) stamp no origin, so they clear ScriptMoveFromKnown and the
-	// helper falls back to the stored position.
+	// 0 for linear splines. ScriptMovePath holds the corners of a routed
+	// leg, nil on a straight one.
 	ScriptMoveFromX, ScriptMoveFromY, ScriptMoveFromZ float32
 	ScriptMoveFromKnown                               bool
+	ScriptMovePath                                    []pathVec
 	ScriptMoveParabolicAmp                            float32
 	// ScriptMoveFalling marks a MoveFall spline (MotionMaster.cpp:919-955):
 	// the Z profile is computeFallElevation, not the linear lerp, so
@@ -1859,6 +1859,46 @@ func splineDurationMs(dist float64, speed float32) uint32 {
 	return 1 + uint32(dist*1000/float64(speed))
 }
 
+// splinePathLength is the summed segment length of a routed path.
+func splinePathLength(path []pathVec) float32 {
+	total := float32(0)
+	for i := 1; i < len(path); i++ {
+		total += path[i].sub(path[i-1]).length()
+	}
+	return total
+}
+
+// splinePathPoint is the point the given distance along a routed path
+// (Spline::evaluate_percent on the current segment, MoveSpline.cpp:30-37).
+func splinePathPoint(path []pathVec, travelled float32) pathVec {
+	if travelled <= 0 {
+		return path[0]
+	}
+	for i := 1; i < len(path); i++ {
+		seg := path[i].sub(path[i-1])
+		length := seg.length()
+		if travelled < length {
+			return path[i-1].add(seg.scale(travelled / length))
+		}
+		travelled -= length
+	}
+	return path[len(path)-1]
+}
+
+// stampCreatureDirectSpline stamps a straight leg that starts at the owner's
+// live position (MoveSplineInit::Launch, MoveSplineInit.cpp:60-92) and returns
+// that origin and the duration for the packet.
+func stampCreatureDirectSpline(motion *creatureMotion, destX, destY, destZ, speed float32, now time.Time) (fromX, fromY, fromZ float32, duration uint32) {
+	fromX, fromY, fromZ = creatureSplinePosition(motion, now)
+	duration = splineDurationMs(float64(distance3D(fromX, fromY, fromZ, destX, destY, destZ)), speed)
+	motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ, motion.ScriptMoveFromKnown = fromX, fromY, fromZ, true
+	motion.ScriptMovePath, motion.ScriptMoveParabolicAmp, motion.ScriptMoveFalling = nil, 0, false
+	motion.X, motion.Y, motion.Z = destX, destY, destZ
+	motion.Moving, motion.MoveVelocity = true, speed
+	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
+	return fromX, fromY, fromZ, duration
+}
+
 // creatureSplinePosition is MoveSpline::ComputePosition
 // (MoveSpline.cpp:20-60) for the atomic-spline model: the creature's
 // position along the in-flight spline at now. The server snaps to the
@@ -1880,6 +1920,11 @@ func creatureSplinePosition(motion *creatureMotion, now time.Time) (x, y, z floa
 	x, y, z = motion.X, motion.Y, motion.Z
 	if !motion.Moving || !motion.ScriptMoveFromKnown || !now.Before(motion.MoveEnds) {
 		return x, y, z
+	}
+	if n := len(motion.ScriptMovePath); n > 2 && motion.MoveVelocity > 0 && motion.ScriptMovePath[n-1] == (pathVec{x, y, z}) {
+		remaining := float32(motion.MoveEnds.Sub(now).Seconds()) * motion.MoveVelocity
+		p := splinePathPoint(motion.ScriptMovePath, splinePathLength(motion.ScriptMovePath)-remaining)
+		return p.X, p.Y, p.Z
 	}
 	totalDist := distance3D(motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ, motion.X, motion.Y, motion.Z)
 	if totalDist <= 0 || motion.MoveVelocity <= 0 {
@@ -7973,7 +8018,8 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 	// walk flag, Walk always walks.
 	walk := randomWalk(motion)
 	speed := creatureSplineVelocityExplicit(motion, walk)
-	if !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, destX, destY, destZ) {
+	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
+	if !s.hasLineOfSight(motion.Map, fromX, fromY, fromZ, destX, destY, destZ) {
 		motion.WaitUntil = now.Add(200 * time.Millisecond)
 		return false
 	}
@@ -7986,7 +8032,7 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 		return false
 	}
 	end := points[len(points)-1]
-	heading := float32(math.Atan2(float64(end.Y-motion.Y), float64(end.X-motion.X)))
+	heading := float32(math.Atan2(float64(end.Y-fromY), float64(end.X-fromX)))
 	// SetRandomLocation (:175-183): each launched spline consumes
 	// one step; once the steps run out the creature rests
 	// urand(4,10)s (rounded, retail) and the step counter resets
@@ -8419,17 +8465,11 @@ func (s *Server) launchCreatureTargetedHome(motion *creatureMotion, now time.Tim
 		return
 	}
 	s.motionMu.Lock()
-	duration := splineDurationMs(float64(distance3D(motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ)), speed)
 	mapID, instanceID, guid := motion.Map, motion.InstanceID, motion.GUID
-	x, y, z := motion.X, motion.Y, motion.Z
 	homeX, homeY, homeZ, homeO := motion.HomeX, motion.HomeY, motion.HomeZ, motion.HomeO
+	x, y, z, duration := stampCreatureDirectSpline(motion, homeX, homeY, homeZ, speed, now)
 	phase, transportGUID := motion.PhaseMask, motion.TransportGUID
-	motion.X, motion.Y, motion.Z = homeX, homeY, homeZ
-	motion.Moving = true
-	motion.ScriptMoveFromKnown = false
 	motion.Evading = true
-	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
-	motion.MoveVelocity = speed
 	motion.ScriptMoveExplicitSpeed = speed
 	motion.WaitUntil = motion.MoveEnds
 	s.motionMu.Unlock()
@@ -8768,6 +8808,7 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	motion.ScriptMoveExplicitSpeed = explicit
 	motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ = fromX, fromY, fromZ
 	motion.ScriptMoveFromKnown = true
+	motion.ScriptMovePath = nil
 	motion.ScriptMoveParabolicAmp = 0
 	motion.ScriptMoveFalling = false
 	motion.ScriptMoveType = moveType
@@ -9021,13 +9062,8 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	// MoveSplineInit::Launch caps the velocity (capSplineVelocity); the
 	// duration below must derive from the capped speed, like C++.
 	speed = capSplineVelocity(speed, motion.RunSpeed)
-	travelDist := float32(0)
-	for i := 1; i < len(points); i++ {
-		travelDist += points[i].sub(points[i-1]).length()
-	}
-	duration := splineDurationMs(float64(travelDist), speed)
+	points = append([]pathVec(nil), points...)
 	end := points[len(points)-1]
-	from := points[0]
 	s.motionMu.Lock()
 	mapID, instanceID, rawGUID := motion.Map, motion.InstanceID, motion.GUID
 	phase := motion.PhaseMask
@@ -9035,6 +9071,11 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570) reads the
 	// pre-move interpolated position: snapshot it before the snap.
 	curX, curY, curZ := creatureSplinePosition(motion, now)
+	// MoveSplineInit::Launch corrects the first vertex to the real
+	// position (MoveSplineInit.cpp:92).
+	from := pathVec{curX, curY, curZ}
+	points[0] = from
+	duration := splineDurationMs(float64(splinePathLength(points)), speed)
 	oldOrientation := motion.Orientation
 	onVehicle := motion.VehicleGUID != 0
 	motion.X, motion.Y, motion.Z = end.X, end.Y, end.Z
@@ -9052,6 +9093,7 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 		motion.ScriptMoveExplicitSpeed = 0
 	}
 	motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ = from.X, from.Y, from.Z
+	motion.ScriptMovePath = points
 	motion.ScriptMoveFromKnown = true
 	motion.ScriptMoveParabolicAmp = 0
 	motion.ScriptMoveFalling = false
@@ -9101,9 +9143,8 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 // (creaturemotion.go:10323), exactly as
 // GenericMovementGenerator::MovementInform does.
 // MoveSplineInit::Launch overwrites path[0] with the creature's
-// real position (MoveSplineInit.cpp:92), so the interpolated spline
-// position is prepended: a path whose first point is not the
-// creature's position still starts where the creature stands.
+// real position (MoveSplineInit.cpp:92), so the first given point is
+// never walked to and a single-point path fails validation.
 // SetSmooth has no Go spline-interpolation model: the poly launch
 // carries the same points at the same speed, so the path shape is
 // the polyline, not the Catmull-Rom curve. The "not correct"
@@ -9114,15 +9155,8 @@ func (s *Server) launchCreatureSmoothPath(motion *creatureMotion, pointID uint32
 	if s == nil || motion == nil || len(points) == 0 {
 		return false
 	}
-	now := time.Now()
-	s.motionMu.Lock()
-	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-	s.motionMu.Unlock()
-	pts := make([]pathVec, 0, len(points)+1)
-	pts = append(pts, pathVec{X: fromX, Y: fromY, Z: fromZ})
-	pts = append(pts, points...)
 	speed := creatureSplineVelocity(motion, walk)
-	if !s.launchCreaturePolySpline(motion, pts, walk, movementGeneratorEffect, 0, false, speed, now, 0) {
+	if !s.launchCreaturePolySpline(motion, points, walk, movementGeneratorEffect, 0, false, speed, time.Now(), 0) {
 		return false
 	}
 	// launchCreaturePolySpline stamps ScriptMovePointID 0; the id is
@@ -9156,7 +9190,7 @@ func (s *Server) launchCreatureConfusedSpline(motion *creatureMotion, now time.T
 	// hop supersedes the in-flight leg, so a flag armed mid-flight
 	// must not fire again on the new leg.
 	motion.ConfusedSpeedUpdatePending = false
-	lx, ly, lz := motion.X, motion.Y, motion.Z
+	lx, ly, lz := creatureSplinePosition(motion, now)
 	orientation := motion.Orientation
 	ox, oy, oz := lx, ly, lz
 	if motion.ConfusedOriginKnown {
@@ -9532,6 +9566,7 @@ func (s *Server) launchCreatureParabolicSpline(motion *creatureMotion, destX, de
 	}
 	motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ = fromX, fromY, fromZ
 	motion.ScriptMoveFromKnown = true
+	motion.ScriptMovePath = nil
 	motion.ScriptMoveParabolicAmp = amplitude
 	motion.ScriptMoveFalling = false
 	motion.ScriptMoveType = movementGeneratorEffect
@@ -9668,6 +9703,7 @@ func (s *Server) launchCreatureFallSpline(motion *creatureMotion, destX, destY, 
 	motion.MoveVelocity = drop / (float32(duration) / 1000)
 	motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ = fromX, fromY, fromZ
 	motion.ScriptMoveFromKnown = true
+	motion.ScriptMovePath = nil
 	motion.ScriptMoveParabolicAmp = 0
 	motion.ScriptMoveFalling = true
 	motion.ScriptMoveType = movementGeneratorEffect
@@ -10733,19 +10769,14 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 					// home duration runs on the 3D distance, not the 2D threshold
 					// distance above (a flying evade or cliff home would otherwise
 					// arrive early and fire JustReachedHome early).
-					duration := splineDurationMs(float64(distance3D(motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ)), speed)
+					fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, motion.HomeX, motion.HomeY, motion.HomeZ, speed, now)
 					// HomeMovementGenerator.cpp:78: the home spline carries
 					// SetFacing(home orientation); MoveSpline.cpp:46-50 applies
 					// the final angle when the spline completes, so the packet
 					// rides HomeO as the facing leg.
-					s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
-					motion.X, motion.Y, motion.Z = motion.HomeX, motion.HomeY, motion.HomeZ
-					motion.Moving = true
-					motion.ScriptMoveFromKnown = false
 					motion.Evading = true
-					motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
-					motion.MoveVelocity = speed
 					motion.ScriptMoveExplicitSpeed = speed
+					s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
 					motion.WaitUntil = motion.MoveEnds
 				}
 			} else {
@@ -14450,15 +14481,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// Spline.cpp:152-156: SegLengthLinear is 3D Euclidean — the
 			// home duration runs on the 3D distance, not the 2D threshold
 			// distance above.
-			duration := splineDurationMs(float64(distance3D(motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ)), speed)
-			s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
-			motion.X, motion.Y, motion.Z = motion.HomeX, motion.HomeY, motion.HomeZ
-			motion.Moving = true
-			motion.ScriptMoveFromKnown = false
+			fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, motion.HomeX, motion.HomeY, motion.HomeZ, speed, now)
 			motion.Evading = true
-			motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
-			motion.MoveVelocity = speed
 			motion.ScriptMoveExplicitSpeed = speed
+			s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
 			motion.WaitUntil = motion.MoveEnds
 			return
 		}
@@ -17979,15 +18005,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					motion.WaitUntil = motion.MoveEnds
 					return
 				}
-				duration := splineDurationMs(float64(distance3D(motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ)), speed)
-				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
-				motion.X, motion.Y, motion.Z = motion.HomeX, motion.HomeY, motion.HomeZ
-				motion.Moving = true
-				motion.ScriptMoveFromKnown = false
+				fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, motion.HomeX, motion.HomeY, motion.HomeZ, speed, now)
 				motion.Evading = true
-				motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
-				motion.MoveVelocity = speed
 				motion.ScriptMoveExplicitSpeed = speed
+				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, motion.HomeX, motion.HomeY, motion.HomeZ, duration, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
 				motion.WaitUntil = motion.MoveEnds
 				return
 			}
@@ -18876,7 +18897,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// Spline.cpp:152-156: SegLengthLinear is 3D Euclidean — the leg
 	// duration covers the vertical component too (flying patrols, cliff
 	// ramps), not just the 2D projection.
-	moveDist := distance3D(motion.X, motion.Y, motion.Z, destX, destY, destZ)
+	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
+	moveDist := distance3D(fromX, fromY, fromZ, destX, destY, destZ)
 	if moveDist < 0.5 {
 		// MoveSpline.cpp:145-149 launches even a degenerate spline (1ms)
 		// and WaypointMovementGenerator::OnArrived fires normally
@@ -18888,11 +18910,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570):
 			// even this sub-0.5-unit snap relocates past the 0.001
 			// threshold, so the strip runs here like the direct leg.
-			curX, curY, curZ := motion.X, motion.Y, motion.Z
 			motion.X, motion.Y, motion.Z = destX, destY, destZ
 			motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
 			motion.Moving = false
-			s.interruptCreatureMovementBasedAuras(motion, false, unitRelocated(curX, curY, curZ, destX, destY, destZ), motion.VehicleGUID != 0)
+			s.interruptCreatureMovementBasedAuras(motion, false, unitRelocated(fromX, fromY, fromZ, destX, destY, destZ), motion.VehicleGUID != 0)
 			// The degenerate leg still starts the node (StartMove
 			// fires WaypointStarted ahead of the immediate arrival),
 			// so the start event precedes the arrival here as in C++.
@@ -18916,7 +18937,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if ok := path.CalculatePath(destX, destY, destZ, false); ok && path.PathType()&pathfindNopath == 0 {
 			if points := path.PathPoints(); len(points) >= 2 {
 				end := points[len(points)-1]
-				heading := float32(math.Atan2(float64(end.Y-motion.Y), float64(end.X-motion.X)))
+				heading := float32(math.Atan2(float64(end.Y-fromY), float64(end.X-fromX)))
 				if s.launchCreaturePolySpline(motion, points, walk, 0, facing, hasFacing, speed, now, 0) {
 					motion.MoveHeading = heading
 					motion.WaitUntil = motion.MoveEnds.Add(wait)
@@ -18931,29 +18952,21 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			}
 		}
 	}
-	duration := splineDurationMs(moveDist, speed)
 	// The leg's travel heading and speed are recorded for the formation slot
 	// predictor (FormationMovementGenerator's relativeAngle and the 1.65s
 	// catchup): the atomic-spline model jumps to the destination at launch,
 	// so the heading would otherwise be lost.
-	motion.MoveHeading = float32(math.Atan2(float64(destY-motion.Y), float64(destX-motion.X)))
-	motion.MoveVelocity = speed
+	motion.MoveHeading = float32(math.Atan2(float64(destY-fromY), float64(destX-fromX)))
 	motion.ScriptMoveExplicitSpeed = 0
-	// Unit::InterruptMovementBasedAuras (Unit.cpp:562-570) reads the
-	// pre-move position: snapshot it before the broadcast/snap.
-	curX, curY, curZ := motion.X, motion.Y, motion.Z
 	oldOrientation := motion.Orientation
 	onVehicle := motion.VehicleGUID != 0
-	s.broadcastMonsterMoveFlagsInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, destX, destY, destZ, duration, walk, facing, hasFacing, motion.PhaseMask, motion.TransportGUID, false, animTier, false)
-	motion.X, motion.Y, motion.Z = destX, destY, destZ
-	motion.Moving = true
-	motion.ScriptMoveFromKnown = false
-	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
+	_, _, _, duration := stampCreatureDirectSpline(motion, destX, destY, destZ, speed, now)
+	s.broadcastMonsterMoveFlagsInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, motion.PhaseMask, motion.TransportGUID, false, animTier, false)
 	motion.WaitUntil = motion.MoveEnds.Add(wait)
 	// The direct leg has no poly launch to ride, so the strip runs
 	// here — same thresholds as launchCreaturePolySpline.
 	turned := hasFacing && unitTurned(oldOrientation, facing)
-	relocated := unitRelocated(curX, curY, curZ, destX, destY, destZ)
+	relocated := unitRelocated(fromX, fromY, fromZ, destX, destY, destZ)
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	// WaypointMovementGenerator::StartMove
 	// (WaypointMovementGenerator.cpp:289,327): the direct-leg launch

@@ -1959,14 +1959,8 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 				return
 			}
 			motion.PetReturning = true
-			duration := splineDurationMs(float64(stayDist), speed)
-			s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PetStayX, motion.PetStayY, motion.PetStayZ, duration, false, 0, false, motion.PhaseMask, motion.TransportGUID)
-			motion.X = motion.PetStayX
-			motion.Y = motion.PetStayY
-			motion.Z = motion.PetStayZ
-			motion.Moving = true
-			motion.ScriptMoveFromKnown = false
-			motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
+			fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, motion.PetStayX, motion.PetStayY, motion.PetStayZ, speed, now)
+			s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, motion.PetStayX, motion.PetStayY, motion.PetStayZ, duration, false, 0, false, motion.PhaseMask, motion.TransportGUID)
 		}
 		// PetAI::UpdateAI victimless branch (PetAI.cpp:94-111): a pet at
 		// stay (or aggressive) re-runs SelectNextTarget every tick — its
@@ -2180,14 +2174,8 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 				// overstates it by up to the near-point offset
 				// (petFollowDist + both reaches). Same distance3D-to-dest
 				// form as the pet chase leg below.
-				duration := splineDurationMs(float64(distance3D(motion.X, motion.Y, motion.Z, destX, destY, destZ)), speed)
-				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, destX, destY, destZ, duration, ownerWalking, ownerOrient, true, motion.PhaseMask, motion.TransportGUID)
-				motion.X = destX
-				motion.Y = destY
-				motion.Z = destZ
-				motion.Moving = true
-				motion.ScriptMoveFromKnown = false
-				motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
+				fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, destX, destY, destZ, speed, now)
+				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, destX, destY, destZ, duration, ownerWalking, ownerOrient, true, motion.PhaseMask, motion.TransportGUID)
 			}
 		} else {
 			// In range: the pet stands. The arrival clear is the
@@ -2964,9 +2952,8 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 			// ObjectDefines.h:23) + hitboxSum along the path, and the spline
 			// duration derives from that shortened length (MoveSpline.cpp
 			// minimal 1 ms) — no 200 ms floor exists in C++.
-			dx := targetX - motion.X
-			dy := targetY - motion.Y
-			angle := float32(math.Atan2(float64(dy), float64(dx)))
+			fromX, fromY, fromZ := creatureSplinePosition(motion, now)
+			angle := float32(math.Atan2(float64(targetY-fromY), float64(targetX-fromX)))
 			stopDist := chaseStop
 			destX := targetX - stopDist*float32(math.Cos(float64(angle)))
 			destY := targetY - stopDist*float32(math.Sin(float64(angle)))
@@ -2981,13 +2968,8 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 				motion.Moving = false
 			} else {
 				motion.Orientation = angle
-				duration := splineDurationMs(float64(distance3D(motion.X, motion.Y, motion.Z, destX, destY, destZ)), speed)
-				motion.X = destX
-				motion.Y = destY
-				motion.Z = destZ
-				motion.Moving = true
-				motion.ScriptMoveFromKnown = false
-				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, destX, destY, destZ, duration, false, 0, false, motion.PhaseMask, motion.TransportGUID)
+				_, _, _, duration := stampCreatureDirectSpline(motion, destX, destY, destZ, speed, now)
+				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, destX, destY, destZ, duration, false, 0, false, motion.PhaseMask, motion.TransportGUID)
 			}
 		}
 	} else {

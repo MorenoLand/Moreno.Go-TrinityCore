@@ -1020,7 +1020,8 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 	destX, destY, destZ := s.movePositionToFirstCollision(newCreaturePathSource(s, leader), leader.X, leader.Y, leader.Z, leader.Orientation, motion.FormationDist, motion.FormationAngle+frame-leader.Orientation)
 	// GetExactDist (FormationMovementGenerator.cpp:165) is 3D, like the
 	// waypoint launcher's distance3D leg length (Spline.cpp:152-156).
-	slotDist := distance3D(motion.X, motion.Y, motion.Z, destX, destY, destZ)
+	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
+	slotDist := distance3D(fromX, fromY, fromZ, destX, destY, destZ)
 	if slotDist < 0.5 {
 		motion.FormationLeaderX, motion.FormationLeaderY = leader.X, leader.Y
 		motion.FormationLeaderZ, motion.FormationLeaderO = leader.Z, leader.Orientation
@@ -1064,20 +1065,19 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 	if ok := path.CalculatePath(destX, destY, destZ, false); ok && path.PathType()&pathfindNopath == 0 {
 		if points := path.PathPoints(); len(points) > 2 {
 			polyPoints = points
+			polyPoints[0] = pathVec{fromX, fromY, fromZ}
 		}
 	}
 	duration := splineDurationMs(slotDist, memberVel)
 	if polyPoints != nil {
-		travelDist := float32(0)
-		for i := 1; i < len(polyPoints); i++ {
-			travelDist += polyPoints[i].sub(polyPoints[i-1]).length()
-		}
-		duration = splineDurationMs(float64(travelDist), memberVel)
+		duration = splineDurationMs(float64(splinePathLength(polyPoints)), memberVel)
+		last := polyPoints[len(polyPoints)-1]
+		destX, destY, destZ = last.X, last.Y, last.Z
 	}
-	heading := float32(math.Atan2(float64(destY-motion.Y), float64(destX-motion.X)))
-	pending := &pendingFormationMove{mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, fromX: motion.X, fromY: motion.Y, fromZ: motion.Z, destX: destX, destY: destY, destZ: destZ, duration: duration, facing: leader.Orientation, phase: motion.PhaseMask, transportGUID: creatureTransGUID(motion), points: polyPoints}
-	motion.X, motion.Y = destX, destY
-	motion.Z = destZ
+	heading := float32(math.Atan2(float64(destY-fromY), float64(destX-fromX)))
+	pending := &pendingFormationMove{mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, fromX: fromX, fromY: fromY, fromZ: fromZ, destX: destX, destY: destY, destZ: destZ, duration: duration, facing: leader.Orientation, phase: motion.PhaseMask, transportGUID: creatureTransGUID(motion), points: polyPoints}
+	stampCreatureDirectSpline(motion, destX, destY, destZ, memberVel, now)
+	motion.ScriptMovePath = polyPoints
 	// FormationMovementGenerator::DoUpdate (FormationMovementGenerator.cpp:91):
 	// while the member spline is in flight the home position tracks the
 	// member's current position, so an evade after formation movement
@@ -1090,12 +1090,9 @@ func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time)
 	// end, per the documented delta in this function).
 	motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
 	motion.HomeO = motion.Orientation
-	motion.Moving = true
-	motion.ScriptMoveFromKnown = false
 	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
 	motion.WaitUntil = motion.MoveEnds
 	motion.MoveHeading = heading
-	motion.MoveVelocity = memberVel
 	motion.ScriptMoveExplicitSpeed = 0
 	motion.FormationPredicted = leaderMoving
 	motion.FormationLeaderMoveEnds = leader.MoveEnds

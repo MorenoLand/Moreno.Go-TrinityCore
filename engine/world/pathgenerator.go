@@ -84,6 +84,7 @@ package world
 
 import (
 	"math"
+	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/tools/mmaps-generator/detour"
 )
@@ -245,7 +246,8 @@ func (s *pathSourceSnapshot) pathTransportStamps() (uint64, uint64) {
 	return s.vehicleGUID, s.transportGUID
 }
 
-// newCreaturePathSource snapshots a creatureMotion as a point read — the
+// newCreaturePathSource snapshots a creatureMotion at its live spline
+// position (_source->GetPosition, PathGenerator.cpp:65) — the
 // way the cast arms read a selected motion (castCommandSelectedCreature);
 // callers already holding Server.motionMu get a consistent snapshot.
 // Collision height resolves the DBC model data (Unit::GetCollisionHeight,
@@ -260,8 +262,9 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 	if phase == 0 {
 		phase = 1 // PHASEMASK_NORMAL, as for unset motions
 	}
+	x, y, z := creatureSplinePosition(m, time.Now())
 	snap := &pathSourceSnapshot{
-		x: m.X, y: m.Y, z: m.Z,
+		x: x, y: y, z: z,
 		mapID: m.Map, instanceID: m.InstanceID, phaseMask: phase,
 		creature:        true,
 		walk:            creatureCanWalkMotion(m),
@@ -305,11 +308,11 @@ func newCreaturePathSource(srv *Server, m *creatureMotion) pathGeneratorSource {
 		snap.collisionHeight = h
 	}
 	if srv != nil {
-		snap.inWater = srv.mapUnitIsInWater(m.Map, m.X, m.Y, m.Z)
+		snap.inWater = srv.mapUnitIsInWater(m.Map, x, y, z)
 		// Unit::IsUnderWater (Unit.cpp:3281-3284, MAP_ALL_LIQUIDS):
 		// the snapshot feeds PathGenerator::UpdateFilter
 		// (PathGenerator.cpp:680), which reads the Unit version.
-		snap.underWater = srv.mapUnitIsUnderWater(m.Map, m.X, m.Y, m.Z)
+		snap.underWater = srv.mapUnitIsUnderWater(m.Map, x, y, z)
 	}
 	return snap
 }
@@ -659,8 +662,8 @@ func (g *PathGenerator) updateAllowedPositionZ(x, y float32, z *float32) {
 	if g.source.pathUnitCanSwim() {
 		maxZ, groundZ = g.srv.mapWaterOrGroundLevel(mapID, x, y, *z, g.source.pathCollisionHeight())
 	} else {
-		groundZ, ok := g.srv.worldObjectMapHeight(mapID, x, y, *z, g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch)
-		if !ok {
+		var ok bool
+		if groundZ, ok = g.srv.worldObjectMapHeight(mapID, x, y, *z, g.source.pathCollisionHeight(), true, terrainDefaultHeightSearch); !ok {
 			groundZ = terrainInvalidHeight
 		}
 		maxZ = groundZ
