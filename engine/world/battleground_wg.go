@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"math/rand"
 	"sort"
 	"sync"
 	"time"
@@ -26,10 +27,8 @@ const (
 	// Server.wgBattleDuration/wgNoWarDuration below).
 	WGSouthTowerTimePenalty = 10 * time.Minute // 10 minutes removed when all 3 south towers fall
 	WGStartGroupingDuration = 15 * time.Minute // 15 minutes before war
-	wgMaxPlayersPerTeam     = 100              // Wintergrasp.PlayerMax default (World.cpp:1477)
-	wgMinPlayers            = 0                // Wintergrasp.PlayerMin default (World.cpp:1478); the queue-invite gate below reads it
-	wgMinLevel              = 77               // Wintergrasp.PlayerMinLvl default (World.cpp:1479); the war-invite level leg below reads it
 	wgResurrectInterval     = 30 * time.Second // RESURRECTION_INTERVAL (Battlefield.cpp:191-199)
+	wgSaveInterval          = time.Minute      // BattlefieldWG::m_saveTimer (BattlefieldWG.cpp:444, 559)
 	wgInviteAcceptWindow    = 20 * time.Second // m_TimeForAcceptInvite (BattlefieldWG.cpp:429)
 	wgKickDelay             = 10 * time.Second // m_PlayersWillBeKick deadline (Battlefield.cpp:89, 253)
 	wgKickSweepInterval     = time.Second      // m_uiKickDontAcceptTimer / m_uiKickAfkPlayersTimer (Battlefield.cpp:60, 165-186)
@@ -354,6 +353,7 @@ type wgBattlegroundState struct {
 	// (Battlefield.cpp:62,191-199): time until the next 30-second
 	// resurrection wave; answered to CMSG_AREA_SPIRIT_HEALER_QUERY.
 	LastResurrectTimer time.Duration
+	SaveTimer          time.Duration // mirrors BattlefieldWG::m_saveTimer
 
 	StatsWonA uint32
 	StatsDefA uint32
@@ -728,7 +728,7 @@ func (s *Server) inviteWGPlayerToWar(wg *wgBattlegroundState, sess *session, tea
 			return false
 		}
 	}
-	if uint32(sess.player.Level) < wgMinLevel {
+	if uint32(sess.player.Level) < s.Config.WintergraspPlayerMinLevel {
 		if _, marked := wg.PlayersWillBeKick[guid]; !marked {
 			wg.PlayersWillBeKick[guid] = time.Now().Add(wgKickDelay)
 		}
@@ -873,7 +873,7 @@ func (s *Server) inviteWGZoneToWar(wg *wgBattlegroundState, exclude map[uint64]b
 		if sess == nil || sess.player == nil || sess.player.Map != WGMapID || sess.player.Zone != WGZoneID {
 			continue
 		}
-		if wg.warAndInvitedCount(team) < wgMaxPlayersPerTeam {
+		if wg.warAndInvitedCount(team) < int(s.Config.WintergraspPlayerMax) {
 			s.inviteWGPlayerToWar(wg, sess, team)
 		} else {
 			wg.PlayersWillBeKick[guid] = time.Now().Add(wgKickDelay)
@@ -897,7 +897,7 @@ func (s *Server) inviteWGQueueToWar(wg *wgBattlegroundState) {
 		if sess == nil || sess.player == nil {
 			continue
 		}
-		if wg.warAndInvitedCount(team) < wgMaxPlayersPerTeam {
+		if wg.warAndInvitedCount(team) < int(s.Config.WintergraspPlayerMax) {
 			s.inviteWGPlayerToWar(wg, sess, team)
 		}
 	}
@@ -936,7 +936,7 @@ func (s *Server) inviteWGPlayerToQueue(wg *wgBattlegroundState, sess *session, t
 	if team == WGTeamHorde {
 		other = WGTeamAlliance
 	}
-	if wg.wgQueueCount(team) <= wgMinPlayers || wg.wgQueueCount(other) >= wgMinPlayers {
+	if minPlayers := int(s.Config.WintergraspPlayerMin); wg.wgQueueCount(team) <= minPlayers || wg.wgQueueCount(other) >= minPlayers {
 		packet := protocol.NewBuffer(5)
 		packet.WriteU32(WGBattleID)
 		packet.WriteU8(1)
@@ -1776,6 +1776,7 @@ func (s *Server) TickWG(ctx context.Context, delta time.Duration) {
 	if len(queued) != 0 {
 		s.resurrectWGQueuedPlayers(ctx, queued)
 	}
+	s.saveWGWorldStates(ctx, wg, delta)
 }
 
 // inWintergraspBattlefield mirrors BattlefieldMgr::GetBattlefieldToZoneId
@@ -2019,7 +2020,7 @@ func (s *Server) handleWGPlayerEnter(sess *session) {
 	if wg.IsActive {
 		if _, inWar := wg.PlayersInWar[sess.playerGUID]; !inWar {
 			if _, invited := wg.InvitedPlayers[sess.playerGUID]; !invited {
-				if wg.warAndInvitedCount(playerTeam) < wgMaxPlayersPerTeam {
+				if wg.warAndInvitedCount(playerTeam) < int(s.Config.WintergraspPlayerMax) {
 					s.inviteWGPlayerToWar(wg, sess, playerTeam)
 				} else {
 					wg.PlayersWillBeKick[sess.playerGUID] = time.Now().Add(wgKickDelay)
@@ -2295,7 +2296,7 @@ func (s *Server) getOrCreateWGState() *wgBattlegroundState {
 			Timer:              s.wgNoWarDuration(),
 			TotalDuration:      s.wgNoWarDuration(),
 			EndTime:            time.Now().Add(s.wgNoWarDuration()),
-			Enabled:            true,
+			Enabled:            s.Config.WintergraspEnable,
 			Winner:             -1,
 			PlayersInWar:       make(map[uint64]uint32),
 			PlayersInZone:      make(map[uint64]uint32),
@@ -2308,15 +2309,62 @@ func (s *Server) getOrCreateWGState() *wgBattlegroundState {
 			Vehicles:           make(map[uint64]uint32),
 			ReviveQueue:        make(map[uint64]uint64),
 			LastResurrectTimer: wgResurrectInterval,
+			SaveTimer:          wgSaveInterval,
 		}
+		s.loadWGWorldStates(wg)
 		wg.initWorkshops()
 		wg.initGraveyards()
 		wg.initTowers()
 		wg.initGates()
+		if !wg.Enabled {
+			wg.Gates[1].State = 2
+		}
 		wg.updateVehicleLimits()
 		s.wgState = wg
 	}
 	return s.wgState
+}
+
+// loadWGWorldStates mirrors the "Load from db" leg of BattlefieldWG::SetupBattlefield (BattlefieldWG.cpp:447-469): a battle cut short by a stop restarts after the crash timer.
+func (s *Server) loadWGWorldStates(wg *wgBattlegroundState) {
+	ctx := context.Background()
+	if s.getWorldState(WGWorldStateActive) == 0 && s.getWorldState(WGWorldStateDefender) == 0 && s.getWorldState(WGWorldStateClock1) == 0 {
+		s.setWorldState(ctx, WGWorldStateActive, 0)
+		s.setWorldState(ctx, WGWorldStateDefender, uint64(rand.Intn(2)))
+		s.setWorldState(ctx, WGWorldStateClock1, uint64(s.wgNoWarDuration()/time.Millisecond))
+	}
+	wg.DefenderTeam = uint32(s.getWorldState(WGWorldStateDefender))
+	wg.Timer = time.Duration(s.getWorldState(WGWorldStateClock1)) * time.Millisecond
+	if s.getWorldState(WGWorldStateActive) != 0 {
+		wg.Timer = time.Duration(s.Config.WintergraspCrashRestartTime) * time.Minute
+	}
+	wg.EndTime = time.Now().Add(wg.Timer)
+	wg.StatsWonA, wg.StatsDefA = uint32(s.getWorldState(WGWorldStateAttackedA)), uint32(s.getWorldState(WGWorldStateDefendedA))
+	wg.StatsWonH, wg.StatsDefH = uint32(s.getWorldState(WGWorldStateAttackedH)), uint32(s.getWorldState(WGWorldStateDefendedH))
+}
+
+// saveWGWorldStates mirrors the save leg of BattlefieldWG::Update (BattlefieldWG.cpp:547-560), run every minute.
+func (s *Server) saveWGWorldStates(ctx context.Context, wg *wgBattlegroundState, delta time.Duration) {
+	wg.mu.Lock()
+	if wg.SaveTimer > delta {
+		wg.SaveTimer -= delta
+		wg.mu.Unlock()
+		return
+	}
+	wg.SaveTimer = wgSaveInterval
+	states := [][2]uint32{
+		{WGWorldStateActive, uint32(boolToInt32(wg.IsActive))},
+		{WGWorldStateDefender, wg.DefenderTeam},
+		{WGWorldStateClock1, uint32(wg.Timer / time.Millisecond)},
+		{WGWorldStateAttackedA, wg.StatsWonA},
+		{WGWorldStateDefendedA, wg.StatsDefA},
+		{WGWorldStateAttackedH, wg.StatsWonH},
+		{WGWorldStateDefendedH, wg.StatsDefH},
+	}
+	wg.mu.Unlock()
+	for _, state := range states {
+		s.setWorldState(ctx, state[0], uint64(state[1]))
+	}
 }
 
 // updateWGWorldState sends an SMSG_UPDATE_WORLD_STATE packet to players in Wintergrasp.

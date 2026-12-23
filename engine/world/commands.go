@@ -109,7 +109,7 @@ func (s *session) sendPlayerUpdate() {
 		unitFieldBytes2:                   uint32(s.player.SheathState) | uint32(s.player.PVPFlags)<<8 | uint32(s.player.ShapeshiftForm)<<24,
 		unitFieldPlayerBytes2:             uint32(s.player.FacialStyle) | uint32(s.player.BankBagSlots)<<16 | uint32(s.player.RestState)<<24,
 		playerFieldRestStateExperience:    uint32(s.player.RestBonus),
-		playerFieldBytes2:                 uint32(s.player.AuraVision) << 24,
+		playerFieldBytes2:                 uint32(s.player.OverrideSpellID) | uint32(s.player.AuraVision)<<24,
 		unitFieldPlayerBytes3:             uint32(s.player.Gender) | uint32(uint8(s.player.DrunkenState))<<8 | uint32(s.player.ArenaFaction)<<24,
 		playerFieldFakeInebriation:        s.player.FakeInebriation,
 		unitFieldChosenTitle:              s.player.ChosenTitle,

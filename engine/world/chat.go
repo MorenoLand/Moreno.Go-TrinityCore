@@ -334,14 +334,20 @@ func (s *session) handleMessageChat(ctx context.Context, payload []byte) bool {
 			language = modifiedLanguage
 		} else if s.twoSideChat {
 			language = languageUniversal
-		} else if s.server.Config.AllowTwoSideInteractionGroup {
-			// Reference: ChatHandler.cpp:158-169 — without the
-			// RBAC_PERM_TWO_SIDE_INTERACTION_CHAT permission, party and
-			// raid chat still go out universal when
-			// CONFIG_ALLOW_TWO_SIDE_INTERACTION_GROUP is on.
+		} else {
+			// Reference: ChatHandler.cpp:155-175 — without the
+			// RBAC_PERM_TWO_SIDE_INTERACTION_CHAT permission, party, raid
+			// and guild chat still go out universal when the matching
+			// two-side interaction setting is on.
 			switch typeID {
 			case chatParty, chatPartyLeader, chatRaid, chatRaidLeader, chatRaidWarning:
-				language = languageUniversal
+				if s.server.Config.AllowTwoSideInteractionGroup {
+					language = languageUniversal
+				}
+			case chatGuild, chatOfficer:
+				if s.server.Config.AllowTwoSideInteractionGuild {
+					language = languageUniversal
+				}
 			}
 		}
 	}

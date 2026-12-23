@@ -12155,6 +12155,14 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 			break
 		}
 	}
+	// AuraEffect::HandleAuraTransform / HandleAuraCloneCaster apply legs (SpellAuraEffects.cpp:1911-2101, 2149-2160).
+	for _, sv := range survivors {
+		if sv.eff.Aura == spellAuraTransform {
+			s.restoreCreatureDisplayID(ctx, targetKey)
+		} else if sv.eff.Aura == spellAuraCloneCaster {
+			s.setCreatureCloneCaster(ctx, targetKey, m.GUID, true)
+		}
+	}
 }
 
 // spellHasAreaDamageEffect mirrors the Spell.cpp:7759 gate for the

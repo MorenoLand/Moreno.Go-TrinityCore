@@ -980,6 +980,11 @@ func (s *session) wgForZone(zoneID uint32) *wgBattlegroundState {
 	if wg == nil || wg.ZoneID != zoneID {
 		return nil
 	}
+	wg.mu.Lock()
+	defer wg.mu.Unlock()
+	if !wg.Enabled {
+		return nil
+	}
 	return wg
 }
 
@@ -1042,10 +1047,9 @@ func (s *session) spellAreaExtraConditionFits(spellID, zoneID, areaID uint32) bo
 		// falls through to return true.
 		return true
 	case 57940, 58045: // Essence of Wintergrasp - Northrend / Wintergrasp
-		wg := s.wgForZone(zoneID)
-		if wg == nil {
-			return true // C++ breaks out of the switch -> return true
-		}
+		// GetBattlefieldByBattleId (SpellMgr.cpp:781): the battlefield answers
+		// for the whole of Northrend, not only for its own zone.
+		wg := s.server.getOrCreateWGState()
 		wg.mu.Lock()
 		defer wg.mu.Unlock()
 		// player->GetTeamId() is teamForRace in Go (0 alliance / 1 horde,

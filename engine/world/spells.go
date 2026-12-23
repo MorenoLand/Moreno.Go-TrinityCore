@@ -703,6 +703,7 @@ const (
 	spellAuraModDebuffResistance                      = 178  // SPELL_AURA_MOD_DEBUFF_RESISTANCE (SpellAuraDefines.h:258)
 	spellAuraModAbilityIgnoreTargetResist             = 270  // SPELL_AURA_MOD_ABILITY_IGNORE_TARGET_RESIST (SpellAuraDefines.h:350)
 	spellAuraCloneCaster                              = 247  // SPELL_AURA_CLONE_CASTER (SpellAuraDefines.h:327)
+	spellAuraOverrideSpells                           = 293  // SPELL_AURA_OVERRIDE_SPELLS (SpellAuraDefines.h:373)
 	spellIconCheatDeath                               = 2109 // Cheat Death dummy aura (Unit.cpp:7078)
 	spellIconImprovedInsectSwarm                      = 1771 // Improved Insect Swarm talent dummy aura (SpellEffects.cpp:521)
 	spellIconRendAndTear                              = 2859 // Rend and Tear talent dummy aura (SpellEffects.cpp:3306)
@@ -8130,10 +8131,7 @@ func (s *session) checkFlyCast(spell wotlk.Spell) uint8 {
 	if area.Flags&areaFlagNoFlyZone != 0 {
 		return spellFailedNotHere
 	}
-	s.server.wgMu.RLock()
-	wg := s.server.wgState
-	s.server.wgMu.RUnlock()
-	if wg != nil && wg.ZoneID == s.player.Zone && !wg.wgCanFlyIn() {
+	if wg := s.wgForZone(s.player.Zone); wg != nil && !wg.wgCanFlyIn() {
 		return spellFailedNotHere
 	}
 	return 0
@@ -42818,7 +42816,8 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	wasGhost := false
 	wasPreventResurrection := false
 	wasFactionAura := false
-	wasTransform := false
+	wasTransform, wasCloneCaster := false, false
+	removedOverrideSpells, wasOverrideSpells := int32(0), false
 	wasShapeshift := false
 	removedShapeshiftForm := uint8(0)
 	wasStealth := false
@@ -42968,10 +42967,12 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 				}
 			}
 			wasTransform = s.activeAuraHasEffect(aura, spellAuraTransform)
+			wasCloneCaster = s.activeAuraHasEffect(aura, spellAuraCloneCaster)
 			var shapeData *wotlk.Store
 			if s.server != nil {
 				shapeData = s.server.Data
 			}
+			removedOverrideSpells, wasOverrideSpells = auraEffectMiscValue(shapeData, aura, spellAuraOverrideSpells)
 			if miscValue, ok := auraEffectMiscValue(shapeData, aura, spellAuraModShapeshift); ok {
 				wasShapeshift = true
 				if miscValue >= 0 && miscValue <= 255 {
@@ -43489,6 +43490,12 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	// AuraEffect::HandleComprehendLanguage remove leg
 	// (SpellAuraEffects.cpp:4834-4842): clear only when no other 244 aura
 	// remains (HasAuraType gate).
+	if wasOverrideSpells {
+		s.setOverrideSpells(uint32(removedOverrideSpells), false)
+	}
+	if wasCloneCaster {
+		s.removeCloneCaster(context.Background())
+	}
 	if wasComprehendLanguage && s.player != nil && !s.hasAuraType(spellAuraComprehendLanguage) {
 		s.player.UnitFlags2 &^= unitFlag2ComprehendLang
 	}
@@ -47795,6 +47802,12 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// (SpellAuraEffects.cpp:2716-2731): UNIT_FLAG2_FORCE_MOVEMENT.
 			targetSess.player.UnitFlags2 |= unitFlag2ForceMovement
 		}
+		if eff.Aura == spellAuraOverrideSpells {
+			targetSess.setOverrideSpells(uint32(eff.MiscValue), true)
+		}
+		if eff.Aura == spellAuraCloneCaster {
+			targetSess.applyCloneCaster(ctx, aura.CasterGUID)
+		}
 		if eff.Aura == spellAuraDetectAmore {
 			// AuraEffect::HandleDetectAmore apply leg
 			// (SpellAuraEffects.cpp:1499-1524): the misc-indexed aura-vision
@@ -48818,6 +48831,14 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 		if m := s.server.findCreatureMotion(targetKey.Map, targetKey.InstanceID, targetGUID); m != nil {
 			s.server.applyCreatureShapeshiftAura(ctx, targetKey, m, spell, eff.MiscValue)
 		}
+	}
+	// AuraEffect::HandleAuraTransform / HandleAuraCloneCaster apply legs
+	// (SpellAuraEffects.cpp:1911-2101, 2149-2160), creature target.
+	if eff.Aura == spellAuraTransform {
+		s.server.restoreCreatureDisplayID(ctx, targetKey)
+	}
+	if eff.Aura == spellAuraCloneCaster {
+		s.server.setCreatureCloneCaster(ctx, targetKey, aura.CasterGUID, true)
 	}
 	// AuraEffect::HandleAuraModDmgImmunity (SpellAuraEffects.cpp:3211-3212):
 	// a fresh 40 effect re-evaluates threat suppression on the target's
@@ -54808,7 +54829,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	wasHover := false
 	wasStalked := false
 	wasFly := false
-	wasTransform := false
+	wasTransform, wasCloneCaster := false, false
 	wasShapeshift := false
 	removedShapeshiftForm := uint8(0)
 	var removedLinkedTriggers []linkedTriggerRef
@@ -54859,6 +54880,7 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
 				// from the REMAINING auras once this one is erased below.
 				wasTransform = s.server.auraHasEffectType(aura, spellAuraTransform)
+				wasCloneCaster = s.server.auraHasEffectType(aura, spellAuraCloneCaster)
 				wasShapeshift = s.server.auraHasEffectType(aura, spellAuraModShapeshift)
 				if miscValue, ok := auraEffectMiscValue(s.server.Data, aura, spellAuraModShapeshift); ok && miscValue >= 0 && miscValue <= 255 {
 					removedShapeshiftForm = uint8(miscValue)
@@ -54975,6 +54997,9 @@ func (s *session) removeCreatureAuraTimed(key creatureAuraKey, spellID uint32, s
 	}
 	if wasTransform || (wasShapeshift && s.server.creatureFormDisplayID(s.server.findCreatureMotion(key.Map, key.InstanceID, key.GUID), removedShapeshiftForm, spellID) != 0) {
 		s.server.restoreCreatureDisplayID(context.Background(), key)
+	}
+	if wasCloneCaster {
+		s.server.setCreatureCloneCaster(context.Background(), key, 0, false)
 	}
 	if finalTick != nil {
 		advanceAuraDuration(finalTick, time.Now())
@@ -55514,7 +55539,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	wasHover := false
 	wasStalked := false
 	wasFly := false
-	wasTransform := false
+	wasTransform, wasCloneCaster := false, false
 	wasShapeshift := false
 	removedShapeshiftForm := uint8(0)
 	wasBindSight := false
@@ -55584,6 +55609,7 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 				// (SpellAuraEffects.cpp:2114/:1808) re-derive the display
 				// from the REMAINING auras once this one is erased below.
 				wasTransform = s.auraHasEffectType(aura, spellAuraTransform)
+				wasCloneCaster = s.auraHasEffectType(aura, spellAuraCloneCaster)
 				wasShapeshift = s.auraHasEffectType(aura, spellAuraModShapeshift)
 				if miscValue, ok := auraEffectMiscValue(s.Data, aura, spellAuraModShapeshift); ok && miscValue >= 0 && miscValue <= 255 {
 					removedShapeshiftForm = uint8(miscValue)
@@ -55685,6 +55711,9 @@ func (s *Server) removeCreatureAuraWithMode(key creatureAuraKey, spellID uint32,
 	}
 	if wasTransform || (wasShapeshift && s.creatureFormDisplayID(s.findCreatureMotion(key.Map, key.InstanceID, key.GUID), removedShapeshiftForm, spellID) != 0) {
 		s.restoreCreatureDisplayID(context.Background(), key)
+	}
+	if wasCloneCaster {
+		s.setCreatureCloneCaster(context.Background(), key, 0, false)
 	}
 	if wasMounted && auraWasPresent {
 		s.removeCreatureMountedAura(key)

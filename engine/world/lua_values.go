@@ -606,7 +606,7 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		case unitFieldWatchedFaction:
 			return state.WatchedFaction, true
 		case playerFieldBytes2:
-			return uint32(state.AuraVision) << 24, true
+			return uint32(state.OverrideSpellID) | uint32(state.AuraVision)<<24, true
 		case unitFieldMaxLevel:
 			maxLevel := uint32(80)
 			if s.server != nil && s.server.Config.MaxPlayerLevel > 0 && s.server.Config.MaxPlayerLevel <= 100 {
@@ -737,7 +737,7 @@ func playerIndexedValueBackend(s *session, state *playerState) indexedValueBacke
 		case unitFieldWatchedFaction:
 			state.WatchedFaction = value
 		case playerFieldBytes2:
-			state.AuraVision = uint8(value >> 24)
+			state.OverrideSpellID, state.AuraVision = uint16(value), uint8(value>>24)
 		case playerFieldDuelArbiter:
 			state.DuelArbiter = state.DuelArbiter&0xFFFFFFFF00000000 | uint64(value)
 		case playerFieldDuelArbiter + 1:

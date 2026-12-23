@@ -3,12 +3,19 @@ package world
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
+	"crypto/md5"
 	"io"
 
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/database"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
-const standardAddonCRC = 0x4c1c776d
+const (
+	maxSecureAddons         = 25
+	addonBanned       uint8 = 0
+	addonSecureHidden uint8 = 2
+)
 
 var addonTData = []byte{
 	0xC3, 0x5B, 0x50, 0x84, 0xB9, 0x3E, 0x32, 0x42, 0x8C, 0xD0, 0xC7, 0x48, 0xFA, 0x0E, 0x5D, 0x54,
@@ -29,87 +36,139 @@ var addonTData = []byte{
 	0x0D, 0x36, 0xEA, 0x01, 0xE0, 0xAA, 0x91, 0x20, 0x54, 0xF0, 0x72, 0xD8, 0x1E, 0xC7, 0x89, 0xD2,
 }
 
-type addonEntry struct {
-	enabled bool
-	crc     uint32
+type secureAddon struct {
+	name   string
+	status uint8
+	hasKey bool
 }
 
-// buildAddonInfoResponse mirrors AddonHandler::BuildAddonPacket (AddonHandler.cpp).
-// It returns ok=false when the source packet is broken (C++ returns false and
-// the caller sends nothing) — an empty-addon success still returns ok=true.
-func buildAddonInfoResponse(payload []byte) ([]byte, bool) {
-	if len(payload) < 4 {
-		return nil, false
+type bannedAddon struct {
+	id                  uint32
+	nameMD5, versionMD5 [md5.Size]byte
+	timestamp           uint32
+}
+
+// loadAddons mirrors AddonMgr::LoadFromDB (AddonMgr.cpp:44-96); banned rows are numbered after the client's own BannedAddOns.dbc.
+func (s *Server) loadAddons(ctx context.Context) {
+	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		return
 	}
-	reader := protocol.NewReader(payload)
-	uncompressedSize, err := reader.ReadU32()
-	if err != nil || uncompressedSize == 0 || uncompressedSize > 0xFFFFF || reader.Remaining() == 0 {
-		return nil, false
+	s.knownAddons, s.bannedAddons = make(map[string]uint32), nil
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT name, crc FROM addons")
+	if err != nil {
+		s.Logger.Warn("failed to load known addons", "error", err)
+		return
 	}
-	compressed := bytes.NewReader(reader.Bytes()[reader.Position():])
-	zreader, zerr := zlib.NewReader(compressed)
-	if zerr != nil {
-		return nil, false
-	}
-	decoded, readErr := io.ReadAll(io.LimitReader(zreader, int64(uncompressedSize)+1))
-	_ = zreader.Close()
-	if readErr != nil || len(decoded) > int(uncompressedSize) {
-		return nil, false
-	}
-	var addons []addonEntry
-	decodedReader := protocol.NewReader(decoded)
-	if count, countErr := decodedReader.ReadU32(); countErr == nil {
-		for i := uint32(0); i < count; i++ {
-			if _, err := decodedReader.ReadCString(); err != nil {
-				return nil, false
-			}
-			if decodedReader.Remaining() < 1+4+4 {
-				return nil, false
-			}
-			enabled, _ := decodedReader.ReadU8()
-			crc, _ := decodedReader.ReadU32()
-			_, _ = decodedReader.ReadU32()
-			addons = append(addons, addonEntry{enabled: enabled != 0, crc: crc})
+	for rows.Next() {
+		var name string
+		var crc uint32
+		if err := rows.Scan(&name, &crc); err == nil {
+			s.knownAddons[name] = crc
 		}
-	} else {
-		// AddonHandler.cpp: BuildAddonPacket reads the addon count with
-		// ByteBuffer operator>> (throws on over-read); a decoded block
-		// shorter than 4 bytes sends nothing.
-		return nil, false
 	}
-	// AddonHandler.cpp: the trailing unk4 is read unconditionally after the
-	// addon loop; a block ending inside it throws, so no response goes out.
-	if decodedReader.Remaining() < 4 {
-		return nil, false
+	_ = rows.Close()
+	dbcRows := uint32(0)
+	if s.Data != nil {
+		if file, err := s.Data.File("BannedAddOns"); err == nil {
+			for index := 0; index < file.Records(); index++ {
+				if record, err := file.Record(index); err == nil {
+					dbcRows = max(dbcRows, record.Uint32Unchecked(0)+1)
+				}
+			}
+		}
 	}
+	query := "SELECT Id, Name, Version, UNIX_TIMESTAMP(Timestamp) FROM banned_addons ORDER BY Timestamp"
+	if s.CharactersStore.Backend == database.BackendSQLite {
+		query = "SELECT Id, Name, Version, CAST(strftime('%s', Timestamp) AS INTEGER) FROM banned_addons ORDER BY Timestamp"
+	}
+	if rows, err = s.CharactersStore.DB.QueryContext(ctx, query); err != nil {
+		s.Logger.Warn("failed to load banned addons", "error", err)
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var addon bannedAddon
+		var name, version string
+		if err := rows.Scan(&addon.id, &name, &version, &addon.timestamp); err != nil {
+			s.Logger.Warn("banned addon row skipped", "error", err)
+			continue
+		}
+		addon.id += dbcRows
+		addon.nameMD5, addon.versionMD5 = md5.Sum([]byte(name)), md5.Sum([]byte(version))
+		s.bannedAddons = append(s.bannedAddons, addon)
+	}
+	s.Logger.Info("loaded addons", "known", len(s.knownAddons), "banned", len(s.bannedAddons))
+}
+
+// readAddonsInfo mirrors WorldSession::ReadAddonsInfo (WorldSession.cpp:1071-1147); addons after a truncated entry stay banned without a key.
+func (s *Server) readAddonsInfo(payload []byte) []secureAddon {
+	reader := protocol.NewReader(payload)
+	size, err := reader.ReadU32()
+	if err != nil || size == 0 || size > 0xFFFFF {
+		return nil
+	}
+	stream, err := zlib.NewReader(bytes.NewReader(payload[reader.Position():]))
+	if err != nil {
+		return nil
+	}
+	defer stream.Close()
+	decoded, err := io.ReadAll(io.LimitReader(stream, int64(size)+1))
+	if err != nil || len(decoded) > int(size) {
+		return nil
+	}
+	data := protocol.NewReader(append(decoded, make([]byte, int(size)-len(decoded))...))
+	count, err := data.ReadU32()
+	if err != nil {
+		return nil
+	}
+	addons := make([]secureAddon, min(count, maxSecureAddons))
+	for i := range addons {
+		addon := &addons[i]
+		if addon.name, err = data.ReadCString(); err != nil {
+			break
+		}
+		key, err := data.ReadI8()
+		if err != nil {
+			break
+		}
+		addon.hasKey = key > 0
+		crc, err := data.ReadU32()
+		if err != nil {
+			break
+		}
+		if _, err = data.ReadU32(); err != nil {
+			break
+		}
+		if known, ok := s.knownAddons[addon.name]; ok && (crc == known || !addon.hasKey) {
+			addon.status = addonSecureHidden
+		}
+	}
+	return addons
+}
+
+// buildAddonsInfo mirrors WorldSession::SendAddonsInfo (WorldSession.cpp:1149-1224).
+func (s *Server) buildAddonsInfo(addons []secureAddon) []byte {
 	response := protocol.NewBuffer(4 + len(addons)*8)
 	for _, addon := range addons {
-		state := uint8(1)
-		unk1 := uint8(0)
-		unk3 := uint8(1)
-		if addon.enabled {
-			state = 2
-			unk1 = 1
-			unk3 = 0
-		}
-		response.WriteU8(state)
-		response.WriteU8(unk1)
-		if unk1 != 0 {
-			unk := uint8(0)
-			if addon.crc != standardAddonCRC {
-				unk = 1
-			}
-			response.WriteU8(unk)
-			if unk != 0 {
+		infoProvided := addon.status != addonBanned || addon.hasKey
+		response.WriteU8(addon.status)
+		response.WriteBool(infoProvided)
+		if infoProvided {
+			response.WriteBool(!addon.hasKey)
+			if !addon.hasKey {
 				response.Write(addonTData)
 			}
 			response.WriteU32(0)
 		}
-		response.WriteU8(unk3)
-		if unk3 != 0 {
-			response.WriteU8(0)
-		}
+		response.WriteU8(0)
 	}
-	response.WriteU32(0)
-	return response.Bytes(), true
+	response.WriteU32(uint32(len(s.bannedAddons)))
+	for _, banned := range s.bannedAddons {
+		response.WriteU32(banned.id)
+		response.Write(banned.nameMD5[:])
+		response.Write(banned.versionMD5[:])
+		response.WriteU32(banned.timestamp)
+		response.WriteU32(1)
+	}
+	return response.Bytes()
 }

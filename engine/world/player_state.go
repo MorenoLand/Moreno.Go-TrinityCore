@@ -154,6 +154,7 @@ const (
 	unitFlag2DisarmRanged                  uint32 = 0x00000400 // UNIT_FLAG2_DISARM_RANGED (UnitDefines.h:170)
 	unitFlag2DisableTurn                   uint32 = 0x00008000 // UNIT_FLAG2_DISABLE_TURN (UnitDefines.h:175)
 	unitFlag2ComprehendLang                uint32 = 0x00000008 // UNIT_FLAG2_COMPREHEND_LANG (UnitDefines.h:164)
+	unitFlag2MirrorImage                   uint32 = 0x00000010 // UNIT_FLAG2_MIRROR_IMAGE (UnitDefines.h:165)
 	unitFlag2ForceMovement                 uint32 = 0x00000040 // UNIT_FLAG2_FORCE_MOVEMENT (UnitDefines.h:167)
 	unitFlagInCombat                       uint32 = 0x00080000
 	unitFlagNonAttackable                  uint32 = 0x00000002 // UNIT_FLAG_NON_ATTACKABLE (UnitDefines.h:125)
@@ -390,6 +391,7 @@ type playerState struct {
 	CreatedByGUID         uint64 // UNIT_FIELD_CREATEDBY (Unit.h:1149): script-settable via SetCreatorGUID; 0 = Empty, the C++ default for players (Player.cpp:17901)
 	StandFlags            uint8
 	AuraVision            uint8
+	OverrideSpellID       uint16
 	NoReagentMask         [3]uint32
 	TaxiMask              [taxiMaskSize]uint32
 	QuestLog              [playerQuestLogSlots]questLogEntry
@@ -1261,7 +1263,11 @@ func (s *session) loadTransformDisplay(ctx context.Context, state *playerState) 
 		s.setPlayerDisplayGender(ctx, state, formDisplayID)
 		return
 	}
-	// Native tail: SetDisplayId(GetNativeDisplayId()).
+	s.setNativeDisplay(ctx, state)
+}
+
+// setNativeDisplay is SetDisplayId(GetNativeDisplayId()).
+func (s *session) setNativeDisplay(ctx context.Context, state *playerState) {
 	if state.NativeDisplayIDOverrideSet {
 		state.TransformDisplayID = state.NativeDisplayIDOverride
 		state.TransformDisplayIDSet = true
@@ -5155,7 +5161,7 @@ func (s *Server) buildPlayerUpdateForRecipient(state playerState, targetSelf, pa
 		}
 	}
 	values[unitFieldPlayerBytes2] = uint32(state.FacialStyle) | uint32(state.BankBagSlots)<<16 | uint32(state.RestState)<<24
-	values[playerFieldBytes2] = uint32(state.AuraVision) << 24
+	values[playerFieldBytes2] = uint32(state.OverrideSpellID) | uint32(state.AuraVision)<<24
 	values[unitFieldPlayerBytes3] = uint32(state.Gender) | uint32(uint8(state.DrunkenState))<<8 | uint32(state.ArenaFaction)<<24
 	values[playerFieldFakeInebriation] = state.FakeInebriation
 	values[unitFieldGuildID] = state.GuildID

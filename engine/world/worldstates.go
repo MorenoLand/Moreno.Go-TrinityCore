@@ -119,18 +119,15 @@ func (s *session) sendBGWeekendWorldStates(ctx context.Context) {
 // — not just players standing in Wintergrasp — gets the Wintergrasp
 // active state (3801: 0 in wartime, 1 in peacetime) and the
 // time-to-next-battle clock (4354: GameTime plus the peacetime timer in
-// seconds, GameTime alone in wartime). The Wintergrasp enable gate is
-// the battlefield's Enabled flag (Battlefield::m_IsEnabled,
-// Battlefield.cpp:42); the WG live sender covers the same two states
-// for players inside the zone, with identical values.
+// seconds, GameTime alone in wartime). The gate is Wintergrasp.Enable
+// itself, not the flag .bf enable toggles; the WG live sender covers the
+// same two states for players inside the zone, with identical values.
 func (s *session) sendBattlefieldWorldStates() {
-	if s == nil || s.server == nil {
+	if s == nil || s.server == nil || !s.server.Config.WintergraspEnable {
 		return
 	}
 	wg := s.server.getOrCreateWGState()
-	if wg == nil || !wg.Enabled {
-		return
-	}
+	wg.mu.Lock()
 	var active uint32 = 1
 	var timer uint32
 	if wg.IsActive {
@@ -138,6 +135,7 @@ func (s *session) sendBattlefieldWorldStates() {
 	} else {
 		timer = uint32(wg.Timer.Seconds())
 	}
+	wg.mu.Unlock()
 	s.sendWorldState(WGWorldStateActive, active)
 	s.sendWorldState(WGWorldStateClock2, uint32(time.Now().Unix())+timer)
 }

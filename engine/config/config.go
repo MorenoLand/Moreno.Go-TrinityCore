@@ -296,6 +296,14 @@ type Config struct {
 	ArenaWinRatingModifier2                 float64
 	WintergraspBattleTime                   int32
 	WintergraspNoBattleTime                 int32
+	PacketSpoofPolicy                       uint32 // CONFIG_PACKET_SPOOF_POLICY ("PacketSpoof.Policy", default 1: kick)
+	PacketSpoofBanMode                      uint32 // CONFIG_PACKET_SPOOF_BANMODE ("PacketSpoof.BanMode", default 0: account)
+	PacketSpoofBanDuration                  uint32 // CONFIG_PACKET_SPOOF_BANDURATION ("PacketSpoof.BanDuration", seconds, default 86400)
+	WintergraspEnable                       bool   // CONFIG_WINTERGRASP_ENABLE ("Wintergrasp.Enable", default false)
+	WintergraspPlayerMax                    uint32 // CONFIG_WINTERGRASP_PLR_MAX ("Wintergrasp.PlayerMax", default 100)
+	WintergraspPlayerMin                    uint32 // CONFIG_WINTERGRASP_PLR_MIN ("Wintergrasp.PlayerMin", default 0)
+	WintergraspPlayerMinLevel               uint32 // CONFIG_WINTERGRASP_PLR_MIN_LVL ("Wintergrasp.PlayerMinLvl", default 77)
+	WintergraspCrashRestartTime             uint32 // CONFIG_WINTERGRASP_RESTART_AFTER_CRASH ("Wintergrasp.CrashRestartTimer", minutes, default 10)
 	ArenaMatchmakerRatingModifier           float64
 	PlayerLimit                             uint32
 	DisconnectToleranceInterval             uint32
@@ -444,6 +452,11 @@ func Default() Config {
 	c.ArenaStartMatchmakerRating = 1500
 	c.WintergraspBattleTime = 30
 	c.WintergraspNoBattleTime = 150
+	c.WintergraspPlayerMax = 100
+	c.PacketSpoofPolicy = 1
+	c.PacketSpoofBanDuration = 86400
+	c.WintergraspPlayerMinLevel = 77
+	c.WintergraspCrashRestartTime = 10
 	c.ArenaLoseRatingModifier = 24.0
 	c.ArenaWinRatingModifier1 = 48.0
 	c.ArenaWinRatingModifier2 = 24.0
@@ -1335,6 +1348,28 @@ func (c *Config) set(key, value string) error {
 		return setInt32(&c.WintergraspBattleTime, key, value)
 	case "Wintergrasp.NoBattleTimer":
 		return setInt32(&c.WintergraspNoBattleTime, key, value)
+	case "PacketSpoof.Policy":
+		return setUint32(&c.PacketSpoofPolicy, key, value)
+	case "PacketSpoof.BanMode":
+		if err := setUint32(&c.PacketSpoofBanMode, key, value); err != nil {
+			return err
+		}
+		if c.PacketSpoofBanMode != 2 {
+			c.PacketSpoofBanMode = 0
+		}
+		return nil
+	case "PacketSpoof.BanDuration":
+		return setUint32(&c.PacketSpoofBanDuration, key, value)
+	case "Wintergrasp.Enable":
+		return setBool(&c.WintergraspEnable, key, value)
+	case "Wintergrasp.PlayerMax":
+		return setUint32(&c.WintergraspPlayerMax, key, value)
+	case "Wintergrasp.PlayerMin":
+		return setUint32(&c.WintergraspPlayerMin, key, value)
+	case "Wintergrasp.PlayerMinLvl":
+		return setUint32(&c.WintergraspPlayerMinLevel, key, value)
+	case "Wintergrasp.CrashRestartTimer":
+		return setUint32(&c.WintergraspCrashRestartTime, key, value)
 	case "AlwaysMaxSkillForLevel":
 		return setBool(&c.AlwaysMaxSkillForLevel, key, value)
 	case "AlwaysMaxWeaponSkill":

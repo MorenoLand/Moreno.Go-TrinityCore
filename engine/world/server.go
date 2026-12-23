@@ -69,6 +69,8 @@ type Server struct {
 	allowedSecurityLevel    uint8
 	Config                  config.Config
 	clientCacheVersion      uint32
+	knownAddons             map[string]uint32
+	bannedAddons            []bannedAddon
 	Features                *Features
 	Data                    *wotlk.Store
 	ipLocations             *iplocation.Store
@@ -1069,6 +1071,7 @@ type session struct {
 	latency            atomic.Uint32
 	lastPing           time.Time
 	overSpeedPings     uint32
+	packetCounters     map[uint32]*packetCounter
 	deathExpireTime    int64
 	deathTimer         time.Time
 	pvpDeath           bool // PLAYER_EXTRA_PVP_DEATH analog (Player.h:450/971): Unit::Kill records it, CreateCorpse consumes it
@@ -1373,6 +1376,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 		return err
 	}
 	s.loadClientCacheVersion(ctx)
+	s.loadAddons(ctx)
 	s.repairGuildRankOverrides(ctx)
 	s.ensureCalendarEventGuildIDs(ctx)
 	s.loadCustomChannels(ctx)
@@ -1392,6 +1396,7 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadDungeonEncounters(ctx)
 	s.loadContinentTransports(ctx)
 	s.loadWorldStates(ctx)
+	s.getOrCreateWGState()
 	s.loadBattlegroundTemplates(ctx)
 	s.loadPools(ctx)
 	s.loadQuestPools(ctx)
@@ -3777,6 +3782,10 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) {
 			state.debug("transfer-window packet dropped", "account", state.accountName, "opcode", opcodeName(header.Opcode))
 			state.resetTimeoutTime(false)
 			continue
+		}
+		// The limit is checked right before the hooks and the handler (WorldSession.cpp:326, 342, 359, 383).
+		if state.authed && !socketHandledOpcode(header.Opcode) && !isNullClientOpcode(header.Opcode) && !state.allowPacket(ctx, header.Opcode, time.Now()) {
+			return
 		}
 		if !state.logoutAt.IsZero() && !time.Now().Before(state.logoutAt) {
 			// WorldSession::Update (WorldSession.cpp:302-472) drains the
@@ -10831,13 +10840,10 @@ func (s *session) initializeSession(ctx context.Context) bool {
 		}
 	}
 	s.inQueue = false
-	// AddonHandler::BuildAddonPacket (AddonHandler.cpp) returns false on a
-	// broken addon packet and the caller sends nothing — only build and send
-	// SMSG_ADDON_INFO when the parse succeeded.
-	if addonInfo, ok := buildAddonInfoResponse(s.pendingAddonInfo); ok {
-		if err := s.write(uint16(protocol.OpcodeSMSG_ADDON_INFO), addonInfo, true); err != nil {
-			return false
-		}
+	// WorldSession::InitializeSessionCallback (WorldSession.cpp:1342) answers
+	// even a broken addon packet, with an empty addon list.
+	if err := s.write(uint16(protocol.OpcodeSMSG_ADDON_INFO), s.server.buildAddonsInfo(s.server.readAddonsInfo(s.pendingAddonInfo)), true); err != nil {
+		return false
 	}
 	s.pendingAddonInfo = nil
 	cacheVersion := protocol.NewBuffer(4)
