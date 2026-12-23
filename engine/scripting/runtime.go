@@ -198,9 +198,9 @@ const (
 	// clearCreatureDeathState, the Unit::setDeathState twin, plus the
 	// session onCreatureKilled funnel arm) fires this event with
 	// (event, instance_data, map, unit), letting the Lua instance
-	// script run the OnUnitDeath switch. Fires for creature deaths
-	// only; player deaths in instances take a separate session path
-	// with no fire yet.
+	// script run the OnUnitDeath switch. Player deaths in instances
+	// fire it too (triggerInstanceUnitDeathPlayer), matching
+	// Unit::setDeathState firing for both unit kinds.
 	InstanceEventOnUnitDeath = 9
 	// InstanceEventOnPlayerLeave is a Go-only extension on the same
 	// free-slot precedent: C++ InstanceScript::OnPlayerLeave

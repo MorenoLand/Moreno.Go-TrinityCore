@@ -374,6 +374,9 @@ type Server struct {
 	instanceBossStates       map[instanceAdmissionKey]map[uint32]uint8
 	instanceGuidMu           sync.RWMutex
 	instanceGuids            map[instanceAdmissionKey]map[uint32]uint64
+	instanceScriptDataMu     sync.RWMutex
+	instanceScriptData       map[instanceAdmissionKey]map[uint32]uint32
+	instanceScriptData64     map[instanceAdmissionKey]map[uint32]uint64
 	instanceDataMu           sync.Mutex
 	instanceDataObjects      map[instanceAdmissionKey]*scripting.Object
 	instanceSpawnGroupMu     sync.RWMutex

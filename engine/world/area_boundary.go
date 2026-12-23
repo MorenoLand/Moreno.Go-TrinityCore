@@ -12,7 +12,7 @@ type areaBoundary interface {
 	within(x, y, z float32) bool
 }
 
-// circleBoundary mirrors CircleBoundary (AreaBoundary.cpp:37-47): 2D
+// circleBoundary mirrors CircleBoundary (AreaBoundary.cpp:37-46): 2D
 // distance from the center against the squared radius.
 type circleBoundary struct {
 	centerX, centerY float32
@@ -21,8 +21,8 @@ type circleBoundary struct {
 }
 
 func (b circleBoundary) within(x, y, z float32) bool {
-	offX := float64(b.centerX - x)
-	offY := float64(b.centerY - y)
+	offX := float64(b.centerX) - float64(x)
+	offY := float64(b.centerY) - float64(y)
 	inside := offX*offX+offY*offY <= b.radius*b.radius
 	return inside != b.inverted
 }
@@ -39,7 +39,7 @@ func (b rectangleBoundary) within(x, y, z float32) bool {
 	return inside != b.inverted
 }
 
-// zRangeBoundary mirrors ZRangeBoundary (AreaBoundary.cpp:92-98):
+// zRangeBoundary mirrors ZRangeBoundary (AreaBoundary.cpp:92-97):
 // inclusive Z band.
 type zRangeBoundary struct {
 	minZ, maxZ float32
@@ -51,7 +51,7 @@ func (b zRangeBoundary) within(x, y, z float32) bool {
 	return inside != b.inverted
 }
 
-// unionBoundary mirrors BoundaryUnionBoundary (AreaBoundary.cpp:101-116):
+// unionBoundary mirrors BoundaryUnionBoundary (AreaBoundary.cpp:101-114):
 // inside when either half contains the point.
 type unionBoundary struct {
 	first, second areaBoundary
@@ -63,7 +63,7 @@ func (b unionBoundary) within(x, y, z float32) bool {
 	return inside != b.inverted
 }
 
-// ellipseBoundary mirrors EllipseBoundary (AreaBoundary.cpp:57-66):
+// ellipseBoundary mirrors EllipseBoundary (AreaBoundary.cpp:50-57):
 // (offX^2)*(rY^2/rX^2) + offY^2 <= rY^2, the C++ form verbatim.
 type ellipseBoundary struct {
 	centerX, centerY float32
@@ -77,37 +77,75 @@ func newEllipseBoundary(centerX, centerY float32, radiusX, radiusY float64) elli
 }
 
 func (b ellipseBoundary) within(x, y, z float32) bool {
-	offX := float64(b.centerX - x)
-	offY := float64(b.centerY - y)
+	offX := float64(b.centerX) - float64(x)
+	offY := float64(b.centerY) - float64(y)
 	inside := (offX*offX)*b.scaleXSq+(offY*offY) <= b.radiusY*b.radiusY
 	return inside != b.inverted
 }
 
 // parallelogramBoundary mirrors ParallelogramBoundary
-// (AreaBoundary.cpp:92-113): corners A, B, D with C = D + (B - A); the
-// point is inside when all four edge half-plane signs agree.
+// (AreaBoundary.cpp:76-88): corners A, B, D with C = D + (B - A); the
+// point is inside when all four edge half-plane signs agree. Corners
+// and edge deltas are double, the C++ DoublePosition storage
+// (AreaBoundary.h:34-67) — float32 subtraction before widening would
+// round the deltas the half-plane tests multiply.
 type parallelogramBoundary struct {
-	aX, aY, bX, bY, cX, cY, dX, dY float32
+	aX, aY, bX, bY, cX, cY, dX, dY float64
 	abx, aby, dax, day             float64
 	inverted                       bool
 }
 
 func newParallelogramBoundary(aX, aY, bX, bY, dX, dY float32) parallelogramBoundary {
-	cX := dX + (bX - aX)
-	cY := dY + (bY - aY)
+	ax, ay := float64(aX), float64(aY)
+	bx, by := float64(bX), float64(bY)
+	dx, dy := float64(dX), float64(dY)
 	return parallelogramBoundary{
-		aX: aX, aY: aY, bX: bX, bY: bY, cX: cX, cY: cY, dX: dX, dY: dY,
-		abx: float64(bX - aX), aby: float64(bY - aY),
-		dax: float64(aX - dX), day: float64(aY - dY),
+		aX: ax, aY: ay, bX: bx, bY: by,
+		cX: dx + (bx - ax), cY: dy + (by - ay), dX: dx, dY: dy,
+		abx: bx - ax, aby: by - ay,
+		dax: ax - dx, day: ay - dy,
 	}
 }
 
 func (b parallelogramBoundary) within(x, y, z float32) bool {
-	sign1 := (float64(x)-float64(b.bX))*b.aby-(float64(y)-float64(b.bY))*b.abx < 0
-	sign2 := (float64(x)-float64(b.aX))*b.day-(float64(y)-float64(b.aY))*b.dax < 0
-	sign3 := (float64(y)-float64(b.dY))*b.abx-(float64(x)-float64(b.dX))*b.aby < 0
-	sign4 := (float64(y)-float64(b.cY))*b.dax-(float64(x)-float64(b.cX))*b.day < 0
+	sign1 := (float64(x)-b.bX)*b.aby-(float64(y)-b.bY)*b.abx < 0
+	sign2 := (float64(x)-b.aX)*b.day-(float64(y)-b.aY)*b.dax < 0
+	sign3 := (float64(y)-b.dY)*b.abx-(float64(x)-b.dX)*b.aby < 0
+	sign4 := (float64(y)-b.cY)*b.dax-(float64(x)-b.cX)*b.day < 0
 	inside := sign1 == sign2 && sign2 == sign3 && sign3 == sign4
+	return inside != b.inverted
+}
+
+// triangleBoundary mirrors TriangleBoundary (AreaBoundary.cpp:61-72):
+// inside when all three edge half-plane signs agree, each sign taken
+// from the edge's end vertex exactly as the C++ forms it (sign1 from
+// B along AB, sign2 from C along BC, sign3 from A along CA), so a
+// point on an edge reads sign false for that edge. No C++ script
+// constructs one today; the type completes the AreaBoundary surface.
+type triangleBoundary struct {
+	aX, aY, bX, bY, cX, cY float64
+	abx, aby, bcx, bcy     float64
+	cax, cay               float64
+	inverted               bool
+}
+
+func newTriangleBoundary(aX, aY, bX, bY, cX, cY float32) triangleBoundary {
+	ax, ay := float64(aX), float64(aY)
+	bx, by := float64(bX), float64(bY)
+	cx, cy := float64(cX), float64(cY)
+	return triangleBoundary{
+		aX: ax, aY: ay, bX: bx, bY: by, cX: cx, cY: cy,
+		abx: bx - ax, aby: by - ay,
+		bcx: cx - bx, bcy: cy - by,
+		cax: ax - cx, cay: ay - cy,
+	}
+}
+
+func (b triangleBoundary) within(x, y, z float32) bool {
+	sign1 := (float64(x)-b.bX)*b.aby-(float64(y)-b.bY)*b.abx < 0
+	sign2 := (float64(x)-b.cX)*b.bcy-(float64(y)-b.cY)*b.bcx < 0
+	sign3 := (float64(x)-b.aX)*b.cay-(float64(y)-b.aY)*b.cax < 0
+	inside := sign1 == sign2 && sign2 == sign3
 	return inside != b.inverted
 }
 

@@ -2,6 +2,7 @@ package world
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"time"
 
@@ -43,8 +44,11 @@ func (s *Server) instanceDataObject(mapID, instanceID uint32) *scripting.Object 
 		// fires the Go-only INSTANCE_EVENT_ON_SET_DATA (8) hook with
 		// (event, instance_data, map, type, data); the handler runs the
 		// switch leg (e.g. Eye of Eternity DATA_VORTEX_HANDLING ->
-		// VortexHandling). No table write happens here: the C++ default
-		// SetData stores nothing, and persistence is the handler's job.
+		// VortexHandling). The write also lands in the script-data
+		// store first (the creature SetData transport precedent), so
+		// GetData below reads it back and a handler reading GetData
+		// sees the new value; the C++ default SetData itself stores
+		// nothing (ZoneScript.h:56), derived scripts keep members.
 		// Nested dispatch is safe: the runtime lock is re-entrant and
 		// triggerNUpdated merges nested consumption (DoAction fires
 		// CreatureEventOnDoAction from a Lua call frame the same way).
@@ -57,11 +61,80 @@ func (s *Server) instanceDataObject(mapID, instanceID uint32) *scripting.Object 
 			if err != nil {
 				return nil, err
 			}
+			s.setInstanceScriptData(mapID, instanceID, typ, data)
 			if s.Features == nil || s.Features.Scripts == nil {
 				return nil, nil
 			}
 			_, err = s.Features.Scripts.TriggerInstanceEvent(ctx, mapID, instanceID, scripting.InstanceEventOnSetData, obj, instanceMapObject(s, mapID, instanceID), typ, data)
 			return nil, err
+		},
+		// GetData(type) is the ZoneScript::GetData read bridge
+		// (ZoneScript.h:55): the stored value, or 0 for a type never
+		// set — the C++ default. A derived script whose GetData
+		// computes instead of reading a member has no override
+		// route here; its Lua port stores through SetData.
+		"GetData": func(_ context.Context, args []any) ([]any, error) {
+			typ, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			return []any{s.instanceScriptDataValue(mapID, instanceID, typ)}, nil
+		},
+		// SetData64/GetData64 are the ZoneScript 64-bit pair
+		// (ZoneScript.h:51-52) over the same store shape; no event
+		// fires, matching the C++ default no-op write / 0 read.
+		"SetData64": func(_ context.Context, args []any) ([]any, error) {
+			typ, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			if len(args) < 2 {
+				return nil, fmt.Errorf("missing value argument")
+			}
+			data, err := luaUint64(args[1])
+			if err != nil {
+				return nil, err
+			}
+			s.setInstanceScriptData64(mapID, instanceID, typ, data)
+			return nil, nil
+		},
+		"GetData64": func(_ context.Context, args []any) ([]any, error) {
+			typ, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			return []any{s.instanceScriptData64Value(mapID, instanceID, typ)}, nil
+		},
+		// SetGuidData(dataID, guid)/GetGuidData(dataID) are the
+		// ZoneScript guid pair (ZoneScript.h:48-49) over the instance
+		// guid store — the arbitrary-GUID write the creature-side
+		// SetGuidData(dataID) cannot express (it latches the caller's
+		// own GUID; C++ starters latch the engager's, e.g.
+		// boss_fathomlord_karathress.cpp SetGuidData(STARTER,
+		// who->GetGUID())). GetGuidData reads 0 for an unlatched
+		// type, the Go form of ObjectGuid::Empty; a zero guid write
+		// clears the slot (setInstanceGuidData).
+		"SetGuidData": func(_ context.Context, args []any) ([]any, error) {
+			dataID, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			if len(args) < 2 {
+				return nil, fmt.Errorf("missing value argument")
+			}
+			guid, err := luaUint64(args[1])
+			if err != nil {
+				return nil, err
+			}
+			s.setInstanceGuidData(mapID, instanceID, dataID, guid)
+			return nil, nil
+		},
+		"GetGuidData": func(_ context.Context, args []any) ([]any, error) {
+			dataID, err := luaUint32Arg(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			return []any{s.instanceGuidData(mapID, instanceID, dataID)}, nil
 		},
 		// StartTimedAchievement(timedType, entry) is the
 		// InstanceScript::DoStartTimedAchievement bridge
@@ -147,6 +220,61 @@ func (s *Server) instanceDataObject(mapID, instanceID uint32) *scripting.Object 
 	}
 	s.instanceDataObjects[key] = obj
 	return obj
+}
+
+// instanceScriptDataValue / setInstanceScriptData and the 64-bit pair
+// back the InstanceData GetData/SetData and GetData64/SetData64
+// bridges above: per-(map, instance) type->value stores, absent types
+// reading 0 (ZoneScript.h:51-56 defaults). Cleared with the map object
+// in instance_reset.go alongside the guid store.
+func (s *Server) instanceScriptDataValue(mapID, instanceID, typ uint32) uint32 {
+	if s == nil {
+		return 0
+	}
+	s.instanceScriptDataMu.RLock()
+	defer s.instanceScriptDataMu.RUnlock()
+	return s.instanceScriptData[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}][typ]
+}
+
+func (s *Server) setInstanceScriptData(mapID, instanceID, typ, data uint32) {
+	if s == nil {
+		return
+	}
+	key := instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
+	s.instanceScriptDataMu.Lock()
+	defer s.instanceScriptDataMu.Unlock()
+	if s.instanceScriptData == nil {
+		s.instanceScriptData = make(map[instanceAdmissionKey]map[uint32]uint32)
+	}
+	if s.instanceScriptData[key] == nil {
+		s.instanceScriptData[key] = make(map[uint32]uint32)
+	}
+	s.instanceScriptData[key][typ] = data
+}
+
+func (s *Server) instanceScriptData64Value(mapID, instanceID, typ uint32) uint64 {
+	if s == nil {
+		return 0
+	}
+	s.instanceScriptDataMu.RLock()
+	defer s.instanceScriptDataMu.RUnlock()
+	return s.instanceScriptData64[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}][typ]
+}
+
+func (s *Server) setInstanceScriptData64(mapID, instanceID, typ uint32, data uint64) {
+	if s == nil {
+		return
+	}
+	key := instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}
+	s.instanceScriptDataMu.Lock()
+	defer s.instanceScriptDataMu.Unlock()
+	if s.instanceScriptData64 == nil {
+		s.instanceScriptData64 = make(map[instanceAdmissionKey]map[uint32]uint64)
+	}
+	if s.instanceScriptData64[key] == nil {
+		s.instanceScriptData64[key] = make(map[uint32]uint64)
+	}
+	s.instanceScriptData64[key][typ] = data
 }
 
 // instanceDataForMap is the MapLive.InstanceData gate behind
