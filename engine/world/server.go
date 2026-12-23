@@ -430,7 +430,7 @@ type Server struct {
 	corpseGUIDSeq         map[corpseMapKey]uint32
 	corpseGUIDByOwner     map[corpseKey]uint32
 	corpseOwnerByGUID     map[corpseGUIDKey]uint64
-	corpseBones           map[corpseKey]*corpseBonesEntry
+	corpseBones           map[corpseGUIDKey]*corpseBonesEntry
 	creatureTextMgr       *creatureTextMgr
 	wardenCheckMgr        *wardenCheckMgr
 	spellChainMu          sync.RWMutex
@@ -486,6 +486,7 @@ type Server struct {
 	weather            map[uint32]*zoneWeather
 	weatherOverrides   map[uint32]zoneWeatherOverride
 	zoneLightOverrides map[uint32][]zoneLightOverride
+	zoneMusic          map[uint32]uint32
 	stopOnce           sync.Once
 }
 

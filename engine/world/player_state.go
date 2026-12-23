@@ -354,6 +354,9 @@ type playerState struct {
 	corpseMap, corpseInstanceID uint32
 	corpseDisplayID             uint32
 	corpseOrientation           float32
+	corpsePhaseMask             uint32
+	corpseBytes1, corpseBytes2  uint32
+	corpseGuildID               uint32
 	BaseMana                    uint32
 	ItemHealthBonus             uint32
 	ItemManaBonus               uint32

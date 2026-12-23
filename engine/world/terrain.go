@@ -642,6 +642,28 @@ func (s *Server) zoneAndAreaID(mapID uint32, x, y, z float32, _ uint32) (uint32,
 	return zoneID, areaID
 }
 
+// updateAreaDependentAurasOnMap mirrors Map::UpdateAreaDependentAuras
+// (Map.cpp:4836-4850): every in-world player on the map re-runs the
+// area- and zone-dependent aura legs. The C++ callers are the Strand
+// of the Ancients round transitions (BattlegroundSA.cpp:413, :931).
+func (s *Server) updateAreaDependentAurasOnMap(mapID uint32) {
+	if s == nil {
+		return
+	}
+	s.sessionsMu.RLock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for sess := range s.sessions {
+		if sess.worldReady.Load() && sess.player != nil && sess.player.Map == mapID {
+			sessions = append(sessions, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range sessions {
+		sess.updateAreaDependentAuras(context.Background(), sess.player.Zone, sess.areaID)
+		sess.applyZoneSpellAreaAutocasts(context.Background(), sess.player.Zone)
+	}
+}
+
 func (s *session) updateAreaDependentAuras(ctx context.Context, zoneID, areaID uint32) bool {
 	if s == nil || s.server == nil || s.server.Data == nil || s.player == nil {
 		return false

@@ -505,6 +505,7 @@ func (sa *saBattlegroundState) activateTitanRelic(s *Server, sess *session) {
 		sa.RoundTwoWarned = false
 		sa.RoundTwoHalfMinWarned = false
 		sa.resetObjects()
+		s.updateAreaDependentAurasOnMap(sa.MapID)
 		s.sendSAAllWorldStates(sa)
 		// Reference: BattlegroundSA::TitanRelicActivated round-one arm
 		// (BattlegroundSA.cpp:941-942): SPELL_END_OF_ROUND is cast on both teams
@@ -706,6 +707,7 @@ func (s *Server) TickSA(sa *saBattlegroundState, delta time.Duration) {
 			sa.RoundTwoWarned = false
 			sa.RoundTwoHalfMinWarned = false
 			sa.resetObjects()
+			s.updateAreaDependentAurasOnMap(sa.MapID)
 			s.sendSAAllWorldStates(sa)
 
 			s.broadcastBattlegroundMessage(sa.MapID, "Round 1 has ended! The defenders held the keep. Round 2 will begin shortly!")

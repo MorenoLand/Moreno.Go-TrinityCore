@@ -118,6 +118,7 @@ type dynamicGameObjectState struct {
 	AutoCloseTimer        *time.Timer
 	DespawnTimer          *time.Timer
 	RespawnTimer          *time.Timer // pending scheduleGameObjectRespawn timer; nil = no respawn pending (Map respawn-map twin for gameobjects)
+	RespawnAt             time.Time   // absolute respawn deadline beside RespawnTimer: the GetGORespawnTime twin (Map.h:586-593), read by linked-respawn dependents
 	// SpawnState is the state the GO was created with: the m_prevGoState twin
 	// (GameObject.h:314). C++ sets it once in Create (GameObject.cpp:131,349)
 	// and ResetDoorOrButton restores it (GameObject.cpp:1428) — it is NOT the
@@ -3750,6 +3751,7 @@ func (s *Server) despawnDynamicGameObject(guid uint64) {
 		if dyn.RespawnTimer != nil {
 			dyn.RespawnTimer.Stop()
 			dyn.RespawnTimer = nil
+			dyn.RespawnAt = time.Time{}
 		}
 		delete(s.dynamicGameObjects, guid)
 		if bucket := s.instanceGameObjects[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}]; bucket != nil {

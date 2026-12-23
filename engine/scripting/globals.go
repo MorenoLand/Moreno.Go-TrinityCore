@@ -1235,7 +1235,12 @@ type MapLive struct {
 	// method, so boss-script ports call the Map object's
 	// SetZoneOverrideLight (zone, area, override, transition).
 	SetZoneLightOverride func(context.Context, uint32, uint32, uint32, uint32)
-	WorldObject          func(context.Context, uint64) *Object
+	// SetZoneMusic is the Go-only Map::SetZoneMusic twin
+	// (Map.cpp:4749): C++ Eluna exposes no zone-music method, so
+	// boss-script ports call the Map object's SetZoneMusic
+	// (zone, music).
+	SetZoneMusic func(context.Context, uint32, uint32)
+	WorldObject  func(context.Context, uint64) *Object
 	// GameObjectByLowGuid resolves a gameobject by its DB counter
 	// half (the GetGUIDLow convention): Lua numbers cannot carry a
 	// packed 64-bit GO GUID, so callers pass the low GUID and the
@@ -1369,9 +1374,9 @@ func NewMapObject(mapID, instanceID uint32, live MapLive) *Object {
 			return []any{list}, nil
 		},
 		// SetWeather is MapMethods.h (zone, type, grade, all required).
-		// The C++ Trinity arm no-ops when the zone has no weather
-		// record (GetOrGenerateZoneDefaultWeather returns nil); the
-		// Go setZoneWeather twin no-ops the same way.
+		// The C++ Trinity arm generates the default weather object
+		// first and no-ops only when the zone has no game_weather
+		// row (GetOrGenerateZoneDefaultWeather returns nil).
 		"SetWeather": func(ctx context.Context, args []any) ([]any, error) {
 			zone, err := objectArgumentUint32(args, 0)
 			if err != nil {
@@ -1418,6 +1423,25 @@ func NewMapObject(mapID, instanceID uint32, live MapLive) *Object {
 			}
 			if live.SetZoneLightOverride != nil {
 				live.SetZoneLightOverride(ctx, zone, area, override, transition)
+			}
+			return nil, nil
+		},
+		// SetZoneMusic is the Go-only Map::SetZoneMusic twin
+		// (Map.cpp:4749): (zone, music, both required). C++ Eluna
+		// has no such method, so this exists only for boss-script
+		// ports (LK/gunship encounter music). A nil callback drops
+		// it, like SetZoneWeather. Music 0 clears.
+		"SetZoneMusic": func(ctx context.Context, args []any) ([]any, error) {
+			zone, err := objectArgumentUint32(args, 0)
+			if err != nil {
+				return nil, err
+			}
+			music, err := objectArgumentUint32(args, 1)
+			if err != nil {
+				return nil, err
+			}
+			if live.SetZoneMusic != nil {
+				live.SetZoneMusic(ctx, zone, music)
 			}
 			return nil, nil
 		},

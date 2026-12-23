@@ -485,24 +485,19 @@ type corpseGUIDKey struct {
 	low               uint32
 }
 
-// corpseBonesExpiry is the bones lifetime (Corpse::IsExpired, Corpse.cpp:209:
-// CORPSE_BONES expires after 60 minutes; Map::RemoveOldCorpses,
-// Map.cpp:4693-4701, despawns them on the corpse sweep).
-const corpseBonesExpiry = 60 * time.Minute
-
 // corpseBonesEntry is one server-side bones object (Map::_corpseBones):
 // the ownerless visual Map::ConvertCorpseToBones creates (Map.cpp:4627-4676),
 // kept so late arrivals and relogs see it (buildNearbyCorpseUpdates) until
-// the 60-minute expiry. Bones keep the corpse's low GUID
+// the corpse sweep. Bones keep the corpse's low GUID
 // (bones->Create(corpse->GetGUID().GetCounter()), Map.cpp:4653), so the
 // owner->low mapping stays live while the bones entry exists.
 type corpseBonesEntry struct {
 	lowGUID                      uint32
+	ownerLow                     uint64
 	displayID, bytes1, bytes2    uint32
 	guildID, flags, dynamicFlags uint32
 	phaseMask                    uint32
 	x, y, z, orientation         float32
-	createdAt                    time.Time
 	// lootLevel is the RemovedInsignia stash (Player::RemovedInsignia,
 	// Player.cpp:8513-8515): the victim's level is stored in the bones'
 	// loot gold field until the first SendLoot fills it, then consumed
@@ -655,7 +650,14 @@ func (s *Server) releaseCorpseGUIDForNewCorpse(mapID, instanceID uint32, ownerLo
 	s.corpseMu.Lock()
 	defer s.corpseMu.Unlock()
 	key := corpseKey{mapID: mapID, instanceID: instanceID, ownerLow: ownerLow}
-	if _, ok := s.corpseBones[key]; !ok {
+	standing := false
+	for boneKey, entry := range s.corpseBones {
+		if entry != nil && boneKey.mapID == mapID && boneKey.instanceID == instanceID && entry.ownerLow == ownerLow {
+			standing = true
+			break
+		}
+	}
+	if !standing {
 		return
 	}
 	if low, ok := s.corpseGUIDByOwner[key]; ok {
@@ -740,28 +742,25 @@ func (s *Server) registerCorpseBones(mapID, instanceID uint32, ownerLow uint64, 
 	s.corpseMu.Lock()
 	defer s.corpseMu.Unlock()
 	if s.corpseBones == nil {
-		s.corpseBones = make(map[corpseKey]*corpseBonesEntry)
+		s.corpseBones = make(map[corpseGUIDKey]*corpseBonesEntry)
 	}
 	e := entry
-	s.corpseBones[corpseKey{mapID: mapID, instanceID: instanceID, ownerLow: ownerLow}] = &e
+	e.ownerLow = ownerLow
+	// _corpseBones is a pointer set (Map.cpp:4604): several bones for
+	// one owner coexist, so the registry keys by the bones' own low
+	// GUID, never by owner.
+	s.corpseBones[corpseGUIDKey{mapID: mapID, instanceID: instanceID, low: entry.lowGUID}] = &e
 }
 
 // bonesEntryLocked returns the bones entry for a map-assigned low GUID,
 // resolving the owner through the reverse mapping first (the
 // ObjectAccessor::GetCorpse twin); the caller holds corpseMu.
 func (s *Server) bonesEntryLocked(mapID, instanceID uint32, low uint32) (*corpseBonesEntry, uint64, bool) {
-	if s.corpseOwnerByGUID == nil || s.corpseBones == nil {
+	entry, ok := s.corpseBones[corpseGUIDKey{mapID: mapID, instanceID: instanceID, low: low}]
+	if entry == nil || !ok {
 		return nil, 0, false
 	}
-	ownerLow, ok := s.corpseOwnerByGUID[corpseGUIDKey{mapID: mapID, instanceID: instanceID, low: low}]
-	if !ok {
-		return nil, 0, false
-	}
-	entry, ok := s.corpseBones[corpseKey{mapID: mapID, instanceID: instanceID, ownerLow: ownerLow}]
-	if entry == nil {
-		return nil, 0, false
-	}
-	return entry, ownerLow, true
+	return entry, entry.ownerLow, true
 }
 
 // setBonesInsigniaLoot attaches the RemovedInsignia loot record to a
@@ -769,13 +768,13 @@ func (s *Server) bonesEntryLocked(mapID, instanceID uint32, low uint32) (*corpse
 // flag, the victim's level stashed as the loot gold, and the looter as
 // lootRecipient. It returns the bones GUID, or 0 when no bones stand
 // for the owner on the map.
-func (s *Server) setBonesInsigniaLoot(mapID, instanceID uint32, ownerLow uint64, level uint32, recipient uint64) uint64 {
+func (s *Server) setBonesInsigniaLoot(mapID, instanceID uint32, lowGUID uint32, level uint32, recipient uint64) uint64 {
 	if s == nil {
 		return 0
 	}
 	s.corpseMu.Lock()
 	defer s.corpseMu.Unlock()
-	entry, ok := s.corpseBones[corpseKey{mapID: mapID, instanceID: instanceID, ownerLow: ownerLow}]
+	entry, ok := s.corpseBones[corpseGUIDKey{mapID: mapID, instanceID: instanceID, low: lowGUID}]
 	if entry == nil || !ok {
 		return 0
 	}
@@ -900,39 +899,43 @@ func copyLootItems(in map[uint8]lootItem) map[uint8]lootItem {
 	return out
 }
 
-// expireCorpseBones despawns bones past the 60-minute horizon
-// (Map::RemoveOldCorpses, Map.cpp:4693-4701: RemoveCorpse + delete) and
-// drops their GUID mappings, returning the number removed. The destroy
-// goes to players near the bones, not near any session.
+// expireCorpseBones despawns standing bones on the corpse sweep
+// (Map::RemoveOldCorpses, Map.cpp:4692-4701: RemoveCorpse + delete).
+// ConvertCorpseToBones clears the bones owner to Empty (Map.cpp:4660),
+// so Corpse::IsExpired's deleted-character arm (Corpse.cpp:204-206:
+// no character-cache entry for the owner) fires before the 60-minute
+// bones arm is ever reached — every bones entry expires at the first
+// sweep after creation. The destroy goes to players near the bones,
+// not near any session.
 func (s *Server) expireCorpseBones(ctx context.Context) int {
 	if s == nil {
 		return 0
 	}
-	now := time.Now()
 	s.corpseMu.Lock()
 	var expired []corpseBonesEntry
-	var expiredKeys []corpseKey
+	var expiredKeys []corpseGUIDKey
 	for key, entry := range s.corpseBones {
-		if entry == nil || now.Sub(entry.createdAt) <= corpseBonesExpiry {
+		if entry == nil {
 			continue
 		}
 		expired = append(expired, *entry)
 		expiredKeys = append(expiredKeys, key)
 	}
-	for _, key := range expiredKeys {
-		low := s.corpseBones[key].lowGUID
+	for i, key := range expiredKeys {
 		delete(s.corpseBones, key)
-		delete(s.corpseGUIDByOwner, key)
-		delete(s.corpseOwnerByGUID, corpseGUIDKey{mapID: key.mapID, instanceID: key.instanceID, low: low})
+		// Only drop the owner mapping when it still names these
+		// bones: a released-and-reminted mapping belongs to a newer
+		// corpse and must survive.
+		ownerKey := corpseKey{mapID: key.mapID, instanceID: key.instanceID, ownerLow: expired[i].ownerLow}
+		if low, ok := s.corpseGUIDByOwner[ownerKey]; ok && low == expired[i].lowGUID {
+			delete(s.corpseGUIDByOwner, ownerKey)
+			delete(s.corpseOwnerByGUID, key)
+		}
 	}
 	s.corpseMu.Unlock()
 	for i, entry := range expired {
 		key := expiredKeys[i]
-		updates := protocol.NewUpdateData()
-		updates.AddOutOfRangeGUID(uint64(0xF101)<<48 | uint64(entry.lowGUID))
-		if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
-			s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), key.mapID, key.instanceID, entry.x, entry.y, entry.z, entry.phaseMask)
-		}
+		s.destroyForNearbyPlayers(key.mapID, key.instanceID, uint64(0xF101)<<48|uint64(entry.lowGUID), entry.x, entry.y, entry.z, entry.phaseMask, s.visibilityRangeForMap(key.mapID), 0, false, 0)
 	}
 	return len(expired)
 }
@@ -2004,7 +2007,10 @@ func (s *session) spawnCorpseObject(ctx context.Context, displayID uint32, battl
 	s.player.corpseMap, s.player.corpseInstanceID = s.player.Map, s.player.InstanceID
 	s.player.corpseDisplayID = displayID
 	s.player.corpseOrientation = s.player.Orientation
+	s.player.corpsePhaseMask = s.currentPlayerPhaseMask()
 	bytes1, bytes2 := corpseAppearance(s.player)
+	s.player.corpseBytes1, s.player.corpseBytes2 = bytes1, bytes2
+	s.player.corpseGuildID = s.player.GuildID
 	var worldDB *sql.DB
 	if s.server != nil && s.server.WorldStore != nil {
 		worldDB = s.server.WorldStore.DB
@@ -2029,13 +2035,14 @@ func (s *session) spawnCorpseObject(ctx context.Context, displayID uint32, battl
 // (Map::RemoveCorpse -> RemoveFromMap -> DestroyForNearbyPlayers,
 // Map.cpp:1031-1049): SMSG_DESTROY_OBJECT to players near the corpse
 // (the owner included only when in range), not an out-of-range block.
-func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32) {
+func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32, phaseMask uint32) {
 	// Mirror of the m_corpse clear on reclaim/resurrect: corpse-anchored
 	// distance checks fall back to the player position.
 	if s.player != nil {
 		s.player.hasCorpse = false
 		s.player.corpseMap, s.player.corpseInstanceID = 0, 0
 		s.player.corpseDisplayID, s.player.corpseOrientation = 0, 0
+		s.player.corpsePhaseMask, s.player.corpseBytes1, s.player.corpseBytes2, s.player.corpseGuildID = 0, 0, 0, 0
 	}
 	// The destroy carries the corpse's map-assigned GUID, matching the
 	// create block spawnCorpseObject sent. Peek, never mint: a corpse
@@ -2046,12 +2053,11 @@ func (s *session) despawnCorpseObject(mapID, instanceID uint32, x, y, z float32)
 	}
 	corpseGUID := uint64(0xF101)<<48 | uint64(lowGUID)
 	if s.server != nil {
-		phase := uint32(1)
-		if s.player != nil {
-			phase = s.currentPlayerPhaseMask()
-		}
+		// DestroyForNearbyPlayers gates on the corpse's own phase
+		// (InSamePhase, Object.h:324-325), not the owner's current
+		// phase, which may have moved on since death.
 		s.server.destroyForNearbyPlayers(mapID, instanceID, corpseGUID, x, y, z,
-			phase, s.server.visibilityRangeForMap(mapID), 0, false, 0)
+			phaseMask, s.server.visibilityRangeForMap(mapID), 0, false, 0)
 	}
 }
 
@@ -2802,6 +2808,11 @@ func (s *session) loadCorpseObject(ctx context.Context) (corpseObjectState, bool
 	corpse.CorpseType = uint32(corpseType)
 	corpse.PhaseMask = uint32(phaseMask)
 	corpse.GhostTime = ghostTime
+	if !validMovementPosition(corpse.X, corpse.Y, corpse.Z, corpse.Orientation) {
+		// LoadCorpseFromDB rejects invalid positions (Corpse.cpp:151-200):
+		// no corpse object exists for the row.
+		return corpseObjectState{}, false
+	}
 	var guildID int64
 	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT guildId FROM corpse WHERE guid = ?", s.playerGUID).Scan(&guildID); err == nil {
 		corpse.GuildID = uint32(guildID)
@@ -3011,7 +3022,7 @@ func (s *session) convertCorpseToBonesScoped(ctx context.Context, destroyVisible
 		return s.convertSessionCorpseToBones(ctx, destroyVisible, insignia)
 	}
 	if destroyVisible {
-		s.despawnCorpseObject(corpse.MapID, corpse.InstanceID, corpse.X, corpse.Y, corpse.Z)
+		s.despawnCorpseObject(corpse.MapID, corpse.InstanceID, corpse.X, corpse.Y, corpse.Z, corpse.PhaseMask)
 	}
 	// Corpse::DeleteFromDB (Corpse.cpp:125-135) deletes by owner GUID
 	// unconditionally, whatever type the row carries.
@@ -3024,7 +3035,7 @@ func (s *session) convertCorpseToBonesScoped(ctx context.Context, destroyVisible
 		// config-disabled no create block overwrites the visual, so
 		// the destroy must go out explicitly.
 		if !destroyVisible {
-			s.despawnCorpseObject(corpse.MapID, corpse.InstanceID, corpse.X, corpse.Y, corpse.Z)
+			s.despawnCorpseObject(corpse.MapID, corpse.InstanceID, corpse.X, corpse.Y, corpse.Z, corpse.PhaseMask)
 		}
 		s.server.dropCorpseGUIDMapping(corpse.MapID, corpse.InstanceID, s.playerGUID)
 		return 0
@@ -3052,26 +3063,35 @@ func (s *session) convertSessionCorpseToBones(ctx context.Context, destroyVisibl
 	// neither is snapshotted.
 	mapID, instanceID := s.player.corpseMap, s.player.corpseInstanceID
 	displayID := s.player.corpseDisplayID
+	phaseMask := s.player.corpsePhaseMask
+	bytes1, bytes2, guildID := s.player.corpseBytes1, s.player.corpseBytes2, s.player.corpseGuildID
 	x, y, z, orientation := s.player.corpseX, s.player.corpseY, s.player.corpseZ, s.player.corpseOrientation
 	if destroyVisible {
-		s.despawnCorpseObject(mapID, instanceID, x, y, z)
+		s.despawnCorpseObject(mapID, instanceID, x, y, z, phaseMask)
+	}
+	// Corpse::DeleteFromDB (Corpse.cpp:125-135) is unconditional in
+	// ConvertCorpseToBones (Map.cpp:4636-4638): a row standing on
+	// another map dies with the session conversion too.
+	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
+		if _, err := s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM corpse WHERE guid = ?", s.playerGUID); err != nil {
+			return 0
+		}
 	}
 	if !insignia && !s.shouldCreateCorpseBones(mapID) {
 		if !destroyVisible {
-			s.despawnCorpseObject(mapID, instanceID, x, y, z)
+			s.despawnCorpseObject(mapID, instanceID, x, y, z, phaseMask)
 		}
 		s.server.dropCorpseGUIDMapping(mapID, instanceID, s.playerGUID)
 		return 0
 	}
-	bytes1, bytes2 := corpseAppearance(s.player)
-	return s.createCorpseBones(mapID, instanceID, displayID, bytes1, bytes2, s.player.GuildID, 0, s.currentPlayerPhaseMask(), x, y, z, orientation, insignia)
+	return s.createCorpseBones(mapID, instanceID, displayID, bytes1, bytes2, guildID, 0, phaseMask, x, y, z, orientation, insignia)
 }
 
 // createCorpseBones broadcasts the bones create block for a converted
 // corpse and registers the bones object (Map::ConvertCorpseToBones,
 // Map.cpp:4653-4670): bones keep the corpse's low GUID, carry
 // UNK2|BONES with the item slots cleared, and live in the registry until
-// the 60-minute expiry so late arrivals see them. The conversion consumes
+// the corpse sweep so late arrivals see them. The conversion consumes
 // the corpse object (Map::RemoveCorpse, Map.cpp:4610-4621), so the session
 // snapshot goes with it — a later conversion must not re-bone the stale
 // position, and the next corpse mints fresh via releaseCorpseGUIDForNewCorpse.
@@ -3083,6 +3103,7 @@ func (s *session) createCorpseBones(mapID, instanceID, displayID, bytes1, bytes2
 		s.player.hasCorpse = false
 		s.player.corpseMap, s.player.corpseInstanceID = 0, 0
 		s.player.corpseDisplayID, s.player.corpseOrientation = 0, 0
+		s.player.corpsePhaseMask, s.player.corpseBytes1, s.player.corpseBytes2, s.player.corpseGuildID = 0, 0, 0, 0
 	}
 	// RemovedInsignia sets CORPSE_DYNFLAG_LOOTABLE on the converted
 	// bones (Player.cpp:8510); the bit rides the create block itself,
@@ -3094,7 +3115,7 @@ func (s *session) createCorpseBones(mapID, instanceID, displayID, bytes1, bytes2
 	corpseGUID := uint64(0xF101)<<48 | uint64(lowGUID)
 	fields := corpseObjectFields{DisplayID: displayID, Bytes1: bytes1, Bytes2: bytes2, GuildID: guildID, Flags: corpseFlagUnk2 | corpseFlagBones, DynamicFlags: dynamicFlags}
 	block := buildCorpseCreateBlockWithFields(corpseGUID, fields, x, y, z, orientation, true)
-	s.server.registerCorpseBones(mapID, instanceID, s.playerGUID, corpseBonesEntry{lowGUID: lowGUID, displayID: displayID, bytes1: bytes1, bytes2: bytes2, guildID: guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: dynamicFlags, phaseMask: phaseMask, x: x, y: y, z: z, orientation: orientation, createdAt: time.Now()})
+	s.server.registerCorpseBones(mapID, instanceID, s.playerGUID, corpseBonesEntry{lowGUID: lowGUID, displayID: displayID, bytes1: bytes1, bytes2: bytes2, guildID: guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: dynamicFlags, phaseMask: phaseMask, x: x, y: y, z: z, orientation: orientation})
 	updates := protocol.NewUpdateData()
 	updates.AddUpdateBlock(block)
 	packet, err := updates.BuildPacket(s.compressionLevel())
@@ -3123,7 +3144,7 @@ const corpseExpirySweepInterval = 20 * time.Minute
 
 // expireOldCorpses mirrors Map::RemoveOldCorpses (Map.cpp:4681-4703): every
 // resurrectable corpse older than corpseResurrectableExpiry is converted to
-// bones, and bones older than corpseBonesExpiry are despawned. An online
+// bones, and standing bones are despawned (see expireCorpseBones). An online
 // owner's visible corpse is despawned and replaced with bones via
 // spawnLoadedCorpseBones (the RemoveCorpse + ConvertCorpseToBones arm); an
 // offline owner's corpse still becomes visible bones for nearby players
@@ -3185,7 +3206,7 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 				// hide-cloak and BG-lootable bits do not carry over.
 				fields := corpseObjectFields{DisplayID: c.displayID, Bytes1: c.bytes1, Bytes2: c.bytes2, GuildID: c.guildID, Flags: corpseFlagUnk2 | corpseFlagBones, DynamicFlags: c.dynFlags}
 				block := buildCorpseCreateBlockWithFields(corpseGUID, fields, c.x, c.y, c.z, c.orientation, true)
-				s.registerCorpseBones(c.mapID, c.instanceID, c.guid, corpseBonesEntry{lowGUID: lowGUID, displayID: c.displayID, bytes1: c.bytes1, bytes2: c.bytes2, guildID: c.guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: c.dynFlags, phaseMask: c.phaseMask, x: c.x, y: c.y, z: c.z, orientation: c.orientation, createdAt: time.Now()})
+				s.registerCorpseBones(c.mapID, c.instanceID, c.guid, corpseBonesEntry{lowGUID: lowGUID, displayID: c.displayID, bytes1: c.bytes1, bytes2: c.bytes2, guildID: c.guildID, flags: corpseFlagUnk2 | corpseFlagBones, dynamicFlags: c.dynFlags, phaseMask: c.phaseMask, x: c.x, y: c.y, z: c.z, orientation: c.orientation})
 				updates := protocol.NewUpdateData()
 				updates.AddUpdateBlock(block)
 				if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
@@ -3197,11 +3218,7 @@ func (s *Server) expireOldCorpses(ctx context.Context) int {
 				// No bones visual overwrites the corpse create, so
 				// Map::RemoveCorpse's destroy goes out explicitly
 				// (Map.cpp:4610-4621), gated on the corpse's phase.
-				updates := protocol.NewUpdateData()
-				updates.AddOutOfRangeGUID(uint64(0xF101)<<48 | uint64(lowGUID))
-				if packet, err := updates.BuildPacket(s.compressionLevel()); err == nil && packet != nil {
-					s.broadcastToVisibleSetFromPhase(packet.Opcode, packet.Payload.Bytes(), c.mapID, c.instanceID, c.x, c.y, c.z, c.phaseMask)
-				}
+				s.destroyForNearbyPlayers(c.mapID, c.instanceID, uint64(0xF101)<<48|uint64(lowGUID), c.x, c.y, c.z, c.phaseMask, s.visibilityRangeForMap(c.mapID), 0, false, 0)
 				s.dropCorpseGUIDMapping(c.mapID, c.instanceID, c.guid)
 			}
 			if _, err := s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM corpse WHERE guid = ?", c.guid); err != nil {
@@ -3223,7 +3240,13 @@ func (s *Server) updateCorpseExpiry(ctx context.Context) {
 		return
 	}
 	now := time.Now()
-	if !s.lastCorpseExpiry.IsZero() && now.Sub(s.lastCorpseExpiry) < corpseExpirySweepInterval {
+	if s.lastCorpseExpiry.IsZero() {
+		// IntervalTimer starts at 0 of 20min (Timer.h:62-81): the
+		// first sweep runs one interval after world init.
+		s.lastCorpseExpiry = now
+		return
+	}
+	if now.Sub(s.lastCorpseExpiry) < corpseExpirySweepInterval {
 		return
 	}
 	s.lastCorpseExpiry = now
@@ -4046,7 +4069,7 @@ func (s *session) removedInsignia(ctx context.Context, looter *session) {
 	}
 	// Player.cpp:8513-8515: the victim's level is stashed in the bones'
 	// loot gold field and the looter is recorded as lootRecipient.
-	if s.server.setBonesInsigniaLoot(corpseMap, corpseInstance, s.playerGUID, uint32(s.player.Level), looter.playerGUID) == 0 {
+	if s.server.setBonesInsigniaLoot(corpseMap, corpseInstance, uint32(bonesGUID&0x00FFFFFF), uint32(s.player.Level), looter.playerGUID) == 0 {
 		return
 	}
 	// Player.cpp:8516: the looter's loot window opens on the bones.

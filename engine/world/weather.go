@@ -164,10 +164,13 @@ func (w *zoneWeather) packet() []byte {
 }
 
 // getOrGenerateZoneWeather mirrors Map::GetOrGenerateZoneDefaultWeather
-// (Map.cpp:4766-4779): zones with no game_weather row get no weather object
-// (nil), otherwise the object is created once with an initial ReGenerate.
+// (Map.cpp:4766-4781): zones with no game_weather row get no weather object
+// (nil) and no dynamic-info entry, otherwise the object is created once
+// with an initial ReGenerate + UpdateWeather. The function itself carries
+// no CONFIG_WEATHER gate — callers gate (Player::UpdateZone, .wchange) or
+// don't (the Eluna SetWeather arm).
 func (s *Server) getOrGenerateZoneWeather(ctx context.Context, zone uint32) *zoneWeather {
-	if s == nil || !s.Config.WeatherEnabled || zone == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
+	if s == nil || zone == 0 || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return nil
 	}
 	s.weatherMu.Lock()
@@ -200,16 +203,37 @@ func (s *Server) getOrGenerateZoneWeather(ctx context.Context, zone uint32) *zon
 		}
 	}
 	weather.regenerate(time.Now())
+	// UpdateWeather (Weather.cpp:206-272) clamps the stored intensity
+	// in place before the creation broadcast.
+	if weather.Intensity >= 1 {
+		weather.Intensity = 0.9999
+	} else if weather.Intensity < 0 {
+		weather.Intensity = 0.0001
+	}
 	s.weatherMu.Lock()
 	if s.weather == nil {
 		s.weather = make(map[uint32]*zoneWeather)
 	}
+	created := false
 	if existing := s.weather[zone]; existing != nil {
 		weather = existing
 	} else {
 		s.weather[zone] = weather
+		created = true
 	}
+	packet := weather.packet()
+	state, grade := weather.weatherState(), weather.Intensity
 	s.weatherMu.Unlock()
+	if created {
+		// The creation UpdateWeather broadcasts to the zone and
+		// fires OnWeatherChange when anyone received it; the
+		// creating entrant then gets the SendZoneDynamicInfo copy
+		// too, exactly as C++ sends both.
+		s.broadcastZoneWeather(zone, packet)
+		if s.zoneHasPlayers(zone) && s.Features != nil && s.Features.Scripts != nil {
+			_, _ = s.Features.Scripts.TriggerServerEvent(ctx, scripting.ServerEventWeatherChange, zone, state, grade)
+		}
+	}
 	return weather
 }
 
@@ -317,7 +341,7 @@ func (s *Server) broadcastZoneLight(zone uint32, packet []byte) {
 }
 
 // setZoneLightOverride mirrors Map::SetZoneOverrideLight
-// (Map.cpp:4802-4841): rows matching the area light are erased, a new
+// (Map.cpp:4802-4834): rows matching the area light are erased, a new
 // row is appended only when the override id is nonzero, and the packet
 // is broadcast to players in the zone unconditionally (including the
 // clear). Like the weather override it is per-zone, where C++
@@ -350,10 +374,63 @@ func (s *Server) setZoneLightOverride(zone, area, override, transition uint32) {
 	s.broadcastZoneLight(zone, packet)
 }
 
-// sendZoneLightOverrides is the Map::SendZoneDynamicInfo (Map.cpp:4699)
+// setZoneMusic mirrors Map::SetZoneMusic (Map.cpp:4749-4764): the
+// music id is stored (0 included — the gunship clear) and PlayMusic
+// broadcasts to players in the zone unconditionally, 0 included.
+// Zone entry re-sends only a nonzero id (SendZoneDynamicInfo). Like
+// the weather/light overrides it is per-zone, where C++
+// ZoneDynamicInfo is per-Map, and it fires no script event.
+func (s *Server) setZoneMusic(zone, music uint32) {
+	if s == nil {
+		return
+	}
+	s.weatherMu.Lock()
+	if s.zoneMusic == nil {
+		s.zoneMusic = make(map[uint32]uint32)
+	}
+	s.zoneMusic[zone] = music
+	s.weatherMu.Unlock()
+	packet := make([]byte, 4)
+	packet[0] = byte(music)
+	packet[1] = byte(music >> 8)
+	packet[2] = byte(music >> 16)
+	packet[3] = byte(music >> 24)
+	s.sessionsMu.RLock()
+	sessions := make([]*session, 0, len(s.sessions))
+	for sess := range s.sessions {
+		if sess.worldReady.Load() && sess.player != nil && sess.player.Zone == zone {
+			sessions = append(sessions, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range sessions {
+		_ = sess.write(uint16(protocol.OpcodeSMSG_PLAY_MUSIC), packet, true)
+	}
+}
+
+// zoneDynamicInfoExists reports whether a ZoneDynamicInfo entry
+// stands for the zone: any of the operator[]-creating setters
+// (SetZoneMusic/SetZoneWeather/SetZoneOverrideLight) or a generated
+// default weather object. SendZoneDynamicInfo sends nothing without
+// one (Map.cpp:4706-4708).
+func (s *Server) zoneDynamicInfoExists(zone uint32) bool {
+	s.weatherMu.Lock()
+	defer s.weatherMu.Unlock()
+	if _, ok := s.zoneMusic[zone]; ok {
+		return true
+	}
+	if _, ok := s.weatherOverrides[zone]; ok {
+		return true
+	}
+	if len(s.zoneLightOverrides[zone]) > 0 {
+		return true
+	}
+	return s.weather[zone] != nil
+}
+
+// sendZoneLightOverrides is the Map::SendZoneDynamicInfo (Map.cpp:4704)
 // light leg: every stored override for the zone is re-sent to the
-// entering player, in stored order. It rides ensureZoneWeather, the
-// zone-entry hook, ahead of the weather leg.
+// entering player, in stored order, after the music and weather legs.
 func (s *Server) sendZoneLightOverrides(zone uint32, sess *session) {
 	if s == nil || sess == nil {
 		return
@@ -390,36 +467,55 @@ func (s *Server) zoneHasPlayers(zone uint32) bool {
 	return false
 }
 
+// ensureZoneWeather is the zone-entry SendZoneDynamicInfo
+// (Map.cpp:4704-4723) plus the Player::UpdateZone generation leg
+// (Player.cpp:7223-7226): music (nonzero only), then weather, then
+// light overrides, in C++ order. The weather leg is
+// SendZoneWeather (Map.cpp:4734-4747): a nonzero stored override
+// verbatim, else the default object, else the fine packet — but
+// only when a dynamic-info entry exists; with no entry and no
+// default object nothing is sent. Generation is gated on
+// CONFIG_WEATHER at this caller, the send legs are not.
 func (s *Server) ensureZoneWeather(ctx context.Context, zone uint32, sess *session) {
 	if s == nil || zone == 0 || sess == nil {
 		return
 	}
-	// Map::SendZoneDynamicInfo (Map.cpp:4699-4723) sends the weather
-	// leg and then every stored light override; the light leg rides
-	// this zone-entry hook ahead of the weather legs below.
-	s.sendZoneLightOverrides(zone, sess)
-	// Map::SendZoneWeather (Map.cpp:4734-4743): a stored zone override
-	// wins over the default weather object. State FINE (0) is falsy in
-	// C++, so a FINE override falls through to the default object.
-	// This leg carries no CONFIG_WEATHER gate: Map::SetZoneWeather has
-	// none (only the .wchange handler gates on it).
+	s.weatherMu.Lock()
+	music := s.zoneMusic[zone]
+	s.weatherMu.Unlock()
+	if music != 0 {
+		packet := make([]byte, 4)
+		packet[0] = byte(music)
+		packet[1] = byte(music >> 8)
+		packet[2] = byte(music >> 16)
+		packet[3] = byte(music >> 24)
+		_ = sess.write(uint16(protocol.OpcodeSMSG_PLAY_MUSIC), packet, true)
+	}
 	if override, ok := s.zoneWeatherOverride(zone); ok && override.State != 0 {
 		_ = sess.write(uint16(protocol.OpcodeSMSG_WEATHER), protocol.BuildWeather(override.State, override.Intensity, false), true)
-		return
+	} else {
+		var weather *zoneWeather
+		if s.Config.WeatherEnabled {
+			weather = s.getOrGenerateZoneWeather(ctx, zone)
+		} else {
+			s.weatherMu.Lock()
+			weather = s.weather[zone]
+			s.weatherMu.Unlock()
+		}
+		if weather != nil {
+			s.weatherMu.Lock()
+			packet := weather.packet()
+			s.weatherMu.Unlock()
+			if packet != nil {
+				_ = sess.write(uint16(protocol.OpcodeSMSG_WEATHER), packet, true)
+			}
+		} else if s.zoneDynamicInfoExists(zone) {
+			// Weather::SendFineWeatherUpdateToPlayer
+			// (Weather.cpp:199-203): state 0, intensity 0.
+			_ = sess.write(uint16(protocol.OpcodeSMSG_WEATHER), protocol.BuildWeather(0, 0, false), true)
+		}
 	}
-	if !s.Config.WeatherEnabled || s.WorldStore == nil || s.WorldStore.DB == nil {
-		return
-	}
-	weather := s.getOrGenerateZoneWeather(ctx, zone)
-	if weather == nil || sess == nil {
-		return
-	}
-	s.weatherMu.Lock()
-	packet := weather.packet()
-	s.weatherMu.Unlock()
-	if packet != nil {
-		_ = sess.write(uint16(protocol.OpcodeSMSG_WEATHER), packet, true)
-	}
+	s.sendZoneLightOverrides(zone, sess)
 }
 
 func (s *Server) updateWeather(ctx context.Context, now time.Time) {

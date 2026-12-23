@@ -3383,9 +3383,9 @@ func (s *Server) queueEscortRespawnTime(ctx context.Context, motion *creatureMot
 // deleteRespawnRowsForInstance mirrors Map::DeleteRespawnTimesInDB
 // (Map.cpp:4527, CHAR_DEL_ALL_RESPAWNS) for one (map, instance) pair:
 // the rows go with the unloaded instance (InstanceSaveMgr.cpp:621),
-// and the in-memory instance records for that key go with them. Go
-// tracks no gameobject respawns, so the creature rows are the whole
-// effect.
+// and the in-memory instance records for that key go with them; the
+// gameobject half (timers, hidden state) dies in
+// unloadInstanceRuntimeState beside this.
 func (s *Server) deleteRespawnRowsForInstance(ctx context.Context, mapID, instanceID uint32) {
 	if s == nil {
 		return
@@ -3559,8 +3559,8 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 // (Map.cpp:3088-3104) and its compat twin in Creature::Update
 // (Creature.cpp:741-767) for creature dependents (linkType 0, the
 // LINKED_RESPAWN_CREATURE_TO_CREATURE row in ObjectMgr::LoadLinkedRespawn;
-// a creature dependent on a gameobject master, linkType 1, has no Go
-// GO-respawn-time registry to read and stays unmodeled). It returns
+// a creature dependent on a gameobject master, linkType 1, reads the
+// master's GetGORespawnTime twin gameObjectRespawnTime). It returns
 // (newAt, ok): ok=false means no link row or an unresolvable lookup, and
 // the caller proceeds with the revive; otherwise the caller re-inserts
 // the record at newAt — a never-respawning master parks it far in the
@@ -3572,8 +3572,24 @@ func (s *Server) checkRespawnLinkedDeferral(ctx context.Context, respawn creatur
 		return time.Time{}, false
 	}
 	var linkedGuid uint32
-	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT linkedGuid FROM linked_respawn WHERE guid = ? AND linkType = 0", respawn.GUID).Scan(&linkedGuid); err != nil || linkedGuid == 0 {
+	var linkType uint32
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT linkedGuid, linkType FROM linked_respawn WHERE guid = ? AND linkType IN (0, 1) LIMIT 1", respawn.GUID).Scan(&linkedGuid, &linkType); err != nil || linkedGuid == 0 {
 		return time.Time{}, false
+	}
+	if linkType == 1 {
+		masterAt := s.gameObjectRespawnTime(respawn.Map, respawn.InstanceID, linkedGuid)
+		if masterAt.IsZero() {
+			return time.Time{}, false
+		}
+		base := now
+		if masterAt.After(now) {
+			base = masterAt
+		}
+		offset := 5 + rand.Intn(11)
+		if compat {
+			offset = 5 + rand.Intn(56)
+		}
+		return base.Add(time.Duration(offset) * time.Second), true
 	}
 	if linkedGuid == respawn.GUID {
 		// Self-linked: C++ stores now + WEEK ("never respawn, save something in DB").

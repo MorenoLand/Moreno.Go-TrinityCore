@@ -1420,43 +1420,70 @@ func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
 	// Map::SaveRespawnTime SPAWN_TYPE_GAMEOBJECT: a spawned-by-default
 	// static spawn persists its respawn time (type-1 row) so a restart
 	// keeps it hidden until due. Runtime summons have no spawn id.
+	at := time.Now().Add(time.Duration(respawnDelay) * time.Second)
 	if !goState.IsRuntimeSpawn && !goState.NotSpawnedByDefault && goState.LowGUID != 0 {
-		s.saveRespawnRow(context.Background(), spawnTypeGameObject, goState.LowGUID, time.Now().Add(time.Duration(respawnDelay)*time.Second), goState.Map, goState.InstanceID)
+		s.saveRespawnRow(context.Background(), spawnTypeGameObject, goState.LowGUID, at, goState.Map, goState.InstanceID)
 	}
-	s.armGameObjectRespawnTimer(goState, time.Duration(respawnDelay)*time.Second)
+	s.armGameObjectRespawnTimer(goState, at)
 }
 
 // armGameObjectRespawnTimer is the timer half of
 // scheduleGameObjectRespawn, split out so the startup load can arm
 // the remaining time without re-saving the row (the startup arm of
-// Map::SaveRespawnTime, Map.cpp:4478-4484).
-func (s *Server) armGameObjectRespawnTimer(goState *dynamicGameObjectState, delay time.Duration) {
+// Map::SaveRespawnTime, Map.cpp:4478-4484). The fire path runs the
+// Map::CheckRespawn (Map.cpp:3034-3121) gates in C++ order: inactive
+// spawn group drops the respawn (row deleted, GO stays hidden), a
+// pending linked master (GetLinkedRespawnTime, Map.cpp:4535-4550;
+// linkTypes 2/3) defers to max(now, master)+urand(5,15) with the row
+// re-saved, otherwise the row is consumed and the GO respawns.
+func (s *Server) armGameObjectRespawnTimer(goState *dynamicGameObjectState, at time.Time) {
 	mapID, instanceID, guid := goState.Map, goState.InstanceID, goState.GUID
 	staticSpawn := !goState.IsRuntimeSpawn && goState.LowGUID != 0
+	saveRow := staticSpawn && !goState.NotSpawnedByDefault
+	delay := time.Until(at)
+	if delay < 0 {
+		delay = 0
+	}
 	s.objectsMu.Lock()
 	if goState.RespawnTimer != nil {
 		goState.RespawnTimer.Stop()
 	}
+	goState.RespawnAt = at
 	goState.RespawnTimer = time.AfterFunc(delay, func() {
 		s.objectsMu.Lock()
-		if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil {
+		st := s.gameObjectStateLocked(mapID, instanceID, guid)
+		if st != nil {
 			st.RespawnTimer = nil
+			st.RespawnAt = time.Time{}
 		}
 		s.objectsMu.Unlock()
-		// The respawn info is consumed either way below (respawn or
-		// CheckRespawn drop): DeleteRespawnInfo removes the DB row.
-		if staticSpawn {
-			s.deleteRespawnRow(context.Background(), spawnTypeGameObject, uint32(guid&0x00FFFFFF), mapID, instanceID)
-		}
+		spawnID := uint32(guid & 0x00FFFFFF)
 		// Map::CheckRespawn (Map.cpp:3040-3044): a respawn coming due
 		// while its spawn group is inactive is dropped without
 		// rescheduling — the GO stays hidden until a group spawn.
-		if s.spawnGroupHiddenFromSweep(context.Background(), mapID, instanceID, spawnTypeGameObject, uint32(guid&0x00FFFFFF)) {
+		if s.spawnGroupHiddenFromSweep(context.Background(), mapID, instanceID, spawnTypeGameObject, spawnID) {
+			if staticSpawn {
+				s.deleteRespawnRow(context.Background(), spawnTypeGameObject, spawnID, mapID, instanceID)
+			}
 			return
+		}
+		if st != nil {
+			if newAt, ok := s.gameObjectLinkedRespawnDeferral(context.Background(), spawnID, mapID, instanceID, time.Now()); ok {
+				if saveRow {
+					s.saveRespawnRow(context.Background(), spawnTypeGameObject, spawnID, newAt, mapID, instanceID)
+				}
+				s.armGameObjectRespawnTimer(st, newAt)
+				return
+			}
+		}
+		// The respawn info is consumed: DeleteRespawnInfo removes
+		// the DB row.
+		if staticSpawn {
+			s.deleteRespawnRow(context.Background(), spawnTypeGameObject, spawnID, mapID, instanceID)
 		}
 		s.setGameObjectHiddenInInstance(mapID, instanceID, guid, false)
 		s.objectsMu.Lock()
-		st := s.gameObjectStateLocked(mapID, instanceID, guid)
+		st = s.gameObjectStateLocked(mapID, instanceID, guid)
 		if st == nil {
 			s.objectsMu.Unlock()
 			return
@@ -1472,6 +1499,84 @@ func (s *Server) armGameObjectRespawnTimer(goState *dynamicGameObjectState, dela
 		s.broadcastGameObjectCreateForState(&snapshot)
 	})
 	s.objectsMu.Unlock()
+}
+
+// gameObjectRespawnTime is GetGORespawnTime (Map.h:586-593) for one
+// static spawn: the armed RespawnAt, zero when no respawn is pending.
+func (s *Server) gameObjectRespawnTime(mapID, instanceID, spawnID uint32) time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.objectsMu.RLock()
+	defer s.objectsMu.RUnlock()
+	if instanceID != 0 {
+		for _, st := range s.instanceGameObjects[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}] {
+			if st != nil && st.LowGUID == spawnID && !st.IsRuntimeSpawn {
+				return st.RespawnAt
+			}
+		}
+		return time.Time{}
+	}
+	for _, st := range s.dynamicGameObjects {
+		if st != nil && st.Map == mapID && st.InstanceID == 0 && st.LowGUID == spawnID && !st.IsRuntimeSpawn {
+			return st.RespawnAt
+		}
+	}
+	return time.Time{}
+}
+
+// creatureRespawnTime is GetCreatureRespawnTime (Map.h:586-593) for
+// one spawn: the pending record's At, zero when none stands.
+func (s *Server) creatureRespawnTime(mapID, instanceID, spawnID uint32) time.Time {
+	if s == nil {
+		return time.Time{}
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	if instanceID != 0 {
+		if respawn, ok := s.instanceCreatureRespawns[instanceAdmissionKey{MapID: mapID, InstanceID: instanceID}][spawnID]; ok {
+			return respawn.At
+		}
+		return time.Time{}
+	}
+	if respawn, ok := s.creatureRespawns[spawnID]; ok && respawn.Map == mapID {
+		return respawn.At
+	}
+	return time.Time{}
+}
+
+// gameObjectLinkedRespawnDeferral is the gameobject-dependent half of
+// Map::CheckRespawn's linked arm (Map.cpp:3088-3104 via
+// GetLinkedRespawnTime :4535-4550): linkType 2 (GO->GO) reads the
+// master's GetGORespawnTime, linkType 3 (GO->creature) its
+// GetCreatureRespawnTime; a pending master defers to
+// max(now, master)+urand(5,15), a self-link to now+WEEK.
+func (s *Server) gameObjectLinkedRespawnDeferral(ctx context.Context, spawnID, mapID, instanceID uint32, now time.Time) (time.Time, bool) {
+	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return time.Time{}, false
+	}
+	var linkedGuid uint32
+	var linkType uint32
+	if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT linkedGuid, linkType FROM linked_respawn WHERE guid = ? AND linkType IN (2, 3) LIMIT 1", spawnID).Scan(&linkedGuid, &linkType); err != nil || linkedGuid == 0 {
+		return time.Time{}, false
+	}
+	if linkType == 2 && linkedGuid == spawnID {
+		return now.Add(7 * 24 * time.Hour), true
+	}
+	var masterAt time.Time
+	if linkType == 2 {
+		masterAt = s.gameObjectRespawnTime(mapID, instanceID, linkedGuid)
+	} else {
+		masterAt = s.creatureRespawnTime(mapID, instanceID, linkedGuid)
+	}
+	if masterAt.IsZero() {
+		return time.Time{}, false
+	}
+	base := now
+	if masterAt.After(now) {
+		base = masterAt
+	}
+	return base.Add(time.Duration(5+rand.Intn(11)) * time.Second), true
 }
 
 // gameObjectRespawnPending is the gameobject half of the Map respawn-map
@@ -1497,6 +1602,7 @@ func (s *Server) cancelGameObjectRespawn(mapID, instanceID uint32, guid uint64) 
 	if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil && st.RespawnTimer != nil {
 		st.RespawnTimer.Stop()
 		st.RespawnTimer = nil
+		st.RespawnAt = time.Time{}
 	}
 	s.objectsMu.Unlock()
 	s.deleteRespawnRow(context.Background(), spawnTypeGameObject, uint32(guid&0x00FFFFFF), mapID, instanceID)
@@ -1506,9 +1612,10 @@ func (s *Server) cancelGameObjectRespawn(mapID, instanceID uint32, guid uint64) 
 // Map::LoadRespawnTimes (Map.cpp:4497-4525) via the startup arm of
 // SaveRespawnTime: type-1 rows hide their static spawn and arm the
 // remaining time, without re-saving the row. A zero time seeds
-// nothing (the delete arm; the row stays), a past-due row respawns
-// immediately (info consumed, row deleted), and a row whose spawn
-// no longer exists is ignored. Runs beside loadCreatureRespawnTimes
+// nothing (the delete arm; the row stays), a past-due row arms a
+// zero-delay timer so the CheckRespawn group/linked gates still run
+// (C++ loads the info and CheckRespawn drops or defers it), and a
+// row whose spawn no longer exists is ignored. Runs beside loadCreatureRespawnTimes
 // at the first world tick.
 func (s *Server) loadGameObjectRespawnTimes(ctx context.Context) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
@@ -1519,7 +1626,6 @@ func (s *Server) loadGameObjectRespawnTimes(ctx context.Context) {
 		return
 	}
 	defer rows.Close()
-	now := time.Now()
 	for rows.Next() {
 		var spawnID, respawnTime, mapID, instanceID int64
 		if err := rows.Scan(&spawnID, &respawnTime, &mapID, &instanceID); err != nil || spawnID <= 0 || respawnTime == 0 {
@@ -1530,10 +1636,6 @@ func (s *Server) loadGameObjectRespawnTimes(ctx context.Context) {
 			continue
 		}
 		at := time.Unix(respawnTime, 0)
-		if !at.After(now) {
-			s.deleteRespawnRow(ctx, spawnTypeGameObject, uint32(spawnID), uint32(mapID), uint32(instanceID))
-			continue
-		}
 		guid := gameObjectGUID(uint32(spawnID), uint32(entry))
 		if s.gameObjectRespawnPending(uint32(mapID), uint32(instanceID), guid) {
 			continue
@@ -1546,7 +1648,7 @@ func (s *Server) loadGameObjectRespawnTimes(ctx context.Context) {
 			continue
 		}
 		s.setGameObjectHiddenInInstance(uint32(mapID), uint32(instanceID), guid, true)
-		s.armGameObjectRespawnTimer(state, time.Until(at))
+		s.armGameObjectRespawnTimer(state, at)
 	}
 }
 
@@ -2088,6 +2190,7 @@ func (s *Server) despawnDynamicGameObjectInInstance(mapID, instanceID uint32, gu
 		if state.RespawnTimer != nil {
 			state.RespawnTimer.Stop()
 			state.RespawnTimer = nil
+			state.RespawnAt = time.Time{}
 		}
 		if instanceID == 0 {
 			delete(s.dynamicGameObjects, guid)

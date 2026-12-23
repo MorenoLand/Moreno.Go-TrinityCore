@@ -73,7 +73,7 @@
 -- is PORTED 2026-11-08 — the receiver is live end-to-end now.
 -- Talk(SAY_LK_FROSTMOURNE_ESCAPE 8, non-heroic) rides
 -- ACTION_TELEPORT_BACK (sender terenas EVENT_TELEPORT_BACK PORTED
--- 2026-11-08). SetZoneMusic has no bridge; the strangulate-vehicle
+-- 2026-11-08). SetZoneMusic PORTED (map:SetZoneMusic bridge); the strangulate-vehicle
 -- summons relay has no summon-list bridge (the vehicle ev38 receiver
 -- IS ported).
 -- No FAIL leg exists in C++ for the boss: no JustReachedHome override
@@ -442,6 +442,8 @@ local LK = {
     SPELL_DARK_HUNGER_HEAL = 69384, -- :153
     SPELL_HARVEST_SOUL = 68980, -- :136
     SPELL_FURY_OF_FROSTMOURNE = 72350, -- :163
+    MUSIC_FROZEN_THRONE = 17457, MUSIC_SPECIAL = 17458, -- :354-357
+    MUSIC_FURY_OF_FROSTMOURNE = 17459, MUSIC_FINAL = 17460,
     SPELL_FURY_OF_FROSTMOURNE_NO_REZ = 72351, -- :164
     SPELL_EMOTE_SHOUT_NO_SHEATH = 73213, -- :82
     SPELL_EMOTE_QUESTION_NO_SHEATH = 73330, -- :165
@@ -694,6 +696,7 @@ local function onSummonHorror(creature, guid)
         return
     end
     creature:CastSpell(creature, LK.SPELL_SUMMON_SHAMBLING_HORROR)
+    creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_SPECIAL) -- C++ :948
     schedule(guid, "horror", 60000, function() onSummonHorror(creature, guid) end)
 end
 
@@ -833,8 +836,7 @@ end
 -- Talk(SAY_LK_QUAKE 5). No IsCasting defer (TRANSITION-exempt,
 -- :900); the C++ ClearUnitState(UNIT_STATE_CASTING) leg is PORTED
 -- tick 501 below (bridge lua_creature_events.go:2239; net no-op in
--- Go — casts are fire-and-forget — kept for exactness). SetZoneMusic
--- stays out (no bridge).
+-- Go — casts are fire-and-forget — kept for exactness). SetZoneMusic PORTED (map:SetZoneMusic bridge).
 local function onQuake(creature, guid, nextPhase)
     if lkPhase[guid] ~= LK.PHASE_TRANSITION then
         return
@@ -842,6 +844,7 @@ local function onQuake(creature, guid, nextPhase)
     lkPhase[guid] = nextPhase
     creature:ClearUnitState(0x8000) -- C++ :1011/:1018, before the cast (UNIT_STATE_CASTING, Unit.h:226)
     creature:CastSpell(creature, LK.SPELL_QUAKE)
+    creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_SPECIAL) -- C++ :1013/:1020
     creature:Talk(LK.SAY_LK_QUAKE)
 end
 
@@ -855,6 +858,7 @@ local function onSummonValkyr(creature, guid)
         schedule(guid, "valkyr", 500, function() onSummonValkyr(creature, guid) end)
         return
     end
+    creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_SPECIAL) -- C++ :1024
     creature:Talk(LK.SAY_LK_SUMMON_VALKYR)
     creature:CastSpell(creature, LK.SPELL_SUMMON_VALKYR, true)
     schedule(guid, "valkyr", {45000, 50000}, function() onSummonValkyr(creature, guid) end)
@@ -902,7 +906,7 @@ end
 
 -- C++ EVENT_VILE_SPIRITS (:1034-1038, PHASE_THREE): DoCastAOE
 -- SPELL_VILE_SPIRITS 70498, re-arm {35s, 40s} (EVENT_GROUP_VILE_SPIRITS).
--- SetZoneMusic stays out (no bridge).
+-- SetZoneMusic PORTED (map:SetZoneMusic bridge).
 local function onVileSpirits(creature, guid)
     if lkPhase[guid] ~= LK.PHASE_THREE then
         vileSpiritsDue[guid] = nil
@@ -913,6 +917,7 @@ local function onVileSpirits(creature, guid)
         schedule(guid, "vile_spirits", 500, function() onVileSpirits(creature, guid) end)
         return
     end
+    creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_SPECIAL) -- C++ :1035
     creature:CastSpell(creature, LK.SPELL_VILE_SPIRITS)
     -- The {35s, 40s} re-arm is rolled here (not inside CreateLuaEvent)
     -- The {35s, 40s} re-arm is rolled here (not inside CreateLuaEvent)
@@ -1036,8 +1041,7 @@ end
 -- RemoveAurasDueToSpell(70501/70502) + MoveTargetedHome; raging
 -- spirits: DoAction(ACTION_DISABLE_RAGING)). The IsCasting defer
 -- applies (phase is still PHASE_THREE at fire time; the :900 gate
--- exempts FROSTMOURNE only after the set). SetZoneMusic stays out
--- (no bridge). The sweep rides GetCreaturesInRange (500yd, the
+-- exempts FROSTMOURNE only after the set). The sweep rides GetCreaturesInRange (500yd, the
 -- frozen-throne platform; C++ iterates the LK summons list, which
 -- has no Lua twin). PORTED 2026-11-08.
 local function onHarvestSouls(creature, guid)
@@ -1135,10 +1139,11 @@ end
 -- C++ EVENT_OUTRO_RAISE_DEAD (:1111-1115, PHASE_OUTRO): DoCastAOE
 -- SPELL_RAISE_DEAD 71769 + ClearUnitState (PORTED tick 501, bridge
 -- lua_creature_events.go:2239; after the cast, C++ :1113) +
--- SetZoneMusic (no bridge).
+-- SetZoneMusic PORTED (map:SetZoneMusic bridge).
 local function onOutroRaiseDead(creature, guid)
     creature:CastSpell(creature, LK.SPELL_RAISE_DEAD)
     creature:ClearUnitState(0x8000) -- C++ :1113, after the cast (UNIT_STATE_CASTING, Unit.h:226)
+    creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_FINAL) -- C++ :1114
 end
 
 -- C++ EVENT_OUTRO_TALK_5 (:1116-1120, PHASE_OUTRO): Talk(SAY_LK_OUTRO_5 18).
@@ -1196,7 +1201,7 @@ end
 
 -- C++ boss_the_lich_king::DoAction ACTION_START_ENCOUNTER (:615-622):
 -- SetBossState IN_PROGRESS + Talk(SAY_LK_INTRO_1) + SetZoneMusic
--- (no bridge) + SetStandState(STAND) + EVENT_INTRO_MOVE_1 4s (the
+-- + SetStandState(STAND) + EVENT_INTRO_MOVE_1 4s (the
 -- intro-movement machine, PORTED 2026-11-08 below). The sender is
 -- Tirion's intro chain (unregistered), so the receiver is dormant
 -- until that chain lands — the krick ACTION_OUTRO receiver precedent.
@@ -1218,8 +1223,8 @@ end
 -- EVENT_OUTRO_TALK_8 17s (PHASE_OUTRO). PORTED 2026-11-08; the sender
 -- is the terenas EVENT_OUTRO_TERENAS_TALK_2 (PORTED 2026-11-08,
 -- onTerenasOutroTalk2 below).
--- ACTION_PLAY_MUSIC (:626-628) is SetZoneMusic only (no bridge) — no
--- Lua arm; the sender (Tirion EVENT_OUTRO_REMOVE_ICE) still sends it.
+-- ACTION_PLAY_MUSIC (:626-628) is SetZoneMusic only — PORTED
+-- (map:SetZoneMusic bridge); Tirion EVENT_OUTRO_REMOVE_ICE sends it.
 -- Forward declaration (the tharon_ja/gal_darah idiom): onIntroMove1
 -- is defined with the intro handlers below but is referenced by the
 -- START_ENCOUNTER arm above it; plain assignment at the definition
@@ -1232,8 +1237,11 @@ local function lichKingDoAction(event, creature, action)
         local guid = creature:GetGUIDLow()
         creature:SetBossState(DATA_THE_LICH_KING, BOSS_STATE_IN_PROGRESS)
         creature:Talk(SAY_LK_INTRO_1)
+        creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_FROZEN_THRONE) -- C++ :618
         creature:SetStandState(UNIT_STAND_STATE_STAND)
         schedule(guid, "intro_move_1", 4000, function() onIntroMove1(creature, guid) end)
+    elseif action == LK.ACTION_PLAY_MUSIC then
+        creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_FINAL) -- C++ :627
     elseif action == ACTION_START_ATTACK then
         local guid = creature:GetGUIDLow()
         schedule(guid, "start_attack", 5000, function() onStartAttack(creature, guid) end)
@@ -1690,7 +1698,7 @@ end
 -- REACT_PASSIVE + AttackStop + events.Reset() (cancelTimers) +
 -- SetPhase(PHASE_OUTRO) + CastSpell(SPELL_FURY_OF_FROSTMOURNE
 -- 72350) + SetWalk(true) + the outro-talk schedule (:707-728);
--- summons.DespawnAll + SetZoneMusic stay out (no bridge). PORTED
+-- summons.DespawnAll stays out; SetZoneMusic PORTED. PORTED
 -- 2026-11-08 (phase model; the "no MovementInform bridge" claim
 -- below is stale — ev28 landed, lua_creature_events.go:4699/:5725).
 local function lichKingDamageTaken(event, creature, attacker, damage)
@@ -1722,6 +1730,7 @@ local function lichKingDamageTaken(event, creature, attacker, damage)
         creature:SetReactState(REACT_PASSIVE)
         creature:AttackStop()
         cancelTimers(guid)
+        creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_FURY_OF_FROSTMOURNE) -- C++ :714
         creature:InterruptNonMeleeSpells()
         creature:CastSpell(creature, LK.SPELL_FURY_OF_FROSTMOURNE)
         creature:SetWalk(true)
@@ -1751,8 +1760,8 @@ end
 -- EVENT_HARVEST_SOUL(S) 73500ms (PHASE_THREE; heroic seeds HARVEST_SOULS,
 -- PORTED 2026-11-08, onHarvestSouls below).
 -- POINT_LK_OUTRO_1 — EVENT_OUTRO_TALK_4 1ms / EVENT_OUTRO_RAISE_DEAD 1s /
--- EVENT_OUTRO_TALK_5 29s (PHASE_OUTRO). SetZoneMusic + CENTER_2
--- summons.DespawnEntry(VALKYR) stay out (no bridge); POINT_LK_INTRO_1..3
+-- EVENT_OUTRO_TALK_5 29s (PHASE_OUTRO). SetZoneMusic PORTED;
+-- CENTER_2 summons.DespawnEntry(VALKYR) stays out; POINT_LK_INTRO_1..3
 -- PORTED 2026-11-08 (onIntroMove1..3 arms below); POINT_LK_OUTRO_2
 -- PORTED 2026-11-08 (tirion Talk SAY_TIRION_OUTRO_2 3 via the
 -- FindNearestCreature sweep — the stale "no cross-AI-Talk bridge" claim
@@ -1784,6 +1793,7 @@ local function lichKingMovementInform(event, creature, moveType, id)
     elseif id == LK.POINT_CENTER_1 then
         creature:SetFacingTo(0.0)
         creature:Talk(LK.SAY_LK_REMORSELESS_WINTER)
+        creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_SPECIAL) -- C++ :848
         creature:CastSpell(creature, LK.SPELL_REMORSELESS_WINTER_1)
         schedule(guid, "quake", 62500, function() onQuake(creature, guid, LK.PHASE_TWO) end)
         schedule(guid, "pain_suffering", 4000, function() onPainAndSuffering(creature, guid) end)
@@ -1796,6 +1806,7 @@ local function lichKingMovementInform(event, creature, moveType, id)
     elseif id == LK.POINT_CENTER_2 then
         creature:SetFacingTo(0.0)
         creature:Talk(LK.SAY_LK_REMORSELESS_WINTER)
+        creature:GetMap():SetZoneMusic(AREA_ICECROWN_CITADEL, LK.MUSIC_SPECIAL) -- C++ :862
         creature:CastSpell(creature, LK.SPELL_REMORSELESS_WINTER_2)
         schedule(guid, "quake", 62500, function() onQuake(creature, guid, LK.PHASE_THREE) end)
         schedule(guid, "pain_suffering", 6000, function() onPainAndSuffering(creature, guid) end)
@@ -2653,8 +2664,8 @@ end
 -- has no binding, boss_mimiron.lua:81) +
 -- SetEquipmentSlots(false, EQUIP_ASHBRINGER_GLOWING 50442; off-hand /
 -- ranged EQUIP_NO_CHANGE) + SetFacingToObject(lichKing) + lichKing
--- DoAction(ACTION_PLAY_MUSIC) — the LK receiver is SetZoneMusic only
--- (no bridge), the send itself is the ported leg.
+-- DoAction(ACTION_PLAY_MUSIC) — the LK receiver is SetZoneMusic
+-- (PORTED via map:SetZoneMusic), the send itself is the ported leg.
 tirionFns.outroRemoveIce = function(creature, guid)
     if tirionPhase[guid] ~= LK.PHASE_OUTRO then
         return

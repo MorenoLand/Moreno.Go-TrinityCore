@@ -557,6 +557,28 @@ func (s *Server) unloadInstanceRuntimeState(ctx context.Context, mapID, instance
 			dynObjGUIDs = append(dynObjGUIDs, guid)
 		}
 	}
+	// UnloadAllRespawnInfos (Map.cpp:3210-3217) drops the respawn
+	// infos with the map: stop every pending GO timer so a stale
+	// closure cannot fire into a recycled instance id. AutoClose and
+	// Despawn timers share the stale-closure class.
+	for _, st := range s.instanceGameObjects[key] {
+		if st == nil {
+			continue
+		}
+		if st.RespawnTimer != nil {
+			st.RespawnTimer.Stop()
+			st.RespawnTimer = nil
+			st.RespawnAt = time.Time{}
+		}
+		if st.AutoCloseTimer != nil {
+			st.AutoCloseTimer.Stop()
+			st.AutoCloseTimer = nil
+		}
+		if st.DespawnTimer != nil {
+			st.DespawnTimer.Stop()
+			st.DespawnTimer = nil
+		}
+	}
 	delete(s.instanceGameObjects, key)
 	delete(s.instanceHiddenGameObjects, key)
 	s.objectsMu.Unlock()

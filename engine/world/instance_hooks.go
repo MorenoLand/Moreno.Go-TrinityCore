@@ -251,7 +251,15 @@ func (s *Server) mapLive(mapID, instanceID uint32) scripting.MapLive {
 		return out
 	}
 	live.SetWeather = func(ctx context.Context, zone, wtype uint32, grade float32) {
-		s.setZoneWeather(ctx, zone, weatherType(wtype), grade)
+		// MapMethods.h SetWeather runs GetOrGenerateZoneDefaultWeather
+		// first (ungated): the object is generated whenever a
+		// game_weather row exists, then SetWeather applies.
+		if s.getOrGenerateZoneWeather(ctx, zone) != nil {
+			s.setZoneWeather(ctx, zone, weatherType(wtype), grade)
+		}
+	}
+	live.SetZoneMusic = func(ctx context.Context, zone, music uint32) {
+		s.setZoneMusic(zone, music)
 	}
 	live.SetZoneWeatherOverride = func(ctx context.Context, zone, state uint32, grade float32) {
 		s.setZoneWeatherOverride(zone, state, grade)
