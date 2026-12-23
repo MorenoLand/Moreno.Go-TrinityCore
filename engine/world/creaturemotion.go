@@ -1686,7 +1686,7 @@ func chaseRangeBounds(scriptChase bool, scriptDist, hitboxSum, meleeRange float3
 // angle — when present — holds the owner's relative bearing from the
 // target inside the ChaseAngle tolerance (pi/4,
 // MovementDefines.cpp: ChaseAngle::IsAngleOkay), and the owner has
-// line of sight to the target (IsWithinLOSInMap, s.hasLineOfSight).
+// line of sight to the target (IsWithinLOSInMap, creatureLOSToVictim).
 // A nil bound or angle skips that term, matching C++'s
 // Optional<float> / Optional<ChaseAngle>. _movingTowards is constant
 // true in this C++ version (ChaseMovementGenerator.h:55 declares the
@@ -1718,7 +1718,7 @@ func (s *Server) chasePositionOkay(motion *creatureMotion, ox, oy, oz float32, t
 			return false
 		}
 	}
-	if s != nil && !s.hasLineOfSight(motion.Map, ox, oy, oz, target.X, target.Y, target.Z) {
+	if !s.creatureLOSToVictim(motion, ox, oy, oz, target.GUID, target.X, target.Y, target.Z) {
 		return false
 	}
 	return true
@@ -1757,8 +1757,7 @@ func (s *Server) chaseRangeCheck(ctx context.Context, motion *creatureMotion, ta
 	// (a script chase slot armed on a non-victim), and the ACTIVE-slot
 	// PauseMovement hold. Died rides the tick's Health gate and
 	// distracted rides DistractedUntil above.
-	lostTarget := motion.ScriptChaseTargetGUID != 0 && motion.ScriptChaseTargetGUID != motion.TargetGUID
-	if motion.ScriptRooted || motion.ScriptStunned || motion.NoCombatMovement || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) || creatureMovementPreventedByCasting(motion, now) || lostTarget || (motion.MovementPausedSlot == 1 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil))) {
+	if s.creatureChasePaused(motion, now) || (motion.MovementPausedSlot == 1 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil))) {
 		return
 	}
 	scriptChase := motion.ScriptChaseTargetGUID != 0 && motion.ScriptChaseTargetGUID == motion.TargetGUID
@@ -1787,24 +1786,73 @@ func (s *Server) chaseRangeCheck(ctx context.Context, motion *creatureMotion, ta
 	// ChaseArrived / ChaseInformed latches are the INFORM_ENABLED
 	// twin shared with the landing-gate finalize arm.
 	setCreatureCannotReachTarget(motion, false, now)
-	if motion.Moving {
-		s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-		motion.Moving = false
-		motion.MoveEnds = time.Time{}
-	}
+	s.stopCreatureSpline(motion)
 	if !motion.ChaseArrived {
 		motion.ChaseArrived = true
-		faceAngle := float32(math.Atan2(float64(target.Y-oy), float64(target.X-ox)))
-		if faceAngle < 0 {
-			faceAngle += 2 * math.Pi
-		}
-		motion.Orientation = faceAngle
+		s.creatureSetInFront(motion, target.X, target.Y)
 	}
 	if !motion.ChaseInformed {
 		motion.ChaseInformed = true
 		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorChase), uint32(target.GUID))
 		s.smartMovementInform(ctx, motion, movementGeneratorChase, uint32(target.GUID))
 	}
+}
+
+// creatureChasePaused is the pause gate at the head of
+// ChaseMovementGenerator::Update (ChaseMovementGenerator.cpp:105).
+func (s *Server) creatureChasePaused(motion *creatureMotion, now time.Time) bool {
+	return motion.ScriptRooted || motion.ScriptStunned || motion.NoCombatMovement || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) || creatureMovementPreventedByCasting(motion, now) || (motion.ScriptChaseTargetGUID != 0 && motion.ScriptChaseTargetGUID != motion.TargetGUID)
+}
+
+// chasePath routes a chase leg (ChaseMovementGenerator.cpp:177-211) to the
+// LoS-swept near point, or to the target's center shortened to the radius.
+func (s *Server) chasePath(motion *creatureMotion, target *playerPos, victimMotion *creatureMotion, nearPoint bool, radius, angle, hitboxSum float32) ([]pathVec, bool) {
+	destX, destY := target.X, target.Y
+	if nearPoint {
+		// GetNearPoint2D shrinks the summed reaches by the hover-offset
+		// delta (Object.cpp:3254-3263).
+		targetHover := motionHoverOffset(victimMotion)
+		if target.Sess != nil {
+			targetHover = playerHoverOffset(target.Sess.player)
+		}
+		destX, destY = s.sweepNearPointLOS(motion.Map, target.X, target.Y, target.Z, radius-hitboxSum+nearPointEffectiveReach(hitboxSum, targetHover-motionHoverOffset(motion)), angle)
+	}
+	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
+	if !path.CalculatePath(destX, destY, target.Z, motion.CanFly || motion.Flying) || path.PathType()&pathfindNopath != 0 || len(path.PathPoints()) == 0 {
+		return nil, false
+	}
+	if !nearPoint {
+		path.ShortenPathUntilDist(pathVec{target.X, target.Y, target.Z}, radius)
+	}
+	return path.PathPoints(), true
+}
+
+// creatureChaseOwnsSpline reports an in-flight combat chase leg, or a
+// DEFAULT-slot leg the ACTIVE-slot chase supersedes on engage.
+func creatureChaseOwnsSpline(motion *creatureMotion, now time.Time) bool {
+	if motion == nil || !motion.Moving || !now.Before(motion.MoveEnds) || !motion.InCombat || motion.TargetGUID == 0 {
+		return false
+	}
+	if motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || now.Before(motion.FleeingUntil) {
+		return false
+	}
+	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorRandom || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
+}
+
+// creatureLOSToVictim is IsWithinLOSInMap(victim) (Object.cpp:1272-1296)
+// for a creature standing at ox/oy/oz.
+func (s *Server) creatureLOSToVictim(motion *creatureMotion, ox, oy, oz float32, victimGUID uint64, tx, ty, tz float32) bool {
+	if s == nil || motion == nil {
+		return true
+	}
+	origin := losEndpoint{x: ox, y: oy, z: oz, collision: s.unitCollisionHeight(motion.Map, motion.InstanceID, motion.GUID), reach: motion.combatReachOrDefault()}
+	victim := losEndpoint{x: tx, y: ty, z: tz, collision: s.unitCollisionHeight(motion.Map, motion.InstanceID, victimGUID), reach: 1.5}
+	if vm := s.findCreatureMotion(motion.Map, motion.InstanceID, victimGUID); vm != nil {
+		victim.reach = vm.combatReachOrDefault()
+	} else {
+		victim.isPlayer = true
+	}
+	return s.isWithinLOSInMapPoints(motion.Map, origin, victim)
 }
 
 // randomWalk is the RandomMovementGenerator walk leg
@@ -1892,7 +1940,7 @@ func stampCreatureDirectSpline(motion *creatureMotion, destX, destY, destZ, spee
 	fromX, fromY, fromZ = creatureSplinePosition(motion, now)
 	duration = splineDurationMs(float64(distance3D(fromX, fromY, fromZ, destX, destY, destZ)), speed)
 	motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ, motion.ScriptMoveFromKnown = fromX, fromY, fromZ, true
-	motion.ScriptMovePath, motion.ScriptMoveParabolicAmp, motion.ScriptMoveFalling = nil, 0, false
+	motion.ScriptMovePath, motion.ScriptMoveParabolicAmp, motion.ScriptMoveFalling, motion.ScriptMoveType = nil, 0, false, 0
 	motion.X, motion.Y, motion.Z = destX, destY, destZ
 	motion.Moving, motion.MoveVelocity = true, speed
 	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
@@ -12338,6 +12386,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	if s == nil || motion == nil || target == nil {
 		return
 	}
+	liveX, liveY, liveZ := creatureSplinePosition(motion, now)
 	// Unit::AttackerStateUpdate's head gate (Unit.cpp:2133-2140): a
 	// pacified attacker, or one under UNIT_STATE_CANNOT_AUTOATTACK
 	// (Unit.h:253: CONTROLLED | CHARGING | CASTING), never swings, and
@@ -12355,7 +12404,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 	pacified := motion.UnitFlags&unitFlagPacified != 0 ||
 		len(s.creatureCasterAuraEffectsByType(motion, spellAuraModPacify)) > 0 ||
 		len(s.creatureCasterAuraEffectsByType(motion, spellAuraModPacifySilence)) > 0
-	if pacified || s.creatureCannotAutoAttack(motion, now) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, target.X, target.Y, target.Z) {
+	if pacified || s.creatureCannotAutoAttack(motion, now) || !s.creatureLOSToVictim(motion, liveX, liveY, liveZ, target.GUID, target.X, target.Y, target.Z) {
 		if !extraAttack {
 			if offhand {
 				motion.LastOffhandAttack = now
@@ -12567,7 +12616,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 		// Player defender cannot block, parry, or dodge if creature is attacking from behind
 		// (Unit::RollMeleeOutcomeAgainst, Unit.cpp:2213-2217). SPELL_AURA_IGNORE_HIT_DIRECTION
 		// (288) exempts the victim from the behind-arc kill.
-		attackerInFront := hasInArc(target.Sess.player.Orientation, target.Sess.player.X, target.Sess.player.Y, motion.X, motion.Y, math.Pi)
+		attackerInFront := hasInArc(target.Sess.player.Orientation, target.Sess.player.X, target.Sess.player.Y, liveX, liveY, math.Pi)
 		if !attackerInFront && !target.Sess.hasAuraType(spellAuraIgnoreHitDirection) {
 			canBlock = false
 			canParry = false
@@ -12609,7 +12658,7 @@ func (s *Server) executeCreatureMeleeSwing(ctx context.Context, motion *creature
 			// SPELL_AURA_MOD_DODGE_PERCENT (49) total adds to the 5% base
 			// (dodge is not arc-gated for creatures).
 			victimDodgeBonusBP = s.creatureAuraTypeSum(victimKey, spellAuraModDodgePercent)*100 + s.creatureDodgeBonusBP(vm)
-			inFront := hasInArc(vm.Orientation, vm.X, vm.Y, motion.X, motion.Y, math.Pi) ||
+			inFront := hasInArc(vm.Orientation, vm.X, vm.Y, liveX, liveY, math.Pi) ||
 				s.creatureAuraTypeSum(victimKey, spellAuraIgnoreHitDirection) != 0
 			// Creature::CanParry npcbot gate (Creature.cpp:3656):
 			// GetUnitParryChance returns 0 for a bot that cannot
@@ -14167,7 +14216,15 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// landing gate so a relaunched spline pauses combat/wander for the
 	// rest of the tick like a fresh launch.
 	s.retryPendingScriptMove(ctx, motion, now)
-	if motion.Moving {
+	// ChaseMovementGenerator::Update runs on every update, not only once
+	// the spline lands: a chase leg falls through to the combat step.
+	chaseSpline := creatureChaseOwnsSpline(motion, now)
+	if chaseSpline && s.creatureChasePaused(motion, now) {
+		s.stopCreatureSpline(motion)
+		motion.ChaseTargetKnown = false
+		setCreatureCannotReachTarget(motion, false, now)
+	}
+	if motion.Moving && !chaseSpline {
 		if now.Before(motion.MoveEnds) {
 			// Unit::SetRooted / Unit::SetStunned -> StopMoving
 			// (Unit.cpp:11597, 11661): a root or stun applied mid-fall
@@ -14545,7 +14602,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if target == nil {
 			victimMotion = s.findCreatureMotion(motion.Map, motion.InstanceID, motion.TargetGUID)
 			if victimMotion != nil {
-				synth := playerPos{Map: victimMotion.Map, InstanceID: victimMotion.InstanceID, X: victimMotion.X, Y: victimMotion.Y, Z: victimMotion.Z, GUID: victimMotion.GUID, Level: uint8(victimMotion.Level), IsDead: victimMotion.Health == 0, FactionTemplate: victimMotion.Faction}
+				vx, vy, vz := creatureSplinePosition(victimMotion, now)
+				synth := playerPos{Map: victimMotion.Map, InstanceID: victimMotion.InstanceID, X: vx, Y: vy, Z: vz, GUID: victimMotion.GUID, Level: uint8(victimMotion.Level), IsDead: victimMotion.Health == 0, FactionTemplate: victimMotion.Faction}
 				target = &synth
 			}
 		}
@@ -14631,14 +14689,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			s.triggerCreatureEvade(ctx, motion, now)
 			return
 		}
-		dist := float32(math.Hypot(float64(target.X-motion.X), float64(target.Y-motion.Y)))
 		// Unit::IsWithinMeleeRangeAt (Unit.cpp:599-612) — the
 		// DoMeleeAttackIfReady gate (CoreAI/UnitAI.cpp:61-68) — measures 3D
-		// distance (dz included). The 2D dist above keeps driving the XY
-		// shorten math; the spline duration below runs on the 3D travel
-		// distance to the shortened ring point at the victim's Z
-		// (ChaseMovementGenerator.cpp:180-207, Spline.cpp:152-156).
-		dist3D := float32(distance3D(motion.X, motion.Y, motion.Z, target.X, target.Y, target.Z))
+		// distance (dz included) from the live spline position; motion.X/Y/Z
+		// is the launch destination while a leg is in flight.
+		liveX, liveY, liveZ := creatureSplinePosition(motion, now)
+		dist3D := float32(distance3D(liveX, liveY, liveZ, target.X, target.Y, target.Z))
 		// Creature::Update no-path evade arm (Creature.cpp:924-930, CREATURE_NOPATH_EVADE_TIME
 		// = 5 * IN_MILLISECONDS, CreatureData.h:139): the chase leg below sets
 		// CannotReachTarget when the target is in an inaccessible place
@@ -15125,7 +15181,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 						spellInfo.AttributesEx1&spellAttr2CanTargetNotInLOS == 0 &&
 						spellInfo.AttributesEx5&spellAttr5SkipCheckcastLosCheck == 0 {
 						if x, y, z, _, _, found := s.aiThreatUnitPos(motion, target.GUID, nil, true); found {
-							if !s.hasLineOfSightSpellCheck(motion.Map, motion.X, motion.Y, motion.Z, x, y, z) {
+							if !s.hasLineOfSightSpellCheck(motion.Map, liveX, liveY, liveZ, x, y, z) {
 								s.rearmAISpell(motion, dueSpell, spellID, now)
 								return
 							}
@@ -15138,7 +15194,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					if hasDest &&
 						spellInfo.AttributesEx1&spellAttr2CanTargetNotInLOS == 0 &&
 						spellInfo.AttributesEx5&spellAttr5SkipCheckcastLosCheck == 0 {
-						if !s.hasLineOfSightSpellCheck(motion.Map, motion.X, motion.Y, motion.Z, destX, destY, destZ) {
+						if !s.hasLineOfSightSpellCheck(motion.Map, liveX, liveY, liveZ, destX, destY, destZ) {
 							s.rearmAISpell(motion, dueSpell, spellID, now)
 							return
 						}
@@ -16725,7 +16781,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// Spell.cpp:720-727) and the TARGET_SRC_CASTER arm
 			// (Spell.cpp:931). GO copy only; the cast's own target
 			// struct is untouched for the HIT legs below.
-			goTarget := finalizeSessionSrcTarget(inlineSpell, spellTarget, false, motion.X, motion.Y, motion.Z)
+			goTarget := finalizeSessionSrcTarget(inlineSpell, spellTarget, false, liveX, liveY, liveZ)
 			// Instant non-triggered casts ride START immediately ahead of GO, the C++
 			// prepare->cast packet order for cast time 0 (twin comment above);
 			// cast-time casts already sent START at the deferral point and
@@ -17381,12 +17437,20 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// script-chase holder on first entering range. A fired spell
 		// above returns first, so a spell tick skips it like the rest
 		// of the pursuit.
+		// A leg a script launched this tick (a point, jump or charge) owns
+		// the slot until it lands.
+		if motion.Moving && now.Before(motion.MoveEnds) && !creatureChaseOwnsSpline(motion, now) {
+			return
+		}
 		s.chaseRangeCheck(ctx, motion, target, victimMotion, cReach, victimReach, contactDist, now)
+		// UNIT_STATE_CHASE_MOVE: an in-flight chase leg keeps re-pathing
+		// inside melee range too (ChaseMovementGenerator.cpp:157).
+		chaseMoving := motion.Moving && now.Before(motion.MoveEnds) && motion.ScriptMoveType == movementGeneratorChase
 
 		// In melee range (3D, Unit::IsWithinMeleeRangeAt): attack player.
 		// A 2D check here let mobs on a different height swing before true
 		// contact; C++ measures dz too.
-		if dist3D > contactDist {
+		if dist3D > contactDist || chaseMoving {
 			// Pursue player: move towards target at run speed.
 			// TurretAI never pursues (CombatAI.cpp:253-258: AttackStart ->
 			// me->Attack(who, false), meleePossible=false); it stands and
@@ -17408,8 +17472,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if motion.AIName == "ArcherAI" {
 				if archMin, archMax, archOK := s.archerSpellBand(motion); archOK && !(dist3D < archMin+cReach+victimReach) {
 					archerChaseStop = archMax + 0.5 + cReach + victimReach
-					if dist3D <= archerChaseStop {
-						faceAngle := float32(math.Atan2(float64(target.Y-motion.Y), float64(target.X-motion.X)))
+					if dist3D > contactDist && dist3D <= archerChaseStop {
+						faceAngle := float32(math.Atan2(float64(target.Y-liveY), float64(target.X-liveX)))
 						if faceAngle < 0 {
 							faceAngle += 2 * math.Pi
 						}
@@ -17437,8 +17501,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if motion.AIName == "CasterAI" {
 				if attackDist, ok := s.casterAttackDistance(motion); ok {
 					casterChaseStop = attackDist + 0.5 + cReach + victimReach
-					if dist3D <= casterChaseStop {
-						faceAngle := float32(math.Atan2(float64(target.Y-motion.Y), float64(target.X-motion.X)))
+					if dist3D > contactDist && dist3D <= casterChaseStop {
+						faceAngle := float32(math.Atan2(float64(target.Y-liveY), float64(target.X-liveX)))
 						if faceAngle < 0 {
 							faceAngle += 2 * math.Pi
 						}
@@ -17462,13 +17526,13 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// twin (Unit.h:1644, FLYING | DISABLE_GRAVITY). A player with
 			// no packet yet reads not flying, matching C++'s zero-flag
 			// default; creature victims never reach this tick.
-			if motion.AIName == "ArcherAI" && s.archerVictimFlying(target) {
-				faceAngle := float32(math.Atan2(float64(target.Y-motion.Y), float64(target.X-motion.X)))
+			if motion.AIName == "ArcherAI" && dist3D > contactDist && s.archerVictimFlying(target) {
+				faceAngle := float32(math.Atan2(float64(target.Y-liveY), float64(target.X-liveX)))
 				if faceAngle < 0 {
 					faceAngle += 2 * math.Pi
 				}
 				motion.Orientation = faceAngle
-				motion.Moving = false
+				s.stopCreatureSpline(motion)
 				return
 			}
 			// VehicleAI::AttackStart is an empty override (CombatAI.h:104),
@@ -17496,8 +17560,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 				// so the disjunct only bites on a script chase to another
 				// unit; out of combat the tick never runs, so a slot
 				// armed there already moves nothing.
-				lostTarget := motion.ScriptChaseTargetGUID != 0 && motion.ScriptChaseTargetGUID != motion.TargetGUID
-				if !motion.ScriptRooted && !motion.ScriptStunned && !motion.NoCombatMovement && !s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) && !creatureMovementPreventedByCasting(motion, now) && !lostTarget {
+				if !s.creatureChasePaused(motion, now) {
 					// ConfusedMovementGenerator::DoUpdate
 					// (ConfusedMovementGenerator.cpp): the confused
 					// generator runs at MOTION_PRIORITY_HIGHEST, so a
@@ -17543,7 +17606,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					} else if victimMotion != nil {
 						targetOrient = victimMotion.Orientation
 					}
-					targetMoved := !motion.ChaseTargetKnown || motion.ChaseTX != target.X || motion.ChaseTY != target.Y || motion.ChaseTZ != target.Z || motion.ChaseTO != targetOrient || mutualChase != motion.ChaseMutual
+					targetMoved := !motion.ChaseTargetKnown || !chaseMoving || motion.ChaseTX != target.X || motion.ChaseTY != target.Y || motion.ChaseTZ != target.Z || motion.ChaseTO != targetOrient || mutualChase != motion.ChaseMutual
 					motion.ChaseMutual = mutualChase
 					// Unit::PauseMovement (Unit.cpp:10514) on the ACTIVE slot:
 					// the chase generator is paused, so no re-path launches
@@ -17565,14 +17628,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					// distance; the plain chase is out of position
 					// whenever this section runs (dist3D > contactDist).
 					scriptChaseActive := motion.ScriptChaseTargetGUID != 0 && motion.ScriptChaseTargetGUID == motion.TargetGUID
-					inChaseRange := scriptChaseActive && dist <= motion.ScriptChaseDist+cReach+victimReach
-					if !chasePaused && (motion.Moving && now.Before(motion.MoveEnds) || !inChaseRange) && !s.creatureSightAccessiblePlaceOK(motion, target.X, target.Y, target.Z) {
+					inChaseRange := scriptChaseActive && dist3D <= motion.ScriptChaseDist+cReach+victimReach
+					if !chasePaused && (chaseMoving || !inChaseRange) && !s.creatureSightAccessiblePlaceOK(motion, target.X, target.Y, target.Z) {
 						setCreatureCannotReachTarget(motion, true, now)
-						if motion.Moving {
-							s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-							motion.Moving = false
-							motion.MoveEnds = time.Time{}
-						}
+						s.stopCreatureSpline(motion)
 					} else if (!motion.Moving || now.After(motion.MoveEnds) || targetMoved) && !chasePaused {
 						// ChaseMovementGenerator paths to the victim's center
 						// then shortens to maxTarget = CONTACT_DISTANCE +
@@ -17580,12 +17639,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 						// ShortenPathUntilDist, ChaseMovementGenerator.cpp:211):
 						// the creature stops at melee-ring contact, not on the
 						// victim's center.
+						// ChaseRange(D) re-paths outside D + CONTACT_DISTANCE and
+						// stops at MaxTolerance = D (MovementDefines.cpp:25).
 						shorten := float32(0.5) + cReach + victimReach
 						if archerChaseStop > 0 {
-							shorten = archerChaseStop
+							shorten = archerChaseStop - 0.5
 						}
 						if casterChaseStop > 0 {
-							shorten = casterChaseStop
+							shorten = casterChaseStop - 0.5
 						}
 						// A script MoveChase slot on the current victim overrides
 						// the stops above (ChaseMovementGenerator::Update,
@@ -17625,11 +17686,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 							if scriptChase && !mutualChase {
 								gateAngle = &motion.ScriptChaseAngle
 							}
-							if s.chasePositionOkay(motion, motion.X, motion.Y, motion.Z, target, gateOrient, &gateMinRange, &gateMaxRange, gateAngle) {
+							if s.chasePositionOkay(motion, liveX, liveY, liveZ, target, gateOrient, &gateMinRange, &gateMaxRange, gateAngle) {
 								return
 							}
 						}
-						destX, destY := target.X, target.Y
 						// ChaseMovementGenerator.cpp:180-189: moveToward =
 						// !IsInDist(maxRange); moveToward && !angle paths
 						// to the center and shortens to maxTarget, else
@@ -17639,75 +17699,23 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 						// hitboxSum back (Object.cpp:3243-3265), so the
 						// too-close / wrong-angle ring is minTarget from
 						// the target center.
-						_, minTarget, _, _ := chaseRangeBounds(scriptChase, motion.ScriptChaseDist, cReach+victimReach, contactDist)
-						nearPoint := false
-						nearRadius, nearAngle := float32(0), float32(0)
-						if dist > shorten {
-							// ChaseMovementGenerator.cpp:120: on a mutual
-							// chase the fixed angle is suppressed (angle
-							// = nullopt) — the pair closes on the
-							// victim's center like the no-angle arm
-							// below instead of holding the scripted
-							// near point. The scripted range (shorten)
-							// still applies; only the angle drops.
-							if scriptChase && !mutualChase {
-								tOrient := float32(0)
-								if target.Sess != nil && target.Sess.player != nil {
-									tOrient = target.Sess.player.Orientation
-								} else if victimMotion != nil {
-									tOrient = victimMotion.Orientation
-								}
-								absAngle := normalizeScriptAngle(tOrient + motion.ScriptChaseAngle)
-								nearRadius, nearAngle = shorten, absAngle
-								destX = target.X + shorten*float32(math.Cos(float64(absAngle)))
-								destY = target.Y + shorten*float32(math.Sin(float64(absAngle)))
-							} else {
-								nearRadius, nearAngle = shorten, float32(math.Atan2(float64(motion.Y-target.Y), float64(motion.X-target.X)))
-								destX = target.X + (motion.X-target.X)/dist*shorten
-								destY = target.Y + (motion.Y-target.Y)/dist*shorten
-							}
-						} else {
-							// Too close or wrong angle inside the stop
-							// ring: back out to the minTarget ring on
-							// the scripted angle (suppressed on mutual
-							// chase, :120) or the current bearing.
-							nearPoint = true
-							ringAngle := float32(math.Atan2(float64(motion.Y-target.Y), float64(motion.X-target.X)))
-							if scriptChase && !mutualChase {
-								tOrient := float32(0)
-								if target.Sess != nil && target.Sess.player != nil {
-									tOrient = target.Sess.player.Orientation
-								} else if victimMotion != nil {
-									tOrient = victimMotion.Orientation
-								}
-								ringAngle = normalizeScriptAngle(tOrient + motion.ScriptChaseAngle)
-							}
-							destX = target.X + minTarget*float32(math.Cos(float64(ringAngle)))
-							destY = target.Y + minTarget*float32(math.Sin(float64(ringAngle)))
-							nearRadius, nearAngle = minTarget, ringAngle
+						_, minTarget, maxRange, _ := chaseRangeBounds(scriptChase, motion.ScriptChaseDist, cReach+victimReach, contactDist)
+						if !scriptChase && shorten > maxRange {
+							maxRange = shorten + 0.5
 						}
-						// ChaseMovementGenerator.cpp:189: the near-point
-						// arm is target->GetNearPoint, so the ring point
-						// takes the LoS sweep (Object.cpp:3272-3309) when
-						// it is the destination; the moveToward center
-						// path above never does. A mutual chase suppresses
-						// the fixed angle (:120), so a scripted chase on a
-						// mutual target takes the center path too — the
-						// scriptChase arm is gated on !mutualChase.
-						// GetNearPoint2D shrinks the summed reaches by
-						// the hover-offset delta (Object.cpp:3254-3263),
-						// so the ring radius drops by the shrink.
-						if (scriptChase && !mutualChase) || nearPoint {
-							targetHover := motionHoverOffset(victimMotion)
-							if target.Sess != nil {
-								targetHover = playerHoverOffset(target.Sess.player)
-							}
-							nearRadius -= (cReach + victimReach) - nearPointEffectiveReach(cReach+victimReach, targetHover-motionHoverOffset(motion))
-							destX, destY = s.sweepNearPointLOS(motion.Map, target.X, target.Y, target.Z, nearRadius, nearAngle)
+						// A mutual chase suppresses the fixed angle (:120).
+						fixedAngle := scriptChase && !mutualChase
+						nearPoint := fixedAngle || dist3D <= maxRange
+						nearRadius, nearAngle := minTarget, float32(math.Atan2(float64(liveY-target.Y), float64(liveX-target.X)))
+						if dist3D > maxRange {
+							nearRadius = shorten
+						}
+						if fixedAngle {
+							nearAngle = normalizeScriptAngle(targetOrient + motion.ScriptChaseAngle)
 						}
 						// init.SetFacing(target) (ChaseMovementGenerator.cpp:217):
 						// face the victim for the whole spline.
-						faceAngle := float32(math.Atan2(float64(target.Y-motion.Y), float64(target.X-motion.X)))
+						faceAngle := float32(math.Atan2(float64(target.Y-liveY), float64(target.X-liveX)))
 						if faceAngle < 0 {
 							faceAngle += 2 * math.Pi
 						}
@@ -17716,10 +17724,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 						// velocity below 0.001 fails validation — no spline is launched and no
 						// SMSG_MONSTER_MOVE is sent. A fully slowed chaser stands still; the
 						// melee swing below still fires.
-						// The 2D dist can sit inside the archer stop distance
-						// while the 3D band check above passed (large dz): never
-						// launch onto the victim's center in that case.
-						if speed := creatureSplineVelocityExplicit(motion, chaseWalk(motion)); speed >= 0.001 && (archerChaseStop == 0 || dist > archerChaseStop) && (casterChaseStop == 0 || dist > casterChaseStop) {
+						if speed := creatureSplineVelocityExplicit(motion, chaseWalk(motion)); speed >= 0.001 && (archerChaseStop == 0 || dist3D > archerChaseStop) && (casterChaseStop == 0 || dist3D > casterChaseStop) {
 							// ChaseMovementGenerator::Update (ChaseMovementGenerator.cpp:
 							// 157-207): path to the victim's center and shorten to the
 							// melee ring (ShortenPathUntilDist, :211), or to the near
@@ -17735,14 +17740,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 							// standing still behind it. The hover Z leg
 							// (:193-194) rides inside CalculatePath: NormalizePath
 							// applies UpdateAllowedPositionZ to every point.
-							path := NewPathGenerator(s, newCreaturePathSource(s, motion))
-							pathDestX, pathDestY := target.X, target.Y
-							if scriptChase || nearPoint {
-								pathDestX, pathDestY = destX, destY
-							}
-							ok := path.CalculatePath(pathDestX, pathDestY, target.Z, motion.CanFly || motion.Flying)
-							points := path.PathPoints()
-							if !ok || path.PathType()&pathfindNopath != 0 || len(points) == 0 {
+							points, ok := s.chasePath(motion, target, victimMotion, nearPoint, nearRadius, nearAngle, cReach+victimReach)
+							if !ok {
 								// ChaseMovementGenerator.cpp:196-200: StopMoving +
 								// SetCannotReachTarget(true); the 5s no-path
 								// evade timer (Creature.cpp:924-930) runs
@@ -17752,19 +17751,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 								// stale (Known stays set) so the target-moved
 								// arm re-fires).
 								setCreatureCannotReachTarget(motion, true, now)
-								if motion.Moving {
-									s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-									motion.Moving = false
-									motion.MoveEnds = time.Time{}
-								}
+								s.stopCreatureSpline(motion)
 							} else {
-								// ChaseMovementGenerator.cpp:189: the near-point
-								// arm sets shortenPath=false — the ring point
-								// is already the destination, never shortened.
-								if !scriptChase && !nearPoint {
-									path.ShortenPathUntilDist(pathVec{target.X, target.Y, target.Z}, shorten)
-									points = path.PathPoints()
-								}
 								// ChaseMovementGenerator.cpp:209-210: a
 								// successful path clears the cannot-reach
 								// flag. The launch rides
@@ -17805,14 +17793,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 					// in Go.
 					setCreatureCannotReachTarget(motion, false, now)
 					motion.ChaseTargetKnown = false
-					if motion.Moving {
-						s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-						motion.Moving = false
-						motion.MoveEnds = time.Time{}
-					}
+					s.stopCreatureSpline(motion)
 				}
 			}
-			return
+			if dist3D > contactDist {
+				return
+			}
 		}
 		// In melee range: attack player.
 		// TurretAI::UpdateAI (CombatAI.cpp:259-265) has no melee arm — it
@@ -17831,42 +17817,17 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if motion.AIName == "TurretAI" || motion.AIName == "CasterAI" || motion.NoMeleeAttack || motion.MeleeAttackSuppressed || s.isVehicleAI(motion) {
 			return
 		}
-		// Chase-arrival swing gate (UnitAI::DoMeleeAttackIfReady,
-		// UnitAI.cpp:61-82, gated on IsWithinMeleeRange at the
-		// creature's true position): Go teleports the motion onto the
-		// chase destination at spline launch, so on the next tick the
-		// teleported position already reads in range while the spline
-		// is still in flight — C++ interpolates along the spline and
-		// IsWithinMeleeRange stays false until it finalizes (the
-		// range-check / MovementInform arrival,
-		// ChaseMovementGenerator.cpp:128-151). A swing launched
-		// mid-spline would land up to a spline duration early and
-		// stamp LastAttack early, shifting the whole cadence. Hold the
-		// swing — without stamping anything, so the timer keeps
-		// ticking toward ready exactly as Unit::Update decrements it
-		// mid-chase — until the spline finalizes; then the first
-		// in-range tick swings immediately, as C++ does on arrival.
-		// A zero MoveEnds never gates (now.Before(zero) is false).
-		if motion.Moving && now.Before(motion.MoveEnds) {
-			return
+		// UnitAI::DoMeleeAttackIfReady (UnitAI.cpp:61-82) gates on
+		// IsWithinMeleeRange at the live position only, so a chaser swings
+		// mid-spline; the arrival legs below wait for the spline.
+		chaseLanded := !motion.Moving || !now.Before(motion.MoveEnds)
+		if chaseLanded {
+			motion.Moving = false
+			// ChaseMovementGenerator.cpp:142-147: a finalized chase spline
+			// clears the cannot-reach flag, as does the in-range inform
+			// (:128-151, PositionOkay on the range-check timer).
+			setCreatureCannotReachTarget(motion, false, now)
 		}
-		motion.Moving = false
-		// ChaseMovementGenerator.cpp:135,149: SetInFront(target) on arrival —
-		// the range-check inform path and the spline-finalized path both snap
-		// orientation to the target's current bearing. The swing arm below
-		// faces only when a swing fires, so a victim that sidestepped during
-		// the spline would otherwise stay stale until then. The
-		// UNIT_STATE_CANNOT_TURN gate is creatureCannotTurn (Unit::SetInFront,
-		// Unit.cpp:13663-13667, unitStateCannotTurn) — the Possessed +
-		// DisableTurn test was its subset precedent.
-		if target != nil {
-			s.creatureSetInFront(motion, target.X, target.Y)
-		}
-		// ChaseMovementGenerator.cpp:142-147: a finalized chase spline
-		// clears the cannot-reach flag, as does the in-range inform
-		// (:128-151, PositionOkay on the range-check timer). Reaching
-		// the swing gate means the creature is in range.
-		setCreatureCannotReachTarget(motion, false, now)
 		// ChaseMovementGenerator.cpp:127-151: the range-check arrival
 		// (:135) and the spline-finalize arm (:149) both call
 		// SetInFront(target) once, when INFORM_ENABLED clears — the
@@ -17876,8 +17837,8 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// in-range tick (C++ never re-faces a standing pursuer until
 		// it re-paths); a standing in-range engage faces on the first
 		// swing-gate tick. The CANNOT_TURN gate is creatureCannotTurn,
-		// applied to the facing write above.
-		if !motion.ChaseArrived {
+		// applied to the facing write below.
+		if chaseLanded && !motion.ChaseArrived {
 			motion.ChaseArrived = true
 			// The arrival facing is the ChaseMovementGenerator SetInFront
 			// twin (Unit::SetInFront, Unit.cpp:13663-13667): the

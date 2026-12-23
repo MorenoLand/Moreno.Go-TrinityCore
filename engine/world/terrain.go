@@ -1819,10 +1819,9 @@ func (s *Server) isWithinLOSXYZ(mapID uint32, origin losEndpoint, x, y, z float3
 // z rises by the ORIGIN's collision height (the C++ arm reads the
 // unqualified GetCollisionHeight, Object.cpp:1281), a non-player
 // target shoots from its hit-sphere point toward the origin eye,
-// and the origin mirrors that against the target position raised
-// by the ORIGIN's collision height again (Object.cpp:1293 reads
-// obj->GetPositionZ() + GetCollisionHeight(), unqualified — the
-// target's own height enters only inside its hit-sphere leg).
+// and a non-player origin shoots from its hit-sphere point toward
+// the target position raised by the TARGET's collision height
+// (Object.cpp:1293, obj->GetPositionZ() + obj->GetCollisionHeight()).
 // Same dynamic-tree
 // / phase residual as isWithinLOSXYZ.
 func (s *Server) isWithinLOSInMapPoints(mapID uint32, origin, target losEndpoint) bool {
@@ -1836,7 +1835,7 @@ func (s *Server) isWithinLOSInMapPoints(mapID uint32, origin, target losEndpoint
 	if origin.isPlayer {
 		ox, oy, oz = origin.x, origin.y, origin.z+origin.collision
 	} else {
-		ox, oy, oz = hitSpherePointForXYZ(origin, target.x, target.y, target.z+origin.collision)
+		ox, oy, oz = hitSpherePointForXYZ(origin, target.x, target.y, target.z+target.collision)
 	}
 	return s.hasLineOfSight(mapID, ox, oy, oz, tx, ty, tz)
 }

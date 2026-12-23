@@ -206,12 +206,20 @@ func (s *Server) stopCreatureSpline(m *creatureMotion) {
 	phase, transportGUID := m.PhaseMask, m.TransportGUID
 	// UpdateSplinePosition (Unit.cpp:10508-10509): halt at the current
 	// interpolated point, not the launch destination in m.X/Y/Z.
-	x, y, z := creatureSplinePosition(m, time.Now())
+	now := time.Now()
+	finalized := !now.Before(m.MoveEnds)
+	x, y, z := creatureSplinePosition(m, now)
 	m.X, m.Y, m.Z = x, y, z
 	m.Moving = false
 	m.MoveEnds = time.Time{}
+	if m.ScriptMoveType == movementGeneratorChase {
+		m.ScriptMoveType = 0
+	}
 	s.motionMu.Unlock()
-	s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
+	// A finalized spline stops with no packet (Unit.cpp:10504).
+	if !finalized {
+		s.broadcastMonsterMoveStopInInstance(mapID, instanceID, guid, x, y, z, phase, transportGUID)
+	}
 }
 
 // setStunnedCreature is the Unit::SetStunned body (Unit.cpp:11582-11647)

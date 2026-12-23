@@ -1920,6 +1920,10 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 	// falls behind instead of catching up. The DB-row sweep's refresh
 	// never reaches pets (PetID motions are excluded from its set).
 	s.refreshCreatureRunSpeedMotionFrom(motion, speedClearPetTick, speedClearPetTick)
+	// An idle pet carries no chase generator; the next DoAttack starts fresh.
+	if !motion.InCombat || motion.TargetGUID == 0 {
+		motion.ChaseTargetKnown = false
+	}
 
 	// 1. Pet Stay Command
 	if motion.PetCommand == PetCommandStay {
@@ -2652,7 +2656,7 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 			targetFound = true
 			victimMotion = cMotion
 			victimCreatureType = uint32(cMotion.CreatureType)
-			targetX, targetY, targetZ = cMotion.X, cMotion.Y, cMotion.Z
+			targetX, targetY, targetZ = creatureSplinePosition(cMotion, now)
 			targetHealth = cMotion.Health
 			targetArmor = cMotion.Armor
 			targetLevel = uint8(cMotion.Level)
@@ -2728,7 +2732,7 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 		motion.TargetGUID = 0
 		leftCombat := motion.InCombat
 		motion.InCombat = false
-		motion.Moving = false
+		s.stopCreatureSpline(motion)
 		if leftCombat {
 			// Eluna CREATURE_EVENT_ON_LEAVE_COMBAT (2) + On_Reset (23):
 			// PetAI::KilledUnit victim-lost arm with no next target.
@@ -2801,14 +2805,15 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 		if s != nil {
 			visRange = float32(s.visibilityRangeForMap(owner.Map))
 		}
-		if ownerDist := float32(distance3D(owner.X, owner.Y, owner.Z, motion.X, motion.Y, motion.Z)); ownerDist >= visRange-10.0 {
+		liveX, liveY, liveZ := creatureSplinePosition(motion, now)
+		if ownerDist := float32(distance3D(owner.X, owner.Y, owner.Z, liveX, liveY, liveZ)); ownerDist >= visRange-10.0 {
 			// PetAI::StopAttack (PetAI.cpp:583-601): clear the victim and
 			// combat state, drop a command-attack order, and let the next
 			// tick's follow arm return the pet (HandleReturnMovement analog).
 			motion.TargetGUID = 0
 			leftCombat := motion.InCombat
 			motion.InCombat = false
-			motion.Moving = false
+			s.stopCreatureSpline(motion)
 			if leftCombat {
 				// Eluna CREATURE_EVENT_ON_LEAVE_COMBAT (2) + On_Reset
 				// (23): the out-of-range StopAttack drops combat.
@@ -2846,7 +2851,16 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 		}
 	}
 
-	dist := float32(distance3D(motion.X, motion.Y, motion.Z, targetX, targetY, targetZ))
+	// The generator updates ahead of the AI (Unit::Update before
+	// Creature::Update's AI()->UpdateAI); a stay order holds MoveIdle.
+	if motion.PetCommand == PetCommandStay {
+		s.stopCreatureSpline(motion)
+		motion.ChaseTargetKnown = false
+	} else {
+		s.stepPetChase(motion, &playerPos{Map: motion.Map, InstanceID: motion.InstanceID, X: targetX, Y: targetY, Z: targetZ, GUID: targetGUID, Sess: targetSess}, victimMotion, victimReach, now)
+	}
+	liveX, liveY, liveZ := creatureSplinePosition(motion, now)
+	dist := float32(distance3D(liveX, liveY, liveZ, targetX, targetY, targetZ))
 	// UnitAI::DoMeleeAttackIfReady (UnitAI.cpp:61-83) swings only inside
 	// Unit::IsWithinMeleeRange (Unit.cpp:599-618): both combat reaches +
 	// 4/3, floored at NOMINAL_MELEE_RANGE (5.0), in 3D — the same contact
@@ -2880,7 +2894,6 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 			// the C++ stay+command-attack chase arm is subsumed by the
 			// chase leg below. The victim is kept: C++ keeps it until
 			// NeedToStop or death clears it.
-			motion.Moving = false
 			// PetAI::UpdateAI COMMAND_STAY arm (PetAI.cpp:84-95) skips
 			// only the melee swing out of range — the autocast block
 			// (:114-196) still runs below it, so a stay pet holding
@@ -2893,88 +2906,7 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 			}
 			return
 		}
-		// PetAI::DoAttack (PetAI.cpp:408-433) chases with ChaseRange(0,
-		// chaseDistance) + ChaseAngle(angle, tolerance), where
-		// chaseDistance is Creature::GetPetChaseDistance
-		// (Creature.cpp:2981-2997): the max range of the pet's
-		// zero-recovery autocast spells. ChaseRange(0, D)
-		// (MovementDefines.cpp:25-26) has MaxRange D + CONTACT_DISTANCE
-		// and MaxTolerance max(D - CONTACT_DISTANCE, min(CONTACT_DISTANCE,
-		// D/2)), so a ranged pet re-paths only outside D + 0.5 +
-		// hitboxSum and stops at MaxTolerance + hitboxSum; its angle is
-		// 0 with tolerance 2*PI, so the bearing never gates the stop.
-		// A melee pet reads chaseDistance 0 and keeps the old leg
-		// (maxTarget CONTACT_DISTANCE + hitboxSum); its ChaseAngle(PI,
-		// PI/4) only gates PositionOkay
-		// (ChaseMovementGenerator.cpp:52), which the pet pursuit has no
-		// twin of, and the near point it steers to is the target center
-		// ((maxTarget - hitboxSum) = 0, :186-189), so there is no
-		// behind-target destination to port.
-		chaseDistance := s.petChaseDistance(motion)
-		chaseStop := float32(0.5) + motion.CombatReach + victimReach
-		chaseResume := meleeRange
-		if chaseDistance > 0 {
-			minTolerance := float32(0.5)
-			if chaseDistance/2 < minTolerance {
-				minTolerance = chaseDistance / 2
-			}
-			maxTolerance := chaseDistance - float32(0.5)
-			if minTolerance > maxTolerance {
-				maxTolerance = minTolerance
-			}
-			chaseStop = maxTolerance + motion.CombatReach + victimReach
-			chaseResume = chaseDistance + float32(0.5) + motion.CombatReach + victimReach
-		}
-		if dist <= chaseResume {
-			// Inside the chase band: stand and let the autocast below
-			// fire from range. The melee swing lives in the
-			// dist <= meleeRange branch, so a ranged pet holding at
-			// spell range never swings.
-			motion.Moving = false
-		} else if motion.ScriptRooted || motion.ScriptStunned || s.creatureHasNotMoveAura(creatureAuraKeyForMotion(motion)) || creatureMovementPreventedByCasting(motion, now) {
-			// ChaseMovementGenerator::Update pause arm
-			// (ChaseMovementGenerator.cpp:103-112): a rooted or
-			// casting owner stops moving and the chase launches
-			// nothing — UNIT_STATE_NOT_MOVE (root/stun/not-move
-			// aura; died rides the tick's health gate) and
-			// IsMovementPreventedByCasting, the
-			// creatureMovementPreventedByCasting twin with its
-			// move-allowed-channel exception. Only the movement
-			// launch pauses: the swing and autocast below still
-			// run, as PetAI::UpdateAI does in C++. HasLostTarget
-			// is vacuous here — the pet's chase target is its
-			// victim by construction (TargetGUID).
-			motion.Moving = false
-		} else {
-			// Run towards target. ChaseMovementGenerator with no _range
-			// (ChaseMovementGenerator.cpp:119-122, 180-211): the path is
-			// shortened to maxTarget = CONTACT_DISTANCE (0.5,
-			// ObjectDefines.h:23) + hitboxSum along the path, and the spline
-			// duration derives from that shortened length (MoveSpline.cpp
-			// minimal 1 ms) — no 200 ms floor exists in C++.
-			fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-			angle := float32(math.Atan2(float64(targetY-fromY), float64(targetX-fromX)))
-			stopDist := chaseStop
-			destX := targetX - stopDist*float32(math.Cos(float64(angle)))
-			destY := targetY - stopDist*float32(math.Sin(float64(angle)))
-			destZ := targetZ
-			speed := motion.RunSpeed
-			if speed < 0.001 {
-				// ChaseMovementGenerator launches with no explicit velocity
-				// (ChaseMovementGenerator.cpp:230-234), so the owner's speed feeds
-				// MoveSplineInitArgs::Validate (MoveSpline.cpp:210) — below 0.001
-				// no spline launches and no SMSG_MONSTER_MOVE is sent. A zero-speed
-				// pet stands still instead of sprinting at base run speed.
-				motion.Moving = false
-			} else {
-				motion.Orientation = angle
-				_, _, _, duration := stampCreatureDirectSpline(motion, destX, destY, destZ, speed, now)
-				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, destX, destY, destZ, duration, false, 0, false, motion.PhaseMask, motion.TransportGUID)
-			}
-		}
 	} else {
-		motion.Moving = false
-
 		// Melee attack (suppressed by the breakable-CC arm above).
 		// Unit::ApplyAttackTimePercentMod (Unit.cpp:10847-10864): the
 		// pet's swing interval is UNIT_FIELD_BASEATTACKTIME scaled by the
@@ -3018,6 +2950,97 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 	}
 }
 
+// stepPetChase is ChaseMovementGenerator::Update for the ChaseRange(0, D) +
+// ChaseAngle chase PetAI::DoAttack installs (PetAI.cpp:430-433).
+func (s *Server) stepPetChase(motion *creatureMotion, victim *playerPos, victimMotion *creatureMotion, victimReach float32, now time.Time) {
+	if s.creatureChasePaused(motion, now) {
+		s.stopCreatureSpline(motion)
+		motion.ChaseTargetKnown = false
+		return
+	}
+	inFlight := motion.Moving && now.Before(motion.MoveEnds)
+	// A charge, leap or point leg holds the slot; the chase re-initializes
+	// after it (Reset, ChaseMovementGenerator.cpp:87-92).
+	if motion.Moving && motion.ScriptMoveType != 0 && motion.ScriptMoveType != movementGeneratorChase {
+		motion.ChaseTargetKnown = false
+		if inFlight {
+			return
+		}
+		motion.ScriptMoveType = 0
+	}
+	victimOrient := float32(0)
+	if victim.Sess != nil && victim.Sess.player != nil {
+		victimOrient = victim.Sess.player.Orientation
+	} else if victimMotion != nil {
+		victimOrient = victimMotion.Orientation
+	}
+	mutualChase := victimMotion != nil && (victimMotion.ScriptChaseTargetGUID == motion.GUID || (victimMotion.InCombat && victimMotion.TargetGUID == motion.GUID))
+	// ChaseRange(0, D) (MovementDefines.cpp:26) with every bound raised by
+	// the hitbox sum (ChaseMovementGenerator.cpp:116-120).
+	chaseDistance := s.petChaseDistance(motion)
+	hitboxSum := motion.combatReachOrDefault() + victimReach
+	minTolerance := min(float32(0.5), chaseDistance/2)
+	minRange, minTarget := hitboxSum, minTolerance+hitboxSum
+	maxRange, maxTarget := chaseDistance+hitboxSum, max(chaseDistance-0.5, minTolerance)+hitboxSum
+	// ChaseAngle(PI, PI/4) for a melee pet; ChaseAngle(0, 2*PI) for a ranged
+	// one, whose tolerance passes every bearing.
+	chaseAngle := float32(math.Pi)
+	gateAngle := &chaseAngle
+	if chaseDistance > 0 {
+		chaseAngle, gateAngle = 0, nil
+	}
+	if mutualChase {
+		gateAngle = nil
+	}
+	x, y, z := creatureSplinePosition(motion, now)
+	if inFlight && s.chasePositionOkay(motion, x, y, z, victim, victimOrient, nil, &maxTarget, gateAngle) {
+		s.stopCreatureSpline(motion)
+		setCreatureCannotReachTarget(motion, false, now)
+		s.creatureSetInFront(motion, victim.X, victim.Y)
+		return
+	}
+	chaseMoving := inFlight && motion.ScriptMoveType == movementGeneratorChase
+	if motion.Moving && !inFlight {
+		motion.Moving = false
+		if motion.ScriptMoveType == movementGeneratorChase {
+			motion.ScriptMoveType = 0
+			setCreatureCannotReachTarget(motion, false, now)
+			s.creatureSetInFront(motion, victim.X, victim.Y)
+		}
+	}
+	if motion.ChaseTargetKnown && motion.ChaseTX == victim.X && motion.ChaseTY == victim.Y && motion.ChaseTZ == victim.Z && motion.ChaseTO == victimOrient && motion.ChaseMutual == mutualChase {
+		return
+	}
+	motion.ChaseTX, motion.ChaseTY, motion.ChaseTZ, motion.ChaseTO = victim.X, victim.Y, victim.Z, victimOrient
+	motion.ChaseTargetKnown, motion.ChaseMutual = true, mutualChase
+	if !chaseMoving && s.chasePositionOkay(motion, x, y, z, victim, victimOrient, &minRange, &maxRange, gateAngle) {
+		return
+	}
+	if !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) {
+		setCreatureCannotReachTarget(motion, true, now)
+		s.stopCreatureSpline(motion)
+		return
+	}
+	moveToward := distance3D(x, y, z, victim.X, victim.Y, victim.Z) > float64(maxRange)
+	radius, angle := minTarget, normalizeScriptAngle(victimOrient+chaseAngle)
+	if moveToward {
+		radius = maxTarget
+	}
+	if mutualChase {
+		angle = float32(math.Atan2(float64(y-victim.Y), float64(x-victim.X)))
+	}
+	points, ok := s.chasePath(motion, victim, victimMotion, !moveToward || !mutualChase, radius, angle, hitboxSum)
+	if !ok {
+		setCreatureCannotReachTarget(motion, true, now)
+		s.stopCreatureSpline(motion)
+		return
+	}
+	setCreatureCannotReachTarget(motion, false, now)
+	facing := float32(math.Atan2(float64(victim.Y-y), float64(victim.X-x)))
+	walk := !motionIsPet(motion) && chaseWalk(motion)
+	s.launchCreaturePolySpline(motion, points, walk, movementGeneratorChase, facing, true, creatureSplineVelocityExplicit(motion, walk), now, 0)
+}
+
 // executePetMeleeAttack conducts the pet's physical swing on the target.
 // owner is the pet owner's session (from the pet tick's owner lookup); it
 // runs the full death chain on a creature kill.
@@ -3037,7 +3060,8 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 	pacified := motion.UnitFlags&unitFlagPacified != 0 ||
 		len(s.creatureCasterAuraEffectsByType(motion, spellAuraModPacify)) > 0 ||
 		len(s.creatureCasterAuraEffectsByType(motion, spellAuraModPacifySilence)) > 0
-	if pacified || s.creatureCannotAutoAttack(motion, now) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, targetX, targetY, targetZ) {
+	liveX, liveY, liveZ := creatureSplinePosition(motion, now)
+	if pacified || s.creatureCannotAutoAttack(motion, now) || !s.creatureLOSToVictim(motion, liveX, liveY, liveZ, targetGUID, targetX, targetY, targetZ) {
 		return
 	}
 	// Unit::AttackerStateUpdate (Unit.cpp:2141-2142): AtTargetAttacked
@@ -3232,7 +3256,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 		targetSess.applyResilienceToMeleeCritChance(true, CombatRatingCritTakenMelee, &resilBaseBP)
 		critReductionBP = int32(500) + attackerCritAdjustBP + victimFlatCritTakenBP - resilBaseBP
 		victimSpellWeaponCritBP = int32(math.Round(float64(targetSess.playerAuraModifier(spellAuraModAttackerSpellAndWeaponCritChance)) * 100))
-		if attackerInFront := hasInArc(targetSess.player.Orientation, targetSess.player.X, targetSess.player.Y, motion.X, motion.Y, math.Pi); !attackerInFront && !targetSess.hasAuraType(spellAuraIgnoreHitDirection) {
+		if attackerInFront := hasInArc(targetSess.player.Orientation, targetSess.player.X, targetSess.player.Y, liveX, liveY, math.Pi); !attackerInFront && !targetSess.hasAuraType(spellAuraIgnoreHitDirection) {
 			canParry = false
 			canBlock = false
 			canDodge = false
@@ -3279,7 +3303,7 @@ func (s *Server) executePetMeleeAttack(ctx context.Context, motion *creatureMoti
 			victimFlatCritTakenBP = creatureAuraModifierSum(s, victimKey, spellAuraModAttackerMeleeCritChance)*100 +
 				int32(math.Round(creatureVictimCritChanceForCaster(s, victimKey, motion.GUID)*100))
 			victimSpellWeaponCritBP = creatureAuraModifierSum(s, victimKey, spellAuraModAttackerSpellAndWeaponCritChance) * 100
-			inFront := hasInArc(vm.Orientation, vm.X, vm.Y, motion.X, motion.Y, math.Pi) ||
+			inFront := hasInArc(vm.Orientation, vm.X, vm.Y, liveX, liveY, math.Pi) ||
 				s.creatureAuraTypeSum(victimKey, spellAuraIgnoreHitDirection) != 0
 			// The casting/CC kill above (Unit.cpp:2238-2242) must not
 			// be undone by this block re-enabling parry/block.
