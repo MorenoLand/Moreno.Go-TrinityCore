@@ -187,6 +187,9 @@ func (s *Server) splineChainResumeInfoFor(motion *creatureMotion, id *uint32, no
 
 // creatureSplineIndex is MoveSpline::_currentSplineIdx for the spline in flight: 1 on the first segment.
 func creatureSplineIndex(motion *creatureMotion, now time.Time) int {
+	if sp, passed := creatureCurve(motion, now); sp != nil {
+		return sp.segmentAt(passed) + 1
+	}
 	path := motion.ScriptMovePath
 	travelled := splinePathLength(path) - float32(motion.MoveEnds.Sub(now).Seconds())*motion.MoveVelocity
 	for i := 1; i < len(path)-1; i++ {

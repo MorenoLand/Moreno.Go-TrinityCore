@@ -30,7 +30,8 @@ type moveSpline struct {
 	facing      float32
 	accel       float32
 	orientation float32 // initialOrientation, the direction of the first virtual point
-	length      int32   // Duration()
+	velocity    float32
+	length      int32 // Duration()
 	points      []transportVector
 	times       []int32
 	offset      int
@@ -48,15 +49,30 @@ func newMoveSpline(controls []transportVector, flags uint32, velocity, orientati
 	return sp
 }
 
-// newLegSpline is the spline of a leg its launcher already timed.
-func newLegSpline(points []pathVec, flags, duration uint32) *moveSpline {
+func splineControls(points []pathVec) []transportVector {
 	controls := make([]transportVector, len(points))
 	for i, p := range points {
 		controls[i] = transportVector{x: p.X, y: p.Y, z: p.Z}
 	}
+	return controls
+}
+
+// newLegSpline is the spline of a leg its launcher already timed.
+func newLegSpline(points []pathVec, flags, duration uint32) *moveSpline {
+	controls := splineControls(points)
 	sp := &moveSpline{id: nextSplineID(), flags: flags, length: int32(duration), orientation: float32(math.Atan2(float64(points[1].Y-points[0].Y), float64(points[1].X-points[0].X)))}
 	sp.setPoints(controls)
 	return sp
+}
+
+// curved reports a leg timed and followed along its Catmull-Rom curve.
+func (sp *moveSpline) curved() bool {
+	return sp != nil && sp.times != nil && sp.flags&splineFlagsSmooth != 0 && !sp.cyclic()
+}
+
+// endsAt reports whether the path ends at a point.
+func (sp *moveSpline) endsAt(x, y, z float32) bool {
+	return sp.points[len(sp.points)-2] == transportVector{x: x, y: y, z: z}
 }
 
 func (sp *moveSpline) cyclic() bool { return sp.flags&splineFlagCyclic != 0 }
@@ -81,6 +97,7 @@ func (sp *moveSpline) setPoints(controls []transportVector) {
 // setTimes is MoveSpline::init_spline's initLengths (MoveSpline.cpp:104-157).
 func (sp *moveSpline) setTimes(velocity float32) {
 	segments := len(sp.points) - 3
+	sp.velocity = velocity
 	sp.times = make([]int32, segments+1)
 	elapsed := int32(1)
 	for i := range segments {
@@ -134,11 +151,26 @@ func (sp *moveSpline) advance(now time.Time) (transportVector, float32) {
 			sp.seg++
 		}
 	}
-	u := float32(1)
-	if length := sp.times[sp.seg+1] - sp.times[sp.seg]; length > 0 {
-		u = float32(elapsed-sp.times[sp.seg]) / float32(length)
+	return sp.at(sp.seg, elapsed)
+}
+
+// segmentAt is the segment a time falls in.
+func (sp *moveSpline) segmentAt(elapsed int32) int {
+	seg := 0
+	for seg < len(sp.times)-2 && elapsed >= sp.times[seg+1] {
+		seg++
 	}
-	p := sp.points[sp.seg : sp.seg+4]
+	return seg
+}
+
+// at is MoveSpline::ComputePosition (MoveSpline.cpp:27-66) before the
+// elevation legs.
+func (sp *moveSpline) at(seg int, elapsed int32) (transportVector, float32) {
+	u := float32(1)
+	if length := sp.times[seg+1] - sp.times[seg]; length > 0 {
+		u = float32(elapsed-sp.times[seg]) / float32(length)
+	}
+	p := sp.points[seg : seg+4]
 	if sp.flags&splineFlagsSmooth == 0 {
 		d := transportVectorSub(p[2], p[1])
 		return transportVector{x: p[1].x + d.x*u, y: p[1].y + d.y*u, z: p[1].z + d.z*u}, normalizeOrientation(float32(math.Atan2(float64(d.y), float64(d.x))))
@@ -164,7 +196,7 @@ func (sp *moveSpline) dropEntryPoint() {
 	loop.setTimes(1)
 	if velocity := float32(loop.length) / float32(sp.length); velocity >= 0.001 {
 		loop.setTimes(velocity)
-		sp.points, sp.times, sp.length = loop.points, loop.times, loop.length
+		sp.points, sp.times, sp.length, sp.velocity = loop.points, loop.times, loop.length, velocity
 	}
 }
 
@@ -289,6 +321,52 @@ func (s *session) splineStateFlags() uint32 {
 	return splineStateFlags(info.Flags, playerCanSwim(s.player.UnitFlags, s.player.UnitFlags2))
 }
 
+// timeCreatureLeg is MoveSpline::Duration for a leg about to launch from the
+// creature's live point. A flying creature's leg follows the curve its spline
+// stores here. The caller holds motionMu and has not stamped the leg yet.
+func timeCreatureLeg(motion *creatureMotion, points []pathVec, speed float32, now time.Time) uint32 {
+	if flags := creatureSplineStateFlags(motion); flags&splineFlagsSmooth != 0 {
+		motion.Spline = newMoveSpline(splineControls(points), flags, speed, creatureSplineHeading(motion, now), 0, now)
+		return uint32(motion.Spline.length)
+	}
+	motion.Spline = nil
+	return splinePathDurationMs(points, speed)
+}
+
+// timePlayerLeg is timeCreatureLeg for a player.
+func (s *session) timePlayerLeg(points []pathVec, speed float32, now time.Time) uint32 {
+	if flags := s.splineStateFlags(); flags&splineFlagsSmooth != 0 {
+		sp := newMoveSpline(splineControls(points), flags, speed, s.player.Orientation, 0, now)
+		s.legSpline.Store(sp)
+		return uint32(sp.length)
+	}
+	s.legSpline.Store(nil)
+	return splinePathDurationMs(points, speed)
+}
+
+// creatureCurve returns the curve a flying creature's leg follows and the time
+// passed on it, or nil. A speed change rescales the time left. The caller holds
+// motionMu.
+func creatureCurve(motion *creatureMotion, now time.Time) (*moveSpline, int32) {
+	sp := motion.Spline
+	if !sp.curved() || !motion.Moving || !now.Before(motion.MoveEnds) || motion.ScriptMoveFalling || !sp.endsAt(motion.X, motion.Y, motion.Z) {
+		return nil, 0
+	}
+	left := float64(motion.MoveEnds.Sub(now).Milliseconds()) * float64(motion.MoveVelocity/sp.velocity)
+	return sp, int32(max(float64(sp.length)-left, 0))
+}
+
+// withLaunch returns a timed leg with its launch arguments, or nil when it is
+// not the leg being launched.
+func (sp *moveSpline) withLaunch(points []pathVec, flags, duration uint32, facing, accel float32) *moveSpline {
+	if end := points[len(points)-1]; !sp.curved() || flags&splineFlagFalling != 0 || sp.length != int32(duration) || !sp.endsAt(end.X, end.Y, end.Z) {
+		return nil
+	}
+	leg := *sp
+	leg.flags, leg.facing, leg.accel = leg.flags|flags, facing, accel
+	return &leg
+}
+
 // launchLegSpline builds the spline of a leg whose launcher already stamped its
 // movement state, and stores it for the create blocks of later viewers.
 func (s *Server) launchLegSpline(mapID, instanceID uint32, guid uint64, points []pathVec, flags, duration uint32, facing, accel float32) *moveSpline {
@@ -298,8 +376,14 @@ func (s *Server) launchLegSpline(mapID, instanceID uint32, guid uint64, points [
 		if sess != nil && sess.player != nil {
 			flags |= sess.splineStateFlags()
 		}
-		sp := finishLegSpline(points, flags, duration, facing, accel)
-		sp.start = time.Now()
+		var sp *moveSpline
+		if sess != nil {
+			sp = sess.legSpline.Load().withLaunch(points, flags, duration, facing, accel)
+		}
+		if sp == nil {
+			sp = finishLegSpline(points, flags, duration, facing, accel)
+			sp.start = time.Now()
+		}
 		if sess != nil {
 			sess.legSpline.Store(sp)
 		}
@@ -307,7 +391,10 @@ func (s *Server) launchLegSpline(mapID, instanceID uint32, guid uint64, points [
 	}
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
-	sp := finishLegSpline(points, flags|creatureSplineStateFlags(motion), duration, facing, accel)
+	sp := motion.Spline.withLaunch(points, flags, duration, facing, accel)
+	if sp == nil {
+		sp = finishLegSpline(points, flags|creatureSplineStateFlags(motion), duration, facing, accel)
+	}
 	sp.start = motion.MoveEnds.Add(-time.Duration(duration) * time.Millisecond)
 	motion.Spline = sp
 	return sp
@@ -365,7 +452,7 @@ func creatureCreateSpline(motion *creatureMotion, now time.Time) *moveSpline {
 		}
 		return &sp
 	}
-	if end := sp.points[len(sp.points)-2]; end != (transportVector{x: motion.X, y: motion.Y, z: motion.Z}) {
+	if !sp.endsAt(motion.X, motion.Y, motion.Z) {
 		return nil
 	}
 	// A speed change moves MoveEnds of a leg in flight.

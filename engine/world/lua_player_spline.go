@@ -83,7 +83,7 @@ func (s *session) launchPlayerSplinePath(points []pathVec, walk bool, moveType u
 	fromX, fromY, fromZ := s.playerSplinePosition(now)
 	points = append([]pathVec{{fromX, fromY, fromZ}}, points[1:]...)
 	destX, destY, destZ := points[len(points)-1].X, points[len(points)-1].Y, points[len(points)-1].Z
-	duration := splineDurationMs(float64(splinePathLength(points)), speed)
+	duration := s.timePlayerLeg(points, speed, now)
 	mapID, instanceID, guid := s.player.Map, s.player.InstanceID, s.playerGUID
 	phase := s.currentPlayerPhaseMask()
 	if moveType == movementGeneratorFleeing || moveType == movementGeneratorConfused {
@@ -128,8 +128,7 @@ func (s *session) launchPlayerJumpSpline(destX, destY, destZ, speedXY, speedZ fl
 	// creature leg's twin); the duration below must derive from the
 	// capped speed, like C++.
 	speedXY = capSplineVelocity(speedXY, s.movementSpeeds()[moveTypeRun], s.splineStateFlags())
-	dist := distance3D(s.player.X, s.player.Y, s.player.Z, destX, destY, destZ)
-	duration := splineDurationMs(dist, speedXY)
+	duration := s.timePlayerLeg([]pathVec{{s.player.X, s.player.Y, s.player.Z}, {destX, destY, destZ}}, speedXY, time.Now())
 	_, verticalAccel := jumpParabolicParams(speedZ, duration)
 	mapID, instanceID, guid := s.player.Map, s.player.InstanceID, s.playerGUID
 	phase := s.currentPlayerPhaseMask()
@@ -176,6 +175,11 @@ func (s *session) playerSplinePosition(now time.Time) (float32, float32, float32
 	total := run.ends.Sub(run.start)
 	if len(run.path) == 0 || total <= 0 || !run.ends.Equal(s.playerScriptMoveEnds) || !now.Before(run.ends) {
 		return s.player.X, s.player.Y, s.player.Z
+	}
+	if sp := s.legSpline.Load(); sp.curved() && sp.length == int32(total.Milliseconds()) && sp.endsAt(run.path[len(run.path)-1].X, run.path[len(run.path)-1].Y, run.path[len(run.path)-1].Z) {
+		passed := min(max(int32(now.Sub(run.start).Milliseconds()), 0), sp.length)
+		p, _ := sp.at(sp.segmentAt(passed), passed)
+		return p.x, p.y, p.z
 	}
 	p := splinePathPoint(run.path, splinePathLength(run.path)*float32(max(0, now.Sub(run.start).Seconds())/total.Seconds()))
 	return p.X, p.Y, p.Z

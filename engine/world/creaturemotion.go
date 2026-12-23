@@ -1955,6 +1955,10 @@ func creatureSplineHeading(motion *creatureMotion, now time.Time) float32 {
 	if !motion.Moving || !now.Before(motion.MoveEnds) {
 		return motion.Orientation
 	}
+	if sp, passed := creatureCurve(motion, now); sp != nil {
+		_, heading := sp.at(sp.segmentAt(passed), passed)
+		return heading
+	}
 	x, y, _ := creatureSplinePosition(motion, now)
 	next := pathVec{motion.X, motion.Y, motion.Z}
 	if path := motion.ScriptMovePath; len(path) > 2 && path[len(path)-1] == next {
@@ -1979,7 +1983,7 @@ func creatureSplineHeading(motion *creatureMotion, now time.Time) float32 {
 // that origin and the duration for the packet.
 func stampCreatureDirectSpline(motion *creatureMotion, destX, destY, destZ, speed float32, now time.Time) (fromX, fromY, fromZ float32, duration uint32) {
 	fromX, fromY, fromZ = creatureSplinePosition(motion, now)
-	duration = splineDurationMs(float64(distance3D(fromX, fromY, fromZ, destX, destY, destZ)), speed)
+	duration = timeCreatureLeg(motion, []pathVec{{fromX, fromY, fromZ}, {destX, destY, destZ}}, speed, now)
 	motion.ScriptMoveFromX, motion.ScriptMoveFromY, motion.ScriptMoveFromZ, motion.ScriptMoveFromKnown = fromX, fromY, fromZ, true
 	motion.ScriptMovePath, motion.ScriptMoveParabolicAmp, motion.ScriptMoveFalling, motion.ScriptMoveType = nil, 0, false, 0
 	motion.X, motion.Y, motion.Z = destX, destY, destZ
@@ -2009,6 +2013,14 @@ func creatureSplinePosition(motion *creatureMotion, now time.Time) (x, y, z floa
 	x, y, z = motion.X, motion.Y, motion.Z
 	if !motion.Moving || !motion.ScriptMoveFromKnown || !now.Before(motion.MoveEnds) {
 		return x, y, z
+	}
+	if sp, passed := creatureCurve(motion, now); sp != nil {
+		p, _ := sp.at(sp.segmentAt(passed), passed)
+		if motion.ScriptMoveParabolicAmp > 0 {
+			u := float32(passed) / float32(sp.length)
+			p.z += 4 * motion.ScriptMoveParabolicAmp * u * (1 - u)
+		}
+		return p.x, p.y, p.z
 	}
 	if n := len(motion.ScriptMovePath); n > 2 && motion.MoveVelocity > 0 && motion.ScriptMovePath[n-1] == (pathVec{x, y, z}) {
 		remaining := float32(motion.MoveEnds.Sub(now).Seconds()) * motion.MoveVelocity
@@ -8737,8 +8749,6 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	// run from it.
 	now := time.Now()
 	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-	dist := distance3D(fromX, fromY, fromZ, destX, destY, destZ)
-	duration := splineDurationMs(float64(dist), speed)
 	mapID, instanceID, rawGUID := motion.Map, motion.InstanceID, motion.GUID
 	phase := motion.PhaseMask
 	transportGUID := motion.TransportGUID
@@ -8809,6 +8819,7 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 	// pre-move interpolated position: snapshot it before the snap.
 	oldOrientation := motion.Orientation
 	onVehicle := motion.VehicleGUID != 0
+	duration := timeCreatureLeg(motion, []pathVec{{fromX, fromY, fromZ}, {destX, destY, destZ}}, speed, now)
 	motion.X, motion.Y, motion.Z = destX, destY, destZ
 	motion.Moving = true
 	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
@@ -9048,7 +9059,7 @@ func (s *Server) launchCreaturePolySplineAnim(motion *creatureMotion, points []p
 	// position (MoveSplineInit.cpp:92).
 	from := pathVec{curX, curY, curZ}
 	points[0] = from
-	duration := splinePathDurationMs(points, speed)
+	duration := timeCreatureLeg(motion, points, speed, now)
 	oldOrientation := motion.Orientation
 	onVehicle := motion.VehicleGUID != 0
 	motion.X, motion.Y, motion.Z = end.X, end.Y, end.Z
@@ -9531,8 +9542,7 @@ func (s *Server) launchCreatureParabolicSpline(motion *creatureMotion, destX, de
 	speedXY = capSplineVelocity(speedXY, motion.RunSpeed, creatureSplineStateFlags(motion))
 	now := time.Now()
 	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-	dist := distance3D(fromX, fromY, fromZ, destX, destY, destZ)
-	duration := splineDurationMs(float64(dist), speedXY)
+	duration := timeCreatureLeg(motion, []pathVec{{fromX, fromY, fromZ}, {destX, destY, destZ}}, speedXY, now)
 	amplitude, verticalAccel := jumpParabolicParams(speedZ, duration)
 	mapID, instanceID, rawGUID := motion.Map, motion.InstanceID, motion.GUID
 	phase := motion.PhaseMask
@@ -10824,8 +10834,12 @@ func (s *Server) loadWaypoints(ctx context.Context, pathID uint32) []waypointPoi
 		// with move_type >= WAYPOINT_MOVE_TYPE_MAX (4, WaypointDefines.h:31);
 		// the shared store never holds them, so neither does this read.
 		if moveType >= 4 {
+			if s.Logger != nil {
+				s.Logger.Error("waypoint has an invalid move_type, ignoring", "table", "waypoint_data", "path", pathID, "point", point, "move_type", moveType)
+			}
 			continue
 		}
+		p.X, p.Y = normalizeMapCoord(p.X), normalizeMapCoord(p.Y)
 		points = append(points, p)
 	}
 	return points
