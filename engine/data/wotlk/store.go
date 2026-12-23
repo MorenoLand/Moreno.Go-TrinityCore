@@ -24,6 +24,9 @@ type Store struct {
 	taxi     *taxiNetwork
 	taxiErr  error
 
+	nameMu         sync.Mutex
+	nameValidators [totalLocales]*nameValidators
+
 	taxiOverlayMu sync.RWMutex
 	taxiOverlay   *taxiOverlay
 

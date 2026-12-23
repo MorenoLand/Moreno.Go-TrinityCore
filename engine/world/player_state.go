@@ -580,7 +580,7 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	// ObjectMgr::CheckPlayerName (length vs CONFIG_MIN_PLAYER_NAME, strict
 	// mask, three-consecutive rule) plus the reserved-name check, not the
 	// letters-only creation-mask check.
-	if s.checkPlayerName(state.Name) != 0 || (!s.skipReservedNameCheck && s.isReservedName(ctx, state.Name)) {
+	if s.checkPlayerName(state.Name, false) != 0 || (!s.skipReservedNameCheck && s.isReservedName(ctx, state.Name)) {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET at_login = at_login | 1 WHERE guid = ?", guid)
 		return playerState{}, fmt.Errorf("invalid character name for guid %d", guid)
 	}

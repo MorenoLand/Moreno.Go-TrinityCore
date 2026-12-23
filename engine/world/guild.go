@@ -5096,19 +5096,16 @@ func (s *session) handlePetitionBuy(ctx context.Context, payload []byte) bool {
 	}
 
 	// PetitionsHandler.cpp:146-158: guild-name-exists and reserved/invalid
-	// name gates. IsReservedName has no Go bridge (standing delta, same as
-	// the rename path); the exists check rides the guild table.
+	// name gates; the exists check rides the guild table.
 	var nameTaken int64
 	_ = cdb.QueryRowContext(ctx, "SELECT guildid FROM guild WHERE UPPER(name) = UPPER(?) LIMIT 1", name).Scan(&nameTaken)
 	if nameTaken > 0 {
 		s.sendGuildCommandResult(guildCmdCreate, name, errGuildNameExists)
 		return true
 	}
-	// ObjectMgr::IsValidCharterName (ObjectMgr.cpp:8624): bridgeable length
-	// arms (MIN_CHARTER_NAME=2, MAX_CHARTER_NAME=24, counted in runes) ->
-	// ERR_GUILD_NAME_INVALID. The strict-mask charset check has no Go bridge
-	// (standing delta).
-	if rn := []rune(name); len(rn) > 24 || len(rn) < 2 {
+	// ObjectMgr::IsReservedName and IsValidCharterName (ObjectMgr.cpp:8515,
+	// 8624) -> ERR_GUILD_NAME_INVALID.
+	if !s.charterNameUsable(ctx, name) {
 		s.sendGuildCommandResult(guildCmdCreate, name, errGuildNameInvalid)
 		return true
 	}
@@ -5255,15 +5252,14 @@ func (s *session) handlePetitionBuyArena(ctx context.Context, r *protocol.Buffer
 	}
 
 	// PetitionsHandler.cpp:160-171: arena name-taken, then
-	// reserved/invalid (reserved names have no Go bridge, as in the
-	// guild path).
+	// reserved/invalid.
 	var nameTaken int64
 	_ = cdb.QueryRowContext(ctx, "SELECT arenaTeamId FROM arena_team WHERE UPPER(name) = UPPER(?) LIMIT 1", name).Scan(&nameTaken)
 	if nameTaken > 0 {
 		s.sendArenaTeamCommandResult(arenaTeamCreateS, name, "", arenaTeamNameExistsS)
 		return true
 	}
-	if rn := []rune(name); len(rn) > 24 || len(rn) < 2 {
+	if !s.charterNameUsable(ctx, name) {
 		s.sendArenaTeamCommandResult(arenaTeamCreateS, name, "", arenaTeamNameInvalid)
 		return true
 	}
@@ -6133,7 +6129,7 @@ func (s *session) handlePetitionRename(ctx context.Context, payload []byte) bool
 			s.sendArenaTeamCommandResult(arenaTeamCreateS, newName, "", arenaTeamNameExistsS)
 			return true
 		}
-		if rn := []rune(newName); len(rn) < 2 || len(rn) > 24 {
+		if !s.charterNameUsable(ctx, newName) {
 			s.sendArenaTeamCommandResult(arenaTeamCreateS, newName, "", arenaTeamNameInvalid)
 			return true
 		}
@@ -6155,9 +6151,9 @@ func (s *session) handlePetitionRename(ctx context.Context, payload []byte) bool
 		return true
 	}
 
-	// ObjectMgr::IsValidCharterName (ObjectMgr.cpp:8624): the length arms
-	// count wide characters, not bytes.
-	if rn := []rune(newName); len(rn) < 2 || len(rn) > 24 {
+	// ObjectMgr::IsReservedName and IsValidCharterName (ObjectMgr.cpp:8515,
+	// 8624).
+	if !s.charterNameUsable(ctx, newName) {
 		s.sendGuildCommandResult(guildCmdCreate, newName, errGuildNameInvalid)
 		return true
 	}

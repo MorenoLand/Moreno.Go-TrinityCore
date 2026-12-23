@@ -15,9 +15,7 @@
 // LANG texts are inlined from TDB enUS recall (the tree carries no
 // trinity_string seed); the LANG id is cited on each message.
 //
-// Documented fidelity gaps (not stubs): sObjectMgr->IsReservedName /
-// ObjectMgr::IsValidCharterName have no Go bridge — create/rename enforce
-// the empty and >24-char rejects only; guild ids come from
+// Documented fidelity gaps (not stubs): guild ids come from
 // MAX(guildid)+1 instead of GuildMgr's in-memory NextGuildId; the
 // sScriptMgr OnGuild* hooks have no Go script bridge (consistent with the
 // rest of the tree). Unterminated quotes are accepted like the C++
@@ -351,9 +349,8 @@ func (s *session) handleGuildCreateCommand(ctx context.Context, args []string) b
 		s.sendSysMessage("There is already another guild with the same name.") // LANG_GUILD_RENAME_ALREADY_EXISTS 96
 		return true
 	}
-	// IsReservedName / IsValidCharterName have no Go bridge (documented
-	// gap); the empty and >24-char rejects are enforced (Guild.cpp:1224).
-	if guildName == "" || len(guildName) > 24 {
+	// IsReservedName / IsValidCharterName (cs_guild.cpp:107).
+	if !s.charterNameUsable(ctx, guildName) {
 		s.sendSysMessage("Incorrect value.") // LANG_BAD_VALUE 115
 		return true
 	}
@@ -696,9 +693,8 @@ func (s *session) handleGuildRenameCommand(ctx context.Context, args []string) b
 		return true
 	}
 	// Guild::SetName (Guild.cpp:1221): same name, empty, >24 chars,
-	// reserved or invalid charter name fail. The reserved/charter checks
-	// have no Go bridge (documented gap).
-	if newName == "" || len(newName) > 24 {
+	// reserved or invalid charter name fail.
+	if newName == "" || newName == oldName || len(newName) > 24 || !s.charterNameUsable(ctx, newName) {
 		s.sendSysMessage("Incorrect value.") // LANG_BAD_VALUE 115
 		return true
 	}

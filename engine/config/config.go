@@ -60,6 +60,15 @@ type Config struct {
 	CharacterCreatingMinLevelForDeathKnight uint32
 	MinPlayerName                           uint32
 	StrictPlayerNames                       uint32
+	MinCharterName                          uint32 // CONFIG_MIN_CHARTER_NAME ("MinCharterName", default 2)
+	StrictCharterNames                      uint32 // CONFIG_STRICT_CHARTER_NAMES ("StrictCharterNames", default 0)
+	MinPetName                              uint32 // CONFIG_MIN_PET_NAME ("MinPetName", default 2)
+	StrictPetNames                          uint32 // CONFIG_STRICT_PET_NAMES ("StrictPetNames", default 0)
+	RealmZone                               uint32 // CONFIG_REALM_ZONE ("RealmZone", default 1)
+	DBCLocale                               uint32 // "DBC.Locale" (World::DetectDBCLang, default 255)
+	ShowKickInWorld                         bool   // CONFIG_SHOW_KICK_IN_WORLD ("ShowKickInWorld", default false)
+	ShowMuteInWorld                         bool   // CONFIG_SHOW_MUTE_IN_WORLD ("ShowMuteInWorld", default false)
+	ShowBanInWorld                          bool   // CONFIG_SHOW_BAN_IN_WORLD ("ShowBanInWorld", default false)
 	SkipCinematics                          uint32
 	Expansion                               uint32
 	MaxPlayerLevel                          uint32
@@ -462,6 +471,10 @@ func Default() Config {
 	c.RateDropItemReferencedAmount = 1
 	c.RateDropMoney = 1
 	c.RateSkillDiscovery = 1
+	c.MinCharterName = 2
+	c.MinPetName = 2
+	c.RealmZone = 1
+	c.DBCLocale = 255
 	c.RateHealth = 1
 	c.RateMana = 1
 	c.RateRageIncome = 1
@@ -1218,6 +1231,36 @@ func (c *Config) set(key, value string) error {
 		return setUint32(&c.MinPlayerName, key, value)
 	case "StrictPlayerNames":
 		return setUint32(&c.StrictPlayerNames, key, value)
+	case "MinCharterName":
+		if err := setUint32(&c.MinCharterName, key, value); err != nil {
+			return err
+		}
+		if c.MinCharterName < 1 || c.MinCharterName > 24 {
+			c.MinCharterName = 2
+		}
+		return nil
+	case "StrictCharterNames":
+		return setUint32(&c.StrictCharterNames, key, value)
+	case "MinPetName":
+		if err := setUint32(&c.MinPetName, key, value); err != nil {
+			return err
+		}
+		if c.MinPetName < 1 || c.MinPetName > 12 {
+			c.MinPetName = 2
+		}
+		return nil
+	case "StrictPetNames":
+		return setUint32(&c.StrictPetNames, key, value)
+	case "RealmZone":
+		return setUint32(&c.RealmZone, key, value)
+	case "DBC.Locale":
+		return setUint32(&c.DBCLocale, key, value)
+	case "ShowKickInWorld":
+		return setBool(&c.ShowKickInWorld, key, value)
+	case "ShowMuteInWorld":
+		return setBool(&c.ShowMuteInWorld, key, value)
+	case "ShowBanInWorld":
+		return setBool(&c.ShowBanInWorld, key, value)
 	case "SkipCinematics":
 		return setUint32(&c.SkipCinematics, key, value)
 	case "Expansion":

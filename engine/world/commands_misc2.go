@@ -787,9 +787,7 @@ func (s *session) handleCmdItemMove(ctx context.Context, args []string) bool {
 }
 
 // handleCmdKickPlayer mirrors HandleKickPlayerCommand (cs_misc.cpp:880-915,
-// RBAC 510): disconnect the target player. Documented fidelity gap (not a
-// stub): CONFIG_SHOW_KICK_IN_WORLD has no Go config field, so the world
-// broadcast leg is skipped and the direct message is always used.
+// RBAC 510): disconnect the target player.
 func (s *session) handleCmdKickPlayer(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandKick) {
 		return false
@@ -816,8 +814,12 @@ func (s *session) handleCmdKickPlayer(ctx context.Context, args []string) bool {
 	if len(args) > 1 {
 		reason = strings.Join(args[1:], " ")
 	}
-	_ = reason
-	s.sendSysMessage(fmt.Sprintf(misc2KickMessage, miscPlayerLink(name)))
+	if s.server.Config.ShowKickInWorld {
+		// LANG_COMMAND_KICKMESSAGE_WORLD (11002).
+		s.server.sendGlobalSysMessage(ctx, fmt.Sprintf("Server: %s has kicked %s, reason: %s", s.banAuthorName(), name, reason))
+	} else {
+		s.sendSysMessage(fmt.Sprintf(misc2KickMessage, miscPlayerLink(name)))
+	}
 	if target != nil {
 		s.kickSession(target)
 	}
@@ -1175,9 +1177,7 @@ func (s *session) handleCmdMovegens(ctx context.Context) bool {
 // target stores the negative minutes value, which normalizeLoginMuteTime
 // converts to now + minutes at next login. The login DB gets
 // LOGIN_UPD_MUTE_TIME (mutetime/mutereason/muteby) plus the
-// LOGIN_INS_ACCOUNT_MUTE history row. Documented fidelity gap (not a
-// stub): the CONFIG_SHOW_MUTE_IN_WORLD world broadcast has no Go config
-// field, so it is skipped (same convention as the kick broadcast gap).
+// LOGIN_INS_ACCOUNT_MUTE history row.
 func (s *session) handleCmdMute(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandMute) {
 		return false
@@ -1253,6 +1253,10 @@ func (s *session) handleCmdMute(ctx context.Context, args []string) bool {
 	if db := s.authDB(); db != nil && accountID != 0 {
 		_, _ = db.ExecContext(ctx, "UPDATE account SET mutetime = ?, mutereason = ?, muteby = ? WHERE id = ?", dbMuteTime, reason, muteBy, accountID)
 		_, _ = db.ExecContext(ctx, "INSERT INTO account_muted VALUES (?, unixepoch(), ?, ?, ?)", accountID, minutes, muteBy, reason)
+	}
+	if s.server.Config.ShowMuteInWorld {
+		// LANG_COMMAND_MUTEMESSAGE_WORLD (11003).
+		s.server.sendGlobalSysMessage(ctx, fmt.Sprintf("Server: %s has muted %s for %d minutes, reason: %s", muteBy, miscPlayerLink(name), minutes, reason))
 	}
 	if target != nil {
 		target.sendSysMessage(fmt.Sprintf("Your chat is disabled for %d minutes by %s. Reason: %s.", minutes, muteBy, reason))

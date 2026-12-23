@@ -5698,28 +5698,11 @@ func isEastAsianRune(r rune) bool {
 	return r >= 0xFF01 && r <= 0xFFEE
 }
 
-func isValidPetNameCharset(name string) bool {
-	allLatin, allCyrillic, allEastAsian := true, true, true
-	for _, r := range name {
-		if !isExtendedLatinRune(r) {
-			allLatin = false
-		}
-		if !isCyrillicRune(r) {
-			allCyrillic = false
-		}
-		if !isEastAsianRune(r) {
-			allEastAsian = false
-		}
-	}
-	return allLatin || allCyrillic || allEastAsian
-}
-
 // checkPetName mirrors the portable core of ObjectMgr::CheckPetName
-// (ObjectMgr.cpp:8642): utf8 validity, MAX_PET_NAME (12) and MinPetName (2,
-// World.cpp:818 config default) bounds, the strictMask==0 charset check
-// (PET_NAME_MIXED_LANGUAGES), and the reserved_name list C++ loads from the
-// characters DB (ObjectMgr.cpp:8482). The ValidateName profanity DBC checks
-// have no Go bridge (no name-validation DBC model).
+// (ObjectMgr.cpp:8642): utf8 validity, MAX_PET_NAME (12) and MinPetName
+// bounds, the StrictPetNames charset check (PET_NAME_MIXED_LANGUAGES), the
+// client name lists, and the reserved_name list C++ loads from the
+// characters DB (ObjectMgr.cpp:8482).
 func (s *session) checkPetName(ctx context.Context, name string) uint32 {
 	if !utf8.ValidString(name) {
 		return petNameInvalid
@@ -5727,11 +5710,17 @@ func (s *session) checkPetName(ctx context.Context, name string) uint32 {
 	if len([]rune(name)) > 12 {
 		return petNameTooLong
 	}
-	if len([]rune(name)) < 2 {
+	if uint32(len([]rune(name))) < s.server.Config.MinPetName {
 		return petNameTooShort
 	}
-	if !isValidPetNameCharset(name) {
+	if !validNameString([]rune(name), s.server.Config.StrictPetNames, s.server.Config.RealmZone, false, false) {
 		return petNameMixedLang
+	}
+	switch s.server.validateName(name, uint32(s.locale)) {
+	case wotlk.NameProfane:
+		return petNameProfane
+	case wotlk.NameReserved:
+		return petNameReserved
 	}
 	if s != nil && s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		var n int64

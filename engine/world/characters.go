@@ -77,6 +77,7 @@ const (
 	charNameInvalidCharacter       = 92 // CHAR_NAME_INVALID_CHARACTER (SharedDefines.h:3459)
 	charNameMixedLanguages         = 93 // CHAR_NAME_MIXED_LANGUAGES (SharedDefines.h:3460)
 	charNameThreeConsecutive       = 98 // CHAR_NAME_THREE_CONSECUTIVE (SharedDefines.h:3465)
+	charNameProfane                = 94
 	charNameReserved               = 95
 	charDeleteSuccess              = 71
 	charDeleteFailed               = 72
@@ -351,7 +352,7 @@ func (s *session) handleCharCreate(ctx context.Context, payload []byte) bool {
 	// three-consecutive arm (ObjectMgr.cpp:8620-8623) is a real gate the
 	// old bool check never enforced. Runs after the creation-mask gates,
 	// == C++ order.
-	if res := s.checkPlayerName(name); res != 0 {
+	if res := s.checkPlayerName(name, true); res != 0 {
 		return sendCharacterResult(s, uint16(protocol.OpcodeSMSG_CHAR_CREATE), res)
 	}
 	// ObjectMgr::IsReservedName (ObjectMgr.cpp:8515-8524): lowercased exact
@@ -362,7 +363,7 @@ func (s *session) handleCharCreate(ctx context.Context, payload []byte) bool {
 	// above) and the death-knight arm below, == C++ order.
 	if !s.skipReservedNameCheck {
 		var reserved int
-		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE name = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
+		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
 			return sendCharacterResult(s, uint16(protocol.OpcodeSMSG_CHAR_CREATE), charNameReserved)
 		}
 	}
@@ -3021,11 +3022,10 @@ func sendCharacterResult(s *session, opcode uint16, result uint8) bool {
 // languages, three consecutive — the codes C++ forwards verbatim to
 // SendCharCustomize (CharacterHandler.cpp:1433-1437). The length floor is
 // CONFIG_MIN_PLAYER_NAME (World.cpp:804-811, default 2, clamped 1..12);
-// the language-class arm is isValidString (ObjectMgr.cpp:8563-8593):
-// strict 0 accepts any script's letters (extended latin, cyrillic, east
-// asian), which is Go's unicode.IsLetter check; strict bit 0x1 restricts
-// to basic Latin. The strict 0x2 realm-language arm has no bridge — Go
-// has no RealmZone key — so it falls through to the strict-0 arm.
+// the language-class arm is isValidString (ObjectMgr.cpp:8563-8597):
+// every letter must share one script, picked by the strict mask and
+// RealmZone; the client name lists (ValidateName) run last. create is set
+// everywhere except the login load.
 // Returns 0 on success.
 // isReservedName mirrors ObjectMgr::IsReservedName (ObjectMgr.cpp:8515-8524):
 // lowercased exact match against the reserved_name rows.
@@ -3034,49 +3034,14 @@ func (s *session) isReservedName(ctx context.Context, name string) bool {
 		return false
 	}
 	var reserved int
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE name = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
+	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
 		return true
 	}
 	return false
 }
 
-func (s *session) checkPlayerName(name string) uint8 {
-	runes := []rune(name)
-	if len(runes) > 12 { // MAX_PLAYER_NAME (ObjectMgr.h:904)
-		return charNameTooLong
-	}
-	minName := uint32(2)
-	strictMask := uint32(0)
-	if s != nil && s.server != nil {
-		minName = s.server.Config.MinPlayerName
-		strictMask = s.server.Config.StrictPlayerNames
-	}
-	if minName == 0 || minName > 12 {
-		minName = 2
-	}
-	if uint32(len(runes)) < minName {
-		return charNameTooShort
-	}
-	if strictMask&0x1 != 0 {
-		for _, r := range runes {
-			if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') {
-				return charNameMixedLanguages
-			}
-		}
-	} else {
-		for _, r := range runes {
-			if !unicode.IsLetter(r) {
-				return charNameMixedLanguages
-			}
-		}
-	}
-	lower := []rune(strings.ToLower(name)) // C++ wstrToLower before the check
-	for i := 2; i < len(lower); i++ {
-		if lower[i] == lower[i-1] && lower[i] == lower[i-2] {
-			return charNameThreeConsecutive
-		}
-	}
-	return 0
+func (s *session) checkPlayerName(name string, create bool) uint8 {
+	return s.server.checkPlayerNameForLocale(name, uint32(s.locale), create)
 }
 
 func validCharacterName(name string) bool {
@@ -3727,7 +3692,7 @@ func (s *session) handleCharRename(ctx context.Context, payload []byte) bool {
 	// ObjectMgr::CheckPlayerName (CharacterHandler.cpp:1124-1128): the
 	// specific failure code is forwarded verbatim to SendCharRename — not
 	// collapsed to CHAR_NAME_FAILURE (88).
-	if res := s.checkPlayerName(newName); res != 0 {
+	if res := s.checkPlayerName(newName, true); res != 0 {
 		sendRename(res, false, "")
 		return true
 	}
@@ -3742,7 +3707,7 @@ func (s *session) handleCharRename(ctx context.Context, payload []byte) bool {
 	// == C++ order (reserved :1133, CHAR_SEL_FREE_NAME :1141).
 	if !s.skipReservedNameCheck {
 		var reserved int
-		if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE name = ?", strings.ToLower(newName)).Scan(&reserved); err == nil && reserved > 0 {
+		if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(newName)).Scan(&reserved); err == nil && reserved > 0 {
 			sendRename(charNameReserved, false, "")
 			return true
 		}
@@ -3857,7 +3822,7 @@ func (s *session) handleCharCustomize(ctx context.Context, payload []byte) bool 
 	// normalizePlayerName gate above already converted invalid-UTF-8 to
 	// CHAR_NAME_NO_NAME, matching C++ (ObjectMgr.cpp: normalizePlayerName
 	// fails -> NO_NAME before CheckPlayerName runs).
-	if code := s.checkPlayerName(name); code != 0 {
+	if code := s.checkPlayerName(name, true); code != 0 {
 		sendCustomize(code, false)
 		return true
 	}
@@ -3870,7 +3835,7 @@ func (s *session) handleCharCustomize(ctx context.Context, payload []byte) bool 
 	// name-in-use check in both trees.
 	if !s.skipReservedNameCheck {
 		var reserved int
-		if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE name = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
+		if err := store.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
 			sendCustomize(charNameReserved, false)
 			return true
 		}
@@ -4012,7 +3977,7 @@ func (s *session) handleCharRaceChange(ctx context.Context, payload []byte) bool
 	// specific ResponseCode rides back (TOO_LONG, TOO_SHORT,
 	// MIXED_LANGUAGES, THREE_CONSECUTIVE) — the same checkPlayerName the
 	// rename/customize handlers use.
-	if code := s.checkPlayerName(newName); code != 0 {
+	if code := s.checkPlayerName(newName, true); code != 0 {
 		return sendRaceChange(code)
 	}
 	// IsReservedName arm (CharacterHandler.cpp:1722-1726): gated on
@@ -4020,7 +3985,7 @@ func (s *session) handleCharRaceChange(ctx context.Context, payload []byte) bool
 	// CHAR_NAME_RESERVED (95) on the normalized name == C++ order.
 	if !s.skipReservedNameCheck {
 		var reserved int
-		if err := cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE name = ?", strings.ToLower(newName)).Scan(&reserved); err == nil && reserved > 0 {
+		if err := cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(newName)).Scan(&reserved); err == nil && reserved > 0 {
 			return sendRaceChange(charNameReserved)
 		}
 	}
@@ -4208,7 +4173,7 @@ func (s *session) handleCharFactionChange(ctx context.Context, payload []byte) b
 		// specific ResponseCode rides back (TOO_LONG, TOO_SHORT,
 		// MIXED_LANGUAGES, THREE_CONSECUTIVE) — the same checkPlayerName the
 		// rename/customize handlers use.
-		if code := s.checkPlayerName(newName); code != 0 {
+		if code := s.checkPlayerName(newName, true); code != 0 {
 			return sendFactionChange(code)
 		}
 		// IsReservedName arm (CharacterHandler.cpp:1722-1726): gated on
@@ -4216,7 +4181,7 @@ func (s *session) handleCharFactionChange(ctx context.Context, payload []byte) b
 		// CHAR_NAME_RESERVED (95) on the normalized name == C++ order.
 		if !s.skipReservedNameCheck {
 			var reserved int
-			if err := cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE name = ?", strings.ToLower(newName)).Scan(&reserved); err == nil && reserved > 0 {
+			if err := cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(newName)).Scan(&reserved); err == nil && reserved > 0 {
 				return sendFactionChange(charNameReserved)
 			}
 		}

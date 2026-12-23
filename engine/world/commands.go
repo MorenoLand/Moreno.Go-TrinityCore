@@ -4461,6 +4461,20 @@ func (s *session) handleCharacterRename(ctx context.Context, args []string) bool
 		s.sendSysMessage("Incorrect value.")
 		return true
 	}
+	// cs_character.cpp:309-324: the target's locale picks the name lists,
+	// and a game session without the reserved-name permission is refused.
+	locale := uint32(255)
+	if t.online != nil {
+		locale = uint32(t.online.locale)
+	}
+	if s.server.checkPlayerNameForLocale(newName, locale, true) != 0 {
+		s.sendSysMessage("Incorrect value.")
+		return true
+	}
+	if s.authed && !s.skipReservedNameCheck && s.isReservedName(ctx, newName) {
+		s.sendSysMessage("This name is reserved, choose another one")
+		return true
+	}
 	if row, err := chars.QueryRowStatement(ctx, database.StatementID("CHAR_SEL_CHECK_NAME"), newName); err == nil {
 		var one int
 		if row.Scan(&one) == nil {
@@ -6939,7 +6953,7 @@ func (s *session) handleCmdArenaRename(ctx context.Context, args []string) bool 
 		s.sendSysMessage("Arena team is in combat.")
 		return true
 	}
-	if newName == "" || newName == oldName || len(newName) > 24 {
+	if newName == "" || newName == oldName || len(newName) > 24 || !s.charterNameUsable(ctx, newName) {
 		// ArenaTeam::SetName counts bytes (name.length(), ArenaTeam.cpp:276),
 		// not runes.
 		s.sendSysMessage("Invalid value.")
@@ -8781,13 +8795,15 @@ func (s *session) handleBanHelper(ctx context.Context, mode int, args []string) 
 	author := s.banAuthorName()
 	switch s.worldBanAccount(ctx, mode, nameOrIP, durationStr, reason, author) {
 	case banSuccess:
-		// The CONFIG_SHOW_BAN_IN_WORLD branch (SendWorldText with
-		// LANG_BAN_ACCOUNT_YOUBANNEDMESSAGE_WORLD 11006 /
-		// LANG_BAN_ACCOUNT_YOUPERMBANNEDMESSAGE_WORLD 11007) is not
-		// wired: no SendWorldText/SendGlobalText broadcast bridge exists
-		// in Go (same gap as the world_chat audit), so the handler-only
-		// message is always emitted.
-		if cAtoi(durationStr) > 0 {
+		if s.server.Config.ShowBanInWorld {
+			if cAtoi(durationStr) > 0 {
+				// LANG_BAN_ACCOUNT_YOUBANNEDMESSAGE_WORLD (11006).
+				s.server.sendGlobalSysMessage(ctx, fmt.Sprintf("Server: %s has banned %s for %s, reason: %s", author, nameOrIP, secsToTimeStringShort(uint64(timeStringToSecs(durationStr))), reason))
+			} else {
+				// LANG_BAN_ACCOUNT_YOUPERMBANNEDMESSAGE_WORLD (11007).
+				s.server.sendGlobalSysMessage(ctx, fmt.Sprintf("Server: %s has banned %s permanetly, reason: %s", author, nameOrIP, reason))
+			}
+		} else if cAtoi(durationStr) > 0 {
 			// LANG_BAN_YOUBANNED (408).
 			s.sendSysMessage(fmt.Sprintf("You have banned %s for %s, reason: %s.", nameOrIP, secsToTimeStringShort(uint64(timeStringToSecs(durationStr))), reason))
 		} else {
@@ -8833,8 +8849,15 @@ func (s *session) handleCmdBanCharacter(ctx context.Context, args []string) bool
 	author := s.banAuthorName()
 	switch s.worldBanCharacter(ctx, name, durationStr, reason, author) {
 	case banSuccess:
-		// CONFIG_SHOW_BAN_IN_WORLD branch not wired (see handleBanHelper).
-		if cAtoi(durationStr) > 0 {
+		if s.server.Config.ShowBanInWorld {
+			if cAtoi(durationStr) > 0 {
+				// LANG_BAN_CHARACTER_YOUBANNEDMESSAGE_WORLD (11004).
+				s.server.sendGlobalSysMessage(ctx, fmt.Sprintf("Server: %s has banned character %s for %s, reason: %s", author, name, secsToTimeStringShort(uint64(timeStringToSecs(durationStr))), reason))
+			} else {
+				// LANG_BAN_CHARACTER_YOUPERMBANNEDMESSAGE_WORLD (11005).
+				s.server.sendGlobalSysMessage(ctx, fmt.Sprintf("Server: %s has banned character %s permanetly, reason: %s", author, name, reason))
+			}
+		} else if cAtoi(durationStr) > 0 {
 			// LANG_BAN_YOUBANNED (408).
 			s.sendSysMessage(fmt.Sprintf("You have banned %s for %s, reason: %s.", name, secsToTimeStringShort(uint64(timeStringToSecs(durationStr))), reason))
 		} else {
