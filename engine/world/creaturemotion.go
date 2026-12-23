@@ -445,11 +445,9 @@ type creatureMotion struct {
 	PendingScriptMoveAllowDead        bool
 	PendingScriptMoveFinalOrient      float32
 	PendingScriptMoveFinalOrientKnown bool
-	// ScriptFollowInformed latches the once-per-follow MovementInform
-	// (FOLLOW_MOTION_TYPE): FollowMovementGenerator clears its
-	// INFORM_ENABLED flag after the first in-range inform
-	// (FollowMovementGenerator.cpp:98-104), so the standing branch
-	// fires once per MoveFollow assignment.
+	// ScriptFollowInformed is the cleared INFORM_ENABLED flag of the
+	// follow generator (FollowMovementGenerator.cpp:98-114): set by an
+	// inform, re-armed on install and by every follow launch.
 	ScriptFollowInformed bool
 	// SplineChain is the live SplineChainMovementGenerator run
 	// (spline_chain.go): the DB chain being walked, its next
@@ -493,9 +491,8 @@ type creatureMotion struct {
 	// only when the target moved at all (exact-equality test, no
 	// distance threshold), so a stationary target leaves the in-flight
 	// spline untouched. Reset on every MoveFollow assignment
-	// (DoInitialize, :63), on the once-per-follow in-range inform
-	// (:101), and on the NOT_MOVE/casting reset (:88, the
-	// scriptMoveBlockedByState early return in stepScriptFollow).
+	// (DoInitialize, :63), on the in-range inform (:101), and on the
+	// NOT_MOVE/casting reset (:88). Command-follow pets share it.
 	// A speed change resets it too (UnitSpeedChanged, .h:46).
 	FollowLastTX, FollowLastTY, FollowLastTZ float32
 	FollowLastTargetKnown                    bool
@@ -1848,7 +1845,7 @@ func creatureChaseOwnsSpline(motion *creatureMotion, now time.Time) bool {
 	if motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || now.Before(motion.FleeingUntil) {
 		return false
 	}
-	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorRandom || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
+	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorFollow || motion.ScriptMoveType == movementGeneratorRandom || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
 }
 
 // creatureControlLeg reports a spline a fear or confuse generator launched.
@@ -2987,9 +2984,7 @@ func (s *Server) refreshCreatureRunSpeedMotionFrom(motion *creatureMotion, clear
 			motion.MoveVelocity = 0
 		}
 	}
-	if motion.ScriptFollowTargetGUID != 0 {
-		motion.FollowLastTargetKnown = false
-	}
+	motion.FollowLastTargetKnown = false
 	if (motion.InCombat && motion.TargetGUID != 0) || motion.ScriptChaseTargetGUID != 0 {
 		motion.ChaseTargetKnown = false
 	}
@@ -9828,210 +9823,116 @@ func (s *Server) removeAllFollowers(guid uint64) {
 	s.motionMu.Unlock()
 }
 
-// scriptFollowTarget resolves a MoveFollow target to a live position:
-// the sweep's player list first (with session orientation/reach),
-// then any live session, then a creature motion — the
-// aiThreatUnitPos resolution order, plus orientation for the near-point
-// angle and the facing arm. ok=false means the target left the world
-// (FollowMovementGenerator::Update returns false and the generator
-// finalizes), so the caller clears the slot.
-func (s *Server) scriptFollowTarget(motion *creatureMotion, players []playerPos, guid uint64) (x, y, z, orientation, reach float32, ok bool) {
-	for i := range players {
-		if players[i].GUID == guid && players[i].Sess != nil && players[i].Sess.player != nil {
-			reach = players[i].Sess.player.CombatReach
-			if reach <= 0 {
-				reach = 1.5
-			}
-			return players[i].X, players[i].Y, players[i].Z, players[i].Sess.player.Orientation, reach, true
-		}
-	}
-	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil &&
-		sess.player.Map == motion.Map && sess.player.InstanceID == motion.InstanceID {
-		reach = sess.player.CombatReach
-		if reach <= 0 {
-			reach = 1.5
-		}
-		return sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation, reach, true
-	}
-	if cm := s.findCreatureMotion(motion.Map, motion.InstanceID, guid); cm != nil {
-		reach = cm.CombatReach
-		if reach <= 0 {
-			reach = 1.5
-		}
-		return cm.X, cm.Y, cm.Z, cm.Orientation, reach, true
-	}
-	return 0, 0, 0, 0, 0, false
+// followTarget is a follow generator's target snapshot.
+type followTarget struct {
+	guid                               uint64
+	x, y, z, orientation, reach, hover float32
+	walking                            bool
 }
 
-// scriptFollowTargetWalking is the FollowMovementGenerator walk leg
-// (FollowMovementGenerator.cpp:165, init.SetWalk(target->IsWalking())):
-// a player target's WALKING bit from its last movement packet, a creature
-// target's persistent motion.Walking. Unknown targets read as running.
-func (s *Server) scriptFollowTargetWalking(motion *creatureMotion, players []playerPos, guid uint64) bool {
-	for i := range players {
-		if players[i].GUID == guid && players[i].Sess != nil {
-			if mi, ok := players[i].Sess.lastMovementInfoSnapshot(); ok {
-				return mi.Flags&movementWalking != 0
-			}
-			return false
-		}
+// resolveFollowTarget resolves a MoveFollow target on the follower's map to
+// its live position; ok=false means the target left the world.
+func (s *Server) resolveFollowTarget(motion *creatureMotion, guid uint64, now time.Time) (followTarget, bool) {
+	if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil && sess.player.Map == motion.Map && sess.player.InstanceID == motion.InstanceID {
+		mi, known := sess.lastMovementInfoSnapshot()
+		return followTarget{guid, sess.player.X, sess.player.Y, sess.player.Z, sess.player.Orientation, miscPlayerCombatReach(sess.player), playerHoverOffset(sess.player), known && mi.Flags&movementWalking != 0}, true
 	}
-	if sess := s.findSessionByGUID(guid); sess != nil {
-		if mi, ok := sess.lastMovementInfoSnapshot(); ok {
-			return mi.Flags&movementWalking != 0
-		}
-		return false
+	cm := s.findCreatureMotion(motion.Map, motion.InstanceID, guid)
+	if cm == nil {
+		return followTarget{}, false
 	}
-	if cm := s.findCreatureMotion(motion.Map, motion.InstanceID, guid); cm != nil {
-		return cm.Walking
-	}
-	return false
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	x, y, z := creatureSplinePosition(cm, now)
+	return followTarget{guid, x, y, z, cm.Orientation, cm.combatReachOrDefault(), motionHoverOffset(cm), cm.Walking}, true
 }
 
-// stepScriptFollow is the FollowMovementGenerator::DoUpdate leg
-// (FollowMovementGenerator.cpp:47-177) for the wander section: while
-// the slot is armed the creature stands inside range + both reaches,
-// repaths past range + FOLLOW_RANGE_TOLERANCE (1.0) to the near point
-// (range + both reaches along the picked angle, facing the target's
-// orientation), and clears the slot when the target leaves the world.
-// It returns true when the leg owns the tick (launched, standing in
-// range/tolerance, or failed launch) and false only when the slot was
-// cleared, letting the tick fall through to wander/formation. The
-// near point goes through CalculatePath (pet-owner forceDestination,
-// NOPATH stop); MovePositionToFirstCollision is unmodeled (the near
-// point is the plain polar offset). The in-range MovementInform
-// (FOLLOW_MOTION_TYPE, event 28) fires once per follow assignment
-// (ScriptFollowInformed latch) in the standing branch below.
-func (s *Server) stepScriptFollow(ctx context.Context, motion *creatureMotion, players []playerPos, now time.Time) bool {
-	if s == nil || motion == nil {
-		return false
+// armCreatureFollow is MotionMaster::MoveFollow (MotionMaster.cpp:584-592)
+// with FollowMovementGenerator::Initialize (FollowMovementGenerator.cpp:62-71).
+func (s *Server) armCreatureFollow(motion *creatureMotion, targetGUID uint64, dist, angle float32) {
+	if s == nil || motion == nil || targetGUID == 0 || targetGUID == motion.GUID {
+		return
 	}
+	s.motionMu.Lock()
+	motion.ScriptChaseTargetGUID = 0
+	motion.ScriptChaseDist = 0
+	motion.ScriptChaseAngle = 0
+	motion.ScriptFollowTargetGUID = targetGUID
+	motion.ScriptFollowDist = dist
+	motion.ScriptFollowAngle = angle
+	motion.FollowLastTargetKnown = false
+	motion.ScriptFollowInformed = false
+	clearPendingScriptMove(motion)
+	controlled := motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || motion.ScriptMoveType == movementGeneratorEffect || time.Now().Before(motion.FleeingUntil)
+	s.motionMu.Unlock()
+	if !controlled {
+		s.stopCreatureSpline(motion)
+	}
+}
+
+// creatureFollowOwnsSpline reports an in-flight script follow leg, which
+// updates every tick instead of riding to landing.
+func creatureFollowOwnsSpline(motion *creatureMotion, now time.Time) bool {
+	return motion.Moving && now.Before(motion.MoveEnds) && motion.ScriptMoveType == movementGeneratorFollow && motion.ScriptFollowTargetGUID != 0 && !motion.InCombat && !motion.Evading && !motion.Fleeing && !motion.Confused && !motion.SeekAssistPending && motion.SplineChain == nil && !now.Before(motion.FleeingUntil)
+}
+
+// stepScriptFollow runs an armed MoveFollow slot. It returns false only when
+// the target left the world and the slot cleared.
+func (s *Server) stepScriptFollow(ctx context.Context, motion *creatureMotion, now time.Time) bool {
 	targetGUID := motion.ScriptFollowTargetGUID
-	tx, ty, tz, tOrient, tReach, ok := s.scriptFollowTarget(motion, players, targetGUID)
+	target, ok := s.resolveFollowTarget(motion, targetGUID, now)
 	if !ok {
 		motion.ScriptFollowTargetGUID = 0
 		motion.ScriptFollowDist = 0
 		motion.ScriptFollowAngle = 0
 		return false
 	}
-	ownerReach := motion.CombatReach
-	if ownerReach <= 0 {
-		ownerReach = 1.5
-	}
-	reachSum := ownerReach + tReach
-	dist := float32(distance3D(motion.X, motion.Y, motion.Z, tx, ty, tz))
-	// FollowMovementGenerator::Update (FollowMovementGenerator.cpp:83-91):
-	// while movement is prevented (UNIT_STATE_NOT_MOVE — root, stun,
-	// distracted — or a casting lock,
-	// Creature::IsMovementPreventedByCasting), the follower stops and
-	// the last-target stamp resets, so recovery re-paths at once
-	// instead of waiting for the target to move. The predicate is the
-	// shared launch-gate twin scriptMoveBlockedByState; the DIED leg
-	// rides the tick's Health gate, as on the launch path. The _path
-	// reset is vacuous — Go builds a fresh PathGenerator per re-path.
-	if s.scriptMoveBlockedByState(motion, now) {
-		if motion.Moving {
-			s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-			motion.Moving = false
-			motion.MoveEnds = time.Time{}
-		}
-		motion.FollowLastTargetKnown = false
-		return true
-	}
-	// The owner's current relative bearing as seen from the target
-	// (target->GetRelativeAngle(owner), Position.h:136-139); the
-	// inform check below and the re-path destination share it.
-	curRel := normalizeScriptAngle(float32(math.Atan2(float64(motion.Y-ty), float64(motion.X-tx))) - tOrient)
-	// FollowMovementGenerator::PositionOkay (FollowMovementGenerator.cpp:48-55)
-	// gates the inform arm on range WITHOUT tolerance and on the angle:
-	// dist <= reachSum + range and the bearing inside the ChaseAngle
-	// tolerance (pi/4) of ScriptFollowAngle. The +1.0
-	// FOLLOW_RANGE_TOLERANCE (FollowMovementGenerator.h:31) belongs only
-	// to the re-path gate below (:115-117), never to the inform check.
-	if dist <= reachSum+motion.ScriptFollowDist && scriptAngleOkay(curRel, motion.ScriptFollowAngle) {
-		// FollowMovementGenerator::Update (FollowMovementGenerator.cpp:96-104):
-		// in range on the check timer, once per generator
-		// (INFORM_ENABLED clears after the first inform) — the arm also
-		// drops the path and stops moving, so a follower entering range
-		// mid-spline halts instead of riding to the near point.
-		// AI()->MovementInform(FOLLOW_MOTION_TYPE, target GUID
-		// counter), Eluna CREATURE_EVENT_ON_MOVEMENT_INFORM (28).
-		// The Go check runs every tick, so ScriptFollowInformed is
-		// the INFORM_ENABLED twin; MoveFollow clears it on
-		// assignment. The spline-finalize inform (:110-116) is the
-		// same single inform.
-		if !motion.ScriptFollowInformed {
-			motion.ScriptFollowInformed = true
-			motion.FollowLastTargetKnown = false
-			s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorFollow), uint32(targetGUID))
-		}
-		if motion.Moving {
-			s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-			motion.Moving = false
-			motion.MoveEnds = time.Time{}
-		}
-		return true
-	}
-	// FollowMovementGenerator::Update (FollowMovementGenerator.cpp:115):
-	// the re-path block runs only when the target moved at all — the
-	// exact-equality test on the last target position, no distance
-	// threshold — so a stationary target leaves the in-flight spline
-	// untouched instead of recalculating and re-broadcasting it every
-	// tick. The stamp lands before the path attempt, as in C++ (the
-	// position is recorded when the test passes, ahead of the inner
-	// gate and the CalculatePath call); the inner gate just below
-	// (:117) then decides whether a moved target actually re-paths.
-	if motion.FollowLastTargetKnown && tx == motion.FollowLastTX && ty == motion.FollowLastTY && tz == motion.FollowLastTZ {
-		return true
-	}
-	motion.FollowLastTX, motion.FollowLastTY, motion.FollowLastTZ = tx, ty, tz
-	motion.FollowLastTargetKnown = true
-	// FollowMovementGenerator::Update (FollowMovementGenerator.cpp:115-117):
-	// the re-path block runs only when the owner still has a spline in
-	// flight (UNIT_STATE_FOLLOW_MOVE) or the target sits outside range +
-	// FOLLOW_RANGE_TOLERANCE — inside the band with no spline in flight
-	// the owner stands, even though the target moved.
-	if !(motion.Moving && now.Before(motion.MoveEnds)) && dist <= reachSum+motion.ScriptFollowDist+1.0 {
-		return true
-	}
-	curRel = normalizeScriptAngle(float32(math.Atan2(float64(motion.Y-ty), float64(motion.X-tx))) - tOrient)
-	tAngle := scriptFollowAngle(curRel, motion.ScriptFollowAngle)
-	absAngle := normalizeScriptAngle(tOrient + tAngle)
-	radius := reachSum + motion.ScriptFollowDist
-	destX := tx + radius*float32(math.Cos(float64(absAngle)))
-	destY := ty + radius*float32(math.Sin(float64(absAngle)))
-	// FollowMovementGenerator.cpp:165: SetWalk(target->IsWalking()) —
-	// the follow spline runs at walk speed when the target walks.
-	targetWalking := s.scriptFollowTargetWalking(motion, players, targetGUID)
-	speed := creatureSplineVelocityExplicit(motion, targetWalking)
-	if speed < 0.001 {
-		return true
-	}
-	// FollowMovementGenerator::Update (FollowMovementGenerator
-	// .cpp:140-164): pets following their owner may "cheat" on
-	// pathfinding — the owner-follow passes allowShortcut as
-	// CalculatePath's forceDestination — and a failed path or
-	// NOPATH stops the creature with no spline (:157-161). The
-	// hover Z leg (:141-142) rides inside CalculatePath.
-	// motionIsPet is the Unit::IsPet twin (PetID != 0, set only by
-	// registerPetMotion): guardians and temp summons carry an
-	// owner but are not pets, and C++ gates the cheat on ToPet().
-	allowShortcut := motionIsPet(motion) && targetGUID == motion.OwnerGUID
-	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
-	ok = path.CalculatePath(destX, destY, tz, allowShortcut)
-	points := path.PathPoints()
-	if !ok || path.PathType()&pathfindNopath != 0 || len(points) == 0 {
-		if motion.Moving {
-			s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-			motion.Moving = false
-			motion.MoveEnds = time.Time{}
-		}
-		return true
-	}
-	if !s.launchCreaturePolySpline(motion, points, targetWalking, movementGeneratorFollow, tOrient, true, speed, now, 0) {
-		return true
+	if s.stepCreatureFollow(motion, target, motion.ScriptFollowDist, motion.ScriptFollowAngle, now) {
+		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorFollow), uint32(targetGUID))
+		s.smartMovementInform(ctx, motion, movementGeneratorFollow, uint32(targetGUID))
 	}
 	return true
+}
+
+// stepCreatureFollow is FollowMovementGenerator::Update
+// (FollowMovementGenerator.cpp:80-184) and reports whether it informed.
+func (s *Server) stepCreatureFollow(motion *creatureMotion, target followTarget, dist, angle float32, now time.Time) bool {
+	if s.scriptMoveBlockedByState(motion, now) {
+		s.stopCreatureSpline(motion)
+		motion.FollowLastTargetKnown = false
+		return false
+	}
+	x, y, z := creatureSplinePosition(motion, now)
+	reachSum := motion.combatReachOrDefault() + target.reach
+	exactDist := float32(distance3D(x, y, z, target.x, target.y, target.z))
+	curRel := normalizeScriptAngle(float32(math.Atan2(float64(y-target.y), float64(x-target.x))) - target.orientation)
+	// The check timer (CHECK_INTERVAL 100ms) matches the world tick.
+	if !motion.ScriptFollowInformed && exactDist <= reachSum+dist && scriptAngleOkay(curRel, angle) {
+		motion.ScriptFollowInformed = true
+		motion.FollowLastTargetKnown = false
+		s.stopCreatureSpline(motion)
+		return true
+	}
+	following := motion.Moving && now.Before(motion.MoveEnds) && motion.ScriptMoveType == movementGeneratorFollow
+	if motion.FollowLastTargetKnown && target.x == motion.FollowLastTX && target.y == motion.FollowLastTY && target.z == motion.FollowLastTZ {
+		return false
+	}
+	motion.FollowLastTX, motion.FollowLastTY, motion.FollowLastTZ = target.x, target.y, target.z
+	motion.FollowLastTargetKnown = true
+	if !following && exactDist <= reachSum+dist+petFollowRangeTolerance {
+		return false
+	}
+	absAngle := normalizeScriptAngle(target.orientation + scriptFollowAngle(curRel, angle))
+	destX, destY := s.sweepNearPointLOS(motion.Map, target.x, target.y, target.z, dist+nearPointEffectiveReach(reachSum, target.hover-motionHoverOffset(motion)), absAngle)
+	// Pets may "cheat" on pathfinding when following their master.
+	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
+	if !path.CalculatePath(destX, destY, target.z, motionIsPet(motion) && target.guid == motion.OwnerGUID) || path.PathType()&pathfindNopath != 0 || len(path.PathPoints()) == 0 {
+		s.stopCreatureSpline(motion)
+		return false
+	}
+	motion.ScriptFollowInformed = false
+	s.launchCreaturePolySpline(motion, path.PathPoints(), target.walking, movementGeneratorFollow, target.orientation, true, creatureSplineVelocityExplicit(motion, target.walking), now, 0)
+	return false
 }
 
 // creatureMovementType is Unit::GetMotionMaster()->
@@ -10704,13 +10605,8 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 		followOwner := false
 		if ownerGUID := creatureCharmerOrOwnerGUID(motion); ownerGUID != 0 {
 			if _, _, _, ok := s.unitPositionByGUID(motion.Map, motion.InstanceID, ownerGUID); ok {
-				motion.ScriptFollowTargetGUID = ownerGUID
-				motion.FollowLastTargetKnown = false
-				motion.ScriptFollowDist = 1.0
-				motion.ScriptFollowAngle = float32(math.Pi / 2)
-				motion.ScriptFollowInformed = false
-				motion.Moving = false
 				motion.Evading = false
+				s.armCreatureFollow(motion, ownerGUID, petFollowDist, float32(math.Pi/2))
 				followOwner = true
 				// SmartAI::EnterEvadeMode (SmartAI.cpp:444-453): the
 				// owner-follow leg clears UNIT_STATE_EVADE, so OnReset runs
@@ -10770,15 +10666,8 @@ func (s *Server) triggerCreatureEvade(ctx context.Context, motion *creatureMotio
 					// A self target takes the branch (Evading clears,
 					// OnReset runs) but arms no slot: MoveFollow
 					// no-ops on self (MotionMaster.cpp:584-592).
-					if st.followGUID != motion.GUID {
-						motion.ScriptFollowTargetGUID = st.followGUID
-						motion.FollowLastTargetKnown = false
-						motion.ScriptFollowDist = st.followDist
-						motion.ScriptFollowAngle = st.followAngle
-						motion.ScriptFollowInformed = false
-					}
-					motion.Moving = false
 					motion.Evading = false
+					s.armCreatureFollow(motion, st.followGUID, st.followDist, st.followAngle)
 					followOwner = true
 					s.smartReset(ctx, motion)
 				}
@@ -11854,6 +11743,7 @@ func (s *Server) triggerCreatureAlert(ctx context.Context, motion *creatureMotio
 	if s.creatureHasControlLossAura(creatureAuraKeyForMotion(motion)) {
 		return
 	}
+	s.stopCreatureSpline(motion)
 	// Unit::GetAbsoluteAngle(who): atan2 normalized to [0, 2pi).
 	angle := float32(math.Atan2(float64(p.Y-motion.Y), float64(p.X-motion.X)))
 	if angle < 0 {
@@ -11862,7 +11752,6 @@ func (s *Server) triggerCreatureAlert(ctx context.Context, motion *creatureMotio
 	motion.Orientation = angle
 	motion.DistractedUntil = now.Add(5 * time.Second)
 	motion.DistractedFromAssist = false
-	motion.Moving = false
 	s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, motion.GUID, 0)
 	// DistractMovementGenerator::Initialize (IdleMovementGenerator
 	// .cpp:168-169): distracted creatures stand up if not standing —
@@ -14261,7 +14150,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if controlBlocked && motion.Confused && motion.WaitUntil.After(now) {
 		motion.WaitUntil = motion.WaitUntil.Add(100 * time.Millisecond)
 	}
-	if motion.Moving && !chaseSpline {
+	if motion.Moving && !chaseSpline && !creatureFollowOwnsSpline(motion, now) {
 		if now.Before(motion.MoveEnds) {
 			// Unit::SetRooted / Unit::SetStunned -> StopMoving
 			// (Unit.cpp:11597, 11661): a root or stun applied mid-fall
@@ -14398,13 +14287,11 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// range-check arm) — AI()->MovementInform(FOLLOW_MOTION_TYPE,
 			// target GUID counter), Eluna CREATURE_EVENT_ON_MOVEMENT_INFORM
 			// (28). The ScriptFollowInformed latch is the shared
-			// INFORM_ENABLED twin: whichever arm fires first consumes
-			// the single inform per follow assignment, so the in-range
-			// arm in stepScriptFollow never double-fires.
-			if motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ && !motion.ScriptFollowInformed {
+			// INFORM_ENABLED twin, re-armed by every follow launch.
+			if motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ && motion.ScriptFollowTargetGUID != 0 && !motion.ScriptFollowInformed {
 				motion.ScriptFollowInformed = true
-				motion.FollowLastTargetKnown = false
 				s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorFollow), uint32(motion.ScriptFollowTargetGUID))
+				s.smartMovementInform(ctx, motion, movementGeneratorFollow, uint32(motion.ScriptFollowTargetGUID))
 			}
 		case movementGeneratorPoint, movementGeneratorEffect:
 			if motion.X == motion.ScriptMoveDestX && motion.Y == motion.ScriptMoveDestY && motion.Z == motion.ScriptMoveDestZ {
@@ -18053,6 +17940,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// LOST_CONTROL half rides creatureSightlessScanner below, computed
 	// once here (scanner-invariant) and reused by the creature loop.
 	sightlessScanner := s.creatureSightlessScanner(motion, now)
+	scanX, scanY, scanZ := creatureSplinePosition(motion, now)
 	for _, p := range players {
 		if p.Map != motion.Map || p.InstanceID != motion.InstanceID || p.IsGM || p.IsDead || (motion.FlagsExtra&0x00000400 != 0) || motion.FlagsExtra&0x00000002 != 0 || isCreaturePassive(motion) || creatureCombatDisabled(motion.UnitFlags, motion.FlagsExtra) {
 			continue
@@ -18113,7 +18001,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if s.spellGateCreatureNeverSeesPlayer(motion, p.Sess) {
 			continue
 		}
-		dist := float32(distance3D(p.X, p.Y, p.Z, motion.X, motion.Y, motion.Z))
+		dist := float32(distance3D(p.X, p.Y, p.Z, scanX, scanY, scanZ))
 		// Creature::GetAttackDistance (Creature.cpp:2015-2058): 20 yards at equal
 		// level, minus combat reach, +/-1 yard per creature-minus-player level
 		// difference, detect-range aura terms, the expansion-max-level
@@ -18219,7 +18107,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if p.Sess != nil && p.Sess.player != nil && p.Sess.player.CombatReach > 0 {
 			victimReach = p.Sess.player.CombatReach
 		}
-		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange, victimReach) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), s.levelForTargetCreature(motion, uint32(p.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, p.X, p.Y, p.Z) {
+		if !s.isVehicleAI(motion) && creatureIsSightAggressive(motion) && s.isAttackableFaction(motion.Faction, p) && canCreatureStartAttack(motion, p, scanZ, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange, victimReach) && s.turretCanAIAttack(motion, p, dist) && s.creatureSightAccessiblePlaceOK(motion, p.X, p.Y, p.Z) && s.creatureSightHomeDistanceOK(motion, p.X, p.Y, p.Z, victimReach) && creatureBossBoundaryOK(motion, p.X, p.Y, p.Z) && !noGrayAggroBlocked(uint32(p.Level), s.levelForTargetCreature(motion, uint32(p.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) && s.hasLineOfSight(motion.Map, scanX, scanY, scanZ, p.X, p.Y, p.Z) {
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "player_guid", p.GUID, "player_zone", p.Sess.player.Zone)
 			// Eluna CREATURE_EVENT_ON_MOVE_IN_LOS (27): a boolean true vetoes
 			// the default aggro engage, mirroring ElunaCreatureAI::
@@ -18285,7 +18173,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// (ThreatManager::AddThreat new-target arm, ThreatManager.cpp:308-410).
 			s.creatureAddThreat(motion, p.GUID, 0.0, true, p.Sess, nil)
 			motion.TargetGUID = p.GUID
-			motion.Moving = false
+			s.stopCreatureSpline(motion)
 			s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, motion.GUID, 2)
 			p.Sess.lastCombatTime = now
 			if p.Sess.player != nil && p.Sess.player.UnitFlags&unitFlagInCombat == 0 {
@@ -18413,7 +18301,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// Axis-delta bounding box ahead of the 3D distance, the
 			// summonedMotionsInRange idiom: 100yd is the visibility
 			// radius, above every aggro radius the scan can produce.
-			if math.Abs(float64(victim.X-motion.X)) > 100.0 || math.Abs(float64(victim.Y-motion.Y)) > 100.0 {
+			if math.Abs(float64(victim.X-scanX)) > 100.0 || math.Abs(float64(victim.Y-scanY)) > 100.0 {
 				continue
 			}
 			// Creature::_IsTargetAcceptable's friendly leg is subsumed
@@ -18422,7 +18310,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if !s.creatureHostileToCreature(motion, victim) {
 				continue
 			}
-			dist := float32(distance3D(victim.X, victim.Y, victim.Z, motion.X, motion.Y, motion.Z))
+			dist := float32(distance3D(victim.X, victim.Y, victim.Z, scanX, scanY, scanZ))
 			// Creature::GetAttackDistance, victim-level input swapped
 			// in: same formula as the player loop, with the victim
 			// creature's SPELL_AURA_MOD_DETECTED_RANGE (152) sum in
@@ -18487,7 +18375,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			if victim.CombatReach > 0 {
 				victimReach = victim.CombatReach
 			}
-			if !canCreatureStartAttack(motion, victimPos, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange, victimReach) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(s.levelForTargetCreature(victim, motion.Level, uint32(victim.Level)), s.levelForTargetCreature(motion, uint32(victim.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, motion.X, motion.Y, motion.Z, victim.X, victim.Y, victim.Z) {
+			if !canCreatureStartAttack(motion, victimPos, scanZ, dist, aggroDist+motion.combatReachOrDefault()+victimReach, zAttackRange, victimReach) || !s.turretCanAIAttack(motion, victimPos, dist) || !s.creatureSightAccessiblePlaceOK(motion, victim.X, victim.Y, victim.Z) || !s.creatureSightHomeDistanceOK(motion, victim.X, victim.Y, victim.Z, victimReach) || !creatureBossBoundaryOK(motion, victim.X, victim.Y, victim.Z) || noGrayAggroBlocked(s.levelForTargetCreature(victim, motion.Level, uint32(victim.Level)), s.levelForTargetCreature(motion, uint32(victim.Level), motion.Level), s.Config.NoGrayAggroAbove, s.Config.NoGrayAggroBelow) || !s.hasLineOfSight(motion.Map, scanX, scanY, scanZ, victim.X, victim.Y, victim.Z) {
 				continue
 			}
 			s.debug("creature aggro", "creature_guid", motion.GUID, "creature_entry", motion.Entry, "faction", motion.Faction, "unit_flags", motion.UnitFlags, "flags_extra", motion.FlagsExtra, "victim_guid", victim.GUID, "victim_entry", victim.Entry)
@@ -18519,7 +18407,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			}
 			s.creatureAddThreat(motion, victim.GUID, 0.0, true, nil, victim)
 			motion.TargetGUID = victim.GUID
-			motion.Moving = false
+			s.stopCreatureSpline(motion)
 			s.broadcastAIReactionInInstance(motion.Map, motion.InstanceID, motion.GUID, 2)
 			startPkt := buildAttackStart(motion.GUID, victim.GUID)
 			s.broadcastToVisibleSet(uint16(protocol.OpcodeSMSG_ATTACK_START), startPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, nil)
@@ -18575,6 +18463,11 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// ::Initialize launches a MoveTo+SetFacing spline).
 			s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.X, motion.Y, motion.Z, 1000, false, motion.HomeO, true, motion.PhaseMask, motion.TransportGUID)
 		}
+	}
+	// An armed follow owns the ACTIVE slot over formation, wander and
+	// waypoint timers; a slot-1 pause holds it.
+	if motion.ScriptFollowTargetGUID != 0 && !motion.InCombat && !motion.Confused && !(motion.MovementPausedSlot == 1 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil))) && s.stepScriptFollow(ctx, motion, now) {
+		return
 	}
 	if motion.Moving {
 		if now.Before(motion.MoveEnds) {
@@ -18657,17 +18550,6 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		if motion.MoveType == 2 {
 			motion.WaitUntil = now.Add(time.Second)
 		}
-		// FollowMovementGenerator::Update (FollowMovementGenerator
-		// .cpp:84-91): the same NOT_MOVE / casting-prevented arm resets
-		// _lastTargetPosition, so the first post-block tick re-evaluates
-		// the re-path instead of trusting the pre-block stamp — without
-		// it a follower whose last follow path failed (NOPATH / sub-0.001
-		// speed, stamp kept, no spline in flight) never retries while
-		// the target stands still. The StopMoving half stays unbridgeable
-		// (atomic-spline model, above); the reset is the portable half.
-		if motion.ScriptFollowTargetGUID != 0 {
-			motion.FollowLastTargetKnown = false
-		}
 		return
 	}
 	// WaypointMovementGenerator::DoUpdate INTERRUPTED relaunch
@@ -18692,13 +18574,6 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if motion.Confused && !motion.InCombat {
 		return
 	}
-	// Script MoveFollow leg (FollowMovementGenerator::DoUpdate,
-	// FollowMovementGenerator.cpp:47-177): an armed ACTIVE-slot follow
-	// owns the tick ahead of formation/wander — the same slot priority
-	// C++ gives it over the DEFAULT wander/waypoint generators — while
-	// in combat the chase leg above runs instead. stepScriptFollow
-	// returns false only when the target left the world and the slot
-	// cleared, letting the tick fall through to formation/wander.
 	// Unit::PauseMovement (Unit.cpp:10514) on the ACTIVE slot pauses
 	// the follow generator too, so the leg below never launches while
 	// the hold runs; a DEFAULT-slot pause leaves it alone. The return
@@ -18708,11 +18583,6 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// row uses slot 1).
 	if motion.MovementPausedSlot == 1 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil)) {
 		return
-	}
-	if motion.ScriptFollowTargetGUID != 0 && !motion.InCombat {
-		if s.stepScriptFollow(ctx, motion, players, now) {
-			return
-		}
 	}
 	// FormationMovementGenerator::DoUpdate (FormationMovementGenerator.cpp):
 	// a member pulled into formation moves on the leader's spline rhythm
@@ -19220,12 +19090,12 @@ func (s *Server) stepVehicleAI(ctx context.Context, motion *creatureMotion, now 
 	return false
 }
 
-func canCreatureStartAttack(motion *creatureMotion, target playerPos, distance, attackDistance, zAttackRange, targetReach float32) bool {
+func canCreatureStartAttack(motion *creatureMotion, target playerPos, z, distance, attackDistance, zAttackRange, targetReach float32) bool {
 	// The Z arm compares GetDistanceZ (Object.cpp:1139-1145), |dz|
 	// minus both combat reaches, against CREATURE_Z_ATTACK_RANGE +
 	// m_CombatDistance (Creature.cpp:1974); zAttackRange carries the
 	// latter sum, so both reaches widen the raw |dz| bound here.
-	return motion != nil && (motion.CanFly || math.Abs(float64(target.Z-motion.Z)) <= float64(zAttackRange+motion.combatReachOrDefault()+targetReach)) && distance <= attackDistance
+	return motion != nil && (motion.CanFly || math.Abs(float64(target.Z-z)) <= float64(zAttackRange+motion.combatReachOrDefault()+targetReach)) && distance <= attackDistance
 }
 
 // creatureSightAccessiblePlaceOK is Unit::isInAccessiblePlaceFor

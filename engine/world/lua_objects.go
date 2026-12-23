@@ -774,16 +774,7 @@ func (s *session) luaCreature(ctx context.Context, guid uint64) *scripting.Objec
 					return nil, err
 				}
 			}
-			s.server.motionMu.Lock()
-			motion.ScriptChaseTargetGUID = 0
-			motion.ScriptChaseDist = 0
-			motion.ScriptChaseAngle = 0
-			motion.ScriptFollowTargetGUID = targetGUID
-			motion.FollowLastTargetKnown = false
-			motion.ScriptFollowDist = dist
-			motion.ScriptFollowAngle = angle
-			motion.ScriptFollowInformed = false
-			s.server.motionMu.Unlock()
+			s.server.armCreatureFollow(motion, targetGUID, dist, angle)
 		}
 		return nil, nil
 	}

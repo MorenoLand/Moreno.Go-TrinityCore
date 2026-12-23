@@ -369,6 +369,7 @@ func (s *Server) onPetCommandFollow(ctx context.Context, mapID, instanceID uint3
 	if s == nil || petGUID == 0 {
 		return
 	}
+	s.stopCreatureSpline(s.findCreatureMotion(mapID, instanceID, petGUID))
 	s.motionMu.Lock()
 	var leftMotion *creatureMotion
 	if motion := s.motionMapLocked(mapID, instanceID)[petGUID]; motion != nil {
@@ -388,7 +389,7 @@ func (s *Server) onPetCommandFollow(ctx context.Context, mapID, instanceID uint3
 		// position is moot under COMMAND_FOLLOW, so the disengage
 		// restore falls back to follow instead of returning to a
 		// stale stay point.
-		motion.PetReturning = true
+		armPetFollow(motion)
 		motion.PetCommand = PetCommandFollow
 		motion.PetStaySet = false
 		motion.PetAtStay = false
@@ -413,15 +414,14 @@ func (s *Server) onPetCommandFollow(ctx context.Context, mapID, instanceID uint3
 // stay arm). Go used to clear TargetGUID/InCombat/threat here, which
 // disengaged the pet outright; the victim now survives until NeedToStop or
 // death clears it. The click also records the stay position
-// (CharmInfo::SaveStayPosition, PetHandler.cpp:161): the spline final
-// destination at click time — Go teleports motion positions to the
-// spline destination on launch, so the current position is that
-// destination — and sets IsAtStay (PetHandler.cpp:159); the stay branch
+// (CharmInfo::SaveStayPosition, PetHandler.cpp:161): the point
+// StopMoving halted the pet at — and sets IsAtStay (PetHandler.cpp:159); the stay branch
 // in updatePetMotion returns the pet here when combat ends.
 func (s *Server) onPetCommandStay(mapID, instanceID uint32, petGUID uint64) {
 	if s == nil || petGUID == 0 {
 		return
 	}
+	s.stopCreatureSpline(s.findCreatureMotion(mapID, instanceID, petGUID))
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	if motion := s.motionMapLocked(mapID, instanceID)[petGUID]; motion != nil {
@@ -467,10 +467,12 @@ func (s *Server) onPetSetReaction(ctx context.Context, mapID, instanceID uint32,
 			}
 			motion.TargetGUID = 0
 			motion.InCombat = false
-			motion.Moving = false
 		}
 	}
 	s.motionMu.Unlock()
+	if leftMotion != nil {
+		s.stopCreatureSpline(leftMotion)
+	}
 	// Eluna CREATURE_EVENT_ON_LEAVE_COMBAT (2) + On_Reset (23) twin: the
 	// passive switch drops a live pet out of combat. Fires after the
 	// unlock — Lua handlers lock motionMu on demand.
@@ -1924,6 +1926,11 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 	if !motion.InCombat || motion.TargetGUID == 0 {
 		motion.ChaseTargetKnown = false
 	}
+	// Chase and stay replace the follow generator, so a later follow starts fresh.
+	if (motion.InCombat && motion.TargetGUID != 0) || motion.PetCommand != PetCommandFollow {
+		motion.FollowLastTargetKnown = false
+		motion.ScriptFollowInformed = false
+	}
 
 	// 1. Pet Stay Command
 	if motion.PetCommand == PetCommandStay {
@@ -2046,159 +2053,44 @@ func (s *Server) updatePetMotion(ctx context.Context, motion *creatureMotion, pl
 
 	// 4. Follow Owner
 	if motion.PetCommand == PetCommandFollow {
-		// PositionOkay measures GetExactDistSq — 3D — as stepScriptFollow
-		// does; the old 2D hypot understated the distance whenever owner
-		// and pet sat at different Z, so a pet below a flying owner could
-		// sit idle inside the 2D stop range while C++ kept re-pathing.
-		dist := float32(distance3D(motion.X, motion.Y, motion.Z, owner.X, owner.Y, owner.Z))
-		// Follow stop/resume distances use both combat reaches
-		// (GetNearPoint / PositionOkay, Object.cpp:3307 /
-		// FollowMovementGenerator.cpp:43-50).
-		ownerReach := float32(1.5)
-		if owner.Sess != nil && owner.Sess.player != nil && owner.Sess.player.CombatReach > 0 {
-			ownerReach = owner.Sess.player.CombatReach
+		s.stepPetFollow(motion, owner.GUID, now)
+	}
+}
+
+// stepPetFollow is the MoveFollow(owner, PET_FOLLOW_DIST, GetFollowAngle())
+// PetAI::HandleReturnMovement installs (PetAI.cpp:392-402). Its inform ends
+// the return (PetAI::MovementInform, PetAI.cpp:465-475); no Lua event fires,
+// since charmed creatures run PetAI (Unit.cpp:9884).
+func (s *Server) stepPetFollow(motion *creatureMotion, ownerGUID uint64, now time.Time) {
+	target, ok := s.resolveFollowTarget(motion, ownerGUID, now)
+	if !ok {
+		return
+	}
+	if motion.Moving && now.Before(motion.MoveEnds) && motion.ScriptMoveType != movementGeneratorFollow {
+		if motion.ScriptMoveType != movementGeneratorChase && motion.ScriptMoveType != 0 {
+			motion.FollowLastTargetKnown = false
+			return
 		}
-		petReach := motion.CombatReach
-		if petReach <= 0 {
-			petReach = 1.5
-		}
-		ownerOrient := float32(0)
-		if owner.Sess != nil && owner.Sess.player != nil {
-			ownerOrient = owner.Sess.player.Orientation
-		}
-		relAngle := math.Atan2(float64(motion.Y-owner.Y), float64(motion.X-owner.X)) - float64(ownerOrient)
-		for relAngle < 0 {
-			relAngle += 2 * math.Pi
-		}
-		for relAngle >= 2*math.Pi {
-			relAngle -= 2 * math.Pi
-		}
-		// The ChaseAngle gates only the check-timer inform
-		// (FollowMovementGenerator.cpp:96-104: PositionOkay with
-		// the _angle arg); the re-path check (:117-119) passes NO
-		// angle, so it is distance-only — in range at a bad angle
-		// C++ stands still, it does not re-path. The arrival
-		// clear in the standing branch below waits for the angle:
-		// the spline-finalize inform (:110-116) fires on landing
-		// regardless of angle, but a pet standing in range at a
-		// bad angle with no spline in flight gets no inform in
-		// C++ until the angle resolves.
-		followAngleDiff := math.Abs(relAngle - math.Pi/2)
-		if followAngleDiff > math.Pi {
-			followAngleDiff = 2*math.Pi - followAngleDiff
-		}
-		followAngleOkay := followAngleDiff <= math.Pi/4
-		if dist > 45.0 {
-			// Teleport directly to owner if too far
-			motion.X = owner.X + 1.5
-			motion.Y = owner.Y + 1.5
-			motion.Z = owner.Z
-			if owner.Sess != nil && owner.Sess.player != nil {
-				motion.Orientation = owner.Sess.player.Orientation
-			}
-			motion.Moving = false
-			s.broadcastMonsterMoveStopInInstance(motion.Map, motion.InstanceID, motion.GUID, motion.X, motion.Y, motion.Z, motion.PhaseMask, motion.TransportGUID)
-		} else if dist > petFollowDist+petFollowRangeTolerance+ownerReach+petReach {
-			// Run to catch up with owner.
-			// FollowMovementGenerator (FollowMovementGenerator.cpp:57-140):
-			// the pet holds ChaseAngle(PI/2, PI/4) relative to the owner
-			// (PET_FOLLOW_ANGLE, PetDefines.h:85; GetFollowAngle, Unit.h:1655):
-			// its current relative angle is kept while inside [PI/4, 3PI/4]
-			// and clamped to the nearer bound otherwise
-			// (FollowMovementGenerator.cpp:122-135). The destination is the
-			// near point at PET_FOLLOW_DIST plus both combat reaches
-			// (WorldObject::GetNearPoint, Object.cpp:3307). The walk-when-the-
-			// owner-walks arm (init.SetWalk(target->IsWalking()),
-			// FollowMovementGenerator.cpp:165) reads the owner's WALKING
-			// bit from its last movement packet, as stepScriptFollow does.
-			// init.SetFacing(target->GetOrientation())
-			// (FollowMovementGenerator.cpp:156) faces the pet at the owner's
-			// orientation for the whole spline. The stop distance is the
-			// combat reaches + PET_FOLLOW_DIST (PositionOkay,
-			// FollowMovementGenerator.cpp:43-50) with the launch hysteresis
-			// adding FOLLOW_RANGE_TOLERANCE. The 45-yard teleport above has no
-			// C++ arm — a Go pragmatism (the generator would keep running
-			// indefinitely), documented here rather than bridged.
-			const followAngleCenter = math.Pi / 2
-			const followAngleTol = math.Pi / 4
-			upperBound, lowerBound := followAngleCenter+followAngleTol, followAngleCenter-followAngleTol
-			chosenAngle := relAngle
-			if relAngle < lowerBound || relAngle > upperBound {
-				diffUpper := relAngle - upperBound
-				for diffUpper < 0 {
-					diffUpper += 2 * math.Pi
-				}
-				diffLower := lowerBound - relAngle
-				for diffLower < 0 {
-					diffLower += 2 * math.Pi
-				}
-				if diffUpper < diffLower {
-					chosenAngle = upperBound
-				} else {
-					chosenAngle = lowerBound
-				}
-			}
-			absAngle := float64(ownerOrient) + chosenAngle
-			// GetNearPoint2D hover shrink (Object.cpp:3254-3263):
-			// the summed reaches shrink by the owner/pet hover delta.
-			ownerHover := float32(0)
-			if owner.Sess != nil {
-				ownerHover = playerHoverOffset(owner.Sess.player)
-			}
-			nearDist := float64(petFollowDist + nearPointEffectiveReach(ownerReach+petReach, ownerHover-motionHoverOffset(motion)))
-			destX := owner.X + float32(nearDist*math.Cos(absAngle))
-			destY := owner.Y + float32(nearDist*math.Sin(absAngle))
-			// FollowMovementGenerator.cpp:140: the follow destination is
-			// target->GetNearPoint, so the ring point takes the LoS
-			// sweep (Object.cpp:3272-3309).
-			destX, destY = s.sweepNearPointLOS(motion.Map, owner.X, owner.Y, owner.Z, float32(nearDist), float32(absAngle))
-			destZ := owner.Z
-			ownerWalking := false
-			if owner.Sess != nil {
-				if mi, ok := owner.Sess.lastMovementInfoSnapshot(); ok {
-					ownerWalking = mi.Flags&movementWalking != 0
-				}
-			}
-			speed := creatureSplineVelocityExplicit(motion, ownerWalking)
-			if speed < 0.001 {
-				// MoveSplineInit::Launch -> MoveSplineInitArgs::Validate
-				// (MoveSpline.cpp:210): velocity below 0.001 fails validation —
-				// no spline is launched and no SMSG_MONSTER_MOVE is sent. A
-				// zero-speed pet (e.g. 100%-slowed run speed) stands still
-				// instead of sprinting to its owner at base run speed — the old
-				// `speed = 7.0` fallback fabricated a leg C++ would reject.
-				// FollowMovementGenerator::Update retries each tick, so this is
-				// a per-tick stand-still, not a stuck state.
-				motion.Moving = false
-			} else {
-				motion.Orientation = ownerOrient
-				// MoveSpline duration is the spline path length over
-				// velocity (MoveSpline.cpp) — the single-point path runs
-				// pet to destination, not pet to owner center: dist
-				// overstates it by up to the near-point offset
-				// (petFollowDist + both reaches). Same distance3D-to-dest
-				// form as the pet chase leg below.
-				fromX, fromY, fromZ, duration := stampCreatureDirectSpline(motion, destX, destY, destZ, speed, now)
-				s.broadcastMonsterMoveInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, destX, destY, destZ, duration, ownerWalking, ownerOrient, true, motion.PhaseMask, motion.TransportGUID)
-			}
-		} else {
-			// In range: the pet stands. The arrival clear is the
-			// PetAI::MovementInform FOLLOW arm twin (PetAI.cpp:465-475):
-			// it fires on the check-timer inform
-			// (FollowMovementGenerator.cpp:96-104, distance AND
-			// angle) or the spline-finalize inform (:110-116, on
-			// landing regardless of angle — a re-path always lands
-			// inside the band, so the next tick clears). In range
-			// at a bad angle with no spline in flight C++ informs
-			// nothing yet, so the clear waits for the angle here. No Lua event fires for it: charmed
-			// creatures get PetAI, not ElunaCreatureAI
-			// (Unit.cpp:9884), so C++ Eluna never sees a pet inform.
-			motion.Moving = false
-			if followAngleOkay {
-				motion.PetReturning = false
-			}
+		s.stopCreatureSpline(motion)
+	}
+	if motion.Moving && !now.Before(motion.MoveEnds) {
+		motion.Moving = false
+		if motion.ScriptMoveType == movementGeneratorFollow && !motion.MoveEnds.IsZero() {
+			motion.ScriptFollowInformed = true
+			motion.PetReturning = false
 		}
 	}
+	if s.stepCreatureFollow(motion, target, petFollowDist, float32(math.Pi/2), now) {
+		motion.PetReturning = false
+	}
+}
+
+// armPetFollow re-installs the pet's follow generator, so the next follow step
+// re-paths from the live position and informs again.
+func armPetFollow(motion *creatureMotion) {
+	motion.PetReturning = true
+	motion.FollowLastTargetKnown = false
+	motion.ScriptFollowInformed = false
 }
 
 // findNearbyPetHostile ports PetAI::SelectNextTarget's aggressive arm
@@ -2590,7 +2482,7 @@ func (s *Server) petNeedToStopDisengage(ctx context.Context, motion *creatureMot
 	motion.TargetGUID = 0
 	leftCombat := motion.InCombat
 	motion.InCombat = false
-	motion.Moving = false
+	s.stopCreatureSpline(motion)
 	if leftCombat {
 		// Eluna CREATURE_EVENT_ON_LEAVE_COMBAT (2) + On_Reset (23):
 		// the StopAttack drops combat.
@@ -2616,7 +2508,7 @@ func (s *Server) petNeedToStopDisengage(ctx context.Context, motion *creatureMot
 		// (PetAI.cpp:392-402): the follow arm sets IsReturning (DoAttack
 		// cleared IsFollowing, :420-421), so the pet walks back before
 		// the aggressive arm may re-engage it (:351).
-		motion.PetReturning = true
+		armPetFollow(motion)
 	}
 	stopPkt := buildAttackStop(motion.GUID, targetGUID, false)
 	s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
@@ -2762,7 +2654,7 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 			// arm sets IsReturning (DoAttack cleared IsFollowing,
 			// :420-421), so the pet walks back before the
 			// aggressive arm may re-engage it (:351).
-			motion.PetReturning = true
+			armPetFollow(motion)
 		}
 		stopPkt := buildAttackStop(motion.GUID, targetGUID, false)
 		s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
@@ -2843,7 +2735,7 @@ func (s *Server) petCombatPursuitAndAttack(ctx context.Context, motion *creature
 				// arm sets IsReturning (DoAttack cleared IsFollowing,
 				// :420-421), so the pet walks back before the
 				// aggressive arm may re-engage it (:351).
-				motion.PetReturning = true
+				armPetFollow(motion)
 			}
 			stopPkt := buildAttackStop(motion.GUID, targetGUID, false)
 			s.broadcastToVisibleSetFromPhase(uint16(protocol.OpcodeSMSG_ATTACK_STOP), stopPkt, motion.Map, motion.InstanceID, motion.X, motion.Y, motion.Z, motion.PhaseMask)
@@ -2961,7 +2853,7 @@ func (s *Server) stepPetChase(motion *creatureMotion, victim *playerPos, victimM
 	inFlight := motion.Moving && now.Before(motion.MoveEnds)
 	// A charge, leap or point leg holds the slot; the chase re-initializes
 	// after it (Reset, ChaseMovementGenerator.cpp:87-92).
-	if motion.Moving && motion.ScriptMoveType != 0 && motion.ScriptMoveType != movementGeneratorChase {
+	if motion.Moving && motion.ScriptMoveType != 0 && motion.ScriptMoveType != movementGeneratorChase && motion.ScriptMoveType != movementGeneratorFollow {
 		motion.ChaseTargetKnown = false
 		if inFlight {
 			return

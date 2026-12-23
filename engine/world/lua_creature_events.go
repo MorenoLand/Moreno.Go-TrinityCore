@@ -8257,16 +8257,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 				return nil, err
 			}
 		}
-		s.motionMu.Lock()
-		motion.ScriptChaseTargetGUID = 0
-		motion.ScriptChaseDist = 0
-		motion.ScriptChaseAngle = 0
-		motion.ScriptFollowTargetGUID = targetGUID
-		motion.FollowLastTargetKnown = false
-		motion.ScriptFollowDist = dist
-		motion.ScriptFollowAngle = angle
-		motion.ScriptFollowInformed = false
-		s.motionMu.Unlock()
+		s.armCreatureFollow(motion, targetGUID, dist, angle)
 		return nil, nil
 	}
 	// MoveJump is UnitMethods::MoveJump (UnitMethods.h:2293-2310) =

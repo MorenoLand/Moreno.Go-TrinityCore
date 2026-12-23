@@ -673,7 +673,8 @@ func (s *Server) updatePetRuntime(ctx context.Context, now time.Time, diff time.
 			s.motionMu.Unlock()
 			continue
 		}
-		ownerGUID, possessed, x, y, z := m.OwnerGUID, m.Possessed, m.X, m.Y, m.Z
+		ownerGUID, possessed := m.OwnerGUID, m.Possessed
+		x, y, z := creatureSplinePosition(m, time.Now())
 		s.motionMu.Unlock()
 		owner := s.findSessionByGUID(ownerGUID)
 		if owner == nil || owner.player == nil || !owner.worldReady.Load() || owner.player.PetGUID != motion.GUID {

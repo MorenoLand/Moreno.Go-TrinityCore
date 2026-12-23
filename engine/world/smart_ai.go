@@ -4916,19 +4916,7 @@ func (s *Server) smartSetFollow(ctx context.Context, motion *creatureMotion, st 
 	st.followCredit = credit
 	st.followArrivedEntry = entry
 	st.followCreditType = creditType
-	if targetGUID == motion.GUID {
-		return
-	}
-	s.motionMu.Lock()
-	motion.ScriptChaseTargetGUID = 0
-	motion.ScriptChaseDist = 0
-	motion.ScriptChaseAngle = 0
-	motion.ScriptFollowTargetGUID = targetGUID
-	motion.FollowLastTargetKnown = false
-	motion.ScriptFollowDist = dist
-	motion.ScriptFollowAngle = angle
-	motion.ScriptFollowInformed = false
-	s.motionMu.Unlock()
+	s.armCreatureFollow(motion, targetGUID, dist, angle)
 }
 
 // smartStopFollow is SmartAI::StopFollow (SmartAI.cpp:841-870): the

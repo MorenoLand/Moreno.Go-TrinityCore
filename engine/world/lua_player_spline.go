@@ -308,7 +308,7 @@ func (s *session) startPlayerFlee(targetGUID uint64) {
 // playerScriptTarget resolves a MoveChase / MoveFollow target GUID to
 // a live unit position: another session first (findSessionByGUID),
 // then a creature motion in the player's map/instance — the
-// scriptFollowTarget resolution order, minus its sweep list. A
+// resolveFollowTarget resolution order. A
 // self-target never resolves (MotionMaster::MoveFollow / MoveChase
 // ignore target == owner), and an unresolvable target means the
 // generator finalizes (the caller clears its slot).
