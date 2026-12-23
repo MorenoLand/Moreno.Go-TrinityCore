@@ -8319,13 +8319,20 @@ func timeToTimestampStr(t time.Time) string {
 	return t.Local().Format("2006-01-02_15-04-05")
 }
 
-// gameEventNextCheck mirrors GameEventMgr::NextCheck (GameEventMgr.cpp:81-114)
-// for GAMEEVENT_NORMAL rows: the delay until the next state change of the
-// event, capped at max_ge_check_delay (1 day, GameEventMgr.h:31). The
-// world-event state branches (NEXTPHASE/FINISHED/CONDITIONS) have no Go
-// model; the normal-row schedule math applies to every row.
+// gameEventNextCheck mirrors GameEventMgr::NextCheck (GameEventMgr.cpp:81-114):
+// the delay until the next state change of the event, max_ge_check_delay
+// (1 day, GameEventMgr.h:31) when there is none.
 func gameEventNextCheck(ev gameEventFull, now int64) int64 {
-	const maxGeCheckDelay = 86400
+	const maxGeCheckDelay = maxGameEventCheckDelay
+	if (ev.State == gameEventStateWorldNextPhase || ev.State == gameEventStateWorldFinished) && ev.NextStart >= now {
+		return ev.NextStart - now
+	}
+	if ev.State == gameEventStateWorldConditions {
+		if ev.Length != 0 {
+			return ev.Length * 60
+		}
+		return maxGeCheckDelay
+	}
 	if now > ev.End {
 		return maxGeCheckDelay
 	}

@@ -31,12 +31,13 @@ func (s *Server) luaGameEventIDs() []uint32 {
 
 // luaGameEventControl is the GameEventControlProvider behind the Eluna
 // StartGameEvent / StopGameEvent globals (GlobalMethods.h:2602/2617):
-// (eventId, force = false), no return. It records a forced override on
-// the cached active set (conditions.go); the world-tick 34/35 hook diff
+// (eventId, force = false), no return. It adds the event to or removes it
+// from the active set (game_event_schedule.go); the world-tick 34/35 hook diff
 // then fires the transition, and IsGameEventActive / GetActiveGameEvents
-// read the overridden set. With force set it also applies the C++
+// read the same set. With force set it also applies the C++
 // `overwrite` schedule rewrite (GameEventMgr.cpp:141-147/192-195);
-// without force the schedule is untouched, as in C++.
+// without force the schedule is untouched, as in C++, and the next event
+// update follows it again.
 func (s *Server) luaGameEventControl(eventID uint32, start, force bool) {
 	if s == nil {
 		return
@@ -45,15 +46,16 @@ func (s *Server) luaGameEventControl(eventID uint32, start, force bool) {
 	// (GameEventMgr.cpp:153-181/185-232, game_event_conditions.go): the
 	// start flips INACTIVE to CONDITIONS, checks the conditions and
 	// saves; the stop resets the conditions and drops the save rows.
-	// The override below still forces the cached active set on this
-	// tick, like C++ AddActiveEvent/RemoveActiveEvent.
+	// The active set changes at once, like C++ AddActiveEvent and
+	// RemoveActiveEvent.
 	ctx := context.Background()
+	s.cachedActiveGameEvents(ctx)
 	if start {
 		s.startGameEventWorld(ctx, eventID, force)
 	} else {
 		s.stopGameEventWorld(ctx, eventID, force)
 	}
-	s.setGameEventOverride(int64(eventID), start)
+	s.setActiveGameEvent(int64(eventID), start)
 	if force {
 		s.applyGameEventScheduleRewrite(context.Background(), int64(eventID), start)
 	}

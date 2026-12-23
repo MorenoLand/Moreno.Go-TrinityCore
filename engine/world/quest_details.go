@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -1237,6 +1238,11 @@ func (s *session) handleQuestLogRemoveQuest(ctx context.Context, payload []byte)
 				}
 			}
 		}
+		for _, row := range s.server.gameEventQuests(ctx, "creature_queststarter") {
+			if row.quest == questID && !slices.Contains(entries, row.entry) {
+				entries = append(entries, row.entry)
+			}
+		}
 		for _, ent := range entries {
 			status, err := s.questDialogStatus(ctx, ent)
 			if err == nil {
@@ -1268,7 +1274,7 @@ func (s *session) questgiverStartsQuest(ctx context.Context, guid uint64, questI
 	high := uint16(guid >> 48)
 	if high == 0xF110 {
 		entry := uint32((guid >> 24) & 0x00FFFFFF)
-		return questRelationExists(ctx, s.server.WorldStore.DB, "gameobject_queststarter", entry, questID) && s.server.questPoolActive(questID)
+		return s.server.hasQuestRelation(ctx, "gameobject_queststarter", entry, questID) && s.server.questPoolActive(questID)
 	}
 	// Item starting quest (HighGuid 0x4000 or item GUID)
 	if high == 0x4000 {
@@ -1322,7 +1328,7 @@ func (s *session) questGiverObjectHasQuest(ctx context.Context, guid uint64, que
 		return false
 	case 0xF110: // gameobject
 		entry := uint32((guid >> 24) & 0x00FFFFFF)
-		return (questRelationExists(ctx, db, "gameobject_queststarter", entry, questID) && s.server.questPoolActive(questID)) ||
+		return (s.server.hasQuestRelation(ctx, "gameobject_queststarter", entry, questID) && s.server.questPoolActive(questID)) ||
 			questRelationExists(ctx, db, "gameobject_questender", entry, questID)
 	case 0x4000: // item
 		var itemEntry uint32
@@ -1378,7 +1384,7 @@ func (s *session) creatureHasQuest(ctx context.Context, entry, questID uint32) b
 func (s *session) creatureStartsQuest(ctx context.Context, entry, questID uint32) bool {
 	// onlyActive starter relation (ObjectMgr.h:1155): pool-inactive
 	// quests do not read as started here.
-	return questRelationExists(ctx, s.server.WorldStore.DB, "creature_queststarter", entry, questID) && s.server.questPoolActive(questID)
+	return s.server.hasQuestRelation(ctx, "creature_queststarter", entry, questID) && s.server.questPoolActive(questID)
 }
 
 func (s *session) creatureEndsQuest(ctx context.Context, entry, questID uint32) bool {

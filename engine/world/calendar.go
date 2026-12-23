@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"os"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -743,84 +742,26 @@ func (s *session) handleCalendarGetCalendar(ctx context.Context, payload []byte)
 	// GameEventMgr.cpp:965-1010): each row overrides HolidaysEntry.Date[date_id]
 	// (and Duration[0] when nonzero). Holidays.dbc supplies the remaining
 	// fields; a holiday_dates row for an unknown DBC id is skipped like C++.
-	type holidayDateOverride struct {
-		dateID   uint8
-		date     uint32
-		duration uint32
-	}
-	holidayOrder := []uint32{}
-	holidayOverrides := map[uint32][]holidayDateOverride{}
-	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		if hrows, herr := s.server.WorldStore.DB.QueryContext(ctx, `SELECT id, date_id, date_value, holiday_duration FROM holiday_dates`); herr == nil {
-			defer hrows.Close()
-			for hrows.Next() {
-				var hid, dateValue, dur uint32
-				var did uint8
-				if herr := hrows.Scan(&hid, &did, &dateValue, &dur); herr != nil || did >= 26 {
-					continue
-				}
-				if _, seen := holidayOverrides[hid]; !seen {
-					holidayOrder = append(holidayOrder, hid)
-				}
-				holidayOverrides[hid] = append(holidayOverrides[hid], holidayDateOverride{dateID: did, date: dateValue, duration: dur})
-			}
+	holidays := s.server.loadHolidays(ctx)
+	buf.WriteU32(uint32(len(holidays.modified)))
+	for _, id := range holidays.modified {
+		holiday := holidays.entries[id]
+		buf.WriteU32(holiday.ID)
+		buf.WriteU32(holiday.Region)
+		buf.WriteU32(holiday.Looping)
+		buf.WriteU32(holiday.Priority)
+		buf.WriteU32(uint32(holiday.FilterType))
+		for _, date := range holiday.Dates {
+			buf.WriteU32(date)
 		}
-	}
-	sort.Slice(holidayOrder, func(i, j int) bool { return holidayOrder[i] < holidayOrder[j] })
-
-	holidayBuf := protocol.NewBuffer(64 * len(holidayOrder))
-	holidayCount := uint32(0)
-	if len(holidayOrder) > 0 && s.server != nil && s.server.Data != nil {
-		if hfile, herr := s.server.Data.File("Holidays"); herr == nil {
-			for _, hid := range holidayOrder {
-				rec, ok := hfile.Find(hid)
-				if !ok {
-					continue
-				}
-				region, _ := rec.Uint32(37)
-				looping, _ := rec.Uint32(38)
-				priority, _ := rec.Uint32(52)
-				filterType, _ := rec.Int32(53)
-				texture, _ := rec.String(51)
-				var dates [26]uint32
-				for j := range dates {
-					dates[j], _ = rec.Uint32(11 + j)
-				}
-				var durations [10]uint32
-				for j := range durations {
-					durations[j], _ = rec.Uint32(1 + j)
-				}
-				var calFlags [10]uint32
-				for j := range calFlags {
-					calFlags[j], _ = rec.Uint32(39 + j)
-				}
-				for _, ov := range holidayOverrides[hid] {
-					dates[ov.dateID] = ov.date
-					if ov.duration != 0 {
-						durations[0] = ov.duration
-					}
-				}
-				holidayBuf.WriteU32(hid)
-				holidayBuf.WriteU32(region)
-				holidayBuf.WriteU32(looping)
-				holidayBuf.WriteU32(priority)
-				holidayBuf.WriteU32(uint32(filterType))
-				for _, d := range dates {
-					holidayBuf.WriteU32(d)
-				}
-				for _, d := range durations {
-					holidayBuf.WriteU32(d)
-				}
-				for _, f := range calFlags {
-					holidayBuf.WriteU32(f)
-				}
-				holidayBuf.WriteCString(texture)
-				holidayCount++
-			}
+		for _, duration := range holiday.Durations {
+			buf.WriteU32(duration)
 		}
+		for _, flags := range holiday.CalendarFlags {
+			buf.WriteU32(flags)
+		}
+		buf.WriteCString(holiday.Texture)
 	}
-	buf.WriteU32(holidayCount)
-	buf.Write(holidayBuf.Bytes())
 
 	return s.write(uint16(protocol.OpcodeSMSG_CALENDAR_SEND_CALENDAR), buf.Bytes(), true) == nil
 }

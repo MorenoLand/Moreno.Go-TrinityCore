@@ -9815,7 +9815,7 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		s.motionMu.Lock()
 		entry := motion.Entry
 		s.motionMu.Unlock()
-		return []any{questRelationExists(ctx, s.WorldStore.DB, "creature_queststarter", entry, questID) && s.questPoolActive(questID)}, nil
+		return []any{s.hasQuestRelation(ctx, "creature_queststarter", entry, questID) && s.questPoolActive(questID)}, nil
 	}
 	// CanCompleteQuest is CreatureMethods::CanCompleteQuest
 	// (CreatureMethods.h): Creature::hasInvolvedQuest

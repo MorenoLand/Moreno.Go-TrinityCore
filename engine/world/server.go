@@ -183,8 +183,16 @@ type Server struct {
 	shutdown                  serverShutdown
 	gameEventHookMu           sync.Mutex // guards gameEventActive (see game_event_hooks.go)
 	gameEventActive           map[int64]struct{}
-	gameEventOverrideMu       sync.Mutex // guards gameEventOverrides (see conditions.go)
-	gameEventOverrides        map[int64]bool
+	activeGameEventMu         sync.RWMutex // guards activeGameEvents and nextGameEventUpdate (see game_event_schedule.go)
+	activeGameEvents          map[int64]struct{}
+	nextGameEventUpdate       time.Time
+	gameEventStartMu          sync.Mutex // held by the first caller while the events start
+	gameEventTableMu          sync.Mutex // guards gameEvents
+	gameEvents                map[int64]gameEventFull
+	gameEventQuestMu          sync.Mutex // guards gameEventQuestRows
+	gameEventQuestRows        map[string][]gameEventQuest
+	holidayMu                 sync.Mutex // guards holidays
+	holidays                  *holidayTable
 	gameEventScheduleMu       sync.Mutex // guards gameEventScheduleRewrites (see conditions.go)
 	gameEventScheduleRewrites map[int64]gameEventSchedule
 	gameEventStateMu          sync.Mutex // guards gameEventStateOverrides (see game_event_conditions.go)

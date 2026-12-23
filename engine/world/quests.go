@@ -1077,7 +1077,7 @@ func (s *session) questDialogStatusFromRelations(ctx context.Context, entry uint
 	if s.player == nil {
 		return result, nil
 	}
-	starterIDs, err := loadQuestRelationIDs(ctx, s.server.WorldStore.DB, starterTable, entry)
+	starterIDs, err := s.server.questRelationIDs(ctx, starterTable, entry)
 	if err != nil {
 		return questDialogNone, err
 	}
@@ -1218,7 +1218,7 @@ func (s *session) characterQuestStatus(ctx context.Context, questID uint32) (int
 }
 
 func (s *session) loadCreatureQuestMenu(ctx context.Context, entry uint32, playerLevel uint8) ([]gossipQuestItem, error) {
-	starterIDs, err := loadQuestRelationIDs(ctx, s.server.WorldStore.DB, "creature_queststarter", entry)
+	starterIDs, err := s.server.questRelationIDs(ctx, "creature_queststarter", entry)
 	if err != nil {
 		return nil, err
 	}
@@ -1234,7 +1234,7 @@ func (s *session) loadCreatureQuestMenu(ctx context.Context, entry uint32, playe
 // from gameobject_queststarter/ender (ObjectMgr.cpp:8411), the menu items
 // otherwise build exactly like the creature menu.
 func (s *session) loadGameObjectQuestMenu(ctx context.Context, entry uint32, playerLevel uint8) ([]gossipQuestItem, error) {
-	starterIDs, err := loadQuestRelationIDs(ctx, s.server.WorldStore.DB, "gameobject_queststarter", entry)
+	starterIDs, err := s.server.questRelationIDs(ctx, "gameobject_queststarter", entry)
 	if err != nil {
 		return nil, err
 	}

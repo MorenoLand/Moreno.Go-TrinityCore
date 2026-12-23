@@ -457,17 +457,17 @@ func (s *session) getNextQuestInChain(ctx context.Context, giverGUID uint64, que
 	if uint16(giverGUID>>48) == 0xF110 {
 		table = "gameobject_queststarter"
 	}
-	if entry := uint32((giverGUID >> 24) & 0x00FFFFFF); entry != 0 && questRelationExists(ctx, wdb, table, entry, nextID) {
+	if entry := uint32((giverGUID >> 24) & 0x00FFFFFF); entry != 0 && s.server.hasQuestRelation(ctx, table, entry, nextID) {
 		return nextID
 	}
 	if creature := s.luaCreature(ctx, giverGUID); creature != nil {
-		if entry := objectUint32OrZero(creature, "Entry"); entry != 0 && questRelationExists(ctx, wdb, table, entry, nextID) {
+		if entry := objectUint32OrZero(creature, "Entry"); entry != 0 && s.server.hasQuestRelation(ctx, table, entry, nextID) {
 			return nextID
 		}
 	}
 	var dbEntry int64
 	if err := wdb.QueryRowContext(ctx, "SELECT id FROM creature WHERE guid = ?", uint32(giverGUID&0x00FFFFFF)).Scan(&dbEntry); err == nil && dbEntry > 0 &&
-		questRelationExists(ctx, wdb, table, uint32(dbEntry), nextID) {
+		s.server.hasQuestRelation(ctx, table, uint32(dbEntry), nextID) {
 		return nextID
 	}
 	return 0

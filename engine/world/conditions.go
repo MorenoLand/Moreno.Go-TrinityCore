@@ -3,11 +3,9 @@ package world
 import (
 	"context"
 	"database/sql"
-	"sync"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/database"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -30,148 +28,10 @@ const gameEventStateNormal = 0
 // it is never handled by the update loop.
 const gameEventStateInternal = 5
 
-// activeGameEvents computes the currently active event set the way
-// GameEventMgr does: NORMAL rows are active inside their schedule window,
-// world-event rows per the CheckOneGameEvent state arms (CONDITIONS and
-// NEXTPHASE active, FINISHED and INTERNAL inactive, INACTIVE only when its
-// prerequisites are met — game_event_conditions.go).
-func (s *Server) activeGameEventSets(ctx context.Context) (map[int64]struct{}, map[int64]struct{}, map[int64]int64) {
-	active := make(map[int64]struct{})
-	holidays := make(map[int64]struct{})
-	holidayByEvent := make(map[int64]int64)
-	if s.WorldStore == nil || s.WorldStore.DB == nil {
-		return active, holidays, holidayByEvent
-	}
-	now := time.Now().Unix()
-	query := "SELECT eventEntry, COALESCE(UNIX_TIMESTAMP(start_time), 0), COALESCE(UNIX_TIMESTAMP(end_time), 0), occurence, length, holiday, world_event FROM game_event"
-	if s.WorldStore.Backend == database.BackendSQLite {
-		query = "SELECT eventEntry, CAST(strftime('%s', start_time) AS INTEGER), CAST(strftime('%s', end_time) AS INTEGER), occurence, length, holiday, world_event FROM game_event"
-	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, query)
-	if err != nil {
-		return active, holidays, holidayByEvent
-	}
-	defer rows.Close()
-	var events []gameEvent
-	for rows.Next() {
-		var event gameEvent
-		if err := rows.Scan(&event.Entry, &event.Start, &event.End, &event.Occurrence, &event.Length, &event.Holiday, &event.WorldEvent); err != nil {
-			continue
-		}
-		events = append(events, event)
-		holidayByEvent[event.Entry] = event.Holiday
-	}
-	// World-event rows resolve their state from `game_event_save` (the
-	// condition machine, game_event_conditions.go); their active test is
-	// the CheckOneGameEvent state arms, not the schedule window.
-	saves := s.loadGameEventSaves(ctx)
-	prereqs := s.loadGameEventPrerequisites(ctx)
-	states := make(map[int64]int64, len(events))
-	nextstarts := make(map[int64]int64, len(events))
-	for _, event := range events {
-		state, nextstart := worldGameEventState(event.WorldEvent, event.Entry, saves)
-		states[event.Entry] = state
-		nextstarts[event.Entry] = nextstart
-	}
-	for _, event := range events {
-		if event.WorldEvent != gameEventStateNormal && event.WorldEvent != gameEventStateInternal {
-			if checkOneWorldGameEvent(states[event.Entry], nextstarts[event.Entry], prereqs[event.Entry], states, nextstarts, now) {
-				active[event.Entry] = struct{}{}
-				// IsHolidayActive (GameEventMgr.cpp:1847) reads the holiday
-				// of EVERY active event, world events included — a world
-				// event with a holiday id contributes here, not just
-				// NORMAL schedule-window rows (strip-105 caveat 2).
-				if event.Holiday > 0 {
-					holidays[event.Holiday] = struct{}{}
-				}
-			}
-			continue
-		}
-		if event.WorldEvent == gameEventStateInternal {
-			// GAMEEVENT_INTERNAL is never handled by the update loop
-			// (CheckOneGameEvent returns false).
-			continue
-		}
-		if event.Length <= 0 {
-			continue
-		}
-		if event.Start >= now || now >= event.End {
-			continue
-		}
-		elapsed := (now - event.Start) / 60
-		if event.Occurrence > 0 && elapsed%(event.Occurrence) >= event.Length {
-			continue
-		}
-		active[event.Entry] = struct{}{}
-		if event.Holiday > 0 {
-			holidays[event.Holiday] = struct{}{}
-		}
-	}
-	return active, holidays, holidayByEvent
-}
-
-func (s *Server) activeGameEvents(ctx context.Context) map[int64]struct{} {
-	active, _, _ := s.activeGameEventSets(ctx)
-	return active
-}
-
-type gameEventCache struct {
-	mu             sync.RWMutex
-	events         map[int64]struct{}
-	holidays       map[int64]struct{}
-	holidayByEvent map[int64]int64
-	refreshed      time.Time
-}
-
-var eventCache gameEventCache
-
-// cachedActiveGameEvents refreshes the active event set at most once a
-// minute; TrinityCore re-evaluates on its GameEvent update interval.
-func (s *Server) cachedActiveGameEvents(ctx context.Context) map[int64]struct{} {
-	eventCache.mu.RLock()
-	fresh := time.Since(eventCache.refreshed) < time.Minute
-	events := eventCache.events
-	eventCache.mu.RUnlock()
-	if fresh {
-		return s.withGameEventOverrides(events)
-	}
-	active, holidays, byEvent := s.activeGameEventSets(ctx)
-	eventCache.mu.Lock()
-	eventCache.events = active
-	eventCache.holidays = holidays
-	eventCache.holidayByEvent = byEvent
-	eventCache.refreshed = time.Now()
-	eventCache.mu.Unlock()
-	return s.withGameEventOverrides(active)
-}
-
-// withGameEventOverrides copies the schedule-derived active set and applies
-// the Lua Start/StopGameEvent overrides: forced-active ids join,
-// forced-inactive ids leave. The copy keeps callers from mutating the
-// shared cache, and overrides apply on the cached path too, so a Lua call
-// is visible to the next world-tick hook diff without waiting out the
-// one-minute schedule refresh.
-func (s *Server) withGameEventOverrides(base map[int64]struct{}) map[int64]struct{} {
-	out := make(map[int64]struct{}, len(base))
-	for id := range base {
-		out[id] = struct{}{}
-	}
-	s.gameEventOverrideMu.Lock()
-	defer s.gameEventOverrideMu.Unlock()
-	for id, active := range s.gameEventOverrides {
-		if active {
-			out[id] = struct{}{}
-		} else {
-			delete(out, id)
-		}
-	}
-	return out
-}
-
 // gameEventSchedule is one in-memory start/end rewrite from a forced
 // StartEvent/StopEvent (GameEventMgr.cpp:134-152/185-232): C++ mutates
 // the loaded GameEventData, never the DB row, so the rewrite lives in
-// memory beside the overrides and loadGameEventDataMap applies it.
+// memory and loadGameEventDataMap applies it.
 type gameEventSchedule struct {
 	start int64
 	end   int64
@@ -227,58 +87,20 @@ func (s *Server) applyGameEventScheduleRewrite(ctx context.Context, eventID int6
 	s.gameEventScheduleRewrites[eventID] = rewritten
 }
 
-// setGameEventOverride records a Lua StartGameEvent (active) or
-// StopGameEvent (inactive) override. GameEventMgr::StartEvent/StopEvent
-// (GameEventMgr.cpp:134/185) reduce, for GAMEEVENT_NORMAL events, to
-// AddActiveEvent/RemoveActiveEvent plus the start/stop hook fire, and the
-// 34/35 hook leg already diffs this cached set on the world tick; the
-// ApplyNewEvent/UnApplyEvent legs (spawn application via the query-time
-// event clause, model/equip and vendor rows; announce and worldstate
-// writes) run on the same tick transition in applyGameEventTransition.
-// DELTA: an override persists until the opposite call — a forced-active
-// event is not expired by its schedule window and a forced-inactive one
-// does not rejoin at its next occurrence. (The overwrite schedule
-// rewrite itself is ported: applyGameEventScheduleRewrite, called from
-// luaGameEventControl when force is set.)
-func (s *Server) setGameEventOverride(eventID int64, active bool) {
-	s.gameEventOverrideMu.Lock()
-	defer s.gameEventOverrideMu.Unlock()
-	if s.gameEventOverrides == nil {
-		s.gameEventOverrides = make(map[int64]bool)
-	}
-	s.gameEventOverrides[eventID] = active
-}
-
-// cachedActiveGameHolidays mirrors IsHolidayActive (GameEventMgr.cpp:1847):
-// the holidays of every event in the live active list. Deriving from
-// cachedActiveGameEvents (not the raw cached holidays set) means Lua
-// Start/StopGameEvent overrides apply here too — a forced-active holiday
-// event counts and a forced-inactive one drops, exactly as C++ reads
-// m_ActiveEvents — and world-event holidays contribute via U2.
-func (s *Server) cachedActiveGameHolidays(ctx context.Context) map[int64]struct{} {
-	events := s.cachedActiveGameEvents(ctx)
-	eventCache.mu.RLock()
-	byEvent := eventCache.holidayByEvent
-	eventCache.mu.RUnlock()
-	holidays := make(map[int64]struct{}, len(events))
-	for id := range events {
-		if h, ok := byEvent[id]; ok && h > 0 {
-			holidays[h] = struct{}{}
-		}
-	}
-	return holidays
-}
-
 // gameEventFull extends gameEvent with the description and announce
 // columns so the event command arms can render the GameEventDataMap the
 // way cs_event.cpp does (GameEventData.description plus the schedule
 // columns) and ApplyNewEvent can gate its world text
 // (GameEventMgr.cpp:1182-1188). isValid mirrors GameEventData::isValid
-// (GameEventMgr.h:77): length > 0 || state > GAMEEVENT_NORMAL.
+// (GameEventMgr.h:77): length > 0 || state > GAMEEVENT_NORMAL. State and
+// NextStart are the live world-event state.
 type gameEventFull struct {
 	gameEvent
-	Description string
-	Announce    int64
+	HolidayStage int64
+	Description  string
+	Announce     int64
+	State        int64
+	NextStart    int64
 }
 
 // isValid mirrors GameEventData::isValid.
@@ -286,37 +108,22 @@ func (e gameEventFull) isValid() bool {
 	return e.Length > 0 || e.WorldEvent > gameEventStateNormal
 }
 
-// loadGameEventDataMap loads the full `game_event` rows (eventEntry to
-// GameEventData) the way GameEventMgr::LoadFromDB does; the world_event column
-// is the GameEventState stored in GameEventData.state.
+// loadGameEventDataMap copies the loaded `game_event` rows (gameEventTable)
+// with the forced schedule rewrites and the saved world-event states
+// applied; the world_event column is the initial GameEventData.state.
 func (s *Server) loadGameEventDataMap(ctx context.Context) map[int64]gameEventFull {
-	data := make(map[int64]gameEventFull)
-	if s.WorldStore == nil || s.WorldStore.DB == nil {
-		return data
-	}
-	query := "SELECT eventEntry, COALESCE(UNIX_TIMESTAMP(start_time), 0), COALESCE(UNIX_TIMESTAMP(end_time), 0), occurence, length, holiday, world_event, description, announce FROM game_event"
-	if s.WorldStore.Backend == database.BackendSQLite {
-		query = "SELECT eventEntry, CAST(strftime('%s', start_time) AS INTEGER), CAST(strftime('%s', end_time) AS INTEGER), occurence, length, holiday, world_event, description, announce FROM game_event"
-	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, query)
-	if err != nil {
-		return data
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var event gameEventFull
-		if err := rows.Scan(&event.Entry, &event.Start, &event.End, &event.Occurrence, &event.Length, &event.Holiday, &event.WorldEvent, &event.Description, &event.Announce); err != nil {
-			continue
-		}
-		if event.Entry == 0 {
-			// GameEventMgr.cpp:250-254: event entry 0 is reserved and
-			// rejected at load.
-			continue
-		}
-		if rw, ok := s.gameEventScheduleRewrite(event.Entry); ok {
+	table := s.gameEventTable(ctx)
+	data := make(map[int64]gameEventFull, len(table))
+	var saves map[int64]gameEventSave
+	for id, event := range table {
+		if rw, ok := s.gameEventScheduleRewrite(id); ok {
 			event.Start, event.End = rw.start, rw.end
 		}
-		data[event.Entry] = event
+		if saves == nil && event.WorldEvent != gameEventStateNormal && event.WorldEvent != gameEventStateInternal {
+			saves = s.loadGameEventSaves(ctx)
+		}
+		event.State, event.NextStart = worldGameEventState(event.WorldEvent, id, saves)
+		data[id] = event
 	}
 	return data
 }

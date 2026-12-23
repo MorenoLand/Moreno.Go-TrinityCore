@@ -2,7 +2,6 @@ package world
 
 import (
 	"context"
-	"sync"
 	"time"
 )
 
@@ -276,63 +275,34 @@ func checkOneWorldGameEvent(state, nextstart int64, prereqs []int64, states map[
 	return false
 }
 
-var (
-	worldGameEventMu      sync.Mutex
-	worldGameEventLastRun time.Time
-	worldGameEventForced  bool
-)
-
-// forceWorldGameEventUpdate mirrors sWorld->ForceGameEventUpdate: the next
-// world-event tick runs immediately instead of waiting out the minute.
-func (s *Server) forceWorldGameEventUpdate() {
-	worldGameEventMu.Lock()
-	worldGameEventForced = true
-	worldGameEventMu.Unlock()
-}
-
 // updateWorldGameEvents runs the world-event legs of GameEventMgr::Update
-// (GameEventMgr.cpp:1087-1160) on the world tick, at most once a minute
-// (the Go cadence for the event-cache refresh) or immediately after a
-// forced update. For each world event: a NEXTPHASE event whose nextstart
+// (GameEventMgr.cpp:1087-1160) for updateGameEvents, which refreshes the
+// active set afterwards. For each world event: a NEXTPHASE event whose nextstart
 // has passed finishes (state FINISHED, nextstart 0, saved, queued for
 // deactivation through the cached-set diff); a CONDITIONS event whose
 // conditions are all met advances to NEXTPHASE and saves; an INACTIVE
 // event whose prerequisites are met enters CONDITIONS (the StartEvent
 // world branch, GameEventMgr.cpp:155-177: state flip, condition check,
-// save) and, when its conditions are already met, forces another update
-// pass. The cached active set is invalidated afterwards so the tick diff
-// picks the transitions up.
-func (s *Server) updateWorldGameEvents(ctx context.Context) {
+// save) and, when its conditions are already met, asks for another update
+// pass by returning true.
+func (s *Server) updateWorldGameEvents(ctx context.Context) (forced bool) {
 	if s == nil {
-		return
+		return false
 	}
-	worldGameEventMu.Lock()
-	forced := worldGameEventForced
-	if !forced && time.Since(worldGameEventLastRun) < time.Minute {
-		worldGameEventMu.Unlock()
-		return
-	}
-	worldGameEventForced = false
-	worldGameEventLastRun = time.Now()
-	worldGameEventMu.Unlock()
-
 	data := s.loadGameEventDataMap(ctx)
-	if len(data) == 0 {
-		return
-	}
-	saves := s.loadGameEventSaves(ctx)
-	conds := s.loadGameEventConditions(ctx)
-	prereqs := s.loadGameEventPrerequisites(ctx)
-
 	states := make(map[int64]int64, len(data))
 	nextstarts := make(map[int64]int64, len(data))
+	world := false
 	for id, ev := range data {
-		state, nextstart := worldGameEventState(ev.WorldEvent, ev.Entry, saves)
-		states[id] = state
-		nextstarts[id] = nextstart
+		states[id], nextstarts[id] = ev.State, ev.NextStart
+		world = world || ev.WorldEvent != gameEventStateNormal && ev.WorldEvent != gameEventStateInternal
 	}
+	if !world {
+		return false
+	}
+	conds := s.loadGameEventConditions(ctx)
+	prereqs := s.loadGameEventPrerequisites(ctx)
 	now := time.Now().Unix()
-	changed := false
 	for id, ev := range data {
 		if ev.WorldEvent == gameEventStateNormal || ev.WorldEvent == gameEventStateInternal {
 			continue
@@ -345,34 +315,27 @@ func (s *Server) updateWorldGameEvents(ctx context.Context) {
 				states[id] = gameEventStateWorldFinished
 				nextstarts[id] = 0
 				s.saveWorldEventStateToDB(ctx, id, gameEventStateWorldFinished, 0)
-				changed = true
 			}
 		case gameEventStateWorldConditions:
 			if met, next := checkOneGameEventConditions(conds[id], ev.Length, nextstart, now); met {
 				states[id] = gameEventStateWorldNextPhase
 				nextstarts[id] = next
 				s.saveWorldEventStateToDB(ctx, id, gameEventStateWorldNextPhase, next)
-				changed = true
 			}
 		case gameEventStateWorldInactive:
 			if checkOneWorldGameEvent(state, nextstart, prereqs[id], states, nextstarts, now) {
 				states[id] = gameEventStateWorldConditions
 				s.saveWorldEventStateToDB(ctx, id, gameEventStateWorldConditions, nextstart)
-				changed = true
 				if met, next := checkOneGameEventConditions(conds[id], ev.Length, nextstart, now); met {
 					states[id] = gameEventStateWorldNextPhase
 					nextstarts[id] = next
 					s.saveWorldEventStateToDB(ctx, id, gameEventStateWorldNextPhase, next)
-					s.forceWorldGameEventUpdate()
+					forced = true
 				}
 			}
 		}
 	}
-	if changed {
-		eventCache.mu.Lock()
-		eventCache.refreshed = time.Time{}
-		eventCache.mu.Unlock()
-	}
+	return forced
 }
 
 // handleGameEventQuestComplete mirrors GameEventMgr::HandleQuestComplete
@@ -427,7 +390,7 @@ func (s *Server) handleGameEventQuestComplete(ctx context.Context, questID uint3
 	s.saveGameEventConditionProgress(ctx, qc.EventID, qc.ConditionID, c.Done)
 	if met, next := checkOneGameEventConditions(byEvent, ev.Length, nextstart, time.Now().Unix()); met {
 		s.saveWorldEventStateToDB(ctx, qc.EventID, gameEventStateWorldNextPhase, next)
-		s.forceWorldGameEventUpdate()
+		s.forceGameEventUpdate()
 	}
 }
 
@@ -461,7 +424,7 @@ func (s *Server) startGameEventWorld(ctx context.Context, eventID uint32, force 
 	}
 	s.saveWorldEventStateToDB(ctx, int64(eventID), state, nextstart)
 	if force && met {
-		s.forceWorldGameEventUpdate()
+		s.forceGameEventUpdate()
 	}
 	return true
 }

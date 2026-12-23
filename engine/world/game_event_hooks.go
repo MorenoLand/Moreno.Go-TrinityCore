@@ -14,19 +14,16 @@ import (
 // (GameEventMgr.cpp:1087-1160) re-evaluates every event on its timer and
 // fires OnGameEventStart for newly active events before OnGameEventStop
 // for newly inactive ones, and Map::Update (Map.cpp:907) fires
-// OnMapUpdate per map per update. Go has no GameEventMgr update loop
-// and no loaded-map list, so both legs ride the 100ms world tick:
-// the game-event leg diffs the cached active set (conditions.go,
-// refreshed at most once a minute — the Go cadence for NextCheck's
-// timer), and the map leg enumerates session-occupied maps.
-// DELTAS: only GAMEEVENT_NORMAL rows ever enter the cached set, so
-// only schedule-driven normal transitions fire — the .event start/stop
-// commands and the Lua Start/StopGameEvent globals flip the cached
-// override, and the ApplyNewEvent/UnApplyEvent legs run on the tick
-// transition in applyGameEventTransition (announce + worldstate write;
+// OnMapUpdate per map per update. Both legs ride the 100ms world tick:
+// the game-event leg diffs the active set (game_event_schedule.go,
+// refreshed on NextCheck's timer), and the map leg enumerates
+// session-occupied maps. The .event start/stop commands and the Lua
+// Start/StopGameEvent globals change the active set directly, and the
+// ApplyNewEvent/UnApplyEvent legs run on the tick transition in
+// applyGameEventTransition (announce, worldstates, pools and scripts;
 // the spawn legs are query-time: the event clause in the creature and
-// gameobject sweeps, the model/equip overrides, and the event vendor
-// rows). The first tick after startup fires start for every
+// gameobject sweeps, the model/equip overrides, the event vendor rows
+// and the event quests). The first tick after startup fires start for every
 // already-active event, matching StartSystem's initial Update
 // (GameEventMgr.cpp:1075-1081); map-update fires only for maps carrying
 // at least one session, never for player-less maps.
@@ -64,21 +61,16 @@ func (s *Server) fireGameEventHookTransitions(ctx context.Context, starts, stops
 	}
 }
 
-// updateGameEventHooks diffs the cached active game-event set against
-// the last fired set and fires the transitions. The last set is stored
-// before firing so a re-entrant tick cannot re-fire the same edge. The
-// world-event condition machine runs first (its transitions invalidate
-// the cache, so the diff below sees the new states in the same tick).
+// updateGameEventHooks runs the event update when it is due, then diffs
+// the active set against the last fired set and fires the transitions.
+// The last set is stored before firing so a re-entrant tick cannot
+// re-fire the same edge.
 func (s *Server) updateGameEventHooks(ctx context.Context) {
 	if s == nil || s.stopEvent.Load() {
 		return
 	}
-	s.updateWorldGameEvents(ctx)
-	current := s.cachedActiveGameEvents(ctx)
-	next := make(map[int64]struct{}, len(current))
-	for id := range current {
-		next[id] = struct{}{}
-	}
+	s.updateGameEvents(ctx)
+	next := s.cachedActiveGameEvents(ctx)
 	s.gameEventHookMu.Lock()
 	starts, stops := gameEventSetDiff(s.gameEventActive, next)
 	s.gameEventActive = next
@@ -104,9 +96,7 @@ const langEventMessage = 4
 // every gameobject AI. Go motions in instanceCreatureMotion are
 // in-world by construction, and smartProcessEvents no-ops for a
 // motion with no SmartAI state, so the snapshot covers the creature
-// leg exactly; the GO leg stays out (the GO script state exists now,
-// but this fan-out still visits creature motions only — and all 16
-// TDB 68/69 rows are creature-source, so no GO row could fire yet).
+// leg exactly; the GO leg visits every live gameobject record.
 // The motions snapshot rides the pet-sweep pattern (pet_runtime.go):
 // collect under motionMu, fire after releasing it — the SmartAI
 // actions take motionMu, so firing under the lock deadlocks (the
@@ -134,6 +124,28 @@ func (s *Server) smartGameEvent(ctx context.Context, eventID uint32, start bool)
 	for _, motion := range motions {
 		s.smartProcessEvents(ctx, motion, eventType, 0, eventID, 0)
 	}
+	type objectRef struct {
+		guid              uint64
+		mapID, instanceID uint32
+	}
+	var objects []objectRef
+	s.objectsMu.RLock()
+	for _, state := range s.dynamicGameObjects {
+		if state != nil {
+			objects = append(objects, objectRef{state.GUID, state.Map, state.InstanceID})
+		}
+	}
+	for _, states := range s.instanceGameObjects {
+		for _, state := range states {
+			if state != nil {
+				objects = append(objects, objectRef{state.GUID, state.Map, state.InstanceID})
+			}
+		}
+	}
+	s.objectsMu.RUnlock()
+	for _, object := range objects {
+		s.smartProcessGOEvents(ctx, object.mapID, object.instanceID, object.guid, eventType, 0, eventID, 0)
+	}
 }
 
 // applyGameEventTransition runs the ApplyNewEvent/UnApplyEvent legs that
@@ -147,11 +159,8 @@ func (s *Server) smartGameEvent(ctx context.Context, eventID uint32, start bool)
 // one 100ms tick, like the 34/35 hooks. DELTAS: the condition machine
 // (GAMEEVENT_WORLD_CONDITIONS/NEXTPHASE, CheckOneGameEventConditions,
 // SaveWorldEventStateToDB) is ported in game_event_conditions.go, so
-// world-event rows reach this path through the schedule; the holiday
-// worldstate leg (UpdateWorldStates, GameEventMgr.cpp:1595-1614) needs
-// the DBC BattlemasterList HolidayWorldState, and RunSmartAIScripts
-// (SMART_EVENT_GAME_EVENT_START/END) needs a SmartAI engine — neither
-// exists in Go. Remaining deltas: the per-player condition worldstates
+// world-event rows reach this path through the schedule. Remaining
+// deltas: the per-player condition worldstates
 // (SendWorldStateUpdate, GameEventMgr.cpp:1710-1720) have no Go model —
 // the server-wide worldstate write above is the only condition progress
 // signal. The StopEvent world branch (condition reset +
@@ -167,6 +176,7 @@ func (s *Server) applyGameEventTransition(ctx context.Context, id int64, start b
 		s.smartGameEvent(ctx, uint32(id), false)
 		s.spawnPoolsForEvent(ctx, id, false)
 		s.spawnPoolsForEvent(ctx, -id, true)
+		s.updateHolidayWorldState(s.gameEventTable(ctx)[id].Holiday, false)
 		s.setWorldState(ctx, uint32(id), 0)
 		return
 	}
@@ -190,6 +200,7 @@ func (s *Server) applyGameEventTransition(ctx context.Context, id int64, start b
 	}
 	s.spawnPoolsForEvent(ctx, id, true)
 	s.spawnPoolsForEvent(ctx, -id, false)
+	s.updateHolidayWorldState(ev.Holiday, true)
 	// ApplyNewEvent (GameEventMgr.cpp:1196-1208) runs the SAI scripts
 	// last, after the spawn/quest/worldstate legs.
 	s.smartGameEvent(ctx, uint32(id), true)
