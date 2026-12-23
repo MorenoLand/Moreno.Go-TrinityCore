@@ -223,9 +223,14 @@ func (s *session) resolveWorldportInstance(ctx context.Context, state playerStat
 	selection.InstanceID, selection.Difficulty, selection.CreateSave, selection.Reserved = instanceID, newDifficulty, true, true
 	if canBindGroup {
 		selection.BindGroup, selection.GroupDBID = true, groupDBID
-	} else {
+	} else if group == nil {
 		selection.BindPlayer = true
 	}
+	// A grouped player whose group cannot bind (BG/BF group:
+	// Group::BindToInstance returns null, Group.cpp:2336) gets no
+	// bind at all in InstanceMap::AddPlayerToMap's group arm
+	// (Map.cpp:3910-3953) — the solo BindToInstance leg is the
+	// groupless arm only.
 	return selection, true, nil
 }
 

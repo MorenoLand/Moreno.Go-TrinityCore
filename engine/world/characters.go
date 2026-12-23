@@ -2145,6 +2145,13 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	}
 	s.commitWorldportAdmission(selection, admissionReserved)
 	admissionCommitted = true
+	// InstanceMap::AddPlayerToMap (Map.cpp:3883-3885) records the
+	// hourly-limit enter time inside the add, before Map::
+	// AddPlayerToMap — so it lands even when the ack tail below is
+	// skipped (in-flight early return) or fails after commit. The
+	// login route records at its own add point (characters.go login
+	// leg); ResolveAccountInstanceEnterTime keeps the first stamp.
+	s.recordInstanceEnterTime(ctx, time.Now())
 	s.sendWorldportGroupLockWarning(ctx, selection)
 	nearbyPlayers, _, nearbyPlayerGUIDs := s.server.buildNearbyPlayerUpdatesWithCreated(s)
 	nearbyCreatures, _, creatureErr := s.server.buildNearbyCreatureUpdates(ctx, state, s.currentPlayerPhaseMask(), s)
@@ -2308,7 +2315,6 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	} else if s.player.PVPFlags&0x01 != 0 && s.player.PlayerFlags&playerFlagInPVP == 0 {
 		s.clearPvPState()
 	}
-	s.recordInstanceEnterTime(ctx, time.Now())
 	s.resetTimeSync()
 	if err := s.write(uint16(protocol.OpcodeSMSG_TIME_SYNC_REQ), buildTimeSyncRequest(0), true); err != nil {
 		return false

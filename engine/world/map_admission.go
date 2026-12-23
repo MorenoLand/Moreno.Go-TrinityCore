@@ -134,7 +134,9 @@ func (s *session) playerCannotEnterMap(ctx context.Context, mapID uint32) mapEnt
 					check.Reason = mapEntryMaxPlayers
 					return check
 				}
-				if entry.IsRaid() && (s.server.instanceEncounterInProgress(mapID, uint32(groupInstanceID)) || s.instanceEncounterHooked(ctx, mapID, uint32(groupInstanceID))) {
+				// InstanceMap::CannotEnter (Map.cpp:3852): the encounter
+				// leg exempts a still-loading player (relog into the raid).
+				if !s.playerLoading && entry.IsRaid() && (s.server.instanceEncounterInProgress(mapID, uint32(groupInstanceID)) || s.instanceEncounterHooked(ctx, mapID, uint32(groupInstanceID))) {
 					check.Reason = mapEntryZoneInCombat
 					return check
 				}
@@ -254,8 +256,13 @@ func (s *session) mapDisabledForTeleport(ctx context.Context, entry wotlk.MapEnt
 	return flag != 0 && flags&flag != 0
 }
 
+// isMapAdmissionGM is Player::IsGameMaster (Player.h:959): the
+// PLAYER_EXTRA_GM_ON extra flag only. The PLAYER_FLAGS_GM display
+// flag alone (a desynced DB row) does not bypass InstanceMap::
+// CannotEnter (Map.cpp:3840) or PlayerCannotEnter's GM arm, and
+// GetPlayersCountExceptGMs likewise counts such a player.
 func (s *session) isMapAdmissionGM() bool {
-	return s != nil && s.player != nil && (s.player.ExtraFlags&playerExtraGMOn != 0 || s.player.PlayerFlags&playerFlagGM != 0)
+	return s != nil && s.player != nil && s.player.ExtraFlags&playerExtraGMOn != 0
 }
 
 func (s *session) isInRaidGroup() bool {
