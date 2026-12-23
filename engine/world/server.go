@@ -187,9 +187,16 @@ type Server struct {
 	ticketsEnabled            atomic.Bool
 	ticketsLastChange         atomic.Int64 // TicketMgr::_lastChange (TicketMgr.cpp:273); see noteTicketsChanged
 	objectsMu                 sync.RWMutex
-	characterGUIDMu           sync.Mutex
-	characterGUIDNext         uint64
-	characterGUIDReady        bool
+	// mapScriptsMu guards mapScriptSchedules (per-map DB script
+	// schedule + lock, Map.h:756,761-762) and scheduledScriptsCount
+	// (MapManager::_scheduledScripts, MapManager.h:168); see
+	// map_scripts.go.
+	mapScriptsMu          sync.Mutex
+	mapScriptSchedules    map[instanceAdmissionKey]*mapScriptSchedule
+	scheduledScriptsCount int
+	characterGUIDMu       sync.Mutex
+	characterGUIDNext     uint64
+	characterGUIDReady    bool
 	// mailIDMu/mailIDNext mirror ObjectMgr::_mailId (ObjectMgr.cpp:232, 7319,
 	// 7366-7374): the in-memory mail-ID generator seeded once from
 	// MAX(id)+1 at startup, so concurrent sends can never race on the same

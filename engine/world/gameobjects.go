@@ -1162,13 +1162,15 @@ func (s *session) useGooberGameObject(ctx context.Context, guid uint64, entry ui
 			}
 		}
 	}
-	// The eventId arm (GameObject.cpp:1653-1656): a goober with an
-	// eventId informs its SmartAI (GO_EVENT_INFORM, 71) before the
-	// quest gate — the inform fires even when the gate then blocks
-	// the use. The event-script start (ScriptsStart) has no Go
-	// model; the SmartAI leg fires with no invoker, like
+	// The eventId arm (GameObject.cpp:1653-1656): ScriptsStart on
+	// the event script, then EventInform, both before the quest
+	// gate — they fire even when the gate then blocks the use. The
+	// SmartAI leg of the inform fires with no invoker, like
 	// SmartGameObjectAI::EventInform (SmartAI.cpp:1094-1095).
-	s.server.gameObjectEventInform(ctx, goState.Map, goState.InstanceID, guid, tpl.eventID, s.playerGUID)
+	if tpl.eventID != 0 {
+		s.server.scriptsStart(ctx, goState.Map, goState.InstanceID, scriptsEvent, tpl.eventID, scriptPlayerObject(s), scriptGameObjectObject(goState))
+		s.server.gameObjectEventInform(ctx, goState.Map, goState.InstanceID, guid, tpl.eventID, s.playerGUID)
+	}
 	// The quest gate: with a questId and no incomplete quest, C++ breaks
 	// out of the switch — no kill credit, no state change, no spell. The
 	// gate only applies when the quest template exists (GameObject.cpp:1658:
@@ -1795,10 +1797,12 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 			buf.WriteU32(tpl[1])
 			_ = s.write(uint16(protocol.OpcodeSMSG_TRIGGER_CINEMATIC), buf.Bytes(), true)
 		}
-		// camera.eventID (data2) informs the GO SmartAI
-		// (GO_EVENT_INFORM, 71, GameObject.cpp:1711-1715); the
-		// event-script start has no Go model.
-		s.server.gameObjectEventInform(ctx, goState.Map, goState.InstanceID, guid, tpl[2], s.playerGUID)
+		// camera.eventID (data2): ScriptsStart on the event
+		// script, then EventInform (GameObject.cpp:1711-1715).
+		if tpl[2] != 0 {
+			s.server.scriptsStart(ctx, goState.Map, goState.InstanceID, scriptsEvent, tpl[2], scriptPlayerObject(s), scriptGameObjectObject(goState))
+			s.server.gameObjectEventInform(ctx, goState.Map, goState.InstanceID, guid, tpl[2], s.playerGUID)
+		}
 
 	case GameObjectTypeSpellCaster:
 		// GameObject::Use GAMEOBJECT_TYPE_SPELLCASTER arm
