@@ -426,6 +426,7 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 	// here; a deferred teleport clears at drain time.
 	s.clearPlayerScriptMoveSlots()
 	s.clearPlayerScriptSplineStamp()
+	s.disableTaxiSpline()
 	oldMap := s.player.Map
 	sameMap := oldMap == mapID
 	// Player::TeleportTo (Player.cpp:1721-1724): a cross-map teleport

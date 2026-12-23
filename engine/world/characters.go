@@ -934,6 +934,9 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	// at placement stage: a groupless player saved in an LFG dungeon map
 	// relocates to homebind here, before dungeon admission or placement.
 	s.relocateLoginLFGDesync(ctx, &state)
+	if err := s.resolveLoginTaxi(ctx, &state); err != nil {
+		return true
+	}
 	s.initialLoginPending = true
 	mapEntry, mapFound, err := s.server.Data.Map(state.Map)
 	if err != nil || !mapFound {
@@ -1423,11 +1426,8 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 			s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_WATER_WALK))
 		}
 	}
-	// Player::LoadFromDB (Player.cpp:17688-17736): a corrupt taxi string fails
-	// the load — the destinations are cleared (the homebind/source-node
-	// relocation runs at load time in C++, before placement; the resume here
-	// runs after placement, so only the stale-path clear is ported and the
-	// relocation leg stays open).
+	// Player::ContinueTaxiFlight; resolveLoginTaxi validated the destinations at
+	// load time.
 	if s.player != nil && s.player.TaxiPath != "" && !s.continueTaxiFlight() {
 		s.player.TaxiPath = ""
 	}
@@ -2209,9 +2209,6 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	// returns early — the revive, corpse-resurrect, instance, mount, zone,
 	// honorless, and pet legs below are all skipped. Entering a battleground
 	// instead ends the flight (FinishTaxiFlight) and continues the leg set.
-	// Go has no movement generator to re-initialize (the client keeps flying
-	// the spline; no SMSG_NEW_WORLD is emitted here), so the arm reduces to
-	// the early return plus the bookkeeping tail every path runs.
 	if s.isInFlight() {
 		if !teleIsBattlegroundOrArena(mapEntry) {
 			s.farTeleportPending = false
@@ -2219,6 +2216,9 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 			s.server.autoBalanceTransferInstance(s, s.farTeleportOriginMap, s.farTeleportOriginInstanceID, s.player.Map, s.player.InstanceID)
 			s.farTeleportOriginMap, s.farTeleportOriginInstanceID = 0, 0
 			s.persistAckPosition()
+			if f := s.currentTaxiFlight(); f != nil {
+				s.launchTaxiFlight(ctx, f, time.Now())
+			}
 			return true
 		}
 		s.finishTaxiFlight()
@@ -2427,7 +2427,9 @@ func (s *session) processDelayedOperations(ctx context.Context) {
 		start, end, faction := s.bgData.TaxiStart, s.bgData.TaxiEnd, s.bgData.TaxiFaction
 		s.bgData.TaxiStart, s.bgData.TaxiEnd, s.bgData.TaxiFaction = 0, 0, 0
 		s.player.TaxiPath = formatTaxiPath(faction, []uint32{start, end})
-		s.continueTaxiFlight()
+		if !s.continueTaxiFlight() {
+			s.player.TaxiPath = ""
+		}
 	}
 	// DELAYED_BG_GROUP_RESTORE (Player.cpp:1942-1944): refresh the
 	// leaver's own group list. Group::SendUpdateToPlayer

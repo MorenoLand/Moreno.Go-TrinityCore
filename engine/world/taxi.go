@@ -7,8 +7,6 @@ import (
 	"math/rand"
 	"strconv"
 	"strings"
-	"sync/atomic"
-	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
@@ -402,10 +400,17 @@ const (
 // ObjectMgr.cpp:1613-1638). A missing template or a template with no valid
 // model yields 0, like the C++ arm.
 func (s *session) taxiMountDisplayID(ctx context.Context, node uint32, allowedAltTeam bool) uint32 {
-	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+	if s == nil || s.player == nil {
 		return 0
 	}
-	entry, err := s.server.Data.TaxiNodeMountEntry(node, s.playerAlliance(), allowedAltTeam)
+	return s.taxiMountDisplayIDForTeam(ctx, node, s.playerAlliance(), allowedAltTeam)
+}
+
+func (s *session) taxiMountDisplayIDForTeam(ctx context.Context, node uint32, alliance, allowedAltTeam bool) uint32 {
+	if s.server == nil || s.server.Data == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
+		return 0
+	}
+	entry, err := s.server.Data.TaxiNodeMountEntry(node, alliance, allowedAltTeam)
 	if err != nil || entry == 0 {
 		return 0
 	}
@@ -672,43 +677,10 @@ func (s *session) continueTaxiFlight() bool {
 	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil {
 		return false
 	}
-	// Player::LoadFromDB (Player.cpp:17685-17694): a login with a saved
-	// taxi string takes the battleground entry point's saved taxi path
-	// first — the HasTaxiPath leg runs instead of
-	// LoadTaxiDestinationsFromString, so a stale pre-BG flight resumes
-	// over the string's newer one. The faction stays 0: PlayerTaxi
-	// defaults m_flightMasterFactionId to 0 (PlayerTaxi.h:33) and the
-	// string load that would set it never runs on this leg, so the
-	// resumed legs take no reputation discount. The pair is deliberately
-	// NOT cleared here: C++ clears it only in ProcessDelayedOperations
-	// (Player.cpp:1937) or at the next BG entry, so a later login with a
-	// fresh taxi string re-resumes this same pair. The delayed-restore
-	// caller clears the pair before calling here, so this cannot
-	// double-apply there.
-	if s.player.TaxiPath != "" && s.bgData.TaxiStart != 0 && s.bgData.TaxiEnd != 0 {
-		s.player.TaxiPath = formatTaxiPath(0, []uint32{s.bgData.TaxiStart, s.bgData.TaxiEnd})
-	}
-	// PlayerTaxi::SaveTaxiDestinationsToString: "faction n0 n1 ..."; the
-	// hop-boundary rewrites keep nodes[0] as the current source, so a relog
-	// resumes the current hop with the remaining chain intact — the C++
-	// LoadTaxiDestinationsFromString + ContinueTaxiFlight pair.
-	nodes := strings.Fields(s.player.TaxiPath)
-	if len(nodes) < 3 {
-		return false
-	}
-	faction, factionErr := strconv.ParseUint(nodes[0], 10, 32)
-	if factionErr != nil {
-		return false
-	}
-	nodeIDs := make([]uint32, 0, len(nodes)-1)
-	for _, token := range nodes[1:] {
-		node, nodeErr := strconv.ParseUint(token, 10, 32)
-		if nodeErr != nil {
-			return false
-		}
-		nodeIDs = append(nodeIDs, uint32(node))
-	}
-	if len(nodeIDs) < 2 {
+	// The hop-boundary rewrites keep the first node as the current source, so a
+	// relog resumes the current hop with the remaining chain intact.
+	faction, nodeIDs, ok := parseTaxiPath(s.player.TaxiPath)
+	if !ok || len(nodeIDs) < 2 {
 		return false
 	}
 	var pathIDs []uint32
@@ -730,58 +702,13 @@ func (s *session) continueTaxiFlight() bool {
 	// FlightPathMovementGenerator::LoadPath recomputes the discount from the
 	// stored flight-master faction template; the current hop was already
 	// charged before the logout, so remaining legs charge on arrival.
-	discount := s.reputationDiscountForFactionTemplate(uint32(faction))
+	discount := s.reputationDiscountForFactionTemplate(faction)
 	points, err := s.server.Data.TaxiPathPoints(pathIDs[0])
 	if err != nil || len(points) == 0 {
 		return false
 	}
-	resumePt := taxiResumeStartNode(points, s.player.Map, s.player.X, s.player.Y, s.player.Z)
-	previousTaxiPath := s.player.TaxiPath
-	if !s.beginTaxiFlight(context.Background(), nodeIDs, pathIDs, hopPrices, discount, uint32(faction), mount, resumePt, false) {
-		s.player.TaxiPath = previousTaxiPath
-	}
-	return true
-}
-
-// taxiSplineIDSource hands out SMSG_MONSTER_MOVE spline ids; the client
-// echoes the id in CMSG_MOVE_SPLINE_DONE so the ack can be matched to the
-// flight segment it closes.
-var taxiSplineIDSource uint32
-
-// taxiHop is one resolved node-pair leg of a taxi flight. It mirrors a
-// FlightPathMovementGenerator::_pointsForPathSwitch entry
-// (FlightPathMovementGenerator.cpp:224): the raw (pre-discount) hop price
-// plus the merged-spline bookkeeping LoadPath builds around it.
-type taxiHop struct {
-	pathID   uint32
-	rawPrice uint64
-	endDist  float64 // cumulative merged-spline distance at this hop's last vertex
-	endPt    int     // merged-point index of this hop's last vertex
-}
-
-// taxiSegment is one map-uniform run of the merged spline: the C++
-// GetPathAtMapEnd() slice (FlightPathMovementGenerator.cpp:184-196). Each
-// segment gets its own client spline; the client acks each with
-// CMSG_MOVE_SPLINE_DONE and the server far-teleports between segments
-// (HandleMoveSplineDoneOpcode, TaxiHandler.cpp:214-233).
-type taxiSegment struct {
-	startPt, endPt int // [startPt, endPt) into taxiFlight.points
-}
-
-// taxiFlight is the live multi-hop flight model: the C++ m_taxi destination
-// deque (nodes) plus the merged FlightPathMovementGenerator path (points).
-type taxiFlight struct {
-	faction   uint32
-	mount     uint32
-	discount  float64
-	nodes     []uint32 // remaining destinations; nodes[0] is the current source
-	hops      []taxiHop
-	points    []wotlk.TaxiSplinePoint
-	cumDist   []float64 // cumDist[i] = flight distance from takeoff to points[i]
-	segments  []taxiSegment
-	splineIDs []uint32
-	segIdx    int
-	hopIdx    int
+	startNode := taxiResumeStartNode(points, s.player.Map, s.player.X, s.player.Y, s.player.Z)
+	return s.beginTaxiFlight(context.Background(), nodeIDs, pathIDs, hopPrices, discount, faction, mount, startNode, false)
 }
 
 // taxiDiscountedLeg mirrors the per-leg ceil in
@@ -801,71 +728,6 @@ func formatTaxiPath(faction uint32, nodes []uint32) string {
 	}
 	sb.WriteByte(' ')
 	return sb.String()
-}
-
-// mergeTaxiHopPoints concatenates each hop's TaxiPathNode vertices into one
-// spline — the Go twin of FlightPathMovementGenerator::LoadPath's merged
-// _path (FlightPathMovementGenerator.cpp:196-222). LoadPath shortens the
-// merged path with a 40-yard (X/Y, same-map) proximity rule; the observable
-// effect at hop joints is that the shared flightmaster node collapses to a
-// single vertex, which the dedup below reproduces. It also returns each
-// hop's end vertex index (the _pointsForPathSwitch PathIndex) and the
-// cumulative flight distance at every vertex for arrival timing.
-func mergeTaxiHopPoints(store *wotlk.Store, pathIDs []uint32, startX, startY, startZ float32) ([]wotlk.TaxiSplinePoint, []int, []float64, bool) {
-	var points []wotlk.TaxiSplinePoint
-	endPts := make([]int, 0, len(pathIDs))
-	for i, pathID := range pathIDs {
-		pts, err := store.TaxiPathPoints(pathID)
-		if err != nil || len(pts) == 0 {
-			return nil, nil, nil, false
-		}
-		start := 0
-		if i > 0 && len(points) > 0 {
-			tail := points[len(points)-1]
-			for start < len(pts)-1 {
-				dx := pts[start].X - tail.X
-				dy := pts[start].Y - tail.Y
-				if pts[start].MapID != tail.MapID || dx*dx+dy*dy > 40*40 {
-					break
-				}
-				start++
-			}
-		}
-		points = append(points, pts[start:]...)
-		endPts = append(endPts, len(points)-1)
-	}
-	cumDist := make([]float64, len(points))
-	prevX, prevY, prevZ := startX, startY, startZ
-	for i, p := range points {
-		dx := float64(p.X - prevX)
-		dy := float64(p.Y - prevY)
-		dz := float64(p.Z - prevZ)
-		d := math.Sqrt(dx*dx + dy*dy + dz*dz)
-		if i == 0 {
-			cumDist[0] = d
-		} else {
-			cumDist[i] = cumDist[i-1] + d
-		}
-		prevX, prevY, prevZ = p.X, p.Y, p.Z
-	}
-	return points, endPts, cumDist, true
-}
-
-// validTaxiFlight reports whether f is still the session's live flight.
-func (s *session) validTaxiFlight(f *taxiFlight) bool {
-	s.taxiMu.Lock()
-	defer s.taxiMu.Unlock()
-	return f != nil && s.taxiFlight == f && s.inFlight && s.player != nil
-}
-
-// currentTaxiFlight returns the live flight, if any.
-func (s *session) currentTaxiFlight() *taxiFlight {
-	s.taxiMu.Lock()
-	defer s.taxiMu.Unlock()
-	if !s.inFlight {
-		return nil
-	}
-	return s.taxiFlight
 }
 
 // chargeTaxiLegAmount deducts one hop's price: the C++ ModifyMoney(-cost)
@@ -905,13 +767,6 @@ func (s *session) instantTaxiFlight(ctx context.Context, nodes []uint32, totalCo
 	s.teleportTo(uint32(lastNode.ContinentID), lastNode.X, lastNode.Y, lastNode.Z, s.player.Orientation)
 }
 
-// beginTaxiFlight starts (or resumes) a multi-hop taxi flight: the Go twin of
-// Player::ActivateTaxiPathTo's DO FLIGHT arm plus
-// FlightPathMovementGenerator::LoadPath/DoReset. nodes[0] is the current
-// source; prices[i] is the raw hop price for nodes[i]->nodes[i+1]. resumePt
-// trims that many merged vertices (Player::ContinueTaxiFlight's startNode
-// search); chargeFirstHop mirrors the departure firstcost deduction (false
-// on the ContinueTaxiFlight path, whose current hop was already charged).
 // isTaxiMounted reads the taxiMounted latch under taxiMu.
 func (s *session) isTaxiMounted() bool {
 	if s == nil {
@@ -1127,420 +982,6 @@ func (s *session) taxiDismount() {
 	s.playerDismount()
 }
 
-func (s *session) beginTaxiFlight(ctx context.Context, nodes []uint32, pathIDs []uint32, prices []uint64, discount float64, faction, mount uint32, resumePt int, chargeFirstHop bool) bool {
-	if s == nil || s.player == nil || s.server == nil || s.server.Data == nil || len(nodes) < 2 || len(pathIDs) != len(nodes)-1 || len(prices) != len(pathIDs) {
-		return false
-	}
-	points, endPts, cumDist, ok := mergeTaxiHopPoints(s.server.Data, pathIDs, s.player.X, s.player.Y, s.player.Z)
-	if !ok || len(points) == 0 {
-		return false
-	}
-	if resumePt > 0 {
-		if resumePt >= len(points) || resumePt > endPts[0] {
-			return false
-		}
-		points = points[resumePt:]
-		for i := range endPts {
-			endPts[i] -= resumePt
-		}
-		rebased := make([]float64, len(cumDist)-resumePt)
-		for i := range rebased {
-			rebased[i] = cumDist[resumePt+i] - cumDist[resumePt]
-		}
-		cumDist = rebased
-	}
-	var segments []taxiSegment
-	segStart := 0
-	for i := 1; i < len(points); i++ {
-		if points[i].MapID != points[i-1].MapID {
-			segments = append(segments, taxiSegment{segStart, i})
-			segStart = i
-		}
-	}
-	segments = append(segments, taxiSegment{segStart, len(points)})
-	f := &taxiFlight{
-		faction:   faction,
-		mount:     mount,
-		discount:  discount,
-		nodes:     append([]uint32(nil), nodes...),
-		points:    points,
-		cumDist:   cumDist,
-		segments:  segments,
-		splineIDs: make([]uint32, len(segments)),
-	}
-	f.hops = make([]taxiHop, len(pathIDs))
-	for i := range pathIDs {
-		f.hops[i] = taxiHop{pathID: pathIDs[i], rawPrice: prices[i], endPt: endPts[i], endDist: cumDist[endPts[i]]}
-	}
-	s.taxiMu.Lock()
-	s.taxiFlight = f
-	s.inFlight = true
-	s.taxiMu.Unlock()
-	// Unit::Mount legs (SendDoFlight, TaxiHandler.cpp:115-125 ->
-	// Unit::Mount, Unit.cpp:8310-8362), run once at flight start
-	// (and on login resume, where C++ ContinueTaxiFlight re-runs
-	// SendDoFlight, Player.cpp:21768): display + UNIT_FLAG_MOUNT
-	// via sendPlayerMountUpdate (the taxiMounted latch keeps the
-	// flag while the flight runs), the pet temp-unsummon, the
-	// charmed-NPC stun, and the MOUNT-interrupt strip. The vehicle
-	// leg is vacuous (SendDoFlight mounts with no VehicleId) and the
-	// arena pet-stun leg is vacuous too (no taxi starts in an
-	// arena); the feign-death strip already ran at activation
-	// (removeFakeDeath). A zero mount skips the whole leg, like
-	// C++'s `if (mountDisplayId)` gate.
-	if mount != 0 {
-		s.setTaxiMounted(true)
-		s.playerMount(ctx, mount)
-	}
-	// FlightPathMovementGenerator::DoReset (FlightPathMovementGenerator.cpp:74):
-	// taking off combat-stops the owner with pets (includingCast=false
-	// default — no cast interrupt, only the attack stop + out-of-combat flag
-	// + pet stop). Runs after the mount leg, as in C++ (SendDoFlight mounts
-	// first, the generator resets on activation). A temp-unsummoned pet above
-	// makes the pet leg a no-op when mounted; with no mount it still applies.
-	s.combatStopWithPets(ctx, false)
-	// FlightPathMovementGenerator::DoReset (FlightPathMovementGenerator.cpp:74-75):
-	// taking off sets REMOVE_CLIENT_CONTROL | TAXI_FLIGHT, after the combat
-	// stop above — the interrupt and natural-arrival legs clear them
-	// (DoFinalize :159, CleanupAfterTaxiFlight Player.cpp:21713-21718).
-	// The activation gates read REMOVE_CLIENT_CONTROL for the
-	// possessed/mind-controlled drop (Player.cpp:21527-21528), so a
-	// flying player now trips them like C++.
-	s.player.UnitFlags |= unitFlagRemoveClientControl | unitFlagTaxiFlight
-	s.sendPlayerUpdate()
-	if chargeFirstHop {
-		// Player::ActivateTaxiPathTo (Player.cpp:21668): the first leg is
-		// deducted at departure; later legs on hop arrival.
-		s.chargeTaxiLegAmount(ctx, taxiDiscountedLeg(prices[0], discount))
-	}
-	return s.sendTaxiSegment(f, 0)
-}
-
-// sendTaxiSegment flies one map-uniform segment: the SMSG_MONSTER_MOVE for
-// the C++ DoReset spline slice (FlightPathMovementGenerator.cpp:93-114).
-// It pins the server position to the segment end and schedules the hop
-// arrival timers inside the segment plus the segment-end timer.
-func (s *session) sendTaxiSegment(f *taxiFlight, segIdx int) bool {
-	s.taxiMu.Lock()
-	live := s.taxiFlight == f && s.inFlight && s.player != nil && f.segIdx == segIdx && segIdx < len(f.segments)
-	hopIdx := f.hopIdx
-	s.taxiMu.Unlock()
-	if !live {
-		return false
-	}
-	seg := f.segments[segIdx]
-	pts := f.points[seg.startPt:seg.endPt]
-	if len(pts) == 0 {
-		return false
-	}
-	if f.mount != 0 {
-		s.player.MountDisplayID = f.mount
-		s.sendPlayerMountUpdate()
-	}
-	splineID := atomic.AddUint32(&taxiSplineIDSource, 1)
-	s.taxiMu.Lock()
-	f.splineIDs[segIdx] = splineID
-	s.taxiMu.Unlock()
-	// The server segment timer uses the packet duration (the
-	// Catmull-Rom arc length at PLAYER_FLIGHT_SPEED), so the server
-	// and the client agree on when the leg lands; the hop delays
-	// below stay chord-proportioned fractions of it.
-	segDuration := time.Duration(s.sendTaxiMonsterMove(pts, splineID)) * time.Millisecond
-	last := pts[len(pts)-1]
-	s.player.X, s.player.Y, s.player.Z = last.X, last.Y, last.Z
-	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		_, _ = s.server.CharactersStore.DB.ExecContext(context.Background(),
-			"UPDATE characters SET map = ?, position_x = ?, position_y = ?, position_z = ? WHERE guid = ?",
-			s.player.Map, last.X, last.Y, last.Z, s.playerGUID)
-	}
-	segBase := 0.0
-	if seg.startPt > 0 {
-		segBase = f.cumDist[seg.startPt]
-	}
-	segDist := f.cumDist[seg.endPt-1] - segBase
-	if segDist <= 0 {
-		segDist = 1
-	}
-	if segDuration < time.Millisecond {
-		segDuration = time.Millisecond
-	}
-	for h := hopIdx; h < len(f.hops); h++ {
-		endPt := f.hops[h].endPt
-		if endPt < seg.startPt || endPt >= seg.endPt-1 {
-			continue
-		}
-		delay := time.Duration((f.cumDist[endPt] - segBase) / segDist * float64(segDuration))
-		hop, sg := h, segIdx
-		time.AfterFunc(delay, func() { s.onTaxiHopArrival(f, sg, hop) })
-	}
-	sg := segIdx
-	time.AfterFunc(segDuration, func() { s.onTaxiSegmentEnd(f, sg) })
-	return true
-}
-
-// taxiFlightSpeed is PLAYER_FLIGHT_SPEED
-// (FlightPathMovementGenerator.cpp:31): the velocity of a taxi flight
-// spline (init.SetVelocity, :96), launched with SetFly so the Launch
-// client speed cap (50, MoveSplineInit.cpp:123) never binds. The
-// client scales the spline by the provided duration, so the packet
-// duration and the server segment timer below must divide by the same
-// speed.
-const taxiFlightSpeed = 32.0
-
-// taxiCatmullRomArcLength is SplineBase::SegLengthCatmullRom
-// (Spline.cpp:158-176) summed over a control list: each segment is
-// sampled at t = 1/3, 2/3, 1 (STEPS_PER_SEGMENT = 3, Spline.h:59)
-// along the Catmull-Rom curve through the segment's 4-point window,
-// and the chord lengths between successive samples are summed. The
-// window's virtual first point is controls[0] stepped back one yard
-// along the initial orientation (InitCatmullRom, Spline.cpp:237-262,
-// non-cyclic arm) and the virtual last point duplicates the final
-// control, exactly like C++. The taxi flight is one C++ spline over
-// the whole path (FlightPathMovementGenerator.cpp:85-100); Go sends
-// it per segment, so the window restarts at each segment boundary —
-// an approximation the client shares, since its spline is built
-// from the packet's points alone.
-func taxiCatmullRomArcLength(controls [][3]float64, initialOrientation float64) float64 {
-	n := len(controls)
-	if n < 2 {
-		return 0
-	}
-	total := float64(0)
-	for i := 0; i < n-1; i++ {
-		var p0, p3 [3]float64
-		if i == 0 {
-			p0 = [3]float64{
-				controls[0][0] - float64(math.Cos(initialOrientation)),
-				controls[0][1] - float64(math.Sin(initialOrientation)),
-				controls[0][2],
-			}
-		} else {
-			p0 = controls[i-1]
-		}
-		p1 := controls[i]
-		p2 := controls[i+1]
-		if i+2 < n {
-			p3 = controls[i+2]
-		} else {
-			p3 = controls[n-1]
-		}
-		cur := p1
-		for step := 1; step <= 3; step++ {
-			t := float64(step) / 3
-			t2, t3 := t*t, t*t*t
-			// s_catmullRomCoeffs (Spline.cpp:60-64) rows, folded:
-			// w0 = -0.5t^3 + t^2 - 0.5t, w1 = 1.5t^3 - 2.5t^2 + 1,
-			// w2 = -1.5t^3 + 2t^2 + 0.5t, w3 = 0.5t^3 - 0.5t^2.
-			w0 := -0.5*t3 + t2 - 0.5*t
-			w1 := 1.5*t3 - 2.5*t2 + 1
-			w2 := -1.5*t3 + 2*t2 + 0.5*t
-			w3 := 0.5*t3 - 0.5*t2
-			next := [3]float64{
-				w0*p0[0] + w1*p1[0] + w2*p2[0] + w3*p3[0],
-				w0*p0[1] + w1*p1[1] + w2*p2[1] + w3*p3[1],
-				w0*p0[2] + w1*p1[2] + w2*p2[2] + w3*p3[2],
-			}
-			dx, dy, dz := next[0]-cur[0], next[1]-cur[1], next[2]-cur[2]
-			total += math.Sqrt(dx*dx + dy*dy + dz*dz)
-			cur = next
-		}
-	}
-	return total
-}
-
-// sendTaxiMonsterMove broadcasts one flight spline: SMSG_MONSTER_MOVE with
-// Flying | Catmullrom (MoveSplineFlag), the C++ SendDoFlight/MoveTaxiFlight
-// spline launch (TaxiHandler.cpp:115-125, MotionMaster.cpp:983-1005).
-// It returns the packet duration in milliseconds.
-func (s *session) sendTaxiMonsterMove(pts []wotlk.TaxiSplinePoint, splineID uint32) uint32 {
-	packet := protocol.NewBuffer(32 + len(pts)*12)
-	packet.WritePackedGUID(s.playerGUID)
-	packet.WriteU8(0) // MOVEMENTFLAG2_UNK7
-	packet.WriteF32(s.player.X)
-	packet.WriteF32(s.player.Y)
-	packet.WriteF32(s.player.Z)
-	packet.WriteU32(splineID)
-	packet.WriteU8(0)           // MonsterMoveNormal
-	packet.WriteU32(0x00042000) // Flying | Catmullrom
-	// The duration is the C++ spline duration at PLAYER_FLIGHT_SPEED:
-	// the Catmull-Rom arc length over the starting vertex plus the
-	// segment points (FlightPathMovementGenerator.cpp:85-100,
-	// Spline.cpp:158-176), not the chord sum. The client scales the
-	// spline by the provided duration. The floor is MoveSpline's
-	// minimal_duration, 1 ms (MoveSpline.cpp:104-109,145-149) — the
-	// old 500 ms floor had no C++ twin.
-	controls := make([][3]float64, 0, len(pts)+1)
-	controls = append(controls, [3]float64{float64(s.player.X), float64(s.player.Y), float64(s.player.Z)})
-	for _, point := range pts {
-		controls = append(controls, [3]float64{float64(point.X), float64(point.Y), float64(point.Z)})
-	}
-	duration := uint32((taxiCatmullRomArcLength(controls, float64(s.player.Orientation)) / taxiFlightSpeed) * 1000)
-	if duration < 1 {
-		duration = 1
-	}
-	packet.WriteU32(duration)
-	packet.WriteU32(uint32(len(pts)))
-	for _, point := range pts {
-		packet.WriteF32(point.X)
-		packet.WriteF32(point.Y)
-		packet.WriteF32(point.Z)
-	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_MONSTER_MOVE), packet.Bytes(), true)
-	return duration
-}
-
-// onTaxiHopArrival fires when the flight reaches a hop's last vertex: the Go
-// twin of the DoUpdate path-switch pop (FlightPathMovementGenerator.cpp:117-128)
-// — NextTaxiDestination advances the deque and the next leg's price is deducted.
-func (s *session) onTaxiHopArrival(f *taxiFlight, segIdx, hop int) {
-	s.taxiMu.Lock()
-	if s.taxiFlight != f || !s.inFlight || s.player == nil || f.segIdx != segIdx || f.hopIdx != hop || hop+1 >= len(f.hops) {
-		s.taxiMu.Unlock()
-		return
-	}
-	next := hop + 1
-	f.hopIdx = next
-	if len(f.nodes) > 1 {
-		f.nodes = f.nodes[1:]
-	}
-	s.player.TaxiPath = formatTaxiPath(f.faction, f.nodes)
-	cost := taxiDiscountedLeg(f.hops[next].rawPrice, f.discount)
-	s.taxiMu.Unlock()
-	s.chargeTaxiLegAmount(context.Background(), cost)
-	s.debug("taxi hop arrival", "account", s.accountName, "hop", next, "cost", cost)
-}
-
-// popTaxiHop completes the current hop when the segment-end handler catches
-// a boundary the arrival timer missed: same NextTaxiDestination + charge as
-// onTaxiHopArrival. It never pops the final hop — the final leg was charged
-// at its start boundary and nothing follows it.
-func (s *session) popTaxiHop(f *taxiFlight) bool {
-	s.taxiMu.Lock()
-	if s.taxiFlight != f || !s.inFlight || s.player == nil || f.hopIdx >= len(f.hops)-1 {
-		s.taxiMu.Unlock()
-		return false
-	}
-	next := f.hopIdx + 1
-	f.hopIdx = next
-	if len(f.nodes) > 1 {
-		f.nodes = f.nodes[1:]
-	}
-	s.player.TaxiPath = formatTaxiPath(f.faction, f.nodes)
-	cost := taxiDiscountedLeg(f.hops[next].rawPrice, f.discount)
-	s.taxiMu.Unlock()
-	s.chargeTaxiLegAmount(context.Background(), cost)
-	return true
-}
-
-// onTaxiSegmentEnd runs when a segment's spline completes — driven by the
-// segment timer or the client's CMSG_MOVE_SPLINE_DONE, whichever wins the
-// race (the loser sees the claimed segIdx and drops out). It completes hops
-// ending at the boundary, then either far-teleports onto the next segment
-// (HandleMoveSplineDoneOpcode's far-teleport arm, TaxiHandler.cpp:214-233)
-// or runs the final arrival.
-func (s *session) onTaxiSegmentEnd(f *taxiFlight, segIdx int) {
-	s.taxiMu.Lock()
-	if s.taxiFlight != f || !s.inFlight || f.segIdx != segIdx || segIdx >= len(f.segments) {
-		s.taxiMu.Unlock()
-		return
-	}
-	f.segIdx++ // claim the transition; concurrent losers see the mismatch
-	seg := f.segments[segIdx]
-	s.taxiMu.Unlock()
-	for {
-		s.taxiMu.Lock()
-		more := f.hopIdx < len(f.hops)-1 && f.hops[f.hopIdx].endPt < seg.endPt
-		s.taxiMu.Unlock()
-		if !more || !s.popTaxiHop(f) {
-			break
-		}
-	}
-	if segIdx == len(f.segments)-1 {
-		s.finishTaxiArrival(f)
-		return
-	}
-	// The flight may have been interrupted while the hops were settling;
-	// never teleport a dead flight.
-	s.taxiMu.Lock()
-	alive := s.taxiFlight == f && s.inFlight
-	s.taxiMu.Unlock()
-	if !alive {
-		return
-	}
-	// Far-teleport arm: the next segment is on another map. C++ teleports to
-	// the first node past the map boundary (SetCurrentNodeAfterTeleport +
-	// SkipCurrentNode, then TeleportTo to the destination continent); the
-	// new spline is what carries the client onward.
-	nextSeg := f.segments[segIdx+1]
-	pt := f.points[nextSeg.startPt]
-	if s.player != nil {
-		s.player.Map = uint32(pt.MapID)
-		s.player.InstanceID = 0
-		s.player.X, s.player.Y, s.player.Z = pt.X, pt.Y, pt.Z
-		s.updateZoneAndArea(context.Background(), true)
-	}
-	s.debug("taxi far teleport", "account", s.accountName, "map", pt.MapID, "x", pt.X, "y", pt.Y, "z", pt.Z)
-	s.sendTaxiSegment(f, segIdx+1)
-}
-
-// finishTaxiArrival runs the final-arrival arms:
-// FlightPathMovementGenerator::DoFinalize (FlightPathMovementGenerator.cpp:154-178:
-// dismount, benchmark clear) plus the HandleMoveSplineDoneOpcode final arm
-// (TaxiHandler.cpp:236-247: fall info reset, hostile-zone Honorless Target).
-func (s *session) finishTaxiArrival(f *taxiFlight) {
-	s.taxiMu.Lock()
-	if s.taxiFlight != f {
-		s.taxiMu.Unlock()
-		return
-	}
-	// FlightPathMovementGenerator::DoFinalize reads the destination
-	// before clearing it: the final node is the last entry of the
-	// remaining destinations (hop pops slice from the front, and the
-	// final hop is never popped — popTaxiHop / onTaxiHopArrival).
-	dest := uint32(0)
-	if len(f.nodes) > 0 {
-		dest = f.nodes[len(f.nodes)-1]
-	}
-	s.taxiFlight = nil
-	s.inFlight = false
-	s.taxiMu.Unlock()
-	if s.player == nil {
-		return
-	}
-	s.player.TaxiPath = ""
-	// HandleMoveSplineDoneOpcode (TaxiHandler.cpp:241-247): on taxi arrival
-	// the fall info resets and a hostile-zone landing earns Honorless Target
-	// (2479, triggered). The zone state refreshes here because Go pins the
-	// arrival position at flight start and the client sends no movement
-	// mid-flight, so s.pvpHostile would otherwise be stale from the
-	// departure zone.
-	s.updateZoneAndArea(context.Background(), true)
-	s.lastFallZ, s.lastFallTime = s.player.Z, 0
-	if s.pvpHostile {
-		s.castSpellDirect(context.Background(), 2479, s.playerGUID)
-	}
-	s.taxiDismount()
-	s.clearTaxiFlightFlags()
-	s.clearTaxiBenchmarkMode()
-	// FlightPathMovementGenerator::DoFinalize
-	// (FlightPathMovementGenerator.cpp:164-175): on natural arrival the
-	// player teleports to the destination taxi node exactly — the
-	// spline's last point is near but not on it — with fall info reset
-	// to the node Z. The interrupt path already carries this leg
-	// (MoveClear, lua_player.go:5942-5960, via endTaxiFlight's
-	// destination capture); only the natural-arrival path lacked it.
-	if dest != 0 && s.server != nil && s.server.Data != nil {
-		if node, found, err := s.server.Data.TaxiNode(dest); err == nil && found {
-			ori := s.player.Orientation
-			if s.validTrinityMapLocation(uint32(node.ContinentID), node.X, node.Y, node.Z, ori) {
-				if s.teleportTo(uint32(node.ContinentID), node.X, node.Y, node.Z, ori) {
-					s.lastFallZ, s.lastFallTime = node.Z, 0
-				}
-			}
-		}
-	}
-}
-
 // isInFlight mirrors Unit::IsInFlight (UNIT_STATE_IN_FLIGHT).
 func (s *session) isInFlight() bool {
 	return s.inFlight
@@ -1575,42 +1016,10 @@ func (s *session) clearTaxiBenchmarkMode() {
 }
 
 // finishTaxiFlight mirrors Player::FinishTaxiFlight: it interrupts the
-// flight (teleports, BG entry, logout, ...). Pending hop/segment timers die
-// on the flight-pointer check.
+// flight (teleports, BG entry, ...). DoFinalize's teleport to the current
+// destination is left out: every caller relocates the player itself.
 func (s *session) finishTaxiFlight() {
 	s.endTaxiFlight()
-}
-
-// endTaxiFlight is finishTaxiFlight plus the FlightPathMovementGenerator::
-// DoFinalize destination capture (FlightPathMovementGenerator.cpp:150-176):
-// the destination id is read BEFORE the flight is dropped, because
-// DoFinalize captures GetTaxiDestination first and clears the destinations
-// second (PlayerTaxi.h:66: m_TaxiDestinations[1] while size >= 2, i.e. the
-// current leg's destination — Go's taxiFlight.nodes[1] on the same
-// pop-on-hop-arrival layout). Capturing under the same lock that nils the
-// flight keeps a hop-arrival timer from advancing the nodes between the
-// capture and the drop. No flight, or fewer than 2 nodes left, reports
-// ok=false, matching C++'s 0 id whose node lookup fails; the flight is
-// still ended in both cases.
-func (s *session) endTaxiFlight() (uint32, bool) {
-	s.taxiMu.Lock()
-	var dest uint32
-	ok := false
-	if s.inFlight && s.taxiFlight != nil && len(s.taxiFlight.nodes) >= 2 {
-		dest, ok = s.taxiFlight.nodes[1], true
-	}
-	wasInFlight := s.inFlight
-	s.taxiFlight = nil
-	s.inFlight = false
-	s.taxiMu.Unlock()
-	if !wasInFlight || s.player == nil {
-		return 0, false
-	}
-	s.player.TaxiPath = ""
-	s.taxiDismount()
-	s.clearTaxiFlightFlags()
-	s.clearTaxiBenchmarkMode()
-	return dest, ok
 }
 
 // initTaxiNodesForLevel mirrors PlayerTaxi::InitTaxiNodesForLevel for the

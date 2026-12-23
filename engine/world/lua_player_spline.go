@@ -1,6 +1,7 @@
 package world
 
 import (
+	"context"
 	"math"
 	"math/rand"
 	"time"
@@ -387,6 +388,7 @@ func (s *session) stepPlayerScriptMovement(now time.Time) {
 		return
 	}
 	s.updatePlayerSplinePosition(now)
+	s.stepTaxiFlight(context.Background(), now)
 	if s.player.Health == 0 {
 		s.clearPlayerScriptMoveSlots()
 		if s.clearPlayerControlSlot() {

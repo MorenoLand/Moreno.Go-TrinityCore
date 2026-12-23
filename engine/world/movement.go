@@ -632,8 +632,7 @@ func (s *session) handleMovement(ctx context.Context, opcode uint32, payload []b
 	}
 	// MovementHandler.cpp:294-298 — movement packets are dropped while the
 	// mover's spline is not finalized. In Go that state is a taxi flight
-	// (the arrival position is pinned at flight start and the flight spline
-	// is server-driven), so mid-flight client movement is dropped like C++
+	// (the flight spline is server-driven), so mid-flight client movement is dropped like C++
 	// drops it — never applied, never rebroadcast. The script-spline half
 	// of the same gate is the next check below. MovementHandler.cpp:269
 	// gates the teleport-pending drop on plrMover (plrMover &&
@@ -2848,29 +2847,31 @@ func (s *session) handleMoveSplineDone(ctx context.Context, payload []byte) bool
 	_, _ = b.ReadPackedGUID()
 	// HandleMoveSplineDoneOpcode (TaxiHandler.cpp:201-247) reads the movement
 	// info and the spline id only to advance the packet — the acked position
-	// is never applied. Go pins the arrival position when the flight starts
-	// (taxi.go), so applying the client-reported coordinates here would let a
-	// forged SPLINE_DONE teleport the player.
+	// is never applied.
 	_, _ = readMovementInfo(b)
-	splineID, _ := b.ReadU32()
-	// TaxiHandler.cpp:201-247: in a taxi flight the client acks each map
-	// segment's spline. A segment ack runs the same transition as the segment
-	// timer — the far-teleport arm (:214-233) when more segments remain, the
-	// final-arrival arm (:236-247) on the last one — and whichever wins the
-	// race claims the transition; the loser drops out. A stale ack for an
-	// already-advanced segment matches no live spline id and is ignored.
-	if f := s.currentTaxiFlight(); f != nil {
-		s.taxiMu.Lock()
-		match := f.segIdx < len(f.splineIDs) && f.splineIDs[f.segIdx] == splineID
-		segIdx := f.segIdx
-		s.taxiMu.Unlock()
-		if match {
-			s.onTaxiSegmentEnd(f, segIdx)
+	_, _ = b.ReadU32()
+	f := s.currentTaxiFlight()
+	if f == nil {
+		if s.inFlight {
+			s.finishTaxiFlight()
 		}
 		return true
 	}
-	if s.inFlight {
+	s.taxiMu.Lock()
+	remaining := len(f.nodes)
+	s.taxiMu.Unlock()
+	if remaining >= 2 {
+		s.switchTaxiFlightMap(f)
+		return true
+	}
+	// Only the final destination is left: CleanupAfterTaxiFlight, the fall
+	// reset and Honorless Target in a hostile zone (TaxiHandler.cpp:241-247).
+	if remaining == 1 {
 		s.finishTaxiFlight()
+		s.lastFallZ, s.lastFallTime = s.player.Z, 0
+		if s.pvpHostile {
+			s.castSpellDirect(ctx, 2479, s.playerGUID)
+		}
 	}
 	return true
 }

@@ -1690,8 +1690,9 @@ func (s *session) handleBattlefieldPort(ctx context.Context, payload []byte) boo
 			s.spawnCorpseBones(ctx)
 		}
 
-		// Stop taxi flight at port (BattleGroundHandler.cpp:465-466).
-		s.finishTaxiFlight()
+		// Stop taxi flight at port (BattleGroundHandler.cpp:465-466),
+		// landing at the current destination: no port follows here.
+		s.finishTaxiArrival(s.currentTaxiFlight())
 
 		// The invite fire in simulateBGQueueInvite/simulateArenaQueueInvite is
 		// the sole recording point for BattlegroundQueue::PlayerInvitedToBGUpdateAverageWaitTime

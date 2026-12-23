@@ -6384,6 +6384,11 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			position[index] = value
 		}
+		if s.isInFlight() {
+			s.finishTaxiFlight()
+		} else {
+			s.saveRecallPosition()
+		}
 		state.Map, state.X, state.Y, state.Z, state.Orientation = mapID, position[0], position[1], position[2], normalizeOrientation(position[3])
 		packet := protocol.NewBuffer(20)
 		packet.WriteU32(state.Map)
