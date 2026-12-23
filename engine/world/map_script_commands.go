@@ -4,7 +4,6 @@ import (
 	"context"
 	"log"
 	"math"
-	"math/rand"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
@@ -601,17 +600,10 @@ func (s *Server) creatureMoveIdle(motion *creatureMotion) {
 	}
 }
 
-// creatureMoveRandom is MotionMaster::MoveRandom: wandering restarts around the current position (RandomMovementGenerator.cpp:72-93), distance 0 keeping the creature's own radius.
+// creatureMoveRandom is MotionMaster::MoveRandom (MotionMaster.cpp:575-582): wandering starts over around wherever the default slot next takes hold, distance 0 using the creature's own radius.
 func (s *Server) creatureMoveRandom(motion *creatureMotion, distance float64) {
 	s.creatureMoveIdle(motion)
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
-	now := time.Now()
-	if distance != 0 {
-		motion.Wander = distance
-	}
-	motion.WanderRefX, motion.WanderRefY, motion.WanderRefZ = creatureSplinePosition(motion, now)
-	motion.WanderSteps = 2 + rand.Intn(9)
-	motion.WaitUntil = now
-	motion.MoveType = 1
+	motion.MoveType, motion.WanderRadius, motion.WanderActive = 1, distance, false
 }

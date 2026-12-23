@@ -8,7 +8,7 @@ import (
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 )
 
-// supersedeCreatureNormalLocked is the same-priority arm of MotionMaster::DirectAdd (MotionMaster.cpp:1178-1185): a new NORMAL generator finalizes the running home, rotate or assistance-distract generator without informing, and a replaced home generator drops UNIT_STATE_EVADE. The caller holds motionMu.
+// supersedeCreatureNormalLocked is the same-priority arm of MotionMaster::DirectAdd (MotionMaster.cpp:1178-1185): a new NORMAL generator finalizes the running home, rotate, spline-chain or assistance-distract generator without informing, and a replaced home generator drops UNIT_STATE_EVADE. The caller holds motionMu.
 func supersedeCreatureNormalLocked(motion *creatureMotion) {
 	flying, pending := motion.Moving && motion.ScriptMoveType == movementGeneratorHome, motion.PendingScriptMove && motion.PendingScriptMoveType == movementGeneratorHome
 	if flying || pending {
@@ -20,7 +20,7 @@ func supersedeCreatureNormalLocked(motion *creatureMotion) {
 	if pending {
 		clearPendingScriptMove(motion)
 	}
-	motion.RotateUntil = time.Time{}
+	motion.RotateUntil, motion.SplineChain = time.Time{}, nil
 	if motion.DistractedFromAssist {
 		motion.DistractedUntil, motion.DistractedFromAssist = time.Time{}, false
 	}

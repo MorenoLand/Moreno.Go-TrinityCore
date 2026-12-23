@@ -8029,7 +8029,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// NPC_INFINITE_ADVERSARY whatever spawned them. Returns false
 	// when no such chain exists (the C++ error-and-return), so callers
 	// can fall back; a running chain is superseded by any fresh
-	// non-chain Move* launch or evade and then never informs.
+	// non-chain Move* launch, a new chase or evade and then never
+	// informs, while a fear, distract or jump only holds it.
 	methods["MoveAlongSplineChain"] = func(ctx context.Context, args []any) ([]any, error) {
 		pointID, err := luaUint32Arg(args, 0)
 		if err != nil {
@@ -8090,8 +8091,8 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 	// culling_of_stratholme.cpp:658) and clear it, the C++ scripts'
 	// ResumeInfo.Clear(). Returns false when nothing is stored (the
 	// empty-info error-and-return) or the record finalizes at once.
-	methods["ResumeSplineChain"] = func(ctx context.Context, _ []any) ([]any, error) {
-		return []any{s.resumeSplineChain(ctx, motion, time.Now())}, nil
+	methods["ResumeSplineChain"] = func(_ context.Context, _ []any) ([]any, error) {
+		return []any{s.resumeSplineChain(motion, time.Now())}, nil
 	}
 	// MoveRandom is UnitMethods::MoveRandom (UnitMethods.h:2178-2198) =
 	// MotionMaster::MoveRandom(radius): the default slot wanders around the

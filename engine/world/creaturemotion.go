@@ -133,6 +133,9 @@ type creatureMotion struct {
 	// (RandomMovementGenerator.cpp:DoInitialize): the creature walks
 	// urand(2,10) splines, then pauses urand(4,10) seconds after the last one.
 	WanderSteps int
+	// WanderRadius is _wanderDistance, 0 until DoInitialize takes the creature's own. WanderActive marks the generator running; it restarts around the creature whenever another generator held the slot.
+	WanderRadius float64
+	WanderActive bool
 
 	Faction               uint32
 	FactionKnown          bool   // set by the event-surface SetFaction bridge; gates the sweep re-affirm so a scripted faction survives until respawn (NPCFlagsKnown precedent)
@@ -515,8 +518,7 @@ type creatureMotion struct {
 	// WanderRefX/Y/Z is the RandomMovementGenerator::_reference
 	// (RandomMovementGenerator.cpp:83): the wander centre snapshotted
 	// at DoInitialize, which Home drifts away from on waypoint legs
-	// (Home is rewritten to each launched node). Banked at motion
-	// creation, the spawn position.
+	// (Home is rewritten to each launched node).
 	WanderRefX float32
 	WanderRefY float32
 	WanderRefZ float32
@@ -1844,7 +1846,7 @@ func creatureChaseOwnsSpline(motion *creatureMotion, now time.Time) bool {
 	if motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || now.Before(motion.FleeingUntil) {
 		return false
 	}
-	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorFollow || motion.ScriptMoveType == movementGeneratorFormation || motion.ScriptMoveType == movementGeneratorRandom || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
+	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorFollow || motion.ScriptMoveType == movementGeneratorFormation || motion.ScriptMoveType == movementGeneratorRandom || motion.ScriptMoveType == movementGeneratorSplineChain || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
 }
 
 // creatureControlLeg reports a spline a fear or confuse generator launched.
@@ -1913,11 +1915,20 @@ func capSplineVelocity(velocity, runSpeed float32) float32 {
 // splineDurationMs mirrors MoveSpline's duration computation
 // (MoveSpline.cpp:104-114): CommonInitializer starts the clock at
 // minimal_duration (1ms) and each segment adds trunc(segLength*1000/velocity).
-// Go launches single-segment linear splines, so the duration is
+// A single-segment linear spline therefore lasts
 // 1 + trunc(dist*1000/speed); C++ applies no per-generator floor (a
 // zero-length spline becomes a 1ms spline, MoveSpline.cpp:145-149).
 func splineDurationMs(dist float64, speed float32) uint32 {
 	return 1 + uint32(dist*1000/float64(speed))
+}
+
+// splinePathDurationMs is splineDurationMs over a routed path, truncating after every segment.
+func splinePathDurationMs(path []pathVec, speed float32) uint32 {
+	duration, velocityInv := int32(1), 1000/speed
+	for i := 1; i < len(path); i++ {
+		duration = int32(float32(duration) + path[i].sub(path[i-1]).length()*velocityInv)
+	}
+	return uint32(duration)
 }
 
 // splinePathLength is the summed segment length of a routed path.
@@ -7917,18 +7928,6 @@ func (s *Server) launchCreatureFleeLeg(motion *creatureMotion, targetX, targetY 
 	if s == nil || motion == nil {
 		return false
 	}
-	// MotionMaster::MoveFleeing (MotionMaster.cpp:618-633) Adds a
-	// FleeingMovementGenerator, and Add replaces the active generator —
-	// a live spline-chain run is finalized with it, whether or not this
-	// leg's path succeeds. Nil the chain here, at the flee-leg entry
-	// every caller funnels through (startCreatureFlee, the critter
-	// flee, the mid-flight re-path), so a stale chain cannot fire a
-	// link mid-flee-flight from the step tick's advanceSplineChain arm
-	// — the launchCreatureScriptSplineSpeed non-chain clear twin
-	// (:6139-6140).
-	s.motionMu.Lock()
-	motion.SplineChain = nil
-	s.motionMu.Unlock()
 	// SetTargetLocation (FleeingMovementGenerator.cpp:142-148) stops a
 	// NOT_MOVE owner instead of launching. The aura leg takes auraMu, so
 	// the gate runs outside motionMu.
@@ -8091,10 +8090,10 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 	// UNIT_STATE_NOT_MOVE/casting interruption guards of
 	// SetRandomLocation (:117-123) are the caller's: the section-3
 	// launch gate, and the repathCreatureSpeedPendingIfDue blocked
-	// check for a mid-flight re-path (the LOST_CONTROL leg has no
-	// Go fear/confuse model).
+	// check for a mid-flight re-path; fear and confuse hold the tick
+	// before either.
 	angle := rand.Float64() * 2 * math.Pi
-	dist := rand.Float64() * motion.Wander
+	dist := rand.Float64() * motion.WanderRadius
 	destX, destY, destZ = s.movePositionToFirstCollision(newCreaturePathSource(s, motion), motion.WanderRefX, motion.WanderRefY, motion.WanderRefZ, motion.Orientation, float32(dist), float32(angle))
 	// RandomMovementGenerator::SetRandomLocation
 	// (RandomMovementGenerator.cpp:156-167): the walk/run leg reads the
@@ -8103,7 +8102,7 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 	walk := randomWalk(motion)
 	speed := creatureSplineVelocityExplicit(motion, walk)
 	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-	if !s.hasLineOfSight(motion.Map, fromX, fromY, fromZ, destX, destY, destZ) {
+	if !s.creatureLOSToPoint(motion, fromX, fromY, fromZ, destX, destY, destZ) {
 		motion.WaitUntil = now.Add(200 * time.Millisecond)
 		return false
 	}
@@ -8188,11 +8187,7 @@ func (s *Server) repathCreatureSpeedPendingIfDue(ctx context.Context, motion *cr
 		s.launchCreatureConfusedSpline(motion, now)
 	}
 	// RandomMovementGenerator::DoUpdate (RandomMovementGenerator.cpp:215-216):
-	// the pending flag re-paths while the wander leg is still in flight; a
-	// MoveRandom one-off on a wanderer rides the same arm (MotionMaster::MoveRandom
-	// installs a RandomMovementGenerator, MotionMaster.cpp:575-582) with its pick
-	// centered on WanderRef, the spawn reference, rather than the install position
-	// (the one-off's documented simplification).
+	// the pending flag re-paths while the wander leg is still in flight.
 	if motion.RandomSpeedUpdatePending && motion.MoveType == 1 && motion.ScriptMoveType == movementGeneratorRandom {
 		if s.launchCreatureRandomLeg(ctx, motion, now) {
 			motion.RandomSpeedUpdatePending = false
@@ -8674,7 +8669,7 @@ func (s *Server) launchCreatureScriptSplineSpeed(motion *creatureMotion, destX, 
 		s.motionMu.Unlock()
 		return false
 	}
-	if moveType != movementGeneratorHome && moveType != movementGeneratorRandom {
+	if moveType != movementGeneratorHome && moveType != movementGeneratorRandom && moveType != movementGeneratorSplineChain {
 		supersedeCreatureNormalLocked(motion)
 	}
 	if moveType == movementGeneratorPoint || moveType == movementGeneratorHome {
@@ -9076,7 +9071,7 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	// position (MoveSplineInit.cpp:92).
 	from := pathVec{curX, curY, curZ}
 	points[0] = from
-	duration := splineDurationMs(float64(splinePathLength(points)), speed)
+	duration := splinePathDurationMs(points, speed)
 	oldOrientation := motion.Orientation
 	onVehicle := motion.VehicleGUID != 0
 	motion.X, motion.Y, motion.Z = end.X, end.Y, end.Z
@@ -9916,6 +9911,8 @@ func (s *Server) creatureMovementType(motion *creatureMotion) uint32 {
 		return movementGeneratorAssistHold
 	case now.Before(motion.RotateUntil):
 		return movementGeneratorRotate
+	case motion.SplineChain != nil && !motion.SplineChain.Cyclic:
+		return movementGeneratorSplineChain
 	case motion.PendingScriptMove:
 		return motion.PendingScriptMoveType
 	case motion.ScriptChaseTargetGUID != 0:
@@ -13493,7 +13490,12 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// Point/Home launch dies with the creature instead of retrying
 		// on respawn.
 		clearPendingScriptMove(motion)
+		motion.SplineChain, motion.WanderRadius, motion.WanderActive = nil, 0, false
 		return
+	}
+	// RandomMovementGenerator::DoDeactivate: another generator took over.
+	if motion.WanderActive && (motion.MoveType != 1 || motion.FormationActive || motion.FormationIdle || !defaultReplaceActive(motion)) {
+		motion.WanderActive = false
 	}
 	// SmartAI::UpdateAI (SmartAI.cpp:284-303) runs GetScript()->OnUpdate
 	// (SmartScript.cpp:3676) every tick; the SmartAI engine (smart_ai.go)
@@ -13987,6 +13989,10 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if controlBlocked && motion.Confused && motion.WaitUntil.After(now) {
 		motion.WaitUntil = motion.WaitUntil.Add(100 * time.Millisecond)
 	}
+	// RandomMovementGenerator::DoUpdate (RandomMovementGenerator.cpp:204-210): a blocked owner stops where it is and picks a new point once its timer passes.
+	if motion.Moving && !chaseSpline && motion.ScriptMoveType == movementGeneratorRandom && s.creatureNotMove(motion, now) {
+		s.stopCreatureSpline(motion)
+	}
 	// Another generator above the DEFAULT-slot formation resets its timer on resume.
 	if motion.FormationActive && (motion.InCombat || motion.Evading || motion.ScriptFollowTargetGUID != 0 || (motion.Moving && motion.ScriptMoveType != movementGeneratorFormation)) {
 		motion.FormationNextCheck = time.Time{}
@@ -14023,7 +14029,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			// run advances here too — the early return below must
 			// not starve a link whose wait expired in flight.
 			if motion.SplineChain != nil {
-				s.advanceSplineChain(ctx, motion, now)
+				s.stepSplineChain(ctx, motion, now)
 			}
 			// Unit::UpdateSplineMovement (Unit.cpp:505-535): the
 			// cyclic-spline 5s SMSG_FLIGHT_SPLINE_SYNC arm rides
@@ -14087,7 +14093,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// chase spline-finalize inform and the follow
 		// out-of-range finalize inform (see the cases above).
 		scriptSpline := motion.ScriptMoveType != 0
-		chainSpline := motion.ScriptMoveType == movementGeneratorSplineChain
+		chainSpline := motion.ScriptMoveType == movementGeneratorSplineChain && motion.SplineChain != nil && motion.SplineChain.Cyclic
 		// Unit::UpdateSplineMovement (Unit.cpp:526-533): a landed spline
 		// with an animation leg applies its stored tier via
 		// SetAnimationTier, ahead of the MovementInform/ReachHome
@@ -14114,7 +14120,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		}
 		switch landedType {
 		case movementGeneratorSplineChain:
-			s.landSplineChainLink(ctx, motion, now)
+			s.landCirclePoint(motion)
 		case movementGeneratorChase:
 			// ChaseMovementGenerator::Update (ChaseMovementGenerator.cpp:142-151):
 			// the spline-finalized arm informs on every chase-spline
@@ -14184,7 +14190,9 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// mid-flight early return above); Moving is already false here,
 	// the landing gate just cleared it.
 	if motion.SplineChain != nil {
-		s.advanceSplineChain(ctx, motion, now)
+		if s.stepSplineChain(ctx, motion, now) {
+			return
+		}
 	}
 
 	// CritterAI flee (PassiveAI.cpp:76-93): while the flee timer runs the
@@ -18172,7 +18180,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// C++ DistractMovementGenerator replaces the idle-slot generator for the
 	// duration, so wandering/waypoint movement pauses here. Aggro acquisition
 	// above still runs — the C++ generator does not suppress it.
-	if now.Before(motion.DistractedUntil) {
+	if now.Before(motion.DistractedUntil) || motion.SplineChain != nil {
 		return
 	}
 	// An armed follow owns the ACTIVE slot over formation, wander and
@@ -18219,6 +18227,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		// WaypointMovementGenerator::OnArrived (WaypointMovementGenerator.cpp:238-262):
 		// the arrival event, node facing, and the post-arrival node delay.
 		s.waypointNodeArrival(ctx, motion, motion.MoveEnds)
+	}
+	// RandomMovementGenerator<Creature>::DoInitialize (RandomMovementGenerator.cpp:72-93), also run by every Reset.
+	if motion.MoveType == 1 && !motion.WanderActive && !motion.FormationIdle && defaultReplaceActive(motion) {
+		motion.WanderActive, motion.WaitUntil, motion.WanderSteps = true, now, 2+rand.Intn(9)
+		motion.WanderRefX, motion.WanderRefY, motion.WanderRefZ = motion.X, motion.Y, motion.Z
+		if motion.WanderRadius == 0 {
+			motion.WanderRadius = motion.Wander
+		}
 	}
 	if now.Before(motion.WaitUntil) {
 		return

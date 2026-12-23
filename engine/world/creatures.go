@@ -1560,14 +1560,12 @@ func appendPackXYZ(packet *protocol.Buffer, x, y, z float32) {
 // .cpp:95-115) for a MoveSplineInit::MovebyPath poly path. points
 // are the path controls with points[0] the start (PathGenerator::
 // GetPath, path[0] corrected to the launch position by
-// MoveSplineInit::Launch): the spline holds the controls plus a
-// duplicate last point (SplineBase::InitLinear, Spline.cpp), so the
-// wire count is len(points)-2, the destination is the last control,
-// and the middle points (controls[2..len-2]) ride as PackedXYZ
-// offsets from the midpoint of the first and last controls — the
-// first control after the start is never written, exactly as C++
-// writes it. A path under 3 points falls back to the single-point
-// writer, preserving its count-1 form.
+// MoveSplineInit::Launch): linear splines run the Catmull-Rom
+// initializer too (Spline.cpp:48-55), which pads one virtual point on
+// each side, so the wire count is len(points)-1, the destination is the
+// last control, and every control between start and destination rides
+// as a PackedXYZ offset from the midpoint of those two. A path under
+// 3 points falls back to the single-point writer.
 func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, points []pathVec, duration uint32, facing float32, hasFacing bool, transportGUID uint64, transportSeat int8, flying bool, animTier int, canSwim bool) []byte {
 	if len(points) < 3 {
 		dest := pathVec{startX, startY, startZ}
@@ -1610,14 +1608,14 @@ func buildMonsterMoveMulti(rawGUID uint64, startX, startY, startZ float32, point
 	}
 	packet.WriteU32(duration) // Duration in ms
 	last := len(points) - 1
-	packet.WriteU32(uint32(last - 1)) // Points count (WriteLinearPath last_idx)
+	packet.WriteU32(uint32(last)) // Points count (WriteLinearPath last_idx)
 	packet.WriteF32(points[last].X)
 	packet.WriteF32(points[last].Y)
 	packet.WriteF32(points[last].Z)
-	middleX := (points[1].X + points[last].X) / 2
-	middleY := (points[1].Y + points[last].Y) / 2
-	middleZ := (points[1].Z + points[last].Z) / 2
-	for i := 2; i <= last-1; i++ {
+	middleX := (points[0].X + points[last].X) / 2
+	middleY := (points[0].Y + points[last].Y) / 2
+	middleZ := (points[0].Z + points[last].Z) / 2
+	for i := 1; i < last; i++ {
 		appendPackXYZ(packet, middleX-points[i].X, middleY-points[i].Y, middleZ-points[i].Z)
 	}
 	return packet.Bytes()

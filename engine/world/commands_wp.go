@@ -178,6 +178,7 @@ func (s *session) wpRefreshMotion(ctx context.Context, motion *creatureMotion, p
 	s.server.motionMu.Lock()
 	defer s.server.motionMu.Unlock()
 	motion.MoveType = moveType
+	motion.WanderRadius, motion.WanderActive = 0, false
 	motion.PathID = pathID
 	motion.NextIdx = 0
 	motion.PathOneShot = false
