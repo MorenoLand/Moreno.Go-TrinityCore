@@ -385,7 +385,9 @@ type Server struct {
 	// bgRaids mirrors Battleground::m_BgRaids (Battlegrounds/Battleground.h):
 	// per battleground-instance group IDs of the two per-team raids,
 	// index 0 = alliance, 1 = horde. Guarded by groupsMu with groups.
-	bgRaids                map[uint32][2]uint64
+	bgRaids map[uint32][2]uint64
+	// bfRaids is Battlefield::m_Groups, guarded by groupsMu.
+	bfRaids                [2][]uint64
 	motionMu               sync.Mutex
 	instanceCreatureMotion map[instanceAdmissionKey]map[uint64]*creatureMotion
 	// visibilityDirtyMu/visibilityDirty mirror Unit::UpdateObjectVisibility's

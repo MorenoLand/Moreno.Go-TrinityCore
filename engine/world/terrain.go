@@ -1140,6 +1140,9 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 	stateChanged := false
 	if oldZone != s.player.Zone {
 		s.handleOutdoorPvPLeaveZone(ctx, oldZone)
+		if oldMap == WGMapID && oldZone == WGZoneID {
+			s.server.handleWGPlayerLeave(s)
+		}
 	}
 	if oldZone != s.player.Zone || oldArea != areaID {
 		stateChanged = s.updateAreaDependentAuras(ctx, s.player.Zone, areaID)
@@ -1153,9 +1156,6 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 	}
 	if oldZone != s.player.Zone {
 		s.handleOutdoorPvPEnterZone(ctx, s.player.Zone)
-		if oldMap == WGMapID && oldZone == WGZoneID {
-			s.server.handleWGPlayerLeave(s)
-		}
 		if s.player.Map == WGMapID && s.player.Zone == WGZoneID {
 			s.server.handleWGPlayerEnter(s)
 		}

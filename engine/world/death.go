@@ -4399,12 +4399,9 @@ func (s *session) handleHearthAndResurrect(ctx context.Context) bool {
 	if s.isInFlight() {
 		return true
 	}
-	// MiscHandler.cpp:1508-1512 + BattlefieldMgr.cpp:121-133: the gate is
-	// the zone id having a registered battlefield — Battlefield::m_IsEnabled
-	// is not consulted (PlayerAskToLeave teleports unconditionally,
-	// Battlefield.cpp:382-387), so a GM-disabled Wintergrasp still asks the
-	// player to leave instead of repopping in place.
-	if s.player.Zone == WGZoneID {
+	// MiscHandler.cpp:1508-1512: GetBattlefieldToZoneId answers only for an
+	// enabled battlefield (BattlefieldMgr.cpp:121-133).
+	if s.inWintergraspBattlefield() {
 		s.teleportTo(WGMapID, 5804.1499, 624.7710, 647.7670, 1.64)
 		return true
 	}

@@ -3141,50 +3141,8 @@ func (s *session) handleBfEntryInviteResponse(ctx context.Context, payload []byt
 	}
 
 	if accepted != 0 {
-		// Battlefield::PlayerAcceptInviteToWar (Battlefield.cpp:390): the
-		// IsWarTime() gate, the m_PlayersInWar insert
-		// (AddOrSetPlayerToCorrectBfGroup), SendBfEntered, the AFK clear,
-		// and the invited-set erase plus OnPlayerJoinWar's strip, Recruit
-		// cast and tower-control stacks (BattlefieldWG.cpp:1061-1094)
-		// via joinWGWar; UpdateTenacity runs after unlock, as
-		// OnPlayerJoinWar calls it, followed by the joiner's init
-		// world states (OnPlayerJoinWar's tail).
 		if s.server != nil && battleID == WGBattleID {
-			wg := s.server.getOrCreateWGState()
-			wg.mu.Lock()
-			if wg.Enabled && wg.IsActive {
-				afk := s.player.PlayerFlags&playerFlagAFK != 0
-				// SendBfEntered (BattlefieldHandler.cpp:100): u32 battleId,
-				// u8(1), u8(1), u8(isAFK) — 7 bytes; the AFK byte is read
-				// before the ToggleAFK clear below. It goes out BEFORE
-				// joinWGWar: Battlefield::PlayerAcceptInviteToWar
-				// (Battlefield.cpp:390-404) sends ENTERED before the war
-				// insert and OnPlayerJoinWar, so the Recruit and tower
-				// aura packets land after it, not before.
-				buf := protocol.NewBuffer(7)
-				buf.WriteU32(battleID)
-				buf.WriteU8(1)
-				buf.WriteU8(1)
-				if afk {
-					buf.WriteU8(1)
-				} else {
-					buf.WriteU8(0)
-				}
-				_ = s.write(uint16(protocol.OpcodeSMSG_BATTLEFIELD_MGR_ENTERED), buf.Bytes(), true)
-				s.server.joinWGWar(wg, s, teamForRace(s.player.Race))
-				wg.mu.Unlock()
-				if afk {
-					s.setPlayerAFK(false)
-				}
-				s.server.UpdateWGTenacity()
-				// OnPlayerJoinWar's tail (BattlefieldWG.cpp:1093) sends the
-				// joiner its init world states; wartime zone entry already
-				// sends them, but an accepter re-entering via invite gets
-				// them here.
-				s.server.sendWGInitWorldStatesTo(s)
-			} else {
-				wg.mu.Unlock()
-			}
+			s.server.acceptWGWarInvite(ctx, s)
 		}
 	} else if s.server != nil && battleID == WGBattleID && s.player.Zone == WGZoneID {
 		// HandleBfEntryInviteResponse decline arm (BattlefieldHandler.cpp:151):

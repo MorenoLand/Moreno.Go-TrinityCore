@@ -1,6 +1,9 @@
 package world
 
 import (
+	"context"
+
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
@@ -60,7 +63,7 @@ func detachGroupMemberLocked(srv *Server, g *groupState, sess *session) bool {
 		return false
 	}
 	if sess.groupID == g.ID {
-		if g.isBGGroup() {
+		if g.isBattleRaid() {
 			orig := sess.originalGroupID
 			if orig == g.ID || srv.groups[orig] == nil {
 				orig = 0
@@ -117,8 +120,6 @@ func (s *Server) addOrSetPlayerToCorrectBGGroup(sess *session) {
 			LootMethod:     3,
 			LootThreshold:  2,
 			LooterGUID:     sess.playerGUID,
-			DungeonDiff:    1,
-			RaidDiff:       1,
 			GroupType:      groupTypeBattlegroundRaid,
 			IsRaid:         true,
 			bgRaidInstance: instanceID,
@@ -182,6 +183,54 @@ func (s *Server) addOrSetPlayerToCorrectBGGroup(sess *session) {
 	} else {
 		s.broadcastGroupList(g)
 	}
+}
+
+// addOrSetPlayerToCorrectBFGroup is Battlefield::AddOrSetPlayerToCorrectBfGroup (Battlefield.cpp:526-553).
+func (s *Server) addOrSetPlayerToCorrectBFGroup(ctx context.Context, sess *session) bool {
+	if s == nil || sess == nil || sess.player == nil || !sess.worldReady.Load() {
+		return false
+	}
+	if g := s.findGroupByID(sess.groupID); g != nil {
+		sess.removeFromGroup(ctx, g, sess, groupRemoveMethodDefault)
+	}
+	lootMethod := uint8(3)
+	if s.runtimeNpcBotCountByOwner(sess.playerGUID) != 0 {
+		lootMethod = 0
+	}
+	team := teamForRace(sess.player.Race)
+	s.groupsMu.Lock()
+	var raid *groupState
+	for _, id := range s.bfRaids[team] {
+		if g := s.groups[id]; g != nil && !groupIsFull(g) {
+			raid = g
+			break
+		}
+	}
+	created := raid == nil
+	if created {
+		raid = &groupState{ID: newGroupID(), LeaderGUID: sess.playerGUID, LootMethod: lootMethod, LootThreshold: 2, LooterGUID: sess.playerGUID, GroupType: groupTypeBattlegroundRaid, IsRaid: true, battlefield: true}
+		s.groups[raid.ID] = raid
+		s.bfRaids[team] = append(s.bfRaids[team], raid.ID)
+	}
+	if _, member := raid.memberSubGroup(sess.playerGUID); !member {
+		subGroup := uint8(0)
+		for subGroup < 7 && raid.countInSubGroup(subGroup) >= maxGroupSize {
+			subGroup++
+		}
+		raid.Members = append(raid.Members, groupMember{GUID: sess.playerGUID, Name: sess.player.Name, SubGroup: subGroup})
+		refreshGroupMaxEnchantingLevel(s, raid)
+	}
+	sess.setBGGroupStash(raid, s.groups[sess.groupID])
+	groupObj := groupLuaObject(s, raid)
+	s.groupsMu.Unlock()
+	if created {
+		sess.player.PlayerFlags = UpdatePlayerGroupLeaderFlag(sess.player.PlayerFlags, true)
+		sess.sendPlayerUpdate()
+	}
+	s.broadcastGroupList(raid)
+	sess.pushFullGroupStats(ctx)
+	s.triggerGroupEvent(scripting.GroupEventOnMemberAdd, groupObj, sess.playerGUID)
+	return true
 }
 
 // sendPostLeaveGroupList refreshes the session's group UI after a

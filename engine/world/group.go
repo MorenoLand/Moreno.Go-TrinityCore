@@ -50,7 +50,9 @@ type groupState struct {
 	// bgRaidTeam is the m_BgRaids slot index this group occupies
 	// (0 alliance / 1 horde), so disband can unlink the exact slot like
 	// Group::~Group (Group.cpp:73-82) does via SetBgRaid(team, nullptr).
-	bgRaidTeam   uint8
+	bgRaidTeam uint8
+	// battlefield is Group::m_bfGroup (Group.cpp:2471, 2584).
+	battlefield  bool
 	LFGDungeonID uint32
 	LFGKicksLeft uint8     // LfgGroupData::m_KicksLeft (LFGGroupData.h:28); reset to LFG_GROUP_MAX_KICKS on new LFG groups
 	TargetIcons  [8]uint64 // raid target icons, index=icon, value=target GUID
@@ -211,6 +213,11 @@ func (g *groupState) rotateLooter(srv *Server, mapID, instanceID uint32, x, y, z
 // battleground back-pointer, not the GROUPTYPE_BG bit.
 func (g *groupState) isBGGroup() bool {
 	return g != nil && g.bgRaidInstance != 0
+}
+
+// isBattleRaid is isBGGroup() || isBFGroup(), the raids that are never saved.
+func (g *groupState) isBattleRaid() bool {
+	return g != nil && (g.battlefield || g.bgRaidInstance != 0)
 }
 
 func (g *groupState) isLeader(guid uint64) bool {
@@ -1125,7 +1132,7 @@ func (s *Server) updateGroupLeaderOfflineTimers(now time.Time) {
 	s.groupsMu.RLock()
 	var due []*groupState
 	for _, g := range s.groups {
-		if g != nil && !g.leaderOfflineSince.IsZero() && !g.isBGGroup() &&
+		if g != nil && !g.leaderOfflineSince.IsZero() && !g.isBattleRaid() &&
 			!now.Before(g.leaderOfflineSince.Add(2*time.Minute)) {
 			due = append(due, g)
 		}
@@ -1507,7 +1514,7 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 		// re-points the stashed original group at the new group and stays
 		// in the raid; the leader's slot is already in the new group's roster.
 		if leaderSess.originalGroupID != 0 && leaderSess.groupID != 0 {
-			if cur := srv.groups[leaderSess.groupID]; cur != nil && cur.isBGGroup() {
+			if cur := srv.groups[leaderSess.groupID]; cur != nil && cur.isBattleRaid() {
 				leaderSess.originalGroupID = g.ID
 				leaderSess.originalSubGroup = 0
 			} else {
@@ -1589,8 +1596,8 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 	// invite into a normal group re-points the stashed original group at
 	// it and stays in the raid; the roster append above already lists
 	// them in the new group.
-	if s.originalGroupID != 0 && s.groupID != 0 && !g.isBGGroup() {
-		if cur := srv.groups[s.groupID]; cur != nil && cur.isBGGroup() {
+	if s.originalGroupID != 0 && s.groupID != 0 && !g.isBattleRaid() {
+		if cur := srv.groups[s.groupID]; cur != nil && cur.isBattleRaid() {
 			s.originalGroupID = g.ID
 			s.originalSubGroup = subGroup
 		} else {
@@ -1611,16 +1618,15 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 	// including raid/heroic instances they are not permanently bound to,
 	// unless they are currently inside one of them. GROUP_JOIN sends no
 	// SMSG_INSTANCE_RESET, so the reset map ids are discarded.
-	if g.LeaderGUID != s.playerGUID && !g.isBGGroup() {
+	if g.LeaderGUID != s.playerGUID && !g.isBattleRaid() {
 		_ = s.resetCharacterBindsNotify(ctx, s.playerGUID, s.player.DungeonDifficulty, false, false, false)
 		_ = s.resetCharacterBindsNotify(ctx, s.playerGUID, s.player.RaidDifficulty, false, true, false)
 	}
 	// Group::AddMember (Group.cpp:490-500): a non-leader joiner of a
 	// non-BG group at level 70+ (LEVELREQUIREMENT_HEROIC, Map.h:260)
 	// takes the group's difficulties, with a MSG_SET_*_DIFFICULTY echo
-	// per changed difficulty. Go models no BF groups, so the BG guard
-	// is the whole group-type check.
-	if g.LeaderGUID != s.playerGUID && !g.isBGGroup() && s.player.Level >= 70 {
+	// per changed difficulty.
+	if g.LeaderGUID != s.playerGUID && !g.isBattleRaid() && s.player.Level >= 70 {
 		if s.player.DungeonDifficulty != g.DungeonDiff {
 			s.player.DungeonDifficulty = g.DungeonDiff
 			s.sendDungeonDifficulty(g.DungeonDiff, true)
@@ -1674,13 +1680,7 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 	// Group::AddMember (Group.cpp:504-505): the joiner seeds GROUP_UPDATE_FULL
 	// on the update mask and pushes it to out-of-range members immediately —
 	// party frames populate before the first 5s flush.
-	now := time.Now()
-	s.groupStatsSnapshot = s.currentGroupStatsChanged(ctx)
-	s.groupStatsInit = true
-	s.groupStatsDue = now.Add(5 * time.Second)
-	full := s.groupStatsSnapshot
-	full.UpdateFlags = protocol.GroupUpdateFullMask
-	srv.sendGroupStatsToOutOfRange(s, protocol.BuildPartyMemberStatsChanged(full))
+	s.pushFullGroupStats(ctx)
 	// Eluna GROUP_EVENT_ON_MEMBER_ADD (1): C++ Group::AddMember fires
 	// OnGroupAddMember after SendUpdate (Group.cpp:477). The leader joined via
 	// AddLeaderInvite at invite time and never passes through AddMember, so
@@ -1693,6 +1693,16 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 		srv.updateUnitVisibility(ctx, s.player.Map, s.player.InstanceID, s.playerGUID, s.player.X, s.player.Y, false)
 	}
 	return true
+}
+
+// pushFullGroupStats is the GROUP_UPDATE_FULL and UpdatePlayerOutOfRange pair of Group::AddMember (Group.cpp:504-505).
+func (s *session) pushFullGroupStats(ctx context.Context) {
+	s.groupStatsSnapshot = s.currentGroupStatsChanged(ctx)
+	s.groupStatsInit = true
+	s.groupStatsDue = time.Now().Add(5 * time.Second)
+	full := s.groupStatsSnapshot
+	full.UpdateFlags = protocol.GroupUpdateFullMask
+	s.server.sendGroupStatsToOutOfRange(s, protocol.BuildPartyMemberStatsChanged(full))
 }
 
 // handleGroupDecline processes CMSG_GROUP_DECLINE (0x073).
@@ -2105,7 +2115,10 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 				// Group::Disband (Group.cpp:908): _homebindIfInstance runs
 				// for every connected member, same as on single removal.
 				srv.homebindIfInstance(sess)
-				_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_DESTROYED), nil, true)
+				// A war raid of two removes the leaver first and disbands afterwards (Group.cpp:630, 731).
+				if !g.battlefield || guid != target.playerGUID || len(g.Members) == 0 {
+					_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_DESTROYED), nil, true)
+				}
 				if sess.groupID != 0 {
 					sess.sendPostLeaveGroupList()
 				} else {
@@ -2156,7 +2169,7 @@ func (s *session) removeFromGroup(ctx context.Context, g *groupState, target *se
 	// The delete is skipped for BG raids (Group.cpp:667-673): the
 	// removed player stays a member of their original group, so its row
 	// must survive the raid removal.
-	if !g.isBGGroup() && srv.CharactersStore != nil && srv.CharactersStore.DB != nil {
+	if !g.isBattleRaid() && srv.CharactersStore != nil && srv.CharactersStore.DB != nil {
 		_, _ = srv.CharactersStore.ExecStatement(ctx, database.StatementID("CHAR_DEL_GROUP_MEMBER"), target.playerGUID)
 	}
 
@@ -2383,15 +2396,14 @@ func (s *Server) setGroupLeader(g *groupState, guid uint64) bool {
 	// ChangeLeader never touches m_isLeaderOffline (only Group::Update
 	// clears it, Group.cpp:109, and StopLeaderOfflineTimer at login), so
 	// the leader-offline timer is left alone here.
-	if g.DBID != 0 && !g.isBGGroup() && s.CharactersStore != nil && s.CharactersStore.DB != nil {
+	if g.DBID != 0 && !g.isBattleRaid() && s.CharactersStore != nil && s.CharactersStore.DB != nil {
 		s.dropUnenteredGroupPermanentBinds(context.Background(), g)
 		s.convertLeaderInstancesToGroup(context.Background(), guid, g, true, nil)
 	}
 
 	// Group::ChangeLeader (Group.cpp:767-801) persists the new leader for
-	// non-BG/non-BF groups (CHAR_UPD_GROUP_LEADER); BG groups are DBID-0
-	// here and battlefield groups have no Go model, so both skip the write.
-	if g.DBID != 0 && !g.isBGGroup() && s.CharactersStore != nil && s.CharactersStore.DB != nil {
+	// non-BG/non-BF groups (CHAR_UPD_GROUP_LEADER).
+	if g.DBID != 0 && !g.isBattleRaid() && s.CharactersStore != nil && s.CharactersStore.DB != nil {
 		_, _ = s.CharactersStore.ExecStatement(context.Background(), database.StatementID("CHAR_UPD_GROUP_LEADER"), guid, g.DBID)
 	}
 

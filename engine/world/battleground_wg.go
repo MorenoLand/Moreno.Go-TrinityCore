@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"math/rand"
+	"slices"
 	"sort"
 	"time"
 
@@ -181,6 +182,12 @@ const (
 	// CHAT_MSG_ADDON = 0xFF): SendChat replaces them with the row's
 	// type, language, and range, so the row — not this call — decides
 	// the packet type and audience.
+	WGTextStartGrouping       uint8 = 27
+	WGTextStartBattle         uint8 = 28
+	WGTextDefendAlliance      uint8 = 29
+	WGTextCaptureAlliance     uint8 = 30
+	WGTextDefendHorde         uint8 = 31
+	WGTextCaptureHorde        uint8 = 32
 	WGTextRankCorporal        uint8 = 37
 	WGTextRankFirstLieutenant uint8 = 38
 
@@ -336,6 +343,8 @@ type wgBattlegroundState struct {
 	InvitedPlayers    map[uint64]wgInvite  // playerGUID -> team + accept deadline; mirrors Battlefield::m_InvitedPlayers (Battlefield.h:374)
 	PlayersWillBeKick map[uint64]time.Time // playerGUID -> kick deadline; mirrors Battlefield::m_PlayersWillBeKick
 	KickSweepTimer    time.Duration        // accumulator for the 1s wartime kick sweep (Battlefield::Update)
+	StalkerGUID       uint64               // Battlefield::StalkerGuid
+	UpdateTimer       time.Duration        // BattlefieldMgr::_updateTimer
 	StartGrouping     bool                 // mirrors Battlefield::m_StartGrouping; set at grouping, reset by EndBattle
 	PlayerRanks       map[uint64]uint32    // playerGUID -> rank spell ID (Recruit, Corporal, Lieutenant)
 	PlayerKillsInRank map[uint64]uint32    // playerGUID -> kills in current rank towards next promotion (0..5)
@@ -638,6 +647,7 @@ func (s *Server) StartWGBattle(defenderTeam uint32) {
 	wg.TotalDuration = s.wgBattleDuration()
 	wg.EndTime = time.Now().Add(s.wgBattleDuration())
 	wg.Winner = -1
+	s.inviteWGZoneAndQueueToWar(wg)
 
 	wg.initWorkshops()
 	// OnBattleStart (BattlefieldWG.cpp:605-606) runs
@@ -653,14 +663,69 @@ func (s *Server) StartWGBattle(defenderTeam uint32) {
 	wg.Vehicles = make(map[uint64]uint32)
 	wg.PlayerRanks = make(map[uint64]uint32)
 	wg.PlayerKillsInRank = make(map[uint64]uint32)
-	wg.KickSweepTimer = wgKickSweepInterval
-
-	s.inviteWGZoneAndQueueToWar(wg)
-
-	s.broadcastWGInitWorldStates()
-	s.broadcastWGZoneMessage("The battle for Wintergrasp has begun!")
+	zone := s.wgSessions(wg.PlayersInZone)
+	for gy := uint8(0); gy < WGWorkshopKeepWest; gy++ {
+		relocate := wg.queuedDeadAtGraveyard(gy)
+		wg.mu.later(func() { s.relocateWGDeadPlayers(relocate) })
+	}
+	wg.mu.later(func() {
+		for _, sess := range zone {
+			// Players in the orb room are moved out (BattlefieldWG.cpp:610-621).
+			if x, y, z := sess.player.X, sess.player.Y, sess.player.Z; x > 5392 && x < 5500 && y > 2800 && y < 2880 && z < 480 {
+				sess.teleportTo(WGMapID, 5349.8686, 2838.481, 409.240, 0.046328)
+			}
+			s.sendWGInitWorldStatesTo(sess)
+		}
+		s.sendWGWarning(context.Background(), WGTextStartBattle)
+	})
 	wg.mu.Unlock()
-	s.UpdateWGTenacity()
+}
+
+// wgSessions resolves a battlefield roster to its players in the world, in GUID order.
+func (s *Server) wgSessions(roster map[uint64]uint32) []*session {
+	guids := make([]uint64, 0, len(roster))
+	for guid := range roster {
+		guids = append(guids, guid)
+	}
+	sort.Slice(guids, func(i, j int) bool { return guids[i] < guids[j] })
+	sessions := make([]*session, 0, len(guids))
+	for _, guid := range guids {
+		if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil && sess.worldReady.Load() {
+			sessions = append(sessions, sess)
+		}
+	}
+	return sessions
+}
+
+// wgStalker is Battlefield::InitStalker (Battlefield.cpp:294-300). It takes wg.mu.
+func (s *Server) wgStalker(ctx context.Context) *creatureMotion {
+	wg := s.getOrCreateWGState()
+	wg.mu.Lock()
+	guid := wg.StalkerGUID
+	wg.mu.Unlock()
+	if guid != 0 {
+		if stalker := s.findCreatureMotion(WGMapID, 0, guid); stalker != nil {
+			return stalker
+		}
+	}
+	stalker := s.summonTempCreature(ctx, tempSummonOrigin{Map: WGMapID, Phase: 1, HasPhase: true}, WGCreatureStalker, 4948.985, 2937.789, 550.5172, 1.815142, tempSummonManualDespawn, 0)
+	if stalker == nil {
+		if s.Logger != nil {
+			s.Logger.Error("could not spawn the battlefield stalker, zone messages will be unavailable", "entry", WGCreatureStalker)
+		}
+		return nil
+	}
+	wg.mu.Lock()
+	wg.StalkerGUID = stalker.GUID
+	wg.mu.Unlock()
+	return stalker
+}
+
+// sendWGWarning is Battlefield::SendWarning (Battlefield.cpp:448-452). Call without wg.mu.
+func (s *Server) sendWGWarning(ctx context.Context, group uint8) {
+	if stalker := s.wgStalker(ctx); stalker != nil {
+		s.sendCreatureText(ctx, creatureSpeech{source: stalker, mapID: WGMapID, guid: stalker.GUID, entry: WGCreatureStalker, name: stalker.Name, group: group})
+	}
 }
 
 // wgInvite is one outstanding war invite: the team it was issued for and
@@ -750,40 +815,67 @@ func (s *Server) inviteWGPlayerToWar(wg *wgBattlegroundState, sess *session, tea
 	return true
 }
 
-// joinWGWar moves a player into the war roster on invite accept.
-// Caller holds wg.mu. Mirrors Battlefield::PlayerAcceptInviteToWar
-// (Battlefield.cpp:390-404) minus the raid-group leg: invited erase,
-// war insert, and OnPlayerJoinWar (BattlefieldWG.cpp:1061-1094):
-// RemoveAurasFromPlayer's strip, the Recruit cast with the rank reset,
-// and the tower-control stacks (attacker 3 - broken south towers,
-// defender broken south towers). Accept does not require an outstanding
-// invite in C++ either, so an uninvited accept still joins.
-func (s *Server) joinWGWar(wg *wgBattlegroundState, sess *session, team uint32) {
-	if sess == nil {
+// acceptWGWarInvite is Battlefield::PlayerAcceptInviteToWar (Battlefield.cpp:390-408) with BattlefieldWG::OnPlayerJoinWar (BattlefieldWG.cpp:1061-1094).
+// An uninvited accept joins too. It takes wg.mu.
+func (s *Server) acceptWGWarInvite(ctx context.Context, sess *session) {
+	wg := s.getOrCreateWGState()
+	wg.mu.Lock()
+	active := wg.IsActive
+	wg.mu.Unlock()
+	if !active || !s.addOrSetPlayerToCorrectBFGroup(ctx, sess) {
 		return
 	}
-	delete(wg.InvitedPlayers, sess.playerGUID)
+	afk := sess.player.PlayerFlags&playerFlagAFK != 0
+	buf := protocol.NewBuffer(7)
+	buf.WriteU32(WGBattleID)
+	buf.WriteU8(1)
+	buf.WriteU8(1)
+	buf.WriteU8(uint8(boolToInt32(afk)))
+	_ = sess.write(uint16(protocol.OpcodeSMSG_BATTLEFIELD_MGR_ENTERED), buf.Bytes(), true)
+	team := teamForRace(sess.player.Race)
+	wg.mu.Lock()
 	wg.PlayersInWar[sess.playerGUID] = team
-	// RemoveAurasFromPlayer (BattlefieldWG.cpp:1049-1059) strips the
-	// wartime auras before the Recruit cast, so a rejoiner drops a stale
-	// Corporal/Lieutenant rank instead of keeping it with no rank aura.
-	sess.removeAura(WGSpellRecruit)
-	sess.removeAura(WGSpellCorporal)
-	sess.removeAura(WGSpellLieutenant)
-	sess.removeAura(WGSpellTenacity)
-	sess.removeAura(WGSpellTowerControl)
-	sess.removeAura(WGSpellSpiritualImmunity)
-	sess.removeAura(WGSpellRestrictedFlightArea)
-	sess.removeAura(WGSpellEssenceOfWintergrasp)
+	delete(wg.InvitedPlayers, sess.playerGUID)
 	wg.PlayerRanks[sess.playerGUID] = WGSpellRecruit
 	wg.PlayerKillsInRank[sess.playerGUID] = 0
-	sess.applyAura(WGSpellRecruit)
-	if team == wg.AttackerTeam() {
-		if wg.BrokenSouthTowers < 3 {
-			s.setWGTowerControlStacks(sess, int(3-wg.BrokenSouthTowers))
+	attacker, broken := team == wg.AttackerTeam(), wg.BrokenSouthTowers
+	wg.mu.Unlock()
+	if afk {
+		sess.setPlayerAFK(false)
+	}
+	removeWGAuras(sess)
+	sess.castSpellDirect(ctx, WGSpellRecruit, sess.playerGUID)
+	if sess.player.Zone != WGZoneID {
+		switch {
+		case !attacker:
+			sess.teleportTo(WGMapID, 5345, 2842, 410, 3.14)
+		case team == WGTeamHorde:
+			sess.teleportTo(WGMapID, 5025.857422, 3674.628906, 362.737122, 4.135169)
+		default:
+			sess.teleportTo(WGMapID, 5101.284, 2186.564, 373.549, 3.812)
 		}
-	} else if wg.BrokenSouthTowers > 0 {
-		s.setWGTowerControlStacks(sess, int(wg.BrokenSouthTowers))
+	}
+	s.UpdateWGTenacity()
+	if attacker {
+		broken = 3 - min(broken, 3)
+	}
+	if broken > 0 {
+		s.setWGTowerControlStacks(sess, int(broken))
+	}
+	s.sendWGInitWorldStatesTo(sess)
+}
+
+// removeWGAuras is BattlefieldWG::RemoveAurasFromPlayer (BattlefieldWG.cpp:1049-1059).
+func removeWGAuras(sess *session) {
+	for _, spellID := range [...]uint32{WGSpellRecruit, WGSpellCorporal, WGSpellLieutenant, WGSpellTowerControl, WGSpellSpiritualImmunity, WGSpellTenacity, WGSpellEssenceOfWintergrasp, WGSpellRestrictedFlightArea} {
+		sess.removeAura(spellID)
+	}
+}
+
+// removeWGPhaseShifts strips the factory and control phase shifts (BattlefieldWG.cpp:1107-1111, 1119-1122).
+func removeWGPhaseShifts(sess *session) {
+	for _, spellID := range [...]uint32{WGSpellHordeControlsFactoryPhaseShift, WGSpellAllianceControlsFactoryPhaseShift, WGSpellHordeControlPhaseShift, WGSpellAllianceControlPhaseShift} {
+		sess.removeAura(spellID)
 	}
 }
 
@@ -854,17 +946,19 @@ func (s *Server) setWGRankAuraStacks(sess *session, spellID uint32, stacks int) 
 // inviteWGZoneToWar mirrors Battlefield::InvitePlayersInZoneToWar
 // (Battlefield.cpp:241-258): GUID-ordered zone-roster sweep, inviting
 // while the per-team war+invited count is below m_MaxPlayer and marking
-// the rest for kick after wgKickDelay. GUIDs in exclude (just kicked
-// this sweep) are skipped so a kicked player is not re-invited in the
-// same pass. Caller holds wg.mu.
-func (s *Server) inviteWGZoneToWar(wg *wgBattlegroundState, exclude map[uint64]bool) {
+// the rest for kick after wgKickDelay. Players already in the war or
+// invited are skipped. Caller holds wg.mu.
+func (s *Server) inviteWGZoneToWar(wg *wgBattlegroundState) {
 	zoneGUIDs := make([]uint64, 0, len(wg.PlayersInZone))
 	for guid := range wg.PlayersInZone {
 		zoneGUIDs = append(zoneGUIDs, guid)
 	}
 	sort.Slice(zoneGUIDs, func(i, j int) bool { return zoneGUIDs[i] < zoneGUIDs[j] })
 	for _, guid := range zoneGUIDs {
-		if exclude[guid] {
+		if _, inWar := wg.PlayersInWar[guid]; inWar {
+			continue
+		}
+		if _, invited := wg.InvitedPlayers[guid]; invited {
 			continue
 		}
 		team := wg.PlayersInZone[guid]
@@ -1001,12 +1095,14 @@ func (s *Server) kickWGPlayerFromBattlefield(sess *session) {
 // InvitePlayersInQueueToWar invite; players join the war only on accept,
 // so the sweep records invites (and full-battlefield kick marks) instead
 // of inserting into PlayersInWar directly. OnPlayerJoinWar's
-// tower-control stacks land at accept via joinWGWar, not here.
+// tower-control stacks land at accept via acceptWGWarInvite, not here.
+// Invites and kick marks left from the previous battle stay (Battlefield.cpp:321-325).
 func (s *Server) inviteWGZoneAndQueueToWar(wg *wgBattlegroundState) {
 	wg.PlayersInWar = make(map[uint64]uint32)
-	wg.InvitedPlayers = make(map[uint64]wgInvite)
-	wg.PlayersWillBeKick = make(map[uint64]time.Time)
-	s.inviteWGZoneToWar(wg, nil)
+	s.groupsMu.Lock()
+	s.bfRaids = [2][]uint64{}
+	s.groupsMu.Unlock()
+	s.inviteWGZoneToWar(wg)
 	s.inviteWGQueueToWar(wg)
 	wg.PlayersInQueue = make(map[uint64]uint32)
 }
@@ -1061,85 +1157,41 @@ func (s *Server) EndWGBattle(endByTimer bool) {
 	wg.TotalDuration = s.wgNoWarDuration()
 	wg.EndTime = time.Now().Add(s.wgNoWarDuration())
 
-	// Reward players: OnBattleEnd rewards and aura-strips reach
-	// m_PlayersInWar only (BattlefieldWG.cpp:704-731) — the old
-	// all-sessions loop handed victory/defeat rewards to every player
-	// of the team anywhere in the world, not just war participants.
-	// Reference: BattlefieldWG::OnBattleEnd (BattlefieldWG.cpp:651-760).
-	// Snapshot the war roster under RLock first: the aura/achievement arms
-	// below fan out through sessionsMu.RLock-taking broadcast helpers, and a
-	// nested RLock deadlocks whenever a writer is queued behind this read.
-	type wgWarMember struct {
-		sess  *session
-		pTeam uint32
+	// OnBattleEnd rewards and aura strips reach m_PlayersInWar only (BattlefieldWG.cpp:708-750).
+	ctx := context.Background()
+	war, zone, teams := s.wgSessions(wg.PlayersInWar), s.wgSessions(wg.PlayersInZone), wg.PlayersInWar
+	vehicles := make([]uint64, 0, len(wg.Vehicles))
+	for guid := range wg.Vehicles {
+		vehicles = append(vehicles, guid)
 	}
-	var warMembers []wgWarMember
-	s.sessionsMu.RLock()
-	for sess := range s.sessions {
-		if !sess.worldReady.Load() || sess.player == nil {
-			continue
-		}
-		pGUID := sess.playerGUID
-		pTeam, inWar := wg.PlayersInWar[pGUID]
-		if !inWar {
-			continue
-		}
-		warMembers = append(warMembers, wgWarMember{sess: sess, pTeam: pTeam})
-	}
-	s.sessionsMu.RUnlock()
-	for _, member := range warMembers {
-		sess := member.sess
-		pTeam := member.pTeam
-
-		// Remove wartime auras (BattlefieldWG::RemoveAurasFromPlayer,
-		// BattlefieldWG.cpp:1049-1059)
-		sess.removeAura(WGSpellRecruit)
-		sess.removeAura(WGSpellCorporal)
-		sess.removeAura(WGSpellLieutenant)
-		sess.removeAura(WGSpellTenacity)
-		sess.removeAura(WGSpellTowerControl)
-		sess.removeAura(WGSpellSpiritualImmunity)
-		sess.removeAura(WGSpellRestrictedFlightArea)
-		sess.removeAura(WGSpellGreatHonor)
-		sess.removeAura(WGSpellGreaterHonor)
-		sess.removeAura(WGSpellGreatestHonor)
-
-		if pTeam == winningTeam {
-			sess.applyAura(WGSpellEssenceOfWintergrasp)
-			sess.applyAura(WGSpellVictoryReward)
-			wg.mu.later(func() {
-				sess.completeAchievement(WGAchievementWinWG)
-				if !endByTimer && remainingBattleTime <= 10*time.Second {
-					sess.completeAchievement(WGAchievementWinWGTimer10)
-				}
-				// Complete victory quests (Player::AreaExploredOrEventHappens,
-				// BattlefieldWG.cpp:719-720)
-				for _, questID := range [2]uint32{WGQuestVictoryAlliance, WGQuestVictoryHorde} {
-					if status, _ := sess.characterQuestStatus(context.Background(), questID); status == questStatusIncomplete {
-						sess.sendQuestComplete(questID)
-						sess.completeQuest(context.Background(), questID)
-					}
-				}
-			})
-		} else if pTeam == losingTeam {
-			sess.removeAura(WGSpellEssenceOfWintergrasp)
-			sess.applyAura(WGSpellDefeatReward)
-		}
-	}
-
-	// BattlefieldWG::OnBattleEnd clears m_PlayersInWar per team after the
-	// aura strip above (BattlefieldWG.cpp:704-731); the zone roster
-	// (PlayersInZone) survives, so the next StartBattle can repopulate
-	// from it. Previously the clear was deferred because the war roster
-	// doubled as the zone roster.
-	// Outstanding invites and kick marks lapse with the battle: C++
-	// leaves m_InvitedPlayers entries until leave-zone, but Go clears
-	// them here so stale expiries cannot poison the next StartBattle's
-	// war+invited count or fire a stale kick — accept is gated on
-	// IsActive, so a lapsed invite can never be accepted anyway.
 	wg.PlayersInWar = make(map[uint64]uint32)
-	wg.InvitedPlayers = make(map[uint64]wgInvite)
-	wg.PlayersWillBeKick = make(map[uint64]time.Time)
+	wg.Vehicles = make(map[uint64]uint32)
+	wg.mu.later(func() {
+		for _, sess := range war {
+			if teams[sess.playerGUID] != winningTeam {
+				continue
+			}
+			sess.castSpellDirect(ctx, WGSpellEssenceOfWintergrasp, sess.playerGUID)
+			sess.castSpellDirect(ctx, WGSpellVictoryReward, sess.playerGUID)
+			sess.areaExploredOrEventHappens(ctx, WGQuestVictoryAlliance)
+			sess.areaExploredOrEventHappens(ctx, WGQuestVictoryHorde)
+			sess.completeAchievement(WGAchievementWinWG)
+			if !endByTimer && remainingBattleTime <= 10*time.Second {
+				sess.completeAchievement(WGAchievementWinWGTimer10)
+			}
+		}
+		for _, sess := range war {
+			if teams[sess.playerGUID] == losingTeam {
+				sess.castSpellDirect(ctx, WGSpellDefeatReward, sess.playerGUID)
+			}
+		}
+		for _, sess := range war {
+			removeWGAuras(sess)
+		}
+		for _, guid := range vehicles {
+			s.despawnCreatureMotion(ctx, WGMapID, 0, guid)
+		}
+	})
 
 	// OnBattleEnd (BattlefieldWG.cpp:684-687): between battles every
 	// zone graveyard returns to the defending team — indices below
@@ -1149,56 +1201,42 @@ func (s *Server) EndWGBattle(endByTimer bool) {
 	// matching C++ ("teams have already been swapped" at :676).
 	for i := uint8(0); i < WGGraveyardHorde; i++ {
 		wg.Graveyards[i].TeamControl = wg.DefenderTeam
+		relocate := wg.queuedDeadAtGraveyard(i)
+		wg.mu.later(func() { s.relocateWGDeadPlayers(relocate) })
 	}
 
 	if !endByTimer {
 		// On a relic capture every player in the zone swaps to the new
 		// defender's control phase shift (BattlefieldWG.cpp:747-757, the
 		// m_players zone-roster loop); on a successful defense the shifts
-		// are untouched. The old winner/loser arms applied the swap to
-		// every session of the team world-wide, and the winner arm did so
-		// even on a timer defense.
-		// Same snapshot idiom as the war-roster loop above: removeAura fans
-		// out through a sessionsMu.RLock-taking broadcast helper.
-		var zoneMembers []*session
-		s.sessionsMu.RLock()
-		for sess := range s.sessions {
-			if !sess.worldReady.Load() || sess.player == nil || sess.player.Map != WGMapID || sess.player.Zone != WGZoneID {
-				continue
-			}
-			zoneMembers = append(zoneMembers, sess)
+		// are untouched.
+		lost, won := WGSpellHordeControlPhaseShift, WGSpellAllianceControlPhaseShift
+		if winningTeam == WGTeamHorde {
+			lost, won = won, lost
 		}
-		s.sessionsMu.RUnlock()
-		for _, sess := range zoneMembers {
-			if winningTeam == WGTeamAlliance {
-				sess.removeAura(WGSpellHordeControlPhaseShift)
-				sess.applyAura(WGSpellAllianceControlPhaseShift)
-			} else {
-				sess.removeAura(WGSpellAllianceControlPhaseShift)
-				sess.applyAura(WGSpellHordeControlPhaseShift)
+		wg.mu.later(func() {
+			for _, sess := range zone {
+				sess.removeAura(lost)
+				sess.applyAura(won)
 			}
-		}
+		})
 	}
 
-	// Despawn vehicles
-	wg.VehiclesAlliance = 0
-	wg.VehiclesHorde = 0
-	wg.Vehicles = make(map[uint64]uint32)
-
-	s.broadcastWGInitWorldStates()
-	if endByTimer {
-		teamName := "Alliance"
-		if winningTeam == WGTeamHorde {
-			teamName = "Horde"
-		}
-		s.broadcastWGZoneMessage(fmt.Sprintf("The %s has successfully defended Wintergrasp Fortress!", teamName))
-	} else {
-		teamName := "Alliance"
-		if winningTeam == WGTeamHorde {
-			teamName = "Horde"
-		}
-		s.broadcastWGZoneMessage(fmt.Sprintf("The %s has captured Wintergrasp Fortress!", teamName))
+	warning := WGTextDefendAlliance
+	switch {
+	case endByTimer && winningTeam == WGTeamHorde:
+		warning = WGTextDefendHorde
+	case !endByTimer && winningTeam == WGTeamHorde:
+		warning = WGTextCaptureHorde
+	case !endByTimer:
+		warning = WGTextCaptureAlliance
 	}
+	wg.mu.later(func() {
+		s.sendWGWarning(ctx, warning)
+		for _, sess := range zone {
+			s.sendWGInitWorldStatesTo(sess)
+		}
+	})
 }
 
 // CanBuildVehicle validates whether a player can construct the requested vehicle.
@@ -1596,6 +1634,7 @@ func (s *Server) CaptureWGWorkshop(workshopID uint8, team uint32, capturerName s
 // Reference: BattlefieldWG::UpdateTenacity (BattlefieldWG.cpp:1301-1371).
 func (s *Server) UpdateWGTenacity() {
 	wg := s.getOrCreateWGState()
+	ctx := context.Background()
 	wg.mu.Lock()
 	defer wg.mu.Unlock()
 
@@ -1627,47 +1666,70 @@ func (s *Server) UpdateWGTenacity() {
 	}
 	wg.TenacityStack = newStack
 
-	var teamToBuff int8 = -1
-	absStack := newStack
-	if absStack < 0 {
-		absStack = -absStack
-	}
-	if newStack > 0 {
-		teamToBuff = 0 // Alliance
-	} else if newStack < 0 {
-		teamToBuff = 1 // Horde
-	}
-	if absStack > 20 {
-		absStack = 20
-	}
-
-	wg.TenacityTeam = teamToBuff
-
-	// Tenacity reaches m_PlayersInWar only (BattlefieldWG.cpp:1301+):
-	// the counts above already come from PlayersInWar, but the old map
-	// scan applied the buff to every same-team player on Northrend.
-	for guid, pTeam := range wg.PlayersInWar {
-		if sess := s.findSessionByGUID(guid); sess != nil {
-			if teamToBuff >= 0 && uint32(teamToBuff) == pTeam {
-				// BattlefieldWG.cpp:1352 player->SetAuraStack(
-				// SPELL_TENACITY, player, newStack): the stack count
-				// is the tenacity magnitude, not a bare 1-stack apply.
-				sess.unitSetAuraStackSelf(WGSpellTenacity, uint32(absStack))
-				if absStack >= 15 {
-					sess.applyAura(WGSpellGreatestHonor)
-				} else if absStack >= 10 {
-					sess.applyAura(WGSpellGreaterHonor)
-				} else if absStack >= 5 {
-					sess.applyAura(WGSpellGreatHonor)
+	// The old buff comes off the zone's players and the vehicles of the previously buffed team (BattlefieldWG.cpp:1322-1333).
+	if wg.TenacityTeam >= 0 {
+		old, vehicles := s.wgSessions(wgTeamRoster(wg.PlayersInZone, uint32(wg.TenacityTeam))), wgTeamRoster(wg.Vehicles, uint32(wg.TenacityTeam))
+		wg.mu.later(func() {
+			for _, sess := range old {
+				if uint32(sess.player.Level) >= s.Config.WintergraspPlayerMinLevel {
+					sess.removeAura(WGSpellTenacity)
 				}
-			} else {
-				sess.removeAura(WGSpellTenacity)
-				sess.removeAura(WGSpellGreatHonor)
-				sess.removeAura(WGSpellGreaterHonor)
-				sess.removeAura(WGSpellGreatestHonor)
+			}
+			for guid := range vehicles {
+				if vehicle := s.findCreatureMotion(WGMapID, 0, guid); vehicle != nil {
+					s.removeCreatureAura(creatureAuraKeyForMotion(vehicle), WGSpellTenacityVehicle)
+				}
+			}
+		})
+	}
+	if newStack == 0 {
+		wg.TenacityTeam = -1
+		return
+	}
+	wg.TenacityTeam = 0
+	if newStack < 0 {
+		wg.TenacityTeam, newStack = 1, -newStack
+	}
+	newStack = min(newStack, 20)
+	honor := WGSpellGreatestHonor
+	switch {
+	case newStack < 5:
+		honor = 0
+	case newStack < 10:
+		honor = WGSpellGreatHonor
+	case newStack < 15:
+		honor = WGSpellGreaterHonor
+	}
+	players, vehicles := s.wgSessions(wgTeamRoster(wg.PlayersInWar, uint32(wg.TenacityTeam))), wgTeamRoster(wg.Vehicles, uint32(wg.TenacityTeam))
+	wg.mu.later(func() {
+		for _, sess := range players {
+			sess.unitSetAuraStackSelf(WGSpellTenacity, uint32(newStack))
+			if honor != 0 {
+				sess.castSpellDirect(ctx, honor, sess.playerGUID)
 			}
 		}
+		for guid := range vehicles {
+			vehicle := s.findCreatureMotion(WGMapID, 0, guid)
+			if vehicle == nil {
+				continue
+			}
+			s.unitSetAuraStackCreature(ctx, vehicle, guid, WGSpellTenacityVehicle, uint32(newStack))
+			if honor != 0 {
+				s.castCreatureSpellTriggered(ctx, vehicle, honor, guid)
+			}
+		}
+	})
+}
+
+// wgTeamRoster is one team's half of a battlefield roster.
+func wgTeamRoster(roster map[uint64]uint32, team uint32) map[uint64]uint32 {
+	half := make(map[uint64]uint32)
+	for guid, t := range roster {
+		if t == team {
+			half[guid] = t
+		}
 	}
+	return half
 }
 
 // TickWG processes periodic Wintergrasp timer countdown and state transitions.
@@ -1676,21 +1738,14 @@ func (s *Server) UpdateWGTenacity() {
 func (s *Server) TickWG(ctx context.Context, delta time.Duration) {
 	wg := s.getOrCreateWGState()
 	wg.mu.Lock()
-	if !wg.Enabled {
+	if wg.UpdateTimer += delta; wg.UpdateTimer <= time.Second {
 		wg.mu.Unlock()
 		return
 	}
-	// Battlefield::Update (Battlefield.cpp:191-199): the spirit-healer
-	// resurrect timer ticks on every update, war or peace; each
-	// RESURRECTION_INTERVAL every graveyard resurrects its queue.
-	var queued map[uint64]uint64
-	wg.LastResurrectTimer -= delta
-	if wg.LastResurrectTimer <= 0 {
-		wg.LastResurrectTimer = wgResurrectInterval
-		if len(wg.ReviveQueue) != 0 {
-			queued = wg.ReviveQueue
-			wg.ReviveQueue = make(map[uint64]uint64)
-		}
+	delta, wg.UpdateTimer = wg.UpdateTimer, 0
+	if !wg.Enabled {
+		wg.mu.Unlock()
+		return
 	}
 	if wg.Timer > delta {
 		wg.Timer -= delta
@@ -1714,10 +1769,8 @@ func (s *Server) TickWG(ctx context.Context, delta time.Duration) {
 	// freed slots, kick expired will-be-kick marks, and kick AFK war
 	// members (KickAfkPlayers). C++ kicks in place during the sweep;
 	// Go collects GUIDs under wg.mu and teleports after unlock, since
-	// the teleport's zone-change path takes wg.mu. Expired invites are
-	// erased at kick time (C++ leaves the entry until leave-zone, but
-	// Go must free the slot for the same-pass re-invite); just-kicked
-	// GUIDs are excluded from that re-invite.
+	// the teleport's zone-change path takes wg.mu. Expired invites and
+	// kick marks stay until the player leaves the zone.
 	wg = s.getOrCreateWGState()
 	wg.mu.Lock()
 	var kickGUIDs []uint64
@@ -1741,42 +1794,42 @@ func (s *Server) TickWG(ctx context.Context, delta time.Duration) {
 		if wg.KickSweepTimer <= 0 {
 			wg.KickSweepTimer = wgKickSweepInterval
 			now := time.Now()
-			kicked := map[uint64]bool{}
+			for _, sess := range s.wgSessions(wg.PlayersInWar) {
+				if sess.player.PlayerFlags&playerFlagAFK != 0 {
+					kickGUIDs = append(kickGUIDs, sess.playerGUID)
+				}
+			}
 			for guid, inv := range wg.InvitedPlayers {
 				if !inv.Deadline.After(now) {
-					delete(wg.InvitedPlayers, guid)
-					kicked[guid] = true
 					kickGUIDs = append(kickGUIDs, guid)
 				}
 			}
-			s.inviteWGZoneToWar(wg, kicked)
+			s.inviteWGZoneToWar(wg)
 			for guid, deadline := range wg.PlayersWillBeKick {
-				if !deadline.After(now) {
-					delete(wg.PlayersWillBeKick, guid)
-					if !kicked[guid] {
-						kicked[guid] = true
-						kickGUIDs = append(kickGUIDs, guid)
-					}
-				}
-			}
-			for guid := range wg.PlayersInWar {
-				if sess := s.findSessionByGUID(guid); sess != nil && sess.player != nil && sess.player.PlayerFlags&playerFlagAFK != 0 {
-					if !kicked[guid] {
-						kicked[guid] = true
-						kickGUIDs = append(kickGUIDs, guid)
-					}
+				if !deadline.After(now) && !slices.Contains(kickGUIDs, guid) {
+					kickGUIDs = append(kickGUIDs, guid)
 				}
 			}
 		}
 	}
+	// Battlefield::Update (Battlefield.cpp:191-199): every RESURRECTION_INTERVAL,
+	// war or peace, each graveyard resurrects its queue.
+	var queued map[uint64]uint64
+	if wg.LastResurrectTimer -= delta; wg.LastResurrectTimer <= 0 {
+		wg.LastResurrectTimer = wgResurrectInterval
+		if len(wg.ReviveQueue) != 0 {
+			queued = wg.ReviveQueue
+			wg.ReviveQueue = make(map[uint64]uint64)
+		}
+	}
 	wg.mu.Unlock()
+	if grouping {
+		s.sendWGWarning(ctx, WGTextStartGrouping)
+	}
 	for _, guid := range kickGUIDs {
 		if sess := s.findSessionByGUID(guid); sess != nil {
 			s.kickWGPlayerFromBattlefield(sess)
 		}
-	}
-	if grouping {
-		s.broadcastWGZoneMessage("Wintergrasp grouping has begun — the battle starts in 15 minutes!")
 	}
 	if len(queued) != 0 {
 		s.resurrectWGQueuedPlayers(ctx, queued)
@@ -2011,6 +2064,11 @@ func (s *Server) handleWGPlayerEnter(sess *session) {
 		return
 	}
 
+	if _, inside := wg.PlayersInZone[sess.playerGUID]; inside {
+		wg.mu.Unlock()
+		return
+	}
+
 	playerTeam := teamForRace(sess.player.Race)
 	// Battlefield::HandlePlayerEnterZone (Battlefield.cpp:80-102) always
 	// adds the player to the zone roster m_players, but in wartime only
@@ -2022,31 +2080,25 @@ func (s *Server) handleWGPlayerEnter(sess *session) {
 	// in-flight, arena/BG, and min-level guards live in
 	// inviteWGPlayerToWar and apply on this path too.
 	wg.PlayersInZone[sess.playerGUID] = playerTeam
-	if wg.IsActive {
-		if _, inWar := wg.PlayersInWar[sess.playerGUID]; !inWar {
-			if _, invited := wg.InvitedPlayers[sess.playerGUID]; !invited {
-				if wg.warAndInvitedCount(playerTeam) < int(s.Config.WintergraspPlayerMax) {
-					s.inviteWGPlayerToWar(wg, sess, playerTeam)
-				} else {
-					wg.PlayersWillBeKick[sess.playerGUID] = time.Now().Add(wgKickDelay)
-					s.inviteWGPlayerToQueue(wg, sess, playerTeam)
-				}
-			}
-		}
+	active, phaseShift := wg.IsActive, WGSpellAllianceControlPhaseShift
+	if wg.DefenderTeam == WGTeamHorde {
+		phaseShift = WGSpellHordeControlPhaseShift
+	}
+	if active && wg.warAndInvitedCount(playerTeam) < int(s.Config.WintergraspPlayerMax) {
+		s.inviteWGPlayerToWar(wg, sess, playerTeam)
+	} else if active {
+		wg.PlayersWillBeKick[sess.playerGUID] = time.Now().Add(wgKickDelay)
+		s.inviteWGPlayerToQueue(wg, sess, playerTeam)
 	} else if wg.Timer <= WGStartGroupingDuration {
 		s.inviteWGPlayerToQueue(wg, sess, playerTeam)
 	}
-
-	// Apply continent/zone phase shift
-	if wg.DefenderTeam == WGTeamAlliance {
-		sess.applyAura(WGSpellAllianceControlPhaseShift)
-	} else {
-		sess.applyAura(WGSpellHordeControlPhaseShift)
-	}
 	wg.mu.Unlock()
 
+	if !active {
+		removeWGAuras(sess)
+	}
+	sess.applyAura(phaseShift)
 	s.sendWGInitWorldStatesTo(sess)
-	s.UpdateWGTenacity()
 }
 
 // handleWGPlayerLeave processes a player leaving Wintergrasp.
@@ -2064,10 +2116,14 @@ func (s *Server) handleWGPlayerLeave(sess *session) {
 	// and OnPlayerLeaveWar; the default reason is BF_LEAVE_REASON_EXITED
 	// (WorldSession.h:267, 0x08). The send sits here, after the war
 	// erase and before the aura strips below, matching that order.
-	_, wasInWar := wg.PlayersInWar[sess.playerGUID]
-	wasActive := wg.IsActive
-	delete(wg.PlayersInWar, sess.playerGUID)
-	if wasInWar && wasActive {
+	if _, inside := wg.PlayersInZone[sess.playerGUID]; !inside {
+		wg.mu.Unlock()
+		return
+	}
+	active := wg.IsActive
+	_, inWar := wg.PlayersInWar[sess.playerGUID]
+	if inWar = inWar && active; inWar {
+		delete(wg.PlayersInWar, sess.playerGUID)
 		buf := protocol.NewBuffer(7)
 		buf.WriteU32(WGBattleID)
 		buf.WriteU8(8)
@@ -2099,18 +2155,17 @@ func (s *Server) handleWGPlayerLeave(sess *session) {
 	// after the unlock: ejecting passengers can strip auras whose
 	// remove arms take wg.mu (the 2584 arm below), so despawning
 	// under the lock self-deadlocks.
-	if wasInWar && wasActive && !sess.loggingOut {
-		s.despawnPlayerVehicleCreatureBase(context.Background(), sess)
+	if inWar {
+		if g := s.findGroupByID(sess.groupID); g != nil {
+			sess.removeFromGroup(context.Background(), g, sess, groupRemoveMethodDefault)
+		}
+		if !sess.loggingOut {
+			s.despawnPlayerVehicleCreatureBase(context.Background(), sess)
+			removeWGAuras(sess)
+		}
+		removeWGPhaseShifts(sess)
+		s.UpdateWGTenacity()
 	}
-
-	sess.removeAura(WGSpellRecruit)
-	sess.removeAura(WGSpellCorporal)
-	sess.removeAura(WGSpellLieutenant)
-	sess.removeAura(WGSpellTenacity)
-	sess.removeAura(WGSpellTowerControl)
-	sess.removeAura(WGSpellGreatHonor)
-	sess.removeAura(WGSpellGreaterHonor)
-	sess.removeAura(WGSpellGreatestHonor)
 
 	// The 2584 strip runs after the unlock for the same reason:
 	// removeAura's 2584 remove arm dequeues from the WG revive queue
@@ -2118,8 +2173,10 @@ func (s *Server) handleWGPlayerLeave(sess *session) {
 	if queued {
 		sess.removeAura(2584) // SPELL_WAITING_FOR_RESURRECT
 	}
-
-	s.UpdateWGTenacity()
+	if !active {
+		removeWGAuras(sess)
+	}
+	removeWGPhaseShifts(sess)
 }
 
 // promoteNearbyWGPlayers is the shared HandlePromotion fan-out
