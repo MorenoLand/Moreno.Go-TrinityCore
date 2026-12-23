@@ -559,6 +559,8 @@ type creatureConditionTarget struct {
 	// carries it as target 1, not null): unit arms fail on it via the
 	// null ToUnit arm, while CONDITION_NONE still meets.
 	goTarget bool
+	// peerGUID is the creature a player endpoint sees as condition target 1.
+	peerGUID uint64
 }
 
 // checkCreatureSpellCastConditions mirrors the Spell::CheckCast conditions
@@ -612,6 +614,11 @@ func (s *Server) checkCreatureSpellCastConditions(ctx context.Context, m *creatu
 			return creatureConditionTarget{}, false
 		}
 	}
+	return s.meetConditionRows(ctx, rows, resolve)
+}
+
+// meetConditionRows is ConditionMgr::IsObjectMeetToConditionList (ConditionMgr.cpp:883-926) over resolved ConditionTarget endpoints.
+func (s *Server) meetConditionRows(ctx context.Context, rows []conditionRow, resolve func(int64) (creatureConditionTarget, bool)) bool {
 	groupMet := make(map[int64]bool)
 	for i := range rows {
 		row := &rows[i]
@@ -656,48 +663,75 @@ func (s *Server) checkCreatureSpellCastConditions(ctx context.Context, m *creatu
 // (the caller flips, matching Condition::Meets, ConditionMgr.cpp:592-597).
 // Creature endpoints carry only the condition types C++ evaluates through
 // Unit/WorldObject arms without a Player (ConditionMgr.cpp:146-456): NONE,
-// AURA, ZONEID, MAPID, AREAID, LEVEL, ALIVE, HP_VAL, HP_PCT. The player-only
+// AURA, ZONEID, WORLD_STATE, ACTIVE_EVENT, INSTANCE_INFO, MAPID, AREAID,
+// CREATURE_TYPE, PHASEMASK, LEVEL, NEAR_CREATURE, NEAR_GAMEOBJECT,
+// OBJECT_ENTRY_GUID, TYPE_MASK, ALIVE, HP_VAL, HP_PCT. The player-only
 // arms (object->ToPlayer() is null for a creature — CONDITION_ITEM,
 // ITEM_EQUIPPED, REPUTATION_RANK, TEAM, SKILL, the quest family, SPELL,
 // DAILY_QUEST_DONE, PET_TYPE, TAXI, QUESTSTATE, QUEST_OBJECTIVE_PROGRESS,
 // GAMEMASTER, ACHIEVEMENT, TITLE and the rest) fail on a creature endpoint,
-// like C++ (condMeets stays false). ZONEID/AREAID have no Go model on
-// creature motions (no zone/area fields) and fail closed. Player endpoints
+// like C++ (condMeets stays false). Player endpoints
 // delegate to the session evaluator with the row re-targeted at 0,
 // preserving the exact player-path semantics (including its fail-closed
 // unmodeled types).
 func (s *Server) evalCreatureConditionTarget(ctx context.Context, row conditionRow, tgt creatureConditionTarget) (bool, error) {
 	if tgt.sess != nil {
 		row.ConditionTarget = 0
-		return tgt.sess.evalCondition(ctx, row, 0, 0)
-	}
-	if tgt.goTarget {
-		// Unit arms (AURA, LEVEL, ALIVE, HP_VAL, HP_PCT, the player-only
-		// family) fail on a GO via the null ToUnit arm
-		// (ConditionMgr.cpp:146-456); MAPID/ZONEID/AREAID have no GO
-		// position model here and fail closed, like ZONEID/AREAID
-		// already do on creature motions. CONDITION_NONE meets.
-		return row.ConditionType == 0, nil
+		return tgt.sess.evalCondition(ctx, row, 0, tgt.peerGUID)
 	}
 	m := tgt.motion
 	if m == nil {
-		return false, nil
+		// A gameobject target without a live record still meets CONDITION_NONE.
+		return tgt.goTarget && row.ConditionType == 0, nil
+	}
+	s.motionMu.Lock()
+	mapID, instanceID, x, y, z, phase, reach := m.Map, m.InstanceID, m.X, m.Y, m.Z, luaRangePhase(m.PhaseMask), float64(m.combatReachOrDefault())
+	s.motionMu.Unlock()
+	typeID, typeMask := uint32(3), creatureObjectTypeMask
+	if tgt.goTarget {
+		typeID, typeMask, reach = 5, 0x0021, 0
 	}
 	switch row.ConditionType {
 	case 0: // CONDITION_NONE
 		return true, nil
+	case 4: // CONDITION_ZONEID
+		zoneID, _ := s.zoneAndAreaID(mapID, x, y, z, 0)
+		return zoneID == uint32(row.Value1), nil
+	case 11: // CONDITION_WORLD_STATE
+		return uint64(row.Value2) == s.getWorldState(uint32(row.Value1)), nil
+	case 12: // CONDITION_ACTIVE_EVENT
+		_, active := s.cachedActiveGameEvents(ctx)[row.Value1]
+		return active, nil
+	case 13: // CONDITION_INSTANCE_INFO: boss states only, like the player path
+		return row.Value3 == 2 && s.instanceBossState(mapID, instanceID, uint32(row.Value1)) == uint8(row.Value2), nil
+	case 22: // CONDITION_MAPID
+		return mapID == uint32(row.Value1), nil
+	case 23: // CONDITION_AREAID
+		_, areaID := s.zoneAndAreaID(mapID, x, y, z, 0)
+		return areaID == uint32(row.Value1), nil
+	case 26: // CONDITION_PHASEMASK
+		return phase&uint32(row.Value1) != 0, nil
+	case 29: // CONDITION_NEAR_CREATURE
+		return s.nearestCreatureEntryInRange(mapID, instanceID, uint32(row.Value1), float32(row.Value2), x, y, z, reach, phase, m.GUID, row.Value3 == 0), nil
+	case 30: // CONDITION_NEAR_GAMEOBJECT
+		return s.nearestGameObjectEntryInRange(ctx, mapID, instanceID, uint32(row.Value1), float32(row.Value2), x, y, z, reach, phase), nil
+	case 31: // CONDITION_OBJECT_ENTRY_GUID
+		return typeID == uint32(row.Value1) && (row.Value2 == 0 || m.Entry == uint32(row.Value2)) && (row.Value3 == 0 || uint32(m.GUID&0xFFFFFF) == uint32(row.Value3)), nil
+	case 32: // CONDITION_TYPE_MASK
+		return uint16(row.Value1)&typeMask != 0, nil
+	}
+	if tgt.goTarget {
+		return false, nil
+	}
+	switch row.ConditionType {
 	case 1: // CONDITION_AURA — ConditionMgr.cpp:149: the creature target's
 		// HasAuraEffect(Value1, Value2), via the live creature-aura record.
 		if s == nil {
 			return false, nil
 		}
 		return s.creatureHasAuraEffectIndex(creatureAuraKeyForMotion(m), uint32(row.Value1), int(row.Value2)), nil
-	case 4: // CONDITION_ZONEID — creature motions carry no zone id
-		return false, nil
-	case 22: // CONDITION_MAPID
-		return m.Map == uint32(row.Value1), nil
-	case 23: // CONDITION_AREAID — creature motions carry no area id
-		return false, nil
+	case 24: // CONDITION_CREATURE_TYPE
+		return int64(uint8(m.CreatureType)) == row.Value1, nil
 	case 27: // CONDITION_LEVEL (ConditionMgr.cpp:338-340: CompareValues(Value2, level, Value1))
 		return compareValues(int(row.Value2), int64(m.Level), row.Value1), nil
 	case 36: // CONDITION_ALIVE (ConditionMgr.cpp:443-446: unit->IsAlive())
@@ -1263,7 +1297,7 @@ func (s *session) evalCondition(ctx context.Context, row conditionRow, creatureE
 	case 22: // CONDITION_MAPID
 		return s.player != nil && uint32(row.Value1) == s.player.Map, nil
 	case 23: // CONDITION_AREAID
-		return s.player != nil && uint32(row.Value1) == s.player.Zone, nil
+		return s.player != nil && uint32(row.Value1) == s.areaID, nil
 	case 24: // CONDITION_CREATURE_TYPE
 		if s.server.WorldStore == nil || creatureEntry == 0 {
 			return false, nil
@@ -1627,11 +1661,15 @@ func (s *session) nearestCreatureEntryInRange(entry uint32, radius float32, x, y
 	if s == nil || s.server == nil || s.player == nil {
 		return false
 	}
-	srv := s.server
-	srv.motionMu.Lock()
-	defer srv.motionMu.Unlock()
-	for _, motion := range srv.motionMapLocked(s.player.Map, s.player.InstanceID) {
-		if motion == nil || motion.Map != s.player.Map || motion.InstanceID != s.player.InstanceID {
+	return s.server.nearestCreatureEntryInRange(s.player.Map, s.player.InstanceID, entry, radius, x, y, z, originReach, originPhase, excludeGUID, alive)
+}
+
+// nearestCreatureEntryInRange is the map-level scan behind the session form.
+func (s *Server) nearestCreatureEntryInRange(mapID, instanceID, entry uint32, radius, x, y, z float32, originReach float64, originPhase uint32, excludeGUID uint64, alive bool) bool {
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	for _, motion := range s.motionMapLocked(mapID, instanceID) {
+		if motion == nil || motion.Map != mapID || motion.InstanceID != instanceID {
 			continue
 		}
 		if motion.Entry != entry || motion.GUID == excludeGUID {
@@ -1721,8 +1759,13 @@ func (s *session) nearestGameObjectEntryInRange(ctx context.Context, entry uint3
 	if s == nil || s.player == nil || s.server == nil {
 		return false
 	}
+	return s.server.nearestGameObjectEntryInRange(ctx, s.player.Map, s.player.InstanceID, entry, radius, x, y, z, originReach, originPhase)
+}
+
+// nearestGameObjectEntryInRange is the map-level scan behind the session form.
+func (s *Server) nearestGameObjectEntryInRange(ctx context.Context, mapID, instanceID, entry uint32, radius, x, y, z float32, originReach float64, originPhase uint32) bool {
 	found := false
-	s.scanNearbyGameObjectsAt(ctx, s.player.Map, s.player.InstanceID, x, y, radius+float32(originReach), func(g nearbyGameObject) {
+	s.scanNearbyGameObjectsAtServer(ctx, mapID, instanceID, x, y, radius+float32(originReach), func(g nearbyGameObject) {
 		if found || g.entry != entry || luaRangePhase(g.phaseMask)&luaRangePhase(originPhase) == 0 {
 			return
 		}

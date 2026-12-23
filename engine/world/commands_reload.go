@@ -251,7 +251,7 @@ func (s *session) runReloadArm(ctx context.Context, arm reloadArm, quiet bool) b
 	// pre-reload rows — the probe alone would make the "reloaded"
 	// message a lie. C++ re-runs LoadSmartAIFromDB here
 	// (cs_reload.cpp:1156-1163); the conditions arm likewise refreshes
-	// the smart-event condition skip-set, the one conditions cache Go
+	// the smart-event conditions, the one conditions cache Go
 	// holds (every other conditions read is on demand).
 	if arm.table == "smart_scripts" {
 		s.server.reloadSmartScripts(ctx)

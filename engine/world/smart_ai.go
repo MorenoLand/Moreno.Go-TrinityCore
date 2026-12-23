@@ -658,13 +658,8 @@ type smartScriptState struct {
 // handleAreaTrigger, so such rows can never fire). The repo placeholder
 // world.db carries zero rows, so this is a no-op there; a populated
 // world DB fills the maps. Instance sources are out of scope. The
-// conditions table is loaded alongside as a skip-set: TDB 26091 carries
-// 1,205 SourceType-22 (smart event) condition rows, 69 of them on AGGRO
-// events (18 distinct events), and Go has no conditions engine, so an event
-// with any condition row never fires rather than firing unconditionally —
-// the conservative twin of IsObjectMeetingSmartEventConditions
-// (SmartScript.cpp:240, ProcessEventsFor). A missing conditions table
-// leaves the set empty, which is exact: no table means no conditions.
+// SourceType-22 conditions are loaded alongside and evaluated per event by
+// smartMeetsConditions; a missing conditions table means no conditions.
 func (s *Server) loadSmartScripts(ctx context.Context) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
@@ -772,25 +767,26 @@ func (s *Server) loadSmartScripts(ctx context.Context) {
 	s.loadSmartConditions(ctx)
 }
 
-// loadSmartConditions fills the smart-event condition skip-set (see
-// loadSmartScripts). A query error (missing table) leaves it empty.
+// loadSmartConditions loads the CONDITION_SOURCE_TYPE_SMART_EVENT rows; a query error leaves the store empty.
 func (s *Server) loadSmartConditions(ctx context.Context) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
 	}
-	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT SourceEntry, SourceId FROM conditions WHERE SourceType = 22`)
+	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT SourceEntry, SourceId, SourceGroup, ElseGroup, ConditionTypeOrReference, ConditionTarget, ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition FROM conditions WHERE SourceTypeOrReferenceId = 22 ORDER BY SourceEntry, SourceId, SourceGroup, ElseGroup`)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
-	conds := make(map[smartConditionKey]struct{})
+	conds := make(map[smartConditionKey][]conditionRow)
 	for rows.Next() {
-		var entry int32
-		var id uint32
-		if err := rows.Scan(&entry, &id); err != nil {
+		var key smartConditionKey
+		var group int64
+		var row conditionRow
+		if err := rows.Scan(&key.entry, &key.sourceType, &group, &row.ElseGroup, &row.ConditionType, &row.ConditionTarget, &row.Value1, &row.Value2, &row.Value3, &row.Negative); err != nil || group < 1 {
 			continue
 		}
-		conds[smartConditionKey{entry: entry, id: id}] = struct{}{}
+		key.id = uint32(group - 1)
+		conds[key] = append(conds[key], row)
 	}
 	s.smartScriptsMu.Lock()
 	s.smartConditions = conds
@@ -800,7 +796,7 @@ func (s *Server) loadSmartConditions(ctx context.Context) {
 // reloadSmartScripts is the `.reload smart_scripts` twin of C++
 // HandleReloadSmartScripts (cs_reload.cpp:1156-1163), which re-runs
 // SmartAIMgr::LoadSmartAIFromDB: the load-once guard drops so the
-// loader re-reads the table (and the conditions skip-set with it).
+// loader re-reads the table (and the event conditions with it).
 // Attached motions keep their loaded events, matching C++ — live
 // SmartScripts hold their own mEvents copies (SmartScript.h:107), so
 // only creatures spawned or attached after the reload see new rows.
@@ -816,7 +812,7 @@ func (s *Server) reloadSmartScripts(ctx context.Context) {
 	s.loadSmartScripts(ctx)
 }
 
-// reloadSmartConditions re-reads the smart-event condition skip-set:
+// reloadSmartConditions re-reads the smart-event conditions:
 // the `.reload conditions` leg for SmartAI. C++ reloads the whole
 // conditions store (sConditionMgr->LoadConditions) and SmartScript
 // checks it live per event; Go snapshots the SourceType-22 rows, so
@@ -825,21 +821,41 @@ func (s *Server) reloadSmartConditions(ctx context.Context) {
 	s.loadSmartConditions(ctx)
 }
 
-// smartConditionKey is one conditions row for a smart event: SourceType 22,
-// SourceEntry = entryOrGuid, SourceId = event id (ConditionMgr.h).
+// smartConditionKey addresses a smart event's conditions: SourceEntry is
+// entryOrGuid, SourceId the script source type, SourceGroup the event id + 1
+// (ConditionMgr.cpp:1055-1069).
 type smartConditionKey struct {
-	entry int32
-	id    uint32
+	entry      int32
+	sourceType uint32
+	id         uint32
 }
 
-func (s *Server) smartHasConditions(entry int32, id uint32) bool {
-	if s == nil {
-		return false
-	}
+// smartMeetsConditions is ConditionMgr::IsObjectMeetingSmartEventConditions:
+// target 0 is the invoker, target 1 the script's creature or gameobject.
+func (s *Server) smartMeetsConditions(ctx context.Context, motion *creatureMotion, row *smartScriptRow, invokerGUID uint64) bool {
 	s.smartScriptsMu.RLock()
-	defer s.smartScriptsMu.RUnlock()
-	_, ok := s.smartConditions[smartConditionKey{entry: entry, id: id}]
-	return ok
+	rows := s.smartConditions[smartConditionKey{entry: row.entryOrGUID, sourceType: row.sourceType, id: row.id}]
+	s.smartScriptsMu.RUnlock()
+	if len(rows) == 0 {
+		return true
+	}
+	base := creatureConditionTarget{motion: motion, goTarget: motion.BaseIsGameObject}
+	return s.meetConditionRows(ctx, rows, func(target int64) (creatureConditionTarget, bool) {
+		switch {
+		case target == 1:
+			return base, !motion.BaseIsAreaTrigger
+		case target != 0 || invokerGUID == 0:
+			return creatureConditionTarget{}, false
+		}
+		if sess := s.findSessionByGUID(invokerGUID); sess != nil && sess.player != nil {
+			return creatureConditionTarget{sess: sess, peerGUID: motion.GUID}, true
+		}
+		if invokerGUID == motion.GUID {
+			return base, true
+		}
+		invoker := s.findCreatureMotion(motion.Map, motion.InstanceID, invokerGUID)
+		return creatureConditionTarget{motion: invoker}, invoker != nil
+	})
 }
 
 func (s *Server) smartRowsFor(entry int32) []*smartScriptRow {
@@ -881,7 +897,7 @@ func (s *Server) smartRowsForAT(entry int32) []*smartScriptRow {
 // C++ (GET_SCRIPT_RET returns false with no script). TDB 26091: 130
 // SmartTrigger bindings, exactly the 130 src-2 entryOrGuids, so the
 // gate is a no-op on this data; it guards custom DB rows. A missing
-// table leaves the set empty, like the conditions skip-set.
+// table leaves the set empty, like the event conditions.
 func (s *Server) loadSmartAreaTriggerBindings(ctx context.Context) {
 	if s == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
@@ -1310,9 +1326,8 @@ func (st *smartScriptState) inPhase(mask uint32) bool {
 
 // smartProcessEvents is SmartScript::ProcessEventsFor (:221-250): every
 // non-LINK event of the given type runs, nested calls capped at 10.
-// Conditioned events never fire from here (the skip-set in loadSmartScripts);
-// C++ checks conditions at this same point (:240), not inside ProcessEvent,
-// so LINK-chained events keep firing condition-free below.
+// Conditions are checked here (:239), not inside ProcessEvent, so LINK-chained
+// events fire condition-free.
 func (s *Server) smartProcessEvents(ctx context.Context, motion *creatureMotion, eventType uint32, invokerGUID uint64, var0, var1 uint32) {
 	st := s.smartStateFor(ctx, motion)
 	if st == nil {
@@ -1329,7 +1344,7 @@ func (s *Server) smartProcessEvents(ctx context.Context, motion *creatureMotion,
 			continue
 		}
 		if ev.row.eventType == eventType {
-			if s.smartHasConditions(ev.row.entryOrGUID, ev.row.id) {
+			if !s.smartMeetsConditions(ctx, motion, ev.row, invokerGUID) {
 				continue
 			}
 			s.smartProcessEvent(ctx, motion, st, ev, invokerGUID, var0, var1)
@@ -2390,7 +2405,7 @@ func (s *Server) smartProcessEvent(ctx context.Context, motion *creatureMotion, 
 // window instead of firing); on pass, re-arm on the repeat window, then
 // run the action.
 func (s *Server) smartProcessTimedAction(ctx context.Context, motion *creatureMotion, st *smartScriptState, ev *smartScriptEvent, min, max uint32, invokerGUID uint64, var0, var1 uint32) {
-	if s.smartHasConditions(ev.row.entryOrGUID, ev.row.id) {
+	if !s.smartMeetsConditions(ctx, motion, ev.row, invokerGUID) {
 		if min > 5000 {
 			min = 5000
 		}

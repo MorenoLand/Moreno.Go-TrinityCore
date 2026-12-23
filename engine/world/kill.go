@@ -3435,7 +3435,7 @@ func (s *Server) cleanupExpiredInstanceSaves(ctx context.Context) {
 	_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM respawn WHERE instanceId > 0 AND instanceId NOT IN (SELECT id FROM instance)")
 	_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_instance WHERE instance > 0 AND instance NOT IN (SELECT id FROM instance)")
 	_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM group_instance WHERE instance > 0 AND instance NOT IN (SELECT id FROM instance)")
-	_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM group_instance USING group_instance LEFT JOIN `groups` AS g ON group_instance.guid = g.guid WHERE g.guid IS NULL")
+	_, _ = s.CharactersStore.DB.ExecContext(ctx, "DELETE FROM group_instance WHERE guid NOT IN (SELECT guid FROM `groups`)")
 }
 
 // loadCreatureRespawnTimes mirrors Map::LoadRespawnTimes (Map.cpp:4497):
