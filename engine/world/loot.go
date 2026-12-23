@@ -1301,7 +1301,7 @@ func (s *session) hasQuestForItem(ctx context.Context, itemID uint32) bool {
 				COALESCE(RequiredItemCount4, 0), COALESCE(RequiredItemCount5, 0), COALESCE(RequiredItemCount6, 0),
 				COALESCE(ItemDrop1, 0), COALESCE(ItemDrop2, 0), COALESCE(ItemDrop3, 0), COALESCE(ItemDrop4, 0),
 				COALESCE(ItemDropQuantity1, 0), COALESCE(ItemDropQuantity2, 0), COALESCE(ItemDropQuantity3, 0), COALESCE(ItemDropQuantity4, 0),
-				COALESCE(Type, 0), COALESCE(Flags, 0)
+				COALESCE(QuestInfoID, 0), COALESCE(Flags, 0)
 			FROM quest_template WHERE ID = ?`, entry.QuestID).Scan(
 			&reqIDs[0], &reqIDs[1], &reqIDs[2], &reqIDs[3], &reqIDs[4], &reqIDs[5],
 			&reqCounts[0], &reqCounts[1], &reqCounts[2], &reqCounts[3], &reqCounts[4], &reqCounts[5],
@@ -1391,7 +1391,7 @@ func (s *session) hasQuestForItemEx(ctx context.Context, itemID uint32, excludeQ
 				COALESCE(RequiredItemCount4, 0), COALESCE(RequiredItemCount5, 0), COALESCE(RequiredItemCount6, 0),
 				COALESCE(ItemDrop1, 0), COALESCE(ItemDrop2, 0), COALESCE(ItemDrop3, 0), COALESCE(ItemDrop4, 0),
 				COALESCE(ItemDropQuantity1, 0), COALESCE(ItemDropQuantity2, 0), COALESCE(ItemDropQuantity3, 0), COALESCE(ItemDropQuantity4, 0),
-				COALESCE(Type, 0), COALESCE(Flags, 0)
+				COALESCE(QuestInfoID, 0), COALESCE(Flags, 0)
 			FROM quest_template WHERE ID = ?`, entry.QuestID).Scan(
 			&reqIDs[0], &reqIDs[1], &reqIDs[2], &reqIDs[3], &reqIDs[4], &reqIDs[5],
 			&reqCounts[0], &reqCounts[1], &reqCounts[2], &reqCounts[3], &reqCounts[4], &reqCounts[5],

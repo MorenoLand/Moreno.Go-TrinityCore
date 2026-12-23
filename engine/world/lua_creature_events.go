@@ -11055,7 +11055,7 @@ func (s *session) luaQuest(ctx context.Context, questID uint32) *scripting.Objec
 	var id, level, minLevel, flags, nextID, chainNextID, prevID, questType int64
 	var title string
 	if s != nil && s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT ID, COALESCE(LogTitle, ''), COALESCE(QuestLevel, 0), COALESCE(MinLevel, 0), COALESCE(Flags, 0), COALESCE(RewardNextQuest, 0), COALESCE(NextQuestID, 0), COALESCE(PrevQuestId, 0), COALESCE(Type, 0) FROM quest_template WHERE ID = ?`, questID).Scan(&id, &title, &level, &minLevel, &flags, &chainNextID, &nextID, &prevID, &questType)
+		_ = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT ID, COALESCE(LogTitle, ''), COALESCE(QuestLevel, 0), COALESCE(MinLevel, 0), COALESCE(Flags, 0), COALESCE(RewardNextQuest, 0), COALESCE((SELECT NextQuestID FROM quest_template_addon a WHERE a.ID = quest_template.ID), 0), COALESCE((SELECT PrevQuestID FROM quest_template_addon a WHERE a.ID = quest_template.ID), 0), COALESCE(QuestInfoID, 0) FROM quest_template WHERE ID = ?`, questID).Scan(&id, &title, &level, &minLevel, &flags, &chainNextID, &nextID, &prevID, &questType)
 	}
 	if id == 0 {
 		id = int64(questID)

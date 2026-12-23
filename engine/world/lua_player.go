@@ -9566,7 +9566,7 @@ func (s *session) elunaCanCompleteQuest(ctx context.Context, questID uint32) boo
 		RequiredNpcOrGoCount1, RequiredNpcOrGoCount2, RequiredNpcOrGoCount3, RequiredNpcOrGoCount4,
 		RequiredItemId1, RequiredItemId2, RequiredItemId3, RequiredItemId4, RequiredItemId5, RequiredItemId6,
 		RequiredItemCount1, RequiredItemCount2, RequiredItemCount3, RequiredItemCount4, RequiredItemCount5, RequiredItemCount6,
-		COALESCE(RewOrReqMoney, 0), COALESCE(RepObjectiveFaction, 0), COALESCE(RepObjectiveValue, 0),
+		COALESCE(RewardMoney, 0), COALESCE(RequiredFactionId1, 0), COALESCE(RequiredFactionValue1, 0),
 		COALESCE(RequiredPlayerKills, 0)
 		FROM quest_template WHERE ID = ?`, questID).Scan(&flags,
 		&reqNpc1, &reqNpc2, &reqNpc3, &reqNpc4,

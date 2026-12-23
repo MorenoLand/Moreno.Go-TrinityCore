@@ -339,7 +339,7 @@ func (s *session) canRewardQuest(ctx context.Context, questID uint32, msg bool) 
 	flags := view.Detail.Flags
 	// Player::CanRewardQuest (Player.cpp:15064-15067): a quest that is
 	// neither DF nor auto-complete must already be complete in the log.
-	if !s.questIsDFQuest(ctx, questID) && !s.questIsAutoComplete(ctx, questID, flags) {
+	if !s.questIsDFQuest(ctx, questID) && !s.questIsAutoComplete(ctx, questID, flags) && flags&questAutoCompleteFlags == 0 {
 		if status, serr := s.characterQuestStatus(ctx, questID); serr != nil || status != questStatusComplete {
 			return false
 		}
@@ -685,7 +685,7 @@ func (s *session) applyQuestRewardGrants(ctx context.Context, view questRewardVi
 				if nextData, derr := s.loadQuestDetailData(ctx, nextQuestID); derr == nil {
 					var chainSpecialFlags int64
 					_ = wdb.QueryRowContext(ctx, "SELECT SpecialFlags FROM quest_template_addon WHERE ID = ?", nextQuestID).Scan(&chainSpecialFlags)
-					if (nextData.Flags&questFlagsAutoAccept != 0 || chainSpecialFlags&4 != 0) && s.canAddQuest(ctx, nextQuestID, true) {
+					if !s.server.Config.QuestIgnoreAutoAccept && (nextData.Flags&questFlagsAutoAccept != 0 || chainSpecialFlags&4 != 0) && s.canAddQuest(ctx, nextQuestID, true) {
 						s.addQuestToPlayer(ctx, nextQuestID, giverGUID)
 						s.fireCreatureQuestHook(ctx, giverGUID, scripting.CreatureEventOnQuestAccept, s.luaQuest(ctx, nextQuestID))
 						// SmartAI::OnQuestAccept twin (SmartAI.cpp:777-780).
@@ -1504,53 +1504,13 @@ func buildQuestFailed(questID, reason uint32) []byte {
 	return packet.Bytes()
 }
 
+// calculateQuestRewardXP is GetXPReward times RATE_XP_QUEST, as granted (Player.cpp:15401) and shown in the reward block (QuestDef.cpp:267).
 func (s *session) calculateQuestRewardXP(ctx context.Context, questID, xpDiff uint32) uint32 {
-	if xpDiff >= 9 {
+	xp := s.questXPRewardRaw(ctx, questID, xpDiff)
+	if xp == 0 {
 		return 0
 	}
-	// Quest::GetXPReward (QuestDef.cpp:202-215): the quest's own level feeds
-	// the QuestXP.dbc lookup; the player level substitutes only for level -1
-	// quests. The diff-factor scaling and RoundXPValue apply before the
-	// quest XP rate.
-	var qLevel int64
-	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT QuestLevel FROM quest_template WHERE ID = ?", questID).Scan(&qLevel)
-	}
-	playerLevel := int64(0)
-	if s.player != nil {
-		playerLevel = int64(s.player.Level)
-	}
-	if qLevel <= 0 {
-		qLevel = playerLevel
-	}
-	if qLevel < 1 {
-		qLevel = 1
-	} else if qLevel > 100 {
-		qLevel = 100
-	}
-	entry, ok := questXPDBC[uint32(qLevel)]
-	if !ok {
-		return 0
-	}
-	diffFactor := 2*(qLevel-playerLevel) + 20
-	if diffFactor < 1 {
-		diffFactor = 1
-	} else if diffFactor > 10 {
-		diffFactor = 10
-	}
-	xp := roundQuestXPValue(uint32(diffFactor) * entry[xpDiff] / 10)
-	if s.server != nil {
-		// Quest::GetXPReward (QuestDef.cpp:218-221): a nonzero
-		// MinQuestScaledXPRatio floors the reward at the scaled
-		// difficulty value, before the quest XP rate.
-		if ratio := s.server.Config.MinQuestScaledXpRatio; ratio > 0 {
-			if minScaledXP := roundQuestXPValue(entry[xpDiff]) * uint32(ratio) / 100; minScaledXP > xp {
-				xp = minScaledXP
-			}
-		}
-		xp = uint32(float64(xp) * s.server.Config.XPRateQuest)
-	}
-	return xp
+	return uint32(float32(xp) * float32(s.server.Config.XPRateQuest))
 }
 
 var questXPDBC = map[uint32][9]uint32{
@@ -1641,25 +1601,26 @@ var questXPDBC = map[uint32][9]uint32{
 // value; int32() recovers it. Negative money is required money (returned
 // as-is); positive rewards scale by RATE_MONEY_QUEST, and at max level the
 // quest pays the better of the normal reward and the max-level bonus
-// (GetRewMoneyMaxLevel), which is zero under QUEST_FLAGS_NO_MONEY_FROM_XP.
-// Go exposes no money-rate config; the C++ defaults are 1.0, so the rate
-// arms are identity here.
+// (GetRewMoneyMaxLevel, scaled by RATE_MONEY_MAX_LEVEL_QUEST), which is zero
+// under QUEST_FLAGS_NO_MONEY_FROM_XP.
 func (s *session) questRewOrReqMoney(detail questDetailData) int32 {
 	raw := int32(detail.RewardMoney)
-	if raw < 0 {
+	if raw < 0 || s.server == nil {
 		return raw
 	}
-	if s.player == nil || s.server == nil || uint32(s.player.Level) < s.server.Config.MaxPlayerLevel {
+	raw = int32(float32(raw) * float32(s.server.Config.RateQuestMoney))
+	if s.player == nil || uint32(s.player.Level) < s.server.Config.MaxPlayerLevel {
 		return raw
 	}
-	bonus := int32(0)
-	if detail.Flags&questFlagsNoMoneyFromXP == 0 {
-		bonus = int32(detail.RewardBonusMoney)
+	return max(int32(s.server.questMoneyMaxLevel(detail.Flags, detail.RewardBonusMoney)), raw)
+}
+
+// questMoneyMaxLevel is Quest::GetRewMoneyMaxLevel (QuestDef.cpp:300-308).
+func (s *Server) questMoneyMaxLevel(flags, bonus uint32) uint32 {
+	if flags&questFlagsNoMoneyFromXP != 0 {
+		return 0
 	}
-	if bonus > raw {
-		return bonus
-	}
-	return raw
+	return uint32(float32(bonus) * float32(s.Config.RateQuestMoneyMaxLevel))
 }
 
 // applyMoneyDelta mirrors Player::ModifyMoney (Player.cpp:22821-22845) as a
@@ -1781,7 +1742,7 @@ func (s *session) questMoneyChanged(ctx context.Context) {
 			continue
 		}
 		var reqMoney int64
-		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(RewOrReqMoney, 0) FROM quest_template WHERE ID = ?", questID).Scan(&reqMoney); err != nil || reqMoney >= 0 {
+		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(RewardMoney, 0) FROM quest_template WHERE ID = ?", questID).Scan(&reqMoney); err != nil || reqMoney >= 0 {
 			continue
 		}
 		required := -reqMoney

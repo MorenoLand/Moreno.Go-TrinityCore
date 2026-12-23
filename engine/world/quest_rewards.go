@@ -133,8 +133,12 @@ func (s *session) questIsRepeatable(ctx context.Context, questID uint32) bool {
 }
 
 // questIsAutoComplete mirrors Quest::IsAutoComplete (QuestDef.cpp:315):
-// Method == 0 (the default) or the QUEST_FLAGS_AUTOCOMPLETE bit in Flags.
+// Method == 0 (the default) or the QUEST_FLAGS_AUTOCOMPLETE bit in Flags,
+// never under Quests.IgnoreAutoComplete.
 func (s *session) questIsAutoComplete(ctx context.Context, questID uint32, flags uint32) bool {
+	if s.server != nil && s.server.Config.QuestIgnoreAutoComplete {
+		return false
+	}
 	if flags&questAutoCompleteFlags != 0 {
 		return true
 	}
@@ -142,7 +146,7 @@ func (s *session) questIsAutoComplete(ctx context.Context, questID uint32, flags
 		return false
 	}
 	var method int64
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Method, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method); err != nil {
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(QuestType, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method); err != nil {
 		return false
 	}
 	return method == 0
@@ -359,7 +363,7 @@ func (s *session) canCompleteRepeatableQuest(ctx context.Context, questID uint32
 	}
 	// Player::CanRewardQuest (Player.cpp:15064-15067): non-autocomplete,
 	// non-DF quests must already be complete.
-	if !s.questIsDFQuest(ctx, questID) && !s.questIsAutoComplete(ctx, questID, view.Detail.Flags) {
+	if !s.questIsDFQuest(ctx, questID) && !s.questIsAutoComplete(ctx, questID, view.Detail.Flags) && view.Detail.Flags&questAutoCompleteFlags == 0 {
 		if status, serr := s.characterQuestStatus(ctx, questID); serr != nil || status != questStatusComplete {
 			return false
 		}

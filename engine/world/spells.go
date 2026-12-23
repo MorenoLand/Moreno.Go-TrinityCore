@@ -65707,10 +65707,9 @@ func (s *session) handleEffectQuestStart(ctx context.Context, eff wotlk.SpellEff
 		}
 		// Quest::IsAutoAccept (QuestDef.cpp:310-313): the quest load path
 		// ORs QUEST_FLAGS_AUTO_ACCEPT into Flags when SpecialFlags has 4
-		// (QuestDef.cpp:193), so either leg auto-accepts. The
-		// CONFIG_QUEST_IGNORE_AUTO_ACCEPT gate has no Go world-config model
-		// (same precedent as CONFIG_CAST_UNSTUCK in EffectStuck).
-		if data.Flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0 {
+		// (QuestDef.cpp:193), so either leg auto-accepts unless
+		// Quests.IgnoreAutoAccept is set.
+		if !s.server.Config.QuestIgnoreAutoAccept && (data.Flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0) {
 			// Player::CanAddQuest (Player.cpp:14946), msg=false arm: the
 			// full gate, not just a free quest-log slot — a quest whose
 			// source item cannot be stored is also refused. The manual

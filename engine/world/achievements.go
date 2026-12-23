@@ -2065,7 +2065,7 @@ func (s *session) checkAllAchievementCriteria(ctx context.Context) {
 					for _, questID := range questIDs {
 						args = append(args, questID)
 					}
-					zoneRows, zerr := wdb.DB.QueryContext(ctx, fmt.Sprintf("SELECT ID, ZoneOrSort FROM quest_template WHERE ID IN (%s)", placeholders), args...)
+					zoneRows, zerr := wdb.DB.QueryContext(ctx, fmt.Sprintf("SELECT ID, QuestSortID FROM quest_template WHERE ID IN (%s)", placeholders), args...)
 					if zerr == nil {
 						zoneCounts := make(map[uint32]uint32)
 						for zoneRows.Next() {

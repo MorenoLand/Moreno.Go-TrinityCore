@@ -1581,7 +1581,7 @@ func (s *session) fastOpenQuestGiverQuest(ctx context.Context, guid uint64, q go
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&specialFlags)
 	}
-	if flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0 {
+	if !s.server.Config.QuestIgnoreAutoAccept && (flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0) {
 		// Player::SendPreparedQuest (Player.cpp:14833-14834): CanAddQuest
 		// runs before CanTakeQuest, so a full log answers SMSG_QUESTLOG_FULL
 		// even when the quest is also untakeable.

@@ -260,6 +260,7 @@ type questDetailData struct {
 	PacketRewardMoney int32
 	PacketRewardXP    uint32
 	PacketRewardHonor uint32
+	IgnoreAutoAccept  bool
 }
 
 // sendQuestGiverQuestInvalid mirrors Player::SendCanTakeQuestResponse
@@ -339,7 +340,7 @@ func (s *session) handleQuestgiverQueryQuest(ctx context.Context, payload []byte
 	// QUEST_SPECIAL_FLAGS_AUTO_ACCEPT (0x4) into _flags at load, so Go (raw DB
 	// read) must OR both legs. Go checked only the SpecialFlags leg, so quests
 	// flagged via quest_template.Flags never auto-accepted here.
-	if (data.Flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0) && s.canAddQuest(ctx, questID, true) {
+	if !s.server.Config.QuestIgnoreAutoAccept && (data.Flags&questFlagsAutoAccept != 0 || specialFlags&4 != 0) && s.canAddQuest(ctx, questID, true) {
 		s.addQuestToPlayer(ctx, questID, guid)
 		// Eluna CREATURE_EVENT_ON_QUEST_ACCEPT (event 31), fired from
 		// Player::AddQuestAndCheckCompletion (Player.cpp:15119 region).
@@ -860,7 +861,7 @@ func (s *session) addQuestToPlayer(ctx context.Context, questID uint32, questGiv
 	// the new quest.
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
 		var questFlags, repFac1, repFac2 int64
-		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(Flags, 0), COALESCE(RepObjectiveFaction, 0), COALESCE(RepObjectiveFaction2, 0) FROM quest_template WHERE ID = ?`, questID).Scan(&questFlags, &repFac1, &repFac2); err == nil {
+		if err := s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(Flags, 0), COALESCE(RequiredFactionId1, 0), COALESCE(RequiredFactionId2, 0) FROM quest_template WHERE ID = ?`, questID).Scan(&questFlags, &repFac1, &repFac2); err == nil {
 			if repFac1 > 0 {
 				s.setFactionVisible(ctx, uint32(repFac1))
 			}
@@ -1491,7 +1492,8 @@ func (s *session) loadQuestDetailData(ctx context.Context, questID uint32) (ques
 	}
 	// Quest::BuildQuestRewards (QuestDef.cpp:266-270) wire values.
 	data.PacketRewardMoney = s.questRewOrReqMoney(data)
-	data.PacketRewardXP = s.questXPRewardRaw(ctx, questID, data.RewardXPDifficulty)
+	data.IgnoreAutoAccept = s.server.Config.QuestIgnoreAutoAccept
+	data.PacketRewardXP = s.calculateQuestRewardXP(ctx, questID, data.RewardXPDifficulty)
 	honorLevel := questLevel
 	if honorLevel <= 0 && s.player != nil {
 		honorLevel = int64(s.player.Level)
@@ -1551,7 +1553,12 @@ func buildQuestGiverDetails(data questDetailData, giverGUID, informGUID uint64, 
 	} else {
 		packet.WriteU8(0)
 	}
-	packet.WriteU32(data.Flags)
+	// GossipDef.cpp:411: Quests.IgnoreAutoAccept hides the auto-accept bit here only.
+	if data.IgnoreAutoAccept {
+		packet.WriteU32(data.Flags &^ questFlagsAutoAccept)
+	} else {
+		packet.WriteU32(data.Flags)
+	}
 	packet.WriteU32(data.SuggestedGroupNum)
 	packet.WriteU8(0)
 	// Quest::BuildQuestRewards (QuestDef.cpp:238-268): with

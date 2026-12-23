@@ -4402,47 +4402,29 @@ func (s *session) handleLfdPlayerLockInfoRequest(ctx context.Context, payload []
 	return true
 }
 
-// questXPRewardRaw mirrors Quest::GetXPReward (QuestDef.cpp:202-228): the raw
-// XP value written by HandleLfgPlayerLockInfoRequestOpcode, without the
-// RATE_XP_QUEST grant-time multiplier.
+// questXPRewardRaw mirrors Quest::GetXPReward (QuestDef.cpp:202-228), before
+// the quest XP rate. Only a level -1 quest takes the player's level.
 func (s *session) questXPRewardRaw(ctx context.Context, questID, xpDiff uint32) uint32 {
-	// Quest::GetXPReward (QuestDef.cpp:202-228) is the raw wire value written
-	// by HandleLfgPlayerLockInfoRequestOpcode: the quest/player level
-	// diffFactor and RoundXPValue apply, but RATE_XP_QUEST never does — C++
-	// multiplies the rate only at grant time (Player.cpp:15401), so the
-	// rate-baked calculateQuestRewardXP helper must not be used here.
-	// CONFIG_MIN_QUEST_SCALED_XP_RATIO has no Go config knob and defaults to
-	// 0 upstream, so the floor arm stays inert.
-	if xpDiff >= 9 {
+	if xpDiff >= 9 || s.player == nil || s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return 0
 	}
-	var qLevel int64
-	if s.server != nil && s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT QuestLevel FROM quest_template WHERE ID = ?", questID).Scan(&qLevel)
+	var level int64
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT QuestLevel FROM quest_template WHERE ID = ?", questID).Scan(&level); err != nil {
+		return 0
 	}
-	playerLevel := int64(0)
-	if s.player != nil {
-		playerLevel = int64(s.player.Level)
+	if level == -1 {
+		level = int64(s.player.Level)
 	}
-	if qLevel <= 0 {
-		qLevel = playerLevel
-	}
-	if qLevel < 1 {
-		qLevel = 1
-	} else if qLevel > 100 {
-		qLevel = 100
-	}
-	entry, ok := questXPDBC[uint32(qLevel)]
+	entry, ok := questXPDBC[uint32(level)]
 	if !ok {
 		return 0
 	}
-	diffFactor := 2*(qLevel-playerLevel) + 20
-	if diffFactor < 1 {
-		diffFactor = 1
-	} else if diffFactor > 10 {
-		diffFactor = 10
+	diffFactor := min(max(2*(level-int64(s.player.Level))+20, 1), 10)
+	xp := roundQuestXPValue(uint32(diffFactor) * entry[xpDiff] / 10)
+	if ratio := s.server.Config.MinQuestScaledXpRatio; ratio > 0 {
+		xp = max(xp, roundQuestXPValue(entry[xpDiff])*uint32(ratio)/100)
 	}
-	return roundQuestXPValue(uint32(diffFactor) * entry[xpDiff] / 10)
+	return xp
 }
 
 // roundQuestXPValue mirrors Quest::RoundXPValue (QuestDef.cpp:504-514).

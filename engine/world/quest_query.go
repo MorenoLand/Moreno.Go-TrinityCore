@@ -85,6 +85,11 @@ func (s *session) handleQuestQuery(ctx context.Context, payload []byte) bool {
 		s.debug("quest query failed", "account", s.accountName, "quest", questID, "error", err)
 		return true
 	}
+	// Quest::BuildQueryData (QuestDef.cpp:426-427): both money fields are sent with their rates applied.
+	if int32(data.RewardMoney) > 0 {
+		data.RewardMoney = uint32(int32(float32(data.RewardMoney) * float32(s.server.Config.RateQuestMoney)))
+	}
+	data.RewardBonusMoney = s.server.questMoneyMaxLevel(data.Flags, data.RewardBonusMoney)
 	s.debug("quest query response", "account", s.accountName, "quest", questID)
 	return s.write(uint16(protocol.OpcodeSMSG_QUEST_QUERY_RESPONSE), buildQuestQueryResponse(data), true) == nil
 }

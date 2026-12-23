@@ -554,7 +554,7 @@ func (s *session) handleLookupQuest(ctx context.Context, query string) bool {
 		s.sendSysMessage("World data is unavailable.")
 		return true
 	}
-	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT entry, Title, QuestLevel FROM quest_template ORDER BY entry")
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT ID, COALESCE(LogTitle, ''), QuestLevel FROM quest_template ORDER BY ID")
 	if err != nil {
 		s.sendSysMessage("World data is unavailable.")
 		return true
@@ -565,7 +565,8 @@ func (s *session) handleLookupQuest(ctx context.Context, query string) bool {
 	var count uint32
 	found := false
 	for rows.Next() {
-		var entry, level uint32
+		var entry uint32
+		var level int32
 		var title string
 		if err := rows.Scan(&entry, &title, &level); err != nil {
 			continue
@@ -609,8 +610,8 @@ func (s *session) handleLookupQuestID(ctx context.Context, arg string) bool {
 		return true
 	}
 	var title string
-	var level uint32
-	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT Title, QuestLevel FROM quest_template WHERE entry = ?", id).Scan(&title, &level); err != nil || title == "" {
+	var level int32
+	if err := s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(LogTitle, ''), QuestLevel FROM quest_template WHERE ID = ?", id).Scan(&title, &level); err != nil || title == "" {
 		s.sendSysMessage("No quest found.")
 		return true
 	}

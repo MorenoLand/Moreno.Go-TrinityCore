@@ -40,11 +40,6 @@ const (
 	questDialogReward                      = 10
 )
 
-// questLowLevelHideDiff mirrors CONFIG_QUEST_LOW_LEVEL_HIDE_DIFF
-// ("Quests.LowLevelHideDiff", World.cpp:1126): the gray-quest band below
-// which the dialog icon degrades to its low-level variant.
-const questLowLevelHideDiff = 4
-
 func QuestAllowedInRaid(questType, flags uint32, difficulty uint8, raidGroup, ignoreRaid bool) bool {
 	if !raidGroup || ignoreRaid {
 		return true
@@ -761,17 +756,12 @@ func (s *session) canTakeQuest(ctx context.Context, questID uint32) (bool, error
 	return true, nil
 }
 
-// questHighLevelHideDiff mirrors CONFIG_QUEST_HIGH_LEVEL_HIDE_DIFF
-// ("Quests.HighLevelHideDiff", World.cpp:1129): Go has no world-config model
-// for it, so the C++ default of 7 is used.
-const questHighLevelHideDiff = 7
-
 // canSeeStartQuest mirrors Player::CanSeeStartQuest (Player.cpp:14913-14924),
 // the cheat gate's first disjunct in HandleQuestgiverChooseRewardOpcode
 // (QuestHandler.cpp:299): an auto-complete quest the player never accepted
 // (status NONE) still has to be see-startable. It is CanTakeQuest minus the
 // status, timed-quest and ConditionMgr arms, with the MinLevel gate replaced
-// by the high-level hide-diff rule (player level + 7 >= MinLevel). The
+// by the high-level hide-diff rule (player level + Quests.HighLevelHideDiff >= MinLevel). The
 // Satisfy* blocks are the same twins canTakeQuest uses; the breadcrumb arm
 // recurses into CanTakeQuest exactly like the C++ (Player.cpp:15750).
 // DisableMgr has no Go model (same delta as canTakeQuest).
@@ -797,7 +787,7 @@ func (s *session) canSeeStartQuest(ctx context.Context, questID uint32) bool {
 		}
 	}
 	// Player.cpp:14921 — the hide-diff rule, not the SatisfyQuestLevel gate.
-	if int64(s.player.Level)+questHighLevelHideDiff < minLvl {
+	if int64(s.player.Level)+int64(s.server.Config.QuestHighLevelHideDiff) < minLvl {
 		return false
 	}
 	if allowableClasses.Valid && allowableClasses.Int64 > 0 && s.player.Class > 0 {
@@ -1149,7 +1139,7 @@ func (s *session) questDialogStarterStatus(ctx context.Context, questID uint32) 
 	if questLevel <= 0 {
 		questLevel = playerLevel
 	}
-	isNotLowLevel := playerLevel <= questLevel+questLowLevelHideDiff
+	isNotLowLevel := playerLevel <= questLevel+int64(s.server.Config.QuestLowLevelHideDiff)
 	repeatable := t.specialFlags&questSpecialRepeatable != 0
 	daily := t.flags&questFlagsDaily != 0
 	weekly := t.flags&questFlagsWeekly != 0
@@ -1188,7 +1178,7 @@ func (s *session) loadQuestDialogTemplate(ctx context.Context, questID uint32) q
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return t
 	}
-	_ = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(qt.Flags, 0), COALESCE(qta.SpecialFlags, 0), COALESCE(qt.MinLevel, 0), COALESCE(qta.MaxLevel, 0), COALESCE(qt.QuestLevel, 0), COALESCE(qt.ZoneOrSort, 0)
+	_ = s.server.WorldStore.DB.QueryRowContext(ctx, `SELECT COALESCE(qt.Flags, 0), COALESCE(qta.SpecialFlags, 0), COALESCE(qt.MinLevel, 0), COALESCE(qta.MaxLevel, 0), COALESCE(qt.QuestLevel, 0), COALESCE(qt.QuestSortID, 0)
 		FROM quest_template qt LEFT JOIN quest_template_addon qta ON qta.ID = qt.ID WHERE qt.ID = ?`, questID).Scan(&t.flags, &t.specialFlags, &t.minLevel, &t.maxLevel, &t.questLevel, &t.zoneOrSort)
 	return t
 }
@@ -1342,10 +1332,10 @@ func (s *session) loadQuestMenuItem(ctx context.Context, questID, icon uint32, p
 	// from the quest_template_addon SpecialFlags still apply.
 	var method, specialFlags int64
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Method, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method)
+		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(QuestType, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method)
 		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&specialFlags)
 	}
-	isAutoComplete := method == 0 || uint32(flags)&questAutoCompleteFlags != 0
+	isAutoComplete := !s.server.Config.QuestIgnoreAutoComplete && (method == 0 || uint32(flags)&questAutoCompleteFlags != 0)
 	autoCompleteByte := isAutoComplete &&
 		specialFlags&questSpecialRepeatable != 0 &&
 		uint32(flags)&(questFlagsDaily|questFlagsWeekly) == 0 &&
@@ -1738,10 +1728,10 @@ func (s *session) handlePushQuestToParty(ctx context.Context, payload []byte) bo
 	// AUTOCOMPLETE flag (QuestDef.cpp:315), IsRepeatable = SpecialFlags & 1.
 	var method, specialFlags int64
 	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
-		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(Method, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method)
+		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(QuestType, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method)
 		_ = s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(SpecialFlags, 0) FROM quest_template_addon WHERE ID = ?", questID).Scan(&specialFlags)
 	}
-	isAutoComplete := method == 0 || data.Flags&questAutoCompleteFlags != 0
+	isAutoComplete := !s.server.Config.QuestIgnoreAutoComplete && (method == 0 || data.Flags&questAutoCompleteFlags != 0)
 	isRepeatable := specialFlags&questSpecialRepeatable != 0
 	autoCompleteShare := (isAutoComplete && isRepeatable && data.Flags&(questFlagsDaily|questFlagsWeekly) == 0) || data.Flags&questAutoCompleteFlags != 0
 
@@ -1855,7 +1845,7 @@ func (s *session) handlePushQuestToParty(ctx context.Context, payload []byte) bo
 		// (Player.cpp:15253) inherits the sharer's remaining time instead of
 		// starting a fresh TimeAllowed. After the add the sharer is answered
 		// ACCEPT_QUEST and the receiver's sharing info is cleared.
-		if data.Flags&questFlagsAutoAccept != 0 && receiver.canAddQuest(ctx, questID, true) {
+		if !s.server.Config.QuestIgnoreAutoAccept && data.Flags&questFlagsAutoAccept != 0 && receiver.canAddQuest(ctx, questID, true) {
 			receiver.addQuestToPlayer(ctx, questID, s.playerGUID)
 			s.sendPushToPartyResponse(receiver.playerGUID, QuestPartyMsgAcceptQuest)
 			receiver.sharingQuestID = 0
@@ -2415,7 +2405,7 @@ func (s *session) canCompleteQuest(ctx context.Context, questID uint32) bool {
 		RequiredNpcOrGoCount1, RequiredNpcOrGoCount2, RequiredNpcOrGoCount3, RequiredNpcOrGoCount4,
 		RequiredItemId1, RequiredItemId2, RequiredItemId3, RequiredItemId4, RequiredItemId5, RequiredItemId6,
 		RequiredItemCount1, RequiredItemCount2, RequiredItemCount3, RequiredItemCount4, RequiredItemCount5, RequiredItemCount6,
-		COALESCE(RewOrReqMoney, 0), COALESCE(RepObjectiveFaction, 0), COALESCE(RepObjectiveValue, 0),
+		COALESCE(RewardMoney, 0), COALESCE(RequiredFactionId1, 0), COALESCE(RequiredFactionValue1, 0),
 		COALESCE(RequiredPlayerKills, 0)
 		FROM quest_template WHERE ID = ?`, questID)
 	err := row.Scan(&flags,
@@ -2445,9 +2435,9 @@ func (s *session) canCompleteQuest(ctx context.Context, questID uint32) bool {
 	// Quest::IsAutoComplete (QuestDef.cpp:315) — Method == 0 also counts, not
 	// just the QUEST_FLAGS_AUTOCOMPLETE bit.
 	autoComplete := uint32(flags)&questAutoCompleteFlags != 0
-	if !autoComplete {
+	if !autoComplete && !s.server.Config.QuestIgnoreAutoComplete {
 		var method int64
-		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(Method, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method); err == nil && method == 0 {
+		if err := wdb.QueryRowContext(ctx, "SELECT COALESCE(QuestType, 0) FROM quest_template WHERE ID = ?", questID).Scan(&method); err == nil && method == 0 {
 			autoComplete = true
 		}
 	}
