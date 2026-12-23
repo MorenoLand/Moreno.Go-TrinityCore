@@ -226,7 +226,7 @@ func (s *Server) dealSplitDamageToCaster(ctx context.Context, victimGUID uint64,
 		if attackerSess != nil && attackerSess.player != nil {
 			if playerPowerType(attackerSess.player) == powerRage {
 				factor := uint32(float32(attackerSess.player.AttackTime) / 1000.0 * 3.5)
-				if pts := rewardRagePoints(uint32(attackerSess.player.Level), split+absorbed, factor, true, attackerSess.rageFromDamageDealtPct(), false); pts > 0 {
+				if pts := attackerSess.server.rewardRagePoints(uint32(attackerSess.player.Level), split+absorbed, factor, true, attackerSess.rageFromDamageDealtPct(), false); pts > 0 {
 					attackerSess.adjustSpellPower(ctx, attackerGUID, powerRage, int64(pts))
 				}
 			}

@@ -2016,7 +2016,7 @@ func (s *session) executeMeleeSwing(ctx context.Context, target combatTarget, at
 			if outcome == protocol.MeleeHitCrit {
 				factor *= 2
 			}
-			if pts := rewardRagePoints(uint32(s.player.Level), damage+absorbedDmg, factor, true, s.rageFromDamageDealtPct(), false); pts > 0 {
+			if pts := s.server.rewardRagePoints(uint32(s.player.Level), damage+absorbedDmg, factor, true, s.rageFromDamageDealtPct(), false); pts > 0 {
 				s.adjustSpellPower(ctx, s.playerGUID, powerRage, int64(pts))
 			}
 		}

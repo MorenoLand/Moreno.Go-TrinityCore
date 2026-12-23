@@ -7850,12 +7850,6 @@ func (s *session) durabilityRepairAll(ctx context.Context, cost bool, discountMo
 	return total
 }
 
-// durabilityLossChanceOnHit folds TrinityCore's DurabilityLossChance.Damage
-// config (World.cpp:619, default 0.5): roll_chance_f(rate) is a percent roll,
-// so 0.5 means a 0.5% chance per hit. There is no Go rate config (runes.go
-// precedent), so the default is folded as a constant.
-const durabilityLossChanceOnHit = 0.005
-
 // rollDurabilityLossOnHit mirrors the two random-durability arms of
 // Unit::DealDamage (Unit.cpp:906-913 HIT TAKEN on a player victim, 925-931 HIT
 // DONE by a player attacker): on a non-lethal hit with damage > 0 the side
@@ -7879,7 +7873,7 @@ func (s *session) rollDurabilityLossOnHit(ctx context.Context, damage uint32) {
 		return
 	}
 	// roll_chance_f(rate): percent roll against DurabilityLossChance.Damage.
-	if rand.Float64() >= durabilityLossChanceOnHit {
+	if rand.Float64()*100 >= s.server.Config.DurabilityLossChanceDamage {
 		return
 	}
 	// DurabilityPointLossForEquipSlot: GetItemByPos(INVENTORY_SLOT_BAG_0,

@@ -1,6 +1,9 @@
 package world
 
-import "math"
+import (
+	"math"
+	"time"
+)
 
 // octRegenHPPerSpiritFormula mirrors the formula of Player::OCTRegenHPPerSpirit
 // (Player.cpp:5562-5574): baseSpirit = min(spirit, 50), moreSpirit = spirit -
@@ -45,10 +48,8 @@ func (s *Server) octRegenMPPerSpt(classID, level uint32, spirit float64) float64
 	return spirit * float64(moreRatio)
 }
 
-// octRegenLowLevelMultiplier mirrors the level<15 multiplier applied to the
-// regen rates in Player::RegenerateHealth and Player::Regenerate(POWER_MANA)
-// (Player.cpp:2239-2241, 2135-2136): rate * (2.066 - level*0.066), with the
-// default rate of 1.0 since Go has no RATE_HEALTH/RATE_POWER_MANA config.
+// octRegenLowLevelMultiplier is the level<15 multiplier on the health and mana
+// rates (Player.cpp:2135-2136, 2239-2240): 2.066 - level*0.066.
 func octRegenLowLevelMultiplier(level uint8) float64 {
 	if level < 15 {
 		return 2.066 - float64(level)*0.066
@@ -56,14 +57,62 @@ func octRegenLowLevelMultiplier(level uint8) float64 {
 	return 1
 }
 
-// manaRegenTickGain mirrors the spirit term of the 2s POWER_MANA regen tick
-// (Player.cpp:2130-2144: addValue = UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER *
-// ManaIncreaseRate * 0.001 * m_regenTimer): with m_regenTimer = 2000ms the
-// factor is 2.0, and the flat modifier's spirit term is sqrt(Intellect) *
-// OCTRegenMPPerSpirit() (StatSystem.cpp:916). The mp5 aura/base terms are
-// unmodeled bigger-unit slices.
-func (s *Server) manaRegenTickGain(classID uint32, level uint8, intellect, spirit uint32) uint32 {
-	return uint32(math.Sqrt(float64(intellect)) * s.octRegenMPPerSpt(classID, uint32(level), float64(spirit)) * octRegenLowLevelMultiplier(level) * 2.0)
+// regeneratePower mirrors Player::Regenerate (Player.cpp:2114-2229) for one 2s
+// tick, carrying fractions between ticks; it reports whether the power changed.
+func (s *session) regeneratePower(power int, inCombat bool, now time.Time) bool {
+	p, c := s.player, &s.server.Config
+	maximum := s.effectiveMaxPower(power)
+	if maximum == 0 || s.hasAuraTypeWithAmount(spellAuraPreventRegeneratePower, int32(power)) {
+		return false
+	}
+	add := 0.0
+	switch power {
+	case 0:
+		// UNIT_FIELD_POWER_REGEN_FLAT_MODIFIER and its interrupted form (StatSystem.cpp:912-935).
+		spiritMult, mp5, interruptPct := s.auraManaRegenTerms()
+		spirit := math.Sqrt(float64(p.Stats[3])) * s.server.octRegenMPPerSpt(uint32(p.Class), uint32(p.Level), float64(p.Stats[4])) * float64(spiritMult)
+		if now.Sub(s.lastCastTime) < 5*time.Second {
+			spirit *= float64(interruptPct) / 100
+		}
+		add = (float64(mp5) + float64(p.ItemManaRegenBonus)/5 + spirit) * c.RateMana * octRegenLowLevelMultiplier(p.Level) * 2
+	case powerRage:
+		if !inCombat && !s.hasAuraType(spellAuraInterruptRegen) {
+			add = -20 * c.RateRageLoss
+		}
+	case 3:
+		add = 20 * c.RateEnergy
+	case powerRunicPower:
+		if !inCombat && !s.hasAuraType(spellAuraInterruptRegen) {
+			add = -30 * c.RateRunicPowerLoss
+		}
+	}
+	if power != 0 {
+		flat, mult := s.auraPowerRegenTerms(power)
+		add *= float64(mult)
+		// Butchery requires combat.
+		if power != powerRunicPower || inCombat {
+			add += float64(int64(flat) * 2000 / 5000)
+		}
+	}
+	current := p.Powers[power]
+	if add == 0 || add < 0 && current == 0 || add > 0 && current >= maximum {
+		return false
+	}
+	add += s.powerFraction[power]
+	whole := uint32(math.Abs(add))
+	next := current
+	switch {
+	case add < 0 && current > whole:
+		next, s.powerFraction[power] = current-whole, add+float64(whole)
+	case add < 0:
+		next, s.powerFraction[power] = 0, 0
+	case uint64(current)+uint64(whole) > uint64(maximum):
+		next, s.powerFraction[power] = maximum, 0
+	default:
+		next, s.powerFraction[power] = current+whole, add-float64(whole)
+	}
+	p.Powers[power] = next
+	return next != current
 }
 
 // sendFoodEmoteVisual ports the food-emote arm of Player::RegenerateAll

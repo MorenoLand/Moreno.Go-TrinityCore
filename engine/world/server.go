@@ -955,7 +955,8 @@ type session struct {
 	fatigueTimer              int32
 	lastFatigueTick           time.Time
 	lastRegenTick             time.Time
-	lastFoodEmote             time.Time // Player::RegenerateAll food-emote timer (Player.cpp:2086-2111): the 5s visual check, advanced on the 2s regen tick like m_foodEmoteTimerCount += m_regenTimer
+	powerFraction             [7]float64 // Player::m_powerFraction
+	lastFoodEmote             time.Time  // Player::RegenerateAll food-emote timer (Player.cpp:2086-2111): the 5s visual check, advanced on the 2s regen tick like m_foodEmoteTimerCount += m_regenTimer
 	lastRestBonusUpdate       time.Time
 	innTriggerID              uint32
 	// Player::_restFlagMask (Player.h:2403): one bit per rest source —
@@ -2438,7 +2439,7 @@ func (s *Server) updatePlayerRegeneration(ctx context.Context, now time.Time) {
 			if isPolymorphed {
 				gainF = float64(p.MaxHealth) / 3.0
 			} else if !inCombat || inCombatRegen {
-				gainF = s.octRegenHPPerSpirit(uint32(p.Class), uint32(p.Level), float64(p.Stats[4])) * octRegenLowLevelMultiplier(p.Level)
+				gainF = s.octRegenHPPerSpirit(uint32(p.Class), uint32(p.Level), float64(p.Stats[4])) * s.Config.RateHealth * octRegenLowLevelMultiplier(p.Level)
 				if inCombatRegen {
 					gainF *= float64(sess.getTotalAuraModifier(spellAuraModRegenDuringCombat)) / 100
 				} else {
@@ -2475,158 +2476,13 @@ func (s *Server) updatePlayerRegeneration(ctx context.Context, now time.Time) {
 		}
 
 		// 2. Power regeneration
-		switch p.Class {
-		case 1: // Warrior: rage decays out of combat
-			if !inCombat && p.Powers[1] > 0 && !sess.hasAuraType(spellAuraInterruptRegen) && !sess.hasAuraTypeWithAmount(spellAuraPreventRegeneratePower, 1) {
-				// Player::Regenerate POWER_RAGE (Player.cpp:2147-2155):
-				// -20 per 2s tick, scaled by the 110 misc-rage multiplier
-				// plus the 85 misc-rage flat arm * tickMs/5000
-				// (Player.cpp:2163-2168). The decay is skipped entirely when
-				// the player carries an INTERRUPT_REGEN (94) aura
-				// (Player.cpp:2147: !HasAuraType(SPELL_AURA_INTERRUPT_REGEN)).
-				flat, mult := sess.auraPowerRegenTerms(1)
-				decay := int64(float64(-20)*float64(mult) + float64(flat)*0.4)
-				maxRage := sess.effectiveMaxPower(1)
-				if nv := int64(p.Powers[1]) + decay; decay != 0 && nv != int64(p.Powers[1]) {
-					if nv < 0 {
-						nv = 0
-					}
-					if nv > int64(maxRage) {
-						nv = int64(maxRage)
-					}
-					p.Powers[1] = uint32(nv)
-					fields[unitFieldPower1+1] = p.Powers[1]
-					changed = true
-				}
-			} else if inCombat && !sess.hasAuraTypeWithAmount(spellAuraPreventRegeneratePower, 1) {
-				// Player::Regenerate POWER_RAGE in combat (Player.cpp:2175-2179):
-				// the decay arm is out-of-combat-only, but the 85 misc-rage
-				// flat arm still applies (no INTERRUPT_REGEN gate on it),
-				// gaining flat * 2000ms/5000ms per 2s tick.
-				flat, _ := sess.auraPowerRegenTerms(1)
-				gain := int64(float64(flat) * 0.4)
-				maxRage := sess.effectiveMaxPower(1)
-				if nv := int64(p.Powers[1]) + gain; gain != 0 && nv != int64(p.Powers[1]) {
-					if nv < 0 {
-						nv = 0
-					}
-					if nv > int64(maxRage) {
-						nv = int64(maxRage)
-					}
-					p.Powers[1] = uint32(nv)
-					fields[unitFieldPower1+1] = p.Powers[1]
-					changed = true
-				}
+		for _, power := range [...]int{3, 0, powerRage, powerRunicPower} {
+			if power == powerRunicPower && p.Class != 6 {
+				continue
 			}
-		case 4: // Rogue: energy regenerates 20 per 2s tick
-			maxEnergy := sess.effectiveMaxPower(3)
-			// Player::Regenerate (Player.cpp:2121): SPELL_AURA_PREVENT_REGENERATE_POWER
-			// (294) with amount==POWER_ENERGY blocks energy regen outright
-			// (HasAuraTypeWithValue, Unit.cpp:4698).
-			if p.Powers[3] < maxEnergy && !sess.hasAuraTypeWithAmount(spellAuraPreventRegeneratePower, 3) {
-				// Player::Regenerate POWER_ENERGY (Player.cpp:2157-2159):
-				// 0.01 * 2000ms = 20 per 2s tick, scaled by the 110
-				// misc-energy multiplier plus the 85 misc-energy flat arm
-				// * tickMs/5000 (Player.cpp:2163-2168). The C++ fraction
-				// carry (m_powerFraction) has no Go model — truncated.
-				flat, mult := sess.auraPowerRegenTerms(3)
-				gain := int64(float64(20)*float64(mult) + float64(flat)*0.4)
-				if nv := int64(p.Powers[3]) + gain; gain != 0 && nv != int64(p.Powers[3]) {
-					if nv < 0 {
-						nv = 0
-					}
-					if nv > int64(maxEnergy) {
-						nv = int64(maxEnergy)
-					}
-					p.Powers[3] = uint32(nv)
-					fields[unitFieldPower1+3] = p.Powers[3]
-					changed = true
-				}
-			}
-		case 6: // Death Knight: runic power decays out of combat
-			if !inCombat && p.Powers[6] > 0 && !sess.hasAuraType(spellAuraInterruptRegen) && !sess.hasAuraTypeWithAmount(spellAuraPreventRegeneratePower, 6) {
-				// Player::Regenerate POWER_RUNIC_POWER
-				// (Player.cpp:2154-2160): -30 per 2s tick, scaled by the
-				// 110 misc-runic multiplier. The 85 misc-runic flat arm is
-				// skipped out of combat (Player.cpp:2177-2179: the flat arm
-				// runs only when power != POWER_RUNIC_POWER or in combat —
-				// Butchery requires combat). Same INTERRUPT_REGEN
-				// (94) skip gate as rage (Player.cpp:2155).
-				_, mult := sess.auraPowerRegenTerms(6)
-				maxRunic := sess.effectiveMaxPower(6)
-				decay := int64(float64(-30) * float64(mult))
-				if nv := int64(p.Powers[6]) + decay; decay != 0 && nv != int64(p.Powers[6]) {
-					if nv < 0 {
-						nv = 0
-					}
-					if nv > int64(maxRunic) {
-						nv = int64(maxRunic)
-					}
-					p.Powers[6] = uint32(nv)
-					fields[unitFieldPower1+6] = p.Powers[6]
-					changed = true
-				}
-			} else if inCombat && !sess.hasAuraTypeWithAmount(spellAuraPreventRegeneratePower, 6) {
-				// Player::Regenerate POWER_RUNIC_POWER in combat
-				// (Player.cpp:2175-2179): the decay arm is out-of-combat-only,
-				// but the 85 misc-runic flat arm applies (no INTERRUPT_REGEN
-				// gate on it), gaining flat * 2000ms/5000ms per 2s tick.
-				flat, _ := sess.auraPowerRegenTerms(6)
-				gain := int64(float64(flat) * 0.4)
-				maxRunic := sess.effectiveMaxPower(6)
-				if nv := int64(p.Powers[6]) + gain; gain != 0 && nv != int64(p.Powers[6]) {
-					if nv < 0 {
-						nv = 0
-					}
-					if nv > int64(maxRunic) {
-						nv = int64(maxRunic)
-					}
-					p.Powers[6] = uint32(nv)
-					fields[unitFieldPower1+6] = p.Powers[6]
-					changed = true
-				}
-			}
-		default: // Mana classes (Paladin, Hunter, Priest, Shaman, Mage, Warlock, Druid)
-			maxMana := sess.effectiveMaxPower(0)
-			// Player::Regenerate (Player.cpp:2121): SPELL_AURA_PREVENT_REGENERATE_POWER
-			// (294) with amount==POWER_MANA blocks mana regen outright
-			// (HasAuraTypeWithValue, Unit.cpp:4698).
-			if p.Powers[0] < maxMana && !sess.hasAuraTypeWithAmount(spellAuraPreventRegeneratePower, 0) {
-				// Player::UpdateManaRegen (StatSystem.cpp:912-937): the
-				// spirit-term regen carries the 110 misc-mana multiplier,
-				// the mp5 term is (85 misc-mana sum + baseManaRegen)/5 plus
-				// the 219 from-stat arms, and the 134 interrupt percentage
-				// (capped at 100) feeds the under-5s-rule regen arm.
-				spiritMult, mp5PerSec, interruptPct := sess.auraManaRegenTerms()
-				// Player::UpdateManaRegen (StatSystem.cpp:921): the mp5 term
-				// is (85 misc-mana sum + m_baseManaRegen) / 5 — the item/enchant
-				// ITEM_MOD_MANA_REGENERATION leg feeds both the flat and the
-				// interrupted modifier, so it applies under the 5-second rule
-				// too, not just outside it.
-				mp5PerSec += float32(p.ItemManaRegenBonus) / 5.0
-				spiritPerSec := float64(s.manaRegenTickGain(uint32(p.Class), p.Level, p.Stats[3], p.Stats[4])) / 2.0
-				var gain uint32
-				if now.Sub(sess.lastCastTime) >= 5*time.Second {
-					// Outside 5-second rule (Player.cpp:2130-2144): the 2s
-					// tick gain is (spiritTerm + mp5) * 2.
-					gain = uint32(spiritPerSec*float64(spiritMult)*2.0) + uint32(float64(mp5PerSec)*2.0)
-				} else {
-					// Under the 5-second rule C++ regens the interrupted
-					// flat modifier: mp5 + 134%-of-spirit-term, * 2s
-					// (Player.cpp:2134-2138, StatSystem.cpp:933-935).
-					// Without those auras this is 0, matching the old
-					// no-regen behavior.
-					gain = uint32(float64(mp5PerSec)*2.0) + uint32(spiritPerSec*float64(interruptPct)/100.0*2.0)
-				}
-				if gain > 0 {
-					if p.Powers[0]+gain >= maxMana {
-						p.Powers[0] = maxMana
-					} else {
-						p.Powers[0] += gain
-					}
-					fields[unitFieldPower1] = p.Powers[0]
-					changed = true
-				}
+			if sess.regeneratePower(power, inCombat, now) {
+				fields[unitFieldPower1+power] = p.Powers[power]
+				changed = true
 			}
 		}
 

@@ -2002,8 +2002,7 @@ func (s *Server) isBotCustomSpell(spellID uint32) bool {
 // zeroing, Blade Barrier / T10 procs on cooled-rune counts) are bot
 // class-AI state with no Go model — stay-out. The observable leg
 // is the runic-power gain: ModifyPower(POWER_RUNIC_POWER,
-// RunicPower * RATE_POWER_RUNICPOWER_INCOME) (:286); Go has no
-// runic-income rate config, so the rate-1 value applies, clamped
+// RunicPower * RATE_POWER_RUNICPOWER_INCOME) (:286), clamped
 // to the motion's runic-power max like ModifyPower.
 func (s *Server) spendBotRunes(m *creatureMotion, spellID, runeCostID uint32) {
 	if s == nil || m == nil || s.Data == nil || runeCostID == 0 {
@@ -2018,7 +2017,7 @@ func (s *Server) spendBotRunes(m *creatureMotion, spellID, runeCostID uint32) {
 		return
 	}
 	if powerRunicPower < len(m.Powers) {
-		m.Powers[powerRunicPower] += cost.RunicPower
+		m.Powers[powerRunicPower] += uint32(float64(cost.RunicPower) * s.Config.RateRunicPowerIncome)
 		if max := m.MaxPowers[powerRunicPower]; max != 0 && m.Powers[powerRunicPower] > max {
 			m.Powers[powerRunicPower] = max
 		}

@@ -103,6 +103,15 @@ type Config struct {
 	RateDropItemReferenced                  float64 // CONFIG_RATE_DROP_ITEM_REFERENCED (World.cpp:544, "Rate.Drop.Item.Referenced", default 1)
 	RateDropItemReferencedAmount            float64 // CONFIG_RATE_DROP_ITEM_REFERENCED_AMOUNT (World.cpp:545, "Rate.Drop.Item.ReferencedAmount", default 1)
 	RateDropMoney                           float64 // CONFIG_RATE_DROP_MONEY (World.cpp:546, "Rate.Drop.Money", default 1)
+	RateHealth                              float64 // RATE_HEALTH ("Rate.Health", default 1)
+	RateMana                                float64 // RATE_POWER_MANA ("Rate.Mana", default 1)
+	RateRageIncome                          float64 // RATE_POWER_RAGE_INCOME ("Rate.Rage.Income", default 1)
+	RateRageLoss                            float64 // RATE_POWER_RAGE_LOSS ("Rate.Rage.Loss", default 1)
+	RateRunicPowerIncome                    float64 // RATE_POWER_RUNICPOWER_INCOME ("Rate.RunicPower.Income", default 1)
+	RateRunicPowerLoss                      float64 // RATE_POWER_RUNICPOWER_LOSS ("Rate.RunicPower.Loss", default 1)
+	RateEnergy                              float64 // RATE_POWER_ENERGY ("Rate.Energy", default 1)
+	RateArenaPoints                         float64 // RATE_ARENA_POINTS ("Rate.ArenaPoints", default 1)
+	DurabilityLossChanceDamage              float64 // RATE_DURABILITY_LOSS_DAMAGE ("DurabilityLossChance.Damage", default 0.5)
 	RateSkillDiscovery                      float64 // RATE_SKILL_DISCOVERY ("Rate.Skill.Discovery", default 1)
 	SkillChanceOrange                       uint32  // CONFIG_SKILL_CHANCE_ORANGE ("SkillChance.Orange", default 100)
 	SkillChanceYellow                       uint32  // CONFIG_SKILL_CHANCE_YELLOW ("SkillChance.Yellow", default 75)
@@ -453,6 +462,15 @@ func Default() Config {
 	c.RateDropItemReferencedAmount = 1
 	c.RateDropMoney = 1
 	c.RateSkillDiscovery = 1
+	c.RateHealth = 1
+	c.RateMana = 1
+	c.RateRageIncome = 1
+	c.RateRageLoss = 1
+	c.RateRunicPowerIncome = 1
+	c.RateRunicPowerLoss = 1
+	c.RateEnergy = 1
+	c.RateArenaPoints = 1
+	c.DurabilityLossChanceDamage = 0.5
 	c.SkillChanceOrange = 100
 	c.SkillChanceYellow = 75
 	c.SkillChanceGreen = 25
@@ -736,6 +754,15 @@ func (c *Config) ApplyEnv() {
 	values["MORENOCORE_RATE_DROP_ITEM_REFERENCED_AMOUNT"] = "Rate.Drop.Item.ReferencedAmount"
 	values["MORENOCORE_RATE_DROP_MONEY"] = "Rate.Drop.Money"
 	values["MORENOCORE_RATE_SKILL_DISCOVERY"] = "Rate.Skill.Discovery"
+	values["MORENOCORE_RATE_HEALTH"] = "Rate.Health"
+	values["MORENOCORE_RATE_MANA"] = "Rate.Mana"
+	values["MORENOCORE_RATE_RAGE_INCOME"] = "Rate.Rage.Income"
+	values["MORENOCORE_RATE_RAGE_LOSS"] = "Rate.Rage.Loss"
+	values["MORENOCORE_RATE_RUNIC_POWER_INCOME"] = "Rate.RunicPower.Income"
+	values["MORENOCORE_RATE_RUNIC_POWER_LOSS"] = "Rate.RunicPower.Loss"
+	values["MORENOCORE_RATE_ENERGY"] = "Rate.Energy"
+	values["MORENOCORE_RATE_ARENA_POINTS"] = "Rate.ArenaPoints"
+	values["MORENOCORE_DURABILITY_LOSS_CHANCE_DAMAGE"] = "DurabilityLossChance.Damage"
 	values["MORENOCORE_SKILL_CHANCE_ORANGE"] = "SkillChance.Orange"
 	values["MORENOCORE_SKILL_CHANCE_YELLOW"] = "SkillChance.Yellow"
 	values["MORENOCORE_SKILL_CHANCE_GREEN"] = "SkillChance.Green"
@@ -1319,6 +1346,54 @@ func (c *Config) set(key, value string) error {
 		return setFloat64(&c.RateDropItemReferencedAmount, key, value)
 	case "Rate.Drop.Money":
 		return setFloat64(&c.RateDropMoney, key, value)
+	case "Rate.Health":
+		if err := setFloat64(&c.RateHealth, key, value); err != nil {
+			return err
+		}
+		if c.RateHealth < 0 {
+			c.RateHealth = 1
+		}
+		return nil
+	case "Rate.Mana":
+		if err := setFloat64(&c.RateMana, key, value); err != nil {
+			return err
+		}
+		if c.RateMana < 0 {
+			c.RateMana = 1
+		}
+		return nil
+	case "Rate.Rage.Income":
+		return setFloat64(&c.RateRageIncome, key, value)
+	case "Rate.Rage.Loss":
+		if err := setFloat64(&c.RateRageLoss, key, value); err != nil {
+			return err
+		}
+		if c.RateRageLoss < 0 {
+			c.RateRageLoss = 1
+		}
+		return nil
+	case "Rate.RunicPower.Income":
+		return setFloat64(&c.RateRunicPowerIncome, key, value)
+	case "Rate.RunicPower.Loss":
+		if err := setFloat64(&c.RateRunicPowerLoss, key, value); err != nil {
+			return err
+		}
+		if c.RateRunicPowerLoss < 0 {
+			c.RateRunicPowerLoss = 1
+		}
+		return nil
+	case "Rate.Energy":
+		return setFloat64(&c.RateEnergy, key, value)
+	case "Rate.ArenaPoints":
+		return setFloat64(&c.RateArenaPoints, key, value)
+	case "DurabilityLossChance.Damage":
+		if err := setFloat64(&c.DurabilityLossChanceDamage, key, value); err != nil {
+			return err
+		}
+		if c.DurabilityLossChanceDamage < 0 {
+			c.DurabilityLossChanceDamage = 0
+		}
+		return nil
 	case "Rate.Skill.Discovery":
 		return setFloat64(&c.RateSkillDiscovery, key, value)
 	case "SkillChance.Orange":

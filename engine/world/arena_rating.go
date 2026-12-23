@@ -68,7 +68,7 @@ func arenaTeamRatingLossMod(ownRating, opponentRating uint32, loseMod float64) i
 
 // CalculateArenaPoints calculates the weekly Arena Points awarded for a given rating and bracket type.
 // Mirrors TrinityCore ArenaTeam::GetPoints (ArenaTeam.cpp:622-646).
-func CalculateArenaPoints(rating uint32, teamType uint32, seasonID uint32) uint32 {
+func CalculateArenaPoints(rating uint32, teamType uint32, seasonID uint32, rate float64) uint32 {
 	// ArenaTeam::GetPoints (ArenaTeam.cpp:622-646) has no rating floor: a
 	// member at rating <= 150 still earns the linear (season < 6) or flat
 	// 344 (season >= 6) points, bracket-multiplied below.
@@ -94,9 +94,8 @@ func CalculateArenaPoints(rating uint32, teamType uint32, seasonID uint32) uint3
 		points *= 0.88
 	}
 
-	// C++ truncates via (uint32) cast (ArenaTeam.cpp:645); there is no
-	// rounding. RATE_ARENA_POINTS (1.0 default) has no Go config knob.
-	return uint32(points)
+	// C++ truncates via (uint32) cast (ArenaTeam.cpp:645); there is no rounding.
+	return uint32(points * rate)
 }
 
 // RecordArenaMatchResult applies rating and win/loss statistics to participating arena teams and members.
@@ -425,7 +424,7 @@ func (s *Server) FlushWeeklyArenaPoints(ctx context.Context) (totalGranted uint3
 			pointsRating = rec.personalRating
 		}
 
-		points := CalculateArenaPoints(pointsRating, rec.teamType, s.Config.ArenaSeasonID)
+		points := CalculateArenaPoints(pointsRating, rec.teamType, s.Config.ArenaSeasonID, s.Config.RateArenaPoints)
 		if points > playerMaxPoints[rec.playerGUID] {
 			playerMaxPoints[rec.playerGUID] = points
 		}

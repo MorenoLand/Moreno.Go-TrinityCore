@@ -11690,8 +11690,7 @@ func (s *Server) stepCreatureRegen(motion *creatureMotion) {
 // (suppressed under the 5s last-mana-use effect) else maxValue/3, then
 // the MOD_POWER_REGEN_PERCENT (110) multiplier and MOD_POWER_REGEN (85)
 // flat folds by power misc value, flat scaled by the 2s interval over
-// the 5s aura window. RATE_POWER_MANA is unmodeled (= 1.0, the
-// player_regen.go default). Pets never reach here (advancePetRuntime).
+// the 5s aura window. Pets never reach here (advancePetRuntime).
 func (s *Server) regenerateCreaturePower(motion *creatureMotion, power uint32) {
 	if motion.Health == 0 || motion.UnitFlags2&unitFlag2RegeneratePower == 0 {
 		return
@@ -11706,7 +11705,7 @@ func (s *Server) regenerateCreaturePower(motion *creatureMotion, power uint32) {
 	case petPowerTypeMana:
 		if motion.InCombat || motion.OwnerGUID != 0 || motion.CharmerGUID != 0 {
 			if time.Since(motion.LastManaUse) >= 5*time.Second {
-				addvalue = float32(uint32((float32(motion.Stats[4])/5.0 + 17.0)))
+				addvalue = float32(uint32((float32(motion.Stats[4])/5.0 + 17.0) * float32(s.Config.RateMana)))
 			}
 		} else {
 			addvalue = float32(motion.MaxPowers[power] / 3)
@@ -11788,8 +11787,7 @@ func (s *Server) stepCreatureCombatPulse(ctx context.Context, motion *creatureMo
 // defaults true (Creature.cpp:261) and the template RegenHealth=0 leg seeds
 // the lock at spawn (loadCreatureStats + motionForLocked), while the
 // SetRegenerateHealth bridge and SmartAI toggle it at runtime. Controlled creatures (pet/charmed) use the spirit formula
-// with RATE_HEALTH = 1.0 (Go models no rate config — the player_regen.go:51
-// default); everyone else regens a third of max health per interval.
+// scaled by RATE_HEALTH; everyone else regens a third of max health per interval.
 // The SPELL_AURA_MOD_HEALTH_REGEN_PERCENT (88) multiplier and
 // SPELL_AURA_MOD_REGEN (84) flat folds apply after the base value, flat
 // scaled by CREATURE_REGEN_INTERVAL/(5s) in integer arithmetic.
@@ -11810,9 +11808,9 @@ func (s *Server) regenerateCreatureHealth(motion *creatureMotion) {
 	if (motion.OwnerGUID != 0 || motion.CharmerGUID != 0) && !s.creatureIsPolymorphed(motion) {
 		spirit := float64(motion.Stats[4])
 		if motion.Powers[0] > 0 {
-			addvalue = uint32(spirit * 0.25)
+			addvalue = uint32(spirit * 0.25 * s.Config.RateHealth)
 		} else {
-			addvalue = uint32(spirit * 0.80)
+			addvalue = uint32(spirit * 0.80 * s.Config.RateHealth)
 		}
 	} else {
 		addvalue = motion.MaxHealth / 3

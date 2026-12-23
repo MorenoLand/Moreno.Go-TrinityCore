@@ -383,10 +383,9 @@ func (s *session) takeRunePower(ctx context.Context, spell wotlk.Spell, didHit b
 			}
 		}
 	}
-	// Runic power is only gained on a hit; RATE_POWER_RUNICPOWER_INCOME
-	// defaults to 1.0 in C++ and Go has no rate config (noted gap).
-	if didHit && runeCostData.RunicPower > 0 {
-		s.adjustSpellPower(ctx, s.playerGUID, powerRunicPower, int64(runeCostData.RunicPower))
+	// Runic power is only gained on a hit, scaled by RATE_POWER_RUNICPOWER_INCOME.
+	if gain := int64(float64(runeCostData.RunicPower) * s.server.Config.RateRunicPowerIncome); didHit && gain != 0 {
+		s.adjustSpellPower(ctx, s.playerGUID, powerRunicPower, gain)
 	}
 	return maskBefore, removeAuras
 }

@@ -12,12 +12,11 @@ const (
 
 // rewardRagePoints mirrors Unit::RewardRage (Unit.cpp:13449-13478): the
 // rage-conversion curve by level and the attacker/victim multipliers.
-// Returns rage in POWER_RAGE units (1/10 point). RATE_POWER_RAGE_INCOME
-// defaults to 1.0 in C++ and Go has no rate config (runes.go precedent), so
-// it is folded as 1.0. The victim (taken) leg has no weaponSpeedHitFactor;
+// Returns rage in POWER_RAGE units (1/10 point), scaled by
+// RATE_POWER_RAGE_INCOME. The victim (taken) leg has no weaponSpeedHitFactor;
 // the attacker (dealt) leg adds it before the 1/2 split and scales with
 // SPELL_AURA_MOD_RAGE_FROM_DAMAGE_DEALT.
-func rewardRagePoints(level, damage, weaponSpeedHitFactor uint32, attacker bool, rageFromDamageDealtPct int32, berserkerRage bool) uint32 {
+func (s *Server) rewardRagePoints(level, damage, weaponSpeedHitFactor uint32, attacker bool, rageFromDamageDealtPct int32, berserkerRage bool) uint32 {
 	if level == 0 {
 		level = 1
 	}
@@ -38,7 +37,7 @@ func rewardRagePoints(level, damage, weaponSpeedHitFactor uint32, attacker bool,
 			addRage *= 2
 		}
 	}
-	return uint32(addRage * 10)
+	return uint32(addRage * float32(s.Config.RateRageIncome) * 10)
 }
 
 // rageFromDamageDealtPct sums the attacker's SPELL_AURA_MOD_RAGE_FROM_DAMAGE_DEALT
@@ -135,7 +134,7 @@ func (s *session) grantRageFromDamageTaken(ctx context.Context, dmg uint32) {
 	if playerPowerType(s.player) != powerRage {
 		return
 	}
-	pts := rewardRagePoints(uint32(s.player.Level), dmg, 0, false, 0, s.hasBerserkerRage())
+	pts := s.server.rewardRagePoints(uint32(s.player.Level), dmg, 0, false, 0, s.hasBerserkerRage())
 	if pts == 0 {
 		return
 	}
@@ -173,7 +172,7 @@ func (sv *Server) addCreatureRageLocked(motion *creatureMotion, level uint32, dm
 		return 0, false
 	}
 	_, berserker := sv.creatureRageAuraFolds(motion)
-	pts := rewardRagePoints(level, dmg, 0, false, 0, berserker)
+	pts := sv.rewardRagePoints(level, dmg, 0, false, 0, berserker)
 	if pts == 0 {
 		return 0, false
 	}
@@ -206,7 +205,7 @@ func (sv *Server) addCreatureRageDealtLocked(motion *creatureMotion, level uint3
 		return 0, false
 	}
 	pct, _ := sv.creatureRageAuraFolds(motion)
-	pts := rewardRagePoints(level, dmg, weaponSpeedHitFactor, true, pct, false)
+	pts := sv.rewardRagePoints(level, dmg, weaponSpeedHitFactor, true, pct, false)
 	if pts == 0 {
 		return 0, false
 	}
