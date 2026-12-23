@@ -115,6 +115,7 @@ func (p *capturePoint) canUpdate() bool { return true }
 // outdoorPvPScripts maps outdoorpvp_template.ScriptName to its zone (OutdoorPvPScriptLoader.cpp).
 var outdoorPvPScripts = map[string]func(*outdoorPvPManager) outdoorPvPZone{
 	"outdoorpvp_hp": newHellfirePvP,
+	"outdoorpvp_na": newNagrandPvP,
 	"outdoorpvp_tf": newTerokkarPvP,
 	"outdoorpvp_si": newSilithusPvP,
 	"outdoorpvp_zm": newZangarmarshPvP,
@@ -245,13 +246,18 @@ func (z *outdoorPvP) addObject(ctx context.Context, object outdoorObject) *dynam
 	return dyn
 }
 
+// removeObject is OPvPCapturePoint::DelObject (OutdoorPvP.cpp:181-191).
+func (z *outdoorPvP) removeObject(object *dynamicGameObjectState) {
+	if object != nil {
+		delete(z.objects, object.GUID)
+		z.mgr.queue(func() { z.mgr.server.despawnDynamicGameObjectInInstance(object.Map, object.InstanceID, object.GUID) })
+	}
+}
+
 // replaceObject is DelObject followed by AddObject.
 func (z *outdoorPvP) replaceObject(ctx context.Context, old *dynamicGameObjectState, object outdoorObject) *dynamicGameObjectState {
 	m := z.mgr
-	if old != nil {
-		delete(z.objects, old.GUID)
-		m.queue(func() { m.server.despawnDynamicGameObjectInInstance(old.Map, old.InstanceID, old.GUID) })
-	}
+	z.removeObject(old)
 	dyn := m.newObject(ctx, object)
 	if dyn != nil {
 		z.objects[dyn.GUID] = struct{}{}
@@ -270,13 +276,43 @@ func (m *outdoorPvPManager) keepCreature(ctx context.Context, creature *outdoorC
 		if guid != 0 && m.server.findCreatureMotion(creature.mapID, 0, guid) != nil {
 			return
 		}
-		motion := m.server.summonTempCreature(ctx, tempSummonOrigin{Map: creature.mapID, Phase: 1, HasPhase: true}, creature.entry, creature.x, creature.y, creature.z, creature.o, uint8(tempSummonDeadDespawn), 0)
-		m.apply(func() {
-			if creature.missing = motion == nil; motion != nil {
-				creature.guid = motion.GUID
-			}
-		})
+		m.summon(ctx, creature)
 	})
+}
+
+// spawnCreature queues OPvPCapturePoint::AddCreature for a creature that never respawns.
+func (m *outdoorPvPManager) spawnCreature(ctx context.Context, creature *outdoorCreature) {
+	m.queue(func() { m.summon(ctx, creature) })
+}
+
+// summon runs outside the lock; the corpse stays for the creature's own decay time.
+func (m *outdoorPvPManager) summon(ctx context.Context, creature *outdoorCreature) {
+	decay := m.server.creatureCorpseDelaySeconds(ctx, creature.entry) * 1000
+	motion := m.server.summonTempCreature(ctx, tempSummonOrigin{Map: creature.mapID, Phase: 1, HasPhase: true}, creature.entry, creature.x, creature.y, creature.z, creature.o, uint8(tempSummonCorpseTimedDespawn), decay)
+	m.apply(func() {
+		if creature.missing = motion == nil; motion != nil {
+			creature.guid = motion.GUID
+		}
+	})
+}
+
+// removeCreature is OPvPCapturePoint::DelCreature (OutdoorPvP.cpp:166-179).
+func (m *outdoorPvPManager) removeCreature(ctx context.Context, creature outdoorCreature) {
+	if creature.guid != 0 {
+		m.queue(func() { m.server.despawnCreatureMotion(ctx, creature.mapID, 0, creature.guid) })
+	}
+}
+
+// aliveCreatures counts the living among guids. It runs outside the lock.
+func (m *outdoorPvPManager) aliveCreatures(mapID uint32, guids []uint64) (alive uint32) {
+	m.server.motionMu.Lock()
+	defer m.server.motionMu.Unlock()
+	for _, guid := range guids {
+		if motion := m.server.findCreatureMotionLocked(mapID, 0, guid); motion != nil && motion.Health != 0 {
+			alive++
+		}
+	}
+	return alive
 }
 
 func (m *outdoorPvPManager) newObject(ctx context.Context, object outdoorObject) *dynamicGameObjectState {

@@ -195,7 +195,8 @@ func (z *zangarmarshPvP) openObject(ctx context.Context, sess *session, guid uin
 		}
 		z.owner = team
 		z.banner = z.replaceObject(ctx, z.banner, zangarmarshBanner(side.bannerEntry))
-		z.mgr.server.setGraveyardLink(zangarmarshGraveyard, z.zoneIDs[0], side.faction)
+		z.mgr.server.removeGraveyardLink(ctx, zangarmarshGraveyard, z.zoneIDs[0], zangarmarshSides[1-team].faction)
+		z.mgr.server.addGraveyardLink(ctx, zangarmarshGraveyard, z.zoneIDs[0], side.faction)
 		z.teamCast(ctx, uint32(team), zangarmarshBuff)
 		z.teamRemoveAura(uint32(1-team), zangarmarshBuff)
 		z.mgr.queue(func() { sess.removeAura(side.standard) })

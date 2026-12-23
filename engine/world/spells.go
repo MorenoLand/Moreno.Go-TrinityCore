@@ -559,6 +559,8 @@ const (
 	tempSummonTimedDespawn = 2 // C++ TEMPSUMMON_TIMED_DESPAWN (3)
 	tempSummonDeadDespawn  = 6 // C++ TEMPSUMMON_DEAD_DESPAWN (7)
 
+	tempSummonCorpseTimedDespawn = 5 // C++ TEMPSUMMON_CORPSE_TIMED_DESPAWN (6)
+
 	// Implicit targets for the open-lock CheckCast leg (Spell.cpp:5725-5791,
 	// SharedDefines.h:1459-1462).
 	implicitTargetGameObjectTarget     uint32 = 23 // TARGET_GAMEOBJECT_TARGET

@@ -2473,14 +2473,46 @@ func hasBGClosestGraveyardOverride(mapID uint32) bool {
 
 type graveyardLink struct{ id, faction uint32 }
 
-// setGraveyardLink is RemoveGraveyardLink for the other faction followed by AddGraveyardLink without persist (ObjectMgr.cpp:7017-7091); the link lasts until graveyard_zone is reloaded.
-func (s *Server) setGraveyardLink(id, zoneID, faction uint32) {
+// graveyardOverride is a runtime change to one graveyard_zone row; it lasts until the table is reloaded.
+type graveyardOverride struct {
+	faction uint32
+	removed bool
+}
+
+// addGraveyardLink is ObjectMgr::AddGraveyardLink without persist (ObjectMgr.cpp:7017-7042): an existing link stays whatever its faction.
+func (s *Server) addGraveyardLink(ctx context.Context, id, zoneID, faction uint32) {
+	if _, linked := s.graveyardLinkFaction(ctx, id, zoneID); !linked {
+		s.overrideGraveyardLink(id, zoneID, graveyardOverride{faction: faction})
+	}
+}
+
+// removeGraveyardLink is ObjectMgr::RemoveGraveyardLink without persist (ObjectMgr.cpp:7044-7091): the other faction's link stays.
+func (s *Server) removeGraveyardLink(ctx context.Context, id, zoneID, faction uint32) {
+	if current, linked := s.graveyardLinkFaction(ctx, id, zoneID); linked && (current == 0 || faction == 0 || current == faction) {
+		s.overrideGraveyardLink(id, zoneID, graveyardOverride{removed: true})
+	}
+}
+
+func (s *Server) graveyardLinkFaction(ctx context.Context, id, zoneID uint32) (uint32, bool) {
+	links, err := s.graveyardLinks(ctx, zoneID)
+	if err != nil {
+		s.debug("graveyard zone query failed", "error", err)
+	}
+	for _, link := range links {
+		if link.id == id {
+			return link.faction, true
+		}
+	}
+	return 0, false
+}
+
+func (s *Server) overrideGraveyardLink(id, zoneID uint32, override graveyardOverride) {
 	s.graveyardMu.Lock()
 	defer s.graveyardMu.Unlock()
 	if s.graveyardOverrides == nil {
-		s.graveyardOverrides = make(map[[2]uint32]uint32)
+		s.graveyardOverrides = make(map[[2]uint32]graveyardOverride)
 	}
-	s.graveyardOverrides[[2]uint32{id, zoneID}] = faction
+	s.graveyardOverrides[[2]uint32{id, zoneID}] = override
 }
 
 func (s *Server) clearGraveyardLinks() {
@@ -2508,9 +2540,9 @@ func (s *Server) graveyardLinks(ctx context.Context, zoneID uint32) ([]graveyard
 			links = append(links, link)
 		}
 	}
-	for key, faction := range s.graveyardOverrides {
-		if key[1] == zoneID {
-			moved = append(moved, graveyardLink{key[0], faction})
+	for key, override := range s.graveyardOverrides {
+		if key[1] == zoneID && !override.removed {
+			moved = append(moved, graveyardLink{key[0], override.faction})
 		}
 	}
 	slices.SortFunc(moved, func(a, b graveyardLink) int { return cmp.Compare(a.id, b.id) })

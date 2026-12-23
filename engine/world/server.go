@@ -325,7 +325,7 @@ type Server struct {
 	wgState                   *wgBattlegroundState
 	outdoorPvP                *outdoorPvPManager
 	graveyardMu               sync.RWMutex
-	graveyardOverrides        map[[2]uint32]uint32 // {safe loc, zone} -> faction, guarded by graveyardMu
+	graveyardOverrides        map[[2]uint32]graveyardOverride // by {safe loc, zone}, guarded by graveyardMu
 	totemMu                   sync.RWMutex
 	activeTotems              map[uint64][4]*activeTotem
 	creatureTotemGUIDs        map[uint64]uint32       // creature-cast TOTEM-arm summons -> creating spell, guarded by totemMu

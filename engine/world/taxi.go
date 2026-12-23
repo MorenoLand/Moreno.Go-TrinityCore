@@ -1248,8 +1248,14 @@ func (s *session) startTaxiByPathID(ctx context.Context, pathID uint32) {
 	if s == nil || !s.playerLoaded || s.player == nil || s.server == nil || s.server.Data == nil {
 		return
 	}
-	from, to, _, found, err := s.server.Data.TaxiPathEntry(pathID)
-	if err != nil || !found {
+	if from, to, _, found, err := s.server.Data.TaxiPathEntry(pathID); err == nil && found {
+		s.startTaxiByNodes(ctx, from, to)
+	}
+}
+
+// startTaxiByNodes is Player::ActivateTaxiPathTo({from, to}) with no flightmaster and no spell.
+func (s *session) startTaxiByNodes(ctx context.Context, from, to uint32) {
+	if s == nil || !s.playerLoaded || s.player == nil || s.server == nil || s.server.Data == nil {
 		return
 	}
 	// Player.cpp:21517-21521: the busy gate runs before the npc check.
