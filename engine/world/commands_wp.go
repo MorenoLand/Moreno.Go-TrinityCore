@@ -128,6 +128,15 @@ func (s *session) playerSpawnMode() uint32 {
 	if s == nil || s.player == nil {
 		return 0
 	}
+	// Battleground/arena copies freeze the bracket row's Difficulty as
+	// the spawn mode at creation (MapInstanced::CreateBattleground,
+	// MapInstanced.cpp:255-262); there is no instance row to read, so
+	// the banked pop value stands in (0 = REGULAR_DIFFICULTY).
+	if s.server != nil && s.server.Data != nil {
+		if entry, found, err := s.server.Data.Map(s.player.Map); err == nil && found && (entry.IsBattleground() || entry.IsBattleArena()) {
+			return s.server.bgSpawnModeFor(s.player.Map, s.player.InstanceID)
+		}
+	}
 	// Map::i_spawnMode is frozen at map creation (Map.cpp:280); inside
 	// a live instance the instance row's difficulty is that value, so
 	// toggling the player's difficulty setting mid-instance does not

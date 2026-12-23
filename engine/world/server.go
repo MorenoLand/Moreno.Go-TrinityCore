@@ -133,6 +133,13 @@ type Server struct {
 	bgBracketByInstance      map[uint32]uint32
 	bgBracketRangeByMap      map[uint32]bgBracketRange
 	bgBracketRangeByInstance map[uint32]bgBracketRange
+	// bgSpawnModeByMap/bgSpawnModeByInstance bank the same pop's
+	// PvPDifficulty Difficulty: MapInstanced::CreateBattleground
+	// (MapInstanced.cpp:255-262) freezes it as the BattlegroundMap
+	// spawn mode (Map::i_spawnMode), so playerSpawnMode and the Lua
+	// Map GetDifficulty read it inside BG/arena copies.
+	bgSpawnModeByMap      map[uint32]uint32
+	bgSpawnModeByInstance map[uint32]uint32
 	// bgInstanceIDSeq is the monotonic sim-internal battleground/arena
 	// instance-id source (mintBGInstanceID): wall-clock seconds collide
 	// for pops in the same second, which merged two live pops onto one
@@ -239,6 +246,14 @@ type Server struct {
 	// so it fires once at first player entry (triggerMapEntryEvent),
 	// the fireInstanceLoad pattern.
 	mapCreated map[instanceAdmissionKey]struct{}
+	// instanceEmptySince tracks dungeon copies observed empty by
+	// updateEmptyInstanceUnloads (the MapInstanced::Update CanUnload
+	// arm): the copy unloads once it has been continuously empty for
+	// Instance.UnloadDelay. instanceUnloadMu guards both fields;
+	// lastInstanceUnloadSweep throttles the sweep to once a second.
+	instanceUnloadMu        sync.Mutex
+	instanceEmptySince      map[instanceAdmissionKey]time.Time
+	lastInstanceUnloadSweep time.Time
 	// lastRespawnCheck gates processCreatureRespawns to
 	// Respawn.MinCheckIntervalMS (Map::_respawnCheckTimer,
 	// Map.cpp:784-790; zero runs the first check immediately).
@@ -2033,6 +2048,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updatePlayerUnderwater(ctx, now)
 			s.updatePlayerSobering(ctx, now)
 			s.updateInstanceResets(ctx, now)
+			s.updateEmptyInstanceUnloads(ctx, now)
 			s.updateHomebindTimers(ctx, diff)
 			s.updatePlayerAutosaves(ctx, diff)
 			s.sweepIdleConnections(now)

@@ -137,6 +137,7 @@ type Config struct {
 	MonsterSight                            float64
 	InstanceIgnoreLevel                     bool
 	InstanceIgnoreRaid                      bool
+	InstanceUnloadDelay                     int // CONFIG_INSTANCE_UNLOAD_DELAY (World.cpp:980, "Instance.UnloadDelay", default 30min in ms)
 	AccountInstancesPerHour                 int
 	WeatherEnabled                          bool
 	WeatherChangeInterval                   uint32
@@ -448,6 +449,7 @@ func Default() Config {
 	c.AuctionSearchDelay = 300
 	c.Compression = 1
 	c.AccountInstancesPerHour = 5
+	c.InstanceUnloadDelay = 30 * 60 * 1000
 	// AutoBalance.cpp SetInitialWorldSettings defaults (the Get*Default
 	// fallbacks, not the worldserver.conf.dist shipped values).
 	c.AutoBalance.Enable = true
@@ -1329,6 +1331,8 @@ func (c *Config) set(key, value string) error {
 		return setBool(&c.InstanceIgnoreRaid, key, value)
 	case "Instance.IgnoreLevel":
 		return setBool(&c.InstanceIgnoreLevel, key, value)
+	case "Instance.UnloadDelay":
+		return setInt(&c.InstanceUnloadDelay, key, value)
 	case "AccountInstancesPerHour":
 		return setInt(&c.AccountInstancesPerHour, key, value)
 	case "Weather.Enabled":

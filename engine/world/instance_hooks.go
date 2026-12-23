@@ -208,7 +208,18 @@ func (s *Server) mapLive(mapID, instanceID uint32) scripting.MapLive {
 		return s.saveInstanceData(ctx, mapID, instanceID)
 	}
 	live.Difficulty = func(ctx context.Context) (int64, bool) {
-		if instanceID == 0 || s.CharactersStore == nil || s.CharactersStore.DB == nil {
+		if instanceID == 0 {
+			return 0, false
+		}
+		// Battleground/arena copies carry the bracket Difficulty as
+		// spawn mode (MapInstanced::CreateBattleground,
+		// MapInstanced.cpp:255-262) and have no instance row.
+		if s.Data != nil {
+			if entry, found, err := s.Data.Map(mapID); err == nil && found && (entry.IsBattleground() || entry.IsBattleArena()) {
+				return int64(s.bgSpawnModeFor(mapID, instanceID)), true
+			}
+		}
+		if s.CharactersStore == nil || s.CharactersStore.DB == nil {
 			return 0, false
 		}
 		var difficulty int64

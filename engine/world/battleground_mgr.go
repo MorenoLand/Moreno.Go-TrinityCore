@@ -156,7 +156,10 @@ func (s *Server) mintBGInstanceID() uint32 {
 
 // pvpDifficultyBracketRow is the Go form of GetBattlegroundBracketByLevel
 // (DBCStores.cpp:832-854) over a PvPDifficulty.dbc file: fields are
-// MapID 1, RangeIndex 2, MinLevel 3, MaxLevel 4 (DBCStructure.h:1177-1187).
+// MapID 1, RangeIndex 2, MinLevel 3, MaxLevel 4, Difficulty 5
+// (DBCStructure.h:1177-1187). Difficulty rides along because
+// MapInstanced::CreateBattleground (MapInstanced.cpp:255-262) freezes
+// the bracket row's Difficulty as the BattlegroundMap spawn mode.
 // The first row for the map whose range contains the level wins; a level
 // above every row for the map falls back to that map's highest-MaxLevel
 // row; no row with MinLevel <= level means no bracket. A nil file reads
@@ -164,11 +167,11 @@ func (s *Server) mintBGInstanceID() uint32 {
 // SetBracket (Battleground.cpp:1789-1793) stores them as the instance's
 // m_LevelMin/m_LevelMax, so the banked range backs GetMinLevel/
 // GetMaxLevel on later hook fires.
-func pvpDifficultyBracketRow(file *dbc.File, mapID, level uint32) (rangeIndex, minLevel, maxLevel uint32, ok bool) {
+func pvpDifficultyBracketRow(file *dbc.File, mapID, level uint32) (rangeIndex, minLevel, maxLevel, difficulty uint32, ok bool) {
 	if file == nil {
-		return 0, 0, 0, false
+		return 0, 0, 0, 0, false
 	}
-	var maxEntry, maxMin, maxMax uint32
+	var maxEntry, maxMin, maxMax, maxDifficulty uint32
 	foundMax := false
 	for i := 0; i < file.Records(); i++ {
 		rec, err := file.Record(i)
@@ -192,23 +195,25 @@ func pvpDifficultyBracketRow(file *dbc.File, mapID, level uint32) (rangeIndex, m
 			if err != nil {
 				continue
 			}
-			return rangeIndex, rowMin, rowMax, true
+			rowDifficulty, _ := rec.Uint32(5)
+			return rangeIndex, rowMin, rowMax, rowDifficulty, true
 		}
 		if !foundMax || rowMax > maxMax {
 			rangeIndex, err := rec.Uint32(2)
 			if err != nil {
 				continue
 			}
-			maxEntry, maxMin, maxMax, foundMax = rangeIndex, rowMin, rowMax, true
+			rowDifficulty, _ := rec.Uint32(5)
+			maxEntry, maxMin, maxMax, maxDifficulty, foundMax = rangeIndex, rowMin, rowMax, rowDifficulty, true
 		}
 	}
-	return maxEntry, maxMin, maxMax, foundMax
+	return maxEntry, maxMin, maxMax, maxDifficulty, foundMax
 }
 
 // pvpDifficultyBracketID is the RangeIndex-only projection of
 // pvpDifficultyBracketRow.
 func pvpDifficultyBracketID(file *dbc.File, mapID, level uint32) (uint32, bool) {
-	rangeIndex, _, _, ok := pvpDifficultyBracketRow(file, mapID, level)
+	rangeIndex, _, _, _, ok := pvpDifficultyBracketRow(file, mapID, level)
 	return rangeIndex, ok
 }
 
@@ -220,23 +225,25 @@ func pvpDifficultyBracketID(file *dbc.File, mapID, level uint32) (uint32, bool) 
 // no range. A fallback bracket carries no range on purpose: the
 // bgBracketIndex grouping is shifted against the DBC rows, so resolving
 // a range for it could hand the snapshot another bracket's levels.
-func (s *Server) bgInviteBracket(mapID, level uint32) (bracketID, minLevel, maxLevel uint32, hasRange bool) {
+func (s *Server) bgInviteBracket(mapID, level uint32) (bracketID, minLevel, maxLevel, spawnMode uint32, hasRange bool) {
 	if s != nil && s.Data != nil {
 		if file, err := s.Data.File("PvPDifficulty"); err == nil {
-			if id, min, max, ok := pvpDifficultyBracketRow(file, mapID, level); ok {
-				return id, min, max, true
+			if id, min, max, difficulty, ok := pvpDifficultyBracketRow(file, mapID, level); ok {
+				return id, min, max, difficulty, true
 			}
 		}
 	}
+	// No DBC row: CreateBattleground's null bracketEntry arm reads
+	// REGULAR_DIFFICULTY (0) as the spawn mode.
 	if idx := bgBracketIndex(level); idx >= 0 {
-		return uint32(idx), 0, 0, false
+		return uint32(idx), 0, 0, 0, false
 	}
-	return 0, 0, 0, false
+	return 0, 0, 0, 0, false
 }
 
 // bgInviteBracketID is the RangeIndex-only projection of bgInviteBracket.
 func (s *Server) bgInviteBracketID(mapID, level uint32) uint32 {
-	bracketID, _, _, _ := s.bgInviteBracket(mapID, level)
+	bracketID, _, _, _, _ := s.bgInviteBracket(mapID, level)
 	return bracketID
 }
 
@@ -255,7 +262,7 @@ type bgBracketRange struct {
 // instead of the template's overall range; without a range the range
 // maps keep no entry and the snapshot falls back to the template.
 // Nil-safe.
-func (s *Server) bankBGBracket(mapID, instanceID, bracketID, minLevel, maxLevel uint32, hasRange bool) {
+func (s *Server) bankBGBracket(mapID, instanceID, bracketID, minLevel, maxLevel, spawnMode uint32, hasRange bool) {
 	if s == nil {
 		return
 	}
@@ -266,6 +273,10 @@ func (s *Server) bankBGBracket(mapID, instanceID, bracketID, minLevel, maxLevel 
 			s.bgBracketByMap = make(map[uint32]uint32)
 		}
 		s.bgBracketByMap[mapID] = bracketID
+		if s.bgSpawnModeByMap == nil {
+			s.bgSpawnModeByMap = make(map[uint32]uint32)
+		}
+		s.bgSpawnModeByMap[mapID] = spawnMode
 		if hasRange {
 			if s.bgBracketRangeByMap == nil {
 				s.bgBracketRangeByMap = make(map[uint32]bgBracketRange)
@@ -278,6 +289,10 @@ func (s *Server) bankBGBracket(mapID, instanceID, bracketID, minLevel, maxLevel 
 			s.bgBracketByInstance = make(map[uint32]uint32)
 		}
 		s.bgBracketByInstance[instanceID] = bracketID
+		if s.bgSpawnModeByInstance == nil {
+			s.bgSpawnModeByInstance = make(map[uint32]uint32)
+		}
+		s.bgSpawnModeByInstance[instanceID] = spawnMode
 		if hasRange {
 			if s.bgBracketRangeByInstance == nil {
 				s.bgBracketRangeByInstance = make(map[uint32]bgBracketRange)
@@ -285,6 +300,24 @@ func (s *Server) bankBGBracket(mapID, instanceID, bracketID, minLevel, maxLevel 
 			s.bgBracketRangeByInstance[instanceID] = bgBracketRange{min: minLevel, max: maxLevel}
 		}
 	}
+}
+
+// bgSpawnModeFor reads a banked BattlegroundMap spawn mode with the
+// same instance-first-then-map precedence as bgBracketFor; absent
+// reads REGULAR_DIFFICULTY, CreateBattleground's null-bracket arm
+// (MapInstanced.cpp:258-262). Nil-safe.
+func (s *Server) bgSpawnModeFor(mapID, instanceID uint32) uint32 {
+	if s == nil {
+		return 0
+	}
+	s.bgBracketMu.Lock()
+	defer s.bgBracketMu.Unlock()
+	if instanceID != 0 {
+		if spawnMode, ok := s.bgSpawnModeByInstance[instanceID]; ok {
+			return spawnMode
+		}
+	}
+	return s.bgSpawnModeByMap[mapID]
 }
 
 // bgBracketRangeFor reads a banked level range for a hook fire with the

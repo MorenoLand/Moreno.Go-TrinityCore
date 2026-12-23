@@ -531,6 +531,17 @@ func (s *Server) sessionsInInstance(mapID, instanceID uint32) []*session {
 // rows and corpse DB rows are the callers' DeleteRespawnTimes/
 // DeleteCorpseData legs, already run beside this.
 func (s *Server) unloadInstanceRuntimeState(ctx context.Context, mapID, instanceID uint32) {
+	s.unloadInstanceRuntimeStateMode(ctx, mapID, instanceID, true)
+}
+
+// unloadInstanceRuntimeStateMode is unloadInstanceRuntimeState with the
+// Eluna FreeInstanceId leg switchable: MapInstanced::DestroyInstance
+// (MapInstanced.cpp:291-292) frees the instance id only for
+// battleground/arena copies — a dungeon copy's id returns to the pool
+// at save deletion (InstanceSaveMgr.cpp:624), so a plain empty-copy
+// unload must keep the per-instance Lua bindings the recycled-id
+// clear would otherwise drop while the save (and id) still live.
+func (s *Server) unloadInstanceRuntimeStateMode(ctx context.Context, mapID, instanceID uint32, freeBindings bool) {
 	if s == nil || instanceID == 0 {
 		return
 	}
@@ -627,8 +638,87 @@ func (s *Server) unloadInstanceRuntimeState(ctx context.Context, mapID, instance
 	// the id returns to the pool beside this unload (save deletion,
 	// InstanceSaveMgr.cpp:624), so its per-instance Lua bindings die
 	// here instead of leaking into the recycled id's next instance.
-	if s.Features != nil && s.Features.Scripts != nil {
+	if freeBindings && s.Features != nil && s.Features.Scripts != nil {
 		s.Features.Scripts.FreeInstanceID(instanceID)
+	}
+	s.instanceUnloadMu.Lock()
+	delete(s.instanceEmptySince, key)
+	s.instanceUnloadMu.Unlock()
+}
+
+// instanceUnloadDelay is the empty-copy unload timer length:
+// InstanceMap's ctor and last-player-leave arms arm m_unloadTimer at
+// max(CONFIG_INSTANCE_UNLOAD_DELAY, MIN_UNLOAD_DELAY) (Map.cpp:3811,
+// :4001; MIN_UNLOAD_DELAY = 1ms, Map.h:288; config default 30min,
+// World.cpp:980). A non-positive config value reads as unset and
+// takes the default rather than the 1ms floor, so a zero-value
+// Config never unloads copies out from under a live server.
+func (s *Server) instanceUnloadDelay() time.Duration {
+	ms := s.Config.InstanceUnloadDelay
+	if ms <= 0 {
+		ms = 30 * 60 * 1000
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+// updateEmptyInstanceUnloads is the MapInstanced::Update unload arm
+// (MapInstanced.cpp:49-76): every loaded instance copy whose
+// CanUnload timer expires is destroyed (DestroyInstance ->
+// UnloadAll). Go's loaded copies are the mapCreated dungeon pairs;
+// occupancy is instanceHasLivePlayers (GMs included, as HavePlayers
+// counts them), and entering cancels the timer (Map.cpp:3970 stops
+// m_unloadTimer in AddPlayerToMap) while the last leave starts it
+// (Map.cpp:4000-4001) — here the first sweep that observes the copy
+// empty, within the 1s throttle of the leave. The unload drops only
+// runtime state: the save, respawn and corpse rows survive
+// (resetAfterUnload is false on this arm, InstanceMap::UnloadAll
+// Map.cpp:4179-4183), and the dungeon id is not freed, so Lua
+// instance bindings survive with it. Battleground/arena copies are
+// excluded: their timer arms only via BattlegroundMap::SetUnload at
+// match end (Map.cpp:4366-4369), a separate lifecycle.
+func (s *Server) updateEmptyInstanceUnloads(ctx context.Context, now time.Time) {
+	if s == nil {
+		return
+	}
+	s.instanceUnloadMu.Lock()
+	if now.Sub(s.lastInstanceUnloadSweep) < time.Second {
+		s.instanceUnloadMu.Unlock()
+		return
+	}
+	s.lastInstanceUnloadSweep = now
+	s.instanceUnloadMu.Unlock()
+	s.instanceAdmissionMu.Lock()
+	candidates := make([]instanceAdmissionKey, 0, len(s.mapCreated))
+	for key := range s.mapCreated {
+		if key.InstanceID != 0 {
+			candidates = append(candidates, key)
+		}
+	}
+	s.instanceAdmissionMu.Unlock()
+	delay := s.instanceUnloadDelay()
+	for _, key := range candidates {
+		if !dungeonMapID(s, key.MapID) {
+			continue
+		}
+		if s.instanceHasLivePlayers(key.MapID, key.InstanceID) {
+			s.instanceUnloadMu.Lock()
+			delete(s.instanceEmptySince, key)
+			s.instanceUnloadMu.Unlock()
+			continue
+		}
+		s.instanceUnloadMu.Lock()
+		if s.instanceEmptySince == nil {
+			s.instanceEmptySince = make(map[instanceAdmissionKey]time.Time)
+		}
+		since, tracked := s.instanceEmptySince[key]
+		if !tracked {
+			s.instanceEmptySince[key] = now
+			since = now
+		}
+		s.instanceUnloadMu.Unlock()
+		if now.Sub(since) >= delay {
+			s.unloadInstanceRuntimeStateMode(ctx, key.MapID, key.InstanceID, false)
+		}
 	}
 }
 
