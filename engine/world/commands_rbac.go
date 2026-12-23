@@ -163,63 +163,14 @@ func (s *session) readRBACParams(ctx context.Context, tokens []string, checkPara
 // (RBAC.cpp:174-221): the realm-scoped granted/denied rows from
 // rbac_account_permissions, with the account's security-level default
 // permissions folded into the granted set (denied rows win, as in
-// GrantPermission's ordered checks). LOGIN_SEL_RBAC_ACCOUNT_PERMISSIONS and
-// the rbac_default_permissions load from AccountMgr.cpp:474 verbatim.
+// GrantPermission's ordered checks).
 func (s *session) loadRBACAccountLists(ctx context.Context, accountID uint32) (granted, denied map[uint32]struct{}, ok bool) {
-	granted = make(map[uint32]struct{})
-	denied = make(map[uint32]struct{})
 	db := s.authDB()
-	if db == nil || s.server == nil {
-		return granted, denied, false
+	if db == nil {
+		return nil, nil, false
 	}
-	rows, err := db.QueryContext(ctx,
-		"SELECT permissionId, granted FROM rbac_account_permissions WHERE accountId = ? AND (realmId = ? OR realmId = -1) ORDER BY permissionId, realmId",
-		accountID, int32(s.server.RealmID))
-	if err != nil {
-		return granted, denied, false
-	}
-	for rows.Next() {
-		var id uint32
-		var allowed int64
-		if err := rows.Scan(&id, &allowed); err != nil {
-			_ = rows.Close()
-			return granted, denied, false
-		}
-		if allowed != 0 {
-			granted[id] = struct{}{}
-		} else {
-			denied[id] = struct{}{}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return granted, denied, false
-	}
-	_ = rows.Close()
-
-	secLevel := s.accountSecurityLevel(ctx, accountID)
-	drows, err := db.QueryContext(ctx,
-		"SELECT permissionId FROM rbac_default_permissions WHERE secId = ? AND (realmId = ? OR realmId = -1) ORDER BY permissionId",
-		secLevel, int32(s.server.RealmID))
-	if err != nil {
-		return granted, denied, false
-	}
-	for drows.Next() {
-		var id uint32
-		if err := drows.Scan(&id); err != nil {
-			_ = drows.Close()
-			return granted, denied, false
-		}
-		if _, blocked := denied[id]; !blocked {
-			granted[id] = struct{}{}
-		}
-	}
-	if err := drows.Err(); err != nil {
-		_ = drows.Close()
-		return granted, denied, false
-	}
-	_ = drows.Close()
-	return granted, denied, true
+	_, granted, denied, err := loadPermissionLists(ctx, db, accountID, s.server.RealmID, s.accountSecurityLevel(ctx, accountID))
+	return granted, denied, err == nil
 }
 
 // rbacPermissionName mirrors sAccountMgr->GetRBACPermission: the name for a

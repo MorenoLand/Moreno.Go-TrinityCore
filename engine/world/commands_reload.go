@@ -593,16 +593,14 @@ func (s *session) handleReloadGMTickets(ctx context.Context) bool {
 }
 
 // handleReloadRBACData mirrors HandleReloadRBACCommand (cs_reload.cpp:1180):
-// the auth-DB rbac tables are read on demand, so the probe is the reload.
+// the definitions are dropped and the next permission check reads them again
+// (AccountMgr::LoadRBAC, World::ReloadRBAC); account rows are read on demand.
 func (s *session) handleReloadRBACData(ctx context.Context) bool {
 	if !s.commandAllowed(ctx, permissionCommandReloadRbac) {
 		return false
 	}
 	if s.server.AuthStore != nil && s.server.AuthStore.DB != nil {
-		for _, t := range []string{"rbac_permissions", "rbac_linked_permissions", "rbac_default_permissions", "rbac_account_permissions"} {
-			var one int
-			_ = s.server.AuthStore.DB.QueryRowContext(ctx, "SELECT 1 FROM "+t+" LIMIT 1").Scan(&one)
-		}
+		rbacDefinitionCache.Delete(s.server.AuthStore.DB)
 	}
 	s.server.sendGlobalGMMessage(ctx, "RBAC data reloaded.")
 	return true

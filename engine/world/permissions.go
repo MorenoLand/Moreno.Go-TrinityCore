@@ -3,6 +3,7 @@ package world
 import (
 	"context"
 	"database/sql"
+	"sync"
 )
 
 // permissionIgnoreIdleConnection mirrors rbac::RBAC_PERM_IGNORE_IDLE_CONNECTION (RBAC.h:60).
@@ -544,6 +545,71 @@ const permissionCommandPDumpCopy uint32 = 880
 // permissionReceiveGlobalGMTextMessage mirrors rbac::RBAC_PERM_RECEIVE_GLOBAL_GM_TEXTMESSAGE (RBAC.h:97).
 const permissionReceiveGlobalGMTextMessage uint32 = 44
 
+// rbacDefinitions is what AccountMgr::LoadRBAC keeps in memory (AccountMgr.cpp:417-495); links
+// has an entry for every defined permission.
+type rbacDefinitions struct {
+	links    map[uint32][]uint32
+	defaults []rbacDefaultPermission
+}
+
+type rbacDefaultPermission struct {
+	security     uint8
+	realm        int64
+	permissionID uint32
+}
+
+// rbacDefinitionCache holds the definitions of each auth database until `.reload rbac`.
+var rbacDefinitionCache sync.Map
+
+// loadRBACDefinitions returns the cached permission definitions, reading them on first use.
+func loadRBACDefinitions(ctx context.Context, db *sql.DB) (*rbacDefinitions, error) {
+	if cached, ok := rbacDefinitionCache.Load(db); ok {
+		return cached.(*rbacDefinitions), nil
+	}
+	definitions := &rbacDefinitions{links: make(map[uint32][]uint32)}
+	read := func(query string, scan func(*sql.Rows) error) error {
+		rows, err := db.QueryContext(ctx, query)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			if err := scan(rows); err != nil {
+				return err
+			}
+		}
+		return rows.Err()
+	}
+	if err := read("SELECT id FROM rbac_permissions", func(rows *sql.Rows) error {
+		var id uint32
+		err := rows.Scan(&id)
+		definitions.links[id] = nil
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if err := read("SELECT id, linkedId FROM rbac_linked_permissions ORDER BY id, linkedId", func(rows *sql.Rows) error {
+		var id, linked uint32
+		err := rows.Scan(&id, &linked)
+		if _, defined := definitions.links[id]; defined && id != linked {
+			definitions.links[id] = append(definitions.links[id], linked)
+		}
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	if err := read("SELECT secId, permissionId, realmId FROM rbac_default_permissions ORDER BY secId, permissionId", func(rows *sql.Rows) error {
+		var row rbacDefaultPermission
+		err := rows.Scan(&row.security, &row.permissionID, &row.realm)
+		definitions.defaults = append(definitions.defaults, row)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	rbacDefinitionCache.Store(db, definitions)
+	return definitions, nil
+}
+
 // loadGrantedPermissions returns the account's effective permission set:
 // account rows plus the security level's rbac_default_permissions, minus
 // denied rows, all expanded through rbac_linked_permissions
@@ -551,63 +617,61 @@ const permissionReceiveGlobalGMTextMessage uint32 = 44
 // membership question from it; the command tree loads it once per command
 // so the visibility filter does not re-query per candidate.
 func loadGrantedPermissions(ctx context.Context, db *sql.DB, accountID, realmID uint32, security uint8) (map[uint32]struct{}, error) {
-	granted := make(map[uint32]struct{})
-	denied := make(map[uint32]struct{})
-	rows, err := db.QueryContext(ctx, "SELECT permissionId, granted FROM rbac_account_permissions WHERE accountId = ? AND (realmId = ? OR realmId = -1) ORDER BY permissionId, realmId", accountID, realmID)
+	definitions, granted, denied, err := loadPermissionLists(ctx, db, accountID, realmID, security)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var id uint32
-		var allowed int64
-		if err := rows.Scan(&id, &allowed); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if allowed != 0 {
-			granted[id] = struct{}{}
-		} else {
-			denied[id] = struct{}{}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	rows, err = db.QueryContext(ctx, "SELECT permissionId FROM rbac_default_permissions WHERE secId = ? AND (realmId = ? OR realmId = -1) ORDER BY permissionId", security, realmID)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var id uint32
-		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-		if _, blocked := denied[id]; !blocked {
-			granted[id] = struct{}{}
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	links, err := loadPermissionLinks(ctx, db)
-	if err != nil {
-		return nil, err
-	}
-	granted = expandPermissions(granted, links)
-	denied = expandPermissions(denied, links)
+	granted = expandPermissions(granted, definitions.links)
+	denied = expandPermissions(denied, definitions.links)
 	for id := range denied {
 		delete(granted, id)
 	}
 	return granted, nil
+}
+
+// loadPermissionLists reads the granted and denied lists of RBACData, unexpanded. Undefined
+// permissions are skipped, and of two rows for one permission the first, the all-realms one,
+// counts (GrantPermission/DenyPermission, RBAC.cpp:39-129).
+func loadPermissionLists(ctx context.Context, db *sql.DB, accountID, realmID uint32, security uint8) (definitions *rbacDefinitions, granted, denied map[uint32]struct{}, err error) {
+	if definitions, err = loadRBACDefinitions(ctx, db); err != nil {
+		return nil, nil, nil, err
+	}
+	granted, denied = make(map[uint32]struct{}), make(map[uint32]struct{})
+	rows, err := db.QueryContext(ctx, "SELECT permissionId, granted FROM rbac_account_permissions WHERE accountId = ? AND (realmId = ? OR realmId = -1) ORDER BY permissionId, realmId", accountID, realmID)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uint32
+		var allowed int64
+		if err := rows.Scan(&id, &allowed); err != nil {
+			return nil, nil, nil, err
+		}
+		_, defined := definitions.links[id]
+		_, inGranted := granted[id]
+		_, inDenied := denied[id]
+		switch {
+		case !defined:
+		case allowed != 0 && !inDenied:
+			granted[id] = struct{}{}
+		case allowed == 0 && !inGranted:
+			denied[id] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	for _, row := range definitions.defaults {
+		if row.security != security || row.realm != -1 && row.realm != int64(realmID) {
+			continue
+		}
+		_, defined := definitions.links[row.permissionID]
+		if _, blocked := denied[row.permissionID]; defined && !blocked {
+			granted[row.permissionID] = struct{}{}
+		}
+	}
+	return definitions, granted, denied, nil
 }
 
 func accountHasPermission(ctx context.Context, db *sql.DB, accountID, realmID uint32, security uint8, permissionID uint32) (bool, error) {
@@ -619,26 +683,7 @@ func accountHasPermission(ctx context.Context, db *sql.DB, accountID, realmID ui
 	return ok, nil
 }
 
-func loadPermissionLinks(ctx context.Context, db *sql.DB) (map[uint32][]uint32, error) {
-	rows, err := db.QueryContext(ctx, "SELECT id, linkedId FROM rbac_linked_permissions ORDER BY id, linkedId")
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	links := make(map[uint32][]uint32)
-	for rows.Next() {
-		var id, linked uint32
-		if err := rows.Scan(&id, &linked); err != nil {
-			return nil, err
-		}
-		if id == linked {
-			continue
-		}
-		links[id] = append(links[id], linked)
-	}
-	return links, rows.Err()
-}
-
+// expandPermissions is RBACData::ExpandPermissions (RBAC.cpp:264-296): undefined permissions drop out.
 func expandPermissions(seed map[uint32]struct{}, links map[uint32][]uint32) map[uint32]struct{} {
 	result := make(map[uint32]struct{}, len(seed))
 	queue := make([]uint32, 0, len(seed))
@@ -648,11 +693,12 @@ func expandPermissions(seed map[uint32]struct{}, links map[uint32][]uint32) map[
 	for len(queue) != 0 {
 		id := queue[0]
 		queue = queue[1:]
-		if _, seen := result[id]; seen {
+		linked, defined := links[id]
+		if _, seen := result[id]; seen || !defined {
 			continue
 		}
 		result[id] = struct{}{}
-		queue = append(queue, links[id]...)
+		queue = append(queue, linked...)
 	}
 	return result
 }

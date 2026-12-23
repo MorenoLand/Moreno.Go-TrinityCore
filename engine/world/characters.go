@@ -4877,6 +4877,8 @@ func (s *session) repairStaleLogoutInstanceID() {
 // homebind breaks out and saves as-is, the degenerate case the
 // in-ack fallbackHomebind already leaves behind.
 func (s *session) drainLogoutFarTeleport(ctx context.Context) {
+	s.logoutTransfer.Store(true)
+	defer s.logoutTransfer.Store(false)
 	for s.farTeleportPending && s.player != nil {
 		nearPendingBefore := s.nearTeleportPending
 		nearDestBefore := s.nearTeleportDest
@@ -5565,7 +5567,7 @@ func (s *session) updateAutosaveTimer(ctx context.Context, diff time.Duration) {
 }
 
 func (s *session) savePlayerState(ctx context.Context, online uint32, logout bool) error {
-	if !s.playerLoaded || s.player == nil || s.server == nil || s.server.CharactersStore == nil {
+	if !s.playerLoaded || s.player == nil || s.server == nil || s.server.CharactersStore == nil || s.skipSave.Load() {
 		return nil
 	}
 	s.nextSave = s.server.playerSaveInterval()

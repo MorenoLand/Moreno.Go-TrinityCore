@@ -3,6 +3,8 @@ package crypto
 import (
 	"encoding/hex"
 	"errors"
+	"math/big"
+	"slices"
 	"strings"
 )
 
@@ -34,8 +36,13 @@ func ParseMasterKey(value string) ([AESKeySize]byte, error) {
 		decoded = decoded[len(decoded)-len(key):]
 	}
 	copy(key[len(key)-len(decoded):], decoded)
-	for i, j := 0, len(key)-1; i < j; i, j = i+1, j-1 {
-		key[i], key[j] = key[j], key[i]
-	}
+	slices.Reverse(key[:])
 	return key, nil
+}
+
+// MasterKeyHex renders a parsed key as BigNumber::AsHexStr does (uppercase, no
+// leading zeros), the text the stored secret digest is made from.
+func MasterKeyHex(key [AESKeySize]byte) string {
+	slices.Reverse(key[:])
+	return strings.ToUpper(new(big.Int).SetBytes(key[:]).Text(16))
 }

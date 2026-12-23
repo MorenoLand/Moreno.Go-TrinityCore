@@ -158,7 +158,7 @@ func (s *Server) loadTrinityString(ctx context.Context, entry uint32, args ...an
 		return "", false
 	}
 	if len(args) != 0 {
-		text = fmt.Sprintf(strings.ReplaceAll(text, "%u", "%d"), args...)
+		text = fmt.Sprintf(strings.NewReplacer("%%", "%%", "%u", "%d", "%i", "%d").Replace(text), args...)
 	}
 	return text, true
 }
@@ -169,6 +169,11 @@ func (s *Server) trinityString(ctx context.Context, entry uint32, args ...any) s
 		return text
 	}
 	return "<error>"
+}
+
+// sendSysString is ChatHandler::PSendSysMessage for one trinity_string entry.
+func (s *session) sendSysString(ctx context.Context, entry uint32, args ...any) {
+	s.sendSysMessage(s.server.trinityString(ctx, entry, args...))
 }
 
 // sendAutoBroadcast is World::SendAutoBroadcast (World.cpp:3143-3200).

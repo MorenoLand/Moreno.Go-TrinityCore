@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math/big"
 	"strings"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/crypto"
@@ -126,12 +125,5 @@ func (s *Server) initializeTOTPSecrets(ctx context.Context, current, previous st
 }
 
 func canonicalTOTPMasterSecret(key [crypto.AESKeySize]byte) string {
-	// The digest input is the configured hex *number* (BigNumber::AsHexStr,
-	// uppercase, no leading zeros) — undo parseTOTPMasterSecret's little-endian
-	// key encoding before rendering.
-	reversed := key
-	for i, j := 0, len(reversed)-1; i < j; i, j = i+1, j-1 {
-		reversed[i], reversed[j] = reversed[j], reversed[i]
-	}
-	return strings.ToUpper(new(big.Int).SetBytes(reversed[:]).Text(16))
+	return crypto.MasterKeyHex(key)
 }

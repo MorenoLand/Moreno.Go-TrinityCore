@@ -191,6 +191,9 @@ type Server struct {
 	gameEvents                map[int64]gameEventFull
 	gameEventQuestMu          sync.Mutex // guards gameEventQuestRows
 	gameEventQuestRows        map[string][]gameEventQuest
+	totpSecretMu              sync.Mutex // guards totpSecret and totpSecretLoaded
+	totpSecret                totpSecret
+	totpSecretLoaded          bool
 	holidayMu                 sync.Mutex // guards holidays
 	holidays                  *holidayTable
 	gameEventScheduleMu       sync.Mutex // guards gameEventScheduleRewrites (see conditions.go)
@@ -566,6 +569,9 @@ type session struct {
 	raidMapDifficultyInitialized bool
 	accountExpansion             uint8
 	superseded                   bool
+	skipSave                     atomic.Bool   // LogoutPlayer(false): the logout of a character about to be deleted saves nothing
+	closed                       chan struct{} // closed once the connection's logout and session removal have run
+	logoutTransfer               atomic.Bool   // the logout is finishing a far teleport: a dead socket drops packets instead of failing the map entry
 	muteTime                     int64
 	speakTime                    int64
 	speakCount                   uint32
@@ -3701,7 +3707,7 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) {
 		}
 	}()
 	defer close(closed)
-	state := &session{server: s, conn: conn, legitimate: make(map[uint64]struct{}), characterNames: make(map[uint64]enumCharacter), auras: make(map[uint32]struct{}), auraSlots: make(map[uint32]uint8), channels: make(map[string]struct{}), timeSyncPending: make(map[uint32]uint32), scale: 1, breathTimer: -1, fatigueTimer: -1, fireTimer: -1, schoolLockouts: make(map[uint32]int64), instanceValid: true}
+	state := &session{server: s, conn: conn, legitimate: make(map[uint64]struct{}), characterNames: make(map[uint64]enumCharacter), auras: make(map[uint32]struct{}), auraSlots: make(map[uint32]uint8), channels: make(map[string]struct{}), timeSyncPending: make(map[uint32]uint32), scale: 1, breathTimer: -1, fatigueTimer: -1, fireTimer: -1, schoolLockouts: make(map[uint32]int64), instanceValid: true, closed: closed}
 	state.resetTimeoutTime(false)
 	// WorldSocket::Start/CheckIpCallback (WorldSocket.cpp:49): the connect
 	// handshake rejects a banned source IP with the 1-byte AUTH_REJECT form
@@ -11290,6 +11296,9 @@ func (s *session) writeWithStatus(opcode uint16, payload []byte, encrypt bool) (
 	}
 	for len(frame) > 0 {
 		n, err := s.conn.Write(frame)
+		if err != nil && s.logoutTransfer.Load() {
+			return false, nil
+		}
 		if err != nil {
 			return false, err
 		}

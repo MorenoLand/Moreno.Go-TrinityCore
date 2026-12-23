@@ -29,7 +29,10 @@ func (s *session) sendSysMessage(msg string) {
 		s.sendAddonChannelSysMessage(msg)
 		return
 	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), protocol.BuildSystemChatMessage(msg), true)
+	// ChatHandler::SendSysMessage (Chat.cpp:104-126) sends one packet per line.
+	for line := range strings.SplitSeq(msg, "\n") {
+		_ = s.write(uint16(protocol.OpcodeSMSG_MESSAGECHAT), protocol.BuildSystemChatMessage(line), true)
+	}
 }
 
 // playerUnitFlagsWithPetCombat folds the derived
@@ -5144,7 +5147,7 @@ func (s *session) accountSecurityLevel(ctx context.Context, id uint32) uint8 {
 // the handler (which also rejects self-application).
 func (s *session) canModifyAccount(ctx context.Context, targetID uint32) bool {
 	if s.accountSecurityLevel(ctx, targetID) >= s.security {
-		s.sendSysMessage("Your security level is too low.")
+		s.sendSysString(ctx, 403) // LANG_YOURS_SECURITY_IS_LOW
 		return false
 	}
 	return true
@@ -5201,43 +5204,46 @@ func (s *session) checkAccountPassword(ctx context.Context, accountID uint32, pa
 }
 
 // changeAccountPassword mirrors AccountMgr::ChangePassword: stores a fresh
-// SRP6 salt/verifier pair for the account. Returns "" on success, otherwise
-// the message to send.
-func (s *session) changeAccountPassword(ctx context.Context, accountID uint32, newPassword string) string {
+// SRP6 salt/verifier pair for the account. Returns 0 on success, otherwise
+// the trinity_string entry to send.
+func (s *session) changeAccountPassword(ctx context.Context, accountID uint32, newPassword string) uint32 {
+	const passwordTooLong, notChangePassword = 55, 25 // LANG_PASSWORD_TOO_LONG, LANG_COMMAND_NOTCHANGEPASSWORD
 	name := s.accountNameByID(ctx, accountID)
 	if name == "" {
-		return "Account does not exist."
+		return notChangePassword
 	}
 	if len([]rune(newPassword)) > 16 { // MAX_PASS_STR (AccountMgr.h)
-		return "Password too long."
+		return passwordTooLong
 	}
 	salt, verifier, err := crypto.MakeRegistrationData(upperOnlyLatin(name), upperOnlyLatin(newPassword))
 	if err != nil {
-		return "Could not change password."
+		return notChangePassword
 	}
 	if _, err := s.authDB().ExecContext(ctx, "UPDATE account SET salt = ?, verifier = ? WHERE id = ?", salt[:], verifier[:], accountID); err != nil {
-		return "Could not change password."
+		return notChangePassword
 	}
-	return ""
+	return 0
 }
 
 // changeAccountEmail mirrors AccountMgr::ChangeEmail / ChangeRegEmail:
-// writes the email or registration email column. Returns "" on success.
-func (s *session) changeAccountEmail(ctx context.Context, accountID uint32, newEmail string, regMail bool) string {
+// writes the email or registration email column. Returns 0 on success,
+// otherwise the trinity_string entry to send.
+func (s *session) changeAccountEmail(ctx context.Context, accountID uint32, newEmail string, regMail bool) uint32 {
+	const emailTooLong, notChangeEmail = 875, 876 // LANG_EMAIL_TOO_LONG, LANG_COMMAND_NOTCHANGEEMAIL
 	if s.accountNameByID(ctx, accountID) == "" {
-		return "Account does not exist."
+		return notChangeEmail
 	}
 	if len([]rune(newEmail)) > 64 { // MAX_EMAIL_STR (AccountMgr.h)
-		return "Email too long."
+		return emailTooLong
 	}
 	column := "email"
 	if regMail {
 		column = "reg_mail"
 	}
 	if _, err := s.authDB().ExecContext(ctx, "UPDATE account SET "+column+" = ? WHERE id = ?", upperOnlyLatin(newEmail), accountID); err != nil {
-		return "Could not change email."
+		return notChangeEmail
 	}
-	return ""
+	return 0
 }
 
 // remoteIP returns the session's remote address without the port, like
@@ -5265,28 +5271,26 @@ func (s *session) handleCmdAccount(ctx context.Context, args []string) bool {
 		// PW_RBAC and the caller holds RBAC_PERM_EMAIL_CONFIRM_FOR_PASS_CHANGE
 		// (49), and the account's own email only to holders of
 		// RBAC_PERM_MAY_CHECK_OWN_EMAIL (50).
-		s.sendSysMessage(fmt.Sprintf("Your account security level: %d.", s.security))
+		s.sendSysString(ctx, 11, s.security) // LANG_ACCOUNT_LEVEL
 		pwConfig := s.passwordChangeSecurity()
+		secType := "Unknown security level: Config error?"
 		switch pwConfig {
 		case 0: // PW_NONE
-			s.sendSysMessage("Lowest level: No Email input required.")
+			secType = "Lowest level: No Email input required."
 		case 1: // PW_EMAIL
-			s.sendSysMessage("Highest level: Email input required.")
+			secType = "Highest level: Email input required."
 		case 2: // PW_RBAC
-			s.sendSysMessage("Special level: Your account may require email input depending on settings. That is the case if another line is printed.")
-		default:
-			s.sendSysMessage("Unknown security level: Config error?")
+			secType = "Special level: Your account may require email input depending on settings. That is the case if another line is printed."
 		}
+		s.sendSysString(ctx, 880, secType) // LANG_ACCOUNT_SEC_TYPE
 		if pwConfig == 2 && s.commandAllowed(ctx, permissionEmailConfirmForPassChange) {
-			// LANG_RBAC_EMAIL_REQUIRED; the trinity_string text is unseeded
-			// in-tree, so plain prose stands in like the other LANG notices.
-			s.sendSysMessage("Email input is required to change your password.")
+			s.sendSysString(ctx, 881) // LANG_RBAC_EMAIL_REQUIRED
 		}
 		if s.commandAllowed(ctx, permissionMayCheckOwnEmail) {
 			if db := s.authDB(); db != nil {
 				var email string
 				if err := db.QueryRowContext(ctx, "SELECT email FROM account WHERE id = ?", s.accountID).Scan(&email); err == nil {
-					s.sendSysMessage(fmt.Sprintf("Email: %s", email))
+					s.sendSysString(ctx, 878, email) // LANG_COMMAND_EMAIL_OUTPUT
 				}
 			}
 		}
@@ -5418,16 +5422,17 @@ func (s *session) handleCmdAccountSetSecLevel(ctx context.Context, args []string
 			}
 			realmID = int32(r)
 		}
+		targetAcct = upperOnlyLatin(targetAcct)
 		targetID = s.accountIDByName(ctx, targetAcct)
 		if targetID == 0 {
-			s.sendSysMessage(fmt.Sprintf("Account %s does not exist.", targetAcct))
+			s.sendSysString(ctx, 413, targetAcct) // LANG_ACCOUNT_NOT_EXIST
 			return true
 		}
 	default:
 		return false
 	}
 	if sec >= 4 { // SEC_CONSOLE = 4; HandleAccountSetSecLevelCommand rejects >= SEC_CONSOLE
-		s.sendSysMessage("Incorrect value.") // LANG_BAD_VALUE (115)
+		s.sendSysString(ctx, 115) // LANG_BAD_VALUE
 		return true
 	}
 	// can set security level only for a target with less security and to a
@@ -5441,7 +5446,7 @@ func (s *session) handleCmdAccountSetSecLevel(ctx context.Context, args []string
 		targetSecurity = s.accountSecurityForRealm(ctx, targetID, realmID)
 	}
 	if targetSecurity >= playerSecurity || uint8(sec) >= playerSecurity {
-		s.sendSysMessage("Your security level is too low.")
+		s.sendSysString(ctx, 403) // LANG_YOURS_SECURITY_IS_LOW
 		return true
 	}
 	// Check and abort if the target gm has a higher rank on one of the
@@ -5452,26 +5457,32 @@ func (s *session) handleCmdAccountSetSecLevel(ctx context.Context, args []string
 			if err := db.QueryRowContext(ctx,
 				"SELECT 1 FROM account_access WHERE AccountID = ? AND SecurityLevel > ?",
 				targetID, sec).Scan(&one); err == nil {
-				s.sendSysMessage("Your security level is too low.")
+				s.sendSysString(ctx, 403) // LANG_YOURS_SECURITY_IS_LOW
 				return true
 			}
 		}
 	}
 	if realmID < -1 {
-		s.sendSysMessage("Invalid realm ID.")
+		s.sendSysString(ctx, 11001) // LANG_INVALID_REALMID
 		return true
 	}
-	if db := s.authDB(); db != nil {
-		if realmID == -1 {
-			_, _ = db.ExecContext(ctx, "DELETE FROM account_access WHERE AccountID = ?", targetID)
-		} else {
-			_, _ = db.ExecContext(ctx, "DELETE FROM account_access WHERE AccountID = ? AND (RealmID = ? OR RealmID = -1)", targetID, realmID)
-		}
-		if sec != 0 {
-			_, _ = db.ExecContext(ctx, "INSERT INTO account_access (AccountID, SecurityLevel, RealmID) VALUES (?, ?, ?)", targetID, sec, realmID)
+	// AccountMgr::UpdateAccountAccess (AccountMgr.cpp:497-532) replaces the rows in one transaction.
+	if s.authDB() != nil {
+		if err := s.server.AuthStore.RunTransaction(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+			query, args := "DELETE FROM account_access WHERE AccountID = ?", []any{targetID}
+			if realmID != -1 {
+				query, args = "DELETE FROM account_access WHERE AccountID = ? AND (RealmID = ? OR RealmID = -1)", []any{targetID, realmID}
+			}
+			if _, err := tx.ExecContext(txCtx, query, args...); err != nil || sec == 0 {
+				return err
+			}
+			_, err := tx.ExecContext(txCtx, "INSERT INTO account_access (AccountID, SecurityLevel, RealmID) VALUES (?, ?, ?)", targetID, sec, realmID)
+			return err
+		}); err != nil {
+			s.debug("account security level not saved", "account", targetID, "error", err)
 		}
 	}
-	s.sendSysMessage(fmt.Sprintf("Security level for %s set to %d.", targetAcct, sec))
+	s.sendSysString(ctx, 401, targetAcct, sec) // LANG_YOU_CHANGE_SECURITY
 	return true
 }
 
@@ -5508,12 +5519,12 @@ func (s *session) handleCmdAccountSetAddon(ctx context.Context, args []string) b
 		}
 		expansion = uint8(v)
 	case 2:
-		targetID = s.accountIDByName(ctx, args[0])
+		targetName = upperOnlyLatin(args[0])
+		targetID = s.accountIDByName(ctx, targetName)
 		if targetID == 0 {
-			s.sendSysMessage(fmt.Sprintf("Account %s does not exist.", args[0]))
+			s.sendSysString(ctx, 413, targetName) // LANG_ACCOUNT_NOT_EXIST
 			return true
 		}
-		targetName = args[0]
 		v, err := strconv.ParseUint(args[1], 10, 8)
 		if err != nil {
 			s.sendSysMessage("Syntax: .account set addon [<account>] <expansion>")
@@ -5535,7 +5546,7 @@ func (s *session) handleCmdAccountSetAddon(ctx context.Context, args []string) b
 	if db := s.authDB(); db != nil {
 		_, _ = db.ExecContext(ctx, "UPDATE account SET expansion = ? WHERE id = ?", expansion, targetID)
 	}
-	s.sendSysMessage(fmt.Sprintf("Expansion for account %s [%d] set to %d.", targetName, targetID, expansion))
+	s.sendSysString(ctx, 1100, targetName, targetID, expansion) // LANG_ACCOUNT_SETADDON
 	return true
 }
 
@@ -5554,21 +5565,21 @@ func (s *session) handleCmdAccountSetPassword(ctx context.Context, args []string
 	}
 	targetID := s.accountIDByName(ctx, args[0])
 	if targetID == 0 {
-		s.sendSysMessage(fmt.Sprintf("Account %s does not exist.", args[0]))
+		s.sendSysString(ctx, 413, upperOnlyLatin(args[0])) // LANG_ACCOUNT_NOT_EXIST
 		return true
 	}
 	if !s.canModifyAccount(ctx, targetID) {
 		return true
 	}
 	if args[1] != args[2] {
-		s.sendSysMessage("New passwords do not match.")
+		s.sendSysString(ctx, 54) // LANG_NEW_PASSWORDS_NOT_MATCH
 		return true
 	}
-	if msg := s.changeAccountPassword(ctx, targetID, args[1]); msg != "" {
-		s.sendSysMessage(msg)
+	if entry := s.changeAccountPassword(ctx, targetID, args[1]); entry != 0 {
+		s.sendSysString(ctx, entry)
 		return true
 	}
-	s.sendSysMessage("Password changed.")
+	s.sendSysString(ctx, 26) // LANG_COMMAND_PASSWORD
 	return true
 }
 
@@ -5592,21 +5603,21 @@ func (s *session) handleCmdAccountSetSecEmail(ctx context.Context, action string
 	}
 	targetID := s.accountIDByName(ctx, args[0])
 	if targetID == 0 {
-		s.sendSysMessage(fmt.Sprintf("Account %s does not exist.", args[0]))
+		s.sendSysString(ctx, 413, upperOnlyLatin(args[0])) // LANG_ACCOUNT_NOT_EXIST
 		return true
 	}
 	if !s.canModifyAccount(ctx, targetID) {
 		return true
 	}
 	if args[1] != args[2] {
-		s.sendSysMessage("New emails do not match.")
+		s.sendSysString(ctx, 873) // LANG_NEW_EMAILS_NOT_MATCH
 		return true
 	}
-	if msg := s.changeAccountEmail(ctx, targetID, args[1], strings.HasSuffix(action, "regmail")); msg != "" {
-		s.sendSysMessage(msg)
+	if entry := s.changeAccountEmail(ctx, targetID, args[1], strings.HasSuffix(action, "regmail")); entry != 0 {
+		s.sendSysString(ctx, entry)
 		return true
 	}
-	s.sendSysMessage("Email changed.")
+	s.sendSysString(ctx, 874) // LANG_COMMAND_EMAIL
 	return true
 }
 
@@ -5629,13 +5640,13 @@ func (s *session) handleCmdAccountAddon(ctx context.Context, args []string) bool
 		return false
 	}
 	if s.server != nil && uint32(expansion) > s.server.Config.Expansion { // CONFIG_EXPANSION
-		s.sendSysMessage("Invalid expansion value.")
+		s.sendSysString(ctx, 62) // LANG_IMPROPER_VALUE
 		return true
 	}
 	if db := s.authDB(); db != nil {
 		_, _ = db.ExecContext(ctx, "UPDATE account SET expansion = ? WHERE id = ?", uint8(expansion), s.accountID)
 	}
-	s.sendSysMessage(fmt.Sprintf("Expansion set to %d.", expansion))
+	s.sendSysString(ctx, 61, expansion) // LANG_ACCOUNT_ADDON
 	return true
 }
 
@@ -5658,32 +5669,27 @@ func (s *session) handleCmdAccountEmail(ctx context.Context, args []string) bool
 	if db == nil {
 		return true
 	}
-	var current string
-	if err := db.QueryRowContext(ctx, "SELECT email FROM account WHERE id = ?", s.accountID).Scan(&current); err != nil {
-		s.sendSysMessage("Wrong email.")
-		return true
-	}
-	if upperOnlyLatin(current) != upperOnlyLatin(oldEmail) { // AccountMgr::CheckEmail
-		s.sendSysMessage("Wrong email.")
+	if !s.checkAccountEmail(ctx, s.accountID, oldEmail) {
+		s.sendSysString(ctx, 872) // LANG_COMMAND_WRONGEMAIL
 		return true
 	}
 	if !s.checkAccountPassword(ctx, s.accountID, password) {
-		s.sendSysMessage("Wrong old password.")
+		s.sendSysString(ctx, 27) // LANG_COMMAND_WRONGOLDPASSWORD
 		return true
 	}
 	if email == oldEmail { // cs_account.cpp:455: raw compare, not case-folded (the CheckEmail verification above correctly folds both sides)
-		s.sendSysMessage("Old email is the new email.")
+		s.sendSysString(ctx, 877) // LANG_OLD_EMAIL_IS_NEW_EMAIL
 		return true
 	}
 	if email != emailConfirm {
-		s.sendSysMessage("New emails do not match.")
+		s.sendSysString(ctx, 873) // LANG_NEW_EMAILS_NOT_MATCH
 		return true
 	}
-	if msg := s.changeAccountEmail(ctx, s.accountID, email, false); msg != "" {
-		s.sendSysMessage(msg)
+	if entry := s.changeAccountEmail(ctx, s.accountID, email, false); entry != 0 {
+		s.sendSysString(ctx, entry)
 		return true
 	}
-	s.sendSysMessage("Email changed.")
+	s.sendSysString(ctx, 874) // LANG_COMMAND_EMAIL
 	return true
 }
 
@@ -5707,7 +5713,7 @@ func (s *session) handleCmdAccountPassword(ctx context.Context, args []string) b
 	}
 	oldPassword, newPassword, confirmPassword := args[0], args[1], args[2]
 	if !s.checkAccountPassword(ctx, s.accountID, oldPassword) {
-		s.sendSysMessage("Wrong old password.")
+		s.sendSysString(ctx, 27) // LANG_COMMAND_WRONGOLDPASSWORD
 		return true
 	}
 	pwConfig := s.passwordChangeSecurity()
@@ -5717,19 +5723,19 @@ func (s *session) handleCmdAccountPassword(ctx context.Context, args []string) b
 			confirmEmail = args[3]
 		}
 		if !s.checkAccountEmail(ctx, s.accountID, confirmEmail) {
-			s.sendSysMessage("Wrong email.")
+			s.sendSysString(ctx, 872) // LANG_COMMAND_WRONGEMAIL
 			return true
 		}
 	}
 	if newPassword != confirmPassword {
-		s.sendSysMessage("New passwords do not match.")
+		s.sendSysString(ctx, 54) // LANG_NEW_PASSWORDS_NOT_MATCH
 		return true
 	}
-	if msg := s.changeAccountPassword(ctx, s.accountID, newPassword); msg != "" {
-		s.sendSysMessage(msg)
+	if entry := s.changeAccountPassword(ctx, s.accountID, newPassword); entry != 0 {
+		s.sendSysString(ctx, entry)
 		return true
 	}
-	s.sendSysMessage("Password changed.")
+	s.sendSysString(ctx, 26) // LANG_COMMAND_PASSWORD
 	return true
 }
 
@@ -5791,9 +5797,9 @@ func (s *session) handleCmdAccountLock(ctx context.Context, args []string) bool 
 		}
 		_, _ = db.ExecContext(ctx, "UPDATE account SET locked = ? WHERE id = ?", locked, s.accountID)
 		if state {
-			s.sendSysMessage("Account locked to your IP.")
+			s.sendSysString(ctx, 28) // LANG_COMMAND_ACCLOCKLOCKED
 		} else {
-			s.sendSysMessage("Account unlocked.")
+			s.sendSysString(ctx, 29) // LANG_COMMAND_ACCLOCKUNLOCKED
 		}
 		return true
 	case "country":
@@ -5810,9 +5816,9 @@ func (s *session) handleCmdAccountLock(ctx context.Context, args []string) bool 
 		}
 		_, _ = db.ExecContext(ctx, "UPDATE account SET lock_country = ? WHERE id = ?", country, s.accountID)
 		if state {
-			s.sendSysMessage(fmt.Sprintf("Account locked to country %s.", country))
+			s.sendSysString(ctx, 28) // LANG_COMMAND_ACCLOCKLOCKED
 		} else {
-			s.sendSysMessage("Account unlocked.")
+			s.sendSysString(ctx, 29) // LANG_COMMAND_ACCLOCKUNLOCKED
 		}
 		return true
 	default:
@@ -5851,26 +5857,23 @@ func (s *session) handleCmdAccountCreate(ctx context.Context, args []string) boo
 		email = args[2]
 	}
 	if strings.Contains(accountName, "@") {
-		// LANG_ACCOUNT_USE_BNET_COMMANDS (cs_account.cpp:241)
-		s.sendSysMessage("Use battlenet account commands for battlenet accounts.")
+		s.sendSysString(ctx, 1030) // LANG_ACCOUNT_USE_BNET_COMMANDS
 		return true
 	}
 	switch s.createAccount(ctx, accountName, password, email) {
 	case accountOpOK:
-		s.sendSysMessage(fmt.Sprintf("Account %s created.", accountName))
+		s.sendSysString(ctx, 1004, accountName) // LANG_ACCOUNT_CREATED
 		s.debug("account created", "by", s.accountName, "ip", s.remoteIP(), "account", accountName)
 	case accountOpNameTooLong:
-		s.sendSysMessage("Account name too long.")
+		s.sendSysString(ctx, 1005) // LANG_ACCOUNT_NAME_TOO_LONG
 	case accountOpPassTooLong:
-		s.sendSysMessage("Password too long.")
+		s.sendSysString(ctx, 1031) // LANG_ACCOUNT_PASS_TOO_LONG
 	case accountOpNameAlreadyExist:
-		s.sendSysMessage("Account already exists.")
+		s.sendSysString(ctx, 1006) // LANG_ACCOUNT_ALREADY_EXIST
 	case accountOpDBInternalError:
-		// LANG_ACCOUNT_NOT_CREATED_SQL_ERROR (1007), distinct from
-		// LANG_ACCOUNT_NOT_CREATED (1008).
-		s.sendSysMessage(fmt.Sprintf("Account %s was not created (database error).", accountName))
+		s.sendSysString(ctx, 1007, accountName) // LANG_ACCOUNT_NOT_CREATED_SQL_ERROR
 	default:
-		s.sendSysMessage(fmt.Sprintf("Account %s was not created.", accountName))
+		s.sendSysString(ctx, 1008, accountName) // LANG_ACCOUNT_NOT_CREATED
 	}
 	return true
 }
@@ -5922,10 +5925,10 @@ func (s *session) handleCmdAccountDelete(ctx context.Context, args []string) boo
 	if len(args) > 1 {
 		return false
 	}
-	accountName := args[0]
+	accountName := upperOnlyLatin(args[0])
 	targetID := s.accountIDByName(ctx, accountName)
 	if targetID == 0 {
-		s.sendSysMessage(fmt.Sprintf("Account %s does not exist.", accountName))
+		s.sendSysString(ctx, 413, accountName) // LANG_ACCOUNT_NOT_EXIST
 		return true
 	}
 	// cs_account.cpp: commands can delete only accounts with lower security
@@ -5936,15 +5939,13 @@ func (s *session) handleCmdAccountDelete(ctx context.Context, args []string) boo
 	}
 	switch s.deleteAccount(ctx, targetID) {
 	case accountOpOK:
-		s.sendSysMessage(fmt.Sprintf("Account %s deleted.", accountName))
+		s.sendSysString(ctx, 1001, accountName) // LANG_ACCOUNT_DELETED
 	case accountOpNameNotExist:
-		s.sendSysMessage(fmt.Sprintf("Account %s does not exist.", accountName))
+		s.sendSysString(ctx, 413, accountName) // LANG_ACCOUNT_NOT_EXIST
 	case accountOpDBInternalError:
-		// LANG_ACCOUNT_NOT_DELETED_SQL_ERROR (1002), distinct from
-		// LANG_ACCOUNT_NOT_DELETED (1003).
-		s.sendSysMessage(fmt.Sprintf("Account %s was not deleted (database error).", accountName))
+		s.sendSysString(ctx, 1002, accountName) // LANG_ACCOUNT_NOT_DELETED_SQL_ERROR
 	default:
-		s.sendSysMessage(fmt.Sprintf("Account %s was not deleted.", accountName))
+		s.sendSysString(ctx, 1003, accountName) // LANG_ACCOUNT_NOT_DELETED
 	}
 	return true
 }
@@ -5985,12 +5986,7 @@ func (s *session) deleteAccount(ctx context.Context, accountID uint32) accountOp
 		// update - the account row goes away anyway).
 		if sess := s.server.playerSessionForGUID(guid); sess != nil {
 			sess.debug("session closed: account deleted", "account", sess.accountName)
-			s.server.sessionsMu.Lock()
-			delete(s.server.sessions, sess)
-			s.server.sessionsMu.Unlock()
-			if sess.conn != nil {
-				_ = sess.conn.Close()
-			}
+			s.server.logoutWithoutSaving(sess)
 		}
 		chars := s.server.CharactersStore
 		doomed, err := s.loadCharacterDoomedMails(ctx, chars.DB, guid)
@@ -6069,8 +6065,8 @@ func (s *session) handleCmdAccountOnlineList(ctx context.Context) bool {
 	rows, err := s.server.CharactersStore.QueryStatement(ctx, "CHAR_SEL_CHARACTER_ONLINE")
 	if err != nil {
 		// C++ treats a missing result as the empty list
-		// (cs_account.cpp:336-341, LANG_ACCOUNT_LIST_EMPTY).
-		s.sendSysMessage("No characters online.")
+		// (cs_account.cpp:336-341).
+		s.sendSysString(ctx, 1014) // LANG_ACCOUNT_LIST_EMPTY
 		return true
 	}
 	defer rows.Close()
@@ -6089,33 +6085,31 @@ func (s *session) handleCmdAccountOnlineList(ctx context.Context) bool {
 		online = append(online, c)
 	}
 	if len(online) == 0 {
-		s.sendSysMessage("No characters online.")
+		s.sendSysString(ctx, 1014) // LANG_ACCOUNT_LIST_EMPTY
 		return true
 	}
 	// LANG_ACCOUNT_LIST_BAR_HEADER (1015) + LANG_ACCOUNT_LIST_HEADER (1010)
 	// + LANG_ACCOUNT_LIST_BAR (1012) frame the rows, and a final bar closes
-	// the list (cs_account.cpp:346-348,377); the "=" bar is the established
-	// Go rendering of LANG_ACCOUNT_LIST_BAR (commands_list.go).
-	s.sendSysMessage("================================================")
-	s.sendSysMessage("Account | Character | LastIP | Map | Zone | Expansion | GM")
-	s.sendSysMessage("================================================")
+	// the list (cs_account.cpp:346-348,377).
+	s.sendSysString(ctx, 1015)
+	s.sendSysString(ctx, 1010)
+	s.sendSysString(ctx, 1012)
 	for _, c := range online {
 		// LOGIN_SEL_ACCOUNT_INFO: username, last_ip, SecurityLevel, expansion.
 		var username, lastIP string
 		var security, expansion sql.NullInt64
 		infoRow, infoErr := s.server.AuthStore.QueryRowStatement(ctx, "LOGIN_SEL_ACCOUNT_INFO", c.account)
 		if infoErr != nil {
-			s.sendSysMessage(fmt.Sprintf("Error listing %s.", c.name))
+			s.sendSysString(ctx, 1011, c.name) // LANG_ACCOUNT_LIST_ERROR
 			continue
 		}
 		if err := infoRow.Scan(&username, &lastIP, &security, &expansion); err != nil {
-			s.sendSysMessage(fmt.Sprintf("Error listing %s.", c.name))
+			s.sendSysString(ctx, 1011, c.name) // LANG_ACCOUNT_LIST_ERROR
 			continue
 		}
-		s.sendSysMessage(fmt.Sprintf("%s | %s | %s | %d | %d | %d | %d",
-			username, c.name, lastIP, c.mapID, c.zone, expansion.Int64, security.Int64))
+		s.sendSysString(ctx, 1013, username, c.name, lastIP, c.mapID, c.zone, expansion.Int64, security.Int64) // LANG_ACCOUNT_LIST_LINE
 	}
-	s.sendSysMessage("================================================") // LANG_ACCOUNT_LIST_BAR (1012), closing frame
+	s.sendSysString(ctx, 1012)
 	return true
 }
 
@@ -6142,22 +6136,40 @@ func (s *session) handleCmdAccount2FA(ctx context.Context, args []string) bool {
 	}
 }
 
-// totpMasterKey mirrors sSecretMgr->GetSecret(SECRET_TOTP_MASTER_KEY) as used
-// by the C++ world server's 2FA commands: the world process reads its own
-// TOTPMasterSecret config, exactly like worldserver.conf's Secret.TOTPMasterKey.
-func (s *session) totpMasterKey() (key [16]byte, present bool) {
-	if s.server == nil {
-		return key, false
+// totpSecret is the loaded SECRET_TOTP_MASTER_KEY of SecretMgr (SecretMgr.h:46-60).
+type totpSecret struct {
+	key                [crypto.AESKeySize]byte
+	present, available bool
+}
+
+// totpMasterKey ports SecretMgr::GetSecret for the 2FA commands (SecretMgr.cpp:109-160): the
+// configured secret must match the digest in the auth database, and no secret with no digest is
+// available but not present, so the stored 2FA secrets are not encrypted.
+func (s *Server) totpMasterKey(ctx context.Context) totpSecret {
+	s.totpSecretMu.Lock()
+	defer s.totpSecretMu.Unlock()
+	if s.totpSecretLoaded {
+		return s.totpSecret
 	}
-	secret := strings.TrimSpace(s.server.Config.TotpMasterSecret)
-	if secret == "" {
-		return key, false
+	var digest string
+	err := s.AuthStore.DB.QueryRowContext(ctx, "SELECT digest FROM secret_digest WHERE id = 0").Scan(&digest)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return totpSecret{}
 	}
-	parsed, err := crypto.ParseMasterKey(secret)
-	if err != nil {
-		return key, false
+	configured := strings.TrimSpace(s.Config.TotpMasterSecret) != ""
+	key, keyErr := crypto.ParseMasterKey(s.Config.TotpMasterSecret)
+	s.totpSecretLoaded = true
+	switch {
+	case keyErr != nil:
+		s.debug("invalid value for TOTPMasterSecret", "error", keyErr)
+	case configured && (digest == "" || !crypto.VerifyArgon2id(crypto.MasterKeyHex(key), digest)):
+		s.debug("TOTPMasterSecret is not the secret used in the auth database")
+	case !configured && digest != "":
+		s.debug("TOTPMasterSecret is empty but the auth database uses one")
+	default:
+		s.totpSecret = totpSecret{key: key, present: configured, available: true}
 	}
-	return parsed, true
+	return s.totpSecret
 }
 
 // handleCmdAccount2FASetup mirrors HandleAccount2FASetupCommand (cs_account.cpp:85).
@@ -6181,24 +6193,27 @@ func (s *session) handleCmdAccount2FASetup(ctx context.Context, args []string) b
 		token = &t32
 	}
 
-	masterKey, masterPresent := s.totpMasterKey()
-	if s.server == nil || s.server.AuthStore == nil || !masterPresent {
-		s.sendSysMessage("2FA commands are not set up (no TOTP master secret configured).")
+	if s.authDB() == nil {
+		return true
+	}
+	master := s.server.totpMasterKey(ctx)
+	if !master.available {
+		s.sendSysString(ctx, 88) // LANG_2FA_COMMANDS_NOT_SETUP
 		return true
 	}
 	accountID := s.accountID
 	var existing []byte
 	totpRow, err := s.server.AuthStore.QueryRowStatement(ctx, "LOGIN_SEL_ACCOUNT_TOTP_SECRET", accountID)
 	if err != nil {
-		s.sendSysMessage("Unknown error.")
+		s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 		return true
 	}
 	if err := totpRow.Scan(&existing); err != nil {
-		s.sendSysMessage("Unknown error.")
+		s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 		return true
 	}
-	if len(existing) != 0 {
-		s.sendSysMessage("2FA is already set up on this account.")
+	if existing != nil {
+		s.sendSysString(ctx, 89) // LANG_2FA_ALREADY_SETUP
 		return true
 	}
 	totpSuggestionsMu.Lock()
@@ -6207,7 +6222,7 @@ func (s *session) handleCmdAccount2FASetup(ctx context.Context, args []string) b
 		secret = make([]byte, 20) // TOTP::RECOMMENDED_SECRET_LENGTH (TOTP.h)
 		if _, err := rand.Read(secret); err != nil {
 			totpSuggestionsMu.Unlock()
-			s.sendSysMessage("Unknown error.")
+			s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 			return true
 		}
 		totpSuggestions[accountID] = secret
@@ -6217,24 +6232,26 @@ func (s *session) handleCmdAccount2FASetup(ctx context.Context, args []string) b
 		// Suggestion already existed and a token was supplied: validate it.
 		if crypto.ValidateTOTP(secret, *token, time.Now()) {
 			stored := append([]byte(nil), secret...)
-			if err := crypto.EncryptWithRandomIV(&stored, masterKey); err != nil {
-				s.sendSysMessage("Unknown error.")
-				return true
+			if master.present {
+				if err := crypto.EncryptWithRandomIV(&stored, master.key); err != nil {
+					s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
+					return true
+				}
 			}
 			if _, err := s.server.AuthStore.ExecStatement(ctx, "LOGIN_UPD_ACCOUNT_TOTP_SECRET", stored, accountID); err != nil {
-				s.sendSysMessage("Unknown error.")
+				s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 				return true
 			}
 			totpSuggestionsMu.Lock()
 			delete(totpSuggestions, accountID)
 			totpSuggestionsMu.Unlock()
-			s.sendSysMessage("2FA setup complete.")
+			s.sendSysString(ctx, 92) // LANG_2FA_SETUP_COMPLETE
 			return true
 		}
-		s.sendSysMessage("Invalid token.")
+		s.sendSysString(ctx, 90) // LANG_2FA_INVALID_TOKEN
 	}
 	// New suggestion, or no token specified: output the TOTP parameters.
-	s.sendSysMessage(fmt.Sprintf("Suggested 2FA secret: %s", crypto.Base32Encode(secret)))
+	s.sendSysString(ctx, 91, crypto.Base32Encode(secret)) // LANG_2FA_SECRET_SUGGESTION
 	return true
 }
 
@@ -6259,44 +6276,49 @@ func (s *session) handleCmdAccount2FARemove(ctx context.Context, args []string) 
 		token = &t32
 	}
 
-	masterKey, masterPresent := s.totpMasterKey()
-	if s.server == nil || s.server.AuthStore == nil || !masterPresent {
-		s.sendSysMessage("2FA commands are not set up (no TOTP master secret configured).")
+	if s.authDB() == nil {
+		return true
+	}
+	master := s.server.totpMasterKey(ctx)
+	if !master.available {
+		s.sendSysString(ctx, 88) // LANG_2FA_COMMANDS_NOT_SETUP
 		return true
 	}
 	accountID := s.accountID
 	var stored []byte
 	totpRow, err := s.server.AuthStore.QueryRowStatement(ctx, "LOGIN_SEL_ACCOUNT_TOTP_SECRET", accountID)
 	if err != nil {
-		s.sendSysMessage("Unknown error.")
+		s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 		return true
 	}
 	if err := totpRow.Scan(&stored); err != nil {
-		s.sendSysMessage("Unknown error.")
+		s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 		return true
 	}
-	if len(stored) == 0 {
-		s.sendSysMessage("2FA is not set up on this account.")
+	if stored == nil {
+		s.sendSysString(ctx, 93) // LANG_2FA_NOT_SETUP
 		return true
 	}
 	if token != nil {
 		secret := append([]byte(nil), stored...)
-		if err := crypto.DecryptWithTrailingIVAndTag(&secret, masterKey); err != nil {
-			s.debug("account 2fa remove: invalid ciphertext", "account", s.accountName)
-			s.sendSysMessage("Unknown error.")
-			return true
+		if master.present {
+			if err := crypto.DecryptWithTrailingIVAndTag(&secret, master.key); err != nil {
+				s.debug("account 2fa remove: invalid ciphertext", "account", s.accountName)
+				s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
+				return true
+			}
 		}
 		if crypto.ValidateTOTP(secret, *token, time.Now()) {
 			if _, err := s.server.AuthStore.ExecStatement(ctx, "LOGIN_UPD_ACCOUNT_TOTP_SECRET", nil, accountID); err != nil {
-				s.sendSysMessage("Unknown error.")
+				s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 				return true
 			}
-			s.sendSysMessage("2FA removed.")
+			s.sendSysString(ctx, 95) // LANG_2FA_REMOVE_COMPLETE
 			return true
 		}
-		s.sendSysMessage("Invalid token.")
+		s.sendSysString(ctx, 90) // LANG_2FA_INVALID_TOKEN
 	}
-	s.sendSysMessage("You must supply your current token to remove 2FA.")
+	s.sendSysString(ctx, 94) // LANG_2FA_REMOVE_NEED_TOKEN
 	return true
 }
 
@@ -6313,9 +6335,10 @@ func (s *session) handleCmdAccountSet2FA(ctx context.Context, args []string) boo
 	if len(args) > 2 {
 		return false
 	}
-	targetID := s.accountIDByName(ctx, args[0])
+	accountName := upperOnlyLatin(args[0])
+	targetID := s.accountIDByName(ctx, accountName)
 	if targetID == 0 {
-		s.sendSysMessage(fmt.Sprintf("Account %s does not exist.", args[0]))
+		s.sendSysString(ctx, 413, accountName) // LANG_ACCOUNT_NOT_EXIST
 		return true
 	}
 	// HandleAccountSet2FACommand uses the HasLowerSecurityAccount guard.
@@ -6327,36 +6350,38 @@ func (s *session) handleCmdAccountSet2FA(ctx context.Context, args []string) boo
 	}
 	if args[1] == "off" {
 		if _, err := s.server.AuthStore.ExecStatement(ctx, "LOGIN_UPD_ACCOUNT_TOTP_SECRET", nil, targetID); err != nil {
-			s.sendSysMessage("Unknown error.")
+			s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 			return true
 		}
-		s.sendSysMessage("2FA removed.")
+		s.sendSysString(ctx, 95) // LANG_2FA_REMOVE_COMPLETE
 		return true
 	}
-	masterKey, masterPresent := s.totpMasterKey()
-	if !masterPresent {
-		s.sendSysMessage("2FA commands are not set up (no TOTP master secret configured).")
+	master := s.server.totpMasterKey(ctx)
+	if !master.available {
+		s.sendSysString(ctx, 88) // LANG_2FA_COMMANDS_NOT_SETUP
 		return true
 	}
 	decoded, err := crypto.Base32Decode(args[1])
 	if err != nil {
-		s.sendSysMessage("Invalid 2FA secret.")
+		s.sendSysString(ctx, 189) // LANG_2FA_SECRET_INVALID
 		return true
 	}
 	if len(decoded)+crypto.AESIVSize+crypto.AESTagSize > 128 {
-		s.sendSysMessage("2FA secret too long.")
+		s.sendSysString(ctx, 188) // LANG_2FA_SECRET_TOO_LONG
 		return true
 	}
 	stored := append([]byte(nil), decoded...)
-	if err := crypto.EncryptWithRandomIV(&stored, masterKey); err != nil {
-		s.sendSysMessage("Unknown error.")
-		return true
+	if master.present {
+		if err := crypto.EncryptWithRandomIV(&stored, master.key); err != nil {
+			s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
+			return true
+		}
 	}
 	if _, err := s.server.AuthStore.ExecStatement(ctx, "LOGIN_UPD_ACCOUNT_TOTP_SECRET", stored, targetID); err != nil {
-		s.sendSysMessage("Unknown error.")
+		s.sendSysString(ctx, 87) // LANG_UNKNOWN_ERROR
 		return true
 	}
-	s.sendSysMessage(fmt.Sprintf("2FA secret set for account %s.", args[0]))
+	s.sendSysString(ctx, 190, accountName) // LANG_2FA_SECRET_SET_COMPLETE
 	return true
 }
 
@@ -8463,6 +8488,22 @@ func (s *Server) kickSession(target *session) {
 	s.sessionsMu.Unlock()
 	if target.conn != nil {
 		_ = target.conn.Close()
+	}
+}
+
+// logoutWithoutSaving is KickPlayer followed by LogoutPlayer(false): it returns once the
+// session's own logout has run, so nothing is written for the character afterwards.
+func (s *Server) logoutWithoutSaving(target *session) {
+	target.skipSave.Store(true)
+	s.kickSession(target)
+	if target.closed == nil {
+		target.logout()
+		return
+	}
+	select {
+	case <-target.closed:
+	case <-time.After(10 * time.Second):
+		s.debug("logout still running after the kick", "account", target.accountName)
 	}
 }
 
