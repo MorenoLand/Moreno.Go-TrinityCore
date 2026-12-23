@@ -202,6 +202,16 @@ const (
 	// only; player deaths in instances take a separate session path
 	// with no fire yet.
 	InstanceEventOnUnitDeath = 9
+	// InstanceEventOnPlayerLeave is a Go-only extension on the same
+	// free-slot precedent: C++ InstanceScript::OnPlayerLeave
+	// (ZoneScript.h) has no Eluna hook (ElunaInstanceAI does not
+	// override it), but the C++ instance script IS the consumer —
+	// ICC strips its faction buff there. InstanceMap::
+	// RemovePlayerFromMap (Map.cpp:3992-4008) fires it before the
+	// base Map::RemovePlayerFromMap head. Go fires it from
+	// removePlayerFromMapNotify with (event, instance_data, map,
+	// player).
+	InstanceEventOnPlayerLeave = 10
 )
 
 // Eluna ServerEvents contract for RegisterServerEvent. Numbering is the

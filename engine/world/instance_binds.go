@@ -18,11 +18,19 @@ import (
 // (BindToInstance(save, true)), gets SMSG_INSTANCE_SAVE_CREATED plus the
 // calendar lockout add, and the group is bound too when its leader is inside.
 // C++ additionally calls save->SetCanReset(false) on permanent binds; Go
-// keeps no instance-reset scheduler (resettime is read-only data here), so
-// that half has no bridge.
+// stores no canReset flag and re-derives it from the permanent-bind count
+// (group.go deleteDisbandedGroupInstanceBinds), so that half is covered.
 func (s *Server) permBindAllPlayers(ctx context.Context, mapID, instanceID, difficulty uint32) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return
+	}
+	// InstanceMap::PermBindAllPlayers opens with the IsDungeon gate
+	// (Map.cpp:4129-4130); the kill-funnel caller pre-gates, the
+	// Mal'Ganis Lua bridge relies on this one.
+	if s.Data != nil {
+		if entry, found, err := s.Data.Map(mapID); err == nil && found && !entry.IsDungeon() {
+			return
+		}
 	}
 	db := s.CharactersStore.DB
 	var resetTime int64
@@ -44,8 +52,10 @@ func (s *Server) permBindAllPlayers(ctx context.Context, mapID, instanceID, diff
 	s.sessionsMu.RUnlock()
 	for _, sess := range targets {
 		// Reference: the bind && bind->perm arm skips already-permanently-bound
-		// players (C++ only error-logs a save mismatch, which Go cannot
-		// observe — the bind table keys on instance id directly).
+		// players (C++ only error-logs a save mismatch). GetBoundInstance
+		// withExpired=false (Player.cpp:19067-19079) returns null for an
+		// expired bind (extendState 0), so an expired permanent bind is
+		// re-bound below, packets and group bind included.
 		var permanent int64
 		var extendState int64
 		var instanceRow int64
@@ -53,7 +63,7 @@ func (s *Server) permBindAllPlayers(ctx context.Context, mapID, instanceID, diff
 			JOIN instance i ON i.id = ci.instance
 			WHERE ci.guid = ? AND i.map = ? AND i.difficulty = ? LIMIT 1`,
 			sess.playerGUID, mapID, difficulty).Scan(&permanent, &extendState, &instanceRow)
-		if err == nil && permanent != 0 {
+		if err == nil && permanent != 0 && extendState != 0 {
 			continue
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -92,16 +102,26 @@ func (s *Server) permBindAllPlayers(ctx context.Context, mapID, instanceID, diff
 		_ = sess.write(uint16(protocol.OpcodeSMSG_INSTANCE_SAVE_CREATED), buf.Bytes(), true)
 		// SendCalendarRaidLockout takes seconds remaining
 		// (CalendarHandler.cpp:831: save->GetResetTime() - currTime), not
-		// the absolute reset timestamp from the instance table.
+		// the absolute reset timestamp from the instance table. Raid and
+		// heroic saves store resettime 0 (GetResetTimeForDB,
+		// InstanceSaveMgr.cpp:221-229); their in-memory reset time is
+		// the global instance_reset row, so fall back to it.
+		effectiveReset := resetTime
+		if effectiveReset == 0 {
+			var globalReset int64
+			if err := db.QueryRowContext(ctx, "SELECT resettime FROM instance_reset WHERE mapid = ? AND difficulty = ?", mapID, difficulty).Scan(&globalReset); err == nil {
+				effectiveReset = globalReset
+			}
+		}
 		var remaining uint32
-		if rt := resetTime - time.Now().Unix(); rt > 0 {
+		if rt := effectiveReset - time.Now().Unix(); rt > 0 {
 			remaining = uint32(rt)
 		}
 		sess.sendCalendarRaidLockout(mapID, difficulty, remaining, uint64(instanceID), true)
 		// Reference: "if group leader is in instance, group also gets bound"
 		// (Map.cpp:4168-4170) — group->BindToInstance(save, true).
 		if sess.groupID != 0 {
-			if group := s.findGroupByID(sess.groupID); group != nil && group.DBID != 0 && group.isLeader(sess.playerGUID) {
+			if group := s.findGroupByID(sess.groupID); group != nil && group.DBID != 0 && !group.isBGGroup() && group.isLeader(sess.playerGUID) {
 				if _, err := s.CharactersStore.ExecStatement(ctx, "CHAR_REP_GROUP_INSTANCE", group.DBID, instanceID, true); err != nil && s.Logger != nil {
 					s.Logger.Warn("perm group bind failed", "account", sess.accountName, "error", err)
 				}
@@ -143,7 +163,9 @@ func (s *session) maybePermBindInstance(ctx context.Context, target combatTarget
 	if err := wdb.QueryRowContext(ctx, "SELECT flags_extra FROM creature_template WHERE entry = ?", creatureEntry).Scan(&flagsExtra); err != nil {
 		return
 	}
-	if !(mapEntry.IsRaid() || difficulty == 1) {
+	// IsRaidOrHeroicDungeon (Map.cpp:4244-4247): raid, or spawnMode
+	// above DUNGEON_DIFFICULTY_NORMAL — heroic (1) and epic (2) alike.
+	if !(mapEntry.IsRaid() || difficulty > 0) {
 		return
 	}
 	if flagsExtra&0x1 == 0 {

@@ -5377,6 +5377,7 @@ func (s *session) removePlayerFromMapNotify(ctx context.Context) {
 		return
 	}
 	mapID, instanceID := s.player.Map, s.player.InstanceID
+	s.fireInstancePlayerLeave(ctx, mapID, instanceID)
 	s.server.handleWGPlayerLeave(s)
 	s.updateAreaDependentAuras(ctx, 0, 0)
 	s.triggerMapLeaveEvent(ctx, mapID, instanceID)

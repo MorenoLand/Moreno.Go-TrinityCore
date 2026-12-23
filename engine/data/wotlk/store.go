@@ -403,6 +403,10 @@ func (m MapEntry) IsBattleArena() bool {
 	return m.InstanceType == 4
 }
 
+func (m MapEntry) IsBattlegroundOrArena() bool {
+	return m.InstanceType == 3 || m.InstanceType == 4
+}
+
 const (
 	AreaFlagSlaveCapital     uint32 = 0x00000008 // AREA_FLAG_SLAVE_CAPITAL (DBCEnums.h:250)
 	AreaFlagArena            uint32 = 0x00000080

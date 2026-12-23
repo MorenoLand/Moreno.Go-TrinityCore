@@ -313,17 +313,20 @@ end
 
 -- C++ DamageTaken (boss_mal_ganis.cpp:80-92): if (damage >= health)
 --   { damage = health - 1; if (_defeated) return; _defeated = true;
---   PermBindAllPlayers }. Clamp + latch ported via event 9
---   (fireCreatureDamageTaken, midnight never-die-clamp precedent); the
---   PermBind leg rides no Lua bridge. health > 0 guards the hook on an
---   already-dead creature.
+--   PermBindAllPlayers }. Clamp + once-latch + PermBindAllPlayers
+--   (creature bridge, lua_creature_events.go) ported via event 9
+--   (fireCreatureDamageTaken, midnight never-die-clamp precedent).
+--   health > 0 guards the hook on an already-dead creature.
 local function malganisDamageTaken(event, creature, attacker, damage)
     local guid = creature:GetGUIDLow()
     local health = creature:GetHealth()
     local newDamage = damage
     if health > 0 and damage >= health then
         newDamage = health - 1
-        defeated[guid] = true
+        if not defeated[guid] then
+            defeated[guid] = true
+            creature:PermBindAllPlayers()
+        end
     end
     return false, newDamage
 end

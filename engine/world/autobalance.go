@@ -189,7 +189,7 @@ func (s *Server) autoBalanceScaleDungeonXP(ctx context.Context, sess *session, a
 	if err != nil || !found || !entry.IsDungeon() {
 		return amount
 	}
-	maxPlayers := autoBalanceInstanceMaxPlayers(ctx, s, entry, sess.player.DungeonDifficulty)
+	maxPlayers := autoBalanceInstanceMaxPlayers(ctx, s, entry, uint8(sess.playerSpawnMode()))
 	if maxPlayers == 0 {
 		return amount
 	}

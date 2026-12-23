@@ -9,6 +9,9 @@ type MapDifficultyEntry struct {
 }
 
 func (s *Store) MapDifficulty(mapID, difficulty uint32) (MapDifficultyEntry, bool, error) {
+	if s == nil {
+		return MapDifficultyEntry{}, false, nil
+	}
 	file, err := s.File("MapDifficulty")
 	if err != nil {
 		return MapDifficultyEntry{}, false, err
@@ -49,6 +52,9 @@ func (s *Store) MapDifficulty(mapID, difficulty uint32) (MapDifficultyEntry, boo
 }
 
 func (s *Store) MapDifficulties() ([]MapDifficultyEntry, error) {
+	if s == nil {
+		return nil, nil
+	}
 	file, err := s.File("MapDifficulty")
 	if err != nil {
 		return nil, err

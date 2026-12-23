@@ -145,11 +145,23 @@ func (s *Server) autoBalanceModifyDealDamageOnMap(motion *creatureMotion, target
 	return uint32(float64(damage) * info.damageMultiplier)
 }
 
-// autoBalanceInstanceDifficulty reads the difficulty pair from the first
-// session present on (mapID, instanceID); empty when nobody is there.
+// autoBalanceInstanceDifficulty reads the instance's frozen spawnMode
+// (Map::i_spawnMode, Map.h:450 GetDifficulty) from the instance row:
+// toggling a player's dungeon/raid difficulty setting mid-instance
+// does not move it, and an empty instance still carries its mode.
+// Both halves return that one mode; callers pick by IsRaid. A missing
+// row (desync) falls back to the first session present on
+// (mapID, instanceID); empty when nobody is there.
 func (s *Server) autoBalanceInstanceDifficulty(mapID, instanceID uint32) (dungeonDiff, raidDiff uint8) {
 	if s == nil {
 		return 0, 0
+	}
+	if instanceID != 0 && s.CharactersStore != nil && s.CharactersStore.DB != nil {
+		var difficulty int64
+		if err := s.CharactersStore.DB.QueryRowContext(context.Background(),
+			"SELECT difficulty FROM instance WHERE id = ?", instanceID).Scan(&difficulty); err == nil && difficulty >= 0 && difficulty <= 30 {
+			return uint8(difficulty), uint8(difficulty)
+		}
 	}
 	s.sessionsMu.RLock()
 	defer s.sessionsMu.RUnlock()
@@ -388,10 +400,10 @@ func (s *Server) autoBalanceModifyCreatureAttributes(ctx context.Context, motion
 
 	dungeonDiff, raidDiff := s.autoBalanceInstanceDifficulty(motion.Map, motion.InstanceID)
 	difficulty := dungeonDiff
-	isHeroic := dungeonDiff == 1
+	isHeroic := dungeonDiff >= 1
 	if mapEntry.IsRaid() {
 		difficulty = raidDiff
-		isHeroic = raidDiff == 2 || raidDiff == 3
+		isHeroic = raidDiff >= 2
 	}
 	maxPlayers := autoBalanceInstanceMaxPlayers(ctx, s, mapEntry, difficulty)
 	instanceMaxPlayers := maxPlayers

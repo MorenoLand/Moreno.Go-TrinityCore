@@ -1612,8 +1612,8 @@ func (s *session) handleGroupAccept(ctx context.Context, payload []byte) bool {
 	// unless they are currently inside one of them. GROUP_JOIN sends no
 	// SMSG_INSTANCE_RESET, so the reset map ids are discarded.
 	if g.LeaderGUID != s.playerGUID && !g.isBGGroup() {
-		_ = s.resetCharacterBinds(ctx, s.playerGUID, s.player.DungeonDifficulty, false, false)
-		_ = s.resetCharacterBinds(ctx, s.playerGUID, s.player.RaidDifficulty, false, true)
+		_ = s.resetCharacterBindsNotify(ctx, s.playerGUID, s.player.DungeonDifficulty, false, false, false)
+		_ = s.resetCharacterBindsNotify(ctx, s.playerGUID, s.player.RaidDifficulty, false, true, false)
 	}
 	// Group::AddMember (Group.cpp:490-500): a non-leader joiner of a
 	// non-BG group at level 70+ (LEVELREQUIREMENT_HEROIC, Map.h:260)
@@ -2596,6 +2596,15 @@ func (s *Server) deleteDisbandedGroupInstanceBinds(ctx context.Context, dbid uin
 			// attempt for non-resettable saves entirely and still
 			// unbinds — only the group row goes.
 			if canReset && !s.instanceHasLivePlayers(b.mapID, b.instanceID) {
+				// Reset(GROUP_DISBAND) on the empty map sets
+				// resetAfterUnload (Map.cpp:4112-4117): UnloadAll
+				// deletes respawn/corpse data and the runtime state
+				// before the save rows go.
+				if dungeonMapID(s, b.mapID) {
+					_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_CORPSES_FROM_MAP", b.mapID, b.instanceID)
+					s.deleteRespawnRowsForInstance(ctx, b.mapID, b.instanceID)
+					s.unloadInstanceRuntimeState(ctx, b.mapID, b.instanceID)
+				}
 				_, _ = s.CharactersStore.ExecStatement(ctx, database.StatementID("CHAR_DEL_INSTANCE_BY_INSTANCE"), b.instanceID)
 				_, _ = s.CharactersStore.ExecStatement(ctx, database.StatementID("CHAR_DEL_CHAR_INSTANCE_BY_INSTANCE"), b.instanceID)
 				_, _ = s.CharactersStore.ExecStatement(ctx, database.StatementID("CHAR_DEL_GROUP_INSTANCE_BY_INSTANCE"), b.instanceID)
@@ -3612,6 +3621,15 @@ func resettableBinds(srv *Server, rows []instanceBindRow, curDiff uint8, resetAl
 // reset map ids are returned in DB order for the SendResetInstanceSuccess
 // arms (Player.cpp:20674, :20686).
 func (s *session) resetCharacterBinds(ctx context.Context, charGUID uint64, curDiff uint8, resetAll, isRaid bool) []uint32 {
+	return s.resetCharacterBindsNotify(ctx, charGUID, curDiff, resetAll, isRaid, true)
+}
+
+// resetCharacterBindsNotify is resetCharacterBinds with the occupied-arm
+// notify switchable: InstanceMap::Reset notifies occupants only for
+// INSTANCE_RESET_ALL / INSTANCE_RESET_CHANGE_DIFFICULTY (Map.cpp:4078);
+// INSTANCE_RESET_GROUP_JOIN arms unloadWhenEmpty silently, so the join
+// path passes notifyOccupied=false.
+func (s *session) resetCharacterBindsNotify(ctx context.Context, charGUID uint64, curDiff uint8, resetAll, isRaid, notifyOccupied bool) []uint32 {
 	binds := resettableBinds(s.server, s.instanceBindsForCharacter(ctx, charGUID), curDiff, resetAll, isRaid)
 	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
 		return nil
@@ -3625,7 +3643,9 @@ func (s *session) resetCharacterBinds(ctx context.Context, charGUID uint64, curD
 		// (Map.cpp:4076-4082). Go models map presence by online players
 		// in that instance copy (instanceHasLivePlayers).
 		if s.server.instanceHasLivePlayers(r.mapID, r.instanceID) {
-			s.server.notifyInstanceResetFailed(r.mapID, r.instanceID)
+			if notifyOccupied {
+				s.server.notifyInstanceResetFailed(r.mapID, r.instanceID)
+			}
 			continue
 		}
 		// A successful reset unloads the map and corpse rows go with it
@@ -3672,7 +3692,15 @@ func (s *session) resetGroupBinds(ctx context.Context, grp *groupState, isRaid b
 			failed = append(failed, r)
 			continue
 		}
-		// Empty: InstanceSave::DeleteFromDB (InstanceSaveMgr.cpp:242-245).
+		// Empty: InstanceMap::Reset's empty arm (Map.cpp:4112-4117)
+		// sets resetAfterUnload, so UnloadAll deletes respawn and
+		// corpse data with the runtime state; then
+		// InstanceSave::DeleteFromDB (InstanceSaveMgr.cpp:242-245).
+		if s.isDungeonMap(r.mapID) {
+			s.deleteCorpseDataForMap(ctx, r.mapID, r.instanceID)
+			s.server.deleteRespawnRowsForInstance(ctx, r.mapID, r.instanceID)
+			s.server.unloadInstanceRuntimeState(ctx, r.mapID, r.instanceID)
+		}
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM instance WHERE id = ?", r.instanceID)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM character_instance WHERE instance = ?", r.instanceID)
 		_, _ = cdb.ExecContext(ctx, "DELETE FROM group_instance WHERE instance = ?", r.instanceID)

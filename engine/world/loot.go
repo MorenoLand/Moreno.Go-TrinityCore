@@ -510,9 +510,11 @@ func (s *Server) recordLootAllowedLooters(ctx context.Context, loot *activeLootS
 
 // lootMaxDuplicates mirrors the Creature.cpp:485 / GameObject.cpp:404 gate:
 // loot.maxDuplicates is 3 when the loot's map Is25ManRaid(), else the
-// Loot.cpp:108 default of 1. raidDifficulty is the opener's RaidDifficulty
-// (DBCEnums.h:287: RAID_DIFFICULTY_25MAN_NORMAL=1, _25MAN_HEROIC=3 — bit 0
-// set, matching RaidDifficulty25ManMask).
+// Loot.cpp:108 default of 1. raidDifficulty is the map's frozen
+// spawnMode (Map::Is25ManRaid, Map.cpp:4254-4258), read by callers via
+// playerSpawnMode — not the opener's mutable RaidDifficulty setting
+// (DBCEnums.h:287: RAID_DIFFICULTY_25MAN_NORMAL=1, _25MAN_HEROIC=3 —
+// bit 0 set, matching RaidDifficulty25ManMask).
 func (s *Server) lootMaxDuplicates(mapID uint32, raidDifficulty uint8) uint8 {
 	if raidDifficulty&RaidDifficulty25ManMask == 0 || s == nil || s.Data == nil {
 		return 1
@@ -1844,7 +1846,7 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 	newLoot := loot == nil
 	if newLoot {
 		loot = &activeLootState{TargetGUID: targetGUID, MapID: goMap, InstanceID: s.player.InstanceID, LootType: lootType, Items: make(map[uint8]lootItem),
-			MaxDuplicates: s.server.lootMaxDuplicates(goMap, s.player.RaidDifficulty),
+			MaxDuplicates: s.server.lootMaxDuplicates(goMap, uint8(s.playerSpawnMode())),
 			// Player.cpp:8590: the group distribution/round-robin arms run
 			// only for chests with chest.groupLootRules (data15).
 			GOLootRules: goType == GameObjectTypeChest && goData15 != 0}
@@ -2102,7 +2104,7 @@ func (s *session) handleLoot(ctx context.Context, payload []byte) bool {
 	newLoot := loot == nil
 	if newLoot {
 		loot = &activeLootState{TargetGUID: targetGUID, MapID: target.Map, InstanceID: target.InstanceID, LootType: 1, Items: make(map[uint8]lootItem),
-			MaxDuplicates: s.server.lootMaxDuplicates(target.Map, s.player.RaidDifficulty)}
+			MaxDuplicates: s.server.lootMaxDuplicates(target.Map, uint8(s.playerSpawnMode()))}
 		s.server.creatureLoot[key] = loot
 		s.server.creatureLoot[standardKey] = loot
 	}
@@ -2257,7 +2259,7 @@ func (s *session) handleFishingUse(ctx context.Context, payload []byte, goState 
 		goState.FishingHandled = true
 	}
 	loot := &activeLootState{TargetGUID: targetGUID, MapID: goState.Map, InstanceID: goState.InstanceID, LootType: 3, Items: make(map[uint8]lootItem),
-		MaxDuplicates: s.server.lootMaxDuplicates(goState.Map, s.player.RaidDifficulty)}
+		MaxDuplicates: s.server.lootMaxDuplicates(goState.Map, uint8(s.playerSpawnMode()))}
 	if s.server == nil || s.server.WorldStore == nil || s.server.WorldStore.DB == nil {
 		return s.sendLootResponse(ctx, loot) == nil
 	}
@@ -3175,7 +3177,7 @@ func (s *session) openSkinningLoot(ctx context.Context, targetGUID uint64, entry
 	}
 	if loot == nil {
 		loot = &activeLootState{TargetGUID: targetGUID, MapID: s.player.Map, InstanceID: s.player.InstanceID, Items: make(map[uint8]lootItem),
-			MaxDuplicates: s.server.lootMaxDuplicates(s.player.Map, s.player.RaidDifficulty)}
+			MaxDuplicates: s.server.lootMaxDuplicates(s.player.Map, uint8(s.playerSpawnMode()))}
 		s.server.creatureLoot[key] = loot
 		s.server.creatureLoot[standardKey] = loot
 	}
@@ -3299,7 +3301,7 @@ func (s *session) openPickpocketLoot(ctx context.Context, targetGUID uint64, ent
 	}
 	if loot == nil {
 		loot = &activeLootState{TargetGUID: targetGUID, MapID: s.player.Map, InstanceID: s.player.InstanceID, Items: make(map[uint8]lootItem),
-			MaxDuplicates: s.server.lootMaxDuplicates(s.player.Map, s.player.RaidDifficulty)}
+			MaxDuplicates: s.server.lootMaxDuplicates(s.player.Map, uint8(s.playerSpawnMode()))}
 		s.server.creatureLoot[key] = loot
 		s.server.creatureLoot[standardKey] = loot
 	}

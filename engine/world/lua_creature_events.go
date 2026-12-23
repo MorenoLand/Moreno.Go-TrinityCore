@@ -6705,6 +6705,27 @@ func (s *Server) luaMotionCreature(motion *creatureMotion) *scripting.Object {
 		}
 		return []any{difficulty >= 1}, nil
 	}
+	// PermBindAllPlayers is InstanceMap::PermBindAllPlayers
+	// (Map.cpp:4127-4173) for scripted callers (Mal'Ganis lethal-
+	// damage latch, boss_mal_ganis.cpp:90-91): perm-binds every
+	// non-GM player in the creature's instance. The IsDungeon gate
+	// lives in permBindAllPlayers; difficulty is the instance row's
+	// frozen spawnMode. Non-instance creatures no-op.
+	methods["PermBindAllPlayers"] = func(ctx context.Context, _ []any) ([]any, error) {
+		if motion.InstanceID == 0 {
+			return nil, nil
+		}
+		var difficulty int64
+		if s.CharactersStore != nil && s.CharactersStore.DB != nil {
+			_ = s.CharactersStore.DB.QueryRowContext(ctx,
+				"SELECT difficulty FROM instance WHERE id = ?", motion.InstanceID).Scan(&difficulty)
+		}
+		if difficulty < 0 {
+			difficulty = 0
+		}
+		s.permBindAllPlayers(ctx, motion.Map, motion.InstanceID, uint32(difficulty))
+		return nil, nil
+	}
 	// IsGuardian is Unit::IsGuardian (Unit.h:838 — the UNIT_MASK_GUARDIAN
 	// bit of m_unitTypeMask, minted by Map::SummonCreature's mask rule):
 	// the motion flag stamped by the spell-summon sites that resolve

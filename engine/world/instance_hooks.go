@@ -156,7 +156,8 @@ func (s *Server) instanceDataObject(mapID, instanceID uint32) *scripting.Object 
 // nil for non-instance maps (ToInstanceMap fails) and for C++-scripted
 // instances. Go mirrors both gates: instanceID 0 reads nil, and a map
 // with no map-level or instance-level binding for any instance event
-// (1-8, including the Go-only OnSetData) reads nil.
+// (1-10, including the Go-only OnSetData/OnUnitDeath/OnPlayerLeave)
+// reads nil.
 func (s *Server) instanceDataForMap(mapID, instanceID uint32) *scripting.Object {
 	if s == nil || instanceID == 0 || s.Features == nil || s.Features.Scripts == nil {
 		return nil
@@ -164,7 +165,7 @@ func (s *Server) instanceDataForMap(mapID, instanceID uint32) *scripting.Object 
 	scripts := s.Features.Scripts
 	mapKind := "map:" + strconv.FormatUint(uint64(mapID), 10)
 	instKind := "instance:" + strconv.FormatUint(uint64(instanceID), 10)
-	for event := scripting.InstanceEventOnInitialize; event <= scripting.InstanceEventOnSetData; event++ {
+	for event := scripting.InstanceEventOnInitialize; event <= scripting.InstanceEventOnPlayerLeave; event++ {
 		if scripts.HasHook(mapKind, event) || scripts.HasHook(instKind, event) {
 			return s.instanceDataObject(mapID, instanceID)
 		}
@@ -460,21 +461,24 @@ func (s *Server) saveInstanceData(ctx context.Context, mapID, instanceID uint32)
 	return err
 }
 
-// fireInstanceLoad dispatches Eluna INSTANCE_EVENT_ON_LOAD (2), fired
-// from InstanceMap::LoadInstanceData (Maps/Map.cpp:4040-4065) when the
-// instance map loads: (event, instance_data, map). C++ loads the saved
-// data blob first (ElunaInstanceAI::Load base64-decodes + mar_decodes
-// it into a fresh table, or creates an empty table when data is empty)
-// and fires OnLoad on every load, empty or not; the boss states ride
-// in the blob's bossStates section and are normalized + applied before
-// the event (ReadSaveDataBossStates). Go has no InstanceMap
-// object lifecycle, so the load runs once per (map, instance) per
-// server run, at the first player entry after the instance row is
-// known to exist (persist/ensure run before both entry sites), and
-// fires before ON_PLAYER_ENTER (4). A blob the Go format cannot
-// decode (including any C++-produced mar_encode blob) logs and loads
-// an empty table, mirroring C++'s decode-failure arm; the once-gate
-// is already set, so a later entry does not retry it.
+// fireInstanceLoad dispatches Eluna INSTANCE_EVENT_ON_LOAD (2) for the
+// saved-data arm of InstanceMap::CreateInstanceData (Map.cpp:4010-4066):
+// (event, instance_data, map). C++ calls i_data->Load(data) only when
+// loading an existing save with a non-empty blob; a fresh instance
+// (load=false) takes Create() and an empty blob takes neither, so
+// Eluna's table does not exist until the first InstanceMap::Update,
+// where ElunaInstanceAI::Update Reload()s it and ON_LOAD fires after
+// ON_PLAYER_ENTER. Go mirrors that split: a non-empty blob decodes
+// (boss states normalized + applied first, ReadSaveDataBossStates)
+// and ON_LOAD fires here, before ON_PLAYER_ENTER (4); no blob defers
+// ON_LOAD to the first updateInstanceScriptTicks pass via
+// instanceLoadPending. Go has no InstanceMap object lifecycle, so the
+// load runs once per (map, instance) per server run, at the first
+// player entry after the instance row is known to exist
+// (persist/ensure run before both entry sites). A blob the Go format
+// cannot decode (including any C++-produced mar_encode blob) logs and
+// loads an empty table, mirroring C++'s decode-failure arm; the
+// once-gate is already set, so a later entry does not retry it.
 // Returns mirror the C++ call, which discards them (CallAllFunctions).
 func (s *session) fireInstanceLoad(ctx context.Context) {
 	if s == nil || s.player == nil || s.server == nil || s.server.Features == nil || s.server.Features.Scripts == nil {
@@ -494,9 +498,11 @@ func (s *session) fireInstanceLoad(ctx context.Context) {
 	}
 	s.server.instanceLoaded[key] = struct{}{}
 	s.server.instanceAdmissionMu.Unlock()
+	loadedBlob := false
 	if s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
 		var data string
 		if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT data FROM instance WHERE id = ?", s.player.InstanceID).Scan(&data); err == nil && data != "" {
+			loadedBlob = true
 			if bossStates, err := s.server.Features.Scripts.UnmarshalInstanceData(s.player.Map, s.player.InstanceID, data); err != nil {
 				s.debug("lua instance data load failed", "map", s.player.Map, "instance", s.player.InstanceID, "error", err)
 			} else {
@@ -509,8 +515,36 @@ func (s *session) fireInstanceLoad(ctx context.Context) {
 			}
 		}
 	}
+	if !loadedBlob {
+		s.server.instanceAdmissionMu.Lock()
+		if s.server.instanceLoadPending == nil {
+			s.server.instanceLoadPending = make(map[instanceAdmissionKey]struct{})
+		}
+		s.server.instanceLoadPending[key] = struct{}{}
+		s.server.instanceAdmissionMu.Unlock()
+		return
+	}
 	if _, err := s.server.Features.Scripts.TriggerInstanceEvent(ctx, s.player.Map, s.player.InstanceID, scripting.InstanceEventOnLoad, s.server.instanceDataObject(s.player.Map, s.player.InstanceID), instanceMapObject(s.server, s.player.Map, s.player.InstanceID)); err != nil {
 		s.debug("lua instance load event failed", "map", s.player.Map, "instance", s.player.InstanceID, "error", err)
+	}
+}
+
+// fireInstancePlayerLeave dispatches the Go-only
+// INSTANCE_EVENT_ON_PLAYER_LEAVE (10), the InstanceScript::
+// OnPlayerLeave arm of InstanceMap::RemovePlayerFromMap
+// (Map.cpp:3992-4008): i_data->OnPlayerLeave runs before the base
+// Map::RemovePlayerFromMap head, so this fires ahead of
+// triggerMapLeaveEvent in removePlayerFromMapNotify. Signature
+// mirrors ON_PLAYER_ENTER: (event, instance_data, map, player).
+func (s *session) fireInstancePlayerLeave(ctx context.Context, mapID, instanceID uint32) {
+	if s == nil || s.player == nil || s.server == nil || s.server.Features == nil || s.server.Features.Scripts == nil {
+		return
+	}
+	if instanceID == 0 || !s.server.isInstanceScriptMap(mapID) {
+		return
+	}
+	if _, err := s.server.Features.Scripts.TriggerInstanceEvent(ctx, mapID, instanceID, scripting.InstanceEventOnPlayerLeave, s.server.instanceDataObject(mapID, instanceID), instanceMapObject(s.server, mapID, instanceID), s.luaPlayer()); err != nil {
+		s.debug("lua instance player-leave event failed", "map", mapID, "instance", instanceID, "error", err)
 	}
 }
 
@@ -671,7 +705,10 @@ func (s *Server) updateInstanceScriptTicks(ctx context.Context, diff time.Durati
 	seen := map[instanceKey]struct{}{}
 	s.sessionsMu.RLock()
 	for sess := range s.sessions {
-		if sess == nil || sess.player == nil || sess.player.InstanceID == 0 {
+		// worldReady only: a player in the worldport ack window is
+		// not yet added to the map (AddPlayerToMap), so their
+		// presence does not arm the instance tick.
+		if sess == nil || sess.player == nil || sess.player.InstanceID == 0 || !sess.worldReady.Load() {
 			continue
 		}
 		seen[instanceKey{sess.player.Map, sess.player.InstanceID}] = struct{}{}
@@ -680,6 +717,21 @@ func (s *Server) updateInstanceScriptTicks(ctx context.Context, diff time.Durati
 	for k := range seen {
 		if !s.isInstanceScriptMap(k.mapID) {
 			continue
+		}
+		// Deferred ON_LOAD (fresh/empty-data CreateInstanceData):
+		// ElunaInstanceAI::Update Reload()s the missing table and
+		// fires ON_LOAD before OnUpdateInstance.
+		key := instanceAdmissionKey{MapID: k.mapID, InstanceID: k.instanceID}
+		s.instanceAdmissionMu.Lock()
+		_, loadPending := s.instanceLoadPending[key]
+		if loadPending {
+			delete(s.instanceLoadPending, key)
+		}
+		s.instanceAdmissionMu.Unlock()
+		if loadPending {
+			if _, err := scripts.TriggerInstanceEvent(ctx, k.mapID, k.instanceID, scripting.InstanceEventOnLoad, s.instanceDataObject(k.mapID, k.instanceID), instanceMapObject(s, k.mapID, k.instanceID)); err != nil {
+				s.debug("lua instance load event failed", "map", k.mapID, "instance", k.instanceID, "error", err)
+			}
 		}
 		mapKind := "map:" + strconv.FormatUint(uint64(k.mapID), 10)
 		instKind := "instance:" + strconv.FormatUint(uint64(k.instanceID), 10)

@@ -1724,8 +1724,9 @@ func checkUlduarCriteria(s *session, criteriaID uint32) bool {
 // is a SpellScript Go does not expose). Orb Whisperer's clear legs
 // need a DamageDealt hook Go does not expose, so its key can
 // over-grant. The max-players legs read
-// instance->ToInstanceMap()->GetMaxPlayers(); the spawn mode is
-// the twin (0/2 = 10-man, 1/3 = 25-man).
+// instance->ToInstanceMap()->GetMaxPlayers() (Map.cpp:4289-4296:
+// the difficulty row's nonzero MaxPlayers, else the map row's),
+// compared == 10 / == 25 — neither grants when it is anything else.
 func checkIcecrownCitadelCriteria(s *session, criteriaID uint32) bool {
 	rt := s.server.Features.Scripts
 	mapID, instanceID := s.player.Map, s.player.InstanceID
@@ -1735,7 +1736,17 @@ func checkIcecrownCitadelCriteria(s *session, criteriaID uint32) bool {
 		}
 		return def
 	}
-	is10Man := s.playerSpawnMode()%2 == 0
+	maxPlayers := uint32(0)
+	if s.server != nil && s.server.Data != nil {
+		if entry, found, err := s.server.Data.Map(mapID); err == nil && found {
+			maxPlayers = entry.MaxPlayers
+			if diff, dfound, derr := s.server.Data.MapDifficulty(mapID, s.playerSpawnMode()); derr == nil && dfound && diff.MaxPlayers != 0 {
+				maxPlayers = diff.MaxPlayers
+			}
+		}
+	}
+	is10Man := maxPlayers == 10
+	is25Man := maxPlayers == 25
 	switch criteriaID {
 	case 12775, 12962, 13393, 13394: // CRITERIA_BONED_*
 		// C++ :1144-1148 returns IsBonedEligible: set true by
@@ -1781,7 +1792,7 @@ func checkIcecrownCitadelCriteria(s *session, criteriaID uint32) bool {
 	case 13340, 12780, 13011: // CRITERIA_KILL_LANA_THEL_10M / ONCE_BITTEN_10N/10V
 		return is10Man
 	case 13360, 13012, 13013: // CRITERIA_KILL_LANA_THEL_25M / ONCE_BITTEN_25N/25V
-		return !is10Man
+		return is25Man
 	default:
 		return false
 	}

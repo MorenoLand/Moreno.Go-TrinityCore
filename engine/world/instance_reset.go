@@ -303,15 +303,21 @@ func (s *Server) updateInstanceResets(ctx context.Context, now time.Time) {
 // sendInstanceResetWarning mirrors Player::SendInstanceResetWarning
 // (Player.cpp:23086-23111) for the scheduled-warning case (welcome =
 // false) and InstanceMap::SendResetWarnings (Map.cpp:4188-4193): every
-// online player in a loaded instance of the map/difficulty gets
+// online player in a loaded instance of the map gets
 // SMSG_RAID_INSTANCE_MESSAGE with the type selected from the time left
 // (over 6h -> WELCOME, over 1h -> WARNING_HOURS, over 5m ->
 // WARNING_MIN, else WARNING_MIN_SOON); only the WELCOME form carries
-// the two trailing bytes.
+// the two trailing bytes. _ResetOrWarnAll (InstanceSaveMgr.cpp:697-710)
+// iterates every instanced map of the mapid with no difficulty filter,
+// and SendResetWarnings stamps each player with their own
+// GetDifficulty(IsRaid()) setting, not the resetting difficulty —
+// players in other-difficulty copies are warned too, labeled with
+// their setting. That quirk is preserved here.
 func (s *Server) sendInstanceResetWarning(ctx context.Context, mapID, difficulty uint32, timeLeft uint32) {
-	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
+	if s == nil {
 		return
 	}
+	isRaid := raidMapID(s, mapID)
 	var warningType uint32
 	switch {
 	case timeLeft > 21600:
@@ -323,46 +329,32 @@ func (s *Server) sendInstanceResetWarning(ctx context.Context, mapID, difficulty
 	default:
 		warningType = 3 // RAID_INSTANCE_WARNING_MIN_SOON (Player.h:635)
 	}
-	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT id, difficulty FROM instance WHERE map = ?", mapID)
-	if err != nil {
-		return
-	}
-	targets := make(map[uint32]bool)
-	for rows.Next() {
-		var id, diff int64
-		if err := rows.Scan(&id, &diff); err != nil || id <= 0 || id > int64(^uint32(0)) {
-			continue
-		}
-		if uint32(diff) == difficulty {
-			targets[uint32(id)] = true
-		}
-	}
-	rows.Close()
-	if len(targets) == 0 {
-		return
-	}
 	s.sessionsMu.RLock()
 	recipients := make([]*session, 0, 16)
 	for sess := range s.sessions {
 		if sess == nil || sess.player == nil || !sess.worldReady.Load() {
 			continue
 		}
-		if sess.player.Map != mapID || !targets[sess.player.InstanceID] {
+		if sess.player.Map != mapID || sess.player.InstanceID == 0 {
 			continue
 		}
 		recipients = append(recipients, sess)
 	}
 	s.sessionsMu.RUnlock()
-	buf := protocol.NewBuffer(18)
-	buf.WriteU32(warningType)
-	buf.WriteU32(mapID)
-	buf.WriteU32(difficulty)
-	buf.WriteU32(timeLeft)
-	if warningType == 4 {
-		buf.WriteU8(0) // is locked
-		buf.WriteU8(0) // is extended
-	}
 	for _, sess := range recipients {
+		playerDifficulty := uint32(sess.player.DungeonDifficulty)
+		if isRaid {
+			playerDifficulty = uint32(sess.player.RaidDifficulty)
+		}
+		buf := protocol.NewBuffer(18)
+		buf.WriteU32(warningType)
+		buf.WriteU32(mapID)
+		buf.WriteU32(playerDifficulty)
+		buf.WriteU32(timeLeft)
+		if warningType == 4 {
+			buf.WriteU8(0) // is locked
+			buf.WriteU8(0) // is extended
+		}
 		_ = sess.write(uint16(protocol.OpcodeSMSG_RAID_INSTANCE_MESSAGE), buf.Bytes(), true)
 	}
 }
@@ -374,11 +366,11 @@ func (s *Server) sendInstanceResetWarning(ctx context.Context, mapID, difficulty
 // demote remaining binds one extend state. The doomed instance ids are
 // collected after the bind deletes (so the delete predicate sees the
 // post-delete bind state, as the C++ transaction does) and before the
-// instance-row delete, then their respawn rows and in-memory records
-// are wiped and online players inside them are marked instance-invalid
-// (the InstanceMap::Reset GLOBAL leg), which starts their 60s homebind
-// countdown via updateHomebindTimers. Players in a surviving
-// (promoted) instance keep their validity.
+// instance-row delete, then their respawn rows are wiped (empty copies
+// also lose corpse rows and runtime state) and every occupant of the
+// map is validity-checked against their own post-demotion bind (the
+// InstanceMap::Reset GLOBAL leg), starting the 60s homebind countdown
+// via updateHomebindTimers for those without one.
 func (s *Server) resetInstanceGlobal(ctx context.Context, key instanceResetKey) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return
@@ -407,17 +399,32 @@ func (s *Server) resetInstanceGlobal(ctx context.Context, key instanceResetKey) 
 	for id := range doomed {
 		s.deleteRespawnRowsForInstance(ctx, key.MapID, id)
 		s.removeInstanceTransports(id)
+		// Empty doomed copy: InstanceMap::Reset's empty arm
+		// (Map.cpp:4112-4117) sets resetAfterUnload (a doomed copy
+		// has no surviving permanent bind, so HasPermBoundPlayers
+		// is false) and UnloadAll deletes corpse data with the
+		// runtime state. Occupied copies arm unloadWhenEmpty in
+		// C++; Go has no pending-unload state (residual).
+		if !s.instanceHasLivePlayers(key.MapID, id) {
+			_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_CORPSES_FROM_MAP", key.MapID, id)
+			s.unloadInstanceRuntimeState(ctx, key.MapID, id)
+		}
 	}
-	if len(doomed) == 0 {
-		return
-	}
+	// InstanceMap::Reset GLOBAL leg (Map.cpp:4086-4102), run by
+	// _ResetOrWarnAll on every instanced map of the mapid regardless
+	// of difficulty (InstanceSaveMgr.cpp:697-713): validity is
+	// per-occupant — an occupant keeps it only with their own
+	// post-demotion bind (extendState != 0) to the copy they stand
+	// in. A NORMAL bind demoted to EXPIRED above, a missing bind, or
+	// another player's extended bind all leave the occupant invalid,
+	// which starts the 60s homebind countdown.
 	s.sessionsMu.RLock()
 	targets := make([]*session, 0, 16)
 	for sess := range s.sessions {
 		if sess == nil || sess.player == nil || !sess.worldReady.Load() {
 			continue
 		}
-		if sess.player.Map != key.MapID || !doomed[sess.player.InstanceID] {
+		if sess.player.Map != key.MapID || sess.player.InstanceID == 0 {
 			continue
 		}
 		targets = append(targets, sess)
@@ -427,7 +434,12 @@ func (s *Server) resetInstanceGlobal(ctx context.Context, key instanceResetKey) 
 		if sessionIsGameMaster(sess) {
 			continue
 		}
-		sess.instanceValid = false
+		var extendState int64
+		err := db.QueryRowContext(ctx, "SELECT extendState FROM character_instance WHERE guid = ? AND instance = ? LIMIT 1",
+			sess.playerGUID, sess.player.InstanceID).Scan(&extendState)
+		if err != nil || extendState == 0 {
+			sess.instanceValid = false
+		}
 	}
 }
 
@@ -578,6 +590,7 @@ func (s *Server) unloadInstanceRuntimeState(ctx context.Context, mapID, instance
 	s.instanceAdmissionMu.Lock()
 	delete(s.instanceEncounters, key)
 	delete(s.instanceLoaded, key)
+	delete(s.instanceLoadPending, key)
 	_, created := s.mapCreated[key]
 	delete(s.mapCreated, key)
 	s.instanceAdmissionMu.Unlock()
@@ -627,7 +640,11 @@ func (s *Server) sweepExpiredInstanceSaves(ctx context.Context, nowUnix int64) {
 		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_INSTANCE_BY_INSTANCE", save.id)
 		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_CHAR_INSTANCE_BY_INSTANCE", save.id)
 		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_GROUP_INSTANCE_BY_INSTANCE", save.id)
+		// _ResetInstance (InstanceSaveMgr.cpp:615-621) deletes respawn
+		// times and corpse data with the loaded map (the
+		// InstanceMap::UnloadAll resetAfterUnload legs, Map.cpp:4179-4183).
 		s.deleteRespawnRowsForInstance(ctx, save.mapID, save.id)
+		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_CORPSES_FROM_MAP", save.mapID, save.id)
 		s.unloadInstanceRuntimeState(ctx, save.mapID, save.id)
 	}
 }

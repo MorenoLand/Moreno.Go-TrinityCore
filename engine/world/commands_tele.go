@@ -420,7 +420,7 @@ func (s *session) teleToHomebind(ctx context.Context, target *session, guid uint
 // teleIsBattlegroundOrArena mirrors MapEntry::IsBattlegroundOrArena
 // (DBCStructure.h): InstanceType 3 (battleground) or 4 (arena).
 func teleIsBattlegroundOrArena(entry wotlk.MapEntry) bool {
-	return entry.InstanceType == 3 || entry.InstanceType == 4
+	return entry.IsBattlegroundOrArena()
 }
 
 // teleGroupTarget mirrors ChatHandler::getSelectedPlayer (Chat.cpp:300) for

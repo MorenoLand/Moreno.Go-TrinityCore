@@ -113,6 +113,7 @@ local MAP_ICECROWN_CITADEL = 631
 local INSTANCE_EVENT_ON_CREATURE_CREATE = 5
 local INSTANCE_EVENT_ON_SET_DATA = 8 -- runtime.go:192 (Go-only)
 local INSTANCE_EVENT_ON_UNIT_DEATH = 9
+local INSTANCE_EVENT_ON_PLAYER_LEAVE = 10 -- runtime.go (Go-only)
 
 local NPC_FROSTWING_WHELP = 37532 -- icecrown_citadel.h:308
 local NPC_NERUBAR_BROODKEEPER = 36725 -- icecrown_citadel.h:152
@@ -398,5 +399,18 @@ RegisterMapEvent(MAP_ICECROWN_CITADEL, INSTANCE_EVENT_ON_SET_DATA, function(even
     end
     for _, broodkeeper in ipairs(groups[group]) do
         broodkeeper:DoAction(ACTION_NERUBAR_FALL)
+    end
+end)
+
+-- C++ OnPlayerLeave (instance_icecrown_citadel.cpp:200-203): strip the
+-- faction buff (Strength of Wrynn 73828 / Hellscream's Warsong 73822,
+-- icecrown_citadel.h:56-57) when a player leaves the instance. Rides
+-- the Go-only INSTANCE_EVENT_ON_PLAYER_LEAVE (10), fired from
+-- InstanceMap::RemovePlayerFromMap's head (Map.cpp:3992-4008).
+RegisterMapEvent(MAP_ICECROWN_CITADEL, INSTANCE_EVENT_ON_PLAYER_LEAVE, function(event, instanceData, mapObj, player)
+    if player:GetTeam() == 0 then
+        player:RemoveAura(73828)
+    else
+        player:RemoveAura(73822)
     end
 end)

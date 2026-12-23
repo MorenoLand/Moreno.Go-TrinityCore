@@ -227,6 +227,13 @@ type Server struct {
 	// run (fireInstanceLoad); the load runs once per pair, at the
 	// first player entry, matching C++ InstanceMap::LoadInstanceData.
 	instanceLoaded map[instanceAdmissionKey]struct{}
+	// instanceLoadPending marks pairs whose ON_LOAD was deferred:
+	// CreateInstanceData with no saved blob (fresh instance or empty
+	// data) never calls Load, so Eluna's table is created by Reload
+	// at the first InstanceMap::Update and ON_LOAD fires there,
+	// after ON_PLAYER_ENTER. updateInstanceScriptTicks fires and
+	// clears these before the ON_UPDATE dispatch.
+	instanceLoadPending map[instanceAdmissionKey]struct{}
 	// mapCreated marks (map, instance) pairs whose MAP_EVENT_ON_CREATE
 	// (17) hook has fired this server run; Go has no Map ctor moment,
 	// so it fires once at first player entry (triggerMapEntryEvent),
