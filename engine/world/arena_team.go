@@ -546,7 +546,7 @@ func (s *session) handleArenaTeamAccept(ctx context.Context, payload []byte) boo
 
 	// Player::RemovePetitionsAndSigns: drop the player's arena-charter signs and
 	// owned arena charters of this type == C++ (charter type == arena type: 2/3/5).
-	removePetitionsAndSigns(ctx, cdb, s.playerGUID, uint8(aType))
+	s.server.removePetitionsAndSigns(ctx, cdb, s.playerGUID, uint8(aType))
 
 	personalRating := arenaTeamJoinPersonalRating(s.server.Config.ArenaStartPersonalRating, teamRating)
 	if _, err := cdb.ExecContext(ctx, "INSERT INTO arena_team_member (arenaTeamId, guid, weekGames, weekWins, seasonGames, seasonWins, personalRating) VALUES (?, ?, 0, 0, 0, 0, ?)", teamID, s.playerGUID, personalRating); err != nil {

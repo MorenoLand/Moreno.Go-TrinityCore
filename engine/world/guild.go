@@ -108,6 +108,7 @@ const charterTypeAny uint8 = 10
 // petitionExecer is satisfied by *sql.DB and *sql.Tx.
 type petitionExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }
 
 // removePetitionsAndSigns bridges Player::RemovePetitionsAndSigns(guid, type)
@@ -120,17 +121,38 @@ type petitionExecer interface {
 // CHAR_DEL_PETITION_SIGNATURE_BY_OWNER_AND_TYPE). CHARTER_TYPE_ANY runs
 // the same three deletes without the type gate
 // (CHAR_DEL_ALL_PETITION_SIGNATURES, CHAR_DEL_PETITION_BY_OWNER,
-// CHAR_DEL_PETITION_SIGNATURE_BY_OWNER). The in-memory _petitionStore leg
-// has no Go twin — Go holds no petition store, petitions are DB-driven.
+// CHAR_DEL_PETITION_SIGNATURE_BY_OWNER). Petition::RemoveSignatureBySigner
+// (PetitionMgr.cpp:251-266) refreshes the charter for its connected owner;
+// CHARTER_TYPE_ANY matches no stored petition there, so it notifies nobody.
 // Errors are best-effort like the other petition bridges.
-func removePetitionsAndSigns(ctx context.Context, exec petitionExecer, guid uint64, charterType uint8) {
+func (s *Server) removePetitionsAndSigns(ctx context.Context, exec petitionExecer, guid uint64, charterType uint8) {
 	if charterType == charterTypeAny {
 		_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ?", guid)
 		_, _ = exec.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ?", guid)
 		_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ?", guid)
 		return
 	}
+	type signedPetition struct {
+		guid  uint64
+		owner int64
+		name  string
+	}
+	var signed []signedPetition
+	if rows, err := exec.QueryContext(ctx, "SELECT p.petitionguid, p.ownerguid, p.name FROM petition p JOIN petition_sign ps ON ps.petitionguid = p.petitionguid WHERE ps.playerguid = ? AND p.type = ?", guid, charterType); err == nil {
+		for rows.Next() {
+			var petition signedPetition
+			if rows.Scan(&petition.guid, &petition.owner, &petition.name) == nil {
+				signed = append(signed, petition)
+			}
+		}
+		rows.Close()
+	}
 	_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ? AND type = ?", guid, charterType)
+	for _, petition := range signed {
+		if owner := s.findSessionByGUID(uint64(petition.owner)); owner != nil {
+			_ = owner.write(uint16(protocol.OpcodeSMSG_PETITION_QUERY_RESPONSE), s.petitionQueryPayload(petition.guid, petition.owner, petition.name, int64(charterType)), true)
+		}
+	}
 	_, _ = exec.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ? AND type = ?", guid, charterType)
 	_, _ = exec.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ? AND type = ?", guid, charterType)
 }
@@ -330,7 +352,7 @@ func (s *session) ensureStartingGuild(ctx context.Context, playerGUID uint64) er
 		// Guild::AddMember (Guild.cpp:2209) runs Player::RemovePetitionsAndSigns
 		// before inserting the member; the starting-guild script reaches
 		// AddMember on both its OnCreate and OnLogin arms.
-		removePetitionsAndSigns(txCtx, tx, playerGUID, charterTypeGuild)
+		s.server.removePetitionsAndSigns(txCtx, tx, playerGUID, charterTypeGuild)
 		memberRank = uint32(4)
 		if rank.Valid {
 			memberRank = uint32(rank.Int64)
@@ -891,7 +913,7 @@ func (s *session) handleGuildAccept(ctx context.Context) bool {
 	// Guild::AddMember (Guild.cpp:2195-2204): Player::RemovePetitionsAndSigns
 	// (GUILD_CHARTER_TYPE) runs before the member row is created, so joining
 	// clears the acceptor's charter signatures and owned charters.
-	removePetitionsAndSigns(ctx, cdb, s.playerGUID, charterTypeGuild)
+	s.server.removePetitionsAndSigns(ctx, cdb, s.playerGUID, charterTypeGuild)
 	// Guild::AddMember (Guild.cpp:2214-2216): rankId == GUILD_RANK_NONE ->
 	// _GetLowestRankId() = m_ranks.size()-1. Rank ids stay sequential 0..n-1
 	// (HandleAddNewRank appends, HandleRemoveLowestRank drops the tail), so
@@ -5401,6 +5423,12 @@ func (s *session) handlePetitionQuery(ctx context.Context, payload []byte) bool 
 		return true
 	}
 
+	_ = s.write(uint16(protocol.OpcodeSMSG_PETITION_QUERY_RESPONSE), s.server.petitionQueryPayload(petitionGUID, ownerGUID, name, pType), true)
+	return true
+}
+
+// petitionQueryPayload builds SMSG_PETITION_QUERY_RESPONSE.
+func (s *Server) petitionQueryPayload(petitionGUID uint64, ownerGUID int64, name string, pType int64) []byte {
 	// SendPetitionQueryOpcode (PetitionsHandler.cpp:272): field 1 is the
 	// petition GUID's low 32 bits (not the client-echoed guild GUID), and
 	// the guild arm writes (needed, needed, 0) followed by the zero block
@@ -5410,10 +5438,7 @@ func (s *session) handlePetitionQuery(ctx context.Context, payload []byte) bool 
 	// writes CONFIG_MIN_PETITION_SIGNS raw — no clamp. The C++ sign cap
 	// (++signs > type, PetitionsHandler.cpp:441) already bounds guild signs
 	// at 9 independently.
-	needed := uint32(9)
-	if s.server != nil {
-		needed = s.server.Config.MinPetitionSigns
-	}
+	needed := s.Config.MinPetitionSigns
 	buf := protocol.NewBuffer(128 + len(name))
 	buf.WriteU32(uint32(petitionGUID & 0xFFFFFFFF))
 	buf.WriteU64(uint64(ownerGUID))
@@ -5448,8 +5473,7 @@ func (s *session) handlePetitionQuery(ctx context.Context, payload []byte) bool 
 	} else {
 		buf.WriteU32(1) // arena-team charter
 	}
-	_ = s.write(uint16(protocol.OpcodeSMSG_PETITION_QUERY_RESPONSE), buf.Bytes(), true)
-	return true
+	return buf.Bytes()
 }
 
 // handlePetitionSign processes CMSG_PETITION_SIGN (0x1C0).
@@ -5546,9 +5570,9 @@ func (s *session) handlePetitionSign(ctx context.Context, payload []byte) bool {
 		return true
 	}
 
-	// Already signed check (by character or account)
+	// Petition::IsPetitionSignedByAccount (PetitionMgr.cpp:215-222).
 	var alreadySigned int64
-	_ = cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM petition_sign WHERE petitionguid = ? AND (playerguid = ? OR player_account = ?)", petitionGUID, s.playerGUID, s.accountID).Scan(&alreadySigned)
+	_ = cdb.QueryRowContext(ctx, "SELECT COUNT(*) FROM petition_sign WHERE petitionguid = ? AND player_account = ?", petitionGUID, s.accountID).Scan(&alreadySigned)
 	if alreadySigned > 0 {
 		buf := protocol.NewBuffer(20)
 		buf.WriteU64(petitionGUID)
@@ -5812,9 +5836,9 @@ func (s *session) turnInArenaPetition(ctx context.Context, r *protocol.Buffer, p
 		return true
 	}
 
-	// ArenaTeam::Create + ArenaTeamMgr::GenerateArenaTeamId (MAX+1 twin).
-	var teamID uint32
-	if err := cdb.QueryRowContext(ctx, "SELECT COALESCE(MAX(arenaTeamId), 0) + 1 FROM arena_team").Scan(&teamID); err != nil {
+	// ArenaTeam::Create + ArenaTeamMgr::GenerateArenaTeamId.
+	teamID := s.server.generateArenaTeamID(ctx, cdb)
+	if teamID == 0 {
 		return true
 	}
 	// Stats.Rating starts at CONFIG_ARENA_START_RATING (World.cpp:1217,
@@ -5831,10 +5855,9 @@ func (s *session) turnInArenaPetition(ctx context.Context, r *protocol.Buffer, p
 	// signers list above is already copied, and the cleanup below is
 	// idempotent.
 	personalRating := arenaTeamJoinPersonalRating(s.server.Config.ArenaStartPersonalRating, teamRating)
+	s.server.removePetitionsAndSigns(ctx, cdb, s.playerGUID, uint8(petitionType))
 	_, _ = cdb.ExecContext(ctx, "INSERT INTO arena_team_member (arenaTeamId, guid, weekGames, weekWins, seasonGames, seasonWins, personalRating) VALUES (?, ?, 0, 0, 0, 0, ?)", teamID, s.playerGUID, personalRating)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ? AND type = ?", s.playerGUID, petitionType)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ? AND type = ?", s.playerGUID, petitionType)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ? AND type = ?", s.playerGUID, petitionType)
+	s.arenaTeamInvited = 0
 	setLiveArenaTeamSlot(s, petitionType, teamID, true)
 
 	// Add members from the copied signatures; AddMember skips a signer
@@ -5843,13 +5866,12 @@ func (s *session) turnInArenaPetition(ctx context.Context, r *protocol.Buffer, p
 		if arenaTeamIDForSlot(ctx, cdb, uint64(signerGUID), petitionType) != 0 {
 			continue
 		}
+		s.server.removePetitionsAndSigns(ctx, cdb, uint64(signerGUID), uint8(petitionType))
 		if _, err := cdb.ExecContext(ctx, "INSERT INTO arena_team_member (arenaTeamId, guid, weekGames, weekWins, seasonGames, seasonWins, personalRating) VALUES (?, ?, 0, 0, 0, 0, ?)", teamID, signerGUID, personalRating); err != nil {
 			continue
 		}
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE playerguid = ? AND type = ?", signerGUID, petitionType)
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM petition WHERE ownerguid = ? AND type = ?", signerGUID, petitionType)
-		_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE ownerguid = ? AND type = ?", signerGUID, petitionType)
 		if signerSess := s.server.findSessionByGUID(uint64(signerGUID)); signerSess != nil {
+			signerSess.arenaTeamInvited = 0
 			setLiveArenaTeamSlot(signerSess, petitionType, teamID, false)
 		}
 	}

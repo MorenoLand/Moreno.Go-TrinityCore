@@ -176,12 +176,13 @@ func (s *session) guildAddMember(ctx context.Context, cdb *sql.DB, guildID uint3
 	}
 	// Player::RemovePetitionsAndSigns(guid, GUILD_CHARTER_TYPE): prevent
 	// corrupt data from a pending charter (Guild.cpp:2209). Best-effort.
-	removePetitionsAndSigns(ctx, cdb, guid, charterTypeGuild)
+	s.server.removePetitionsAndSigns(ctx, cdb, guid, charterTypeGuild)
 	if _, err := cdb.ExecContext(ctx, "INSERT INTO guild_member (guildid, guid, `rank`, pnote, offnote) VALUES (?, ?, ?, '', '')", guildID, guid, rankID); err != nil {
 		return false
 	}
 	if ts := s.server.findSessionByGUID(guid); ts != nil && ts.player != nil {
 		ts.player.GuildID = guildID
+		ts.guildInvitedID = 0
 		ts.player.GuildRank = rankID
 		ts.sendPlayerUpdate()
 		ts.sendGuildLoginInfo(ctx) // Guild::AddMember -> SendLoginInfo (Guild.cpp:2230)

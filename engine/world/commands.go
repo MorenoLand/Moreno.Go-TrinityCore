@@ -6818,7 +6818,7 @@ func (s *session) handleCmdArenaCreate(ctx context.Context, args []string) bool 
 	}
 	// ArenaTeam::AddMember(captain): Player::RemovePetitionsAndSigns with the
 	// arena charter type, which equals the team type (SharedDefines.h:3790).
-	removePetitionsAndSigns(ctx, cdb, captainGUID, uint8(teamType))
+	s.server.removePetitionsAndSigns(ctx, cdb, captainGUID, uint8(teamType))
 	// CHAR_INS_ARENA_TEAM_MEMBER; the captain's personal rating follows
 	// the AddMember leg (ArenaTeam.cpp:126-131) via
 	// arenaTeamJoinPersonalRating.
@@ -6828,6 +6828,7 @@ func (s *session) handleCmdArenaCreate(ctx context.Context, args []string) bool 
 	// captain's live slot fields (ArenaTeam.cpp:175-178); the DB rows
 	// alone leave the client showing no team until relog.
 	if captSess := s.server.findSessionByGUID(captainGUID); captSess != nil {
+		captSess.arenaTeamInvited = 0
 		setLiveArenaTeamSlot(captSess, teamType, teamID, true)
 	}
 	// LANG_ARENA_CREATE (864).
