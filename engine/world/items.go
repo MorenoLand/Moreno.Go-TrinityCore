@@ -3041,13 +3041,16 @@ func (s *session) castAllObtainSpells(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	var items [][2]int64
 	for rows.Next() {
 		var itemGUID, itemEntry int64
-		if rows.Scan(&itemGUID, &itemEntry) != nil || itemGUID <= 0 || itemEntry <= 0 {
-			continue
+		if rows.Scan(&itemGUID, &itemEntry) == nil && itemGUID > 0 && itemEntry > 0 {
+			items = append(items, [2]int64{itemGUID, itemEntry})
 		}
-		s.applyItemObtainSpells(ctx, uint32(itemEntry), uint64(itemGUID), true)
+	}
+	_ = rows.Close()
+	for _, item := range items {
+		s.applyItemObtainSpells(ctx, uint32(item[1]), uint64(item[0]), true)
 	}
 }
 
@@ -3736,12 +3739,15 @@ func (s *session) applyItemDependentAuras(ctx context.Context) {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	var spellIDs []uint32
 	for rows.Next() {
 		var spellID uint32
-		if rows.Scan(&spellID) != nil || spellID == 0 {
-			continue
+		if rows.Scan(&spellID) == nil && spellID != 0 {
+			spellIDs = append(spellIDs, spellID)
 		}
+	}
+	_ = rows.Close()
+	for _, spellID := range spellIDs {
 		spell, found, err := s.server.Data.Spell(spellID)
 		if err != nil || !found {
 			continue

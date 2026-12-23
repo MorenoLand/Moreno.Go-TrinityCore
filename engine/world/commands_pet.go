@@ -335,6 +335,7 @@ func (s *session) handlePetLearnCommand(ctx context.Context, args []string) bool
 	if ts.server != nil {
 		first := ts.server.getFirstSpellInChain(spellID)
 		if rows, err := db.QueryContext(ctx, "SELECT spell, active FROM pet_spell WHERE guid = ?", petID); err == nil {
+			var replaced []uint32
 			for rows.Next() {
 				var knownSpell uint32
 				var knownActive int64
@@ -348,12 +349,15 @@ func (s *session) handlePetLearnCommand(ctx context.Context, args []string) bool
 					learnActive = knownActive
 					replacedOld = knownSpell
 					replacedOldActive = knownActive
-					_, _ = db.ExecContext(ctx, "DELETE FROM pet_spell WHERE guid = ? AND spell = ?", petID, knownSpell)
+					replaced = append(replaced, knownSpell)
 				} else if ts.server.spellIsHigherRank(knownSpell, spellID) {
 					lesserRank = true
 				}
 			}
 			_ = rows.Close()
+			for _, knownSpell := range replaced {
+				_, _ = db.ExecContext(ctx, "DELETE FROM pet_spell WHERE guid = ? AND spell = ?", petID, knownSpell)
+			}
 		}
 	}
 	if !lesserRank {

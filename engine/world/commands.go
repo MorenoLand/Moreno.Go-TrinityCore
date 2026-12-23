@@ -4950,18 +4950,20 @@ func (s *session) handleCharacterDeletedOld(ctx context.Context, args []string) 
 	if err != nil {
 		return false
 	}
-	defer rows.Close()
+	type oldCharacter struct {
+		guid    uint64
+		account sql.NullInt64
+	}
+	var old []oldCharacter
 	for rows.Next() {
-		var guid uint64
-		var account sql.NullInt64
-		if rows.Scan(&guid, &account) != nil {
-			continue
+		var row oldCharacter
+		if rows.Scan(&row.guid, &row.account) == nil {
+			old = append(old, row)
 		}
-		var accountID uint32
-		if account.Valid {
-			accountID = uint32(account.Int64)
-		}
-		s.deleteCharacterFromDB(ctx, guid, accountID)
+	}
+	_ = rows.Close()
+	for _, row := range old {
+		s.deleteCharacterFromDB(ctx, row.guid, uint32(row.account.Int64))
 	}
 	// C++ prints nothing and returns true (:717); the Go success line is
 	// dropped (D4).

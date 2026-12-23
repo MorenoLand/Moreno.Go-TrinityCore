@@ -976,12 +976,15 @@ func (s *session) loadRewardedQuestState(ctx context.Context, state *playerState
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	var questIDs []uint32
 	for rows.Next() {
 		var questID uint32
-		if rows.Scan(&questID) != nil || questID == 0 {
-			continue
+		if rows.Scan(&questID) == nil && questID != 0 {
+			questIDs = append(questIDs, questID)
 		}
+	}
+	_ = rows.Close()
+	for _, questID := range questIDs {
 		var title, bonusTalents int64
 		if s.server.WorldStore.DB.QueryRowContext(ctx, "SELECT COALESCE(RewardTitle, 0), COALESCE(RewardTalents, 0) FROM quest_template WHERE ID = ?", questID).Scan(&title, &bonusTalents) != nil {
 			continue
@@ -2662,13 +2665,20 @@ func (s *session) validateBoundInstances(ctx context.Context, guid uint64) {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	type boundRow struct {
+		instanceID, permanent, extendState int64
+		mapID, difficulty                  sql.NullInt64
+	}
+	var bounds []boundRow
 	for rows.Next() {
-		var instanceID, permanent, extendState int64
-		var mapID, difficulty sql.NullInt64
-		if rows.Scan(&instanceID, &permanent, &mapID, &difficulty, &extendState) != nil || instanceID <= 0 {
-			continue
+		var row boundRow
+		if rows.Scan(&row.instanceID, &row.permanent, &row.mapID, &row.difficulty, &row.extendState) == nil && row.instanceID > 0 {
+			bounds = append(bounds, row)
 		}
+	}
+	_ = rows.Close()
+	for _, row := range bounds {
+		instanceID, permanent, extendState, mapID, difficulty := row.instanceID, row.permanent, row.extendState, row.mapID, row.difficulty
 		// Player::_LoadBoundInstances (Player.cpp:18987-19048): difficulty >=
 		// MAX_DIFFICULTY (4, DBCEnums.h:296) deletes the bind, and a bind
 		// with no GetMapDifficultyData row is deleted too.

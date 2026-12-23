@@ -3464,6 +3464,7 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 		return
 	}
 	defer rows.Close()
+	var replacedRows []creatureRespawn
 	for rows.Next() {
 		var spawnID, respawnTime, mapID, instanceID int64
 		if err := rows.Scan(&spawnID, &respawnTime, &mapID, &instanceID); err != nil || spawnID <= 0 || respawnTime == 0 {
@@ -3515,8 +3516,12 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 		}
 		s.motionMu.Unlock()
 		if replaced {
-			s.deleteCreatureRespawnRow(ctx, rec.GUID, rec.Map, rec.InstanceID)
+			replacedRows = append(replacedRows, rec)
 		}
+	}
+	_ = rows.Close()
+	for _, rec := range replacedRows {
+		s.deleteCreatureRespawnRow(ctx, rec.GUID, rec.Map, rec.InstanceID)
 	}
 }
 

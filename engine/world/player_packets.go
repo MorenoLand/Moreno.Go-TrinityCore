@@ -123,11 +123,15 @@ func (s *session) resetSpellsAtLogin(ctx context.Context) error {
 	// the re-grant restores any default skill the player is missing.
 	s.relearnDefaultSkills(ctx)
 	if rows, qerr := cdb.QueryContext(ctx, "SELECT quest FROM character_queststatus_rewarded WHERE guid = ? AND active = 1", s.playerGUID); qerr == nil {
+		var questIDs []uint32
 		for rows.Next() {
 			var questID uint32
-			if rows.Scan(&questID) != nil || questID == 0 {
-				continue
+			if rows.Scan(&questID) == nil && questID != 0 {
+				questIDs = append(questIDs, questID)
 			}
+		}
+		_ = rows.Close()
+		for _, questID := range questIDs {
 			// Player::LearnQuestRewardedSpells() (Player.cpp:23352-23366)
 			// iterates m_RewardedQuests only — quests whose counters can
 			// increase (QuestDef.cpp:369-373). Daily / dungeon-finder /
@@ -148,7 +152,6 @@ func (s *session) resetSpellsAtLogin(ctx context.Context) error {
 				_, _ = cdb.ExecContext(ctx, "REPLACE INTO character_spell (guid, spell, active, disabled) VALUES (?, ?, 1, 0)", s.playerGUID, spellID)
 			}
 		}
-		_ = rows.Close()
 	}
 	s.player.Spells = spells
 	for _, spell := range spells {
@@ -175,6 +178,7 @@ func (s *session) loadLearnedSpells(ctx context.Context, guid uint64, race, clas
 		return defaults, nil
 	}
 	result := make([]learnedSpell, 0)
+	var unknown []uint32
 	for rows.Next() {
 		var spell, active, disabled int64
 		if err := rows.Scan(&spell, &active, &disabled); err != nil {
@@ -194,8 +198,7 @@ func (s *session) loadLearnedSpells(ctx context.Context, guid uint64, race, clas
 				// store error skips without deleting).
 				s.debug("unknown persisted spell skipped", "guid", guid, "spell", spellID)
 				if spellErr == nil {
-					_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_spell WHERE guid = ? AND spell = ?", guid, spellID)
-					_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_talent WHERE guid = ? AND spell = ?", guid, spellID)
+					unknown = append(unknown, spellID)
 				}
 				continue
 			}
@@ -203,6 +206,10 @@ func (s *session) loadLearnedSpells(ctx context.Context, guid uint64, race, clas
 		result = append(result, learnedSpell{ID: spellID, Active: active != 0, Disabled: disabled != 0})
 	}
 	_ = rows.Close()
+	for _, spellID := range unknown {
+		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_spell WHERE guid = ? AND spell = ?", guid, spellID)
+		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "DELETE FROM character_talent WHERE guid = ? AND spell = ?", guid, spellID)
+	}
 
 	for _, def := range defaults {
 		found := false
