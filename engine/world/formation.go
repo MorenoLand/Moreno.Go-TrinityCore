@@ -337,11 +337,8 @@ func (s *Server) formationIsFormed(mapID, instanceID, leaderLow uint32) bool {
 // Creature::setDeathState JUST_DIED (Creature.cpp:2104-2107,
 // dismiss=true). Every live non-leader roster member either waits idle
 // for the leader's order (MoveIdle) or resumes its default movement
-// (MotionMaster()->Initialize()); _formed flips with the arm. Members
-// mid-leg keep the in-flight atomic spline — C++ cancels the generator
-// outright, which the atomic-spline model cannot express (the same
-// documented delta as the leader-dead arm in stepFormationMember);
-// the hold or release applies once the leg arrives.
+// (MotionMaster()->Initialize()); _formed flips with the arm. The
+// replacing default generator stops a member mid-leg.
 func (s *Server) formationReset(ctx context.Context, mapID, instanceID uint32, leaderGUID uint64, dismiss bool) {
 	if s == nil || leaderGUID == 0 {
 		return
@@ -366,6 +363,7 @@ func (s *Server) formationReset(ctx context.Context, mapID, instanceID uint32, l
 	s.formationMu.Unlock()
 	s.motionMu.Lock()
 	motions := s.motionMapLocked(mapID, instanceID)
+	var stopped []*creatureMotion
 	for _, low := range memberLows {
 		if low == leaderLow {
 			continue
@@ -376,6 +374,9 @@ func (s *Server) formationReset(ctx context.Context, mapID, instanceID uint32, l
 			}
 			if m == nil || m.Health == 0 {
 				break
+			}
+			if m.Moving && (m.ScriptMoveType == 0 || m.ScriptMoveType == movementGeneratorRandom || m.ScriptMoveType == movementGeneratorFormation) && !m.Evading && !creatureIsEngaged(m) && !m.InCombat {
+				stopped = append(stopped, m)
 			}
 			m.FormationActive = false
 			if dismiss {
@@ -389,6 +390,9 @@ func (s *Server) formationReset(ctx context.Context, mapID, instanceID uint32, l
 		}
 	}
 	s.motionMu.Unlock()
+	for _, m := range stopped {
+		s.stopCreatureSpline(m)
+	}
 }
 
 // formationMotionInitialize mirrors Creature::Motion_Initialize
@@ -822,7 +826,7 @@ func (s *Server) formationLeaderStartedMoving(ctx context.Context, motion *creat
 	}
 	s.motionMu.Lock()
 	motions := s.motionMapLocked(motion.Map, motion.InstanceID)
-	var pendingMoves []*pendingFormationMove
+	var stopped []*creatureMotion
 	for _, low := range memberLows {
 		row, ok := rows[low]
 		if !ok || row.groupAI&flagIdleInFormation == 0 {
@@ -842,9 +846,12 @@ func (s *Server) formationLeaderStartedMoving(ctx context.Context, motion *creat
 		// UNIT_STATE_FOLLOW_FORMATION, so every signal replaces the
 		// member's formation generator — angle/dist/points re-stamp
 		// from the row (undoing the waypoint flip) and the move
-		// re-plans below.
+		// re-plans on the member's next update.
 		if member == nil || member.Health == 0 || creatureIsEngaged(member) {
 			continue
+		}
+		if !member.FormationActive && member.Moving && (member.ScriptMoveType == 0 || member.ScriptMoveType == movementGeneratorRandom) {
+			stopped = append(stopped, member)
 		}
 		member.FormationActive = true
 		member.FormationIdle = false
@@ -853,251 +860,104 @@ func (s *Server) formationLeaderStartedMoving(ctx context.Context, motion *creat
 		member.FormationAngle = row.angle + float32(math.Pi)
 		member.FormationPoint1 = row.point1
 		member.FormationPoint2 = row.point2
-		member.FormationLeaderMoveEnds = motion.MoveEnds
-		member.FormationLeaderX, member.FormationLeaderY = motion.X, motion.Y
-		member.FormationLeaderZ, member.FormationLeaderO = motion.Z, motion.Orientation
-		member.FormationNextCheck = now.Add(1200 * time.Millisecond)
-		if pending := s.planFormationLeg(member, motion, now); pending != nil {
-			pendingMoves = append(pendingMoves, pending)
-		}
+		member.FormationLeaderMoveEnds, member.FormationNextCheck = time.Time{}, time.Time{}
+		member.FormationLeaderX, member.FormationLeaderY, member.FormationLeaderZ, member.FormationLeaderO = 0, 0, 0, 0
+		member.FormationPredicted = false
 	}
 	s.motionMu.Unlock()
-	for _, pending := range pendingMoves {
-		s.broadcastPendingFormationMove(pending)
+	for _, member := range stopped {
+		s.stopCreatureSpline(member)
 	}
 }
 
-// stepFormationMember runs one FormationMovementGenerator::DoUpdate tick for
-// a member pulled into formation. It returns true when the member's own
-// wander/waypoint legs stay suppressed for this tick. The C++ generator
-// replaces the member's movement generator outright, so while active the
-// member never runs its own legs; combat still takes precedence (the C++
-// chase generator is pushed over the formation generator, and
-// LeaderStartedMoving skips engaged members).
-func (s *Server) stepFormationMember(ctx context.Context, motion *creatureMotion, now time.Time) bool {
+// creatureFormationOwnsSpline reports a formation leg, whose launch, stop and
+// landing all belong to stepFormationMember.
+func creatureFormationOwnsSpline(motion *creatureMotion, now time.Time) bool {
+	return motion.Moving && motion.ScriptMoveType == movementGeneratorFormation && motion.FormationActive && !creatureIsEngaged(motion) && !motion.InCombat && !motion.Evading && !motion.Fleeing && !motion.Confused && !motion.SeekAssistPending && motion.SplineChain == nil && !now.Before(motion.FleeingUntil)
+}
+
+// stepFormationMember is FormationMovementGenerator::DoUpdate
+// (FormationMovementGenerator.cpp:66-136). The generator sits in the DEFAULT
+// slot, so the member's own wander/waypoint legs stay suppressed; without a
+// leader it holds in place.
+func (s *Server) stepFormationMember(ctx context.Context, motion *creatureMotion, now time.Time) {
+	finalized := motion.Moving && !now.Before(motion.MoveEnds)
 	leader := s.findCreatureMotion(motion.Map, motion.InstanceID, motion.FormationLeadGUID)
-	if leader == nil || leader.Health == 0 {
-		// C++ finalizes the generator when the leader is gone; Go falls back
-		// to the member's own legs (no idle-hold model).
-		motion.FormationActive = false
-		return false
+	if leader == nil {
+		if finalized {
+			s.stopCreatureSpline(motion)
+		}
+		return
 	}
 	leaderMoving := leader.Moving && now.Before(leader.MoveEnds)
-	// DoUpdate: the leader's spline finalized on the predicted spline — stop
-	// the member and align facing with the leader (FormationMovementGenerator
-	// .cpp:134: MovementInform(owner) on the member-spline-finalized arm —
-	// AI()->MovementInform(FORMATION_MOTION_TYPE, 0), Eluna
-	// CREATURE_EVENT_ON_MOVEMENT_INFORM (28)). The DoFinalize arm (:215)
-	// is dead code in C++ too (DoInitialize never sets INFORM_ENABLED),
-	// so only this Update arm informs. FormationPredicted clears here,
-	// so the inform fires once per predicted move.
-	if !leaderMoving && motion.FormationPredicted && !motion.FormationLeaderMoveEnds.IsZero() && leader.MoveEnds == motion.FormationLeaderMoveEnds {
-		motion.Moving = false
-		motion.Orientation = leader.Orientation
+	sameSpline := leader.MoveEnds.Equal(motion.FormationLeaderMoveEnds)
+	// A NOT_MOVE member, or one whose leader finished the predicted spline, stops.
+	if s.scriptMoveBlockedByState(motion, now) || (!leaderMoving && sameSpline && motion.FormationPredicted) {
+		s.stopCreatureSpline(motion)
+		motion.FormationNextCheck = time.Time{}
 		motion.FormationPredicted = false
+		return
+	}
+	if motion.Moving && !finalized {
+		motion.HomeX, motion.HomeY, motion.HomeZ = creatureSplinePosition(motion, now)
+		motion.HomeO = creatureSplineHeading(motion, now)
+	}
+	// A new leader spline relaunches the member without touching the interval.
+	if leaderMoving && !sameSpline {
+		if waypoint := leader.LastWaypointID & 0xFF; motion.FormationPoint1 != 0 && (waypoint == motion.FormationPoint1 || waypoint == motion.FormationPoint2) {
+			motion.FormationAngle = float32(2*math.Pi) - motion.FormationAngle
+		}
+		s.launchFormationLeg(motion, leader, now)
+		motion.FormationLeaderMoveEnds = leader.MoveEnds
+		return
+	}
+	if !now.Before(motion.FormationNextCheck) {
+		motion.FormationNextCheck = now.Add(1200 * time.Millisecond)
+		x, y, z := creatureSplinePosition(leader, now)
+		if !positionFuzzyEq(x, motion.FormationLeaderX) || !positionFuzzyEq(y, motion.FormationLeaderY) || !positionFuzzyEq(z, motion.FormationLeaderZ) || !positionFuzzyEq(creatureSplineHeading(leader, now), motion.FormationLeaderO) {
+			s.launchFormationLeg(motion, leader, now)
+			return
+		}
+	}
+	// The member arrived before a new launch: align with the leader and inform.
+	if finalized {
+		s.stopCreatureSpline(motion)
+		s.creatureSetFacingTo(motion, creatureSplineHeading(leader, now), false)
 		s.fireCreatureLuaEvent(ctx, motion, scripting.CreatureEventOnMovementInform, uint32(movementGeneratorFormation), 0)
 		s.smartMovementInform(ctx, motion, movementGeneratorFormation, 0)
-		return true
 	}
-	// DoUpdate: the leader launched a new spline — relaunch the member. The
-	// waypoint flip (2pi - angle when the leader's current waypoint is one of
-	// the member's LeaderWaypointIDs) rides here.
-	if leaderMoving && leader.MoveEnds != motion.FormationLeaderMoveEnds {
-		if motion.FormationPoint1 != 0 && leader.MoveType == 2 && len(leader.Points) > 0 {
-			arrived := (leader.NextIdx - 1 + len(leader.Points)) % len(leader.Points)
-			if uint32(arrived) == motion.FormationPoint1 || uint32(arrived) == motion.FormationPoint2 {
-				motion.FormationAngle = float32(2*math.Pi) - motion.FormationAngle
-			}
-		}
-		s.launchFormationLeg(motion, leader, now)
-		return true
-	}
-	// DoUpdate: FORMATION_MOVEMENT_INTERVAL (1200ms) re-check — relaunch when
-	// the leader's position changed since the last check. The comparison is
-	// the full position (FormationMovementGenerator.cpp:122, Position::
-	// operator==, Position.cpp:28-34), so a leader turning in place or
-	// changing height relaunches members too — the slot destination is
-	// oriented off the leader's facing.
-	if now.Before(motion.FormationNextCheck) {
-		return true
-	}
-	motion.FormationNextCheck = now.Add(1200 * time.Millisecond)
-	// Position::operator== is per-component G3D::fuzzyEq
-	// (Position.cpp:28-34), not exact inequality.
-	if !positionFuzzyEq(leader.X, motion.FormationLeaderX) || !positionFuzzyEq(leader.Y, motion.FormationLeaderY) || !positionFuzzyEq(leader.Z, motion.FormationLeaderZ) || !positionFuzzyEq(leader.Orientation, motion.FormationLeaderO) {
-		s.launchFormationLeg(motion, leader, now)
-	}
-	return true
 }
 
-// launchFormationLeg mirrors FormationMovementGenerator::LaunchMovement
-// (FormationMovementGenerator.cpp:140-183). The member's destination is the
-// formation slot: the leader's position offset by (dist, angle+heading),
-// where heading is the leader's travel heading while it moves
-// (DoUpdate's relativeAngle = leader.GetRelativeAngle(spline destination),
-// which MovePositionToFirstCollision re-adds the orientation to) and the
-// leader's orientation while it stands still (relativeAngle stays 0 and
-// MovePositionToFirstCollision adds the orientation, Object.cpp:3386-3390).
-// C++ predicts the leader's position 1.65s
-// ahead (the sniffed 1650ms spline duration); Go's atomic splines already
-// jump the leader to its leg destination at launch, so the server-side
-// leader position IS the predicted position and no extra prediction is
-// applied. Catchup: while the leader moves, member velocity = leader
-// velocity * min(slotDist/(leaderVel*1.65), 1.5); a stationary leader's
-// member walks at the leader's walk speed with no mod, and the Launch cap
-// (MoveSplineInit.cpp:122) binds either way. The member faces the leader's
-// orientation at launch; C++ sets it at spline end (documented timing
-// delta — Go has no mid-leg update hook). The slot
-// offset runs through MovePositionToFirstCollision (the
-// movePositionToFirstCollision twin) on the leader, as C++'s second
-// call (:170/:184); the first (travel prediction) call is subsumed
-// by the atomic leader position above.
-// pendingFormationMove carries a formation leg's monster-move broadcast,
-// deferred until the caller's motionMu span ends: the broadcast filters
-// recipients through currentPlayerPhaseMask, which takes each recipient's
-// castMu, so broadcasting inside formationLeaderStartedMoving's motionMu
-// span nests motionMu->castMu.
-type pendingFormationMove struct {
-	mapID, instanceID                        uint32
-	guid                                     uint64
-	fromX, fromY, fromZ, destX, destY, destZ float32
-	duration                                 uint32
-	facing                                   float32
-	phase                                    uint32
-	transportGUID                            uint64
-	// points carries a routed CalculatePath poly (3+ points) for the
-	// multi-point broadcast; nil keeps the direct single segment.
-	points []pathVec
-}
-
+// launchFormationLeg is FormationMovementGenerator::LaunchMovement
+// (FormationMovementGenerator.cpp:138-196): the slot sits around the leader, or
+// around the point a moving leader reaches in 1.65s, with a catch-up speed.
 func (s *Server) launchFormationLeg(motion, leader *creatureMotion, now time.Time) {
-	if pending := s.planFormationLeg(motion, leader, now); pending != nil {
-		s.broadcastPendingFormationMove(pending)
-	}
-}
-
-// broadcastPendingFormationMove flushes a planned formation leg: a routed
-// poly rides the multi-point writer, a direct leg the single-point writer
-// (the member faces the leader's orientation for the whole leg, as the
-// direct arm already did).
-func (s *Server) broadcastPendingFormationMove(pending *pendingFormationMove) {
-	if s == nil || pending == nil {
-		return
-	}
-	if pending.points != nil {
-		s.broadcastMonsterMoveMultiInInstance(pending.mapID, pending.instanceID, pending.guid, pending.fromX, pending.fromY, pending.fromZ, pending.points, pending.duration, false, pending.facing, true, pending.phase, pending.transportGUID, false, animTierNone)
-		return
-	}
-	s.broadcastMonsterMoveInInstance(pending.mapID, pending.instanceID, pending.guid, pending.fromX, pending.fromY, pending.fromZ, pending.destX, pending.destY, pending.destZ, pending.duration, false, pending.facing, true, pending.phase, pending.transportGUID)
-}
-
-// planFormationLeg is launchFormationLeg's motion-state half: it computes
-// the formation slot destination and records the leg on the member, but
-// returns the broadcast for the caller to flush after its motionMu span
-// instead of broadcasting inside it.
-func (s *Server) planFormationLeg(motion, leader *creatureMotion, now time.Time) *pendingFormationMove {
-	leaderMoving := leader.Moving && now.Before(leader.MoveEnds)
-	var frame float32
-	vel := leader.Speed
-	if vel <= 0 && !leader.SpeedBankKnown[moveTypeWalk] {
-		vel = creatureBaseWalkSpeed
-	}
-	if leaderMoving {
-		frame = leader.MoveHeading
-		if leader.MoveVelocity > 0 {
-			vel = leader.MoveVelocity
-		}
-	} else {
-		// Stationary leader: relativeAngle stays 0 and
-		// MovePositionToFirstCollision adds the leader's orientation
-		// (Object.cpp:3386-3390), so the slot sits at angle+orientation.
-		frame = leader.Orientation
-	}
-	// The twin adds the leader orientation (Object.cpp:3388), so the
-	// angle handed over is FormationAngle + relativeAngle, where
-	// relativeAngle = frame - orientation (0 stationary, the travel
-	// heading relative to facing while moving).
-	destX, destY, destZ := s.movePositionToFirstCollision(newCreaturePathSource(s, leader), leader.X, leader.Y, leader.Z, leader.Orientation, motion.FormationDist, motion.FormationAngle+frame-leader.Orientation)
-	// GetExactDist (FormationMovementGenerator.cpp:165) is 3D, like the
-	// waypoint launcher's distance3D leg length (Spline.cpp:152-156).
+	leaderX, leaderY, leaderZ := creatureSplinePosition(leader, now)
+	heading := creatureSplineHeading(leader, now)
 	fromX, fromY, fromZ := creatureSplinePosition(motion, now)
-	slotDist := distance3D(fromX, fromY, fromZ, destX, destY, destZ)
-	if slotDist < 0.5 {
-		motion.FormationLeaderX, motion.FormationLeaderY = leader.X, leader.Y
-		motion.FormationLeaderZ, motion.FormationLeaderO = leader.Z, leader.Orientation
-		motion.FormationLeaderMoveEnds = leader.MoveEnds
-		motion.FormationPredicted = leaderMoving
-		return nil
-	}
-	// The catchup mod lives inside LaunchMovement's moving branch only
-	// (FormationMovementGenerator.cpp:149-166); a stationary leader's
-	// velocity falls through to GetSpeed(MOVE_WALK) with no mod, so the
-	// member walks at the leader's walk speed (vel above) instead of up
-	// to 1.5x it.
-	memberVel := vel
+	source := newCreaturePathSource(s, leader)
+	leaderMoving := leader.Moving && now.Before(leader.MoveEnds)
+	destX, destY, destZ, velocity := leaderX, leaderY, leaderZ, float32(0)
 	if leaderMoving {
-		velMod := slotDist / float64(vel*1.65)
-		if velMod > 1.5 {
-			velMod = 1.5
-		}
-		memberVel = float32(float64(vel) * velMod)
+		velocity = leader.MoveVelocity
+		destX, destY, destZ = s.movePositionToFirstCollision(source, destX, destY, destZ, heading, velocity*1.65, 0)
 	}
-	// MoveSplineInit::Launch caps every SetVelocity spline
-	// (MoveSplineInit.cpp:122); the formation init is no exception.
-	memberVel = capSplineVelocity(memberVel, motion.RunSpeed)
-	if memberVel <= 0 {
-		memberVel = vel
+	destX, destY, destZ = s.movePositionToFirstCollision(source, destX, destY, destZ, heading, motion.FormationDist, motion.FormationAngle)
+	if velocity > 0 {
+		velocity *= min(float32(distance3D(fromX, fromY, fromZ, destX, destY, destZ))/(velocity*1.65), 1.5)
 	}
-	// FormationMovementGenerator::LaunchMovement
-	// (FormationMovementGenerator.cpp:192-193): init.MoveTo runs
-	// CalculatePath with the MoveTo default generatePath=true
-	// (MoveSplineInit.cpp:245-256), falling back to the direct leg
-	// below on failure or PATHFIND_NOPATH — MoveTo rejects only
-	// NOPATH. No path-length limit. A routed poly (3+ points) rides
-	// the multi-point broadcast; a 2-point shortcut is geometrically
-	// the direct leg, so it keeps the pending single segment. The
-	// path runs here, inside the plan, so the broadcast stays deferred:
-	// planFormationLeg runs under motionMu in the
-	// formationLeaderStartedMoving path, and CalculatePath takes no
-	// motionMu (lock-free source snapshot).
-	var polyPoints []pathVec
-	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
-	if ok := path.CalculatePath(destX, destY, destZ, false); ok && path.PathType()&pathfindNopath == 0 {
-		if points := path.PathPoints(); len(points) > 2 {
-			polyPoints = points
-			polyPoints[0] = pathVec{fromX, fromY, fromZ}
+	if velocity == 0 {
+		velocity = leader.Speed
+		if velocity <= 0 && !leader.SpeedBankKnown[moveTypeWalk] {
+			velocity = creatureBaseWalkSpeed
 		}
 	}
-	duration := splineDurationMs(slotDist, memberVel)
-	if polyPoints != nil {
-		duration = splineDurationMs(float64(splinePathLength(polyPoints)), memberVel)
-		last := polyPoints[len(polyPoints)-1]
-		destX, destY, destZ = last.X, last.Y, last.Z
-	}
-	heading := float32(math.Atan2(float64(destY-fromY), float64(destX-fromX)))
-	pending := &pendingFormationMove{mapID: motion.Map, instanceID: motion.InstanceID, guid: motion.GUID, fromX: fromX, fromY: fromY, fromZ: fromZ, destX: destX, destY: destY, destZ: destZ, duration: duration, facing: leader.Orientation, phase: motion.PhaseMask, transportGUID: creatureTransGUID(motion), points: polyPoints}
-	stampCreatureDirectSpline(motion, destX, destY, destZ, memberVel, now)
-	motion.ScriptMovePath = polyPoints
-	// FormationMovementGenerator::DoUpdate (FormationMovementGenerator.cpp:91):
-	// while the member spline is in flight the home position tracks the
-	// member's current position, so an evade after formation movement
-	// returns to the last formation position instead of spawn. The
-	// atomic model snaps to the launch destination, so the destination
-	// is the in-flight position — the waypoint twin of this arm
-	// (creaturemotion.go:13998-14015) does the same, and HomeO carries
-	// the member's CURRENT orientation (SetHomePosition(x,y,z,o)), not
-	// the leader's (the member takes the leader's orientation at spline
-	// end, per the documented delta in this function).
-	motion.HomeX, motion.HomeY, motion.HomeZ = destX, destY, destZ
-	motion.HomeO = motion.Orientation
-	motion.MoveEnds = now.Add(time.Duration(duration) * time.Millisecond)
-	motion.WaitUntil = motion.MoveEnds
-	motion.MoveHeading = heading
-	motion.ScriptMoveExplicitSpeed = 0
 	motion.FormationPredicted = leaderMoving
-	motion.FormationLeaderMoveEnds = leader.MoveEnds
-	motion.FormationLeaderX, motion.FormationLeaderY = leader.X, leader.Y
-	motion.FormationLeaderZ, motion.FormationLeaderO = leader.Z, leader.Orientation
-	motion.FormationNextCheck = now.Add(1200 * time.Millisecond)
-	return pending
+	motion.FormationLeaderX, motion.FormationLeaderY, motion.FormationLeaderZ, motion.FormationLeaderO = leaderX, leaderY, leaderZ, heading
+	points := []pathVec{{fromX, fromY, fromZ}, {destX, destY, destZ}}
+	path := NewPathGenerator(s, newCreaturePathSource(s, motion))
+	if path.CalculatePath(destX, destY, destZ, false) && path.PathType()&pathfindNopath == 0 && len(path.PathPoints()) >= 2 {
+		points = path.PathPoints()
+	}
+	s.launchCreaturePolySpline(motion, points, motion.Walking, movementGeneratorFormation, 0, false, velocity, now, velocity)
 }

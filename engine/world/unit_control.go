@@ -212,7 +212,7 @@ func (s *Server) stopCreatureSpline(m *creatureMotion) {
 	m.X, m.Y, m.Z = x, y, z
 	m.Moving = false
 	m.MoveEnds = time.Time{}
-	if m.ScriptMoveType == movementGeneratorChase {
+	if m.ScriptMoveType == movementGeneratorChase || m.ScriptMoveType == movementGeneratorFollow || m.ScriptMoveType == movementGeneratorFormation {
 		m.ScriptMoveType = 0
 	}
 	s.motionMu.Unlock()

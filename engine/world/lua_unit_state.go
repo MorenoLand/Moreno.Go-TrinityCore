@@ -92,22 +92,22 @@ const (
 //     their _MOVE legs: player movement is client-driven, with no
 //     server generator state to read.
 type unitStateFacts struct {
-	Casting         bool
-	Rooted          bool
-	Stunned         bool
-	Confused        bool
-	Fleeing         bool
-	MeleeAttacking  bool
-	Charmed         bool
-	Possessed       bool
-	Distracted      bool
-	Moving          bool
-	Rotating        bool
-	Jumping         bool
-	Charging        bool
-	Evading         bool
-	InFlight        bool
-	FollowFormation bool
+	Casting             bool
+	Rooted              bool
+	Stunned             bool
+	Confused            bool
+	Fleeing             bool
+	MeleeAttacking      bool
+	Charmed             bool
+	Possessed           bool
+	Distracted          bool
+	Moving              bool
+	Rotating            bool
+	Jumping             bool
+	Charging            bool
+	Evading             bool
+	InFlight            bool
+	FollowFormationMove bool
 }
 
 // unitStateLiveMask folds live facts into m_state bits. The _MOVE legs
@@ -159,16 +159,13 @@ func unitStateLiveMask(f unitStateFacts) uint32 {
 	if f.InFlight {
 		mask |= unitStateInFlight
 	}
-	if f.FollowFormation {
-		mask |= unitStateFollowFormation
-	}
 	if f.Fleeing && f.Moving {
 		mask |= unitStateFleeingMove
 	}
 	if f.Confused && f.Moving {
 		mask |= unitStateConfusedMove
 	}
-	if f.FollowFormation && f.Moving {
+	if f.FollowFormationMove {
 		mask |= unitStateFollowFormationMove
 	}
 	return mask
@@ -207,21 +204,21 @@ func (s *Server) creatureUnitStateHas(m *creatureMotion, requested uint32) bool 
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
 	facts := unitStateFacts{
-		Casting:         now.Before(m.CastingUntil),
-		Rooted:          m.ScriptRooted || rootedAura,
-		Stunned:         stunned || m.ScriptStunned,
-		Confused:        confused || m.Confused,
-		Fleeing:         feared || now.Before(m.FleeingUntil) || m.Fleeing,
-		MeleeAttacking:  m.TargetGUID != 0 && !m.MeleeAttackSuppressed,
-		Charmed:         charmed,
-		Possessed:       m.Possessed || possessedAura,
-		Distracted:      now.Before(m.DistractedUntil),
-		Moving:          m.Moving,
-		Rotating:        !m.RotateUntil.IsZero() && now.Before(m.RotateUntil),
-		Jumping:         now.Before(m.JumpUntil),
-		Charging:        now.Before(m.ChargeUntil),
-		Evading:         m.Evading,
-		FollowFormation: m.FormationActive,
+		Casting:             now.Before(m.CastingUntil),
+		Rooted:              m.ScriptRooted || rootedAura,
+		Stunned:             stunned || m.ScriptStunned,
+		Confused:            confused || m.Confused,
+		Fleeing:             feared || now.Before(m.FleeingUntil) || m.Fleeing,
+		MeleeAttacking:      m.TargetGUID != 0 && !m.MeleeAttackSuppressed,
+		Charmed:             charmed,
+		Possessed:           m.Possessed || possessedAura,
+		Distracted:          now.Before(m.DistractedUntil),
+		Moving:              m.Moving,
+		Rotating:            !m.RotateUntil.IsZero() && now.Before(m.RotateUntil),
+		Jumping:             now.Before(m.JumpUntil),
+		Charging:            now.Before(m.ChargeUntil),
+		Evading:             m.Evading,
+		FollowFormationMove: m.FormationActive && m.Moving && m.ScriptMoveType == movementGeneratorFormation,
 	}
 	return (unitStateLiveMask(facts)|m.ScriptUnitState)&requested != 0
 }

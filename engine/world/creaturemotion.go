@@ -1228,7 +1228,6 @@ type creatureMotion struct {
 	FormationLeaderY        float32   // leader Y at last re-check
 	FormationLeaderZ        float32   // leader Z at last re-check
 	FormationLeaderO        float32   // leader orientation at last re-check (Position::operator==, Position.cpp:28-34, compares the full position, so a leader turning in place relaunches members — FormationMovementGenerator.cpp:122)
-	MoveHeading             float32   // travel heading of the current leg, recorded at launch (FormationMovementGenerator's relativeAngle)
 	MoveVelocity            float32   // speed of the current leg, recorded at launch (movespline Velocity analog for catchup)
 	// BaseMaxHealth / BaseMaxPowers bank the aura-free maxima feeding the
 	// creature health/power aura recompute — the GetCreateHealth /
@@ -1845,7 +1844,7 @@ func creatureChaseOwnsSpline(motion *creatureMotion, now time.Time) bool {
 	if motion.Evading || motion.Fleeing || motion.Confused || motion.SeekAssistPending || motion.SplineChain != nil || motion.ScriptMoveFalling || now.Before(motion.FleeingUntil) {
 		return false
 	}
-	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorFollow || motion.ScriptMoveType == movementGeneratorRandom || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
+	return motion.ScriptMoveType == movementGeneratorChase || motion.ScriptMoveType == movementGeneratorFollow || motion.ScriptMoveType == movementGeneratorFormation || motion.ScriptMoveType == movementGeneratorRandom || creatureControlLeg(motion) || (motion.ScriptMoveType == 0 && (motion.MoveType == 2 || motion.FormationActive))
 }
 
 // creatureControlLeg reports a spline a fear or confuse generator launched.
@@ -1945,6 +1944,31 @@ func splinePathPoint(path []pathVec, travelled float32) pathVec {
 		travelled -= length
 	}
 	return path[len(path)-1]
+}
+
+// creatureSplineHeading is the unit orientation on an in-flight spline
+// (MoveSpline::ComputePosition): toward CurrentDestination, else the stored facing.
+func creatureSplineHeading(motion *creatureMotion, now time.Time) float32 {
+	if !motion.Moving || !now.Before(motion.MoveEnds) {
+		return motion.Orientation
+	}
+	x, y, _ := creatureSplinePosition(motion, now)
+	next := pathVec{motion.X, motion.Y, motion.Z}
+	if path := motion.ScriptMovePath; len(path) > 2 && path[len(path)-1] == next {
+		travelled := splinePathLength(path) - float32(motion.MoveEnds.Sub(now).Seconds())*motion.MoveVelocity
+		for i := 1; i < len(path); i++ {
+			if length := path[i].sub(path[i-1]).length(); travelled >= length {
+				travelled -= length
+				continue
+			}
+			next = path[i]
+			break
+		}
+	}
+	if next.X == x && next.Y == y {
+		return motion.Orientation
+	}
+	return normalizeOrientation(float32(math.Atan2(float64(next.Y-y), float64(next.X-x))))
 }
 
 // stampCreatureDirectSpline stamps a straight leg that starts at the owner's
@@ -2973,7 +2997,7 @@ func (s *Server) refreshCreatureRunSpeedMotionFrom(motion *creatureMotion, clear
 	// Home/evade and Formation generators inherit the no-op
 	// UnitSpeedChanged (MovementGenerator.h:64): their spline keeps its
 	// launch velocity, only the SPLINE_SET packet below goes out.
-	if motion.Moving && oldVel > 0 && touchMask&(1<<uint(legType)) != 0 && !motion.ScriptMoveFalling && motion.ScriptMoveExplicitSpeed <= 0 && !motion.Evading && !motion.FormationActive {
+	if motion.Moving && oldVel > 0 && touchMask&(1<<uint(legType)) != 0 && !motion.ScriptMoveFalling && motion.ScriptMoveExplicitSpeed <= 0 && !motion.Evading && motion.ScriptMoveType != movementGeneratorFormation {
 		oldLeg, newLeg := oldSpeeds[legType], newSpeeds[legType]
 		if oldLeg > 0 && newLeg > 0 && oldLeg != newLeg {
 			if remaining := motion.MoveEnds.Sub(now); remaining > 0 {
@@ -8091,8 +8115,6 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 		motion.WaitUntil = now.Add(100 * time.Millisecond)
 		return false
 	}
-	end := points[len(points)-1]
-	heading := float32(math.Atan2(float64(end.Y-fromY), float64(end.X-fromX)))
 	// SetRandomLocation (:175-183): each launched spline consumes
 	// one step; once the steps run out the creature rests
 	// urand(4,10)s (rounded, retail) and the step counter resets
@@ -8110,7 +8132,6 @@ func (s *Server) launchCreatureRandomLeg(ctx context.Context, motion *creatureMo
 		s.formationLeaderStartedMoving(ctx, motion, now)
 		return false
 	}
-	motion.MoveHeading = heading
 	motion.WaitUntil = motion.MoveEnds.Add(wait)
 	// Creature::SignalFormationMovement (Creature.cpp:362-369) via
 	// CreatureGroup::LeaderStartedMoving (CreatureGroups.cpp:280-295).
@@ -9176,12 +9197,17 @@ func (s *Server) launchCreaturePolySpline(motion *creatureMotion, points []pathV
 	// ScriptUnitState bits (jumping/charging/rotating/focusing ride
 	// only there) plus the script stun/confuse/flee latches.
 	cannotTurn := motion.ScriptUnitState&unitStateCannotTurn != 0 || motion.ScriptStunned || motion.Confused || motion.Fleeing || now.Before(motion.FleeingUntil)
-	if hasFacing && !cannotTurn {
+	if n := len(points); !hasFacing && (points[n-1].X != points[n-2].X || points[n-1].Y != points[n-2].Y) {
+		facing = float32(math.Atan2(float64(points[n-1].Y-points[n-2].Y), float64(points[n-1].X-points[n-2].X)))
+	} else if !hasFacing {
+		facing = motion.Orientation
+	}
+	if !cannotTurn {
 		motion.Orientation = normalizeOrientation(facing)
 	}
 	// Unit::UpdatePosition thresholds (Unit.cpp:13401-13404): any XYZ
 	// delta past 0.001 relocates; any orientation change turns.
-	turned := hasFacing && !cannotTurn && unitTurned(oldOrientation, facing)
+	turned := !cannotTurn && unitTurned(oldOrientation, motion.Orientation)
 	relocated := unitRelocated(curX, curY, curZ, end.X, end.Y, end.Z)
 	s.motionMu.Unlock()
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
@@ -9816,7 +9842,6 @@ func (s *Server) removeAllFollowers(guid uint64) {
 			}
 			if other.FormationLeadGUID == guid {
 				other.FormationLeadGUID = 0
-				other.FormationActive = false
 			}
 		}
 	}
@@ -14150,7 +14175,11 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if controlBlocked && motion.Confused && motion.WaitUntil.After(now) {
 		motion.WaitUntil = motion.WaitUntil.Add(100 * time.Millisecond)
 	}
-	if motion.Moving && !chaseSpline && !creatureFollowOwnsSpline(motion, now) {
+	// Another generator above the DEFAULT-slot formation resets its timer on resume.
+	if motion.FormationActive && (motion.InCombat || motion.Evading || motion.ScriptFollowTargetGUID != 0 || (motion.Moving && motion.ScriptMoveType != movementGeneratorFormation)) {
+		motion.FormationNextCheck = time.Time{}
+	}
+	if motion.Moving && !chaseSpline && !creatureFollowOwnsSpline(motion, now) && !creatureFormationOwnsSpline(motion, now) {
 		if now.Before(motion.MoveEnds) {
 			// Unit::SetRooted / Unit::SetStunned -> StopMoving
 			// (Unit.cpp:11597, 11661): a root or stun applied mid-fall
@@ -18469,6 +18498,14 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	if motion.ScriptFollowTargetGUID != 0 && !motion.InCombat && !motion.Confused && !(motion.MovementPausedSlot == 1 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil))) && s.stepScriptFollow(ctx, motion, now) {
 		return
 	}
+	// The formation generator replaces the default wander/waypoint legs. An
+	// engaged member out of combat still belongs to its chase generator.
+	if motion.FormationActive && !motion.InCombat && !motion.Confused {
+		if !creatureIsEngaged(motion) {
+			s.stepFormationMember(ctx, motion, now)
+		}
+		return
+	}
 	if motion.Moving {
 		if now.Before(motion.MoveEnds) {
 			return
@@ -18583,25 +18620,6 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 	// row uses slot 1).
 	if motion.MovementPausedSlot == 1 && (motion.MovementPaused || now.Before(motion.MovementPausedUntil)) {
 		return
-	}
-	// FormationMovementGenerator::DoUpdate (FormationMovementGenerator.cpp):
-	// a member pulled into formation moves on the leader's spline rhythm
-	// instead of its own wander/waypoint legs. Combat takes precedence (the
-	// C++ chase generator is pushed over the formation generator), and while
-	// the member's own leg is in flight the tick returns at the Moving gate
-	// above — C++ would relaunch mid-spline on a new leader spline, which
-	// the atomic-spline model cannot express (documented delta; the 1200ms
-	// interval re-check picks it up on the next tick).
-	if motion.FormationActive && !motion.InCombat {
-		// Engaged-but-out-of-combat (CombatStop window): the chase
-		// generator still owns the member in C++, so the formation
-		// leg neither steps nor falls through to wander.
-		if creatureIsEngaged(motion) {
-			return
-		}
-		if s.stepFormationMember(ctx, motion, now) {
-			return
-		}
 	}
 	// Creature::Motion_Initialize (Creature.cpp:1095-1098) via
 	// CreatureGroup::FormationReset(false) (CreatureGroups.cpp:262-278):
@@ -18798,10 +18816,7 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 		path := NewPathGenerator(s, newCreaturePathSource(s, motion))
 		if ok := path.CalculatePath(destX, destY, destZ, false); ok && path.PathType()&pathfindNopath == 0 {
 			if points := path.PathPoints(); len(points) >= 2 {
-				end := points[len(points)-1]
-				heading := float32(math.Atan2(float64(end.Y-fromY), float64(end.X-fromX)))
 				if s.launchCreaturePolySpline(motion, points, walk, 0, facing, hasFacing, speed, now, 0) {
-					motion.MoveHeading = heading
 					motion.WaitUntil = motion.MoveEnds.Add(wait)
 					// WaypointMovementGenerator::StartMove
 					// (WaypointMovementGenerator.cpp:289,327): the node
@@ -18814,20 +18829,18 @@ func (s *Server) stepCreatureMotion(ctx context.Context, motion *creatureMotion,
 			}
 		}
 	}
-	// The leg's travel heading and speed are recorded for the formation slot
-	// predictor (FormationMovementGenerator's relativeAngle and the 1.65s
-	// catchup): the atomic-spline model jumps to the destination at launch,
-	// so the heading would otherwise be lost.
-	motion.MoveHeading = float32(math.Atan2(float64(destY-fromY), float64(destX-fromX)))
 	motion.ScriptMoveExplicitSpeed = 0
 	oldOrientation := motion.Orientation
 	onVehicle := motion.VehicleGUID != 0
 	_, _, _, duration := stampCreatureDirectSpline(motion, destX, destY, destZ, speed, now)
 	s.broadcastMonsterMoveFlagsInInstance(motion.Map, motion.InstanceID, motion.GUID, fromX, fromY, fromZ, destX, destY, destZ, duration, walk, facing, hasFacing, motion.PhaseMask, motion.TransportGUID, false, animTier, false)
 	motion.WaitUntil = motion.MoveEnds.Add(wait)
+	if !hasFacing && (destX != fromX || destY != fromY) {
+		motion.Orientation = normalizeOrientation(float32(math.Atan2(float64(destY-fromY), float64(destX-fromX))))
+	}
 	// The direct leg has no poly launch to ride, so the strip runs
 	// here — same thresholds as launchCreaturePolySpline.
-	turned := hasFacing && unitTurned(oldOrientation, facing)
+	turned := (hasFacing && unitTurned(oldOrientation, facing)) || (!hasFacing && unitTurned(oldOrientation, motion.Orientation))
 	relocated := unitRelocated(fromX, fromY, fromZ, destX, destY, destZ)
 	s.interruptCreatureMovementBasedAuras(motion, turned, relocated, onVehicle)
 	// WaypointMovementGenerator::StartMove
@@ -20246,7 +20259,6 @@ func (s *Server) pruneCreatureMotion(ctx context.Context, now time.Time) {
 				}
 				if _, gone := removedGUIDs[other.FormationLeadGUID]; gone {
 					other.FormationLeadGUID = 0
-					other.FormationActive = false
 				}
 			}
 		}
