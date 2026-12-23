@@ -1416,17 +1416,38 @@ func (s *Server) scheduleGameObjectRespawn(goState *dynamicGameObjectState) {
 	if respawnDelay <= 0 {
 		return
 	}
+	// GameObject::SaveRespawnTime (GameObject.cpp:1237-1252) ->
+	// Map::SaveRespawnTime SPAWN_TYPE_GAMEOBJECT: a spawned-by-default
+	// static spawn persists its respawn time (type-1 row) so a restart
+	// keeps it hidden until due. Runtime summons have no spawn id.
+	if !goState.IsRuntimeSpawn && !goState.NotSpawnedByDefault && goState.LowGUID != 0 {
+		s.saveRespawnRow(context.Background(), spawnTypeGameObject, goState.LowGUID, time.Now().Add(time.Duration(respawnDelay)*time.Second), goState.Map, goState.InstanceID)
+	}
+	s.armGameObjectRespawnTimer(goState, time.Duration(respawnDelay)*time.Second)
+}
+
+// armGameObjectRespawnTimer is the timer half of
+// scheduleGameObjectRespawn, split out so the startup load can arm
+// the remaining time without re-saving the row (the startup arm of
+// Map::SaveRespawnTime, Map.cpp:4478-4484).
+func (s *Server) armGameObjectRespawnTimer(goState *dynamicGameObjectState, delay time.Duration) {
 	mapID, instanceID, guid := goState.Map, goState.InstanceID, goState.GUID
+	staticSpawn := !goState.IsRuntimeSpawn && goState.LowGUID != 0
 	s.objectsMu.Lock()
 	if goState.RespawnTimer != nil {
 		goState.RespawnTimer.Stop()
 	}
-	goState.RespawnTimer = time.AfterFunc(time.Duration(respawnDelay)*time.Second, func() {
+	goState.RespawnTimer = time.AfterFunc(delay, func() {
 		s.objectsMu.Lock()
 		if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil {
 			st.RespawnTimer = nil
 		}
 		s.objectsMu.Unlock()
+		// The respawn info is consumed either way below (respawn or
+		// CheckRespawn drop): DeleteRespawnInfo removes the DB row.
+		if staticSpawn {
+			s.deleteRespawnRow(context.Background(), spawnTypeGameObject, uint32(guid&0x00FFFFFF), mapID, instanceID)
+		}
 		// Map::CheckRespawn (Map.cpp:3040-3044): a respawn coming due
 		// while its spawn group is inactive is dropped without
 		// rescheduling — the GO stays hidden until a group spawn.
@@ -1465,17 +1486,67 @@ func (s *Server) gameObjectRespawnPending(mapID, instanceID uint32, guid uint64)
 	return st != nil && st.RespawnTimer != nil
 }
 
-// cancelGameObjectRespawn is RemoveRespawnTime for one gameobject spawn:
-// the pending respawn timer drops (no DB row exists for gameobjects).
+// cancelGameObjectRespawn is RemoveRespawnTime for one gameobject
+// spawn: the pending respawn timer drops and DeleteRespawnInfo
+// removes its type-1 DB row.
 func (s *Server) cancelGameObjectRespawn(mapID, instanceID uint32, guid uint64) {
 	if s == nil {
 		return
 	}
 	s.objectsMu.Lock()
-	defer s.objectsMu.Unlock()
 	if st := s.gameObjectStateLocked(mapID, instanceID, guid); st != nil && st.RespawnTimer != nil {
 		st.RespawnTimer.Stop()
 		st.RespawnTimer = nil
+	}
+	s.objectsMu.Unlock()
+	s.deleteRespawnRow(context.Background(), spawnTypeGameObject, uint32(guid&0x00FFFFFF), mapID, instanceID)
+}
+
+// loadGameObjectRespawnTimes is the SPAWN_TYPE_GAMEOBJECT half of
+// Map::LoadRespawnTimes (Map.cpp:4497-4525) via the startup arm of
+// SaveRespawnTime: type-1 rows hide their static spawn and arm the
+// remaining time, without re-saving the row. A zero time seeds
+// nothing (the delete arm; the row stays), a past-due row respawns
+// immediately (info consumed, row deleted), and a row whose spawn
+// no longer exists is ignored. Runs beside loadCreatureRespawnTimes
+// at the first world tick.
+func (s *Server) loadGameObjectRespawnTimes(ctx context.Context) {
+	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
+		return
+	}
+	rows, err := s.CharactersStore.DB.QueryContext(ctx, "SELECT spawnId, respawnTime, mapId, instanceId FROM respawn WHERE type = 1 ORDER BY spawnId")
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	now := time.Now()
+	for rows.Next() {
+		var spawnID, respawnTime, mapID, instanceID int64
+		if err := rows.Scan(&spawnID, &respawnTime, &mapID, &instanceID); err != nil || spawnID <= 0 || respawnTime == 0 {
+			continue
+		}
+		var entry int64
+		if err := s.WorldStore.DB.QueryRowContext(ctx, "SELECT id FROM gameobject WHERE guid = ? AND map = ?", spawnID, mapID).Scan(&entry); err != nil || entry <= 0 {
+			continue
+		}
+		at := time.Unix(respawnTime, 0)
+		if !at.After(now) {
+			s.deleteRespawnRow(ctx, spawnTypeGameObject, uint32(spawnID), uint32(mapID), uint32(instanceID))
+			continue
+		}
+		guid := gameObjectGUID(uint32(spawnID), uint32(entry))
+		if s.gameObjectRespawnPending(uint32(mapID), uint32(instanceID), guid) {
+			continue
+		}
+		state := s.gameObjectState(uint32(mapID), uint32(instanceID), guid)
+		if state == nil {
+			state = s.materializeStaticGameObjectState(uint32(mapID), uint32(instanceID), guid)
+		}
+		if state == nil {
+			continue
+		}
+		s.setGameObjectHiddenInInstance(uint32(mapID), uint32(instanceID), guid, true)
+		s.armGameObjectRespawnTimer(state, time.Until(at))
 	}
 }
 

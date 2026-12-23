@@ -2097,7 +2097,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if state.PetGUID == 0 || s.server == nil {
 			return nil
 		}
-		motion := s.server.findCreatureMotion(state.Map, state.InstanceID, state.PetGUID)
+		motion := s.server.findPetMotion(state.Map, state.InstanceID, state.PetGUID)
 		if motion == nil {
 			return nil
 		}
@@ -4719,7 +4719,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		if state.PetGUID == 0 || s.server == nil {
 			return nil
 		}
-		motion := s.server.findCreatureMotion(state.Map, state.InstanceID, state.PetGUID)
+		motion := s.server.findPetMotion(state.Map, state.InstanceID, state.PetGUID)
 		if motion == nil || !motion.IsGuardian {
 			return nil
 		}

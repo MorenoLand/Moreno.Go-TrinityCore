@@ -1416,9 +1416,8 @@ func (s *Server) smartUnitAuraCount(m *creatureMotion, targetGUID uint64, spell 
 // self where the C++ checker does not (0 self-entry live rows; a
 // nearest-self pick would fire unconditionally). The guid leg scans
 // the motion registry by low GUID like smartCreatureGUIDTarget
-// (FindCreatureNear tests guid and entry only, no alive check;
-// C++ prefers an alive one among same-spawn duplicates, Go takes
-// the first in registry order).
+// (FindCreatureNear prefers the first alive same-spawn duplicate,
+// else the first match, SmartScript.cpp:156-168).
 func (s *Server) smartDistanceCreature(motion *creatureMotion, ev *smartScriptEvent) (uint64, bool) {
 	if motion == nil {
 		return 0, false
@@ -1431,8 +1430,13 @@ func (s *Server) smartDistanceCreature(motion *creatureMotion, ev *smartScriptEv
 			if m == nil || uint32(m.GUID&0x00FFFFFF) != dbGuid {
 				continue
 			}
-			target = m
-			break
+			if m.Health > 0 {
+				target = m
+				break
+			}
+			if target == nil {
+				target = m
+			}
 		}
 		s.motionMu.Unlock()
 		if target == nil {
@@ -8715,19 +8719,28 @@ func (s *Server) smartCreatureRangeTargets(motion *creatureMotion, entry uint32,
 func (s *Server) smartCreatureGUIDTarget(motion *creatureMotion, dbGuid, entry uint32) []smartTarget {
 	s.motionMu.Lock()
 	defer s.motionMu.Unlock()
+	var fallback *creatureMotion
 	for _, m := range s.motionMapLocked(motion.Map, motion.InstanceID) {
 		if m == nil {
 			continue
 		}
-		// No alive check here either: FindCreatureNear tests guid and
-		// entry only.
 		if uint32(m.GUID&0x00FFFFFF) != dbGuid {
 			continue
 		}
 		if entry != 0 && m.Entry != entry {
 			continue
 		}
-		return []smartTarget{{guid: m.GUID}}
+		// FindCreatureNear (SmartScript.cpp:156-168) prefers the
+		// first alive same-spawn duplicate, else the first match.
+		if m.Health > 0 {
+			return []smartTarget{{guid: m.GUID}}
+		}
+		if fallback == nil {
+			fallback = m
+		}
+	}
+	if fallback != nil {
+		return []smartTarget{{guid: fallback.GUID}}
 	}
 	return nil
 }

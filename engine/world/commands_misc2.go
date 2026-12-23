@@ -283,25 +283,36 @@ func gpsLinkTagData(arg string) (string, string) {
 	return "", ""
 }
 
-// gpsLiveGameObject mirrors ChatHandler::GetObjectFromPlayerMapByDbGuid:
-// the live dynamic/instance gameobject with this spawn GUID in the GM's
-// map/instance, if any.
+// gpsLiveGameObject mirrors ChatHandler::GetObjectFromPlayerMapByDbGuid
+// (Chat.cpp:487-495): the gameobject with this spawn GUID in the GM's
+// map/instance, if any. C++ reads the map's spawn-id store, which
+// holds every loaded static spawn; Go's dynamic/instance registries
+// only hold touched ones, so an untouched static spawn materializes
+// from its DB row (the same record the use/gossip paths build).
 func (s *session) gpsLiveGameObject(spawnGUID uint32) *dynamicGameObjectState {
 	if s == nil || s.server == nil || s.player == nil {
 		return nil
 	}
 	s.server.objectsMu.RLock()
-	defer s.server.objectsMu.RUnlock()
 	for _, dyn := range s.server.dynamicGameObjects {
 		if dyn != nil && dyn.LowGUID == spawnGUID && dyn.Map == s.player.Map && dyn.InstanceID == s.player.InstanceID {
+			s.server.objectsMu.RUnlock()
 			return dyn
 		}
 	}
 	for _, states := range s.server.instanceGameObjects {
 		for _, dyn := range states {
 			if dyn != nil && dyn.LowGUID == spawnGUID && dyn.Map == s.player.Map && dyn.InstanceID == s.player.InstanceID {
+				s.server.objectsMu.RUnlock()
 				return dyn
 			}
+		}
+	}
+	s.server.objectsMu.RUnlock()
+	if s.server.WorldStore != nil && s.server.WorldStore.DB != nil {
+		var entry int64
+		if err := s.server.WorldStore.DB.QueryRowContext(context.Background(), "SELECT id FROM gameobject WHERE guid = ? AND map = ?", spawnGUID, s.player.Map).Scan(&entry); err == nil && entry > 0 {
+			return s.server.materializeStaticGameObjectState(s.player.Map, s.player.InstanceID, gameObjectGUID(spawnGUID, uint32(entry)))
 		}
 	}
 	return nil

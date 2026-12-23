@@ -3634,6 +3634,41 @@ func (s *Server) findCreatureMotion(mapID, instanceID uint32, guid uint64) *crea
 	return s.findCreatureMotionLocked(mapID, instanceID, guid)
 }
 
+// findCreatureMotionStrict is Map::GetCreature (Map.cpp:4390-4393):
+// the per-type object store Find<Creature> — exact GUID key only
+// (no re-derived high-bits fallback) and never a pet, which C++
+// stores only under <Pet> (Pet.cpp:71). The loose
+// findCreatureMotion remains the GetUnit/GetCreatureOrPetOrVehicle
+// twin.
+func (s *Server) findCreatureMotionStrict(mapID, instanceID uint32, guid uint64) *creatureMotion {
+	if s == nil {
+		return nil
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	motion := s.motionMapLocked(mapID, instanceID)[guid]
+	if motion == nil || motion.Map != mapID || motion.InstanceID != instanceID || motionIsPet(motion) {
+		return nil
+	}
+	return motion
+}
+
+// findPetMotion is Map::GetPet (Map.cpp:4428-4431): Find<Pet> —
+// exact GUID key, pet motions only; a plain creature GUID resolves
+// nil where the loose lookup would return the creature.
+func (s *Server) findPetMotion(mapID, instanceID uint32, guid uint64) *creatureMotion {
+	if s == nil {
+		return nil
+	}
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	motion := s.motionMapLocked(mapID, instanceID)[guid]
+	if motion == nil || motion.Map != mapID || motion.InstanceID != instanceID || !motionIsPet(motion) {
+		return nil
+	}
+	return motion
+}
+
 // findCreatureMotionAnyInstance resolves a motion by (map, guid) across
 // every instance of the map, preferring the base map — for callers that
 // hold only the DB spawn guid (scheduleCreatureRespawn) while the live

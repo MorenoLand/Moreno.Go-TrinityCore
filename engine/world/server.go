@@ -1987,6 +1987,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			if !s.respawnTimesLoaded {
 				s.cleanupExpiredInstanceSaves(ctx)
 				s.loadCreatureRespawnTimes(ctx)
+				s.loadGameObjectRespawnTimes(ctx)
 				s.respawnTimesLoaded = true
 			}
 			s.processCreatureRespawns(ctx, now)

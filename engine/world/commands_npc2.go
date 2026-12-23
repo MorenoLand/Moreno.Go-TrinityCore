@@ -337,16 +337,24 @@ func (s *session) npcLiveCreatureBySpawnGUID(spawnGUID uint32) *creatureMotion {
 	}
 	s.server.motionMu.Lock()
 	defer s.server.motionMu.Unlock()
+	var fallback *creatureMotion
 	for _, motion := range s.server.motionMapLocked(s.player.Map, s.player.InstanceID) {
 		// C++ GetCreatureFromPlayerMapByDbGuid looks up by spawn id; pets
 		// and temp summons have no spawn id and are never found, so a pet
 		// motion whose low GUID bits collide with a spawn guid must not
-		// match (cs_npc triage L10).
+		// match (cs_npc triage L10). Among same-spawn duplicates the
+		// first alive wins, else the first match (Chat.cpp:504-510,
+		// Map::GetCreatureBySpawnId Map.cpp:4395-4407).
 		if motion != nil && !motionIsPet(motion) && !motion.IsTempSummon && uint32(motion.GUID&0x00FFFFFF) == spawnGUID {
-			return motion
+			if motion.Health > 0 {
+				return motion
+			}
+			if fallback == nil {
+				fallback = motion
+			}
 		}
 	}
-	return nil
+	return fallback
 }
 
 // parseNPCMoveType maps stay|random|way to the MovementGeneratorType values

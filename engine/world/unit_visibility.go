@@ -133,20 +133,23 @@ func visibilityNotifyBucketFor(e visibilityDirtyEntry) visibilityNotifyBucket {
 // (expire += max(period, diff), Timer.h:182) does.
 func (s *Server) visibilityNotifyPeriodForMap(mapID uint32) int64 {
 	period := s.Config.VisibilityNotifyPeriodContinents
+	key := "Visibility.Notify.Period.OnContinents"
 	if s.Data != nil {
 		if entry, found, err := s.Data.Map(mapID); err == nil && found {
 			switch entry.InstanceType {
 			case 1, 2:
 				period = s.Config.VisibilityNotifyPeriodInstances
+				key = "Visibility.Notify.Period.InInstances"
 			case 3, 4:
 				period = s.Config.VisibilityNotifyPeriodBGArenas
+				key = "Visibility.Notify.Period.InBGArenas"
 			}
 		}
 	}
-	if period <= 0 {
-		// Zero config (unloaded/test servers) reads as the C++ default;
-		// an explicitly configured 0 is indistinguishable here and
-		// also lands on 1000 instead of every-tick.
+	if period <= 0 && !s.Config.SeenKey(key) {
+		// Zero-value config (unloaded/test servers) reads as the C++
+		// default; an explicitly configured 0/negative period is
+		// unclamped in C++ (World.cpp:1288-1290) and fires every drain.
 		return 1000
 	}
 	return int64(period)

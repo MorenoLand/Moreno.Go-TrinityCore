@@ -454,6 +454,17 @@ func (s *Server) findDynamicSpellObject(guid uint64) *dynamicSpellObjectState {
 	return s.dynamicSpellObjects[guid]
 }
 
+// findDynamicSpellObjectOnMap is Map::GetDynamicObject
+// (Map.cpp:4442-4445): the map's object store only — a dynamic
+// object on another map/instance does not resolve.
+func (s *Server) findDynamicSpellObjectOnMap(mapID, instanceID uint32, guid uint64) *dynamicSpellObjectState {
+	object := s.findDynamicSpellObject(guid)
+	if object == nil || object.Map != mapID || object.InstanceID != instanceID {
+		return nil
+	}
+	return object
+}
+
 // spawnDynamicSpellObject registers the object in the server registry —
 // the _RegisterDynObject analog (Unit.cpp:5153, push_back with duplicates
 // allowed; unique GUIDs give the same coexistence). A zero duration is a

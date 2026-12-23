@@ -80,5 +80,5 @@ func (s *Server) instanceCreatureByGuidData(mapID, instanceID, dataID uint32) *c
 	if guid == 0 {
 		return nil
 	}
-	return s.findCreatureMotion(mapID, instanceID, guid)
+	return s.findCreatureMotionStrict(mapID, instanceID, guid)
 }

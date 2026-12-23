@@ -30,8 +30,8 @@
 // that change visibility, in C++ order (spawn sets active first, despawn
 // sets inactive last). DELTAS: no grid-loaded gate (C++ skips unloaded
 // grids; Go has no grids, so counts are map-wide); GO respawn timers ride
-// the hidden-set + scheduleGameObjectRespawn timer handle (no DB respawn
-// row for gameobjects); no
+// the hidden-set + scheduleGameObjectRespawn timer handle (type-1
+// DB respawn row saved/restored with it); no
 // ApplyNewEvent/instance-spawn-group legs (instance_spawn_groups is a
 // separate boss-state system, untouched here); spawn re-appearance rides the
 // next sweep update rather than an explicit create broadcast.

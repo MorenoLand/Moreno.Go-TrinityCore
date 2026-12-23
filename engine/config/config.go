@@ -811,6 +811,13 @@ func (c *Config) ApplyEnv() {
 
 func (c *Config) Set(key, value string) error { return c.set(key, value) }
 
+// SeenKey reports whether key was present in the loaded config file,
+// distinguishing an explicitly configured zero from an unset default.
+func (c Config) SeenKey(key string) bool {
+	_, ok := c.seenKeys[key]
+	return ok
+}
+
 func (c *Config) ApplyWorkDir(workDir string) {
 	if workDir == "" {
 		return

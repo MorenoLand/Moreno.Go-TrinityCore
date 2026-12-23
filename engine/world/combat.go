@@ -194,8 +194,11 @@ func (s *Server) combatTargetByGUID(ctx context.Context, mapID, instanceID uint3
 	if ctx == nil || ctx.Err() != nil {
 		ctx = context.Background()
 	}
-	// Check if target is an online player (e.g. duel opponent or PvP target)
-	if playerSess := s.findSessionByGUID(guid); playerSess != nil && playerSess.player != nil {
+	// Check if target is an online player (e.g. duel opponent or PvP target).
+	// Map::GetPlayer (Map.cpp:4380-4383) is ObjectAccessor::GetPlayer:
+	// in-world AND on this map/instance — a player who ported away
+	// does not resolve as a combat target here.
+	if playerSess := s.findSessionByGUID(guid); playerSess != nil && playerSess.player != nil && playerSess.player.Map == mapID && playerSess.player.InstanceID == instanceID {
 		reach := playerSess.player.CombatReach
 		if reach <= 0 {
 			reach = 1.5

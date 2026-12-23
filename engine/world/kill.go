@@ -3235,27 +3235,38 @@ func (s *Server) setCreatureRespawnTime(ctx context.Context, motion *creatureMot
 	s.saveCreatureRespawnRow(ctx, dbGUID, at, mapID, instanceID)
 }
 
-// saveCreatureRespawnRow mirrors Map::SaveRespawnInfoDB (Map.cpp:4486,
-// CHAR_REP_RESPAWN): the respawn-table row for one creature (type 0).
-// The row is the restart half of the in-memory record: without it a
-// creature dead at shutdown keeps only its curhealth=0 row, which the
-// motion sweep skips, so it would stay dead forever. Best-effort like
-// the other schedule-path writes; a failed write degrades to the old
-// in-memory-only behavior.
-func (s *Server) saveCreatureRespawnRow(ctx context.Context, guid uint32, at time.Time, mapID, instanceID uint32) {
+// saveRespawnRow mirrors Map::SaveRespawnInfoDB (Map.cpp:4486-4495,
+// CHAR_REP_RESPAWN): REPLACE the respawn-table row for one spawn,
+// type first (SPAWN_TYPE_CREATURE 0 / SPAWN_TYPE_GAMEOBJECT 1), then
+// spawnId, respawnTime, mapId, instanceId. Best-effort like the other
+// schedule-path writes; a failed write degrades to in-memory-only.
+func (s *Server) saveRespawnRow(ctx context.Context, spawnType int, guid uint32, at time.Time, mapID, instanceID uint32) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil || guid == 0 {
 		return
 	}
-	_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_REP_RESPAWN", 0, guid, at.Unix(), mapID, instanceID)
+	_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_REP_RESPAWN", spawnType, guid, at.Unix(), mapID, instanceID)
 }
 
-// deleteCreatureRespawnRow mirrors Map::DeleteRespawnInfoFromDB
-// (Map.cpp:3241, CHAR_DEL_RESPAWN) for one creature row.
-func (s *Server) deleteCreatureRespawnRow(ctx context.Context, guid uint32, mapID, instanceID uint32) {
+// saveCreatureRespawnRow is saveRespawnRow for one creature. The row
+// is the restart half of the in-memory record: without it a creature
+// dead at shutdown keeps only its curhealth=0 row, which the motion
+// sweep skips, so it would stay dead forever.
+func (s *Server) saveCreatureRespawnRow(ctx context.Context, guid uint32, at time.Time, mapID, instanceID uint32) {
+	s.saveRespawnRow(ctx, spawnTypeCreature, guid, at, mapID, instanceID)
+}
+
+// deleteRespawnRow mirrors Map::DeleteRespawnInfoFromDB
+// (Map.cpp:3241-3249, CHAR_DEL_RESPAWN) for one spawn row.
+func (s *Server) deleteRespawnRow(ctx context.Context, spawnType int, guid uint32, mapID, instanceID uint32) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil || guid == 0 {
 		return
 	}
-	_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_RESPAWN", 0, guid, mapID, instanceID)
+	_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_DEL_RESPAWN", spawnType, guid, mapID, instanceID)
+}
+
+// deleteCreatureRespawnRow is deleteRespawnRow for one creature row.
+func (s *Server) deleteCreatureRespawnRow(ctx context.Context, guid uint32, mapID, instanceID uint32) {
+	s.deleteRespawnRow(ctx, spawnTypeCreature, guid, mapID, instanceID)
 }
 
 // insertCreatureRespawnRecord mirrors Map::AddRespawnInfo (Map.cpp:3153)
@@ -3447,10 +3458,15 @@ func (s *Server) cleanupExpiredInstanceSaves(ctx context.Context) {
 // player corpses only), so the corpse is already gone and
 // buildNearbyCreatureUpdates skips the spawn via creatureCorpseRemoved
 // until At. Rows for spawns that no longer exist are ignored like
-// C++'s spawn-exists check, and a row already covered by a live
-// in-memory record is left alone (C++ startup duplicate skips).
-// Past-due rows revive on the next tick, matching C++ loading a past
-// respawnTime.
+// C++'s spawn-exists check. A stored respawnTime of 0 routes
+// through Map::SaveRespawnTime's delete arm (Map.cpp:4463-4468):
+// no record is seeded (RemoveRespawnTime with no live info and
+// alwaysDeleteFromDB=false leaves the row itself in place). A row
+// duplicating a live record follows AddRespawnInfo (Map.cpp:
+// 3163-3170): an earlier-or-equal loaded time replaces the record
+// (DeleteRespawnInfo deletes the DB row and the startup arm does
+// not re-save it), a later one is dropped. Past-due rows revive on
+// the next tick, matching C++ loading a past respawnTime.
 func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil || s.WorldStore == nil || s.WorldStore.DB == nil {
 		return
@@ -3462,7 +3478,7 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 	defer rows.Close()
 	for rows.Next() {
 		var spawnID, respawnTime, mapID, instanceID int64
-		if err := rows.Scan(&spawnID, &respawnTime, &mapID, &instanceID); err != nil || spawnID <= 0 {
+		if err := rows.Scan(&spawnID, &respawnTime, &mapID, &instanceID); err != nil || spawnID <= 0 || respawnTime == 0 {
 			continue
 		}
 		var entry int64
@@ -3487,11 +3503,13 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 			CorpseRemoved: true, CorpseDelay: s.creatureCorpseDelaySeconds(ctx, uint32(entry)), RespawnDelay: uint32(seconds),
 		}
 		s.motionMu.Lock()
+		replaced := false
 		if rec.InstanceID == 0 {
 			if s.creatureRespawns == nil {
 				s.creatureRespawns = make(map[uint32]creatureRespawn)
 			}
-			if _, ok := s.creatureRespawns[rec.GUID]; !ok {
+			if existing, ok := s.creatureRespawns[rec.GUID]; !ok || !rec.At.After(existing.At) {
+				replaced = ok
 				s.creatureRespawns[rec.GUID] = rec
 			}
 		} else {
@@ -3502,11 +3520,15 @@ func (s *Server) loadCreatureRespawnTimes(ctx context.Context) {
 			if s.instanceCreatureRespawns[key] == nil {
 				s.instanceCreatureRespawns[key] = make(map[uint32]creatureRespawn)
 			}
-			if _, ok := s.instanceCreatureRespawns[key][rec.GUID]; !ok {
+			if existing, ok := s.instanceCreatureRespawns[key][rec.GUID]; !ok || !rec.At.After(existing.At) {
+				replaced = ok
 				s.instanceCreatureRespawns[key][rec.GUID] = rec
 			}
 		}
 		s.motionMu.Unlock()
+		if replaced {
+			s.deleteCreatureRespawnRow(ctx, rec.GUID, rec.Map, rec.InstanceID)
+		}
 	}
 }
 

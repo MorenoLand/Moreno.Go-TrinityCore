@@ -3958,6 +3958,33 @@ func (s *Server) deleteBGStateIfNoHolders(mapID uint32, exclude *session) {
 	if s.bgOfflineHoldersLive(mapID, time.Now()) {
 		return
 	}
+	// BattlegroundMap::RemoveAllPlayers (Map.cpp:4371-4379) at
+	// DestroyInstance: every player still physically on the map —
+	// bystander/GM included, slot holders or not — teleports to
+	// their battleground entry point, far-teleporting players are
+	// skipped, and HavePlayers blocks destruction while anyone
+	// remains. Occupants here are non-holders (holders returned
+	// above); defer deletion while one cannot be moved.
+	s.sessionsMu.RLock()
+	var occupants []*session
+	for sess := range s.sessions {
+		if sess == nil || sess == exclude || sess.player == nil || sess.player.Map != mapID {
+			continue
+		}
+		if sess.worldReady.Load() || sess.farTeleportPending {
+			occupants = append(occupants, sess)
+		}
+	}
+	s.sessionsMu.RUnlock()
+	for _, sess := range occupants {
+		if sess.farTeleportPending {
+			return
+		}
+		sess.teleportToBGEntryPoint()
+		if sess.player != nil && sess.player.Map == mapID && !sess.farTeleportPending {
+			return
+		}
+	}
 	s.deleteBGMapState(mapID)
 }
 
@@ -4200,7 +4227,10 @@ func (s *Server) updateBattlegroundWaitLeave(ctx context.Context, now time.Time)
 	s.sessionsMu.RLock()
 	stayers := make([]*session, 0)
 	for sess := range s.sessions {
-		if sess == nil || !sess.worldReady.Load() || sess.player == nil || sess.bgData.InstanceID == 0 {
+		// BattlegroundMap::RemoveAllPlayers (Map.cpp:4371-4379) skips
+		// IsBeingTeleportedFar players; a far-pending stayer is left
+		// to its own port and revisited by a later sweep.
+		if sess == nil || !sess.worldReady.Load() || sess.player == nil || sess.bgData.InstanceID == 0 || sess.farTeleportPending {
 			continue
 		}
 		for i := range sess.bgQueues {

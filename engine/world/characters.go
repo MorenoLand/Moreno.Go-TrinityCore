@@ -2134,6 +2134,14 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 			s.server.addOrSetPlayerToCorrectBGGroup(s)
 		}
 	}
+	// BattlegroundMap::AddPlayerToMap (Map.cpp:4347-4358) resets
+	// m_InstanceValid unconditionally before Map::AddPlayerToMap:
+	// battleground maps do not homebind. The ack tail's
+	// instance_template-gated reset below cannot cover a BG map
+	// carrying a custom template row or nil stores.
+	if teleIsBattlegroundOrArena(mapEntry) {
+		s.instanceValid = true
+	}
 	s.markVisiblePlayers(attachedPlayerGUIDs)
 	s.server.broadcastPlayerCreate(state, s)
 	if mapTransports, err := s.server.buildMapTransportUpdates(state, state.TransportGUID); err != nil {
@@ -5377,6 +5385,13 @@ func (s *session) removePlayerFromMapNotify(ctx context.Context) {
 		return
 	}
 	mapID, instanceID := s.player.Map, s.player.InstanceID
+	// BattlegroundMap::RemovePlayerFromMap (Map.cpp:4360-4365) is the
+	// base removal plus this debug line naming the bg instance.
+	if s.server.Data != nil {
+		if entry, found, err := s.server.Data.Map(mapID); err == nil && found && teleIsBattlegroundOrArena(entry) {
+			s.debug("MAP: Removing player from bg before relocating to another map", "player", s.player.Name, "bg", instanceID, "map", entry.MapName)
+		}
+	}
 	s.fireInstancePlayerLeave(ctx, mapID, instanceID)
 	s.server.handleWGPlayerLeave(s)
 	s.updateAreaDependentAuras(ctx, 0, 0)
