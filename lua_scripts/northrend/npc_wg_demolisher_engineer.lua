@@ -75,10 +75,9 @@ end
 -- (triggered creature-on-player cast; the creature CastSpell bridge
 -- honors the flag), then the control-arms
 -- activation on the nearest control arms within 30y (triggered).
--- The menu is already cleared server-side before the hook fires
--- (gossip.go), matching CloseGossipMenuFor. CanBuild is re-checked
--- per C++. The action arrives directly as arg 5.
+-- CanBuild is re-checked per C++. The action arrives directly as arg 5.
 local function engineerGossipSelect(event, player, creature, sender, action, code, listID)
+    player:GossipComplete()
     if not canBuild(creature, player) then
         return
     end
@@ -93,8 +92,6 @@ local function engineerGossipSelect(event, player, creature, sender, action, cod
         else
             creature:CastSpell(player, SPELL_BUILD_SIEGE_VEHICLE_FORCE_HORDE, true)
         end
-    else
-        return
     end
     local controlArms = creature:FindNearestCreature(NPC_WINTERGRASP_CONTROL_ARMS, 30, true)
     if controlArms then
@@ -106,8 +103,3 @@ for _, entry in ipairs({NPC_GOBLIN_MECHANIC, NPC_GNOMISH_ENGINEER}) do
     RegisterCreatureGossipEvent(entry, 1, engineerGossipHello)
     RegisterCreatureGossipEvent(entry, 2, engineerGossipSelect)
 end
-
--- Note: 49899 carries a second spell_script_names row
--- (spell_wintergrasp_activate_robotic_arms, loaded from another C++
--- file, not this unit); the cast above fires whichever handler the
--- Go loader registered for it.

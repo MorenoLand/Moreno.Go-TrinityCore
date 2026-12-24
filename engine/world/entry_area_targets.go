@@ -51,8 +51,8 @@ func isEntryAreaSpell(spell wotlk.Spell) bool {
 // test (2D distance within radius and |dz| within radius), then
 // WorldObjectSpellTargetCheck::operator() (Spell.cpp:8316). TARGET_CHECK_ENTRY
 // has no faction case in the switch, so only the CheckTarget terms apply:
-// alive (unless the spell allows dead targets, SpellInfo.cpp:1715) and not
-// combat-disabled — plus each selecting effect's own ImplicitTargetConditions
+// alive (unless the spell allows dead targets, SpellInfo.cpp:1715), with no
+// unit-flag gate (:1722) — plus each selecting effect's own ImplicitTargetConditions
 // on its own leg: the selecting slot is A when A is 7/8, else B when B is
 // 7/8 and A did not consume the effect's processed slot (Spell.cpp:866-900,
 // the GO 51/52 rule), and each leg centers on its own reference (SRC =
@@ -192,9 +192,6 @@ func (s *session) spellEntryAreaTargetsWithCenters(ctx context.Context, spell wo
 				return
 			}
 			if c.health == 0 && !allowDead {
-				return
-			}
-			if spellTargetUnitBlocked(spell, c.unitFlags, c.flagsExtra, false) {
 				return
 			}
 			spawnLow := uint32(0)

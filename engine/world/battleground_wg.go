@@ -1129,75 +1129,6 @@ func (s *Server) EndWGBattle(endByTimer bool) {
 	})
 }
 
-// CanBuildVehicle validates whether a player can construct the requested vehicle.
-// Reference: zone_wintergrasp.cpp:134-194 (npc_wg_demolisher_engineerAI::CanBuild / OnGossipHello).
-func (wg *wgBattlegroundState) CanBuildVehicle(playerTeam uint32, rank uint32, vehicleEntry uint32) (bool, string) {
-	if !wg.IsActive {
-		return false, "Vehicles can only be constructed during wartime."
-	}
-
-	// Rank check
-	switch vehicleEntry {
-	case WGCreatureCatapult:
-		if rank != WGSpellCorporal && rank != WGSpellLieutenant {
-			return false, "Requires rank of Corporal or higher."
-		}
-	case WGCreatureDemolisher, WGCreatureSiegeEngineAlliance, WGCreatureSiegeEngineHorde:
-		if rank != WGSpellLieutenant {
-			return false, "Requires rank of First Lieutenant."
-		}
-	default:
-		return false, "Unknown vehicle type."
-	}
-
-	// Capacity check
-	if playerTeam == WGTeamAlliance {
-		if wg.VehiclesAlliance >= wg.MaxVehiclesAlliance {
-			return false, "Alliance vehicle limit reached."
-		}
-	} else {
-		if wg.VehiclesHorde >= wg.MaxVehiclesHorde {
-			return false, "Horde vehicle limit reached."
-		}
-	}
-
-	return true, ""
-}
-
-// SpawnVehicle tracks a created vehicle.
-// Reference: BattlefieldWG::OnCreatureCreate (BattlefieldWG.cpp:837-891).
-func (s *Server) SpawnWGVehicle(vehicleGUID uint64, vehicleEntry uint32, playerTeam uint32) bool {
-	wg := s.getOrCreateWGState()
-	wg.mu.Lock()
-	defer wg.mu.Unlock()
-
-	if playerTeam == WGTeamAlliance {
-		if wg.VehiclesAlliance >= wg.MaxVehiclesAlliance {
-			return false
-		}
-		wg.VehiclesAlliance++
-		wg.Vehicles[vehicleGUID] = playerTeam
-		s.updateWGWorldState(WGWorldStateVehicleA, wg.VehiclesAlliance)
-	} else {
-		if wg.VehiclesHorde >= wg.MaxVehiclesHorde {
-			return false
-		}
-		wg.VehiclesHorde++
-		wg.Vehicles[vehicleGUID] = playerTeam
-		s.updateWGWorldState(WGWorldStateVehicleH, wg.VehiclesHorde)
-	}
-	return true
-}
-
-// DestroyVehicle unregisters a destroyed or despawned vehicle.
-// Reference: BattlefieldWG::OnUnitDeath / FindAndRemoveVehicleFromList (BattlefieldWG.cpp:980-1005).
-func (s *Server) DestroyWGVehicle(vehicleGUID uint64) bool {
-	wg := s.getOrCreateWGState()
-	wg.mu.Lock()
-	defer wg.mu.Unlock()
-	return s.destroyWGVehicleLocked(wg, vehicleGUID)
-}
-
 // destroyWGVehicleLocked is the FindAndRemoveVehicleFromList core
 // (BattlefieldWG.cpp:980-997): drop the vehicle from the per-team list
 // and step the matching worldstate count. Caller holds wg.mu.
@@ -1208,17 +1139,14 @@ func (s *Server) destroyWGVehicleLocked(wg *wgBattlegroundState, vehicleGUID uin
 	}
 	delete(wg.Vehicles, vehicleGUID)
 
-	if team == WGTeamAlliance {
-		if wg.VehiclesAlliance > 0 {
-			wg.VehiclesAlliance--
-		}
-		s.updateWGWorldState(WGWorldStateVehicleA, wg.VehiclesAlliance)
-	} else {
-		if wg.VehiclesHorde > 0 {
-			wg.VehiclesHorde--
-		}
-		s.updateWGWorldState(WGWorldStateVehicleH, wg.VehiclesHorde)
+	count := &wg.VehiclesAlliance
+	if team == WGTeamHorde {
+		count = &wg.VehiclesHorde
 	}
+	if *count > 0 {
+		*count--
+	}
+	s.updateWGVehicleCount(wg)
 	return true
 }
 

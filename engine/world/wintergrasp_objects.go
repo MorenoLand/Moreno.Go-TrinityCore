@@ -539,16 +539,13 @@ func (s *Server) giveWGGraveyard(wg *wgBattlegroundState, gy uint8, team uint32)
 	}
 }
 
-// updateWGCounterVehicle is BattlefieldWG::UpdateCounterVehicle and UpdateVehicleCountWG (BattlefieldWG.cpp:630-650, 1292-1299). Caller holds wg.mu.
+// updateWGCounterVehicle is BattlefieldWG::UpdateCounterVehicle (BattlefieldWG.cpp:630-650). Caller holds wg.mu.
 func (s *Server) updateWGCounterVehicle(wg *wgBattlegroundState, init bool) {
 	if init {
 		wg.VehiclesAlliance, wg.VehiclesHorde = 0, 0
 	}
 	wg.updateVehicleLimits()
-	s.updateWGWorldState(WGWorldStateVehicleH, wg.VehiclesHorde)
-	s.updateWGWorldState(WGWorldStateMaxVehicleH, wg.MaxVehiclesHorde)
-	s.updateWGWorldState(WGWorldStateVehicleA, wg.VehiclesAlliance)
-	s.updateWGWorldState(WGWorldStateMaxVehicleA, wg.MaxVehiclesAlliance)
+	s.updateWGVehicleCount(wg)
 }
 
 // updateWGCapturePoints is the capture point leg of Battlefield::Update (Battlefield.cpp:187-189). Call without wg.mu.

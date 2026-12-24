@@ -450,10 +450,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 	}
 	allowDead := spellAllowsDeadTarget(spell)
 	seen := map[uint64]struct{}{wireGUID: {}, motion.GUID: {}}
-	matched := func(isPlayer bool, x, y, z, reach float32, unitFlags, flagsExtra uint32, health uint32, entry uint32, spawnLow uint32) bool {
-		if spellTargetUnitBlocked(spell, unitFlags, flagsExtra, false) {
-			return false
-		}
+	matched := func(isPlayer bool, x, y, z, reach float32, health uint32, entry uint32, spawnLow uint32) bool {
 		if health == 0 && !allowDead {
 			return false
 		}
@@ -494,7 +491,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 		if _, dup := seen[targetSession.playerGUID]; dup {
 			continue
 		}
-		if !matched(true, p.X, p.Y, p.Z, playerCombatReachOrDefault(p.CombatReach), p.UnitFlags, 0, p.Health, 0, 0) {
+		if !matched(true, p.X, p.Y, p.Z, playerCombatReachOrDefault(p.CombatReach), p.Health, 0, 0) {
 			continue
 		}
 		seen[targetSession.playerGUID] = struct{}{}
@@ -521,7 +518,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 		if _, dup := seen[cand.GUID]; dup {
 			continue
 		}
-		if !matched(false, cand.X, cand.Y, cand.Z, cand.CombatReach, cand.UnitFlags, cand.FlagsExtra, cand.Health, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
+		if !matched(false, cand.X, cand.Y, cand.Z, cand.CombatReach, cand.Health, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
 			continue
 		}
 		seen[cand.GUID] = struct{}{}
@@ -553,14 +550,14 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 			}
 		}
 		for _, center := range scanCenters {
-			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.faction, 0), COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(center[0]-maxRadius-unitSearchMargin), float64(center[0]+maxRadius+unitSearchMargin), float64(center[1]-maxRadius-unitSearchMargin), float64(center[1]+maxRadius+unitSearchMargin))
+			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, c.curhealth FROM creature AS c WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, motion.Map, float64(center[0]-maxRadius-unitSearchMargin), float64(center[0]+maxRadius+unitSearchMargin), float64(center[1]-maxRadius-unitSearchMargin), float64(center[1]+maxRadius+unitSearchMargin))
 			if err != nil {
 				continue
 			}
 			for rows.Next() {
-				var low, entry, mapID, faction, unitFlags, flagsExtra, health int64
+				var low, entry, mapID, health int64
 				var x, y, z float64
-				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &faction, &unitFlags, &flagsExtra, &health) != nil {
+				if rows.Scan(&low, &entry, &mapID, &x, &y, &z, &health) != nil {
 					continue
 				}
 				guid := creatureWorldGUID(uint32(low), uint32(entry))
@@ -573,7 +570,7 @@ func (s *Server) creatureAIAreaEntryTargetsWithCenters(ctx context.Context, moti
 				if uint32(mapID) != motion.Map {
 					continue
 				}
-				if !matched(false, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach, uint32(unitFlags), uint32(flagsExtra), uint32(health), uint32(entry), uint32(low)) {
+				if !matched(false, float32(x), float32(y), float32(z), s.loadCreatureStats(ctx, uint32(entry)).CombatReach, uint32(health), uint32(entry), uint32(low)) {
 					continue
 				}
 				seen[guid] = struct{}{}

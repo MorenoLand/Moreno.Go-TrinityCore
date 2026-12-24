@@ -682,8 +682,7 @@ func (s *Server) creatureEntryNearbyObjectRange(m *creatureMotion, spell wotlk.S
 // precedent), and gameobjects (runtime + static rows). The ENTRY faction
 // switch has no case (Spell.cpp:8316), so only the CheckTarget terms gate
 // units: alive unless the spell allows dead targets (SpellInfo.cpp:1715),
-// not combat-disabled (spellTargetUnitBlocked, assist=false like the
-// session twin); corpses have no Go model and never match. With no
+// with no unit-flag gate (:1722); corpses have no Go model and never match. With no
 // conditions for this effect and RequiresSpellFocus set, the focus
 // object's position is used (Spell.cpp:1085). No match returns false.
 func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatureMotion, spell wotlk.Spell, effIndex int) (float32, float32, float32, bool) {
@@ -736,9 +735,6 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 			if p.Health == 0 && !allowDead {
 				continue
 			}
-			if spellTargetUnitBlocked(spell, p.UnitFlags, 0, false) {
-				continue
-			}
 			if !implicitEntryConditionsMet(condRows, true, 0, 0) {
 				continue
 			}
@@ -765,22 +761,19 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 			if cand.Health == 0 && !allowDead {
 				continue
 			}
-			if spellTargetUnitBlocked(spell, cand.UnitFlags, cand.FlagsExtra, false) {
-				continue
-			}
 			if !implicitEntryConditionsMet(condRows, false, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
 				continue
 			}
 			consider(cand.X, cand.Y, cand.Z, cand.CombatReach)
 		}
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
-			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
+			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, c.curhealth FROM creature AS c WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
 			if err == nil {
 				defer rows.Close()
 				for rows.Next() {
-					var low, entry, rowMap, unitFlags, flagsExtra, health int64
+					var low, entry, rowMap, health int64
 					var x, y, z float64
-					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &unitFlags, &flagsExtra, &health) != nil {
+					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &health) != nil {
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
@@ -791,9 +784,6 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 						continue
 					}
 					if health <= 0 && !allowDead {
-						continue
-					}
-					if spellTargetUnitBlocked(spell, uint32(unitFlags), uint32(flagsExtra), false) {
 						continue
 					}
 					if !implicitEntryConditionsMet(condRows, false, uint32(entry), uint32(low)) {
@@ -829,7 +819,7 @@ func (s *Server) creatureEntryNearbyDestPosition(ctx context.Context, m *creatur
 // cannot carry). The faction switch in WorldObjectSpellTargetCheck
 // (Spell.cpp:8316) has no TARGET_CHECK_ENTRY case, so only the CheckTarget
 // terms apply: alive unless the spell allows dead targets
-// (SpellInfo.cpp:1715), not combat-disabled. There is no focus fallback
+// (SpellInfo.cpp:1715), no unit-flag gate (:1722). There is no focus fallback
 // for UNIT (the Spell.cpp:1065 emergency case covers GOBJ and DEST only).
 // Candidates are player sessions, creature motions (the caster motion
 // itself included — C++ visits the caster's own grid cell, as in the 46
@@ -886,9 +876,6 @@ func (s *Server) creatureEntryNearbyTarget(ctx context.Context, m *creatureMotio
 			if p.Health == 0 && !allowDead {
 				continue
 			}
-			if spellTargetUnitBlocked(spell, p.UnitFlags, 0, false) {
-				continue
-			}
 			if !implicitEntryConditionsMet(condRows, true, 0, 0) {
 				continue
 			}
@@ -915,22 +902,19 @@ func (s *Server) creatureEntryNearbyTarget(ctx context.Context, m *creatureMotio
 			if cand.Health == 0 && !allowDead {
 				continue
 			}
-			if spellTargetUnitBlocked(spell, cand.UnitFlags, cand.FlagsExtra, false) {
-				continue
-			}
 			if !implicitEntryConditionsMet(condRows, false, cand.Entry, uint32(cand.GUID&0xFFFFFF)) {
 				continue
 			}
 			consider(cand.GUID, cand.X, cand.Y, cand.Z, cand.CombatReach)
 		}
 		if s.WorldStore != nil && s.WorldStore.DB != nil {
-			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, COALESCE(t.unit_flags, 0), COALESCE(t.flags_extra, 0), c.curhealth FROM creature AS c JOIN creature_template AS t ON t.entry = c.id WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
+			rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT c.guid, c.id, c.map, c.position_x, c.position_y, c.position_z, c.curhealth FROM creature AS c WHERE c.map = ? AND c.position_x BETWEEN ? AND ? AND c.position_y BETWEEN ? AND ?`, m.Map, float64(m.X)-maxRange, float64(m.X)+maxRange, float64(m.Y)-maxRange, float64(m.Y)+maxRange)
 			if err == nil {
 				defer rows.Close()
 				for rows.Next() {
-					var low, entry, rowMap, unitFlags, flagsExtra, health int64
+					var low, entry, rowMap, health int64
 					var x, y, z float64
-					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &unitFlags, &flagsExtra, &health) != nil {
+					if rows.Scan(&low, &entry, &rowMap, &x, &y, &z, &health) != nil {
 						continue
 					}
 					guid := creatureWorldGUID(uint32(low), uint32(entry))
@@ -941,9 +925,6 @@ func (s *Server) creatureEntryNearbyTarget(ctx context.Context, m *creatureMotio
 						continue
 					}
 					if health <= 0 && !allowDead {
-						continue
-					}
-					if spellTargetUnitBlocked(spell, uint32(unitFlags), uint32(flagsExtra), false) {
 						continue
 					}
 					if !implicitEntryConditionsMet(condRows, false, uint32(entry), uint32(low)) {

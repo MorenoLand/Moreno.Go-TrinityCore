@@ -689,6 +689,7 @@ func (s *session) luaPlayer() *scripting.Object {
 		defer wg.mu.Unlock()
 		return []any{wg.VehiclesHorde, wg.MaxVehiclesHorde, wg.VehiclesAlliance, wg.MaxVehiclesAlliance}, nil
 	}
+	s.addWintergraspLuaMethods(methods)
 	// SetFactionForRace is Player::SetFactionForRace (Player.cpp:6636):
 	// m_team + UNIT_FIELD_FACTIONTEMPLATE from the GIVEN race's
 	// ChrRaces row (0 when the row is missing). Go stores the race

@@ -75,6 +75,23 @@ for _, entry in ipairs({NPC_WG_SPIRIT_GUIDE_HORDE, NPC_WG_SPIRIT_GUIDE_ALLIANCE}
     RegisterCreatureEvent(entry, 4, spiritGuideCancel)
 end
 
--- Unmodeled: OnGossipHello / OnGossipSelect (Battlefield graveyard
--- vector + WorldSafeLocs teleport via sBattlefieldMgr) — no
--- battlefield bridge, same documented-only class as wg_queue gossip.
+-- C++ OnGossipHello: one option per graveyard the player's team holds.
+local function spiritGuideHello(event, player, creature)
+    player:GossipAddQuests(creature)
+    local graveyards = {player:GetWGGraveyards()}
+    for i = 1, #graveyards, 2 do
+        player:GossipMenuAddItem(0, graveyards[i + 1], 1, 1000 + graveyards[i])
+    end
+    player:GossipSendMenu(player:GetGossipTextId(creature), creature)
+end
+
+-- C++ OnGossipSelect: teleport to the chosen graveyard.
+local function spiritGuideSelect(event, player, creature, sender, action)
+    player:GossipComplete()
+    player:TeleportToWGGraveyard(action - 1000)
+end
+
+for _, entry in ipairs({NPC_WG_SPIRIT_GUIDE_HORDE, NPC_WG_SPIRIT_GUIDE_ALLIANCE}) do
+    RegisterCreatureGossipEvent(entry, 1, spiritGuideHello)
+    RegisterCreatureGossipEvent(entry, 2, spiritGuideSelect)
+end

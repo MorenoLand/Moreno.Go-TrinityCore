@@ -389,7 +389,7 @@ func (s *session) spellEntryNearbyDestPosition(ctx context.Context, spell wotlk.
 	}
 	if allowPlayers || allowCreatures {
 		// Unit candidates carry the 38 check terms: alive (unless the spell
-		// allows dead targets, SpellInfo.cpp:1715), not combat-disabled; the
+		// allows dead targets, SpellInfo.cpp:1715), no unit-flag gate (:1722); the
 		// faction switch has no TARGET_CHECK_ENTRY case (Spell.cpp:8316).
 		s.friendlyScanCandidates(ctx, s.player.X, s.player.Y, float32(maxRange), spell, func(c friendlyCandidate) {
 			if c.mapID != s.player.Map || c.instanceID != s.player.InstanceID {
@@ -402,9 +402,6 @@ func (s *session) spellEntryNearbyDestPosition(ctx context.Context, spell wotlk.
 				return
 			}
 			if c.health == 0 && !allowDead {
-				return
-			}
-			if spellTargetUnitBlocked(spell, c.unitFlags, c.flagsExtra, false) {
 				return
 			}
 			spawnLow := uint32(0)

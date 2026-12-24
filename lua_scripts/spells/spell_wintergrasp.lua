@@ -53,8 +53,7 @@ local SPELL_RIDE_WG_VEHICLE = 60968 -- zone_wintergrasp.cpp:61
 -- SPELL_EFFECT_SCRIPT_EFFECT — the hit player casts Ride WG
 -- Vehicle (60968) on the caster, non-triggered. ev5 fires once
 -- per (effect, live hit target) from the creature cast path
--- (xevozzSummonPlayers precedent). DORMANT: Go never casts
--- 61178 (WGSpellGrabPassenger unused) and no Spell.dbc.
+-- (xevozzSummonPlayers precedent); a new war vehicle casts it on its builder.
 local function wgGrabPassenger(event, spell, hitTarget, effectIndex)
     if effectIndex ~= 0 or hitTarget == nil then
         return
@@ -85,8 +84,7 @@ local SPELL_BUILD_SIEGE_VEHICLE_FORCE_HORDE = 61409 -- zone_wintergrasp.cpp:56
 -- battleground_wg.go WGSpellBuild*Force constants (56663/56575/56661/
 -- 61408) — those are the effect-value build spells, each one off from
 -- its force spell; the handler casts GetEffectValue(), not a constant.
--- DORMANT: no Spell.dbc; the only cast site (demolisher-engineer
--- gossip DoCast, zone_wintergrasp.cpp:161-168) is unported in Go.
+-- 49899 (Activate Robotic Arms) shares the handler on the control arms.
 local function wgForceBuilding(event, spell, hitTarget, effectIndex)
     if effectIndex ~= 0 or hitTarget == nil then
         return
@@ -98,3 +96,4 @@ RegisterSpellEvent(SPELL_BUILD_CATAPULT_FORCE, 5, wgForceBuilding)
 RegisterSpellEvent(SPELL_BUILD_DEMOLISHER_FORCE, 5, wgForceBuilding)
 RegisterSpellEvent(SPELL_BUILD_SIEGE_VEHICLE_FORCE_ALLIANCE, 5, wgForceBuilding)
 RegisterSpellEvent(SPELL_BUILD_SIEGE_VEHICLE_FORCE_HORDE, 5, wgForceBuilding)
+RegisterSpellEvent(49899, 5, wgForceBuilding)

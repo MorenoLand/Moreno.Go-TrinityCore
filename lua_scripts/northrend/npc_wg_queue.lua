@@ -40,6 +40,11 @@ local NPC_WG_QUEUE_SILVERMOON = 35612
 
 local SPELL_FROST_ARMOR = 12544
 
+local WG_NPCQUEUE_TEXTOPTION_JOIN = 20077
+local WG_QUEUE_WINDOW = 15 * 60
+local WG_TEXTS_HORDE = {peace = 14775, queue = 14790, war = 14777}
+local WG_TEXTS_ALLIANCE = {peace = 14782, queue = 14791, war = 14781}
+
 -- GUID-keyed CreateLuaEvent timers (C++ Reset seeds the timer at
 -- 0; spawn/reset-started here with cancel-first idempotence —
 -- the cthun precedent — since a battle-mage's Reset is the
@@ -96,7 +101,28 @@ for _, entry in ipairs({NPC_WG_QUEUE_ALLIANCE, NPC_WG_QUEUE_HORDE, NPC_WG_QUEUE_
     RegisterCreatureEvent(entry, 4, wgQueueCancel)
 end
 
--- Unmodeled: OnGossipHello / OnGossipSelect (quest menu +
--- battlefield queue: IsWarTime / GetTimer / InvitePlayerToWar /
--- InvitePlayerToQueue via sBattlefieldMgr) — no battlefield
--- bridge. JustEngagedWith is empty in C++.
+-- C++ OnGossipHello: the join option shows in wartime and in the
+-- last 15 minutes before a battle; the text depends on the owner.
+local function wgQueueHello(event, player, creature)
+    player:GossipAddQuests(creature)
+    local war, timer = player:GetWGBattleTimer()
+    local texts = player:GetWGDefenderTeam() == 1 and WG_TEXTS_HORDE or WG_TEXTS_ALLIANCE
+    if not war then
+        player:SendWGQueueTimer()
+    end
+    if war or timer < WG_QUEUE_WINDOW then
+        player:GossipMenuAddItem(0, player:GetTrinityString(WG_NPCQUEUE_TEXTOPTION_JOIN), 1, 1000)
+    end
+    player:GossipSendMenu(war and texts.war or timer < WG_QUEUE_WINDOW and texts.queue or texts.peace, creature)
+end
+
+-- C++ OnGossipSelect: war invitation in wartime, queue invitation in the last 15 minutes.
+local function wgQueueSelect(event, player, creature)
+    player:GossipComplete()
+    player:InviteToWG()
+end
+
+for _, entry in ipairs({NPC_WG_QUEUE_ALLIANCE, NPC_WG_QUEUE_HORDE, NPC_WG_QUEUE_IRONFORGE, NPC_WG_QUEUE_EXODAR, NPC_WG_QUEUE_ORGRIMMAR, NPC_WG_QUEUE_SHATTRATH_A, NPC_WG_QUEUE_SHATTRATH_H, NPC_WG_QUEUE_UNDERCITY, NPC_WG_QUEUE_STORMWIND, NPC_WG_QUEUE_DARNASSUS, NPC_WG_QUEUE_THUNDERBLUFF, NPC_WG_QUEUE_SILVERMOON}) do
+    RegisterCreatureGossipEvent(entry, 1, wgQueueHello)
+    RegisterCreatureGossipEvent(entry, 2, wgQueueSelect)
+end

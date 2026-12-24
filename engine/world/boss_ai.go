@@ -11667,6 +11667,9 @@ func (s *Server) serverApplyAuraToCreatureTarget(ctx context.Context, m *creatur
 				// when this cast adds the bit.
 				newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 				existing.EffectMask |= spellEffectMask(spell, eff)
+				if laterAuraPeriodNeedsTimer(existing, eff.AuraPeriod) {
+					s.scheduleCreaturePeriodicTickLockedInitial(existing, eff.AuraPeriod, periodicTickInitialDelay(spell, eff.AuraPeriod))
+				}
 				s.auraMu.Unlock()
 				s.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
 				if newEffectBit {

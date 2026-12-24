@@ -26848,18 +26848,23 @@ func secondaryPeriodicTickShadows(tickSpell wotlk.Spell, tickKnown bool, aura *a
 			break
 		}
 	}
+	var period uint32
+	if primaryIndex >= 0 {
+		period = tickSpell.Effects[primaryIndex].AuraPeriod
+	}
 	var shadows []*activeAura
 	for i, eff := range tickSpell.Effects {
-		if i == primaryIndex || eff.Effect == 0 || eff.Aura == 0 || eff.AuraPeriod == 0 {
+		if i == primaryIndex || eff.Effect == 0 || eff.Aura == 0 || eff.AuraPeriod == 0 || aura.EffectMask&(1<<uint(i)) == 0 {
 			continue
 		}
-		if eff.AuraPeriod != aura.PeriodMs {
-			continue
+		if period == 0 {
+			period = eff.AuraPeriod
 		}
-		if aura.EffectMask&(1<<uint(i)) == 0 {
+		if eff.AuraPeriod != period {
 			continue
 		}
 		shadow := *aura
+		shadow.TickCount = max(aura.TickCount, 1) - 1
 		shadow.AuraType = eff.Aura
 		shadow.Amount = uint32(aura.Amounts[i])
 		shadow.MiscValue = eff.MiscValue
@@ -26872,6 +26877,15 @@ func secondaryPeriodicTickShadows(tickSpell wotlk.Spell, tickKnown bool, aura *a
 		shadows = append(shadows, &shadow)
 	}
 	return shadows
+}
+
+// laterAuraPeriodNeedsTimer gives a record the period of a later effect when no earlier effect is periodic (AuraEffect::CalculatePeriodic, SpellAuraEffects.cpp:565-617) and reports whether its tick timer must start.
+func laterAuraPeriodNeedsTimer(aura *activeAura, periodMs uint32) bool {
+	if periodMs == 0 || aura.PeriodMs != 0 {
+		return false
+	}
+	aura.PeriodMs = periodMs
+	return aura.TickTimer == nil
 }
 
 // periodicTickStack mirrors Aura::GetStackAmount for a tick: a fresh aura
@@ -42044,7 +42058,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 	// effect on the aura's amplitude (AuraEffect::CalculatePeriodic,
 	// SpellAuraEffects.cpp:565-617; amplitude 0 is not periodic), so
 	// the arm fires exactly when the resolved period is nonzero. The
-	// period defaults to the first aura effect's DBC amplitude; a
+	// period defaults to the first periodic effect's DBC amplitude; a
 	// caller that knows better (a dynobj, whose period folds the 3000ms
 	// fallback) passes it explicitly. A dynobj caller additionally
 	// passes the delay to the dynobj's next shared AuraEffect tick, so
@@ -42057,7 +42071,7 @@ func (s *session) applyAuraFromCaster(spellID uint32, durationMs uint32, casterG
 			period := periodMs
 			if period == 0 {
 				for index, effect := range sp.Effects {
-					if effect.Effect != 0 && effect.Aura != 0 && (allowedMask == 0 || allowedMask&(1<<uint(index)) != 0) {
+					if effect.Effect != 0 && effect.Aura != 0 && effect.AuraPeriod > 0 && immuneMask&(1<<uint(index)) == 0 && (allowedMask == 0 || allowedMask&(1<<uint(index)) != 0) {
 						period = effect.AuraPeriod
 						break
 					}
@@ -46695,6 +46709,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 				// apply).
 				newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 				existing.EffectMask |= spellEffectMask(spell, eff)
+				if laterAuraPeriodNeedsTimer(existing, periodMs) {
+					targetSess.schedulePlayerPeriodicTickLockedInitial(existing, periodMs, periodicTickInitialDelay(spell, periodMs))
+				}
 				targetSess.castMu.Unlock()
 				targetSess.shiftPowerByCapturedMaxima(mergePowerMaxima)
 				if newEffectBit {
@@ -48133,6 +48150,9 @@ func (s *session) applyAuraToTarget(ctx context.Context, targetGUID uint64, spel
 			// when this cast adds the bit.
 			newEffectBit := existing.EffectMask&spellEffectMask(spell, eff) == 0
 			existing.EffectMask |= spellEffectMask(spell, eff)
+			if laterAuraPeriodNeedsTimer(existing, periodMs) {
+				s.scheduleCreaturePeriodicTickLockedInitial(existing, periodMs, periodicTickInitialDelay(spell, periodMs))
+			}
 			s.server.auraMu.Unlock()
 			// ChangeAmount derived-field refold, later-effects twin
 			// of the first-merge leg below.
@@ -51452,6 +51472,8 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		// until Spell.dbc ships the 51690 record.
 		if aura.SpellID == 51690 {
 			ts.killingSpreePeriodicTick(aura)
+		} else if aura.SpellID == WGSpellTenacity {
+			ts.tenacityPeriodicTick(aura)
 		}
 	}
 }
@@ -52270,6 +52292,10 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 	}
 
 	switch aura.AuraType {
+	case spellAuraPeriodicDummy:
+		if aura.SpellID == WGSpellTenacityVehicle {
+			s.server.refreshCreatureAuraDuration(key, aura.SpellID)
+		}
 	case 3, 89: // SPELL_AURA_PERIODIC_DAMAGE, SPELL_AURA_PERIODIC_DAMAGE_PERCENT
 		// SpellAuraEffects.cpp:5128 — ignore negative values (can result from
 		// applying spellmods to aura damage): uint32 damage = std::max(GetAmount(), 0).

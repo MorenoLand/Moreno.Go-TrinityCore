@@ -249,9 +249,6 @@ func (s *Server) creatureChainNearbyPick(ctx context.Context, m *creatureMotion,
 			if health == 0 && !allowDead {
 				return
 			}
-			if spellTargetUnitBlocked(spell, unitFlags, flagsExtra, false) {
-				return
-			}
 		}
 		if !implicitEntryConditionsMet(condRows, isPlayer, entry, spawnLow) {
 			return
@@ -564,9 +561,6 @@ func (s *session) spellChainNearbyPick(ctx context.Context, spell wotlk.Spell, s
 				return
 			}
 			if c.health == 0 && !allowDead {
-				return
-			}
-			if spellTargetUnitBlocked(spell, c.unitFlags, c.flagsExtra, false) {
 				return
 			}
 		}
@@ -1258,7 +1252,7 @@ func (s *session) chainCandidates(ctx context.Context, spell wotlk.Spell, primar
 		if mapID != primary.Map || instanceID != primary.InstanceID || health == 0 {
 			return
 		}
-		if spellTargetUnitBlocked(spell, unitFlags, flagsExtra, checkType == targetCheckAlly || checkType == targetCheckParty || checkType == targetCheckRaid) {
+		if checkType >= targetCheckEnemy && checkType <= targetCheckRaidClass && spellTargetUnitBlocked(spell, unitFlags, flagsExtra, checkType != targetCheckEnemy) {
 			return
 		}
 		// Spell.cpp:8333/8344/8354/8365: only the ENEMY/ALLY/PARTY/RAID
@@ -1626,7 +1620,7 @@ func (s *Server) chainCandidatesForMotion(ctx context.Context, m *creatureMotion
 		if mapID != primary.Map || instanceID != primary.InstanceID || health == 0 {
 			return
 		}
-		if spellTargetUnitBlocked(spell, unitFlags, flagsExtra, checkType == targetCheckAlly || checkType == targetCheckParty || checkType == targetCheckRaid) {
+		if checkType >= targetCheckEnemy && checkType <= targetCheckRaidClass && spellTargetUnitBlocked(spell, unitFlags, flagsExtra, checkType != targetCheckEnemy) {
 			return
 		}
 		// Spell.cpp:8333/8344/8354/8365: only the ENEMY/ALLY/PARTY/RAID

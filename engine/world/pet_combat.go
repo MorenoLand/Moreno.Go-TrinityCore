@@ -9923,6 +9923,9 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 				refreshLaterAuraEffectBasepoints(previous, spell, effect, uint32(amount))
 				newEffectBit := previous.EffectMask&spellEffectMask(spell, effect) == 0
 				previous.EffectMask |= spellEffectMask(spell, effect)
+				if laterAuraPeriodNeedsTimer(previous, periodMs) {
+					targetSess.schedulePlayerPeriodicTickLockedInitial(previous, periodMs, periodicTickInitialDelay(spell, periodMs))
+				}
 				targetSess.castMu.Unlock()
 				if newEffectBit {
 					// Control handler -> SetControlled
@@ -10230,6 +10233,9 @@ func (s *session) applyPetAuraWithSource(ctx context.Context, caster *creatureMo
 			refreshLaterAuraEffectBasepoints(previous, spell, effect, uint32(amount))
 			newEffectBit := previous.EffectMask&spellEffectMask(spell, effect) == 0
 			previous.EffectMask |= spellEffectMask(spell, effect)
+			if laterAuraPeriodNeedsTimer(previous, periodMs) {
+				s.scheduleCreaturePeriodicTickLockedInitial(previous, periodMs, periodicTickInitialDelay(spell, periodMs))
+			}
 			s.server.auraMu.Unlock()
 			s.server.recomputeCreatureDerivedOnAuraAmountChange(targetKey, spell.ID)
 			if newEffectBit {

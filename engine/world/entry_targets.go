@@ -195,7 +195,7 @@ func implicitCorpseConditionsMet(rows []conditionRow) bool {
 // multi-target residual Go's single-target list cannot carry). The faction switch in
 // WorldObjectSpellTargetCheck (Spell.cpp:8316) has no TARGET_CHECK_ENTRY
 // case, so only the CheckTarget terms apply: alive (unless the spell allows
-// dead targets, SpellInfo.cpp:1715), not combat-disabled. No match returns
+// dead targets, SpellInfo.cpp:1715), no unit-flag gate (:1722). No match returns
 // false and the caller fails the cast with SPELL_FAILED_BAD_IMPLICIT_TARGETS
 // (SharedDefines.h:993; Spell.cpp:1111).
 func (s *session) spellEntryNearbyTarget(ctx context.Context, spell wotlk.Spell, spellID uint32) (uint64, bool) {
@@ -239,9 +239,6 @@ func (s *session) spellEntryNearbyTarget(ctx context.Context, spell wotlk.Spell,
 			return
 		}
 		if c.health == 0 && !allowDead {
-			return
-		}
-		if spellTargetUnitBlocked(spell, c.unitFlags, c.flagsExtra, false) {
 			return
 		}
 		spawnLow := uint32(0)

@@ -151,6 +151,7 @@ type conditionRow struct {
 	Negative        bool
 	ErrorType       int64
 	ErrorTextId     int64
+	Script          string
 }
 
 const conditionSourceGossipMenuOption = 15
@@ -725,7 +726,7 @@ func (s *session) loadGossipOptionConditions(ctx context.Context, menuID, option
 }
 
 func (s *session) loadQuestConditions(ctx context.Context, questID uint32) ([]conditionRow, error) {
-	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT ElseGroup, ConditionTypeOrReference, ConditionTarget, ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition FROM conditions WHERE SourceTypeOrReferenceId = 19 AND SourceEntry = ? ORDER BY ElseGroup", questID)
+	rows, err := s.server.WorldStore.DB.QueryContext(ctx, "SELECT ElseGroup, ConditionTypeOrReference, ConditionTarget, ConditionValue1, ConditionValue2, ConditionValue3, NegativeCondition, COALESCE(ScriptName, '') FROM conditions WHERE SourceTypeOrReferenceId = 19 AND SourceEntry = ? ORDER BY ElseGroup", questID)
 	if err != nil {
 		if missingTable(err) {
 			return nil, nil
@@ -736,7 +737,7 @@ func (s *session) loadQuestConditions(ctx context.Context, questID uint32) ([]co
 	result := make([]conditionRow, 0, 4)
 	for rows.Next() {
 		var row conditionRow
-		if err := rows.Scan(&row.ElseGroup, &row.ConditionType, &row.ConditionTarget, &row.Value1, &row.Value2, &row.Value3, &row.Negative); err != nil {
+		if err := rows.Scan(&row.ElseGroup, &row.ConditionType, &row.ConditionTarget, &row.Value1, &row.Value2, &row.Value3, &row.Negative, &row.Script); err != nil {
 			return nil, err
 		}
 		result = append(result, row)
@@ -769,7 +770,7 @@ func (s *session) meetQuestConditions(ctx context.Context, questID uint32) (bool
 			if row.Negative {
 				ok = !ok
 			}
-			if !ok {
+			if !ok || !s.server.conditionScriptPasses(row.Script) {
 				met = false
 				break
 			}

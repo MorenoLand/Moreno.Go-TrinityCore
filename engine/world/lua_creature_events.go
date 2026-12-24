@@ -313,6 +313,7 @@ func (s *Server) summonTempCreature(ctx context.Context, origin tempSummonOrigin
 		func(observer *session) (uint16, []byte) {
 			return creatureCreatePacketForObserver(ctx, spawn, observer, true)
 		})
+	s.wgVehicleCreated(ctx, summoned)
 	// TempSummon::InitSummon (TemporarySummon.cpp:229-247) order: the
 	// owner's JustSummoned (Lua ev19 + SmartAI SUMMONED_UNIT 17) first,
 	// then the summoned creature's own IsSummonedBy (Lua ev22 +
