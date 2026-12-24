@@ -4417,24 +4417,11 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 				return true
 			}
 		}
-		// CheckCast ended-battleground gate (Spell.cpp:5229-5235): once the
-		// battleground ends (STATUS_WAIT_LEAVE), only triggered casts are
-		// processed — item casts are TRIGGERED_NONE, so they report
-		// SPELL_FAILED_DONT_REPORT. Go's live-BG analog is the arena world
-		// model (battleground_arena.go), mirroring the client path;
-		// non-arena battlegrounds have no end-lifecycle status model, so the
-		// gate never fires there — the same documented delta.
-		if s.server != nil {
-			if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
-				arena.mu.Lock()
-				ended := arena.Status == ArenaStatusWaitLeave
-				arena.mu.Unlock()
-				if ended {
-					_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castCount, spellID, spellFailedDontReport), true)
-					s.debug("item cast rejected", "account", s.accountName, "spell", spellID, "reason", "arena ended, waiting leave")
-					return true
-				}
-			}
+		// CheckCast (Spell.cpp:5229-5235): once the battleground has ended only triggered casts go through.
+		if s.battlegroundEnded() {
+			_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castCount, spellID, spellFailedDontReport), true)
+			s.debug("item cast rejected", "account", s.accountName, "spell", spellID, "reason", "battleground ended")
+			return true
 		}
 		// CheckCast outdoors/indoors arms (Spell.cpp:5236-5248):
 		// SPELL_ATTR0_OUTDOORS_ONLY spells fail with
@@ -4994,13 +4981,8 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 					locationFail = spellFailedIncorrectArea
 				default:
 					locationFail = spellFailedRequiresArea
-					if mapEntry.IsBattleArena() && inBattleground {
-						for i := range s.bgQueues {
-							if q := &s.bgQueues[i]; q.Active && q.IsArena && q.InstanceID == s.bgData.InstanceID && q.Status == ArenaStatusWaitJoin {
-								locationFail = 0
-								break
-							}
-						}
+					if mapEntry.IsBattleArena() && s.battlegroundWaitsToStart() {
+						locationFail = 0
 					}
 				}
 			}

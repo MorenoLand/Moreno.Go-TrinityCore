@@ -1413,23 +1413,3 @@ func (s *session) loadExploredZones(ctx context.Context) {
 		s.player.ExploredZones[i] = uint32(value)
 	}
 }
-
-// creditArenaParticipants mirrors the criteria of the rated arena end
-// (Arena.cpp:255-282), which runs over GetPlayers(), the roster, not the map:
-// winners are credited with the personal rating they had before the match,
-// everybody else loses the "no lose" progress. Skirmishes credit nothing.
-func (s *Server) creditArenaParticipants(arena *arenaBattlegroundState, winners map[uint64]struct{}) {
-	slot := arenaTeamSlotByType(uint32(arena.ArenaType))
-	for _, sess := range s.arenaRosterSessions(arena) {
-		if _, won := winners[sess.playerGUID]; !won {
-			sess.resetAchievementCriteriaByCondition(criteriaConditionNoLose, 0, false)
-			continue
-		}
-		rating := uint32(1)
-		if field := int(slot)*7 + 6; field < len(sess.player.ArenaTeamInfo) {
-			rating = max(1, sess.player.ArenaTeamInfo[field])
-		}
-		sess.updateCriteria(criteriaTypeWinRatedArena, rating, 0, criteriaRef{})
-		sess.updateCriteria(criteriaTypeWinArena, arena.MapID, 0, criteriaRef{})
-	}
-}

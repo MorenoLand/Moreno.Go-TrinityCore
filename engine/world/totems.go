@@ -1901,8 +1901,7 @@ func (s *session) totemHealPulseTick(ctx context.Context, def TotemDef, totem *a
 	target.updateAchievementCriteria(criteriaTypeTotalHealingReceived, 0, effectiveHeal)
 	target.setAchievementCriteria(criteriaTypeHighestHealingRecv, 0, heal)
 	if s.server != nil {
-		s.server.updateArenaHealingScore(s, effectiveHeal)
-		s.server.addBGScore(s, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
+		s.server.addBGScore(s, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal })
 	}
 	// Pre-absorb heal / overheal+absorb fields (SpellAuraEffects.cpp:5403).
 	logPkt := protocol.BuildPeriodicAuraLogHeal(target.playerGUID, totem.TotemGUID, def.PulseSpell, spellAuraPeriodicHeal, heal+absorbed, overheal+absorbed, absorbed, false)

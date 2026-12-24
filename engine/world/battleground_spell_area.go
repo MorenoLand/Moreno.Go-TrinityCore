@@ -25,7 +25,7 @@ func (s *session) battlegroundSpellAllowed(spellID uint32) bool {
 
 // spellAreaConditionsFit is the tail of SpellArea::IsFitToRequirements (SpellMgr.cpp:714-781): a battleground answers alone, otherwise the extra conditions decide.
 func (s *session) spellAreaConditionsFit(spellID, zoneID, areaID uint32) bool {
-	if s.enteredBattlegroundMap() != 0 {
+	if s.liveBattleground() != nil {
 		return s.battlegroundSpellAllowed(spellID)
 	}
 	return !spellAreaExtraConditionSpell(spellID) || s.spellAreaExtraConditionFits(spellID, zoneID, areaID)

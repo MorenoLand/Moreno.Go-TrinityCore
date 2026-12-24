@@ -583,7 +583,7 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	// ObjectMgr::CheckPlayerName (length vs CONFIG_MIN_PLAYER_NAME, strict
 	// mask, three-consecutive rule) plus the reserved-name check, not the
 	// letters-only creation-mask check.
-	if s.checkPlayerName(state.Name, false) != 0 || (!s.skipReservedNameCheck && s.isReservedName(ctx, state.Name)) {
+	if s.checkPlayerName(state.Name, false) != 0 || (!s.skipReservedNameCheck && s.server.isReservedName(ctx, state.Name)) {
 		_, _ = s.server.CharactersStore.DB.ExecContext(ctx, "UPDATE characters SET at_login = at_login | 1 WHERE guid = ?", guid)
 		return playerState{}, fmt.Errorf("invalid character name for guid %d", guid)
 	}
@@ -817,7 +817,7 @@ func (s *session) loadPlayerState(ctx context.Context, guid uint64) (playerState
 	}
 	s.loadRewardedQuestState(ctx, &state)
 	s.validateChosenTitle(ctx, &state)
-	s.loadArenaTeamInfo(ctx, &state)
+	s.loadArenaTeamInfo(&state)
 	_ = s.loadFishingSteps(ctx, &state)
 	s.applyOfflineRestBonus(ctx, &state)
 	_ = s.updateOfflineRealtimeItemDurations(ctx, &state)
@@ -1129,44 +1129,21 @@ func hasKnownSpell(spells []learnedSpell, spellID uint32) bool {
 	return false
 }
 
-func (s *session) loadArenaTeamInfo(ctx context.Context, state *playerState) {
-	if s == nil || state == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+// loadArenaTeamInfo is Player::_LoadArenaTeamInfo (Player.cpp:17220-17275).
+func (s *session) loadArenaTeamInfo(state *playerState) {
+	if s.server == nil {
 		return
 	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT atm.arenaTeamId, atm.weekGames, atm.weekWins, atm.seasonGames, atm.seasonWins, atm.personalRating, COALESCE(at.type, 0), COALESCE(at.captainGuid, 0)
-		FROM arena_team_member AS atm LEFT JOIN arena_team AS at ON at.arenaTeamId = atm.arenaTeamId WHERE atm.guid = ?`, state.GUID)
-	if err != nil {
-		return
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var teamID, weekGames, weekWins, seasonGames, seasonWins, personalRating, teamType, captain uint32
-		if rows.Scan(&teamID, &weekGames, &weekWins, &seasonGames, &seasonWins, &personalRating, &teamType, &captain) != nil {
+	for slot, teamType := range arenaTeamTypes {
+		team, member := s.server.arenaTeams.teamOf(state.GUID, teamType)
+		if team == nil {
 			continue
 		}
-		slot := -1
-		switch teamType {
-		case 2:
-			slot = 0
-		case 3:
-			slot = 1
-		case 5:
-			slot = 2
+		rank := uint32(1)
+		if team.captain == state.GUID {
+			rank = 0
 		}
-		if slot < 0 {
-			continue
-		}
-		base := slot * 7
-		state.ArenaTeamInfo[base] = teamID
-		state.ArenaTeamInfo[base+1] = teamType
-		if captain != uint32(state.GUID) {
-			state.ArenaTeamInfo[base+2] = 1
-		}
-		state.ArenaTeamInfo[base+3] = weekGames
-		state.ArenaTeamInfo[base+4] = seasonGames
-		state.ArenaTeamInfo[base+5] = seasonWins
-		state.ArenaTeamInfo[base+6] = personalRating
-		_ = weekWins
+		copy(state.ArenaTeamInfo[uint32(slot)*arenaTeamInfoEnd:], []uint32{team.id, teamType, rank, member.weekGames, member.seasonGames, member.seasonWins, member.personalRating})
 	}
 }
 

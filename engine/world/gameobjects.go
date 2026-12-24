@@ -1639,11 +1639,6 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 		return true
 	}
 
-	// Delegate Arena objects to Arena state machine
-	if s.server != nil && isArenaGameObject(entry) {
-		return s.server.handleArenaGameObjectUse(ctx, s, guid, entry)
-	}
-
 	switch goState.Type {
 	case GameObjectTypeDoor:
 		s.server.useDoorOrButton(goState.Map, goState.InstanceID, guid, false, 0, s.playerGUID)

@@ -2314,33 +2314,18 @@ func (s *session) handleInspectArenaTeams(ctx context.Context, payload []byte) b
 		return true
 	}
 
-	cdb := s.server.CharactersStore.DB
-	if cdb == nil {
-		return true
-	}
-
-	// For each arena team the target is a member of, ArenaTeam::Inspect sends one
-	// packet (ArenaTeam.cpp:511-520); the membership join encodes the GetMember
-	// miss arm, which silently skips the team.
-	rows, err := cdb.QueryContext(ctx, "SELECT t.arenaTeamId, t.type, t.rating, t.seasonGames, t.seasonWins, m.seasonGames, m.personalRating FROM arena_team_member AS m JOIN arena_team AS t ON t.arenaTeamId = m.arenaTeamId WHERE m.guid = ?", targetGUID)
-	if err != nil {
-		return true
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var teamID, aType, rating, tSeasonGames, tSeasonWins, mSeasonGames, mPersonalRating uint32
-		if rows.Scan(&teamID, &aType, &rating, &tSeasonGames, &tSeasonWins, &mSeasonGames, &mPersonalRating) != nil {
+	// ArenaTeam::Inspect (ArenaTeam.cpp:504-520) sends one packet for each team.
+	for slot, teamType := range arenaTeamTypes {
+		team, member := s.server.arenaTeams.teamOf(targetGUID, teamType)
+		if team == nil {
 			continue
 		}
-		buf := protocol.NewBuffer(8 + 1 + 4*6)
-		buf.WriteU64(targetGUID)                       // player guid
-		buf.WriteU8(uint8(arenaTeamSlotByType(aType))) // slot (0...2)
-		buf.WriteU32(teamID)                           // arena team id
-		buf.WriteU32(rating)                           // rating
-		buf.WriteU32(tSeasonGames)                     // season played
-		buf.WriteU32(tSeasonWins)                      // season wins
-		buf.WriteU32(mSeasonGames)                     // played (member's games)
-		buf.WriteU32(mPersonalRating)                  // personal rating
+		buf := protocol.NewBuffer(33)
+		buf.WriteU64(targetGUID)
+		buf.WriteU8(uint8(slot))
+		for _, value := range [6]uint32{team.id, team.rating, team.seasonGames, team.seasonWins, member.seasonGames, member.personalRating} {
+			buf.WriteU32(value)
+		}
 		_ = s.write(uint16(protocol.OpcodeMSG_INSPECT_ARENA_TEAMS), buf.Bytes(), true)
 	}
 	return true
@@ -2408,7 +2393,7 @@ func (s *session) handlePvpLogData(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	if bg := s.liveBattleground(); bg != nil {
+	if bg := s.liveBattleground(); bg != nil && !bg.arena {
 		_ = s.write(uint16(protocol.OpcodeMSG_PVP_LOG_DATA), s.server.buildNonArenaPvPLogDataPacket(bg.mapID, bg.instanceID, bg.randomTypeID), true)
 	}
 	return true
@@ -5199,16 +5184,14 @@ func (s *session) handlePetitionBuyArena(ctx context.Context, r *protocol.Buffer
 	}
 
 	// PetitionsHandler.cpp:135-138: already in a team of the slot.
-	if arenaTeamIDForSlot(ctx, cdb, s.playerGUID, pType) != 0 {
+	if s.server.arenaTeams.teamIDOf(s.playerGUID, pType) != 0 {
 		s.sendArenaTeamCommandResult(arenaTeamCreateS, name, "", alreadyInArenaTeam)
 		return true
 	}
 
 	// PetitionsHandler.cpp:160-171: arena name-taken, then
 	// reserved/invalid.
-	var nameTaken int64
-	_ = cdb.QueryRowContext(ctx, "SELECT arenaTeamId FROM arena_team WHERE UPPER(name) = UPPER(?) LIMIT 1", name).Scan(&nameTaken)
-	if nameTaken > 0 {
+	if s.server.arenaTeams.teamByName(name) != nil {
 		s.sendArenaTeamCommandResult(arenaTeamCreateS, name, "", arenaTeamNameExistsS)
 		return true
 	}
@@ -5488,7 +5471,7 @@ func (s *session) handlePetitionSign(ctx context.Context, payload []byte) bool {
 		if arenaTeamSlotByType(uint32(pType)) == 0xFF {
 			return true
 		}
-		if arenaTeamIDForSlot(ctx, cdb, s.playerGUID, uint32(pType)) != 0 {
+		if s.server.arenaTeams.teamIDOf(s.playerGUID, uint32(pType)) != 0 {
 			s.sendArenaTeamCommandResult(arenaTeamInviteSS, "", s.player.Name, alreadyInArenaTeamS)
 			return true
 		}
@@ -5741,16 +5724,14 @@ func (s *session) turnInArenaPetition(ctx context.Context, r *protocol.Buffer, p
 	}
 
 	// Check if player is already in an arena team of this slot.
-	if arenaTeamIDForSlot(ctx, cdb, s.playerGUID, petitionType) != 0 {
+	if s.server.arenaTeams.teamIDOf(s.playerGUID, petitionType) != 0 {
 		s.sendArenaTeamCommandResult(arenaTeamCreateS, teamName, "", alreadyInArenaTeam)
 		return true
 	}
 
 	// Check if arena team name is already taken (case-insensitive ==
 	// ArenaTeamMgr::GetArenaTeamByName, StringEqualI).
-	var nameTaken int64
-	_ = cdb.QueryRowContext(ctx, "SELECT arenaTeamId FROM arena_team WHERE UPPER(name) = UPPER(?) LIMIT 1", teamName).Scan(&nameTaken)
-	if nameTaken > 0 {
+	if s.server.arenaTeams.teamByName(teamName) != nil {
 		s.sendArenaTeamCommandResult(arenaTeamCreateS, teamName, "", arenaTeamNameExistsS)
 		return true
 	}
@@ -5784,49 +5765,17 @@ func (s *session) turnInArenaPetition(ctx context.Context, r *protocol.Buffer, p
 		return true
 	}
 
-	// ArenaTeam::Create + ArenaTeamMgr::GenerateArenaTeamId.
-	teamID := s.server.generateArenaTeamID(ctx, cdb)
+	// The charter goes before the team is created, and with it every other petition row (PetitionsHandler.cpp:684-734).
+	_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", s.playerGUID, petitionGUID)
+	_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", petitionGUID)
+	teams := s.server.arenaTeams
+	teamID := teams.create(ctx, s.playerGUID, arenaTeam{name: teamName, teamType: petitionType, backgroundColor: background, emblemStyle: uint8(icon), emblemColor: iconColor, borderStyle: uint8(border), borderColor: borderColor})
 	if teamID == 0 {
 		return true
 	}
-	// Stats.Rating starts at CONFIG_ARENA_START_RATING (World.cpp:1217,
-	// default 0); Stats.Rating is uint16 (ArenaTeam.h:106), so the config
-	// value truncates. The old 1500 literal confused the start rating with
-	// the matchmaker default (ArenaStartMatchmakerRating, World.cpp:1219).
-	teamRating := uint32(uint16(s.server.Config.ArenaStartRating))
-	if _, err := cdb.ExecContext(ctx, "INSERT INTO arena_team (arenaTeamId, name, captainGuid, type, rating, backgroundColor, emblemStyle, emblemColor, borderStyle, borderColor) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", teamID, teamName, s.playerGUID, petitionType, teamRating, background, icon, iconColor, border, borderColor); err != nil {
-		return true
-	}
-
-	// ArenaTeam::Create runs AddMember(captain), whose
-	// RemovePetitionsAndSigns leg deletes this petition's rows — the
-	// signers list above is already copied, and the cleanup below is
-	// idempotent.
-	personalRating := arenaTeamJoinPersonalRating(s.server.Config.ArenaStartPersonalRating, teamRating)
-	s.server.removePetitionsAndSigns(ctx, cdb, s.playerGUID, uint8(petitionType))
-	_, _ = cdb.ExecContext(ctx, "INSERT INTO arena_team_member (arenaTeamId, guid, weekGames, weekWins, seasonGames, seasonWins, personalRating) VALUES (?, ?, 0, 0, 0, 0, ?)", teamID, s.playerGUID, personalRating)
-	s.arenaTeamInvited = 0
-	setLiveArenaTeamSlot(s, petitionType, teamID, true)
-
-	// Add members from the copied signatures; AddMember skips a signer
-	// already in a team of this slot.
 	for _, signerGUID := range signers {
-		if arenaTeamIDForSlot(ctx, cdb, uint64(signerGUID), petitionType) != 0 {
-			continue
-		}
-		s.server.removePetitionsAndSigns(ctx, cdb, uint64(signerGUID), uint8(petitionType))
-		if _, err := cdb.ExecContext(ctx, "INSERT INTO arena_team_member (arenaTeamId, guid, weekGames, weekWins, seasonGames, seasonWins, personalRating) VALUES (?, ?, 0, 0, 0, 0, ?)", teamID, signerGUID, personalRating); err != nil {
-			continue
-		}
-		if signerSess := s.server.findSessionByGUID(uint64(signerGUID)); signerSess != nil {
-			signerSess.arenaTeamInvited = 0
-			setLiveArenaTeamSlot(signerSess, petitionType, teamID, false)
-		}
+		teams.addMember(ctx, teamID, uint64(signerGUID))
 	}
-
-	// Clean up petition and charter item, as in the guild path.
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM character_inventory WHERE guid = ? AND item = ?", s.playerGUID, petitionGUID)
-	_, _ = cdb.ExecContext(ctx, "DELETE FROM item_instance WHERE guid = ?", petitionGUID)
 	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition WHERE petitionguid = ?", petitionGUID)
 	_, _ = cdb.ExecContext(ctx, "DELETE FROM petition_sign WHERE petitionguid = ?", petitionGUID)
 
@@ -5897,7 +5846,7 @@ func (s *session) handleOfferPetition(ctx context.Context, payload []byte) bool 
 			if arenaTeamSlotByType(uint32(petitionType)) == 0xFF {
 				return true
 			}
-			if arenaTeamIDForSlot(ctx, cdb, targetGUID, uint32(petitionType)) != 0 {
+			if s.server.arenaTeams.teamIDOf(targetGUID, uint32(petitionType)) != 0 {
 				s.sendArenaTeamCommandResult(arenaTeamCreateS, targetSess.player.Name, "", alreadyInArenaTeamS)
 				return true
 			}
@@ -6076,9 +6025,7 @@ func (s *session) handlePetitionRename(ctx context.Context, payload []byte) bool
 		// PetitionsHandler.cpp:355-365: arena-team charters do NOT run the
 		// guild arms — name-taken and name-validity answer through
 		// SendArenaTeamCommandResult(ERR_ARENA_TEAM_CREATE_S, ...).
-		var nameTaken int64
-		_ = cdb.QueryRowContext(ctx, "SELECT arenaTeamId FROM arena_team WHERE UPPER(name) = UPPER(?) LIMIT 1", newName).Scan(&nameTaken)
-		if nameTaken > 0 {
+		if s.server.arenaTeams.teamByName(newName) != nil {
 			s.sendArenaTeamCommandResult(arenaTeamCreateS, newName, "", arenaTeamNameExistsS)
 			return true
 		}

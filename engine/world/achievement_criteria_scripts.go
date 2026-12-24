@@ -204,18 +204,8 @@ func checkAchievementCriteriaScript(name string, source, target *session, victim
 		case "achievement_arena_5v5_kills":
 			want = 5
 		}
-		// InArena() is the live arena roster (inArena,
-		// Player.cpp:23647-23653) and the arena's type is the roster
-		// state's, not the queue slot's: the old InProgress-only slot
-		// test missed kills during STATUS_WAIT_LEAVE, when C++ still
-		// counts them (the player is still in the instance).
-		if arena := source.server.findArenaStateForPlayer(source.playerGUID); arena != nil {
-			arena.mu.RLock()
-			arenaType := arena.ArenaType
-			arena.mu.RUnlock()
-			if arenaType == want {
-				return true
-			}
+		if bg := source.liveBattleground(); bg != nil && bg.arena && bg.arenaType == want {
+			return true
 		}
 		return false
 

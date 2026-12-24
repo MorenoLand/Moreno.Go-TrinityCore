@@ -21,11 +21,6 @@ var characterDeletePreludeDeletes = []string{
 	// handler rejects guild leaders (CHAR_DELETE_FAILED_GUILD_LEADER), so the
 	// disband/leader-handoff arm is unreachable on this path.
 	"DELETE FROM guild_member WHERE guid = ?",
-	// Player::LeaveAllArenaTeams -> ArenaTeam::DelMember cleanDb
-	// (ArenaTeam.cpp:366-369): "DELETE FROM arena_team_member WHERE
-	// arenaTeamId = ? AND guid = ?" (CHAR_DEL_ARENA_TEAM_MEMBER); the guid
-	// alone identifies the member row. Captains are rejected by the handler.
-	"DELETE FROM arena_team_member WHERE guid = ?",
 	// Player::DeleteFromDB -> RemoveFromGroup (Player.cpp:4240-4244):
 	// "DELETE FROM group_member WHERE memberGuid = ?" (CHAR_DEL_GROUP_MEMBER).
 	"DELETE FROM group_member WHERE memberGuid = ?",

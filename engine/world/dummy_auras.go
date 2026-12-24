@@ -44,7 +44,7 @@ func (s *session) removeDummyAura(ctx context.Context, spellID uint32, mode aura
 			return
 		}
 		if entry, found, err := s.server.Data.Map(s.player.Map); err == nil && found && entry.IsBattleground() {
-			s.handleLeaveBattlefield(ctx, nil, false, false)
+			s.leaveBattleground(true)
 		}
 	case WGSpellTenacity:
 		if triggered := s.server.tenacityHealingSpell(spellID); triggered != 0 {

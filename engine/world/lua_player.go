@@ -5785,7 +5785,7 @@ func (s *session) luaPlayer() *scripting.Object {
 	// only on leaving (Battleground.cpp:892) — so an entered slot (Status
 	// InProgress) still counts as queued, same as inBattlegroundQueue.
 	methods["InArena"] = luaNoArgs(func() any {
-		return s.server != nil && s.server.findArenaStateForPlayer(s.playerGUID) != nil
+		return s.inArena()
 	})
 	methods["InBattleground"] = luaNoArgs(func() any {
 		id, _ := s.luaBattlegroundID()
@@ -9202,7 +9202,7 @@ func (s *session) luaPlayer() *scripting.Object {
 			}
 			tele = value
 		}
-		s.handleLeaveBattlefield(ctx, nil, false, !tele)
+		s.leaveBattleground(tele)
 		return []any{}, nil
 	}
 	// RemoveFromBattlegroundRaid is

@@ -163,30 +163,6 @@ func pvpDifficultyBracketRow(file *dbc.File, mapID, level uint32) (rangeIndex, m
 	return maxEntry, maxMin, maxMax, maxDifficulty, foundMax
 }
 
-// bgInviteBracket resolves the bracket the queue-pop simulation banks
-// for a battleground instance: the PvPDifficulty row for the instance
-// map and the popping player's level when the DBC is readable, else
-// Go's bgBracketIndex for that level (the same value the client-id
-// claim already uses) with no range, else the C++ ctor default 0 with
-// no range. A fallback bracket carries no range on purpose: the
-// bgBracketIndex grouping is shifted against the DBC rows, so resolving
-// a range for it could hand the snapshot another bracket's levels.
-func (s *Server) bgInviteBracket(mapID, level uint32) (bracketID, minLevel, maxLevel, spawnMode uint32, hasRange bool) {
-	if s != nil && s.Data != nil {
-		if file, err := s.Data.File("PvPDifficulty"); err == nil {
-			if id, min, max, difficulty, ok := pvpDifficultyBracketRow(file, mapID, level); ok {
-				return id, min, max, difficulty, true
-			}
-		}
-	}
-	// No DBC row: CreateBattleground's null bracketEntry arm reads
-	// REGULAR_DIFFICULTY (0) as the spawn mode.
-	if idx := bgBracketIndex(level); idx >= 0 {
-		return uint32(idx), 0, 0, 0, false
-	}
-	return 0, 0, 0, 0, false
-}
-
 // bgBracketRange is a PvPDifficulty row's level range, the values C++
 // SetBracket stores as the instance's m_LevelMin/m_LevelMax.
 type bgBracketRange struct {
@@ -369,22 +345,6 @@ func buildPlayerJoinedBattlegroundPacket(guid uint64) []byte {
 // (_battlegroundMapTemplates) has no Go twin, battlegroundTypeForMap covers
 // the map->type direction instead.
 
-// arenaMaxPlayersPerTeam is the Go form of the arena max-players arm of
-// BattlegroundMgr::CreateNewBattleground (BattlegroundMgr.cpp:424-438):
-// 2v2/3v3/5v5 set maxPlayersPerTeam to 2/3/5, and SetMaxPlayers is called
-// with perTeam * 2.
-func arenaMaxPlayersPerTeam(arenaType uint8) uint32 {
-	switch arenaType {
-	case ArenaType2v2:
-		return 2
-	case ArenaType3v3:
-		return 3
-	case ArenaType5v5:
-		return 5
-	}
-	return 0
-}
-
 // weightedRandomIndex is the Go form of the selection kernel behind
 // Trinity::Containers::SelectRandomWeightedContainerElement
 // (src/common/Utilities/Containers.h:136-141) and urandweighted
@@ -473,6 +433,7 @@ type bgTemplate struct {
 	minLevel          uint8
 	maxLevel          uint8
 	weight            uint8
+	rated             bool
 }
 
 // loadBattlegroundTemplates mirrors BattlegroundMgr::LoadBattlegroundTemplates

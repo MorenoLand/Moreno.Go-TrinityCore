@@ -622,7 +622,6 @@ func (s *session) handleCmdAppear(ctx context.Context, args []string) bool {
 				}) {
 					return true
 				}
-				s.handleLeaveBattlefield(ctx, nil, false, true)
 			}
 			s.bgData.InstanceID = target.bgData.InstanceID
 			s.bgData.TypeID = target.bgData.TypeID
@@ -1947,9 +1946,7 @@ func (s *session) handleCmdDistance(ctx context.Context, args []string) bool {
 }
 
 // handleCmdFlushArenaPoints mirrors HandleFlushArenaPointsCommand
-// (cs_misc.cpp:2292-2296, RBAC 503): sArenaTeamMgr::DistributeArenaPoints
-// runs via Server.distributeArenaPoints with its world-text announcements;
-// Go keeps the sessioned-command player gate and also reports the total.
+// (cs_misc.cpp:2292-2296, RBAC 503).
 func (s *session) handleCmdFlushArenaPoints(ctx context.Context, args []string) bool {
 	if !s.commandAllowed(ctx, permissionCommandFlushArenaPoints) {
 		return false
@@ -1958,19 +1955,7 @@ func (s *session) handleCmdFlushArenaPoints(ctx context.Context, args []string) 
 	if len(args) != 0 {
 		return false
 	}
-	if s.player == nil {
-		s.sendSysMessage("You must be in game to use that command.")
-		return true
-	}
-	if s.server == nil {
-		return false
-	}
-	total, err := s.server.distributeArenaPoints(ctx)
-	if err != nil {
-		s.sendSysMessage("Arena point distribution failed.")
-		return true
-	}
-	s.sendSysMessage(fmt.Sprintf("Arena points distributed: %d points granted.", total))
+	s.server.arenaTeams.distributePoints(ctx)
 	return true
 }
 

@@ -1484,14 +1484,8 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		// residual. WG is NOT gated here: Battlefield HandleKill is
 		// the separate player && attacker != victim arm and its handler
 		// already nil-gates the killer.
-		if killer != nil && !killer.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.killPlayer(ctx, s, killer) }) && killer.bgData.InstanceID != 0 {
-			// Arena::HandleKillPlayer (Arena.cpp:118-126) base leg:
-			// the killer's arena killing-blows credit. Placed ahead
-			// of the victim-arena alive/win arm below, mirroring the
-			// C++ base-scores-then-world-state order; the helper
-			// no-ops for non-arena killers.
-			s.server.creditArenaKillingBlow(s, killer)
-			s.server.handleArenaPlayerDeath(s)
+		if killer != nil {
+			killer.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.killPlayer(ctx, s, killer) })
 		}
 		s.server.handleWGPlayerDeath(s, killer)
 	}
@@ -2274,7 +2268,7 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 	var grave wotlk.WorldSafeLoc
 	var ok bool
 	bg := s.liveBattleground()
-	if bg != nil {
+	if bg != nil && !bg.arena {
 		if loc, found, err := s.server.Data.WorldSafeLoc(bg.zone.closestGraveyard(bg.view.Load(), s)); err == nil && found {
 			grave, ok = loc, true
 		}
@@ -2290,10 +2284,8 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 			grave, ok = loc, true
 		}
 	} else {
-		// Player.cpp:5127-5134: a battleground member's grave comes from
-		// bg->GetClosestGraveyard alone, with no generic fallback, so an
-		// override miss stays put (Player.cpp:5141-5152) instead of
-		// falling through to the ObjectMgr lookup; arenas have no override.
+		// Arenas do not override Battleground::GetClosestGraveyard
+		// (Battleground.cpp:1777), which is the same generic lookup.
 		grave, ok = s.server.closestGraveyard(ctx, s.player.X, s.player.Y, s.player.Z, s.player.Map, s.player.Zone, team)
 	}
 	if ok {

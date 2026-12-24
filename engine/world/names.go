@@ -110,5 +110,5 @@ func (s *Server) validCharterName(name string) bool {
 
 // charterNameUsable is the reserved and charter name gate shared by the petition handlers and the guild and arena commands.
 func (s *session) charterNameUsable(ctx context.Context, name string) bool {
-	return !s.isReservedName(ctx, name) && s.server.validCharterName(name)
+	return !s.server.isReservedName(ctx, name) && s.server.validCharterName(name)
 }

@@ -31,6 +31,9 @@ const (
 	bgQueueTypeCount
 )
 
+// bgWaitSampleCount is COUNT_OF_PLAYERS_TO_AVERAGE_WAIT_TIME (BattlegroundQueue.h:31).
+const bgWaitSampleCount = 10
+
 // bgQueueTypeID is BattlegroundMgr::BGQueueTypeId (BattlegroundMgr.cpp:737).
 func bgQueueTypeID(bgTypeID uint32, arenaType uint8) uint32 {
 	switch bgTypeID {
@@ -182,7 +185,7 @@ func (q *battlegroundQueue) averageWait(group *bgGroupQueueInfo, bracket uint32)
 }
 
 // removePlayer is BattlegroundQueue::RemovePlayer (BattlegroundQueue.cpp:290-410).
-func (q *battlegroundQueue) removePlayer(guid uint64, decreaseInvited bool) {
+func (q *battlegroundQueue) removePlayer(ctx context.Context, guid uint64, decreaseInvited bool) {
 	info := q.players[guid]
 	if info == nil {
 		return
@@ -210,6 +213,7 @@ func (q *battlegroundQueue) removePlayer(guid uint64, decreaseInvited bool) {
 				if len(group.players) == 0 {
 					q.groups[bracket][index] = append(q.groups[bracket][index][:i:i], q.groups[bracket][index][i+1:]...)
 				}
+				q.leaveRatedQueue(ctx, group, guid, decreaseInvited)
 				return
 			}
 		}
@@ -228,6 +232,9 @@ func (q *battlegroundQueue) inviteGroup(group *bgGroupQueueInfo, bg *battlegroun
 	}
 	group.isInvitedToBGInstanceGUID = bg.instanceID
 	group.removeInviteTime = gameTimeMS() + bgInviteAcceptTimeMS
+	if bg.arena && bg.rated {
+		bg.arenaTeamIDs[bgTeamIndex(group.team)] = group.arenaTeamID
+	}
 	for _, guid := range queueGroupGUIDs(group) {
 		sess := q.manager.connectedPlayer(guid)
 		if sess == nil {
@@ -280,7 +287,7 @@ func (q *battlegroundQueue) updateEvents(ctx context.Context, diff uint32) {
 			q.manager.server.trackBGDeserterByGUID(ctx, event.guid, bgDesertionTypeNoEnter)
 		}
 		sess.bgQueues[slot] = bgQueueEntry{}
-		q.removePlayer(event.guid, true)
+		q.removePlayer(ctx, event.guid, true)
 		if bg != nil && bg.isBattleground() && bg.status != BGStatusWaitLeave {
 			q.manager.scheduleQueueUpdate(0, 0, q.queueType, event.bgTypeID, bg.bracketID)
 		}
@@ -304,8 +311,8 @@ func (q *battlegroundQueue) checkPremade(bracket, minPlayers, maxPlayers uint32)
 	return ali, horde, false
 }
 
-// update is BattlegroundQueue::BattlegroundQueueUpdate (BattlegroundQueue.cpp:781-893) for battlegrounds.
-func (q *battlegroundQueue) update(ctx context.Context, bgTypeID, bracketID uint32) {
+// update is BattlegroundQueue::BattlegroundQueueUpdate (BattlegroundQueue.cpp:781-1000).
+func (q *battlegroundQueue) update(ctx context.Context, bgTypeID, bracketID uint32, arenaType uint8, rating uint32, rated bool) {
 	groups := &q.groups[bracketID]
 	if len(groups[0])+len(groups[1])+len(groups[2])+len(groups[3]) == 0 {
 		return
@@ -330,15 +337,19 @@ func (q *battlegroundQueue) update(ctx context.Context, bgTypeID, bracketID uint
 	if !found {
 		return
 	}
+	if arenaType != 0 {
+		q.updateArenas(ctx, bracket, arenaType, rated, rating)
+		return
+	}
 	minPlayers, testing := template.minPlayersPerTeam, s.bgTestingEnabled()
 	if testing {
 		minPlayers = 1
 	}
-	if ali, horde, ok := q.checkPremade(bracketID, minPlayers, template.maxPlayersPerTeam); ok && !q.startMatch(ctx, bgTypeID, bracket, ali, horde) {
+	if ali, horde, ok := q.checkPremade(bracketID, minPlayers, template.maxPlayersPerTeam); ok && !q.startMatch(ctx, bgTypeID, bracket, 0, ali, horde) {
 		return
 	}
 	if ali, horde, ok := checkNormalMatch(groups[bgQueueNormalAlliance], groups[bgQueueNormalHorde], minPlayers, template.maxPlayersPerTeam, invitation, testing, true); ok {
-		q.startMatch(ctx, bgTypeID, bracket, ali, horde)
+		q.startMatch(ctx, bgTypeID, bracket, 0, ali, horde)
 	}
 }
 
@@ -350,8 +361,8 @@ func (q *battlegroundQueue) invitePools(ali, horde *bgSelectionPool, bg *battleg
 	}
 }
 
-func (q *battlegroundQueue) startMatch(ctx context.Context, bgTypeID uint32, bracket bgBracket, ali, horde *bgSelectionPool) bool {
-	bg := q.manager.createBattleground(ctx, bgTypeID, bracket)
+func (q *battlegroundQueue) startMatch(ctx context.Context, bgTypeID uint32, bracket bgBracket, arenaType uint8, ali, horde *bgSelectionPool) bool {
+	bg := q.manager.createBattleground(ctx, bgTypeID, bracket, arenaType, false)
 	if bg == nil {
 		if q.manager.server.Logger != nil {
 			q.manager.server.Logger.Error("cannot create battleground", "type", bgTypeID)

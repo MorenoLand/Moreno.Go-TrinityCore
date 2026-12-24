@@ -432,7 +432,6 @@ func (s *Server) dealDirectDamageToPlayerWithDurability(ctx context.Context, att
 		// the killer achievement arms — DAMAGE_DONE capped at the victim's
 		// pre-damage health (no overkill credit), HIGHEST_HIT_DEALT the
 		// full amount — the player-twin precedent (combat.go:1735-1738).
-		s.updateArenaDamageScore(attackerSess, damage)
 		s.addBGScore(attackerSess, func(score *bgPlayerScore) { score.DamageDone += damage })
 		attackerSess.updateCriteria(criteriaTypeDamageDone, min(damage, ts.player.Health), 0, criteriaRef{player: ts})
 		attackerSess.setAchievementCriteria(criteriaTypeHighestHitDealt, 0, damage)

@@ -705,8 +705,7 @@ func (s *session) handleCharDelete(ctx context.Context, payload []byte) bool {
 	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM guild WHERE leaderguid = ?", guid).Scan(&guildLeaderCount); err == nil && guildLeaderCount > 0 {
 		return sendCharacterResult(s, uint16(protocol.OpcodeSMSG_CHAR_DELETE), charDeleteFailedGuildLeader)
 	}
-	var arenaCaptainCount int
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM arena_team WHERE captainGuid = ?", guid).Scan(&arenaCaptainCount); err == nil && arenaCaptainCount > 0 {
+	if s.server.arenaTeams.teamByCaptain(guid) != nil {
 		return sendCharacterResult(s, uint16(protocol.OpcodeSMSG_CHAR_DELETE), charDeleteFailedArenaCaptain)
 	}
 	var accountID uint32
@@ -747,6 +746,7 @@ func (s *session) handleCharDelete(ctx context.Context, payload []byte) bool {
 		}
 		mailIDs = s.server.reserveMailIDs(len(doomedMails))
 	}
+	s.server.arenaTeams.leaveAll(ctx, guid)
 	var mailNotifyGUIDs []uint64
 	tx, err := s.server.CharactersStore.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -1030,22 +1030,19 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	// login packet reads the today/yesterday fields.
 	s.updateHonorFields()
 	s.grantEarnedAchievementTitles()
-	s.restoreBattlegroundLoginQueue(ctx, state)
+	if s.bgData.InstanceID != 0 && teleIsBattlegroundOrArena(mapEntry) {
+		s.restoreLiveBattleground()
+	}
 	if (mapEntry.IsBattleground() || mapEntry.IsBattleArena()) && s.bgData.InstanceID == 0 {
 		// Player::LoadFromDB (Player.cpp:17603-17637) "Bg was not found"
 		// leg: a battleground map with no battleground instance relocates
 		// to the entry point, or homebind when none was ever recorded.
-		// restoreBattlegroundLoginQueue early-returns on bgData 0, so
-		// without this an offline summon into a BG/arena map stranded the
-		// player in that map with the stale saved instance id and no
-		// battleground. C++ zeroes the instance id on this leg.
 		if s.hasBattlegroundEntryPoint() {
 			s.relocateLoginToBGEntryPoint()
 			state.InstanceID = 0
 		} else if err := s.recoverLoginHomebindOrStart(ctx, &state); err != nil {
 			return true
 		}
-		s.clearAFKLeaveState()
 		mapEntry, mapFound, err = s.server.Data.Map(state.Map)
 		if err != nil || !mapFound {
 			return true
@@ -2104,24 +2101,8 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	// the id without an invite and is NOT added: "at relogin/tele player
 	// not invited; only add to bg group and object, if the player was
 	// invited"). The login path never runs the ack handler, so it is
-	// excluded like the clear leg above. The arena arm re-admits to the
-	// live roster (freshPort=false: no power reset on a re-add); the
-	// non-arena arm re-joins the BG raid. A roster-less arena landing
-	// (no live match) adds nothing, matching C++'s GetBattleground()
-	// null arm.
+	// excluded like the clear leg above.
 	rejoin := !s.initialLoginPending && s.bgData.InstanceID != 0 && teleIsBattlegroundOrArena(mapEntry) && s.isInvitedForBattlegroundInstance(s.bgData.InstanceID)
-	if rejoin && s.liveBattleground() == nil {
-		if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
-			arena.mu.RLock()
-			team, inRoster := arena.PlayerTeams[s.playerGUID]
-			arena.mu.RUnlock()
-			if inRoster {
-				s.server.addPlayerToArena(s, team, arena, false)
-			}
-		} else {
-			s.server.addOrSetPlayerToCorrectBGGroup(s)
-		}
-	}
 	// BattlegroundMap::AddPlayerToMap (Map.cpp:4347-4358) resets
 	// m_InstanceValid unconditionally before Map::AddPlayerToMap:
 	// battleground maps do not homebind. The ack tail's
@@ -2994,12 +2975,12 @@ func sendCharacterResult(s *session, opcode uint16, result uint8) bool {
 // Returns 0 on success.
 // isReservedName mirrors ObjectMgr::IsReservedName (ObjectMgr.cpp:8515-8524):
 // lowercased exact match against the reserved_name rows.
-func (s *session) isReservedName(ctx context.Context, name string) bool {
-	if s == nil || s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
+func (s *Server) isReservedName(ctx context.Context, name string) bool {
+	if s == nil || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return false
 	}
 	var reserved int
-	if err := s.server.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
+	if err := s.CharactersStore.DB.QueryRowContext(ctx, "SELECT COUNT(*) FROM reserved_name WHERE LOWER(name) = ?", strings.ToLower(name)).Scan(&reserved); err == nil && reserved > 0 {
 		return true
 	}
 	return false
@@ -3961,8 +3942,7 @@ func (s *session) handleCharRaceChange(ctx context.Context, payload []byte) bool
 		return sendRaceChange(charCreateNameInUse)
 	}
 	// Arena team captain cannot race change (CharacterHandler.cpp:1738-1742).
-	var isCaptain int
-	if err := cdb.QueryRowContext(ctx, "SELECT 1 FROM arena_team WHERE captainGuid = ?", uint32(guid)).Scan(&isCaptain); err == nil {
+	if s.server.arenaTeams.teamByCaptain(guid) != nil {
 		return sendRaceChange(charCreateCharacterArenaLeader)
 	}
 
@@ -4158,8 +4138,7 @@ func (s *session) handleCharFactionChange(ctx context.Context, payload []byte) b
 		}
 		// Arena team captain cannot faction change
 		// (CharacterHandler.cpp:1738-1742, CHAR_CREATE_CHARACTER_ARENA_LEADER).
-		var isCaptain int
-		if err := cdb.QueryRowContext(ctx, "SELECT 1 FROM arena_team WHERE captainGuid = ?", uint32(guid)).Scan(&isCaptain); err == nil {
+		if s.server.arenaTeams.teamByCaptain(guid) != nil {
 			return sendFactionChange(charCreateCharacterArenaLeader)
 		}
 
@@ -4253,7 +4232,7 @@ func (s *session) handleCharFactionChange(ctx context.Context, payload []byte) b
 					_, _ = cdb.ExecContext(ctx, "DELETE FROM guild_member WHERE guid = ?", guid)
 				}
 			}
-			leaveAllArenaTeams(ctx, s.server, cdb, guid)
+			s.server.arenaTeams.leaveAll(ctx, guid)
 		}
 
 		// Delete friends list and social interactions: only when the account
@@ -5033,11 +5012,7 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 				s.trackBGDeserter(ctx, bgDesertionTypeInviteLogout)
 			}
 		}
-		if s.logoutLiveBattleground() {
-			s.pauseAFKIdleProgression()
-		} else {
-			s.handleLeaveBattlefield(ctx, nil, true, false)
-		}
+		s.logoutLiveBattleground()
 	}
 	if s.trade != nil {
 		// Reference: Player::CleanupsBeforeDelete (Player.cpp:471) -> TradeCancel(false):

@@ -1,7 +1,8 @@
 package world
 
 import (
-	"sort"
+	"maps"
+	"slices"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
@@ -40,6 +41,7 @@ type bgPlayerScore struct {
 	MinesCaptured        uint32 // AV
 	DemolishersDestroyed uint32 // SA
 	GatesDestroyed       uint32 // SA (SCORE_DESTROYED_WALL)
+	ArenaTeam            uint8  // arena: the player's PvP team id
 }
 
 // addBGScore is Battleground::UpdatePlayerScore (Battleground.cpp:1223) for the
@@ -93,6 +95,10 @@ func (s *Server) bgKillPlayerScores(mapID, instanceID uint32) map[uint64]bgPlaye
 	return out
 }
 
+func sortedScoreGUIDs(scores map[uint64]bgPlayerScore) []uint64 {
+	return slices.Sorted(maps.Keys(scores))
+}
+
 // buildNonArenaPvPLogDataPacket ports Battleground::BuildPvPLogDataPacket
 // (Battleground.cpp:1196-1221) for the non-arena arm: type byte 0, the
 // ended/winner block, the row count, then one BattlegroundScore::AppendToPacket
@@ -103,11 +109,7 @@ func (s *Server) bgKillPlayerScores(mapID, instanceID uint32) map[uint64]bgPlaye
 // counter, and Go GUIDs share the counter in their low bits.
 func (s *Server) buildNonArenaPvPLogDataPacket(mapID, instanceID, bgTypeID uint32) []byte {
 	table := s.bgKillPlayerScores(mapID, instanceID)
-	guids := make([]uint64, 0, len(table))
-	for guid := range table {
-		guids = append(guids, guid)
-	}
-	sort.Slice(guids, func(i, j int) bool { return guids[i] < guids[j] })
+	guids := sortedScoreGUIDs(table)
 
 	ended, winner := false, uint8(0)
 	if bg := s.bgManager.battleground(instanceID); bg != nil {
