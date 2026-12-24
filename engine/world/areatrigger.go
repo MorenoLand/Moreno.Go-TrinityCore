@@ -213,12 +213,11 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 			s.server.handleEOTSFlagCaptureTrigger(s, triggerID)
 		}
 	}
-	if s.player.Map == WSGMapID {
-		switch triggerID {
-		case 3646, 3647:
-			s.server.handleWSGFlagCaptureTrigger(s, triggerID)
+	s.inBattleground(func(ctx context.Context, bg *battleground) {
+		if bg.status == BGStatusInProgress {
+			bg.zone.handleAreaTrigger(ctx, s, triggerID)
 		}
-	}
+	})
 
 	// Like the arena arm above (MiscHandler.cpp:697-700), the BG arm does not
 	// return: execution continues to the teleport arm below.

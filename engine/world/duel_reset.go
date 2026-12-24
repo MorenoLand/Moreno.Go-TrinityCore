@@ -227,7 +227,7 @@ func (s *session) restoreDuelMana() {
 // full health; full mana / zeroed rage / full energy / zeroed runic
 // power by power type.
 func (s *session) resetAllPowers() {
-	if s == nil || s.player == nil || s.server == nil || !s.server.Config.ResetDuelHealthMana {
+	if s == nil || s.player == nil {
 		return
 	}
 	s.playerStateMu.Lock()

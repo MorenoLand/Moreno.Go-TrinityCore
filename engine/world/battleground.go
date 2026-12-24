@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"math/rand"
 	"time"
 
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
@@ -18,14 +17,9 @@ func (s *session) handleBattlemasterHello(ctx context.Context, payload []byte) b
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	// BattleGroundHandler.cpp:41: `recvData >> guid` reads a packed GUID
-	// (ObjectGuid::ReadFromPacket); a raw 8-byte read misparsed it — packed
-	// payloads with a full mask are 9 bytes and start with the mask byte, so
-	// raw reads yielded garbage guids, the interact gate below never passed,
-	// and every hello no-op'd (same bug class as the 06:39 ReportPvPAFK fix).
-	// Truncated packed payloads throw in C++, so a read error reports nothing.
+	// BattleGroundHandler.cpp:44: `recvData >> guid` reads eight raw bytes (ObjectGuid.cpp:76).
 	r := protocol.NewReader(payload)
-	bmGUID, err := r.ReadPackedGUID()
+	bmGUID, err := r.ReadU64()
 	if err != nil {
 		return true
 	}
@@ -347,33 +341,18 @@ func (s *session) handleBattlemasterJoin(ctx context.Context, payload []byte) bo
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	// BattleGroundHandler.cpp:76: `recvData >> guid` reads a packed GUID; a
-	// raw 8-byte read misaligned every field after it (the guid is only
-	// logged in C++, but bgTypeId/instanceId/joinAsGroup then ran on the
-	// packed bytes), so real-client joins silently failed the BattlemasterList
-	// lookup below. Truncated packets throw in C++ → drop with the
-	// connection open (WorldSession.cpp:427-432), never close it.
+	// BattleGroundHandler.cpp:83: `recvData >> guid` reads eight raw bytes (ObjectGuid.cpp:76).
 	r := protocol.NewReader(payload)
-	if _, err := r.ReadPackedGUID(); err != nil {
+	if _, err := r.ReadU64(); err != nil {
 		return true
 	}
 	bgTypeID, err := r.ReadU32()
 	if err != nil {
 		return true
 	}
-	// BattleGroundHandler.cpp:85: instance id, 0 if First Available selected.
-	// C++ spends it only on resolving bg/template (Handler:114-119); it is
-	// never stored in the queue entry (AddGroup sets IsInvitedToBGInstanceGUID
-	// to 0, BattlegroundQueue.cpp:143), so it is read for alignment only and
-	// the entry below stores 0 until the simulate invite fire sets the
-	// invited instance id. The join-time WAIT_QUEUE packet's live client
-	// id (builder, BattlegroundMgr.cpp:209) needs the bgDataStore lookup
-	// Go has no twin of (battleground_mgr.go header), and Go's own
-	// battlefield list now advertises claimed ids, but the join
-	// packet still needs a live-instance resolution — so 0, the
-	// template fallback for an unresolvable id, stands for the join
-	// packet; echoing the raw packet id would invent a live instance.
-	if _, err := r.ReadU32(); err != nil {
+	// BattleGroundHandler.cpp:85: instance id, 0 if First Available selected; it only picks the battleground of the status packet.
+	instanceID, err := r.ReadU32()
+	if err != nil {
 		return true
 	}
 	joinAsGroup, err := r.ReadU8()
@@ -395,13 +374,10 @@ func (s *session) handleBattlemasterJoin(ctx context.Context, payload []byte) bo
 		return true
 	}
 
-	// BattleGroundHandler.cpp:90-94 — DisableMgr::IsDisabledFor(DISABLE_TYPE_BATTLEGROUND, bgTypeId)
-	// → PSendSysMessage(LANG_BG_DISABLED) + return. Gate bridged via the arena unit's
-	// battlegroundDisabled helper; the message text (trinity_string 747) is not seeded anywhere in
-	// this repo (world.sql creates the table with zero rows), so no message is sent on the disabled
-	// arm — same documented delta as the arena unit.
+	// BattleGroundHandler.cpp:96-100 — DisableMgr::IsDisabledFor(DISABLE_TYPE_BATTLEGROUND, bgTypeId)
+	// → PSendSysMessage(LANG_BG_DISABLED) + return.
 	if s.battlegroundDisabled(ctx, bgTypeID) {
-		s.debug("battlemaster join rejected: battleground disabled", "account", s.accountName, "bg", bgTypeID)
+		s.sendSysString(ctx, langBGDisabled)
 		return true
 	}
 
@@ -410,6 +386,10 @@ func (s *session) handleBattlemasterJoin(ctx context.Context, payload []byte) bo
 	// s.bgData.InstanceID (spells.go:2000 precedent); the gate covers both the solo and
 	// the group arms since it sits before the joinAsGroup split.
 	if s.bgData.InstanceID != 0 {
+		return true
+	}
+	if bgRunsLive(bgTypeID) {
+		s.server.bgManager.post(func(ctx context.Context) { s.server.bgManager.join(ctx, s, bgTypeID, instanceID, joinAsGroup != 0) })
 		return true
 	}
 
@@ -593,20 +573,6 @@ const bgInviteAcceptWindow = 60 * time.Second
 // invite dialog this long after the pop if the player still hasn't responded.
 const bgInvitationRemindTime = 20 * time.Second
 
-// resolveRandomBGType is the Go form of the GetRandomBG call in
-// BattlegroundMgr::CreateNewBattleground (BattlegroundMgr.cpp:353): the
-// queued random type resolves to one concrete battleground, or
-// BATTLEGROUND_TYPE_NONE (0) when no template/DBC/candidate exists —
-// 0 doubles as the entry's unresolved marker, so the pop falls back to
-// the queued type's map. The roll is the weightedRandomIndex convention
-// (getRandomBG, battleground_mgr.go).
-func (s *session) resolveRandomBGType() uint32 {
-	if s == nil || s.server == nil {
-		return battlegroundTypeNone
-	}
-	return s.server.getRandomBG(context.Background(), battlegroundRB, rand.Float64())
-}
-
 // simulateBGQueueInvite arms the queue-pop simulation for one queued slot:
 // after bgSimulatedInviteDelay the entry flips to STATUS_WAIT_JOIN with the
 // given instance id (0 → a fresh synthetic id is minted at fire time) and
@@ -628,9 +594,6 @@ func (s *session) simulateBGQueueInvite(slot int, joinTime time.Time, instanceID
 		return
 	}
 	bgTypeID := entry.BgTypeID
-	if entry.ResolvedBgTypeID == 0 && bgTypeID == battlegroundRB {
-		entry.ResolvedBgTypeID = s.resolveRandomBGType()
-	}
 	time.AfterFunc(bgSimulatedInviteDelay, func() {
 		if s == nil || !s.playerLoaded || s.player == nil {
 			return
@@ -975,13 +938,7 @@ func (s *session) handleBattlemasterJoinGroup(bgTypeID uint32) {
 	// GetAverageQueueWaitTime; sendBattlefieldStatus answers it from the
 	// average-wait ring the simulate invite fire feeds.
 	// One shared synthetic instance id for the simulated pop, like the
-	// C++ GroupQueueInfo's single IsInvitedToBGInstanceGUID — and one
-	// shared random-BG resolution for the same reason: C++ invites the
-	// group to the single battleground CreateNewBattleground returns.
-	sharedResolved := uint32(0)
-	if bgTypeID == battlegroundRB {
-		sharedResolved = s.resolveRandomBGType()
-	}
+	// C++ GroupQueueInfo's single IsInvitedToBGInstanceGUID.
 	simInstanceID := s.server.mintBGInstanceID()
 	for _, member := range members {
 		slot := memberFreeBGQueueIndex(member)
@@ -992,7 +949,7 @@ func (s *session) handleBattlemasterJoinGroup(bgTypeID uint32) {
 		// InstanceID stays 0 until the simulate invite fire: AddGroup sets
 		// IsInvitedToBGInstanceGUID to 0 (BattlegroundQueue.cpp:143), same
 		// as the solo arm above.
-		member.bgQueues[slot] = bgQueueEntry{Active: true, BgTypeID: bgTypeID, ResolvedBgTypeID: sharedResolved, JoinTime: joinTime, Status: BGStatusWaitQueue}
+		member.bgQueues[slot] = bgQueueEntry{Active: true, BgTypeID: bgTypeID, JoinTime: joinTime, Status: BGStatusWaitQueue}
 		member.sendBattlefieldStatus(uint8(slot))
 		// No live matchmaker: simulate the queue pop (see simulateBGQueueInvite).
 		member.simulateBGQueueInvite(slot, joinTime, simInstanceID)
@@ -1145,12 +1102,9 @@ func (s *session) handleBattlemasterJoinArena(ctx context.Context, payload []byt
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	// BattleGroundHandler.cpp:615: `recvData >> guid` reads a packed GUID; a
-	// raw 8-byte read misparsed it, so the GetNPCIfCanInteractWith gate below
-	// never passed and every arena join no-op'd (same bug class as the
-	// battlemaster-hello fix). Truncated packets throw in C++ → drop.
+	// BattleGroundHandler.cpp:620: `recvData >> guid` reads eight raw bytes (ObjectGuid.cpp:76).
 	r := protocol.NewReader(payload)
-	guid, err := r.ReadPackedGUID()
+	guid, err := r.ReadU64()
 	if err != nil {
 		return true
 	}
@@ -1609,6 +1563,10 @@ func (s *session) handleBattlefieldPort(ctx context.Context, payload []byte) boo
 	if slot == -1 {
 		return true
 	}
+	if bgRunsLive(bgTypeID) {
+		s.server.bgManager.post(func(ctx context.Context) { s.server.bgManager.port(ctx, s, bgTypeID, action != 0) })
+		return true
+	}
 	entry := &s.bgQueues[slot]
 
 	// !ginfo.IsInvitedToBGInstanceGUID && action == 1 (BattleGroundHandler.cpp:396-401):
@@ -1753,7 +1711,6 @@ func (s *session) handleBattlefieldPort(ctx context.Context, payload []byte) boo
 			// uses; the non-arena arms key off player.Map and no-op for a
 			// jumper who never landed on the old BG map, exactly as the
 			// leave path does, while the arena arm is roster-keyed.
-			s.server.handleWSGPlayerLeave(s, s.player.Map)
 			s.server.handleEOTSPlayerLeave(s, s.player.Map)
 			s.server.handleSAPlayerLeave(s)
 			s.server.handleICPlayerLeave(s)
@@ -1834,9 +1791,6 @@ func (s *session) handleBattlefieldPort(ctx context.Context, payload []byte) boo
 		// match's restored slots. Arenas keep their startArenaMatch arming.
 		if !entry.IsArena && freshPort {
 			s.server.rearmNonArenaBGMatchStartTimeOnFirstAccept(s, entry.MapID)
-			// WSG's own start-delay countdown for the grave gate's Started
-			// proxy (armWSGStartDelayOnFirstAccept no-ops off the WSG map).
-			s.server.armWSGStartDelayOnFirstAccept(s, entry.MapID)
 		}
 		// C++ SetBGTeam(team) stores arenaFaction = team == ALLIANCE ? 1 : 0
 		// (Player.cpp:22458-22461); teamForRace is 0 alliance / 1 horde, so the
@@ -1963,6 +1917,10 @@ func (s *session) handleBattlefieldStatus(ctx context.Context, payload []byte) b
 		// C++ sends no packet for slots with no queue type
 		// (BattleGroundHandler.cpp:554-556).
 		if !s.bgQueues[slot].Active {
+			continue
+		}
+		if bgRunsLive(s.bgQueues[slot].BgTypeID) {
+			s.server.bgManager.post(func(ctx context.Context) { s.server.bgManager.sendStatus(ctx, s, int(slot)) })
 			continue
 		}
 		s.sendBattlefieldStatus(slot)
@@ -2100,6 +2058,10 @@ func (s *session) restoreBattlegroundLoginQueue(ctx context.Context, state playe
 	}
 	bgTypeID, arenaType, isArena, ok := battlegroundTypeForMap(state.Map)
 	if !ok {
+		return
+	}
+	if bgHasZone(bgTypeID) {
+		s.restoreLiveBattleground()
 		return
 	}
 	// Player::LoadFromDB (Player.cpp:17591-17637): an arena login restores
@@ -2353,37 +2315,14 @@ func (s *session) relocateLoginToBGEntryPoint() {
 	s.player.Orientation = s.bgData.JoinO
 }
 
-// peekWSGMatchStartTime reads the WSG state's lazily armed match clock
-// (MatchStartTime, the Go form of GetStartTime for the timeout arm) without
-// creating a state; zero when the match has seen no flag interaction yet.
-func (s *Server) peekWSGMatchStartTime(mapID uint32) time.Time {
-	if s == nil || mapID != WSGMapID {
-		return time.Time{}
-	}
-	s.wsgMu.RLock()
-	state := s.wsgState[mapID]
-	s.wsgMu.RUnlock()
-	if state == nil {
-		return time.Time{}
-	}
-	state.mu.Lock()
-	defer state.mu.Unlock()
-	return state.MatchStartTime
-}
-
-// peekNonArenaBGMatchStartTime reads the per-map match clock for the six
-// non-arena maps without creating a state, following peekNonArenaBGState's
-// registry pattern (AV under objectsMu, the rest under their own registry
-// mu). WSG delegates to peekWSGMatchStartTime (lazily armed, zero before
-// the first flag interaction); AB/EOTS/AV/SA/IC read the MatchStartTime
-// armed at state creation. Zero when no state exists.
+// peekNonArenaBGMatchStartTime reads the per-map match clock without
+// creating a state (AV under objectsMu, the rest under their own registry
+// mu). Zero when no state exists.
 func (s *Server) peekNonArenaBGMatchStartTime(mapID uint32) time.Time {
 	if s == nil {
 		return time.Time{}
 	}
 	switch mapID {
-	case WSGMapID:
-		return s.peekWSGMatchStartTime(mapID)
 	case ABMapID:
 		s.abMu.RLock()
 		state := s.abState[mapID]
@@ -2560,7 +2499,7 @@ func (s *Server) rearmNonArenaBGMatchStartTimeOnFirstAccept(accepting *session, 
 	}
 	s.triggerBGEvent(mapID, scripting.BGEventOnStart)
 	if event := battlegroundStartEvents[mapID]; event != 0 {
-		time.AfterFunc(wsgStartDelay, func() {
+		time.AfterFunc(bgStartDelay, func() {
 			if exists, ended := s.peekNonArenaBGState(mapID); exists && !ended {
 				for _, sess := range s.bgRewardTargets(mapID) {
 					sess.startTimedAchievement(timedTypeEvent, event)
@@ -2570,8 +2509,11 @@ func (s *Server) rearmNonArenaBGMatchStartTimeOnFirstAccept(accepting *session, 
 	}
 }
 
+// bgStartDelay is BG_START_DELAY_2M (Battleground.h), the time from the first entry to the doors.
+const bgStartDelay = 2 * time.Minute
+
 // battlegroundStartEvents holds the *_EVENT_START_BATTLE timed achievement event started when the doors open.
-var battlegroundStartEvents = map[uint32]uint32{WSGMapID: 8563, ABMapID: 9158, AVMapID: 9166, EOTSMapID: 13180}
+var battlegroundStartEvents = map[uint32]uint32{ABMapID: 9158, AVMapID: 9166, EOTSMapID: 13180}
 
 // peekNonArenaBGState peeks the per-map battleground state for the six
 // non-arena maps without creating one, following bgAutoRemoveRemaining's
@@ -2586,17 +2528,6 @@ func (s *Server) peekNonArenaBGState(mapID uint32) (exists, ended bool) {
 	}
 	winner := func(w int8) (bool, bool) { return true, w >= 0 }
 	switch mapID {
-	case WSGMapID:
-		s.wsgMu.RLock()
-		state := s.wsgState[mapID]
-		s.wsgMu.RUnlock()
-		if state == nil {
-			return false, false
-		}
-		state.mu.Lock()
-		w := state.Winner
-		state.mu.Unlock()
-		return winner(w)
 	case ABMapID:
 		s.abMu.RLock()
 		state := s.abState[mapID]
@@ -3325,6 +3256,13 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
+	if bg := s.liveBattleground(); bg != nil && !fromLogout {
+		if payload != nil && (len(payload) < 8 || s.isInCombat() && bg.view.Load().Status != BGStatusWaitLeave) {
+			return true
+		}
+		s.server.bgManager.post(func(ctx context.Context) { s.server.bgManager.leaveBattleground(ctx, s, !skipEntryTeleport) })
+		return true
+	}
 	// Capture the BG the leaver is in before any arm below zeroes
 	// InstanceID or deactivates the queue slots: Battleground::Update
 	// (Battleground.cpp:164-186) deletes an empty BG at any status, so the
@@ -3484,7 +3422,6 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 		}
 	}
 	if s.server != nil {
-		s.server.handleWSGPlayerLeave(s, s.player.Map)
 		s.server.handleEOTSPlayerLeave(s, s.player.Map)
 		s.server.handleSAPlayerLeave(s)
 		s.server.handleICPlayerLeave(s)
@@ -3534,7 +3471,7 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 		s.server.removePlayerFromBGRaid(s)
 		// Battleground.cpp:918-920: SetBattlegroundId(0,
 		// BATTLEGROUND_TYPE_NONE) + SetBGTeam(0). SetBGTeam(0) also writes the PLAYER_BYTES_3
-		// arena-faction byte: team 0 == ALLIANCE, so the byte is 1
+		// arena-faction byte: 1 only for the ALLIANCE team id, so 0 here
 		// (Player.cpp:22458-22461). The stale instance id previously
 		// kept gating corpse lootability (death.go), the group/guild BG
 		// gates (group.go, guild.go) and the BG-only spell checks
@@ -3542,7 +3479,7 @@ func (s *session) handleLeaveBattlefield(ctx context.Context, payload []byte, fr
 		s.bgData.InstanceID = 0
 		s.bgData.TypeID = 0
 		s.bgData.Team = 0
-		s.player.ArenaFaction = 1
+		s.player.ArenaFaction = 0
 		// Battleground.cpp:826-828: the C++ removes SPELL_AURA_MOD_SHAPESHIFT
 		// when the player carries spirit of redemption - mirrored exactly,
 		// like the arena-end twin (battleground_arena.go).
@@ -3773,17 +3710,6 @@ func (s *Server) bgStateNotEnded(mapID uint32) bool {
 		return false
 	}
 	switch mapID {
-	case WSGMapID:
-		s.wsgMu.RLock()
-		state := s.wsgState[WSGMapID]
-		s.wsgMu.RUnlock()
-		if state == nil {
-			return false
-		}
-		state.mu.Lock()
-		isEnded := state.Winner >= 0
-		state.mu.Unlock()
-		return !isEnded
 	case ABMapID:
 		s.abMu.RLock()
 		state := s.abState[ABMapID]
@@ -3897,8 +3823,6 @@ func (s *Server) deleteBGMapState(mapID uint32) {
 		return
 	}
 	switch mapID {
-	case WSGMapID:
-		s.deleteWSGState(mapID)
 	case ABMapID:
 		s.deleteABState(mapID)
 	case AVMapID:
@@ -4019,16 +3943,6 @@ func (s *Server) bgAutoRemoveRemaining(mapID uint32) uint32 {
 		state.mu.Lock()
 		winner, endedAt = state.Winner, state.EndedAt
 		state.mu.Unlock()
-	case WSGMapID:
-		s.wsgMu.RLock()
-		state := s.wsgState[mapID]
-		s.wsgMu.RUnlock()
-		if state == nil {
-			return 0
-		}
-		state.mu.Lock()
-		winner, endedAt = state.Winner, state.EndedAt
-		state.mu.Unlock()
 	case ABMapID:
 		s.abMu.RLock()
 		state := s.abState[mapID]
@@ -4141,14 +4055,6 @@ func (s *Server) updateBattlegroundWaitLeave(ctx context.Context, now time.Time)
 		if winner >= 0 && (endedAt.IsZero() || now.Sub(endedAt) >= bgWaitLeaveAutoRemove) {
 			due[mapID] = true
 		}
-	}
-	s.wsgMu.RLock()
-	wsg := s.wsgState[WSGMapID]
-	s.wsgMu.RUnlock()
-	if wsg != nil {
-		wsg.mu.Lock()
-		consider(WSGMapID, wsg.Winner, wsg.EndedAt)
-		wsg.mu.Unlock()
 	}
 	s.abMu.RLock()
 	ab := s.abState[ABMapID]
@@ -4264,8 +4170,6 @@ func bgPrematureMinPlayersFallback(mapID uint32) int {
 	switch mapID {
 	case AVMapID:
 		return 20
-	case WSGMapID:
-		return 5
 	case ABMapID:
 		return 6
 	case EOTSMapID:
@@ -4377,17 +4281,6 @@ func prematureCountdownStep(active *bool, timerMs *int64, diffMs int64, trigger 
 	}
 	*timerMs = newtime
 	return false, message
-}
-
-// finishWSGPremature ends a WSG match on premature expiry: a decided winner
-// takes the victory arm, a draw the tie arm (endWSGTie is the C++
-// EndBattleground neutral arm). The caller's wsg.mu is held.
-func (s *Server) finishWSGPremature(wsg *wsgBattlegroundState, mapID uint32, winner int8) {
-	if winner == 2 {
-		s.endWSGTie(wsg, mapID)
-		return
-	}
-	s.endWSGVictory(wsg, mapID, uint32(winner))
 }
 
 // finishABPremature ends an AB match on premature expiry. AB has no
@@ -4505,37 +4398,6 @@ func (s *Server) updateBattlegroundPrematureFinish(now time.Time) {
 	}
 	s.bgPrematureTickLast = now
 	prematureFinishMs := s.bgPrematureFinishTimerMs()
-
-	// WSG: score leg, base leg on ties.
-	s.wsgMu.RLock()
-	wsg := s.wsgState[WSGMapID]
-	s.wsgMu.RUnlock()
-	if wsg != nil {
-		wsg.mu.Lock()
-		ended := wsg.Winner >= 0
-		wsg.mu.Unlock()
-		if !ended {
-			ally, horde := s.bgRosterCounts(WSGMapID)
-			min := s.bgPrematureMinPlayers(WSGMapID)
-			wsg.mu.Lock()
-			if wsg.Winner < 0 {
-				expired, msg := prematureCountdownStep(&wsg.PrematureCountDown, &wsg.PrematureTimerMs, diffMs, prematureFinishMs > 0 && (ally < min || horde < min), prematureFinishMs)
-				if msg != "" {
-					s.broadcastBattlegroundMessage(WSGMapID, msg)
-				}
-				if expired {
-					winner := int8(0)
-					if w, ok := wsgPrematureWinner(wsg); ok {
-						winner = int8(w)
-					} else {
-						winner = bgBasePrematureWinner(ally, horde, min)
-					}
-					s.finishWSGPremature(wsg, WSGMapID, winner)
-				}
-			}
-			wsg.mu.Unlock()
-		}
-	}
 
 	// AB: node-count leg, base leg on ties.
 	s.abMu.RLock()
@@ -4938,14 +4800,9 @@ func (s *session) handleReportPvPAfk(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	// BattleGroundHandler.cpp:797: `ObjectGuid playerGuid; recvData >>
-	// playerGuid` reads a packed GUID (ByteBuffer::operator>> on ObjectGuid
-	// calls ReadPackedGuid); a raw 8-byte read misparses it — packed payloads
-	// with a full mask are 9 bytes and start with the mask byte, so raw reads
-	// yielded garbage guids and every AFK report no-op'd. Truncated packed
-	// payloads throw in C++, so a read error reports nothing.
+	// BattleGroundHandler.cpp:798: `recvData >> playerGuid` reads eight raw bytes (ObjectGuid.cpp:76).
 	r := protocol.NewReader(payload)
-	targetGUID, err := r.ReadPackedGUID()
+	targetGUID, err := r.ReadU64()
 	if err != nil {
 		return true
 	}
@@ -5076,7 +4933,13 @@ func (s *session) handleBattlegroundPlayerPositions(ctx context.Context, payload
 		// carrier is sent twice — matching the C++ wire output.
 		var flagCarriers []*session
 		if s.server != nil {
-			flagCarriers = append(flagCarriers, s.server.getWSGFlagCarriers(s.player.Map)...)
+			if bg := s.liveBattleground(); bg != nil {
+				for _, keeper := range bg.view.Load().FlagKeepers {
+					if carrier := s.server.findSessionByGUID(keeper); keeper != 0 && carrier != nil {
+						flagCarriers = append(flagCarriers, carrier)
+					}
+				}
+			}
 			eotsCarriers := s.server.getEOTSFlagCarriers(s.player.Map)
 			flagCarriers = append(flagCarriers, eotsCarriers...)
 			flagCarriers = append(flagCarriers, eotsCarriers...)

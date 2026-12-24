@@ -289,8 +289,11 @@ func (s *Server) removePlayerFromBGRaid(sess *session) {
 		s.groupsMu.Unlock()
 		return
 	}
-	teamIdx := bgRaidTeamIndex(sess.bgData.Team)
+	s.removeGUIDFromBGRaid(instanceID, bgRaidTeamIndex(sess.bgData.Team), sess.playerGUID, sess)
+}
 
+// removeGUIDFromBGRaid is the raid part of removePlayerFromBGRaid for a player who may be offline; sess is nil then.
+func (s *Server) removeGUIDFromBGRaid(instanceID uint32, teamIdx uint8, guid uint64, sess *session) {
 	s.groupsMu.Lock()
 	raids := s.bgRaids[instanceID]
 	g := s.groups[raids[teamIdx]]
@@ -300,7 +303,7 @@ func (s *Server) removePlayerFromBGRaid(sess *session) {
 	}
 	idx := -1
 	for i, m := range g.Members {
-		if m.GUID == sess.playerGUID {
+		if m.GUID == guid {
 			idx = i
 			break
 		}
@@ -309,13 +312,13 @@ func (s *Server) removePlayerFromBGRaid(sess *session) {
 		s.groupsMu.Unlock()
 		return
 	}
-	wasLeader := g.LeaderGUID == sess.playerGUID
+	wasLeader := g.LeaderGUID == guid
 	g.Members = append(g.Members[:idx], g.Members[idx+1:]...)
 	refreshGroupMaxEnchantingLevel(s, g)
 	// Player::RemoveFromBattlegroundOrBattlefieldRaid
 	// (Player.cpp:24496-24505): unlink the raid, re-link the original group
 	// when one was stashed.
-	if sess.groupID == g.ID {
+	if sess != nil && sess.groupID == g.ID {
 		sess.groupID = sess.originalGroupID
 		sess.originalGroupID = 0
 		sess.originalSubGroup = 0
@@ -343,6 +346,11 @@ func (s *Server) removePlayerFromBGRaid(sess *session) {
 	}
 	s.groupsMu.Unlock()
 	if disbanded {
+		// Group::Disband (Group.cpp:859-907) with the last member still in the raid.
+		if sess != nil {
+			_ = sess.write(uint16(protocol.OpcodeSMSG_GROUP_DESTROYED), nil, true)
+			sess.sendPostLeaveGroupList()
+		}
 		return
 	}
 	if leaderCandidate != 0 {
@@ -353,5 +361,7 @@ func (s *Server) removePlayerFromBGRaid(sess *session) {
 	// Group::RemoveMember (Group.cpp:659-663) sends the removed player a
 	// GROUP_LIST: refresh the leaver's UI with their post-leave group
 	// (the restored original group, or the empty form when group-less).
-	sess.sendPostLeaveGroupList()
+	if sess != nil {
+		sess.sendPostLeaveGroupList()
+	}
 }

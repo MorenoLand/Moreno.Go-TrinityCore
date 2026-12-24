@@ -1329,13 +1329,8 @@ func (s *session) handlePlayerLogin(ctx context.Context, payload []byte) (succes
 	s.lastZoneUpdate = time.Now()
 	s.updateLocalChannels(state.Zone)
 	s.exploreArea(ctx, areaID)
-	if err := s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(state, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress, s.server.outdoorPvPWorldStates(zoneID)), true); err != nil {
+	if err := s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(state, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress, s.zoneWorldStates(zoneID)), true); err != nil {
 		return false
-	}
-	if state.Map == WSGMapID {
-		// BattlegroundWS::FillInitialWorldStates (BattlegroundWS.cpp:820-858):
-		// the live WSG world states follow the generic init block.
-		s.server.sendWSGInitWorldStatesTo(s)
 	}
 	if state.Map == EOTSMapID {
 		// BattlegroundEY::FillInitialWorldStates (BattlegroundEY.cpp:834-874):
@@ -2125,9 +2120,9 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 		s.bgData.TypeID = 0
 		s.bgData.Team = 0
 		// SetBGTeam(0) also writes the PLAYER_BYTES_3 arena-faction
-		// byte: team 0 == ALLIANCE, so the byte is 1
+		// byte: 1 only for the ALLIANCE team id, so 0 here
 		// (Player.cpp:22458-22461).
-		s.player.ArenaFaction = 1
+		s.player.ArenaFaction = 0
 	}
 	// MovementHandler.cpp:117-126 (HandleMoveWorldportAck): a player in a
 	// battleground who lands on a BG/arena map rejoins the battleground —
@@ -2140,7 +2135,8 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	// non-arena arm re-joins the BG raid. A roster-less arena landing
 	// (no live match) adds nothing, matching C++'s GetBattleground()
 	// null arm.
-	if !s.initialLoginPending && s.bgData.InstanceID != 0 && teleIsBattlegroundOrArena(mapEntry) && s.isInvitedForBattlegroundInstance(s.bgData.InstanceID) {
+	rejoin := !s.initialLoginPending && s.bgData.InstanceID != 0 && teleIsBattlegroundOrArena(mapEntry) && s.isInvitedForBattlegroundInstance(s.bgData.InstanceID)
+	if rejoin && s.liveBattleground() == nil {
 		if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
 			arena.mu.RLock()
 			team, inRoster := arena.PlayerTeams[s.playerGUID]
@@ -2171,6 +2167,9 @@ func (s *session) completeWorldPort(ctx context.Context) bool {
 	}
 	s.commitWorldportAdmission(selection, admissionReserved)
 	admissionCommitted = true
+	if rejoin {
+		s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.addPlayer(ctx, s) })
+	}
 	// InstanceMap::AddPlayerToMap (Map.cpp:3883-3885) records the
 	// hourly-limit enter time inside the add, before Map::
 	// AddPlayerToMap — so it lands even when the ack tail below is
@@ -5060,7 +5059,11 @@ func (s *session) completeLogoutWithPacket(ctx context.Context, sendLogoutComple
 				s.trackBGDeserter(ctx, bgDesertionTypeInviteLogout)
 			}
 		}
-		s.handleLeaveBattlefield(ctx, nil, true, false)
+		if s.logoutLiveBattleground() {
+			s.pauseAFKIdleProgression()
+		} else {
+			s.handleLeaveBattlefield(ctx, nil, true, false)
+		}
 	}
 	if s.trade != nil {
 		// Reference: Player::CleanupsBeforeDelete (Player.cpp:471) -> TradeCancel(false):

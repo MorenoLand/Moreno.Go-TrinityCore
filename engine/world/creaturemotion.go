@@ -806,6 +806,7 @@ type creatureMotion struct {
 	// channel stamp.
 	ChannelSpellID            uint32
 	ChannelTargetGUID         uint64
+	ChannelVisual             uint32 // UNIT_CHANNEL_SPELL of a spirit guide, which channels without a cast
 	ChannelHasDest            bool
 	ChannelDestX              float32
 	ChannelDestY              float32

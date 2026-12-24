@@ -133,9 +133,23 @@ func (srv *Server) bgScriptObject(mapID, bgTypeID, instanceID uint32, event int,
 				}
 			}
 		}
+		live := srv.bgManager.battleground(instanceID)
+		if live != nil {
+			view := live.view.Load()
+			snap.InvitedAlliance, snap.InvitedHorde, snap.PlayersAlliance, snap.PlayersHorde = view.Invited[0], view.Invited[1], view.PlayerCounts[0], view.PlayerCounts[1]
+			for guid, team := range view.Players {
+				if sess := live.findPlayer(guid); sess != nil && sess.player.Health > 0 {
+					if team == teamHorde {
+						snap.AliveHorde++
+					} else {
+						snap.AliveAlliance++
+					}
+				}
+			}
+		}
 		srv.sessionsMu.RLock()
 		for sess := range srv.sessions {
-			if sess == nil || !sess.worldReady.Load() || sess.player == nil {
+			if live != nil || sess == nil || !sess.worldReady.Load() || sess.player == nil {
 				continue
 			}
 			for i := range sess.bgQueues {

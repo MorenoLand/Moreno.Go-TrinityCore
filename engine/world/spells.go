@@ -3989,12 +3989,9 @@ func (s *session) handleCastSpell(ctx context.Context, payload []byte) bool {
 			switch {
 			case mapErr != nil || !mapFound:
 				locationFail = spellFailedIncorrectArea
-			case !(mapEntry.IsBattleground() && inBattleground):
+			case !(mapEntry.IsBattleground() && inBattleground && s.battlegroundWaitsToStart()):
 				locationFail = spellFailedRequiresArea
 			}
-			// STATUS_WAIT_JOIN refinement has no bridge: Go battleground
-			// queue entries never model WAIT_JOIN (they go 1 -> 3), unlike
-			// arena entries whose status syncs to the arena state.
 		case 32724, 32725, 35774, 35775: // arena team spells
 			switch {
 			case mapErr != nil || !mapFound:
@@ -29337,7 +29334,9 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 	// (implicit=false for explicit wire targets, so it never fires),
 	// the creature disarm leg (no virtual-item model), and the
 	// CANT_TARGET_IN_COMBAT pet-in-combat half (no model).
-	if targetGUID != 0 && uint16(targetGUID>>48) != 0xF110 && !(spell.Attributes&spellAttr0Passive != 0 && targetGUID == s.playerGUID) && !isSelfCastOnly(spell) {
+	// A unit the explicit mask does not need was dropped by InitExplicitTargets (Spell.cpp:668-678) and is never judged.
+	unitNeeded := (spellExplicitObjectTargetMask(spell)|spell.Targets)&(targetFlagUnitMask|targetFlagCorpseAlly|targetFlagCorpseEnemy) != 0
+	if targetGUID != 0 && unitNeeded && uint16(targetGUID>>48) != 0xF110 && !(spell.Attributes&spellAttr0Passive != 0 && targetGUID == s.playerGUID) && !isSelfCastOnly(spell) {
 		if spell.AttributesEx&spellAttr1CantTargetSelf != 0 && targetGUID == s.playerGUID {
 			rejectTriggeredCast("explicit target is self on cant-target-self spell")
 			return
@@ -29694,7 +29693,7 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 				switch {
 				case mapErr != nil || !mapFound:
 					locationFail = true
-				case !(mapEntry.IsBattleground() && inBattleground):
+				case !(mapEntry.IsBattleground() && inBattleground && s.battlegroundWaitsToStart()):
 					locationFail = true
 				}
 			case 32724, 32725, 35774, 35775: // arena team spells
@@ -43569,10 +43568,15 @@ func (s *session) removeAuraWithMode(spellID uint32, mode auraRemoveMode) {
 	// resurrect, or a GM .unaura, otherwise leaves a stale entry).
 	if auraWasPresent && s.server != nil && s.server.Data != nil {
 		if spell, found, err := s.server.Data.Spell(spellID); err == nil && found && spell.AuraInterruptFlags&auraInterruptFlagImmuneOrLostSelection != 0 && slices.ContainsFunc(spell.Effects[:], func(effect wotlk.SpellEffect) bool { return effect.Aura == spellAuraEffectImmunity }) {
-			s.outdoorPvPDropFlag(context.Background(), spellID)
+			if s.bgData.InstanceID != 0 {
+				s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerDroppedFlag(ctx, s) })
+			} else {
+				s.outdoorPvPDropFlag(context.Background(), spellID)
+			}
 		}
 	}
 	if auraWasPresent && spellID == 2584 && s.server != nil {
+		s.inBattleground(func(_ context.Context, bg *battleground) { bg.removePlayerFromResurrectQueue(s.playerGUID) })
 		s.server.spiritWaveMu.Lock()
 		delete(s.server.spiritReviveQueue, s.playerGUID)
 		s.server.spiritWaveMu.Unlock()
@@ -66130,10 +66134,14 @@ func (s *session) handleEffectSummonObjectWild(ctx context.Context, spell wotlk.
 	// of map->AddToMap (SpellEffects.cpp:3585-3588).
 	s.sendSummonObjectLog(spell.ID, eff.Effect, dyn.GUID)
 	s.server.spawnDynamicGameObject(dyn)
+	if dyn.Type == GameObjectTypeFlagDrop {
+		s.inBattleground(func(_ context.Context, bg *battleground) {
+			bg.zone.setDroppedFlag(dyn.GUID, bgOtherTeam(sessionTeam(s)))
+		})
+	}
 	if trapGUID := s.server.stampLinkedTrap(dyn, 0); trapGUID != 0 {
 		s.sendSummonObjectLog(spell.ID, eff.Effect, trapGUID)
 	}
-	_ = ctx
 }
 
 // GameObjectActions for SPELL_EFFECT_ACTIVATE_OBJECT (GameObjectData.h:675-698);

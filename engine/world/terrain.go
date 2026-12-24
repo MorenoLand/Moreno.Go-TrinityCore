@@ -1165,12 +1165,7 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 		s.server.ensureZoneWeather(ctx, s.player.Zone, s)
 		s.updateLocalChannels(s.player.Zone)
 		s.sendLoadedGroup()
-		_ = s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(*s.player, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress, s.server.outdoorPvPWorldStates(s.player.Zone)), true)
-		if s.player.Map == WSGMapID {
-			// BattlegroundWS::FillInitialWorldStates (BattlegroundWS.cpp:820-858):
-			// the live WSG world states follow the generic init block.
-			s.server.sendWSGInitWorldStatesTo(s)
-		}
+		_ = s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(*s.player, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress, s.zoneWorldStates(s.player.Zone)), true)
 		if s.player.Map == EOTSMapID {
 			// BattlegroundEY::FillInitialWorldStates (BattlegroundEY.cpp:834-874):
 			// the live EotS world states follow the generic init block.

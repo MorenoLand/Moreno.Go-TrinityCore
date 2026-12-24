@@ -4978,7 +4978,7 @@ func (s *session) handleUseItem(ctx context.Context, payload []byte) bool {
 				switch {
 				case mapErr != nil || !mapFound:
 					locationFail = spellFailedIncorrectArea
-				case !(mapEntry.IsBattleground() && inBattleground):
+				case !(mapEntry.IsBattleground() && inBattleground && s.battlegroundWaitsToStart()):
 					locationFail = spellFailedRequiresArea
 				}
 			case 32724, 32725, 35774, 35775: // arena team spells

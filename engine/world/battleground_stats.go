@@ -31,15 +31,19 @@ func (s *Server) recordBattlegroundStats(mapID, winningTeam uint32) uint64 {
 	default:
 		return 0
 	}
-	if s.CharactersStore == nil || s.CharactersStore.DB == nil {
+	bgType, _, _, _ := battlegroundTypeForMap(mapID)
+	return s.insertBattlegroundStats(winnerFaction, s.bgBracketFor(mapID, 0), bgType)
+}
+
+// insertBattlegroundStats writes the battleground row; winnerFaction is the PvPTeamId.
+func (s *Server) insertBattlegroundStats(winnerFaction, bracket, bgType uint32) uint64 {
+	if !s.Config.BattlegroundStoreStatisticsEnable || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return 0
 	}
 	db := s.CharactersStore.DB
 	ctx := context.Background()
 	var maxID uint64
 	_ = db.QueryRowContext(ctx, "SELECT COALESCE(MAX(id), 0) FROM pvpstats_battlegrounds").Scan(&maxID)
-	bgType, _, _, _ := battlegroundTypeForMap(mapID)
-	bracket := s.bgBracketFor(mapID, 0)
 	_, _ = db.ExecContext(ctx, "INSERT INTO pvpstats_battlegrounds (id, winner_faction, bracket_id, type, date) VALUES (?, ?, ?, ?, ?)", maxID+1, winnerFaction, bracket, bgType, time.Now().Format("2006-01-02 15:04:05"))
 	return maxID + 1
 }

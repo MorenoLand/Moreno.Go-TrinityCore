@@ -1636,10 +1636,12 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 		}
 		s.removeAurasByType(spellAuraStealth)
 		s.removeAurasByType(spellAuraInvisibility)
-	}
-	// Delegate Warsong Gulch flags to WSG state machine
-	if s.server != nil && isWSGFlag(entry) {
-		return s.server.handleWSGFlagUse(ctx, s, guid, entry)
+		s.server.objectsMu.RLock()
+		object := *goState
+		s.server.objectsMu.RUnlock()
+		if s.inBattleground(func(ctx context.Context, bg *battleground) { bg.useFlag(ctx, s, object) }) {
+			return true
+		}
 	}
 
 	// Delegate Arathi Basin banners to AB state machine

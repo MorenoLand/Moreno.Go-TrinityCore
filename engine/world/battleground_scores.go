@@ -176,6 +176,10 @@ func (s *Server) addBGScore(sess *session, add func(*bgPlayerScore)) {
 	if s == nil || sess == nil || sess.player == nil || add == nil || sess.bgData.InstanceID == 0 || IsArenaMap(sess.player.Map) || s.findArenaStateForPlayer(sess.playerGUID) != nil {
 		return
 	}
+	if bg := sess.liveBattleground(); bg != nil {
+		s.updateBGScoreRow(bgScoreKey{MapID: bg.mapID, InstanceID: bg.instanceID}, sess.playerGUID, add)
+		return
+	}
 	key := bgScoreKey{MapID: sess.player.Map, InstanceID: sess.bgData.InstanceID}
 	s.objectsMu.Lock()
 	defer s.objectsMu.Unlock()
@@ -291,16 +295,6 @@ func (s *Server) bgEndedWinner(mapID, bgTypeID uint32) (bool, uint8) {
 		state.mu.Lock()
 		winner = state.Winner
 		state.mu.Unlock()
-	case 2: // WS
-		s.wsgMu.Lock()
-		state := s.wsgState[mapID]
-		s.wsgMu.Unlock()
-		if state == nil {
-			return false, 0
-		}
-		state.mu.Lock()
-		winner = state.Winner
-		state.mu.Unlock()
 	case 3: // AB
 		s.abMu.Lock()
 		state := s.abState[mapID]
@@ -380,6 +374,10 @@ func (s *Server) buildNonArenaPvPLogDataPacket(mapID, instanceID, bgTypeID uint3
 	sort.Slice(guids, func(i, j int) bool { return guids[i] < guids[j] })
 
 	ended, winner := s.bgEndedWinner(mapID, bgTypeID)
+	if bg := s.bgManager.battleground(instanceID); bg != nil {
+		view := bg.view.Load()
+		ended, winner = view.Status == BGStatusWaitLeave, view.Winner
+	}
 	buf := protocol.NewBuffer(3 + 4 + len(guids)*40)
 	buf.WriteU8(0) // type: battleground
 	if ended {

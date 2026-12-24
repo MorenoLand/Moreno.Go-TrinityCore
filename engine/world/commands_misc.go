@@ -616,6 +616,12 @@ func (s *session) handleCmdAppear(ctx context.Context, args []string) bool {
 				return true
 			}
 			if s.bgData.InstanceID != 0 && s.bgData.InstanceID != target.bgData.InstanceID {
+				if s.inBattleground(func(ctx context.Context, _ *battleground) {
+					s.server.bgManager.leaveBattleground(ctx, s, false)
+					s.handleCmdAppear(ctx, args)
+				}) {
+					return true
+				}
 				s.handleLeaveBattlefield(ctx, nil, false, true)
 			}
 			s.bgData.InstanceID = target.bgData.InstanceID

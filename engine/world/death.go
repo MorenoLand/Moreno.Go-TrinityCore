@@ -1484,7 +1484,7 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		// residual. WG is NOT gated here: Battlefield HandleKill is
 		// the separate player && attacker != victim arm and its handler
 		// already nil-gates the killer.
-		if killer != nil && killer.bgData.InstanceID != 0 {
+		if killer != nil && !killer.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.killPlayer(ctx, s, killer) }) && killer.bgData.InstanceID != 0 {
 			if !IsArenaMap(s.player.Map) {
 				// Base Battleground::HandleKillPlayer leg
 				// (Battleground.cpp:1662-1694): victim deaths, killer
@@ -1502,11 +1502,6 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 				s.player.UnitFlags |= unitFlagSkinnable
 				killer.rewardBattlegroundKillXP(ctx, s)
 			}
-			wsgMap := s.server.carriedWSGMap(s.playerGUID)
-			if wsgMap == 0 {
-				wsgMap = s.player.Map
-			}
-			s.server.handleWSGPlayerDeath(s, wsgMap)
 			eotsMap := s.server.carriedEOTSMap(s.playerGUID)
 			if eotsMap == 0 {
 				eotsMap = s.player.Map
@@ -2302,15 +2297,13 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 	// off-map roster member repops to the BG node grave; a standing BG map
 	// keeps its own dispatch.
 	repopMap := s.player.Map
-	if repopMap != ICMapID && repopMap != SAMapID && repopMap != AVMapID && repopMap != WSGMapID && repopMap != ABMapID && repopMap != EOTSMapID {
+	if repopMap != ICMapID && repopMap != SAMapID && repopMap != AVMapID && repopMap != ABMapID && repopMap != EOTSMapID {
 		if s.hasActiveBGMap(ICMapID) {
 			repopMap = ICMapID
 		} else if s.hasActiveBGMap(SAMapID) {
 			repopMap = SAMapID
 		} else if s.hasActiveBGMap(AVMapID) {
 			repopMap = AVMapID
-		} else if s.hasActiveBGMap(WSGMapID) {
-			repopMap = WSGMapID
 		} else if s.hasActiveBGMap(ABMapID) {
 			repopMap = ABMapID
 		} else if s.hasActiveBGMap(EOTSMapID) {
@@ -2320,7 +2313,12 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 	team := playerTeam(s.player.Race)
 	var grave wotlk.WorldSafeLoc
 	var ok bool
-	if loc, found := s.server.closestRepopGraveyard(s.player.X, s.player.Y, s.player.Z, repopMap, team); found {
+	bg := s.liveBattleground()
+	if bg != nil {
+		if loc, found, err := s.server.Data.WorldSafeLoc(bg.zone.closestGraveyard(bg.view.Load(), s)); err == nil && found {
+			grave, ok = loc, true
+		}
+	} else if loc, found := s.server.closestRepopGraveyard(s.player.X, s.player.Y, s.player.Z, repopMap, team); found {
 		grave, ok = loc, true
 	} else if s.inWintergraspBattlefield() {
 		// Player.cpp:5130-5131: a zone owned by a battlefield takes its
@@ -2403,7 +2401,7 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 	// talked to the healer, contradicting the automatic inclusion.
 	// The time packet below keeps the client rez timer in sync since
 	// these ghosts never sent a query.
-	if s.inBattlegroundWaveMap() {
+	if bg == nil && s.inBattlegroundWaveMap() {
 		if s.server != nil {
 			s.server.spiritWaveMu.Lock()
 			if s.server.spiritReviveQueue == nil {
@@ -2447,8 +2445,6 @@ func (s *Server) closestRepopGraveyard(x, y, z float32, mapID, team uint32) (wot
 		return s.closestSAGraveyard(x, y, z, team)
 	case AVMapID:
 		return s.closestAVGraveyard(x, y, team)
-	case WSGMapID:
-		return s.closestWSGraveyard(team)
 	case ABMapID:
 		return s.closestABGraveyard(x, y, team)
 	case EOTSMapID:
@@ -4302,8 +4298,9 @@ func (s *session) handleAreaSpiritHealerQuery(ctx context.Context, payload []byt
 	// a fabricated spirit-healer guid is silently dropped. Spirit healers
 	// are excluded from the motion system (creaturemotion.go spawn filter),
 	// so luaCreature — the static-spawn resolver on the player's map, same
-	// one the gossip path uses — is the existence gate here.
-	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.luaCreature(ctx, guid) == nil {
+	// one the gossip path uses — is the existence gate here; battleground
+	// guides are summoned and resolve by their motion.
+	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.findCreatureMotion(guid) == nil && s.luaCreature(ctx, guid) == nil {
 		return true
 	}
 	if !s.creatureIsSpiritService(ctx, guid, npcFlagSpiritService) {
@@ -4316,7 +4313,7 @@ func (s *session) handleAreaSpiritHealerQuery(ctx context.Context, payload []byt
 	// (GetBattleground() non-null, Player.h:1906) — a BG map alone is
 	// silent. The Wintergrasp leg is zone-based, not instance-based.
 	if s.inBattlegroundWaveMap() && s.bgData.InstanceID != 0 {
-		s.sendAreaSpiritHealerTime(guid, s.server.spiritWaveTimeLeftMs())
+		s.sendAreaSpiritHealerTime(guid, s.battlegroundSpiritTimeLeft())
 	}
 	if s.inWintergraspBattlefield() {
 		s.sendAreaSpiritHealerTime(guid, s.server.wgSpiritHealerTimeLeftMs())
@@ -4347,7 +4344,7 @@ func (s *session) handleAreaSpiritHealerQueue(ctx context.Context, payload []byt
 	// MiscHandler.cpp:1489-1491: the queue opcode shares the query opcode's
 	// existence gate — a guid with no spawned creature on the player's map
 	// is dropped even when its template carries the spirit-service flag.
-	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.luaCreature(ctx, guid) == nil {
+	if s.server.WorldStore == nil || s.server.WorldStore.DB == nil || s.findCreatureMotion(guid) == nil && s.luaCreature(ctx, guid) == nil {
 		return true
 	}
 	if !s.creatureIsSpiritService(ctx, guid, npcFlagSpiritService) {
@@ -4358,7 +4355,7 @@ func (s *session) handleAreaSpiritHealerQueue(ctx context.Context, payload []byt
 	// (Battlefield::AddPlayerToResurrectQueue, Battlefield.cpp:605-616).
 	// The BG leg needs a live instance (GetBattleground() non-null,
 	// Player.h:1906) — a BG map alone does not queue.
-	if s.inBattlegroundWaveMap() && s.bgData.InstanceID != 0 {
+	if !s.inBattleground(func(ctx context.Context, bg *battleground) { bg.addPlayerToResurrectQueue(ctx, guid, s.playerGUID) }) && s.inBattlegroundWaveMap() && s.bgData.InstanceID != 0 {
 		s.server.spiritWaveMu.Lock()
 		if s.server.spiritReviveQueue == nil {
 			s.server.spiritReviveQueue = make(map[uint64]uint64)

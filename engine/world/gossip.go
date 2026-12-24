@@ -124,7 +124,7 @@ func (s *session) helloCreatureNPC(ctx context.Context, payload []byte, required
 			return false
 		}
 		if s.inBattlegroundWaveMap() {
-			s.sendAreaSpiritHealerTime(guid, s.server.spiritWaveTimeLeftMs())
+			s.sendAreaSpiritHealerTime(guid, s.battlegroundSpiritTimeLeft())
 		}
 		return true
 	}

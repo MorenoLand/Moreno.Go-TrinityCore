@@ -128,6 +128,8 @@ type creatureSpawn struct {
 	transportSeatKnown     bool
 	FlagsExtra             uint32
 	TypeFlags              uint32
+	ChannelVisual          uint32 // UNIT_CHANNEL_SPELL of a battleground spirit guide
+	ChannelObject          uint64
 	PowerType              uint32 // live motion PowerType overlay (Unit::UpdateDisplayPower/SetPowerType); 0 = mana
 	UnitClass              uint32 // live motion UnitClass overlay for UNIT_FIELD_BYTES_0
 	Powers                 [7]uint32
@@ -718,6 +720,9 @@ func (s *Server) applyCreatureMotionToSpawn(state playerState, spawn *creatureSp
 		// (unitPetInCombatFlag): creature owners and pets carry it on
 		// the create block like players do.
 		spawn.UnitFlags = foldPetInCombatFlag(motion.UnitFlags, s.unitPetInCombatFlag(state.Map, state.InstanceID, motion.GUID, motion))
+		if spawn.ChannelVisual = motion.ChannelVisual; spawn.ChannelVisual != 0 {
+			spawn.ChannelObject = motion.ChannelTargetGUID
+		}
 		spawn.CreatedByGUID = motion.CreatedByGUID
 		spawn.CreatedBySpell = motion.CreatedBySpell
 		spawn.OwnerGUID = motionOwnerGUID(motion)
@@ -1058,6 +1063,10 @@ func buildCreatureUpdate(ctx context.Context, spawn creatureSpawn, observer *ses
 	values[unitFieldCharmedBy] = uint32(spawn.CharmerGUID)
 	values[unitFieldCharmedBy+1] = uint32(spawn.CharmerGUID >> 32)
 	values[unitFieldCreatedBySpell] = spawn.CreatedBySpell
+	if spawn.ChannelVisual != 0 {
+		values[unitFieldChannelObject], values[unitFieldChannelObject+1] = uint32(spawn.ChannelObject), uint32(spawn.ChannelObject>>32)
+		values[unitFieldChannelSpell] = spawn.ChannelVisual
+	}
 	values[unitModCastSpeed] = math.Float32bits(1)
 	if spawn.Health == 0 {
 		values[unitFieldDynamicFlags] |= unitDynFlagLootable

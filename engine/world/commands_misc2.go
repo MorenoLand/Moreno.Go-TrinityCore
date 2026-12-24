@@ -2426,6 +2426,12 @@ func (s *session) handleCmdSummon(ctx context.Context, args []string) bool {
 				return true
 			}
 			if target.bgData.InstanceID != 0 && target.bgData.InstanceID != s.bgData.InstanceID {
+				if target.inBattleground(func(ctx context.Context, _ *battleground) {
+					s.server.bgManager.leaveBattleground(ctx, target, false)
+					s.handleCmdSummon(ctx, args)
+				}) {
+					return true
+				}
 				target.handleLeaveBattlefield(ctx, nil, false, true)
 			}
 			target.bgData.InstanceID = s.bgData.InstanceID

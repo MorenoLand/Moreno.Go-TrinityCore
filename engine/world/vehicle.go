@@ -4112,10 +4112,8 @@ func (s *session) dropBattlegroundFlagIfCarried() {
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
-	if wsgMap := s.server.carriedWSGMap(s.playerGUID); wsgMap != 0 {
-		s.server.handleWSGPlayerLeave(s, wsgMap)
-	} else if s.player.Map == WSGMapID {
-		s.server.handleWSGPlayerLeave(s, WSGMapID)
+	if s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerDroppedFlag(ctx, s) }) {
+		return
 	}
 	if eotsMap := s.server.carriedEOTSMap(s.playerGUID); eotsMap != 0 {
 		s.server.handleEOTSPlayerLeave(s, eotsMap)

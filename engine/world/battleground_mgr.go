@@ -489,10 +489,7 @@ func weightedRandomIndex(weights []float64, roll float64) int {
 // and weightedRandomIndex picks over the candidates. No template, no DBC
 // entry, or no candidate returns BATTLEGROUND_TYPE_NONE. The caller
 // supplies the uniform [0,1) roll, the weightedRandomIndex convention.
-// CreateNewBattleground has no Go twin yet; the simulated RB queue pop
-// is the live caller (resolveRandomBGType, battleground.go), resolving
-// the queued type at pop-arm time and carrying the resolved type on the
-// queue slot for the invite dialog and the port accept.
+// The random queue picks only among battlegrounds that have a zone.
 func (s *Server) getRandomBG(ctx context.Context, bgTypeID uint32, roll float64) uint32 {
 	if s == nil || s.bgTemplateForType(ctx, bgTypeID) == nil {
 		return battlegroundTypeNone
@@ -520,7 +517,7 @@ func (s *Server) getRandomBG(ctx context.Context, bgTypeID uint32, roll float64)
 			continue
 		}
 		tmpl := s.bgTemplateForType(ctx, candidateType)
-		if tmpl == nil {
+		if tmpl == nil || !bgHasZone(candidateType) {
 			continue
 		}
 		ids = append(ids, candidateType)
@@ -533,14 +530,14 @@ func (s *Server) getRandomBG(ctx context.Context, bgTypeID uint32, roll float64)
 }
 
 // bgTemplate is the Go form of BattlegroundTemplate (BattlegroundMgr.h):
-// the battleground_template row fields Go consumes. StartLocation,
-// MaxStartDistSq, and ScriptId are not stored: they feed only
-// CreateBattleground's instance wiring (BattlegroundMgr.cpp:444-503),
-// which has no Go twin yet; the BattlemasterEntry pointer is replaced by
-// the BattlemasterList.dbc gate in the loader plus battlegroundTypeForMap
-// for the map->type direction.
+// the battleground_template row with the map and name of its
+// BattlemasterList.dbc entry. battlegroundTypeForMap serves the
+// map->type direction.
 type bgTemplate struct {
-	id                uint32
+	id, mapID         uint32
+	name              string
+	start             [2][4]float32
+	maxStartDistSq    float32
 	minPlayersPerTeam uint32
 	maxPlayersPerTeam uint32
 	minLevel          uint8
@@ -571,14 +568,17 @@ func (s *Server) loadBattlegroundTemplates(ctx context.Context) {
 	s.bgTemplatesLoaded = true
 	templates := make(map[uint32]*bgTemplate)
 	s.bgTemplates = templates
-	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT ID, MinPlayersPerTeam, MaxPlayersPerTeam, MinLvl, MaxLvl, Weight FROM battleground_template`)
+	rows, err := s.WorldStore.DB.QueryContext(ctx, `SELECT ID, MinPlayersPerTeam, MaxPlayersPerTeam, MinLvl, MaxLvl, Weight, AllianceStartLoc, AllianceStartO, HordeStartLoc, HordeStartO, StartMaxDist FROM battleground_template`)
 	if err != nil {
 		return
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, minPlayers, maxPlayers, minLvl, maxLvl, weight uint32
-		if err := rows.Scan(&id, &minPlayers, &maxPlayers, &minLvl, &maxLvl, &weight); err != nil {
+		var starts [2]uint32
+		var startO [2]float32
+		var maxDist float32
+		if err := rows.Scan(&id, &minPlayers, &maxPlayers, &minLvl, &maxLvl, &weight, &starts[0], &startO[0], &starts[1], &startO[1], &maxDist); err != nil {
 			continue
 		}
 		var one int
@@ -600,7 +600,30 @@ func (s *Server) loadBattlegroundTemplates(ctx context.Context) {
 			}
 			continue
 		}
-		templates[id] = &bgTemplate{id: id, minPlayersPerTeam: minPlayers, maxPlayersPerTeam: maxPlayers, minLevel: uint8(minLvl), maxLevel: uint8(maxLvl), weight: uint8(weight)}
+		template := &bgTemplate{id: id, minPlayersPerTeam: minPlayers, maxPlayersPerTeam: maxPlayers, minLevel: uint8(minLvl), maxLevel: uint8(maxLvl), weight: uint8(weight), maxStartDistSq: maxDist * maxDist}
+		if id != battlegroundAA && id != battlegroundRB {
+			valid := true
+			for team, start := range starts {
+				loc, found, err := s.Data.WorldSafeLoc(start)
+				if valid = err == nil && found; !valid {
+					if s.Logger != nil {
+						s.Logger.Error("skipping battleground_template row with a missing start location", "id", id, "worldSafeLoc", start)
+					}
+					break
+				}
+				template.start[team] = [4]float32{loc.X, loc.Y, loc.Z, startO[team]}
+			}
+			if !valid {
+				continue
+			}
+		}
+		if file, err := s.Data.File("BattlemasterList"); err == nil {
+			if rec, found := file.Find(id); found {
+				template.mapID, _ = rec.Uint32(1)
+				template.name, _ = rec.String(11)
+			}
+		}
+		templates[id] = template
 	}
 }
 

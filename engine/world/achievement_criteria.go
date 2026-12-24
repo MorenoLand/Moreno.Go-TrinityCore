@@ -472,6 +472,9 @@ func (s *session) activeArenaType() uint8 {
 
 // enemyBattlegroundScore is Battleground::GetTeamScore for the other team of the player's battleground.
 func (s *session) enemyBattlegroundScore() (uint32, bool) {
+	if bg := s.liveBattleground(); bg != nil {
+		return bg.view.Load().TeamScores[1-effectiveTeamFor(s.player)], true
+	}
 	inside := false
 	for i := range s.bgQueues {
 		entry := &s.bgQueues[i]
@@ -482,15 +485,6 @@ func (s *session) enemyBattlegroundScore() (uint32, bool) {
 	}
 	var alliance, horde uint32
 	switch mapID := s.player.Map; mapID {
-	case WSGMapID:
-		s.server.wsgMu.RLock()
-		state := s.server.wsgState[mapID]
-		s.server.wsgMu.RUnlock()
-		if state != nil {
-			state.mu.Lock()
-			alliance, horde = state.AllianceScore, state.HordeScore
-			state.mu.Unlock()
-		}
 	case ABMapID:
 		s.server.abMu.RLock()
 		state := s.server.abState[mapID]

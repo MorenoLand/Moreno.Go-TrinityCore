@@ -314,8 +314,7 @@ type Server struct {
 	areaAuras                 map[areaAuraKey]*areaAuraState // caster-owned area auras (area_auras.go), guarded by objectsMu
 	areaAuraSpells            sync.Map
 	nextAreaAuraAdoption      time.Time
-	wsgMu                     sync.RWMutex
-	wsgState                  map[uint32]*wsgBattlegroundState
+	bgManager                 *battlegroundManager
 	abMu                      sync.RWMutex
 	abState                   map[uint32]*abBattlegroundState
 	eotsMu                    sync.RWMutex
@@ -1366,7 +1365,8 @@ func NewServer(stores *database.Set, logger *slog.Logger, realmID uint32, settin
 	if len(settings) != 0 {
 		c = settings[0]
 	}
-	server := &Server{AuthStore: stores.Auth, CharactersStore: stores.Characters, WorldStore: stores.World, Logger: logger, RealmID: realmID, Config: c, Features: NewFeatures(c, stores, logger), Data: wotlk.NewStore(filepath.Join(c.GameDataDir, "dbc")), sessions: make(map[*session]struct{}), playerLimit: c.PlayerLimit, disconnectTimes: make(map[uint32]int64), hiddenGameObjects: make(map[uint64]struct{}), auctionGetAllThrottle: make(map[auctionScanKey]int64), dynamicGameObjects: make(map[uint64]*dynamicGameObjectState), dynamicSpellObjects: make(map[uint64]*dynamicSpellObjectState), areaAuras: make(map[areaAuraKey]*areaAuraState), wsgState: make(map[uint32]*wsgBattlegroundState), abState: make(map[uint32]*abBattlegroundState), eotsState: make(map[uint32]*eotsBattlegroundState), avState: make(map[uint32]*avBattlegroundState), saState: make(map[uint32]*saBattlegroundState), icState: make(map[uint32]*icBattlegroundState), activeTotems: make(map[uint64][4]*activeTotem), creatureTotemGUIDs: make(map[uint64]uint32), creatureAuras: make(map[creatureAuraKey]map[uint32]struct{}), activeCreatureAuras: make(map[creatureAuraKey]map[uint32]*activeAura), singleCastAuras: make(map[uint64][]singleCastEntry), channels: make(map[string]*worldChannel), groups: make(map[uint64]*groupState), bgRaids: make(map[uint32][2]uint64), instanceCreatureMotion: make(map[instanceAdmissionKey]map[uint64]*creatureMotion), creatureRespawns: make(map[uint32]creatureRespawn), transports: make(map[uint32]*continentTransport), creatureLoot: make(map[lootObjectKey]*activeLootState), creatureLootOwners: make(map[lootObjectKey]lootOwnerState), pickpocketLootRestore: make(map[lootObjectKey]int64), creatureStatsCache: make(map[uint32]creatureStats), groupRolls: make(map[lootRollKey]*activeGroupRoll), lfgBoots: make(map[uint64]*lfgPlayerBoot), wardenCheckMgr: newWardenCheckMgr(), vehicleKits: make(map[uint64]*VehicleKit), vehicleSeatAddons: make(map[uint32]*VehicleSeatAddon), vehicleAccessories: make(map[uint32][]VehicleAccessory), terrainTiles: make(map[uint64][]terrainSpawn), terrainTileKnown: make(map[uint64]bool), terrainModels: make(map[string]*terrainModel), worldstates: make(map[uint32]uint64)}
+	server := &Server{AuthStore: stores.Auth, CharactersStore: stores.Characters, WorldStore: stores.World, Logger: logger, RealmID: realmID, Config: c, Features: NewFeatures(c, stores, logger), Data: wotlk.NewStore(filepath.Join(c.GameDataDir, "dbc")), sessions: make(map[*session]struct{}), playerLimit: c.PlayerLimit, disconnectTimes: make(map[uint32]int64), hiddenGameObjects: make(map[uint64]struct{}), auctionGetAllThrottle: make(map[auctionScanKey]int64), dynamicGameObjects: make(map[uint64]*dynamicGameObjectState), dynamicSpellObjects: make(map[uint64]*dynamicSpellObjectState), areaAuras: make(map[areaAuraKey]*areaAuraState), abState: make(map[uint32]*abBattlegroundState), eotsState: make(map[uint32]*eotsBattlegroundState), avState: make(map[uint32]*avBattlegroundState), saState: make(map[uint32]*saBattlegroundState), icState: make(map[uint32]*icBattlegroundState), activeTotems: make(map[uint64][4]*activeTotem), creatureTotemGUIDs: make(map[uint64]uint32), creatureAuras: make(map[creatureAuraKey]map[uint32]struct{}), activeCreatureAuras: make(map[creatureAuraKey]map[uint32]*activeAura), singleCastAuras: make(map[uint64][]singleCastEntry), channels: make(map[string]*worldChannel), groups: make(map[uint64]*groupState), bgRaids: make(map[uint32][2]uint64), instanceCreatureMotion: make(map[instanceAdmissionKey]map[uint64]*creatureMotion), creatureRespawns: make(map[uint32]creatureRespawn), transports: make(map[uint32]*continentTransport), creatureLoot: make(map[lootObjectKey]*activeLootState), creatureLootOwners: make(map[lootObjectKey]lootOwnerState), pickpocketLootRestore: make(map[lootObjectKey]int64), creatureStatsCache: make(map[uint32]creatureStats), groupRolls: make(map[lootRollKey]*activeGroupRoll), lfgBoots: make(map[uint64]*lfgPlayerBoot), wardenCheckMgr: newWardenCheckMgr(), vehicleKits: make(map[uint64]*VehicleKit), vehicleSeatAddons: make(map[uint32]*VehicleSeatAddon), vehicleAccessories: make(map[uint32][]VehicleAccessory), terrainTiles: make(map[uint64][]terrainSpawn), terrainTileKnown: make(map[uint64]bool), terrainModels: make(map[string]*terrainModel), worldstates: make(map[uint32]uint64)}
+	server.bgManager = newBattlegroundManager(server)
 	server.loadCustomDBC(context.Background())
 	server.loadSightExemptSpells(context.Background())
 	server.loadCustomSpellAttributes()
@@ -1959,27 +1959,6 @@ func (s *Server) Stop() {
 			}
 			state.mu.Unlock()
 		}
-		s.wsgMu.RLock()
-		wsgs := make([]*wsgBattlegroundState, 0, len(s.wsgState))
-		for _, state := range s.wsgState {
-			wsgs = append(wsgs, state)
-		}
-		s.wsgMu.RUnlock()
-		for _, state := range wsgs {
-			if state == nil {
-				continue
-			}
-			state.mu.Lock()
-			if state.AllianceReturnTimer != nil {
-				state.AllianceReturnTimer.Stop()
-				state.AllianceReturnTimer = nil
-			}
-			if state.HordeReturnTimer != nil {
-				state.HordeReturnTimer.Stop()
-				state.HordeReturnTimer = nil
-			}
-			state.mu.Unlock()
-		}
 		s.objectsMu.Lock()
 		for _, dyn := range s.dynamicGameObjects {
 			if dyn == nil {
@@ -2150,6 +2129,7 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateAVBattles(now)
 			s.updateOutdoorPvP(ctx, diff)
 			s.TickWG(ctx, diff)
+			s.bgManager.post(func(ctx context.Context) { s.bgManager.update(ctx, uint32(diff.Milliseconds())) })
 			s.updateEOTSBattles(now)
 			s.updateSABattles(now)
 			s.updateICBattles(now)

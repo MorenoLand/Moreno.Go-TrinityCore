@@ -53,6 +53,7 @@ type trapTemplate struct {
 	level, spell, kind uint32
 	radius             float32 // 0 = nothing sets it off by coming near
 	rearm, startDelay  time.Duration
+	buff               bool // a battleground buff: no diameter and a 3 second cooldown
 }
 
 // trapTemplateFrom reads the GAMEOBJECT_TYPE_TRAP data and the activation radius of GameObject::Update (GameObject.cpp:651-663).
@@ -62,7 +63,7 @@ func trapTemplateFrom(data [24]uint32) trapTemplate {
 		tpl.rearm = time.Duration(data[5]) * time.Second
 	}
 	if data[2] == 0 && data[5] == 3 {
-		tpl.radius = 3
+		tpl.radius, tpl.buff = 3, true
 	}
 	return tpl
 }
@@ -301,6 +302,11 @@ func (s *Server) updateLiveTrap(ctx context.Context, st dynamicGameObjectState, 
 		s.castTrapSpell(ctx, m, tpl, target, level)
 	}
 	s.setTrapReady(st, true, now.Add(tpl.rearm))
+	if tpl.buff {
+		if sess := s.findSessionByGUID(target); sess != nil {
+			defer sess.inBattleground(func(_ context.Context, bg *battleground) { bg.triggerBuff(st.GUID) })
+		}
+	}
 	if tpl.kind == trapKindReusable {
 		s.setGameObjectLootState(st.Map, st.InstanceID, st.GUID, goLootStateReady, 0)
 		return

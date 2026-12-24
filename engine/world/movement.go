@@ -3027,10 +3027,8 @@ func (s *session) handleSummonResponse(ctx context.Context, payload []byte) bool
 	s.finishTaxiFlight()
 	// Player::SummonIfPossible (Player.cpp:23843-23844): accepting drops the
 	// battleground flag (C++ notes the arm is reachable only when a GM
-	// summons a flag carrier). Go mirrors the per-BG EventPlayerDroppedFlag
-	// overrides it models: the Eye of the Storm carrier drop and the
-	// Warsong Gulch carried-flag drop.
-	if s.server != nil && s.player != nil {
+	// summons a flag carrier).
+	if !s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerDroppedFlag(ctx, s) }) && s.server != nil && s.player != nil {
 		s.server.eotsMu.RLock()
 		eots := s.server.eotsState[s.player.Map]
 		s.server.eotsMu.RUnlock()
@@ -3040,14 +3038,6 @@ func (s *session) handleSummonResponse(ctx context.Context, payload []byte) bool
 				s.server.dropEOTSFlag(eots, s)
 			}
 			eots.mu.Unlock()
-		}
-		s.server.wsgMu.RLock()
-		wsg := s.server.wsgState[s.player.Map]
-		s.server.wsgMu.RUnlock()
-		if wsg != nil {
-			wsg.mu.Lock()
-			s.server.dropWSGCarriedFlag(wsg, s, s.player.Map, s.player.X, s.player.Y, s.player.Z)
-			wsg.mu.Unlock()
 		}
 	}
 	summonLocSet := s.summonLocSet

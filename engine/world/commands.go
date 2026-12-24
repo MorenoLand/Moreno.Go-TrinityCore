@@ -482,6 +482,13 @@ func (s *session) teleportToOptions(mapID uint32, x, y, z, orientation float32, 
 		if s.server != nil {
 			leavingArena = s.server.findArenaStateForPlayer(s.playerGUID)
 		}
+		// Leaving a real match runs on its worker, so the teleport continues there once the player is out.
+		if bg := s.liveBattleground(); bg != nil && bg.mapID != mapID {
+			return s.inBattleground(func(ctx context.Context, _ *battleground) {
+				s.server.bgManager.leaveBattleground(ctx, s, false)
+				s.teleportToOptions(mapID, x, y, z, orientation, stayOnTransport, teleToSpell, notLeaveCombat, notUnsummonPet)
+			})
+		}
 		if bgMap := s.enteredBattlegroundMap(); s.bgData.InstanceID != 0 && bgMap != 0 && bgMap != mapID {
 			s.handleLeaveBattlefield(context.Background(), nil, false, true)
 		}

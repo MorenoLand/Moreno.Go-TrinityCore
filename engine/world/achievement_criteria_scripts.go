@@ -151,26 +151,9 @@ func checkAchievementCriteriaScript(name string, source, target *session, victim
 	switch name {
 	case "achievement_save_the_day": // scripts/World/achievement_scripts.cpp:53-65
 		// BattlegroundWS::CheckAchievementCriteriaMeet(BG_CRITERIA_CHECK_SAVE_THE_DAY):
-		// the victim was carrying a flag and their own team's flag is on its
-		// base (BattlegroundWS.cpp:875-879). GetFlagState(playerTarget->GetTeam())
-		// reads the victim's team flag; Go's per-team flag state lives on the
-		// map's WSG state with WSGFlagStateOnBase == the C++ ON_BASE arm.
-		if source == nil || target == nil || target.player == nil {
-			return false
-		}
-		if !sessionInBattlegroundType(target, 2) { // BATTLEGROUND_WS
-			return false
-		}
-		wsg := source.server.getOrCreateWSGState(battlegroundMapForType(2))
-		if wsg == nil {
-			return false
-		}
-		wsg.mu.Lock()
-		defer wsg.mu.Unlock()
-		if teamForRace(target.player.Race) == 0 {
-			return wsg.AllianceFlagState == WSGFlagStateOnBase
-		}
-		return wsg.HordeFlagState == WSGFlagStateOnBase
+		// the flag of the victim's own team is on its base (BattlegroundWS.cpp:875-879).
+		bg := source.liveBattleground()
+		return bg != nil && bg.randomTypeID == 2 && target != nil && target.player != nil && bg.view.Load().FlagState[effectiveTeamFor(target.player)] == wsFlagOnBase
 
 	case "achievement_bg_av_perfection": // achievement_scripts.cpp:185-197
 		// BattlegroundAV::CheckAchievementCriteriaMeet(BG_CRITERIA_CHECK_AV_PERFECTION):
