@@ -1166,30 +1166,6 @@ func (s *session) updateZoneAndArea(ctx context.Context, force bool) {
 		s.updateLocalChannels(s.player.Zone)
 		s.sendLoadedGroup()
 		_ = s.write(uint16(protocol.OpcodeSMSG_INIT_WORLD_STATES), buildInitWorldStates(*s.player, areaID, s.server.Config.ArenaSeasonID, s.server.Config.ArenaSeasonInProgress, s.zoneWorldStates(s.player.Zone)), true)
-		if s.player.Map == EOTSMapID {
-			// BattlegroundEY::FillInitialWorldStates (BattlegroundEY.cpp:834-874):
-			// the live EotS world states follow the generic init block.
-			s.server.sendEOTSInitWorldStatesTo(s)
-		}
-		if s.player.Map == ABMapID {
-			// BattlegroundAB::FillInitialWorldStates (BattlegroundAB.cpp:306-340):
-			// the live AB world states follow the generic init block.
-			s.server.sendABInitWorldStatesTo(s)
-		}
-		if s.player.Map == ICMapID {
-			// BattlegroundIC::FillInitialWorldStates (BattlegroundIC.cpp:293-305):
-			// the live IoC world states follow the generic init block.
-			s.server.sendICInitialWorldStates(s)
-			// BattlegroundIC::AddPlayer (BattlegroundIC.cpp:249-259): entering the
-			// battleground applies the quarry/refinery buffs when the player's team
-			// controls those nodes.
-			s.server.applyICNodeAuras(s)
-		}
-		if s.player.Map == AVMapID {
-			// BattlegroundAV::FillInitialWorldStates (BattlegroundAV.cpp:1033):
-			// the live AV world states follow the generic init block.
-			s.server.sendAVInitialWorldStates(s)
-		}
 		// Player::SendInitWorldStates tail (Player.cpp:9551-9552):
 		// the Call to Arms weekend states and the Wintergrasp
 		// battlefield states follow every init block.

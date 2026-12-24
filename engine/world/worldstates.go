@@ -3,6 +3,8 @@ package world
 import (
 	"context"
 	"time"
+
+	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
 // loadWorldStates ports World::LoadWorldStates (World.cpp:3498-3519): the
@@ -73,6 +75,17 @@ func (s *Server) setWorldState(ctx context.Context, index uint32, value uint64) 
 	} else {
 		_, _ = s.CharactersStore.ExecStatement(ctx, "CHAR_INS_WORLDSTATE", index, uint32(value))
 	}
+}
+
+// sendWorldState is Player::SendUpdateWorldState.
+func (s *session) sendWorldState(variableID, value uint32) {
+	if s == nil {
+		return
+	}
+	buf := protocol.NewBuffer(8)
+	buf.WriteU32(variableID)
+	buf.WriteU32(value)
+	_ = s.write(uint16(protocol.OpcodeSMSG_UPDATE_WORLD_STATE), buf.Bytes(), true)
 }
 
 // sendBGWeekendWorldStates mirrors Player::SendBGWeekendWorldStates

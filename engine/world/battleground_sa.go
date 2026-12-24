@@ -2,1051 +2,681 @@ package world
 
 import (
 	"context"
-	"fmt"
 	"math/rand"
 	"time"
-
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/data/wotlk"
-	"github.com/MorenoLand/Moreno.Go-MorenoCore/engine/scripting"
 )
 
-// Strand of the Ancients (SotA) Constants mirroring TrinityCore BattlegroundSA.h / BattlegroundSA.cpp.
+// BattlegroundSA.h:24-420.
 const (
 	SAMapID uint32 = 607
 
-	SAWarmupLength       = 120 * time.Second // 2 minutes warmup
-	SARoundLength        = 600 * time.Second // 10 minutes round
-	SASecondWarmupLength = 60 * time.Second  // 1 minute second warmup
-	SABoatStart          = 60 * time.Second  // 1 minute boat start
+	saNotStarted   uint8 = 0
+	saWarmup       uint8 = 1
+	saRoundOne     uint8 = 2
+	saSecondWarmup uint8 = 3
+	saRoundTwo     uint8 = 4
 
-	// Teams
-	SATeamAlliance uint32 = 0
-	SATeamHorde    uint32 = 1
-	SATeamNone     uint32 = 2
+	saGateIntact    uint32 = 1
+	saGateDamaged   uint32 = 2
+	saGateDestroyed uint32 = 3
 
-	// Statuses / Phases
-	SAStatusNotStarted   uint8 = 0
-	SAStatusWarmup       uint8 = 1
-	SAStatusRoundOne     uint8 = 2
-	SAStatusSecondWarmup uint8 = 3
-	SAStatusRoundTwo     uint8 = 4
-	SAStatusFinished     uint8 = 5
+	saGreenGate   = 0
+	saYellowGate  = 1
+	saBlueGate    = 2
+	saRedGate     = 3
+	saPurpleGate  = 4
+	saAncientGate = 5
 
-	// Gate States
-	SAGateOK        uint8 = 1
-	SAGateDamaged   uint8 = 2
-	SAGateDestroyed uint8 = 3
+	saObjectRelic       = 6
+	saObjectPortalRed   = 11
+	saObjectBoatOne     = 12
+	saObjectBoatTwo     = 13
+	saObjectSigils      = 14
+	saObjectFlagpoleEnd = 21
+	saObjectFlagCentral = 22
+	saObjectFlagRight   = 23
+	saObjectFlagLeft    = 24
+	saObjectBombs       = 25
+	saObjectSlots       = 93
 
-	// Gates (0..5)
-	SAGateGreen   uint8 = 0
-	SAGateYellow  uint8 = 1
-	SAGateBlue    uint8 = 2
-	SAGateRed     uint8 = 3
-	SAGatePurple  uint8 = 4
-	SAGateAncient uint8 = 5
-	SAMaxGates          = 6
+	saDemolisherFirst   = 10
+	saDemolisherFactory = 14
+	saSparklight        = 18
+	saRigspark          = 19
+	saKanrethad         = 20
+	saCreaturePlaces    = 21
+	saGraveyards        = 5
 
-	// Graveyards (0..4)
-	SABeachGY             uint8 = 0
-	SADefenderLastGY      uint8 = 1
-	SARightCapturableGY   uint8 = 2
-	SALeftCapturableGY    uint8 = 3
-	SACentralCapturableGY uint8 = 4
-	SAMaxGY                     = 5
+	saGraveBeach   = 0
+	saGraveLast    = 1
+	saGraveRight   = 2
+	saGraveLeft    = 3
+	saGraveCentral = 4
 
-	// GameObjects
-	SAGameObjectGateGreen   uint32 = 190722 // Gate of the Green Emerald
-	SAGameObjectGateYellow  uint32 = 190727 // Gate of the Yellow Moon
-	SAGameObjectGateBlue    uint32 = 190724 // Gate of the Blue Sapphire
-	SAGameObjectGateRed     uint32 = 190726 // Gate of the Red Sun
-	SAGameObjectGatePurple  uint32 = 190723 // Gate of the Purple Amethyst
-	SAGameObjectGateAncient uint32 = 192549 // Chamber of Ancient Relics
-	SAGameObjectTitanRelic  uint32 = 192834 // Titan Relic
+	saBoatStart       uint32 = 60000
+	saWarmupLength    uint32 = 120000
+	saRoundLength     uint32 = 600000
+	saRespawnDelay    uint32 = 600
+	saDemolisherDelay        = 30 * time.Second
 
-	// Graveyard Flags
-	// Banners: Right (191306 A / 191305 H), Left (191308 A / 191307 H), Central (191310 A / 191309 H)
-	SAGameObjectFlagRightA   uint32 = 191306
-	SAGameObjectFlagRightH   uint32 = 191305
-	SAGameObjectFlagLeftA    uint32 = 191308
-	SAGameObjectFlagLeftH    uint32 = 191307
-	SAGameObjectFlagCentralA uint32 = 191310
-	SAGameObjectFlagCentralH uint32 = 191309
+	saEventRelic         uint32 = 22097
+	saCreatureTrigger    uint32 = 22515
+	saCreatureDemolisher uint32 = 28781
+	saObjectBomb         uint32 = 190753
+	saSpellEndOfRound    uint32 = 52459
+	saSpellAlliancePhase uint32 = 60027
+	saSpellHordePhase    uint32 = 60028
+	saSpellStormBeach    uint32 = 65246
 
-	// Bombs
-	SAGameObjectBomb uint32 = 190753 // Seaforium Bomb
-
-	// Creatures
-	SACreatureDemolisher       uint32 = 28781 // Demolisher SA
-	SACreatureCannon           uint32 = 27894 // Anti-Personnel Cannon
-	SACreatureRiggerSparklight uint32 = 29260 // Used Demolisher Salesman (East)
-	SACreatureGorgrilRigspark  uint32 = 29262 // Used Demolisher Salesman (West)
-	SACreatureKanrethad        uint32 = 29
-
-	// World States
-	SAWorldStateTimerMins            uint32 = 3559
-	SAWorldStateTimerSecTens         uint32 = 3560
-	SAWorldStateTimerSecDecs         uint32 = 3561
-	SAWorldStateAllyAttacks          uint32 = 4352
-	SAWorldStateHordeAttacks         uint32 = 4353
-	SAWorldStatePurpleGate           uint32 = 3614
-	SAWorldStateRedGate              uint32 = 3617
-	SAWorldStateBlueGate             uint32 = 3620
-	SAWorldStateGreenGate            uint32 = 3623
-	SAWorldStateYellowGate           uint32 = 3638
-	SAWorldStateAncientGate          uint32 = 3849
-	SAWorldStateLeftGYAlliance       uint32 = 3635
-	SAWorldStateRightGYAlliance      uint32 = 3636
-	SAWorldStateCenterGYAlliance     uint32 = 3637
-	SAWorldStateRightAttTokenAll     uint32 = 3627
-	SAWorldStateLeftAttTokenAll      uint32 = 3626
-	SAWorldStateLeftAttTokenHrd      uint32 = 3629
-	SAWorldStateRightAttTokenHrd     uint32 = 3628
-	SAWorldStateHordeDefenceToken    uint32 = 3631
-	SAWorldStateAllianceDefenceToken uint32 = 3630
-	SAWorldStateRightGYHorde         uint32 = 3632
-	SAWorldStateLeftGYHorde          uint32 = 3633
-	SAWorldStateCenterGYHorde        uint32 = 3634
-	SAWorldStateBonusTimer           uint32 = 3571
-	SAWorldStateEnableTimer          uint32 = 3564
-
-	// Sounds
-	SASoundWallAttackedAlliance  uint32 = 15912
-	SASoundWallAttackedHorde     uint32 = 15911
-	SASoundWallDestroyedAlliance uint32 = 15909
-	SASoundWallDestroyedHorde    uint32 = 15910
-	SASoundVictoryAlliance       uint32 = 15907
-	SASoundVictoryHorde          uint32 = 15906
-
-	// Spells
-	SASpellEndOfRound  uint32 = 52459 // SPELL_END_OF_ROUND (BattlegroundSA.h:72)
-	SASpellPreparation uint32 = 44521 // SPELL_PREPARATION (Battleground.h:136)
-
-	// Default Gate Health
-	SAGateDefaultMaxHealth uint32 = 100000
+	saTextRoundStarted    uint8  = 1
+	saTextRoundFinished   uint8  = 2
+	saTextShopOpen        uint8  = 1
+	saTextRelicAlliance   uint32 = 28944
+	saTextRelicHorde      uint32 = 28945
+	saTextRoundTwoMinute  uint32 = 29448
+	saTextRoundTwoHalf    uint32 = 29449
+	saStateTimerMinutes   uint32 = 3559
+	saStateTimerTens      uint32 = 3560
+	saStateTimerSeconds   uint32 = 3561
+	saStateEnableTimer    uint32 = 3564
+	saStateBonusTimer     uint32 = 3571
+	saStateAllyAttacks    uint32 = 4352
+	saStateHordeAttacks   uint32 = 4353
+	saStateLeftTokenAlly  uint32 = 3626
+	saStateRightTokenAlly uint32 = 3627
+	saStateRightTokenH    uint32 = 3628
+	saStateLeftTokenH     uint32 = 3629
+	saStateDefenceAlly    uint32 = 3630
+	saStateDefenceHorde   uint32 = 3631
 )
 
-type saGateInfo struct {
-	GateID       uint8
-	GameObjectId uint32
-	WorldState   uint32
-	Name         string
-	DamagedMsg   string
-	DestroyedMsg string
+type saGate struct {
+	entry, worldState          uint32
+	damagedText, destroyedText uint8
 }
 
-var saGates = [SAMaxGates]saGateInfo{
-	{SAGateGreen, SAGameObjectGateGreen, SAWorldStateGreenGate, "Gate of the Green Emerald", "Gate of the Green Emerald is under attack!", "Gate of the Green Emerald has been destroyed!"},
-	{SAGateYellow, SAGameObjectGateYellow, SAWorldStateYellowGate, "Gate of the Yellow Moon", "Gate of the Yellow Moon is under attack!", "Gate of the Yellow Moon has been destroyed!"},
-	{SAGateBlue, SAGameObjectGateBlue, SAWorldStateBlueGate, "Gate of the Blue Sapphire", "Gate of the Blue Sapphire is under attack!", "Gate of the Blue Sapphire has been destroyed!"},
-	{SAGateRed, SAGameObjectGateRed, SAWorldStateRedGate, "Gate of the Red Sun", "Gate of the Red Sun is under attack!", "Gate of the Red Sun has been destroyed!"},
-	{SAGatePurple, SAGameObjectGatePurple, SAWorldStatePurpleGate, "Gate of the Purple Amethyst", "Gate of the Purple Amethyst is under attack!", "Gate of the Purple Amethyst has been destroyed!"},
-	{SAGateAncient, SAGameObjectGateAncient, SAWorldStateAncientGate, "Chamber of Ancient Relics", "Chamber of Ancient Relics is under attack!", "Chamber of Ancient Relics has been breached!"},
-}
+var (
+	// saGates is Gates (BattlegroundSA.h:568) by gate slot.
+	saGates = [6]saGate{{190722, 3623, 2, 9}, {190727, 3638, 5, 6}, {190724, 3620, 1, 10}, {190726, 3617, 3, 8}, {190723, 3614, 4, 7}, {192549, 3849, 17, 18}}
+	// saObjectEntries holds BG_SA_ObjEntries up to the bombs; the boats depend on the attackers.
+	saObjectEntries   = [saObjectBombs]uint32{190722, 190727, 190724, 190726, 190723, 192549, 192834, 192819, 192819, 192819, 192819, 192819, 0, 0, 192687, 192685, 192689, 192690, 192691, 191311, 191311, 191311, 191310, 191306, 191308}
+	saBoats           = [2][2]uint32{{193182, 193185}, {193184, 193183}}
+	saFactions        = [2]uint32{1732, 1735}
+	saGraveyardIDs    = [saGraveyards]uint32{1350, 1349, 1347, 1346, 1348}
+	saGraveyardFacing = [saGraveyards]float32{6.202, 1.926, 3.917, 3.104, 6.148}
+	// saGraveStates holds the alliance and horde world states of a capturable graveyard.
+	saGraveStates = [saGraveyards][2]uint32{saGraveRight: {3636, 3632}, saGraveLeft: {3635, 3633}, saGraveCentral: {3637, 3634}}
+	// saGraveTexts holds the capture lines of a graveyard by the capturing team.
+	saGraveTexts = [saGraveyards][2]uint8{saGraveRight: {11, 14}, saGraveLeft: {12, 15}, saGraveCentral: {13, 16}}
+	saGateSounds = [2][2]uint32{{15912, 15911}, {15909, 15910}}
+)
 
-type saGateState struct {
-	State     uint8 // 1: OK, 2: Damaged, 3: Destroyed
-	Health    uint32
-	MaxHealth uint32
+func saCreatureEntry(slot int) uint32 {
+	switch {
+	case slot < saDemolisherFirst:
+		return 27894
+	case slot < saSparklight:
+		return saCreatureDemolisher
+	case slot == saSparklight:
+		return 29260
+	case slot == saRigspark:
+		return 29262
+	}
+	return 29
 }
 
 type saRoundScore struct {
-	Winner uint32        // 0: Alliance, 1: Horde
-	Time   time.Duration // Time taken to reach relic (or SARoundLength if reached cap)
+	winner int
+	time   uint32
 }
 
-type saBattlegroundState struct {
-	mu                   bgMutex
-	MapID                uint32
-	Status               uint8
-	Attackers            uint32 // 0: Alliance, 1: Horde
-	TotalTime            time.Duration
-	EndRoundTimer        time.Duration
-	TimerEnabled         bool
-	WarmupLength         time.Duration
-	RoundLength          time.Duration
-	SecondWarmupLength   time.Duration
-	Gates                [SAMaxGates]saGateState
-	Graveyards           [SAMaxGY]uint32 // Owner: 0: Alliance, 1: Horde
-	RoundScores          [2]saRoundScore
-	DemolishersAlive     [2]bool
-	GateDestroyed        bool
-	Winner               int8      // -1: ongoing, 0: Alliance, 1: Horde, 2: Draw
-	EndedAt              time.Time // EndBattleground time for the _ProcessLeave auto-remove (Battleground.cpp:506-528, TIME_TO_AUTOREMOVE = 120s)
-	MatchStartTime       time.Time // Go form of C++ m_StartTime (Battleground.cpp:222, accumulated elapsed): armed at state creation, since Go has no StartBattleground/STATUS_IN_PROGRESS transition for this map; it spans both rounds, as C++ resets m_StartTime only on Reset (Battleground.cpp:939), not per round. The restore slot anchors its elapsed clock here instead of the login time.
-	PrematureCountDown   bool      // == m_PrematureCountDown (Battleground.cpp:359): a roster-collapse countdown is armed
-	PrematureTimerMs     int64     // == m_PrematureCountDownTimer: ms left on the premature-finish countdown
-	DemolishersDestroyed map[uint64]uint32
-	GatesDestroyed       map[uint64]uint32
-	StopTicker           chan struct{}
-	// RoundTwoWarnTimer models BattlegroundSA::PostUpdateImpl's InitSecondRound /
-	// UpdateWaitTimer arm (BattlegroundSA.cpp:321-337): 5s into the second warmup
-	// the "round 2 starts in one minute" broadcast fires
-	// (BG_SA_TEXT_ROUND_TWO_START_ONE_MINUTE); while the timer runs the tick
-	// returns early and TotalTime does not advance. At 30s the half-minute
-	// broadcast fires (BG_SA_TEXT_ROUND_TWO_START_HALF_MINUTE).
-	RoundTwoWarnTimer     time.Duration
-	RoundTwoWarned        bool
-	RoundTwoHalfMinWarned bool
+// strandOfTheAncients is BattlegroundSA (BattlegroundSA.h:640). Teams are kept as indexes, 0 alliance and 1 horde.
+type strandOfTheAncients struct {
+	*battleground
+	attackers                                                           int
+	phase                                                               uint8
+	totalTime, endRoundTimer, updateWaitTimer                           uint32
+	shipsStarted, timerEnabled                                          bool
+	signaledRoundTwo, signaledRoundTwoHalf, initSecondRound, gateBroken bool
+	gates                                                               [6]uint32
+	graves                                                              [saGraveyards]int
+	rounds                                                              [2]saRoundScore
+	vehiclesAlive                                                       [2]bool
+	demolisherRespawns                                                  map[int]time.Time
 }
 
-func isSAGameObject(entry uint32) bool {
-	switch entry {
-	case SAGameObjectGateGreen,
-		SAGameObjectGateYellow,
-		SAGameObjectGateBlue,
-		SAGameObjectGateRed,
-		SAGameObjectGatePurple,
-		SAGameObjectGateAncient,
-		SAGameObjectTitanRelic,
-		SAGameObjectFlagRightA,
-		SAGameObjectFlagRightH,
-		SAGameObjectFlagLeftA,
-		SAGameObjectFlagLeftH,
-		SAGameObjectFlagCentralA,
-		SAGameObjectFlagCentralH,
-		SAGameObjectBomb:
-		return true
-	}
-	return false
+// newStrandOfTheAncients is the BattlegroundSA constructor (BattlegroundSA.cpp:39-73).
+func newStrandOfTheAncients(bg *battleground) battlegroundZone {
+	bg.startTexts[3] = 0
+	bg.objects, bg.creatures = make([]battlegroundObject, saObjectSlots), make([]uint64, saCreaturePlaces+saGraveyards)
+	return &strandOfTheAncients{battleground: bg, phase: saNotStarted, vehiclesAlive: [2]bool{true, true}, gates: [6]uint32{1, 1, 1, 1, 1, 1}, demolisherRespawns: map[int]time.Time{}}
 }
 
-func (s *Server) getOrCreateSAState(mapID uint32) *saBattlegroundState {
-	if s == nil {
-		return nil
-	}
-	s.saMu.Lock()
-	created := false
-	defer func() {
-		if created {
-			s.triggerBGEvent(mapID, scripting.BGEventOnCreate)
-		}
-	}()
-	defer s.saMu.Unlock()
-	if s.saState == nil {
-		s.saState = make(map[uint32]*saBattlegroundState)
-	}
-	state := s.saState[mapID]
-	if state == nil {
-		created = true
-		// Reference: BattlegroundSA::Reset (BattlegroundSA.cpp:78): the first
-		// attackers are picked with urand(0, 1); rounds after that swap sides.
-		attackers := SATeamAlliance
-		if rand.Intn(2) == 1 {
-			attackers = SATeamHorde
-		}
-		state = &saBattlegroundState{
-			MapID:                mapID,
-			Status:               SAStatusWarmup,
-			Attackers:            attackers,
-			WarmupLength:         SAWarmupLength,
-			RoundLength:          SARoundLength,
-			SecondWarmupLength:   SASecondWarmupLength,
-			EndRoundTimer:        SARoundLength,
-			MatchStartTime:       time.Now(),
-			Winner:               -1,
-			DemolishersDestroyed: make(map[uint64]uint32),
-			GatesDestroyed:       make(map[uint64]uint32),
-			StopTicker:           make(chan struct{}),
-		}
-		state.DemolishersAlive[0] = true
-		state.DemolishersAlive[1] = true
-		state.resetObjects()
-		s.saState[mapID] = state
-		s.setSAPhase(state, state.Status, state.Attackers)
-	}
-	return state
+// resetZone is BattlegroundSA::Reset (BattlegroundSA.cpp:77).
+func (sa *strandOfTheAncients) resetZone() {
+	sa.totalTime, sa.attackers, sa.phase = 0, 1-rand.Intn(2), saWarmup
+	sa.gates = [6]uint32{1, 1, 1, 1, 1, 1}
+	sa.shipsStarted, sa.gateBroken, sa.vehiclesAlive = false, false, [2]bool{true, true}
 }
 
-// resetSAStateForNewMatch is the Go form of the CreateNewBattleground +
-// Reset() pair (BattlegroundMgr.cpp:412, BattlegroundSA.cpp:75-91) for the
-// successor-reuse case: C++ hands every match a fresh BG object, while Go
-// reuses one per-map state, so a successor match arriving in the previous
-// match's WaitLeave window inherits the ended fields instead - Winner >= 0
-// and Status Finished gate every gate/flag arm, and gates, graveyards,
-// round scores, and demolisher state are the old match's. Runs at formation
-// (first fresh accept, see rearmNonArenaBGMatchStartTimeOnFirstAccept), never
-// at the end arms. The caller's sa.mu is held. Attackers are re-randomized
-// before resetObjects, as C++ Reset picks them with urand and ResetObjs keys
-// graveyards off them; round-two transitions reuse resetObjects without
-// touching the match-level fields reset here.
-func (s *Server) resetSAStateForNewMatch(sa *saBattlegroundState) {
-	attackers := SATeamAlliance
-	if rand.Intn(2) == 1 {
-		attackers = SATeamHorde
-	}
-	s.setSAPhase(sa, SAStatusWarmup, attackers)
-	sa.TotalTime = 0
-	sa.EndRoundTimer = SARoundLength
-	sa.TimerEnabled = false
-	sa.RoundScores = [2]saRoundScore{}
-	sa.DemolishersAlive = [2]bool{true, true}
-	sa.GateDestroyed = false
-	sa.Winner = -1
-	sa.EndedAt = time.Time{}
-	sa.PrematureCountDown = false
-	sa.PrematureTimerMs = 0
-	sa.DemolishersDestroyed = make(map[uint64]uint32)
-	sa.GatesDestroyed = make(map[uint64]uint32)
-	sa.RoundTwoWarnTimer = 0
-	sa.RoundTwoWarned = false
-	sa.RoundTwoHalfMinWarned = false
-	sa.resetObjects()
-}
+// setup is BattlegroundSA::SetupBattleground (BattlegroundSA.cpp:90).
+func (sa *strandOfTheAncients) setup(ctx context.Context) bool { return sa.resetObjects(ctx) }
 
-// deleteSAState removes the per-map SA state once no BG player remains on
-// the map (deleteBattlegroundStateOnEmpty). SA drives its timers from the
-// world tick (updateSABattles snapshots the registry each second), so
-// there are no armed callbacks to stop — the deleted state simply drops
-// out of the next sweep. The delete only lands if the entry is still this
-// state.
-func (s *Server) deleteSAState(mapID uint32) {
-	if s == nil {
-		return
+// resetObjects is BattlegroundSA::ResetObjs (BattlegroundSA.cpp:95-296). The ships are visible from everywhere on the map, so removing and adding them reaches every player.
+func (sa *strandOfTheAncients) resetObjects(ctx context.Context) bool {
+	defender := 1 - sa.attackers
+	for slot := range sa.objects {
+		sa.delObject(slot)
 	}
-	s.saMu.RLock()
-	sa := s.saState[mapID]
-	s.saMu.RUnlock()
-	if sa == nil {
-		return
+	for slot := range sa.creatures {
+		sa.delCreature(ctx, slot)
 	}
-	s.saMu.Lock()
-	destroyed := s.saState[mapID] == sa
-	if destroyed {
-		delete(s.saState, mapID)
+	sa.gates = [6]uint32{1, 1, 1, 1, 1, 1}
+	if sa.addCreature(ctx, saKanrethad, saCreatureEntry(saKanrethad), saCreaturePositions[saKanrethad]) == nil {
+		return false
 	}
-	s.saMu.Unlock()
-	if destroyed {
-		s.triggerBGEvent(mapID, scripting.BGEventOnPreDestroy)
-	}
-}
-
-// resetObjects resets gates, graveyards, and demolishers for a new round.
-// Reference: BattlegroundSA::ResetObjs (BattlegroundSA.cpp:99-292).
-func (sa *saBattlegroundState) resetObjects() {
-	for i := 0; i < SAMaxGates; i++ {
-		sa.Gates[i] = saGateState{
-			State:     SAGateOK,
-			Health:    SAGateDefaultMaxHealth,
-			MaxHealth: SAGateDefaultMaxHealth,
+	for slot := range saObjectFlagpoleEnd + 1 {
+		entry, position := saObjectEntries[slot], saObjectPositions[slot]
+		if slot == saObjectBoatOne || slot == saObjectBoatTwo {
+			entry = saBoats[sa.attackers][slot-saObjectBoatOne]
+			if sa.attackers == 1 {
+				position[2] -= 3.75
+			}
 		}
+		sa.addObject(ctx, slot, entry, position[0], position[1], position[2], position[3], [4]float32{})
 	}
-	defenders := sa.defenders()
-	sa.Graveyards[SABeachGY] = sa.Attackers
-	sa.Graveyards[SADefenderLastGY] = defenders
-	sa.Graveyards[SARightCapturableGY] = defenders
-	sa.Graveyards[SALeftCapturableGY] = defenders
-	sa.Graveyards[SACentralCapturableGY] = defenders
-}
-
-func (sa *saBattlegroundState) defenders() uint32 {
-	if sa.Attackers == SATeamAlliance {
-		return SATeamHorde
+	sa.setObjectParentRotation(saObjectBoatOne, [4]float32{0, 0, 1, 0.0002})
+	sa.setObjectParentRotation(saObjectBoatTwo, [4]float32{0, 0, 1, 0.00001})
+	for slot := range saDemolisherFactory {
+		sa.addGunOrDemolisher(ctx, slot)
 	}
-	return SATeamAlliance
-}
-
-// canInteractWithObject enforces TrinityCore gate-unlocking prerequisites.
-// Left and Right flags require Green Gate OR Blue Gate destroyed. The Central
-// flag case falls through into the Left/Right arm, so it also requires Green
-// Gate OR Blue Gate destroyed on top of Red Gate OR Purple Gate. The Titan
-// Relic case falls through both flag arms.
-// Reference: BattlegroundSA::CanInteractWithObject (BattlegroundSA.cpp:737-760).
-func (sa *saBattlegroundState) canInteractWithObject(entry uint32) bool {
-	greenDestroyed := sa.Gates[SAGateGreen].State == SAGateDestroyed
-	blueDestroyed := sa.Gates[SAGateBlue].State == SAGateDestroyed
-	redDestroyed := sa.Gates[SAGateRed].State == SAGateDestroyed
-	purpleDestroyed := sa.Gates[SAGatePurple].State == SAGateDestroyed
-	yellowDestroyed := sa.Gates[SAGateYellow].State == SAGateDestroyed
-	ancientDestroyed := sa.Gates[SAGateAncient].State == SAGateDestroyed
-
-	switch entry {
-	case SAGameObjectFlagLeftA, SAGameObjectFlagLeftH,
-		SAGameObjectFlagRightA, SAGameObjectFlagRightH:
-		return greenDestroyed || blueDestroyed
-
-	case SAGameObjectFlagCentralA, SAGameObjectFlagCentralH:
-		return (redDestroyed || purpleDestroyed) && (greenDestroyed || blueDestroyed)
-
-	case SAGameObjectTitanRelic:
-		// Reference: BattlegroundSA::CanInteractWithObject (BattlegroundSA.cpp:737-760):
-		// the TITAN_RELIC case falls through into CENTRAL_FLAG and then LEFT/RIGHT_FLAG,
-		// so the relic needs yellow AND ancient destroyed plus red-or-purple plus
-		// green-or-blue destroyed.
-		return yellowDestroyed && ancientDestroyed && (redDestroyed || purpleDestroyed) && (greenDestroyed || blueDestroyed)
-
-	default:
-		return true
+	sa.overrideGunFaction()
+	sa.demolisherStartState(true)
+	for slot := range saObjectPortalRed + 1 {
+		sa.setObjectFaction(slot, saFactions[defender])
 	}
-}
-
-// handleSAGameObjectUse handles player interaction with flags and the Titan Relic.
-// Reference: BattlegroundSA::EventPlayerClickedOnFlag / TitanRelicActivated (BattlegroundSA.cpp:780-958).
-func (s *Server) handleSAGameObjectUse(ctx context.Context, sess *session, guid uint64, entry uint32) bool {
-	if s == nil || sess == nil || sess.player == nil {
-		return true
+	sa.setObjectFaction(saObjectRelic, saFactions[sa.attackers])
+	sa.totalTime, sa.shipsStarted = 0, false
+	for grave, id := range saGraveyardIDs {
+		loc, found, err := sa.server.Data.WorldSafeLoc(id)
+		if err != nil || !found {
+			return false
+		}
+		sa.graves[grave] = defender
+		if grave == saGraveBeach {
+			sa.graves[grave] = sa.attackers
+		}
+		sa.addSpiritGuideAt(ctx, saCreaturePlaces+grave, loc.X, loc.Y, loc.Z, saGraveyardFacing[grave], bgTeams[sa.graves[grave]])
 	}
-	sa := s.getOrCreateSAState(sess.player.Map)
-	if sa == nil {
-		return true
+	for slot := saObjectFlagCentral; slot <= saObjectFlagLeft; slot++ {
+		sa.addFlag(ctx, slot, defender)
+		sa.setObjectFaction(slot, saFactions[sa.attackers])
 	}
-	sa.mu.Lock()
-	defer sa.mu.Unlock()
-
-	if sa.Winner >= 0 {
-		return true
+	sa.updateInteraction()
+	for slot := saObjectBombs; slot < saObjectSlots; slot++ {
+		position := saObjectPositions[slot]
+		sa.addObject(ctx, slot, saObjectBomb, position[0], position[1], position[2], position[3], [4]float32{})
+		sa.setObjectFaction(slot, saFactions[sa.attackers])
 	}
-
-	playerTeam := teamForRace(sess.player.Race)
-
-	switch entry {
-	case SAGameObjectFlagLeftA, SAGameObjectFlagLeftH:
-		if !sa.canInteractWithObject(entry) {
-			return true
-		}
-		if playerTeam == sa.Attackers && sa.Graveyards[SALeftCapturableGY] != playerTeam {
-			sa.captureGraveyard(s, SALeftCapturableGY, playerTeam, sess.player.Name)
-		}
-
-	case SAGameObjectFlagRightA, SAGameObjectFlagRightH:
-		if !sa.canInteractWithObject(entry) {
-			return true
-		}
-		if playerTeam == sa.Attackers && sa.Graveyards[SARightCapturableGY] != playerTeam {
-			sa.captureGraveyard(s, SARightCapturableGY, playerTeam, sess.player.Name)
-		}
-
-	case SAGameObjectFlagCentralA, SAGameObjectFlagCentralH:
-		if !sa.canInteractWithObject(entry) {
-			return true
-		}
-		if playerTeam == sa.Attackers && sa.Graveyards[SACentralCapturableGY] != playerTeam {
-			sa.captureGraveyard(s, SACentralCapturableGY, playerTeam, sess.player.Name)
-		}
-
-	case SAGameObjectTitanRelic:
-		if !sa.canInteractWithObject(entry) {
-			return true
-		}
-		if playerTeam != sa.Attackers {
-			return true
-		}
-		if sa.Status == SAStatusRoundOne || sa.Status == SAStatusRoundTwo {
-			sa.activateTitanRelic(s, sess)
-		}
-
-	case SAGameObjectBomb:
-		// Seaforium bomb pickup - can be picked up by attackers
-		if playerTeam == sa.Attackers {
-			s.broadcastBattlegroundMessage(sa.MapID, fmt.Sprintf("%s has picked up a Seaforium Bomb!", sess.player.Name))
-		}
+	for grave := saGraveRight; grave <= saGraveCentral; grave++ {
+		sa.sendGraveStates(grave)
 	}
-
+	for _, state := range sa.attackStates() {
+		sa.updateWorldState(state[0], state[1])
+	}
+	for _, gate := range saGates {
+		sa.updateWorldState(gate.worldState, saGateIntact)
+	}
+	sa.status = BGStatusWaitJoin
+	sa.publish()
+	sa.teleportPlayers(ctx)
 	return true
 }
 
-// captureGraveyard processes capturing of West, East, or Central GY by attackers.
-// Reference: BattlegroundSA::CaptureGraveyard (BattlegroundSA.cpp:804-891).
-func (sa *saBattlegroundState) captureGraveyard(s *Server, gyID uint8, team uint32, playerName string) {
-	sa.Graveyards[gyID] = team
-	teamName := "Alliance"
-	if team == SATeamHorde {
-		teamName = "Horde"
-	}
+// addFlag puts up the graveyard flag of a team; the horde flag's entry is one below the alliance one.
+func (sa *strandOfTheAncients) addFlag(ctx context.Context, slot, team int) {
+	position := saObjectPositions[slot]
+	sa.addObject(ctx, slot, saObjectEntries[slot]-uint32(team), position[0], position[1], position[2], position[3], [4]float32{})
+}
 
-	switch gyID {
-	case SALeftCapturableGY:
-		s.updateSAWorldState(sa.MapID, SAWorldStateLeftGYAlliance, boolToUint32(team == SATeamAlliance))
-		s.updateSAWorldState(sa.MapID, SAWorldStateLeftGYHorde, boolToUint32(team == SATeamHorde))
-		s.broadcastBattlegroundMessage(sa.MapID, fmt.Sprintf("%s has captured the West Graveyard for the %s!", playerName, teamName))
-		s.broadcastBattlegroundMessage(sa.MapID, "Gorgril Rigspark arrives to reinforce the attackers with additional Demolishers!")
-
-	case SARightCapturableGY:
-		s.updateSAWorldState(sa.MapID, SAWorldStateRightGYAlliance, boolToUint32(team == SATeamAlliance))
-		s.updateSAWorldState(sa.MapID, SAWorldStateRightGYHorde, boolToUint32(team == SATeamHorde))
-		s.broadcastBattlegroundMessage(sa.MapID, fmt.Sprintf("%s has captured the East Graveyard for the %s!", playerName, teamName))
-		s.broadcastBattlegroundMessage(sa.MapID, "Rigger Sparklight arrives to reinforce the attackers with additional Demolishers!")
-
-	case SACentralCapturableGY:
-		s.updateSAWorldState(sa.MapID, SAWorldStateCenterGYAlliance, boolToUint32(team == SATeamAlliance))
-		s.updateSAWorldState(sa.MapID, SAWorldStateCenterGYHorde, boolToUint32(team == SATeamHorde))
-		s.broadcastBattlegroundMessage(sa.MapID, fmt.Sprintf("%s has captured the South Graveyard for the %s!", playerName, teamName))
+func (sa *strandOfTheAncients) addGunOrDemolisher(ctx context.Context, slot int) {
+	if sa.addCreature(ctx, slot, saCreatureEntry(slot), saCreaturePositions[slot]) != nil {
+		sa.creatureSpawns[slot].respawnDelay = saRespawnDelay
 	}
 }
 
-// activateTitanRelic handles round conclusion upon clicking the Chamber relic.
-// Reference: BattlegroundSA::TitanRelicActivated (BattlegroundSA.cpp:893-958).
-func (sa *saBattlegroundState) activateTitanRelic(s *Server, sess *session) {
-	teamName := "Alliance"
-	if sess != nil && teamForRace(sess.player.Race) == SATeamHorde {
-		teamName = "Horde"
+// attackStates lists the world states that name the attacking and the defending team.
+func (sa *strandOfTheAncients) attackStates() [][2]uint32 {
+	ally, horde := uint32(1-sa.attackers), uint32(sa.attackers)
+	return [][2]uint32{{saStateAllyAttacks, ally}, {saStateHordeAttacks, horde}, {saStateRightTokenAlly, ally}, {saStateLeftTokenAlly, ally}, {saStateRightTokenH, horde}, {saStateLeftTokenH, horde}, {saStateDefenceHorde, ally}, {saStateDefenceAlly, horde}}
+}
+
+func (sa *strandOfTheAncients) graveStates(grave int) [2][2]uint32 {
+	return [2][2]uint32{{saGraveStates[grave][0], uint32(1 - sa.graves[grave])}, {saGraveStates[grave][1], uint32(sa.graves[grave])}}
+}
+
+func (sa *strandOfTheAncients) sendGraveStates(grave int) {
+	for _, state := range sa.graveStates(grave) {
+		sa.updateWorldState(state[0], state[1])
 	}
-	s.broadcastBattlegroundMessage(sa.MapID, fmt.Sprintf("The %s has captured the Titan Relic!", teamName))
+}
 
-	if sa.Status == SAStatusRoundOne {
-		sa.RoundScores[0].Winner = sa.Attackers
-		sa.RoundScores[0].Time = sa.TotalTime
+// startShips is BattlegroundSA::StartShips (BattlegroundSA.cpp:298).
+func (sa *strandOfTheAncients) startShips() {
+	if sa.shipsStarted {
+		return
+	}
+	sa.doorOpen(saObjectBoatOne)
+	sa.doorOpen(saObjectBoatTwo)
+	sa.shipsStarted = true
+}
 
-		// Reference: BattlegroundSA::TitanRelicActivated round-one arm
-		// (BattlegroundSA.cpp:912-918): Storm the Beach (1310) criteria update
-		// runs for the round-one attackers BEFORE the Attackers swap.
-		s.updateSAStormTheBeachCriteria(sa, sa.Attackers)
-
-		// Swap attacker/defender roles
-		s.setSAPhase(sa, SAStatusSecondWarmup, sa.defenders())
-		sa.TotalTime = 0
-		sa.TimerEnabled = false
-		// Reference: BattlegroundSA::TitanRelicActivated round-one arm
-		// (BattlegroundSA.cpp:893-958): UpdateWaitTimer = 5000, SignaledRoundTwo =
-		// SignaledRoundTwoHalfMin = false, InitSecondRound = true.
-		sa.RoundTwoWarnTimer = 5 * time.Second
-		sa.RoundTwoWarned = false
-		sa.RoundTwoHalfMinWarned = false
-		sa.resetObjects()
-		s.updateAreaDependentAurasOnMap(sa.MapID)
-		s.sendSAAllWorldStates(sa)
-		// Reference: BattlegroundSA::TitanRelicActivated round-one arm
-		// (BattlegroundSA.cpp:941-942): SPELL_END_OF_ROUND is cast on both teams
-		// after the round swap.
-		s.applyTeamAura(sa.MapID, SATeamAlliance, SASpellEndOfRound)
-		s.applyTeamAura(sa.MapID, SATeamHorde, SASpellEndOfRound)
-
-		s.broadcastBattlegroundMessage(sa.MapID, fmt.Sprintf("Round 1 finished! Round 2 will begin shortly. The %s will now attack!", sa.attackerTeamName()))
-	} else if sa.Status == SAStatusRoundTwo {
-		sa.RoundScores[1].Winner = sa.Attackers
-		sa.RoundScores[1].Time = sa.TotalTime
-
-		// Reference: BattlegroundSA::TitanRelicActivated round-two arm
-		// (BattlegroundSA.cpp:933-939): Storm the Beach (1310) criteria update
-		// for the round-two attackers.
-		s.updateSAStormTheBeachCriteria(sa, sa.Attackers)
-
-		// Determine winner based on time to capture
-		if sa.RoundScores[0].Time == sa.RoundScores[1].Time {
-			s.endSA(sa, 2) // Draw
-		} else if sa.RoundScores[0].Time < sa.RoundScores[1].Time {
-			s.endSA(sa, int8(sa.RoundScores[0].Winner))
-		} else {
-			s.endSA(sa, int8(sa.RoundScores[1].Winner))
+// postUpdate is BattlegroundSA::PostUpdateImpl (BattlegroundSA.cpp:322-445).
+func (sa *strandOfTheAncients) postUpdate(ctx context.Context, diff uint32) {
+	if sa.initSecondRound {
+		if sa.updateWaitTimer >= diff {
+			sa.updateWaitTimer -= diff
+			return
+		}
+		if !sa.signaledRoundTwo {
+			sa.signaledRoundTwo, sa.initSecondRound = true, false
+			sa.sendBroadcastText(ctx, saTextRoundTwoMinute, chatBGSystemNeutral, nil)
 		}
 	}
-}
-
-func (sa *saBattlegroundState) attackerTeamName() string {
-	if sa.Attackers == SATeamAlliance {
-		return "Alliance"
-	}
-	return "Horde"
-}
-
-// DamageGate applies damage to a SotA gate, handling damaged threshold and destruction.
-// Reference: BattlegroundSA::ProcessEvent / DestroyGate (BattlegroundSA.cpp:550-638).
-func (s *Server) DamageGate(mapID uint32, gateID uint8, damage uint32, attacker *session) {
-	if s == nil || gateID >= SAMaxGates {
-		return
-	}
-	sa := s.getOrCreateSAState(mapID)
-	if sa == nil {
-		return
-	}
-	sa.mu.Lock()
-	defer sa.mu.Unlock()
-
-	if sa.Winner >= 0 || (sa.Status != SAStatusRoundOne && sa.Status != SAStatusRoundTwo) {
-		return
-	}
-
-	gate := &sa.Gates[gateID]
-	if gate.State == SAGateDestroyed {
-		return
-	}
-
-	if damage >= gate.Health {
-		gate.Health = 0
-	} else {
-		gate.Health -= damage
-	}
-
-	info := saGates[gateID]
-
-	// Damaged state (health <= 50%)
-	if gate.Health <= gate.MaxHealth/2 && gate.Health > 0 && gate.State == SAGateOK {
-		gate.State = SAGateDamaged
-		s.updateSAWorldState(mapID, info.WorldState, uint32(SAGateDamaged))
-		s.broadcastBattlegroundMessage(mapID, info.DamagedMsg)
-	}
-
-	// Destroyed state
-	if gate.Health == 0 && gate.State != SAGateDestroyed {
-		gate.State = SAGateDestroyed
-		sa.GateDestroyed = true
-		s.updateSAWorldState(mapID, info.WorldState, uint32(SAGateDestroyed))
-		s.broadcastBattlegroundMessage(mapID, info.DestroyedMsg)
-
-		if attacker != nil {
-			sa.GatesDestroyed[attacker.playerGUID]++
-			s.addBGObjectiveScore(attacker, func(score *bgPlayerScore) { score.GatesDestroyed++ })
-			// Reference: BattlegroundSA::ProcessEvent destroyed arm
-			// (BattlegroundSA.cpp:597-630): the invoker scores the wall and earns
-			// GetBonusHonorFromKill(1), except when the paired gate is already
-			// destroyed (green/blue and red/purple pairs).
-			rewardHonor := true
-			switch gateID {
-			case SAGateGreen:
-				rewardHonor = sa.Gates[SAGateBlue].State != SAGateDestroyed
-			case SAGateBlue:
-				rewardHonor = sa.Gates[SAGateGreen].State != SAGateDestroyed
-			case SAGateRed:
-				rewardHonor = sa.Gates[SAGatePurple].State != SAGateDestroyed
-			case SAGatePurple:
-				rewardHonor = sa.Gates[SAGateRed].State != SAGateDestroyed
-			}
-			if rewardHonor {
-				honor := honorAtLevel(uint32(min(bgMaxLevelForMap(s, mapID), 80)), 1)
-				if honor > 0 {
-					attacker.rewardHonorPoints(context.Background(), honor)
+	sa.totalTime += diff
+	switch {
+	case sa.phase == saWarmup:
+		sa.endRoundTimer = saRoundLength
+		if sa.totalTime >= saWarmupLength {
+			sa.beginRound(ctx, saRoundOne)
+		}
+		if sa.totalTime >= saBoatStart {
+			sa.startShips()
+		}
+	case sa.phase == saSecondWarmup:
+		sa.endRoundTimer = min(sa.rounds[0].time, saRoundLength)
+		if sa.totalTime >= 60000 {
+			sa.beginRound(ctx, saRoundTwo)
+			sa.status = BGStatusInProgress
+			sa.publish()
+			for _, guid := range sa.guids() {
+				if sess := sa.findPlayer(guid); sess != nil {
+					sess.removeAura(bgSpellPreparation)
 				}
 			}
 		}
-	}
-}
-
-// TickSA updates Strand of the Ancients timers, handles round transitions, and checks expirations.
-// Reference: BattlegroundSA::PostUpdateImpl (BattlegroundSA.cpp:319-438).
-func (s *Server) TickSA(sa *saBattlegroundState, delta time.Duration) {
-	if sa == nil {
-		return
-	}
-	sa.mu.Lock()
-	defer sa.mu.Unlock()
-
-	if sa.Winner >= 0 {
-		return
-	}
-
-	// Reference: BattlegroundSA::PostUpdateImpl's InitSecondRound/UpdateWaitTimer
-	// arm (BattlegroundSA.cpp:321-337): while the second-round wait timer runs,
-	// the tick returns early and TotalTime does NOT advance; when it elapses the
-	// "round 2 starts in one minute" broadcast fires and the tick continues.
-	if sa.RoundTwoWarnTimer > 0 {
-		sa.RoundTwoWarnTimer -= delta
-		if sa.RoundTwoWarnTimer > 0 {
+		if sa.totalTime >= 30000 && !sa.signaledRoundTwoHalf {
+			sa.signaledRoundTwoHalf = true
+			sa.sendBroadcastText(ctx, saTextRoundTwoHalf, chatBGSystemNeutral, nil)
+		}
+		sa.startShips()
+	case sa.status == BGStatusInProgress && sa.phase == saRoundOne:
+		if sa.totalTime >= saRoundLength {
+			sa.castEndOfRound(ctx)
+			sa.rounds[0] = saRoundScore{sa.attackers, saRoundLength}
+			sa.beginSecondWarmup(ctx)
 			return
 		}
-		if !sa.RoundTwoWarned {
-			sa.RoundTwoWarned = true
-			s.broadcastBattlegroundMessage(sa.MapID, "Round 2 will begin in one minute!")
+		sa.sendTime()
+		sa.updateDemolishers(ctx)
+	case sa.status == BGStatusInProgress && sa.phase == saRoundTwo:
+		if sa.totalTime >= sa.endRoundTimer {
+			sa.castEndOfRound(ctx)
+			sa.rounds[1] = saRoundScore{1 - sa.attackers, saRoundLength}
+			sa.finish(ctx)
+			return
 		}
-	}
-
-	sa.TotalTime += delta
-
-	switch sa.Status {
-	case SAStatusWarmup:
-		sa.EndRoundTimer = sa.RoundLength
-		if sa.TotalTime >= sa.WarmupLength {
-			s.setSAPhase(sa, SAStatusRoundOne, sa.Attackers)
-			sa.TotalTime = 0
-			sa.TimerEnabled = true
-			s.startSARoundTimedAchievement(sa)
-			s.broadcastBattlegroundMessage(sa.MapID, "Round 1 has begun! Destroy the gates and reach the Titan Relic!")
-			s.sendSAAllWorldStates(sa)
-		}
-
-	case SAStatusSecondWarmup:
-		// Round 2 timer is capped to Round 1 time if Round 1 attacker succeeded!
-		if sa.RoundScores[0].Time < sa.RoundLength {
-			sa.EndRoundTimer = sa.RoundScores[0].Time
-		} else {
-			sa.EndRoundTimer = sa.RoundLength
-		}
-
-		// Reference: BattlegroundSA::PostUpdateImpl's SignaledRoundTwoHalfMin arm
-		// (BattlegroundSA.cpp:319-438): 30s into the second warmup the half-minute
-		// broadcast fires.
-		if !sa.RoundTwoHalfMinWarned && sa.TotalTime >= 30*time.Second {
-			sa.RoundTwoHalfMinWarned = true
-			s.broadcastBattlegroundMessage(sa.MapID, "Round 2 will begin in 30 seconds!")
-		}
-
-		if sa.TotalTime >= sa.SecondWarmupLength {
-			s.setSAPhase(sa, SAStatusRoundTwo, sa.Attackers)
-			sa.TotalTime = 0
-			sa.TimerEnabled = true
-			s.startSARoundTimedAchievement(sa)
-			// Reference: BattlegroundSA::PostUpdateImpl second-warmup arm
-			// (BattlegroundSA.cpp:366-367): the Preparation aura cast during the
-			// warmups is removed from every player when round 2 starts.
-			s.removeSAAuraFromMap(sa.MapID, SASpellPreparation)
-			s.broadcastBattlegroundMessage(sa.MapID, "Round 2 has begun! You must beat the first round's time to claim victory!")
-			s.sendSAAllWorldStates(sa)
-		}
-
-	case SAStatusRoundOne:
-		s.sendSATime(sa)
-		// Check round 1 timer expiration (Defenders held for full 10m)
-		if sa.TotalTime >= sa.RoundLength {
-			// Reference: BattlegroundSA::PostUpdateImpl round-one expiry arm
-			// (BattlegroundSA.cpp:319-438): SPELL_END_OF_ROUND is cast on both
-			// teams, RoundScores[0].winner = Attackers (the round-one attackers,
-			// who failed to reach the relic in time), then the roles swap and the
-			// second warmup starts with the 5s round-two warning timer armed
-			// (UpdateWaitTimer = 5000, InitSecondRound = true).
-			s.applyTeamAura(sa.MapID, SATeamAlliance, SASpellEndOfRound)
-			s.applyTeamAura(sa.MapID, SATeamHorde, SASpellEndOfRound)
-			sa.RoundScores[0].Winner = sa.Attackers
-			sa.RoundScores[0].Time = sa.RoundLength
-
-			s.setSAPhase(sa, SAStatusSecondWarmup, sa.defenders())
-			sa.TotalTime = 0
-			sa.TimerEnabled = false
-			sa.RoundTwoWarnTimer = 5 * time.Second
-			sa.RoundTwoWarned = false
-			sa.RoundTwoHalfMinWarned = false
-			sa.resetObjects()
-			s.updateAreaDependentAurasOnMap(sa.MapID)
-			s.sendSAAllWorldStates(sa)
-
-			s.broadcastBattlegroundMessage(sa.MapID, "Round 1 has ended! The defenders held the keep. Round 2 will begin shortly!")
-		}
-
-	case SAStatusRoundTwo:
-		s.sendSATime(sa)
-		// Check round 2 timer expiration
-		if sa.TotalTime >= sa.EndRoundTimer {
-			// Reference: BattlegroundSA::PostUpdateImpl round-two expiry arm
-			// (BattlegroundSA.cpp:319-438): SPELL_END_OF_ROUND on both teams.
-			s.applyTeamAura(sa.MapID, SATeamAlliance, SASpellEndOfRound)
-			s.applyTeamAura(sa.MapID, SATeamHorde, SASpellEndOfRound)
-			sa.RoundScores[1].Winner = sa.defenders()
-			sa.RoundScores[1].Time = sa.RoundLength
-
-			// Winner determination
-			if sa.RoundScores[0].Time == sa.RoundScores[1].Time {
-				s.endSA(sa, 2) // Draw
-			} else if sa.RoundScores[0].Time < sa.RoundScores[1].Time {
-				s.endSA(sa, int8(sa.RoundScores[0].Winner))
-			} else {
-				s.endSA(sa, int8(sa.RoundScores[1].Winner))
-			}
-		}
+		sa.sendTime()
+		sa.updateDemolishers(ctx)
 	}
 }
 
-// startSARoundTimedAchievement mirrors Battleground::StartTimedAchievement
-// (Battleground.cpp:1782-1787) as called from BattlegroundSA::PostUpdateImpl
-// (BattlegroundSA.cpp:349,374): every player in the BG starts the round's timed
-// achievement (23748 when Alliance attacks, 21702 when Horde attacks). The
-// audience is bgRewardTargets (entered InProgress or WaitLeave slots), not
-// the map's players: C++ iterates m_Players, and the port teleport is
-// no-bridge, so off-map sim participants previously missed the timed
-// achievement while on-map bystanders started one.
-func (s *Server) startSARoundTimedAchievement(sa *saBattlegroundState) {
-	eventID := uint32(23748)
-	if sa.Attackers == SATeamHorde {
-		eventID = 21702
-	}
-	for _, sess := range s.bgRewardTargets(sa.MapID) {
-		sess.startTimedAchievement(timedTypeEvent, eventID)
-	}
+func (sa *strandOfTheAncients) beginRound(ctx context.Context, phase uint8) {
+	sa.creatureTalk(ctx, saKanrethad, saTextRoundStarted)
+	sa.totalTime = 0
+	sa.toggleTimer()
+	sa.demolisherStartState(false)
+	sa.phase = phase
+	sa.startTimedAchievement(timedTypeEvent, [2]uint32{23748, 21702}[sa.attackers])
 }
 
-// updateSAStormTheBeachCriteria mirrors the "Achievement Storm the Beach
-// (1310)" loop in BattlegroundSA::TitanRelicActivated (BattlegroundSA.cpp:912-918,
-// 933-939): when a round ends with a relic capture, every player on the
-// attackers' team in the BG updates the BE_SPELL_TARGET criteria for 65246.
-// The audience is bgRewardTargets (entered InProgress or WaitLeave slots),
-// not the map's players: C++ iterates m_Players, so off-map sim attackers
-// previously missed the criteria while on-map bystanders on the team
-// collected it. (Round two's extra winner==Attackers leg is subsumed: the
-// round-two arm sets the winner to the attackers just above the loop.)
-func (s *Server) updateSAStormTheBeachCriteria(sa *saBattlegroundState, attackers uint32) {
-	for _, sess := range s.bgRewardTargets(sa.MapID) {
-		if teamForRace(sess.player.Race) == attackers {
-			sa.mu.later(func() { sess.updateAchievementCriteria(criteriaTypeBeSpellTarget, 65246, 1) })
-		}
-	}
+func (sa *strandOfTheAncients) beginSecondWarmup(ctx context.Context) {
+	sa.attackers, sa.phase, sa.totalTime = 1-sa.attackers, saSecondWarmup, 0
+	sa.toggleTimer()
+	sa.updateWaitTimer, sa.signaledRoundTwo, sa.signaledRoundTwoHalf, sa.initSecondRound = 5000, false, false, true
+	sa.resetObjects(ctx)
+	sa.server.updateAreaDependentAurasOnMap(sa.mapID)
 }
 
-// removeSAAuraFromMap removes an aura from every entered-slot holder for the
-// SA map (bgRewardTargets): the Go analog of the per-player
-// RemoveAurasDueToSpell loop in BattlegroundSA::PostUpdateImpl
-// (BattlegroundSA.cpp:366-367, round-two start). C++ iterates m_Players, so
-// off-map sim participants previously kept Preparation while on-map
-// bystanders lost it.
-func (s *Server) removeSAAuraFromMap(mapID, spellID uint32) {
-	for _, sess := range s.bgRewardTargets(mapID) {
-		sess.removeAura(spellID)
-	}
+func (sa *strandOfTheAncients) castEndOfRound(ctx context.Context) {
+	sa.castSpellOnTeam(ctx, saSpellEndOfRound, teamAlliance)
+	sa.castSpellOnTeam(ctx, saSpellEndOfRound, teamHorde)
 }
 
-// sendSATime broadcasts the remaining round timer in minutes, tens of seconds, and single seconds.
-// Reference: BattlegroundSA::SendTime (BattlegroundSA.cpp:729-735).
-func (s *Server) sendSATime(sa *saBattlegroundState) {
-	var remaining time.Duration
-	if sa.TotalTime < sa.EndRoundTimer {
-		remaining = sa.EndRoundTimer - sa.TotalTime
-	} else {
-		remaining = 0
-	}
-
-	totalSec := uint32(remaining.Seconds())
-	mins := totalSec / 60
-	tens := (totalSec % 60) / 10
-	decs := (totalSec % 60) % 10
-
-	s.updateSAWorldState(sa.MapID, SAWorldStateTimerMins, mins)
-	s.updateSAWorldState(sa.MapID, SAWorldStateTimerSecTens, tens)
-	s.updateSAWorldState(sa.MapID, SAWorldStateTimerSecDecs, decs)
-}
-
-func (s *Server) endSA(sa *saBattlegroundState, winner int8) {
-	if sa.Winner >= 0 {
-		return
-	}
-	sa.Winner = winner
-	sa.EndedAt = time.Now()
-	s.markBGSlotsWaitLeave(sa.MapID)
-	s.setSAPhase(sa, SAStatusFinished, sa.Attackers)
-	sa.TimerEnabled = false
-	s.updateSAWorldState(sa.MapID, SAWorldStateEnableTimer, 0)
-
-	switch winner {
-	case 0:
-		s.broadcastBattlegroundMessage(sa.MapID, "The Alliance is victorious in Strand of the Ancients!")
-	case 1:
-		s.broadcastBattlegroundMessage(sa.MapID, "The Horde is victorious in Strand of the Ancients!")
+// finish ends the match for the team with the shorter round; equal rounds are a draw.
+func (sa *strandOfTheAncients) finish(ctx context.Context) {
+	switch {
+	case sa.rounds[0].time == sa.rounds[1].time:
+		sa.zone.end(ctx, 0)
+	case sa.rounds[0].time < sa.rounds[1].time:
+		sa.zone.end(ctx, bgTeams[sa.rounds[0].winner])
 	default:
-		s.broadcastBattlegroundMessage(sa.MapID, "The battle ended in a draw!")
-	}
-
-	// Reference: BattlegroundSA::EndBattleground (BattlegroundSA.cpp:965): the
-	// winning team gets GetBonusHonorFromKill(1), then BOTH teams get the
-	// completion honor GetBonusHonorFromKill(2), ahead of Battleground::EndBattleground.
-	// The WIN_BG / COMPLETE_BATTLEGROUND criteria arms of the base-class
-	// EndBattleground are covered by creditBattlegroundWin (same pattern as the
-	// AB/EotS/IoC victories). On a draw there is no winning team for the
-	// winner honor or WIN_BG: C++'s draw path calls EndBattleground(0),
-	// which collides with TEAM_ALLIANCE=0 and grants Alliance the winner
-	// honor and the Alliance-wins announcement as an upstream quirk; Go
-	// keeps the draw a true draw instead of replicating it. The COMPLETE
-	// credit is unconditional in C++ (:802), so it runs on draws too, via
-	// creditBattlegroundWin with team 2 (which matches no race team).
-	if winner == 0 || winner == 1 {
-		s.rewardBGEndHonor(sa.MapID, uint32(winner), 1)
-	}
-	s.rewardBGEndHonor(sa.MapID, 0, 2)
-	s.rewardBGEndHonor(sa.MapID, 1, 2)
-	s.endBattlegroundLater(&sa.mu, sa.MapID, 9, uint32(winner))
-}
-
-// handleSACreatureKilled tracks Demolisher kills and marks AllVehiclesAlive false.
-// Reference: BattlegroundSA::HandleKillUnit (BattlegroundSA.cpp:641-648).
-func (s *Server) handleSACreatureKilled(sess *session, creatureEntry uint32) {
-	if s == nil || sess == nil || sess.player == nil || (sess.player.Map != SAMapID && !sess.hasActiveBGMap(SAMapID)) {
-		return
-	}
-	sa := s.getOrCreateSAState(SAMapID)
-	if sa == nil {
-		return
-	}
-	sa.mu.Lock()
-	defer sa.mu.Unlock()
-
-	if creatureEntry == SACreatureDemolisher {
-		sa.DemolishersDestroyed[sess.playerGUID]++
-		s.addBGObjectiveScore(sess, func(score *bgPlayerScore) { score.DemolishersDestroyed++ })
-		sa.DemolishersAlive[sa.Attackers] = false
-		s.broadcastBattlegroundMessage(sa.MapID, fmt.Sprintf("%s has destroyed a Demolisher!", sess.player.Name))
+		sa.zone.end(ctx, bgTeams[sa.rounds[1].winner])
 	}
 }
 
-// handleSAPlayerDeath processes player death in SotA.
-func (s *Server) handleSAPlayerDeath(sess *session) {
-	if s == nil || sess == nil || sess.player == nil || sess.player.Map != SAMapID {
-		return
+// initialWorldStates is BattlegroundSA::FillInitialWorldStates (BattlegroundSA.cpp:451).
+func (sa *strandOfTheAncients) initialWorldStates() [][2]uint32 {
+	states := make([][2]uint32, 0, 25)
+	for gate, status := range sa.gates {
+		states = append(states, [2]uint32{saGates[gate].worldState, status})
 	}
-	// Player deaths do not deduct reinforcements in SotA, but can trigger stats/achievements
+	enabled := uint32(0)
+	if sa.timerEnabled {
+		enabled = 1
+	}
+	states = append(states, [2]uint32{saStateBonusTimer, 0}, [2]uint32{saStateEnableTimer, enabled}, [2]uint32{saStateTimerMinutes, 0}, [2]uint32{saStateTimerTens, 0}, [2]uint32{saStateTimerSeconds, 0})
+	for grave := saGraveRight; grave <= saGraveCentral; grave++ {
+		pair := sa.graveStates(grave)
+		states = append(states, pair[:]...)
+	}
+	return append(states, sa.attackStates()...)
 }
 
-// handleSAPlayerLeave processes player departure from SotA.
-func (s *Server) handleSAPlayerLeave(sess *session) {
-	if s == nil || sess == nil || sess.player == nil || sess.player.Map != SAMapID {
-		return
-	}
+// addPlayer is BattlegroundSA::AddPlayer (BattlegroundSA.cpp:493).
+func (sa *strandOfTheAncients) addPlayer(ctx context.Context, sess *session) {
+	sa.battleground.addPlayer(ctx, sess)
+	sa.server.createBGScoreRow(bgScoreKey{MapID: sa.mapID, InstanceID: sa.instanceID}, sess.playerGUID)
+	sa.teleportToEntrance(sess)
 }
 
-// updateSABattles ticks every live SA state, driving the warmup/round timers and
-// round transitions (BattlegroundSA::PostUpdateImpl). BattlegroundMgr::Update
-// (BattlegroundMgr.cpp:94) sweeps all running instances with bg->Update(diff)
-// every BATTLEGROUND_OBJECTIVE_UPDATE_INTERVAL (BattlegroundMgr.h:38 = 1000ms);
-// the 1s gate here mirrors that cadence, like
-// updateArenaBattles/updateAVBattles/updateEOTSBattles.
-func (s *Server) updateSABattles(now time.Time) {
-	if s == nil {
-		return
-	}
-	if !s.saTickLast.IsZero() && now.Sub(s.saTickLast) < time.Second {
-		return
-	}
-	var elapsed time.Duration = time.Second
-	if !s.saTickLast.IsZero() {
-		elapsed = now.Sub(s.saTickLast)
-	}
-	s.saTickLast = now
-	s.saMu.RLock()
-	battles := make([]*saBattlegroundState, 0, len(s.saState))
-	for _, sa := range s.saState {
-		battles = append(battles, sa)
-	}
-	s.saMu.RUnlock()
-	for _, sa := range battles {
-		s.TickSA(sa, elapsed)
-	}
-}
-
-// SAGraveyardIDs mirrors BG_SA_GYEntries (BattlegroundSA.h:466): beach,
-// defender-last, right capturable, left capturable, central capturable.
-var SAGraveyardIDs = [SAMaxGY]uint32{1350, 1349, 1347, 1346, 1348}
-
-// closestSAGraveyard mirrors BattlegroundSA::GetClosestGraveyard
-// (BattlegroundSA.cpp:693-727): attackers fall back to the beach graveyard,
-// defenders to the defender-last graveyard, and either side prefers the nearest
-// capturable graveyard it owns, by 3D exact distance like C++'s GetExactDistSq.
-func (s *Server) closestSAGraveyard(x, y, z float32, team uint32) (wotlk.WorldSafeLoc, bool) {
-	var teamIndex uint32
-	switch team {
-	case teamAlliance:
-		teamIndex = SATeamAlliance
-	case teamHorde:
-		teamIndex = SATeamHorde
-	default:
-		return wotlk.WorldSafeLoc{}, false
-	}
-	if s == nil || s.Data == nil {
-		return wotlk.WorldSafeLoc{}, false
-	}
-	sa := s.getOrCreateSAState(SAMapID)
-	if sa == nil {
-		return wotlk.WorldSafeLoc{}, false
-	}
-	sa.mu.Lock()
-	attackers := sa.Attackers
-	owners := sa.Graveyards
-	sa.mu.Unlock()
-
-	base := SABeachGY
-	if teamIndex != attackers {
-		base = SADefenderLastGY
-	}
-
-	var best wotlk.WorldSafeLoc
-	bestDist := float32(999999.0)
-	found := false
-	consider := func(id uint32) {
-		if id == 0 {
-			return
-		}
-		loc, ok, err := s.Data.WorldSafeLoc(id)
-		if err != nil || !ok {
-			return
-		}
-		dx, dy, dz := loc.X-x, loc.Y-y, loc.Z-z
-		if dist := dx*dx + dy*dy + dz*dz; !found || dist < bestDist {
-			best, bestDist, found = loc, dist, true
-		}
-	}
-	consider(SAGraveyardIDs[base])
-	for i := SARightCapturableGY; i < SAMaxGY; i++ {
-		if owners[i] != teamIndex {
+// teleportPlayers is BattlegroundSA::TeleportPlayers (BattlegroundSA.cpp:512).
+func (sa *strandOfTheAncients) teleportPlayers(ctx context.Context) {
+	for _, guid := range sa.guids() {
+		sess := sa.findPlayer(guid)
+		if sess == nil {
 			continue
 		}
-		consider(SAGraveyardIDs[i])
-	}
-	if found {
-		return best, true
-	}
-	return wotlk.WorldSafeLoc{}, false
-}
-
-// updateSAWorldState sends a SotA world state update to the map's roster
-// (bgRewardTargets), not to the map's players: C++ UpdateWorldState sends
-// via SendPacketToAll over m_Players (Battleground.cpp:659-664, :568-571).
-// The end arm flips slots to WaitLeave before its final timer-off send,
-// so WaitLeave is included, same as the end-honor roster.
-func (s *Server) updateSAWorldState(mapID, variableID, value uint32) {
-	for _, sess := range s.bgRewardTargets(mapID) {
-		sess.sendWorldState(variableID, value)
+		if sess.hasAuraType(spellAuraSpiritOfRedemption) {
+			sess.removeAurasByType(spellAuraModShapeshift)
+		}
+		if sess.isDeadOrGhost() {
+			sess.resurrectPlayerNoSickness(ctx, 1.0)
+			sess.spawnCorpseBones(ctx)
+		}
+		sess.resetAllPowers()
+		sess.combatStopWithPets(ctx, true)
+		sess.castSpellDirect(ctx, bgSpellPreparation, guid)
+		sa.teleportToEntrance(sess)
 	}
 }
 
-// sendSAAllWorldStates sends the live SotA world states to the map's
-// roster (bgRewardTargets), not to the map's players: same m_Players rule
-// as updateSAWorldState above.
-func (s *Server) sendSAAllWorldStates(sa *saBattlegroundState) {
-	if s == nil || sa == nil {
+// teleportToEntrance is BattlegroundSA::TeleportToEntrancePosition (BattlegroundSA.cpp:542).
+func (sa *strandOfTheAncients) teleportToEntrance(sess *session) {
+	switch {
+	case bgTeamIndex(sessionTeam(sess)) != sa.attackers:
+		sess.teleportTo(SAMapID, 1209.7, -65.16, 70.1, 0)
+	case sa.shipsStarted:
+		sess.teleportTo(SAMapID, 1600.381, -106.263, 8.8745, 3.78)
+	case rand.Intn(2) == 1:
+		sess.teleportTo(SAMapID, 2682.936, -830.368, 15, 2.895)
+	default:
+		sess.teleportTo(SAMapID, 2577.003, 980.261, 15, 0.807)
+	}
+}
+
+// processEvent is BattlegroundSA::ProcessEvent (BattlegroundSA.cpp:566-655).
+func (sa *strandOfTheAncients) processEvent(ctx context.Context, guid uint64, eventID uint32, invoker uint64) {
+	entry := uint32(guid>>24) & 0xFFFFFF
+	if entry == saObjectEntries[saObjectRelic] {
+		if eventID == saEventRelic {
+			sa.relicActivated(ctx, sa.findPlayer(invoker))
+		}
 		return
 	}
-	for _, sess := range s.bgRewardTargets(sa.MapID) {
-		s.sendSAInitialWorldStatesToSession(sa, sess)
+	gate := 0
+	for ; gate < len(saGates) && saGates[gate].entry != entry; gate++ {
 	}
-}
-
-func (s *Server) sendSAInitialWorldStates(sess *session) {
-	if s == nil || sess == nil || sess.player == nil {
+	if gate == len(saGates) {
 		return
 	}
-	sa := s.getOrCreateSAState(sess.player.Map)
-	if sa == nil {
+	building, found := sa.server.destructibleBuildingTemplate(ctx, entry)
+	if !found {
 		return
 	}
-	sa.mu.Lock()
-	defer sa.mu.Unlock()
-	s.sendSAInitialWorldStatesToSession(sa, sess)
+	position := saObjectPositions[gate]
+	switch eventID {
+	case building.DamagedEvent:
+		sa.gates[gate] = saGateDamaged
+		sa.nearestCreatureTalk(ctx, saCreatureTrigger, position, 500, saGates[gate].damagedText, invoker)
+		sa.playSoundToAll(saGateSounds[0][sa.attackers])
+	case building.DestroyedEvent:
+		sa.gates[gate], sa.gateBroken = saGateDestroyed, true
+		if gate < saAncientGate {
+			sa.delObject(saObjectSigils + gate)
+		}
+		sa.nearestCreatureTalk(ctx, saCreatureTrigger, position, 500, saGates[gate].destroyedText, invoker)
+		sa.playSoundToAll(saGateSounds[1][sa.attackers])
+		other := [6]int{saGreenGate: saBlueGate, saBlueGate: saGreenGate, saRedGate: saPurpleGate, saPurpleGate: saRedGate, saYellowGate: -1, saAncientGate: -1}[gate]
+		if sess := sa.playerBehind(invoker); sess != nil {
+			sa.zone.updatePlayerScore(ctx, sess, bgScoreDestroyedWall, 1)
+			if other < 0 || sa.gates[other] != saGateDestroyed {
+				sa.zone.updatePlayerScore(ctx, sess, bgScoreBonusHonor, sa.bonusHonorFromKill(1))
+			}
+		}
+		sa.updateInteraction()
+	default:
+		return
+	}
+	sa.updateWorldState(saGates[gate].worldState, sa.gates[gate])
 }
 
-func (s *Server) sendSAInitialWorldStatesToSession(sa *saBattlegroundState, sess *session) {
-	// Reference: BattlegroundSA::FillInitialWorldStates (BattlegroundSA.cpp:446-475).
-	// Wire order matches C++ exactly: gates ancient, yellow, green, blue, red,
-	// purple; bonus timer; attack flags; enable timer + timer digits (0, sent on
-	// first update); graveyards; tokens.
-	allyAttacks := boolToUint32(sa.Attackers == SATeamAlliance)
-	hordeAttacks := boolToUint32(sa.Attackers == SATeamHorde)
-
-	// Gates
-	for _, i := range [SAMaxGates]uint8{SAGateAncient, SAGateYellow, SAGateGreen, SAGateBlue, SAGateRed, SAGatePurple} {
-		sess.sendWorldState(saGates[i].WorldState, uint32(sa.Gates[i].State))
+// killUnit is BattlegroundSA::HandleKillUnit (BattlegroundSA.cpp:657).
+func (sa *strandOfTheAncients) killUnit(ctx context.Context, _ uint64, entry uint32, killer *session) {
+	if entry == saCreatureDemolisher {
+		sa.zone.updatePlayerScore(ctx, killer, bgScoreDestroyedDemolisher, 1)
+		sa.vehiclesAlive[sa.attackers] = false
 	}
-
-	sess.sendWorldState(SAWorldStateBonusTimer, 0)
-	sess.sendWorldState(SAWorldStateHordeAttacks, hordeAttacks)
-	sess.sendWorldState(SAWorldStateAllyAttacks, allyAttacks)
-
-	// Time will be sent on first update...
-	sess.sendWorldState(SAWorldStateEnableTimer, boolToUint32(sa.TimerEnabled))
-	sess.sendWorldState(SAWorldStateTimerMins, 0)
-	sess.sendWorldState(SAWorldStateTimerSecTens, 0)
-	sess.sendWorldState(SAWorldStateTimerSecDecs, 0)
-
-	// Graveyards
-	sess.sendWorldState(SAWorldStateRightGYHorde, boolToUint32(sa.Graveyards[SARightCapturableGY] == SATeamHorde))
-	sess.sendWorldState(SAWorldStateLeftGYHorde, boolToUint32(sa.Graveyards[SALeftCapturableGY] == SATeamHorde))
-	sess.sendWorldState(SAWorldStateCenterGYHorde, boolToUint32(sa.Graveyards[SACentralCapturableGY] == SATeamHorde))
-	sess.sendWorldState(SAWorldStateRightGYAlliance, boolToUint32(sa.Graveyards[SARightCapturableGY] == SATeamAlliance))
-	sess.sendWorldState(SAWorldStateLeftGYAlliance, boolToUint32(sa.Graveyards[SALeftCapturableGY] == SATeamAlliance))
-	sess.sendWorldState(SAWorldStateCenterGYAlliance, boolToUint32(sa.Graveyards[SACentralCapturableGY] == SATeamAlliance))
-
-	// Tokens
-	sess.sendWorldState(SAWorldStateHordeDefenceToken, allyAttacks)
-	sess.sendWorldState(SAWorldStateAllianceDefenceToken, hordeAttacks)
-	sess.sendWorldState(SAWorldStateLeftAttTokenHrd, hordeAttacks)
-	sess.sendWorldState(SAWorldStateRightAttTokenHrd, hordeAttacks)
-	sess.sendWorldState(SAWorldStateRightAttTokenAll, allyAttacks)
-	sess.sendWorldState(SAWorldStateLeftAttTokenAll, allyAttacks)
 }
 
-func boolToUint32(b bool) uint32 {
-	if b {
-		return 1
+// overrideGunFaction is BattlegroundSA::OverrideGunFaction (BattlegroundSA.cpp:670).
+func (sa *strandOfTheAncients) overrideGunFaction() {
+	if sa.creatures[0] == 0 {
+		return
 	}
-	return 0
+	for slot := range saDemolisherFirst {
+		sa.setCreatureFaction(slot, saFactions[1-sa.attackers])
+	}
+	for slot := saDemolisherFirst; slot < saDemolisherFactory; slot++ {
+		sa.setCreatureFaction(slot, saFactions[sa.attackers])
+	}
+}
+
+// demolisherStartState is BattlegroundSA::DemolisherStartState (BattlegroundSA.cpp:688): the beach demolishers cannot be used before the round.
+func (sa *strandOfTheAncients) demolisherStartState(start bool) {
+	if sa.creatures[0] == 0 {
+		return
+	}
+	for slot := saDemolisherFirst; slot < saDemolisherFactory; slot++ {
+		sa.setCreatureFlags(slot, unitFlagNonAttackable|unitFlagNotSelectable, start)
+	}
+}
+
+// closestGraveyard is BattlegroundSA::GetClosestGraveyard (BattlegroundSA.cpp:712).
+func (sa *strandOfTheAncients) closestGraveyard(view *battlegroundView, sess *session) uint32 {
+	team := bgTeamIndex(sessionTeam(sess))
+	distance := func(id uint32) float64 {
+		loc, found, err := sa.server.Data.WorldSafeLoc(id)
+		if err != nil || !found {
+			return 1e12
+		}
+		return distance3D(sess.player.X, sess.player.Y, sess.player.Z, loc.X, loc.Y, loc.Z)
+	}
+	closest := saGraveyardIDs[saGraveLast]
+	if team == view.Attackers {
+		closest = saGraveyardIDs[saGraveBeach]
+	}
+	nearest := distance(closest)
+	for grave := saGraveRight; grave < saGraveyards; grave++ {
+		if int(view.Nodes[grave]) != team {
+			continue
+		}
+		if d := distance(saGraveyardIDs[grave]); d < nearest {
+			closest, nearest = saGraveyardIDs[grave], d
+		}
+	}
+	return closest
+}
+
+// sendTime is BattlegroundSA::SendTime (BattlegroundSA.cpp:747).
+func (sa *strandOfTheAncients) sendTime() {
+	left := sa.endRoundTimer - sa.totalTime
+	sa.updateWorldState(saStateTimerMinutes, left/60000)
+	sa.updateWorldState(saStateTimerTens, left%60000/10000)
+	sa.updateWorldState(saStateTimerSeconds, left%60000%10000/1000)
+}
+
+// canInteract is BattlegroundSA::CanInteractWithObject (BattlegroundSA.cpp:755): each object also needs the walls in front of it down.
+func (sa *strandOfTheAncients) canInteract(slot int) bool {
+	down := func(gate int) bool { return sa.gates[gate] == saGateDestroyed }
+	if slot == saObjectRelic && (!down(saAncientGate) || !down(saYellowGate)) {
+		return false
+	}
+	if (slot == saObjectRelic || slot == saObjectFlagCentral) && !down(saRedGate) && !down(saPurpleGate) {
+		return false
+	}
+	return down(saGreenGate) || down(saBlueGate)
+}
+
+// updateInteraction is BattlegroundSA::UpdateObjectInteractionFlags (BattlegroundSA.cpp:782-799).
+func (sa *strandOfTheAncients) updateInteraction() {
+	for _, slot := range [4]int{saObjectFlagCentral, saObjectFlagRight, saObjectFlagLeft, saObjectRelic} {
+		sa.setObjectFlag(slot, goFlagNotSelectable, !sa.canInteract(slot))
+	}
+}
+
+// playerClickedOnFlag is BattlegroundSA::EventPlayerClickedOnFlag (BattlegroundSA.cpp:801).
+func (sa *strandOfTheAncients) playerClickedOnFlag(ctx context.Context, sess *session, object dynamicGameObjectState) {
+	slot, grave := 0, 0
+	switch object.Entry {
+	case 191307, 191308:
+		slot, grave = saObjectFlagLeft, saGraveLeft
+	case 191305, 191306:
+		slot, grave = saObjectFlagRight, saGraveRight
+	case 191309, 191310:
+		slot, grave = saObjectFlagCentral, saGraveCentral
+	default:
+		return
+	}
+	if sa.canInteract(slot) {
+		sa.captureGraveyard(ctx, grave, slot, sess)
+	}
+}
+
+// captureGraveyard is BattlegroundSA::CaptureGraveyard (BattlegroundSA.cpp:826-912).
+func (sa *strandOfTheAncients) captureGraveyard(ctx context.Context, grave, flag int, sess *session) {
+	if sa.graves[grave] == sa.attackers {
+		return
+	}
+	team := bgTeamIndex(sessionTeam(sess))
+	sa.delCreature(ctx, saCreaturePlaces+grave)
+	sa.graves[grave] = team
+	loc, found, err := sa.server.Data.WorldSafeLoc(saGraveyardIDs[grave])
+	if err != nil || !found {
+		return
+	}
+	sa.addSpiritGuideAt(ctx, saCreaturePlaces+grave, loc.X, loc.Y, loc.Z, saGraveyardFacing[grave], bgTeams[team])
+	sa.delObject(flag)
+	sa.addFlag(ctx, flag, team)
+	if grave != saGraveCentral {
+		seller, first := saSparklight, saDemolisherFactory
+		if grave == saGraveLeft {
+			seller, first = saRigspark, saDemolisherFactory+2
+		}
+		if sa.addCreature(ctx, seller, saCreatureEntry(seller), saCreaturePositions[seller]) != nil {
+			sa.creatureTalk(ctx, seller, saTextShopOpen)
+		}
+		for slot := first; slot < first+2; slot++ {
+			sa.addGunOrDemolisher(ctx, slot)
+			sa.setCreatureFaction(slot, saFactions[sa.attackers])
+		}
+	}
+	sa.sendGraveStates(grave)
+	sa.nearestCreatureTalk(ctx, saCreatureTrigger, [4]float32{sess.player.X, sess.player.Y, sess.player.Z}, 500, saGraveTexts[grave][team], sess.playerGUID)
+}
+
+// relicActivated is BattlegroundSA::TitanRelicActivated (BattlegroundSA.cpp:914-985).
+func (sa *strandOfTheAncients) relicActivated(ctx context.Context, clicker *session) {
+	if clicker == nil || !sa.canInteract(saObjectRelic) || bgTeamIndex(sessionTeam(clicker)) != sa.attackers {
+		return
+	}
+	sa.sendBroadcastText(ctx, [2]uint32{saTextRelicAlliance, saTextRelicHorde}[sa.attackers], [2]uint8{chatBGSystemAlliance, chatBGSystemHorde}[sa.attackers], nil)
+	switch sa.phase {
+	case saRoundOne:
+		sa.rounds[0] = saRoundScore{sa.attackers, sa.totalTime}
+		sa.creditStormTheBeach()
+		sa.beginSecondWarmupWithText(ctx)
+		sa.castEndOfRound(ctx)
+	case saRoundTwo:
+		sa.rounds[1] = saRoundScore{sa.attackers, sa.totalTime}
+		sa.toggleTimer()
+		sa.creditStormTheBeach()
+		sa.finish(ctx)
+	}
+}
+
+func (sa *strandOfTheAncients) beginSecondWarmupWithText(ctx context.Context) {
+	sa.creatureTalk(ctx, saKanrethad, saTextRoundFinished)
+	sa.beginSecondWarmup(ctx)
+}
+
+func (sa *strandOfTheAncients) creditStormTheBeach() {
+	for _, guid := range sa.guids() {
+		if sess := sa.findPlayer(guid); sess != nil && bgTeamIndex(sessionTeam(sess)) == sa.attackers {
+			sess.updateAchievementCriteria(criteriaTypeBeSpellTarget, saSpellStormBeach, 1)
+		}
+	}
+}
+
+func (sa *strandOfTheAncients) toggleTimer() {
+	sa.timerEnabled = !sa.timerEnabled
+	enabled := uint32(0)
+	if sa.timerEnabled {
+		enabled = 1
+	}
+	sa.updateWorldState(saStateEnableTimer, enabled)
+}
+
+// end is BattlegroundSA::EndBattleground (BattlegroundSA.cpp:993).
+func (sa *strandOfTheAncients) end(ctx context.Context, winner uint32) {
+	if winner != 0 {
+		sa.rewardHonorToTeam(ctx, sa.bonusHonorFromKill(1), winner)
+	}
+	sa.rewardHonorToTeam(ctx, sa.bonusHonorFromKill(2), teamAlliance)
+	sa.rewardHonorToTeam(ctx, sa.bonusHonorFromKill(2), teamHorde)
+	sa.battleground.end(ctx, winner)
+}
+
+// updateDemolishers is BattlegroundSA::UpdateDemolisherSpawns (BattlegroundSA.cpp:1008).
+func (sa *strandOfTheAncients) updateDemolishers(ctx context.Context) {
+	now := time.Now()
+	for slot := saDemolisherFirst; slot < saSparklight; slot++ {
+		if sa.creatures[slot] == 0 || !sa.creatureDead(slot) {
+			continue
+		}
+		if at, waiting := sa.demolisherRespawns[slot]; !waiting {
+			sa.demolisherRespawns[slot] = now.Add(saDemolisherDelay)
+		} else if at.Before(now) {
+			sa.respawnCreature(ctx, slot)
+			delete(sa.demolisherRespawns, slot)
+		}
+	}
+}
+
+// fillView publishes what IsSpellAllowed and CheckAchievementCriteriaMeet read (BattlegroundSA.cpp:1066-1100).
+func (sa *strandOfTheAncients) fillView(view *battlegroundView) {
+	for grave, team := range sa.graves {
+		view.Nodes[grave] = uint8(team)
+	}
+	view.Attackers, view.Phase, view.GateBroken, view.VehiclesAlive = sa.attackers, sa.phase, sa.gateBroken, sa.vehiclesAlive
 }

@@ -3028,18 +3028,7 @@ func (s *session) handleSummonResponse(ctx context.Context, payload []byte) bool
 	// Player::SummonIfPossible (Player.cpp:23843-23844): accepting drops the
 	// battleground flag (C++ notes the arm is reachable only when a GM
 	// summons a flag carrier).
-	if !s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerDroppedFlag(ctx, s) }) && s.server != nil && s.player != nil {
-		s.server.eotsMu.RLock()
-		eots := s.server.eotsState[s.player.Map]
-		s.server.eotsMu.RUnlock()
-		if eots != nil {
-			eots.mu.Lock()
-			if eots.FlagCarrierGUID == s.playerGUID {
-				s.server.dropEOTSFlag(eots, s)
-			}
-			eots.mu.Unlock()
-		}
-	}
+	s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerDroppedFlag(ctx, s) })
 	summonLocSet := s.summonLocSet
 	summonMap, summonX, summonY, summonZ, summonO := s.summonMap, s.summonX, s.summonY, s.summonZ, s.summonO
 	s.clearSummonPending()

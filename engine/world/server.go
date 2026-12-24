@@ -60,7 +60,6 @@ func gameTimeMS() uint32 { return uint32(time.Since(applicationStartTime) / time
 
 type Server struct {
 	modelInfoOnce           sync.Once
-	saPhase                 atomic.Uint32
 	modelInfos              map[uint32]creatureModelInfo
 	AuthStore               *database.Store
 	CharactersStore         *database.Store
@@ -315,19 +314,7 @@ type Server struct {
 	areaAuraSpells            sync.Map
 	nextAreaAuraAdoption      time.Time
 	bgManager                 *battlegroundManager
-	abMu                      sync.RWMutex
-	abState                   map[uint32]*abBattlegroundState
-	eotsMu                    sync.RWMutex
-	eotsState                 map[uint32]*eotsBattlegroundState
-	avMu                      sync.RWMutex
-	avState                   map[uint32]*avBattlegroundState
-	saMu                      sync.RWMutex
-	saState                   map[uint32]*saBattlegroundState
-	icMu                      sync.RWMutex
-	icState                   map[uint32]*icBattlegroundState
 	bgScores                  map[bgScoreKey]map[uint64]*bgPlayerScore // per-instance PlayerScores (battleground_scores.go), guarded by objectsMu
-	bgOfflineMu               sync.Mutex
-	bgOfflineHolders          map[uint32]map[uint64]bgOfflineHolder // per-map offline BG members holding the state open (Battleground::m_OfflineQueue), guarded by bgOfflineMu
 	bgTemplatesMu             sync.Mutex
 	bgTemplates               map[uint32]*bgTemplate // _battlegroundTemplates by type id (battleground_mgr.go), guarded by bgTemplatesMu
 	bgTemplatesLoaded         bool
@@ -343,12 +330,6 @@ type Server struct {
 	arenaMu                   sync.RWMutex
 	arenaState                map[uint64]*arenaBattlegroundState
 	arenaTickLast             time.Time
-	avTickLast                time.Time
-	eotsTickLast              time.Time
-	saTickLast                time.Time
-	icTickLast                time.Time
-	bgWaitLeaveTickLast       time.Time
-	bgPrematureTickLast       time.Time
 	wgMu                      sync.RWMutex
 	wgState                   *wgBattlegroundState
 	outdoorPvP                *outdoorPvPManager
@@ -1365,7 +1346,7 @@ func NewServer(stores *database.Set, logger *slog.Logger, realmID uint32, settin
 	if len(settings) != 0 {
 		c = settings[0]
 	}
-	server := &Server{AuthStore: stores.Auth, CharactersStore: stores.Characters, WorldStore: stores.World, Logger: logger, RealmID: realmID, Config: c, Features: NewFeatures(c, stores, logger), Data: wotlk.NewStore(filepath.Join(c.GameDataDir, "dbc")), sessions: make(map[*session]struct{}), playerLimit: c.PlayerLimit, disconnectTimes: make(map[uint32]int64), hiddenGameObjects: make(map[uint64]struct{}), auctionGetAllThrottle: make(map[auctionScanKey]int64), dynamicGameObjects: make(map[uint64]*dynamicGameObjectState), dynamicSpellObjects: make(map[uint64]*dynamicSpellObjectState), areaAuras: make(map[areaAuraKey]*areaAuraState), abState: make(map[uint32]*abBattlegroundState), eotsState: make(map[uint32]*eotsBattlegroundState), avState: make(map[uint32]*avBattlegroundState), saState: make(map[uint32]*saBattlegroundState), icState: make(map[uint32]*icBattlegroundState), activeTotems: make(map[uint64][4]*activeTotem), creatureTotemGUIDs: make(map[uint64]uint32), creatureAuras: make(map[creatureAuraKey]map[uint32]struct{}), activeCreatureAuras: make(map[creatureAuraKey]map[uint32]*activeAura), singleCastAuras: make(map[uint64][]singleCastEntry), channels: make(map[string]*worldChannel), groups: make(map[uint64]*groupState), bgRaids: make(map[uint32][2]uint64), instanceCreatureMotion: make(map[instanceAdmissionKey]map[uint64]*creatureMotion), creatureRespawns: make(map[uint32]creatureRespawn), transports: make(map[uint32]*continentTransport), creatureLoot: make(map[lootObjectKey]*activeLootState), creatureLootOwners: make(map[lootObjectKey]lootOwnerState), pickpocketLootRestore: make(map[lootObjectKey]int64), creatureStatsCache: make(map[uint32]creatureStats), groupRolls: make(map[lootRollKey]*activeGroupRoll), lfgBoots: make(map[uint64]*lfgPlayerBoot), wardenCheckMgr: newWardenCheckMgr(), vehicleKits: make(map[uint64]*VehicleKit), vehicleSeatAddons: make(map[uint32]*VehicleSeatAddon), vehicleAccessories: make(map[uint32][]VehicleAccessory), terrainTiles: make(map[uint64][]terrainSpawn), terrainTileKnown: make(map[uint64]bool), terrainModels: make(map[string]*terrainModel), worldstates: make(map[uint32]uint64)}
+	server := &Server{AuthStore: stores.Auth, CharactersStore: stores.Characters, WorldStore: stores.World, Logger: logger, RealmID: realmID, Config: c, Features: NewFeatures(c, stores, logger), Data: wotlk.NewStore(filepath.Join(c.GameDataDir, "dbc")), sessions: make(map[*session]struct{}), playerLimit: c.PlayerLimit, disconnectTimes: make(map[uint32]int64), hiddenGameObjects: make(map[uint64]struct{}), auctionGetAllThrottle: make(map[auctionScanKey]int64), dynamicGameObjects: make(map[uint64]*dynamicGameObjectState), dynamicSpellObjects: make(map[uint64]*dynamicSpellObjectState), areaAuras: make(map[areaAuraKey]*areaAuraState), activeTotems: make(map[uint64][4]*activeTotem), creatureTotemGUIDs: make(map[uint64]uint32), creatureAuras: make(map[creatureAuraKey]map[uint32]struct{}), activeCreatureAuras: make(map[creatureAuraKey]map[uint32]*activeAura), singleCastAuras: make(map[uint64][]singleCastEntry), channels: make(map[string]*worldChannel), groups: make(map[uint64]*groupState), bgRaids: make(map[uint32][2]uint64), instanceCreatureMotion: make(map[instanceAdmissionKey]map[uint64]*creatureMotion), creatureRespawns: make(map[uint32]creatureRespawn), transports: make(map[uint32]*continentTransport), creatureLoot: make(map[lootObjectKey]*activeLootState), creatureLootOwners: make(map[lootObjectKey]lootOwnerState), pickpocketLootRestore: make(map[lootObjectKey]int64), creatureStatsCache: make(map[uint32]creatureStats), groupRolls: make(map[lootRollKey]*activeGroupRoll), lfgBoots: make(map[uint64]*lfgPlayerBoot), wardenCheckMgr: newWardenCheckMgr(), vehicleKits: make(map[uint64]*VehicleKit), vehicleSeatAddons: make(map[uint32]*VehicleSeatAddon), vehicleAccessories: make(map[uint32][]VehicleAccessory), terrainTiles: make(map[uint64][]terrainSpawn), terrainTileKnown: make(map[uint64]bool), terrainModels: make(map[string]*terrainModel), worldstates: make(map[uint32]uint64)}
 	server.bgManager = newBattlegroundManager(server)
 	server.loadCustomDBC(context.Background())
 	server.loadSightExemptSpells(context.Background())
@@ -1881,84 +1862,6 @@ func (s *Server) Stop() {
 				_ = sess.conn.Close()
 			}
 		}
-		s.abMu.RLock()
-		abs := make([]*abBattlegroundState, 0, len(s.abState))
-		for _, state := range s.abState {
-			abs = append(abs, state)
-		}
-		s.abMu.RUnlock()
-		for _, state := range abs {
-			if state == nil {
-				continue
-			}
-			state.mu.Lock()
-			for i := range state.Nodes {
-				if state.Nodes[i].CaptureTimer != nil {
-					state.Nodes[i].CaptureTimer.Stop()
-					state.Nodes[i].CaptureTimer = nil
-				}
-			}
-			state.mu.Unlock()
-		}
-		s.avMu.RLock()
-		avs := make([]*avBattlegroundState, 0, len(s.avState))
-		for _, state := range s.avState {
-			avs = append(avs, state)
-		}
-		s.avMu.RUnlock()
-		for _, state := range avs {
-			if state == nil {
-				continue
-			}
-			state.mu.Lock()
-			for i := range state.Nodes {
-				if state.Nodes[i].CaptureTimer != nil {
-					state.Nodes[i].CaptureTimer.Stop()
-					state.Nodes[i].CaptureTimer = nil
-				}
-			}
-			state.mu.Unlock()
-		}
-		s.icMu.RLock()
-		ics := make([]*icBattlegroundState, 0, len(s.icState))
-		for _, state := range s.icState {
-			ics = append(ics, state)
-		}
-		s.icMu.RUnlock()
-		for _, state := range ics {
-			if state == nil {
-				continue
-			}
-			state.mu.Lock()
-			for i := range state.Nodes {
-				if state.Nodes[i].CaptureTimer != nil {
-					state.Nodes[i].CaptureTimer.Stop()
-					state.Nodes[i].CaptureTimer = nil
-				}
-			}
-			state.mu.Unlock()
-		}
-		s.eotsMu.RLock()
-		eotss := make([]*eotsBattlegroundState, 0, len(s.eotsState))
-		for _, state := range s.eotsState {
-			eotss = append(eotss, state)
-		}
-		s.eotsMu.RUnlock()
-		for _, state := range eotss {
-			if state == nil {
-				continue
-			}
-			state.mu.Lock()
-			if state.FlagReturnTimer != nil {
-				state.FlagReturnTimer.Stop()
-				state.FlagReturnTimer = nil
-			}
-			if state.FlagRespawnTimer != nil {
-				state.FlagRespawnTimer.Stop()
-				state.FlagRespawnTimer = nil
-			}
-			state.mu.Unlock()
-		}
 		s.objectsMu.Lock()
 		for _, dyn := range s.dynamicGameObjects {
 			if dyn == nil {
@@ -2126,16 +2029,9 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updatePlayerAutosaves(ctx, diff)
 			s.sweepIdleConnections(now)
 			s.updateArenaBattles(now)
-			s.updateAVBattles(now)
 			s.updateOutdoorPvP(ctx, diff)
 			s.TickWG(ctx, diff)
 			s.bgManager.post(func(ctx context.Context) { s.bgManager.update(ctx, uint32(diff.Milliseconds())) })
-			s.updateEOTSBattles(now)
-			s.updateSABattles(now)
-			s.updateICBattles(now)
-			s.updateBattlegroundWaitLeave(ctx, now)
-			s.pruneBGOfflineHolders(now)
-			s.updateBattlegroundPrematureFinish(now)
 			s.updateInstanceScriptTicks(ctx, diff)
 			// Map::Update's scripts leg (Map.cpp:884-888) runs after
 			// SendObjectUpdates, at the map-update tail.

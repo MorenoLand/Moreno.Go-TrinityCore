@@ -58,11 +58,7 @@ func (s *session) handleQuestgiverCompleteQuest(ctx context.Context, payload []b
 	// only Alterac Valley overrides it (BattlegroundAV.cpp:156). C++ fires
 	// this before the status==COMPLETE check, i.e. on opening the turn-in
 	// dialog, not on the reward grant.
-	if s.player != nil {
-		if bgType, _, _, inBG := battlegroundTypeForMap(s.player.Map); inBG && bgType == 1 {
-			s.server.handleAVQuestComplete(s, questID)
-		}
-	}
+	s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.questComplete(ctx, questID, s) })
 	view, err := s.loadQuestRewardView(ctx, questID)
 	if err != nil {
 		return true

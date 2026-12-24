@@ -1485,31 +1485,6 @@ func (s *session) killPlayer(ctx context.Context, killer *session, pvpDeath, dur
 		// the separate player && attacker != victim arm and its handler
 		// already nil-gates the killer.
 		if killer != nil && !killer.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.killPlayer(ctx, s, killer) }) && killer.bgData.InstanceID != 0 {
-			if !IsArenaMap(s.player.Map) {
-				// Base Battleground::HandleKillPlayer leg
-				// (Battleground.cpp:1662-1694): victim deaths, killer
-				// honorable kills + killing blows, same-team
-				// at-distance honorable kills — battleground_scores.go.
-				// Arena matches keep their own ArenaPlayerScore table
-				// and their packet serializes killing blows only, so
-				// the base deaths/honorable-kills rows stay out here;
-				// the arena killing-blows leg runs below, on the
-				// killer's arena, for every lethal path.
-				s.server.recordBGKillPlayerScores(s, killer)
-				// Battleground.cpp:1690-1691: non-arena victims take
-				// UNIT_FLAG_SKINNABLE so the insignia can be removed;
-				// buildPlayerRepop already clears it at repop.
-				s.player.UnitFlags |= unitFlagSkinnable
-				killer.rewardBattlegroundKillXP(ctx, s)
-			}
-			eotsMap := s.server.carriedEOTSMap(s.playerGUID)
-			if eotsMap == 0 {
-				eotsMap = s.player.Map
-			}
-			s.server.handleEOTSPlayerDeath(s, eotsMap)
-			s.server.handleAVPlayerDeath(s)
-			s.server.handleSAPlayerDeath(s)
-			s.server.handleICPlayerDeath(s)
 			// Arena::HandleKillPlayer (Arena.cpp:118-126) base leg:
 			// the killer's arena killing-blows credit. Placed ahead
 			// of the victim-arena alive/win arm below, mirroring the
@@ -2294,22 +2269,7 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 
 	// Player.cpp:5127-5128 (RepopAtGraveyard): a battleground member's grave
 	// comes from bg->GetClosestGraveyard, never the standing map, so an
-	// off-map roster member repops to the BG node grave; a standing BG map
-	// keeps its own dispatch.
-	repopMap := s.player.Map
-	if repopMap != ICMapID && repopMap != SAMapID && repopMap != AVMapID && repopMap != ABMapID && repopMap != EOTSMapID {
-		if s.hasActiveBGMap(ICMapID) {
-			repopMap = ICMapID
-		} else if s.hasActiveBGMap(SAMapID) {
-			repopMap = SAMapID
-		} else if s.hasActiveBGMap(AVMapID) {
-			repopMap = AVMapID
-		} else if s.hasActiveBGMap(ABMapID) {
-			repopMap = ABMapID
-		} else if s.hasActiveBGMap(EOTSMapID) {
-			repopMap = EOTSMapID
-		}
-	}
+	// off-map roster member repops to the BG node grave.
 	team := playerTeam(s.player.Race)
 	var grave wotlk.WorldSafeLoc
 	var ok bool
@@ -2318,8 +2278,6 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 		if loc, found, err := s.server.Data.WorldSafeLoc(bg.zone.closestGraveyard(bg.view.Load(), s)); err == nil && found {
 			grave, ok = loc, true
 		}
-	} else if loc, found := s.server.closestRepopGraveyard(s.player.X, s.player.Y, s.player.Z, repopMap, team); found {
-		grave, ok = loc, true
 	} else if s.inWintergraspBattlefield() {
 		// Player.cpp:5130-5131: a zone owned by a battlefield takes its
 		// grave from Battlefield::GetClosestGraveyard — nearest grave the
@@ -2331,13 +2289,12 @@ func (s *session) repopAtGraveyard(ctx context.Context) {
 		if loc, found := s.server.closestWGGraveyard(teamForRace(s.player.Race), s.player.X, s.player.Y, s.player.CombatReach); found {
 			grave, ok = loc, true
 		}
-	} else if !hasBGClosestGraveyardOverride(repopMap) {
+	} else {
 		// Player.cpp:5127-5134: a battleground member's grave comes from
 		// bg->GetClosestGraveyard alone, with no generic fallback, so an
 		// override miss stays put (Player.cpp:5141-5152) instead of
-		// falling through to the ObjectMgr lookup; only a map with no
-		// override reaches the generic leg.
-		grave, ok = s.server.closestGraveyard(ctx, s.player.X, s.player.Y, s.player.Z, repopMap, s.player.Zone, team)
+		// falling through to the ObjectMgr lookup; arenas have no override.
+		grave, ok = s.server.closestGraveyard(ctx, s.player.X, s.player.Y, s.player.Z, s.player.Map, s.player.Zone, team)
 	}
 	if ok {
 		if s.teleportTo(grave.MapID, grave.X, grave.Y, grave.Z, s.player.Orientation) {
@@ -2427,44 +2384,6 @@ func playerTeam(race uint8) uint32 {
 		return teamHorde
 	}
 	return 0
-}
-
-// closestRepopGraveyard is the battleground leg of Player::RepopAtGraveyard
-// (Player.cpp:5127-5128): when the repop map is a battleground map, the grave
-// comes from that battleground's GetClosestGraveyard override, never the
-// generic zone lookup. It is deliberately separate from closestGraveyard (the
-// ObjectMgr generic path the spirit-healer and corpse-query legs use), so the
-// BG overrides do not leak into those legs. A false return on an override map
-// stays put (Player.cpp:5141-5152: no grave, no generic fallback); only a map
-// with no override falls through to closestGraveyard.
-func (s *Server) closestRepopGraveyard(x, y, z float32, mapID, team uint32) (wotlk.WorldSafeLoc, bool) {
-	switch mapID {
-	case ICMapID:
-		return s.closestICGraveyard(x, y, team)
-	case SAMapID:
-		return s.closestSAGraveyard(x, y, z, team)
-	case AVMapID:
-		return s.closestAVGraveyard(x, y, team)
-	case ABMapID:
-		return s.closestABGraveyard(x, y, team)
-	case EOTSMapID:
-		return s.closestEYGraveyard(x, y, z, team)
-	default:
-		return wotlk.WorldSafeLoc{}, false
-	}
-}
-
-// hasBGClosestGraveyardOverride reports whether mapID is one of the six
-// battleground maps with a GetClosestGraveyard override (AV/WS/AB/EY/IC/SA);
-// arena maps use the base Battleground::GetClosestGraveyard generic leg
-// (Battleground.cpp:1777-1779) and have no override.
-func hasBGClosestGraveyardOverride(mapID uint32) bool {
-	switch mapID {
-	case ICMapID, SAMapID, AVMapID, WSGMapID, ABMapID, EOTSMapID:
-		return true
-	default:
-		return false
-	}
 }
 
 type graveyardLink struct{ id, faction uint32 }
@@ -3431,9 +3350,7 @@ func (s *session) resurrectPlayerWithBones(ctx context.Context, restorePercent f
 	}
 	s.persistResurrectionState(ctx)
 	s.sendPlayerUpdate()
-	if s.server != nil && (s.player.Map == ICMapID || s.hasActiveBGMap(ICMapID)) {
-		s.server.applyICNodeAuras(s)
-	}
+	s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerResurrected(ctx, s) })
 	s.sendForcedMovement(uint16(protocol.OpcodeSMSG_MOVE_LAND_WALK))
 	s.sendForcedMovement(uint16(protocol.OpcodeSMSG_FORCE_MOVE_UNROOT))
 	// Player::ResurrectPlayer (Player.cpp:4729) ends with

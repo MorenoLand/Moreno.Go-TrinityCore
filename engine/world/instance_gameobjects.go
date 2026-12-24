@@ -214,19 +214,19 @@ func (s *Server) fireGameObjectLootStateChanged(mapID, instanceID uint32, guid u
 // GO AI leg — SmartGameObjectAI::EventInform (SmartAI.cpp:1094-1095) as
 // SMART_EVENT_GO_EVENT_INFORM (71), which takes no invoker. The
 // ZoneScript::ProcessEvent leg (GameObject.cpp:2139-2140) answers for
-// Wintergrasp only; the instance-script overrides and the
-// Battleground::ProcessEvent leg (:2142-2145, invoker
-// threaded for that leg) have no Go bridge and stay residual; this helper
-// is the single plug point for both.
+// Wintergrasp only; the instance-script overrides have no Go bridge.
+// The Battleground::ProcessEvent leg (:2142-2145) carries the invoker.
 func (s *Server) gameObjectEventInform(ctx context.Context, mapID, instanceID uint32, guid uint64, eventID uint32, invokerGUID uint64) {
 	if s == nil || eventID == 0 {
 		return
 	}
-	_ = invokerGUID // BG ProcessEvent leg only; unmodeled (see above)
 	s.smartProcessGOEvents(ctx, mapID, instanceID, guid, smartEventGOEventInform, 0, eventID, 0)
 	if mapID == WGMapID {
 		s.wgProcessEvent(ctx, guid, eventID)
 	}
+	s.battlegroundOn(mapID, instanceID, func(ctx context.Context, bg *battleground) {
+		bg.zone.processEvent(ctx, guid, eventID, invokerGUID)
+	})
 }
 
 // fireGameObjectDeleteStateEvents is the SetLootState(GO_NOT_READY) +

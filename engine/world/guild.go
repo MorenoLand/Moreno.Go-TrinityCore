@@ -2403,70 +2403,14 @@ func (s *session) handleInspectHonorStats(ctx context.Context, payload []byte) b
 // if (!bg) return; then "Prevent players from sending BuildPvpLogDataPacket
 // in an arena except for when sent in BattleGround::EndBattleGround":
 // if (bg->isArena()) return.
-// A non-arena session in a battleground maps to the in-BG arm through its
-// bgData.InstanceID and the per-instance bgScores table
-// (battleground_scores.go), and the request is answered with
-// buildNonArenaPvPLogDataPacket (type 0, base rows plus the instance type's
-// objectives block); arena sessions map to the isArena gate. The arena
-// packet itself is pushed server-side by endArena (==
-// Battleground::EndBattleGround's BuildPvPLogDataPacket arm), and
-// buildArenaPvPLogDataPacket matches the C++ arena layout slot-for-slot
-// (type 1, per-team rating blocks green first, per-team name blocks,
-// ended+winner, count, then per-score
-// guid/killingblows/teamid/damage/healing/zero-objectives).
+// The scoreboard of an arena only goes out when its match ends.
 func (s *session) handlePvpLogData(ctx context.Context, payload []byte) bool {
 	if !s.playerLoaded || s.player == nil {
 		return true
 	}
-	// WorldSession::HandlePVPLogDataOpcode (BattleGroundHandler.cpp:313-330): not in a
-	// battleground → silent return. InBattleground is m_bgData.bgInstanceID != 0
-	// (Player.h:1906), mirrored by s.bgData.InstanceID (spells.go:2000 precedent).
-	if s.bgData.InstanceID == 0 {
-		return true
+	if bg := s.liveBattleground(); bg != nil {
+		_ = s.write(uint16(protocol.OpcodeMSG_PVP_LOG_DATA), s.server.buildNonArenaPvPLogDataPacket(bg.mapID, bg.instanceID, bg.randomTypeID), true)
 	}
-	// BattleGroundHandler.cpp:321-323 — arenas never answer the log request ("Prevent
-	// players from sending BuildPvpLogDataPacket in an arena except for when sent in
-	// BattleGround::EndBattleGround"). The live-BG queue entry carries the IsArena flag.
-	// The gate covers entered arena states only: at arena end the slot flips to
-	// WaitLeave while the instance id is still set (the auto-remove sweep clears
-	// it later), and C++ still answers silence there since the battleground
-	// still exists and isArena; a merely queued arena slot (WaitQueue, no
-	// instance) must not block a non-arena log, so WaitQueue is excluded.
-	for i := 0; i < len(s.bgQueues); i++ {
-		if s.bgQueues[i].Active && s.bgQueues[i].IsArena && (s.bgQueues[i].Status == BGStatusInProgress || s.bgQueues[i].Status == BGStatusWaitLeave) {
-			return true
-		}
-	}
-	// BuildPvPLogDataPacket (Battleground.cpp:1196-1221) for the non-arena
-	// arm. The objectives block is chosen by the instance's battleground
-	// type: the requester's in-progress queue entry first, the map-derived
-	// type (battlegroundTypeForMap) second — the second arm covers random-BG
-	// queues, whose entry still carries BATTLEGROUND_RB (32) rather than the
-	// instance's concrete type. An unresolvable type sends nothing: C++
-	// always has a concrete subclass block, so no faithful packet exists.
-	// The ended block comes from buildNonArenaPvPLogDataPacket's bgEndedWinner
-	// (per-map Winner state): Go has no live non-arena BG status machine, so
-	// a Winner >= 0 state is the STATUS_WAIT_LEAVE signal.
-	if s.server == nil {
-		return true
-	}
-	bgTypeID := uint32(0)
-	for i := 0; i < len(s.bgQueues); i++ {
-		if s.bgQueues[i].Active && !s.bgQueues[i].IsArena && s.bgQueues[i].Status == BGStatusInProgress && bgScoreTypeHasObjectives(s.bgQueues[i].BgTypeID) {
-			bgTypeID = s.bgQueues[i].BgTypeID
-			break
-		}
-	}
-	if bgTypeID == 0 {
-		if bgType, _, _, ok := battlegroundTypeForMap(s.player.Map); ok && bgScoreTypeHasObjectives(bgType) {
-			bgTypeID = bgType
-		}
-	}
-	pkt := s.server.buildNonArenaPvPLogDataPacket(s.player.Map, s.bgData.InstanceID, bgTypeID)
-	if pkt == nil {
-		return true
-	}
-	_ = s.write(uint16(protocol.OpcodeMSG_PVP_LOG_DATA), pkt, true)
 	return true
 }
 

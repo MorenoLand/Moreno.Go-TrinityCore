@@ -6376,6 +6376,17 @@ func (s *session) handleEffectOpenLock(ctx context.Context, target protocol.Spel
 	if haveType && goCannotBeUsedUnderImmunity(goType, goTpl) && s.playerGOImmunityBlocked() {
 		return
 	}
+	// Battleground banners (SpellEffects.cpp:1972-1995): a flag stand only answers in Eye of the Storm but never opens normally.
+	banner := haveType && (goType == GameObjectTypeButton && goTpl[4] != 0 || goType == GameObjectTypeGoober && goTpl[16] != 0)
+	if bg := s.liveBattleground(); bg != nil && goState != nil && (banner || goType == GameObjectTypeFlagStand) {
+		if banner || bg.randomTypeID == 7 {
+			s.server.objectsMu.RLock()
+			object := *goState
+			s.server.objectsMu.RUnlock()
+			s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerClickedOnFlag(ctx, s, object) })
+		}
+		return
+	}
 	if spell.ID == spellDisarmTrap && goState != nil && goState.Type == GameObjectTypeTrap && goState.OwnerGUID != 0 {
 		s.server.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, goGUID)
 		return

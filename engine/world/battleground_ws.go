@@ -198,7 +198,7 @@ func (ws *warsongGulch) eachKeeper(f func(sess *session)) {
 }
 
 // startingEventCloseDoors is BattlegroundWS::StartingEventCloseDoors (BattlegroundWS.cpp:212).
-func (ws *warsongGulch) startingEventCloseDoors() {
+func (ws *warsongGulch) startingEventCloseDoors(context.Context) {
 	for i := wsObjectDoorA1; i <= wsObjectDoorH4; i++ {
 		ws.doorClose(i)
 		ws.spawnObject(i, bgRespawnImmediately)
@@ -211,7 +211,7 @@ func (ws *warsongGulch) startingEventCloseDoors() {
 }
 
 // startingEventOpenDoors is BattlegroundWS::StartingEventOpenDoors (BattlegroundWS.cpp:226).
-func (ws *warsongGulch) startingEventOpenDoors() {
+func (ws *warsongGulch) startingEventOpenDoors(context.Context) {
 	for i := wsObjectDoorA1; i <= wsObjectDoorH4; i++ {
 		ws.doorOpen(i)
 	}
@@ -362,7 +362,7 @@ func (ws *warsongGulch) playerClickedOnFlag(ctx context.Context, sess *session, 
 		}
 	}
 	for flag, flagTeam := range [2]uint32{teamAlliance, teamHorde} {
-		if ws.flagState[flag] != wsFlagOnGround || object.Entry != [2]uint32{wsGroundFlagA, wsGroundFlagH}[flag] || !ws.withinFlagReach(sess, object) {
+		if ws.flagState[flag] != wsFlagOnGround || object.Entry != [2]uint32{wsGroundFlagA, wsGroundFlagH}[flag] || !withinFlagReach(sess, object) {
 			continue
 		}
 		if own != flag {
@@ -400,7 +400,7 @@ func (ws *warsongGulch) pickUpFlag(ctx context.Context, sess *session, flag int)
 }
 
 // withinFlagReach is player->IsWithinDistInMap(target_obj, 10).
-func (ws *warsongGulch) withinFlagReach(sess *session, object dynamicGameObjectState) bool {
+func withinFlagReach(sess *session, object dynamicGameObjectState) bool {
 	return sess.player.Map == object.Map && distance3D(sess.player.X, sess.player.Y, sess.player.Z, object.X, object.Y, object.Z) < 10+float64(sess.player.CombatReach)
 }
 

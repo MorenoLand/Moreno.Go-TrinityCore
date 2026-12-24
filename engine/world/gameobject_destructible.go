@@ -367,18 +367,13 @@ func (s *Server) setDestructibleBuildingState(ctx context.Context, mapID, instan
 	// GameObject::SetDestructibleState (GameObject.cpp:2329-2332): a
 	// destroyed building whose attacker resolves to a battleground
 	// player informs the battleground, which marks the gate destroyed
-	// (BattlegroundIC::DestroyGate). The GO entry resolves the gate
-	// through icGates; lethal damage drives the gate record straight
-	// to destroyed — C++ has no BG-level damaged gate state, the
-	// damaged arm lives on the GO itself, and DestroyGate keys the
-	// keep off the gate entry, so the attacker session is unused.
-	if state == goDestructibleDestroyed && mapID == ICMapID {
-		for i := range icGates {
-			if icGates[i].GameObjectId == tpl.Entry {
-				s.DamageICGate(mapID, uint8(i), ^uint32(0), nil)
-				break
+	// (BattlegroundIC::DestroyGate).
+	if state == goDestructibleDestroyed {
+		s.battlegroundOn(mapID, instanceID, func(ctx context.Context, bg *battleground) {
+			if sess := bg.playerBehind(attackerGUID); sess != nil {
+				bg.zone.destroyGate(ctx, sess, tpl.Entry)
 			}
-		}
+		})
 	}
 	// Eluna GAMEOBJECT_EVENT_ON_DAMAGED (8) / ON_DESTROYED (7), fired from
 	// GameObject::SetDestructibleState (GameObject.cpp:2294/2322):
@@ -794,6 +789,10 @@ func (s *session) handleEffectGameObjectDamageGO(ctx context.Context, spellID ui
 		return
 	}
 	mapID, instanceID := s.player.Map, s.player.InstanceID
+	// spell_ioc_seaforium_blast_credit (isle_of_conquest.cpp:275-315): a blast that reaches a building credits the bomber.
+	if credit := map[uint32]uint32{66676: 68366, 66672: 68367}[spellID]; credit != 0 && s.server.gameObjectIsDestructibleBuilding(ctx, mapID, instanceID, goGUID) {
+		s.castSpellDirect(ctx, credit, s.playerGUID)
+	}
 	// Faction gate (SpellEffects.cpp:5431-5435): damage applies unless the
 	// GO's faction resolves and the caster is friendly to it (or the
 	// caster's faction template is unknown).

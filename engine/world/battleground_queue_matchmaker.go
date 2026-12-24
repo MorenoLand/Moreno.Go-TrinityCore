@@ -4,9 +4,7 @@ package world
 // The pure selection arms — FillPlayersToBG, CheckPremadeMatch, CheckNormalMatch,
 // CheckSkirmishForSameFaction and the rated-arena team selection in
 // BattlegroundQueueUpdate — run over caller-held group slices in queue order and
-// return the per-side selection pools; the server-level containers (m_QueuedGroups,
-// m_QueuedPlayers) and live BG instances stay unported by design (see
-// battleground_queue.go header). Team pool index 0 is alliance, 1 is horde,
+// return the per-side selection pools. Team pool index 0 is alliance, 1 is horde,
 // mirroring TeamId (TEAM_ALLIANCE=0, TEAM_HORDE=1) in m_SelectionPools.
 
 // bgAbsInt32 is |a| on the signed free-slot diffs in FillPlayersToBG (cpp:568).
@@ -408,22 +406,4 @@ func selectRatedArenaMatch(aliPremade, hordePremade []*bgGroupQueueInfo, arenaRa
 		out[0] = append(out[0][:teams[1].index], out[0][teams[1].index+1:]...)
 	}
 	return aTeam, hTeam, rating, out[0], out[1], true
-}
-
-// bgQueueIsPlayerInvited ports BattlegroundQueue::IsPlayerInvited (cpp:410-416)
-// over the caller's queued-players map: true when the player is queued and
-// invited to bgInstanceGUID with a matching remove-invite timestamp.
-func bgQueueIsPlayerInvited(queued map[uint64]*bgQueuePlayerInfo, guid uint64, bgInstanceGUID, removeTime uint32) bool {
-	plInfo, ok := queued[guid]
-	return ok && plInfo.groupInfo.isInvitedToBGInstanceGUID == bgInstanceGUID && plInfo.groupInfo.removeInviteTime == removeTime
-}
-
-// bgQueueGroupInfoCopy ports BattlegroundQueue::GetPlayerGroupInfoData (cpp:418-425):
-// returns a copy of the queued player's group record, like the C++ struct copy.
-func bgQueueGroupInfoCopy(queued map[uint64]*bgQueuePlayerInfo, guid uint64) (bgGroupQueueInfo, bool) {
-	plInfo, ok := queued[guid]
-	if !ok {
-		return bgGroupQueueInfo{}, false
-	}
-	return *plInfo.groupInfo, true
 }

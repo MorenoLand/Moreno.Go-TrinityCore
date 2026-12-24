@@ -97,8 +97,7 @@ func bgWinnerTeamID(event int, args []any) uint32 {
 // Spirit of Redemption form, which Go does not model separately).
 // The scan takes sessionsMu.RLock like luaPlayers, the same lock order
 // the end arms already use via markBGSlotsWaitLeave; arena fires match
-// IsArena slots by instance id, non-arena fires match non-arena slots by
-// map id (non-arena triggerBGEvent always passes instance 0).
+// IsArena slots by instance id; live matches read the published view.
 func (srv *Server) bgScriptObject(mapID, bgTypeID, instanceID uint32, event int, args ...any) *scripting.Object {
 	snap := scripting.BGSnapshot{Winner: bgWinnerTeamID(event, args)}
 	switch event {
@@ -108,7 +107,7 @@ func (srv *Server) bgScriptObject(mapID, bgTypeID, instanceID uint32, event int,
 		snap.Status = 3
 	case scripting.BGEventOnEnd:
 		snap.Status = 4
-		snap.EndTime = uint32(bgWaitLeaveAutoRemove.Milliseconds())
+		snap.EndTime = uint32(bgAutoRemoveTime)
 	}
 	if srv != nil {
 		snap.BracketID = srv.bgBracketFor(mapID, instanceID)
@@ -197,37 +196,10 @@ func (srv *Server) bgScriptObject(mapID, bgTypeID, instanceID uint32, event int,
 	})
 }
 
-// triggerBGEvent dispatches an Eluna BG_EVENT_* hook (RegisterBGEvent) as
-// (event, bg, bgId, instanceId, ...args), mirroring Eluna::BattleGroundHooks
-// (BattleGroundHooks.cpp). Go's non-arena battleground states are per-map,
-// not per-instance, so instanceId is 0: the per-map state carries no
-// instance id to report. Arena legs fire through triggerArenaBGEvent
-// instead: arena states are per-instance and carry a real instance id plus
-// the per-map type id (NA/BE/RL/DS/RV), not battlegroundTypeForMap's shared
-// queue type 4. These hooks never cancel: the C++ call sites use
-// CallAllFunctions, not the Bool form. Callers fire only after releasing
-// the battleground registry lock, except the start/end legs, which fire
-// under the per-map state lock like the C++ EndBattleground fire point; the
-// BG object is a pre-fire snapshot, so no handler method reaches that lock.
-func (srv *Server) triggerBGEvent(mapID uint32, event int, args ...any) {
-	if srv == nil || srv.Features == nil || srv.Features.Scripts == nil {
-		return
-	}
-	bgTypeID, _, isArena, ok := battlegroundTypeForMap(mapID)
-	if !ok || isArena {
-		return
-	}
-	hookArgs := append([]any{srv.bgScriptObject(mapID, bgTypeID, 0, event, args...), bgTypeID, uint32(0)}, args...)
-	if _, err := srv.Features.Scripts.TriggerBGEvent(context.Background(), event, hookArgs...); err != nil {
-		srv.debug("lua bg event failed", "event", event, "error", err)
-	}
-}
-
-// triggerArenaBGEvent is triggerBGEvent for arena instances: the caller
-// passes the state's map id, per-map type id and real instance id. The winner
+// triggerArenaBGEvent dispatches a BG_EVENT_* hook for one match: the caller
+// passes its map id, per-map type id and real instance id. The winner
 // argument on BGEventOnEnd is the Team convention (Gold = Alliance 0, Green
-// = Horde 1, draw = 2), matching the non-arena END convention; the BG
-// object's GetWinner translates it to PvPTeamId.
+// = Horde 1, draw = 2); the BG object's GetWinner translates it to PvPTeamId.
 func (srv *Server) triggerArenaBGEvent(mapID, bgTypeID, instanceID uint32, event int, args ...any) {
 	if srv == nil || srv.Features == nil || srv.Features.Scripts == nil {
 		return

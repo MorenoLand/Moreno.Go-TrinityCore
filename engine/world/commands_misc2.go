@@ -69,12 +69,9 @@ import (
 //     the CHAR_SEL_PVPSTATS_FACTIONS_OVERALL query over
 //     pvpstats_battlegrounds (last 7 calendar days, winner_faction ASC),
 //     walking the rows C++-exact (first row -> Horde, second -> Alliance,
-//     fewer than two rows -> silent). Rows are recorded by
-//     recordBattlegroundStats at every BG end (creditBattlegroundWin for
-//     AB/EotS/IoC/SA/WSG, endAV for AV). Deltas: LANG wordings are
-//     plain-English recalls (no in-tree seed); per-player
-//     pvpstats_players rows have no writer; AV wins still get no WIN_BG
-//     criteria credit (pre-existing gap, untouched).
+//     fewer than two rows -> silent). Rows are recorded at the end of
+//     every battleground. Deltas: LANG wordings are plain-English
+//     recalls (no in-tree seed).
 //   - `recall` is wired: Player::SaveRecallPosition snapshots the login
 //     position and every non-flight .go teleport (cs_go.cpp DoTeleport),
 //     and Recall teleports the target there (Player.h:1989-1990).

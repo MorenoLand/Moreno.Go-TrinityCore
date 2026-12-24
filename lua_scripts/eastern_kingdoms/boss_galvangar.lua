@@ -42,9 +42,8 @@
 -- lua_creature_events.go:6342); the 1s poll below is the per-tick C++
 -- check's twin (balinda precedent); evade still re-arms through
 -- OnReset(23) when the engine leashes the creature.
--- Unmodeled: DoAction(ACTION_BUFF_YELL=-30001) -> Talk(SAY_BUFF=2) —
--- driven by the BattlegroundAV script; no Battleground-to-Lua
--- DoAction dispatch bridge (balinda precedent).
+-- DoAction(ACTION_BUFF_YELL=-30001) -> Talk(SAY_BUFF=2), sent by the
+-- battleground with every captain buff.
 
 local SPELL_CLEAVE = 15284
 local SPELL_FRIGHTENING_SHOUT = 19134
@@ -54,6 +53,8 @@ local SPELL_MORTAL_STRIKE = 16856
 
 local SAY_AGGRO = 0
 local SAY_EVADE = 1
+local SAY_BUFF = 2
+local ACTION_BUFF_YELL = -30001
 
 local ENTRY_GALVANGAR = 11947
 
@@ -188,3 +189,4 @@ RegisterCreatureEvent(ENTRY_GALVANGAR, 1, onEnterCombat)
 RegisterCreatureEvent(ENTRY_GALVANGAR, 2, onCombatEnd)
 RegisterCreatureEvent(ENTRY_GALVANGAR, 4, onCombatEnd)
 RegisterCreatureEvent(ENTRY_GALVANGAR, 23, onReset)
+RegisterCreatureEvent(ENTRY_GALVANGAR, 38, function(_, creature, action) if action == ACTION_BUFF_YELL then creature:Talk(SAY_BUFF) end end)

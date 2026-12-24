@@ -1,56 +1,9 @@
 package world
 
 // Battleground queue membership structures, ported from
-// src/server/game/Battlegrounds/BattlegroundQueue.h. The queue wait-time ring
-// (m_WaitTimes) already lives in battleground.go; this file covers the queued
-// player/group records, the pure arms of BattlegroundQueue::AddGroup (ginfo
-// construction, queue index math, per-player wiring) and the per-player erase
-// arm of BattlegroundQueue::RemovePlayer, plus the invite-selection pool
-// (BattlegroundQueue.cpp:64-124).
-//
-// PORTED: BattlegroundQueue::AddGroup's arena-join world announce
-// (BattlegroundQueue.cpp:166-170) — the Arena.QueueAnnouncer.Enable config
-// (engine/config), the arena_team name+rating lookup (the
-// sArenaTeamMgr->GetArenaTeamById analog) and broadcastMessageChatAll (the
-// sWorld->SendWorldText analog) all exist; wired in battleground.go for both
-// the solo and group rated-join paths. The 718/719 enUS texts are recalled
-// from TDB (unseeded in-tree — verify when trinity_string is seeded).
-// PORTED: the rated-exit world announce
-// (BattlegroundQueue.cpp:360-362) — the solo ginfo empties when the leaver
-// goes, so handleBattlefieldPort's leave-queue arm announces for
-// !ArenaGroupJoin entries, and the group last-leaver detection rides the
-// leave-arm roster scan (uninvited groups) and the arena expire-arm roster
-// scan (invited groups, same-pop instance id) in battleground.go.
-// NOT ported (unported dependencies): the m_QueuedGroups push
-// (BattlegroundQueue.cpp:198) and the queue-status announce
-// (BattlegroundQueue.cpp:201-235 — CONFIG_BATTLEGROUND_QUEUE_ANNOUNCER_ENABLE/_PLAYERONLY):
-// qAlliance/qHorde count every queued group in the bracket's normal queues
-// and need the server-level m_QueuedGroups containers the per-session sim
-// deliberately replaces — no dead container is added. BattlegroundQueue::RemovePlayer's
-// container arms
-// (BattlegroundQueue.cpp:288-407): the m_QueuedPlayers lookup (:294-303), the
-// bracket search (:310-331 — brackets scanned high to low, premade+normal slots
-// of the group's own team stepped by PVP_TEAMS_COUNT), the m_QueuedPlayers
-// erase (:357), the invited-count decrease (:352-354 — needs a live BG
-// instance from sBattlegroundMgr; the Go sim is per-session), the
-// MemberLost/OfflineMemberLost rated arm
-// (:365-376 — the loss mechanism exists (arena_rating.go's MemberLost shape,
-// applyArenaMMRChange) but the arm's input, the opponent's matchmaker rating
-// (group->OpponentsMatchmakerRating, wired by the rated matchmaker the
-// per-session sim never runs), is unfabricable; the BattleGroundHandler :496-507
-// twin looks up GetArenaTeamById(ginfo.Team) and misses — see battleground.go),
-// the empty-group container
-// erase (:380-384). The recursive rated-group removal with its STATUS_NONE
-// status packet (:389-406) is PORTED in battleground.go's leave-queue arm via
-// the group roster (findGroupByID) and per-member slot clears. All of the rest need the
-// server-level m_QueuedPlayers/m_QueuedGroups containers that the per-session
-// sim (battleground.go handleBattlemasterJoin) deliberately replaces — no dead
-// container is added here. BGQueueInviteEvent/BGQueueRemoveEvent
-// (BattlegroundQueue.cpp:471-476, 1018-1103) are already bridged in Go by the
-// timers in simulateBGQueueInvite (battleground.go); the arena legs of those
-// events are mirrored by simulateArenaQueueInvite, which also carries the
-// BattlegroundMgr::CreateNewBattleground pop arm (BattlegroundQueue.cpp:983)
-// and the Arena::AddPlayer admit on port accept.
+// src/server/game/Battlegrounds/BattlegroundQueue.h: the queued player and group
+// records and the invite-selection pool. The queues themselves are in
+// battleground_queues.go.
 
 // bgQueuePlayerInfo is the Go form of PlayerQueueInfo (BattlegroundQueue.h:33-38):
 // per-player data for someone waiting in the battleground queue.
@@ -117,14 +70,9 @@ func bgQueueGroupIndex(isRated, isPremade bool, team uint32) uint8 {
 // newBGGroupQueueInfo ports the ginfo construction in BattlegroundQueue::AddGroup
 // (BattlegroundQueue.cpp:138-151) plus the per-player wiring (BattlegroundQueue.cpp:173-194):
 // every member GUID gets a bgQueuePlayerInfo whose LastOnlineTime equals the join
-// time, with its GroupInfo back-pointer set, mirrored into the record's players map
-// (the C++ m_QueuedPlayers map itself is server-level and stays unported — see the
-// file header). leaderTeam is leader->GetTeam() (BattlegroundQueue.cpp:146), the C++
-// Team enum value (teamAlliance/teamHorde); opponents ratings start at 0
-// (BattlegroundQueue.cpp:150-151). The m_QueuedGroups push (BattlegroundQueue.cpp:198)
-// and the queue-status announce (:201-235) stay unported — see the file header;
-// the arena-join world announce (:166-170) is PORTED in battleground.go's solo and
-// group rated-join paths.
+// time, with its GroupInfo back-pointer set, mirrored into the record's players map.
+// leaderTeam is leader->GetTeam() (BattlegroundQueue.cpp:146), the C++ Team enum
+// value (teamAlliance/teamHorde); opponents ratings start at 0.
 func newBGGroupQueueInfo(bgTypeID uint32, arenaType uint8, arenaTeamID uint32, isRated bool, arenaRating, matchmakerRating, previousOpponentsTeamID uint32, leaderTeam uint32, memberGUIDs []uint64) *bgGroupQueueInfo {
 	now := gameTimeMS()
 	ginfo := &bgGroupQueueInfo{
@@ -152,9 +100,6 @@ func newBGGroupQueueInfo(bgTypeID uint32, arenaType uint8, arenaTeamID uint32, i
 
 // removeQueuedPlayer ports the per-player erase arm of BattlegroundQueue::RemovePlayer
 // (BattlegroundQueue.cpp:347-349): the player's record leaves the group's player map.
-// The surrounding container arms — the bracket search (:310-331), the m_QueuedPlayers
-// erase (:357), and the empty-group delete (:380-384) — need the server-level queue
-// containers and stay documented-unported in the file header.
 func (g *bgGroupQueueInfo) removeQueuedPlayer(guid uint64) {
 	delete(g.players, guid)
 }
@@ -162,19 +107,6 @@ func (g *bgGroupQueueInfo) removeQueuedPlayer(guid uint64) {
 // bgSelectionPool is the Go form of BattlegroundQueue::SelectionPool
 // (BattlegroundQueue.h:113-126): the per-side group list the matchmaker builds when
 // filling a battleground, with the running head-count of selected players.
-//
-// MATCHMAKER (BattlegroundQueue.cpp:500-1000): the pure selection arms below port
-// FillPlayersToBG, CheckPremadeMatch, CheckNormalMatch, CheckSkirmishForSameFaction
-// and the rated-arena team selection in BattlegroundQueueUpdate as free functions
-// over caller-held group slices (queue order). They have no live caller yet — the
-// per-session sim (battleground.go handleBattlemasterJoin) never cross-matches
-// players — and the BattlegroundQueueUpdate orchestration itself stays unported:
-// it needs live BG instances (sBattlegroundMgr free-slot queue, CreateNewBattleground,
-// StartBattleground), as does InviteGroupToBG (cpp:432-498 — bg instance ids,
-// invited counters, arena-team ids, per-player invite events). BattlegroundQueue::UpdateEvents
-// (cpp:764-767, m_events.Update) is covered on the Go side by the per-session timers
-// in simulateBGQueueInvite (battleground.go), same as BGQueueInviteEvent/BGQueueRemoveEvent.
-// GetPlayersInQueue (cpp:427-430) is a SelectionPool counter read and adds nothing.
 type bgSelectionPool struct {
 	selectedGroups []*bgGroupQueueInfo
 	players        uint32

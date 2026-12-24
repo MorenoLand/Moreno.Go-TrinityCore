@@ -20,13 +20,29 @@ const (
 // newBattlegroundZone builds the zone of a battleground type that runs as real matches, or nil.
 func newBattlegroundZone(bgTypeID uint32, bg *battleground) battlegroundZone {
 	switch bgTypeID {
+	case 1:
+		return newAlteracValley(bg)
 	case 2:
 		return newWarsongGulch(bg)
+	case 3:
+		return newArathiBasin(bg)
+	case 7:
+		return newEyeOfTheStorm(bg)
+	case 9:
+		return newStrandOfTheAncients(bg)
+	case 30:
+		return newIsleOfConquest(bg)
 	}
 	return nil
 }
 
-func bgHasZone(bgTypeID uint32) bool { return bgTypeID == 2 }
+func bgHasZone(bgTypeID uint32) bool {
+	switch bgTypeID {
+	case 1, 2, 3, 7, 9, 30:
+		return true
+	}
+	return false
+}
 
 // bgRunsLive reports whether a queue type leads to real matches; the random queue picks among those types.
 func bgRunsLive(bgTypeID uint32) bool { return bgTypeID == battlegroundRB || bgHasZone(bgTypeID) }
@@ -203,7 +219,7 @@ func (m *battlegroundManager) createBattleground(ctx context.Context, bgTypeID u
 	if template == nil || !bgHasZone(resolved) {
 		return nil
 	}
-	bg := &battleground{server: s, name: template.name, typeID: resolved, randomTypeID: resolved, mapID: template.mapID, instanceID: s.mintBGInstanceID(), bracketID: bracket.id, minLevel: uint8(bracket.minLevel), maxLevel: uint8(bracket.maxLevel), minPlayersPerTeam: template.minPlayersPerTeam, maxPlayersPerTeam: template.maxPlayersPerTeam, startPositions: template.start, startMaxDistSq: template.maxStartDistSq, winner: 2, holiday: s.isBGWeekend(ctx, resolved), players: map[uint64]*battlegroundPlayer{}, reviveQueue: map[uint64][]uint64{}}
+	bg := &battleground{server: s, name: template.name, typeID: resolved, randomTypeID: resolved, mapID: template.mapID, instanceID: s.mintBGInstanceID(), bracketID: bracket.id, minLevel: uint8(bracket.minLevel), maxLevel: uint8(bracket.maxLevel), minPlayersPerTeam: template.minPlayersPerTeam, maxPlayersPerTeam: template.maxPlayersPerTeam, startPositions: template.start, startMaxDistSq: template.maxStartDistSq, winner: 2, holiday: s.isBGWeekend(ctx, resolved), players: map[uint64]*battlegroundPlayer{}, reviveQueue: map[uint64][]uint64{}, creatureSpawns: map[int]*bgCreatureSpawn{}}
 	bg.startDelays = [4]int32{120000, 60000, 30000, 0}
 	bg.startTexts = [4]uint32{bgTextStartTwoMinutes, bgTextStartOneMinute, bgTextStartHalfMinute, bgTextBattleHasBegun}
 	bg.zone = newBattlegroundZone(resolved, bg)
@@ -680,7 +696,7 @@ func (s *session) battlegroundGroupJoinResult(party *groupState, bgTypeID, mapID
 	}
 	maxSize, found := battlemasterMaxGroupSize(s.server, bgTypeID)
 	if !found {
-		return nil, groupJoinBattlegroundFailed
+		return nil, 0
 	}
 	if uint32(len(party.Members)) > maxSize {
 		return nil, groupJoinBattlegroundNone
@@ -769,6 +785,7 @@ func (s *session) zoneWorldStates(zoneID uint32) [][2]int32 {
 		for _, state := range bg.view.Load().WorldStates {
 			states = append(states, [2]int32{int32(state[0]), int32(state[1])})
 		}
+		s.inBattleground(func(_ context.Context, bg *battleground) { bg.zone.worldStatesRequested() })
 		return states
 	}
 	return s.server.outdoorPvPWorldStates(zoneID)

@@ -160,124 +160,22 @@ func checkAchievementCriteriaScript(name string, source, target *session, victim
 		// all of the player's own towers controlled by their team, all enemy
 		// towers destroyed, and their captain alive (BattlegroundAV.cpp:1523-1566).
 		// m_CaptainAlive[0] is Balinda (alliance), [1] is Galvangar (horde).
-		if source == nil || source.player == nil {
-			return false
-		}
-		if !sessionInBattlegroundType(source, 1) { // BATTLEGROUND_AV
-			return false
-		}
-		av := source.server.getOrCreateAVState(battlegroundMapForType(1))
-		if av == nil {
-			return false
-		}
-		av.mu.Lock()
-		defer av.mu.Unlock()
-		alliance := teamForRace(source.player.Race) == 0
-		ownStart, ownEnd := AVNodeDunBaldarSouth, AVNodeStoneheartBunker
-		foeStart, foeEnd := AVNodeIcebloodTower, AVNodeFrostwolfWestTower
-		ownTeam, captainAlive := AVTeamAlliance, av.AllianceCaptainAlive
-		if !alliance {
-			ownStart, ownEnd = AVNodeIcebloodTower, AVNodeFrostwolfWestTower
-			foeStart, foeEnd = AVNodeDunBaldarSouth, AVNodeStoneheartBunker
-			ownTeam, captainAlive = AVTeamHorde, av.HordeCaptainAlive
-		}
-		for i := ownStart; i <= ownEnd; i++ {
-			if av.Nodes[i].State != AVNodeStateControlled || av.Nodes[i].Owner != ownTeam {
-				return false
-			}
-		}
-		for i := foeStart; i <= foeEnd; i++ {
-			if av.Nodes[i].State != AVNodeStateDestroyed {
-				return false
-			}
-		}
-		return captainAlive
+		view := battlegroundViewOf(source, 1)
+		return view != nil && view.Perfection[effectiveTeamFor(source.player)]
 
 	case "achievement_everything_counts": // achievement_scripts.cpp:171-183
 		// BattlegroundAV::CheckAchievementCriteriaMeet(BG_CRITERIA_CHECK_EVERYTHING_COUNTS):
 		// both mines owned by the player's team (BattlegroundAV.cpp:1516-1521).
-		if source == nil || source.player == nil {
-			return false
-		}
-		if !sessionInBattlegroundType(source, 1) { // BATTLEGROUND_AV
-			return false
-		}
-		av := source.server.getOrCreateAVState(battlegroundMapForType(1))
-		if av == nil {
-			return false
-		}
-		av.mu.Lock()
-		defer av.mu.Unlock()
-		ownTeam := AVTeamAlliance
-		if teamForRace(source.player.Race) != 0 {
-			ownTeam = AVTeamHorde
-		}
-		return av.Mines[AVNorthMine].Owner == ownTeam && av.Mines[AVSouthMine].Owner == ownTeam
+		view := battlegroundViewOf(source, 1)
+		return view != nil && view.MineOwners == [2]uint32{sessionTeam(source), sessionTeam(source)}
 
 	case "achievement_bg_control_all_nodes": // achievement_scripts.cpp:39-51
 		// Battleground::IsAllNodesControlledByTeam: AB's 5 dynamic nodes, EY's
 		// 4 points or IC's 4 nodes ahead of the workshop
 		// (BattlegroundAB.cpp:696-705, BattlegroundEY.cpp:925-933,
 		// BattlegroundIC.cpp:903-914).
-		if source == nil || source.player == nil {
-			return false
-		}
-		horde := teamForRace(source.player.Race) != 0
-		if sessionInBattlegroundType(source, 7) { // BATTLEGROUND_EY
-			eots := source.server.getOrCreateEOTSState(battlegroundMapForType(7))
-			if eots == nil {
-				return false
-			}
-			eots.mu.Lock()
-			defer eots.mu.Unlock()
-			want := EOTSTowerStateControlledAlliance
-			if horde {
-				want = EOTSTowerStateControlledHorde
-			}
-			for i := range eots.Towers {
-				if eots.Towers[i].State != want {
-					return false
-				}
-			}
-			return true
-		}
-		if sessionInBattlegroundType(source, 30) { // BATTLEGROUND_IC
-			ic := source.server.getOrCreateICState(battlegroundMapForType(30))
-			if ic == nil {
-				return false
-			}
-			ic.mu.Lock()
-			defer ic.mu.Unlock()
-			want := ICNodeStateControlledA
-			if horde {
-				want = ICNodeStateControlledH
-			}
-			for i := range ic.Nodes[:ICNodeWorkshop] {
-				if ic.Nodes[i].State != want {
-					return false
-				}
-			}
-			return true
-		}
-		if !sessionInBattlegroundType(source, 3) { // BATTLEGROUND_AB
-			return false
-		}
-		ab := source.server.getOrCreateABState(battlegroundMapForType(3))
-		if ab == nil {
-			return false
-		}
-		ab.mu.Lock()
-		defer ab.mu.Unlock()
-		want := ABNodeStateControlledAlliance
-		if horde {
-			want = ABNodeStateControlledHorde
-		}
-		for i := range ab.Nodes {
-			if ab.Nodes[i].State != want {
-				return false
-			}
-		}
-		return true
+		view := battlegroundViewOf(source, 0)
+		return view != nil && view.AllNodes[effectiveTeamFor(source.player)]
 
 	case "achievement_bg_ic_resource_glut": // achievement_scripts.cpp:67-79
 		// Both Isle of Conquest resource buffs (BattlegroundIC.h:707-708).
@@ -370,55 +268,22 @@ func checkAchievementCriteriaScript(name string, source, target *session, victim
 		// BattlegroundAB::CheckAchievementCriteriaMeet(BG_CRITERIA_CHECK_RESILIENT_VICTORY):
 		// the player's own team holds the 500-point disadvantage latch
 		// (BattlegroundAB.cpp:707-713).
-		if source == nil || source.player == nil {
-			return false
-		}
-		if !sessionInBattlegroundType(source, 3) { // BATTLEGROUND_AB
-			return false
-		}
-		ab := source.server.getOrCreateABState(battlegroundMapForType(3))
-		if ab == nil {
-			return false
-		}
-		ab.mu.Lock()
-		defer ab.mu.Unlock()
-		return ab.Scores500Disadvantage[teamForRace(source.player.Race)]
+		view := battlegroundViewOf(source, 3)
+		return view != nil && view.Disadvantage[effectiveTeamFor(source.player)]
 
 	case "achievement_bg_sa_defense_of_ancients": // achievement_scripts.cpp:199-211
 		// BattlegroundSA::CheckAchievementCriteriaMeet(BG_CRITERIA_CHECK_DEFENSE_OF_THE_ANCIENTS):
 		// the player is a defender and no gate has been destroyed
 		// (BattlegroundSA.cpp:1061-1066).
-		if source == nil || source.player == nil {
-			return false
-		}
-		if !sessionInBattlegroundType(source, 9) { // BATTLEGROUND_SA
-			return false
-		}
-		sa := source.server.getOrCreateSAState(battlegroundMapForType(9))
-		if sa == nil {
-			return false
-		}
-		sa.mu.Lock()
-		defer sa.mu.Unlock()
-		return teamForRace(source.player.Race) != sa.Attackers && !sa.GateDestroyed
+		view := battlegroundViewOf(source, 9)
+		return view != nil && int(effectiveTeamFor(source.player)) != view.Attackers && !view.GateBroken
 
 	case "achievement_not_even_a_scratch": // achievement_scripts.cpp:244-256
 		// BattlegroundSA::CheckAchievementCriteriaMeet(BG_CRITERIA_CHECK_NOT_EVEN_A_SCRATCH):
 		// all of the player's team's demolishers are still alive
 		// (BattlegroundSA.cpp:1061-1066).
-		if source == nil || source.player == nil {
-			return false
-		}
-		if !sessionInBattlegroundType(source, 9) { // BATTLEGROUND_SA
-			return false
-		}
-		sa := source.server.getOrCreateSAState(battlegroundMapForType(9))
-		if sa == nil {
-			return false
-		}
-		sa.mu.Lock()
-		defer sa.mu.Unlock()
-		return sa.DemolishersAlive[teamForRace(source.player.Race)]
+		view := battlegroundViewOf(source, 9)
+		return view != nil && view.VehiclesAlive[effectiveTeamFor(source.player)]
 
 	case "achievement_crazy_cat_lady": // boss_auriaya.cpp:679-695
 		// OnCheck: target->ToCreature()->AI()->GetData(DATA_CRAZY_CAT_LADY
@@ -1820,18 +1685,11 @@ func checkIcecrownCitadelCriteria(s *session, criteriaID uint32) bool {
 	}
 }
 
-// sessionInBattlegroundType is the Go form of Player::GetBattleground() != nil
-// for a battleground type: the session has an active, in-progress queue entry
-// for that type. (Arenas are excluded — these checks are all BG-zone checks.)
-func sessionInBattlegroundType(sess *session, bgTypeID uint32) bool {
-	if sess == nil {
-		return false
+// battlegroundViewOf returns the state of the player's match when it is of the given type (0 for any), or nil.
+func battlegroundViewOf(sess *session, bgTypeID uint32) *battlegroundView {
+	bg := sess.liveBattleground()
+	if bg == nil || sess.player == nil || bgTypeID != 0 && bg.randomTypeID != bgTypeID {
+		return nil
 	}
-	for i := range sess.bgQueues {
-		e := &sess.bgQueues[i]
-		if e.Active && !e.IsArena && e.BgTypeID == bgTypeID && (e.Status == BGStatusInProgress || e.Status == BGStatusWaitLeave) {
-			return true
-		}
-	}
-	return false
+	return bg.view.Load()
 }

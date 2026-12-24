@@ -5,37 +5,9 @@ import (
 	"time"
 )
 
-// recordBattlegroundStats mirrors the Battleground::EndBattleground statistics
-// insert (Battleground.cpp:694-710, CHAR_INS_PVPSTATS_BATTLEGROUND): the
-// battleground row (id, winner_faction, bracket_id, type, date) lands in
-// pvpstats_battlegrounds when CONFIG_BATTLEGROUND_STORE_STATISTICS_ENABLE
-// is on. winningTeam is Go's TeamId (Alliance 0, Horde 1, Neutral 2);
-// winner_faction stores C++'s PvPTeamId (Horde 0, Alliance 1, Neutral 2),
-// so the Alliance/Horde legs swap. The id is MAX(id)+1, as in C++
-// (CHAR_SEL_PVPSTATS_MAXID), and is returned so the per-player rows
-// (recordBattlegroundPlayerStats) share it, as in C++; 0 when the row did
-// not land. Best-effort, like the other character-DB arms: a missing store
-// or a failed write drops the row silently.
-func (s *Server) recordBattlegroundStats(mapID, winningTeam uint32) uint64 {
-	if s == nil || !s.Config.BattlegroundStoreStatisticsEnable {
-		return 0
-	}
-	var winnerFaction uint32
-	switch winningTeam {
-	case 0:
-		winnerFaction = 1
-	case 1:
-		winnerFaction = 0
-	case 2:
-		winnerFaction = 2
-	default:
-		return 0
-	}
-	bgType, _, _, _ := battlegroundTypeForMap(mapID)
-	return s.insertBattlegroundStats(winnerFaction, s.bgBracketFor(mapID, 0), bgType)
-}
-
-// insertBattlegroundStats writes the battleground row; winnerFaction is the PvPTeamId.
+// insertBattlegroundStats mirrors the Battleground::EndBattleground statistics insert
+// (Battleground.cpp:694-710, CHAR_INS_PVPSTATS_BATTLEGROUND) and returns the id the per-player rows
+// share, 0 when statistics are off; winnerFaction is the PvPTeamId.
 func (s *Server) insertBattlegroundStats(winnerFaction, bracket, bgType uint32) uint64 {
 	if !s.Config.BattlegroundStoreStatisticsEnable || s.CharactersStore == nil || s.CharactersStore.DB == nil {
 		return 0

@@ -9,43 +9,8 @@ import (
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
-// BattlegroundMgr pure arms, ported from
-// src/server/game/Battlegrounds/BattlegroundMgr.cpp. These are the scheduler
-// packing and client-instance-id arms that do not need live BG instances.
-//
-// NOT ported (unported dependencies): BattlegroundMgr::Update's queue-drain
-// arm (BattlegroundMgr.cpp:128-144 — decodes the packed ids back into
-// BattlegroundQueue::BattlegroundQueueUpdate calls, which need live BG
-// instances per the 05:10 run entry); AddToBGFreeSlotQueue /
-// RemoveFromBGFreeSlotQueue (BattlegroundMgr.cpp:999-1013 — push_front and
-// erase-by-instance-id over BGFreeSlotQueueContainer, which holds live
-// Battleground* and has no Go store); GetBattlegroundThroughClientInstance
-// (BattlegroundMgr.cpp:259-266 — bgDataStore lookup by client instance id,
-// same missing store); the SendPacketToTeam delivery sites of the
-// player joined/left builders below (Battleground.cpp:911, 1000 — the
-// instance roster has no Go twin; the builders are ported, the fan-out is
-// not).
-
-// bgQueueScheduleID is the Go form of the packing arm of
-// BattlegroundMgr::ScheduleQueueUpdate (BattlegroundMgr.cpp:844-852):
-// scheduleId = (mmr << 32) | (arenaType << 24) | (queueType << 16) |
-// (bgType << 8) | bracket.
-func bgQueueScheduleID(arenaMatchmakerRating uint32, arenaType, bgQueueTypeId, bgTypeId, bracketID uint8) uint64 {
-	return (uint64(arenaMatchmakerRating) << 32) | (uint64(arenaType) << 24) |
-		(uint64(bgQueueTypeId) << 16) | (uint64(bgTypeId) << 8) | uint64(bracketID)
-}
-
-// enqueueBGQueueUpdateScheduler is the Go form of the dedup-push arm of
-// BattlegroundMgr::ScheduleQueueUpdate (BattlegroundMgr.cpp:849-850):
-// appends id only if it is not already scheduled.
-func enqueueBGQueueUpdateScheduler(scheduler []uint64, id uint64) []uint64 {
-	for _, existing := range scheduler {
-		if existing == id {
-			return scheduler
-		}
-	}
-	return append(scheduler, id)
-}
+// BattlegroundMgr, ported from src/server/game/Battlegrounds/BattlegroundMgr.cpp:
+// client instance ids and packet builders.
 
 // claimClientVisibleInstanceID is the Go form of
 // BattlegroundMgr::CreateClientVisibleInstanceId
@@ -127,18 +92,6 @@ func (s *Server) claimBGClientInstanceID(bgTypeID uint32, bracketID uint8, insta
 // arena state, and one score key). Group pops still share: they mint once
 // and pass the same id to every member. A nil server keeps the old
 // wall-clock fallback.
-// peekBGClientInstanceID reads the pop-claimed display id for a sim-internal
-// instance id without claiming one: a restore must never mint a fresh id
-// the rest of the match does not share.
-func (s *Server) peekBGClientInstanceID(instanceID uint32) uint32 {
-	if s == nil || instanceID == 0 {
-		return 0
-	}
-	s.bgClientIDsMu.Lock()
-	defer s.bgClientIDsMu.Unlock()
-	return s.bgClientIDByInstance[instanceID]
-}
-
 func (s *Server) mintBGInstanceID() uint32 {
 	if s == nil {
 		return uint32(time.Now().Unix())
@@ -210,13 +163,6 @@ func pvpDifficultyBracketRow(file *dbc.File, mapID, level uint32) (rangeIndex, m
 	return maxEntry, maxMin, maxMax, maxDifficulty, foundMax
 }
 
-// pvpDifficultyBracketID is the RangeIndex-only projection of
-// pvpDifficultyBracketRow.
-func pvpDifficultyBracketID(file *dbc.File, mapID, level uint32) (uint32, bool) {
-	rangeIndex, _, _, _, ok := pvpDifficultyBracketRow(file, mapID, level)
-	return rangeIndex, ok
-}
-
 // bgInviteBracket resolves the bracket the queue-pop simulation banks
 // for a battleground instance: the PvPDifficulty row for the instance
 // map and the popping player's level when the DBC is readable, else
@@ -239,12 +185,6 @@ func (s *Server) bgInviteBracket(mapID, level uint32) (bracketID, minLevel, maxL
 		return uint32(idx), 0, 0, 0, false
 	}
 	return 0, 0, 0, 0, false
-}
-
-// bgInviteBracketID is the RangeIndex-only projection of bgInviteBracket.
-func (s *Server) bgInviteBracketID(mapID, level uint32) uint32 {
-	bracketID, _, _, _, _ := s.bgInviteBracket(mapID, level)
-	return bracketID
 }
 
 // bgBracketRange is a PvPDifficulty row's level range, the values C++
@@ -443,16 +383,6 @@ func arenaMaxPlayersPerTeam(arenaType uint8) uint32 {
 		return 5
 	}
 	return 0
-}
-
-// bgInstanceIsRandom is the Go form of the random-flag arm of
-// BattlegroundMgr::CreateNewBattleground (BattlegroundMgr.cpp:415): a new
-// instance is random when the resolved type differs from the queued
-// (original) type and the BG is not an arena. A zero resolved type means
-// the queue was never resolved (non-random queues leave it 0), which is
-// not random — the bare resolved != original test would misread it.
-func bgInstanceIsRandom(resolvedBgTypeID, originalBgTypeID uint32, isArena bool) bool {
-	return resolvedBgTypeID != 0 && resolvedBgTypeID != originalBgTypeID && !isArena
 }
 
 // weightedRandomIndex is the Go form of the selection kernel behind

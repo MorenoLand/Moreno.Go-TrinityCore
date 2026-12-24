@@ -4112,14 +4112,7 @@ func (s *session) dropBattlegroundFlagIfCarried() {
 	if s == nil || s.player == nil || s.server == nil {
 		return
 	}
-	if s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerDroppedFlag(ctx, s) }) {
-		return
-	}
-	if eotsMap := s.server.carriedEOTSMap(s.playerGUID); eotsMap != 0 {
-		s.server.handleEOTSPlayerLeave(s, eotsMap)
-	} else if s.player.Map == EOTSMapID {
-		s.server.handleEOTSPlayerLeave(s, EOTSMapID)
-	}
+	s.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.playerDroppedFlag(ctx, s) })
 }
 
 // sendPassengerClearTarget ports Unit::SendClearTarget

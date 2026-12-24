@@ -8,22 +8,6 @@ import (
 	"github.com/MorenoLand/Moreno.Go-MorenoCore/pkg/protocol"
 )
 
-// inProgressNonArenaBG mirrors Battleground::GetStatus() == STATUS_IN_PROGRESS
-// for the queue-driven BG model: the player's queue slot for this map is
-// active and in progress. A player standing on the map without such a slot
-// (GM teleport, post-match WaitLeave) is not in a running battleground, as
-// in C++ where HandleAreaTrigger only runs on the player's Battleground
-// (MiscHandler.cpp:697-700).
-func (s *session) inProgressNonArenaBG(mapID uint32) bool {
-	for i := range s.bgQueues {
-		e := &s.bgQueues[i]
-		if e.Active && !e.IsArena && e.Status == BGStatusInProgress && e.MapID == mapID {
-			return true
-		}
-	}
-	return false
-}
-
 // handleAreaTrigger processes CMSG_AREATRIGGER (0x0B4).
 // Reference: WorldSession::HandleAreaTriggerOpcode (MiscHandler.cpp:645-780).
 func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
@@ -148,71 +132,7 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 		}
 	}
 
-	// 4c. Arathi Basin exit portals
-	// Reference: BattlegroundAB::HandleAreaTrigger (BattlegroundAB.cpp:259-270):
-	// 3948 is the alliance exit, 3949 the horde exit; the wrong team gets the
-	// portal message instead of leaving. The remaining trigger set in that
-	// switch (3866/3867/3868/3869/3870/4020/4021/4674) is commented out in C++
-	// and falls through to the empty Battleground::HandleAreaTrigger — no
-	// arms to port. BattlegroundAB::HandleAreaTrigger (BattlegroundAB.cpp:236-237)
-	// returns unless the battleground is STATUS_IN_PROGRESS; the gate is the
-	// queue-slot check (inProgressNonArenaBG) — Go's AB state has no
-	// start/stop lifecycle of its own.
-	if s.player.Map == ABMapID && s.inProgressNonArenaBG(ABMapID) && (triggerID == 3948 || triggerID == 3949) {
-		allianceExit := triggerID == 3948
-		if teamForRace(s.player.Race) == 0 && allianceExit || teamForRace(s.player.Race) == 1 && !allianceExit {
-			s.handleLeaveBattlefield(ctx, nil, false, false)
-		} else {
-			teamName := "Alliance"
-			if !allianceExit {
-				teamName = "Horde"
-			}
-			_ = s.write(uint16(protocol.OpcodeSMSG_AREA_TRIGGER_MESSAGE),
-				protocol.BuildAreaTriggerMessage("Only The "+teamName+" can use that portal"), true)
-		}
-	}
-	// 4d. Alterac Valley exit portals
-	// Reference: BattlegroundAV::HandleAreaTrigger (BattlegroundAV.cpp:508-535):
-	// 95/2608 is the alliance exit, 2606 the horde exit; the wrong team gets
-	// the portal message instead of leaving. 3326-3331 are C++ no-ops — no arms
-	// to port. BattlegroundAV::HandleAreaTrigger (BattlegroundAV.cpp:506-507)
-	// returns unless the battleground is STATUS_IN_PROGRESS; gated the same
-	// way as the AB arm above.
-	if s.player.Map == AVMapID && s.inProgressNonArenaBG(AVMapID) && (triggerID == 95 || triggerID == 2608 || triggerID == 2606) {
-		allianceExit := triggerID != 2606
-		if teamForRace(s.player.Race) == 0 && allianceExit || teamForRace(s.player.Race) == 1 && !allianceExit {
-			s.handleLeaveBattlefield(ctx, nil, false, false)
-		} else {
-			teamName := "Alliance"
-			if !allianceExit {
-				teamName = "Horde"
-			}
-			_ = s.write(uint16(protocol.OpcodeSMSG_AREA_TRIGGER_MESSAGE),
-				protocol.BuildAreaTriggerMessage("Only The "+teamName+" can use that portal"), true)
-		}
-	}
-	// 4e. Isle of Conquest back-door achievement
-	// Reference: BattlegroundIC::HandleAreaTrigger (BattlegroundIC.cpp:270-291):
-	// 5555 (Horde, at the Alliance keep) / 5535 (Alliance, at the Horde keep)
-	// credit the Back Door Job achievement when none of the enemy's three gates
-	// is destroyed. Like the arms above, this does not return: execution
-	// continues to the teleport arm below.
-	if s.player.Map == ICMapID && (triggerID == ICAreaTriggerBackDoorHorde || triggerID == ICAreaTriggerBackDoorAlliance) {
-		s.server.handleICBackDoorTrigger(s, triggerID)
-	}
-	// 4f. Eye of the Storm / Warsong Gulch flag-capture triggers
-	// Reference: BattlegroundEY::HandleAreaTrigger (BattlegroundEY.cpp:391-434)
-	// and BattlegroundWS::HandleAreaTrigger (BattlegroundWS.cpp:618-660) —
-	// the walk-in capture path: a flag carrier entering a controlled point
-	// (EotS) or their own flag room (WSG) captures, where the GO-click arms
-	// never fired. Like the arms above, this does not return: execution
-	// continues to the teleport arm below.
-	if s.player.Map == EOTSMapID {
-		switch triggerID {
-		case 4476, 4514, 4516, 4518:
-			s.server.handleEOTSFlagCaptureTrigger(s, triggerID)
-		}
-	}
+	// 4c. Battlegrounds
 	s.inBattleground(func(ctx context.Context, bg *battleground) {
 		if bg.status == BGStatusInProgress {
 			bg.zone.handleAreaTrigger(ctx, s, triggerID)

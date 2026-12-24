@@ -1907,12 +1907,8 @@ func (s *session) openGameObjectLoot(ctx context.Context, targetGUID uint64, loo
 	// two mine supply objects on the owning team. The gate runs only on the
 	// fill path (GO_READY), like C++; an already-activated window re-shows
 	// without it.
-	if entry == AVObjectMineSupplyN || entry == AVObjectMineSupplyS {
-		if bgTypeID, _, _, bgOK := battlegroundTypeForMap(s.player.Map); bgOK && bgTypeID == 1 && s.bgData.InstanceID != 0 {
-			if !s.server.avMineActivatable(s.player.Map, entry, uint8(teamForRace(s.player.Race)+1)) {
-				return s.sendLootReleaseResponse(targetGUID) == nil
-			}
-		}
+	if !s.canActivateBattlegroundObject(entry) {
+		return s.sendLootReleaseResponse(targetGUID) == nil
 	}
 
 	// Player::SendLoot GO arm (Player.cpp:8579-8606): the loot clear+fill,

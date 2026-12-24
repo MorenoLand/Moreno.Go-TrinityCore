@@ -65,13 +65,23 @@ const (
 	bgScoreBonusHonor     uint32 = 4
 	bgScoreFlagCaptures   uint32 = 7
 	bgScoreFlagReturns    uint32 = 8
+
+	bgScoreBasesAssaulted      uint32 = 9
+	bgScoreBasesDefended       uint32 = 10
+	bgScoreGraveyardsAssaulted uint32 = 11
+	bgScoreGraveyardsDefended  uint32 = 12
+	bgScoreTowersAssaulted     uint32 = 13
+	bgScoreTowersDefended      uint32 = 14
+	bgScoreMinesCaptured       uint32 = 15
+	bgScoreDestroyedDemolisher uint32 = 16
+	bgScoreDestroyedWall       uint32 = 17
 )
 
 // battlegroundZone holds the virtual functions of Battleground that a battleground type can override.
 type battlegroundZone interface {
 	setup(ctx context.Context) bool
-	startingEventCloseDoors()
-	startingEventOpenDoors()
+	startingEventCloseDoors(ctx context.Context)
+	startingEventOpenDoors(ctx context.Context)
 	resetZone()
 	addPlayer(ctx context.Context, sess *session)
 	removePlayer(ctx context.Context, sess *session, guid uint64, team uint32)
@@ -81,6 +91,12 @@ type battlegroundZone interface {
 	playerClickedOnFlag(ctx context.Context, sess *session, object dynamicGameObjectState)
 	playerDroppedFlag(ctx context.Context, sess *session)
 	killPlayer(ctx context.Context, victim, killer *session)
+	killUnit(ctx context.Context, guid uint64, entry uint32, killer *session)
+	questComplete(ctx context.Context, questID uint32, sess *session)
+	processEvent(ctx context.Context, objectGUID uint64, eventID uint32, invokerGUID uint64)
+	playerResurrected(ctx context.Context, sess *session)
+	destroyGate(ctx context.Context, sess *session, entry uint32)
+	worldStatesRequested()
 	updatePlayerScore(ctx context.Context, sess *session, kind, value uint32) bool
 	closestGraveyard(view *battlegroundView, sess *session) uint32
 	initialWorldStates() [][2]uint32
@@ -132,6 +148,7 @@ type battleground struct {
 	prematureTimer                                  uint32
 	objects                                         []battlegroundObject
 	creatures                                       []uint64
+	creatureSpawns                                  map[int]*bgCreatureSpawn
 	view                                            atomic.Pointer[battlegroundView]
 }
 
@@ -145,6 +162,13 @@ type battlegroundView struct {
 	WorldStates                          [][2]uint32
 	FlagKeepers                          [2]uint64
 	FlagState                            [2]uint32
+	Nodes, NodeStates                    [7]uint8
+	Disadvantage, AllNodes, Perfection   [2]bool
+	MineOwners                           [2]uint32
+	Attackers                            int
+	Phase                                uint8
+	GateBroken                           bool
+	VehiclesAlive                        [2]bool
 }
 
 // bgTeamIndex is Battleground::GetTeamIndexByTeamId (Battleground.h:478).
@@ -271,6 +295,7 @@ func (bg *battleground) update(ctx context.Context, diff uint32) {
 	bg.startTime += diff
 	bg.resetStatTimer += diff
 	bg.updateObjects()
+	bg.updateCreatures(ctx)
 	bg.zone.postUpdate(ctx, diff)
 }
 
@@ -412,7 +437,7 @@ func (bg *battleground) processJoin(ctx context.Context, diff uint32) {
 			bg.endNow()
 			return
 		}
-		bg.zone.startingEventCloseDoors()
+		bg.zone.startingEventCloseDoors(ctx)
 		bg.startDelay = bg.startDelays[0]
 		bg.sendBroadcastText(ctx, bg.startTexts[0], chatBGSystemNeutral, nil)
 	case bg.startDelay <= bg.startDelays[1] && bg.events&bgStartingEvent2 == 0:
@@ -423,7 +448,7 @@ func (bg *battleground) processJoin(ctx context.Context, diff uint32) {
 		bg.sendBroadcastText(ctx, bg.startTexts[2], chatBGSystemNeutral, nil)
 	case bg.startDelay <= 0 && bg.events&bgStartingEvent4 == 0:
 		bg.events |= bgStartingEvent4
-		bg.zone.startingEventOpenDoors()
+		bg.zone.startingEventOpenDoors(ctx)
 		bg.sendBroadcastText(ctx, bg.startTexts[3], chatBGSystemNeutral, nil)
 		bg.status, bg.startDelay = BGStatusInProgress, bg.startDelays[3]
 		bg.publish()
@@ -791,6 +816,24 @@ func (bg *battleground) updatePlayerScore(ctx context.Context, sess *session, ki
 			row.FlagCaptures += value
 		case bgScoreFlagReturns:
 			row.FlagReturns += value
+		case bgScoreBasesAssaulted:
+			row.BasesAssaulted += value
+		case bgScoreBasesDefended:
+			row.BasesDefended += value
+		case bgScoreGraveyardsAssaulted:
+			row.GraveyardsAssaulted += value
+		case bgScoreGraveyardsDefended:
+			row.GraveyardsDefended += value
+		case bgScoreTowersAssaulted:
+			row.TowersAssaulted += value
+		case bgScoreTowersDefended:
+			row.TowersDefended += value
+		case bgScoreMinesCaptured:
+			row.MinesCaptured += value
+		case bgScoreDestroyedDemolisher:
+			row.DemolishersDestroyed += value
+		case bgScoreDestroyedWall:
+			row.GatesDestroyed += value
 		}
 	})
 }
@@ -824,7 +867,7 @@ func (bg *battleground) killPlayer(ctx context.Context, victim, killer *session)
 
 // useFlag is the FLAGSTAND and FLAGDROP tail of GameObject::Use (GameObject.cpp:1976-1985, 2016-2040).
 func (bg *battleground) useFlag(ctx context.Context, sess *session, object dynamicGameObjectState) {
-	if object.Type == GameObjectTypeFlagStand || bg.randomTypeID == 2 && (object.Entry == wsGroundFlagA || object.Entry == wsGroundFlagH) {
+	if object.Type == GameObjectTypeFlagStand || bg.randomTypeID == 2 && (object.Entry == wsGroundFlagA || object.Entry == wsGroundFlagH) || bg.randomTypeID == 7 && object.Entry == eyGroundFlag {
 		bg.zone.playerClickedOnFlag(ctx, sess, object)
 	}
 	if object.Type == GameObjectTypeFlagDrop {
@@ -985,15 +1028,16 @@ func (bg *battleground) showObject(object *battlegroundObject, shown bool) {
 
 // addSpiritGuide is Battleground::AddSpiritGuide (Battleground.cpp:1537).
 func (bg *battleground) addSpiritGuide(ctx context.Context, slot int, graveyard uint32, o float32, team uint32) bool {
+	loc, found, err := bg.server.Data.WorldSafeLoc(graveyard)
+	return err == nil && found && bg.addSpiritGuideAt(ctx, slot, loc.X, loc.Y, loc.Z, o, team)
+}
+
+func (bg *battleground) addSpiritGuideAt(ctx context.Context, slot int, x, y, z, o float32, team uint32) bool {
 	entry := bgCreatureSpiritGuideH
 	if team == teamAlliance {
 		entry = bgCreatureSpiritGuideA
 	}
-	loc, found, err := bg.server.Data.WorldSafeLoc(graveyard)
-	if err != nil || !found {
-		return false
-	}
-	guide := bg.server.summonTempCreature(ctx, tempSummonOrigin{Map: bg.mapID, InstanceID: bg.instanceID, X: loc.X, Y: loc.Y, Z: loc.Z, O: o, Phase: 1, HasPhase: true, SuppressSummonHooks: true, InitStats: bg.server.initBattlegroundSpiritGuide}, entry, loc.X, loc.Y, loc.Z, o, tempSummonManualDespawn, 0)
+	guide := bg.server.summonTempCreature(ctx, tempSummonOrigin{Map: bg.mapID, InstanceID: bg.instanceID, X: x, Y: y, Z: z, O: o, Phase: 1, HasPhase: true, SuppressSummonHooks: true, InitStats: bg.server.initBattlegroundSpiritGuide}, entry, x, y, z, o, tempSummonManualDespawn, 0)
 	if guide == nil {
 		bg.endNow()
 		return false
@@ -1008,6 +1052,7 @@ func (bg *battleground) delCreature(ctx context.Context, slot int) {
 		bg.server.despawnCreatureMotion(ctx, bg.mapID, bg.instanceID, bg.creatures[slot])
 		bg.creatures[slot] = 0
 	}
+	delete(bg.creatureSpawns, slot)
 }
 
 // delObject is Battleground::DelObject (Battleground.cpp:1506).
@@ -1053,6 +1098,7 @@ func (bg *battleground) destroy(ctx context.Context) {
 	for i := range bg.objects {
 		bg.delObject(i)
 	}
+	bg.server.removeInstanceTransports(bg.instanceID)
 	bg.server.bgManager.removeBattleground(bg)
 	bg.removeFromFreeSlotQueue()
 	bg.server.clearBGScoreTable(bgScoreKey{MapID: bg.mapID, InstanceID: bg.instanceID})
@@ -1067,8 +1113,14 @@ func (bg *battleground) startTimedAchievement(timedType, entry uint32) {
 }
 
 func (bg *battleground) setup(context.Context) bool                                            { return true }
-func (bg *battleground) startingEventCloseDoors()                                              {}
-func (bg *battleground) startingEventOpenDoors()                                               {}
+func (bg *battleground) startingEventCloseDoors(context.Context)                               {}
+func (bg *battleground) startingEventOpenDoors(context.Context)                                {}
+func (bg *battleground) killUnit(context.Context, uint64, uint32, *session)                    {}
+func (bg *battleground) questComplete(context.Context, uint32, *session)                       {}
+func (bg *battleground) processEvent(context.Context, uint64, uint32, uint64)                  {}
+func (bg *battleground) playerResurrected(context.Context, *session)                           {}
+func (bg *battleground) destroyGate(context.Context, *session, uint32)                         {}
+func (bg *battleground) worldStatesRequested()                                                 {}
 func (bg *battleground) resetZone()                                                            {}
 func (bg *battleground) removePlayer(context.Context, *session, uint64, uint32)                {}
 func (bg *battleground) postUpdate(context.Context, uint32)                                    {}

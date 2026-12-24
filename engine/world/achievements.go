@@ -1107,21 +1107,6 @@ func achievementCriteriaCount() int {
 	return len(achievementIndex.byID)
 }
 
-// creditBGObjectiveCapture mirrors the reference BG_OBJECTIVE_CAPTURE
-// achievement credit (AchievementMgr::UpdateAchievementCriteria with
-// ACHIEVEMENT_CRITERIA_TYPE_BG_OBJECTIVE_CAPTURE): the player whose assault
-// completed the objective gains progress for that objective id.
-func (s *Server) creditBGObjectiveCapture(playerGUID uint64, objectiveID uint32) {
-	if playerGUID == 0 {
-		return
-	}
-	sess := s.findSessionByGUID(playerGUID)
-	if sess == nil || sess.player == nil {
-		return
-	}
-	sess.updateAchievementCriteria(criteriaTypeBGObjective, objectiveID, 1)
-}
-
 // creditHonorableKill is a deliberate no-op: the honorable-kill chain is
 // centralized in killPlayer (rewardPlayerKillAtDeath below), mirroring
 // Unit::Kill's single RewardPlayerAndGroupAtKill call (Unit.cpp:11275).
@@ -1427,29 +1412,6 @@ func (s *session) loadExploredZones(ctx context.Context) {
 		}
 		s.player.ExploredZones[i] = uint32(value)
 	}
-}
-
-// creditBattlegroundWin mirrors the reference WIN_BG criteria credit at
-// battleground end: Battleground::EndBattleground iterates m_Players
-// (Battleground.cpp:724-802), the roster, not the map — a sim-accepted
-// roster member holds no BG map yet, so the old map scan missed their
-// win/complete credit while crediting on-map bystanders. The audience is
-// bgRewardTargets (entered InProgress or WaitLeave slots): every end arm
-// flips slots to WaitLeave before crediting.
-func (s *Server) creditBattlegroundWin(mapID, winningTeam uint32) uint64 {
-	// The battleground statistics row lands first, as in C++ (the
-	// EndBattleground insert runs ahead of the player loop); WSG ties
-	// arrive here as team 2 and record a neutral row, as in C++.
-	// Returns the statistics row id for the per-player rows
-	// (recordBattlegroundPlayerStats), 0 when it did not land.
-	bgStatsID := s.recordBattlegroundStats(mapID, winningTeam)
-	for _, sess := range s.bgRewardTargets(mapID) {
-		if teamForRace(sess.player.Race) == winningTeam {
-			sess.updateAchievementCriteria(criteriaTypeWinBG, mapID, 1)
-		}
-		sess.updateAchievementCriteria(criteriaTypeCompleteBattleground, mapID, 1)
-	}
-	return bgStatsID
 }
 
 // creditArenaParticipants mirrors the criteria of the rated arena end

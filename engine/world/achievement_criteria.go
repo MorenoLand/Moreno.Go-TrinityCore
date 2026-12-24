@@ -475,39 +475,12 @@ func (s *session) enemyBattlegroundScore() (uint32, bool) {
 	if bg := s.liveBattleground(); bg != nil {
 		return bg.view.Load().TeamScores[1-effectiveTeamFor(s.player)], true
 	}
-	inside := false
 	for i := range s.bgQueues {
-		entry := &s.bgQueues[i]
-		inside = inside || entry.Active && (entry.Status == BGStatusInProgress || entry.Status == BGStatusWaitLeave)
-	}
-	if !inside {
-		return 0, false
-	}
-	var alliance, horde uint32
-	switch mapID := s.player.Map; mapID {
-	case ABMapID:
-		s.server.abMu.RLock()
-		state := s.server.abState[mapID]
-		s.server.abMu.RUnlock()
-		if state != nil {
-			state.mu.Lock()
-			alliance, horde = state.AllianceResources, state.HordeResources
-			state.mu.Unlock()
-		}
-	case EOTSMapID:
-		s.server.eotsMu.RLock()
-		state := s.server.eotsState[mapID]
-		s.server.eotsMu.RUnlock()
-		if state != nil {
-			state.mu.Lock()
-			alliance, horde = state.AllianceResources, state.HordeResources
-			state.mu.Unlock()
+		if entry := &s.bgQueues[i]; entry.Active && (entry.Status == BGStatusInProgress || entry.Status == BGStatusWaitLeave) {
+			return 0, true
 		}
 	}
-	if effectiveTeamFor(s.player) == 0 {
-		return horde, true
-	}
-	return alliance, true
+	return 0, false
 }
 
 func (s *session) meetsCriteriaRules(criterion achievementCriteriaEntry, rules []criteriaDataEntry, misc1, misc2 uint32, ref criteriaRef) bool {

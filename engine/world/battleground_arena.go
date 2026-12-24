@@ -765,7 +765,7 @@ func (s *Server) handleArenaPlayerLeave(sess *session, fromLogout bool) {
 		if arena.OfflineMembers == nil {
 			arena.OfflineMembers = make(map[uint64]time.Time)
 		}
-		arena.OfflineMembers[sess.playerGUID] = time.Now().Add(bgMaxOfflineTime)
+		arena.OfflineMembers[sess.playerGUID] = time.Now().Add(time.Duration(bgOfflineSeconds) * time.Second)
 	} else {
 		// Battleground::RemovePlayerAtLeave (Battleground.cpp:818-839): the leaver is
 		// erased from the player and score maps.
@@ -810,7 +810,7 @@ func (s *Server) handleArenaPlayerLeave(sess *session, fromLogout bool) {
 
 // pruneArenaOfflineMembers runs the _ProcessOfflineQueue arm
 // (Battleground.cpp:260-284) for arenas: an InProgress member still offline
-// bgMaxOfflineTime after logout is RemovePlayerAtLeave'd. C++ Update processes
+// bgOfflineSeconds after logout is RemovePlayerAtLeave'd. C++ Update processes
 // the queue only in the InProgress branch, so WaitJoin offline members stay
 // until the match starts or the WaitLeave sweep clears them.
 func (s *Server) pruneArenaOfflineMembers(arena *arenaBattlegroundState, now time.Time) {

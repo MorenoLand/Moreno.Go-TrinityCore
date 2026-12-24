@@ -954,10 +954,7 @@ func (s *session) activateToQuest(ctx context.Context, entry uint32, goType uint
 		}
 		questID := tpl[8]
 		if (questID != 0 && s.questStatusIs(ctx, questID, questStatusIncomplete)) || s.haveQuestLootForPlayer(ctx, tpl[1]) {
-			if bgTypeID, _, _, bgOK := battlegroundTypeForMap(s.player.Map); bgOK && bgTypeID == 1 && s.bgData.InstanceID != 0 {
-				return s.server.avMineActivatable(s.player.Map, entry, uint8(teamForRace(s.player.Race)+1))
-			}
-			return true
+			return s.canActivateBattlegroundObject(entry)
 		}
 	case GameObjectTypeGeneric:
 		questID := int32(tpl[5])
@@ -1628,8 +1625,7 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 	// FLAGSTAND/FLAGDROP pre-gates (GameObject.cpp:1962-1974, 2005-2014)
 	// run before the BG delegates dispatch EventPlayerClickedOnFlag:
 	// CanUseBattlegroundObject, a battleground must exist, no vehicle,
-	// then stealth/invisibility strip. The generic arm re-runs them
-	// harmlessly for non-delegated entries.
+	// then stealth/invisibility strip.
 	if goState.Type == GameObjectTypeFlagStand || goState.Type == GameObjectTypeFlagDrop {
 		if !s.canUseBattlegroundObject(guid) || s.bgData.InstanceID == 0 || s.player.VehicleGUID != 0 {
 			return true
@@ -1639,34 +1635,8 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 		s.server.objectsMu.RLock()
 		object := *goState
 		s.server.objectsMu.RUnlock()
-		if s.inBattleground(func(ctx context.Context, bg *battleground) { bg.useFlag(ctx, s, object) }) {
-			return true
-		}
-	}
-
-	// Delegate Arathi Basin banners to AB state machine
-	if s.server != nil && isABBanner(entry) {
-		return s.server.handleABBannerUse(ctx, s, guid, entry)
-	}
-
-	// Delegate Eye of the Storm flags and banners to EotS state machine
-	if s.server != nil && isEOTSGameObject(entry) {
-		return s.server.handleEOTSGameObjectUse(ctx, s, guid, entry)
-	}
-
-	// Delegate Alterac Valley banners to AV state machine
-	if s.server != nil && isAVGameObject(entry) {
-		return s.server.handleAVGameObjectUse(ctx, s, guid, entry)
-	}
-
-	// Delegate Strand of the Ancients objects to SA state machine
-	if s.server != nil && isSAGameObject(entry) {
-		return s.server.handleSAGameObjectUse(ctx, s, guid, entry)
-	}
-
-	// Delegate Isle of Conquest objects to IC state machine
-	if s.server != nil && isICGameObject(entry) {
-		return s.server.handleICGameObjectUse(ctx, s, guid, entry)
+		s.inBattleground(func(ctx context.Context, bg *battleground) { bg.useFlag(ctx, s, object) })
+		return true
 	}
 
 	// Delegate Arena objects to Arena state machine
@@ -1868,14 +1838,6 @@ func (s *session) useGameObjectTypeArms(ctx context.Context, payload []byte, goS
 		if s.admitUseTailSpell(ctx, spellID, goState) {
 			s.castPlayerSpellNormal(ctx, spellID, s.playerGUID, nil)
 		}
-
-	case GameObjectTypeFlagStand, GameObjectTypeFlagDrop:
-		// GameObject::Use GAMEOBJECT_TYPE_FLAGSTAND / FLAGDROP arms
-		// (GameObject.cpp:1958-2041). Flag entries owned by the battleground
-		// delegates (WSG/EotS flags, AB banners) never reach here; this
-		// covers the rest (e.g. the Arathi Basin flagstand entries
-		// 15001-15005).
-		s.useFlagstandGameObject(ctx, guid, entry, goState)
 
 	case GameObjectTypeBarberChair:
 		// GameObject::Use GAMEOBJECT_TYPE_BARBER_CHAIR arm
@@ -2175,70 +2137,6 @@ func (s *session) useSummoningRitual(ctx context.Context, goState *dynamicGameOb
 			casterSess.castPlayerSpellNormal(ctx, spellID, s.playerGUID, nil)
 		}
 	}
-}
-
-// useFlagstandGameObject mirrors the GAMEOBJECT_TYPE_FLAGSTAND and
-// GAMEOBJECT_TYPE_FLAGDROP arms of GameObject::Use (GameObject.cpp:1958-2041).
-// The use runs the Player::CanUseBattlegroundObject gate
-// (Player.cpp:24691-24708: GO faction friendliness, no total damage immunity,
-// no recently-dropped-flag debuff, player alive), then the vehicle gate, then
-// strips stealth/invisibility auras, then dispatches to the battleground's
-// EventPlayerClickedOnFlag. C++ resolves the AB node by proximity
-// (BattlegroundAB.cpp:418-430), which the flagstand entries 15001-15005 rely
-// on since the banner delegates only intercept the 180087-180119 entries.
-func (s *session) useFlagstandGameObject(ctx context.Context, guid uint64, entry uint32, goState *dynamicGameObjectState) {
-	if s == nil || s.server == nil || s.player == nil || goState == nil {
-		return
-	}
-	if !s.canUseBattlegroundObject(guid) {
-		return
-	}
-	if goState.Type == GameObjectTypeFlagDrop {
-		// GAMEOBJECT_TYPE_FLAGDROP arm (GameObject.cpp:2003-2041): the
-		// WSG/EotS flag entries are intercepted by their delegates above;
-		// any other flagdrop in a battleground strips stealth/invisibility
-		// and Deletes itself. Outside a battleground (bg null) it returns
-		// before the strip. It never clicks an AB node.
-		if s.bgData.InstanceID == 0 {
-			return
-		}
-		if s.player.VehicleGUID != 0 {
-			return
-		}
-		s.removeAurasByType(spellAuraStealth)
-		s.removeAurasByType(spellAuraInvisibility)
-		if goState.IsRuntimeSpawn {
-			s.server.despawnDynamicGameObjectInInstance(goState.Map, goState.InstanceID, guid)
-		} else {
-			s.server.setGameObjectHiddenInInstance(goState.Map, goState.InstanceID, guid, true)
-			s.server.broadcastGameObjectDespawnInInstance(goState.Map, goState.InstanceID, guid)
-		}
-		return
-	}
-	// Battleground* bg = player->GetBattleground(): Go dispatches on the BG
-	// map the player stands on. Only Arathi Basin has flagstand entries
-	// outside the delegates' lists; other maps' flag entries are all
-	// intercepted above, so a non-AB flagstand here is a silent no-op.
-	// The bg-nil return precedes the vehicle and stealth arms in C++
-	// (GameObject.cpp:1962-1974), so a stray non-AB flagstand click must
-	// not strip stealth on its way out.
-	if s.player.Map != ABMapID {
-		return
-	}
-	// player->GetVehicle() (GameObject.cpp:1967, 2008).
-	if s.player.VehicleGUID != 0 {
-		return
-	}
-	// RemoveAurasByType(SPELL_AURA_MOD_STEALTH / SPELL_AURA_MOD_INVISIBILITY)
-	// (GameObject.cpp:1973-1974, 2013-2014).
-	s.removeAurasByType(spellAuraStealth)
-	s.removeAurasByType(spellAuraInvisibility)
-	ab := s.server.getOrCreateABState(s.player.Map)
-	nodeID, ok := abNodeIDNearPlayer(ab, s)
-	if !ok {
-		return
-	}
-	s.server.clickABNode(ab, nodeID, s)
 }
 
 // handleGameObjectReportUse processes CMSG_GAMEOBJ_REPORT_USE (0x481).

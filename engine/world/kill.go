@@ -1896,20 +1896,9 @@ func (s *session) onCreatureKilled(ctx context.Context, target combatTarget, kil
 	// the reward block. bgData.InstanceID is the Go mirror
 	// (Player.h:1906: bgInstanceID != 0); map presence alone is not
 	// the gate (see handleNoFunnelBattlegroundKill).
-	// Alterac Valley (Map 30) creature kills (Generals, Captains, Mine bosses)
-	if s.server != nil && rewardPlayer.player != nil && rewardPlayer.bgData.InstanceID != 0 && (rewardPlayer.player.Map == 30 || rewardPlayer.hasActiveBGMap(30)) {
-		s.server.handleAVCreatureKilled(rewardPlayer, creatureEntry)
-	}
-
-	// Strand of the Ancients (Map 607) creature kills (Demolishers)
-	if s.server != nil && rewardPlayer.player != nil && rewardPlayer.bgData.InstanceID != 0 && (rewardPlayer.player.Map == 607 || rewardPlayer.hasActiveBGMap(607)) {
-		s.server.handleSACreatureKilled(rewardPlayer, creatureEntry)
-	}
-
-	// Isle of Conquest (Map 628) creature kills (Bosses & Vehicles)
-	if s.server != nil && rewardPlayer.player != nil && rewardPlayer.bgData.InstanceID != 0 && (rewardPlayer.player.Map == 628 || rewardPlayer.hasActiveBGMap(628)) {
-		s.server.handleICCreatureKilled(rewardPlayer, creatureEntry)
-	}
+	rewardPlayer.inBattleground(func(ctx context.Context, bg *battleground) {
+		bg.zone.killUnit(ctx, target.GUID, creatureEntry, rewardPlayer)
+	})
 
 	// TempSummon corpse/dead legs at death time (TemporarySummon.cpp:66-170):
 	// the in-range passes only observe summons near players, so an
@@ -2297,21 +2286,8 @@ func (s *Server) handleNoFunnelBattlegroundKill(victim, killer *creatureMotion) 
 	if player == nil || player.player == nil {
 		return
 	}
-	if player.bgData.InstanceID == 0 {
-		return
-	}
-	// Independent ifs, not a switch: C++ dispatches on the killer's
-	// battleground, and a slot holder's victim entry is BG-specific,
-	// so each handler's own entry switch makes cross-firing inert.
-	if player.player.Map == AVMapID || player.hasActiveBGMap(AVMapID) {
-		s.handleAVCreatureKilled(player, victim.Entry)
-	}
-	if player.player.Map == SAMapID || player.hasActiveBGMap(SAMapID) {
-		s.handleSACreatureKilled(player, victim.Entry)
-	}
-	if player.player.Map == ICMapID || player.hasActiveBGMap(ICMapID) {
-		s.handleICCreatureKilled(player, victim.Entry)
-	}
+	victimGUID, entry := victim.GUID, victim.Entry
+	player.inBattleground(func(ctx context.Context, bg *battleground) { bg.zone.killUnit(ctx, victimGUID, entry, player) })
 }
 
 // clearCreatureDeathState is the Unit::setDeathState (Unit.cpp:8901-8911)

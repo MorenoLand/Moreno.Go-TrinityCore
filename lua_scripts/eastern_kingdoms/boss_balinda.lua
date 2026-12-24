@@ -60,9 +60,8 @@
 -- (lua_creature_events.go:5519); the elemental leg measures the
 -- elemental's plain 2D distance from Balinda's home, no reach
 -- subtraction, C++-exact (boss_balinda.cpp:165-168).
--- Unmodeled: DoAction(ACTION_BUFF_YELL=-30001) -> Talk(0) —
--- driven by the BattlegroundAV script (BattlegroundAV.cpp), and there is
--- no Battleground-to-Lua DoAction dispatch bridge. SAY_SALVATION=2 is
+-- DoAction(ACTION_BUFF_YELL=-30001) -> Talk(0), sent by the
+-- battleground with every captain buff. SAY_SALVATION=2 is
 -- declared in the C++ Texts enum but never used by this AI.
 
 local SPELL_ARCANE_EXPLOSION = 46608
@@ -74,6 +73,7 @@ local SPELL_ICEBLOCK = 46604
 
 local SAY_AGGRO = 0
 local SAY_EVADE = 1
+local ACTION_BUFF_YELL = -30001
 
 local ENTRY_BALINDA = 11949
 
@@ -332,3 +332,4 @@ RegisterCreatureEvent(ENTRY_BALINDA, 19, onJustSummoned)
 RegisterCreatureEvent(ENTRY_BALINDA, 20, clearElemental)
 RegisterCreatureEvent(ENTRY_BALINDA, 21, clearElemental)
 RegisterCreatureEvent(ENTRY_BALINDA, 23, onReset)
+RegisterCreatureEvent(ENTRY_BALINDA, 38, function(_, creature, action) if action == ACTION_BUFF_YELL then creature:Talk(SAY_AGGRO) end end)
