@@ -2,64 +2,68 @@ package config
 
 // WorldSettings holds the World::LoadConfigSettings keys (World.cpp:475-1534) kept apart from the main table.
 type WorldSettings struct {
-	AllowTickets                  bool
-	RateDamageFall                float64
-	RateInstanceResetTime         float64
-	CleanCharacterDB              bool
-	PersistentCharacterCleanFlags uint32
-	PlayerSaveInterval            uint32
-	RegenHPCannotReachInRaid      bool
-	CharterCostArena2v2           uint32
-	CharterCostArena3v3           uint32
-	CharterCostArena5v5           uint32
-	MinDualSpecLevel              uint32
-	InstanceResetTimeHour         uint32
-	WeeklyQuestResetWDay          uint32
-	GMLowerSecurity               bool
-	ForceShutdownThreshold        uint32
-	UptimeUpdateInterval          uint32
-	LogDBClearInterval            uint32
-	LogDBClearTime                uint32
-	DisableWaterBreath            uint32
-	CreatureFamilyFleeDelay       uint32
-	QuestTracker                  bool
-	RandomBGResetHour             uint32
-	CalendarDeleteOldEventsHour   uint32
-	DetectPosCollision            bool
-	TalentsInspecting             uint32
-	CorpseDecayNormal             uint32
-	CorpseDecayRare               uint32
-	CorpseDecayElite              uint32
-	CorpseDecayRareElite          uint32
-	CorpseDecayWorldBoss          uint32
-	DieCommandMode                bool
-	DeclinedNames                 bool
-	ArenaAutoDistributePoints     bool
-	ArenaAutoDistributeInterval   uint32
-	CreatureStopForPlayer         uint32
-	GuildEventLogCount            uint32
-	GuildBankEventLogCount        uint32
-	CharDeleteKeepDays            uint32
-	VMapIndoorCheck               bool
-	MaxWho                        uint32
-	PvPTokenEnable                bool
-	PvPTokenMapType               uint32
-	PvPTokenID                    uint32
-	PvPTokenCount                 int32
-	EnforceItemAttributes         bool
-	InstancesResetAnnounce        bool
-	AutoBroadcast                 bool
-	AutoBroadcastCenter           uint32
-	AutoBroadcastInterval         uint32
-	PlayerDumpDisallowPaths       bool
-	PlayerDumpDisallowOverwrite   bool
-	StatsLimits                   bool
-	StatsLimitDodge               float64
-	StatsLimitParry               float64
-	StatsLimitBlock               float64
-	StatsLimitCrit                float64
-	BirthdayTime                  uint32
-	CheckGameObjectLoS            bool
+	AllowTickets                       bool
+	RateDamageFall                     float64
+	RateInstanceResetTime              float64
+	CleanCharacterDB                   bool
+	PersistentCharacterCleanFlags      uint32
+	PlayerSaveInterval                 uint32
+	RegenHPCannotReachInRaid           bool
+	CharterCostArena2v2                uint32
+	CharterCostArena3v3                uint32
+	CharterCostArena5v5                uint32
+	MinDualSpecLevel                   uint32
+	InstanceResetTimeHour              uint32
+	WeeklyQuestResetWDay               uint32
+	GMLowerSecurity                    bool
+	ForceShutdownThreshold             uint32
+	UptimeUpdateInterval               uint32
+	LogDBClearInterval                 uint32
+	LogDBClearTime                     uint32
+	DisableWaterBreath                 uint32
+	CreatureFamilyFleeDelay            uint32
+	QuestTracker                       bool
+	RandomBGResetHour                  uint32
+	CalendarDeleteOldEventsHour        uint32
+	DetectPosCollision                 bool
+	TalentsInspecting                  uint32
+	CorpseDecayNormal                  uint32
+	CorpseDecayRare                    uint32
+	CorpseDecayElite                   uint32
+	CorpseDecayRareElite               uint32
+	CorpseDecayWorldBoss               uint32
+	DieCommandMode                     bool
+	DeclinedNames                      bool
+	ArenaAutoDistributePoints          bool
+	ArenaAutoDistributeInterval        uint32
+	ArenaMaxRatingDifference           uint32
+	ArenaRatingDiscardTimer            uint32
+	ArenaPreviousOpponentsDiscardTimer uint32
+	ArenaRatedUpdateTimer              uint32
+	CreatureStopForPlayer              uint32
+	GuildEventLogCount                 uint32
+	GuildBankEventLogCount             uint32
+	CharDeleteKeepDays                 uint32
+	VMapIndoorCheck                    bool
+	MaxWho                             uint32
+	PvPTokenEnable                     bool
+	PvPTokenMapType                    uint32
+	PvPTokenID                         uint32
+	PvPTokenCount                      int32
+	EnforceItemAttributes              bool
+	InstancesResetAnnounce             bool
+	AutoBroadcast                      bool
+	AutoBroadcastCenter                uint32
+	AutoBroadcastInterval              uint32
+	PlayerDumpDisallowPaths            bool
+	PlayerDumpDisallowOverwrite        bool
+	StatsLimits                        bool
+	StatsLimitDodge                    float64
+	StatsLimitParry                    float64
+	StatsLimitBlock                    float64
+	StatsLimitCrit                     float64
+	BirthdayTime                       uint32
+	CheckGameObjectLoS                 bool
 }
 
 func defaultWorldSettings() WorldSettings {
@@ -69,7 +73,8 @@ func defaultWorldSettings() WorldSettings {
 		WeeklyQuestResetWDay: 3, ForceShutdownThreshold: 30, UptimeUpdateInterval: 10, LogDBClearInterval: 10, LogDBClearTime: 1209600, DisableWaterBreath: 4,
 		CreatureFamilyFleeDelay: 7000, RandomBGResetHour: 6, CalendarDeleteOldEventsHour: 6, DetectPosCollision: true, TalentsInspecting: 1,
 		CorpseDecayNormal: 60, CorpseDecayRare: 300, CorpseDecayElite: 300, CorpseDecayRareElite: 300, CorpseDecayWorldBoss: 3600, DieCommandMode: true,
-		ArenaAutoDistributeInterval: 7, CreatureStopForPlayer: 3 * 60 * 1000, GuildEventLogCount: 100, GuildBankEventLogCount: 25, CharDeleteKeepDays: 30,
+		ArenaAutoDistributeInterval: 7, ArenaMaxRatingDifference: 150, ArenaRatingDiscardTimer: 600000, ArenaPreviousOpponentsDiscardTimer: 120000, ArenaRatedUpdateTimer: 5000,
+		CreatureStopForPlayer: 3 * 60 * 1000, GuildEventLogCount: 100, GuildBankEventLogCount: 25, CharDeleteKeepDays: 30,
 		VMapIndoorCheck: true, MaxWho: 49, PvPTokenMapType: 4, PvPTokenID: 29434, PvPTokenCount: 1, EnforceItemAttributes: true, AutoBroadcastInterval: 60000,
 		PlayerDumpDisallowPaths: true, PlayerDumpDisallowOverwrite: true, StatsLimitDodge: 95, StatsLimitParry: 95, StatsLimitBlock: 95, StatsLimitCrit: 95,
 		BirthdayTime: 1222964635, CheckGameObjectLoS: true,
@@ -91,6 +96,7 @@ func (w *WorldSettings) setWorld(key, value string) (bool, error) {
 		"Corpse.Decay.RARE": &w.CorpseDecayRare, "Corpse.Decay.ELITE": &w.CorpseDecayElite, "Corpse.Decay.RAREELITE": &w.CorpseDecayRareElite,
 		"Corpse.Decay.WORLDBOSS": &w.CorpseDecayWorldBoss, "Die.Command.Mode": &w.DieCommandMode, "DeclinedNames": &w.DeclinedNames,
 		"Arena.AutoDistributePoints": &w.ArenaAutoDistributePoints, "Arena.AutoDistributeInterval": &w.ArenaAutoDistributeInterval,
+		"Arena.MaxRatingDifference": &w.ArenaMaxRatingDifference, "Arena.RatingDiscardTimer": &w.ArenaRatingDiscardTimer, "Arena.PreviousOpponentsDiscardTimer": &w.ArenaPreviousOpponentsDiscardTimer, "Arena.RatedUpdateTimer": &w.ArenaRatedUpdateTimer,
 		"Creature.MovingStopTimeForPlayer": &w.CreatureStopForPlayer, "Guild.EventLogRecordsCount": &w.GuildEventLogCount,
 		"Guild.BankEventLogRecordsCount": &w.GuildBankEventLogCount, "CharDelete.KeepDays": &w.CharDeleteKeepDays, "vmap.enableIndoorCheck": &w.VMapIndoorCheck,
 		"MaxWhoListReturns": &w.MaxWho, "PvPToken.Enable": &w.PvPTokenEnable, "PvPToken.MapAllowType": &w.PvPTokenMapType, "PvPToken.ItemID": &w.PvPTokenID,

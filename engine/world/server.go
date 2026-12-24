@@ -94,19 +94,9 @@ type Server struct {
 	autoBalanceLFG          []wotlk.LFGDungeon
 	autoBalanceBosses       map[uint32]struct{}
 	autoBalanceBossesLoaded bool
-	// bgWaitMu/bgWaitTimes mirror BattlegroundQueue's m_WaitTimes ring
-	// (BattlegroundQueue.h:133, COUNT_OF_PLAYERS_TO_AVERAGE_WAIT_TIME=10):
-	// the last 10 join->invite waits per BG type and team, feeding the
-	// SMSG_BATTLEFIELD_STATUS average-wait field (BattlegroundQueue.cpp:266).
-	bgWaitMu    sync.Mutex
-	bgWaitTimes map[bgWaitKey]*bgQueueWaitRing
 	// bgTestingMu/bgTesting/arenaTesting mirror BattlegroundMgr's
 	// m_Testing/m_ArenaTesting flags (BattlegroundMgr.cpp:819-829) behind
-	// .debug bg / .debug arena. Go's queue pop is an invite-dialog
-	// simulation with no start gate, so the BattlegroundQueue min-players
-	// consumers (BattlegroundQueue.cpp:699, 835-837) have no twin yet;
-	// the flags are stored for that consumer and the world-text broadcast
-	// is the live behavior.
+	// .debug bg / .debug arena.
 	bgTestingMu  sync.Mutex
 	bgTesting    bool
 	arenaTesting bool
@@ -225,15 +215,6 @@ type Server struct {
 	mailIDMu    sync.Mutex
 	mailIDNext  uint32
 	mailIDReady bool
-	// arenaTeamIDMu/arenaTeamIDNext/arenaTeamIDReady mirror
-	// ArenaTeamMgr::NextArenaTeamId (ArenaTeamMgr.cpp:29, 81-89; seeded
-	// from MAX(arenaTeamId)+1 by ObjectMgr, ObjectMgr.cpp:7323): the
-	// in-memory counter hands out consecutive arena team ids, so a
-	// disbanded max id is never reused the way per-create
-	// MAX(arenaTeamId)+1 queries could reuse it.
-	arenaTeamIDMu    sync.Mutex
-	arenaTeamIDNext  uint32
-	arenaTeamIDReady bool
 	// itemGUIDMu/itemGUIDNext mirror sObjectMgr's item GUID generator
 	// (ObjectGuidGenerator<HighGuid::Item>, seeded from MAX(guid)+1 at
 	// ObjectMgr::SetHighestGuids, ObjectMgr.cpp:7293-7301): the in-memory
@@ -327,9 +308,7 @@ type Server struct {
 	smartConditions           map[smartConditionKey][]conditionRow // smart event conditions, guarded by smartScriptsMu
 	smartScriptsLoaded        bool
 	skillDiscovery            atomic.Pointer[map[int32][]skillDiscoveryEntry]
-	arenaMu                   sync.RWMutex
-	arenaState                map[uint64]*arenaBattlegroundState
-	arenaTickLast             time.Time
+	arenaTeams                *arenaTeamManager
 	wgMu                      sync.RWMutex
 	wgState                   *wgBattlegroundState
 	outdoorPvP                *outdoorPvPManager
@@ -1121,8 +1100,6 @@ type session struct {
 	afkReporters       map[uint64]struct{}
 	afkReportedCount   uint8     // Player::CanReportAfkDueToLimit (Player.cpp:22514): 15 reports per 5 minutes
 	afkReportWindowEnd time.Time // reset point for afkReportedCount (== Player::UpdateAfkReport, Player.cpp:20715): re-armed by the world tick (updateAfkReportWindows), with the lazy check in handleReportPvPAfk as backstop
-	afkIdleGen         uint64    // generation for the Idle->Inactive->kick timers: bumped on leave/logout-clear so stale timer fires no-op
-	afkChainDeadline   time.Time // wall-clock fire time of the pending Idle->Inactive or Inactive->kick step; zero when no step is pending. Kept across logout so login can resume the countdown (negative auras keep counting down while logged out, Player.cpp _LoadAuras) or drop the aura when the deadline passed offline
 	targetGlyphSlot    uint8
 	activeCast         *activeCastState
 	delayedCasts       map[uint8]*delayedCastEntry // in-flight missiles (SPELL_STATE_DELAYED, Spell.cpp:3220), castMu-guarded like activeCast; keyed by castID, stopped by the withDelayed=true interrupt arms (teleport/logout)
@@ -1272,9 +1249,6 @@ type bgQueueEntry struct {
 	IsArena          bool
 	IsRated          bool
 	ArenaFaction     uint8
-	ArenaTeamID      uint32 // rated arena team id (GroupQueueInfo::ArenaTeamId)
-	ArenaTeamRating  uint32 // join-time team rating, clamped to >= 1 (BattleGroundHandler.cpp:721-722)
-	ArenaGroupJoin   bool   // entry was queued by the group join path (ginfo group, not a 1-player solo ginfo)
 	MapID            uint32
 	StartTime        time.Time
 	InviteTime       time.Time // sim-pop fire time: RemoveInviteTime (BattlegroundQueue.cpp:451), 0 = never invited
@@ -1348,6 +1322,7 @@ func NewServer(stores *database.Set, logger *slog.Logger, realmID uint32, settin
 	}
 	server := &Server{AuthStore: stores.Auth, CharactersStore: stores.Characters, WorldStore: stores.World, Logger: logger, RealmID: realmID, Config: c, Features: NewFeatures(c, stores, logger), Data: wotlk.NewStore(filepath.Join(c.GameDataDir, "dbc")), sessions: make(map[*session]struct{}), playerLimit: c.PlayerLimit, disconnectTimes: make(map[uint32]int64), hiddenGameObjects: make(map[uint64]struct{}), auctionGetAllThrottle: make(map[auctionScanKey]int64), dynamicGameObjects: make(map[uint64]*dynamicGameObjectState), dynamicSpellObjects: make(map[uint64]*dynamicSpellObjectState), areaAuras: make(map[areaAuraKey]*areaAuraState), activeTotems: make(map[uint64][4]*activeTotem), creatureTotemGUIDs: make(map[uint64]uint32), creatureAuras: make(map[creatureAuraKey]map[uint32]struct{}), activeCreatureAuras: make(map[creatureAuraKey]map[uint32]*activeAura), singleCastAuras: make(map[uint64][]singleCastEntry), channels: make(map[string]*worldChannel), groups: make(map[uint64]*groupState), bgRaids: make(map[uint32][2]uint64), instanceCreatureMotion: make(map[instanceAdmissionKey]map[uint64]*creatureMotion), creatureRespawns: make(map[uint32]creatureRespawn), transports: make(map[uint32]*continentTransport), creatureLoot: make(map[lootObjectKey]*activeLootState), creatureLootOwners: make(map[lootObjectKey]lootOwnerState), pickpocketLootRestore: make(map[lootObjectKey]int64), creatureStatsCache: make(map[uint32]creatureStats), groupRolls: make(map[lootRollKey]*activeGroupRoll), lfgBoots: make(map[uint64]*lfgPlayerBoot), wardenCheckMgr: newWardenCheckMgr(), vehicleKits: make(map[uint64]*VehicleKit), vehicleSeatAddons: make(map[uint32]*VehicleSeatAddon), vehicleAccessories: make(map[uint32][]VehicleAccessory), terrainTiles: make(map[uint64][]terrainSpawn), terrainTileKnown: make(map[uint64]bool), terrainModels: make(map[string]*terrainModel), worldstates: make(map[uint32]uint64)}
 	server.bgManager = newBattlegroundManager(server)
+	server.arenaTeams = newArenaTeamManager(server)
 	server.loadCustomDBC(context.Background())
 	server.loadSightExemptSpells(context.Background())
 	server.loadCustomSpellAttributes()
@@ -1404,6 +1379,9 @@ func (s *Server) Initialize(ctx context.Context) error {
 	s.loadAddons(ctx)
 	s.loadCompletedAchievements(ctx)
 	s.repairGuildRankOverrides(ctx)
+	if err := s.arenaTeams.load(ctx); err != nil {
+		return err
+	}
 	s.ensureCalendarEventGuildIDs(ctx)
 	s.loadCustomChannels(ctx)
 	s.loadGroups(ctx)
@@ -1507,38 +1485,6 @@ func (s *Server) generateMailID() uint32 {
 	}
 	id := s.mailIDNext
 	s.mailIDNext++
-	return id
-}
-
-// generateArenaTeamID mirrors ArenaTeamMgr::GenerateArenaTeamId
-// (ArenaTeamMgr.cpp:81-89): the next arena team id from the in-memory
-// counter, seeded once from MAX(arenaTeamId)+1 like ObjectMgr's startup
-// SetNextArenaTeamId (ObjectMgr.cpp:7323). At 0xFFFFFFFE the C++ side
-// logs an error and stops the server; the Go side logs and returns 0.
-func (s *Server) generateArenaTeamID(ctx context.Context, cdb *sql.DB) uint32 {
-	s.arenaTeamIDMu.Lock()
-	defer s.arenaTeamIDMu.Unlock()
-	if !s.arenaTeamIDReady {
-		var highest uint32
-		if cdb != nil {
-			_ = cdb.QueryRowContext(ctx, "SELECT COALESCE(MAX(arenaTeamId), 0) FROM arena_team").Scan(&highest)
-		}
-		if highest >= s.arenaTeamIDNext {
-			s.arenaTeamIDNext = highest + 1
-		}
-		if s.arenaTeamIDNext == 0 {
-			s.arenaTeamIDNext = 1
-		}
-		s.arenaTeamIDReady = true
-	}
-	if s.arenaTeamIDNext >= 0xFFFFFFFE {
-		if s.Logger != nil {
-			s.Logger.Error("arena: arena team ID overflow, cannot generate new arena team IDs")
-		}
-		return 0
-	}
-	id := s.arenaTeamIDNext
-	s.arenaTeamIDNext++
 	return id
 }
 
@@ -2028,7 +1974,6 @@ func (s *Server) runWorldTick(ctx context.Context) {
 			s.updateHomebindTimers(ctx, diff)
 			s.updatePlayerAutosaves(ctx, diff)
 			s.sweepIdleConnections(now)
-			s.updateArenaBattles(now)
 			s.updateOutdoorPvP(ctx, diff)
 			s.TickWG(ctx, diff)
 			s.bgManager.post(func(ctx context.Context) { s.bgManager.update(ctx, uint32(diff.Milliseconds())) })
@@ -7083,7 +7028,7 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) {
 			// handler returns true on every path, so the
 			// write-failure arm never fires.
 			if header.Opcode == uint32(protocol.OpcodeCMSG_LEAVE_BATTLEFIELD) && state.authed && !hookBlocked {
-				if !state.handleLeaveBattlefield(ctx, payload, false, false) {
+				if !state.handleLeaveBattlefield(payload) {
 					return
 				}
 			}
@@ -10377,7 +10322,7 @@ func (s *Server) Handle(ctx context.Context, conn net.Conn) {
 
 		// Battleground & PvP
 		case uint32(protocol.OpcodeCMSG_LEAVE_BATTLEFIELD):
-			if !state.authed || !state.handleLeaveBattlefield(ctx, payload, false, false) {
+			if !state.authed || !state.handleLeaveBattlefield(payload) {
 				return
 			}
 		case uint32(protocol.OpcodeCMSG_REPORT_PVP_AFK):

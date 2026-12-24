@@ -119,20 +119,7 @@ func (s *session) handleAreaTrigger(ctx context.Context, payload []byte) bool {
 		return true
 	}
 
-	// 4b. Battleground area-trigger arm
-	// Reference: MiscHandler.cpp:697-700 — runs after the tavern return, does not
-	// return itself (execution continues to the teleport arm). Battleground::
-	// HandleAreaTrigger is empty, so only arena map scripts have trigger arms.
-	if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
-		arena.mu.RLock()
-		inProgress := arena.Status == ArenaStatusInProgress
-		arena.mu.RUnlock()
-		if inProgress {
-			s.handleArenaAreaTrigger(triggerID, arena)
-		}
-	}
-
-	// 4c. Battlegrounds
+	// 4b. Battleground area triggers (MiscHandler.cpp:697-700); the teleport below still runs.
 	s.inBattleground(func(ctx context.Context, bg *battleground) {
 		if bg.status == BGStatusInProgress {
 			bg.zone.handleAreaTrigger(ctx, s, triggerID)

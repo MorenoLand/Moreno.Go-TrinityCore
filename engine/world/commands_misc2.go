@@ -2429,7 +2429,6 @@ func (s *session) handleCmdSummon(ctx context.Context, args []string) bool {
 				}) {
 					return true
 				}
-				target.handleLeaveBattlefield(ctx, nil, false, true)
 			}
 			target.bgData.InstanceID = s.bgData.InstanceID
 			target.bgData.TypeID = s.bgData.TypeID

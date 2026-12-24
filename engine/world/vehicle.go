@@ -6466,7 +6466,7 @@ func (s *session) handlePlayerVehicleEnter(ctx context.Context, payload []byte) 
 	if err != nil || vehGUID == 0 {
 		return true
 	}
-	if s.server == nil || IsArenaMap(s.player.Map) || s.server.findArenaStateForPlayer(s.playerGUID) != nil {
+	if s.server == nil || IsArenaMap(s.player.Map) {
 		return true
 	}
 	target := s.server.findSessionByGUID(vehGUID)

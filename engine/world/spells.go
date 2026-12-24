@@ -3233,29 +3233,11 @@ func (s *session) handleCastSpell(ctx context.Context, payload []byte) bool {
 		s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "global cooldown active")
 		return true
 	}
-	// CheckCast ended-battleground gate (Spell::CheckCast, Spell.cpp:5229-5235):
-	// once the battleground ends (STATUS_WAIT_LEAVE), only triggered casts
-	// are processed — a client-initiated cast reports
-	// SPELL_FAILED_DONT_REPORT (27). The !IsTriggered() and TYPEID_PLAYER
-	// arms are vacuous here (this is the client-initiated player path).
-	// Go's live-BG analog is the arena world model (battleground_arena.go):
-	// a registered participant of an arena whose status reached
-	// ArenaStatusWaitLeave hits the gate, mirroring the battleground.go
-	// leave-combat check. Non-arena battlegrounds have no end-lifecycle
-	// status model (ambient map-keyed states), so the gate never fires
-	// there — a documented delta. C++ relative order: right after the
-	// cheat-spell gate, ahead of the outdoors/indoors arms.
-	if s.server != nil {
-		if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
-			arena.mu.Lock()
-			ended := arena.Status == ArenaStatusWaitLeave
-			arena.mu.Unlock()
-			if ended {
-				_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedDontReport), true)
-				s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "arena ended, waiting leave")
-				return true
-			}
-		}
+	// CheckCast (Spell.cpp:5229-5235): once the battleground has ended only triggered casts go through.
+	if s.battlegroundEnded() {
+		_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedDontReport), true)
+		s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "battleground ended")
+		return true
 	}
 	// CheckCast outdoors/indoors arms (Spell::CheckCast, Spell.cpp:5236-5248):
 	// SPELL_ATTR0_OUTDOORS_ONLY (0x00008000) spells fail with
@@ -4005,13 +3987,8 @@ func (s *session) handleCastSpell(ctx context.Context, payload []byte) bool {
 				locationFail = spellFailedIncorrectArea
 			default:
 				locationFail = spellFailedRequiresArea
-				if mapEntry.IsBattleArena() && inBattleground {
-					for i := range s.bgQueues {
-						if q := &s.bgQueues[i]; q.Active && q.IsArena && q.InstanceID == s.bgData.InstanceID && q.Status == ArenaStatusWaitJoin {
-							locationFail = 0
-							break
-						}
-					}
+				if mapEntry.IsBattleArena() && s.battlegroundWaitsToStart() {
+					locationFail = 0
 				}
 			}
 		}
@@ -7454,22 +7431,8 @@ func (s *session) checkLeapCast(spell wotlk.Spell) uint8 {
 	if !matched {
 		return 0
 	}
-	if s.bgData.InstanceID == 0 {
-		return 0
-	}
-	for i := range s.bgQueues {
-		q := &s.bgQueues[i]
-		if !q.Active || q.InstanceID != s.bgData.InstanceID {
-			continue
-		}
-		inProgress := q.Status == 3 // STATUS_IN_PROGRESS (Battleground.h:181)
-		if q.IsArena {
-			inProgress = q.Status == ArenaStatusInProgress
-		}
-		if !inProgress {
-			return spellFailedTryAgain
-		}
-		return 0
+	if bg := s.liveBattleground(); bg != nil && bg.view.Load().Status != BGStatusInProgress {
+		return spellFailedTryAgain
 	}
 	return 0
 }
@@ -7530,22 +7493,8 @@ func (s *session) checkTalentSpecSelectCast(spell wotlk.Spell) uint8 {
 	if !matched {
 		return 0
 	}
-	if s.bgData.InstanceID == 0 {
-		return 0
-	}
-	for i := range s.bgQueues {
-		q := &s.bgQueues[i]
-		if !q.Active || q.InstanceID != s.bgData.InstanceID {
-			continue
-		}
-		inProgress := q.Status == 3 // STATUS_IN_PROGRESS (Battleground.h:181)
-		if q.IsArena {
-			inProgress = q.Status == ArenaStatusInProgress
-		}
-		if inProgress {
-			return spellFailedNotInBattleground
-		}
-		return 0
+	if bg := s.liveBattleground(); bg != nil && bg.view.Load().Status == BGStatusInProgress {
+		return spellFailedNotInBattleground
 	}
 	return 0
 }
@@ -28005,7 +27954,6 @@ func (s *session) executeDirectSpellDamageWithFlags(ctx context.Context, targetG
 	// The score takes the post-split damage, uncapped like the melee
 	// leg; only the achievement caps at pre-damage health.
 	if isPlayerVictim && !proxyCaster && s.playerGUID != targetGUID && damage > 0 && s.server != nil {
-		s.server.updateArenaDamageScore(s, damage)
 		s.server.addBGScore(s, func(score *bgPlayerScore) { score.DamageDone += damage })
 	}
 
@@ -28623,19 +28571,11 @@ func (s *session) castPlayerSpellNormal(ctx context.Context, spellID uint32, tar
 		s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "global cooldown active")
 		return
 	}
-	// CheckCast ended-battleground gate (Spell.cpp:5229-5235): the arena
-	// WaitLeave analog; non-arena battlegrounds have no end-lifecycle model.
-	if s.server != nil {
-		if arena := s.server.findArenaStateForPlayer(s.playerGUID); arena != nil {
-			arena.mu.Lock()
-			ended := arena.Status == ArenaStatusWaitLeave
-			arena.mu.Unlock()
-			if ended {
-				_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedDontReport), true)
-				s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "arena ended, waiting leave")
-				return
-			}
-		}
+	// CheckCast (Spell.cpp:5229-5235): once the battleground has ended only triggered casts go through.
+	if s.battlegroundEnded() {
+		_ = s.write(uint16(protocol.OpcodeSMSG_CAST_FAILED), buildCastFailed(castID, spellID, spellFailedDontReport), true)
+		s.debug("spell cast rejected", "account", s.accountName, "spell", spellID, "reason", "battleground ended")
+		return
 	}
 	// CheckCast outdoors/indoors arms (Spell.cpp:5236-5248).
 	if spell.Attributes&spellAttr0OutdoorsOnly != 0 && !s.isOutdoors() {
@@ -29720,13 +29660,8 @@ func (s *session) castSpellDirectWithOverrides(ctx context.Context, spellID uint
 					locationFail = true
 				default:
 					locationFail = true
-					if mapEntry.IsBattleArena() && inBattleground {
-						for i := range s.bgQueues {
-							if q := &s.bgQueues[i]; q.Active && q.IsArena && q.InstanceID == s.bgData.InstanceID && q.Status == ArenaStatusWaitJoin {
-								locationFail = false
-								break
-							}
-						}
+					if mapEntry.IsBattleArena() && s.battlegroundWaitsToStart() {
+						locationFail = false
 					}
 				}
 			}
@@ -36301,8 +36236,7 @@ func (s *session) executeSpellHealInternal(ctx context.Context, targetGUID uint6
 	}
 	overheal := heal - effectiveHeal
 	if s.server != nil {
-		s.server.updateArenaHealingScore(s, effectiveHeal)
-		s.server.addBGScore(s, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
+		s.server.addBGScore(s, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal })
 	}
 
 	// Unit::SendHealSpellLog (Unit.cpp:6546-6570): HealBySpell logs
@@ -50536,8 +50470,7 @@ func (ts *session) executePeriodicTickOnPlayer(aura *activeAura) {
 		}
 		if healCredit != nil && healCredit.player != nil {
 			if ts.server != nil {
-				ts.server.updateArenaHealingScore(healCredit, effectiveTickHeal)
-				ts.server.addBGScore(healCredit, func(score *bgPlayerScore) { score.HealingDone += effectiveTickHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
+				ts.server.addBGScore(healCredit, func(score *bgPlayerScore) { score.HealingDone += effectiveTickHeal })
 			}
 			if effectiveTickHeal > 0 {
 				healCredit.updateCriteria(criteriaTypeHealingDone, effectiveTickHeal, 0, criteriaRef{player: ts})
@@ -51533,7 +51466,6 @@ func (ts *session) applyPeriodicTickDamageToPlayer(dmg, targetHealth uint32, aur
 	// post-split tick damage is the DealDamage value, as in the direct leg.
 	if !godNegated && dmg > 0 && ts.server != nil {
 		if casterSess := ts.server.findSessionByGUID(aura.CasterGUID); casterSess != nil && aura.CasterGUID != ts.playerGUID {
-			ts.server.updateArenaDamageScore(casterSess, dmg)
 			ts.server.addBGScore(casterSess, func(score *bgPlayerScore) { score.DamageDone += dmg })
 		}
 	}
@@ -51698,8 +51630,7 @@ func (s *session) applyPeriodicLeechHeal(casterSess *session, aura *activeAura, 
 		// tick's addhealth, and the victim-side TOTAL_HEALING_RECEIVED /
 		// HIGHEST_HEALING_RECEIVED on the same session.
 		if s.server != nil {
-			s.server.updateArenaHealingScore(casterSess, effectiveHeal)
-			s.server.addBGScore(casterSess, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
+			s.server.addBGScore(casterSess, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal })
 		}
 		if effectiveHeal > 0 {
 			casterSess.updateCriteria(criteriaTypeHealingDone, effectiveHeal, 0, criteriaRef{player: casterSess})
@@ -52890,8 +52821,7 @@ func (s *session) executePeriodicTickOnCreature(aura *activeAura) bool {
 				if heal > overheal {
 					tickHeal = heal - overheal
 				}
-				s.server.updateArenaHealingScore(tickCredit, tickHeal)
-				s.server.addBGScore(tickCredit, func(score *bgPlayerScore) { score.HealingDone += tickHeal }) // BattlegroundScore twin of the arena line above (Unit.cpp:6292)
+				s.server.addBGScore(tickCredit, func(score *bgPlayerScore) { score.HealingDone += tickHeal })
 				if tickHeal > 0 {
 					tickCredit.updateCriteria(criteriaTypeHealingDone, tickHeal, 0, criteriaRef{creature: motion})
 				}

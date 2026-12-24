@@ -32,7 +32,7 @@ Hours are continuous running time at the recent audit pace of about 3,700 lines 
 
 | # | Package | Reference folders | Lines | Hours | Status |
 | ---: | --- | --- | ---: | ---: | --- |
-| 1 | Arenas and arena teams | `Battlegrounds` (arena files) | 2,995 | 1 | Code written, tests not run, not pushed |
+| 1 | Arenas and arena teams | `Battlegrounds` (arena files) | 2,995 | 1 | Merged, tests not run |
 | 2 | Social and economy | `Cache`, `Calendar`, `Mails`, `Guilds`, `Groups`, `Loot`, `Chat` | 18,551 | 5 | Cache and calendar drafted |
 | 3 | Dungeons and combat | `Instances`, `DungeonFinding`, `Combat`, `Conditions`, `Grids`, `DataStores` | 18,159 | 5 | Not started |
 | 4 | Packet handlers | `Handlers` | 20,329 | 5.5 | Battleground handler done |

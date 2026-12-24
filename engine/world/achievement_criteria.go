@@ -255,18 +255,9 @@ func (s *session) arenaRatings(totals *criteriaTotals) map[uint32][2]uint32 {
 		return totals.ratings
 	}
 	totals.ratings = make(map[uint32][2]uint32)
-	if s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return totals.ratings
-	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(context.Background(), "SELECT at.type, at.rating, atm.personalRating FROM arena_team_member atm JOIN arena_team at ON at.arenaTeamId = atm.arenaTeamId WHERE atm.guid = ?", s.playerGUID)
-	if err != nil {
-		return totals.ratings
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var teamType, team, personal uint32
-		if rows.Scan(&teamType, &team, &personal) == nil {
-			totals.ratings[teamType] = [2]uint32{team, personal}
+	for _, teamType := range arenaTeamTypes {
+		if team, member := s.server.arenaTeams.teamOf(s.playerGUID, teamType); team != nil {
+			totals.ratings[teamType] = [2]uint32{team.rating, member.personalRating}
 		}
 	}
 	return totals.ratings

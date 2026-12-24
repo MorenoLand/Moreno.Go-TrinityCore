@@ -1310,7 +1310,7 @@ func (s *session) vendorExtendedCost(ctx context.Context, id, count uint32) (wot
 			return entry, equipErrVendorMissingTurnins, false
 		}
 	}
-	if entry.RequiredArenaRating != 0 && s.maxPersonalArenaRating(ctx, entry.ArenaBracket) < entry.RequiredArenaRating {
+	if entry.RequiredArenaRating != 0 && s.maxPersonalArenaRating(entry.ArenaBracket) < entry.RequiredArenaRating {
 		return entry, equipErrCantEquipRank, false
 	}
 	return entry, equipErrOk, true
@@ -1444,42 +1444,14 @@ func (s *session) destroyVendorInventoryItemCountTx(ctx context.Context, tx *sql
 	return removed, nil
 }
 
-func (s *session) maxPersonalArenaRating(ctx context.Context, minSlot uint32) uint32 {
-	if s.server == nil || s.server.CharactersStore == nil || s.server.CharactersStore.DB == nil {
-		return 0
-	}
-	rows, err := s.server.CharactersStore.DB.QueryContext(ctx, `SELECT t.type, t.rating, m.personalRating
-		FROM arena_team_member AS m JOIN arena_team AS t ON t.arenaTeamId = m.arenaTeamId WHERE m.guid = ?`, s.playerGUID)
-	if err != nil {
-		return 0
-	}
-	defer rows.Close()
-	var maxRating uint32
-	for rows.Next() {
-		var teamType, teamRating, personalRating uint32
-		if rows.Scan(&teamType, &teamRating, &personalRating) != nil {
-			continue
-		}
-		slot := uint32(3)
-		switch teamType {
-		case 2:
-			slot = 0
-		case 3:
-			slot = 1
-		case 5:
-			slot = 2
-		}
-		if slot < minSlot {
-			continue
-		}
-		if teamRating < personalRating {
-			personalRating = teamRating
-		}
-		if personalRating > maxRating {
-			maxRating = personalRating
+// maxPersonalArenaRating is Player::GetMaxPersonalArenaRatingRequirement (Player.cpp:22086).
+func (s *session) maxPersonalArenaRating(minSlot uint32) (rating uint32) {
+	for slot := minSlot; slot < uint32(len(arenaTeamTypes)); slot++ {
+		if team, member := s.server.arenaTeams.teamOf(s.playerGUID, arenaTeamTypes[slot]); team != nil {
+			rating = max(rating, min(member.personalRating, team.rating))
 		}
 	}
-	return maxRating
+	return rating
 }
 
 // vendorRefusesSale reports whether the vendor's template carries

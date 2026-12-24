@@ -596,7 +596,6 @@ func luaUnitDealHeal(ctx context.Context, healer luaUnitRef, targetGUID uint64, 
 		}
 		healer.sess.setAchievementCriteria(criteriaTypeHighestHealCasted, 0, heal)
 		if srv != nil {
-			srv.updateArenaHealingScore(healer.sess, effectiveHeal)
 			srv.addBGScore(healer.sess, func(score *bgPlayerScore) { score.HealingDone += effectiveHeal })
 		}
 	}

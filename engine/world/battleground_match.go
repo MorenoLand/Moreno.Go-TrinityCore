@@ -87,6 +87,7 @@ type battlegroundZone interface {
 	removePlayer(ctx context.Context, sess *session, guid uint64, team uint32)
 	postUpdate(ctx context.Context, diff uint32)
 	end(ctx context.Context, winner uint32)
+	checkWinConditions(ctx context.Context)
 	handleAreaTrigger(ctx context.Context, sess *session, trigger uint32)
 	playerClickedOnFlag(ctx context.Context, sess *session, object dynamicGameObjectState)
 	playerDroppedFlag(ctx context.Context, sess *session)
@@ -149,6 +150,8 @@ type battleground struct {
 	objects                                         []battlegroundObject
 	creatures                                       []uint64
 	creatureSpawns                                  map[int]*bgCreatureSpawn
+	arenaTeamIDs, arenaMMR                          [2]uint32
+	arenaScores                                     [2]arenaTeamScore
 	view                                            atomic.Pointer[battlegroundView]
 }
 
@@ -283,6 +286,13 @@ func (bg *battleground) update(ctx context.Context, diff uint32) {
 		bg.checkSafePositions(diff)
 	case BGStatusInProgress:
 		bg.processOfflineQueue(ctx)
+		if bg.arena {
+			if bg.startTime >= arenaTimeLimit {
+				bg.zone.end(ctx, 0)
+				return
+			}
+			break
+		}
 		bg.processResurrect(ctx, diff)
 		if bg.server.Config.BattlegroundPrematureFinishTimer != 0 && (bg.playerCounts[0] < bg.minPlayersPerTeam || bg.playerCounts[1] < bg.minPlayersPerTeam) {
 			bg.processProgress(ctx, diff)
@@ -452,6 +462,10 @@ func (bg *battleground) processJoin(ctx context.Context, diff uint32) {
 		bg.sendBroadcastText(ctx, bg.startTexts[3], chatBGSystemNeutral, nil)
 		bg.status, bg.startDelay = BGStatusInProgress, bg.startDelays[3]
 		bg.publish()
+		if bg.arena {
+			bg.startArena(ctx)
+			return
+		}
 		bg.playSoundToAll(bgSoundStart)
 		for _, guid := range bg.guids() {
 			if sess := bg.findPlayer(guid); sess != nil {
@@ -577,7 +591,7 @@ func (bg *battleground) end(ctx context.Context, winner uint32) {
 	}
 	bg.status, bg.endTime = BGStatusWaitLeave, bgAutoRemoveTime
 	bg.publish()
-	logData := s.buildNonArenaPvPLogDataPacket(bg.mapID, bg.instanceID, bg.randomTypeID)
+	logData := bg.logData()
 	bonus := bg.random || s.isBGWeekend(ctx, bg.typeID)
 	bg.eachPlayer(func(sess *session, team uint32) {
 		if sess.hasAuraType(spellAuraSpiritOfRedemption) {
@@ -593,7 +607,9 @@ func (bg *battleground) end(ctx context.Context, winner uint32) {
 		if sess.randomBGWinner {
 			winnerKills, loserKills, winnerArena = s.Config.BGRewardWinnerHonorLast, s.Config.BGRewardLoserHonorLast, s.Config.BGRewardWinnerArenaLast
 		}
-		s.recordBattlegroundPlayerStats(bg.mapID, bg.instanceID, bg.randomTypeID, statsID, winnerIndex, []*session{sess})
+		if bg.isBattleground() {
+			s.recordBattlegroundPlayerStats(bg.mapID, bg.instanceID, bg.randomTypeID, statsID, winnerIndex, []*session{sess})
+		}
 		if team == winner {
 			if bonus {
 				bg.zone.updatePlayerScore(ctx, sess, bgScoreBonusHonor, bg.bonusHonorFromKill(uint32(winnerKills)))
@@ -628,6 +644,7 @@ func (bg *battleground) queueSlot(sess *session) int {
 // removePlayerAtLeave is Battleground::RemovePlayerAtLeave (Battleground.cpp:817-932).
 func (bg *battleground) removePlayerAtLeave(ctx context.Context, guid uint64, transport, sendPacket bool) {
 	s := bg.server
+	bg.leaveRatedMatch(guid)
 	team, participant := uint32(0), false
 	if player := bg.players[guid]; player != nil {
 		team, participant = player.team, true
@@ -655,6 +672,10 @@ func (bg *battleground) removePlayerAtLeave(ctx context.Context, guid uint64, tr
 	if participant {
 		if sess != nil {
 			sess.clearAFKReporters()
+			if bg.arena {
+				sess.unsummonPet(ctx, petSaveNotInSlot)
+				sess.resummonTemporaryPet(ctx)
+			}
 			slot := bg.queueSlot(sess)
 			if sendPacket && slot >= 0 {
 				_ = sess.write(uint16(protocol.OpcodeSMSG_BATTLEFIELD_STATUS), buildBattlefieldStatusNone(uint32(slot)), true)
@@ -700,7 +721,9 @@ func (bg *battleground) addPlayer(ctx context.Context, sess *session) {
 	bg.playerCounts[bgTeamIndex(team)]++
 	bg.sendPacketToTeam(team, uint16(protocol.OpcodeSMSG_BATTLEGROUND_PLAYER_JOINED), buildPlayerJoinedBattlegroundPacket(guid), guid)
 	sess.removeAurasByType(spellAuraMounted)
-	if bg.status == BGStatusWaitJoin {
+	if bg.arena {
+		bg.prepareArenaPlayer(ctx, sess)
+	} else if bg.status == BGStatusWaitJoin {
 		sess.castSpellDirect(ctx, bgSpellPreparation, guid)
 	}
 	sess.resetAchievementCriteriaByCondition(criteriaConditionBGMap, bg.mapID, true)
@@ -715,7 +738,7 @@ func (bg *battleground) playerAddedCheckIfRunning(sess *session) {
 	}
 	bg.publish()
 	sess.sendClientControl(sess.playerGUID, false)
-	_ = sess.write(uint16(protocol.OpcodeMSG_PVP_LOG_DATA), bg.server.buildNonArenaPvPLogDataPacket(bg.mapID, bg.instanceID, bg.randomTypeID), true)
+	_ = sess.write(uint16(protocol.OpcodeMSG_PVP_LOG_DATA), bg.logData(), true)
 	if slot := bg.queueSlot(sess); slot >= 0 {
 		_ = sess.write(uint16(protocol.OpcodeSMSG_BATTLEFIELD_STATUS), bg.statusPacket(uint32(slot), BGStatusInProgress, uint32(bg.endTime), bg.startTime, bg.arenaType, sessionBGTeam(sess)), true)
 	}
@@ -1121,6 +1144,7 @@ func (bg *battleground) processEvent(context.Context, uint64, uint32, uint64)   
 func (bg *battleground) playerResurrected(context.Context, *session)                           {}
 func (bg *battleground) destroyGate(context.Context, *session, uint32)                         {}
 func (bg *battleground) worldStatesRequested()                                                 {}
+func (bg *battleground) checkWinConditions(context.Context)                                    {}
 func (bg *battleground) resetZone()                                                            {}
 func (bg *battleground) removePlayer(context.Context, *session, uint64, uint32)                {}
 func (bg *battleground) postUpdate(context.Context, uint32)                                    {}

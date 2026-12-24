@@ -119,7 +119,7 @@ func (s *Server) updateArenaDistribution(ctx context.Context, now int64, diff ti
 		return
 	}
 	if now > s.jobs.nextArenaDistribution {
-		_, _ = s.distributeArenaPoints(ctx)
+		s.arenaTeams.distributePoints(ctx)
 		last := int64(s.getWorldState(worldStateArenaDistributionTime))
 		if last == 0 {
 			last = s.jobs.nextArenaDistribution
@@ -128,20 +128,6 @@ func (s *Server) updateArenaDistribution(ctx context.Context, now int64, diff ti
 		s.setWorldState(ctx, worldStateArenaDistributionTime, uint64(s.jobs.nextArenaDistribution))
 	}
 	s.jobs.arenaCheck = 10 * time.Minute
-}
-
-// distributeArenaPoints is ArenaTeamMgr::DistributeArenaPoints with its world announcements (ArenaTeamMgr.cpp:138-190).
-func (s *Server) distributeArenaPoints(ctx context.Context) (uint32, error) {
-	s.sendWorldString(ctx, langDistArenaPointsStart)
-	s.sendWorldString(ctx, langDistArenaPointsOnlineStart)
-	total, err := s.FlushWeeklyArenaPoints(ctx)
-	if err != nil {
-		return 0, err
-	}
-	for _, id := range []uint32{langDistArenaPointsOnlineEnd, langDistArenaPointsTeamStart, langDistArenaPointsTeamEnd, langDistArenaPointsEnd} {
-		s.sendWorldString(ctx, id)
-	}
-	return total, nil
 }
 
 // sendWorldString is World::SendWorldText for one trinity_string entry.

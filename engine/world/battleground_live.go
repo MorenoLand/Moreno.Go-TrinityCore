@@ -32,33 +32,41 @@ func newBattlegroundZone(bgTypeID uint32, bg *battleground) battlegroundZone {
 		return newStrandOfTheAncients(bg)
 	case 30:
 		return newIsleOfConquest(bg)
+	case 4:
+		return newDoorArena(bg, naObjects, arenaStateShowNagrand, false)
+	case 5:
+		return newDoorArena(bg, beObjects, arenaStateShowBladesEdge, true)
+	case 8:
+		return newDoorArena(bg, rlObjects, arenaStateShowLordaeron, false)
+	case 10:
+		return newDalaranSewers(bg)
+	case 11:
+		return newRingOfValor(bg)
 	}
 	return nil
 }
 
 func bgHasZone(bgTypeID uint32) bool {
 	switch bgTypeID {
-	case 1, 2, 3, 7, 9, 30:
+	case 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 30:
 		return true
 	}
 	return false
 }
 
-// bgRunsLive reports whether a queue type leads to real matches; the random queue picks among those types.
-func bgRunsLive(bgTypeID uint32) bool { return bgTypeID == battlegroundRB || bgHasZone(bgTypeID) }
-
 // battlegroundManager is BattlegroundMgr (BattlegroundMgr.h:88). One worker goroutine runs every job in order, so callers may hold any lock when they post.
 type battlegroundManager struct {
-	server      *Server
-	jobMu       sync.Mutex
-	jobs        []func(ctx context.Context)
-	running     bool
-	mu          sync.RWMutex
-	live        map[uint32]*battleground
-	freeSlots   map[uint32][]*battleground
-	queues      [bgQueueTypeCount]*battlegroundQueue
-	scheduled   []bgScheduledUpdate
-	updateTimer uint32
+	server          *Server
+	jobMu           sync.Mutex
+	jobs            []func(ctx context.Context)
+	running         bool
+	mu              sync.RWMutex
+	live            map[uint32]*battleground
+	freeSlots       map[uint32][]*battleground
+	queues          [bgQueueTypeCount]*battlegroundQueue
+	scheduled       []bgScheduledUpdate
+	updateTimer     uint32
+	nextRatedUpdate uint32
 }
 
 type bgScheduledUpdate struct {
@@ -178,8 +186,9 @@ func (m *battlegroundManager) update(ctx context.Context, diff uint32) {
 	scheduled := m.scheduled
 	m.scheduled = nil
 	for _, update := range scheduled {
-		m.queues[update.queueType].update(ctx, update.bgTypeID, update.bracketID)
+		m.queues[update.queueType].update(ctx, update.bgTypeID, update.bracketID, update.arenaType, update.rating, update.rating > 0)
 	}
+	m.updateRated(ctx, diff)
 }
 
 // scheduleQueueUpdate is BattlegroundMgr::ScheduleQueueUpdate (BattlegroundMgr.cpp:820).
@@ -212,7 +221,7 @@ func (m *battlegroundManager) removeBattleground(bg *battleground) {
 }
 
 // createBattleground is BattlegroundMgr::CreateNewBattleground (BattlegroundMgr.cpp:350-458).
-func (m *battlegroundManager) createBattleground(ctx context.Context, bgTypeID uint32, bracket bgBracket) *battleground {
+func (m *battlegroundManager) createBattleground(ctx context.Context, bgTypeID uint32, bracket bgBracket, arenaType uint8, rated bool) *battleground {
 	s := m.server
 	resolved := s.getRandomBG(ctx, bgTypeID, rand.Float64())
 	template := s.bgTemplateForType(ctx, resolved)
@@ -223,10 +232,15 @@ func (m *battlegroundManager) createBattleground(ctx context.Context, bgTypeID u
 	bg.startDelays = [4]int32{120000, 60000, 30000, 0}
 	bg.startTexts = [4]uint32{bgTextStartTwoMinutes, bgTextStartOneMinute, bgTextStartHalfMinute, bgTextBattleHasBegun}
 	bg.zone = newBattlegroundZone(resolved, bg)
-	bg.clientInstanceID = s.claimBGClientInstanceID(bgTypeID, uint8(bracket.id), bg.instanceID)
+	if !bg.arena {
+		bg.clientInstanceID = s.claimBGClientInstanceID(bgTypeID, uint8(bracket.id), bg.instanceID)
+	}
 	s.bankBGBracket(0, bg.instanceID, bracket.id, bracket.minLevel, bracket.maxLevel, bracket.difficulty, true)
 	bg.zone.resetZone()
-	bg.status, bg.typeID, bg.random = BGStatusWaitJoin, bgTypeID, resolved != bgTypeID
+	bg.status, bg.typeID, bg.random = BGStatusWaitJoin, bgTypeID, resolved != bgTypeID && !bg.arena
+	if bg.arenaType, bg.rated = arenaType, rated; bg.arena {
+		bg.maxPlayersPerTeam = uint32(arenaType)
+	}
 	return bg
 }
 
@@ -295,7 +309,7 @@ func (bg *battleground) statusPacket(slot, status, time1, time2 uint32, arenaTyp
 }
 
 func (t *bgTemplate) statusSource() bgStatusSource {
-	return bgStatusSource{typeID: t.id, mapID: t.mapID, minLevel: t.minLevel, maxLevel: t.maxLevel}
+	return bgStatusSource{typeID: t.id, mapID: t.mapID, minLevel: t.minLevel, maxLevel: t.maxLevel, arena: t.id == battlegroundAA || IsArenaMap(t.mapID), rated: t.rated}
 }
 
 func (bg *battleground) markInvited(sess *session, slot int) {
@@ -407,14 +421,14 @@ func (s *session) enterBGQueue(source bgStatusSource, group *bgGroupQueueInfo, b
 	if slot < 0 {
 		return
 	}
-	s.bgQueues[slot] = bgQueueEntry{Active: true, BgTypeID: bgTypeID, JoinTime: time.Now(), Status: BGStatusWaitQueue}
+	s.bgQueues[slot] = bgQueueEntry{Active: true, BgTypeID: bgTypeID, JoinTime: time.Now(), Status: BGStatusWaitQueue, ArenaType: group.arenaType, IsArena: group.arenaType != 0, IsRated: group.isRated}
 	s.writeBattlefieldStatus(buildBattlefieldStatus(source, uint32(slot), BGStatusWaitQueue, average, 0, group.arenaType, 0))
 }
 
 // port is WorldSession::HandleBattleFieldPortOpcode (BattleGroundHandler.cpp:352-545) after the list check.
-func (m *battlegroundManager) port(ctx context.Context, sess *session, bgTypeID uint32, accept bool) {
+func (m *battlegroundManager) port(ctx context.Context, sess *session, bgTypeID uint32, arenaType uint8, accept bool) {
 	s := m.server
-	queueType := bgQueueTypeID(bgTypeID, 0)
+	queueType := bgQueueTypeID(bgTypeID, arenaType)
 	queue, slot := m.queues[queueType], bgQueueSlotFor(sess, queueType)
 	info := queue.players[sess.playerGUID]
 	if sess.player == nil || slot < 0 || info == nil {
@@ -438,19 +452,28 @@ func (m *battlegroundManager) port(ctx context.Context, sess *session, bgTypeID 
 	if !found {
 		return
 	}
-	if accept && sess.hasAura(deserterSpellBG) {
+	if accept && group.arenaType == 0 && sess.hasAura(deserterSpellBG) {
 		sess.sendJoinedBGResult(groupJoinBattlegroundDeserters)
 		accept = false
 	}
-	if accept && uint8(sess.player.Level) > maxLevel {
+	if accept && group.arenaType == 0 && uint8(sess.player.Level) > maxLevel {
 		accept = false
 	}
 	if !accept {
+		if bg != nil && bg.arena && bg.status > BGStatusWaitQueue {
+			return
+		}
+		if group.isRated && group.isInvitedToBGInstanceGUID != 0 && s.arenaTeams.team(group.team) != nil {
+			s.arenaTeams.memberPlayed(group.team, sess.playerGUID, sess, group.opponentsMatchmakerRating, 0, false)
+			s.arenaTeams.save(ctx, group.team)
+		}
 		sess.bgQueues[slot] = bgQueueEntry{}
-		queue.removePlayer(sess.playerGUID, true)
-		m.scheduleQueueUpdate(0, 0, queueType, bgTypeID, bracket.id)
+		queue.removePlayer(ctx, sess.playerGUID, true)
+		if group.arenaType == 0 {
+			m.scheduleQueueUpdate(0, 0, queueType, bgTypeID, bracket.id)
+		}
 		sess.writeBattlefieldStatus(buildBattlefieldStatusNone(uint32(slot)))
-		if bg != nil && (bg.status == BGStatusInProgress || bg.status == BGStatusWaitJoin) {
+		if bg != nil && bg.isBattleground() && (bg.status == BGStatusInProgress || bg.status == BGStatusWaitJoin) {
 			sess.trackBGDeserter(ctx, bgDesertionTypeLeaveQueue)
 		}
 		return
@@ -469,11 +492,9 @@ func (m *battlegroundManager) port(ctx context.Context, sess *session, bgTypeID 
 	entry := &sess.bgQueues[slot]
 	entry.Status, entry.StartTime, entry.ArenaFaction = BGStatusInProgress, time.Now(), uint8(1-bgTeamIndex(group.team))
 	sess.writeBattlefieldStatus(bg.statusPacket(uint32(slot), BGStatusInProgress, 0, bg.startTime, bg.arenaType, group.team))
-	queue.removePlayer(sess.playerGUID, false)
+	queue.removePlayer(ctx, sess.playerGUID, false)
 	if current := sess.liveBattleground(); current != nil {
 		current.removePlayerAtLeave(ctx, sess.playerGUID, false, true)
-	} else if sess.bgData.InstanceID != 0 {
-		sess.handleLeaveBattlefield(ctx, nil, false, true)
 	}
 	sess.setBattlegroundID(bg.instanceID, bgTypeID)
 	sess.setBGTeam(group.team)
@@ -539,27 +560,22 @@ func (m *battlegroundManager) logout(ctx context.Context, sess *session) {
 		bg.playerLoggedOut(ctx, sess)
 	}
 	for slot := range sess.bgQueues {
-		if entry := sess.bgQueues[slot]; entry.Active && bgRunsLive(entry.BgTypeID) {
-			m.queues[bgQueueTypeID(entry.BgTypeID, entry.ArenaType)].removePlayer(sess.playerGUID, true)
+		if entry := sess.bgQueues[slot]; entry.Active {
+			m.queues[bgQueueTypeID(entry.BgTypeID, entry.ArenaType)].removePlayer(ctx, sess.playerGUID, true)
 			sess.bgQueues[slot] = bgQueueEntry{}
 		}
 	}
 }
 
-// logoutLiveBattleground waits for the match and queues to process the logout and reports whether the player was in a real match.
-func (s *session) logoutLiveBattleground() bool {
-	inside, queued := s.liveBattleground() != nil, false
-	for i := range s.bgQueues {
-		queued = queued || s.bgQueues[i].Active && bgRunsLive(s.bgQueues[i].BgTypeID)
-	}
-	if inside || queued {
+// logoutLiveBattleground waits for the match and queues to process the logout.
+func (s *session) logoutLiveBattleground() {
+	inside := s.liveBattleground() != nil
+	if inside || slices.ContainsFunc(s.bgQueues[:], func(entry bgQueueEntry) bool { return entry.Active }) {
 		s.server.bgManager.wait(func(ctx context.Context) { s.server.bgManager.logout(ctx, s) })
 	}
 	if inside {
-		s.bgQueues = [len(s.bgQueues)]bgQueueEntry{}
-		s.afkReporters = make(map[uint64]struct{})
+		s.clearAFKReporters()
 	}
-	return inside
 }
 
 // bgBracketForLevel is GetBattlegroundBracketByLevel (DBCStores.cpp:832).
@@ -619,6 +635,12 @@ func (s *Server) bgTestingEnabled() bool {
 	s.bgTestingMu.Lock()
 	defer s.bgTestingMu.Unlock()
 	return s.bgTesting
+}
+
+func (s *Server) arenaTestingEnabled() bool {
+	s.bgTestingMu.Lock()
+	defer s.bgTestingMu.Unlock()
+	return s.arenaTesting
 }
 
 // clearAFKReporters is Player::ClearAfkReports (Player.h:1937).
@@ -756,11 +778,10 @@ func (s *session) restoreLiveBattleground() {
 			return
 		}
 		if slot := memberFreeBGQueueIndex(s); slot >= 0 {
-			s.bgQueues[slot] = bgQueueEntry{Active: true, BgTypeID: bg.typeID, ResolvedBgTypeID: bg.randomTypeID, InstanceID: bg.instanceID, ClientInstanceID: bg.clientInstanceID, MapID: bg.mapID, Status: BGStatusInProgress, StartTime: time.Now(), ArenaFaction: uint8(1 - bgTeamIndex(sessionBGTeam(s)))}
+			s.bgQueues[slot] = bgQueueEntry{Active: true, BgTypeID: bg.typeID, ResolvedBgTypeID: bg.randomTypeID, InstanceID: bg.instanceID, ClientInstanceID: bg.clientInstanceID, MapID: bg.mapID, Status: BGStatusInProgress, StartTime: time.Now(), ArenaFaction: uint8(1 - bgTeamIndex(sessionBGTeam(s))), ArenaType: bg.arenaType, IsArena: bg.arena, IsRated: bg.rated}
 		}
 		s.bgData.TypeID = bg.typeID
 		bg.playerLoggedIn(s)
-		s.resumeAFKIdleProgression()
 	})
 }
 
@@ -775,7 +796,7 @@ func (s *session) battlegroundSpiritTimeLeft() uint32 {
 // battlegroundWaitsToStart reports STATUS_WAIT_JOIN for a player in a real match, the state the preparation aura needs.
 func (s *session) battlegroundWaitsToStart() bool {
 	bg := s.liveBattleground()
-	return bg == nil || bg.view.Load().Status == BGStatusWaitJoin
+	return bg != nil && bg.view.Load().Status == BGStatusWaitJoin
 }
 
 // zoneWorldStates is the zone part of Player::SendInitWorldStates (Player.cpp:8870-9560): the player's battleground or outdoor PvP zone fills it, otherwise the zone's defaults apply.

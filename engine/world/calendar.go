@@ -988,57 +988,18 @@ func (s *session) handleCalendarArenaTeam(ctx context.Context, payload []byte) b
 	r := protocol.NewReader(payload)
 	teamID, _ := r.ReadU32()
 
-	// CalendarHandler.cpp:216-217: GetArenaTeamById(0) is null — nothing sent.
-	if teamID == 0 {
+	// ArenaTeam::MassInviteToEvent (ArenaTeam.cpp:588) counts every member but one, also when the requester is not on the team.
+	team := s.server.arenaTeams.team(teamID)
+	if team == nil {
 		return true
 	}
-
-	type memberInfo struct {
-		guid uint64
-	}
-	var members []memberInfo
-	teamMemberCount := -1
-
-	if s.server != nil && s.server.CharactersStore != nil && s.server.CharactersStore.DB != nil {
-		var teamExists int
-		_ = s.server.CharactersStore.DB.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM arena_team WHERE arenateamid = ?", teamID).Scan(&teamExists)
-		if teamExists == 0 {
-			return true
+	buf := protocol.NewBuffer(4 + len(team.members)*10)
+	buf.WriteU32(uint32(len(team.members) - 1))
+	for _, member := range team.members {
+		if member.guid != s.playerGUID {
+			buf.WritePackedGUID(member.guid)
+			buf.WriteU8(0)
 		}
-		_ = s.server.CharactersStore.DB.QueryRowContext(ctx,
-			"SELECT COUNT(*) FROM arena_team_member WHERE arenateamid = ?", teamID).Scan(&teamMemberCount)
-		rows, err := s.server.CharactersStore.DB.QueryContext(ctx,
-			`SELECT c.guid FROM characters c
-			 JOIN arena_team_member atm ON atm.guid = c.guid
-			 WHERE atm.arenateamid = ? AND c.guid != ?`, teamID, s.playerGUID)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var m memberInfo
-				if err := rows.Scan(&m.guid); err == nil {
-					members = append(members, m)
-				}
-			}
-		}
-	}
-
-	// ArenaTeam::MassInviteToEvent (ArenaTeam.cpp:585) writes
-	// Members.size()-1 as the count while listing every member except the
-	// requester — so when the requester is not a member the header says
-	// one fewer than the entries that follow. Reproduce the header
-	// literally: it coincides with len(members) in the normal
-	// requester-is-member case.
-	headerCount := uint32(len(members))
-	if teamMemberCount >= 0 {
-		headerCount = uint32(teamMemberCount - 1)
-	}
-
-	buf := protocol.NewBuffer(4 + len(members)*10)
-	buf.WriteU32(headerCount)
-	for _, m := range members {
-		buf.WritePackedGUID(m.guid)
-		buf.WriteU8(0) // unk
 	}
 	return s.write(uint16(protocol.OpcodeSMSG_CALENDAR_ARENA_TEAM), buf.Bytes(), true) == nil
 }
